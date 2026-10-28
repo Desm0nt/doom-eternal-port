@@ -23,8 +23,10 @@
 #include "vulkan_present.h"
 #include "touch_android.h"
 #include "lifecycle_dispatch.h"
+#ifndef DM_GAME_DOOM   // [DOOM] D2R overlay contract is not built
 #include "overlay_validate.h"
 #include "dm_overlay_contract.h"
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -98,6 +100,7 @@ static void mkdirs(const char *p) {
 // Under the internal dir romfs/data/, link each file of the resource dir (the game reads rom:/data/...; links keep the resources where the player put them instead of copying 5 GB)
 // 剔零档案的「.holes」区段表也要链过去：hle_fs.c 在档案旁边（即 romfs/data/ 下）找它；缺了就按物理偏移读剔过零的档案，第一个零段之后读到的全错位（解压失败、随后崩溃）
 // The ".holes" extent tables of zero-stripped archives are linked too: hle_fs.c looks for them next to the archive (in romfs/data/); without them a zero-stripped archive is read at physical offsets, and everything after its first stripped range comes from the wrong place (decompression failures, then a crash)
+#ifndef DM_GAME_DOOM   // [DOOM] D2R CASC layout (.data archives + .build.config); Doom uses the extracted RomFS directory as is
 static int link_romfs(const char *romfs) {
     char data[1100]; snprintf(data, sizeof data, "%s/data", romfs); mkdirs(data);
     DIR *d = opendir(g_src); if (!d) { LOG("【红】资源目录打不开 %s：errno %d（没给「所有文件访问」权限？）", g_src, errno); return -1; }
@@ -112,6 +115,7 @@ static int link_romfs(const char *romfs) {
     closedir(d);
     return n;
 }
+#endif
 
 static void *host_thread(void *arg) {
     (void)arg;
@@ -166,8 +170,17 @@ JNIEXPORT jint JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeStart(JNIEnv *env
     char romfs[1100], save[1100], temp[1100];
     snprintf(romfs, sizeof romfs, "%s/romfs", g_files); snprintf(save, sizeof save, "%s/save", g_files); snprintf(temp, sizeof temp, "%s/temp", g_files);
     mkdirs(save); mkdirs(temp);
+#ifdef DM_GAME_DOOM
+    // [DOOM] DM_ROMFS = the player's extracted RomFS directory itself (no CASC archives to link)
+    snprintf(romfs, sizeof romfs, "%s/romfs", g_src);
+    snprintf(p, sizeof p, "%s/out/main.patched.bin", g_runtime);
+    if (access(p, R_OK)) { snprintf(g_runtime, sizeof g_runtime, "%s/dm", g_src); LOG("boot: runtime %s", g_runtime); load_env_file(g_runtime); }
+    int n = 1;
+    if (access(romfs, R_OK | X_OK)) { LOG("【红】RomFS directory not accessible %s: errno %d", romfs, errno); n = -1; }
+#else
     int n = link_romfs(romfs);
     LOG("boot: 资源链接 %d 个文件", n);
+#endif
     setenv("DM_ROMFS", romfs, 0); setenv("DM_SAVE", save, 0); setenv("DM_TEMP", temp, 0);
 #ifdef DM_ANDROID_DEBUG_ENV
     debug_environment();
@@ -283,8 +296,10 @@ JNIEXPORT jint JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeStart(JNIEnv *env
         snprintf(required, sizeof required, "%s/out/%s", g_runtime, modules[i]);
         if (access(required, R_OK)) { LOG("boot: missing %s", required); return -3; }
     }
+#ifndef DM_GAME_DOOM   // [DOOM] .build.config is D2R CASC
     snprintf(required, sizeof required, "%s/data/.build.config", romfs);
     if (access(required, R_OK)) { LOG("boot: missing build configuration"); return -5; }
+#endif
     snprintf(required, sizeof required, "%s/shaders", g_runtime);
     DIR *shaders = opendir(required); int have_shader = 0;
     if (shaders) { struct dirent *entry; while ((entry = readdir(shaders))) {
@@ -292,6 +307,7 @@ JNIEXPORT jint JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeStart(JNIEnv *env
         if (len > 4 && !strcmp(entry->d_name + len - 4, ".xgs")) { have_shader = 1; break; }
     } closedir(shaders); }
     if (!have_shader) { LOG("boot: no shader bundles in %s", required); return -4; }
+#ifndef DM_GAME_DOOM   // [DOOM] no D2R touch overlay / overlay contract
     snprintf(required, sizeof required, "%s/overlay", g_runtime);
     // 启动前核必需覆盖层；旧资源不能自动补指纹，也不能带着错误资源进入游戏。
     // Validate the required overlay before starting; never stamp old resources or enter with mismatched content.
@@ -304,7 +320,10 @@ JNIEXPORT jint JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeStart(JNIEnv *env
     }
     LOG("boot: overlay verified source=%s", DM_OVERLAY_SOURCE_SHA256);
     setenv("DM_ROMFS_OVERLAY", required, 1);
+#endif
     if (!lifecycle_ready()) return -8;
+    dm_aperf_start();             // thermal status listener (perf_android.c)
+    dm_haptics_android_start();   // rumble thread, after the env file (DM_RUMBLE...) and before the game asks for vibration devices
     pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 8u << 20);
     pthread_t th; int rc = pthread_create(&th, &a, host_thread, NULL); pthread_attr_destroy(&a);
     if (!rc) { started = 1; pthread_detach(th); }
@@ -342,8 +361,44 @@ JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeTouch(JNIEnv *env
 JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeFocus(JNIEnv *env, jclass cls, jint ev) {
     (void)env; (void)cls;
     dm_android_touch_focus(ev == 2 || ev == 3);
+    front_android_sensors(ev == 2 || ev == 3);          // motion sensors only while in front
+    dm_haptics_android_foreground(ev == 2 || ev == 3);  // no rumble left running in the background
     if (lifecycle_ready()) {
         dm_lifecycle_post(&g_lifecycle, ev);
         __android_log_print(ANDROID_LOG_INFO, "dm-lifecycle", "UI posted event=%d", ev);
     }
+}
+
+// Application Context for the rumble thread (haptics_android.c), before nativeStart: the JavaVM and a global reference kept for the process.
+JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeContext(JNIEnv *env, jclass cls, jobject ctx) {
+    (void)cls;
+    static jobject g_ctx; JavaVM *vm = NULL;
+    if (g_ctx || !ctx || (*env)->GetJavaVM(env, &vm) != JNI_OK) return;
+    g_ctx = (*env)->NewGlobalRef(env, ctx);
+    dm_haptics_android_context(vm, g_ctx);
+}
+// Display.getRotation() (0..3): the motion sensors are turned to the screen's frame with it (front_android.c).
+JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeRotation(JNIEnv *env, jclass cls, jint rotation) {
+    (void)env; (void)cls;
+    front_android_set_rotation(rotation);
+}
+// Game controllers (DmActivity forwards gamepad / joystick / d-pad sources only). Key: true when the game took it (else the system handles it).
+JNIEXPORT jboolean JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativePadKey(JNIEnv *env, jclass cls, jint device, jint keycode, jboolean down) {
+    (void)env; (void)cls;
+    return front_android_pad_key(device, keycode, down) ? JNI_TRUE : JNI_FALSE;
+}
+JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativePadAxes(JNIEnv *env, jclass cls, jint device, jfloat x, jfloat y, jfloat z, jfloat rz,
+                                                                       jfloat lt, jfloat rt, jfloat hx, jfloat hy) {
+    (void)env; (void)cls;
+    const float axes[8] = {x, y, z, rz, lt, rt, hx, hy};
+    front_android_pad_axes(device, axes);
+}
+// [DOOM] frame counter for the on-screen overlay: {fps, mean frame ms, max frame ms, mean GPU ms (-1 unknown)} over the last 0.5 s
+void dm_frame_stats(float out[4]);
+JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeFrameStats(JNIEnv *env, jclass cls, jfloatArray out) {
+    (void)cls; float v[4]; dm_frame_stats(v); (*env)->SetFloatArrayRegion(env, out, 0, 4, v);
+}
+JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativePadRemoved(JNIEnv *env, jclass cls, jint device) {
+    (void)env; (void)cls;
+    front_android_pad_removed(device);
 }

@@ -186,3 +186,12 @@ void nvn_dirty_mp_stats(uint64_t *calls, uint64_t *pages, uint64_t *ns) {
     static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
     *calls = atomic_load(&g_mp_calls); *pages = atomic_load(&g_mp_pages); *ns = atomic_load(&g_mp_ticks) * tb.numer / tb.denom;
 }
+// [DOOM] Writer/reader exclusion for CPU texel writes vs. the renderer's partial re-upload (see nvn_dirty.h). Without it a
+// re-upload can race a WriteTexels on another thread: it protects and reads while the writer is mid-memcpy (torn page for
+// one submission), and a page that was BUSY during protect stays writable with gen <= the new stamp, so the rest of that
+// write is never re-uploaded. One plain mutex: WriteTexels calls are short (one VT page) and uncontended almost always.
+static pthread_mutex_t g_texel_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_texel_on = -1;
+int nvn_texel_sync_on(void) { if (g_texel_on < 0) { const char *e = getenv("DM_GFX_VT_ATOMIC"); g_texel_on = e && atoi(e) ? 1 : 0; LOG("[nvn] DM_GFX_VT_ATOMIC=%d (WriteTexels vs partial re-upload exclusion)", g_texel_on); } return g_texel_on; }
+void nvn_texel_lock(void) { pthread_mutex_lock(&g_texel_mu); }
+void nvn_texel_unlock(void) { pthread_mutex_unlock(&g_texel_mu); }

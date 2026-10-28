@@ -202,6 +202,9 @@ static void force_check(void) {
     int bad = 0;
     for (unsigned i = 0; i < g_nforce; i++)
         if (!g_force_hits[i]) { LOG("强制接管条目无任何引用：%s", g_force[i].name); bad = 1; }
+#ifdef DM_GAME_DOOM   // [DOOM] the forced-takeover list was curated against D2R's imports; for Doom unreferenced entries are expected
+    if (bad) { LOG("force: 以上条目 Doom 未引用（DM_GAME_DOOM：不中止）| the entries above are not referenced by Doom (not fatal under DM_GAME_DOOM)"); return; }
+#endif
     if (bad) die("强制接管清单有误");
     LOG("force: %u 条全部命中", g_nforce);
 }

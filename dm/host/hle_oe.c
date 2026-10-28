@@ -4,6 +4,7 @@
 // nn::oe (application operating environment): on the real device the console state is queried through the am/oe services; the host gives fixed state directly.
 // oe::Initialize is in hle_sdkinit.c, not here.
 // Environment switches: DM_OPMODE=0 handheld / 1 console (default 1, corresponding to the console-mode render profile); DM_LANG=language code (default zh-Hans).
+// Portions ported from nxnative (https://github.com/seedds/nxnative) dm/host/hle_oe.c (focus handling mode), Copyright (c) 2026 seedds, MIT License. DOOM-only (DM_GAME_DOOM).
 #include "dm_cursor.h"
 #include "hle.h"
 #include "dm_uiscreen.h"
@@ -26,6 +27,13 @@ enum { MSG_FOCUS = 15, MSG_OPMODE = 30, MSG_PERFMODE = 31 };
 static pthread_mutex_t g_mq_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_mq[MQ]; static int g_mqh, g_mqn;
 static _Atomic int g_ntf_opmode, g_ntf_perfmode;          // 游戏用 Set*NotificationEnabled 打开后才推 | only pushed after the game turns it on with Set*NotificationEnabled
+#ifdef DM_GAME_DOOM
+// Focus handling mode the game set (-1: none). SDK oe::SetFocusHandlingMode turns it into am's SetFocusHandlingMode(notify, ?, suspend):
+// 0 -> (0, 0, 1), 1 -> (1, 1, 0), 2 -> (1, 0, 1), 3 -> (0, 0, 1) + out-of-focus suspending. Only 1 and 2 ask for focus notifications (message 15).
+// DOOM sets 1 (main+0x1e152e4), so it gets them.
+static _Atomic int g_focus_mode = -1;
+static int focus_notifies(void) { int m = atomic_load(&g_focus_mode); return m != 0 && m != 3; }   // no mode set: notify, as before
+#endif
 static void mq_push(uint32_t m) {
     pthread_mutex_lock(&g_mq_lock);
     // 15/30/31 是「查询当前状态」的失效通知，不是携带历史值的事件。
@@ -72,6 +80,9 @@ void dm_focus_set(int st) {
     if (st == 1) atomic_store(&g_focus_in_ns, now_ns());
     if (atomic_exchange(&g_focus, st) == st) return;
     LOG("oe 焦点状态 → %d", st);
+#ifdef DM_GAME_DOOM
+    if (!focus_notifies()) return;   // modes 0 / 3: the system suspends the game out of focus, no message 15
+#endif
     mq_push(MSG_FOCUS);
 }
 static int opmode(void) { return dm_opmode(); }
@@ -124,8 +135,21 @@ static void oe_script_start(void) {
 }
 static pthread_once_t g_oe_once = PTHREAD_ONCE_INIT;
 
-HLE_FORCE("_ZN2nn2oe20GetCurrentFocusStateEv", "前后台状态；由前端 dm_focus_set 驱动", int, h_oe_GetFocus, void) { return g_focus; }
-HLE_FORCE("_ZN2nn2oe20SetFocusHandlingModeENS0_17FocusHandlingModeE", "前后台切换策略；游戏设 1（收焦点通知），宿主按通知语义实现", void, h_oe_SetFocusMode, int m) { LOG("oe::SetFocusHandlingMode %d", m); }
+HLE_FORCE("_ZN2nn2oe20GetCurrentFocusStateEv", "前后台状态；由前端 dm_focus_set 驱动", int, h_oe_GetFocus, void) {
+#ifdef DM_GAME_DOOM
+    { static int last = -1; int f = g_focus; if (f != last) { LOG("oe::GetCurrentFocusState -> %d", f); last = f; } }
+#endif
+    return g_focus; }
+HLE_FORCE("_ZN2nn2oe20SetFocusHandlingModeENS0_17FocusHandlingModeE", "前后台切换策略；游戏设 1（收焦点通知），宿主按通知语义实现", void, h_oe_SetFocusMode, int m) {
+#ifdef DM_GAME_DOOM
+    atomic_store(&g_focus_mode, m);
+    LOG("oe::SetFocusHandlingMode %d (%s)", m, focus_notifies() ? "focus notifications" : "suspended out of focus, no focus notifications");
+    // The system tells an application that asked for focus notifications its initial focus state (message 15) right away.
+    if (focus_notifies()) mq_push(MSG_FOCUS);
+#else
+    LOG("oe::SetFocusHandlingMode %d", m);
+#endif
+}
 
 // 通知：返回 bool（w0），宿主没有系统通知
 // ---------- 3D 内部渲染比例 ----------
@@ -302,6 +326,9 @@ void dm_3d_scale_hot(int hot) { (void)hot; }   // 过热不再直接降档（改
 static _Atomic float g_scale3d_cur = 1.0f;
 float dm_3d_scale_cur(void) { return atomic_load(&g_scale3d_cur); }
 static void scale3d_tick(void) {
+#ifdef DM_GAME_DOOM   // [DOOM] the 3D render scale lives in D2R's renderer (main+0x31e0848 / main+0x8582f0): not applicable
+    return;
+#else
     static float want_cfg = -1, cur = 1.0f; static module_t *main;
     if (want_cfg < 0) {
         want_cfg = s3_cfg();
@@ -321,6 +348,7 @@ static void scale3d_tick(void) {
     cur = want; atomic_store(&g_scale3d_cur, want);
     LOG("3D 渲染比例 %.2f：3D 目标 %ux%u，输出 %ux%u（帧 %llu）", want, *(uint32_t *)(renderer + 0xee78), *(uint32_t *)(renderer + 0xee7c),
         *(uint32_t *)(renderer + 0xee88), *(uint32_t *)(renderer + 0xee8c), (unsigned long long)dm_nvn_frame_count());
+#endif
 }
 HLE_FORCE("_ZN2nn2oe25TryPopNotificationMessageEPj", "系统通知队列；前端状态变化入队", unsigned, h_oe_TryPopMsg, uint32_t *msg) {
     scale3d_tick();
@@ -329,6 +357,9 @@ HLE_FORCE("_ZN2nn2oe25TryPopNotificationMessageEPj", "系统通知队列；前�
     int ok = g_mqn > 0;
     if (ok) { *msg = g_mq[g_mqh]; g_mqh = (g_mqh + 1) % MQ; g_mqn--; }
     pthread_mutex_unlock(&g_mq_lock);
+#ifdef DM_GAME_DOOM
+    if (ok) LOG("oe::TryPopNotificationMessage -> %u", *msg);
+#endif
     // 分辨率参数位在线程槽里，游戏在取通知的线程上读它们来改出图尺寸（收到 31「性能模式变化」时，main+0xe10ddc 起；30 只更新一个标志）。
     // 读的时机：处理函数每次进来、第一条通知取到之后读一次（0xe10d5c / 0xe10d60），后面循环里再取到的通知用的还是这次读的值。所以每取走一条都把此刻该给的值写进当前线程的槽——
     // 只在取走 31 时写不够：31 排在别的通知（如焦点 15）后面时，参数位在取 15 之后就读过了（iOS 包：前端没切成 16:9，Mac 宿主那局 31 正好排第一）。
@@ -336,9 +367,13 @@ HLE_FORCE("_ZN2nn2oe25TryPopNotificationMessageEPj", "系统通知队列；前�
     // When they are read: each time the handler is entered, once after the first notification is fetched (0xe10d5c / 0xe10d60), and notifications fetched later in the loop still use the values from that read. So every time one is taken, the value due at this moment is written into the current thread's slot --
     // writing only when 31 is taken is not enough: when 31 is queued behind another notification (e.g. focus 15), the parameter bits have already been read after fetching 15 (iOS app: the front end did not switch to 16:9, in the Mac host run 31 happened to be queued first).
     if (ok) for (int i = 0; i < 2; i++) if (g_keyres[i]) pthread_setspecific(g_keyres[i], (void *)dm_game_res(i));
+#ifndef DM_GAME_DOOM   // [DOOM] dm_uiscreen.c (reads D2R main+0x211da38) is not built
     if (ok && *msg == MSG_PERFMODE) dm_uiscreen_res_reread();
+#endif
     if (ok) LOG("oe 通知被游戏取走：%u", *msg);   // 状态变化很少，逐条打不刷屏 | state changes are rare, printing each one does not flood the log
-    if (ok && (*msg == MSG_OPMODE || *msg == MSG_PERFMODE)) dm_ui_gen_bump(*msg == MSG_OPMODE ? DM_UIGEN_OPMODE : DM_UIGEN_PERFMODE);   // 界面代号（dm_cursor.h） | UI generation (dm_cursor.h)
+#ifndef DM_GAME_DOOM   // [DOOM] dm_cursor.c (D2R UI) is not built
+    if (ok && (*msg == MSG_OPMODE || *msg == MSG_PERFMODE)) dm_ui_gen_bump(*msg == MSG_OPMODE ? DM_UIGEN_OPMODE : DM_UIGEN_PERFMODE);
+#endif   // 界面代号（dm_cursor.h） | UI generation (dm_cursor.h)
     return ok;
 }
 // bool 参数：Switch 调用方不扩展，声明成 unsigned 只看低 8 位
@@ -349,10 +384,49 @@ HLE_FORCE("_ZN2nn2oe44SetPerformanceModeChangedNotificationEnabledEb", "性能�
 
 // nn::settings::LanguageCode = struct { char string[8]; }，8 字节按值返回在 x0
 // nn::settings::LanguageCode = struct { char string[8]; }, 8 bytes returned by value in x0
+#ifdef DM_GAME_DOOM
+// [DOOM] The console only ever reports one of its own language codes (nn::settings::Language order, as LanguageCode::Make: ja, en-US, fr, de, it,
+// es, zh-CN, ko, nl, pt, ru, zh-TW, en-GB, fr-CA, es-419, zh-Hans, zh-Hant, pt-BR). DM_LANG comes from Android's Locale.toLanguageTag()
+// (jni_android.c: "ru-RU", "de-DE", "zh-Hans-CN", "es-MX", ...), so it is mapped onto that set. DOOM compares the result with
+// LanguageCode::Make(0, 2, 13, 5, 14, 3, 4, 10, 9, 16, 12, 1) (main+0x1e16920); anything else takes its default branch. Default en-US.
+// A code that already is a Switch code (DM_LANG=zh-CN etc.) passes through unchanged.
+static void lang_to_switch(const char *tag, char out[8]) {
+    static const char *const sw[] = {"ja", "en-US", "fr", "de", "it", "es", "zh-CN", "ko", "nl", "pt", "ru", "zh-TW", "en-GB", "fr-CA", "es-419", "zh-Hans", "zh-Hant", "pt-BR"};
+    char t[32] = {0}; size_t n = 0;
+    for (const char *p = tag; *p && n < sizeof t - 1; p++) t[n++] = *p == '_' ? '-' : *p;   // POSIX "ru_RU" too
+    const char *c = NULL;
+    for (size_t i = 0; i < sizeof sw / sizeof *sw; i++) if (!strcmp(t, sw[i])) c = sw[i];
+    if (!c) {
+        char lang[4] = {0}; size_t k = strcspn(t, "-"); if (k > 3) k = 3; memcpy(lang, t, k);
+        for (int i = 0; lang[i]; i++) lang[i] = (char)(lang[i] | 0x20);
+        const char *rest = t + strcspn(t, "-");
+#define HAS(x) (strstr(rest, x) != NULL)
+        if (!strcmp(lang, "ja")) c = "ja";
+        else if (!strcmp(lang, "en")) c = HAS("-GB") || HAS("-IE") || HAS("-AU") || HAS("-NZ") || HAS("-IN") || HAS("-ZA") ? "en-GB" : "en-US";
+        else if (!strcmp(lang, "fr")) c = HAS("-CA") ? "fr-CA" : "fr";
+        else if (!strcmp(lang, "de")) c = "de";
+        else if (!strcmp(lang, "it")) c = "it";
+        else if (!strcmp(lang, "es")) c = rest[0] && !HAS("-ES") ? "es-419" : "es";
+        else if (!strcmp(lang, "zh")) c = HAS("Hant") || HAS("-TW") || HAS("-HK") || HAS("-MO") ? "zh-Hant" : "zh-Hans";
+        else if (!strcmp(lang, "ko")) c = "ko";
+        else if (!strcmp(lang, "nl")) c = "nl";
+        else if (!strcmp(lang, "pt")) c = HAS("-BR") ? "pt-BR" : "pt";
+        else if (!strcmp(lang, "ru")) c = "ru";
+        else c = "en-US";
+#undef HAS
+    }
+    memset(out, 0, 8); strncpy(out, c, 7);
+}
+#endif
 HLE_FORCE("_ZN2nn2oe18GetDesiredLanguageEv", "系统语言查询；按 DM_LANG 给值", uint64_t, h_oe_GetLang, void) {
     const char *e = getenv("DM_LANG");
     char code[8] = {0};
+#ifdef DM_GAME_DOOM
+    lang_to_switch(e && *e ? e : "en-US", code);
+    static int once; if (!once++) LOG("oe::GetDesiredLanguage: %s (DM_LANG %s)", code, e ? e : "unset");
+#else
     strncpy(code, e ? e : "zh-Hans", sizeof code - 1);
+#endif
     uint64_t v; memcpy(&v, code, 8);
     return v;
 }

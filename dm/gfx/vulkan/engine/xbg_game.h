@@ -40,6 +40,9 @@ int xbg_game_initialize(const xbg_game_config *config,char *error,size_t error_b
  * or VkPhysicalDeviceVulkan12Features.samplerMirrorClampToEdge enabled (1.2+).
  * Supported-but-not-enabled is false. Default false; existing config ABI intact. */
 int xbg_game_set_sampler_mirror_clamp_to_edge(VkBool32 enabled);
+/* Same contract for VK_EXT_sampler_filter_minmax / VkPhysicalDeviceVulkan12Features.samplerFilterMinmax: true only if actually
+ * enabled on the logical device. Enables NVN min/max sampler reduction (formats with the MINMAX feature); default false = average. */
+int xbg_game_set_sampler_filter_minmax(VkBool32 enabled);
 /* CPU访问事件前解析覆盖该地址的延后SignalEvent。
  * Resolve deferred SignalEvents covering this address before CPU event access. */
 void xbg_game_event_read(const void *addr);

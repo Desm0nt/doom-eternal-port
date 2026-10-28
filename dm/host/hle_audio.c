@@ -43,7 +43,19 @@ static void sem_down(dm_sem s) { while (sem_wait(s)) {} }
 static void sem_free(dm_sem s) { sem_destroy(s); free(s); }
 #endif
 #include <stdatomic.h>
+#include <errno.h>
 #include <unistd.h>
+#include <time.h>
+// Timed wait on the release semaphore (dm_pcmout_wait); a timeout or a spurious return is fine, the caller checks again
+static void sem_down_ms(dm_sem s, int ms) {
+#ifdef __APPLE__
+    dispatch_semaphore_wait(s, dispatch_time(DISPATCH_TIME_NOW, (int64_t)ms * 1000000));
+#else
+    struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl);
+    dl.tv_nsec += (long)ms * 1000000L; dl.tv_sec += dl.tv_nsec / 1000000000L; dl.tv_nsec %= 1000000000L;
+    while (sem_timedwait(s, &dl) && errno == EINTR) {}
+#endif
+}
 
 enum { FMT_PCM16 = 2, STATE_STARTED = 0, STATE_STOPPED = 1, RATE = 48000 };
 
@@ -66,6 +78,8 @@ typedef struct {
     pthread_t notify_th; _Atomic int notify_run, notify_pending, notify_armed;
     _Atomic uint64_t notify_ns;        // 最近一次「有缓冲释放、要通知」的时刻（量通知线程被叫醒的延迟） | Time of the most recent "buffer released, needs notifying" event (to measure the notification thread's wake-up latency)
     int dry;                           // 这次声卡回调里待播队列空了（在播放态）= 一次欠载（断音） | The pending playback queue was empty in this audio callback (while playing) = one underrun (audio dropout)
+    dm_audio_fill_fn src; void *src_ctx;
+    dm_sem rel_sem;                    // host PCM outputs only (dm_pcmout_open): posted for each released block, so a producer blocks instead of polling   // 宿主音源（DOOM AudioRenderer 混音器）：非空时样本由它现算，不走客体缓冲队列 | Host source (DOOM AudioRenderer mixer): when set, samples come from it instead of the guest buffer queue
 } aout;
 
 // 打开中的输出登记表：前端生命周期（切后台）一次性暂停 / 恢复
@@ -133,6 +147,11 @@ static void *event_notify(void *p) {
 // 从待播队列取 n 字节交给出声端；整块播完就挪到已释放并通知普通线程。
 // Take n bytes from the pending queue and hand them to the output side; once a whole block has played, move it to released and notify the ordinary thread.
 static void pull(aout *a, uint8_t *dst, uint64_t n) {
+    if (a->src) {   // 宿主音源：播放态现算，其余静音 | Host source: rendered on demand while started, silence otherwise
+        if (atomic_load_explicit(&a->state, memory_order_acquire) == STATE_STARTED) a->src(a->src_ctx, (int16_t *)dst, (unsigned)(n / (2u * (unsigned)a->ch)));
+        else memset(dst, 0, n);
+        return;
+    }
     int released = 0;
     uint32_t qh = atomic_load_explicit(&a->q_head, memory_order_relaxed);
     while (n) {
@@ -153,7 +172,7 @@ static void pull(aout *a, uint8_t *dst, uint64_t n) {
             a->pos = 0; released = 1;
         }
     }
-    if (released) notify_release(a);
+    if (released) { notify_release(a); if (a->rel_sem) sem_up(a->rel_sem); }
 }
 
 static _Atomic uint64_t g_render_calls;   // 声卡回调累计（生命周期验证：恢复后须继续增长） | Cumulative sound card callbacks (lifecycle verification: must keep growing after resume)
@@ -422,6 +441,7 @@ HLE_FORCE("_ZN2nn5audio13CloseAudioOutEPNS0_8AudioOutE", "关闭音频输出", v
     pthread_mutex_unlock(&g_aos_lock);
     if (a->au) dev_close(a);
     sem_free(a->notify_sem);
+    if (a->rel_sem) sem_free(a->rel_sem);
     free(a->mixbuf); pthread_mutex_destroy(&a->m); free(a);
 }
 HLE_FORCE("_ZN2nn5audio16GetAudioOutStateEPKNS0_8AudioOutE", "播放状态", int, h_au_State, const void *g) { return atomic_load_explicit(&ao(g)->state, memory_order_acquire); }
@@ -485,3 +505,39 @@ void dm_audio_suspend(int on) {
     }
     pthread_mutex_unlock(&g_aos_lock);
 }
+
+// ---- 给其他 HLE 文件用的入口 | Entry points for other HLE files ----
+// OpenAudioOut 的宿主实现（DOOM 的 OpenDefaultAudioOut 转到这里）
+// Host implementation of OpenAudioOut (DOOM's OpenDefaultAudioOut forwards here)
+Result dm_audio_open_out(void *g, void *ev, const char *name, const void *param) { return h_au_Open(g, ev, name, param); }
+// 宿主音源输出：与 AudioOut 同一条出声路径（AAudio / 静音接收端 / 5.1 下混 / 切后台），样本由 fill 回调现算。
+// fill 在声卡回调线程（或静音接收端线程）上调，一次只有一个线程。返回的句柄只给下面三个函数用。
+// Host source output: the same output path as AudioOut (AAudio / silent sink / 5.1 downmix / backgrounding), samples rendered by the fill callback.
+// fill is called on the audio callback thread (or the silent sink thread), one thread at a time. The returned handle is only for the three functions below.
+void *dm_audio_source_open(int ch, dm_audio_fill_fn fill, void *ctx, const char *name) {
+    void *key = malloc(16); if (!key) die("audio source key");
+    int32_t param[2] = { RATE, ch };   // AudioOutParameter：采样率 + 声道数（低 16 位） | AudioOutParameter: sample rate + channel count (low 16 bits)
+    h_au_Open(key, NULL, name, (const uint8_t *)param);
+    aout *a = ao(key); a->src_ctx = ctx; a->src = fill;
+    return key;
+}
+void dm_audio_source_start(void *h) { h_au_Start(h); }
+void dm_audio_source_stop(void *h) { h_au_Stop(h); }
+void dm_audio_source_close(void *h) { h_au_Close(h); free(h); }
+
+// Host PCM output (nxnative dm/host/hle_audio.c dm_pcmout_*, Copyright (c) 2026 seedds, MIT): an AudioOut the host feeds itself with
+// AudioOutBuffer-shaped blocks ({ptr, cap, size}) of 48 kHz int16 interleaved PCM; same output path (AAudio / silent sink /
+// backgrounding). The producer appends blocks, takes released ones back and sleeps in dm_pcmout_wait until the output releases one,
+// so its pacing follows the sound card clock (hle_audren.c: the SDK's own audio renderer)
+void *dm_pcmout_open(int ch) {
+    void *key = malloc(16); if (!key) die("pcm out key");
+    int32_t param[2] = { RATE, ch };
+    h_au_Open(key, NULL, "HostPcmOut", (const uint8_t *)param);
+    ao(key)->rel_sem = sem_new();
+    return key;
+}
+void dm_pcmout_wait(void *k, int ms) { sem_down_ms(ao(k)->rel_sem, ms); }
+void dm_pcmout_start(void *k) { h_au_Start(k); }
+void dm_pcmout_close(void *k) { h_au_Close(k); free(k); }
+int dm_pcmout_append(void *k, void *b) { return (int)h_au_Append(k, b); }
+void *dm_pcmout_released(void *k) { return h_au_Released(k); }

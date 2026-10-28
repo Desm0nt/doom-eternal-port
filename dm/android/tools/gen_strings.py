@@ -8,7 +8,7 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 
-def generate(output):
+def generate(output, app_name=None):
     dm = Path(__file__).resolve().parents[2]
     spec = importlib.util.spec_from_file_location("dm_i18n", dm / "ios/tools/dm_i18n.py")
     table = importlib.util.module_from_spec(spec)
@@ -19,7 +19,8 @@ def generate(output):
     for folder, column in (("values", 2), ("values-zh", 1)):
         lines = ['<?xml version="1.0" encoding="utf-8"?>', '<resources>']
         for row in rows:
-            value = escape(row[column]).replace("\\", "\\\\").replace("'", "\\'").replace('"', '\\"').replace("\n", "\\n")
+            text = app_name if app_name and row[0] == "dmAndroidName" else row[column]   # per-game launcher name (e.g. DOOM Mobile)
+            value = escape(text).replace("\\", "\\\\").replace("'", "\\'").replace('"', '\\"').replace("\n", "\\n")
             # 多参数C格式由Java显式格式化，避免资源编译器误判非位置参数。
             # Java formats shared multi-argument C strings explicitly; skip Android's positional-format check.
             attribute = ' formatted="false"' if row[0] in {"dmHudLife", "dmHudMana", "dmAndroidHudLevel"} else ''
@@ -33,4 +34,6 @@ def generate(output):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    generate(parser.parse_args().output)
+    parser.add_argument("--app-name", help="override the launcher name (per-game builds)")
+    args = parser.parse_args()
+    generate(args.output, args.app_name)

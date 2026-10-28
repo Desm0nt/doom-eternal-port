@@ -8,6 +8,8 @@
 // 同步对象 = 提交栅栏值，等待只在 GPU 完成后放行。
 // 每个实现都按 nvn_protos.h 的原型做编译期签名检查（NVNboolean 参数按 uint32_t 收、只看低 8 位）。
 // 环境开关：DM_NVN_FRAMES=N 前 N 帧逐帧打印调用表（默认 3）；DM_NVN_TSV=路径 每帧调用表与计时写 TSV（DM_NVN_TSV_CALLS=0 只写计时）；DM_SLOWFRAME=1 只把掉帧的逐帧分项写进日志；DM_NVN_LOG=1 记对象创建。
+// Portions ported from nxnative (https://github.com/seedds/nxnative) dm/gfx/nvn/hle_nvn.c (DM_GAME_DOOM block: swizzle / depth-stencil mode /
+// reduction state, QueueAcquireTexture, FenceSync, ClearBuffer, command-memory getters), Copyright (c) 2026 seedds, MIT License.
 // NVN interface layer: takes over the nvnBootstrapLoader imported by main; the NVN driver in sdk is not executed at all.
 // All 523 NVN names return counting thunks (nvn_thunks.S), and the thunks forward to the implementations here:
 //   - those with semantics (device / memory pools / textures and samplers / queue / window / sync / events / command buffer memory) are implemented per NVN semantics, and the objects are real;
@@ -29,6 +31,10 @@
 #include "nvn_adaptive_pace.h"
 #include "../../host/front.h"
 #include "nvn_dirty.h"
+#include "../tex/nvn_deswizzle.h"
+#ifdef DM_GAME_DOOM
+#include "../vulkan/engine/xbg_draw_plan.h"   // xbg_draw_call record (OP_X_DRAW_CALL)
+#endif
 #include <mach/mach_time.h>
 #include <mach/mach.h>
 #include <TargetConditionals.h>
@@ -99,8 +105,56 @@ static void nvn_init_slots(void) {
     g_nsem = hit;
 }
 
+#ifdef DM_GAME_DOOM
+// DM_NVN_COUNT=1 (bring-up): every 10 s log the NVN functions called most since the last report, independent of
+// presents, so a loop that never reaches nvnQueuePresentTexture can be identified.
+static void *nvn_count_thread(void *arg) {
+    (void)arg; static uint64_t last[NVN_NFUNC], prev[NVN_NFUNC];
+    for (;;) {
+        sleep(10);
+        unsigned top[12] = {0}; uint64_t d[NVN_NFUNC];
+        for (unsigned i = 0; i < NVN_NFUNC; i++) { uint64_t c = atomic_load(&nvn_slot[i].cnt); d[i] = c - last[i]; last[i] = c; }
+        char line[1200]; int n = snprintf(line, sizeof line, "[nvn] calls/10s:");
+        for (int k = 0; k < 12; k++) {
+            unsigned best = 0; uint64_t bv = 0;
+            for (unsigned i = 0; i < NVN_NFUNC; i++) if (d[i] > bv) { bv = d[i]; best = i; }
+            if (!bv) break;
+            top[k] = best; d[best] = 0;
+            n += snprintf(line + n, sizeof line - (size_t)n, " %s=%llu", nvn_names[best] + 3, (unsigned long long)bv);
+            if (n >= (int)sizeof line) break;
+        }
+        (void)top; LOG("%s", line);
+        // [DOOM] texture / copy / compute / barrier traffic of the same window, however rare (virtual texturing page uploads,
+        // page table updates, feedback readback): every such function called in the window
+        n = snprintf(line, sizeof line, "[nvn] tex/copy/compute/10s:");
+        for (unsigned i = 0; i < NVN_NFUNC && n < (int)sizeof line - 64; i++) {
+            const char *nm = nvn_names[i]; uint64_t c = atomic_load(&nvn_slot[i].cnt) - prev[i]; prev[i] += c;
+            if (c && (strstr(nm, "Copy") || strstr(nm, "Texels") || strstr(nm, "Dispatch") || strstr(nm, "Barrier") || strstr(nm, "Invalidate")
+                      || strstr(nm, "Downsample") || strstr(nm, "Resolve") || strstr(nm, "Discard") || strstr(nm, "ClearTexture") || strstr(nm, "MemoryPoolFlush")))
+                n += snprintf(line + n, sizeof line - (size_t)n, " %s=%llu", nm + 3, (unsigned long long)c);
+        }
+        LOG("%s", line);
+        n = snprintf(line, sizeof line, "[nvn] totals:");
+        for (unsigned i = 0; i < NVN_NFUNC && n < (int)sizeof line - 64; i++) {
+            const char *nm = nvn_names[i]; uint64_t c = atomic_load(&nvn_slot[i].cnt);
+            if (c && (strstr(nm, "Sync") || strstr(nm, "Acquire") || strstr(nm, "Present") || strstr(nm, "Submit") || strstr(nm, "Flush") || strstr(nm, "Finish")))
+                n += snprintf(line + n, sizeof line - (size_t)n, " %s=%llu", nm + 3, (unsigned long long)c);
+        }
+        LOG("%s", line);
+    }
+    return NULL;
+}
+static void nvn_count_start(void) {
+    static int started; if (started || !getenv("DM_NVN_COUNT")) return; started = 1;
+    pthread_t t; if (!pthread_create(&t, NULL, nvn_count_thread, NULL)) pthread_detach(t);
+}
+#endif
+
 static void *nvn_lookup(const char *name) {
     nvn_init_slots();
+#ifdef DM_GAME_DOOM
+    nvn_count_start();
+#endif
     for (unsigned i = 0; i < NVN_NFUNC; i++)
         if (!strcmp(nvn_names[i], name)) return nvn_thunk[i];
     LOG("【红】NVN 取址未知名字：%s", name ? name : "(null)");
@@ -204,9 +258,11 @@ int nvn_pool_flags(const void *addr, size_t len) {
     pthread_mutex_unlock(&g_pool_flags_mu);
     return f;
 }
+void xbg_zc_pool_map(void *p, size_t n);
 NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBuilder *b) {
     const pool_builder_t *s = (const pool_builder_t *)b; pool_t *o = (pool_t *)p;
     o->magic = MAGIC('P', 'O', 'O', 'L'); o->flags = s->flags; o->mem = s->mem; o->size = s->size;
+    if (o->mem) xbg_zc_pool_map(o->mem, o->size);   // [DOOM] zero-copy guest memory (xbg_game.cpp zc, DM_GFX_ZEROCOPY)
     if (o->mem) { mtl_pool_add(o->mem, o->size); nvn_dirty_add_range(o->mem, o->size); pool_flags_add(p,o->mem, o->size, o->flags); }
     if (!o->mem && !(o->flags & 0x200)) LOG("【红】MemoryPoolInitialize 非虚拟池没有存储 flags=%#x size=%#llx", o->flags, o->size);
     OLOG("MemoryPool %p mem=%p size=%#llx flags=%#x", (void *)p, (void *)o->mem, o->size, o->flags);
@@ -346,6 +402,9 @@ NVN(nvnTextureInitialize, NVNboolean, NVNtexture *t, const NVNtextureBuilder *b)
     memset(o, 0, sizeof *o);
     o->magic = MAGIC('T', 'E', 'X', 0); o->d = s->d; o->pool = s->pool; o->off = s->off;
     o->has_layout = s->has_layout; memcpy(o->layout, s->layout, 8);
+#ifdef DM_GAME_DOOM
+    o->set_swz = s->set_swz; o->stencil = s->stencil; o->swz = s->swz;
+#endif
     nvn_tex_layout(&o->d, &o->L);
     o->mem = s->pool && s->pool->mem ? s->pool->mem + s->off : NULL;
     o->serial = nvn_new_serial();
@@ -467,9 +526,47 @@ static void gw_report(void) {
         sn / 300.0, hit / 300.0, an / 300.0, sns / 300e6, sn ? (double)lag / sn : 0, en / 300.0, ens / 300e6);
 }
 static int x_wait_sub(uint64_t sub, uint64_t timeout);
+#ifndef __OHOS__
+// [Android] Fence of the last present (p0) and of the one before (p1), set in nvnQueuePresentTexture. A SyncWait target is
+// classed by frame age: 0 = <= p1 (two+ frames old), 1 = (p1, p0] (the frame just presented), 2 = > p0 (frame being built).
+// DOOM polls SyncWait ~400k times a second ([nvn] calls/10s SyncWait=3.8-4.1M) and frame time = translation + GPU, i.e. it
+// spins on the newest presented frame; these knobs (all default off = old behaviour) attack that:
+//  DM_NVN_GW_STATS=1  log per class: calls, not-done results, spin span until satisfied (ms/frame), every 300 frames.
+//  DM_NVN_SYNC_LAG=1  a wait on class 1 waits for p1 instead (BOTWRecompAndroid 82b71e2 "sync lag", +10% there): the GPU
+//                     renders frame N while the game records N+1. The target's commands must still be translated (command
+//                     memory reuse). Risk: GPU reads guest memory in place (zero-copy) one frame longer and CPU readbacks
+//                     are one frame older -> A/B also with DM_GFX_ZEROCOPY=0.
+//  DM_NVN_POLL_US=N   a poll (timeout 0) that is not done sleeps N us before returning: the spinning game thread stops
+//                     hammering the engine lock / vkGetFenceStatus and leaves CPU power budget to the GPU on the SoC.
+static _Atomic uint64_t g_pf0, g_pf1;
+static int gw_env(const char *name) { const char *e = getenv(name); return e ? atoi(e) : 0; }
+static int g_gw_on = -1, g_sync_lag, g_poll_us;
+static _Atomic uint64_t g_gwa_calls[3], g_gwa_notdone[3], g_gwa_span_ns[3], g_gwa_lagged;
+static void gwa_report(void) {
+    static _Atomic uint64_t last; uint64_t f = dm_nvn_frame_count(), l = atomic_load(&last); if (f < l + 300 || !atomic_compare_exchange_strong(&last, &l, f)) return;
+    double n = l ? (double)(f - l) : 300.0; uint64_t c[3], nd[3], sp[3];
+    for (int i = 0; i < 3; i++) { c[i] = atomic_exchange(&g_gwa_calls[i], 0); nd[i] = atomic_exchange(&g_gwa_notdone[i], 0); sp[i] = atomic_exchange(&g_gwa_span_ns[i], 0); }
+    LOG("[nvn] GW per frame: old calls=%.0f notdone=%.0f span_ms=%.2f | last calls=%.0f notdone=%.0f span_ms=%.2f | cur calls=%.0f notdone=%.0f span_ms=%.2f | lagged=%.2f lag=%d poll_us=%d",
+        c[0] / n, nd[0] / n, sp[0] / n / 1e6, c[1] / n, nd[1] / n, sp[1] / n / 1e6, c[2] / n, nd[2] / n, sp[2] / n / 1e6, atomic_exchange(&g_gwa_lagged, 0) / n, g_sync_lag, g_poll_us);
+}
+#endif
 NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
     const sync_t *o = (const sync_t *)s;
+#ifdef DM_GAME_DOOM
+    if (!o->fenced) {   // bring-up: name the never-fenced sync and the game call site once per sync
+        static const void *seen[16]; static int nseen;
+        int k = 0; while (k < nseen && seen[k] != s) k++;
+        if (k == nseen && nseen < 16) { seen[nseen++] = s; const void *ra = __builtin_return_address(0); module_t *m = module_of(ra);
+            LOG("[nvn] SyncWait on never-fenced sync %p magic %#x timeout %llu from %s+%#llx", (const void *)s, o->magic, (unsigned long long)timeout, m ? m->name : "?", m ? (unsigned long long)((const uint8_t *)ra - m->base) : (unsigned long long)(uintptr_t)ra); }
+    }
+#endif
+#ifdef DM_GAME_DOOM
+    // A sync is a syncpoint threshold; a freshly initialised one has threshold 0, which is already reached, so waiting on
+    // a never-fenced sync succeeds at once (DOOM polls its previous-frame sync before the first frame was ever fenced).
+    if (!o->fenced) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
+#else
     if (!o->fenced) return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
+#endif
 #ifdef __OHOS__   // 鸿蒙：先在翻译队列上等目标提交译完再问 GPU，并记等待统计（其他平台保持原逻辑）| HarmonyOS: wait on the translation queue for the target submit first, then ask the GPU, with wait statistics (other platforms keep the original logic)
     atomic_fetch_add(&g_gw_sync_n, 1); atomic_fetch_add(&g_gw_sync_lag, x_fence() - o->fence); if ((const void *)s == g_acq_sync) atomic_fetch_add(&g_gw_acq_n, 1); gw_report();
     if (mtl_wait(o->fence, 0)) { atomic_fetch_add(&g_gw_sync_hit, 1); return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED; }
@@ -480,8 +577,28 @@ NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
     atomic_fetch_add(&g_gw_sync_ns, now_ns() - t0); XTRACE_END();
     return ok ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
 #else
-    if (mtl_wait(o->fence, 0)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
-    return mtl_wait(o->fence, timeout) ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
+    if (g_gw_on < 0) { g_sync_lag = gw_env("DM_NVN_SYNC_LAG"); g_poll_us = gw_env("DM_NVN_POLL_US"); g_gw_on = gw_env("DM_NVN_GW_STATS") || g_sync_lag || g_poll_us > 0;
+                       if (g_gw_on) LOG("[nvn] SyncWait knobs: stats=1 lag=%d poll_us=%d", g_sync_lag, g_poll_us); }
+    if (!g_gw_on) {   // default: unchanged
+        if (mtl_wait(o->fence, 0)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
+        return mtl_wait(o->fence, timeout) ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
+    }
+    uint64_t f = o->fence, p0 = atomic_load(&g_pf0), p1 = atomic_load(&g_pf1); int cls = p1 && f <= p1 ? 0 : p0 && f <= p0 ? 1 : 2;
+    atomic_fetch_add(&g_gwa_calls[cls], 1); gwa_report();
+    // Spin span: from the first not-done call on (sync, fence) to the call that sees it done, per waiting thread.
+    static _Thread_local const void *sp_sync; static _Thread_local uint64_t sp_fence, sp_t0; static _Thread_local int sp_cls;
+    if (cls == 1 && g_sync_lag && p1) {
+        if (!x_wait_sub(f, timeout)) { atomic_fetch_add(&g_gwa_notdone[cls], 1); return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED; }   // still being translated
+        f = p1; atomic_fetch_add(&g_gwa_lagged, 1);
+    }
+    int ok = mtl_wait(f, 0), immediate = ok;
+    if (!ok && timeout) ok = mtl_wait(f, timeout);
+    if (ok) { if (sp_sync == (const void *)s && sp_fence == o->fence) { atomic_fetch_add(&g_gwa_span_ns[sp_cls], now_ns() - sp_t0); sp_sync = NULL; }
+              return immediate ? NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED : NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED; }
+    atomic_fetch_add(&g_gwa_notdone[cls], 1);
+    if (sp_sync != (const void *)s || sp_fence != o->fence) { sp_sync = s; sp_fence = o->fence; sp_t0 = now_ns(); sp_cls = cls; }
+    if (!timeout && g_poll_us > 0) usleep((useconds_t)g_poll_us);
+    return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
 #endif
 }
 // CPU 访问事件前解析覆盖该地址的延后 SignalEvent（安卓 Vulkan 后端 dm/gfx/vulkan/nvn_vk.c 给强定义）。这里是空的弱定义、不是弱声明：
@@ -579,6 +696,9 @@ static void cmd_new_segment(cmd_t *o, uint8_t *mem, size_t n) {
     uint8_t *start = align8(mem), *end = mem + n;
     if (o->recording && o->cur) { if (cs_on() && o->end > o->cur) { pthread_mutex_lock(&g_cs_mu); g_cs.waste += (uint64_t)(o->end - o->cur); pthread_mutex_unlock(&g_cs_mu); } put_hdr(o->cur, OP_JUMP, 16); memcpy(o->cur + 8, &start, 8); }
     o->cur = start; o->end = end;
+#ifdef DM_GAME_DOOM
+    o->seg = start;
+#endif
 }
 // 游戏自己的命令内存用完时的宿主补段：游戏的补内存回调在它那块命令内存池分不出来时，会拿空池（p = NULL、n = 0）调 AddCommandMemory
 //（88 级法师档开高级属性页：一帧里列表项很多，原实现在这里读 NULL+8 段错误）。我们的记录比真机 NVN 的命令大，游戏按真机用量留的预算不一定够，
@@ -696,6 +816,12 @@ NVN(nvnCommandBufferClearDepthStencil, void, NVNcommandBuffer *c, float depth, u
 }
 NVN(nvnCommandBufferSetViewports, void, NVNcommandBuffer *c, int first, int n, const float *v) {
     if (n < 0 || first + n > 16) { LOG("【红】SetViewports first=%d n=%d", first, n); return; }
+#ifdef DM_GAME_DOOM
+    // [DOOM] The Vulkan engine replays viewport 0 only (one viewport per pipeline): keep it, drop the others (logged once).
+    if (first > 0 || n > 1) { static int once; if (!once++) LOG("[nvn] SetViewports first=%d n=%d: only viewport 0 is replayed", first, n); }
+    if (first > 0 || n < 1) return;
+    n = 1;
+#endif
     p_viewports *r = REC(c, OP_VIEWPORTS, p_viewports); r->first = first; r->n = n;
     for (int i = 0; i < n; i++) memcpy(r->v[i], v + 4 * i, 16);
 }
@@ -794,8 +920,13 @@ NVN(nvnCommandBufferCopyTextureToTexture, void, NVNcommandBuffer *c, const NVNte
     p_copy_t2t *o = REC(c, OP_COPY_T2T, p_copy_t2t); o->src = snap_tex(s); o->dst = snap_tex(d);
     copy_view(&o->sv, &o->has_sv, sv); copy_view(&o->dv, &o->has_dv, dv); o->sr = *sr; o->dr = *dr; o->flags = flags;
 }
-NVN(nvnCommandBufferSetCopyRowStride, void, NVNcommandBuffer *c, ptrdiff_t st) { REC(c, OP_COPY_STRIDE, p_copy_stride)->stride = st; }
-NVN(nvnCommandBufferSetCopyImageStride, void, NVNcommandBuffer *c, ptrdiff_t st) { REC(c, OP_COPY_IMAGE_STRIDE, p_copy_stride)->stride = st; }
+#ifdef DM_GAME_DOOM
+#define COPY_STRIDE_NOTE(c, f, st) (CB(c)->f = (int64_t)(st))   // [DOOM] GetCopyRowStride / GetCopyImageStride read them back
+#else
+#define COPY_STRIDE_NOTE(c, f, st) ((void)0)
+#endif
+NVN(nvnCommandBufferSetCopyRowStride, void, NVNcommandBuffer *c, ptrdiff_t st) { REC(c, OP_COPY_STRIDE, p_copy_stride)->stride = st; COPY_STRIDE_NOTE(c, row_stride, st); }
+NVN(nvnCommandBufferSetCopyImageStride, void, NVNcommandBuffer *c, ptrdiff_t st) { REC(c, OP_COPY_IMAGE_STRIDE, p_copy_stride)->stride = st; COPY_STRIDE_NOTE(c, image_stride, st); }
 NVN(nvnCommandBufferSetBlendColor, void, NVNcommandBuffer *c, const float *v) { memcpy(REC(c, OP_BLEND_COLOR, p_blend_color)->rgba, v, 16); }
 
 // ---------- 状态对象：就地打包（nvn_obj.h） ----------
@@ -1048,6 +1179,10 @@ static uint64_t x_present_ticket(uint64_t job) {   // 出图任务执行完后�
     if (lost) { static int red; if (!red++) LOG("【红】翻译队列：出图任务 %llu 的票号已被覆盖（票号表 %d 项不够），这次取图不等出图线程", (unsigned long long)job, XTK); }
     return tk;
 }
+#ifdef DM_GAME_DOOM
+static _Atomic int g_fs_seen;
+static void fs_scan(const uint8_t *pc, uint64_t fence, int depth);
+#endif
 NVN(nvnQueueSubmitCommands, void, NVNqueue *q, int n, const NVNcommandHandle *h) {
     gfx_enter();
     ((queue_t *)q)->submits++;
@@ -1055,6 +1190,11 @@ NVN(nvnQueueSubmitCommands, void, NVNqueue *q, int n, const NVNcommandHandle *h)
     if (n > 0) memcpy(j.h, h, (size_t)n * sizeof *h);
     j.host = mtl_host_latch();
     x_push(&j);
+#ifdef DM_GAME_DOOM
+    // [DOOM] nvnCommandBufferFenceSync records: fence their syncs with this submit (j.sub, set by x_push). The game's handle array is
+    // still ours during the call (the queued copy may already be freed by the translation thread).
+    if (atomic_load(&g_fs_seen)) for (int i = 0; i < n; i++) fs_scan((const uint8_t *)(uintptr_t)h[i], j.sub, 0);
+#endif
     gfx_leave();
 }
 
@@ -1066,8 +1206,22 @@ NVN(nvnQueueSubmitCommands, void, NVNqueue *q, int n, const NVNcommandHandle *h)
 // so they go to unimplemented stubs (red when called), to avoid silently missing draws if they are ever really called.
 static void nvn_nop(void) {}
 static const char *const g_nops[] = {
+#ifndef DM_GAME_DOOM   // [DOOM] recorded for real (hle_nvn.c DOOM block: OP_X_DISPATCH_INDIRECT / OP_X_DEPTH_BOUNDS)
     "nvnCommandBufferDispatchComputeIndirect",
     "nvnCommandBufferSetDepthBounds",
+#else   // [DOOM] debug markers / labels, tiled-cache and compression hints, zcull save/restore: no GPU-visible effect on the host
+    "nvnCommandBufferInsertDebugMarker", "nvnCommandBufferInsertDebugMarkerStatic", "nvnCommandBufferPushDebugGroup",
+    "nvnCommandBufferPushDebugGroupStatic", "nvnCommandBufferPopDebugGroupId", "nvnCommandBufferSetDebugLabel",
+    "nvnCommandBufferSetTiledCacheAction", "nvnCommandBufferSetTiledCacheTileSize", "nvnCommandBufferSetColorReductionEnable",
+    "nvnCommandBufferSetColorReductionThresholds", "nvnCommandBufferSaveZCullData", "nvnCommandBufferRestoreZCullData",
+    "nvnCommandBufferDiscardColor", "nvnCommandBufferDiscardDepthStencil", "nvnCommandBufferSetSubpixelPrecisionBias",
+    "nvnCommandBufferSetConservativeRasterDilate", "nvnCommandBufferSetStencilCullCriteria", "nvnCommandBufferBindCoverageModulationTable",
+    "nvnCommandBufferResolveDepthBuffer",
+    "nvnDeviceSetDebugLabel", "nvnDeviceSetIntermediateShaderCache", "nvnDeviceApplyDeferredFinalizes",
+    "nvnMemoryPoolSetDebugLabel", "nvnMemoryPoolInvalidateMappedRange", "nvnTexturePoolSetDebugLabel", "nvnSamplerPoolSetDebugLabel",
+    "nvnTextureSetDebugLabel", "nvnSamplerSetDebugLabel", "nvnProgramSetDebugLabel", "nvnSyncSetDebugLabel", "nvnQueueSetDebugLabel",
+    "nvnWindowSetDebugLabel", "nvnTextureFlushTexels", "nvnQueueBuilderSetQueuePriority", "nvnQueueResetMemoryUsageCounts",
+#endif
     "nvnCommandBufferWaitSync",    // 每帧 1 次。GPU 侧等一个同步对象，不是 CPU 读回（CPU 等 GPU 走 nvnSyncWait，已按栅栏真等）。同步对象只有两种来源： | 1 time per frame. A GPU-side wait on a sync object, not a CPU readback (CPU waits on the GPU via nvnSyncWait, which already truly waits on the fence). Sync objects have only two sources:
                                    // QueueFenceSync 与 WindowAcquireTexture，栅栏值都取「记录时已提交的最大值」，含 WaitSync 的命令缓冲必在其后提交到同一条队列。
                                    // 翻译层只有一条 Metal 队列（游戏各帧与出图都提交到它）：Metal 4 每个编码器开头都设「等队列上此前全部阶段」的屏障，
@@ -1169,7 +1323,11 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
     // The previous present of this texture has not yet been processed by the present thread (display cannot keep up, a whole swapchain round behind): wait for it to be returned, then hand it to the game to draw
     uint64_t tk = *idx < 4 ? o->ticket[*idx] : 0;
     if (tk) { uint64_t w0 = now_ns(), rt = x_present_ticket(tk); if (rt) mtl_present_wait(rt); g_pq_wait_ns += now_ns() - w0; }   // tk 是翻译队列的出图任务号 | tk is the translation queue's present job number
-    if (s) { ((sync_t *)s)->fenced = 1; ((sync_t *)s)->fence = x_fence(); g_acq_sync = s; }   // 交换链贴图在此前的提交完成后可用 | The swapchain texture becomes available once the commits before this point have completed
+    // [DOOM] The acquire sync is fenced at the texture's last present (as nx2android 1c6177d, MIT): fenced at all work so far,
+    // a game that waits on it right after presenting waited for its whole frame on the GPU, so the GPU never ran one frame while
+    // the next was recorded. DM_NVN_ACQ_NOW=1: the old fence (all work so far).
+    if (s) { static int acq_now = -1; if (acq_now < 0) { const char *an = getenv("DM_NVN_ACQ_NOW"); acq_now = an && atoi(an); }
+             ((sync_t *)s)->fenced = 1; ((sync_t *)s)->fence = acq_now || *idx >= 4 || !o->done[*idx] ? x_fence() : o->done[*idx]; g_acq_sync = s; }   // 交换链贴图在此前的提交完成后可用 | The swapchain texture becomes available once the commits before this point have completed
     return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS;
 }
 
@@ -1236,6 +1394,22 @@ static void tpush(int k, double v) { g_tw[k][g_tn[k]++ % TWIN] = v; }
 // Thermal attribution (iOS DM_HEAT): per-frame GPU milliseconds are kept in a separate ring, taking the mean / p95 "since the last read" (at most the last HRN frames), without interfering with the timing summary's 300-frame window
 #define HRN 1024
 static double g_hr[HRN]; static uint64_t g_hn, g_hn_read;
+// [DOOM] On-screen frame counter (DoomPadView via jni nativeFrameStats): every 0.5 s of presents -> fps, mean / max frame interval
+// and mean GPU time of the frames completed in that window.
+static _Atomic float g_fs[4]; static double g_fs_gsum; static unsigned g_fs_gn;
+static void fstat_present(void) {
+    static int64_t last, win0; static unsigned n; static double sum, mx;
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); int64_t t = ts.tv_sec * 1000000000LL + ts.tv_nsec;
+    if (last) { double ms = (t - last) / 1e6; sum += ms; if (ms > mx) mx = ms; n++; }
+    last = t; if (!win0) win0 = t;
+    if (t - win0 >= 500000000LL && n) {
+        atomic_store(&g_fs[0], (float)(n * 1e9 / (t - win0))); atomic_store(&g_fs[1], (float)(sum / n)); atomic_store(&g_fs[2], (float)mx);
+        atomic_store(&g_fs[3], g_fs_gn ? (float)(g_fs_gsum / g_fs_gn) : -1.f);
+        win0 = t; n = 0; sum = mx = 0; g_fs_gsum = 0; g_fs_gn = 0;
+    }
+}
+void dm_frame_stats(float out[4]) { for (int i = 0; i < 4; i++) out[i] = atomic_load(&g_fs[i]); }
+
 static int dcmp(const void *a, const void *b);
 void nvn_gpu_recent(double *avg, double *p95, unsigned *n) {
     uint64_t hi = g_hn, lo = g_hn_read > hi ? hi : g_hn_read; if (hi - lo > HRN) lo = hi - HRN; g_hn_read = hi;
@@ -1474,6 +1648,9 @@ static uint64_t present_period(const win_t *o) {
 int (*g_nvn_loadscreen_up)(void);   // 宿主登记：读取画面此刻是否开着（diag.c 订阅界面消息时填；图形单测里为空 = 不设闸） | host registration: whether the loading screen is up right now (filled in when diag.c subscribes to UI messages; null in graphics unit tests = no gate)
 NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     (void)q; win_t *o = (win_t *)w; o->presents++;
+#ifdef DM_GAME_DOOM
+    if (o->presents == 1 || o->presents % 300 == 0) LOG("[nvn] present #%llu (texture %d)", (unsigned long long)o->presents, idx);   // bring-up heartbeat
+#endif
     static uint64_t prev_in, prev_out, prev_pass, prev_draw;
     // 第一次进局的读取画面：后台管线预热没跑完就在这里等它（读取画面多停一会儿），进局后不在提交线程现编管线。预热早已完成时一次判断即过
     // Loading screen on first entering a run: if the background pipeline warm-up has not finished, wait for it here (the loading screen stays a bit longer), so that after entering the run no pipelines are compiled on the fly on the submit thread. When warm-up finished long ago this passes with a single check
@@ -1484,7 +1661,11 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     uint64_t t0 = now_ns();
     if (idx >= 0 && idx < o->ntex && idx < 4) {   // 只入队，立即返回；ticket 存翻译队列的任务号 | Enqueue only and return at once; ticket holds the translation queue's job number
         xjob j = {XJ_PRESENT, 0, NULL, snap_tex(o->tex[idx]), present_period(o) / 1e9}; memcpy(j.crop, o->crop, sizeof j.crop);
-        o->ticket[idx] = x_push(&j); }
+        o->ticket[idx] = x_push(&j); o->done[idx] = x_fence();
+#ifndef __OHOS__
+        atomic_store(&g_pf1, atomic_load(&g_pf0)); atomic_store(&g_pf0, o->done[idx]);   // frame-age classes for nvnSyncWait (DM_NVN_SYNC_LAG / GW stats)
+#endif
+    }
     gfx_leave();
     atomic_fetch_add(&g_nvn_ns, now_ns() - t0);
     uint64_t f = g_frame, ps, dr; mtl_stats(&ps, &dr);
@@ -1557,7 +1738,8 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         trow(f, "@sub_wall_ms", atomic_exchange(&g_sub_wall_ns, 0) / 1e6); trow(f, "@sub_cpu_ms", atomic_exchange(&g_sub_cpu_ns, 0) / 1e6); trow(f, "@sub_instr", (double)atomic_exchange(&g_sub_instr, 0));
     } else atomic_store(&g_nvn_ns, 0);
     g_acq_wait_ns = g_pq_wait_ns = 0;
-    if (f >= 8) { double g = mtl_gpu_ms(f - 8); if (g >= 0) { tpush(3, g); trow(f - 8, "@gpu_ms", g); g_hr[g_hn++ % HRN] = g; }   // GPU 时间滞后 8 帧取（已完成） | GPU time is taken 8 frames late (already completed)
+    fstat_present();
+    if (f >= 8) { double g = mtl_gpu_ms(f - 8); if (g >= 0) { tpush(3, g); trow(f - 8, "@gpu_ms", g); g_hr[g_hn++ % HRN] = g; g_fs_gsum += g; g_fs_gn++; }   // GPU 时间滞后 8 帧取（已完成） | GPU time is taken 8 frames late (already completed)
         { lf_rec *r = &g_lf[(f - 8) % LFN];   // 长帧日志（缺省开，DM_LONGFRAME=0 关）：整帧 > 20 ms 或 GPU > 16.7 ms、且明显高于近况，才打一行 | long-frame log (on by default, DM_LONGFRAME=0 turns it off): a line is printed only when the whole frame > 20 ms or GPU > 16.7 ms, and it is clearly above recent conditions
           static int on = -1; if (on < 0) { const char *e = getenv("DM_LONGFRAME"); on = !(e && !strcmp(e, "0")); }
           // 「长」是相对近况说的：稳定跑在 30 帧（菜单 / 无窗口宿主）或持续过载时每帧都 > 20 ms，那不是长帧，不刷屏——要比近 16 帧的滑动均值高出四成才算
@@ -1603,3 +1785,431 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     if (f >= 8 && slow_on()) slow_emit(f - 8);
     prev_out = now_ns();
 }
+
+#ifdef DM_GAME_DOOM
+// ---------- DOOM: NVN entry points the D2R renderer never used ----------
+// GPU addresses are host pointers (see nvnMemoryPoolGetBufferAddress), so a buffer is just {pool, offset, size}.
+typedef struct { NVNdevice *dev; pool_t *pool; int64_t off; uint64_t size; } buf_builder_t;   FITS(buf_builder_t, NVNbufferBuilder);
+typedef struct { uint32_t magic; pool_t *pool; int64_t off; uint64_t size; uint8_t *mem; } buf_t;  FITS(buf_t, NVNbuffer);
+NVN(nvnBufferBuilderSetDefaults, void, NVNbufferBuilder *b) { NVNdevice *d = ((buf_builder_t *)b)->dev; memset(b, 0, sizeof(buf_builder_t)); ((buf_builder_t *)b)->dev = d; }
+NVN(nvnBufferBuilderSetDevice, void, NVNbufferBuilder *b, NVNdevice *d) { ((buf_builder_t *)b)->dev = d; }
+NVN(nvnBufferBuilderSetStorage, void, NVNbufferBuilder *b, NVNmemoryPool *p, ptrdiff_t off, size_t n) {
+    buf_builder_t *s = (buf_builder_t *)b; s->pool = (pool_t *)p; s->off = off; s->size = n;
+}
+NVN(nvnBufferBuilderGetMemoryOffset, ptrdiff_t, const NVNbufferBuilder *b) { return ((const buf_builder_t *)b)->off; }
+NVN(nvnBufferBuilderGetSize, size_t, const NVNbufferBuilder *b) { return ((const buf_builder_t *)b)->size; }
+NVN(nvnBufferInitialize, NVNboolean, NVNbuffer *buf, const NVNbufferBuilder *b) {
+    const buf_builder_t *s = (const buf_builder_t *)b; buf_t *o = (buf_t *)buf;
+    if (!s->pool || !s->pool->mem || s->off < 0 || (uint64_t)s->off + s->size > s->pool->size) {
+        LOG("【红】BufferInitialize: storage outside its pool (pool=%p off=%#llx size=%#llx)", (void *)s->pool, (long long)s->off, (unsigned long long)s->size);
+        return 0;
+    }
+    o->magic = MAGIC('B', 'U', 'F', 'F'); o->pool = s->pool; o->off = s->off; o->size = s->size; o->mem = s->pool->mem + s->off;
+    OLOG("Buffer %p mem=%p size=%#llx", (void *)buf, (void *)o->mem, (unsigned long long)o->size);
+    return 1;
+}
+NVN(nvnBufferSetDebugLabel, void, NVNbuffer *b, const char *l) { (void)b; (void)l; }
+NVN(nvnBufferFinalize, void, NVNbuffer *b) { ((buf_t *)b)->magic = 0; }
+NVN(nvnBufferMap, void *, const NVNbuffer *b) { return ((const buf_t *)b)->mem; }
+NVN(nvnBufferGetAddress, NVNbufferAddress, const NVNbuffer *b) { return (NVNbufferAddress)((const buf_t *)b)->mem; }
+NVN(nvnBufferFlushMappedRange, void, const NVNbuffer *b, ptrdiff_t off, size_t n) { (void)b; (void)off; (void)n; }
+NVN(nvnBufferInvalidateMappedRange, void, const NVNbuffer *b, ptrdiff_t off, size_t n) { (void)b; (void)off; (void)n; }
+NVN(nvnBufferGetMemoryPool, NVNmemoryPool *, const NVNbuffer *b) { return (NVNmemoryPool *)((const buf_t *)b)->pool; }
+NVN(nvnBufferGetMemoryOffset, ptrdiff_t, const NVNbuffer *b) { return ((const buf_t *)b)->off; }
+NVN(nvnBufferGetSize, size_t, const NVNbuffer *b) { return ((const buf_t *)b)->size; }
+
+NVN(nvnMemoryPoolMap, void *, const NVNmemoryPool *p) { return ((const pool_t *)p)->mem; }
+NVN(nvnMemoryPoolGetSize, size_t, const NVNmemoryPool *p) { return ((const pool_t *)p)->size; }
+NVN(nvnMemoryPoolGetFlags, NVNmemoryPoolFlags, const NVNmemoryPool *p) { return (NVNmemoryPoolFlags)((const pool_t *)p)->flags; }
+
+// Combined texture handle: texture index in bits 0..19, sampler index from bit 20 (same layout as the separate handles above).
+NVN(nvnDeviceGetTextureHandle, NVNtextureHandle, const NVNdevice *d, int tex, int samp) { (void)d; return (NVNtextureHandle)((uint64_t)tex | (uint64_t)samp << 20); }
+NVN(nvnTextureGetTextureAddress, NVNtextureAddress, const NVNtexture *t) { return (NVNtextureAddress)((const tex_t *)t)->mem; }
+// Images share the texture pool's index space; image handle == index (nvnDeviceGetImageHandle), so register like a texture.
+NVN(nvnTexturePoolRegisterImage, void, const NVNtexturePool *tp, int id, const NVNtexture *t, const NVNtextureView *v) { (void)tp; mtl_reg_tex(id, (const tex_t *)t, (const view_t *)v); }
+// Fast-clear colour/depth registration is a Maxwell compression hint; Vulkan clears need no registry.
+NVN(nvnDeviceRegisterFastClearColor, NVNboolean, NVNdevice *d, const float *c, NVNformat f) { (void)d; (void)c; (void)f; return 1; }
+NVN(nvnDeviceRegisterFastClearColori, NVNboolean, NVNdevice *d, const int *c, NVNformat f) { (void)d; (void)c; (void)f; return 1; }
+NVN(nvnDeviceRegisterFastClearColorui, NVNboolean, NVNdevice *d, const uint32_t *c, NVNformat f) { (void)d; (void)c; (void)f; return 1; }
+NVN(nvnDeviceRegisterFastClearDepth, NVNboolean, NVNdevice *d, float z) { (void)d; (void)z; return 1; }
+// Min/max reduction samplers (depth pyramids, Hi-Z): carried to the Vulkan sampler as VkSamplerReductionModeCreateInfo when the device
+// enabled samplerFilterMinmax (xbg_game.cpp sampler_slow), otherwise sampled as average (logged once there).
+NVN(nvnSamplerBuilderSetReductionFilter, void, NVNsamplerBuilder *b, NVNsamplerReduction r) { SB(b)->reduction = (uint8_t)(r <= NVN_SAMPLER_REDUCTION_MAX ? r : 0); }
+NVN(nvnSamplerBuilderGetReductionFilter, NVNsamplerReduction, const NVNsamplerBuilder *b) { return (NVNsamplerReduction)((const samp_builder_t *)b)->p.reduction; }
+NVN(nvnSamplerGetReductionFilter, NVNsamplerReduction, const NVNsampler *s) { return (NVNsamplerReduction)((const samp_t *)s)->p.reduction; }
+// Integer border colours: the engine only knows the canonical borders (0,0,0,0 / 0,0,0,1 / 1,1,1,1), which read the same as floats
+static void border_from_int(samp_par *o, const int32_t *c, int is_signed) {
+    for (int i = 0; i < 4; i++) o->border[i] = is_signed ? (float)c[i] : (float)(uint32_t)c[i];
+}
+NVN(nvnSamplerBuilderSetBorderColori, void, NVNsamplerBuilder *b, const int *c) { border_from_int(SB(b), c, 1); }
+NVN(nvnSamplerBuilderSetBorderColorui, void, NVNsamplerBuilder *b, const uint32_t *c) { border_from_int(SB(b), (const int32_t *)c, 0); }
+NVN(nvnSamplerBuilderGetBorderColor, void, const NVNsamplerBuilder *b, float *c) { memcpy(c, ((const samp_builder_t *)b)->p.border, 16); }
+NVN(nvnSamplerBuilderGetLodClamp, void, const NVNsamplerBuilder *b, float *lo, float *hi) { const samp_par *o = &((const samp_builder_t *)b)->p; *lo = o->lod_min; *hi = o->lod_max; }
+NVN(nvnSamplerBuilderGetLodBias, float, const NVNsamplerBuilder *b) { return ((const samp_builder_t *)b)->p.lod_bias; }
+NVN(nvnSamplerBuilderGetCompare, void, const NVNsamplerBuilder *b, NVNcompareMode *m, NVNcompareFunc *f) { const samp_par *o = &((const samp_builder_t *)b)->p; *m = (NVNcompareMode)o->cmp_mode; *f = (NVNcompareFunc)o->cmp_func; }
+NVN(nvnSamplerBuilderGetMaxAnisotropy, float, const NVNsamplerBuilder *b) { return ((const samp_builder_t *)b)->p.aniso; }
+#define SP(s) (&((const samp_t *)(s))->p)
+NVN(nvnSamplerGetMinMagFilter, void, const NVNsampler *s, NVNminFilter *mi, NVNmagFilter *ma) { *mi = (NVNminFilter)SP(s)->minf; *ma = (NVNmagFilter)SP(s)->magf; }
+NVN(nvnSamplerGetWrapMode, void, const NVNsampler *s, NVNwrapMode *a, NVNwrapMode *b, NVNwrapMode *c) { *a = (NVNwrapMode)SP(s)->ws; *b = (NVNwrapMode)SP(s)->wt; *c = (NVNwrapMode)SP(s)->wr; }
+NVN(nvnSamplerGetLodClamp, void, const NVNsampler *s, float *lo, float *hi) { *lo = SP(s)->lod_min; *hi = SP(s)->lod_max; }
+NVN(nvnSamplerGetLodBias, float, const NVNsampler *s) { return SP(s)->lod_bias; }
+NVN(nvnSamplerGetCompare, void, const NVNsampler *s, NVNcompareMode *m, NVNcompareFunc *f) { *m = (NVNcompareMode)SP(s)->cmp_mode; *f = (NVNcompareFunc)SP(s)->cmp_func; }
+NVN(nvnSamplerGetBorderColor, void, const NVNsampler *s, float *c) { memcpy(c, SP(s)->border, 16); }
+NVN(nvnSamplerGetMaxAnisotropy, float, const NVNsampler *s) { return SP(s)->aniso; }
+NVN(nvnSamplerCompare, NVNboolean, const NVNsampler *a, const NVNsampler *b) { return !memcmp(SP(a), SP(b), sizeof(samp_par)); }
+NVN(nvnSamplerPoolRegisterSamplerBuilder, void, const NVNsamplerPool *sp, int id, const NVNsamplerBuilder *b) { (void)sp; mtl_reg_samp(id, &((const samp_builder_t *)b)->p); }
+NVN(nvnSamplerPoolGetMemoryPool, const NVNmemoryPool *, const NVNsamplerPool *sp) { return (const NVNmemoryPool *)((const dpool_t *)sp)->pool; }
+NVN(nvnSamplerPoolGetMemoryOffset, ptrdiff_t, const NVNsamplerPool *sp) { return (ptrdiff_t)((const dpool_t *)sp)->off; }
+NVN(nvnSamplerPoolGetSize, int, const NVNsamplerPool *sp) { return ((const dpool_t *)sp)->n; }
+NVN(nvnTexturePoolGetMemoryPool, const NVNmemoryPool *, const NVNtexturePool *tp) { return (const NVNmemoryPool *)((const dpool_t *)tp)->pool; }
+NVN(nvnTexturePoolGetMemoryOffset, ptrdiff_t, const NVNtexturePool *tp) { return (ptrdiff_t)((const dpool_t *)tp)->off; }
+NVN(nvnTexturePoolGetSize, int, const NVNtexturePool *tp) { return ((const dpool_t *)tp)->n; }
+
+// Component swizzle / depth-stencil sampling mode: stored on the texture (builder) and on views, applied by the Vulkan engine as
+// VkImageViewCreateInfo.components / the stencil aspect (xbg_game.cpp Image::view). A view's swizzle replaces the texture's own.
+// (Same model as nxnative dm/gfx/nvn/hle_nvn.c TextureBuilderSetSwizzle / TextureViewSetSwizzle.)
+#define SWZ_IDENTITY (2u | 3u << 3 | 4u << 6 | 5u << 9)
+static unsigned tex_swz(const tex_t *t) { return t->set_swz ? t->swz : SWZ_IDENTITY; }
+NVN(nvnTextureBuilderSetSwizzle, void, NVNtextureBuilder *b, NVNtextureSwizzle r, NVNtextureSwizzle g, NVNtextureSwizzle bl, NVNtextureSwizzle a) {
+    tex_builder_t *o = TB(b); o->swz = (uint16_t)((r & 7) | (g & 7) << 3 | (bl & 7) << 6 | (a & 7) << 9); o->set_swz = o->swz != SWZ_IDENTITY;
+}
+NVN(nvnTextureBuilderSetDepthStencilMode, void, NVNtextureBuilder *b, NVNtextureDepthStencilMode m) { TB(b)->stencil = m == NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL; }
+NVN(nvnTextureGetSwizzle, void, const NVNtexture *t, NVNtextureSwizzle *r, NVNtextureSwizzle *g, NVNtextureSwizzle *b, NVNtextureSwizzle *a) {
+    unsigned w = tex_swz(CTX(t));
+    if (r) *r = (NVNtextureSwizzle)(w & 7);
+    if (g) *g = (NVNtextureSwizzle)(w >> 3 & 7);
+    if (b) *b = (NVNtextureSwizzle)(w >> 6 & 7);
+    if (a) *a = (NVNtextureSwizzle)(w >> 9 & 7);
+}
+NVN(nvnTextureGetDepthStencilMode, NVNtextureDepthStencilMode, const NVNtexture *t) { return CTX(t)->stencil ? NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL : NVN_TEXTURE_DEPTH_STENCIL_MODE_DEPTH; }
+NVN(nvnTextureViewSetSwizzle, void, NVNtextureView *v, NVNtextureSwizzle r, NVNtextureSwizzle g, NVNtextureSwizzle bl, NVNtextureSwizzle a) {
+    view_t *w = VW(v); w->set_swizzle = 1; w->swz[0] = (uint8_t)r; w->swz[1] = (uint8_t)g; w->swz[2] = (uint8_t)bl; w->swz[3] = (uint8_t)a;
+}
+NVN(nvnTextureViewSetDepthStencilMode, void, NVNtextureView *v, NVNtextureDepthStencilMode m) { VW(v)->set_dsmode = 1; VW(v)->dsmode = m == NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL; }
+NVN(nvnTextureViewGetSwizzle, NVNboolean, const NVNtextureView *v, NVNtextureSwizzle *r, NVNtextureSwizzle *g, NVNtextureSwizzle *b, NVNtextureSwizzle *a) {
+    const view_t *w = (const view_t *)v; NVNtextureSwizzle *o[4] = {r, g, b, a};
+    for (int c = 0; c < 4; c++) if (o[c]) *o[c] = (NVNtextureSwizzle)(w->set_swizzle ? w->swz[c] : NVN_TEXTURE_SWIZZLE_R + c);
+    return w->set_swizzle;
+}
+NVN(nvnTextureViewGetDepthStencilMode, NVNboolean, const NVNtextureView *v, NVNtextureDepthStencilMode *m) {
+    const view_t *w = (const view_t *)v; if (m) *m = (NVNtextureDepthStencilMode)w->dsmode; return w->set_dsmode;
+}
+NVN(nvnTextureViewGetLevels, NVNboolean, const NVNtextureView *v, int *base, int *n) { const view_t *w = (const view_t *)v; *base = w->base_level; *n = w->nlevels; return w->set_levels; }
+NVN(nvnTextureViewGetFormat, NVNboolean, const NVNtextureView *v, NVNformat *f) { const view_t *w = (const view_t *)v; *f = (NVNformat)w->format; return w->set_format; }
+NVN(nvnTextureViewGetTarget, NVNboolean, const NVNtextureView *v, NVNtextureTarget *t) { const view_t *w = (const view_t *)v; *t = (NVNtextureTarget)w->target; return w->set_target; }
+NVN(nvnTextureBuilderSetSize3D, void, NVNtextureBuilder *b, int w, int h, int dp) { TB(b)->d.width = w; TB(b)->d.height = h; TB(b)->d.depth = dp; }
+NVN(nvnTextureBuilderSetSize2D, void, NVNtextureBuilder *b, int w, int h) { TB(b)->d.width = w; TB(b)->d.height = h; TB(b)->d.depth = 1; }
+#define CTB(b) ((const tex_builder_t *)(b))
+NVN(nvnTextureBuilderGetTarget, NVNtextureTarget, const NVNtextureBuilder *b) { return (NVNtextureTarget)CTB(b)->d.target; }
+NVN(nvnTextureBuilderGetWidth, int, const NVNtextureBuilder *b) { return (int)CTB(b)->d.width; }
+NVN(nvnTextureBuilderGetHeight, int, const NVNtextureBuilder *b) { return (int)CTB(b)->d.height; }
+NVN(nvnTextureBuilderGetDepth, int, const NVNtextureBuilder *b) { return (int)CTB(b)->d.depth; }
+NVN(nvnTextureBuilderGetLevels, int, const NVNtextureBuilder *b) { return (int)CTB(b)->d.levels; }
+NVN(nvnTextureBuilderGetFormat, NVNformat, const NVNtextureBuilder *b) { return (NVNformat)CTB(b)->d.format; }
+NVN(nvnTextureBuilderGetSamples, int, const NVNtextureBuilder *b) { return (int)CTB(b)->d.samples; }
+NVN(nvnTextureBuilderGetStride, ptrdiff_t, const NVNtextureBuilder *b) { return (ptrdiff_t)CTB(b)->d.stride; }
+NVN_NOPROTO(nvnTextureBuilderGetMemoryPool, const NVNmemoryPool *, const NVNtextureBuilder *b) { return (const NVNmemoryPool *)CTB(b)->pool; }
+NVN(nvnTextureBuilderGetMemoryOffset, ptrdiff_t, const NVNtextureBuilder *b) { return (ptrdiff_t)CTB(b)->off; }
+NVN(nvnTextureBuilderGetDepthStencilMode, NVNtextureDepthStencilMode, const NVNtextureBuilder *b) { return CTB(b)->stencil ? NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL : NVN_TEXTURE_DEPTH_STENCIL_MODE_DEPTH; }
+NVN_NOPROTO(nvnTextureBuilderGetDevice, const NVNdevice *, const NVNtextureBuilder *b) { return CTB(b)->dev; }
+NVN(nvnTextureBuilderGetZCullStorageSize, size_t, const NVNtextureBuilder *b) { (void)b; return 0; }   // no zcull on the host
+NVN(nvnTextureGetTarget, NVNtextureTarget, const NVNtexture *t) { return (NVNtextureTarget)CTX(t)->d.target; }
+NVN(nvnTextureGetFormat, NVNformat, const NVNtexture *t) { return (NVNformat)CTX(t)->d.format; }
+NVN(nvnTextureGetSamples, int, const NVNtexture *t) { return (int)CTX(t)->d.samples; }
+NVN(nvnTextureGetStride, ptrdiff_t, const NVNtexture *t) { return (ptrdiff_t)CTX(t)->d.stride; }
+NVN_NOPROTO(nvnTextureGetMemoryPool, const NVNmemoryPool *, const NVNtexture *t) { return (const NVNmemoryPool *)CTX(t)->pool; }
+NVN(nvnTextureGetMemoryOffset, ptrdiff_t, const NVNtexture *t) { return (ptrdiff_t)CTX(t)->off; }
+NVN(nvnTextureGetZCullStorageSize, size_t, const NVNtexture *t) { (void)t; return 0; }
+NVN(nvnTextureGetLevels, int, const NVNtexture *t) { return (int)((const tex_t *)t)->d.levels; }
+// CPU texel upload into the texture's own storage (block-linear or pitch-linear), one block at a time; the written storage
+// range is announced to dirty tracking first so the renderer re-uploads it.
+static void write_texels(const tex_t *o, const view_t *v, const NVNcopyRegion *r, const uint8_t *src, ptrdiff_t row, ptrdiff_t img) {
+    int bw, bh, bpb = nvn_fmt_bpb(o->d.format, &bw, &bh);
+    if (!bpb || !o->mem) { LOG("【红】TextureWriteTexels: format %d / storage unsupported", o->d.format); return; }
+    uint32_t bx0 = (uint32_t)r->xoffset / bw, by0 = (uint32_t)r->yoffset / bh;
+    uint32_t nbx = (uint32_t)(r->width + bw - 1) / bw, nby = (uint32_t)(r->height + bh - 1) / bh;
+    if (!row) row = (ptrdiff_t)nbx * bpb;
+    if (!img) img = row * nby;
+    unsigned level = v && v->set_levels ? (unsigned)v->base_level : 0, layer0 = v && v->set_layers ? (unsigned)v->min_layer : 0;
+    int is3d = o->d.target == NVN_TEXTURE_TARGET_3D;
+    unsigned nz = (unsigned)(r->depth > 0 ? r->depth : 1);
+    for (unsigned k = 0; k < nz; k++) {
+        unsigned layer = is3d ? layer0 : layer0 + (unsigned)r->zoffset + k, z = is3d ? (unsigned)r->zoffset + k : 0;
+        const uint8_t *s = src + (ptrdiff_t)k * img;
+        if (o->d.flags & NVN_TEXTURE_FLAGS_LINEAR) {
+            uint8_t *base = o->mem + nvn_tex_level_offset(&o->d, level) + (uint64_t)layer * o->L.layer_size;
+            for (uint32_t y = 0; y < nby; y++) {
+                uint8_t *dst = base + (uint64_t)(by0 + y) * o->d.stride + (uint64_t)bx0 * bpb;
+                dm_guest_write_prepare(dst, (size_t)nbx * bpb); memcpy(dst, s + y * row, (size_t)nbx * bpb);
+            }
+            continue;
+        }
+        uint32_t row_bytes, rows, slices, ubpb; uint64_t base; unsigned tH, tD;
+        if (nvn_deswizzle_geom(&o->d, level, layer, &row_bytes, &rows, &slices, &base, &tH, &tD, &ubpb)) { LOG("【红】TextureWriteTexels: layout unsupported"); return; }
+        uint8_t *lvl = o->mem + base;
+        {   // [DOOM] unprotect only the GOB blocks the rectangle touches (was the whole level: 89 MB / ~21k pages per VT page write)
+            const uint64_t block = 512ull << (tH + tD); const uint32_t brows = 8u << tH;
+            for (uint32_t y = by0 - by0 % brows; y < by0 + nby; y += brows) {
+                uint32_t yy = y < by0 ? by0 : y;
+                uint64_t lo = nvn_bl_offset(bx0 * bpb, yy, z, row_bytes, rows, tH, tD) & ~(block - 1);
+                uint64_t hi = (nvn_bl_offset((bx0 + nbx - 1) * bpb, yy, z, row_bytes, rows, tH, tD) | (block - 1)) + 1;
+                dm_guest_write_prepare(lvl + lo, (size_t)(hi - lo));
+            }
+        }
+        for (uint32_t y = 0; y < nby; y++)
+            for (uint32_t x = 0; x < nbx; x++)
+                memcpy(lvl + nvn_bl_offset((bx0 + x) * bpb, by0 + y, z, row_bytes, rows, tH, tD), s + y * row + (ptrdiff_t)x * bpb, (size_t)bpb);
+    }
+}
+// DM_GFX_VT_ATOMIC=1: the whole write (unprotect + memcpy) excludes the renderer's protect + partial re-upload (nvn_dirty.h).
+NVN(nvnTextureWriteTexels, void, const NVNtexture *t, const NVNtextureView *v, const NVNcopyRegion *r, const void *src) {
+    x_drain(); int lk = nvn_texel_sync_on(); if (lk) nvn_texel_lock(); write_texels(CTX(t), (const view_t *)v, r, src, 0, 0); if (lk) nvn_texel_unlock();
+}
+NVN(nvnTextureWriteTexelsStrided, void, const NVNtexture *t, const NVNtextureView *v, const NVNcopyRegion *r, const void *src, ptrdiff_t row, ptrdiff_t img) {
+    x_drain(); int lk = nvn_texel_sync_on(); if (lk) nvn_texel_lock(); write_texels(CTX(t), (const view_t *)v, r, src, row, img); if (lk) nvn_texel_unlock();
+}
+// ---------- state-object getters / setters D2R never used ----------
+NVN(nvnBlendStateGetBlendTarget, int, const NVNblendState *s) { return (int)((const blend_st *)s)->target; }
+NVN(nvnBlendStateGetBlendFunc, void, const NVNblendState *s, NVNblendFunc *sr, NVNblendFunc *dr, NVNblendFunc *sa, NVNblendFunc *da) {
+    const blend_st *o = (const blend_st *)s; *sr = (NVNblendFunc)o->src_rgb; *dr = (NVNblendFunc)o->dst_rgb; *sa = (NVNblendFunc)o->src_a; *da = (NVNblendFunc)o->dst_a;
+}
+NVN(nvnBlendStateGetBlendEquation, void, const NVNblendState *s, NVNblendEquation *er, NVNblendEquation *ea) { *er = (NVNblendEquation)((const blend_st *)s)->eq_rgb; *ea = (NVNblendEquation)((const blend_st *)s)->eq_a; }
+NVN(nvnColorStateSetLogicOp, void, NVNcolorState *s, NVNlogicOp op) { ST(color_st, s)->logic_op = op; }
+NVN(nvnColorStateSetAlphaTest, void, NVNcolorState *s, NVNalphaFunc f) {
+    ST(color_st, s)->alpha_func = f;
+    if (f != NVN_ALPHA_FUNC_ALWAYS) { static int once; if (!once++) LOG("[nvn] ColorStateSetAlphaTest %d: no fixed-function alpha test on Vulkan (shaders discard)", (int)f); }
+}
+NVN(nvnColorStateGetBlendEnable, NVNboolean, const NVNcolorState *s, int i) { return i >= 0 && i < 8 && (((const color_st *)s)->blend_en >> i & 1); }
+NVN(nvnColorStateGetLogicOp, NVNlogicOp, const NVNcolorState *s) { return (NVNlogicOp)((const color_st *)s)->logic_op; }
+NVN(nvnColorStateGetAlphaTest, NVNalphaFunc, const NVNcolorState *s) { return (NVNalphaFunc)((const color_st *)s)->alpha_func; }
+NVN(nvnChannelMaskStateGetChannelMask, void, const NVNchannelMaskState *s, int i, NVNboolean *r, NVNboolean *g, NVNboolean *b, NVNboolean *a) {
+    uint32_t m = i >= 0 && i < 8 ? ((const chmask_st *)s)->mask >> (4 * i) & 15 : 15; *r = m & 1; *g = (m >> 1) & 1; *b = (m >> 2) & 1; *a = (m >> 3) & 1;
+}
+NVN(nvnMultisampleStateSetAlphaToCoverageDither, void, NVNmultisampleState *s, uint32_t e) { ST(ms_st, s)->a2c_dither = B(e) != 0; }
+NVN(nvnMultisampleStateSetRasterSamples, void, NVNmultisampleState *s, int n) { ST(ms_st, s)->raster_samples = (uint8_t)n; }
+NVN(nvnMultisampleStateSetCoverageModulationMode, void, NVNmultisampleState *s, NVNcoverageModulationMode m) { ST(ms_st, s)->cov_mod = (uint8_t)m; }
+NVN(nvnMultisampleStateSetCoverageToColorEnable, void, NVNmultisampleState *s, uint32_t e) { ST(ms_st, s)->cov2color_en = B(e) != 0; }
+NVN(nvnMultisampleStateSetCoverageToColorOutput, void, NVNmultisampleState *s, int o) { ST(ms_st, s)->cov2color_out = (uint8_t)o; }
+NVN(nvnMultisampleStateSetSampleLocationsGridEnable, void, NVNmultisampleState *s, uint32_t e) { ST(ms_st, s)->sl_grid = B(e) != 0; }
+NVN(nvnMultisampleStateGetMultisampleEnable, NVNboolean, const NVNmultisampleState *s) { return ((const ms_st *)s)->enable; }
+NVN(nvnMultisampleStateGetSamples, int, const NVNmultisampleState *s) { return ((const ms_st *)s)->samples; }
+NVN(nvnMultisampleStateGetAlphaToCoverageEnable, NVNboolean, const NVNmultisampleState *s) { return ((const ms_st *)s)->a2c; }
+NVN(nvnMultisampleStateGetAlphaToCoverageDither, NVNboolean, const NVNmultisampleState *s) { return ((const ms_st *)s)->a2c_dither; }
+NVN(nvnMultisampleStateGetRasterSamples, int, NVNmultisampleState *s) { return ((const ms_st *)s)->raster_samples; }
+NVN(nvnMultisampleStateGetCoverageModulationMode, NVNcoverageModulationMode, const NVNmultisampleState *s) { return (NVNcoverageModulationMode)((const ms_st *)s)->cov_mod; }
+NVN(nvnMultisampleStateGetCoverageToColorEnable, NVNboolean, const NVNmultisampleState *s) { return ((const ms_st *)s)->cov2color_en; }
+NVN(nvnMultisampleStateGetCoverageToColorOutput, int, const NVNmultisampleState *s) { return ((const ms_st *)s)->cov2color_out; }
+NVN(nvnMultisampleStateGetSampleLocationsEnable, NVNboolean, const NVNmultisampleState *s) { return ((const ms_st *)s)->sl_en; }
+NVN(nvnMultisampleStateGetSampleLocationsGridEnable, NVNboolean, const NVNmultisampleState *s) { return ((const ms_st *)s)->sl_grid; }
+NVN(nvnPolygonStateGetCullFace, NVNface, const NVNpolygonState *s) { return (NVNface)((const poly_st *)s)->cull; }
+NVN(nvnPolygonStateGetFrontFace, NVNfrontFace, const NVNpolygonState *s) { return (NVNfrontFace)((const poly_st *)s)->front; }
+NVN(nvnPolygonStateGetPolygonMode, NVNpolygonMode, const NVNpolygonState *s) { return (NVNpolygonMode)((const poly_st *)s)->mode; }
+NVN(nvnPolygonStateGetPolygonOffsetEnables, NVNpolygonOffsetEnable, const NVNpolygonState *s) { return (NVNpolygonOffsetEnable)((const poly_st *)s)->offset_en; }
+NVN(nvnDepthStencilStateGetDepthTestEnable, NVNboolean, const NVNdepthStencilState *s) { return ((const ds_st *)s)->dt; }
+NVN(nvnDepthStencilStateGetDepthWriteEnable, NVNboolean, const NVNdepthStencilState *s) { return ((const ds_st *)s)->dw; }
+NVN(nvnDepthStencilStateGetDepthFunc, NVNdepthFunc, const NVNdepthStencilState *s) { return (NVNdepthFunc)((const ds_st *)s)->df; }
+NVN(nvnDepthStencilStateGetStencilTestEnable, NVNboolean, const NVNdepthStencilState *s) { return ((const ds_st *)s)->st; }
+NVN(nvnDepthStencilStateGetStencilFunc, NVNstencilFunc, const NVNdepthStencilState *s, NVNface f) { const ds_st *o = (const ds_st *)s; return (NVNstencilFunc)(f == NVN_FACE_BACK ? o->sf_b : o->sf_f); }
+NVN(nvnDepthStencilStateGetStencilOp, void, const NVNdepthStencilState *s, NVNface f, NVNstencilOp *fail, NVNstencilOp *zf, NVNstencilOp *zp) {
+    const ds_st *o = (const ds_st *)s; int b = f == NVN_FACE_BACK;
+    *fail = (NVNstencilOp)(b ? o->fail_b : o->fail_f); *zf = (NVNstencilOp)(b ? o->zfail_b : o->zfail_f); *zp = (NVNstencilOp)(b ? o->zpass_b : o->zpass_f);
+}
+NVN(nvnVertexAttribStateGetFormat, void, const NVNvertexAttribState *s, NVNformat *f, ptrdiff_t *off) { *f = (NVNformat)((const va_st *)s)->fmt; *off = ((const va_st *)s)->offset; }
+NVN(nvnVertexAttribStateGetStreamIndex, int, const NVNvertexAttribState *s) { return (int)((const va_st *)s)->stream; }
+NVN(nvnVertexStreamStateGetStride, ptrdiff_t, const NVNvertexStreamState *s) { return (ptrdiff_t)((const vs_st *)s)->stride; }
+NVN(nvnVertexStreamStateGetDivisor, int, const NVNvertexStreamState *s) { return (int)((const vs_st *)s)->divisor; }
+NVN(nvnSamplerBuilderGetBorderColori, void, const NVNsamplerBuilder *b, int *c) { for (int i = 0; i < 4; i++) c[i] = (int)((const samp_builder_t *)b)->p.border[i]; }
+NVN(nvnSamplerBuilderGetBorderColorui, void, const NVNsamplerBuilder *b, uint32_t *c) { for (int i = 0; i < 4; i++) c[i] = (uint32_t)((const samp_builder_t *)b)->p.border[i]; }
+NVN(nvnSamplerGetBorderColori, void, const NVNsampler *s, int *c) { for (int i = 0; i < 4; i++) c[i] = (int)SP(s)->border[i]; }
+NVN(nvnSamplerGetBorderColorui, void, const NVNsampler *s, uint32_t *c) { for (int i = 0; i < 4; i++) c[i] = (uint32_t)SP(s)->border[i]; }
+NVN(nvnTextureViewCompare, NVNboolean, const NVNtextureView *a, const NVNtextureView *b) { return !memcmp(a, b, sizeof(view_t)); }
+NVN(nvnTextureBuilderGetSwizzle, void, const NVNtextureBuilder *b, NVNtextureSwizzle *r, NVNtextureSwizzle *g, NVNtextureSwizzle *bl, NVNtextureSwizzle *a) {
+    unsigned w = CTB(b)->set_swz ? CTB(b)->swz : SWZ_IDENTITY;
+    if (r) *r = (NVNtextureSwizzle)(w & 7);
+    if (g) *g = (NVNtextureSwizzle)(w >> 3 & 7);
+    if (bl) *bl = (NVNtextureSwizzle)(w >> 6 & 7);
+    if (a) *a = (NVNtextureSwizzle)(w >> 9 & 7);
+}
+
+// ---------- device / queue / window ----------
+// Counter timestamps are NVN's 614.4 MHz ticks (384 per 625 ns; nxnative nvn_timestamp.h, MIT), written by the Vulkan engine
+// (xbg_game.cpp write_report). They were 19.2 MHz ticks: a game subtracting raw reports saw its GPU time 32x too short.
+NVN(nvnDeviceGetTimestampInNanoseconds, uint64_t, const NVNdevice *d, const NVNcounterData *c) { (void)d; return (uint64_t)((__uint128_t)c->timestamp * 625 / 384); }
+NVN(nvnDeviceGetCurrentTimestampInNanoseconds, uint64_t, const NVNdevice *d) { (void)d; return guest_ns(); }
+NVN(nvnDeviceGetTexelFetchHandle, NVNtextureHandle, const NVNdevice *d, int tex) { (void)d; return (NVNtextureHandle)(uint64_t)(uint32_t)tex; }
+NVN(nvnDeviceGetDepthMode, NVNdepthMode, const NVNdevice *d) { return (NVNdepthMode)((const dev_t_ *)d)->depth_mode; }
+NVN(nvnDeviceGetWindowOriginMode, NVNwindowOriginMode, const NVNdevice *d) { return (NVNwindowOriginMode)((const dev_t_ *)d)->origin; }
+// The older API (NVN 53): the queue waits for the texture on the GPU and no sync object is handed out; replay is in submission order,
+// so this is WindowAcquireTexture without a sync (nxnative dm/gfx/nvn/hle_nvn.c).
+NVN(nvnQueueAcquireTexture, NVNqueueAcquireTextureResult, NVNqueue *q, NVNwindow *w, int *idx) {
+    (void)q; return h_nvnWindowAcquireTexture(w, NULL, idx) == NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS ? NVN_QUEUE_ACQUIRE_TEXTURE_RESULT_SUCCESS : NVN_QUEUE_ACQUIRE_TEXTURE_RESULT_NATIVE_ERROR;
+}
+// GPU-side wait on a sync: one in-order queue, so every sync this queue fenced is already behind (see nvnCommandBufferWaitSync above)
+NVN(nvnQueueWaitSync, NVNboolean, NVNqueue *q, const NVNsync *s) { (void)q; (void)s; return 1; }
+NVN(nvnWindowGetPresentInterval, int, const NVNwindow *w) { return ((const win_t *)w)->interval; }
+NVN_NOPROTO(nvnWindowGetCrop, void, const NVNwindow *w, NVNrectangle *r) { const win_t *o = (const win_t *)w; *r = (NVNrectangle){o->crop[0], o->crop[1], o->crop[2], o->crop[3]}; }
+NVN_NOPROTO(nvnWindowSetNumActiveTextures, void, NVNwindow *w, int n) {   // all textures stay in rotation; only reported
+    if (n != ((const win_t *)w)->ntex) { static int once; if (!once++) LOG("[nvn] WindowSetNumActiveTextures %d of %d: all stay in rotation", n, ((const win_t *)w)->ntex); }
+}
+NVN_NOPROTO(nvnWindowBuilderSetNumActiveTextures, void, NVNwindowBuilder *b, int n) { (void)b; (void)n; }
+
+// ReportValue = write `v` to `addr` when the GPU reaches this point: an in-stream event in WRITE mode.
+NVN(nvnCommandBufferReportValue, void, NVNcommandBuffer *c, uint32_t v, NVNbufferAddress addr) {
+    uint8_t *p = cmd_alloc(CB(c), 24); put_hdr(p, OP_SIGNAL_EVENT, 24);
+    uint64_t a = addr; uint32_t mm = NVN_EVENT_SIGNAL_MODE_WRITE;
+    memcpy(p + 8, &a, 8); memcpy(p + 16, &mm, 4); memcpy(p + 20, &v, 4);
+}
+
+// ---------- command buffer: records D2R never needed (formats in nvn_obj.h, replay in xbg_game.cpp execute) ----------
+// Some semantics follow nxnative dm/gfx/nvn/hle_nvn.c (QueueAcquireTexture, FenceSync, ClearBuffer, the memory getters); the records are ours.
+// Combined texture handles (texture id | sampler id << 20, nvnDeviceGetTextureHandle) go into the same per-stage table as separate texture
+// handles: DOOM's shaders name combined slots 0..31 (dmsh_vk_doom.py), and the engine reads the sampler id from the handle when the
+// binding has no separate sampler slot.
+static void bind_handles_n(NVNcommandBuffer *c, int op, int st, int first, int n, const uint64_t *h) {
+    for (int k = 0; k < n; k += 32) bind_handles(c, op, st, first + k, n - k < 32 ? n - k : 32, h + k);
+}
+NVN(nvnCommandBufferBindTexture, void, NVNcommandBuffer *c, NVNshaderStage st, int i, NVNtextureHandle h) { uint64_t v = h; bind_handles(c, OP_BIND_TEX, st, i, 1, &v); }
+NVN(nvnCommandBufferBindTextures, void, NVNcommandBuffer *c, NVNshaderStage st, int first, int n, const NVNtextureHandle *h) { bind_handles_n(c, OP_BIND_TEX, st, first, n, h); }
+NVN(nvnCommandBufferBindSeparateTexture, void, NVNcommandBuffer *c, NVNshaderStage st, int i, NVNseparateTextureHandle h) { bind_handles(c, OP_BIND_TEX, st, i, 1, &h.value); }
+NVN(nvnCommandBufferBindImage, void, NVNcommandBuffer *c, NVNshaderStage st, int i, NVNimageHandle h) { uint64_t v = h; bind_handles(c, OP_BIND_IMG, st, i, 1, &v); }
+NVN(nvnCommandBufferBindVertexBuffer, void, NVNcommandBuffer *c, int i, NVNbufferAddress a, size_t n) {
+    if (i < 0 || i >= 16) { LOG("【红】BindVertexBuffer %d", i); return; }
+    p_bind_vbuf *r = RECN(c, OP_BIND_VBUF, p_bind_vbuf, r, 1); r->first = i; r->n = 1; r->r[0] = (NVNbufferRange){a, n};
+}
+NVN(nvnCommandBufferDrawElements, void, NVNcommandBuffer *c, NVNdrawPrimitive pr, NVNindexType it, int n, NVNbufferAddress ib) {
+    *REC(c, OP_DRAW_IDX, p_draw_idx) = (p_draw_idx){pr, it, n, 0, 0, 1, ib};
+}
+NVN(nvnCommandBufferDrawElementsBaseVertex, void, NVNcommandBuffer *c, NVNdrawPrimitive pr, NVNindexType it, int n, NVNbufferAddress ib, int bv) {
+    *REC(c, OP_DRAW_IDX, p_draw_idx) = (p_draw_idx){pr, it, n, bv, 0, 1, ib};
+}
+NVN(nvnCommandBufferDrawArraysInstanced, void, NVNcommandBuffer *c, NVNdrawPrimitive pr, int first, int n, int bi, int inst) {
+    *REC(c, OP_X_DRAW_CALL, xbg_draw_call) = (xbg_draw_call){pr, -1, first, n, inst, bi, 0, 0};
+}
+NVN(nvnCommandBufferDrawArraysIndirect, void, NVNcommandBuffer *c, NVNdrawPrimitive pr, NVNbufferAddress ind) {
+    *REC(c, OP_X_DRAW_INDIRECT, xbg_indirect) = (xbg_indirect){ind, 0, 0, pr, -1, 1, 0};
+}
+NVN(nvnCommandBufferDrawElementsIndirect, void, NVNcommandBuffer *c, NVNdrawPrimitive pr, NVNindexType it, NVNbufferAddress ib, NVNbufferAddress ind) {
+    *REC(c, OP_X_DRAW_INDIRECT, xbg_indirect) = (xbg_indirect){ind, 0, ib, pr, it, 1, 0};
+}
+NVN(nvnCommandBufferMultiDrawArraysIndirectCount, void, NVNcommandBuffer *c, NVNdrawPrimitive pr, NVNbufferAddress ind, NVNbufferAddress cnt, int max, ptrdiff_t stride) {
+    *REC(c, OP_X_MULTI_DRAW_INDIRECT, xbg_indirect) = (xbg_indirect){ind, cnt, 0, pr, -1, max, (int32_t)stride};
+}
+NVN(nvnCommandBufferMultiDrawElementsIndirectCount, void, NVNcommandBuffer *c, NVNdrawPrimitive pr, NVNindexType it, NVNbufferAddress ib, NVNbufferAddress ind,
+    NVNbufferAddress cnt, int max, ptrdiff_t stride) {
+    *REC(c, OP_X_MULTI_DRAW_INDIRECT, xbg_indirect) = (xbg_indirect){ind, cnt, ib, pr, it, max, (int32_t)stride};
+}
+NVN(nvnCommandBufferDispatchComputeIndirect, void, NVNcommandBuffer *c, NVNbufferAddress ind) { *REC(c, OP_X_DISPATCH_INDIRECT, uint64_t) = ind; }
+NVN(nvnCommandBufferSetPatchSize, void, NVNcommandBuffer *c, int n) { *REC(c, OP_X_PATCH_SIZE, uint32_t) = (uint32_t)n; }
+NVN(nvnCommandBufferSetDepthBounds, void, NVNcommandBuffer *c, uint32_t en, float lo, float hi) { *REC(c, OP_X_DEPTH_BOUNDS, xbg_depth_bounds) = (xbg_depth_bounds){B(en) != 0, lo, hi}; }
+// Downsample = multisample resolve into a single-sample texture
+NVN(nvnCommandBufferDownsample, void, NVNcommandBuffer *c, const NVNtexture *s, const NVNtexture *d) {
+    p_copy_t2t *o = REC(c, OP_X_RESOLVE, p_copy_t2t); o->src = snap_tex(s); o->dst = snap_tex(d);
+}
+NVN(nvnCommandBufferDownsampleTextureView, void, NVNcommandBuffer *c, const NVNtexture *s, const NVNtextureView *sv, const NVNtexture *d, const NVNtextureView *dv) {
+    p_copy_t2t *o = REC(c, OP_X_RESOLVE, p_copy_t2t); o->src = snap_tex(s); o->dst = snap_tex(d); copy_view(&o->sv, &o->has_sv, sv); copy_view(&o->dv, &o->has_dv, dv);
+}
+// Tiled variants are the same resolve for the host (no tiled cache)
+NVN(nvnCommandBufferTiledDownsample, void, NVNcommandBuffer *c, const NVNtexture *s, const NVNtexture *d) { h_nvnCommandBufferDownsample(c, s, d); }
+NVN(nvnCommandBufferTiledDownsampleTextureView, void, NVNcommandBuffer *c, const NVNtexture *s, const NVNtextureView *sv, const NVNtexture *d, const NVNtextureView *dv) { h_nvnCommandBufferDownsampleTextureView(c, s, sv, d, dv); }
+NVN(nvnCommandBufferClearColori, void, NVNcommandBuffer *c, int index, const int *v, int mask) {
+    xbg_typed_clear *r = REC(c, OP_X_TYPED_CLEAR, xbg_typed_clear); r->color.index = index; r->color.mask = mask; memcpy(r->color.rgba, v, 16); r->scalar = 1;
+}
+NVN(nvnCommandBufferClearColorui, void, NVNcommandBuffer *c, int index, const uint32_t *v, int mask) {
+    xbg_typed_clear *r = REC(c, OP_X_TYPED_CLEAR, xbg_typed_clear); r->color.index = index; r->color.mask = mask; memcpy(r->color.rgba, v, 16); r->scalar = 2;
+}
+NVN(nvnCommandBufferClearTexturei, void, NVNcommandBuffer *c, const NVNtexture *t, const NVNtextureView *v, const NVNcopyRegion *r, const int *rgba, int mask) {
+    p_clear_tex *o = REC(c, OP_CLEAR_TEX, p_clear_tex); o->tex = snap_tex(t); copy_view(&o->view, &o->has_view, v); o->r = *r; o->mask = mask; o->is_uint = 2; memcpy(o->c.u, rgba, 16);
+}
+NVN(nvnCommandBufferSetViewport, void, NVNcommandBuffer *c, int x, int y, int w, int h) {
+    p_viewports *r = REC(c, OP_VIEWPORTS, p_viewports); r->first = 0; r->n = 1; r->v[0][0] = (float)x; r->v[0][1] = (float)y; r->v[0][2] = (float)w; r->v[0][3] = (float)h; r->v[0][5] = 1.f;
+}
+NVN(nvnCommandBufferSetScissors, void, NVNcommandBuffer *c, int first, int n, const int *v) {
+    if (first > 0 || n > 1) { static int once; if (!once++) LOG("[nvn] SetScissors first=%d n=%d: only scissor 0 is replayed", first, n); }
+    if (first == 0 && n >= 1) *REC(c, OP_SCISSOR, p_scissor) = (p_scissor){v[0], v[1], v[2], v[3]};
+}
+NVN(nvnCommandBufferSetDepthRanges, void, NVNcommandBuffer *c, int first, int n, const float *v) {
+    if (first == 0 && n >= 1) *REC(c, OP_DEPTH_RANGE, p_depth_range) = (p_depth_range){v[0], v[1]};
+}
+NVN(nvnCommandBufferSetDepthClamp, void, NVNcommandBuffer *c, uint32_t en) { REC(c, OP_X_DEPTH_CLAMP, p_flag)->on = B(en) != 0; }
+NVN(nvnCommandBufferSetRasterizerDiscard, void, NVNcommandBuffer *c, uint32_t en) { REC(c, OP_X_RAST_DISCARD, p_flag)->on = B(en) != 0; }
+// Primitive restart: Vulkan only restarts on the all-ones index of the index type, and only for strip / fan topologies without
+// primitiveTopologyListRestart; the engine enables it per draw where both hold (xbg_game.cpp draw), others are reported once there.
+NVN(nvnCommandBufferSetPrimitiveRestart, void, NVNcommandBuffer *c, uint32_t en, int index) { *REC(c, OP_X_PRIM_RESTART, p_prim_restart) = (p_prim_restart){B(en) != 0, (uint32_t)index}; }
+NVN(nvnCommandBufferSetLineWidth, void, NVNcommandBuffer *c, float w) { (void)c; static int once; if (w != 1.f && !once++) LOG("[nvn] SetLineWidth %.2f ignored (1.0 used)", w); }
+NVN(nvnCommandBufferSetPointSize, void, NVNcommandBuffer *c, float w) { (void)c; static int once; if (w != 1.f && !once++) LOG("[nvn] SetPointSize %.2f ignored (shaders write gl_PointSize)", w); }
+NVN(nvnCommandBufferSetSampleMask, void, NVNcommandBuffer *c, int m) { (void)c; static int once; if ((m & 0xffff) != 0xffff && !once++) LOG("[nvn] SetSampleMask %#x ignored", m); }
+NVN(nvnCommandBufferSetAlphaRef, void, NVNcommandBuffer *c, float r) { (void)c; (void)r; }   // reported with ColorStateSetAlphaTest
+NVN(nvnCommandBufferSetRenderEnable, void, NVNcommandBuffer *c, uint32_t en) { (void)c; static int once; if (!B(en) && !once++) LOG("【红】SetRenderEnable(false): the host draws anyway"); }
+NVN(nvnCommandBufferSetRenderEnableConditional, void, NVNcommandBuffer *c, NVNconditionalRenderMode m, NVNbufferAddress a) {
+    (void)c; (void)a; static int once; if (!once++) LOG("【红】SetRenderEnableConditional mode %d: the host draws unconditionally", (int)m);
+}
+NVN(nvnCommandBufferSetViewportSwizzles, void, NVNcommandBuffer *c, int first, int n, const NVNviewportSwizzle *s) {
+    (void)c; static int once;
+    for (int i = 0; i < n && !once; i++) if (s[4 * i] != 0 || s[4 * i + 1] != 2 || s[4 * i + 2] != 4 || s[4 * i + 3] != 6) { once = 1; LOG("【红】SetViewportSwizzles (viewport %d) not identity: ignored", first + i); }
+}
+NVN(nvnCommandBufferSetConservativeRasterEnable, void, NVNcommandBuffer *c, uint32_t en) { (void)c; static int once; if (B(en) && !once++) LOG("[nvn] SetConservativeRasterEnable ignored"); }
+NVN(nvnCommandBufferClearBuffer, void, NVNcommandBuffer *c, NVNbufferAddress a, size_t n, uint32_t v) { *REC(c, OP_X_CLEAR_BUF, p_clear_buf) = (p_clear_buf){a, n, v, 0}; }
+// A fence recorded in a command buffer: the sync is fenced with the submit that carries this record (nvnQueueSubmitCommands scans for it).
+// Until then it holds a provisional "next submit" fence.
+NVN(nvnCommandBufferFenceSync, void, NVNcommandBuffer *c, NVNsync *s, NVNsyncCondition cond, int flags) {
+    (void)cond; (void)flags;
+    *REC(c, OP_X_FENCE_SYNC, sync_t *) = (sync_t *)s;
+    ((sync_t *)s)->fenced = 1; ((sync_t *)s)->fence = x_fence() + 1; atomic_store(&g_fs_seen, 1);
+}
+static void fs_scan(const uint8_t *pc, uint64_t fence, int depth) {
+    if (!pc || depth > 16) return;
+    for (unsigned guard = 0; guard < 4000000; guard++) {
+        op_hdr h; memcpy(&h, pc, 8);
+        if (h.op == OP_END) return;
+        if (h.op == OP_JUMP) { uint64_t t; memcpy(&t, pc + 8, 8); pc = (const uint8_t *)(uintptr_t)t; continue; }
+        if (h.op == OP_CALL) { uint64_t t; memcpy(&t, pc + 8, 8); fs_scan((const uint8_t *)(uintptr_t)t, fence, depth + 1); }
+        else if (h.op == OP_X_FENCE_SYNC) { sync_t *s; memcpy(&s, pc + 8, 8); if (s) { s->fence = fence; s->fenced = 1; } }
+        if (h.size < 8 || (h.size & 7)) return;
+        pc += h.size;
+    }
+}
+NVN(nvnCommandBufferCallCommands, void, NVNcommandBuffer *c, int n, const NVNcommandHandle *h) {
+    for (int i = 0; i < n; i++) { uint8_t *p = cmd_alloc(CB(c), 16); put_hdr(p, OP_CALL, 16); memcpy(p + 8, &h[i], 8); }
+}
+NVN(nvnCommandBufferGetCommandMemoryUsed, size_t, const NVNcommandBuffer *c) { const cmd_t *o = (const cmd_t *)c; return o->seg && o->cur > o->seg ? (size_t)(o->cur - o->seg) : 0; }
+NVN(nvnCommandBufferGetCommandMemoryFree, size_t, const NVNcommandBuffer *c) { const cmd_t *o = (const cmd_t *)c; return o->cur && o->end > o->cur + OP_RESERVE ? (size_t)(o->end - o->cur - OP_RESERVE) : 0; }
+NVN(nvnCommandBufferGetCommandMemorySize, size_t, const NVNcommandBuffer *c) { const cmd_t *o = (const cmd_t *)c; return o->seg && o->end > o->seg ? (size_t)(o->end - o->seg) : 0; }
+NVN(nvnCommandBufferGetControlMemoryUsed, size_t, const NVNcommandBuffer *c) { (void)c; return 0; }
+NVN(nvnCommandBufferGetControlMemoryFree, size_t, const NVNcommandBuffer *c) { (void)c; return 1u << 20; }   // control memory is not used by the host
+NVN(nvnCommandBufferGetControlMemorySize, size_t, const NVNcommandBuffer *c) { (void)c; return 1u << 20; }
+NVN(nvnCommandBufferGetMemoryCallback, PFNNVNCOMMANDBUFFERMEMORYCALLBACKPROC, const NVNcommandBuffer *c) { return ((const cmd_t *)c)->cb; }
+NVN_NOPROTO(nvnCommandBufferGetMemoryCallbackData, void *, const NVNcommandBuffer *c) { return ((const cmd_t *)c)->cb_data; }
+NVN_NOPROTO(nvnCommandBufferSetCommandMemoryCallbackEnabled, void, NVNcommandBuffer *c, uint32_t en) { (void)c; (void)en; }
+NVN(nvnCommandBufferGetCopyRowStride, ptrdiff_t, const NVNcommandBuffer *c) { return (ptrdiff_t)((const cmd_t *)c)->row_stride; }
+NVN(nvnCommandBufferGetCopyImageStride, ptrdiff_t, const NVNcommandBuffer *c) { return (ptrdiff_t)((const cmd_t *)c)->image_stride; }
+
+// ---------- builder / object getters (several header prototypes are wrong, hence NOPROTO) ----------
+NVN_NOPROTO(nvnDeviceBuilderGetFlags, int, const NVNdeviceBuilder *b) { return (int)((const dev_builder_t *)b)->flags; }
+NVN(nvnDeviceIsExternalDebuggerAttached, NVNboolean, const NVNdevice *d) { (void)d; return 0; }
+NVN(nvnDeviceGenerateDebugDomainId, NVNdebugDomainId, const NVNdevice *d, const char *name) { (void)d; (void)name; static _Atomic int n; return (NVNdebugDomainId)++n; }
+NVN_NOPROTO(nvnMemoryPoolBuilderGetDevice, const NVNdevice *, const NVNmemoryPoolBuilder *b) { return ((const pool_builder_t *)b)->dev; }
+NVN(nvnMemoryPoolBuilderGetFlags, NVNmemoryPoolFlags, const NVNmemoryPoolBuilder *b) { return (NVNmemoryPoolFlags)((const pool_builder_t *)b)->flags; }
+NVN_NOPROTO(nvnMemoryPoolBuilderGetMemory, void *, const NVNmemoryPoolBuilder *b) { return ((const pool_builder_t *)b)->mem; }
+NVN(nvnMemoryPoolBuilderGetSize, size_t, const NVNmemoryPoolBuilder *b) { return (size_t)((const pool_builder_t *)b)->size; }
+NVN_NOPROTO(nvnQueueBuilderGetDevice, const NVNdevice *, const NVNqueueBuilder *b) { return ((const queue_builder_t *)b)->dev; }
+NVN_NOPROTO(nvnQueueBuilderGetFlags, int, const NVNqueueBuilder *b) { return (int)((const queue_builder_t *)b)->flags; }
+NVN_NOPROTO(nvnQueueBuilderGetCommandMemorySize, NVNboolean, const NVNqueueBuilder *b, int *n) { *n = (int)((const queue_builder_t *)b)->cmd_sz; return 1; }
+NVN_NOPROTO(nvnQueueBuilderGetComputeMemorySize, NVNboolean, const NVNqueueBuilder *b, int *n) { *n = (int)((const queue_builder_t *)b)->comp_sz; return 1; }
+NVN_NOPROTO(nvnQueueBuilderGetControlMemorySize, NVNboolean, const NVNqueueBuilder *b, int *n) { *n = (int)((const queue_builder_t *)b)->ctl_sz; return 1; }
+NVN_NOPROTO(nvnQueueBuilderGetCommandFlushThreshold, NVNboolean, const NVNqueueBuilder *b, int *n) { *n = (int)((const queue_builder_t *)b)->flush; return 1; }
+NVN_NOPROTO(nvnQueueBuilderGetMemorySize, int, const NVNqueueBuilder *b) { return (int)((const queue_builder_t *)b)->mem_sz; }
+NVN_NOPROTO(nvnQueueBuilderGetMemory, void *, const NVNqueueBuilder *b) { return ((const queue_builder_t *)b)->mem; }
+NVN_NOPROTO(nvnWindowBuilderGetDevice, const NVNdevice *, const NVNwindowBuilder *b) { return ((const win_builder_t *)b)->dev; }
+NVN(nvnWindowBuilderGetNativeWindow, NVNnativeWindow, const NVNwindowBuilder *b) { return (NVNnativeWindow)((const win_builder_t *)b)->native; }
+NVN_NOPROTO(nvnWindowBuilderGetNumTextures, int, const NVNwindowBuilder *b) { return ((const win_builder_t *)b)->ntex; }
+NVN_NOPROTO(nvnWindowBuilderGetTexture, const NVNtexture *, const NVNwindowBuilder *b, int i) { const win_builder_t *o = (const win_builder_t *)b; return i >= 0 && i < o->ntex && i < 4 ? o->tex[i] : NULL; }
+NVN(nvnWindowBuilderGetPresentInterval, int, const NVNwindowBuilder *b) { return ((const win_builder_t *)b)->interval; }
+NVN_NOPROTO(nvnWindowBuilderGetNumActiveTextures, int, const NVNwindowBuilder *b) { return ((const win_builder_t *)b)->ntex; }
+NVN(nvnWindowGetNativeWindow, NVNnativeWindow, const NVNwindow *w) { return (NVNnativeWindow)((const win_t *)w)->native; }
+NVN_NOPROTO(nvnWindowGetNumTextures, int, const NVNwindow *w) { return ((const win_t *)w)->ntex; }
+NVN_NOPROTO(nvnWindowGetNumActiveTextures, int, const NVNwindow *w) { return ((const win_t *)w)->ntex; }
+NVN_NOPROTO(nvnEventBuilderGetStorage, const NVNmemoryPool *, const NVNeventBuilder *b, int64_t *off) { const ev_builder_t *o = (const ev_builder_t *)b; if (off) *off = o->off; return (const NVNmemoryPool *)o->pool; }
+NVN(nvnSamplerBuilderGetLodSnap, float, const NVNsamplerBuilder *b) { (void)b; return 0.f; }
+NVN_NOPROTO(nvnSamplerBuilderGetDevice, const NVNdevice *, const NVNsamplerBuilder *b) { return ((const samp_builder_t *)b)->dev; }
+NVN_NOPROTO(nvnProgramSetSampleShading, void, NVNprogram *p, int mode) { (void)p; static int once; if (mode && !once++) LOG("[nvn] ProgramSetSampleShading %d ignored", mode); }
+#endif

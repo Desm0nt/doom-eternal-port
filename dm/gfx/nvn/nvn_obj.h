@@ -29,18 +29,34 @@ FITS(dpool_t, NVNtexturePool); FITS(dpool_t, NVNsamplerPool);
 typedef struct {
     NVNdevice *dev; nvn_texdesc d; pool_t *pool; int64_t off;
     uint8_t has_layout, layout[8];
+#ifdef DM_GAME_DOOM
+    // [DOOM] TextureBuilderSetSwizzle (swz = r | g << 3 | b << 6 | a << 9, NVNtextureSwizzle values: 0 zero 1 one 2 R 3 G 4 B 5 A) and
+    // TextureBuilderSetDepthStencilMode STENCIL (the texture samples the stencil aspect of its depth-stencil storage). Same idea as nxnative.
+    uint8_t set_swz, stencil; uint16_t swz;
+#endif
 } tex_builder_t;                                                                             FITS(tex_builder_t, NVNtextureBuilder);
 typedef struct {
     uint32_t magic; nvn_texdesc d; nvn_texlayout L; uint8_t *mem; pool_t *pool; int64_t off; uint8_t has_layout, layout[8];
     uint64_t serial;                     // 初始化序号：回放层按它在宿主表里找 MTLTexture（游戏可能按值拷贝对象，不能存对象指针） | Initialization serial: the replay layer uses it to find the MTLTexture in the host table (the game may copy the object by value, so object pointers cannot be stored)
     const void *snap;                    // 本序号的不可变副本（hle_nvn.c snap_tex）：命令载荷存它，不存游戏对象地址 | This serial's immutable snapshot (hle_nvn.c snap_tex): command payloads store it, not the game object's address
+#ifdef DM_GAME_DOOM
+    uint8_t set_swz, stencil; uint16_t swz;   // [DOOM] copied from tex_builder_t at TextureInitialize (see there); immutable for the serial
+#endif
 } tex_t;                                                                                     FITS(tex_t, NVNtexture);
-typedef struct { uint8_t set_levels, set_layers, set_format, set_target; int32_t base_level, nlevels, min_layer, nlayers, format, target; } view_t;
+typedef struct { uint8_t set_levels, set_layers, set_format, set_target; int32_t base_level, nlevels, min_layer, nlayers, format, target;
+#ifdef DM_GAME_DOOM
+    // [DOOM] TextureViewSetSwizzle (swz[c] = NVNtextureSwizzle of channel c) / TextureViewSetDepthStencilMode (dsmode 1 = STENCIL).
+    // 36 bytes, inside SDK 6.4's 0x28-byte NVNtextureView. A view's swizzle replaces the texture's own.
+    uint8_t set_swizzle, set_dsmode, dsmode, _pad; uint8_t swz[4];
+#endif
+} view_t;
 FITS(view_t, NVNtextureView);
 
 // 采样器参数（builder 与对象共用一份）
 // Sampler parameters (one copy shared by builder and object)
-typedef struct { uint8_t minf, magf, ws, wt, wr, cmp_mode, cmp_func; float lod_min, lod_max, lod_bias, aniso, border[4]; } samp_par;   // 枚举值都 < 256 | Enum values are all < 256
+// reduction (NVNsamplerReduction: 0 average, 1 min, 2 max) sits in the former padding byte: the layout and size are unchanged and SetDefaults zeroes it,
+// so D2R (which never sets it) sees no difference
+typedef struct { uint8_t minf, magf, ws, wt, wr, cmp_mode, cmp_func, reduction; float lod_min, lod_max, lod_bias, aniso, border[4]; } samp_par;   // 枚举值都 < 256 | Enum values are all < 256
 typedef struct { NVNdevice *dev; samp_par p; } samp_builder_t;                                FITS(samp_builder_t, NVNsamplerBuilder);
 typedef struct { uint32_t magic; samp_par p; } samp_t;                                        FITS(samp_t, NVNsampler);
 
@@ -54,14 +70,21 @@ typedef struct { NVNdevice *dev; void *native; int32_t ntex, interval; NVNtextur
 FITS(win_builder_t, NVNwindowBuilder);
 // avail[i]：交换链第 i 张可再次获取的时刻（ns，单调时钟）= 它的显示时刻 + 一个出图周期；pace：本窗口的出图节拍器目标时刻
 // avail[i]: time at which swapchain image i can be acquired again (ns, monotonic clock) = its display time + one present period; pace: target time of this window's present pacer
-typedef struct { uint32_t magic; void *native; int32_t ntex, interval, next, crop[4]; NVNtexture *tex[4]; uint64_t presents, avail[4], pace, ticket[4]; } win_t;   // ticket[i]：第 i 张最近一次出图的票号 | ticket[i]: ticket of the most recent present of image i
+typedef struct { uint32_t magic; void *native; int32_t ntex, interval, next, crop[4]; NVNtexture *tex[4]; uint64_t presents, avail[4], pace, ticket[4], done[4]; } win_t;   // ticket[i]：第 i 张最近一次出图的票号 | ticket[i]: ticket of the most recent present of image i; done[i]: fence covering the work up to that present (acquire sync)
 FITS(win_t, NVNwindow);
 
 // 命令缓冲：命令写进游戏给的命令内存（AddCommandMemory），句柄 = 段首地址；用完回调游戏补内存
 // Command buffer: commands are written into the command memory given by the game (AddCommandMemory), handle = segment start address; when it runs out, the game is called back for more memory
 typedef struct {
     uint32_t magic, recording;
+#ifdef DM_GAME_DOOM
+    // [DOOM] +0x10 is left to the game: newer NVN headers' inlined code writes a flag byte there after AddCommandMemory (nxnative nvn_obj.h:
+    // it cut the low byte of `end` in SMBW). Defensive for DOOM; seg = start of the current command memory segment (GetCommandMemoryUsed).
+    uint8_t *cur; uint64_t nvn_flag10; uint8_t *end, *seg;
+    int64_t row_stride, image_stride;   // [DOOM] last SetCopyRowStride / SetCopyImageStride (GetCopy*Stride)
+#else
     uint8_t *cur, *end;                  // 当前命令内存段的写指针 / 段尾 | Write pointer / end of the current command memory segment
+#endif
     uint8_t *begin;                      // 本次录制的 BEGIN 记录 | BEGIN record of this recording
     PFNNVNCOMMANDBUFFERMEMORYCALLBACKPROC cb; void *cb_data;
     NVNdevice *dev;
@@ -121,6 +144,34 @@ typedef struct { const tex_t *src, *dst; view_t sv, dv; uint8_t has_sv, has_dv; 
 typedef struct { const tex_t *tex; view_t view; uint8_t has_view, is_uint; NVNcopyRegion r; int32_t mask; union { float f[4]; uint32_t u[4]; } c; } p_clear_tex;
 typedef struct { int64_t stride; } p_copy_stride;
 typedef struct { float rgba[4]; } p_blend_color;
+
+// ---------- Extension records after OP_COUNT_ (replayed by the Vulkan engine, xbg_game.cpp execute(); skipped by unknown-op tolerant walkers) ----------
+// OP_COUNT_+0..+9 were already understood by the engine; DOOM's recorder (hle_nvn.c, DM_GAME_DOOM block) now emits them, +10.. are new.
+enum {
+    OP_X_PATCH_SIZE = OP_COUNT_,   // uint32_t control points                      (SetPatchSize)
+    OP_X_WAIT_SYNC,                // sync_t                                       (engine: checks only; single in-order queue)
+    OP_X_DISPATCH_INDIRECT,        // uint64_t address of {x, y, z}                (DispatchComputeIndirect)
+    OP_X_MULTI_DRAW_INDIRECT,      // xbg_indirect, count read from count_address  (MultiDraw{Arrays,Elements}IndirectCount)
+    OP_X_WAIT_EVENT,               // xbg_wait_event
+    OP_X_DEPTH_BOUNDS,             // xbg_depth_bounds                              (SetDepthBounds)
+    OP_X_RESOLVE,                  // p_copy_t2t                                    (Downsample / DownsampleTextureView)
+    OP_X_DRAW_CALL,                // xbg_draw_call                                 (DrawArraysInstanced and friends)
+    OP_X_DRAW_INDIRECT,            // xbg_indirect, one draw                        (Draw{Arrays,Elements}Indirect)
+    OP_X_TYPED_CLEAR,              // xbg_typed_clear                               (ClearColori / ClearColorui)
+    OP_X_PRIM_RESTART,             // p_prim_restart                                (SetPrimitiveRestart)
+    OP_X_DEPTH_CLAMP,              // p_flag                                        (SetDepthClamp)
+    OP_X_RAST_DISCARD,             // p_flag                                        (SetRasterizerDiscard)
+    OP_X_CLEAR_BUF,                // p_clear_buf                                   (ClearBuffer: CPU-visible, ordered like COPY_B2B)
+    OP_X_FENCE_SYNC,               // sync_t * (the submit fences it; replay skips)  (CommandBufferFenceSync)
+    OP_X_END_
+};
+typedef struct xbg_indirect { uint64_t arguments, count_address, index_address; int32_t primitive, index_type, max_count, stride; } xbg_indirect;   // index_type -1 = arrays
+typedef struct xbg_wait_event { uint64_t address; uint32_t mode, value; } xbg_wait_event;
+typedef struct xbg_typed_clear { p_clear_color color; int32_t scalar; } xbg_typed_clear;   // scalar: 0 float, 1 int, 2 uint
+typedef struct xbg_depth_bounds { uint32_t enable; float minimum, maximum; } xbg_depth_bounds;
+typedef struct { uint32_t on, index; } p_prim_restart;
+typedef struct { int32_t on; } p_flag;
+typedef struct { uint64_t addr, size; uint32_t value, _pad; } p_clear_buf;
 
 // Metal 回放层入口（nvn_mtl.m）：把一组命令句柄回放进当前提交
 // Entry point of the Metal replay layer (nvn_mtl.m): replays a set of command handles into the current submission

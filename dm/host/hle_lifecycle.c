@@ -33,8 +33,10 @@ void dm_host_shutdown(const char *why) {
 #else
     { pthread_t th; if (!pthread_create(&th, NULL, shutdown_fallback, NULL)) pthread_detach(th); }
 #endif
+#ifndef DM_GAME_DOOM   // [DOOM] hle_tact.c / hle_granny.c not built
     tact_prefetch_stop();
     granny_prof_dump();
+#endif
     hlecount_flush();                               // DM_HLECOUNT：_exit 不走 atexit，这里写一份 | DM_HLECOUNT: _exit does not run atexit, write a copy here
     dm_audio_suspend(1);
     dm_gfx_suspend(1);

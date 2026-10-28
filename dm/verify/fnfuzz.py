@@ -60,7 +60,7 @@ TRAP_SZ = (16 * len(imports) + 0xFFFF) & ~0xFFFF or 0x10000
 sites = {}
 for l in open(f'{A.dir}/{A.mod}.sites.tsv'):
     f = l.split()
-    if f[1] != 'J': sites[int(f[0], 16)] = f[1]
+    if f[1] not in ('J', 'JW'): sites[int(f[0], 16)] = f[1]
 gsites = {a for a, k in sites.items() if k in ('svc', 'cntpct', 'cntvct')}
 starts = nsoimg.func_starts(bytes(orig), TE)
 def func_of(a): return starts[bisect.bisect_right(starts, a) - 1]

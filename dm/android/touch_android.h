@@ -17,6 +17,28 @@ void dm_android_touch_step(uint64_t guest_now, uint64_t *buttons, int32_t *lx, i
 enum { DM_ANDROID_TOUCH_GLYPHS = 4 + 23 * 5, DM_ANDROID_TOUCH_HUD = DM_ANDROID_TOUCH_GLYPHS + 6 * 8,
        DM_ANDROID_TOUCH_DRAW_FLOATS = DM_ANDROID_TOUCH_HUD + 18 };
 void dm_android_touch_layout(float out[DM_ANDROID_TOUCH_DRAW_FLOATS]);
+
+/* Android platform services beside touch (front_android.c, haptics_android.c, perf_android.c). */
+#include <jni.h>
+/* Gamepad (DmActivity -> jni_android.c): Android key codes / axes of a controller; returns 1 when the key is the game's. */
+int front_android_pad_key(int device, int keycode, int down);
+void front_android_pad_axes(int device, const float axes[8]);   /* x y z rz ltrigger rtrigger hat_x hat_y */
+void front_android_pad_removed(int device);
+void front_android_set_rotation(int rotation);                   /* Display.getRotation(): 0..3 */
+void front_android_sensors(int on);                              /* app in front: gyro / accelerometer sampling for the six-axis sensor */
+/* Rumble: the application Context (global reference) before the host starts; start after the env file is loaded. */
+void dm_haptics_android_context(JavaVM *vm, jobject ctx_global);
+void dm_haptics_android_start(void);
+void dm_haptics_android_tap(void);
+void dm_haptics_android_device(int id);   /* the controller in use (InputDevice id), -1 = the phone */
+void dm_haptics_android_set(int on);
+void dm_haptics_android_foreground(int fg);
+/* Performance (perf_android.c): ADPF hint session, thermal status, display rate vote. dm_aperf_present is the per-present hook
+ * (vulkan_present.cpp present(), on the presenting thread, right before vkQueuePresentKHR). */
+struct ANativeWindow;
+void dm_aperf_present(struct ANativeWindow *window, float marker_vote_hz);
+void dm_aperf_start(void);
+int dm_thermal_now(void);
 #ifdef __cplusplus
 }
 #endif

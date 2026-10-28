@@ -66,7 +66,7 @@ module_t *module_of(const void *p);
 uint64_t gate_dispatch(uint64_t ret_addr, uint64_t *regs);
 // 观测门（改写器 OBS 表；编号与 patch_nso.py 一致）：只读回调，挂上即在门命中时调用
 // Observation gates (rewriter OBS table; numbering matches patch_nso.py): read-only callbacks, called on a gate hit once attached
-enum { OBS_UIMSG = 1, OBS_TICK = 2, OBS_C2S = 3, OBS_C2S_SYS = 4, OBS_SETLANG = 5, OBS_TARGET_RANK = 7, OBS_UI_PROJECT = 8, OBS_FREEZE_WORLD = 10, OBS_FREEZE_CLIENT = 11, OBS_FREEZE_ANIM = 12, OBS_FREEZE_RENDER = 13, OBS_TEXTBOX = 14, OBS_EVENT_MSG = 15, OBS_LEVEL_WARP = 16, OBS_QUEST_KILL = 17, OBS_NOTICE_INPUT = 18, OBS_ERR_SMOOTH = 19, OBS_MODEL_YAW = 20, OBS_TOOLTIP = 21, OBS_PRESET_SPAWN = 22, OBS_MAX = 23 };   // 6 = iOS 绑定读取（dm_touch_game_bridge.c） | 6 = iOS binding read (dm_touch_game_bridge.c)
+enum { OBS_UIMSG = 1, OBS_TICK = 2, OBS_C2S = 3, OBS_C2S_SYS = 4, OBS_SETLANG = 5, OBS_TARGET_RANK = 7, OBS_UI_PROJECT = 8, OBS_FREEZE_WORLD = 10, OBS_FREEZE_CLIENT = 11, OBS_FREEZE_ANIM = 12, OBS_FREEZE_RENDER = 13, OBS_TEXTBOX = 14, OBS_EVENT_MSG = 15, OBS_LEVEL_WARP = 16, OBS_QUEST_KILL = 17, OBS_NOTICE_INPUT = 18, OBS_ERR_SMOOTH = 19, OBS_MODEL_YAW = 20, OBS_TOOLTIP = 21, OBS_PRESET_SPAWN = 22, OBS_DOOM_MENU_EVENT = 23, OBS_DOOM_SWF_EVENT = 24, OBS_DOOM_USER_BY_DEV = 25, OBS_DOOM_SYS_EVENT = 26, OBS_DOOM_QUEUE_EVENT = 27, OBS_DOOM_WAIT_SWAPS = 28, OBS_DOOM_READ_SYSEV = 29, OBS_DOOM_FRAME = 30, OBS_DOOM_CLEAR_EVENTS = 31, OBS_DOOM_ADD_DIALOG = 32, OBS_DOOM_ADD_DIALOG_IF = 33, OBS_DOOM_PROFILE_STATE = 34, OBS_MAX = 35 };   // 6 = iOS 绑定读取（dm_touch_game_bridge.c） | 6 = iOS binding read (dm_touch_game_bridge.c)
 void gate_obs_set(int id, void (*fn)(const uint64_t *regs));
 int gate_obs_present(int id);
 void dm_quiet_difficulty_msg(int on);   // 秘境局里拦原版「游戏难度设为 N」提示（观测门 15，diag.c） | In a rift run, block the original game's 「游戏难度设为 N」(Game difficulty set to N) message (observation gate 15, diag.c)
@@ -105,6 +105,17 @@ uint64_t dm_prof_ribbon_ns(void);   // 第一次出现 OpenPanel MainMenuButtonR
 void *objmap_get(const void *guest); void objmap_put(const void *guest, void *host); void *objmap_del(const void *guest);
 void hle_signal_system_event(void *g);   // hle_thread.c：触发服务层 SystemEvent（任何线程） | hle_thread.c: signal a service-layer SystemEvent (any thread)
 void hle_bind_system_event(void *g, int autoclear);   // 客体线程上把客体 SystemEvent 绑到内核事件 | On a guest thread, bind a guest SystemEvent to a kernel event
+// hle_thread.c (ported from nxnative): binding lifetimes and scheduler hooks for HLE code
+int hle_signal_bound_system_event(void *g);           // signal only if bound (any thread); 0 = not bound
+void hle_clear_system_event(void *g);                 // clear a bound service SystemEvent (any thread)
+uint64_t hle_system_event_binding(void *g);           // binding identity (0 = not bound)
+int hle_signal_system_event_binding(uint64_t binding);   // signal by identity; 0 = that binding is gone
+void dm_thread_native_wait(int entering);             // a blocking native HLE wait standing for a guest-visible wait (1 before, 0 after)
+void dm_host_lock(pthread_mutex_t *m);                // take a host lock held across guest code (waiting counts as a native wait)
+void dm_thread_mark_host(void);                       // the calling guest thread was created by the host (not a game thread)
+void dm_guest_sleep_ns(int64_t ns);                   // sleep like SleepThread (guest clock under DM_DETCLOCK, else precise)
+void dm_spin_wait(uint64_t gate, uint64_t site);      // rewriter spin gate (poll, then back off)
+int thr_limit_used(void);                             // the game's live threads (FreeThreadCount)
 // 缺页钩子 / 宿主写客体内存前钩子（crash.c；写保护脏页跟踪用）
 // Page fault hook / hook before the host writes guest memory (crash.c; used for write-protect dirty page tracking)
 void dm_fault_hook_register(int (*fn)(void *addr, int is_write, void *uc));

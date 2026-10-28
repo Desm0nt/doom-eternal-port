@@ -47,11 +47,6 @@ typedef struct xbg_frame_counters { uint64_t pipelines,pipeline_ns,shader_loads,
 void xbg_game_frame_counters(xbg_frame_counters *out);
 void xbg_game_set_frame(uint64_t frame);
 double xbg_game_gpu_ms(uint64_t frame);
-/* Extension records retain the original command layout header. */
-typedef struct xbg_indirect { uint64_t arguments,count_address,index_address; int32_t primitive,index_type,max_count,stride; } xbg_indirect;
-typedef struct xbg_wait_event { uint64_t address; uint32_t mode,value; } xbg_wait_event;
-typedef struct xbg_typed_clear { p_clear_color color; int32_t scalar; } xbg_typed_clear;
-typedef struct xbg_depth_bounds { uint32_t enable; float minimum,maximum; } xbg_depth_bounds;
 #ifdef __cplusplus
 }
 #undef _Static_assert

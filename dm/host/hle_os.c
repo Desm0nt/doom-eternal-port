@@ -82,6 +82,10 @@ static void det_on_uimsg(const char *cat, const char *act, const char *arg) {
 void dm_guest_frame_tick(void) {
     crash_watch_frame();
     atomic_fetch_add(&g_guest_frame, 1);
+#ifdef DM_GAME_DOOM
+    // DM_DOOM_TICKLOG=1: once per wall second log present rate vs estimated game time (hle_doom_tick.c); a getenv-cached no-op otherwise
+    void dm_doom_tick_diag(void); dm_doom_tick_diag();
+#endif
     if (!detclock_cfg()) return;
     if (!atomic_load(&g_gdet_on)) {
         atomic_store(&g_gdet, wall_guest_ns()); atomic_store(&g_gdet_on, 1);

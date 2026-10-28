@@ -10,6 +10,11 @@
 //   temp  → $DM_TEMP (default $DM_ROOT/run/platform/temp)
 // Paths look like "rom:/data/x". FileHandle / DirectoryHandle are 8 bytes passed by value, here they store the host fd / DIR*.
 // Struct layout follows the public Horizon ABI: DirectoryEntry = {char name[0x301], pad[3], s8 type, pad[3], s64 size} (0x310 bytes).
+// Portions ported from nxnative (https://github.com/seedds/nxnative) dm/host/hle_fs.c (lexical "." / ".." path normalization, the EFAULT re-prepare
+// in ReadFile, GetDirectoryEntryCount filtered by the open mode, DeleteDirectory / RenameDirectory), Copyright (c) 2026
+// seedds, MIT License. Those parts and the Horizon Unmount / WriteFile-append semantics below are DOOM-only (DM_GAME_DOOM).
+#include <time.h>
+#include <pthread.h>
 #include "hle.h"
 #include "front.h"
 #include <dirent.h>
@@ -24,6 +29,8 @@
 
 #define RES_PATH_NOT_FOUND 0x202u      // fs 模块 2，描述 1 | fs module 2, description 1
 #define RES_PATH_EXISTS    0x402u      // fs 模块 2，描述 2 | fs module 2, description 2
+#define RES_NOT_MOUNTED    0x2f6202u   // [DOOM] fs ResultNotMounted (module 2, description 6065)
+#define RES_FILE_EXTENSION_WITHOUT_APPEND 0x307202u   // [DOOM] fs ResultFileExtensionWithoutOpenModeAllowAppend (module 2, description 6201)
 enum { MODE_READ = 1, MODE_WRITE = 2, MODE_APPEND = 4 };
 enum { ENT_DIR = 0, ENT_FILE = 1 };
 enum { DIRMODE_DIR = 1, DIRMODE_FILE = 2 };
@@ -40,7 +47,8 @@ _Static_assert(sizeof(DirectoryEntry) == 0x310, "DirectoryEntry 布局");
 // Host: at mount, the committed directory commit (= $DM_SAVE) is clonefile'd as a whole tree into the working directory <commit>.work (APFS copy-on-write, nearly zero cost), and the mount points at the working directory,
 // all game reads and writes happen in the working directory; Commit = clonefile(work → <commit>.new), then renamex_np(RENAME_SWAP) swaps it atomically with commit, then the swapped-out old version is deleted.
 // Killed at any moment, commit is either the old version or the new version, never half-written / a mix of old and new; the next mount discards leftover .work / .new.
-typedef struct { char name[32]; char dir[1024]; char overlay[4096]; char commit[1024]; int ro; } mount_t;
+// unmounted: [DOOM] the name was Unmount-ed (Horizon semantics, see h_fs_Unmount); always 0 in the D2R build
+typedef struct { char name[32]; char dir[1024]; char overlay[4096]; char commit[1024]; int ro; int unmounted; } mount_t;
 static mount_t g_mnt[MAX_MOUNT];   // commit 非空 = 事务式存档挂载 | commit non-empty = transactional save mount
 static int g_nmnt;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -102,10 +110,14 @@ static int rm_tree(const char *p);
 static Result mount_ex(const char *name, const char *dir, int ro, int txn) {
     PATH_LOCK(); pthread_mutex_lock(&g_lock);
     for (int i = 0; i < g_nmnt; i++)
-        if (!strcmp(g_mnt[i].name, name)) { pthread_mutex_unlock(&g_lock); return RES_OK; }
+        if (!strcmp(g_mnt[i].name, name)) {
+#ifdef DM_GAME_DOOM
+            if (g_mnt[i].unmounted) { g_mnt[i].unmounted = 0; if (g_flag.fs) LOG("fs mount %s: again (working directory = committed version)", name); }
+#endif
+            pthread_mutex_unlock(&g_lock); return RES_OK; }
     if (g_nmnt >= MAX_MOUNT) die("挂载表满");
     strlcpy(g_mnt[g_nmnt].name, name, sizeof g_mnt[0].name);
-    g_mnt[g_nmnt].ro = ro; g_mnt[g_nmnt].overlay[0] = 0; g_mnt[g_nmnt].commit[0] = 0;
+    g_mnt[g_nmnt].ro = ro; g_mnt[g_nmnt].overlay[0] = 0; g_mnt[g_nmnt].commit[0] = 0; g_mnt[g_nmnt].unmounted = 0;
     if (!strcmp(name, "rom") && getenv("DM_ROMFS_OVERLAY"))
         strlcpy(g_mnt[g_nmnt].overlay, getenv("DM_ROMFS_OVERLAY"), sizeof g_mnt[0].overlay);
     int txn_err = 0;   // 事务目录建不起来（清不掉残留 / 克隆失败，盘满时真实可能）：不退出，改成只读挂载已提交目录——角色照常读得到，写一律失败、提交为空操作，已提交版本一个字节不动 | The transaction directory cannot be set up (leftovers cannot be cleared / clone failed, which really happens on a full disk): do not exit; mount the committed directory read-only instead. Characters still load, every write fails, commits are no-ops, and not one byte of the committed version changes
@@ -156,7 +168,8 @@ static int guest_name(const char *parent, const char *physical, char *out, size_
     char p[1280]; snprintf(p, sizeof p, "%s/%s", parent, physical);
     ssize_t k = fs_xattr_get(p, out, n - 1);
     if (k >= 0) { out[k] = 0; return 1; }
-    if (errno != ENOATTR) return 0;
+    // No xattr support (Android FUSE /sdcard: EOPNOTSUPP) means no stored alias either: the physical name is the guest name.
+    if (errno != ENOATTR && errno != EOPNOTSUPP && errno != ENOTSUP) return 0;
     strlcpy(out, physical, n); return 1;
 }
 static int path_component(char *parent, size_t n, const char *name, int create) {
@@ -232,14 +245,43 @@ static int rom_overlay_path(const mount_t *m, const char *rest, char *out, size_
 }
 // create 只准最后一段尚不存在；中间目录仍需精确命中。
 // create only allows the last component to not exist yet; intermediate directories still need an exact match.
+#ifdef DM_GAME_DOOM
+// The path after the mount name is normalized lexically as Horizon's PathNormalizer does: "." is dropped, ".." goes up one level, and going above
+// the root is an error (ResultDirectoryUnobtainable on hardware, reported here as not found). Only paths containing "/." are rewritten.
+static int norm_rest(const char *rest, char *out, size_t n) {
+    size_t len = 0; out[0] = 0;
+    while (*rest) {
+        while (*rest == '/') rest++;
+        if (!*rest) break;
+        const char *end = strchr(rest, '/'); if (!end) end = rest + strlen(rest);
+        size_t k = end - rest;
+        if (k == 2 && rest[0] == '.' && rest[1] == '.') {
+            if (!len) { errno = ENOENT; return 0; }
+            while (len && out[len - 1] != '/') len--;
+            if (len) len--;
+            out[len] = 0;
+        } else if (!(k == 1 && rest[0] == '.')) {
+            if (len + 1 + k + 1 > n) { errno = ENAMETOOLONG; return 0; }
+            out[len++] = '/'; memcpy(out + len, rest, k); len += k; out[len] = 0;
+        }
+        rest = end;
+    }
+    return 1;
+}
+#endif
 static int host_path_ex(const char *p, char *out, size_t n, int *ro, int create) {
     const char *c = strchr(p, ':');
     if (!c) { errno = ENOENT; return 0; }
     size_t ln = c - p;
     for (int i = 0; i < g_nmnt; i++) {
         if (strlen(g_mnt[i].name) != ln || strncmp(g_mnt[i].name, p, ln)) continue;
+        if (g_mnt[i].unmounted) continue;   // [DOOM] unmounted name: not found (never set in the D2R build)
         if (ro) *ro = g_mnt[i].ro;
         const char *rest = c + 1;
+#ifdef DM_GAME_DOOM
+        char normed[1024];
+        if (strstr(rest, "/.")) { if (!norm_rest(rest, normed, sizeof normed)) return 0; rest = normed; }
+#endif
         if (g_mnt[i].overlay[0] && !create) return rom_overlay_path(&g_mnt[i], rest, out, n);
         strlcpy(out, g_mnt[i].dir, n);
         while (*rest) {
@@ -267,7 +309,7 @@ static int set_guest_name(const char *hp, const char *path) {
     memcpy(guest, start, k); guest[k] = 0;
     const char *physical = strrchr(hp, '/') + 1;
     if (strcmp(physical, guest)) return fs_xattr_set(hp, guest, strlen(guest));
-    if (!fs_xattr_del(hp) || errno == ENOATTR) return 0;
+    if (!fs_xattr_del(hp) || errno == ENOATTR || errno == EOPNOTSUPP || errno == ENOTSUP) return 0;
     return -1;
 }
 static Result err_res(const char *op, const char *path) {
@@ -328,6 +370,7 @@ HLE_FORCE("_ZN2nn2fs14EnsureSaveDataERKNS_7account3UidE", "fsp-srv；存档目�
 // Done before mounting the save and cloning the working directory, so it is what the game reads the first time. On by default on iOS, DM_STASH_SEED=0 turns it off; off by default on the Mac host, DM_STASH_SEED=1 turns it on.
 // Only covers the DLC type (standard + hardcore): SharedStash{Soft,Hard}CoreV2.d2i used by the Lord of Destruction type is not seeded -- the touch character creation page cannot create that kind of character
 // The seed file stash_seed.h holds the bytes of a save the game itself generated, and the public repository does not ship it: without the header nothing is seeded (the game then creates an empty shared stash of its own the first time one is needed, as the original does)
+#ifndef DM_GAME_DOOM   // [DOOM] D2R save tweaks (shared stash seed, Settings.json defaults / language): not built for doom
 #if __has_include("stash_seed.h")
 #include "stash_seed.h"
 static void stash_seed_one(const char *save_dir, const char *name) {
@@ -424,6 +467,7 @@ static void settings_lang_apply(const char *save_dir) {
 }
 // 事务式存档当前的工作目录（游戏读写的那份；宿主自己的旁路文件写在这里才会随 Commit 进已提交版）。没挂载存档时返回 NULL
 // The current working directory of the transactional save (the copy the game reads and writes; the host's own side files must be written here to enter the committed version with Commit). Returns NULL when no save is mounted
+#endif   // !DM_GAME_DOOM
 const char *dm_save_workdir(void) { for (int i = 0; i < g_nmnt; i++) if (g_mnt[i].commit[0]) return g_mnt[i].dir; return NULL; }
 // 事务式存档的已提交目录（盘上那份，上次 Commit 的版本）。没挂载存档时返回 NULL
 // The committed directory of the transactional save (the copy on disk, the version from the last Commit). Returns NULL when no save is mounted
@@ -436,9 +480,11 @@ HLE_FORCE("_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE", "fsp-srv；存档 �
     const char *d = getenv("DM_SAVE");
     if (!d) die("未设 DM_SAVE：请指向一份存档目录的可写副本");
     char dd[1024]; strlcpy(dd, d, sizeof dd); size_t L = strlen(dd); while (L > 1 && dd[L - 1] == '/') dd[--L] = 0;   // 去掉结尾斜杠（.work / .new 拼在同级） | strip trailing slashes (.work / .new are appended at the same level)
+#ifndef DM_GAME_DOOM
     stash_seed(dd);
     low_vision_off(dd);
     settings_seed(dd); settings_lang_apply(dd);
+#endif
     // 掉落过滤的规则文件（原版启动时载入，dm_lootfilter.c 用构造函数登记这个钩子；只链 hle_fs.c 的单测里它是空的）。与 settings_seed 同一个开关：
     // iOS 上缺省写；Mac 宿主的对拍闸门（存档要和真机真值逐文件相同）不写
     // Rule files for the loot filter (the game loads them at startup; dm_lootfilter.c registers this hook from a constructor; it is null in unit tests that link only hle_fs.c). Same switch as settings_seed:
@@ -453,6 +499,9 @@ uint64_t dm_fs_commit_count(void) { return atomic_load(&g_save_commits); }
 HLE_FORCE("_ZN2nn2fs6CommitEPKc", "fsp-srv；事务式存档：工作目录整树 clone 后与已提交目录原子互换（renamex_np RENAME_SWAP）", Result, h_fs_Commit, const char *name) {
     PATH_LOCK(); pthread_mutex_lock(&g_lock);
     int i = 0; while (i < g_nmnt && strcmp(g_mnt[i].name, name)) i++;
+#ifdef DM_GAME_DOOM
+    if (i == g_nmnt || g_mnt[i].unmounted) { pthread_mutex_unlock(&g_lock); LOG("fs Commit %s: not mounted", name); return RES_NOT_MOUNTED; }
+#endif
     if (i == g_nmnt || !g_mnt[i].commit[0]) { pthread_mutex_unlock(&g_lock); return RES_OK; }   // 非事务挂载：无可提交 | non-transactional mount: nothing to commit
     uint64_t tc0 = clock_gettime_nsec_np(CLOCK_MONOTONIC), tw0 = atomic_exchange(&g_txn_first_ns, 0);
     for (int k = 0; k < 5; k++) if (g_dm_pre_commit_hook[k]) g_dm_pre_commit_hook[k](g_mnt[i].dir);
@@ -500,7 +549,34 @@ HLE_FORCE("_ZN2nn2fs6CommitEPKc", "fsp-srv；事务式存档：工作目录整�
     pthread_mutex_unlock(&g_lock);
     return r;
 }
+#ifdef DM_GAME_DOOM
+// [DOOM] Horizon semantics: unmounting a journaled save closes it, and changes not committed by then are gone; the name is unknown until it is
+// mounted again (paths under it are not found, Commit returns ResultNotMounted). DOOM unmounts after each save (main+0x1e17b84) and, when its
+// rename of the temporary file fails, unmounts before committing (main+0x1e17b4c), which on the console drops that save. The working directory is
+// cloned again from the committed one, as the commit's failure path does; the mount entry stays in the table and a later mount reuses it.
+// Files still open on the save keep their descriptors (the console aborts there): then nothing is discarded and a red line says so.
+HLE_FORCE("_ZN2nn2fs7UnmountEPKc", "fsp-srv: unmount (a transactional save drops its uncommitted changes, as Horizon's journal)", void, h_fs_Unmount, const char *name) {
+    PATH_LOCK(); pthread_mutex_lock(&g_lock);
+    int i = 0; while (i < g_nmnt && strcmp(g_mnt[i].name, name)) i++;
+    if (i == g_nmnt || g_mnt[i].unmounted) { pthread_mutex_unlock(&g_lock); LOG("【红】fs Unmount %s: not mounted", name); return; }
+    if (!strcmp(name, "rom")) { pthread_mutex_unlock(&g_lock); return; }   // the RomFS stays (the game mounts it once)
+    g_mnt[i].unmounted = 1;
+    if (g_mnt[i].commit[0]) {
+        int nopen = 0; for (int k = 0; k < 65536; k++) nopen += g_fsave[k];
+        char re[1100]; snprintf(re, sizeof re, "%s.re", g_mnt[i].dir); int rerr = 0;
+        if (nopen) LOG("【红】fs Unmount %s with %d save file(s) still open (the console aborts here): uncommitted changes kept", name, nopen);
+        else if (!access(re, F_OK) && rm_tree(re)) rerr = errno ? errno : EIO;
+        else if (clonefile(g_mnt[i].commit, re, 0)) { rerr = errno ? errno : EIO; rm_tree(re); }
+        else if (renamex_np(re, g_mnt[i].dir, RENAME_SWAP)) { rerr = errno ? errno : EIO; rm_tree(re); }
+        else { rm_tree(re); atomic_store(&g_save_poison, 0); }   // the working directory is the committed version again, intact
+        if (rerr) LOG("【红】fs Unmount %s: could not reset the working directory (errno %d); uncommitted changes stay until the next commit", name, rerr);
+        else if (!nopen && g_flag.fs) LOG("fs Unmount %s: uncommitted changes dropped", name);
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+#else
 HLE_FORCE("_ZN2nn2fs7UnmountEPKc", "fsp-srv；挂载表常驻，卸载为空操作", void, h_fs_Unmount, const char *name) { (void)name; }
+#endif
 
 // ---------- 文件 ----------
 // 剔零档案：资源包里被填零的大段（过场视频、旧版音乐）不随包分发——档案文件里把这些零段剔掉，旁边放一张区段表
@@ -544,7 +620,26 @@ int64_t dm_data_logical_size(const char *hostpath, int64_t phys_size) {   // 列
     char hp2[1100]; if (snprintf(hp2, sizeof hp2, "%s.holes", hostpath) >= (int)sizeof hp2) return phys_size;
     FILE *f = fopen(hp2, "r"); if (!f) return phys_size; long long size = -1; int ok = fscanf(f, "size %lld", &size) == 1; fclose(f); return ok && size >= 0 ? size : phys_size;
 }
-ssize_t dm_data_pread(int fd, void *buf, size_t n, off_t off) {   // 语义同 pread（可能短读）；剔零档案按区段表换算 | Same semantics as pread (may short-read); zero-stripped archives are translated through the extent table
+// [DOOM] DM_FS_STATS=1: every 5 s one line with the game's file reads in that window (count, MB, mean / max latency, reads
+// over 20 ms) -- is texture / level streaming waiting on storage (shared storage goes through Android's FUSE layer)?
+static ssize_t data_pread_inner(int fd, void *buf, size_t n, off_t off);
+ssize_t dm_data_pread(int fd, void *buf, size_t n, off_t off) {
+    static int on = -1; if (on < 0) { const char *e = getenv("DM_FS_STATS"); on = e && atoi(e); }
+    if (!on) return data_pread_inner(fd, buf, n, off);
+    struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
+    ssize_t r = data_pread_inner(fd, buf, n, off);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER; static uint64_t cnt, bytes, slow, t0; static double sum, mx;
+    double ms = (b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) / 1e6; uint64_t now = (uint64_t)b.tv_sec;
+    pthread_mutex_lock(&m);
+    if (!t0) t0 = now;
+    cnt++; bytes += r > 0 ? (uint64_t)r : 0; sum += ms; if (ms > mx) mx = ms; if (ms > 20) slow++;
+    if (now - t0 >= 5) { LOG("[fs] %llu reads %.1f MB in %llus: mean %.2f ms, max %.1f ms, %llu over 20 ms", (unsigned long long)cnt, bytes / 1048576.0,
+                             (unsigned long long)(now - t0), sum / cnt, mx, (unsigned long long)slow); cnt = bytes = slow = 0; sum = mx = 0; t0 = now; }
+    pthread_mutex_unlock(&m);
+    return r;
+}
+static ssize_t data_pread_inner(int fd, void *buf, size_t n, off_t off) {   // 语义同 pread（可能短读）；剔零档案按区段表换算 | Same semantics as pread (may short-read); zero-stripped archives are translated through the extent table
     holemap *m = fd >= 0 && fd < 4096 ? g_hm[fd] : NULL;
     if (!m) return pread(fd, buf, n, off);
     if (off >= m->size) return 0;
@@ -593,9 +688,21 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", 
     if (!h) { *out = 0; return RES_FAIL; }   // 文件句柄就是 fd，0 是标准输入、不会是游戏打开的文件：打开失败后照用的空句柄 | A file handle is an fd; 0 is standard input and never a file the game opened: it is the null handle the game keeps using after a failed open
     size_t got = 0; uint64_t t0 = g_flag.bootprof ? now_ns() : 0;
     dm_guest_write_prepare(buf, sz);   // 目标可能是图形层写保护的贴图池页：内核写只读页返回 EFAULT 而不缺页，先解保护并标脏 | The destination may be a texture pool page write-protected by the graphics layer: a kernel write to a read-only page returns EFAULT instead of page-faulting, so unprotect and mark dirty first
+#ifdef DM_GAME_DOOM
+    int reprep = 0;
+#endif
     while (got < sz) {
         ssize_t r = dm_data_pread((int)h, (uint8_t *)buf + got, sz - got, off + got);
-        if (r < 0) { if (errno == EINTR) continue; return err_res("pread", "fd"); }
+        if (r < 0) { if (errno == EINTR) continue;
+#ifdef DM_GAME_DOOM
+            // The graphics layer write-protects tracked texture pages again after each upload (DM_GFX_TEX_DIRTY), so a page made writable above
+            // can be read-only again by the time pread writes it, and a system call gets EFAULT where a plain store would fault into the tracker's
+            // handler: prepare the rest again (unprotect, mark dirty) and read on, up to eight times
+            if (errno == EFAULT && reprep++ < 8) {
+                static _Atomic int once; if (!once++) LOG("fs ReadFile into %p+%#zx: destination write-protected again during the read, prepared again at +%#zx (first case)", buf, sz, got);
+                dm_guest_write_prepare((uint8_t *)buf + got, sz - got); continue; }
+#endif
+            return err_res("pread", "fd"); }
         if (r == 0) break;
         got += r;
     }
@@ -610,7 +717,7 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", 
     if (g_flag.fs) {   // 读取计量：每累计 64 MiB 或每 1000 次打一行 | Read metering: print a line every 64 MiB accumulated or every 1000 reads
         static uint64_t n, bytes, next_b = 64 << 20; static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
         pthread_mutex_lock(&m); n++; bytes += got;
-        if (bytes >= next_b || n % 1000 == 0) { LOG("fs 读 累计 %llu 次 %.1f MiB（本次 fd %d 偏移 %#llx 长 %#zx）", n, bytes / 1048576.0, (int)h, off, got); if (bytes >= next_b) next_b += 64 << 20; }
+        if (bytes >= next_b || n % 1000 == 0) { LOG("fs 读 累计 %llu 次 %.1f MiB（本次 fd %d 偏移 %#llx 长 %#zx）", (unsigned long long)n, bytes / 1048576.0, (int)h, (unsigned long long)off, got); if (bytes >= next_b) next_b += 64 << 20; }
         pthread_mutex_unlock(&m);
     }
     return RES_OK;
@@ -618,6 +725,16 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", 
 HLE_FORCE("_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", "fsp-srv → pwrite(2)", Result, h_fs_WriteFile, uint64_t h, int64_t off, const void *buf, size_t sz, const void *opt) {
     if (!h) return RES_FAIL;
     (void)opt; size_t put = 0;
+#ifdef DM_GAME_DOOM
+    {   // Horizon: a write past the end of the file needs OpenMode_AllowAppend (4); without it the file is not extended and the write fails
+        struct stat st;
+        if (!(g_fmode[(int)h & 0xffff] & MODE_APPEND) && sz && !fstat((int)h, &st) && off + (int64_t)sz > st.st_size) {
+            LOG("【红】fs WriteFile fd %d: %zu bytes at %lld past the end (%lld) without OpenMode_AllowAppend -> ResultFileExtensionWithoutOpenModeAllowAppend",
+                (int)h, sz, (long long)off, (long long)st.st_size);
+            return RES_FILE_EXTENSION_WITHOUT_APPEND;
+        }
+    }
+#endif
     if (g_fsave[(int)h & 0xffff]) {                                     // 存档写注入点（确定性回归用；只数存档挂载上的写） | Save write injection point (for deterministic regression; only writes on the save mount are counted)
         static int cfg = -1, kill_n, fail_n, fail_e;
         if (cfg < 0) { const char *k = getenv("DM_TEST_KILL_AT"), *f = getenv("DM_TEST_FS_FAIL");
@@ -772,3 +889,41 @@ HLE_FORCE("_ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE", "fsp-srv → close
     if (!hh) return;   // 游戏在打开失败后也会关（句柄是 0）：原版无事可做 | The game also closes after a failed open (handle 0): nothing to do in the original either
     dirh_t *h = (dirh_t *)hh; closedir(h->d); if (h->od) closedir(h->od); free(h->snap); free(h);
 }
+#ifdef DM_GAME_DOOM
+// nnSdk 6.4.0 entry points DOOM imports that the D2R build (SDK 11) never referenced.
+// SetAllocator: in 6.4 it also queries fsp-srv for the access-log switch (IPC); every fs call DOOM makes is a host
+// takeover, so the SDK allocator is never used.
+HLE_FORCE("_ZN2nn2fs12SetAllocatorEPFPvmEPFvS1_mE", "fs allocator: host fs never allocates through it (6.4 also asks fsp-srv)", void, h_fs_SetAllocator, void *a, void *f) { (void)a; (void)f; }
+// ReadFile overload without a byte count: 6.4 fails the call when fewer bytes than requested are available.
+HLE_FORCE("_ZN2nn2fs8ReadFileENS0_10FileHandleElPvm", "fsp-srv → pread(2), short read = failure", Result, h_fs_ReadFileExact, uint64_t h, int64_t off, void *buf, size_t sz) {
+    size_t got = 0; Result r = h_fs_ReadFile(&got, h, off, buf, sz);
+    return r != RES_OK ? r : got == sz ? RES_OK : RES_FAIL;
+}
+// Horizon: the number of entries the handle lists, i.e. filtered by the mode given at open (directories / files), the read position untouched
+HLE_FORCE("_ZN2nn2fs22GetDirectoryEntryCountEPlNS0_15DirectoryHandleE", "fsp-srv; directory entry count filtered by the open mode", Result, h_fs_DirCount, int64_t *out, uint64_t hh) {
+    if (!hh) { *out = 0; return RES_FAIL; }
+    PATH_LOCK(); dirh_t *h = (dirh_t *)hh; int64_t n = 0;
+    if (h->snap) { for (int64_t i = 0; i < h->nsnap; i++) if (h->mode & (h->snap[i].type == ENT_DIR ? DIRMODE_DIR : DIRMODE_FILE)) n++; *out = n; return RES_OK; }
+    DIR *d = opendir(h->path); if (!d) return err_res("opendir", h->path);
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        { size_t dl = strlen(e->d_name); if (dl > 6 && !strcmp(e->d_name + dl - 6, ".holes")) continue; }   // the extent table is not shown to the game
+        char c[1280]; snprintf(c, sizeof c, "%s/%s", h->path, e->d_name);
+        struct stat st; if (stat(c, &st)) continue;
+        if (h->mode & (S_ISDIR(st.st_mode) ? DIRMODE_DIR : DIRMODE_FILE)) n++;
+    }
+    closedir(d); *out = n; return RES_OK;
+}
+// Directory calls nnmusl's rmdir / rename reach (sdk __nnmusl_DirDelete, __nnmusl_FileRename call them through the PLT)
+HLE_FORCE("_ZN2nn2fs15DeleteDirectoryEPKc", "fsp-srv → rmdir(2) (the directory must be empty)", Result, h_fs_DeleteDir, const char *path) {
+    HP(path); RW(); return rmdir(hp) ? err_res("rmdir", hp) : RES_OK;
+}
+HLE_FORCE("_ZN2nn2fs15RenameDirectoryEPKcS2_", "fsp-srv → rename(2) of a directory", Result, h_fs_RenameDir, const char *from, const char *to) {
+    struct stat st; { HP(from); if (stat(hp, &st)) return err_res("stat", hp); }
+    if (!S_ISDIR(st.st_mode)) return RES_PATH_NOT_FOUND;
+    return h_fs_RenameFile(from, to);   // same path mapping, existence check and guest-name metadata as a file
+}
+// 6.4 name of Commit(const char*).
+HLE_FORCE("_ZN2nn2fs14CommitSaveDataEPKc", "fsp-srv: same transactional commit as nn::fs::Commit", Result, h_fs_CommitSaveData, const char *name) { return h_fs_Commit(name); }
+#endif

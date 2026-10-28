@@ -78,14 +78,34 @@ orig, _ = deexcl(orig); pat, _ = deexcl(pat)
 
 md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
 md.detail = True
-sites = []; winend = {}; brinfo = {}; ngate = 0
+sites = []; winend = {}; brinfo = {}; ngate = 0; spalign = {}; rwin = {}
 for l in open(f'{DIR}/{MOD}.sites.tsv'):
     f = l.split(); a = int(f[0], 16)
     if f[1] == 'W': winend[a] = int(f[2], 16); sites.append(a)
     elif f[1] == 'J': brinfo[a] = (int(f[2], 16), int(f[3]))
+    elif f[1] == 'JW': brinfo[a] = (None, [int(t, 16) for t in f[2].split(',')])   # word-offset table: explicit target list
+    # retry window: the retry block and the window tail from its store are copied together; the original runs while inside either range
+    elif f[1] == 'RW': rwin[a] = [tuple(int(x, 16) for x in r.split(':')) for r in f[2].split(',')]; sites.append(a)
+    # sub sp, sp, xN rounded up to 16 (site_sp_align): an intended change for a misaligned xN, so trials draw a 16-aligned xN
+    elif f[1] == 'sp_align': spalign[a] = None; sites.append(a)
     elif f[1] in ('svc', 'cntpct', 'cntvct'): ngate += 1      # 宿主门：语义由宿主定，只做结构核对 | Host gate: semantics are defined by the host, only a structural check is done
     else: sites.append(a)
 
+for a in spalign: spalign[a] = (struct.unpack_from('<I', orig, a)[0] >> 16) & 31
+# blr x18 / br x18 tail calls (site_blr / site_br_call): x16 / x17 are free at a call and the blocks use them, so they are not compared,
+# and x18 is drawn as a text address (a random 64-bit target would fault only on the rewritten side, which fetches it)
+callsite = {a for a in sites if a not in winend and a not in rwin and a not in brinfo
+            and (struct.unpack_from('<I', orig, a)[0] & 0xFFFFFFE0) in (0xD63F0240, 0xD61F0240)}
+TEXT_END = hdr.get('TEXT_END', PATCH_OFF)
+# mov sp, x18 that allocates (site_sp): x18 = a copy of sp minus a size, made by the two instructions before it (main+0x215d718:
+# mov x9, sp; sub x18, x9, x18). The block is free of below-sp reads only for an allocation, which those two instructions guarantee
+# (the size register holds w16 << 4 here, never negative), so trials draw x18 = sp - 16k (k >= 0, a 0-byte allocation included)
+def _alloca(a):
+    i = list(md.disasm(orig[a - 8:a + 4], a - 8))
+    if len(i) != 3 or i[2].mnemonic != 'mov' or i[2].op_str != 'sp, x18': return False
+    if i[1].mnemonic != 'sub' or not i[1].op_str.startswith('x18, x') or i[0].mnemonic != 'mov' or not i[0].op_str.endswith(', sp'): return False
+    return i[1].op_str.split(', ')[1] == i[0].op_str.split(', ')[0]
+alloca = {a for a in sites if a not in winend and a not in rwin and _alloca(a)}
 def btarget(b, o):
     w = struct.unpack_from('<I', b, o)[0]; imm = w & 0x3FFFFFF
     if imm & 0x2000000: imm -= 0x4000000
@@ -140,7 +160,7 @@ for a0, hi0 in winend.items():
 def enc_b(pc, tgt): return 0x14000000 | (((tgt - pc) >> 2) & 0x3FFFFFF)
 mut_sites = []
 if A.mutate:
-    cand = [a for a in sites if a not in winend and a not in brinfo and plain_block(a)]
+    cand = [a for a in sites if a not in winend and a not in rwin and a not in brinfo and a not in callsite and plain_block(a)]
     mut_sites = sorted(random.Random(A.seed).sample(cand, min(A.mutate, len(cand))))
     pat_mut = bytearray(pat)
     def exit_b(a):   # 改写块回 text 的那条 b（块内第一条目标落回 text 的无条件 b） | The b by which a rewrite block returns to text (the first unconditional b in the block whose target lands back in text)
@@ -223,10 +243,10 @@ def run(u, st, start, patched, init):
         except UcError: pass
         u.hook_del(h)
         if end['pc'] is None and st['fault'] is None: end['pc'] = 'NOEXIT'
-    elif start - IB in winend:
-        lo, hi = start, IB + winend[start - IB]
+    elif start - IB in winend or start - IB in rwin:
+        rng_ = [(IB + l, IB + h) for l, h in rwin[start - IB]] if start - IB in rwin else [(start, IB + winend[start - IB])]
         def hk2(uc, addr, size, d):
-            if not (lo <= addr < hi): end['pc'] = addr; uc.emu_stop()
+            if not any(l <= addr < h for l, h in rng_): end['pc'] = addr; uc.emu_stop()
         h = u.hook_add(UC_HOOK_CODE, hk2)
         try: u.emu_start(start, IB + 0x7FFFFFFF, count=400)
         except UcError: pass
@@ -239,18 +259,23 @@ def run(u, st, start, patched, init):
     s = state(u, st, patched)
     return s + (end['pc'],)
 
-def init_state(rng, kind, site_br=None):
+def init_state(rng, kind, site_br=None, a=None):
     g = []
     for i in range(31):
         if kind == 0: g.append(rng.randrange(0, 0x10000) & ~7)
         elif kind == 1: g.append(rng.randrange(0, ARENA_SZ - 0x10000))
         else: g.append(rng.getrandbits(64))
-    if site_br: g[18] = IB + site_br[0] + 4 * rng.randrange(site_br[1])
+    if site_br and site_br[0] is None: g[18] = IB + rng.choice(site_br[1])
+    elif site_br: g[18] = IB + site_br[0] + 4 * rng.randrange(site_br[1])
+    if a in callsite: g[18] = IB + (rng.randrange(0, TEXT_END) & ~3)
+    if a in alloca: g[18] = SP0 - 16 * rng.choice((0, 1, rng.randrange(0, 0x400)))
+    if a in spalign and spalign[a] != 31: g[spalign[a]] &= ~15
     return {'g': g, 'v': [rng.getrandbits(128) for _ in range(32)], 'nzcv': rng.randrange(16) << 28, 'tls': rng.randrange(0, 0x100000) & ~15, 'tlr': rng.randrange(0x100000, 0x200000) & ~15}
 
 def trial(UO, SO, UP, SP, a, init):
     so = run(UO, SO, IB + a, False, init)
     sp_ = run(UP, SP, IB + a, True, init)
+    if a in callsite: so[0][16] = so[0][17] = sp_[0][16] = sp_[0][17] = 0
     ow = {x[0] for x in so[4]}
     sp_ = sp_[:4] + ([x for x in sp_[4] if not (SP0 - 128 <= x[0] < SP0 and x[0] not in ow)],) + sp_[5:]
     both = bool(so[5] and sp_[5])
@@ -268,12 +293,14 @@ def work(job):
     out = []
     for a in chunk:
         n = eff = below = 0; diffs = []
-        kinds = [0, 1] + ([] if a in brinfo else [2])
+        kinds = [0, 1] + ([] if a in brinfo or a in callsite else [2])
         extra = 0
-        while kinds or (eff < A.min_eff and extra < A.max_extra):
+        # a mutation may show only under some flags (sdk+0xd06e0 csel x18, x18, xzr, ne: a nop is the same when ne holds), so a mutated
+        # site draws on, up to max_extra, until it diverges
+        while kinds or ((eff < A.min_eff or (mutated and not diffs)) and extra < A.max_extra):
             if kinds: kind = kinds.pop(0)
             else: kind = (1, 0)[extra % 2]; extra += 1
-            same, both, fl, bel = trial(UO, SO, UP, SP, a, init_state(rng, kind, brinfo.get(a)))
+            same, both, fl, bel = trial(UO, SO, UP, SP, a, init_state(rng, kind, brinfo.get(a), a))
             n += 1; eff += not both; below += bel
             if not same: diffs.append((kind, fl))
             if mutated and diffs: break
@@ -284,7 +311,7 @@ def work(job):
                     UP.mem_write(IB + cp, struct.pack('<I', 0xD503201F if mode == '不跳' else enc_b(cp, tp_)))
                     UO.ctl_remove_cache(IB + c, IB + c + 4); UP.ctl_remove_cache(IB + cp, IB + cp + 4)
                     for kind in (0, 1, 0, 1):
-                        same, both, fl, bel = trial(UO, SO, UP, SP, a, init_state(rng, kind))
+                        same, both, fl, bel = trial(UO, SO, UP, SP, a, init_state(rng, kind, None, a))
                         n += 1; eff += not both; below += bel
                         if not same: diffs.append((f'窗口分支 {c:#x} 强制{mode}', fl))
                     UO.mem_write(IB + c, struct.pack('<I', wo)); UP.mem_write(IB + cp, struct.pack('<I', wp))
@@ -295,7 +322,7 @@ def work(job):
 def runall(lst, mutated):
     k = 64                                   # 切块数固定，结果只随 seed 变、不随 jobs 变 | Chunk count is fixed, so the result varies only with seed, not with jobs
     jobs = [(i, lst[i::k], mutated) for i in range(k) if lst[i::k]]
-    with mp.get_context('fork').Pool(A.jobs) as p:
+    with mp.get_context('fork' if os.name != 'nt' else 'spawn').Pool(A.jobs) as p:
         return [r for part in p.imap_unordered(work, jobs) for r in part]
 
 def ins_of(a): return next(md.disasm(orig[a:a + 4], a))

@@ -16,14 +16,18 @@ def startupStrings = layout.buildDirectory.dir('generated/androidStrings')
 def generateStartupStrings = tasks.register('generateStartupStrings', Exec) {
     inputs.files('../tools/gen_strings.py', '../../i18n/ui_text.tsv', '../../ios/tools/dm_i18n.py')
     outputs.dir(startupStrings)
-    commandLine(project.findProperty('dmPython') ?: 'python3', '../tools/gen_strings.py', '--output', startupStrings.get().asFile)
+    def appName = project.findProperty('dmGame') == 'doom' ? ['--app-name', 'DOOM Mobile'] : []
+    inputs.property('dmGame', project.findProperty('dmGame') ?: 'd2r')
+    commandLine([project.findProperty('dmPython') ?: 'python3', '../tools/gen_strings.py', '--output', startupStrings.get().asFile] + appName)
 }
 
 // 复用仓库现有 iOS 图标，生成安卓资源，不重复提交图片。
 // Reuse the existing iOS icon as a generated Android resource without duplicating the image.
 def launcherIcon = layout.buildDirectory.dir('generated/launcherIcon')
 def generateLauncherIcon = tasks.register('generateLauncherIcon', Copy) {
-    from('../../ios/Assets.xcassets/AppIcon.appiconset/AppIcon1024.png')
+    // [DOOM] its own icon (src/dm/android/doom/icon.png); D2R keeps the iOS one
+    from(project.findProperty('dmGame') == 'doom' ? '../doom/icon.png' : '../../ios/Assets.xcassets/AppIcon.appiconset/AppIcon1024.png')
+    inputs.property('dmGame', project.findProperty('dmGame') ?: 'd2r')
     into(launcherIcon.map { it.dir('mipmap-nodpi') })
     rename { 'ic_launcher.png' }
 }
@@ -36,6 +40,7 @@ android {
         applicationId project.findProperty('dmAppId') ?: 'com.xiaoboluo.d2r'
         // 产物代号（dm/PRODUCT 首行）：导入包的 pack_info.txt 要与它相同（DmActivity.ensureImported）
         // Product code (first line of dm/PRODUCT): an import pack's pack_info.txt must match it (DmActivity.ensureImported)
+        buildConfigField 'String', 'DM_GAME', "\"${project.findProperty('dmGame') ?: 'd2r'}\""
         buildConfigField 'String', 'DM_PRODUCT', "\"${file('../../PRODUCT').readLines()[0].trim()}\""
         minSdk 31
         targetSdk 36
@@ -53,7 +58,8 @@ android {
     if (!prebuilt) externalNativeBuild { cmake { path '../CMakeLists.txt'; version '3.31.6' } }
     if (prebuilt) sourceSets { main { jniLibs.srcDirs = [prebuilt] } }
     sourceSets { main { res.srcDir(startupStrings.get().asFile); res.srcDir(launcherIcon.get().asFile) } }
-    packaging { jniLibs { useLegacyPackaging false; keepDebugSymbols += ['**/*.so'] } }
+    packaging { jniLibs { useLegacyPackaging true;   // extracted: adrenotools loads its hooks from nativeLibraryDir
+         keepDebugSymbols += ['**/*.so'] } }
     buildFeatures { buildConfig true }
     // 正式版签名：钥匙不进仓库，路径与密码从环境变量来（tools/shell_apk.sh release 读本机 ~/.config/dm-android/release.env）；没设就不签
     // Release signing: the key never goes into the repository; path and password come from the environment (tools/shell_apk.sh release reads the

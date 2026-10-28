@@ -14,7 +14,11 @@ static void *req(const char *n){ void *p=guest_sym(n); if(!p) die("缺符号 %s"
 
 // 游戏参数：argv[0] 固定为 "D2R"，"--" 之后的原样追加（真机由 nn::init 从进程参数区取，经 SetHostArgc/Argv 交给 SDK）
 // Game arguments: argv[0] is fixed to "D2R", and whatever follows "--" is appended as is (on a real device nn::init takes them from the process argument area and hands them to the SDK through SetHostArgc/Argv)
+#ifdef DM_GAME_DOOM
+static char *g_argv[64] = {"DOOM"}; static int g_argc = 1;   // [DOOM] argv[0] = program name from main.npdm
+#else
 static char *g_argv[64] = {"D2R"}; static int g_argc = 1;
+#endif
 
 void crash_sample_self(void);
 // 存档落盘节流：游戏把脏了的存档容器写盘并提交的「非强制刷新」每拍调一次（main+0x2497ac → main+0xdff8a4，强制 = 0），
@@ -25,6 +29,7 @@ void crash_sample_self(void);
 // but the save-write entry main+0xdfdf80 lets the same container through only once per 30 seconds (the constant is at main+0x20cefa8; a new container's timestamp counts from the moment the save is created) --
 // so a newly created character is first committed only after about 30 seconds, and if the process is ended before that (being reclaimed by the system after switching away is normal on a phone) the character is gone. Changed to 3 seconds.
 // Only non-forced writes are affected (new character, key bindings, rename); in-run character saves, settings etc. are forced writes anyway and do not go through the throttle. DM_SAVE_THROTTLE=seconds can change it (30 = the original game).
+#ifndef DM_GAME_DOOM   // [DOOM] D2R build 3.3.94012 data-segment patches (main+0x20cefa8 / main+0x20a0074): never applied to Doom
 static void save_throttle_patch(void) {
     const char *v = getenv("DM_SAVE_THROTTLE"); int sec = v ? atoi(v) : 3;
     module_t *m = NULL;
@@ -53,11 +58,14 @@ static void game_seed_maybe(void) {
     *p = (uint32_t)strtoull(v, NULL, 0);
     LOG("DM_GAME_SEED：main+0x20a0074 ← %#x", *p);
 }
+#endif
 
 static void guest_main(void) {
     guest_thread_init();
+#ifndef DM_GAME_DOOM   // [DOOM] diag.c (D2R diagnostics) is not built
     { void inflate_bench_maybe(void); inflate_bench_maybe(); }   // DM_INFLATE_BENCH 测试模式（诊断用，跑完退出） | DM_INFLATE_BENCH test mode (for diagnostics, exits when done)
     crash_sample_self();   // DM_SAMPLE 采样（诊断用） | DM_SAMPLE sampling (for diagnostics)
+#endif
     uint32_t hmain = svc_thread_main_init();   // 主线程句柄：nnosInitialize 的 x0（存入 sdk 全局，ThreadManagerImplByHorizon 取用）；x1 = 参数区指针 | Main thread handle: x0 of nnosInitialize (stored in an sdk global, used by ThreadManagerImplByHorizon); x1 = pointer to the argument area
     // 逐条照抄 Start：_init_libc1 = __nnmusl_init_locks（把 stdio 等锁初始化成递归锁，略过会在 putc 嵌套加锁时自锁死）+ __init_ssp。
     // rtld 传入的三个回调：A 只置 rtld 标志（略）、B = 各模块 DT_INIT（nnMain 前）、C = 析构（不做）
@@ -74,9 +82,13 @@ static void guest_main(void) {
     dm_prof_mark("③ 各模块 init_array");
     ((fnp)req("_ZN2nn2os11SetHostArgcEi"))((void *)(uint64_t)g_argc);
     ((fnp)req("_ZN2nn2os11SetHostArgvEPPc"))(g_argv);
+#ifndef DM_GAME_DOOM
     game_seed_maybe(); save_throttle_patch();
+#endif
     { void dm_guest_spawn_selftest(void); dm_guest_spawn_selftest(); }   // DM_GUEST_SPAWN_TEST 宿主客体线程自检（hle_guestthread.c） | DM_GUEST_SPAWN_TEST self-test of host-created guest threads (hle_guestthread.c)
+#ifndef DM_GAME_DOOM   // [DOOM] D2R touch layout prefixes
     { void dm_padmode_boot(void); dm_padmode_boot(); }   // 触屏覆盖层在：布局前缀改指触屏版（dm_padmode.c），要在游戏建面板之前 | Touch overlay present: repoint the layout prefixes to the touch version (dm_padmode.c); must happen before the game builds its panels
+#endif
     LOG(">>> nnMain"); ((fn0)req("nnMain"))();
     LOG("nnMain returned");
 }
@@ -153,13 +165,17 @@ static void host_preload(int argc, char **argv) {
     if (!n) { names[n++] = "main"; names[n++] = "sdk"; }
     load_modules(argv[1], names, n);
     uint64_t ta = now_ns();
+#ifndef DM_GAME_DOOM   // [DOOM] D2R-only: probes / tick hash (diag.c), target ranking (hle_target.c)
     probe_install();   // DM_PROBE 探针（诊断用） | DM_PROBE probes (for diagnostics)
     ticks_install();   // DM_TICKS 逐拍状态哈希（拍入口观测门） | DM_TICKS per-tick state hash (tick-entry observation gate)
     { void target_rank_install(void); target_rank_install(); }   // 触屏版自动选怪 Boss > 精英 > 普通（hle_target.c） | Touch version auto-targeting Boss > elite > normal (hle_target.c)
+#endif
     hid_keys_init();   // DM_KEYS 脚本输入（按 UI 消息驱动的步骤要在消息出现前订阅） | DM_KEYS scripted input (steps driven by UI messages must subscribe before the message appears)
     uint64_t tb = now_ns();
+#ifndef DM_GAME_DOOM   // [DOOM] TACT/CASC (hle_tact.c) is D2R-only
     tact_chk_init();                // DM_TACTCHK 逐块记录（到选角停记） | DM_TACTCHK per-block log (logging stops at character select)
     tact_prefetch_start(argv[1]);   // 启动块后台预解码（缺省开：产物目录 bootlist.tsv；DM_TACT_PREFETCH=0 关） | Background pre-decode of boot blocks (on by default: bootlist.tsv in the build output directory; DM_TACT_PREFETCH=0 turns it off)
+#endif
     uint64_t tc = now_ns();
     stubs_report();
     if (g_flag.bootprof) LOG("① 细分（装载后）：探针 / 拍门 / 按键 %.1f ms、预取启动（读清单）%.1f ms、桩报告 %.1f ms", (tb - ta) / 1e6, (tc - tb) / 1e6, (now_ns() - tc) / 1e6);

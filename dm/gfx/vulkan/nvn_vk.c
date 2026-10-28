@@ -11,6 +11,7 @@
 #include <time.h>
 #define VLOG(...) LOG("[vk] " __VA_ARGS__)
 static int g_ready,g_in_sub,g_npool;
+static int g_null; static uint64_t g_null_fence;   // DM_VK_NULL bring-up mode (see null_exec)
 static uint64_t g_present_n;
 static dm_vk_config g_config;
 // 公用宿主登记翻译耗时读数；Vulkan 尚未输出 Metal 专用的交替测量报表。
@@ -40,36 +41,62 @@ int dm_vk_initialize(const dm_vk_config *config,char *error,size_t bytes){
     // Write-tracked storage snapshots (xbg_game.cpp wtrack, opt-in gfx-wtrack): faults and host writes into guest memory go through crash.c's hooks; the engine installs no handler of its own
     static int hooked;if(!hooked){hooked=1;xbg_wtrack_use_host_hooks();dm_fault_hook_register(vk_wtrack_fault);dm_guest_write_prep_register(xbg_wtrack_prepare);dm_fault_hook_register(xbg_evguard_fault);}
     r=xbg_game_set_sampler_mirror_clamp_to_edge(config->sampler_mirror_clamp_to_edge);
-    if(r){xbg_game_shutdown();return r;}g_config=*config;g_ready=1;return 0;
+    if(r){xbg_game_shutdown();return r;}
+    if(config->sampler_filter_minmax){r=xbg_game_set_sampler_filter_minmax(VK_TRUE);if(r){xbg_game_shutdown();return r;}}g_config=*config;g_ready=1;return 0;
 }
-void mtl_init(void){if(!g_ready)die("真实Vulkan后端未初始化（Surface/设备/着色器目录需先接入）");}
+
+// DM_VK_NULL=1 (CLI bring-up without a window): commands are recorded as usual but not drawn. Their CPU-visible side
+// effects (events, buffer copies, uniform updates, counter reports) are applied in submission order, and fences retire
+// immediately, so game logic runs exactly as with a GPU that finishes instantly. Never enabled in the app.
+static void null_exec(const uint8_t *pc,int depth){
+    if(depth>64)die("[vk-null] CALL nesting");
+    for(long guard=0;guard<10000000;guard++){
+        op_hdr h;memcpy(&h,pc,8);const uint8_t *p=pc+8;
+        switch(h.op){
+        case OP_END:return;
+        case OP_JUMP:{uint64_t t;memcpy(&t,p,8);pc=(const uint8_t*)(uintptr_t)t;continue;}
+        case OP_CALL:{uint64_t t;memcpy(&t,p,8);null_exec((const uint8_t*)(uintptr_t)t,depth+1);break;}
+        case OP_SIGNAL_EVENT:{uint64_t a;uint32_t m,v;memcpy(&a,p,8);memcpy(&m,p+8,4);memcpy(&v,p+12,4);uint32_t *e=(uint32_t*)(uintptr_t)a;
+            if(m==NVN_EVENT_SIGNAL_MODE_ADD)__atomic_fetch_add(e,v,__ATOMIC_SEQ_CST);else __atomic_store_n(e,v,__ATOMIC_SEQ_CST);break;}
+        case OP_COPY_B2B:{uint64_t a[3];memcpy(a,p,24);memmove((void*)(uintptr_t)a[1],(const void*)(uintptr_t)a[0],a[2]);break;}
+        case OP_UPDATE_UB:{uint64_t a[2];memcpy(a,p,16);memcpy((void*)(uintptr_t)a[0],p+16,a[1]);break;}
+        case OP_X_CLEAR_BUF:{p_clear_buf c;memcpy(&c,p,sizeof c);uint32_t *d=(uint32_t*)(uintptr_t)c.addr;for(uint64_t i=0;i<c.size/4;i++)d[i]=c.value;break;}   // [DOOM] ClearBuffer
+        case OP_REPORT_COUNTER:{uint64_t t,a;memcpy(&t,p,8);memcpy(&a,p+8,8);uint64_t r[2]={t==NVN_COUNTER_TYPE_SAMPLES_PASSED?1:0,vk_now_ns()*384/625};memcpy((void*)(uintptr_t)a,r,16);break;}
+        default:break;
+        }
+        if(h.size<8||(h.size&7))die("[vk-null] bad command size %u op %u",h.size,h.op);
+        pc+=h.size;
+    }
+    die("[vk-null] command walk limit");
+}
+void mtl_init(void){if(!g_ready&&getenv("DM_VK_NULL")){g_ready=g_null=1;VLOG("null backend (DM_VK_NULL): no drawing, side effects applied, fences retire immediately");}if(!g_ready)die("真实Vulkan后端未初始化（Surface/设备/着色器目录需先接入）");}
 void bf_want_note(const char *key){(void)key;}
-void mtl_pool_add(const void *mem,uint64_t size){mtl_init();if(!mem||!size||size>UINTPTR_MAX-(uintptr_t)mem)die("Invalid GPU pool");pthread_mutex_lock(&g_pool_mu);if(g_npool==4096)die("Too many GPU pools");g_pools[g_npool++]=(pool_range){(uintptr_t)mem,size};pthread_mutex_unlock(&g_pool_mu);xbg_legacy_pool_add((void*)mem,size);}
-void mtl_pool_del(const void *mem){xbg_legacy_pool_del((void*)mem);pthread_mutex_lock(&g_pool_mu);for(int i=0;i<g_npool;i++)if(g_pools[i].lo==(uintptr_t)mem){g_pools[i]=g_pools[--g_npool];break;}pthread_mutex_unlock(&g_pool_mu);}
+void mtl_pool_add(const void *mem,uint64_t size){mtl_init();if(!mem||!size||size>UINTPTR_MAX-(uintptr_t)mem)die("Invalid GPU pool");pthread_mutex_lock(&g_pool_mu);if(g_npool==4096)die("Too many GPU pools");g_pools[g_npool++]=(pool_range){(uintptr_t)mem,size};pthread_mutex_unlock(&g_pool_mu);if(!g_null)xbg_legacy_pool_add((void*)mem,size);}
+void mtl_pool_del(const void *mem){if(!g_null)xbg_legacy_pool_del((void*)mem);pthread_mutex_lock(&g_pool_mu);for(int i=0;i<g_npool;i++)if(g_pools[i].lo==(uintptr_t)mem){g_pools[i]=g_pools[--g_npool];break;}pthread_mutex_unlock(&g_pool_mu);}
 int mtl_addr(uint64_t addr,uint64_t len,void **buf,uint64_t *off){int ok=0;*buf=NULL;*off=0;pthread_mutex_lock(&g_pool_mu);for(int i=0;i<g_npool;i++){pool_range p=g_pools[i];if(addr>=p.lo&&addr-p.lo<=p.size&&len<=p.size-(addr-p.lo)){*buf=(void*)p.lo;*off=addr-p.lo;ok=1;break;}}pthread_mutex_unlock(&g_pool_mu);return ok;}
 static void append_handle(uint64_t h){if(!g_in_sub)die("NVN command outside submit");if(g_nhandles==g_cap){g_cap=g_cap?g_cap*2:64;g_handles=realloc(g_handles,g_cap*sizeof(*g_handles));if(!g_handles)die("Submit allocation");}g_handles[g_nhandles++]=h;}
-static void direct(uint32_t op,const void *payload,size_t bytes){size_t total=(8+bytes+7)&~(size_t)7;direct_record *r=calloc(1,sizeof(*r)+total+8);if(!r)die("Direct record allocation");r->size=total+8;r->next=g_direct;g_direct=r;op_hdr h={op,(uint32_t)total},end={OP_END,8};memcpy(r->data,&h,8);memcpy(r->data+8,payload,bytes);memcpy(r->data+total,&end,8);xbg_legacy_pool_add(r->data,r->size);append_handle((uintptr_t)r->data);}
+static void direct(uint32_t op,const void *payload,size_t bytes){size_t total=(8+bytes+7)&~(size_t)7;direct_record *r=calloc(1,sizeof(*r)+total+8);if(!r)die("Direct record allocation");r->size=total+8;r->next=g_direct;g_direct=r;op_hdr h={op,(uint32_t)total},end={OP_END,8};memcpy(r->data,&h,8);memcpy(r->data+8,payload,bytes);memcpy(r->data+total,&end,8);if(!g_null)xbg_legacy_pool_add(r->data,r->size);append_handle((uintptr_t)r->data);}
 void mtl_sub_begin(void){mtl_init();if(g_in_sub)die("NVN submit reentry");g_in_sub=1;g_nhandles=0;}
 void mtl_exec(const uint8_t *p){append_handle((uintptr_t)p);}
 void mtl_exec_rest(const uint64_t *h,int n){(void)h;(void)n;}
 void mtl_sub_index(const uint64_t *h,int n){(void)h;(void)n;}
 void mtl_sub_copy(uint64_t src,uint64_t dst,uint64_t n){uint64_t p[]={src,dst,n};direct(OP_COPY_B2B,p,sizeof(p));}
 // nvnEventGetValue 之前：延后发布的事件先落到内存（xbg_game.cpp gfx-defer-events） | before nvnEventGetValue: a deferred event is published first (xbg_game.cpp gfx-defer-events)
-void mtl_event_read(const volatile uint32_t *val){xbg_game_event_read((const void*)val);}
+void mtl_event_read(const volatile uint32_t *val){if(!g_null)xbg_game_event_read((const void*)val);}
 void mtl_sub_event(volatile uint32_t *val,uint32_t mode,uint32_t v){struct{uint64_t a;uint32_t m,v;}p={(uintptr_t)val,mode,v};direct(OP_SIGNAL_EVENT,&p,sizeof(p));}
 void mtl_sub_counter(uint64_t addr,uint32_t type){uint64_t p[]={type,addr};direct(OP_REPORT_COUNTER,p,sizeof(p));g_cnt_report[type&31]++;}
-uint64_t mtl_sub_commit(void){if(!g_in_sub)die("NVN commit without begin");xbg_submit((int)g_nhandles,g_handles);uint64_t f=xbg_legacy_last_fence();while(g_direct){direct_record *r=g_direct;g_direct=r->next;xbg_legacy_pool_del(r->data);free(r);}g_in_sub=0;g_nhandles=0;return f;}
-uint64_t mtl_last_fence(void){return xbg_legacy_last_fence();}
-int mtl_wait(uint64_t fence,uint64_t timeout){return xbg_legacy_wait(fence,timeout);}
-void mtl_finish(void){xbg_legacy_finish();}
-void mtl_drain(void){xbg_legacy_finish();}
-void mtl_reg_tex(int id,const tex_t *t,const view_t *v){xbg_legacy_register_texture(id,t,v);}
-void mtl_reg_samp(int id,const samp_par *s){xbg_legacy_register_sampler(id,s);}
+uint64_t mtl_sub_commit(void){if(!g_in_sub)die("NVN commit without begin");uint64_t f;if(g_null){for(size_t i=0;i<g_nhandles;i++)null_exec((const uint8_t*)(uintptr_t)g_handles[i],0);f=++g_null_fence;}else{xbg_submit((int)g_nhandles,g_handles);f=xbg_legacy_last_fence();}while(g_direct){direct_record *r=g_direct;g_direct=r->next;if(!g_null)xbg_legacy_pool_del(r->data);free(r);}g_in_sub=0;g_nhandles=0;return f;}
+uint64_t mtl_last_fence(void){return g_null?g_null_fence:xbg_legacy_last_fence();}
+int mtl_wait(uint64_t fence,uint64_t timeout){return g_null?1:xbg_legacy_wait(fence,timeout);}
+void mtl_finish(void){if(!g_null)xbg_legacy_finish();}
+void mtl_drain(void){if(!g_null)xbg_legacy_finish();}
+void mtl_reg_tex(int id,const tex_t *t,const view_t *v){if(g_null)return;xbg_legacy_register_texture(id,t,v);}
+void mtl_reg_samp(int id,const samp_par *s){if(g_null)return;xbg_legacy_register_sampler(id,s);}
 void mtl_set_tex_pool_n(int n){(void)n;}
-void mtl_prog_release(prog_t *p){xbg_legacy_prog_release(p);}
-void mtl_tex_release(tex_t *t){xbg_legacy_tex_release(t);}
+void mtl_prog_release(prog_t *p){if(g_null)return;xbg_legacy_prog_release(p);}
+void mtl_tex_release(tex_t *t){if(g_null)return;xbg_legacy_tex_release(t);}
 void mtl_xv_window_tex(uint64_t serial){(void)serial;}
-void mtl_read_texels(const tex_t *t,unsigned level,unsigned layer,const NVNcopyRegion *r,uint8_t *dst,size_t row,size_t img){xbg_legacy_read_texels(t,level,layer,r,dst,row,img);}
+void mtl_read_texels(const tex_t *t,unsigned level,unsigned layer,const NVNcopyRegion *r,uint8_t *dst,size_t row,size_t img){if(g_null)return;xbg_legacy_read_texels(t,level,layer,r,dst,row,img);}
 // 上屏时刻：Vulkan 没有 Metal 的 presentedTime 回调，用出图排队完成时的 CPU 时刻（单调钟，秒）代替；稳态下相邻两次之差就是帧间隔。
 // HLE 的掉帧统计与动态 3D 比例（hle_oe.c，与 iOS 同规则）靠它；原先恒为 0（无读数），安卓上动态比例从不判。
 // Present times: Vulkan has no presentedTime callback like Metal, so the CPU time (monotonic clock, seconds) when the present was queued stands in;
@@ -78,7 +105,7 @@ void mtl_read_texels(const tex_t *t,unsigned level,unsigned layer,const NVNcopyR
 static double g_present_at[1024];
 static _Atomic double g_present_period;   // 本次出图的节拍周期（秒；平台出图读它排上屏时刻） | this present's pacing period (s; the platform present reads it to schedule display time)
 double dm_present_period(void){return g_present_period;}
-uint64_t mtl_present(const tex_t *t,double period,const int crop[4]){g_present_period=period;win_t window={0};window.interval=period>0?1:0;if(crop)memcpy(window.crop,crop,sizeof(window.crop));xbg_present_texture(&window,t);uint64_t n=++g_present_n;
+uint64_t mtl_present(const tex_t *t,double period,const int crop[4]){if(g_null){(void)t;(void)crop;g_present_period=period;return ++g_present_n;}g_present_period=period;win_t window={0};window.interval=period>0?1:0;if(crop)memcpy(window.crop,crop,sizeof(window.crop));xbg_present_texture(&window,t);uint64_t n=++g_present_n;
     struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);g_present_at[n%1024]=(double)ts.tv_sec+ts.tv_nsec*1e-9;return n;}
 void mtl_present_wait(uint64_t ticket){if(ticket>g_present_n)die("Unknown present ticket");}
 void mtl_present_flush(void){mtl_drain();}
@@ -98,7 +125,7 @@ void xbg_record_command(cmd_t *c,const void *record,uint32_t bytes){if(!c||!c->r
 // ---------- 计时与统计（无图形时全 0） ----------
 // ---------- Timing and statistics (all 0 without graphics) ----------
 static _Atomic uint64_t g_cur_frame;
-void mtl_set_frame(uint64_t f) { atomic_store(&g_cur_frame, f); xbg_game_set_frame(f); }
+void mtl_set_frame(uint64_t f) { atomic_store(&g_cur_frame, f); if (!g_null) xbg_game_set_frame(f); }
 void mtl_ub_present(double iv) { (void)iv; }
 // 长帧日志（hle_nvn.c）的 GPU、新建管线、着色器载入与贴图上传几项取自引擎的读数（xbg_game_frame_counters）；GPU 时刻跨度没有读数。
 // The long-frame log's (hle_nvn.c) GPU, new-pipeline, shader-load and texture-upload items come from the engine's readings

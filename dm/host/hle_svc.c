@@ -1,3 +1,6 @@
+// [DOOM] Portions (DM_GAME_DOOM paths: SetHeapSize result, MapMemory argument / source checks, QueryMemory over the alias page
+// bitmap and module segments, MapPhysicalMemory page bitmap + zeroing, GetInfo 16/17/20/24) ported from nxnative
+// (https://github.com/seedds/nxnative) dm/host/hle_svc.c, Copyright (c) 2026 seedds, MIT License.
 // Horizon 内核系统调用（装 SDK 后由 SDK 运行时触发）。只实现 P1 启动链要的：内存布局 + 堆 + 查询 + 调试输出 + 计时。
 // 寄存器约定：入参 w1.. / 出参 w0=Result、x1=值（GetInfo / SetHeapSize），与公开 Horizon ABI 一致。
 // Horizon kernel system calls (triggered by the SDK runtime once the SDK is loaded). Only what the P1 boot chain needs is implemented: memory layout + heap + query + debug output + timing.
@@ -45,6 +48,9 @@ static void mem_init(void) {
     g_alias = g_as + 0x10000000; g_alias_cap = 0x20000000;
     g_stack = g_as + 0x30000000; g_stack_cap = 0x10000000;
     g_heap  = g_as + 0x40000000; g_heap_cap  = g_reserve - 0x40000000;
+#ifdef DM_GAME_DOOM
+    { void doom_alias_init(void); doom_alias_init(); }
+#endif
     LOG("guest AS %p +%zu MiB（降档后实际预留 %zu MiB）  heap %p alias %p stack %p", g_as, g_reserve >> 20, g_reserve >> 20, g_heap, g_alias, g_stack);
 }
 
@@ -67,7 +73,12 @@ static void mem_init(void) {
 // (see also dm_guest_heap_stat below). Measured: the extra amount turns one-to-one into main heap free space (138 -> 649 MB), while what the game carves out does not change with it;
 // heap pages never touched do not count toward resident memory, which grows only when the free space is actually used. The heap region limit is the 4 GB in the reservation (mem_init), which fits 3728 MB; adding more means changing the reservation first.
 // +512 rather than more: to leave room for devices with 6 GB of RAM; to be revisited once there are readings of the limit on real devices.
-static uint64_t app_pool(void) { static uint64_t v; if (!v) { const char *e = getenv("DM_APP_POOL_ADD_MB"); long add = e ? atol(e) : 512; v = APP_POOL + ((uint64_t)add << 20); if (e) LOG("DM_APP_POOL_ADD_MB：应用内存池报 %llu MB（Switch 的 3285 MB %+ld）", (unsigned long long)(v >> 20), add); } return v; }
+#ifdef DM_GAME_DOOM
+#define APP_POOL_ADD_MB 0     // [DOOM] the console's pool as is (the +512 MB is a D2R main-heap workaround); DM_APP_POOL_ADD_MB still overrides
+#else
+#define APP_POOL_ADD_MB 512
+#endif
+static uint64_t app_pool(void) { static uint64_t v; if (!v) { const char *e = getenv("DM_APP_POOL_ADD_MB"); long add = e ? atol(e) : APP_POOL_ADD_MB; v = APP_POOL + ((uint64_t)add << 20); if (e) LOG("DM_APP_POOL_ADD_MB：应用内存池报 %llu MB（Switch 的 3285 MB %+ld）", (unsigned long long)(v >> 20), add); } return v; }
 static size_t image_bytes(void) { size_t n = 0; for (int i = 0; i < g_nmod; i++) n += g_mod[i].size; return (n + 0x1fffff) & ~(size_t)0x1fffff; }
 
 // 游戏主堆读数：主堆 = main+0x32137a0 那个 nn::mem::StandardAllocator（启动时把整块堆交给它）。申请失败返回空，原版多处不判空直接写
@@ -81,15 +92,20 @@ static size_t image_bytes(void) { size_t n = 0; for (int i = 0; i < g_nmod; i++)
 static module_t *mod_named(const char *n) { for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, n)) return &g_mod[i]; return NULL; }
 static _Atomic unsigned long long g_gheap_last[3];
 int dm_guest_heap_stat(unsigned long long *total_mb, unsigned long long *free_mb, unsigned long long *maxblk_kb) {
+#ifdef DM_GAME_DOOM   // [DOOM] main+0x32137a0 / sdk+0x2f9d78 / sdk+0x2f9dbc are D2R main + SDK 11.4.3 offsets: no heap readout
+    (void)total_mb; (void)free_mb; (void)maxblk_kb; (void)mod_named; return 0;
+#else
     module_t *mm = mod_named("main"), *ms = mod_named("sdk"); if (!mm || !ms || !g_heap_cur) return 0;
     uint8_t *al = mm->base + 0x32137a0; if (!al[0]) return 0;   // 首字节 = 已初始化（sdk+0x2f9898 写） | First byte = initialized (written by sdk+0x2f9898)
     uint64_t fr = ((uint64_t (*)(void *))(ms->base + 0x2f9d78))(al), mx = ((uint64_t (*)(void *))(ms->base + 0x2f9dbc))(al);
     *total_mb = g_heap_cur >> 20; *free_mb = fr >> 20; *maxblk_kb = mx >> 10;
     g_gheap_last[0] = *total_mb; g_gheap_last[1] = *free_mb; g_gheap_last[2] = *maxblk_kb; return 1;
+#endif
 }
 // 上次读到的主堆读数（总量 MB、余量 MB、最大可分配块 KB；没读过全 0）。任何线程可调——不进分配器（iOS 壳在主线程上记内存告警那一行用）
 // The last main-heap readout (total MB, free MB, largest allocatable block KB; all 0 if never read). Callable from any thread - does not enter the allocator (the iOS shell uses it on the main thread for the memory-warning log line)
 void dm_guest_heap_last(unsigned long long v[3]) { for (int i = 0; i < 3; i++) v[i] = atomic_load(&g_gheap_last[i]); }
+#ifndef DM_GAME_DOOM   // [DOOM] orig = sdk+0x2f9974 (SDK 11.4.3 offset); Doom's SDK exports this symbol, so the takeover would jump into garbage
 HLE_FORCE("_ZN2nn3mem17StandardAllocator8AllocateEmm", "照原版分配，只在返回空时报红（原版调用方多处不判空）", void *, hle_stdalloc_allocate, void *self, size_t size, size_t align) {
     static void *(*orig)(void *, size_t, size_t); if (!orig) { module_t *ms = mod_named("sdk"); orig = (void *(*)(void *, size_t, size_t))(ms->base + 0x2f9974); }
     void *p = orig(self, size, align);
@@ -97,6 +113,7 @@ HLE_FORCE("_ZN2nn3mem17StandardAllocator8AllocateEmm", "照原版分配，只在
         (unsigned long long)g_gheap_last[0], (unsigned long long)g_gheap_last[1], (unsigned long long)g_gheap_last[2]); }
     return p;
 }
+#endif
 
 // 内存账（memstat.m）用：客体地址空间整块范围（未初始化时 base = NULL）
 // For memory accounting (memstat.m): the range of the whole guest address space block (base = NULL when not initialized)
@@ -127,6 +144,148 @@ static void map_add(uint64_t b, uint64_t n, uint64_t src, uint32_t st) {
 }
 static void map_del(int i) { pthread_mutex_lock(&g_map_lock); g_map[i] = g_map[--g_nmap]; pthread_mutex_unlock(&g_map_lock); }
 
+#ifdef DM_GAME_DOOM
+// ---- [DOOM] nxnative memory semantics (hle_svc.c there): all registry access under g_map_lock ----
+static void map_add_l(uint64_t b, uint64_t n, uint64_t src, uint32_t st) {   // caller holds g_map_lock
+    if (g_nmap >= MAX_MAP) die("mapping table full");
+    g_map[g_nmap++] = (typeof(g_map[0])){b, n, src, st};
+}
+static void map_del_l(int i) { g_map[i] = g_map[--g_nmap]; }   // caller holds g_map_lock
+// Alias region page bitmap (4 KiB Horizon pages): which pages MapPhysicalMemory has committed. QueryMemory reports mapped runs as
+// Heap and free runs as Free (the SDK walks the alias region with QueryMemory to find space); MapPhysicalMemory hands out zeroed
+// pages as Horizon does (a page unmapped with MADV_FREE can keep its old contents until the kernel reclaims it).
+static _Atomic uint64_t *g_alias_bits;
+static uint64_t *g_alias_exposed;   // one bit per host page ever opened (g_map_lock)
+static _Atomic int64_t g_alias_mapped;
+void doom_alias_init(void) {
+    size_t pg = (size_t)getpagesize();
+    if (!(g_alias_bits = calloc((g_alias_cap >> 18) + 1, sizeof *g_alias_bits))) die("alias region page bitmap calloc");
+    if (!(g_alias_exposed = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_exposed))) die("alias exposure bitmap calloc");
+}
+static int64_t alias_pages(uint64_t off, uint64_t n, int map) {
+    int64_t ch = 0;
+    for (uint64_t p = off >> 12, e = (off + n + 0xFFF) >> 12; p < e; ) {
+        uint64_t sh = p & 63, k = 64 - sh < e - p ? 64 - sh : e - p, m = (k == 64 ? ~0ull : (1ull << k) - 1) << sh;
+        uint64_t old = map ? atomic_fetch_or(&g_alias_bits[p >> 6], m) : atomic_fetch_and(&g_alias_bits[p >> 6], ~m);
+        ch += __builtin_popcountll((map ? ~old : old) & m);
+        p += k;
+    }
+    return map ? ch : -ch;
+}
+static int64_t alias_unmapped(uint64_t off, uint64_t n) {
+    int64_t c = 0;
+    for (uint64_t p = off >> 12, e = (off + n + 0xFFF) >> 12; p < e; ) {
+        uint64_t sh = p & 63, k = 64 - sh < e - p ? 64 - sh : e - p, m = (k == 64 ? ~0ull : (1ull << k) - 1) << sh;
+        c += __builtin_popcountll(~atomic_load(&g_alias_bits[p >> 6]) & m);
+        p += k;
+    }
+    return c;
+}
+static uint64_t alias_mask(unsigned n) { return n == 64 ? UINT64_MAX : (UINT64_C(1) << n) - 1; }
+static uint64_t alias_run_end(uint64_t p, uint64_t end, int mapped) {
+    for (uint64_t first = p + 1; first < end;) {
+        unsigned shift = first & 63, n = (unsigned)(end - first < 64 - shift ? end - first : 64 - shift);
+        uint64_t bits = atomic_load(&g_alias_bits[first >> 6]);
+        uint64_t different = (mapped ? ~bits : bits) & (alias_mask(n) << shift);
+        if (different) return (first & ~UINT64_C(63)) + __builtin_ctzll(different);
+        first += n;
+    }
+    return end;
+}
+static void alias_query(uint64_t addr, uint64_t *base, uint64_t *size, int *mapped) {
+    uint64_t p = (addr - (uintptr_t)g_alias) >> 12, lo = p;
+    *mapped = (atomic_load(&g_alias_bits[p >> 6]) >> (p & 63)) & 1;
+    while (lo) {
+        uint64_t first = (lo - 1) & ~UINT64_C(63);
+        uint64_t bits = atomic_load(&g_alias_bits[first >> 6]);
+        uint64_t different = (*mapped ? ~bits : bits) & alias_mask((unsigned)(lo - first));
+        if (different) { lo = first + 64 - __builtin_clzll(different); break; }
+        lo = first;
+    }
+    uint64_t hi = alias_run_end(p, g_alias_cap >> 12, *mapped);
+    *base = (uintptr_t)g_alias + (lo << 12); *size = (hi - lo) << 12;
+}
+// Zero the pages of [off, off+size) that are not mapped yet but whose host page was opened before (never-opened pages are still the
+// mmap's zero pages)
+static void alias_initialize(uint64_t off, size_t size) {
+    size_t pg = (size_t)getpagesize(), ratio = pg >> 12;
+    uint64_t end = (off + size) >> 12;
+    for (uint64_t p = off >> 12; p < end;) {
+        int mapped = (atomic_load(&g_alias_bits[p >> 6]) >> (p & 63)) & 1;
+        uint64_t next = alias_run_end(p, end, mapped);
+        if (!mapped) {
+            uint64_t clear = p;
+            for (uint64_t q = p; q < next;) {
+                uint64_t host = q / ratio, stop = (host + 1) * ratio;
+                if (stop > next) stop = next;
+                if (!(g_alias_exposed[host >> 6] & (UINT64_C(1) << (host & 63)))) {
+                    if (clear < q) memset(g_alias + (clear << 12), 0, (q - clear) << 12);
+                    clear = stop;
+                }
+                q = stop;
+            }
+            if (clear < next) memset(g_alias + (clear << 12), 0, (next - clear) << 12);
+        }
+        p = next;
+    }
+    for (uint64_t h = off / pg, last = (off + size - 1) / pg; h <= last; ++h)
+        g_alias_exposed[h >> 6] |= UINT64_C(1) << (h & 63);
+}
+static int memory_contains(uint64_t base, uint64_t capacity, uint64_t addr, uint64_t size) {
+    return addr >= base && size <= capacity && addr - base <= capacity - size;
+}
+// MapMemory / UnmapMemory argument checks as the kernel makes them: 4 KiB alignment (InvalidAddress 0xCC01), nonzero aligned size
+// (InvalidSize 0xCA01), no wrap (InvalidCurrentMemory 0xD401), destination inside the stack region (InvalidMemoryRegion 0xDC01)
+static uint32_t map_arguments(uint64_t dst, uint64_t src, uint64_t size) {
+    if ((dst | src) & 0xfff) return 0xCC01;
+    if (!size || (size & 0xfff)) return 0xCA01;
+    if (size > UINT64_MAX - src || size > UINT64_MAX - dst) return 0xD401;
+    return memory_contains((uintptr_t)g_stack, g_stack_cap, dst, size) ? 0 : 0xDC01;
+}
+static int map_source_busy(uint64_t addr, uint64_t size) {   // g_map_lock held: the range is (part of) a source already lent to MapMemory
+    for (int i = 0; i < g_nmap; ++i)
+        if (addr < g_map[i].src + g_map[i].size && g_map[i].src < addr + size) return 1;
+    return 0;
+}
+// A borrowed source (MapMemory) reads as Locked with no permission (Horizon: IsBorrowed, the range is inaccessible while mapped)
+static void map_source_query(uint64_t addr, uint64_t *base, uint64_t *size, uint32_t *attr, uint64_t *perm) {
+    uint64_t lo = *base, remaining = *size;
+    for (int i = 0; i < g_nmap; ++i) {
+        uint64_t src = g_map[i].src, end = src + g_map[i].size;
+        uint64_t lower = lo, upper = remaining;
+        if (addr >= src && addr < end) {
+            if (src > lower) lower = src;
+            if (end - lo < upper) upper = end - lo;
+            *attr = 1; *perm = 0;
+        } else if (end <= addr && end > lower) lower = end;
+        else if (src > addr && src - lo < upper) upper = src - lo;
+        remaining = upper - (lower - lo); lo = lower;
+    }
+    *base = lo; *size = remaining;
+}
+// Module segments as the loader maps them: .text r-x (Code), .rodata r-- (Code), .data/.bss rw- (CodeData), the rewriter's patch
+// area r-x; the loader's key page inside the data segment is read-only
+static void module_readonly_run(uint64_t off, uint64_t start, uint64_t end, uint64_t *lo, uint64_t *hi, uint64_t *perm) {
+    if (start >= end) return;
+    if (off < start) { if (start < *hi) *hi = start; }
+    else if (off >= end) { if (end > *lo) *lo = end; }
+    else { if (start > *lo) *lo = start; if (end < *hi) *hi = end; *perm &= ~UINT64_C(2); }
+}
+static void module_query(const module_t *mm, uint64_t addr, uint64_t *base, uint64_t *size, uint64_t *state, uint64_t *perm) {
+    uint64_t off = addr - (uint64_t)mm->base, mb = (uint64_t)mm->base;
+    uint64_t ro = mm->ro_off ? mm->ro_off : mm->text_end, da = mm->data_off ? mm->data_off : ro, pa = mm->patch_off ? mm->patch_off : mm->size;
+    if (off < ro)      { *base = mb;      *size = ro;            *state = 3/*Code*/;     *perm = 5; }
+    else if (off < da) { *base = mb + ro; *size = da - ro;       *state = 3/*Code*/;     *perm = 1; }
+    else if (off < pa) { *base = mb + da; *size = pa - da;       *state = 4/*CodeData*/; *perm = 3; }
+    else               { *base = mb + pa; *size = mm->size - pa; *state = 4/*CodeData*/; *perm = 5; }
+    if (*state == 4 && *perm == 3 && mm->key_page_size) {
+        uint64_t lo = *base - mb, hi = lo + *size;
+        module_readonly_run(off, mm->key_page_off, mm->key_page_off + mm->key_page_size, &lo, &hi, perm);
+        *base = mb + lo; *size = hi - lo;
+    }
+}
+#endif
+
 int svc_thread(int num, uint64_t *regs);   // hle_thread.c：线程与同步类 | hle_thread.c: thread and synchronization kind
 
 uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
@@ -137,7 +296,15 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
     switch (num) {
     case 0x01: {  // SetHeapSize(out_addr*, size)  → x1 = heap base
         size_t size = regs[1];
+#ifdef DM_GAME_DOOM
+        // Beyond the heap region: ResultOutOfMemory (0xD001) as KPageTable::SetHeapSize returns, which the SDK's SetMemoryHeapSize turns into
+        // os::ResultOutOfMemory; InvalidCurrentMemory made the SDK abort (nxnative memory.md). Shrinking over a range lent to MapMemory: 0xD401
+        if (size > g_heap_cap) { LOG("SetHeapSize OOM: req %#zx > cap %#zx", size, g_heap_cap); regs[0] = 0xD001; return 0; }
+        { pthread_mutex_lock(&g_map_lock); int busy = size < g_heap_cur && map_source_busy((uintptr_t)g_heap + size, g_heap_cur - size); pthread_mutex_unlock(&g_map_lock);
+          if (busy) { regs[0] = 0xD401; return 0; } }
+#else
         if (size > g_heap_cap) { LOG("SetHeapSize OOM: req %#zx > cap %#zx", size, g_heap_cap); regs[0] = 0xD401; return 0; }
+#endif
         if (size + image_bytes() > app_pool()) { g_heap_rejects++; regs[0] = 0x10801; return 0; }   // 超出应用内存池：ResultLimitReached。游戏启动时按 2 MB 递减重试直到放得下（main+0x1b66184） | exceeds the application memory pool: ResultLimitReached. At startup the game retries in 2 MB decrements until it fits (main+0x1b66184)
         int rc = 0;
         if (size > g_heap_cur) rc = mprotect(g_heap + g_heap_cur, size - g_heap_cur, PROT_READ | PROT_WRITE);
@@ -147,6 +314,121 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         g_heap_cur = size;
         regs[0] = 0; regs[1] = (uint64_t)g_heap; return 0;
     }
+#ifdef DM_GAME_DOOM
+    case 0x02: case 0x03: {   // SetMemoryPermission / SetMemoryAttribute: bookkeeping only, but a range lent to MapMemory cannot be changed (0xD401)
+        uint64_t addr = regs[0], size = regs[1];
+        pthread_mutex_lock(&g_map_lock);
+        int busy = size > UINT64_MAX - addr || (size && map_source_busy(addr, size));
+        pthread_mutex_unlock(&g_map_lock);
+        regs[0] = busy ? 0xD401 : 0; return 0;
+    }
+    case 0x04: {  // MapMemory(dst, src, size): the SDK moves a thread's stack into the stack region
+        uint64_t dst = regs[0], src = regs[1], size = regs[2];
+        uint32_t result = map_arguments(dst, src, size);
+        if (result) { LOG("[RED] MapMemory refused (%#x): %#llx <- %#llx +%#llx", result, (unsigned long long)dst, (unsigned long long)src, (unsigned long long)size); regs[0] = result; return 0; }
+        pthread_mutex_lock(&g_map_lock);
+        // The source is not checked for guest backing (nxnative's map_source_backed): host-spawned guest threads (hle_guestthread.c)
+        // lend host-allocated stacks
+        if (map_find(dst, size) || map_source_busy(src, size)) result = 0xD401;
+        else if (g_nmap == MAX_MAP) result = 0xCE01;
+        if (result) { pthread_mutex_unlock(&g_map_lock); LOG("[RED] MapMemory refused (%#x): %#llx <- %#llx +%#llx", result, (unsigned long long)dst, (unsigned long long)src, (unsigned long long)size); regs[0] = result; return 0; }
+        uint64_t mask = (uint64_t)getpagesize() - 1;   // host page (4 KiB or 16 KiB on Android): the extra bytes opened are unused pages of the same region
+        uint64_t lo = dst & ~mask, hi = (dst + size + mask) & ~mask;
+        if (mprotect((void *)lo, hi - lo, PROT_READ | PROT_WRITE)) die("MapMemory mprotect errno=%d", errno);
+        memcpy((void *)dst, (void *)src, size);   // move semantics: the source is inaccessible while mapped (QueryMemory reports it Locked)
+        map_add_l(dst, size, src, 0x0B /*MappedMemory*/);
+        pthread_mutex_unlock(&g_map_lock);
+        if (g_flag.svc) LOG("MapMemory %#llx <- %#llx +%#llx", (unsigned long long)dst, (unsigned long long)src, (unsigned long long)size);
+        regs[0] = 0; return 0;
+    }
+    case 0x05: {  // UnmapMemory(dst, src, size): contents move back to the source
+        uint64_t dst = regs[0], src = regs[1], size = regs[2];
+        uint32_t result = map_arguments(dst, src, size);
+        if (result) { regs[0] = result; return 0; }
+        pthread_mutex_lock(&g_map_lock);
+        int k = map_find(dst, size);
+        if (!k || g_map[k - 1].base != dst || g_map[k - 1].size != size || g_map[k - 1].src != src) {
+            pthread_mutex_unlock(&g_map_lock); LOG("UnmapMemory does not match a mapping %#llx+%#llx", (unsigned long long)dst, (unsigned long long)size); regs[0] = 0xD401; return 0; }
+        memcpy((void *)src, (void *)dst, size);
+        map_del_l(k - 1);
+        pthread_mutex_unlock(&g_map_lock);
+        regs[0] = 0; return 0;
+    }
+    case 0x06: {  // QueryMemory(MemoryInfo* out, PageInfo* pout, addr) → x1 = pageinfo
+        uint64_t mi = regs[0], addr = regs[2];
+        uint8_t *a = (uint8_t *)addr;
+        uint64_t base, size, state, perm; uint32_t attr = 0;
+        int k; module_t *mm;
+        pthread_mutex_lock(&g_map_lock);
+        uint64_t ab = (uintptr_t)g_alias, ae = ab + g_alias_cap, rb = 0, rn = 0;
+        int mapped = 0, in_alias = addr >= ab && addr < ae;
+        if (in_alias) alias_query(addr, &rb, &rn, &mapped);
+        if (a >= g_heap && a < g_heap + g_heap_cur) { base = (uint64_t)g_heap; size = g_heap_cur; state = 5/*Heap*/; perm = 3; }
+        else if ((k = map_find(addr, 1))) { base = g_map[k-1].base; size = g_map[k-1].size; state = g_map[k-1].state; perm = 3; }
+        else if (in_alias && mapped) { base = rb; size = rn; state = 5; perm = 3; }
+        else if (a >= g_as && a < g_as + g_reserve) {   // free: up to the adjacent mapping / mapped alias run / heap boundary
+            uint64_t lo = (uint64_t)g_as, hi = (uint64_t)g_as + g_reserve;
+            if (a >= g_heap) lo = (uint64_t)g_heap + g_heap_cur;
+            else if (hi > (uint64_t)g_heap) hi = (uint64_t)g_heap;
+            if (in_alias) {
+                if (rb > ab && rb > lo) lo = rb;
+                if (rb + rn < ae && rb + rn < hi) hi = rb + rn;
+            } else if (addr < ab) {
+                alias_query(ab, &rb, &rn, &mapped);
+                uint64_t edge = mapped ? ab : rb + rn;
+                if ((mapped || edge < ae) && edge < hi) hi = edge;
+            } else {
+                alias_query(ae - 1, &rb, &rn, &mapped);
+                uint64_t edge = mapped ? ae : rb;
+                if ((mapped || edge > ab) && edge > lo) lo = edge;
+            }
+            for (int i = 0; i < g_nmap; i++) {
+                uint64_t e = g_map[i].base + g_map[i].size;
+                if (e <= addr && e > lo) lo = e;
+                if (g_map[i].base > addr && g_map[i].base < hi) hi = g_map[i].base;
+            }
+            base = lo; size = hi - lo; state = 0; perm = 0; }
+        else if ((mm = module_of(a)) && a >= mm->base) module_query(mm, addr, &base, &size, &state, &perm);
+        else {
+            uint64_t top = (uint64_t)pthread_get_stackaddr_np(pthread_self()), ssz = pthread_get_stacksize_np(pthread_self());
+            if (addr < top && addr >= top - ssz) { base = top - ssz; size = ssz; state = 0xB/*Stack*/; perm = 3; }
+            else { base = addr & ~0xFFFull; size = 0x1000; state = 0/*Free*/; perm = 0; } }
+        map_source_query(addr, &base, &size, &attr, &perm);
+        pthread_mutex_unlock(&g_map_lock);
+        if (mi) {
+            struct { uint64_t base, size; uint32_t state, attr, perm, ipc, device, reserved; } out = {base, size, (uint32_t)state, attr, (uint32_t)perm, 0, 0, 0};
+            _Static_assert(sizeof out == 40, "MemoryInfo ABI size");
+            memcpy((void *)(uintptr_t)mi, &out, sizeof out);
+        }
+        regs[0] = 0; regs[1] = 0; return 0;
+    }
+    case 0x2C: case 0x2D: {  // MapPhysicalMemory / UnmapPhysicalMemory(addr, size): alias region only, tracked per 4 KiB page
+        uintptr_t a = regs[0]; size_t size = regs[1];
+        if (!size || ((a | size) & 0xfff) || !memory_contains((uintptr_t)g_alias, g_alias_cap, a, size)) {
+            LOG("SVC %#x outside the alias region %p+%#zx", num, (void *)a, size); regs[0] = 0xD401; return 0; }
+        pthread_mutex_lock(&g_map_lock);
+        if (num == 0x2D && map_source_busy(a, size)) { pthread_mutex_unlock(&g_map_lock); regs[0] = 0xD401; return 0; }
+        uint64_t off = a - (uintptr_t)g_alias;
+        int64_t need = alias_unmapped(off, size) * 4096;
+        uintptr_t pg = (uintptr_t)getpagesize(), lo = a, hi = a + size, mlo = lo & ~(pg - 1), mhi = (hi + pg - 1) & ~(pg - 1);
+        int commit = num == 0x2C;
+        int64_t changed = commit ? need : (int64_t)size - need;
+        if (!commit) {   // a host page shared with a still-mapped neighbour stays open
+            if ((lo - mlo) / 4096 != (uint64_t)alias_unmapped(mlo - (uintptr_t)g_alias, lo - mlo)) mlo += pg;
+            if ((mhi - hi) / 4096 != (uint64_t)alias_unmapped(hi - (uintptr_t)g_alias, mhi - hi)) mhi -= pg;
+        }
+        if (changed && mhi > mlo) {
+            if (mprotect((void *)mlo, mhi - mlo, commit ? PROT_READ | PROT_WRITE : PROT_NONE)) die("SVC %#x mprotect %p+%#zx errno=%d", num, (void *)a, size, errno);
+            if (!commit) (void)madvise((void *)mlo, mhi - mlo, MADV_FREE);
+        }
+        if (commit && changed) alias_initialize(off, size);   // newly committed pages read as zero, as on Horizon
+        if (g_flag.svc) LOG("%sPhysicalMemory %p+%#zx", commit ? "Map" : "Unmap", (void *)a, size);
+        { int64_t d = alias_pages(off, size, commit) * 4096, before = atomic_fetch_add(&g_alias_mapped, d), after = before + d;
+          pthread_mutex_unlock(&g_map_lock);
+          if (before >> 28 != after >> 28) LOG("[mem] alias region mapped %.2f GB (alias region %.2f GB)", after / 1073741824.0, g_alias_cap / 1073741824.0); }
+        regs[0] = 0; return 0;
+    }
+#else
     case 0x02: regs[0] = 0; return 0;   // SetMemoryPermission
     case 0x03: regs[0] = 0; return 0;   // SetMemoryAttribute
     case 0x04: {  // MapMemory(dst, src, size)：SDK 建线程时把堆上的栈搬进栈区 | MapMemory(dst, src, size): when creating a thread the SDK moves the stack on the heap into the stack region
@@ -213,6 +495,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         if (g_flag.svc) LOG("%sPhysicalMemory %p+%#zx", num == 0x2C ? "Map" : "Unmap", a, size);
         regs[0] = 0; return 0;
     }
+#endif
     case 0x26: {  // Break(reason, ptr, size)：SDK 致命中止 | Break(reason, ptr, size): SDK fatal abort
         uint32_t res = (regs[1] && regs[2] >= 4) ? *(uint32_t *)regs[1] : 0;
         module_t *mm = module_of((void *)regs[30]);
@@ -240,12 +523,28 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         case I_UsedMem:  case I_UsedNonSys:  v = g_heap_cur + image_bytes(); break;   // 已用 = 堆 + 映像，与 SetHeapSize 的核对同一口径（原先写死 64 MB）。sdk 的 QueryMemoryInfo（sdk+0x34f4ec）只拿它算「程序占用」那一格； | Used = heap + image, the same accounting as the check in SetHeapSize (it used to be hard-coded to 64 MB). The sdk's QueryMemoryInfo (sdk+0x34f4ec) only uses it to compute the "program usage" field;
                                                  // 「可用总量」那一格直接是池总量，所以游戏启动设堆仍要从整池起按 2 MB 往下减到 池 − 映像（约 34 次被拒）——这是原版在真机上的走法，不是我们的口径错
                                                  // The "total available" field is simply the pool total, so at startup the game still has to step down from the whole pool by 2 MB at a time until pool - image (about 34 refusals) when setting its heap -- this is how the original behaves on the real device, not a mistake in our accounting
+#ifdef DM_GAME_DOOM
+        // [DOOM] the system resource DOOM's main.npdm declares (META +0x14) is 0: no virtual address memory, as on hardware
+        // (the SDK's IsVirtualAddressMemoryEnabled is "total != 0"; nxnative memory.md)
+        case I_SysResTotal: v = 0; break; case I_SysResUsed: v = 0; break;
+        // FreeThreadCount (Horizon 11+): the application's 96-thread limit less the game's live threads (Atmosphère kern_svc_info.cpp)
+        case 24: { int thr_limit_used(void); int u = thr_limit_used(); v = u < 96 ? 96 - u : 0; break; }
+#else
         case I_SysResTotal: v = 0x2000000; break; case I_SysResUsed: v = 0x400000; break;
+#endif
         case I_DebuggerAttached: v = 0; break;
         case I_RandomEntropy: { uint64_t dm_entropy64(void); v = dm_entropy64(); break; }   // DM_DETCLOCK 开时为确定流（hle_os.c） | a deterministic stream when DM_DETCLOCK is on (hle_os.c)
+#ifdef DM_GAME_DOOM
+        case I_ProgramId: v = 0x0100416004C00000ull; break;   // [DOOM] program id from main.npdm (ACI0)
+#else
         case I_ProgramId: v = 0x0100726014352000ull; break;
+#endif
         case I_IsApplication: v = 1; break;
+#ifdef DM_GAME_DOOM
+        case I_UserExcAddr: { static _Alignas(0x1000) uint8_t ctx[0x1000]; v = (uint64_t)ctx; break; }   // user exception context area (SetDyingMessageRegion writes into it; 0 would be a null write)
+#else
         case I_UserExcAddr: v = 0; break;
+#endif
         default: v = 0; break;
         }
         regs[0] = 0; regs[1] = v; return 0;

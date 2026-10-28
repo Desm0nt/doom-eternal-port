@@ -55,3 +55,19 @@ HLE_FORCE("_ZN2nn7friends18ShowUserDetailInfoERKNS_7account3UidERKNS1_23NetworkS
 HLE_FORCE("_ZN2nn7friends12UserPresence10InitializeERKNS_7account3UidE", "在线状态不可用（剪）", Result, h_fr_UpInit, void *self, const void *uid) { (void)self; (void)uid; return RES_FAIL; }
 HLE_FORCE("_ZN2nn7friends12UserPresence14SetDescriptionEPKc", "在线状态不可用（剪）", Result, h_fr_UpDesc, void *self, const char *s) { (void)self; (void)s; return RES_FAIL; }
 HLE_FORCE("_ZN2nn7friends12UserPresence6CommitEv", "在线状态不可用（剪）", Result, h_fr_UpCommit, void *self) { (void)self; return RES_FAIL; }
+#ifdef DM_GAME_DOOM
+#include <stdbool.h>
+// nnSdk 6.4.0 friends signatures (Uid-based list calls) and the extra AsyncContext / object entry points.
+HLE_FORCE("_ZN2nn7friends12AsyncContext7HasDoneEPb", "finished immediately", Result, h_d_fr_HasDone, void *self, bool *done) { (void)self; *done = true; return RES_OK; }
+HLE_FORCE("_ZN2nn7friends12AsyncContext6CancelEv", "nothing to cancel", Result, h_d_fr_Cancel, void *self) { (void)self; return RES_OK; }
+HLE_FORCE("_ZN2nn7friends13GetFriendListEPiPNS0_6FriendERKNS_7account3UidEiiRKNS0_12FriendFilterE", "friend list empty (offline)", Result, h_d_fr_GetFriendList,
+          int *count, void *out, const void *uid, int off, int n, const void *filt) { (void)out; (void)uid; (void)off; (void)n; (void)filt; if (count) *count = 0; return RES_FAIL; }
+HLE_FORCE("_ZN2nn7friends14GetProfileListEPNS0_12AsyncContextEPNS0_7ProfileEPKNS_7account23NetworkServiceAccountIdEi", "profile query fails (offline)", Result, h_d_fr_GetProfileList,
+          void *ctx, void *out, const void *ids, int n) { (void)ctx; (void)out; (void)ids; (void)n; return RES_FAIL; }
+HLE_FORCE("_ZN2nn7friends14AddPlayHistoryERKNS_7account3UidERKNS0_26PlayHistoryRegistrationKeyERKNS0_15InAppScreenNameESA_", "play history: not recorded (offline)", Result, h_d_fr_AddPlayHistory,
+          const void *uid, const void *key, const void *a, const void *b) { (void)uid; (void)key; (void)a; (void)b; return RES_OK; }
+// The SDK constructors zero the object (sdk+0x1d0800: memset 0x200; sdk+0x1d15d0: memset 0x100), and the game reads them with the SDK's pure
+// getters (Profile::IsValid = byte +0xd0, GetNickname / GetAccountId): zeroed as on the console, so an unfilled profile reads as invalid
+HLE_FORCE("_ZN2nn7friends6FriendC1Ev", "friend object: zeroed (0x200 bytes, as the SDK)", void, h_d_fr_FriendCtor, void *self) { memset(self, 0, 0x200); }
+HLE_FORCE("_ZN2nn7friends7ProfileC1Ev", "profile object: zeroed (0x100 bytes, as the SDK)", void, h_d_fr_ProfileCtor, void *self) { memset(self, 0, 0x100); }
+#endif

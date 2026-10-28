@@ -58,6 +58,14 @@ void dm_focus_set(int st);
 // Audio pause / resume following the lifecycle (called by the front end on going to background / returning to foreground)
 void dm_audio_suspend(int on);
 uint64_t dm_audio_render_calls(void);   // 声卡回调累计次数（静音接收端不计） | Cumulative sound card callback count (the silent sink is not counted)
+// hle_audio.c 对其他 HLE 文件的入口（DOOM 的 AudioRenderer / OpenDefaultAudioOut 用）
+// hle_audio.c entry points for other HLE files (used by DOOM's AudioRenderer / OpenDefaultAudioOut)
+Result dm_audio_open_out(void *g, void *ev, const char *name, const void *param);   // = OpenAudioOut 的宿主实现 | = host OpenAudioOut
+typedef void (*dm_audio_fill_fn)(void *ctx, int16_t *dst, unsigned frames);       // 交错 16 位、48 kHz、frames 帧 | interleaved 16-bit, 48 kHz, `frames` frames
+void *dm_audio_source_open(int ch, dm_audio_fill_fn fill, void *ctx, const char *name);
+void dm_audio_source_start(void *h);
+void dm_audio_source_stop(void *h);
+void dm_audio_source_close(void *h);
 
 // ---------- 宿主调用号登记表（剪口把游戏内部函数入口换成 `svc #号; ret`，改写器把它变成宿主门）----------
 // Horizon 的 SVC 号只用到 0x7F，0x80 起留作宿主调用。新增必须在这里登记，号码不得重复；分派在 hle_svc.c → svc_host_call。

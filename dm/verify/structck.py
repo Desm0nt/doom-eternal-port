@@ -85,8 +85,11 @@ def sysk(t):
 sites = {}; wins = []; jumps = 0
 for l in open(f'{out_dir}/{mod}.sites.tsv'):
     f = l.split(); a = int(f[0], 16)
-    if f[1] == 'J': jumps += 1; continue
+    if f[1] in ('J', 'JW'): jumps += 1; continue                   # JW: offset table (its br x18 has its own x18 line)
     if f[1] == 'W': wins.append((a, int(f[2], 16))); sites[a] = 'W'
+    elif f[1] == 'RW':                                             # retry window: retry block + window tail, copied together (head = retry block start)
+        for r in f[2].split(','): lo_, hi_ = (int(x, 16) for x in r.split(':')); wins.append((lo_, hi_))
+        sites[a] = 'W'
     else: sites[a] = f[1]
 inwin = set(o for lo, hi in wins for o in range(lo, hi, 4))
 
@@ -223,7 +226,8 @@ for o, t in D.items():
     if k: ind[o] = k
 miss = sorted(o for o in ind if o not in sites and o not in inwin)
 if miss: bad(f'独立反汇编有、改写点没覆盖：{len(miss)} 例 {[(hex(x), D[x]) for x in miss[:5]]}')
-extra = sorted(a for a, k in sites.items() if k != 'W' and a not in ind and a not in _hostcall)   # 剪口引入的 svc 不在原映像里 | The svc introduced by a cut is not in the original image
+# sub sp, sp, xN (site_sp_align) is not in the independent set: checked against its encoding instead
+extra = sorted(a for a, k in sites.items() if k != 'W' and a not in ind and a not in _hostcall and not (k == 'sp_align' and W(orig, a) & 0xFFE0FFFF == 0xCB2063FF))   # 剪口引入的 svc 不在原映像里 | The svc introduced by a cut is not in the original image
 if extra: bad(f'改写点不在独立集合里：{len(extra)} 例 {[(hex(x), D.get(x)) for x in extra[:5]]}')
 kmis = sorted(a for a, k in sites.items() if k != 'W' and a in ind and ind[a] != k)
 if kmis: bad(f'改写点种类与独立判读不同：{len(kmis)} 例 {[(hex(x), sites[x], D[x]) for x in kmis[:5]]}')

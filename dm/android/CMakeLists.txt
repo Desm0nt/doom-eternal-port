@@ -13,6 +13,20 @@
 # Outputs: dmhost (command line, run from adb shell, for development checks); libdm.so (the App's JNI host).
 cmake_minimum_required(VERSION 3.22)
 project(dm_android C CXX ASM)
+# [DOOM] Target game: d2r (upstream default, unchanged) | doom (lean core: no D2R feature code, no D2R-derived generated headers).
+set(DM_GAME "d2r" CACHE STRING "Target game: d2r | doom")
+set_property(CACHE DM_GAME PROPERTY STRINGS d2r doom)
+if(DM_GAME STREQUAL "doom")
+  set(DM_GAME_DOOM ON)
+  add_compile_definitions(DM_GAME_DOOM=1)
+  # Empty stand-in gen dir (no game content); only needed so the include path / prefix map stay valid.
+  if(NOT DM_GEN_DIR)
+    get_filename_component(DM_GEN_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../../work/gen-doom ABSOLUTE)
+  endif()
+  file(MAKE_DIRECTORY ${DM_GEN_DIR})
+elseif(NOT DM_GAME STREQUAL "d2r")
+  message(FATAL_ERROR "DM_GAME must be d2r or doom (got '${DM_GAME}')")
+endif()
 # 产物里不留本机路径（断言带的 __FILE__、调试信息里的源文件 / 生成目录 / NDK 路径都会编进 libdm.so，暴露用户名与目录结构）：
 # 一律换成中性前缀。长的在前（构建目录在源码树里面）。发布包核对见 tools/shell_apk.sh。
 # No local paths in the products (__FILE__ in assertions and the source / generated / NDK paths in debug info all end up in libdm.so,
@@ -26,7 +40,7 @@ add_subdirectory(../gfx/vulkan ${CMAKE_CURRENT_BINARY_DIR}/vulkan)
 
 set(DM ${CMAKE_CURRENT_SOURCE_DIR}/..)
 set(HOST ${DM}/host)
-if(NOT DM_GEN_DIR OR NOT EXISTS ${DM_GEN_DIR}/dm_vault_tab.h)
+if(NOT DM_GAME_DOOM AND (NOT DM_GEN_DIR OR NOT EXISTS ${DM_GEN_DIR}/dm_vault_tab.h))
   message(FATAL_ERROR "要 -DDM_GEN_DIR=<由游戏文件生成的宿主表头目录>（dm_vault_tab.h / dm_hud_exp.h / dm_bright_levels.inc，见 dm/host/Makefile）")
 endif()
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -61,6 +75,33 @@ endif()
 include(${CMAKE_CURRENT_BINARY_DIR}/host_sources.cmake)
 file(GLOB HLE_SRCS CONFIGURE_DEPENDS ${HOST}/hle_*.c)
 file(GLOB GFX_SRCS CONFIGURE_DEPENDS ${DM}/gfx/*.c ${DM}/gfx/nvn/*.c ${DM}/gfx/tex/*.c)
+if(DM_GAME_DOOM)
+  # [DOOM] Lean core: explicit allowlist instead of the Makefile list (diag.c, dm_*.c game features, ios touch-game bridge are D2R-only).
+  set(HOST_SRCS
+    ${HOST}/crash.c ${HOST}/hle.c ${HOST}/loader.c ${HOST}/thread.c ${HOST}/dm_prof.c
+    ${HOST}/dm_movie_decode.c
+    ${DM}/ios/Sources/dm_touch_controls.c
+    ${HOST}/doom_stubs.c)
+  # D2R-only service-layer files (TACT/CASC, Granny, character name, private aim, target ranking).
+  list(REMOVE_ITEM HLE_SRCS ${HOST}/hle_tact.c ${HOST}/hle_granny.c ${HOST}/hle_charname.c ${HOST}/hle_private_aim.c ${HOST}/hle_target.c)
+  # libdeflate was only used by hle_tact.c (BLTE zlib blocks).
+  set(LIBDEFLATE_SRCS)
+  # hid six-axis / vibration-info entries live in hle_hid.c (gyro from the phone); hle_doom.c carried placeholder stubs for them.
+  # A symbol may be force-taken only once (loader.c force_init dies on duplicates), so hle_hid.c registers its versions only once
+  # hle_doom.c no longer has the placeholders. Re-checked whenever hle_doom.c changes.
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${HOST}/hle_doom.c)
+  file(READ ${HOST}/hle_doom.c DM_HLE_DOOM_TEXT)
+  string(FIND "${DM_HLE_DOOM_TEXT}" "_ZN2nn3hid23GetSixAxisSensorHandles" DM_DOOM_SIX_STUB)
+  string(FIND "${DM_HLE_DOOM_TEXT}" "_ZN2nn3hid22GetVibrationDeviceInfo" DM_DOOM_VIBINFO_STUB)
+  if(DM_DOOM_SIX_STUB EQUAL -1)
+    add_compile_definitions(DM_HID_SIXAXIS_HERE=1)
+  else()
+    message(STATUS "hle_doom.c still stubs the six-axis sensor: gyro (hle_hid.c) stays off")
+  endif()
+  if(DM_DOOM_VIBINFO_STUB EQUAL -1)
+    add_compile_definitions(DM_HID_VIBINFO_HERE=1)
+  endif()
+endif()
 
 # ---- 汇编：Mach-O → ELF | Assembly: Mach-O → ELF ----
 set(ASM_SRCS)
@@ -75,7 +116,11 @@ endforeach()
 set(ANDROID_SRCS
   ${CMAKE_CURRENT_SOURCE_DIR}/front_android.c
   ${CMAKE_CURRENT_SOURCE_DIR}/touch_android.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/haptics_android.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/perf_android.c
   ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_present.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/vk_driver.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/vk_tramp.S
   ${CMAKE_CURRENT_SOURCE_DIR}/compat/clonefile.c
   ${CMAKE_CURRENT_SOURCE_DIR}/compat/digest.c
   ${CMAKE_CURRENT_SOURCE_DIR}/compat/mach_thread.c
@@ -84,6 +129,7 @@ set(ANDROID_SRCS
 
 # 技能索引由玩家资源在仓外生成；公共只读桥复用同一套身份与过期校验。
 # Generate the skill index outside the repository from the player's files; share identity and freshness checks.
+if(NOT DM_GAME_DOOM)   # [DOOM] D2R skill-art bridge (reads D2R main+0x... addresses) and generated art table: not built for doom
 if(NOT EXISTS ${DM_GEN_DIR}/dm_touch_native_art.c)
   message(FATAL_ERROR "Generate native_art/generate.py <romfs> --output-dir <DM_GEN_DIR> first")
 endif()
@@ -92,6 +138,7 @@ list(APPEND ANDROID_SRCS
   ${DM}/ios/Sources/dm_touch_game_identity.c
   ${DM}/ios/Sources/dm_touch_game_bridge.c
   ${DM_GEN_DIR}/dm_touch_native_art.c)
+endif()
 
 add_library(dmcore STATIC ${HOST_SRCS} ${HLE_SRCS} ${GFX_SRCS} ${LIBDEFLATE_SRCS} ${ASM_SRCS} ${ANDROID_SRCS})
 list(REMOVE_DUPLICATES HOST_SRCS)
@@ -101,7 +148,14 @@ target_include_directories(dmcore PUBLIC ${DM}/ios/Sources)
 # Same optimization level as the Makefile (-O1 -g); dm_android_compat.h force-included; -fno-strict-aliasing matches the host's habit of reading and writing guest memory under Apple clang's default behaviour
 set(DM_CFLAGS -O1 -g -Wall -Wno-unused-function -fno-strict-aliasing -include ${CMAKE_CURRENT_SOURCE_DIR}/compat/include/dm_android_compat.h)
 target_compile_options(dmcore PUBLIC $<$<COMPILE_LANGUAGE:C>:${DM_CFLAGS} -std=gnu17>)
-target_link_libraries(dmcore PUBLIC dm_vulkan_engine aaudio android log m dl)
+# [DOOM] Vulkan through trampolines (vk_tramp.S + vk_driver.c): the system loader or a custom driver (Turnip) through
+# libadrenotools (BSD-2, third_party/libadrenotools); its hook libraries are packaged next to libdm.so (tools/build_apk.ps1).
+set(BUILD_SHARED_LIBS_SAVED ${BUILD_SHARED_LIBS})
+set(BUILD_SHARED_LIBS OFF)
+add_subdirectory(${DM_PATH_ROOT}/../third_party/libadrenotools ${CMAKE_CURRENT_BINARY_DIR}/adrenotools)
+set(BUILD_SHARED_LIBS ${BUILD_SHARED_LIBS_SAVED})
+target_compile_definitions(dmcore PRIVATE DM_ADRENOTOOLS=1)
+target_link_libraries(dmcore PUBLIC dm_vulkan_engine adrenotools aaudio android log m dl)
 
 # 命令行宿主：main.c 原样 | Command-line host: main.c as is
 add_executable(dmhost ${HOST}/main.c)
@@ -116,7 +170,11 @@ target_link_options(dmhost PRIVATE -Wl,--no-undefined -Wl,-z,nostart-stop-gc -Wl
 add_library(dm_app_main OBJECT ${HOST}/main.c)
 target_link_libraries(dm_app_main PRIVATE dmcore)
 target_compile_definitions(dm_app_main PRIVATE main=dm_main)
+if(DM_GAME_DOOM)   # [DOOM] no D2R overlay contract / touch-art validation
+  add_library(dm SHARED $<TARGET_OBJECTS:dm_app_main> ${CMAKE_CURRENT_SOURCE_DIR}/jni_android.c ${CMAKE_CURRENT_SOURCE_DIR}/text_input_jni.c ${CMAKE_CURRENT_SOURCE_DIR}/touch_android_jni.c)
+else()
 add_library(dm SHARED $<TARGET_OBJECTS:dm_app_main> ${CMAKE_CURRENT_SOURCE_DIR}/jni_android.c ${CMAKE_CURRENT_SOURCE_DIR}/text_input_jni.c ${CMAKE_CURRENT_SOURCE_DIR}/touch_android_jni.c ${CMAKE_CURRENT_SOURCE_DIR}/overlay_validate.c ${DM_OVERLAY_HEADER})
+endif()
 target_include_directories(dm PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 target_compile_definitions(dm PRIVATE $<$<CONFIG:Debug>:DM_ANDROID_DEBUG_ENV=1>)
 target_link_libraries(dm PRIVATE -Wl,--whole-archive dmcore -Wl,--no-whole-archive android)
