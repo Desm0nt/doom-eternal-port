@@ -52,6 +52,14 @@ RO_OFF, DATA_OFF = segs[1][1], segs[2][1]
 KEY_PAGE_OFF = (len(IMG) + 0x3FFF) & ~0x3FFF
 IMG.extend(bytes(0x4000))
 PATCH_OFF = (len(IMG) + 0xFFFF) & ~0xFFFF
+# [ETERNAL] A module whose image (with .bss) is so large that a patch area after it is out of b/bl range (+-128 MB) of the start of
+# .text (DOOM Eternal main: 135 MB) gets the patch area in front of the image instead: PATCH_OFF < 0, patched.bin = patch area
+# (PRE bytes) + image, and the loader puts the module base PRE bytes into the file. Smaller modules keep the layout above unchanged.
+PRE = 0
+if PATCH_OFF + (16 << 20) > (1 << 27):
+    PRE = int(os.environ.get('DM_PATCH_PRE_MB', '16')) << 20
+    assert TEXT_END + PRE < (1 << 27), 'text too large even for a patch area in front of the image'
+    PATCH_OFF = -PRE
 
 # ---- 已登记剪口：{NSO 构建号: [(偏移, 原字节, 新字节, 理由)]} ----
 # 联网剪口（排除范围：战网 / 联机）：取自社区离线修复（LFS Mod Offline Fix for v2228224，与官方 94012 main 只差这 7 个字）。
@@ -488,6 +496,18 @@ def sp_frame(ins, w, dlt):
         return (F, [nw]) if same(nw, off) else None
     return None
 
+def sp_far_store(ins, w, T):
+    """stur（非缩放、通用寄存器、存储）以 sp 为基址、偏移 +16 后 > 255：→ [add T, sp, #off; stur Rt, [T]]；否则 None。
+    stur (unscaled, general register, store) based on sp whose offset + 16 is > 255: -> [add T, sp, #off; stur Rt, [T]]; otherwise None."""
+    if (w >> 27) & 7 != 0b111 or (w >> 26) & 1 or (w >> 5) & 31 != 31: return None
+    if (w >> 24) & 3 != 0 or (w >> 21) & 1 or (w >> 10) & 3 != 0 or (w >> 22) & 3 != 0: return None   # stur（opc 00 = 存储 | store）
+    off = ((((w >> 12) & 0x1FF) ^ 0x100) - 0x100) + 16
+    if off <= 255 or off > 0xFFF or w & 31 == T: return None
+    nw = (w & ~(0x1FF << 12) & ~(31 << 5)) | (T << 5)
+    o, d = dis(w, ins.address), dis(nw, ins.address)
+    if d.mnemonic != o.mnemonic or d.op_str != o.op_str.split(', [')[0] + f', [x{T}]': return None
+    return [ADDI(T, 31, off), nw]
+
 def site_plain(ins):
     S, T = pick(regs_in(ins))
     dlt = sp_delta(ins)
@@ -499,6 +519,18 @@ def site_plain(ins):
         for x in words: emit(x)
         emit(STRX(S, T))
         emit(LDP_POST(S, T, 31, F + dlt)); emit(B(here(), ins.address + 4))
+        return start
+    far = sp_far_store(ins, subst(ins, S), T) if NOREDZONE and dlt == 0 else None
+    if far:
+        # 安卓：stur xS, [sp, #imm]，imm + 16 超出 ldur/stur 的 imm9（main+0x9736f0 stur x18, [sp, #0xf6]）：地址经 T 算（add T, sp, #imm+16），
+        # 原指令只读 x18（存储），槽值不变，故不写回槽（T 已不指向槽）。
+        # Android: stur xS, [sp, #imm] whose imm + 16 is outside the ldur/stur imm9 (main+0x9736f0 stur x18, [sp, #0xf6]): the address goes
+        # through T (add T, sp, #imm+16); the original only reads x18 (a store), so the slot is unchanged and is not written back (T no
+        # longer points at it).
+        start = here()
+        emit(STP_PRE(S, T, 31, -16)); emit_tp(T); emit_slot_addr(T, S, 'K18'); emit(LDRX(S, T))
+        for x in far: emit(x)
+        emit(LDP_POST(S, T, 31, 16)); emit(B(here(), ins.address + 4))
         return start
     if NOREDZONE: stat('below_sp')
     save = -16 if dlt == 0 else -112          # 改 sp 的指令会写到 sp 下方，暂存放到保留区深处 | Instructions that modify sp write below sp, so the scratch save is placed deep in the reserved area
@@ -1524,7 +1556,12 @@ if RULE_RUN:
 
 os.makedirs(outdir, exist_ok=True)
 P = lambda ext: os.path.join(outdir, f'{NAME}.{ext}')
-open(P('patched.bin'), 'wb').write(IMG + bytearray(PATCH_OFF - len(IMG)) + patch)
+if PRE:
+    assert len(patch) <= PRE, f'patch area {len(patch):#x} > PRE {PRE:#x}: raise DM_PATCH_PRE_MB'
+    open(P('patched.bin'), 'wb').write(patch + bytearray(PRE - len(patch)) + IMG)
+else:
+    open(P('patched.bin'), 'wb').write(IMG + bytearray(PATCH_OFF - len(IMG)) + patch)
+U64 = lambda v: v & 0xFFFFFFFFFFFFFFFF   # negative (patch area in front of the image) offsets are written as 64-bit two's complement
 import hashlib
 with open(os.path.join(outdir, 'build_src.sha256'), 'w') as f:
     f.write(hashlib.sha256(open(os.path.abspath(__file__), 'rb').read()).hexdigest() + '  patch_nso.py\n')
@@ -1541,10 +1578,10 @@ elif os.path.exists(P('rules.tsv')):
     os.unlink(P('rules.tsv'))  # 重出native时清本模块旧规则登记，不让旧manifest混入原资源域 | When rebuilding native, clear this module's old rule registration so the old manifest does not leak into the original-resource domain
 with open(P('fixups.tsv'), 'w') as f:
     f.write(f'# TARGET\t{ {"apple": 0, "android": 1, "ohos": 2}[TARGET]:#x}\n')   # 0 = 苹果，1 = 安卓，2 = 鸿蒙；装载器核对与自己相符 | 0 = Apple, 1 = Android, 2 = HarmonyOS; the loader checks it matches itself
-    f.write(f'# PATCH_OFF\t{PATCH_OFF:#x}\n# KEY_PAGE_OFF\t{KEY_PAGE_OFF:#x}\n# KEY_PAGE_SIZE\t0x4000\n# TEXT_END\t{TEXT_END:#x}\n# RO_OFF\t{RO_OFF:#x}\n# DATA_OFF\t{DATA_OFF:#x}\n')
+    f.write(f'# PATCH_OFF\t{U64(PATCH_OFF):#x}\n# KEY_PAGE_OFF\t{KEY_PAGE_OFF:#x}\n# KEY_PAGE_SIZE\t0x4000\n# TEXT_END\t{TEXT_END:#x}\n# RO_OFF\t{RO_OFF:#x}\n# DATA_OFF\t{DATA_OFF:#x}\n')
     for k in KEY_INDEX: f.write(f'# KEY_{k}_IDX\t{KEY_INDEX[k]}\n')
 with open(P('gates.tsv'), 'w') as f:
-    for ret, k, arg, orig in gates: f.write(f'{ret:#x}\t{k}\t{arg}\t{orig:#x}\n')
+    for ret, k, arg, orig in gates: f.write(f'{U64(ret):#x}\t{k}\t{arg}\t{orig:#x}\n')
 with open(P('sites.tsv'), 'w') as f:
     for a in sorted(kinds):
         if a not in done: f.write(f'{a:#x}\t{kinds[a][0]}\n')

@@ -36,7 +36,14 @@ static void mem_init(void) {
     if (g_as) return;
     // 从 5120 MiB 起逐档降级（每档减 128 MiB），下限 4864 MiB（堆容量 = reserve − 1 GB ≥ 3728 MB + 余量）
     // Step down from 5120 MiB (128 MiB per step), floor 4864 MiB (heap capacity = reserve − 1 GB ≥ 3728 MB + margin)
-    const size_t start = 5ull << 30, step = 128ull << 20, limit = 4864ull << 20;
+#ifdef DM_GAME_ETERNAL
+    // [ETERNAL] nninitStartup reserves a 4 GiB virtual range through the VammManager (nn::os::AllocateAddressRegion, main+0x345a3ac),
+    // which lives in the alias region (8 GiB here, at the end of the block; only address space until MapPhysicalMemory).
+    const size_t ALIAS_BIG = 8ull << 30;
+#else
+    const size_t ALIAS_BIG = 0;
+#endif
+    const size_t start = (5ull << 30) + ALIAS_BIG, step = 128ull << 20, limit = (4864ull << 20) + ALIAS_BIG;
     for (size_t sz = start; sz >= limit; sz -= step) {
         g_as = mmap(NULL, sz, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
         if (g_as != MAP_FAILED) { g_reserve = sz; break; }
@@ -48,6 +55,7 @@ static void mem_init(void) {
     g_alias = g_as + 0x10000000; g_alias_cap = 0x20000000;
     g_stack = g_as + 0x30000000; g_stack_cap = 0x10000000;
     g_heap  = g_as + 0x40000000; g_heap_cap  = g_reserve - 0x40000000;
+    if (ALIAS_BIG) { g_alias = g_as + g_reserve - ALIAS_BIG; g_alias_cap = ALIAS_BIG; g_heap_cap -= ALIAS_BIG; }
 #ifdef DM_GAME_DOOM
     { void doom_alias_init(void); doom_alias_init(); }
 #endif

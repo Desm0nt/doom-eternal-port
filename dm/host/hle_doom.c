@@ -104,4 +104,23 @@ HLE_FORCE("_ZN2nn8settings12LanguageCode4MakeENS0_8LanguageE", "Language enum ->
     return v;
 }
 
+#ifdef DM_GAME_ETERNAL
+// ---- [ETERNAL] nn::ro (dynamic modules): the only NRO is /nro/Party.nro (PlayFab Party, multiplayer voice / text chat). The port is
+// offline, so the ro service "works" but every module load fails: the game then has no Party (its Party* imports stay host stubs).
+// ---- [ETERNAL] oe calls DOOM (2016) never made (each would IPC the applet service, which the host does not have, and abort)
+HLE_FORCE("_ZN2nn2oe25GetProgramTotalActiveTimeEv", "oe: active time = guest uptime (TimeSpan ns)", int64_t, h_oe_ActiveTime, void) { return (int64_t)guest_ns(); }
+HLE_FORCE("_ZN2nn2oe27GetPerformanceConfigurationENS0_15PerformanceModeE", "oe: clocks of a mode (handheld default 0x92220007)", uint32_t, h_oe_GetPerfConf, int mode) { (void)mode; return 0x92220007u; }
+HLE_FORCE("_ZN2nn2oe15SetCpuBoostModeENS0_12CpuBoostModeE", "oe: CPU boost is the phone's", void, h_oe_CpuBoost, int mode) { LOG("oe::SetCpuBoostMode %d (ignored)", mode); }
+#define RO_NOT_LOADED ((Result)((1u << 9) | 22u))   // module 22 (ro), description 1
+HLE_FORCE("_ZN2nn2ro10InitializeEv", "ro: no service, nothing to set up", Result, h_ro_Init, void) { LOG("ro::Initialize (offline: modules are not loaded)"); return 0; }
+HLE_FORCE("_ZN2nn2ro13GetBufferSizeEPmPKv", "ro: work buffer size (none needed)", Result, h_ro_BufSize, uint64_t *size, const void *nro) {
+    (void)nro; if (size) *size = 0x1000; return 0;
+}
+HLE_FORCE("_ZN2nn2ro18RegisterModuleInfoEPNS0_16RegistrationInfoEPKv", "ro: NRR registration accepted", Result, h_ro_RegInfo, void *info, const void *nrr) {
+    (void)info; (void)nrr; LOG("ro::RegisterModuleInfo"); return 0;
+}
+HLE_FORCE("_ZN2nn2ro10LoadModuleEPNS0_6ModuleEPKvPvmi", "ro: modules are not loaded (Party.nro = online chat)", Result, h_ro_Load, void *mod, const void *image, void *buf, uint64_t size, int flag) {
+    (void)mod; (void)buf; (void)flag; LOG("ro::LoadModule image %p size %#llx -> not loaded", image, (unsigned long long)size); return RO_NOT_LOADED;
+}
+#endif
 #endif

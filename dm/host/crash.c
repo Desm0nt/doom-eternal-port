@@ -143,6 +143,18 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
     for (int i = 0; i < 29; i++) fprintf(stderr, "x%d=%#llx%s", i, UC_X(uc, i), i % 6 == 5 ? "\n" : " ");
     fprintf(stderr, "\n");
     dm_backtrace(UC_FP(uc));
+#ifdef DM_GAME_ETERNAL
+    {   // [ETERNAL] code addresses found on the stack (return addresses even when fp / lr are garbage, e.g. a jump through a bad pointer)
+        const uint64_t *sp = (const uint64_t *)(uintptr_t)UC_SP(uc); int n = 0;
+        fprintf(stderr, "[dm] stack scan:");
+        for (int i = 0; sp && !((uintptr_t)sp & 7) && i < 512 && n < 24; i++) {
+            module_t *m = module_of((const void *)(uintptr_t)sp[i]);
+            if (m && sp[i] >= (uint64_t)(uintptr_t)m->base && sp[i] < (uint64_t)(uintptr_t)m->base + m->text_end) { off("", sp[i]); fprintf(stderr, "@%d", i); n++; }
+        }
+        fputc(10, stderr);
+        void dm_nvn_trace_dump(void) __attribute__((weak)); if (dm_nvn_trace_dump) dm_nvn_trace_dump();
+    }
+#endif
     if (g_dump_hook) g_dump_hook();
     _exit(128 + sig);
 }

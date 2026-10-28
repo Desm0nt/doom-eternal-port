@@ -77,3 +77,47 @@ _nvn_prof_entry:
     ldp x29, x30, [sp]
     add sp, sp, #240
     ret
+
+// [ETERNAL] Trace wrapper (DM_NVN_TRACE=1: every slot points here): same frame as the timing wrapper, calls
+// nvn_trace_c(i, x0, x1, x2) to record the call in a ring (printed on a crash), then the real implementation (nvn_real[i]).
+    .globl _nvn_trace_entry
+    .p2align 2
+_nvn_trace_entry:
+    sub sp, sp, #240
+    stp x29, x30, [sp]
+    mov x29, sp
+    stp x0, x1, [sp, #16]
+    stp x2, x3, [sp, #32]
+    stp x4, x5, [sp, #48]
+    stp x6, x7, [sp, #64]
+    stp q0, q1, [sp, #96]
+    stp q2, q3, [sp, #128]
+    stp q4, q5, [sp, #160]
+    stp q6, q7, [sp, #192]
+    adrp x9, _nvn_slot@PAGE
+    add x9, x9, _nvn_slot@PAGEOFF
+    sub x16, x16, x9
+    lsr x16, x16, #4
+    str x16, [sp, #80]
+    mov x3, x2
+    mov x2, x1
+    mov x1, x0
+    mov x0, x16
+    ldr x4, [sp, #8]
+    bl _nvn_trace_c
+    ldr x16, [sp, #80]
+    adrp x9, _nvn_real@PAGE
+    add x9, x9, _nvn_real@PAGEOFF
+    ldr x17, [x9, x16, lsl #3]
+    ldp x0, x1, [sp, #16]
+    ldp x2, x3, [sp, #32]
+    ldp x4, x5, [sp, #48]
+    ldp x6, x7, [sp, #64]
+    ldp q0, q1, [sp, #96]
+    ldp q2, q3, [sp, #128]
+    ldp q4, q5, [sp, #160]
+    ldp q6, q7, [sp, #192]
+    blr x17
+    ldp x29, x30, [sp]
+    add sp, sp, #240
+    ret

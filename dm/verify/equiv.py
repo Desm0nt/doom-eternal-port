@@ -37,6 +37,13 @@ SP0 = 0x800000
 DIR, MOD = A.dir, A.mod
 hdr = nsoimg.header(DIR, MOD)                  # 表头：段边界与写死进指令的线程槽号 | Header: segment boundaries and the thread slot numbers hard-coded into instructions
 PATCH_OFF = hdr['PATCH_OFF']
+# PRE layout (patch_nso.py [ETERNAL]): an image too large for b/bl to reach a patch area after it gets the patch area in front,
+# at image offsets [-PRE, 0); the header writes PATCH_OFF as 64-bit two's complement, and patched.bin = patch area + image
+# (image offset o = file offset o + PRE). PRE = 0 is the old layout (patch area after the image, file offset = image offset).
+if PATCH_OFF >= 1 << 63: PATCH_OFF -= 1 << 64
+PRE = -PATCH_OFF if PATCH_OFF < 0 else 0
+def in_patch(o):   # image offset o inside the patch area
+    return PATCH_OFF <= o < 0 if PRE else o >= PATCH_OFF
 KEY_IDX = {k[4:-4]: v for k, v in hdr.items() if k.startswith('KEY_') and k.endswith('_IDX')}
 KEY_SLOT = {k: 300 + i for i, k in enumerate(sorted(KEY_IDX, key=KEY_IDX.get))}
 SLOT18, SLOTTLS, SLOTTLR = (KEY_SLOT[k] for k in ('K18', 'KTLS', 'KTLR'))
@@ -48,6 +55,7 @@ KEY_PAGE_OFF = hdr['KEY_PAGE_OFF']
 # Android rewrite blocks must not leave anything they still need below sp (a signal frame would overwrite it), so a read by the
 # rewritten image from an address below sp counts as a below-sp read, and fails on Android.
 ANDROID = hdr.get('TARGET', 0) == 1
+SLOTW = {(TSD + 8 * k, 8) for k in KEY_SLOT.values()}
 TCB = TSD + 0x8000
 pat = bytearray(open(f'{DIR}/{MOD}.patched.bin', 'rb').read())
 orig = nsoimg.load(A.nso)
@@ -106,18 +114,22 @@ def _alloca(a):
     if i[1].mnemonic != 'sub' or not i[1].op_str.startswith('x18, x') or i[0].mnemonic != 'mov' or not i[0].op_str.endswith(', sp'): return False
     return i[1].op_str.split(', ')[1] == i[0].op_str.split(', ')[0]
 alloca = {a for a in sites if a not in winend and a not in rwin and _alloca(a)}
+def pw(b, o):      # u32 of the patched image (or its mutated copy) at image offset o
+    return struct.unpack_from('<I', b, o + PRE)[0]
+def sx64(v): return v - (1 << 64) if v >= 1 << 63 else v
+def pbytes(b, o, n): return bytes(b[o + PRE:o + PRE + n])
 def btarget(b, o):
-    w = struct.unpack_from('<I', b, o)[0]; imm = w & 0x3FFFFFF
+    w = pw(b, o); imm = w & 0x3FFFFFF
     if imm & 0x2000000: imm -= 0x4000000
     return o + 4 * imm
 def plain_block(a):
     """普通改写块（stp; 键页间接读槽; 替换指令; 键页间接写槽; ...）→ 替换指令偏移。 | Ordinary rewrite block (stp; indirect slot read via key page; replaced instruction; indirect slot write via key page; ...) → offset of the replaced instruction."""
-    s = btarget(pat, a); w0 = struct.unpack_from('<I', pat, s)[0]
+    s = btarget(pat, a); w0 = pw(pat, s)
     # stp xS, xT, [sp, #off]；安卓为 stp xS, xT, [sp, #-16]!，紧跟 mrs 后多一条 ldur xT, [xT, #-8]（核过后去掉，余下与苹果同形）。
     # stp xS, xT, [sp, #off]; on Android stp xS, xT, [sp, #-16]!, with one more ldur xT, [xT, #-8] after the mrs (checked, then
     # dropped, so the rest has the Apple shape).
     if w0 & 0xFFC003E0 not in (0xA90003E0, 0xA98003E0): return None
-    ins = list(md.disasm(bytes(pat[s:s + 40]), s))
+    ins = list(md.disasm(pbytes(pat, s, 40), s))
     if ANDROID:
         if len(ins) < 9 or ins[1].mnemonic != 'mrs' or 'tpidr_el0' not in ins[1].op_str or ins[2].mnemonic != 'ldur': return None
         if ins[2].operands[0].reg != ins[1].operands[0].reg or ins[2].operands[1].mem.disp != -8: return None
@@ -133,7 +145,7 @@ def plain_tail(ins):
     if ins[4].mnemonic != 'add' or ins[4].operands[0].reg != T or ins[4].operands[1].reg != T: return None
     if ins[5].mnemonic != 'ldr' or ins[5].operands[1].mem.base != T: return None              # ldr xS,[xT]：读槽 | ldr xS,[xT]: read the slot
     if ins[7].mnemonic != 'str' or ins[7].operands[1].mem.base != T: return None              # str xS,[xT]：写回槽——只有普通块有，条件块没有（与旧版口径相同） | str xS,[xT]: write back to the slot - only ordinary blocks have it, conditional blocks do not (same convention as the old version)
-    return ins[6].address
+    return sx64(ins[6].address)   # capstone reports addresses as u64: a PRE patch-area offset comes back wrapped
 # 独占窗口内的条件分支（状态 cbz/cbnz 已被 deexcl 改成 nop，不在此列）：随机状态几乎抽不到「比较相等」那一向（2^-32），
 # 所以每条分支两个方向各强制走一遍——两份映像同一条分支同时改成 nop（不跳）/ 无条件 b（必跳），其余照常比。
 # 由来：r40 及以前改写器把窗口副本的「顺序落出」出口排在外部出口之后，比较交换窗口写成功后落进「比较不等」的出口；随机试验全绿（暗黑 6 个窗口：main 0x1848eb8 / 0x1848f28 / 0x1848f84，sdk 0x2ea0fc / 0x2ea4cc / 0x2ea644）。
@@ -147,13 +159,13 @@ def cond_target(w, pc):
 win_br = {}
 for a0, hi0 in winend.items():
     want = ['stp', 'mrs', 'ldur', 'adrp', 'ldr', 'add', 'ldr'] if ANDROID else ['stp', 'mrs', 'adrp', 'ldr', 'add', 'ldr']
-    gate = btarget(pat, a0); pre = list(md.disasm(bytes(pat[gate:gate + 4 * len(want)]), gate))
+    gate = btarget(pat, a0); pre = list(md.disasm(pbytes(pat, gate, 4 * len(want)), gate))
     assert [x.mnemonic for x in pre] == want, f'窗口块前导不是预期形状 {a0:#x}'
     copy0 = gate + 4 * len(want); lst = []
     for c in range(a0, hi0, 4):
         wo = struct.unpack_from('<I', orig, c)[0]; to = cond_target(wo, c)
         if to is None: continue
-        cp = copy0 + (c - a0); wp = struct.unpack_from('<I', pat, cp)[0]; tp_ = cond_target(wp, cp)
+        cp = copy0 + (c - a0); wp = pw(pat, cp); tp_ = cond_target(wp, cp)
         assert tp_ is not None, f'窗口副本里找不到对应的条件分支 {c:#x}'
         lst.append((c, wo, to, cp, wp, tp_))
     if lst: win_br[a0] = lst
@@ -164,27 +176,28 @@ if A.mutate:
     mut_sites = sorted(random.Random(A.seed).sample(cand, min(A.mutate, len(cand))))
     pat_mut = bytearray(pat)
     def exit_b(a):   # 改写块回 text 的那条 b（块内第一条目标落回 text 的无条件 b） | The b by which a rewrite block returns to text (the first unconditional b in the block whose target lands back in text)
-        w = struct.unpack_from('<I', pat, a)[0]; o = a + 4 * (((w & 0x3FFFFFF) ^ 0x2000000) - 0x2000000)
+        w = pw(pat, a); o = a + 4 * (((w & 0x3FFFFFF) ^ 0x2000000) - 0x2000000)
         for k in range(o, o + 4 * 24, 4):
-            w = struct.unpack_from('<I', pat, k)[0]
-            if w & 0xFC000000 == 0x14000000 and k + 4 * (((w & 0x3FFFFFF) ^ 0x2000000) - 0x2000000) < PATCH_OFF: return k, w
+            w = pw(pat, k)
+            if w & 0xFC000000 == 0x14000000 and not in_patch(k + 4 * (((w & 0x3FFFFFF) ^ 0x2000000) - 0x2000000)): return k, w
         return None
     # 两类变异各一半：偶数位 = 替换后的那条指令改 nop；奇数位 = 跳板出口 b 的目标 +4（参数门跳板回跳越界那一类：越过一条原指令）
     # Two kinds of mutation, half each: even index = the replaced instruction is changed to nop; odd index = target of the trampoline exit b +4 (the class where a parameter-gate trampoline jumps back out of bounds: skips one original instruction)
     mut_kind = {}
     for i, a in enumerate(mut_sites):
         eb = exit_b(a) if i % 2 else None
-        if eb: k, w = eb; struct.pack_into('<I', pat_mut, k, (w & 0xFC000000) | ((w + 1) & 0x3FFFFFF)); mut_kind[a] = 'exit+4'
-        else: struct.pack_into('<I', pat_mut, plain_block(a), 0xD503201F); mut_kind[a] = 'nop'
+        if eb: k, w = eb; struct.pack_into('<I', pat_mut, k + PRE, (w & 0xFC000000) | ((w + 1) & 0x3FFFFFF)); mut_kind[a] = 'exit+4'
+        else: struct.pack_into('<I', pat_mut, plain_block(a) + PRE, 0xD503201F); mut_kind[a] = 'nop'
     pat_mut = bytes(pat_mut)
 
 GP = [getattr(sys.modules['unicorn.arm64_const'], f'UC_ARM64_REG_X{i}') for i in range(29)] + [UC_ARM64_REG_X29, UC_ARM64_REG_X30]
 VR = [getattr(sys.modules['unicorn.arm64_const'], f'UC_ARM64_REG_Q{i}') for i in range(32)]
 
-def mk(image, arena0):
+def mk(image, arena0, pre=0):
+    # pre: bytes in front of image offset 0 (the PRE patch area); mapped at IB - pre so IB and all page math stay unchanged
     u = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
     sz = (len(image) + 0xFFFF) & ~0xFFFF
-    u.mem_map(IB, sz, UC_PROT_ALL); u.mem_write(IB, bytes(image))
+    u.mem_map(IB - pre, sz, UC_PROT_ALL); u.mem_write(IB - pre, bytes(image))
     u.mem_map(ARENA, ARENA_SZ); u.mem_write(ARENA, arena0)
     u.mem_map(TSD, 0x10000)
     u.reg_write(UC_ARM64_REG_TPIDRRO_EL0, TSD)
@@ -213,7 +226,9 @@ def state(u, st, patched):
     tp = u.reg_read(UC_ARM64_REG_TPIDR_EL0)
     if patched: g[18] = struct.unpack('<Q', u.mem_read(TSD + 8 * SLOT18, 8))[0]; tp = struct.unpack('<Q', u.mem_read(TSD + 8 * SLOTTLS, 8))[0]
     g = g + [tp]
-    w = [x for x in st['w'] if not (patched and TSD <= x[0] < TSD + 0x10000)]
+    # the rewritten image's own slot write-backs are dropped (exact key-slot qwords only, not the whole TSD window), so an original
+    # store through a random pointer that lands in the TSD window (main+0x53a040 strh w18, [x19, x2, lsl #1]) is compared on both sides
+    w = [x for x in st['w'] if not (patched and (x[0], x[1]) in SLOTW)]
     return g, u.reg_read(UC_ARM64_REG_SP), u.reg_read(UC_ARM64_REG_NZCV), [u.reg_read(r) for r in VR], w, st['fault']
 
 def run(u, st, start, patched, init):
@@ -236,7 +251,7 @@ def run(u, st, start, patched, init):
         seen = {'patch': False}
         def hk(uc, addr, size, d):
             st['sp'] = uc.reg_read(UC_ARM64_REG_SP)
-            if addr >= IB + PATCH_OFF: seen['patch'] = True
+            if in_patch(addr - IB): seen['patch'] = True
             elif seen['patch']: end['pc'] = addr; uc.emu_stop()
         h = u.hook_add(UC_HOOK_CODE, hk)
         try: u.emu_start(start, IB + 0x7FFFFFFF, count=400)
@@ -289,7 +304,7 @@ def work(job):
     idx, chunk, mutated = job
     rng = random.Random(A.seed * 1000003 + idx * 2 + mutated)
     arena0 = rng.randbytes(ARENA_SZ)
-    UO, SO = mk(orig, arena0); UP, SP = mk(pat_mut if mutated else pat, arena0)
+    UO, SO = mk(orig, arena0); UP, SP = mk(pat_mut if mutated else pat, arena0, PRE)
     out = []
     for a in chunk:
         n = eff = below = 0; diffs = []

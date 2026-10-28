@@ -65,6 +65,24 @@ void *nvn_real[NVN_NFUNC];               // DM_NVN_PROF：计时包装调用的�
 _Atomic uint64_t nvn_prof_ticks[NVN_NFUNC]; // DM_NVN_PROF：各函数累计耗时（cntvct 计数） | DM_NVN_PROF: cumulative time of each function (cntvct counts)
 static uint8_t g_unimpl_seen[NVN_NFUNC];
 
+#ifdef DM_GAME_ETERNAL
+void nvn_trace_entry(void);
+#define NVN_TRACE_N 64
+static struct { uint32_t i, tid; uint64_t a, b, c, ra; } g_trace[NVN_TRACE_N]; static _Atomic uint32_t g_trace_at;
+void nvn_trace_c(uint64_t i, uint64_t a, uint64_t b, uint64_t c, uint64_t ra) {
+    uint32_t k = atomic_fetch_add(&g_trace_at, 1) % NVN_TRACE_N;
+    g_trace[k].i = (uint32_t)i; g_trace[k].tid = (uint32_t)gettid(); g_trace[k].a = a; g_trace[k].b = b; g_trace[k].c = c; g_trace[k].ra = ra;
+}
+void dm_nvn_trace_dump(void) {   // crash handler: no locks, no allocation
+    uint32_t end = atomic_load(&g_trace_at), n = end < NVN_TRACE_N ? end : NVN_TRACE_N;
+    for (uint32_t j = end - n; j != end; j++) {
+        uint32_t k = j % NVN_TRACE_N; module_t *m = module_of((void *)(uintptr_t)g_trace[k].ra);
+        fprintf(stderr, "[dm] nvn trace %u tid %u %s(%#llx, %#llx, %#llx) from %s+%#llx\n", j, g_trace[k].tid, g_trace[k].i < NVN_NFUNC ? nvn_names[g_trace[k].i] : "?",
+                (unsigned long long)g_trace[k].a, (unsigned long long)g_trace[k].b, (unsigned long long)g_trace[k].c, m ? m->name : "?",
+                (unsigned long long)(m ? g_trace[k].ra - (uint64_t)(uintptr_t)m->base : g_trace[k].ra));
+    }
+}
+#endif
 uint64_t nvn_unimpl_c(nvn_slot_t *slot, uint64_t x0, uint64_t x1, uint64_t x2) {
     unsigned i = (unsigned)(slot - nvn_slot);
     if (!g_unimpl_seen[i]++) LOG("【红】NVN 未实现被调用：%s (x0=%#llx x1=%#llx x2=%#llx)", nvn_names[i], x0, x1, x2);
@@ -150,13 +168,40 @@ static void nvn_count_start(void) {
 }
 #endif
 
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL] NVN entry points newer than DOOM (2016)'s SDK 6.4 (tiled-cache "subtile" control, checkpoints, view offsets). Signatures
+// guessed from the names; each logs its first calls so a wrong guess shows up. Not in the generated thunk table (names.txt).
+static uint64_t et_nvn_log(const char *f, uint64_t a, uint64_t b, uint64_t c) {
+    static _Atomic int n; if (atomic_fetch_add(&n, 1) < 64) LOG("[nvn] %s(%#llx, %#llx, %#llx) -> 0 (Eternal stub)", f, (unsigned long long)a, (unsigned long long)b, (unsigned long long)c);
+    return 0;
+}
+static uint64_t et_ProgramGetSubtileSize(uint64_t a, uint64_t b, uint64_t c) { return et_nvn_log("nvnProgramGetSubtileSize", a, b, c); }
+static uint64_t et_TextureBuilderGetViewOffset(uint64_t a, uint64_t b, uint64_t c) { return et_nvn_log("nvnTextureBuilderGetViewOffset", a, b, c); }
+static uint64_t et_CommandBufferOverrideSubtileSize(uint64_t a, uint64_t b, uint64_t c) { return et_nvn_log("nvnCommandBufferOverrideSubtileSize", a, b, c); }
+static uint64_t et_DeviceSetAutomaticCheckpointsMask(uint64_t a, uint64_t b, uint64_t c) { return et_nvn_log("nvnDeviceSetAutomaticCheckpointsMask", a, b, c); }
+static const struct { const char *name; void *fn; } k_et_nvn[] = {
+    {"nvnProgramGetSubtileSize", (void *)et_ProgramGetSubtileSize}, {"nvnTextureBuilderGetViewOffset", (void *)et_TextureBuilderGetViewOffset},
+    {"nvnCommandBufferOverrideSubtileSize", (void *)et_CommandBufferOverrideSubtileSize}, {"nvnDeviceSetAutomaticCheckpointsMask", (void *)et_DeviceSetAutomaticCheckpointsMask},
+};
+#endif
 static void *nvn_lookup(const char *name) {
     nvn_init_slots();
+#ifdef DM_GAME_ETERNAL
+    { static int traced; if (!traced) { traced = 1;
+    // [ETERNAL] DM_NVN_TRACE=1: implemented functions get the trace wrapper; the last calls are printed on a crash (dm_nvn_trace_dump)
+    if (getenv("DM_NVN_TRACE") && !getenv("DM_NVN_PROF"))
+        for (unsigned i = 0; i < NVN_NFUNC; i++)
+            if (nvn_slot[i].fn != (void *)nvn_unimpl_entry) { nvn_real[i] = nvn_slot[i].fn; nvn_slot[i].fn = (void *)nvn_trace_entry; }
+    } }
+#endif
 #ifdef DM_GAME_DOOM
     nvn_count_start();
 #endif
     for (unsigned i = 0; i < NVN_NFUNC; i++)
         if (!strcmp(nvn_names[i], name)) return nvn_thunk[i];
+#ifdef DM_GAME_ETERNAL
+    for (unsigned i = 0; name && i < sizeof k_et_nvn / sizeof k_et_nvn[0]; i++) if (!strcmp(k_et_nvn[i].name, name)) return k_et_nvn[i].fn;
+#endif
     LOG("【红】NVN 取址未知名字：%s", name ? name : "(null)");
     return NULL;
 }
