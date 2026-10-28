@@ -14,18 +14,22 @@
 cmake_minimum_required(VERSION 3.22)
 project(dm_android C CXX ASM)
 # [DOOM] Target game: d2r (upstream default, unchanged) | doom (lean core: no D2R feature code, no D2R-derived generated headers).
-set(DM_GAME "d2r" CACHE STRING "Target game: d2r | doom")
-set_property(CACHE DM_GAME PROPERTY STRINGS d2r doom)
-if(DM_GAME STREQUAL "doom")
+set(DM_GAME "d2r" CACHE STRING "Target game: d2r | doom | eternal")
+set_property(CACHE DM_GAME PROPERTY STRINGS d2r doom eternal)
+# [ETERNAL] DOOM Eternal (id Tech 7, same Switch port family) builds on the DOOM code base plus DM_GAME_ETERNAL for its differences.
+if(DM_GAME STREQUAL "doom" OR DM_GAME STREQUAL "eternal")
   set(DM_GAME_DOOM ON)
   add_compile_definitions(DM_GAME_DOOM=1)
+  if(DM_GAME STREQUAL "eternal")
+    add_compile_definitions(DM_GAME_ETERNAL=1)
+  endif()
   # Empty stand-in gen dir (no game content); only needed so the include path / prefix map stay valid.
   if(NOT DM_GEN_DIR)
     get_filename_component(DM_GEN_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../../work/gen-doom ABSOLUTE)
   endif()
   file(MAKE_DIRECTORY ${DM_GEN_DIR})
 elseif(NOT DM_GAME STREQUAL "d2r")
-  message(FATAL_ERROR "DM_GAME must be d2r or doom (got '${DM_GAME}')")
+  message(FATAL_ERROR "DM_GAME must be d2r, doom or eternal (got '${DM_GAME}')")
 endif()
 # 产物里不留本机路径（断言带的 __FILE__、调试信息里的源文件 / 生成目录 / NDK 路径都会编进 libdm.so，暴露用户名与目录结构）：
 # 一律换成中性前缀。长的在前（构建目录在源码树里面）。发布包核对见 tools/shell_apk.sh。

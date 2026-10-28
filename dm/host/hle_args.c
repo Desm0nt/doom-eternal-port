@@ -21,6 +21,7 @@ static void add(const char *s) { if (g_argc < 127) g_argv[g_argc++] = strdup(s);
 static void build(void) {
     if (g_argc >= 0) return;
     g_argc = 0; add("doom");
+#ifndef DM_GAME_ETERNAL   // [ETERNAL] the DOOM (2016) cvar presets below are unverified on id Tech 7: Eternal gets only DM_DOOM_ARGS for now
     const char *res = getenv("DM_DOOM_RES");
     if (res && *res) {
         double f = atof(res);
@@ -82,6 +83,7 @@ static void build(void) {
     // weapon's SP aim assist data (work/research/aim_assist.md section 8). DM_AA_STRENGTH=0 keeps the game's (weak) MP-method assist.
     const char *aas = getenv("DM_AA_STRENGTH");
     if (!(aas && atof(aas) <= 0)) { add("+set"); add("aa_DESIGN_override"); add("1"); }
+#endif
     const char *extra = getenv("DM_DOOM_ARGS");
     if (extra && *extra) {
         char *copy = strdup(extra), *save = NULL;

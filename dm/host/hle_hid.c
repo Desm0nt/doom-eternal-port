@@ -662,6 +662,9 @@ static void aa_probe(const uint8_t *ug) {
 // adds the game's adhesion angles (+0x2c pitch, +0x30 yaw; degrees) as tilt: k * deg / 10 of full deflection (yaw + = left =
 // stick x -, pitch + = down = stick y -; a negative k flips both). Only while useAimAssist and a target point are set.
 static void aa_own(NpadState *s) {
+#ifdef DM_GAME_ETERNAL
+    return;   // [ETERNAL] DOOM (2016) main addresses: no counterpart in Eternal yet
+#endif
     static float str = -1, kadh; static unsigned n, nadj; static float fsum, last_f = 1, last_t; static uint64_t t0;
     if (str < 0) { const char *e = getenv("DM_AA_OWN"); str = e ? (float)atof(e) : 0; if (!(str > 0)) str = 0;
         e = getenv("DM_AA_OWN_ADH"); kadh = e ? (float)atof(e) : 0; if (str > 0 || kadh != 0) LOG("hid: aim assist own fallback: strength %.2f, adhesion gain %.2f", str, kadh); }
@@ -682,6 +685,9 @@ static void aa_own(NpadState *s) {
     (void)last_t;
 }
 static void aa_gate(void) {
+#ifdef DM_GAME_ETERNAL
+    return;   // [ETERNAL] DOOM (2016) main addresses: no counterpart in Eternal yet
+#endif
     static int force = -1, logon, nset; static struct { int k; float v; } set[AA_N];
     uint8_t *ug; if (!aa_cvar(0, &ug) || !ug) return;
     if (force < 0) {
@@ -965,6 +971,9 @@ static uint8_t *six_cvar(int i) {
     return state > 0 ? cv[i] : NULL;
 }
 static void six_gate(void) {
+#ifdef DM_GAME_ETERNAL
+    return;   // [ETERNAL] DOOM (2016) main addresses: no counterpart in Eternal yet
+#endif
     if (!six_cvar(0)) return;
     static float force = -1;
     if (force < 0) { const char *e = getenv("DM_GYRO_FORCE"); force = e && *e && strcmp(e, "0") ? (atof(e) > 0 && atof(e) != 1 ? (float)atof(e) : 0.15f) : 0; }

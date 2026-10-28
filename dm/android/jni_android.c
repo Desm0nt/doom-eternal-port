@@ -306,7 +306,11 @@ JNIEXPORT jint JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeStart(JNIEnv *env
         size_t len = strlen(entry->d_name);
         if (len > 4 && !strcmp(entry->d_name + len - 4, ".xgs")) { have_shader = 1; break; }
     } closedir(shaders); }
+#ifdef DM_GAME_ETERNAL   // [ETERNAL] shader translation not done yet: boot anyway for CPU / HLE bring-up
+    if (!have_shader) LOG("boot: no shader bundles in %s (Eternal bring-up: continuing)", required);
+#else
     if (!have_shader) { LOG("boot: no shader bundles in %s", required); return -4; }
+#endif
 #ifndef DM_GAME_DOOM   // [DOOM] no D2R touch overlay / overlay contract
     snprintf(required, sizeof required, "%s/overlay", g_runtime);
     // 启动前核必需覆盖层；旧资源不能自动补指纹，也不能带着错误资源进入游戏。

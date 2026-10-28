@@ -167,8 +167,11 @@ void *guest_sym(const char *name) {
     return NULL;
 }
 module_t *module_of(const void *p) {
-    for (int i = 0; i < g_nmod; i++)
-        if ((const uint8_t *)p >= g_mod[i].base && (const uint8_t *)p < g_mod[i].base + g_mod[i].size) return &g_mod[i];
+    for (int i = 0; i < g_nmod; i++) {
+        // [ETERNAL] a negative PATCH_OFF = the patch area sits in front of the image (patch_nso.py PRE layout)
+        const uint8_t *lo = (int64_t)g_mod[i].patch_off < 0 ? g_mod[i].base + (int64_t)g_mod[i].patch_off : g_mod[i].base;
+        if ((const uint8_t *)p >= lo && (const uint8_t *)p < g_mod[i].base + g_mod[i].size) return &g_mod[i];
+    }
     return NULL;
 }
 
@@ -405,14 +408,20 @@ static uint8_t *slurp(const char *path, size_t *n) {
 static void map_image(module_t *m, const char *dir) {
     char path[1024]; snprintf(path, sizeof path, "%s/%s.patched.bin", dir, m->name);
     size_t sz; uint8_t *raw = slurp(path, &sz);
-    m->size = (sz + 0x3FFF) & ~0x3FFFull;
-    m->base = mmap(NULL, m->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (m->base == MAP_FAILED) die("%s mmap", m->name);
-    memcpy(m->base, raw, sz); free(raw); install_key_page(m);
+    // [ETERNAL] PATCH_OFF < 0: the file is patch area (pre bytes) + image; the module base is pre bytes into the mapping
+    size_t pre = (int64_t)m->patch_off < 0 ? (size_t)-(int64_t)m->patch_off : 0, total = (sz + 0x3FFF) & ~0x3FFFull;
+    if (pre & 0x3FFF || pre >= total) die("%s: patch area in front of the image has a bad size %#zx", m->name, pre);
+    uint8_t *map = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (map == MAP_FAILED) die("%s mmap", m->name);
+    m->base = map + pre; m->size = total - pre;
+    memcpy(map, raw, sz); free(raw); install_key_page(m);
     uint64_t rx = (m->text_end + 0x3FFF) & ~0x3FFFull;
     if (mprotect(m->base, rx, PROT_READ | PROT_EXEC)) die("%s mprotect text", m->name);
-    uint64_t po = m->patch_off & ~0x3FFFull;
-    if (mprotect(m->base + po, m->size - po, PROT_READ | PROT_EXEC)) die("%s mprotect patch", m->name);
+    if (pre) { if (mprotect(map, pre, PROT_READ | PROT_EXEC)) die("%s mprotect patch", m->name); }
+    else {
+        uint64_t po = m->patch_off & ~0x3FFFull;
+        if (mprotect(m->base + po, m->size - po, PROT_READ | PROT_EXEC)) die("%s mprotect patch", m->name);
+    }
 }
 #endif
 

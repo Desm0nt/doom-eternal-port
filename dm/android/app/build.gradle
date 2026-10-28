@@ -16,7 +16,7 @@ def startupStrings = layout.buildDirectory.dir('generated/androidStrings')
 def generateStartupStrings = tasks.register('generateStartupStrings', Exec) {
     inputs.files('../tools/gen_strings.py', '../../i18n/ui_text.tsv', '../../ios/tools/dm_i18n.py')
     outputs.dir(startupStrings)
-    def appName = project.findProperty('dmGame') == 'doom' ? ['--app-name', 'DOOM Mobile'] : []
+    def appName = project.findProperty('dmGame') == 'doom' ? ['--app-name', 'DOOM Mobile'] : project.findProperty('dmGame') == 'eternal' ? ['--app-name', 'DOOM Eternal Mobile'] : []
     inputs.property('dmGame', project.findProperty('dmGame') ?: 'd2r')
     commandLine([project.findProperty('dmPython') ?: 'python3', '../tools/gen_strings.py', '--output', startupStrings.get().asFile] + appName)
 }
@@ -26,7 +26,7 @@ def generateStartupStrings = tasks.register('generateStartupStrings', Exec) {
 def launcherIcon = layout.buildDirectory.dir('generated/launcherIcon')
 def generateLauncherIcon = tasks.register('generateLauncherIcon', Copy) {
     // [DOOM] its own icon (src/dm/android/doom/icon.png); D2R keeps the iOS one
-    from(project.findProperty('dmGame') == 'doom' ? '../doom/icon.png' : '../../ios/Assets.xcassets/AppIcon.appiconset/AppIcon1024.png')
+    from(project.findProperty('dmGame') == 'doom' ? '../doom/icon.png' : project.findProperty('dmGame') == 'eternal' ? '../eternal/icon.png' : '../../ios/Assets.xcassets/AppIcon.appiconset/AppIcon1024.png')
     inputs.property('dmGame', project.findProperty('dmGame') ?: 'd2r')
     into(launcherIcon.map { it.dir('mipmap-nodpi') })
     rename { 'ic_launcher.png' }

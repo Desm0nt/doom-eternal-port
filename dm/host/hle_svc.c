@@ -273,7 +273,7 @@ static void module_readonly_run(uint64_t off, uint64_t start, uint64_t end, uint
 }
 static void module_query(const module_t *mm, uint64_t addr, uint64_t *base, uint64_t *size, uint64_t *state, uint64_t *perm) {
     uint64_t off = addr - (uint64_t)mm->base, mb = (uint64_t)mm->base;
-    uint64_t ro = mm->ro_off ? mm->ro_off : mm->text_end, da = mm->data_off ? mm->data_off : ro, pa = mm->patch_off ? mm->patch_off : mm->size;
+    uint64_t ro = mm->ro_off ? mm->ro_off : mm->text_end, da = mm->data_off ? mm->data_off : ro, pa = mm->patch_off && (int64_t)mm->patch_off > 0 ? mm->patch_off : mm->size;   // [ETERNAL] < 0: patch area in front of the image
     if (off < ro)      { *base = mb;      *size = ro;            *state = 3/*Code*/;     *perm = 5; }
     else if (off < da) { *base = mb + ro; *size = da - ro;       *state = 3/*Code*/;     *perm = 1; }
     else if (off < pa) { *base = mb + da; *size = pa - da;       *state = 4/*CodeData*/; *perm = 3; }
@@ -526,7 +526,13 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
 #ifdef DM_GAME_DOOM
         // [DOOM] the system resource DOOM's main.npdm declares (META +0x14) is 0: no virtual address memory, as on hardware
         // (the SDK's IsVirtualAddressMemoryEnabled is "total != 0"; nxnative memory.md)
+#ifdef DM_GAME_ETERNAL
+        // [ETERNAL] Eternal's main.npdm declares 0x800000 (8 MB): the SDK's VammManager is on, and nninitStartup reserves address
+        // regions through nn::os::AllocateAddressRegion (MapPhysicalMemory inside the alias region, as D2R does)
+        case I_SysResTotal: v = 0x800000; break; case I_SysResUsed: v = 0; break;
+#else
         case I_SysResTotal: v = 0; break; case I_SysResUsed: v = 0; break;
+#endif
         // FreeThreadCount (Horizon 11+): the application's 96-thread limit less the game's live threads (Atmosphère kern_svc_info.cpp)
         case 24: { int thr_limit_used(void); int u = thr_limit_used(); v = u < 96 ? 96 - u : 0; break; }
 #else
@@ -535,7 +541,11 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         case I_DebuggerAttached: v = 0; break;
         case I_RandomEntropy: { uint64_t dm_entropy64(void); v = dm_entropy64(); break; }   // DM_DETCLOCK 开时为确定流（hle_os.c） | a deterministic stream when DM_DETCLOCK is on (hle_os.c)
 #ifdef DM_GAME_DOOM
+#ifdef DM_GAME_ETERNAL
+        case I_ProgramId: v = 0x0100B1A00D8CE000ull; break;   // [ETERNAL] DOOM Eternal program id
+#else
         case I_ProgramId: v = 0x0100416004C00000ull; break;   // [DOOM] program id from main.npdm (ACI0)
+#endif
 #else
         case I_ProgramId: v = 0x0100726014352000ull; break;
 #endif

@@ -175,8 +175,13 @@ static void to_screen(const float *v, float *o) {   // natural (portrait) device
 }
 static void *sensor_thread(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "dm-sensors");
-    char pkg[256] = "org.doom.port";
-    { FILE *f = fopen("/proc/self/cmdline", "r"); if (f) { size_t n = fread(pkg, 1, sizeof pkg - 1, f); fclose(f); pkg[n] = 0; if (!pkg[0]) strcpy(pkg, "org.doom.port"); } }
+#ifdef DM_GAME_ETERNAL
+#define DM_PKG_DEFAULT "org.doometernal.port"
+#else
+#define DM_PKG_DEFAULT "org.doom.port"
+#endif
+    char pkg[256] = DM_PKG_DEFAULT;
+    { FILE *f = fopen("/proc/self/cmdline", "r"); if (f) { size_t n = fread(pkg, 1, sizeof pkg - 1, f); fclose(f); pkg[n] = 0; if (!pkg[0]) strcpy(pkg, DM_PKG_DEFAULT); } }
     // ALLOW_NON_CALLBACKS: the event queue is added without a callback (ident 1); with ALooper_prepare(0) such an fd never wakes
     // pollOnce, so events were only drained by the 2 s timeout -- the game saw the gyro in 2 s bursts, i.e. a still camera (28.10).
     ALooper *lp = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
