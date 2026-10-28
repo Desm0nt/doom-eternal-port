@@ -35,6 +35,18 @@ typedef struct {
     uint8_t set_swz, stencil; uint16_t swz;
 #endif
 } tex_builder_t;                                                                             FITS(tex_builder_t, NVNtextureBuilder);
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL] NVN 55 (SDK 11+) NVNtexture is only 0x80 bytes (nxnative docs/reference/nvn-objects.md: an 0x88 record corrupted the next heap
+// block in SMBW; Eternal's texture objects sit 0x110 apart in its arrays). The DOOM layout below is 0x98. Same fields and names, reordered
+// as nxnative's dm/gfx/nvn/nvn_obj.h (MIT): has_layout / set_swz / stencil / swz take the 4-byte gap after d, and `snap` moved to
+// the serial-keyed side table in hle_nvn.c (snap_tex / snap_prog). 0x80 exactly: magic 0, d 4, has_layout 44, flags 45, swz 46, L 48,
+// mem 88, pool 96, off 104, layout 112, serial 120. Snapshot copies (hle_nvn.c snap_slot) and the Vulkan engine use the same struct.
+typedef struct {
+    uint32_t magic; nvn_texdesc d; uint8_t has_layout, set_swz : 1, stencil : 1; uint16_t swz;
+    nvn_texlayout L; uint8_t *mem; pool_t *pool; int64_t off; uint8_t layout[8];
+    uint64_t serial;                     // 初始化序号 | Initialization serial (see the #else branch)
+} tex_t;
+#else
 typedef struct {
     uint32_t magic; nvn_texdesc d; nvn_texlayout L; uint8_t *mem; pool_t *pool; int64_t off; uint8_t has_layout, layout[8];
     uint64_t serial;                     // 初始化序号：回放层按它在宿主表里找 MTLTexture（游戏可能按值拷贝对象，不能存对象指针） | Initialization serial: the replay layer uses it to find the MTLTexture in the host table (the game may copy the object by value, so object pointers cannot be stored)
@@ -42,7 +54,9 @@ typedef struct {
 #ifdef DM_GAME_DOOM
     uint8_t set_swz, stencil; uint16_t swz;   // [DOOM] copied from tex_builder_t at TextureInitialize (see there); immutable for the serial
 #endif
-} tex_t;                                                                                     FITS(tex_t, NVNtexture);
+} tex_t;
+#endif
+FITS(tex_t, NVNtexture);
 typedef struct { uint8_t set_levels, set_layers, set_format, set_target; int32_t base_level, nlevels, min_layer, nlayers, format, target;
 #ifdef DM_GAME_DOOM
     // [DOOM] TextureViewSetSwizzle (swz[c] = NVNtextureSwizzle of channel c) / TextureViewSetDepthStencilMode (dsmode 1 = STENCIL).
@@ -60,7 +74,14 @@ typedef struct { uint8_t minf, magf, ws, wt, wr, cmp_mode, cmp_func, reduction; 
 typedef struct { NVNdevice *dev; samp_par p; } samp_builder_t;                                FITS(samp_builder_t, NVNsamplerBuilder);
 typedef struct { uint32_t magic; samp_par p; } samp_t;                                        FITS(samp_t, NVNsampler);
 
-typedef struct { uint32_t magic, nstage; NVNshaderData sd[6]; uint64_t serial; const void *snap; } prog_t;     FITS(prog_t, NVNprogram);   // serial：回放层解析结果的表键；snap：本序号的不可变副本（同 tex_t） | serial: table key for the replay layer's resolved results; snap: this serial's immutable snapshot (same as tex_t)
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL] NVN 55 NVNprogram is smaller than the header's 0xC0: nxnative keeps prog_t at 112 bytes (168 corrupted the next object in SMBW).
+// `snap` moved to the serial-keyed side table in hle_nvn.c, so this is 112 bytes.
+typedef struct { uint32_t magic, nstage; NVNshaderData sd[6]; uint64_t serial; } prog_t;
+#else
+typedef struct { uint32_t magic, nstage; NVNshaderData sd[6]; uint64_t serial; const void *snap; } prog_t;
+#endif
+FITS(prog_t, NVNprogram);   // serial：回放层解析结果的表键；snap：本序号的不可变副本（同 tex_t） | serial: table key for the replay layer's resolved results; snap: this serial's immutable snapshot (same as tex_t)
 
 typedef struct { uint32_t magic, fenced; uint64_t fence; } sync_t;                            FITS(sync_t, NVNsync);
 typedef struct { const pool_t *pool; int64_t off; } ev_builder_t;                             FITS(ev_builder_t, NVNeventBuilder);
@@ -81,7 +102,11 @@ typedef struct {
     // [DOOM] +0x10 is left to the game: newer NVN headers' inlined code writes a flag byte there after AddCommandMemory (nxnative nvn_obj.h:
     // it cut the low byte of `end` in SMBW). Defensive for DOOM; seg = start of the current command memory segment (GetCommandMemoryUsed).
     uint8_t *cur; uint64_t nvn_flag10; uint8_t *end, *seg;
+#ifdef DM_GAME_ETERNAL
+    int32_t row_stride, image_stride;   // [ETERNAL] int32: keeps cmd_t at 80 bytes, the size nxnative runs SDK 11-16 games with (copy strides < 2 GB)
+#else
     int64_t row_stride, image_stride;   // [DOOM] last SetCopyRowStride / SetCopyImageStride (GetCopy*Stride)
+#endif
 #else
     uint8_t *cur, *end;                  // 当前命令内存段的写指针 / 段尾 | Write pointer / end of the current command memory segment
 #endif
@@ -105,6 +130,29 @@ typedef struct {
 } ds_st;                                                                                     FITS(ds_st, NVNdepthStencilState);
 typedef struct { uint32_t fmt : 8, offset : 19, stream : 5; } va_st;                         FITS(va_st, NVNvertexAttribState);
 typedef struct { uint32_t stride, divisor; } vs_st;                                          FITS(vs_st, NVNvertexStreamState);
+
+#ifdef DM_GAME_ETERNAL
+// ---------- [ETERNAL] NVN 55 (SDK 12.3.1) object sizes ----------
+// The guest allocates NVN objects with its own SDK's sizes, and NVN 55 shrank some below the NVN 53 header sizes FITS checks against.
+// No NVN 55 header is available: each limit is either a size seen on NVN 55 games (nxnative, MIT; BOTWRecompAndroid) or, marked
+// "nxnative", the host record size nxnative runs SDK 11-16 games with (proven to fit there, not the real object size). A record over its
+// limit corrupts the guest's neighbouring heap / stack memory; move the extra fields to a host side table rather than raising a limit.
+#define FITS55(T, N, why) _Static_assert(sizeof(T) <= (N), #T " exceeds NVN 55's " #N "-byte object (" why ")")
+FITS55(dev_builder_t, 4, "BOTWRecomp SetDefaults writes 4 bytes");                FITS55(dev_t_, 32, "nxnative");
+FITS55(queue_builder_t, 64, "nxnative; BOTWRecomp SetDefaults clears 0x30");      FITS55(queue_t, 24, "nxnative");
+FITS55(pool_builder_t, 32, "SetDefaults clears 0x20");                             FITS55(pool_t, 40, "nxnative");
+FITS55(dpool_t, 24, "nxnative");
+FITS55(tex_builder_t, 0x60, "SetDefaults clears 8..0x60");                         FITS55(tex_t, 0x80, "SMBW allocation");
+FITS55(samp_builder_t, 64, "BOTW builds it on the stack");                         FITS55(samp_t, 64, "BOTW 1.8.2");
+FITS55(prog_t, 112, "nxnative: 168 corrupted the next object");
+FITS55(sync_t, 16, "nxnative");   FITS55(ev_builder_t, 16, "SetDefaults writes 16 bytes");   FITS55(ev_t, 16, "nxnative");
+FITS55(win_builder_t, 56, "nxnative; BOTWRecomp writes up to 0x28");
+FITS55(win_t, 384, "NVN 53 header size, unverified for NVN 55; nxnative's record is 160");
+FITS55(cmd_t, 80, "nxnative");
+FITS55(color_st, 4, "header"); FITS55(chmask_st, 4, "header"); FITS55(blend_st, 8, "header"); FITS55(ms_st, 0x18, "SetDefaults clears 0x18");
+FITS55(poly_st, 4, "header"); FITS55(ds_st, 8, "header"); FITS55(va_st, 4, "header"); FITS55(vs_st, 8, "header");
+// view_t is not stored in the guest under DM_GAME_ETERNAL: hle_nvn.c converts the 16-byte guest view16_t at every entry (GVIEW / VEDIT)
+#endif
 
 // ---------- 命令记录：{op, size（含头，8 对齐）} + 载荷 ----------
 // ---------- Command records: {op, size (including header, aligned to 8)} + payload ----------

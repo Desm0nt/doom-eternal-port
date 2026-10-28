@@ -121,3 +121,53 @@ _nvn_trace_entry:
     ldp x29, x30, [sp]
     add sp, sp, #240
     ret
+
+// [ETERNAL] Big-stack wrapper (every implemented slot under DM_GAME_ETERNAL): guest threads run on the stacks the game gave them
+// (Bink / job threads: a few KiB), but an NVN call can submit to Vulkan and the driver needs far more (stack overflow in
+// pthread_mutex_lock under vkCmdEndRenderPass from nvnSyncWait). nvn_bigstack_top(sp) returns the top of this thread's 1 MiB host
+// stack, or 0 when sp is already on it; the real implementation (nvn_real_big[i]) then runs there. Arguments x0-x7 / q0-q7 are
+// reloaded from the guest-stack frame (x29), return values x0 / x1 / q0-q3 come back unchanged.
+    .globl _nvn_bigstack_entry
+    .p2align 2
+_nvn_bigstack_entry:
+    sub sp, sp, #240
+    stp x29, x30, [sp]
+    mov x29, sp
+    stp x0, x1, [sp, #16]
+    stp x2, x3, [sp, #32]
+    stp x4, x5, [sp, #48]
+    stp x6, x7, [sp, #64]
+    stp q0, q1, [sp, #96]
+    stp q2, q3, [sp, #128]
+    stp q4, q5, [sp, #160]
+    stp q6, q7, [sp, #192]
+    adrp x9, _nvn_slot@PAGE
+    add x9, x9, _nvn_slot@PAGEOFF
+    sub x16, x16, x9
+    lsr x16, x16, #4
+    str x16, [sp, #80]
+    mov x0, sp
+    bl _nvn_bigstack_top
+    str x0, [x29, #88]
+    ldr x16, [x29, #80]
+    adrp x9, _nvn_real_big@PAGE
+    add x9, x9, _nvn_real_big@PAGEOFF
+    ldr x17, [x9, x16, lsl #3]
+    ldr x9, [x29, #88]
+    ldp x0, x1, [x29, #16]
+    ldp x2, x3, [x29, #32]
+    ldp x4, x5, [x29, #48]
+    ldp x6, x7, [x29, #64]
+    ldp q0, q1, [x29, #96]
+    ldp q2, q3, [x29, #128]
+    ldp q4, q5, [x29, #160]
+    ldp q6, q7, [x29, #192]
+    cbz x9, 1f
+    mov sp, x9
+    blr x17
+    mov sp, x29
+    b 2f
+1:  blr x17
+2:  ldp x29, x30, [sp]
+    add sp, sp, #240
+    ret

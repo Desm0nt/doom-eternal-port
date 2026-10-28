@@ -38,8 +38,8 @@ static void mem_init(void) {
     // Step down from 5120 MiB (128 MiB per step), floor 4864 MiB (heap capacity = reserve − 1 GB ≥ 3728 MB + margin)
 #ifdef DM_GAME_ETERNAL
     // [ETERNAL] nninitStartup reserves a 4 GiB virtual range through the VammManager (nn::os::AllocateAddressRegion, main+0x345a3ac),
-    // which lives in the alias region (8 GiB here, at the end of the block; only address space until MapPhysicalMemory).
-    const size_t ALIAS_BIG = 8ull << 30;
+    // which lives in the alias region (32 GiB here, at the end of the block; only address space until MapPhysicalMemory).
+    const size_t ALIAS_BIG = 32ull << 30;   // 4 GiB (nninitStartup) + 2 GiB (after Havok PreInit) + room; Horizon gives 39-bit processes 64 GiB
 #else
     const size_t ALIAS_BIG = 0;
 #endif
@@ -510,6 +510,9 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         static int nb;
         LOG("Break#%d reason=%#llx Result=%#x svc 位于 %s+%#llx", ++nb, regs[0], res, mm ? mm->name : "?", orig_addr);
         dm_backtrace(regs[29]);
+#ifdef DM_GAME_ETERNAL
+        { void dm_nvn_trace_dump(void) __attribute__((weak)); if (nb == 1 && dm_nvn_trace_dump) dm_nvn_trace_dump(); }   // DM_NVN_TRACE: the NVN calls before an abort
+#endif
         if (regs[0] & 0x80000000ull) return 0;   // 仅通知，可继续 | notification only, can continue
         _exit(42);
     }

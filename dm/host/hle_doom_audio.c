@@ -45,6 +45,7 @@
 // AcquireAudioDeviceNotificationForInput 0x92290 returns Result and attaches the event with clear mode 1 (auto clear);
 //   OpenAudioRenderer attaches the renderer event with clear mode 1 as well (0x8ade0 `mov w3,#1`).
 #include "hle.h"
+#include <string.h>
 #ifdef DM_GAME_DOOM
 #include <math.h>
 #include <pthread.h>
@@ -450,5 +451,14 @@ HLE_FORCE("_ZN2nn5audio19AppendAudioInBufferEPNS0_7AudioInEPNS0_13AudioInBufferE
 HLE_FORCE("_ZN2nn5audio24GetReleasedAudioInBufferEPNS0_7AudioInE", "录音：没有 | audio in: none", void *, h_ai_Released, void *in) { (void)in; return NULL; }
 HLE_FORCE("_ZN2nn5audio38AcquireAudioDeviceNotificationForInputEPNS_2os11SystemEventE", "录音设备变化通知：绑定、永不触发 | input device notification: bound, never signaled",
           Result, h_ai_Notify, void *ev) { hle_bind_system_event(ev, 1); return RES_OK; }
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL] Active output device queries (audio device service, SDK 12): the phone is one stereo output that never changes.
+HLE_FORCE("_ZN2nn5audio41GetActiveAudioDeviceChannelCountForOutputEv", "output device: 2 channels (stereo phone output)", int, h_ad_Channels, void) { return 2; }
+HLE_FORCE("_ZN2nn5audio24GetActiveAudioDeviceNameEPNS0_15AudioDeviceNameE", "output device name: speaker", Result, h_ad_Name, char *name) {
+    if (name) { memset(name, 0, 256); strcpy(name, "AudioStereoJackOutput"); } return RES_OK;
+}
+HLE_FORCE("_ZN2nn5audio39AcquireAudioDeviceNotificationForOutputEPNS_2os11SystemEventE", "output device change notification: bound, never signaled",
+          Result, h_ad_Notify, void *ev) { hle_bind_system_event(ev, 1); return RES_OK; }
+#endif
 
 #endif

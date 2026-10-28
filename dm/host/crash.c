@@ -82,6 +82,9 @@ void crash_off(const char *tag, uint64_t a) {   // diag.c 也用 | Also used by 
     Dl_info di;
     if (m) fprintf(stderr, " %s%s%s+%#llx", tag, *tag ? "=" : "", m->name, a - (uint64_t)m->base);
     else if (dladdr((void *)a, &di) && di.dli_sname) fprintf(stderr, " %s%s%s+%#lx", tag, *tag ? "=" : "", di.dli_sname, (unsigned long)(a - (uint64_t)di.dli_saddr));
+    else if (dladdr((void *)a, &di) && di.dli_fname) {   // static (unnamed) host function: file + offset, for addr2line
+        const char *f = strrchr(di.dli_fname, '/'); fprintf(stderr, " %s%s%s+%#lx", tag, *tag ? "=" : "", f ? f + 1 : di.dli_fname, (unsigned long)(a - (uint64_t)di.dli_fbase));
+    }
     else fprintf(stderr, " %s%s%#llx", tag, *tag ? "=" : "", a);
 }
 // 帧指针回溯：x29 链 [fp]=上一帧 fp、[fp+8]=返回地址；只走 8 字节对齐、单调上升的帧
@@ -152,6 +155,8 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
             if (m && sp[i] >= (uint64_t)(uintptr_t)m->base && sp[i] < (uint64_t)(uintptr_t)m->base + m->text_end) { off("", sp[i]); fprintf(stderr, "@%d", i); n++; }
         }
         fputc(10, stderr);
+        for (int i = -24; sp && !((uintptr_t)sp & 7) && i < 24; i += 4)
+            fprintf(stderr, "[dm] sp%+04x: %016llx %016llx %016llx %016llx%c", i * 8, (unsigned long long)sp[i], (unsigned long long)sp[i + 1], (unsigned long long)sp[i + 2], (unsigned long long)sp[i + 3], 10);
         void dm_nvn_trace_dump(void) __attribute__((weak)); if (dm_nvn_trace_dump) dm_nvn_trace_dump();
     }
 #endif

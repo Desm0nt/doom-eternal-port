@@ -29,12 +29,24 @@ def pack(path):
         elif k=='c1': source=4
         elif k=='driver' and n['bank'] in (0,2): source=5 if n['bank']==0 else 6
         elif k in ('texture','image') and slot is not None: source=7 if k=='texture' else 8
+        # [Eternal] handles / addresses the game keeps in its own uniform buffers (dmsh_vk_eternal.py): slot = bank << 16 | word
+        # (bank = Maxwell constant-buffer bank, NVN uniform slot = bank - 3); sampler = sampler bank << 16 | word, or the constant
+        # sampler handle (handle type 3), or 0xffffffff (combined); handle type in flags bits 20..22.
+        elif k in ('texture_ubo','image_ubo'): source=9 if k=='texture_ubo' else 10; slot=(n['bank']<<16)|n['word']
+        elif k=='storage_ubo': source=11; slot=(n['bank']<<16)|n['word']
+        # [Eternal] descriptor arrays mirroring the NVN pools (count = array length; element i = pool entry i): texture pool as
+        # separate sampled images (12), sampler pool as samplers (13), image pool as storage images (14); slot 0.
+        elif k in ('texture_pool','sampler_pool','image_pool'): source={'texture_pool':12,'sampler_pool':13,'image_pool':14}[k]; slot=0
         else: raise ValueError(f'unmapped descriptor {b["name"]}: {s}')
         size=1392 if source==1 else b.get('block',{}).get('bytes',0)
         sampler=n.get('sampler_slot'); sampler=0xffffffff if sampler is None else sampler
+        if source in (9,10):
+            ty=s['handle_decode']['type']
+            if ty not in (0,1,2,3): raise ValueError(f'unsupported handle type {ty}')
+            sampler=0xffffffff if ty==0 else n['sampler_word'] if ty==3 else (n['sampler_bank']<<16)|n['sampler_word']
         # 没给单独的采样器槽时，用 NVN 组合句柄里的采样器。
         # Without an explicit sampler slot use the sampler in the combined NVN handle.
-        flags=0
+        flags=(s['handle_decode']['type']<<20) if source in (9,10) else 0
         if b['type'] in ('storage_image','storage_texel_buffer') and b.get('image',{}).get('format')==0:
             if 56 in j['capabilities']: flags|=1
             if 55 in j['capabilities']: flags|=2

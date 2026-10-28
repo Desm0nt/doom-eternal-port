@@ -3,6 +3,7 @@
 // (which aborts on unreferenced entries) stays unchanged.
 #include "hle.h"
 #include <stdbool.h>
+#include <string.h>
 #include <time.h>
 #ifdef DM_GAME_DOOM
 
@@ -111,6 +112,31 @@ HLE_FORCE("_ZN2nn8settings12LanguageCode4MakeENS0_8LanguageE", "Language enum ->
 HLE_FORCE("_ZN2nn2oe25GetProgramTotalActiveTimeEv", "oe: active time = guest uptime (TimeSpan ns)", int64_t, h_oe_ActiveTime, void) { return (int64_t)guest_ns(); }
 HLE_FORCE("_ZN2nn2oe27GetPerformanceConfigurationENS0_15PerformanceModeE", "oe: clocks of a mode (handheld default 0x92220007)", uint32_t, h_oe_GetPerfConf, int mode) { (void)mode; return 0x92220007u; }
 HLE_FORCE("_ZN2nn2oe15SetCpuBoostModeENS0_12CpuBoostModeE", "oe: CPU boost is the phone's", void, h_oe_CpuBoost, int mode) { LOG("oe::SetCpuBoostMode %d (ignored)", mode); }
+// [ETERNAL] nn::settings::operator==(LanguageCode, Language): the SDK asks the settings service ("set") to turn the Language enum
+// into its code; the host answers from Horizon's table (settings::Language order) and compares the 8-byte codes.
+HLE_FORCE("_ZN2nn8settingseqERKNS0_12LanguageCodeERKNS0_8LanguageE", "settings: Language enum -> code (Horizon table), compare", bool, h_set_LangEq, const char *code, const int *lang) {
+    static const char *const k[] = {"ja", "en-US", "fr", "de", "it", "es", "zh-CN", "ko", "nl", "pt", "ru", "zh-TW", "en-GB", "fr-CA", "es-419", "zh-Hans", "zh-Hant", "pt-BR"};
+    if (!code || !lang || *lang < 0 || *lang >= (int)(sizeof k / sizeof k[0])) return false;
+    return strncmp(code, k[*lang], 8) == 0;
+}
+// [ETERNAL] eShop (nn::ec): offline. The purchased event exists but never fires; shop service access fails.
+#define EC_OFFLINE ((Result)((1u << 9) | 164u))   // module 164 (ec), description 1
+HLE_FORCE("_ZN2nn2ec24InitializePurchasedEventEv", "ec: purchased event (offline: never signaled)", void, h_ec_InitPurch, void) { LOG("ec::InitializePurchasedEvent (offline)"); }
+HLE_FORCE("_ZN2nn2ec17GetPurchasedEventEv", "ec: the purchased event, bound and never signaled", void *, h_ec_GetPurch, void) {
+    static _Alignas(16) uint8_t ev[0x80]; static int bound; if (!bound) { bound = 1; hle_bind_system_event(ev, 1); } return ev;
+}
+HLE_FORCE("_ZN2nn2ec33InitializeForShopServiceAccessorsEPvm", "ec: shop service offline", Result, h_ec_InitShop, void *buf, uint64_t n) { (void)buf; (void)n; return EC_OFFLINE; }
+HLE_FORCE("_ZN2nn2ec31FinalizeForShopServiceAccessorsEv", "ec: shop service offline", void, h_ec_FiniShop, void) {}
+HLE_FORCE("_ZN2nn2ec19ShopServiceAccessorC1Ev", "ec: accessor object (no session)", void, h_ec_AccCtor, void *self) { (void)self; }
+HLE_FORCE("_ZN2nn2ec19ShopServiceAccessorD1Ev", "ec: accessor object (no session)", void, h_ec_AccDtor, void *self) { (void)self; }
+HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor10InitializeERKNS0_11ShopServiceE", "ec: shop service offline", Result, h_ec_AccInit, void *self, const void *svc) { (void)self; (void)svc; return EC_OFFLINE; }
+HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor13AsyncResponseC1Ev", "ec: response object (no session)", void, h_ec_RespCtor, void *self) { (void)self; }
+HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor13AsyncResponseD1Ev", "ec: response object (no session)", void, h_ec_RespDtor, void *self) { (void)self; }
+HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor7RequestEPNS1_13AsyncResponseERKNS_7account3UidENS0_11ShopService6MethodEPKcRKNS1_8PostDataENS_8TimeSpanE",
+          "ec: shop request fails (offline)", Result, h_ec_Request, void *self) { (void)self; return EC_OFFLINE; }
+HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse7TryWaitEv", "ec: response ready (failed)", bool, h_ec_TryWait, void *self) { (void)self; return true; }
+HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse7GetSizeEPm", "ec: response fails (offline)", Result, h_ec_GetSize, void *self, uint64_t *n) { (void)self; if (n) *n = 0; return EC_OFFLINE; }
+HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse3GetEPvm", "ec: response fails (offline)", Result, h_ec_Get, void *self, void *b, uint64_t n) { (void)self; (void)b; (void)n; return EC_OFFLINE; }
 #define RO_NOT_LOADED ((Result)((1u << 9) | 22u))   // module 22 (ro), description 1
 HLE_FORCE("_ZN2nn2ro10InitializeEv", "ro: no service, nothing to set up", Result, h_ro_Init, void) { LOG("ro::Initialize (offline: modules are not loaded)"); return 0; }
 HLE_FORCE("_ZN2nn2ro13GetBufferSizeEPmPKv", "ro: work buffer size (none needed)", Result, h_ro_BufSize, uint64_t *size, const void *nro) {

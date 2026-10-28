@@ -51,6 +51,7 @@
 #endif
 #include <assert.h>
 #include <stdatomic.h>
+#include <sys/mman.h>
 
 // ---------- 槽表、跳板、未实现桩 ----------
 // ---------- Slot table, thunks, unimplemented stubs ----------
@@ -69,6 +70,20 @@ static uint8_t g_unimpl_seen[NVN_NFUNC];
 void nvn_trace_entry(void);
 #define NVN_TRACE_N 64
 static struct { uint32_t i, tid; uint64_t a, b, c, ra; } g_trace[NVN_TRACE_N]; static _Atomic uint32_t g_trace_at;
+void nvn_bigstack_entry(void);
+void *nvn_real_big[NVN_NFUNC];
+static __thread uint8_t *t_big;
+#define NVN_BIGSTACK (1u << 20)
+void *nvn_bigstack_top(uintptr_t sp) {   // the top of this thread's 1 MiB host stack, or NULL when sp already runs on it
+    if (!t_big) {
+        uint8_t *m = mmap(NULL, NVN_BIGSTACK + 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (m == MAP_FAILED) die("NVN big stack mmap");
+        mprotect(m, 0x4000, PROT_NONE);   // guard page below the stack
+        t_big = m + 0x4000;
+    }
+    if (sp >= (uintptr_t)t_big && sp <= (uintptr_t)t_big + NVN_BIGSTACK) return NULL;
+    return t_big + NVN_BIGSTACK;
+}
 void nvn_trace_c(uint64_t i, uint64_t a, uint64_t b, uint64_t c, uint64_t ra) {
     uint32_t k = atomic_fetch_add(&g_trace_at, 1) % NVN_TRACE_N;
     g_trace[k].i = (uint32_t)i; g_trace[k].tid = (uint32_t)gettid(); g_trace[k].a = a; g_trace[k].b = b; g_trace[k].c = c; g_trace[k].ra = ra;
@@ -192,6 +207,10 @@ static void *nvn_lookup(const char *name) {
     if (getenv("DM_NVN_TRACE") && !getenv("DM_NVN_PROF"))
         for (unsigned i = 0; i < NVN_NFUNC; i++)
             if (nvn_slot[i].fn != (void *)nvn_unimpl_entry) { nvn_real[i] = nvn_slot[i].fn; nvn_slot[i].fn = (void *)nvn_trace_entry; }
+    // big host stack for every implemented NVN call (DM_NVN_BIGSTACK=0 turns it off)
+    { const char *e = getenv("DM_NVN_BIGSTACK"); if (!(e && *e == '0'))
+        for (unsigned i = 0; i < NVN_NFUNC; i++)
+            if (nvn_slot[i].fn != (void *)nvn_unimpl_entry) { nvn_real_big[i] = nvn_slot[i].fn; nvn_slot[i].fn = (void *)nvn_bigstack_entry; } }
     } }
 #endif
 #ifdef DM_GAME_DOOM
@@ -323,7 +342,39 @@ NVN(nvnTexturePoolInitialize, NVNboolean, NVNtexturePool *tp, const NVNmemoryPoo
     *(dpool_t *)tp = (dpool_t){(const pool_t *)p, off, n}; OLOG("TexturePool n=%d", n); mtl_set_tex_pool_n(n); return 1;
 }
 NVN(nvnTexturePoolFinalize, void, NVNtexturePool *tp) { (void)tp; }
-NVN(nvnTexturePoolRegisterTexture, void, const NVNtexturePool *tp, int id, const NVNtexture *t, const NVNtextureView *v) { (void)tp; mtl_reg_tex(id, (const tex_t *)t, (const view_t *)v); }
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL] The game keeps NVNtextureView in 16 bytes (e.g. main+0x3338228 puts one at [sp] and its saved x29 / x30 at [sp + 0x10]);
+// our 36-byte view_t written there overwrote the return address (crash at 0x10000000000 = set_dsmode). The guest object holds
+// this packed form; every entry unpacks it into a view_t (the rest of the engine is unchanged) and setters pack it back.
+typedef struct { uint8_t flags, base_level, nlevels, target; uint16_t min_layer, nlayers, format; uint8_t swz[4], pad[2]; } view16_t;
+_Static_assert(sizeof(view16_t) == 16, "packed NVNtextureView");
+enum { V16_LEVELS = 1, V16_LAYERS = 2, V16_FORMAT = 4, V16_TARGET = 8, V16_SWIZZLE = 16, V16_DSMODE = 32, V16_STENCIL = 64 };
+static view_t view_unpack(const NVNtextureView *g) {
+    const view16_t *p = (const view16_t *)g; view_t w; memset(&w, 0, sizeof w);
+    w.set_levels = !!(p->flags & V16_LEVELS); w.set_layers = !!(p->flags & V16_LAYERS); w.set_format = !!(p->flags & V16_FORMAT);
+    w.set_target = !!(p->flags & V16_TARGET); w.set_swizzle = !!(p->flags & V16_SWIZZLE); w.set_dsmode = !!(p->flags & V16_DSMODE);
+    w.dsmode = !!(p->flags & V16_STENCIL); w.base_level = p->base_level; w.nlevels = p->nlevels; w.min_layer = p->min_layer;
+    w.nlayers = p->nlayers; w.format = p->format; w.target = p->target; memcpy(w.swz, p->swz, 4);
+    return w;
+}
+static void view_pack(NVNtextureView *g, const view_t *w) {
+    view16_t p; memset(&p, 0, sizeof p);
+    p.flags = (w->set_levels ? V16_LEVELS : 0) | (w->set_layers ? V16_LAYERS : 0) | (w->set_format ? V16_FORMAT : 0) | (w->set_target ? V16_TARGET : 0)
+            | (w->set_swizzle ? V16_SWIZZLE : 0) | (w->set_dsmode ? V16_DSMODE : 0) | (w->dsmode ? V16_STENCIL : 0);
+    p.base_level = (uint8_t)w->base_level; p.nlevels = (uint8_t)w->nlevels; p.min_layer = (uint16_t)w->min_layer; p.nlayers = (uint16_t)w->nlayers;
+    p.format = (uint16_t)w->format; p.target = (uint8_t)w->target; memcpy(p.swz, w->swz, 4);
+    memcpy(g, &p, sizeof p);
+}
+static const view_t *view_in(const NVNtextureView *g, view_t *tmp) { if (!g) return NULL; *tmp = view_unpack(g); return tmp; }
+#define GVIEW(v) view_in((v), &(view_t){0})
+#define VEDIT(v, body) do { view_t vw_ = view_unpack(v); view_t *w = &vw_; body; view_pack((v), &vw_); } while (0)
+#define VIEW_GUEST_SIZE sizeof(view16_t)
+#else
+#define GVIEW(v) ((const view_t *)(v))
+#define VEDIT(v, body) do { view_t *w = (view_t *)(v); body; } while (0)
+#define VIEW_GUEST_SIZE sizeof(view_t)
+#endif
+NVN(nvnTexturePoolRegisterTexture, void, const NVNtexturePool *tp, int id, const NVNtexture *t, const NVNtextureView *v) { (void)tp; mtl_reg_tex(id, (const tex_t *)t, GVIEW(v)); }
 NVN(nvnSamplerPoolInitialize, NVNboolean, NVNsamplerPool *sp, const NVNmemoryPool *p, ptrdiff_t off, int n) {
     *(dpool_t *)sp = (dpool_t){(const pool_t *)p, off, n}; OLOG("SamplerPool n=%d", n); return 1;
 }
@@ -411,6 +462,36 @@ static void snap_tick(uint64_t done) {   // 翻译线程每执行完一次提交
     g_snap_nret = k;
     pthread_mutex_unlock(&g_snap_mu);
 }
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL] tex_t / prog_t have no `snap` field (NVN 55 objects are too small, see nvn_obj.h), so the snapshot of a serial lives in a
+// host table keyed by the serial (serials are unique and never reused). Objects copied by value share the serial and so the snapshot,
+// as before. Hits go through a small per-thread cache, validated like the old in-object pointer (magic + serial read from the slot);
+// misses and inserts take g_snap_mu. snap_drop_serial removes the entry and retires the slot (same lifetime rule as snap_drop).
+#include "nvn_hmap.h"
+static nvn_hmap g_snap_map;   // serial (8-byte key) -> snap_slot *; under g_snap_mu
+static const void *snap_by_serial(const void *o, size_t sz, uint64_t ser, uint32_t magic, size_t ser_off, int kind) {
+    static __thread struct { uint64_t ser; const uint8_t *s; } cache[2][64];
+    unsigned h = (unsigned)((ser * 0x9e3779b97f4a7c15ull) >> 58);
+    const uint8_t *c = cache[kind][h].s;
+    if (c && cache[kind][h].ser == ser && __atomic_load_n((const uint32_t *)c, __ATOMIC_RELAXED) == magic
+        && __atomic_load_n((const uint64_t *)(c + ser_off), __ATOMIC_ACQUIRE) == ser) return c;
+    pthread_mutex_lock(&g_snap_mu);
+    if (!g_snap_map.klen) nvn_hm_init(&g_snap_map, 8);
+    snap_slot *n = nvn_hm_get(&g_snap_map, &ser);
+    if (!n) { n = snap_alloc(); memcpy(n, o, sz); nvn_hm_put(&g_snap_map, &ser, n); }
+    pthread_mutex_unlock(&g_snap_mu);
+    cache[kind][h].ser = ser; cache[kind][h].s = (const uint8_t *)n;
+    return n;
+}
+static const tex_t *snap_tex(const NVNtexture *t) {
+    tex_t *o = TX(t); if (!o || !o->serial) return o;   // never initialized: store the original address as before
+    return snap_by_serial(o, sizeof *o, o->serial, o->magic, offsetof(tex_t, serial), 0);
+}
+static const prog_t *snap_prog(const NVNprogram *p) {
+    prog_t *o = (prog_t *)p; if (!o || !o->serial) return o;
+    return snap_by_serial(o, sizeof *o, o->serial, o->magic, offsetof(prog_t, serial), 1);
+}
+#else
 static const tex_t *snap_tex(const NVNtexture *t) {
     tex_t *o = TX(t); if (!o || !o->serial) return o;   // 没初始化过的对象没有可留的内容，照旧存原址 | An object that was never initialized has no content to keep; store the original address as before
     const tex_t *s = __atomic_load_n((const tex_t **)&o->snap, __ATOMIC_ACQUIRE);
@@ -431,6 +512,7 @@ static const prog_t *snap_prog(const NVNprogram *p) {
     pthread_mutex_unlock(&g_snap_mu);
     return s;
 }
+#endif
 static void x_drain(void);
 static uint64_t x_fence(void);
 // 对象 Finalize / 换序号前调：本序号的副本退役（按值拷来的同序号对象之后再录会重新取副本）
@@ -442,6 +524,18 @@ static void snap_drop(const void **pp, uint64_t ser, uint64_t snap_ser_off) {
     *pp = NULL;
     pthread_mutex_unlock(&g_snap_mu);
 }
+#ifdef DM_GAME_ETERNAL
+static void snap_drop_serial(uint64_t ser) {   // [ETERNAL] see snap_by_serial
+    if (!ser) return;
+    pthread_mutex_lock(&g_snap_mu);
+    snap_slot *n = g_snap_map.klen ? nvn_hm_del(&g_snap_map, &ser) : NULL;
+    if (n) snap_retire(n);
+    pthread_mutex_unlock(&g_snap_mu);
+}
+#define SNAP_DROP(o, T) snap_drop_serial((o)->serial)
+#else
+#define SNAP_DROP(o, T) snap_drop(&(o)->snap, (o)->serial, offsetof(T, serial))
+#endif
 NVN(nvnTextureInitialize, NVNboolean, NVNtexture *t, const NVNtextureBuilder *b) {
     const tex_builder_t *s = (const tex_builder_t *)b; tex_t *o = TX(t);
     memset(o, 0, sizeof *o);
@@ -457,7 +551,7 @@ NVN(nvnTextureInitialize, NVNboolean, NVNtexture *t, const NVNtextureBuilder *b)
          o->d.levels, o->d.format, o->d.target, o->d.flags, o->L.size);
     return 1;
 }
-NVN(nvnTextureFinalize, void, NVNtexture *t) { snap_drop(&TX(t)->snap, TX(t)->serial, offsetof(tex_t, serial)); mtl_tex_release(TX(t)); TX(t)->magic = 0; }
+NVN(nvnTextureFinalize, void, NVNtexture *t) { SNAP_DROP(TX(t), tex_t); mtl_tex_release(TX(t)); TX(t)->magic = 0; }
 NVN(nvnTextureGetFlags, NVNtextureFlags, const NVNtexture *t) { return (NVNtextureFlags)CTX(t)->d.flags; }
 NVN(nvnTextureGetWidth, int, const NVNtexture *t) { return (int)CTX(t)->d.width; }
 NVN(nvnTextureGetHeight, int, const NVNtexture *t) { return (int)CTX(t)->d.height; }
@@ -471,16 +565,16 @@ NVN(nvnTextureCompare, NVNboolean, const NVNtexture *a, const NVNtexture *b) {
 // No prototype in the header; call sites such as main 0x174899c compare the return value with 1 and set some status bit 0x100 if not equal. Meaning unverified; return 1 for now
 NVN_NOPROTO(nvnTextureGetRawStorageClass, int, const NVNtexture *t) { (void)t; return 1; }
 #define VW(v) ((view_t *)(v))
-NVN(nvnTextureViewSetDefaults, void, NVNtextureView *v) { memset(v, 0, sizeof(view_t)); }
-NVN(nvnTextureViewSetLevels, void, NVNtextureView *v, int base, int n) { VW(v)->set_levels = 1; VW(v)->base_level = base; VW(v)->nlevels = n; }
-NVN(nvnTextureViewSetLayers, void, NVNtextureView *v, int min, int n) { VW(v)->set_layers = 1; VW(v)->min_layer = min; VW(v)->nlayers = n; }
-NVN(nvnTextureViewSetFormat, void, NVNtextureView *v, NVNformat f) { VW(v)->set_format = 1; VW(v)->format = f; }
-NVN(nvnTextureViewSetTarget, void, NVNtextureView *v, NVNtextureTarget t) { VW(v)->set_target = 1; VW(v)->target = t; }
+NVN(nvnTextureViewSetDefaults, void, NVNtextureView *v) { memset(v, 0, VIEW_GUEST_SIZE); }
+NVN(nvnTextureViewSetLevels, void, NVNtextureView *v, int base, int n) { VEDIT(v, w->set_levels = 1; w->base_level = base; w->nlevels = n); }
+NVN(nvnTextureViewSetLayers, void, NVNtextureView *v, int min, int n) { VEDIT(v, w->set_layers = 1; w->min_layer = min; w->nlayers = n); }
+NVN(nvnTextureViewSetFormat, void, NVNtextureView *v, NVNformat f) { VEDIT(v, w->set_format = 1; w->format = f); }
+NVN(nvnTextureViewSetTarget, void, NVNtextureView *v, NVNtextureTarget t) { VEDIT(v, w->set_target = 1; w->target = t); }
 NVN(nvnTextureViewGetLayers, NVNboolean, const NVNtextureView *v, int *min, int *n) {
-    const view_t *o = (const view_t *)v; *min = o->min_layer; *n = o->nlayers; return o->set_layers;
+    const view_t *o = GVIEW(v); *min = o->min_layer; *n = o->nlayers; return o->set_layers;
 }
 NVN(nvnTextureGetViewOffset, ptrdiff_t, const NVNtexture *t, const NVNtextureView *v) {
-    const tex_t *o = CTX(t); const view_t *w = (const view_t *)v;
+    const tex_t *o = CTX(t); const view_t *w = GVIEW(v);
     if (!w) return 0;
     uint64_t off = w->set_levels ? nvn_tex_level_offset(&o->d, (unsigned)w->base_level) : 0;
     if (w->set_layers) off += (uint64_t)w->min_layer * o->L.layer_size;
@@ -498,10 +592,10 @@ static void read_texels(const tex_t *o, const view_t *v, const NVNcopyRegion *r,
     mtl_read_texels(o, level, layer0, r, dst, (size_t)row, (size_t)img);
 }
 NVN(nvnTextureReadTexels, void, const NVNtexture *t, const NVNtextureView *v, const NVNcopyRegion *r, void *dst) {
-    read_texels(CTX(t), (const view_t *)v, r, dst, 0, 0);
+    read_texels(CTX(t), GVIEW(v), r, dst, 0, 0);
 }
 NVN(nvnTextureReadTexelsStrided, void, const NVNtexture *t, const NVNtextureView *v, const NVNcopyRegion *r, void *dst, ptrdiff_t row, ptrdiff_t img) {
-    read_texels(CTX(t), (const view_t *)v, r, dst, row, img);
+    read_texels(CTX(t), GVIEW(v), r, dst, row, img);
 }
 NVN(nvnTextureInvalidateTexels, void, const NVNtexture *t, const NVNtextureView *v, const NVNcopyRegion *r) { (void)t; (void)v; (void)r; }
 
@@ -540,11 +634,11 @@ NVN(nvnSamplerFinalize, void, NVNsampler *s) { ((samp_t *)s)->magic = 0; }
 NVN(nvnProgramInitialize, NVNboolean, NVNprogram *p, NVNdevice *d) {
     (void)d; memset(p, 0, sizeof(prog_t)); ((prog_t *)p)->magic = MAGIC('P', 'R', 'O', 'G'); return 1;
 }
-NVN(nvnProgramFinalize, void, NVNprogram *p) { prog_t *o = (prog_t *)p; snap_drop(&o->snap, o->serial, offsetof(prog_t, serial)); mtl_prog_release(o); o->magic = 0; }
+NVN(nvnProgramFinalize, void, NVNprogram *p) { prog_t *o = (prog_t *)p; SNAP_DROP(o, prog_t); mtl_prog_release(o); o->magic = 0; }
 NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData *sd) {
     prog_t *o = (prog_t *)p;
     if (n < 0 || n > 6) { LOG("【红】ProgramSetShaders 阶段数 %d", n); return 0; }
-    snap_drop(&o->snap, o->serial, offsetof(prog_t, serial)); mtl_prog_release(o); o->nstage = n; memcpy(o->sd, sd, n * sizeof *sd); o->serial = nvn_new_serial();
+    SNAP_DROP(o, prog_t); mtl_prog_release(o); o->nstage = n; memcpy(o->sd, sd, n * sizeof *sd); o->serial = nvn_new_serial();
     OLOG("ProgramSetShaders %p n=%d data0=%#llx", (void *)p, n, n ? (unsigned long long)sd[0].data : 0ull);
     return 1;
 }
@@ -845,7 +939,7 @@ static void *rec(NVNcommandBuffer *c, uint32_t op, size_t payload) {
 // Binding records with arrays are allocated by the actual count: prefix fields + n elements (the replay side reads only the first n). Previously they were recorded at fixed length for the maximum count (bind vertex buffers 272 bytes, bind textures / samplers 280 bytes,
 // while there are usually only 1–2 in practice), and the empty tail took 40–50% of the command bytes per frame; the advanced stats page of the level 88 sorceress recorded 12.5 MB per frame, using up the game's own command memory pool (about 105 segments x 128 KB per frame)
 #define RECN(c, OP, T, ARR, N) ((T *)rec((c), (OP), offsetof(T, ARR) + sizeof(((T *)0)->ARR[0]) * (size_t)(N)))
-static void copy_view(view_t *dst, uint8_t *has, const NVNtextureView *v) { *has = v != NULL; if (v) *dst = *(const view_t *)v; }
+static void copy_view(view_t *dst, uint8_t *has, const NVNtextureView *v) { *has = v != NULL; if (v) *dst = *GVIEW(v); }
 NVN(nvnCommandBufferSetRenderTargets, void, NVNcommandBuffer *c, int n, const NVNtexture *const *ct, const NVNtextureView *const *cv,
     const NVNtexture *dt, const NVNtextureView *dv) {
     if (n < 0 || n > 8) { LOG("【红】SetRenderTargets 数量 %d", n); n = n < 0 ? 0 : 8; }
@@ -1835,7 +1929,15 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
 // ---------- DOOM: NVN entry points the D2R renderer never used ----------
 // GPU addresses are host pointers (see nvnMemoryPoolGetBufferAddress), so a buffer is just {pool, offset, size}.
 typedef struct { NVNdevice *dev; pool_t *pool; int64_t off; uint64_t size; } buf_builder_t;   FITS(buf_builder_t, NVNbufferBuilder);
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL] 32 bytes, the buffer record size nxnative runs NVN 55 games with (the 40-byte one below is unproven there): no magic (nothing reads it)
+typedef struct { uint8_t *mem; pool_t *pool; int64_t off; uint64_t size; } buf_t;  FITS(buf_t, NVNbuffer);
+FITS55(buf_builder_t, 32, "BOTWRecomp writes dev@0 .. size@0x18"); FITS55(buf_t, 32, "nxnative");
+#define BUF_MAGIC(o, v) ((void)(o))
+#else
 typedef struct { uint32_t magic; pool_t *pool; int64_t off; uint64_t size; uint8_t *mem; } buf_t;  FITS(buf_t, NVNbuffer);
+#define BUF_MAGIC(o, v) ((o)->magic = (v))
+#endif
 NVN(nvnBufferBuilderSetDefaults, void, NVNbufferBuilder *b) { NVNdevice *d = ((buf_builder_t *)b)->dev; memset(b, 0, sizeof(buf_builder_t)); ((buf_builder_t *)b)->dev = d; }
 NVN(nvnBufferBuilderSetDevice, void, NVNbufferBuilder *b, NVNdevice *d) { ((buf_builder_t *)b)->dev = d; }
 NVN(nvnBufferBuilderSetStorage, void, NVNbufferBuilder *b, NVNmemoryPool *p, ptrdiff_t off, size_t n) {
@@ -1849,12 +1951,12 @@ NVN(nvnBufferInitialize, NVNboolean, NVNbuffer *buf, const NVNbufferBuilder *b) 
         LOG("【红】BufferInitialize: storage outside its pool (pool=%p off=%#llx size=%#llx)", (void *)s->pool, (long long)s->off, (unsigned long long)s->size);
         return 0;
     }
-    o->magic = MAGIC('B', 'U', 'F', 'F'); o->pool = s->pool; o->off = s->off; o->size = s->size; o->mem = s->pool->mem + s->off;
+    BUF_MAGIC(o, MAGIC('B', 'U', 'F', 'F')); o->pool = s->pool; o->off = s->off; o->size = s->size; o->mem = s->pool->mem + s->off;
     OLOG("Buffer %p mem=%p size=%#llx", (void *)buf, (void *)o->mem, (unsigned long long)o->size);
     return 1;
 }
 NVN(nvnBufferSetDebugLabel, void, NVNbuffer *b, const char *l) { (void)b; (void)l; }
-NVN(nvnBufferFinalize, void, NVNbuffer *b) { ((buf_t *)b)->magic = 0; }
+NVN(nvnBufferFinalize, void, NVNbuffer *b) { BUF_MAGIC((buf_t *)b, 0); }
 NVN(nvnBufferMap, void *, const NVNbuffer *b) { return ((const buf_t *)b)->mem; }
 NVN(nvnBufferGetAddress, NVNbufferAddress, const NVNbuffer *b) { return (NVNbufferAddress)((const buf_t *)b)->mem; }
 NVN(nvnBufferFlushMappedRange, void, const NVNbuffer *b, ptrdiff_t off, size_t n) { (void)b; (void)off; (void)n; }
@@ -1871,7 +1973,7 @@ NVN(nvnMemoryPoolGetFlags, NVNmemoryPoolFlags, const NVNmemoryPool *p) { return 
 NVN(nvnDeviceGetTextureHandle, NVNtextureHandle, const NVNdevice *d, int tex, int samp) { (void)d; return (NVNtextureHandle)((uint64_t)tex | (uint64_t)samp << 20); }
 NVN(nvnTextureGetTextureAddress, NVNtextureAddress, const NVNtexture *t) { return (NVNtextureAddress)((const tex_t *)t)->mem; }
 // Images share the texture pool's index space; image handle == index (nvnDeviceGetImageHandle), so register like a texture.
-NVN(nvnTexturePoolRegisterImage, void, const NVNtexturePool *tp, int id, const NVNtexture *t, const NVNtextureView *v) { (void)tp; mtl_reg_tex(id, (const tex_t *)t, (const view_t *)v); }
+NVN(nvnTexturePoolRegisterImage, void, const NVNtexturePool *tp, int id, const NVNtexture *t, const NVNtextureView *v) { (void)tp; mtl_reg_tex(id, (const tex_t *)t, GVIEW(v)); }
 // Fast-clear colour/depth registration is a Maxwell compression hint; Vulkan clears need no registry.
 NVN(nvnDeviceRegisterFastClearColor, NVNboolean, NVNdevice *d, const float *c, NVNformat f) { (void)d; (void)c; (void)f; return 1; }
 NVN(nvnDeviceRegisterFastClearColori, NVNboolean, NVNdevice *d, const int *c, NVNformat f) { (void)d; (void)c; (void)f; return 1; }
@@ -1928,20 +2030,20 @@ NVN(nvnTextureGetSwizzle, void, const NVNtexture *t, NVNtextureSwizzle *r, NVNte
 }
 NVN(nvnTextureGetDepthStencilMode, NVNtextureDepthStencilMode, const NVNtexture *t) { return CTX(t)->stencil ? NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL : NVN_TEXTURE_DEPTH_STENCIL_MODE_DEPTH; }
 NVN(nvnTextureViewSetSwizzle, void, NVNtextureView *v, NVNtextureSwizzle r, NVNtextureSwizzle g, NVNtextureSwizzle bl, NVNtextureSwizzle a) {
-    view_t *w = VW(v); w->set_swizzle = 1; w->swz[0] = (uint8_t)r; w->swz[1] = (uint8_t)g; w->swz[2] = (uint8_t)bl; w->swz[3] = (uint8_t)a;
+    VEDIT(v, w->set_swizzle = 1; w->swz[0] = (uint8_t)r; w->swz[1] = (uint8_t)g; w->swz[2] = (uint8_t)bl; w->swz[3] = (uint8_t)a);
 }
-NVN(nvnTextureViewSetDepthStencilMode, void, NVNtextureView *v, NVNtextureDepthStencilMode m) { VW(v)->set_dsmode = 1; VW(v)->dsmode = m == NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL; }
+NVN(nvnTextureViewSetDepthStencilMode, void, NVNtextureView *v, NVNtextureDepthStencilMode m) { VEDIT(v, w->set_dsmode = 1; w->dsmode = m == NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL); }
 NVN(nvnTextureViewGetSwizzle, NVNboolean, const NVNtextureView *v, NVNtextureSwizzle *r, NVNtextureSwizzle *g, NVNtextureSwizzle *b, NVNtextureSwizzle *a) {
-    const view_t *w = (const view_t *)v; NVNtextureSwizzle *o[4] = {r, g, b, a};
+    const view_t *w = GVIEW(v); NVNtextureSwizzle *o[4] = {r, g, b, a};
     for (int c = 0; c < 4; c++) if (o[c]) *o[c] = (NVNtextureSwizzle)(w->set_swizzle ? w->swz[c] : NVN_TEXTURE_SWIZZLE_R + c);
     return w->set_swizzle;
 }
 NVN(nvnTextureViewGetDepthStencilMode, NVNboolean, const NVNtextureView *v, NVNtextureDepthStencilMode *m) {
-    const view_t *w = (const view_t *)v; if (m) *m = (NVNtextureDepthStencilMode)w->dsmode; return w->set_dsmode;
+    const view_t *w = GVIEW(v); if (m) *m = (NVNtextureDepthStencilMode)w->dsmode; return w->set_dsmode;
 }
-NVN(nvnTextureViewGetLevels, NVNboolean, const NVNtextureView *v, int *base, int *n) { const view_t *w = (const view_t *)v; *base = w->base_level; *n = w->nlevels; return w->set_levels; }
-NVN(nvnTextureViewGetFormat, NVNboolean, const NVNtextureView *v, NVNformat *f) { const view_t *w = (const view_t *)v; *f = (NVNformat)w->format; return w->set_format; }
-NVN(nvnTextureViewGetTarget, NVNboolean, const NVNtextureView *v, NVNtextureTarget *t) { const view_t *w = (const view_t *)v; *t = (NVNtextureTarget)w->target; return w->set_target; }
+NVN(nvnTextureViewGetLevels, NVNboolean, const NVNtextureView *v, int *base, int *n) { const view_t *w = GVIEW(v); *base = w->base_level; *n = w->nlevels; return w->set_levels; }
+NVN(nvnTextureViewGetFormat, NVNboolean, const NVNtextureView *v, NVNformat *f) { const view_t *w = GVIEW(v); *f = (NVNformat)w->format; return w->set_format; }
+NVN(nvnTextureViewGetTarget, NVNboolean, const NVNtextureView *v, NVNtextureTarget *t) { const view_t *w = GVIEW(v); *t = (NVNtextureTarget)w->target; return w->set_target; }
 NVN(nvnTextureBuilderSetSize3D, void, NVNtextureBuilder *b, int w, int h, int dp) { TB(b)->d.width = w; TB(b)->d.height = h; TB(b)->d.depth = dp; }
 NVN(nvnTextureBuilderSetSize2D, void, NVNtextureBuilder *b, int w, int h) { TB(b)->d.width = w; TB(b)->d.height = h; TB(b)->d.depth = 1; }
 #define CTB(b) ((const tex_builder_t *)(b))
@@ -1957,14 +2059,31 @@ NVN_NOPROTO(nvnTextureBuilderGetMemoryPool, const NVNmemoryPool *, const NVNtext
 NVN(nvnTextureBuilderGetMemoryOffset, ptrdiff_t, const NVNtextureBuilder *b) { return (ptrdiff_t)CTB(b)->off; }
 NVN(nvnTextureBuilderGetDepthStencilMode, NVNtextureDepthStencilMode, const NVNtextureBuilder *b) { return CTB(b)->stencil ? NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL : NVN_TEXTURE_DEPTH_STENCIL_MODE_DEPTH; }
 NVN_NOPROTO(nvnTextureBuilderGetDevice, const NVNdevice *, const NVNtextureBuilder *b) { return CTB(b)->dev; }
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL] Eternal allocates ZCull save storage from this size and aborts on a 0-byte allocation ("Failed to allocate 0 bytes ...
+// Alloc-tag: IMAGE"). The host has no ZCull (Save/RestoreZCullData are no-ops), so any plausible size works: 1 byte per 8x8 tile x4,
+// 4 KiB aligned (~58 KiB at 1280x720).
+NVN(nvnTextureBuilderGetZCullStorageSize, size_t, const NVNtextureBuilder *b) {
+    size_t w = (size_t)(TB(b)->d.width > 0 ? TB(b)->d.width : 1), h = (size_t)(TB(b)->d.height > 0 ? TB(b)->d.height : 1);
+    return ((w + 7) / 8 * ((h + 7) / 8) * 4 + 0xFFF) & ~(size_t)0xFFF;
+}
+#else
 NVN(nvnTextureBuilderGetZCullStorageSize, size_t, const NVNtextureBuilder *b) { (void)b; return 0; }   // no zcull on the host
+#endif
 NVN(nvnTextureGetTarget, NVNtextureTarget, const NVNtexture *t) { return (NVNtextureTarget)CTX(t)->d.target; }
 NVN(nvnTextureGetFormat, NVNformat, const NVNtexture *t) { return (NVNformat)CTX(t)->d.format; }
 NVN(nvnTextureGetSamples, int, const NVNtexture *t) { return (int)CTX(t)->d.samples; }
 NVN(nvnTextureGetStride, ptrdiff_t, const NVNtexture *t) { return (ptrdiff_t)CTX(t)->d.stride; }
 NVN_NOPROTO(nvnTextureGetMemoryPool, const NVNmemoryPool *, const NVNtexture *t) { return (const NVNmemoryPool *)CTX(t)->pool; }
 NVN(nvnTextureGetMemoryOffset, ptrdiff_t, const NVNtexture *t) { return (ptrdiff_t)CTX(t)->off; }
+#ifdef DM_GAME_ETERNAL
+NVN(nvnTextureGetZCullStorageSize, size_t, const NVNtexture *t) {   // same plausible size as the builder query
+    size_t w = (size_t)(CTX(t)->d.width > 0 ? CTX(t)->d.width : 1), h = (size_t)(CTX(t)->d.height > 0 ? CTX(t)->d.height : 1);
+    return ((w + 7) / 8 * ((h + 7) / 8) * 4 + 0xFFF) & ~(size_t)0xFFF;
+}
+#else
 NVN(nvnTextureGetZCullStorageSize, size_t, const NVNtexture *t) { (void)t; return 0; }
+#endif
 NVN(nvnTextureGetLevels, int, const NVNtexture *t) { return (int)((const tex_t *)t)->d.levels; }
 // CPU texel upload into the texture's own storage (block-linear or pitch-linear), one block at a time; the written storage
 // range is announced to dirty tracking first so the renderer re-uploads it.
@@ -2008,10 +2127,10 @@ static void write_texels(const tex_t *o, const view_t *v, const NVNcopyRegion *r
 }
 // DM_GFX_VT_ATOMIC=1: the whole write (unprotect + memcpy) excludes the renderer's protect + partial re-upload (nvn_dirty.h).
 NVN(nvnTextureWriteTexels, void, const NVNtexture *t, const NVNtextureView *v, const NVNcopyRegion *r, const void *src) {
-    x_drain(); int lk = nvn_texel_sync_on(); if (lk) nvn_texel_lock(); write_texels(CTX(t), (const view_t *)v, r, src, 0, 0); if (lk) nvn_texel_unlock();
+    x_drain(); int lk = nvn_texel_sync_on(); if (lk) nvn_texel_lock(); write_texels(CTX(t), GVIEW(v), r, src, 0, 0); if (lk) nvn_texel_unlock();
 }
 NVN(nvnTextureWriteTexelsStrided, void, const NVNtexture *t, const NVNtextureView *v, const NVNcopyRegion *r, const void *src, ptrdiff_t row, ptrdiff_t img) {
-    x_drain(); int lk = nvn_texel_sync_on(); if (lk) nvn_texel_lock(); write_texels(CTX(t), (const view_t *)v, r, src, row, img); if (lk) nvn_texel_unlock();
+    x_drain(); int lk = nvn_texel_sync_on(); if (lk) nvn_texel_lock(); write_texels(CTX(t), GVIEW(v), r, src, row, img); if (lk) nvn_texel_unlock();
 }
 // ---------- state-object getters / setters D2R never used ----------
 NVN(nvnBlendStateGetBlendTarget, int, const NVNblendState *s) { return (int)((const blend_st *)s)->target; }
@@ -2067,7 +2186,7 @@ NVN(nvnSamplerBuilderGetBorderColori, void, const NVNsamplerBuilder *b, int *c) 
 NVN(nvnSamplerBuilderGetBorderColorui, void, const NVNsamplerBuilder *b, uint32_t *c) { for (int i = 0; i < 4; i++) c[i] = (uint32_t)((const samp_builder_t *)b)->p.border[i]; }
 NVN(nvnSamplerGetBorderColori, void, const NVNsampler *s, int *c) { for (int i = 0; i < 4; i++) c[i] = (int)SP(s)->border[i]; }
 NVN(nvnSamplerGetBorderColorui, void, const NVNsampler *s, uint32_t *c) { for (int i = 0; i < 4; i++) c[i] = (uint32_t)SP(s)->border[i]; }
-NVN(nvnTextureViewCompare, NVNboolean, const NVNtextureView *a, const NVNtextureView *b) { return !memcmp(a, b, sizeof(view_t)); }
+NVN(nvnTextureViewCompare, NVNboolean, const NVNtextureView *a, const NVNtextureView *b) { return !memcmp(a, b, VIEW_GUEST_SIZE); }
 NVN(nvnTextureBuilderGetSwizzle, void, const NVNtextureBuilder *b, NVNtextureSwizzle *r, NVNtextureSwizzle *g, NVNtextureSwizzle *bl, NVNtextureSwizzle *a) {
     unsigned w = CTB(b)->set_swz ? CTB(b)->swz : SWZ_IDENTITY;
     if (r) *r = (NVNtextureSwizzle)(w & 7);
@@ -2257,4 +2376,16 @@ NVN_NOPROTO(nvnEventBuilderGetStorage, const NVNmemoryPool *, const NVNeventBuil
 NVN(nvnSamplerBuilderGetLodSnap, float, const NVNsamplerBuilder *b) { (void)b; return 0.f; }
 NVN_NOPROTO(nvnSamplerBuilderGetDevice, const NVNdevice *, const NVNsamplerBuilder *b) { return ((const samp_builder_t *)b)->dev; }
 NVN_NOPROTO(nvnProgramSetSampleShading, void, NVNprogram *p, int mode) { (void)p; static int once; if (mode && !once++) LOG("[nvn] ProgramSetSampleShading %d ignored", mode); }
+#endif
+
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL] Sparse (virtual) memory pools: id Tech 7 maps virtual-texture pages into a virtual pool. Not backed yet: the requests
+// are accepted (and counted) so start-up continues; the GPU sees the pool's own storage. A real implementation must alias the
+// physical pool pages into the virtual range (Vulkan sparse binding or our own page table in the translated shaders).
+NVN(nvnMemoryPoolMapVirtual, NVNboolean, NVNmemoryPool *pool, int n, const NVNmappingRequest *req) {
+    static _Atomic uint64_t calls, reqs; uint64_t c = atomic_fetch_add(&calls, 1); atomic_fetch_add(&reqs, (uint64_t)(n > 0 ? n : 0));
+    if (c < 8 || !(c & (c - 1))) LOG("[nvn] MemoryPoolMapVirtual pool %p, %d requests (calls %llu, requests %llu): accepted, not backed",
+                                     (void *)pool, n, (unsigned long long)c + 1, (unsigned long long)atomic_load(&reqs));
+    (void)req; return 1;
+}
 #endif
