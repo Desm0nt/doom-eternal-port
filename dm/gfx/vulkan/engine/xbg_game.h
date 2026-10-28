@@ -88,7 +88,11 @@ void xbg_game_get_stats(xbg_game_stats *out);
  * then SPIR-V. Unknown source bindings are rejected by the exporter. */
 enum { XBG_SOURCE_SUPPORT=1,XBG_SOURCE_UNIFORM=2,XBG_SOURCE_STORAGE=3,
     XBG_SOURCE_C1=4,XBG_SOURCE_DRIVER0=5,XBG_SOURCE_DRIVER2=6,
-    XBG_SOURCE_TEXTURE=7,XBG_SOURCE_IMAGE=8 };
+    XBG_SOURCE_TEXTURE=7,XBG_SOURCE_IMAGE=8,
+    /* [ETERNAL] bindless (pack_game_shaders.py, research/shaders_xlate.md): handles / addresses kept in the game's own uniform
+     * buffers (slot = bank<<16 | word, NVN uniform slot = bank - 3) and descriptor arrays mirroring the NVN pools. */
+    XBG_SOURCE_TEXTURE_UBO=9,XBG_SOURCE_IMAGE_UBO=10,XBG_SOURCE_STORAGE_UBO=11,
+    XBG_SOURCE_TEXTURE_POOL=12,XBG_SOURCE_SAMPLER_POOL=13,XBG_SOURCE_IMAGE_POOL=14 };
 typedef struct xbg_shader_header {
     uint32_t magic,version,stage,binding_count,input_count,c1_bytes,spirv_bytes,reserved;
 } xbg_shader_header; /* magic 0x31534758 (XGS1), version 1, stage VS0..CS5 */

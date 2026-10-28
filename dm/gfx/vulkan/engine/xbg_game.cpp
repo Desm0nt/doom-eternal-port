@@ -244,6 +244,7 @@ bool native_bc=false;uint64_t native_bc_images=0,decoded_bc_images=0;int64_t ima
 bool no_mutable_images=true;uint64_t mutable_upgrades=0;unsigned mutable_test=0; // mutable_test (marker gfx-mutable-test = N): force the upgrade on every Nth color image when first sampled (test)
 struct Image;void upgrade_mutable(Image &im,VkFormat want=VK_FORMAT_UNDEFINED);
 extern "C" int dm_vk_format_list __attribute__((weak));
+extern "C" int dm_vk_descriptor_indexing __attribute__((weak));   // [ETERNAL] vulkan_present.cpp: VK_EXT_descriptor_indexing enabled (partially bound + sampled-image update-after-bind)
 bool perf_timing=true; // always-on wall-time breakdown for NVN PERF (exclusive deltas)
 // Every scope reads the clock twice (~85k reads per D2R camp frame; ~105 ns each through the vDSO on Adreno 730
 // phones, ~19% of the render thread when every frame was timed, still ~4% at one frame in 8). Time one frame in
@@ -1475,6 +1476,8 @@ struct Image {
     VkImageView view(const view_t *v,bool attachment=false,bool storage=false,VkFormat force=VK_FORMAT_UNDEFINED){
         uint32_t base=v&&v->set_levels?v->base_level:0,n=v&&v->set_levels?v->nlevels:levels;
         uint32_t layer=v&&v->set_layers?v->min_layer:0,ls=v&&v->set_layers?v->nlayers:layers;
+        if(v&&v->set_levels&&!n&&base<levels)n=levels-base;      // NVN: a count of 0 = every level / layer from the base (Eternal: SetLevels(v, 0, 0))
+        if(v&&v->set_layers&&!ls&&layer<layers)ls=layers-layer;
         need(base<levels && n && n<=levels-base && layer<layers && ls && ls<=layers-layer,"Invalid texture view range");
         if(attachment){need(ls==1,"Layered rendering not implemented");n=1;}
         VkFormat vf=force!=VK_FORMAT_UNDEFINED?force:view_format(v);
@@ -2081,6 +2084,14 @@ Image &get_image_slow(const tex_t *t,bool upload){CPU_SCOPE(Image);
         im.checked_submission=stats.submissions;}
     // Diagnostic: CPU writes into textures whose contents the GPU produced (copies) are invisible to us.
     if(upload && im.gpu_written && im.decoded && t->mem && ((stats.submissions+t->serial)&63)==0 && im.checked_submission!=stats.submissions){im.checked_submission=stats.submissions;uint64_t hash=hash_memory(t->mem,t->L.size);if(im.cpu_hash && hash!=im.cpu_hash){static unsigned n=0;if(n++<40)xbg_logf("NVN CPUGPU texture changed by CPU after GPU write serial=%llu fmt=%#x %ux%u layers=%u levels=%u target=%d",(unsigned long long)t->serial,t->d.format,im.width,im.height,im.layers,im.levels,t->d.target);}im.cpu_hash=hash;}
+#ifdef DM_GAME_ETERNAL
+    // [ETERNAL] textures in virtual (sparse) pools are not backed yet (nvnMemoryPoolMapVirtual is accepted, not mapped): their
+    // storage lies outside the pool range. They stay empty (logged) instead of aborting the upload.
+    if(upload && !im.uploaded && !im.gpu_written && !(t->mem && t->pool && t->off>=0 && uint64_t(t->off)<=t->pool->size && t->L.size<=t->pool->size-uint64_t(t->off))){
+        static unsigned n=0;if(n++<32)xbg_logf("NVN texture serial=%llu %ux%u fmt=%#x storage outside its pool (off=%lld size=%llu pool=%llu): left empty",(unsigned long long)t->serial,t->d.width,t->d.height,t->d.format,(long long)t->off,(unsigned long long)t->L.size,(unsigned long long)(t->pool?t->pool->size:0));
+        im.uploaded=true;
+    }
+#endif
     if(upload && !im.uploaded && !im.gpu_written){
         const uint64_t up_t0=timing_clock();const bool reupload=im.cpu_hash!=0;
         im.dirty_stamp=0;   // a new upload starts on the hash checks again
@@ -2136,21 +2147,24 @@ Image &get_image_read(const tex_t *t,bool upload){
         [](uint64_t address,uint64_t bytes){cpu_access(address,bytes,9);},
         [upload](const tex_t &stable)->Image &{return get_image_slow(&stable,upload);});
 }
-const RegisteredTexture &null_texture(const xbg_shader_binding &b){
+// storage: [ETERNAL] a zero storage image for a storage binding whose handle (read from a game uniform buffer) names nothing.
+const RegisteredTexture &null_texture(const xbg_shader_binding &b,bool storage=false){
     // Original host evidence: main+0x1746820 explicitly binds descriptor 0xFFFFF
     // for unused slots; descriptor 0 is the game's null handle. Only those
     // defined null cases receive zero resources. Missing in-pool IDs still fail.
-    need(b.type!=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && b.type!=VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,"Null writable image descriptor needs robustness2 nullDescriptor support");
-    uint32_t key=b.flags&0xffffff00u;auto it=null_textures.find(key);if(it!=null_textures.end())return it->second;
+    need(storage || (b.type!=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && b.type!=VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER),"Null writable image descriptor needs robustness2 nullDescriptor support");
+    need(!storage || b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,"Null storage resource must be a storage image");
+    uint32_t key=(b.flags&0xffffff00u)|uint32_t(storage);auto it=null_textures.find(key);if(it!=null_textures.end())return it->second;
     unsigned dim=(b.flags&(1u<<31))?(b.flags>>8)&7:1;bool array=b.flags&(1u<<12);unsigned scalar=(b.flags>>16)&3;
     need(!(b.flags&(1u<<13)),"Null multisample texture descriptor unsupported");
     RegisteredTexture r;tex_t &t=r.texture;t.magic=MAGIC('T','E','X',0);t.serial=nvn_new_serial();t.d.width=t.d.height=t.d.depth=t.d.levels=1;
     t.d.format=b.flags&(1u<<14)?0x34:scalar==1?0x2f:scalar==2?0x30:dim==5?0x2e:0x25;
     t.d.target=dim==0?(array?3:0):dim==1?(array?4:1):dim==2?2:dim==3?(array?9:8):dim==5?10:-1;need(t.d.target>=0,"Unknown null texture dimension");
+    if(storage)t.d.flags|=0x4;   // NVN TEXTURE_FLAGS_IMAGE: storage usage (get_image_slow)
     nvn_tex_layout(&t.d,&t.L);
     if(dim==5){static uint8_t zero[65536]{};t.mem=zero;t.L.size=sizeof(zero);}
     else{Image &im=get_image(&t,false);Commands c;im.transition(c.command,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);VkImageSubresourceRange range{im.aspects,0,1,0,im.layers};if(im.aspects==VK_IMAGE_ASPECT_COLOR_BIT){VkClearColorValue zero{};vkCmdClearColorImage(c.command,im.image,im.layout,&zero,1,&range);}else{VkClearDepthStencilValue zero{};vkCmdClearDepthStencilImage(c.command,im.image,im.layout,&zero,1,&range);}im.transition(c.command,VK_IMAGE_LAYOUT_GENERAL);c.finish();im.gpu_written=true,provenance_write(im,__LINE__);}
-    xbg_logf("NVN defined null sampled resource: dim=%u array=%d scalar=%u",dim,array,scalar);return null_textures.emplace(key,r).first->second;
+    xbg_logf("NVN defined null %s resource: dim=%u array=%d scalar=%u",storage?"storage":"sampled",dim,array,scalar);return null_textures.emplace(key,r).first->second;
 }
 
 /* SHA-256 over the original NVN 0x880-byte control segment. */
@@ -2161,6 +2175,7 @@ struct Shader {std::string key;uint32_t stage;VkShaderModule module{};std::vecto
     XbgRasterFacts raster; // position input (vertex), declared outputs and SampleMask (fragment): first_draw_covers
     Buffer c1_buffer{};bool c1_ready=false;
     int gs_gate_slot=-1;uint32_t gs_gate_offset=0,gs_gate_value=0; // [perf3] pass-through GS: uniform slot / byte / value of its switch (xbg_spirv_gs_passthru_gate)
+    uint32_t pool_mask=0; // [ETERNAL] set-1 bindless pool arrays it reads (bindless::TEX2D/TEX3D/SAMP bits); stripped from bindings
     ~Shader(){if(module)vkDestroyShaderModule(cfg.device,module,nullptr);}};
 // Storage buffers written by a shader. Pointers rooted at a storage-buffer
 // variable that reach OpStore/OpCopyMemory/atomics, function calls, phis or
@@ -2454,6 +2469,65 @@ bool spv_override(const std::string &key,std::vector<uint32_t> &words){
     std::vector<uint32_t> w(size_t(n)/4);bool ok=fread(w.data(),1,size_t(n),f)==size_t(n);fclose(f);if(!ok || w[0]!=0x07230203u)return false;
     words.swap(w);xbg_logf("NVN spv override %s words=%zu",key.c_str(),words.size());return true;
 }
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL] Bindless descriptor arrays (research/shaders_xlate.md, "What the host needs"). id Tech 7 indexes the whole NVN texture
+// and sampler pools from its shaders; the translator gives those accesses arrays of POOL elements (sources 12 / 13, element i =
+// pool entry i, the length baked into the SPIR-V clamp). They are not per-draw descriptors here: load time moves them to set 1 at
+// fixed bindings (TEX2D 0, TEX3D 1, SAMP 2 below) and strips them from the shader's binding list, and every frame slot keeps
+// one update-after-bind set that mirrors the registered textures and samplers (bindless::sync, before descriptors()). Needs
+// VK_EXT_descriptor_indexing (partially bound + sampled-image update-after-bind, enabled by vulkan_present.cpp) and the
+// update-after-bind limits checked in init(); without them a shader that reads a pool array counts as a missing bundle.
+// Live set (3758 stages): 1211 read the 2D pool and the sampler pool, 9 also a 3D pool; no other pool shapes occur.
+namespace bindless {
+constexpr uint32_t POOL=65536;   // POOL_TEX / POOL_SAMP of dmsh_vk_eternal.py (Eternal sets a 65536-entry texture pool)
+enum {TEX2D=0,TEX3D=1,SAMP=2,BINDINGS=3};
+bool available=false;std::string why_unavailable="not initialized";
+VkDescriptorSetLayout layout_handle=VK_NULL_HANDLE;std::mutex layout_mu;
+// Global set-1 binding of a pool array, or -1 when its shape is not mirrored.
+int classify(const xbg_shader_binding &b){
+    if(!b.count || b.count>POOL)return -1;
+    if(b.source==XBG_SOURCE_TEXTURE_POOL && b.type==VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE){
+        if(!(b.flags&(1u<<31)))return -1;unsigned dim=(b.flags>>8)&7,scalar=(b.flags>>16)&3;
+        if((b.flags&(1u<<12)) || (b.flags&(1u<<13)) || scalar)return -1;   // arrayed / multisampled / integer: none in the live set
+        return dim==1?TEX2D:dim==2?TEX3D:-1;}
+    if(b.source==XBG_SOURCE_SAMPLER_POOL && b.type==VK_DESCRIPTOR_TYPE_SAMPLER)return SAMP;
+    return -1;   // image pool (14): not used by the current set
+}
+// Moves the pool arrays of a module to set 1 in place (OpDecorate DescriptorSet 34 / Binding 33); mask gets one bit per global
+// binding. False: an array that cannot be mirrored, or decorations not found. Deterministic, so the warm-up loader matches.
+bool rewrite(const xbg_shader_binding *bs,uint32_t n,std::vector<uint32_t> &w,uint32_t &mask,const char *key){
+    mask=0;std::map<uint32_t,int> want;
+    for(uint32_t i=0;i<n;i++){const xbg_shader_binding &b=bs[i];if(b.source<XBG_SOURCE_TEXTURE_POOL || b.source>XBG_SOURCE_IMAGE_POOL)continue;
+        int g=classify(b);
+        if(g<0){static unsigned told=0;if(told++<16)xbg_logf("NVN bindless: shader %s pool array binding=%u source=%u type=%u count=%u flags=%#x has no mirror: shader skipped",key,b.binding,b.source,b.type,b.count,b.flags);return false;}
+        want[b.binding]=g;mask|=1u<<g;}
+    if(want.empty())return true;
+    if(!available){static unsigned told=0;if(told++<8)xbg_logf("NVN bindless: shader %s reads the texture/sampler pools but bindless arrays are unavailable (%s): shader skipped",key,why_unavailable.c_str());return false;}
+    if(w.size()<5)return false;
+    std::map<uint32_t,int> target;   // variable id -> global binding
+    for(size_t i=5;i<w.size();){uint32_t c=w[i]>>16,op=w[i]&0xffffu;if(!c || i+c>w.size())return false;if(op==54)break;   // OpFunction: annotations are over
+        if(op==71 && c>=4 && w[i+2]==33){auto f=want.find(w[i+3]);if(f!=want.end())target[w[i+1]]=f->second;}i+=c;}
+    size_t sets=0,binds=0;
+    for(size_t i=5;i<w.size();){uint32_t c=w[i]>>16,op=w[i]&0xffffu;if(op==54)break;
+        if(op==71 && c>=4){auto f=target.find(w[i+1]);if(f!=target.end()){if(w[i+2]==34){w[i+3]=1;++sets;}else if(w[i+2]==33){w[i+3]=uint32_t(f->second);++binds;}}}i+=c;}
+    if(target.size()!=want.size() || sets!=target.size() || binds!=target.size()){xbg_logf("NVN bindless: shader %s pool decorations not found (arrays=%zu variables=%zu sets=%zu bindings=%zu): shader skipped",key,want.size(),target.size(),sets,binds);return false;}
+    return true;
+}
+// The set-1 layout: one per device (warm-up threads build pipeline layouts with it too); destroyed at shutdown.
+VkDescriptorSetLayout layout(){
+    std::lock_guard<std::mutex> g(layout_mu);
+    if(!layout_handle && available){
+        const VkShaderStageFlags all=VK_SHADER_STAGE_ALL_GRAPHICS|VK_SHADER_STAGE_COMPUTE_BIT;
+        VkDescriptorSetLayoutBinding b[BINDINGS]={{TEX2D,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,POOL,all,nullptr},{TEX3D,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,POOL,all,nullptr},{SAMP,VK_DESCRIPTOR_TYPE_SAMPLER,POOL,all,nullptr}};
+        VkDescriptorBindingFlagsEXT f[BINDINGS];for(auto &x:f)x=VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT_EXT|VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT_EXT;
+        VkDescriptorSetLayoutBindingFlagsCreateInfoEXT fi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO_EXT};fi.bindingCount=BINDINGS;fi.pBindingFlags=f;
+        VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};li.pNext=&fi;li.flags=VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT_EXT;li.bindingCount=BINDINGS;li.pBindings=b;
+        VkResult r=vkCreateDescriptorSetLayout(cfg.device,&li,nullptr,&layout_handle);
+        if(r!=VK_SUCCESS){layout_handle=VK_NULL_HANDLE;available=false;why_unavailable="set-1 layout creation failed";xbg_logf("NVN bindless: set-1 layout creation failed (%d)",int(r));}}
+    return layout_handle;
+}
+} // namespace bindless
+#endif
 Shader *load_shader(const void *control){
     std::string key=control_key(control);auto found=shaders.find(key);if(found!=shaders.end())return found->second.get();
     const uint64_t load_t0=timing_clock();
@@ -2471,7 +2545,14 @@ Shader *load_shader(const void *control){
     // Time of each part of the load (file read, SPIR-V rewrites, analysis, module creation), for the loaded line below.
     const uint64_t load_t1=timing_clock();uint64_t load_t2=0,load_t3=0;
     auto p=std::make_unique<Shader>();p->key=key;p->stage=h.stage;p->bindings.resize(h.binding_count);memcpy(p->bindings.data(),bytes.data()+offset,h.binding_count*sizeof(xbg_shader_binding));offset+=h.binding_count*sizeof(xbg_shader_binding);p->inputs.resize(h.input_count);memcpy(p->inputs.data(),bytes.data()+offset,h.input_count*4);offset+=h.input_count*4;p->c1.assign(bytes.begin()+offset,bytes.begin()+offset+h.c1_bytes);offset+=h.c1_bytes;
-    std::vector<uint32_t> words(h.spirv_bytes/4);memcpy(words.data(),bytes.data()+offset,h.spirv_bytes);spv_override(key,words);gscull_rewrite(words,h.stage,key.c_str(),"runtime");lone_rewrite(words,h.stage,key.c_str(),"runtime");early_tests_rewrite(words,h.stage,key.c_str());invariant_rewrite(words,h.stage,key.c_str());validate_capabilities(words,h.stage);
+    std::vector<uint32_t> words(h.spirv_bytes/4);memcpy(words.data(),bytes.data()+offset,h.spirv_bytes);spv_override(key,words);
+#ifdef DM_GAME_ETERNAL
+    // [ETERNAL] pool arrays -> set 1 (bindless::rewrite); they are bound from the slot's mirror, not built per draw.
+    if(!bindless::rewrite(p->bindings.data(),uint32_t(p->bindings.size()),words,p->pool_mask,key.c_str()))return nullptr;
+    p->bindings.erase(std::remove_if(p->bindings.begin(),p->bindings.end(),[](const xbg_shader_binding &b){return b.source>=XBG_SOURCE_TEXTURE_POOL && b.source<=XBG_SOURCE_IMAGE_POOL;}),p->bindings.end());
+    if(p->pool_mask){static unsigned told=0;if(told++<4)xbg_logf("NVN bindless: shader %s stage=%u reads pool arrays mask=%#x (set 1)",key.c_str(),h.stage,p->pool_mask);}
+#endif
+    gscull_rewrite(words,h.stage,key.c_str(),"runtime");lone_rewrite(words,h.stage,key.c_str(),"runtime");early_tests_rewrite(words,h.stage,key.c_str());invariant_rewrite(words,h.stage,key.c_str());validate_capabilities(words,h.stage);
     // [perf3] DOOM's culling GS is a pure position pass-through while its switch word is off: remember where the switch lives
     // (on the bundle's own SPIR-V, before any rewrite) so draw() can drop the stage (DM_GFX_GS_PASSTHRU, perf_round3.md).
     if(h.stage==3){std::vector<uint32_t> orig(h.spirv_bytes/4);memcpy(orig.data(),bytes.data()+offset,h.spirv_bytes);XbgGsPassGate g;
@@ -2603,7 +2684,11 @@ VkShaderModule load_module(const std::string &key){
     fseek(f,0,SEEK_END);long n=ftell(f);rewind(f);if(n<32 || n>16*1024*1024){fclose(f);return VK_NULL_HANDLE;}std::vector<uint8_t> b(static_cast<size_t>(n));bool ok=fread(b.data(),1,b.size(),f)==b.size();fclose(f);if(!ok)return VK_NULL_HANDLE;
     xbg_shader_header h;memcpy(&h,b.data(),sizeof(h));if(h.magic!=0x31534758 || h.version!=1 || h.spirv_bytes%4)return VK_NULL_HANDLE;
     size_t off=sizeof(h)+size_t(h.binding_count)*sizeof(xbg_shader_binding)+size_t(h.input_count)*4+h.c1_bytes;if(off+h.spirv_bytes!=b.size())return VK_NULL_HANDLE;
-    std::vector<uint32_t> w(h.spirv_bytes/4);memcpy(w.data(),b.data()+off,h.spirv_bytes);spv_override(key,w);gscull_rewrite(w,h.stage,key.c_str(),"warm");lone_rewrite(w,h.stage,key.c_str(),"warm");early_tests_rewrite(w,h.stage,key.c_str());invariant_rewrite(w,h.stage,key.c_str());quad_rewrite(w,h.stage,key.c_str(),"warm");warp_rewrite(w,h.stage,key.c_str(),"warm");tidy_rewrite(w);
+    std::vector<uint32_t> w(h.spirv_bytes/4);memcpy(w.data(),b.data()+off,h.spirv_bytes);spv_override(key,w);
+#ifdef DM_GAME_ETERNAL
+    {std::vector<xbg_shader_binding> bs(h.binding_count);if(h.binding_count)memcpy(bs.data(),b.data()+sizeof(h),bs.size()*sizeof(xbg_shader_binding));uint32_t mask=0;if(!bindless::rewrite(bs.data(),uint32_t(bs.size()),w,mask,key.c_str()))return VK_NULL_HANDLE;}
+#endif
+    gscull_rewrite(w,h.stage,key.c_str(),"warm");lone_rewrite(w,h.stage,key.c_str(),"warm");early_tests_rewrite(w,h.stage,key.c_str());invariant_rewrite(w,h.stage,key.c_str());quad_rewrite(w,h.stage,key.c_str(),"warm");warp_rewrite(w,h.stage,key.c_str(),"warm");tidy_rewrite(w);
     if(keep_rewritten){std::lock_guard<std::mutex> l(mu);rewritten.emplace(key,w);}
     VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};ci.codeSize=w.size()*4;ci.pCode=w.data();VkShaderModule m;if(vkCreateShaderModule(cfg.device,&ci,nullptr,&m)!=VK_SUCCESS)return VK_NULL_HANDLE;
     std::lock_guard<std::mutex> l(mu);auto ins=modules.emplace(key,m);if(!ins.second){vkDestroyShaderModule(cfg.device,m,nullptr);return ins.first->second;}return m;
@@ -2613,9 +2698,21 @@ VkPipelineLayout make_layout(const uint32_t *w,uint32_t n){
     std::string k(reinterpret_cast<const char*>(w),size_t(n)*4);{std::lock_guard<std::mutex> l(mu);auto it=layouts.find(k);if(it!=layouts.end())return it->second;}
     Reader r{w,n};VkDescriptorSetLayoutCreateInfo s{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};s.flags=r.u();uint32_t nb=r.u();if(nb>4096)return VK_NULL_HANDLE;std::vector<VkDescriptorSetLayoutBinding> bs(nb);
     for(auto &b:bs){b.binding=r.u();b.descriptorType=VkDescriptorType(r.u());b.descriptorCount=r.u();b.stageFlags=r.u();}s.bindingCount=nb;s.pBindings=bs.data();
-    VkPipelineLayoutCreateInfo p{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};p.flags=r.u();uint32_t sets=r.u(),np=r.u();if(sets!=1 || np>16 || r.bad)return VK_NULL_HANDLE;std::vector<VkPushConstantRange> pr(np);for(auto &x:pr){x.stageFlags=r.u();x.offset=r.u();x.size=r.u();}
+    VkPipelineLayoutCreateInfo p{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};p.flags=r.u();uint32_t sets=r.u(),np=r.u();
+#ifdef DM_GAME_ETERNAL
+    // [ETERNAL] 2 sets: set 1 is the bindless pool mirror (descriptors_build patches the count into the definition)
+    VkDescriptorSetLayout pool_layout=sets==2?bindless::layout():VK_NULL_HANDLE;if(sets==2 && !pool_layout)return VK_NULL_HANDLE;
+    if((sets!=1 && sets!=2) || np>16 || r.bad)return VK_NULL_HANDLE;
+#else
+    if(sets!=1 || np>16 || r.bad)return VK_NULL_HANDLE;
+#endif
+    std::vector<VkPushConstantRange> pr(np);for(auto &x:pr){x.stageFlags=r.u();x.offset=r.u();x.size=r.u();}
     if(r.bad || r.i!=n)return VK_NULL_HANDLE;VkDescriptorSetLayout sl;if(vkCreateDescriptorSetLayout(cfg.device,&s,nullptr,&sl)!=VK_SUCCESS)return VK_NULL_HANDLE;
-    p.setLayoutCount=1;p.pSetLayouts=&sl;p.pushConstantRangeCount=np;p.pPushConstantRanges=pr.data();VkPipelineLayout pl;if(vkCreatePipelineLayout(cfg.device,&p,nullptr,&pl)!=VK_SUCCESS){vkDestroyDescriptorSetLayout(cfg.device,sl,nullptr);return VK_NULL_HANDLE;}
+    p.setLayoutCount=1;p.pSetLayouts=&sl;
+#ifdef DM_GAME_ETERNAL
+    VkDescriptorSetLayout two[2]={sl,pool_layout};if(sets==2){p.setLayoutCount=2;p.pSetLayouts=two;}
+#endif
+    p.pushConstantRangeCount=np;p.pPushConstantRanges=pr.data();VkPipelineLayout pl;if(vkCreatePipelineLayout(cfg.device,&p,nullptr,&pl)!=VK_SUCCESS){vkDestroyDescriptorSetLayout(cfg.device,sl,nullptr);return VK_NULL_HANDLE;}
     std::lock_guard<std::mutex> l(mu);set_layouts.push_back(sl);layouts.emplace(k,pl);return pl;
 }
 VkRenderPass make_pass(const uint32_t *w,uint32_t n){
@@ -2821,7 +2918,7 @@ struct PipelineDefinition {
 // Descriptor set layouts, pipeline layouts and samplers are immutable for a
 // given binding list / sampler state, so they are created once and cached.
 // Descriptor sets come from per-slot pools that are reset after the slot fence.
-struct LayoutEntry {VkDescriptorSetLayout layout{};VkPipelineLayout pipeline_layout{};PipelineDefinition definition;VkDescriptorUpdateTemplate tmpl{};std::vector<uint64_t> tmpl_sig;};
+struct LayoutEntry {VkDescriptorSetLayout layout{};VkPipelineLayout pipeline_layout{};PipelineDefinition definition;VkDescriptorUpdateTemplate tmpl{};std::vector<uint64_t> tmpl_sig;bool pool=false;};   // pool: [ETERNAL] set 1 = the slot's bindless pool mirror
 // One descriptor payload slot for update templates (image/buffer info or texel view).
 union DescEntry{VkDescriptorImageInfo image;VkDescriptorBufferInfo buffer;VkBufferView view;};
 
@@ -2833,7 +2930,14 @@ std::map<std::pair<float,float>,Buffer> support_static; // support block per vie
 struct SamplerFastKey{std::array<uint32_t,11> w;bool operator==(const SamplerFastKey &o)const{return w==o.w;}};
 struct SamplerFastHash{size_t operator()(const SamplerFastKey &k)const{uint64_t h=1469598103934665603ull;for(uint32_t v:k.w){h^=v;h*=1099511628211ull;}return size_t(h);}};
 std::unordered_map<SamplerFastKey,VkSampler,SamplerFastHash> sampler_fast;
-void clear_descriptor_caches(){sampler_fast.clear();pipeline_fast.clear();pipe_memo_valid=false;
+#ifdef DM_GAME_ETERNAL
+namespace bindless{void invalidate();}
+#endif
+void clear_descriptor_caches(){
+#ifdef DM_GAME_ETERNAL
+    bindless::invalidate();   // its samplers die with sampler_cache below
+#endif
+    sampler_fast.clear();pipeline_fast.clear();pipe_memo_valid=false;
     for(auto &l:layout_cache){if(l.second.tmpl)vkDestroyDescriptorUpdateTemplate(cfg.device,l.second.tmpl,nullptr);vkDestroyPipelineLayout(cfg.device,l.second.pipeline_layout,nullptr);vkDestroyDescriptorSetLayout(cfg.device,l.second.layout,nullptr);}layout_cache.clear();shader_layouts.clear();
     for(auto &x:sampler_cache)vkDestroySampler(cfg.device,x.second,nullptr);sampler_cache.clear();
     static_arena.release();support_static.clear();
@@ -3155,7 +3259,156 @@ bool storage_gpu_merge(uint64_t base,uint64_t bytes,Descriptors &out,Buffer *&b,
     Buffer dst;if(!gpu_merge_pending(base,bytes,[&]{return readback_buffer(size_t(alloc),reinterpret_cast<void*>(base),bytes);},dst))return false;
     b=out.keep(dst);return true;
 }
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL] Bindless resources at draw time (research/shaders_xlate.md, "What the host needs").
+namespace bindless {
+// One 32-bit word of a game uniform buffer: bank_word = Maxwell bank << 16 | word (NVN uniform slot = bank - 3), as the
+// translator records them for sources 9..11. False when the buffer is unbound or the word lies outside its range.
+bool ubo_word(unsigned ns,uint32_t bank_word,uint32_t &out){
+    unsigned bank=bank_word>>16,word=bank_word&0xffffu;if(bank<3 || bank-3>=16)return false;
+    const NVNbufferRange &r=state.ub[ns][bank-3];if(!r.address || uint64_t(word)*4+4>r.size)return false;
+    memcpy(&out,reinterpret_cast<const void*>(uintptr_t(r.address+uint64_t(word)*4)),4);return true;
+}
+uint64_t handle_reads=0,handle_misses=0,ssbo_reads=0,ssbo_from_ubo=0,ssbo_from_pool=0,ssbo_null=0,unregistered=0;
+// Sources 9 / 10: the NVN handle the game stored in its uniform buffers (Ryujinx TextureHandle.ReadPackedId), decoded like
+// a BindTexture handle afterwards: texture id = h & 0xfffff, sampler id = h >> 20. Type (flags bits 20..22):
+// 0 h = word, 1 h = word | sampler word, 2 h = word | sampler word << 20, 3 h = word | constant << 20 (sampler_slot = constant).
+// 0 (the null handle) when a word cannot be read.
+uint64_t ubo_handle(unsigned ns,const xbg_shader_binding &b,const char *key){
+    ++handle_reads;unsigned type=(b.flags>>20)&7;uint32_t t=0,s=0;bool ok=ubo_word(ns,b.slot,t);
+    switch(type){case 0:break;case 1:ok=ok && ubo_word(ns,b.sampler_slot,s);t|=s;break;case 2:ok=ok && ubo_word(ns,b.sampler_slot,s);t|=s<<20;break;case 3:t|=b.sampler_slot<<20;break;default:ok=false;}
+    if(!ok){++handle_misses;static unsigned told=0;
+        if(told++<16){unsigned bank=b.slot>>16;const bool in=bank>=3 && bank-3<16;
+            xbg_logf("NVN bindless: shader %s binding=%u source=%u handle type=%u slot=%#x sampler=%#x: uniform buffer word unreadable (bank %u address=%#llx size=%llu) -> null handle",
+                key,b.binding,b.source,type,b.slot,b.sampler_slot,bank,in?(unsigned long long)state.ub[ns][bank-3].address:0ull,in?(unsigned long long)state.ub[ns][bank-3].size:0ull);}
+        return 0;}
+    return t;
+}
+// Source 11: SSBO whose u64 GPU address (= host pointer here) is at words word / word+1. Size: the u32 at word+2 when it is a
+// plausible size inside the address's memory pool (Ryujinx's multi-target code assumes that layout), else the rest of the pool
+// capped at DM_GFX_UBO_SSBO_CAP bytes (default 256 KiB; robust access reads 0 past it). {0,0}: no address, or one in no NVN
+// memory pool (the caller binds a zero buffer).
+NVNbufferRange ubo_storage(unsigned ns,const xbg_shader_binding &b,const char *key){
+    ++ssbo_reads;uint32_t lo=0,hi=0,sz=0;
+    if(!ubo_word(ns,b.slot,lo) || !ubo_word(ns,b.slot+1,hi)){++ssbo_null;return {};}
+    const uint64_t a=lo|uint64_t(hi)<<32;if(!a){++ssbo_null;return {};}
+    const bool has_size=ubo_word(ns,b.slot+2,sz);
+    uint64_t pool_base=0,pool_end=0;{auto it=pools.upper_bound(uintptr_t(a));if(it!=pools.begin()){--it;if(a>=it->first && a<it->first+it->second){pool_base=it->first;pool_end=it->first+it->second;}}}
+    static uint64_t cap=0;if(!cap){const char *e=getenv("DM_GFX_UBO_SSBO_CAP");cap=e?strtoull(e,nullptr,0):0;if(!cap)cap=256*1024;}
+    const uint64_t limit=properties.limits.maxStorageBufferRange;NVNbufferRange r{};const char *how;
+    if(!pool_end){how="no-pool";++ssbo_null;}
+    else if(has_size && sz && sz<=limit && a+sz<=pool_end){r.address=a;r.size=sz;how="ubo-size";++ssbo_from_ubo;}
+    else{r.address=a;r.size=std::min<uint64_t>(std::min<uint64_t>(pool_end-a,limit),cap);how="pool-rest";++ssbo_from_pool;}
+    static std::set<std::pair<std::string,uint32_t>> seen;
+    if(seen.size()<64 && seen.insert({key,b.binding}).second){uint32_t w3=0;ubo_word(ns,b.slot+3,w3);
+        xbg_logf("NVN bindless ssbo shader=%s binding=%u bank=%u word=%#x addr=%#llx w2=%#x w3=%#x pool=%#llx+%llu -> %s size=%llu",key,b.binding,b.slot>>16,b.slot&0xffffu,(unsigned long long)a,has_size?sz:0u,w3,
+            (unsigned long long)pool_base,(unsigned long long)(pool_end-pool_base),how,(unsigned long long)r.size);}
+    return r;
+}
+// Per frame slot: one update-after-bind set mirroring the registered textures (as 2D and 3D views) and samplers, ids 0..POOL-1.
+// The slot's previous submission has retired whenever it records (recording_slot), so updates never race the GPU; updates after
+// the set was bound in the same recording are what UPDATE_AFTER_BIND allows (the mirror holds one state per submission: draws
+// earlier in a submission see a re-registered id's new texture). Unregistered ids hold zero textures / a default sampler.
+struct TexEntry{const RegisteredTexture *record=nullptr;uint64_t revision=0,serial=0;Image *im=nullptr;VkImageView view=VK_NULL_HANDLE;};
+struct Mirror{VkDescriptorPool pool{};VkDescriptorSet set{};std::vector<TexEntry> tex[2];std::vector<samp_par> par;std::vector<VkSampler> samp;
+    const void *ttable=nullptr,*stable=nullptr;uint64_t submission=0,check_gen=0,images_epoch=0,samp_epoch=UINT64_MAX,tex_epoch=UINT64_MAX,cache_gen=0;int32_t tex_n=-1;};   // tex_epoch: memo_epoch of the last texture walk (a mutable upgrade replaces views)
+Mirror mirror[2];uint64_t cache_gen=1;   // cache_gen: bumped when the sampler cache is destroyed (clear_descriptor_caches)
+uint64_t syncs=0,walks=0,tex_writes=0,samp_writes=0,shape_null=0,dead=0,walk_ns=0;
+// Registrations outlive their textures (nvnTextureFinalize does not unregister): a released serial, or storage outside every live
+// memory pool, is not touched (its image would be rebuilt from freed memory); its id reads a zero texture.
+std::unordered_set<uint64_t> released;
+bool live(const tex_t &t){
+    if(!t.mem || released.count(t.serial))return false;
+    auto it=pools.upper_bound(uintptr_t(t.mem));if(it==pools.begin())return false;--it;
+    const uint64_t a=uint64_t(uintptr_t(t.mem));return a>=it->first && a+t.L.size<=uint64_t(it->first)+it->second;
+}
+void invalidate(){++cache_gen;for(auto &m:mirror){for(auto &t:m.tex)for(auto &e:t)e=TexEntry{};m.ttable=m.stable=nullptr;}}
+void destroy(){released.clear();for(auto &m:mirror){if(m.pool)vkDestroyDescriptorPool(cfg.device,m.pool,nullptr);m=Mirror{};}
+    std::lock_guard<std::mutex> g(layout_mu);if(layout_handle)vkDestroyDescriptorSetLayout(cfg.device,layout_handle,nullptr);layout_handle=VK_NULL_HANDLE;}
+bool uses(bool compute){for(unsigned st=0;st<6;st++)if(state.shader[st] && (st==5)==compute && state.shader[st]->pool_mask)return true;return false;}
+VkDescriptorSet slot_set(){VkDescriptorSet s=mirror[slot_index].set;need(s!=VK_NULL_HANDLE,"Bindless pool set used before its sync");return s;}
+// The shape the mirror offers a texture in: 2D textures and rectangles as they are; 2D arrays and cube (arrays) as a 2D view of
+// their first layer (a 2D sampler on Maxwell reads layer 0 of an arrayed header too); 3D textures in the 3D array.
+// 1D, multisample and buffer textures appear in neither (zero texture there).
+int shape_of(const RegisteredTexture &r,view_t &v,bool &override_view){
+    const int target=r.has_view && r.view.set_target?r.view.target:r.texture.d.target;override_view=false;
+    if(target==1 || target==7)return TEX2D;
+    if(target==2)return TEX3D;
+    if(target==4 || target==8 || target==9){v=r.has_view?r.view:view_t{};const int first=r.has_view && r.view.set_layers?r.view.min_layer:0;
+        v.set_target=1;v.target=1;v.set_layers=1;v.min_layer=first;v.nlayers=1;override_view=true;return TEX2D;}
+    return -1;
+}
+void sync(VkCommandBuffer cmd){
+    need(available,"Bindless pool arrays without descriptor indexing");Mirror &m=mirror[slot_index];
+    if(!m.set){
+        VkDescriptorPoolSize sizes[2]={{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,2*POOL},{VK_DESCRIPTOR_TYPE_SAMPLER,POOL}};
+        VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};pi.flags=VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT_EXT;pi.maxSets=1;pi.poolSizeCount=2;pi.pPoolSizes=sizes;
+        VK(vkCreateDescriptorPool(cfg.device,&pi,nullptr,&m.pool));VkDescriptorSetLayout l=layout();need(l!=VK_NULL_HANDLE,"Bindless set-1 layout unavailable");
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};ai.descriptorPool=m.pool;ai.descriptorSetCount=1;ai.pSetLayouts=&l;VK(vkAllocateDescriptorSets(cfg.device,&ai,&m.set));
+        for(auto &t:m.tex)t.assign(POOL,TexEntry{});m.par.assign(POOL,samp_par{});m.samp.assign(POOL,VK_NULL_HANDLE);
+        xbg_logf("NVN bindless: slot %u pool mirror set created (%u 2D + %u 3D textures, %u samplers, update-after-bind)",slot_index,POOL,POOL,POOL);}
+    const std::map<int,RegisteredTexture> *tt=&legacy_textures;if(state.texture_pool.pool){auto f=textures.find(pool_key(&state.texture_pool));if(f!=textures.end())tt=&f->second;}
+    const std::map<int,samp_par> *stab=&legacy_samplers;if(state.sampler_pool.pool){auto f=samplers.find(pool_key(&state.sampler_pool));if(f!=samplers.end())stab=&f->second;}
+    const bool fresh=m.submission!=slot_serial;
+    const uint64_t epoch=memo_epoch.load();const bool views_moved=m.tex_epoch!=epoch;
+    const bool tex_dirty=fresh || views_moved || m.ttable!=tt || m.check_gen!=memo_check_gen || m.images_epoch!=images_epoch || m.tex_n!=state.texture_pool.n;
+    const bool samp_dirty=m.stable!=stab || m.samp_epoch!=memo_epoch.load() || m.cache_gen!=cache_gen;
+    if(!tex_dirty && !samp_dirty)return;
+    const uint64_t t0=timing_clock();++syncs;
+    static std::vector<VkWriteDescriptorSet> writes;static std::vector<VkDescriptorImageInfo> infos;writes.clear();infos.clear();infos.reserve(3*POOL);   // reserved: writes point into it
+    auto put=[&](uint32_t binding,uint32_t element,VkDescriptorType type,VkImageView view,VkSampler s){
+        infos.push_back({s,view,view?VK_IMAGE_LAYOUT_GENERAL:VK_IMAGE_LAYOUT_UNDEFINED});VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet=m.set;w.dstBinding=binding;w.dstArrayElement=element;w.descriptorCount=1;w.descriptorType=type;w.pImageInfo=&infos.back();writes.push_back(w);};
+    if(tex_dirty){++walks;
+        // Zero textures for ids without a (fitting) registration.
+        VkImageView null_view[2];
+        for(int k=0;k<2;k++){xbg_shader_binding nb{};nb.type=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;nb.flags=(1u<<31)|(unsigned(k==TEX2D?1:2)<<8);
+            const RegisteredTexture &nr=null_texture(nb);Image &ni=get_image(&nr.texture,true);if(ni.layout!=VK_IMAGE_LAYOUT_GENERAL)prepare_read(ni,cmd,0);null_view[k]=ni.view(nullptr);}
+        if(state.texture_pool.n>int32_t(POOL) && m.tex_n!=state.texture_pool.n)xbg_logf("NVN bindless: texture pool holds %d entries, the mirror (and the shaders' clamp) %u: ids >= %u read the last element",state.texture_pool.n,POOL,POOL);
+        auto it=tt->begin();
+        for(uint32_t id=0;id<POOL;id++){
+            while(it!=tt->end() && it->first<int(id))++it;
+            const RegisteredTexture *rec=it!=tt->end() && it->first==int(id) && id!=0 && (state.texture_pool.n<=0 || int(id)<state.texture_pool.n)?&it->second:nullptr;
+            if(rec && !live(rec->texture)){rec=nullptr;if(fresh)++dead;}
+            view_t v{};bool over=false;const int shape=rec?shape_of(*rec,v,over):-1;if(rec && shape<0 && fresh)++shape_null;
+            for(int k=0;k<2;k++){TexEntry &e=m.tex[k][id];
+                if(shape!=k){if(e.view!=null_view[k] || e.record){e=TexEntry{};e.view=null_view[k];put(uint32_t(k),id,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,null_view[k],VK_NULL_HANDLE);++tex_writes;}continue;}
+                // A changed registration, a recreated image, or a new submission (get_image's per-submission content check).
+                const bool same=e.record==rec && e.revision==rec->revision && e.serial==rec->texture.serial && e.im && find_image(e.serial)==e.im;
+                if(same && !fresh && !views_moved)continue;
+                Image &im=get_image(&rec->texture,true);if(im.layout!=VK_IMAGE_LAYOUT_GENERAL)prepare_read(im,cmd,0);
+                const VkImageView view=im.view(over?&v:(rec->has_view?&rec->view:nullptr));
+                e.record=rec;e.revision=rec->revision;e.serial=rec->texture.serial;e.im=&im;
+                if(view!=e.view){e.view=view;put(uint32_t(k),id,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,view,VK_NULL_HANDLE);++tex_writes;}}
+        }
+        m.ttable=tt;m.tex_n=state.texture_pool.n;m.submission=slot_serial;m.tex_epoch=epoch;}
+    if(samp_dirty){
+        static Image *dummy=new Image();   // sampler(): the image only feeds its error messages
+        samp_par def{};def.ws=def.wt=def.wr=7;def.aniso=1;def.cmp_func=1;   // as an unregistered sampler id 0 in descriptors_build
+        auto it=stab->begin();const bool rebuild=m.cache_gen!=cache_gen;
+        for(uint32_t id=0;id<POOL;id++){
+            while(it!=stab->end() && it->first<int(id))++it;
+            const samp_par &p=it!=stab->end() && it->first==int(id) && id!=0?it->second:def;
+            if(!rebuild && m.samp[id] && !memcmp(&m.par[id],&p,sizeof p))continue;
+            VkSampler s=sampler(p,*dummy,VK_FORMAT_R8G8B8A8_UNORM,false);m.par[id]=p;
+            if(s!=m.samp[id] || rebuild){m.samp[id]=s;put(SAMP,id,VK_DESCRIPTOR_TYPE_SAMPLER,VK_NULL_HANDLE,s);++samp_writes;}}
+        m.stable=stab;m.samp_epoch=memo_epoch.load();m.cache_gen=cache_gen;}
+    if(!writes.empty())vkUpdateDescriptorSets(cfg.device,uint32_t(writes.size()),writes.data(),0,nullptr);
+    m.check_gen=memo_check_gen;m.images_epoch=images_epoch;   // after the walk: its own get_image calls may have moved them
+    const uint64_t dt=timing_clock()-t0;walk_ns+=dt;
+    if(syncs<=4 || (syncs&1023)==0)xbg_logf("NVN bindless sync #%llu slot=%u writes=%zu (tex total %llu, samplers total %llu, shape-less %llu, dead %llu) tex_pool=%d samp_pool=%d registered=%zu/%zu %.2f ms (all syncs %.1f ms); ubo handles %llu (unreadable %llu, unregistered %llu) ssbo %llu (size from ubo %llu, pool rest %llu, null %llu)",
+        (unsigned long long)syncs,slot_index,writes.size(),(unsigned long long)tex_writes,(unsigned long long)samp_writes,(unsigned long long)shape_null,(unsigned long long)dead,state.texture_pool.n,state.sampler_pool.n,tt->size(),stab->size(),dt/1e6,walk_ns/1e6,
+        (unsigned long long)handle_reads,(unsigned long long)handle_misses,(unsigned long long)unregistered,(unsigned long long)ssbo_reads,(unsigned long long)ssbo_from_ubo,(unsigned long long)ssbo_from_pool,(unsigned long long)ssbo_null);
+}
+// Before a draw that reads the pools begins a new render pass: the shader may sample anything written so far, so order every
+// write since the last full barrier before it (the per-texture read breaks of descriptors_build cannot know which it reads).
+void before_pass(VkCommandBuffer cmd){if(write_seq>barrier_seq)full_barrier(cmd);}
+} // namespace bindless
+#endif
 void descriptors(Descriptors &out,Commands &commands,bool compute){storage_images_bound.clear();
+#ifdef DM_GAME_ETERNAL
+    if(bindless::uses(compute))bindless::sync(commands.command);   // before the memo: a memo hit binds set 1 too
+#endif
     need(!read_preflight || (pending_writebacks.empty() && pending_reports.empty()),"Unresolved CPU reads at descriptor entry");
     uint64_t tm0=perf_clock();struct MemoClock{uint64_t t0;~MemoClock(){}} mc{tm0};
     static std::vector<uint64_t> key;key.clear();static std::vector<uint8_t> ktag;ktag.clear();
@@ -3282,7 +3535,16 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
             need(b.slot+i<16,"Storage descriptor slot out of bounds");auto r=b.source==XBG_SOURCE_STORAGE?state.sb[nvn_stage[st]][b.slot+i]:state.ub[nvn_stage[st]][b.slot+i];
             need(r.address && r.size && r.size<=properties.limits.maxStorageBufferRange && r.address+r.size>=r.address,"Invalid storage descriptor address/range");ranges.push_back({r.address,r.address+r.size,written});
         }}
+#ifdef DM_GAME_ETERNAL
+        // [ETERNAL] SSBO addressed from a game uniform buffer: its range joins the alias merge like a bound one (no address: a zero buffer)
+        if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && b.source==XBG_SOURCE_STORAGE_UBO){need(b.count==1,"UBO-addressed storage buffer array");
+            auto r=bindless::ubo_storage(nvn_stage[st],b,state.shader[st]->key.c_str());
+            if(r.address && r.size)ranges.push_back({r.address,r.address+r.size,state.shader[st]->storage_writes.count(b.binding)!=0});}
+#endif
     }
+#ifdef DM_GAME_ETERNAL
+    const bool pool_set=bindless::uses(compute);if(pool_set)key.push_back(0xB1D1E550u);   // [ETERNAL] layout with set 1 (bindless pools)
+#endif
     std::sort(ranges.begin(),ranges.end(),[](const Range &a,const Range &b){return a.begin<b.begin;});
     for(auto &r:ranges){if(!merged.empty() && r.begin<merged.back().end){merged.back().end=std::max(merged.back().end,r.end);merged.back().written=merged.back().written||r.written;}else merged.push_back(r);}
     // [DOOM] DM_GFX_GSCULL_FIX bit 32 (default on): written ranges get their buffer padded to whole words. DOOM's culling GS
@@ -3330,10 +3592,21 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
     if(!entry){auto found=layout_cache.find(key);
     if(found==layout_cache.end()){
         std::vector<VkDescriptorSetLayoutBinding> bindings;
-        for(size_t i=0;i<key.size();i+=4){VkDescriptorSetLayoutBinding l{};l.binding=key[i];l.descriptorType=VkDescriptorType(key[i+1]);l.descriptorCount=key[i+2];l.stageFlags=key[i+3];bindings.push_back(l);}
+        for(size_t i=0;i+4<=key.size();i+=4){VkDescriptorSetLayoutBinding l{};l.binding=key[i];l.descriptorType=VkDescriptorType(key[i+1]);l.descriptorCount=key[i+2];l.stageFlags=key[i+3];bindings.push_back(l);}
         LayoutEntry e;VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};li.bindingCount=bindings.size();li.pBindings=bindings.data();VK(vkCreateDescriptorSetLayout(cfg.device,&li,nullptr,&e.layout));
-        VkPipelineLayoutCreateInfo pi{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};pi.setLayoutCount=1;pi.pSetLayouts=&e.layout;VK(vkCreatePipelineLayout(cfg.device,&pi,nullptr,&e.pipeline_layout));
+        VkPipelineLayoutCreateInfo pi{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};pi.setLayoutCount=1;pi.pSetLayouts=&e.layout;
+#ifdef DM_GAME_ETERNAL
+        // [ETERNAL] set 1 = bindless pool mirror. The definition (pipeline keys, warm-up list) is the one-set key with its set count
+        // patched to 2; make_layout reads that back with bindless::layout() as set 1.
+        VkDescriptorSetLayout two[2]={e.layout,pool_set?bindless::layout():VK_NULL_HANDLE};if(pool_set){need(two[1]!=VK_NULL_HANDLE,"Bindless set-1 layout unavailable");pi.setLayoutCount=2;pi.pSetLayouts=two;e.pool=true;}
+#endif
+        VK(vkCreatePipelineLayout(cfg.device,&pi,nullptr,&e.pipeline_layout));
+#ifdef DM_GAME_ETERNAL
+        {XbgPipelineKey k;VkPipelineLayoutCreateInfo one=pi;one.setLayoutCount=1;one.pSetLayouts=&e.layout;bool ok=xbg_pipeline_layout_key(k,li,one);
+         if(ok && e.pool){const uint32_t at=3+4*li.bindingCount;ok=at<k.count && k.words[at]==1;if(ok)k.words[at]=2;}e.definition.assign(k,ok);}
+#else
         {XbgPipelineKey k;e.definition.assign(k,xbg_pipeline_layout_key(k,li,pi));}
+#endif
         found=layout_cache.emplace(key,e).first;
     }
     entry=&found->second;shader_layouts.emplace(shader_key,entry);}
@@ -3347,8 +3620,33 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
             VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};write.dstSet=VK_NULL_HANDLE;write.dstBinding=b.binding;write.dstArrayElement=element;write.descriptorCount=1;write.descriptorType=UBO_DYN(dmode,b)?VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:VkDescriptorType(b.type);
             if(b.type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || b.type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER){DESC_SCOPE(BufferBind);
                 Buffer *buffer=nullptr;bool is_storage=b.type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;uint32_t slot=b.slot+element;size_t n=0,buffer_offset=0;const void *data=nullptr;size_t copy=0;
-                if(b.source==XBG_SOURCE_UNIFORM || b.source==XBG_SOURCE_STORAGE){need(slot<16,"Buffer slot out of bounds");auto r=b.source==XBG_SOURCE_UNIFORM?state.ub[ns][slot]:state.sb[ns][slot];need(r.address && r.size,"Required NVN buffer slot is unbound");data=reinterpret_cast<void*>(r.address);copy=r.size;
-                    if(is_storage){n=copy;for(auto &v:out.storage)if(r.address>=v.first.first && r.address+r.size<=v.first.first+v.first.second){buffer=v.second;buffer_offset=r.address-v.first.first;if((gscull_mask()&32) && shader.storage_writes.count(b.binding))n=(n+3)&~size_t(3);break;}if(!buffer){{static unsigned dumped=0;if(dumped++<3){for(auto &v:out.storage)xbg_logf("NVN alias dump: out.storage %#llx+%llu",(unsigned long long)v.first.first,(unsigned long long)v.first.second);for(unsigned q=0;q<6;q++)if(state.shader[q] && (q==5)==compute)for(auto &bb:state.shader[q]->bindings)if(bb.type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)for(unsigned i=0;i<bb.count;i++){auto rr=bb.source==XBG_SOURCE_UNIFORM?state.ub[nvn_stage[q]][bb.slot+i]:state.sb[nvn_stage[q]][bb.slot+i];xbg_logf("NVN alias dump: st=%u key=%s binding=%u slot=%u src=%d written=%d range=%#llx+%llu",q,state.shader[q]->key.c_str(),bb.binding,bb.slot+i,int(bb.source),int(state.shader[q]->storage_writes.count(bb.binding)),(unsigned long long)rr.address,(unsigned long long)rr.size);}xbg_logf("NVN alias dump: now st=%u key=%s binding=%u slot=%u ns=%u",st,shader.key.c_str(),b.binding,slot,ns);}}static unsigned told=0;if(told++<10)xbg_logf("NVN storage alias not found addr=%#llx+%llu storage_ranges=%zu (own buffer, written=%d)",(unsigned long long)r.address,(unsigned long long)r.size,out.storage.size(),int(shader.storage_writes.count(b.binding)));if(shader.storage_writes.count(b.binding)){cpu_access(r.address,r.size,3);buffer=out.keep(readback_buffer(size_t(r.size),reinterpret_cast<void*>(r.address),size_t(r.size)));out.storage.push_back({{r.address,r.size},buffer});out.written.push_back({{r.address,r.size},buffer});}else{snap_no_sync=true;buffer=out.keep(snapshot(r.address,size_t(r.size),properties.limits.minStorageBufferOffsetAlignment));snap_no_sync=false;}buffer_offset=0;}need(buffer_offset%properties.limits.minStorageBufferOffsetAlignment==0,"NVN storage offset violates Vulkan alignment");}
+#ifdef DM_GAME_ETERNAL
+                // [ETERNAL] SSBO addressed from a game uniform buffer (same range as in the alias merge above); none: a zero buffer
+                NVNbufferRange ubo_ssbo{};const bool from_ubo=b.source==XBG_SOURCE_STORAGE_UBO;
+                if(from_ubo){need(is_storage,"UBO-addressed buffer must be a storage buffer");ubo_ssbo=bindless::ubo_storage(ns,b,shader.key.c_str());}
+                if(from_ubo && !(ubo_ssbo.address && ubo_ssbo.size)){static const uint8_t zero[256]{};n=sizeof zero;data=zero;copy=0;buffer=out.keep(readback_buffer(sizeof zero,zero,sizeof zero));}
+                else
+#endif
+                if(b.source==XBG_SOURCE_UNIFORM || b.source==XBG_SOURCE_STORAGE
+#ifdef DM_GAME_ETERNAL
+                   || from_ubo
+#endif
+                   ){NVNbufferRange r{};
+#ifdef DM_GAME_ETERNAL
+                    if(from_ubo)r=ubo_ssbo;else
+#endif
+                    {need(slot<16,"Buffer slot out of bounds");r=b.source==XBG_SOURCE_UNIFORM?state.ub[ns][slot]:state.sb[ns][slot];}
+                    need(r.address && r.size,"Required NVN buffer slot is unbound");data=reinterpret_cast<void*>(r.address);copy=r.size;
+                    if(is_storage){n=copy;for(auto &v:out.storage)if(r.address>=v.first.first && r.address+r.size<=v.first.first+v.first.second){buffer=v.second;buffer_offset=r.address-v.first.first;if((gscull_mask()&32) && shader.storage_writes.count(b.binding))n=(n+3)&~size_t(3);break;}if(!buffer){{static unsigned dumped=0;if(dumped++<3){for(auto &v:out.storage)xbg_logf("NVN alias dump: out.storage %#llx+%llu",(unsigned long long)v.first.first,(unsigned long long)v.first.second);for(unsigned q=0;q<6;q++)if(state.shader[q] && (q==5)==compute)for(auto &bb:state.shader[q]->bindings)if(bb.type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)for(unsigned i=0;i<bb.count;i++){if(bb.source!=XBG_SOURCE_UNIFORM && bb.source!=XBG_SOURCE_STORAGE)continue;auto rr=bb.source==XBG_SOURCE_UNIFORM?state.ub[nvn_stage[q]][bb.slot+i]:state.sb[nvn_stage[q]][bb.slot+i];xbg_logf("NVN alias dump: st=%u key=%s binding=%u slot=%u src=%d written=%d range=%#llx+%llu",q,state.shader[q]->key.c_str(),bb.binding,bb.slot+i,int(bb.source),int(state.shader[q]->storage_writes.count(bb.binding)),(unsigned long long)rr.address,(unsigned long long)rr.size);}xbg_logf("NVN alias dump: now st=%u key=%s binding=%u slot=%u ns=%u",st,shader.key.c_str(),b.binding,slot,ns);}}static unsigned told=0;if(told++<10)xbg_logf("NVN storage alias not found addr=%#llx+%llu storage_ranges=%zu (own buffer, written=%d)",(unsigned long long)r.address,(unsigned long long)r.size,out.storage.size(),int(shader.storage_writes.count(b.binding)));if(shader.storage_writes.count(b.binding)){cpu_access(r.address,r.size,3);buffer=out.keep(readback_buffer(size_t(r.size),reinterpret_cast<void*>(r.address),size_t(r.size)));out.storage.push_back({{r.address,r.size},buffer});out.written.push_back({{r.address,r.size},buffer});}else{snap_no_sync=true;buffer=out.keep(snapshot(r.address,size_t(r.size),properties.limits.minStorageBufferOffsetAlignment));snap_no_sync=false;}buffer_offset=0;}
+#ifdef DM_GAME_ETERNAL
+                        // [ETERNAL] a UBO-addressed range inside a merged one at an offset Vulkan cannot bind: its own copy (writes to it then
+                        // reach the guest without the aliasing ranges seeing them in this draw)
+                        if(from_ubo && buffer_offset%properties.limits.minStorageBufferOffsetAlignment){static unsigned told=0;const bool w=shader.storage_writes.count(b.binding)!=0;
+                            if(told++<16)xbg_logf("NVN bindless ssbo %#llx+%llu at unaligned offset %zu of a merged range: own %s copy (shader %s binding %u)",(unsigned long long)r.address,(unsigned long long)r.size,buffer_offset,w?"written":"read-only",shader.key.c_str(),b.binding);
+                            if(w){cpu_access(r.address,r.size,3);buffer=out.keep(readback_buffer(size_t(r.size),reinterpret_cast<void*>(r.address),size_t(r.size)));out.written.push_back({{r.address,r.size},buffer});}
+                            else{snap_no_sync=true;buffer=out.keep(snapshot(r.address,size_t(r.size),properties.limits.minStorageBufferOffsetAlignment));snap_no_sync=false;}buffer_offset=0;}
+#endif
+                        need(buffer_offset%properties.limits.minStorageBufferOffsetAlignment==0,"NVN storage offset violates Vulkan alignment");}
                     else{copy=std::min<size_t>(copy,b.bytes?b.bytes:65536);n=uniform_range(copy);buffer=out.keep(uniform_snapshot(r.address,copy));}
                 }else if(b.source==XBG_SOURCE_SUPPORT){n=1392;need(state.color.alpha_func==8,"Nontrivial NVN alpha test not translated");
                     Buffer &sb=support_block();data=sb.mapped;copy=n;buffer=out.keep(sb);}
@@ -3383,10 +3681,25 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
                     }
                 }
                 if(!img_fast){
-                need(b.source==XBG_SOURCE_TEXTURE || b.source==XBG_SOURCE_IMAGE,"Unsupported image source");unsigned slot=b.slot+element;need(slot<(b.source==XBG_SOURCE_IMAGE?16u:128u),"Image binding slot out of range");uint64_t handle=b.source==XBG_SOURCE_IMAGE?state.img[ns][slot]:state.tex[ns][slot];int id=int(handle&0xfffff);
+                unsigned slot=b.slot+element;uint64_t handle=0;bool from_ubo=false;
+#ifdef DM_GAME_ETERNAL
+                // [ETERNAL] sources 9 / 10: the handle (texture | sampler << 20) comes from a game uniform buffer at draw time
+                if(b.source==XBG_SOURCE_TEXTURE_UBO || b.source==XBG_SOURCE_IMAGE_UBO){need(b.count==1,"UBO-addressed texture array");from_ubo=true;handle=bindless::ubo_handle(ns,b,shader.key.c_str());}
+                else
+#endif
+                {need(b.source==XBG_SOURCE_TEXTURE || b.source==XBG_SOURCE_IMAGE,"Unsupported image source");need(slot<(b.source==XBG_SOURCE_IMAGE?16u:128u),"Image binding slot out of range");handle=b.source==XBG_SOURCE_IMAGE?state.img[ns][slot]:state.tex[ns][slot];}
+                int id=int(handle&0xfffff);
                 const RegisteredTexture *record=nullptr;
-                if(id==0 || (state.texture_pool.n>0 && id>=state.texture_pool.n))record=&null_texture(b);
-                else{PoolKey pk=pool_key(&state.texture_pool);if(!texture_pool_cache || !(pk==texture_pool_cache_key)){auto pool=textures.find(pk);texture_pool_cache=pool==textures.end()?&legacy_textures:&pool->second;texture_pool_cache_key=pk;}auto tex=texture_pool_cache->find(id);if(tex==texture_pool_cache->end())xbg_fatalf("Unregistered texture descriptor id=%d stage=%u slot=%u",id,ns,slot);record=&tex->second;}
+                const bool null_storage=from_ubo && b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;   // [ETERNAL] a zero storage image instead of the fatal null
+                if(id==0 || (state.texture_pool.n>0 && id>=state.texture_pool.n))record=&null_texture(b,null_storage);
+                else{PoolKey pk=pool_key(&state.texture_pool);if(!texture_pool_cache || !(pk==texture_pool_cache_key)){auto pool=textures.find(pk);texture_pool_cache=pool==textures.end()?&legacy_textures:&pool->second;texture_pool_cache_key=pk;}auto tex=texture_pool_cache->find(id);
+                    if(tex==texture_pool_cache->end()){
+#ifdef DM_GAME_ETERNAL
+                        if(from_ubo){++bindless::unregistered;static unsigned told=0;if(told++<16)xbg_logf("NVN bindless: shader %s binding=%u handle=%#llx (from uniform bank %u word %#x) names unregistered texture id=%d: zero texture",shader.key.c_str(),b.binding,(unsigned long long)handle,b.slot>>16,b.slot&0xffffu,id);record=&null_texture(b,null_storage);}
+                        else
+#endif
+                        xbg_fatalf("Unregistered texture descriptor id=%d stage=%u slot=%u",id,ns,slot);}
+                    else record=&tex->second;}
                 const auto &registered=*record;const tex_t &texture=registered.texture;
                 if(b.type==VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || b.type==VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER){need(texture.d.target==10 && texture.mem && texture.L.size,"Invalid buffer texture");
                     TexelResident *res=nullptr;
@@ -3404,8 +3717,11 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
                     VkDescriptorImageInfo ii{};
                     Image &im=get_image(&texture,true);provenance_log("BIND shader=%s stage=%u slot=%u id=%d handle=%llu descriptorMem=%p descriptorOff=%lld type=%u",shader.key.c_str(),ns,slot,id,(unsigned long long)handle,state.texture_pool.pool?state.texture_pool.pool->mem:nullptr,(long long)state.texture_pool.off,unsigned(b.type));provenance_image("BIND",&texture,im,registered.has_view?&registered.view:nullptr);{Image &sm=im;if(b.type!=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && !sm.sampled_ever){sm.sampled_ever=true;}}DESC_CALL(ImageTransition, prepare_read(im,commands.command,b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE));if(desc_memo_recording)desc_memo_images.push_back({&texture,&im,record,record->revision,uint8_t(b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)});ii.imageView=DESC_CALL(ImageView, im.view(registered.has_view?&registered.view:nullptr,false,b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,storage_int_view(b,im,registered.has_view?&registered.view:nullptr)));ii.imageLayout=VK_IMAGE_LAYOUT_GENERAL;
                     if(capture.active){char label[100];snprintf(label,sizeof(label),"st%u-bind%u-el%u-input",st,b.binding,element);out.capture_inputs.push_back({&im,registered.view,registered.has_view,label});capture_log("TEXTURE label=%s shader=%s nvnStage=%u slot=%u handle=%#llx id=%d serial=%llu cachedSerial=%llu image=%p view=%p viewFormat=%u sourceKind=%u",label,shader.key.c_str(),ns,slot,(unsigned long long)handle,id,(unsigned long long)texture.serial,(unsigned long long)im.source.serial,(void*)im.image,(void*)ii.imageView,unsigned(im.view_format(registered.has_view?&registered.view:nullptr)),b.source);}
-                    if(b.type==VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || b.type==VK_DESCRIPTOR_TYPE_SAMPLER){DESC_SCOPE(SamplerBind);uint64_t sh=handle;if(b.sampler_slot!=UINT32_MAX){need(b.sampler_slot<128,"Sampler slot out of range");sh=state.samp[ns][b.sampler_slot];}int sid=int(sh>>20);samp_par parameters{};if(sid==0){parameters.ws=parameters.wt=parameters.wr=7;parameters.aniso=1;parameters.cmp_func=1;}
-                        else{auto sp=samplers.find(pool_key(&state.sampler_pool));auto &table=sp==samplers.end()?legacy_samplers:sp->second;auto sa=table.find(sid);if(sa==table.end())xbg_fatalf("Unregistered sampler id=%d",sid);parameters=sa->second;}ii.sampler=sampler(parameters,im,im.view_format(registered.has_view?&registered.view:nullptr),((b.flags>>16)&3)!=0);if(capture.active)capture_log("SAMPLER st=%u binding=%u sid=%d samplerSlot=%u min=%u mag=%u wrap=%u/%u/%u lod=%g/%g bias=%g",st,b.binding,sid,b.sampler_slot,parameters.minf,parameters.magf,parameters.ws,parameters.wt,parameters.wr,parameters.lod_min,parameters.lod_max,parameters.lod_bias);}
+                    if(b.type==VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || b.type==VK_DESCRIPTOR_TYPE_SAMPLER){DESC_SCOPE(SamplerBind);uint64_t sh=handle;if(b.sampler_slot!=UINT32_MAX && !from_ubo){need(b.sampler_slot<128,"Sampler slot out of range");sh=state.samp[ns][b.sampler_slot];}int sid=int(sh>>20);samp_par parameters{};if(sid==0){parameters.ws=parameters.wt=parameters.wr=7;parameters.aniso=1;parameters.cmp_func=1;}
+                        else{auto sp=samplers.find(pool_key(&state.sampler_pool));auto &table=sp==samplers.end()?legacy_samplers:sp->second;auto sa=table.find(sid);
+                            if(sa!=table.end())parameters=sa->second;
+                            else if(from_ubo){static unsigned told=0;if(told++<16)xbg_logf("NVN bindless: shader %s binding=%u handle=%#llx names unregistered sampler id=%d: default sampler",shader.key.c_str(),b.binding,(unsigned long long)handle,sid);parameters.ws=parameters.wt=parameters.wr=7;parameters.aniso=1;parameters.cmp_func=1;}
+                            else xbg_fatalf("Unregistered sampler id=%d",sid);}ii.sampler=sampler(parameters,im,im.view_format(registered.has_view?&registered.view:nullptr),((b.flags>>16)&3)!=0);if(capture.active)capture_log("SAMPLER st=%u binding=%u sid=%d samplerSlot=%u min=%u mag=%u wrap=%u/%u/%u lod=%g/%g bias=%g",st,b.binding,sid,b.sampler_slot,parameters.minf,parameters.magf,parameters.ws,parameters.wt,parameters.wr,parameters.lod_min,parameters.lod_max,parameters.lod_bias);}
                     if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && alias_log>0){static std::set<std::pair<uint64_t,std::string>> seen;if(seen.insert({texture.serial,shader.key}).second)xbg_logf("NVN storage-image bind shader=%s serial=%llu fmt=%#x %ux%u flags=%#x",shader.key.c_str(),(unsigned long long)texture.serial,texture.d.format,im.width,im.height,texture.d.flags);}
                     if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)storage_images_bound.push_back(&im);   // marked written after the draw / dispatch
                     if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE){VkFormat viewed=im.view_format(registered.has_view?&registered.view:nullptr);if(!(im.usage&VK_IMAGE_USAGE_STORAGE_BIT))xbg_fatalf("NVN storage image without IMAGE flag serial=%llu format=%#x flags=%#x",(unsigned long long)texture.serial,texture.d.format,texture.d.flags);const VkFormatProperties &fp=format_properties(viewed);need(fp.optimalTilingFeatures&VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT,"Format not usable as storage image");
@@ -3907,6 +4223,9 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
     const bool new_run=counting && (!occlusion_batch_enabled || ab_off("query") || !open_occlusion.cmd || open_pass.cmd!=c.command || open_pass.pass!=p.pass || open_pass.framebuffer!=p.framebuffer);
     if(new_run){need(cfg.enabled_core.occlusionQueryPrecise,"Precise samples-passed query disabled");occlusion_query(occlusion,occlusion_index);}   // a new pool ends the pass first
     if(open_pass.cmd!=c.command || open_pass.pass!=p.pass || open_pass.framebuffer!=p.framebuffer){end_open_pass();
+#ifdef DM_GAME_ETERNAL
+        if(d.entry && d.entry->pool)bindless::before_pass(c.command);   // [ETERNAL] a bindless draw may sample anything written before
+#endif
         // Proven full overwrite: begin with the color-DONT_CARE twin; open_pass keeps p.pass, so later draws continue this pass.
         if(!gi && p.pass_noload && quad_indices.empty() && !ab_off("noload") && ui_uy==0 && ui_vs==1 && first_draw_covers(p,prim,first,count,indexed,vertex_buffers,ib,index_type)){VkRenderPass keep=p.pass;p.pass=p.pass_noload;begin_pass(p,c);p.pass=keep;++noload_passes;}
         else begin_pass(p,c);
@@ -3921,7 +4240,11 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
         ++set_binds;set_bind_offsets+=no;
         if(bc.layout==d.pipeline_layout && bc.set==d.set){++set_binds_offsets_only;
             if(bc.noff==no && no<=32){unsigned changed=0;for(uint32_t k=0;k<no;k++)if(bc.off[k]!=d.dynamic_offsets[k]){++changed;++offset_changed_at[k];}++offset_changes[changed<9?changed:9];}}
-        vkCmdBindDescriptorSets(c.command,VK_PIPELINE_BIND_POINT_GRAPHICS,d.pipeline_layout,0,1,&d.set,no,d.dynamic_offsets.data());
+        {VkDescriptorSet sets[2]={d.set,VK_NULL_HANDLE};uint32_t nsets=1;
+#ifdef DM_GAME_ETERNAL
+         if(d.entry && d.entry->pool){sets[1]=bindless::slot_set();nsets=2;}   // [ETERNAL] set 1: the slot's bindless pool mirror
+#endif
+         vkCmdBindDescriptorSets(c.command,VK_PIPELINE_BIND_POINT_GRAPHICS,d.pipeline_layout,0,nsets,sets,no,d.dynamic_offsets.data());}
         if(no<=32){bc.layout=d.pipeline_layout;bc.set=d.set;bc.noff=no;if(no)memcpy(bc.off,d.dynamic_offsets.data(),no*4);}else bc.noff=UINT32_MAX;}
      else ++binds_skipped;}
     // [DOOM] A viewport Vulkan cannot take (zero / negative size, depth range outside [0,1], non-finite) used to be fatal; DOOM
@@ -4051,7 +4374,12 @@ const Buffer *dispatch_indirect=nullptr;   // [DOOM] DispatchComputeIndirect who
 void dispatch(const p_dispatch &p){
     if(missing_program){if(!(missing_program_skips++&(missing_program_skips-1)))xbg_logf("draws/dispatches skipped for missing shader bundles: %llu",(unsigned long long)missing_program_skips);return;}
     preflight_cpu_reads();
-    if(draw_log_fp)fprintf(draw_log_fp,"DISPATCH %u cs=%s %dx%dx%d\n",draw_log_n++,state.shader[5]?state.shader[5]->key.c_str():"-",p.x,p.y,p.z);CPU_SCOPE(Dispatch);provenance_log("DISPATCH shader=%s",state.shader[5]?state.shader[5]->key.c_str():"null");need(state.shader[5],"Dispatch has no genuine compute shader");need(p.x>=0 && p.y>=0 && p.z>=0,"Negative compute dispatch");if(!p.x||!p.y||!p.z)return;if(pipeguard::skipped(state.shader[5]->key))return;need(uint32_t(p.x)<=properties.limits.maxComputeWorkGroupCount[0] && uint32_t(p.y)<=properties.limits.maxComputeWorkGroupCount[1] && uint32_t(p.z)<=properties.limits.maxComputeWorkGroupCount[2],"Compute dispatch exceeds device limit");Commands c;Descriptors &d=acquire_descriptors();descriptors(d,c,true);VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};ci.stage={VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};ci.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;ci.stage.module=state.shader[5]->module;ci.stage.pName="main";ci.layout=d.pipeline_layout;PipelineLease pipeline;{CPU_SCOPE(Pipeline);XbgPipelineKey key;bool cacheable=xbg_compute_pipeline_key(key,ci,d.entry->definition.view());pipeline_lookup(pipeline,key,cacheable,nullptr,&ci);}if(!pipeline.pipeline){c.finish();return;}vkCmdBindPipeline(c.command,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline.pipeline);vkCmdBindDescriptorSets(c.command,VK_PIPELINE_BIND_POINT_COMPUTE,d.pipeline_layout,0,1,&d.set,uint32_t(d.dynamic_offsets.size()),d.dynamic_offsets.data());int prof_dispatch=pass_prof_compute_begin(c.command,p);if(dispatch_indirect)vkCmdDispatchIndirect(c.command,dispatch_indirect->buffer,dispatch_indirect->offset);else vkCmdDispatch(c.command,p.x,p.y,p.z);mark_storage_images();pass_prof_complete(c.command,prof_dispatch);bright::after_dispatch(c);VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};b.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;b.dstAccessMask=VK_ACCESS_HOST_READ_BIT;vkCmdPipelineBarrier(c.command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&b,0,nullptr,0,nullptr);c.finish();++perf.dispatches;d.defer_writeback();++stats.dispatches;}
+    if(draw_log_fp)fprintf(draw_log_fp,"DISPATCH %u cs=%s %dx%dx%d\n",draw_log_n++,state.shader[5]?state.shader[5]->key.c_str():"-",p.x,p.y,p.z);CPU_SCOPE(Dispatch);provenance_log("DISPATCH shader=%s",state.shader[5]?state.shader[5]->key.c_str():"null");need(state.shader[5],"Dispatch has no genuine compute shader");need(p.x>=0 && p.y>=0 && p.z>=0,"Negative compute dispatch");if(!p.x||!p.y||!p.z)return;if(pipeguard::skipped(state.shader[5]->key))return;need(uint32_t(p.x)<=properties.limits.maxComputeWorkGroupCount[0] && uint32_t(p.y)<=properties.limits.maxComputeWorkGroupCount[1] && uint32_t(p.z)<=properties.limits.maxComputeWorkGroupCount[2],"Compute dispatch exceeds device limit");Commands c;Descriptors &d=acquire_descriptors();descriptors(d,c,true);VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};ci.stage={VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};ci.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;ci.stage.module=state.shader[5]->module;ci.stage.pName="main";ci.layout=d.pipeline_layout;PipelineLease pipeline;{CPU_SCOPE(Pipeline);XbgPipelineKey key;bool cacheable=xbg_compute_pipeline_key(key,ci,d.entry->definition.view());pipeline_lookup(pipeline,key,cacheable,nullptr,&ci);}if(!pipeline.pipeline){c.finish();return;}vkCmdBindPipeline(c.command,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline.pipeline);
+    {VkDescriptorSet sets[2]={d.set,VK_NULL_HANDLE};uint32_t nsets=1;
+#ifdef DM_GAME_ETERNAL
+     if(d.entry && d.entry->pool){sets[1]=bindless::slot_set();nsets=2;}   // [ETERNAL] set 1: bindless pool mirror (Commands already fenced the dispatch)
+#endif
+     vkCmdBindDescriptorSets(c.command,VK_PIPELINE_BIND_POINT_COMPUTE,d.pipeline_layout,0,nsets,sets,uint32_t(d.dynamic_offsets.size()),d.dynamic_offsets.data());}int prof_dispatch=pass_prof_compute_begin(c.command,p);if(dispatch_indirect)vkCmdDispatchIndirect(c.command,dispatch_indirect->buffer,dispatch_indirect->offset);else vkCmdDispatch(c.command,p.x,p.y,p.z);mark_storage_images();pass_prof_complete(c.command,prof_dispatch);bright::after_dispatch(c);VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};b.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;b.dstAccessMask=VK_ACCESS_HOST_READ_BIT;vkCmdPipelineBarrier(c.command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&b,0,nullptr,0,nullptr);c.finish();++perf.dispatches;d.defer_writeback();++stats.dispatches;}
 
 struct MaskedClear {
     VkShaderModule vs{},fs{};VkPipelineLayout layout{};VkPipeline pipeline{};
@@ -4605,8 +4933,18 @@ void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
         // buffers: pending GPU results through pending_view and the lazy storage barrier), so the guest barrier is redundant
         // there. DM_GFX_GUEST_BARRIER=1 honours it again.
         case OP_BARRIER:{if(guest_barrier<0){const char *e=getenv("DM_GFX_GUEST_BARRIER");guest_barrier=e?atoi(e)!=0:0;}if(!guest_barrier && !capture.active && !storage_image_draw){++guest_barriers_skipped;break;}storage_image_draw=false;Commands c;if(ab_off("barrier3")){VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};b.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT;b.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;vkCmdPipelineBarrier(c.command,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,1,&b,0,nullptr,0,nullptr);c.finish();}break;}
-        case OP_SET_TEX_POOL:{auto a=payload<p_set_pool>(p,n);need(a.pool,"Null texture pool");state.texture_pool=*a.pool;break;}
-        case OP_SET_SAMP_POOL:{auto a=payload<p_set_pool>(p,n);need(a.pool,"Null sampler pool");state.sampler_pool=*a.pool;break;}
+        case OP_SET_TEX_POOL:{auto a=payload<p_set_pool>(p,n);need(a.pool,"Null texture pool");state.texture_pool=*a.pool;
+#ifdef DM_GAME_ETERNAL
+            {static std::set<std::pair<uintptr_t,int32_t>> seen;if(seen.size()<16 && seen.insert({uintptr_t(a.pool->pool?a.pool->pool->mem:nullptr)+uintptr_t(a.pool->off),a.pool->n}).second)
+                xbg_logf("NVN bindless: texture pool set mem=%p off=%lld n=%d (mirror %u%s)",a.pool->pool?(void*)a.pool->pool->mem:nullptr,(long long)a.pool->off,a.pool->n,bindless::POOL,a.pool->n>int32_t(bindless::POOL)?": LARGER, rebuild the shaders with POOL_TEX":"");}
+#endif
+            break;}
+        case OP_SET_SAMP_POOL:{auto a=payload<p_set_pool>(p,n);need(a.pool,"Null sampler pool");state.sampler_pool=*a.pool;
+#ifdef DM_GAME_ETERNAL
+            {static std::set<std::pair<uintptr_t,int32_t>> seen;if(seen.size()<16 && seen.insert({uintptr_t(a.pool->pool?a.pool->pool->mem:nullptr)+uintptr_t(a.pool->off),a.pool->n}).second)
+                xbg_logf("NVN bindless: sampler pool set mem=%p off=%lld n=%d (mirror %u%s)",a.pool->pool?(void*)a.pool->pool->mem:nullptr,(long long)a.pool->off,a.pool->n,bindless::POOL,a.pool->n>int32_t(bindless::POOL)?": LARGER, rebuild the shaders with POOL_SAMP":"");}
+#endif
+            break;}
         case OP_COPY_B2T:{auto q=payload<p_copy_b2t>(p,n);alias_check(0,0,"");if(alias_log>0){static std::map<uint64_t,unsigned> seen;unsigned &c=seen[q.tex?q.tex->serial:0];if(c++<3)xbg_logf("NVN copy-b2t src=%#llx -> texture serial=%llu fmt=%#x region=%d,%d %dx%d",(unsigned long long)q.src,(unsigned long long)(q.tex?q.tex->serial:0),q.tex?q.tex->d.format:0,q.r.xoffset,q.r.yoffset,q.r.width,q.r.height);}copy_texture_buffer(q,false);break;}
         case OP_COPY_T2B:{auto q=payload<p_copy_b2t>(p,n);alias_check(0,0,"");if(alias_log>0){static std::map<uint64_t,unsigned> seen;if(seen[q.tex?q.tex->serial:0]++<3)xbg_logf("NVN copy-t2b texture serial=%llu fmt=%#x -> %#llx",(unsigned long long)(q.tex?q.tex->serial:0),q.tex?q.tex->d.format:0,(unsigned long long)q.src);}copy_texture_buffer(q,true);break;}
         case OP_COPY_T2T:copy_texture(payload<p_copy_t2t>(p,n));break;
@@ -4714,6 +5052,25 @@ extern "C" int xbg_game_initialize(const xbg_game_config *c,char *error,size_t b
     {std::string dir=c->shader_directory?c->shader_directory:"";size_t cut=dir.find_last_of('/');FILE *m=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-legacy-waitall").c_str(),"rb");if(m){legacy_waitall=fgetc(m)=='1';fclose(m);}}
     cfg=*c;xbg_logf("NVN completion_wait enabled=%d legacy_waitall=%d",int(completion_wait_enabled),int(legacy_waitall));vkGetPhysicalDeviceProperties(cfg.physical,&properties);vkGetPhysicalDeviceMemoryProperties(cfg.physical,&memories);{char line[512];int at=snprintf(line,sizeof line,"NVN caps memory types");for(uint32_t i=0;i<memories.memoryTypeCount && at<int(sizeof line)-24;i++)at+=snprintf(line+at,sizeof line-at," %u:%#x/h%u",i,unsigned(memories.memoryTypes[i].propertyFlags),memories.memoryTypes[i].heapIndex);xbg_logf("%s",line);}
     VkPhysicalDeviceProperties2 pp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};pp.pNext=&subgroup;vkGetPhysicalDeviceProperties2(cfg.physical,&pp);
+#ifdef DM_GAME_ETERNAL
+    // [ETERNAL] bindless pool arrays (namespace bindless): descriptor indexing must be enabled on the device (vulkan_present.cpp) and
+    // the update-after-bind limits must hold set 1 (2 x POOL sampled images + POOL samplers, every stage) plus set 0.
+    // Marker gfx-bindless-force (or DM_GFX_BINDLESS_FORCE=1) ignores short limits (logged).
+    {bindless::available=false;const uint32_t P=bindless::POOL;
+     VkPhysicalDeviceDescriptorIndexingPropertiesEXT di{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES_EXT};VkPhysicalDeviceProperties2 dp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};dp.pNext=&di;vkGetPhysicalDeviceProperties2(cfg.physical,&dp);
+     const int enabled=&dm_vk_descriptor_indexing?dm_vk_descriptor_indexing:0;bool forced=false;
+     {const char *e=getenv("DM_GFX_BINDLESS_FORCE");if(e)forced=atoi(e)!=0;std::string dir=cfg.shader_directory?cfg.shader_directory:"";size_t cut=dir.find_last_of('/');
+      if(FILE *q=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-bindless-force").c_str(),"rb")){forced=fgetc(q)!='0';fclose(q);}}
+     const bool limits=di.maxPerStageDescriptorUpdateAfterBindSampledImages>=2*P+64 && di.maxPerStageDescriptorUpdateAfterBindSamplers>=P+64 && di.maxDescriptorSetUpdateAfterBindSampledImages>=2*P+256
+        && di.maxDescriptorSetUpdateAfterBindSamplers>=P+256 && di.maxPerStageUpdateAfterBindResources>=3*P+128;
+     if(!enabled)bindless::why_unavailable="VK_EXT_descriptor_indexing (partially bound + sampled-image update-after-bind) not enabled on the device";
+     else if(!cfg.enabled_core.shaderSampledImageArrayDynamicIndexing)bindless::why_unavailable="shaderSampledImageArrayDynamicIndexing disabled";
+     else if(!limits && !forced)bindless::why_unavailable="update-after-bind limits below the pool mirror (marker gfx-bindless-force / DM_GFX_BINDLESS_FORCE=1 to try anyway)";
+     else{bindless::available=true;bindless::why_unavailable.clear();}
+     xbg_logf("NVN bindless pools available=%d%s%s (device flags %#x, dynamicIndexing=%u nonUniform=%u, uab per-stage sampled=%u samplers=%u resources=%u, uab set sampled=%u samplers=%u, pool arrays %u)",
+        int(bindless::available),bindless::available?"":": ",bindless::why_unavailable.c_str(),unsigned(enabled),unsigned(cfg.enabled_core.shaderSampledImageArrayDynamicIndexing),unsigned(di.shaderSampledImageArrayNonUniformIndexingNative),
+        di.maxPerStageDescriptorUpdateAfterBindSampledImages,di.maxPerStageDescriptorUpdateAfterBindSamplers,di.maxPerStageUpdateAfterBindResources,di.maxDescriptorSetUpdateAfterBindSampledImages,di.maxDescriptorSetUpdateAfterBindSamplers,P);}
+#endif
     VkPhysicalDeviceFeatures available;vkGetPhysicalDeviceFeatures(cfg.physical,&available);const VkBool32 *want=reinterpret_cast<const VkBool32*>(&cfg.enabled_core),*have=reinterpret_cast<const VkBool32*>(&available);for(size_t i=0;i<sizeof(available)/sizeof(VkBool32);i++)if(want[i]&&!have[i]){if(error&&bytes)snprintf(error,bytes,"Requested enabled feature %zu is unsupported",i);return -1;}
     uint32_t count;vkGetPhysicalDeviceQueueFamilyProperties(cfg.physical,&count,nullptr);std::vector<VkQueueFamilyProperties> queues(count);vkGetPhysicalDeviceQueueFamilyProperties(cfg.physical,&count,queues.data());if(cfg.queue_family>=count || (queues[cfg.queue_family].queueFlags&(VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT))!=(VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT)){if(error&&bytes)snprintf(error,bytes,"Graphics+compute queue family required");return -1;}
     timestamp_bits=queues[cfg.queue_family].timestampValidBits;
@@ -4864,7 +5221,11 @@ extern "C" int xbg_game_profile_cpu(uint64_t first_frame,uint32_t frame_count){
     xbg_logf("NVN CPU_TIMING armed first=%llu count=%u maxSeconds=60 clock=steady elapsed-not-thread-cpu",(unsigned long long)first_frame,frame_count);
     if(first_frame==1)timing_start();return 0;
 }
-extern "C" int xbg_game_shutdown(){gfx_drain();gfx_async_stop();std::lock_guard<std::recursive_mutex> lock(mutex);if(!initialized)return 0;timing_report("shutdown-partial");provenance_close("SHUTDOWN");resolve_pending();submit_slots(true);save_pipeline_cache();pending_writebacks.clear();pending_reports.clear();pending_events.clear();recording_events.clear();epochs.clear();VkResult r=vkQueueWaitIdle(cfg.queue);if(r!=VK_SUCCESS)return r;wtrack::release();destroy_slots();clear_pipeline_objects();cache_save_join();warm::shutdown();bright::shutdown();clear_descriptor_caches();clear_render_pass_cache();images.clear();++images_epoch;for(auto &f:persistent_framebuffers)vkDestroyFramebuffer(cfg.device,f.second,nullptr);persistent_framebuffers.clear();image_index.clear();image_index_dirty=true;program_cache.clear();shaders.clear();textures.clear();texture_pool_cache=nullptr;samplers.clear();null_textures.clear();texture_pool_cache=nullptr;pools.clear();host_segments.clear();host_ranges.clear();host_bytes=0;cmd_range_lo=0;cmd_range_bytes=0;vkDestroyPipelineCache(cfg.device,pipeline_cache,nullptr);pipeline_cache=VK_NULL_HANDLE;vkDestroyCommandPool(cfg.device,command_pool,nullptr);command_pool=VK_NULL_HANDLE;initialized=false;return 0;}
+extern "C" int xbg_game_shutdown(){gfx_drain();gfx_async_stop();std::lock_guard<std::recursive_mutex> lock(mutex);if(!initialized)return 0;timing_report("shutdown-partial");provenance_close("SHUTDOWN");resolve_pending();submit_slots(true);save_pipeline_cache();pending_writebacks.clear();pending_reports.clear();pending_events.clear();recording_events.clear();epochs.clear();VkResult r=vkQueueWaitIdle(cfg.queue);if(r!=VK_SUCCESS)return r;wtrack::release();destroy_slots();clear_pipeline_objects();cache_save_join();warm::shutdown();bright::shutdown();
+#ifdef DM_GAME_ETERNAL
+    bindless::destroy();
+#endif
+    clear_descriptor_caches();clear_render_pass_cache();images.clear();++images_epoch;for(auto &f:persistent_framebuffers)vkDestroyFramebuffer(cfg.device,f.second,nullptr);persistent_framebuffers.clear();image_index.clear();image_index_dirty=true;program_cache.clear();shaders.clear();textures.clear();texture_pool_cache=nullptr;samplers.clear();null_textures.clear();texture_pool_cache=nullptr;pools.clear();host_segments.clear();host_ranges.clear();host_bytes=0;cmd_range_lo=0;cmd_range_bytes=0;vkDestroyPipelineCache(cfg.device,pipeline_cache,nullptr);pipeline_cache=VK_NULL_HANDLE;vkDestroyCommandPool(cfg.device,command_pool,nullptr);command_pool=VK_NULL_HANDLE;initialized=false;return 0;}
 extern "C" void xbg_game_get_stats(xbg_game_stats *out){if(out)*out={stats.submissions.load(),stats.draws.load(),stats.dispatches.load(),stats.presents.load(),stats.shader_loads.load()};}
 extern "C" void xbg_game_frame_counters(xbg_frame_counters *out){if(out)*out={hud::pipelines.load(),hud::pipeline_ns.load(),hud::shaders.load(),hud::shader_ns.load(),hud::uploads.load(),hud::reuploads.load(),hud::upload_bytes.load(),hud::upload_ns.load()};}
 extern "C" void xbg_game_set_frame(uint64_t frame){hud::frame.store(frame,std::memory_order_relaxed);}
@@ -4873,7 +5234,11 @@ static void xbg_legacy_pool_add_now(void *p,size_t n){std::lock_guard<std::recur
 static void xbg_legacy_pool_del_now(void *p){std::lock_guard<std::recursive_mutex> lock(mutex);provenance_log("POOL_DEL mem=%p epoch=%llu",p,provenance.epoch(uint64_t(p)));provenance.pool(uint64_t(p),false);{auto pit=pools.find(uintptr_t(p));if(pit!=pools.end())vcache::drop_pool(uintptr_t(p),pit->second);}pools.erase(uintptr_t(p));cmd_range_lo=0;cmd_range_bytes=0;}
 static void xbg_register_texture_now(const dpool_t *p,int id,const tex_t *t,const view_t *v){std::lock_guard<std::recursive_mutex> lock(mutex);need(p&&id>=0&&id<p->n&&t,"Invalid texture registration");auto &slot=textures[pool_key(p)][id];if(register_texture_record(slot,*t,v))++memo_bump[0];}
 static void xbg_register_sampler_now(const dpool_t *p,int id,const samp_par *s){std::lock_guard<std::recursive_mutex> lock(mutex);need(p&&id>=0&&id<p->n&&s,"Invalid sampler registration");auto &slot=samplers[pool_key(p)][id];if(memcmp(&slot,s,sizeof(*s))){++memo_epoch;++memo_bump[1];}slot=*s;}
-static void xbg_legacy_tex_release_now(tex_t *t){std::lock_guard<std::recursive_mutex> lock(mutex);if(t){auto i=images.find(t->serial);if(i!=images.end()){provenance_image("RELEASE",t,*i->second);retire_object(i->second);++memo_bump[2];}images.erase(t->serial);image_index_dirty=true;++images_epoch;++memo_check_gen;}}
+static void xbg_legacy_tex_release_now(tex_t *t){std::lock_guard<std::recursive_mutex> lock(mutex);if(t){
+#ifdef DM_GAME_ETERNAL
+    bindless::released.insert(t->serial);   // its registration stays: keep the pool mirror off its freed memory
+#endif
+    auto i=images.find(t->serial);if(i!=images.end()){provenance_image("RELEASE",t,*i->second);retire_object(i->second);++memo_bump[2];}images.erase(t->serial);image_index_dirty=true;++images_epoch;++memo_check_gen;}}
 static void xbg_legacy_prog_release_now(prog_t *p){/* Immutable shader modules are keyed by original control digest, shared safely. */std::lock_guard<std::recursive_mutex> lock(mutex);if(p && p->serial)program_cache.erase(p->serial);}
 static void xbg_texture_invalidate_now(const tex_t *t){std::lock_guard<std::recursive_mutex> lock(mutex);if(t){auto i=images.find(t->serial);if(i!=images.end()){need(!i->second->gpu_written,"CPU invalidation of GPU-written texture needs explicit range merge");i->second->uploaded=false;}}}
 extern "C" void *xbg_host_command_memory(cmd_t *owner,size_t n){gfx_drain();std::lock_guard<std::recursive_mutex> lock(mutex);need(n<=64*1024*1024 && host_bytes+n<=256ull*1024*1024,"Host command memory cap reached; finalize handles before reusing");auto p=std::make_unique<uint8_t[]>(n);void *out=p.get();host_ranges[uintptr_t(out)]=n;host_segments.push_back({owner,std::move(p),n});host_bytes+=n;return out;}

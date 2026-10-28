@@ -64,9 +64,10 @@ static class SwshXlate
         public void Log(string message) => Notes.Add("translator: " + message);
         // All resources in set 0, each with its own binding number (dmsh_vk.py rewrite() later makes them binding * 6 + stage)
         public SetBindingPair CreateConstantBufferBinding(int index) => new(0, _binding++);
-        public SetBindingPair CreateImageBinding(int count, bool isBuffer) { int b = _binding; _binding += count; return new(0, b); }
+        // [Eternal] a descriptor array (the pool mirrors, count = pool length) is ONE Vulkan binding with descriptorCount = count, so it takes one binding number
+        public SetBindingPair CreateImageBinding(int count, bool isBuffer) => new(0, _binding++);
         public SetBindingPair CreateStorageBufferBinding(int index) => new(0, _binding++);
-        public SetBindingPair CreateTextureBinding(int count, bool isBuffer) { int b = _binding; _binding += count; return new(0, b); }
+        public SetBindingPair CreateTextureBinding(int count, bool isBuffer) => new(0, _binding++);
         public ReadOnlySpan<ulong> GetCode(ulong address, int minimumSize) => MemoryMarshal.Cast<byte, ulong>(new ReadOnlySpan<byte>(_code)[(int)address..]);
         // [Eternal] full bindless (Ryujinx BindlessElimination.GenerateBindlessAccess): the shader indexes descriptor arrays that mirror the game's NVN texture and sampler
         // pools (index = handle & 0xfffff / handle >> 20, clamped to length - 1). The lengths are job fields (dmsh_vk_eternal.py POOL_TEX / POOL_SAMP), so the host binds
