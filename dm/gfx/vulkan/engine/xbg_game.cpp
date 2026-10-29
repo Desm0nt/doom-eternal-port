@@ -3643,12 +3643,15 @@ const Conf &conf(){
         c.lazy=num("DM_GFX_BINDLESS_LAZY",1)!=0;c.resident=num("DM_GFX_BINDLESS_RESIDENT",1)!=0;
         // [ETERNAL] defaults by device memory: the 768 / 192 MB set for 8 GB D2R phones refused ~97k of 263k scanned material
         // textures in Eternal's menu on a 16 GB phone (scan-only 185 MB): those ids sampled null (white / black blotches).
-        long long def_mb=768,def_scan=192;
+        // Per submission it made at most 24 images / 48 MB, so a texture first sampled in a busy frame stayed blank for several
+        // submissions; with the memory for it every requested texture is made in the submission that asks (a first-use hitch
+        // instead of a blank surface, as the Switch never shows a referenced texture missing).
+        long long def_mb=768,def_scan=192,def_sub=24,def_sub_mb=48;
         {long long kb=0;if(FILE *m=fopen("/proc/meminfo","r")){char ln[128];while(fgets(ln,sizeof ln,m))if(sscanf(ln,"MemTotal: %lld kB",&kb)==1)break;fclose(m);}
-         if(kb>=11ll<<20){def_mb=2048;def_scan=1280;}else if(kb>=7ll<<20){def_mb=1024;def_scan=512;}}
+         if(kb>=11ll<<20){def_mb=2048;def_scan=1280;def_sub=1024;def_sub_mb=1024;}else if(kb>=7ll<<20){def_mb=1024;def_scan=512;def_sub=96;def_sub_mb=192;}}
         c.budget=std::max<long long>(num("DM_GFX_BINDLESS_MB",def_mb),16)<<20;c.scan_budget=std::max<long long>(num("DM_GFX_BINDLESS_SCAN_MB",def_scan),0)<<20;
         if(c.scan_budget>c.budget)c.scan_budget=c.budget;
-        c.sub_images=uint32_t(std::max<long long>(num("DM_GFX_BINDLESS_PER_SUB",24),1));c.sub_bytes=std::max<long long>(num("DM_GFX_BINDLESS_PER_SUB_MB",48),1)<<20;
+        c.sub_images=uint32_t(std::max<long long>(num("DM_GFX_BINDLESS_PER_SUB",def_sub),1));c.sub_bytes=std::max<long long>(num("DM_GFX_BINDLESS_PER_SUB_MB",def_sub_mb),1)<<20;
         c.keep=uint32_t(std::max<long long>(num("DM_GFX_BINDLESS_KEEP",8),1));c.scan_words=uint32_t(std::min<long long>(std::max<long long>(num("DM_GFX_BINDLESS_SCAN_WORDS",16384),0),16384));
         c.log_every=uint32_t(std::max<long long>(num("DM_GFX_BINDLESS_LOG",256),1));
         xbg_logf("NVN bindless: lazy mirror %d (DM_GFX_BINDLESS_LAZY), on-demand residency %d (DM_GFX_BINDLESS_RESIDENT) budget %lld MB, scan %lld MB, per submission %u images / %lld MB, keep %u submissions, scan %u words",
