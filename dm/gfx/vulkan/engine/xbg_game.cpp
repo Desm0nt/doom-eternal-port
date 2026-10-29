@@ -874,10 +874,10 @@ Slot &recording_slot(){
     return s;
 }
 // Submit the recording slot. With wait, block until all submitted work is done.
-extern int in_descriptors;
+extern int in_descriptors;int desc_submit_site=-1;   // sync site of the last submission inside descriptors() (desc_abandon's log)
 static _Unwind_Reason_Code bt_step(struct _Unwind_Context *c,void *arg){auto *v=static_cast<std::vector<uintptr_t>*>(arg);v->push_back(_Unwind_GetIP(c));return v->size()<14?_URC_NO_REASON:_URC_END_OF_STACK;}
 void submit_slots(bool wait){
-    if(in_descriptors){static int n=0;if(n++<6){std::vector<uintptr_t> f;_Unwind_Backtrace(bt_step,&f);char line[900];int at=snprintf(line,sizeof line,"NVN submit inside descriptors() site=%d wait=%d bt:",sync_site,int(wait));
+    if(in_descriptors){desc_submit_site=sync_site;static int n=0;if(n++<6){std::vector<uintptr_t> f;_Unwind_Backtrace(bt_step,&f);char line[900];int at=snprintf(line,sizeof line,"NVN submit inside descriptors() site=%d wait=%d bt:",sync_site,int(wait));
         for(uintptr_t a:f){Dl_info di;if(dladdr((void*)a,&di)&&di.dli_fname)at+=snprintf(line+at,sizeof line-at," %s+%#lx",strrchr(di.dli_fname,'/')?strrchr(di.dli_fname,'/')+1:di.dli_fname,(unsigned long)(a-(uintptr_t)di.dli_fbase));if(at>800)break;}
         xbg_logf("%s",line);}}
     Slot &s=slots[slot_index];
@@ -3050,6 +3050,40 @@ void release_descriptors(Slot &s){
         desc_free.push_back(d);}
     s.desc_used.clear();
 }
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL] A GPU submission inside descriptors() (cpu_access -> resolve_pending -> gpu_sync of a storage binding whose range
+// has pending GPU writes of this very submission; snapshot / uniform_snapshot / get_image_read the same way) ends and, waiting,
+// retires the slot the build records into: release_descriptors resets the Descriptors being filled (to desc_free), the stream /
+// readback arenas the build allocated from are reset, slot_index flips (desc_memo now names the other slot's map, whose frame-local
+// entries desc_memo_reset just erased), img_cache is cleared and the Commands' command buffer is submitted. Nothing of the build
+// is worth keeping then: after every call that can submit, the build checks desc_abandon() and, when the slot serial moved since
+// the outermost descriptors() entry, drops what it made and returns with out.entry = null. descriptors_stable then rebuilds in the
+// new slot (fresh Descriptors, fresh command buffer); that pass finds the pending results resolved and normally does not submit.
+// Release: the abandoned Descriptors object stays owned by the slot it was acquired on (desc_used), which already released it
+// (wait) or releases it at its retire; desc_abandon only empties it so no stale buffer / written range survives in it.
+uint64_t desc_serial0=0,desc_abandons=0;bool desc_abandoned=false;
+// Writebacks the storage chain (descriptors_build) took out of pending_writebacks: the abandoned draw never runs, so the
+// result of the earlier draw they hold must still reach guest memory.
+std::vector<PendingWriteback> desc_chained;
+bool desc_abandon(Descriptors &out){
+    if(!in_descriptors || slot_serial==desc_serial0)return false;
+    for(auto x:out.buffer_views)vkDestroyBufferView(cfg.device,x,nullptr);
+    out.entry=nullptr;out.set=VK_NULL_HANDLE;out.pipeline_layout=VK_NULL_HANDLE;out.dynamic_offsets.clear();out.buffers.clear();out.buffer_views.clear();out.storage.clear();out.written.clear();out.capture_inputs.clear();
+    if(desc_abandoned)return true;
+    desc_abandoned=true;++desc_abandons;size_t applied=0,requeued=0;
+    for(auto &w:desc_chained){const Slot *s=static_cast<const Slot*>(w.slot);
+        if(s->pending || s->recording){pending_writebacks.push_back(w);++requeued;continue;}   // still in flight: its retire applies it (newest for the range: at the end)
+        // Retired (the waiting submission): its readback arena was reset but not reused (the slot does not record yet), apply as resolve_pending does.
+        const bool was=resolving_pending;resolving_pending=true;w.buffer.invalidate();invalidate_cpu_range(w.addr,w.bytes);memcpy(reinterpret_cast<void*>(w.addr),w.buffer.mapped,w.bytes);resolving_pending=was;++applied;}
+    desc_chained.clear();
+    if(desc_abandons<=16 || (desc_abandons&255)==0)xbg_logf("NVN descriptors abandoned: submission inside the build (site=%d serial %llu -> %llu), chained writebacks applied=%zu requeued=%zu (total %llu)",
+        desc_submit_site,(unsigned long long)desc_serial0,(unsigned long long)slot_serial,applied,requeued,(unsigned long long)desc_abandons);
+    return true;
+}
+#define DESC_ABANDON(out) desc_abandon(out)
+#else
+#define DESC_ABANDON(out) false
+#endif
 // Fast path (iOS: samplers fetched directly instead of re-deriving per draw): raw NVN parameters +
 // view format -> VkSampler, before the full conversion/validation below.
 VkSampler sampler_slow(const samp_par &p,Image &im,VkFormat viewed,bool integer_border);
@@ -3421,10 +3455,14 @@ void sync(VkCommandBuffer cmd){
         infos.push_back({s,view,view?VK_IMAGE_LAYOUT_GENERAL:VK_IMAGE_LAYOUT_UNDEFINED});VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w.dstSet=m.set;w.dstBinding=binding;w.dstArrayElement=element;w.descriptorCount=1;w.descriptorType=type;w.pImageInfo=&infos.back();writes.push_back(w);};
     if(tex_dirty){++walks;
+        // A get_image below can end the submission (read preflight: cpu_access -> gpu_sync): later transitions then go to the new
+        // slot's command buffer, never into the submitted one. `m` stays the old slot's mirror (retired, so its writes are safe);
+        // the new slot's mirror is walked by the next sync (descriptors() syncs again; its build is abandoned and redone).
+        const uint64_t s0=slot_serial;auto live_cmd=[&]{if(slot_serial!=s0)cmd=recording_slot().cmd;return cmd;};
         // Zero textures for ids without a (fitting) registration.
         VkImageView null_view[2];
         for(int k=0;k<2;k++){xbg_shader_binding nb{};nb.type=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;nb.flags=(1u<<31)|(unsigned(k==TEX2D?1:2)<<8);
-            const RegisteredTexture &nr=null_texture(nb);Image &ni=get_image(&nr.texture,true);if(ni.layout!=VK_IMAGE_LAYOUT_GENERAL)prepare_read(ni,cmd,0);null_view[k]=ni.view(nullptr);}
+            const RegisteredTexture &nr=null_texture(nb);Image &ni=get_image(&nr.texture,true);if(ni.layout!=VK_IMAGE_LAYOUT_GENERAL)prepare_read(ni,live_cmd(),0);null_view[k]=ni.view(nullptr);}
         if(state.texture_pool.n>int32_t(POOL) && m.tex_n!=state.texture_pool.n)xbg_logf("NVN bindless: texture pool holds %d entries, the mirror (and the shaders' clamp) %u: ids >= %u read the last element",state.texture_pool.n,POOL,POOL);
         auto it=tt->begin();
         for(uint32_t id=0;id<POOL;id++){
@@ -3442,7 +3480,7 @@ void sync(VkCommandBuffer cmd){
                 // for every registered texture (thousands in the menu, the virtual-texture caches) took +2.4 GB and the OOM killer.
                 {static int lazy=-1;if(lazy<0){const char *e=getenv("DM_GFX_BINDLESS_LAZY");lazy=!(e && *e=='0');xbg_logf("NVN bindless: lazy mirror %d (DM_GFX_BINDLESS_LAZY)",lazy);}
                  if(lazy && !find_image(rec->texture.serial)){if(e.view!=null_view[k] || e.record){e=TexEntry{};e.view=null_view[k];put(uint32_t(k),id,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,null_view[k],VK_NULL_HANDLE);++tex_writes;}++lazy_null;continue;}}
-                Image &im=get_image(&rec->texture,true);if(im.layout!=VK_IMAGE_LAYOUT_GENERAL)prepare_read(im,cmd,0);
+                Image &im=get_image(&rec->texture,true);if(im.layout!=VK_IMAGE_LAYOUT_GENERAL)prepare_read(im,live_cmd(),0);
                 const VkImageView view=im.view(over?&v:(rec->has_view?&rec->view:nullptr));
                 e.record=rec;e.revision=rec->revision;e.serial=rec->texture.serial;e.im=&im;
                 if(view!=e.view){e.view=view;put(uint32_t(k),id,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,view,VK_NULL_HANDLE);++tex_writes;}}
@@ -3471,10 +3509,15 @@ void sync(VkCommandBuffer cmd){
 void before_pass(VkCommandBuffer cmd){if(write_seq>barrier_seq)full_barrier(cmd);}
 } // namespace bindless
 #endif
-int in_descriptors=0;   // [ETERNAL] diagnostics: a submission inside descriptors() invalidates its Descriptors / memo iterators
-void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc{InDesc(){++in_descriptors;}~InDesc(){--in_descriptors;}}in_desc_scope;storage_images_bound.clear();
+int in_descriptors=0;   // [ETERNAL] a submission inside descriptors() invalidates its Descriptors / memo iterators: logged in submit_slots, handled by desc_abandon
+void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc{InDesc(){
+#ifdef DM_GAME_ETERNAL
+        if(!in_descriptors){desc_serial0=slot_serial;desc_abandoned=false;desc_chained.clear();}   // [ETERNAL] desc_abandon's reference point
+#endif
+        ++in_descriptors;}~InDesc(){--in_descriptors;}}in_desc_scope;storage_images_bound.clear();
 #ifdef DM_GAME_ETERNAL
     if(bindless::uses(compute))bindless::sync(commands.command);   // before the memo: a memo hit binds set 1 too
+    if(DESC_ABANDON(out))return;   // [ETERNAL] the sync's get_image ended the submission
 #endif
     need(!read_preflight || (pending_writebacks.empty() && pending_reports.empty()),"Unresolved CPU reads at descriptor entry");
     uint64_t tm0=perf_clock();struct MemoClock{uint64_t t0;~MemoClock(){}} mc{tm0};
@@ -3524,6 +3567,7 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
             if(hit!=desc_memo.end()){DescMemo &m=hit->second;
                 static std::vector<std::pair<uint64_t,Buffer>> fresh;fresh.clear();
                 for(auto &u:dyn_ubos)fresh.push_back({u.order,uniform_snapshot(u.address,u.copy)});
+                if(DESC_ABANDON(out))return;   // [ETERNAL] uniform_snapshot's cpu_access submitted: `hit` / `m` belong to the old slot's memo
                 std::sort(fresh.begin(),fresh.end(),[](const std::pair<uint64_t,Buffer> &a,const std::pair<uint64_t,Buffer> &b){return a.first<b.first;});
                 static std::vector<uint32_t> offsets;offsets.clear();bool same=true;size_t fi=0;
                 // Room for keep() below (support / driver blocks) and draw()'s vertex/index buffers. The count of the shaders' bindings
@@ -3555,11 +3599,14 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
                 // Read-only storage ranges: refresh the snapshot (write-tracked resident copies only copy dirty pages); the set
                 // stays valid only if the range lands in the same buffer at the same offset as when the set was written.
                 if(same && m.persistent)for(auto &st:m.stor){snap_site=3;Buffer b=snapshot(st.base,st.bytes,properties.limits.minStorageBufferOffsetAlignment);snap_site=0;
+                    if(DESC_ABANDON(out))return;   // [ETERNAL] the snapshot's cpu_access submitted
                     if(b.buffer!=st.buffer || b.offset!=st.offset){same=false;break;}}
                 if(same){
                 // 命中也走既有按 submit 节流的 CPU 内容复核，不强制重传。
                 // Hits retain get_image's bounded per-submit CPU checks, without forcing uploads.
-                for(auto &ti:m.images){Image &im=get_image(ti.first,true);prepare_read(im,commands.command,ti.storage?1:-1);
+                for(auto &ti:m.images){Image &im=get_image(ti.first,true);
+                    if(DESC_ABANDON(out))return;   // [ETERNAL] get_image (read preflight) submitted: commands.command is stale
+                    prepare_read(im,commands.command,ti.storage?1:-1);
                     // Same as descriptors_build's storage-image bind: written now and again after the draw (mark_storage_images).
                     if(ti.storage){storage_images_bound.push_back(&im);im.gpu_written=true;im.storage_write=++write_seq;cpu_visible_mark(im,*ti.first);++memo_simg_hits;}}
                 out.entry=m.entry;out.set=m.set;out.pipeline_layout=m.pipeline_layout;out.dynamic_offsets=offsets;++desc_memo_hits;if(m.persistent)++xmemo_hits;desc_ns[5]+=perf_clock()-tm0;return;}
@@ -3571,6 +3618,7 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
     desc_memo_images.clear();desc_memo_dyn.clear();desc_memo_texel.clear();desc_memo_texel_fail=false;desc_memo_recording=ok;
     {uint64_t tb=perf_clock();descriptors_build(out,commands,compute);desc_ns[4]+=perf_clock()-tb;}
     desc_memo_recording=false;
+    if(DESC_ABANDON(out))return;   // [ETERNAL] the build was abandoned (or submitted after its last check): no memo entry from it
     if(ok && desc_memo_texel_fail){ok=false;++desc_memo_why[0];}
     if(ok && !(out.written.empty() && out.buffer_views.empty() && out.set && out.dynamic_offsets.size()==desc_memo_dyn.size()))++desc_memo_why[4];
     if(ok && out.written.empty() && out.buffer_views.empty() && out.set && out.dynamic_offsets.size()==desc_memo_dyn.size()){++desc_memo_misses;
@@ -3632,7 +3680,11 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
             if(storage_chain && !capture.active)for(auto w=pending_writebacks.rbegin();w!=pending_writebacks.rend();++w){
                 if(!xbg_wb_overlaps(base,bytes,w->addr,w->bytes))continue;
                 if(w->addr==base && w->bytes==bytes && (!pad || !(bytes&3)) && !w->viewed && w->slot==&slots[slot_index] && w->buffer.offset%properties.limits.minStorageBufferOffsetAlignment==0){
-                    b=out.keep(w->buffer);pending_writebacks.erase(std::next(w).base());++storage_chained;}
+                    b=out.keep(w->buffer);
+#ifdef DM_GAME_ETERNAL
+                    desc_chained.push_back(*w);   // [ETERNAL] restored by desc_abandon if this build is abandoned
+#endif
+                    pending_writebacks.erase(std::next(w).base());++storage_chained;}
                 else{static unsigned n=0;if(n++<30)xbg_logf("NVN storage-chain miss bind=%#llx+%llu newest=%#llx+%llu viewed=%d same_slot=%d align=%llu pending=%zu",(unsigned long long)base,(unsigned long long)bytes,(unsigned long long)w->addr,(unsigned long long)w->bytes,int(w->viewed),int(w->slot==&slots[slot_index]),(unsigned long long)(w->buffer.offset%properties.limits.minStorageBufferOffsetAlignment),pending_writebacks.size());}
                 break;}
             if(b){}
@@ -3654,6 +3706,7 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
                     if(gscull_mask()&0x400)args[0]=0;}
                 b=out.keep(readback_buffer(size_t(alloc),gs_args?static_cast<const void*>(args):reinterpret_cast<void*>(base),bytes));}out.storage.push_back({{base,bytes},b});out.written.push_back({{base,bytes},b});}
         else{snap_site=3;out.storage.push_back({{base,bytes},out.keep(snapshot(base,bytes,properties.limits.minStorageBufferOffsetAlignment))});snap_site=0;}
+        if(DESC_ABANDON(out))return;   // [ETERNAL] cpu_access / snapshot above submitted (the reported crash: cpu_access(base,bytes,3))
     }
     LayoutEntry *entry=nullptr;{auto quick=shader_layouts.find(shader_key);if(quick!=shader_layouts.end())entry=quick->second;}
     if(!entry){auto found=layout_cache.find(key);
@@ -3724,6 +3777,7 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
                     DriverCache &dc=driver_cache[ns][bank];if(dc.slot!=slot_serial || dc.gen!=gen || !dc.slot){Buffer s=stream_buffer(n);fill_driver(static_cast<uint8_t*>(s.mapped),ns,bank?2:0);s.flush();dc.gen=gen;dc.slot=slot_serial;dc.buffer=s;}
                     data=dc.buffer.mapped;copy=n;buffer=out.keep(dc.buffer);}
                 else xbg_fatalf("Unsupported shader buffer source %u",b.source);
+                if(DESC_ABANDON(out))return;   // [ETERNAL] a cpu_access / snapshot / uniform_snapshot of this binding submitted
                 need(n && n<=size_t(is_storage?properties.limits.maxStorageBufferRange:properties.limits.maxUniformBufferRange),"Descriptor range exceeds device limit");
                 if(write.descriptorType==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC){buffer_infos.push_back({buffer->buffer,0,n});if(desc_memo_recording)desc_memo_dyn.push_back({(uint64_t(b.binding)<<32)|element,buffer->buffer,uint32_t(buffer->offset+buffer_offset),b.source==XBG_SOURCE_UNIFORM,uint8_t(b.source),uint8_t(ns),uint8_t(b.source==XBG_SOURCE_DRIVER0?0:1)});dynamic_list.push_back({(uint64_t(b.binding)<<32)|element,uint32_t(buffer->offset+buffer_offset)});}
                 else buffer_infos.push_back({buffer->buffer,buffer->offset+buffer_offset,n});write.pBufferInfo=&buffer_infos.back();
@@ -3741,6 +3795,7 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
                         auto live=it==img_cache.end()?images.end():images.find(it->second.tex->serial);
                         if(it!=img_cache.end() && it->second.record->revision==it->second.revision &&
                             live!=images.end() && live->second.get()==it->second.im){Image *im=&get_image(it->second.tex,true);
+                            if(DESC_ABANDON(out))return;   // [ETERNAL] get_image submitted: img_cache was cleared (`it` dangles), commands.command is stale
                             {Image &sm=*im;if(b.type!=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && !sm.sampled_ever){sm.sampled_ever=true;}}prepare_read(*im,commands.command,b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);if(desc_memo_recording)desc_memo_images.push_back({it->second.tex,im,it->second.record,it->second.revision});
                             VkDescriptorImageInfo ii{};ii.imageView=it->second.view;ii.sampler=b.type==VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER?it->second.sampler:VK_NULL_HANDLE;ii.imageLayout=VK_IMAGE_LAYOUT_GENERAL;
                             image_infos.push_back(ii);write.pImageInfo=&image_infos.back();img_fast=true;++img_cache_hits;}
@@ -3779,10 +3834,11 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
                     Buffer *buf=nullptr;uint64_t base=uint64_t(texture.mem),bytes=texture.L.size;
                     if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER){Buffer view;if(pending_view(base,bytes,1,view)){buf=out.keep(readback_buffer(bytes));VkCommandBuffer cmd=recording_slot().cmd;end_open_pass();VkBufferCopy region{view.offset,buf->offset,bytes};vkCmdCopyBuffer(cmd,view.buffer,buf->buffer,1,&region);full_barrier(cmd);}else{cpu_access(base,bytes,8);buf=out.keep(readback_buffer(bytes,texture.mem,bytes));}out.storage.push_back({{base,bytes},buf});out.written.push_back({{base,bytes},buf});}
                     else{snap_site=4;buf=out.keep(snapshot(base,bytes,properties.limits.minTexelBufferOffsetAlignment));snap_site=0;texel_frame_keys.insert((base<<12)^bytes);++texel_binds;}
+                    if(DESC_ABANDON(out))return;   // [ETERNAL] cpu_access / snapshot submitted (the view would go to the new slot's cache for nothing)
                     VkBufferViewCreateInfo v{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};v.buffer=buf->buffer;v.offset=buf->offset;v.format=format(texture.d.format);v.range=bytes;VkBufferView bv;{auto &cache=recording_slot().texel_views;std::array<uint64_t,4> key{uint64_t(v.buffer),v.offset,v.range,uint64_t(v.format)};auto f=cache.find(key);if(f!=cache.end())bv=f->second;else{VK(vkCreateBufferView(cfg.device,&v,nullptr,&bv));cache.emplace(key,bv);}}texel_views.push_back(bv);write.pTexelBufferView=&texel_views.back();}}
                 else{if(aspect(texture.d.format)!=VK_IMAGE_ASPECT_COLOR_BIT){auto prior=images.find(texture.serial);if(prior==images.end() || (!prior->second->uploaded && !prior->second->gpu_written))xbg_logf("NVN initial depth descriptor shader=%s stage=%u slot=%u id=%d serial=%llu format=%#x",shader.key.c_str(),ns,slot,id,(unsigned long long)texture.serial,texture.d.format);}
                     VkDescriptorImageInfo ii{};
-                    Image &im=get_image(&texture,true);provenance_log("BIND shader=%s stage=%u slot=%u id=%d handle=%llu descriptorMem=%p descriptorOff=%lld type=%u",shader.key.c_str(),ns,slot,id,(unsigned long long)handle,state.texture_pool.pool?state.texture_pool.pool->mem:nullptr,(long long)state.texture_pool.off,unsigned(b.type));provenance_image("BIND",&texture,im,registered.has_view?&registered.view:nullptr);{Image &sm=im;if(b.type!=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && !sm.sampled_ever){sm.sampled_ever=true;}}DESC_CALL(ImageTransition, prepare_read(im,commands.command,b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE));if(desc_memo_recording)desc_memo_images.push_back({&texture,&im,record,record->revision,uint8_t(b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)});ii.imageView=DESC_CALL(ImageView, im.view(registered.has_view?&registered.view:nullptr,false,b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,storage_int_view(b,im,registered.has_view?&registered.view:nullptr)));ii.imageLayout=VK_IMAGE_LAYOUT_GENERAL;
+                    Image &im=get_image(&texture,true);if(DESC_ABANDON(out))return;   /* [ETERNAL] get_image submitted: commands.command is stale */provenance_log("BIND shader=%s stage=%u slot=%u id=%d handle=%llu descriptorMem=%p descriptorOff=%lld type=%u",shader.key.c_str(),ns,slot,id,(unsigned long long)handle,state.texture_pool.pool?state.texture_pool.pool->mem:nullptr,(long long)state.texture_pool.off,unsigned(b.type));provenance_image("BIND",&texture,im,registered.has_view?&registered.view:nullptr);{Image &sm=im;if(b.type!=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && !sm.sampled_ever){sm.sampled_ever=true;}}DESC_CALL(ImageTransition, prepare_read(im,commands.command,b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE));if(desc_memo_recording)desc_memo_images.push_back({&texture,&im,record,record->revision,uint8_t(b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)});ii.imageView=DESC_CALL(ImageView, im.view(registered.has_view?&registered.view:nullptr,false,b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,storage_int_view(b,im,registered.has_view?&registered.view:nullptr)));ii.imageLayout=VK_IMAGE_LAYOUT_GENERAL;
                     if(capture.active){char label[100];snprintf(label,sizeof(label),"st%u-bind%u-el%u-input",st,b.binding,element);out.capture_inputs.push_back({&im,registered.view,registered.has_view,label});capture_log("TEXTURE label=%s shader=%s nvnStage=%u slot=%u handle=%#llx id=%d serial=%llu cachedSerial=%llu image=%p view=%p viewFormat=%u sourceKind=%u",label,shader.key.c_str(),ns,slot,(unsigned long long)handle,id,(unsigned long long)texture.serial,(unsigned long long)im.source.serial,(void*)im.image,(void*)ii.imageView,unsigned(im.view_format(registered.has_view?&registered.view:nullptr)),b.source);}
                     if(b.type==VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || b.type==VK_DESCRIPTOR_TYPE_SAMPLER){DESC_SCOPE(SamplerBind);uint64_t sh=handle;if(b.sampler_slot!=UINT32_MAX && !from_ubo){need(b.sampler_slot<128,"Sampler slot out of range");sh=state.samp[ns][b.sampler_slot];}int sid=int(sh>>20);samp_par parameters{};if(sid==0){parameters.ws=parameters.wt=parameters.wr=7;parameters.aniso=1;parameters.cmp_func=1;}
                         else{auto sp=samplers.find(pool_key(&state.sampler_pool));auto &table=sp==samplers.end()?legacy_samplers:sp->second;auto sa=table.find(sid);
@@ -3801,6 +3857,7 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
                 }
                 }
             }
+            if(DESC_ABANDON(out))return;   // [ETERNAL] catch-all for a submission in this element not checked above
             writes.push_back(write);
         }
     }
@@ -4191,6 +4248,11 @@ Descriptors &descriptors_stable(Commands &c,bool compute){
     for(int tries=0;;tries++){const uint64_t s0=slot_serial;Descriptors &d=acquire_descriptors();descriptors(d,c,compute);
         if(slot_serial==s0 && d.entry)return d;
         c.command=recording_slot().cmd;if(compute)full_barrier(c.command);
+#ifdef DM_GAME_ETERNAL
+        // [ETERNAL] Commands counted its op on the slot that was submitted; the new slot holds this draw / dispatch now, and a
+        // slot with ops == 0 counts as empty (legacy waits / guest submits skip submitting it).
+        {Slot &s=recording_slot();++s.ops;}
+#endif
         {static unsigned n=0;if(n++<8)xbg_logf("NVN %s: descriptors rebuilt after a submission inside the build (try %d)",compute?"dispatch":"draw",tries+1);}
         if(tries==3){need(d.entry!=nullptr,"Descriptor build keeps ending the submission");return d;}}
 }
@@ -5003,7 +5065,12 @@ void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
                 if(last.pending){pending_events.push_back({addr,mode,v,&last});++events_deferred;evguard::guard(addr);}else apply_event(addr,mode,v);
                 break;}
             complete_all();cpu_access(addr,4,10);snapshot_invalidate(addr,4);auto ptr=reinterpret_cast<uint32_t*>(addr);if(mode==NVN_EVENT_SIGNAL_MODE_ADD)__atomic_fetch_add(ptr,v,__ATOMIC_SEQ_CST);else{need(mode==NVN_EVENT_SIGNAL_MODE_WRITE,"Unknown event mode");__atomic_store_n(ptr,v,__ATOMIC_SEQ_CST);}break;}
-        case OP_COPY_B2B:{need(n>=24,"Truncated buffer copy");uint64_t a[3];memcpy(a,p,24);alias_check(a[1],a[2],"copy-b2b");need(a[0]&&a[1]&&a[2]<=256ull*1024*1024,"Invalid buffer copy");if(gpu_buffer_copy(a[0],a[1],a[2]))break;cpu_access(a[0],a[2],11);if(gscull_mask()&64)cpu_access(a[1],a[2],11);zc::mark(a[1],a[2]);invalidate_cpu_range(a[1],a[2]);memmove(reinterpret_cast<void*>(a[1]),reinterpret_cast<void*>(a[0]),a[2]);break;}
+        case OP_COPY_B2B:{need(n>=24,"Truncated buffer copy");uint64_t a[3];memcpy(a,p,24);alias_check(a[1],a[2],"copy-b2b");
+#ifdef DM_GAME_ETERNAL
+            // virtual (sparse) pool addresses are pool-relative here (MapVirtual not backed): far below any host / guest pointer
+            if(!(a[0]>=(1ull<<32)&&a[1]>=(1ull<<32)&&a[2]<=256ull*1024*1024)){static unsigned bad=0;if(bad++<16)xbg_logf("NVN invalid buffer copy src=%#llx dst=%#llx size=%#llx: skipped",(unsigned long long)a[0],(unsigned long long)a[1],(unsigned long long)a[2]);break;}
+#endif
+            need(a[0]&&a[1]&&a[2]<=256ull*1024*1024,"Invalid buffer copy");if(gpu_buffer_copy(a[0],a[1],a[2]))break;cpu_access(a[0],a[2],11);if(gscull_mask()&64)cpu_access(a[1],a[2],11);zc::mark(a[1],a[2]);invalidate_cpu_range(a[1],a[2]);memmove(reinterpret_cast<void*>(a[1]),reinterpret_cast<void*>(a[0]),a[2]);break;}
         case OP_UPDATE_UB:{need(n>=16,"Truncated uniform update");uint64_t a[2];memcpy(a,p,16);need(a[0] && a[1]<=n-16,"Invalid uniform update");if(gscull_mask()&64)cpu_access(a[0],a[1],11);zc::mark(a[0],a[1]);invalidate_cpu_range(a[0],a[1]);memcpy(reinterpret_cast<void*>(a[0]),p+16,a[1]);break;}
         case OP_SET_RT:state.rt=payload<p_set_rt>(p,n);break;
         case OP_CLEAR_COLOR:{auto a=payload<p_clear_color>(p,n);clear_attachment(&a,nullptr);break;}
