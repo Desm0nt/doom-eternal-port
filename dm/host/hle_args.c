@@ -119,6 +119,14 @@ static void build(void) {
               {"joy_deltaPerMSLook", "1000"}, {"joy_edgeAccelerationScalar", "0"}, {"joy_mergedDeadZoneAngle", "0"}, {"joy_smoothingEnabled", "0"}};
           for (size_t i = 0; i < sizeof sets / sizeof *sets; i++) { add("+set"); add(sets[i][0]); add(sets[i][1]); }
       } }
+    // [ETERNAL] Aim assist strength (gear menu, DM_AA_STRENGTH; 0 = "as on the Switch"): Eternal has the scalars the console options
+    // use, aa_OPTIONS_FrictionScalar / aa_OPTIONS_AdhesionScalar ("Scales the strength of the final friction / adhesion value for
+    // player aim assist", float, default 1.0, unbounded: main+0xc79798 / 0xc797cc), so no game memory is touched (DOOM 2016's
+    // hle_hid.c path works on its own addresses and stays off here). g_setting_aim_assist (0 off, 1 on, 2 joystick only) stays the
+    // in-game option.
+    { const char *e = getenv("DM_AA_STRENGTH"); double a = e && *e ? atof(e) : 1;
+      if (a > 0) { static char av[16]; if (a > 4) a = 4; snprintf(av, sizeof av, "%.2f", a);
+                   add("+set"); add("aa_OPTIONS_FrictionScalar"); add(av); add("+set"); add("aa_OPTIONS_AdhesionScalar"); add(av); } }
     // [ETERNAL, as DM_DOOM_RES] DM_ETERNAL_RES=<0.25..1>: fixed 3D render scale (rs_forceResolution, "Force a specific 0.0 to 1.0
     // resolution scale"; the game's dynamic resolution stays as shipped otherwise). DM_ETERNAL_DRS=0 turns the game's DRS off.
     { const char *res = getenv("DM_ETERNAL_RES"); if (!(res && *res)) res = getenv("DM_DOOM_RES");   // the gear menu's 3D resolution item writes DM_DOOM_RES
