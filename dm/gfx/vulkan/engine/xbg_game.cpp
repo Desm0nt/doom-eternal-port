@@ -1831,6 +1831,7 @@ static bool registered_texture_equal(const RegisteredTexture &a,const Registered
 #endif
          ));
 }
+uint64_t tex_reg_gen=0;   // [ETERNAL] bumped when a texture registration changes (the bindless mirror walks in full then)
 static bool register_texture_record(RegisteredTexture &slot,const tex_t &texture,const view_t *view){
     RegisteredTexture next;next.texture=texture;
 #ifdef DM_GAME_DOOM
@@ -1839,7 +1840,7 @@ static bool register_texture_record(RegisteredTexture &slot,const tex_t &texture
     if(view && (view->set_levels || view->set_layers || view->set_format || view->set_target)){next.view=*view;next.has_view=true;}
 #endif
     bool changed=!slot.revision || !registered_texture_equal(slot,next);
-    next.revision=slot.revision+uint64_t(changed);slot=next;if(changed)++memo_check_gen;return changed;
+    next.revision=slot.revision+uint64_t(changed);slot=next;if(changed){++memo_check_gen;++tex_reg_gen;}return changed;
 }
 struct MemoImage{const tex_t *first;Image *second;const RegisteredTexture *record;uint64_t revision;uint8_t storage=0;};   // storage: bound as a storage image (perf3 memo_simg replays its write marks)
 using PoolKey=std::pair<uintptr_t,int64_t>;
@@ -1985,6 +1986,12 @@ void forget_framebuffers(Image &im,std::vector<VkFramebuffer> *deferred){
 // Direct-mapped front for images.find (~12k get_image calls per D2R camp frame): erasing from or clearing images bumps
 // images_epoch, so a front entry never outlives its Image.
 struct ImgFront{uint64_t serial=0,epoch=0;Image *im=nullptr;};ImgFront img_front[1024];uint64_t images_epoch=1;
+// [ETERNAL] serials of images created since (the bindless mirror points only their ids at them instead of walking every id)
+std::vector<uint64_t> created_serials;uint64_t created_base=0;
+std::vector<uint64_t> erased_serials;uint64_t erased_base=0;std::vector<uint32_t> reg_ids;uint64_t reg_base=0;   // [ETERNAL] same, for erased images and re-registered ids
+static void note_erased(uint64_t serial){if(erased_serials.size()>=(1u<<16)){erased_base+=erased_serials.size();erased_serials.clear();}erased_serials.push_back(serial);}
+static void note_reg(int id){if(reg_ids.size()>=(1u<<16)){reg_base+=reg_ids.size();reg_ids.clear();}reg_ids.push_back(uint32_t(id));}
+static void note_created(uint64_t serial){if(created_serials.size()>=(1u<<16)){created_base+=created_serials.size();created_serials.clear();}created_serials.push_back(serial);}
 // The Image currently registered for a serial, or null (the same front as get_image).
 Image *find_image(uint64_t serial){ImgFront &f=img_front[(serial*0x9E3779B97F4A7C15ull)>>54];if(f.epoch==images_epoch && f.serial==serial)return f.im;
     auto it=images.find(serial);if(it==images.end())return nullptr;f.serial=serial;f.epoch=images_epoch;f.im=it->second.get();return f.im;}
@@ -2065,7 +2072,7 @@ Image &get_image_slow(const tex_t *t,bool upload){CPU_SCOPE(Image);
         // GPU contents. Serial-only caches would incorrectly re-upload stale CPU
         // bytes when the new object aliases an already-rendered attachment.
         Image *alias=nullptr;for_images_overlapping(uint64_t(uintptr_t(t->mem)),1,[&](Image &c){if(!alias && c.source.mem==t->mem && !memcmp(&c.source.d,&t->d,sizeof(t->d)))alias=&c;});
-        if(alias)for(auto &candidate:images)if(candidate.second.get()==alias){it=images.emplace(t->serial,candidate.second).first;image_index_dirty=true;++memo_check_gen;++memo_bump[3];provenance_image("ALIAS",t,*it->second);break;}
+        if(alias)for(auto &candidate:images)if(candidate.second.get()==alias){it=images.emplace(t->serial,candidate.second).first;image_index_dirty=true;++memo_check_gen;++memo_bump[3];note_created(t->serial);provenance_image("ALIAS",t,*it->second);break;}
     }
     if(it==images.end()){
         need(t->d.samples<=1 || t->d.samples==2 || t->d.samples==4 || t->d.samples==8,"Unsupported texture sample count");
@@ -2095,7 +2102,7 @@ Image &get_image_slow(const tex_t *t,bool upload){CPU_SCOPE(Image);
         VK(vkCreateImage(cfg.device,&ci,nullptr,&p->image));p->create=ci;VkMemoryRequirements r;vkGetImageMemoryRequirements(cfg.device,p->image,&r);
         p->mem_bytes=int64_t(r.size);image_bytes_live+=p->mem_bytes;if(xbg_bc_format_info(t->d.format,&info)==0){p->bc_bytes=p->mem_bytes;p->bc_data=int64_t(t->L.size);bc_image_bytes_live+=p->bc_bytes;bc_data_bytes_live+=p->bc_data;}
         VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};ai.allocationSize=r.size;ai.memoryTypeIndex=memory_type(r.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);VK(vkAllocateMemory(cfg.device,&ai,nullptr,&p->memory));VK(vkBindImageMemory(cfg.device,p->image,p->memory,0));
-        it=images.emplace(t->serial,std::move(p)).first;image_index_dirty=true;++memo_check_gen;++memo_bump[4];provenance_image("CREATE",t,*it->second);
+        it=images.emplace(t->serial,std::move(p)).first;image_index_dirty=true;++memo_check_gen;++memo_bump[4];note_created(t->serial);provenance_image("CREATE",t,*it->second);
     }
     hit=it->second.get();front.serial=t->serial;front.epoch=images_epoch;front.im=hit;}
     Image &im=*hit;
@@ -3504,9 +3511,11 @@ NVNbufferRange ubo_storage(unsigned ns,const xbg_shader_binding &b,const char *k
 // earlier in a submission see a re-registered id's new texture). Unregistered ids hold zero textures / a default sampler.
 struct TexEntry{const RegisteredTexture *record=nullptr;uint64_t revision=0,serial=0;Image *im=nullptr;VkImageView view=VK_NULL_HANDLE;};
 struct Mirror{VkDescriptorPool pool{};VkDescriptorSet set{};std::vector<TexEntry> tex[2];std::vector<samp_par> par;std::vector<VkSampler> samp;
-    const void *ttable=nullptr,*stable=nullptr;uint64_t submission=0,check_gen=0,images_epoch=0,samp_epoch=UINT64_MAX,tex_epoch=UINT64_MAX,cache_gen=0;int32_t tex_n=-1;};   // tex_epoch: memo_epoch of the last texture walk (a mutable upgrade replaces views)
+    const void *ttable=nullptr,*stable=nullptr;uint64_t submission=0,check_gen=0,images_epoch=0,samp_epoch=UINT64_MAX,tex_epoch=UINT64_MAX,cache_gen=0;int32_t tex_n=-1;
+    std::vector<uint8_t> nn;std::vector<uint32_t> nn_list;std::unordered_map<uint64_t,std::vector<uint32_t>> by_serial;uint64_t reg_gen=UINT64_MAX,created_seen=0,erased_seen=0,reg_seen=0;};   // [ETERNAL] ids holding an image, ids per serial (incremental syncs)
+    // tex_epoch: memo_epoch of the last texture walk (a mutable upgrade replaces views)
 Mirror mirror[2];uint64_t cache_gen=1;   // cache_gen: bumped when the sampler cache is destroyed (clear_descriptor_caches)
-uint64_t syncs=0,walks=0,tex_writes=0,samp_writes=0,shape_null=0,dead=0,walk_ns=0;
+uint64_t syncs=0,walks=0,tex_writes=0,samp_writes=0,shape_null=0,dead=0,walk_ns=0,full_walks=0,inc_syncs=0,why_walk[7]={};
 // Registrations outlive their textures (nvnTextureFinalize does not unregister): a released serial, or storage outside every live
 // memory pool, is not touched (its image would be rebuilt from freed memory); its id reads a zero texture.
 std::unordered_set<uint64_t> released;
@@ -3622,7 +3631,7 @@ void forget(Owned &o){owned_bytes-=o.bytes;o.bytes=0;}
 // entry that points at it, so no later walk can keep a descriptor of the dead view.
 void evict(uint64_t serial,Owned &o){
     auto it=images.find(serial);
-    if(it!=images.end() && it->second.get()==o.im){retire_object(it->second);images.erase(it);image_index_dirty=true;++images_epoch;++memo_check_gen;++memo_bump[2];}
+    if(it!=images.end() && it->second.get()==o.im){note_erased(it->first);retire_object(it->second);images.erase(it);image_index_dirty=true;++images_epoch;++memo_check_gen;++memo_bump[2];}
     for(uint32_t id:o.ids)for(auto &m:mirror)for(auto &t:m.tex)if(id<t.size() && t[id].serial==serial)t[id]=TexEntry{};
     ++cnt.evicted;cnt.evicted_bytes+=uint64_t(o.bytes);forget(o);
 }
@@ -3704,7 +3713,11 @@ void sync(VkCommandBuffer cmd,bool compute){
         VkImageView null_view[2];
         for(int k=0;k<2;k++){xbg_shader_binding nb{};nb.type=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;nb.flags=(1u<<31)|(unsigned(k==TEX2D?1:2)<<8);
             const RegisteredTexture &nr=null_texture(nb);Image &ni=get_image(&nr.texture,true);if(ni.layout!=VK_IMAGE_LAYOUT_GENERAL)prepare_read(ni,live_cmd(),0);null_view[k]=ni.view(nullptr);}
-        const bool walk=tex_dirty;
+        // [ETERNAL] a full walk of all POOL ids (~110 ms on an Adreno 750 CPU, and it ran on every submission) only when the table,
+        // a registration, the views or the image set changed; otherwise only the ids that hold an image (per-submission content
+        // check) and the ids of images created since are visited.
+        const bool walk=views_moved || m.ttable!=tt || m.tex_n!=state.texture_pool.n || m.created_seen<created_base || m.erased_seen<erased_base || m.reg_seen<reg_base || m.nn.size()!=POOL;
+        if(walk){if(views_moved)++why_walk[0];if(m.ttable!=tt)++why_walk[1];if(m.erased_seen<erased_base)++why_walk[2];if(m.tex_n!=state.texture_pool.n)++why_walk[3];if(m.reg_seen<reg_base)++why_walk[4];if(m.created_seen<created_base)++why_walk[5];if(m.nn.size()!=POOL)++why_walk[6];}
         // One mirror id: its registration (null: none), its shape, and an image for it when it has one (lazy) or always.
         auto visit=[&](uint32_t id,const RegisteredTexture *rec){
             if(rec && !live(rec->texture)){rec=nullptr;if(fresh)++dead;}
@@ -3724,15 +3737,29 @@ void sync(VkCommandBuffer cmd,bool compute){
                 e.record=rec;e.revision=rec->revision;e.serial=rec->texture.serial;e.im=&im;
                 if(!owned.empty()){auto o=owned.find(e.serial);if(o!=owned.end() && o->second.im==&im && std::find(o->second.ids.begin(),o->second.ids.end(),id)==o->second.ids.end())o->second.ids.push_back(id);}
                 if(view!=e.view){e.view=view;put(uint32_t(k),id,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,view,VK_NULL_HANDLE);++tex_writes;}}};
-        if(walk){++walks;if(valid.size()!=POOL)valid.assign(POOL,0);
+        if(walk){++walks;if(valid.size()!=POOL)valid.assign(POOL,0);m.nn.assign(POOL,0);m.nn_list.clear();m.by_serial.clear();
             if(state.texture_pool.n>int32_t(POOL) && m.tex_n!=state.texture_pool.n)xbg_logf("NVN bindless: texture pool holds %d entries, the mirror (and the shaders' clamp) %u: ids >= %u read the last element",state.texture_pool.n,POOL,POOL);
             auto it=tt->begin();
             for(uint32_t id=0;id<POOL;id++){
                 while(it!=tt->end() && it->first<int(id))++it;
                 const RegisteredTexture *rec=it!=tt->end() && it->first==int(id) && id!=0 && (state.texture_pool.n<=0 || int(id)<state.texture_pool.n)?&it->second:nullptr;
-                visit(id,rec);}
-            m.ttable=tt;m.tex_n=state.texture_pool.n;m.submission=slot_serial;m.tex_epoch=epoch;}
-        else if(slot_serial==s0)for(uint32_t id:made)visit(id,lookup(id));   // only the new images: the rest of the mirror is current
+                visit(id,rec);if(rec)m.by_serial[rec->texture.serial].push_back(id);
+                const bool has=m.tex[0][id].im || m.tex[1][id].im;m.nn[id]=has;if(has)m.nn_list.push_back(id);}
+            m.ttable=tt;m.tex_n=state.texture_pool.n;m.submission=slot_serial;m.tex_epoch=epoch;m.reg_gen=tex_reg_gen;m.created_seen=created_base+created_serials.size();m.erased_seen=erased_base+erased_serials.size();m.reg_seen=reg_base+reg_ids.size();++full_walks;}
+        else if(slot_serial==s0){
+            auto track=[&](uint32_t id){const bool has=m.tex[0][id].im || m.tex[1][id].im;if(has && !m.nn[id])m.nn_list.push_back(id);m.nn[id]=has;};
+            if(fresh || m.check_gen!=memo_check_gen){   // content checks of the ids with images; dropped ones leave the list
+                size_t w=0;for(size_t i=0;i<m.nn_list.size();i++){const uint32_t id=m.nn_list[i];if(!m.nn[id])continue;visit(id,lookup(id));track(id);if(m.nn[id])m.nn_list[w++]=id;}m.nn_list.resize(w);}
+            for(uint64_t c=m.created_seen-created_base;c<created_serials.size();c++){auto f=m.by_serial.find(created_serials[c]);if(f!=m.by_serial.end())for(uint32_t id:f->second){visit(id,lookup(id));track(id);}}
+            m.created_seen=created_base+created_serials.size();
+            for(uint64_t c=m.erased_seen-erased_base;c<erased_serials.size();c++){auto f=m.by_serial.find(erased_serials[c]);if(f!=m.by_serial.end())for(uint32_t id:f->second){visit(id,lookup(id));track(id);}}
+            m.erased_seen=erased_base+erased_serials.size();
+            for(uint64_t c=m.reg_seen-reg_base;c<reg_ids.size();c++){const uint32_t id=reg_ids[c];if(id>=POOL)continue;const RegisteredTexture *rec=lookup(id);visit(id,rec);track(id);
+                if(rec){auto &v=m.by_serial[rec->texture.serial];if(std::find(v.begin(),v.end(),id)==v.end())v.push_back(id);}
+                if(valid.size()==POOL){view_t vv{};bool ov=false;valid[id]=rec && live(rec->texture) && shape_of(*rec,vv,ov)>=0;}}
+            m.reg_seen=reg_base+reg_ids.size();
+            for(uint32_t id:made){visit(id,lookup(id));track(id);}
+            if(fresh)m.submission=slot_serial;++inc_syncs;}
     }
     if(samp_dirty){
         static Image *dummy=new Image();   // sampler(): the image only feeds its error messages
@@ -3750,8 +3777,8 @@ void sync(VkCommandBuffer cmd,bool compute){
     // only when the mirror was current before them and the submission did not end meanwhile.
     if(tex_dirty || slot_serial==s0){m.check_gen=memo_check_gen;m.images_epoch=images_epoch;}
     const uint64_t dt=timing_clock()-t0;walk_ns+=dt;
-    if(syncs<=4 || (syncs&1023)==0)xbg_logf("NVN bindless sync #%llu slot=%u writes=%zu (tex total %llu, samplers total %llu, shape-less %llu, dead %llu, lazy-null %llu) tex_pool=%d samp_pool=%d registered=%zu/%zu %.2f ms (all syncs %.1f ms); ubo handles %llu (unreadable %llu, unregistered %llu) ssbo %llu (size from ubo %llu, pool rest %llu, null %llu); unmapped guest reads %llu",
-        (unsigned long long)syncs,slot_index,writes.size(),(unsigned long long)tex_writes,(unsigned long long)samp_writes,(unsigned long long)shape_null,(unsigned long long)dead,(unsigned long long)lazy_null,state.texture_pool.n,state.sampler_pool.n,tt->size(),stab->size(),dt/1e6,walk_ns/1e6,
+    if(syncs<=4 || (syncs&255)==0)xbg_logf("NVN bindless sync #%llu (full walks %llu: views %llu table %llu erased-log %llu n %llu reg-log %llu created-log %llu first %llu; incremental %llu) slot=%u writes=%zu (tex total %llu, samplers total %llu, shape-less %llu, dead %llu, lazy-null %llu) tex_pool=%d samp_pool=%d registered=%zu/%zu %.2f ms (all syncs %.1f ms); ubo handles %llu (unreadable %llu, unregistered %llu) ssbo %llu (size from ubo %llu, pool rest %llu, null %llu); unmapped guest reads %llu",
+        (unsigned long long)syncs,(unsigned long long)full_walks,(unsigned long long)why_walk[0],(unsigned long long)why_walk[1],(unsigned long long)why_walk[2],(unsigned long long)why_walk[3],(unsigned long long)why_walk[4],(unsigned long long)why_walk[5],(unsigned long long)why_walk[6],(unsigned long long)inc_syncs,slot_index,writes.size(),(unsigned long long)tex_writes,(unsigned long long)samp_writes,(unsigned long long)shape_null,(unsigned long long)dead,(unsigned long long)lazy_null,state.texture_pool.n,state.sampler_pool.n,tt->size(),stab->size(),dt/1e6,walk_ns/1e6,
         (unsigned long long)handle_reads,(unsigned long long)handle_misses,(unsigned long long)unregistered,(unsigned long long)ssbo_reads,(unsigned long long)ssbo_from_ubo,(unsigned long long)ssbo_from_pool,(unsigned long long)ssbo_null,(unsigned long long)guest_dead);
 }
 // Device shutdown: the images themselves go with the image cache.
@@ -5653,13 +5680,13 @@ extern "C" void xbg_game_set_frame(uint64_t frame){hud::frame.store(frame,std::m
 extern "C" double xbg_game_gpu_ms(uint64_t frame){const hud::Gpu &g=hud::gpu[frame%64];if(g.frame.load(std::memory_order_acquire)!=frame)return -1;return double(g.ns.load(std::memory_order_acquire))/1e6;}
 static void xbg_legacy_pool_add_now(void *p,size_t n){std::lock_guard<std::recursive_mutex> lock(mutex);need(p&&n,"Invalid NVN pool");pools[uintptr_t(p)]=n;cmd_range_lo=0;cmd_range_bytes=0;auto epoch=provenance.pool(uint64_t(p),true);provenance_log("POOL_ADD mem=%p bytes=%zu epoch=%llu",p,n,epoch);}
 static void xbg_legacy_pool_del_now(void *p){std::lock_guard<std::recursive_mutex> lock(mutex);provenance_log("POOL_DEL mem=%p epoch=%llu",p,provenance.epoch(uint64_t(p)));provenance.pool(uint64_t(p),false);{auto pit=pools.find(uintptr_t(p));if(pit!=pools.end())vcache::drop_pool(uintptr_t(p),pit->second);}pools.erase(uintptr_t(p));cmd_range_lo=0;cmd_range_bytes=0;}
-static void xbg_register_texture_now(const dpool_t *p,int id,const tex_t *t,const view_t *v){std::lock_guard<std::recursive_mutex> lock(mutex);need(p&&id>=0&&id<p->n&&t,"Invalid texture registration");auto &slot=textures[pool_key(p)][id];if(register_texture_record(slot,*t,v))++memo_bump[0];}
+static void xbg_register_texture_now(const dpool_t *p,int id,const tex_t *t,const view_t *v){std::lock_guard<std::recursive_mutex> lock(mutex);need(p&&id>=0&&id<p->n&&t,"Invalid texture registration");auto &slot=textures[pool_key(p)][id];if(register_texture_record(slot,*t,v)){++memo_bump[0];note_reg(id);}}
 static void xbg_register_sampler_now(const dpool_t *p,int id,const samp_par *s){std::lock_guard<std::recursive_mutex> lock(mutex);need(p&&id>=0&&id<p->n&&s,"Invalid sampler registration");auto &slot=samplers[pool_key(p)][id];if(memcmp(&slot,s,sizeof(*s))){++memo_epoch;++memo_bump[1];}slot=*s;}
 static void xbg_legacy_tex_release_now(tex_t *t){std::lock_guard<std::recursive_mutex> lock(mutex);if(t){
 #ifdef DM_GAME_ETERNAL
     bindless::released.insert(t->serial);   // its registration stays: keep the pool mirror off its freed memory
 #endif
-    auto i=images.find(t->serial);if(i!=images.end()){provenance_image("RELEASE",t,*i->second);retire_object(i->second);++memo_bump[2];}images.erase(t->serial);image_index_dirty=true;++images_epoch;++memo_check_gen;}}
+    auto i=images.find(t->serial);if(i!=images.end()){provenance_image("RELEASE",t,*i->second);retire_object(i->second);++memo_bump[2];note_erased(t->serial);}images.erase(t->serial);image_index_dirty=true;++images_epoch;++memo_check_gen;}}
 static void xbg_legacy_prog_release_now(prog_t *p){/* Immutable shader modules are keyed by original control digest, shared safely. */std::lock_guard<std::recursive_mutex> lock(mutex);if(p && p->serial)program_cache.erase(p->serial);}
 static void xbg_texture_invalidate_now(const tex_t *t){std::lock_guard<std::recursive_mutex> lock(mutex);if(t){auto i=images.find(t->serial);if(i!=images.end()){need(!i->second->gpu_written,"CPU invalidation of GPU-written texture needs explicit range merge");i->second->uploaded=false;}}}
 extern "C" void *xbg_host_command_memory(cmd_t *owner,size_t n){gfx_drain();std::lock_guard<std::recursive_mutex> lock(mutex);need(n<=64*1024*1024 && host_bytes+n<=256ull*1024*1024,"Host command memory cap reached; finalize handles before reusing");auto p=std::make_unique<uint8_t[]>(n);void *out=p.get();host_ranges[uintptr_t(out)]=n;host_segments.push_back({owner,std::move(p),n});host_bytes+=n;return out;}
@@ -5813,5 +5840,5 @@ extern "C" void xbg_present_texture(const win_t *window,const tex_t *texture){
     win_t w=*window;tex_t t=*texture;++gfx_presents_queued;
     gfx_enqueue([w,t]{xbg_present_texture_now(&w,&t);{std::lock_guard<std::mutex> l(gfx_job_mutex);--gfx_presents_queued;}gfx_idle_cv.notify_all();});}
 
-extern "C" void xbg_legacy_register_texture(int id,const tex_t *t,const view_t *v){std::lock_guard<std::recursive_mutex> l(mutex);need(id>=0&&t,"Invalid legacy texture registration");if(register_texture_record(legacy_textures[id],*t,v))++memo_bump[0];}
+extern "C" void xbg_legacy_register_texture(int id,const tex_t *t,const view_t *v){std::lock_guard<std::recursive_mutex> l(mutex);need(id>=0&&t,"Invalid legacy texture registration");if(register_texture_record(legacy_textures[id],*t,v)){++memo_bump[0];note_reg(id);}}
 extern "C" void xbg_legacy_register_sampler(int id,const samp_par *s){std::lock_guard<std::recursive_mutex> l(mutex);need(id>=0&&s,"Invalid legacy sampler registration");legacy_samplers[id]=*s;++memo_epoch;++memo_bump[1];}
