@@ -84,9 +84,15 @@ static void build(void) {
     const char *aas = getenv("DM_AA_STRENGTH");
     if (!(aas && atof(aas) <= 0)) { add("+set"); add("aa_DESIGN_override"); add("1"); }
 #else
-    // [ETERNAL] The boot video (Bink, idTech video thread) stalls "Initializing renderSystem media": skip it until the video path works.
-    // DM_ETERNAL_INTRO=1 keeps it (for debugging the video path).
-    { const char *iv = getenv("DM_ETERNAL_INTRO"); if (!(iv && *iv == '1')) { add("+set"); add("com_skipIntroVideo"); add("1"); } }
+    // [ETERNAL] Bink reads through its I/O thread / the stream file cache deadlocked the video job (the render thread waits a job that
+    // waits a Bink frame: boot video "Initializing renderSystem media", level-start cinematics after "Press A"); synchronous reads
+    // play it (LDPlayer: 1026 frames of the boot sequence). DM_ETERNAL_INTRO=0 skips the boot video.
+    add("+set"); add("bink_useIOThreadForBinkIO"); add("0"); add("+set"); add("bink_useStreamIo"); add("0");
+    // Still open on the phone: the video job waits the "video ready" event that the render thread's no-work handoff (main+0x32930ec,
+    // vtable 0x65b0088 slot 0x180) has just cleared, while the render thread waits that job list. Until it is fixed, Bink is off
+    // (bink_disable 1: boot video and level-start cinematics skipped, the game goes on); DM_ETERNAL_BINK=1 plays videos again.
+    { const char *bk = getenv("DM_ETERNAL_BINK"); if (!(bk && *bk == '1')) { add("+set"); add("bink_disable"); add("1"); add("+set"); add("com_skipIntroVideo"); add("1"); } }
+    { const char *iv = getenv("DM_ETERNAL_INTRO"); if (iv && *iv == '0') { add("+set"); add("com_skipIntroVideo"); add("1"); } }
 #endif
     const char *extra = getenv("DM_DOOM_ARGS");
     if (extra && *extra) {
