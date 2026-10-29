@@ -2535,6 +2535,7 @@ static void phys_share(pool_t *o) {
     void *fx = mmap(o->mem, o->size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
     munmap(tmp, o->size);
     if (fx != (void *)o->mem) die("physical pool %p+%#llx: MAP_FIXED of its memfd failed (errno %d): its storage is gone", (void *)o->mem, (unsigned long long)o->size, errno);
+    { extern void dm_alias_mark_shared(const void *p, size_t n); dm_alias_mark_shared(o->mem, o->size); }   // UnmapPhysicalMemory keeps it shared
     pthread_mutex_lock(&g_vp_mu);
     if (g_nps == g_cps && !(g_ps = realloc(g_ps, (size_t)(g_cps = g_cps ? 2 * g_cps : 64) * sizeof *g_ps))) die("physical pool table allocation failed");
     g_ps[g_nps++] = (struct pshare){o, o->mem, o->size, fd};

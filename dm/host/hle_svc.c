@@ -182,11 +182,24 @@ static void map_del_l(int i) { g_map[i] = g_map[--g_nmap]; }   // caller holds g
 // pages as Horizon does (a page unmapped with MADV_FREE can keep its old contents until the kernel reclaims it).
 static _Atomic uint64_t *g_alias_bits;
 static uint64_t *g_alias_exposed;   // one bit per host page ever opened (g_map_lock)
+static int memory_contains(uint64_t base, uint64_t capacity, uint64_t addr, uint64_t size);
+static uint64_t *g_alias_shared;    // [ETERNAL] one bit per host page an NVN physical pool put on a memfd (g_map_lock)
 static _Atomic int64_t g_alias_mapped;
 void doom_alias_init(void) {
     size_t pg = (size_t)getpagesize();
     if (!(g_alias_bits = calloc((g_alias_cap >> 18) + 1, sizeof *g_alias_bits))) die("alias region page bitmap calloc");
     if (!(g_alias_exposed = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_exposed))) die("alias exposure bitmap calloc");
+    if (!(g_alias_shared = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_shared))) die("alias shared bitmap calloc");
+}
+// [ETERNAL] hle_nvn's phys_share: [p, p+n) of the alias region is now a MAP_SHARED memfd that virtual pools alias. Unmapping such
+// pages must keep that mapping (a fresh private mapping would cut the aliases off), so they are zeroed with MADV_REMOVE instead.
+void dm_alias_mark_shared(const void *p, size_t n) {
+    uintptr_t a = (uintptr_t)p, pg = (uintptr_t)getpagesize();
+    if (!g_alias_shared || !n || !memory_contains((uintptr_t)g_alias, g_alias_cap, a, n)) return;
+    pthread_mutex_lock(&g_map_lock);
+    for (uintptr_t h = (a - (uintptr_t)g_alias) / pg, e = (a + n - 1 - (uintptr_t)g_alias) / pg; h <= e; ++h)
+        g_alias_shared[h >> 6] |= UINT64_C(1) << (h & 63);
+    pthread_mutex_unlock(&g_map_lock);
 }
 // [ETERNAL] ring of the last MapPhysicalMemory / UnmapPhysicalMemory calls: a crash inside the alias region names the calls that covered its page
 static struct { uint64_t a, n; int map; unsigned tid; } g_alias_ring[1024]; static _Atomic unsigned g_alias_ring_n;
@@ -469,9 +482,26 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
             // kernel reclaims them (and a page that once held a physical NVN pool stays a MAP_SHARED memfd mapping, where neither
             // advice zeroes it), so every MapPhysicalMemory of reused pages ran memset: 13% of the game's main thread on the phone, the
             // VAMM unmapping and mapping per frame. Fresh pages read as zero by themselves; their host pages are no longer "exposed".
-            if (!commit && mmap((void *)mlo, mhi - mlo, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == (void *)mlo) {
-                for (uintptr_t h = (mlo - (uintptr_t)g_alias) / pg, e = (mhi - (uintptr_t)g_alias) / pg; h < e; ++h)
-                    g_alias_exposed[h >> 6] &= ~(UINT64_C(1) << (h & 63));
+            // Pages an NVN physical pool put on a memfd (virtual pools alias them) keep that shared mapping: MADV_REMOVE punches the
+            // memfd pages out (zero in every view) and PROT_NONE closes them. DM_ALIAS_FRESH=0 restores PROT_NONE + MADV_FREE + memset.
+            static int fresh = -1; if (fresh < 0) { const char *e = getenv("DM_ALIAS_FRESH"); fresh = !e || atoi(e) != 0; }
+            if (!commit && fresh) {
+                uintptr_t h = (mlo - (uintptr_t)g_alias) / pg, e = (mhi - (uintptr_t)g_alias) / pg;
+                static _Atomic unsigned fallbacks;
+                while (h < e) {
+                    int sh = (g_alias_shared[h >> 6] >> (h & 63)) & 1; uintptr_t k = h + 1;
+                    while (k < e && (int)((g_alias_shared[k >> 6] >> (k & 63)) & 1) == sh) ++k;
+                    void *p = g_alias + h * pg; size_t n = (k - h) * pg;
+                    int ok = sh ? !madvise(p, n, MADV_REMOVE) && !mprotect(p, n, PROT_NONE)
+                                : mmap(p, n, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == p;
+                    if (ok) for (uintptr_t q = h; q < k; ++q) g_alias_exposed[q >> 6] &= ~(UINT64_C(1) << (q & 63));
+                    else {   // keep the old contract: closed, contents dropped lazily, zeroed by the next MapPhysicalMemory
+                        if (atomic_fetch_add(&fallbacks, 1) < 8) LOG("[mem] alias unmap %p+%#zx (%s): errno %d, PROT_NONE + MADV_FREE", p, n, sh ? "shared" : "private", errno);
+                        if (mprotect(p, n, PROT_NONE)) die("SVC %#x mprotect %p+%#zx errno=%d", num, p, n, errno);
+                        (void)madvise(p, n, MADV_FREE);
+                    }
+                    h = k;
+                }
             } else
 #endif
             {
