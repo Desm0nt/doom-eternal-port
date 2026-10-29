@@ -3641,7 +3641,12 @@ struct Conf{bool lazy=true,resident=true;int64_t budget=0,scan_budget=0,sub_byte
 const Conf &conf(){
     static const Conf c=[]{Conf c;auto num=[](const char *n,long long d){const char *e=getenv(n);return e && *e?strtoll(e,nullptr,0):d;};
         c.lazy=num("DM_GFX_BINDLESS_LAZY",1)!=0;c.resident=num("DM_GFX_BINDLESS_RESIDENT",1)!=0;
-        c.budget=std::max<long long>(num("DM_GFX_BINDLESS_MB",768),16)<<20;c.scan_budget=std::max<long long>(num("DM_GFX_BINDLESS_SCAN_MB",192),0)<<20;
+        // [ETERNAL] defaults by device memory: the 768 / 192 MB set for 8 GB D2R phones refused ~97k of 263k scanned material
+        // textures in Eternal's menu on a 16 GB phone (scan-only 185 MB): those ids sampled null (white / black blotches).
+        long long def_mb=768,def_scan=192;
+        {long long kb=0;if(FILE *m=fopen("/proc/meminfo","r")){char ln[128];while(fgets(ln,sizeof ln,m))if(sscanf(ln,"MemTotal: %lld kB",&kb)==1)break;fclose(m);}
+         if(kb>=11ll<<20){def_mb=2048;def_scan=1280;}else if(kb>=7ll<<20){def_mb=1024;def_scan=512;}}
+        c.budget=std::max<long long>(num("DM_GFX_BINDLESS_MB",def_mb),16)<<20;c.scan_budget=std::max<long long>(num("DM_GFX_BINDLESS_SCAN_MB",def_scan),0)<<20;
         if(c.scan_budget>c.budget)c.scan_budget=c.budget;
         c.sub_images=uint32_t(std::max<long long>(num("DM_GFX_BINDLESS_PER_SUB",24),1));c.sub_bytes=std::max<long long>(num("DM_GFX_BINDLESS_PER_SUB_MB",48),1)<<20;
         c.keep=uint32_t(std::max<long long>(num("DM_GFX_BINDLESS_KEEP",8),1));c.scan_words=uint32_t(std::min<long long>(std::max<long long>(num("DM_GFX_BINDLESS_SCAN_WORDS",16384),0),16384));
