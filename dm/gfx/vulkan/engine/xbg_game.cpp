@@ -89,6 +89,8 @@ __attribute__((weak)) float dm_bright_k(void);
 #include <condition_variable>
 #include <set>
 #include <dirent.h>
+#include <unwind.h>
+#include <dlfcn.h>
 #ifdef DM_GAME_ETERNAL   // [ETERNAL] textures in unbacked virtual pools have no CPU storage: no content checks
 #define ETERNAL_TEX_STORAGE_OK(t) ((t)->mem && (t)->pool && (t)->off>=0 && uint64_t((t)->off)<=(t)->pool->size && (t)->L.size<=(t)->pool->size-uint64_t((t)->off))
 #else
@@ -872,7 +874,12 @@ Slot &recording_slot(){
     return s;
 }
 // Submit the recording slot. With wait, block until all submitted work is done.
+extern int in_descriptors;
+static _Unwind_Reason_Code bt_step(struct _Unwind_Context *c,void *arg){auto *v=static_cast<std::vector<uintptr_t>*>(arg);v->push_back(_Unwind_GetIP(c));return v->size()<14?_URC_NO_REASON:_URC_END_OF_STACK;}
 void submit_slots(bool wait){
+    if(in_descriptors){static int n=0;if(n++<6){std::vector<uintptr_t> f;_Unwind_Backtrace(bt_step,&f);char line[900];int at=snprintf(line,sizeof line,"NVN submit inside descriptors() site=%d wait=%d bt:",sync_site,int(wait));
+        for(uintptr_t a:f){Dl_info di;if(dladdr((void*)a,&di)&&di.dli_fname)at+=snprintf(line+at,sizeof line-at," %s+%#lx",strrchr(di.dli_fname,'/')?strrchr(di.dli_fname,'/')+1:di.dli_fname,(unsigned long)(a-(uintptr_t)di.dli_fbase));if(at>800)break;}
+        xbg_logf("%s",line);}}
     Slot &s=slots[slot_index];
     if(s.recording){
         if(open_pass.cmd==s.cmd){unsigned saved=cur_op;cur_op=60;end_open_pass();cur_op=saved;}barrier_seq=0;
@@ -3464,7 +3471,8 @@ void sync(VkCommandBuffer cmd){
 void before_pass(VkCommandBuffer cmd){if(write_seq>barrier_seq)full_barrier(cmd);}
 } // namespace bindless
 #endif
-void descriptors(Descriptors &out,Commands &commands,bool compute){storage_images_bound.clear();
+int in_descriptors=0;   // [ETERNAL] diagnostics: a submission inside descriptors() invalidates its Descriptors / memo iterators
+void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc{InDesc(){++in_descriptors;}~InDesc(){--in_descriptors;}}in_desc_scope;storage_images_bound.clear();
 #ifdef DM_GAME_ETERNAL
     if(bindless::uses(compute))bindless::sync(commands.command);   // before the memo: a memo hit binds set 1 too
 #endif

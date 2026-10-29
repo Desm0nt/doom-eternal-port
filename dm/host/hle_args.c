@@ -83,6 +83,10 @@ static void build(void) {
     // weapon's SP aim assist data (work/research/aim_assist.md section 8). DM_AA_STRENGTH=0 keeps the game's (weak) MP-method assist.
     const char *aas = getenv("DM_AA_STRENGTH");
     if (!(aas && atof(aas) <= 0)) { add("+set"); add("aa_DESIGN_override"); add("1"); }
+#else
+    // [ETERNAL] The boot video (Bink, idTech video thread) stalls "Initializing renderSystem media": skip it until the video path works.
+    // DM_ETERNAL_INTRO=1 keeps it (for debugging the video path).
+    { const char *iv = getenv("DM_ETERNAL_INTRO"); if (!(iv && *iv == '1')) { add("+set"); add("com_skipIntroVideo"); add("1"); } }
 #endif
     const char *extra = getenv("DM_DOOM_ARGS");
     if (extra && *extra) {
