@@ -464,8 +464,20 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
             if ((mhi - hi) / 4096 != (uint64_t)alias_unmapped(hi - (uintptr_t)g_alias, mhi - hi)) mhi -= pg;
         }
         if (changed && mhi > mlo) {
+#ifdef DM_GAME_ETERNAL
+            // [ETERNAL] Unmap: a fresh private anonymous mapping instead of PROT_NONE + MADV_FREE. MADV_FREE keeps the old bytes until the
+            // kernel reclaims them (and a page that once held a physical NVN pool stays a MAP_SHARED memfd mapping, where neither
+            // advice zeroes it), so every MapPhysicalMemory of reused pages ran memset: 13% of the game's main thread on the phone, the
+            // VAMM unmapping and mapping per frame. Fresh pages read as zero by themselves; their host pages are no longer "exposed".
+            if (!commit && mmap((void *)mlo, mhi - mlo, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == (void *)mlo) {
+                for (uintptr_t h = (mlo - (uintptr_t)g_alias) / pg, e = (mhi - (uintptr_t)g_alias) / pg; h < e; ++h)
+                    g_alias_exposed[h >> 6] &= ~(UINT64_C(1) << (h & 63));
+            } else
+#endif
+            {
             if (mprotect((void *)mlo, mhi - mlo, commit ? PROT_READ | PROT_WRITE : PROT_NONE)) die("SVC %#x mprotect %p+%#zx errno=%d", num, (void *)a, size, errno);
             if (!commit) (void)madvise((void *)mlo, mhi - mlo, MADV_FREE);
+            }
         }
         if (commit && changed) alias_initialize(off, size);   // newly committed pages read as zero, as on Horizon
         if (g_flag.svc) LOG("%sPhysicalMemory %p+%#zx", commit ? "Map" : "Unmap", (void *)a, size);
