@@ -194,20 +194,26 @@ uint64_t last_attachment_trace=UINT64_MAX;
 struct Capture {
     std::string directory;FILE *trace=nullptr;uint64_t frame=0,bytes=0;
     unsigned events=0,skip=0,seen=0,maxev=16;bool active=false;
+    std::string match;bool matched=false;   // optional shader-key prefix: capture starts at the (skip+1)-th draw using it
     ~Capture(){if(trace)fclose(trace);}
 } capture;
-constexpr uint64_t capture_limit=64ull*1024*1024;
+uint64_t capture_limit=64ull*1024*1024;   // in-game capture: third number of gfx-capture-now (MiB) overrides it
 void capture_log(const char *format,...){
     if(!capture.trace)return;va_list args;va_start(args,format);vfprintf(capture.trace,format,args);va_end(args);fputc('\n',capture.trace);fflush(capture.trace);
 }
-bool capture_begin(const char *kind,uint64_t present){
-    capture.active=false;if(capture.trace && (capture.frame==present+1 || capture.frame==UINT64_MAX) && capture.seen++>=capture.skip)capture.active=capture.events<capture.maxev;
+bool capture_begin(const char *kind,uint64_t present,const char *vs=nullptr,const char *ps=nullptr){
+    capture.active=false;if(!capture.trace || !(capture.frame==present+1 || capture.frame==UINT64_MAX))return false;
+    if(!capture.match.empty() && !capture.matched){
+        auto hit=[](const char *k){return k && !std::strncmp(k,capture.match.c_str(),capture.match.size());};
+        if(!hit(vs) && !hit(ps))return false;if(capture.seen++<capture.skip)return false;capture.matched=true;
+    } else if(capture.match.empty() && capture.seen++<capture.skip)return false;
+    capture.active=capture.events<capture.maxev;
     if(capture.active){++capture.events;capture_log("EVENT frame=%llu event=%u kind=%s",(unsigned long long)capture.frame,capture.events,kind);}
     return capture.active;
 }
 void capture_data(const char *label,const void *data,size_t bytes){
     if(!capture.active || !bytes)return;
-    if(bytes>capture_limit-capture.bytes){capture_log("SKIP label=%s bytes=%zu reason=64MiB-budget",label,bytes);return;}
+    if(bytes>capture_limit-capture.bytes){capture_log("SKIP label=%s bytes=%zu reason=budget",label,bytes);return;}
     char leaf[256];snprintf(leaf,sizeof(leaf),"f%llu-e%u-%s.bin",(unsigned long long)capture.frame,capture.events,label);
     std::string path=capture.directory+"/"+leaf;FILE *file=fopen(path.c_str(),"wb");
     if(!file){capture_log("IO_ERROR file=%s",leaf);return;}
@@ -1688,17 +1694,21 @@ void capture_image(Image &im,const view_t *view,const char *role){
     if(!capture.active)return;
     uint32_t base=view&&view->set_levels?view->base_level:0,levels=view&&view->set_levels?view->nlevels:im.levels;
     uint32_t layer=view&&view->set_layers?view->min_layer:0,layers=view&&view->set_layers?view->nlayers:im.layers;
+    if(!levels && base<im.levels)levels=im.levels-base;if(!layers && layer<im.layers)layers=im.layers-layer;   // NVN count 0 = all from the base
     capture_log("IMAGE role=%s serial=%llu image=%p source=%p sourceBytes=%llu format=%#x vk=%u extent=%ux%ux%u levels=%u baseMip=%u count=%u baseLayer=%u layers=%u layout=%u uploaded=%u gpuWritten=%u",role,(unsigned long long)im.source.serial,(void*)im.image,im.source.mem,(unsigned long long)im.source.L.size,im.source.d.format,unsigned(im.fmt),im.width,im.height,im.depth,im.levels,base,levels,layer,layers,unsigned(im.layout),im.uploaded,im.gpu_written);
     if(im.samples!=VK_SAMPLE_COUNT_1_BIT || im.layout==VK_IMAGE_LAYOUT_UNDEFINED){capture_log("SKIP role=%s reason=uninitialized-or-multisample",role);return;}
     if(base>=im.levels || levels>im.levels-base || layer>=im.layers || layers>im.layers-layer){capture_log("SKIP role=%s reason=invalid-view",role);return;}
     unsigned subresources=0;
-    for(uint32_t l=layer;l<layer+layers;l++)for(uint32_t m=base;m<base+levels;m++){
+    // A layered or mipped view larger than 16 subresources (cube arrays, mip chains of arrays) keeps only its base mip of the
+    // first 12 layers: enough to see what a lighting or shadow pass actually read.
+    uint32_t mips=levels;if(uint64_t(levels)*layers>16){mips=1;layers=std::min(layers,12u);}
+    for(uint32_t l=layer;l<layer+layers;l++)for(uint32_t m=base;m<base+mips;m++){
         if(++subresources>16){capture_log("SKIP role=%s reason=16-subresource-limit",role);return;}
         uint32_t w=std::max(1u,im.width>>m),h=std::max(1u,im.height>>m),z=std::max(1u,im.depth>>m);
         VkImageAspectFlags plane=im.aspects&VK_IMAGE_ASPECT_DEPTH_BIT?VK_IMAGE_ASPECT_DEPTH_BIT:im.aspects;
         uint32_t bpp=im.bpp;if(plane==VK_IMAGE_ASPECT_DEPTH_BIT){xbg_depth_format f;if(xbg_depth_format_info(im.source.d.format,&f)){capture_log("SKIP reason=unknown-depth-format");return;}bpp=im.source.d.format==0x32 && depth16_as_d24?4:f.depth_bytes;}
         uint64_t bytes=uint64_t(w)*h*z*bpp;
-        if(!bytes || bytes>capture_limit-capture.bytes){capture_log("SKIP role=%s mip=%u layer=%u bytes=%llu reason=64MiB-budget",role,m,l,(unsigned long long)bytes);continue;}
+        if(!bytes || bytes>capture_limit-capture.bytes){capture_log("SKIP role=%s mip=%u layer=%u bytes=%llu reason=budget",role,m,l,(unsigned long long)bytes);continue;}
         Buffer buffer=readback_buffer(size_t(bytes));Commands command;VkImageLayout saved=im.layout;
         im.transition(command.command,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);VkBufferImageCopy region{};region.imageSubresource={plane,m,l,1};region.imageExtent={w,h,z};
         region.bufferOffset=buffer.offset;vkCmdCopyImageToBuffer(command.command,im.image,im.layout,buffer.buffer,1,&region);
@@ -1718,10 +1728,11 @@ FILE *draw_log_fp=nullptr;unsigned draw_log_n=0;
 uint64_t present_count_for_capture=0;
 void debug_dump_frame(const tex_t *presented){
     {static uint64_t tk=0;if(((++tk)%30)==0){std::string dir=cfg.shader_directory;size_t cut=dir.find_last_of('/');if(cut!=std::string::npos)dir.resize(cut);
-        const std::string trig=dir+"/gfx-capture-now";if(FILE *t=fopen(trig.c_str(),"rb")){unsigned sk=0,mx=16;if(fscanf(t,"%u %u",&sk,&mx)<1)sk=0;fclose(t);remove(trig.c_str());
+        const std::string trig=dir+"/gfx-capture-now";if(FILE *t=fopen(trig.c_str(),"rb")){unsigned sk=0,mx=16,mb=64;char key[64]={};if(fscanf(t,"%u %u %u %63s",&sk,&mx,&mb,key)<1)sk=0;fclose(t);capture_limit=uint64_t(std::max(1u,mb))<<20;
+            capture.match=key;capture.matched=false;remove(trig.c_str());
             const std::string out=dir+"/capture";mkdir(out.c_str(),0775);if(capture.trace)fclose(capture.trace);capture.trace=fopen((out+"/capture.txt").c_str(),"wb");capture.directory=out;
             capture.frame=UINT64_MAX;capture.bytes=0;capture.events=0;capture.seen=0;capture.skip=sk;capture.maxev=mx;capture.active=false;
-            xbg_logf("NVN in-game capture: next frame, skip %u events, capture %u -> %s",sk,mx,out.c_str());}}}
+            xbg_logf("NVN in-game capture: next frame, skip %u %s, capture %u, budget %u MiB -> %s",sk,key[0]?key:"events",mx,mb,out.c_str());}}}
 
     if(draw_log_fp){fprintf(draw_log_fp,"PRESENT serial=%llu\n",presented?(unsigned long long)presented->serial:0ull);fclose(draw_log_fp);draw_log_fp=nullptr;}
     static uint64_t tick=0;if((++tick)%30)return;
@@ -3399,6 +3410,20 @@ bool desc_abandon(Descriptors &out){
 // Fast path (iOS: samplers fetched directly instead of re-deriving per draw): raw NVN parameters +
 // view format -> VkSampler, before the full conversion/validation below.
 VkSampler sampler_slow(const samp_par &p,Image &im,VkFormat viewed,bool integer_border);
+// Depth compare follows the instruction, not the NVN sampler. Maxwell applies the TSC's depth compare only in TEX.DC; id Tech 7
+// pairs compare samplers with colour textures in plain samples (bindless pool samplers, view RGBA8 in the log). Vulkan allows a
+// compare sampler only with Dref instructions: Adreno takes the compare from the sampler state and compares a plain sample against
+// whatever sits in the next coordinate register (0/1 texels: posterized lighting, flat white / black patches). So: pool sampler
+// arrays (no shader samples Dref through them, checked over all 3758 retail bundles) and non-depth bindings get compare off, depth
+// (Dref) bindings get it on. DM_GFX_COMPARE_BY_USE=0 restores the sampler's own mode.
+inline void compare_for_use(samp_par &p,bool dref){
+    static const int on=[]{const char *e=getenv("DM_GFX_COMPARE_BY_USE");int v=e?atoi(e):1;xbg_logf("NVN DM_GFX_COMPARE_BY_USE=%d",v);return v;}();
+    if(!on)return;
+    static std::atomic<unsigned> dropped{0},forced{0};
+    if(dref && !p.cmp_mode){p.cmp_mode=1;if(p.cmp_func<2 || p.cmp_func>8)p.cmp_func=4;   // NVN NEVER / unset -> LEQUAL
+        if(forced++<8)xbg_logf("NVN sampler: Dref binding with a non-compare sampler: compare on (func %u)",unsigned(p.cmp_func));}
+    else if(!dref && p.cmp_mode){p.cmp_mode=0;if(dropped++<4)xbg_logf("NVN sampler: compare sampler in a plain sample: compare off (func %u)",unsigned(p.cmp_func));}
+}
 VkSampler sampler(const samp_par &input,Image &im,VkFormat viewed,bool integer_border){
 #ifdef DM_GAME_DOOM
     // [DOOM] Integer views (stencil texturing, integer formats) cannot be filtered linearly in Vulkan: NVN ignores the filter there, do the same
@@ -4045,7 +4070,7 @@ void sync(VkCommandBuffer cmd,bool compute){
         auto it=stab->begin();const bool rebuild=m.cache_gen!=cache_gen;
         for(uint32_t id=0;id<POOL;id++){
             while(it!=stab->end() && it->first<int(id))++it;
-            const samp_par &p=it!=stab->end() && it->first==int(id) && id!=0?it->second:def;
+            samp_par p=it!=stab->end() && it->first==int(id) && id!=0?it->second:def;compare_for_use(p,false);
             if(!rebuild && m.samp[id] && !memcmp(&m.par[id],&p,sizeof p))continue;
             VkSampler s=sampler(p,*dummy,VK_FORMAT_R8G8B8A8_UNORM,false);m.par[id]=p;
             if(s!=m.samp[id] || rebuild){m.samp[id]=s;put(SAMP,id,VK_DESCRIPTOR_TYPE_SAMPLER,VK_NULL_HANDLE,s);++samp_writes;}}
@@ -4402,7 +4427,8 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
                         else{auto sp=samplers.find(pool_key(&state.sampler_pool));auto &table=sp==samplers.end()?legacy_samplers:sp->second;auto sa=table.find(sid);
                             if(sa!=table.end())parameters=sa->second;
                             else if(from_ubo){static unsigned told=0;if(told++<16)xbg_logf("NVN bindless: shader %s binding=%u handle=%#llx names unregistered sampler id=%d: default sampler",shader.key.c_str(),b.binding,(unsigned long long)handle,sid);parameters.ws=parameters.wt=parameters.wr=7;parameters.aniso=1;parameters.cmp_func=1;}
-                            else xbg_fatalf("Unregistered sampler id=%d",sid);}ii.sampler=sampler(parameters,im,im.view_format(registered.has_view?&registered.view:nullptr),((b.flags>>16)&3)!=0);if(capture.active)capture_log("SAMPLER st=%u binding=%u sid=%d samplerSlot=%u min=%u mag=%u wrap=%u/%u/%u lod=%g/%g bias=%g",st,b.binding,sid,b.sampler_slot,parameters.minf,parameters.magf,parameters.ws,parameters.wt,parameters.wr,parameters.lod_min,parameters.lod_max,parameters.lod_bias);}
+                            else xbg_fatalf("Unregistered sampler id=%d",sid);}
+                        compare_for_use(parameters,b.type==VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && ((b.flags>>14)&1));ii.sampler=sampler(parameters,im,im.view_format(registered.has_view?&registered.view:nullptr),((b.flags>>16)&3)!=0);if(capture.active)capture_log("SAMPLER st=%u binding=%u sid=%d samplerSlot=%u min=%u mag=%u wrap=%u/%u/%u lod=%g/%g bias=%g",st,b.binding,sid,b.sampler_slot,parameters.minf,parameters.magf,parameters.ws,parameters.wt,parameters.wr,parameters.lod_min,parameters.lod_max,parameters.lod_bias);}
                     if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && alias_log>0){static std::set<std::pair<uint64_t,std::string>> seen;if(seen.insert({texture.serial,shader.key}).second)xbg_logf("NVN storage-image bind shader=%s serial=%llu fmt=%#x %ux%u flags=%#x",shader.key.c_str(),(unsigned long long)texture.serial,texture.d.format,im.width,im.height,texture.d.flags);}
                     if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)storage_images_bound.push_back(&im);   // marked written after the draw / dispatch
                     if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE){VkFormat viewed=im.view_format(registered.has_view?&registered.view:nullptr);if(!(im.usage&VK_IMAGE_USAGE_STORAGE_BIT))xbg_fatalf("NVN storage image without IMAGE flag serial=%llu format=%#x flags=%#x",(unsigned long long)texture.serial,texture.d.format,texture.d.flags);const VkFormatProperties &fp=format_properties(viewed);need(fp.optimalTilingFeatures&VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT,"Format not usable as storage image");
@@ -4854,7 +4880,7 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
         quad_indexed={triangles.primitive,triangles.index_type,triangles.count,triangles.base_vertex,triangles.base_instance,triangles.instances,triangles.index_address};
         prim=4;first=0;count=triangles.count;indexed=&quad_indexed;
     }
-    if(capture_begin("draw",stats.presents))capture_log("DRAW number=%llu vs=%s ps=%s prim=%d first=%d count=%d indexed=%u instances=%u baseInstance=%u baseVertex=%d",(unsigned long long)stats.draws.load(),state.shader[0]->key.c_str(),state.shader[4]?state.shader[4]->key.c_str():"none",prim,first,count,indexed!=nullptr,indexed?indexed->instances:instances,indexed?indexed->base_instance:first_instance,indexed?indexed->base_vertex:0);
+    if(capture_begin("draw",stats.presents,state.shader[0]->key.c_str(),state.shader[4]?state.shader[4]->key.c_str():nullptr))capture_log("DRAW number=%llu vs=%s ps=%s prim=%d first=%d count=%d indexed=%u instances=%u baseInstance=%u baseVertex=%d",(unsigned long long)stats.draws.load(),state.shader[0]->key.c_str(),state.shader[4]?state.shader[4]->key.c_str():"none",prim,first,count,indexed!=nullptr,indexed?indexed->instances:instances,indexed?indexed->base_instance:first_instance,indexed?indexed->base_vertex:0);
     double ui_uy=0,ui_vs=1;g_ui_moff=0;g_ui_moff_addr=0;
     if(g_ui_rect_fn && orig_count==4 && state.shader[0]->inputs.size()==2 && state.stream[0].stride==20){double uh=1;g_ui_rect_fn(&ui_uy,&uh);
         if(uh>0 && uh<1){if(ui_cover_all(uh))ui_vs=1/uh;else if(ui_uy>0){auto u=state.ub[0][0];if(u.address && u.size>=64 && u.size<=4096){g_ui_moff=2*ui_uy;g_ui_moff_addr=u.address;}}}
@@ -5000,7 +5026,8 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
     else if(d.needs_writeback() || capture.active){unsigned saved=cur_op;cur_op=62;end_open_pass();full_barrier(c.command);cur_op=saved;VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;vkCmdPipelineBarrier(c.command,VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&barrier,0,nullptr,0,nullptr);}
     DRAW_MARK(7);
     {DRAW_SCOPE(Writeback);if(capture.active){if(d.needs_writeback())gpu_sync(perf.sync_writeback);d.writeback();}else d.defer_writeback();}stats.draws.fetch_add(1,std::memory_order_relaxed);DRAW_MARK(8);   // diagnostics only: a seq_cst add (LDADDAL) waits for every earlier store, ~2.7% of the render thread
-    if(capture.active){capture_pass(p);d.capture_read_images();capture.active=false;}
+    // the outputs' readbacks gpu_sync: that can recycle the slot and clear d's input list, so keep a copy first
+    if(capture.active){auto inputs=d.capture_inputs;capture_pass(p);for(auto &i:inputs)capture_image(*i.image,i.has_view?&i.view:nullptr,i.label.c_str());capture.active=false;}
 }
 // 3D 画面加亮（iOS dm/gfx/nvn/nvn_mtl.m bright_lut 的 Vulkan 版；#112 vickwv fe7b655 在 Android 上做过同样的移植）：游戏每帧用
 // 计算着色器 552f45c348a61b86 算色调映射的 32^3 调色表；那次派发之后把表拷一份，用 xbg_bright_lut.comp 按宿主 dm_bright_k() 给的
