@@ -512,6 +512,12 @@ static void thr_bt(thr_t *t) {
         for (int k = 0; k < 64 && fp && nf < 20 && p < (int)sizeof line - 40; k++) {
             module_t *m = module_of((void *)lr);
             if (m) { p += snprintf(line + p, sizeof line - p, " %s+%#llx", m->name, lr - (uint64_t)m->base); nf++; }
+#ifdef DM_GAME_ETERNAL
+            else {   // [ETERNAL] host frames too (a guest thread blocked inside an NVN / HLE call on its big host stack): libdm.so+offset
+                Dl_info di; uint64_t a = lr & 0x0000FFFFFFFFFFFFull;   // strip pointer-authentication bits
+                if (a && dladdr((void *)a, &di) && di.dli_fname && strstr(di.dli_fname, "libdm")) { p += snprintf(line + p, sizeof line - p, " libdm.so+%#llx", (unsigned long long)(a - (uint64_t)di.dli_fbase)); nf++; }
+            }
+#endif
             uint64_t fr[2]; vm_size_t g2 = 0;
             if (vm_read_overwrite(mach_task_self(), fp, 16, (vm_address_t)fr, &g2) || g2 != 16 || fr[0] <= fp) break;
 #ifndef DM_GAME_DOOM   // [DOOM] D2R job-pool wait diagnostics (main+0x132db30 / 0x14f08d8): wait_fp stays 0, the whole dump block is skipped

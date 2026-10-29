@@ -88,6 +88,13 @@ __attribute__((weak)) float dm_bright_k(void);
 #include <deque>
 #include <condition_variable>
 #include <set>
+#include <dirent.h>
+#ifdef DM_GAME_ETERNAL   // [ETERNAL] textures in unbacked virtual pools have no CPU storage: no content checks
+#define ETERNAL_TEX_STORAGE_OK(t) ((t)->mem && (t)->pool && (t)->off>=0 && uint64_t((t)->off)<=(t)->pool->size && (t)->L.size<=(t)->pool->size-uint64_t((t)->off))
+#else
+#define ETERNAL_TEX_STORAGE_OK(t) true
+#endif
+#include <algorithm>
 
 // Flags of the NVN memory pool that holds a guest range (dm/gfx/nvn/hle_nvn.c), or -1. Weak: hosts without it keep every
 // storage writeback.
@@ -2077,7 +2084,7 @@ Image &get_image_slow(const tex_t *t,bool upload){CPU_SCOPE(Image);
         // Textures unchanged for 4 checks are re-verified every 16th submission (staggered). With tex_dirty the 4th unchanged
         // check write-protects a tracked texture instead (protect and stamp before the hash), and the tracker answers from then
         // on: protecting at upload faulted ~40k times per level load on the Redmi, as the loader went on writing those pages.
-        else if(im.stable_checks<4 || ((stats.submissions+t->serial)&15)==0){
+        else if(ETERNAL_TEX_STORAGE_OK(t) && (im.stable_checks<4 || ((stats.submissions+t->serial)&15)==0)){
             const bool track=tex_dirty && im.stable_checks==3 && !ab_off("texdirty") && nvn_dirty_tracked && nvn_dirty_protect && nvn_dirty_now && nvn_dirty_since && nvn_dirty_tracked(t->mem,t->L.size);
             uint64_t stamp=0;if(track){nvn_dirty_protect(t->mem,t->L.size);stamp=nvn_dirty_now();}
             big_hash_note(im,t,"untracked");hash_site=1;uint64_t hash=hash_memory(t->mem,t->L.size);hash_site=0;if(hash!=im.cpu_hash){im.uploaded=false;im.stable_checks=0;}else{++im.stable_checks;if(track){im.dirty_stamp=im.dirty_seen=stamp;++tex_dirty_tracked;}}}
@@ -2300,7 +2307,11 @@ void quad_rewrite(std::vector<uint32_t> &words,uint32_t stage,const char *key,co
 // Shaders whose pipeline crashed the driver's compiler (pipeguard below) are retried in the lone-lane form before they are
 // skipped: gfx-lone-lane (next to gfx-pipe-skip) lists them, one key per line.
 std::atomic<uint64_t> lone_rewrites{0};
-namespace pipeguard{void load();}
+namespace pipeguard{void load();
+#ifdef DM_GAME_ETERNAL
+std::string gkey(const std::string *const *keys,unsigned n);bool gskipped(const std::string &k);void gbegin(const std::string &k);void gend();void gload();
+#endif
+}
 std::mutex lone_mutex;std::unordered_set<std::string> lone_keys;bool lone_loaded=false;
 bool lone_forced(const char *key){
     pipeguard::load();std::lock_guard<std::mutex> g(lone_mutex);
@@ -2753,7 +2764,16 @@ bool build(const Rec &rec){
     VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};dy.flags=r.u();uint32_t nd=r.u();if(nd>64)return false;std::vector<VkDynamicState> ds(nd);for(auto &x:ds)x=VkDynamicState(r.u());dy.dynamicStateCount=nd;dy.pDynamicStates=ds.data();
     if(r.bad || r.i!=r.n)return false;
     ci.stageCount=ns;ci.pStages=st;ci.pVertexInputState=&v;ci.pInputAssemblyState=&a;ci.pTessellationState=ht?&t:nullptr;ci.pViewportState=&vp;ci.pRasterizationState=&rs;ci.pMultisampleState=&m;ci.pDepthStencilState=&d;ci.pColorBlendState=&b;ci.pDynamicState=&dy;ci.layout=layout;ci.renderPass=pass;
-    uint64_t c0=timing_clock();VkPipeline pl;if(vkCreateGraphicsPipelines(cfg.device,pipeline_cache,1,&ci,nullptr,&pl)!=VK_SUCCESS)return false;
+#ifdef DM_GAME_ETERNAL
+    std::string gk;{const std::string *ks[5]={};for(uint32_t i=0;i<ns && i<5;i++)ks[i]=&rec.keys[i];gk=pipeguard::gkey(ks,ns<5?ns:5);}
+    if(pipeguard::gskipped(gk))return false;
+    pipeguard::gbegin(gk);
+#endif
+    uint64_t c0=timing_clock();VkPipeline pl;VkResult made_=vkCreateGraphicsPipelines(cfg.device,pipeline_cache,1,&ci,nullptr,&pl);
+#ifdef DM_GAME_ETERNAL
+    pipeguard::gend();
+#endif
+    if(made_!=VK_SUCCESS)return false;
     if(timing_clock()-c0>=compile_ns)++compiled;
     std::string bytes(reinterpret_cast<const char*>(rec.words.data()),rec.words.size()*4);
     std::lock_guard<std::mutex> l(mu);if(!ready.emplace(bytes,pl).second)vkDestroyPipeline(cfg.device,pl,nullptr);return true;
@@ -2869,7 +2889,11 @@ void load(){
         // It takes two boots in a row dying on the same shader: once may just be the process being killed during those milliseconds.
         if(got){line[strcspn(line,"\r\n")]=0;const std::string suspect=base()+"/gfx-pipe-suspect";char prev[128]={0};
             if(FILE *g=fopen(suspect.c_str(),"rb")){if(!fgets(prev,sizeof prev,g))*prev=0;fclose(g);prev[strcspn(prev,"\r\n")]=0;}
+#ifdef DM_GAME_ETERNAL   // [ETERNAL] bring-up: one dead boot is enough (many new shaders; two boots per key per step is too slow)
+            if(*line){remove(suspect.c_str());record(line,"crashed the driver's shader compiler");}
+#else
             if(*line && !strcmp(line,prev)){remove(suspect.c_str());record(line,"crashed the driver's shader compiler on two boots");}
+#endif
             else if(*line){if(FILE *g=fopen(suspect.c_str(),"wb")){fprintf(g,"%s\n",line);fclose(g);}xbg_logf("NVN compute shader %s was being built when the last boot ended",line);}}}
     // Adreno 750 这一族上流体模拟的累加着色器每次都让编译器崩（#123、#153 两台机器），不必先崩两次。
     // On the Adreno 750 family the fluid-simulation accumulate shader crashes the compiler every time (#123, #153, two phones);
@@ -2886,6 +2910,27 @@ bool skipped(const std::string &key){load();if(!skip.count(key))return false;if(
 std::unordered_set<std::string> proven;bool marking=false;
 void begin(const std::string &key){marking=!proven.count(key);if(marking)if(FILE *f=fopen((base()+"/gfx-pipe-inflight").c_str(),"wb")){fprintf(f,"%s\n",key.c_str());fclose(f);}}
 void end(const std::string &key,bool ok){if(!marking)return;marking=false;remove((base()+"/gfx-pipe-inflight").c_str());if(ok)proven.insert(key);}
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL] Graphics pipelines too: the Adreno compiler segfaulted while building one (libllvm-qgl.so, menu shell load). Every
+// graphics build writes its sorted stage keys ("k1+k2") to gfx-gpipe-inflight-<tid> (builds run on several threads: draw path and
+// warm-up workers) and removes it afterwards; a file left by a dead boot puts that combination into gfx-gpipe-skip, and draws with
+// it are skipped from then on (the warm-up does not build it). Deleting gfx-gpipe-skip restores them.
+std::mutex gmu;std::unordered_set<std::string> gskip;bool gloaded=false;std::atomic<size_t> gskip_n{0};
+std::string gkey(const std::string *const *keys,unsigned n){std::vector<std::string> v;for(unsigned i=0;i<n;i++)if(keys[i])v.push_back(*keys[i]);std::sort(v.begin(),v.end());std::string k;for(auto &x:v){if(!k.empty())k+='+';k+=x;}return k;}
+void gload(){
+    std::lock_guard<std::mutex> l(gmu);if(gloaded)return;gloaded=true;const std::string dir=base();char line[512];
+    if(FILE *f=fopen((dir+"/gfx-gpipe-skip").c_str(),"rb")){while(fgets(line,sizeof line,f)){line[strcspn(line,"\r\n")]=0;if(*line)gskip.insert(line);}fclose(f);}
+    if(DIR *d=opendir(dir.c_str())){while(dirent *e=readdir(d)){if(strncmp(e->d_name,"gfx-gpipe-inflight-",19))continue;const std::string path=dir+"/"+e->d_name;
+        if(FILE *f=fopen(path.c_str(),"rb")){if(fgets(line,sizeof line,f)){line[strcspn(line,"\r\n")]=0;if(*line && gskip.insert(line).second){
+            if(FILE *g=fopen((dir+"/gfx-gpipe-skip").c_str(),"ab")){fprintf(g,"%s\n",line);fclose(g);}xbg_logf("NVN graphics pipeline %s was being built when the last boot ended: its draws are skipped from now on (gfx-gpipe-skip)",line);}}
+            fclose(f);}remove(path.c_str());}closedir(d);}
+    gskip_n=gskip.size();if(!gskip.empty())xbg_logf("NVN graphics pipelines skipped=%zu (gfx-gpipe-skip)",gskip.size());
+}
+bool gskipped(const std::string &k){gload();if(!gskip_n)return false;std::lock_guard<std::mutex> l(gmu);return gskip.count(k)!=0;}
+std::string gpath(){return base()+"/gfx-gpipe-inflight-"+std::to_string(gettid());}
+void gbegin(const std::string &k){gload();if(FILE *f=fopen(gpath().c_str(),"wb")){fprintf(f,"%s\n",k.c_str());fclose(f);}}
+void gend(){remove(gpath().c_str());}
+#endif
 }
 void pipeline_lookup(PipelineLease &out,const XbgPipelineKey &key,bool cacheable,const VkGraphicsPipelineCreateInfo *graphics,const VkComputePipelineCreateInfo *compute,bool may_skip=false){
     static std::string bytes;bytes.clear();   // reused key buffer (graphics thread only)
@@ -2898,7 +2943,15 @@ void pipeline_lookup(PipelineLease &out,const XbgPipelineKey &key,bool cacheable
     if(graphics && cacheable && warm::take(bytes,out.pipeline)){++warm::hits;}
     // A draw that may be skipped gets no pipeline while its build is queued (warm::async_request); it is not cached.
     else if(graphics && cacheable && may_skip && warm::async_request(*graphics,key,bytes)){out.pipeline=VK_NULL_HANDLE;out.transient=true;++warm::async_skips;return;}
-    else if(graphics){uint64_t t0=timing_clock();VkGraphicsPipelineCreateInfo g=*graphics;if(pipe_stats)g.flags|=VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;VK(vkCreateGraphicsPipelines(cfg.device,pipeline_cache,1,&g,nullptr,&out.pipeline));if(pipe_stats)pstat_log(out.pipeline);uint64_t dt=timing_clock()-t0;if(dt>=compile_ns)++pipelines_unsaved;++warm::creates;warm::create_ns+=dt;++hud::pipelines;hud::pipeline_ns+=dt;warm::create_max_ns=std::max(warm::create_max_ns,dt);if(cacheable)warm::record(*graphics,key);}
+    else if(graphics){uint64_t t0=timing_clock();VkGraphicsPipelineCreateInfo g=*graphics;if(pipe_stats)g.flags|=VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
+#ifdef DM_GAME_ETERNAL
+        {const std::string *ks[5];for(unsigned i=0;i<5;i++)ks[i]=state.shader[i]?&state.shader[i]->key:nullptr;pipeguard::gbegin(pipeguard::gkey(ks,5));}
+#endif
+        VK(vkCreateGraphicsPipelines(cfg.device,pipeline_cache,1,&g,nullptr,&out.pipeline));
+#ifdef DM_GAME_ETERNAL
+        pipeguard::gend();
+#endif
+if(pipe_stats)pstat_log(out.pipeline);uint64_t dt=timing_clock()-t0;if(dt>=compile_ns)++pipelines_unsaved;++warm::creates;warm::create_ns+=dt;++hud::pipelines;hud::pipeline_ns+=dt;warm::create_max_ns=std::max(warm::create_max_ns,dt);if(cacheable)warm::record(*graphics,key);}
     else{uint64_t t0=timing_clock();VkComputePipelineCreateInfo cc=*compute;if(pipe_stats)cc.flags|=VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;const std::string &shader_key=state.shader[5]->key;pipeguard::begin(shader_key);const VkResult made=vkCreateComputePipelines(cfg.device,pipeline_cache,1,&cc,nullptr,&out.pipeline);pipeguard::end(shader_key,made==VK_SUCCESS);if(made!=VK_SUCCESS){char why[64];snprintf(why,sizeof why,"failed to build (result=%d)",int(made));pipeguard::record(shader_key,why);out.pipeline=VK_NULL_HANDLE;out.transient=true;return;}++pipelines_unsaved;++hud::pipelines;hud::pipeline_ns+=timing_clock()-t0;if(pipe_stats)pstat_log(out.pipeline);}
     if(!cacheable){out.transient=true;return;}
     if(pipeline_objects.size()==pipeline_object_limit){
@@ -3338,6 +3391,7 @@ int shape_of(const RegisteredTexture &r,view_t &v,bool &override_view){
         v.set_target=1;v.target=1;v.set_layers=1;v.min_layer=first;v.nlayers=1;override_view=true;return TEX2D;}
     return -1;
 }
+uint64_t lazy_null=0;   // [ETERNAL] mirror entries left null because their texture has no image yet
 void sync(VkCommandBuffer cmd){
     need(available,"Bindless pool arrays without descriptor indexing");Mirror &m=mirror[slot_index];
     if(!m.set){
@@ -3376,6 +3430,11 @@ void sync(VkCommandBuffer cmd){
                 // A changed registration, a recreated image, or a new submission (get_image's per-submission content check).
                 const bool same=e.record==rec && e.revision==rec->revision && e.serial==rec->texture.serial && e.im && find_image(e.serial)==e.im;
                 if(same && !fresh && !views_moved)continue;
+                // DM_GFX_BINDLESS_LAZY=1 (default): the mirror only points at textures that already have an image (made by direct
+                // bindings, render targets, copies); others read the null texture until something creates them. Creating an image
+                // for every registered texture (thousands in the menu, the virtual-texture caches) took +2.4 GB and the OOM killer.
+                {static int lazy=-1;if(lazy<0){const char *e=getenv("DM_GFX_BINDLESS_LAZY");lazy=!(e && *e=='0');xbg_logf("NVN bindless: lazy mirror %d (DM_GFX_BINDLESS_LAZY)",lazy);}
+                 if(lazy && !find_image(rec->texture.serial)){if(e.view!=null_view[k] || e.record){e=TexEntry{};e.view=null_view[k];put(uint32_t(k),id,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,null_view[k],VK_NULL_HANDLE);++tex_writes;}++lazy_null;continue;}}
                 Image &im=get_image(&rec->texture,true);if(im.layout!=VK_IMAGE_LAYOUT_GENERAL)prepare_read(im,cmd,0);
                 const VkImageView view=im.view(over?&v:(rec->has_view?&rec->view:nullptr));
                 e.record=rec;e.revision=rec->revision;e.serial=rec->texture.serial;e.im=&im;
@@ -3739,7 +3798,8 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
     }
     // Dynamic offsets are consumed in binding/array-element order.
     std::sort(dynamic_list.begin(),dynamic_list.end());out.dynamic_offsets.clear();for(auto &d:dynamic_list)out.dynamic_offsets.push_back(d.second);
-    if(!set_cache_enabled){out.set=allocate_set(out.entry->layout);if(writes.empty())return;
+     if(!out.entry)return;   // [ETERNAL-safe] reset by a submission inside the build (descriptors_stable retries)
+     if(!set_cache_enabled){out.set=allocate_set(out.entry->layout);if(writes.empty())return;
         // Update templates: one driver call with packed payloads instead of parsing VkWriteDescriptorSet per element.
         LayoutEntry &e=*const_cast<LayoutEntry*>(out.entry);static std::vector<uint64_t> sig;sig.clear();
         for(auto &w:writes)sig.push_back((uint64_t(w.dstBinding)<<40)|(uint64_t(w.dstArrayElement)<<8)|uint64_t(w.descriptorType));
@@ -3750,6 +3810,7 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
             for(size_t i=0;i<writes.size();i++){auto &w=writes[i];if(w.pBufferInfo)data[i].buffer=*w.pBufferInfo;else if(w.pImageInfo)data[i].image=*w.pImageInfo;else data[i].view=*w.pTexelBufferView;}
             vkUpdateDescriptorSetWithTemplate(cfg.device,out.set,e.tmpl,data.data());++template_updates;return;}
         for(auto &w:writes)w.dstSet=out.set;vkUpdateDescriptorSets(cfg.device,uint32_t(writes.size()),writes.data(),0,nullptr);++plain_updates;return;}
+    if(!out.entry)return;
     uint64_t tk0=perf_clock();
     set_key.clear();set_key.push_back(uint64_t(out.entry->layout));
     for(auto &w:writes){set_key.push_back((uint64_t(w.dstBinding)<<32)|w.dstArrayElement);set_key.push_back(w.descriptorType);
@@ -4115,8 +4176,23 @@ struct GsPassthru{Shader *saved=nullptr;
         uint32_t v;memcpy(&v,reinterpret_cast<const void*>(uintptr_t(a)),4);if(v==gs->gs_gate_value){++gs_passthru_kept;return;}
         saved=gs;state.shader[3]=nullptr;++gs_passthru_skipped;}
     ~GsPassthru(){if(saved)state.shader[3]=saved;}};
+// A get_image inside descriptors() can end the submission (readback gpu_sync, arena flush); the slot's Descriptors are then
+// released (entry = null) and the command buffer is stale. Rebuild in the new slot until the build is stable (the second pass
+// finds the images ready). [ETERNAL: menu loads hit this constantly]
+Descriptors &descriptors_stable(Commands &c,bool compute){
+    for(int tries=0;;tries++){const uint64_t s0=slot_serial;Descriptors &d=acquire_descriptors();descriptors(d,c,compute);
+        if(slot_serial==s0 && d.entry)return d;
+        c.command=recording_slot().cmd;if(compute)full_barrier(c.command);
+        {static unsigned n=0;if(n++<8)xbg_logf("NVN %s: descriptors rebuilt after a submission inside the build (try %d)",compute?"dispatch":"draw",tries+1);}
+        if(tries==3){need(d.entry!=nullptr,"Descriptor build keeps ending the submission");return d;}}
+}
 void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instances=1,uint32_t first_instance=0,const GpuIndirect *gi=nullptr){
     if(missing_program){if(!(missing_program_skips++&(missing_program_skips-1)))xbg_logf("draws/dispatches skipped for missing shader bundles: %llu",(unsigned long long)missing_program_skips);return;}
+#ifdef DM_GAME_ETERNAL
+    pipeguard::gload();
+    if(pipeguard::gskip_n){const std::string *ks[5];for(unsigned i=0;i<5;i++)ks[i]=state.shader[i]?&state.shader[i]->key:nullptr;
+        if(pipeguard::gskipped(pipeguard::gkey(ks,5))){static uint64_t n=0;if(!(n++&(n-1)))xbg_logf("draws skipped for gfx-gpipe-skip pipelines: %llu",(unsigned long long)n);return;}}
+#endif
     GsPassthru gs_passthru;preflight_cpu_reads();
     if(taafix::probe_on())taafix::probe();
     if(draw_log_fp){fprintf(draw_log_fp,"DRAW %u ind=%d vs=%s ps=%s gs=%s count=%d inst=%u rt=",draw_log_n++,gi?(gi->count?2:1):0,state.shader[0]?state.shader[0]->key.c_str():"-",state.shader[4]?state.shader[4]->key.c_str():"-",state.shader[3]?state.shader[3]->key.c_str():"-",count,instances);
@@ -4150,7 +4226,14 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
     if(g_ui_rect_fn && orig_count==4 && state.shader[0]->inputs.size()==2 && state.stream[0].stride==20){double uh=1;g_ui_rect_fn(&ui_uy,&uh);
         if(uh>0 && uh<1){if(ui_cover_all(uh))ui_vs=1/uh;else if(ui_uy>0){auto u=state.ub[0][0];if(u.address && u.size>=64 && u.size<=4096){g_ui_moff=2*ui_uy;g_ui_moff_addr=u.address;}}}
         if(ui_vs==1 && g_ui_moff==0)ui_uy=0;}
-    Commands c(true);Descriptors &d=acquire_descriptors();descriptors(d,c,false);Pass p;create_pass(p,c);
+#ifdef DM_GAME_ETERNAL
+    if(bindless::uses(false))bindless::sync(recording_slot().cmd);   // [ETERNAL] mirror sync may end the submission (uploads): do it before taking the command buffer
+#endif
+    Commands c(true);Descriptors &d=descriptors_stable(c,false);
+#ifdef DM_GAME_ETERNAL
+    {VkCommandBuffer now=recording_slot().cmd;if(now!=c.command){static unsigned n=0;if(n++<8)xbg_logf("NVN draw: descriptors() ended the submission (cb %p -> %p); recording into the new one",(void*)c.command,(void*)now);c.command=now;}}
+#endif
+Pass p;create_pass(p,c);
     static std::vector<VkVertexInputAttributeDescription> attributes;attributes.clear();VkVertexInputBindingDescription binding_slots[16];uint32_t binding_used=0;
     int zero_binding=-1;
     for(size_t input=0;input<state.shader[0]->inputs.size();input++){
@@ -4374,7 +4457,15 @@ const Buffer *dispatch_indirect=nullptr;   // [DOOM] DispatchComputeIndirect who
 void dispatch(const p_dispatch &p){
     if(missing_program){if(!(missing_program_skips++&(missing_program_skips-1)))xbg_logf("draws/dispatches skipped for missing shader bundles: %llu",(unsigned long long)missing_program_skips);return;}
     preflight_cpu_reads();
-    if(draw_log_fp)fprintf(draw_log_fp,"DISPATCH %u cs=%s %dx%dx%d\n",draw_log_n++,state.shader[5]?state.shader[5]->key.c_str():"-",p.x,p.y,p.z);CPU_SCOPE(Dispatch);provenance_log("DISPATCH shader=%s",state.shader[5]?state.shader[5]->key.c_str():"null");need(state.shader[5],"Dispatch has no genuine compute shader");need(p.x>=0 && p.y>=0 && p.z>=0,"Negative compute dispatch");if(!p.x||!p.y||!p.z)return;if(pipeguard::skipped(state.shader[5]->key))return;need(uint32_t(p.x)<=properties.limits.maxComputeWorkGroupCount[0] && uint32_t(p.y)<=properties.limits.maxComputeWorkGroupCount[1] && uint32_t(p.z)<=properties.limits.maxComputeWorkGroupCount[2],"Compute dispatch exceeds device limit");Commands c;Descriptors &d=acquire_descriptors();descriptors(d,c,true);VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};ci.stage={VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};ci.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;ci.stage.module=state.shader[5]->module;ci.stage.pName="main";ci.layout=d.pipeline_layout;PipelineLease pipeline;{CPU_SCOPE(Pipeline);XbgPipelineKey key;bool cacheable=xbg_compute_pipeline_key(key,ci,d.entry->definition.view());pipeline_lookup(pipeline,key,cacheable,nullptr,&ci);}if(!pipeline.pipeline){c.finish();return;}vkCmdBindPipeline(c.command,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline.pipeline);
+    if(draw_log_fp)fprintf(draw_log_fp,"DISPATCH %u cs=%s %dx%dx%d\n",draw_log_n++,state.shader[5]?state.shader[5]->key.c_str():"-",p.x,p.y,p.z);CPU_SCOPE(Dispatch);provenance_log("DISPATCH shader=%s",state.shader[5]?state.shader[5]->key.c_str():"null");need(state.shader[5],"Dispatch has no genuine compute shader");need(p.x>=0 && p.y>=0 && p.z>=0,"Negative compute dispatch");if(!p.x||!p.y||!p.z)return;if(pipeguard::skipped(state.shader[5]->key))return;need(uint32_t(p.x)<=properties.limits.maxComputeWorkGroupCount[0] && uint32_t(p.y)<=properties.limits.maxComputeWorkGroupCount[1] && uint32_t(p.z)<=properties.limits.maxComputeWorkGroupCount[2],"Compute dispatch exceeds device limit");
+#ifdef DM_GAME_ETERNAL
+    if(bindless::uses(true))bindless::sync(recording_slot().cmd);   // [ETERNAL] as in draw(): sync before taking the command buffer
+#endif
+    Commands c;Descriptors &d=descriptors_stable(c,true);
+#ifdef DM_GAME_ETERNAL
+    {VkCommandBuffer now=recording_slot().cmd;if(now!=c.command){static unsigned n=0;if(n++<8)xbg_logf("NVN dispatch: descriptors() ended the submission (cb %p -> %p); recording into the new one",(void*)c.command,(void*)now);c.command=now;full_barrier(c.command);}}
+#endif
+VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};ci.stage={VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};ci.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;ci.stage.module=state.shader[5]->module;ci.stage.pName="main";ci.layout=d.pipeline_layout;PipelineLease pipeline;{CPU_SCOPE(Pipeline);XbgPipelineKey key;bool cacheable=xbg_compute_pipeline_key(key,ci,d.entry->definition.view());pipeline_lookup(pipeline,key,cacheable,nullptr,&ci);}if(!pipeline.pipeline){c.finish();return;}vkCmdBindPipeline(c.command,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline.pipeline);
     {VkDescriptorSet sets[2]={d.set,VK_NULL_HANDLE};uint32_t nsets=1;
 #ifdef DM_GAME_ETERNAL
      if(d.entry && d.entry->pool){sets[1]=bindless::slot_set();nsets=2;}   // [ETERNAL] set 1: bindless pool mirror (Commands already fenced the dispatch)
