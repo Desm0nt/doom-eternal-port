@@ -4025,6 +4025,9 @@ void sync(VkCommandBuffer cmd,bool compute){
             const uint64_t frame=stats.presents.load(std::memory_order_relaxed);
             if(per_submit?(fresh || m.check_gen!=memo_check_gen):m.nn_frame!=frame){m.nn_frame=frame;
                 size_t w=0;for(size_t i=0;i<m.nn_list.size();i++){const uint32_t id=m.nn_list[i];if(!m.nn[id])continue;visit(id,lookup(id));track(id);if(m.nn[id])m.nn_list[w++]=id;}m.nn_list.resize(w);}
+            else if(fresh)   // every submission: images a pass left in another layout (render targets sampled through the pools) go back
+                             // to GENERAL in this command buffer, as visit's get_image did (without it: black lighting buffers, 29.10)
+                for(uint32_t id:m.nn_list)for(int k=0;k<2;k++){Image *im=m.tex[k][id].im;if(im && im==find_image(m.tex[k][id].serial) && im->layout!=VK_IMAGE_LAYOUT_GENERAL)prepare_read(*im,live_cmd(),0);}
             for(uint64_t c=m.created_seen-created_base;c<created_serials.size();c++){auto f=m.by_serial.find(created_serials[c]);if(f!=m.by_serial.end())for(uint32_t id:f->second){visit(id,lookup(id));track(id);}}
             m.created_seen=created_base+created_serials.size();
             for(uint64_t c=m.erased_seen-erased_base;c<erased_serials.size();c++){auto f=m.by_serial.find(erased_serials[c]);if(f!=m.by_serial.end())for(uint32_t id:f->second){visit(id,lookup(id));track(id);}}
