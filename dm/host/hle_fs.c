@@ -340,6 +340,19 @@ HLE_FORCE("_ZN2nn2fs8MountRomEPKcPvm", "fsp-srv；rom → 宿主 RomFS 目录", 
     }
     return r;
 }
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL] add-on content (aoc HLE reports 1..5 owned): each DLC's RomFS holds only an empty info.txt (an ownership marker; the
+// content itself is in the update's RomFS), so every index mounts a host directory with that one empty file
+HLE_FORCE("_ZN2nn2fs31QueryMountAddOnContentCacheSizeEPmi", "fsp-srv; aoc RomFS read from a host directory, minimal cache", Result, h_fs_QueryAocCache, size_t *out, int idx) { (void)idx; *out = 0x1000; return RES_OK; }
+HLE_FORCE("_ZN2nn2fs17MountAddOnContentEPKciPvm", "fsp-srv; aoc RomFS -> host directory with an empty info.txt", Result, h_fs_MountAoc, const char *name, int idx, void *cache, size_t sz) {
+    (void)cache; (void)sz; char b[1024], d[1100], f[1200];
+    snprintf(d, sizeof d, "%s/%d", envdir("DM_AOC", "run/aoc", b, sizeof b), idx);
+    { char t[1100]; strlcpy(t, d, sizeof t); for (char *q = t + 1; *q; q++) if (*q == '/') { *q = 0; mkdir(t, 0755); *q = '/'; } mkdir(t, 0755); }
+    snprintf(f, sizeof f, "%s/info.txt", d); if (access(f, F_OK)) { FILE *o = fopen(f, "wb"); if (o) fclose(o); }
+    LOG("fs::MountAddOnContent %s index %d -> %s", name, idx, d);
+    return mount(name, d, 1);
+}
+#endif
 HLE_FORCE("_ZN2nn2fs21MountTemporaryStorageEPKc", "fsp-srv；临时区 → 宿主目录", Result, h_fs_MountTemp, const char *name) {
     char b[1024]; return mount(name, envdir("DM_TEMP", "run/platform/temp", b, sizeof b), 0);
 }

@@ -99,6 +99,8 @@ __attribute__((weak)) float dm_bright_k(void);
 #include <condition_variable>
 #include <set>
 #include <dirent.h>
+extern "C" uint64_t mtl_addr_avail(uint64_t addr);
+extern "C" void mtl_addr_near(uint64_t addr,uint64_t *lo,uint64_t *size);
 extern "C" int mtl_addr(uint64_t addr,uint64_t len,void **buf,uint64_t *off);   // nvn_vk.c: live GPU pools
 #include <unwind.h>
 #include <dlfcn.h>
@@ -3253,8 +3255,12 @@ Buffer uniform_snapshot_slow(uint64_t address,size_t copy){
     // [ETERNAL] a (re)submitted command buffer can bind a uniform block in guest memory the game has unmapped since (VAMM):
     // the Switch GPU would read zeros there; reading it on the CPU faults. Bind zeros instead.
     {void *pb=nullptr;uint64_t po=0;
-     if(!mtl_addr(address,copy,&pb,&po)){static uint64_t nz=0;if(!(nz++&(nz-1)))xbg_logf("NVN uniform block %#llx+%zu lies in no live memory pool: zeros bound (%llu times)",(unsigned long long)address,copy,(unsigned long long)nz);
-        static const uint8_t zeros[65536]={};Buffer z=stream_buffer(n,zeros,std::min<size_t>(copy,sizeof zeros),true);uniform_snapshots.emplace(key,z);return z;}}
+     if(!mtl_addr(address,copy,&pb,&po)){
+        // the readable prefix (a block bound with more than its pool holds past it), zeros after it
+        const uint64_t avail=std::min<uint64_t>(mtl_addr_avail(address),copy);
+        static uint64_t nz=0;if(!(nz++&(nz-1)))xbg_logf("NVN uniform block %#llx+%zu: %llu bytes in a live memory pool, zeros after (%llu times)",(unsigned long long)address,copy,(unsigned long long)avail,(unsigned long long)nz);
+        std::vector<uint8_t> tmp(copy,0);if(avail){cpu_access(address,avail,2);memcpy(tmp.data(),reinterpret_cast<const void*>(address),size_t(avail));}
+        Buffer z=stream_buffer(n,tmp.data(),copy,true);uniform_snapshots.emplace(key,z);return z;}}
 #endif
     cpu_access(address,copy,2);
     Buffer b=stream_buffer(n,reinterpret_cast<const void*>(address),copy,true);uniform_snapshots.emplace(key,b);snapshot_maxlen=std::max<uint64_t>(snapshot_maxlen,copy);return b;
@@ -3441,7 +3447,7 @@ bool guest_ok(uint64_t a,uint64_t len){
     for(const Ok &e:cache)if(e.epoch==epoch && a>=e.lo && a+len<=e.hi)return true;
     void *buf=nullptr;uint64_t off=0;
     if(!mtl_addr(a,len,&buf,&off)){++guest_dead;static unsigned told=0;
-        if(told<16 || !(told&(told-1)))xbg_logf("NVN bindless: guest range %#llx+%llu lies in no live memory pool (unmapped): not read, null resource (%llu so far)",(unsigned long long)a,(unsigned long long)len,(unsigned long long)guest_dead);
+        if(told<16 || !(told&(told-1))){uint64_t nl=0,ns=0;mtl_addr_near(a,&nl,&ns);xbg_logf("NVN bindless: guest range %#llx+%llu lies in no live memory pool (unmapped): not read, null resource (%llu so far); nearest pool below %#llx+%#llx",(unsigned long long)a,(unsigned long long)len,(unsigned long long)guest_dead,(unsigned long long)nl,(unsigned long long)ns);}
         ++told;return false;}
     const uint64_t base=uint64_t(uintptr_t(buf));   // the pool is one live range from its base up to at least a + len
     for(Ok &e:cache)if(e.epoch==epoch && e.lo==base){if(a+len>e.hi)e.hi=a+len;return true;}
@@ -3452,7 +3458,7 @@ bool guest_ok(uint64_t a,uint64_t len){
 bool ubo_word(unsigned ns,uint32_t bank_word,uint32_t &out){
     unsigned bank=bank_word>>16,word=bank_word&0xffffu;if(bank<3 || bank-3>=16)return false;
     const NVNbufferRange &r=state.ub[ns][bank-3];if(!r.address || uint64_t(word)*4+4>r.size)return false;
-    if(!guest_ok(r.address,r.size))return false;   // the whole bound range (cached for this draw)
+    if(!guest_ok(r.address+uint64_t(word)*4,4))return false;   // the word only: a block may be bound with more than its pool holds
     memcpy(&out,reinterpret_cast<const void*>(uintptr_t(r.address+uint64_t(word)*4)),4);return true;
 }
 uint64_t handle_reads=0,handle_misses=0,ssbo_reads=0,ssbo_from_ubo=0,ssbo_from_pool=0,ssbo_null=0,unregistered=0;
@@ -3485,7 +3491,7 @@ NVNbufferRange ubo_storage(unsigned ns,const xbg_shader_binding &b,const char *k
     if(!pool_end){how="no-pool";++ssbo_null;}
     else if(has_size && sz && sz<=limit && a+sz<=pool_end){r.address=a;r.size=sz;how="ubo-size";++ssbo_from_ubo;}
     else{r.address=a;r.size=std::min<uint64_t>(std::min<uint64_t>(pool_end-a,limit),cap);how="pool-rest";++ssbo_from_pool;}
-    if(r.size && !guest_ok(r.address,r.size)){r={};how="unmapped";++ssbo_null;}   // `pools` lags the game thread's unmaps
+    if(r.size && !guest_ok(r.address,r.size)){const uint64_t av=mtl_addr_avail(r.address);if(av)r.size=std::min<uint64_t>(r.size,av);else{r={};how="unmapped";++ssbo_null;}}   // keep the live prefix   // `pools` lags the game thread's unmaps
     static std::set<std::pair<std::string,uint32_t>> seen;
     if(seen.size()<64 && seen.insert({key,b.binding}).second){uint32_t w3=0;ubo_word(ns,b.slot+3,w3);
         xbg_logf("NVN bindless ssbo shader=%s binding=%u bank=%u word=%#x addr=%#llx w2=%#x w3=%#x pool=%#llx+%llu -> %s size=%llu",key,b.binding,b.slot>>16,b.slot&0xffffu,(unsigned long long)a,has_size?sz:0u,w3,
@@ -3567,8 +3573,8 @@ struct Reader{unsigned ns;uint16_t checked=0,ok=0;};
 bool read_word(void *ctx,uint32_t slot,uint32_t word,uint32_t *out){
     Reader &r=*static_cast<Reader*>(ctx);if(slot>=16)return false;const NVNbufferRange &u=state.ub[r.ns][slot];
     if(!u.address || uint64_t(word)*4+4>u.size)return false;
-    if(!(r.checked>>slot&1)){r.checked|=uint16_t(1u<<slot);if(guest_ok(u.address,u.size))r.ok|=uint16_t(1u<<slot);else ++cnt.unmapped;}
-    if(!(r.ok>>slot&1))return false;
+    if(!(r.checked>>slot&1)){r.checked|=uint16_t(1u<<slot);if(guest_ok(u.address,4))r.ok|=uint16_t(1u<<slot);else ++cnt.unmapped;}
+    if(!(r.ok>>slot&1) || !guest_ok(u.address+uint64_t(word)*4,4))return false;   // per word: a block may outrun its pool
     memcpy(out,reinterpret_cast<const void*>(uintptr_t(u.address+uint64_t(word)*4)),4);return true;
 }
 void reset_submission(){want_exact.clear();want_scan.clear();done_exact=done_scan=0;want_sub=slot_serial;sub_made=0;sub_made_bytes=0;scanned.clear();}
@@ -3576,7 +3582,7 @@ void reset_submission(){want_exact.clear();want_scan.clear();done_exact=done_sca
 void scan_table(unsigned ns,unsigned slot){
     const NVNbufferRange &u=state.ub[ns][slot];if(!u.address || u.size<4 || valid.size()!=POOL)return;
     if(!scanned.insert((u.address*31)^u.size^(uint64_t(slot)<<58)).second)return;
-    const uint64_t words=std::min<uint64_t>(u.size/4,conf().scan_words);if(!words || !guest_ok(u.address,words*4)){++cnt.unmapped;return;}
+    const uint64_t words=std::min<uint64_t>(std::min<uint64_t>(u.size,mtl_addr_avail(u.address))/4,conf().scan_words);if(!words || !guest_ok(u.address,words*4)){++cnt.unmapped;return;}
     ++cnt.scans;cnt.scan_words+=words;const uint32_t *p=reinterpret_cast<const uint32_t*>(uintptr_t(u.address));
     for(uint64_t i=0;i<words;i++){const uint32_t v=p[i];const uint32_t c[3]={v&0xfffffu,v&0xffffu,v>>16};
         for(uint32_t id:c)if(id && id<POOL && valid[id] && scan_stamp[id]!=slot_serial && exact_stamp[id]!=slot_serial){scan_stamp[id]=slot_serial;want_scan.push_back(id);++cnt.asked_scan;}}

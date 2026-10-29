@@ -2457,7 +2457,8 @@ static void vpool_init(pool_t *o) {
     uint64_t pg = host_pg(), len = o->size < VP_MAX_HOST ? o->size : VP_MAX_HOST;
     len = (len + pg - 1) & ~(pg - 1);
     if (!len) { LOG("【红】virtual pool %p: size 0", (void *)o); return; }
-    void *a = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    void *dm_mmap_low40(size_t len, int prot, int flags);   // hle_svc.c: GPU addresses must fit the game's 40 bits
+    void *a = dm_mmap_low40(len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE);
     if (a == MAP_FAILED) { LOG("【红】virtual pool %p: cannot reserve %#llx bytes of address space (errno %d): not backed", (void *)o, (unsigned long long)len, errno); return; }
     struct vpool *v = calloc(1, sizeof *v); uint64_t nleaf = (o->size + (2u << 20) - 1) >> 21;
     if (!v || !(v->pt = calloc(nleaf ? nleaf : 1, sizeof *v->pt))) die("sparse pool allocation failed");

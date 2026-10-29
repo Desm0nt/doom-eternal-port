@@ -15,19 +15,27 @@
 enum { AOC_WARLOCK = 1 };
 // DM_AOC_OWNED=0：测试开关，回到「无 DLC」前提（只用于对拍未装 DLC 时录的真值；缺省 = 拥有）
 // DM_AOC_OWNED=0: test switch, back to the "no DLC" premise (only for lockstep comparison against ground truth recorded without the DLC installed; default = owned)
-#ifdef DM_GAME_DOOM   // [DOOM] AOC 1 = D2R "Reign of the Warlock"; Doom: no add-on content unless DM_AOC_OWNED=1
+#if defined(DM_GAME_ETERNAL)   // [ETERNAL] AOC 1..5 = Rip and Tear, Deluxe, Campaign (the update makes the campaign an add-on), The Ancient Gods 1 / 2;
+// their content is in the update's RomFS (base/game/dlc*): owned unless DM_AOC_OWNED=0
+static int aoc_owned(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_AOC_OWNED"); v = !(e && !strcmp(e, "0")); } return v; }
+#elif defined(DM_GAME_DOOM)   // [DOOM] AOC 1 = D2R "Reign of the Warlock"; Doom: no add-on content unless DM_AOC_OWNED=1
 static int aoc_owned(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_AOC_OWNED"); v = e && !strcmp(e, "1"); } return v; }
 #else
 static int aoc_owned(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_AOC_OWNED"); v = !(e && !strcmp(e, "0")); if (!v) LOG("DM_AOC_OWNED=0：aoc 报告 0 个追加内容（对拍测试用）"); } return v; }
 #endif
-HLE_FORCE("_ZN2nn3aoc17CountAddOnContentEv", "追加内容数：已拥有术士君临 1 个（复刻范围必须保留）", int, h_aoc_Count, void) { return aoc_owned() ? 1 : 0; }
+#ifdef DM_GAME_ETERNAL
+static const int g_aoc_owned[] = {1, 2, 3, 4, 5};
+#else
+static const int g_aoc_owned[] = {AOC_WARLOCK};
+#endif
+HLE_FORCE("_ZN2nn3aoc17CountAddOnContentEv", "追加内容数：已拥有术士君临 1 个（复刻范围必须保留）", int, h_aoc_Count, void) { return aoc_owned() ? (int)(sizeof g_aoc_owned / sizeof *g_aoc_owned) : 0; }
 // ListAddOnContent(out, 起始下标, 最多个数)：按已拥有序号列表 {1} 从起始下标起写出，返回写出个数
 // ListAddOnContent(out, start index, max count): writes out from the owned index list {1} starting at the start index, returns the number written
 HLE_FORCE("_ZN2nn3aoc16ListAddOnContentEPiii", "追加内容列表：{1}（术士君临）", int, h_aoc_List, int *out, int off, int n) {
-    static const int owned[] = {AOC_WARLOCK};
+    const int *owned = g_aoc_owned;
     int w = 0;
     if (!aoc_owned()) return 0;
-    for (int i = off; i < (int)(sizeof owned / sizeof *owned) && w < n; i++) out[w++] = owned[i];
+    for (int i = off; i < (int)(sizeof g_aoc_owned / sizeof *g_aoc_owned) && w < n; i++) out[w++] = owned[i];
     return w;
 }
 // 事件对象按需由 nn::os 旁表建（未触发），游戏等它只会超时 / 取到未触发

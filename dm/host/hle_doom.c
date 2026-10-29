@@ -54,6 +54,14 @@ HLE_FORCE("_ZN2nn4bcat24RequestSyncDeliveryCacheEPNS0_21DeliveryCacheProgressE",
 }
 
 // ---- hid entry points DOOM imports beyond the D2R set.
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL] eShop pages are library applets (none here): the menu opens the store when the title bundle lookup fails offline
+HLE_FORCE("_ZN2nn2ec30ShowShopApplicationInformationEv", "eShop page: none (offline)", void, h_ec_ShowAppInfo, void) { LOG("ec::ShowShopApplicationInformation (no eShop applet, skipped)"); }
+HLE_FORCE("_ZN2nn2ec26ShowShopConsumableItemListEv", "eShop page: none (offline)", void, h_ec_ShowCons, void) { LOG("ec::ShowShopConsumableItemList (skipped)"); }
+HLE_FORCE("_ZN2nn2ec22ShowShopProductDetailsENS0_5NsUidE", "eShop page: none (offline)", void, h_ec_ShowDetails, uint64_t uid) { (void)uid; LOG("ec::ShowShopProductDetails (skipped)"); }
+HLE_FORCE("_ZN2nn2ec19ShowShopProductListEPKNS0_5NsUidEiPKc", "eShop page: none (offline)", void, h_ec_ShowList, const void *u, int n, const char *s) { (void)u; (void)n; (void)s; LOG("ec::ShowShopProductList (skipped)"); }
+HLE_FORCE("_ZN2nn2ec28ShowShopConsumableItemDetailERKNS0_12ConsumableIdENS0_5NsUidE", "eShop page: none (offline)", void, h_ec_ShowConsD, const void *c, uint64_t uid) { (void)c; (void)uid; LOG("ec::ShowShopConsumableItemDetail (skipped)"); }
+#endif
 HLE_FORCE("_ZN2nn3hid14DisconnectNpadERKj", "controller disconnect: host-owned pads stay", void, h_hid_Disconnect, const uint32_t *id) { (void)id; }
 HLE_FORCE("_ZN2nn3hid18InitializeDebugPadEv", "debug pad: none", void, h_hid_DbgInit, void) {}
 HLE_FORCE("_ZN2nn3hid16GetDebugPadStateEPNS0_13DebugPadStateE", "debug pad: disconnected (32-byte state zeroed)", void, h_hid_DbgState, void *s) { memset(s, 0, 32); }

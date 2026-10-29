@@ -30,6 +30,19 @@ static uint8_t *g_heap; static size_t g_heap_cur, g_heap_cap; static int g_heap_
 // The address range lies entirely within the currently opened (readable and writable) part of the guest heap: such reads need no kernel trap to check, memcpy directly (used where guest memory is read every tick, such as diag.c tk_rd)
 int dm_guest_heap_readable(uint64_t a, size_t n) { uint64_t b = (uint64_t)(uintptr_t)g_heap; size_t cur = g_heap_cur; return g_heap && a >= b && n <= cur && a - b <= cur - n; }
 static uint8_t *g_alias; static size_t g_alias_cap;
+// [ETERNAL] NVN GPU addresses are 40-bit on the Switch, and the game keeps them that way (it masks buffer addresses to 40 bits
+// before binding: bindless UBO reads at 0x674d4e0110 for the host pointer 0x7a674d4e0110). Our GPU addresses are host pointers,
+// so the guest address space and the virtual pool ranges are placed below 1 TiB, probing hint addresses (no MAP_FIXED).
+void *dm_mmap_low40(size_t len, int prot, int flags) {
+    for (uint64_t hint = 0x1000000000ull; hint + len <= (1ull << 40); hint += 0x400000000ull) {
+        void *p = mmap((void *)(uintptr_t)hint, len, prot, flags, -1, 0);
+        if (p == MAP_FAILED) continue;
+        if ((uint64_t)(uintptr_t)p + len <= (1ull << 40)) return p;
+        munmap(p, len);
+    }
+    return MAP_FAILED;
+}
+
 static uint8_t *g_stack; static size_t g_stack_cap;
 
 static void mem_init(void) {
@@ -45,7 +58,12 @@ static void mem_init(void) {
 #endif
     const size_t start = (5ull << 30) + ALIAS_BIG, step = 128ull << 20, limit = (4864ull << 20) + ALIAS_BIG;
     for (size_t sz = start; sz >= limit; sz -= step) {
+#ifdef DM_GAME_ETERNAL
+        g_as = dm_mmap_low40(sz, PROT_NONE, MAP_PRIVATE | MAP_ANON);
+        if (g_as == MAP_FAILED) { LOG("【红】reserve %zu MiB below 1 TiB failed: anywhere (40-bit GPU addresses will be truncated)", sz >> 20); g_as = mmap(NULL, sz, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0); }
+#else
         g_as = mmap(NULL, sz, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+#endif
         if (g_as != MAP_FAILED) { g_reserve = sz; break; }
         int err = errno; LOG("【红】reserve %zu MiB: mmap 失败 errno=%d (%s)，降档重试", sz >> 20, err, strerror(err));
         if (sz == limit) die("reserve guest AS: 试过 %zu–%zu MiB，全部失败", limit >> 20, start >> 20);
