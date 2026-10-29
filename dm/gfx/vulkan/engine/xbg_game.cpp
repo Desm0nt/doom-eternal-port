@@ -742,6 +742,9 @@ unsigned cur_op=0;uint64_t pass_end_by[64],barrier_by[64];
 // gfx-no-query-batch marker.
 struct OpenOcclusion {VkCommandBuffer cmd{};VkQueryPool pool{};uint32_t index=0;} open_occlusion;
 bool occlusion_batch_enabled=true;uint64_t occlusion_queries_started=0;
+// [ETERNAL] DM_GFX_SAMPLES_INPASS (default 1): samples-passed reports inside the open pass (see OP_REPORT_COUNTER)
+uint64_t samples_inpass_n=0;int samples_inpass_flag=-1;
+bool samples_inpass(){if(samples_inpass_flag<0){const char *e=getenv("DM_GFX_SAMPLES_INPASS");samples_inpass_flag=e?atoi(e)!=0:1;xbg_logf("NVN DM_GFX_SAMPLES_INPASS=%d",samples_inpass_flag);}return samples_inpass_flag!=0;}
 void end_occlusion_query(){
     if(open_occlusion.cmd){vkCmdEndQuery(open_occlusion.cmd,open_occlusion.pool,open_occlusion.index);open_occlusion=OpenOcclusion{};}
 }
@@ -1045,6 +1048,7 @@ void perf_frame(){
     {if(regwait_calls.load()){xbg_logf("NVN PERF regwait calls=%.1f blocked=%.1f wait_ms=%.3f (per frame; game-thread registrations waiting for the translation thread)",regwait_calls.load()/f,regwait_blocked.load()/f,regwait_ns.load()/f/1e6);regwait_calls=0;regwait_blocked=0;regwait_ns=0;}}
     if(uploads_prologue || uploads_inpass || upl_check_n){xbg_logf("NVN PERF uploads window prologue=%llu inpass=%llu broke_pass=%llu full=%llu full_MB=%.2f cpu_ms_per_frame full=%.2f partial=%.2f checks=%.2f (%.1f/frame)",(unsigned long long)uploads_prologue,(unsigned long long)uploads_inpass,(unsigned long long)uploads_broke_pass,(unsigned long long)upl_full_n,upl_full_bytes/1048576.0,upl_full_ns/f/1e6,upl_part_ns/f/1e6,upl_check_ns/f/1e6,upl_check_n/f);uploads_prologue=uploads_inpass=uploads_broke_pass=0;upl_full_ns=upl_full_bytes=upl_full_n=upl_part_ns=upl_check_ns=upl_check_n=0;}
     if(shaders_reused || shader_reuse_mismatches){xbg_logf("NVN PERF shader_reuse window reused=%llu mismatches=%llu",(unsigned long long)shaders_reused,(unsigned long long)shader_reuse_mismatches);shaders_reused=shader_reuse_mismatches=0;}
+    if(samples_inpass_n){xbg_logf("NVN PERF samples_inpass=%.1f",samples_inpass_n/f);samples_inpass_n=0;}
     if(wb_skip){xbg_logf("NVN PERF wbskip ab=%d skipped=%.1f (%.2fMB)",int(ab_frame_on),wb_skipped/f,wb_skipped_bytes/1048576.0/f);wb_skipped=wb_skipped_bytes=0;}
     if(pipe_memo){xbg_logf("NVN PERF pipememo ab=%d hits=%.1f misses=%.1f",int(ab_frame_on),pipe_memo_hits/f,pipe_memo_misses/f);pipe_memo_hits=pipe_memo_misses=0;}
     {extern int gs_passthru_on;extern uint64_t gs_passthru_skipped,gs_passthru_kept,memo_simg_hits;extern int memo_simg_on;   // [perf3] per frame
@@ -3038,9 +3042,11 @@ void load(){
     // Adreno 750 这一族上流体模拟的累加着色器每次都让编译器崩（#123、#153 两台机器），不必先崩两次。
     // On the Adreno 750 family the fluid-simulation accumulate shader crashes the compiler every time (#123, #153, two phones);
     // there is no need to crash twice first.
+#ifndef DM_GAME_ETERNAL   // [ETERNAL] D2R's fluid shader and DOOM 2016's particle shader keys: no Eternal shader has them (they only cluttered its lists)
     if(properties.vendorID==0x5143){const int model=xbg_adreno_model(properties.deviceName);if(model>=750 && model<800)record("098a126f92bf533a","crashes the Adreno 750 shader compiler");
         // [DOOM] the GPU-particle compute shader (ballot + shuffle) segfaults the Adreno 750 compiler: lone-lane from the start
         lone_first("cec755c4e27678b5","crashes the Adreno 750 shader compiler");}
+#endif
     if(!skip.empty())xbg_logf("NVN compute shaders skipped=%zu (gfx-pipe-skip)",skip.size());
 }
 bool skipped(const std::string &key){load();if(!skip.count(key))return false;if(told.insert(key).second)xbg_logf("NVN dispatch of compute shader %s skipped (gfx-pipe-skip)",key.c_str());return true;}
@@ -5521,6 +5527,14 @@ void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
                 // Samples reports keep the pass end below: it closes the occlusion run they sum.
                 timestamp_query(r.ts,r.ts_index,r.slot);   // a new pool is reset outside the pass first
                 Slot &ts=recording_slot();++ts.ops;++perf.ops;vkCmdWriteTimestamp(ts.cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,r.ts,r.ts_index);}
+            else if(type==NVN_COUNTER_TYPE_SAMPLES_PASSED && samples_inpass() && open_pass.cmd && open_pass.cmd==recording_slot().cmd && !ab_off("samples")){
+                // [ETERNAL] A samples report inside an open pass (~250 a gameplay frame in Eternal, each one ending the pass with two
+                // full barriers: 335 passes a frame): close the current occlusion run in the pass (a run never spans passes, so its
+                // query began in this pass instance, where vkCmdEndQuery is allowed) and mark completion with a bottom-of-pipe
+                // timestamp, as timestamp reports do. The report already counts that run (epoch entries are added when a run begins)
+                // and is resolved on the CPU after its slot's fence, so no barrier is needed; the next counted draw opens a new run.
+                end_occlusion_query();timestamp_query(r.ts,r.ts_index,r.slot);   // a new timestamp pool ends the pass first (rare)
+                Slot &ts=recording_slot();++ts.ops;++perf.ops;vkCmdWriteTimestamp(ts.cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,r.ts,r.ts_index);++samples_inpass_n;}
             else{Commands c;timestamp_query(r.ts,r.ts_index,r.slot);vkCmdWriteTimestamp(c.command,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,r.ts,r.ts_index);c.finish();}
             pending_reports.push_back(r);break;}
         default:xbg_fatalf("NVN opcode %u at %#llx not implemented",h.op,(unsigned long long)uintptr_t(pc));
