@@ -2675,6 +2675,7 @@ void gscull_rewrite(std::vector<uint32_t> &w,uint32_t stage,const char *key,cons
     size_t ident=(mask&0x200)?xbg_spirv_gscull_identity(w):0;if(ident)applied|=0x200;
     xbg_logf("NVN GS culling shader=%s loader=%s tests off mask=%#x applied=%#x (2 occlusion, 4 small, 8 back face, 16 frustum, 0x200 identity slots; 0x800 index carrier)",key,loader,unsigned(mask&0x21e),applied);
 }
+extern bool warp32;   // below (warp32 rewrite); lone_rewrite leaves the compute modules it handles to it
 void lone_rewrite(std::vector<uint32_t> &words,uint32_t stage,const char *key,const char *loader){
     if(words.size()<5)return;bool ops=false;VkSubgroupFeatureFlags groups=0;
     for(size_t i=5;i<words.size();){uint32_t count=words[i]>>16,op=words[i]&65535;if(!count||i+count>words.size())return;
@@ -2686,11 +2687,23 @@ void lone_rewrite(std::vector<uint32_t> &words,uint32_t stage,const char *key,co
     if(!ops && !groups)return;
     const bool gs_warp=stage==3 && (gscull_mask()&1);   // warp-of-32 idioms in a geometry shader: never run on the native subgroup
     const bool forced=lone_forced(key);
-    if(!forced && !gs_warp && (subgroup.supportedStages&(1u<<stage)) && (subgroup.supportedOperations&groups)==groups)return;
+#ifdef DM_GAME_ETERNAL
+    // [ETERNAL, from the XC2 port's Adreno notes (docs/ADRENO750.md 2.4)] The shaders are translated for Maxwell's 32-lane warps
+    // (ballot word 0, SubgroupLocalInvocationId as the warp lane): on a wider subgroup (Adreno 64 on Qualcomm's driver, 128 on
+    // Turnip) lanes 32+ never see their ballot bits. Eternal has such idioms in 213 fragment, 62 compute and 83 geometry shaders
+    // (warp-aggregated appends; ballot / findLSB / shuffle loops over the clustered lights), so lanes 32+ lost their lights and
+    // list entries (dark scenes on the phone, correct on LDPlayer's 32-lane GPU). Lone-lane (every lane its own warp) is exact
+    // for both idioms. Compute modules the warp32 rewrite handles keep it. DM_GFX_LONE_WIDE=0: off.
+    static const bool lone_wide=[]{const char *e=getenv("DM_GFX_LONE_WIDE");return !(e && *e=='0');}();
+    const bool wide=lone_wide && subgroup.subgroupSize>32 && !(warp32 && stage==5);
+#else
+    const bool wide=false;
+#endif
+    if(!forced && !gs_warp && !wide && (subgroup.supportedStages&(1u<<stage)) && (subgroup.supportedOperations&groups)==groups)return;
     std::vector<uint32_t> out;size_t k=xbg_spirv_lone_lane(words.data(),words.size(),out);
     if(!k){xbg_logf("NVN lone-lane shader=%s loader=%s stage=%u: subgroup use not rewritable (stages %#x ops %#x)",key,loader,stage,subgroup.supportedStages,subgroup.supportedOperations);return;}
     words.swap(out);lone_rewrites.fetch_add(k,std::memory_order_relaxed);
-    xbg_logf("NVN lone-lane shader=%s loader=%s stage=%u rewrites=%zu%s (device subgroup stages %#x ops %#x)",key,loader,stage,k,forced?" forced (compiler crash)":gs_warp?" forced (geometry warp idiom, DM_GFX_GSCULL_FIX)":"",subgroup.supportedStages,subgroup.supportedOperations);
+    xbg_logf("NVN lone-lane shader=%s loader=%s stage=%u rewrites=%zu%s (device subgroup stages %#x ops %#x)",key,loader,stage,k,forced?" forced (compiler crash)":gs_warp?" forced (geometry warp idiom, DM_GFX_GSCULL_FIX)":wide?" (32-lane warp idiom on a wider subgroup, DM_GFX_LONE_WIDE)":"",subgroup.supportedStages,subgroup.supportedOperations);
 }
 // Compute modules translated for 32-lane warps, on wider subgroups (xbg_spirv_warp.cpp): every 32 lanes act as their own
 // warp, as the Ryujinx translator emits for wider hosts. On Adreno (64-lane subgroups) the clutter, grass, fluid and PPR
