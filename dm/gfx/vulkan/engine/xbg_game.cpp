@@ -1114,10 +1114,16 @@ void snapshot_invalidate(uint64_t address,uint64_t bytes){
 // GPU-resident view of a guest range whose newest content is a pending
 // (not yet written back) GPU result. The producing operation is followed by a
 // full barrier, so later reads of the view observe it in queue order.
+bool view_writeback(PendingWriteback *w,uint64_t address,uint64_t bytes,VkDeviceSize align,Buffer &out);
 bool pending_view(uint64_t address,uint64_t bytes,VkDeviceSize align,Buffer &out){
     for(auto w=pending_writebacks.rbegin();w!=pending_writebacks.rend();++w){
         if(!(address<w->addr+w->bytes && address+bytes>w->addr))continue;
-        if(address<w->addr || address+bytes>w->addr+w->bytes)return false;
+        return view_writeback(&*w,address,bytes,align,out);}
+    return false;
+}
+// A view of [address, address+bytes) inside one pending writeback's GPU buffer (with the barrier / cross-slot bookkeeping)
+bool view_writeback(PendingWriteback *w,uint64_t address,uint64_t bytes,VkDeviceSize align,Buffer &out){
+    {   if(address<w->addr || address+bytes>w->addr+w->bytes)return false;
         VkDeviceSize delta=address-w->addr;if(align>1 && (w->buffer.offset+delta)%align)return false;
         if(storage_unbarriered){static unsigned n=0;if(n++<200)xbg_logf("NVN lazy barrier by read site=%u op=%u writer=%s addr=%#llx+%llu writeback=%#llx+%llu",snap_site,cur_op,last_writer.c_str(),(unsigned long long)address,(unsigned long long)bytes,(unsigned long long)w->addr,(unsigned long long)w->bytes);}
         if(storage_unbarriered){bool hit=storage_dirty.empty();for(auto &q:storage_dirty)if(address<q.second && address+bytes>q.first){hit=true;break;}
@@ -3256,6 +3262,7 @@ Buffer uniform_snapshot_cached(uint64_t address,size_t copy){CPU_SCOPE(Snapshot)
     SnapFront &f=snap_front_for(1,address,copy);if(f.epoch==snapshot_epoch && f.address==address && f.bytes==copy){++perf.snapshot_hits;++snap_front_hits;return f.buffer;}
     Buffer b=uniform_snapshot_slow(address,copy);f.address=address;f.bytes=copy;f.epoch=snapshot_epoch;f.buffer=b;return b;
 }
+uint64_t uniform_gpu_merges=0;   // [ETERNAL] uniform blocks completed from pending GPU results on the GPU
 Buffer uniform_snapshot_slow(uint64_t address,size_t copy){
     size_t n=uniform_range(copy);auto key=std::make_pair(address,uint64_t(copy));
     auto it=uniform_snapshots.find(key);if(it!=uniform_snapshots.end()){++perf.snapshot_hits;++snap_map_hits;return it->second;}
@@ -3271,6 +3278,12 @@ Buffer uniform_snapshot_slow(uint64_t address,size_t copy){
         static uint64_t nz=0;if(!(nz++&(nz-1)))xbg_logf("NVN uniform block %#llx+%zu: %llu bytes in a live memory pool, zeros after (%llu times)",(unsigned long long)address,copy,(unsigned long long)avail,(unsigned long long)nz);
         std::vector<uint8_t> tmp(copy,0);if(avail){cpu_access(address,avail,2);memcpy(tmp.data(),reinterpret_cast<const void*>(address),size_t(avail));}
         Buffer z=stream_buffer(n,tmp.data(),copy,true);uniform_snapshots.emplace(key,z);return z;}}
+#endif
+#ifdef DM_GAME_ETERNAL
+    // [ETERNAL] a block partly written by pending GPU work (a compute pass's results read as uniforms by the next draws, as on the
+    // Switch where the GPU just reads its own writes): copy the GPU results over the guest bytes on the GPU instead of stopping the CPU
+    // for them (cpu_access why 2: about half of the ~4 full GPU syncs a menu frame took on an Adreno 750)
+    if(!snap_no_sync){Buffer m;if(gpu_merge_pending(address,copy,[&]{return stream_buffer(n,reinterpret_cast<const void*>(address),copy,true);},m)){++uniform_gpu_merges;uniform_snapshots.emplace(key,m);snapshot_maxlen=std::max<uint64_t>(snapshot_maxlen,copy);return m;}}
 #endif
     cpu_access(address,copy,2);
     Buffer b=stream_buffer(n,reinterpret_cast<const void*>(address),copy,true);uniform_snapshots.emplace(key,b);snapshot_maxlen=std::max<uint64_t>(snapshot_maxlen,copy);return b;
@@ -3426,11 +3439,15 @@ bool prior_slot_result(uint64_t base,uint64_t bytes){
 }
 // Copies the pending GPU results overlapping [base, base+bytes) over `dst` (already holding guest memory); false: none or unviewable.
 bool gpu_merge_pending(uint64_t base,uint64_t bytes,const std::function<Buffer()> &alloc,Buffer &dst){
-    struct Part{uint64_t lo,hi;};std::vector<Part> parts;
-    for(auto &w:pending_writebacks)if(xbg_wb_overlaps(base,bytes,w.addr,w.bytes))parts.push_back({std::max(base,w.addr),std::min(base+bytes,w.addr+w.bytes)});
-    if(parts.empty())return false;
+    struct Part{uint64_t lo,hi;};
+    // Each overlapping writeback's part straight from its own buffer, in recording order: a later result over the same bytes is
+    // copied after (over) an earlier one, as the GPU wrote them. (Through pending_view the newest writeback answered for every part,
+    // so a part of an older one that a newer one covered only partly failed the merge and stopped the CPU.)
     std::vector<std::pair<Buffer,Part>> views;
-    for(auto &q:parts){Buffer v;if(!pending_view(q.lo,q.hi-q.lo,1,v))return false;views.push_back({v,q});}
+    for(auto &w:pending_writebacks)if(xbg_wb_overlaps(base,bytes,w.addr,w.bytes)){
+        const Part q{std::max(base,w.addr),std::min(base+bytes,w.addr+w.bytes)};Buffer v;
+        if(!view_writeback(&w,q.lo,q.hi-q.lo,1,v))return false;views.push_back({v,q});}
+    if(views.empty())return false;
     dst=alloc();
     VkCommandBuffer cmd=recording_slot().cmd;end_open_pass();full_barrier(cmd);
     for(auto &v:views){VkBufferCopy region{v.first.offset,dst.offset+(v.second.lo-base),v.second.hi-v.second.lo};vkCmdCopyBuffer(cmd,v.first.buffer,dst.buffer,1,&region);}
