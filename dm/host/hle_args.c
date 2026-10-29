@@ -93,6 +93,38 @@ static void build(void) {
     // (bink_disable 1: boot video and level-start cinematics skipped, the game goes on); DM_ETERNAL_BINK=1 plays videos again.
     { const char *bk = getenv("DM_ETERNAL_BINK"); if (!(bk && *bk == '1')) { add("+set"); add("bink_disable"); add("1"); add("+set"); add("com_skipIntroVideo"); add("1"); } }
     { const char *iv = getenv("DM_ETERNAL_INTRO"); if (iv && *iv == '0') { add("+set"); add("com_skipIntroVideo"); add("1"); } }
+    // [ETERNAL, as the DOOM 2016 port's adaptive tick] Game speed vs our frame rate: Eternal registers com_fixedTic 1 and
+    // com_adaptiveTick 1 with com_adaptiveTickMinHz 15 / MaxHz 30 (main+0xcae190..0xcae238). One game frame runs per render frame,
+    // no longer than 1/MaxHz: the Switch presents at interval 2 (30 fps), we present every 60 Hz beat, so above 30 fps the game
+    // would run up to 2x fast (DOOM: 1.5-2x at 45-60 fps). MaxHz 60 + ImmediateMode (game frame = measured render frame time) keeps
+    // real time up to our 60 fps cap; MinHz stays Eternal's 15 (below 15 fps the game slows down as on the Switch).
+    // DM_ETERNAL_ADAPTIVE_TICK=0 keeps the game's values; DM_ETERNAL_TICK_MIN / DM_ETERNAL_TICK_MAX set the range.
+    { const char *adt = getenv("DM_ETERNAL_ADAPTIVE_TICK");
+      if (!(adt && *adt == '0')) {
+          const char *mn = getenv("DM_ETERNAL_TICK_MIN"), *mx = getenv("DM_ETERNAL_TICK_MAX");
+          int lo = mn && *mn ? atoi(mn) : 15, hi = mx && *mx ? atoi(mx) : 60;
+          if (lo < 10) lo = 10; if (hi > 240) hi = 240; if (hi < lo) hi = lo;
+          static char vl[16], vh[16]; snprintf(vl, sizeof vl, "%d", lo); snprintf(vh, sizeof vh, "%d", hi);
+          add("+set"); add("com_fixedTic"); add("1"); add("+set"); add("com_adaptiveTick"); add("1");
+          add("+set"); add("com_adaptiveTickImmediateMode"); add("1");
+          add("+set"); add("com_adaptiveTickMinHz"); add(vl); add("+set"); add("com_adaptiveTickMaxHz"); add(vh);
+      } }
+    // [ETERNAL, as the DOOM 2016 port's linear sticks] The on-screen look stick (DoomPadView) feeds a finger's displacement as tilt:
+    // the game's dead zone, response curve, look slew limit, edge acceleration and smoothing made it sluggish. The same cvars exist
+    // in Eternal (the curve is joy_nxDefaultCurve / joy_nxProCurve there). DM_DOOM_LINEAR_STICKS=0 keeps the game's response.
+    { const char *lin = getenv("DM_DOOM_LINEAR_STICKS");
+      if (!(lin && *lin == '0')) {
+          static const char *const sets[][2] = {{"joy_deadZone", "0"}, {"joy_nxDefaultDeadzone", "0"}, {"joy_nxProDeadzone", "0"},
+              {"joy_powerScale", "1"}, {"joy_gammaLook", "0"}, {"joy_nxDefaultCurve", "0"}, {"joy_nxProCurve", "0"}, {"joy_dampenLook", "0"},
+              {"joy_deltaPerMSLook", "1000"}, {"joy_edgeAccelerationScalar", "0"}, {"joy_mergedDeadZoneAngle", "0"}, {"joy_smoothingEnabled", "0"}};
+          for (size_t i = 0; i < sizeof sets / sizeof *sets; i++) { add("+set"); add(sets[i][0]); add(sets[i][1]); }
+      } }
+    // [ETERNAL, as DM_DOOM_RES] DM_ETERNAL_RES=<0.25..1>: fixed 3D render scale (rs_forceResolution, "Force a specific 0.0 to 1.0
+    // resolution scale"; the game's dynamic resolution stays as shipped otherwise). DM_ETERNAL_DRS=0 turns the game's DRS off.
+    { const char *res = getenv("DM_ETERNAL_RES"); if (!(res && *res)) res = getenv("DM_DOOM_RES");   // the gear menu's 3D resolution item writes DM_DOOM_RES
+      if (res && *res) { static char rv[16]; double f = atof(res); if (f < 0.25) f = 0.25; if (f > 1) f = 1; snprintf(rv, sizeof rv, "%.3f", f);
+                         add("+set"); add("rs_forceResolution"); add(rv); }
+      const char *drs = getenv("DM_ETERNAL_DRS"); if (drs && *drs == '0') { add("+set"); add("rs_enable"); add("0"); } }
 #endif
     const char *extra = getenv("DM_DOOM_ARGS");
     if (extra && *extra) {
