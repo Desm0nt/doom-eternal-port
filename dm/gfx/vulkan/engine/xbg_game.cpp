@@ -4439,6 +4439,7 @@ void bind_cache_reset(){bind_cache=BindCache{};}
 //      (Vulkan's polygon area has the opposite sign of GL's for the same window coordinates; the mirrored viewport
 //      cancelled that) and presents the window texture blitted upside down, as the Switch displays a lower-left window.
 //      Off while the HarmonyOS UI shift is registered (its scissor / viewport offsets assume the mirrored rows).
+extern "C" int dm_nvn_window_origin __attribute__((weak));   // hle_nvn.c: the origin the game chose (1 = UPPER_LEFT)
 namespace taafix {
 int mode_v=-1;
 int mode(){if(mode_v<0){const char *e=getenv("DM_GFX_TAA_FIX");mode_v=e?int(strtol(e,nullptr,0)):2;
@@ -4446,9 +4447,12 @@ int mode(){if(mode_v<0){const char *e=getenv("DM_GFX_TAA_FIX");mode_v=e?int(strt
     // ndcZ)), the light/decal/probe cluster lookup (tc.y * 8 rows) and every fragcoord/row -> NDC reconstruction share this
     // one cause, so they are A/B'd by the same switch (work/research/fog_fix.md).
     if(const char *f=getenv("DM_GFX_FOG_FIX");f && strtol(f,nullptr,0)!=0)mode_v|=2;
-    xbg_logf("NVN TAA fix mask=%#x (DM_GFX_TAA_FIX: 1 probe, 2 NVN lower-left origin)%s",mode_v,(mode_v&2) && g_ui_rect_fn?"; lower-left off: host UI shift registered":"");}return mode_v;}
+    xbg_logf("NVN TAA fix mask=%#x (DM_GFX_TAA_FIX: 1 probe, 2 NVN lower-left origin)%s; game window origin %s",mode_v,(mode_v&2) && g_ui_rect_fn?"; lower-left off: host UI shift registered":"",(&dm_nvn_window_origin && dm_nvn_window_origin==1)?"UPPER_LEFT (lower-left emulation off)":"LOWER_LEFT");}return mode_v;}
 inline bool probe_on(){return (mode()&1)!=0;}
-inline bool lower_left(){return (mode()&2)!=0 && !g_ui_rect_fn;}
+// [ETERNAL] Only for a game on NVN's LOWER_LEFT origin: Eternal sets UPPER_LEFT (nvnDeviceSetWindowOriginMode 1, same rows as
+// Vulkan), where the emulation mirrored every render target's rows against what its shaders expect (TAA reprojection, fog,
+// light clusters, Hi-Z, screen-space effects) while the flipped present hid it in the final image.
+inline bool lower_left(){return (mode()&2)!=0 && !g_ui_rect_fn && !(&dm_nvn_window_origin && dm_nvn_window_origin==1);}
 uint64_t last_out=0,last_frame=UINT64_MAX,frames=0,continuous=0,breaks=0,repeats=0;unsigned logged=0;
 // Guest uniform block of the fragment stage (ub[1][0] = c3 = GLSL binding 0, ub[1][1] = c4 = binding 1), when it holds `bytes`.
 const float *ubo(unsigned slot,size_t bytes){const NVNbufferRange &u=state.ub[1][slot];return u.address && u.size>=bytes?reinterpret_cast<const float*>(uintptr_t(u.address)):nullptr;}
