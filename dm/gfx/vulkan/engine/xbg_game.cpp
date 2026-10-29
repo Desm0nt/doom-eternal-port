@@ -29,6 +29,7 @@ extern "C" int xbg_completion_wait_selftest(char *report,size_t bytes);
 #include "xbg_writeback_policy.h"
 #include "xbg_clear_spv.h"
 #include "xbg_bright_spv.h"
+#include "xbg_deswizzle_spv.h"   // [ETERNAL] gpudesw: block-linear -> linear upload staging on the GPU (xbg_deswizzle.comp)
 #include "xbg_spirv_quad.h"
 #include "xbg_spirv_lone.h"
 #include "xbg_spirv_gscull.h"
@@ -99,6 +100,7 @@ __attribute__((weak)) float dm_bright_k(void);
 #include <condition_variable>
 #include <set>
 #include <dirent.h>
+#include "xbg_deswizzle_plan.h"   // [ETERNAL] gpudesw: staging layout and per-level push constants (shared with tests/gpu_deswizzle_test.cpp)
 extern "C" uint64_t mtl_addr_avail(uint64_t addr);
 extern "C" void mtl_addr_near(uint64_t addr,uint64_t *lo,uint64_t *size);
 extern "C" int mtl_addr(uint64_t addr,uint64_t len,void **buf,uint64_t *off);   // nvn_vk.c: live GPU pools
@@ -600,6 +602,10 @@ struct Slot {
     // gfx-upload-prologue: whole image uploads the prologue command buffer performs (from: the image's layout when this submission starts).
     struct ProImage{VkImage image;VkImageLayout from;VkImageAspectFlags aspects;uint32_t levels,layers;VkBuffer buffer;std::vector<VkBufferImageCopy> copies;};
     std::vector<ProImage> pro_images;
+    // [ETERNAL] gpudesw: whole uploads whose staging xbg_deswizzle.comp writes in the prologue, ahead of pro_images' copies (gpudesw::prologue).
+    // src: the texture storage, a zero-copy view of the guest pool (zc: guest range [lo, lo+src_range)) or a stream copy; push: one dispatch per level / layer.
+    struct ProDesw{VkBuffer src{},dst{};VkDeviceSize src_off=0,src_range=0,dst_off=0,dst_range=0;uint64_t lo=0;bool zc=false;std::vector<XbgDeswPush> push;};
+    std::vector<ProDesw> pro_desw;
     std::map<std::vector<uint64_t>,VkFramebuffer> framebuffers;
     std::map<std::array<uint64_t,4>,VkBufferView> texel_views; // per-frame texel views (same snapshot -> one view)
     Buffer query_results;size_t query_copied=0; // occlusion results copied by the GPU at the end of the frame
@@ -616,6 +622,7 @@ struct Slot {
     std::vector<struct Descriptors*> desc_used; // pooled per-draw descriptor records, returned after this slot's fence // handed out this frame; recycled into spare_sets after the slot fence (no per-frame pool reset)
 };
 Slot slots[2];unsigned slot_index=0;
+namespace gpudesw{void prologue(Slot &s,VkCommandBuffer cmd);void cpu_write(uint64_t address,uint64_t bytes);void shutdown();}   // [ETERNAL] defined before get_image
 // Pending views of the other slot's results (xviews), and arena reuse while a slot with such views was in flight (races).
 // gfx-xview-guard (marker 1 / 0, else DM_GFX_XVIEW_GUARD; A/B target xguard): at such a reuse, a new readback buffer that
 // overlaps a range the reader viewed is not written by the CPU; its contents go to a stream buffer and a prologue command
@@ -632,6 +639,9 @@ uint64_t xviews=0,xview_races=0,xview_guarded=0,xview_guarded_bytes=0;bool xview
 uint64_t uploads_prologue=0,uploads_inpass=0,uploads_broke_pass=0;bool upload_prologue=false;
 // [perf4, from DOOM 2016 port] upload-path CPU per PERF window (NVN PERF uploads ... cpu_ms): full uploads (deswizzle+staging+hash), partial uploads, dirty checks.
 uint64_t upl_full_ns=0,upl_full_bytes=0,upl_full_n=0,upl_part_ns=0,upl_check_ns=0,upl_check_n=0;
+// [ETERNAL] gpudesw (the namespace before get_image): whole uploads de-swizzled on the GPU / on the CPU per PERF window (NVN PERF gpudesw), and the
+// CPU path's cumulative ns per staging byte over comparable textures (colour, not decoded, block-linear) for the estimate of the CPU time saved.
+namespace gpudesw{int mode=-1;uint64_t gpu_n=0,gpu_bytes=0,gpu_ns=0,cpu_n=0,cpu_bytes=0,cpu_ns=0,src_zc=0,src_copy=0,to_copy=0,cpu_levels=0,verified=0,mismatches=0,skipped[4]={};double rate_ns=0,rate_bytes=0;}
 std::atomic<uint64_t> regwait_calls{0},regwait_blocked{0},regwait_ns{0};   // [perf4, from DOOM 2016 port] see RegLock
 // gfx-shader-reuse（标记 1 / 0 / 2，否则 DM_GFX_SHADER_REUSE；A/B 目标 shreuse）：着色器载入直接用预热线程改写好的 SPIR-V（quad、warp、
 // tidy 之后），不在提交线程上再改写；Redmi K50 Ultra 上改写占载入时间的约 80%，大的片段着色器一个 6-9 ms。2：照样改写并比对，用改写的结果。
@@ -875,7 +885,7 @@ Slot &recording_slot(){
         // From here on this slot reuses its readback arena while the other slot, still in flight, may read it through pending
         // views (xview): its GPU reads then race the CPU copies of this submission.
         {const Slot &o=slots[slot_index^1];if(o.pending && o.xview)++xview_races;
-         s.guard.clear();if(o.pending && xview_guard && !ab_off("xguard"))s.guard.swap(s.viewed);s.viewed.clear();s.pro_ops.clear();s.pro_images.clear();}
+         s.guard.clear();if(o.pending && xview_guard && !ab_off("xguard"))s.guard.swap(s.viewed);s.viewed.clear();s.pro_ops.clear();s.pro_images.clear();s.pro_desw.clear();}   // [ETERNAL] pro_desw: gpudesw
         // Pending writebacks still read this slot's readback arena; finish them before trimming.
         for(auto &w:pending_writebacks)if(w.slot==&s){++perf.why_slot;resolve_pending();break;}
         s.stream.trim();s.readback.keep_chunks=s.guard.empty()?1:s.readback.chunks.size();s.readback.trim();
@@ -929,8 +939,10 @@ void submit_slots(bool wait){
             VkCommandBufferBeginInfo pb{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};pb.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;VK(vkBeginCommandBuffer(s.pro,&pb));
             // Earlier submissions first (the other slot still reads these ranges), then the copies, then this submission.
             VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};before.srcAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;before.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
-            vkCmdPipelineBarrier(s.pro,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,1,&before,0,nullptr,0,nullptr);
+            VkPipelineStageFlags before_dst=VK_PIPELINE_STAGE_TRANSFER_BIT;if(!s.pro_desw.empty()){before_dst|=VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;before.dstAccessMask|=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;}   // [ETERNAL] gpudesw dispatches
+            vkCmdPipelineBarrier(s.pro,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,before_dst,0,1,&before,0,nullptr,0,nullptr);
             for(const auto &op:s.pro_ops){VkBufferCopy r{op.src_off,op.dst_off,op.size};vkCmdCopyBuffer(s.pro,op.src,op.dst,1,&r);}
+            gpudesw::prologue(s,s.pro);   // [ETERNAL] de-swizzle into the staging buffers the image copies below read (compute write -> transfer read barrier)
             // gfx-upload-prologue：所有图像一道屏障转成传输目标、各自拷贝、再一道屏障回到 GENERAL。
             // gfx-upload-prologue: one barrier takes every image to a transfer destination, the copies, then one barrier back to GENERAL.
             if(!s.pro_images.empty()){
@@ -1047,6 +1059,13 @@ void perf_frame(){
     xbg_logf("NVN PERF xview views=%.2f races=%.2f guarded=%.2f guarded_kb=%.1f",xviews/f,xview_races/f,xview_guarded/f,xview_guarded_bytes/1024.0/f);xviews=xview_races=xview_guarded=xview_guarded_bytes=0;
     {if(regwait_calls.load()){xbg_logf("NVN PERF regwait calls=%.1f blocked=%.1f wait_ms=%.3f (per frame; game-thread registrations waiting for the translation thread)",regwait_calls.load()/f,regwait_blocked.load()/f,regwait_ns.load()/f/1e6);regwait_calls=0;regwait_blocked=0;regwait_ns=0;}}
     if(uploads_prologue || uploads_inpass || upl_check_n){xbg_logf("NVN PERF uploads window prologue=%llu inpass=%llu broke_pass=%llu full=%llu full_MB=%.2f cpu_ms_per_frame full=%.2f partial=%.2f checks=%.2f (%.1f/frame)",(unsigned long long)uploads_prologue,(unsigned long long)uploads_inpass,(unsigned long long)uploads_broke_pass,(unsigned long long)upl_full_n,upl_full_bytes/1048576.0,upl_full_ns/f/1e6,upl_part_ns/f/1e6,upl_check_ns/f/1e6,upl_check_n/f);uploads_prologue=uploads_inpass=uploads_broke_pass=0;upl_full_ns=upl_full_bytes=upl_full_n=upl_part_ns=upl_check_ns=upl_check_n=0;}
+    // [ETERNAL] gpudesw: textures/MB per frame de-swizzled on the GPU vs the CPU, the CPU ms of both paths, and the CPU ms the GPU path saved
+    // (its bytes at the CPU path's cumulative ns/byte minus its own CPU time; -1 before any comparable CPU upload)
+    if(gpudesw::gpu_n || gpudesw::cpu_n){namespace g=gpudesw;const double rate=g::rate_bytes>0?g::rate_ns/g::rate_bytes:-1.0;
+     xbg_logf("NVN PERF gpudesw mode=%d ab=%d per_frame gpu=%.2f/%.2fMB cpu=%.2f/%.2fMB cpu_ms gpu_path=%.2f cpu_path=%.2f saved_est=%.2f window src_zc=%llu src_copy=%llu to_copy=%llu cpu_levels=%llu skipped(kind/sparse/format/plan)=%llu/%llu/%llu/%llu verify ok=%llu mismatch=%llu",
+         g::mode,int(ab_frame_on),g::gpu_n/f,g::gpu_bytes/1048576.0/f,g::cpu_n/f,g::cpu_bytes/1048576.0/f,g::gpu_ns/1e6/f,g::cpu_ns/1e6/f,rate>0?(double(g::gpu_bytes)*rate-double(g::gpu_ns))/1e6/f:-1.0,
+         (unsigned long long)g::src_zc,(unsigned long long)g::src_copy,(unsigned long long)g::to_copy,(unsigned long long)g::cpu_levels,(unsigned long long)g::skipped[0],(unsigned long long)g::skipped[1],(unsigned long long)g::skipped[2],(unsigned long long)g::skipped[3],(unsigned long long)g::verified,(unsigned long long)g::mismatches);
+     g::gpu_n=g::gpu_bytes=g::gpu_ns=g::cpu_n=g::cpu_bytes=g::cpu_ns=g::src_zc=g::src_copy=g::to_copy=g::cpu_levels=0;for(auto &k:g::skipped)k=0;}
     if(shaders_reused || shader_reuse_mismatches){xbg_logf("NVN PERF shader_reuse window reused=%llu mismatches=%llu",(unsigned long long)shaders_reused,(unsigned long long)shader_reuse_mismatches);shaders_reused=shader_reuse_mismatches=0;}
     if(samples_inpass_n){xbg_logf("NVN PERF samples_inpass=%.1f",samples_inpass_n/f);samples_inpass_n=0;}
     if(wb_skip){xbg_logf("NVN PERF wbskip ab=%d skipped=%.1f (%.2fMB)",int(ab_frame_on),wb_skipped/f,wb_skipped_bytes/1048576.0/f);wb_skipped=wb_skipped_bytes=0;}
@@ -1899,6 +1918,7 @@ uint64_t hash_memory(const void *memory,size_t n){CPU_SCOPE(Hash);hash_site_byte
     uint64_t hash=h[0]^(h[1]*3)^(h[2]*5)^(h[3]*7)^n;for(;i<n;i++){hash^=p[i];hash*=1099511628211ull;}return hash;}
 void invalidate_cpu_range(uint64_t address,uint64_t bytes){CPU_SCOPE(CpuWrite);
     need(address+bytes>=address,"CPU write range overflow");cpu_access(address,bytes,4);snapshot_invalidate(address,bytes);
+    gpudesw::cpu_write(address,bytes);   // [ETERNAL] prologue de-swizzles that would read these bytes from the guest pool later copy the old bytes first
     for_images_overlapping(address,bytes,[&](Image &im){if(draw_detail)draw_timing.image();uint64_t begin=uintptr_t(im.source.mem),end=begin+im.source.L.size;
         // A full storage overwrite replaces the prior GPU contents. A partial
         // overwrite requires GPU-to-NVN readback/merge before applying CPU data.
@@ -2099,6 +2119,138 @@ bool partial_upload(Image &im,const tex_t *t,uint64_t since,uint64_t stamp=0){
     }
     return true;
 }
+// [ETERNAL] gpudesw: GPU deswizzle of whole texture uploads. The CPU path de-swizzles every level / layer with nvn_deswizzle (a 16-byte memcpy
+// per nvn_bl_offset) into a vector and then copies that into a stream buffer; here xbg_deswizzle.comp writes the same staging layout
+// (xbg_deswizzle_plan.h) from the raw block-linear storage, so the VkBufferImageCopy regions, the prologue / in-pass choice, the hash and the
+// dirty tracking stay as they were. Source: the zero-copy view of the guest pool (zc::view; prologue uploads only) or one memcpy of the storage
+// into a stream buffer. Prologue uploads queue their dispatches in Slot::pro_desw, which submit_slots records ahead of pro_images' copies (compute
+// write -> transfer read barrier); in-pass uploads record dispatch, barrier and copy in the same non-draw command span.
+// Taken: colour, not CPU-decoded (native ASTC/BC blocks or uncompressed), block-linear (not LINEAR), single-sampled, not in a virtual pool
+// (im.sparse), 1/2/4/8/16 bytes per texel or block, storage below 255 MB, >= DM_GFX_GPU_DESWIZZLE_MIN bytes (64 KiB) done by the shader. A level
+// the shader cannot take (pitch not a multiple of 4, source not 16-byte aligned) is de-swizzled on the CPU into the same staging. The rest
+// (depth/stencil, decoded BC, LINEAR, multisample, sparse, small textures, partial re-uploads) keeps the CPU path.
+// A zero-copy source is read when the prologue runs, after the whole submission was recorded: a CPU write of the replay in between
+// (invalidate_cpu_range: buffer copies, uniform updates, fills, write-backs, texture writes) first copies the job's source as it is (cpu_write),
+// and storage under a pending GPU write-back is copied at once. Game threads' writes are seen as with every zero-copy buffer (the dirty tracker or
+// the next hash re-uploads, as after a CPU upload).
+// DM_GFX_GPU_DESWIZZLE: 0 off, 1 on (default), 2 on without zero-copy sources; A/B target gpudesw. DM_GFX_GPU_DESWIZZLE_VERIFY=1 (or N): the first
+// 64 (N) GPU-deswizzled textures are de-swizzled on the CPU as well and compared with the staging after the slot's fence (NVN gpu deswizzle verify).
+namespace gpudesw {
+int verify_left=0;bool verify_on=false;uint64_t min_bytes=65536;bool failed=false;
+VkDescriptorSetLayout set_layout{};VkPipelineLayout layout{};VkPipeline pipeline{};
+// Descriptor sets per frame slot, recycled when the slot records again (its last submission has retired; every set is rewritten before use, as
+// the engine's own sets: no vkResetDescriptorPool trampoline), allocated SETS at a time from pools that only grow
+constexpr uint32_t SETS=64;struct Pools{std::vector<VkDescriptorPool> pools;std::vector<VkDescriptorSet> sets;size_t used=0;uint64_t serial=0;};Pools pools[2];
+bool on(){
+    if(mode<0){const char *e=getenv("DM_GFX_GPU_DESWIZZLE");mode=e?atoi(e):1;if(const char *m=getenv("DM_GFX_GPU_DESWIZZLE_MIN"))min_bytes=strtoull(m,nullptr,0);
+        const char *v=getenv("DM_GFX_GPU_DESWIZZLE_VERIFY");const int n=v?atoi(v):0;verify_left=n==1?64:std::max(0,n);verify_on=verify_left>0;
+        xbg_logf("NVN gpu deswizzle mode=%d min_bytes=%llu verify=%d (DM_GFX_GPU_DESWIZZLE / _MIN / _VERIFY)",mode,(unsigned long long)min_bytes,verify_left);}
+    return mode>0 && !failed && !ab_off("gpudesw");
+}
+void shutdown(){
+    for(auto &p:pools){for(auto q:p.pools)vkDestroyDescriptorPool(cfg.device,q,nullptr);p=Pools{};}
+    if(pipeline)vkDestroyPipeline(cfg.device,pipeline,nullptr);if(layout)vkDestroyPipelineLayout(cfg.device,layout,nullptr);if(set_layout)vkDestroyDescriptorSetLayout(cfg.device,set_layout,nullptr);
+    pipeline={};layout={};set_layout={};failed=false;
+}
+bool prepare(){
+    if(pipeline)return true;if(failed)return false;
+    VkDescriptorSetLayoutBinding b[3]{};for(uint32_t i=0;i<3;i++)b[i]={i,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
+    VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};dl.bindingCount=3;dl.pBindings=b;VK(vkCreateDescriptorSetLayout(cfg.device,&dl,nullptr,&set_layout));
+    VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(XbgDeswPush)};VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};li.setLayoutCount=1;li.pSetLayouts=&set_layout;li.pushConstantRangeCount=1;li.pPushConstantRanges=&push;
+    VK(vkCreatePipelineLayout(cfg.device,&li,nullptr,&layout));
+    VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};mi.codeSize=sizeof(xbg_deswizzle_cs);mi.pCode=xbg_deswizzle_cs;VkShaderModule module{};VK(vkCreateShaderModule(cfg.device,&mi,nullptr,&module));
+    VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};ci.stage={VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};ci.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;ci.stage.module=module;ci.stage.pName="main";ci.layout=layout;
+    VkResult r=vkCreateComputePipelines(cfg.device,pipeline_cache,1,&ci,nullptr,&pipeline);vkDestroyShaderModule(cfg.device,module,nullptr);
+    if(r!=VK_SUCCESS){pipeline={};failed=true;xbg_logf("NVN gpu deswizzle: off (compute pipeline result=%d)",int(r));return false;}
+    xbg_logf("NVN gpu deswizzle: ready (minStorageBufferOffsetAlignment=%llu maxStorageBufferRange=%u)",(unsigned long long)properties.limits.minStorageBufferOffsetAlignment,properties.limits.maxStorageBufferRange);return true;
+}
+VkDescriptorSet alloc_set(unsigned si){
+    Pools &p=pools[si&1];if(p.serial!=slot_serial){p.serial=slot_serial;p.used=0;}
+    if(p.used==p.sets.size()){VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,3*SETS};VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};pi.maxSets=SETS;pi.poolSizeCount=1;pi.pPoolSizes=&size;
+        VkDescriptorPool q{};VK(vkCreateDescriptorPool(cfg.device,&pi,nullptr,&q));p.pools.push_back(q);
+        VkDescriptorSetLayout layouts[SETS];for(auto &l:layouts)l=set_layout;VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};ai.descriptorPool=q;ai.descriptorSetCount=SETS;ai.pSetLayouts=layouts;
+        p.sets.resize(p.sets.size()+SETS);VK(vkAllocateDescriptorSets(cfg.device,&ai,p.sets.data()+p.sets.size()-SETS));}
+    return p.sets[p.used++];
+}
+// One texture's dispatches, one per level / layer the shader does (the caller binds the pipeline)
+void record(VkCommandBuffer cmd,unsigned si,const Slot::ProDesw &j){
+    VkDescriptorSet set=alloc_set(si);
+    VkDescriptorBufferInfo bi[3]={{j.src,j.src_off,j.src_range},{j.dst,j.dst_off,j.dst_range},{j.dst,j.dst_off,j.dst_range}};VkWriteDescriptorSet w[3]{};
+    for(uint32_t i=0;i<3;i++){w[i].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;w[i].dstSet=set;w[i].dstBinding=i;w[i].descriptorCount=1;w[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;w[i].pBufferInfo=&bi[i];}
+    vkUpdateDescriptorSets(cfg.device,3,w,0,nullptr);vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,1,&set,0,nullptr);
+    for(const auto &p:j.push){uint32_t gx,gy;xbg_desw_groups(p.total,&gx,&gy);vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(XbgDeswPush),&p);vkCmdDispatch(cmd,gx,gy,1);}
+}
+// The shader's staging writes -> the copies into the images (and the host when DM_GFX_GPU_DESWIZZLE_VERIFY reads the staging after the fence)
+void written(VkCommandBuffer cmd){VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};b.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;b.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT|(verify_on?VK_ACCESS_HOST_READ_BIT:0);
+    vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT|(verify_on?VK_PIPELINE_STAGE_HOST_BIT:0),0,1,&b,0,nullptr,0,nullptr);}
+// submit_slots: the slot's queued uploads, in its prologue command buffer after the first barrier and before the image copies
+void prologue(Slot &s,VkCommandBuffer cmd){
+    if(s.pro_desw.empty())return;vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline);
+    for(const auto &j:s.pro_desw)record(cmd,unsigned(&s-slots),j);written(cmd);s.pro_desw.clear();
+}
+// An in-pass upload: inside its non-draw command span (Commands ended the open pass and put a full barrier), before the copy
+void record_now(VkCommandBuffer cmd,const Slot::ProDesw &j){vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline);record(cmd,unsigned(&recording_slot()-slots),j);written(cmd);}
+// invalidate_cpu_range: the replay is about to write [address, address+bytes). A queued zero-copy source over it gets a copy of the bytes as they
+// are now (what the CPU path read at get_image), so the prologue never reads the newer ones.
+void cpu_write(uint64_t address,uint64_t bytes){
+    Slot &s=slots[slot_index];if(!s.recording || s.pro_desw.empty() || !bytes)return;
+    for(auto &j:s.pro_desw)if(j.zc && address<j.lo+j.src_range && j.lo<address+bytes){const void *g=reinterpret_cast<const void*>(uintptr_t(j.lo));
+        Buffer b=s.stream.alloc(size_t(j.src_range));{evguard::EngineRead er(g,size_t(j.src_range));memcpy(b.mapped,g,size_t(j.src_range));}b.flush();j.src=b.buffer;j.src_off=b.offset;j.zc=false;++to_copy;}
+}
+// A pending write-back of a GPU-written image (cpu_visible) over [a, a+n): a zero-copy source could see it half applied
+bool image_writeback_over(uint64_t a,uint64_t n){
+    for(const auto &p:pending_image_writebacks){auto f=images.find(p.serial);if(f==images.end() || !f->second->source.mem)continue;const tex_t &x=f->second->source;const uint64_t b=uint64_t(uintptr_t(x.mem));if(a<b+x.L.size && b<a+n)return true;}
+    return false;
+}
+// The CPU path's time (get_image_slow): per window and, for comparable textures, the cumulative rate behind saved_est
+void note_cpu(const Image &im,const tex_t *t,size_t bytes,uint64_t ns){++cpu_n;cpu_bytes+=bytes;cpu_ns+=ns;
+    if(im.aspects==VK_IMAGE_ASPECT_COLOR_BIT && !im.decoded && !(t->d.flags&0x10) && bytes){rate_ns+=double(ns);rate_bytes+=double(bytes);}}
+// get_image_slow, whole upload: plan the staging, take the source, de-swizzle the levels the shader cannot take on the CPU into the staging, and
+// fill job (dispatches) and copies (the CPU path's regions, staging offsets included); bytes = the CPU path's linear.size(). false: the CPU path
+// uploads (stream memory taken by a refused plan is dropped with the slot).
+bool upload(Image &im,const tex_t *t,bool pro,Slot::ProDesw &job,Buffer &staging,std::vector<VkBufferImageCopy> &copies,size_t &bytes){
+    if(!on())return false;
+    if(im.aspects!=VK_IMAGE_ASPECT_COLOR_BIT || im.decoded || (t->d.flags&0x10) || im.samples!=VK_SAMPLE_COUNT_1_BIT || t->d.samples>1 || !t->mem || t->L.size<min_bytes || t->L.size>(255u<<20)){++skipped[0];return false;}
+#ifdef DM_GAME_ETERNAL
+    if(im.sparse){++skipped[1];return false;}   // virtual pool: read through the host range (aliases, copies, zero pages) on the CPU
+#endif
+    int bw=1,bh=1;const int bpb=nvn_fmt_bpb(t->d.format,&bw,&bh);
+    if(bpb<=0 || bpb>16 || (bpb&(bpb-1)) || uint32_t(bpb)!=im.bpp){++skipped[2];return false;}
+    if(!prepare())return false;
+    const uint64_t t0=timing_clock(),addr=uint64_t(uintptr_t(t->mem)),size=t->L.size;
+    const VkDeviceSize align=std::max<VkDeviceSize>(16,properties.limits.minStorageBufferOffsetAlignment),limit=properties.limits.maxStorageBufferRange;
+    // Source: the guest pool itself when the upload goes in the prologue (cpu_write keeps it right) and no pending write-back covers the storage
+    Buffer src{};uint64_t lo=addr,delta=0,range=(size+15)&~uint64_t(15);bool zc_src=false;
+    if(pro && mode==1 && zc::enabled>0 && !overlaps_pending(addr,size) && !image_writeback_over(addr,size)){
+        const uint64_t l=addr&~uint64_t(align-1),r=((addr+size+15)&~uint64_t(15))-l;
+        if(r<=limit && zc::view(l,r,align,src)){zc_src=true;lo=l;delta=addr-l;range=r;}}
+    std::vector<XbgDeswLevel> plan;uint64_t shader_bytes=0;
+    const uint64_t total=xbg_desw_plan(&t->d,im.width,im.height,im.depth,im.levels,im.layers,im.bpp,bw>1 || bh>1,delta,delta+size,plan,&shader_bytes);
+    const uint64_t dst_range=(total+15)&~uint64_t(15);
+    if(!total || shader_bytes<min_bytes || dst_range>(256u<<20) || dst_range>limit || range>limit){++skipped[3];return false;}
+    if(!zc_src)src=stream_buffer(size_t(range),t->mem,size_t(size),true);
+    staging=stream_buffer(size_t(dst_range),nullptr,0,false);uint8_t *mapped=static_cast<uint8_t*>(staging.mapped);bool cpu_level=false;
+    job=Slot::ProDesw{};job.src=src.buffer;job.src_off=src.offset;job.src_range=range;job.dst=staging.buffer;job.dst_off=staging.offset;job.dst_range=dst_range;job.lo=lo;job.zc=zc_src;
+    copies.clear();
+    for(const auto &l:plan){
+        if(l.gpu)job.push.push_back(l.push);
+        else{need(nvn_deswizzle(&t->d,l.level,l.layer,t->mem,mapped+l.begin,l.pitch)==0,"Texture deswizzle failed");cpu_level=true;++cpu_levels;}
+        VkBufferImageCopy c{};c.bufferOffset=staging.offset+l.begin;c.imageSubresource={im.aspects,l.level,l.layer,1};c.imageExtent={l.w,l.h,l.depth};copies.push_back(c);}
+    if(cpu_level)staging.flush();
+    bytes=size_t(total);++gpu_n;gpu_bytes+=total;++(zc_src?src_zc:src_copy);
+    if(verify_left>0){--verify_left;   // DM_GFX_GPU_DESWIZZLE_VERIFY: the CPU result of the shader's levels, compared with the staging after the slot's fence
+        auto ref=std::make_shared<std::vector<uint8_t>>(size_t(total));std::vector<XbgDeswLevel> gl;
+        for(const auto &l:plan)if(l.gpu){nvn_deswizzle(&t->d,l.level,l.layer,t->mem,ref->data()+l.begin,l.pitch);gl.push_back(l);}
+        Buffer st=staging;const uint64_t serial=t->serial;const int fmt=t->d.format,target=t->d.target;const uint32_t w=im.width,h=im.height,d=im.depth,lv=im.levels,ly=im.layers;
+        retire_handle([ref,gl,st,serial,fmt,target,w,h,d,lv,ly,zc_src,total]()mutable{st.invalidate();const uint8_t *g=static_cast<const uint8_t*>(st.mapped);long long diff=-1;int dl=-1,dy=-1;
+            for(const auto &l:gl)if(memcmp(g+l.begin,ref->data()+l.begin,size_t(l.bytes))){size_t i=0;while(g[l.begin+i]==(*ref)[l.begin+i])++i;diff=(long long)(l.begin+i);dl=int(l.level);dy=int(l.layer);break;}
+            ++(diff<0?verified:mismatches);
+            xbg_logf("NVN gpu deswizzle verify serial=%llu fmt=%#x %ux%ux%u target=%d levels=%u layers=%u src=%s bytes=%llu gpu_levels=%zu %s first_diff=%lld level=%d layer=%d (ok %llu mismatch %llu)",
+                (unsigned long long)serial,fmt,w,h,d,target,lv,ly,zc_src?"zc":"copy",(unsigned long long)total,gl.size(),diff<0?"ok":"MISMATCH",diff,dl,dy,(unsigned long long)verified,(unsigned long long)mismatches);});}
+    {static unsigned n=0;if(n++<8)xbg_logf("NVN gpu deswizzle upload serial=%llu fmt=%#x %ux%ux%u target=%d levels=%u layers=%u bytes=%llu shader_bytes=%llu dispatches=%zu src=%s %s",(unsigned long long)t->serial,t->d.format,im.width,im.height,im.depth,t->d.target,im.levels,im.layers,(unsigned long long)total,(unsigned long long)shader_bytes,job.push.size(),zc_src?"zc":"copy",pro?"prologue":"inpass");}
+    gpu_ns+=timing_clock()-t0;return true;
+}
+}
 inline Image &get_image(const tex_t *t,bool upload){
     if(read_preflight)return get_image_read(t,upload);
     if(img_fast && t && t->serial && t->magic==MAGIC('T','E','X',0) && !provenance_file){
@@ -2216,6 +2368,10 @@ Image &get_image_slow(const tex_t *t,bool upload){CPU_SCOPE(Image);
         need(t->mem && t->pool && t->off>=0 && uint64_t(t->off)<=t->pool->size && t->L.size<=t->pool->size-uint64_t(t->off),"Texture storage outside memory pool");
         if(im.aspects!=VK_IMAGE_ASPECT_COLOR_BIT)xbg_logf("NVN depth initial upload serial=%llu format=%#x vkFormat=%u target=%d extent=%ux%ux%u levels=%u layers=%u source=%p bytes=%llu",(unsigned long long)t->serial,t->d.format,unsigned(im.fmt),t->d.target,im.width,im.height,im.depth,im.levels,im.layers,t->mem,(unsigned long long)t->L.size);
         std::vector<uint8_t> linear;std::vector<VkBufferImageCopy> copies;
+        // [ETERNAL] gpudesw: the shader de-swizzles into the staging (the layout and regions of the loop below); false leaves the upload to the CPU loop
+        const bool pro=upload_prologue && im.slot_use!=slot_serial && !ab_off("uppro");Buffer staging{};size_t staged=0;Slot::ProDesw desw;
+        const bool gpu_desw=gpudesw::upload(im,t,pro,desw,staging,copies,staged);const uint64_t cpu_t0=timing_clock();
+        if(!gpu_desw){
         for(uint32_t layer=0;layer<im.layers;layer++)for(uint32_t level=0;level<im.levels;level++){
             uint32_t w=std::max(1u,im.width>>level),h=std::max(1u,im.height>>level),depth=std::max(1u,im.depth>>level);
             if(im.aspects!=VK_IMAGE_ASPECT_COLOR_BIT){
@@ -2241,17 +2397,19 @@ Image &get_image_slow(const tex_t *t,bool upload){CPU_SCOPE(Image);
             else need(nvn_deswizzle(&t->d,level,layer,t->mem,linear.data()+begin,size_t(w)*im.bpp)==0,"Texture deswizzle failed");
             VkBufferImageCopy c{};c.bufferOffset=begin;c.imageSubresource={im.aspects,level,layer,1};c.imageExtent={w,h,depth};copies.push_back(c);
         }
-        Buffer staging=stream_buffer(linear.size(),linear.data(),linear.size(),false);for(auto &copy:copies)copy.bufferOffset+=staging.offset;
+        staging=stream_buffer(linear.size(),linear.data(),linear.size(),false);for(auto &copy:copies)copy.bufferOffset+=staging.offset;
+        staged=linear.size();gpudesw::note_cpu(im,t,staged,timing_clock()-cpu_t0);}   // [ETERNAL] gpudesw: CPU path time
         // gfx-upload-prologue：这次提交里还没有命令用过这张图，它的新内容可以排在整个提交之前，前面没有读到旧内容的命令。
         // gfx-upload-prologue: no command of this submission used this image yet, so its new contents can go ahead of the whole
         // submission; no earlier command read the old contents.
-        if(upload_prologue && im.slot_use!=slot_serial && !ab_off("uppro")){Slot &s=recording_slot();
+        if(pro){Slot &s=recording_slot();if(gpu_desw)s.pro_desw.push_back(std::move(desw));   // [ETERNAL] gpudesw: its dispatches run ahead of the prologue's copies
             s.pro_images.push_back({im.image,im.layout,im.aspects,im.levels,im.layers,staging.buffer,copies});im.layout=VK_IMAGE_LAYOUT_GENERAL;++uploads_prologue;}
         else{++uploads_inpass;if(open_pass.cmd)++uploads_broke_pass;
-            Commands c;im.transition(c.command,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);vkCmdCopyBufferToImage(c.command,staging.buffer,im.image,im.layout,copies.size(),copies.data());im.transition(c.command,VK_IMAGE_LAYOUT_GENERAL);c.finish();}
+            Commands c;if(gpu_desw)gpudesw::record_now(c.command,desw);   // [ETERNAL] gpudesw: dispatch + compute -> transfer barrier ahead of the copy
+            im.transition(c.command,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);vkCmdCopyBufferToImage(c.command,staging.buffer,im.image,im.layout,copies.size(),copies.data());im.transition(c.command,VK_IMAGE_LAYOUT_GENERAL);c.finish();}
         im.uploaded=true;provenance_write(im,__LINE__);hash_site=3;im.cpu_hash=hash_memory(t->mem,t->L.size);hash_site=0;im.checked_submission=stats.submissions;
         if(partial_eligible(im,t) && !ab_off("texdirty")){nvn_dirty_protect(t->mem,t->L.size);im.dirty_stamp=im.dirty_seen=nvn_dirty_now();im.stable_checks=4;}
-        if(reupload)++hud::reuploads;else ++hud::uploads;hud::upload_bytes+=linear.size();hud::upload_ns+=timing_clock()-up_t0;upl_full_ns+=timing_clock()-up_t0;upl_full_bytes+=linear.size();++upl_full_n;
+        if(reupload)++hud::reuploads;else ++hud::uploads;hud::upload_bytes+=staged;hud::upload_ns+=timing_clock()-up_t0;upl_full_ns+=timing_clock()-up_t0;upl_full_bytes+=staged;++upl_full_n;
     }
     provenance_image(upload?"GET_UPLOAD":"GET",t,im);im.slot_use=slot_serial;return im;
 }
@@ -5784,7 +5942,7 @@ extern "C" int xbg_game_profile_cpu(uint64_t first_frame,uint32_t frame_count){
     xbg_logf("NVN CPU_TIMING armed first=%llu count=%u maxSeconds=60 clock=steady elapsed-not-thread-cpu",(unsigned long long)first_frame,frame_count);
     if(first_frame==1)timing_start();return 0;
 }
-extern "C" int xbg_game_shutdown(){gfx_drain();gfx_async_stop();std::lock_guard<std::recursive_mutex> lock(mutex);if(!initialized)return 0;timing_report("shutdown-partial");provenance_close("SHUTDOWN");resolve_pending();submit_slots(true);save_pipeline_cache();pending_writebacks.clear();pending_reports.clear();pending_events.clear();recording_events.clear();epochs.clear();VkResult r=vkQueueWaitIdle(cfg.queue);if(r!=VK_SUCCESS)return r;wtrack::release();destroy_slots();clear_pipeline_objects();cache_save_join();warm::shutdown();bright::shutdown();
+extern "C" int xbg_game_shutdown(){gfx_drain();gfx_async_stop();std::lock_guard<std::recursive_mutex> lock(mutex);if(!initialized)return 0;timing_report("shutdown-partial");provenance_close("SHUTDOWN");resolve_pending();submit_slots(true);save_pipeline_cache();pending_writebacks.clear();pending_reports.clear();pending_events.clear();recording_events.clear();epochs.clear();VkResult r=vkQueueWaitIdle(cfg.queue);if(r!=VK_SUCCESS)return r;wtrack::release();destroy_slots();clear_pipeline_objects();cache_save_join();warm::shutdown();bright::shutdown();gpudesw::shutdown();
 #ifdef DM_GAME_ETERNAL
     bindless::destroy();
 #endif

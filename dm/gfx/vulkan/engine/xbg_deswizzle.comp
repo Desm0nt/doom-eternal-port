@@ -1,0 +1,23 @@
+#version 450
+// [ETERNAL] GPU deswizzle of whole texture uploads (gpudesw in xbg_game.cpp): Tegra block-linear guest storage -> the linear staging
+// layout of the CPU path (nvn_deswizzle), which vkCmdCopyBufferToImage then reads. One dispatch per level and layer; each invocation
+// moves the 16 bytes of one GOB line piece. The address math is xbg_deswizzle_math.h (shared with tests/gpu_deswizzle_test.cpp).
+// Regenerate xbg_deswizzle_spv.h after editing this file or the header (the command is at the top of that file).
+#include "xbg_deswizzle_math.h"
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Src { uvec4 s[]; } src;    // texture storage (zero-copy guest pool view or a copy)
+layout(std430, set = 0, binding = 1) writeonly buffer Dst { uint w[]; } dst;    // staging, 4-byte view (pitch a multiple of 4)
+layout(std430, set = 0, binding = 2) writeonly buffer Dst4 { uvec4 v[]; } dst4; // the same staging range, 16-byte view (wide != 0)
+// = XbgDeswPush (xbg_deswizzle_plan.h); offsets in bytes from the bound ranges' starts
+layout(push_constant) uniform Push { uint src_off, src_end, row_bytes, rows, th, td, dst_off, pitch, segs, total, wide, pad; } pc;
+
+void main() {
+    uint idx = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 64u + gl_LocalInvocationIndex;
+    if (idx >= pc.total) return;
+    uint x = desw_x(idx, pc.segs), y = desw_y(idx, pc.segs, pc.rows), z = desw_z(idx, pc.segs, pc.rows);
+    uint at = pc.src_off + desw_bl(x, y, z, pc.row_bytes, pc.rows, pc.th, pc.td);
+    uvec4 v = at + 16u <= pc.src_end ? src.s[at >> 4] : uvec4(0u);
+    uint n = min(16u, pc.row_bytes - x), o = pc.dst_off + desw_dst(x, y, z, pc.rows, pc.pitch);
+    if (pc.wide != 0u && n == 16u) dst4.v[o >> 4] = v;
+    else { uint i = o >> 2; dst.w[i] = v.x; if (n > 4u) dst.w[i + 1u] = v.y; if (n > 8u) dst.w[i + 2u] = v.z; if (n > 12u) dst.w[i + 3u] = v.w; }
+}
