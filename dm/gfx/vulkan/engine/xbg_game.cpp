@@ -37,6 +37,7 @@ extern "C" int xbg_completion_wait_selftest(char *report,size_t bytes);
 #include "xbg_spirv_temps.h"
 #include "xbg_spirv_raster.h"
 #include "xbg_spirv_gspass.h"
+#include "xbg_spirv_poolidx.h"   // [ETERNAL] bindless residency: pool indices a draw can take
 #include "../../nvn/nvn_cover.h"
 extern "C" {
 #include "../../tex/nvn_deswizzle.h"
@@ -51,6 +52,15 @@ __attribute__((weak)) void nvn_dirty_slot_stats(int *live,int *used_slots,uint64
 __attribute__((weak)) int nvn_texel_sync_on(void);
 __attribute__((weak)) void nvn_texel_lock(void);
 __attribute__((weak)) void nvn_texel_unlock(void);
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL] Virtual (sparse) memory pools (hle_nvn.c, nvnMemoryPoolMapVirtual; design from nxnative, MIT): by host address. Weak like the tracker.
+__attribute__((weak)) int nvn_sparse_at(const void *a);
+__attribute__((weak)) uint64_t nvn_sparse_gen(void);
+__attribute__((weak)) int nvn_sparse_since(const void *a,uint64_t n,uint64_t gen,uint64_t stamp);
+__attribute__((weak)) void nvn_sparse_protect(const void *a,uint64_t n);
+__attribute__((weak)) uint64_t nvn_sparse_refresh(const void *a,uint64_t n);
+__attribute__((weak)) int nvn_sparse_alias(uint64_t lo,uint64_t hi);
+#endif
 // 3D 画面加亮的曝光 k（宿主 dm/host/dm_bright.c）；弱：不链宿主的图形单测不加亮
 // Exposure k of the 3D picture brightening (the host's dm/host/dm_bright.c); weak: graphics unit tests without the host do not brighten
 __attribute__((weak)) float dm_bright_k(void);
@@ -89,9 +99,10 @@ __attribute__((weak)) float dm_bright_k(void);
 #include <condition_variable>
 #include <set>
 #include <dirent.h>
+extern "C" int mtl_addr(uint64_t addr,uint64_t len,void **buf,uint64_t *off);   // nvn_vk.c: live GPU pools
 #include <unwind.h>
 #include <dlfcn.h>
-#ifdef DM_GAME_ETERNAL   // [ETERNAL] textures in unbacked virtual pools have no CPU storage: no content checks
+#ifdef DM_GAME_ETERNAL   // [ETERNAL] safety net: textures without host storage (beyond a virtual pool's host range) get no content checks
 #define ETERNAL_TEX_STORAGE_OK(t) ((t)->mem && (t)->pool && (t)->off>=0 && uint64_t((t)->off)<=(t)->pool->size && (t)->L.size<=(t)->pool->size-uint64_t((t)->off))
 #else
 #define ETERNAL_TEX_STORAGE_OK(t) true
@@ -1124,6 +1135,7 @@ bool pending_view(uint64_t address,uint64_t bytes,VkDeviceSize align,Buffer &out
 // into a persistent per-address buffer (two versions; a version is reused only once its frame slot retired).
 // Every 240th use is verified against guest memory in full. On by default where the host routes faults here
 // (xbg_wtrack_use_host_hooks); files/gfx-no-wtrack or gfx-wtrack = '0' disables it.
+extern "C" int nvn_dirty_disabled(void) __attribute__((weak));
 namespace wtrack {
 constexpr size_t min_bytes=1u<<20;constexpr unsigned max_regions=8,versions=2;bool enabled=true;int marker=-1;   // marker: gfx-wtrack 1 / 0 (or gfx-no-wtrack), -1 = none
 struct Region{std::atomic<uintptr_t> begin{0},end{0};std::atomic<uint8_t> *dirty=nullptr;};
@@ -1146,11 +1158,16 @@ struct Tracked{uint64_t address=0;size_t bytes=0;uintptr_t pbegin=0;size_t npage
 std::map<std::pair<uint64_t,size_t>,std::unique_ptr<Tracked>> tracked;bool exhausted=false;
 uint64_t copied_bytes=0,dirty_pages=0,mismatches=0,fallbacks=0;
 bool activate(Tracked &t){
+    if(nvn_dirty_disabled && nvn_dirty_disabled())return false;   // no resumable write faults here (native bridge)
     if(!installed){   // a host that routes faults to xbg_wtrack_fault marks this installed (xbg_wtrack_use_host_hooks)
         struct sigaction sa{};sa.sa_sigaction=handler;sa.sa_flags=SA_SIGINFO|SA_ONSTACK|SA_NODEFER;sigemptyset(&sa.sa_mask);if(sigaction(SIGSEGV,&sa,&previous)){enabled=false;return false;}installed=true;}
     unsigned n=nregions.load();if(n>=max_regions)return false;
     t.pbegin=uintptr_t(t.address)&~uintptr_t(4095);uintptr_t pend=(uintptr_t(t.address)+t.bytes+4095)&~uintptr_t(4095);
     for(unsigned i=0;i<n;i++){uintptr_t b=regions[i].begin.load(),e=regions[i].end.load();if(t.pbegin<e && pend>b)return false;} // overlapping regions unsupported
+#ifdef DM_GAME_ETERNAL
+    // [ETERNAL] a virtual pool's range changes without writes to it (MapVirtual remaps it, the CPU writes the physical pages): not write-trackable
+    if(nvn_sparse_alias && nvn_sparse_alias(t.pbegin,pend)){static unsigned nv=0;if(nv++<8)xbg_logf("NVN wtrack region refused addr=%#llx: virtual (sparse) pool range",(unsigned long long)t.address);return false;}
+#endif
     // Pages the HLE's dirty-page tracker has ever protected (the vertex/index cache) are its for good: its fault hook runs
     // first and takes a fault on such a page as already handled, so a protection of ours there would re-fault forever.
     if(nvn_dirty_since && nvn_dirty_tracked)for(uintptr_t pg=t.pbegin;pg<pend;pg+=4096){const void *q=reinterpret_cast<const void*>(pg);if(nvn_dirty_tracked(q,1) && nvn_dirty_since(q,1,0)){xbg_logf("NVN wtrack region refused addr=%#llx: page %#llx belongs to the dirty-page tracker",(unsigned long long)t.address,(unsigned long long)pg);return false;}}
@@ -1222,7 +1239,7 @@ void release(){
 // xbg_wtrack_prepare is for host writes into guest memory that do not fault (a syscall gets EFAULT).
 // With the host owning the fault handler, write tracking is on unless a marker turns it off (Redmi K50 Ultra camp A/B: CPU
 // -1.15 ms per frame, no mismatches); without it, it stays opt-in (gfx-wtrack = '1') with the engine's own handler.
-extern "C" void xbg_wtrack_use_host_hooks(void){wtrack::installed=wtrack::host_hooks=true;if(wtrack::marker!=0)wtrack::enabled=true;xbg_logf("NVN wtrack through host hooks enabled=%d",int(wtrack::enabled));}
+extern "C" void xbg_wtrack_use_host_hooks(void){wtrack::installed=wtrack::host_hooks=true;if(wtrack::marker!=0)wtrack::enabled=true;if(nvn_dirty_disabled && nvn_dirty_disabled())wtrack::enabled=false;xbg_logf("NVN wtrack through host hooks enabled=%d",int(wtrack::enabled));}
 extern "C" int xbg_wtrack_fault(void *addr){return wtrack::unprotect(uintptr_t(addr),1);}
 extern "C" void xbg_wtrack_prepare(void *addr,size_t len){if(len)wtrack::unprotect(uintptr_t(addr),len);}
 // Texture content checks through the write-protect tracker (nvn_dirty.c), as nvn_mtl.m tex_mtl does on iOS: once a texture
@@ -1468,6 +1485,9 @@ struct Image {
     // (gfx-upload-prologue decides by it whether an upload may go ahead of the submission).
     uint64_t slot_use=0;
     uint64_t dirty_stamp=0,dirty_seen=0;   // tex_dirty: the tracker stamp of the checked content (0: not tracked yet) and the tracker generation last checked
+#ifdef DM_GAME_ETERNAL
+    uint64_t sparse_gen=0,sparse_stamp=0;bool sparse=false;   // [ETERNAL] storage in a virtual pool: mapping generation and dirty stamp of the checked content (sparse_check)
+#endif
     std::map<std::array<uint32_t,8>,VkImageView> views;std::vector<std::vector<uint64_t>> fb_keys; // fb_keys: persistent framebuffers using these views
     ~Image(){image_bytes_live-=mem_bytes;bc_image_bytes_live-=bc_bytes;bc_data_bytes_live-=bc_data;forget_framebuffers(*this);for(auto &v:views)vkDestroyImageView(cfg.device,v.second,nullptr);if(image)vkDestroyImage(cfg.device,image,nullptr);if(memory)vkFreeMemory(cfg.device,memory,nullptr);}
     void transition(VkCommandBuffer cmd,VkImageLayout next){
@@ -2079,6 +2099,18 @@ Image &get_image_slow(const tex_t *t,bool upload){CPU_SCOPE(Image);
     Image &im=*hit;
     // NVN CPU-coherent pools may be written without FlushMappedRange. Detect
     // such writes once per submit; command CPU writes also invalidate below.
+#ifdef DM_GAME_ETERNAL
+    // [ETERNAL] a texture in a virtual pool changes when a mapping in its range changes or the CPU writes a physical page behind it
+    // (the virtual range itself is never written by the CPU): the page table answers, the hash confirms (nxnative's nvn_sparse_since)
+    if(upload && im.uploaded && !im.gpu_written && im.sparse && im.checked_submission!=stats.submissions){
+        im.checked_submission=stats.submissions;
+        if(nvn_sparse_since(t->mem,t->L.size,im.sparse_gen,im.sparse_stamp)){
+            const uint64_t gen=nvn_sparse_gen();nvn_sparse_protect(t->mem,t->L.size);const uint64_t stamp=nvn_dirty_now();nvn_sparse_refresh(t->mem,t->L.size);++tex_dirty_checks;
+            hash_site=1;const uint64_t hash=hash_memory(t->mem,t->L.size);hash_site=0;
+            if(hash!=im.cpu_hash){im.uploaded=false;im.stable_checks=0;++tex_dirty_changed;}else{im.sparse_gen=gen;im.sparse_stamp=stamp;}}
+    }
+    else
+#endif
     if(upload && im.uploaded && !im.gpu_written && im.checked_submission!=stats.submissions){
         if(im.dirty_stamp && !ab_off("texdirty")){   // tracked: hash only after a guest write to its pages since the stamp
             uint64_t now=nvn_dirty_now();
@@ -2102,8 +2134,9 @@ Image &get_image_slow(const tex_t *t,bool upload){CPU_SCOPE(Image);
     // Diagnostic: CPU writes into textures whose contents the GPU produced (copies) are invisible to us.
     if(upload && im.gpu_written && im.decoded && t->mem && ((stats.submissions+t->serial)&63)==0 && im.checked_submission!=stats.submissions){im.checked_submission=stats.submissions;uint64_t hash=hash_memory(t->mem,t->L.size);if(im.cpu_hash && hash!=im.cpu_hash){static unsigned n=0;if(n++<40)xbg_logf("NVN CPUGPU texture changed by CPU after GPU write serial=%llu fmt=%#x %ux%u layers=%u levels=%u target=%d",(unsigned long long)t->serial,t->d.format,im.width,im.height,im.layers,im.levels,t->d.target);}im.cpu_hash=hash;}
 #ifdef DM_GAME_ETERNAL
-    // [ETERNAL] textures in virtual (sparse) pools are not backed yet (nvnMemoryPoolMapVirtual is accepted, not mapped): their
-    // storage lies outside the pool range. They stay empty (logged) instead of aborting the upload.
+    // [ETERNAL] safety net: virtual (sparse) pools now have host storage (nvnMemoryPoolMapVirtual aliases physical pages into it,
+    // unmapped pages read zero), so this only catches a texture beyond a virtual pool's host range (hle_nvn.c vpool_host gives it
+    // no storage) or another storage-less texture. It stays empty (logged) instead of aborting the upload.
     if(upload && !im.uploaded && !im.gpu_written && !(t->mem && t->pool && t->off>=0 && uint64_t(t->off)<=t->pool->size && t->L.size<=t->pool->size-uint64_t(t->off))){
         static unsigned n=0;if(n++<32)xbg_logf("NVN texture serial=%llu %ux%u fmt=%#x storage outside its pool (off=%lld size=%llu pool=%llu): left empty",(unsigned long long)t->serial,t->d.width,t->d.height,t->d.format,(long long)t->off,(unsigned long long)t->L.size,(unsigned long long)(t->pool?t->pool->size:0));
         im.uploaded=true;
@@ -2111,7 +2144,18 @@ Image &get_image_slow(const tex_t *t,bool upload){CPU_SCOPE(Image);
 #endif
     if(upload && !im.uploaded && !im.gpu_written){
         const uint64_t up_t0=timing_clock();const bool reupload=im.cpu_hash!=0;
+#ifdef DM_GAME_ETERNAL
+        if(t->d.format>=0x79 && t->d.format<=0x86 && t->mem){static unsigned na=0;if(na++<24){const uint8_t *q=static_cast<const uint8_t*>(t->mem);char hx[100];int h=0;for(int i=0;i<32;i++)h+=snprintf(hx+h,sizeof hx-h,"%02x",q[i]);
+            bool zero=true;for(uint64_t i=0;i<t->L.size && zero;i++)zero=q[i]==0;xbg_logf("NVN astc upload serial=%llu fmt=%#x %ux%ux%u levels=%u size=%llu allzero=%d bytes=%s",(unsigned long long)t->serial,t->d.format,t->d.width,t->d.height,t->d.depth,t->d.levels,(unsigned long long)t->L.size,int(zero),hx);}}
+#endif
         im.dirty_stamp=0;   // a new upload starts on the hash checks again
+#ifdef DM_GAME_ETERNAL
+        // [ETERNAL] virtual pool: protect the physical pages behind it and take the stamps before reading, then bring the copied
+        // (not aliased) pages up to date; the read below goes through the host range (aliases, copies, zero for unmapped pages)
+        im.sparse=t->mem && nvn_sparse_at && nvn_sparse_gen && nvn_sparse_since && nvn_sparse_protect && nvn_sparse_refresh && nvn_dirty_now && nvn_sparse_at(t->mem);
+        if(im.sparse){im.sparse_gen=nvn_sparse_gen();nvn_sparse_protect(t->mem,t->L.size);im.sparse_stamp=nvn_dirty_now();nvn_sparse_refresh(t->mem,t->L.size);
+            static unsigned ns=0;if(ns++<16)xbg_logf("NVN sparse texture upload serial=%llu %ux%u fmt=%#x off=%lld size=%llu gen=%llu",(unsigned long long)t->serial,t->d.width,t->d.height,t->d.format,(long long)t->off,(unsigned long long)t->L.size,(unsigned long long)im.sparse_gen);}
+#endif
         need(im.samples==VK_SAMPLE_COUNT_1_BIT,"Cannot upload uninitialized multisample image from CPU storage");
         need(t->mem && t->pool && t->off>=0 && uint64_t(t->off)<=t->pool->size && t->L.size<=t->pool->size-uint64_t(t->off),"Texture storage outside memory pool");
         if(im.aspects!=VK_IMAGE_ASPECT_COLOR_BIT)xbg_logf("NVN depth initial upload serial=%llu format=%#x vkFormat=%u target=%d extent=%ux%ux%u levels=%u layers=%u source=%p bytes=%llu",(unsigned long long)t->serial,t->d.format,unsigned(im.fmt),t->d.target,im.width,im.height,im.depth,im.levels,im.layers,t->mem,(unsigned long long)t->L.size);
@@ -2193,6 +2237,7 @@ struct Shader {std::string key;uint32_t stage;VkShaderModule module{};std::vecto
     Buffer c1_buffer{};bool c1_ready=false;
     int gs_gate_slot=-1;uint32_t gs_gate_offset=0,gs_gate_value=0; // [perf3] pass-through GS: uniform slot / byte / value of its switch (xbg_spirv_gs_passthru_gate)
     uint32_t pool_mask=0; // [ETERNAL] set-1 bindless pool arrays it reads (bindless::TEX2D/TEX3D/SAMP bits); stripped from bindings
+    std::shared_ptr<const XbgPoolIdxProgram> pool_index; // [ETERNAL] how its pool indices are computed (bindless::analyze; null: none / not analysable)
     ~Shader(){if(module)vkDestroyShaderModule(cfg.device,module,nullptr);}};
 // Storage buffers written by a shader. Pointers rooted at a storage-buffer
 // variable that reach OpStore/OpCopyMemory/atomics, function calls, phis or
@@ -2547,6 +2592,21 @@ VkDescriptorSetLayout layout(){
         if(r!=VK_SUCCESS){layout_handle=VK_NULL_HANDLE;available=false;why_unavailable="set-1 layout creation failed";xbg_logf("NVN bindless: set-1 layout creation failed (%d)",int(r));}}
     return layout_handle;
 }
+// The program (xbg_spirv_poolidx) that gives the texture-pool indices a draw of this shader can sample, from the bundle's
+// uniform blocks (source 2) and 2D / 3D pool arrays (source 12). Null: no pool array, or none analysable. Run before rewrite.
+uint64_t analyzed=0,analyzed_accesses=0,analyzed_nodes=0;
+std::shared_ptr<const XbgPoolIdxProgram> analyze(const std::vector<xbg_shader_binding> &bs,const std::vector<uint32_t> &w,const char *key){
+    std::vector<XbgPoolIdxArray> arrays;std::vector<XbgPoolIdxUbo> ubos;
+    for(const xbg_shader_binding &b:bs){if(b.source==XBG_SOURCE_TEXTURE_POOL){int g=classify(b);if(g==TEX2D || g==TEX3D)arrays.push_back({b.binding,uint8_t(g)});}
+        else if(b.source==XBG_SOURCE_UNIFORM && b.type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && b.count==1 && b.slot<16)ubos.push_back({b.binding,b.slot});}
+    if(arrays.empty())return nullptr;
+    auto p=std::make_shared<XbgPoolIdxProgram>();
+    if(!xbg_spirv_poolidx_build(w.data(),w.size(),arrays.data(),arrays.size(),ubos.data(),ubos.size(),*p)){static unsigned told=0;if(told++<8)xbg_logf("NVN bindless: shader %s pool index not analysable: its pool reads stay lazy",key);return nullptr;}
+    ++analyzed;analyzed_accesses+=p->access.size();analyzed_nodes+=p->nodes.size();
+    if(analyzed<=4 || (analyzed&255)==0)xbg_logf("NVN bindless index: shader %s accesses=%zu nodes=%zu ubo-reads=%u unknown-leaves=%u cycles=%u key-words=%zu tables=%#x%s (analysed %llu shaders, %llu accesses)",
+        key,p->access.size(),p->nodes.size(),p->ubo_nodes,p->top_leaves,p->cycles,p->key_words.size(),p->table_slots,p->truncated?" TRUNCATED":"",(unsigned long long)analyzed,(unsigned long long)analyzed_accesses);
+    return p;
+}
 } // namespace bindless
 #endif
 Shader *load_shader(const void *control){
@@ -2569,6 +2629,7 @@ Shader *load_shader(const void *control){
     std::vector<uint32_t> words(h.spirv_bytes/4);memcpy(words.data(),bytes.data()+offset,h.spirv_bytes);spv_override(key,words);
 #ifdef DM_GAME_ETERNAL
     // [ETERNAL] pool arrays -> set 1 (bindless::rewrite); they are bound from the slot's mirror, not built per draw.
+    p->pool_index=bindless::analyze(p->bindings,words,key.c_str());   // before the rewrite: by the bundle's own binding numbers
     if(!bindless::rewrite(p->bindings.data(),uint32_t(p->bindings.size()),words,p->pool_mask,key.c_str()))return nullptr;
     p->bindings.erase(std::remove_if(p->bindings.begin(),p->bindings.end(),[](const xbg_shader_binding &b){return b.source>=XBG_SOURCE_TEXTURE_POOL && b.source<=XBG_SOURCE_IMAGE_POOL;}),p->bindings.end());
     if(p->pool_mask){static unsigned told=0;if(told++<4)xbg_logf("NVN bindless: shader %s stage=%u reads pool arrays mask=%#x (set 1)",key.c_str(),h.stage,p->pool_mask);}
@@ -3187,7 +3248,15 @@ Buffer uniform_snapshot_slow(uint64_t address,size_t copy){
     size_t n=uniform_range(copy);auto key=std::make_pair(address,uint64_t(copy));
     auto it=uniform_snapshots.find(key);if(it!=uniform_snapshots.end()){++perf.snapshot_hits;++snap_map_hits;return it->second;}
     {Buffer view;if(pending_view(address,n,properties.limits.minUniformBufferOffsetAlignment,view)){uniform_snapshots.emplace(key,view);snapshot_maxlen=std::max<uint64_t>(snapshot_maxlen,n);return view;}}
-    ++perf.snapshot_misses;perf.snapshot_bytes+=copy;snap_site_bytes[5]+=copy;snap_site_req[5]+=copy;cpu_access(address,copy,2);
+    ++perf.snapshot_misses;perf.snapshot_bytes+=copy;snap_site_bytes[5]+=copy;snap_site_req[5]+=copy;
+#ifdef DM_GAME_ETERNAL
+    // [ETERNAL] a (re)submitted command buffer can bind a uniform block in guest memory the game has unmapped since (VAMM):
+    // the Switch GPU would read zeros there; reading it on the CPU faults. Bind zeros instead.
+    {void *pb=nullptr;uint64_t po=0;
+     if(!mtl_addr(address,copy,&pb,&po)){static uint64_t nz=0;if(!(nz++&(nz-1)))xbg_logf("NVN uniform block %#llx+%zu lies in no live memory pool: zeros bound (%llu times)",(unsigned long long)address,copy,(unsigned long long)nz);
+        static const uint8_t zeros[65536]={};Buffer z=stream_buffer(n,zeros,std::min<size_t>(copy,sizeof zeros),true);uniform_snapshots.emplace(key,z);return z;}}
+#endif
+    cpu_access(address,copy,2);
     Buffer b=stream_buffer(n,reinterpret_cast<const void*>(address),copy,true);uniform_snapshots.emplace(key,b);snapshot_maxlen=std::max<uint64_t>(snapshot_maxlen,copy);return b;
 }
 // Descriptor memo (iOS "same inputs -> reuse the parameter block"): within one guest submit, a draw whose shaders and
@@ -3358,12 +3427,32 @@ bool storage_gpu_merge(uint64_t base,uint64_t bytes,Descriptors &out,Buffer *&b,
 }
 #ifdef DM_GAME_ETERNAL
 // [ETERNAL] Bindless resources at draw time (research/shaders_xlate.md, "What the host needs").
+extern "C" int mtl_addr(uint64_t addr,uint64_t len,void **buf,uint64_t *off);   // nvn_vk.c: the live GPU pools (game-thread view)
 namespace bindless {
+// The game thread unmaps guest memory (VAMM UnmapPhysicalMemory, pool finalize) while this thread still replays commands that
+// bound it (a SIGSEGV in ubo_word at MAIN_MENU -> LOADING). Every guest read of this namespace first checks its range against
+// the live pools of nvn_vk.c (mtl_addr: updated at once, unlike `pools`, which follows the command stream). Validated ranges are
+// cached for the current draw / dispatch only. False: no live pool holds the range (the caller resolves it to a null resource).
+uint64_t guest_dead=0;
+bool guest_ok(uint64_t a,uint64_t len){
+    if(!a || !len || a+len<a)return false;
+    struct Ok{uint64_t lo,hi,epoch;};static Ok cache[4]={};static unsigned next=0;
+    const uint64_t epoch=(stats.draws.load(std::memory_order_relaxed)+stats.dispatches.load(std::memory_order_relaxed))^(slot_serial<<40);
+    for(const Ok &e:cache)if(e.epoch==epoch && a>=e.lo && a+len<=e.hi)return true;
+    void *buf=nullptr;uint64_t off=0;
+    if(!mtl_addr(a,len,&buf,&off)){++guest_dead;static unsigned told=0;
+        if(told<16 || !(told&(told-1)))xbg_logf("NVN bindless: guest range %#llx+%llu lies in no live memory pool (unmapped): not read, null resource (%llu so far)",(unsigned long long)a,(unsigned long long)len,(unsigned long long)guest_dead);
+        ++told;return false;}
+    const uint64_t base=uint64_t(uintptr_t(buf));   // the pool is one live range from its base up to at least a + len
+    for(Ok &e:cache)if(e.epoch==epoch && e.lo==base){if(a+len>e.hi)e.hi=a+len;return true;}
+    cache[next++&3]={base<=a?base:a,a+len,epoch};return true;
+}
 // One 32-bit word of a game uniform buffer: bank_word = Maxwell bank << 16 | word (NVN uniform slot = bank - 3), as the
 // translator records them for sources 9..11. False when the buffer is unbound or the word lies outside its range.
 bool ubo_word(unsigned ns,uint32_t bank_word,uint32_t &out){
     unsigned bank=bank_word>>16,word=bank_word&0xffffu;if(bank<3 || bank-3>=16)return false;
     const NVNbufferRange &r=state.ub[ns][bank-3];if(!r.address || uint64_t(word)*4+4>r.size)return false;
+    if(!guest_ok(r.address,r.size))return false;   // the whole bound range (cached for this draw)
     memcpy(&out,reinterpret_cast<const void*>(uintptr_t(r.address+uint64_t(word)*4)),4);return true;
 }
 uint64_t handle_reads=0,handle_misses=0,ssbo_reads=0,ssbo_from_ubo=0,ssbo_from_pool=0,ssbo_null=0,unregistered=0;
@@ -3396,6 +3485,7 @@ NVNbufferRange ubo_storage(unsigned ns,const xbg_shader_binding &b,const char *k
     if(!pool_end){how="no-pool";++ssbo_null;}
     else if(has_size && sz && sz<=limit && a+sz<=pool_end){r.address=a;r.size=sz;how="ubo-size";++ssbo_from_ubo;}
     else{r.address=a;r.size=std::min<uint64_t>(std::min<uint64_t>(pool_end-a,limit),cap);how="pool-rest";++ssbo_from_pool;}
+    if(r.size && !guest_ok(r.address,r.size)){r={};how="unmapped";++ssbo_null;}   // `pools` lags the game thread's unmaps
     static std::set<std::pair<std::string,uint32_t>> seen;
     if(seen.size()<64 && seen.insert({key,b.binding}).second){uint32_t w3=0;ubo_word(ns,b.slot+3,w3);
         xbg_logf("NVN bindless ssbo shader=%s binding=%u bank=%u word=%#x addr=%#llx w2=%#x w3=%#x pool=%#llx+%llu -> %s size=%llu",key,b.binding,b.slot>>16,b.slot&0xffffu,(unsigned long long)a,has_size?sz:0u,w3,
@@ -3420,7 +3510,8 @@ bool live(const tex_t &t){
     const uint64_t a=uint64_t(uintptr_t(t.mem));return a>=it->first && a+t.L.size<=uint64_t(it->first)+it->second;
 }
 void invalidate(){++cache_gen;for(auto &m:mirror){for(auto &t:m.tex)for(auto &e:t)e=TexEntry{};m.ttable=m.stable=nullptr;}}
-void destroy(){released.clear();for(auto &m:mirror){if(m.pool)vkDestroyDescriptorPool(cfg.device,m.pool,nullptr);m=Mirror{};}
+void reset_residency();
+void destroy(){released.clear();reset_residency();for(auto &m:mirror){if(m.pool)vkDestroyDescriptorPool(cfg.device,m.pool,nullptr);m=Mirror{};}
     std::lock_guard<std::mutex> g(layout_mu);if(layout_handle)vkDestroyDescriptorSetLayout(cfg.device,layout_handle,nullptr);layout_handle=VK_NULL_HANDLE;}
 bool uses(bool compute){for(unsigned st=0;st<6;st++)if(state.shader[st] && (st==5)==compute && state.shader[st]->pool_mask)return true;return false;}
 VkDescriptorSet slot_set(){VkDescriptorSet s=mirror[slot_index].set;need(s!=VK_NULL_HANDLE,"Bindless pool set used before its sync");return s;}
@@ -3436,7 +3527,116 @@ int shape_of(const RegisteredTexture &r,view_t &v,bool &override_view){
     return -1;
 }
 uint64_t lazy_null=0;   // [ETERNAL] mirror entries left null because their texture has no image yet
-void sync(VkCommandBuffer cmd){
+// ---- Residency on demand (DM_GFX_BINDLESS_LAZY=1, the default) ----
+// The mirror points only at textures that have an image (creating one for every registered texture took +2.4 GB and the OOM
+// killer in the main menu). A draw that reads the pools asks for the ids its shaders can index: Shader::pool_index (the
+// shader's index computation, xbg_spirv_poolidx) evaluated over the draw's bound uniform buffers. Such an id ("exact") gets an
+// image here at once, so the draw already samples it. When the index set of an access is too wide to enumerate (an index from
+// a stage input, a texture fetch or a loop), the uniform tables its slice reads are scanned instead: every u16 half and low 20
+// bits of their words that names a registered texture is a "scan" request, served from a smaller budget.
+// Images made here are "owned": counted against DM_GFX_BINDLESS_MB and evicted (least recently asked for, scan-only ones first)
+// at the first sync of a submission -- before any draw of it has bound the set, so no draw of the submission sees an entry
+// change under it; the previous submission's reads are safe because the image is retired with the recording slot. Owned
+// images that something rendered into (gpu_written) are given up, not evicted. Per submission at most DM_GFX_BINDLESS_PER_SUB
+// images / DM_GFX_BINDLESS_PER_SUB_MB are made (the rest are asked for again by later draws). DM_GFX_BINDLESS_RESIDENT=0: the
+// plain lazy mirror; DM_GFX_BINDLESS_LAZY=0: an image for every registered texture (the old behaviour).
+struct Conf{bool lazy=true,resident=true;int64_t budget=0,scan_budget=0,sub_bytes=0;uint32_t sub_images=0,keep=0,scan_words=0,log_every=0;};
+const Conf &conf(){
+    static const Conf c=[]{Conf c;auto num=[](const char *n,long long d){const char *e=getenv(n);return e && *e?strtoll(e,nullptr,0):d;};
+        c.lazy=num("DM_GFX_BINDLESS_LAZY",1)!=0;c.resident=num("DM_GFX_BINDLESS_RESIDENT",1)!=0;
+        c.budget=std::max<long long>(num("DM_GFX_BINDLESS_MB",768),16)<<20;c.scan_budget=std::max<long long>(num("DM_GFX_BINDLESS_SCAN_MB",192),0)<<20;
+        if(c.scan_budget>c.budget)c.scan_budget=c.budget;
+        c.sub_images=uint32_t(std::max<long long>(num("DM_GFX_BINDLESS_PER_SUB",24),1));c.sub_bytes=std::max<long long>(num("DM_GFX_BINDLESS_PER_SUB_MB",48),1)<<20;
+        c.keep=uint32_t(std::max<long long>(num("DM_GFX_BINDLESS_KEEP",8),1));c.scan_words=uint32_t(std::min<long long>(std::max<long long>(num("DM_GFX_BINDLESS_SCAN_WORDS",16384),0),16384));
+        c.log_every=uint32_t(std::max<long long>(num("DM_GFX_BINDLESS_LOG",256),1));
+        xbg_logf("NVN bindless: lazy mirror %d (DM_GFX_BINDLESS_LAZY), on-demand residency %d (DM_GFX_BINDLESS_RESIDENT) budget %lld MB, scan %lld MB, per submission %u images / %lld MB, keep %u submissions, scan %u words",
+            int(c.lazy),int(c.resident),(long long)(c.budget>>20),(long long)(c.scan_budget>>20),c.sub_images,(long long)(c.sub_bytes>>20),c.keep,c.scan_words);
+        return c;}();
+    return c;
+}
+struct Owned{Image *im=nullptr;int64_t bytes=0;uint64_t last_exact=0,last_use=0;std::vector<uint32_t> ids;};   // ids: mirror entries that point at it
+std::unordered_map<uint64_t,Owned> owned;int64_t owned_bytes=0;
+std::vector<uint64_t> exact_stamp,scan_stamp;std::vector<uint8_t> valid;   // per id: submission it was last asked for; registered + live + mirrorable (full walk)
+std::vector<uint32_t> want_exact,want_scan;size_t done_exact=0,done_scan=0;uint64_t want_sub=0;   // this submission's requests, and how far they are served
+uint32_t sub_made=0;int64_t sub_made_bytes=0,want_room=0;std::unordered_set<uint64_t> scanned;   // per submission
+struct Hit{uint64_t stamp=0;std::vector<uint32_t> ids;uint16_t scan=0;};std::unordered_map<uint64_t,Hit> eval_cache;
+XbgPoolIdxScratch scratch;XbgPoolIdxResult result;
+struct Counters{uint64_t asked_exact=0,asked_scan=0,made=0,made_bytes=0,evicted=0,evicted_bytes=0,over_budget=0,limited=0,unmapped=0,evals=0,cache_hits=0,narrow=0,wide=0,scans=0,scan_words=0,eval_ns=0,given_up=0;}cnt,cnt_total;
+// Reads for the evaluator: a slot's whole bound range is checked against the live pools once per evaluation.
+struct Reader{unsigned ns;uint16_t checked=0,ok=0;};
+bool read_word(void *ctx,uint32_t slot,uint32_t word,uint32_t *out){
+    Reader &r=*static_cast<Reader*>(ctx);if(slot>=16)return false;const NVNbufferRange &u=state.ub[r.ns][slot];
+    if(!u.address || uint64_t(word)*4+4>u.size)return false;
+    if(!(r.checked>>slot&1)){r.checked|=uint16_t(1u<<slot);if(guest_ok(u.address,u.size))r.ok|=uint16_t(1u<<slot);else ++cnt.unmapped;}
+    if(!(r.ok>>slot&1))return false;
+    memcpy(out,reinterpret_cast<const void*>(uintptr_t(u.address+uint64_t(word)*4)),4);return true;
+}
+void reset_submission(){want_exact.clear();want_scan.clear();done_exact=done_scan=0;want_sub=slot_serial;sub_made=0;sub_made_bytes=0;scanned.clear();}
+// Words of a uniform table as texture ids (u16 halves and the low 20 bits), once per bound range and submission.
+void scan_table(unsigned ns,unsigned slot){
+    const NVNbufferRange &u=state.ub[ns][slot];if(!u.address || u.size<4 || valid.size()!=POOL)return;
+    if(!scanned.insert((u.address*31)^u.size^(uint64_t(slot)<<58)).second)return;
+    const uint64_t words=std::min<uint64_t>(u.size/4,conf().scan_words);if(!words || !guest_ok(u.address,words*4)){++cnt.unmapped;return;}
+    ++cnt.scans;cnt.scan_words+=words;const uint32_t *p=reinterpret_cast<const uint32_t*>(uintptr_t(u.address));
+    for(uint64_t i=0;i<words;i++){const uint32_t v=p[i];const uint32_t c[3]={v&0xfffffu,v&0xffffu,v>>16};
+        for(uint32_t id:c)if(id && id<POOL && valid[id] && scan_stamp[id]!=slot_serial && exact_stamp[id]!=slot_serial){scan_stamp[id]=slot_serial;want_scan.push_back(id);++cnt.asked_scan;}}
+}
+// The ids the current draw / dispatch can index, appended to this submission's requests.
+void request(bool compute){
+    if(!conf().lazy || !conf().resident)return;
+    if(exact_stamp.size()!=POOL){exact_stamp.assign(POOL,0);scan_stamp.assign(POOL,0);}
+    if(want_sub!=slot_serial)reset_submission();
+    // draw() and descriptors() both sync for the same draw: evaluate once per draw / dispatch (not per binding state: uniform
+    // updates in place, OP_UPDATE_UB, change the words without a rebind).
+    // The shaders and binding generations are in the key too, for draws that return before they are counted.
+    static uint64_t last_key=0;uint64_t key=((stats.draws.load(std::memory_order_relaxed)+stats.dispatches.load(std::memory_order_relaxed))*2+uint64_t(compute))^(slot_serial<<44);
+    for(unsigned st=0;st<6;st++)if(state.shader[st] && (st==5)==compute){key=(key^uint64_t(uintptr_t(state.shader[st])))*0x100000001B3ull;key=(key^buf_gen[nvn_stage[st]])*0x100000001B3ull;}
+    if(key==last_key)return;last_key=key;
+    const uint64_t t0=timing_clock();
+    if(eval_cache.size()>16384)eval_cache.clear();
+    for(unsigned st=0;st<6;st++){if(!state.shader[st] || (st==5)!=compute || !state.shader[st]->pool_index)continue;
+        const XbgPoolIdxProgram &p=*state.shader[st]->pool_index;const unsigned ns=nvn_stage[st];Reader rd{ns};
+        // Key: the program, the words it reads at constant addresses, and the bound ranges of the tables it indexes.
+        uint64_t h=uint64_t(uintptr_t(&p))*0x9E3779B97F4A7C15ull^ns;
+        for(uint32_t kw:p.key_words){uint32_t v=0;if(!read_word(&rd,kw>>24,kw&0xffffffu,&v))v=0xdeadbeefu;h=(h^v^(uint64_t(kw)<<32))*0x100000001B3ull;}
+        for(unsigned s=0;s<16;s++)if(p.table_slots>>s&1){const NVNbufferRange &u=state.ub[ns][s];h=(h^u.address)*0x100000001B3ull;h=(h^u.size^(uint64_t(s)<<56))*0x100000001B3ull;}
+        Hit &hit=eval_cache[h];
+        if(!hit.stamp || slot_serial-hit.stamp>64){   // tables are keyed by range only: re-read them now and then
+            result.ids[0].clear();result.ids[1].clear();result.scan[0]=result.scan[1]=0;result.narrow=result.wide=0;
+            xbg_spirv_poolidx_eval(p,read_word,&rd,scratch,result);++cnt.evals;cnt.narrow+=result.narrow;cnt.wide+=result.wide;
+            hit.ids.clear();for(auto &v:result.ids)for(uint32_t id:v)if(id && id<POOL && std::find(hit.ids.begin(),hit.ids.end(),id)==hit.ids.end())hit.ids.push_back(id);
+            hit.scan=uint16_t(result.scan[0]|result.scan[1]);hit.stamp=slot_serial;}
+        else ++cnt.cache_hits;
+        for(uint32_t id:hit.ids)if(exact_stamp[id]!=slot_serial){exact_stamp[id]=slot_serial;want_exact.push_back(id);++cnt.asked_exact;}
+        if(hit.scan && conf().scan_budget)for(unsigned s=0;s<16;s++)if(hit.scan>>s&1)scan_table(ns,s);}
+    cnt.eval_ns+=timing_clock()-t0;
+}
+void forget(Owned &o){owned_bytes-=o.bytes;o.bytes=0;}
+// Drops the image of an owned texture (as nvnTextureFinalize does: retired with the recording slot) and clears every mirror
+// entry that points at it, so no later walk can keep a descriptor of the dead view.
+void evict(uint64_t serial,Owned &o){
+    auto it=images.find(serial);
+    if(it!=images.end() && it->second.get()==o.im){retire_object(it->second);images.erase(it);image_index_dirty=true;++images_epoch;++memo_check_gen;++memo_bump[2];}
+    for(uint32_t id:o.ids)for(auto &m:mirror)for(auto &t:m.tex)if(id<t.size() && t[id].serial==serial)t[id]=TexEntry{};
+    ++cnt.evicted;cnt.evicted_bytes+=uint64_t(o.bytes);forget(o);
+}
+// First sync of a submission: forget images that died or became render targets, then evict down to the budget.
+void begin_submission(){
+    int64_t scan_only=0;
+    for(auto it=owned.begin();it!=owned.end();){Owned &o=it->second;
+        if(find_image(it->first)!=o.im){forget(o);it=owned.erase(it);continue;}   // released by the game (or replaced)
+        if(o.im->gpu_written){forget(o);++cnt.given_up;it=owned.erase(it);continue;}   // rendered into: its content is not in guest memory
+        if(!o.last_exact)scan_only+=o.bytes;++it;}
+    const int64_t limit=std::max<int64_t>(conf().budget-std::min<int64_t>(want_room,conf().sub_bytes),conf().budget/2);want_room=0;
+    if(owned_bytes<=limit && scan_only<=conf().scan_budget)return;
+    std::vector<std::pair<std::pair<uint64_t,uint64_t>,uint64_t>> order;order.reserve(owned.size());
+    for(auto &e:owned){const Owned &o=e.second;if(o.last_exact && o.last_exact+conf().keep>=slot_serial)continue;order.push_back({{o.last_exact,o.last_use},e.first});}
+    std::sort(order.begin(),order.end());
+    for(auto &e:order){if(owned_bytes<=limit && scan_only<=conf().scan_budget)break;auto it=owned.find(e.second);if(it==owned.end())continue;
+        const bool scan=!it->second.last_exact;if(owned_bytes<=limit && !scan)continue;   // only the scan budget is over: evict scan-only ones
+        if(scan)scan_only-=it->second.bytes;evict(e.second,it->second);owned.erase(it);}
+}
+void sync(VkCommandBuffer cmd,bool compute){
     need(available,"Bindless pool arrays without descriptor indexing");Mirror &m=mirror[slot_index];
     if(!m.set){
         VkDescriptorPoolSize sizes[2]={{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,2*POOL},{VK_DESCRIPTOR_TYPE_SAMPLER,POOL}};
@@ -3448,47 +3648,86 @@ void sync(VkCommandBuffer cmd){
     const std::map<int,RegisteredTexture> *tt=&legacy_textures;if(state.texture_pool.pool){auto f=textures.find(pool_key(&state.texture_pool));if(f!=textures.end())tt=&f->second;}
     const std::map<int,samp_par> *stab=&legacy_samplers;if(state.sampler_pool.pool){auto f=samplers.find(pool_key(&state.sampler_pool));if(f!=samplers.end())stab=&f->second;}
     const bool fresh=m.submission!=slot_serial;
+    const bool resident=conf().lazy && conf().resident;
+    if(resident && fresh){begin_submission();
+        if(cnt_total.made+cnt.made && (slot_serial%conf().log_every)==0){
+            int64_t scan_only=0;for(auto &e:owned)if(!e.second.last_exact)scan_only+=e.second.bytes;
+            xbg_logf("NVN bindless resident sub=%llu: owned %zu images %.1f MB (scan-only %.1f MB) of %lld MB | last %u subs: asked %llu exact + %llu scan, made %llu (%.1f MB), evicted %llu (%.1f MB), given up %llu, over budget %llu, per-sub limited %llu, unmapped %llu; evals %llu (cached %llu, accesses narrow %llu wide %llu), table scans %llu (%llu words), %.2f ms",
+                (unsigned long long)slot_serial,owned.size(),owned_bytes/1048576.0,scan_only/1048576.0,(long long)(conf().budget>>20),conf().log_every,(unsigned long long)cnt.asked_exact,(unsigned long long)cnt.asked_scan,
+                (unsigned long long)cnt.made,cnt.made_bytes/1048576.0,(unsigned long long)cnt.evicted,cnt.evicted_bytes/1048576.0,(unsigned long long)cnt.given_up,(unsigned long long)cnt.over_budget,(unsigned long long)cnt.limited,(unsigned long long)cnt.unmapped,
+                (unsigned long long)cnt.evals,(unsigned long long)cnt.cache_hits,(unsigned long long)cnt.narrow,(unsigned long long)cnt.wide,(unsigned long long)cnt.scans,(unsigned long long)cnt.scan_words,cnt.eval_ns/1e6);
+            cnt_total.made+=cnt.made;cnt_total.evicted+=cnt.evicted;cnt=Counters{};}}
+    // Mirror state before this sync makes anything: when only our own creations moved it, the new ids are written one by one.
     const uint64_t epoch=memo_epoch.load();const bool views_moved=m.tex_epoch!=epoch;
     const bool tex_dirty=fresh || views_moved || m.ttable!=tt || m.check_gen!=memo_check_gen || m.images_epoch!=images_epoch || m.tex_n!=state.texture_pool.n;
     const bool samp_dirty=m.stable!=stab || m.samp_epoch!=memo_epoch.load() || m.cache_gen!=cache_gen;
-    if(!tex_dirty && !samp_dirty)return;
+    // A get_image below can end the submission (read preflight: cpu_access -> gpu_sync): later transitions then go to the new
+    // slot's command buffer, never into the submitted one. `m` stays the old slot's mirror (retired, so its writes are safe);
+    // the new slot's mirror is walked by the next sync (descriptors() syncs again; its build is abandoned and redone).
+    const uint64_t s0=slot_serial;auto live_cmd=[&]{if(slot_serial!=s0)cmd=recording_slot().cmd;return cmd;};
+    auto lookup=[&](uint32_t id)->const RegisteredTexture*{
+        if(!id || id>=POOL || (state.texture_pool.n>0 && int(id)>=state.texture_pool.n))return nullptr;
+        auto f=tt->find(int(id));return f!=tt->end()?&f->second:nullptr;};
+    std::vector<uint32_t> made;
+    if(resident){request(compute);
+        // Images for this submission's requests: exact ones first, then scan ones within the scan budget.
+        auto serve=[&](std::vector<uint32_t> &want,size_t &done,bool exact){
+            for(;done<want.size() && slot_serial==s0;done++){const uint32_t id=want[done];const RegisteredTexture *rec=lookup(id);
+                if(!rec || !live(rec->texture))continue;
+                view_t v{};bool over=false;if(shape_of(*rec,v,over)<0)continue;
+                const uint64_t serial=rec->texture.serial;
+                if(Image *im=find_image(serial)){auto o=owned.find(serial);if(o!=owned.end() && o->second.im==im){o->second.last_use=slot_serial;if(exact)o->second.last_exact=slot_serial;}continue;}
+                if(sub_made>=conf().sub_images || sub_made_bytes>=conf().sub_bytes){++cnt.limited;continue;}
+                const int64_t est=int64_t(rec->texture.L.size);
+                if(owned_bytes+est>(exact?conf().budget:conf().scan_budget)){++cnt.over_budget;if(exact)want_room+=est;continue;}
+                if(!guest_ok(uint64_t(uintptr_t(rec->texture.mem)),rec->texture.L.size)){++cnt.unmapped;continue;}
+                Image &im=get_image(&rec->texture,true);if(im.layout!=VK_IMAGE_LAYOUT_GENERAL)prepare_read(im,live_cmd(),0);
+                made.push_back(id);
+                {auto it=images.find(serial);if(it==images.end() || it->second.get()!=&im || it->second.use_count()>1)continue;}   // an alias of another texture's image: not ours to count or drop
+                Owned &o=owned[serial];o.im=&im;o.bytes=im.mem_bytes;o.last_use=slot_serial;o.last_exact=exact?slot_serial:0;o.ids.assign(1,id);owned_bytes+=o.bytes;
+                ++sub_made;sub_made_bytes+=o.bytes;++cnt.made;cnt.made_bytes+=uint64_t(o.bytes);}};
+        serve(want_exact,done_exact,true);serve(want_scan,done_scan,false);}
+    if(!tex_dirty && !samp_dirty && made.empty())return;
     const uint64_t t0=timing_clock();++syncs;
     static std::vector<VkWriteDescriptorSet> writes;static std::vector<VkDescriptorImageInfo> infos;writes.clear();infos.clear();infos.reserve(3*POOL);   // reserved: writes point into it
     auto put=[&](uint32_t binding,uint32_t element,VkDescriptorType type,VkImageView view,VkSampler s){
         infos.push_back({s,view,view?VK_IMAGE_LAYOUT_GENERAL:VK_IMAGE_LAYOUT_UNDEFINED});VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w.dstSet=m.set;w.dstBinding=binding;w.dstArrayElement=element;w.descriptorCount=1;w.descriptorType=type;w.pImageInfo=&infos.back();writes.push_back(w);};
-    if(tex_dirty){++walks;
-        // A get_image below can end the submission (read preflight: cpu_access -> gpu_sync): later transitions then go to the new
-        // slot's command buffer, never into the submitted one. `m` stays the old slot's mirror (retired, so its writes are safe);
-        // the new slot's mirror is walked by the next sync (descriptors() syncs again; its build is abandoned and redone).
-        const uint64_t s0=slot_serial;auto live_cmd=[&]{if(slot_serial!=s0)cmd=recording_slot().cmd;return cmd;};
+    if(tex_dirty || !made.empty()){
         // Zero textures for ids without a (fitting) registration.
         VkImageView null_view[2];
         for(int k=0;k<2;k++){xbg_shader_binding nb{};nb.type=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;nb.flags=(1u<<31)|(unsigned(k==TEX2D?1:2)<<8);
             const RegisteredTexture &nr=null_texture(nb);Image &ni=get_image(&nr.texture,true);if(ni.layout!=VK_IMAGE_LAYOUT_GENERAL)prepare_read(ni,live_cmd(),0);null_view[k]=ni.view(nullptr);}
-        if(state.texture_pool.n>int32_t(POOL) && m.tex_n!=state.texture_pool.n)xbg_logf("NVN bindless: texture pool holds %d entries, the mirror (and the shaders' clamp) %u: ids >= %u read the last element",state.texture_pool.n,POOL,POOL);
-        auto it=tt->begin();
-        for(uint32_t id=0;id<POOL;id++){
-            while(it!=tt->end() && it->first<int(id))++it;
-            const RegisteredTexture *rec=it!=tt->end() && it->first==int(id) && id!=0 && (state.texture_pool.n<=0 || int(id)<state.texture_pool.n)?&it->second:nullptr;
+        const bool walk=tex_dirty;
+        // One mirror id: its registration (null: none), its shape, and an image for it when it has one (lazy) or always.
+        auto visit=[&](uint32_t id,const RegisteredTexture *rec){
             if(rec && !live(rec->texture)){rec=nullptr;if(fresh)++dead;}
             view_t v{};bool over=false;const int shape=rec?shape_of(*rec,v,over):-1;if(rec && shape<0 && fresh)++shape_null;
+            if(walk && valid.size()==POOL)valid[id]=shape>=0;
             for(int k=0;k<2;k++){TexEntry &e=m.tex[k][id];
-                if(shape!=k){if(e.view!=null_view[k] || e.record){e=TexEntry{};e.view=null_view[k];put(uint32_t(k),id,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,null_view[k],VK_NULL_HANDLE);++tex_writes;}continue;}
+                auto set_null=[&]{if(e.view!=null_view[k] || e.record){e=TexEntry{};e.view=null_view[k];put(uint32_t(k),id,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,null_view[k],VK_NULL_HANDLE);++tex_writes;}};
+                if(shape!=k){set_null();continue;}
                 // A changed registration, a recreated image, or a new submission (get_image's per-submission content check).
                 const bool same=e.record==rec && e.revision==rec->revision && e.serial==rec->texture.serial && e.im && find_image(e.serial)==e.im;
                 if(same && !fresh && !views_moved)continue;
-                // DM_GFX_BINDLESS_LAZY=1 (default): the mirror only points at textures that already have an image (made by direct
-                // bindings, render targets, copies); others read the null texture until something creates them. Creating an image
-                // for every registered texture (thousands in the menu, the virtual-texture caches) took +2.4 GB and the OOM killer.
-                {static int lazy=-1;if(lazy<0){const char *e=getenv("DM_GFX_BINDLESS_LAZY");lazy=!(e && *e=='0');xbg_logf("NVN bindless: lazy mirror %d (DM_GFX_BINDLESS_LAZY)",lazy);}
-                 if(lazy && !find_image(rec->texture.serial)){if(e.view!=null_view[k] || e.record){e=TexEntry{};e.view=null_view[k];put(uint32_t(k),id,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,null_view[k],VK_NULL_HANDLE);++tex_writes;}++lazy_null;continue;}}
+                // Lazy: only textures that already have an image (direct bindings, render targets, copies, residency above).
+                if(conf().lazy && !find_image(rec->texture.serial)){set_null();++lazy_null;continue;}
+                if(!guest_ok(uint64_t(uintptr_t(rec->texture.mem)),rec->texture.L.size)){set_null();continue;}   // unmapped since: do not read it
                 Image &im=get_image(&rec->texture,true);if(im.layout!=VK_IMAGE_LAYOUT_GENERAL)prepare_read(im,live_cmd(),0);
                 const VkImageView view=im.view(over?&v:(rec->has_view?&rec->view:nullptr));
                 e.record=rec;e.revision=rec->revision;e.serial=rec->texture.serial;e.im=&im;
-                if(view!=e.view){e.view=view;put(uint32_t(k),id,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,view,VK_NULL_HANDLE);++tex_writes;}}
-        }
-        m.ttable=tt;m.tex_n=state.texture_pool.n;m.submission=slot_serial;m.tex_epoch=epoch;}
+                if(!owned.empty()){auto o=owned.find(e.serial);if(o!=owned.end() && o->second.im==&im && std::find(o->second.ids.begin(),o->second.ids.end(),id)==o->second.ids.end())o->second.ids.push_back(id);}
+                if(view!=e.view){e.view=view;put(uint32_t(k),id,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,view,VK_NULL_HANDLE);++tex_writes;}}};
+        if(walk){++walks;if(valid.size()!=POOL)valid.assign(POOL,0);
+            if(state.texture_pool.n>int32_t(POOL) && m.tex_n!=state.texture_pool.n)xbg_logf("NVN bindless: texture pool holds %d entries, the mirror (and the shaders' clamp) %u: ids >= %u read the last element",state.texture_pool.n,POOL,POOL);
+            auto it=tt->begin();
+            for(uint32_t id=0;id<POOL;id++){
+                while(it!=tt->end() && it->first<int(id))++it;
+                const RegisteredTexture *rec=it!=tt->end() && it->first==int(id) && id!=0 && (state.texture_pool.n<=0 || int(id)<state.texture_pool.n)?&it->second:nullptr;
+                visit(id,rec);}
+            m.ttable=tt;m.tex_n=state.texture_pool.n;m.submission=slot_serial;m.tex_epoch=epoch;}
+        else if(slot_serial==s0)for(uint32_t id:made)visit(id,lookup(id));   // only the new images: the rest of the mirror is current
+    }
     if(samp_dirty){
         static Image *dummy=new Image();   // sampler(): the image only feeds its error messages
         samp_par def{};def.ws=def.wt=def.wr=7;def.aniso=1;def.cmp_func=1;   // as an unregistered sampler id 0 in descriptors_build
@@ -3501,12 +3740,17 @@ void sync(VkCommandBuffer cmd){
             if(s!=m.samp[id] || rebuild){m.samp[id]=s;put(SAMP,id,VK_DESCRIPTOR_TYPE_SAMPLER,VK_NULL_HANDLE,s);++samp_writes;}}
         m.stable=stab;m.samp_epoch=memo_epoch.load();m.cache_gen=cache_gen;}
     if(!writes.empty())vkUpdateDescriptorSets(cfg.device,uint32_t(writes.size()),writes.data(),0,nullptr);
-    m.check_gen=memo_check_gen;m.images_epoch=images_epoch;   // after the walk: its own get_image calls may have moved them
+    // After the walk: its own get_image calls may have moved them. An incremental update of our own creations counts as current
+    // only when the mirror was current before them and the submission did not end meanwhile.
+    if(tex_dirty || slot_serial==s0){m.check_gen=memo_check_gen;m.images_epoch=images_epoch;}
     const uint64_t dt=timing_clock()-t0;walk_ns+=dt;
-    if(syncs<=4 || (syncs&1023)==0)xbg_logf("NVN bindless sync #%llu slot=%u writes=%zu (tex total %llu, samplers total %llu, shape-less %llu, dead %llu) tex_pool=%d samp_pool=%d registered=%zu/%zu %.2f ms (all syncs %.1f ms); ubo handles %llu (unreadable %llu, unregistered %llu) ssbo %llu (size from ubo %llu, pool rest %llu, null %llu)",
-        (unsigned long long)syncs,slot_index,writes.size(),(unsigned long long)tex_writes,(unsigned long long)samp_writes,(unsigned long long)shape_null,(unsigned long long)dead,state.texture_pool.n,state.sampler_pool.n,tt->size(),stab->size(),dt/1e6,walk_ns/1e6,
-        (unsigned long long)handle_reads,(unsigned long long)handle_misses,(unsigned long long)unregistered,(unsigned long long)ssbo_reads,(unsigned long long)ssbo_from_ubo,(unsigned long long)ssbo_from_pool,(unsigned long long)ssbo_null);
+    if(syncs<=4 || (syncs&1023)==0)xbg_logf("NVN bindless sync #%llu slot=%u writes=%zu (tex total %llu, samplers total %llu, shape-less %llu, dead %llu, lazy-null %llu) tex_pool=%d samp_pool=%d registered=%zu/%zu %.2f ms (all syncs %.1f ms); ubo handles %llu (unreadable %llu, unregistered %llu) ssbo %llu (size from ubo %llu, pool rest %llu, null %llu); unmapped guest reads %llu",
+        (unsigned long long)syncs,slot_index,writes.size(),(unsigned long long)tex_writes,(unsigned long long)samp_writes,(unsigned long long)shape_null,(unsigned long long)dead,(unsigned long long)lazy_null,state.texture_pool.n,state.sampler_pool.n,tt->size(),stab->size(),dt/1e6,walk_ns/1e6,
+        (unsigned long long)handle_reads,(unsigned long long)handle_misses,(unsigned long long)unregistered,(unsigned long long)ssbo_reads,(unsigned long long)ssbo_from_ubo,(unsigned long long)ssbo_from_pool,(unsigned long long)ssbo_null,(unsigned long long)guest_dead);
 }
+// Device shutdown: the images themselves go with the image cache.
+void reset_residency(){owned.clear();owned_bytes=0;exact_stamp.clear();scan_stamp.clear();valid.clear();want_exact.clear();want_scan.clear();done_exact=done_scan=0;want_sub=0;
+    sub_made=0;sub_made_bytes=0;want_room=0;scanned.clear();eval_cache.clear();}
 // Before a draw that reads the pools begins a new render pass: the shader may sample anything written so far, so order every
 // write since the last full barrier before it (the per-texture read breaks of descriptors_build cannot know which it reads).
 void before_pass(VkCommandBuffer cmd){if(write_seq>barrier_seq)full_barrier(cmd);}
@@ -3519,7 +3763,7 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
 #endif
         ++in_descriptors;}~InDesc(){--in_descriptors;}}in_desc_scope;storage_images_bound.clear();
 #ifdef DM_GAME_ETERNAL
-    if(bindless::uses(compute))bindless::sync(commands.command);   // before the memo: a memo hit binds set 1 too
+    if(bindless::uses(compute))bindless::sync(commands.command,compute);   // before the memo: a memo hit binds set 1 too
     if(DESC_ABANDON(out))return;   // [ETERNAL] the sync's get_image ended the submission
 #endif
     need(!read_preflight || (pending_writebacks.empty() && pending_reports.empty()),"Unresolved CPU reads at descriptor entry");
@@ -4301,7 +4545,7 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
         if(uh>0 && uh<1){if(ui_cover_all(uh))ui_vs=1/uh;else if(ui_uy>0){auto u=state.ub[0][0];if(u.address && u.size>=64 && u.size<=4096){g_ui_moff=2*ui_uy;g_ui_moff_addr=u.address;}}}
         if(ui_vs==1 && g_ui_moff==0)ui_uy=0;}
 #ifdef DM_GAME_ETERNAL
-    if(bindless::uses(false))bindless::sync(recording_slot().cmd);   // [ETERNAL] mirror sync may end the submission (uploads): do it before taking the command buffer
+    if(bindless::uses(false))bindless::sync(recording_slot().cmd,false);   // [ETERNAL] mirror sync may end the submission (uploads): do it before taking the command buffer
 #endif
     Commands c(true);Descriptors &d=descriptors_stable(c,false);
 #ifdef DM_GAME_ETERNAL
@@ -4533,7 +4777,7 @@ void dispatch(const p_dispatch &p){
     preflight_cpu_reads();
     if(draw_log_fp)fprintf(draw_log_fp,"DISPATCH %u cs=%s %dx%dx%d\n",draw_log_n++,state.shader[5]?state.shader[5]->key.c_str():"-",p.x,p.y,p.z);CPU_SCOPE(Dispatch);provenance_log("DISPATCH shader=%s",state.shader[5]?state.shader[5]->key.c_str():"null");need(state.shader[5],"Dispatch has no genuine compute shader");need(p.x>=0 && p.y>=0 && p.z>=0,"Negative compute dispatch");if(!p.x||!p.y||!p.z)return;if(pipeguard::skipped(state.shader[5]->key))return;need(uint32_t(p.x)<=properties.limits.maxComputeWorkGroupCount[0] && uint32_t(p.y)<=properties.limits.maxComputeWorkGroupCount[1] && uint32_t(p.z)<=properties.limits.maxComputeWorkGroupCount[2],"Compute dispatch exceeds device limit");
 #ifdef DM_GAME_ETERNAL
-    if(bindless::uses(true))bindless::sync(recording_slot().cmd);   // [ETERNAL] as in draw(): sync before taking the command buffer
+    if(bindless::uses(true))bindless::sync(recording_slot().cmd,true);   // [ETERNAL] as in draw(): sync before taking the command buffer
 #endif
     Commands c;Descriptors &d=descriptors_stable(c,true);
 #ifdef DM_GAME_ETERNAL
@@ -5071,7 +5315,8 @@ void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
             complete_all();cpu_access(addr,4,10);snapshot_invalidate(addr,4);auto ptr=reinterpret_cast<uint32_t*>(addr);if(mode==NVN_EVENT_SIGNAL_MODE_ADD)__atomic_fetch_add(ptr,v,__ATOMIC_SEQ_CST);else{need(mode==NVN_EVENT_SIGNAL_MODE_WRITE,"Unknown event mode");__atomic_store_n(ptr,v,__ATOMIC_SEQ_CST);}break;}
         case OP_COPY_B2B:{need(n>=24,"Truncated buffer copy");uint64_t a[3];memcpy(a,p,24);alias_check(a[1],a[2],"copy-b2b");
 #ifdef DM_GAME_ETERNAL
-            // virtual (sparse) pool addresses are pool-relative here (MapVirtual not backed): far below any host / guest pointer
+            // safety net: virtual (sparse) pools have host addresses now (hle_nvn.c vpool_init), so a pool-relative address (far below
+            // any host / guest pointer, as before MapVirtual was backed) means an unbacked pool: skipped, logged
             if(!(a[0]>=(1ull<<32)&&a[1]>=(1ull<<32)&&a[2]<=256ull*1024*1024)){static unsigned bad=0;if(bad++<16)xbg_logf("NVN invalid buffer copy src=%#llx dst=%#llx size=%#llx: skipped",(unsigned long long)a[0],(unsigned long long)a[1],(unsigned long long)a[2]);break;}
 #endif
             need(a[0]&&a[1]&&a[2]<=256ull*1024*1024,"Invalid buffer copy");if(gpu_buffer_copy(a[0],a[1],a[2]))break;cpu_access(a[0],a[2],11);if(gscull_mask()&64)cpu_access(a[1],a[2],11);zc::mark(a[1],a[2]);invalidate_cpu_range(a[1],a[2]);memmove(reinterpret_cast<void*>(a[1]),reinterpret_cast<void*>(a[0]),a[2]);break;}

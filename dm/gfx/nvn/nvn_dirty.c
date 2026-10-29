@@ -14,6 +14,11 @@
 #include <unistd.h>
 #include <mach/mach_time.h>
 #include <sched.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 
 // 页状态与 mprotect 的次序（改保护的一方先把状态改成 BUSY，mprotect 落地后才改成终态；别的线程见 BUSY 就等）：
 //   设只读：NONE → BUSY → mprotect(只读) → PROT；解保护：PROT → BUSY → mprotect(可写) → NONE。
@@ -79,7 +84,10 @@ static void unprotect_page(range_t *r, uintptr_t p) {   // 调用方已把状态
 }
 static int on_fault(void *addr, int is_write, void *uc) {
     (void)uc;
-    range_t *r = is_write ? find((uintptr_t)addr) : NULL;
+    // A tracked page is never less than readable, so its faults are writes: is_write is not needed (and is always 0 where
+    // the ucontext carries no ESR, e.g. LDPlayer's ARM translation on x86, which left such writes unhandled -> SIGSEGV)
+    (void)is_write;
+    range_t *r = find((uintptr_t)addr);
     if (!r) return 0;
     uintptr_t p = ((uintptr_t)addr - r->base) >> g_shift;
     uint8_t st = PG_PROT;
@@ -102,7 +110,23 @@ static void prep_write(void *addr, size_t len) {
     }
 }
 
+// Write-protect tracking needs a resumable SIGSEGV: under an ARM-on-x86 native bridge (LDPlayer's libhoudini) a handled fault
+// resumes the guest at a wrong pc, so there pools stay untracked (treated as always dirty). DM_WRITE_PROTECT=1 / 0 forces it.
+int nvn_dirty_disabled(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DM_WRITE_PROTECT"); int off = 0;
+        if (e && *e) off = *e == '0';
+#ifdef __ANDROID__
+        else { char b[PROP_VALUE_MAX] = ""; __system_property_get("ro.dalvik.vm.native.bridge", b); off = b[0] && strcmp(b, "0") != 0; }
+#endif
+        if (off) LOG("[nvn] write-protect tracking off (%s): dirty pages, wtrack and the vertex cache copy every use", e && *e ? "DM_WRITE_PROTECT=0" : "native bridge");
+        v = off;
+    }
+    return v;
+}
 void nvn_dirty_add_range(const void *mem, size_t size) {
+    if (nvn_dirty_disabled()) return;
     static int inited;
     if (!inited) { inited = 1; g_pg = (uintptr_t)getpagesize(); g_shift = __builtin_ctzl(g_pg); mach_timebase_info(&g_tb); dm_fault_hook_register(on_fault); dm_guest_write_prep_register(prep_write); }
     atomic_fetch_add(&g_adds_total, 1);
@@ -195,3 +219,13 @@ static int g_texel_on = -1;
 int nvn_texel_sync_on(void) { if (g_texel_on < 0) { const char *e = getenv("DM_GFX_VT_ATOMIC"); g_texel_on = e && atoi(e) ? 1 : 0; LOG("[nvn] DM_GFX_VT_ATOMIC=%d (WriteTexels vs partial re-upload exclusion)", g_texel_on); } return g_texel_on; }
 void nvn_texel_lock(void) { pthread_mutex_lock(&g_texel_mu); }
 void nvn_texel_unlock(void) { pthread_mutex_unlock(&g_texel_mu); }
+// [ETERNAL] crash report: every tracked range (live or not) that holds addr, with the page's state and stamp
+void nvn_dirty_describe(const void *addr) {
+    uintptr_t a = (uintptr_t)addr; int n = atomic_load(&g_nr), shown = 0;
+    for (int i = 0; i < n; i++) if (a >= g_r[i].base && a < g_r[i].end) {
+        uintptr_t p = (a - g_r[i].base) >> g_shift; shown++;
+        fprintf(stderr, "[dm]   dirty range %d %#lx-%#lx live %d: page state %u gen %llu\n", i, (unsigned long)g_r[i].base, (unsigned long)g_r[i].end,
+                (int)atomic_load(&g_r[i].live), (unsigned)atomic_load(&g_r[i].state[p]), (unsigned long long)atomic_load(&g_r[i].gen[p]));
+    }
+    if (!shown) fprintf(stderr, "[dm]   no dirty-tracker range holds %p (%d ranges)\n", addr, n);
+}

@@ -21,7 +21,13 @@ FITS(queue_builder_t, NVNqueueBuilder);
 typedef struct { uint32_t magic; NVNdevice *dev; uint64_t submits; } queue_t;                 FITS(queue_t, NVNqueue);
 
 typedef struct { NVNdevice *dev; void *mem; uint64_t size; uint32_t flags; } pool_builder_t;  FITS(pool_builder_t, NVNmemoryPoolBuilder);
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL] vp: the host state of a virtual (sparse) pool (hle_nvn.c struct vpool, see nvnMemoryPoolMapVirtual); NULL for any other pool.
+// 32 bytes, inside NVN 55's 40-byte object (FITS55 below). Design from nxnative (MIT), whose pool_t carries the same pointer.
+typedef struct { uint32_t magic, flags; uint8_t *mem; uint64_t size; void *vp; } pool_t;      FITS(pool_t, NVNmemoryPool);
+#else
 typedef struct { uint32_t magic, flags; uint8_t *mem; uint64_t size; } pool_t;                FITS(pool_t, NVNmemoryPool);
+#endif
 
 typedef struct { const pool_t *pool; int64_t off; int32_t n; } dpool_t;                       // 贴图 / 采样器描述符池 | Texture / sampler descriptor pool
 FITS(dpool_t, NVNtexturePool); FITS(dpool_t, NVNsamplerPool);

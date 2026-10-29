@@ -548,7 +548,10 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
             && (controller(e.getDevice(), e.getSource())
                 || (DOOM && ((e.getSource() & InputDevice.SOURCE_KEYBOARD) == InputDevice.SOURCE_KEYBOARD || e.getSource() == 0) && e.getKeyCode() != KeyEvent.KEYCODE_BACK
                     && e.getKeyCode() != KeyEvent.KEYCODE_SCROLL_LOCK))   // [ETERNAL] Scroll Lock = tools/keep_awake.sh's screen keep-alive, not game input   // [DOOM] keyboard too
-            && nativePadKey(e.getDeviceId(), e.getKeyCode(), e.getAction() == KeyEvent.ACTION_DOWN)) return true;
+            && nativePadKey(e.getDeviceId(), e.getKeyCode(), e.getAction() == KeyEvent.ACTION_DOWN)) {
+            if (DOOM && controller(e.getDevice(), e.getSource()) && (e.getSource() & (InputDevice.SOURCE_GAMEPAD | InputDevice.SOURCE_JOYSTICK)) != 0) padUsed(e.getDeviceId());
+            return true;
+        }
         return super.dispatchKeyEvent(e);
     }
     @Override public boolean dispatchGenericMotionEvent(MotionEvent e) {
@@ -560,18 +563,25 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
                 Math.max(e.getAxisValue(MotionEvent.AXIS_LTRIGGER), e.getAxisValue(MotionEvent.AXIS_BRAKE)),
                 Math.max(e.getAxisValue(MotionEvent.AXIS_RTRIGGER), e.getAxisValue(MotionEvent.AXIS_GAS)),
                 e.getAxisValue(MotionEvent.AXIS_HAT_X), e.getAxisValue(MotionEvent.AXIS_HAT_Y));
+            if (DOOM && (Math.abs(e.getAxisValue(MotionEvent.AXIS_X)) > 0.5f || Math.abs(e.getAxisValue(MotionEvent.AXIS_Y)) > 0.5f
+                || Math.abs(e.getAxisValue(MotionEvent.AXIS_Z)) > 0.5f || Math.abs(e.getAxisValue(MotionEvent.AXIS_RZ)) > 0.5f
+                || e.getAxisValue(MotionEvent.AXIS_HAT_X) != 0 || e.getAxisValue(MotionEvent.AXIS_HAT_Y) != 0)) padUsed(e.getDeviceId());
             return true;
         }
         return super.dispatchGenericMotionEvent(e);
     }
     @Override public void onInputDeviceAdded(int id) { updatePadVisibility(); }
     @Override public void onInputDeviceChanged(int id) { updatePadVisibility(); }
-    @Override public void onInputDeviceRemoved(int id) { if (libraryLoaded) nativePadRemoved(id); updatePadVisibility(); }
+    @Override public void onInputDeviceRemoved(int id) { if (libraryLoaded) nativePadRemoved(id); usedPads.remove(id); updatePadVisibility(); }
 
     // [DOOM] A real controller connected (external gamepad / joystick): the on-screen pad hides all but the settings button,
     // and comes back when the last one is disconnected.
-    private static boolean physicalController(InputDevice d) {
-        if (d == null || d.isVirtual()) return false;
+    // A device counts only once it has sent controller input: emulators (LDPlayer's "joystick") and some phones register
+    // always-present gamepad-class devices for key mapping, which would hide the pad with no controller in hand.
+    private final java.util.Set<Integer> usedPads = new java.util.HashSet<>();
+    private void padUsed(int id) { if (usedPads.add(id)) updatePadVisibility(); }
+    private boolean physicalController(InputDevice d) {
+        if (d == null || d.isVirtual() || !usedPads.contains(d.getId())) return false;
         int s = d.getSources();
         return (s & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD || (s & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK;
     }

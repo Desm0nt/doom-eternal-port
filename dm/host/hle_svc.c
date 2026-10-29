@@ -170,6 +170,26 @@ void doom_alias_init(void) {
     if (!(g_alias_bits = calloc((g_alias_cap >> 18) + 1, sizeof *g_alias_bits))) die("alias region page bitmap calloc");
     if (!(g_alias_exposed = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_exposed))) die("alias exposure bitmap calloc");
 }
+// [ETERNAL] ring of the last MapPhysicalMemory / UnmapPhysicalMemory calls: a crash inside the alias region names the calls that covered its page
+static struct { uint64_t a, n; int map; unsigned tid; } g_alias_ring[1024]; static _Atomic unsigned g_alias_ring_n;
+static void alias_ring_add(uint64_t a, uint64_t n, int map) { unsigned i = atomic_fetch_add(&g_alias_ring_n, 1) & 1023; g_alias_ring[i].a = a; g_alias_ring[i].n = n; g_alias_ring[i].map = map; g_alias_ring[i].tid = (unsigned)gettid(); }
+void dm_alias_describe(uint64_t addr) {
+    if (!g_alias_bits || addr < (uintptr_t)g_alias || addr >= (uintptr_t)g_alias + g_alias_cap) return;
+    uint64_t p = (addr - (uintptr_t)g_alias) >> 12;
+    fprintf(stderr, "[dm] alias page +%#llx: %s (mapped %.1f MB)\n", (unsigned long long)(p << 12), (atomic_load(&g_alias_bits[p >> 6]) >> (p & 63)) & 1 ? "committed" : "NOT committed", atomic_load(&g_alias_mapped) / 1048576.0);
+    unsigned n = atomic_load(&g_alias_ring_n), shown = 0;
+    for (unsigned k = 0; k < 1024 && k < n; k++) {
+        unsigned i = (n - 1 - k) & 1023;
+        if (addr >= g_alias_ring[i].a && addr < g_alias_ring[i].a + g_alias_ring[i].n && shown++ < 8)
+            fprintf(stderr, "[dm]   -%u: %sPhysicalMemory %#llx+%#llx tid %u\n", k, g_alias_ring[i].map ? "Map" : "Unmap", (unsigned long long)g_alias_ring[i].a, (unsigned long long)g_alias_ring[i].n, g_alias_ring[i].tid);
+    }
+    {   // the host mappings around the page (a MAP_FIXED or mprotect from elsewhere shows here)
+        FILE *f = fopen("/proc/self/maps", "r"); char ln[256];
+        while (f && fgets(ln, sizeof ln, f)) { unsigned long long lo, hi; if (sscanf(ln, "%llx-%llx", &lo, &hi) == 2 && hi + 0x100000 > addr && lo < addr + 0x100000) fprintf(stderr, "[dm]   maps %s", ln); }
+        if (f) fclose(f);
+    }
+    if (!shown) fprintf(stderr, "[dm]   no Map/Unmap of this page among the last %u calls\n", n < 1024 ? n : 1024);
+}
 static int64_t alias_pages(uint64_t off, uint64_t n, int map) {
     int64_t ch = 0;
     for (uint64_t p = off >> 12, e = (off + n + 0xFFF) >> 12; p < e; ) {
@@ -431,6 +451,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         }
         if (commit && changed) alias_initialize(off, size);   // newly committed pages read as zero, as on Horizon
         if (g_flag.svc) LOG("%sPhysicalMemory %p+%#zx", commit ? "Map" : "Unmap", (void *)a, size);
+        alias_ring_add(a, size, commit);
         { int64_t d = alias_pages(off, size, commit) * 4096, before = atomic_fetch_add(&g_alias_mapped, d), after = before + d;
           pthread_mutex_unlock(&g_map_lock);
           if (before >> 28 != after >> 28) LOG("[mem] alias region mapped %.2f GB (alias region %.2f GB)", after / 1073741824.0, g_alias_cap / 1073741824.0); }

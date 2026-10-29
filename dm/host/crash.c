@@ -157,6 +157,8 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
         fputc(10, stderr);
         for (int i = -24; sp && !((uintptr_t)sp & 7) && i < 24; i += 4)
             fprintf(stderr, "[dm] sp%+04x: %016llx %016llx %016llx %016llx%c", i * 8, (unsigned long long)sp[i], (unsigned long long)sp[i + 1], (unsigned long long)sp[i + 2], (unsigned long long)sp[i + 3], 10);
+        void dm_alias_describe(uint64_t) __attribute__((weak)); if (dm_alias_describe) dm_alias_describe((uint64_t)(uintptr_t)si->si_addr);
+        void nvn_dirty_describe(const void *) __attribute__((weak)); if (nvn_dirty_describe) nvn_dirty_describe(si->si_addr);
         void dm_nvn_trace_dump(void) __attribute__((weak)); if (dm_nvn_trace_dump) dm_nvn_trace_dump();
     }
 #endif
