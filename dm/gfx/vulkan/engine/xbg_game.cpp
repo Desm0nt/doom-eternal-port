@@ -2943,6 +2943,9 @@ void pstat_log(VkPipeline pl){
 namespace pipeguard{
 std::unordered_set<std::string> skip;bool loaded=false;std::unordered_set<std::string> told;
 std::string base(){std::string dir=cfg.shader_directory;size_t cut=dir.find_last_of('/');return cut==std::string::npos?dir:dir.substr(0,cut);}
+// [ETERNAL] pipeguard lists are per Vulkan driver (DM_VK_DRIVER, the picker's adrenotools package; none = the system driver):
+// a pipeline that kills Qualcomm's compiler may build fine on Turnip, and the other way round
+std::string drv(){static std::string s;static bool done=false;if(!done){done=true;const char *e=getenv("DM_VK_DRIVER");if(e && *e){s="-";for(const char *c=e;*c;c++)s+=(isalnum((unsigned char)*c)||*c=='_'||*c=='.')?*c:'_';}}return s;}
 // [DOOM] A compiler crash first moves the shader to gfx-lone-lane (rebuilt without subgroup operations, see lone_rewrite);
 // only a shader that crashes again in that form (or has no subgroup operations, so the retry changes nothing) is skipped.
 bool lone_first(const std::string &key,const char *why){
@@ -2957,13 +2960,13 @@ void record(const std::string &key,const char *why){
     if(skip.count(key))return;
     if(lone_first(key,why))return;
     if(!skip.insert(key).second)return;
-    if(FILE *f=fopen((base()+"/gfx-pipe-skip").c_str(),"ab")){fprintf(f,"%s\n",key.c_str());fclose(f);}
+    if(FILE *f=fopen((base()+"/gfx-pipe-skip"+drv()).c_str(),"ab")){fprintf(f,"%s\n",key.c_str());fclose(f);}
     xbg_logf("NVN compute shader %s %s; its dispatches are skipped from now on (gfx-pipe-skip)",key.c_str(),why);
 }
 void load(){
     if(loaded)return;loaded=true;char line[128];
-    if(FILE *f=fopen((base()+"/gfx-pipe-skip").c_str(),"rb")){while(fgets(line,sizeof line,f)){line[strcspn(line,"\r\n")]=0;if(*line)skip.insert(line);}fclose(f);}
-    const std::string inflight=base()+"/gfx-pipe-inflight";
+    if(FILE *f=fopen((base()+"/gfx-pipe-skip"+drv()).c_str(),"rb")){while(fgets(line,sizeof line,f)){line[strcspn(line,"\r\n")]=0;if(*line)skip.insert(line);}fclose(f);}
+    const std::string inflight=base()+"/gfx-pipe-inflight"+drv();
     if(FILE *f=fopen(inflight.c_str(),"rb")){const bool got=fgets(line,sizeof line,f)!=nullptr;fclose(f);remove(inflight.c_str());
         // 要连着两次启动死在同一个着色器上才记下：一次可能只是建管线那几毫秒里进程正好被系统杀掉。
         // It takes two boots in a row dying on the same shader: once may just be the process being killed during those milliseconds.
@@ -2988,8 +2991,8 @@ bool skipped(const std::string &key){load();if(!skip.count(key))return false;if(
 // Once a shader has built once it is no longer marked: rebuilding it for another layout does not take the compiler down a
 // different path, and dispatches do not pay for the file operations.
 std::unordered_set<std::string> proven;bool marking=false;
-void begin(const std::string &key){marking=!proven.count(key);if(marking)if(FILE *f=fopen((base()+"/gfx-pipe-inflight").c_str(),"wb")){fprintf(f,"%s\n",key.c_str());fclose(f);}}
-void end(const std::string &key,bool ok){if(!marking)return;marking=false;remove((base()+"/gfx-pipe-inflight").c_str());if(ok)proven.insert(key);}
+void begin(const std::string &key){marking=!proven.count(key);if(marking)if(FILE *f=fopen((base()+"/gfx-pipe-inflight"+drv()).c_str(),"wb")){fprintf(f,"%s\n",key.c_str());fclose(f);}}
+void end(const std::string &key,bool ok){if(!marking)return;marking=false;remove((base()+"/gfx-pipe-inflight"+drv()).c_str());if(ok)proven.insert(key);}
 #ifdef DM_GAME_ETERNAL
 // [ETERNAL] Graphics pipelines too: the Adreno compiler segfaulted while building one (libllvm-qgl.so, menu shell load). Every
 // graphics build writes its sorted stage keys ("k1+k2") to gfx-gpipe-inflight-<tid> (builds run on several threads: draw path and
@@ -2999,15 +3002,15 @@ std::mutex gmu;std::unordered_set<std::string> gskip;bool gloaded=false;std::ato
 std::string gkey(const std::string *const *keys,unsigned n){std::vector<std::string> v;for(unsigned i=0;i<n;i++)if(keys[i])v.push_back(*keys[i]);std::sort(v.begin(),v.end());std::string k;for(auto &x:v){if(!k.empty())k+='+';k+=x;}return k;}
 void gload(){
     std::lock_guard<std::mutex> l(gmu);if(gloaded)return;gloaded=true;const std::string dir=base();char line[512];
-    if(FILE *f=fopen((dir+"/gfx-gpipe-skip").c_str(),"rb")){while(fgets(line,sizeof line,f)){line[strcspn(line,"\r\n")]=0;if(*line)gskip.insert(line);}fclose(f);}
-    if(DIR *d=opendir(dir.c_str())){while(dirent *e=readdir(d)){if(strncmp(e->d_name,"gfx-gpipe-inflight-",19))continue;const std::string path=dir+"/"+e->d_name;
+    if(FILE *f=fopen((dir+"/gfx-gpipe-skip"+drv()).c_str(),"rb")){while(fgets(line,sizeof line,f)){line[strcspn(line,"\r\n")]=0;if(*line)gskip.insert(line);}fclose(f);}
+    if(DIR *d=opendir(dir.c_str())){while(dirent *e=readdir(d)){{const std::string pre="gfx-gpipe-inflight"+drv()+"-";if(strncmp(e->d_name,pre.c_str(),pre.size()) || !isdigit((unsigned char)e->d_name[pre.size()]))continue;}const std::string path=dir+"/"+e->d_name;
         if(FILE *f=fopen(path.c_str(),"rb")){if(fgets(line,sizeof line,f)){line[strcspn(line,"\r\n")]=0;if(*line && gskip.insert(line).second){
-            if(FILE *g=fopen((dir+"/gfx-gpipe-skip").c_str(),"ab")){fprintf(g,"%s\n",line);fclose(g);}xbg_logf("NVN graphics pipeline %s was being built when the last boot ended: its draws are skipped from now on (gfx-gpipe-skip)",line);}}
+            if(FILE *g=fopen((dir+"/gfx-gpipe-skip"+drv()).c_str(),"ab")){fprintf(g,"%s\n",line);fclose(g);}xbg_logf("NVN graphics pipeline %s was being built when the last boot ended: its draws are skipped from now on (gfx-gpipe-skip)",line);}}
             fclose(f);}remove(path.c_str());}closedir(d);}
     gskip_n=gskip.size();if(!gskip.empty())xbg_logf("NVN graphics pipelines skipped=%zu (gfx-gpipe-skip)",gskip.size());
 }
 bool gskipped(const std::string &k){gload();if(!gskip_n)return false;std::lock_guard<std::mutex> l(gmu);return gskip.count(k)!=0;}
-std::string gpath(){return base()+"/gfx-gpipe-inflight-"+std::to_string(gettid());}
+std::string gpath(){return base()+"/gfx-gpipe-inflight"+drv()+"-"+std::to_string(gettid());}
 void gbegin(const std::string &k){gload();if(FILE *f=fopen(gpath().c_str(),"wb")){fprintf(f,"%s\n",k.c_str());fclose(f);}}
 void gend(){remove(gpath().c_str());}
 #endif
@@ -3569,7 +3572,7 @@ const Conf &conf(){
         return c;}();
     return c;
 }
-struct Owned{Image *im=nullptr;int64_t bytes=0;uint64_t last_exact=0,last_use=0;std::vector<uint32_t> ids;};   // ids: mirror entries that point at it
+struct Owned{Image *im=nullptr;int64_t bytes=0;uint64_t last_exact=0,last_use=0;std::unordered_set<uint32_t> ids;};   // ids: mirror entries that point at it (a set: one placeholder texture can sit under tens of thousands of ids; a vector + std::find was 68% of the phone CPU)
 std::unordered_map<uint64_t,Owned> owned;int64_t owned_bytes=0;
 std::vector<uint64_t> exact_stamp,scan_stamp;std::vector<uint8_t> valid;   // per id: submission it was last asked for; registered + live + mirrorable (full walk)
 std::vector<uint32_t> want_exact,want_scan;size_t done_exact=0,done_scan=0;uint64_t want_sub=0;   // this submission's requests, and how far they are served
@@ -3619,7 +3622,7 @@ void request(bool compute){
         if(!hit.stamp || slot_serial-hit.stamp>64){   // tables are keyed by range only: re-read them now and then
             result.ids[0].clear();result.ids[1].clear();result.scan[0]=result.scan[1]=0;result.narrow=result.wide=0;
             xbg_spirv_poolidx_eval(p,read_word,&rd,scratch,result);++cnt.evals;cnt.narrow+=result.narrow;cnt.wide+=result.wide;
-            hit.ids.clear();for(auto &v:result.ids)for(uint32_t id:v)if(id && id<POOL && std::find(hit.ids.begin(),hit.ids.end(),id)==hit.ids.end())hit.ids.push_back(id);
+            hit.ids.clear();for(auto &v:result.ids)for(uint32_t id:v)if(id && id<POOL)hit.ids.push_back(id);std::sort(hit.ids.begin(),hit.ids.end());hit.ids.erase(std::unique(hit.ids.begin(),hit.ids.end()),hit.ids.end());
             hit.scan=uint16_t(result.scan[0]|result.scan[1]);hit.stamp=slot_serial;}
         else ++cnt.cache_hits;
         for(uint32_t id:hit.ids)if(exact_stamp[id]!=slot_serial){exact_stamp[id]=slot_serial;want_exact.push_back(id);++cnt.asked_exact;}
@@ -3699,7 +3702,7 @@ void sync(VkCommandBuffer cmd,bool compute){
                 Image &im=get_image(&rec->texture,true);if(im.layout!=VK_IMAGE_LAYOUT_GENERAL)prepare_read(im,live_cmd(),0);
                 made.push_back(id);
                 {auto it=images.find(serial);if(it==images.end() || it->second.get()!=&im || it->second.use_count()>1)continue;}   // an alias of another texture's image: not ours to count or drop
-                Owned &o=owned[serial];o.im=&im;o.bytes=im.mem_bytes;o.last_use=slot_serial;o.last_exact=exact?slot_serial:0;o.ids.assign(1,id);owned_bytes+=o.bytes;
+                Owned &o=owned[serial];o.im=&im;o.bytes=im.mem_bytes;o.last_use=slot_serial;o.last_exact=exact?slot_serial:0;o.ids.clear();o.ids.insert(id);owned_bytes+=o.bytes;
                 ++sub_made;sub_made_bytes+=o.bytes;++cnt.made;cnt.made_bytes+=uint64_t(o.bytes);}};
         serve(want_exact,done_exact,true);serve(want_scan,done_scan,false);}
     if(!tex_dirty && !samp_dirty && made.empty())return;
@@ -3735,7 +3738,7 @@ void sync(VkCommandBuffer cmd,bool compute){
                 Image &im=get_image(&rec->texture,true);if(im.layout!=VK_IMAGE_LAYOUT_GENERAL)prepare_read(im,live_cmd(),0);
                 const VkImageView view=im.view(over?&v:(rec->has_view?&rec->view:nullptr));
                 e.record=rec;e.revision=rec->revision;e.serial=rec->texture.serial;e.im=&im;
-                if(!owned.empty()){auto o=owned.find(e.serial);if(o!=owned.end() && o->second.im==&im && std::find(o->second.ids.begin(),o->second.ids.end(),id)==o->second.ids.end())o->second.ids.push_back(id);}
+                if(!owned.empty()){auto o=owned.find(e.serial);if(o!=owned.end() && o->second.im==&im)o->second.ids.insert(id);}
                 if(view!=e.view){e.view=view;put(uint32_t(k),id,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,view,VK_NULL_HANDLE);++tex_writes;}}};
         if(walk){++walks;if(valid.size()!=POOL)valid.assign(POOL,0);m.nn.assign(POOL,0);m.nn_list.clear();m.by_serial.clear();
             if(state.texture_pool.n>int32_t(POOL) && m.tex_n!=state.texture_pool.n)xbg_logf("NVN bindless: texture pool holds %d entries, the mirror (and the shaders' clamp) %u: ids >= %u read the last element",state.texture_pool.n,POOL,POOL);
@@ -3755,7 +3758,7 @@ void sync(VkCommandBuffer cmd,bool compute){
             for(uint64_t c=m.erased_seen-erased_base;c<erased_serials.size();c++){auto f=m.by_serial.find(erased_serials[c]);if(f!=m.by_serial.end())for(uint32_t id:f->second){visit(id,lookup(id));track(id);}}
             m.erased_seen=erased_base+erased_serials.size();
             for(uint64_t c=m.reg_seen-reg_base;c<reg_ids.size();c++){const uint32_t id=reg_ids[c];if(id>=POOL)continue;const RegisteredTexture *rec=lookup(id);visit(id,rec);track(id);
-                if(rec){auto &v=m.by_serial[rec->texture.serial];if(std::find(v.begin(),v.end(),id)==v.end())v.push_back(id);}
+                if(rec)m.by_serial[rec->texture.serial].push_back(id);   // a duplicate only costs a second visit
                 if(valid.size()==POOL){view_t vv{};bool ov=false;valid[id]=rec && live(rec->texture) && shape_of(*rec,vv,ov)>=0;}}
             m.reg_seen=reg_base+reg_ids.size();
             for(uint32_t id:made){visit(id,lookup(id));track(id);}
