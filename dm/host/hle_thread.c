@@ -192,7 +192,10 @@ static void note_runnable(thr_t *t) {
     t->hand[t->nhand].by = self; t->hand[t->nhand++].epoch = self->hand_epoch;
     for (int i = 0; i < self->nhand && t->nhand < 4; i++)
         if (self->hand[i].by != t && self->hand[i].by->hand_epoch == self->hand[i].epoch) t->hand[t->nhand++] = self->hand[i];   // only handoffs still in progress
-    if (t->prio < self->prio && t->mask == 1ull << (self->core & 63)) self->yield_pending = 1;
+    // [perf4, from the DOOM 2016 port 29.10] DM_HANDOFF_PINNED=1 (default): only a waker pinned to that single core yields. Horizon would
+    // migrate a waker whose mask allows other cores instead of letting it wait for the woken thread (DOOM: heavy scenes 33 -> 35 fps)
+    static int pinned_only = -1; if (pinned_only < 0) { const char *e = getenv("DM_HANDOFF_PINNED"); pinned_only = e ? (atoi(e) ? 1 : 0) : 1; }
+    if (t->prio < self->prio && t->mask == 1ull << (self->core & 63) && (!pinned_only || self->mask == 1ull << (self->core & 63))) self->yield_pending = 1;
 #else
     (void)t;
 #endif
