@@ -650,7 +650,7 @@ uint64_t upl_full_ns=0,upl_full_bytes=0,upl_full_n=0,upl_part_ns=0,upl_check_ns=
 // [ETERNAL] gpudesw (the namespace before get_image): whole uploads de-swizzled on the GPU / on the CPU per PERF window (NVN PERF gpudesw), and the
 // CPU path's cumulative ns per staging byte over comparable textures (colour, not decoded, block-linear) for the estimate of the CPU time saved.
 namespace gpudesw{int mode=-1;uint64_t gpu_n=0,gpu_bytes=0,gpu_ns=0,cpu_n=0,cpu_bytes=0,cpu_ns=0,src_zc=0,src_copy=0,to_copy=0,cpu_levels=0,verified=0,mismatches=0,skipped[4]={};double rate_ns=0,rate_bytes=0;}
-std::atomic<uint64_t> regwait_calls{0},regwait_blocked{0},regwait_ns{0};   // [perf4, from DOOM 2016 port] see RegLock
+std::atomic<uint64_t> regwait_calls{0},regwait_blocked{0},regwait_ns{0},regwait_deferred{0};   // [perf4, from DOOM 2016 port] see RegLock
 // gfx-shader-reuse（标记 1 / 0 / 2，否则 DM_GFX_SHADER_REUSE；A/B 目标 shreuse）：着色器载入直接用预热线程改写好的 SPIR-V（quad、warp、
 // tidy 之后），不在提交线程上再改写；Redmi K50 Ultra 上改写占载入时间的约 80%，大的片段着色器一个 6-9 ms。2：照样改写并比对，用改写的结果。
 // gfx-shader-reuse (marker 1 / 0 / 2, else DM_GFX_SHADER_REUSE; A/B target shreuse): a shader load takes the SPIR-V the warm-up threads
@@ -1065,7 +1065,7 @@ void perf_frame(){
      xbg_logf("%s",line);for(int i=0;i<64;i++)pass_end_by[i]=barrier_by[i]=0;depth_idle_passes=0;}
     xbg_logf("NVN PERF cleanup_ms_per_frame queries=%.2f writebacks=%.2f(%.1fMB) views=%.2f retire=%.2f arena_pools=%.2f",cleanup_ns[0]/1e6/f,cleanup_ns[1]/1e6/f,writeback_bytes/1048576.0/f,cleanup_ns[2]/1e6/f,cleanup_ns[3]/1e6/f,cleanup_ns[4]/1e6/f);for(auto &c:cleanup_ns)c=0;writeback_bytes=0;
     xbg_logf("NVN PERF xview views=%.2f races=%.2f guarded=%.2f guarded_kb=%.1f",xviews/f,xview_races/f,xview_guarded/f,xview_guarded_bytes/1024.0/f);xviews=xview_races=xview_guarded=xview_guarded_bytes=0;
-    {if(regwait_calls.load()){xbg_logf("NVN PERF regwait calls=%.1f blocked=%.1f wait_ms=%.3f (per frame; game-thread registrations waiting for the translation thread)",regwait_calls.load()/f,regwait_blocked.load()/f,regwait_ns.load()/f/1e6);regwait_calls=0;regwait_blocked=0;regwait_ns=0;}}
+    {if(regwait_calls.load()){xbg_logf("NVN PERF regwait calls=%.1f blocked=%.1f deferred=%.1f wait_ms=%.3f (per frame; game-thread registrations waiting for the translation thread)",regwait_calls.load()/f,regwait_blocked.load()/f,regwait_deferred.load()/f,regwait_ns.load()/f/1e6);regwait_calls=0;regwait_blocked=0;regwait_ns=0;regwait_deferred=0;}}
     if(uploads_prologue || uploads_inpass || upl_check_n){xbg_logf("NVN PERF uploads window prologue=%llu inpass=%llu broke_pass=%llu full=%llu full_MB=%.2f cpu_ms_per_frame full=%.2f partial=%.2f checks=%.2f (%.1f/frame)",(unsigned long long)uploads_prologue,(unsigned long long)uploads_inpass,(unsigned long long)uploads_broke_pass,(unsigned long long)upl_full_n,upl_full_bytes/1048576.0,upl_full_ns/f/1e6,upl_part_ns/f/1e6,upl_check_ns/f/1e6,upl_check_n/f);uploads_prologue=uploads_inpass=uploads_broke_pass=0;upl_full_ns=upl_full_bytes=upl_full_n=upl_part_ns=upl_check_ns=upl_check_n=0;}
     // [ETERNAL] gpudesw: textures/MB per frame de-swizzled on the GPU vs the CPU, the CPU ms of both paths, and the CPU ms the GPU path saved
     // (its bytes at the CPU path's cumulative ns/byte minus its own CPU time; -1 before any comparable CPU upload)
@@ -6068,7 +6068,30 @@ void submit_chunk(uint64_t spent_ns){
     if(other.pending && vkGetFenceStatus(cfg.device,other.fence)!=VK_SUCCESS)return;
     submit_slots(false);seen_submits=perf.submits;acc_ns=0;
 }
-static void xbg_submit_now(int n,const uint64_t *handles){std::lock_guard<std::recursive_mutex> lock(mutex);
+// [ETERNAL] Texture / sampler registrations made while the translation thread holds the engine mutex (it holds it for a whole guest
+// submit, ~100 ms in game) are queued instead of blocking the game thread (NVN PERF regwait: 79 ms a frame); the translation thread
+// applies them at the start of its next submit / present. NVN writes the descriptor into the pool at once and the GPU reads it when
+// the work runs, so applying after the submit in flight is what the blocking lock did too. DM_GFX_REG_DEFER=0 restores the lock.
+struct DeferredReg{int id=0;bool sampler=false,has_view=false;tex_t t{};view_t v{};samp_par s{};};
+std::mutex reg_q_mu;std::vector<DeferredReg> reg_q;std::atomic<bool> reg_q_any{false};
+static void apply_reg(const DeferredReg &r){
+    if(r.sampler){legacy_samplers[r.id]=r.s;++memo_epoch;++memo_bump[1];}
+    else if(register_texture_record(legacy_textures[r.id],r.t,r.has_view?&r.v:nullptr)){++memo_bump[0];note_reg(r.id);}
+}
+static void drain_regs(){   // engine mutex held
+    if(!reg_q_any.load(std::memory_order_acquire))return;
+    std::vector<DeferredReg> q;{std::lock_guard<std::mutex> l(reg_q_mu);q.swap(reg_q);reg_q_any.store(false,std::memory_order_relaxed);}
+    for(const auto &r:q)apply_reg(r);
+}
+static void reg_submit(const DeferredReg &r){
+    static const bool defer=[]{const char *e=getenv("DM_GFX_REG_DEFER");bool on=e?atoi(e)!=0:true;xbg_logf("NVN DM_GFX_REG_DEFER=%d",int(on));return on;}();
+    ++regwait_calls;std::unique_lock<std::recursive_mutex> l(mutex,std::try_to_lock);
+    if(!l.owns_lock()){
+        if(defer){std::lock_guard<std::mutex> g(reg_q_mu);reg_q.push_back(r);reg_q_any.store(true,std::memory_order_release);++regwait_deferred;return;}
+        const uint64_t t0=timing_clock();l.lock();regwait_ns+=timing_clock()-t0;++regwait_blocked;}
+    drain_regs();apply_reg(r);
+}
+static void xbg_submit_now(int n,const uint64_t *handles){std::lock_guard<std::recursive_mutex> lock(mutex);drain_regs();
     if(deferred_live_profile && !timing.top){uint64_t current=stats.presents.load();timing=XbgCpuTiming(timing_clock);timing_first=current+2;timing_last=timing_first+deferred_live_profile-1;deferred_live_profile=0;}
    TimingRoot timing_root;CPU_SCOPE(Other);need(initialized && !failed,"Game Vulkan backend not initialized/healthy");uint64_t begin=timing_clock();zcubo::check();snapshot_reset();uint64_t budget=0;for(int i=0;i<n;i++)execute(reinterpret_cast<const uint8_t*>(handles[i]),0,budget);if(vt_fix_mask()&1)cpu_visible_flush();++stats.submissions;++submitted;if(sync_mode)complete_all();const uint64_t spent=timing_clock()-begin;perf.submit_cpu_ns+=spent;submit_chunk(spent);}
 extern "C" uint64_t xbg_legacy_last_fence(){return gfx_async?gfx_enqueued.load():[]{std::lock_guard<std::recursive_mutex> lock(mutex);return submitted;}();}
@@ -6155,7 +6178,7 @@ extern "C" int xbg_legacy_wait(uint64_t fence,uint64_t timeout){
 }
 extern "C" void xbg_legacy_finish(){gfx_drain();std::lock_guard<std::recursive_mutex> lock(mutex);if(!initialized)return;   // [from DOOM 2016 port] suspended (screen off / app backgrounded) before the device came up: nothing to drain
    ++perf.why_finish;complete_all();VK(vkQueueWaitIdle(cfg.queue));}
-static void xbg_present_texture_now(const win_t *window,const tex_t *texture){std::lock_guard<std::recursive_mutex> lock(mutex);preflight_cpu_reads();cpu_visible_flush();debug_dump_frame(texture);{SiteScope site(SITE_PRESENT);cur_op=61;TimingRoot timing_root;CPU_SCOPE(Other);need(initialized&&cfg.present,"Game presentation callback not installed");uint64_t present_begin=timing_clock();Image &im=get_image(texture,false);need(im.gpu_written,"Game tried to present a texture never rendered");Commands c;im.transition(c.command,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+static void xbg_present_texture_now(const win_t *window,const tex_t *texture){std::lock_guard<std::recursive_mutex> lock(mutex);drain_regs();preflight_cpu_reads();cpu_visible_flush();debug_dump_frame(texture);{SiteScope site(SITE_PRESENT);cur_op=61;TimingRoot timing_root;CPU_SCOPE(Other);need(initialized&&cfg.present,"Game presentation callback not installed");uint64_t present_begin=timing_clock();Image &im=get_image(texture,false);need(im.gpu_written,"Game tried to present a texture never rendered");Commands c;im.transition(c.command,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     const VkImage shown=taafix::lower_left()?taafix::flip(c.command,im):im.image;   // DM_GFX_TAA_FIX 2: the lower-left window is stored bottom-up
     c.finish();submit_slots(false);int r;{CPU_SCOPE(Present);r=cfg.present(cfg.userdata,window->native,shown,im.fmt,im.width,im.height,window->crop,window->interval);}if(r)xbg_fatalf("Game presentation failed: %d",r);++stats.presents;zcubo::frame();if(pass_prof_enabled && stats.presents.load()==pass_prof_frame)xbg_logf("NVN GPASS boundary frame=%llu slots=%u skipped_slots=%u reserved_queries=%u max_queries=%u max_slots=%u",(unsigned long long)pass_prof_frame,pass_prof_slots,pass_prof_skipped_slots,pass_prof_queries,pass_prof_query_limit,pass_prof_slot_limit);perf.present_cpu_ns+=timing_clock()-present_begin;perf_frame();if(provenance_file && stats.presents.load()>=provenance.target)provenance_close("END");if(capture.trace && stats.presents==capture.frame){capture_log("END frame=%llu events=%u bytes=%llu presentedSerial=%llu image=%p",(unsigned long long)capture.frame,capture.events,(unsigned long long)capture.bytes,(unsigned long long)texture->serial,(void*)im.image);fclose(capture.trace);capture.trace=nullptr;capture.active=false;xbg_logf("NVN one-frame capture complete frame=%llu events=%u bytes=%llu",(unsigned long long)capture.frame,capture.events,(unsigned long long)capture.bytes);}}timing_boundary();}
 extern "C" void xbg_legacy_read_texels(const tex_t *t,unsigned level,unsigned layer,const NVNcopyRegion *r,uint8_t *dst,size_t row,size_t image){{static std::map<uint64_t,unsigned> rs;if(alias_log>0 && t && rs[t->serial]++<3)xbg_logf("NVN ReadTexels serial=%llu fmt=%#x",(unsigned long long)t->serial,t->d.format);}gfx_drain();std::lock_guard<std::recursive_mutex> lock(mutex);preflight_cpu_reads();need(t&&r&&dst,"Invalid ReadTexels arguments");auto found=images.find(t->serial);if(found==images.end() || !found->second->gpu_written){int bw,bh,bpp=nvn_fmt_bpb(t->d.format,&bw,&bh);need(bpp && r->xoffset==0 && r->yoffset==0 && r->zoffset==0 && r->depth==1 && uint32_t(r->width)==std::max(1u,t->d.width>>level) && uint32_t(r->height)==std::max(1u,t->d.height>>level),"CPU ReadTexels partial region unsupported");need(!(t->d.flags&0x10),"Linear CPU ReadTexels not implemented");need(nvn_deswizzle(&t->d,level,layer,t->mem,dst,row)==0,"ReadTexels deswizzle failed");}
@@ -6202,5 +6225,5 @@ extern "C" void xbg_present_texture(const win_t *window,const tex_t *texture){
 // [perf4, from DOOM 2016 port] With DM_NVN_SYNC=0 the game thread's texture/sampler registrations take the engine mutex the translation
 // thread holds for a whole guest submit: count the calls that had to wait and the wait time (NVN PERF regwait, per frame).
 struct RegLock{std::unique_lock<std::recursive_mutex> l;RegLock():l(mutex,std::defer_lock){++regwait_calls;if(!l.try_lock()){const uint64_t t0=timing_clock();l.lock();regwait_ns+=timing_clock()-t0;++regwait_blocked;}}};
-extern "C" void xbg_legacy_register_texture(int id,const tex_t *t,const view_t *v){RegLock l;need(id>=0&&t,"Invalid legacy texture registration");if(register_texture_record(legacy_textures[id],*t,v)){++memo_bump[0];note_reg(id);}}
-extern "C" void xbg_legacy_register_sampler(int id,const samp_par *s){RegLock l;need(id>=0&&s,"Invalid legacy sampler registration");legacy_samplers[id]=*s;++memo_epoch;++memo_bump[1];}
+extern "C" void xbg_legacy_register_texture(int id,const tex_t *t,const view_t *v){need(id>=0&&t,"Invalid legacy texture registration");DeferredReg r;r.id=id;r.t=*t;r.has_view=v!=nullptr;if(v)r.v=*v;reg_submit(r);}
+extern "C" void xbg_legacy_register_sampler(int id,const samp_par *s){need(id>=0&&s,"Invalid legacy sampler registration");DeferredReg r;r.id=id;r.sampler=true;r.s=*s;reg_submit(r);}
