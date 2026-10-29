@@ -103,6 +103,8 @@ __attribute__((weak)) float dm_bright_k(void);
 #include "xbg_deswizzle_plan.h"   // [ETERNAL] gpudesw: staging layout and per-level push constants (shared with tests/gpu_deswizzle_test.cpp)
 extern "C" uint64_t mtl_addr_avail(uint64_t addr);
 extern "C" void mtl_addr_near(uint64_t addr,uint64_t *lo,uint64_t *size);
+extern "C" unsigned long long mtl_pool_gen(void);
+extern "C" int mtl_addr_range(uint64_t addr,uint64_t len,uint64_t *lo,uint64_t *hi);
 extern "C" int mtl_addr(uint64_t addr,uint64_t len,void **buf,uint64_t *off);   // nvn_vk.c: live GPU pools
 #include <unwind.h>
 #include <dlfcn.h>
@@ -3702,6 +3704,12 @@ namespace bindless {
 uint64_t guest_dead=0;
 bool guest_ok(uint64_t a,uint64_t len){
     if(!a || !len || a+len<a)return false;
+    // Whole live pools, valid until the pool set changes (mtl_pool_gen): a 4-entry cache cleared every draw made this a mutex +
+    // linear scan of all pools for every mirror id every submission (9% of the translation thread on the phone).
+    {struct Pool{uint64_t lo,hi;};static Pool pc[64];static unsigned pn=0,pnext=0;static unsigned long long pgen=0;
+     const unsigned long long g=mtl_pool_gen();if(g!=pgen){pgen=g;pn=0;pnext=0;}
+     for(unsigned i=0;i<pn;i++)if(a>=pc[i].lo && a+len<=pc[i].hi)return true;
+     uint64_t lo=0,hi=0;if(mtl_addr_range(a,len,&lo,&hi)){pc[pnext]={lo,hi};pnext=(pnext+1)&63;if(pn<64)++pn;return true;}}
     struct Ok{uint64_t lo,hi,epoch;};static Ok cache[4]={};static unsigned next=0;
     const uint64_t epoch=(stats.draws.load(std::memory_order_relaxed)+stats.dispatches.load(std::memory_order_relaxed))^(slot_serial<<40);
     for(const Ok &e:cache)if(e.epoch==epoch && a>=e.lo && a+len<=e.hi)return true;
@@ -3765,7 +3773,7 @@ NVNbufferRange ubo_storage(unsigned ns,const xbg_shader_binding &b,const char *k
 struct TexEntry{const RegisteredTexture *record=nullptr;uint64_t revision=0,serial=0;Image *im=nullptr;VkImageView view=VK_NULL_HANDLE;};
 struct Mirror{VkDescriptorPool pool{};VkDescriptorSet set{};std::vector<TexEntry> tex[2];std::vector<samp_par> par;std::vector<VkSampler> samp;
     const void *ttable=nullptr,*stable=nullptr;uint64_t submission=0,check_gen=0,images_epoch=0,samp_epoch=UINT64_MAX,tex_epoch=UINT64_MAX,cache_gen=0;int32_t tex_n=-1;
-    std::vector<uint8_t> nn;std::vector<uint32_t> nn_list;std::unordered_map<uint64_t,std::vector<uint32_t>> by_serial;uint64_t reg_gen=UINT64_MAX,created_seen=0,erased_seen=0,reg_seen=0;};   // [ETERNAL] ids holding an image, ids per serial (incremental syncs)
+    std::vector<uint8_t> nn;std::vector<uint32_t> nn_list;std::unordered_map<uint64_t,std::vector<uint32_t>> by_serial;uint64_t reg_gen=UINT64_MAX,created_seen=0,erased_seen=0,reg_seen=0,nn_frame=UINT64_MAX;};   // [ETERNAL] ids holding an image, ids per serial (incremental syncs)
     // tex_epoch: memo_epoch of the last texture walk (a mutable upgrade replaces views)
 Mirror mirror[2];uint64_t cache_gen=1;   // cache_gen: bumped when the sampler cache is destroyed (clear_descriptor_caches)
 uint64_t syncs=0,walks=0,tex_writes=0,samp_writes=0,shape_null=0,dead=0,walk_ns=0,full_walks=0,inc_syncs=0,why_walk[7]={};
@@ -4009,7 +4017,13 @@ void sync(VkCommandBuffer cmd,bool compute){
             m.ttable=tt;m.tex_n=state.texture_pool.n;m.submission=slot_serial;m.tex_epoch=epoch;m.reg_gen=tex_reg_gen;m.created_seen=created_base+created_serials.size();m.erased_seen=erased_base+erased_serials.size();m.reg_seen=reg_base+reg_ids.size();++full_walks;}
         else if(slot_serial==s0){
             auto track=[&](uint32_t id){const bool has=m.tex[0][id].im || m.tex[1][id].im;if(has && !m.nn[id])m.nn_list.push_back(id);m.nn[id]=has;};
-            if(fresh || m.check_gen!=memo_check_gen){   // content checks of the ids with images; dropped ones leave the list
+            // Content checks of the ids holding images (dropped ones leave the list): once per presented frame. Creations, erasures
+            // and re-registrations are visited above / below from their logs, so neither a new submission (~10 a frame) nor a
+            // memo_check_gen bump needs the whole list again (that was ~35% of the translation thread on the phone).
+            // DM_GFX_BINDLESS_RECHECK=submit: every submission, as before.
+            static const bool per_submit=[]{const char *e=getenv("DM_GFX_BINDLESS_RECHECK");return e && !strcmp(e,"submit");}();
+            const uint64_t frame=stats.presents.load(std::memory_order_relaxed);
+            if(per_submit?(fresh || m.check_gen!=memo_check_gen):m.nn_frame!=frame){m.nn_frame=frame;
                 size_t w=0;for(size_t i=0;i<m.nn_list.size();i++){const uint32_t id=m.nn_list[i];if(!m.nn[id])continue;visit(id,lookup(id));track(id);if(m.nn[id])m.nn_list[w++]=id;}m.nn_list.resize(w);}
             for(uint64_t c=m.created_seen-created_base;c<created_serials.size();c++){auto f=m.by_serial.find(created_serials[c]);if(f!=m.by_serial.end())for(uint32_t id:f->second){visit(id,lookup(id));track(id);}}
             m.created_seen=created_base+created_serials.size();

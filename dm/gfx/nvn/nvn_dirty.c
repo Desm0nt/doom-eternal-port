@@ -72,9 +72,11 @@ static int busy_wait(range_t *r, uintptr_t p) {
     }
     return 1;
 }
+static _Atomic int g_find_hint;   // [ETERNAL] last range found: most lookups hit the same pool again (signal-safe: atomics only)
 static range_t *find(uintptr_t a) {
-    int n = atomic_load(&g_nr);
-    for (int i = 0; i < n; i++) if (atomic_load_explicit(&g_r[i].live, memory_order_acquire) && a >= g_r[i].base && a < g_r[i].end) return &g_r[i];
+    int n = atomic_load(&g_nr), h = atomic_load_explicit(&g_find_hint, memory_order_relaxed);
+    if (h < n && atomic_load_explicit(&g_r[h].live, memory_order_acquire) && a >= g_r[h].base && a < g_r[h].end) return &g_r[h];
+    for (int i = 0; i < n; i++) if (atomic_load_explicit(&g_r[i].live, memory_order_acquire) && a >= g_r[i].base && a < g_r[i].end) { atomic_store_explicit(&g_find_hint, i, memory_order_relaxed); return &g_r[i]; }
     return NULL;
 }
 static void unprotect_page(range_t *r, uintptr_t p) {   // 调用方已把状态从 PROT 改成 BUSY | The caller has already changed the state from PROT to BUSY
