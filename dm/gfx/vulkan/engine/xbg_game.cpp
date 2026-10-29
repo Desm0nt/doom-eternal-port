@@ -525,6 +525,16 @@ struct PendingWriteback {uint64_t addr,bytes;Buffer buffer;const void *slot;bool
 int storage_chain=-1;uint64_t storage_chained=0,storage_merges=0,barriers_avoided=0;int guest_barrier=-1;uint64_t guest_barriers_skipped=0;bool storage_image_draw=false;   // a draw bound a storage image since the last honoured guest barrier
 struct Image;std::vector<Image*> storage_images_bound;void mark_storage_images();
 std::vector<PendingWriteback> pending_writebacks;
+// [ETERNAL] Supersets of the pending writeback / report ranges: grown on every push, recomputed or reset when a list shrinks.
+// The overlap scans (cpu_access on every CPU access, texel / storage / snapshot checks) reject on them first; in game ~2400
+// occlusion reports a frame are pending, so the plain scans were O(reports) per access (12% of the translation thread).
+// Besides the bounding range, the 64 KiB chunks the entries touch (ranges over 16 MiB only widen the bounds).
+struct PendBox{uint64_t lo=UINT64_MAX,hi=0;bool wide=false;std::unordered_set<uint64_t> chunks;
+    void add(uint64_t a,uint64_t n){if(!n)n=1;if(a<lo)lo=a;if(a+n>hi)hi=a+n;if(n>(16u<<20)){wide=true;return;}for(uint64_t c=a>>16,e=(a+n-1)>>16;c<=e;c++)chunks.insert(c);}
+    void reset(){lo=UINT64_MAX;hi=0;wide=false;chunks.clear();}
+    bool may(uint64_t a,uint64_t n)const{if(!n)n=1;if(!(a<hi && lo<a+n))return false;if(wide || n>(1u<<20))return true;
+        for(uint64_t c=a>>16,e=(a+n-1)>>16;c<=e;c++)if(chunks.count(c))return true;return false;}};
+PendBox wb_box,rep_box;
 // [DOOM] Lazy storage barrier: a draw that writes storage buffers no longer ends the render pass and barriers right away (DOOM's
 // depth pre-pass culling geometry shaders write disjoint ranges from ~180 draws a frame, so that split the pass ~180 times).
 // The barrier is placed before the first GPU read of a pending range (pending_view) and before the command buffer ends.
@@ -1548,6 +1558,9 @@ void capability_report(){
         if(++n%10==0){xbg_logf("NVN caps formats%s",line.c_str());line.clear();}}
     if(!line.empty())xbg_logf("NVN caps formats%s",line.c_str());
 }
+// [ETERNAL] serials of images moved out of GENERAL (Image::transition): the bindless mirror's per-submission layout pass reads
+// only the new entries instead of every mirrored id (~20k ids x 2 x ~7 submissions a frame of hash lookups in game).
+std::vector<uint64_t> left_general;uint64_t left_general_base=0;
 struct Image {
     tex_t source{}; uint64_t provenance_epoch=0,provenance_writer=0;unsigned provenance_write_site=0; VkImage image{};VkDeviceMemory memory{};VkFormat fmt{};VkImageLayout layout=VK_IMAGE_LAYOUT_UNDEFINED;
     VkImageAspectFlags aspects{};VkImageUsageFlags usage{};uint32_t width{},height{},depth=1,levels{},layers{},bpp{};VkSampleCountFlagBits samples=VK_SAMPLE_COUNT_1_BIT;bool uploaded=false,gpu_written=false,decoded=false,mutable_format=false;VkImageCreateInfo create{}; // create: as created (no pNext), for upgrade_mutable
@@ -1568,6 +1581,7 @@ struct Image {
         VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};b.oldLayout=layout;b.newLayout=next;b.image=image;b.srcQueueFamilyIndex=b.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
         b.subresourceRange={aspects,0,levels,0,layers};b.srcAccessMask=layout==VK_IMAGE_LAYOUT_UNDEFINED?0:VK_ACCESS_MEMORY_WRITE_BIT|VK_ACCESS_MEMORY_READ_BIT;b.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
         vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,0,nullptr,0,nullptr,1,&b);layout=next;
+        if(next!=VK_IMAGE_LAYOUT_GENERAL){if(left_general.size()>=(1u<<16)){left_general_base+=left_general.size();left_general.clear();}left_general.push_back(source.serial);}
     }
     VkFormat view_format(const view_t *v) const {
         if(!v || !v->set_format || v->format==source.d.format)return fmt;
@@ -1880,6 +1894,7 @@ template<class B> VkFormat storage_int_view(const B &b,Image &im,const view_t *v
     return scalar==1?VK_FORMAT_R32_UINT:VK_FORMAT_R32_SINT;
 }
 std::map<uintptr_t,size_t> pools;
+uint64_t live_gen=1;   // [ETERNAL] bumped when `pools` or bindless::released change (the mirror's per-frame fast path)
 struct RegisteredTexture{tex_t texture{};view_t view{};bool has_view=false;uint64_t revision=0;};
 // Bumped by every event that can fail a descriptor memo entry's per-image checks: a texture registration that changes, an
 // image created or released for a serial. A memo hit repeats those checks only when it moved since the entry's last ones.
@@ -1965,7 +1980,7 @@ void resolve_slot_writebacks(const void *slot){
     for(size_t i=0;i<pending_writebacks.size();i++){auto &w=pending_writebacks[i];if(w.slot!=slot){keep.push_back(w);continue;}
         if(writeback_superseded(i)){++wb_skipped;wb_skipped_bytes+=w.bytes;continue;}
         writeback_bytes+=w.bytes;w.buffer.invalidate();invalidate_cpu_range(w.addr,w.bytes);memcpy(reinterpret_cast<void*>(w.addr),w.buffer.mapped,w.bytes);}
-    pending_writebacks.swap(keep);resolving_pending=false;
+    pending_writebacks.swap(keep);wb_box.reset();for(const auto &w:pending_writebacks)wb_box.add(w.addr,w.bytes);resolving_pending=false;
 }
 void write_report(const PendingReport &r){
     uint64_t samples=0;auto e=epochs.find(r.epoch);if(e!=epochs.end()){e->second.advance_known();samples=e->second.prefix(r.count);}
@@ -1978,23 +1993,26 @@ void write_report(const PendingReport &r){
 void resolve_known_reports(){
     size_t done=0;
     for(;done<pending_reports.size();done++){const auto &r=pending_reports[done];if(!r.ts_known)break;auto e=epochs.find(r.epoch);bool known=true;if(e!=epochs.end()){e->second.advance_known();known=e->second.known_upto>=std::min<uint64_t>(r.count,e->second.size());}if(!known)break;write_report(r);}
-    if(done)pending_reports.erase(pending_reports.begin(),pending_reports.begin()+done);
+    if(done){pending_reports.erase(pending_reports.begin(),pending_reports.begin()+done);if(pending_reports.empty())rep_box.reset();}
     // Fold known queries into the running sum up to the earliest count still needed by a pending report, then drop them.
-    for(auto &e:epochs){uint64_t limit=e.second.known_upto;for(auto &r:pending_reports)if(r.epoch==e.first)limit=std::min<uint64_t>(limit,r.count);e.second.prefix(limit);e.second.trim();}
+    // [ETERNAL] one pass over the pending reports for every epoch's earliest needed count (was epochs x reports: ~2400 reports a frame in game)
+    static std::map<uint64_t,uint64_t> need_upto;need_upto.clear();
+    for(auto &r:pending_reports){auto f=need_upto.find(r.epoch);if(f==need_upto.end())need_upto.emplace(r.epoch,r.count);else if(r.count<f->second)f->second=r.count;}
+    for(auto &e:epochs){uint64_t limit=e.second.known_upto;auto f=need_upto.find(e.first);if(f!=need_upto.end())limit=std::min<uint64_t>(limit,f->second);e.second.prefix(limit);e.second.trim();}
     // A report only ever names the epoch current when it was recorded, so an older epoch that no pending report names is
     // dead (retire skips query refs to erased epochs). With deferred events a report is always pending, so erasing only
     // when none was pending let the map grow by every counter reset (~13 per D2R frame).
-    for(auto it=epochs.begin();it!=epochs.end();){bool used=it->first==counter_epoch;for(auto &r:pending_reports)if(r.epoch==it->first){used=true;break;}
+    for(auto it=epochs.begin();it!=epochs.end();){bool used=it->first==counter_epoch || need_upto.count(it->first);
         if(used)++it;else it=epochs.erase(it);}
 }
 void resolve_pending(){
     if(resolving_pending || (pending_writebacks.empty() && pending_reports.empty()))return;
     resolving_pending=true;
     gpu_sync(pending_writebacks.empty()?perf.sync_query:perf.sync_writeback);
-    apply_image_writebacks(nullptr);auto writebacks=std::move(pending_writebacks);pending_writebacks.clear();
+    apply_image_writebacks(nullptr);auto writebacks=std::move(pending_writebacks);pending_writebacks.clear();wb_box.reset();
     for(auto &w:writebacks){w.buffer.invalidate();invalidate_cpu_range(w.addr,w.bytes);memcpy(reinterpret_cast<void*>(w.addr),w.buffer.mapped,w.bytes);}
     for(auto &r:pending_reports)write_report(r);
-    pending_reports.clear();
+    pending_reports.clear();rep_box.reset();
     for(auto it=epochs.begin();it!=epochs.end();)if(it->first!=counter_epoch)it=epochs.erase(it);else ++it;
     apply_ready_events();
     resolving_pending=false;
@@ -2016,11 +2034,11 @@ void cpu_access(uint64_t address,uint64_t bytes,unsigned why){
     if(!bytes)return;
     need(xbg_wb_range_valid(address,bytes),"CPU access range overflow");
     if(resolving_pending)return;
-    for(auto &w:pending_writebacks)if(xbg_wb_overlaps(address,bytes,w.addr,w.bytes)){++perf.why_access;if(why<12)++perf.access_by[why];resolve_pending();return;}
+    if(wb_box.may(address,bytes))for(auto &w:pending_writebacks)if(xbg_wb_overlaps(address,bytes,w.addr,w.bytes)){++perf.why_access;if(why<12)++perf.access_by[why];resolve_pending();return;}
     // GPU reads of counter memory (snapshots) see the last resolved report, i.e.
     // one frame of latency for occlusion-driven effects instead of a full stall.
     if(why==1 || why==2)return;
-    for(auto &r:pending_reports)if(xbg_wb_overlaps(address,bytes,r.addr,sizeof(NVNcounterData))){++perf.why_access;++perf.access_by[7];resolve_pending();return;}
+    if(rep_box.may(address,bytes))for(auto &r:pending_reports)if(xbg_wb_overlaps(address,bytes,r.addr,sizeof(NVNcounterData))){++perf.why_access;++perf.access_by[7];resolve_pending();return;}
 }
 // Guest fence completion. Work recorded for submitted guest command buffers is
 // complete when every frame slot is retired; deferred results are then resolved.
@@ -3364,7 +3382,7 @@ struct Descriptors {
     bool needs_writeback()const{return !written.empty();}
     void defer_writeback(){const void *slot=&slots[slot_index];
         if((gscull_mask()&0x100) && state.shader[3]){if(gscull_ranges.size()>8192)gscull_ranges.clear();for(auto &v:written)gscull_ranges[v.first.first]=v.first.second;}
-        for(auto &v:written){alias_check(v.first.first,v.first.second,"storage-writeback");if(draw_detail)draw_timing.storage(v.first.second);snapshot_invalidate(v.first.first,v.first.second);pending_writebacks.push_back({v.first.first,v.first.second,*v.second,slot});}}
+        for(auto &v:written){alias_check(v.first.first,v.first.second,"storage-writeback");if(draw_detail)draw_timing.storage(v.first.second);snapshot_invalidate(v.first.first,v.first.second);pending_writebacks.push_back({v.first.first,v.first.second,*v.second,slot});wb_box.add(v.first.first,v.first.second);}}
     void writeback(){for(auto &v:written){if(draw_detail)draw_timing.storage(v.first.second);v.second->invalidate();invalidate_cpu_range(v.first.first,v.first.second);memcpy(reinterpret_cast<void*>(v.first.first),v.second->mapped,v.first.second);}}
     void capture_read_images(){for(auto &i:capture_inputs)capture_image(*i.image,i.has_view?&i.view:nullptr,i.label.c_str());}
 };
@@ -3403,7 +3421,7 @@ bool desc_abandon(Descriptors &out){
     if(desc_abandoned)return true;
     desc_abandoned=true;++desc_abandons;size_t applied=0,requeued=0;
     for(auto &w:desc_chained){const Slot *s=static_cast<const Slot*>(w.slot);
-        if(s->pending || s->recording){pending_writebacks.push_back(w);++requeued;continue;}   // still in flight: its retire applies it (newest for the range: at the end)
+        if(s->pending || s->recording){pending_writebacks.push_back(w);wb_box.add(w.addr,w.bytes);++requeued;continue;}   // still in flight: its retire applies it (newest for the range: at the end)
         // Retired (the waiting submission): its readback arena was reset but not reused (the slot does not record yet), apply as resolve_pending does.
         const bool was=resolving_pending;resolving_pending=true;w.buffer.invalidate();invalidate_cpu_range(w.addr,w.bytes);memcpy(reinterpret_cast<void*>(w.addr),w.buffer.mapped,w.bytes);resolving_pending=was;++applied;}
     desc_chained.clear();
@@ -3660,8 +3678,8 @@ TexelResident *texel_acquire(uint64_t base,uint64_t bytes,VkFormat fmt){
     // Pending results use the original snapshot path; resident hits must not bypass GPU writes or drain across slots.
     // 任何重叠都算：没有 read_preflight 时，这里可能还有只覆盖一部分范围的待写回。
     // Any overlap counts: without read_preflight a pending writeback can cover only part of the range here.
-    for(auto &w:pending_writebacks)if(xbg_wb_overlaps(base,bytes,w.addr,w.bytes)){++texel_fallbacks;return nullptr;}
-    for(auto &r:pending_reports)if(base<r.addr+16 && base+bytes>r.addr){++texel_fallbacks;return nullptr;}
+    if(wb_box.may(base,bytes))for(auto &w:pending_writebacks)if(xbg_wb_overlaps(base,bytes,w.addr,w.bytes)){++texel_fallbacks;return nullptr;}
+    if(rep_box.may(base,bytes))for(auto &r:pending_reports)if(base<r.addr+16 && base+bytes>r.addr){++texel_fallbacks;return nullptr;}
     for(auto *list:{&pending_events,&recording_events})for(auto &e:*list)if(base<e.addr+4 && base+bytes>e.addr){++texel_fallbacks;return nullptr;}
     unsigned si=slot_index;need(slots[si].recording && !slots[si].pending,"Texel resident requires a retired recording slot");auto &map=texel_resident[si];TexelKey key{base,bytes,uint32_t(fmt)};
     auto it=map.find(key);
@@ -3734,7 +3752,7 @@ namespace bindless {
 // bound it (a SIGSEGV in ubo_word at MAIN_MENU -> LOADING). Every guest read of this namespace first checks its range against
 // the live pools of nvn_vk.c (mtl_addr: updated at once, unlike `pools`, which follows the command stream). Validated ranges are
 // cached for the current draw / dispatch only. False: no live pool holds the range (the caller resolves it to a null resource).
-uint64_t guest_dead=0;
+uint64_t guest_dead=0,visit_fast=0;
 bool guest_ok(uint64_t a,uint64_t len){
     if(!a || !len || a+len<a)return false;
     // Whole live pools, valid until the pool set changes (mtl_pool_gen): a 4-entry cache cleared every draw made this a mutex +
@@ -3803,9 +3821,9 @@ NVNbufferRange ubo_storage(unsigned ns,const xbg_shader_binding &b,const char *k
 // The slot's previous submission has retired whenever it records (recording_slot), so updates never race the GPU; updates after
 // the set was bound in the same recording are what UPDATE_AFTER_BIND allows (the mirror holds one state per submission: draws
 // earlier in a submission see a re-registered id's new texture). Unregistered ids hold zero textures / a default sampler.
-struct TexEntry{const RegisteredTexture *record=nullptr;uint64_t revision=0,serial=0;Image *im=nullptr;VkImageView view=VK_NULL_HANDLE;};
+struct TexEntry{const RegisteredTexture *record=nullptr;uint64_t revision=0,serial=0;Image *im=nullptr;VkImageView view=VK_NULL_HANDLE;uint64_t gen=0,pgen=0;};   // gen/pgen: live_gen / mtl_pool_gen when stored
 struct Mirror{VkDescriptorPool pool{};VkDescriptorSet set{};std::vector<TexEntry> tex[2];std::vector<samp_par> par;std::vector<VkSampler> samp;
-    const void *ttable=nullptr,*stable=nullptr;uint64_t submission=0,check_gen=0,images_epoch=0,samp_epoch=UINT64_MAX,tex_epoch=UINT64_MAX,cache_gen=0;int32_t tex_n=-1;
+    const void *ttable=nullptr,*stable=nullptr;uint64_t lg_seen=0,submission=0,check_gen=0,images_epoch=0,samp_epoch=UINT64_MAX,tex_epoch=UINT64_MAX,cache_gen=0;int32_t tex_n=-1;
     std::vector<uint8_t> nn;std::vector<uint32_t> nn_list;std::unordered_map<uint64_t,std::vector<uint32_t>> by_serial;uint64_t reg_gen=UINT64_MAX,created_seen=0,erased_seen=0,reg_seen=0,nn_frame=UINT64_MAX;};   // [ETERNAL] ids holding an image, ids per serial (incremental syncs)
     // tex_epoch: memo_epoch of the last texture walk (a mutable upgrade replaces views)
 Mirror mirror[2];uint64_t cache_gen=1;   // cache_gen: bumped when the sampler cache is destroyed (clear_descriptor_caches)
@@ -3820,7 +3838,7 @@ bool live(const tex_t &t){
 }
 void invalidate(){++cache_gen;for(auto &m:mirror){for(auto &t:m.tex)for(auto &e:t)e=TexEntry{};m.ttable=m.stable=nullptr;}}
 void reset_residency();
-void destroy(){released.clear();reset_residency();for(auto &m:mirror){if(m.pool)vkDestroyDescriptorPool(cfg.device,m.pool,nullptr);m=Mirror{};}
+void destroy(){released.clear();++live_gen;reset_residency();for(auto &m:mirror){if(m.pool)vkDestroyDescriptorPool(cfg.device,m.pool,nullptr);m=Mirror{};}
     std::lock_guard<std::mutex> g(layout_mu);if(layout_handle)vkDestroyDescriptorSetLayout(cfg.device,layout_handle,nullptr);layout_handle=VK_NULL_HANDLE;}
 bool uses(bool compute){for(unsigned st=0;st<6;st++)if(state.shader[st] && (st==5)==compute && state.shader[st]->pool_mask)return true;return false;}
 VkDescriptorSet slot_set(){VkDescriptorSet s=mirror[slot_index].set;need(s!=VK_NULL_HANDLE,"Bindless pool set used before its sync");return s;}
@@ -3938,10 +3956,11 @@ void evict(uint64_t serial,Owned &o){
     ++cnt.evicted;cnt.evicted_bytes+=uint64_t(o.bytes);forget(o);
 }
 // First sync of a submission: forget images that died or became render targets, then evict down to the budget.
+uint64_t owned_checked_epoch=0;   // images_epoch at the last owned check: no image erased since = every owned image still current
 void begin_submission(){
-    int64_t scan_only=0;
+    int64_t scan_only=0;const bool recheck=owned_checked_epoch!=images_epoch;owned_checked_epoch=images_epoch;
     for(auto it=owned.begin();it!=owned.end();){Owned &o=it->second;
-        if(find_image(it->first)!=o.im){forget(o);it=owned.erase(it);continue;}   // released by the game (or replaced)
+        if(recheck && find_image(it->first)!=o.im){forget(o);it=owned.erase(it);continue;}   // released by the game (or replaced)
         if(o.im->gpu_written){forget(o);++cnt.given_up;it=owned.erase(it);continue;}   // rendered into: its content is not in guest memory
         if(!o.last_exact)scan_only+=o.bytes;++it;}
     const int64_t limit=std::max<int64_t>(conf().budget-std::min<int64_t>(want_room,conf().sub_bytes),conf().budget/2);want_room=0;
@@ -4021,7 +4040,19 @@ void sync(VkCommandBuffer cmd,bool compute){
         const bool walk=views_moved || m.ttable!=tt || m.tex_n!=state.texture_pool.n || m.created_seen<created_base || m.erased_seen<erased_base || m.reg_seen<reg_base || m.nn.size()!=POOL;
         if(walk){if(views_moved)++why_walk[0];if(m.ttable!=tt)++why_walk[1];if(m.erased_seen<erased_base)++why_walk[2];if(m.tex_n!=state.texture_pool.n)++why_walk[3];if(m.reg_seen<reg_base)++why_walk[4];if(m.created_seen<created_base)++why_walk[5];if(m.nn.size()!=POOL)++why_walk[6];}
         // One mirror id: its registration (null: none), its shape, and an image for it when it has one (lazy) or always.
+        const unsigned long long pool_gen_now=mtl_pool_gen();
         auto visit=[&](uint32_t id,const RegisteredTexture *rec){
+            // [ETERNAL] Fast path of the per-frame content check: an entry whose registration, image, pools (ours and the game
+            // thread's) and views are all unchanged since it was stored only needs get_image's content check and the layout. The full
+            // path below (live, shape, guest_ok, view lookup, owned ids) was ~13% of the translation thread in game.
+            if(rec && !walk && !views_moved){
+                const int k=m.tex[0][id].record==rec?0:m.tex[1][id].record==rec?1:-1;
+                if(k>=0){TexEntry &e=m.tex[k][id];const TexEntry &o=m.tex[k^1][id];
+                    if(!o.record && o.view==null_view[k^1] && e.revision==rec->revision && e.serial==rec->texture.serial && e.im && e.gen==live_gen
+                       && e.pgen==pool_gen_now && find_image(e.serial)==e.im){
+                        if(!fresh)return;
+                        Image &im=get_image(&rec->texture,true);
+                        if(&im==e.im){if(im.layout!=VK_IMAGE_LAYOUT_GENERAL)prepare_read(im,live_cmd(),0);++visit_fast;return;}}}}
             if(rec && !live(rec->texture)){rec=nullptr;if(fresh)++dead;}
             view_t v{};bool over=false;const int shape=rec?shape_of(*rec,v,over):-1;if(rec && shape<0 && fresh)++shape_null;
             if(walk && valid.size()==POOL)valid[id]=shape>=0;
@@ -4036,7 +4067,8 @@ void sync(VkCommandBuffer cmd,bool compute){
                 if(!guest_ok(uint64_t(uintptr_t(rec->texture.mem)),rec->texture.L.size)){set_null();continue;}   // unmapped since: do not read it
                 Image &im=get_image(&rec->texture,true);if(im.layout!=VK_IMAGE_LAYOUT_GENERAL)prepare_read(im,live_cmd(),0);
                 const VkImageView view=im.view(over?&v:(rec->has_view?&rec->view:nullptr));
-                e.record=rec;e.revision=rec->revision;e.serial=rec->texture.serial;e.im=&im;
+                if(e.serial!=rec->texture.serial || !e.im){auto &ids=m.by_serial[rec->texture.serial];if(std::find(ids.begin(),ids.end(),id)==ids.end())ids.push_back(id);}   // keeps by_serial a superset between walks (the layout log's membership test)
+                e.record=rec;e.revision=rec->revision;e.serial=rec->texture.serial;e.im=&im;e.gen=live_gen;e.pgen=pool_gen_now;
                 if(!owned.empty()){auto o=owned.find(e.serial);if(o!=owned.end() && o->second.im==&im)o->second.ids.insert(id);}
                 if(view!=e.view){e.view=view;put(uint32_t(k),id,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,view,VK_NULL_HANDLE);++tex_writes;}}};
         if(walk){++walks;if(valid.size()!=POOL)valid.assign(POOL,0);m.nn.assign(POOL,0);m.nn_list.clear();m.by_serial.clear();
@@ -4045,7 +4077,7 @@ void sync(VkCommandBuffer cmd,bool compute){
             for(uint32_t id=0;id<POOL;id++){
                 while(it!=tt->end() && it->first<int(id))++it;
                 const RegisteredTexture *rec=it!=tt->end() && it->first==int(id) && id!=0 && (state.texture_pool.n<=0 || int(id)<state.texture_pool.n)?&it->second:nullptr;
-                visit(id,rec);if(rec)m.by_serial[rec->texture.serial].push_back(id);
+                visit(id,rec);if(rec){auto &v=m.by_serial[rec->texture.serial];if(v.empty() || v.back()!=id)v.push_back(id);}
                 const bool has=m.tex[0][id].im || m.tex[1][id].im;m.nn[id]=has;if(has)m.nn_list.push_back(id);}
             m.ttable=tt;m.tex_n=state.texture_pool.n;m.submission=slot_serial;m.tex_epoch=epoch;m.reg_gen=tex_reg_gen;m.created_seen=created_base+created_serials.size();m.erased_seen=erased_base+erased_serials.size();m.reg_seen=reg_base+reg_ids.size();++full_walks;}
         else if(slot_serial==s0){
@@ -4057,10 +4089,19 @@ void sync(VkCommandBuffer cmd,bool compute){
             static const bool per_submit=[]{const char *e=getenv("DM_GFX_BINDLESS_RECHECK");return e && !strcmp(e,"submit");}();
             const uint64_t frame=stats.presents.load(std::memory_order_relaxed);
             if(per_submit?(fresh || m.check_gen!=memo_check_gen):m.nn_frame!=frame){m.nn_frame=frame;
-                size_t w=0;for(size_t i=0;i<m.nn_list.size();i++){const uint32_t id=m.nn_list[i];if(!m.nn[id])continue;visit(id,lookup(id));track(id);if(m.nn[id])m.nn_list[w++]=id;}m.nn_list.resize(w);}
-            else if(fresh)   // every submission: images a pass left in another layout (render targets sampled through the pools) go back
+                // the entry's registration node (std::map nodes stay put; a new table or pool size walks instead) saves a map lookup per id
+                size_t w=0;for(size_t i=0;i<m.nn_list.size();i++){const uint32_t id=m.nn_list[i];if(!m.nn[id])continue;
+                    const RegisteredTexture *rec=m.tex[0][id].record?m.tex[0][id].record:m.tex[1][id].record;visit(id,rec?rec:lookup(id));track(id);if(m.nn[id])m.nn_list[w++]=id;}m.nn_list.resize(w);}
+            else if(fresh){  // every submission: images a pass left in another layout (render targets sampled through the pools) go back
                              // to GENERAL in this command buffer, as visit's get_image did (without it: black lighting buffers, 29.10)
-                for(uint32_t id:m.nn_list)for(int k=0;k<2;k++){Image *im=m.tex[k][id].im;if(im && im==find_image(m.tex[k][id].serial) && im->layout!=VK_IMAGE_LAYOUT_GENERAL)prepare_read(*im,live_cmd(),0);}
+                static const bool full_pass=[]{const char *e=getenv("DM_GFX_BINDLESS_LAYOUT_LOG");return e && *e=='0';}();
+                if(full_pass || m.lg_seen<left_general_base)
+                    for(uint32_t id:m.nn_list)for(int k=0;k<2;k++){Image *im=m.tex[k][id].im;if(im && im==find_image(m.tex[k][id].serial) && im->layout!=VK_IMAGE_LAYOUT_GENERAL)prepare_read(*im,live_cmd(),0);}
+                else for(size_t c=m.lg_seen-left_general_base;c<left_general.size();c++){   // only images moved out of GENERAL since
+                    const uint64_t serial=left_general[c];auto f=m.by_serial.find(serial);if(f==m.by_serial.end())continue;
+                    Image *im=find_image(serial);if(!im || im->layout==VK_IMAGE_LAYOUT_GENERAL)continue;
+                    for(uint32_t id:f->second)if(m.tex[0][id].im==im || m.tex[1][id].im==im){prepare_read(*im,live_cmd(),0);break;}}
+                m.lg_seen=left_general_base+left_general.size();}
             for(uint64_t c=m.created_seen-created_base;c<created_serials.size();c++){auto f=m.by_serial.find(created_serials[c]);if(f!=m.by_serial.end())for(uint32_t id:f->second){visit(id,lookup(id));track(id);}}
             m.created_seen=created_base+created_serials.size();
             for(uint64_t c=m.erased_seen-erased_base;c<erased_serials.size();c++){auto f=m.by_serial.find(erased_serials[c]);if(f!=m.by_serial.end())for(uint32_t id:f->second){visit(id,lookup(id));track(id);}}
@@ -4088,8 +4129,8 @@ void sync(VkCommandBuffer cmd,bool compute){
     // only when the mirror was current before them and the submission did not end meanwhile.
     if(tex_dirty || slot_serial==s0){m.check_gen=memo_check_gen;m.images_epoch=images_epoch;}
     const uint64_t dt=timing_clock()-t0;walk_ns+=dt;
-    if(syncs<=4 || (syncs&255)==0)xbg_logf("NVN bindless sync #%llu (full walks %llu: views %llu table %llu erased-log %llu n %llu reg-log %llu created-log %llu first %llu; incremental %llu) slot=%u writes=%zu (tex total %llu, samplers total %llu, shape-less %llu, dead %llu, lazy-null %llu) tex_pool=%d samp_pool=%d registered=%zu/%zu %.2f ms (all syncs %.1f ms); ubo handles %llu (unreadable %llu, unregistered %llu) ssbo %llu (size from ubo %llu, pool rest %llu, null %llu); unmapped guest reads %llu",
-        (unsigned long long)syncs,(unsigned long long)full_walks,(unsigned long long)why_walk[0],(unsigned long long)why_walk[1],(unsigned long long)why_walk[2],(unsigned long long)why_walk[3],(unsigned long long)why_walk[4],(unsigned long long)why_walk[5],(unsigned long long)why_walk[6],(unsigned long long)inc_syncs,slot_index,writes.size(),(unsigned long long)tex_writes,(unsigned long long)samp_writes,(unsigned long long)shape_null,(unsigned long long)dead,(unsigned long long)lazy_null,state.texture_pool.n,state.sampler_pool.n,tt->size(),stab->size(),dt/1e6,walk_ns/1e6,
+    if(syncs<=4 || (syncs&255)==0)xbg_logf("NVN bindless sync #%llu (full walks %llu: views %llu table %llu erased-log %llu n %llu reg-log %llu created-log %llu first %llu; incremental %llu) slot=%u writes=%zu (tex total %llu, samplers total %llu, shape-less %llu, dead %llu, lazy-null %llu, fast %llu) tex_pool=%d samp_pool=%d registered=%zu/%zu %.2f ms (all syncs %.1f ms); ubo handles %llu (unreadable %llu, unregistered %llu) ssbo %llu (size from ubo %llu, pool rest %llu, null %llu); unmapped guest reads %llu",
+        (unsigned long long)syncs,(unsigned long long)full_walks,(unsigned long long)why_walk[0],(unsigned long long)why_walk[1],(unsigned long long)why_walk[2],(unsigned long long)why_walk[3],(unsigned long long)why_walk[4],(unsigned long long)why_walk[5],(unsigned long long)why_walk[6],(unsigned long long)inc_syncs,slot_index,writes.size(),(unsigned long long)tex_writes,(unsigned long long)samp_writes,(unsigned long long)shape_null,(unsigned long long)dead,(unsigned long long)lazy_null,(unsigned long long)visit_fast,state.texture_pool.n,state.sampler_pool.n,tt->size(),stab->size(),dt/1e6,walk_ns/1e6,
         (unsigned long long)handle_reads,(unsigned long long)handle_misses,(unsigned long long)unregistered,(unsigned long long)ssbo_reads,(unsigned long long)ssbo_from_ubo,(unsigned long long)ssbo_from_pool,(unsigned long long)ssbo_null,(unsigned long long)guest_dead);
 }
 // Device shutdown: the images themselves go with the image cache.
@@ -5523,7 +5564,7 @@ bool gpu_buffer_copy(uint64_t src,uint64_t dst,uint64_t n){preflight_cpu_reads()
     invalidate_cpu_range(dst,n);
     Slot &s=recording_slot();end_open_pass();Buffer b=readback_buffer(n);
     VkBufferCopy region{view.offset,b.offset,n};vkCmdCopyBuffer(s.cmd,view.buffer,b.buffer,1,&region);full_barrier(s.cmd);
-    pending_writebacks.push_back({dst,n,b,&s});return true;
+    pending_writebacks.push_back({dst,n,b,&s});wb_box.add(dst,n);return true;
 }
 void resolve_texture(const p_copy_t2t &p){preflight_cpu_reads();
     Image &s=get_image(p.src,true),&d=get_image(p.dst,false);
@@ -5562,7 +5603,7 @@ int gpu_indirect=-1;uint64_t gpu_indirect_draws=0,gpu_indirect_fallbacks=0,gpu_i
 void draw_indexed_indirect_count(VkCommandBuffer c,VkBuffer b,VkDeviceSize o,VkBuffer cb,VkDeviceSize co,uint32_t n,uint32_t stride){pfn_draw_indexed_indirect_count(c,b,o,cb,co,n,stride);}
 void draw_indirect_count(VkCommandBuffer c,VkBuffer b,VkDeviceSize o,VkBuffer cb,VkDeviceSize co,uint32_t n,uint32_t stride){pfn_draw_indirect_count(c,b,o,cb,co,n,stride);}
 bool overlaps_pending(uint64_t address,uint64_t bytes){
-    for(auto &w:pending_writebacks)if(xbg_wb_overlaps(address,bytes,w.addr,w.bytes))return true;
+    if(wb_box.may(address,bytes))for(auto &w:pending_writebacks)if(xbg_wb_overlaps(address,bytes,w.addr,w.bytes))return true;
     return false;
 }
 // GPU view of [address, end of the pending writeback holding it) or a snapshot of at most `cap` bytes
@@ -5767,7 +5808,7 @@ void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
                 end_occlusion_query();timestamp_query(r.ts,r.ts_index,r.slot);   // a new timestamp pool ends the pass first (rare)
                 Slot &ts=recording_slot();++ts.ops;++perf.ops;vkCmdWriteTimestamp(ts.cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,r.ts,r.ts_index);++samples_inpass_n;}
             else{Commands c;timestamp_query(r.ts,r.ts_index,r.slot);vkCmdWriteTimestamp(c.command,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,r.ts,r.ts_index);c.finish();}
-            pending_reports.push_back(r);break;}
+            pending_reports.push_back(r);rep_box.add(r.addr,16);break;}
         default:xbg_fatalf("NVN opcode %u at %#llx not implemented",h.op,(unsigned long long)uintptr_t(pc));
         }
         pc+=h.size;
@@ -6023,13 +6064,13 @@ extern "C" void xbg_game_get_stats(xbg_game_stats *out){if(out)*out={stats.submi
 extern "C" void xbg_game_frame_counters(xbg_frame_counters *out){if(out)*out={hud::pipelines.load(),hud::pipeline_ns.load(),hud::shaders.load(),hud::shader_ns.load(),hud::uploads.load(),hud::reuploads.load(),hud::upload_bytes.load(),hud::upload_ns.load()};}
 extern "C" void xbg_game_set_frame(uint64_t frame){hud::frame.store(frame,std::memory_order_relaxed);}
 extern "C" double xbg_game_gpu_ms(uint64_t frame){const hud::Gpu &g=hud::gpu[frame%64];if(g.frame.load(std::memory_order_acquire)!=frame)return -1;return double(g.ns.load(std::memory_order_acquire))/1e6;}
-static void xbg_legacy_pool_add_now(void *p,size_t n){std::lock_guard<std::recursive_mutex> lock(mutex);need(p&&n,"Invalid NVN pool");pools[uintptr_t(p)]=n;cmd_range_lo=0;cmd_range_bytes=0;auto epoch=provenance.pool(uint64_t(p),true);provenance_log("POOL_ADD mem=%p bytes=%zu epoch=%llu",p,n,epoch);}
-static void xbg_legacy_pool_del_now(void *p){std::lock_guard<std::recursive_mutex> lock(mutex);provenance_log("POOL_DEL mem=%p epoch=%llu",p,provenance.epoch(uint64_t(p)));provenance.pool(uint64_t(p),false);{auto pit=pools.find(uintptr_t(p));if(pit!=pools.end())vcache::drop_pool(uintptr_t(p),pit->second);}pools.erase(uintptr_t(p));cmd_range_lo=0;cmd_range_bytes=0;}
+static void xbg_legacy_pool_add_now(void *p,size_t n){std::lock_guard<std::recursive_mutex> lock(mutex);need(p&&n,"Invalid NVN pool");pools[uintptr_t(p)]=n;++live_gen;cmd_range_lo=0;cmd_range_bytes=0;auto epoch=provenance.pool(uint64_t(p),true);provenance_log("POOL_ADD mem=%p bytes=%zu epoch=%llu",p,n,epoch);}
+static void xbg_legacy_pool_del_now(void *p){std::lock_guard<std::recursive_mutex> lock(mutex);provenance_log("POOL_DEL mem=%p epoch=%llu",p,provenance.epoch(uint64_t(p)));provenance.pool(uint64_t(p),false);{auto pit=pools.find(uintptr_t(p));if(pit!=pools.end())vcache::drop_pool(uintptr_t(p),pit->second);}pools.erase(uintptr_t(p));++live_gen;cmd_range_lo=0;cmd_range_bytes=0;}
 static void xbg_register_texture_now(const dpool_t *p,int id,const tex_t *t,const view_t *v){std::lock_guard<std::recursive_mutex> lock(mutex);need(p&&id>=0&&id<p->n&&t,"Invalid texture registration");auto &slot=textures[pool_key(p)][id];if(register_texture_record(slot,*t,v)){++memo_bump[0];note_reg(id);}}
 static void xbg_register_sampler_now(const dpool_t *p,int id,const samp_par *s){std::lock_guard<std::recursive_mutex> lock(mutex);need(p&&id>=0&&id<p->n&&s,"Invalid sampler registration");auto &slot=samplers[pool_key(p)][id];if(memcmp(&slot,s,sizeof(*s))){++memo_epoch;++memo_bump[1];}slot=*s;}
 static void xbg_legacy_tex_release_now(tex_t *t){std::lock_guard<std::recursive_mutex> lock(mutex);if(t){
 #ifdef DM_GAME_ETERNAL
-    bindless::released.insert(t->serial);   // its registration stays: keep the pool mirror off its freed memory
+    bindless::released.insert(t->serial);++live_gen;   // its registration stays: keep the pool mirror off its freed memory
 #endif
     auto i=images.find(t->serial);if(i!=images.end()){provenance_image("RELEASE",t,*i->second);retire_object(i->second);++memo_bump[2];note_erased(t->serial);}images.erase(t->serial);image_index_dirty=true;++images_epoch;++memo_check_gen;}}
 static void xbg_legacy_prog_release_now(prog_t *p){/* Immutable shader modules are keyed by original control digest, shared safely. */std::lock_guard<std::recursive_mutex> lock(mutex);if(p && p->serial)program_cache.erase(p->serial);}

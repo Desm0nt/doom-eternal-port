@@ -9,6 +9,7 @@
 #include <dlfcn.h>
 #include <sys/ucontext.h>
 #include <unistd.h>
+#include <time.h>
 #include <sys/mman.h>
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
@@ -163,6 +164,10 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
     }
 #endif
     if (g_dump_hook) g_dump_hook();
+#ifdef __ANDROID__
+    // stderr reaches logcat through a pipe and a reader thread: give it time to forward the dump before the process goes
+    { fflush(stderr); struct timespec ts = {0, 700000000}; nanosleep(&ts, 0); }
+#endif
     _exit(128 + sig);
 }
 // 信号备用栈是每线程的：每个客体线程起跑时都要调（栈溢出时才能在备用栈上打出现场）
