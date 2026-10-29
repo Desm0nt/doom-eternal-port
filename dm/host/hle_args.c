@@ -124,7 +124,11 @@ static void build(void) {
     { const char *res = getenv("DM_ETERNAL_RES"); if (!(res && *res)) res = getenv("DM_DOOM_RES");   // the gear menu's 3D resolution item writes DM_DOOM_RES
       if (res && *res) { static char rv[16]; double f = atof(res); if (f < 0.25) f = 0.25; if (f > 1) f = 1; snprintf(rv, sizeof rv, "%.3f", f);
                          add("+set"); add("rs_forceResolution"); add(rv); }
-      const char *drs = getenv("DM_ETERNAL_DRS"); if (drs && *drs == '0') { add("+set"); add("rs_enable"); add("0"); } }
+      // DRS follows the gear menu's checkbox (DM_DOOM_DRS=1 when ticked; unticked by default, as the owner chose for DOOM: the game's
+      // dynamic resolution looked too soft), DM_ETERNAL_DRS=0/1 overrides it; a fixed scale makes DRS moot.
+      const char *drs = getenv("DM_ETERNAL_DRS"), *dd = getenv("DM_DOOM_DRS");
+      int drs_on = drs && *drs ? *drs != '0' : (dd && atoi(dd));
+      if (!drs_on && !(res && *res)) { add("+set"); add("rs_enable"); add("0"); } }
 #endif
     const char *extra = getenv("DM_DOOM_ARGS");
     if (extra && *extra) {
