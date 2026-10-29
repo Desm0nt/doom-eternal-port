@@ -1500,6 +1500,9 @@ struct Image {
         else if(mutable_test && !mutable_format && !attachment && !storage && aspects==VK_IMAGE_ASPECT_COLOR_BIT && source.serial%mutable_test==0)upgrade_mutable(*this);
         int target=v&&v->set_target?v->target:source.d.target;
         VkImageViewType type=target==2?VK_IMAGE_VIEW_TYPE_3D:target==0?VK_IMAGE_VIEW_TYPE_1D:target==3?VK_IMAGE_VIEW_TYPE_1D_ARRAY:target==4||target==6?VK_IMAGE_VIEW_TYPE_2D_ARRAY:VK_IMAGE_VIEW_TYPE_2D;
+#ifdef DM_GAME_ETERNAL
+        if(source.d.depth>1 && target!=2){static unsigned n3=0;if(n3++<16)xbg_logf("NVN 3D view mismatch serial=%llu d.target=%d depth=%d view set_target=%d target=%d set_levels=%d levels=%d/%d",(unsigned long long)source.serial,source.d.target,source.d.depth,v?v->set_target:-1,v?v->target:-1,v?v->set_levels:-1,v?v->base_level:-1,v?v->nlevels:-1);}
+#endif
         need(!attachment || source.d.target!=2,"Rendering directly to volume slices requires 2D compatible views");
         if(!attachment && (target==8 || target==9))type=target==8?VK_IMAGE_VIEW_TYPE_CUBE:VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
         if(attachment){need(source.d.target!=0 && source.d.target!=3,"1D render targets require 2D storage adaptation");type=VK_IMAGE_VIEW_TYPE_2D;}
@@ -4027,6 +4030,7 @@ void begin_pass(Pass &p,Commands &c){lrz_touch_before(p,c.command);pass_prof_beg
 void capture_pass(Pass &pass){
     if(!capture.active)return;
     capture_log("PASS width=%u height=%u samples=%u viewport=%g,%g,%g,%g scissor=%d,%d,%u,%u mask=%#x blendEnable=%#x cull=%u front=%u depthTest=%u depthWrite=%u depthFunc=%u stencil=%u",pass.width,pass.height,unsigned(pass.samples),state.viewport.x,state.viewport.y,state.viewport.width,state.viewport.height,state.scissor.offset.x,state.scissor.offset.y,state.scissor.extent.width,state.scissor.extent.height,state.mask.mask,state.color.blend_en,state.poly.cull,state.poly.front,unsigned(state.ds.dt),unsigned(state.ds.dw),unsigned(state.ds.df),unsigned(state.ds.st));
+    {const blend_st &b0=state.blend[0];capture_log("BLEND rt0 en=%u src_rgb=%u dst_rgb=%u src_a=%u dst_a=%u eq_rgb=%u eq_a=%u mask0=%#x color=%g,%g,%g,%g alpha_func=%u",unsigned(state.color.blend_en&1),unsigned(b0.src_rgb),unsigned(b0.dst_rgb),unsigned(b0.src_a),unsigned(b0.dst_a),unsigned(b0.eq_rgb),unsigned(b0.eq_a),unsigned(state.mask.mask&15),state.blend_color[0],state.blend_color[1],state.blend_color[2],state.blend_color[3],unsigned(state.color.alpha_func));}
     for(int index=0;index<9;index++){
         const tex_t *t=index==8?state.rt.depth:index<state.rt.n?state.rt.color[index]:nullptr;if(!t)continue;
         auto found=images.find(t->serial);if(found==images.end())continue;Image &im=*found->second;
@@ -4600,7 +4604,7 @@ void clear_attachment(const p_clear_color *color,const p_clear_ds *depth,int sca
             }
         }
     }
-    if(capture_begin(color?"clear-color":"clear-depth-stencil",stats.presents))capture_log("CLEAR target=%d scalar=%d colorMask=%u stencilMask=%u partial=%u",color?color->index:-1,scalar,cm,sm,unsigned(partial));
+    if(capture_begin(color?"clear-color":"clear-depth-stencil",stats.presents))capture_log("CLEAR target=%d scalar=%d colorMask=%u stencilMask=%u partial=%u rgba=%g,%g,%g,%g",color?color->index:-1,scalar,cm,sm,unsigned(partial),color?color->rgba[0]:0.f,color?color->rgba[1]:0.f,color?color->rgba[2]:0.f,color?color->rgba[3]:0.f);
     const tex_t *target=color?state.rt.color[color->index]:state.rt.depth;Image &target_image=get_image(target,false);
     const view_t *target_view=color?(state.rt.has_cview[color->index]?&state.rt.cview[color->index]:nullptr):(state.rt.has_dview?&state.rt.dview:nullptr);
     uint32_t clear_level=target_view && target_view->set_levels?target_view->base_level:0;need(clear_level<target_image.levels,"Clear mip outside image");
