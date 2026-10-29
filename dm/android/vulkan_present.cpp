@@ -376,6 +376,10 @@ extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t byte
     {std::string dir=path;size_t cut=dir.find_last_of('/');if(FILE *m=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-frame-rate").c_str(),"rb")){float v=0;frame_rate_vote=fscanf(m,"%f",&v)==1 && v>=0 && v<=240?v:0;fclose(m);}}
 
     VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO};ai.pApplicationName="dm-android";ai.apiVersion=VK_API_VERSION_1_1;
+#ifdef DM_GAME_ETERNAL
+    ai.apiVersion=VK_API_VERSION_1_2;   // [ETERNAL] descriptor indexing as core 1.2 where the device lacks the EXT name (LDPlayer)
+#endif
+
     const char *ext[]={VK_KHR_SURFACE_EXTENSION_NAME,VK_KHR_ANDROID_SURFACE_EXTENSION_NAME,VK_EXT_DEBUG_UTILS_EXTENSION_NAME};VkInstanceCreateInfo ic{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};ic.pApplicationInfo=&ai;ic.enabledExtensionCount=2;ic.ppEnabledExtensionNames=ext;
     // DM_VK_VALIDATION=1 (diagnostics): the Khronos validation layer packaged in the APK (tools/build_apk.ps1 -Validation; a
     // debuggable app's own layers), with synchronization validation and best practices; messages go to logcat "dm-vvl", each
@@ -428,12 +432,15 @@ extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t byte
     // arrays (xbg_game.cpp namespace bindless). Only the features it uses are enabled; it logs and skips such shaders without them.
     VkPhysicalDeviceDescriptorIndexingFeaturesEXT di_on{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES_EXT};
     {bool di_ext=false;for(auto &e:available)if(std::string(e.extensionName)==VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME)di_ext=true;
+     // core in Vulkan 1.2: a device can report 1.2+ without listing the EXT (LDPlayer); the same feature struct then needs no extension
+     uint32_t dev_api=0;{VkPhysicalDeviceProperties pp;vkGetPhysicalDeviceProperties(physical,&pp);dev_api=pp.apiVersion;}
+     const bool di_core=dev_api>=VK_API_VERSION_1_2;
      VkPhysicalDeviceDescriptorIndexingFeaturesEXT di{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES_EXT};
-     if(di_ext){VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};f2.pNext=&di;vkGetPhysicalDeviceFeatures2(physical,&f2);}
-     const bool ok=di_ext && di.descriptorBindingPartiallyBound && di.descriptorBindingSampledImageUpdateAfterBind;
-     if(ok){dext.push_back(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);di_on.descriptorBindingPartiallyBound=VK_TRUE;di_on.descriptorBindingSampledImageUpdateAfterBind=VK_TRUE;di_on.pNext=draw.pNext;draw.pNext=&di_on;dm_vk_descriptor_indexing=1;}
-     __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","Descriptor indexing ext=%d partiallyBound=%u sampledImageUpdateAfterBind=%u runtimeArray=%u nonUniformSampled=%u dynamicIndexing=%u -> %s",
-        int(di_ext),unsigned(di.descriptorBindingPartiallyBound),unsigned(di.descriptorBindingSampledImageUpdateAfterBind),unsigned(di.runtimeDescriptorArray),unsigned(di.shaderSampledImageArrayNonUniformIndexing),
+     if(di_ext || di_core){VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};f2.pNext=&di;vkGetPhysicalDeviceFeatures2(physical,&f2);}
+     const bool ok=(di_ext || di_core) && di.descriptorBindingPartiallyBound && di.descriptorBindingSampledImageUpdateAfterBind;
+     if(ok){if(di_ext)dext.push_back(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);di_on.descriptorBindingPartiallyBound=VK_TRUE;di_on.descriptorBindingSampledImageUpdateAfterBind=VK_TRUE;di_on.pNext=draw.pNext;draw.pNext=&di_on;dm_vk_descriptor_indexing=1;}
+     __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","Descriptor indexing ext=%d core=%d partiallyBound=%u sampledImageUpdateAfterBind=%u runtimeArray=%u nonUniformSampled=%u dynamicIndexing=%u -> %s",
+        int(di_ext),int(di_core),unsigned(di.descriptorBindingPartiallyBound),unsigned(di.descriptorBindingSampledImageUpdateAfterBind),unsigned(di.runtimeDescriptorArray),unsigned(di.shaderSampledImageArrayNonUniformIndexing),
         unsigned(features.features.shaderSampledImageArrayDynamicIndexing),ok?"enabled":"off (bindless shaders are skipped)");}
 #endif
     float priority=1;VkDeviceQueueCreateInfo qc{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};qc.queueFamilyIndex=family;qc.queueCount=1;qc.pQueuePriorities=&priority;VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};dc.pNext=&draw;dc.pEnabledFeatures=&features.features;dc.queueCreateInfoCount=1;dc.pQueueCreateInfos=&qc;dc.enabledExtensionCount=uint32_t(dext.size());dc.ppEnabledExtensionNames=dext.data();if((r=vkCreateDevice(physical,&dc,nullptr,&device)))return fail("vkCreateDevice",r);vkGetDeviceQueue(device,family,0,&queue);
