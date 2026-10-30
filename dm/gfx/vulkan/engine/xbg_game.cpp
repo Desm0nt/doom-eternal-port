@@ -4066,6 +4066,12 @@ const Conf &conf(){
 }
 struct Owned{Image *im=nullptr;int64_t bytes=0;uint64_t last_exact=0,last_use=0;std::unordered_set<uint32_t> ids;};   // ids: mirror entries that point at it (a set: one placeholder texture can sit under tens of thousands of ids; a vector + std::find was 68% of the phone CPU)
 std::unordered_map<uint64_t,Owned> owned;int64_t owned_bytes=0;
+// [ETERNAL] scan-only share of owned_bytes (entries never asked for exactly). A scan request was admitted against the scan budget
+// with owned_bytes, exact images included: 1 GB exact + 0.3 GB scan refused scan textures at a 1.25 GB scan budget although the
+// scan share was 0.3 GB (null textures for wide-indexed materials). Now scan requests check the scan share against the scan
+// budget and the total against the total budget (DM_GFX_BINDLESS_SCAN_ACCOUNT=0: the old total-vs-scan-budget test).
+int64_t owned_scan_bytes=0;
+bool scan_account(){static const bool on=[]{const char *e=getenv("DM_GFX_BINDLESS_SCAN_ACCOUNT");const bool v=!(e && *e=='0');if(!v)xbg_logf("NVN DM_GFX_BINDLESS_SCAN_ACCOUNT=0 (scan admission by total owned bytes)");return v;}();return on;}
 std::vector<uint64_t> exact_stamp,scan_stamp;std::vector<uint8_t> valid;   // per id: submission it was last asked for; registered + live + mirrorable (full walk)
 std::vector<uint32_t> want_exact,want_scan;size_t done_exact=0,done_scan=0;uint64_t want_sub=0;   // this submission's requests, and how far they are served
 uint32_t sub_made=0;int64_t sub_made_bytes=0,want_room=0;std::unordered_map<uint64_t,std::pair<uint64_t,uint64_t>> scanned;   // per submission: key -> scanned range
@@ -4079,7 +4085,7 @@ struct Hit{uint64_t stamp=0;std::vector<uint32_t> ids;uint16_t scan=0;bool overf
 bool eval_check(){static const bool on=[]{const char *e=getenv("DM_GFX_BINDLESS_EVAL_CHECK");const bool v=!(e && *e=='0');if(!v)xbg_logf("NVN DM_GFX_BINDLESS_EVAL_CHECK=0 (bindless id cache by range only)");return v;}();return on;}
 uint64_t eval_stale=0,scan_forgot=0;
 XbgPoolIdxScratch scratch;XbgPoolIdxResult result;
-struct Counters{uint64_t asked_exact=0,asked_scan=0,made=0,made_bytes=0,evicted=0,evicted_bytes=0,over_budget=0,limited=0,unmapped=0,evals=0,cache_hits=0,narrow=0,wide=0,scans=0,scan_words=0,eval_ns=0,given_up=0;}cnt,cnt_total;
+struct Counters{uint64_t asked_exact=0,asked_scan=0,made=0,made_bytes=0,evicted=0,evicted_bytes=0,over_budget=0,over_scan=0,limited=0,unmapped=0,evals=0,cache_hits=0,narrow=0,wide=0,scans=0,scan_words=0,eval_ns=0,given_up=0;}cnt,cnt_total;
 // Reads for the evaluator: a slot's whole bound range is checked against the live pools once per evaluation.
 struct Reader{unsigned ns;uint16_t checked=0,ok=0;std::vector<std::pair<uint32_t,uint64_t>> *log=nullptr;};
 bool read_word_raw(Reader &r,uint32_t slot,uint32_t word,uint32_t *out);
@@ -4144,7 +4150,7 @@ void request(bool compute){
         if(hit.scan && conf().scan_budget)for(unsigned s=0;s<16;s++)if(hit.scan>>s&1)scan_table(ns,s);}
     cnt.eval_ns+=timing_clock()-t0;
 }
-void forget(Owned &o){owned_bytes-=o.bytes;o.bytes=0;}
+void forget(Owned &o){owned_bytes-=o.bytes;if(!o.last_exact)owned_scan_bytes-=o.bytes;o.bytes=0;}
 // Drops the image of an owned texture (as nvnTextureFinalize does: retired with the recording slot) and clears every mirror
 // entry that points at it, so no later walk can keep a descriptor of the dead view.
 void evict(uint64_t serial,Owned &o){
@@ -4161,6 +4167,7 @@ void begin_submission(){
         if(recheck && find_image(it->first)!=o.im){forget(o);it=owned.erase(it);continue;}   // released by the game (or replaced)
         if(o.im->gpu_written){forget(o);++cnt.given_up;it=owned.erase(it);continue;}   // rendered into: its content is not in guest memory
         if(!o.last_exact)scan_only+=o.bytes;++it;}
+    owned_scan_bytes=scan_only;   // exact again after the clean-up (forget keeps it from here)
     const int64_t limit=std::max<int64_t>(conf().budget-std::min<int64_t>(want_room,conf().sub_bytes),conf().budget/2);want_room=0;
     if(owned_bytes<=limit && scan_only<=conf().scan_budget)return;
     std::vector<std::pair<std::pair<uint64_t,uint64_t>,uint64_t>> order;order.reserve(owned.size());
@@ -4186,9 +4193,9 @@ void sync(VkCommandBuffer cmd,bool compute){
     if(resident && fresh){begin_submission();
         if(cnt_total.made+cnt.made && (slot_serial%conf().log_every)==0){
             int64_t scan_only=0;for(auto &e:owned)if(!e.second.last_exact)scan_only+=e.second.bytes;
-            xbg_logf("NVN bindless resident sub=%llu: owned %zu images %.1f MB (scan-only %.1f MB) of %lld MB | last %u subs: asked %llu exact + %llu scan, made %llu (%.1f MB), evicted %llu (%.1f MB), given up %llu, over budget %llu, per-sub limited %llu, unmapped %llu; evals %llu (cached %llu, stale %llu, accesses narrow %llu wide %llu), table scans %llu (%llu words, forgotten %llu), %.2f ms",
+            xbg_logf("NVN bindless resident sub=%llu: owned %zu images %.1f MB (scan-only %.1f MB) of %lld MB | last %u subs: asked %llu exact + %llu scan, made %llu (%.1f MB), evicted %llu (%.1f MB), given up %llu, over budget %llu (scan share %llu), per-sub limited %llu, unmapped %llu; evals %llu (cached %llu, stale %llu, accesses narrow %llu wide %llu), table scans %llu (%llu words, forgotten %llu), %.2f ms",
                 (unsigned long long)slot_serial,owned.size(),owned_bytes/1048576.0,scan_only/1048576.0,(long long)(conf().budget>>20),conf().log_every,(unsigned long long)cnt.asked_exact,(unsigned long long)cnt.asked_scan,
-                (unsigned long long)cnt.made,cnt.made_bytes/1048576.0,(unsigned long long)cnt.evicted,cnt.evicted_bytes/1048576.0,(unsigned long long)cnt.given_up,(unsigned long long)cnt.over_budget,(unsigned long long)cnt.limited,(unsigned long long)cnt.unmapped,
+                (unsigned long long)cnt.made,cnt.made_bytes/1048576.0,(unsigned long long)cnt.evicted,cnt.evicted_bytes/1048576.0,(unsigned long long)cnt.given_up,(unsigned long long)cnt.over_budget,(unsigned long long)cnt.over_scan,(unsigned long long)cnt.limited,(unsigned long long)cnt.unmapped,
                 (unsigned long long)cnt.evals,(unsigned long long)cnt.cache_hits,(unsigned long long)eval_stale,(unsigned long long)cnt.narrow,(unsigned long long)cnt.wide,(unsigned long long)cnt.scans,(unsigned long long)cnt.scan_words,(unsigned long long)scan_forgot,cnt.eval_ns/1e6);
             cnt_total.made+=cnt.made;cnt_total.evicted+=cnt.evicted;cnt=Counters{};}}
     // Mirror state before this sync makes anything: when only our own creations moved it, the new ids are written one by one.
@@ -4210,15 +4217,16 @@ void sync(VkCommandBuffer cmd,bool compute){
                 if(!rec || !live(rec->texture))continue;
                 view_t v{};bool over=false;if(shape_of(*rec,v,over)<0)continue;
                 const uint64_t serial=rec->texture.serial;
-                if(Image *im=find_image(serial)){auto o=owned.find(serial);if(o!=owned.end() && o->second.im==im){o->second.last_use=slot_serial;if(exact)o->second.last_exact=slot_serial;}continue;}
+                if(Image *im=find_image(serial)){auto o=owned.find(serial);if(o!=owned.end() && o->second.im==im){o->second.last_use=slot_serial;if(exact){if(!o->second.last_exact)owned_scan_bytes-=o->second.bytes;o->second.last_exact=slot_serial;}}continue;}
                 if(sub_made>=conf().sub_images || sub_made_bytes>=conf().sub_bytes){++cnt.limited;continue;}
                 const int64_t est=int64_t(rec->texture.L.size);
-                if(owned_bytes+est>(exact?conf().budget:conf().scan_budget)){++cnt.over_budget;if(exact)want_room+=est;continue;}
+                if(exact || !scan_account()){if(owned_bytes+est>(exact?conf().budget:conf().scan_budget)){++cnt.over_budget;if(exact)want_room+=est;continue;}}
+                else if(owned_bytes+est>conf().budget || owned_scan_bytes+est>conf().scan_budget){++cnt.over_scan;continue;}
                 if(!guest_ok(uint64_t(uintptr_t(rec->texture.mem)),rec->texture.L.size)){++cnt.unmapped;continue;}
                 Image &im=get_image(&rec->texture,true);if(im.layout!=VK_IMAGE_LAYOUT_GENERAL)prepare_read(im,live_cmd(),0);
                 made.push_back(id);
                 {auto it=images.find(serial);if(it==images.end() || it->second.get()!=&im || it->second.use_count()>1)continue;}   // an alias of another texture's image: not ours to count or drop
-                Owned &o=owned[serial];o.im=&im;o.bytes=im.mem_bytes;o.last_use=slot_serial;o.last_exact=exact?slot_serial:0;o.ids.clear();o.ids.insert(id);owned_bytes+=o.bytes;
+                Owned &o=owned[serial];forget(o);o.im=&im;o.bytes=im.mem_bytes;o.last_use=slot_serial;o.last_exact=exact?slot_serial:0;o.ids.clear();o.ids.insert(id);owned_bytes+=o.bytes;if(!exact)owned_scan_bytes+=o.bytes;
                 ++sub_made;sub_made_bytes+=o.bytes;++cnt.made;cnt.made_bytes+=uint64_t(o.bytes);}};
         serve(want_exact,done_exact,true);serve(want_scan,done_scan,false);}
     if(!tex_dirty && !samp_dirty && made.empty())return;
@@ -4361,7 +4369,7 @@ void sync(VkCommandBuffer cmd,bool compute){
         (unsigned long long)handle_reads,(unsigned long long)handle_misses,(unsigned long long)unregistered,(unsigned long long)ssbo_reads,(unsigned long long)ssbo_from_ubo,(unsigned long long)ssbo_from_pool,(unsigned long long)ssbo_null,(unsigned long long)guest_dead);
 }
 // Device shutdown: the images themselves go with the image cache.
-void reset_residency(){owned.clear();owned_bytes=0;exact_stamp.clear();scan_stamp.clear();valid.clear();want_exact.clear();want_scan.clear();done_exact=done_scan=0;want_sub=0;
+void reset_residency(){owned.clear();owned_bytes=0;owned_scan_bytes=0;exact_stamp.clear();scan_stamp.clear();valid.clear();want_exact.clear();want_scan.clear();done_exact=done_scan=0;want_sub=0;
     sub_made=0;sub_made_bytes=0;want_room=0;scanned.clear();eval_cache.clear();}
 // Before a draw that reads the pools begins a new render pass: the shader may sample anything written so far, so order every
 // write since the last full barrier before it (the per-texture read breaks of descriptors_build cannot know which it reads).
