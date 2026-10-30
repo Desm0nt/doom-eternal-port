@@ -5254,7 +5254,8 @@ Descriptors &descriptors_stable(Commands &c,bool compute){
 // whose record is one of them is drawn directly from the full original list instead (culling only drops invisible triangles; the
 // shading passes' EQUAL depth test discards the rest), so a defect in the compaction (holes, flicker, garbage triangles) shows
 // as a difference between the two runs.
-struct GsBypassRec{uint64_t ibuf=0;int32_t itype=0,count=0,base_vertex=0;uint64_t serial=0;};
+struct GsBypassRec{uint64_t ibuf=0;int32_t itype=0,count=0,base_vertex=0;uint64_t serial=0,frame=0;};
+uint64_t gs_bypass_stale=0,gs_bypass_miss=0;
 std::unordered_map<uint64_t,GsBypassRec> gs_bypass;uint64_t gs_bypass_hits=0,gs_bypass_records=0;
 // DM_GFX_GSCULL_BYPASS=2 also draws the depth-only culling pre-pass draws (no fragment shader) without their geometry shader: the
 // GS only passes gl_in[].gl_Position through for the triangles its tests keep, so every triangle reaches the depth buffer (level
@@ -5281,7 +5282,7 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
             state.shader[3] && s0.address?int(overlaps_pending(at,20)):-1);}
     if(gs_bypass_on() && !gi && indexed && state.shader[3] && gscull_key(state.shader[3]->key)){const NVNbufferRange &u=state.ub[2][1],&s0=state.sb[2][0];
         if(u.address && s0.address && u.size>=8){const uint32_t obj=reinterpret_cast<const uint32_t*>(uintptr_t(u.address))[1]&16383u;
-            GsBypassRec &r=gs_bypass[s0.address+uint64_t(obj)*20];r.ibuf=indexed->ibuf;r.itype=indexed->itype;r.count=count;r.base_vertex=indexed->base_vertex;r.serial=stats.draws.load();++gs_bypass_records;}
+            GsBypassRec &r=gs_bypass[s0.address+uint64_t(obj)*20];r.ibuf=indexed->ibuf;r.itype=indexed->itype;r.count=count;r.base_vertex=indexed->base_vertex;r.serial=stats.draws.load();r.frame=stats.presents.load();++gs_bypass_records;}
         // mode 3 also drops it from pre-pass draws with a fragment shader (alpha-tested: grates, stairs): the culling GSs copy their
         // varyings through unchanged (1899be72: in locations 2 / 3 -> out 2 / 3, position from gl_in), so the VS outputs feed the PS directly
         if(gs_bypass_mode()>=2 && (!state.shader[4] || gs_bypass_mode()>=3) && !gs_passthru.saved){gs_passthru.saved=state.shader[3];state.shader[3]=nullptr;static uint64_t dropped=0;if(!(dropped&(dropped+1)))xbg_logf("NVN GS-cull bypass: depth-only pre-pass draws without the culling GS: %llu",(unsigned long long)dropped+1);++dropped;}}
@@ -6073,6 +6074,11 @@ void execute_indirect(const xbg_indirect &p,bool single){preflight_cpu_reads();
             (unsigned long long)p.index_address,p.index_type,state.shader[0]?state.shader[0]->key.c_str():"-",state.shader[4]?state.shader[4]->key.c_str():"-",state.rt.n && state.rt.color[0]?(unsigned long long)state.rt.color[0]->serial:0ull,state.rt.n,
             int(overlaps_pending(a0,p.index_type<0?16:20)),single?-1:int(overlaps_pending(p.count_address,4)),p.index_type>0?int(overlaps_pending(p.index_address,4)):-1,indlog_words(a0,p.index_type<0?4u:5u).c_str(),single?"-":indlog_words(p.count_address,1).c_str());}
     if(gs_bypass_on() && single && p.index_type>0){uint64_t a0=0;xbg_draw_indirect_address(p.arguments,0,p.stride,p.index_type,&a0);auto it=gs_bypass.find(a0);
+        // [ETERNAL] how the shading passes' records resolve: from this frame's pre-pass, from an older frame's (the slot may belong to
+        // another object now), or not at all (drawn from the record on the GPU, which the dropped culling GS no longer writes)
+        { const bool hit=it!=gs_bypass.end() && it->second.count>0, stale=hit && it->second.frame!=stats.presents.load();
+          if(stale && !(gs_bypass_stale++&(gs_bypass_stale-1)))xbg_logf("NVN GS-cull bypass: %llu indirect draws resolved from an older frame's pre-pass (record %#llx from frame %llu, now %llu; %llu hits, %llu misses)",(unsigned long long)gs_bypass_stale,(unsigned long long)a0,(unsigned long long)it->second.frame,(unsigned long long)stats.presents.load(),(unsigned long long)gs_bypass_hits,(unsigned long long)gs_bypass_miss);
+          if(!hit && !(gs_bypass_miss++&(gs_bypass_miss-1)))xbg_logf("NVN GS-cull bypass: %llu indexed indirect draws with no pre-pass record (record %#llx, vs %.8s ps %.8s; %llu hits, %llu stale)",(unsigned long long)gs_bypass_miss,(unsigned long long)a0,state.shader[0]?state.shader[0]->key.c_str():"-",state.shader[4]?state.shader[4]->key.c_str():"-",(unsigned long long)gs_bypass_hits,(unsigned long long)gs_bypass_stale); }
         if(it!=gs_bypass.end() && it->second.count>0){const GsBypassRec &r=it->second;p_draw_idx full{p.primitive,r.itype,r.count,r.base_vertex,0,1,r.ibuf};
             if(!(gs_bypass_hits++&(gs_bypass_hits-1)))xbg_logf("NVN GS-cull bypass: %llu indirect draws drawn from the pre-pass lists (%llu records; last count %d)",(unsigned long long)gs_bypass_hits,(unsigned long long)gs_bypass_records,r.count);
             draw(p.primitive,0,r.count,&full);return;}}
