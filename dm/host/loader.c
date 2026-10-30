@@ -425,6 +425,48 @@ static void map_image(module_t *m, const char *dir) {
 }
 #endif
 
+// [ETERNAL] Seal .rodata read-only once relocation is done, as Horizon maps it (QueryMemory already reports it r--). The image is
+// copied into one RW anonymous mapping and only text / the patch area / the key page were sealed, so on the phone main's 38 MB and
+// the SDK's 6.9 MB .rodata stayed writable and a stray write into constants went unnoticed. Only whole host pages inside
+// [RO_OFF, DATA_OFF) are sealed: a page shared with text (the text tail holds the runtime patch trampoline and stays r-x) or with
+// .data stays as it was. No relocation targets .rodata in either module (checked against main / sdk .patched.bin), and DT_INIT
+// constructors only write .data / .bss. A write into the sealed range crashes with a "write to read-only .rodata" line (crash.c).
+// DM_RODATA_RO=0 keeps .rodata writable (the old layout), e.g. if a game turns out to write its own constants.
+static struct { uint64_t lo, hi; } g_ro_sealed[MAX_MOD];
+int loader_rodata_sealed(const void *addr, const char **name, uint64_t *off) {
+    for (int i = 0; i < g_nmod; i++) {
+        uint8_t *b = g_mod[i].base; const uint8_t *p = addr;
+        if (g_ro_sealed[i].hi > g_ro_sealed[i].lo && p >= b + g_ro_sealed[i].lo && p < b + g_ro_sealed[i].hi) { *name = g_mod[i].name; *off = (uint64_t)(p - b); return 1; }
+    }
+    return 0;
+}
+static void seal_rodata(void) {
+#if TARGET_OS_IPHONE
+    return;   // the embedded image's W block is vm_remap'ed (map_image above); not changed here
+#else
+    const char *e = getenv("DM_RODATA_RO");
+#ifdef DM_GAME_ETERNAL
+    if (e && *e == '0') { LOG("[mem] .rodata left writable (DM_RODATA_RO=0)"); return; }
+#else
+    if (!e || *e != '1') return;   // other games: only with DM_RODATA_RO=1 (not verified for them)
+#endif
+    uint64_t pg = (uint64_t)getpagesize();
+    for (int i = 0; i < g_nmod; i++) {
+        module_t *m = &g_mod[i];
+        if (!m->ro_off || !m->data_off || m->data_off <= m->ro_off) continue;
+        uint64_t text = m->text_end > m->ro_off ? m->text_end : m->ro_off;   // never below the end of text
+        uint64_t lo = (text + pg - 1) & ~(pg - 1), hi = m->data_off & ~(pg - 1);
+        if ((int64_t)m->patch_off > 0 && hi > (m->patch_off & ~(pg - 1))) hi = m->patch_off & ~(pg - 1);
+        if (m->key_page_size && m->key_page_off < hi && m->key_page_off + m->key_page_size > lo) hi = m->key_page_off & ~(pg - 1);
+        if (hi <= lo) continue;
+        if (mprotect(m->base + lo, hi - lo, PROT_READ)) { LOG("【红】[mem] %s .rodata +%#llx..+%#llx: mprotect read-only failed errno %d (left writable)", m->name, (unsigned long long)lo, (unsigned long long)hi, errno); continue; }
+        g_ro_sealed[i].lo = lo; g_ro_sealed[i].hi = hi;
+        LOG("[mem] %s .rodata sealed read-only +%#llx..+%#llx (%llu bytes; RO_OFF %#llx DATA_OFF %#llx, page %llu; DM_RODATA_RO=0 keeps it writable)", m->name,
+            (unsigned long long)lo, (unsigned long long)hi, (unsigned long long)(hi - lo), (unsigned long long)m->ro_off, (unsigned long long)m->data_off, (unsigned long long)pg);
+    }
+#endif
+}
+
 void load_modules(const char *dir, const char **names, int n) {
     // 先全部映射并解析符号表，再统一重定位（跨模块符号要先都在位）
     // DM_BOOTPROF：① 宿主装载细分（毫秒），定 ③ 预重定位 / mmap 的上限
@@ -450,6 +492,7 @@ void load_modules(const char *dir, const char **names, int n) {
     t = now_ns(); for (int i = 0; i < g_nmod; i++) relocate(&g_mod[i]); tr = now_ns() - t;
     force_check();
     { void hlecount_seal(void); hlecount_seal(); }   // DM_HLECOUNT：重定位完成，计数桩页封成只读可执行 | DM_HLECOUNT: relocation done, seal the counting stub pages as read-only executable
+    seal_rodata();   // [ETERNAL] relocation done: .rodata read-only as on Horizon
     if (getenv("DM_SYMCHECK")) LOG("DM_SYMCHECK：装载期共核 %lu 次符号查询，哈希与线性不一致 %lu", g_symchk_n, g_symchk_bad);
     if (g_flag.bootprof) LOG("① 细分：映射（读 + 拷 + 封页）%.1f ms、解析动态段 %.1f ms、门注册 %.1f ms、重定位 + 强制接管 %.1f ms，合计 %.1f ms",
                              tm / 1e6, tp / 1e6, tg / 1e6, tr / 1e6, (now_ns() - t0) / 1e6);

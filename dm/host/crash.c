@@ -160,6 +160,8 @@ static int fault_loop(const void *addr, uint64_t pc) {
     return atomic_fetch_add(&g_floop[i].n, 1) + 1 >= FAULT_LOOP_MAX;
 }
 uint64_t crash_fault_loops(void) { return atomic_load(&g_floop_hits); }
+// [ETERNAL] loader.c: the sealed .rodata range of the module holding addr (DM_RODATA_RO), for a clear report of a write to it
+int loader_rodata_sealed(const void *addr, const char **name, uint64_t *off) __attribute__((weak));
 static void on_crash(int sig, siginfo_t *si, void *uc_) {
     ucontext_t *uc = uc_;
     if (sig == SIGTRAP && g_trap_hook && g_trap_hook(uc)) return;
@@ -174,6 +176,12 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
             for (int i = 0; i < g_nfault_hook; i++) if (g_fault_hook[i](si->si_addr, is_write, uc)) { errno = saved_errno; return; }
         }
         errno = saved_errno;
+        const char *mn = NULL; uint64_t mo = 0;
+        if (loader_rodata_sealed && loader_rodata_sealed(si->si_addr, &mn, &mo)) {
+            fprintf(stderr, "[dm] 【红】write to read-only .rodata %s+%#llx", mn, (unsigned long long)mo);
+            off("pc", UC_PC(uc)); off("lr", UC_LR(uc));
+            fprintf(stderr, " (the loader seals .rodata after relocation as Horizon maps it; DM_RODATA_RO=0 keeps it writable)\n");
+        }
     }
     fprintf(stderr, "[dm] CRASH sig=%d", sig);
     off("addr", (uint64_t)si->si_addr); off("pc", UC_PC(uc)); off("lr", UC_LR(uc));
