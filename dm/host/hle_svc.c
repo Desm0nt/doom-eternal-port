@@ -365,10 +365,22 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         if (size > g_heap_cap) { LOG("SetHeapSize OOM: req %#zx > cap %#zx", size, g_heap_cap); regs[0] = 0xD401; return 0; }
 #endif
         if (size + image_bytes() > app_pool()) { g_heap_rejects++; regs[0] = 0x10801; return 0; }   // 超出应用内存池：ResultLimitReached。游戏启动时按 2 MB 递减重试直到放得下（main+0x1b66184） | exceeds the application memory pool: ResultLimitReached. At startup the game retries in 2 MB decrements until it fits (main+0x1b66184)
-        int rc = 0;
+        int rc = 0, err = 0;
         if (size > g_heap_cur) rc = mprotect(g_heap + g_heap_cur, size - g_heap_cur, PROT_READ | PROT_WRITE);
         else if (size < g_heap_cur) rc = mprotect(g_heap + size, g_heap_cur - size, PROT_NONE);
-        if (g_flag.svc) LOG("SetHeapSize %#zx -> base %p mprotect=%d errno=%d", size, g_heap, rc, errno);
+        if (rc) err = errno;
+        if (g_flag.svc) LOG("SetHeapSize %#zx -> base %p mprotect=%d errno=%d", size, g_heap, rc, err);
+        if (rc) {
+            // [ETERNAL] The size is published only after the protection change: a failed grow left the new pages inaccessible
+            // (the game would fault on memory it was told it has), a failed shrink may have closed part of a range the game still
+            // owns. Undo what may have changed (mprotect can stop part way) and keep the old size; ResultOutOfMemory (0xD001) is
+            // what KPageTable::SetHeapSize returns when it cannot commit, and the game's startup already retries smaller sizes.
+            int undo = size > g_heap_cur ? mprotect(g_heap + g_heap_cur, size - g_heap_cur, PROT_NONE) : mprotect(g_heap + size, g_heap_cur - size, PROT_READ | PROT_WRITE);
+            static _Atomic int told; if (atomic_fetch_add(&told, 1) < 8)
+                LOG("【红】SetHeapSize %#zx (current %#zx): mprotect failed errno %d (%s); size kept, 0xD001 returned (undo %s errno %d)", size, g_heap_cur, err, strerror(err), undo ? "FAILED" : "ok", undo ? errno : 0);
+            if (undo && size < g_heap_cur) die("SetHeapSize: shrink to %#zx failed (errno %d) and the heap could not be reopened (errno %d)", size, err, errno);
+            regs[0] = 0xD001; return 0;
+        }
         { static int said; if (!said && size) { said = 1; LOG("SetHeapSize：首次设堆成功 %zu MB（应用内存池 %llu MB − 映像 %zu MB；此前被拒 %d 次）", size >> 20, (unsigned long long)(app_pool() >> 20), image_bytes() >> 20, g_heap_rejects); } }
         g_heap_cur = size;
         regs[0] = 0; regs[1] = (uint64_t)g_heap; return 0;
