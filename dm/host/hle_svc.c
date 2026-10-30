@@ -731,7 +731,7 @@ static uint64_t *g_jobslot_skips;
 // CNTVCT} to a host ring (lock-free: ldadd on the ring index, x16 / x17 only, which a bl may clobber anyway) and branches on to
 // the SDK function with the caller's lr. The thread dump prints the entries of the semaphores blocked threads wait on: who
 // should have woken whom (30.10: the main thread waited 51 s on a job-wait slot nobody released).
-#define JT_N 65536
+#define JT_N 1048576
 typedef struct { uint64_t sem, tp, site, tick; } jt_ev_t;
 static struct { uint64_t idx; jt_ev_t ev[JT_N]; } g_jt;
 static const uint64_t jt_sites[] = {0x2d155ac, 0x2d15a38, 0x2d15a50, 0x2d15a64, 0x2d16134, 0x2d162ec, 0x2d16374, 0x2d16a0c, 0x2d16b20, 0x2d16b30, 0x2d16b70, 0x2d17578, 0x2d17588};
@@ -742,7 +742,7 @@ void dm_jobtrace_dump(uint64_t (*want)[2], int nwant) {   // want[i] = {semaphor
     fprintf(stderr, "[dm] job trace: %llu semaphore calls (site main+offset, x20 = slot / misc, ms before the last)\n", (unsigned long long)n);
     for (int i = 0; i < nwant; i++) { int c = 0;
         fprintf(stderr, "[dm] job trace sem %#llx (thread %#llx waits):\n", (unsigned long long)want[i][0], (unsigned long long)want[i][1]);
-        for (uint64_t k = n; k > lo && c < 16; k--) { jt_ev_t *e = &g_jt.ev[(k - 1) & (JT_N - 1)]; if (e->sem != want[i][0]) continue; c++;
+        for (uint64_t k = n; k > lo && c < 32; k--) { jt_ev_t *e = &g_jt.ev[(k - 1) & (JT_N - 1)]; if (e->sem != want[i][0]) continue; c++;
             fprintf(stderr, "[dm]   -%.3f ms tp=%#llx main+%#llx x20=%#llx\n", (double)(last - e->tick) * 1000.0 / (double)frq, (unsigned long long)e->tp, (unsigned long long)jt_sites[(e->site & 0xffff) % JT_SITES], (unsigned long long)(e->site >> 16)); } }
     fprintf(stderr, "[dm] job trace last 48:\n");
     for (uint64_t k = n; k > lo && k + 48 > n; k--) { jt_ev_t *e = &g_jt.ev[(k - 1) & (JT_N - 1)];
@@ -766,7 +766,7 @@ static void eternal_jobtrace_patch(module_t *m) {
         c[0]  = 0x58000000u | (16u << 5) | 16;               // ldr x16, ring            (literal at +64)
         c[1]  = 0xD2800031u;                                 // movz x17, #1
         c[2]  = 0xF8310211u;                                 // ldadd x17, x17, [x16]    x17 = old index
-        c[3]  = 0x92403E31u;                                 // and x17, x17, #0xffff    (JT_N - 1)
+        c[3]  = 0x92404E31u;                                 // and x17, x17, #0xfffff   (JT_N - 1)
         c[4]  = 0x91002210u;                                 // add x16, x16, #8         first entry
         c[5]  = 0x8B111610u;                                 // add x16, x16, x17, lsl #5
         c[6]  = 0xF9000200u;                                 // str x0, [x16]            semaphore

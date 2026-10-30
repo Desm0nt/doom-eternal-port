@@ -1098,8 +1098,8 @@ void svc_thread_dump(void) {
     static const char *kinds[] = {"运行/未在等", "锁", "条件变量", "地址", "同步对象"};
     sync_log_dump();
 #ifdef DM_GAME_ETERNAL
-    {   uint64_t want[64][2]; int nw = 0;   // the semaphores (cv wait key - 0x10) of the threads blocked in a cv wait
-        for (thr_t *t = g_all; t && nw < 64; t = t->all) if (t->wkind == 2) { want[nw][0] = t->wkey - 0x10; want[nw][1] = t->handle; nw++; }
+    {   uint64_t want[64][2]; int nw = 0;   // the semaphores (SemaphoreType = cv wait key - 0x20, from the trace) of the threads blocked in a cv wait
+        for (thr_t *t = g_all; t && nw < 64; t = t->all) if (t->wkind == 2) { want[nw][0] = t->wkey - 0x20; want[nw][1] = t->handle; nw++; }
         dm_jobtrace_dump(want, nw);
         for (thr_t *t = g_all; t; t = t->all) fprintf(stderr, "[dm] thread %#x tp=%#llx\n", t->handle, (unsigned long long)t->tp); }
 #endif
