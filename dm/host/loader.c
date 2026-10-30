@@ -269,8 +269,13 @@ static void register_gates(module_t *m, const char *dir) {
 // [ETERNAL] DM_NATIVE_OS (hle_nativeos.c): main's imports of the nn::os mutex / condition variable / semaphore / event /
 // reader-writer lock functions bind to host futex implementations (the SDK's own references keep the SDK). Weak: hosts without
 // the file (Apple builds) never bind
+#if defined(__linux__)   // [ETERNAL] strong on Android: a weak reference does not pull hle_nativeos.o out of the static dmcore archive (DM_NATIVE_OS=1 never bound)
+void *dm_nativeos_lookup(const char *name);
+void dm_nativeos_report(void);
+#else
 void *dm_nativeos_lookup(const char *name) __attribute__((weak));
 void dm_nativeos_report(void) __attribute__((weak));
+#endif
 static void *native_lookup(const char *name) {
     void *f = dm_nativeos_lookup(name);
     void *hlecount_wrap(const char *, const char *, void *);
