@@ -498,6 +498,8 @@ void *dm_nativeos_lookup(const char *name) {
     for (int i = 0; i < NOS_N; i++) if ((g_tab[i].fam & g_fam) && !strcmp(g_tab[i].name, name)) { g_hit[i] = 1; return g_tab[i].fn; }
     return NULL;
 }
+// [ETERNAL] the job-queue watchdog (hle_svc.c) wakes a job worker from a host thread (no guest thread: tag 1)
+int dm_nativeos_sem_release(void *s, int n) { if (!(g_fam & FAM_SEM)) return 0; n_ReleaseSemaphore(s, n); return 1; }
 void dm_nativeos_report(void) {   // after relocation: one line with what was bound
     if (g_init < 0) nos_init();
     if (!g_fam) return;
@@ -537,4 +539,5 @@ void dm_nativeos_dump(const uint64_t *objs, const uint32_t *tids, int n) {
 void *dm_nativeos_lookup(const char *name) { (void)name; return NULL; }
 void dm_nativeos_report(void) {}
 void dm_nativeos_dump(const uint64_t *objs, const uint32_t *tids, int n) { (void)objs; (void)tids; (void)n; }
+int dm_nativeos_sem_release(void *s, int n) { (void)s; (void)n; return 0; }
 #endif

@@ -889,6 +889,60 @@ static void eternal_jobtrace_patch(module_t *m) {
     LOG("[patch] job trace: %d nn::os semaphore imports of main hooked through their GOT slots (ring %d)", done, JT_N);
 }
 uint64_t dm_jobslot_skips(void) { return g_jobslot_skips ? __atomic_load_n(g_jobslot_skips, __ATOMIC_RELAXED) : 0; }
+// [ETERNAL] Job-queue watchdog (DM_JOB_WATCH: 2 = report and wake (default), 1 = report only, 0 = off). The job manager (found from
+// the trace: x19 / x24 of the workers' sleep at main+0x2d1c16c) keeps 6 priority queues (+0x100 + q * 8: tail | head << 24, slots at
+// + q << 17 + 0x180) and a worker pool (+0xc0180: +0 state = pending priorities 0-5 | searching 6-11 | sleepers of groups 0-2 at
+// 12 / 18 / 24, 6 bits each; +0x18 + g * 8 group semaphores; +0x38 + q * 8 groups allowed for priority q). A submit pushes the job,
+// sets the pending bit and wakes one sleeper (main+0x2d17408). 30.10: main waited forever on a job that never ran while the workers
+// slept and kept taking other jobs; the dark world / lobby may be the same loss without a waiter. Every 50 ms: a queue whose head
+// has not moved for 150 ms with jobs in it while a worker allowed for it sleeps is reported, and (2) woken as main+0x2d17408 does.
+static _Atomic uint64_t g_jw_kicks, g_jw_stuck;
+uint64_t dm_jobwatch_kicks(void) { return atomic_load(&g_jw_kicks); }
+static void *jobwatch_thread(void *arg) {
+    const int mode = (int)(intptr_t)arg; uint8_t *mg = NULL; uint64_t *pool = NULL;
+    uint64_t lastw[6] = {0}; int same[6] = {0}; unsigned told = 0; uint64_t last_sum = 0, frq; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
+    for (;;) {
+        usleep(50000);
+        if (!mg) {   // the manager: the newest worker sleep in the trace
+            uint64_t n = __atomic_load_n(&g_jt.idx, __ATOMIC_ACQUIRE), lo = n > 4096 ? n - 4096 : 0;
+            for (uint64_t k = n; k > lo; k--) { const jt_ev_t *e = &g_jt.ev[(k - 1) & (JT_N - 1)];
+                if (e->lr - g_jt_main_base == 0x2d1c16c && e->x24 == e->x19 + 0xc0180) { mg = (uint8_t *)(uintptr_t)e->x19; pool = (uint64_t *)(uintptr_t)e->x24; break; } }
+            if (mg) LOG("[jobwatch] job manager %p, worker pool %p (mode %d: %s)", (void *)mg, (void *)pool, mode, mode >= 2 ? "report and wake" : "report only");
+            continue;
+        }
+        for (int q = 0; q < 6; q++) {
+            const uint64_t w = __atomic_load_n((uint64_t *)(mg + 0x100 + q * 8), __ATOMIC_ACQUIRE);
+            const int cnt = (int)((uint32_t)((uint32_t)w - (uint32_t)(w >> 24)) << 10) >> 10;
+            if (cnt <= 0 || ((w ^ lastw[q]) >> 24 & 0x3fffff)) { same[q] = 0; lastw[q] = w; continue; }   // empty, or the head moved
+            if (++same[q] < 3) continue;
+            const uint64_t st = __atomic_load_n(pool, __ATOMIC_ACQUIRE); const uint32_t mask = *(const volatile uint32_t *)((const uint8_t *)pool + 0x38 + q * 8);
+            int g = -1; for (int k = 0; k < 3 && g < 0; k++) if (((st & mask) >> (12 + 6 * k)) & 63) g = k;
+            if (g < 0) continue;   // every allowed worker is busy: nothing lost
+            atomic_fetch_add(&g_jw_stuck, 1);
+            if (told < 64) { told++; const uint64_t *sl = (const uint64_t *)(mg + ((uint64_t)q << 17) + 0x180);
+                LOG("[jobwatch] queue %d: %d job(s) not taken for %d ms (word %016llx, head slot %016llx) while group %d sleeps: pool state %016llx mask %08x%s",
+                    q, cnt, same[q] * 50, (unsigned long long)w, (unsigned long long)sl[(w >> 24) & 0x3fff], g, (unsigned long long)st, mask,
+                    (st >> q) & 1 ? "" : " (pending bit clear)"); }
+            if (mode < 2) { same[q] = 0; continue; }
+            uint64_t o = __atomic_load_n(pool, __ATOMIC_ACQUIRE), nw; int gg;
+            do { gg = -1; for (int k = 0; k < 3 && gg < 0; k++) if (((o & mask) >> (12 + 6 * k)) & 63) gg = k;
+                 if (gg < 0) break;
+                 nw = (o | (UINT64_C(1) << q)) - (UINT64_C(1) << (12 + 6 * gg));
+            } while (!__atomic_compare_exchange_n(pool, &o, nw, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+            if (gg >= 0) { extern int dm_nativeos_sem_release(void *s, int n); void *sem = (void *)(uintptr_t)pool[3 + gg];
+                if (dm_nativeos_sem_release(sem, 1)) atomic_fetch_add(&g_jw_kicks, 1); }
+            same[q] = 0;
+        }
+        { uint64_t s = atomic_load(&g_jw_stuck); if (s != last_sum) { static uint64_t t0; uint64_t t; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(t));
+            if (t - t0 > frq * 10) { t0 = t; last_sum = s; LOG("[jobwatch] %llu stuck queue observations, %llu worker wake-ups so far", (unsigned long long)s, (unsigned long long)atomic_load(&g_jw_kicks)); } } }
+    }
+    return NULL;
+}
+static void eternal_jobwatch_start(void) {
+    const char *e = getenv("DM_JOB_WATCH"); const int mode = e ? atoi(e) : 2;
+    if (mode <= 0) { LOG("[jobwatch] DM_JOB_WATCH=0: off"); return; }
+    pthread_t t; if (pthread_create(&t, NULL, jobwatch_thread, (void *)(intptr_t)mode) == 0) pthread_detach(t);
+}
 void eternal_runtime_patches(void) {
     module_t *m = NULL; for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) m = &g_mod[i];
     if (!m || !m->base) return;
@@ -935,5 +989,6 @@ void eternal_runtime_patches(void) {
     LOG("[patch] job slot: main+%#llx blr x8 -> bl main+%#llx (the job is taken out of the slot before it runs; an empty slot is re-read, skipped after a while)", (unsigned long long)call, (unsigned long long)tramp);
     eternal_render_acquire_patch(m);
     eternal_jobtrace_patch(m);
+    eternal_jobwatch_start();
 }
 #endif
