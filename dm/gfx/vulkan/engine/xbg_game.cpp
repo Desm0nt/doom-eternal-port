@@ -1941,8 +1941,31 @@ void apply_image_writebacks(const void *slot){
 // Float / normalized declarations keep the image's own format view as before (a formatted Maxwell load converts from the
 // surface format; reinterpreting its bits would change values): only integer declarations, which already got a forced view.
 uint64_t storage_fmt_exact=0,storage_fmt_mismatch=0;VkFormat spirv_image_format(uint32_t f);unsigned spirv_image_format_bytes(uint32_t f);
+static bool vk_format_is_integer(VkFormat f){
+    switch(f){
+    case VK_FORMAT_R8_UINT:case VK_FORMAT_R8_SINT:case VK_FORMAT_R8G8_UINT:case VK_FORMAT_R8G8_SINT:case VK_FORMAT_R8G8B8A8_UINT:case VK_FORMAT_R8G8B8A8_SINT:
+    case VK_FORMAT_A2B10G10R10_UINT_PACK32:case VK_FORMAT_R16_UINT:case VK_FORMAT_R16_SINT:case VK_FORMAT_R16G16_UINT:case VK_FORMAT_R16G16_SINT:
+    case VK_FORMAT_R16G16B16A16_UINT:case VK_FORMAT_R16G16B16A16_SINT:case VK_FORMAT_R32_UINT:case VK_FORMAT_R32_SINT:case VK_FORMAT_R32G32_UINT:
+    case VK_FORMAT_R32G32_SINT:case VK_FORMAT_R32G32B32A32_UINT:case VK_FORMAT_R32G32B32A32_SINT:return true;
+    default:return false;}
+}
 template<class B> VkFormat storage_int_view(const B &b,Image &im,const view_t *v,uint32_t declared=0,const char *shader=""){
-    if(b.type!=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || (b.flags&3))return VK_FORMAT_UNDEFINED;   // formatless: own format
+    // [ETERNAL] Formatless integer storage reads (translator 30.10: SULD.D.U8 without .BA, the VRS masks of 27 post-process / VRS
+    // bundles, now declared Unknown-format with an integer sampled type): an image whose own format is not integer gets the
+    // integer view of the same texel size (R8 / R16 / R32 / R32G32 / R32G32B32A32, UINT or SINT), which returns the raw low bits
+    // Maxwell's raw read returns; an integer image keeps its own view. DM_GFX_STORAGE_FORMATLESS_INT=0 off.
+    if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && (b.flags&3)){
+        static const bool on=[]{const char *e=getenv("DM_GFX_STORAGE_FORMATLESS_INT");return !(e && *e=='0');}();
+        const unsigned scalar=(b.flags>>16)&3;
+        if(!on || (scalar!=1 && scalar!=2) || im.decoded || im.aspects!=VK_IMAGE_ASPECT_COLOR_BIT)return VK_FORMAT_UNDEFINED;
+        const VkFormat own=im.view_format(v);if(vk_format_is_integer(own))return VK_FORMAT_UNDEFINED;
+        const bool u=scalar==1;VkFormat want=VK_FORMAT_UNDEFINED;
+        switch(im.bpp){case 1:want=u?VK_FORMAT_R8_UINT:VK_FORMAT_R8_SINT;break;case 2:want=u?VK_FORMAT_R16_UINT:VK_FORMAT_R16_SINT;break;case 4:want=u?VK_FORMAT_R32_UINT:VK_FORMAT_R32_SINT;break;
+            case 8:want=u?VK_FORMAT_R32G32_UINT:VK_FORMAT_R32G32_SINT;break;case 16:want=u?VK_FORMAT_R32G32B32A32_UINT:VK_FORMAT_R32G32B32A32_SINT;break;default:break;}
+        if(want==VK_FORMAT_UNDEFINED || !(format_properties(want).optimalTilingFeatures&VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))return VK_FORMAT_UNDEFINED;
+        static std::set<std::pair<int,int>> told;if(told.size()<32 && told.insert({int(own),int(want)}).second)xbg_logf("NVN formatless integer storage read on format %d (%u bytes) shader %s binding %u: %s view %d",int(own),im.bpp,shader,b.binding,u?"uint":"sint",int(want));
+        return want;
+    }
     static const bool exact=[]{const char *e=getenv("DM_GFX_STORAGE_EXACT");const bool on=!(e && *e=='0');if(!on)xbg_logf("NVN DM_GFX_STORAGE_EXACT=0 (R32 integer storage views by scalar kind)");return on;}();
     if(exact && declared && ((b.flags>>16)&3) && !im.decoded && im.aspects==VK_IMAGE_ASPECT_COLOR_BIT){const VkFormat want=spirv_image_format(declared);const unsigned wb=spirv_image_format_bytes(declared);
         const VkFormat own=im.view_format(v);
