@@ -247,6 +247,22 @@ void membench(){
 int has_window(void*){std::lock_guard<std::mutex> l(window_mutex);return desired!=nullptr;}
 void wait_window(){std::unique_lock<std::mutex> lock(window_mutex);window_cv.wait(lock,[]{return desired!=nullptr;});}
 bool window_changed(){std::lock_guard<std::mutex> lock(window_mutex);return !desired||generation!=active_generation;}
+// [ETERNAL] Surface lifecycle by generation. surfaceDestroyed only bumps the generation (the UI never waits on the driver), and
+// the translation thread used to notice it at its next present: it still read the old window's size (the "query: BufferQueue
+// has been abandoned" lines ~170 ms after surfaceDestroyed on the phone) and kept the old swapchain and window until a new
+// surface arrived, however long the app stayed in the background. Now present() touches `active` only while its generation is
+// current, re-checks before acquiring and before queueing the present, and once the window is gone it drains the queue and
+// retires the swapchain, the VkSurface and its window reference before it waits for a new one.
+bool window_live(){std::lock_guard<std::mutex> lock(window_mutex);return desired && active && generation==active_generation;}
+unsigned lifecycle_skips=0;
+VkResult retire_destroyed(){
+    if(!surface && !swapchain && !active)return VK_SUCCESS;
+    {std::lock_guard<std::mutex> lock(window_mutex);if(desired)return VK_SUCCESS;}
+    VkResult r=vkQueueWaitIdle(queue);if(r)return r;
+    const uint64_t g=active_generation;destroy_swap();swap_dirty=true;
+    __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","Surface generation %llu retired after surfaceDestroyed (queue drained; swapchain, surface and window released); presents wait for a new surface (skipped presents so far %u)",(unsigned long long)g,lifecycle_skips);
+    return VK_SUCCESS;
+}
 void wait_window_change(uint64_t bad){std::unique_lock<std::mutex> lock(window_mutex);window_cv.wait(lock,[bad]{return generation!=bad;});}
 void wait_resize(){std::unique_lock<std::mutex> lock(window_mutex);window_cv.wait_for(lock,std::chrono::milliseconds(16),[]{return generation!=active_generation;});}
 // [DOOM] Optional sharpening of the game's frame at present: RCAS, the sharpening pass of AMD FSR 1 (shaders/rcas.comp, offline
@@ -323,15 +339,17 @@ int present(void*,void*,VkImage source,VkFormat source_format,uint32_t width,uin
     // compositor (round HUD prompts looked squashed). It keeps the game's height, so the blit below adds side bars.
     // DM_PRESENT_STRETCH=1 restores the old fill-the-screen stretch.
     int bw=w,bh=h;{static int stretch=-1;if(stretch<0){const char*e=getenv("DM_PRESENT_STRETCH");stretch=e&&*e=='1';}
-        int ww=active?ANativeWindow_getWidth(active):0,wh=active?ANativeWindow_getHeight(active):0;
+        const bool live=window_live();   // [ETERNAL] never query a window whose surface was destroyed
+        int ww=live?ANativeWindow_getWidth(active):0,wh=live?ANativeWindow_getHeight(active):0;
         if(!stretch&&ww>0&&wh>0){if(int64_t(ww)*h>int64_t(wh)*w)bw=int((int64_t(h)*ww/wh+1)&~1);else bh=int((int64_t(w)*wh/ww+1)&~1);}}
-    if(present_native && surface && active && (native_w!=bw || native_h!=bh)){   // the next swapchain takes this size (currentExtent follows the buffer geometry)
+    if(present_native && surface && (native_w!=bw || native_h!=bh) && window_live()){   // the next swapchain takes this size (currentExtent follows the buffer geometry); [ETERNAL] never on a destroyed window
         int g=ANativeWindow_setBuffersGeometry(active,bw,bh,0);native_w=bw;native_h=bh;swap_dirty=true;
         __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","Present at the game's output size %dx%d in a %dx%d buffer result=%d (marker gfx-present-native)",w,h,bw,bh,g);}
     // 后台等待释放UI锁；保留同一源帧，恢复并真正呈现后才返回成功。
     // Suspend without the UI lock; keep this source frame until it is presented.
-    wait_window();
     VkResult r;
+    if((r=retire_destroyed()))return r;   // [ETERNAL] the window is gone: release the old swapchain now, not when a new one comes
+    wait_window();
     if(!surface||window_changed()){
         if((r=vkQueueWaitIdle(queue)))return r;
         r=VkResult(create_surface());
@@ -353,6 +371,7 @@ int present(void*,void*,VkImage source,VkFormat source_format,uint32_t width,uin
     if(in_flight[f]){XTRACE_BEGIN("dm-present-fence");r=vkWaitForFences(device,1,&done,VK_TRUE,10000000000ull);XTRACE_END();if(r)return r;if((r=vkResetFences(device,1,&done)))return r;in_flight[f]=false;
         if(present_stamped[f]){uint64_t t[2]{};if(vkGetQueryPoolResults(device,present_queries,f*2,2,sizeof t,t,8,VK_QUERY_RESULT_64_BIT)==VK_SUCCESS && t[1]>=t[0]){present_gpu_ns+=double(t[1]-t[0])*present_tick_ns;
             if(++present_timed==300){__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN PERF present_gpu_us=%.0f extent=%ux%u (marker gfx-present-timing)",present_gpu_ns/present_timed/1e3,extent.width,extent.height);present_gpu_ns=0;present_timed=0;}}present_stamped[f]=false;}}
+    if(window_changed()){++lifecycle_skips;continue;}   // [ETERNAL] destroyed / replaced since the checks above: no acquire on the old swapchain
     uint32_t index=0;XTRACE_BEGIN("dm-acquire");r=vkAcquireNextImageKHR(device,swapchain,50000000ull,acq,VK_NULL_HANDLE,&index);XTRACE_END();
     if(r==VK_TIMEOUT||r==VK_NOT_READY)continue;
     if(r==VK_ERROR_OUT_OF_DATE_KHR){swap_dirty=true;wait_resize();continue;}
@@ -389,7 +408,11 @@ int present(void*,void*,VkImage source,VkFormat source_format,uint32_t width,uin
     barrier.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;barrier.newLayout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=0;vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,0,0,nullptr,0,nullptr,1,&barrier);
     if(stamp){vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,present_queries,f*2+1);present_stamped[f]=true;}
     if((r=vkEndCommandBuffer(cmd)))return r;VkPipelineStageFlags stage=VK_PIPELINE_STAGE_TRANSFER_BIT;VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.waitSemaphoreCount=1;submit.pWaitSemaphores=&acq;submit.pWaitDstStageMask=&stage;submit.commandBufferCount=1;submit.pCommandBuffers=&cmd;submit.signalSemaphoreCount=1;submit.pSignalSemaphores=&finished[index];
-    if((r=vkQueueSubmit(queue,1,&submit,done)))return r;in_flight[f]=true;VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};pi.waitSemaphoreCount=1;pi.pWaitSemaphores=&finished[index];pi.swapchainCount=1;pi.pSwapchains=&swapchain;pi.pImageIndices=&index;
+    if((r=vkQueueSubmit(queue,1,&submit,done)))return r;in_flight[f]=true;
+    // [ETERNAL] the window went away while this frame was recorded: do not queue it to the abandoned surface. Draining the queue
+    // completes the blit and its semaphore signal, so the swapchain (with this image still acquired) and its semaphores can be
+    // destroyed at the top of the loop, which then waits for a new surface and presents this same source frame there.
+    if(window_changed()){++lifecycle_skips;if((r=vkQueueWaitIdle(queue)))return r;continue;}VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};pi.waitSemaphoreCount=1;pi.pWaitSemaphores=&finished[index];pi.swapchainCount=1;pi.pSwapchains=&swapchain;pi.pImageIndices=&index;
 #ifdef __OHOS__
     // 期望上屏时刻（鸿蒙 SET_DESIRED_PRESENT_TIMESTAMP）：上屏节奏 = 上次期望时刻 + 一个出图档周期；早到的帧由合成器按时放出，翻译线程不等；
     // 落后时从当前时刻重新起拍。翻译完成时刻的抖动（±5 ms）不再让一帧在屏上停 3 或 5 个刷新。DM_PRESENT_TS=0 关。
@@ -412,7 +435,7 @@ int present(void*,void*,VkImage source,VkFormat source_format,uint32_t width,uin
     if(pr!=VK_SUCCESS&&pr!=VK_SUBOPTIMAL_KHR)return pr;
     // 已成功呈现的帧不因尺寸瞬变报错；下帧再重建或等待可用尺寸。
     // Defer suboptimal recreation to the next frame, which can wait for a usable extent.
-    if((rebuild||pr==VK_SUBOPTIMAL_KHR)&&surface_properties_changed())swap_dirty=true;
+    if((rebuild||pr==VK_SUBOPTIMAL_KHR)&&!window_changed()&&surface_properties_changed())swap_dirty=true;   // [ETERNAL] no capability query on a destroyed surface
     return 0;
     }
 }
