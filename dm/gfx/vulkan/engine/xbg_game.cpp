@@ -299,7 +299,7 @@ bool perf_timing=true; // always-on wall-time breakdown for NVN PERF (exclusive 
 // took ~4 ms more of the render thread in the D2R camp on the Redmi K50 Ultra and so missed its vsync: one visible hitch
 // every 32 frames. The Android app turns it off (DM_GFX_PERF_SAMPLE=0); measurement runs set the marker.
 unsigned perf_sample=32;bool perf_frame_timed=true;uint64_t perf_timed_frames=0;
-XbgCpuTiming::Counter perf_timing_before[XbgCpuTiming::Count];
+XbgCpuTiming::Counter perf_timing_before[XbgCpuTiming::Count];uint64_t timing_gen=0;   // [ETERNAL] bumped when `timing` is recreated: the PERF parts baselines go with it
 bool descriptor_detail=false;
 XbgDescriptorTiming descriptor_timing;
 thread_local XbgCpuTiming::Scope *descriptor_root=nullptr;
@@ -1051,8 +1051,12 @@ void perf_frame(){
         (unsigned long long)perf.why_wait,(unsigned long long)perf.why_poll,(unsigned long long)perf.why_access,(unsigned long long)perf.access_by[1],(unsigned long long)perf.access_by[2],(unsigned long long)perf.access_by[3],(unsigned long long)perf.access_by[4],(unsigned long long)perf.access_by[5],(unsigned long long)perf.access_by[6],(unsigned long long)perf.access_by[8],(unsigned long long)perf.access_by[9],(unsigned long long)perf.access_by[10],(unsigned long long)perf.access_by[11],(unsigned long long)perf.why_cmdwait,(unsigned long long)perf.why_finish,(unsigned long long)perf.why_slot,(unsigned long long)perf.pending_views,(unsigned long long)perf.snapshot_hits,(unsigned long long)perf.snapshot_misses,double(perf.snapshot_bytes)/1048576.0,double(perf.arena_peak)/1048576.0,perf_counts().pipelines,perf_counts().layouts,perf_counts().samplers,perf_counts().passes,perf_counts().images,perf_counts().host_segments,double(perf_counts().host_bytes)/1048576.0);
     if(!timing_active){
         static const char *names[]={"other","draw","dispatch","descriptor","pass","buffer","pipeline","submit","fence","present","cleanup","hash","image","log","program","cpuwrite","snapshot"};
-        char line[1024];int at=snprintf(line,sizeof(line),"NVN PERF parts_ms_per_frame timed=%llu",(unsigned long long)perf_timed_frames);
-        for(unsigned i=0;i<XbgCpuTiming::Count && at<int(sizeof(line))-48;i++){const auto &c=timing.counters[i];if(c.calls<perf_timing_before[i].calls)perf_timing_before[i]=XbgCpuTiming::Counter{};uint64_t ns=c.exclusive_ns-perf_timing_before[i].exclusive_ns,calls=c.calls-perf_timing_before[i].calls;at+=snprintf(line+at,sizeof(line)-at," %s=%.2f/%.1f",names[i],double(ns)/1e6/tf,double(calls)/tf);perf_timing_before[i]=c;}
+        // [ETERNAL] A live profile recreates `timing` in the middle of a window: a counter whose calls grew past the old baseline while
+        // its time had not gave unsigned-underflowed parts (~3e11 ms). The baselines are dropped with the recorder (timing_gen), and
+        // per counter whenever calls or time went back; such a window is marked reset=1 (it covers only the time since).
+        static uint64_t seen_gen=0;const bool reset=seen_gen!=timing_gen;if(reset){for(auto &b:perf_timing_before)b=XbgCpuTiming::Counter{};seen_gen=timing_gen;}
+        char line[1024];int at=snprintf(line,sizeof(line),"NVN PERF parts_ms_per_frame timed=%llu reset=%d",(unsigned long long)perf_timed_frames,int(reset));
+        for(unsigned i=0;i<XbgCpuTiming::Count && at<int(sizeof(line))-48;i++){const auto &c=timing.counters[i];if(c.calls<perf_timing_before[i].calls || c.exclusive_ns<perf_timing_before[i].exclusive_ns)perf_timing_before[i]=XbgCpuTiming::Counter{};uint64_t ns=c.exclusive_ns-perf_timing_before[i].exclusive_ns,calls=c.calls-perf_timing_before[i].calls;at+=snprintf(line+at,sizeof(line)-at," %s=%.2f/%.1f",names[i],double(ns)/1e6/tf,double(calls)/tf);perf_timing_before[i]=c;}
         xbg_logf("%s",line);
     }
     xbg_logf("NVN PERF storage_snapshots_per_frame=%.1f union_mb_per_frame=%.2f",storage_snap_count/f,storage_pages.size()*4096.0/1048576.0/tf);storage_pages.clear();storage_snap_count=0;
@@ -1838,10 +1842,12 @@ int alias_log=-1;
 void alias_check(uint64_t addr,uint64_t bytes,const char *why){
     if(alias_log<0){const char *e=getenv("DM_GFX_ALIAS_LOG");alias_log=e&&atoi(e)?1:0;}
     if(!alias_log || !addr || !bytes)return;
+    // [ETERNAL] through the address index (for_images_overlapping) instead of every image per range: with ~5k storage ranges a
+    // frame and ~11k images the walk itself was most of the diagnostic writeback time; distinct (serial, why) pairs capped at 4096
     static std::map<std::pair<uint64_t,std::string>,unsigned> told;
-    for(auto &kv:images){Image &im=*kv.second;const uint64_t m=uint64_t(uintptr_t(im.source.mem)),n=im.source.L.size;if(!m||!n)continue;
-        if(addr<m+n && addr+bytes>m){unsigned &c=told[{im.source.serial,why}];if(c++<3 || (c&255)==0)
-            xbg_logf("NVN alias %s addr=%#llx+%llu -> texture serial=%llu fmt=%#x %ux%ux%u layers=%u off=%lld (count %u)",why,(unsigned long long)addr,(unsigned long long)bytes,(unsigned long long)im.source.serial,im.source.d.format,im.width,im.height,im.depth,im.layers,(long long)(int64_t(addr)-int64_t(m)),c);}}
+    for_images_overlapping(addr,bytes,[&](Image &im){const uint64_t m=uint64_t(uintptr_t(im.source.mem)),n=im.source.L.size;if(!m||!n)return;
+        if(addr<m+n && addr+bytes>m){auto key=std::make_pair(im.source.serial,std::string(why));auto f=told.find(key);if(f==told.end()){if(told.size()>=4096)return;f=told.emplace(key,0u).first;}unsigned &c=f->second;if(c++<3 || (c&255)==0)
+            xbg_logf("NVN alias %s addr=%#llx+%llu -> texture serial=%llu fmt=%#x %ux%ux%u layers=%u off=%lld (count %u)",why,(unsigned long long)addr,(unsigned long long)bytes,(unsigned long long)im.source.serial,im.source.d.format,im.width,im.height,im.depth,im.layers,(long long)(int64_t(addr)-int64_t(m)),c);}});
 }
 // [DOOM] CPU-visible storage images. On Switch the CPU reads GPU-written textures straight from the shared memory pool:
 // DOOM's virtual-texture feedback (three 120x90 R32 images, flags IMAGE | LINEAR_RENDER_TARGET = 0x44) is written with
@@ -3454,7 +3460,7 @@ void pipeline_lookup(PipelineLease &out,const XbgPipelineKey &key,bool cacheable
         pipeguard::gend();
 #endif
 if(pipe_stats && !pstat_env)pstat_log(out.pipeline);uint64_t dt=timing_clock()-t0;if(dt>=compile_ns)++pipelines_unsaved;++warm::creates;warm::create_ns+=dt;++hud::pipelines;hud::pipeline_ns+=dt;warm::create_max_ns=std::max(warm::create_max_ns,dt);if(cacheable)warm::record(*graphics,key);}
-    else{uint64_t t0=timing_clock();VkComputePipelineCreateInfo cc=*compute;if(pipe_stats)cc.flags|=VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;const std::string &shader_key=state.shader[5]->key;pipeguard::begin(shader_key);const VkResult made=vkCreateComputePipelines(cfg.device,pipeline_cache,1,&cc,nullptr,&out.pipeline);pipeguard::end(shader_key,made==VK_SUCCESS);if(made!=VK_SUCCESS){char why[64];snprintf(why,sizeof why,"failed to build (result=%d)",int(made));pipeguard::record(shader_key,why);out.pipeline=VK_NULL_HANDLE;out.transient=true;return;}++pipelines_unsaved;++hud::pipelines;hud::pipeline_ns+=timing_clock()-t0;if(pipe_stats)pstat_log(out.pipeline);}
+    else{uint64_t t0=timing_clock();VkComputePipelineCreateInfo cc=*compute;if(pipe_stats)cc.flags|=VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;const std::string &shader_key=state.shader[5]->key;pipeguard::begin(shader_key);const VkResult made=vkCreateComputePipelines(cfg.device,pipeline_cache,1,&cc,nullptr,&out.pipeline);pipeguard::end(shader_key,made==VK_SUCCESS);if(made!=VK_SUCCESS){char why[64];snprintf(why,sizeof why,"failed to build (result=%d)",int(made));pipeguard::record(shader_key,why);out.pipeline=VK_NULL_HANDLE;out.transient=true;return;}++pipelines_unsaved;++hud::pipelines;hud::pipeline_ns+=timing_clock()-t0;if(pipe_stats)pstat_log(out.pipeline,("5:"+shader_key).c_str());}   // [ETERNAL] its own key: pstat_what lists the graphics stages (stale VS/FS)
     if(!cacheable){out.transient=true;return;}
     if(pipeline_objects.size()==pipeline_object_limit){
         // All prior draws/dispatches waited their fence. This lookup occurs
@@ -4734,8 +4740,8 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
                     Image &im=get_image(&texture,true);if(DESC_ABANDON(out))return;   /* [ETERNAL] get_image submitted: commands.command is stale */
                     Image *fbs=nullptr;   // [ETERNAL] same-draw feedback: sample a snapshot (fb_snapshot), not the attachment being written
                     if(!compute && (b.type==VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || b.type==VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) && fb_on()){uint32_t fb0,fbn,fl0,fln;im.view_range(registered.has_view?&registered.view:nullptr,fb0,fbn,fl0,fln);
-                        if(fb_written(im,fb0,fbn,fl0,fln)){fbs=&fb_snapshot(im,registered.has_view?&registered.view:nullptr,commands.command,shader.key.c_str(),b.binding|ns<<16);img_cacheable=false;desc_memo_texel_fail=true;}}provenance_log("BIND shader=%s stage=%u slot=%u id=%d handle=%llu descriptorMem=%p descriptorOff=%lld type=%u",shader.key.c_str(),ns,slot,id,(unsigned long long)handle,state.texture_pool.pool?state.texture_pool.pool->mem:nullptr,(long long)state.texture_pool.off,unsigned(b.type));provenance_image("BIND",&texture,im,registered.has_view?&registered.view:nullptr);{Image &sm=im;if(b.type!=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && !sm.sampled_ever){sm.sampled_ever=true;}}DESC_CALL(ImageTransition, prepare_read(im,commands.command,b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE));if(desc_memo_recording)desc_memo_images.push_back({&texture,&im,record,record->revision,uint8_t(b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)});ii.imageView=DESC_CALL(ImageView, (fbs?*fbs:im).view(registered.has_view?&registered.view:nullptr,false,b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,storage_int_view(b,im,registered.has_view?&registered.view:nullptr,shader.image_format(b.binding),shader.key.c_str()),dim_target));ii.imageLayout=VK_IMAGE_LAYOUT_GENERAL;
-                    if(capture.active){char label[100];snprintf(label,sizeof(label),"st%u-bind%u-el%u-input",st,b.binding,element);out.capture_inputs.push_back({&im,registered.view,registered.has_view,label});capture_log("TEXTURE label=%s shader=%s nvnStage=%u slot=%u handle=%#llx id=%d serial=%llu cachedSerial=%llu image=%p view=%p viewFormat=%u sourceKind=%u",label,shader.key.c_str(),ns,slot,(unsigned long long)handle,id,(unsigned long long)texture.serial,(unsigned long long)im.source.serial,(void*)im.image,(void*)ii.imageView,unsigned(im.view_format(registered.has_view?&registered.view:nullptr)),b.source);}
+                        if(fb_written(im,fb0,fbn,fl0,fln)){fbs=&fb_snapshot(im,registered.has_view?&registered.view:nullptr,commands.command,shader.key.c_str(),b.binding|ns<<16);img_cacheable=false;desc_memo_texel_fail=true;}}provenance_log("BIND shader=%s stage=%u slot=%u id=%d handle=%llu descriptorMem=%p descriptorOff=%lld type=%u",shader.key.c_str(),ns,slot,id,(unsigned long long)handle,state.texture_pool.pool?state.texture_pool.pool->mem:nullptr,(long long)state.texture_pool.off,unsigned(b.type));provenance_image("BIND",&texture,im,registered.has_view?&registered.view:nullptr);{Image &sm=im;if(b.type!=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && !sm.sampled_ever){sm.sampled_ever=true;}}DESC_CALL(ImageTransition, prepare_read(im,commands.command,b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE));if(desc_memo_recording)desc_memo_images.push_back({&texture,&im,record,record->revision,uint8_t(b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)});const VkFormat forced_fmt=storage_int_view(b,im,registered.has_view?&registered.view:nullptr,shader.image_format(b.binding),shader.key.c_str());ii.imageView=DESC_CALL(ImageView, (fbs?*fbs:im).view(registered.has_view?&registered.view:nullptr,false,b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,forced_fmt,dim_target));ii.imageLayout=VK_IMAGE_LAYOUT_GENERAL;
+                    if(capture.active){char label[100];snprintf(label,sizeof(label),"st%u-bind%u-el%u-input",st,b.binding,element);out.capture_inputs.push_back({&im,registered.view,registered.has_view,label});capture_log("TEXTURE label=%s shader=%s nvnStage=%u slot=%u handle=%#llx id=%d serial=%llu cachedSerial=%llu image=%p view=%p viewFormat=%u backingFormat=%u declaredFormat=%u viewTarget=%d feedbackCopy=%p sourceKind=%u",label,shader.key.c_str(),ns,slot,(unsigned long long)handle,id,(unsigned long long)texture.serial,(unsigned long long)im.source.serial,(void*)im.image,(void*)ii.imageView,unsigned(forced_fmt!=VK_FORMAT_UNDEFINED?forced_fmt:im.view_format(registered.has_view?&registered.view:nullptr)),unsigned(im.fmt),shader.image_format(b.binding),dim_target,fbs?(void*)fbs->image:nullptr,b.source);}   /* [ETERNAL] viewFormat: the format the view was made in (the forced integer storage format was not shown) */
                     if(b.type==VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || b.type==VK_DESCRIPTOR_TYPE_SAMPLER){DESC_SCOPE(SamplerBind);uint64_t sh=handle;if(b.sampler_slot!=UINT32_MAX && !from_ubo){need(b.sampler_slot<128,"Sampler slot out of range");sh=state.samp[ns][b.sampler_slot];}int sid=int(sh>>20);samp_par parameters{};if(sid==0){parameters.ws=parameters.wt=parameters.wr=7;parameters.aniso=1;parameters.cmp_func=1;}
                         else{auto sp=samplers.find(pool_key(&state.sampler_pool));auto &table=sp==samplers.end()?legacy_samplers:sp->second;auto sa=table.find(sid);
                             if(sa!=table.end())parameters=sa->second;
@@ -5276,12 +5282,18 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
         if(memo && use_fast && pipeline.pipeline && !pipeline.transient){pipe_memo_key=pipe_memo_next;pipe_memo_pipeline=pipeline.pipeline;pipe_memo_valid=true;}}
     // gfx-async-pipelines: this draw is skipped while its pipeline builds in the background
     if(!pipeline.pipeline)return;
+    // [ETERNAL] The window is [w0, w0+len) with len 60, or half the period when the period is 60 or less: a period <= 60 kept every
+    // frame inside some window, so `fr >= w0+60` never came and nothing was printed. A window still unprinted when the next one
+    // starts is printed then (pstat_win: the window being collected).
     if(pipe_stats){uint64_t fr=stats.presents.load();uint64_t w0=pstat_from;if(pstat_period && fr>=pstat_from)w0=pstat_from+(fr-pstat_from)/pstat_period*pstat_period;
-        if(fr>=w0 && fr<w0+60){if(pstat_logged && pstat_period){pstat_logged=false;pstat_use.clear();}auto &u=pstat_use[pipeline.pipeline];++u.draws;if(u.what.empty())u.what=pstat_what()+" "+std::to_string(p.width)+"x"+std::to_string(p.height);}
-        else if(fr>=w0+60 && !pstat_logged){pstat_logged=true;std::vector<std::pair<VkPipeline,PstatUse>> v(pstat_use.begin(),pstat_use.end());std::sort(v.begin(),v.end(),[](const auto &a,const auto &b){return a.second.draws>b.second.draws;});
-            for(size_t i=0;i<v.size() && i<(pstat_env?60:80);i++){xbg_logf("NVN PSTAT use pipeline=%p draws_per_frame=%.1f window=%llu what=%s",(void*)v[i].first,v[i].second.draws/60.0,(unsigned long long)w0,v[i].second.what.c_str());
+        const uint64_t len=pstat_period && pstat_period<=60?std::max<uint64_t>(1,pstat_period/2):60;static uint64_t pstat_win=UINT64_MAX;
+        auto flush=[&](uint64_t win){pstat_logged=true;std::vector<std::pair<VkPipeline,PstatUse>> v(pstat_use.begin(),pstat_use.end());std::sort(v.begin(),v.end(),[](const auto &a,const auto &b){return a.second.draws>b.second.draws;});
+            for(size_t i=0;i<v.size() && i<(pstat_env?60:80);i++){xbg_logf("NVN PSTAT use pipeline=%p draws_per_frame=%.1f window=%llu+%llu what=%s",(void*)v[i].first,v[i].second.draws/double(len),(unsigned long long)win,(unsigned long long)len,v[i].second.what.c_str());
                 if(pstat_env && pstat_done.insert(v[i].first).second)pstat_log(v[i].first,v[i].second.what.c_str());}
-            pstat_use.clear();}}
+            pstat_use.clear();};
+        if(fr>=w0 && fr<w0+len){if(pstat_win!=w0){if(pstat_win!=UINT64_MAX && !pstat_logged && !pstat_use.empty())flush(pstat_win);pstat_win=w0;pstat_logged=false;pstat_use.clear();}
+            auto &u=pstat_use[pipeline.pipeline];++u.draws;if(u.what.empty())u.what=pstat_what()+" "+std::to_string(p.width)+"x"+std::to_string(p.height);}
+        else if(fr>=w0+len && !pstat_logged && pstat_win==w0)flush(w0);}
     DRAW_MARK(4);   // [perf4] section boundary (DM_GFX_DRAW_PROFILE): time since the previous mark goes to section 4-1
     // Buffer copies precede the draw; original guest layout remains unchanged.
     static std::vector<std::pair<uint32_t,Buffer*>> vertex_buffers;vertex_buffers.clear();
@@ -6229,7 +6241,7 @@ extern "C" int xbg_game_initialize(const xbg_game_config *c,char *error,size_t b
      {FILE *q=fopen((base+"/gfx-shader-reuse").c_str(),"rb");shader_reuse=0;if(q){int c=fgetc(q);shader_reuse=c=='0'?0:c=='2'?2:1;fclose(q);}else if(const char *e=getenv("DM_GFX_SHADER_REUSE"))shader_reuse=atoi(e);
       warm::keep_rewritten=shader_reuse!=0;xbg_logf("NVN shader loads take the warm-up's rewritten SPIR-V=%d (marker gfx-shader-reuse; 2 also rewrites and compares)",shader_reuse);}}
     xbg_module_id_hook=warm::module_id;{std::string lp=warm::list_path();FILE *nw=fopen((lp.substr(0,lp.find_last_of('/'))+"/gfx-no-warm").c_str(),"rb");warm::enabled=!nw;if(nw)fclose(nw);}warm::start();
-    wtrack::enabled=false;state=State{};state.color.logic_op=3;state.color.alpha_func=8;for(unsigned i=0;i<8;i++)state.blend[i]={i,2,1,2,1,1,1};stats.reset();timing=XbgCpuTiming(timing_clock);pipeline_counts={};pipeline_before={};pipeline_tick=0;timing_active=false;timing_first=timing_last=0;live_profile_used=false;descriptor_detail=false;descriptor_timing=XbgDescriptorTiming{};descriptor_root=nullptr;draw_detail=false;draw_timing=XbgDrawTiming{};draw_root=nullptr;completed=0;last_attachment_trace=UINT64_MAX;sampler_mirror_clamp_enabled=VK_FALSE;sampler_minmax_enabled=VK_FALSE;failed=false;error_text[0]=0;initialized=true;
+    wtrack::enabled=false;state=State{};state.color.logic_op=3;state.color.alpha_func=8;for(unsigned i=0;i<8;i++)state.blend[i]={i,2,1,2,1,1,1};stats.reset();timing=XbgCpuTiming(timing_clock);++timing_gen;pipeline_counts={};pipeline_before={};pipeline_tick=0;timing_active=false;timing_first=timing_last=0;live_profile_used=false;descriptor_detail=false;descriptor_timing=XbgDescriptorTiming{};descriptor_root=nullptr;draw_detail=false;draw_timing=XbgDrawTiming{};draw_root=nullptr;completed=0;last_attachment_trace=UINT64_MAX;sampler_mirror_clamp_enabled=VK_FALSE;sampler_minmax_enabled=VK_FALSE;failed=false;error_text[0]=0;initialized=true;
     {std::string dir=cfg.shader_directory;size_t cut=dir.find_last_of('/');FILE *m=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-sync-submit").c_str(),"rb");bool sync_submit=false;if(m){sync_submit=fgetc(m)=='1';fclose(m);}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-async-pool-reset").c_str(),"rb");poolreset::enabled=false;if(w){poolreset::enabled=fgetc(w)!='0';fclose(w);}else if(const char *e=getenv("DM_GFX_ASYNC_POOL_RESET"))poolreset::enabled=atoi(e)!=0;poolreset::start();xbg_logf("NVN async command pool reset=%d (marker gfx-async-pool-reset)",int(poolreset::enabled));}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-no-bindcache").c_str(),"rb");if(w){bind_cache_enabled=false;fclose(w);}}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-no-imgcache").c_str(),"rb");if(w){img_cache_enabled=false;fclose(w);}}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-pass-profile").c_str(),"rb");if(w){pass_prof_enabled=true;unsigned long long from=0,period=0,count=0;if(fscanf(w,"%llu %llu %llu",&from,&period,&count)>=2){pass_prof_next=from;pass_prof_period=period?period:1;if(count)pass_prof_until=from+count;}fclose(w);}}
     // [perf3] DM_GFX_PASS_PROF="from period count" (dm/env; "1" = 300 600 0): the per-pass GPU timestamp profile of the
     // gfx-pass-profile marker without a file push -- one frame every `period` presents logs NVN GPASS lines (tools/gpass_report.py).
@@ -6333,7 +6345,7 @@ extern "C" int xbg_game_profile_cpu_live(uint32_t frame_count){gfx_drain();
     if(!initialized || failed || live_profile_used || timing_active || timing_first || capture.trace || provenance_file || current>UINT64_MAX-uint64_t(frame_count)-1)return -1;
     // Requested from inside the present callback (a timing scope is open): arm at the next submit instead.
     if(timing.top){deferred_live_profile=frame_count;live_profile_used=true;return 0;}
-    timing=XbgCpuTiming(timing_clock);timing_first=current+2;timing_last=timing_first+frame_count-1;live_profile_used=true;
+    timing=XbgCpuTiming(timing_clock);++timing_gen;timing_first=current+2;timing_last=timing_first+frame_count-1;live_profile_used=true;
     xbg_logf("NVN CPU_TIMING armed-live first=%llu count=%u maxSeconds=60 clock=steady elapsed-not-thread-cpu once=1",(unsigned long long)timing_first,frame_count);
     return 0;
 }
@@ -6357,7 +6369,7 @@ extern "C" int xbg_game_profile_cpu(uint64_t first_frame,uint32_t frame_count){
     if(!first_frame || !frame_count || frame_count>120 || first_frame>UINT64_MAX-frame_count)return -1;
     std::lock_guard<std::recursive_mutex> lock(mutex);
     if(!initialized || failed || stats.submissions || stats.draws || stats.dispatches || stats.presents || timing_first || capture.trace)return -1;
-    timing=XbgCpuTiming(timing_clock);timing_first=first_frame;timing_last=first_frame+frame_count-1;
+    timing=XbgCpuTiming(timing_clock);++timing_gen;timing_first=first_frame;timing_last=first_frame+frame_count-1;
     xbg_logf("NVN CPU_TIMING armed first=%llu count=%u maxSeconds=60 clock=steady elapsed-not-thread-cpu",(unsigned long long)first_frame,frame_count);
     if(first_frame==1)timing_start();return 0;
 }
@@ -6439,7 +6451,7 @@ static void reg_submit(const DeferredReg &r){
     drain_regs();apply_reg(r);
 }
 static void xbg_submit_now(int n,const uint64_t *handles){std::lock_guard<std::recursive_mutex> lock(mutex);drain_regs();
-    if(deferred_live_profile && !timing.top){uint64_t current=stats.presents.load();timing=XbgCpuTiming(timing_clock);timing_first=current+2;timing_last=timing_first+deferred_live_profile-1;deferred_live_profile=0;}
+    if(deferred_live_profile && !timing.top){uint64_t current=stats.presents.load();timing=XbgCpuTiming(timing_clock);++timing_gen;timing_first=current+2;timing_last=timing_first+deferred_live_profile-1;deferred_live_profile=0;}
    TimingRoot timing_root;CPU_SCOPE(Other);need(initialized && !failed,"Game Vulkan backend not initialized/healthy");uint64_t begin=timing_clock();zcubo::check();snapshot_reset();uint64_t budget=0;for(int i=0;i<n;i++)execute(reinterpret_cast<const uint8_t*>(handles[i]),0,budget);if(vt_fix_mask()&1)cpu_visible_flush();++stats.submissions;++submitted;if(sync_mode)complete_all();const uint64_t spent=timing_clock()-begin;perf.submit_cpu_ns+=spent;submit_chunk(spent);}
 extern "C" uint64_t xbg_legacy_last_fence(){return gfx_async?gfx_enqueued.load():[]{std::lock_guard<std::recursive_mutex> lock(mutex);return submitted;}();}
 extern "C" int xbg_legacy_wait(uint64_t fence,uint64_t timeout){
