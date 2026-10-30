@@ -797,7 +797,7 @@ void dm_hostwrite_dump(uint64_t a, uint64_t n, uint64_t tick0) {
 #define JT_N 262144
 typedef struct { uint64_t sem, tp, lr, arg, tick, fn, x19, x24; } jt_ev_t;   // 64 bytes
 static struct { uint64_t idx; uint64_t pad[7]; jt_ev_t ev[JT_N]; } g_jt;   // entries start at +64
-static const char *const jt_names[] = {"Acquire", "TryAcquire", "TimedAcquire", "Release"};
+static const char *const jt_names[] = {"Acquire", "TryAcquire", "TimedAcquire", "Release", "Push", "Pop", "?", "?"};
 static uint64_t g_jt_main_base;
 void dm_jobtrace_dump(uint64_t (*want)[2], int nwant) {   // want[i] = {semaphore address, thread handle}
     uint64_t n = __atomic_load_n(&g_jt.idx, __ATOMIC_ACQUIRE); if (!n) return;
@@ -806,12 +806,12 @@ void dm_jobtrace_dump(uint64_t (*want)[2], int nwant) {   // want[i] = {semaphor
     for (int i = 0; i < nwant; i++) { int c = 0;
         for (uint64_t k = n; k > lo && c < 40; k--) { jt_ev_t *e = &g_jt.ev[(k - 1) & (JT_N - 1)]; if (e->sem != want[i][0]) continue;
             if (!c++) fprintf(stderr, "[dm] job trace sem %#llx (thread %#llx waits):\n", (unsigned long long)want[i][0], (unsigned long long)want[i][1]);
-            fprintf(stderr, "[dm]   -%.3f ms tp=%#llx %s from main+%#llx arg=%#llx\n", (double)(last - e->tick) * 1000.0 / (double)frq, (unsigned long long)e->tp, jt_names[e->fn & 3], (unsigned long long)(e->lr - g_jt_main_base), (unsigned long long)e->arg); } }
+            fprintf(stderr, "[dm]   -%.3f ms tp=%#llx %s from main+%#llx arg=%#llx\n", (double)(last - e->tick) * 1000.0 / (double)frq, (unsigned long long)e->tp, jt_names[e->fn & 7], (unsigned long long)(e->lr - g_jt_main_base), (unsigned long long)e->arg); } }
     // [ETERNAL] a thread blocked in the job wait (main+0x2d16138): its job record (x24 - 0x80: +0 header, +8 waiter / dependency word,
     // +0x10 function, +0x18 argument) and every traced call from 20 ms before its Acquire to 200 ms after (who submitted / woke what)
     for (int i = 0; i < nwant; i++) {
         for (uint64_t k = n; k > lo; k--) { jt_ev_t *e = &g_jt.ev[(k - 1) & (JT_N - 1)]; if (e->sem != want[i][0]) continue;
-            if ((e->fn & 3) != 0 || e->lr - g_jt_main_base != 0x2d16138) continue;   // the slot semaphore is shared over time (timed counter waits of other threads): the newest job-wait Acquire on it
+            if (e->fn != 0 || e->lr - g_jt_main_base != 0x2d16138) continue;   // the slot semaphore is shared over time (timed counter waits of other threads): the newest job-wait Acquire on it
             const uint64_t *r = (const uint64_t *)(uintptr_t)(e->x24 - 0x80);
             fprintf(stderr, "[dm] job wait of thread %#llx: manager %#llx record %p: %016llx %016llx fn main+%#llx arg %#llx | %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx\n",
                 (unsigned long long)want[i][1], (unsigned long long)e->x19, (const void *)r, (unsigned long long)r[0], (unsigned long long)r[1], (unsigned long long)(r[2] - g_jt_main_base), (unsigned long long)r[3],
@@ -831,11 +831,61 @@ void dm_jobtrace_dump(uint64_t (*want)[2], int nwant) {   // want[i] = {semaphor
                         (unsigned long long)((w >> 24) & 0x3fff), (unsigned long long)(w & 0x3fff), cnt, nz, buf); } }
             const uint64_t t0 = e->tick - frq / 50, t1 = e->tick + frq / 5; int c = 0;
             for (uint64_t j = lo; j < n && c < 400; j++) { jt_ev_t *x = &g_jt.ev[j & (JT_N - 1)]; if (x->tick < t0 || x->tick > t1) continue; c++;
-                fprintf(stderr, "[dm]   %+.3f ms sem=%#llx tp=%#llx %s from main+%#llx arg=%#llx x19=%#llx x24=%#llx\n", (double)((int64_t)(x->tick - e->tick)) * 1000.0 / (double)frq, (unsigned long long)x->sem, (unsigned long long)x->tp, jt_names[x->fn & 3], (unsigned long long)(x->lr - g_jt_main_base), (unsigned long long)x->arg, (unsigned long long)x->x19, (unsigned long long)x->x24); }
+                fprintf(stderr, "[dm]   %+.3f ms sem=%#llx tp=%#llx %s from main+%#llx arg=%#llx x19=%#llx x24=%#llx\n", (double)((int64_t)(x->tick - e->tick)) * 1000.0 / (double)frq, (unsigned long long)x->sem, (unsigned long long)x->tp, jt_names[x->fn & 7], (unsigned long long)(x->lr - g_jt_main_base), (unsigned long long)x->arg, (unsigned long long)x->x19, (unsigned long long)x->x24); }
             break; } }
     fprintf(stderr, "[dm] job trace last 32:\n");
     for (uint64_t k = n; k > lo && k + 32 > n; k--) { jt_ev_t *e = &g_jt.ev[(k - 1) & (JT_N - 1)];
-        fprintf(stderr, "[dm]   -%.3f ms sem=%#llx tp=%#llx %s from main+%#llx arg=%#llx\n", (double)(last - e->tick) * 1000.0 / (double)frq, (unsigned long long)e->sem, (unsigned long long)e->tp, jt_names[e->fn & 3], (unsigned long long)(e->lr - g_jt_main_base), (unsigned long long)e->arg); }
+        fprintf(stderr, "[dm]   -%.3f ms sem=%#llx tp=%#llx %s from main+%#llx arg=%#llx\n", (double)(last - e->tick) * 1000.0 / (double)frq, (unsigned long long)e->sem, (unsigned long long)e->tp, jt_names[e->fn & 7], (unsigned long long)(e->lr - g_jt_main_base), (unsigned long long)e->arg); }
+}
+// [ETERNAL] Job queue push / pop trace (in the same ring: fn 4 Push / 5 Pop; sem = the queued value = record index | priority << 18,
+// arg = the queue slot address, x19 = the manager, x24 = the priority). The two push functions (main+0x2d138a4 submit,
+// main+0x2d150b8) after the slot write (their common `mov w8, #0x180` before the wake) and the worker after taking a value
+// (main+0x2d1bfe4 `lsr x8, x2, #0x38`) bl a trampoline in the .text tail that appends the entry and runs the displaced instruction.
+// 30.10: main waited on a job that was in no queue and never ran: who took it?
+static void eternal_queuetrace_patch(module_t *m) {
+    uint8_t *b = (uint8_t *)m->base; const uint64_t tramp0 = 0x356eb60, tsz = 24 * 4;
+    static const struct { uint64_t site; uint32_t word; int job, slot, mgr, prio, fn; } h[3] = {
+        {0x2d139d8, 0x52803008u, 22, 24, 19, 20, 4},   // submit: x22 value, x24 slot, x19 manager, x20 priority
+        {0x2d151f0, 0x52803008u, 21, 24, 20, 19, 4},   // push:   x21 value, x24 slot, x20 manager, x19 priority
+        {0x2d1bfe4, 0xD378FC48u,  2, 20, 19, 22, 5},   // pop:    x2 value,  x20 slot, x19 manager, x22 priority
+    };
+    for (int i = 0; i < 3; i++) if (*(uint32_t *)(b + h[i].site) != h[i].word) { LOG("[patch] queue trace: main+%#llx = %08x, not the expected build", (unsigned long long)h[i].site, *(uint32_t *)(b + h[i].site)); return; }
+    for (uint64_t k = 0; k < 3 * tsz / 4; k++) if (((uint32_t *)(b + tramp0))[k]) { LOG("[patch] queue trace: main+%#llx not free", (unsigned long long)tramp0); return; }
+    if (tramp0 + 3 * tsz > 0x356f000) return;
+    uintptr_t pg = (uintptr_t)getpagesize(); const uint64_t ring = (uint64_t)(uintptr_t)&g_jt;
+    for (int i = 0; i < 3; i++) mprotect((void *)((uintptr_t)(b + h[i].site) & ~(pg - 1)), pg, PROT_READ | PROT_WRITE);
+    for (uintptr_t a = (uintptr_t)(b + tramp0) & ~(pg - 1); a < (uintptr_t)(b + tramp0 + 3 * tsz); a += pg) mprotect((void *)a, pg, PROT_READ | PROT_WRITE);
+#define STR16(t, off) (0xF9000000u | ((uint32_t)((off) / 8) << 10) | (16u << 5) | (uint32_t)(t))
+    for (int i = 0; i < 3; i++) {
+        const uint64_t t = tramp0 + (uint64_t)i * tsz; uint32_t *c = (uint32_t *)(b + t);
+        c[0]  = 0x58000000u | (22u << 5) | 16;   // ldr x16, ring    (c[22])
+        c[1]  = 0xD2800031u;                     // movz x17, #1
+        c[2]  = 0xF8310211u;                     // ldadd x17, x17, [x16]
+        c[3]  = 0x92404631u;                     // and x17, x17, #0x3ffff
+        c[4]  = 0x91010210u;                     // add x16, x16, #64
+        c[5]  = 0x8B111A10u;                     // add x16, x16, x17, lsl #6
+        c[6]  = STR16(h[i].job, 0);              // value
+        c[7]  = 0xD53BD051u;                     // mrs x17, tpidr_el0
+        c[8]  = STR16(17, 8);
+        c[9]  = STR16(30, 16);                   // lr = site + 4
+        c[10] = STR16(h[i].slot, 24);
+        c[11] = 0xD53BE051u;                     // mrs x17, cntvct_el0
+        c[12] = STR16(17, 32);
+        c[13] = 0xD2800011u | ((uint32_t)h[i].fn << 5);   // movz x17, #fn
+        c[14] = STR16(17, 40);
+        c[15] = STR16(h[i].mgr, 48);
+        c[16] = STR16(h[i].prio, 56);
+        c[17] = h[i].word;                       // the displaced instruction
+        c[18] = 0xD65F03C0u;                     // ret
+        c[19] = c[20] = c[21] = 0xD503201Fu;
+        c[22] = (uint32_t)ring; c[23] = (uint32_t)(ring >> 32);
+        *(uint32_t *)(b + h[i].site) = 0x94000000u | (uint32_t)(((t - h[i].site) >> 2) & 0x3FFFFFF);   // bl tramp (x30 is saved by these functions)
+    }
+#undef STR16
+    for (int i = 0; i < 3; i++) { mprotect((void *)((uintptr_t)(b + h[i].site) & ~(pg - 1)), pg, PROT_READ | PROT_EXEC); sys_icache_invalidate(b + h[i].site, 4); }
+    for (uintptr_t a = (uintptr_t)(b + tramp0) & ~(pg - 1); a < (uintptr_t)(b + tramp0 + 3 * tsz); a += pg) mprotect((void *)a, pg, PROT_READ | PROT_EXEC);
+    sys_icache_invalidate(b + tramp0, 3 * tsz);
+    LOG("[patch] queue trace: job pushes (main+0x2d139d8 / +0x2d151f0) and pops (main+0x2d1bfe4) traced via main+%#llx", (unsigned long long)tramp0);
 }
 // [ETERNAL] Every nn::os semaphore call of main goes through its PLT stub (adrp x16 / ldr x17 / br x17 over a GOT slot): the GOT slots
 // of Acquire / TryAcquire / TimedAcquire / ReleaseSemaphore point to host-made trampolines (x16 / x17 only, which a PLT call may
@@ -924,11 +974,20 @@ static void jobhang_report(int i, uint8_t *mg, uint64_t *pool, uint64_t frq) {
         for (int s = 0; s < 64; s++) { const uint64_t *e = (const uint64_t *)(mg + 0xc4780 + s * 16); if (e[0] == g_jww[i].sem || (uint32_t)e[1]) fprintf(f, " [%d]=%llx/%u", s + 1, (unsigned long long)e[0], (uint32_t)e[1]); }
         fputc('\n', f);
     }
+    if (mg) {   // the record's index (records at [manager + 0xc0410] + index * 128) and its newest queue pushes / pops
+        const uint64_t base = *(const uint64_t *)(mg + 0xc0410), rec = g_jww[i].x24 - 0x80, idx = (rec + 0x80 - base) / 128;
+        uint64_t n = __atomic_load_n(&g_jt.idx, __ATOMIC_ACQUIRE), lo = n > JT_N ? n - JT_N : 0; int c = 0;
+        fprintf(f, "record index %#llx: newest pushes / pops of it:\n", (unsigned long long)idx);
+        for (uint64_t k = n; k > lo && c < 12; k--) { const jt_ev_t *x = &g_jt.ev[(k - 1) & (JT_N - 1)];
+            if ((x->fn == 4 || x->fn == 5) && (x->sem & 0x3ffff) == idx) { c++;
+                fprintf(f, "  %+9.3f ms %s value %#llx tp=%#llx main+%#llx slot %#llx prio %llu\n", (double)(int64_t)(x->tick - g_jww[i].tick) * 1000.0 / (double)frq, jt_names[x->fn & 7],
+                    (unsigned long long)x->sem, (unsigned long long)x->tp, (unsigned long long)(x->lr - g_jt_main_base), (unsigned long long)x->arg, (unsigned long long)x->x24); } }
+    }
     const uint64_t t0 = g_jww[i].tick - frq / 20, t1 = g_jww[i].tick + frq;
     uint64_t n = __atomic_load_n(&g_jt.idx, __ATOMIC_ACQUIRE), lo = n > JT_N ? n - JT_N : 0; int c = 0;
     for (uint64_t j = lo; j < n && c < 3000; j++) { const jt_ev_t *x = &g_jt.ev[j & (JT_N - 1)]; if (x->tick < t0 || x->tick > t1) continue; c++;
         fprintf(f, "%+9.3f ms sem=%#llx tp=%#llx %s main+%#llx arg=%#llx x19=%#llx x24=%#llx\n", (double)(int64_t)(x->tick - g_jww[i].tick) * 1000.0 / (double)frq,
-            (unsigned long long)x->sem, (unsigned long long)x->tp, jt_names[x->fn & 3], (unsigned long long)(x->lr - g_jt_main_base), (unsigned long long)x->arg, (unsigned long long)x->x19, (unsigned long long)x->x24); }
+            (unsigned long long)x->sem, (unsigned long long)x->tp, jt_names[x->fn & 7], (unsigned long long)(x->lr - g_jt_main_base), (unsigned long long)x->arg, (unsigned long long)x->x19, (unsigned long long)x->x24); }
     fclose(f);
     LOG("[jobwatch] thread tp %#llx waits in the job wait for over 1.5 s: report in %s", (unsigned long long)g_jww[i].tp, path);
 }
@@ -937,7 +996,7 @@ static void jobhang_follow(uint64_t *seen, uint8_t *mg, uint64_t *pool, uint64_t
     for (; j < n; j++) { const jt_ev_t *x = &g_jt.ev[j & (JT_N - 1)]; const uint64_t tp = x->tp; int k = 0;
         while (k < JWW_N && g_jww[k].tp && g_jww[k].tp != tp) k++;
         if (k == JWW_N) continue;
-        if ((x->fn & 3) == 0 && (x->lr - g_jt_main_base == 0x2d16138 || x->lr - g_jt_main_base == 0x2d162f0)) { if (g_jww[k].tp != tp || g_jww[k].tick != x->tick) { int dn = g_jww[k].tp == tp ? g_jww[k].done : 0;
+        if (x->fn == 0 && (x->lr - g_jt_main_base == 0x2d16138 || x->lr - g_jt_main_base == 0x2d162f0)) { if (g_jww[k].tp != tp || g_jww[k].tick != x->tick) { int dn = g_jww[k].tp == tp ? g_jww[k].done : 0;
             g_jww[k].tp = tp; g_jww[k].tick = x->tick; g_jww[k].sem = x->sem; g_jww[k].x24 = x->x24; g_jww[k].x19 = x->x19; g_jww[k].done = dn & 2; } }
         else if (g_jww[k].tp == tp) g_jww[k].tick = 0; }
     *seen = n;
@@ -1056,6 +1115,7 @@ void eternal_runtime_patches(void) {
     LOG("[patch] job slot: main+%#llx blr x8 -> bl main+%#llx (the job is taken out of the slot before it runs; an empty slot is re-read, skipped after a while)", (unsigned long long)call, (unsigned long long)tramp);
     eternal_render_acquire_patch(m);
     eternal_jobtrace_patch(m);
+    { const char *e = getenv("DM_JOBTRACE"); if (!(e && *e == '0')) eternal_queuetrace_patch(m); }
     eternal_jobwatch_start();
 }
 #endif
