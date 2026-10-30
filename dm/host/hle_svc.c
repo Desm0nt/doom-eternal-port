@@ -952,6 +952,9 @@ static void *jobwatch_thread(void *arg) {
     for (;;) {
         usleep(50000);
         jobhang_follow(&seen, mg, pool, frq);
+        { static uint64_t last_sk; extern uint64_t dm_jobslot_skips(void); const uint64_t sk = dm_jobslot_skips();   // job-slot worker: empty slot after its event, slept 1 ms
+          static uint64_t t_sk; uint64_t t_now; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(t_now));
+          if (sk != last_sk && t_now - t_sk > frq * 5) { t_sk = t_now; LOG("[jobwatch] job-slot worker found its slot still empty after the event %llu time(s) in all (waited for the late job instead of dropping it)", (unsigned long long)sk); last_sk = sk; } }
         if (!mg) {   // the manager: the newest worker sleep in the trace
             uint64_t n = __atomic_load_n(&g_jt.idx, __ATOMIC_ACQUIRE), lo = n > 4096 ? n - 4096 : 0;
             for (uint64_t k = n; k > lo; k--) { const jt_ev_t *e = &g_jt.ev[(k - 1) & (JT_N - 1)];
@@ -1001,20 +1004,31 @@ void eternal_runtime_patches(void) {
     if (m->text_end && m->text_end > tramp) { LOG("[patch] job slot: main text ends at %#llx, not patched", (unsigned long long)m->text_end); return; }
     static uint64_t skips_cell;   // host counter the trampoline increments (dm_jobslot_skips, printed by the [mem] line)
     const uint64_t skips_addr = (uint64_t)(uintptr_t)&skips_cell; g_jobslot_skips = &skips_cell;
+    // [ETERNAL] 30.10 evening: never skip. Skipping after the polls lost a job posted late (the poster descheduled between its
+    // Signal and the slot write; on the Switch they share a core, so the worker cannot run in between): the job-slot worker went
+    // back to WaitEvent 35-50 ms before every job-wait / intro-video hang. An empty slot is now polled ~1M times, then re-read
+    // after nn::os::SleepThread(1 ms) until the job arrives (skips_cell counts the sleeps).
+    const uint64_t sleep_thread = 0x356c8e0;   // PLT nn::os::SleepThread(TimeSpan)
     uint32_t code[] = {
-        0xB5000168u,   //    cbnz x8, call
-        0x52A00209u,   //    movz w9, #0x10, lsl #16     (~1M polls, tens of ms)
-        0xA9460268u,   // 1: ldp x8, x0, [x19, #0x60]    reload the slot: the poster may still be writing it
-        0xB5000108u,   //    cbnz x8, call
+        0xB5000208u,   //    cbnz x8, call
+        0x52A00209u,   // 1: movz w9, #0x10, lsl #16     (~1M polls, tens of ms)
+        0xA9460268u,   // 2: ldp x8, x0, [x19, #0x60]    reload the slot: the poster may still be writing it
+        0xB50001A8u,   //    cbnz x8, call
         0xD503203Fu,   //    yield
         0x71000529u,   //    subs w9, w9, #1
-        0x54FFFF81u,   //    b.ne 1b
-        0x580000E9u,   //    ldr x9, skips               still empty: count the skip (x9 / x10 are free temporaries here)
+        0x54FFFF81u,   //    b.ne 2b
+        0x580001A9u,   //    ldr x9, skips               still empty: count the sleep (x9 / x10 are free temporaries here)
         0xD280002Au,   //    movz x10, #1
         0xF82A012Au,   //    ldadd x10, x10, [x9]
-        0xD65F03C0u,   //    ret                         skip it (nothing is lost: a job is taken before it runs)
+        0xA9BF7BFDu,   //    stp x29, x30, [sp, #-16]!   (lr = the worker loop)
+        0xD2884800u,   //    movz x0, #0x4240
+        0xF2A001E0u,   //    movk x0, #0xf, lsl #16      1 ms
+        0x94000000u | (uint32_t)(((sleep_thread - (tramp + 13 * 4)) >> 2) & 0x3FFFFFF),   // bl nn::os::SleepThread
+        0xA8C17BFDu,   //    ldp x29, x30, [sp], #16
+        0x14000000u | (uint32_t)((uint32_t)(1 - 15) & 0x3FFFFFF),   //    b 1b
         0xA9067E7Fu,   // call: stp xzr, xzr, [x19, #0x60] take the job out of the slot BEFORE running it
         0xD61F0100u,   //    br x8                       (the job returns to the original return address)
+        0xD503201Fu,   //    nop
         0xD503201Fu,   //    nop                         (aligns the literal)
         (uint32_t)skips_addr, (uint32_t)(skips_addr >> 32),   // skips: .quad &skips_cell
     };
