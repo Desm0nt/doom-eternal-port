@@ -5245,6 +5245,16 @@ Descriptors &descriptors_stable(Commands &c,bool compute){
         {static unsigned n=0;if(n++<8)xbg_logf("NVN %s: descriptors rebuilt after a submission inside the build (try %d)",compute?"dispatch":"draw",tries+1);}
         if(tries==3){need(d.entry!=nullptr,"Descriptor build keeps ending the submission");return d;}}
 }
+// [ETERNAL] DM_GFX_GSCULL_BYPASS=1 (diagnostic A/B, default off): the depth pre-pass draws each object through a triangle-culling
+// geometry shader that appends the visible triangles' indices to a compacted list (storage s1) and their count to the object's
+// DrawElementsIndirect record (storage s0, slot = GS uniform c4[0].y & 16383); the shading passes then draw indirectly from those
+// records. With the bypass the pre-pass draw's own index range is remembered per record address, and an indexed indirect draw
+// whose record is one of them is drawn directly from the full original list instead (culling only drops invisible triangles; the
+// shading passes' EQUAL depth test discards the rest), so a defect in the compaction (holes, flicker, garbage triangles) shows
+// as a difference between the two runs.
+struct GsBypassRec{uint64_t ibuf=0;int32_t itype=0,count=0,base_vertex=0;uint64_t serial=0;};
+std::unordered_map<uint64_t,GsBypassRec> gs_bypass;uint64_t gs_bypass_hits=0,gs_bypass_records=0;
+inline bool gs_bypass_on(){static const bool on=[]{const char *e=getenv("DM_GFX_GSCULL_BYPASS");const bool v=e && *e=='1';if(v)xbg_logf("NVN DM_GFX_GSCULL_BYPASS=1: shading passes draw the pre-pass index lists, not the GS-compacted ones");return v;}();return on;}
 void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instances=1,uint32_t first_instance=0,const GpuIndirect *gi=nullptr){
     if(missing_program){if(!(missing_program_skips++&(missing_program_skips-1)))xbg_logf("draws/dispatches skipped for missing shader bundles: %llu",(unsigned long long)missing_program_skips);return;}
 #ifdef DM_GAME_ETERNAL
@@ -5263,6 +5273,9 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
             state.rt.n && state.rt.color[0]?(unsigned long long)state.rt.color[0]->serial:0ull,state.rt.n,(unsigned long long)u.address,(unsigned long long)u.size,uw.c_str(),
             (unsigned long long)s0.address,(unsigned long long)s0.size,(unsigned long long)s1.address,(unsigned long long)s1.size,obj,state.shader[3] && s0.address?indlog_words(at,5).c_str():"-",
             state.shader[3] && s0.address?int(overlaps_pending(at,20)):-1);}
+    if(gs_bypass_on() && !gi && indexed && state.shader[3] && gscull_key(state.shader[3]->key)){const NVNbufferRange &u=state.ub[2][1],&s0=state.sb[2][0];
+        if(u.address && s0.address && u.size>=8){const uint32_t obj=reinterpret_cast<const uint32_t*>(uintptr_t(u.address))[1]&16383u;
+            GsBypassRec &r=gs_bypass[s0.address+uint64_t(obj)*20];r.ibuf=indexed->ibuf;r.itype=indexed->itype;r.count=count;r.base_vertex=indexed->base_vertex;r.serial=stats.draws.load();++gs_bypass_records;}}
     if(draw_log_fp){fprintf(draw_log_fp,"DRAW %u ind=%d vs=%s ps=%s gs=%s count=%d inst=%u rt=",draw_log_n++,gi?(gi->count?2:1):0,state.shader[0]?state.shader[0]->key.c_str():"-",state.shader[4]?state.shader[4]->key.c_str():"-",state.shader[3]?state.shader[3]->key.c_str():"-",count,instances);
         for(int i=0;i<state.rt.n;i++)fprintf(draw_log_fp,"%llu:%#x ",state.rt.color[i]?(unsigned long long)state.rt.color[i]->serial:0ull,state.rt.color[i]?state.rt.color[i]->d.format:0);
         {const NVNbufferRange &u=state.ub[1][1];fprintf(draw_log_fp,"fs_c4=%#llx+%llu ",(unsigned long long)u.address,(unsigned long long)u.size);
@@ -6050,6 +6063,10 @@ void execute_indirect(const xbg_indirect &p,bool single){preflight_cpu_reads();
         INDLOG("NVN IND indirect single=%d args=%#llx cnt=%#llx max=%d stride=%d idx=%#llx it=%d vs=%.8s ps=%.8s rt0=%llu nrt=%d pend=%d/%d/%d guest=%s count_guest=%s",int(single),(unsigned long long)a0,(unsigned long long)p.count_address,p.max_count,p.stride,
             (unsigned long long)p.index_address,p.index_type,state.shader[0]?state.shader[0]->key.c_str():"-",state.shader[4]?state.shader[4]->key.c_str():"-",state.rt.n && state.rt.color[0]?(unsigned long long)state.rt.color[0]->serial:0ull,state.rt.n,
             int(overlaps_pending(a0,p.index_type<0?16:20)),single?-1:int(overlaps_pending(p.count_address,4)),p.index_type>0?int(overlaps_pending(p.index_address,4)):-1,indlog_words(a0,p.index_type<0?4u:5u).c_str(),single?"-":indlog_words(p.count_address,1).c_str());}
+    if(gs_bypass_on() && single && p.index_type>0){uint64_t a0=0;xbg_draw_indirect_address(p.arguments,0,p.stride,p.index_type,&a0);auto it=gs_bypass.find(a0);
+        if(it!=gs_bypass.end() && it->second.count>0){const GsBypassRec &r=it->second;p_draw_idx full{p.primitive,r.itype,r.count,r.base_vertex,0,1,r.ibuf};
+            if(!(gs_bypass_hits++&(gs_bypass_hits-1)))xbg_logf("NVN GS-cull bypass: %llu indirect draws drawn from the pre-pass lists (%llu records; last count %d)",(unsigned long long)gs_bypass_hits,(unsigned long long)gs_bypass_records,r.count);
+            draw(p.primitive,0,r.count,&full);return;}}
     if(gpu_indirect_try(p,single)){INDLOGK(2,"NVN IND  -> gpu");return;}
     uint32_t count=1;
     if(!single){
