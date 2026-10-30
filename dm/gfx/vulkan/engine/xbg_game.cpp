@@ -198,6 +198,17 @@ struct Capture {
     ~Capture(){if(trace)fclose(trace);}
 } capture;
 uint64_t capture_limit=64ull*1024*1024;   // in-game capture: third number of gfx-capture-now (MiB) overrides it
+// [ETERNAL] Indirect-draw / culling trace (diagnostic): dm/gfx-indlog-now holding a line budget arms it (checked with
+// gfx-capture-now). In replay order it logs presents, dispatches, buffer copies, small uniform updates, draws with a geometry
+// shader (the culling pre-pass: object slot from the GS uniform, its argument record) or 4+ colour targets, and every indirect
+// draw (argument address, slot, words; path cpu = read after synchronizing, gpu = guest words before the GPU result lands).
+// The lines go to dm/indlog.txt (logcat drops lines at this rate).
+unsigned indlog_left=0;FILE *indlog_fp=nullptr;
+void indlog_printf(const char *format,...){
+    if(!indlog_fp){indlog_left=0;return;}va_list args;va_start(args,format);vfprintf(indlog_fp,format,args);va_end(args);fputc('\n',indlog_fp);
+    if(!--indlog_left){fclose(indlog_fp);indlog_fp=nullptr;xbg_logf("NVN IND done");}
+}
+#define INDLOG(...) do{if(indlog_left)indlog_printf(__VA_ARGS__);}while(0)
 void capture_log(const char *format,...){
     if(!capture.trace)return;va_list args;va_start(args,format);vfprintf(capture.trace,format,args);va_end(args);fputc('\n',capture.trace);fflush(capture.trace);
 }
@@ -1754,7 +1765,9 @@ void debug_dump_frame(const tex_t *presented){
             capture.match=key;capture.matched=false;remove(trig.c_str());
             const std::string out=dir+"/capture";mkdir(out.c_str(),0775);if(capture.trace)fclose(capture.trace);capture.trace=fopen((out+"/capture.txt").c_str(),"wb");capture.directory=out;
             capture.frame=UINT64_MAX;capture.bytes=0;capture.events=0;capture.seen=0;capture.skip=sk;capture.maxev=mx;capture.active=false;
-            xbg_logf("NVN in-game capture: next frame, skip %u %s, capture %u, budget %u MiB -> %s",sk,key[0]?key:"events",mx,mb,out.c_str());}}}
+            xbg_logf("NVN in-game capture: next frame, skip %u %s, capture %u, budget %u MiB -> %s",sk,key[0]?key:"events",mx,mb,out.c_str());}
+        const std::string itrig=dir+"/gfx-indlog-now";if(FILE *t=fopen(itrig.c_str(),"rb")){unsigned n=4000;if(fscanf(t,"%u",&n)<1)n=4000;fclose(t);remove(itrig.c_str());if(indlog_fp)fclose(indlog_fp);indlog_fp=fopen((dir+"/indlog.txt").c_str(),"wb");indlog_left=indlog_fp?n:0;xbg_logf("NVN IND armed: %u lines -> %s/indlog.txt",indlog_left,dir.c_str());}}}
+    if(indlog_left)INDLOG("NVN IND present=%llu serial=%llu",(unsigned long long)stats.presents.load(),presented?(unsigned long long)presented->serial:0ull);
 
     if(draw_log_fp){fprintf(draw_log_fp,"PRESENT serial=%llu\n",presented?(unsigned long long)presented->serial:0ull);fclose(draw_log_fp);draw_log_fp=nullptr;}
     static uint64_t tick=0;if((++tick)%30)return;
@@ -1945,6 +1958,12 @@ std::map<uint32_t,RegisteredTexture> null_textures;
 struct HostSegment{cmd_t *owner;std::unique_ptr<uint8_t[]> memory;size_t bytes;};
 std::vector<HostSegment> host_segments;
 std::map<uintptr_t,size_t> host_ranges; // address-ordered index of host_segments
+// [ETERNAL] indlog: n guest words at a as "w0,w1,..", or "unreg" outside the registered pools (never faults, never syncs)
+std::string indlog_words(uint64_t a,unsigned n){
+    size_t avail=0;for(auto *m:{&pools,&host_ranges}){auto it=m->upper_bound(uintptr_t(a));if(it!=m->begin()){--it;if(a>=it->first && a-it->first<it->second){avail=it->second-(a-it->first);break;}}}
+    if(!a || avail<size_t(n)*4)return "unreg";std::string o;char b[16];const uint32_t *w=reinterpret_cast<const uint32_t*>(uintptr_t(a));
+    for(unsigned i=0;i<n;i++){snprintf(b,sizeof b,"%s%x",i?",":"",w[i]);o+=b;}return o;
+}
 size_t host_bytes=0;
 unsigned hash_site=0;uint64_t hash_site_bytes[4],hash_site_calls[4];   // 0 other, 1 texture change check, 2 texel buffer, 3 texture after upload
 uint64_t hash_memory(const void *memory,size_t n){CPU_SCOPE(Hash);hash_site_bytes[hash_site&3]+=n;++hash_site_calls[hash_site&3];hash_site=0;const uint8_t *p=static_cast<const uint8_t*>(memory);
@@ -2477,7 +2496,7 @@ const RegisteredTexture &null_texture(const xbg_shader_binding &b,bool storage=f
     if(storage)t.d.flags|=0x4;   // NVN TEXTURE_FLAGS_IMAGE: storage usage (get_image_slow)
     nvn_tex_layout(&t.d,&t.L);
     if(dim==5){static uint8_t zero[65536]{};t.mem=zero;t.L.size=sizeof(zero);}
-    else{Image &im=get_image(&t,false);Commands c;im.transition(c.command,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);VkImageSubresourceRange range{im.aspects,0,1,0,im.layers};if(im.aspects==VK_IMAGE_ASPECT_COLOR_BIT){VkClearColorValue zero{};vkCmdClearColorImage(c.command,im.image,im.layout,&zero,1,&range);}else{VkClearDepthStencilValue zero{};vkCmdClearDepthStencilImage(c.command,im.image,im.layout,&zero,1,&range);}im.transition(c.command,VK_IMAGE_LAYOUT_GENERAL);c.finish();im.gpu_written=true,provenance_write(im,__LINE__);}
+    else{Image &im=get_image(&t,false);Commands c;im.transition(c.command,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);VkImageSubresourceRange range{im.aspects,0,1,0,im.layers};if(im.aspects==VK_IMAGE_ASPECT_COLOR_BIT){VkClearColorValue zero{};{static const float fill=[]{const char *e=getenv("DM_GFX_NULL_FILL");return e?float(atof(e)):0.f;}();if(fill!=0.f && !storage && scalar==0){for(float &v:zero.float32)v=fill;}}   /* [ETERNAL] DM_GFX_NULL_FILL=<f>: null sampled textures read f (diagnosis) */vkCmdClearColorImage(c.command,im.image,im.layout,&zero,1,&range);}else{VkClearDepthStencilValue zero{};vkCmdClearDepthStencilImage(c.command,im.image,im.layout,&zero,1,&range);}im.transition(c.command,VK_IMAGE_LAYOUT_GENERAL);c.finish();im.gpu_written=true,provenance_write(im,__LINE__);}
     xbg_logf("NVN defined null %s resource: dim=%u array=%d scalar=%u",storage?"storage":"sampled",dim,array,scalar);return null_textures.emplace(key,r).first->second;
 }
 
@@ -4669,6 +4688,7 @@ void begin_pass(Pass &p,Commands &c){lrz_touch_before(p,c.command);pass_prof_beg
 void capture_pass(Pass &pass){
     if(!capture.active)return;
     capture_log("PASS width=%u height=%u samples=%u viewport=%g,%g,%g,%g scissor=%d,%d,%u,%u mask=%#x blendEnable=%#x cull=%u front=%u depthTest=%u depthWrite=%u depthFunc=%u stencil=%u",pass.width,pass.height,unsigned(pass.samples),state.viewport.x,state.viewport.y,state.viewport.width,state.viewport.height,state.scissor.offset.x,state.scissor.offset.y,state.scissor.extent.width,state.scissor.extent.height,state.mask.mask,state.color.blend_en,state.poly.cull,state.poly.front,unsigned(state.ds.dt),unsigned(state.ds.dw),unsigned(state.ds.df),unsigned(state.ds.st));
+    if(state.ds.st)capture_log("STENCIL front func=%u fail=%u zfail=%u zpass=%u ref=%u cmask=%#x wmask=%#x back func=%u fail=%u zfail=%u zpass=%u ref=%u cmask=%#x wmask=%#x cull=%u frontFace=%u",unsigned(state.ds.sf_f),unsigned(state.ds.fail_f),unsigned(state.ds.zfail_f),unsigned(state.ds.zpass_f),state.stencil_ref[0],state.stencil_compare[0],state.stencil_write[0],unsigned(state.ds.sf_b),unsigned(state.ds.fail_b),unsigned(state.ds.zfail_b),unsigned(state.ds.zpass_b),state.stencil_ref[1],state.stencil_compare[1],state.stencil_write[1],unsigned(state.poly.cull),unsigned(state.poly.front));
     {const blend_st &b0=state.blend[0];capture_log("BLEND rt0 en=%u src_rgb=%u dst_rgb=%u src_a=%u dst_a=%u eq_rgb=%u eq_a=%u mask0=%#x color=%g,%g,%g,%g alpha_func=%u",unsigned(state.color.blend_en&1),unsigned(b0.src_rgb),unsigned(b0.dst_rgb),unsigned(b0.src_a),unsigned(b0.dst_a),unsigned(b0.eq_rgb),unsigned(b0.eq_a),unsigned(state.mask.mask&15),state.blend_color[0],state.blend_color[1],state.blend_color[2],state.blend_color[3],unsigned(state.color.alpha_func));}
     for(int index=0;index<9;index++){
         const tex_t *t=index==8?state.rt.depth:index<state.rt.n?state.rt.color[index]:nullptr;if(!t)continue;
@@ -4912,6 +4932,15 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
 #endif
     DRAW_MARK(0);GsPassthru gs_passthru;preflight_cpu_reads();
     if(taafix::probe_on())taafix::probe();
+    if(indlog_left && (state.shader[3] || state.rt.n>=4)){const NVNbufferRange &u=state.ub[2][1],&s0=state.sb[2][0],&s1=state.sb[2][1];
+        const std::string uw=state.shader[3]?indlog_words(u.address,4):std::string("-");uint32_t obj=0;if(state.shader[3] && uw!="unreg")obj=reinterpret_cast<const uint32_t*>(uintptr_t(u.address))[1]&16383u;
+        const uint64_t at=s0.address+uint64_t(obj)*20;
+        INDLOG("NVN IND draw n=%llu gi=%d vs=%.8s gs=%.8s ps=%.8s count=%d inst=%u first=%d idx=%#llx rt0=%llu nrt=%d ub1=%#llx+%llu w=%s s0=%#llx+%llu s1=%#llx+%llu obj=%u args@obj=%s pend=%d",
+            (unsigned long long)stats.draws.load(),gi?(gi->count?2:1):0,state.shader[0]?state.shader[0]->key.c_str():"-",state.shader[3]?state.shader[3]->key.c_str():"-",state.shader[4]?state.shader[4]->key.c_str():"-",
+            count,indexed?unsigned(indexed->instances):instances,indexed?indexed->base_vertex:first,indexed?(unsigned long long)indexed->ibuf:0ull,
+            state.rt.n && state.rt.color[0]?(unsigned long long)state.rt.color[0]->serial:0ull,state.rt.n,(unsigned long long)u.address,(unsigned long long)u.size,uw.c_str(),
+            (unsigned long long)s0.address,(unsigned long long)s0.size,(unsigned long long)s1.address,(unsigned long long)s1.size,obj,state.shader[3] && s0.address?indlog_words(at,5).c_str():"-",
+            state.shader[3] && s0.address?int(overlaps_pending(at,20)):-1);}
     if(draw_log_fp){fprintf(draw_log_fp,"DRAW %u ind=%d vs=%s ps=%s gs=%s count=%d inst=%u rt=",draw_log_n++,gi?(gi->count?2:1):0,state.shader[0]?state.shader[0]->key.c_str():"-",state.shader[4]?state.shader[4]->key.c_str():"-",state.shader[3]?state.shader[3]->key.c_str():"-",count,instances);
         for(int i=0;i<state.rt.n;i++)fprintf(draw_log_fp,"%llu:%#x ",state.rt.color[i]?(unsigned long long)state.rt.color[i]->serial:0ull,state.rt.color[i]?state.rt.color[i]->d.format:0);
         {const NVNbufferRange &u=state.ub[1][1];fprintf(draw_log_fp,"fs_c4=%#llx+%llu ",(unsigned long long)u.address,(unsigned long long)u.size);
@@ -4979,7 +5008,8 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
         else if(strip){static unsigned notes=0;if(notes++<4)xbg_logf("NVN primitive restart index=%#x type=%d topology=%d not representable: drawn without restart",state.restart.index,indexed->itype,int(ia.topology));}}
     ia.primitiveRestartEnable=state.restart_eff;
     VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};vp.viewportCount=vp.scissorCount=1;
-    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};rs.polygonMode=state.poly.mode==2?VK_POLYGON_MODE_FILL:state.poly.mode==1?VK_POLYGON_MODE_LINE:VK_POLYGON_MODE_POINT;need(rs.polygonMode==VK_POLYGON_MODE_FILL || cfg.enabled_core.fillModeNonSolid,"Non-solid polygon mode disabled");rs.cullMode=state.poly.cull;rs.frontFace=(state.poly.front!=0)!=taafix::lower_left()?VK_FRONT_FACE_COUNTER_CLOCKWISE:VK_FRONT_FACE_CLOCKWISE;rs.lineWidth=1;rs.depthBiasEnable=state.poly.offset_en!=0;rs.depthBiasConstantFactor=state.bias[1]*(state.rt.depth && state.rt.depth->d.format==0x32 && depth16_as_d24?256.0f:1.0f);
+    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};rs.polygonMode=state.poly.mode==2?VK_POLYGON_MODE_FILL:state.poly.mode==1?VK_POLYGON_MODE_LINE:VK_POLYGON_MODE_POINT;need(rs.polygonMode==VK_POLYGON_MODE_FILL || cfg.enabled_core.fillModeNonSolid,"Non-solid polygon mode disabled");rs.cullMode=state.poly.cull;static const bool front_flip=[]{const char *e=getenv("DM_GFX_FRONT_FLIP");bool v=e && atoi(e);xbg_logf("NVN DM_GFX_FRONT_FLIP=%d",int(v));return v;}();   /* [ETERNAL] A/B: front face inverted (GL clip-control UPPER_LEFT semantics) */
+    rs.frontFace=((state.poly.front!=0)!=taafix::lower_left())!=front_flip?VK_FRONT_FACE_COUNTER_CLOCKWISE:VK_FRONT_FACE_CLOCKWISE;rs.lineWidth=1;rs.depthBiasEnable=state.poly.offset_en!=0;rs.depthBiasConstantFactor=state.bias[1]*(state.rt.depth && state.rt.depth->d.format==0x32 && depth16_as_d24?256.0f:1.0f);
     if(state.depth_clamp){if(cfg.enabled_core.depthClamp)rs.depthClampEnable=VK_TRUE;else{static bool noted=false;if(!noted){noted=true;xbg_logf("NVN depth clamp requested but depthClamp feature disabled: clipped instead");}}}
     rs.rasterizerDiscardEnable=state.rast_discard;
     rs.depthBiasSlopeFactor=state.bias[0];rs.depthBiasClamp=state.bias[2];need(!rs.depthBiasClamp || cfg.enabled_core.depthBiasClamp,"Depth bias clamp disabled");   // constant bias units: 2^-16 for D16, 2^-24 for the X8_D24 stand-in; slope and clamp do not depend on the format
@@ -5184,6 +5214,7 @@ const Buffer *dispatch_indirect=nullptr;   // [DOOM] DispatchComputeIndirect who
 void dispatch(const p_dispatch &p){
     if(missing_program){if(!(missing_program_skips++&(missing_program_skips-1)))xbg_logf("draws/dispatches skipped for missing shader bundles: %llu",(unsigned long long)missing_program_skips);return;}
     preflight_cpu_reads();
+    INDLOG("NVN IND dispatch cs=%.16s %dx%dx%d indirect=%d",state.shader[5]?state.shader[5]->key.c_str():"-",p.x,p.y,p.z,dispatch_indirect!=nullptr);
     if(draw_log_fp)fprintf(draw_log_fp,"DISPATCH %u cs=%s %dx%dx%d\n",draw_log_n++,state.shader[5]?state.shader[5]->key.c_str():"-",p.x,p.y,p.z);CPU_SCOPE(Dispatch);provenance_log("DISPATCH shader=%s",state.shader[5]?state.shader[5]->key.c_str():"null");need(state.shader[5],"Dispatch has no genuine compute shader");need(p.x>=0 && p.y>=0 && p.z>=0,"Negative compute dispatch");if(!p.x||!p.y||!p.z)return;if(pipeguard::skipped(state.shader[5]->key))return;need(uint32_t(p.x)<=properties.limits.maxComputeWorkGroupCount[0] && uint32_t(p.y)<=properties.limits.maxComputeWorkGroupCount[1] && uint32_t(p.z)<=properties.limits.maxComputeWorkGroupCount[2],"Compute dispatch exceeds device limit");
 #ifdef DM_GAME_ETERNAL
     if(bindless::uses(true))bindless::sync(recording_slot().cmd,true);   // [ETERNAL] as in draw(): sync before taking the command buffer
@@ -5670,12 +5701,17 @@ bool gpu_indirect_try(const xbg_indirect &p,bool single){
 }
 void execute_indirect(const xbg_indirect &p,bool single){preflight_cpu_reads();
     need(p.arguments && p.max_count>=0 && p.max_count<=1000000,"Invalid indirect draw request");
-    if(gpu_indirect_try(p,single))return;
+    if(indlog_left){uint64_t a0=0;xbg_draw_indirect_address(p.arguments,0,p.stride,p.index_type,&a0);
+        INDLOG("NVN IND indirect single=%d args=%#llx cnt=%#llx max=%d stride=%d idx=%#llx it=%d vs=%.8s ps=%.8s rt0=%llu nrt=%d pend=%d/%d/%d guest=%s count_guest=%s",int(single),(unsigned long long)a0,(unsigned long long)p.count_address,p.max_count,p.stride,
+            (unsigned long long)p.index_address,p.index_type,state.shader[0]?state.shader[0]->key.c_str():"-",state.shader[4]?state.shader[4]->key.c_str():"-",state.rt.n && state.rt.color[0]?(unsigned long long)state.rt.color[0]->serial:0ull,state.rt.n,
+            int(overlaps_pending(a0,20)),single?-1:int(overlaps_pending(p.count_address,4)),p.index_type>0?int(overlaps_pending(p.index_address,4)):-1,indlog_words(a0,5).c_str(),single?"-":indlog_words(p.count_address,1).c_str());}
+    if(gpu_indirect_try(p,single)){INDLOG("NVN IND  -> gpu");return;}
     uint32_t count=1;
     if(!single){
         need(p.count_address && !(p.count_address&3),"Invalid indirect count address");
         need(command_available(reinterpret_cast<const uint8_t*>(p.count_address))>=4,"Truncated indirect count storage");
         cpu_access(p.count_address,4,5);memcpy(&count,reinterpret_cast<const void*>(p.count_address),4);count=std::min(count,uint32_t(p.max_count));
+        if(!count)INDLOG("NVN IND  -> cpu count=0");
     }
     for(uint32_t i=0;i<count;i++){
         uint64_t address=0;need(xbg_draw_indirect_address(p.arguments,i,p.stride,p.index_type,&address)==0,"Invalid indirect argument address/stride");
@@ -5683,6 +5719,7 @@ void execute_indirect(const xbg_indirect &p,bool single){preflight_cpu_reads();
         need(bytes<=command_available(reinterpret_cast<const uint8_t*>(address)),"Indirect arguments exceed registered storage");cpu_access(address,bytes,5);
         // Read at execution, after preceding synchronous GPU storage writeback,
         // never at command recording. Both single and multi use this path.
+        if(indlog_left)INDLOG("NVN IND  -> cpu i=%u/%u args=%#llx words=%s",i,count,(unsigned long long)address,indlog_words(address,5).c_str());
         xbg_draw_call plan{};int result=xbg_draw_indirect_plan(&plan,p.primitive,p.index_type,p.index_address,reinterpret_cast<const void*>(address),bytes);
         if(result)xbg_fatalf("Invalid indirect draw parameters: %d",result);
         if((gscull_mask()&0x100) && p.index_type>0 && !gscull_ranges.empty()){auto it=gscull_ranges.upper_bound(p.index_address);
@@ -5728,8 +5765,11 @@ void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
             // any host / guest pointer, as before MapVirtual was backed) means an unbacked pool: skipped, logged
             if(!(a[0]>=(1ull<<32)&&a[1]>=(1ull<<32)&&a[2]<=256ull*1024*1024)){static unsigned bad=0;if(bad++<16)xbg_logf("NVN invalid buffer copy src=%#llx dst=%#llx size=%#llx: skipped",(unsigned long long)a[0],(unsigned long long)a[1],(unsigned long long)a[2]);break;}
 #endif
-            need(a[0]&&a[1]&&a[2]<=256ull*1024*1024,"Invalid buffer copy");if(gpu_buffer_copy(a[0],a[1],a[2]))break;cpu_access(a[0],a[2],11);if(gscull_mask()&64)cpu_access(a[1],a[2],11);zc::mark(a[1],a[2]);invalidate_cpu_range(a[1],a[2]);memmove(reinterpret_cast<void*>(a[1]),reinterpret_cast<void*>(a[0]),a[2]);break;}
-        case OP_UPDATE_UB:{need(n>=16,"Truncated uniform update");uint64_t a[2];memcpy(a,p,16);need(a[0] && a[1]<=n-16,"Invalid uniform update");if(gscull_mask()&64)cpu_access(a[0],a[1],11);zc::mark(a[0],a[1]);invalidate_cpu_range(a[0],a[1]);memcpy(reinterpret_cast<void*>(a[0]),p+16,a[1]);break;}
+            need(a[0]&&a[1]&&a[2]<=256ull*1024*1024,"Invalid buffer copy");
+            INDLOG("NVN IND copy src=%#llx dst=%#llx bytes=%llu pend=%d/%d src_words=%s",(unsigned long long)a[0],(unsigned long long)a[1],(unsigned long long)a[2],int(overlaps_pending(a[0],a[2])),int(overlaps_pending(a[1],a[2])),indlog_words(a[0],unsigned(std::min<uint64_t>(a[2]/4,5))).c_str());
+            if(gpu_buffer_copy(a[0],a[1],a[2]))break;cpu_access(a[0],a[2],11);if(gscull_mask()&64)cpu_access(a[1],a[2],11);zc::mark(a[1],a[2]);invalidate_cpu_range(a[1],a[2]);memmove(reinterpret_cast<void*>(a[1]),reinterpret_cast<void*>(a[0]),a[2]);break;}
+        case OP_UPDATE_UB:{need(n>=16,"Truncated uniform update");uint64_t a[2];memcpy(a,p,16);need(a[0] && a[1]<=n-16,"Invalid uniform update");
+            if(indlog_left && a[1]<=64){std::string w;char b[16];for(unsigned i=0;i<a[1]/4 && i<8;i++){uint32_t v;memcpy(&v,p+16+i*4,4);snprintf(b,sizeof b,"%s%x",i?",":"",v);w+=b;}INDLOG("NVN IND ubupdate dst=%#llx bytes=%llu data=%s",(unsigned long long)a[0],(unsigned long long)a[1],w.c_str());}if(gscull_mask()&64)cpu_access(a[0],a[1],11);zc::mark(a[0],a[1]);invalidate_cpu_range(a[0],a[1]);memcpy(reinterpret_cast<void*>(a[0]),p+16,a[1]);break;}
         case OP_SET_RT:state.rt=payload<p_set_rt>(p,n);break;
         case OP_CLEAR_COLOR:{auto a=payload<p_clear_color>(p,n);clear_attachment(&a,nullptr);break;}
         case OP_COUNT_+9:{auto a=payload<xbg_typed_clear>(p,n);clear_attachment(&a.color,nullptr,a.scalar);break;}

@@ -289,6 +289,7 @@ NVN(nvnDeviceInstallDebugCallback, void, NVNdevice *d, const PFNNVNDEBUGCALLBACK
 // The window origin the game chose (0 = NVN's default LOWER_LEFT, 1 = UPPER_LEFT): the engine's lower-left emulation
 // (DM_GFX_TAA_FIX bit 2, built for DOOM 2016, which never sets it) must not run for a game that asks for UPPER_LEFT (Eternal).
 int dm_nvn_window_origin = 0;
+int dm_nvn_queue_origin = -1;   // [ETERNAL] origin latched at nvnQueueInitialize (-1: no queue yet)
 NVN(nvnDeviceSetWindowOriginMode, void, NVNdevice *d, NVNwindowOriginMode m) { ((dev_t_ *)d)->origin = m; dm_nvn_window_origin = (int)m; LOG("[nvn] 窗口原点 %s", m ? "左上（同 D3D / Metal）" : "左下（GL）"); }
 NVN(nvnDeviceSetDepthMode, void, NVNdevice *d, NVNdepthMode m) { ((dev_t_ *)d)->depth_mode = m; LOG("[nvn] 深度模式 %s", m ? "近=0（同 D3D / Metal）" : "近=-w（GL）"); }
 NVN(nvnDeviceFinalizeCommandHandle, void, NVNdevice *d, NVNcommandHandle h) { (void)d; (void)h; }
@@ -833,6 +834,10 @@ NVN(nvnQueueBuilderGetQueueMemorySize, size_t, const NVNqueueBuilder *b) {
 NVN(nvnQueueBuilderSetQueueMemory, void, NVNqueueBuilder *b, void *m, size_t n) { QB(b)->mem = m; QB(b)->mem_sz = n; }
 NVN(nvnQueueInitialize, NVNboolean, NVNqueue *q, const NVNqueueBuilder *b) {
     *(queue_t *)q = (queue_t){MAGIC('Q', 'U', 'E', 'U'), ((const queue_builder_t *)b)->dev, 0};
+    // [ETERNAL] NVN latches the raster flip (window origin) when a queue is initialized (nxnative: g_queue_origin_ll), not when
+    // the device origin changes later: record the device origin seen here.
+    { extern int dm_nvn_queue_origin; const dev_t_ *dv = (const dev_t_ *)((const queue_builder_t *)b)->dev; dm_nvn_queue_origin = dv ? (int)dv->origin : dm_nvn_window_origin;
+      LOG("[nvn] QueueInitialize %p: window origin at queue init %s (device now %s)", (void *)q, dm_nvn_queue_origin ? "UPPER_LEFT" : "LOWER_LEFT", dm_nvn_window_origin ? "UPPER_LEFT" : "LOWER_LEFT"); }
     OLOG("QueueInitialize %p", (void *)q); return 1;
 }
 NVN(nvnQueueFinalize, void, NVNqueue *q) { ((queue_t *)q)->magic = 0; }
