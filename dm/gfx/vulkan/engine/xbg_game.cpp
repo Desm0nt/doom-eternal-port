@@ -3926,7 +3926,7 @@ namespace bindless {
 // bound it (a SIGSEGV in ubo_word at MAIN_MENU -> LOADING). Every guest read of this namespace first checks its range against
 // the live pools of nvn_vk.c (mtl_addr: updated at once, unlike `pools`, which follows the command stream). Validated ranges are
 // cached for the current draw / dispatch only. False: no live pool holds the range (the caller resolves it to a null resource).
-uint64_t guest_dead=0,visit_fast=0;
+uint64_t guest_dead=0,visit_fast=0,recheck_quiet=0;
 bool guest_ok(uint64_t a,uint64_t len){
     if(!a || !len || a+len<a)return false;
     // Whole live pools, valid until the pool set changes (mtl_pool_gen): a 4-entry cache cleared every draw made this a mutex +
@@ -4292,9 +4292,30 @@ void sync(VkCommandBuffer cmd,bool compute){
                 // [ETERNAL] Round robin: each frame checks one slice of the list (DM_GFX_BINDLESS_RECHECK_SLICES, default 4), so a texture
                 // the CPU rewrites in place is seen within that many frames; the whole list per frame was ~20% of the translation thread
                 // (~20k ids in game, also in the menus). The list is compacted when the last slice was visited.
-                static const unsigned slices=[]{const char *e=getenv("DM_GFX_BINDLESS_RECHECK_SLICES");int v=e?atoi(e):4;v=v<1?1:v>16?16:v;xbg_logf("NVN bindless recheck slices=%d",v);return unsigned(v);}();
+                // [ETERNAL] Default 1 since 30.10: with 4 slices a texture / page table rewritten in place without re-registration was
+                // seen up to 4 frames late (stale virtual-texture pages). The whole list stays affordable because an id is skipped
+                // when its images cannot have changed (`quiet`: exactly the cases where visit's get_image check would do nothing):
+                // rendered into (content not from guest memory), already checked this submission, or write-tracked with no tracked
+                // page written since its last check (nvn_dirty generation unchanged). Untracked, sparse, unuploaded entries and
+                // entries whose pools moved are visited as before. DM_GFX_BINDLESS_RECHECK_QUIET=0: visit all. Tradeoff: the tracker's
+                // generation is global, so in frames where the game writes any tracked page the tracked ids are visited too and the
+                // check costs what the unsliced list did (~20% of the translation thread before slicing); DM_GFX_BINDLESS_RECHECK_SLICES=4
+                // buys that back for up to 4 frames of latency.
+                static const unsigned slices=[]{const char *e=getenv("DM_GFX_BINDLESS_RECHECK_SLICES");int v=e?atoi(e):1;v=v<1?1:v>16?16:v;xbg_logf("NVN bindless recheck slices=%d",v);return unsigned(v);}();
+                static const bool quiet_on=[]{const char *e=getenv("DM_GFX_BINDLESS_RECHECK_QUIET");return !(e && *e=='0');}();
                 const unsigned phase=unsigned(frame%slices);
-                for(size_t i=phase;i<m.nn_list.size();i+=slices){const uint32_t id=m.nn_list[i];if(!m.nn[id])continue;
+                const bool can_quiet=quiet_on && m.images_epoch==images_epoch && !views_moved && !ab_off("texdirty");   // e.im still live: no image erased since they were stored
+                const uint64_t dnow=nvn_dirty_now?nvn_dirty_now():0;
+                auto quiet=[&](uint32_t id){if(!can_quiet)return false;
+                    for(int k=0;k<2;k++){const TexEntry &e=m.tex[k][id];const Image *im=e.im;if(!im)continue;
+                        if(e.gen!=live_gen || e.pgen!=pool_gen_now || !e.record || e.revision!=e.record->revision)return false;
+                        if(im->gpu_written)continue;
+                        if(!im->uploaded || im->sparse)return false;
+                        if(im->checked_submission==stats.submissions)continue;
+                        if(im->dirty_stamp && dnow && im->dirty_seen==dnow)continue;
+                        return false;}
+                    return true;};
+                for(size_t i=phase;i<m.nn_list.size();i+=slices){const uint32_t id=m.nn_list[i];if(!m.nn[id])continue;if(quiet(id)){++recheck_quiet;continue;}
                     const RegisteredTexture *rec=m.tex[0][id].record?m.tex[0][id].record:m.tex[1][id].record;visit(id,rec?rec:lookup(id));track(id);}
                 if(phase==slices-1){size_t w=0;for(size_t i=0;i<m.nn_list.size();i++){const uint32_t id=m.nn_list[i];if(m.nn[id])m.nn_list[w++]=id;}m.nn_list.resize(w);}}
             // (also after a sliced per-frame check: it visits only part of the list, the rest still needs its layouts)
@@ -4335,8 +4356,8 @@ void sync(VkCommandBuffer cmd,bool compute){
     // only when the mirror was current before them and the submission did not end meanwhile.
     if(tex_dirty || slot_serial==s0){m.check_gen=memo_check_gen;m.images_epoch=images_epoch;}
     const uint64_t dt=timing_clock()-t0;walk_ns+=dt;
-    if(syncs<=4 || (syncs&255)==0)xbg_logf("NVN bindless sync #%llu (full walks %llu: views %llu table %llu erased-log %llu n %llu reg-log %llu created-log %llu first %llu; incremental %llu) slot=%u writes=%zu (tex total %llu, samplers total %llu, shape-less %llu, dead %llu, lazy-null %llu, fast %llu) tex_pool=%d samp_pool=%d registered=%zu/%zu %.2f ms (all syncs %.1f ms); ubo handles %llu (unreadable %llu, unregistered %llu) ssbo %llu (size from ubo %llu, pool rest %llu, null %llu); unmapped guest reads %llu",
-        (unsigned long long)syncs,(unsigned long long)full_walks,(unsigned long long)why_walk[0],(unsigned long long)why_walk[1],(unsigned long long)why_walk[2],(unsigned long long)why_walk[3],(unsigned long long)why_walk[4],(unsigned long long)why_walk[5],(unsigned long long)why_walk[6],(unsigned long long)inc_syncs,slot_index,writes.size(),(unsigned long long)tex_writes,(unsigned long long)samp_writes,(unsigned long long)shape_null,(unsigned long long)dead,(unsigned long long)lazy_null,(unsigned long long)visit_fast,state.texture_pool.n,state.sampler_pool.n,tt->size(),stab->size(),dt/1e6,walk_ns/1e6,
+    if(syncs<=4 || (syncs&255)==0)xbg_logf("NVN bindless sync #%llu (full walks %llu: views %llu table %llu erased-log %llu n %llu reg-log %llu created-log %llu first %llu; incremental %llu) slot=%u writes=%zu (tex total %llu, samplers total %llu, shape-less %llu, dead %llu, lazy-null %llu, fast %llu, quiet %llu) tex_pool=%d samp_pool=%d registered=%zu/%zu %.2f ms (all syncs %.1f ms); ubo handles %llu (unreadable %llu, unregistered %llu) ssbo %llu (size from ubo %llu, pool rest %llu, null %llu); unmapped guest reads %llu",
+        (unsigned long long)syncs,(unsigned long long)full_walks,(unsigned long long)why_walk[0],(unsigned long long)why_walk[1],(unsigned long long)why_walk[2],(unsigned long long)why_walk[3],(unsigned long long)why_walk[4],(unsigned long long)why_walk[5],(unsigned long long)why_walk[6],(unsigned long long)inc_syncs,slot_index,writes.size(),(unsigned long long)tex_writes,(unsigned long long)samp_writes,(unsigned long long)shape_null,(unsigned long long)dead,(unsigned long long)lazy_null,(unsigned long long)visit_fast,(unsigned long long)recheck_quiet,state.texture_pool.n,state.sampler_pool.n,tt->size(),stab->size(),dt/1e6,walk_ns/1e6,
         (unsigned long long)handle_reads,(unsigned long long)handle_misses,(unsigned long long)unregistered,(unsigned long long)ssbo_reads,(unsigned long long)ssbo_from_ubo,(unsigned long long)ssbo_from_pool,(unsigned long long)ssbo_null,(unsigned long long)guest_dead);
 }
 // Device shutdown: the images themselves go with the image cache.
