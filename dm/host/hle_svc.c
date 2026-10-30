@@ -731,62 +731,71 @@ static uint64_t *g_jobslot_skips;
 // CNTVCT} to a host ring (lock-free: ldadd on the ring index, x16 / x17 only, which a bl may clobber anyway) and branches on to
 // the SDK function with the caller's lr. The thread dump prints the entries of the semaphores blocked threads wait on: who
 // should have woken whom (30.10: the main thread waited 51 s on a job-wait slot nobody released).
-#define JT_N 1048576
-typedef struct { uint64_t sem, tp, site, tick; } jt_ev_t;
-static struct { uint64_t idx; jt_ev_t ev[JT_N]; } g_jt;
-static const uint64_t jt_sites[] = {0x2d155ac, 0x2d15a38, 0x2d15a50, 0x2d15a64, 0x2d16134, 0x2d162ec, 0x2d16374, 0x2d16a0c, 0x2d16b20, 0x2d16b30, 0x2d16b70, 0x2d17578, 0x2d17588,
-                                    0x2d16458, 0x2d1c168, 0x2d1c3f4};   // + TryAcquire of the counter wait, the workers' sleeps
-enum { JT_SITES = sizeof jt_sites / sizeof *jt_sites };
-void dm_jobtrace_dump(uint64_t (*want)[2], int nwant) {   // want[i] = {semaphore address, thread handle}; nwant 0: the last 48 only
+#define JT_N 262144
+typedef struct { uint64_t sem, tp, lr, arg, tick, fn, pad[2]; } jt_ev_t;   // 64 bytes
+static struct { uint64_t idx; uint64_t pad[7]; jt_ev_t ev[JT_N]; } g_jt;   // entries start at +64
+static const char *const jt_names[] = {"Acquire", "TryAcquire", "TimedAcquire", "Release"};
+static uint64_t g_jt_main_base;
+void dm_jobtrace_dump(uint64_t (*want)[2], int nwant) {   // want[i] = {semaphore address, thread handle}
     uint64_t n = __atomic_load_n(&g_jt.idx, __ATOMIC_ACQUIRE); if (!n) return;
     uint64_t lo = n > JT_N ? n - JT_N : 0, last = g_jt.ev[(n - 1) & (JT_N - 1)].tick, frq = 0; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq)); if (!frq) frq = 19200000;
-    fprintf(stderr, "[dm] job trace: %llu semaphore calls (site main+offset, x20 = waits: slot / misc, releases: the count released, ms before the last)\n", (unsigned long long)n);
+    fprintf(stderr, "[dm] job trace: %llu nn::os semaphore calls from main (caller main+offset, arg = release count / timeout ns, ms before the last)\n", (unsigned long long)n);
     for (int i = 0; i < nwant; i++) { int c = 0;
-        fprintf(stderr, "[dm] job trace sem %#llx (thread %#llx waits):\n", (unsigned long long)want[i][0], (unsigned long long)want[i][1]);
-        for (uint64_t k = n; k > lo && c < 32; k--) { jt_ev_t *e = &g_jt.ev[(k - 1) & (JT_N - 1)]; if (e->sem != want[i][0]) continue; c++;
-            fprintf(stderr, "[dm]   -%.3f ms tp=%#llx main+%#llx x20=%#llx\n", (double)(last - e->tick) * 1000.0 / (double)frq, (unsigned long long)e->tp, (unsigned long long)jt_sites[(e->site & 0xffff) % JT_SITES], (unsigned long long)(e->site >> 16)); } }
-    fprintf(stderr, "[dm] job trace last 48:\n");
-    for (uint64_t k = n; k > lo && k + 48 > n; k--) { jt_ev_t *e = &g_jt.ev[(k - 1) & (JT_N - 1)];
-        fprintf(stderr, "[dm]   -%.3f ms sem=%#llx tp=%#llx main+%#llx x20=%#llx\n", (double)(last - e->tick) * 1000.0 / (double)frq, (unsigned long long)e->sem, (unsigned long long)e->tp, (unsigned long long)jt_sites[(e->site & 0xffff) % JT_SITES], (unsigned long long)(e->site >> 16)); }
+        for (uint64_t k = n; k > lo && c < 40; k--) { jt_ev_t *e = &g_jt.ev[(k - 1) & (JT_N - 1)]; if (e->sem != want[i][0]) continue;
+            if (!c++) fprintf(stderr, "[dm] job trace sem %#llx (thread %#llx waits):\n", (unsigned long long)want[i][0], (unsigned long long)want[i][1]);
+            fprintf(stderr, "[dm]   -%.3f ms tp=%#llx %s from main+%#llx arg=%#llx\n", (double)(last - e->tick) * 1000.0 / (double)frq, (unsigned long long)e->tp, jt_names[e->fn & 3], (unsigned long long)(e->lr - g_jt_main_base), (unsigned long long)e->arg); } }
+    fprintf(stderr, "[dm] job trace last 32:\n");
+    for (uint64_t k = n; k > lo && k + 32 > n; k--) { jt_ev_t *e = &g_jt.ev[(k - 1) & (JT_N - 1)];
+        fprintf(stderr, "[dm]   -%.3f ms sem=%#llx tp=%#llx %s from main+%#llx arg=%#llx\n", (double)(last - e->tick) * 1000.0 / (double)frq, (unsigned long long)e->sem, (unsigned long long)e->tp, jt_names[e->fn & 3], (unsigned long long)(e->lr - g_jt_main_base), (unsigned long long)e->arg); }
 }
+// [ETERNAL] Every nn::os semaphore call of main goes through its PLT stub (adrp x16 / ldr x17 / br x17 over a GOT slot): the GOT slots
+// of Acquire / TryAcquire / TimedAcquire / ReleaseSemaphore point to host-made trampolines (x16 / x17 only, which a PLT call may
+// clobber anyway) that append {semaphore, thread pointer, caller lr, x1, CNTVCT, function} and jump on to the SDK function.
 static void eternal_jobtrace_patch(module_t *m) {
     const char *e = getenv("DM_JOBTRACE"); if (e && *e == '0') { LOG("[patch] job trace: DM_JOBTRACE=0, not patched"); return; }
-    uint8_t *b = (uint8_t *)m->base; const uint64_t tramp0 = 0x356eb60, tsz = 18 * 4;   // after the render-acquire trampoline (0x356eb40..+16)
-    if (tramp0 + JT_SITES * tsz > 0x356f000) { LOG("[patch] job trace: no room"); return; }
-    uint32_t target[JT_SITES];
-    for (int i = 0; i < JT_SITES; i++) { uint32_t w = *(uint32_t *)(b + jt_sites[i]);
-        if ((w >> 26) != 0x25) { LOG("[patch] job trace: main+%#llx = %08x is not a bl: not patched", (unsigned long long)jt_sites[i], w); return; }
-        int32_t imm = (int32_t)(w << 6) >> 6; target[i] = (uint32_t)(jt_sites[i] + (int64_t)imm * 4);
-        if (target[i] != 0x356cf50 && target[i] != 0x356cf60 && target[i] != 0x356dd40 && target[i] != 0x356dd50) { LOG("[patch] job trace: main+%#llx calls %#x, not a semaphore function: not patched", (unsigned long long)jt_sites[i], target[i]); return; } }
-    for (uint64_t k = 0; k < JT_SITES * tsz / 4; k++) if (((uint32_t *)(b + tramp0))[k]) { LOG("[patch] job trace: main+%#llx not free", (unsigned long long)tramp0); return; }
-    uintptr_t pg = (uintptr_t)getpagesize(); const uint64_t ring = (uint64_t)(uintptr_t)&g_jt;
-    for (int i = 0; i < JT_SITES; i++) mprotect((void *)((uintptr_t)(b + jt_sites[i]) & ~(pg - 1)), pg, PROT_READ | PROT_WRITE);
-    for (uintptr_t a = (uintptr_t)(b + tramp0) & ~(pg - 1); a < (uintptr_t)(b + tramp0 + JT_SITES * tsz); a += pg) mprotect((void *)a, pg, PROT_READ | PROT_WRITE);
-    for (int i = 0; i < JT_SITES; i++) {
-        const uint64_t t = tramp0 + (uint64_t)i * tsz; uint32_t *c = (uint32_t *)(b + t);
-        c[0]  = 0x58000000u | (16u << 5) | 16;               // ldr x16, ring            (literal at +64)
-        c[1]  = 0xD2800031u;                                 // movz x17, #1
-        c[2]  = 0xF8310211u;                                 // ldadd x17, x17, [x16]    x17 = old index
-        c[3]  = 0x92404E31u;                                 // and x17, x17, #0xfffff   (JT_N - 1)
-        c[4]  = 0x91002210u;                                 // add x16, x16, #8         first entry
-        c[5]  = 0x8B111610u;                                 // add x16, x16, x17, lsl #5
-        c[6]  = 0xF9000200u;                                 // str x0, [x16]            semaphore
-        c[7]  = 0xD53BD051u;                                 // mrs x17, tpidr_el0
-        c[8]  = 0xF9000611u;                                 // str x17, [x16, #8]
-        c[9]  = 0xD2800011u | ((uint32_t)i << 5);            // movz x17, #site
-        c[10] = target[i] == 0x356cf60 ? 0xAA014231u : 0xAA144231u;   // orr x17, x17, x1 (Release: the count) / x20 (waits: slot), lsl #16
-        c[11] = 0xF9000A11u;                                 // str x17, [x16, #16]
-        c[12] = 0xD53BE051u;                                 // mrs x17, cntvct_el0
-        c[13] = 0xF9000E11u;                                 // str x17, [x16, #24]
-        c[14] = 0x14000000u | (uint32_t)(((target[i] - (t + 56)) >> 2) & 0x3FFFFFF);   // b <semaphore function> (lr = call site + 4)
-        c[15] = 0xD503201Fu;                                 // nop (aligns the literal)
-        c[16] = (uint32_t)ring; c[17] = (uint32_t)(ring >> 32);
-        *(uint32_t *)(b + jt_sites[i]) = 0x94000000u | (uint32_t)(((t - jt_sites[i]) >> 2) & 0x3FFFFFF);   // bl tramp
+    uint8_t *b = (uint8_t *)m->base; g_jt_main_base = (uint64_t)(uintptr_t)b;
+    static const uint64_t stubs[4] = {0x356cf50, 0x356dd50, 0x356dd40, 0x356cf60};   // Acquire, TryAcquire, TimedAcquire, Release
+    uint32_t *code = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (code == MAP_FAILED) { LOG("[patch] job trace: mmap errno %d", errno); return; }
+    const uint64_t ring = (uint64_t)(uintptr_t)&g_jt; uintptr_t pg = (uintptr_t)getpagesize(); int done = 0;
+    for (int f = 0; f < 4; f++) {
+        const uint32_t *st = (const uint32_t *)(b + stubs[f]);
+        if ((st[0] & 0x9F00001Fu) != 0x90000010u || (st[1] & 0xFFC003FFu) != 0xF9400211u) { LOG("[patch] job trace: main+%#llx is not adrp x16 / ldr x17 (%08x %08x)", (unsigned long long)stubs[f], st[0], st[1]); continue; }
+        int64_t imm = ((int64_t)((st[0] >> 5) & 0x7FFFF) << 2 | ((st[0] >> 29) & 3)) << 12; imm = (imm << 31) >> 31;   // 33-bit signed
+        uint64_t *slot = (uint64_t *)((((uintptr_t)st) & ~(uintptr_t)0xFFF) + imm + ((st[1] >> 10) & 0xFFF) * 8);
+        uint32_t *c = code + f * 32;
+        c[0]  = 0x58000000u | (24u << 5) | 16;   // ldr x16, ring      (c[24])
+        c[1]  = 0xD2800031u;                     // movz x17, #1
+        c[2]  = 0xF8310211u;                     // ldadd x17, x17, [x16]
+        c[3]  = 0x92404631u;                     // and x17, x17, #0x3ffff   (JT_N - 1)
+        c[4]  = 0x91010210u;                     // add x16, x16, #64        first entry
+        c[5]  = 0x8B111A10u;                     // add x16, x16, x17, lsl #6
+        c[6]  = 0xF9000200u;                     // str x0, [x16]
+        c[7]  = 0xD53BD051u;                     // mrs x17, tpidr_el0
+        c[8]  = 0xF9000611u;                     // str x17, [x16, #8]
+        c[9]  = 0xF9000A1Eu;                     // str x30, [x16, #16]
+        c[10] = 0xF9000E01u;                     // str x1, [x16, #24]
+        c[11] = 0xD53BE051u;                     // mrs x17, cntvct_el0
+        c[12] = 0xF9001211u;                     // str x17, [x16, #32]
+        c[13] = 0xD2800011u | ((uint32_t)f << 5);   // movz x17, #f
+        c[14] = 0xF9001611u;                     // str x17, [x16, #40]
+        c[15] = 0x58000000u | (11u << 5) | 16;   // ldr x16, orig      (c[26])
+        c[16] = 0xD61F0200u;                     // br x16
+        for (int k = 17; k < 24; k++) c[k] = 0xD503201Fu;
+        c[24] = (uint32_t)ring; c[25] = (uint32_t)(ring >> 32);
+        const uint64_t orig = *slot; c[26] = (uint32_t)orig; c[27] = (uint32_t)(orig >> 32);
+        const uintptr_t sp = (uintptr_t)slot & ~(pg - 1);
+        int was_ro = mprotect((void *)sp, pg, PROT_READ | PROT_WRITE);
+        __atomic_store_n(slot, (uint64_t)(uintptr_t)c, __ATOMIC_RELEASE);   // published after the code below is executable
+        (void)was_ro; ++done;
+        __atomic_store_n(slot, orig, __ATOMIC_RELAXED);   // restored until the page is executable
+        c[28] = (uint32_t)((uintptr_t)slot); c[29] = (uint32_t)((uintptr_t)slot >> 32);   // remember the slot (not executed)
     }
-    for (int i = 0; i < JT_SITES; i++) { mprotect((void *)((uintptr_t)(b + jt_sites[i]) & ~(pg - 1)), pg, PROT_READ | PROT_EXEC); sys_icache_invalidate(b + jt_sites[i], 4); }
-    for (uintptr_t a = (uintptr_t)(b + tramp0) & ~(pg - 1); a < (uintptr_t)(b + tramp0 + JT_SITES * tsz); a += pg) mprotect((void *)a, pg, PROT_READ | PROT_EXEC);
-    sys_icache_invalidate(b + tramp0, JT_SITES * tsz);
-    LOG("[patch] job trace: %d job-manager semaphore calls traced via main+%#llx (ring %d)", JT_SITES, (unsigned long long)tramp0, JT_N);
+    if (mprotect(code, 4096, PROT_READ | PROT_EXEC)) { LOG("[patch] job trace: mprotect errno %d", errno); return; }
+    sys_icache_invalidate(code, 4096);
+    for (int f = 0; f < 4; f++) { uint32_t *c = code + f * 32; uint64_t *slot = (uint64_t *)(uintptr_t)((uint64_t)c[28] | (uint64_t)c[29] << 32);
+        if (slot) __atomic_store_n(slot, (uint64_t)(uintptr_t)c, __ATOMIC_RELEASE); }
+    LOG("[patch] job trace: %d nn::os semaphore imports of main hooked through their GOT slots (ring %d)", done, JT_N);
 }
 uint64_t dm_jobslot_skips(void) { return g_jobslot_skips ? __atomic_load_n(g_jobslot_skips, __ATOMIC_RELAXED) : 0; }
 void eternal_runtime_patches(void) {
