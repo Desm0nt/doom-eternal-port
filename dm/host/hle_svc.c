@@ -795,7 +795,7 @@ void dm_hostwrite_dump(uint64_t a, uint64_t n, uint64_t tick0) {
 // the SDK function with the caller's lr. The thread dump prints the entries of the semaphores blocked threads wait on: who
 // should have woken whom (30.10: the main thread waited 51 s on a job-wait slot nobody released).
 #define JT_N 262144
-typedef struct { uint64_t sem, tp, lr, arg, tick, fn, pad[2]; } jt_ev_t;   // 64 bytes
+typedef struct { uint64_t sem, tp, lr, arg, tick, fn, x19, x24; } jt_ev_t;   // 64 bytes
 static struct { uint64_t idx; uint64_t pad[7]; jt_ev_t ev[JT_N]; } g_jt;   // entries start at +64
 static const char *const jt_names[] = {"Acquire", "TryAcquire", "TimedAcquire", "Release"};
 static uint64_t g_jt_main_base;
@@ -807,6 +807,19 @@ void dm_jobtrace_dump(uint64_t (*want)[2], int nwant) {   // want[i] = {semaphor
         for (uint64_t k = n; k > lo && c < 40; k--) { jt_ev_t *e = &g_jt.ev[(k - 1) & (JT_N - 1)]; if (e->sem != want[i][0]) continue;
             if (!c++) fprintf(stderr, "[dm] job trace sem %#llx (thread %#llx waits):\n", (unsigned long long)want[i][0], (unsigned long long)want[i][1]);
             fprintf(stderr, "[dm]   -%.3f ms tp=%#llx %s from main+%#llx arg=%#llx\n", (double)(last - e->tick) * 1000.0 / (double)frq, (unsigned long long)e->tp, jt_names[e->fn & 3], (unsigned long long)(e->lr - g_jt_main_base), (unsigned long long)e->arg); } }
+    // [ETERNAL] a thread blocked in the job wait (main+0x2d16138): its job record (x24 - 0x80: +0 header, +8 waiter / dependency word,
+    // +0x10 function, +0x18 argument) and every traced call from 20 ms before its Acquire to 200 ms after (who submitted / woke what)
+    for (int i = 0; i < nwant; i++) {
+        for (uint64_t k = n; k > lo; k--) { jt_ev_t *e = &g_jt.ev[(k - 1) & (JT_N - 1)]; if (e->sem != want[i][0]) continue;
+            if ((e->fn & 3) != 0 || e->lr - g_jt_main_base != 0x2d16138) break;
+            const uint64_t *r = (const uint64_t *)(uintptr_t)(e->x24 - 0x80);
+            fprintf(stderr, "[dm] job wait of thread %#llx: manager %#llx record %p: %016llx %016llx fn main+%#llx arg %#llx | %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx\n",
+                (unsigned long long)want[i][1], (unsigned long long)e->x19, (const void *)r, (unsigned long long)r[0], (unsigned long long)r[1], (unsigned long long)(r[2] - g_jt_main_base), (unsigned long long)r[3],
+                (unsigned long long)r[4], (unsigned long long)r[5], (unsigned long long)r[6], (unsigned long long)r[7], (unsigned long long)r[8], (unsigned long long)r[9], (unsigned long long)r[10], (unsigned long long)r[11], (unsigned long long)r[12], (unsigned long long)r[13], (unsigned long long)r[14], (unsigned long long)r[15]);
+            const uint64_t t0 = e->tick - frq / 50, t1 = e->tick + frq / 5; int c = 0;
+            for (uint64_t j = lo; j < n && c < 400; j++) { jt_ev_t *x = &g_jt.ev[j & (JT_N - 1)]; if (x->tick < t0 || x->tick > t1) continue; c++;
+                fprintf(stderr, "[dm]   %+.3f ms sem=%#llx tp=%#llx %s from main+%#llx arg=%#llx x19=%#llx x24=%#llx\n", (double)((int64_t)(x->tick - e->tick)) * 1000.0 / (double)frq, (unsigned long long)x->sem, (unsigned long long)x->tp, jt_names[x->fn & 3], (unsigned long long)(x->lr - g_jt_main_base), (unsigned long long)x->arg, (unsigned long long)x->x19, (unsigned long long)x->x24); }
+            break; } }
     fprintf(stderr, "[dm] job trace last 32:\n");
     for (uint64_t k = n; k > lo && k + 32 > n; k--) { jt_ev_t *e = &g_jt.ev[(k - 1) & (JT_N - 1)];
         fprintf(stderr, "[dm]   -%.3f ms sem=%#llx tp=%#llx %s from main+%#llx arg=%#llx\n", (double)(last - e->tick) * 1000.0 / (double)frq, (unsigned long long)e->sem, (unsigned long long)e->tp, jt_names[e->fn & 3], (unsigned long long)(e->lr - g_jt_main_base), (unsigned long long)e->arg); }
@@ -842,9 +855,11 @@ static void eternal_jobtrace_patch(module_t *m) {
         c[12] = 0xF9001211u;                     // str x17, [x16, #32]
         c[13] = 0xD2800011u | ((uint32_t)f << 5);   // movz x17, #f
         c[14] = 0xF9001611u;                     // str x17, [x16, #40]
-        c[15] = 0x58000000u | (11u << 5) | 16;   // ldr x16, orig      (c[26])
-        c[16] = 0xD61F0200u;                     // br x16
-        for (int k = 17; k < 24; k++) c[k] = 0xD503201Fu;
+        c[15] = 0xF9001A13u;                     // str x19, [x16, #48]  the caller's x19 / x24 (job wait main+0x2d16134:
+        c[16] = 0xF9001E18u;                     // str x24, [x16, #56]  the job manager / the job record + 0x80)
+        c[17] = 0x58000000u | (9u << 5) | 16;    // ldr x16, orig      (c[26])
+        c[18] = 0xD61F0200u;                     // br x16
+        for (int k = 19; k < 24; k++) c[k] = 0xD503201Fu;
         c[24] = (uint32_t)ring; c[25] = (uint32_t)(ring >> 32);
         const uint64_t orig = *slot; c[26] = (uint32_t)orig; c[27] = (uint32_t)(orig >> 32);
         const uintptr_t sp = (uintptr_t)slot & ~(pg - 1);

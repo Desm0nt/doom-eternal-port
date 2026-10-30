@@ -424,7 +424,7 @@ static void fill(NpadState *s, uint32_t id, uint32_t style) {
     { int dm_padmode_input_gate(uint64_t *); if (dm_padmode_input_gate(&s->buttons)) s->lx = s->ly = s->rx = s->ry = 0; }   // 手柄 / 触屏切换事务进行中：键和摇杆都不交给游戏；触发切换时按着的键松开前也不交（dm_padmode.c） | Controller / touch switch transaction in progress: neither keys nor sticks are handed to the game; keys held when the switch was triggered are not handed over either until released (dm_padmode.c)
     if (dm_pad_hook) dm_pad_hook(guest_ns(), &s->buttons, &s->lx, &s->ly, &s->rx, &s->ry);
 #ifdef DM_GAME_DOOM
-    { static uint64_t prev; static int n; if (s->buttons != prev && n++ < 40) LOG("[input] npad %u style %#x buttons %#llx", id, style, (unsigned long long)s->buttons); prev = s->buttons; }
+    { static uint64_t prev; static int n; if (s->buttons != prev && n++ < 400) LOG("[input] npad %u style %#x buttons %#llx", id, style, (unsigned long long)s->buttons); prev = s->buttons; }
 #endif
     { uint64_t dm_runeword_pad_filter(uint64_t); s->buttons = dm_runeword_pad_filter(s->buttons); }   // 手柄模式符文之语清单开着时十字键 / A / B / L / R 归清单（dm_runeword.c） | While the runeword list is open in controller mode, the D-pad / A / B / L / R belong to the list (dm_runeword.c)
     { uint64_t dm_padmode_page_filter(uint64_t); s->buttons = dm_padmode_page_filter(s->buttons); }   // 手柄模式我们自己的页（自定义页等）开着时，页声明的键归页（dm_padmode.c） | While one of our own pages (the Custom page etc.) is open in controller mode, the buttons the page declares belong to the page (dm_padmode.c)
