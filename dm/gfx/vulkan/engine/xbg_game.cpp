@@ -5907,8 +5907,15 @@ bool gpu_indirect_try(const xbg_indirect &p,bool single){
     if(!single){if(count_gpu){if(!pending_view(p.count_address,4,4,view)){++gpu_indirect_fallbacks;return false;}count_b=view;}else count_b=snapshot(p.count_address,4);gi.count=&count_b;}
     if(p.index_type>0){
         if(index_gpu){if(!pending_tail(p.index_address,view)){++gpu_indirect_fallbacks;return false;}index_b=view;}
-        else{size_t avail=std::min<size_t>(command_available(reinterpret_cast<const uint8_t*>(p.index_address)),8u<<20);
+        else{size_t avail=command_available(reinterpret_cast<const uint8_t*>(p.index_address));
             if(uint64_t t=zc::tail(p.index_address))avail=std::min<size_t>(avail,size_t(t));
+            // [ETERNAL] The GPU picks firstIndex / count, so only the whole registered storage after the index address bounds what
+            // the draw can read. That used to be cut to 8 MiB silently (the level's index arena is 18 MiB): indices past the cut
+            // came from unrelated stream memory. Over the cap the draw now takes the CPU path (it syncs for the GPU arguments and
+            // reads the exact range). DM_GFX_GPU_INDEX_CAP_MB (default 8) sets the cap, DM_GFX_GPU_INDEX_STRICT=0 the old cut.
+            static const size_t cap=[]{const char *e=getenv("DM_GFX_GPU_INDEX_CAP_MB");long long v=e?atoll(e):8;return size_t(std::max(1ll,std::min(v,1024ll)))<<20;}();
+            static const bool strict=[]{const char *e=getenv("DM_GFX_GPU_INDEX_STRICT");return !(e && *e=='0');}();
+            if(avail>cap){if(strict){static uint64_t n=0;const uint64_t k=++n;if(!(k&(k-1)))xbg_logf("NVN GPU indirect: guest indices at %#llx have %zu bytes of storage after them, over the %zu MiB snapshot cap: CPU path (%llu)",(unsigned long long)p.index_address,avail,cap>>20,(unsigned long long)k);++gpu_indirect_fallbacks;return false;}avail=cap;}
             // zero-copy: bind the guest indices themselves (a pending result elsewhere in the range is not an index the draw reads)
             static int zc_index=-1;if(zc_index<0){const char *e=getenv("DM_GFX_ZC_INDEX");zc_index=e?atoi(e)!=0:0;}   // binding AHB memory as an indirect draw's index buffer crashed the Adreno driver later (vkCmdBeginRenderPass)
             if(!(zc_index && zc::view(p.index_address,avail&~size_t(3),4,index_b))){snap_no_sync=true;index_b=snapshot(p.index_address,avail);snap_no_sync=false;}}
