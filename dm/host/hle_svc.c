@@ -811,7 +811,7 @@ void dm_jobtrace_dump(uint64_t (*want)[2], int nwant) {   // want[i] = {semaphor
     // +0x10 function, +0x18 argument) and every traced call from 20 ms before its Acquire to 200 ms after (who submitted / woke what)
     for (int i = 0; i < nwant; i++) {
         for (uint64_t k = n; k > lo; k--) { jt_ev_t *e = &g_jt.ev[(k - 1) & (JT_N - 1)]; if (e->sem != want[i][0]) continue;
-            if ((e->fn & 3) != 0 || e->lr - g_jt_main_base != 0x2d16138) break;
+            if ((e->fn & 3) != 0 || e->lr - g_jt_main_base != 0x2d16138) continue;   // the slot semaphore is shared over time (timed counter waits of other threads): the newest job-wait Acquire on it
             const uint64_t *r = (const uint64_t *)(uintptr_t)(e->x24 - 0x80);
             fprintf(stderr, "[dm] job wait of thread %#llx: manager %#llx record %p: %016llx %016llx fn main+%#llx arg %#llx | %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx\n",
                 (unsigned long long)want[i][1], (unsigned long long)e->x19, (const void *)r, (unsigned long long)r[0], (unsigned long long)r[1], (unsigned long long)(r[2] - g_jt_main_base), (unsigned long long)r[3],
