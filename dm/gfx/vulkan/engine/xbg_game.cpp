@@ -3102,6 +3102,34 @@ uint64_t fnv(const std::string &s){uint64_t h=1469598103934665603ull;for(unsigne
 uint64_t module_id(VkShaderModule m){std::lock_guard<std::mutex> l(mu);auto it=ids.find(m);return it==ids.end()?uint64_t(m):it->second;}
 std::unordered_map<uint64_t,std::string> id_keys;
 void register_module(VkShaderModule m,const std::string &key){std::lock_guard<std::mutex> l(mu);uint64_t id=fnv(key);ids[m]=id;id_keys[id]=key;}
+// [ETERNAL] A set-0 layout against the device's descriptor limits (per stage and per set, dynamic buffers included). The warm-up
+// replays layouts recorded in vk-pipeline-list.bin by earlier runs, possibly under another driver with higher limits (VVL
+// PipelineLayoutCreateInfo-descriptorType-03030 / pSetLayouts-03038 on two warm threads: 18 dynamic uniform buffers, limit 16):
+// such a layout is never made live (dyn_mode_for keeps to the limit), so the warm-up drops it. The live path only logs.
+std::atomic<uint64_t> layout_limit_rejects{0};
+bool layout_within_limits(const VkDescriptorSetLayoutBinding *bs,uint32_t n,const char *site){
+    const VkPhysicalDeviceLimits &l=properties.limits;uint64_t dyn_ub=0,dyn_sb=0,set_ub=0,set_sb=0,set_smp=0,set_img=0,set_simg=0;uint64_t st_smp[6]{},st_img[6]{},st_simg[6]{},st_ub[6]{},st_sb[6]{};
+    for(uint32_t i=0;i<n;i++){const VkDescriptorSetLayoutBinding &b=bs[i];const uint64_t c=b.descriptorCount;uint64_t *per=nullptr;uint64_t *set=nullptr;
+        switch(b.descriptorType){
+        case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:dyn_ub+=c;[[fallthrough]];case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:per=st_ub;set=&set_ub;break;
+        case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:dyn_sb+=c;[[fallthrough]];case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:per=st_sb;set=&set_sb;break;
+        case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:for(unsigned s=0;s<6;s++)if(b.stageFlags&(1u<<s))st_smp[s]+=c;set_smp+=c;per=st_img;set=&set_img;break;
+        case VK_DESCRIPTOR_TYPE_SAMPLER:per=st_smp;set=&set_smp;break;
+        case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:per=st_img;set=&set_img;break;
+        case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:per=st_simg;set=&set_simg;break;
+        default:break;}
+        if(per)for(unsigned s=0;s<6;s++)if(b.stageFlags&(1u<<s))per[s]+=c;if(set)*set+=c;}
+    const char *bad=nullptr;uint64_t have=0,lim=0;
+    auto chk=[&](const char *what,uint64_t v,uint64_t m){if(!bad && v>m){bad=what;have=v;lim=m;}};
+    chk("dynamic uniform buffers",dyn_ub,l.maxDescriptorSetUniformBuffersDynamic);chk("dynamic storage buffers",dyn_sb,l.maxDescriptorSetStorageBuffersDynamic);
+    chk("set uniform buffers",set_ub,l.maxDescriptorSetUniformBuffers);chk("set storage buffers",set_sb,l.maxDescriptorSetStorageBuffers);chk("set samplers",set_smp,l.maxDescriptorSetSamplers);
+    chk("set sampled images",set_img,l.maxDescriptorSetSampledImages);chk("set storage images",set_simg,l.maxDescriptorSetStorageImages);
+    for(unsigned s=0;s<6;s++){chk("stage uniform buffers",st_ub[s],l.maxPerStageDescriptorUniformBuffers);chk("stage storage buffers",st_sb[s],l.maxPerStageDescriptorStorageBuffers);
+        chk("stage samplers",st_smp[s],l.maxPerStageDescriptorSamplers);chk("stage sampled images",st_img[s],l.maxPerStageDescriptorSampledImages);chk("stage storage images",st_simg[s],l.maxPerStageDescriptorStorageImages);}
+    if(!bad)return true;
+    const uint64_t k=++layout_limit_rejects;if(k<=16)xbg_logf("NVN layout over device limit (%s): %s %llu > %llu, %u bindings (count %llu)",site,bad,(unsigned long long)have,(unsigned long long)lim,n,(unsigned long long)k);
+    return false;
+}
 struct Rec{std::vector<std::string> keys;std::vector<uint32_t> words;};
 std::vector<Rec> recs;std::unordered_set<std::string> known;std::vector<uint8_t> pending;
 std::unordered_map<std::string,VkPipeline> ready;std::vector<std::thread> threads;std::atomic<bool> stop{false};std::atomic<size_t> next{0};
@@ -3152,7 +3180,9 @@ VkPipelineLayout make_layout(const uint32_t *w,uint32_t n){
     if(sets!=1 || np>16 || r.bad)return VK_NULL_HANDLE;
 #endif
     std::vector<VkPushConstantRange> pr(np);for(auto &x:pr){x.stageFlags=r.u();x.offset=r.u();x.size=r.u();}
-    if(r.bad || r.i!=n)return VK_NULL_HANDLE;VkDescriptorSetLayout sl;if(vkCreateDescriptorSetLayout(cfg.device,&s,nullptr,&sl)!=VK_SUCCESS)return VK_NULL_HANDLE;
+    if(r.bad || r.i!=n)return VK_NULL_HANDLE;
+    if(!layout_within_limits(bs.data(),nb,"warm list"))return VK_NULL_HANDLE;   // [ETERNAL] recorded under other limits: never live here
+    VkDescriptorSetLayout sl;if(vkCreateDescriptorSetLayout(cfg.device,&s,nullptr,&sl)!=VK_SUCCESS)return VK_NULL_HANDLE;
     p.setLayoutCount=1;p.pSetLayouts=&sl;
 #ifdef DM_GAME_ETERNAL
     VkDescriptorSetLayout two[2]={sl,pool_layout};if(sets==2){p.setLayoutCount=2;p.pSetLayouts=two;}
@@ -4455,6 +4485,7 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
     if(found==layout_cache.end()){
         std::vector<VkDescriptorSetLayoutBinding> bindings;
         for(size_t i=0;i+4<=key.size();i+=4){VkDescriptorSetLayoutBinding l{};l.binding=key[i];l.descriptorType=VkDescriptorType(key[i+1]);l.descriptorCount=key[i+2];l.stageFlags=key[i+3];bindings.push_back(l);}
+        warm::layout_within_limits(bindings.data(),uint32_t(bindings.size()),"live");   // [ETERNAL] logged only: no smaller layout for these shaders
         LayoutEntry e;VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};li.bindingCount=bindings.size();li.pBindings=bindings.data();VK(vkCreateDescriptorSetLayout(cfg.device,&li,nullptr,&e.layout));
         VkPipelineLayoutCreateInfo pi{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};pi.setLayoutCount=1;pi.pSetLayouts=&e.layout;
 #ifdef DM_GAME_ETERNAL
