@@ -3857,12 +3857,17 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute);
 // before reading. Not covered: reads through the bindless pool arrays (set 1). DM_GFX_FEEDBACK_COPY=0: off (old shared binding).
 int fb_copy_on=-1;uint64_t fb_snapshots=0,fb_scratch_bytes=0;
 bool fb_on(){if(fb_copy_on<0){const char *e=getenv("DM_GFX_FEEDBACK_COPY");fb_copy_on=e?atoi(e)!=0:1;if(!fb_copy_on)xbg_logf("NVN DM_GFX_FEEDBACK_COPY=0 (same-draw attachment reads share the attachment)");}return fb_copy_on>0;}
-// The draw being built writes `im` as an attachment in mips [base, base+n) x layers [layer, layer+ls)
+// The written attachments of the draw whose descriptors are being built (fb_begin, once per descriptors() call; an image not
+// made yet is looked up again when asked), and whether it writes `im` in mips [base, base+n) x layers [layer, layer+ls)
+struct FbTarget{const tex_t *t;uint32_t level,layer;Image *im;};FbTarget fb_targets[9];unsigned fb_count=0;
+void fb_begin(bool compute){fb_count=0;if(compute || !fb_on())return;
+    auto add=[](const tex_t *t,const view_t *v){if(t && t->serial)fb_targets[fb_count++]={t,uint32_t(v&&v->set_levels?v->base_level:0),uint32_t(v&&v->set_layers?v->min_layer:0),find_image(t->serial)};};
+    for(int i=0;i<state.rt.n && i<8;i++)if(state.rt.color[i] && ((state.mask.mask>>(4*i))&15))add(state.rt.color[i],state.rt.has_cview[i]?&state.rt.cview[i]:nullptr);
+    if(state.rt.depth && ((state.ds.dt && state.ds.dw) || state.ds.st))add(state.rt.depth,state.rt.has_dview?&state.rt.dview:nullptr);}
 bool fb_written(const Image &im,uint32_t base,uint32_t n,uint32_t layer,uint32_t ls){
-    auto hit=[&](const tex_t *t,const view_t *v){if(!t || !t->serial || find_image(t->serial)!=&im)return false;
-        const uint32_t lv=v&&v->set_levels?v->base_level:0,ly=v&&v->set_layers?v->min_layer:0;return lv>=base && lv-base<n && ly>=layer && ly-layer<ls;};
-    for(int i=0;i<state.rt.n && i<8;i++)if(state.rt.color[i] && ((state.mask.mask>>(4*i))&15) && hit(state.rt.color[i],state.rt.has_cview[i]?&state.rt.cview[i]:nullptr))return true;
-    return state.rt.depth && ((state.ds.dt && state.ds.dw) || state.ds.st) && hit(state.rt.depth,state.rt.has_dview?&state.rt.dview:nullptr);
+    for(unsigned i=0;i<fb_count;i++){FbTarget &x=fb_targets[i];if(!x.im)x.im=find_image(x.t->serial);   // pointers compared only, never followed
+        if(x.im==&im && x.level>=base && x.level-base<n && x.layer>=layer && x.layer-layer<ls)return true;}
+    return false;
 }
 std::map<std::array<uint64_t,6>,Image*> fb_scratch;   // never freed: bounded by the shapes and bindings that read their own target
 Image &fb_snapshot(Image &im,const view_t *v,VkCommandBuffer cmd,const char *shader,uint32_t slot){
@@ -4461,7 +4466,7 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
 #ifdef DM_GAME_ETERNAL
         if(!in_descriptors){desc_serial0=slot_serial;desc_abandoned=false;desc_chained.clear();}   // [ETERNAL] desc_abandon's reference point
 #endif
-        ++in_descriptors;}~InDesc(){--in_descriptors;}}in_desc_scope;storage_images_bound.clear();
+        ++in_descriptors;}~InDesc(){--in_descriptors;}}in_desc_scope;storage_images_bound.clear();fb_begin(compute);   // [ETERNAL] same-draw feedback targets
 #ifdef DM_GAME_ETERNAL
     if(bindless::uses(compute))bindless::sync(commands.command,compute);   // before the memo: a memo hit binds set 1 too
     if(DESC_ABANDON(out))return;   // [ETERNAL] the sync's get_image ended the submission
