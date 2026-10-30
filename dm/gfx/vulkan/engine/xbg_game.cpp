@@ -5254,7 +5254,11 @@ Descriptors &descriptors_stable(Commands &c,bool compute){
 // as a difference between the two runs.
 struct GsBypassRec{uint64_t ibuf=0;int32_t itype=0,count=0,base_vertex=0;uint64_t serial=0;};
 std::unordered_map<uint64_t,GsBypassRec> gs_bypass;uint64_t gs_bypass_hits=0,gs_bypass_records=0;
-inline bool gs_bypass_on(){static const bool on=[]{const char *e=getenv("DM_GFX_GSCULL_BYPASS");const bool v=e && *e=='1';if(v)xbg_logf("NVN DM_GFX_GSCULL_BYPASS=1: shading passes draw the pre-pass index lists, not the GS-compacted ones");return v;}();return on;}
+// DM_GFX_GSCULL_BYPASS=2 also draws the depth-only culling pre-pass draws (no fragment shader) without their geometry shader: the
+// GS only passes gl_in[].gl_Position through for the triangles its tests keep, so every triangle reaches the depth buffer (level
+// holes 30.10: floors / walls missing from the pre-pass depth, so the shading passes' EQUAL test dropped them too).
+inline int gs_bypass_mode(){static const int m=[]{const char *e=getenv("DM_GFX_GSCULL_BYPASS");const int v=e?atoi(e):0;if(v)xbg_logf("NVN DM_GFX_GSCULL_BYPASS=%d: shading passes draw the pre-pass index lists%s",v,v>=2?"; depth-only pre-pass draws run without the culling GS":"");return v;}();return m;}
+inline bool gs_bypass_on(){return gs_bypass_mode()>0;}
 void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instances=1,uint32_t first_instance=0,const GpuIndirect *gi=nullptr){
     if(missing_program){if(!(missing_program_skips++&(missing_program_skips-1)))xbg_logf("draws/dispatches skipped for missing shader bundles: %llu",(unsigned long long)missing_program_skips);return;}
 #ifdef DM_GAME_ETERNAL
@@ -5275,7 +5279,8 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
             state.shader[3] && s0.address?int(overlaps_pending(at,20)):-1);}
     if(gs_bypass_on() && !gi && indexed && state.shader[3] && gscull_key(state.shader[3]->key)){const NVNbufferRange &u=state.ub[2][1],&s0=state.sb[2][0];
         if(u.address && s0.address && u.size>=8){const uint32_t obj=reinterpret_cast<const uint32_t*>(uintptr_t(u.address))[1]&16383u;
-            GsBypassRec &r=gs_bypass[s0.address+uint64_t(obj)*20];r.ibuf=indexed->ibuf;r.itype=indexed->itype;r.count=count;r.base_vertex=indexed->base_vertex;r.serial=stats.draws.load();++gs_bypass_records;}}
+            GsBypassRec &r=gs_bypass[s0.address+uint64_t(obj)*20];r.ibuf=indexed->ibuf;r.itype=indexed->itype;r.count=count;r.base_vertex=indexed->base_vertex;r.serial=stats.draws.load();++gs_bypass_records;}
+        if(gs_bypass_mode()>=2 && !state.shader[4] && !gs_passthru.saved){gs_passthru.saved=state.shader[3];state.shader[3]=nullptr;static uint64_t dropped=0;if(!(dropped&(dropped+1)))xbg_logf("NVN GS-cull bypass: depth-only pre-pass draws without the culling GS: %llu",(unsigned long long)dropped+1);++dropped;}}
     if(draw_log_fp){fprintf(draw_log_fp,"DRAW %u ind=%d vs=%s ps=%s gs=%s count=%d inst=%u rt=",draw_log_n++,gi?(gi->count?2:1):0,state.shader[0]?state.shader[0]->key.c_str():"-",state.shader[4]?state.shader[4]->key.c_str():"-",state.shader[3]?state.shader[3]->key.c_str():"-",count,instances);
         for(int i=0;i<state.rt.n;i++)fprintf(draw_log_fp,"%llu:%#x ",state.rt.color[i]?(unsigned long long)state.rt.color[i]->serial:0ull,state.rt.color[i]?state.rt.color[i]->d.format:0);
         {const NVNbufferRange &u=state.ub[1][1];fprintf(draw_log_fp,"fs_c4=%#llx+%llu ",(unsigned long long)u.address,(unsigned long long)u.size);
