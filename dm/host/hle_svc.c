@@ -937,7 +937,7 @@ static void jobhang_follow(uint64_t *seen, uint8_t *mg, uint64_t *pool, uint64_t
     for (; j < n; j++) { const jt_ev_t *x = &g_jt.ev[j & (JT_N - 1)]; const uint64_t tp = x->tp; int k = 0;
         while (k < JWW_N && g_jww[k].tp && g_jww[k].tp != tp) k++;
         if (k == JWW_N) continue;
-        if ((x->fn & 3) == 0 && (x->lr - g_jt_main_base == 0x2d16138 || x->lr - g_jt_main_base == 0x2d162f0)) {   // job wait / counter wait if (g_jww[k].tp != tp || g_jww[k].tick != x->tick) { int dn = g_jww[k].tp == tp ? g_jww[k].done : 0;
+        if ((x->fn & 3) == 0 && (x->lr - g_jt_main_base == 0x2d16138 || x->lr - g_jt_main_base == 0x2d162f0)) { if (g_jww[k].tp != tp || g_jww[k].tick != x->tick) { int dn = g_jww[k].tp == tp ? g_jww[k].done : 0;
             g_jww[k].tp = tp; g_jww[k].tick = x->tick; g_jww[k].sem = x->sem; g_jww[k].x24 = x->x24; g_jww[k].x19 = x->x19; g_jww[k].done = dn & 2; } }
         else if (g_jww[k].tp == tp) g_jww[k].tick = 0; }
     *seen = n;
