@@ -1665,19 +1665,41 @@ struct Image {
     }
 };
 std::map<uint64_t,std::shared_ptr<Image>> images;
-// Address-ordered index of image storage, rebuilt lazily when images change.
-struct ImageRange {uint64_t begin,end;Image *image;};
-std::vector<ImageRange> image_index;bool image_index_dirty=true;uint64_t image_index_maxlen=0;
+// Address-ordered index of image storage, rebuilt lazily when images are erased.
+// [ETERNAL] One entry per physical Image (aliases under other serials share it: the walk visited such an image once per serial)
+// with one serial that names it (image_owner); a new image is inserted in place and an alias changes nothing, where each of them
+// used to re-sort the whole index on the next walk (9% of cycles in one run). DM_GFX_IMAGE_INDEX_INC=0: the old rebuild per change.
+struct ImageRange {uint64_t begin,end;Image *image;uint64_t serial;};
+std::vector<ImageRange> image_index;bool image_index_dirty=true;uint64_t image_index_maxlen=0,image_index_rebuilds=0;
+bool image_index_inc(){static const bool on=[]{const char *e=getenv("DM_GFX_IMAGE_INDEX_INC");const bool v=!(e && *e=='0');if(!v)xbg_logf("NVN DM_GFX_IMAGE_INDEX_INC=0 (image index rebuilt per change)");return v;}();return on;}
 void rebuild_image_index(){
-    image_index.clear();image_index_maxlen=0;
-    for(auto &e:images){uint64_t b=uintptr_t(e.second->source.mem);if(!b)continue;uint64_t n=e.second->source.L.size;image_index.push_back({b,b+n,e.second.get()});image_index_maxlen=std::max(image_index_maxlen,n);}
-    std::sort(image_index.begin(),image_index.end(),[](const ImageRange &a,const ImageRange &b){return a.begin<b.begin;});image_index_dirty=false;
+    image_index.clear();image_index_maxlen=0;++image_index_rebuilds;std::unordered_set<const Image*> seen;seen.reserve(images.size());
+    for(auto &e:images){uint64_t b=uintptr_t(e.second->source.mem);if(!b)continue;if(image_index_inc() && !seen.insert(e.second.get()).second)continue;uint64_t n=e.second->source.L.size;image_index.push_back({b,b+n,e.second.get(),e.first});image_index_maxlen=std::max(image_index_maxlen,n);}
+    std::stable_sort(image_index.begin(),image_index.end(),[](const ImageRange &a,const ImageRange &b){return a.begin<b.begin;});image_index_dirty=false;
 }
+// A new physical image (CREATE): inserted at its address; an alias of an indexed image needs nothing.
+void image_index_add(uint64_t serial,Image *im){
+    if(image_index_dirty)return;   // the rebuild includes it
+    if(!image_index_inc()){image_index_dirty=true;return;}
+    const uint64_t b=uintptr_t(im->source.mem);if(!b)return;const uint64_t n=im->source.L.size;
+    auto at=std::upper_bound(image_index.begin(),image_index.end(),b,[](uint64_t v,const ImageRange &r){return v<r.begin;});
+    image_index.insert(at,{b,b+n,im,serial});image_index_maxlen=std::max(image_index_maxlen,n);
+}
+void image_index_alias(){if(!image_index_inc())image_index_dirty=true;}
 template<class F> void for_images_overlapping(uint64_t address,uint64_t bytes,F f){
     if(image_index_dirty)rebuild_image_index();
     uint64_t lo=address>image_index_maxlen?address-image_index_maxlen:0;
     auto it=std::lower_bound(image_index.begin(),image_index.end(),lo,[](const ImageRange &r,uint64_t v){return r.begin<v;});
     for(;it!=image_index.end() && it->begin<address+bytes;++it)if(it->end>address)f(*it->image);
+}
+// The images entry that owns `im` (by its index serial; a linear walk of all images only when that serial no longer names it)
+std::map<uint64_t,std::shared_ptr<Image>>::iterator image_owner(Image *im){
+    if(image_index_dirty)rebuild_image_index();
+    const uint64_t b=uintptr_t(im->source.mem);
+    auto it=std::lower_bound(image_index.begin(),image_index.end(),b,[](const ImageRange &r,uint64_t v){return r.begin<v;});
+    for(;it!=image_index.end() && it->begin==b;++it)if(it->image==im){auto f=images.find(it->serial);if(f!=images.end() && f->second.get()==im)return f;break;}
+    for(auto e=images.begin();e!=images.end();++e)if(e->second.get()==im)return e;
+    return images.end();
 }
 // A sampled/storage read inside a draw: barrier only if the image may have been
 // written since the last full barrier, is an attachment of the open pass, or
@@ -2349,7 +2371,7 @@ Image &get_image_slow(const tex_t *t,bool upload){CPU_SCOPE(Image);
         // GPU contents. Serial-only caches would incorrectly re-upload stale CPU
         // bytes when the new object aliases an already-rendered attachment.
         Image *alias=nullptr;for_images_overlapping(uint64_t(uintptr_t(t->mem)),1,[&](Image &c){if(!alias && c.source.mem==t->mem && !memcmp(&c.source.d,&t->d,sizeof(t->d)))alias=&c;});
-        if(alias)for(auto &candidate:images)if(candidate.second.get()==alias){it=images.emplace(t->serial,candidate.second).first;image_index_dirty=true;++memo_check_gen;++memo_bump[3];note_created(t->serial);provenance_image("ALIAS",t,*it->second);break;}
+        if(alias){auto candidate=image_owner(alias);if(candidate!=images.end()){it=images.emplace(t->serial,candidate->second).first;image_index_alias();++memo_check_gen;++memo_bump[3];note_created(t->serial);provenance_image("ALIAS",t,*it->second);}}
     }
     if(it==images.end()){
         need(t->d.samples<=1 || t->d.samples==2 || t->d.samples==4 || t->d.samples==8,"Unsupported texture sample count");
@@ -2379,7 +2401,7 @@ Image &get_image_slow(const tex_t *t,bool upload){CPU_SCOPE(Image);
         VK(vkCreateImage(cfg.device,&ci,nullptr,&p->image));p->create=ci;VkMemoryRequirements r;vkGetImageMemoryRequirements(cfg.device,p->image,&r);
         p->mem_bytes=int64_t(r.size);image_bytes_live+=p->mem_bytes;if(xbg_bc_format_info(t->d.format,&info)==0){p->bc_bytes=p->mem_bytes;p->bc_data=int64_t(t->L.size);bc_image_bytes_live+=p->bc_bytes;bc_data_bytes_live+=p->bc_data;}
         VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};ai.allocationSize=r.size;ai.memoryTypeIndex=memory_type(r.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);VK(vkAllocateMemory(cfg.device,&ai,nullptr,&p->memory));VK(vkBindImageMemory(cfg.device,p->image,p->memory,0));
-        it=images.emplace(t->serial,std::move(p)).first;image_index_dirty=true;++memo_check_gen;++memo_bump[4];note_created(t->serial);provenance_image("CREATE",t,*it->second);
+        it=images.emplace(t->serial,std::move(p)).first;image_index_add(t->serial,it->second.get());++memo_check_gen;++memo_bump[4];note_created(t->serial);provenance_image("CREATE",t,*it->second);
     }
     hit=it->second.get();front.serial=t->serial;front.epoch=images_epoch;front.im=hit;}
     Image &im=*hit;
