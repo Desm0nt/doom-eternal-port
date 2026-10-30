@@ -18,6 +18,7 @@ extern "C" void dm_aperf_present(ANativeWindow*,float);
 #include <mutex>
 #include <atomic>
 #include <condition_variable>
+#include <thread>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -76,6 +77,7 @@ unsigned pin_mask=0;int pin_ab=0;int pin_state=-1;unsigned pin_presents=0,pin_dr
 // pinned cores, the CPUs seen, and the drifts / repair failures so far, so a pin that keeps being undone is visible.
 uint64_t mono_ns(){timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);return uint64_t(ts.tv_sec)*1000000000ull+uint64_t(ts.tv_nsec);}
 uint64_t pin_check_ns=2000000000ull,pin_next_check=0,place_since=0;unsigned place_cpu[32],place_on=0,place_n=0;
+void memory_line();
 void placement_sample(uint64_t now){
     int c=sched_getcpu();if(c>=0 && c<32){++place_cpu[c];if(pin_state>0 && pin_mask>>c&1)++place_on;}++place_n;
     if(!place_since){place_since=now;return;}
@@ -85,6 +87,7 @@ void placement_sample(uint64_t now){
         place_n?place_on*100/place_n:0u,cpus,pin_drifts,pin_failures,(unsigned long long)(pin_check_ns/1000000));
     else __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN placement tid=%d %.0f s presents=%u cpus%s (no pin)",int(gettid()),double(now-place_since)/1e9,place_n,cpus);
     memset(place_cpu,0,sizeof place_cpu);place_on=place_n=0;place_since=now;
+    memory_line();
 }
 unsigned fastest_cores(){
     unsigned best=0,mask=0,present=0;
@@ -105,6 +108,33 @@ void pin_update(){
     // Refused while the app's cpuset lacks the cores (Android moves the app between cpusets, at start for one): the kernel
     // keeps the request and applies it again when the cpuset allows, and the next check retries.
     if(changed || pin_drifts<=4 || (r && pin_failures<=4))__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN pin tid=%d %s mask=%x result=%d errno=%d drifts=%u failures=%u",int(gettid()),want?"pinned":"released",want?pin_mask:0u,r,err,pin_drifts,pin_failures);
+}
+// [ETERNAL] Once a minute (with the placement line), off the present thread: the process's VMA count (and how many are a single
+// 4 KiB page), vm.max_map_count, and the dirty-page tracker's mprotect calls / pages / time / faults since the last line, its
+// mprotect failures and ranges fallen back to always-dirty (when the tracker exports them), and the crash handler's fault loops.
+// On the phone 23.6k VMAs were seen (13.5k single-page AHB mappings): mprotect fails with ENOMEM at vm.max_map_count.
+extern "C" void nvn_dirty_mp_stats(uint64_t *calls,uint64_t *pages,uint64_t *ns) __attribute__((weak));
+extern "C" void nvn_dirty_stats(uint64_t *faults,uint64_t *preps) __attribute__((weak));
+extern "C" void nvn_dirty_mp_errors(uint64_t *errors,int *broken_ranges) __attribute__((weak));
+extern "C" uint64_t crash_fault_loops(void) __attribute__((weak));
+std::atomic<bool> memory_busy{false};
+void memory_line(){
+    if(memory_busy.exchange(true))return;
+    std::thread([]{
+        unsigned vmas=0,single=0;
+        if(FILE *f=fopen("/proc/self/maps","rb")){char line[512];bool head=true;
+            while(fgets(line,sizeof line,f)){
+                if(head){unsigned long long lo=0,hi=0;if(sscanf(line,"%llx-%llx",&lo,&hi)==2){++vmas;if(hi-lo==4096)++single;}}
+                head=strchr(line,'\n')!=nullptr;}   // a line longer than the buffer: its rest is not a new VMA
+            fclose(f);}
+        long max_map=-1;if(FILE *f=fopen("/proc/sys/vm/max_map_count","rb")){if(fscanf(f,"%ld",&max_map)!=1)max_map=-1;fclose(f);}
+        static uint64_t pc,pp,pn,pf;uint64_t c=0,p=0,n=0,fa=0,pr=0,errs=0;int broken=0;
+        if(nvn_dirty_mp_stats)nvn_dirty_mp_stats(&c,&p,&n);if(nvn_dirty_stats)nvn_dirty_stats(&fa,&pr);if(nvn_dirty_mp_errors)nvn_dirty_mp_errors(&errs,&broken);
+        __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","[mem] VMAs=%u (4 KiB: %u) max_map_count=%ld; dirty tracker mprotect calls=%llu (+%llu) pages +%llu time +%.1f ms faults +%llu errors=%llu%s broken ranges=%d; fault loops=%llu",
+            vmas,single,max_map,(unsigned long long)c,(unsigned long long)(c-pc),(unsigned long long)(p-pp),double(n-pn)/1e6,(unsigned long long)(fa-pf),(unsigned long long)errs,nvn_dirty_mp_errors?"":" (n/a)",broken,
+            (unsigned long long)(crash_fault_loops?crash_fault_loops():0));
+        pc=c;pp=p;pn=n;pf=fa;memory_busy=false;
+    }).detach();
 }
 void log_message(void*,const char *text){__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","%s",text);}
 [[noreturn]] void fatal(void*,const char *text){__android_log_print(ANDROID_LOG_FATAL,"dm-vulkan","%s",text);abort();}
