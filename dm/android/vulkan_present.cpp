@@ -117,6 +117,7 @@ extern "C" void nvn_dirty_mp_stats(uint64_t *calls,uint64_t *pages,uint64_t *ns)
 extern "C" void nvn_dirty_stats(uint64_t *faults,uint64_t *preps) __attribute__((weak));
 extern "C" void nvn_dirty_mp_errors(uint64_t *errors,int *broken_ranges) __attribute__((weak));
 extern "C" uint64_t crash_fault_loops(void) __attribute__((weak));
+extern "C" uint64_t dm_jobslot_skips(void) __attribute__((weak));   // [ETERNAL] LoadScreen job-slot trampoline: empty slots skipped
 std::atomic<bool> memory_busy{false};
 void memory_line(){
     if(memory_busy.exchange(true))return;
@@ -130,9 +131,9 @@ void memory_line(){
         long max_map=-1;if(FILE *f=fopen("/proc/sys/vm/max_map_count","rb")){if(fscanf(f,"%ld",&max_map)!=1)max_map=-1;fclose(f);}
         static uint64_t pc,pp,pn,pf;uint64_t c=0,p=0,n=0,fa=0,pr=0,errs=0;int broken=0;
         if(nvn_dirty_mp_stats)nvn_dirty_mp_stats(&c,&p,&n);if(nvn_dirty_stats)nvn_dirty_stats(&fa,&pr);if(nvn_dirty_mp_errors)nvn_dirty_mp_errors(&errs,&broken);
-        __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","[mem] VMAs=%u (4 KiB: %u) max_map_count=%ld; dirty tracker mprotect calls=%llu (+%llu) pages +%llu time +%.1f ms faults +%llu errors=%llu%s broken ranges=%d; fault loops=%llu",
+        __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","[mem] VMAs=%u (4 KiB: %u) max_map_count=%ld; dirty tracker mprotect calls=%llu (+%llu) pages +%llu time +%.1f ms faults +%llu errors=%llu%s broken ranges=%d; fault loops=%llu; job-slot skips=%llu",
             vmas,single,max_map,(unsigned long long)c,(unsigned long long)(c-pc),(unsigned long long)(p-pp),double(n-pn)/1e6,(unsigned long long)(fa-pf),(unsigned long long)errs,nvn_dirty_mp_errors?"":" (n/a)",broken,
-            (unsigned long long)(crash_fault_loops?crash_fault_loops():0));
+            (unsigned long long)(crash_fault_loops?crash_fault_loops():0),(unsigned long long)(dm_jobslot_skips?dm_jobslot_skips():0));
         pc=c;pp=p;pn=n;pf=fa;memory_busy=false;
     }).detach();
 }

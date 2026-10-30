@@ -721,6 +721,8 @@ static void eternal_render_acquire_patch(module_t *m) {
     sys_icache_invalidate(b + sites[0], 4); sys_icache_invalidate(b + sites[1], 4); sys_icache_invalidate(t, sizeof code);
     LOG("[patch] render acquire: main+%#llx / +%#llx WaitEvent(V+0x48) -> TimedWaitEvent %ld ms via main+%#llx", (unsigned long long)sites[0], (unsigned long long)sites[1], ms, (unsigned long long)tramp);
 }
+static uint64_t *g_jobslot_skips;
+uint64_t dm_jobslot_skips(void) { return g_jobslot_skips ? __atomic_load_n(g_jobslot_skips, __ATOMIC_RELAXED) : 0; }
 void eternal_runtime_patches(void) {
     module_t *m = NULL; for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) m = &g_mod[i];
     if (!m || !m->base) return;
@@ -728,17 +730,24 @@ void eternal_runtime_patches(void) {
     const uint64_t call = 0x32b6c8c, tramp = 0x356eae0;   // text ends at 0x356ead0, .rodata starts at 0x356f000
     uint32_t *w = (uint32_t *)(b + call), *t = (uint32_t *)(b + tramp);
     if (m->text_end && m->text_end > tramp) { LOG("[patch] job slot: main text ends at %#llx, not patched", (unsigned long long)m->text_end); return; }
-    static const uint32_t code[] = {
-        0xB5000108u,   //    cbnz x8, call
+    static uint64_t skips_cell;   // host counter the trampoline increments (dm_jobslot_skips, printed by the [mem] line)
+    const uint64_t skips_addr = (uint64_t)(uintptr_t)&skips_cell; g_jobslot_skips = &skips_cell;
+    uint32_t code[] = {
+        0xB5000168u,   //    cbnz x8, call
         0x52A00209u,   //    movz w9, #0x10, lsl #16     (~1M polls, tens of ms)
         0xA9460268u,   // 1: ldp x8, x0, [x19, #0x60]    reload the slot: the poster may still be writing it
-        0xB50000A8u,   //    cbnz x8, call
+        0xB5000108u,   //    cbnz x8, call
         0xD503203Fu,   //    yield
         0x71000529u,   //    subs w9, w9, #1
         0x54FFFF81u,   //    b.ne 1b
-        0xD65F03C0u,   //    ret                         still empty: skip it (nothing is lost: a job is taken before it runs)
+        0x580000E9u,   //    ldr x9, skips               still empty: count the skip (x9 / x10 are free temporaries here)
+        0xD280002Au,   //    movz x10, #1
+        0xF82A012Au,   //    ldadd x10, x10, [x9]
+        0xD65F03C0u,   //    ret                         skip it (nothing is lost: a job is taken before it runs)
         0xA9067E7Fu,   // call: stp xzr, xzr, [x19, #0x60] take the job out of the slot BEFORE running it
         0xD61F0100u,   //    br x8                       (the job returns to the original return address)
+        0xD503201Fu,   //    nop                         (aligns the literal)
+        (uint32_t)skips_addr, (uint32_t)(skips_addr >> 32),   // skips: .quad &skips_cell
     };
     // [ETERNAL] 30.10: the worker cleared the slot AFTER the job (main+0x32b6c90 stp xzr, xzr, [x20]). A job posted while the previous
     // one ran was wiped by that clear: the original then called address 0 (the crash), the skip above lost the job and

@@ -215,7 +215,7 @@ void dm_hle_wake_counts(uint64_t *wakes, uint64_t *skips) { *wakes = __atomic_lo
 // worker asleep): a ring of the lock / condition-variable / wake operations, written under G; svc_thread_dump prints the
 // entries for the addresses the blocked threads wait on. DM_SYNC_LOG=0 turns it off.
 typedef struct { uint64_t ns, a, b; uint32_t tid, v; int32_t r; char op; } sync_ev_t;
-#define SYNC_RING 65536
+#define SYNC_RING 1048576   // ~1 s of a level's lock / cv traffic (1.2M ops over a 2-minute run filled 64K in ~60 ms)
 static sync_ev_t g_sync[SYNC_RING]; static uint64_t g_sync_n; static int g_sync_on = -1;
 static void sync_log(char op, uint64_t a, uint64_t b, uint32_t v, int32_t r);
 static void wake(thr_t *t, int64_t res) {
@@ -250,7 +250,9 @@ static void vcore_enter(thr_t *t) {
     if (best < 0) best = 0;
     t->vcore = best; g_vrun[best]++;
 }
-// [ETERNAL] Horizon core scheduling (DM_CORE_SCHED, default on; 0 = the counting migration above). A Switch core runs one thread
+// [ETERNAL] Horizon core scheduling (DM_CORE_SCHED=1; default off since 30.10 15:20: without preemption inside guest code a
+// thread that holds a core and makes no thread SVC starves the others (main thread: 24k waits of 20 ms in a level), and it did
+// not avoid the TELEPORTING cycle; replaced by signal-based preemption when that lands). A Switch core runs one thread
 // at a time, the highest-priority runnable one whose mask allows it; a thread pinned to one core does not run while a
 // higher-priority thread occupies that core. On the phone every guest thread ran at once on 8 CPUs, so a worker pinned to core 1
 // (prio 45) took the load-screen job next to the prio-43 render / load-screen threads and the three waited on each other (the
@@ -261,7 +263,7 @@ static void vcore_enter(thr_t *t) {
 // (liveness: a spinning holder never reaches an SVC; counted, logged). Host-owned guest threads hold no token.
 static int g_csched = -1; static uint64_t g_csched_max_ns, g_csched_over, g_csched_waits, g_csched_preempts;
 static int csched_on(void) {
-    if (g_csched < 0) { const char *e = getenv("DM_CORE_SCHED"); g_csched = !(e && *e == '0'); e = getenv("DM_CORE_SCHED_MAX_US"); g_csched_max_ns = (uint64_t)(e ? atoi(e) : 20000) * 1000;
+    if (g_csched < 0) { const char *e = getenv("DM_CORE_SCHED"); g_csched = e && *e == '1'; e = getenv("DM_CORE_SCHED_MAX_US"); g_csched_max_ns = (uint64_t)(e ? atoi(e) : 20000) * 1000;
         LOG("[sched] DM_CORE_SCHED=%d (Horizon core tokens, max wait %llu us)", g_csched, (unsigned long long)(g_csched_max_ns / 1000)); }
     return g_csched;
 }
