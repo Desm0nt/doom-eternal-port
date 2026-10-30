@@ -4068,24 +4068,41 @@ struct Owned{Image *im=nullptr;int64_t bytes=0;uint64_t last_exact=0,last_use=0;
 std::unordered_map<uint64_t,Owned> owned;int64_t owned_bytes=0;
 std::vector<uint64_t> exact_stamp,scan_stamp;std::vector<uint8_t> valid;   // per id: submission it was last asked for; registered + live + mirrorable (full walk)
 std::vector<uint32_t> want_exact,want_scan;size_t done_exact=0,done_scan=0;uint64_t want_sub=0;   // this submission's requests, and how far they are served
-uint32_t sub_made=0;int64_t sub_made_bytes=0,want_room=0;std::unordered_set<uint64_t> scanned;   // per submission
-struct Hit{uint64_t stamp=0;std::vector<uint32_t> ids;uint16_t scan=0;};std::unordered_map<uint64_t,Hit> eval_cache;
+uint32_t sub_made=0;int64_t sub_made_bytes=0,want_room=0;std::unordered_map<uint64_t,std::pair<uint64_t,uint64_t>> scanned;   // per submission: key -> scanned range
+// [ETERNAL] eval_cache was keyed by the program, its constant-address words and the bound table ranges, and reused for 64
+// submissions: a table rewritten in place (CPU, OP_UPDATE_UB) kept the ids of its old contents, so a new material's texture was
+// never made resident (null in the mirror). A hit now re-reads every word the evaluation read (`reads`: slot << 24 | word,
+// value, ok << 32) and evaluates again on any difference; an evaluation reading more than 4096 words is kept for its own
+// submission only. Table scans are forgotten when OP_UPDATE_UB writes into a scanned range (ub_written).
+// DM_GFX_BINDLESS_EVAL_CHECK=0: the old range-only key with its 64-submission lifetime and per-submission scans.
+struct Hit{uint64_t stamp=0;std::vector<uint32_t> ids;uint16_t scan=0;bool overflow=false;std::vector<std::pair<uint32_t,uint64_t>> reads;};std::unordered_map<uint64_t,Hit> eval_cache;
+bool eval_check(){static const bool on=[]{const char *e=getenv("DM_GFX_BINDLESS_EVAL_CHECK");const bool v=!(e && *e=='0');if(!v)xbg_logf("NVN DM_GFX_BINDLESS_EVAL_CHECK=0 (bindless id cache by range only)");return v;}();return on;}
+uint64_t eval_stale=0,scan_forgot=0;
 XbgPoolIdxScratch scratch;XbgPoolIdxResult result;
 struct Counters{uint64_t asked_exact=0,asked_scan=0,made=0,made_bytes=0,evicted=0,evicted_bytes=0,over_budget=0,limited=0,unmapped=0,evals=0,cache_hits=0,narrow=0,wide=0,scans=0,scan_words=0,eval_ns=0,given_up=0;}cnt,cnt_total;
 // Reads for the evaluator: a slot's whole bound range is checked against the live pools once per evaluation.
-struct Reader{unsigned ns;uint16_t checked=0,ok=0;};
+struct Reader{unsigned ns;uint16_t checked=0,ok=0;std::vector<std::pair<uint32_t,uint64_t>> *log=nullptr;};
+bool read_word_raw(Reader &r,uint32_t slot,uint32_t word,uint32_t *out);
 bool read_word(void *ctx,uint32_t slot,uint32_t word,uint32_t *out){
-    Reader &r=*static_cast<Reader*>(ctx);if(slot>=16)return false;const NVNbufferRange &u=state.ub[r.ns][slot];
+    Reader &r=*static_cast<Reader*>(ctx);const bool ok=read_word_raw(r,slot,word,out);
+    if(r.log){if(r.log->size()<4096)r.log->push_back({(slot<<24)|(word&0xffffffu),(ok?uint64_t(*out):0)|uint64_t(ok)<<32});else r.log=nullptr;}
+    return ok;
+}
+bool read_word_raw(Reader &r,uint32_t slot,uint32_t word,uint32_t *out){
+    if(slot>=16)return false;const NVNbufferRange &u=state.ub[r.ns][slot];
     if(!u.address || uint64_t(word)*4+4>u.size)return false;
     if(!(r.checked>>slot&1)){r.checked|=uint16_t(1u<<slot);if(guest_ok(u.address,4))r.ok|=uint16_t(1u<<slot);else ++cnt.unmapped;}
     if(!(r.ok>>slot&1) || !guest_ok(u.address+uint64_t(word)*4,4))return false;   // per word: a block may outrun its pool
     memcpy(out,reinterpret_cast<const void*>(uintptr_t(u.address+uint64_t(word)*4)),4);return true;
 }
+// [ETERNAL] OP_UPDATE_UB wrote [a, a+n): scans of tables over it are done again by the next draw that indexes them
+void ub_written(uint64_t a,uint64_t n){if(scanned.empty() || !eval_check())return;
+    for(auto it=scanned.begin();it!=scanned.end();){if(a<it->second.first+it->second.second && it->second.first<a+n){it=scanned.erase(it);++scan_forgot;}else ++it;}}
 void reset_submission(){want_exact.clear();want_scan.clear();done_exact=done_scan=0;want_sub=slot_serial;sub_made=0;sub_made_bytes=0;scanned.clear();}
 // Words of a uniform table as texture ids (u16 halves and the low 20 bits), once per bound range and submission.
 void scan_table(unsigned ns,unsigned slot){
     const NVNbufferRange &u=state.ub[ns][slot];if(!u.address || u.size<4 || valid.size()!=POOL)return;
-    if(!scanned.insert((u.address*31)^u.size^(uint64_t(slot)<<58)).second)return;
+    if(!scanned.emplace((u.address*31)^u.size^(uint64_t(slot)<<58),std::make_pair(u.address,u.size)).second)return;
     const uint64_t words=std::min<uint64_t>(std::min<uint64_t>(u.size,mtl_addr_avail(u.address))/4,conf().scan_words);if(!words || !guest_ok(u.address,words*4)){++cnt.unmapped;return;}
     ++cnt.scans;cnt.scan_words+=words;const uint32_t *p=reinterpret_cast<const uint32_t*>(uintptr_t(u.address));
     for(uint64_t i=0;i<words;i++){const uint32_t v=p[i];const uint32_t c[3]={v&0xfffffu,v&0xffffu,v>>16};
@@ -4110,10 +4127,16 @@ void request(bool compute){
         uint64_t h=uint64_t(uintptr_t(&p))*0x9E3779B97F4A7C15ull^ns;
         for(uint32_t kw:p.key_words){uint32_t v=0;if(!read_word(&rd,kw>>24,kw&0xffffffu,&v))v=0xdeadbeefu;h=(h^v^(uint64_t(kw)<<32))*0x100000001B3ull;}
         for(unsigned s=0;s<16;s++)if(p.table_slots>>s&1){const NVNbufferRange &u=state.ub[ns][s];h=(h^u.address)*0x100000001B3ull;h=(h^u.size^(uint64_t(s)<<56))*0x100000001B3ull;}
-        Hit &hit=eval_cache[h];
-        if(!hit.stamp || slot_serial-hit.stamp>64){   // tables are keyed by range only: re-read them now and then
+        Hit &hit=eval_cache[h];bool stale=!hit.stamp || slot_serial-hit.stamp>64;   // the range key alone: re-read now and then
+        if(!stale && eval_check()){   // the words the evaluation read, as they are now
+            if(hit.overflow)stale=hit.stamp!=slot_serial;
+            else{Reader cr{ns};for(auto &w:hit.reads){uint32_t v=0;const bool ok=read_word_raw(cr,w.first>>24,w.first&0xffffffu,&v);if(((ok?uint64_t(v):0)|uint64_t(ok)<<32)!=w.second){stale=true;break;}}}
+            if(stale)++eval_stale;}
+        if(stale){
             result.ids[0].clear();result.ids[1].clear();result.scan[0]=result.scan[1]=0;result.narrow=result.wide=0;
+            hit.reads.clear();if(eval_check())rd.log=&hit.reads;
             xbg_spirv_poolidx_eval(p,read_word,&rd,scratch,result);++cnt.evals;cnt.narrow+=result.narrow;cnt.wide+=result.wide;
+            hit.overflow=eval_check() && !rd.log;rd.log=nullptr;if(hit.overflow)hit.reads.clear();
             hit.ids.clear();for(auto &v:result.ids)for(uint32_t id:v)if(id && id<POOL)hit.ids.push_back(id);std::sort(hit.ids.begin(),hit.ids.end());hit.ids.erase(std::unique(hit.ids.begin(),hit.ids.end()),hit.ids.end());
             hit.scan=uint16_t(result.scan[0]|result.scan[1]);hit.stamp=slot_serial;}
         else ++cnt.cache_hits;
@@ -4163,10 +4186,10 @@ void sync(VkCommandBuffer cmd,bool compute){
     if(resident && fresh){begin_submission();
         if(cnt_total.made+cnt.made && (slot_serial%conf().log_every)==0){
             int64_t scan_only=0;for(auto &e:owned)if(!e.second.last_exact)scan_only+=e.second.bytes;
-            xbg_logf("NVN bindless resident sub=%llu: owned %zu images %.1f MB (scan-only %.1f MB) of %lld MB | last %u subs: asked %llu exact + %llu scan, made %llu (%.1f MB), evicted %llu (%.1f MB), given up %llu, over budget %llu, per-sub limited %llu, unmapped %llu; evals %llu (cached %llu, accesses narrow %llu wide %llu), table scans %llu (%llu words), %.2f ms",
+            xbg_logf("NVN bindless resident sub=%llu: owned %zu images %.1f MB (scan-only %.1f MB) of %lld MB | last %u subs: asked %llu exact + %llu scan, made %llu (%.1f MB), evicted %llu (%.1f MB), given up %llu, over budget %llu, per-sub limited %llu, unmapped %llu; evals %llu (cached %llu, stale %llu, accesses narrow %llu wide %llu), table scans %llu (%llu words, forgotten %llu), %.2f ms",
                 (unsigned long long)slot_serial,owned.size(),owned_bytes/1048576.0,scan_only/1048576.0,(long long)(conf().budget>>20),conf().log_every,(unsigned long long)cnt.asked_exact,(unsigned long long)cnt.asked_scan,
                 (unsigned long long)cnt.made,cnt.made_bytes/1048576.0,(unsigned long long)cnt.evicted,cnt.evicted_bytes/1048576.0,(unsigned long long)cnt.given_up,(unsigned long long)cnt.over_budget,(unsigned long long)cnt.limited,(unsigned long long)cnt.unmapped,
-                (unsigned long long)cnt.evals,(unsigned long long)cnt.cache_hits,(unsigned long long)cnt.narrow,(unsigned long long)cnt.wide,(unsigned long long)cnt.scans,(unsigned long long)cnt.scan_words,cnt.eval_ns/1e6);
+                (unsigned long long)cnt.evals,(unsigned long long)cnt.cache_hits,(unsigned long long)eval_stale,(unsigned long long)cnt.narrow,(unsigned long long)cnt.wide,(unsigned long long)cnt.scans,(unsigned long long)cnt.scan_words,(unsigned long long)scan_forgot,cnt.eval_ns/1e6);
             cnt_total.made+=cnt.made;cnt_total.evicted+=cnt.evicted;cnt=Counters{};}}
     // Mirror state before this sync makes anything: when only our own creations moved it, the new ids are written one by one.
     const uint64_t epoch=memo_epoch.load();const bool views_moved=m.tex_epoch!=epoch;
@@ -5941,7 +5964,11 @@ void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
             INDLOGK(8,"NVN IND copy src=%#llx dst=%#llx bytes=%llu pend=%d/%d src_words=%s",(unsigned long long)a[0],(unsigned long long)a[1],(unsigned long long)a[2],int(overlaps_pending(a[0],a[2])),int(overlaps_pending(a[1],a[2])),indlog_words(a[0],unsigned(std::min<uint64_t>(a[2]/4,5))).c_str());
             if(gpu_buffer_copy(a[0],a[1],a[2]))break;cpu_access(a[0],a[2],11);if(gscull_mask()&64)cpu_access(a[1],a[2],11);zc::mark(a[1],a[2]);invalidate_cpu_range(a[1],a[2]);memmove(reinterpret_cast<void*>(a[1]),reinterpret_cast<void*>(a[0]),a[2]);break;}
         case OP_UPDATE_UB:{need(n>=16,"Truncated uniform update");uint64_t a[2];memcpy(a,p,16);need(a[0] && a[1]<=n-16,"Invalid uniform update");
-            if(indlog_left && (indlog_mask&16) && a[1]<=64){std::string w;char b[16];for(unsigned i=0;i<a[1]/4 && i<8;i++){uint32_t v;memcpy(&v,p+16+i*4,4);snprintf(b,sizeof b,"%s%x",i?",":"",v);w+=b;}INDLOG("NVN IND ubupdate dst=%#llx bytes=%llu data=%s",(unsigned long long)a[0],(unsigned long long)a[1],w.c_str());}if(gscull_mask()&64)cpu_access(a[0],a[1],11);zc::mark(a[0],a[1]);invalidate_cpu_range(a[0],a[1]);memcpy(reinterpret_cast<void*>(a[0]),p+16,a[1]);break;}
+            if(indlog_left && (indlog_mask&16) && a[1]<=64){std::string w;char b[16];for(unsigned i=0;i<a[1]/4 && i<8;i++){uint32_t v;memcpy(&v,p+16+i*4,4);snprintf(b,sizeof b,"%s%x",i?",":"",v);w+=b;}INDLOG("NVN IND ubupdate dst=%#llx bytes=%llu data=%s",(unsigned long long)a[0],(unsigned long long)a[1],w.c_str());}if(gscull_mask()&64)cpu_access(a[0],a[1],11);zc::mark(a[0],a[1]);invalidate_cpu_range(a[0],a[1]);memcpy(reinterpret_cast<void*>(a[0]),p+16,a[1]);
+#ifdef DM_GAME_ETERNAL
+            bindless::ub_written(a[0],a[1]);
+#endif
+            break;}
         case OP_SET_RT:state.rt=payload<p_set_rt>(p,n);break;
         case OP_CLEAR_COLOR:{auto a=payload<p_clear_color>(p,n);clear_attachment(&a,nullptr);break;}
         case OP_COUNT_+9:{auto a=payload<xbg_typed_clear>(p,n);clear_attachment(&a.color,nullptr,a.scalar);break;}
