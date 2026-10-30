@@ -797,7 +797,7 @@ void dm_hostwrite_dump(uint64_t a, uint64_t n, uint64_t tick0) {
 #define JT_N 262144
 typedef struct { uint64_t sem, tp, lr, arg, tick, fn, x19, x24; } jt_ev_t;   // 64 bytes
 static struct { uint64_t idx; uint64_t pad[7]; jt_ev_t ev[JT_N]; } g_jt;   // entries start at +64
-static const char *const jt_names[] = {"Acquire", "TryAcquire", "TimedAcquire", "Release", "Push", "Pop", "?", "?"};
+static const char *const jt_names[] = {"Acquire", "TryAcquire", "TimedAcquire", "Release", "Push", "Pop", "Run", "RunPar"};
 static uint64_t g_jt_main_base;
 void dm_jobtrace_dump(uint64_t (*want)[2], int nwant) {   // want[i] = {semaphore address, thread handle}
     uint64_t n = __atomic_load_n(&g_jt.idx, __ATOMIC_ACQUIRE); if (!n) return;
@@ -844,19 +844,23 @@ void dm_jobtrace_dump(uint64_t (*want)[2], int nwant) {   // want[i] = {semaphor
 // 30.10: main waited on a job that was in no queue and never ran: who took it?
 static void eternal_queuetrace_patch(module_t *m) {
     uint8_t *b = (uint8_t *)m->base; const uint64_t tramp0 = 0x356eb60, tsz = 24 * 4;
-    static const struct { uint64_t site; uint32_t word; int job, slot, mgr, prio, fn; } h[3] = {
+    enum { NH = 5 };
+    static const struct { uint64_t site; uint32_t word; int job, slot, mgr, prio, fn; } h[NH] = {
         {0x2d139d8, 0x52803008u, 22, 24, 19, 20, 4},   // submit: x22 value, x24 slot, x19 manager, x20 priority
         {0x2d151f0, 0x52803008u, 21, 24, 20, 19, 4},   // push:   x21 value, x24 slot, x20 manager, x19 priority
         {0x2d1bfe4, 0xD378FC48u,  2, 20, 19, 22, 5},   // pop:    x2 value,  x20 slot, x19 manager, x22 priority
+        // the executor (main+0x2d1ad28, entry 0 of the manager's executor table): its record (x28 = [ctx + 8] + index * 128 - 0x80)
+        {0x2d1ad74, 0xA9410388u, 27, 28, 23, 22, 6},   // simple job, before fn(arg): x27 value, x28 record, x23 context
+        {0x2d1adc4, 0x394012D4u,  2, 28, 23, 22, 7},   // header & 3 != 0 (parallel job): x2 value, x28 record, x23 context
     };
-    for (int i = 0; i < 3; i++) if (*(uint32_t *)(b + h[i].site) != h[i].word) { LOG("[patch] queue trace: main+%#llx = %08x, not the expected build", (unsigned long long)h[i].site, *(uint32_t *)(b + h[i].site)); return; }
-    for (uint64_t k = 0; k < 3 * tsz / 4; k++) if (((uint32_t *)(b + tramp0))[k]) { LOG("[patch] queue trace: main+%#llx not free", (unsigned long long)tramp0); return; }
-    if (tramp0 + 3 * tsz > 0x356f000) return;
+    for (int i = 0; i < NH; i++) if (*(uint32_t *)(b + h[i].site) != h[i].word) { LOG("[patch] queue trace: main+%#llx = %08x, not the expected build", (unsigned long long)h[i].site, *(uint32_t *)(b + h[i].site)); return; }
+    for (uint64_t k = 0; k < NH * tsz / 4; k++) if (((uint32_t *)(b + tramp0))[k]) { LOG("[patch] queue trace: main+%#llx not free", (unsigned long long)tramp0); return; }
+    if (tramp0 + NH * tsz > 0x356f000) return;
     uintptr_t pg = (uintptr_t)getpagesize(); const uint64_t ring = (uint64_t)(uintptr_t)&g_jt;
-    for (int i = 0; i < 3; i++) mprotect((void *)((uintptr_t)(b + h[i].site) & ~(pg - 1)), pg, PROT_READ | PROT_WRITE);
-    for (uintptr_t a = (uintptr_t)(b + tramp0) & ~(pg - 1); a < (uintptr_t)(b + tramp0 + 3 * tsz); a += pg) mprotect((void *)a, pg, PROT_READ | PROT_WRITE);
+    for (int i = 0; i < NH; i++) mprotect((void *)((uintptr_t)(b + h[i].site) & ~(pg - 1)), pg, PROT_READ | PROT_WRITE);
+    for (uintptr_t a = (uintptr_t)(b + tramp0) & ~(pg - 1); a < (uintptr_t)(b + tramp0 + NH * tsz); a += pg) mprotect((void *)a, pg, PROT_READ | PROT_WRITE);
 #define STR16(t, off) (0xF9000000u | ((uint32_t)((off) / 8) << 10) | (16u << 5) | (uint32_t)(t))
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < NH; i++) {
         const uint64_t t = tramp0 + (uint64_t)i * tsz; uint32_t *c = (uint32_t *)(b + t);
         c[0]  = 0x58000000u | (22u << 5) | 16;   // ldr x16, ring    (c[22])
         c[1]  = 0xD2800031u;                     // movz x17, #1
@@ -882,9 +886,9 @@ static void eternal_queuetrace_patch(module_t *m) {
         *(uint32_t *)(b + h[i].site) = 0x94000000u | (uint32_t)(((t - h[i].site) >> 2) & 0x3FFFFFF);   // bl tramp (x30 is saved by these functions)
     }
 #undef STR16
-    for (int i = 0; i < 3; i++) { mprotect((void *)((uintptr_t)(b + h[i].site) & ~(pg - 1)), pg, PROT_READ | PROT_EXEC); sys_icache_invalidate(b + h[i].site, 4); }
-    for (uintptr_t a = (uintptr_t)(b + tramp0) & ~(pg - 1); a < (uintptr_t)(b + tramp0 + 3 * tsz); a += pg) mprotect((void *)a, pg, PROT_READ | PROT_EXEC);
-    sys_icache_invalidate(b + tramp0, 3 * tsz);
+    for (int i = 0; i < NH; i++) { mprotect((void *)((uintptr_t)(b + h[i].site) & ~(pg - 1)), pg, PROT_READ | PROT_EXEC); sys_icache_invalidate(b + h[i].site, 4); }
+    for (uintptr_t a = (uintptr_t)(b + tramp0) & ~(pg - 1); a < (uintptr_t)(b + tramp0 + NH * tsz); a += pg) mprotect((void *)a, pg, PROT_READ | PROT_EXEC);
+    sys_icache_invalidate(b + tramp0, NH * tsz);
     LOG("[patch] queue trace: job pushes (main+0x2d139d8 / +0x2d151f0) and pops (main+0x2d1bfe4) traced via main+%#llx", (unsigned long long)tramp0);
 }
 // [ETERNAL] Every nn::os semaphore call of main goes through its PLT stub (adrp x16 / ldr x17 / br x17 over a GOT slot): the GOT slots
@@ -977,9 +981,9 @@ static void jobhang_report(int i, uint8_t *mg, uint64_t *pool, uint64_t frq) {
     if (mg) {   // the record's index (records at [manager + 0xc0410] + index * 128) and its newest queue pushes / pops
         const uint64_t base = *(const uint64_t *)(mg + 0xc0410), rec = g_jww[i].x24 - 0x80, idx = (rec + 0x80 - base) / 128;
         uint64_t n = __atomic_load_n(&g_jt.idx, __ATOMIC_ACQUIRE), lo = n > JT_N ? n - JT_N : 0; int c = 0;
-        fprintf(f, "record index %#llx: newest pushes / pops of it:\n", (unsigned long long)idx);
+        fprintf(f, "record index %#llx: newest pushes / pops / runs of it (slot = the record a run read; records base %#llx):\n", (unsigned long long)idx, (unsigned long long)base);
         for (uint64_t k = n; k > lo && c < 12; k--) { const jt_ev_t *x = &g_jt.ev[(k - 1) & (JT_N - 1)];
-            if ((x->fn == 4 || x->fn == 5) && (x->sem & 0x3ffff) == idx) { c++;
+            if (x->fn >= 4 && (x->sem & 0x3ffff) == idx) { c++;
                 fprintf(f, "  %+9.3f ms %s value %#llx tp=%#llx main+%#llx slot %#llx prio %llu\n", (double)(int64_t)(x->tick - g_jww[i].tick) * 1000.0 / (double)frq, jt_names[x->fn & 7],
                     (unsigned long long)x->sem, (unsigned long long)x->tp, (unsigned long long)(x->lr - g_jt_main_base), (unsigned long long)x->arg, (unsigned long long)x->x24); } }
     }
