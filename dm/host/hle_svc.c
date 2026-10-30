@@ -688,6 +688,39 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
 //    menu -> loading, ~1 in 5 boots). The blr goes through a trampoline in the .text tail padding that re-reads an empty slot
 //    (the job may still be on its way) and only skips it after ~1M polls: skipping at once lost jobs the poster then waited for
 //    (the level stayed black after the load, then hung).
+// [ETERNAL] Render-context acquire with a time limit. The render-context acquire (main+0x3291cf0 / +0x32920xx) of a thread that is
+// not the shared render thread V asks V to yield (V+0x60) and waits, without a limit, for V to finish its Run (nn::os::WaitEvent on
+// V+0x48). The load-screen job (main+0xd44630) flushes its draw list at once (main+0x32912b8 with flush=1 -> +0x32a678c -> acquire)
+// from a job worker; when V is itself inside Run waiting for its job list (main+0x3302750), the job waits for V and V for the jobs:
+// main stays in idLoadScreen::LevelLoadCompleted() forever ("TELEPORTING", most cold boots on 30.10; Horizon-like core scheduling
+// did not avoid it). Both WaitEvent calls become nn::os::TimedWaitEvent with DM_RENDER_ACQUIRE_MS (default 2000; 0 = unpatched):
+// a normal acquire waits for one V frame as before, the cycle costs one timeout instead of the process. On timeout the caller goes
+// on as if V had yielded (the following code clears V+0x60 and marks the context taken); V finishes its Run afterwards.
+static void eternal_render_acquire_patch(module_t *m) {
+    const char *e = getenv("DM_RENDER_ACQUIRE_MS"); const long ms = e ? atol(e) : 2000;
+    if (ms <= 0) { LOG("[patch] render acquire: DM_RENDER_ACQUIRE_MS=0, not patched"); return; }
+    uint8_t *b = (uint8_t *)m->base;
+    const uint64_t sites[2] = {0x3291e7c, 0x3292150}, wait_event = 0x356c980, timed_wait_event = 0x356d920, tramp = 0x356eb40;
+    uint32_t *t = (uint32_t *)(b + tramp);
+    for (int i = 0; i < 2; i++) { uint32_t want = 0x94000000u | (uint32_t)(((wait_event - sites[i]) >> 2) & 0x3FFFFFF), have = *(uint32_t *)(b + sites[i]);
+        if (have != want) { LOG("[patch] render acquire: main+%#llx = %08x (expected bl WaitEvent %08x): not the expected build, not patched", (unsigned long long)sites[i], have, want); return; } }
+    for (int i = 0; i < 4; i++) if (t[i]) { LOG("[patch] render acquire: main+%#llx not free, not patched", (unsigned long long)tramp); return; }
+    const uint64_t ns = (uint64_t)ms * 1000000ull;
+    const uint32_t code[4] = {
+        0xD2800001u | (uint32_t)((ns & 0xFFFF) << 5),                  // movz x1, #ns[15:0]
+        0xF2A00001u | (uint32_t)(((ns >> 16) & 0xFFFF) << 5),          // movk x1, #ns[31:16], lsl #16
+        0xF2C00001u | (uint32_t)(((ns >> 32) & 0xFFFF) << 5),          // movk x1, #ns[47:32], lsl #32
+        0x14000000u | (uint32_t)(((timed_wait_event - (tramp + 12)) >> 2) & 0x3FFFFFF),   // b nn::os::TimedWaitEvent (returns to the call site)
+    };
+    uintptr_t pg = (uintptr_t)getpagesize();
+    uint8_t *pages[3] = {b + sites[0], b + sites[1], b + tramp};
+    for (int i = 0; i < 3; i++) if (mprotect((void *)((uintptr_t)pages[i] & ~(pg - 1)), pg, PROT_READ | PROT_WRITE)) { LOG("[patch] render acquire: mprotect errno %d", errno); return; }
+    for (int i = 0; i < 4; i++) t[i] = code[i];
+    for (int i = 0; i < 2; i++) *(uint32_t *)(b + sites[i]) = 0x94000000u | (uint32_t)(((tramp - sites[i]) >> 2) & 0x3FFFFFF);   // bl tramp
+    for (int i = 0; i < 3; i++) mprotect((void *)((uintptr_t)pages[i] & ~(pg - 1)), pg, PROT_READ | PROT_EXEC);
+    sys_icache_invalidate(b + sites[0], 4); sys_icache_invalidate(b + sites[1], 4); sys_icache_invalidate(t, sizeof code);
+    LOG("[patch] render acquire: main+%#llx / +%#llx WaitEvent(V+0x48) -> TimedWaitEvent %ld ms via main+%#llx", (unsigned long long)sites[0], (unsigned long long)sites[1], ms, (unsigned long long)tramp);
+}
 void eternal_runtime_patches(void) {
     module_t *m = NULL; for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) m = &g_mod[i];
     if (!m || !m->base) return;
@@ -725,5 +758,6 @@ void eternal_runtime_patches(void) {
     mprotect((void *)p0, pg, PROT_READ | PROT_EXEC); if (p1 != p0) mprotect((void *)p1, pg, PROT_READ | PROT_EXEC);
     sys_icache_invalidate(w, 8); sys_icache_invalidate(t, nc * 4);
     LOG("[patch] job slot: main+%#llx blr x8 -> bl main+%#llx (the job is taken out of the slot before it runs; an empty slot is re-read, skipped after a while)", (unsigned long long)call, (unsigned long long)tramp);
+    eternal_render_acquire_patch(m);
 }
 #endif
