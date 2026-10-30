@@ -816,6 +816,19 @@ void dm_jobtrace_dump(uint64_t (*want)[2], int nwant) {   // want[i] = {semaphor
             fprintf(stderr, "[dm] job wait of thread %#llx: manager %#llx record %p: %016llx %016llx fn main+%#llx arg %#llx | %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx\n",
                 (unsigned long long)want[i][1], (unsigned long long)e->x19, (const void *)r, (unsigned long long)r[0], (unsigned long long)r[1], (unsigned long long)(r[2] - g_jt_main_base), (unsigned long long)r[3],
                 (unsigned long long)r[4], (unsigned long long)r[5], (unsigned long long)r[6], (unsigned long long)r[7], (unsigned long long)r[8], (unsigned long long)r[9], (unsigned long long)r[10], (unsigned long long)r[11], (unsigned long long)r[12], (unsigned long long)r[13], (unsigned long long)r[14], (unsigned long long)r[15]);
+            {   // the manager's job queues (6 priorities: +0x100 + p * 8 = tail | head << 24, 22-bit count; slots at + p << 17 + 0x180 + index * 8)
+                // and the worker pool (+0xc0180: +0 state = pending priorities 0-5 | searching 6-11 | sleepers per group 12-17 / 18-23 / 24-29,
+                // +0x18 / +0x20 / +0x28 group semaphores, +0x38 + p * 8 groups allowed per priority)
+                const uint8_t *mg = (const uint8_t *)(uintptr_t)e->x19; const uint64_t *pool = (const uint64_t *)(mg + 0xc0180);
+                fprintf(stderr, "[dm] job pool state %016llx | %016llx %016llx %016llx %016llx %016llx | masks %016llx %016llx %016llx %016llx %016llx %016llx\n",
+                    (unsigned long long)pool[0], (unsigned long long)pool[1], (unsigned long long)pool[2], (unsigned long long)pool[3], (unsigned long long)pool[4], (unsigned long long)pool[5],
+                    (unsigned long long)pool[7], (unsigned long long)pool[8], (unsigned long long)pool[9], (unsigned long long)pool[10], (unsigned long long)pool[11], (unsigned long long)pool[12]);
+                for (int q = 0; q < 6; q++) { const uint64_t w = *(const uint64_t *)(mg + 0x100 + q * 8); const uint64_t *sl = (const uint64_t *)(mg + ((uint64_t)q << 17) + 0x180);
+                    int cnt = (int)((uint32_t)((uint32_t)w - (uint32_t)(w >> 24)) << 10) >> 10, nz = 0; char buf[512]; int o = 0;
+                    for (int k = 0; k < 16384; k++) if (sl[k]) { if (nz < 8 && o < 440) o += snprintf(buf + o, sizeof buf - o, " [%d]=%llx", k, (unsigned long long)sl[k]); nz++; }
+                    buf[o] = 0;
+                    fprintf(stderr, "[dm] job queue %d: word %016llx (head %llu tail %llu count %d), %d non-empty slots:%s\n", q, (unsigned long long)w,
+                        (unsigned long long)((w >> 24) & 0x3fff), (unsigned long long)(w & 0x3fff), cnt, nz, buf); } }
             const uint64_t t0 = e->tick - frq / 50, t1 = e->tick + frq / 5; int c = 0;
             for (uint64_t j = lo; j < n && c < 400; j++) { jt_ev_t *x = &g_jt.ev[j & (JT_N - 1)]; if (x->tick < t0 || x->tick > t1) continue; c++;
                 fprintf(stderr, "[dm]   %+.3f ms sem=%#llx tp=%#llx %s from main+%#llx arg=%#llx x19=%#llx x24=%#llx\n", (double)((int64_t)(x->tick - e->tick)) * 1000.0 / (double)frq, (unsigned long long)x->sem, (unsigned long long)x->tp, jt_names[x->fn & 3], (unsigned long long)(x->lr - g_jt_main_base), (unsigned long long)x->arg, (unsigned long long)x->x19, (unsigned long long)x->x24); }
