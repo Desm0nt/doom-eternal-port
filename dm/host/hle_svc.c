@@ -740,7 +740,7 @@ enum { JT_SITES = sizeof jt_sites / sizeof *jt_sites };
 void dm_jobtrace_dump(uint64_t (*want)[2], int nwant) {   // want[i] = {semaphore address, thread handle}; nwant 0: the last 48 only
     uint64_t n = __atomic_load_n(&g_jt.idx, __ATOMIC_ACQUIRE); if (!n) return;
     uint64_t lo = n > JT_N ? n - JT_N : 0, last = g_jt.ev[(n - 1) & (JT_N - 1)].tick, frq = 0; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq)); if (!frq) frq = 19200000;
-    fprintf(stderr, "[dm] job trace: %llu semaphore calls (site main+offset, x20 = slot / misc, ms before the last)\n", (unsigned long long)n);
+    fprintf(stderr, "[dm] job trace: %llu semaphore calls (site main+offset, x20 = waits: slot / misc, releases: the count released, ms before the last)\n", (unsigned long long)n);
     for (int i = 0; i < nwant; i++) { int c = 0;
         fprintf(stderr, "[dm] job trace sem %#llx (thread %#llx waits):\n", (unsigned long long)want[i][0], (unsigned long long)want[i][1]);
         for (uint64_t k = n; k > lo && c < 32; k--) { jt_ev_t *e = &g_jt.ev[(k - 1) & (JT_N - 1)]; if (e->sem != want[i][0]) continue; c++;
@@ -774,7 +774,7 @@ static void eternal_jobtrace_patch(module_t *m) {
         c[7]  = 0xD53BD051u;                                 // mrs x17, tpidr_el0
         c[8]  = 0xF9000611u;                                 // str x17, [x16, #8]
         c[9]  = 0xD2800011u | ((uint32_t)i << 5);            // movz x17, #site
-        c[10] = 0xAA144231u;                                 // orr x17, x17, x20, lsl #16
+        c[10] = target[i] == 0x356cf60 ? 0xAA014231u : 0xAA144231u;   // orr x17, x17, x1 (Release: the count) / x20 (waits: slot), lsl #16
         c[11] = 0xF9000A11u;                                 // str x17, [x16, #16]
         c[12] = 0xD53BE051u;                                 // mrs x17, cntvct_el0
         c[13] = 0xF9000E11u;                                 // str x17, [x16, #24]
