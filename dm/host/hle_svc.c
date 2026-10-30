@@ -193,6 +193,7 @@ void doom_alias_init(void) {
 }
 // [ETERNAL] hle_nvn's phys_share: [p, p+n) of the alias region is now a MAP_SHARED memfd that virtual pools alias. Unmapping such
 // pages must keep that mapping (a fresh private mapping would cut the aliases off), so they are zeroed with MADV_REMOVE instead.
+void dm_alias_unmark_shared(const void *p, size_t n);
 void dm_alias_mark_shared(const void *p, size_t n) {
     uintptr_t a = (uintptr_t)p, pg = (uintptr_t)getpagesize();
     if (!g_alias_shared || !n || !memory_contains((uintptr_t)g_alias, g_alias_cap, a, n)) return;
@@ -200,6 +201,25 @@ void dm_alias_mark_shared(const void *p, size_t n) {
     for (uintptr_t h = (a - (uintptr_t)g_alias) / pg, e = (a + n - 1 - (uintptr_t)g_alias) / pg; h <= e; ++h)
         g_alias_shared[h >> 6] |= UINT64_C(1) << (h & 63);
     pthread_mutex_unlock(&g_map_lock);
+}
+// [ETERNAL] hle_nvn's phys_unshare: the pool is finalized, its pages are plain guest memory (detached at the next unmap)
+void dm_alias_unmark_shared(const void *p, size_t n) {
+    uintptr_t a = (uintptr_t)p, pg = (uintptr_t)getpagesize();
+    if (!g_alias_shared || !n || !memory_contains((uintptr_t)g_alias, g_alias_cap, a, n)) return;
+    pthread_mutex_lock(&g_map_lock);
+    for (uintptr_t h = (a - (uintptr_t)g_alias) / pg, e = (a + n - 1 - (uintptr_t)g_alias) / pg; h <= e; ++h)
+        g_alias_shared[h >> 6] &= ~(UINT64_C(1) << (h & 63));
+    pthread_mutex_unlock(&g_map_lock);
+}
+// [ETERNAL] g_map_lock held: host pages of [lo, hi) still marked shared (a memfd page left over) become fresh private pages with prot
+static void alias_detach_shared(uintptr_t lo, uintptr_t hi, int prot) {
+    uintptr_t pg = (uintptr_t)getpagesize();
+    for (uintptr_t h = (lo - (uintptr_t)g_alias) / pg, e = (hi - (uintptr_t)g_alias) / pg; h < e; ++h) {
+        if (!((g_alias_shared[h >> 6] >> (h & 63)) & 1)) continue;
+        void *q = g_alias + h * pg;
+        { extern int dm_nvn_phys_live(const void *p, size_t n); if (dm_nvn_phys_live(q, pg)) continue; }   // a live pool's page stays its memfd page
+        if (mmap(q, pg, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == q) g_alias_shared[h >> 6] &= ~(UINT64_C(1) << (h & 63));
+    }
 }
 // [ETERNAL] ring of the last MapPhysicalMemory / UnmapPhysicalMemory calls: a crash inside the alias region names the calls that covered its page
 static struct { uint64_t a, n; int map; unsigned tid; } g_alias_ring[1024]; static _Atomic unsigned g_alias_ring_n;
@@ -488,6 +508,14 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
             LOG("SVC %#x outside the alias region %p+%#zx", num, (void *)a, size); regs[0] = 0xD401; return 0; }
         pthread_mutex_lock(&g_map_lock);
         if (num == 0x2D && map_source_busy(a, size)) { pthread_mutex_unlock(&g_map_lock); regs[0] = 0xD401; return 0; }
+#ifdef DM_GAME_ETERNAL
+        // [ETERNAL] Horizon refuses to unmap pages a device still maps (InvalidCurrentMemory): a live NVN physical pool's pages are
+        // on a memfd that virtual pools alias, and dropping or detaching them under it would lose its contents.
+        { extern int dm_nvn_phys_live(const void *p, size_t n);
+          if (num == 0x2D && dm_nvn_phys_live((const void *)a, size)) { pthread_mutex_unlock(&g_map_lock);
+              static _Atomic unsigned told; if (atomic_fetch_add(&told, 1) < 16) LOG("[mem] UnmapPhysicalMemory %p+%#zx overlaps a live NVN physical pool: refused (0xD401), as Horizon does", (void *)a, size);
+              regs[0] = 0xD401; return 0; } }
+#endif
         uint64_t off = a - (uintptr_t)g_alias;
         int64_t need = alias_unmapped(off, size) * 4096;
         uintptr_t pg = (uintptr_t)getpagesize(), lo = a, hi = a + size, mlo = lo & ~(pg - 1), mhi = (hi + pg - 1) & ~(pg - 1);
@@ -513,9 +541,12 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
                     int sh = (g_alias_shared[h >> 6] >> (h & 63)) & 1; uintptr_t k = h + 1;
                     while (k < e && (int)((g_alias_shared[k >> 6] >> (k & 63)) & 1) == sh) ++k;
                     void *p = g_alias + h * pg; size_t n = (k - h) * pg;
-                    int ok = sh ? !madvise(p, n, MADV_REMOVE) && !mprotect(p, n, PROT_NONE)
-                                : mmap(p, n, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == p;
-                    if (ok) for (uintptr_t q = h; q < k; ++q) g_alias_exposed[q >> 6] &= ~(UINT64_C(1) << (q & 63));
+                    // [ETERNAL] audit 30.10: a once-shared page (its pool is gone: live pools were refused above) is detached too. The old
+                    // MADV_REMOVE zeroed it in every view and the next Map reopened the SAME memfd page, so fresh guest memory (the job
+                    // system's records) stayed shared with a virtual pool's view that host writebacks write into
+                    (void)sh;
+                    int ok = mmap(p, n, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == p;
+                    if (ok) for (uintptr_t q = h; q < k; ++q) { g_alias_exposed[q >> 6] &= ~(UINT64_C(1) << (q & 63)); g_alias_shared[q >> 6] &= ~(UINT64_C(1) << (q & 63)); }
                     else {   // keep the old contract: closed, contents dropped lazily, zeroed by the next MapPhysicalMemory
                         if (atomic_fetch_add(&fallbacks, 1) < 8) LOG("[mem] alias unmap %p+%#zx (%s): errno %d, PROT_NONE + MADV_FREE", p, n, sh ? "shared" : "private", errno);
                         if (mprotect(p, n, PROT_NONE)) die("SVC %#x mprotect %p+%#zx errno=%d", num, p, n, errno);
@@ -526,6 +557,9 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
             } else
 #endif
             {
+#ifdef DM_GAME_ETERNAL
+            alias_detach_shared(mlo, mhi, commit ? PROT_READ | PROT_WRITE : PROT_NONE);   // no live pool here (refused above): a left-over memfd page is detached
+#endif
             if (mprotect((void *)mlo, mhi - mlo, commit ? PROT_READ | PROT_WRITE : PROT_NONE)) die("SVC %#x mprotect %p+%#zx errno=%d", num, (void *)a, size, errno);
             if (!commit) (void)madvise((void *)mlo, mhi - mlo, MADV_FREE);
             }

@@ -2572,8 +2572,20 @@ static void phys_share(pool_t *o) {
 }
 static void phys_unshare(const pool_t *o) {   // the guest keeps the storage (still the shared pages, same bytes); only the fd goes
     pthread_mutex_lock(&g_vp_mu);
-    for (int i = 0; i < g_nps; i++) if (g_ps[i].pool == o && g_ps[i].mem == o->mem) { close(g_ps[i].fd); g_ps[i] = g_ps[--g_nps]; break; }
+    int found = 0;
+    for (int i = 0; i < g_nps; i++) if (g_ps[i].pool == o && g_ps[i].mem == o->mem) { close(g_ps[i].fd); g_ps[i] = g_ps[--g_nps]; found = 1; break; }
     pthread_mutex_unlock(&g_vp_mu);
+    // [ETERNAL] the pages are ordinary guest memory again: the next UnmapPhysicalMemory detaches them (fresh private pages)
+    if (found) { extern void dm_alias_unmark_shared(const void *p, size_t n); dm_alias_unmark_shared(o->mem, o->size); }
+}
+// [ETERNAL] Does a live physical pool (memfd-backed, aliased by virtual pools) overlap [p, p+n)? (UnmapPhysicalMemory refuses those
+// pages, as Horizon refuses to unmap memory a device still maps.)
+int dm_nvn_phys_live(const void *p, size_t n) {
+    const uint8_t *a = (const uint8_t *)p; int live = 0;
+    pthread_mutex_lock(&g_vp_mu);
+    for (int i = 0; i < g_nps && !live; i++) live = a < g_ps[i].mem + g_ps[i].size && g_ps[i].mem < a + n;
+    pthread_mutex_unlock(&g_vp_mu);
+    return live;
 }
 static int ps_find(const uint8_t *a, uint64_t n, int *fd, uint64_t *off) {   // caller holds g_vp_mu
     for (int i = 0; i < g_nps; i++) if (a >= g_ps[i].mem && (uint64_t)(a - g_ps[i].mem) <= g_ps[i].size && n <= g_ps[i].size - (uint64_t)(a - g_ps[i].mem)) { *fd = g_ps[i].fd; *off = (uint64_t)(a - g_ps[i].mem); return 1; }
