@@ -93,7 +93,13 @@ uint64_t gate_dispatch(uint64_t ret_addr, uint64_t *regs) {
                 return t;
             }
             case G_OBS: if (g_obs_fn[g->arg]) g_obs_fn[g->arg](regs); return 0;   // 只读寄存器；dm_gate 回写的 x0–x8 即原值 | Registers are read-only; the x0–x8 that dm_gate writes back are the original values
+#ifdef DM_GAME_ETERNAL
+            default: {   // [ETERNAL] DM_CORE_SCHED=2: an SVC is host code for the preemption signal; its exit honors a deferred preemption
+                void *dm_csched_svc_enter(void); void dm_csched_svc_leave(void *);
+                void *cs = dm_csched_svc_enter(); uint64_t r = svc_dispatch(g->arg, regs, g->orig); if (cs) dm_csched_svc_leave(cs); return r; }
+#else
             default: return svc_dispatch(g->arg, regs, g->orig);
+#endif
         }
         if (!g->ret) die("unknown gate at %#llx", ret_addr);
     }

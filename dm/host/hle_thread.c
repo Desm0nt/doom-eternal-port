@@ -35,6 +35,14 @@
 #if defined(__linux__)
 #include <sys/prctl.h>
 #endif
+#if defined(DM_GAME_ETERNAL) && defined(__linux__)
+#define DM_CS2 1   // [ETERNAL] preemptive core scheduling (DM_CORE_SCHED=2) needs futexes and tgkill
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+#include <linux/futex.h>
+#include "dm_uctx.h"
+#endif
 
 #define R_TIMEOUT     0xEA01u   // 内核模块 1，描述 117 | Kernel module 1, description 117
 #define R_CANCELLED   0xEC01u   // 118
@@ -55,7 +63,14 @@ typedef struct thr {
     uint32_t handle; uint64_t id;
     uint64_t entry, arg, stack_top; int prio, core; uint64_t mask;
     int vcore, vlast;          // [ETERNAL] emulated current core while running (-1 blocked / not started) and the last one (vcore_enter)
-    int preempt, core_wait; uint64_t core_want_ns;   // [ETERNAL] core scheduler: asked to give its core up / waiting for one since
+    _Atomic int preempt; int core_wait; uint64_t core_want_ns;   // [ETERNAL] core scheduler: asked to give its core up / waiting for one since
+#ifdef DM_GAME_ETERNAL
+    // [ETERNAL] DM_CORE_SCHED=2 (preemptive): nocore = runs without a core (taken while blocked in host code), pk = signal-handler
+    // park state (PK_*), hdepth = SVC nesting (host code), sig_defer = the last signal found it in host code; core_park = its core
+    // wait is a parked signal handler (futex on pk) rather than core_request's condition wait; sig_gap = resend interval in slices
+    _Atomic int nocore, pk, hdepth, sig_defer; int core_park, sig_gap; uint64_t sig_ns, own_ns, steal_ns;
+    uint32_t preempt_by;       // the waiter whose request set preempt (DM_CORE_SCHED=2)
+#endif
     uint64_t born_ns, exit_ns; uint32_t born_tick, exit_tick;   // 建立 / 退出的时刻与当时的游戏拍（现场导出用：作业工人是不是在卡住前退的） | Time of creation / exit and the game tick at that time (for the state dump: did the job worker exit before the stall)
     int started, exited, cancel;
     pthread_t pt; pthread_cond_t cv;
@@ -250,10 +265,11 @@ static void vcore_enter(thr_t *t) {
     if (best < 0) best = 0;
     t->vcore = best; g_vrun[best]++;
 }
-// [ETERNAL] Horizon core scheduling (DM_CORE_SCHED=1; default off since 30.10 15:20: without preemption inside guest code a
-// thread that holds a core and makes no thread SVC starves the others (main thread: 24k waits of 20 ms in a level), and it did
-// not avoid the TELEPORTING cycle; replaced by signal-based preemption when that lands). A Switch core runs one thread
-// at a time, the highest-priority runnable one whose mask allows it; a thread pinned to one core does not run while a
+// [ETERNAL] Horizon core scheduling, DM_CORE_SCHED: 0 = off (default: every guest thread runs at once on the host CPUs),
+// 1 = core tokens switched at thread SVCs only, 2 = preemptive (below, DM_CS2).
+// Mode 1 (default off since 30.10 15:20: without preemption inside guest code a thread that holds a core and makes no thread SVC
+// starves the others (main thread: 24k waits of 20 ms in a level), and it did not avoid the TELEPORTING cycle). A Switch core runs
+// one thread at a time, the highest-priority runnable one whose mask allows it; a thread pinned to one core does not run while a
 // higher-priority thread occupies that core. On the phone every guest thread ran at once on 8 CPUs, so a worker pinned to core 1
 // (prio 45) took the load-screen job next to the prio-43 render / load-screen threads and the three waited on each other (the
 // TELEPORTING hang). Here a guest thread holds a core token while it runs guest code: becoming runnable (start, wake from a wait,
@@ -262,25 +278,213 @@ static void vcore_enter(thr_t *t) {
 // (priority, then arrival). A thread that waited DM_CORE_SCHED_MAX_US (default 20000) runs anyway on its least-held core
 // (liveness: a spinning holder never reaches an SVC; counted, logged). Host-owned guest threads hold no token.
 static int g_csched = -1; static uint64_t g_csched_max_ns, g_csched_over, g_csched_waits, g_csched_preempts;
+#ifdef DM_CS2
+// ---------- [ETERNAL] DM_CORE_SCHED=2: preemptive Horizon cores ----------
+// Horizon semantics emulated (mesosphere KScheduler): each of the cores 0-3 runs one guest thread at a time; a runnable thread runs
+// only on a core its affinity mask allows; the core goes to the best (numerically lowest) priority, equal priorities in arrival
+// order (a yield / a time slice puts the thread behind its equals); a higher-priority thread that becomes runnable preempts the
+// worst-priority thread on one of its cores at once (at any instruction), or moves a thread whose mask allows an idle core there
+// (KScheduler's migration to idle cores); blocked / sleeping threads hold no core. Not emulated: exact Horizon time-slice lengths
+// (DM_CORE_SCHED_SLICE_US, default 2000, stands in for the preemption a spinning equal-priority thread gets from the rest of the
+// system), priority inheritance, dynamic priority changes of a running thread.
+// Mechanics. Bookkeeping (t->vcore, g_vrun[], waiters with core_wait) lives under G. A thread asking for a core takes a free allowed
+// one, else marks a victim (t->preempt) and sends it DM_CS2_SIG with tgkill, then waits on its condition variable (core_request).
+// The victim's signal handler gives the core up only when the interrupted pc is in a guest module and it is not inside an SVC
+// (hdepth == 0): then it holds no host lock (G is never held across guest code), so blocking there is safe. Otherwise (host code:
+// an HLE import, the dirty-page fault hook, libc, the driver) it returns at once, leaving t->preempt set: the thread gives the core
+// up when it leaves its next SVC (dm_csched_svc_leave) or when a later signal (the scheduler resends each slice, backing off while
+// it keeps landing in host code) finds it back in guest code.
+// Async-signal safety: the handler reads only the thread's TSD pointer, atomics, the module table (fixed after load) and the
+// ucontext pc, and calls only clock_gettime and the futex syscall; it never takes G or allocates. It parks with a CAS on t->pk
+// (NONE -> PARKED), wakes the scheduler thread (futex on g_cs_kick) and futex-waits on t->pk. The scheduler thread does the
+// bookkeeping under G (PARKED -> QUEUED: core released and granted to the best waiter, the thread queued as a waiter) and a grant
+// sets QUEUED -> GRANTED and futex-wakes it. Liveness: past DM_CORE_SCHED_MAX_US (default 50000) the handler CASes its state to
+// TIMEOUT and returns (runs without a grant; the next settle under G gives it its least-held core, counted as a safety-net run);
+// core_request's condition wait has the same limit. errno is saved and restored; SA_RESTART restarts interrupted host syscalls;
+// SA_ONSTACK runs the handler on the per-thread crash alternate stack (guest stacks can be small); SIGSEGV / SIGBUS (crash.c, the
+// dirty tracker's fault hook) are not touched: a preemption signal landing inside them sees a host pc and returns.
+// Threads blocked inside host code (a GPU wait in an NVN call, a host mutex) are not in an SVC wait and would keep their core: the
+// scheduler thread reads /proc/self/task/<tid>/stat of the owners a waiter has waited a slice for, outside G, and takes the core of
+// one sleeping in the kernel (S / D) away (a steal: t->nocore), as it does with a preempted owner whose last two signals found it
+// running host code (driver / HLE work that has no Switch equivalent); such a thread gets a core again at its next SVC exit or
+// when a resent signal finds it back in guest code. Resends go only to threads not sleeping in the kernel (no needless EINTR).
+// The DOOM same-core handoff is off in this mode (the woken thread preempts the holder of its core itself); SleepThread gives
+// the core up while sleeping, a yield gives it to a waiting equal / better thread there (-2: any), a spin-wait back-off to any.
+// Off by default; DM_CORE_SCHED=2 turns it on, DM_CORE_SCHED_SLICE_US / DM_CORE_SCHED_MAX_US tune it; [sched] line every ~10 s.
+#define DM_CS2_SIG (SIGRTMIN + 3)   // SIGRTMIN + 4 is the dump's thread_suspend (android/compat/mach_thread.c)
+enum { PK_NONE, PK_PARKED, PK_QUEUED, PK_GRANTED, PK_TIMEOUT };
+static uint64_t g_cs_slice_ns;
+static _Atomic int g_cs_kick;
+static struct {
+    _Atomic uint64_t sig_got, sig_park, sig_defer, sig_stale, sig_over;   // handler side
+    uint64_t grants, grant_free, waits, req_prio, req_slice, req_migr, sent, resent, svc_honor, steals, steals_run, steal_chk, over_cv,
+             over_settle, yields_rel, sleeps_rel, spins_rel, wait_ns_max, wait_ns_max_all;   // under G
+} g_cs;
+static long cs2_futex(_Atomic int *a, int op, int v, const struct timespec *ts) { return syscall(SYS_futex, (int *)a, op, v, ts, NULL, 0); }
+static void cs2_kick(void) { atomic_fetch_add(&g_cs_kick, 1); cs2_futex(&g_cs_kick, FUTEX_WAKE_PRIVATE, 1, NULL); }
+static uint64_t cs2_mono(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
+static void cs2_on_signal(int sig, siginfo_t *si, void *uc_) {
+    (void)sig; (void)si;
+    int e = errno;
+    thr_t *t = pthread_getspecific(g_keythr);
+    if (!t || t->host_owned || t->exited) goto out;
+    atomic_fetch_add(&g_cs.sig_got, 1);
+    if (!atomic_load(&t->preempt) && !atomic_load(&t->nocore)) { atomic_fetch_add(&g_cs.sig_stale, 1); goto out; }
+    if (atomic_load(&t->hdepth) || !module_of((const void *)(uintptr_t)UC_PC((ucontext_t *)uc_))) {   // host code: defer
+        atomic_store(&t->sig_defer, 1); atomic_fetch_add(&g_cs.sig_defer, 1); goto out; }
+    { int z = PK_NONE; if (!atomic_compare_exchange_strong(&t->pk, &z, PK_PARKED)) { atomic_fetch_add(&g_cs.sig_stale, 1); goto out; } }
+    atomic_fetch_add(&g_cs.sig_park, 1);
+    cs2_kick();
+    for (uint64_t t0 = cs2_mono();;) {
+        int v = atomic_load(&t->pk);
+        if (v == PK_GRANTED) { atomic_store(&t->pk, PK_NONE); break; }
+        uint64_t w = cs2_mono() - t0;
+        if (w >= g_csched_max_ns) {   // liveness: run without a grant, the next settle under G books a core for it
+            if (atomic_compare_exchange_strong(&t->pk, &v, PK_TIMEOUT)) { atomic_fetch_add(&g_cs.sig_over, 1); cs2_kick(); break; }
+            continue;
+        }
+        uint64_t rem = g_csched_max_ns - w; struct timespec ts = {(time_t)(rem / 1000000000u), (long)(rem % 1000000000u)};
+        cs2_futex(&t->pk, FUTEX_WAIT_PRIVATE, v, &ts);
+    }
+out:
+    errno = e;
+}
+static void cs2_signal(thr_t *t) {   // holding G
+    if (!t->mport || t->exited) return;
+    t->sig_ns = now_ns(); g_cs.sent++;
+    syscall(SYS_tgkill, (int)getpid(), (int)t->mport, DM_CS2_SIG);
+}
+static void cs2_thread_init(void) {   // on each guest thread: the preemption signal is never blocked there
+    sigset_t s; sigemptyset(&s); sigaddset(&s, DM_CS2_SIG); pthread_sigmask(SIG_UNBLOCK, &s, NULL);
+}
+static void *cs2_main(void *arg);
+static void guest_timer_slack(void);
+static void cs2_init(void) {   // holding G (first csched_on)
+    const char *e = getenv("DM_CORE_SCHED_SLICE_US"); g_cs_slice_ns = (uint64_t)(e && atoi(e) > 0 ? atoi(e) : 2000) * 1000;
+    struct sigaction sa; memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = cs2_on_signal; sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART; sigemptyset(&sa.sa_mask);
+    if (sigaction(DM_CS2_SIG, &sa, NULL)) die("[sched] sigaction %d errno %d", DM_CS2_SIG, errno);
+    pthread_t th; if (pthread_create(&th, NULL, cs2_main, NULL)) die("[sched] scheduler thread");
+    pthread_detach(th);
+}
+#endif
 static int csched_on(void) {
-    if (g_csched < 0) { const char *e = getenv("DM_CORE_SCHED"); g_csched = e && *e == '1'; e = getenv("DM_CORE_SCHED_MAX_US"); g_csched_max_ns = (uint64_t)(e ? atoi(e) : 20000) * 1000;
+    if (g_csched < 0) { const char *e = getenv("DM_CORE_SCHED"); int v = e ? atoi(e) : 0; if (v < 0 || v > 2) v = 0;
+#ifndef DM_CS2
+        if (v == 2) v = 1;   // no preemptive mode on this host
+#endif
+        e = getenv("DM_CORE_SCHED_MAX_US"); g_csched_max_ns = (uint64_t)(e && atoi(e) > 0 ? atoi(e) : v == 2 ? 50000 : 20000) * 1000;
+        g_csched = v;
+#ifdef DM_CS2
+        if (v == 2) { cs2_init(); LOG("[sched] DM_CORE_SCHED=2 (preemptive Horizon cores 0-3: signal %d, slice %llu us, max wait %llu us)", DM_CS2_SIG, (unsigned long long)(g_cs_slice_ns / 1000), (unsigned long long)(g_csched_max_ns / 1000)); }
+        else
+#endif
         LOG("[sched] DM_CORE_SCHED=%d (Horizon core tokens, max wait %llu us)", g_csched, (unsigned long long)(g_csched_max_ns / 1000)); }
     return g_csched;
 }
 static uint64_t core_mask_of(thr_t *t) { uint64_t m = (t->mask ? t->mask : (t->core >= 0 ? 1ull << t->core : 1)) & 0xf; return m ? m : 1; }
+#ifdef DM_CS2
+static void core_grant(int c);
+static int cs2_least_held(thr_t *t) { uint64_t m = core_mask_of(t); int c2 = -1; for (int c = 0; c < 4; c++) if ((m >> c & 1) && (c2 < 0 || g_vrun[c] < g_vrun[c2])) c2 = c; return c2 < 0 ? 0 : c2; }
+static int cs2_free_for(thr_t *t) { uint64_t m = core_mask_of(t); int best = -1; for (int c = 0; c < 4; c++) if ((m >> c & 1) && !g_vrun[c] && (best < 0 || c == t->vlast)) best = c; return best; }
+static void cs2_take(thr_t *t, int c) { t->vcore = c; g_vrun[c]++; t->own_ns = now_ns(); }
+static void cs2_assign(thr_t *b, int c) {   // holding G: waiter b gets core c
+    uint64_t w = now_ns() - b->core_want_ns; if (w > g_cs.wait_ns_max) g_cs.wait_ns_max = w; if (w > g_cs.wait_ns_max_all) g_cs.wait_ns_max_all = w;
+    b->core_wait = 0; cs2_take(b, c); g_cs.grants++;
+    if (b->core_park) {
+        b->core_park = 0; int q = PK_QUEUED;
+        if (atomic_compare_exchange_strong(&b->pk, &q, PK_GRANTED)) cs2_futex(&b->pk, FUTEX_WAKE_PRIVATE, 1, NULL);
+        else atomic_store(&b->pk, PK_NONE);   // its handler gave up waiting (TIMEOUT) and runs: it owns c now
+    } else pthread_cond_broadcast(&b->cv);
+}
+// Holding G: ask an owner of one of w's cores to give it up. equal_ok: an equal priority counts (time slice). Returns 0 none,
+// 1 w's own request is still pending, 2 priority, 3 slice, 4 migration (the owner's mask allows an idle core). Owners already
+// asked (by anyone) or parking are skipped
+static int cs2_preempt_for(thr_t *w, int equal_ok) {
+    uint64_t m = core_mask_of(w), freem = 0; thr_t *mig = NULL, *vic = NULL; int pending = 0;
+    for (int c = 0; c < 4; c++) if (!g_vrun[c]) freem |= 1ull << c;
+    for (thr_t *o = g_all; o; o = o->all) {
+        if (o == w || o->vcore < 0 || o->vcore > 3 || !(m >> o->vcore & 1) || o->host_owned || o->exited) continue;
+        if (o->preempt || atomic_load(&o->pk) != PK_NONE) { pending |= o->preempt_by == w->handle; continue; }
+        if (core_mask_of(o) & freem) { if (!mig || o->prio > mig->prio) mig = o; continue; }
+        if ((o->prio > w->prio || (equal_ok && o->prio == w->prio)) && (!vic || o->prio > vic->prio || (o->prio == vic->prio && o->own_ns < vic->own_ns))) vic = o;
+    }
+    if (pending) return 1;
+    thr_t *v = mig ? mig : vic; if (!v) return 0;
+    v->preempt = 1; v->preempt_by = w->handle; v->sig_gap = 1; atomic_store(&v->sig_defer, 0); cs2_signal(v);
+    if (mig) { g_cs.req_migr++; return 4; }
+    if (v->prio == w->prio) { g_cs.req_slice++; return 3; }
+    g_cs.req_prio++; return 2;
+}
+static void cs2_park_queue(thr_t *t) {   // holding G: t's handler parked (pk is QUEUED now): give its core up, queue it
+    int c = t->vcore;
+    if (c >= 0) vcore_leave(t);
+    t->preempt = 0; atomic_store(&t->nocore, 0); t->sig_gap = 1;
+    t->core_wait = 1; t->core_park = 1; t->core_want_ns = now_ns(); g_cs.waits++;
+    // another idle allowed core first (a migration, or a mask change): granting c first could hand c straight back to t when it
+    // is the best waiter there, and the thread that asked for c would ask again at once
+    uint64_t m = core_mask_of(t); int f = -1;
+    for (int k = 0; k < 4 && f < 0; k++) if (k != c && (m >> k & 1) && !g_vrun[k]) f = k;
+    if (f >= 0) { cs2_assign(t, f); g_cs.grant_free++; }
+    if (c >= 0 && !g_vrun[c]) core_grant(c);   // the best waiter there (t itself when none is better)
+    if (t->core_wait) cs2_preempt_for(t, 0);
+}
+static void cs2_settle(thr_t *t) {   // holding G: book what t's signal handler did
+    int v = atomic_load(&t->pk);
+    if (v == PK_PARKED) { if (atomic_compare_exchange_strong(&t->pk, &v, PK_QUEUED)) { cs2_park_queue(t); return; } }
+    if (v == PK_TIMEOUT) {
+        if (t->core_wait && t->core_park) { t->core_wait = 0; t->core_park = 0; cs2_take(t, cs2_least_held(t)); }
+        atomic_store(&t->pk, PK_NONE); g_cs.over_settle++;
+    }
+}
+static int cs2_has_waiter(thr_t *t, int any) {   // holding G: a waiter could take t's core (any: lower priorities too)
+    if (t->vcore < 0) return 0;
+    for (thr_t *w = g_all; w; w = w->all) if (w->core_wait && (core_mask_of(w) >> t->vcore & 1) && (any || w->prio <= t->prio)) return 1;
+    return 0;
+}
+static void cs2_request(thr_t *t) {   // holding G; returns holding a core (or past the liveness limit)
+    cs2_settle(t); atomic_store(&t->nocore, 0);
+    if (t->vcore >= 0) return;
+    int c = cs2_free_for(t);
+    if (c >= 0) { cs2_take(t, c); g_cs.grants++; g_cs.grant_free++; return; }
+    t->core_wait = 1; t->core_park = 0; t->core_want_ns = now_ns(); g_cs.waits++;
+    cs2_preempt_for(t, 0);
+    cs2_kick();   // the scheduler thread switches to slice cadence
+    while (t->core_wait) {
+        uint64_t waited = now_ns() - t->core_want_ns;
+        if (waited >= g_csched_max_ns) {   // liveness
+            t->core_wait = 0; cs2_take(t, cs2_least_held(t));
+            uint64_t n = ++g_cs.over_cv; if (!(n & (n - 1))) LOG("[sched] thread %#x (prio %d mask %#llx) ran without a free core after %llu us (%llu times)", t->handle, t->prio, (unsigned long long)core_mask_of(t), (unsigned long long)(waited / 1000), (unsigned long long)n);
+            break;
+        }
+        struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); uint64_t left = g_csched_max_ns - waited; if (left > 2000000) left = 2000000;
+        dl.tv_nsec += (long)left; while (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
+        G_left(); pthread_cond_timedwait(&t->cv, &G, &dl); G_took(__LINE__);
+    }
+}
+#endif
 static void core_grant(int c) {   // holding G: core c just became free
     thr_t *b = NULL;
     for (thr_t *w = g_all; w; w = w->all) if (w->core_wait && (core_mask_of(w) >> c & 1) && (!b || w->prio < b->prio || (w->prio == b->prio && w->core_want_ns < b->core_want_ns))) b = w;
     if (!b) return;
+#ifdef DM_CS2
+    if (g_csched == 2) { cs2_assign(b, c); return; }
+#endif
     b->core_wait = 0; b->vcore = c; g_vrun[c]++; pthread_cond_broadcast(&b->cv);
 }
 static void core_release(thr_t *t) {   // holding G
+#ifdef DM_CS2
+    if (g_csched == 2) { cs2_settle(t); atomic_store(&t->nocore, 0); t->preempt = 0; }
+#endif
     if (t->vcore < 0) return;
     int c = t->vcore; vcore_leave(t); t->preempt = 0;
     if (!g_vrun[c]) core_grant(c);
 }
 static void core_request(thr_t *t) {   // holding G; returns holding a core (or past the liveness limit)
     if (!csched_on() || t->host_owned) { vcore_enter(t); return; }
+#ifdef DM_CS2
+    if (g_csched == 2) { cs2_request(t); return; }
+#endif
     if (t->vcore >= 0) return;
     uint64_t m = core_mask_of(t); int best = -1;
     for (int c = 0; c < 4; c++) if ((m >> c & 1) && !g_vrun[c] && (best < 0 || c == t->vlast)) best = c;
@@ -302,6 +506,153 @@ static void core_request(thr_t *t) {   // holding G; returns holding a core (or 
         G_left(); pthread_cond_timedwait(&t->cv, &G, &dl); G_took(__LINE__);
     }
 }
+#ifdef DM_CS2
+// The scheduler host thread: books parked signal handlers (woken by g_cs_kick), and once per slice preempts for waiters that have
+// waited a slice (equal priorities rotate), resends preemption signals that landed in host code (backing off 1, 2, 4 .. 16 slices),
+// drops requests no waiter needs any more,
+// takes the cores of owners sleeping in host code that a waiter has waited a slice for (read outside G), and logs every ~10 s
+static char cs2_tstate(int tid) {   // the state letter of /proc/self/task/<tid>/stat (0 = unreadable)
+    char path[64], buf[256]; snprintf(path, sizeof path, "/proc/self/task/%d/stat", tid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC); if (fd < 0) return 0;
+    ssize_t n = read(fd, buf, sizeof buf - 1); close(fd); if (n <= 0) return 0; buf[n] = 0;
+    char *p = strrchr(buf, ')'); return p && p[1] == ' ' ? p[2] : 0;
+}
+// Candidates for a /proc state read outside G: CK_STEAL = an owner a waiter has waited a slice for, CK_SIG = a resend. A resend
+// goes only to a thread that is not sleeping in the kernel: a signal there would only interrupt its host syscall (poll / select
+// return EINTR to the guest even under SA_RESTART); a sleeping owner of a wanted core is stolen instead
+enum { CK_STEAL, CK_SIG };
+#define CS2_NCAND 16
+typedef struct { thr_t *t; uint32_t h; int tid, kind; } cs2_cand_t;
+static void cs2_cand_add(cs2_cand_t *cand, int *nc, thr_t *o, int kind) {
+    if (*nc >= CS2_NCAND) return;
+    for (int i = 0; i < *nc; i++) if (cand[i].t == o && cand[i].kind == kind) return;
+    cand[(*nc)++] = (cs2_cand_t){o, o->handle, (int)o->mport, kind};
+}
+static int cs2_tick(uint64_t now, int slice_due, cs2_cand_t *cand, int *nc) {   // holding G; returns 1 while anything is pending
+    int busy = 0;
+    for (thr_t *t = g_all; t; t = t->all) if (!t->exited && !t->host_owned) cs2_settle(t);
+    for (thr_t *t = g_all; t; t = t->all) {
+        if (t->exited || t->host_owned) continue;
+        if (t->core_wait) {
+            busy = 1;
+            if (slice_due && now - t->core_want_ns >= g_cs_slice_ns) {
+                cs2_preempt_for(t, 1);
+                uint64_t m = core_mask_of(t);   // owners that may sit blocked in host code: checked outside G
+                for (thr_t *o = g_all; o && *nc < CS2_NCAND; o = o->all) {
+                    if (o->vcore < 0 || o->vcore > 3 || !(m >> o->vcore & 1) || o->host_owned || o->exited || !o->mport) continue;
+                    if (now - o->own_ns < g_cs_slice_ns || now - o->steal_ns < 4 * g_cs_slice_ns) continue;
+                    o->steal_ns = now; cs2_cand_add(cand, nc, o, CK_STEAL);
+                }
+            }
+        }
+        if (t->preempt && t->vcore >= 0 && (core_mask_of(t) >> t->vcore & 1) && !cs2_has_waiter(t, 1)) t->preempt = 0;   // nobody wants its core any more
+        if ((t->preempt && t->vcore >= 0) || atomic_load(&t->nocore)) {
+            busy = 1;
+            if (slice_due && t->mport && !atomic_load(&t->hdepth) && atomic_load(&t->pk) == PK_NONE && now - t->sig_ns >= g_cs_slice_ns * (uint64_t)(t->sig_gap > 0 ? t->sig_gap : 1)) {
+                if (atomic_exchange(&t->sig_defer, 0)) { if (t->sig_gap < 16) t->sig_gap = t->sig_gap > 0 ? t->sig_gap * 2 : 2; }
+                else t->sig_gap = 1;
+                t->sig_ns = now; cs2_cand_add(cand, nc, t, CK_SIG);
+            }
+        }
+    }
+    return busy;
+}
+static int cs2_live(thr_t *o, uint32_t h) { for (thr_t *u = g_all; u; u = u->all) if (u == o) return o->handle == h && !o->exited; return 0; }
+static void cs2_steal(thr_t *o) {   // holding G: o was seen sleeping in the kernel while a waiter wants its core
+    if (o->vcore < 0 || o->vcore > 3 || atomic_load(&o->pk) != PK_NONE || now_ns() - o->own_ns < g_cs_slice_ns) return;   // a fresh grant may not have woken yet
+    int c = o->vcore, want = 0;
+    for (thr_t *w = g_all; w && !want; w = w->all) want = w->core_wait && (core_mask_of(w) >> c & 1);
+    if (!want) return;
+    vcore_leave(o); o->preempt = 0; atomic_store(&o->nocore, 1); o->sig_ns = now_ns(); o->sig_gap = 1; atomic_store(&o->sig_defer, 0); g_cs.steals++;
+    if (!g_vrun[c]) core_grant(c);
+}
+static void cs2_cand_do(cs2_cand_t *c, char st) {   // holding G
+    if (!cs2_live(c->t, c->h)) return;
+    thr_t *t = c->t; int sleeping = st == 'S' || st == 'D';
+    if (c->kind == CK_STEAL) { if (sleeping) cs2_steal(t); return; }
+    if (sleeping) { atomic_store(&t->sig_defer, 1); if (t->preempt) cs2_steal(t); return; }   // still in host code: next resend later
+    // asked to give its core up and the last two signals found it running host code (driver / HLE work, no Switch equivalent):
+    // its core is taken too, rather than the waiter waiting for the safety net
+    if (t->preempt && t->vcore >= 0 && t->sig_gap >= 4) { uint64_t n = g_cs.steals; cs2_steal(t); g_cs.steals_run += g_cs.steals - n; return; }
+    if (atomic_load(&t->hdepth) || atomic_load(&t->pk) != PK_NONE || !((t->preempt && t->vcore >= 0) || atomic_load(&t->nocore))) return;
+    cs2_signal(t); g_cs.resent++;
+}
+static void cs2_owners(char *own, size_t n, int *nw) {   // holding G: the per-core owners and the number of core waiters
+    int q = 0; *nw = 0; own[0] = 0;
+    for (int c = 0; c < 4; c++) { thr_t *o = NULL; for (thr_t *t = g_all; t && !o; t = t->all) if (!t->exited && t->vcore == c) o = t;
+        q += snprintf(own + q, n - q, " c%d=%s%x", c, o ? "0x" : "-", o ? o->handle : 0); }
+    for (thr_t *t = g_all; t; t = t->all) *nw += !t->exited && t->core_wait;
+}
+static void cs2_log(double secs, const char *own, int nw) {   // after G: the counters are read racily
+    LOG("[sched] %.1fs: grants %llu (free %llu) waits %llu max wait %.2f ms (all-time %.2f) | preempt requests prio %llu slice %llu migrate %llu"
+        " | signals sent %llu (resent %llu) got %llu: parked in guest %llu, deferred in host %llu, stale %llu | honored at SVC exit %llu"
+        " | steals %llu (running host code %llu; /proc state checks %llu) | safety net %llu (cv %llu, signal %llu) | released yields %llu sleeps %llu spins %llu | owners%s waiting %d",
+        secs, (unsigned long long)g_cs.grants, (unsigned long long)g_cs.grant_free, (unsigned long long)g_cs.waits, g_cs.wait_ns_max / 1e6, g_cs.wait_ns_max_all / 1e6,
+        (unsigned long long)g_cs.req_prio, (unsigned long long)g_cs.req_slice, (unsigned long long)g_cs.req_migr,
+        (unsigned long long)g_cs.sent, (unsigned long long)g_cs.resent, (unsigned long long)atomic_load(&g_cs.sig_got), (unsigned long long)atomic_load(&g_cs.sig_park),
+        (unsigned long long)atomic_load(&g_cs.sig_defer), (unsigned long long)atomic_load(&g_cs.sig_stale), (unsigned long long)g_cs.svc_honor,
+        (unsigned long long)g_cs.steals, (unsigned long long)g_cs.steals_run, (unsigned long long)g_cs.steal_chk, (unsigned long long)(g_cs.over_cv + atomic_load(&g_cs.sig_over)),
+        (unsigned long long)g_cs.over_cv, (unsigned long long)atomic_load(&g_cs.sig_over),
+        (unsigned long long)g_cs.yields_rel, (unsigned long long)g_cs.sleeps_rel, (unsigned long long)g_cs.spins_rel, own, nw);
+    g_cs.wait_ns_max = 0;
+}
+static void *cs2_main(void *arg) {
+    (void)arg;
+#if defined(__linux__)
+    prctl(PR_SET_NAME, (unsigned long)"dm-csched", 0, 0, 0);
+#endif
+    guest_timer_slack();
+    int seen = atomic_load(&g_cs_kick), busy = 1;
+    uint64_t last_slice = 0, last_log = now_ns();
+    for (;;) {
+        uint64_t to = busy ? g_cs_slice_ns : 50000000ull;
+        struct timespec ts = {(time_t)(to / 1000000000u), (long)(to % 1000000000u)};
+        cs2_futex(&g_cs_kick, FUTEX_WAIT_PRIVATE, seen, &ts);
+        seen = atomic_load(&g_cs_kick);
+        cs2_cand_t cand[CS2_NCAND]; int nc = 0, nw = 0, logit; char own[96];
+        G_LOCK();   // now is read under G: every time stamp compared with it (core_want_ns, own_ns, sig_ns) was written under G
+        uint64_t now = now_ns(); int slice_due = now - last_slice >= g_cs_slice_ns * 9 / 10; if (slice_due) last_slice = now;
+        busy = cs2_tick(now, slice_due, cand, &nc);
+        if ((logit = now - last_log >= 10000000000ull)) cs2_owners(own, sizeof own, &nw);
+        G_UNLOCK();
+        if (nc) {
+            char st[CS2_NCAND]; for (int i = 0; i < nc; i++) st[i] = cs2_tstate(cand[i].tid);
+            G_LOCK(); g_cs.steal_chk += (uint64_t)nc; for (int i = 0; i < nc; i++) cs2_cand_do(&cand[i], st[i]); G_UNLOCK();
+        }
+        if (logit) { cs2_log((now - last_log) / 1e9, own, nw); last_log = now; }
+    }
+    return NULL;
+}
+#endif
+// [ETERNAL] Every SVC (hle.c gate_dispatch): an SVC is host code for the preemption signal (hdepth); leaving it is where a
+// preemption that found the thread in host code is honored, and where a thread whose core was taken while it slept in host code
+// gets one again. NULL / no-op unless DM_CORE_SCHED=2
+#ifdef DM_GAME_ETERNAL
+void *dm_csched_svc_enter(void) {
+#ifdef DM_CS2
+    if (g_csched != 2) return NULL;
+    thr_t *t = pthread_getspecific(g_keythr);
+    if (!t || t->host_owned) return NULL;
+    atomic_fetch_add(&t->hdepth, 1);
+    return t;
+#else
+    return NULL;
+#endif
+}
+void dm_csched_svc_leave(void *p) {
+#ifdef DM_CS2
+    thr_t *t = p;
+    if (atomic_fetch_sub(&t->hdepth, 1) != 1 || t->exited) return;
+    if (!t->preempt && !atomic_load(&t->nocore) && atomic_load(&t->pk) == PK_NONE && t->vcore >= 0) return;
+    G_LOCK();
+    if (t->preempt && t->vcore >= 0) { g_cs.svc_honor++; core_release(t); }
+    core_request(t);
+    G_UNLOCK();
+#else
+    (void)p;
+#endif
+}
+#endif
 static int64_t block(thr_t *t, int kind, int64_t ns) {
 #ifdef DM_GAME_ETERNAL
     if (csched_on()) { core_release(t); int64_t vr = block_inner(t, kind, ns); core_request(t); return vr; }
@@ -430,6 +781,9 @@ static void *thread_main(void *p) {
     guest_thread_init();
     G_LOCK(); while (!t->started) pthread_cond_wait(&t->cv, &G);
 #ifdef DM_GAME_ETERNAL
+#ifdef DM_CS2
+    if (g_csched == 2) cs2_thread_init();
+#endif
     core_request(t);
 #endif
     G_UNLOCK();
@@ -480,6 +834,9 @@ uint32_t svc_thread_main_init(void) {
 #endif
     G_UNLOCK();
     pthread_setspecific(g_keythr, t);
+#ifdef DM_CS2
+    if (g_csched == 2) { crash_thread_init(); cs2_thread_init(); }   // the preemption handler runs on the alternate stack
+#endif
     qos_class_t qc = QOS_CLASS_UNSPECIFIED; int rp = 0;
     pthread_get_qos_class_np(pthread_self(), &qc, &rp); t->qos = (uint32_t)qc;
     return t->handle;
@@ -719,6 +1076,26 @@ void svc_thread_dump(void) {
 #ifdef DM_GAME_DOOM
     { void dm_handoff_stats(uint64_t *, uint64_t *); uint64_t hn, hns; dm_handoff_stats(&hn, &hns); fprintf(stderr, "[dm] same-core handoffs %llu, total %.1f ms\n", (unsigned long long)hn, hns / 1e6); }
 #endif
+#ifdef DM_GAME_ETERNAL
+    if (g_csched > 0) {   // [ETERNAL] emulated cores: per core its owners (several only after a safety-net run) and the threads waiting for it
+        uint64_t nowc = now_ns();
+        for (int c = 0; c < 4; c++) {
+            char ln[1024]; int p = snprintf(ln, sizeof ln, "[dm] core %d (DM_CORE_SCHED=%d, holders %d): owner", c, g_csched, g_vrun[c]);
+            for (thr_t *t = g_all; t && p < (int)sizeof ln - 64; t = t->all) if (!t->exited && t->vcore == c)
+                p += snprintf(ln + p, sizeof ln - p, " %#x(p%d%s)", t->handle, t->prio, t->preempt ? ",preempt asked" : "");
+            p += snprintf(ln + p, sizeof ln - p, "; waiters");
+            for (thr_t *t = g_all; t && p < (int)sizeof ln - 64; t = t->all) if (!t->exited && t->core_wait && (core_mask_of(t) >> c & 1))
+                p += snprintf(ln + p, sizeof ln - p, " %#x(p%d,%.2fms%s)", t->handle, t->prio, (nowc - t->core_want_ns) / 1e6,
+#ifdef DM_CS2
+                              t->core_park ? ",parked" : ""
+#else
+                              ""
+#endif
+                              );
+            fprintf(stderr, "%s\n", ln);
+        }
+    }
+#endif
     for (thr_t *t = g_all; t; t = t->all) {
         module_t *m = module_of((void *)t->last_lr);
         // 线程名：SDK ThreadType+0x1a0 是名字指针（ThreadManager::SetInitialThreadNameUnsafe 0x34a2a4）；CreateThread 的 x2 = ThreadType*
@@ -740,6 +1117,17 @@ void svc_thread_dump(void) {
         fprintf(stderr, "[dm] 线程 %#x 「%s」优先级 %d 核 %d 掩码 %#llx CPU %.2fs svc %llu %s%s%s 等:%s addr=%#llx%s 最近 svc %#x lr=%s+%#llx\n", t->handle, nm, t->prio, t->core, (unsigned long long)t->mask,
                 cpu, t->nsvc, t->exited ? "已退出" : "", t->started ? "" : "未启动", life, kinds[t->wkind & 7], t->waddr, own, t->last_svc,
                 m ? m->name : "?", m ? t->last_lr - (uint64_t)m->base : t->last_lr);
+#ifdef DM_GAME_ETERNAL
+        if (!t->exited && (g_csched > 0 || t->vcore >= 0))   // [ETERNAL] its emulated core
+            fprintf(stderr, "[dm]   %#x core: owns %d (last %d)%s%s%s%s%s\n", t->handle, t->vcore, t->vlast, t->core_wait ? " waiting for a core" : "",
+                    t->preempt ? " preempt asked" : "",
+#ifdef DM_CS2
+                    atomic_load(&t->nocore) ? " no core (taken in host code)" : "", atomic_load(&t->pk) ? " parked in the preemption handler" : "", atomic_load(&t->hdepth) ? " in an SVC" : ""
+#else
+                    "", "", ""
+#endif
+                    );
+#endif
         if (have_raw) { char hx[200]; int q = 0; for (int i = 0; i < 64; i += 4) q += snprintf(hx + q, sizeof hx - q, "%08x ", *(uint32_t *)(raw + i));
                         fprintf(stderr, "[dm]   %#x 所等对象 %#llx 起 64 字节: %s\n", t->handle, t->waddr & ~0xfull, hx); }
         thr_bt(t);
@@ -821,7 +1209,18 @@ void dm_spin_wait(uint64_t gate, uint64_t site) {
     uint64_t now = now_ns();
     if (me->srun_svc != me->nsvc || now - me->spin_ret > SPIN_GAP_NS) me->srun_t0 = now;   // a new wait
     me->srun_svc = me->nsvc; me->nspin++;
-    if (on && now - me->srun_t0 >= poll_ns) { me->nyield++; yield_for(me, now - me->srun_t0); }
+    if (on && now - me->srun_t0 >= poll_ns) { me->nyield++;
+#ifdef DM_CS2
+        // preemptive cores: a guest loop that has polled for poll_ns waits for another thread; its back-off sleep leaves the core to
+        // any waiter there (on Horizon it would spin on; here the thread it waits for may be the waiter)
+        int rel = 0;
+        if (g_csched == 2 && !me->host_owned) { G_LOCK(); if (me->vcore >= 0 && cs2_has_waiter(me, 1)) { core_release(me); rel = 1; g_cs.spins_rel++; } G_UNLOCK(); }
+        yield_for(me, now - me->srun_t0);
+        if (rel) { G_LOCK(); core_request(me); G_UNLOCK(); }
+#else
+        yield_for(me, now - me->srun_t0);
+#endif
+    }
     me->spin_ret = now_ns();
 }
 // Sleep until dl (host monotonic ns) on time: each step sleeps 3/4 of the remaining time until within 20 us (timer slack overshoot;
@@ -853,7 +1252,7 @@ int svc_thread(int num, uint64_t *regs) {
     int r = svc_thread_impl(num, regs);
 #ifdef DM_GAME_ETERNAL
     {   thr_t *me = pthread_getspecific(g_keythr);   // core scheduler: give the core up when a better thread asked for it, or after a yield
-        if (me && csched_on() && !me->host_owned && (me->preempt || (yield && me->vcore >= 0))) {
+        if (me && csched_on() == 1 && !me->host_owned && (me->preempt || (yield && me->vcore >= 0))) {   // mode 2: dm_csched_svc_leave, SleepThread
             G_LOCK(); if (me->preempt || yield) { core_release(me); core_request(me); } G_UNLOCK(); }
     }
 #endif
@@ -861,6 +1260,9 @@ int svc_thread(int num, uint64_t *regs) {
     thr_t *me = pthread_getspecific(g_keythr);
     static int handoff = -1;   // DM_HANDOFF=0 turns the same-core wake handoff off (diagnosis of a suspected handoff stall)
     if (handoff < 0) { const char *e = getenv("DM_HANDOFF"); handoff = !(e && *e && atoi(e) == 0); if (!handoff) LOG("DM_HANDOFF=0: no same-core wake handoffs"); }
+#ifdef DM_GAME_ETERNAL
+    if (g_csched == 2 && me) me->yield_pending = 0;   // preemptive cores: the woken thread preempts its core's holder itself
+#endif
     if (me && me->yield_pending && handoff) {   // this SVC woke / started a higher-priority thread pinned to our core: let it run until it blocks
         uint64_t t0 = now_ns(); int w = dm_yield_to_core_peers(0);
         if (w) { g_preempt_n++; g_preempt_ns += now_ns() - t0; }
@@ -908,8 +1310,19 @@ static int svc_thread_impl(int num, uint64_t *regs) {
             thr_t *me = pthread_getspecific(g_keythr);
             uint64_t t0 = g_flag.bootprof ? now_ns() : 0;
             if ((ns > 0 || ns == -2) && me && me->nhand) { G_LOCK(); hand_leave(me); G_UNLOCK(); }
+#ifdef DM_CS2
+            // preemptive cores: a sleep leaves its core; a yield hands it to a waiter of the same or a better priority there (-2 =
+            // YieldToAnyThread: any waiter) and asks for a core again afterwards
+            int cs_rel = 0;
+            if (me && g_csched == 2 && !me->host_owned) { G_LOCK();
+                if (me->vcore >= 0 && (ns > 0 || cs2_has_waiter(me, ns == -2))) { core_release(me); cs_rel = 1; if (ns > 0) g_cs.sleeps_rel++; else g_cs.yields_rel++; }
+                G_UNLOCK(); }
+#endif
             if ((ns > 0 && dm_detclock_enabled()) || ns >= 20000) dm_guest_sleep_ns(ns);
             else thr_yield(me, regs);   // yields, and sleeps under 20 us (sleep_precise would return at once): back-off path
+#ifdef DM_CS2
+            if (cs_rel) { G_LOCK(); core_request(me); G_UNLOCK(); }
+#endif
             if (g_flag.bootprof) { uint64_t d = now_ns() - t0; dm_prof_add(PROF_SLEEP, d, 0); if (me && me->handle == 0x1001) dm_prof_add(PROF_MAIN_WAIT, d, 0); }
             return 1;
         }
@@ -940,7 +1353,11 @@ static int svc_thread_impl(int num, uint64_t *regs) {
             if (t->mask && (t->core < 0 || !(t->mask >> t->core & 1))) t->core = __builtin_ctzll(t->mask);
 #ifdef DM_GAME_ETERNAL
             if (t->vcore >= 0 && !(t->mask >> t->vcore & 1)) { G_LOCK();   // migrated off a core the new mask excludes
-                if (t->vcore >= 0) { if (!csched_on()) { vcore_leave(t); vcore_enter(t); } else if (t == cur()) { core_release(t); core_request(t); } else t->preempt = 1; }
+                if (t->vcore >= 0) { if (!csched_on()) { vcore_leave(t); vcore_enter(t); } else if (t == cur()) { core_release(t); core_request(t); }
+#ifdef DM_CS2
+                    else if (g_csched == 2) { if (!t->preempt) { t->preempt = 1; t->preempt_by = 0; t->sig_gap = 1; atomic_store(&t->sig_defer, 0); cs2_signal(t); } }   // preempted at once
+#endif
+                    else t->preempt = 1; }
                 G_UNLOCK(); }
 #endif
         }
@@ -952,7 +1369,10 @@ static int svc_thread_impl(int num, uint64_t *regs) {
 #ifdef DM_GAME_DOOM
     case 0x10: { thr_t *t = cur(); int c = t->core;   // never negative: no ideal core reports the lowest core the mask allows
 #ifdef DM_GAME_ETERNAL
-                 if (t->vcore >= 0) { regs[0] = (uint64_t)(uint32_t)t->vcore; return 1; }   // emulated migration (vcore_enter)
+                 { int vc = t->vcore; if (vc >= 0) { regs[0] = (uint64_t)(uint32_t)vc; return 1; } }   // emulated migration (vcore_enter) / the owned core
+#ifdef DM_CS2
+                 if (g_csched == 2 && t->vlast >= 0) { regs[0] = (uint64_t)(uint32_t)t->vlast; return 1; }   // core taken while in host code: the last one
+#endif
 #endif
                  regs[0] = (uint64_t)(uint32_t)(c >= 0 ? c : t->mask ? __builtin_ctzll(t->mask) : 0); return 1; }
 #else
