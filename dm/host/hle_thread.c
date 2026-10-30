@@ -442,13 +442,36 @@ static int cs2_has_waiter(thr_t *t, int any) {   // holding G: a waiter could ta
     for (thr_t *w = g_all; w; w = w->all) if (w->core_wait && (core_mask_of(w) >> t->vcore & 1) && (any || w->prio <= t->prio)) return 1;
     return 0;
 }
+// [ETERNAL] Horizon keeps a thread on its active core (initially the ideal core): a woken thread goes to that core's queue and
+// preempts a worse-priority thread running there; it migrates only when its core is taken by an equal or better thread and another
+// allowed core is idle. Taking any free core instead (30.10) put the render thread V (ideal core 1, prio 43) on core 0 / 2 while
+// core 1 was free, so the core-1-pinned job worker (prio 45) ran and took the load-screen job V waits for; on the Switch the worker
+// cannot run while V is runnable on core 1, and V picks the job up itself (the TELEPORTING cycle). DM_CORE_SCHED_HOME=0: any free core.
+static int cs2_home(thr_t *t) {
+    uint64_t m = core_mask_of(t);
+    if (t->vlast >= 0 && t->vlast < 4 && (m >> t->vlast & 1)) return t->vlast;
+    if (t->core >= 0 && t->core < 4 && (m >> t->core & 1)) return t->core;
+    return __builtin_ctzll(m);
+}
+static thr_t *cs2_owner(int c) { for (thr_t *o = g_all; o; o = o->all) if (o->vcore == c && !o->exited) return o; return NULL; }
 static void cs2_request(thr_t *t) {   // holding G; returns holding a core (or past the liveness limit)
     cs2_settle(t); atomic_store(&t->nocore, 0);
     if (t->vcore >= 0) return;
-    int c = cs2_free_for(t);
+    static int home_on = -1; if (home_on < 0) { const char *e = getenv("DM_CORE_SCHED_HOME"); home_on = !(e && *e == '0'); }
+    int c = -1, asked = 0;
+    if (home_on) {
+        const int h = cs2_home(t);
+        if (!g_vrun[h]) c = h;
+        else { thr_t *o = cs2_owner(h);
+            if (o && o != t && o->prio > t->prio && !o->host_owned) {   // a worse thread runs on our core: preempt it, stay
+                if (!o->preempt && atomic_load(&o->pk) == PK_NONE) { o->preempt = 1; o->preempt_by = t->handle; o->sig_gap = 1; atomic_store(&o->sig_defer, 0); cs2_signal(o); g_cs.req_prio++; }
+                asked = 1;
+            } else c = cs2_free_for(t);   // an equal or better thread has it: migrate to an idle allowed core if there is one
+        }
+    } else c = cs2_free_for(t);
     if (c >= 0) { cs2_take(t, c); g_cs.grants++; g_cs.grant_free++; return; }
     t->core_wait = 1; t->core_park = 0; t->core_want_ns = now_ns(); g_cs.waits++;
-    cs2_preempt_for(t, 0);
+    if (!asked) cs2_preempt_for(t, 0);
     cs2_kick();   // the scheduler thread switches to slice cadence
     while (t->core_wait) {
         uint64_t waited = now_ns() - t->core_want_ns;
