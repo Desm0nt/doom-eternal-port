@@ -1901,8 +1901,23 @@ void apply_image_writebacks(const void *slot){
 // a packed texel, e.g. DOOM's post-process compute 927db1fc reading the R11G11B10F scene as R32ui) needs a view in that
 // format; a view in the image's own float format is undefined behaviour in Vulkan and returned garbage on Adreno (the
 // green world). 32-bit colour images get an R32_UINT / R32_SINT view (mutable format, same texel size).
-template<class B> VkFormat storage_int_view(const B &b,Image &im,const view_t *v){
+// [ETERNAL] declared: the shader's SPIR-V ImageFormat for this binding (0 unknown). A declared format of the image's texel size
+// gets a view in exactly that format (a typed storage image must be viewed in its declared format; R32_UINT under an Rgba8ui /
+// Rg16ui declaration returns one channel). With another texel size no compatible view exists (an R8ui access of an RGBA8 image
+// is Maxwell raw surface addressing, x in bytes): the translator has to address the image in its texel format, so it keeps the
+// old R32 view and is logged once per format pair and shader (DM_GFX_STORAGE_EXACT=0: the old R32 rule for every image).
+// Float / normalized declarations keep the image's own format view as before (a formatted Maxwell load converts from the
+// surface format; reinterpreting its bits would change values): only integer declarations, which already got a forced view.
+uint64_t storage_fmt_exact=0,storage_fmt_mismatch=0;VkFormat spirv_image_format(uint32_t f);unsigned spirv_image_format_bytes(uint32_t f);
+template<class B> VkFormat storage_int_view(const B &b,Image &im,const view_t *v,uint32_t declared=0,const char *shader=""){
     if(b.type!=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || (b.flags&3))return VK_FORMAT_UNDEFINED;   // formatless: own format
+    static const bool exact=[]{const char *e=getenv("DM_GFX_STORAGE_EXACT");const bool on=!(e && *e=='0');if(!on)xbg_logf("NVN DM_GFX_STORAGE_EXACT=0 (R32 integer storage views by scalar kind)");return on;}();
+    if(exact && declared && ((b.flags>>16)&3) && !im.decoded && im.aspects==VK_IMAGE_ASPECT_COLOR_BIT){const VkFormat want=spirv_image_format(declared);const unsigned wb=spirv_image_format_bytes(declared);
+        const VkFormat own=im.view_format(v);
+        if(want!=VK_FORMAT_UNDEFINED && wb==im.bpp){if(want==own)return VK_FORMAT_UNDEFINED;
+            if(format_properties(want).optimalTilingFeatures&VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT){++storage_fmt_exact;static std::set<std::pair<int,int>> told;if(told.insert({int(own),int(want)}).second)xbg_logf("NVN storage image declared format %u on format %d: view %d (shader %s binding %u)",declared,int(own),int(want),shader,b.binding);return want;}}
+        ++storage_fmt_mismatch;static std::set<std::tuple<int,uint32_t,std::string>> told;if(told.size()<64 && told.insert(std::make_tuple(int(own),declared,std::string(shader))).second)
+            xbg_logf("NVN storage image declared format %u (%u bytes) on format %d (%u bytes) shader %s binding %u: no compatible view, kept the R32 rule (translator must address it in the texel format; count %llu)",declared,wb,int(own),im.bpp,shader,b.binding,(unsigned long long)storage_fmt_mismatch);}
     const unsigned scalar=(b.flags>>16)&3;if(!scalar)return VK_FORMAT_UNDEFINED;
     const VkFormat own=im.view_format(v);
     if(own==VK_FORMAT_R32_UINT || own==VK_FORMAT_R32_SINT || im.bpp!=4 || im.aspects!=VK_IMAGE_ASPECT_COLOR_BIT || im.decoded)return VK_FORMAT_UNDEFINED;
@@ -2526,12 +2541,14 @@ const RegisteredTexture *dim_check(const xbg_shader_binding &b,const RegisteredT
 std::string control_key(const void *data){char key[17];need(xbg_shader_control_key(data,key)==0,"Missing shader control segment");return key;}
 struct Shader {std::string key;uint32_t stage;VkShaderModule module{};std::vector<xbg_shader_binding> bindings;std::vector<uint32_t> inputs,input_classes;std::vector<uint8_t> c1;
     std::set<uint32_t> storage_writes; // Vulkan bindings of storage buffers the SPIR-V may write
+    std::vector<std::pair<uint32_t,uint32_t>> image_formats; // [ETERNAL] set-0 storage images: binding -> SPIR-V ImageFormat of the final module (spirv_storage_formats)
     bool discards=true; // fragment shader may kill/demote (conservative default)
     XbgRasterFacts raster; // position input (vertex), declared outputs and SampleMask (fragment): first_draw_covers
     Buffer c1_buffer{};bool c1_ready=false;
     int gs_gate_slot=-1;uint32_t gs_gate_offset=0,gs_gate_value=0; // [perf3] pass-through GS: uniform slot / byte / value of its switch (xbg_spirv_gs_passthru_gate)
     uint32_t pool_mask=0; // [ETERNAL] set-1 bindless pool arrays it reads (bindless::TEX2D/TEX3D/SAMP bits); stripped from bindings
     std::shared_ptr<const XbgPoolIdxProgram> pool_index; // [ETERNAL] how its pool indices are computed (bindless::analyze; null: none / not analysable)
+    uint32_t image_format(uint32_t binding) const {for(auto &f:image_formats)if(f.first==binding)return f.second;return 0;}
     ~Shader(){if(module)vkDestroyShaderModule(cfg.device,module,nullptr);}};
 // Storage buffers written by a shader. Pointers rooted at a storage-buffer
 // variable that reach OpStore/OpCopyMemory/atomics, function calls, phis or
@@ -2567,6 +2584,37 @@ std::map<uint32_t,uint32_t> spirv_uniform_extent(const std::vector<uint32_t> &w)
         auto st=stride.find(m0->second);if(st==stride.end()||st->second!=16)continue;
         auto mi=max_index.find(v);result[b->second]=mi==max_index.end()?16:(mi->second+1)*16;}
     return result;
+}
+// [ETERNAL] Set-0 storage image bindings -> declared SPIR-V ImageFormat (OpTypeImage word 8; 0 = Unknown), read from the final
+// module: the XGS binding flags carry shape and scalar kind only, and the host chose R32 by scalar + 4-byte texel for every typed
+// integer image (VVL Undefined-Value-StorageImage-FormatMismatch-ImageView: PS 760d24bb binding 88 R8ui got an R32_UINT view).
+std::vector<std::pair<uint32_t,uint32_t>> spirv_storage_formats(const std::vector<uint32_t> &w){
+    std::unordered_map<uint32_t,uint32_t> binding,set,ptr,elem,image,vars;std::vector<std::pair<uint32_t,uint32_t>> out;
+    for(size_t i=5;i<w.size();){const uint32_t n=w[i]>>16,op=w[i]&0xffff;if(!n || i+n>w.size())break;
+        if(op==71 && n>=4){if(w[i+2]==33)binding[w[i+1]]=w[i+3];else if(w[i+2]==34)set[w[i+1]]=w[i+3];}
+        else if(op==32 && n>=4)ptr[w[i+1]]=w[i+3];
+        else if((op==28 || op==29) && n>=3)elem[w[i+1]]=w[i+2];
+        else if(op==25 && n>=9 && w[i+7]==2)image[w[i+1]]=w[i+8];   // Sampled 2: storage image
+        else if(op==59 && n>=4 && w[i+3]==0)vars[w[i+2]]=w[i+1];      // UniformConstant variable -> pointer type
+        i+=n;}
+    for(auto &v:vars){auto p=ptr.find(v.second);if(p==ptr.end())continue;uint32_t t=p->second;for(int k=0;k<4;k++){auto e=elem.find(t);if(e==elem.end())break;t=e->second;}
+        auto im=image.find(t);auto b=binding.find(v.first);auto st=set.find(v.first);if(im==image.end() || b==binding.end() || (st!=set.end() && st->second!=0))continue;
+        out.push_back({b->second,im->second});}
+    return out;
+}
+// SPIR-V ImageFormat -> Vulkan format (VK_FORMAT_UNDEFINED: Unknown / not mapped) and its bytes per texel
+VkFormat spirv_image_format(uint32_t f){
+    static const VkFormat t[42]={VK_FORMAT_UNDEFINED,VK_FORMAT_R32G32B32A32_SFLOAT,VK_FORMAT_R16G16B16A16_SFLOAT,VK_FORMAT_R32_SFLOAT,VK_FORMAT_R8G8B8A8_UNORM,VK_FORMAT_R8G8B8A8_SNORM,
+        VK_FORMAT_R32G32_SFLOAT,VK_FORMAT_R16G16_SFLOAT,VK_FORMAT_B10G11R11_UFLOAT_PACK32,VK_FORMAT_R16_SFLOAT,VK_FORMAT_R16G16B16A16_UNORM,VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+        VK_FORMAT_R16G16_UNORM,VK_FORMAT_R8G8_UNORM,VK_FORMAT_R16_UNORM,VK_FORMAT_R8_UNORM,VK_FORMAT_R16G16B16A16_SNORM,VK_FORMAT_R16G16_SNORM,VK_FORMAT_R8G8_SNORM,
+        VK_FORMAT_R16_SNORM,VK_FORMAT_R8_SNORM,VK_FORMAT_R32G32B32A32_SINT,VK_FORMAT_R16G16B16A16_SINT,VK_FORMAT_R8G8B8A8_SINT,VK_FORMAT_R32_SINT,VK_FORMAT_R32G32_SINT,
+        VK_FORMAT_R16G16_SINT,VK_FORMAT_R8G8_SINT,VK_FORMAT_R16_SINT,VK_FORMAT_R8_SINT,VK_FORMAT_R32G32B32A32_UINT,VK_FORMAT_R16G16B16A16_UINT,VK_FORMAT_R8G8B8A8_UINT,
+        VK_FORMAT_R32_UINT,VK_FORMAT_A2B10G10R10_UINT_PACK32,VK_FORMAT_R32G32_UINT,VK_FORMAT_R16G16_UINT,VK_FORMAT_R8G8_UINT,VK_FORMAT_R16_UINT,VK_FORMAT_R8_UINT,VK_FORMAT_R64_UINT,VK_FORMAT_R64_SINT};
+    return f<42?t[f]:VK_FORMAT_UNDEFINED;
+}
+unsigned spirv_image_format_bytes(uint32_t f){
+    static const uint8_t t[42]={0,16,8,4,4,4,8,4,4,2,8,4,4,2,2,1,8,4,2,2,1,16,8,4,4,8,4,2,2,1,16,8,4,4,4,8,4,2,2,1,8,8};
+    return f<42?t[f]:0;
 }
 std::set<uint32_t> spirv_storage_writes(const std::vector<uint32_t> &w,bool &unknown){
     std::map<uint32_t,uint32_t> binding,storage_class,root;std::set<uint32_t> written_vars;unknown=false;
@@ -2965,6 +3013,7 @@ Shader *load_shader(const void *control){
     {auto extent=spirv_uniform_extent(words);uint32_t trimmed=0;for(auto &b:p->bindings)if(b.type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && b.source==XBG_SOURCE_UNIFORM){auto e=extent.find(b.binding);uint32_t declared=b.bytes?b.bytes:65536;if(e!=extent.end() && e->second<declared){b.bytes=e->second;++trimmed;}}uniform_trimmed+=trimmed;}
     {bool kill=false;for(size_t i=5;i<words.size();){uint32_t n=words[i]>>16,op=words[i]&0xffff;if(op==252||op==4416||op==5380){kill=true;break;}if(!n)break;i+=n;}p->discards=kill;}
     p->raster=xbg_spirv_raster_facts(words.data(),words.size(),h.stage);
+    p->image_formats=spirv_storage_formats(words);
     {bool unknown=false;p->storage_writes=spirv_storage_writes(words,unknown);if(unknown){for(auto &b:p->bindings)if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)p->storage_writes.insert(b.binding);}}
     if(h.stage==0){p->input_classes.resize(p->inputs.size());need(xbg_vertex_input_classes(words.data(),words.size(),p->inputs.data(),p->inputs.size(),p->input_classes.data())==0,"Unsupported vertex input scalar interface");}
     load_t3=timing_clock();
@@ -4533,7 +4582,7 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
                     VkBufferViewCreateInfo v{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};v.buffer=buf->buffer;v.offset=buf->offset;v.format=format(texture.d.format);v.range=bytes;VkBufferView bv;{auto &cache=recording_slot().texel_views;std::array<uint64_t,4> key{uint64_t(v.buffer),v.offset,v.range,uint64_t(v.format)};auto f=cache.find(key);if(f!=cache.end())bv=f->second;else{VK(vkCreateBufferView(cfg.device,&v,nullptr,&bv));cache.emplace(key,bv);}}texel_views.push_back(bv);write.pTexelBufferView=&texel_views.back();}}
                 else{if(aspect(texture.d.format)!=VK_IMAGE_ASPECT_COLOR_BIT){auto prior=images.find(texture.serial);if(prior==images.end() || (!prior->second->uploaded && !prior->second->gpu_written))xbg_logf("NVN initial depth descriptor shader=%s stage=%u slot=%u id=%d serial=%llu format=%#x",shader.key.c_str(),ns,slot,id,(unsigned long long)texture.serial,texture.d.format);}
                     VkDescriptorImageInfo ii{};
-                    Image &im=get_image(&texture,true);if(DESC_ABANDON(out))return;   /* [ETERNAL] get_image submitted: commands.command is stale */provenance_log("BIND shader=%s stage=%u slot=%u id=%d handle=%llu descriptorMem=%p descriptorOff=%lld type=%u",shader.key.c_str(),ns,slot,id,(unsigned long long)handle,state.texture_pool.pool?state.texture_pool.pool->mem:nullptr,(long long)state.texture_pool.off,unsigned(b.type));provenance_image("BIND",&texture,im,registered.has_view?&registered.view:nullptr);{Image &sm=im;if(b.type!=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && !sm.sampled_ever){sm.sampled_ever=true;}}DESC_CALL(ImageTransition, prepare_read(im,commands.command,b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE));if(desc_memo_recording)desc_memo_images.push_back({&texture,&im,record,record->revision,uint8_t(b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)});ii.imageView=DESC_CALL(ImageView, im.view(registered.has_view?&registered.view:nullptr,false,b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,storage_int_view(b,im,registered.has_view?&registered.view:nullptr),dim_target));ii.imageLayout=VK_IMAGE_LAYOUT_GENERAL;
+                    Image &im=get_image(&texture,true);if(DESC_ABANDON(out))return;   /* [ETERNAL] get_image submitted: commands.command is stale */provenance_log("BIND shader=%s stage=%u slot=%u id=%d handle=%llu descriptorMem=%p descriptorOff=%lld type=%u",shader.key.c_str(),ns,slot,id,(unsigned long long)handle,state.texture_pool.pool?state.texture_pool.pool->mem:nullptr,(long long)state.texture_pool.off,unsigned(b.type));provenance_image("BIND",&texture,im,registered.has_view?&registered.view:nullptr);{Image &sm=im;if(b.type!=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && !sm.sampled_ever){sm.sampled_ever=true;}}DESC_CALL(ImageTransition, prepare_read(im,commands.command,b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE));if(desc_memo_recording)desc_memo_images.push_back({&texture,&im,record,record->revision,uint8_t(b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)});ii.imageView=DESC_CALL(ImageView, im.view(registered.has_view?&registered.view:nullptr,false,b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,storage_int_view(b,im,registered.has_view?&registered.view:nullptr,shader.image_format(b.binding),shader.key.c_str()),dim_target));ii.imageLayout=VK_IMAGE_LAYOUT_GENERAL;
                     if(capture.active){char label[100];snprintf(label,sizeof(label),"st%u-bind%u-el%u-input",st,b.binding,element);out.capture_inputs.push_back({&im,registered.view,registered.has_view,label});capture_log("TEXTURE label=%s shader=%s nvnStage=%u slot=%u handle=%#llx id=%d serial=%llu cachedSerial=%llu image=%p view=%p viewFormat=%u sourceKind=%u",label,shader.key.c_str(),ns,slot,(unsigned long long)handle,id,(unsigned long long)texture.serial,(unsigned long long)im.source.serial,(void*)im.image,(void*)ii.imageView,unsigned(im.view_format(registered.has_view?&registered.view:nullptr)),b.source);}
                     if(b.type==VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || b.type==VK_DESCRIPTOR_TYPE_SAMPLER){DESC_SCOPE(SamplerBind);uint64_t sh=handle;if(b.sampler_slot!=UINT32_MAX && !from_ubo){need(b.sampler_slot<128,"Sampler slot out of range");sh=state.samp[ns][b.sampler_slot];}int sid=int(sh>>20);samp_par parameters{};if(sid==0){parameters.ws=parameters.wt=parameters.wr=7;parameters.aniso=1;parameters.cmp_func=1;}
                         else{auto sp=samplers.find(pool_key(&state.sampler_pool));auto &table=sp==samplers.end()?legacy_samplers:sp->second;auto sa=table.find(sid);
