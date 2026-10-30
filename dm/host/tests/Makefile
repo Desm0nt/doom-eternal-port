@@ -202,3 +202,10 @@ $(B)/t_warp_diag: t_warp_diag.c ../dm_rift.c ../dm_unit.h | $(B)
 
 $(B)/t_loader_weak: t_loader_weak.c ../loader.c ../hle.c ../dm.h ../hle.h | $(B)
 	clang -O1 -Wno-deprecated-declarations -I.. -Wl,-dead_strip -o $@ t_loader_weak.c ../hle.c
+
+# [ETERNAL] DM_NATIVE_OS primitives (../hle_nativeos.c): Linux only (futexes), so not part of run: make nativeos
+.PHONY: nativeos
+nativeos: $(B)/t_nativeos
+	$(B)/t_nativeos
+$(B)/t_nativeos: t_nativeos.c ../hle_nativeos.c | $(B)
+	cc -O2 -Wall -Wno-unused-function -pthread -o $@ t_nativeos.c

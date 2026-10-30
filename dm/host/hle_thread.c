@@ -95,6 +95,7 @@ typedef struct thr {
     _Atomic uint64_t hand_epoch;   // this thread's current handoff; threads it makes runnable belong to it until its next thread SVC returns
     struct { struct thr *by; uint64_t epoch; } hand[4]; int nhand;   // the handoffs this thread was made runnable for, until it blocks
     int native_wait;           // nesting depth of a blocking native HLE wait (G held)
+    int nw_kind; uint64_t nw_obj, nw_lr, nw_ns;   // [ETERNAL] DM_NATIVE_OS futex wait (hle_nativeos.c): kind, object, guest caller, since
     int host_owned;            // a guest thread the host created itself (dm_guest_thread_spawn): not one of the game's threads
     const uint32_t *whs; int whn;   // WaitSynchronization's handle array while waiting there: a signal wakes only waiters holding the object
     uint64_t nyield, nbackoff, yrun_svc, yrun_t0, yrun_sig, yrun_sig2;   // yields, back-off sleeps, current run of yields (thr_yield)
@@ -689,6 +690,33 @@ static int64_t block(thr_t *t, int kind, int64_t ns) {
     if (t->handle == 0x1001) dm_prof_add(PROF_MAIN_WAIT, d, 0);
     return r;
 }
+// [ETERNAL] DM_NATIVE_OS (hle_nativeos.c): a guest thread about to sleep on a host futex standing for an nn::os wait. Like block():
+// the emulated core is given up (DM_CORE_SCHED token, else the DM_VCORE running count) and taken again after; the thread is in a
+// native wait (a same-core handoff does not wait for it) and the hang dump shows what it waits on. Returns a token for _end (NULL
+// for a host thread). Not on the fast paths: only around an actual futex sleep
+void *dm_nos_wait_begin(int kind, uint64_t obj, uint64_t lr) {
+    thr_t *t = pthread_getspecific(g_keythr);
+    if (!t) return NULL;
+    G_LOCK();
+    t->native_wait++; hand_leave(t);
+    t->nw_kind = kind; t->nw_obj = obj; t->nw_lr = lr; t->nw_ns = now_ns();
+#ifdef DM_GAME_ETERNAL
+    if (csched_on()) core_release(t); else vcore_leave(t);
+#endif
+    G_UNLOCK();
+    return t;
+}
+void dm_nos_wait_end(void *tok) {
+    thr_t *t = tok;
+    if (!t) return;
+    G_LOCK();
+    if (!t->native_wait) die("unbalanced native nn::os wait");
+    t->native_wait--; t->nw_kind = 0;
+#ifdef DM_GAME_ETERNAL
+    if (csched_on()) core_request(t); else vcore_enter(t);
+#endif
+    G_UNLOCK();
+}
 // 主线程的短等待先自旋再睡：D2R 主线程每帧约 45 次等工作线程持有的客体锁，81% 只等 10–25 µs（Redmi K50 Ultra 营地），其中大半是
 // futex 睡下、唤醒与核心退出空闲的开销，而不是持锁时间。先照常登记为等待者（交接仍会选中它），放开 G，轮询自己的 woke 至多
 // g_spin_ns，再照旧睡。宿主不要求就不开：DM_HLE_SPIN_US（安卓 App 设置）；只有客体主线程自旋。
@@ -1100,7 +1128,12 @@ void svc_thread_dump(void) {
 #ifdef DM_GAME_ETERNAL
     {   uint64_t want[64][2]; int nw = 0;   // the semaphores (SemaphoreType = cv wait key - 0x20, from the trace) of the threads blocked in a cv wait
         for (thr_t *t = g_all; t && nw < 64; t = t->all) if (t->wkind == 2) { want[nw][0] = t->wkey - 0x20; want[nw][1] = t->handle; nw++; }
+        for (thr_t *t = g_all; t && nw < 64; t = t->all) if (t->nw_kind == 3) { want[nw][0] = t->nw_obj; want[nw][1] = t->handle; nw++; }   // DM_NATIVE_OS semaphore waits
         dm_jobtrace_dump(want, nw);
+        void dm_nativeos_dump(const uint64_t *, const uint32_t *, int) __attribute__((weak));
+        if (dm_nativeos_dump) { uint64_t no[64]; uint32_t nt[64]; int nn = 0;   // DM_NATIVE_OS: the objects native waiters sleep on
+            for (thr_t *t = g_all; t && nn < 64; t = t->all) if (t->nw_kind && !t->exited) { no[nn] = t->nw_obj; nt[nn] = t->handle; nn++; }
+            dm_nativeos_dump(no, nt, nn); }
         for (thr_t *t = g_all; t; t = t->all) fprintf(stderr, "[dm] thread %#x tp=%#llx\n", t->handle, (unsigned long long)t->tp); }
 #endif
     int nh = 0; for (int i = 1; i < MAX_H; i++) nh += g_h[i].type != O_FREE;
@@ -1150,6 +1183,12 @@ void svc_thread_dump(void) {
                 cpu, t->nsvc, t->exited ? "已退出" : "", t->started ? "" : "未启动", life, kinds[t->wkind & 7], t->waddr, own, t->last_svc,
                 m ? m->name : "?", m ? t->last_lr - (uint64_t)m->base : t->last_lr);
 #ifdef DM_GAME_ETERNAL
+        if (t->nw_kind) {   // [ETERNAL] DM_NATIVE_OS: sleeping on a host futex for an nn::os object (hle_nativeos.c)
+            static const char *const nk[] = {"?", "mutex", "condition variable", "semaphore", "event", "rw lock (read)", "rw lock (write)"};
+            module_t *lm = module_of((void *)t->nw_lr);
+            fprintf(stderr, "[dm]   %#x native wait: %s %#llx for %.1f ms, called from %s+%#llx\n", t->handle, nk[t->nw_kind < 7 ? t->nw_kind : 0],
+                    (unsigned long long)t->nw_obj, (now_ns() - t->nw_ns) / 1e6, lm ? lm->name : "?", (unsigned long long)(lm ? t->nw_lr - (uint64_t)lm->base : t->nw_lr));
+        }
         if (!t->exited && (g_csched > 0 || t->vcore >= 0))   // [ETERNAL] its emulated core
             fprintf(stderr, "[dm]   %#x core: owns %d (last %d)%s%s%s%s%s\n", t->handle, t->vcore, t->vlast, t->core_wait ? " waiting for a core" : "",
                     t->preempt ? " preempt asked" : "",

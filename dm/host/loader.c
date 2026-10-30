@@ -266,7 +266,18 @@ static void register_gates(module_t *m, const char *dir) {
     LOG("%s: gates %d patch_off %#llx keys %lu/%lu/%lu/%lu", m->name, ng, m->patch_off, (unsigned long)(unsigned)g_key18, (unsigned long)(unsigned)g_keytls, (unsigned long)(unsigned)g_keytlr, (unsigned long)(unsigned)g_keygate);   // 同上：bionic 的 pthread_key_t 是 int | as above: bionic pthread_key_t is int
 }
 
+// [ETERNAL] DM_NATIVE_OS (hle_nativeos.c): main's imports of the nn::os mutex / condition variable / semaphore / event /
+// reader-writer lock functions bind to host futex implementations (the SDK's own references keep the SDK). Weak: hosts without
+// the file (Apple builds) never bind
+void *dm_nativeos_lookup(const char *name) __attribute__((weak));
+void dm_nativeos_report(void) __attribute__((weak));
+static void *native_lookup(const char *name) {
+    void *f = dm_nativeos_lookup(name);
+    void *hlecount_wrap(const char *, const char *, void *);
+    return f ? hlecount_wrap("NATIVE", name, f) : NULL;   // DM_HLECOUNT: a counting stub
+}
 static void relocate(module_t *m) {
+    const int native_os = dm_nativeos_lookup && !strcmp(m->name, "main");
     uint64_t rela = 0, relasz = 0, jmprel = 0, pltsz = 0;
     for (const Elf64_Dyn *d = m->dyn; d->d_tag; d++) switch (d->d_tag) {
         case DT_RELA: rela = d->d_un.d_ptr; break;
@@ -284,7 +295,8 @@ static void relocate(module_t *m) {
             unsigned type = ELF64_R_TYPE(r->r_info), si = ELF64_R_SYM(r->r_info);
             if (type == R_AARCH64_RELATIVE) { *where = (uint64_t)m->base + r->r_addend; cnt[0]++; continue; }
             const Elf64_Sym *s = &m->symtab[si];
-            uint64_t v = (uint64_t)force_lookup(m->strtab + s->st_name);
+            uint64_t v = native_os && !s->st_shndx ? (uint64_t)native_lookup(m->strtab + s->st_name) : 0;
+            if (!v) v = (uint64_t)force_lookup(m->strtab + s->st_name);
             if (!v) v = s->st_shndx ? (uint64_t)m->base + s->st_value : resolve_sym(m, m->strtab + s->st_name, (s->st_info >> 4) == 2);
             if (type == R_AARCH64_JUMP_SLOT) { *where = v; cnt[2]++; }
             else { *where = v + r->r_addend; cnt[1]++; }       // ABS64 / GLOB_DAT
@@ -491,6 +503,7 @@ void load_modules(const char *dir, const char **names, int n) {
     force_init();
     t = now_ns(); for (int i = 0; i < g_nmod; i++) relocate(&g_mod[i]); tr = now_ns() - t;
     force_check();
+    if (dm_nativeos_report) dm_nativeos_report();   // [ETERNAL] DM_NATIVE_OS: one line with the bound imports
     { void hlecount_seal(void); hlecount_seal(); }   // DM_HLECOUNT：重定位完成，计数桩页封成只读可执行 | DM_HLECOUNT: relocation done, seal the counting stub pages as read-only executable
     seal_rodata();   // [ETERNAL] relocation done: .rodata read-only as on Horizon
     if (getenv("DM_SYMCHECK")) LOG("DM_SYMCHECK：装载期共核 %lu 次符号查询，哈希与线性不一致 %lu", g_symchk_n, g_symchk_bad);
