@@ -115,14 +115,28 @@ static range_t *find(uintptr_t a) {
 // broken (always dirty: other pages in it may now be writable while their state still says PROT, harmless because prep_write
 // and the fault hook simply re-open them). If that fails too the page goes back to PROT (it is still read-only) and 0 is
 // returned: the fault path then lets the crash handler report it instead of re-executing the write forever.
-static int unprotect_page(range_t *r, uintptr_t p) {
-    if (mp(r->base + (p << g_shift), g_pg, PROT_READ | PROT_WRITE)) {
-        if (mp(r->base, r->end - r->base, PROT_READ | PROT_WRITE)) { atomic_store(&r->state[p], PG_PROT); return 0; }
+// [ETERNAL] Pages [lo, hi) are BUSY (the caller's page plus neighbours it claimed); they are opened with one mprotect.
+static int unprotect_run(range_t *r, uintptr_t lo, uintptr_t hi) {
+    if (mp(r->base + (lo << g_shift), (hi - lo) << g_shift, PROT_READ | PROT_WRITE)) {
+        if (mp(r->base, r->end - r->base, PROT_READ | PROT_WRITE)) { for (uintptr_t k = lo; k < hi; k++) atomic_store(&r->state[k], PG_PROT); return 0; }
         atomic_store(&r->broken, 1);
     }
-    atomic_store(&r->gen[p], atomic_fetch_add(&g_now, 1) + 1);
-    atomic_store(&r->state[p], PG_NONE);
+    uint64_t g = atomic_fetch_add(&g_now, 1) + 1;
+    for (uintptr_t k = lo; k < hi; k++) { atomic_store(&r->gen[k], g); atomic_store(&r->state[k], PG_NONE); }
     return 1;
+}
+static int unprotect_page(range_t *r, uintptr_t p) { return unprotect_run(r, p, p + 1); }
+// [ETERNAL] A game write fault opens the still-protected neighbours in its aligned block of DM_DIRTY_BLOCK pages (default 16 =
+// 64 KiB with 4 KiB pages) together with it. Pool memory is dma-buf (zero-copy) mappings, whose VMAs the kernel does not merge
+// back: every page opened alone between read-only neighbours stayed a VMA of its own (23.6k VMAs, 13.5k of them single 4 KiB
+// pages on 30.10, growing with every page ever written towards vm.max_map_count, where mprotect fails with ENOMEM). Opening
+// blocks splits ~16x fewer VMAs; the neighbours count as written (re-uploaded once more), never as clean.
+static uintptr_t g_blk = 16;
+static int unprotect_fault(range_t *r, uintptr_t p) {
+    uintptr_t np = (r->end - r->base) >> g_shift, b0 = p & ~(g_blk - 1), b1 = b0 + g_blk < np ? b0 + g_blk : np, lo = p, hi = p + 1;
+    while (lo > b0) { uint8_t st = PG_PROT; if (!atomic_compare_exchange_strong(&r->state[lo - 1], &st, PG_BUSY)) break; lo--; }
+    while (hi < b1) { uint8_t st = PG_PROT; if (!atomic_compare_exchange_strong(&r->state[hi], &st, PG_BUSY)) break; hi++; }
+    return unprotect_run(r, lo, hi);
 }
 static int on_fault(void *addr, int is_write, void *uc) {
     (void)uc;
@@ -133,7 +147,7 @@ static int on_fault(void *addr, int is_write, void *uc) {
     if (!r) return 0;
     uintptr_t p = ((uintptr_t)addr - r->base) >> g_shift;
     uint8_t st = PG_PROT;
-    if (atomic_compare_exchange_strong(&r->state[p], &st, PG_BUSY)) { if (!unprotect_page(r, p)) return 0; atomic_fetch_add(&g_faults, 1); return 1; }   // [ETERNAL] still read-only: not handled
+    if (atomic_compare_exchange_strong(&r->state[p], &st, PG_BUSY)) { if (!unprotect_fault(r, p)) return 0; atomic_fetch_add(&g_faults, 1); return 1; }   // [ETERNAL] still read-only: not handled
     if (st == PG_BUSY) return busy_wait(r, p);   // 别的线程正在改这页的保护：等它改完重执行（改成了只读就再缺页一次、走上面那一支） | Another thread is changing this page's protection: wait for it to finish and re-execute (if it became read-only, it faults once more and takes the branch above)
     return atomic_load(&r->gen[p]) != 0;   // 刚被别的线程解掉（本次缺页发生在解之前）：重执行；从未保护过的页不是我们的 | Just unprotected by another thread (this fault happened before the unprotect): re-execute; pages that were never protected are not ours
 }
@@ -170,7 +184,7 @@ int nvn_dirty_disabled(void) {
 void nvn_dirty_add_range(const void *mem, size_t size) {
     if (nvn_dirty_disabled()) return;
     static int inited;
-    if (!inited) { inited = 1; { const char *e = getenv("DM_DIRTY_MP_FAIL"); g_mp_fail_every = e ? (unsigned)atoi(e) : 0; if (g_mp_fail_every) LOG("[nvn] DM_DIRTY_MP_FAIL=%u: every %u-th dirty-tracker mprotect fails (fault injection)", g_mp_fail_every, g_mp_fail_every); }
+    if (!inited) { inited = 1; { const char *e = getenv("DM_DIRTY_MP_FAIL"); g_mp_fail_every = e ? (unsigned)atoi(e) : 0; e = getenv("DM_DIRTY_BLOCK"); if (e && atoi(e) > 0 && !(atoi(e) & (atoi(e) - 1))) g_blk = (uintptr_t)atoi(e); if (g_mp_fail_every) LOG("[nvn] DM_DIRTY_MP_FAIL=%u: every %u-th dirty-tracker mprotect fails (fault injection)", g_mp_fail_every, g_mp_fail_every); }
         g_pg = (uintptr_t)getpagesize(); g_shift = __builtin_ctzl(g_pg); mach_timebase_info(&g_tb); dm_fault_hook_register(on_fault); dm_guest_write_prep_register(prep_write); }
     atomic_fetch_add(&g_adds_total, 1);
     pthread_mutex_lock(&g_slot_mu);
