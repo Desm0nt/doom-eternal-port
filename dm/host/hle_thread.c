@@ -209,7 +209,15 @@ static void note_runnable(thr_t *t) {
 #endif
 }
 void dm_hle_wake_counts(uint64_t *wakes, uint64_t *skips) { *wakes = __atomic_load_n(&g_wakes, __ATOMIC_RELAXED); *skips = __atomic_load_n(&g_wake_skips, __ATOMIC_RELAXED); }
+// [ETERNAL] Sync history (30.10, the shell-load hang: the load screen thread waited in AcquireSemaphore with count 0, every job
+// worker asleep): a ring of the lock / condition-variable / wake operations, written under G; svc_thread_dump prints the
+// entries for the addresses the blocked threads wait on. DM_SYNC_LOG=0 turns it off.
+typedef struct { uint64_t ns, a, b; uint32_t tid, v; int32_t r; char op; } sync_ev_t;
+#define SYNC_RING 65536
+static sync_ev_t g_sync[SYNC_RING]; static uint64_t g_sync_n; static int g_sync_on = -1;
+static void sync_log(char op, uint64_t a, uint64_t b, uint32_t v, int32_t r);
 static void wake(thr_t *t, int64_t res) {
+    sync_log('K', t->wkind == 2 ? t->wkey : t->waddr, (uint64_t)t->wkind, t->handle, (int32_t)res);
     wait_unlink(t); t->wkind = 0; t->wres = res;
     // woke 最后写：block_inner 可能不持 G 轮询它
     // woke last: block_inner may poll it without G
@@ -288,6 +296,13 @@ static int64_t block_inner(thr_t *t, int kind, int64_t ns) {
 // ---------- Locks ----------
 static inline uint32_t ld32(uint64_t a) { return __atomic_load_n((uint32_t *)a, __ATOMIC_SEQ_CST); }
 static inline void st32(uint64_t a, uint32_t v) { __atomic_store_n((uint32_t *)a, v, __ATOMIC_SEQ_CST); }
+static void sync_log(char op, uint64_t a, uint64_t b, uint32_t v, int32_t r) {   // holding G
+    if (g_sync_on < 0) { const char *e = getenv("DM_SYNC_LOG"); g_sync_on = !(e && *e == '0'); }
+    if (!g_sync_on) return;
+    thr_t *self = pthread_getspecific(g_keythr);
+    sync_ev_t *e = &g_sync[g_sync_n++ & (SYNC_RING - 1)];
+    e->ns = now_ns(); e->a = a; e->b = b; e->v = v; e->r = r; e->op = op; e->tid = self ? self->handle : 0;
+}
 static inline int cas32(uint64_t a, uint32_t *exp, uint32_t v) { return __atomic_compare_exchange_n((uint32_t *)a, exp, v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); }
 
 // 释放 addr 处的锁：交给等在它上面的第一个线程，或清零（持 G）
@@ -591,8 +606,26 @@ static void thr_bt(thr_t *t) {
     }
     thread_resume(t->mport);
 }
+static void sync_log_dump(void) {
+    if (!g_sync_n) return;
+    uint64_t n = g_sync_n, lo = n > SYNC_RING ? n - SYNC_RING : 0, t_end = g_sync[(n - 1) & (SYNC_RING - 1)].ns;
+    uint64_t want[64]; int nw = 0;
+    for (thr_t *t = g_wait; t && nw < 62; t = t->next) { if (t->wkind == 2) want[nw++] = t->wkey; if (t->wkind == 1 || t->wkind == 2) want[nw++] = t->waddr; }
+    fprintf(stderr, "[dm] sync history: %llu ops, ring %d; per blocked address the last 24 (op: L/l lock enter/exit, U unlock, W/w cv wait enter/exit, S signal (r = woken | left<<16), K wake (v = woken thread); ms before the last op)\n", (unsigned long long)n, SYNC_RING);
+    for (int i = 0; i < nw; i++) {
+        int dup = 0; for (int j = 0; j < i; j++) dup |= want[j] == want[i]; if (dup || !want[i]) continue;
+        fprintf(stderr, "[dm] sync @%#llx:\n", (unsigned long long)want[i]); int c = 0;
+        for (uint64_t k = n; k > lo && c < 24; k--) { sync_ev_t *e = &g_sync[(k - 1) & (SYNC_RING - 1)];
+            if (e->a != want[i] && e->b != want[i]) continue; c++;
+            fprintf(stderr, "[dm]   -%.3f ms %#x %c a=%#llx b=%#llx v=%#x r=%d\n", (t_end - e->ns) / 1e6, e->tid, e->op, (unsigned long long)e->a, (unsigned long long)e->b, e->v, e->r); }
+    }
+    fprintf(stderr, "[dm] sync last 40:\n");
+    for (uint64_t k = n; k > lo && k + 40 > n; k--) { sync_ev_t *e = &g_sync[(k - 1) & (SYNC_RING - 1)];
+        fprintf(stderr, "[dm]   -%.3f ms %#x %c a=%#llx b=%#llx v=%#x r=%d\n", (t_end - e->ns) / 1e6, e->tid, e->op, (unsigned long long)e->a, (unsigned long long)e->b, e->v, e->r); }
+}
 void svc_thread_dump(void) {
     static const char *kinds[] = {"运行/未在等", "锁", "条件变量", "地址", "同步对象"};
+    sync_log_dump();
     int nh = 0; for (int i = 1; i < MAX_H; i++) nh += g_h[i].type != O_FREE;
     fprintf(stderr, "[dm] 句柄表占用 %d / %d，累计建线程 %llu\n", nh, MAX_H, g_next_id - 0x51);
 #ifdef DM_GAME_DOOM
@@ -827,11 +860,12 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         thr_t *t = cur(); uint64_t addr = regs[1];
         G_LOCK();
         int64_t r = 0;
-        if (ld32(addr) == ((uint32_t)regs[0] | WAITERS_BIT)) { t->waddr = addr; t->wtag = (uint32_t)regs[2]; r = block(t, 1, -1); }
+        sync_log('L', addr, regs[0], ld32(addr), 0);
+        if (ld32(addr) == ((uint32_t)regs[0] | WAITERS_BIT)) { t->waddr = addr; t->wtag = (uint32_t)regs[2]; r = block(t, 1, -1); sync_log('l', addr, regs[0], ld32(addr), (int32_t)r); }
         G_UNLOCK();
         regs[0] = (uint64_t)r; return 1;
     }
-    case 0x1B: G_LOCK(); lock_handoff(regs[0]); G_UNLOCK(); regs[0] = 0; return 1;
+    case 0x1B: G_LOCK(); sync_log('U', regs[0], 0, ld32(regs[0]), 0); lock_handoff(regs[0]); G_UNLOCK(); regs[0] = 0; return 1;
     case 0x1C: {  // WaitProcessWideKeyAtomic(x0 锁地址, x1 条件键, w2 标签, x3 超时) | WaitProcessWideKeyAtomic(x0 lock address, x1 condition key, w2 tag, x3 timeout)
         thr_t *t = cur(); uint64_t addr = regs[0], key = regs[1];
         G_LOCK();
@@ -848,6 +882,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
 #else
 #define CV_TEST_HOOK()
 #endif
+        sync_log('W', key, addr, ld32(key), (int32_t)(regs[3] > 0x7fffffffull ? -1 : (int64_t)regs[3] / 1000000));
 #ifndef DM_TEST_CV_OLD_ORDER
         st32(key, 1);
         t->wkey = key; t->waddr = addr; t->wtag = (uint32_t)regs[2];
@@ -858,6 +893,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         t->wkey = key; t->waddr = addr; t->wtag = (uint32_t)regs[2];
 #endif
         int64_t r = block(t, 2, (int64_t)regs[3]);   // 超时：不重新拿锁（用户态自己拿） | Timeout: the lock is not re-acquired (user mode takes it itself)
+        sync_log('w', key, addr, ld32(addr), (int32_t)r);
         G_UNLOCK();
         regs[0] = (uint64_t)r; return 1;
     }
@@ -866,6 +902,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         G_LOCK();
         for (thr_t *w; (cnt <= 0 || n < cnt) && (w = pick(2, key)); n++) lock_acquire_for(w, w->waddr, w->wtag);   // 按内核顺序；转为锁等待或被唤醒后不再是 kind 2 | In kernel order; once turned into a lock wait or woken it is no longer kind 2
         int left = 0; for (thr_t *w = g_wait; w; w = w->next) if (w->wkind == 2 && w->wkey == key) { left = 1; break; }
+        sync_log('S', key, (uint64_t)(uint32_t)cnt, ld32(key), n | (left << 16));
         if (!left) st32(key, 0);
         G_UNLOCK();
         regs[0] = 0; return 1;

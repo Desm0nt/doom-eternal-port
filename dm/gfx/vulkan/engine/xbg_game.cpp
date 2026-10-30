@@ -203,12 +203,15 @@ uint64_t capture_limit=64ull*1024*1024;   // in-game capture: third number of gf
 // shader (the culling pre-pass: object slot from the GS uniform, its argument record) or 4+ colour targets, and every indirect
 // draw (argument address, slot, words; path cpu = read after synchronizing, gpu = guest words before the GPU result lands).
 // The lines go to dm/indlog.txt (logcat drops lines at this rate).
-unsigned indlog_left=0;FILE *indlog_fp=nullptr;
+// Second number in the trigger file: a mask of the line kinds (1 draws, 2 indirect, 4 dispatches, 8 copies, 16 uniform updates,
+// 32 GPU argument read-backs), default 0x2f (no uniform updates: thousands a frame in a level).
+unsigned indlog_left=0,indlog_mask=0x2f;FILE *indlog_fp=nullptr;
 void indlog_printf(const char *format,...){
     if(!indlog_fp){indlog_left=0;return;}va_list args;va_start(args,format);vfprintf(indlog_fp,format,args);va_end(args);fputc('\n',indlog_fp);
     if(!--indlog_left){fclose(indlog_fp);indlog_fp=nullptr;xbg_logf("NVN IND done");}
 }
 #define INDLOG(...) do{if(indlog_left)indlog_printf(__VA_ARGS__);}while(0)
+#define INDLOGK(k,...) do{if(indlog_left && (indlog_mask&(k)))indlog_printf(__VA_ARGS__);}while(0)
 void capture_log(const char *format,...){
     if(!capture.trace)return;va_list args;va_start(args,format);vfprintf(capture.trace,format,args);va_end(args);fputc('\n',capture.trace);fflush(capture.trace);
 }
@@ -1766,7 +1769,7 @@ void debug_dump_frame(const tex_t *presented){
             const std::string out=dir+"/capture";mkdir(out.c_str(),0775);if(capture.trace)fclose(capture.trace);capture.trace=fopen((out+"/capture.txt").c_str(),"wb");capture.directory=out;
             capture.frame=UINT64_MAX;capture.bytes=0;capture.events=0;capture.seen=0;capture.skip=sk;capture.maxev=mx;capture.active=false;
             xbg_logf("NVN in-game capture: next frame, skip %u %s, capture %u, budget %u MiB -> %s",sk,key[0]?key:"events",mx,mb,out.c_str());}
-        const std::string itrig=dir+"/gfx-indlog-now";if(FILE *t=fopen(itrig.c_str(),"rb")){unsigned n=4000;if(fscanf(t,"%u",&n)<1)n=4000;fclose(t);remove(itrig.c_str());if(indlog_fp)fclose(indlog_fp);indlog_fp=fopen((dir+"/indlog.txt").c_str(),"wb");indlog_left=indlog_fp?n:0;xbg_logf("NVN IND armed: %u lines -> %s/indlog.txt",indlog_left,dir.c_str());}}}
+        const std::string itrig=dir+"/gfx-indlog-now";if(FILE *t=fopen(itrig.c_str(),"rb")){unsigned n=4000;int mk=0x2f;if(fscanf(t,"%u %i",&n,&mk)<1)n=4000;indlog_mask=unsigned(mk);fclose(t);remove(itrig.c_str());if(indlog_fp)fclose(indlog_fp);indlog_fp=fopen((dir+"/indlog.txt").c_str(),"wb");indlog_left=indlog_fp?n:0;xbg_logf("NVN IND armed: %u lines -> %s/indlog.txt",indlog_left,dir.c_str());}}}
     if(indlog_left)INDLOG("NVN IND present=%llu serial=%llu",(unsigned long long)stats.presents.load(),presented?(unsigned long long)presented->serial:0ull);
 
     if(draw_log_fp){fprintf(draw_log_fp,"PRESENT serial=%llu\n",presented?(unsigned long long)presented->serial:0ull);fclose(draw_log_fp);draw_log_fp=nullptr;}
@@ -4932,7 +4935,7 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
 #endif
     DRAW_MARK(0);GsPassthru gs_passthru;preflight_cpu_reads();
     if(taafix::probe_on())taafix::probe();
-    if(indlog_left && (state.shader[3] || state.rt.n>=4)){const NVNbufferRange &u=state.ub[2][1],&s0=state.sb[2][0],&s1=state.sb[2][1];
+    if(indlog_left && (indlog_mask&1) && (state.shader[3] || state.rt.n>=4)){const NVNbufferRange &u=state.ub[2][1],&s0=state.sb[2][0],&s1=state.sb[2][1];
         const std::string uw=state.shader[3]?indlog_words(u.address,4):std::string("-");uint32_t obj=0;if(state.shader[3] && uw!="unreg")obj=reinterpret_cast<const uint32_t*>(uintptr_t(u.address))[1]&16383u;
         const uint64_t at=s0.address+uint64_t(obj)*20;
         INDLOG("NVN IND draw n=%llu gi=%d vs=%.8s gs=%.8s ps=%.8s count=%d inst=%u first=%d idx=%#llx rt0=%llu nrt=%d ub1=%#llx+%llu w=%s s0=%#llx+%llu s1=%#llx+%llu obj=%u args@obj=%s pend=%d",
@@ -5214,7 +5217,7 @@ const Buffer *dispatch_indirect=nullptr;   // [DOOM] DispatchComputeIndirect who
 void dispatch(const p_dispatch &p){
     if(missing_program){if(!(missing_program_skips++&(missing_program_skips-1)))xbg_logf("draws/dispatches skipped for missing shader bundles: %llu",(unsigned long long)missing_program_skips);return;}
     preflight_cpu_reads();
-    INDLOG("NVN IND dispatch cs=%.16s %dx%dx%d indirect=%d",state.shader[5]?state.shader[5]->key.c_str():"-",p.x,p.y,p.z,dispatch_indirect!=nullptr);
+    INDLOGK(4,"NVN IND dispatch cs=%.16s %dx%dx%d indirect=%d",state.shader[5]?state.shader[5]->key.c_str():"-",p.x,p.y,p.z,dispatch_indirect!=nullptr);
     if(draw_log_fp)fprintf(draw_log_fp,"DISPATCH %u cs=%s %dx%dx%d\n",draw_log_n++,state.shader[5]?state.shader[5]->key.c_str():"-",p.x,p.y,p.z);CPU_SCOPE(Dispatch);provenance_log("DISPATCH shader=%s",state.shader[5]?state.shader[5]->key.c_str():"null");need(state.shader[5],"Dispatch has no genuine compute shader");need(p.x>=0 && p.y>=0 && p.z>=0,"Negative compute dispatch");if(!p.x||!p.y||!p.z)return;if(pipeguard::skipped(state.shader[5]->key))return;need(uint32_t(p.x)<=properties.limits.maxComputeWorkGroupCount[0] && uint32_t(p.y)<=properties.limits.maxComputeWorkGroupCount[1] && uint32_t(p.z)<=properties.limits.maxComputeWorkGroupCount[2],"Compute dispatch exceeds device limit");
 #ifdef DM_GAME_ETERNAL
     if(bindless::uses(true))bindless::sync(recording_slot().cmd,true);   // [ETERNAL] as in draw(): sync before taking the command buffer
@@ -5680,6 +5683,16 @@ bool gpu_indirect_try(const xbg_indirect &p,bool single){
     }
     p_draw_idx indexed{p.primitive,p.index_type,1,0,0,1,p.index_address};
     draw(p.primitive,0,1,p.index_type>=0?&indexed:nullptr,1,0,&gi);++gpu_indirect_draws;
+    // [ETERNAL] indlog: the argument words this draw consumed, copied from the GPU buffer after it and logged when the slot retires
+    if(indlog_left && (indlog_mask&32) && gi.args){const uint32_t nn=single?1u:std::min<uint32_t>(gi.max_count,4u),rb=bytes;Buffer host=readback_buffer(size_t(nn)*20+4);VkCommandBuffer cmd=recording_slot().cmd;end_open_pass();
+        for(uint32_t i=0;i<nn;i++){VkBufferCopy r{gi.args->offset+VkDeviceSize(i)*gi.stride,host.offset+VkDeviceSize(i)*20,rb};vkCmdCopyBuffer(cmd,gi.args->buffer,host.buffer,1,&r);}   // 16-byte records (non-indexed) never read past the command
+        if(gi.count){VkBufferCopy r{gi.count->offset,host.offset+VkDeviceSize(nn)*20,4};vkCmdCopyBuffer(cmd,gi.count->buffer,host.buffer,1,&r);}
+        VkMemoryBarrier hb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};hb.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;hb.dstAccessMask=VK_ACCESS_HOST_READ_BIT;vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&hb,0,nullptr,0,nullptr);
+        const uint64_t a0=p.arguments;const bool has_count=gi.count!=nullptr;const std::string vs=state.shader[0]?state.shader[0]->key.substr(0,8):"-";
+        uint64_t aa=0;xbg_draw_indirect_address(p.arguments,0,p.stride,p.index_type,&aa);
+        recording_slot().retire.handles.push_back([host,aa,nn,has_count,vs]()mutable{host.invalidate();const uint32_t *m=static_cast<const uint32_t*>(host.mapped);
+            std::string w;char b[16];for(uint32_t i=0;i<nn*5;i++){snprintf(b,sizeof b,"%s%x",i?",":"",m[i]);w+=b;}
+            INDLOG("NVN IND gpuargs args=%#llx vs=%s words=%s count=%s",(unsigned long long)aa,vs.c_str(),w.c_str(),has_count?std::to_string(m[nn*5]).c_str():"-");});(void)a0;}
     // [DOOM] DM_GFX_GSCULL_FIX 0x100 on the GPU path (never blocks): for one in 8 indexed draws whose indices come from a
     // culling GS range, the arguments the draw consumed are copied to a host buffer after it and checked when the slot retires
     // (count + firstIndex past the range, count not a multiple of 3, start not at the range). Costs a pass split per sample.
@@ -5701,17 +5714,17 @@ bool gpu_indirect_try(const xbg_indirect &p,bool single){
 }
 void execute_indirect(const xbg_indirect &p,bool single){preflight_cpu_reads();
     need(p.arguments && p.max_count>=0 && p.max_count<=1000000,"Invalid indirect draw request");
-    if(indlog_left){uint64_t a0=0;xbg_draw_indirect_address(p.arguments,0,p.stride,p.index_type,&a0);
+    if(indlog_left && (indlog_mask&2)){uint64_t a0=0;xbg_draw_indirect_address(p.arguments,0,p.stride,p.index_type,&a0);
         INDLOG("NVN IND indirect single=%d args=%#llx cnt=%#llx max=%d stride=%d idx=%#llx it=%d vs=%.8s ps=%.8s rt0=%llu nrt=%d pend=%d/%d/%d guest=%s count_guest=%s",int(single),(unsigned long long)a0,(unsigned long long)p.count_address,p.max_count,p.stride,
             (unsigned long long)p.index_address,p.index_type,state.shader[0]?state.shader[0]->key.c_str():"-",state.shader[4]?state.shader[4]->key.c_str():"-",state.rt.n && state.rt.color[0]?(unsigned long long)state.rt.color[0]->serial:0ull,state.rt.n,
-            int(overlaps_pending(a0,20)),single?-1:int(overlaps_pending(p.count_address,4)),p.index_type>0?int(overlaps_pending(p.index_address,4)):-1,indlog_words(a0,5).c_str(),single?"-":indlog_words(p.count_address,1).c_str());}
-    if(gpu_indirect_try(p,single)){INDLOG("NVN IND  -> gpu");return;}
+            int(overlaps_pending(a0,p.index_type<0?16:20)),single?-1:int(overlaps_pending(p.count_address,4)),p.index_type>0?int(overlaps_pending(p.index_address,4)):-1,indlog_words(a0,p.index_type<0?4u:5u).c_str(),single?"-":indlog_words(p.count_address,1).c_str());}
+    if(gpu_indirect_try(p,single)){INDLOGK(2,"NVN IND  -> gpu");return;}
     uint32_t count=1;
     if(!single){
         need(p.count_address && !(p.count_address&3),"Invalid indirect count address");
         need(command_available(reinterpret_cast<const uint8_t*>(p.count_address))>=4,"Truncated indirect count storage");
         cpu_access(p.count_address,4,5);memcpy(&count,reinterpret_cast<const void*>(p.count_address),4);count=std::min(count,uint32_t(p.max_count));
-        if(!count)INDLOG("NVN IND  -> cpu count=0");
+        if(!count)INDLOGK(2,"NVN IND  -> cpu count=0");
     }
     for(uint32_t i=0;i<count;i++){
         uint64_t address=0;need(xbg_draw_indirect_address(p.arguments,i,p.stride,p.index_type,&address)==0,"Invalid indirect argument address/stride");
@@ -5719,7 +5732,7 @@ void execute_indirect(const xbg_indirect &p,bool single){preflight_cpu_reads();
         need(bytes<=command_available(reinterpret_cast<const uint8_t*>(address)),"Indirect arguments exceed registered storage");cpu_access(address,bytes,5);
         // Read at execution, after preceding synchronous GPU storage writeback,
         // never at command recording. Both single and multi use this path.
-        if(indlog_left)INDLOG("NVN IND  -> cpu i=%u/%u args=%#llx words=%s",i,count,(unsigned long long)address,indlog_words(address,5).c_str());
+        INDLOGK(2,"NVN IND  -> cpu i=%u/%u args=%#llx words=%s",i,count,(unsigned long long)address,indlog_words(address,unsigned(bytes/4)).c_str());
         xbg_draw_call plan{};int result=xbg_draw_indirect_plan(&plan,p.primitive,p.index_type,p.index_address,reinterpret_cast<const void*>(address),bytes);
         if(result)xbg_fatalf("Invalid indirect draw parameters: %d",result);
         if((gscull_mask()&0x100) && p.index_type>0 && !gscull_ranges.empty()){auto it=gscull_ranges.upper_bound(p.index_address);
@@ -5766,10 +5779,10 @@ void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
             if(!(a[0]>=(1ull<<32)&&a[1]>=(1ull<<32)&&a[2]<=256ull*1024*1024)){static unsigned bad=0;if(bad++<16)xbg_logf("NVN invalid buffer copy src=%#llx dst=%#llx size=%#llx: skipped",(unsigned long long)a[0],(unsigned long long)a[1],(unsigned long long)a[2]);break;}
 #endif
             need(a[0]&&a[1]&&a[2]<=256ull*1024*1024,"Invalid buffer copy");
-            INDLOG("NVN IND copy src=%#llx dst=%#llx bytes=%llu pend=%d/%d src_words=%s",(unsigned long long)a[0],(unsigned long long)a[1],(unsigned long long)a[2],int(overlaps_pending(a[0],a[2])),int(overlaps_pending(a[1],a[2])),indlog_words(a[0],unsigned(std::min<uint64_t>(a[2]/4,5))).c_str());
+            INDLOGK(8,"NVN IND copy src=%#llx dst=%#llx bytes=%llu pend=%d/%d src_words=%s",(unsigned long long)a[0],(unsigned long long)a[1],(unsigned long long)a[2],int(overlaps_pending(a[0],a[2])),int(overlaps_pending(a[1],a[2])),indlog_words(a[0],unsigned(std::min<uint64_t>(a[2]/4,5))).c_str());
             if(gpu_buffer_copy(a[0],a[1],a[2]))break;cpu_access(a[0],a[2],11);if(gscull_mask()&64)cpu_access(a[1],a[2],11);zc::mark(a[1],a[2]);invalidate_cpu_range(a[1],a[2]);memmove(reinterpret_cast<void*>(a[1]),reinterpret_cast<void*>(a[0]),a[2]);break;}
         case OP_UPDATE_UB:{need(n>=16,"Truncated uniform update");uint64_t a[2];memcpy(a,p,16);need(a[0] && a[1]<=n-16,"Invalid uniform update");
-            if(indlog_left && a[1]<=64){std::string w;char b[16];for(unsigned i=0;i<a[1]/4 && i<8;i++){uint32_t v;memcpy(&v,p+16+i*4,4);snprintf(b,sizeof b,"%s%x",i?",":"",v);w+=b;}INDLOG("NVN IND ubupdate dst=%#llx bytes=%llu data=%s",(unsigned long long)a[0],(unsigned long long)a[1],w.c_str());}if(gscull_mask()&64)cpu_access(a[0],a[1],11);zc::mark(a[0],a[1]);invalidate_cpu_range(a[0],a[1]);memcpy(reinterpret_cast<void*>(a[0]),p+16,a[1]);break;}
+            if(indlog_left && (indlog_mask&16) && a[1]<=64){std::string w;char b[16];for(unsigned i=0;i<a[1]/4 && i<8;i++){uint32_t v;memcpy(&v,p+16+i*4,4);snprintf(b,sizeof b,"%s%x",i?",":"",v);w+=b;}INDLOG("NVN IND ubupdate dst=%#llx bytes=%llu data=%s",(unsigned long long)a[0],(unsigned long long)a[1],w.c_str());}if(gscull_mask()&64)cpu_access(a[0],a[1],11);zc::mark(a[0],a[1]);invalidate_cpu_range(a[0],a[1]);memcpy(reinterpret_cast<void*>(a[0]),p+16,a[1]);break;}
         case OP_SET_RT:state.rt=payload<p_set_rt>(p,n);break;
         case OP_CLEAR_COLOR:{auto a=payload<p_clear_color>(p,n);clear_attachment(&a,nullptr);break;}
         case OP_COUNT_+9:{auto a=payload<xbg_typed_clear>(p,n);clear_attachment(&a.color,nullptr,a.scalar);break;}

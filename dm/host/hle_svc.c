@@ -682,21 +682,27 @@ void eternal_runtime_patches(void) {
         0xD503203Fu,   //    yield
         0x71000529u,   //    subs w9, w9, #1
         0x54FFFF81u,   //    b.ne 1b
-        0xD65F03C0u,   //    ret                         still empty: skip it
-        0xD61F0100u,   // call: br x8                     (the job returns to the original return address)
+        0xD65F03C0u,   //    ret                         still empty: skip it (nothing is lost: a job is taken before it runs)
+        0xA9067E7Fu,   // call: stp xzr, xzr, [x19, #0x60] take the job out of the slot BEFORE running it
+        0xD61F0100u,   //    br x8                       (the job returns to the original return address)
     };
+    // [ETERNAL] 30.10: the worker cleared the slot AFTER the job (main+0x32b6c90 stp xzr, xzr, [x20]). A job posted while the previous
+    // one ran was wiped by that clear: the original then called address 0 (the crash), the skip above lost the job and
+    // idLoadScreen::LevelLoadCompleted() waited for it forever (nn::os::WaitEvent; "TELEPORTING" hang, 2 boots in 3 on 30.10).
+    // The clear moves into the trampoline before the call and the one after it becomes a nop.
     const unsigned nc = sizeof code / sizeof *code;
     int clean = 1; for (unsigned i = 0; i < nc; i++) clean &= t[i] == 0;
-    if (w[0] != 0xD63F0100u || w[-1] != 0xA9460268u || !clean) {   // blr x8 after ldp x8, x0, [x19, #0x60]; zero padding
-        LOG("[patch] job slot: main+%#llx = %08x %08x, tail %08x %08x %08x: not the expected build, not patched", (unsigned long long)call, w[-1], w[0], t[0], t[1], t[2]);
+    if (w[0] != 0xD63F0100u || w[-1] != 0xA9460268u || w[1] != 0xA9007E9Fu || !clean) {   // ldp x8, x0, [x19, #0x60]; blr x8; stp xzr, xzr, [x20]; zero padding
+        LOG("[patch] job slot: main+%#llx = %08x %08x %08x, tail %08x %08x %08x: not the expected build, not patched", (unsigned long long)call, w[-1], w[0], w[1], t[0], t[1], t[2]);
         return;
     }
     uintptr_t pg = (uintptr_t)getpagesize(), p0 = (uintptr_t)w & ~(pg - 1), p1 = (uintptr_t)t & ~(pg - 1);
     if (mprotect((void *)p0, pg, PROT_READ | PROT_WRITE) || (p1 != p0 && mprotect((void *)p1, pg, PROT_READ | PROT_WRITE))) { LOG("[patch] job slot: mprotect errno %d", errno); return; }
     for (unsigned i = 0; i < nc; i++) t[i] = code[i];
     w[0] = 0x94000000u | (uint32_t)(((tramp - call) >> 2) & 0x3FFFFFF);   // bl tramp
+    w[1] = 0xD503201Fu;                                                    // nop (was the clear after the job)
     mprotect((void *)p0, pg, PROT_READ | PROT_EXEC); if (p1 != p0) mprotect((void *)p1, pg, PROT_READ | PROT_EXEC);
-    sys_icache_invalidate(w, 4); sys_icache_invalidate(t, nc * 4);
-    LOG("[patch] job slot: main+%#llx blr x8 -> bl main+%#llx (an empty slot is re-read until the job is there, skipped after a while)", (unsigned long long)call, (unsigned long long)tramp);
+    sys_icache_invalidate(w, 8); sys_icache_invalidate(t, nc * 4);
+    LOG("[patch] job slot: main+%#llx blr x8 -> bl main+%#llx (the job is taken out of the slot before it runs; an empty slot is re-read, skipped after a while)", (unsigned long long)call, (unsigned long long)tramp);
 }
 #endif
