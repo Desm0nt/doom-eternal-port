@@ -937,7 +937,7 @@ static void jobhang_follow(uint64_t *seen, uint8_t *mg, uint64_t *pool, uint64_t
     for (; j < n; j++) { const jt_ev_t *x = &g_jt.ev[j & (JT_N - 1)]; const uint64_t tp = x->tp; int k = 0;
         while (k < JWW_N && g_jww[k].tp && g_jww[k].tp != tp) k++;
         if (k == JWW_N) continue;
-        if ((x->fn & 3) == 0 && x->lr - g_jt_main_base == 0x2d16138) { if (g_jww[k].tp != tp || g_jww[k].tick != x->tick) { int dn = g_jww[k].tp == tp ? g_jww[k].done : 0;
+        if ((x->fn & 3) == 0 && (x->lr - g_jt_main_base == 0x2d16138 || x->lr - g_jt_main_base == 0x2d162f0)) {   // job wait / counter wait if (g_jww[k].tp != tp || g_jww[k].tick != x->tick) { int dn = g_jww[k].tp == tp ? g_jww[k].done : 0;
             g_jww[k].tp = tp; g_jww[k].tick = x->tick; g_jww[k].sem = x->sem; g_jww[k].x24 = x->x24; g_jww[k].x19 = x->x19; g_jww[k].done = dn & 2; } }
         else if (g_jww[k].tp == tp) g_jww[k].tick = 0; }
     *seen = n;
@@ -969,7 +969,11 @@ static void *jobwatch_thread(void *arg) {
             if (++same[q] < 3) continue;
             const uint64_t st = __atomic_load_n(pool, __ATOMIC_ACQUIRE); const uint32_t mask = *(const volatile uint32_t *)((const uint8_t *)pool + 0x38 + q * 8);
             int g = -1; for (int k = 0; k < 3 && g < 0; k++) if (((st & mask) >> (12 + 6 * k)) & 63) g = k;
-            if (g < 0) continue;   // every allowed worker is busy: nothing lost
+            if (g < 0) {   // no allowed worker sleeps: busy, unless it stays so; report a queue standing still for 1 s anyway
+                if (same[q] == 20) { static unsigned told2; if (told2++ < 32) { const uint64_t *sl = (const uint64_t *)(mg + ((uint64_t)q << 17) + 0x180);
+                    LOG("[jobwatch] queue %d: %d job(s) not taken for 1 s and no worker allowed for it sleeps (word %016llx, head slot %016llx, pool state %016llx mask %08x%s)",
+                        q, cnt, (unsigned long long)w, (unsigned long long)sl[(w >> 24) & 0x3fff], (unsigned long long)st, mask, (st >> q) & 1 ? "" : ", pending bit clear"); } }
+                continue; }
             atomic_fetch_add(&g_jw_stuck, 1);
             if (told < 64) { told++; const uint64_t *sl = (const uint64_t *)(mg + ((uint64_t)q << 17) + 0x180);
                 LOG("[jobwatch] queue %d: %d job(s) not taken for %d ms (word %016llx, head slot %016llx) while group %d sleeps: pool state %016llx mask %08x%s",
