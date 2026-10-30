@@ -175,6 +175,7 @@ JNIEXPORT jint JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeStart(JNIEnv *env
     snprintf(romfs, sizeof romfs, "%s/romfs", g_src);
     snprintf(p, sizeof p, "%s/out/main.patched.bin", g_runtime);
     if (access(p, R_OK)) { snprintf(g_runtime, sizeof g_runtime, "%s/dm", g_src); LOG("boot: runtime %s", g_runtime); load_env_file(g_runtime); }
+    setenv("DM_RUNTIME_DIR", g_runtime, 1);   // [ETERNAL] for host-side reports written next to env (hle_svc.c job-wait report)
     int n = 1;
     if (access(romfs, R_OK | X_OK)) { LOG("【红】RomFS directory not accessible %s: errno %d", romfs, errno); n = -1; }
 #else

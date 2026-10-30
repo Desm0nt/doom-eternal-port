@@ -897,12 +897,61 @@ uint64_t dm_jobslot_skips(void) { return g_jobslot_skips ? __atomic_load_n(g_job
 // slept and kept taking other jobs; the dark world / lobby may be the same loss without a waiter. Every 50 ms: a queue whose head
 // has not moved for 150 ms with jobs in it while a worker allowed for it sleeps is reported, and (2) woken as main+0x2d17408 does.
 static _Atomic uint64_t g_jw_kicks, g_jw_stuck;
+// [ETERNAL] Job-wait report: a thread whose newest traced call is an Acquire in the job wait (main+0x2d16138) older than 1.5 s gets
+// one report in <runtime>/jobhang.txt (logcat drops lines in bursts, and the trace ring is overwritten ~17 s on): the job record
+// (+0 header, +8 waiter / dependency word, +0x10 function, +0x18 argument), the manager's queues, the worker pool and every traced call
+// from 50 ms before the Acquire to 1 s after it. Followed incrementally: only the trace entries new since the last look are read.
+#define JWW_N 64
+static struct { uint64_t tp, tick, sem, x24, x19; int done; } g_jww[JWW_N];
+static void jobhang_report(int i, uint8_t *mg, uint64_t *pool, uint64_t frq) {
+    char path[1300]; const char *d = getenv("DM_RUNTIME_DIR"); snprintf(path, sizeof path, "%s/jobhang.txt", d ? d : ".");
+    FILE *f = fopen(path, "a"); if (!f) { LOG("[jobwatch] cannot write %s: errno %d", path, errno); return; }
+    uint64_t now; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(now));
+    const uint64_t *r = (const uint64_t *)(uintptr_t)(g_jww[i].x24 - 0x80);
+    fprintf(f, "=== job wait of tp %#llx on semaphore %#llx for %.1f ms; semaphore count %d\n", (unsigned long long)g_jww[i].tp, (unsigned long long)g_jww[i].sem,
+        (double)(now - g_jww[i].tick) * 1000.0 / (double)frq, *(const volatile int32_t *)(uintptr_t)(g_jww[i].sem + 0x14));
+    fprintf(f, "record %p: header %016llx word %016llx fn main+%#llx arg %#llx\n", (const void *)r, (unsigned long long)r[0], (unsigned long long)r[1], (unsigned long long)(r[2] - g_jt_main_base), (unsigned long long)r[3]);
+    for (int k = 4; k < 16; k++) fprintf(f, " %016llx", (unsigned long long)r[k]); fputc('\n', f);
+    if (mg) {
+        fprintf(f, "pool %p state %016llx", (void *)pool, (unsigned long long)pool[0]); for (int k = 1; k < 13; k++) fprintf(f, " %016llx", (unsigned long long)pool[k]); fputc('\n', f);
+        for (int q = 0; q < 6; q++) { const uint64_t w = *(const volatile uint64_t *)(mg + 0x100 + q * 8); const uint64_t *sl = (const uint64_t *)(mg + ((uint64_t)q << 17) + 0x180);
+            int cnt = (int)((uint32_t)((uint32_t)w - (uint32_t)(w >> 24)) << 10) >> 10, nz = 0;
+            fprintf(f, "queue %d word %016llx count %d slots:", q, (unsigned long long)w, cnt);
+            for (int k = 0; k < 16384; k++) if (sl[k]) { if (nz < 16) fprintf(f, " [%d]=%llx", k, (unsigned long long)sl[k]); nz++; }
+            fprintf(f, " (%d non-empty)\n", nz); }
+        // slot table (job / counter waits): +0xc4780 + s * 16 = {semaphore, waiters left}; free list count at +0xc4b78
+        fprintf(f, "slot free count %u; slots:", *(const volatile uint16_t *)(mg + 0xc4b78));
+        for (int s = 0; s < 64; s++) { const uint64_t *e = (const uint64_t *)(mg + 0xc4780 + s * 16); if (e[0] == g_jww[i].sem || (uint32_t)e[1]) fprintf(f, " [%d]=%llx/%u", s + 1, (unsigned long long)e[0], (uint32_t)e[1]); }
+        fputc('\n', f);
+    }
+    const uint64_t t0 = g_jww[i].tick - frq / 20, t1 = g_jww[i].tick + frq;
+    uint64_t n = __atomic_load_n(&g_jt.idx, __ATOMIC_ACQUIRE), lo = n > JT_N ? n - JT_N : 0; int c = 0;
+    for (uint64_t j = lo; j < n && c < 3000; j++) { const jt_ev_t *x = &g_jt.ev[j & (JT_N - 1)]; if (x->tick < t0 || x->tick > t1) continue; c++;
+        fprintf(f, "%+9.3f ms sem=%#llx tp=%#llx %s main+%#llx arg=%#llx x19=%#llx x24=%#llx\n", (double)(int64_t)(x->tick - g_jww[i].tick) * 1000.0 / (double)frq,
+            (unsigned long long)x->sem, (unsigned long long)x->tp, jt_names[x->fn & 3], (unsigned long long)(x->lr - g_jt_main_base), (unsigned long long)x->arg, (unsigned long long)x->x19, (unsigned long long)x->x24); }
+    fclose(f);
+    LOG("[jobwatch] thread tp %#llx waits in the job wait for over 1.5 s: report in %s", (unsigned long long)g_jww[i].tp, path);
+}
+static void jobhang_follow(uint64_t *seen, uint8_t *mg, uint64_t *pool, uint64_t frq) {
+    uint64_t n = __atomic_load_n(&g_jt.idx, __ATOMIC_ACQUIRE), j = *seen; if (n - j > JT_N / 2) j = n - JT_N / 2;
+    for (; j < n; j++) { const jt_ev_t *x = &g_jt.ev[j & (JT_N - 1)]; const uint64_t tp = x->tp; int k = 0;
+        while (k < JWW_N && g_jww[k].tp && g_jww[k].tp != tp) k++;
+        if (k == JWW_N) continue;
+        if ((x->fn & 3) == 0 && x->lr - g_jt_main_base == 0x2d16138) { if (g_jww[k].tp != tp || g_jww[k].tick != x->tick) { int dn = g_jww[k].tp == tp ? g_jww[k].done : 0;
+            g_jww[k].tp = tp; g_jww[k].tick = x->tick; g_jww[k].sem = x->sem; g_jww[k].x24 = x->x24; g_jww[k].x19 = x->x19; g_jww[k].done = dn & 2; } }
+        else if (g_jww[k].tp == tp) g_jww[k].tick = 0; }
+    *seen = n;
+    uint64_t now; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(now));
+    for (int k = 0; k < JWW_N && g_jww[k].tp; k++) if (g_jww[k].tick && !(g_jww[k].done & 1) && now - g_jww[k].tick > frq * 3 / 2) {
+        static int reports; g_jww[k].done |= 1; if (reports++ < 4) jobhang_report(k, mg, pool, frq); }
+}
 uint64_t dm_jobwatch_kicks(void) { return atomic_load(&g_jw_kicks); }
 static void *jobwatch_thread(void *arg) {
     const int mode = (int)(intptr_t)arg; uint8_t *mg = NULL; uint64_t *pool = NULL;
-    uint64_t lastw[6] = {0}; int same[6] = {0}; unsigned told = 0; uint64_t last_sum = 0, frq; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
+    uint64_t lastw[6] = {0}; int same[6] = {0}; unsigned told = 0; uint64_t last_sum = 0, frq, seen = 0; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
     for (;;) {
         usleep(50000);
+        jobhang_follow(&seen, mg, pool, frq);
         if (!mg) {   // the manager: the newest worker sleep in the trace
             uint64_t n = __atomic_load_n(&g_jt.idx, __ATOMIC_ACQUIRE), lo = n > 4096 ? n - 4096 : 0;
             for (uint64_t k = n; k > lo; k--) { const jt_ev_t *e = &g_jt.ev[(k - 1) & (JT_N - 1)];
