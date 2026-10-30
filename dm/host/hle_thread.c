@@ -54,6 +54,7 @@ typedef struct event { int signaled; int refs; } event_t;
 typedef struct thr {
     uint32_t handle; uint64_t id;
     uint64_t entry, arg, stack_top; int prio, core; uint64_t mask;
+    int vcore, vlast;          // [ETERNAL] emulated current core while running (-1 blocked / not started) and the last one (vcore_enter)
     uint64_t born_ns, exit_ns; uint32_t born_tick, exit_tick;   // 建立 / 退出的时刻与当时的游戏拍（现场导出用：作业工人是不是在卡住前退的） | Time of creation / exit and the game tick at that time (for the state dump: did the job worker exit before the stall)
     int started, exited, cancel;
     pthread_t pt; pthread_cond_t cv;
@@ -230,7 +231,28 @@ static void wake(thr_t *t, int64_t res) {
 // 挂起直到被唤醒或超时（ns<0 无限、0 立即超时）；返回 wres 或 R_TIMEOUT
 // Suspend until woken or timed out (ns<0 infinite, 0 immediate timeout); returns wres or R_TIMEOUT
 static int64_t block_inner(thr_t *t, int kind, int64_t ns);
-static int64_t block(thr_t *t, int kind, int64_t ns) {   // 启动时间线：按等待种类累计（全线程）+ 主线程单列 | Boot timeline: accumulated by wait kind (all threads) + the main thread listed separately
+// [ETERNAL] Emulated core migration. GetCurrentProcessorNumber returned the static ideal core, so every thread with a multi-core
+// mask reported the same core forever. Eternal's job manager queues jobs per core (the queue of the core the submitter runs on):
+// the load-screen thread and the render thread (both mask 0x7, both "core 1") put their jobs on the one worker pinned to core 1;
+// that worker took the load-screen job, which waits for the render thread to finish its Run, while the render thread waited for
+// its own job queued behind it on the same worker: the "TELEPORTING" hang after idLoadScreen::LevelLoadCompleted() (0/4 boots
+// 30.10). On Horizon two threads running at the same time are on different cores. Here a thread with several cores in its mask
+// takes, whenever it becomes running, the allowed core with the fewest running guest threads (its last core on a tie), and
+// GetCurrentProcessorNumber reports it; a single-core mask always gets its core. Under G. DM_VCORE=0: the old static answer.
+static int g_vrun[64]; static int g_vcore_on = -1;
+static void vcore_leave(thr_t *t) { if (t->vcore >= 0) { g_vrun[t->vcore]--; t->vlast = t->vcore; t->vcore = -1; } }
+static void vcore_enter(thr_t *t) {
+    if (g_vcore_on < 0) { const char *e = getenv("DM_VCORE"); g_vcore_on = !(e && *e == '0'); }
+    if (!g_vcore_on || t->vcore >= 0) return;
+    uint64_t m = t->mask ? t->mask : (t->core >= 0 ? 1ull << t->core : 1); int best = -1;
+    for (int c = 0; c < 64; c++) if (m >> c & 1) { if (best < 0 || g_vrun[c] < g_vrun[best] || (g_vrun[c] == g_vrun[best] && c == t->vlast)) best = c; }
+    if (best < 0) best = 0;
+    t->vcore = best; g_vrun[best]++;
+}
+static int64_t block(thr_t *t, int kind, int64_t ns) {
+#ifdef DM_GAME_ETERNAL
+    vcore_leave(t); int64_t vr = block_inner(t, kind, ns); vcore_enter(t); return vr;
+#endif   // 启动时间线：按等待种类累计（全线程）+ 主线程单列 | Boot timeline: accumulated by wait kind (all threads) + the main thread listed separately
     if (!g_flag.bootprof) return block_inner(t, kind, ns);
     uint64_t t0 = now_ns(); int64_t r = block_inner(t, kind, ns); uint64_t d = now_ns() - t0;
     static const int id[] = {0, PROF_WAIT_LOCK, PROF_WAIT_CV, PROF_WAIT_ADDR, PROF_WAIT_SYNC};
@@ -352,7 +374,11 @@ static void *thread_main(void *p) {
     t->mport = pthread_mach_thread_np(pthread_self());
     crash_thread_init();
     guest_thread_init();
-    G_LOCK(); while (!t->started) pthread_cond_wait(&t->cv, &G); G_UNLOCK();
+    G_LOCK(); while (!t->started) pthread_cond_wait(&t->cv, &G);
+#ifdef DM_GAME_ETERNAL
+    vcore_enter(t);
+#endif
+    G_UNLOCK();
     dm_thread_enter(t->entry, t->arg, t->stack_top);   // 不返回：客体须经 ExitThread 退出 | Does not return: the guest must exit through ExitThread
     die("客体线程入口返回");
 }
@@ -370,6 +396,9 @@ static void thread_exit(thr_t *t) {
     // No logging here: the exit happens on the guest thread's own stack (some are only a dozen or so KiB), and a printf with floating point would blow the stack (real-device smoke test: SIGBUS when LibcurlResolver exits, backtrace fprintf → __dtoa). Only the time is recorded, and it is printed later in the state dump
     G_LOCK();
     t->exited = 1;
+#ifdef DM_GAME_ETERNAL
+    vcore_leave(t);
+#endif
 #ifdef DM_GAME_DOOM
     wake_sync_waiters_obj(t);   // waiters holding this thread's handle re-check
 #else
@@ -390,7 +419,12 @@ uint32_t svc_thread_main_init(void) {
     thr_t *t = calloc(1, sizeof *t);
     pthread_cond_init(&t->cv, NULL);
     t->started = 1; t->prio = 44; t->core = 0; t->mask = 7; t->pt = pthread_self(); t->mport = pthread_mach_thread_np(t->pt);
-    G_LOCK(); t->handle = h_new(O_THREAD, t); t->id = g_next_id++; t->all = g_all; g_all = t; G_UNLOCK();
+    t->vcore = t->vlast = -1;
+    G_LOCK(); t->handle = h_new(O_THREAD, t); t->id = g_next_id++; t->all = g_all; g_all = t;
+#ifdef DM_GAME_ETERNAL
+    vcore_enter(t);
+#endif
+    G_UNLOCK();
     pthread_setspecific(g_keythr, t);
     qos_class_t qc = QOS_CLASS_UNSPECIFIED; int rp = 0;
     pthread_get_qos_class_np(pthread_self(), &qc, &rp); t->qos = (uint32_t)qc;
@@ -780,7 +814,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
     switch (num) {
     case 0x08: {  // CreateThread(→w1 句柄; x1 入口, x2 参数, x3 栈顶, w4 优先级, w5 核) | CreateThread(→w1 handle; x1 entry, x2 argument, x3 stack top, w4 priority, w5 core)
         thr_t *t = calloc(1, sizeof *t);
-        pthread_cond_init(&t->cv, NULL);
+        pthread_cond_init(&t->cv, NULL); t->vcore = t->vlast = -1;
         t->entry = regs[1]; t->arg = regs[2]; t->stack_top = regs[3] & ~0xFull;
 #ifdef DM_GAME_DOOM
         // Ideal core -2 (use the process value) = the process default core 0 with an affinity of just that core, as in the kernel;
@@ -842,7 +876,11 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         // -2 = process default (ideal core 0, mask of just that core), -1 = don't care, -3 = keep the ideal core; an ideal core outside
         // the new mask moves to the lowest core of the mask, as in Horizon (per-core job queues read GetCurrentProcessorNumber)
         if (t) { int c = (int)regs[1]; if (c >= 0) t->core = c; if (c == -2) { t->core = 0; t->mask = 1; } else if (regs[2]) t->mask = regs[2];
-            if (t->mask && (t->core < 0 || !(t->mask >> t->core & 1))) t->core = __builtin_ctzll(t->mask); }
+            if (t->mask && (t->core < 0 || !(t->mask >> t->core & 1))) t->core = __builtin_ctzll(t->mask);
+#ifdef DM_GAME_ETERNAL
+            if (t->vcore >= 0 && !(t->mask >> t->vcore & 1)) { G_LOCK(); if (t->vcore >= 0) { vcore_leave(t); vcore_enter(t); } G_UNLOCK(); }   // migrated off a core the new mask excludes
+#endif
+        }
 #else
         if (t) { int c = (int)regs[1]; if (c >= 0) t->core = c; else if (c == -1) t->core = 0; if (regs[2]) t->mask = regs[2]; }
 #endif
@@ -850,6 +888,9 @@ static int svc_thread_impl(int num, uint64_t *regs) {
     }
 #ifdef DM_GAME_DOOM
     case 0x10: { thr_t *t = cur(); int c = t->core;   // never negative: no ideal core reports the lowest core the mask allows
+#ifdef DM_GAME_ETERNAL
+                 if (t->vcore >= 0) { regs[0] = (uint64_t)(uint32_t)t->vcore; return 1; }   // emulated migration (vcore_enter)
+#endif
                  regs[0] = (uint64_t)(uint32_t)(c >= 0 ? c : t->mask ? __builtin_ctzll(t->mask) : 0); return 1; }
 #else
     case 0x10: regs[0] = (uint64_t)(uint32_t)cur()->core; return 1;
