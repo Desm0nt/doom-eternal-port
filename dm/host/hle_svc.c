@@ -734,7 +734,8 @@ static uint64_t *g_jobslot_skips;
 #define JT_N 1048576
 typedef struct { uint64_t sem, tp, site, tick; } jt_ev_t;
 static struct { uint64_t idx; jt_ev_t ev[JT_N]; } g_jt;
-static const uint64_t jt_sites[] = {0x2d155ac, 0x2d15a38, 0x2d15a50, 0x2d15a64, 0x2d16134, 0x2d162ec, 0x2d16374, 0x2d16a0c, 0x2d16b20, 0x2d16b30, 0x2d16b70, 0x2d17578, 0x2d17588};
+static const uint64_t jt_sites[] = {0x2d155ac, 0x2d15a38, 0x2d15a50, 0x2d15a64, 0x2d16134, 0x2d162ec, 0x2d16374, 0x2d16a0c, 0x2d16b20, 0x2d16b30, 0x2d16b70, 0x2d17578, 0x2d17588,
+                                    0x2d16458, 0x2d1c168, 0x2d1c3f4};   // + TryAcquire of the counter wait, the workers' sleeps
 enum { JT_SITES = sizeof jt_sites / sizeof *jt_sites };
 void dm_jobtrace_dump(uint64_t (*want)[2], int nwant) {   // want[i] = {semaphore address, thread handle}; nwant 0: the last 48 only
     uint64_t n = __atomic_load_n(&g_jt.idx, __ATOMIC_ACQUIRE); if (!n) return;
@@ -756,7 +757,7 @@ static void eternal_jobtrace_patch(module_t *m) {
     for (int i = 0; i < JT_SITES; i++) { uint32_t w = *(uint32_t *)(b + jt_sites[i]);
         if ((w >> 26) != 0x25) { LOG("[patch] job trace: main+%#llx = %08x is not a bl: not patched", (unsigned long long)jt_sites[i], w); return; }
         int32_t imm = (int32_t)(w << 6) >> 6; target[i] = (uint32_t)(jt_sites[i] + (int64_t)imm * 4);
-        if (target[i] != 0x356cf50 && target[i] != 0x356cf60 && target[i] != 0x356dd40) { LOG("[patch] job trace: main+%#llx calls %#x, not a semaphore function: not patched", (unsigned long long)jt_sites[i], target[i]); return; } }
+        if (target[i] != 0x356cf50 && target[i] != 0x356cf60 && target[i] != 0x356dd40 && target[i] != 0x356dd50) { LOG("[patch] job trace: main+%#llx calls %#x, not a semaphore function: not patched", (unsigned long long)jt_sites[i], target[i]); return; } }
     for (uint64_t k = 0; k < JT_SITES * tsz / 4; k++) if (((uint32_t *)(b + tramp0))[k]) { LOG("[patch] job trace: main+%#llx not free", (unsigned long long)tramp0); return; }
     uintptr_t pg = (uintptr_t)getpagesize(); const uint64_t ring = (uint64_t)(uintptr_t)&g_jt;
     for (int i = 0; i < JT_SITES; i++) mprotect((void *)((uintptr_t)(b + jt_sites[i]) & ~(pg - 1)), pg, PROT_READ | PROT_WRITE);
