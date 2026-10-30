@@ -1528,7 +1528,11 @@ static int svc_thread_impl(int num, uint64_t *regs) {
             if (type == 2) {
                 // [ETERNAL] waking all with waiters sets value - 1: Atmosphère's KAddressArbiter had value - 2 and fixed it in commit
                 // 5f2d713 ("kern: mea culpa"); yuzu / nxnative copied the old -2 (the DOOM path took it from nxnative)
+#ifdef DM_GAME_ETERNAL
                 if (cnt <= 0) nv = nw > 0 ? val - 1 : val + 1;
+#else
+                if (cnt <= 0) nv = nw > 0 ? val - 2 : val + 1;   // DOOM 2016 / D2R keep what they were tested with
+#endif
                 else nv = nw == 0 ? val + 1 : nw <= cnt ? val - 1 : val;
             }
             uint32_t e = (uint32_t)val;
