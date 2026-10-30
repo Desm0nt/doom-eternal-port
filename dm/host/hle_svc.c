@@ -391,6 +391,15 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         pthread_mutex_lock(&g_map_lock);
         int busy = size > UINT64_MAX - addr || (size && map_source_busy(addr, size));
         pthread_mutex_unlock(&g_map_lock);
+        {   // [ETERNAL] neither permission nor attribute is applied on the host: the first calls are logged, so a game that relies on
+            // either (e.g. a heap range made read-only, or uncached) shows up in the log instead of silently getting success
+            static _Atomic int told[2]; module_t *mm = module_of((void *)(uintptr_t)addr);
+            const char *where = (uint8_t *)(uintptr_t)addr >= g_heap && (uint8_t *)(uintptr_t)addr < g_heap + g_heap_cur ? "heap" : mm ? mm->name
+                              : addr >= (uintptr_t)g_alias && addr < (uintptr_t)g_alias + g_alias_cap ? "alias region" : "other";
+            if (atomic_fetch_add(&told[num - 2], 1) < 16)
+                LOG("[mem] %s %#llx+%#llx (%s) %s %#llx/%#llx -> %s, not applied on the host", num == 2 ? "SetMemoryPermission" : "SetMemoryAttribute",
+                    (unsigned long long)addr, (unsigned long long)size, where, num == 2 ? "perm" : "mask/attr", (unsigned long long)regs[2], (unsigned long long)(num == 2 ? 0 : regs[3]), busy ? "0xD401" : "success");
+        }
         regs[0] = busy ? 0xD401 : 0; return 0;
     }
     case 0x04: {  // MapMemory(dst, src, size): the SDK moves a thread's stack into the stack region
