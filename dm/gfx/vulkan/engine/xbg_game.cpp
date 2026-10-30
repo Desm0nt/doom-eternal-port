@@ -2736,18 +2736,13 @@ void quad_rewrite(std::vector<uint32_t> &words,uint32_t stage,const char *key,co
 // Shaders whose pipeline crashed the driver's compiler (pipeguard below) are retried in the lone-lane form before they are
 // skipped: gfx-lone-lane (next to gfx-pipe-skip) lists them, one key per line.
 std::atomic<uint64_t> lone_rewrites{0};
-namespace pipeguard{void load();
+namespace pipeguard{void load();bool lone_listed(const std::string &key);void note_sha(const std::string &key,const std::vector<uint32_t> &words);
 #ifdef DM_GAME_ETERNAL
 std::string gkey(const std::string *const *keys,unsigned n);bool gskipped(const std::string &k);void gbegin(const std::string &k);void gend();void gload();
 #endif
 }
-std::mutex lone_mutex;std::unordered_set<std::string> lone_keys;bool lone_loaded=false;
-bool lone_forced(const char *key){
-    pipeguard::load();std::lock_guard<std::mutex> g(lone_mutex);
-    if(!lone_loaded){lone_loaded=true;std::string dir=cfg.shader_directory;size_t cut=dir.find_last_of('/');if(cut!=std::string::npos)dir.resize(cut);
-        char line[128];if(FILE *f=fopen((dir+"/gfx-lone-lane").c_str(),"rb")){while(fgets(line,sizeof line,f)){line[strcspn(line,"\r\n")]=0;if(*line)lone_keys.insert(line);}fclose(f);}}
-    return lone_keys.count(key)!=0;
-}
+std::mutex lone_mutex;std::unordered_map<std::string,std::string> lone_keys;   // key -> SPIR-V sha it was listed for (pipeguard)
+bool lone_forced(const char *key){pipeguard::load();return pipeguard::lone_listed(key);}
 // [DOOM] Position invariance between the depth pre-pass and the shading passes. The main pass tests depth for equality with
 // the pre-pass result, so both vertex shaders must compute bit-identical positions; NVN's compiler gave that, the Adreno
 // compiler may fuse multiply-adds differently in two programs (holes and missing triangles where the test fails). Vertex
@@ -3013,7 +3008,7 @@ Shader *load_shader(const void *control){
     // Time of each part of the load (file read, SPIR-V rewrites, analysis, module creation), for the loaded line below.
     const uint64_t load_t1=timing_clock();uint64_t load_t2=0,load_t3=0;
     auto p=std::make_unique<Shader>();p->key=key;p->stage=h.stage;p->bindings.resize(h.binding_count);memcpy(p->bindings.data(),bytes.data()+offset,h.binding_count*sizeof(xbg_shader_binding));offset+=h.binding_count*sizeof(xbg_shader_binding);p->inputs.resize(h.input_count);memcpy(p->inputs.data(),bytes.data()+offset,h.input_count*4);offset+=h.input_count*4;p->c1.assign(bytes.begin()+offset,bytes.begin()+offset+h.c1_bytes);offset+=h.c1_bytes;
-    std::vector<uint32_t> words(h.spirv_bytes/4);memcpy(words.data(),bytes.data()+offset,h.spirv_bytes);spv_override(key,words);
+    std::vector<uint32_t> words(h.spirv_bytes/4);memcpy(words.data(),bytes.data()+offset,h.spirv_bytes);spv_override(key,words);pipeguard::note_sha(key,words);
 #ifdef DM_GAME_ETERNAL
     // [ETERNAL] pool arrays -> set 1 (bindless::rewrite); they are bound from the slot's mirror, not built per draw.
     p->pool_index=bindless::analyze(p->bindings,words,key.c_str());   // before the rewrite: by the bundle's own binding numbers
@@ -3189,7 +3184,7 @@ VkShaderModule load_module(const std::string &key){
     fseek(f,0,SEEK_END);long n=ftell(f);rewind(f);if(n<32 || n>16*1024*1024){fclose(f);return VK_NULL_HANDLE;}std::vector<uint8_t> b(static_cast<size_t>(n));bool ok=fread(b.data(),1,b.size(),f)==b.size();fclose(f);if(!ok)return VK_NULL_HANDLE;
     xbg_shader_header h;memcpy(&h,b.data(),sizeof(h));if(h.magic!=0x31534758 || h.version!=1 || h.spirv_bytes%4)return VK_NULL_HANDLE;
     size_t off=sizeof(h)+size_t(h.binding_count)*sizeof(xbg_shader_binding)+size_t(h.input_count)*4+h.c1_bytes;if(off+h.spirv_bytes!=b.size())return VK_NULL_HANDLE;
-    std::vector<uint32_t> w(h.spirv_bytes/4);memcpy(w.data(),b.data()+off,h.spirv_bytes);spv_override(key,w);
+    std::vector<uint32_t> w(h.spirv_bytes/4);memcpy(w.data(),b.data()+off,h.spirv_bytes);spv_override(key,w);pipeguard::note_sha(key,w);
 #ifdef DM_GAME_ETERNAL
     {std::vector<xbg_shader_binding> bs(h.binding_count);if(h.binding_count)memcpy(bs.data(),b.data()+sizeof(h),bs.size()*sizeof(xbg_shader_binding));uint32_t mask=0;if(!bindless::rewrite(bs.data(),uint32_t(bs.size()),w,mask,key.c_str()))return VK_NULL_HANDLE;}
 #endif
@@ -3364,79 +3359,136 @@ void pstat_log(VkPipeline pl,const char *what_override=nullptr){
 // are skipped from then on (one effect fewer instead of a crash on every boot). A driver error is recorded the same way.
 // Deleting gfx-pipe-skip restores them.
 namespace pipeguard{
-std::unordered_set<std::string> skip;bool loaded=false;std::unordered_set<std::string> told;
+// [ETERNAL] Versioned lists (30.10). Each file starts with a header naming what its entries were found under:
+//   # pipeguard v2 driver=<DM_VK_DRIVER | system> driverVersion=<hex> cache=<pipelineCacheUUID> translator=<sha of shaders/_chain.json | ->
+// and holds `key \t reason \t unix time \t spv` lines, spv = SHA-256 (first 16 hex) of the bundle's SPIR-V as translated (after a
+// gfx-spv override, before the runtime rewrites); a graphics entry's spv hashes its stages' ones in key order. A file whose
+// header differs is renamed to <name>.stale, logged and not applied; an entry applies only while its shader's SPIR-V is the one
+// it was recorded for, so a fixed translator pack retries it. gfx-lone-lane is per driver too (+drv(), as the skip lists).
+// The inflight markers carry the spv as well; a death counts only for the SPIR-V that was being compiled, and only two dead
+// boots in a row on the same key and spv record it (one may be the process killed mid-compile: MIUI cch-rec, force-stop).
+std::unordered_map<std::string,std::string> skip;std::once_flag load_once;std::unordered_set<std::string> told;
 std::string base(){std::string dir=cfg.shader_directory;size_t cut=dir.find_last_of('/');return cut==std::string::npos?dir:dir.substr(0,cut);}
 // [ETERNAL] pipeguard lists are per Vulkan driver (DM_VK_DRIVER, the picker's adrenotools package; none = the system driver):
 // a pipeline that kills Qualcomm's compiler may build fine on Turnip, and the other way round
 std::string drv(){static std::string s;static bool done=false;if(!done){done=true;const char *e=getenv("DM_VK_DRIVER");if(e && *e){s="-";for(const char *c=e;*c;c++)s+=(isalnum((unsigned char)*c)||*c=='_'||*c=='.')?*c:'_';}}return s;}
+std::string hex16(const void *data,size_t n){char out[17];xbg_sha256_hex16(data,n,out);return out;}
+std::mutex sha_mu;std::unordered_map<std::string,std::string> shas;   // shader key -> spv
+void note_sha(const std::string &key,const std::vector<uint32_t> &words){const std::string h=hex16(words.data(),words.size()*4);std::lock_guard<std::mutex> l(sha_mu);shas[key]=h;}
+// The spv of a shader key: from a loader's note, else read from its bundle ("" when it has none)
+std::string spv_of(const std::string &key){
+    {std::lock_guard<std::mutex> l(sha_mu);auto f=shas.find(key);if(f!=shas.end())return f->second;}
+    std::string h;
+    if(FILE *f=fopen((std::string(cfg.shader_directory)+"/"+key+".xgs").c_str(),"rb")){fseek(f,0,SEEK_END);long n=ftell(f);rewind(f);
+        if(n>=32 && n<=16*1024*1024){std::vector<uint8_t> b(static_cast<size_t>(n));if(fread(b.data(),1,b.size(),f)==b.size()){xbg_shader_header hd;memcpy(&hd,b.data(),sizeof(hd));
+            const size_t off=sizeof(hd)+size_t(hd.binding_count)*sizeof(xbg_shader_binding)+size_t(hd.input_count)*4+hd.c1_bytes;
+            if(hd.magic==0x31534758 && hd.spirv_bytes%4==0 && off+hd.spirv_bytes==b.size()){std::vector<uint32_t> w(hd.spirv_bytes/4);memcpy(w.data(),b.data()+off,hd.spirv_bytes);spv_override(key,w);h=hex16(w.data(),w.size()*4);}}}
+        fclose(f);}
+    std::lock_guard<std::mutex> l(sha_mu);shas[key]=h;return h;
+}
+std::string combo_spv(const std::string &gk){std::string all;size_t at=0;while(at<=gk.size()){size_t plus=gk.find('+',at);if(plus==std::string::npos)plus=gk.size();all+=spv_of(gk.substr(at,plus-at));all+='+';at=plus+1;}return hex16(all.data(),all.size());}
+std::string header(){
+    static const std::string h=[]{const char *e=getenv("DM_VK_DRIVER");char uuid[2*VK_UUID_SIZE+1];for(unsigned i=0;i<VK_UUID_SIZE;i++)snprintf(uuid+2*i,3,"%02x",properties.pipelineCacheUUID[i]);
+        std::string tr="-";if(FILE *f=fopen((std::string(cfg.shader_directory)+"/_chain.json").c_str(),"rb")){std::string c;char buf[4096];size_t n;while((n=fread(buf,1,sizeof buf,f))>0)c.append(buf,n);fclose(f);if(!c.empty())tr=hex16(c.data(),c.size());}
+        char line[256];snprintf(line,sizeof line,"# pipeguard v2 driver=%s driverVersion=%#x cache=%s translator=%s",e && *e?e:"system",properties.driverVersion,uuid,tr.c_str());return std::string(line);}();
+    return h;
+}
+// Entries of a list file into `out` (key -> spv); a file under another header goes to .stale
+void read_list(const std::string &path,std::unordered_map<std::string,std::string> &out){
+    FILE *f=fopen(path.c_str(),"rb");if(!f)return;char line[1024];
+    if(!fgets(line,sizeof line,f)){fclose(f);return;}line[strcspn(line,"\r\n")]=0;
+    if(header()!=line){fclose(f);const std::string stale=path+".stale";remove(stale.c_str());const int r=rename(path.c_str(),stale.c_str());
+        xbg_logf("NVN pipeguard %s was written under '%.160s', now '%s': moved to .stale (rc %d), not applied",path.c_str(),line,header().c_str(),r);return;}
+    while(fgets(line,sizeof line,f)){line[strcspn(line,"\r\n")]=0;if(!*line || *line=='#')continue;char *tab=strchr(line,'\t');std::string spv;
+        if(tab){*tab=0;const char *last=strrchr(tab+1,'\t');spv=last?last+1:"";}out[line]=spv;}
+    fclose(f);
+}
+void append_list(const std::string &path,const std::string &key,const char *why,const std::string &spv){
+    struct stat st{};const bool fresh=stat(path.c_str(),&st)!=0 || st.st_size==0;
+    if(FILE *f=fopen(path.c_str(),"ab")){if(fresh)fprintf(f,"%s\n",header().c_str());std::string r=why;for(auto &c:r)if(c=='\t' || c=='\n' || c=='\r')c=' ';
+        fprintf(f,"%s\t%s\t%lld\t%s\n",key.c_str(),r.c_str(),(long long)time(nullptr),spv.c_str());fclose(f);}
+}
+// marker line "key \t spv" -> (key, spv)
+std::pair<std::string,std::string> marker(const char *line){std::string l=line;size_t t=l.find('\t');return t==std::string::npos?std::make_pair(l,std::string()):std::make_pair(l.substr(0,t),l.substr(t+1));}
+bool lone_loaded=false;
+void lone_load(){if(lone_loaded)return;lone_loaded=true;read_list(base()+"/gfx-lone-lane"+drv(),lone_keys);}
+bool lone_listed(const std::string &key){
+    std::string spv;{std::lock_guard<std::mutex> g(lone_mutex);lone_load();auto f=lone_keys.find(key);if(f==lone_keys.end())return false;spv=f->second;}
+    return spv==spv_of(key);
+}
 // [DOOM] A compiler crash first moves the shader to gfx-lone-lane (rebuilt without subgroup operations, see lone_rewrite);
 // only a shader that crashes again in that form (or has no subgroup operations, so the retry changes nothing) is skipped.
-bool lone_first(const std::string &key,const char *why){
-    std::lock_guard<std::mutex> g(lone_mutex);
-    std::string dir=base();std::unordered_set<std::string> have;char line[128];
-    if(FILE *f=fopen((dir+"/gfx-lone-lane").c_str(),"rb")){while(fgets(line,sizeof line,f)){line[strcspn(line,"\r\n")]=0;if(*line)have.insert(line);}fclose(f);}
-    if(have.count(key))return false;
-    if(FILE *f=fopen((dir+"/gfx-lone-lane").c_str(),"ab")){fprintf(f,"%s\n",key.c_str());fclose(f);}
-    lone_keys.insert(key);xbg_logf("NVN compute shader %s %s; retried without subgroup operations (gfx-lone-lane)",key.c_str(),why);return true;
+bool lone_first(const std::string &key,const char *why,const std::string &spv){
+    std::lock_guard<std::mutex> g(lone_mutex);lone_load();
+    auto f=lone_keys.find(key);if(f!=lone_keys.end() && f->second==spv)return false;
+    append_list(base()+"/gfx-lone-lane"+drv(),key,why,spv);
+    lone_keys[key]=spv;xbg_logf("NVN compute shader %s %s; retried without subgroup operations (gfx-lone-lane%s, spv %s)",key.c_str(),why,drv().c_str(),spv.c_str());return true;
 }
-void record(const std::string &key,const char *why){
-    if(skip.count(key))return;
-    if(lone_first(key,why))return;
-    if(!skip.insert(key).second)return;
-    if(FILE *f=fopen((base()+"/gfx-pipe-skip"+drv()).c_str(),"ab")){fprintf(f,"%s\n",key.c_str());fclose(f);}
-    xbg_logf("NVN compute shader %s %s; its dispatches are skipped from now on (gfx-pipe-skip)",key.c_str(),why);
+void record(const std::string &key,const char *why,std::string spv=std::string(1,'\1')){
+    if(spv.size()==1 && spv[0]=='\1')spv=spv_of(key);
+    {auto f=skip.find(key);if(f!=skip.end() && f->second==spv)return;}
+    if(lone_first(key,why,spv))return;
+    skip[key]=spv;append_list(base()+"/gfx-pipe-skip"+drv(),key,why,spv);
+    xbg_logf("NVN compute shader %s %s; its dispatches are skipped from now on (gfx-pipe-skip%s, spv %s)",key.c_str(),why,drv().c_str(),spv.c_str());
 }
-void load(){
-    if(loaded)return;loaded=true;char line[128];
-    if(FILE *f=fopen((base()+"/gfx-pipe-skip"+drv()).c_str(),"rb")){while(fgets(line,sizeof line,f)){line[strcspn(line,"\r\n")]=0;if(*line)skip.insert(line);}fclose(f);}
+void load_now(){
+    char line[512];read_list(base()+"/gfx-pipe-skip"+drv(),skip);
     const std::string inflight=base()+"/gfx-pipe-inflight"+drv();
     if(FILE *f=fopen(inflight.c_str(),"rb")){const bool got=fgets(line,sizeof line,f)!=nullptr;fclose(f);remove(inflight.c_str());
         // 要连着两次启动死在同一个着色器上才记下：一次可能只是建管线那几毫秒里进程正好被系统杀掉。
         // It takes two boots in a row dying on the same shader: once may just be the process being killed during those milliseconds.
-        if(got){line[strcspn(line,"\r\n")]=0;const std::string suspect=base()+"/gfx-pipe-suspect";char prev[128]={0};
+        if(got){line[strcspn(line,"\r\n")]=0;const auto m=marker(line);const std::string suspect=base()+"/gfx-pipe-suspect"+drv();char prev[512]={0};
             if(FILE *g=fopen(suspect.c_str(),"rb")){if(!fgets(prev,sizeof prev,g))*prev=0;fclose(g);prev[strcspn(prev,"\r\n")]=0;}
-#ifdef DM_GAME_ETERNAL   // [ETERNAL] bring-up: one dead boot is enough (many new shaders; two boots per key per step is too slow)
-            if(*line){remove(suspect.c_str());record(line,"crashed the driver's shader compiler");}
-#else
-            if(*line && !strcmp(line,prev)){remove(suspect.c_str());record(line,"crashed the driver's shader compiler on two boots");}
-#endif
-            else if(*line){if(FILE *g=fopen(suspect.c_str(),"wb")){fprintf(g,"%s\n",line);fclose(g);}xbg_logf("NVN compute shader %s was being built when the last boot ended",line);}}}
+            if(m.first.empty()){}
+            else if(m.second!=spv_of(m.first)){remove(suspect.c_str());xbg_logf("NVN compute shader %s was being built when the last boot ended, with SPIR-V %s; it is %s now: not counted",m.first.c_str(),m.second.c_str(),spv_of(m.first).c_str());}
+            else if(!strcmp(line,prev)){remove(suspect.c_str());record(m.first,"crashed the driver's shader compiler on two boots",m.second);}
+            else{if(FILE *g=fopen(suspect.c_str(),"wb")){fprintf(g,"%s\n",line);fclose(g);}xbg_logf("NVN compute shader %s (spv %s) was being built when the last boot ended (suspect: recorded if the next boot dies on it too)",m.first.c_str(),m.second.c_str());}}}
     // Adreno 750 这一族上流体模拟的累加着色器每次都让编译器崩（#123、#153 两台机器），不必先崩两次。
     // On the Adreno 750 family the fluid-simulation accumulate shader crashes the compiler every time (#123, #153, two phones);
     // there is no need to crash twice first.
 #ifndef DM_GAME_ETERNAL   // [ETERNAL] D2R's fluid shader and DOOM 2016's particle shader keys: no Eternal shader has them (they only cluttered its lists)
     if(properties.vendorID==0x5143){const int model=xbg_adreno_model(properties.deviceName);if(model>=750 && model<800)record("098a126f92bf533a","crashes the Adreno 750 shader compiler");
         // [DOOM] the GPU-particle compute shader (ballot + shuffle) segfaults the Adreno 750 compiler: lone-lane from the start
-        lone_first("cec755c4e27678b5","crashes the Adreno 750 shader compiler");}
+        lone_first("cec755c4e27678b5","crashes the Adreno 750 shader compiler",spv_of("cec755c4e27678b5"));}
 #endif
-    if(!skip.empty())xbg_logf("NVN compute shaders skipped=%zu (gfx-pipe-skip)",skip.size());
+    if(!skip.empty())xbg_logf("NVN compute shaders listed=%zu (gfx-pipe-skip%s; applied while their SPIR-V is unchanged)",skip.size(),drv().c_str());
 }
-bool skipped(const std::string &key){load();if(!skip.count(key))return false;if(told.insert(key).second)xbg_logf("NVN dispatch of compute shader %s skipped (gfx-pipe-skip)",key.c_str());return true;}
+void load(){std::call_once(load_once,load_now);}
+bool skipped(const std::string &key){load();if(skip.empty())return false;auto f=skip.find(key);if(f==skip.end() || f->second!=spv_of(key))return false;if(told.insert(key).second)xbg_logf("NVN dispatch of compute shader %s skipped (gfx-pipe-skip)",key.c_str());return true;}
 // 一个着色器第一次建成之后就不再写记号：同一着色器换布局再建不会走到编译器的另一条路，也省掉每次派发的文件操作。
 // Once a shader has built once it is no longer marked: rebuilding it for another layout does not take the compiler down a
 // different path, and dispatches do not pay for the file operations.
 std::unordered_set<std::string> proven;bool marking=false;
-void begin(const std::string &key){marking=!proven.count(key);if(marking)if(FILE *f=fopen((base()+"/gfx-pipe-inflight"+drv()).c_str(),"wb")){fprintf(f,"%s\n",key.c_str());fclose(f);}}
+void begin(const std::string &key){marking=!proven.count(key);if(marking)if(FILE *f=fopen((base()+"/gfx-pipe-inflight"+drv()).c_str(),"wb")){fprintf(f,"%s\t%s\n",key.c_str(),spv_of(key).c_str());fclose(f);}}
 void end(const std::string &key,bool ok){if(!marking)return;marking=false;remove((base()+"/gfx-pipe-inflight"+drv()).c_str());if(ok)proven.insert(key);}
 #ifdef DM_GAME_ETERNAL
 // [ETERNAL] Graphics pipelines too: the Adreno compiler segfaulted while building one (libllvm-qgl.so, menu shell load). Every
-// graphics build writes its sorted stage keys ("k1+k2") to gfx-gpipe-inflight-<tid> (builds run on several threads: draw path and
-// warm-up workers) and removes it afterwards; a file left by a dead boot puts that combination into gfx-gpipe-skip, and draws with
-// it are skipped from then on (the warm-up does not build it). Deleting gfx-gpipe-skip restores them.
-std::mutex gmu;std::unordered_set<std::string> gskip;bool gloaded=false;std::atomic<size_t> gskip_n{0};
+// graphics build writes its sorted stage keys ("k1+k2") and their spv to gfx-gpipe-inflight-<tid> (builds run on several threads:
+// draw path and warm-up workers) and removes it afterwards; a combination left by two dead boots in a row (gfx-gpipe-suspect holds
+// the last boot's) goes into gfx-gpipe-skip, and draws with it are skipped from then on (the warm-up does not build it) while
+// its SPIR-V stays the same. Deleting gfx-gpipe-skip restores them.
+std::mutex gmu;std::unordered_map<std::string,std::string> gskip;std::unordered_map<std::string,bool> gdecided;bool gloaded=false;std::atomic<size_t> gskip_n{0};
 std::string gkey(const std::string *const *keys,unsigned n){std::vector<std::string> v;for(unsigned i=0;i<n;i++)if(keys[i])v.push_back(*keys[i]);std::sort(v.begin(),v.end());std::string k;for(auto &x:v){if(!k.empty())k+='+';k+=x;}return k;}
 void gload(){
-    std::lock_guard<std::mutex> l(gmu);if(gloaded)return;gloaded=true;const std::string dir=base();char line[512];
-    if(FILE *f=fopen((dir+"/gfx-gpipe-skip"+drv()).c_str(),"rb")){while(fgets(line,sizeof line,f)){line[strcspn(line,"\r\n")]=0;if(*line)gskip.insert(line);}fclose(f);}
+    std::lock_guard<std::mutex> l(gmu);if(gloaded)return;gloaded=true;const std::string dir=base();char line[1024];
+    read_list(dir+"/gfx-gpipe-skip"+drv(),gskip);
+    std::unordered_set<std::string> prev,next;const std::string suspect=dir+"/gfx-gpipe-suspect"+drv();
+    if(FILE *f=fopen(suspect.c_str(),"rb")){while(fgets(line,sizeof line,f)){line[strcspn(line,"\r\n")]=0;if(*line)prev.insert(line);}fclose(f);}
     if(DIR *d=opendir(dir.c_str())){while(dirent *e=readdir(d)){{const std::string pre="gfx-gpipe-inflight"+drv()+"-";if(strncmp(e->d_name,pre.c_str(),pre.size()) || !isdigit((unsigned char)e->d_name[pre.size()]))continue;}const std::string path=dir+"/"+e->d_name;
-        if(FILE *f=fopen(path.c_str(),"rb")){if(fgets(line,sizeof line,f)){line[strcspn(line,"\r\n")]=0;if(*line && gskip.insert(line).second){
-            if(FILE *g=fopen((dir+"/gfx-gpipe-skip"+drv()).c_str(),"ab")){fprintf(g,"%s\n",line);fclose(g);}xbg_logf("NVN graphics pipeline %s was being built when the last boot ended: its draws are skipped from now on (gfx-gpipe-skip)",line);}}
+        if(FILE *f=fopen(path.c_str(),"rb")){if(fgets(line,sizeof line,f)){line[strcspn(line,"\r\n")]=0;const auto m=marker(line);
+            if(m.first.empty()){}
+            else if(m.second!=combo_spv(m.first))xbg_logf("NVN graphics pipeline %s was being built when the last boot ended, with SPIR-V %s; it differs now: not counted",m.first.c_str(),m.second.c_str());
+            else if(prev.count(line)){if(!gskip.count(m.first) || gskip[m.first]!=m.second){gskip[m.first]=m.second;append_list(dir+"/gfx-gpipe-skip"+drv(),m.first,"was being built when two boots in a row ended",m.second);
+                xbg_logf("NVN graphics pipeline %s was being built when two boots in a row ended: its draws are skipped from now on (gfx-gpipe-skip%s)",m.first.c_str(),drv().c_str());}}
+            else{next.insert(line);xbg_logf("NVN graphics pipeline %s (spv %s) was being built when the last boot ended (suspect: recorded if the next boot dies on it too)",m.first.c_str(),m.second.c_str());}}
             fclose(f);}remove(path.c_str());}closedir(d);}
-    gskip_n=gskip.size();if(!gskip.empty())xbg_logf("NVN graphics pipelines skipped=%zu (gfx-gpipe-skip)",gskip.size());
+    remove(suspect.c_str());if(!next.empty())if(FILE *f=fopen(suspect.c_str(),"wb")){for(auto &x:next)fprintf(f,"%s\n",x.c_str());fclose(f);}
+    gskip_n=gskip.size();if(!gskip.empty())xbg_logf("NVN graphics pipelines listed=%zu (gfx-gpipe-skip%s; applied while their SPIR-V is unchanged)",gskip.size(),drv().c_str());
 }
-bool gskipped(const std::string &k){gload();if(!gskip_n)return false;std::lock_guard<std::mutex> l(gmu);return gskip.count(k)!=0;}
+bool gskipped(const std::string &k){gload();if(!gskip_n)return false;std::lock_guard<std::mutex> l(gmu);auto f=gskip.find(k);if(f==gskip.end())return false;
+    auto d=gdecided.find(k);if(d==gdecided.end())d=gdecided.emplace(k,f->second==combo_spv(k)).first;return d->second;}
 std::string gpath(){return base()+"/gfx-gpipe-inflight"+drv()+"-"+std::to_string(gettid());}
-void gbegin(const std::string &k){gload();if(FILE *f=fopen(gpath().c_str(),"wb")){fprintf(f,"%s\n",k.c_str());fclose(f);}}
+void gbegin(const std::string &k){gload();if(FILE *f=fopen(gpath().c_str(),"wb")){fprintf(f,"%s\t%s\n",k.c_str(),combo_spv(k).c_str());fclose(f);}}
 void gend(){remove(gpath().c_str());}
 #endif
 }
