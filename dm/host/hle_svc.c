@@ -700,9 +700,11 @@ static void eternal_render_acquire_patch(module_t *m) {
     const char *e = getenv("DM_RENDER_ACQUIRE_MS"); const long ms = e ? atol(e) : 2000;
     if (ms <= 0) { LOG("[patch] render acquire: DM_RENDER_ACQUIRE_MS=0, not patched"); return; }
     uint8_t *b = (uint8_t *)m->base;
-    const uint64_t sites[2] = {0x3291e7c, 0x3292150}, wait_event = 0x356c980, timed_wait_event = 0x356d920, tramp = 0x356eb40;
+    // every WaitEvent of the render-context acquire / yield functions on the render thread's events (V+0x48 Run finished x3, V+0x3c8):
+    // 30.10 16:51 the load-screen job waited at +0x3291f00 on V+0x3c8 once the other two had the limit
+    enum { NS = 4 }; const uint64_t sites[NS] = {0x3291e7c, 0x3291f00, 0x3292150, 0x3292260}, wait_event = 0x356c980, timed_wait_event = 0x356d920, tramp = 0x356eb40;
     uint32_t *t = (uint32_t *)(b + tramp);
-    for (int i = 0; i < 2; i++) { uint32_t want = 0x94000000u | (uint32_t)(((wait_event - sites[i]) >> 2) & 0x3FFFFFF), have = *(uint32_t *)(b + sites[i]);
+    for (int i = 0; i < NS; i++) { uint32_t want = 0x94000000u | (uint32_t)(((wait_event - sites[i]) >> 2) & 0x3FFFFFF), have = *(uint32_t *)(b + sites[i]);
         if (have != want) { LOG("[patch] render acquire: main+%#llx = %08x (expected bl WaitEvent %08x): not the expected build, not patched", (unsigned long long)sites[i], have, want); return; } }
     for (int i = 0; i < 4; i++) if (t[i]) { LOG("[patch] render acquire: main+%#llx not free, not patched", (unsigned long long)tramp); return; }
     const uint64_t ns = (uint64_t)ms * 1000000ull;
@@ -713,13 +715,14 @@ static void eternal_render_acquire_patch(module_t *m) {
         0x14000000u | (uint32_t)(((timed_wait_event - (tramp + 12)) >> 2) & 0x3FFFFFF),   // b nn::os::TimedWaitEvent (returns to the call site)
     };
     uintptr_t pg = (uintptr_t)getpagesize();
-    uint8_t *pages[3] = {b + sites[0], b + sites[1], b + tramp};
-    for (int i = 0; i < 3; i++) if (mprotect((void *)((uintptr_t)pages[i] & ~(pg - 1)), pg, PROT_READ | PROT_WRITE)) { LOG("[patch] render acquire: mprotect errno %d", errno); return; }
+    uint8_t *pages[NS + 1]; for (int i = 0; i < NS; i++) pages[i] = b + sites[i]; pages[NS] = b + tramp;
+    for (int i = 0; i < NS + 1; i++) if (mprotect((void *)((uintptr_t)pages[i] & ~(pg - 1)), pg, PROT_READ | PROT_WRITE)) { LOG("[patch] render acquire: mprotect errno %d", errno); return; }
     for (int i = 0; i < 4; i++) t[i] = code[i];
-    for (int i = 0; i < 2; i++) *(uint32_t *)(b + sites[i]) = 0x94000000u | (uint32_t)(((tramp - sites[i]) >> 2) & 0x3FFFFFF);   // bl tramp
-    for (int i = 0; i < 3; i++) mprotect((void *)((uintptr_t)pages[i] & ~(pg - 1)), pg, PROT_READ | PROT_EXEC);
-    sys_icache_invalidate(b + sites[0], 4); sys_icache_invalidate(b + sites[1], 4); sys_icache_invalidate(t, sizeof code);
-    LOG("[patch] render acquire: main+%#llx / +%#llx WaitEvent(V+0x48) -> TimedWaitEvent %ld ms via main+%#llx", (unsigned long long)sites[0], (unsigned long long)sites[1], ms, (unsigned long long)tramp);
+    for (int i = 0; i < NS; i++) *(uint32_t *)(b + sites[i]) = 0x94000000u | (uint32_t)(((tramp - sites[i]) >> 2) & 0x3FFFFFF);   // bl tramp
+    for (int i = 0; i < NS + 1; i++) mprotect((void *)((uintptr_t)pages[i] & ~(pg - 1)), pg, PROT_READ | PROT_EXEC);
+    for (int i = 0; i < NS; i++) sys_icache_invalidate(b + sites[i], 4);
+    sys_icache_invalidate(t, sizeof code);
+    LOG("[patch] render acquire: main+%#llx / +%#llx / +%#llx / +%#llx WaitEvent(render thread) -> TimedWaitEvent %ld ms via main+%#llx", (unsigned long long)sites[0], (unsigned long long)sites[1], (unsigned long long)sites[2], (unsigned long long)sites[3], ms, (unsigned long long)tramp);
 }
 static uint64_t *g_jobslot_skips;
 uint64_t dm_jobslot_skips(void) { return g_jobslot_skips ? __atomic_load_n(g_jobslot_skips, __ATOMIC_RELAXED) : 0; }
