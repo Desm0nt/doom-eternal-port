@@ -6082,6 +6082,12 @@ void execute_indirect(const xbg_indirect &p,bool single){preflight_cpu_reads();
         if(it!=gs_bypass.end() && it->second.count>0){const GsBypassRec &r=it->second;p_draw_idx full{p.primitive,r.itype,r.count,r.base_vertex,0,1,r.ibuf};
             if(!(gs_bypass_hits++&(gs_bypass_hits-1)))xbg_logf("NVN GS-cull bypass: %llu indirect draws drawn from the pre-pass lists (%llu records; last count %d)",(unsigned long long)gs_bypass_hits,(unsigned long long)gs_bypass_records,r.count);
             draw(p.primitive,0,r.count,&full);return;}}
+    if(gs_bypass_on() && !single && p.index_type>0){   // [ETERNAL] multi-draw over records the dropped culling GS used to fill?
+        static uint64_t mdi=0,mdi_gs=0;uint64_t a0=0;xbg_draw_indirect_address(p.arguments,0,p.stride,p.index_type,&a0);++mdi;
+        bool gs=false;for(uint32_t k=0;k<4 && !gs;k++)gs=gs_bypass.count(a0+uint64_t(k)*p.stride)>0;
+        if(gs)++mdi_gs;
+        if(!((mdi-1)&mdi) || (gs && !((mdi_gs-1)&mdi_gs)))xbg_logf("NVN GS-cull bypass: multi-draw indirect #%llu (%llu over culling records): args %#llx stride %d max %d count %#llx vs %.8s ps %.8s%s",
+            (unsigned long long)mdi,(unsigned long long)mdi_gs,(unsigned long long)a0,p.stride,p.max_count,(unsigned long long)p.count_address,state.shader[0]?state.shader[0]->key.c_str():"-",state.shader[4]?state.shader[4]->key.c_str():"-",gs?" (culling records)":"");}
     if(gpu_indirect_try(p,single)){INDLOGK(2,"NVN IND  -> gpu");return;}
     uint32_t count=1;
     if(!single){
