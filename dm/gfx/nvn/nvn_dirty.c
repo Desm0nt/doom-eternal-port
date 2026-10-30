@@ -9,6 +9,7 @@
 #include "nvn_dirty.h"
 #include "../../host/dm.h"
 #include <stdatomic.h>
+#include <errno.h>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -39,7 +40,10 @@ enum { BUSY_WAIT_MS = 2000 };
 // 跟踪区间 = 各内存池（MemoryPoolInitialize 登记）。池销毁后复用 live=0 的槽，信号处理里无锁扫描。
 // Tracked ranges = the memory pools (registered by MemoryPoolInitialize). After a pool is destroyed its live=0 slot is reused; the signal handler scans without locks.
 #define MAX_RANGE 4096   // 原为 256：内存池多于它时超出的池不跟踪，里面的贴图每次取用都当成脏的重传（暗黑实测峰值见内存读数行的「内存池」；塞尔达约 300 个，踩过）。扫描只到已用的槽数，容量大不增加开销 | was 256: with more memory pools than that the excess pools are untracked and their textures are treated as dirty and re-uploaded on every use (for Diablo's measured peak see "memory pools" in the memory readout line; Zelda has about 300 and hit this). The scan only covers slots in use, so a larger capacity costs nothing
-typedef struct { uintptr_t base, end; _Atomic uint8_t *state; _Atomic uint64_t *gen; size_t cap; _Atomic int live; } range_t;
+// [ETERNAL] broken: an mprotect on this range failed, so its pages' protection can no longer be trusted to catch every write:
+// nvn_dirty_since reports the whole range as written (always re-upload) and nvn_dirty_protect leaves it alone. The range stays
+// live and the fault hook still serves it (pages that are read-only keep faulting into it and are opened as before).
+typedef struct { uintptr_t base, end; _Atomic uint8_t *state; _Atomic uint64_t *gen; size_t cap; _Atomic int live, broken; } range_t;
 static range_t g_r[MAX_RANGE];
 static _Atomic int g_nr;
 static uintptr_t g_pg, g_shift;
@@ -51,9 +55,35 @@ void nvn_dirty_stat(int *live, int *peak, int *cap) { *live = atomic_load(&g_liv
 static _Atomic int g_overflow_logged;
 static pthread_mutex_t g_slot_mu = PTHREAD_MUTEX_INITIALIZER;   // 建池 / 销池（客体线程，可能并发）互斥选槽；缺页处理路径不碰它 | Pool creation / destruction (guest threads, possibly concurrent) pick slots under a mutex; the page-fault handling path does not touch it
 static _Atomic uint64_t g_mp_calls, g_mp_pages, g_mp_ticks;   // 本模块的 mprotect：调用次数、覆盖页数、耗时（mach 时基，缺页路径里也安全） | This module's mprotect: call count, pages covered, time spent (mach timebase, safe in the page-fault path too)
-static void mp(uintptr_t a, size_t len, int prot) {
-    uint64_t t = mach_absolute_time(); mprotect((void *)a, len, prot);
+// [ETERNAL] Returns 0 or the errno of a failed mprotect (ENOMEM once the kernel runs out of VMAs / mapping metadata while splitting
+// a region): callers publish the new page state only after success. The first failure is reported once with write(2), which
+// is async-signal-safe (this also runs in the fault handler).
+static _Atomic uint64_t g_mp_errors;
+static _Atomic int g_mp_err_told;
+static void say(char **o, const char *s) { while (*s) *(*o)++ = *s++; }
+static void say_num(char **o, uint64_t v, unsigned base) { char t[24]; int n = 0; do { t[n++] = "0123456789abcdef"[v % base]; v /= base; } while (v); if (base == 16) say(o, "0x"); while (n) *(*o)++ = t[--n]; }
+static void mp_told(uintptr_t a, size_t len, int prot, int err) {
+    if (atomic_exchange(&g_mp_err_told, 1)) return;
+    char b[256], *o = b; say(&o, "[dm] [RED] dirty-page tracker: mprotect "); say_num(&o, a, 16); say(&o, "+"); say_num(&o, len, 16);
+    say(&o, prot & PROT_WRITE ? " RW" : " RO"); say(&o, " failed errno "); say_num(&o, (uint64_t)err, 10);
+    say(&o, " (reported once; that range falls back to always-dirty)\n");
+    ssize_t w = write(2, b, (size_t)(o - b)); (void)w;
+}
+// DM_DIRTY_MP_FAIL=<n> (fault injection, off by default): every n-th mprotect of this module fails with ENOMEM without being made
+// (n = 1: all fail -> a game write to a protected page reaches the crash report; n = 2: the whole-range retry succeeds -> broken)
+static unsigned g_mp_fail_every; static _Atomic unsigned g_mp_inject;
+static int mp(uintptr_t a, size_t len, int prot) {
+    uint64_t t = mach_absolute_time(); int rc, err;
+    if (g_mp_fail_every && atomic_fetch_add(&g_mp_inject, 1) % g_mp_fail_every == g_mp_fail_every - 1) { rc = -1; err = ENOMEM; }
+    else { rc = mprotect((void *)a, len, prot); err = rc ? errno : 0; }
     atomic_fetch_add(&g_mp_ticks, mach_absolute_time() - t); atomic_fetch_add(&g_mp_calls, 1); atomic_fetch_add(&g_mp_pages, len >> g_shift);
+    if (err) { atomic_fetch_add(&g_mp_errors, 1); mp_told(a, len, prot, err); }
+    return err;
+}
+// [ETERNAL] failed mprotect calls so far and the live ranges that fell back to always-dirty
+void nvn_dirty_mp_errors(uint64_t *errors, int *broken_ranges) {
+    int n = atomic_load(&g_nr), b = 0; for (int i = 0; i < n; i++) b += atomic_load(&g_r[i].live) && atomic_load(&g_r[i].broken);
+    *errors = atomic_load(&g_mp_errors); *broken_ranges = b;
 }
 
 static mach_timebase_info_data_t g_tb;   // 首次登记池时取好（缺页路径里只做乘除） | Obtained when a pool is first registered (the fault path only multiplies and divides)
@@ -79,10 +109,20 @@ static range_t *find(uintptr_t a) {
     for (int i = 0; i < n; i++) if (atomic_load_explicit(&g_r[i].live, memory_order_acquire) && a >= g_r[i].base && a < g_r[i].end) { atomic_store_explicit(&g_find_hint, i, memory_order_relaxed); return &g_r[i]; }
     return NULL;
 }
-static void unprotect_page(range_t *r, uintptr_t p) {   // 调用方已把状态从 PROT 改成 BUSY | The caller has already changed the state from PROT to BUSY
-    mp(r->base + (p << g_shift), g_pg, PROT_READ | PROT_WRITE);
+// 调用方已把状态从 PROT 改成 BUSY | The caller has already changed the state from PROT to BUSY
+// [ETERNAL] Returns 1 when the page is writable afterwards. A failed page mprotect (splitting the VMA can fail with ENOMEM) is
+// retried once over the whole range, which changes existing VMAs instead of creating new ones; on success the range is marked
+// broken (always dirty: other pages in it may now be writable while their state still says PROT, harmless because prep_write
+// and the fault hook simply re-open them). If that fails too the page goes back to PROT (it is still read-only) and 0 is
+// returned: the fault path then lets the crash handler report it instead of re-executing the write forever.
+static int unprotect_page(range_t *r, uintptr_t p) {
+    if (mp(r->base + (p << g_shift), g_pg, PROT_READ | PROT_WRITE)) {
+        if (mp(r->base, r->end - r->base, PROT_READ | PROT_WRITE)) { atomic_store(&r->state[p], PG_PROT); return 0; }
+        atomic_store(&r->broken, 1);
+    }
     atomic_store(&r->gen[p], atomic_fetch_add(&g_now, 1) + 1);
     atomic_store(&r->state[p], PG_NONE);
+    return 1;
 }
 static int on_fault(void *addr, int is_write, void *uc) {
     (void)uc;
@@ -93,7 +133,7 @@ static int on_fault(void *addr, int is_write, void *uc) {
     if (!r) return 0;
     uintptr_t p = ((uintptr_t)addr - r->base) >> g_shift;
     uint8_t st = PG_PROT;
-    if (atomic_compare_exchange_strong(&r->state[p], &st, PG_BUSY)) { unprotect_page(r, p); atomic_fetch_add(&g_faults, 1); return 1; }
+    if (atomic_compare_exchange_strong(&r->state[p], &st, PG_BUSY)) { if (!unprotect_page(r, p)) return 0; atomic_fetch_add(&g_faults, 1); return 1; }   // [ETERNAL] still read-only: not handled
     if (st == PG_BUSY) return busy_wait(r, p);   // 别的线程正在改这页的保护：等它改完重执行（改成了只读就再缺页一次、走上面那一支） | Another thread is changing this page's protection: wait for it to finish and re-execute (if it became read-only, it faults once more and takes the branch above)
     return atomic_load(&r->gen[p]) != 0;   // 刚被别的线程解掉（本次缺页发生在解之前）：重执行；从未保护过的页不是我们的 | Just unprotected by another thread (this fault happened before the unprotect): re-execute; pages that were never protected are not ours
 }
@@ -105,7 +145,7 @@ static void prep_write(void *addr, size_t len) {
         uintptr_t stop = e < r->end ? e : r->end;
         for (uintptr_t p = (a - r->base) >> g_shift, q = (stop - 1 - r->base) >> g_shift; p <= q; p++) {
             for (;;) { uint8_t st = PG_PROT;   // 见 BUSY 等完要重看：对方可能是在设只读，等完这页是 PROT，照样得解 | After waiting out BUSY, look again: the other side may have been setting read-only, in which case the page is PROT after the wait and still has to be unprotected
-                if (atomic_compare_exchange_strong(&r->state[p], &st, PG_BUSY)) { unprotect_page(r, p); atomic_fetch_add(&g_preps, 1); break; }
+                if (atomic_compare_exchange_strong(&r->state[p], &st, PG_BUSY)) { if (unprotect_page(r, p)) atomic_fetch_add(&g_preps, 1); break; }   // [ETERNAL] still read-only after a failure: the host write gets EFAULT (reported once)
                 if (st != PG_BUSY || !busy_wait(r, p)) break; }
         }
         a = stop;
@@ -130,7 +170,8 @@ int nvn_dirty_disabled(void) {
 void nvn_dirty_add_range(const void *mem, size_t size) {
     if (nvn_dirty_disabled()) return;
     static int inited;
-    if (!inited) { inited = 1; g_pg = (uintptr_t)getpagesize(); g_shift = __builtin_ctzl(g_pg); mach_timebase_info(&g_tb); dm_fault_hook_register(on_fault); dm_guest_write_prep_register(prep_write); }
+    if (!inited) { inited = 1; { const char *e = getenv("DM_DIRTY_MP_FAIL"); g_mp_fail_every = e ? (unsigned)atoi(e) : 0; if (g_mp_fail_every) LOG("[nvn] DM_DIRTY_MP_FAIL=%u: every %u-th dirty-tracker mprotect fails (fault injection)", g_mp_fail_every, g_mp_fail_every); }
+        g_pg = (uintptr_t)getpagesize(); g_shift = __builtin_ctzl(g_pg); mach_timebase_info(&g_tb); dm_fault_hook_register(on_fault); dm_guest_write_prep_register(prep_write); }
     atomic_fetch_add(&g_adds_total, 1);
     pthread_mutex_lock(&g_slot_mu);
     int n = atomic_load(&g_nr);
@@ -159,7 +200,7 @@ void nvn_dirty_add_range(const void *mem, size_t size) {
     } else {
         memset((void *)state, 0, np); memset((void *)gen, 0, np * sizeof *gen);
     }
-    r->base = base; r->end = end; r->state = state; r->gen = gen;
+    r->base = base; r->end = end; r->state = state; r->gen = gen; atomic_store(&r->broken, 0);
     if (slot == n) atomic_store(&g_nr, n + 1);
     atomic_store_explicit(&r->live, 1, memory_order_release);
     pthread_mutex_unlock(&g_slot_mu);
@@ -180,6 +221,7 @@ int nvn_dirty_tracked(const void *addr, size_t len) {
 void nvn_dirty_protect(const void *addr, size_t len) {
     if (!len || !nvn_dirty_tracked(addr, len)) return;
     range_t *r = find((uintptr_t)addr);
+    if (atomic_load(&r->broken)) return;   // [ETERNAL] always dirty: no more protection here
     uintptr_t a = (uintptr_t)addr, p = (a - r->base) >> g_shift, q = (a + len - 1 - r->base) >> g_shift;
     // 连续置成 PROT 的页合成一次 mprotect（逐页调用在首传大贴图时一帧上千次；选角页启动帧 5：4888 次）。
     // 已是 PROT / BUSY 的页断开连续段：不重复保护，也不碰别的线程正在改的页
@@ -190,7 +232,10 @@ void nvn_dirty_protect(const void *addr, size_t len) {
         uint8_t st = PG_NONE;
         int took = i <= q && atomic_compare_exchange_strong(&r->state[i], &st, PG_BUSY);
         if (took && !open) { run = i; open = 1; }
-        if (!took && open) { mp(r->base + (run << g_shift), (i - run) << g_shift, PROT_READ); for (uintptr_t k = run; k < i; k++) atomic_store(&r->state[k], PG_PROT); open = 0; }
+        // [ETERNAL] A failed read-only mprotect leaves the run writable: its pages go back to NONE (the invariant holds) and the range
+        // becomes broken, so writes there that never fault cannot leave stale content behind (nvn_dirty_since reports it written).
+        if (!took && open) { int bad = mp(r->base + (run << g_shift), (i - run) << g_shift, PROT_READ); if (bad) atomic_store(&r->broken, 1);
+                             for (uintptr_t k = run; k < i; k++) atomic_store(&r->state[k], bad ? PG_NONE : PG_PROT); open = 0; }
     }
 }
 uint64_t nvn_dirty_now(void) { return atomic_load(&g_now); }
@@ -198,6 +243,7 @@ int nvn_dirty_since(const void *addr, size_t len, uint64_t stamp) {
     if (!len) return 0;
     if (!nvn_dirty_tracked(addr, len)) return 1;   // 未跟踪时保守视为脏，宁可多传也不显示旧内容 | When untracked, conservatively treat as dirty: better to upload more than to show stale content
     range_t *r = find((uintptr_t)addr);
+    if (atomic_load(&r->broken)) return 1;   // [ETERNAL] an mprotect on this range failed: protection no longer catches every write
     uintptr_t a = (uintptr_t)addr, p = (a - r->base) >> g_shift, q = (a + len - 1 - r->base) >> g_shift;
     for (uintptr_t i = p; i <= q; i++) if (atomic_load(&r->gen[i]) > stamp) return 1;   // 上传前最后一次写的代号 ≤ 戳；之后的写必 > 戳 | The generation of the last write before upload is <= the stamp; any later write must be > the stamp
     return 0;
@@ -226,8 +272,8 @@ void nvn_dirty_describe(const void *addr) {
     uintptr_t a = (uintptr_t)addr; int n = atomic_load(&g_nr), shown = 0;
     for (int i = 0; i < n; i++) if (a >= g_r[i].base && a < g_r[i].end) {
         uintptr_t p = (a - g_r[i].base) >> g_shift; shown++;
-        fprintf(stderr, "[dm]   dirty range %d %#lx-%#lx live %d: page state %u gen %llu\n", i, (unsigned long)g_r[i].base, (unsigned long)g_r[i].end,
-                (int)atomic_load(&g_r[i].live), (unsigned)atomic_load(&g_r[i].state[p]), (unsigned long long)atomic_load(&g_r[i].gen[p]));
+        fprintf(stderr, "[dm]   dirty range %d %#lx-%#lx live %d broken %d: page state %u gen %llu (mprotect errors %llu)\n", i, (unsigned long)g_r[i].base, (unsigned long)g_r[i].end,
+                (int)atomic_load(&g_r[i].live), (int)atomic_load(&g_r[i].broken), (unsigned)atomic_load(&g_r[i].state[p]), (unsigned long long)atomic_load(&g_r[i].gen[p]), (unsigned long long)atomic_load(&g_mp_errors));
     }
     if (!shown) fprintf(stderr, "[dm]   no dirty-tracker range holds %p (%d ranges)\n", addr, n);
 }
