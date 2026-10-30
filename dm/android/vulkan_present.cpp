@@ -61,15 +61,31 @@ bool in_flight[2];unsigned flight=0;
 bool present_timing=false;VkQueryPool present_queries=VK_NULL_HANDLE;bool present_stamped[2];double present_tick_ns=1,present_gpu_ns=0;unsigned present_timed=0;
 // 游戏线程（调用呈现的线程；同步翻译时也是翻译线程）钉在最高频的核上。Redmi K50 Ultra 上调度器一直把它放在 A710
 // （cpu4–6，MIUI 封顶 2.57 GHz），从不用空着的 X2（cpu7，封顶 2.25 GHz）；钉到 X2 后营地在 3D 比例 0.6 下从 40.2 升到
-// 44.3 fps（同进程 A/B，CPU 17.1 → 14.3 ms）。MIUI 会改线程的可用核掩码，所以每 120 次呈现核对一次。
+// 44.3 fps（同进程 A/B，CPU 17.1 → 14.3 ms）。MIUI 会改线程的可用核掩码，所以按墙钟间隔核对（见下）。
 // 标记 gfx-no-pin 关闭，gfx-pin-cpu = 十六进制掩码 指定核；gfx-ab-toggle = N 加 gfx-ab-target = pin 时每 N 秒钉 / 放开交替。
 // The game thread (the caller of present, which also translates in sync mode) runs on the cores with the highest maximum
 // frequency. On the Redmi K50 Ultra the scheduler kept it on the A710 cores (cpu4-6, capped at 2.57 GHz by MIUI) and never
 // used the idle X2 (cpu7, capped at 2.25 GHz); pinned to the X2 the camp went from 40.2 to 44.3 fps at 3D scale 0.6
-// (in-process A/B, CPU 17.1 -> 14.3 ms). MIUI rewrites thread affinity masks, so the pin is checked every 120 presents.
+// (in-process A/B, CPU 17.1 -> 14.3 ms). MIUI rewrites thread affinity masks, so the pin is re-checked on a wall-clock interval (below).
 // Marker gfx-no-pin turns it off and gfx-pin-cpu = hex mask picks the cores; gfx-ab-toggle = N with gfx-ab-target = pin
 // alternates pinned and released every N seconds, in phase with the engine's A/B (its PERF lines carry ab=).
 unsigned pin_mask=0;int pin_ab=0;int pin_state=-1;unsigned pin_presents=0,pin_drifts=0,pin_failures=0;cpu_set_t pin_original;bool pin_have_original=false;
+// [ETERNAL] The check runs on a wall-clock interval instead of every 120 presents: at the level's 2 fps that was once a minute
+// (185 s with the debug tools) while MIUI had reset the mask within seconds. DM_PIN_CHECK_MS=<ms> (default 2000; 0 = every
+// present). Each present also samples the CPU it runs on; once a minute a "placement" line gives the share of presents on the
+// pinned cores, the CPUs seen, and the drifts / repair failures so far, so a pin that keeps being undone is visible.
+uint64_t mono_ns(){timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);return uint64_t(ts.tv_sec)*1000000000ull+uint64_t(ts.tv_nsec);}
+uint64_t pin_check_ns=2000000000ull,pin_next_check=0,place_since=0;unsigned place_cpu[32],place_on=0,place_n=0;
+void placement_sample(uint64_t now){
+    int c=sched_getcpu();if(c>=0 && c<32){++place_cpu[c];if(pin_state>0 && pin_mask>>c&1)++place_on;}++place_n;
+    if(!place_since){place_since=now;return;}
+    if(now-place_since<60000000000ull)return;
+    char cpus[160]="";size_t o=0;for(int k=0;k<32 && o<sizeof cpus-12;k++)if(place_cpu[k])o+=size_t(snprintf(cpus+o,sizeof cpus-o," %d:%u",k,place_cpu[k]));
+    if(pin_mask)__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN pin placement tid=%d %.0f s presents=%u on pinned mask %x: %u%% cpus%s drifts=%u failures=%u (check every %llu ms)",int(gettid()),double(now-place_since)/1e9,place_n,pin_mask,
+        place_n?place_on*100/place_n:0u,cpus,pin_drifts,pin_failures,(unsigned long long)(pin_check_ns/1000000));
+    else __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN placement tid=%d %.0f s presents=%u cpus%s (no pin)",int(gettid()),double(now-place_since)/1e9,place_n,cpus);
+    memset(place_cpu,0,sizeof place_cpu);place_on=place_n=0;place_since=now;
+}
 unsigned fastest_cores(){
     unsigned best=0,mask=0,present=0;
     for(int c=0;c<32;c++){char path[96];snprintf(path,sizeof path,"/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq",c);FILE *f=fopen(path,"rb");if(!f)continue;
@@ -77,9 +93,11 @@ unsigned fastest_cores(){
     return mask==present?0:mask;   // one core class: nothing to pick
 }
 void pin_update(){
+    const uint64_t now=mono_ns();placement_sample(now);
     if(!pin_mask)return;bool want=true;
     if(pin_ab>0){timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);want=((ts.tv_sec/pin_ab)&1)==0;}
-    bool changed=int(want)!=pin_state;if(!changed && ++pin_presents%120)return;
+    bool changed=int(want)!=pin_state;++pin_presents;if(!changed && now<pin_next_check)return;
+    pin_next_check=now+pin_check_ns;
     if(!pin_have_original){CPU_ZERO(&pin_original);if(sched_getaffinity(0,sizeof pin_original,&pin_original))for(int c=0;c<32;c++)CPU_SET(c,&pin_original);pin_have_original=true;}
     cpu_set_t set;CPU_ZERO(&set);if(want){for(int c=0;c<32;c++)if(pin_mask>>c&1)CPU_SET(c,&set);}else set=pin_original;
     if(!changed){cpu_set_t cur;CPU_ZERO(&cur);if(!sched_getaffinity(0,sizeof cur,&cur) && CPU_EQUAL(&cur,&set))return;++pin_drifts;}
@@ -470,14 +488,15 @@ extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t byte
     VkSemaphoreCreateInfo sc{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};if((r=vkCreateSemaphore(device,&sc,nullptr,&acquired)))return fail("Acquire semaphore",r);VkFenceCreateInfo fc{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};if((r=vkCreateFence(device,&fc,nullptr,&fence)))return fail("Present fence",r);
     {std::string dir=path;size_t cut=dir.find_last_of('/');FILE *m=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-present-overlap").c_str(),"rb");overlap=true;if(m){overlap=fgetc(m)!='0';fclose(m);}
      auto open_marker=[&](const char *name){return fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+name).c_str(),"rb");};
-     pin_mask=fastest_cores();pin_ab=0;pin_state=-1;pin_have_original=false;pin_presents=pin_drifts=0;
+     pin_mask=fastest_cores();pin_ab=0;pin_state=-1;pin_have_original=false;pin_presents=pin_drifts=0;pin_next_check=0;
+     if(const char *e=getenv("DM_PIN_CHECK_MS");e && *e)pin_check_ns=uint64_t(std::max(0,atoi(e)))*1000000ull;
      if(FILE *p=open_marker("/gfx-pin-cpu")){if(fscanf(p,"%x",&pin_mask)!=1)pin_mask=0;fclose(p);}
      if(FILE *n=open_marker("/gfx-no-pin")){pin_mask=0;fclose(n);}
      // [perf4, from DOOM 2016 port] DM_GFX_PIN_CPU=<hex mask> (env; 0 = no pin): same as the gfx-pin-cpu marker, e.g. f0 = X4 + all A720 instead of
      // the X4 alone (the present thread is also the translation thread with DM_NVN_SYNC=1).
      if(const char *e=getenv("DM_GFX_PIN_CPU");e && *e){unsigned v=0;if(sscanf(e,"%x",&v)==1)pin_mask=v;}
      if(FILE *t=open_marker("/gfx-ab-target")){char target[16]={0};if(fscanf(t,"%15s",target)==1 && !strcmp(target,"pin"))if(FILE *a=open_marker("/gfx-ab-toggle")){if(fscanf(a,"%d",&pin_ab)!=1)pin_ab=0;fclose(a);}fclose(t);}
-     __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN pin mask=%x ab=%d (markers gfx-no-pin, gfx-pin-cpu, gfx-ab-target=pin)",pin_mask,pin_ab);
+     __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN pin mask=%x ab=%d check every %llu ms (markers gfx-no-pin, gfx-pin-cpu, gfx-ab-target=pin; DM_PIN_CHECK_MS)",pin_mask,pin_ab,(unsigned long long)(pin_check_ns/1000000));
      if(FILE *b=open_marker("/gfx-membench")){fclose(b);membench();}}
     if(overlap){if((r=vkCreateCommandPool(device,&cp,nullptr,&overlap_pool)))return fail("Present command pool",r);ca.commandPool=overlap_pool;if((r=vkAllocateCommandBuffers(device,&ca,&overlap_command)))return fail("Present command",r);
         if((r=vkCreateSemaphore(device,&sc,nullptr,&overlap_acquired)))return fail("Acquire semaphore",r);if((r=vkCreateFence(device,&fc,nullptr,&overlap_fence)))return fail("Present fence",r);}
