@@ -571,6 +571,7 @@ void resolve_pending();
 void resolve_slot_writebacks(const void *slot);
 struct PendingImageWriteback{uint64_t serial;Buffer buffer;const void *slot;uint32_t w,h,pitch;uint64_t sub=0;};   // sub: stats.submissions at the copy (DM_GFX_VT_DIAG latency)
 std::vector<PendingImageWriteback> pending_image_writebacks;void apply_image_writebacks(const void *slot);
+extern "C" void dm_hostwrite_log(uint64_t a,uint64_t n,uint32_t kind);   // [ETERNAL] hle_svc.c host-write ring
 void resolve_known_reports();
 extern bool resolving_pending,read_preflight;
 // perf, by caller (0 other, 1 vertex, 2 index, 3 storage, 4 texel, 5 uniform): snap_site_bytes = bytes copied in full,
@@ -1915,13 +1916,14 @@ void writeback(const tex_t &t,const Image &im,const PendingImageWriteback &p,con
     lat_sum=lat_max=cpu_changed=guest_zero_words=guest_words=distinct_sum=0;memset(mip,0,sizeof mip);partial.clear();torn=reup16=reup128=blocks_seen=0;
 }
 }
-void apply_image_writebacks(const void *slot){
+void apply_image_writebacks(const void *slot){   // [ETERNAL] its guest stores are logged per texture below (dm_hostwrite_log kind 2)
     if(pending_image_writebacks.empty())return;
     std::vector<PendingImageWriteback> keep;
     for(auto &p:pending_image_writebacks){if(slot && p.slot!=slot){keep.push_back(p);continue;}
         auto found=images.find(p.serial);if(found==images.end())continue;Image &im=*found->second;const tex_t &t=im.source;if(!t.mem)continue;
         p.buffer.invalidate();const uint8_t *src=static_cast<const uint8_t*>(p.buffer.mapped);
         if(vt_diag_on() && im.bpp==4)vtdiag::writeback(t,im,p,src);   // before the guest memory is overwritten
+        dm_hostwrite_log(uint64_t(uintptr_t(t.mem)),t.L.size,2);
         if(t.d.flags&0x10){size_t stride=t.d.stride?t.d.stride:((size_t(p.pitch)+31)&~size_t(31));for(uint32_t y=0;y<p.h && y*stride+p.pitch<=t.L.size;y++)memcpy(t.mem+y*stride,src+size_t(y)*p.pitch,p.pitch);}
         else if(nvn_swizzle(&t.d,0,0,src,p.pitch,t.mem)){static bool told=false;if(!told){told=true;xbg_logf("NVN cpu-visible write-back: layout unsupported serial=%llu",(unsigned long long)t.serial);}continue;}
         im.cpu_hash=hash_memory(t.mem,t.L.size);++cpu_visible_writebacks;
@@ -2044,7 +2046,7 @@ uint64_t hash_memory(const void *memory,size_t n){CPU_SCOPE(Hash);hash_site_byte
     uint64_t h[4]={1469598103934665603ull,0x9e3779b97f4a7c15ull,0xc2b2ae3d27d4eb4full,0x165667b19e3779f9ull};size_t i=0;
     for(;i+32<=n;i+=32){for(unsigned k=0;k<4;k++){uint64_t w;memcpy(&w,p+i+8*k,8);h[k]=(h[k]^w)*0x100000001b3ull;h[k]^=h[k]>>29;}}
     uint64_t hash=h[0]^(h[1]*3)^(h[2]*5)^(h[3]*7)^n;for(;i<n;i++){hash^=p[i];hash*=1099511628211ull;}return hash;}
-void invalidate_cpu_range(uint64_t address,uint64_t bytes){CPU_SCOPE(CpuWrite);
+void invalidate_cpu_range(uint64_t address,uint64_t bytes){CPU_SCOPE(CpuWrite);dm_hostwrite_log(address,bytes,1);   // [ETERNAL] host-write ring (hle_svc.c)
     need(address+bytes>=address,"CPU write range overflow");cpu_access(address,bytes,4);snapshot_invalidate(address,bytes);
     gpudesw::cpu_write(address,bytes);   // [ETERNAL] prologue de-swizzles that would read these bytes from the guest pool later copy the old bytes first
     for_images_overlapping(address,bytes,[&](Image &im){if(draw_detail)draw_timing.image();uint64_t begin=uintptr_t(im.source.mem),end=begin+im.source.L.size;

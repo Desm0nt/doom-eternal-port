@@ -253,10 +253,28 @@ static void n_InitializeSemaphore(void *s, int init, int max) {
     nos_log(OP_INIT_SEM, s, init, thr_tag(cur_thread()), LR());
 }
 static void n_FinalizeSemaphore(void *s) { U8(s, 0x10) = 0; }
+// [ETERNAL] count 0 although the newest op on s is a release that left it above 0 (nobody took it): the guest bytes were overwritten.
+// Report once per semaphore (at most 32), with the semaphore's bytes and the host writes over it since that release.
+void dm_hostwrite_dump(uint64_t a, uint64_t n, uint64_t tick0);
+static void sem_revert_check(void *s, uint32_t tag, uint64_t lr) {
+    if (!g_log_on) return;
+    uint64_t n = atomic_load(&g_ring_n), lo = n > 4096 ? n - 4096 : 0;
+    for (uint64_t k = n; k > lo; k--) { const nos_ev_t *e = &g_ring[(k - 1) & (NOS_RING - 1)];
+        if (e->obj != (uint64_t)(uintptr_t)s) continue;
+        if (e->op == OP_SLEEP || e->op == OP_WOKE) continue;
+        if (e->op != OP_SEM_REL || e->v <= 0) return;
+        static _Atomic unsigned told; if (atomic_fetch_add(&told, 1) >= 32) return;
+        uint64_t now = nos_tick(), frq; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq)); if (!frq) frq = 19200000;
+        const uint32_t *w = (const uint32_t *)s;
+        LOG("[nativeos] semaphore %p count reverted: released to %d by thread %#x (lr %#llx) %.3f ms ago, now 0 at acquire by %#x (lr %#llx); bytes %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x",
+            s, e->v, e->tid, (unsigned long long)e->lr, (double)(now - e->tick) * 1000.0 / (double)frq, tag, (unsigned long long)lr, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9]);
+        dm_hostwrite_dump((uint64_t)(uintptr_t)s, 0x28, e->tick);
+        return; }
+}
 static void n_AcquireSemaphore(void *s) {
     uint32_t tag = thr_tag(cur_thread()); uint64_t lr = LR();
     cs_enter(AW(s, 0x1c), tag, NW_SEM, OBJ(s), lr);
-    if (!S32(s, 0x14)) { nos_log(OP_SLEEP, s, 0, tag, lr); do cv_wait(AW(s, 0x20), AW(s, 0x1c), tag, NULL, NW_SEM, OBJ(s), lr); while (!S32(s, 0x14)); }
+    if (!S32(s, 0x14)) { sem_revert_check(s, tag, lr); nos_log(OP_SLEEP, s, 0, tag, lr); do cv_wait(AW(s, 0x20), AW(s, 0x1c), tag, NULL, NW_SEM, OBJ(s), lr); while (!S32(s, 0x14)); }
     int c = S32(s, 0x14) - 1; S32(s, 0x14) = c;
     cs_leave(AW(s, 0x1c));
     nos_log(OP_SEM_ACQ, s, c, tag, lr);

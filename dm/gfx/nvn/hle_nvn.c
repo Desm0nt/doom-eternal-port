@@ -2603,6 +2603,7 @@ static void vpt_set(struct vpool *v, uint64_t voff, uint64_t size, const uint8_t
     }
 }
 static int zero_pages(uint8_t *to, uint64_t n) {   // fresh zero pages over [to, to+n) of a host range (drops an alias there)
+    { extern void dm_hostwrite_log(uint64_t a, uint64_t n, uint32_t kind); dm_hostwrite_log((uint64_t)(uintptr_t)to, n, 4); }
     if (host_pg() == 0x1000) return mmap(to, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == (void *)to;
     memset(to, 0, n); return 1;   // pages larger than 4 KB: never aliased (phys_share), private already
 }
@@ -2625,6 +2626,7 @@ static int vpool_map(struct vpool *v, const map_req *r) {   // caller holds g_vp
             }
             if (!alias) {   // a copy must not write through an older alias into another physical pool: fresh pages first
                 if (!zero_pages(to, n)) { LOG("【红】virtual pool %p: reset of %#llx+%#llx failed (errno %d)", (void *)v->pool, (unsigned long long)lo, (unsigned long long)n, errno); return 0; }
+                { extern void dm_hostwrite_log(uint64_t a, uint64_t n, uint32_t kind); dm_hostwrite_log((uint64_t)(uintptr_t)to, n, 3); }
                 memcpy(to, phys, n); atomic_fetch_add(&g_vp_copied, n);
                 static _Atomic unsigned nc; if (atomic_fetch_add(&nc, 1) < 8) LOG("[nvn] virtual pool %p: %#llx+%#llx from %p copied, not aliased (physical pool %p flags %#x not on a memfd): textures re-read it, buffers see the copy",
                                                                          (void *)v->pool, (unsigned long long)lo, (unsigned long long)n, (const void *)phys, (const void *)ph, ph->flags);

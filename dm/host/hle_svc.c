@@ -183,6 +183,7 @@ static void map_del_l(int i) { g_map[i] = g_map[--g_nmap]; }   // caller holds g
 static _Atomic uint64_t *g_alias_bits;
 static uint64_t *g_alias_exposed;   // one bit per host page ever opened (g_map_lock)
 static int memory_contains(uint64_t base, uint64_t capacity, uint64_t addr, uint64_t size);
+void dm_hostwrite_log(uint64_t a, uint64_t n, uint32_t kind);   // [ETERNAL] below
 static uint64_t *g_alias_shared;    // [ETERNAL] one bit per host page an NVN physical pool put on a memfd (g_map_lock)
 static _Atomic int64_t g_alias_mapped;
 void doom_alias_init(void) {
@@ -435,6 +436,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         uint64_t mask = (uint64_t)getpagesize() - 1;   // host page (4 KiB or 16 KiB on Android): the extra bytes opened are unused pages of the same region
         uint64_t lo = dst & ~mask, hi = (dst + size + mask) & ~mask;
         if (mprotect((void *)lo, hi - lo, PROT_READ | PROT_WRITE)) die("MapMemory mprotect errno=%d", errno);
+        dm_hostwrite_log(dst, size, 5);
         memcpy((void *)dst, (void *)src, size);   // move semantics: the source is inaccessible while mapped (QueryMemory reports it Locked)
         map_add_l(dst, size, src, 0x0B /*MappedMemory*/);
         pthread_mutex_unlock(&g_map_lock);
@@ -449,6 +451,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         int k = map_find(dst, size);
         if (!k || g_map[k - 1].base != dst || g_map[k - 1].size != size || g_map[k - 1].src != src) {
             pthread_mutex_unlock(&g_map_lock); LOG("UnmapMemory does not match a mapping %#llx+%#llx", (unsigned long long)dst, (unsigned long long)size); regs[0] = 0xD401; return 0; }
+        dm_hostwrite_log(src, size, 6);
         memcpy((void *)src, (void *)dst, size);
         map_del_l(k - 1);
         pthread_mutex_unlock(&g_map_lock);
@@ -564,7 +567,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
             if (!commit) (void)madvise((void *)mlo, mhi - mlo, MADV_FREE);
             }
         }
-        if (commit && changed) alias_initialize(off, size);   // newly committed pages read as zero, as on Horizon
+        if (commit && changed) { dm_hostwrite_log(a, size, 7); alias_initialize(off, size); }   // newly committed pages read as zero, as on Horizon
         if (g_flag.svc) LOG("%sPhysicalMemory %p+%#zx", commit ? "Map" : "Unmap", (void *)a, size);
         alias_ring_add(a, size, commit);
         { int64_t d = alias_pages(off, size, commit) * 4096, before = atomic_fetch_add(&g_alias_mapped, d), after = before + d;
@@ -759,6 +762,32 @@ static void eternal_render_acquire_patch(module_t *m) {
     LOG("[patch] render acquire: main+%#llx / +%#llx / +%#llx / +%#llx WaitEvent(render thread) -> TimedWaitEvent %ld ms via main+%#llx", (unsigned long long)sites[0], (unsigned long long)sites[1], (unsigned long long)sites[2], (unsigned long long)sites[3], ms, (unsigned long long)tramp);
 }
 static uint64_t *g_jobslot_skips;
+// [ETERNAL] Host writes into guest memory (DM_HOSTWRITE_LOG, default 1): every host-side store over guest bytes that is not the game's own
+// (GPU writebacks / buffer copies / uniform updates through xbg invalidate_cpu_range, image writebacks, virtual-pool page copies, zero
+// pages, Map / UnmapMemory moves, MapPhysicalMemory zeroing) appends {address, bytes, kind, tick}. The native semaphore reports a count
+// that went back to 0 after a release with nobody taking it and prints the host writes over the semaphore since: the 30.10 job-wait
+// hangs kept count 0 0.4 ms after Release(1), with native futex semaphores, so something overwrote the guest bytes.
+typedef struct { uint64_t a, n, tick; uint32_t kind, tid; } hw_ev_t;
+#define HW_N 262144
+static hw_ev_t g_hw[HW_N]; static _Atomic uint64_t g_hw_n; static int g_hw_on = -1;
+static const char *const hw_kind[] = {"?", "gfx cpu-range (writeback / copy / uniform update)", "image writeback", "virtual-pool page copy", "zero pages", "MapMemory", "UnmapMemory", "MapPhysicalMemory zero"};
+void dm_hostwrite_log(uint64_t a, uint64_t n, uint32_t kind) {
+    if (g_hw_on < 0) { const char *e = getenv("DM_HOSTWRITE_LOG"); g_hw_on = !(e && *e == '0'); }
+    if (!g_hw_on || !n) return;
+    hw_ev_t *e = &g_hw[atomic_fetch_add_explicit(&g_hw_n, 1, memory_order_relaxed) & (HW_N - 1)];
+    uint64_t t; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(t));
+    e->a = a; e->n = n; e->kind = kind; e->tid = (uint32_t)gettid(); e->tick = t;
+}
+// host writes overlapping [a, a+n) newer than tick0 (0: the last 16 at all), printed with their age
+void dm_hostwrite_dump(uint64_t a, uint64_t n, uint64_t tick0) {
+    uint64_t cnt = atomic_load(&g_hw_n), lo = cnt > HW_N ? cnt - HW_N : 0, now, frq; int c = 0;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(now)); __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq)); if (!frq) frq = 19200000;
+    for (uint64_t k = cnt; k > lo && c < 16; k--) { hw_ev_t *e = &g_hw[(k - 1) & (HW_N - 1)];
+        if (e->a >= a + n || e->a + e->n <= a) continue;
+        if (tick0 && e->tick < tick0) break;
+        c++; LOG("[hostwrite]   -%.3f ms %s %#llx+%#llx (host tid %u)", (double)(now - e->tick) * 1000.0 / (double)frq, e->kind < 8 ? hw_kind[e->kind] : "?", (unsigned long long)e->a, (unsigned long long)e->n, e->tid); }
+    if (!c) LOG("[hostwrite]   none recorded over %#llx+%#llx (of %llu host writes)", (unsigned long long)a, (unsigned long long)n, (unsigned long long)cnt);
+}
 // [ETERNAL] Job-system semaphore trace (DM_JOBTRACE, default 1; 0 = unpatched). Every nn::os::AcquireSemaphore /
 // TimedAcquireSemaphore / ReleaseSemaphore call of the job manager (main+0x2d155ac..0x2d17588: job-handle waits, counter waits,
 // completions, worker wake-ups) goes through a text-tail trampoline that appends {semaphore, thread pointer, site | x20 << 16,
