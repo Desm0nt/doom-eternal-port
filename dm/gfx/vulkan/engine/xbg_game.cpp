@@ -1609,7 +1609,7 @@ struct Image {
         need(aspects==VK_IMAGE_ASPECT_COLOR_BIT && aspect(v->format)==aspects && bw==1 && bh==1 && bytes==int(bpp),"Incompatible NVN texture view format class");
         return format(v->format);
     }
-    VkImageView view(const view_t *v,bool attachment=false,bool storage=false,VkFormat force=VK_FORMAT_UNDEFINED){
+    VkImageView view(const view_t *v,bool attachment=false,bool storage=false,VkFormat force=VK_FORMAT_UNDEFINED,int force_target=-1){
         uint32_t base=v&&v->set_levels?v->base_level:0,n=v&&v->set_levels?v->nlevels:levels;
         uint32_t layer=v&&v->set_layers?v->min_layer:0,ls=v&&v->set_layers?v->nlayers:layers;
         if(v&&v->set_levels&&!n&&base<levels)n=levels-base;      // NVN: a count of 0 = every level / layer from the base (Eternal: SetLevels(v, 0, 0))
@@ -1620,7 +1620,7 @@ struct Image {
         if(vf!=fmt){static std::set<std::pair<int,int>> seen;if(seen.insert({int(fmt),int(vf)}).second)xbg_logf("NVN viewfmt image=%d view=%d nvn=%#x->%#x attachment=%d storage=%d mutable=%d",int(fmt),int(vf),source.d.format,v?v->format:0,int(attachment),int(storage),int(mutable_format));
             if(!mutable_format || (!view_formats.empty() && std::find(view_formats.begin(),view_formats.end(),vf)==view_formats.end()))upgrade_mutable(*this,vf);}
         else if(mutable_test && !mutable_format && !attachment && !storage && aspects==VK_IMAGE_ASPECT_COLOR_BIT && source.serial%mutable_test==0)upgrade_mutable(*this);
-        int target=v&&v->set_target?v->target:source.d.target;
+        int target=force_target>=0?force_target:v&&v->set_target?v->target:source.d.target;
         VkImageViewType type=target==2?VK_IMAGE_VIEW_TYPE_3D:target==0?VK_IMAGE_VIEW_TYPE_1D:target==3?VK_IMAGE_VIEW_TYPE_1D_ARRAY:target==4||target==6?VK_IMAGE_VIEW_TYPE_2D_ARRAY:VK_IMAGE_VIEW_TYPE_2D;
 #ifdef DM_GAME_ETERNAL
         if(source.d.depth>1 && target!=2){static unsigned n3=0;if(n3++<16)xbg_logf("NVN 3D view mismatch serial=%llu d.target=%d depth=%d view set_target=%d target=%d set_levels=%d levels=%d/%d",(unsigned long long)source.serial,source.d.target,source.d.depth,v?v->set_target:-1,v?v->target:-1,v?v->set_levels:-1,v?v->base_level:-1,v?v->nlevels:-1);}
@@ -2501,6 +2501,25 @@ const RegisteredTexture &null_texture(const xbg_shader_binding &b,bool storage=f
     if(dim==5){static uint8_t zero[65536]{};t.mem=zero;t.L.size=sizeof(zero);}
     else{Image &im=get_image(&t,false);Commands c;im.transition(c.command,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);VkImageSubresourceRange range{im.aspects,0,1,0,im.layers};if(im.aspects==VK_IMAGE_ASPECT_COLOR_BIT){VkClearColorValue zero{};{static const float fill=[]{const char *e=getenv("DM_GFX_NULL_FILL");return e?float(atof(e)):0.f;}();if(fill!=0.f && !storage && scalar==0){for(float &v:zero.float32)v=fill;}}   /* [ETERNAL] DM_GFX_NULL_FILL=<f>: null sampled textures read f (diagnosis) */vkCmdClearColorImage(c.command,im.image,im.layout,&zero,1,&range);}else{VkClearDepthStencilValue zero{};vkCmdClearDepthStencilImage(c.command,im.image,im.layout,&zero,1,&range);}im.transition(c.command,VK_IMAGE_LAYOUT_GENERAL);c.finish();im.gpu_written=true,provenance_write(im,__LINE__);}
     xbg_logf("NVN defined null %s resource: dim=%u array=%d scalar=%u",storage?"storage":"sampled",dim,array,scalar);return null_textures.emplace(key,r).first->second;
+}
+// [ETERNAL] A view's type must match the SPIR-V image Dim (VUID-vkCmdDrawIndexed-viewType-07752: VVL saw 2D views on Dim3D
+// samplers of an executed draw). Binding flags carry the reflected shape (bit31, dim bits 8..10, 2 = 3D). For 3D vs not-3D:
+// a 3D image whose registered view names another target gets a 3D view (force_target 2); any other mismatch binds the defined
+// null of the shader's shape instead of a view of the wrong type, logged per shader / binding / serial (DM_GFX_DIM_FIX=0: off,
+// the old views; other shape mismatches, e.g. 2D vs 2D array, are only counted).
+uint64_t dim_mismatches=0,dim_other=0;
+const RegisteredTexture *dim_check(const xbg_shader_binding &b,const RegisteredTexture *record,const char *shader,int id,int &force_target){
+    static const int on=[]{const char *e=getenv("DM_GFX_DIM_FIX");const int v=e?atoi(e):1;if(!v)xbg_logf("NVN DM_GFX_DIM_FIX=0 (views keep the registered target)");return v;}();
+    if(!on || !(b.flags&(1u<<31)))return record;
+    const unsigned dim=(b.flags>>8)&7;if(dim==5)return record;
+    const tex_t &t=record->texture;const int target=record->has_view && record->view.set_target?record->view.target:t.d.target;
+    const bool want3=dim==2,is3=target==2;
+    if(want3==is3){if(dim!=2){const bool cube=target==8||target==9;if((dim==3)!=cube){++dim_other;static unsigned n=0;if(n++<16)xbg_logf("NVN dim mismatch (kept) shader=%s binding=%u dim=%u array=%d id=%d serial=%llu target=%d",shader,b.binding,dim,int((b.flags>>12)&1),id,(unsigned long long)t.serial,target);}}return record;}
+    ++dim_mismatches;const bool fix3=want3 && t.d.target==2;
+    {static std::set<std::tuple<std::string,uint32_t,uint64_t>> seen;if(seen.size()<256 && seen.insert({shader,b.binding,t.serial}).second)
+        xbg_logf("NVN dim mismatch shader=%s binding=%u dim=%u id=%d serial=%llu target=%d view_target=%d depth=%d fmt=%#x -> %s (total %llu)",shader,b.binding,dim,id,(unsigned long long)t.serial,t.d.target,record->has_view && record->view.set_target?record->view.target:-1,t.d.depth,t.d.format,fix3?"3D view":"null",(unsigned long long)dim_mismatches);}
+    if(fix3){force_target=2;return record;}
+    return &null_texture(b,b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
 }
 
 /* SHA-256 over the original NVN 0x880-byte control segment. */
@@ -4464,7 +4483,7 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
                     uint64_t handle=state.tex[ns][b.slot+element];int id=int(handle&0xfffff);
                     if(id!=0 && !(state.texture_pool.n>0 && id>=state.texture_pool.n)){
                         uint64_t sh=b.type==VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER?(b.sampler_slot!=UINT32_MAX?state.samp[ns][b.sampler_slot]:handle):0;
-                        ikey={handle,sh,uint64_t(uintptr_t(state.texture_pool.pool->mem)),uint64_t(state.texture_pool.off),state.sampler_pool.pool?uint64_t(uintptr_t(state.sampler_pool.pool->mem)):0,uint64_t(state.sampler_pool.off),uint64_t(b.type)|(uint64_t((b.flags>>16)&3)<<8)};img_cacheable=true;
+                        ikey={handle,sh,uint64_t(uintptr_t(state.texture_pool.pool->mem)),uint64_t(state.texture_pool.off),state.sampler_pool.pool?uint64_t(uintptr_t(state.sampler_pool.pool->mem)):0,uint64_t(state.sampler_pool.off),uint64_t(b.type)|(uint64_t((b.flags>>16)&3)<<8)|(uint64_t(b.flags>>8&0x7f)<<16)|(uint64_t(b.flags>>31)<<24)};img_cacheable=true;   // [ETERNAL] + shape (dim / array / MS / depth): one handle bound as 2D and as 3D needs two views
                         auto it=img_cache.find(ikey);
                         auto live=it==img_cache.end()?images.end():images.find(it->second.tex->serial);
                         if(it!=img_cache.end() && it->second.record->revision==it->second.revision &&
@@ -4496,6 +4515,8 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
 #endif
                         xbg_fatalf("Unregistered texture descriptor id=%d stage=%u slot=%u",id,ns,slot);}
                     else record=&tex->second;}
+                int dim_target=-1;   // [ETERNAL] view target forced to the shader's dimension (dim_check)
+                if(b.type!=VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER && b.type!=VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)record=dim_check(b,record,shader.key.c_str(),id,dim_target);
                 const auto &registered=*record;const tex_t &texture=registered.texture;
                 if(b.type==VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || b.type==VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER){need(texture.d.target==10 && texture.mem && texture.L.size,"Invalid buffer texture");
                     TexelResident *res=nullptr;
@@ -4512,7 +4533,7 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
                     VkBufferViewCreateInfo v{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};v.buffer=buf->buffer;v.offset=buf->offset;v.format=format(texture.d.format);v.range=bytes;VkBufferView bv;{auto &cache=recording_slot().texel_views;std::array<uint64_t,4> key{uint64_t(v.buffer),v.offset,v.range,uint64_t(v.format)};auto f=cache.find(key);if(f!=cache.end())bv=f->second;else{VK(vkCreateBufferView(cfg.device,&v,nullptr,&bv));cache.emplace(key,bv);}}texel_views.push_back(bv);write.pTexelBufferView=&texel_views.back();}}
                 else{if(aspect(texture.d.format)!=VK_IMAGE_ASPECT_COLOR_BIT){auto prior=images.find(texture.serial);if(prior==images.end() || (!prior->second->uploaded && !prior->second->gpu_written))xbg_logf("NVN initial depth descriptor shader=%s stage=%u slot=%u id=%d serial=%llu format=%#x",shader.key.c_str(),ns,slot,id,(unsigned long long)texture.serial,texture.d.format);}
                     VkDescriptorImageInfo ii{};
-                    Image &im=get_image(&texture,true);if(DESC_ABANDON(out))return;   /* [ETERNAL] get_image submitted: commands.command is stale */provenance_log("BIND shader=%s stage=%u slot=%u id=%d handle=%llu descriptorMem=%p descriptorOff=%lld type=%u",shader.key.c_str(),ns,slot,id,(unsigned long long)handle,state.texture_pool.pool?state.texture_pool.pool->mem:nullptr,(long long)state.texture_pool.off,unsigned(b.type));provenance_image("BIND",&texture,im,registered.has_view?&registered.view:nullptr);{Image &sm=im;if(b.type!=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && !sm.sampled_ever){sm.sampled_ever=true;}}DESC_CALL(ImageTransition, prepare_read(im,commands.command,b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE));if(desc_memo_recording)desc_memo_images.push_back({&texture,&im,record,record->revision,uint8_t(b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)});ii.imageView=DESC_CALL(ImageView, im.view(registered.has_view?&registered.view:nullptr,false,b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,storage_int_view(b,im,registered.has_view?&registered.view:nullptr)));ii.imageLayout=VK_IMAGE_LAYOUT_GENERAL;
+                    Image &im=get_image(&texture,true);if(DESC_ABANDON(out))return;   /* [ETERNAL] get_image submitted: commands.command is stale */provenance_log("BIND shader=%s stage=%u slot=%u id=%d handle=%llu descriptorMem=%p descriptorOff=%lld type=%u",shader.key.c_str(),ns,slot,id,(unsigned long long)handle,state.texture_pool.pool?state.texture_pool.pool->mem:nullptr,(long long)state.texture_pool.off,unsigned(b.type));provenance_image("BIND",&texture,im,registered.has_view?&registered.view:nullptr);{Image &sm=im;if(b.type!=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && !sm.sampled_ever){sm.sampled_ever=true;}}DESC_CALL(ImageTransition, prepare_read(im,commands.command,b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE));if(desc_memo_recording)desc_memo_images.push_back({&texture,&im,record,record->revision,uint8_t(b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)});ii.imageView=DESC_CALL(ImageView, im.view(registered.has_view?&registered.view:nullptr,false,b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,storage_int_view(b,im,registered.has_view?&registered.view:nullptr),dim_target));ii.imageLayout=VK_IMAGE_LAYOUT_GENERAL;
                     if(capture.active){char label[100];snprintf(label,sizeof(label),"st%u-bind%u-el%u-input",st,b.binding,element);out.capture_inputs.push_back({&im,registered.view,registered.has_view,label});capture_log("TEXTURE label=%s shader=%s nvnStage=%u slot=%u handle=%#llx id=%d serial=%llu cachedSerial=%llu image=%p view=%p viewFormat=%u sourceKind=%u",label,shader.key.c_str(),ns,slot,(unsigned long long)handle,id,(unsigned long long)texture.serial,(unsigned long long)im.source.serial,(void*)im.image,(void*)ii.imageView,unsigned(im.view_format(registered.has_view?&registered.view:nullptr)),b.source);}
                     if(b.type==VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || b.type==VK_DESCRIPTOR_TYPE_SAMPLER){DESC_SCOPE(SamplerBind);uint64_t sh=handle;if(b.sampler_slot!=UINT32_MAX && !from_ubo){need(b.sampler_slot<128,"Sampler slot out of range");sh=state.samp[ns][b.sampler_slot];}int sid=int(sh>>20);samp_par parameters{};if(sid==0){parameters.ws=parameters.wt=parameters.wr=7;parameters.aniso=1;parameters.cmp_func=1;}
                         else{auto sp=samplers.find(pool_key(&state.sampler_pool));auto &table=sp==samplers.end()?legacy_samplers:sp->second;auto sa=table.find(sid);
