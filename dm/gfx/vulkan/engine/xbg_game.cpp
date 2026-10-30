@@ -3758,7 +3758,18 @@ bool gpu_merge_pending(uint64_t base,uint64_t bytes,const std::function<Buffer()
     if(views.empty())return false;
     dst=alloc();
     VkCommandBuffer cmd=recording_slot().cmd;end_open_pass();full_barrier(cmd);
-    for(auto &v:views){VkBufferCopy region{v.first.offset,dst.offset+(v.second.lo-base),v.second.hi-v.second.lo};vkCmdCopyBuffer(cmd,v.first.buffer,dst.buffer,1,&region);}
+    // [ETERNAL] The copies overlapped in dst with no dependency between them (VVL WAW CopyBuffer->CopyBuffer): recording order is
+    // no ordering for transfer writes. Newest first, each writeback now copies only the bytes no newer one covers, so every dst byte
+    // is written once, by its newest writer (DM_GFX_MERGE_DISJOINT=0: the old overlapping copies, for A/B).
+    static const bool disjoint=[]{const char *e=getenv("DM_GFX_MERGE_DISJOINT");const bool on=!(e && *e=='0');if(!on)xbg_logf("NVN DM_GFX_MERGE_DISJOINT=0 (overlapping merge copies)");return on;}();
+    if(!disjoint){for(auto &v:views){VkBufferCopy region{v.first.offset,dst.offset+(v.second.lo-base),v.second.hi-v.second.lo};vkCmdCopyBuffer(cmd,v.first.buffer,dst.buffer,1,&region);}}
+    else{std::vector<Part> done;   // sorted, disjoint: bytes already taken by a newer writeback
+        for(auto v=views.rbegin();v!=views.rend();++v){const Part q=v->second;uint64_t at=q.lo;
+            auto copy=[&](uint64_t lo,uint64_t hi){if(hi<=lo)return;VkBufferCopy region{v->first.offset+(lo-q.lo),dst.offset+(lo-base),hi-lo};vkCmdCopyBuffer(cmd,v->first.buffer,dst.buffer,1,&region);};
+            for(auto &d:done){if(d.hi<=at)continue;if(d.lo>=q.hi)break;copy(at,std::min(d.lo,q.hi));at=std::max(at,d.hi);if(at>=q.hi)break;}
+            copy(at,q.hi);
+            done.push_back(q);std::sort(done.begin(),done.end(),[](const Part &a,const Part &b){return a.lo<b.lo;});
+            std::vector<Part> m;for(auto &d:done){if(!m.empty() && d.lo<=m.back().hi)m.back().hi=std::max(m.back().hi,d.hi);else m.push_back(d);}done.swap(m);}}
     full_barrier(cmd);++storage_merges;return true;
 }
 bool storage_gpu_merge(uint64_t base,uint64_t bytes,Descriptors &out,Buffer *&b,uint64_t alloc=0){
