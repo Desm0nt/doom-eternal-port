@@ -164,6 +164,9 @@ static void host_preload(int argc, char **argv) {
     if (i < argc && !strcmp(argv[i], "--")) for (i++; i < argc && g_argc < 63; i++) g_argv[g_argc++] = argv[i];
     if (!n) { names[n++] = "main"; names[n++] = "sdk"; }
     load_modules(argv[1], names, n);
+#ifdef DM_GAME_ETERNAL
+    { void eternal_runtime_patches(void); eternal_runtime_patches(); }
+#endif
     uint64_t ta = now_ns();
 #ifndef DM_GAME_DOOM   // [DOOM] D2R-only: probes / tick hash (diag.c), target ranking (hle_target.c)
     probe_install();   // DM_PROBE 探针（诊断用） | DM_PROBE probes (for diagnostics)

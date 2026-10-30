@@ -656,3 +656,34 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         regs[0] = 0; return 0;
     }
 }
+
+#ifdef DM_GAME_ETERNAL
+#include <libkern/OSCacheControl.h>
+// [ETERNAL] Guest code patches applied after the modules are mapped (checked against the original instructions; skipped on mismatch).
+// 1. The shared-mode worker's job slot (main+0x32b6c70, the Run() of the LoadScreen worker V, docs/ETERNAL_PORT.md "Bink"):
+//    while (nn::os::TryWaitEvent(ev at +0x70)) { job = [+0x60]; job([+0x68]); [+0x60] = [+0x68] = 0; }
+//    On the Switch the poster clears or re-arms the event before the worker loops again (they share a core); on the host both run at
+//    once and the worker can find the event still set with the slot already emptied: blr to 0 (CRASH pc=0 lr=main+0x32b6c90 around
+//    menu -> loading, ~1 in 5 boots). The blr goes through a trampoline in the .text tail padding that skips an empty slot.
+void eternal_runtime_patches(void) {
+    module_t *m = NULL; for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) m = &g_mod[i];
+    if (!m || !m->base) return;
+    uint8_t *b = (uint8_t *)m->base;
+    const uint64_t call = 0x32b6c8c, tramp = 0x356eae0;   // text ends at 0x356ead0, .rodata starts at 0x356f000
+    uint32_t *w = (uint32_t *)(b + call), *t = (uint32_t *)(b + tramp);
+    if (m->text_end && m->text_end > tramp) { LOG("[patch] job slot: main text ends at %#llx, not patched", (unsigned long long)m->text_end); return; }
+    if (w[0] != 0xD63F0100u || w[-1] != 0xA9460268u || t[0] || t[1] || t[2]) {   // blr x8 after ldp x8, x0, [x19, #0x60]; zero padding
+        LOG("[patch] job slot: main+%#llx = %08x %08x, tail %08x %08x %08x: not the expected build, not patched", (unsigned long long)call, w[-1], w[0], t[0], t[1], t[2]);
+        return;
+    }
+    uintptr_t pg = (uintptr_t)getpagesize(), p0 = (uintptr_t)w & ~(pg - 1), p1 = (uintptr_t)t & ~(pg - 1);
+    if (mprotect((void *)p0, pg, PROT_READ | PROT_WRITE) || (p1 != p0 && mprotect((void *)p1, pg, PROT_READ | PROT_WRITE))) { LOG("[patch] job slot: mprotect errno %d", errno); return; }
+    t[0] = 0xB4000048u;   // cbz x8, ret
+    t[1] = 0xD61F0100u;   // br x8 (the job returns to the original return address)
+    t[2] = 0xD65F03C0u;   // ret
+    w[0] = 0x94000000u | (uint32_t)(((tramp - call) >> 2) & 0x3FFFFFF);   // bl tramp
+    mprotect((void *)p0, pg, PROT_READ | PROT_EXEC); if (p1 != p0) mprotect((void *)p1, pg, PROT_READ | PROT_EXEC);
+    sys_icache_invalidate(w, 4); sys_icache_invalidate(t, 12);
+    LOG("[patch] job slot: main+%#llx blr x8 -> bl main+%#llx (an empty job is skipped)", (unsigned long long)call, (unsigned long long)tramp);
+}
+#endif
