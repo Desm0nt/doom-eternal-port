@@ -55,6 +55,7 @@ typedef struct thr {
     uint32_t handle; uint64_t id;
     uint64_t entry, arg, stack_top; int prio, core; uint64_t mask;
     int vcore, vlast;          // [ETERNAL] emulated current core while running (-1 blocked / not started) and the last one (vcore_enter)
+    int preempt, core_wait; uint64_t core_want_ns;   // [ETERNAL] core scheduler: asked to give its core up / waiting for one since
     uint64_t born_ns, exit_ns; uint32_t born_tick, exit_tick;   // 建立 / 退出的时刻与当时的游戏拍（现场导出用：作业工人是不是在卡住前退的） | Time of creation / exit and the game tick at that time (for the state dump: did the job worker exit before the stall)
     int started, exited, cancel;
     pthread_t pt; pthread_cond_t cv;
@@ -249,8 +250,59 @@ static void vcore_enter(thr_t *t) {
     if (best < 0) best = 0;
     t->vcore = best; g_vrun[best]++;
 }
+// [ETERNAL] Horizon core scheduling (DM_CORE_SCHED, default on; 0 = the counting migration above). A Switch core runs one thread
+// at a time, the highest-priority runnable one whose mask allows it; a thread pinned to one core does not run while a
+// higher-priority thread occupies that core. On the phone every guest thread ran at once on 8 CPUs, so a worker pinned to core 1
+// (prio 45) took the load-screen job next to the prio-43 render / load-screen threads and the three waited on each other (the
+// TELEPORTING hang). Here a guest thread holds a core token while it runs guest code: becoming runnable (start, wake from a wait,
+// end of a yield) it takes a free allowed core, else asks the lowest-priority holder of an allowed core with a worse priority to
+// give it up at its next thread SVC (it cannot be stopped inside guest code), and waits; a released core goes to the best waiter
+// (priority, then arrival). A thread that waited DM_CORE_SCHED_MAX_US (default 20000) runs anyway on its least-held core
+// (liveness: a spinning holder never reaches an SVC; counted, logged). Host-owned guest threads hold no token.
+static int g_csched = -1; static uint64_t g_csched_max_ns, g_csched_over, g_csched_waits, g_csched_preempts;
+static int csched_on(void) {
+    if (g_csched < 0) { const char *e = getenv("DM_CORE_SCHED"); g_csched = !(e && *e == '0'); e = getenv("DM_CORE_SCHED_MAX_US"); g_csched_max_ns = (uint64_t)(e ? atoi(e) : 20000) * 1000;
+        LOG("[sched] DM_CORE_SCHED=%d (Horizon core tokens, max wait %llu us)", g_csched, (unsigned long long)(g_csched_max_ns / 1000)); }
+    return g_csched;
+}
+static uint64_t core_mask_of(thr_t *t) { uint64_t m = (t->mask ? t->mask : (t->core >= 0 ? 1ull << t->core : 1)) & 0xf; return m ? m : 1; }
+static void core_grant(int c) {   // holding G: core c just became free
+    thr_t *b = NULL;
+    for (thr_t *w = g_all; w; w = w->all) if (w->core_wait && (core_mask_of(w) >> c & 1) && (!b || w->prio < b->prio || (w->prio == b->prio && w->core_want_ns < b->core_want_ns))) b = w;
+    if (!b) return;
+    b->core_wait = 0; b->vcore = c; g_vrun[c]++; pthread_cond_broadcast(&b->cv);
+}
+static void core_release(thr_t *t) {   // holding G
+    if (t->vcore < 0) return;
+    int c = t->vcore; vcore_leave(t); t->preempt = 0;
+    if (!g_vrun[c]) core_grant(c);
+}
+static void core_request(thr_t *t) {   // holding G; returns holding a core (or past the liveness limit)
+    if (!csched_on() || t->host_owned) { vcore_enter(t); return; }
+    if (t->vcore >= 0) return;
+    uint64_t m = core_mask_of(t); int best = -1;
+    for (int c = 0; c < 4; c++) if ((m >> c & 1) && !g_vrun[c] && (best < 0 || c == t->vlast)) best = c;
+    if (best >= 0) { t->vcore = best; g_vrun[best]++; return; }
+    thr_t *victim = NULL;   // a worse-priority holder of an allowed core gives it up at its next thread SVC
+    for (thr_t *o = g_all; o; o = o->all) if (o->vcore >= 0 && (m >> o->vcore & 1) && o->prio > t->prio && (!victim || o->prio > victim->prio)) victim = o;
+    if (victim && !victim->preempt) { victim->preempt = 1; g_csched_preempts++; }
+    t->core_wait = 1; t->core_want_ns = now_ns(); g_csched_waits++;
+    while (t->core_wait) {
+        uint64_t waited = now_ns() - t->core_want_ns;
+        if (waited >= g_csched_max_ns) {   // liveness: run anyway on the allowed core with the fewest holders
+            t->core_wait = 0; int c2 = -1; for (int c = 0; c < 4; c++) if ((m >> c & 1) && (c2 < 0 || g_vrun[c] < g_vrun[c2])) c2 = c;
+            t->vcore = c2; g_vrun[c2]++;
+            uint64_t nover = ++g_csched_over; if (!(nover & (nover - 1))) LOG("[sched] thread %#x (prio %d mask %#llx) ran without a free core after %llu us (%llu times; waits %llu, preempt requests %llu)", t->handle, t->prio, (unsigned long long)m, (unsigned long long)(waited / 1000), (unsigned long long)g_csched_over, (unsigned long long)g_csched_waits, (unsigned long long)g_csched_preempts);
+            break;
+        }
+        struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); uint64_t left = g_csched_max_ns - waited; if (left > 2000000) left = 2000000;
+        dl.tv_nsec += (long)left; while (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
+        G_left(); pthread_cond_timedwait(&t->cv, &G, &dl); G_took(__LINE__);
+    }
+}
 static int64_t block(thr_t *t, int kind, int64_t ns) {
 #ifdef DM_GAME_ETERNAL
+    if (csched_on()) { core_release(t); int64_t vr = block_inner(t, kind, ns); core_request(t); return vr; }
     vcore_leave(t); int64_t vr = block_inner(t, kind, ns); vcore_enter(t); return vr;
 #endif   // 启动时间线：按等待种类累计（全线程）+ 主线程单列 | Boot timeline: accumulated by wait kind (all threads) + the main thread listed separately
     if (!g_flag.bootprof) return block_inner(t, kind, ns);
@@ -376,7 +428,7 @@ static void *thread_main(void *p) {
     guest_thread_init();
     G_LOCK(); while (!t->started) pthread_cond_wait(&t->cv, &G);
 #ifdef DM_GAME_ETERNAL
-    vcore_enter(t);
+    core_request(t);
 #endif
     G_UNLOCK();
     dm_thread_enter(t->entry, t->arg, t->stack_top);   // 不返回：客体须经 ExitThread 退出 | Does not return: the guest must exit through ExitThread
@@ -397,7 +449,7 @@ static void thread_exit(thr_t *t) {
     G_LOCK();
     t->exited = 1;
 #ifdef DM_GAME_ETERNAL
-    vcore_leave(t);
+    if (csched_on()) core_release(t); else vcore_leave(t);
 #endif
 #ifdef DM_GAME_DOOM
     wake_sync_waiters_obj(t);   // waiters holding this thread's handle re-check
@@ -422,7 +474,7 @@ uint32_t svc_thread_main_init(void) {
     t->vcore = t->vlast = -1;
     G_LOCK(); t->handle = h_new(O_THREAD, t); t->id = g_next_id++; t->all = g_all; g_all = t;
 #ifdef DM_GAME_ETERNAL
-    vcore_enter(t);
+    core_request(t);
 #endif
     G_UNLOCK();
     pthread_setspecific(g_keythr, t);
@@ -795,7 +847,14 @@ static _Atomic uint64_t g_preempt_n, g_preempt_ns;   // same-core handoffs: coun
 void dm_handoff_stats(uint64_t *n, uint64_t *ns) { *n = g_preempt_n; *ns = g_preempt_ns; }
 static int svc_thread_impl(int num, uint64_t *regs);
 int svc_thread(int num, uint64_t *regs) {
+    const int yield = num == 0x0B && (int64_t)regs[0] <= 0;   // SleepThread 0 / -1 / -2 (read before the SVC writes its result)
     int r = svc_thread_impl(num, regs);
+#ifdef DM_GAME_ETERNAL
+    {   thr_t *me = pthread_getspecific(g_keythr);   // core scheduler: give the core up when a better thread asked for it, or after a yield
+        if (me && csched_on() && !me->host_owned && (me->preempt || (yield && me->vcore >= 0))) {
+            G_LOCK(); if (me->preempt || yield) { core_release(me); core_request(me); } G_UNLOCK(); }
+    }
+#endif
 #ifdef DM_GAME_DOOM
     thr_t *me = pthread_getspecific(g_keythr);
     static int handoff = -1;   // DM_HANDOFF=0 turns the same-core wake handoff off (diagnosis of a suspected handoff stall)
@@ -878,7 +937,9 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         if (t) { int c = (int)regs[1]; if (c >= 0) t->core = c; if (c == -2) { t->core = 0; t->mask = 1; } else if (regs[2]) t->mask = regs[2];
             if (t->mask && (t->core < 0 || !(t->mask >> t->core & 1))) t->core = __builtin_ctzll(t->mask);
 #ifdef DM_GAME_ETERNAL
-            if (t->vcore >= 0 && !(t->mask >> t->vcore & 1)) { G_LOCK(); if (t->vcore >= 0) { vcore_leave(t); vcore_enter(t); } G_UNLOCK(); }   // migrated off a core the new mask excludes
+            if (t->vcore >= 0 && !(t->mask >> t->vcore & 1)) { G_LOCK();   // migrated off a core the new mask excludes
+                if (t->vcore >= 0) { if (!csched_on()) { vcore_leave(t); vcore_enter(t); } else if (t == cur()) { core_release(t); core_request(t); } else t->preempt = 1; }
+                G_UNLOCK(); }
 #endif
         }
 #else
