@@ -63,6 +63,7 @@ typedef struct thr {
     uint32_t handle; uint64_t id;
     uint64_t entry, arg, stack_top; int prio, core; uint64_t mask;
     int vcore, vlast;          // [ETERNAL] emulated current core while running (-1 blocked / not started) and the last one (vcore_enter)
+    uint64_t tp;               // [ETERNAL] host thread pointer (tpidr_el0) of the guest thread, for the job trace
     _Atomic int preempt; int core_wait; uint64_t core_want_ns;   // [ETERNAL] core scheduler: asked to give its core up / waiting for one since
 #ifdef DM_GAME_ETERNAL
     // [ETERNAL] DM_CORE_SCHED=2 (preemptive): nocore = runs without a core (taken while blocked in host code), pk = signal-handler
@@ -802,6 +803,7 @@ static void *thread_main(void *p) {
     t->mport = pthread_mach_thread_np(pthread_self());
     crash_thread_init();
     guest_thread_init();
+    t->tp = (uint64_t)(uintptr_t)__builtin_thread_pointer();
     G_LOCK(); while (!t->started) pthread_cond_wait(&t->cv, &G);
 #ifdef DM_GAME_ETERNAL
 #ifdef DM_CS2
@@ -850,7 +852,7 @@ uint32_t svc_thread_main_init(void) {
     thr_t *t = calloc(1, sizeof *t);
     pthread_cond_init(&t->cv, NULL);
     t->started = 1; t->prio = 44; t->core = 0; t->mask = 7; t->pt = pthread_self(); t->mport = pthread_mach_thread_np(t->pt);
-    t->vcore = t->vlast = -1;
+    t->vcore = t->vlast = -1; t->tp = (uint64_t)(uintptr_t)__builtin_thread_pointer();
     G_LOCK(); t->handle = h_new(O_THREAD, t); t->id = g_next_id++; t->all = g_all; g_all = t;
 #ifdef DM_GAME_ETERNAL
     core_request(t);
@@ -1091,9 +1093,16 @@ static void sync_log_dump(void) {
     for (uint64_t k = n; k > lo && k + 40 > n; k--) { sync_ev_t *e = &g_sync[(k - 1) & (SYNC_RING - 1)];
         fprintf(stderr, "[dm]   -%.3f ms %#x %c a=%#llx b=%#llx v=%#x r=%d\n", (t_end - e->ns) / 1e6, e->tid, e->op, (unsigned long long)e->a, (unsigned long long)e->b, e->v, e->r); }
 }
+void dm_jobtrace_dump(uint64_t (*want)[2], int nwant);
 void svc_thread_dump(void) {
     static const char *kinds[] = {"运行/未在等", "锁", "条件变量", "地址", "同步对象"};
     sync_log_dump();
+#ifdef DM_GAME_ETERNAL
+    {   uint64_t want[64][2]; int nw = 0;   // the semaphores (cv wait key - 0x10) of the threads blocked in a cv wait
+        for (thr_t *t = g_all; t && nw < 64; t = t->all) if (t->wkind == 2) { want[nw][0] = t->wkey - 0x10; want[nw][1] = t->handle; nw++; }
+        dm_jobtrace_dump(want, nw);
+        for (thr_t *t = g_all; t; t = t->all) fprintf(stderr, "[dm] thread %#x tp=%#llx\n", t->handle, (unsigned long long)t->tp); }
+#endif
     int nh = 0; for (int i = 1; i < MAX_H; i++) nh += g_h[i].type != O_FREE;
     fprintf(stderr, "[dm] 句柄表占用 %d / %d，累计建线程 %llu\n", nh, MAX_H, g_next_id - 0x51);
 #ifdef DM_GAME_DOOM
