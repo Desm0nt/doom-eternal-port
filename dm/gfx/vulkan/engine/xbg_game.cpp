@@ -3824,7 +3824,8 @@ NVNbufferRange ubo_storage(unsigned ns,const xbg_shader_binding &b,const char *k
 struct TexEntry{const RegisteredTexture *record=nullptr;uint64_t revision=0,serial=0;Image *im=nullptr;VkImageView view=VK_NULL_HANDLE;uint64_t gen=0,pgen=0;};   // gen/pgen: live_gen / mtl_pool_gen when stored
 struct Mirror{VkDescriptorPool pool{};VkDescriptorSet set{};std::vector<TexEntry> tex[2];std::vector<samp_par> par;std::vector<VkSampler> samp;
     const void *ttable=nullptr,*stable=nullptr;uint64_t lg_seen=0,submission=0,check_gen=0,images_epoch=0,samp_epoch=UINT64_MAX,tex_epoch=UINT64_MAX,cache_gen=0;int32_t tex_n=-1;
-    std::vector<uint8_t> nn;std::vector<uint32_t> nn_list;std::unordered_map<uint64_t,std::vector<uint32_t>> by_serial;uint64_t reg_gen=UINT64_MAX,created_seen=0,erased_seen=0,reg_seen=0,nn_frame=UINT64_MAX;};   // [ETERNAL] ids holding an image, ids per serial (incremental syncs)
+    std::vector<uint8_t> nn;std::vector<uint32_t> nn_list;std::unordered_map<uint64_t,std::vector<uint32_t>> by_serial;std::unordered_set<const void*> ims;   // ims: images any entry has held (superset; the layout log's membership test, aliases included)
+    uint64_t reg_gen=UINT64_MAX,created_seen=0,erased_seen=0,reg_seen=0,nn_frame=UINT64_MAX;};   // [ETERNAL] ids holding an image, ids per serial (incremental syncs)
     // tex_epoch: memo_epoch of the last texture walk (a mutable upgrade replaces views)
 Mirror mirror[2];uint64_t cache_gen=1;   // cache_gen: bumped when the sampler cache is destroyed (clear_descriptor_caches)
 uint64_t syncs=0,walks=0,tex_writes=0,samp_writes=0,shape_null=0,dead=0,walk_ns=0,full_walks=0,inc_syncs=0,why_walk[7]={};
@@ -4067,7 +4068,8 @@ void sync(VkCommandBuffer cmd,bool compute){
                 if(!guest_ok(uint64_t(uintptr_t(rec->texture.mem)),rec->texture.L.size)){set_null();continue;}   // unmapped since: do not read it
                 Image &im=get_image(&rec->texture,true);if(im.layout!=VK_IMAGE_LAYOUT_GENERAL)prepare_read(im,live_cmd(),0);
                 const VkImageView view=im.view(over?&v:(rec->has_view?&rec->view:nullptr));
-                if(e.serial!=rec->texture.serial || !e.im){auto &ids=m.by_serial[rec->texture.serial];if(std::find(ids.begin(),ids.end(),id)==ids.end())ids.push_back(id);}   // keeps by_serial a superset between walks (the layout log's membership test)
+                if(e.serial!=rec->texture.serial || !e.im){auto &ids=m.by_serial[rec->texture.serial];if(std::find(ids.begin(),ids.end(),id)==ids.end())ids.push_back(id);}   // keeps by_serial a superset between walks
+                if(e.im!=&im)m.ims.insert(&im);
                 e.record=rec;e.revision=rec->revision;e.serial=rec->texture.serial;e.im=&im;e.gen=live_gen;e.pgen=pool_gen_now;
                 if(!owned.empty()){auto o=owned.find(e.serial);if(o!=owned.end() && o->second.im==&im)o->second.ids.insert(id);}
                 if(view!=e.view){e.view=view;put(uint32_t(k),id,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,view,VK_NULL_HANDLE);++tex_writes;}}};
@@ -4090,17 +4092,24 @@ void sync(VkCommandBuffer cmd,bool compute){
             const uint64_t frame=stats.presents.load(std::memory_order_relaxed);
             if(per_submit?(fresh || m.check_gen!=memo_check_gen):m.nn_frame!=frame){m.nn_frame=frame;
                 // the entry's registration node (std::map nodes stay put; a new table or pool size walks instead) saves a map lookup per id
-                size_t w=0;for(size_t i=0;i<m.nn_list.size();i++){const uint32_t id=m.nn_list[i];if(!m.nn[id])continue;
-                    const RegisteredTexture *rec=m.tex[0][id].record?m.tex[0][id].record:m.tex[1][id].record;visit(id,rec?rec:lookup(id));track(id);if(m.nn[id])m.nn_list[w++]=id;}m.nn_list.resize(w);}
-            else if(fresh){  // every submission: images a pass left in another layout (render targets sampled through the pools) go back
+                // [ETERNAL] Round robin: each frame checks one slice of the list (DM_GFX_BINDLESS_RECHECK_SLICES, default 4), so a texture
+                // the CPU rewrites in place is seen within that many frames; the whole list per frame was ~20% of the translation thread
+                // (~20k ids in game, also in the menus). The list is compacted when the last slice was visited.
+                static const unsigned slices=[]{const char *e=getenv("DM_GFX_BINDLESS_RECHECK_SLICES");int v=e?atoi(e):4;v=v<1?1:v>16?16:v;xbg_logf("NVN bindless recheck slices=%d",v);return unsigned(v);}();
+                const unsigned phase=unsigned(frame%slices);
+                for(size_t i=phase;i<m.nn_list.size();i+=slices){const uint32_t id=m.nn_list[i];if(!m.nn[id])continue;
+                    const RegisteredTexture *rec=m.tex[0][id].record?m.tex[0][id].record:m.tex[1][id].record;visit(id,rec?rec:lookup(id));track(id);}
+                if(phase==slices-1){size_t w=0;for(size_t i=0;i<m.nn_list.size();i++){const uint32_t id=m.nn_list[i];if(m.nn[id])m.nn_list[w++]=id;}m.nn_list.resize(w);}}
+            // (also after a sliced per-frame check: it visits only part of the list, the rest still needs its layouts)
+            if(fresh){  // every submission: images a pass left in another layout (render targets sampled through the pools) go back
                              // to GENERAL in this command buffer, as visit's get_image did (without it: black lighting buffers, 29.10)
                 static const bool full_pass=[]{const char *e=getenv("DM_GFX_BINDLESS_LAYOUT_LOG");return e && *e=='0';}();
                 if(full_pass || m.lg_seen<left_general_base)
                     for(uint32_t id:m.nn_list)for(int k=0;k<2;k++){Image *im=m.tex[k][id].im;if(im && im==find_image(m.tex[k][id].serial) && im->layout!=VK_IMAGE_LAYOUT_GENERAL)prepare_read(*im,live_cmd(),0);}
                 else for(size_t c=m.lg_seen-left_general_base;c<left_general.size();c++){   // only images moved out of GENERAL since
-                    const uint64_t serial=left_general[c];auto f=m.by_serial.find(serial);if(f==m.by_serial.end())continue;
-                    Image *im=find_image(serial);if(!im || im->layout==VK_IMAGE_LAYOUT_GENERAL)continue;
-                    for(uint32_t id:f->second)if(m.tex[0][id].im==im || m.tex[1][id].im==im){prepare_read(*im,live_cmd(),0);break;}}
+                    // membership by image: an image registered under another texture's serial (an alias of a render target) counts too
+                    Image *im=find_image(left_general[c]);if(!im || im->layout==VK_IMAGE_LAYOUT_GENERAL || !m.ims.count(im))continue;
+                    prepare_read(*im,live_cmd(),0);}
                 m.lg_seen=left_general_base+left_general.size();}
             for(uint64_t c=m.created_seen-created_base;c<created_serials.size();c++){auto f=m.by_serial.find(created_serials[c]);if(f!=m.by_serial.end())for(uint32_t id:f->second){visit(id,lookup(id));track(id);}}
             m.created_seen=created_base+created_serials.size();
