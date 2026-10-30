@@ -1478,6 +1478,67 @@ if RULE_RUN and PRIVATE_GATES:
     cuts.append((off, struct.pack('<I', word).hex(), struct.pack('<I', B(off, start)).hex(),
                  'merc slots (client): hireling can-equip check, between "mov w1,#0x25" and the type test -> host swaps w1 to the item\'s own type for ring/amulet/boots/gloves/belt (rift best >= 10); x8 stays 0, original insn runs ->0x3beb5c; svc8e', '仅宿主'))
 
+# [DOOM] zlib 1.2.3 entry gates (host only; host/hle_zlib.c, hle.h SVC_HOST_ZLIB_*). The game's statically linked zlib 1.2.3
+# (raw deflate resource containers, BGL streaming, libpng) is reached only through direct bl / b to these five entries (no
+# relocation, adrp+add or blr takes their address; the other inflate* exports of zlib 1.2.3 are not in this build), so taking
+# over the entries covers every caller. Each entry branches to a block:
+#     stp x0, x8, [sp, #-16]! ; mov x8, xzr ; stp x29, x30, [sp, #-16]! ; <gate> ; ret_pt: ldp x29, x30, [sp], #16
+#     cbz x8, orig ; add sp, sp, #16 ; ret                          <- host did the call: x0 = its result (regs[8] = 1)
+#     orig: ldp x0, x8, [sp], #16 ; <original first word> ; b entry+4  <- original zlib (regs[8] = 0, x0 / x8 restored)
+# x8 is cleared before the gate, so a host that does not know the number (old libdm.so: unknown svc returns 0) runs the original
+# code. ret_pt + 20 (the original word + b entry+4) is the bypass the host calls to run the original function itself
+# (DM_ZLIB_STATS timing with DM_ZLIB_FAST=0, DM_ZLIB_VERIFY's reference decoder). The original first words are plain stack /
+# register moves (position independent, no x18). By default (no DM_ZLIB_* set) the host always answers x8 = 0.
+# [ETERNAL] DOOM Eternal's update main has the same zlib 1.2.3 inflate.c at the start of .text (FDE starts 0x3670..0x5370 in
+# source order: inflateReset, inflateInit2_, inflateInit_, inflate, updatewindow (static), inflateEnd; inflate_fast at 0x2ef0,
+# inflate_table at 0x53e0; no inflateSetDictionary / Sync / Copy / GetHeader / Prime / Back in the build). Checked on main.raw:
+# every caller is a direct bl / b (inflateReset: bl 0x4756a4, 0x476e20 (libpng), b 0x3780 (inflateInit2_'s tail call);
+# inflateInit2_: 5 bl + b 0x37ec (inflateInit_'s tail call); inflateInit_: 3 bl; inflate: 11 bl; inflateEnd: 6 bl), no
+# conditional branch, adr, adrp+add or 64-bit value in the image (relocation addends included) names an entry. inflateReset
+# starts with cbz x0 (strm == NULL -> Z_STREAM_ERROR), which cannot move into the patch area as is: its block runs the inverted
+# test over a b to the cbz target instead (orig: ldp x0, x8 ; cbnz x0, #8 ; b 0x36d0 ; b entry+4), the bypass is still ret_pt + 20.
+ZLIB_GATES = {'2847991952b3d7abd228624fcd3b0779': [
+    (0x1ffeb30, 0x90, 0xa9be4ff4, 'inflateInit2_(strm, windowBits, version, stream_size): stp x20, x19, [sp, #-0x20]!'),
+    (0x1ffecb0, 0x91, 0xa9be4ff4, 'inflateInit_(strm, version, stream_size) (libpng): stp x20, x19, [sp, #-0x20]!'),
+    (0x1ffede0, 0x92, 0xd102c3ff, 'inflate(strm, flush): sub sp, sp, #0xb0'),
+    (0x20009f0, 0x93, 0xf81e0ff3, 'inflateEnd(strm): str x19, [sp, #-0x20]!'),
+    (0x1ffeac0, 0x94, 0xaa0003e8, 'inflateReset(strm) (libpng): mov x8, x0'),
+], '3aaa4d3e5a1a0f88aebdb473568ed36d': [   # [ETERNAL] update v983040 main
+    (0x36e0, 0x90, 0xa9be7bfd, 'inflateInit2_(strm, windowBits, version, stream_size) (SWF via inflateInit_, zip reader, libcurl): stp x29, x30, [sp, #-0x20]!; checks version[0] == \'1\', stream_size == 0x70, ends in b inflateReset'),
+    (0x37e0, 0x91, 0x2a0203e3, 'inflateInit_(strm, version, stream_size) (libpng, SWF, libcurl): mov w3, w2; then mov x2, x1; mov w1, #15; b inflateInit2_'),
+    (0x37f0, 0x92, 0xd10283ff, 'inflate(strm, flush): sub sp, sp, #0xa0 ("incorrect header check" / "invalid distance too far back" / "incorrect data check" users)'),
+    (0x5370, 0x93, 0xa9be7bfd, 'inflateEnd(strm): stp x29, x30, [sp, #-0x20]!'),
+    (0x3670, 0x94, 0xb4000300, 'inflateReset(strm) (libpng; inflateInit2_ tail-calls it): cbz x0, #0x36d0 (relocated: cbnz x0, #8 ; b 0x36d0)'),
+]}
+# [DOOM] The zlib gates stay out of the default patch until they have run on a phone; DM_ZLIB_GATES=1 adds them
+# (needed for DM_ZLIB_FAST / DM_ZLIB_STATS). [ETERNAL] same switch for Eternal's main.
+if NAME == 'main' and os.environ.get('DM_ZLIB_GATES', '0') != '0':
+    for off, num, word, why in ZLIB_GATES.get(BUILD_ID, []):
+        ins = dis(word, off)
+        assert struct.unpack_from('<I', IMG, off)[0] == word, f'zlib gate original word mismatch {off:#x}'
+        assert off in set(starts) and off < TEXT_END and off not in kinds and not any(seg[0].address <= off < seg[-1].address + 4 for seg in windows), f'zlib gate {off:#x}'
+        reloc = ins.mnemonic in ('cbz', 'cbnz')         # [ETERNAL] inflateReset: test moved as its inverse over a b to the target
+        assert not has18(ins) and (reloc or ins.mnemonic not in ('adr', 'adrp', 'b', 'bl', 'br', 'blr', 'ret', 'tbz', 'tbnz') and not ins.mnemonic.startswith('b.')
+            and not (ins.mnemonic.startswith('ldr') and '[' not in ins.op_str)), f'zlib gate word not movable {off:#x}'
+        start = here()
+        emit(STP_PRE(0, 8, 31, -16))
+        emit(0xAA1F03E8)                                  # mov x8, xzr
+        emit(STP_PRE(29, 30, 31, -16))
+        emit_gate_call(); emit(BLR(30))
+        ret = here(); emit(LDP_POST(29, 30, 31, 16))
+        emit(0xB4000068)                                  # cbz x8, ret+16
+        emit(ADDI(31, 31, 16)); emit(0xD65F03C0)          # add sp, sp, #16 ; ret
+        emit(LDP_POST(0, 8, 31, 16))                      # ret+16; bypass = ret+20
+        first = ((word & 0xFF00001F) ^ (1 << 24)) | (2 << 5) if reloc else word   # cbz <-> cbnz, imm19 = 2 (over the b below)
+        emit(first)
+        if reloc: emit(B(here(), ins.operands[-1].imm))
+        emit(B(here(), off + 4))
+        assert struct.unpack_from('<I', patch, ret + 20 - PATCH_OFF)[0] == first
+        gates.append((ret, 'svc', num, off))
+        put_branch(off, start); stat('zlib_gate')
+        cuts.append((off, struct.pack('<I', word).hex(), struct.pack('<I', B(off, start)).hex(),
+                     f'zlib entry gate svc{num:#x} (hle_zlib.c): {why}; x8!=0 -> host result, else original ->{off + 4:#x}', '仅宿主'))
+
 # ---- 参数位（仅宿主）：{NSO 构建号: [(偏移 A, 原字 A, 偏移 B, 原字 B, 寄存器, 键, 理由)]}。
 # 原处两条造常数指令改成第一条跳补丁区参数跳板、第二条 nop；跳板间接取键页值后跳回第一条之后（A+4）：A、B 不相邻时中间的原指令照常执行
 # （曾跳回 B+4，运行模式通知处理 0xe10d5c/0xe10d60 越过 adrp x19.. 与另一跳板，切掌机即崩；structck ⑩ 核跳板出口）。
