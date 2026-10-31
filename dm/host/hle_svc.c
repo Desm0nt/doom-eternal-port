@@ -533,8 +533,8 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         // (fresh pages on Unmap, PROT_READ|PROT_WRITE on Map) changes the pages behind their back: a page they still think read-only is
         // writable afterwards, so the game's new contents (the lobby's textures after a level) were never seen and the GPU kept the
         // old ones (black lobby with white text, 30.10). On Horizon the GPU sees the same physical pages, so tell the trackers first:
-        // they open the pages and mark them written. DM_ALIAS_PREP=0: as before.
-        { static int prep = -1; if (prep < 0) { const char *e = getenv("DM_ALIAS_PREP"); prep = !e || atoi(e) != 0; }
+        // they open the pages and mark them written. DM_ALIAS_PREP=1 enables it (31.10: with it the level went black, HUD only - not right yet).
+        { static int prep = -1; if (prep < 0) { const char *e = getenv("DM_ALIAS_PREP"); prep = e && atoi(e) != 0; }   /* default OFF: on 31.10 it turned the level black (HUD only) */
           if (prep && changed && mhi > mlo) dm_guest_write_prepare((void *)mlo, mhi - mlo); }
 #endif
         if (changed && mhi > mlo) {
