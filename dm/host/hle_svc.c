@@ -534,8 +534,10 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         // writable afterwards, so the game's new contents (the lobby's textures after a level) were never seen and the GPU kept the
         // old ones (black lobby with white text, 30.10). On Horizon the GPU sees the same physical pages, so tell the trackers first:
         // they open the pages and mark them written. DM_ALIAS_PREP=1 enables it (31.10: with it the level went black, HUD only - not right yet).
-        { static int prep = -1; if (prep < 0) { const char *e = getenv("DM_ALIAS_PREP"); prep = e && atoi(e) != 0; }   /* default OFF: on 31.10 it turned the level black (HUD only) */
-          if (prep && changed && mhi > mlo) dm_guest_write_prepare((void *)mlo, mhi - mlo); }
+        // DM_ALIAS_PREP=2: only after a Map, once the pages are live (opened and zeroed): mark them written (the trackers' state then
+        // matches the writable pages and contents are re-read); Unmapped pages are unreachable anyway.
+        static int prep = -1; if (prep < 0) { const char *e = getenv("DM_ALIAS_PREP"); prep = e ? atoi(e) : 0; }   /* default OFF: =1 on 31.10 turned the level black (HUD only) */
+        if (prep == 1 && changed && mhi > mlo) dm_guest_write_prepare((void *)mlo, mhi - mlo);
 #endif
         if (changed && mhi > mlo) {
 #ifdef DM_GAME_ETERNAL
@@ -577,6 +579,9 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
             }
         }
         if (commit && changed) { dm_hostwrite_log(a, size, 7); alias_initialize(off, size); }   // newly committed pages read as zero, as on Horizon
+#ifdef DM_GAME_ETERNAL
+        if (prep == 2 && commit && changed && mhi > mlo) dm_guest_write_prepare((void *)mlo, mhi - mlo);
+#endif
         if (g_flag.svc) LOG("%sPhysicalMemory %p+%#zx", commit ? "Map" : "Unmap", (void *)a, size);
         alias_ring_add(a, size, commit);
         { int64_t d = alias_pages(off, size, commit) * 4096, before = atomic_fetch_add(&g_alias_mapped, d), after = before + d;
