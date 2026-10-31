@@ -806,7 +806,7 @@ void dm_hostwrite_dump(uint64_t a, uint64_t n, uint64_t tick0) {
 #define JT_N 262144
 typedef struct { uint64_t sem, tp, lr, arg, tick, fn, x19, x24; } jt_ev_t;   // 64 bytes
 static struct { uint64_t idx; uint64_t pad[7]; jt_ev_t ev[JT_N]; } g_jt;   // entries start at +64
-static const char *const jt_names[] = {"Acquire", "TryAcquire", "TimedAcquire", "Release", "Push", "Pop", "Run", "RunPar", "Throw", "RunEnd", "Done", "WaitHold", "WaitDrop", "?", "?", "?"};
+static const char *const jt_names[] = {"Acquire", "TryAcquire", "TimedAcquire", "Release", "Push", "Pop", "Run", "RunPar", "Throw", "RunEnd", "Done", "WaitHold", "WaitDrop", "Hold", "?", "?", "?"};
 static uint64_t g_jt_main_base;
 void dm_jobtrace_dump(uint64_t (*want)[2], int nwant) {   // want[i] = {semaphore address, thread handle}
     uint64_t n = __atomic_load_n(&g_jt.idx, __ATOMIC_ACQUIRE); if (!n) return;
@@ -853,8 +853,8 @@ void dm_jobtrace_dump(uint64_t (*want)[2], int nwant) {   // want[i] = {semaphor
 // 30.10: main waited on a job that was in no queue and never ran: who took it?
 static void eternal_queuetrace_patch(module_t *m) {
     uint8_t *b = (uint8_t *)m->base; const uint64_t tramp0 = 0x356eb60, tsz = 24 * 4;
-    enum { NH = 9 };
-    static const struct { uint64_t site; uint32_t word; int job, slot, mgr, prio, fn; } h[NH] = {
+    enum { NH = 12 };
+    static const struct { uint64_t site; uint32_t word; int job, slot, mgr, prio, fn, br; } h[NH] = {
         {0x2d139d8, 0x52803008u, 22, 24, 19, 20, 4},   // submit: x22 value, x24 slot, x19 manager, x20 priority
         {0x2d151f0, 0x52803008u, 21, 24, 20, 19, 4},   // push:   x21 value, x24 slot, x20 manager, x19 priority
         {0x2d1bfe4, 0xD378FC48u,  2, 20, 19, 22, 5},   // pop:    x2 value,  x20 slot, x19 manager, x22 priority
@@ -869,6 +869,11 @@ static void eternal_queuetrace_patch(module_t *m) {
         {0x2d1ad8c, 0xF2722D3Fu,  9, 28,  8, 27, 10},  // Done:     tst x9, #0x3ffc000   (x9 old, x8 new, x28 record, x27 value)
         {0x2d16074, 0xF9406AA8u,  9,  8,  9, 20, 11},  // WaitHold: ldr x8, [x21, #0xd0] (x9 new = old + 0x4000, x8 record, x20 handle)
         {0x2d16114, 0xF2722D5Fu, 10,  9,  8, 20, 12},  // WaitDrop: tst x10, #0x3ffc000  (x10 old, x8 new, x9 record, x20 handle)
+        // Hold (fn 13): a dependency took a hold on a record (sem = the held record, arg = the other record: its predecessor / the
+        // child it waits for, lr = the CALLER: reached by b, not bl, so x30 still holds the return address of the job-manager call)
+        {0x2d12d3c, 0x52B00008u,  8,  1, 19, 20, 13, 1},  // vfunc 0x28 (B depends on A): x8 = B held, x1 = A
+        {0x2d12e40, 0x52010142u, 11,  9, 19, 20, 13, 1},  // vfunc 0x40: x11 = the thread's current job held, x9 = child
+        {0x2d12ee8, 0x52010122u, 10,  8, 19, 20, 13, 1},  // vfunc 0x48: x10 = the thread's current job held, x8 = child
     };
     for (int i = 0; i < NH; i++) if (*(uint32_t *)(b + h[i].site) != h[i].word) { LOG("[patch] queue trace: main+%#llx = %08x, not the expected build", (unsigned long long)h[i].site, *(uint32_t *)(b + h[i].site)); return; }
     for (uint64_t k = 0; k < NH * tsz / 4; k++) if (((uint32_t *)(b + tramp0))[k]) { LOG("[patch] queue trace: main+%#llx not free", (unsigned long long)tramp0); return; }
@@ -897,10 +902,11 @@ static void eternal_queuetrace_patch(module_t *m) {
         c[15] = STR16(h[i].mgr, 48);
         c[16] = STR16(h[i].prio, 56);
         c[17] = h[i].word;                       // the displaced instruction
-        c[18] = 0xD65F03C0u;                     // ret
+        c[18] = h[i].br ? 0x14000000u | (uint32_t)(((h[i].site + 4 - (t + 18 * 4)) >> 2) & 0x3FFFFFF)   // b back (x30 untouched)
+                        : 0xD65F03C0u;                     // ret
         c[19] = c[20] = c[21] = 0xD503201Fu;
         c[22] = (uint32_t)ring; c[23] = (uint32_t)(ring >> 32);
-        *(uint32_t *)(b + h[i].site) = 0x94000000u | (uint32_t)(((t - h[i].site) >> 2) & 0x3FFFFFF);   // bl tramp (x30 is saved by these functions)
+        *(uint32_t *)(b + h[i].site) = (h[i].br ? 0x14000000u : 0x94000000u) | (uint32_t)(((t - h[i].site) >> 2) & 0x3FFFFFF);   // b / bl tramp (bl: x30 is saved by these functions)
     }
 #undef STR16
     for (int i = 0; i < NH; i++) { mprotect((void *)((uintptr_t)(b + h[i].site) & ~(pg - 1)), pg, PROT_READ | PROT_EXEC); sys_icache_invalidate(b + h[i].site, 4); }
@@ -1003,6 +1009,10 @@ static void jobhang_report(int i, uint8_t *mg, uint64_t *pool, uint64_t frq) {
         uint64_t n = __atomic_load_n(&g_jt.idx, __ATOMIC_ACQUIRE), lo = n > JT_N ? n - JT_N : 0; int c = 0;
         fprintf(f, "record index %#llx: newest pushes / pops / runs of it (slot = the record a run read; records base %#llx):\n", (unsigned long long)idx, (unsigned long long)base);
         for (uint64_t k = n; k > lo && c < 24; k--) { const jt_ev_t *x = &g_jt.ev[(k - 1) & (JT_N - 1)];
+            if (x->fn == 13 && x->sem == rec) { c++; const uint64_t *a = (const uint64_t *)(uintptr_t)x->arg;
+                fprintf(f, "  %+9.3f ms Hold on it by tp=%#llx from main+%#llx; other record %#llx now: header %016llx word %016llx fn main+%#llx\n",
+                    (double)(int64_t)(x->tick - g_jww[i].tick) * 1000.0 / (double)frq, (unsigned long long)x->tp, (unsigned long long)(x->lr - g_jt_main_base),
+                    (unsigned long long)x->arg, (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)(a[2] - g_jt_main_base)); continue; }
             if ((x->fn >= 10 && x->fn <= 12 && x->arg == rec) || (x->fn >= 4 && x->fn <= 9 && (x->sem & 0x3ffff) == idx)) { c++;
                 if (x->fn >= 10) fprintf(f, "  %+9.3f ms %s header %016llx -> %016llx tp=%#llx (value / handle %#llx)\n", (double)(int64_t)(x->tick - g_jww[i].tick) * 1000.0 / (double)frq,
                     jt_names[x->fn & 15], (unsigned long long)x->sem, (unsigned long long)x->x19, (unsigned long long)x->tp, (unsigned long long)x->x24); else
