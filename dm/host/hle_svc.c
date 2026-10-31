@@ -528,6 +528,15 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
             if ((lo - mlo) / 4096 != (uint64_t)alias_unmapped(mlo - (uintptr_t)g_alias, lo - mlo)) mlo += pg;
             if ((mhi - hi) / 4096 != (uint64_t)alias_unmapped(hi - (uintptr_t)g_alias, mhi - hi)) mhi -= pg;
         }
+#ifdef DM_GAME_ETERNAL
+        // [ETERNAL] The graphics write trackers (nvn_dirty, xbg_wtrack) keep pool pages read-only to notice CPU writes; the remap below
+        // (fresh pages on Unmap, PROT_READ|PROT_WRITE on Map) changes the pages behind their back: a page they still think read-only is
+        // writable afterwards, so the game's new contents (the lobby's textures after a level) were never seen and the GPU kept the
+        // old ones (black lobby with white text, 30.10). On Horizon the GPU sees the same physical pages, so tell the trackers first:
+        // they open the pages and mark them written. DM_ALIAS_PREP=0: as before.
+        { static int prep = -1; if (prep < 0) { const char *e = getenv("DM_ALIAS_PREP"); prep = !e || atoi(e) != 0; }
+          if (prep && changed && mhi > mlo) dm_guest_write_prepare((void *)mlo, mhi - mlo); }
+#endif
         if (changed && mhi > mlo) {
 #ifdef DM_GAME_ETERNAL
             // [ETERNAL] Unmap: a fresh private anonymous mapping instead of PROT_NONE + MADV_FREE. MADV_FREE keeps the old bytes until the
