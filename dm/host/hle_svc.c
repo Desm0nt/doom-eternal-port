@@ -806,7 +806,7 @@ void dm_hostwrite_dump(uint64_t a, uint64_t n, uint64_t tick0) {
 #define JT_N 262144
 typedef struct { uint64_t sem, tp, lr, arg, tick, fn, x19, x24; } jt_ev_t;   // 64 bytes
 static struct { uint64_t idx; uint64_t pad[7]; jt_ev_t ev[JT_N]; } g_jt;   // entries start at +64
-static const char *const jt_names[] = {"Acquire", "TryAcquire", "TimedAcquire", "Release", "Push", "Pop", "Run", "RunPar", "Throw", "?", "?", "?", "?", "?", "?", "?"};
+static const char *const jt_names[] = {"Acquire", "TryAcquire", "TimedAcquire", "Release", "Push", "Pop", "Run", "RunPar", "Throw", "RunEnd", "?", "?", "?", "?", "?", "?"};
 static uint64_t g_jt_main_base;
 void dm_jobtrace_dump(uint64_t (*want)[2], int nwant) {   // want[i] = {semaphore address, thread handle}
     uint64_t n = __atomic_load_n(&g_jt.idx, __ATOMIC_ACQUIRE); if (!n) return;
@@ -853,7 +853,7 @@ void dm_jobtrace_dump(uint64_t (*want)[2], int nwant) {   // want[i] = {semaphor
 // 30.10: main waited on a job that was in no queue and never ran: who took it?
 static void eternal_queuetrace_patch(module_t *m) {
     uint8_t *b = (uint8_t *)m->base; const uint64_t tramp0 = 0x356eb60, tsz = 24 * 4;
-    enum { NH = 5 };
+    enum { NH = 6 };
     static const struct { uint64_t site; uint32_t word; int job, slot, mgr, prio, fn; } h[NH] = {
         {0x2d139d8, 0x52803008u, 22, 24, 19, 20, 4},   // submit: x22 value, x24 slot, x19 manager, x20 priority
         {0x2d151f0, 0x52803008u, 21, 24, 20, 19, 4},   // push:   x21 value, x24 slot, x20 manager, x19 priority
@@ -861,6 +861,9 @@ static void eternal_queuetrace_patch(module_t *m) {
         // the executor (main+0x2d1ad28, entry 0 of the manager's executor table): its record (x28 = [ctx + 8] + index * 128 - 0x80)
         {0x2d1ad74, 0xA9410388u, 27, 28, 23, 22, 6},   // simple job, before fn(arg): x27 value, x28 record, x23 context
         {0x2d1adc4, 0x394012D4u,  2, 28, 23, 22, 7},   // header & 3 != 0 (parallel job): x2 value, x28 record, x23 context
+        // after fn returned (ldaxr x9, [x28] of the completion): x28 must still be the record Run logged; if not, a callee-saved
+        // register was clobbered and the executor completes some other memory (main's record never completes)
+        {0x2d1ad7c, 0xC85FFF89u, 27, 28, 23, 22, 9},
     };
     for (int i = 0; i < NH; i++) if (*(uint32_t *)(b + h[i].site) != h[i].word) { LOG("[patch] queue trace: main+%#llx = %08x, not the expected build", (unsigned long long)h[i].site, *(uint32_t *)(b + h[i].site)); return; }
     for (uint64_t k = 0; k < NH * tsz / 4; k++) if (((uint32_t *)(b + tramp0))[k]) { LOG("[patch] queue trace: main+%#llx not free", (unsigned long long)tramp0); return; }
@@ -1007,9 +1010,27 @@ static void jobhang_report(int i, uint8_t *mg, uint64_t *pool, uint64_t frq) {
     fclose(f);
     LOG("[jobwatch] thread tp %#llx waits in the job wait for over 1.5 s: report in %s", (unsigned long long)g_jww[i].tp, path);
 }
+// [ETERNAL] Run / RunEnd pairing per thread (jobs nest: a job runs other jobs while it waits): RunEnd's x28 must be the record of
+// the innermost open Run of that thread. A mismatch = a callee-saved register changed across the job function.
+#define RE_TP 64
+#define RE_DEPTH 32
+static struct { uint64_t tp; int n; uint64_t rec[RE_DEPTH], val[RE_DEPTH]; } g_re[RE_TP];
+static void runend_check(const jt_ev_t *x) {
+    int k = 0; while (k < RE_TP && g_re[k].tp && g_re[k].tp != x->tp) k++;
+    if (k == RE_TP) return;
+    g_re[k].tp = x->tp;
+    if (x->fn == 6) { if (g_re[k].n < RE_DEPTH) { g_re[k].rec[g_re[k].n] = x->arg; g_re[k].val[g_re[k].n] = x->sem; } g_re[k].n++; return; }
+    if (x->fn != 9) return;
+    if (g_re[k].n <= 0) return;   // trace started inside a job
+    int d = --g_re[k].n; if (d >= RE_DEPTH) return;
+    if (g_re[k].rec[d] != x->arg || g_re[k].val[d] != x->sem) { static unsigned told; if (told++ < 50)
+        LOG("[jobwatch] RunEnd MISMATCH (tp %#llx depth %d): Run record %#llx value %#llx -> after fn x28 %#llx x27 %#llx (callee-saved register changed across the job function)",
+            (unsigned long long)x->tp, d, (unsigned long long)g_re[k].rec[d], (unsigned long long)g_re[k].val[d], (unsigned long long)x->arg, (unsigned long long)x->sem); }
+}
 static void jobhang_follow(uint64_t *seen, uint8_t *mg, uint64_t *pool, uint64_t frq) {
     uint64_t n = __atomic_load_n(&g_jt.idx, __ATOMIC_ACQUIRE), j = *seen; if (n - j > JT_N / 2) j = n - JT_N / 2;
     for (; j < n; j++) { const jt_ev_t *x = &g_jt.ev[j & (JT_N - 1)]; const uint64_t tp = x->tp; int k = 0;
+        if (x->fn == 6 || x->fn == 9) runend_check(x);
         if (x->fn == 8) { static unsigned thrown; if (thrown++ < 200) {
             const uint64_t ti = x->arg; module_t *tm = module_of((const void *)(uintptr_t)ti); const char *nm = NULL;
             if (tm && ti) { const uint64_t np = ((const uint64_t *)(uintptr_t)ti)[1]; if (module_of((const void *)(uintptr_t)np)) nm = (const char *)(uintptr_t)np; }
