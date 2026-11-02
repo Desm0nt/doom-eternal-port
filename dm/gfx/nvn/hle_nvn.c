@@ -1566,7 +1566,18 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
     // The wait is bounded (DM_NVN_AHEAD_MS, default 100): translation may itself wait for GPU work that waits for what the game does
     // next; an unbounded wait stalled all three (VK_ERROR_DEVICE_LOST at the title -> menu transition).
     { static int ahead = -1; static uint64_t ahead_ns; if (ahead < 0) { const char *e = getenv("DM_NVN_AHEAD"), *m = getenv("DM_NVN_AHEAD_MS"); ahead = e ? atoi(e) : 0; ahead_ns = (uint64_t)(m ? atoi(m) : 100) * 1000000ull; LOG("[nvn] DM_NVN_AHEAD=%d (at most %llu ms)", ahead, (unsigned long long)(ahead_ns / 1000000)); }
-      static _Atomic uint64_t timeouts; if (ahead > 0 && !g_x_sync && g_last_present_job) { uint64_t w0 = now_ns(); if (!x_wait_for(g_last_present_job, ahead_ns) && atomic_fetch_add(&timeouts, 1) % 100 == 0) LOG("[nvn] DM_NVN_AHEAD: translation still behind after %llu ms (%llu times)", (unsigned long long)(ahead_ns / 1000000), (unsigned long long)atomic_load(&timeouts)); g_pq_wait_ns += now_ns() - w0; } }
+      static _Atomic uint64_t timeouts; if (ahead > 0 && !g_x_sync && g_last_present_job) { uint64_t w0 = now_ns(); if (!x_wait_for(g_last_present_job, ahead_ns) && atomic_fetch_add(&timeouts, 1) % 100 == 0) LOG("[nvn] DM_NVN_AHEAD: translation still behind after %llu ms (%llu times)", (unsigned long long)(ahead_ns / 1000000), (unsigned long long)atomic_load(&timeouts)); g_pq_wait_ns += now_ns() - w0; }
+#ifndef __OHOS__
+      // [ETERNAL light-flicker] DM_NVN_AHEAD=2 / 3: besides translation, wait until the GPU has finished the previous present's frame (2) or the one before it (3,
+      // one frame of run-ahead), bounded by DM_NVN_AHEAD_MS. The game then rewrites its per-frame uniform rings (light / shadow tables the zero-copy GPU reads in place)
+      // at most 0 / 1 frames before the GPU has read them, as on the Switch; 1 only bounds the game by translation, which finishes long before the GPU reads the tables.
+      // Costs the CPU/GPU overlap of the game thread (it is idle most of the frame anyway while translation is the bottleneck). Log every 300 acquires: "[nvn] AHEAD".
+      static uint64_t st_n, st_gpu_ns, st_gpu_to;
+      if (ahead >= 2 && !g_x_sync) { uint64_t fence = ahead == 2 ? atomic_load(&g_pf0) : atomic_load(&g_pf1), g0 = now_ns();
+          if (fence && !mtl_wait(fence, ahead_ns)) st_gpu_to++; st_gpu_ns += now_ns() - g0; g_pq_wait_ns += now_ns() - g0; }
+      if (ahead >= 2 && ++st_n >= 300) { LOG("[nvn] AHEAD=%d gpu wait %.2f ms/acquire, %llu timeouts of %llu", ahead, st_gpu_ns / 1e6 / (double)st_n, (unsigned long long)st_gpu_to, (unsigned long long)st_n); st_n = st_gpu_ns = st_gpu_to = 0; }
+#endif
+    }
 #endif
     // [DOOM] The acquire sync is fenced at the texture's last present (as nx2android 1c6177d, MIT): fenced at all work so far,
     // a game that waits on it right after presenting waited for its whole frame on the GPU, so the GPU never ran one frame while
