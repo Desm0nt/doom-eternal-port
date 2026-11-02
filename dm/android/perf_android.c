@@ -29,6 +29,8 @@
 #include <android/native_window.h>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -240,6 +242,74 @@ static void vote(ANativeWindow *w, float hz) {
     LOG("[perf] window frame-rate vote %.0f Hz%s (thermal %s)", (double)hz, r ? " refused" : "", th_name(atomic_load(&g_tstatus)));
 }
 
+// ---------------- [ETERNAL][measure] cpufreq / kgsl sysfs readings ----------------
+// A0 of the 2026-11-02 perf research: the level is CPU-bound on the nvn-translate thread, and whether that thread runs on a prime core at full clock
+// (or the GPU is held down by the governor) was unmeasured (the Apple cycle counters behind "平均主频" read 0 here). Two cheap sources:
+// - dm_cpu_cur_khz(cpu): cpufreq/scaling_cur_freq of that core, re-read at most once a second per core (cached; -1 = unreadable, logged once). hle_nvn.c
+//   weights it by the translator's CPU time per submit (tsummary "翻译线程" line) and prints it as the main thread's average clock.
+// - once a second, on the presenting thread: kgsl gpuclk, devfreq cur_freq, gpu_busy_percentage (fallback gpubusy) and the current clock of every
+//   cpufreq cluster leader; dm_sysfs_window() hands the window's average / min / max to hle_nvn.c's 300-frame summary and starts a new window.
+// Cost: ~12 open/read/close a second. DM_SYSFS_STATS=0 turns the once-a-second reads off (the per-core cache stays).
+static _Atomic int g_cpu_khz[16]; static _Atomic int64_t g_cpu_khz_t[16]; static _Atomic int g_cpu_bad;
+static int sysfs_read(const char *path, char *buf, size_t n) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC); if (fd < 0) return -errno;
+    ssize_t r = read(fd, buf, n - 1); int e = errno; close(fd); if (r < 0) return -e; buf[r] = 0; return (int)r;
+}
+static int cpu_khz_read(int cpu) {
+    char p[96], b[32]; snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq", cpu);
+    int r = sysfs_read(p, b, sizeof b);
+    if (r <= 0) { if (!atomic_exchange(&g_cpu_bad, 1)) LOG("[perf] cpufreq: %s unreadable (errno %d): clocks stay unknown", p, -r); return -1; }
+    return atoi(b);
+}
+int dm_cpu_cur_khz(int cpu) {
+    if (cpu < 0 || cpu >= 16) return -1;
+    int64_t now = perf_now(), t = atomic_load_explicit(&g_cpu_khz_t[cpu], memory_order_relaxed);
+    if (t && now - t < 1000000000) return atomic_load_explicit(&g_cpu_khz[cpu], memory_order_relaxed);
+    int k = cpu_khz_read(cpu); atomic_store_explicit(&g_cpu_khz[cpu], k, memory_order_relaxed); atomic_store_explicit(&g_cpu_khz_t[cpu], now, memory_order_relaxed); return k;
+}
+static double sysfs_mhz(long long v) { return v > 10000000 ? v / 1e6 : v > 10000 ? v / 1e3 : (double)v; }   // Hz (kgsl), kHz (cpufreq) or MHz
+static struct { int on, leaders[16], nlead, gpu_bad[3]; double gsum, gmin, gmax, dsum, bsum, bmax, csum[16]; int gn, dn, bn, cn; } S;
+static void sysfs_tick(int64_t now) {
+    static int64_t last; if (S.on < 0 || (last && now - last < 1000000000)) return; last = now;
+    char b[64]; long long v;
+    if (!S.on) {   // first call: switch, cluster leaders, one log line with what is readable
+        const char *e = getenv("DM_SYSFS_STATS"); S.on = !(e && !atoi(e)); LOG("[perf] DM_SYSFS_STATS=%d (once-a-second gpuclk / devfreq / gpu_busy_percentage / cpufreq reads)", S.on);
+        if (!S.on) { S.on = -1; return; }
+        long n = sysconf(_SC_NPROCESSORS_CONF); if (n < 1) n = 1; if (n > 16) n = 16;
+        char l[256]; size_t o = 0;
+        for (int c = 0; c < n; c++) {
+            char p[96], rb[64]; int lead = 1; snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/cpufreq/related_cpus", c);
+            if (sysfs_read(p, rb, sizeof rb) > 0) lead = atoi(rb) == c;
+            if (lead && S.nlead < 16) S.leaders[S.nlead++] = c;
+        }
+        for (int i = 0; i < S.nlead && o < sizeof l; i++) {
+            char p[96], rb[32]; snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", S.leaders[i]);
+            o += (size_t)snprintf(l + o, sizeof l - o, " cpu%d(max %d MHz)", S.leaders[i], sysfs_read(p, rb, sizeof rb) > 0 ? atoi(rb) / 1000 : -1);
+        }
+        LOG("[perf] cpufreq cluster leaders:%s; scaling_cur_freq of cpu0 %d kHz", l, cpu_khz_read(0));
+        LOG("[perf] kgsl: gpuclk %s, devfreq/cur_freq %s, gpu_busy_percentage %s, gpubusy %s",
+            sysfs_read("/sys/class/kgsl/kgsl-3d0/gpuclk", b, sizeof b) > 0 ? "readable" : "unreadable", sysfs_read("/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq", b, sizeof b) > 0 ? "readable" : "unreadable",
+            sysfs_read("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage", b, sizeof b) > 0 ? "readable" : "unreadable", sysfs_read("/sys/class/kgsl/kgsl-3d0/gpubusy", b, sizeof b) > 0 ? "readable" : "unreadable");
+        S.gmin = 1e18;
+    }
+    if (sysfs_read("/sys/class/kgsl/kgsl-3d0/gpuclk", b, sizeof b) > 0 && (v = atoll(b)) > 0) { double m = sysfs_mhz(v); S.gsum += m; S.gn++; if (m < S.gmin) S.gmin = m; if (m > S.gmax) S.gmax = m; }
+    if (sysfs_read("/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq", b, sizeof b) > 0 && (v = atoll(b)) > 0) { S.dsum += sysfs_mhz(v); S.dn++; }
+    double busy = -1;
+    if (sysfs_read("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage", b, sizeof b) > 0) busy = atof(b);
+    else if (sysfs_read("/sys/class/kgsl/kgsl-3d0/gpubusy", b, sizeof b) > 0) { long long bu = 0, tot = 0; if (sscanf(b, "%lld %lld", &bu, &tot) == 2 && tot > 0) busy = 100.0 * (double)bu / (double)tot; }
+    if (busy >= 0) { S.bsum += busy; S.bn++; if (busy > S.bmax) S.bmax = busy; }
+    for (int i = 0; i < S.nlead; i++) { int k = cpu_khz_read(S.leaders[i]); if (k > 0) S.csum[i] += k / 1000.0; }
+    S.cn++;
+}
+// The readings since the previous call as one fragment for the 300-frame summary (hle_nvn.c); returns the number of once-a-second samples (0: none / off).
+int dm_sysfs_window(char *out, size_t cap) {
+    if (S.on <= 0 || !S.cn) { if (cap) out[0] = 0; return 0; }
+    size_t o = (size_t)snprintf(out, cap, "GPU kgsl gpuclk 平均/最小/最大 %.0f/%.0f/%.0f MHz（%d 次）、devfreq %.0f MHz、忙碌 平均/最大 %.0f/%.0f%%；CPU 簇当前频率（秒采样均值）:",
+        S.gn ? S.gsum / S.gn : -1.0, S.gn ? S.gmin : -1.0, S.gn ? S.gmax : -1.0, S.gn, S.dn ? S.dsum / S.dn : -1.0, S.bn ? S.bsum / S.bn : -1.0, S.bn ? S.bmax : -1.0);
+    for (int i = 0; i < S.nlead && o < cap; i++) o += (size_t)snprintf(out + o, cap - o, " cpu%d %.0f", S.leaders[i], S.csum[i] / S.cn);
+    int n = S.cn; S.gsum = S.dsum = S.bsum = S.bmax = S.gmax = 0; S.gmin = 1e18; S.gn = S.dn = S.bn = S.cn = 0; memset(S.csum, 0, sizeof S.csum); return n;
+}
+
 // ---------------- per present ----------------
 // Performance hints are skipped when DM_ADPF=0 or when the process runs under an ARM translation layer (LDPlayer /
 // emulators: libhoudini / libndk_translation bridge these platform calls and crash in them); real devices keep them.
@@ -255,6 +325,7 @@ static int perf_off(void) {
     return off;
 }
 void dm_aperf_present(ANativeWindow *w, float marker_vote) {
+    sysfs_tick(perf_now());   // [ETERNAL][measure] once a second; before perf_off(): plain sysfs reads are safe under a translation layer
     if (perf_off()) return;
     double period = dm_present_period();
     int64_t p = period > 0 && period < 1 ? (int64_t)(period * 1e9) : 16666667, t = perf_now();

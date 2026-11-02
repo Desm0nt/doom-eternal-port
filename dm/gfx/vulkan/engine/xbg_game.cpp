@@ -1163,7 +1163,18 @@ void perf_frame(){
         // per counter whenever calls or time went back; such a window is marked reset=1 (it covers only the time since).
         static uint64_t seen_gen=0;const bool reset=seen_gen!=timing_gen;if(reset){for(auto &b:perf_timing_before)b=XbgCpuTiming::Counter{};seen_gen=timing_gen;}
         char line[1024];int at=snprintf(line,sizeof(line),"NVN PERF parts_ms_per_frame timed=%llu reset=%d",(unsigned long long)perf_timed_frames,int(reset));
-        for(unsigned i=0;i<XbgCpuTiming::Count && at<int(sizeof(line))-48;i++){const auto &c=timing.counters[i];if(c.calls<perf_timing_before[i].calls || c.exclusive_ns<perf_timing_before[i].exclusive_ns)perf_timing_before[i]=XbgCpuTiming::Counter{};uint64_t ns=c.exclusive_ns-perf_timing_before[i].exclusive_ns,calls=c.calls-perf_timing_before[i].calls;at+=snprintf(line+at,sizeof(line)-at," %s=%.2f/%.1f",names[i],double(ns)/1e6/tf,double(calls)/tf);perf_timing_before[i]=c;}
+        uint64_t tot_calls=0;
+        for(unsigned i=0;i<XbgCpuTiming::Count && at<int(sizeof(line))-48;i++){const auto &c=timing.counters[i];if(c.calls<perf_timing_before[i].calls || c.exclusive_ns<perf_timing_before[i].exclusive_ns)perf_timing_before[i]=XbgCpuTiming::Counter{};uint64_t ns=c.exclusive_ns-perf_timing_before[i].exclusive_ns,calls=c.calls-perf_timing_before[i].calls;tot_calls+=calls;at+=snprintf(line+at,sizeof(line)-at," %s=%.2f/%.1f",names[i],double(ns)/1e6/tf,double(calls)/tf);perf_timing_before[i]=c;}
+        // [ETERNAL][measure] A0: what the sampling itself costs per frame of the window (2 clock reads per scope call x the measured clock read, spread over all frames),
+        // so a device run shows it stays under ~0.2 ms. With the default sample (32, no marker / env) a window over DM_GFX_PERF_BUDGET_US (default 200; 0 = never adapt) doubles
+        // the interval up to 64: 6000 draws x ~25 scopes at 32 would otherwise cost ~0.3 ms/frame. Switches: marker gfx-perf-sample / DM_GFX_PERF_SAMPLE (explicit = fixed).
+        {static double clk_ns=0;static long budget_us=-1;static bool autosample=false;
+         if(clk_ns==0){uint64_t t0=timing_clock(),x=0;for(int k=0;k<2000;k++)x+=timing_clock();clk_ns=std::max(1.0,double(timing_clock()-t0)/2000.0);(void)x;
+            const char *b=getenv("DM_GFX_PERF_BUDGET_US");budget_us=b?atol(b):200;autosample=perf_sample==32 && !getenv("DM_GFX_PERF_SAMPLE") && budget_us>0;
+            xbg_logf("NVN perf sample cost model: clock read %.0f ns, DM_GFX_PERF_BUDGET_US=%ld adapt=%d (sample %u)",clk_ns,budget_us,int(autosample),perf_sample);}
+         const double est=double(tot_calls)*2.0*clk_ns/1e6/f;
+         at+=snprintf(line+at,sizeof(line)-at," sample=%u est_cost_ms=%.3f",perf_sample,est);
+         if(autosample && perf_sample && perf_sample<64 && est*1000.0>double(budget_us)){perf_sample*=2;xbg_logf("NVN perf sample interval -> %u (estimated %.3f ms/frame over DM_GFX_PERF_BUDGET_US=%ld)",perf_sample,est,budget_us);}}
         xbg_logf("%s",line);
     }
     xbg_logf("NVN PERF storage_snapshots_per_frame=%.1f union_mb_per_frame=%.2f",storage_snap_count/f,storage_pages.size()*4096.0/1048576.0/tf);storage_pages.clear();storage_snap_count=0;
@@ -7704,6 +7715,14 @@ static void draw_profile_poll(){
     static int state=-1;static unsigned long long from=0,mind=0;static unsigned frames=0;static bool desc=false;static uint64_t last_draws=0;
     if(state<0){state=0;const char *e=getenv("DM_GFX_DRAW_PROFILE");if(e && *e && *e!='0'){char mode[16]={0};int n=sscanf(e,"%llu %u %llu %15s",&from,&frames,&mind,mode);
         if(n>=2 && frames>=1 && frames<=60){state=1;desc=!strcmp(mode,"desc");xbg_logf("NVN DM_GFX_DRAW_PROFILE from=%llu frames=%u min_draws=%llu mode=%s",from,frames,mind,desc?"desc":"draw");}}}
+    // [ETERNAL][measure] A0: runtime marker gfx-draw-profile (next to the other gfx-* markers, polled every 30 presents until armed, removed when read), content = the
+    // DM_GFX_DRAW_PROFILE value "<from_present> <frames> [min_draws] [desc]" or empty / "1" for "0 20 500" (the first 20 frames with >= 500 draws): a device run arms the live profile
+    // by `echo "0 20 2000" > <markers>/gfx-draw-profile` while the game runs, no restart. The env still wins when it was set at start.
+    if(state==0){static uint64_t tk=0;if(((++tk)%30)==0){std::string dir=cfg.shader_directory;size_t cut=dir.find_last_of('/');if(cut!=std::string::npos)dir.resize(cut);
+        const std::string mk=dir+"/gfx-draw-profile";if(FILE *t=fopen(mk.c_str(),"rb")){char buf[128]={};size_t n=fread(buf,1,sizeof(buf)-1,t);fclose(t);remove(mk.c_str());(void)n;char mode[16]={0};
+            int k=sscanf(buf,"%llu %u %llu %15s",&from,&frames,&mind,mode);if(k<2){from=0;frames=20;mind=500;mode[0]=0;}
+            if(frames>=1 && frames<=60){state=1;desc=!strcmp(mode,"desc");xbg_logf("NVN DM_GFX_DRAW_PROFILE (marker gfx-draw-profile) from=%llu frames=%u min_draws=%llu mode=%s",from,frames,mind,desc?"desc":"draw");}
+            else xbg_logf("NVN gfx-draw-profile marker rejected: frames must be 1..60 (got '%s')",buf);}}}
     if(state!=1)return;const uint64_t d=stats.draws.load(),fd=d-last_draws;last_draws=d;
     if(stats.presents.load()<from || fd<mind)return;
     state=2;int r=desc?xbg_game_profile_descriptor_live(frames):xbg_game_profile_draw_live(frames);xbg_logf("NVN DM_GFX_DRAW_PROFILE armed at present=%llu frame_draws=%llu result=%d",(unsigned long long)stats.presents.load(),(unsigned long long)fd,r);

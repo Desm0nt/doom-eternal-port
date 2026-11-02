@@ -289,7 +289,12 @@ JNIEXPORT jint JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeStart(JNIEnv *env
     // 必误一次垂直同步。测量时用标记打开。
     // No NVN PERF parts timing (the engine's gfx-perf-sample; a marker file still wins): a timed frame took ~4 ms more of the
     // render thread and missed its vsync in the camp, one hitch every 32 frames. Measurement runs turn it on with the marker.
+#ifdef DM_GAME_ETERNAL
+    // [ETERNAL][measure] Eternal: leave the engine's default (time 1 frame in 32, adaptive up to 64 to stay under DM_GFX_PERF_BUDGET_US) so every device log carries
+    // NVN PERF parts_ms_per_frame / desc_ns_per_frame; DM_GFX_PERF_SAMPLE=0 / the marker still turn it off.
+#else
     setenv("DM_GFX_PERF_SAMPLE", "0", 0);
+#endif
     // 客体主线程的短等待先自旋至多 30 µs 再睡（HLE 的 DM_HLE_SPIN_US）：D2R 主线程每帧约 45 次短暂地等工作线程持有的锁。
     // The guest main thread spins up to 30 us before a wait sleeps (the HLE's DM_HLE_SPIN_US): D2R's main thread waits ~45
     // times a frame, briefly, on locks its job workers hold.

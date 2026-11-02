@@ -51,6 +51,10 @@
 #endif
 #include <assert.h>
 #include <stdatomic.h>
+#ifdef __ANDROID__
+#include <sched.h>
+int sched_getcpu(void);   // [ETERNAL][measure] bionic declares it only under _GNU_SOURCE (translation thread core histogram)
+#endif
 #include <sys/mman.h>
 #include <sys/stat.h>
 
@@ -1247,10 +1251,26 @@ static int g_x_sync; static pthread_t g_x_thr; static mach_port_t g_x_port;   //
 // [ETERNAL][cpu-pin] vulkan_present.cpp: re-pin the translation thread at the start of every submit (DM_PIN_KICK, default on) and register it for DM_PIN_TRACE. Weak: absent builds skip it.
 void dm_pin_kick(void) __attribute__((weak)); void dm_pin_translator_start(void) __attribute__((weak));
 #endif
+#ifdef __ANDROID__
+// [ETERNAL][measure] A0: where the translation thread runs and at what clock. Per submit: the core it finished on (sched_getcpu), a migration if it
+// started elsewhere, the CPU time it used there; dm_cpu_cur_khz (perf_android.c, re-read at most once a second per core) weights into an average clock
+// (the Apple cycle counters behind "平均主频" read 0 on Android). Written by the translation thread only, read by tsummary (every 300 frames).
+int dm_cpu_cur_khz(int cpu) __attribute__((weak)); int dm_sysfs_window(char *out, size_t cap) __attribute__((weak));
+#define XCORES 16
+static _Atomic uint64_t g_xc_n[XCORES], g_xc_ns[XCORES], g_xc_mig, g_xc_fw, g_xc_fwns;
+static void xlat_core_note(int c0, uint64_t dc) {
+    int c1 = sched_getcpu(); if (c1 < 0 || c1 >= XCORES) c1 = XCORES - 1;
+    atomic_fetch_add_explicit(&g_xc_n[c1], 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_xc_ns[c1], dc, memory_order_relaxed);
+    if (c0 != c1) atomic_fetch_add_explicit(&g_xc_mig, 1, memory_order_relaxed);
+    int k = dm_cpu_cur_khz ? dm_cpu_cur_khz(c1) : -1;
+    if (k > 0) { atomic_fetch_add_explicit(&g_xc_fw, (uint64_t)k * dc, memory_order_relaxed); atomic_fetch_add_explicit(&g_xc_fwns, dc, memory_order_relaxed); }
+}
+#endif
 static void x_submit(const uint64_t *h, int n, uint64_t sub, uint64_t host) {
     mtl_host_apply(host);
 #ifdef __ANDROID__
     if (dm_pin_kick) dm_pin_kick();   // HyperOS hands the mask back within about a frame, so the once-per-present check left a whole frame on the mid cores | HyperOS resets the mask within a frame; the once-per-present check left whole frames on mid cores
+    int xcpu0 = sched_getcpu();   // [ETERNAL][measure] the core this submit started on (after the re-pin)
 #endif
 #ifdef __OHOS__
     { void front_pin_check(void); front_pin_check(); }   // 系统改回可用核就再绑 | re-pin if the system changed the allowed cores
@@ -1269,6 +1289,9 @@ static void x_submit(const uint64_t *h, int n, uint64_t sub, uint64_t host) {
     XTRACE_COUNT("dm-x-submit-cpu-us", c0 && c1 >= c0 ? (int64_t)(dc / 1000) : -1);
     atomic_fetch_add(&g_cum_sub_cyc, y1 - y0); atomic_fetch_add(&g_cum_sub_sys_ns, thr_sys_ns() - s0); atomic_fetch_add(&g_cum_sub_wall_ns, dw);
     atomic_fetch_add(&g_sub_cpu_ns, dc); atomic_fetch_add(&g_cum_sub_cpu_ns, dc);
+#ifdef __ANDROID__
+    xlat_core_note(xcpu0, dc);
+#endif
     atomic_fetch_add(&g_sub_instr, di); atomic_fetch_add(&g_cum_sub_instr, di);
 }
 static void x_run(const xjob *j, uint64_t job) {
@@ -1682,6 +1705,23 @@ static void tsummary(uint64_t frame) {
                     oky ? yi.pth_curpri : -1, oky ? yi.pth_priority : -1, oky ? yi.pth_policy : -1, (unsigned)yq); } }
 #endif
         py = cy; pk = ck; pw = cw; }
+#ifdef __ANDROID__
+      { static uint64_t sn[XCORES], sns[XCORES], smig, sfw, sfwns, swall; uint64_t n_[XCORES], ns_[XCORES], mig = atomic_load(&g_xc_mig), fw = atomic_load(&g_xc_fw), fwns = atomic_load(&g_xc_fwns), wall = atomic_load(&g_cum_sub_wall_ns);   // [ETERNAL][measure] A0
+        uint64_t tn = 0, tns = 0; for (int i = 0; i < XCORES; i++) { n_[i] = atomic_load(&g_xc_n[i]); ns_[i] = atomic_load(&g_xc_ns[i]); tn += n_[i] - sn[i]; tns += ns_[i] - sns[i]; }
+        if (pf && frame > pf && tn) {
+          double nf = (double)(frame - pf); char cores[160]; size_t o = 0; cores[0] = 0;
+          for (int k = 0; k < 4; k++) {   // the four cores that carried most of its CPU time
+            int best = -1; uint64_t bu = 0; for (int i = 0; i < XCORES; i++) { uint64_t u = ns_[i] - sns[i]; if (u > bu) { bu = u; best = i; } }
+            if (best < 0 || bu * 200 < tns) break;
+            o += (size_t)snprintf(cores + o, sizeof cores - o, " cpu%d %.0f%%", best, 100.0 * (double)bu / (double)tns); sns[best] = ns_[best];   // (sns is rewritten below)
+          }
+          char sy[300]; sy[0] = 0; int sn_ = dm_sysfs_window ? dm_sysfs_window(sy, sizeof sy) : 0;
+          LOG("[nvn] 翻译线程 至帧 %llu：每帧 CPU %.2f ms（CLOCK_THREAD_CPUTIME_ID）/ 墙钟 %.2f ms、CPU/墙钟 %.0f%%，每帧提交 %.1f 次、迁移核心 %.2f 次；落核（按 CPU 时间）:%s；平均主频 %.0f MHz（cpufreq 每核每秒读一次，按 CPU 时间加权）；%s", (unsigned long long)frame,
+              (cc - pc) / 1e6 / nf, (wall - swall) / 1e6 / nf, wall > swall ? 100.0 * (double)(cc - pc) / (double)(wall - swall) : 0, (double)tn / nf, (double)(mig - smig) / nf, cores,
+              fwns > sfwns ? (double)(fw - sfw) / (double)(fwns - sfwns) / 1000.0 : -1.0, sn_ ? sy : "sysfs 读数关闭 / 不可读");
+        }
+        for (int i = 0; i < XCORES; i++) { sn[i] = n_[i]; sns[i] = ns_[i]; } smig = mig; sfw = fw; sfwns = fwns; swall = wall; }
+#endif
       pi = ci; pc = cc; pd = dr_; pf = frame; }
     uint64_t up, re, fa, pr; mtl_pkg_stats(&up, &re); nvn_dirty_stats(&fa, &pr);
     LOG("[nvn] 预排布贴图 首传 %llu 张、池内容变化重传 %llu 次；写保护缺页 %llu 次、宿主写前解保护 %llu 页；漏检 %llu（累计）", up, re, fa, pr, mtl_pkg_miss());
@@ -1993,7 +2033,11 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     dump_frame();
     if (g_frame % TWIN == 0) tsummary(g_frame);
     { static uint64_t pc, py, pf; uint64_t i_, y_, c_ = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); thr_counts(&i_, &y_);   // 主线程（游戏线程）的每帧 CPU 与平均主频：与「翻译细项」行的翻译线程对照，分「整机降频」还是「翻译线程被放小核」 | Per-frame CPU and average clock of the main (game) thread: compared with the translation thread on the "translation detail" line, to tell "whole-chip downclocking" from "translation thread placed on an efficiency core"
-      if (g_frame % TWIN == 0) { if (pf && g_frame > pf && c_ > pc) LOG("[nvn] 主线程 至帧 %llu：每帧 CPU %.2f ms，平均主频 %.2f GHz（周期 / CPU 时间）", g_frame, (c_ - pc) / 1e6 / (double)(g_frame - pf), (double)(y_ - py) / (double)(c_ - pc)); pc = c_; py = y_; pf = g_frame; } }
+      if (g_frame % TWIN == 0) { if (pf && g_frame > pf && c_ > pc) { double gh = (double)(y_ - py) / (double)(c_ - pc); const char *src = "周期 / CPU 时间";
+#ifdef __ANDROID__
+          if (y_ == py && dm_cpu_cur_khz) { int k = dm_cpu_cur_khz(sched_getcpu()); if (k > 0) { gh = k / 1e6; src = "当前核 cpufreq，无周期计数器"; } }   // [ETERNAL][measure] A0: the cycle counters read 0 on Android
+#endif
+          LOG("[nvn] 主线程 至帧 %llu：每帧 CPU %.2f ms，平均主频 %.2f GHz（%s）", (unsigned long long)g_frame, (c_ - pc) / 1e6 / (double)(g_frame - pf), gh, src); } pc = c_; py = y_; pf = g_frame; } }
     { xjob j = {XJ_FRAME}; j.frame = g_frame; j.period = present_period(o) / 1e9; x_push(&j); }   // 帧号随队列生效（见翻译队列说明） | The frame number takes effect in queue order (see the translation queue notes)
     // 真机语义：出图只入队、立即返回；本帧显示时刻按节拍器排，该贴图到「显示时刻 + 一个周期」才可再获取（阻塞在 AcquireTexture）
     // Real-device semantics: present only enqueues and returns immediately; this frame's display time is scheduled by the pacer, and the texture can be acquired again only at "display time + one period" (blocking in AcquireTexture)
