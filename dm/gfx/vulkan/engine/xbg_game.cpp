@@ -608,7 +608,7 @@ std::unordered_set<uint64_t> storage_pages;uint64_t storage_snap_count=0;
 namespace wtrack{extern uint64_t copied_bytes,dirty_pages,mismatches,fallbacks;}
 extern std::atomic<uint64_t> memo_epoch,buffer_memo_epoch;extern uint64_t key_diff[14];extern uint64_t memo_bump[5];extern uint64_t xmemo_hits,xmemo_drops;struct PinRef{VkDescriptorSetLayout layout;uint32_t refs;};extern std::unordered_map<VkDescriptorSet,PinRef> memo_pinned[2];
 extern bool pipe_stats;   // [perf4, from DOOM 2016 port] warm builds capture statistics too (DM_GFX_PIPE_STATS)
-extern uint64_t desc_stale[9],desc_variant_hits,desc_variant_new,desc_memo_cold;extern bool desc_reuse();   // [ETERNAL] descriptor memo stale causes (DM_GFX_DESC_REUSE)
+extern uint64_t desc_stale[9],desc_variant_hits,desc_variant_new,desc_memo_cold;extern bool desc_reuse();extern uint64_t desc_stream_gen[2];   // [ETERNAL] descriptor memo stale causes (DM_GFX_DESC_REUSE)
 extern uint64_t memo_front_hits;extern uint64_t desc_memo_hits,desc_memo_misses,desc_memo_why[6],desc_ns[6],noload_passes,img_cache_hits,img_cache_misses,noload_why[8],binds_skipped,set_binds,set_bind_offsets,set_binds_offsets_only,offset_changes[10],offset_changed_at[32];
 namespace warm{extern uint64_t hits,creates,create_ns,create_max_ns;extern std::atomic<uint64_t> built,failed,build_ns,async_built,async_skips,compiled;extern bool async_on;void flush();void register_module(VkShaderModule m,const std::string &key);
     extern bool keep_rewritten;bool take_rewritten(const std::string &key,std::vector<uint32_t> &out);}
@@ -948,7 +948,8 @@ Slot &recording_slot(){
          s.guard.clear();if(o.pending && xview_guard && !ab_off("xguard"))s.guard.swap(s.viewed);s.viewed.clear();s.pro_ops.clear();s.pro_images.clear();s.pro_desw.clear();}   // [ETERNAL] pro_desw: gpudesw
         // Pending writebacks still read this slot's readback arena; finish them before trimming.
         for(auto &w:pending_writebacks)if(w.slot==&s){++perf.why_slot;resolve_pending();break;}
-        s.stream.trim();s.readback.keep_chunks=s.guard.empty()?1:s.readback.chunks.size();s.readback.trim();
+        {const size_t sc=s.stream.chunks.size();s.stream.trim();if(s.stream.chunks.size()!=sc)++desc_stream_gen[slot_index];}   // [ETERNAL] a destroyed stream chunk may come back under the same VkBuffer handle: DM_GFX_DESC_REUSE variants of this slot older than that are dropped
+        s.readback.keep_chunks=s.guard.empty()?1:s.readback.chunks.size();s.readback.trim();
         if(texel_memo_enabled && (slot_serial&15)<2)texel_evict(slot_index,false);   // this slot's copies: its previous submission retired
         if(!s.cmd){if(slot_pools_enabled){VkCommandPoolCreateInfo cp{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};cp.queueFamilyIndex=cfg.queue_family;VK(vkCreateCommandPool(cfg.device,&cp,nullptr,&s.pool));}
             VkCommandBufferAllocateInfo a{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};a.commandPool=s.pool?s.pool:command_pool;a.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;a.commandBufferCount=1;VK(vkAllocateCommandBuffers(cfg.device,&a,&s.cmd));}
@@ -4052,7 +4053,7 @@ void upgrade_mutable(Image &im,VkFormat want){
     xbg_logf("NVN mutable upgrade serial=%llu fmt=%d listed_formats=%zu %ux%ux%u levels=%u layers=%u copied=%d total=%llu",(unsigned long long)im.source.serial,int(im.fmt),im.view_formats.size(),im.width,im.height,im.depth,im.levels,im.layers,int(copied),(unsigned long long)mutable_upgrades);
 }
 struct DescMemo{const LayoutEntry *entry;VkDescriptorSet set;VkPipelineLayout pipeline_layout;std::vector<uint32_t> dynamic_offsets;std::vector<MemoImage> images;struct Dyn{uint64_t order;VkBuffer buffer;uint32_t offset;bool uniform;uint8_t src=0,ns=0,bank=0;};std::vector<Dyn> dyn;bool persistent=false;std::vector<std::pair<uint64_t,const void*>> tex_ids;struct Stor{uint64_t base,bytes;VkBuffer buffer;VkDeviceSize offset;};std::vector<Stor> stor;
-    struct Texel{const RegisteredTexture *record;uint64_t revision,base,bytes,gen;uint32_t format;};std::vector<Texel> texel;uint64_t checked_gen=0;size_t reserve=0;};   // checked_gen: memo_check_gen at its last passed image checks   // texel: resident uniform texel buffers (texel_acquire)
+    struct Texel{const RegisteredTexture *record;uint64_t revision,base,bytes,gen;uint32_t format;};std::vector<Texel> texel;uint64_t checked_gen=0;size_t reserve=0;uint64_t vgen=0;};   // vgen: DM_GFX_DESC_REUSE variant, desc_stream_gen+1 when stored; checked_gen: memo_check_gen at its last passed image checks   // texel: resident uniform texel buffers (texel_acquire)
 struct DynUbo{uint64_t order,address;size_t copy;};
 // Cross-frame memo (Claude C147): the memo lives per frame slot and survives submits. An entry is persistent when its set
 // holds no per-frame snapshot except dynamic uniform buffers (re-snapshotted on every hit, only the offset moves) and the
@@ -4077,7 +4078,7 @@ std::vector<MemoImage> desc_memo_images;std::vector<DescMemo::Dyn> desc_memo_dyn
 // are other VkBuffers than the entry's (the uniform blocks of one shader+texture key land in different zero-copy backings or arena chunks)
 // used to be erased and rebuilt. Now the entry stays and a variant is stored under key + the buffers' handles; a later draw with the same
 // buffers finds that variant. The set is the one a rebuild would write (same buffers, offsets from the fresh snapshots), so rendering is unchanged.
-uint64_t desc_stale[9]={},desc_variant_hits=0,desc_variant_new=0,desc_memo_cold=0;int desc_reuse_on=-1;
+uint64_t desc_stale[9]={},desc_variant_hits=0,desc_variant_new=0,desc_memo_cold=0,desc_stream_gen[2]={};int desc_reuse_on=-1;
 bool desc_reuse(){if(desc_reuse_on<0){const char *e=getenv("DM_GFX_DESC_REUSE");desc_reuse_on=e?atoi(e)!=0:1;xbg_logf("NVN descriptor memo variants DM_GFX_DESC_REUSE=%d",desc_reuse_on);}return desc_reuse_on>0;}
 int memo_simg_on=-1;uint64_t memo_simg_hits=0;   // [perf3] DM_GFX_MEMO_SIMG (default 0): memoize sets with storage images
 inline bool memo_simg(){if(memo_simg_on<0){const char *e=getenv("DM_GFX_MEMO_SIMG");memo_simg_on=e?atoi(e)!=0:1;   /* default on since 28.10: heavy scenes 27.5 -> 34.8 fps with GS_PASSTHRU */xbg_logf("NVN descriptor memo of storage-image sets DM_GFX_MEMO_SIMG=%d",memo_simg_on);}return memo_simg_on>0;}
@@ -4864,7 +4865,7 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
                         for(auto &d:hit->second.dyn){if(!d.uniform){if(d.src==XBG_SOURCE_SUPPORT || d.src==XBG_SOURCE_DRIVER0 || d.src==XBG_SOURCE_DRIVER2){Buffer &blk=d.src==XBG_SOURCE_SUPPORT?support_block():driver_block(d.ns,d.bank);key2.push_back(uint64_t(uintptr_t(blk.buffer)));}continue;}
                             key2.push_back(fi<fresh.size()?uint64_t(uintptr_t(fresh[fi].second.buffer)):0);++fi;}}
                     auto h2=desc_memo.find(key2);
-                    if(h2!=desc_memo.end()){++desc_stale[dc==2?1:0];hit=h2;dc=dyn_check(h2->second);store_key=&key2;via_variant=dc==0;}   // a variant that is stale itself is replaced below
+                    if(h2!=desc_memo.end()){++desc_stale[dc==2?1:0];hit=h2;dc=dyn_check(h2->second);if(dc==0 && h2->second.vgen!=desc_stream_gen[slot_index]+1)dc=3;store_key=&key2;via_variant=dc==0;}   // a variant that is stale itself is replaced below
                     else if(memo_pinned[slot_index].size()<4096 && desc_memo.size()<8192){++desc_stale[dc==2?1:0];keep_hit=true;store_key=&key2;dc=-1;}}
                 DescMemo &m=hit->second;bool same=dc==0;int cause=dc==1?0:dc==2?1:-1;
                 // 每个缓存项均核注册版本（包括 view）和存活图像；仅重建失效项。
@@ -4921,7 +4922,7 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
         if(dm.persistent){unsigned si=slot_index;VkDescriptorSetLayout lay=out.entry->layout;
             auto pin=memo_pinned[si].find(out.set);if(pin!=memo_pinned[si].end())++pin->second.refs;
             else{auto &u=slots[si].used_sets[lay];for(size_t i=0;i<u.size();i++)if(u[i]==out.set){u[i]=u.back();u.pop_back();break;}memo_pinned[si].emplace(out.set,PinRef{lay,1});}}
-        bool local=!dm.persistent;if(store_key!=&key)++desc_variant_new;if(desc_memo.emplace(*store_key,std::move(dm)).second && local)++desc_memo_local[slot_index];++memo_mod_gen;}
+        bool local=!dm.persistent;if(store_key!=&key){++desc_variant_new;dm.vgen=desc_stream_gen[slot_index]+1;}if(desc_memo.emplace(*store_key,std::move(dm)).second && local)++desc_memo_local[slot_index];++memo_mod_gen;}
 }
 void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCOPE(Descriptor);DescriptorRoot descriptor_measurement(&cpu_scope);
     // Uniform buffers use dynamic offsets (when the set fits the device limit) so per-draw constants do not change set contents.
