@@ -623,8 +623,8 @@ constexpr unsigned slot_max=3;   // [DOOM r1] frame slots allocated; slot_count 
 namespace wtrack{extern uint64_t copied_bytes,dirty_pages,mismatches,fallbacks;}
 extern std::atomic<uint64_t> memo_epoch,buffer_memo_epoch;extern uint64_t key_diff[14];extern uint64_t memo_bump[5];extern uint64_t xmemo_hits,xmemo_drops;struct PinRef{VkDescriptorSetLayout layout;uint32_t refs;};extern std::unordered_map<VkDescriptorSet,PinRef> memo_pinned[slot_max];
 extern bool pipe_stats;   // [perf4, from DOOM 2016 port] warm builds capture statistics too (DM_GFX_PIPE_STATS)
-extern uint64_t desc_stale[9],desc_variant_hits,desc_variant_new,desc_memo_cold;extern bool desc_reuse();extern uint64_t desc_stream_gen[3];   // [ETERNAL] descriptor memo stale causes (DM_GFX_DESC_REUSE)
-extern uint64_t memo_front_hits;extern uint64_t desc_memo_hits,desc_memo_misses,desc_memo_why[6],desc_ns[6],noload_passes,img_cache_hits,img_cache_misses,noload_why[8],binds_skipped,set_binds,set_bind_offsets,set_binds_offsets_only,offset_changes[10],offset_changed_at[32];
+extern bool memo_bindless();extern uint64_t desc_stale[9],desc_variant_hits,desc_variant_new,desc_memo_cold;extern bool desc_reuse();extern uint64_t desc_stream_gen[3];   // [ETERNAL] descriptor memo stale causes (DM_GFX_DESC_REUSE)
+extern uint64_t memo_front_hits;extern uint64_t desc_memo_hits,desc_memo_misses,desc_memo_why[12],memo_bl[6],desc_ns[6],noload_passes,img_cache_hits,img_cache_misses,noload_why[8],binds_skipped,set_binds,set_bind_offsets,set_binds_offsets_only,offset_changes[10],offset_changed_at[32];
 namespace warm{extern uint64_t hits,creates,create_ns,create_max_ns;extern std::atomic<uint64_t> built,failed,build_ns,async_built,async_skips,compiled;extern bool async_on;void flush();void register_module(VkShaderModule m,const std::string &key);
     extern bool keep_rewritten;bool take_rewritten(const std::string &key,std::vector<uint32_t> &out);
     extern bool compute_on,compute_reuse;extern uint64_t cs_hits,cs_creates,cs_create_ns,cs_create_max_ns;extern std::atomic<uint64_t> cs_built;void tick(uint64_t presents);}   // [ETERNAL] compute warm-up (DM_GFX_WARM_COMPUTE), periodic list flush
@@ -1187,7 +1187,7 @@ void perf_frame(){
     if(vcache::enabled){xbg_logf("NVN PERF vcache hits=%.1f (%.2fMB) fills=%.1f (%.2fMB) refills=%.2f volatile=%llu untracked=%llu flushes=%llu entries=%zu arena=%.1fMB pools=%d",vcache::hits/f,vcache::hit_bytes/1048576.0/f,vcache::fills/f,vcache::fill_bytes/1048576.0/f,vcache::refills/f,(unsigned long long)vcache::volatiles,(unsigned long long)vcache::untracked,(unsigned long long)vcache::flushes,vcache::live(),vcache::arena_bytes()/1048576.0,[]{int live=0,used=0;uint64_t adds=0;if(nvn_dirty_slot_stats)nvn_dirty_slot_stats(&live,&used,&adds);return used;}());vcache::hits=vcache::hit_bytes=vcache::fills=vcache::fill_bytes=vcache::refills=0;}
     {static uint64_t pm=0,pe=0;xbg_logf("NVN PERF pipelines_new=%llu evicted=%llu warm_hits=%llu created=%llu create_ms=%.1f create_max_ms=%.1f warm_built=%llu warm_failed=%llu warm_ms=%.0f async_skips=%llu async_built=%llu",(unsigned long long)(pipeline_counts.misses-pm),(unsigned long long)(pipeline_counts.evictions-pe),(unsigned long long)warm::hits,(unsigned long long)warm::creates,warm::create_ns/1e6,warm::create_max_ns/1e6,(unsigned long long)warm::built.load(),(unsigned long long)warm::failed.load(),warm::build_ns.load()/1e6,(unsigned long long)warm::async_skips.exchange(0),(unsigned long long)warm::async_built.load());warm::hits=warm::creates=warm::create_ns=warm::create_max_ns=0;pm=pipeline_counts.misses;pe=pipeline_counts.evictions;}
     if(warm::cs_creates || warm::cs_hits){xbg_logf("NVN PERF warm_cs hits=%llu created=%llu create_ms=%.1f create_max_ms=%.1f built=%llu",(unsigned long long)warm::cs_hits,(unsigned long long)warm::cs_creates,warm::cs_create_ns/1e6,warm::cs_create_max_ns/1e6,(unsigned long long)warm::cs_built.load());warm::cs_hits=warm::cs_creates=warm::cs_create_ns=warm::cs_create_max_ns=0;}
-    xbg_logf("NVN PERF setcache ab=%d hits=%.1f misses=%.1f template=%.1f plain=%.1f memo_hits=%.1f memo_misses=%.1f memo_front=%.1f why=texel%.1f/simg%.1f/dm%.1f/dynbuf%.1f/store%.1f",int(ab_frame_on),set_cache_hits/f,set_cache_misses/f,template_updates/f,plain_updates/f,desc_memo_hits/f,desc_memo_misses/f,memo_front_hits/f,desc_memo_why[0]/f,desc_memo_why[1]/f,desc_memo_why[2]/f,desc_memo_why[3]/f,desc_memo_why[4]/f);desc_memo_hits=desc_memo_misses=memo_front_hits=0;for(auto &w:desc_memo_why)w=0;xbg_logf("NVN PERF keydiff shader%.0f pool%.0f ubo%.0f uaddr%.0f size%.0f vp%.0f alpha%.0f drv%.0f tex%.0f samp%.0f saddr%.0f same%.0f new%.0f len%.0f",key_diff[0]/tf,key_diff[1]/tf,key_diff[2]/tf,key_diff[3]/tf,key_diff[4]/tf,key_diff[5]/tf,key_diff[6]/tf,key_diff[7]/tf,key_diff[8]/tf,key_diff[9]/tf,key_diff[10]/tf,key_diff[11]/tf,key_diff[12]/tf,key_diff[13]/tf);for(auto &k:key_diff)k=0;   // per timed frame
+    xbg_logf("NVN PERF setcache ab=%d hits=%.1f misses=%.1f template=%.1f plain=%.1f memo_hits=%.1f memo_misses=%.1f memo_front=%.1f why=texel%.1f/simg%.1f/dm%.1f/dynbuf%.1f/store%.1f/default%.1f/slot%.1f/tslot%.1f/unstable%.1f/ssbo_local%.1f bindless=%d draws%.1f/hits%.1f/stored%.1f/hpeek%.1f/speek%.1f/zero%.1f hit_pct=%.0f",int(ab_frame_on),set_cache_hits/f,set_cache_misses/f,template_updates/f,plain_updates/f,desc_memo_hits/f,desc_memo_misses/f,memo_front_hits/f,desc_memo_why[0]/f,desc_memo_why[1]/f,desc_memo_why[2]/f,desc_memo_why[3]/f,desc_memo_why[4]/f,desc_memo_why[5]/f,desc_memo_why[6]/f,desc_memo_why[7]/f,desc_memo_why[9]/f,desc_memo_why[10]/f,int(memo_bindless()),memo_bl[0]/f,memo_bl[1]/f,memo_bl[2]/f,memo_bl[3]/f,memo_bl[4]/f,memo_bl[5]/f,100.0*desc_memo_hits/std::max<double>(1,double(desc_memo_hits+set_cache_hits+set_cache_misses)));desc_memo_hits=desc_memo_misses=memo_front_hits=0;for(auto &w:desc_memo_why)w=0;for(auto &w:memo_bl)w=0;xbg_logf("NVN PERF keydiff shader%.0f pool%.0f ubo%.0f uaddr%.0f size%.0f vp%.0f alpha%.0f drv%.0f tex%.0f samp%.0f saddr%.0f same%.0f new%.0f len%.0f",key_diff[0]/tf,key_diff[1]/tf,key_diff[2]/tf,key_diff[3]/tf,key_diff[4]/tf,key_diff[5]/tf,key_diff[6]/tf,key_diff[7]/tf,key_diff[8]/tf,key_diff[9]/tf,key_diff[10]/tf,key_diff[11]/tf,key_diff[12]/tf,key_diff[13]/tf);for(auto &k:key_diff)k=0;   // per timed frame
     // [ETERNAL] desc_memo_why[3] ("dynbuf") counts every stale hit; split by cause. stale = memo entries found by key but rejected, per frame:
     // ubo = dynamic uniform buffer VkBuffer/order, blk = support/driver block buffer, rev/ident/find = image record revision / texture identity / live image,
     // texel = resident texel copy, stbuf/stoff = read-only storage snapshot landed in another buffer / at another offset, fb = feedback-written image;
@@ -4017,6 +4017,7 @@ std::map<std::array<const void*,7>,LayoutEntry*> shader_layouts; // shader set -
 std::map<std::array<uint32_t,17>,VkSampler> sampler_cache;
 Arena static_arena; // never reset: immutable per-shader c1 constants
 std::map<std::pair<float,float>,Buffer> support_static; // support block per viewport size (contents depend on it only)
+Buffer zero_ssbo_static{};   // [ETERNAL] A3: the zero buffer of a UBO-addressed SSBO without a range (read-only shaders): one immutable buffer, so a memoized set may hold it across frames
 struct SamplerFastKey{std::array<uint32_t,11> w;bool operator==(const SamplerFastKey &o)const{return w==o.w;}};
 struct SamplerFastHash{size_t operator()(const SamplerFastKey &k)const{uint64_t h=1469598103934665603ull;for(uint32_t v:k.w){h^=v;h*=1099511628211ull;}return size_t(h);}};
 std::unordered_map<SamplerFastKey,VkSampler,SamplerFastHash> sampler_fast;
@@ -4030,7 +4031,7 @@ void clear_descriptor_caches(){
     sampler_fast.clear();pipeline_fast.clear();pipe_memo_valid=false;
     for(auto &l:layout_cache){if(l.second.tmpl)vkDestroyDescriptorUpdateTemplate(cfg.device,l.second.tmpl,nullptr);vkDestroyPipelineLayout(cfg.device,l.second.pipeline_layout,nullptr);vkDestroyDescriptorSetLayout(cfg.device,l.second.layout,nullptr);}layout_cache.clear();shader_layouts.clear();
     for(auto &x:sampler_cache)vkDestroySampler(cfg.device,x.second,nullptr);sampler_cache.clear();
-    static_arena.release();support_static.clear();
+    static_arena.release();support_static.clear();zero_ssbo_static=Buffer{};
 }
 VkDescriptorSet allocate_set(VkDescriptorSetLayout layout){
     Slot &s=recording_slot();
@@ -4377,7 +4378,7 @@ std::atomic<uint64_t> memo_epoch{1},buffer_memo_epoch{1};bool dyn_partial_enable
 // memo_mod_gen, which drops the front. A/B target memofront looks every key up.
 std::vector<uint64_t> memo_front_key;std::unordered_map<std::vector<uint64_t>,DescMemo,SetKeyHash>::iterator memo_front_it;
 uint64_t memo_mod_gen=1,memo_front_gen=0,memo_front_hits=0;unsigned memo_front_slot=~0u;
-uint64_t desc_ns[6]={};bool desc_memo_enabled=true;uint64_t desc_memo_hits=0,desc_memo_misses=0,desc_memo_why[6]={};
+uint64_t desc_ns[6]={};bool desc_memo_enabled=true;uint64_t desc_memo_hits=0,desc_memo_misses=0,desc_memo_why[12]={},memo_bl[6]={};   // [ETERNAL] why[5] default branch, [6] buffer slot>=16, [7] texture/sampler slot out of range, [9] a build not memoizable (unregistered id from a UBO handle), [10] a source-11 set that would be frame-local; memo_bl (A3): draws with a 9/10/11 key / hits / stores / handle peeks / ssbo peeks / zero-ssbo sets
 std::vector<MemoImage> desc_memo_images;std::vector<DescMemo::Dyn> desc_memo_dyn;bool desc_memo_recording=false;
 // [ETERNAL] DM_GFX_DESC_REUSE (default 1, behaviour-preserving): a memo entry found by key whose dynamic uniform / support / driver buffers
 // are other VkBuffers than the entry's (the uniform blocks of one shader+texture key land in different zero-copy backings or arena chunks)
@@ -4385,9 +4386,21 @@ std::vector<MemoImage> desc_memo_images;std::vector<DescMemo::Dyn> desc_memo_dyn
 // buffers finds that variant. The set is the one a rebuild would write (same buffers, offsets from the fresh snapshots), so rendering is unchanged.
 uint64_t desc_stale[9]={},desc_variant_hits=0,desc_variant_new=0,desc_memo_cold=0,desc_stream_gen[3]={};int desc_reuse_on=-1;
 bool desc_reuse(){if(desc_reuse_on<0){const char *e=getenv("DM_GFX_DESC_REUSE");desc_reuse_on=e?atoi(e)!=0:1;xbg_logf("NVN descriptor memo variants DM_GFX_DESC_REUSE=%d",desc_reuse_on);}return desc_reuse_on>0;}
+// [ETERNAL] DM_GFX_MEMO_BINDLESS (default 1, A3): sets of shaders whose texture / image handles (sources 9 / 10) and SSBO addresses (source 11) are
+// read from the game's uniform buffers are memoized too. The key holds the values those sources read at draw time (bindless::ubo_handle_peek /
+// ubo_storage, the functions the build calls), so an entry is only found for the set a rebuild would write; the entry's image / storage checks
+// run as for the TEXTURE / STORAGE sources. Unregistered ids (a later registration would change the set) are never stored; a zero-buffer SSBO set is frame-local.
+// 0 = the old behaviour (sources 9/10/11 are not memoized). Also doubles the memo size caps (many more distinct keys reach the memo).
+int memo_bindless_on=-1;bool memo_bindless(){
+#ifdef DM_GAME_ETERNAL
+    if(memo_bindless_on<0){const char *e=getenv("DM_GFX_MEMO_BINDLESS");memo_bindless_on=e?atoi(e)!=0:1;xbg_logf("NVN descriptor memo of UBO-addressed bindless sets DM_GFX_MEMO_BINDLESS=%d",memo_bindless_on);}return memo_bindless_on>0;
+#else
+    return false;
+#endif
+}
 int memo_simg_on=-1;uint64_t memo_simg_hits=0;   // [perf3] DM_GFX_MEMO_SIMG (default 0): memoize sets with storage images
 inline bool memo_simg(){if(memo_simg_on<0){const char *e=getenv("DM_GFX_MEMO_SIMG");memo_simg_on=e?atoi(e)!=0:1;   /* default on since 28.10: heavy scenes 27.5 -> 34.8 fps with GS_PASSTHRU */xbg_logf("NVN descriptor memo of storage-image sets DM_GFX_MEMO_SIMG=%d",memo_simg_on);}return memo_simg_on>0;}
-std::vector<DescMemo::Texel> desc_memo_texel;bool desc_memo_texel_fail=false;
+std::vector<DescMemo::Texel> desc_memo_texel;bool desc_memo_texel_fail=false,desc_memo_unstable=false,desc_memo_nopersist=false;   // [ETERNAL] unstable: the build used a result a later registration can change; nopersist: the set holds a per-frame zero buffer
 void descriptors_build(Descriptors &out,Commands &commands,bool compute);
 // [ETERNAL] Same-draw feedback: a draw sampling a subresource that it also writes as an attachment (capture: 10 D16 atlas copies,
 // rendertexcopy-like PS 5e82cd7b texelFetch -> gl_FragDepth with depthWrite 1; 4 RG16F draws, PS 9f136549, sampling the bound
@@ -4443,7 +4456,7 @@ unsigned dyn_mode_for(bool compute,bool *no_ubo=nullptr){unsigned all=0,vary=0;
     return all && all<=lim?1:(vary && vary<=lim && dyn_partial_enabled?2:0);}
 void memo_unpin_all(unsigned si){Slot &s=slots[si];for(auto &pn:memo_pinned[si])s.used_sets[pn.second.layout].push_back(pn.first);memo_pinned[si].clear();desc_memo_slot[si].clear();desc_memo_local[si]=0;++memo_mod_gen;}
 void memo_check_epoch(){unsigned si=slot_index;const uint64_t epoch=memo_epoch.load(),buffer_epoch=buffer_memo_epoch.load();
-    if(memo_slot_epoch[si]!=epoch || buffer_memo_slot_epoch[si]!=buffer_epoch || memo_pinned[si].size()>8192){
+    if(memo_slot_epoch[si]!=epoch || buffer_memo_slot_epoch[si]!=buffer_epoch || memo_pinned[si].size()>(memo_bindless()?16384u:8192u)){
         if(!desc_memo_slot[si].empty())++xmemo_drops;memo_unpin_all(si);memo_slot_epoch[si]=epoch;buffer_memo_slot_epoch[si]=buffer_epoch;}}
 // End of a submit for the recording slot: frame-local entries go (their snapshots are per submit); persistent ones stay.
 void desc_memo_reset(){img_cache.clear();
@@ -4606,9 +4619,13 @@ uint64_t handle_reads=0,handle_misses=0,ssbo_reads=0,ssbo_from_ubo=0,ssbo_from_p
 // a BindTexture handle afterwards: texture id = h & 0xfffff, sampler id = h >> 20. Type (flags bits 20..22):
 // 0 h = word, 1 h = word | sampler word, 2 h = word | sampler word << 20, 3 h = word | constant << 20 (sampler_slot = constant).
 // 0 (the null handle) when a word cannot be read.
-uint64_t ubo_handle(unsigned ns,const xbg_shader_binding &b,const char *key){
-    ++handle_reads;unsigned type=(b.flags>>20)&7;uint32_t t=0,s=0;bool ok=ubo_word(ns,b.slot,t);
+bool ubo_handle_peek(unsigned ns,const xbg_shader_binding &b,uint32_t &t){   // [ETERNAL] A3: the handle without counters or logs (the descriptor memo key); false = unreadable word, handle 0
+    unsigned type=(b.flags>>20)&7;uint32_t s=0;t=0;bool ok=ubo_word(ns,b.slot,t);
     switch(type){case 0:break;case 1:ok=ok && ubo_word(ns,b.sampler_slot,s);t|=s;break;case 2:ok=ok && ubo_word(ns,b.sampler_slot,s);t|=s<<20;break;case 3:t|=b.sampler_slot<<20;break;default:ok=false;}
+    return ok;
+}
+uint64_t ubo_handle(unsigned ns,const xbg_shader_binding &b,const char *key){
+    ++handle_reads;unsigned type=(b.flags>>20)&7;uint32_t t=0;bool ok=ubo_handle_peek(ns,b,t);
     if(!ok){++handle_misses;static unsigned told=0;
         if(told++<16){unsigned bank=b.slot>>16;const bool in=bank>=3 && bank-3<16;
             xbg_logf("NVN bindless: shader %s binding=%u source=%u handle type=%u slot=%#x sampler=%#x: uniform buffer word unreadable (bank %u address=%#llx size=%llu) -> null handle",
@@ -5296,6 +5313,7 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
     // perf_sample); a miss without tags skips the census. A/B target ktag tags every frame again.
     const bool tags=timing_now()!=nullptr || ab_off("ktag");
     bool ok=desc_memo_enabled && !compute && !capture.active && !provenance_file && g_ui_moff==0;
+    bool bl_key=false,bl_ssbo=false;   // [ETERNAL] A3: the key holds values read from game uniform buffers (sources 9/10/11)
     const std::vector<uint64_t> *store_key=&key;bool keep_hit=false;   // [ETERNAL] DM_GFX_DESC_REUSE: where the rebuilt entry goes / whether the stale one stays
     if(ok){CPU_SCOPE(Descriptor);
         static std::vector<DynUbo> dyn_ubos;dyn_ubos.clear();
@@ -5315,20 +5333,30 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
                 if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && shader.storage_writes.count(b.binding)){ok=false;++desc_memo_why[2];break;}
                 for(unsigned element=0;element<b.count;element++){unsigned slot=b.slot+element;
                     switch(b.source){
-                    case XBG_SOURCE_UNIFORM:case XBG_SOURCE_STORAGE:{if(slot>=16){ok=false;break;}auto r=b.source==XBG_SOURCE_UNIFORM?state.ub[ns][slot]:state.sb[ns][slot];
+                    case XBG_SOURCE_UNIFORM:case XBG_SOURCE_STORAGE:{if(slot>=16){ok=false;++desc_memo_why[6];break;}auto r=b.source==XBG_SOURCE_UNIFORM?state.ub[ns][slot]:state.sb[ns][slot];
                         if(UBO_DYN(dmode,b) && b.source==XBG_SOURCE_UNIFORM && r.address && r.size){size_t copy=std::min<size_t>(r.size,b.bytes?b.bytes:65536);key.push_back(copy);if(tags)ktag.push_back(2);dyn_ubos.push_back({(uint64_t(b.binding)<<32)|element,r.address,copy});} // address only moves the dynamic offset
                         else{key.push_back(r.address);key.push_back(r.size);if(tags){ktag.push_back(b.source==XBG_SOURCE_UNIFORM?3:10);ktag.push_back(4);}}break;}
                     case XBG_SOURCE_SUPPORT:key.push_back((uint64_t(uint32_t(state.viewport.width))<<32)|uint32_t(state.viewport.height));key.push_back(state.color.alpha_func);if(tags){ktag.push_back(5);ktag.push_back(6);}break;
                     case XBG_SOURCE_C1:break;
                     case XBG_SOURCE_DRIVER0:case XBG_SOURCE_DRIVER2:key.push_back(UBO_DYN(dmode,b)?uint64_t(0xD0D0+b.source):(b.source==XBG_SOURCE_DRIVER0?tex_gen[ns]:buf_gen[ns]));if(tags)ktag.push_back(7);break; // dynamic: block rebuilt from the current state on every hit (driver_block); otherwise its offset is baked into the set
-                    case XBG_SOURCE_TEXTURE:case XBG_SOURCE_IMAGE:{if(slot>=(b.source==XBG_SOURCE_IMAGE?16u:128u)){ok=false;break;}key.push_back(b.source==XBG_SOURCE_IMAGE?state.img[ns][slot]:state.tex[ns][slot]);if(tags)ktag.push_back(8);
-                        if(b.sampler_slot!=UINT32_MAX){if(b.sampler_slot>=128){ok=false;break;}key.push_back(state.samp[ns][b.sampler_slot]);if(tags)ktag.push_back(9);}break;}
-                    default:ok=false;}
+                    case XBG_SOURCE_TEXTURE:case XBG_SOURCE_IMAGE:{if(slot>=(b.source==XBG_SOURCE_IMAGE?16u:128u)){ok=false;++desc_memo_why[7];break;}key.push_back(b.source==XBG_SOURCE_IMAGE?state.img[ns][slot]:state.tex[ns][slot]);if(tags)ktag.push_back(8);
+                        if(b.sampler_slot!=UINT32_MAX){if(b.sampler_slot>=128){ok=false;++desc_memo_why[7];break;}key.push_back(state.samp[ns][b.sampler_slot]);if(tags)ktag.push_back(9);}break;}
+#ifdef DM_GAME_ETERNAL
+                    // [ETERNAL] A3 sources 9 / 10: the handle (texture | sampler << 20) the build reads from the game's uniform buffer. An unreadable word is the
+                    // build's null handle 0 whatever the cause, so one sentinel stands for all of them. The texture pool / sampler pool are in the key above.
+                    case XBG_SOURCE_TEXTURE_UBO:case XBG_SOURCE_IMAGE_UBO:{if(!memo_bindless()){ok=false;++desc_memo_why[5];break;}
+                        uint32_t h=0;const bool rd=bindless::ubo_handle_peek(ns,b,h);++memo_bl[3];key.push_back(rd?uint64_t(h):(1ull<<63));if(tags)ktag.push_back(8);bl_key=true;break;}
+                    // [ETERNAL] A3 source 11: the SSBO range the build resolves (ubo_storage: address / size words, the lighting-list ABI, pool bounds). {0,0} = the
+                    // build's zero buffer. The range then joins the build's alias merge and out.storage like a bound one, so the entry's stor re-snapshot covers it.
+                    case XBG_SOURCE_STORAGE_UBO:{if(!memo_bindless()){ok=false;++desc_memo_why[5];break;}
+                        const NVNbufferRange r=bindless::ubo_storage(ns,b,state.shader[st]->key.c_str());++memo_bl[4];key.push_back(r.address);key.push_back(r.size);if(tags){ktag.push_back(10);ktag.push_back(4);}bl_key=true;if(r.address && r.size)bl_ssbo=true;break;}
+#endif
+                    default:ok=false;++desc_memo_why[5];}
                     if(!ok)break;
                 }
                 if(!ok)break;
             }}
-        if(ok){memo_check_epoch();auto hit=desc_memo.end();
+        if(ok){memo_check_epoch();auto hit=desc_memo.end();if(bl_key)++memo_bl[0];
             if(memo_front_gen==memo_mod_gen && memo_front_slot==slot_index && !ab_off("memofront") && memo_front_key==key){hit=memo_front_it;++memo_front_hits;}
             else{hit=desc_memo.find(key);if(hit!=desc_memo.end()){memo_front_key=key;memo_front_it=hit;memo_front_gen=memo_mod_gen;memo_front_slot=slot_index;}}
             if(hit==desc_memo.end())++desc_memo_cold;
@@ -5361,7 +5389,7 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
                             key2.push_back(fi<fresh.size()?uint64_t(uintptr_t(fresh[fi].second.buffer)):0);++fi;}}
                     auto h2=desc_memo.find(key2);
                     if(h2!=desc_memo.end()){++desc_stale[dc==2?1:0];hit=h2;dc=dyn_check(h2->second);if(dc==0 && h2->second.vgen!=desc_stream_gen[slot_index]+1)dc=3;store_key=&key2;via_variant=dc==0;}   // a variant that is stale itself is replaced below
-                    else if(memo_pinned[slot_index].size()<4096 && desc_memo.size()<8192){++desc_stale[dc==2?1:0];keep_hit=true;store_key=&key2;dc=-1;}}
+                    else if(memo_pinned[slot_index].size()<(memo_bindless()?8192u:4096u) && desc_memo.size()<(memo_bindless()?16384u:8192u)){++desc_stale[dc==2?1:0];keep_hit=true;store_key=&key2;dc=-1;}}
                 DescMemo &m=hit->second;bool same=dc==0;int cause=dc==1?0:dc==2?1:-1;
                 // 每个缓存项均核注册版本（包括 view）和存活图像；仅重建失效项。
                 // Every cached entry checks registration revision (including view) and live image identity.
@@ -5393,31 +5421,33 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
                     prepare_read(im,commands.command,ti.storage?1:-1);
                     // Same as descriptors_build's storage-image bind: written now and again after the draw (mark_storage_images).
                     if(ti.storage){storage_images_bound.push_back(&im);im.gpu_written=true;im.storage_write=++write_seq;cpu_visible_mark(im,*ti.first);++memo_simg_hits;}}
-                out.entry=m.entry;out.set=m.set;out.pipeline_layout=m.pipeline_layout;out.dynamic_offsets=offsets;++desc_memo_hits;if(via_variant)++desc_variant_hits;if(m.persistent)++xmemo_hits;desc_ns[5]+=perf_clock()-tm0;return;}
+                out.entry=m.entry;out.set=m.set;out.pipeline_layout=m.pipeline_layout;out.dynamic_offsets=offsets;++desc_memo_hits;if(bl_key)++memo_bl[1];if(via_variant)++desc_variant_hits;if(m.persistent)++xmemo_hits;desc_ns[5]+=perf_clock()-tm0;return;}
                 ++desc_memo_why[3];if(cause>=0)++desc_stale[cause];
                 if(!keep_hit){
                 if(m.persistent){auto pin=memo_pinned[slot_index].find(m.set);if(pin!=memo_pinned[slot_index].end() && --pin->second.refs==0){slots[slot_index].used_sets[pin->second.layout].push_back(m.set);memo_pinned[slot_index].erase(pin);}}
                 if(!m.persistent && desc_memo_local[slot_index])--desc_memo_local[slot_index];desc_memo.erase(hit);++memo_mod_gen;}}}
     }
     desc_ns[0]+=perf_clock()-tm0;
-    desc_memo_images.clear();desc_memo_dyn.clear();desc_memo_texel.clear();desc_memo_texel_fail=false;desc_memo_recording=ok;
+    desc_memo_images.clear();desc_memo_dyn.clear();desc_memo_texel.clear();desc_memo_texel_fail=false;desc_memo_unstable=desc_memo_nopersist=false;desc_memo_recording=ok;
     {uint64_t tb=perf_clock();descriptors_build(out,commands,compute);desc_ns[4]+=perf_clock()-tb;}
     desc_memo_recording=false;
     if(DESC_ABANDON(out))return;   // [ETERNAL] the build was abandoned (or submitted after its last check): no memo entry from it
     if(ok && desc_memo_texel_fail){ok=false;++desc_memo_why[0];}
+    if(ok && desc_memo_unstable){ok=false;++desc_memo_why[9];}   // [ETERNAL] A3: an unregistered texture / sampler id from a UBO handle became a null resource: a later registration would change the set
     if(ok && !(out.written.empty() && out.buffer_views.empty() && out.set && out.dynamic_offsets.size()==desc_memo_dyn.size()))++desc_memo_why[4];
     if(ok && out.written.empty() && out.buffer_views.empty() && out.set && out.dynamic_offsets.size()==desc_memo_dyn.size()){++desc_memo_misses;
         std::sort(desc_memo_dyn.begin(),desc_memo_dyn.end(),[](const DescMemo::Dyn &a,const DescMemo::Dyn &b){return a.order<b.order;});
         DescMemo dm{out.entry,out.set,out.pipeline_layout,out.dynamic_offsets,desc_memo_images,desc_memo_dyn};dm.texel=desc_memo_texel;
         {size_t elements=0;for(unsigned st=0;st<5;st++)if(state.shader[st])for(auto &b:state.shader[st]->bindings)elements+=b.count;dm.reserve=elements*2+40;}
-        dm.persistent=xmemo_enabled && memo_dyn_ok && out.written.empty();
+        dm.persistent=xmemo_enabled && memo_dyn_ok && out.written.empty() && !desc_memo_nopersist;   // [ETERNAL] nopersist: a per-frame zero buffer (source 11 without a range) would be reused by a later frame
         for(auto &st:out.storage)dm.stor.push_back({st.first.first,st.first.second,st.second->buffer,st.second->offset});
         for(auto &ti:dm.images)dm.tex_ids.push_back({ti.first->serial,ti.first->mem});
         for(auto &d:dm.dyn)if(!d.uniform && d.src!=XBG_SOURCE_SUPPORT && d.src!=XBG_SOURCE_DRIVER0 && d.src!=XBG_SOURCE_DRIVER2 && d.src!=XBG_SOURCE_C1)dm.persistent=false;
+        if(bl_ssbo && !dm.persistent){++desc_memo_why[10];return;}   // [ETERNAL] A3: a UBO-addressed SSBO set is only reused where hits re-snapshot it (persistent entries): a frame-local hit would skip the GPU-write sync of its range
         if(dm.persistent){unsigned si=slot_index;VkDescriptorSetLayout lay=out.entry->layout;
             auto pin=memo_pinned[si].find(out.set);if(pin!=memo_pinned[si].end())++pin->second.refs;
             else{auto &u=slots[si].used_sets[lay];for(size_t i=0;i<u.size();i++)if(u[i]==out.set){u[i]=u.back();u.pop_back();break;}memo_pinned[si].emplace(out.set,PinRef{lay,1});}}
-        bool local=!dm.persistent;if(store_key!=&key){++desc_variant_new;dm.vgen=desc_stream_gen[slot_index]+1;}if(desc_memo.emplace(*store_key,std::move(dm)).second && local)++desc_memo_local[slot_index];++memo_mod_gen;}
+        if(bl_key)++memo_bl[2];bool local=!dm.persistent;if(store_key!=&key){++desc_variant_new;dm.vgen=desc_stream_gen[slot_index]+1;}if(desc_memo.emplace(*store_key,std::move(dm)).second && local)++desc_memo_local[slot_index];++memo_mod_gen;}
 }
 void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCOPE(Descriptor);DescriptorRoot descriptor_measurement(&cpu_scope);
     // Uniform buffers use dynamic offsets (when the set fits the device limit) so per-draw constants do not change set contents.
@@ -5531,7 +5561,9 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
                 // [ETERNAL] SSBO addressed from a game uniform buffer (same range as in the alias merge above); none: a zero buffer
                 NVNbufferRange ubo_ssbo{};const bool from_ubo=b.source==XBG_SOURCE_STORAGE_UBO;
                 if(from_ubo){need(is_storage,"UBO-addressed buffer must be a storage buffer");ubo_ssbo=bindless::ubo_storage(ns,b,shader.key.c_str());}
-                if(from_ubo && !(ubo_ssbo.address && ubo_ssbo.size)){static const uint8_t zero[256]{};n=sizeof zero;data=zero;copy=0;buffer=out.keep(readback_buffer(sizeof zero,zero,sizeof zero));}
+                if(from_ubo && !(ubo_ssbo.address && ubo_ssbo.size)){++memo_bl[5];static const uint8_t zero[256]{};n=sizeof zero;data=zero;copy=0;
+                    if(shader.storage_writes.count(b.binding)){desc_memo_nopersist=true;buffer=out.keep(readback_buffer(sizeof zero,zero,sizeof zero));}   // a writer must not scribble on the shared buffer
+                    else{if(!zero_ssbo_static.buffer){zero_ssbo_static=static_arena.alloc(sizeof zero);memset(zero_ssbo_static.mapped,0,sizeof zero);zero_ssbo_static.flush();}buffer=out.keep(zero_ssbo_static);}}
                 else
 #endif
                 if(b.source==XBG_SOURCE_UNIFORM || b.source==XBG_SOURCE_STORAGE
@@ -5551,7 +5583,7 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
                         if(from_ubo && buffer_offset%properties.limits.minStorageBufferOffsetAlignment){static unsigned told=0;const bool w=shader.storage_writes.count(b.binding)!=0;
                             if(told++<16)xbg_logf("NVN bindless ssbo %#llx+%llu at unaligned offset %zu of a merged range: own %s copy (shader %s binding %u)",(unsigned long long)r.address,(unsigned long long)r.size,buffer_offset,w?"written":"read-only",shader.key.c_str(),b.binding);
                             if(w){cpu_access(r.address,r.size,3);buffer=out.keep(readback_buffer(size_t(r.size),reinterpret_cast<void*>(r.address),size_t(r.size)));out.written.push_back({{r.address,r.size},buffer});}
-                            else{snap_no_sync=true;buffer=out.keep(snapshot(r.address,size_t(r.size),properties.limits.minStorageBufferOffsetAlignment));snap_no_sync=false;}buffer_offset=0;}
+                            else{desc_memo_nopersist=true;snap_no_sync=true;buffer=out.keep(snapshot(r.address,size_t(r.size),properties.limits.minStorageBufferOffsetAlignment));snap_no_sync=false;}buffer_offset=0;}   // [ETERNAL] A3 review: this own copy is not in out.storage (no re-snapshot on a hit) and may be a per-frame stream copy: such a set is never persistent
 #endif
                         need(buffer_offset%properties.limits.minStorageBufferOffsetAlignment==0,"NVN storage offset violates Vulkan alignment");}
                     else{copy=std::min<size_t>(copy,b.bytes?b.bytes:65536);n=uniform_range(copy);buffer=out.keep(uniform_snapshot(r.address,copy));}
@@ -5604,7 +5636,7 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
                 else{PoolKey pk=pool_key(&state.texture_pool);if(!texture_pool_cache || !(pk==texture_pool_cache_key)){auto pool=textures.find(pk);texture_pool_cache=pool==textures.end()?&legacy_textures:&pool->second;texture_pool_cache_key=pk;}auto tex=texture_pool_cache->find(id);
                     if(tex==texture_pool_cache->end()){
 #ifdef DM_GAME_ETERNAL
-                        if(from_ubo){++bindless::unregistered;static unsigned told=0;if(told++<16)xbg_logf("NVN bindless: shader %s binding=%u handle=%#llx (from uniform bank %u word %#x) names unregistered texture id=%d: zero texture",shader.key.c_str(),b.binding,(unsigned long long)handle,b.slot>>16,b.slot&0xffffu,id);record=&null_texture(b,null_storage);}
+                        if(from_ubo){desc_memo_unstable=true;++bindless::unregistered;static unsigned told=0;if(told++<16)xbg_logf("NVN bindless: shader %s binding=%u handle=%#llx (from uniform bank %u word %#x) names unregistered texture id=%d: zero texture",shader.key.c_str(),b.binding,(unsigned long long)handle,b.slot>>16,b.slot&0xffffu,id);record=&null_texture(b,null_storage);}
                         else
 #endif
                         xbg_fatalf("Unregistered texture descriptor id=%d stage=%u slot=%u",id,ns,slot);}
@@ -5638,7 +5670,7 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
                     if(b.type==VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || b.type==VK_DESCRIPTOR_TYPE_SAMPLER){DESC_SCOPE(SamplerBind);uint64_t sh=handle;if(b.sampler_slot!=UINT32_MAX && !from_ubo){need(b.sampler_slot<128,"Sampler slot out of range");sh=state.samp[ns][b.sampler_slot];}int sid=int(sh>>20);samp_par parameters{};if(sid==0){parameters.ws=parameters.wt=parameters.wr=7;parameters.aniso=1;parameters.cmp_func=1;}
                         else{auto sp=samplers.find(pool_key(&state.sampler_pool));auto &table=sp==samplers.end()?legacy_samplers:sp->second;auto sa=table.find(sid);
                             if(sa!=table.end())parameters=sa->second;
-                            else if(from_ubo){static unsigned told=0;if(told++<16)xbg_logf("NVN bindless: shader %s binding=%u handle=%#llx names unregistered sampler id=%d: default sampler",shader.key.c_str(),b.binding,(unsigned long long)handle,sid);parameters.ws=parameters.wt=parameters.wr=7;parameters.aniso=1;parameters.cmp_func=1;}
+                            else if(from_ubo){desc_memo_unstable=true;static unsigned told=0;if(told++<16)xbg_logf("NVN bindless: shader %s binding=%u handle=%#llx names unregistered sampler id=%d: default sampler",shader.key.c_str(),b.binding,(unsigned long long)handle,sid);parameters.ws=parameters.wt=parameters.wr=7;parameters.aniso=1;parameters.cmp_func=1;}
                             else xbg_fatalf("Unregistered sampler id=%d",sid);}
                         compare_for_use(parameters,b.type==VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && ((b.flags>>14)&1));ii.sampler=sampler(parameters,im,im.view_format(registered.has_view?&registered.view:nullptr),((b.flags>>16)&3)!=0);
                         if(capture.active){capture_log("SAMPLER st=%u binding=%u sid=%d samplerSlot=%u min=%u mag=%u wrap=%u/%u/%u lod=%g/%g bias=%g border=%g/%g/%g/%g compare=%u/%u",st,b.binding,sid,b.sampler_slot,parameters.minf,parameters.magf,parameters.ws,parameters.wt,parameters.wr,parameters.lod_min,parameters.lod_max,parameters.lod_bias,parameters.border[0],parameters.border[1],parameters.border[2],parameters.border[3],parameters.cmp_mode,parameters.cmp_func);capture_sampler_info(ii.sampler,st,b.binding,sid);}}
