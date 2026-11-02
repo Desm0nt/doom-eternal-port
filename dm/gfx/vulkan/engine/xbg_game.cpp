@@ -107,6 +107,7 @@ extern "C" void mtl_addr_near(uint64_t addr,uint64_t *lo,uint64_t *size);
 extern "C" unsigned long long mtl_pool_gen(void);
 extern "C" int mtl_addr_range(uint64_t addr,uint64_t len,uint64_t *lo,uint64_t *hi);
 extern "C" int mtl_addr(uint64_t addr,uint64_t len,void **buf,uint64_t *off);   // nvn_vk.c: live GPU pools
+extern "C" int mtl_pool_snapshot(uint64_t *lo,uint64_t *size,int cap,unsigned long long *gen);   // [ETERNAL] nvn_vk.c: sorted-snapshot source for DM_GFX_FAST_LOOKUPS
 #include <unwind.h>
 #include <dlfcn.h>
 #ifdef DM_GAME_ETERNAL   // [ETERNAL] safety net: textures without host storage (beyond a virtual pool's host range) get no content checks
@@ -1477,6 +1478,16 @@ bool lookup(uint64_t address,size_t bytes,Buffer &out){
 // still read them (UpdateUniformBuffer, CPU buffer copies and clears) become "sticky" and keep the snapshot path.
 // DOOM: on by default, DM_GFX_ZEROCOPY=0 turns it off; it needs dma-buf mappings coherent with the GPU (work/zc_test).
 void zc_mapping_changed(uint64_t address,uint64_t bytes);
+// [ETERNAL] DM_GFX_FAST_LOOKUPS (default 1 for Eternal, 0 elsewhere; 0 = the old paths): the translation thread's hot lookups answered from indexes instead of
+// scans: image serial -> Image (flat hash instead of a 1024-entry direct-mapped front + std::map; ~13.7k images), zero-copy chunk by address (sorted
+// array + MRU instead of a walk over the chunk table), live GPU pool by range (sorted snapshot rebuilt on mtl_pool_gen instead of a 64-entry cache).
+static bool fast_lookups(){static const bool on=[]{const char *e=getenv("DM_GFX_FAST_LOOKUPS");
+#ifdef DM_GAME_ETERNAL
+    const bool v=e&&*e?atoi(e)!=0:true;
+#else
+    const bool v=e&&*e?atoi(e)!=0:false;
+#endif
+    xbg_logf("NVN fast lookups=%d (DM_GFX_FAST_LOOKUPS: image hash, zero-copy chunk index, pool snapshot)",int(v));return v;}();return on;}
 namespace zc {
 constexpr size_t CHUNK=64u<<20;
 // Lifecycle callbacks and all view users hold the engine mutex; the lock order is engine -> mu.
@@ -1489,6 +1500,14 @@ struct Backing {
 };
 struct Chunk{uintptr_t lo=0;size_t n=0;const void *owner=nullptr;uintptr_t pool_lo=0;size_t pool_n=0;uint64_t generation=0;std::shared_ptr<Backing> backing;std::vector<uint8_t> sticky;};
 Chunk table[512];std::atomic<int> count{0};std::mutex mu;int enabled=-1;
+// [ETERNAL] DM_GFX_FAST_LOOKUPS: chunks never overlap (map_pool forgets overlapping ones first), so find/mark/tail binary-search a sorted copy of the table.
+// Every writer of `table` (map_chunk, drop) bumps `table_ver` (under the engine mutex like all users); the copy is rebuilt lazily on the next lookup.
+struct SortedChunk{uintptr_t lo,end;Chunk *c;};SortedChunk sorted[512];int sorted_n=0;uint64_t table_ver=1,sorted_ver=0;Chunk *mru=nullptr;
+void rebuild_sorted(){int e=count.load(std::memory_order_acquire);sorted_n=0;for(int i=0;i<e && i<512;i++){Chunk &c=table[i];if(c.n)sorted[sorted_n++]={c.lo,c.lo+c.n,&c};}
+    std::sort(sorted,sorted+sorted_n,[](const SortedChunk &a,const SortedChunk &b){return a.lo<b.lo;});sorted_ver=table_ver;mru=nullptr;}
+// the first sorted entry whose end is above `address` (the only one that can hold it, or the first one overlapping a range starting there)
+int sorted_first(uint64_t address){if(sorted_ver!=table_ver)rebuild_sorted();
+    int lo=0,hi=sorted_n;while(lo<hi){const int mid=(lo+hi)>>1;if(sorted[mid].end>address)hi=mid;else lo=mid+1;}return lo;}
 bool sample(uint64_t n){return n<=16 || !(n&(n-1));}
 uint64_t hits=0,sticky_misses=0,align_misses=0,pending_misses=0,mapped_bytes=0;
 PFN_vkGetAndroidHardwareBufferPropertiesANDROID get_props=nullptr;
@@ -1499,7 +1518,7 @@ void drop(Chunk &c){if(!c.n)return;
     // discard only this backing's speculative pin, so no-draw pool churn cannot wait forever for a future submit.
     Slot &s=slots[slot_index];if(s.recording && !s.pending && !s.ops && s.pro_ops.empty() && s.pro_images.empty() && s.pro_desw.empty()){
         auto &objects=s.retire.objects;objects.erase(std::remove_if(objects.begin(),objects.end(),[&](const std::shared_ptr<void> &p){return p.get()==c.backing.get();}),objects.end());}
-    mapped_bytes-=c.n;--active;++releases;c=Chunk{};}
+    ++table_ver;mapped_bytes-=c.n;--active;++releases;c=Chunk{};}
 bool forget(const void *owner,uintptr_t lo,size_t n,bool overlaps){
     bool changed=false;uint64_t first=UINT64_MAX,last=0;for(int i=0,e=count.load();i<e;i++){Chunk &c=table[i];if(!c.n)continue;
         if((owner && c.owner==owner) || (overlaps && lo<c.lo+c.n && c.lo<lo+n)){first=std::min<uint64_t>(first,c.lo);last=std::max<uint64_t>(last,c.lo+c.n);drop(c);changed=true;}}
@@ -1570,7 +1589,7 @@ bool map_chunk(const void *owner,uintptr_t pool_lo,size_t pool_n,uint64_t gen,ui
     void *fixed=mmap(lo,n,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_FIXED,fd,0);munmap(tmp,n);close(fd);
     if(fixed!=lo)xbg_fatalf("NVN zero-copy: MAP_FIXED of guest pool %p+%zu failed errno=%d",(void*)lo,n,errno);   // the range is gone: cannot continue
     next.lo=uintptr_t(lo);next.n=n;next.owner=owner;next.pool_lo=pool_lo;next.pool_n=pool_n;next.generation=gen;
-    table[i]=std::move(next);if(i<e)++reuses;else count.store(i+1,std::memory_order_release);++active;high_water=std::max(high_water,active);mapped_bytes+=n;
+    table[i]=std::move(next);++table_ver;if(i<e)++reuses;else count.store(i+1,std::memory_order_release);++active;high_water=std::max(high_water,active);mapped_bytes+=n;
     return true;
 }
 // a whole guest pool, called synchronously from nvnMemoryPoolInitialize (before the game uses it as GPU memory)
@@ -1587,6 +1606,10 @@ void unmap_pool(const void *owner,void *p,size_t n){std::lock_guard<std::mutex> 
     if(changed)zc_mapping_changed(first,last-first);
     if(sample(++lifecycle_events)){xbg_logf("NVN ZC_UNMAP owner=%p range=%p+%zu changed=%d",owner,p,n,int(changed));lifecycle_stats();}}
 Chunk *find(uint64_t address,uint64_t bytes){
+    if(fast_lookups()){   // MRU (consecutive draws read the same pool chunk), then binary search
+        if(sorted_ver!=table_ver)rebuild_sorted();
+        Chunk *c=mru;if(!c || address<c->lo || address-c->lo>=c->n){const int k=sorted_first(address);if(k<sorted_n && sorted[k].lo<=address){c=sorted[k].c;mru=c;}else c=nullptr;}
+        return c && bytes<=c->n-(address-c->lo)?c:nullptr;}
     int n=count.load(std::memory_order_acquire);
     for(int i=0;i<n;i++){Chunk &c=table[i];if(address>=c.lo && address-c.lo<c.n){return bytes<=c.n-(address-c.lo)?&c:nullptr;}}
     return nullptr;
@@ -1594,10 +1617,12 @@ Chunk *find(uint64_t address,uint64_t bytes){
 // replay-time CPU writes: never bind these pages directly again
 void mark(uint64_t address,uint64_t bytes){
     if(enabled<=0 || !bytes)return;
+    if(fast_lookups()){for(int k=sorted_first(address);k<sorted_n && sorted[k].lo<address+bytes;k++){Chunk &c=*sorted[k].c;   // every chunk overlapping [address, address+bytes)
+        const uint64_t a=std::max<uint64_t>(address,c.lo)-c.lo,b=std::min<uint64_t>(address+bytes,c.lo+c.n)-c.lo;for(uint64_t pg=a>>12;pg<=(b-1)>>12;pg++)c.sticky[pg]=1;}return;}
     int n=count.load(std::memory_order_acquire);
     for(int i=0;i<n;i++){Chunk &c=table[i];if(address+bytes>c.lo && address<c.lo+c.n){uint64_t a=std::max<uint64_t>(address,c.lo)-c.lo,b=std::min<uint64_t>(address+bytes,c.lo+c.n)-c.lo;for(uint64_t pg=a>>12;pg<=(b-1)>>12;pg++)c.sticky[pg]=1;}}
 }
-uint64_t tail(uint64_t address){int n=count.load(std::memory_order_acquire);for(int i=0;i<n;i++){Chunk &c=table[i];if(address>=c.lo && address-c.lo<c.n)return c.lo+c.n-address;}return 0;}   // bytes to the end of the chunk holding address
+uint64_t tail(uint64_t address){if(fast_lookups()){const Chunk *c=find(address,0);return c?c->lo+c->n-address:0;}int n=count.load(std::memory_order_acquire);for(int i=0;i<n;i++){Chunk &c=table[i];if(address>=c.lo && address-c.lo<c.n)return c.lo+c.n-address;}return 0;}   // bytes to the end of the chunk holding address
 void pin(const std::shared_ptr<Backing> &backing,Slot &slot){const size_t i=size_t(&slot-slots);if(backing->pinned_serial[i]!=slot.zc_serial){slot.retire.objects.push_back(backing);backing->pinned_serial[i]=slot.zc_serial;}}
 // Indirect arguments can survive a submission inside draw preparation; pin their actual handles again at command use.
 void pin_buffer(VkBuffer buffer,VkCommandBuffer command){if(enabled<=0 || !buffer)return;Slot *target=nullptr;for(auto &s:slots)if(s.cmd==command){target=&s;break;}
@@ -2349,15 +2374,42 @@ void forget_framebuffers(Image &im,std::vector<VkFramebuffer> *deferred){
 // Direct-mapped front for images.find (~12k get_image calls per D2R camp frame): erasing from or clearing images bumps
 // images_epoch, so a front entry never outlives its Image.
 struct ImgFront{uint64_t serial=0,epoch=0;Image *im=nullptr;};ImgFront img_front[1024];uint64_t images_epoch=1;
+// [ETERNAL] DM_GFX_FAST_LOOKUPS: ~13.7k images made the 1024-entry front miss into std::map::find all the time. Instead an exact flat hash serial -> Image*
+// (open addressing, linear probing, load <= 1/2, backward-shift deletion), filled on the first lookup of a serial. Unlike img_front it is not flushed by
+// images_epoch: its entries are removed one by one by note_erased (every images.erase calls it for the serial it removes) and all at once by img_hash_clear
+// (images.clear() at shutdown), so an entry never outlives the map entry that owns its Image (aliases share an Image through the map's shared_ptr).
+struct ImgHashSlot{uint64_t serial;Image *im;};
+std::vector<ImgHashSlot> img_hash;uint32_t img_hash_n=0,img_hash_shift=0;
+static inline uint32_t img_hash_at(uint64_t serial){return uint32_t((serial*0x9E3779B97F4A7C15ull)>>img_hash_shift);}
+static Image *img_hash_find(uint64_t serial){if(!serial || img_hash.empty())return nullptr;const uint32_t mask=uint32_t(img_hash.size()-1);
+    for(uint32_t i=img_hash_at(serial);img_hash[i].serial;i=(i+1)&mask)if(img_hash[i].serial==serial)return img_hash[i].im;return nullptr;}
+static void img_hash_put(uint64_t serial,Image *im){if(!serial)return;
+    if((img_hash_n+1)*2>img_hash.size()){std::vector<ImgHashSlot> old;old.swap(img_hash);size_t cap=old.empty()?(size_t(1)<<15):old.size()*2;img_hash.assign(cap,ImgHashSlot{0,nullptr});img_hash_shift=64-uint32_t(__builtin_ctzll(cap));img_hash_n=0;
+        for(const ImgHashSlot &e:old)if(e.serial){uint32_t i=img_hash_at(e.serial);const uint32_t mask=uint32_t(cap-1);while(img_hash[i].serial)i=(i+1)&mask;img_hash[i]=e;++img_hash_n;}}
+    const uint32_t mask=uint32_t(img_hash.size()-1);uint32_t i=img_hash_at(serial);
+    for(;img_hash[i].serial;i=(i+1)&mask)if(img_hash[i].serial==serial){img_hash[i].im=im;return;}
+    img_hash[i]={serial,im};++img_hash_n;}
+static void img_hash_del(uint64_t serial){if(!serial || img_hash.empty())return;const uint32_t mask=uint32_t(img_hash.size()-1);uint32_t i=img_hash_at(serial);
+    while(img_hash[i].serial!=serial){if(!img_hash[i].serial)return;i=(i+1)&mask;}
+    img_hash[i]={0,nullptr};--img_hash_n;
+    for(uint32_t j=i;;){j=(j+1)&mask;if(!img_hash[j].serial)break;const uint32_t k=img_hash_at(img_hash[j].serial);
+        if(i<=j?(i<k && k<=j):(i<k || k<=j))continue;   // its home lies cyclically in (i, j]: it stays reachable
+        img_hash[i]=img_hash[j];img_hash[j]={0,nullptr};i=j;}}
+static void img_hash_clear(){std::fill(img_hash.begin(),img_hash.end(),ImgHashSlot{0,nullptr});img_hash_n=0;}
+// The cached Image of a serial (null: unknown, ask images) and its fill; fast_lookups() picks the hash, otherwise the old direct-mapped front.
+static inline Image *front_find(uint64_t serial){if(fast_lookups())return img_hash_find(serial);
+    const ImgFront &f=img_front[(serial*0x9E3779B97F4A7C15ull)>>54];return f.epoch==images_epoch && f.serial==serial?f.im:nullptr;}
+static inline void front_put(uint64_t serial,Image *im){if(fast_lookups()){img_hash_put(serial,im);return;}
+    ImgFront &f=img_front[(serial*0x9E3779B97F4A7C15ull)>>54];f.serial=serial;f.epoch=images_epoch;f.im=im;}
 // [ETERNAL] serials of images created since (the bindless mirror points only their ids at them instead of walking every id)
 std::vector<uint64_t> created_serials;uint64_t created_base=0;
 std::vector<uint64_t> erased_serials;uint64_t erased_base=0;std::vector<uint32_t> reg_ids;uint64_t reg_base=0;   // [ETERNAL] same, for erased images and re-registered ids
-static void note_erased(uint64_t serial){if(erased_serials.size()>=(1u<<16)){erased_base+=erased_serials.size();erased_serials.clear();}erased_serials.push_back(serial);}
+static void note_erased(uint64_t serial){img_hash_del(serial);if(erased_serials.size()>=(1u<<16)){erased_base+=erased_serials.size();erased_serials.clear();}erased_serials.push_back(serial);}
 static void note_reg(int id){if(reg_ids.size()>=(1u<<16)){reg_base+=reg_ids.size();reg_ids.clear();}reg_ids.push_back(uint32_t(id));}
 static void note_created(uint64_t serial){if(created_serials.size()>=(1u<<16)){created_base+=created_serials.size();created_serials.clear();}created_serials.push_back(serial);}
 // The Image currently registered for a serial, or null (the same front as get_image).
-Image *find_image(uint64_t serial){ImgFront &f=img_front[(serial*0x9E3779B97F4A7C15ull)>>54];if(f.epoch==images_epoch && f.serial==serial)return f.im;
-    auto it=images.find(serial);if(it==images.end())return nullptr;f.serial=serial;f.epoch=images_epoch;f.im=it->second.get();return f.im;}
+Image *find_image(uint64_t serial){if(Image *h=front_find(serial))return h;
+    auto it=images.find(serial);if(it==images.end())return nullptr;front_put(serial,it->second.get());return it->second.get();}
 Image &get_image_slow(const tex_t *t,bool upload);
 Image &get_image_read(const tex_t *t,bool upload);
 // The common case, about 10k times a D2R camp frame: the image is in the front cache, and either nothing is uploaded or it was
@@ -2560,14 +2612,13 @@ bool upload(Image &im,const tex_t *t,bool pro,Slot::ProDesw &job,Buffer &staging
 inline Image &get_image(const tex_t *t,bool upload){
     if(read_preflight)return get_image_read(t,upload);
     if(img_fast && t && t->serial && t->magic==MAGIC('T','E','X',0) && !provenance_file){
-        const ImgFront &front=img_front[(t->serial*0x9E3779B97F4A7C15ull)>>54];
-        if(front.epoch==images_epoch && front.serial==t->serial){Image &im=*front.im;
+        if(Image *fi=front_find(t->serial)){Image &im=*fi;
             if(!upload || (im.checked_submission==stats.submissions && (im.uploaded || im.gpu_written))){im.slot_use=slot_serial;return im;}}}
     return get_image_slow(t,upload);
 }
 Image &get_image_slow(const tex_t *t,bool upload){CPU_SCOPE(Image);
     need(t && t->serial && t->magic==MAGIC('T','E','X',0),"Invalid NVN texture");
-    ImgFront &front=img_front[(t->serial*0x9E3779B97F4A7C15ull)>>54];Image *hit=front.epoch==images_epoch && front.serial==t->serial?front.im:nullptr;
+    Image *hit=front_find(t->serial);
     auto it=hit?images.end():images.find(t->serial);
     if(!hit){
     if(it==images.end() && t->mem){
@@ -2607,7 +2658,7 @@ Image &get_image_slow(const tex_t *t,bool upload){CPU_SCOPE(Image);
         VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};ai.allocationSize=r.size;ai.memoryTypeIndex=memory_type(r.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);VK(vkAllocateMemory(cfg.device,&ai,nullptr,&p->memory));VK(vkBindImageMemory(cfg.device,p->image,p->memory,0));
         it=images.emplace(t->serial,std::move(p)).first;image_index_add(t->serial,it->second.get());++memo_check_gen;++memo_bump[4];note_created(t->serial);provenance_image("CREATE",t,*it->second);
     }
-    hit=it->second.get();front.serial=t->serial;front.epoch=images_epoch;front.im=hit;}
+    hit=it->second.get();front_put(t->serial,hit);}
     Image &im=*hit;
     // NVN CPU-coherent pools may be written without FlushMappedRange. Detect
     // such writes once per submit; command CPU writes also invalidate below.
@@ -4305,11 +4356,29 @@ namespace bindless {
 // the live pools of nvn_vk.c (mtl_addr: updated at once, unlike `pools`, which follows the command stream). Validated ranges are
 // cached for the current draw / dispatch only. False: no live pool holds the range (the caller resolves it to a null resource).
 uint64_t guest_dead=0,visit_fast=0,recheck_quiet=0;
+// [ETERNAL] DM_GFX_FAST_LOOKUPS: the live pools (~360 on the phone) as a snapshot sorted by start with the running maximum of the ends, rebuilt when
+// mtl_pool_gen moves. "Some pool holds [a, a+len)" = among the pools starting at or below a, the largest end reaches a+len (exact even for overlapping pools).
+// The 64-entry cache this replaces missed into a mutex + scan of all pools; mtl_addr_avail answers the same way. Negative answers still take the old
+// authoritative path (and its log), so only positives are served from the copy.
+struct PoolSnap{uint64_t lo,maxhi;};PoolSnap psnap[4096];int psnap_n=0;unsigned long long psnap_gen=0;bool psnap_ok=false;uint64_t psnap_mru_lo=0,psnap_mru_hi=0;
+static bool pool_snap_fresh(){const unsigned long long g=mtl_pool_gen();if(g==psnap_gen)return psnap_ok;
+    static uint64_t lo[4096],sz[4096];static std::pair<uint64_t,uint64_t> v[4096];unsigned long long sg=0;const int n=mtl_pool_snapshot(lo,sz,4096,&sg);
+    psnap_gen=sg;psnap_mru_lo=psnap_mru_hi=0;psnap_n=0;psnap_ok=n>=0;if(n<0)return false;
+    for(int i=0;i<n;i++)v[i]={lo[i],lo[i]+sz[i]};std::sort(v,v+n);
+    uint64_t m=0;for(int i=0;i<n;i++){m=std::max<uint64_t>(m,v[i].second);psnap[i]={v[i].first,m};}psnap_n=n;return true;}
+// how many pools start at or below `a`
+static int pool_snap_upto(uint64_t a){int lo=0,hi=psnap_n;while(lo<hi){const int mid=(lo+hi)>>1;if(psnap[mid].lo>a)hi=mid;else lo=mid+1;}return lo;}
+static bool pool_snap_has(uint64_t a,uint64_t len){if(!pool_snap_fresh())return false;
+    if(a>=psnap_mru_lo && a+len<=psnap_mru_hi)return true;
+    const int k=pool_snap_upto(a);if(!k || psnap[k-1].maxhi<a+len)return false;
+    psnap_mru_lo=psnap[k-1].lo;psnap_mru_hi=psnap[k-1].maxhi;return true;}   // [lo of the pool nearest below, largest end] lies inside the pool that has that end: the next range probably does too
+uint64_t pool_avail(uint64_t addr){if(fast_lookups() && pool_snap_fresh()){const int k=pool_snap_upto(addr);const uint64_t r=k?psnap[k-1].maxhi:0;return r>addr?r-addr:0;}return mtl_addr_avail(addr);}
 bool guest_ok(uint64_t a,uint64_t len){
     if(!a || !len || a+len<a)return false;
     // Whole live pools, valid until the pool set changes (mtl_pool_gen): a 4-entry cache cleared every draw made this a mutex +
     // linear scan of all pools for every mirror id every submission (9% of the translation thread on the phone).
-    {struct Pool{uint64_t lo,hi;};static Pool pc[64];static unsigned pn=0,pnext=0;static unsigned long long pgen=0;
+    if(fast_lookups() && pool_snap_has(a,len))return true;
+    if(!fast_lookups()){struct Pool{uint64_t lo,hi;};static Pool pc[64];static unsigned pn=0,pnext=0;static unsigned long long pgen=0;
      const unsigned long long g=mtl_pool_gen();if(g!=pgen){pgen=g;pn=0;pnext=0;}
      for(unsigned i=0;i<pn;i++)if(a>=pc[i].lo && a+len<=pc[i].hi)return true;
      uint64_t lo=0,hi=0;if(mtl_addr_range(a,len,&lo,&hi)){pc[pnext]={lo,hi};pnext=(pnext+1)&63;if(pn<64)++pn;return true;}}
@@ -4570,7 +4639,7 @@ void reset_submission(){want_exact.clear();want_scan.clear();done_exact=done_sca
 void scan_table(unsigned ns,unsigned slot){
     const NVNbufferRange &u=state.ub[ns][slot];if(!u.address || u.size<4 || valid.size()!=POOL)return;
     if(!scanned.emplace((u.address*31)^u.size^(uint64_t(slot)<<58),std::make_pair(u.address,u.size)).second)return;
-    const uint64_t words=std::min<uint64_t>(std::min<uint64_t>(u.size,mtl_addr_avail(u.address))/4,conf().scan_words);if(!words || !guest_ok(u.address,words*4)){++cnt.unmapped;return;}
+    const uint64_t words=std::min<uint64_t>(std::min<uint64_t>(u.size,pool_avail(u.address))/4,conf().scan_words);if(!words || !guest_ok(u.address,words*4)){++cnt.unmapped;return;}
     ++cnt.scans;cnt.scan_words+=words;const uint32_t *p=reinterpret_cast<const uint32_t*>(uintptr_t(u.address));
     for(uint64_t i=0;i<words;i++){const uint32_t v=p[i];const uint32_t c[3]={v&0xfffffu,v&0xffffu,v>>16};
         for(uint32_t id:c)if(id && id<POOL && valid[id] && scan_stamp[id]!=slot_serial && exact_stamp[id]!=slot_serial){scan_stamp[id]=slot_serial;want_scan.push_back(id);++cnt.asked_scan;}}
@@ -6932,7 +7001,7 @@ extern "C" int xbg_game_shutdown(){gfx_drain();gfx_async_stop();std::lock_guard<
 #ifdef DM_GAME_ETERNAL
     bindless::destroy();
 #endif
-    clear_descriptor_caches();clear_render_pass_cache();images.clear();++images_epoch;for(auto &f:persistent_framebuffers)vkDestroyFramebuffer(cfg.device,f.second,nullptr);persistent_framebuffers.clear();image_index.clear();image_index_dirty=true;program_cache.clear();shaders.clear();textures.clear();texture_pool_cache=nullptr;samplers.clear();null_textures.clear();texture_pool_cache=nullptr;pools.clear();host_segments.clear();host_ranges.clear();host_bytes=0;cmd_range_lo=0;cmd_range_bytes=0;vkDestroyPipelineCache(cfg.device,pipeline_cache,nullptr);pipeline_cache=VK_NULL_HANDLE;vkDestroyCommandPool(cfg.device,command_pool,nullptr);command_pool=VK_NULL_HANDLE;initialized=false;return 0;}
+    clear_descriptor_caches();clear_render_pass_cache();images.clear();++images_epoch;img_hash_clear();for(auto &f:persistent_framebuffers)vkDestroyFramebuffer(cfg.device,f.second,nullptr);persistent_framebuffers.clear();image_index.clear();image_index_dirty=true;program_cache.clear();shaders.clear();textures.clear();texture_pool_cache=nullptr;samplers.clear();null_textures.clear();texture_pool_cache=nullptr;pools.clear();host_segments.clear();host_ranges.clear();host_bytes=0;cmd_range_lo=0;cmd_range_bytes=0;vkDestroyPipelineCache(cfg.device,pipeline_cache,nullptr);pipeline_cache=VK_NULL_HANDLE;vkDestroyCommandPool(cfg.device,command_pool,nullptr);command_pool=VK_NULL_HANDLE;initialized=false;return 0;}
 extern "C" void xbg_game_get_stats(xbg_game_stats *out){if(out)*out={stats.submissions.load(),stats.draws.load(),stats.dispatches.load(),stats.presents.load(),stats.shader_loads.load()};}
 extern "C" void xbg_game_frame_counters(xbg_frame_counters *out){if(out)*out={hud::pipelines.load(),hud::pipeline_ns.load(),hud::shaders.load(),hud::shader_ns.load(),hud::uploads.load(),hud::reuploads.load(),hud::upload_bytes.load(),hud::upload_ns.load()};}
 extern "C" void xbg_game_set_frame(uint64_t frame){hud::frame.store(frame,std::memory_order_relaxed);}
