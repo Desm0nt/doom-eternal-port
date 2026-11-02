@@ -552,6 +552,7 @@ std::vector<PendingReport> pending_reports;
 // [ETERNAL gpu-sync] render-thread counters logged with NVN PERF: draws made between a SetRenderEnable* condition and its end (condr), dispatches
 // that ran without their own full barriers / COMPUTE->HOST barrier (DM_GFX_DISPATCH_LAZY)
 uint64_t cond_ops=0,cond_draws=0,cond_draws_total=0,cond_skipped=0,cond_gpu=0,cond_stale=0,cond_left_open=0,disp_lazy=0,disp_lazy_chain=0,disp_host_gated=0;
+bool cs_unbarriered=false;   // a DM_GFX_DISPATCH_LAZY=2 dispatch left its writeback without a barrier (cleared where an in-place chain barriers it; may be stale-true, which only costs one extra barrier)
 namespace condr{extern int mode;}int dispatch_lazy_mode();
 // Command-buffer SignalEvent (4 per frame in D2R) completes when the GPU reaches it. Completing all work at the signal stalls
 // the CPU on the GPU at every signal; marker file gfx-defer-events = '1' instead submits the work so far without waiting and
@@ -4959,6 +4960,7 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
                 if(!xbg_wb_overlaps(base,bytes,w->addr,w->bytes))continue;
                 if(w->addr==base && w->bytes==bytes && (!pad || !(bytes&3)) && !w->viewed && w->slot==&slots[slot_index] && w->buffer.offset%properties.limits.minStorageBufferOffsetAlignment==0){
                     b=out.keep(w->buffer);
+                    if(cs_unbarriered){cs_unbarriered=false;if(storage_unbarriered){end_open_pass();full_barrier(recording_slot().cmd);}}   // [ETERNAL gpu-sync] chaining onto a lazy dispatch's result in place: the barrier that dispatch skipped
 #ifdef DM_GAME_ETERNAL
                     desc_chained.push_back(*w);   // [ETERNAL] restored by desc_abandon if this build is abandoned
 #endif
@@ -5961,7 +5963,7 @@ void dispatch(const p_dispatch &p){
 #ifdef DM_GAME_ETERNAL
     {VkCommandBuffer now=recording_slot().cmd;if(now!=c.command){static unsigned n=0;if(n++<8)xbg_logf("NVN dispatch: descriptors() ended the submission (cb %p -> %p); recording into the new one",(void*)c.command,(void*)now);c.command=now;full_barrier(c.command);}}
 #endif
-    if(lazy){if(storage_chained!=chained0){full_barrier(c.command);++disp_lazy_chain;}else ++disp_lazy;}   // an in-place chain reads the previous dispatch's output: that barrier stays
+    if(lazy){if(storage_chained!=chained0 && storage_unbarriered){full_barrier(c.command);++disp_lazy_chain;}else ++disp_lazy;}   // an in-place chain reads the previous dispatch's output: that barrier stays
     if(capture_compute){capture_compute_collect_buffers=false;capture.active=true;}
 VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};ci.stage={VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};ci.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;ci.stage.module=state.shader[5]->module;ci.stage.pName="main";ci.layout=d.pipeline_layout;PipelineLease pipeline;{CPU_SCOPE(Pipeline);XbgPipelineKey key;bool cacheable=xbg_compute_pipeline_key(key,ci,d.entry->definition.view());pipeline_lookup(pipeline,key,cacheable,nullptr,&ci);}if(!pipeline.pipeline){c.finish();if(capture_compute){capture_log("SKIP phase=dispatch reason=pipeline-unavailable");capture.active=false;}return;}
     ComputeCapture capture_batch;
@@ -5978,7 +5980,7 @@ VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};c
     if(capture_compute)capture_compute_stage(capture_batch,c.command,d.capture_buffers,"post-dispatch");
     mark_storage_images();pass_prof_complete(c.command,prof_dispatch);bright::after_dispatch(c);
     if(lazy){   // like the draw path: the writes are ordered when something reads them (view_writeback), the host sees them after the fence
-        if(d.needs_writeback()){storage_unbarriered=true;for(auto &v:d.written)storage_dirty.push_back({v.first.first,v.first.first+v.first.second});if(storage_dirty.size()>4096)storage_dirty.clear(),storage_dirty.push_back({0,UINT64_MAX});last_writer="cs";}}
+        if(d.needs_writeback()){storage_unbarriered=true;for(auto &v:d.written)storage_dirty.push_back({v.first.first,v.first.first+v.first.second});if(storage_dirty.size()>4096)storage_dirty.clear(),storage_dirty.push_back({0,UINT64_MAX});last_writer="cs";cs_unbarriered=true;}}
     else if(lazy_mode<1 || d.needs_writeback() || capture_compute || capture.active || storage_image_cs){VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};b.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;b.dstAccessMask=VK_ACCESS_HOST_READ_BIT;vkCmdPipelineBarrier(c.command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&b,0,nullptr,0,nullptr);}
     else ++disp_host_gated;
     c.finish();++perf.dispatches;d.defer_writeback();++stats.dispatches;
