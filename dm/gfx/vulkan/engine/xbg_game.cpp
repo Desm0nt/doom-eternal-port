@@ -1288,7 +1288,7 @@ void retire_slot(Slot &s){
     if(!s.pending)return;
     poolreset::finish(s);
     {CPU_SCOPE(Fence);bool busy=vkGetFenceStatus(cfg.device,s.fence)==VK_NOT_READY;uint64_t b0=busy?timing_clock():0;
-     if(!vkrec::wait_submitted(s.rec_ticket))vkrec::check_err();   // [ETERNAL record-thread] its SUBMIT packet ran (0: submitted directly)
+     vkrec::wait_submitted(s.rec_ticket);vkrec::check_err();   // [ETERNAL record-thread] its SUBMIT packet ran (0: submitted directly); a failed SUBMIT still publishes its ticket, so the error is checked here too instead of waiting 10 s on a fence that was never submitted
      VK(vkWaitForFences(cfg.device,1,&s.fence,VK_TRUE,std::max<uint64_t>(cfg.fence_timeout_ns,10000000000ull)));
      if(busy){block_ns[sync_site]+=timing_clock()-b0;++block_calls[sync_site];}}
     ++perf.waits;
