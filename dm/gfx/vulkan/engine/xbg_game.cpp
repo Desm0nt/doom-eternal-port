@@ -564,7 +564,7 @@ struct PendingReport {uint64_t addr,type,epoch;size_t count;const void *slot;VkQ
 std::vector<PendingReport> pending_reports;
 // [ETERNAL gpu-sync] render-thread counters logged with NVN PERF: draws made between a SetRenderEnable* condition and its end (condr), dispatches
 // that ran without their own full barriers / COMPUTE->HOST barrier (DM_GFX_DISPATCH_LAZY)
-uint64_t cond_ops=0,cond_draws=0,cond_draws_total=0,cond_skipped=0,cond_gpu=0,cond_stale=0,cond_left_open=0,disp_lazy=0,disp_lazy_chain=0,disp_host_gated=0;
+uint64_t cond_stale_used=0,cond_ops=0,cond_draws=0,cond_draws_total=0,cond_skipped=0,cond_gpu=0,cond_stale=0,cond_left_open=0,disp_lazy=0,disp_lazy_chain=0,disp_host_gated=0;
 bool cs_unbarriered=false;   // a DM_GFX_DISPATCH_LAZY=2 dispatch left its writeback without a barrier (cleared where an in-place chain barriers it; may be stale-true, which only costs one extra barrier)
 namespace condr{extern int mode;}int dispatch_lazy_mode();
 // Command-buffer SignalEvent (4 per frame in D2R) completes when the GPU reaches it. Completing all work at the signal stalls
@@ -1512,7 +1512,7 @@ void perf_frame(){
     if(vkrec::mode || vkrec::cmd_calls)vkrec::report(int(ab_frame_on),f,double(perf_timed_frames));   // [ETERNAL record-thread] NVN PERF rec (cmd_ms = the vkCmd* share of this thread on sampled frames)
     // [ETERNAL gpu-sync] ring = fence waits for a slot to be reused (the "ring=ms/calls" of the sync line below, cleared there), depth is fixed at 2
     xbg_logf("NVN PERF ring depth=%u fence_wait_ms=%.2f waits=%.2f (DM_GFX_SLOTS)",ring_depth_note(),block_ns[SITE_RING]/1e6/f,block_calls[SITE_RING]/f);
-    if(cond_ops || cond_draws || cond_left_open){xbg_logf("NVN PERF condrender mode=%d conditions=%.1f draws_inside=%.1f skipped=%.1f gpu=%.1f stale=%.1f left_open=%llu total_draws_inside=%llu",condr::mode,cond_ops/f,cond_draws/f,cond_skipped/f,cond_gpu/f,cond_stale/f,(unsigned long long)cond_left_open,(unsigned long long)cond_draws_total);cond_ops=cond_draws=cond_skipped=cond_gpu=cond_stale=0;}
+    if(cond_ops || cond_draws || cond_left_open){xbg_logf("NVN PERF condrender mode=%d conditions=%.1f draws_inside=%.1f skipped=%.1f gpu=%.1f stale=%.1f stale_judged=%.1f left_open=%llu total_draws_inside=%llu",condr::mode,cond_ops/f,cond_draws/f,cond_skipped/f,cond_gpu/f,cond_stale/f,cond_stale_used/f,(unsigned long long)cond_left_open,(unsigned long long)cond_draws_total);cond_ops=cond_draws=cond_skipped=cond_gpu=cond_stale=cond_stale_used=0;}
     if(disp_lazy || disp_lazy_chain || disp_host_gated){xbg_logf("NVN PERF dispatch_lazy mode=%d lazy=%.1f chained_barrier=%.1f host_barrier_gated=%.1f",dispatch_lazy_mode(),disp_lazy/f,disp_lazy_chain/f,disp_host_gated/f);disp_lazy=disp_lazy_chain=disp_host_gated=0;}
     const double tf=perf_timed_frames?double(perf_timed_frames):1.0;   // parts and descriptor timers come from the timed frames only
     xbg_logf("NVN PERF v=1 sync=%d frames=%llu wall_ms=%.1f fps=%.2f submit_cpu_ms=%.2f present_cpu_ms=%.2f gpu_ms=%.2f gpu_samples=%llu submits=%.2f waits=%.2f sync_wb=%llu sync_rb=%llu sync_q=%llu ops=%.1f folded=%.1f passes=%.1f draws=%.1f dispatches=%.1f why=w%llu/p%llu/a%llu(%llu,%llu,%llu,%llu,%llu,%llu|%llu,%llu,%llu,%llu)/c%llu/f%llu/s%llu views=%llu snap_hit=%llu snap_miss=%llu snap_mb=%.1f arena_peak_mb=%.1f pipelines=%zu layouts=%zu samplers=%zu passes=%zu images=%zu host_segments=%zu host_mb=%.1f",
@@ -6783,7 +6783,7 @@ namespace condr {
 int mode=-1,kind=0,nmode=0;uint64_t addr=0;bool render=true,gpu_ok=false;
 VkBuffer buf=VK_NULL_HANDLE;uint32_t *map=nullptr;uint32_t next=0,off=0;PFN_vkCmdBeginConditionalRenderingEXT pbegin=nullptr;PFN_vkCmdEndConditionalRenderingEXT pend=nullptr;
 void config(){
-    if(mode>=0)return;const char *e=getenv("DM_GFX_COND_RENDER");mode=e && *e?std::max(0,std::min(2,atoi(e))):0;
+    if(mode>=0)return;const char *e=getenv("DM_GFX_COND_RENDER");mode=e && *e?std::max(0,std::min(3,atoi(e))):0;
     if(mode==1){
         const bool ext=&dm_vk_cond_render && dm_vk_cond_render;
         if(ext){pbegin=(PFN_vkCmdBeginConditionalRenderingEXT)vkGetDeviceProcAddr(cfg.device,"vkCmdBeginConditionalRenderingEXT");pend=(PFN_vkCmdEndConditionalRenderingEXT)vkGetDeviceProcAddr(cfg.device,"vkCmdEndConditionalRenderingEXT");}
@@ -6794,12 +6794,19 @@ void config(){
                 VkDeviceMemory mem=VK_NULL_HANDLE;void *p=nullptr;
                 if(!vkAllocateMemory(cfg.device,&ai,nullptr,&mem) && !vkBindBufferMemory(cfg.device,buf,mem,0) && !vkMapMemory(cfg.device,mem,0,65536,0,&p) && p){map=static_cast<uint32_t*>(p);memset(map,0,65536);gpu_ok=true;}}}
         xbg_logf("NVN DM_GFX_COND_RENDER=1: VK_EXT_conditional_rendering %s",gpu_ok?"on":"not available on this device, conditions are only counted");
-    }else xbg_logf("NVN DM_GFX_COND_RENDER=%d (%s)",mode,mode==2?"host skips conditional draws":"count only");
+    }else xbg_logf("NVN DM_GFX_COND_RENDER=%d (%s)",mode,mode==3?"host skips conditional draws, a report still on the GPU is judged by the value in guest memory (the previous frame's)":mode==2?"host skips conditional draws":"count only");
 }
+// [ETERNAL] DM_GFX_COND_RENDER=3: in game ~87% of draws sit inside a SetRenderEnableConditional (the occlusion proxy's two counter
+// reports), and with the 3-slot ring and chunked submits those reports are still pending on the GPU when the draws are recorded, so
+// mode 2 always renders (stale). On the Switch the GPU skips them itself. Mode 3 judges a pending report by what guest memory holds:
+// the counters the same report address got last frame (the game reuses its query slots). An object that just became visible is drawn
+// one frame late. Counters only grow, so a pair mixing a new begin and an old end reads as not equal (render), never a false skip.
 bool evaluate(){
     if(!addr || (addr&7))return true;
-    if(rep_box.may(addr,32))for(auto &r:pending_reports)if(addr<r.addr+16 && addr+32>r.addr){++cond_stale;return true;}
-    if(overlaps_pending(addr,32)){++cond_stale;return true;}
+    bool stale=false;
+    if(rep_box.may(addr,32))for(auto &r:pending_reports)if(addr<r.addr+16 && addr+32>r.addr){stale=true;break;}
+    if(!stale && overlaps_pending(addr,32))stale=true;
+    if(stale){++cond_stale;if(mode<3)return true;++cond_stale_used;}
     uint64_t v[4];memcpy(v,reinterpret_cast<const void*>(addr),32);const bool equal=v[0]==v[2];
     const bool r=nmode==NVN_CONDITIONAL_RENDER_MODE_RENDER_IF_EQUAL?equal:!equal;
     static unsigned n=0;if(n++<24)xbg_logf("NVN cond-render: mode=%d addr=%#llx counters=%llu,%llu (timestamps %llu,%llu) -> %s",nmode,(unsigned long long)addr,(unsigned long long)v[0],(unsigned long long)v[2],(unsigned long long)v[1],(unsigned long long)v[3],r?"render":"skip");
@@ -6813,7 +6820,7 @@ void set(const p_render_cond &c){
 inline bool skip_draw(){
     if(!kind)return false;++cond_draws;++cond_draws_total;
     if(mode<=0)return false;
-    if(kind==1 || (kind==2 && !render && mode==2)){++cond_skipped;return true;}
+    if(kind==1 || (kind==2 && !render && mode>=2)){++cond_skipped;return true;}
     return false;
 }
 inline bool gpu_begin(VkCommandBuffer cmd){
