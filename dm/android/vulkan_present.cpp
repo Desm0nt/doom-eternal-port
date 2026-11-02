@@ -553,7 +553,9 @@ extern "C" void dm_pin_translator_start(void){
     pin_uclamp_once();
     if(pin_trace_cfg)std::thread(pin_trace_thread,tid).detach();
 }
-extern "C" void dm_pin_kick(void){if(!pin_xtid.load(std::memory_order_relaxed))dm_pin_translator_start();pin_kick();}
+// Only the registered translator thread is ever pinned here: with DM_NVN_SYNC=1 x_submit runs on whichever game thread submits, and pin_kick()'s
+// sched_setaffinity(0) / the unsynchronised kick_* counters must not touch any other thread.
+extern "C" void dm_pin_kick(void){int x=pin_xtid.load(std::memory_order_acquire);if(!x){dm_pin_translator_start();x=pin_xtid.load(std::memory_order_acquire);}if(x==int(gettid()))pin_kick();}
 extern "C" int dm_pin_translator_tid(void){return pin_xtid.load(std::memory_order_relaxed);}   // 0 until the first submit / present; perf_android.c's ADPF session reads it
 extern "C" void dm_android_vk_set_window(ANativeWindow *window){if(window)ANativeWindow_acquire(window);{std::lock_guard<std::mutex> l(window_mutex);if(desired)ANativeWindow_release(desired);desired=window;++generation;}window_cv.notify_all();}
 extern "C" int dm_android_vk_has_window(){return has_window(nullptr);}
