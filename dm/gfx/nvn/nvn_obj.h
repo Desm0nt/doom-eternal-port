@@ -217,6 +217,7 @@ enum {
     OP_X_RAST_DISCARD,             // p_flag                                        (SetRasterizerDiscard)
     OP_X_CLEAR_BUF,                // p_clear_buf                                   (ClearBuffer: CPU-visible, ordered like COPY_B2B)
     OP_X_FENCE_SYNC,               // sync_t * (the submit fences it; replay skips)  (CommandBufferFenceSync)
+    OP_X_RENDER_COND,              // p_render_cond                                 (SetRenderEnable / SetRenderEnableConditional; recorded for Eternal only)
     OP_X_END_
 };
 typedef struct xbg_indirect { uint64_t arguments, count_address, index_address; int32_t primitive, index_type, max_count, stride; } xbg_indirect;   // index_type -1 = arrays
@@ -226,6 +227,7 @@ typedef struct xbg_depth_bounds { uint32_t enable; float minimum, maximum; } xbg
 typedef struct { uint32_t on, index; } p_prim_restart;
 typedef struct { int32_t on; } p_flag;
 typedef struct { uint64_t addr, size; uint32_t value, _pad; } p_clear_buf;
+typedef struct { int32_t kind, mode; uint64_t addr; } p_render_cond;   // kind: 0 render enabled, 1 render disabled (SetRenderEnable(false)), 2 conditional (mode = NVNconditionalRenderMode, addr = report pair)
 
 // Metal 回放层入口（nvn_mtl.m）：把一组命令句柄回放进当前提交
 // Entry point of the Metal replay layer (nvn_mtl.m): replays a set of command handles into the current submission

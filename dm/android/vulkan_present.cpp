@@ -197,7 +197,12 @@ int create_swap(){
 #ifdef __OHOS__
     {unsigned want=4;if(const char *e=getenv("DM_SWAP_IMAGES"))want=unsigned(std::max(2,atoi(e)));ci.minImageCount=std::max(want,cap.minImageCount);}   // 马良最佳实践：重负载 3–4 张；按期望上屏时刻排帧时合成器手里多压一张，取 4 张免得翻译线程等交换链、反压到游戏帧节奏 | Maleoon best practice: 3–4 under heavy load; with desired display times the compositor holds one more buffer, so take 4 to keep the translation thread from waiting on the swapchain and back-pressuring the game cadence
 #else
-    ci.minImageCount=std::max(2u,cap.minImageCount);
+    // [ETERNAL gpu-sync] DM_SWAP_IMAGES (default 3 for Eternal, 2 for the other games; at least 2): requested swapchain image count; the surface minimum still wins. The actual count is logged below.
+    {unsigned want=2;
+#ifdef DM_GAME_ETERNAL
+     want=3;
+#endif
+     if(const char *e=getenv("DM_SWAP_IMAGES");e && *e)want=unsigned(std::max(2,atoi(e)));ci.minImageCount=std::max(want,cap.minImageCount);}
 #endif
     if(cap.maxImageCount)ci.minImageCount=std::min(ci.minImageCount,cap.maxImageCount);ci.imageFormat=sf.format;ci.imageColorSpace=sf.colorSpace;ci.imageExtent=extent;ci.imageArrayLayers=1;ci.imageUsage=VK_IMAGE_USAGE_TRANSFER_DST_BIT;ci.imageSharingMode=VK_SHARING_MODE_EXCLUSIVE;ci.preTransform=VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;ci.compositeAlpha=VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     if(!(cap.supportedCompositeAlpha&ci.compositeAlpha))for(uint32_t b=1;b<=8;b<<=1)if(cap.supportedCompositeAlpha&b){ci.compositeAlpha=VkCompositeAlphaFlagBitsKHR(b);break;}
@@ -208,6 +213,7 @@ int create_swap(){
     created_transform=cap.currentTransform;created_surface_extent=cap.currentExtent;
     __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","Swapchain: window=%dx%d extent=%ux%u currentTransform=%u supported=%u selected=%u",ANativeWindow_getWidth(active),ANativeWindow_getHeight(active),extent.width,extent.height,unsigned(cap.currentTransform),unsigned(cap.supportedTransforms),unsigned(ci.preTransform));
     r=vkGetSwapchainImagesKHR(device,swapchain,&n,nullptr);if(r)return r;images.resize(n);r=vkGetSwapchainImagesKHR(device,swapchain,&n,images.data());if(r)return r;images.resize(n);
+    __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","Swapchain images: actual=%u requested=%u (surface min=%u max=%u, DM_SWAP_IMAGES=%s)",n,ci.minImageCount,cap.minImageCount,cap.maxImageCount,getenv("DM_SWAP_IMAGES")?getenv("DM_SWAP_IMAGES"):"unset");
     // 呈现完成信号量按交换链图像分配；重新获取该图像后才能再次发信号。
     // Index present-wait semaphores by acquired image, not by CPU frame/fence.
     finished.resize(n,VK_NULL_HANDLE);VkSemaphoreCreateInfo sc{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
@@ -271,6 +277,7 @@ void wait_resize(){std::unique_lock<std::mutex> lock(window_mutex);window_cv.wai
 // 3D at a fraction and upscales it itself). Only for 8-bit UNORM RGBA/BGRA frames; anything else is presented unsharpened.
 extern "C" { int dm_vk_format_list=0; }   // VK_KHR_image_format_list enabled on the device (read by the Vulkan engine)
 extern "C" { int dm_vk_descriptor_indexing=0; }   // [ETERNAL] VK_EXT_descriptor_indexing enabled: partially bound + sampled-image update-after-bind (bindless pools)
+extern "C" { int dm_vk_cond_render=0; }   // [ETERNAL gpu-sync] VK_EXT_conditional_rendering enabled (only when DM_GFX_COND_RENDER=1; read by the Vulkan engine)
 namespace rcas {
 const uint32_t code[]={
 #include "shaders/rcas.spv.inc"
@@ -508,6 +515,15 @@ extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t byte
     auto pipe_stats_env=[]{const char *e=getenv("DM_GFX_PIPE_STATS");return e && *e && *e!='0';};
     bool pe=false;for(const auto &x:available)if(!strcmp(x.extensionName,VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME))pe=true;
     if(FILE *ps=[&]{std::string dir=path;size_t cut=dir.find_last_of('/');FILE *f=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-pipe-stats").c_str(),"rb");if(!f && pe && pipe_stats_env())f=fopen("/proc/self/stat","rb");return f;}()){fclose(ps);dext.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);pef.pipelineExecutableInfo=VK_TRUE;pef.pNext=draw.pNext;draw.pNext=&pef;}
+    // [ETERNAL gpu-sync] DM_GFX_COND_RENDER=1: VK_EXT_conditional_rendering for NVN SetRenderEnableConditional (xbg_game.cpp condr). Off unless asked for.
+    VkPhysicalDeviceConditionalRenderingFeaturesEXT crf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT};
+    if(const char *ce=getenv("DM_GFX_COND_RENDER");ce && atoi(ce)==1){
+        bool has=false;for(auto &x:available)if(!strcmp(x.extensionName,VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME))has=true;
+        VkPhysicalDeviceConditionalRenderingFeaturesEXT have{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT};
+        if(has){VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};f2.pNext=&have;vkGetPhysicalDeviceFeatures2(physical,&f2);}
+        if(has && have.conditionalRendering){dext.push_back(VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME);crf.conditionalRendering=VK_TRUE;crf.pNext=draw.pNext;draw.pNext=&crf;dm_vk_cond_render=1;}
+        __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","VK_EXT_conditional_rendering: listed=%d feature=%u -> %s",int(has),unsigned(have.conditionalRendering),dm_vk_cond_render?"enabled":"off");
+    }
 #ifdef DM_GAME_ETERNAL
     // [ETERNAL] id Tech 7 shaders index the whole texture / sampler pools: the engine mirrors them in update-after-bind descriptor
     // arrays (xbg_game.cpp namespace bindless). Only the features it uses are enabled; it logs and skips such shaders without them.
