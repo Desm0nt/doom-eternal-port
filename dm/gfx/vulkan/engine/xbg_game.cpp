@@ -3675,7 +3675,12 @@ void load_now(){
 }
 void load(){std::call_once(load_once,load_now);}
 bool skipped_mt(const std::string &key){load();std::string spv;{std::lock_guard<std::mutex> g(skip_mu);auto f=skip.find(key);if(f==skip.end())return false;spv=f->second;}return spv==spv_of(key);}   // [ETERNAL] warm threads (no `told` log, no unlocked map read)
-bool skipped(const std::string &key){load();if(skip.empty())return false;auto f=skip.find(key);if(f==skip.end() || f->second!=spv_of(key))return false;if(told.insert(key).second)xbg_logf("NVN dispatch of compute shader %s skipped (gfx-pipe-skip)",key.c_str());return true;}
+bool skipped(const std::string &key){load();
+#ifdef DM_GAME_ETERNAL
+    // [ETERNAL] A compute shader the warm threads died on (gfx-gpipe-skip, single-key entry) is not dispatched either: else the runtime build would crash the same compiler again
+    if(gskipped(key)){if(told.insert(key).second)xbg_logf("NVN dispatch of compute shader %s skipped (gfx-gpipe-skip)",key.c_str());return true;}
+#endif
+    if(skip.empty())return false;auto f=skip.find(key);if(f==skip.end() || f->second!=spv_of(key))return false;if(told.insert(key).second)xbg_logf("NVN dispatch of compute shader %s skipped (gfx-pipe-skip)",key.c_str());return true;}
 // 一个着色器第一次建成之后就不再写记号：同一着色器换布局再建不会走到编译器的另一条路，也省掉每次派发的文件操作。
 // Once a shader has built once it is no longer marked: rebuilding it for another layout does not take the compiler down a
 // different path, and dispatches do not pay for the file operations.
