@@ -3774,6 +3774,35 @@ void capture_read_buffers(const std::vector<Descriptors::InputBuffer> &inputs){
     if(!pending_writebacks.empty() || !pending_reports.empty())resolve_pending();else gpu_sync(perf.sync_readback);
     for(auto &s:staged){s.staging.invalidate();capture_log("BUFFER label=%s phase=post-draw gpuCopy=1 buffer=%p bufferOffset=%llu descriptorBytes=%zu copiedBytes=%zu truncated=%u",s.input.label.c_str(),(void*)s.input.buffer,(unsigned long long)s.input.offset,s.input.descriptor_bytes,s.bytes,s.bytes!=s.input.descriptor_bytes);capture_data(s.input.label.c_str(),s.staging.mapped,s.bytes);}
 }
+// A selected compute dispatch needs its input BEFORE the kernel clears it. Queue
+// both copies around the dispatch without a fence in between: synchronizing the
+// PRE copy would retire d/c.command and could change the indirect execution path.
+struct ComputeCapture {
+    struct Staged {Descriptors::InputBuffer input;Buffer staging;size_t bytes;std::string phase,label;};
+    std::vector<Staged> staged;uint64_t reserved=0;
+};
+bool capture_compute_collect_buffers=false; // metadata only; preserve normal storage-chain/pro-copy selection
+void capture_compute_stage(ComputeCapture &batch,VkCommandBuffer command,const std::vector<Descriptors::InputBuffer> &inputs,const char *phase){
+    const uint64_t available=capture.bytes<capture_limit?capture_limit-capture.bytes:0;
+    full_barrier(command);
+    for(const auto &input:inputs){
+        const uint64_t left=batch.reserved<available?available-batch.reserved:0;
+        const uint64_t bytes=std::min<uint64_t>({input.descriptor_bytes,input.available,16ull*1024*1024,left});
+        if(!bytes || batch.staged.size()>=512){capture_log("SKIP label=%s phase=%s reason=descriptor-buffer-budget",input.label.c_str(),phase);continue;}
+        Buffer staging=readback_buffer(size_t(bytes));VkBufferCopy copy{input.offset,staging.offset,bytes};
+        vkCmdCopyBuffer(command,input.buffer,staging.buffer,1,&copy);
+        VkBufferMemoryBarrier host{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};host.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;host.dstAccessMask=VK_ACCESS_HOST_READ_BIT;host.srcQueueFamilyIndex=host.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;host.buffer=staging.buffer;host.offset=staging.offset;host.size=bytes;
+        vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&host,0,nullptr);
+        batch.staged.push_back({input,staging,size_t(bytes),phase,std::string(phase)+"-"+input.label});batch.reserved+=bytes;
+    }
+    full_barrier(command);
+}
+void capture_compute_export(ComputeCapture &batch){
+    // d.defer_writeback() must precede this fence. As in the draw reader above,
+    // export before any new arena allocations can reuse the retired staging.
+    if(!pending_writebacks.empty() || !pending_reports.empty())resolve_pending();else gpu_sync(perf.sync_readback);
+    for(auto &s:batch.staged){s.staging.invalidate();capture_log("BUFFER label=%s phase=%s gpuCopy=1 buffer=%p bufferOffset=%llu descriptorBytes=%zu copiedBytes=%zu truncated=%u",s.label.c_str(),s.phase.c_str(),(void*)s.input.buffer,(unsigned long long)s.input.offset,s.input.descriptor_bytes,s.bytes,s.bytes!=s.input.descriptor_bytes);capture_data(s.label.c_str(),s.staging.mapped,s.bytes);}
+}
 // Per-draw descriptor records were one make_shared + vector reservations each (≈1800/frame, slow musl malloc). They live
 // until the slot's fence like before, then return to a free list with their capacity.
 std::vector<std::unique_ptr<Descriptors>> desc_all;std::vector<Descriptors*> desc_free;
@@ -5016,7 +5045,7 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
                 need(n && n<=size_t(is_storage?properties.limits.maxStorageBufferRange:properties.limits.maxUniformBufferRange),"Descriptor range exceeds device limit");
                 if(write.descriptorType==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC){buffer_infos.push_back({buffer->buffer,0,n});if(desc_memo_recording)desc_memo_dyn.push_back({(uint64_t(b.binding)<<32)|element,buffer->buffer,uint32_t(buffer->offset+buffer_offset),b.source==XBG_SOURCE_UNIFORM,uint8_t(b.source),uint8_t(ns),uint8_t(b.source==XBG_SOURCE_DRIVER0?0:1)});dynamic_list.push_back({(uint64_t(b.binding)<<32)|element,uint32_t(buffer->offset+buffer_offset)});}
                 else buffer_infos.push_back({buffer->buffer,buffer->offset+buffer_offset,n});write.pBufferInfo=&buffer_infos.back();
-                if(capture.active){char label[100];snprintf(label,sizeof(label),"st%u-bind%u-el%u-buffer",st,b.binding,element);capture_log("BUFFER_BIND label=%s shader=%s nvnStage=%u sourceKind=%u slot=%u guest=%p copied=%zu descriptorBytes=%zu buffer=%p bufferOffset=%llu",label,shader.key.c_str(),ns,b.source,slot,data,copy,n,(void*)buffer->buffer,(unsigned long long)(buffer->offset+buffer_offset));if(out.capture_buffers.size()<256)out.capture_buffers.push_back({buffer->buffer,buffer->offset+buffer_offset,n,buffer_offset<buffer->size?buffer->size-buffer_offset:0,label});else capture_log("SKIP label=%s reason=descriptor-buffer-count",label);}
+                if(capture.active || capture_compute_collect_buffers){char label[100];snprintf(label,sizeof(label),"st%u-bind%u-el%u-buffer",st,b.binding,element);capture_log("BUFFER_BIND label=%s shader=%s nvnStage=%u sourceKind=%u slot=%u guest=%p copied=%zu descriptorBytes=%zu buffer=%p bufferOffset=%llu",label,shader.key.c_str(),ns,b.source,slot,data,copy,n,(void*)buffer->buffer,(unsigned long long)(buffer->offset+buffer_offset));if(out.capture_buffers.size()<256)out.capture_buffers.push_back({buffer->buffer,buffer->offset+buffer_offset,n,buffer_offset<buffer->size?buffer->size-buffer_offset:0,label});else capture_log("SKIP label=%s reason=descriptor-buffer-count",label);}
             }else{
                 DESC_SCOPE(ImageLookup);
                 bool img_fast=false,img_cacheable=false;ImgKey ikey{};
@@ -5834,6 +5863,16 @@ void dispatch(const p_dispatch &p){
     preflight_cpu_reads();
     INDLOGK(4,"NVN IND dispatch cs=%.16s %dx%dx%d indirect=%d",state.shader[5]?state.shader[5]->key.c_str():"-",p.x,p.y,p.z,dispatch_indirect!=nullptr);
     if(draw_log_fp)fprintf(draw_log_fp,"DISPATCH %u cs=%s %dx%dx%d\n",draw_log_n++,state.shader[5]?state.shader[5]->key.c_str():"-",p.x,p.y,p.z);CPU_SCOPE(Dispatch);provenance_log("DISPATCH shader=%s",state.shader[5]?state.shader[5]->key.c_str():"null");need(state.shader[5],"Dispatch has no genuine compute shader");need(p.x>=0 && p.y>=0 && p.z>=0,"Negative compute dispatch");if(!p.x||!p.y||!p.z)return;if(pipeguard::skipped(state.shader[5]->key))return;need(uint32_t(p.x)<=properties.limits.maxComputeWorkGroupCount[0] && uint32_t(p.y)<=properties.limits.maxComputeWorkGroupCount[1] && uint32_t(p.z)<=properties.limits.maxComputeWorkGroupCount[2],"Compute dispatch exceeds device limit");
+    // Only an explicit unmatched CS prefix can begin a compute capture. This is
+    // inside dispatch(), AFTER OP_COUNT_+2 selected GPU indirect execution; setting
+    // capture.active in its caller would force the diagnostic onto the CPU path.
+    const bool capture_compute=capture.trace && !capture.match.empty() && !capture.matched &&
+        !std::strncmp(state.shader[5]->key.c_str(),capture.match.c_str(),capture.match.size()) &&
+        capture_begin("dispatch",stats.presents,state.shader[5]->key.c_str());
+    if(capture_compute)capture_log("DISPATCH cs=%s indirect=%u suppliedXYZ=%d,%d,%d dimensions=%s",state.shader[5]->key.c_str(),dispatch_indirect!=nullptr,p.x,p.y,p.z,dispatch_indirect?"see-pre-dispatch-indirect-args":"direct");
+    // active would disable storage-chain and prior-slot pro-copy fast paths in
+    // descriptors_build. Collect actual bindings without changing that choice.
+    if(capture_compute){capture.active=false;capture_compute_collect_buffers=true;}
 #ifdef DM_GAME_ETERNAL
     if(bindless::uses(true))bindless::sync(recording_slot().cmd,true);   // [ETERNAL] as in draw(): sync before taking the command buffer
 #endif
@@ -5841,12 +5880,23 @@ void dispatch(const p_dispatch &p){
 #ifdef DM_GAME_ETERNAL
     {VkCommandBuffer now=recording_slot().cmd;if(now!=c.command){static unsigned n=0;if(n++<8)xbg_logf("NVN dispatch: descriptors() ended the submission (cb %p -> %p); recording into the new one",(void*)c.command,(void*)now);c.command=now;full_barrier(c.command);}}
 #endif
-VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};ci.stage={VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};ci.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;ci.stage.module=state.shader[5]->module;ci.stage.pName="main";ci.layout=d.pipeline_layout;PipelineLease pipeline;{CPU_SCOPE(Pipeline);XbgPipelineKey key;bool cacheable=xbg_compute_pipeline_key(key,ci,d.entry->definition.view());pipeline_lookup(pipeline,key,cacheable,nullptr,&ci);}if(!pipeline.pipeline){c.finish();return;}vkCmdBindPipeline(c.command,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline.pipeline);
+    if(capture_compute){capture_compute_collect_buffers=false;capture.active=true;}
+VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};ci.stage={VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};ci.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;ci.stage.module=state.shader[5]->module;ci.stage.pName="main";ci.layout=d.pipeline_layout;PipelineLease pipeline;{CPU_SCOPE(Pipeline);XbgPipelineKey key;bool cacheable=xbg_compute_pipeline_key(key,ci,d.entry->definition.view());pipeline_lookup(pipeline,key,cacheable,nullptr,&ci);}if(!pipeline.pipeline){c.finish();if(capture_compute){capture_log("SKIP phase=dispatch reason=pipeline-unavailable");capture.active=false;}return;}
+    ComputeCapture capture_batch;
+    if(capture_compute){
+        if(dispatch_indirect){std::vector<Descriptors::InputBuffer> args{{dispatch_indirect->buffer,dispatch_indirect->offset,12,dispatch_indirect->size,"indirect-args"}};capture_compute_stage(capture_batch,c.command,args,"pre-dispatch");}
+        capture_compute_stage(capture_batch,c.command,d.capture_buffers,"pre-dispatch");
+    }
+    vkCmdBindPipeline(c.command,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline.pipeline);
     {VkDescriptorSet sets[2]={d.set,VK_NULL_HANDLE};uint32_t nsets=1;
 #ifdef DM_GAME_ETERNAL
      if(d.entry && d.entry->pool){sets[1]=bindless::slot_set();nsets=2;}   // [ETERNAL] set 1: bindless pool mirror (Commands already fenced the dispatch)
 #endif
-     vkCmdBindDescriptorSets(c.command,VK_PIPELINE_BIND_POINT_COMPUTE,d.pipeline_layout,0,nsets,sets,uint32_t(d.dynamic_offsets.size()),d.dynamic_offsets.data());}int prof_dispatch=pass_prof_compute_begin(c.command,p);if(dispatch_indirect)vkCmdDispatchIndirect(c.command,dispatch_indirect->buffer,dispatch_indirect->offset);else vkCmdDispatch(c.command,p.x,p.y,p.z);mark_storage_images();pass_prof_complete(c.command,prof_dispatch);bright::after_dispatch(c);VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};b.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;b.dstAccessMask=VK_ACCESS_HOST_READ_BIT;vkCmdPipelineBarrier(c.command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&b,0,nullptr,0,nullptr);c.finish();++perf.dispatches;d.defer_writeback();++stats.dispatches;}
+     vkCmdBindDescriptorSets(c.command,VK_PIPELINE_BIND_POINT_COMPUTE,d.pipeline_layout,0,nsets,sets,uint32_t(d.dynamic_offsets.size()),d.dynamic_offsets.data());}int prof_dispatch=pass_prof_compute_begin(c.command,p);if(dispatch_indirect)vkCmdDispatchIndirect(c.command,dispatch_indirect->buffer,dispatch_indirect->offset);else vkCmdDispatch(c.command,p.x,p.y,p.z);
+    if(capture_compute)capture_compute_stage(capture_batch,c.command,d.capture_buffers,"post-dispatch");
+    mark_storage_images();pass_prof_complete(c.command,prof_dispatch);bright::after_dispatch(c);VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};b.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;b.dstAccessMask=VK_ACCESS_HOST_READ_BIT;vkCmdPipelineBarrier(c.command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&b,0,nullptr,0,nullptr);c.finish();++perf.dispatches;d.defer_writeback();++stats.dispatches;
+    if(capture_compute){capture_compute_export(capture_batch);capture.active=false;}
+}
 
 struct MaskedClear {
     VkShaderModule vs{},fs{};VkPipelineLayout layout{};VkPipeline pipeline{};
