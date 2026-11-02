@@ -114,6 +114,7 @@ __attribute__((weak)) float dm_bright_k(void);
 extern "C" uint64_t mtl_addr_avail(uint64_t addr);
 extern "C" void mtl_addr_near(uint64_t addr,uint64_t *lo,uint64_t *size);
 extern "C" unsigned long long mtl_pool_gen(void);
+extern "C" int mtl_pool_events(unsigned long long since,uint64_t *lo,uint64_t *hi,int cap,unsigned long long *now);   // [ETERNAL] nvn_vk.c: pool ranges behind the generations (since, now]; -1: more than cap or too old
 extern "C" int mtl_addr_range(uint64_t addr,uint64_t len,uint64_t *lo,uint64_t *hi);
 extern "C" int mtl_addr(uint64_t addr,uint64_t len,void **buf,uint64_t *off);   // nvn_vk.c: live GPU pools
 extern "C" int mtl_pool_snapshot(uint64_t *lo,uint64_t *size,int cap,unsigned long long *gen);   // [ETERNAL] nvn_vk.c: sorted-snapshot source for DM_GFX_FAST_LOOKUPS
@@ -2366,6 +2367,25 @@ template<class B> VkFormat storage_int_view(const B &b,Image &im,const view_t *v
 }
 std::map<uintptr_t,size_t> pools;
 uint64_t live_gen=1;   // [ETERNAL] bumped when `pools` or bindless::released change (the mirror's per-frame fast path)
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL] bindless-gen (DM_GFX_BINDLESS_PRECISE, default 1; 0 = every pool add/del / texture release bumps live_gen and every slot mirror rebuilds
+// from scratch, 24-43 ms each). live_gen and the pool generation the mirrors compare now move only when the liveness of a REGISTERED texture can
+// have changed, and the serials concerned go into `log`, which every slot mirror replays from its own cursor (bindless::lv_replay): entries of
+// other ids stay valid, the concerned ids are looked at in full. Most bumps were none of that: nvn_vk.c registers every direct command record
+// (copy / event / counter report, 2-3 a submission) as a pool and removes it at the commit, and heap records never hold a texture.
+namespace lvx{
+struct Cand{uint64_t serial,size;};
+std::multimap<uint64_t,Cand> addrs;std::unordered_set<uint64_t> serials;   // every (storage address -> serial, size) a registration ever named, and the serials: insert-only supersets
+std::vector<uint64_t> log;uint64_t base=0;   // serials whose liveness changed (0 = "everything": replayers take the old path); base: logical index of log[0]
+uint64_t pg_eff=1,pg_seen=0;   // effective game-thread pool generation (mtl_pool_gen moves for every pool, this one for pools under a registered texture) and the mtl generation consumed
+uint64_t n_add=0,n_add_hit=0,n_del=0,n_del_hit=0,n_rel=0,n_rel_hit=0,n_game=0,n_game_hit=0,n_other=0,n_over=0,n_replay=0,n_full=0,n_serials=0,n_restamp=0,n_visit=0,replay_ns=0;   // per bump site: events / those that moved a registered texture
+bool on(){static const bool v=[]{const char *e=getenv("DM_GFX_BINDLESS_PRECISE");const bool on=!(e && *e=='0');xbg_logf("NVN bindless precise invalidation=%d (DM_GFX_BINDLESS_PRECISE=0: any pool add/del or texture release rebuilds every mirror)",int(on));return on;}();return v;}
+void note(const tex_t &t){if(!t.mem)return;serials.insert(t.serial);const uint64_t a=uint64_t(uintptr_t(t.mem));auto r=addrs.equal_range(a);for(auto i=r.first;i!=r.second;++i)if(i->second.serial==t.serial && i->second.size==uint64_t(t.L.size))return;addrs.emplace(a,Cand{t.serial,uint64_t(t.L.size)});}
+void push(const uint64_t *s,size_t n){if(!s || n>4096){s=nullptr;n=1;}   // a marker: too many to replay one by one
+    if(log.size()+n>32768){base+=log.size();log.clear();}   // mirrors behind the trim take the old path
+    if(!s)log.push_back(0);else log.insert(log.end(),s,s+n);}
+}
+#endif
 struct RegisteredTexture{tex_t texture{};view_t view{};bool has_view=false;uint64_t revision=0;};
 // Bumped by every event that can fail a descriptor memo entry's per-image checks: a texture registration that changes, an
 // image created or released for a serial. A memo hit repeats those checks only when it moved since the entry's last ones.
@@ -2403,7 +2423,11 @@ static bool register_texture_record(RegisteredTexture &slot,const tex_t &texture
     if(view && (view->set_levels || view->set_layers || view->set_format || view->set_target)){next.view=*view;next.has_view=true;}
 #endif
     bool changed=!slot.revision || !registered_texture_equal(slot,next);
-    next.revision=slot.revision+uint64_t(changed);slot=next;if(changed){++memo_check_gen;++tex_reg_gen;}return changed;
+    next.revision=slot.revision+uint64_t(changed);slot=next;if(changed){++memo_check_gen;++tex_reg_gen;
+#ifdef DM_GAME_ETERNAL
+        lvx::note(texture);   // the storage this registration names: pool events and releases are matched against it (bindless-gen)
+#endif
+    }return changed;
 }
 struct MemoImage{const tex_t *first;Image *second;const RegisteredTexture *record;uint64_t revision;uint8_t storage=0;};   // storage: bound as a storage image (perf3 memo_simg replays its write marks)
 using PoolKey=std::pair<uintptr_t,int64_t>;
@@ -4827,7 +4851,9 @@ struct Mirror{VkDescriptorPool pool{};VkDescriptorSet set{};std::vector<TexEntry
     // [ETERNAL] bindless-events: which image covers an id (cov_im / cov: its content can only change through a write event of bev::log or
     // an explicit note) and the ids that must still be looked at every frame (vol: untracked, not yet stable, not uploaded; vcls: in vol).
     bool ev_valid=false;uint64_t ev_cur=0,ev_epoch=0,ev_live=0,ev_pgen=0,ev_lost=0,ev_rb=0,ev_streak=0,ev_hold=0;   // ev_rb/streak/hold: back-off when rebuilds follow each other
-    std::vector<const Image*> cov_im;std::unordered_map<const Image*,std::vector<uint32_t>> cov;std::vector<uint32_t> vol,vol_scr;std::vector<uint8_t> vcls;};
+    std::vector<const Image*> cov_im;std::unordered_map<const Image*,std::vector<uint32_t>> cov;std::vector<uint32_t> vol,vol_scr;std::vector<uint8_t> vcls;
+    // [ETERNAL] bindless-gen: lvx::log cursor and the live_gen / pool generation this mirror's entries are current for; lv_pend: ids whose liveness changed (looked at in full by the next fresh sync, lv_flag marks them)
+    uint64_t lv_cur=0,lv_live=0,lv_pg=0;std::vector<uint32_t> lv_pend;std::vector<uint8_t> lv_flag;};
     // tex_epoch: memo_epoch of the last texture walk (a mutable upgrade replaces views)
 Mirror mirror[slot_max];uint64_t cache_gen=1;   // cache_gen: bumped when the sampler cache is destroyed (clear_descriptor_caches)
 uint64_t syncs=0,walks=0,tex_writes=0,samp_writes=0,shape_null=0,dead=0,walk_ns=0,full_walks=0,inc_syncs=0,why_walk[7]={};
@@ -4893,9 +4919,82 @@ bool live(const tex_t &t){
     auto it=pools.upper_bound(uintptr_t(t.mem));if(it==pools.begin())return false;--it;
     const uint64_t a=uint64_t(uintptr_t(t.mem));return a>=it->first && a+t.L.size<=uint64_t(it->first)+it->second;
 }
+// [ETERNAL] bindless-gen: live() for an (address, size, serial) triple, as the registration named it.
+bool live_at(uint64_t a,uint64_t size,uint64_t serial){
+    if(released.count(serial))return false;
+    auto it=pools.upper_bound(uintptr_t(a));if(it==pools.begin())return false;--it;
+    return a>=it->first && a+size<=uint64_t(it->first)+it->second;
+}
+// A pool add (n bytes at p) or delete: `pools` changes, and live_gen only when a registered texture's liveness does. Only textures starting in
+// [p, hi) can change: a texture is governed by the pool with the greatest base <= its address; beyond `end` (the next base) nothing changes, and
+// beyond every extent involved (the new / old pool, the previous pool) it is dead before and after. Both states are evaluated for those.
+void pool_change(uintptr_t p,bool add,size_t n){
+    if(add)++lvx::n_add;else ++lvx::n_del;
+    if(!lvx::on()){if(add){pools[p]=n;++lvx::n_add_hit;}else{pools.erase(p);++lvx::n_del_hit;}++live_gen;return;}
+    size_t old=0;{auto f=pools.find(p);if(f!=pools.end())old=f->second;}
+    auto nx=pools.upper_bound(p);uint64_t hi=std::max<uint64_t>(uint64_t(p)+n,uint64_t(p)+old);
+    {auto g=pools.lower_bound(p);if(g!=pools.begin()){--g;hi=std::max<uint64_t>(hi,uint64_t(g->first)+g->second);}}
+    if(nx!=pools.end())hi=std::min<uint64_t>(hi,uint64_t(nx->first));
+    struct C{uint64_t a,size,serial;bool before;};static std::vector<C> cs;cs.clear();
+    for(auto it=lvx::addrs.lower_bound(uint64_t(p));it!=lvx::addrs.end() && it->first<hi;++it)cs.push_back({it->first,it->second.size,it->second.serial,live_at(it->first,it->second.size,it->second.serial)});
+    if(add)pools[p]=n;else pools.erase(p);
+    static std::vector<uint64_t> ch;ch.clear();for(const C &c:cs)if(live_at(c.a,c.size,c.serial)!=c.before)ch.push_back(c.serial);
+    if(ch.empty())return;
+    std::sort(ch.begin(),ch.end());ch.erase(std::unique(ch.begin(),ch.end()),ch.end());
+    ++live_gen;lvx::push(ch.data(),ch.size());if(add)++lvx::n_add_hit;else ++lvx::n_del_hit;
+}
+// A texture release: the serial joins `released`; live_gen moves only when a registration names that serial.
+void tex_released(uint64_t serial){
+    ++lvx::n_rel;const bool first=released.insert(serial).second;
+    if(!lvx::on()){++live_gen;++lvx::n_rel_hit;return;}
+    if(first && lvx::serials.count(serial)){++live_gen;++lvx::n_rel_hit;lvx::push(&serial,1);}
+}
+// The game-thread pool generation entries are stamped with. mtl_pool_gen moves for every pool the game thread adds or deletes; this one moves
+// when such a pool lies under a registered texture (nvn_vk.c keeps the ranges of the last 1024 events), and names the serials in lvx::log.
+uint64_t pool_gen_eff(){
+    const unsigned long long g=mtl_pool_gen();
+    if(!lvx::on())return g;
+    if(g==lvx::pg_seen)return lvx::pg_eff;
+    if(!lvx::pg_seen){lvx::pg_seen=g;return lvx::pg_eff;}   // nothing is stamped before the first call
+    uint64_t lo[64],hi[64];unsigned long long now=g;const int n=mtl_pool_events(lvx::pg_seen,lo,hi,64,&now);
+    static std::vector<uint64_t> ch;ch.clear();bool lost=n<0;
+    if(!lost){lvx::n_game+=uint64_t(n);
+        auto span=[&](uint64_t a,uint64_t b){for(auto it=lvx::addrs.lower_bound(a);it!=lvx::addrs.end() && it->first<b;++it)ch.push_back(it->second.serial);};
+        for(int i=0;i<n;i++){span(lo[i],hi[i]);
+            if(nvn_sparse_phys_users){uint64_t out[64][2];const int r=nvn_sparse_phys_users(reinterpret_cast<const void*>(lo[i]),hi[i]-lo[i],out,64);   // a physical pool: the textures of virtual pools that map it too
+                if(r<0)lost=true;else for(int k=0;k<r;k++)span(out[k][0],out[k][0]+out[k][1]);}}}
+    if(lost){++lvx::n_over;++lvx::pg_eff;lvx::push(nullptr,0);}
+    else{
+        if(!ch.empty()){std::sort(ch.begin(),ch.end());ch.erase(std::unique(ch.begin(),ch.end()),ch.end());++lvx::pg_eff;lvx::push(ch.data(),ch.size());++lvx::n_game_hit;}}
+    lvx::pg_seen=now;return lvx::pg_eff;
+}
+// Bring a mirror's entries up to date with the liveness events since its cursor: entries of the serials concerned are forced stale (gen 0) and their ids
+// queued (lv_pend; ids of a registration without an image too: a pool that came back can revive them), every other entry that was current is
+// re-stamped with the new generations. Not possible (cursor trimmed, a marker in the log): the stamps stay as they are, the entries read stale
+// and the rebuild / full scan visits them, as it always did.
+void lv_replay(Mirror &m,uint64_t pg){
+    if(m.lv_live==live_gen && m.lv_pg==pg)return;
+    const uint64_t end=lvx::base+lvx::log.size();bool full=m.lv_cur<lvx::base;
+    if(m.nn.size()!=POOL){m.lv_cur=end;m.lv_live=live_gen;m.lv_pg=pg;return;}   // never walked: no entries yet
+    if(!full)for(uint64_t c=m.lv_cur;c<end;c++)if(!lvx::log[size_t(c-lvx::base)]){full=true;break;}
+    if(full||!lvx::on()){++lvx::n_full;m.lv_cur=end;m.lv_live=live_gen;m.lv_pg=pg;for(uint32_t id:m.lv_pend)m.lv_flag[id]=0;m.lv_pend.clear();return;}
+    const uint64_t t0=timing_clock();++lvx::n_replay;
+    static std::unordered_set<uint64_t> ser;ser.clear();for(uint64_t c=m.lv_cur;c<end;c++)ser.insert(lvx::log[size_t(c-lvx::base)]);
+    lvx::n_serials+=ser.size();
+    if(m.lv_flag.size()!=POOL)m.lv_flag.assign(POOL,0);
+    auto pend=[&](uint32_t id){if(!m.lv_flag[id]){m.lv_flag[id]=1;m.lv_pend.push_back(id);}};
+    for(uint64_t s:ser){auto f=m.by_serial.find(s);if(f!=m.by_serial.end())for(uint32_t id:f->second)pend(id);}
+    for(uint32_t id:m.nn_list){if(!m.nn[id])continue;
+        for(int k=0;k<2;k++){TexEntry &e=m.tex[k][id];if(!e.im)continue;
+            if(ser.count(e.serial)){e.gen=0;pend(id);}
+            else if(e.gen==m.lv_live && e.pgen==m.lv_pg){e.gen=live_gen;e.pgen=pg;++lvx::n_restamp;}}}
+    if(m.ev_live==m.lv_live)m.ev_live=live_gen;   // the coverage index stays current for the ids not concerned
+    if(m.ev_pgen==m.lv_pg)m.ev_pgen=pg;
+    m.lv_cur=end;m.lv_live=live_gen;m.lv_pg=pg;lvx::replay_ns+=timing_clock()-t0;
+}
 void invalidate(){++cache_gen;for(auto &m:mirror){for(auto &t:m.tex)for(auto &e:t)e=TexEntry{};m.ttable=m.stable=nullptr;}}
 void reset_residency();
-void destroy(){released.clear();++live_gen;reset_residency();registration_index.reset();for(auto &m:mirror){if(m.pool)vkDestroyDescriptorPool(cfg.device,m.pool,nullptr);m=Mirror{};}
+void destroy(){released.clear();++live_gen;++lvx::n_other;reset_residency();registration_index.reset();for(auto &m:mirror){if(m.pool)vkDestroyDescriptorPool(cfg.device,m.pool,nullptr);m=Mirror{};}
     std::lock_guard<std::mutex> g(layout_mu);if(layout_handle)vkDestroyDescriptorSetLayout(cfg.device,layout_handle,nullptr);layout_handle=VK_NULL_HANDLE;}
 bool uses(bool compute){for(unsigned st=0;st<6;st++)if(state.shader[st] && (st==5)==compute && state.shader[st]->pool_mask)return true;return false;}
 VkDescriptorSet slot_set(){VkDescriptorSet s=mirror[slot_index].set;need(s!=VK_NULL_HANDLE,"Bindless pool set used before its sync");return s;}
@@ -5166,6 +5265,7 @@ void sync_impl(VkCommandBuffer cmd,bool compute,bool stamp_hit){
         VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};ai.descriptorPool=m.pool;ai.descriptorSetCount=1;ai.pSetLayouts=&l;VK(vkAllocateDescriptorSets(cfg.device,&ai,&m.set));
         for(auto &t:m.tex)t.assign(POOL,TexEntry{});m.par.assign(POOL,samp_par{});m.samp.assign(POOL,VK_NULL_HANDLE);
         xbg_logf("NVN bindless: slot %u pool mirror set created (%u 2D + %u 3D textures, %u samplers, update-after-bind)",slot_index,POOL,POOL,POOL);}
+    const uint64_t pgn=pool_gen_eff();lv_replay(m,pgn);   // [ETERNAL] bindless-gen: liveness events first (entries are compared with live_gen / pgn below)
     const std::map<int,RegisteredTexture> *tt=&legacy_textures;if(state.texture_pool.pool){auto f=textures.find(pool_key(&state.texture_pool));if(f!=textures.end())tt=&f->second;}
     const std::map<int,samp_par> *stab=&legacy_samplers;if(state.sampler_pool.pool){auto f=samplers.find(pool_key(&state.sampler_pool));if(f!=samplers.end())stab=&f->second;}
     const bool fresh=m.submission!=slot_serial;
@@ -5231,7 +5331,7 @@ void sync_impl(VkCommandBuffer cmd,bool compute,bool stamp_hit){
         const bool walk=views_moved || m.ttable!=tt || m.tex_n!=state.texture_pool.n || m.created_seen<created_base || m.erased_seen<erased_base || m.reg_seen<reg_base || m.nn.size()!=POOL;
         if(walk){if(views_moved)++why_walk[0];if(m.ttable!=tt)++why_walk[1];if(m.erased_seen<erased_base)++why_walk[2];if(m.tex_n!=state.texture_pool.n)++why_walk[3];if(m.reg_seen<reg_base)++why_walk[4];if(m.created_seen<created_base)++why_walk[5];if(m.nn.size()!=POOL)++why_walk[6];}
         // One mirror id: its registration (null: none), its shape, and an image for it when it has one (lazy) or always.
-        const unsigned long long pool_gen_now=mtl_pool_gen();
+        const unsigned long long pool_gen_now=pgn;
         auto visit=[&](uint32_t id,const RegisteredTexture *rec){
             // [ETERNAL] Fast path of the per-frame content check: an entry whose registration, image, pools (ours and the game
             // thread's) and views are all unchanged since it was stored only needs get_image's content check and the layout. The full
@@ -5271,7 +5371,8 @@ void sync_impl(VkCommandBuffer cmd,bool compute,bool stamp_hit){
                 const RegisteredTexture *rec=it!=tt->end() && it->first==int(id) && id!=0 && (state.texture_pool.n<=0 || int(id)<state.texture_pool.n)?&it->second:nullptr;
                 visit(id,rec);if(rec){auto &v=m.by_serial[rec->texture.serial];if(v.empty() || v.back()!=id)v.push_back(id);}
                 const bool has=m.tex[0][id].im || m.tex[1][id].im;m.nn[id]=has;if(has)m.nn_list.push_back(id);}
-            m.ttable=tt;m.tex_n=state.texture_pool.n;m.submission=slot_serial;m.tex_epoch=epoch;m.reg_gen=tex_reg_gen;m.created_seen=created_base+created_serials.size();m.erased_seen=erased_base+erased_serials.size();m.reg_seen=reg_base+reg_ids.size();++full_walks;}
+            m.ttable=tt;m.tex_n=state.texture_pool.n;m.submission=slot_serial;m.tex_epoch=epoch;m.reg_gen=tex_reg_gen;m.created_seen=created_base+created_serials.size();m.erased_seen=erased_base+erased_serials.size();m.reg_seen=reg_base+reg_ids.size();++full_walks;
+            for(uint32_t id:m.lv_pend)m.lv_flag[id]=0;m.lv_pend.clear();m.lv_cur=lvx::base+lvx::log.size();m.lv_live=live_gen;m.lv_pg=pgn;}   // [ETERNAL] bindless-gen: the walk looked at every id
         else if(slot_serial==s0){
             // [ETERNAL] bindless-events: after every look at an id, decide who has to ask again. Covered: the image of the id is rendered into
             // (its content is not guest memory), or it is uploaded and a guest write to its pages is announced in the event ring (tracked and
@@ -5292,6 +5393,8 @@ void sync_impl(VkCommandBuffer cmd,bool compute,bool stamp_hit){
                     if(want)m.cov[want].push_back(id);m.cov_im[id]=want;}
                 if(!want && has && !m.vcls[id]){m.vcls[id]=1;m.vol.push_back(id);}};
             auto track=[&](uint32_t id){const bool has=m.tex[0][id].im || m.tex[1][id].im;if(has && !m.nn[id])m.nn_list.push_back(id);m.nn[id]=has;if(evt)reclass(id);};
+            if(fresh && !m.lv_pend.empty()){std::vector<uint32_t> pv;pv.swap(m.lv_pend);for(uint32_t id:pv)m.lv_flag[id]=0;   // [ETERNAL] bindless-gen: ids whose texture's liveness changed (lv_replay), looked at in full before any pass
+                for(uint32_t id:pv){visit(id,lookup(id));track(id);++lvx::n_visit;}}
             // Content checks of the ids holding images (dropped ones leave the list): once per presented frame. Creations, erasures
             // and re-registrations are visited above / below from their logs, so neither a new submission (~10 a frame) nor a
             // memo_check_gen bump needs the whole list again (that was ~35% of the translation thread on the phone).
@@ -5408,10 +5511,12 @@ void sync_impl(VkCommandBuffer cmd,bool compute,bool stamp_hit){
         (unsigned long long)syncs,(unsigned long long)full_walks,(unsigned long long)why_walk[0],(unsigned long long)why_walk[1],(unsigned long long)why_walk[2],(unsigned long long)why_walk[3],(unsigned long long)why_walk[4],(unsigned long long)why_walk[5],(unsigned long long)why_walk[6],(unsigned long long)inc_syncs,slot_index,writes.size(),(unsigned long long)tex_writes,(unsigned long long)samp_writes,(unsigned long long)shape_null,(unsigned long long)dead,(unsigned long long)lazy_null,(unsigned long long)visit_fast,(unsigned long long)recheck_quiet,state.texture_pool.n,state.sampler_pool.n,tt->size(),stab->size(),dt/1e6,walk_ns/1e6,
         (unsigned long long)handle_reads,(unsigned long long)handle_misses,(unsigned long long)unregistered,(unsigned long long)ssbo_reads,(unsigned long long)ssbo_from_ubo,(unsigned long long)ssbo_from_pool,(unsigned long long)ssbo_null,(unsigned long long)guest_dead);
     if(syncs<=4 || (syncs&255)==0){const Mirror &em=mirror[slot_index];const double ps=rc_passes?double(rc_passes):1.0;
-        xbg_logf("NVN bindless recheck events=%d: %llu passes, %.3f ms/pass (%.1f ms total, drain %.2f ms), ids looked at %.0f/pass (event replay %llu + volatile %llu + full scan %llu; volatile skipped %llu; full scan examined %llu ids); event passes %llu, rebuilds %llu, back-offs %llu (why: invalid %llu epoch %llu live %llu pool %llu lost %llu size %llu other %llu); ring events %llu -> %llu images (unknown %llu, lost %llu); not coverable at a look: sparse %llu, tracked-but-unsafe %llu, untracked %llu; this mirror: valid %d, %zu covered images, %zu volatile ids",
+        xbg_logf("NVN bindless recheck events=%d: %llu passes, %.3f ms/pass (%.1f ms total, drain %.2f ms), ids looked at %.0f/pass (event replay %llu + volatile %llu + full scan %llu; volatile skipped %llu; full scan examined %llu ids); event passes %llu, rebuilds %llu, back-offs %llu (why: invalid %llu epoch %llu live %llu pool %llu lost %llu size %llu other %llu); ring events %llu -> %llu images (unknown %llu, lost %llu); not coverable at a look: sparse %llu, tracked-but-unsafe %llu, untracked %llu; this mirror: valid %d, %zu covered images, %zu volatile ids; bindless-gen precise=%d, bumps (events / moved a registered texture): pool add %llu/%llu del %llu/%llu release %llu/%llu game pools %llu/%llu, other %llu, ring overflow %llu; live_gen %llu; mirror replays %llu (%llu serials, %llu entries re-stamped, %llu ids visited, fallbacks %llu) %.2f ms",
             int(bev::on()),(unsigned long long)rc_passes,rc_ns/1e6/ps,rc_ns/1e6,ev_drain_ns/1e6,double(ev_replay+ev_vol+rc_visited)/ps,(unsigned long long)ev_replay,(unsigned long long)ev_vol,(unsigned long long)rc_visited,(unsigned long long)ev_volq,(unsigned long long)rc_examined,
             (unsigned long long)ev_passes,(unsigned long long)ev_rebuilds,(unsigned long long)ev_backoffs,(unsigned long long)ev_why[0],(unsigned long long)ev_why[1],(unsigned long long)ev_why[2],(unsigned long long)ev_why[3],(unsigned long long)ev_why[4],(unsigned long long)ev_why[5],(unsigned long long)ev_why[6],
-            (unsigned long long)ev_events,(unsigned long long)ev_images,(unsigned long long)ev_unknown,(unsigned long long)bev::lost,(unsigned long long)ev_cov_fail[0],(unsigned long long)ev_cov_fail[1],(unsigned long long)ev_cov_fail[2],int(em.ev_valid),em.cov.size(),em.vol.size());}
+            (unsigned long long)ev_events,(unsigned long long)ev_images,(unsigned long long)ev_unknown,(unsigned long long)bev::lost,(unsigned long long)ev_cov_fail[0],(unsigned long long)ev_cov_fail[1],(unsigned long long)ev_cov_fail[2],int(em.ev_valid),em.cov.size(),em.vol.size(),
+            int(lvx::on()),(unsigned long long)lvx::n_add,(unsigned long long)lvx::n_add_hit,(unsigned long long)lvx::n_del,(unsigned long long)lvx::n_del_hit,(unsigned long long)lvx::n_rel,(unsigned long long)lvx::n_rel_hit,(unsigned long long)lvx::n_game,(unsigned long long)lvx::n_game_hit,(unsigned long long)lvx::n_other,(unsigned long long)lvx::n_over,(unsigned long long)live_gen,
+            (unsigned long long)lvx::n_replay,(unsigned long long)lvx::n_serials,(unsigned long long)lvx::n_restamp,(unsigned long long)lvx::n_visit,(unsigned long long)lvx::n_full,lvx::replay_ns/1e6);}
     if(syncs<=4 || (syncs&255)==0)xbg_logf("NVN bindless native index builds=%llu changed_ids=%llu fallback_selects=%llu bytes=%zu",
         (unsigned long long)registration_index.builds,(unsigned long long)registration_index.updates,(unsigned long long)registration_index.fallbacks,registration_index.bytes());
 }
@@ -7828,13 +7933,20 @@ extern "C" void xbg_game_get_stats(xbg_game_stats *out){if(out)*out={stats.submi
 extern "C" void xbg_game_frame_counters(xbg_frame_counters *out){if(out)*out={hud::pipelines.load(),hud::pipeline_ns.load(),hud::shaders.load(),hud::shader_ns.load(),hud::uploads.load(),hud::reuploads.load(),hud::upload_bytes.load(),hud::upload_ns.load()};}
 extern "C" void xbg_game_set_frame(uint64_t frame){hud::frame.store(frame,std::memory_order_relaxed);}
 extern "C" double xbg_game_gpu_ms(uint64_t frame){const hud::Gpu &g=hud::gpu[frame%64];if(g.frame.load(std::memory_order_acquire)!=frame)return -1;return double(g.ns.load(std::memory_order_acquire))/1e6;}
-static void xbg_legacy_pool_add_now(void *p,size_t n){std::lock_guard<std::recursive_mutex> lock(mutex);need(p&&n,"Invalid NVN pool");pools[uintptr_t(p)]=n;++live_gen;cmd_range_lo=0;cmd_range_bytes=0;auto epoch=provenance.pool(uint64_t(p),true);provenance_log("POOL_ADD mem=%p bytes=%zu epoch=%llu",p,n,epoch);}
-static void xbg_legacy_pool_del_now(void *p){std::lock_guard<std::recursive_mutex> lock(mutex);gs_bypass_clear_req=true;   /* [ETERNAL] level unload: the bypass records name storage inside pools */provenance_log("POOL_DEL mem=%p epoch=%llu",p,provenance.epoch(uint64_t(p)));provenance.pool(uint64_t(p),false);{auto pit=pools.find(uintptr_t(p));if(pit!=pools.end())vcache::drop_pool(uintptr_t(p),pit->second);}pools.erase(uintptr_t(p));++live_gen;cmd_range_lo=0;cmd_range_bytes=0;}
+#ifdef DM_GAME_ETERNAL
+#define POOLS_SET(p,n) bindless::pool_change(p,true,n)   /* bindless-gen: live_gen moves only when a registered texture's liveness does */
+#define POOLS_DEL(p) bindless::pool_change(p,false,0)
+#else
+#define POOLS_SET(p,n) (pools[p]=(n),++live_gen)
+#define POOLS_DEL(p) (pools.erase(p),++live_gen)
+#endif
+static void xbg_legacy_pool_add_now(void *p,size_t n){std::lock_guard<std::recursive_mutex> lock(mutex);need(p&&n,"Invalid NVN pool");POOLS_SET(uintptr_t(p),n);cmd_range_lo=0;cmd_range_bytes=0;auto epoch=provenance.pool(uint64_t(p),true);provenance_log("POOL_ADD mem=%p bytes=%zu epoch=%llu",p,n,epoch);}
+static void xbg_legacy_pool_del_now(void *p){std::lock_guard<std::recursive_mutex> lock(mutex);gs_bypass_clear_req=true;   /* [ETERNAL] level unload: the bypass records name storage inside pools */provenance_log("POOL_DEL mem=%p epoch=%llu",p,provenance.epoch(uint64_t(p)));provenance.pool(uint64_t(p),false);{auto pit=pools.find(uintptr_t(p));if(pit!=pools.end())vcache::drop_pool(uintptr_t(p),pit->second);}POOLS_DEL(uintptr_t(p));cmd_range_lo=0;cmd_range_bytes=0;}
 static void xbg_register_texture_now(const dpool_t *p,int id,const tex_t *t,const view_t *v){std::lock_guard<std::recursive_mutex> lock(mutex);need(p&&id>=0&&id<p->n&&t,"Invalid texture registration");auto &slot=textures[pool_key(p)][id];if(register_texture_record(slot,*t,v)){++memo_bump[0];note_reg(id);}}
 static void xbg_register_sampler_now(const dpool_t *p,int id,const samp_par *s){std::lock_guard<std::recursive_mutex> lock(mutex);need(p&&id>=0&&id<p->n&&s,"Invalid sampler registration");auto &slot=samplers[pool_key(p)][id];if(memcmp(&slot,s,sizeof(*s))){++memo_epoch;++memo_bump[1];}slot=*s;}
 static void xbg_legacy_tex_release_now(tex_t *t){std::lock_guard<std::recursive_mutex> lock(mutex);if(t){
 #ifdef DM_GAME_ETERNAL
-    bindless::released.insert(t->serial);++live_gen;   // its registration stays: keep the pool mirror off its freed memory
+    bindless::tex_released(t->serial);   // its registration stays: keep the pool mirror off its freed memory
 #endif
     auto i=images.find(t->serial);if(i!=images.end()){provenance_image("RELEASE",t,*i->second);retire_object(i->second);++memo_bump[2];note_erased(t->serial);}images.erase(t->serial);image_index_dirty=true;++images_epoch;++memo_check_gen;}}
 static void xbg_legacy_prog_release_now(prog_t *p){/* Immutable shader modules are keyed by original control digest, shared safely. */std::lock_guard<std::recursive_mutex> lock(mutex);if(p && p->serial)program_cache.erase(p->serial);}

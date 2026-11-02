@@ -74,8 +74,17 @@ void bf_want_note(const char *key){(void)key;}
 // [ETERNAL] pool set generation: bumped on every add / delete, so callers can cache "this range is in a live pool" until it changes
 static _Atomic unsigned long long g_pool_gen=1;
 unsigned long long mtl_pool_gen(void){return atomic_load(&g_pool_gen);}
-void mtl_pool_add(const void *mem,uint64_t size){mtl_init();if(!mem||!size||size>UINTPTR_MAX-(uintptr_t)mem)die("Invalid GPU pool");pthread_mutex_lock(&g_pool_mu);if(g_npool==4096)die("Too many GPU pools");g_pools[g_npool++]=(pool_range){(uintptr_t)mem,size};atomic_fetch_add(&g_pool_gen,1);pthread_mutex_unlock(&g_pool_mu);if(!g_null)xbg_legacy_pool_add((void*)mem,size);}
-void mtl_pool_del(const void *mem){if(!g_null)xbg_legacy_pool_del((void*)mem);pthread_mutex_lock(&g_pool_mu);for(int i=0;i<g_npool;i++)if(g_pools[i].lo==(uintptr_t)mem){g_pools[i]=g_pools[--g_npool];break;}atomic_fetch_add(&g_pool_gen,1);pthread_mutex_unlock(&g_pool_mu);}
+// [ETERNAL] bindless-gen: the last 1024 pool events (generation after the event -> pool range), so the engine can tell which registered textures a
+// generation change touched instead of treating every bump as "everything moved". Written under g_pool_mu together with the bump.
+typedef struct{unsigned long long gen;uint64_t lo,hi;}pool_ev;
+static pool_ev g_pool_ev[1024];
+static void pool_ev_note(unsigned long long gen,uint64_t lo,uint64_t hi){pool_ev *e=&g_pool_ev[gen&1023];e->gen=gen;e->lo=lo;e->hi=hi;}
+// Events with generation in (since, now]: count, or -1 when more than cap or older than the ring. *now is the generation they end at.
+int mtl_pool_events(unsigned long long since,uint64_t *lo,uint64_t *hi,int cap,unsigned long long *now){pthread_mutex_lock(&g_pool_mu);unsigned long long g=atomic_load(&g_pool_gen);*now=g;int n=-1;
+    if(since<=g&&g-since<=1024&&g-since<=(unsigned long long)cap){n=0;for(unsigned long long i=since+1;i<=g;i++){const pool_ev *e=&g_pool_ev[i&1023];if(e->gen!=i){n=-1;break;}lo[n]=e->lo;hi[n]=e->hi;n++;}}
+    pthread_mutex_unlock(&g_pool_mu);return n;}
+void mtl_pool_add(const void *mem,uint64_t size){mtl_init();if(!mem||!size||size>UINTPTR_MAX-(uintptr_t)mem)die("Invalid GPU pool");pthread_mutex_lock(&g_pool_mu);if(g_npool==4096)die("Too many GPU pools");g_pools[g_npool++]=(pool_range){(uintptr_t)mem,size};pool_ev_note(atomic_fetch_add(&g_pool_gen,1)+1,(uintptr_t)mem,(uintptr_t)mem+size);pthread_mutex_unlock(&g_pool_mu);if(!g_null)xbg_legacy_pool_add((void*)mem,size);}
+void mtl_pool_del(const void *mem){if(!g_null)xbg_legacy_pool_del((void*)mem);pthread_mutex_lock(&g_pool_mu);uint64_t dsz=1;for(int i=0;i<g_npool;i++)if(g_pools[i].lo==(uintptr_t)mem){dsz=g_pools[i].size;g_pools[i]=g_pools[--g_npool];break;}pool_ev_note(atomic_fetch_add(&g_pool_gen,1)+1,(uintptr_t)mem,(uintptr_t)mem+dsz);pthread_mutex_unlock(&g_pool_mu);}
 // [ETERNAL] DM_GFX_FAST_LOOKUPS: the live pools as one snapshot (lo,size pairs) with the generation it belongs to, taken under the lock
 // (mtl_pool_gen is bumped under it too), so the engine can answer "is this range in a live pool" from a sorted copy instead of a mutex +
 // linear scan per query. Returns the pool count, or -1 when cap is too small.
