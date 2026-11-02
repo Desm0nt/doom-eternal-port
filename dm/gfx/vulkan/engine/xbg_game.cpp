@@ -610,7 +610,8 @@ extern std::atomic<uint64_t> memo_epoch,buffer_memo_epoch;extern uint64_t key_di
 extern bool pipe_stats;   // [perf4, from DOOM 2016 port] warm builds capture statistics too (DM_GFX_PIPE_STATS)
 extern uint64_t memo_front_hits;extern uint64_t desc_memo_hits,desc_memo_misses,desc_memo_why[6],desc_ns[6],noload_passes,img_cache_hits,img_cache_misses,noload_why[8],binds_skipped,set_binds,set_bind_offsets,set_binds_offsets_only,offset_changes[10],offset_changed_at[32];
 namespace warm{extern uint64_t hits,creates,create_ns,create_max_ns;extern std::atomic<uint64_t> built,failed,build_ns,async_built,async_skips,compiled;extern bool async_on;void flush();void register_module(VkShaderModule m,const std::string &key);
-    extern bool keep_rewritten;bool take_rewritten(const std::string &key,std::vector<uint32_t> &out);}
+    extern bool keep_rewritten;bool take_rewritten(const std::string &key,std::vector<uint32_t> &out);
+    extern bool compute_on,compute_reuse;extern uint64_t cs_hits,cs_creates,cs_create_ns,cs_create_max_ns;extern std::atomic<uint64_t> cs_built;void tick(uint64_t presents);}   // [ETERNAL] compute warm-up (DM_GFX_WARM_COMPUTE), periodic list flush
 // 长帧日志的读数（nvn_vk.c 把它们接到 hle_nvn.c 的 mtl_create_* / mtl_pkg_stats / mtl_upload_* / mtl_gpu_ms）：自启动起的累计，图形线程写、
 // 游戏线程读。只算帧里同步做的：管线现建（预热和后台建的不算）、着色器载入（读文件、SPIR-V 改写、建模块）、贴图整份上传（含解交错与 BC 解码）。
 // Readings for the long-frame log (nvn_vk.c wires them to hle_nvn.c's mtl_create_* / mtl_pkg_stats / mtl_upload_* / mtl_gpu_ms): totals since
@@ -1065,7 +1066,7 @@ void perf_frame(){
     if(completion_wait_enabled)fold_completion_wait_stats();
     if(perf_frame_timed)++perf_timed_frames;perf_frame_timed=perf_sample && stats.presents.load()%perf_sample==0;   // the next frame
     {bool was=ab_frame_on;ab_frame_on=ab_enabled();tls_gate=!ab_off("tlsgate");img_fast=!ab_off("imgfast");if(was!=ab_frame_on && ab_period>0){perf=Perf{};perf.window_start=timing_clock();set_cache_hits=set_cache_misses=0;return;}}
-    pipelines_unsaved+=size_t(warm::compiled.exchange(0));
+    pipelines_unsaved+=size_t(warm::compiled.exchange(0));warm::tick(stats.presents.load());   // [ETERNAL] new list records reach the disk even when no pipeline compiled slowly (cache hits < 2 ms never counted as unsaved)
     if(pipelines_unsaved && stats.presents.load()>=pipeline_save_frame+300){pipeline_save_frame=stats.presents.load();save_pipeline_cache();}
     uint64_t now=timing_clock();if(!perf.window_start){perf.window_start=now;perf.frames=0;return;}
     if(++perf.frames<60)return;
@@ -1095,6 +1096,7 @@ void perf_frame(){
     if(tex_dirty){xbg_logf("NVN PERF texdirty tracked=%.1f checks=%.1f changed=%.1f",tex_dirty_tracked/f,tex_dirty_checks/f,tex_dirty_changed/f);tex_dirty_tracked=tex_dirty_checks=tex_dirty_changed=0;}{char buf[512];int at=0;std::vector<std::pair<uint64_t,int>> v;for(auto &e:pass_end_lines)v.push_back({e.second,e.first});std::sort(v.rbegin(),v.rend());for(size_t i=0;i<v.size() && i<8;i++)at+=snprintf(buf+at,sizeof buf-at," L%d=%.1f",v[i].second,v[i].first/f);pass_end_lines.clear();xbg_logf("NVN PERF pass_end_lines%s read_break layout/written/attach=%.1f/%.1f/%.1f/%.1f depth_feedback_reads=%.1f",at?buf:"",read_break_why[1]/f,read_break_why[2]/f,read_break_why[4]/f,(read_break_why[3]+read_break_why[5]+read_break_why[6]+read_break_why[7])/f,depth_feedback_reads/f);memset(read_break_why,0,sizeof read_break_why);depth_feedback_reads=0;}xbg_logf("NVN PERF hash_sites MB/calls other=%.2f/%.0f texcheck=%.2f/%.0f texel=%.2f/%.0f upload=%.2f/%.0f",hash_site_bytes[0]/f/1048576,hash_site_calls[0]/f,hash_site_bytes[1]/f/1048576,hash_site_calls[1]/f,hash_site_bytes[2]/f/1048576,hash_site_calls[2]/f,hash_site_bytes[3]/f/1048576,hash_site_calls[3]/f);memset(hash_site_bytes,0,sizeof hash_site_bytes);memset(hash_site_calls,0,sizeof hash_site_calls);if(zc::enabled>0){xbg_logf("NVN PERF zerocopy hits=%.1f sticky_miss=%.1f align_miss=%.1f pending_miss=%.1f mapped=%.0fMB",zc::hits/f,zc::sticky_misses/f,zc::align_misses/f,zc::pending_misses/f,zc::mapped_bytes/1048576.0);zc::hits=zc::sticky_misses=zc::align_misses=zc::pending_misses=0;zc::lifecycle_stats();}if(storage_chained || guest_barriers_skipped){xbg_logf("NVN PERF storage-chain reused=%.1f gpu_merges=%.1f prologue_copies=%.1f guest_barriers_skipped=%.1f barriers_avoided=%.1f",storage_chained/f,storage_merges/f,pro_copies/f,guest_barriers_skipped/f,barriers_avoided/f);storage_chained=storage_merges=pro_copies=guest_barriers_skipped=barriers_avoided=0;}if(gpu_indirect_draws || gpu_indirect_fallbacks){xbg_logf("NVN PERF gpu-indirect draws=%.1f fallbacks=%.1f cpu=%.1f",gpu_indirect_draws/f,gpu_indirect_fallbacks/f,gpu_indirect_cpu/f);gpu_indirect_draws=gpu_indirect_fallbacks=gpu_indirect_cpu=0;}if(partial_uploads){xbg_logf("NVN PERF partial-tex uploads=%.1f blocks=%.1f KB=%.1f prologue=%.1f",partial_uploads/f,partial_blocks/f,partial_bytes/f/1024,partial_prologue/f);partial_uploads=partial_blocks=partial_bytes=partial_prologue=0;}
     if(vcache::enabled){xbg_logf("NVN PERF vcache hits=%.1f (%.2fMB) fills=%.1f (%.2fMB) refills=%.2f volatile=%llu untracked=%llu flushes=%llu entries=%zu arena=%.1fMB pools=%d",vcache::hits/f,vcache::hit_bytes/1048576.0/f,vcache::fills/f,vcache::fill_bytes/1048576.0/f,vcache::refills/f,(unsigned long long)vcache::volatiles,(unsigned long long)vcache::untracked,(unsigned long long)vcache::flushes,vcache::live(),vcache::arena_bytes()/1048576.0,[]{int live=0,used=0;uint64_t adds=0;if(nvn_dirty_slot_stats)nvn_dirty_slot_stats(&live,&used,&adds);return used;}());vcache::hits=vcache::hit_bytes=vcache::fills=vcache::fill_bytes=vcache::refills=0;}
     {static uint64_t pm=0,pe=0;xbg_logf("NVN PERF pipelines_new=%llu evicted=%llu warm_hits=%llu created=%llu create_ms=%.1f create_max_ms=%.1f warm_built=%llu warm_failed=%llu warm_ms=%.0f async_skips=%llu async_built=%llu",(unsigned long long)(pipeline_counts.misses-pm),(unsigned long long)(pipeline_counts.evictions-pe),(unsigned long long)warm::hits,(unsigned long long)warm::creates,warm::create_ns/1e6,warm::create_max_ns/1e6,(unsigned long long)warm::built.load(),(unsigned long long)warm::failed.load(),warm::build_ns.load()/1e6,(unsigned long long)warm::async_skips.exchange(0),(unsigned long long)warm::async_built.load());warm::hits=warm::creates=warm::create_ns=warm::create_max_ns=0;pm=pipeline_counts.misses;pe=pipeline_counts.evictions;}
+    if(warm::cs_creates || warm::cs_hits){xbg_logf("NVN PERF warm_cs hits=%llu created=%llu create_ms=%.1f create_max_ms=%.1f built=%llu",(unsigned long long)warm::cs_hits,(unsigned long long)warm::cs_creates,warm::cs_create_ns/1e6,warm::cs_create_max_ns/1e6,(unsigned long long)warm::cs_built.load());warm::cs_hits=warm::cs_creates=warm::cs_create_ns=warm::cs_create_max_ns=0;}
     xbg_logf("NVN PERF setcache ab=%d hits=%.1f misses=%.1f template=%.1f plain=%.1f memo_hits=%.1f memo_misses=%.1f memo_front=%.1f why=texel%.1f/simg%.1f/dm%.1f/dynbuf%.1f/store%.1f",int(ab_frame_on),set_cache_hits/f,set_cache_misses/f,template_updates/f,plain_updates/f,desc_memo_hits/f,desc_memo_misses/f,memo_front_hits/f,desc_memo_why[0]/f,desc_memo_why[1]/f,desc_memo_why[2]/f,desc_memo_why[3]/f,desc_memo_why[4]/f);desc_memo_hits=desc_memo_misses=memo_front_hits=0;for(auto &w:desc_memo_why)w=0;xbg_logf("NVN PERF keydiff shader%.0f pool%.0f ubo%.0f uaddr%.0f size%.0f vp%.0f alpha%.0f drv%.0f tex%.0f samp%.0f saddr%.0f same%.0f new%.0f len%.0f",key_diff[0]/tf,key_diff[1]/tf,key_diff[2]/tf,key_diff[3]/tf,key_diff[4]/tf,key_diff[5]/tf,key_diff[6]/tf,key_diff[7]/tf,key_diff[8]/tf,key_diff[9]/tf,key_diff[10]/tf,key_diff[11]/tf,key_diff[12]/tf,key_diff[13]/tf);for(auto &k:key_diff)k=0;   // per timed frame
     xbg_logf("NVN PERF binds_skipped_per_frame=%.1f xmemo_hits=%.1f drops=%llu bumps=%llu/%llu/%llu/%llu/%llu pinned=%zu/%zu",binds_skipped/f,xmemo_hits/f,(unsigned long long)xmemo_drops,(unsigned long long)memo_bump[0],(unsigned long long)memo_bump[1],(unsigned long long)memo_bump[2],(unsigned long long)memo_bump[3],(unsigned long long)memo_bump[4],memo_pinned[0].size(),memo_pinned[1].size());binds_skipped=0;{char top[160]="";int at=0;bool used[32]={};
      for(int r=0;r<4;r++){int best=-1;for(int k=0;k<32;k++)if(!used[k] && offset_changed_at[k] && (best<0 || offset_changed_at[k]>offset_changed_at[best]))best=k;if(best<0)break;used[best]=true;at+=snprintf(top+at,sizeof(top)-size_t(at),"%s%d:%.1f",r?",":"",best,offset_changed_at[best]/f);}
@@ -2867,7 +2869,7 @@ void quad_rewrite(std::vector<uint32_t> &words,uint32_t stage,const char *key,co
 // Shaders whose pipeline crashed the driver's compiler (pipeguard below) are retried in the lone-lane form before they are
 // skipped: gfx-lone-lane (next to gfx-pipe-skip) lists them, one key per line.
 std::atomic<uint64_t> lone_rewrites{0};
-namespace pipeguard{void load();bool lone_listed(const std::string &key);void note_sha(const std::string &key,const std::vector<uint32_t> &words);
+namespace pipeguard{void load();bool lone_listed(const std::string &key);bool skipped_mt(const std::string &key);void note_sha(const std::string &key,const std::vector<uint32_t> &words);
 #ifdef DM_GAME_ETERNAL
 std::string gkey(const std::string *const *keys,unsigned n);bool gskipped(const std::string &k);void gbegin(const std::string &k);void gend();void gload();
 #endif
@@ -3196,7 +3198,7 @@ Shader *load_shader(const void *control){
         if(p->gs_gate_slot<0)xbg_logf("NVN GS pass-through gate shader=%s: no match (stays a geometry shader)",key.c_str());}
     // gfx-shader-reuse：预热线程已改写过这个着色器时直接取用；2 时照样改写，与取来的逐字比对。
     // gfx-shader-reuse: take the warm-up threads' rewrite of this shader when there is one; with 2, rewrite as well and compare word by word.
-    std::vector<uint32_t> reused;const bool have_reused=shader_reuse && !ab_off("shreuse") && warm::take_rewritten(key,reused);
+    std::vector<uint32_t> reused;const bool have_reused=(shader_reuse || (h.stage==5 && warm::compute_reuse)) && !ab_off("shreuse") && warm::take_rewritten(key,reused);   // [ETERNAL] compute: DM_GFX_WARM_COMPUTE_REUSE
     if(!have_reused || shader_reuse==2){quad_rewrite(words,h.stage,key.c_str(),"runtime");warp_rewrite(words,h.stage,key.c_str(),"runtime");tidy_rewrite(words);
         if(have_reused && reused!=words){++shader_reuse_mismatches;xbg_logf("NVN shader reuse MISMATCH %s stage=%u words=%zu/%zu",key.c_str(),h.stage,reused.size(),words.size());}}
     else words.swap(reused);
@@ -3328,6 +3330,12 @@ std::unordered_map<std::string,VkPipeline> ready;std::vector<std::thread> thread
 std::atomic<uint64_t> built{0},failed{0},build_ns{0},compiled{0};uint64_t hits=0,creates=0,create_ns=0,create_max_ns=0;bool enabled=true;
 std::unordered_map<std::string,VkShaderModule> modules;std::unordered_map<std::string,VkPipelineLayout> layouts;std::unordered_map<std::string,VkRenderPass> passes;
 std::vector<VkDescriptorSetLayout> set_layouts;
+// [ETERNAL] Compute pipelines in the warm list too. They were never recorded: each first dispatch of a level / lobby built its compute pipeline
+// (and loaded + rewrote its shader) inside the frame, 26 of them in one 415 ms frame at lobby entry. A compute record is a list record with ONE
+// stage key whose serialized key starts with 2 (graphics: 1); the warm threads build it like a graphics one. DM_GFX_WARM_COMPUTE (default 1)
+// switches recording, building and taking of compute records; DM_GFX_WARM_COMPUTE_REUSE (default 1) lets load_shader take the warm threads'
+// rewritten SPIR-V of compute shaders (the rewrite chain of both loaders is the same, see shader_reuse).
+bool compute_on=true,compute_reuse=true;uint64_t cs_hits=0,cs_creates=0,cs_create_ns=0,cs_create_max_ns=0;std::atomic<uint64_t> cs_built{0};uint64_t cs_recorded=0,flush_frame=0;
 std::string list_path(){std::string dir=cfg.shader_directory;size_t cut=dir.find_last_of('/');return (cut==std::string::npos?dir:dir.substr(0,cut))+"/vk-pipeline-list.bin";}
 void record(const VkGraphicsPipelineCreateInfo &ci,const XbgPipelineKey &key){
     std::string bytes(reinterpret_cast<const char*>(key.words),size_t(key.count)*4);
@@ -3337,7 +3345,19 @@ void record(const VkGraphicsPipelineCreateInfo &ci,const XbgPipelineKey &key){
     put(0x57504c58);put(uint32_t(keys.size()));for(auto &k:keys){put(uint32_t(k.size()));pending.insert(pending.end(),k.begin(),k.end());}
     put(key.count);pending.insert(pending.end(),bytes.begin(),bytes.end());
 }
-void flush(){if(pending.empty())return;FILE *f=fopen(list_path().c_str(),"ab");if(!f)return;bool ok=fwrite(pending.data(),1,pending.size(),f)==pending.size();ok=fclose(f)==0&&ok;if(ok)pending.clear();}
+void record_cs(const VkComputePipelineCreateInfo &ci,const XbgPipelineKey &key){
+    if(!compute_on)return;
+    std::string bytes(reinterpret_cast<const char*>(key.words),size_t(key.count)*4),k;
+    {std::lock_guard<std::mutex> l(mu);if(known.count(bytes))return;auto it=ids.find(ci.stage.module);if(it==ids.end())return;k=id_keys[it->second];known.insert(bytes);}
+    auto put=[](uint32_t v){for(int i=0;i<4;i++)pending.push_back(uint8_t(v>>(8*i)));};
+    put(0x57504c58);put(1);put(uint32_t(k.size()));pending.insert(pending.end(),k.begin(),k.end());
+    put(key.count);pending.insert(pending.end(),bytes.begin(),bytes.end());
+    if(++cs_recorded<=96)xbg_logf("NVN warm list +compute %s (%llu new compute records this run)",k.c_str(),(unsigned long long)cs_recorded);
+}
+void flush(){if(pending.empty())return;FILE *f=fopen(list_path().c_str(),"ab");if(!f)return;bool ok=fwrite(pending.data(),1,pending.size(),f)==pending.size();ok=fclose(f)==0&&ok;if(ok){static unsigned told=0;if(told++<32)xbg_logf("NVN warm list appended bytes=%zu",pending.size());pending.clear();}}
+// [ETERNAL] The list was written only from save_pipeline_cache (needs a pipeline that compiled >= 2 ms): records of pipelines the driver
+// cache answered quickly, and every compute record, stayed in memory and were lost when the app was force-stopped. Every 60 presents now.
+void tick(uint64_t presents){if(pending.empty() || presents<flush_frame+60)return;flush_frame=presents;flush();}
 // gfx-shader-reuse：预热改写好的 SPIR-V，按着色器键留到 load_shader 取走（取走即删）；没用到的随 shutdown 释放。
 // gfx-shader-reuse: SPIR-V the warm-up rewrote, kept by shader key until load_shader takes it (taking removes it); unused entries
 // are freed at shutdown.
@@ -3354,7 +3374,7 @@ VkShaderModule load_module(const std::string &key){
     {std::vector<xbg_shader_binding> bs(h.binding_count);if(h.binding_count)memcpy(bs.data(),b.data()+sizeof(h),bs.size()*sizeof(xbg_shader_binding));uint32_t mask=0;if(!bindless::rewrite(bs.data(),uint32_t(bs.size()),w,mask,key.c_str()))return VK_NULL_HANDLE;}
 #endif
     gscull_rewrite(w,h.stage,key.c_str(),"warm");lone_rewrite(w,h.stage,key.c_str(),"warm");early_tests_rewrite(w,h.stage,key.c_str());invariant_rewrite(w,h.stage,key.c_str());quad_rewrite(w,h.stage,key.c_str(),"warm");warp_rewrite(w,h.stage,key.c_str(),"warm");tidy_rewrite(w);
-    if(keep_rewritten){std::lock_guard<std::mutex> l(mu);rewritten.emplace(key,w);}
+    if(keep_rewritten || (compute_reuse && h.stage==5)){std::lock_guard<std::mutex> l(mu);rewritten.emplace(key,w);}
     VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};ci.codeSize=w.size()*4;ci.pCode=w.data();VkShaderModule m;if(vkCreateShaderModule(cfg.device,&ci,nullptr,&m)!=VK_SUCCESS)return VK_NULL_HANDLE;
     std::lock_guard<std::mutex> l(mu);auto ins=modules.emplace(key,m);if(!ins.second){vkDestroyShaderModule(cfg.device,m,nullptr);return ins.first->second;}return m;
 }
@@ -3394,12 +3414,45 @@ VkRenderPass make_pass(const uint32_t *w,uint32_t n){
     VkRenderPass rp;if(vkCreateRenderPass(cfg.device,&p,nullptr,&rp)!=VK_SUCCESS)return VK_NULL_HANDLE;
     std::lock_guard<std::mutex> l(mu);auto ins=passes.emplace(k,rp);if(!ins.second){vkDestroyRenderPass(cfg.device,rp,nullptr);return ins.first->second;}return rp;
 }
+// [ETERNAL] Why a record did not build, and which one: warm_failed was a bare count (2 today = the two layouts over the device's
+// dynamic-uniform limit). Each failure logs its shader keys and reason, the first 64.
+thread_local char why[128]="record does not parse";
+bool fail(const char *what,const char *arg=nullptr){snprintf(why,sizeof why,"%s%s%s",what,arg?" ":"",arg?arg:"");return false;}
+std::atomic<uint64_t> fail_logged{0};
+void note_failed(const Rec &rec,const char *where){
+    if(++fail_logged>64)return;std::string ks;for(auto &k:rec.keys){if(!ks.empty())ks+='+';ks+=k;}
+    xbg_logf("NVN warm build failed (%s) kind=%s keys=%s words=%zu: %s",where,rec.words.empty()?"?":rec.words[0]==2?"compute":"graphics",ks.c_str(),rec.words.size(),why);
+}
+bool build_cs(const Rec &rec){
+    Reader r{rec.words.data(),rec.words.size()};r.u();
+    if(!compute_on)return fail("DM_GFX_WARM_COMPUTE=0");
+    uint32_t ln=r.u();if(r.i+ln>r.n)return false;VkPipelineLayout layout=make_layout(r.w+r.i,ln);r.i+=ln;if(!layout)return fail("layout");
+    VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};ci.flags=r.u();ci.stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;ci.stage.flags=r.u();ci.stage.stage=VkShaderStageFlagBits(r.u());const uint64_t id=r.q();
+    if(r.bad || r.i!=r.n || rec.keys.size()!=1 || ci.stage.stage!=VK_SHADER_STAGE_COMPUTE_BIT || id!=fnv(rec.keys[0]))return false;
+    const std::string &key=rec.keys[0];
+    if(pipeguard::skipped_mt(key))return fail("listed in gfx-pipe-skip");   // a compute shader that killed or failed the driver's compiler: not built here either
+    ci.stage.module=load_module(key);if(!ci.stage.module)return fail("shader module");ci.stage.pName="main";ci.layout=layout;
+#ifdef DM_GAME_ETERNAL
+    std::string gk;{const std::string *ks[1]={&key};gk=pipeguard::gkey(ks,1);}
+    if(pipeguard::gskipped(gk))return fail("listed in gfx-gpipe-skip");
+    pipeguard::gbegin(gk);   // per-thread in-flight marker: a compiler crash on a warm thread is found by the next boot like a graphics one
+#endif
+    if(pipe_stats)ci.flags|=VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
+    uint64_t c0=timing_clock();VkPipeline pl;VkResult made_=vkCreateComputePipelines(cfg.device,pipeline_cache,1,&ci,nullptr,&pl);
+#ifdef DM_GAME_ETERNAL
+    pipeguard::gend();
+#endif
+    if(made_!=VK_SUCCESS){char n[24];snprintf(n,sizeof n,"%d",int(made_));return fail("vkCreateComputePipelines result",n);}
+    if(timing_clock()-c0>=compile_ns)++compiled;
+    ++cs_built;std::string bytes(reinterpret_cast<const char*>(rec.words.data()),rec.words.size()*4);
+    std::lock_guard<std::mutex> l(mu);if(!ready.emplace(bytes,pl).second)vkDestroyPipeline(cfg.device,pl,nullptr);return true;
+}
 bool build(const Rec &rec){
-    Reader r{rec.words.data(),rec.words.size()};if(r.u()!=1)return false;
+    Reader r{rec.words.data(),rec.words.size()};const uint32_t kind=r.u();snprintf(why,sizeof why,"record does not parse");if(kind==2)return build_cs(rec);if(kind!=1)return false;
     uint32_t ln=r.u();if(r.i+ln>r.n)return false;VkPipelineLayout layout=make_layout(r.w+r.i,ln);r.i+=ln;
-    uint32_t pn=r.u();if(r.i+pn>r.n)return false;VkRenderPass pass=make_pass(r.w+r.i,pn);r.i+=pn;if(!layout || !pass)return false;
+    uint32_t pn=r.u();if(r.i+pn>r.n)return false;VkRenderPass pass=make_pass(r.w+r.i,pn);r.i+=pn;if(!layout || !pass)return fail(!layout?"layout":"render pass");
     VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};ci.flags=r.u();ci.subpass=r.u();uint32_t ns=r.u();if(ns>5 || ns!=rec.keys.size())return false;
-    VkPipelineShaderStageCreateInfo st[5]{};for(uint32_t i=0;i<ns;i++){st[i].sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;st[i].flags=r.u();st[i].stage=VkShaderStageFlagBits(r.u());uint64_t id=r.q();if(id!=fnv(rec.keys[i]))return false;st[i].module=load_module(rec.keys[i]);if(!st[i].module)return false;st[i].pName="main";}
+    VkPipelineShaderStageCreateInfo st[5]{};for(uint32_t i=0;i<ns;i++){st[i].sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;st[i].flags=r.u();st[i].stage=VkShaderStageFlagBits(r.u());uint64_t id=r.q();if(id!=fnv(rec.keys[i]))return false;st[i].module=load_module(rec.keys[i]);if(!st[i].module)return fail("shader module",rec.keys[i].c_str());st[i].pName="main";}
     VkPipelineVertexInputStateCreateInfo v{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};v.flags=r.u();uint32_t nvb=r.u();if(nvb>32)return false;std::vector<VkVertexInputBindingDescription> vb(nvb);for(auto &x:vb){x.binding=r.u();x.stride=r.u();x.inputRate=VkVertexInputRate(r.u());}
     uint32_t nva=r.u();if(nva>32)return false;std::vector<VkVertexInputAttributeDescription> va(nva);for(auto &x:va){x.location=r.u();x.binding=r.u();x.format=VkFormat(r.u());x.offset=r.u();}
     v.vertexBindingDescriptionCount=nvb;v.pVertexBindingDescriptions=vb.data();v.vertexAttributeDescriptionCount=nva;v.pVertexAttributeDescriptions=va.data();
@@ -3422,7 +3475,7 @@ bool build(const Rec &rec){
     ci.stageCount=ns;ci.pStages=st;ci.pVertexInputState=&v;ci.pInputAssemblyState=&a;ci.pTessellationState=ht?&t:nullptr;ci.pViewportState=&vp;ci.pRasterizationState=&rs;ci.pMultisampleState=&m;ci.pDepthStencilState=&d;ci.pColorBlendState=&b;ci.pDynamicState=&dy;ci.layout=layout;ci.renderPass=pass;
 #ifdef DM_GAME_ETERNAL
     std::string gk;{const std::string *ks[5]={};for(uint32_t i=0;i<ns && i<5;i++)ks[i]=&rec.keys[i];gk=pipeguard::gkey(ks,ns<5?ns:5);}
-    if(pipeguard::gskipped(gk))return false;
+    if(pipeguard::gskipped(gk))return fail("listed in gfx-gpipe-skip");
     pipeguard::gbegin(gk);
 #endif
     if(pipe_stats)ci.flags|=VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;   // [perf4, from DOOM 2016 port] warm builds capture statistics too (DM_GFX_PIPE_STATS)
@@ -3430,14 +3483,14 @@ bool build(const Rec &rec){
 #ifdef DM_GAME_ETERNAL
     pipeguard::gend();
 #endif
-    if(made_!=VK_SUCCESS)return false;
+    if(made_!=VK_SUCCESS){char n[24];snprintf(n,sizeof n,"%d",int(made_));return fail("vkCreateGraphicsPipelines result",n);}
     if(timing_clock()-c0>=compile_ns)++compiled;
     std::string bytes(reinterpret_cast<const char*>(rec.words.data()),rec.words.size()*4);
     std::lock_guard<std::mutex> l(mu);if(!ready.emplace(bytes,pl).second)vkDestroyPipeline(cfg.device,pl,nullptr);return true;
 }
 void worker(){
     setpriority(PRIO_PROCESS,0,5); // below the game and graphics threads
-    for(;;){if(stop.load())return;size_t i=next.fetch_add(1);if(i>=recs.size())return;uint64_t t0=timing_clock();if(build(recs[i]))++built;else ++failed;build_ns+=timing_clock()-t0;}
+    for(;;){if(stop.load())return;size_t i=next.fetch_add(1);if(i>=recs.size())return;uint64_t t0=timing_clock();if(build(recs[i]))++built;else{++failed;note_failed(recs[i],"list");}build_ns+=timing_clock()-t0;}
 }
 // Runtime builds for draws that may be skipped (gfx-async-pipelines): a blended draw that writes no depth, stencil or
 // storage and counts no samples the game reads is skipped while one background thread builds its pipeline from the
@@ -3449,7 +3502,7 @@ std::atomic<uint64_t> async_built{0},async_skips{0};
 void async_worker(){
     setpriority(PRIO_PROCESS,0,5);
     for(;;){Rec r;{std::unique_lock<std::mutex> l(mu);async_cv.wait(l,[]{return stop.load() || !async_q.empty();});if(stop.load())return;r=std::move(async_q.front());async_q.pop_front();}
-        bool ok=build(r);if(ok)++async_built;else ++failed;
+        bool ok=build(r);if(ok)++async_built;else{++failed;note_failed(r,"async");}
         std::string bytes(reinterpret_cast<const char*>(r.words.data()),r.words.size()*4);std::lock_guard<std::mutex> l(mu);async_pending.erase(bytes);if(!ok)async_failed.insert(bytes);}
 }
 // Queue the build of this draw's pipeline (once); false when the caller should build it now: a module without a bundle key,
@@ -3475,14 +3528,16 @@ void seed(){
     xbg_logf("NVN warm list seeded from %s bytes=%zu ok=%d",from.c_str(),total,int(ok));
 }
 void start(){
+    {const char *e=getenv("DM_GFX_WARM_COMPUTE");compute_on=e?atoi(e)!=0:true;e=getenv("DM_GFX_WARM_COMPUTE_REUSE");compute_reuse=compute_on && (e?atoi(e)!=0:true);
+     xbg_logf("NVN warm-up compute pipelines DM_GFX_WARM_COMPUTE=%d DM_GFX_WARM_COMPUTE_REUSE=%d",int(compute_on),int(compute_reuse));}
     seed();
     FILE *f=fopen(list_path().c_str(),"rb");if(f){fseek(f,0,SEEK_END);long n=ftell(f);rewind(f);std::vector<uint8_t> b(n>0 && n<(64l<<20)?size_t(n):0);bool ok=b.empty() || fread(b.data(),1,b.size(),f)==b.size();fclose(f);
         size_t i=0;auto get=[&](uint32_t &v){if(i+4>b.size())return false;memcpy(&v,b.data()+i,4);i+=4;return true;};
         while(ok && i<b.size()){uint32_t magic,ns,count;if(!get(magic)||magic!=0x57504c58||!get(ns)||ns>5)break;Rec r;bool good=true;
             for(uint32_t s=0;s<ns && good;s++){uint32_t len;if(!get(len)||len>256||i+len>b.size()){good=false;break;}r.keys.emplace_back(reinterpret_cast<const char*>(b.data()+i),len);i+=len;}
             if(!good||!get(count)||count>XbgPipelineKey::Capacity||i+size_t(count)*4>b.size())break;r.words.resize(count);memcpy(r.words.data(),b.data()+i,size_t(count)*4);i+=size_t(count)*4;
-            if(known.insert(std::string(reinterpret_cast<const char*>(r.words.data()),r.words.size()*4)).second)recs.push_back(std::move(r));}}
-    xbg_logf("NVN warm list=%zu enabled=%d",recs.size(),int(enabled));
+            if((compute_on || r.words.empty() || r.words[0]!=2) && known.insert(std::string(reinterpret_cast<const char*>(r.words.data()),r.words.size()*4)).second)recs.push_back(std::move(r));}}
+    {size_t cs=0;for(auto &x:recs)if(!x.words.empty() && x.words[0]==2)++cs;xbg_logf("NVN warm list=%zu enabled=%d compute=%zu",recs.size(),int(enabled),cs);}
     if(!enabled || recs.empty())return;stop=false;next=0;unsigned n=std::min<unsigned>(3,std::max(1u,std::thread::hardware_concurrency()/3));
     for(unsigned i=0;i<n;i++)threads.emplace_back(worker);
 }
@@ -3532,7 +3587,7 @@ namespace pipeguard{
 // it was recorded for, so a fixed translator pack retries it. gfx-lone-lane is per driver too (+drv(), as the skip lists).
 // The inflight markers carry the spv as well; a death counts only for the SPIR-V that was being compiled, and only two dead
 // boots in a row on the same key and spv record it (one may be the process killed mid-compile: MIUI cch-rec, force-stop).
-std::unordered_map<std::string,std::string> skip;std::once_flag load_once;std::unordered_set<std::string> told;
+std::unordered_map<std::string,std::string> skip;std::mutex skip_mu;std::once_flag load_once;std::unordered_set<std::string> told;   // [ETERNAL] skip_mu: the warm threads' skipped_mt vs record() writes
 std::string base(){std::string dir=cfg.shader_directory;size_t cut=dir.find_last_of('/');return cut==std::string::npos?dir:dir.substr(0,cut);}
 // [ETERNAL] pipeguard lists are per Vulkan driver (DM_VK_DRIVER, the picker's adrenotools package; none = the system driver):
 // a pipeline that kills Qualcomm's compiler may build fine on Turnip, and the other way round
@@ -3593,7 +3648,7 @@ void record(const std::string &key,const char *why,std::string spv=std::string(1
     if(spv.size()==1 && spv[0]=='\1')spv=spv_of(key);
     {auto f=skip.find(key);if(f!=skip.end() && f->second==spv)return;}
     if(lone_first(key,why,spv))return;
-    skip[key]=spv;append_list(base()+"/gfx-pipe-skip"+drv(),key,why,spv);
+    {std::lock_guard<std::mutex> g(skip_mu);skip[key]=spv;}append_list(base()+"/gfx-pipe-skip"+drv(),key,why,spv);
     xbg_logf("NVN compute shader %s %s; its dispatches are skipped from now on (gfx-pipe-skip%s, spv %s)",key.c_str(),why,drv().c_str(),spv.c_str());
 }
 void load_now(){
@@ -3619,6 +3674,7 @@ void load_now(){
     if(!skip.empty())xbg_logf("NVN compute shaders listed=%zu (gfx-pipe-skip%s; applied while their SPIR-V is unchanged)",skip.size(),drv().c_str());
 }
 void load(){std::call_once(load_once,load_now);}
+bool skipped_mt(const std::string &key){load();std::string spv;{std::lock_guard<std::mutex> g(skip_mu);auto f=skip.find(key);if(f==skip.end())return false;spv=f->second;}return spv==spv_of(key);}   // [ETERNAL] warm threads (no `told` log, no unlocked map read)
 bool skipped(const std::string &key){load();if(skip.empty())return false;auto f=skip.find(key);if(f==skip.end() || f->second!=spv_of(key))return false;if(told.insert(key).second)xbg_logf("NVN dispatch of compute shader %s skipped (gfx-pipe-skip)",key.c_str());return true;}
 // 一个着色器第一次建成之后就不再写记号：同一着色器换布局再建不会走到编译器的另一条路，也省掉每次派发的文件操作。
 // Once a shader has built once it is no longer marked: rebuilding it for another layout does not take the compiler down a
@@ -3668,6 +3724,7 @@ void pipeline_lookup(PipelineLease &out,const XbgPipelineKey &key,bool cacheable
     if(graphics && cacheable && warm::take(bytes,out.pipeline)){++warm::hits;}
     // A draw that may be skipped gets no pipeline while its build is queued (warm::async_request); it is not cached.
     else if(graphics && cacheable && may_skip && warm::async_request(*graphics,key,bytes)){out.pipeline=VK_NULL_HANDLE;out.transient=true;++warm::async_skips;return;}
+    else if(compute && cacheable && warm::compute_on && warm::take(bytes,out.pipeline)){++warm::cs_hits;}   // [ETERNAL] built ahead by the warm threads from the list
     else if(graphics){uint64_t t0=timing_clock();VkGraphicsPipelineCreateInfo g=*graphics;if(pipe_stats)g.flags|=VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
 #ifdef DM_GAME_ETERNAL
         {const std::string *ks[5];for(unsigned i=0;i<5;i++)ks[i]=state.shader[i]?&state.shader[i]->key:nullptr;pipeguard::gbegin(pipeguard::gkey(ks,5));}
@@ -3677,7 +3734,7 @@ void pipeline_lookup(PipelineLease &out,const XbgPipelineKey &key,bool cacheable
         pipeguard::gend();
 #endif
 if(pipe_stats && !pstat_env)pstat_log(out.pipeline);uint64_t dt=timing_clock()-t0;if(dt>=compile_ns)++pipelines_unsaved;++warm::creates;warm::create_ns+=dt;++hud::pipelines;hud::pipeline_ns+=dt;warm::create_max_ns=std::max(warm::create_max_ns,dt);if(cacheable)warm::record(*graphics,key);}
-    else{uint64_t t0=timing_clock();VkComputePipelineCreateInfo cc=*compute;if(pipe_stats)cc.flags|=VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;const std::string &shader_key=state.shader[5]->key;pipeguard::begin(shader_key);const VkResult made=vkCreateComputePipelines(cfg.device,pipeline_cache,1,&cc,nullptr,&out.pipeline);pipeguard::end(shader_key,made==VK_SUCCESS);if(made!=VK_SUCCESS){char why[64];snprintf(why,sizeof why,"failed to build (result=%d)",int(made));pipeguard::record(shader_key,why);out.pipeline=VK_NULL_HANDLE;out.transient=true;return;}++pipelines_unsaved;++hud::pipelines;hud::pipeline_ns+=timing_clock()-t0;if(pipe_stats)pstat_log(out.pipeline,("5:"+shader_key).c_str());}   // [ETERNAL] its own key: pstat_what lists the graphics stages (stale VS/FS)
+    else{uint64_t t0=timing_clock();VkComputePipelineCreateInfo cc=*compute;if(pipe_stats)cc.flags|=VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;const std::string &shader_key=state.shader[5]->key;pipeguard::begin(shader_key);const VkResult made=vkCreateComputePipelines(cfg.device,pipeline_cache,1,&cc,nullptr,&out.pipeline);pipeguard::end(shader_key,made==VK_SUCCESS);if(made!=VK_SUCCESS){char why[64];snprintf(why,sizeof why,"failed to build (result=%d)",int(made));pipeguard::record(shader_key,why);out.pipeline=VK_NULL_HANDLE;out.transient=true;return;}++pipelines_unsaved;++hud::pipelines;{const uint64_t dt=timing_clock()-t0;hud::pipeline_ns+=dt;++warm::cs_creates;warm::cs_create_ns+=dt;warm::cs_create_max_ns=std::max(warm::cs_create_max_ns,dt);}if(cacheable)warm::record_cs(*compute,key);if(pipe_stats)pstat_log(out.pipeline,("5:"+shader_key).c_str());}   // [ETERNAL] its own key: pstat_what lists the graphics stages (stale VS/FS)
     if(!cacheable){out.transient=true;return;}
     if(pipeline_objects.size()==pipeline_object_limit){
         // All prior draws/dispatches waited their fence. This lookup occurs
@@ -4325,8 +4382,12 @@ NVNbufferRange ubo_storage(unsigned ns,const xbg_shader_binding &b,const char *k
         b.slot==0x50244?6:b.slot==0x50246?7:b.slot==0x50316?8:b.slot==0x50318?9:10;
     if(lighting_index<10 && ns<6){const uint64_t bit=uint64_t(1)<<(ns*10+lighting_index);if(!(lighting_logged&bit)){lighting_logged|=bit;
         xbg_logf("NVN lighting-list range shader=%s stage=%u slot=%#x addr=%#llx abiBytes=%llu actualBytes=%llu source=%s",key,ns,b.slot,(unsigned long long)a,(unsigned long long)lighting_bytes,(unsigned long long)r.size,how);}}
-    static std::set<std::pair<std::string,uint32_t>> seen;
-    if(seen.size()<64 && seen.insert({key,b.binding}).second){uint32_t w3=0;ubo_word(ns,b.slot+3,w3);
+    // [ETERNAL] The first 64 (shader,binding) pairs were all it logged, so later shaders never showed their size. Cap raised (DM_GFX_SSBO_LOG_CAP, default 512);
+    // a size that hit DM_GFX_UBO_SSBO_CAP (pool-rest, truncated) logs once more per (shader,binding,size) from its own 512-entry set.
+    static std::set<std::pair<std::string,uint32_t>> seen;static std::set<std::tuple<std::string,uint32_t,uint64_t>> seen_capped;
+    static const size_t log_cap=[]{const char *e=getenv("DM_GFX_SSBO_LOG_CAP");const long v=e?atol(e):512;return size_t(v>0?v:0);}();
+    const bool first_seen=seen.size()<log_cap && seen.insert({key,b.binding}).second,capped_new=!first_seen && r.size && r.size==cap && !strcmp(how,"pool-rest") && seen_capped.size()<512 && seen_capped.insert({key,b.binding,r.size}).second;
+    if(first_seen || capped_new){uint32_t w3=0;ubo_word(ns,b.slot+3,w3);
         xbg_logf("NVN bindless ssbo shader=%s binding=%u bank=%u word=%#x addr=%#llx w2=%#x w3=%#x pool=%#llx+%llu -> %s size=%llu",key,b.binding,b.slot>>16,b.slot&0xffffu,(unsigned long long)a,has_size?sz:0u,w3,
             (unsigned long long)pool_base,(unsigned long long)(pool_end-pool_base),how,(unsigned long long)r.size);}
     return r;
@@ -6808,7 +6869,7 @@ extern "C" int xbg_game_profile_cpu(uint64_t first_frame,uint32_t frame_count){
     xbg_logf("NVN CPU_TIMING armed first=%llu count=%u maxSeconds=60 clock=steady elapsed-not-thread-cpu",(unsigned long long)first_frame,frame_count);
     if(first_frame==1)timing_start();return 0;
 }
-extern "C" int xbg_game_shutdown(){gfx_drain();gfx_async_stop();std::lock_guard<std::recursive_mutex> lock(mutex);if(!initialized)return 0;timing_report("shutdown-partial");provenance_close("SHUTDOWN");resolve_pending();submit_slots(true);save_pipeline_cache();pending_writebacks.clear();pending_reports.clear();pending_events.clear();recording_events.clear();epochs.clear();VkResult r=vkQueueWaitIdle(cfg.queue);if(r!=VK_SUCCESS)return r;wtrack::release();destroy_slots();zc::shutdown();clear_pipeline_objects();cache_save_join();warm::shutdown();bright::shutdown();gpudesw::shutdown();
+extern "C" int xbg_game_shutdown(){gfx_drain();gfx_async_stop();std::lock_guard<std::recursive_mutex> lock(mutex);if(!initialized)return 0;timing_report("shutdown-partial");provenance_close("SHUTDOWN");resolve_pending();submit_slots(true);save_pipeline_cache();warm::flush();pending_writebacks.clear();pending_reports.clear();pending_events.clear();recording_events.clear();epochs.clear();VkResult r=vkQueueWaitIdle(cfg.queue);if(r!=VK_SUCCESS)return r;wtrack::release();destroy_slots();zc::shutdown();clear_pipeline_objects();cache_save_join();warm::shutdown();bright::shutdown();gpudesw::shutdown();
 #ifdef DM_GAME_ETERNAL
     bindless::destroy();
 #endif
