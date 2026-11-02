@@ -564,6 +564,12 @@ extern "C" void dm_pin_translator_start(void){
 // sched_setaffinity(0) / the unsynchronised kick_* counters must not touch any other thread.
 extern "C" void dm_pin_kick(void){int x=pin_xtid.load(std::memory_order_acquire);if(!x){dm_pin_translator_start();x=pin_xtid.load(std::memory_order_acquire);}if(x==int(gettid()))pin_kick();}
 extern "C" int dm_pin_translator_tid(void){return pin_xtid.load(std::memory_order_relaxed);}   // 0 until the first submit / present; perf_android.c's ADPF session reads it
+// [ETERNAL record-thread] dm-record (xbg_game.cpp vkrec, DM_GFX_RECORD_THREAD=1) is a big-core thread next to the translator: it reads the translator's pin mask to stay off that core,
+// and registers its tid so the ADPF session (perf_android.c hint_threads_scan) always holds it besides the busiest threads.
+extern "C" unsigned dm_pin_mask(void){return pin_mask;}
+static std::atomic<int> record_tid{0};
+extern "C" void dm_record_thread_register(int tid){record_tid.store(tid,std::memory_order_relaxed);}
+extern "C" int dm_record_tid(void){return record_tid.load(std::memory_order_relaxed);}
 extern "C" void dm_android_vk_set_window(ANativeWindow *window){if(window)ANativeWindow_acquire(window);{std::lock_guard<std::mutex> l(window_mutex);if(desired)ANativeWindow_release(desired);desired=window;++generation;}window_cv.notify_all();}
 extern "C" int dm_android_vk_has_window(){return has_window(nullptr);}
 extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t bytes){

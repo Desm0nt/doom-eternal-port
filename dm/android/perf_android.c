@@ -42,6 +42,7 @@
 
 double dm_present_period(void);   // gfx/vulkan/nvn_vk.c: this present's pacing period (s)
 __attribute__((weak)) int dm_pin_translator_tid(void);   // vulkan_present.cpp: tid of the nvn-translate thread (0 before its first submit)
+__attribute__((weak)) int dm_record_tid(void);   // vulkan_present.cpp: tid of the dm-record thread (0 unless DM_GFX_RECORD_THREAD=1 started it)
 __attribute__((weak)) double xbg_recent_gpu_ms(void);
 
 // ---------------- ADPF ----------------
@@ -163,6 +164,10 @@ static void hint_threads_scan(int32_t self) {
             if (best < 0) break;
             pick[npick++] = cur[best].tid;
         }
+    }
+    {   // [ETERNAL record-thread] dm-record always joins the session (it is a frame-critical big-core thread, whatever its load share)
+        int rt = dm_record_tid ? dm_record_tid() : 0; int in = 0; for (int j = 0; j < npick; j++) in |= pick[j] == rt;
+        if (rt > 0 && !in && npick < 8) pick[npick++] = rt;
     }
     np = 0; for (int i = 0; i < nc; i++) { prev[np].tid = cur[i].tid; prev[np].ticks = cur[i].used; np++; }
     if (!g_hint || !H.set_threads) return;
