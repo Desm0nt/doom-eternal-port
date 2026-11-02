@@ -605,8 +605,9 @@ extern bool resolving_pending,read_preflight;
 // on their own lines: vcache fills, wtrack copied_kb).
 uint64_t snap_site_bytes[6]={},snap_site_req[6]={};unsigned snap_site=0;
 std::unordered_set<uint64_t> storage_pages;uint64_t storage_snap_count=0;
+constexpr unsigned slot_max=3;   // [DOOM r1] frame slots allocated; slot_count of them are used (DM_GFX_SLOTS, 3 by default; see ring_slot)
 namespace wtrack{extern uint64_t copied_bytes,dirty_pages,mismatches,fallbacks;}
-extern std::atomic<uint64_t> memo_epoch,buffer_memo_epoch;extern uint64_t key_diff[14];extern uint64_t memo_bump[5];extern uint64_t xmemo_hits,xmemo_drops;struct PinRef{VkDescriptorSetLayout layout;uint32_t refs;};extern std::unordered_map<VkDescriptorSet,PinRef> memo_pinned[2];
+extern std::atomic<uint64_t> memo_epoch,buffer_memo_epoch;extern uint64_t key_diff[14];extern uint64_t memo_bump[5];extern uint64_t xmemo_hits,xmemo_drops;struct PinRef{VkDescriptorSetLayout layout;uint32_t refs;};extern std::unordered_map<VkDescriptorSet,PinRef> memo_pinned[slot_max];
 extern bool pipe_stats;   // [perf4, from DOOM 2016 port] warm builds capture statistics too (DM_GFX_PIPE_STATS)
 extern uint64_t memo_front_hits;extern uint64_t desc_memo_hits,desc_memo_misses,desc_memo_why[6],desc_ns[6],noload_passes,img_cache_hits,img_cache_misses,noload_why[8],binds_skipped,set_binds,set_bind_offsets,set_binds_offsets_only,offset_changes[10],offset_changed_at[32];
 namespace warm{extern uint64_t hits,creates,create_ns,create_max_ns;extern std::atomic<uint64_t> built,failed,build_ns,async_built,async_skips,compiled;extern bool async_on;void flush();void register_module(VkShaderModule m,const std::string &key);
@@ -649,7 +650,7 @@ struct Slot {
     // The HLE frame at submission: on retire this submission's GPU time is added to it (hud::gpu_add).
     uint64_t hud_frame=0,zc_serial=0; // zc_serial: this slot's own recording generation, including after slot_index moves
     struct WaitCount{std::atomic<int> n{0};WaitCount()=default;WaitCount(const WaitCount&){}WaitCount &operator=(const WaitCount&){n.store(0);return *this;}} waiters;   // 不持引擎锁等本槽栅栏的线程数（xbg_legacy_wait）；复位栅栏前须等它们离开 | threads waiting on this slot's fence without the engine lock (xbg_legacy_wait); the fence is reset only after they leave
-    VkCommandBuffer cmd{};VkCommandPool pool{};VkFence fence{};VkQueryPool timestamps{};bool recording=false,pending=false;uint64_t ops=0,covers=0; // covers: guest fence value complete once this slot retires
+    VkCommandBuffer cmd{};VkCommandPool pool{};VkFence fence{};VkQueryPool timestamps{};bool recording=false,pending=false;uint64_t ops=0,covers=0,serial=0; // covers: guest fence value complete once this slot retires
     std::vector<VkQueryPool> occlusion_pools,timestamp_pools;uint32_t occlusion_used=0,timestamp_used=0;
     Retire retire;Arena stream,readback;std::vector<VkDescriptorPool> pools;size_t pool_next=0;
     // gfx-xview-guard (recording_slot, readback_buffer): ranges of this slot's readback buffers the other slot read through
@@ -680,7 +681,59 @@ struct Slot {
     std::unordered_map<VkDescriptorSetLayout,std::vector<VkDescriptorSet>> used_sets;
     std::vector<struct Descriptors*> desc_used; // pooled per-draw descriptor records, returned after this slot's fence // handed out this frame; recycled into spare_sets after the slot fence (no per-frame pool reset)
 };
-Slot slots[2];unsigned slot_index=0;
+// [DOOM r1, ported to Eternal] Deeper GPU queue. With the 2-slot ring a chunk was cut only at the end of a guest submit and only
+// once the other slot had signalled, so at every cut the GPU was already empty; and an Eternal guest submit carries ~100 ms of
+// translation, so there was hardly a cut at all (~3.3 Vulkan submissions a frame). Switches, read at initialization (log "NVN submit:"):
+//  DM_GFX_SLOTS=3 (default; 2 = the former ring): a 3-slot ring. A cut needs only the oldest submission (the slot recorded next) to
+//    have signalled, so a submission can wait queued behind the running one. Slots are used and retired in ring (= submission) order.
+//  DM_GFX_SUBMIT_CHUNK_US=4000 (default; 0 = one submission per present, other values = the budget of translation per chunk). [ETERNAL] DOOM's
+//    default is 1000 for ~12 ms of translation a frame (~12 cuts); Eternal translates ~86-100 ms a frame, so 1000 would mean ~90 submissions a frame,
+//    each paying a bindless mirror sync, snapshot / memo reset, a full barrier and (mid-submit) a render pass split: 4000 keeps ~20 cuts.
+//  DM_GFX_CHUNK_MID=1 (default; 0 off; N = draws between forced checks, 1 = 32): a cut may also happen inside a guest submit
+//    (chunk_mid_check), at pass ends or every N draws/dispatches.
+//  [ETERNAL] DM_GFX_CHUNK_OPEN_US=0 (default): extra translation budget a cut needs while a render pass is still open (it ends the
+//    pass: on a tiler a store and a reload of every attachment); 0 = DOOM behaviour.
+// DM_GFX_SLOTS=2 DM_GFX_SUBMIT_CHUNK_US=2000 DM_GFX_CHUNK_MID=0 is the old Eternal behaviour.
+Slot slots[slot_max];unsigned slot_index=0,slot_count=2;
+// ring_slot(k), k < slot_count, in submission order: ring_slot(0) = slots[slot_index], recorded now or reused next (its
+// submission, if still pending, is the oldest); ring_slot(slot_count-1) holds the newest. With 2 slots ring_slot(1) is the
+// former slots[slot_index^1].
+inline Slot &ring_slot(unsigned k){unsigned i=slot_index+k;return slots[i>=slot_count?i-slot_count:i];}
+Slot *oldest_pending(){for(unsigned k=0;k<slot_count;k++){Slot &s=ring_slot(k);if(s.pending)return &s;}return nullptr;}
+Slot *newest_pending(){for(unsigned k=slot_count;k-->0;){Slot &s=ring_slot(k);if(s.pending)return &s;}return nullptr;}
+namespace chunk {
+long long us=-1;unsigned mid=0;bool diag=false;uint64_t next_try=0;   // us: DM_GFX_SUBMIT_CHUNK_US; mid: draws between forced checks inside a guest submit (0 = off); next_try: after a cut found the oldest slot busy, no fence poll before this time
+// [ETERNAL] Submissions per frame (average of the last ~10 presents). Several lifetimes below are counted in submissions (slot_serial) and were tuned for
+// ~4 a frame; scaled() keeps them about as long in frames when chunking makes a frame 20-90 submissions.
+double subs_ema=4;uint64_t frame_serial=0;
+inline uint64_t scaled(uint64_t v){return subs_ema>4.5?uint64_t(double(v)*subs_ema/4.0):v;}
+long long open_extra_us=0;   // [ETERNAL] DM_GFX_CHUNK_OPEN_US
+// acc_ns: translation since the last submission, up to t0 (start of this guest submit, or the last mid check that restarted
+// the budget); seen_*: perf.submits / draws+dispatches at the last check; was_open: a render pass was open at the last boundary.
+uint64_t acc_ns=0,seen_submits=0,t0=0,seen_draws=0;bool was_open=false;
+uint64_t mid_cuts=0,end_cuts=0,not_ready=0,checks=0;   // NVN PERF chunk, per window
+// [ETERNAL] why cuts are rare (NVN PERF chunk): budget_short = checks that found the budget unspent, open_short = checks that wanted
+// to cut but an open pass was not worth ending yet, mid_open = mid cuts that ended an open pass; guest_* = the guest submits themselves.
+uint64_t budget_short=0,open_short=0,mid_open=0,guest_submits=0,guest_ns=0,guest_max_ns=0;
+// Overlap-free GPU busy time. A slot timestamps (top of pipe .. bottom of pipe) start when the command processor reaches
+// it, so a submission queued behind a running one (3 slots; present) starts its span before that one ends and gpu_ms counts
+// the overlap twice. Spans are folded in submission order (Slot::serial; slots may retire out of order) and each counts
+// only past the end of the previous one. A missing serial (no timestamps) resyncs after 16.
+// The GPU clock can go backwards: after a long stall (a load, the menu) the always-on counter that Turnip/KGSL timestamps
+// come from restarted lower (GPU power collapse). On one queue a later submission never ends before an earlier one, so a span
+// that ends before last_end means a new clock base: start over from it (rebases). A span longer than 1 s is not slot work
+// (a garbage stamp) and is skipped (bad).
+uint64_t rebases=0,bad_spans=0,max_ticks=0;   // max_ticks: 1 s in timestamp ticks (set at initialization)
+struct Span{uint64_t serial=0,t0=0,t1=0;};Span spans[16];uint64_t next_serial=0,last_end=0,busy_ticks=0;
+void gpu_span(uint64_t serial,uint64_t t0,uint64_t t1){
+    if(!serial || serial<next_serial)return;if(!next_serial || serial>=next_serial+16)next_serial=serial;
+    spans[serial&15]={serial,t0,t1};
+    for(;;){Span &s=spans[next_serial&15];if(s.serial!=next_serial)break;
+        if(s.t1>s.t0 && max_ticks && s.t1-s.t0>max_ticks)++bad_spans;
+        else if(s.t1>s.t0){if(s.t1<last_end){++rebases;last_end=0;}const uint64_t b=std::max(s.t0,last_end);if(s.t1>b)busy_ticks+=s.t1-b;last_end=std::max(last_end,s.t1);}
+        s.serial=0;++next_serial;}
+}
+}
 namespace gpudesw{void prologue(Slot &s,VkCommandBuffer cmd);void cpu_write(uint64_t address,uint64_t bytes);void shutdown();}   // [ETERNAL] defined before get_image
 // Pending views of the other slot's results (xviews), and arena reuse while a slot with such views was in flight (races).
 // gfx-xview-guard (marker 1 / 0, else DM_GFX_XVIEW_GUARD; A/B target xguard): at such a reuse, a new readback buffer that
@@ -736,7 +789,7 @@ void drain(){if(!worker)return;{std::lock_guard<std::mutex> l(mu);stop=true;}cv.
 }
 // Where the CPU blocks on a busy slot fence, and why slots are submitted (NVN PERF block_ms).
 // The outermost site wins, except that a ring wrap in recording_slot is always counted as ring.
-enum SyncSite{SITE_OTHER,SITE_RING,SITE_PRESENT,SITE_EVENT,SITE_ARENA,SITE_GPU_SYNC,SITE_COMPLETE,SITE_POLL,SITE_LEGACY_WAIT,SITE_COUNT};
+enum SyncSite{SITE_OTHER,SITE_RING,SITE_PRESENT,SITE_EVENT,SITE_ARENA,SITE_GPU_SYNC,SITE_COMPLETE,SITE_POLL,SITE_LEGACY_WAIT,SITE_CHUNK,SITE_COUNT};   // SITE_CHUNK: DM_GFX_CHUNK_MID cuts
 int sync_site=SITE_OTHER;uint64_t block_ns[SITE_COUNT],block_calls[SITE_COUNT],submit_by[SITE_COUNT],legacy_wait_ns=0;
 void fold_completion_wait_stats(){
     // 调用者持 engine；ns/calls 在同一 completion 小锁下成对取清，快返路径不写普通统计。
@@ -778,7 +831,7 @@ bool no_occlusion_queries=false,samples_report_seen=false;uint64_t samples_repor
 struct TexelKey{uint64_t base,bytes;uint32_t format;bool operator==(const TexelKey &o)const{return base==o.base&&bytes==o.bytes&&format==o.format;}};
 struct TexelKeyHash{size_t operator()(const TexelKey &k)const{uint64_t x=k.base*0x9E3779B97F4A7C15ull^k.bytes*0xC2B2AE3D27D4EB4Full^k.format;x^=x>>29;return size_t(x*0xBF58476D1CE4E5B9ull);}};
 struct TexelResident{Buffer buffer;VkBufferView view{};uint64_t hash=0,used=0,gen=0,checked=0,check_epoch=0;};   // checked: verified in this submission
-std::unordered_map<TexelKey,TexelResident,TexelKeyHash> texel_resident[2];Arena texel_arena[2];uint64_t texel_hole_bytes[2]={},texel_live_bytes[2]={};
+std::unordered_map<TexelKey,TexelResident,TexelKeyHash> texel_resident[slot_max];Arena texel_arena[slot_max];uint64_t texel_hole_bytes[slot_max]={},texel_live_bytes[slot_max]={};
 bool texel_memo_enabled=true;uint64_t texel_gen=0,texel_refreshes=0,texel_fallbacks=0,texel_evictions=0,texel_hits=0;
 // A copy verified earlier in this submission stays valid until an in-stream CPU write overlaps it (snapshot_invalidate
 // bumps texel_write_epoch), so a ~1 MB range bound by 558 draws is hashed once per frame, not per draw.
@@ -911,7 +964,8 @@ void retire_slot(Slot &s){
         if(complete)span_us=double((last-first)&mask)*per;
         xbg_logf("NVN GPASS frame=%llu slot=%u ring=%u summary recorded=%zu complete=%zu skipped=%u queries=%u result=%d pass_us=%.0f compute_us=%.0f span_us=%.0f",(unsigned long long)s.prof_frame,s.prof_slot,unsigned(&s-slots),s.prof_recs.size(),complete,s.prof_skipped,s.prof_used,int(status),pass_us,compute_us,span_us);
     }
-    if(s.timestamps){uint64_t t[2]{};if(vkGetQueryPoolResults(cfg.device,s.timestamps,0,2,sizeof(t),t,8,VK_QUERY_RESULT_64_BIT)==VK_SUCCESS && t[1]>=t[0]){uint64_t mask=timestamp_bits<64?(uint64_t(1)<<timestamp_bits)-1:~0ull;const uint64_t ns=uint64_t(double((t[1]-t[0])&mask)*properties.limits.timestampPeriod);perf.gpu_ns+=ns;++perf.gpu_samples;hud::gpu_add(s.hud_frame,ns);}}
+    if(s.timestamps){uint64_t t[2]{};if(vkGetQueryPoolResults(cfg.device,s.timestamps,0,2,sizeof(t),t,8,VK_QUERY_RESULT_64_BIT)==VK_SUCCESS && t[1]>=t[0]){uint64_t mask=timestamp_bits<64?(uint64_t(1)<<timestamp_bits)-1:~0ull;const uint64_t ns=uint64_t(double((t[1]-t[0])&mask)*properties.limits.timestampPeriod);perf.gpu_ns+=ns;++perf.gpu_samples;hud::gpu_add(s.hud_frame,ns);if(chunk::diag)chunk::gpu_span(s.serial,t[0],t[1]);}else if(chunk::diag)chunk::gpu_span(s.serial,0,0);}
+    else if(chunk::diag)chunk::gpu_span(s.serial,0,0);   // an empty span keeps the submission order moving
     CPU_SCOPE(Cleanup);uint64_t c0=timing_clock();
     // One readback per occlusion pool (the fence has signalled, so every used query is available).
     {static std::vector<uint64_t> results;size_t used=s.occlusion_used;results.assign(used,0);
@@ -943,12 +997,14 @@ Slot &recording_slot(){
         {SiteScope site(SITE_RING,true);retire_slot(s);}
         // From here on this slot reuses its readback arena while the other slot, still in flight, may read it through pending
         // views (xview): its GPU reads then race the CPU copies of this submission.
-        {const Slot &o=slots[slot_index^1];if(o.pending && o.xview)++xview_races;
-         s.guard.clear();if(o.pending && xview_guard && !ab_off("xguard"))s.guard.swap(s.viewed);s.viewed.clear();s.pro_ops.clear();s.pro_images.clear();s.pro_desw.clear();}   // [ETERNAL] pro_desw: gpudesw
+        // [DOOM r1] With 3 slots either newer slot may be such a reader (both were recorded while this slot results were pending);
+        // both are reused, so retired, before this slot is reused again, so guarding for this one recording still suffices.
+        {bool busy=false,race=false;for(unsigned k=1;k<slot_count;k++){const Slot &o=ring_slot(k);if(o.pending){busy=true;if(o.xview)race=true;}}if(race)++xview_races;
+         s.guard.clear();if(busy && xview_guard && !ab_off("xguard"))s.guard.swap(s.viewed);s.viewed.clear();s.pro_ops.clear();s.pro_images.clear();s.pro_desw.clear();}   // [ETERNAL] pro_desw: gpudesw
         // Pending writebacks still read this slot's readback arena; finish them before trimming.
         for(auto &w:pending_writebacks)if(w.slot==&s){++perf.why_slot;resolve_pending();break;}
         s.stream.trim();s.readback.keep_chunks=s.guard.empty()?1:s.readback.chunks.size();s.readback.trim();
-        if(texel_memo_enabled && (slot_serial&15)<2)texel_evict(slot_index,false);   // this slot's copies: its previous submission retired
+        if(texel_memo_enabled && (slot_serial&15)<slot_count)texel_evict(slot_index,false);   // this slot's copies: its previous submission retired (each ring slot once per 16 serials)
         if(!s.cmd){if(slot_pools_enabled){VkCommandPoolCreateInfo cp{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};cp.queueFamilyIndex=cfg.queue_family;VK(vkCreateCommandPool(cfg.device,&cp,nullptr,&s.pool));}
             VkCommandBufferAllocateInfo a{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};a.commandPool=s.pool?s.pool:command_pool;a.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;a.commandBufferCount=1;VK(vkAllocateCommandBuffers(cfg.device,&a,&s.cmd));}
         s.readback.cached=readback_cached;
@@ -1018,10 +1074,10 @@ void submit_slots(bool wait){
             VK(vkEndCommandBuffer(s.pro));cbs[0]=s.pro;cbs[1]=s.cmd;ncb=2;s.pro_ops.clear();}
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};si.commandBufferCount=ncb;si.pCommandBuffers=cbs;
         {CPU_SCOPE(Submit);VK(vkQueueSubmit(cfg.queue,1,&si,s.fence));}++submit_by[sync_site];poolreset::queue(s);
-        s.recording=false;s.pending=true;s.covers=submitted;s.hud_frame=hud::frame.load(std::memory_order_relaxed);slot_index^=1;++perf.submits;snapshot_reset();++slot_serial;
+        s.recording=false;s.pending=true;s.covers=submitted;s.serial=slot_serial;s.hud_frame=hud::frame.load(std::memory_order_relaxed);slot_index=slot_index+1<slot_count?slot_index+1:0;++perf.submits;snapshot_reset();++slot_serial;
         pending_events.insert(pending_events.end(),recording_events.begin(),recording_events.end());recording_events.clear();
     }
-    if(wait){retire_slot(slots[slot_index]);retire_slot(slots[slot_index^1]);}
+    if(wait)for(unsigned k=0;k<slot_count;k++)retire_slot(ring_slot(k));   // oldest first: writebacks land in submission order
 }
 // Pipelines persist across launches (the driver validates the header and
 // ignores incompatible data), so later launches skip shader compilation.
@@ -1061,10 +1117,11 @@ extern uint64_t guest_barriers_skipped,storage_chained,storage_merges,barriers_a
 // Readings of the 3D picture brightening (defined in namespace bright before dispatch)
 namespace bright{extern bool enabled;extern uint64_t applied;extern float last_k;}
 void perf_frame(){
+    {const uint64_t d=slot_serial-chunk::frame_serial;if(chunk::frame_serial && d)chunk::subs_ema+=(double(std::min<uint64_t>(d,512))-chunk::subs_ema)*0.1;chunk::frame_serial=slot_serial;}   // [ETERNAL] submissions this frame
     {texel_distinct+=texel_frame_keys.size();for(auto k:texel_frame_keys)if(texel_prev_keys.count(k))++texel_reused;texel_prev_keys.swap(texel_frame_keys);texel_frame_keys.clear();}
     if(completion_wait_enabled)fold_completion_wait_stats();
     if(perf_frame_timed)++perf_timed_frames;perf_frame_timed=perf_sample && stats.presents.load()%perf_sample==0;   // the next frame
-    {bool was=ab_frame_on;ab_frame_on=ab_enabled();tls_gate=!ab_off("tlsgate");img_fast=!ab_off("imgfast");if(was!=ab_frame_on && ab_period>0){perf=Perf{};perf.window_start=timing_clock();set_cache_hits=set_cache_misses=0;return;}}
+    {bool was=ab_frame_on;ab_frame_on=ab_enabled();tls_gate=!ab_off("tlsgate");img_fast=!ab_off("imgfast");if(was!=ab_frame_on && ab_period>0){perf=Perf{};perf.window_start=timing_clock();set_cache_hits=set_cache_misses=0;chunk::end_cuts=chunk::mid_cuts=chunk::not_ready=chunk::checks=chunk::busy_ticks=chunk::budget_short=chunk::open_short=chunk::mid_open=chunk::guest_submits=chunk::guest_ns=chunk::guest_max_ns=0;return;}}
     pipelines_unsaved+=size_t(warm::compiled.exchange(0));
     if(pipelines_unsaved && stats.presents.load()>=pipeline_save_frame+300){pipeline_save_frame=stats.presents.load();save_pipeline_cache();}
     uint64_t now=timing_clock();if(!perf.window_start){perf.window_start=now;perf.frames=0;return;}
@@ -1106,12 +1163,22 @@ void perf_frame(){
      for(int i=0;i<8;i++){uintptr_t lr=evguard::callers[i].load();if(!lr)break;Dl_info li{};const char *lm="?",*ls="?";uintptr_t base=0,sym=0;
          if(dladdr(reinterpret_cast<void*>(lr),&li)){if(li.dli_fname)lm=li.dli_fname;if(li.dli_sname)ls=li.dli_sname;base=uintptr_t(li.dli_fbase);sym=uintptr_t(li.dli_saddr);}
          xbg_logf("NVN PERF evguard caller lr=%#llx %s+%#llx (%s+%#llx) hits=%llu",(unsigned long long)lr,lm,(unsigned long long)(lr-base),ls,(unsigned long long)(sym?lr-sym:0),(unsigned long long)evguard::caller_hits[i].load());}}events_deferred=0;
-    {static const char *site_names[SITE_COUNT]={"other","ring","present","event","arena","gpu_sync","complete","poll","legacy_wait"};
+    {static const char *site_names[SITE_COUNT]={"other","ring","present","event","arena","gpu_sync","complete","poll","legacy_wait","chunk_mid"};
      char line[768];int at=snprintf(line,sizeof(line),"NVN PERF block_ms");
      for(int i=0;i<SITE_COUNT && at<int(sizeof(line))-40;i++)if(block_calls[i])at+=snprintf(line+at,sizeof(line)-at," %s=%.2f/%.2f",site_names[i],block_ns[i]/1e6/f,block_calls[i]/f);
      at+=snprintf(line+at,sizeof(line)-at," legacy_wait_total=%.2f submit_by",legacy_wait_ns/1e6/f);
      for(int i=0;i<SITE_COUNT && at<int(sizeof(line))-40;i++)if(submit_by[i])at+=snprintf(line+at,sizeof(line)-at," %s=%.2f",site_names[i],submit_by[i]/f);
      xbg_logf("%s",line);for(int i=0;i<SITE_COUNT;i++)block_ns[i]=block_calls[i]=submit_by[i]=0;legacy_wait_ns=0;}
+    // [DOOM r1, ported] chunk cuts a frame at the end of a guest submit / inside one, checks that found the next slot still busy, and
+    // the GPU busy time without the overlap of queued submissions (idle = wall - it). [ETERNAL] also why cuts did not happen:
+    // budget_short (check before the budget was spent), open_short (DM_GFX_CHUNK_OPEN_US), not_ready (oldest slot still running; the
+    // wait for it shows in block_ms ring=), and the guest submits themselves (a few huge ones mean few end-of-submit cut chances);
+    // mid_open = mid cuts that ended an open render pass. Printed whenever chunks are on (DM_GFX_CHUNK_DIAG=0 silences it).
+    if(chunk::diag){const double busy=double(chunk::busy_ticks)*properties.limits.timestampPeriod/1e6/f;
+     xbg_logf("NVN PERF chunk slots=%u mid=%u chunk_us=%lld open_extra_us=%lld cuts end=%.2f mid=%.2f mid_open=%.2f not_ready=%.2f budget_short=%.1f open_short=%.1f mid_checks=%.1f guest_submits=%.2f guest_ms avg=%.2f max=%.2f gpu_busy_ms=%.2f gpu_idle_ms=%.2f rebases=%llu bad=%llu (per frame; busy = union of slot spans)",
+         slot_count,chunk::mid,chunk::us,chunk::open_extra_us,chunk::end_cuts/f,chunk::mid_cuts/f,chunk::mid_open/f,chunk::not_ready/f,chunk::budget_short/f,chunk::open_short/f,chunk::checks/f,chunk::guest_submits/f,
+         chunk::guest_submits?chunk::guest_ns/1e6/double(chunk::guest_submits):0.0,chunk::guest_max_ns/1e6,busy,wall/f-busy,(unsigned long long)chunk::rebases,(unsigned long long)chunk::bad_spans);
+     chunk::end_cuts=chunk::mid_cuts=chunk::not_ready=chunk::checks=chunk::busy_ticks=chunk::rebases=chunk::bad_spans=chunk::budget_short=chunk::open_short=chunk::mid_open=chunk::guest_submits=chunk::guest_ns=chunk::guest_max_ns=0;}
     {char line[1024];int at=snprintf(line,sizeof(line),"NVN PERF pass_ends");
      for(int i=0;i<64 && at<int(sizeof(line))-24;i++)if(pass_end_by[i])at+=snprintf(line+at,sizeof(line)-at," op%d=%.1f",i,pass_end_by[i]/f);
      at+=snprintf(line+at,sizeof(line)-at," fb_hits=%.1f fb_creates=%.2f fb_live=%zu texel_binds=%.1f distinct=%.1f reused=%.1f resident=%zu/%zu hits=%.1f refresh=%.1f fallback=%.2f evict=%.2f occlusion=%.1f reports=%.1f samples=%.0f ops=%.1f/%.1f/%.1f pending=%zu pipe_fast=%.1f pass_fast=%.1f barriers",fb_hits/f,fb_creates/f,persistent_framebuffers.size(),texel_binds/f,texel_distinct/f,texel_reused/f,texel_resident[0].size(),texel_resident[1].size(),texel_hits/f,texel_refreshes/f,texel_fallbacks/f,texel_evictions/f,occlusion_queries_started/f,samples_reports/f,samples_reported/f,counter_ops[0]/f,counter_ops[1]/f,counter_ops[2]/f,pending_reports.size(),pipeline_fast_hits/f,pass_fast_hits/f);pipeline_fast_hits=0;pass_fast_hits=0;fb_hits=fb_creates=0;occlusion_queries_started=samples_reports=samples_reported=0;for(auto &c:counter_ops)c=0;texel_binds=texel_distinct=texel_reused=0;texel_hits=texel_refreshes=texel_fallbacks=texel_evictions=0;
@@ -1243,12 +1310,12 @@ bool view_writeback(PendingWriteback *w,uint64_t address,uint64_t bytes,VkDevice
 // Write-tracked storage snapshots. Large read-only storage bindings (one 19.5 MB buffer per frame in the field,
 // of which only ~7 pages change) used to be copied whole every frame. Guest pages are write-protected after a
 // copy; a SIGSEGV on a tracked page marks it dirty and re-enables writes, so each frame copies only dirty pages
-// into a persistent per-address buffer (two versions; a version is reused only once its frame slot retired).
+// into a persistent per-address buffer (one version per ring slot; a version is reused only once its frame slot retired).
 // Every 240th use is verified against guest memory in full. On by default where the host routes faults here
 // (xbg_wtrack_use_host_hooks); files/gfx-no-wtrack or gfx-wtrack = '0' disables it.
 extern "C" int nvn_dirty_disabled(void) __attribute__((weak));
 namespace wtrack {
-constexpr size_t min_bytes=1u<<20;constexpr unsigned max_regions=8,versions=2;bool enabled=true;int marker=-1;   // marker: gfx-wtrack 1 / 0 (or gfx-no-wtrack), -1 = none
+constexpr size_t min_bytes=1u<<20;constexpr unsigned max_regions=8,versions=slot_max;bool enabled=true;int marker=-1;   // marker: gfx-wtrack 1 / 0 (or gfx-no-wtrack), -1 = none
 struct Region{std::atomic<uintptr_t> begin{0},end{0};std::atomic<uint8_t> *dirty=nullptr;};
 Region regions[max_regions];std::atomic<unsigned> nregions{0};struct sigaction previous{};bool installed=false,host_hooks=false;
 // Re-enable writes to the tracked pages in [a,a+len) and mark them dirty. Signal-safe: atomics and mprotect only.
@@ -1284,7 +1351,7 @@ bool activate(Tracked &t){
     if(nvn_dirty_since && nvn_dirty_tracked)for(uintptr_t pg=t.pbegin;pg<pend;pg+=4096){const void *q=reinterpret_cast<const void*>(pg);if(nvn_dirty_tracked(q,1) && nvn_dirty_since(q,1,0)){xbg_logf("NVN wtrack region refused addr=%#llx: page %#llx belongs to the dirty-page tracker",(unsigned long long)t.address,(unsigned long long)pg);return false;}}
     size_t npages=(pend-t.pbegin)>>12;
     auto *dirty=new std::atomic<uint8_t>[npages];for(size_t i=0;i<npages;i++)dirty[i].store(0);
-    for(auto &v:t.v){
+    for(unsigned vi=0;vi<slot_count;vi++){Version &v=t.v[vi];   // [DOOM r1] one version per ring slot
         VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};ci.size=t.bytes;ci.usage=arena_usage;ci.sharingMode=VK_SHARING_MODE_EXCLUSIVE;VK(vkCreateBuffer(cfg.device,&ci,nullptr,&v.buffer));
         VkMemoryRequirements r;vkGetBufferMemoryRequirements(cfg.device,v.buffer,&r);uint32_t type=find_memory(r.memoryTypeBits,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         v.coherent=(memories.memoryTypes[type].propertyFlags&VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)!=0;
@@ -1309,12 +1376,12 @@ bool snapshot(uint64_t address,size_t bytes,Buffer &out){
         if(!r.dirty[pg].exchange(0,std::memory_order_acq_rel)){++pg;continue;}
         size_t end=pg+1;while(end<t.npages && r.dirty[end].exchange(0,std::memory_order_acq_rel))++end;
         if(mprotect(reinterpret_cast<void*>(t.pbegin+(pg<<12)),(end-pg)<<12,PROT_READ)){enabled=false;xbg_logf("NVN wtrack mprotect failed errno=%d; disabled",errno);return false;}
-        for(size_t i=pg;i<end;i++)for(auto &v:t.v)v.stale[i]=1;dirty_pages+=end-pg;pg=end;
+        for(size_t i=pg;i<end;i++)for(unsigned vi=0;vi<slot_count;vi++)t.v[vi].stale[i]=1;dirty_pages+=end-pg;pg=end;
     }
     Version *pick=nullptr;
-    for(auto &v:t.v)if(v.last_use==slot_serial){pick=&v;break;}
+    for(unsigned vi=0;vi<slot_count;vi++){Version &v=t.v[vi];if(v.last_use==slot_serial){pick=&v;break;}}
     if(pick && std::find(pick->stale.begin(),pick->stale.end(),uint8_t(1))!=pick->stale.end())pick=nullptr; // changed within this slot: take another version
-    if(!pick)for(auto &v:t.v)if(v.last_use+2<=slot_serial && (!pick || v.last_use>pick->last_use))pick=&v;
+    if(!pick)for(unsigned vi=0;vi<slot_count;vi++){Version &v=t.v[vi];if(v.last_use+slot_count<=slot_serial && (!pick || v.last_use>pick->last_use))pick=&v;}   // [DOOM r1] the version of the slot that has retired (slot_count submissions ago)
     if(!pick){++fallbacks;return false;}
     for(size_t pg=0;pg<t.npages;pg++)if(pick->stale[pg]){copy_page(t,*pick,pg);pick->stale[pg]=0;}
     // Spot check for writes the fault path missed: 16 pages per use, cycling through the range (a full pass of a 19.6 MB
@@ -1416,7 +1483,7 @@ constexpr size_t CHUNK=64u<<20;
 uint64_t backing_alive=0,maps=0,reuses=0,releases=0,capacity_fallbacks=0,generation=0,lifecycle_events=0;
 unsigned active=0,high_water=0;
 struct Backing {
-    VkDevice device=cfg.device;VkBuffer buffer{};VkDeviceMemory memory{};AHardwareBuffer *ahb=nullptr;uint64_t pinned_serial[2]={};
+    VkDevice device=cfg.device;VkBuffer buffer{};VkDeviceMemory memory{};AHardwareBuffer *ahb=nullptr;uint64_t pinned_serial[slot_max]={};
     Backing(){++backing_alive;}
     ~Backing(){if(buffer)vkDestroyBuffer(device,buffer,nullptr);if(memory)vkFreeMemory(device,memory,nullptr);if(ahb)AHardwareBuffer_release(ahb);--backing_alive;}
 };
@@ -2245,7 +2312,7 @@ void cpu_access(uint64_t address,uint64_t bytes,unsigned why){
 void complete_all(){SiteScope site(SITE_COMPLETE);resolve_pending();submit_slots(true);publish_completed(submitted);}
 // Block until guest fence `fence` is complete, retiring only the slots needed.
 void wait_fence(uint64_t fence){
-    for(int i=0;i<2 && fence>completed;i++){Slot &older=slots[slot_index].pending?slots[slot_index]:slots[slot_index^1];if(!older.pending || older.covers<fence)break;retire_slot(older);}
+    for(unsigned i=0;i<slot_count && fence>completed;i++){Slot *older=oldest_pending();if(!older || older->covers<fence)break;retire_slot(*older);}
     if(fence>completed)complete_all();
 }
 bool gpu_poll_complete(){
@@ -2379,7 +2446,7 @@ int verify_left=0;bool verify_on=false;uint64_t min_bytes=65536;bool failed=fals
 VkDescriptorSetLayout set_layout{};VkPipelineLayout layout{};VkPipeline pipeline{};
 // Descriptor sets per frame slot, recycled when the slot records again (its last submission has retired; every set is rewritten before use, as
 // the engine's own sets: no vkResetDescriptorPool trampoline), allocated SETS at a time from pools that only grow
-constexpr uint32_t SETS=64;struct Pools{std::vector<VkDescriptorPool> pools;std::vector<VkDescriptorSet> sets;size_t used=0;uint64_t serial=0;};Pools pools[2];
+constexpr uint32_t SETS=64;struct Pools{std::vector<VkDescriptorPool> pools;std::vector<VkDescriptorSet> sets;size_t used=0;uint64_t serial=0;};Pools pools[slot_max];
 bool on(){
     if(mode<0){const char *e=getenv("DM_GFX_GPU_DESWIZZLE");mode=e?atoi(e):1;if(const char *m=getenv("DM_GFX_GPU_DESWIZZLE_MIN"))min_bytes=strtoull(m,nullptr,0);
         const char *v=getenv("DM_GFX_GPU_DESWIZZLE_VERIFY");const int n=v?atoi(v):0;verify_left=n==1?64:std::max(0,n);verify_on=verify_left>0;
@@ -2404,7 +2471,7 @@ bool prepare(){
     xbg_logf("NVN gpu deswizzle: ready (minStorageBufferOffsetAlignment=%llu maxStorageBufferRange=%u)",(unsigned long long)properties.limits.minStorageBufferOffsetAlignment,properties.limits.maxStorageBufferRange);return true;
 }
 VkDescriptorSet alloc_set(unsigned si){
-    Pools &p=pools[si&1];if(p.serial!=slot_serial){p.serial=slot_serial;p.used=0;}
+    Pools &p=pools[si];if(p.serial!=slot_serial){p.serial=slot_serial;p.used=0;}
     if(p.used==p.sets.size()){VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,3*SETS};VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};pi.maxSets=SETS;pi.poolSizeCount=1;pi.pPoolSizes=&size;
         VkDescriptorPool q{};VK(vkCreateDescriptorPool(cfg.device,&pi,nullptr,&q));p.pools.push_back(q);
         VkDescriptorSetLayout layouts[SETS];for(auto &l:layouts)l=set_layout;VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};ai.descriptorPool=q;ai.descriptorSetCount=SETS;ai.pSetLayouts=layouts;
@@ -3950,7 +4017,7 @@ void bound(uint64_t addr,size_t bytes){if(race<=0 || bytes<size_t(std::max(4096,
 // Guest submit boundary: the game may have written memory since the last one.
 void check(){if(race<=0 || entries.empty())return;size_t keep=0;
     for(auto &e:entries){const Slot &s=slots[e.slot];
-        const bool live=(e.serial==slot_serial && s.recording) || (e.serial+1==slot_serial && s.pending && vkGetFenceStatus(cfg.device,s.fence)==VK_NOT_READY);
+        const bool live=(e.serial==slot_serial && s.recording) || (e.serial<slot_serial && slot_serial-e.serial<slot_count && s.pending && vkGetFenceStatus(cfg.device,s.fence)==VK_NOT_READY);
         if(!live)continue;++checks;
         if(hash(reinterpret_cast<const void*>(uintptr_t(e.addr)),e.bytes)!=e.hash){++changed;changed_bytes+=e.bytes;
             static unsigned told=0;if(told++<24)xbg_logf("NVN zc-ubo race: block %#llx+%llu bound for submission %llu changed on the CPU while %s (frame %llu)",(unsigned long long)e.addr,(unsigned long long)e.bytes,(unsigned long long)e.serial,e.serial==slot_serial?"still recording":"in flight",(unsigned long long)stats.presents.load());
@@ -4055,10 +4122,10 @@ struct DynUbo{uint64_t order,address;size_t copy;};
 // Texture registrations use per-record revisions (checked on every hit); sampler changes bump memo_epoch, which drops
 // every slot's memo lazily and returns pinned sets to that slot (recycled only after its next fence).
 // files/gfx-no-xmemo keeps the old per-submit behaviour.
-std::unordered_map<std::vector<uint64_t>,DescMemo,SetKeyHash> desc_memo_slot[2];std::unordered_map<VkDescriptorSet,PinRef> memo_pinned[2];
-size_t desc_memo_local[2]={};   // entries that are not persistent, which desc_memo_reset drops
+std::unordered_map<std::vector<uint64_t>,DescMemo,SetKeyHash> desc_memo_slot[slot_max];std::unordered_map<VkDescriptorSet,PinRef> memo_pinned[slot_max];
+size_t desc_memo_local[slot_max]={};   // entries that are not persistent, which desc_memo_reset drops
 // Buffer remaps invalidate descriptor memos without replacing image views or samplers.
-std::atomic<uint64_t> memo_epoch{1},buffer_memo_epoch{1};bool dyn_partial_enabled=true;uint64_t key_diff[14]={};uint64_t memo_bump[5]={};uint64_t memo_slot_epoch[2]={1,1},buffer_memo_slot_epoch[2]={1,1};bool xmemo_enabled=true,memo_dyn_ok=false;uint64_t xmemo_hits=0,xmemo_drops=0;
+std::atomic<uint64_t> memo_epoch{1},buffer_memo_epoch{1};bool dyn_partial_enabled=true;uint64_t key_diff[14]={};uint64_t memo_bump[5]={};uint64_t memo_slot_epoch[slot_max]={1,1,1},buffer_memo_slot_epoch[slot_max]={1,1,1};bool xmemo_enabled=true,memo_dyn_ok=false;uint64_t xmemo_hits=0,xmemo_drops=0;
 #define desc_memo desc_memo_slot[slot_index]
 // Front of the memo lookup: a draw whose key equals the key last found reuses that entry without hashing the key and
 // walking its bucket. Any change that can erase an entry or rehash the map (clear, sweep, erase, insert) moves
@@ -4180,7 +4247,7 @@ void texel_touch(uint64_t address,uint64_t bytes){
 void texel_evict(unsigned si,bool all){
     need(!slots[si].pending && (!slots[si].recording || !slots[si].ops),"Evict texel residents only after slot retirement");
     auto &map=texel_resident[si];
-    for(auto it=map.begin();it!=map.end();){if(all || it->second.used+128<slot_serial){vkDestroyBufferView(cfg.device,it->second.view,nullptr);texel_hole_bytes[si]+=it->first.bytes;texel_live_bytes[si]-=it->first.bytes;it=map.erase(it);++texel_evictions;}else ++it;}
+    for(auto it=map.begin();it!=map.end();){if(all || it->second.used+chunk::scaled(128)<slot_serial){vkDestroyBufferView(cfg.device,it->second.view,nullptr);texel_hole_bytes[si]+=it->first.bytes;texel_live_bytes[si]-=it->first.bytes;it=map.erase(it);++texel_evictions;}else ++it;}
     if(all || texel_hole_bytes[si]>8ull*1024*1024){for(auto &e:map)vkDestroyBufferView(cfg.device,e.second.view,nullptr);map.clear();texel_arena[si].release();texel_hole_bytes[si]=texel_live_bytes[si]=0;}
 }
 // [DOOM] A written storage range that pending GPU results only partly cover: start from guest memory and copy the pending parts
@@ -4341,7 +4408,7 @@ struct Mirror{VkDescriptorPool pool{};VkDescriptorSet set{};std::vector<TexEntry
     std::vector<uint8_t> nn;std::vector<uint32_t> nn_list;std::unordered_map<uint64_t,std::vector<uint32_t>> by_serial;std::unordered_set<const void*> ims;   // ims: images any entry has held (superset; the layout log's membership test, aliases included)
     uint64_t reg_gen=UINT64_MAX,created_seen=0,erased_seen=0,reg_seen=0,nn_frame=UINT64_MAX;};   // [ETERNAL] ids holding an image, ids per serial (incremental syncs)
     // tex_epoch: memo_epoch of the last texture walk (a mutable upgrade replaces views)
-Mirror mirror[2];uint64_t cache_gen=1;   // cache_gen: bumped when the sampler cache is destroyed (clear_descriptor_caches)
+Mirror mirror[slot_max];uint64_t cache_gen=1;   // cache_gen: bumped when the sampler cache is destroyed (clear_descriptor_caches)
 uint64_t syncs=0,walks=0,tex_writes=0,samp_writes=0,shape_null=0,dead=0,walk_ns=0,full_walks=0,inc_syncs=0,why_walk[7]={};
 // Registrations are sparse ordered maps, but shaders address the fixed POOL range directly. Keep that same ID lookup on the
 // CPU: the warmed lobby asks for ~19k scan ids per frame, and map::find alone took ~13% of all sampled process cycles.
@@ -4565,7 +4632,7 @@ void begin_submission(){
     const int64_t limit=std::max<int64_t>(conf().budget-std::min<int64_t>(want_room,conf().sub_bytes),conf().budget/2);want_room=0;
     if(owned_bytes<=limit && scan_only<=conf().scan_budget)return;
     std::vector<std::pair<std::pair<uint64_t,uint64_t>,uint64_t>> order;order.reserve(owned.size());
-    for(auto &e:owned){const Owned &o=e.second;if(o.last_exact && o.last_exact+conf().keep>=slot_serial)continue;order.push_back({{o.last_exact,o.last_use},e.first});}
+    for(auto &e:owned){const Owned &o=e.second;if(o.last_exact && o.last_exact+chunk::scaled(conf().keep)>=slot_serial)continue;order.push_back({{o.last_exact,o.last_use},e.first});}
     std::sort(order.begin(),order.end());
     for(auto &e:order){if(owned_bytes<=limit && scan_only<=conf().scan_budget)break;auto it=owned.find(e.second);if(it==owned.end())continue;
         const bool scan=!it->second.last_exact;if(owned_bytes<=limit && !scan)continue;   // only the scan budget is over: evict scan-only ones
@@ -5778,13 +5845,13 @@ bool enabled=true,failed=false;uint64_t applied=0;float last_k=1;
 VkDescriptorSetLayout set_layout{};VkPipelineLayout layout{};VkPipeline pipeline{};VkSampler sampler{};VkDescriptorPool pool{};
 // 每个帧槽 8 套描述符：一帧里可能派发不止一次，录进命令缓冲的套在提交完成前不能再改
 // 8 descriptor sets per frame slot: a frame may dispatch more than once, and a set recorded into a command buffer must not change before that submission completes
-constexpr unsigned SETS=8;VkDescriptorSet sets[2][SETS]{};unsigned used[2]{};uint64_t used_serial[2]{};
+constexpr unsigned SETS=8;VkDescriptorSet sets[slot_max][SETS]{};unsigned used[slot_max]{};uint64_t used_serial[slot_max]{};
 VkImage tmp{};VkDeviceMemory tmp_memory{};VkImageView tmp_view{};VkFormat tmp_format{};uint32_t tmp_w=0,tmp_h=0,tmp_d=0;bool tmp_general=false;
 void shutdown(){
     if(tmp_view)vkDestroyImageView(cfg.device,tmp_view,nullptr);if(tmp)vkDestroyImage(cfg.device,tmp,nullptr);if(tmp_memory)vkFreeMemory(cfg.device,tmp_memory,nullptr);
     if(pipeline)vkDestroyPipeline(cfg.device,pipeline,nullptr);if(layout)vkDestroyPipelineLayout(cfg.device,layout,nullptr);if(pool)vkDestroyDescriptorPool(cfg.device,pool,nullptr);
     if(set_layout)vkDestroyDescriptorSetLayout(cfg.device,set_layout,nullptr);if(sampler)vkDestroySampler(cfg.device,sampler,nullptr);
-    tmp_view={};tmp={};tmp_memory={};tmp_w=tmp_h=tmp_d=0;tmp_general=false;pipeline={};layout={};pool={};set_layout={};sampler={};for(auto &s:sets)for(auto &x:s)x={};used[0]=used[1]=0;used_serial[0]=used_serial[1]=0;failed=false;
+    tmp_view={};tmp={};tmp_memory={};tmp_w=tmp_h=tmp_d=0;tmp_general=false;pipeline={};layout={};pool={};set_layout={};sampler={};for(auto &s:sets)for(auto &x:s)x={};for(unsigned i=0;i<slot_max;i++)used[i]=0,used_serial[i]=0;failed=false;
 }
 bool prepare(){
     if(pipeline)return true;
@@ -5795,9 +5862,9 @@ bool prepare(){
     VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};dl.bindingCount=2;dl.pBindings=b;VK(vkCreateDescriptorSetLayout(cfg.device,&dl,nullptr,&set_layout));
     VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT,0,4};VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};li.setLayoutCount=1;li.pSetLayouts=&set_layout;li.pushConstantRangeCount=1;li.pPushConstantRanges=&push;
     VK(vkCreatePipelineLayout(cfg.device,&li,nullptr,&layout));
-    VkDescriptorPoolSize sizes[2]{{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,2*SETS},{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,2*SETS}};VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};pi.maxSets=2*SETS;pi.poolSizeCount=2;pi.pPoolSizes=sizes;
+    VkDescriptorPoolSize sizes[2]{{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,slot_max*SETS},{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,slot_max*SETS}};VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};pi.maxSets=slot_max*SETS;pi.poolSizeCount=2;pi.pPoolSizes=sizes;
     VK(vkCreateDescriptorPool(cfg.device,&pi,nullptr,&pool));
-    VkDescriptorSetLayout layouts[2*SETS];for(auto &l:layouts)l=set_layout;VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};ai.descriptorPool=pool;ai.descriptorSetCount=2*SETS;ai.pSetLayouts=layouts;
+    VkDescriptorSetLayout layouts[slot_max*SETS];for(auto &l:layouts)l=set_layout;VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};ai.descriptorPool=pool;ai.descriptorSetCount=slot_max*SETS;ai.pSetLayouts=layouts;
     VK(vkAllocateDescriptorSets(cfg.device,&ai,&sets[0][0]));
     VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};mi.codeSize=sizeof(xbg_bright_lut_cs);mi.pCode=xbg_bright_lut_cs;VkShaderModule module{};VK(vkCreateShaderModule(cfg.device,&mi,nullptr,&module));
     VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};ci.stage={VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};ci.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;ci.stage.module=module;ci.stage.pName="main";ci.layout=layout;
@@ -5838,7 +5905,7 @@ void after_dispatch(Commands &c){
     if(!lut || lut->depth<2 || lut->levels!=1 || lut->aspects!=VK_IMAGE_ASPECT_COLOR_BIT || !(lut->usage&VK_IMAGE_USAGE_STORAGE_BIT) || !(lut->usage&VK_IMAGE_USAGE_TRANSFER_SRC_BIT)){
         static bool told=false;if(!told){told=true;xbg_logf("NVN bright: color table not recognised (image=%p), not brightening",(void*)lut);}return;}
     if(!prepare() || !prepare_tmp(*lut)){failed=true;return;}
-    unsigned si=unsigned(&recording_slot()-slots)&1;if(used_serial[si]!=slot_serial){used_serial[si]=slot_serial;used[si]=0;}
+    unsigned si=unsigned(&recording_slot()-slots);if(used_serial[si]!=slot_serial){used_serial[si]=slot_serial;used[si]=0;}
     if(used[si]>=SETS)return;VkDescriptorSet set=sets[si][used[si]++];
     VkCommandBuffer cmd=c.command;
     if(lut->layout!=VK_IMAGE_LAYOUT_GENERAL)lut->transition(cmd,VK_IMAGE_LAYOUT_GENERAL);
@@ -6435,8 +6502,44 @@ template<class T>T variable_payload(const uint8_t *p,size_t n){T out{};memcpy(&o
 // Graphics thread: retire submitted slots whose fence already signalled (non-blocking) so a game
 // thread blocked on an older fence is released while the next frame is still being translated.
 void poll_retire(){
-    bool any=false;for(auto &s:slots)if(s.pending && !s.recording && vkGetFenceStatus(cfg.device,s.fence)==VK_SUCCESS){retire_slot(s);any=true;}
+    bool any=false;
+    if(slot_count==2){for(auto &s:slots)if(s.pending && !s.recording && vkGetFenceStatus(cfg.device,s.fence)==VK_SUCCESS){retire_slot(s);any=true;}}
+    else for(unsigned k=0;k<slot_count;k++){Slot &s=ring_slot(k);if(!s.pending || s.recording)continue;   // [DOOM r1] 3 slots: oldest first, stop at the
+        if(vkGetFenceStatus(cfg.device,s.fence)!=VK_SUCCESS)break;retire_slot(s);any=true;}                // first busy one (fences signal in order; a newer slot writebacks must not land first)
     if(any){{std::lock_guard<std::mutex> l(gfx_job_mutex);}gfx_idle_cv.notify_all();}
+}
+// [DOOM r1, ported] DM_GFX_CHUNK_MID: cut the chunk inside a guest submit. Checked only at command boundaries of execute(), where the
+// arena flush already submits in mid-submit, so a cut never lands inside an operation that holds the slot command buffer (a
+// Commands, descriptor building, a copy): when a render pass has just ended (none open now) or every `mid` draws/dispatches
+// (that one ends the open pass), once the budget is spent and the next slot (the oldest submission) has signalled.
+// Why such a cut is exact (the same holds for the arena, event and legacy-wait submits that already happen here):
+//  - Guest fences: `submitted` grows only after a whole guest submit has executed, so the cut slot gets covers = submitted =
+//    the last complete guest submit and its retirement never publishes the submit in progress; only the slot that ends it (a
+//    later cut, the end-of-submit cut, present or a wait) covers it, and legacy_wait / wait_fence pick the oldest pending slot
+//    whose covers reaches the fence, i.e. that one.
+//  - Snapshots, memo, caches: submit_slots() runs snapshot_reset() and bumps slot_serial, and the next recording_slot() resets the
+//    bind cache and starts the next slot like any slot change (the bindless mirror, the descriptor memo and the texel residents
+//    are per slot and follow slot_index / slot_serial). Draws after the cut snapshot again into the new slot arena.
+//  - Storage results: writebacks recorded before the cut belong to the cut slot and land when it retires; later reads of them take
+//    the pending copy across slots (prior_slot_result + prologue copy), and the xview guard protects the reader ranges.
+//  - Ordering: submit_slots ends the open pass and flushes storage_unbarriered (full + host barrier); every slot begins with a full
+//    barrier against earlier submissions, and image layouts are tracked in recording order, which a cut keeps.
+//  - [ETERNAL] Never inside descriptors() (in_descriptors): execute() runs between draws, and desc_abandon only concerns submissions
+//    made from within a build. Deferred mode-2 events recorded so far move with the cut slot (submit_slots).
+void chunk_mid_check(){
+    const bool open=open_pass.cmd!=VK_NULL_HANDLE,ended=chunk::was_open && !open;chunk::was_open=open;
+    const uint64_t d=perf.draws+perf.dispatches;   // perf resets per window: the wrap then only checks once early
+    if(!ended && d-chunk::seen_draws<chunk::mid)return;
+    chunk::seen_draws=d;Slot &cur=slots[slot_index];++chunk::checks;if(!cur.recording || !cur.ops || failed)return;
+    const uint64_t now=timing_clock();
+    if(perf.submits!=chunk::seen_submits){chunk::seen_submits=perf.submits;chunk::acc_ns=0;chunk::t0=now;}   // another submission (arena, event, wait) restarted the budget
+    const uint64_t spent=chunk::acc_ns+(now-chunk::t0);
+    if(spent<uint64_t(chunk::us)*1000u){++chunk::budget_short;return;}
+    if(open && chunk::open_extra_us>0 && spent<uint64_t(chunk::us+chunk::open_extra_us)*1000u){++chunk::open_short;return;}   // [ETERNAL] an open pass is not worth ending yet
+    if(now<chunk::next_try)return;   // [ETERNAL] the oldest slot was busy a moment ago: a fence query per 32 draws is a syscall each
+    const Slot &next=ring_slot(1);if(next.pending && vkGetFenceStatus(cfg.device,next.fence)!=VK_SUCCESS){++chunk::not_ready;chunk::next_try=now+200000;return;}
+    if(open)++chunk::mid_open;
+    {SiteScope site(SITE_CHUNK);submit_slots(false);}chunk::seen_submits=perf.submits;chunk::acc_ns=0;chunk::t0=timing_clock();chunk::was_open=false;++chunk::mid_cuts;
 }
 void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
     need(depth<64,"NVN command CALL nesting limit exceeded");
@@ -6444,6 +6547,7 @@ void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
         if(gfx_async && (budget&63)==0)poll_retire();
         // Bound host arena use per frame slot; only at command boundaries.
         {Slot &cur=slots[slot_index];if(cur.recording && cur.stream.used_total+cur.readback.used_total>arena_flush_bytes){SiteScope site(SITE_ARENA);submit_slots(false);}}
+        if(chunk::mid)chunk_mid_check();   // [DOOM r1] DM_GFX_CHUNK_MID: same boundary, after the previous command is fully recorded
         size_t available=command_available(pc);need(available>=8,"Truncated command header");op_hdr h;memcpy(&h,pc,8);need(h.size>=8 && !(h.size&7) && h.size<=available,"NVN command size outside pool");const uint8_t *p=pc+8;size_t n=h.size-8;cur_op=h.op;
         switch(h.op){
         case OP_END:return;
@@ -6455,7 +6559,7 @@ void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
                 Slot &cur=slots[slot_index];
                 if(defer_events==2 && cur.recording && cur.ops){recording_events.push_back({addr,mode,v,&cur});++events_deferred;evguard::guard(addr);break;}
                 if(cur.recording && cur.ops)submit_slots(false);
-                Slot &last=slots[slot_index^1];   // most recent submission (just made, or the previous one)
+                Slot &last=ring_slot(slot_count-1);   // most recent submission (just made, or the previous one)
                 if(last.pending){pending_events.push_back({addr,mode,v,&last});++events_deferred;evguard::guard(addr);}else apply_event(addr,mode,v);
                 break;}
             complete_all();cpu_access(addr,4,10);snapshot_invalidate(addr,4);auto ptr=reinterpret_cast<uint32_t*>(addr);if(mode==NVN_EVENT_SIGNAL_MODE_ADD)__atomic_fetch_add(ptr,v,__ATOMIC_SEQ_CST);else{need(mode==NVN_EVENT_SIGNAL_MODE_WRITE,"Unknown event mode");__atomic_store_n(ptr,v,__ATOMIC_SEQ_CST);}break;}
@@ -6570,7 +6674,7 @@ void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
 PerfCounts perf_counts(){return {pipeline_objects.size(),layout_cache.size(),sampler_cache.size(),render_pass_cache.size(),images.size(),host_segments.size(),host_bytes};}
 void destroy_slots(){
     poolreset::drain();for(auto &s:slots)s.reset_queued=false;
-    texel_evict(0,true);texel_evict(1,true);
+    for(unsigned i=0;i<slot_max;i++)texel_evict(i,true);
     for(auto &s:slots){release_descriptors(s);for(auto &v:s.texel_views)vkDestroyBufferView(cfg.device,v.second,nullptr);s.texel_views.clear();s.retire.run();for(auto &f:s.framebuffers)vkDestroyFramebuffer(cfg.device,f.second,nullptr);s.framebuffers.clear();for(auto p:s.pools)vkDestroyDescriptorPool(cfg.device,p,nullptr);s.pools.clear();s.pool_next=0;s.stream.release();s.readback.release();s.viewed.clear();s.guard.clear();s.pro_ops.clear();s.pro=VK_NULL_HANDLE;if(s.fence)vkDestroyFence(cfg.device,s.fence,nullptr);if(s.timestamps)vkDestroyQueryPool(cfg.device,s.timestamps,nullptr);if(s.prof_pool)vkDestroyQueryPool(cfg.device,s.prof_pool,nullptr);for(auto q:s.occlusion_pools)vkDestroyQueryPool(cfg.device,q,nullptr);for(auto q:s.timestamp_pools)vkDestroyQueryPool(cfg.device,q,nullptr);if(s.pool)vkDestroyCommandPool(cfg.device,s.pool,nullptr);s=Slot{};}
     slot_index=0;snapshot_reset();
 }
@@ -6656,6 +6760,22 @@ extern "C" int xbg_game_initialize(const xbg_game_config *c,char *error,size_t b
      {FILE *v=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-tex-dirty").c_str(),"rb");tex_dirty=false;if(v){tex_dirty=fgetc(v)!='0';fclose(v);}else if(const char *e=getenv("DM_GFX_TEX_DIRTY"))tex_dirty=atoi(e)!=0;
       xbg_logf("NVN texture checks through the dirty tracker=%d (marker gfx-tex-dirty)",int(tex_dirty));}{FILE *b=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-native-bc").c_str(),"rb");native_bc=false;if(b){native_bc=fgetc(b)!='0';fclose(b);}else if(const char *e=getenv("DM_GFX_NATIVE_BC"))native_bc=atoi(e)!=0;xbg_logf("NVN native BC textures=%d (marker gfx-native-bc)",int(native_bc));}
      {FILE *b=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-noload").c_str(),"rb");noload_enabled=false;if(b){noload_enabled=fgetc(b)!='0';fclose(b);}else if(const char *e=getenv("DM_GFX_NOLOAD"))noload_enabled=atoi(e)!=0;xbg_logf("NVN proven full-overwrite first draws skip the color load=%d (marker gfx-noload; A/B target noload)",int(noload_enabled));}{FILE *q=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-bright").c_str(),"rb");bright::enabled=true;if(q){bright::enabled=fgetc(q)!='0';fclose(q);}else if(const char *e=getenv("DM_GFX_BRIGHT"))bright::enabled=atoi(e)!=0;xbg_logf("NVN 3D brightening=%d (marker gfx-bright; A/B target bright)",int(bright::enabled));}{FILE *m=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-perf-sample").c_str(),"rb");perf_sample=32;if(m){if(fscanf(m,"%u",&perf_sample)!=1)perf_sample=32;fclose(m);}else if(const char *e=getenv("DM_GFX_PERF_SAMPLE"))perf_sample=unsigned(atoi(e));perf_frame_timed=perf_sample!=0;perf_timed_frames=0;xbg_logf("NVN perf timing every %u frames (marker gfx-perf-sample; 0 = off)",perf_sample);}}
+    // [DOOM r1, ported] Chunked submit and ring depth (submit_chunk, chunk_mid_check, ring_slot). DM_GFX_SLOTS: 3 = 3-slot ring, else 2;
+    // DM_GFX_CHUNK_MID: 1 = mid-submit cuts with forced checks every 32 draws, N > 1 = every N, unset / 0 = off (also off without chunks);
+    // DM_GFX_SUBMIT_CHUNK_US: translation budget of a chunk, 0 = one submission per present; DM_GFX_CHUNK_OPEN_US [ETERNAL]: extra budget
+    // before a cut may end an open render pass. Read here, before any slot is used, and fixed for the session. DOOM defaults since 31.10
+    // (round 1 A/B, heavy windows 38.3 -> 40.9 fps, frame 26.1 -> 24.4 ms): DOOM: 1000 us + mid-submit cuts + 3 slots (Eternal: 4000 us, see the top of the ring block); the former Eternal
+    // behaviour is DM_GFX_SUBMIT_CHUNK_US=2000 DM_GFX_CHUNK_MID=0 DM_GFX_SLOTS=2.
+    {const char *e=getenv("DM_GFX_SUBMIT_CHUNK_US"),*oe=getenv("DM_GFX_CHUNK_OPEN_US");chunk::us=e?atoll(e):4000;chunk::open_extra_us=oe?std::max(0ll,atoll(oe)):0;
+     const char *sv=getenv("DM_GFX_SLOTS"),*mv=getenv("DM_GFX_CHUNK_MID");const int sn=sv?atoi(sv):3,mn=mv?atoi(mv):1;
+     slot_count=sn>=3?3:2;chunk::mid=chunk::us>0 && mn>0?(mn==1?32u:unsigned(mn)):0;
+     {const char *dv=getenv("DM_GFX_CHUNK_DIAG");chunk::diag=dv&&*dv?atoi(dv)!=0:chunk::us>0;}
+     chunk::max_ticks=properties.limits.timestampPeriod>0?uint64_t(1e9/properties.limits.timestampPeriod):0;
+     chunk::acc_ns=chunk::seen_submits=chunk::seen_draws=chunk::t0=chunk::next_try=0;chunk::subs_ema=4;chunk::frame_serial=0;chunk::was_open=false;
+     chunk::next_serial=chunk::last_end=chunk::busy_ticks=0;for(auto &sp:chunk::spans)sp=chunk::Span{};
+     chunk::mid_cuts=chunk::end_cuts=chunk::not_ready=chunk::checks=chunk::budget_short=chunk::open_short=chunk::mid_open=chunk::guest_submits=chunk::guest_ns=chunk::guest_max_ns=chunk::rebases=chunk::bad_spans=0;
+     char cuts[128];if(chunk::us<=0)snprintf(cuts,sizeof cuts,"chunks off (one submit per present)");else if(chunk::mid)snprintf(cuts,sizeof cuts,"chunk %lld us, mid-submit cuts at pass ends or every %u draws, open pass +%lld us",chunk::us,chunk::mid,chunk::open_extra_us);else snprintf(cuts,sizeof cuts,"chunk %lld us, cuts at guest-submit ends",chunk::us);
+     xbg_logf("NVN submit: %s, %u slots%s (DM_GFX_SUBMIT_CHUNK_US / DM_GFX_CHUNK_MID / DM_GFX_SLOTS / DM_GFX_CHUNK_OPEN_US%s)",cuts,slot_count,sn>3?" (DM_GFX_SLOTS above 3 clamped)":"",chunk::diag?"; NVN PERF chunk on":"");}
     for(auto &sl:slots)sl=Slot{};slot_index=0;pass_prof_enabled=false;pass_prof_next=300;pass_prof_period=600;pass_prof_until=UINT64_MAX;pass_prof_frame=UINT64_MAX;pass_prof_draws=0;pass_prof_queries=pass_prof_slots=pass_prof_skipped_slots=0;perf=Perf{};for(auto &c:perf_timing_before)c=XbgCpuTiming::Counter{};static_arena.cached=false;support_static.clear();format_property_cache.clear();for(auto &k:format_flat_known)k=false;
     VkPhysicalDeviceShaderDrawParametersFeatures draw_parameters{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES};VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};features.pNext=&draw_parameters;vkGetPhysicalDeviceFeatures2(cfg.physical,&features);if(cfg.enabled_shader_draw_parameters && !draw_parameters.shaderDrawParameters){if(error&&bytes)snprintf(error,bytes,"shaderDrawParameters unsupported");return -1;}
     VkCommandPoolCreateInfo cp{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};cp.queueFamilyIndex=cfg.queue_family;cp.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;VkResult r=vkCreateCommandPool(cfg.device,&cp,nullptr,&command_pool);if(r!=VK_SUCCESS){if(error&&bytes)snprintf(error,bytes,"vkCreateCommandPool=%d",r);return r;}
@@ -6845,22 +6965,23 @@ extern "C" void xbg_copy_commands(cmd_t *command,int count,const uint64_t *handl
     for(size_t offset=0;offset<bytes;){op_hdr h;memcpy(&h,snapshot.data()+offset,8);xbg_record_command(command,snapshot.data()+offset,h.size);offset+=h.size;}
 }
 extern "C" void xbg_invoke_command_callback(cmd_t *c,size_t n){uint64_t args[]={uint64_t(c),NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY,n,uint64_t(c->cb_data)};if(cfg.invoke_guest)cfg.invoke_guest(cfg.userdata,reinterpret_cast<void*>(c->cb),args,4);else c->cb(reinterpret_cast<NVNcommandBuffer*>(c),NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY,n,c->cb_data);}
-// [DOOM] Chunked submit (DM_GFX_SUBMIT_CHUNK_US=N, default 2000 since the A/B of 28.10 on the Mi 14 Ultra: ~47 fps median vs ~20
+// [DOOM] Chunked submit (DM_GFX_SUBMIT_CHUNK_US=N, default 2000 in DOOM before round 1, now 1000 (see the init block); A/B of 28.10 on the Mi 14 Ultra: ~47 fps median vs ~20
 // with one vkQueueSubmit per frame at present, fewer long frames than DM_NVN_SYNC_LAG; 0 = off). DOOM spin-waits
 // on its newest fence every frame, so frame time = translation (~11-13 ms) + GPU (~31 ms) with the GPU idle during translation
 // (NVN PERF submits=1.00, block_ms empty; [nvn] 计时: frame work = NVN submit+present + GPU). Once N us of translation has gone
 // into the recording slot, the slot is handed to the GPU at the next guest-submit boundary (snapshots are reset per guest
 // submit and Slot::covers is a guest fence, so the cut is exact; legacy_wait already submits mid-frame the same way). Only
-// when the other slot is idle or signalled: the next recording_slot() must not block translation on the GPU.
+// when the next slot of the ring (the oldest submission) is idle or signalled: the next recording_slot() must not block translation on the GPU.
+// [DOOM r1, ported] With DM_GFX_SLOTS=3 "the other slot" is the next one in the ring, the oldest submission (a newer one may
+// still run); with DM_GFX_CHUNK_MID the cut may also come inside the guest submit (chunk_mid_check), and then only the time
+// after it counts here. The chunk state lives in namespace chunk (read at initialization, which logs the mode).
 void submit_chunk(uint64_t spent_ns){
-    static long long chunk_us=-1;static uint64_t acc_ns=0,seen_submits=0;
-    if(chunk_us<0){const char *e=getenv("DM_GFX_SUBMIT_CHUNK_US");chunk_us=e?atoll(e):2000;if(chunk_us>0)xbg_logf("NVN submit chunks on: cut after %lld us of translation",chunk_us);}
-    if(chunk_us<=0)return;
-    if(perf.submits!=seen_submits){seen_submits=perf.submits;acc_ns=0;}   // any submit (present, legacy wait, cut) restarts the budget
-    acc_ns+=spent_ns;Slot &cur=slots[slot_index];const Slot &other=slots[slot_index^1];
-    if(acc_ns<uint64_t(chunk_us)*1000u || !cur.recording || !cur.ops || failed)return;
-    if(other.pending && vkGetFenceStatus(cfg.device,other.fence)!=VK_SUCCESS)return;
-    submit_slots(false);seen_submits=perf.submits;acc_ns=0;
+    if(chunk::us<=0)return;
+    if(perf.submits!=chunk::seen_submits){chunk::seen_submits=perf.submits;chunk::acc_ns=0;}   // any submit (present, legacy wait, cut) restarts the budget
+    chunk::acc_ns+=chunk::mid?timing_clock()-chunk::t0:spent_ns;Slot &cur=slots[slot_index];const Slot &other=ring_slot(1);
+    if(chunk::acc_ns<uint64_t(chunk::us)*1000u || !cur.recording || !cur.ops || failed)return;
+    if(other.pending && vkGetFenceStatus(cfg.device,other.fence)!=VK_SUCCESS){if(chunk::diag)++chunk::not_ready;return;}
+    submit_slots(false);chunk::seen_submits=perf.submits;chunk::acc_ns=0;if(chunk::diag)++chunk::end_cuts;
 }
 // [ETERNAL] Texture / sampler registrations made while the translation thread holds the engine mutex (it holds it for a whole guest
 // submit, ~100 ms in game) are queued instead of blocking the game thread (NVN PERF regwait: 79 ms a frame); the translation thread
@@ -6887,7 +7008,7 @@ static void reg_submit(const DeferredReg &r){
 }
 static void xbg_submit_now(int n,const uint64_t *handles){std::lock_guard<std::recursive_mutex> lock(mutex);drain_regs();
     if(deferred_live_profile && !timing.top){uint64_t current=stats.presents.load();timing=XbgCpuTiming(timing_clock);++timing_gen;timing_first=current+2;timing_last=timing_first+deferred_live_profile-1;deferred_live_profile=0;}
-   TimingRoot timing_root;CPU_SCOPE(Other);need(initialized && !failed,"Game Vulkan backend not initialized/healthy");uint64_t begin=timing_clock();zcubo::check();snapshot_reset();uint64_t budget=0;for(int i=0;i<n;i++)execute(reinterpret_cast<const uint8_t*>(handles[i]),0,budget);if(vt_fix_mask()&1)cpu_visible_flush();++stats.submissions;++submitted;if(sync_mode)complete_all();const uint64_t spent=timing_clock()-begin;perf.submit_cpu_ns+=spent;submit_chunk(spent);}
+   TimingRoot timing_root;CPU_SCOPE(Other);need(initialized && !failed,"Game Vulkan backend not initialized/healthy");uint64_t begin=timing_clock();chunk::t0=begin;zcubo::check();snapshot_reset();uint64_t budget=0;for(int i=0;i<n;i++)execute(reinterpret_cast<const uint8_t*>(handles[i]),0,budget);if(vt_fix_mask()&1)cpu_visible_flush();++stats.submissions;++submitted;if(sync_mode)complete_all();const uint64_t spent=timing_clock()-begin;perf.submit_cpu_ns+=spent;++chunk::guest_submits;chunk::guest_ns+=spent;chunk::guest_max_ns=std::max(chunk::guest_max_ns,spent);submit_chunk(spent);}
 extern "C" uint64_t xbg_legacy_last_fence(){return gfx_async?gfx_enqueued.load():[]{std::lock_guard<std::recursive_mutex> lock(mutex);return submitted;}();}
 extern "C" int xbg_legacy_wait(uint64_t fence,uint64_t timeout){
     // 不取锁的提前返回只用于新写法；旧写法（非鸿蒙缺省）先判 failed，与原来逐条相同
@@ -6919,18 +7040,19 @@ extern "C" int xbg_legacy_wait(uint64_t fence,uint64_t timeout){
     if(completion_path && deadline.expired())return 0;
     if(!legacy_waitall){
         auto begin=std::chrono::steady_clock::now();
-        auto retire_done=[&]{for(int i=0;i<2;i++){if(completion_path && deadline.expired())break;Slot &o=slots[slot_index].pending?slots[slot_index]:slots[slot_index^1];if(!o.pending || vkGetFenceStatus(cfg.device,o.fence)!=VK_SUCCESS)break;SiteScope site(SITE_LEGACY_WAIT);retire_slot(o);}};
+        auto retire_done=[&]{for(unsigned i=0;i<slot_count;i++){if(completion_path && deadline.expired())break;Slot *o=oldest_pending();if(!o || vkGetFenceStatus(cfg.device,o->fence)!=VK_SUCCESS)break;SiteScope site(SITE_LEGACY_WAIT);retire_slot(*o);}};
         for(int round=0;round<4;round++){
             if(completion_path && deadline.expired())return fence<=completed;
             retire_done();if(failed)return 0;if(fence<=completed)return 1;
             if(completion_path && deadline.expired())return 0;
-            Slot &a=slots[slot_index],&b=slots[slot_index^1];Slot &older=a.pending?a:b,&newer=a.pending?b:a;Slot &cur=slots[slot_index];
+            // [DOOM r1] in ring order (DM_GFX_SLOTS): oldest pending .. newest pending; with 2 slots exactly the former older / newer.
+            Slot *older=oldest_pending(),*newer=newest_pending();Slot &cur=slots[slot_index];
             // 没有在途槽、录制槽也是空的：已翻译的提交全都做完了（游戏常等一次不含 GPU 命令的提交）| Nothing in flight and an empty recording slot: every translated submit is done (the game often waits on a submit with no GPU commands)
-            if(!older.pending && !newer.pending && !(cur.recording && cur.ops)){resolve_known_reports();if(pending_writebacks.empty()&&pending_reports.empty()){publish_completed(std::max(completed.load(),submitted));}if(fence<=completed)return 1;break;}
+            if(!older && !(cur.recording && cur.ops)){resolve_known_reports();if(pending_writebacks.empty()&&pending_reports.empty()){publish_completed(std::max(completed.load(),submitted));}if(fence<=completed)return 1;break;}
             if(!timeout)return 0;
-            Slot *t=older.pending && older.covers>=fence?&older:newer.pending && newer.covers>=fence?&newer:nullptr;
+            Slot *t=nullptr;for(unsigned k=0;k<slot_count && !t;k++){Slot &o=ring_slot(k);if(o.pending && o.covers>=fence)t=&o;}   // the oldest batch covering the fence
             if(!t){if(cur.recording && cur.ops){SiteScope site(SITE_LEGACY_WAIT);submit_slots(false);continue;}   // 目标还在录制中的槽：交掉再等 | target still in the recording slot: submit it, then wait
-                t=newer.pending?&newer:&older;}   // 目标提交没有 GPU 命令：等最新的在途批次 | the target submit has no GPU commands: wait for the newest in-flight batch
+                t=newer;}   // 目标提交没有 GPU 命令：等最新的在途批次 | the target submit has no GPU commands: wait for the newest in-flight batch
             uint64_t remaining=completion_path?deadline.remaining_ns():timeout;if(!completion_path && timeout!=UINT64_MAX){auto elapsed=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-begin).count();remaining=uint64_t(elapsed)>=timeout?0:timeout-uint64_t(elapsed);}
             XTRACE_COUNT("dm-legacy-slot", t-slots);XTRACE_COUNT("dm-legacy-covers", t->covers);
             XTRACE_COUNT("dm-legacy-completed", completed.load());
@@ -6960,7 +7082,7 @@ extern "C" int xbg_legacy_wait(uint64_t fence,uint64_t timeout){
     if(completion_path && deadline.expired())return fence<=completed;
     SiteScope site(SITE_LEGACY_WAIT);uint64_t w0=timing_clock();struct Spent{uint64_t w0;~Spent(){legacy_wait_ns+=timing_clock()-w0;}}spent{w0};
     submit_slots(false);auto begin=std::chrono::steady_clock::now();
-    for(auto &slot:slots)if(slot.pending){uint64_t remaining=completion_path?deadline.remaining_ns():timeout;
+    for(unsigned oi=0;oi<slot_count;oi++)if(Slot &slot=ring_slot(oi);slot.pending){uint64_t remaining=completion_path?deadline.remaining_ns():timeout;   // [DOOM r1] oldest first
         if(completion_path && !remaining)return fence<=completed;
         if(!completion_path && timeout!=UINT64_MAX){auto elapsed=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-begin).count();remaining=uint64_t(elapsed)>=timeout?0:timeout-uint64_t(elapsed);}
         bool busy=vkGetFenceStatus(cfg.device,slot.fence)==VK_NOT_READY;uint64_t b0=busy?timing_clock():0;
