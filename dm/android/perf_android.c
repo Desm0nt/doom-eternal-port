@@ -273,7 +273,7 @@ int dm_cpu_cur_khz(int cpu) {
     int k = cpu_khz_read(cpu); atomic_store_explicit(&g_cpu_khz[cpu], k, memory_order_relaxed); atomic_store_explicit(&g_cpu_khz_t[cpu], now, memory_order_relaxed); return k;
 }
 static double sysfs_mhz(long long v) { return v > 10000000 ? v / 1e6 : v > 10000 ? v / 1e3 : (double)v; }   // Hz (kgsl), kHz (cpufreq) or MHz
-static struct { int on, leaders[16], nlead, gpu_bad[3]; double gsum, gmin, gmax, dsum, bsum, bmax, csum[16]; int gn, dn, bn, cn; } S;
+static struct { int on, leaders[16], nlead, gpu_bad[3]; double gsum, gmin, gmax, dsum, bsum, bmax, csum[16], msum[16]; int gn, dn, bn, cn; } S;
 static pthread_mutex_t g_sysfs_mu = PTHREAD_MUTEX_INITIALIZER;   // S is written by the presenting thread (sysfs_tick) and read + reset by the game thread's 300-frame summary (dm_sysfs_window)
 static void sysfs_tick_locked(int64_t now) {
     static int64_t last; if (S.on < 0 || (last && now - last < 1000000000)) return; last = now;
@@ -296,15 +296,20 @@ static void sysfs_tick_locked(int64_t now) {
         LOG("[perf] kgsl: gpuclk %s, devfreq/cur_freq %s, gpu_busy_percentage %s, gpubusy %s",
             sysfs_read("/sys/class/kgsl/kgsl-3d0/gpuclk", b, sizeof b) > 0 ? "readable" : "unreadable", sysfs_read("/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq", b, sizeof b) > 0 ? "readable" : "unreadable",
             sysfs_read("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage", b, sizeof b) > 0 ? "readable" : "unreadable", sysfs_read("/sys/class/kgsl/kgsl-3d0/gpubusy", b, sizeof b) > 0 ? "readable" : "unreadable");
+        // [ETERNAL] HyperOS denies kgsl to untrusted_app (SELinux): every denied read is an avc audit line, so an unreadable node is not tried again.
+        S.gpu_bad[0] = sysfs_read("/sys/class/kgsl/kgsl-3d0/gpuclk", b, sizeof b) <= 0; S.gpu_bad[1] = sysfs_read("/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq", b, sizeof b) <= 0;
+        S.gpu_bad[2] = sysfs_read("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage", b, sizeof b) <= 0 && sysfs_read("/sys/class/kgsl/kgsl-3d0/gpubusy", b, sizeof b) <= 0;
         S.gmin = 1e18;
     }
-    if (sysfs_read("/sys/class/kgsl/kgsl-3d0/gpuclk", b, sizeof b) > 0 && (v = atoll(b)) > 0) { double m = sysfs_mhz(v); S.gsum += m; S.gn++; if (m < S.gmin) S.gmin = m; if (m > S.gmax) S.gmax = m; }
-    if (sysfs_read("/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq", b, sizeof b) > 0 && (v = atoll(b)) > 0) { S.dsum += sysfs_mhz(v); S.dn++; }
+    if (!S.gpu_bad[0] && sysfs_read("/sys/class/kgsl/kgsl-3d0/gpuclk", b, sizeof b) > 0 && (v = atoll(b)) > 0) { double m = sysfs_mhz(v); S.gsum += m; S.gn++; if (m < S.gmin) S.gmin = m; if (m > S.gmax) S.gmax = m; }
+    if (!S.gpu_bad[1] && sysfs_read("/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq", b, sizeof b) > 0 && (v = atoll(b)) > 0) { S.dsum += sysfs_mhz(v); S.dn++; }
     double busy = -1;
-    if (sysfs_read("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage", b, sizeof b) > 0) busy = atof(b);
+    if (S.gpu_bad[2]) {} else if (sysfs_read("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage", b, sizeof b) > 0) busy = atof(b);
     else if (sysfs_read("/sys/class/kgsl/kgsl-3d0/gpubusy", b, sizeof b) > 0) { long long bu = 0, tot = 0; if (sscanf(b, "%lld %lld", &bu, &tot) == 2 && tot > 0) busy = 100.0 * (double)bu / (double)tot; }
     if (busy >= 0) { S.bsum += busy; S.bn++; if (busy > S.bmax) S.bmax = busy; }
     for (int i = 0; i < S.nlead; i++) { int k = cpu_khz_read(S.leaders[i]); if (k > 0) S.csum[i] += k / 1000.0; }
+    // [ETERNAL] the cluster's current cap (scaling_max_freq): mi_thermald / power policies lower it below cpuinfo_max_freq for apps it does not treat as games
+    for (int i = 0; i < S.nlead; i++) { char p[96]; snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", S.leaders[i]); if (sysfs_read(p, b, sizeof b) > 0) S.msum[i] += atoi(b) / 1000.0; }
     S.cn++;
 }
 static void sysfs_tick(int64_t now) {
@@ -317,8 +322,8 @@ int dm_sysfs_window(char *out, size_t cap) {
     if (S.on <= 0 || !S.cn) { pthread_mutex_unlock(&g_sysfs_mu); if (cap) out[0] = 0; return 0; }
     size_t o = (size_t)snprintf(out, cap, "GPU kgsl gpuclk 平均/最小/最大 %.0f/%.0f/%.0f MHz（%d 次）、devfreq %.0f MHz、忙碌 平均/最大 %.0f/%.0f%%；CPU 簇当前频率（秒采样均值）:",
         S.gn ? S.gsum / S.gn : -1.0, S.gn ? S.gmin : -1.0, S.gn ? S.gmax : -1.0, S.gn, S.dn ? S.dsum / S.dn : -1.0, S.bn ? S.bsum / S.bn : -1.0, S.bn ? S.bmax : -1.0);
-    for (int i = 0; i < S.nlead && o < cap; i++) o += (size_t)snprintf(out + o, cap - o, " cpu%d %.0f", S.leaders[i], S.csum[i] / S.cn);
-    int n = S.cn; S.gsum = S.dsum = S.bsum = S.bmax = S.gmax = 0; S.gmin = 1e18; S.gn = S.dn = S.bn = S.cn = 0; memset(S.csum, 0, sizeof S.csum); pthread_mutex_unlock(&g_sysfs_mu); return n;
+    for (int i = 0; i < S.nlead && o < cap; i++) o += (size_t)snprintf(out + o, cap - o, " cpu%d %.0f(上限 %.0f)", S.leaders[i], S.csum[i] / S.cn, S.msum[i] / S.cn);
+    int n = S.cn; S.gsum = S.dsum = S.bsum = S.bmax = S.gmax = 0; S.gmin = 1e18; S.gn = S.dn = S.bn = S.cn = 0; memset(S.csum, 0, sizeof S.csum); memset(S.msum, 0, sizeof S.msum); pthread_mutex_unlock(&g_sysfs_mu); return n;
 }
 
 // ---------------- per present ----------------
