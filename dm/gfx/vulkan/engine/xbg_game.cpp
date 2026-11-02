@@ -596,6 +596,20 @@ PendBox wb_box,rep_box;
 bool storage_unbarriered=false;std::vector<std::pair<uint64_t,uint64_t>> storage_dirty;   // [DOOM] ranges written since the last barrier (a read elsewhere needs none)
 int lazy_storage=-1;uint64_t lazy_storage_saved=0;
 void full_barrier(VkCommandBuffer cmd);void end_open_pass(int line=__builtin_LINE());std::map<int,uint64_t> pass_end_lines;   // [DOOM] which call site ends the open pass (NVN PERF pass_end_lines)
+// [ETERNAL light-flicker] Lighting flickers between wrong and correct (docs/PERF_RESEARCH item "light flicker"). Two env switches, both default 0, one startup log line:
+//   DM_FLK_DIAG=1    one "NVN FLK" line every 300 presents (+ a "NVN FLK zc-ubo" line, see zcubo) that tells which hypothesis holds: size_changes / set_changes = the frame's
+//                    render-target sizes move between frames (dynamic resolution; history and light buffers sampled at another scale), passes_unbar / disp_unbar = render passes and
+//                    dispatches begun while a lazy storage barrier is still owed (compute light culling -> shading hazard window), light_cs = how the lighting compute 035b70bc is run
+//                    (1 warp32 rewrite, 2 lone-lane, 4 native), depth_fb_* = the depth-feedback shortcut state, zc-ubo = the CPU rewrote a uniform block the GPU may still read.
+//   DM_FLK_BARRIER=1 flush the lazy storage barrier (end the open pass, full barrier) before every render pass and every dispatch while one is owed: removes any compute -> shading
+//                    hazard window at the price of more pass splits. A/B: flicker gone = a missing barrier.
+namespace flk{
+int diag=-1,barrier=-1,cs_mode=0;uint64_t passes=0,passes_unbar=0,disp=0,disp_unbar=0,flushes=0,size_changes=0,set_changes=0,frames=0,last_log=0;
+uint32_t max_w=0,max_h=0,prev_w=0,prev_h=0;std::set<uint64_t> fset,prev_fset;std::map<uint64_t,uint64_t> top;
+void init(){if(diag>=0)return;const char *e=getenv("DM_FLK_DIAG");diag=e?atoi(e)!=0:0;e=getenv("DM_FLK_BARRIER");barrier=e?atoi(e)!=0:0;
+    if(diag || barrier)xbg_logf("NVN FLK diag=%d barrier=%d (DM_FLK_DIAG / DM_FLK_BARRIER)",diag,barrier);}
+void on_pass(uint32_t w,uint32_t h){init();if(!diag)return;++passes;if(storage_unbarriered)++passes_unbar;fset.insert(uint64_t(w)<<32|h);if(uint64_t(w)*h>uint64_t(max_w)*max_h){max_w=w;max_h=h;}}
+}
 // Storage writebacks superseded by a newer GPU result (gfx-wb-skip). In the D2R camp five compute outputs, 1.37 MB a frame
 // (1.25 MB of it a buffer that changes by a few KB), were written back at every retire although nothing read them from guest
 // memory: the next frame's dispatches and draws take them from the pending GPU copy (pending_view), and by the time a slot
@@ -3225,7 +3239,7 @@ void lone_rewrite(std::vector<uint32_t> &words,uint32_t stage,const char *key,co
        !strcmp(key,"035b70bc3c9a5591") && (subgroup.supportedStages&(1u<<stage)) &&
        (subgroup.supportedOperations&groups)==groups){
         std::vector<uint32_t> out;size_t k=xbg_spirv_warp32(words.data(),words.size(),subgroup.subgroupSize,out);
-        if(k){validate_capabilities(out,stage);words.swap(out);warp_rewrites.fetch_add(k,std::memory_order_relaxed);
+        if(k){flk::cs_mode|=1;validate_capabilities(out,stage);words.swap(out);warp_rewrites.fetch_add(k,std::memory_order_relaxed);
             xbg_logf("NVN lighting-warp32 shader=%s loader=%s subgroupSize=%u rewrites=%zu (selective opt-in)",key,loader,subgroup.subgroupSize,k);return;}
     }
     // [ETERNAL, from the XC2 port's Adreno notes (docs/ADRENO750.md 2.4)] The shaders are translated for Maxwell's 32-lane warps
@@ -3240,7 +3254,8 @@ void lone_rewrite(std::vector<uint32_t> &words,uint32_t stage,const char *key,co
 #else
     const bool wide=false;
 #endif
-    if(!forced && !gs_warp && !wide && (subgroup.supportedStages&(1u<<stage)) && (subgroup.supportedOperations&groups)==groups)return;
+    if(!forced && !gs_warp && !wide && (subgroup.supportedStages&(1u<<stage)) && (subgroup.supportedOperations&groups)==groups){if(!strcmp(key,"035b70bc3c9a5591"))flk::cs_mode|=4;return;}
+    if(!strcmp(key,"035b70bc3c9a5591"))flk::cs_mode|=2;   // [ETERNAL light-flicker] NVN FLK light_cs
     std::vector<uint32_t> out;size_t k=xbg_spirv_lone_lane(words.data(),words.size(),out);
     if(!k){xbg_logf("NVN lone-lane shader=%s loader=%s stage=%u: subgroup use not rewritable (stages %#x ops %#x)",key,loader,stage,subgroup.supportedStages,subgroup.supportedOperations);return;}
     words.swap(out);lone_rewrites.fetch_add(k,std::memory_order_relaxed);
@@ -4237,31 +4252,47 @@ Buffer uniform_snapshot_cached(uint64_t address,size_t copy);
 //     submit while their Vulkan submission can still be unread (recording, or pending with an unsignalled fence); a changed
 //     hash = the CPU rewrote a block the GPU may still read. "NVN zc-ubo" line every 300 presents.
 namespace zcubo {
-int min_bytes=-1,race=-1;uint64_t bypassed=0,tracked=0,checks=0,changed=0,changed_bytes=0,last_logged=0;
-struct Entry{uint64_t addr,bytes,hash,serial;unsigned slot;};std::vector<Entry> entries;
+int min_bytes=-1,race=-1,flk=0;uint64_t bypassed=0,tracked=0,checks=0,changed=0,changed_bytes=0,last_logged=0;
+// [ETERNAL light-flicker] DM_FLK_DIAG=1 (implies DM_GFX_ZC_RACE=1): the changed blocks are also classified (state / size / age in presents since the bind) so one log tells
+// whether the CPU rewrites light tables while the GPU still reads them (age >= 1 and in flight = the game runs ahead of the GPU) or while the submission is still being recorded.
+uint64_t ch_state[2]={0,0},ch_size[3]={0,0,0},ch_age[4]={0,0,0,0};
+struct Entry{uint64_t addr,bytes,hash,serial;unsigned slot;uint64_t frame;};std::vector<Entry> entries;
 uint64_t hash(const void *p,size_t n){const uint8_t *b=static_cast<const uint8_t*>(p);uint64_t h=1469598103934665603ull,w;size_t i=0;   // FNV-1a over 8-byte words: cheap, only equality matters
     for(;i+8<=n;i+=8){memcpy(&w,b+i,8);h=(h^w)*1099511628211ull;}for(;i<n;i++)h=(h^b[i])*1099511628211ull;return h;}
-void init(){if(min_bytes>=0)return;const char *e=getenv("DM_GFX_ZC_UBO_MIN");min_bytes=e?std::max(0,atoi(e)):0;e=getenv("DM_GFX_ZC_RACE");race=e?atoi(e)!=0:0;
-    if(min_bytes || race)xbg_logf("NVN zc-ubo min=%d race=%d (DM_GFX_ZC_UBO_MIN / DM_GFX_ZC_RACE)",min_bytes,race);}
+void init(){if(min_bytes>=0)return;const char *e=getenv("DM_GFX_ZC_UBO_MIN");min_bytes=e?std::max(0,atoi(e)):0;e=getenv("DM_GFX_ZC_RACE");race=e?atoi(e)!=0:0;e=getenv("DM_FLK_DIAG");flk=e?atoi(e)!=0:0;if(flk)race=1;
+    if(min_bytes || race)xbg_logf("NVN zc-ubo min=%d race=%d flk_diag=%d (DM_GFX_ZC_UBO_MIN / DM_GFX_ZC_RACE / DM_FLK_DIAG)",min_bytes,race,flk);}
 bool bypass(size_t copy){init();if(min_bytes>0 && copy>=size_t(min_bytes)){++bypassed;return true;}return false;}
 // A zero-copy block was bound for the slot being recorded (it will be submitted as slot_serial).
 void bound(uint64_t addr,size_t bytes){if(race<=0 || bytes<size_t(std::max(4096,min_bytes)))return;
     for(auto &e:entries)if(e.addr==addr && e.bytes==bytes && e.serial==slot_serial)return;   // one entry per block per submission
-    entries.push_back({addr,bytes,hash(reinterpret_cast<const void*>(uintptr_t(addr)),bytes),slot_serial,slot_index});++tracked;}
+    entries.push_back({addr,bytes,hash(reinterpret_cast<const void*>(uintptr_t(addr)),bytes),slot_serial,slot_index,stats.presents.load()});++tracked;}
 // Guest submit boundary: the game may have written memory since the last one.
 void check(){if(race<=0 || entries.empty())return;size_t keep=0;
     for(auto &e:entries){const Slot &s=slots[e.slot];
         const bool live=(e.serial==slot_serial && s.recording) || (e.serial<slot_serial && slot_serial-e.serial<slot_count && s.pending && vkGetFenceStatus(cfg.device,s.fence)==VK_NOT_READY);
         if(!live)continue;++checks;
-        if(hash(reinterpret_cast<const void*>(uintptr_t(e.addr)),e.bytes)!=e.hash){++changed;changed_bytes+=e.bytes;
+        if(hash(reinterpret_cast<const void*>(uintptr_t(e.addr)),e.bytes)!=e.hash){++changed;changed_bytes+=e.bytes;++ch_state[e.serial==slot_serial?0:1];++ch_size[e.bytes<16384?0:e.bytes<65536?1:2];{const uint64_t age=stats.presents.load()-e.frame;++ch_age[age>3?3:age];}
             static unsigned told=0;if(told++<24)xbg_logf("NVN zc-ubo race: block %#llx+%llu bound for submission %llu changed on the CPU while %s (frame %llu)",(unsigned long long)e.addr,(unsigned long long)e.bytes,(unsigned long long)e.serial,e.serial==slot_serial?"still recording":"in flight",(unsigned long long)stats.presents.load());
             continue;}   // report a block once
         entries[keep++]=e;}
     entries.resize(keep);}
 void frame(){if((min_bytes<=0 && race<=0) || stats.presents.load()-last_logged<300)return;last_logged=stats.presents.load();
     xbg_logf("NVN zc-ubo frames=300 bypassed=%llu tracked=%llu checks=%llu changed=%llu changed_KB=%llu",(unsigned long long)bypassed,(unsigned long long)tracked,(unsigned long long)checks,(unsigned long long)changed,(unsigned long long)(changed_bytes>>10));
+    if(flk)xbg_logf("NVN FLK zc-ubo changed by state recording/in-flight=%llu/%llu size <16K/<64K/>=64K=%llu/%llu/%llu age(presents since bind) 0/1/2/3+=%llu/%llu/%llu/%llu",(unsigned long long)ch_state[0],(unsigned long long)ch_state[1],(unsigned long long)ch_size[0],(unsigned long long)ch_size[1],(unsigned long long)ch_size[2],(unsigned long long)ch_age[0],(unsigned long long)ch_age[1],(unsigned long long)ch_age[2],(unsigned long long)ch_age[3]);
+    memset(ch_state,0,sizeof ch_state);memset(ch_size,0,sizeof ch_size);memset(ch_age,0,sizeof ch_age);
     bypassed=tracked=checks=changed=changed_bytes=0;}
 }
+// [ETERNAL light-flicker] DM_FLK_DIAG: once per present. Compares the frame's render-pass sizes with the previous frame's, one "NVN FLK" line per 300 presents.
+void flk_frame(){flk::init();if(!flk::diag)return;++flk::frames;
+    if(flk::max_w){if(flk::prev_w && (flk::max_w!=flk::prev_w || flk::max_h!=flk::prev_h))++flk::size_changes;flk::prev_w=flk::max_w;flk::prev_h=flk::max_h;++flk::top[uint64_t(flk::max_w)<<32|flk::max_h];}
+    if(!flk::fset.empty()){if(!flk::prev_fset.empty() && flk::fset!=flk::prev_fset)++flk::set_changes;flk::prev_fset.swap(flk::fset);flk::fset.clear();}flk::max_w=flk::max_h=0;
+    const uint64_t pr=stats.presents.load();if(pr-flk::last_log<300)return;flk::last_log=pr;
+    std::vector<std::pair<uint64_t,uint64_t>> v;for(auto &t:flk::top)v.push_back({t.second,t.first});std::sort(v.rbegin(),v.rend());char sz[160];int at=0;sz[0]=0;
+    for(size_t i=0;i<v.size() && i<3;i++)at+=snprintf(sz+at,sizeof sz-at,"%s%ux%u:%llu",i?",":"",unsigned(v[i].second>>32),unsigned(v[i].second&0xffffffffu),(unsigned long long)v[i].first);
+    const double f=double(std::max<uint64_t>(flk::frames,1));
+    xbg_logf("NVN FLK frames=%llu rt_size_changes=%llu pass_set_changes=%llu largest_pass=%s passes=%.1f passes_unbar=%.1f disp=%.1f disp_unbar=%.1f barrier_flushes=%.1f light_cs=%d(1 warp32,2 lone,4 native) depth_feedback=%d xview_races=%llu",
+        (unsigned long long)flk::frames,(unsigned long long)flk::size_changes,(unsigned long long)flk::set_changes,at?sz:"-",flk::passes/f,flk::passes_unbar/f,flk::disp/f,flk::disp_unbar/f,flk::flushes/f,flk::cs_mode,depth_feedback_mode(),(unsigned long long)xview_races);
+    flk::frames=flk::size_changes=flk::set_changes=flk::passes=flk::passes_unbar=flk::disp=flk::disp_unbar=flk::flushes=0;flk::top.clear();}
 // CPU cache invalidation only; already-recorded descriptors and backing pins remain alive until their slot fence.
 void zc_mapping_changed(uint64_t address,uint64_t bytes){++buffer_memo_epoch;snapshot_reset();for(auto &s:slots)s.set_cache.clear();
     auto &e=zcubo::entries;e.erase(std::remove_if(e.begin(),e.end(),[&](const zcubo::Entry &x){return x.addr<address+bytes && address<x.addr+x.bytes;}),e.end());}
@@ -5809,7 +5840,7 @@ void lrz_touch_before(const Pass &p,VkCommandBuffer cmd){
                 vkCmdCopyBufferToImage(cmd,b.buffer,pi.image,VK_IMAGE_LAYOUT_GENERAL,1,&c);full_barrier(cmd);++lrz_touches;}}}
     lrz_prev_serial=dim->source.serial;
 }
-void begin_pass(Pass &p,Commands &c){lrz_touch_before(p,c.command);pass_prof_begin(p,c.command);VkRenderPassBeginInfo b{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};b.renderPass=p.pass;b.framebuffer=p.framebuffer;b.renderArea.extent={p.width,p.height};vkCmdBeginRenderPass(c.command,&b,VK_SUBPASS_CONTENTS_INLINE);}
+void begin_pass(Pass &p,Commands &c){flk::on_pass(p.width,p.height);if(flk::barrier>0 && storage_unbarriered){full_barrier(c.command);++flk::flushes;}lrz_touch_before(p,c.command);pass_prof_begin(p,c.command);VkRenderPassBeginInfo b{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};b.renderPass=p.pass;b.framebuffer=p.framebuffer;b.renderArea.extent={p.width,p.height};vkCmdBeginRenderPass(c.command,&b,VK_SUBPASS_CONTENTS_INLINE);}
 // [ETERNAL] DM_GFX_HOLES_FIX (bit mask, default 0 = off; level holes, walls / floor missing from the shading passes): bit 1 = the
 // polygon-offset enable of NVN is a per-primitive-class mask (POINT 1 / LINE 2 / FILL 4); the translation turned depth bias on for
 // any non-zero mask, also when only the point / line bit was set and the draw fills triangles. With the bit set the bias is enabled
@@ -6493,6 +6524,7 @@ int dispatch_lazy_mode(){static int m=-1;if(m<0){const char *e=getenv("DM_GFX_DI
 bool dispatch_buffers_only(const Shader &sh){for(const auto &b:sh.bindings)if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)return false;return true;}
 void dispatch(const p_dispatch &p){
     if(missing_program){if(!(missing_program_skips++&(missing_program_skips-1)))xbg_logf("draws/dispatches skipped for missing shader bundles: %llu",(unsigned long long)missing_program_skips);return;}
+    flk::init();if(flk::diag)++flk::disp;if(storage_unbarriered){if(flk::diag)++flk::disp_unbar;if(flk::barrier>0){end_open_pass();full_barrier(slots[slot_index].cmd);++flk::flushes;}}   // [ETERNAL light-flicker]
     preflight_cpu_reads();
     INDLOGK(4,"NVN IND dispatch cs=%.16s %dx%dx%d indirect=%d",state.shader[5]?state.shader[5]->key.c_str():"-",p.x,p.y,p.z,dispatch_indirect!=nullptr);
     if(draw_log_fp)fprintf(draw_log_fp,"DISPATCH %u cs=%s %dx%dx%d\n",draw_log_n++,state.shader[5]?state.shader[5]->key.c_str():"-",p.x,p.y,p.z);CPU_SCOPE(Dispatch);provenance_log("DISPATCH shader=%s",state.shader[5]?state.shader[5]->key.c_str():"null");need(state.shader[5],"Dispatch has no genuine compute shader");need(p.x>=0 && p.y>=0 && p.z>=0,"Negative compute dispatch");if(!p.x||!p.y||!p.z)return;if(pipeguard::skipped(state.shader[5]->key))return;need(uint32_t(p.x)<=properties.limits.maxComputeWorkGroupCount[0] && uint32_t(p.y)<=properties.limits.maxComputeWorkGroupCount[1] && uint32_t(p.z)<=properties.limits.maxComputeWorkGroupCount[2],"Compute dispatch exceeds device limit");
@@ -7673,7 +7705,7 @@ extern "C" void xbg_legacy_finish(){gfx_drain();std::lock_guard<std::recursive_m
    ++perf.why_finish;complete_all();VK(vkQueueWaitIdle(cfg.queue));}
 static void xbg_present_texture_now(const win_t *window,const tex_t *texture){std::lock_guard<std::recursive_mutex> lock(mutex);drain_regs();preflight_cpu_reads();cpu_visible_flush();debug_dump_frame(texture);{SiteScope site(SITE_PRESENT);cur_op=61;TimingRoot timing_root;CPU_SCOPE(Other);need(initialized&&cfg.present,"Game presentation callback not installed");uint64_t present_begin=timing_clock();Image &im=get_image(texture,false);need(im.gpu_written,"Game tried to present a texture never rendered");Commands c;im.transition(c.command,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     const VkImage shown=taafix::lower_left()?taafix::flip(c.command,im):im.image;   // DM_GFX_TAA_FIX 2: the lower-left window is stored bottom-up
-    c.finish();submit_slots(false);int r;{CPU_SCOPE(Present);r=cfg.present(cfg.userdata,window->native,shown,im.fmt,im.width,im.height,window->crop,window->interval);}if(r)xbg_fatalf("Game presentation failed: %d",r);++stats.presents;zcubo::frame();if(pass_prof_enabled && stats.presents.load()==pass_prof_frame)xbg_logf("NVN GPASS boundary frame=%llu slots=%u skipped_slots=%u reserved_queries=%u max_queries=%u max_slots=%u",(unsigned long long)pass_prof_frame,pass_prof_slots,pass_prof_skipped_slots,pass_prof_queries,pass_prof_query_limit,pass_prof_slot_limit);perf.present_cpu_ns+=timing_clock()-present_begin;perf_frame();if(provenance_file && stats.presents.load()>=provenance.target)provenance_close("END");capture_complete(stats.presents.load(),texture->serial,im.image);}timing_boundary();}
+    c.finish();submit_slots(false);int r;{CPU_SCOPE(Present);r=cfg.present(cfg.userdata,window->native,shown,im.fmt,im.width,im.height,window->crop,window->interval);}if(r)xbg_fatalf("Game presentation failed: %d",r);++stats.presents;zcubo::frame();flk_frame();if(pass_prof_enabled && stats.presents.load()==pass_prof_frame)xbg_logf("NVN GPASS boundary frame=%llu slots=%u skipped_slots=%u reserved_queries=%u max_queries=%u max_slots=%u",(unsigned long long)pass_prof_frame,pass_prof_slots,pass_prof_skipped_slots,pass_prof_queries,pass_prof_query_limit,pass_prof_slot_limit);perf.present_cpu_ns+=timing_clock()-present_begin;perf_frame();if(provenance_file && stats.presents.load()>=provenance.target)provenance_close("END");capture_complete(stats.presents.load(),texture->serial,im.image);}timing_boundary();}
 extern "C" void xbg_legacy_read_texels(const tex_t *t,unsigned level,unsigned layer,const NVNcopyRegion *r,uint8_t *dst,size_t row,size_t image){{static std::map<uint64_t,unsigned> rs;if(alias_log>0 && t && rs[t->serial]++<3)xbg_logf("NVN ReadTexels serial=%llu fmt=%#x",(unsigned long long)t->serial,t->d.format);}gfx_drain();std::lock_guard<std::recursive_mutex> lock(mutex);preflight_cpu_reads();need(t&&r&&dst,"Invalid ReadTexels arguments");auto found=images.find(t->serial);if(found==images.end() || !found->second->gpu_written){int bw,bh,bpp=nvn_fmt_bpb(t->d.format,&bw,&bh);need(bpp && r->xoffset==0 && r->yoffset==0 && r->zoffset==0 && r->depth==1 && uint32_t(r->width)==std::max(1u,t->d.width>>level) && uint32_t(r->height)==std::max(1u,t->d.height>>level),"CPU ReadTexels partial region unsupported");need(!(t->d.flags&0x10),"Linear CPU ReadTexels not implemented");need(nvn_deswizzle(&t->d,level,layer,t->mem,dst,row)==0,"ReadTexels deswizzle failed");}
     else{p_copy_b2t p{};p.src=uint64_t(dst);p.tex=t;p.has_view=1;p.view.set_levels=p.view.set_layers=1;p.view.base_level=level;p.view.nlevels=1;p.view.min_layer=layer;p.view.nlayers=1;p.r=*r;int64_t old=state.copy_stride,old_image=state.copy_image_stride;state.copy_stride=row;state.copy_image_stride=image;copy_texture_buffer(p,true);state.copy_stride=old;state.copy_image_stride=old_image;}}
 
