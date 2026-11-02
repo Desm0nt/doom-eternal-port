@@ -2962,6 +2962,7 @@ void gscull_rewrite(std::vector<uint32_t> &w,uint32_t stage,const char *key,cons
     xbg_logf("NVN GS culling shader=%s loader=%s tests off mask=%#x applied=%#x (2 occlusion, 4 small, 8 back face, 16 frustum, 0x200 identity slots; 0x800 index carrier)",key,loader,unsigned(mask&0x21e),applied);
 }
 extern bool warp32;   // below (warp32 rewrite); lone_rewrite leaves the compute modules it handles to it
+extern std::atomic<uint64_t> warp_rewrites;
 void lone_rewrite(std::vector<uint32_t> &words,uint32_t stage,const char *key,const char *loader){
     if(words.size()<5)return;bool ops=false;VkSubgroupFeatureFlags groups=0;
     for(size_t i=5;i<words.size();){uint32_t count=words[i]>>16,op=words[i]&65535;if(!count||i+count>words.size())return;
@@ -2974,12 +2975,25 @@ void lone_rewrite(std::vector<uint32_t> &words,uint32_t stage,const char *key,co
     const bool gs_warp=stage==3 && (gscull_mask()&1);   // warp-of-32 idioms in a geometry shader: never run on the native subgroup
     const bool forced=lone_forced(key);
 #ifdef DM_GAME_ETERNAL
+    // Opt-in only: this resolve32 kernel compacts a common 32-lane list, whose
+    // header is written only by LocalInvocationID.x==0. Lone-lane is not exact
+    // for that algorithm. Preserve the compiler-crash blacklist and unsupported
+    // stage/operation fallbacks. A helper rejection retains the old behavior.
+    static const bool lighting_warp32=[]{const char *e=getenv("DM_GFX_LIGHTING_WARP32");return e && *e=='1';}();
+    if(lighting_warp32 && !warp32 && !forced && !gs_warp && stage==5 && subgroup.subgroupSize>32 &&
+       !strcmp(key,"035b70bc3c9a5591") && (subgroup.supportedStages&(1u<<stage)) &&
+       (subgroup.supportedOperations&groups)==groups){
+        std::vector<uint32_t> out;size_t k=xbg_spirv_warp32(words.data(),words.size(),subgroup.subgroupSize,out);
+        if(k){validate_capabilities(out,stage);words.swap(out);warp_rewrites.fetch_add(k,std::memory_order_relaxed);
+            xbg_logf("NVN lighting-warp32 shader=%s loader=%s subgroupSize=%u rewrites=%zu (selective opt-in)",key,loader,subgroup.subgroupSize,k);return;}
+    }
     // [ETERNAL, from the XC2 port's Adreno notes (docs/ADRENO750.md 2.4)] The shaders are translated for Maxwell's 32-lane warps
     // (ballot word 0, SubgroupLocalInvocationId as the warp lane): on a wider subgroup (Adreno 64 on Qualcomm's driver, 128 on
     // Turnip) lanes 32+ never see their ballot bits. Eternal has such idioms in 213 fragment, 62 compute and 83 geometry shaders
     // (warp-aggregated appends; ballot / findLSB / shuffle loops over the clustered lights), so lanes 32+ lost their lights and
-    // list entries (dark scenes on the phone, correct on LDPlayer's 32-lane GPU). Lone-lane (every lane its own warp) is exact
-    // for both idioms. Compute modules the warp32 rewrite handles keep it. DM_GFX_LONE_WIDE=0: off.
+    // list entries (dark scenes on the phone, correct on LDPlayer's 32-lane GPU). Lone-lane is a fallback, not an exact
+    // substitute for algorithms with a shared list and a lane-0-only header (see the selective resolver above).
+    // Compute modules the warp32 rewrite handles keep it. DM_GFX_LONE_WIDE=0: off.
     static const bool lone_wide=[]{const char *e=getenv("DM_GFX_LONE_WIDE");return !(e && *e=='0');}();
     const bool wide=lone_wide && subgroup.subgroupSize>32 && !(warp32 && stage==5);
 #else
@@ -4240,16 +4254,19 @@ uint64_t ubo_handle(unsigned ns,const xbg_shader_binding &b,const char *key){
 // Eternal CB5 holds paired read/write addresses for lighting buffers, not address/size descriptors.
 // All five reset/resolve producers and their consumers use 64 uints per bin, with the screen and depth-bin counts
 // in CB5[230].z / CB5[231].z. Derive their shared range from that ABI rather than truncating it to the fallback cap.
-// The upstream light coarse queue has seven size classes, each with 1024 uint entries per CB5[231].w coarse cell.
+// All upstream coarse queues have seven size classes per CB5[231].w cell: 1024 uint entries for lights,
+// 2048 for decals and visibility boxes.
 // Verify the paired address and the pool/device bounds before accepting the layout; other source-11 buffers stay unchanged.
 uint64_t lighting_list_bytes(unsigned ns,const xbg_shader_binding &b,uint64_t address,uint64_t pool_end,uint64_t limit){
-    uint32_t peer=b.slot^2u;bool coarse=false;
+    uint32_t peer=b.slot^2u,coarse_entries=0;
     switch(b.slot){case 0x502a8:case 0x502aa:case 0x502e4:case 0x502e6:break;
-        case 0x5029e:peer=0x502a0;coarse=true;break;case 0x502a0:peer=0x5029e;coarse=true;break;default:return 0;}
+        case 0x5029e:peer=0x502a0;coarse_entries=1024;break;case 0x502a0:peer=0x5029e;coarse_entries=1024;break;
+        case 0x50244:peer=0x50246;coarse_entries=2048;break;case 0x50246:peer=0x50244;coarse_entries=2048;break;
+        case 0x50316:peer=0x50318;coarse_entries=2048;break;case 0x50318:peer=0x50316;coarse_entries=2048;break;default:return 0;}
     uint32_t peer_lo=0,peer_hi=0;
     if(!ubo_word(ns,peer,peer_lo) || !ubo_word(ns,peer+1,peer_hi) || (uint64_t(peer_hi)<<32|peer_lo)!=address)return 0;
     uint64_t bytes=0;
-    if(coarse){uint32_t cells=0;if(!ubo_word(ns,0x5039f,cells))return 0;bytes=uint64_t(cells)*7u*1024u*sizeof(uint32_t);}
+    if(coarse_entries){uint32_t cells=0;if(!ubo_word(ns,0x5039f,cells))return 0;bytes=uint64_t(cells)*7u*coarse_entries*sizeof(uint32_t);}
     else{uint32_t screen=0,depth=0;if(!ubo_word(ns,0x5039a,screen) || !ubo_word(ns,0x5039e,depth))return 0;
         bytes=(uint64_t(screen)+uint64_t(depth))*64u*sizeof(uint32_t);}
     return bytes && bytes<=limit && address<pool_end && bytes<=pool_end-address?bytes:0;
@@ -4275,8 +4292,9 @@ NVNbufferRange ubo_storage(unsigned ns,const xbg_shader_binding &b,const char *k
     else{r.address=a;r.size=std::min<uint64_t>(std::min<uint64_t>(pool_end-a,limit),cap);how="pool-rest";++ssbo_from_pool;}
     if(r.size && !guest_ok(r.address,r.size)){const uint64_t av=mtl_addr_avail(r.address);if(av)r.size=std::min<uint64_t>(r.size,av);else{r={};how="unmapped";++ssbo_null;}}   // keep the live prefix   // `pools` lags the game thread's unmaps
     static uint64_t lighting_logged=0;
-    const unsigned lighting_index=b.slot==0x502a8?0:b.slot==0x502aa?1:b.slot==0x502e4?2:b.slot==0x502e6?3:b.slot==0x5029e?4:b.slot==0x502a0?5:6;
-    if(lighting_index<6 && ns<6){const uint64_t bit=uint64_t(1)<<(ns*6+lighting_index);if(!(lighting_logged&bit)){lighting_logged|=bit;
+    const unsigned lighting_index=b.slot==0x502a8?0:b.slot==0x502aa?1:b.slot==0x502e4?2:b.slot==0x502e6?3:b.slot==0x5029e?4:b.slot==0x502a0?5:
+        b.slot==0x50244?6:b.slot==0x50246?7:b.slot==0x50316?8:b.slot==0x50318?9:10;
+    if(lighting_index<10 && ns<6){const uint64_t bit=uint64_t(1)<<(ns*10+lighting_index);if(!(lighting_logged&bit)){lighting_logged|=bit;
         xbg_logf("NVN lighting-list range shader=%s stage=%u slot=%#x addr=%#llx abiBytes=%llu actualBytes=%llu source=%s",key,ns,b.slot,(unsigned long long)a,(unsigned long long)lighting_bytes,(unsigned long long)r.size,how);}}
     static std::set<std::pair<std::string,uint32_t>> seen;
     if(seen.size()<64 && seen.insert({key,b.binding}).second){uint32_t w3=0;ubo_word(ns,b.slot+3,w3);
