@@ -1725,7 +1725,10 @@ enum Cls:uint8_t{C_VIRT,C_PHYS,C_SMALL,C_UNAL,C_BIG,C_NONE,C_N};
 uint8_t why=ZW_OK;uint64_t miss_n[6][ZW_N]={},miss_b[6][ZW_N]={},site_hit[6]={},cls_n[2][6][C_N]={},probe_same[6]={},probe_in[6]={},probe_in_b[6]={},nc_tick=0;
 int reasons_mode(){static int m=-1;if(m<0){const char *e=getenv("DM_GFX_SNAP_REASONS");m=e&&*e?atoi(e):1;xbg_logf("NVN snap-reasons=%d (DM_GFX_SNAP_REASONS: zero-copy miss reasons per snap site)",m);}return m;}
 void classify(unsigned s,unsigned w,uint64_t a,uint64_t n,uint64_t weight){
-    unsigned c=C_NONE;const int k=nvn_pool_kind?nvn_pool_kind(reinterpret_cast<const void*>(uintptr_t(a))):0;
+    unsigned c=C_NONE;int k=0;
+#ifdef DM_GAME_ETERNAL
+    if(nvn_pool_kind)k=nvn_pool_kind(reinterpret_cast<const void*>(uintptr_t(a)));   // declared weak only for Eternal (the other games build this file without the virtual pools)
+#endif
     if(k==1)c=C_VIRT;else if(k==2)c=C_PHYS;else{uint64_t lo=0,hi=0;if(mtl_addr_range(a,n,&lo,&hi)){const uint64_t sz=hi-lo;c=(lo&4095)||(sz&4095)?C_UNAL:sz<(1u<<20)?C_SMALL:C_BIG;}}
     cls_n[w==ZW_STRADDLE][s][c]+=weight;}
 inline void miss_note(uint8_t w,uint64_t a,uint64_t n,unsigned site=snap_site){const int m=reasons_mode();if(!m)return;const unsigned s=site<6?site:0;++miss_n[s][w];miss_b[s][w]+=n;
