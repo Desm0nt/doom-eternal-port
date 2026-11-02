@@ -827,7 +827,7 @@ bool slot_pools_enabled=true,readback_cached=false;
 // samples_report_seen: the game has recorded a samples-passed report (D2R never does: its ~8 pending reports a frame are
 // all timestamps).
 bool heavy_timestamps=false;extern uint64_t pass_fast_hits;   // gfx-heavy-timestamps = '1': timestamp reports end the pass with full barriers, as before
-bool no_occlusion_queries=false,samples_report_seen=false;uint64_t samples_reports=0,samples_reported=0,counter_ops[3]={};extern uint64_t pipeline_fast_hits;extern bool pipe_memo;extern uint64_t pipe_memo_hits,pipe_memo_misses;extern uint64_t snap_front_hits,snap_map_hits,snap_invalidations,snap_invalidated;extern std::atomic<uint64_t> quad_rewrites,warp_rewrites,ldc_folds,temps_forwarded,nan_minmax_swaps;namespace vcache{extern bool enabled;extern uint64_t hits,hit_bytes,fills,fill_bytes,refills,volatiles,untracked,flushes;size_t live();VkDeviceSize arena_bytes();}   // counter_ops: resets, timestamp reports, samples reports recorded
+bool no_occlusion_queries=false,samples_report_seen=false;uint64_t samples_reports=0,samples_reported=0,counter_ops[3]={};extern uint64_t pipeline_fast_hits;extern bool pipe_memo;extern uint64_t pipe_memo_hits,pipe_memo_misses;extern uint64_t snap_front_hits,snap_map_hits,snap_invalidations,snap_invalidated;extern uint64_t snap_fast_skips;extern std::atomic<uint64_t> quad_rewrites,warp_rewrites,ldc_folds,temps_forwarded,nan_minmax_swaps;namespace vcache{extern bool enabled;extern uint64_t hits,hit_bytes,fills,fill_bytes,refills,volatiles,untracked,flushes;size_t live();VkDeviceSize arena_bytes();}   // counter_ops: resets, timestamp reports, samples reports recorded
 // Resident uniform texel copies (texel_acquire, before descriptors()).
 struct TexelKey{uint64_t base,bytes;uint32_t format;bool operator==(const TexelKey &o)const{return base==o.base&&bytes==o.bytes&&format==o.format;}};
 struct TexelKeyHash{size_t operator()(const TexelKey &k)const{uint64_t x=k.base*0x9E3779B97F4A7C15ull^k.bytes*0xC2B2AE3D27D4EB4Full^k.format;x^=x>>29;return size_t(x*0xBF58476D1CE4E5B9ull);}};
@@ -1148,7 +1148,7 @@ void perf_frame(){
     xbg_logf("NVN PERF wtrack copied_kb_per_frame=%.1f dirty_pages_per_frame=%.1f mismatches=%llu fallbacks=%llu",wtrack::copied_bytes/1024.0/f,wtrack::dirty_pages/f,(unsigned long long)wtrack::mismatches,(unsigned long long)wtrack::fallbacks);wtrack::copied_bytes=wtrack::dirty_pages=0;
     xbg_logf("NVN PERF uniform_trimmed_bindings=%llu snap_mb_per_frame other=%.2f vertex=%.2f index=%.2f storage=%.2f texel=%.2f uniform=%.2f requested vertex=%.2f index=%.2f storage=%.2f",(unsigned long long)uniform_trimmed,snap_site_bytes[0]/1048576.0/f,snap_site_bytes[1]/1048576.0/f,snap_site_bytes[2]/1048576.0/f,snap_site_bytes[3]/1048576.0/f,snap_site_bytes[4]/1048576.0/f,snap_site_bytes[5]/1048576.0/f,snap_site_req[1]/1048576.0/f,snap_site_req[2]/1048576.0/f,snap_site_req[3]/1048576.0/f);for(auto &b:snap_site_bytes)b=0;for(auto &b:snap_site_req)b=0;
     xbg_logf("NVN PERF quad_rewrites=%llu warp_rewrites=%llu ldc_folds=%llu temps_forwarded=%llu nan_minmax=%llu",(unsigned long long)quad_rewrites.load(std::memory_order_relaxed),(unsigned long long)warp_rewrites.load(std::memory_order_relaxed),(unsigned long long)ldc_folds.load(std::memory_order_relaxed),(unsigned long long)temps_forwarded.load(std::memory_order_relaxed),(unsigned long long)nan_minmax_swaps.load(std::memory_order_relaxed));
-    xbg_logf("NVN PERF snapfront front_hits=%.1f map_hits=%.1f invalidations=%.1f erased=%.1f",snap_front_hits/f,snap_map_hits/f,snap_invalidations/f,snap_invalidated/f);xbg_logf("NVN PERF textures bc_native=%llu bc_decoded=%llu live_images=%.1fMB bc_images=%.1fMB bc_payload=%.1fMB",(unsigned long long)native_bc_images,(unsigned long long)decoded_bc_images,image_bytes_live/1048576.0,bc_image_bytes_live/1048576.0,bc_data_bytes_live/1048576.0);snap_front_hits=snap_map_hits=snap_invalidations=snap_invalidated=0;
+    xbg_logf("NVN PERF snapfront front_hits=%.1f map_hits=%.1f invalidations=%.1f erased=%.1f fast_skips=%.1f",snap_front_hits/f,snap_map_hits/f,snap_invalidations/f,snap_invalidated/f,snap_fast_skips/f);snap_fast_skips=0;xbg_logf("NVN PERF textures bc_native=%llu bc_decoded=%llu live_images=%.1fMB bc_images=%.1fMB bc_payload=%.1fMB",(unsigned long long)native_bc_images,(unsigned long long)decoded_bc_images,image_bytes_live/1048576.0,bc_image_bytes_live/1048576.0,bc_data_bytes_live/1048576.0);snap_front_hits=snap_map_hits=snap_invalidations=snap_invalidated=0;
     if(bright::enabled){xbg_logf("NVN PERF bright applied=%.2f k=%.2f",bright::applied/f,bright::last_k);bright::applied=0;}
     if(tex_dirty){xbg_logf("NVN PERF texdirty tracked=%.1f checks=%.1f changed=%.1f",tex_dirty_tracked/f,tex_dirty_checks/f,tex_dirty_changed/f);tex_dirty_tracked=tex_dirty_checks=tex_dirty_changed=0;}{char buf[512];int at=0;std::vector<std::pair<uint64_t,int>> v;for(auto &e:pass_end_lines)v.push_back({e.second,e.first});std::sort(v.rbegin(),v.rend());for(size_t i=0;i<v.size() && i<8;i++)at+=snprintf(buf+at,sizeof buf-at," L%d=%.1f",v[i].second,v[i].first/f);pass_end_lines.clear();xbg_logf("NVN PERF pass_end_lines%s read_break layout/written/attach=%.1f/%.1f/%.1f/%.1f depth_feedback_reads=%.1f",at?buf:"",read_break_why[1]/f,read_break_why[2]/f,read_break_why[4]/f,(read_break_why[3]+read_break_why[5]+read_break_why[6]+read_break_why[7])/f,depth_feedback_reads/f);memset(read_break_why,0,sizeof read_break_why);depth_feedback_reads=0;}xbg_logf("NVN PERF hash_sites MB/calls other=%.2f/%.0f texcheck=%.2f/%.0f texel=%.2f/%.0f upload=%.2f/%.0f",hash_site_bytes[0]/f/1048576,hash_site_calls[0]/f,hash_site_bytes[1]/f/1048576,hash_site_calls[1]/f,hash_site_bytes[2]/f/1048576,hash_site_calls[2]/f,hash_site_bytes[3]/f/1048576,hash_site_calls[3]/f);memset(hash_site_bytes,0,sizeof hash_site_bytes);memset(hash_site_calls,0,sizeof hash_site_calls);if(zc::enabled>0){xbg_logf("NVN PERF zerocopy hits=%.1f sticky_miss=%.1f align_miss=%.1f pending_miss=%.1f mapped=%.0fMB",zc::hits/f,zc::sticky_misses/f,zc::align_misses/f,zc::pending_misses/f,zc::mapped_bytes/1048576.0);zc::hits=zc::sticky_misses=zc::align_misses=zc::pending_misses=0;zc::lifecycle_stats();}if(storage_chained || guest_barriers_skipped){xbg_logf("NVN PERF storage-chain reused=%.1f gpu_merges=%.1f prologue_copies=%.1f guest_barriers_skipped=%.1f barriers_avoided=%.1f",storage_chained/f,storage_merges/f,pro_copies/f,guest_barriers_skipped/f,barriers_avoided/f);storage_chained=storage_merges=pro_copies=guest_barriers_skipped=barriers_avoided=0;}if(gpu_indirect_draws || gpu_indirect_fallbacks){xbg_logf("NVN PERF gpu-indirect draws=%.1f fallbacks=%.1f cpu=%.1f",gpu_indirect_draws/f,gpu_indirect_fallbacks/f,gpu_indirect_cpu/f);gpu_indirect_draws=gpu_indirect_fallbacks=gpu_indirect_cpu=0;}if(partial_uploads){xbg_logf("NVN PERF partial-tex uploads=%.1f blocks=%.1f KB=%.1f prologue=%.1f",partial_uploads/f,partial_blocks/f,partial_bytes/f/1024,partial_prologue/f);partial_uploads=partial_blocks=partial_bytes=partial_prologue=0;}
     if(vcache::enabled){xbg_logf("NVN PERF vcache hits=%.1f (%.2fMB) fills=%.1f (%.2fMB) refills=%.2f volatile=%llu untracked=%llu flushes=%llu entries=%zu arena=%.1fMB pools=%d",vcache::hits/f,vcache::hit_bytes/1048576.0/f,vcache::fills/f,vcache::fill_bytes/1048576.0/f,vcache::refills/f,(unsigned long long)vcache::volatiles,(unsigned long long)vcache::untracked,(unsigned long long)vcache::flushes,vcache::live(),vcache::arena_bytes()/1048576.0,[]{int live=0,used=0;uint64_t adds=0;if(nvn_dirty_slot_stats)nvn_dirty_slot_stats(&live,&used,&adds);return used;}());vcache::hits=vcache::hit_bytes=vcache::fills=vcache::fill_bytes=vcache::refills=0;}
@@ -1245,6 +1245,18 @@ Buffer readback_buffer(size_t n,const void *data=nullptr,size_t copy=0){
 // snapshot_reset builds both maps empty in place (keys and Buffer are trivially destructible, and the allocator frees
 // nothing) and rewinds the arena. The maps are never destroyed, so no destructor at exit walks the rewound nodes.
 // Graphics thread only (engine mutex).
+// [ETERNAL] DM_GFX_SNAP_FAST (default 1; Eternal only, other games keep their paths): cheaper snapshot bookkeeping, same rendering.
+//  - snapshot_invalidate() asks a per-submission page index first (~3100 CPU writes per frame, two ordered-map scans each, 2/3 of
+//    them overlap nothing), - vcache switches itself off after a window of lookups with zero hits (virtual pools are untracked),
+//  - spirv_uniform_extent() no longer counts literal operands (capability 25, ExtInst numbers, constant values) as uses of a
+//    uniform block, so its UBO bindings are trimmed to the bytes the shader reads (was ~37%, now ~63% of the bindings).
+bool snap_fast_on(){static const bool v=[]{
+#ifdef DM_GAME_ETERNAL
+    const char *e=getenv("DM_GFX_SNAP_FAST");bool on=e?atoi(e)!=0:true;
+#else
+    bool on=false;
+#endif
+    xbg_logf("NVN snapshot fast paths=%d (DM_GFX_SNAP_FAST: invalidate page index, vcache auto-off, uniform extent literal fix)",int(on));return on;}();return v;}
 struct SnapArena{
     static constexpr size_t chunk_bytes=256*1024;std::vector<uint8_t*> chunks;size_t chunk=0,used=0;
     void *alloc(size_t n){n=(n+15)&~size_t(15);need(n<=chunk_bytes,"Snapshot map node too large");
@@ -1259,10 +1271,32 @@ template<class T> struct SnapAlloc {
     void deallocate(T*,size_t){}   // snapshot_reset rewinds the arena
     template<class U> bool operator==(const SnapAlloc<U>&)const{return true;}template<class U> bool operator!=(const SnapAlloc<U>&)const{return false;}
 };
-using SnapMap=std::map<std::pair<uint64_t,uint64_t>,Buffer,std::less<std::pair<uint64_t,uint64_t>>,SnapAlloc<std::pair<const std::pair<uint64_t,uint64_t>,Buffer>>>;
+using SnapMapBase=std::map<std::pair<uint64_t,uint64_t>,Buffer,std::less<std::pair<uint64_t,uint64_t>>,SnapAlloc<std::pair<const std::pair<uint64_t,uint64_t>,Buffer>>>;
+// [ETERNAL] Which pages hold a snapshot of this submission (both maps): snapshot_invalidate() skips its map scans when a CPU write
+// touches none. Hashed page bits (a collision only sends the write down the old scan), snapshots over 64 pages are kept as ranges
+// (more than 48 of them: always scan). Emplace marks the key's range, which is also the range the invalidation compares.
+struct SnapIndex{
+    static constexpr unsigned bits=1u<<16,max_big=48;static constexpr uint64_t small_pages=64;
+    uint64_t words[bits/64];struct R{uint64_t lo,hi;} big[max_big];unsigned nbig;bool all;
+    void clear(){memset(words,0,sizeof words);nbig=0;all=false;}
+    static unsigned h(uint64_t pg){return unsigned((pg*0x9E3779B97F4A7C15ull)>>48);}
+    void mark(uint64_t a,uint64_t n){uint64_t p0=a>>12,p1=(a+(n?n-1:0))>>12;
+        if(p1-p0>=small_pages){if(nbig<max_big)big[nbig++]={a,a+n};else all=true;return;}
+        for(uint64_t p=p0;p<=p1;p++){unsigned x=h(p);words[x>>6]|=1ull<<(x&63);}}
+    bool may_overlap(uint64_t a,uint64_t n)const{
+        if(all || !n || a+n<a)return true;
+        for(unsigned i=0;i<nbig;i++)if(a<big[i].hi && a+n>big[i].lo)return true;
+        uint64_t p0=a>>12,p1=(a+n-1)>>12;if(p1-p0>=small_pages)return true;
+        for(uint64_t p=p0;p<=p1;p++){unsigned x=h(p);if(words[x>>6]>>(x&63)&1)return true;}
+        return false;}
+};
+SnapIndex snap_index;uint64_t snap_fast_skips=0;
+struct SnapMap:SnapMapBase{
+    template<class V> auto emplace(const std::pair<uint64_t,uint64_t> &k,V &&v){if(snap_fast_on())snap_index.mark(k.first,k.second);return SnapMapBase::emplace(k,std::forward<V>(v));}
+};
 static_assert(std::is_trivially_destructible<Buffer>::value,"snapshot_reset skips the map nodes' destructors");
 SnapMap &snapshots=*new SnapMap(),&uniform_snapshots=*new SnapMap();
-void snapshot_maps_reset(){new(&snapshots) SnapMap();new(&uniform_snapshots) SnapMap();snap_arena().rewind();}
+void snapshot_maps_reset(){new(&snapshots) SnapMap();new(&uniform_snapshots) SnapMap();snap_arena().rewind();if(snap_fast_on())snap_index.clear();}
 uint64_t snapshot_maxlen=0;
 void desc_memo_reset();
 // Direct-mapped front for the two snapshot maps: most lookups repeat within a submission (~12k of 15k per D2R camp frame).
@@ -1276,6 +1310,7 @@ void snapshot_reset(){snapshot_maps_reset();snapshot_maxlen=0;desc_memo_reset();
 void snapshot_invalidate(uint64_t address,uint64_t bytes){
     ++snap_invalidations;if(ab_off("snapinval"))++snapshot_epoch;
     if(address<texel_hi && address+bytes>texel_lo)texel_touch(address,bytes);
+    if(snap_fast_on() && !snap_index.may_overlap(address,bytes)){++snap_fast_skips;return;}   // [ETERNAL] no snapshot of this submission on these pages
     uint64_t lo=address>snapshot_maxlen?address-snapshot_maxlen:0;int which=0;
     for(auto *m:{&snapshots,&uniform_snapshots}){
         for(auto it=m->lower_bound({lo,0});it!=m->end() && it->first.first<address+bytes;){uint64_t b=it->first.first,n=it->first.second,e=b+n;
@@ -1453,12 +1488,24 @@ bool overlaps_wtrack(uint64_t a,uint64_t n){unsigned k=wtrack::nregions.load(std
 void flush(){if(arena.chunks.empty() && map.empty())return;std::vector<ArenaChunk> old;old.swap(arena.chunks);arena.current=0;arena.used_total=0;arena.peak=0;map.clear();++flushes;
     retire_handle([old]()mutable{for(auto &c:old)Arena::destroy(c);});}   // after the recording slot retires, no submission reads them
 void drop_pool(uint64_t base,uint64_t bytes){for(auto it=map.begin();it!=map.end();){if(it->first.first<base+bytes && it->first.first+it->first.second>base)it=map.erase(it);else ++it;}}
+// [ETERNAL] DM_GFX_SNAP_FAST: a window of win_frames presents with >= win_lookups lookups and not one hit switches the cache off for good
+// (Eternal: hits=0.0 in every window of every run, the vertex/index pools are virtual and untracked; 12k UNTRACKED map entries and a
+// hash + nvn_dirty_tracked per snapshot miss for nothing). The arena goes through flush(), as at the budget.
+uint64_t life_hits=0,win_start=0,win_hits=0,win_lookups=0;constexpr uint64_t win_frames=120,win_lookups_min=2000;
+bool idle_window(){
+    const uint64_t pr=stats.presents.load(std::memory_order_relaxed);++win_lookups;
+    if(pr-win_start<win_frames)return false;
+    const bool dead=win_lookups>=win_lookups_min && life_hits==win_hits;
+    win_start=pr;win_hits=life_hits;win_lookups=0;return dead;}
 bool lookup(uint64_t address,size_t bytes,Buffer &out){
     if(bytes<min_bytes || !nvn_dirty_since || !nvn_dirty_tracked || !nvn_dirty_protect || !nvn_dirty_now)return false;
-    const void *p=reinterpret_cast<const void*>(uintptr_t(address));Entry &e=map[{address,uint64_t(bytes)}];
+    if(snap_fast_on() && idle_window()){enabled=false;flush();std::unordered_map<std::pair<uint64_t,uint64_t>,Entry,KeyHash>().swap(map);   // snapshot_slow stops asking once enabled is off
+        xbg_logf("NVN vcache auto-off: >= %llu lookups in the last %llu presents, 0 hits (DM_GFX_SNAP_FAST)",(unsigned long long)win_lookups_min,(unsigned long long)win_frames);return false;}
+    const void *p=reinterpret_cast<const void*>(uintptr_t(address));
+    const std::pair<uint64_t,uint64_t> key{address,uint64_t(bytes)};auto fit=map.find(key);Entry &e=fit!=map.end()?fit->second:map.emplace(key,Entry{}).first->second;   // find first: one hash on a hit (operator[] always inserted)
     if(e.state==VOLATILE || e.state==UNTRACKED){if(slot_serial<e.retry)return false;e.state=EMPTY;}
     if(e.state==CACHED){
-        if(!nvn_dirty_since(p,bytes,e.stamp)){++hits;hit_bytes+=bytes;out=e.buffer;return true;}
+        if(!nvn_dirty_since(p,bytes,e.stamp)){++hits;++life_hits;hit_bytes+=bytes;out=e.buffer;return true;}
         if(slot_serial-e.filled<volatile_window){e.state=VOLATILE;e.retry=slot_serial+retry_after;++volatiles;return false;}
         ++refills;
     }
@@ -2837,7 +2884,28 @@ struct Shader {std::string key;uint32_t stage;VkShaderModule module{};std::vecto
 // Bytes of each uniform block a shader can actually read (iOS c1/cbuf packing idea): Ryujinx declares
 // constant buffers as struct{vec4 data[4096];}. When every access uses a constant element index, only
 // (max index + 1) * 16 bytes need copying per draw; any other use keeps the full block.
+// [ETERNAL] DM_GFX_SNAP_FAST: operand words that are literals, not ids (capability, ExtInst number, constant value, ...). A literal that
+// happens to equal a uniform variable's id (25, 32, 13, 12, 17 ... are small ids) made the block count as fully used.
+static bool spirv_literal_operand(uint32_t op,uint32_t k){
+    switch(op){
+    case 17:case 14:case 10:case 11:case 4:case 7:return true;   // Capability, MemoryModel, Extension, ExtInstImport, SourceExtension, String
+    case 3:return k!=3;                    // Source: language, version, [file id], text
+    case 16:case 43:case 50:return k>=(op==16?2u:3u);   // ExecutionMode modes; Constant / SpecConstant value words
+    case 12:return k==4;                   // ExtInst instruction number
+    case 21:case 22:return k>=2;           // TypeInt / TypeFloat width, signedness
+    case 23:case 24:return k==3;           // TypeVector / TypeMatrix count
+    case 25:return k>=3;                   // TypeImage dim, depth, arrayed, ms, sampled, format, access
+    case 32:return k==2;                   // TypePointer storage class
+    case 54:return k==3;                   // Function control
+    case 247:return k==2;                  // SelectionMerge control
+    case 246:return k>=3;                  // LoopMerge control, loop parameters
+    case 81:return k>=4;                   // CompositeExtract indexes
+    case 79:case 82:return k>=5;           // VectorShuffle components, CompositeInsert indexes
+    case 8:return k>=2;                    // Line
+    default:return false;}
+}
 std::map<uint32_t,uint32_t> spirv_uniform_extent(const std::vector<uint32_t> &w){
+    const bool lit_fix=snap_fast_on();
     std::map<uint32_t,uint32_t> binding,constant,stride,member_type,var_type,result;std::set<uint32_t> uniform_vars,full;std::map<uint32_t,uint32_t> max_index;
     std::map<uint32_t,uint32_t> pointer_pointee,struct_member0;
     for(size_t i=5;i<w.size();){uint32_t n=w[i]>>16,op=w[i]&65535;if(!n||i+n>w.size())return {};
@@ -2854,7 +2922,7 @@ std::map<uint32_t,uint32_t> spirv_uniform_extent(const std::vector<uint32_t> &w)
     for(size_t i=5;i<w.size();){uint32_t n=w[i]>>16,op=w[i]&65535;
         if(op==59){i+=n;continue;}
         if(op==5||op==6||op==15||op==71||op==72||op==332||op==5632){i+=n;continue;} // names/entry-point interface/decorations reference without reading
-        for(uint32_t k=1;k<n;k++){uint32_t id=w[i+k];if(!uniform_vars.count(id))continue;
+        for(uint32_t k=1;k<n;k++){if(lit_fix && spirv_literal_operand(op,k))continue;uint32_t id=w[i+k];if(!uniform_vars.count(id))continue;
             bool ok=(op==65||op==66) && k==3 && n>=6;
             if(ok){auto c=constant.find(w[i+5]);auto m=constant.find(w[i+4]);if(c==constant.end()||m==constant.end()||m->second!=0)ok=false;else max_index[id]=std::max(max_index[id],c->second);}
             if(!ok)full.insert(id);}
