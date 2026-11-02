@@ -4478,6 +4478,26 @@ uint32_t sub_made=0;int64_t sub_made_bytes=0,want_room=0;std::unordered_map<uint
 struct Hit{uint64_t stamp=0;std::vector<uint32_t> ids;uint16_t scan=0;bool overflow=false;std::vector<std::pair<uint32_t,uint64_t>> reads;};std::unordered_map<uint64_t,Hit> eval_cache;
 bool eval_check(){static const bool on=[]{const char *e=getenv("DM_GFX_BINDLESS_EVAL_CHECK");const bool v=!(e && *e=='0');if(!v)xbg_logf("NVN DM_GFX_BINDLESS_EVAL_CHECK=0 (bindless id cache by range only)");return v;}();return on;}
 uint64_t eval_stale=0,scan_forgot=0;
+// [ETERNAL] DM_GFX_RESIDENCY_FAST (default 1; 2 = verify: the shortcuts are computed but the old work still runs and any difference is
+// logged): begin_submission walked all ~13k owned images every submission (find_image + gpu_written, ~0.6 ms), the scan requests of
+// bound uniform tables (~4k ids a submission, the same ids every time) were pushed and served again each submission, and sync ran
+// twice per draw (draw() and descriptors()). Now: the owned walk runs on an image erasure, every 64 submissions or when the counters
+// say the budget is over; an id whose scan request was settled (resident / nothing to make) is not asked again until the
+// registrations, live set, images or pool change (res_gen); the second sync of a draw returns when the state stamp equals the one
+// the first sync finished with. DM_GFX_SCAN_EVICT (default 1): when scan requests are refused for the scan budget, scan-only images
+// not asked for DM_GFX_SCAN_EVICT_AGE (600) submissions are evicted (DM_GFX_SCAN_EVICT_MB per round, one round per
+// DM_GFX_SCAN_EVICT_EVERY submissions); before, scan-only images filled the scan budget in the first minute and were never evicted.
+int res_fast(){static const int v=[]{const char *e=getenv("DM_GFX_RESIDENCY_FAST");int v=e && *e?atoi(e):1;xbg_logf("NVN DM_GFX_RESIDENCY_FAST=%d (owned walk / scan re-asks / second sync per draw; 2 = verify)",v);return v;}();return v;}
+bool scan_evict_on(){static const bool v=[]{const char *e=getenv("DM_GFX_SCAN_EVICT");const bool v=!(e && *e=='0');xbg_logf("NVN DM_GFX_SCAN_EVICT=%d (LRU eviction of stale scan-only images when scan requests are refused)",int(v));return v;}();return v;}
+struct EvictConf{uint64_t age,every;int64_t bytes;};
+const EvictConf &evict_conf(){static const EvictConf c=[]{auto num=[](const char *n,long long d){const char *e=getenv(n);return e && *e?strtoll(e,nullptr,0):d;};
+    EvictConf c{uint64_t(std::max<long long>(num("DM_GFX_SCAN_EVICT_AGE",600),2)),uint64_t(std::max<long long>(num("DM_GFX_SCAN_EVICT_EVERY",32),1)),std::max<long long>(num("DM_GFX_SCAN_EVICT_MB",64),1)<<20};
+    xbg_logf("NVN scan evict: age %llu submissions, one round per %llu, %lld MB per round",(unsigned long long)c.age,(unsigned long long)c.every,(long long)(c.bytes>>20));return c;}();return c;}
+struct RFast{uint64_t walk_skipped=0,walks=0,scan_skipped=0,sync_skipped=0,sync_runs=0,verify_bad=0,evict_rounds=0,evict_none=0,refused=0;}rf;
+std::vector<uint64_t> scan_ok,scan_would;   // per id: res_gen() at which its scan request was settled (0: ask)
+const void *res_tt=nullptr;int32_t res_n=0;   // the registration table / size the current sync looks ids up in
+uint64_t res_gen(){uint64_t h=(tex_reg_gen+1)*0x9E3779B97F4A7C15ull;h=(h^live_gen)*0x100000001B3ull;h=(h^images_epoch)*0x100000001B3ull;h=(h^uint64_t(uintptr_t(res_tt)))*0x100000001B3ull;h=(h^uint64_t(uint32_t(res_n)))*0x100000001B3ull;return h|1;}
+bool scan_pressure=false;uint64_t scan_evict_next=0,owned_walk_sub=0,last_sync_stamp=0;std::unordered_set<uint32_t> refused_logged;
 XbgPoolIdxScratch scratch;XbgPoolIdxResult result;
 struct Counters{uint64_t asked_exact=0,asked_scan=0,made=0,made_bytes=0,evicted=0,evicted_bytes=0,over_budget=0,over_scan=0,limited=0,unmapped=0,evals=0,cache_hits=0,narrow=0,wide=0,scans=0,scan_words=0,eval_ns=0,given_up=0;}cnt,cnt_total;
 // Reads for the evaluator: a slot's whole bound range is checked against the live pools once per evaluation.
@@ -4503,15 +4523,22 @@ void reset_submission(){want_exact.clear();want_scan.clear();done_exact=done_sca
 void scan_table(unsigned ns,unsigned slot){
     const NVNbufferRange &u=state.ub[ns][slot];if(!u.address || u.size<4 || valid.size()!=POOL)return;
     if(!scanned.emplace((u.address*31)^u.size^(uint64_t(slot)<<58),std::make_pair(u.address,u.size)).second)return;
+    const int mode=res_fast();const bool fast=mode>=1 && scan_ok.size()==POOL;const uint64_t gen=fast?res_gen():0;
     const uint64_t words=std::min<uint64_t>(std::min<uint64_t>(u.size,mtl_addr_avail(u.address))/4,conf().scan_words);if(!words || !guest_ok(u.address,words*4)){++cnt.unmapped;return;}
     ++cnt.scans;cnt.scan_words+=words;const uint32_t *p=reinterpret_cast<const uint32_t*>(uintptr_t(u.address));
     for(uint64_t i=0;i<words;i++){const uint32_t v=p[i];const uint32_t c[3]={v&0xfffffu,v&0xffffu,v>>16};
-        for(uint32_t id:c)if(id && id<POOL && valid[id] && scan_stamp[id]!=slot_serial && exact_stamp[id]!=slot_serial){scan_stamp[id]=slot_serial;want_scan.push_back(id);++cnt.asked_scan;}}
+        for(uint32_t id:c)if(id && id<POOL && valid[id] && scan_stamp[id]!=slot_serial && exact_stamp[id]!=slot_serial){scan_stamp[id]=slot_serial;   // scan_stamp doubles as the LRU stamp of scan_lru_evict
+            if(fast && scan_ok[id]==gen){if(mode==1){++rf.scan_skipped;continue;}scan_would[id]=slot_serial;}   // settled at this registration / image generation: nothing for serve to do (mode 2: asked anyway, serve checks)
+            want_scan.push_back(id);++cnt.asked_scan;}}
 }
+// [ETERNAL] a scan request the budget refused (the id samples the null texture): remember the pressure for scan_lru_evict and log
+// the first ids (a refused id is asked again each submission).
+void note_refused(uint32_t id,int64_t est,const char *why){scan_pressure=true;++rf.refused;
+    if(refused_logged.size()<64 && refused_logged.insert(id).second)xbg_logf("NVN bindless: id %u refused (%s): %.1f MB wanted, owned %.1f MB (scan-only %.1f MB) of %lld MB / scan %lld MB (sub %llu)",id,why,est/1048576.0,owned_bytes/1048576.0,owned_scan_bytes/1048576.0,(long long)(conf().budget>>20),(long long)(conf().scan_budget>>20),(unsigned long long)slot_serial);}
 // The ids the current draw / dispatch can index, appended to this submission's requests.
 void request(bool compute){
     if(!conf().lazy || !conf().resident)return;
-    if(exact_stamp.size()!=POOL){exact_stamp.assign(POOL,0);scan_stamp.assign(POOL,0);}
+    if(exact_stamp.size()!=POOL){exact_stamp.assign(POOL,0);scan_stamp.assign(POOL,0);scan_ok.assign(POOL,0);scan_would.assign(POOL,0);}
     if(want_sub!=slot_serial)reset_submission();
     // draw() and descriptors() both sync for the same draw: evaluate once per draw / dispatch (not per binding state: uniform
     // updates in place, OP_UPDATE_UB, change the words without a rebind).
@@ -4555,23 +4582,75 @@ void evict(uint64_t serial,Owned &o){
 }
 // First sync of a submission: forget images that died or became render targets, then evict down to the budget.
 uint64_t owned_checked_epoch=0;   // images_epoch at the last owned check: no image erased since = every owned image still current
+// [ETERNAL] Evicts scan-only images that no scan request named for evict_conf().age submissions, when scan requests were refused
+// for the scan budget (note_refused): the guesses of an earlier area give way to the current one. Only images the last two
+// submissions did not touch (slot_use); the image is retired with the recording slot (evict) so a submission in flight keeps it.
+void scan_lru_evict(){
+    if(!scan_pressure || slot_serial<scan_evict_next || !scan_evict_on() || scan_stamp.size()!=POOL)return;
+    const EvictConf &ec=evict_conf();scan_pressure=false;scan_evict_next=slot_serial+ec.every;++rf.evict_rounds;
+    std::vector<std::pair<uint64_t,uint64_t>> victims;
+    for(auto &e:owned){const Owned &o=e.second;if(o.last_exact || o.im->gpu_written || o.im->slot_use+2>slot_serial)continue;
+        uint64_t last=o.last_use;for(uint32_t id:o.ids)if(id<POOL)last=std::max(last,std::max(scan_stamp[id],exact_stamp[id]));   // asked for since (scan_table stamps without serving)
+        if(last+ec.age<=slot_serial)victims.push_back({last,e.first});}
+    std::sort(victims.begin(),victims.end());
+    int64_t freed=0;size_t n=0;const int64_t scan_before=owned_scan_bytes;
+    for(auto &v:victims){if(freed>=ec.bytes)break;auto it=owned.find(v.second);if(it==owned.end())continue;
+        freed+=it->second.bytes;++n;evict(v.second,it->second);owned.erase(it);}
+    if(!n){++rf.evict_none;if(rf.evict_none<=4)xbg_logf("NVN scan evict sub=%llu: scan requests refused but no scan-only image is stale (%zu candidates younger than %llu submissions; scan-only %.1f MB)",(unsigned long long)slot_serial,owned.size(),(unsigned long long)ec.age,owned_scan_bytes/1048576.0);return;}
+    if(rf.evict_rounds<=16 || (rf.evict_rounds&63)==0)xbg_logf("NVN scan evict sub=%llu: evicted %zu scan-only images %.1f MB (%zu stale; oldest asked %llu submissions ago); scan-only %.1f -> %.1f MB",
+        (unsigned long long)slot_serial,n,freed/1048576.0,victims.size(),(unsigned long long)(slot_serial-victims.front().first),scan_before/1048576.0,owned_scan_bytes/1048576.0);
+}
 void begin_submission(){
-    int64_t scan_only=0;const bool recheck=owned_checked_epoch!=images_epoch;owned_checked_epoch=images_epoch;
-    for(auto it=owned.begin();it!=owned.end();){Owned &o=it->second;
-        if(recheck && find_image(it->first)!=o.im){forget(o);it=owned.erase(it);continue;}   // released by the game (or replaced)
-        if(o.im->gpu_written){forget(o);++cnt.given_up;it=owned.erase(it);continue;}   // rendered into: its content is not in guest memory
-        if(!o.last_exact)scan_only+=o.bytes;++it;}
-    owned_scan_bytes=scan_only;   // exact again after the clean-up (forget keeps it from here)
+    int64_t scan_only=0;const bool recheck=owned_checked_epoch!=images_epoch;const uint64_t epoch0=images_epoch;owned_checked_epoch=images_epoch;
     const int64_t limit=std::max<int64_t>(conf().budget-std::min<int64_t>(want_room,conf().sub_bytes),conf().budget/2);want_room=0;
+    // [ETERNAL] The owned walk (find_image + gpu_written of every owned image) only when an image was erased, every 64 submissions, or
+    // when the incremental counters say a budget is over (they are exact in the walk). An owned image rendered into meanwhile only
+    // counts against the budget until then; the eviction paths give such an image up instead of dropping it (scan_lru_evict skips it).
+    const bool fast=res_fast()!=0;
+    struct EpochOwn{uint64_t e0;bool on;~EpochOwn(){if(on && owned_checked_epoch==e0)owned_checked_epoch=images_epoch;}}epoch_own{epoch0,fast};   // the epoch bumps since the check are our own evictions (each removes its entry from owned): the next submission needs no recheck for them
+    const bool skip_walk=fast && !recheck && slot_serial-owned_walk_sub<64 && owned_bytes<=limit && owned_scan_bytes<=conf().scan_budget;
+    if(skip_walk && res_fast()==1){++rf.walk_skipped;scan_only=owned_scan_bytes;}
+    else{
+        const size_t before=owned.size();const int64_t scan_before=owned_scan_bytes;uint64_t gave_up=cnt.given_up;
+        for(auto it=owned.begin();it!=owned.end();){Owned &o=it->second;
+            if(recheck && find_image(it->first)!=o.im){forget(o);it=owned.erase(it);continue;}   // released by the game (or replaced)
+            if(o.im->gpu_written){forget(o);++cnt.given_up;it=owned.erase(it);continue;}   // rendered into: its content is not in guest memory
+            if(!o.last_exact)scan_only+=o.bytes;++it;}
+        owned_scan_bytes=scan_only;   // exact again after the clean-up (forget keeps it from here)
+        ++rf.walks;owned_walk_sub=slot_serial;
+        if(skip_walk && (owned.size()!=before || scan_before!=scan_only || gave_up!=cnt.given_up)){if(++rf.verify_bad<=8)xbg_logf("NVN residency verify: owned walk would have been skipped but changed %zu -> %zu images, scan-only %.1f -> %.1f MB, given up +%llu (sub %llu)",before,owned.size(),scan_before/1048576.0,scan_only/1048576.0,(unsigned long long)(cnt.given_up-gave_up),(unsigned long long)slot_serial);}}
+    scan_lru_evict();scan_only=owned_scan_bytes;
     if(owned_bytes<=limit && scan_only<=conf().scan_budget)return;
     std::vector<std::pair<std::pair<uint64_t,uint64_t>,uint64_t>> order;order.reserve(owned.size());
-    for(auto &e:owned){const Owned &o=e.second;if(o.last_exact && o.last_exact+conf().keep>=slot_serial)continue;order.push_back({{o.last_exact,o.last_use},e.first});}
+    const bool scan_lu=res_fast() && scan_stamp.size()==POOL;   // [ETERNAL] scan_table no longer serves (and so no longer stamps last_use of) settled ids: their stamp is scan_stamp
+    for(auto &e:owned){const Owned &o=e.second;if(o.last_exact && o.last_exact+conf().keep>=slot_serial)continue;uint64_t lu=o.last_use;if(scan_lu && !o.last_exact)for(uint32_t id:o.ids)if(id<POOL)lu=std::max(lu,scan_stamp[id]);order.push_back({{o.last_exact,lu},e.first});}
     std::sort(order.begin(),order.end());
     for(auto &e:order){if(owned_bytes<=limit && scan_only<=conf().scan_budget)break;auto it=owned.find(e.second);if(it==owned.end())continue;
         const bool scan=!it->second.last_exact;if(owned_bytes<=limit && !scan)continue;   // only the scan budget is over: evict scan-only ones
         if(scan)scan_only-=it->second.bytes;evict(e.second,it->second);owned.erase(it);}
 }
+// [ETERNAL] State the mirror sync depends on (see sync): equal before the second sync of a draw to the value the first one finished with
+// means nothing it looks at moved, and it would only repeat request()'s early-out and the dirty tests (~0.5 us, twice a draw).
+uint64_t sync_stamp(bool compute){
+    uint64_t h=(stats.draws.load(std::memory_order_relaxed)+stats.dispatches.load(std::memory_order_relaxed))*2+uint64_t(compute);
+    auto mix=[&](uint64_t v){h=(h^v)*0x100000001B3ull;h^=h>>29;};
+    mix(slot_serial);mix(slot_index);mix(tex_reg_gen);mix(memo_check_gen);mix(images_epoch);mix(live_gen);mix(memo_epoch.load());mix(cache_gen);mix(uint64_t(mtl_pool_gen()));
+    mix(created_base+created_serials.size());mix(erased_base+erased_serials.size());mix(reg_base+reg_ids.size());mix(left_general_base+left_general.size());
+    mix(state.texture_pool.pool?uint64_t(uintptr_t(state.texture_pool.pool->mem)):0);mix(uint64_t(state.texture_pool.off));mix(uint64_t(uint32_t(state.texture_pool.n)));
+    mix(state.sampler_pool.pool?uint64_t(uintptr_t(state.sampler_pool.pool->mem)):0);mix(uint64_t(state.sampler_pool.off));mix(uint64_t(uint32_t(state.sampler_pool.n)));
+    for(unsigned st=0;st<6;st++)if(state.shader[st] && (st==5)==compute){mix(uint64_t(uintptr_t(state.shader[st])));mix(buf_gen[nvn_stage[st]]);mix(tex_gen[nvn_stage[st]]);}
+    return h|1;
+}
+void sync_impl(VkCommandBuffer cmd,bool compute,bool stamp_hit);
 void sync(VkCommandBuffer cmd,bool compute){
+    const int mode=res_fast();if(!mode){sync_impl(cmd,compute,false);return;}
+    const bool hit=sync_stamp(compute)==last_sync_stamp;
+    if(hit && mode==1){++rf.sync_skipped;return;}   // the first sync of this draw / dispatch finished with this very state
+    ++rf.sync_runs;const uint64_t ss=slot_serial;
+    sync_impl(cmd,compute,hit);
+    last_sync_stamp=slot_serial==ss?sync_stamp(compute):0;   // a submission that ended inside: the new slot's mirror is walked by the next sync
+}
+void sync_impl(VkCommandBuffer cmd,bool compute,bool stamp_hit){
     need(available,"Bindless pool arrays without descriptor indexing");Mirror &m=mirror[slot_index];
     if(!m.set){
         VkDescriptorPoolSize sizes[2]={{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,2*POOL},{VK_DESCRIPTOR_TYPE_SAMPLER,POOL}};
@@ -4591,6 +4670,8 @@ void sync(VkCommandBuffer cmd,bool compute){
                 (unsigned long long)slot_serial,owned.size(),owned_bytes/1048576.0,scan_only/1048576.0,(long long)(conf().budget>>20),conf().log_every,(unsigned long long)cnt.asked_exact,(unsigned long long)cnt.asked_scan,
                 (unsigned long long)cnt.made,cnt.made_bytes/1048576.0,(unsigned long long)cnt.evicted,cnt.evicted_bytes/1048576.0,(unsigned long long)cnt.given_up,(unsigned long long)cnt.over_budget,(unsigned long long)cnt.over_scan,(unsigned long long)cnt.limited,(unsigned long long)cnt.unmapped,
                 (unsigned long long)cnt.evals,(unsigned long long)cnt.cache_hits,(unsigned long long)eval_stale,(unsigned long long)cnt.narrow,(unsigned long long)cnt.wide,(unsigned long long)cnt.scans,(unsigned long long)cnt.scan_words,(unsigned long long)scan_forgot,cnt.eval_ns/1e6);
+            if(res_fast() || scan_evict_on())xbg_logf("NVN residency fast (since start): owned walks %llu skipped %llu, scan re-asks skipped %llu, syncs run %llu second-syncs skipped %llu, scan requests refused %llu, scan evict rounds %llu (nothing stale %llu), verify mismatches %llu",
+                (unsigned long long)rf.walks,(unsigned long long)rf.walk_skipped,(unsigned long long)rf.scan_skipped,(unsigned long long)rf.sync_runs,(unsigned long long)rf.sync_skipped,(unsigned long long)rf.refused,(unsigned long long)rf.evict_rounds,(unsigned long long)rf.evict_none,(unsigned long long)rf.verify_bad);
             cnt_total.made+=cnt.made;cnt_total.evicted+=cnt.evicted;cnt=Counters{};}}
     // Mirror state before this sync makes anything: when only our own creations moved it, the new ids are written one by one.
     const uint64_t epoch=memo_epoch.load();const bool views_moved=m.tex_epoch!=epoch;
@@ -4603,26 +4684,30 @@ void sync(VkCommandBuffer cmd,bool compute){
     registration_index.select(tt,tex_reg_gen);
     auto lookup=[&](uint32_t id)->const RegisteredTexture*{return registration_index.lookup(id,state.texture_pool.n);};
     std::vector<uint32_t> made;
+    res_tt=tt;res_n=state.texture_pool.n;
     if(resident){request(compute);
         // Images for this submission's requests: exact ones first, then scan ones within the scan budget.
         auto serve=[&](std::vector<uint32_t> &want,size_t &done,bool exact){
+            const uint64_t gen=res_gen();const int mode=res_fast();   // [ETERNAL] settled(): this id needs nothing from serve until res_gen moves (scan_table skips it then)
+            auto settled=[&](uint32_t id){if(mode>=1)scan_ok[id]=gen;};
             for(;done<want.size() && slot_serial==s0;done++){const uint32_t id=want[done];const RegisteredTexture *rec=lookup(id);
-                if(!rec || !registration_index.alive(id,*rec))continue;
-                view_t v{};bool over=false;if(shape_of(*rec,v,over)<0)continue;
+                if(!rec || !registration_index.alive(id,*rec)){settled(id);continue;}
+                view_t v{};bool over=false;if(shape_of(*rec,v,over)<0){settled(id);continue;}
                 const uint64_t serial=rec->texture.serial;
-                if(Image *im=find_image(serial)){auto o=owned.find(serial);if(o!=owned.end() && o->second.im==im){o->second.last_use=slot_serial;if(exact){if(!o->second.last_exact)owned_scan_bytes-=o->second.bytes;o->second.last_exact=slot_serial;}}continue;}
+                if(Image *im=find_image(serial)){auto o=owned.find(serial);if(o!=owned.end() && o->second.im==im){o->second.last_use=slot_serial;if(exact){if(!o->second.last_exact)owned_scan_bytes-=o->second.bytes;o->second.last_exact=slot_serial;}}settled(id);continue;}
                 if(sub_made>=conf().sub_images || sub_made_bytes>=conf().sub_bytes){++cnt.limited;continue;}
                 const int64_t est=int64_t(rec->texture.L.size);
-                if(exact || !scan_account()){if(owned_bytes+est>(exact?conf().budget:conf().scan_budget)){++cnt.over_budget;if(exact)want_room+=est;continue;}}
-                else if(owned_bytes+est>conf().budget || owned_scan_bytes+est>conf().scan_budget){++cnt.over_scan;continue;}
+                if(exact || !scan_account()){if(owned_bytes+est>(exact?conf().budget:conf().scan_budget)){++cnt.over_budget;if(exact)want_room+=est;else note_refused(id,est,"scan, total over scan budget");continue;}}
+                else if(owned_bytes+est>conf().budget || owned_scan_bytes+est>conf().scan_budget){++cnt.over_scan;note_refused(id,est,owned_bytes+est>conf().budget?"scan, total budget":"scan, scan budget");continue;}
                 if(!guest_ok(uint64_t(uintptr_t(rec->texture.mem)),rec->texture.L.size)){++cnt.unmapped;continue;}
                 Image &im=get_image(&rec->texture,true);if(im.layout!=VK_IMAGE_LAYOUT_GENERAL)prepare_read(im,live_cmd(),0);
-                made.push_back(id);
+                made.push_back(id);settled(id);if(mode==2 && !exact && scan_would.size()==POOL && scan_would[id]==slot_serial){if(++rf.verify_bad<=8)xbg_logf("NVN residency verify: scan id %u would have been skipped but needed an image (sub %llu)",id,(unsigned long long)slot_serial);}
                 {auto it=images.find(serial);if(it==images.end() || it->second.get()!=&im || it->second.use_count()>1)continue;}   // an alias of another texture's image: not ours to count or drop
                 Owned &o=owned[serial];forget(o);o.im=&im;o.bytes=im.mem_bytes;o.last_use=slot_serial;o.last_exact=exact?slot_serial:0;o.ids.clear();o.ids.insert(id);owned_bytes+=o.bytes;if(!exact)owned_scan_bytes+=o.bytes;
                 ++sub_made;sub_made_bytes+=o.bytes;++cnt.made;cnt.made_bytes+=uint64_t(o.bytes);}};
         serve(want_exact,done_exact,true);serve(want_scan,done_scan,false);}
     if(!tex_dirty && !samp_dirty && made.empty())return;
+    if(stamp_hit && slot_serial==s0 && ++rf.verify_bad<=8)xbg_logf("NVN residency verify: second sync of a draw had work (tex_dirty %d samp_dirty %d made %zu) although its state stamp matched (sub %llu)",int(tex_dirty),int(samp_dirty),made.size(),(unsigned long long)slot_serial);
     const uint64_t t0=timing_clock();++syncs;
     static std::vector<VkWriteDescriptorSet> writes;static std::vector<VkDescriptorImageInfo> infos;writes.clear();infos.clear();infos.reserve(3*POOL);   // reserved: writes point into it
     auto put=[&](uint32_t binding,uint32_t element,VkDescriptorType type,VkImageView view,VkSampler s){
@@ -4764,7 +4849,7 @@ void sync(VkCommandBuffer cmd,bool compute){
         (unsigned long long)registration_index.builds,(unsigned long long)registration_index.updates,(unsigned long long)registration_index.fallbacks,registration_index.bytes());
 }
 // Device shutdown: the images themselves go with the image cache.
-void reset_residency(){owned.clear();owned_bytes=0;owned_scan_bytes=0;exact_stamp.clear();scan_stamp.clear();valid.clear();want_exact.clear();want_scan.clear();done_exact=done_scan=0;want_sub=0;
+void reset_residency(){last_sync_stamp=0;scan_ok.clear();scan_would.clear();scan_pressure=false;refused_logged.clear();owned.clear();owned_bytes=0;owned_scan_bytes=0;exact_stamp.clear();scan_stamp.clear();valid.clear();want_exact.clear();want_scan.clear();done_exact=done_scan=0;want_sub=0;
     sub_made=0;sub_made_bytes=0;want_room=0;scanned.clear();eval_cache.clear();}
 // Before a draw that reads the pools begins a new render pass: the shader may sample anything written so far, so order every
 // write since the last full barrier before it (the per-texture read breaks of descriptors_build cannot know which it reads).
