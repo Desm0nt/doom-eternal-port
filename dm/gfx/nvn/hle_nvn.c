@@ -1243,8 +1243,15 @@ static uint64_t g_x_trace_frame;
 static int pace_adapt_enabled(void);
 static _Atomic double g_pa_xcpu_ms = -1;   // 最近60个翻译帧的真实线程CPU（不含任何等待）| Actual thread CPU per frame over the latest 60 translation frames, excluding waits
 static int g_x_sync; static pthread_t g_x_thr; static mach_port_t g_x_port;   // 翻译线程（策略读数用） | Translation thread (for policy readings)
+#ifdef __ANDROID__
+// [ETERNAL][cpu-pin] vulkan_present.cpp: re-pin the translation thread at the start of every submit (DM_PIN_KICK, default on) and register it for DM_PIN_TRACE. Weak: absent builds skip it.
+void dm_pin_kick(void) __attribute__((weak)); void dm_pin_translator_start(void) __attribute__((weak));
+#endif
 static void x_submit(const uint64_t *h, int n, uint64_t sub, uint64_t host) {
     mtl_host_apply(host);
+#ifdef __ANDROID__
+    if (dm_pin_kick) dm_pin_kick();   // HyperOS hands the mask back within about a frame, so the once-per-present check left a whole frame on the mid cores | HyperOS resets the mask within a frame; the once-per-present check left whole frames on mid cores
+#endif
 #ifdef __OHOS__
     { void front_pin_check(void); front_pin_check(); }   // 系统改回可用核就再绑 | re-pin if the system changed the allowed cores
 #endif
@@ -1299,6 +1306,9 @@ static void *x_thread(void *a) {
     // Android naming takes a thread handle; apply priority on the target thread.
     pthread_setname_np(pthread_self(), "nvn-translate");
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#ifdef __ANDROID__
+    if (dm_pin_translator_start) dm_pin_translator_start();   // [ETERNAL][cpu-pin] tid for DM_PIN_TRACE / the ADPF session, one-shot uclamp try
+#endif
 #ifdef __OHOS__
     { void front_pin_fast(const char *who); void front_gtx_register(int); front_pin_fast("nvn-translate"); front_gtx_register(1); }   // 鸿蒙：翻译线程绑到最高频的核（调度器一直放在中核）| HarmonyOS: pin the translation thread to the fastest cores (the scheduler kept it on mid cores)
 #endif
