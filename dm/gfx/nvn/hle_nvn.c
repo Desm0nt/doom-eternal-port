@@ -2732,17 +2732,22 @@ void nvn_sparse_protect(const void *a, uint64_t n) { vpt_walk(a, n, ~0ull, run_p
 // the count, or -1 when it is not known (a page with three users, or more than cap ranges): the caller then treats all textures of
 // virtual pools as changed. Pages outside every memfd-backed physical pool have no users.
 int nvn_sparse_phys_users(const void *pp, uint64_t n, uint64_t (*out)[2], int cap) {
-    int cnt = 0, rc = 0; uint64_t a = (uint64_t)(uintptr_t)pp & ~0xFFFull, e = (uint64_t)(uintptr_t)pp + n;
+    int cnt = 0, rc = 0; const uint64_t lo = (uint64_t)(uintptr_t)pp & ~0xFFFull, hi = (uint64_t)(uintptr_t)pp + n;
     pthread_mutex_lock(&g_vp_mu);
-    if (g_nps) for (; a < e && !rc; a += 0x1000) {
-        const uint64_t *s = rev_slot((const uint8_t *)(uintptr_t)a); if (!s || !*s) continue;
-        if (*s & REV_OVF) { rc = -1; break; }
-        for (int k = 0; k < 2; k++) {
-            uint64_t vp = (*s >> (29 * k)) & REV_MASK; if (!vp) continue;
-            uint64_t va = (vp - 1) << 12;
-            if (cnt && out[cnt - 1][0] + out[cnt - 1][1] == va) { out[cnt - 1][1] += 0x1000; continue; }
-            if (cnt >= cap) { rc = -1; break; }
-            out[cnt][0] = va; out[cnt][1] = 0x1000; cnt++;
+    // only the part inside each physical pool is walked: an event can name a huge virtual range (a whole pool mapped / unmapped), which no pool holds
+    for (int i = 0; i < g_nps && !rc; i++) {
+        const uint64_t b = (uint64_t)(uintptr_t)g_ps[i].mem, e = b + g_ps[i].size;
+        if (!g_ps[i].rev || hi <= b || e <= lo) continue;
+        for (uint64_t a = lo > b ? lo : b; a < hi && a < e && !rc; a += 0x1000) {
+            const uint64_t *s = g_ps[i].rev + ((a - b) >> 12); if (!*s) continue;
+            if (*s & REV_OVF) { rc = -1; break; }
+            for (int k = 0; k < 2; k++) {
+                uint64_t vp = (*s >> (29 * k)) & REV_MASK; if (!vp) continue;
+                uint64_t va = (vp - 1) << 12;
+                if (cnt && out[cnt - 1][0] + out[cnt - 1][1] == va) { out[cnt - 1][1] += 0x1000; continue; }
+                if (cnt >= cap) { rc = -1; break; }
+                out[cnt][0] = va; out[cnt][1] = 0x1000; cnt++;
+            }
         }
     }
     pthread_mutex_unlock(&g_vp_mu); return rc ? rc : cnt;

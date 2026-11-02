@@ -1791,7 +1791,7 @@ template<class F> void for_images_overlapping(uint64_t address,uint64_t bytes,F 
 // when events (or log entries) were dropped - every mirror then rebuilds with a full scan; `epoch`: images_epoch the pointers are valid for.
 namespace bev{
 bool on(){static const bool v=[]{const char *e=getenv("DM_GFX_BINDLESS_EVENTS");const bool on=!(e && *e=='0');xbg_logf("NVN bindless events=%d (DM_GFX_BINDLESS_EVENTS=0: full content scan per frame and mirror)",int(on));return on;}();return v;}
-std::vector<Image*> log;uint64_t base=0,mark=1,epoch=0,ring=0,lost=0;bool ring_init=false;
+std::vector<Image*> log,carry;uint64_t base=0,mark=1,epoch=0,ring=0,lost=0;bool ring_init=false;   // carry: images a replay could not look at (already checked in this submission), re-noted by the next drain
 inline void note(Image &im){if(im.ev_mark==mark || !on())return;im.ev_mark=mark;if(log.size()>=65536){base+=log.size();log.clear();++lost;}log.push_back(&im);}   // nobody draining (or a mirror that stopped syncing): drop it all, the mirrors rebuild
 }
 #define BEV_NOTE(im) bev::note(im)
@@ -4601,9 +4601,10 @@ void begin_submission(){
 // [ETERNAL] bindless-events: counters (logged with the sync line) and the drain of the tracker's write events into bev::log.
 uint64_t ev_passes=0,ev_rebuilds=0,ev_why[7]={},ev_events=0,ev_images=0,ev_replay=0,ev_vol=0,ev_volq=0,ev_drain_ns=0,ev_unknown=0,rc_ns=0,rc_passes=0,rc_examined=0,rc_visited=0,ev_cov_fail[3]={},ev_backoffs=0;
 void ev_drain(){
-    if(bev::epoch!=images_epoch){bev::base+=bev::log.size();bev::log.clear();bev::epoch=images_epoch;}   // an erased Image would dangle: every mirror rebuilds (its epoch differs)
+    if(bev::epoch!=images_epoch){bev::base+=bev::log.size();bev::log.clear();bev::carry.clear();bev::epoch=images_epoch;}   // an erased Image would dangle: every mirror rebuilds (its epoch differs)
     if(!bev::ring_init){bev::ring_init=true;if(nvn_dirty_event_head)bev::ring=nvn_dirty_event_head();}   // the first pass of a mirror is a full scan anyway
-    ++bev::mark;nvn_dirty_ev buf[256];const size_t n0=bev::log.size();auto add=[](Image &im){bev::note(im);};
+    nvn_dirty_ev buf[256];const size_t n0=bev::log.size();auto add=[](Image &im){bev::note(im);};
+    for(Image *im:bev::carry)bev::note(*im);bev::carry.clear();   // get_image skipped these in the submission their event was replayed in (checked already): look again now
     for(;;){const int n=nvn_dirty_event_read(&bev::ring,buf,256);
         if(n<0){++bev::lost;continue;}   // events overwritten before they were read: nothing is known
         if(!n)break;
@@ -4614,6 +4615,7 @@ void ev_drain(){
     ev_images+=bev::log.size()-n0;
     uint64_t lo=bev::base+bev::log.size();for(auto &mm:mirror)if(mm.ev_valid && mm.ev_cur<lo)lo=mm.ev_cur;   // entries every valid mirror has replayed are dropped
     if(lo>bev::base){bev::log.erase(bev::log.begin(),bev::log.begin()+ptrdiff_t(lo-bev::base));bev::base=lo;}
+    ++bev::mark;   // a note after this drain starts a new entry: merging it into one a mirror has replayed already would hide it from that mirror
 }
 void sync(VkCommandBuffer cmd,bool compute){
     need(available,"Bindless pool arrays without descriptor indexing");Mirror &m=mirror[slot_index];
@@ -4735,7 +4737,7 @@ void sync(VkCommandBuffer cmd,bool compute){
                     if((want && want!=im) || e.gen!=live_gen || e.pgen!=pool_gen_now || !e.record || e.revision!=e.record->revision || find_image(e.serial)!=im){ok=false;break;}
                     want=im;if(im->gpu_written)continue;
                     const tex_t &t=e.record->texture;
-                    if(!im->uploaded || !t.mem){ok=false;break;}
+                    if(!im->uploaded || !t.mem || t.mem!=im->source.mem || t.L.size>im->source.L.size){ok=false;break;}   // events find an image by its source range (image_index)
                     if(im->sparse){ok=nvn_sparse_cov && nvn_sparse_cov(t.mem,t.L.size);if(!ok)++ev_cov_fail[0];}
                     else{ok=im->dirty_stamp && nvn_dirty_event_safe && nvn_dirty_event_safe(t.mem,t.L.size);if(!ok)++ev_cov_fail[im->dirty_stamp?1:2];}}
                 if(!ok || !has)want=nullptr;
@@ -4789,7 +4791,10 @@ void sync(VkCommandBuffer cmd,bool compute){
                 else{const uint64_t d0=timing_clock();ev_drain();ev_drain_ns+=timing_clock()-d0;
                     const bool ok=m.ev_valid && m.cov_im.size()==POOL && m.ev_epoch==images_epoch && m.ev_live==live_gen && m.ev_pgen==pool_gen_now && m.ev_lost==bev::lost && m.ev_cur>=bev::base;
                     if(ok){evt=true;replayed=true;++ev_passes;
-                        for(uint64_t c=m.ev_cur;c<bev::base+bev::log.size();c++){const Image *im=bev::log[size_t(c-bev::base)];auto f=m.cov.find(im);if(f==m.cov.end())continue;
+                        // get_image does nothing for an image already checked in this submission (checked_submission): its event would be consumed
+                        // unseen (the old scan looked again a frame later, the log does not) - hand those to the next drain
+                        for(uint64_t c=m.ev_cur;c<bev::base+bev::log.size();c++){Image *const im=bev::log[size_t(c-bev::base)];if(im->checked_submission==stats.submissions)bev::carry.push_back(im);}
+                        for(uint64_t c=m.ev_cur;c<bev::base+bev::log.size();c++){if(c<bev::base)break;const Image *im=bev::log[size_t(c-bev::base)];auto f=m.cov.find(im);if(f==m.cov.end())continue;
                             const std::vector<uint32_t> ids=f->second;   // a copy: the look at an id can move it to another image
                             for(uint32_t id:ids){if(m.cov_im[id]!=im)continue;const RegisteredTexture *rec=m.tex[0][id].record?m.tex[0][id].record:m.tex[1][id].record;visit(id,rec?rec:lookup(id));track(id);++ev_replay;}}
                         m.ev_cur=bev::base+bev::log.size();
