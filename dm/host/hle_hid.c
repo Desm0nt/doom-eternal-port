@@ -759,6 +759,12 @@ static void aa_gate(void) {
 #undef AAF
 }
 #endif
+#if defined(DM_GAME_ETERNAL) && defined(DM_HID_SIXAXIS_HERE)
+static void tl_npad(NpadState *s);   // [ETERNAL] touch look through the gyro channel (below, with the six-axis sensor)
+#define TL_NPAD(s) tl_npad(s)
+#else
+#define TL_NPAD(s) ((void)(s))
+#endif
 HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_16NpadFullKeyStateERKj", "全键手柄状态；取 dm_input", void, h_hid_GetFullKey, NpadState *s, const uint32_t *id) {
 #ifdef DM_GAME_DOOM
     aa_gate();
@@ -778,7 +784,7 @@ HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_16NpadFullKeyStateERKj", "全键手柄�
 #endif
     fill(s, *id, STYLE_FULLKEY);
 #ifdef DM_GAME_DOOM
-    aa_own(s);
+    aa_own(s); TL_NPAD(s);
 #endif
 }
 HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_17NpadHandheldStateERKj", "掌机手柄状态；取 dm_input", void, h_hid_GetHandheld, NpadState *s, const uint32_t *id) {
@@ -787,12 +793,12 @@ HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_17NpadHandheldStateERKj", "掌机手柄
 #endif
     fill(s, *id, STYLE_HANDHELD);
 #ifdef DM_GAME_DOOM
-    aa_own(s);
+    aa_own(s); TL_NPAD(s);
 #endif
 }
 #ifdef DM_GAME_DOOM
 // DOOM also polls the dual Joy-Con style; same state layout, reported through the full-key path.
-HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyDualStateERKj", "Joy-Con pair state: same as full key", void, h_hid_GetJoyDual, NpadState *s, const uint32_t *id) { fill(s, *id, STYLE_FULLKEY); aa_own(s); }
+HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyDualStateERKj", "Joy-Con pair state: same as full key", void, h_hid_GetJoyDual, NpadState *s, const uint32_t *id) { fill(s, *id, STYLE_FULLKEY); aa_own(s); TL_NPAD(s); }
 #endif
 
 #ifdef DM_GAME_DOOM
@@ -950,6 +956,7 @@ static int six_fill(SixAxisState *s, uint32_t h) {
 // slot (idCVar: int value at +0x30, float at +0x34, name copy at +0x50, checked before use so another executable is never touched).
 // Logged whenever one of them changes; DM_GYRO_FORCE=1 (or =<sensitivity>) keeps aim on and a zeroed CurrentSensitivity at that value
 // (default 0.15 = joy_sixAxisDefaultSensitivityOverride), for telling a game-side gate from a sensor problem on the device.
+#ifndef DM_GAME_ETERNAL
 enum { CV_ENABLED, CV_AIM, CV_CURSENS, CV_SENS, CV_GSCALE, CV_THRESH, CV_N };
 static const struct { uint32_t got; const char *name; } k_six_cv[CV_N] = {
     {0x48d7770, "joy_sixAxisEnabled"}, {0x488cb78, "joy_sixAxisAimToggle"}, {0x488e748, "joy_sixAxisCurrentSensitivity"},
@@ -971,9 +978,6 @@ static uint8_t *six_cvar(int i) {
     return state > 0 ? cv[i] : NULL;
 }
 static void six_gate(void) {
-#ifdef DM_GAME_ETERNAL
-    return;   // [ETERNAL] DOOM (2016) main addresses: no counterpart in Eternal yet
-#endif
     if (!six_cvar(0)) return;
     static float force = -1;
     if (force < 0) { const char *e = getenv("DM_GYRO_FORCE"); force = e && *e && strcmp(e, "0") ? (atof(e) > 0 && atof(e) != 1 ? (float)atof(e) : 0.15f) : 0; }
@@ -989,6 +993,276 @@ static void six_gate(void) {
             le && la && (lc > 0 || (lc < 0 && ls > 0)) && lg != 0 ? "on" : "OFF");
     }
 }
+#define TL_READ(s, h, why) ((void)(s), (void)(h), (void)(why))
+#else   // DM_GAME_ETERNAL
+// ---- [ETERNAL] Gyro aim gates, and touch look through the gyro aim channel (DM_TOUCH_LOOK, default "gyro"; "stick" = the right-stick
+// playout in DoomPadView). As the DOOM (2016) port's BUGS_AND_FIXES 4.8, on Eternal's own chain (update main; docs/ETERNAL_PORT.md
+// "Touch look through the gyro aim channel").
+// idCVar (id Tech 7, static objects of 0x78 bytes; ctor main+0x34b11a0 (this, name, default, flags, description, ...)): +0x00 pointer
+// to the value block the readers load (the object's own +0x08 until the cvar system registers it), +0x30 name, +0x70 static list link.
+// Value block: +0x00 value string (UpdateValue main+0x34affa4 parses it into the numbers), +0x08 int, +0x0c float. Readers do
+// adrp/ldr of the object's +0, then ldr +8 / +0xc. The objects are taken at their main offsets and checked by their name (+0x30).
+// The chain, per usercmd. idUsercmdGenLocal::GetUsercmd (main+0x2c1fb08, vtable main+0x6599fa8 +0x98) polls the joystick itself
+// (vtable +0x48 = idNXJoystick::PollInputEvents main+0x3479acc: GetNpadState, then the sensor read main+0x347bab4), so there is one
+// gyro read per usercmd:
+//   main+0x347bab4: GetSixAxisSensorState; nothing more unless g_setting_gyro_aim; |w| < joy_sixAxisNXThreshold -> 0 per axis; only when
+//     joy_sixAxisAimToggle: yaw = gz x 50 x -32767 x HorScale (handheld handle 0: gy + gz), pitch = gx x -50 x 32767 x VertScale.
+//     PollInputEvents posts them as events 0x30 / 0x31 (int, truncated, no clamp) when they changed (main+0x347a0a0 / 0x347a134).
+//   GetUsercmd: event 0x30 / 0x31 -> cmd+0x1b8 / +0x1bc = value / 32767 (a level, kept until the next event; main+0x2c20c7c). Then
+//     (main+0x2c1ff70) when g_setting_gyro_aim, unless joy_gyroStickOverride and |cmd+0x1a8, +0x1ac| (right stick) > joy_deadZone:
+//     yaw' = level x joy_gyroXSensitivity x joy_gyroSensitivityMax (joy_gyroZoomEnabled: ZoomXSensitivity x SensitivityMax x
+//     ZoomScalarValue, or ZoomDebugValue when ZoomDebugEnabled), negated by joy_gyroInvertX; pitch' the same with Y / InvertY
+//     (ug+0x9e8 / 0x9ec); joy_gyroSmooth >= 1 averages the last min(N, 8); x joy_gyroSensitivity, x joy_gyroYaw / joy_gyroPitch =
+//     degrees; clamped by ug+0x934 / 0x938 when > 0; cmd yaw (+8) -= yaw deg, pitch (+4) += pitch deg; a turn clears useAimAssist
+//     (ug+0xa94, vtable +0xb8). No frame time anywhere: a per-usercmd delta, like a mouse.
+// The stick path (main+0x2c221e0, per look axis): tilt (linear with hle_args.c's sticks) x ug+0x924 (look scale) x frame seconds x
+//   ug+0x92c (yaw speed) / ug+0x928 (pitch speed), pitch negated by ug+0x93c (in_invertLookJoy). ug+0x920..0x93e is the inputSettings
+//   copy GetUsercmd takes at each call (idPlayer::GetInputSettings main+0x265c11c: the profile's speeds). The usercmdGen is a static
+//   object at main+0x6f415d8 (inside main+0x6bf4880, constructed at main+0x2d1d028), checked by its vtable.
+// So a pending turn (tx, ty tilt-seconds, x right, y down as the finger) is yaw Y = -tx x yawSpeed x scale and pitch
+// P = (invert ? -ty : ty) x pitchSpeed x scale degrees (yaw + = left, pitch + = down), and the gyro read gets
+//   gz += sx x Y / (50 Hor Ax Sens Yaw), gx -= sy x P / (50 Vert Ay Sens Pitch)   (sx, sy = -1 when InvertX / InvertY)
+// with Ax / Ay the XSensitivity x SensitivityMax products above, all read live at each read (profile sensitivity, zoom, invert apply).
+// Gates: while touch look runs (a delta in the last 0.5 s) the closed ones are opened through their value fields: g_setting_gyro_aim,
+// joy_sixAxisAimToggle, a zero joy_gyroSensitivity (-> 3) / X / Y sensitivity (-> 0.5) / SensitivityMax (-> 10) / joy_gyroYaw / Pitch
+// (-> 0.022), NXThreshold > 0 (-> 0), Hor/VertScale ~0 (-> 1), joy_gyroSmooth (-> 0), joy_gyroStickOverride (-> 0: the aim assist
+// nudge below is a right stick off centre). Afterwards each gets back what the game set (the value string, which we never write)
+// unless the game wrote a new value meanwhile. While one of the motion aiming gates (the first eight) had to be opened the phone's own
+// rotation is zeroed in the state, so motion aiming stays off when the player has it off; with it on the two add up. A phone without
+// gyroscope / DM_GYRO=0 still gets a connected, still state.
+// Aim assist: the gyro turn clears useAimAssist; the right stick path (after it in GetUsercmd) sets it again while the stick is off
+// centre, so the centred stick gets a +-1 / 32767 nudge (alternating sign: no net turn) while touch look runs. DM_TOUCH_LOOK_AA=0
+// drops it. DM_TOUCH_LOOK_LOG=1: one line a second (finger dp, degrees sent, degrees the usercmd turned, the scales).
+// DM_GYRO_FORCE=1 (or =<sensitivity>) keeps g_setting_gyro_aim / joy_sixAxisAimToggle on and a zero joy_gyroSensitivity at that value
+// (default 3), for telling a game-side gate from a sensor problem.
+enum { EC_GYRO_AIM, EC_AIM, EC_SENS, EC_XS, EC_YS, EC_SMAX, EC_YAW, EC_PITCH, EC_THRESH, EC_HOR, EC_VERT, EC_SMOOTH, EC_STICKOVR,
+       EC_INVX, EC_INVY, EC_ZOOM, EC_ZXS, EC_ZYS, EC_ZDBG, EC_ZDBGV, EC_ZSCALE, EC_N };
+static const struct { uint32_t off; const char *name; } k_ec[EC_N] = {   // static idCVar objects (ctor calls main+0xcaf0e8.. / 0xcedb08..)
+    {0x6a161d0, "g_setting_gyro_aim"}, {0x7d2a8b0, "joy_sixAxisAimToggle"}, {0x6a16518, "joy_gyroSensitivity"},
+    {0x6a163b0, "joy_gyroXSensitivity"}, {0x6a16428, "joy_gyroYSensitivity"}, {0x6a164a0, "joy_gyroSensitivityMax"},
+    {0x6a16608, "joy_gyroYaw"}, {0x6a16590, "joy_gyroPitch"}, {0x7d2a748, "joy_sixAxisNXThreshold"},
+    {0x7d2a928, "joy_sixAxisHorScale"}, {0x7d2a9a0, "joy_sixAxisVertScale"}, {0x6a16680, "joy_gyroSmooth"},
+    {0x6a16248, "joy_gyroStickOverride"}, {0x6a162c0, "joy_gyroInvertX"}, {0x6a16338, "joy_gyroInvertY"},
+    {0x6a166f8, "joy_gyroZoomEnabled"}, {0x6a16770, "joy_gyroZoomXSensitivity"}, {0x6a167e8, "joy_gyroZoomYSensitivity"},
+    {0x6a16860, "joy_gyroZoomDebugEnabled"}, {0x6a168d8, "joy_gyroZoomDebugValue"}, {0x6a16950, "joy_gyroZoomScalarValue"}};
+enum { ET_UCMDGEN = 0x6f415d8, ET_UCMDGEN_VT = 0x6599fa8, ET_UCMDGEN_SIZE = 0xac0 };
+enum { UG_CMD = 0x918, UG_SCALE = 0x924, UG_PITCHSP = 0x928, UG_YAWSP = 0x92c, UG_YAWMAX = 0x934, UG_PITCHMAX = 0x938, UG_INVJOY = 0x93c };
+static uint8_t *g_et_base; static size_t g_et_size;
+static int et_main(void) {
+    if (!g_et_base) for (int m = 0; m < g_nmod; m++) if (!strcmp(g_mod[m].name, "main")) { g_et_size = g_mod[m].size; g_et_base = g_mod[m].base; }
+    return g_et_base != NULL;
+}
+static uint8_t *g_ec_obj[EC_N];
+static int ec_ready(void) {   // 1 all found, 0 main not mapped yet, -1 not this executable
+    static int state;
+    if (state == 0) {
+        if (!et_main()) return 0;
+        state = 1;
+        for (int k = 0; k < EC_N; k++) {
+            uint8_t *o = k_ec[k].off + 0x78u <= g_et_size ? g_et_base + k_ec[k].off : NULL;
+            const char *nm = o ? *(const char **)(o + 0x30) : NULL;
+            uint64_t v = o ? *(const uint64_t *)o : 0;
+            if (!nm || !aa_ptr_ok((uint64_t)(uintptr_t)nm & ~7ull) || strcmp(nm, k_ec[k].name) || !aa_ptr_ok(v)) {
+                state = -1; LOG("hid: gyro cvar %s not found at main+%#x: no gyro gate log / DM_GYRO_FORCE / touch look on the gyro", k_ec[k].name, k_ec[k].off); break;
+            }
+            g_ec_obj[k] = o;
+        }
+    }
+    return state;
+}
+static uint8_t *ec(int i) { return (uint8_t *)(uintptr_t)*(const uint64_t *)g_ec_obj[i]; }   // the value block (re-read: registration may move it)
+static int32_t ec_i(int i) { return *(const int32_t *)(ec(i) + 8); }
+static float ec_f(int i) { return *(const float *)(ec(i) + 0xc); }
+static void ec_set(int i, float v) { uint8_t *p = ec(i); *(int32_t *)(p + 8) = (int32_t)v; *(float *)(p + 0xc) = v; }
+static int ec_string(int i, float *out) {   // what the game last set: the value string the numbers are parsed from
+    uint64_t p = *(const uint64_t *)ec(i);
+    if (p < 0x10000 || p >= (1ull << 48)) return 0;
+    const char *s = (const char *)(uintptr_t)p; char *e; float v = strtof(s, &e);
+    if (e == s) { if (!strcmp(s, "true")) v = 1; else if (!strcmp(s, "false")) v = 0; else return 0; }
+    *out = v; return 1;
+}
+static uint8_t *et_ug(void) {   // the usercmdGen, NULL until constructed
+    if (!et_main() || ET_UCMDGEN + ET_UCMDGEN_SIZE > g_et_size) return NULL;
+    uint8_t *o = g_et_base + ET_UCMDGEN;
+    return *(const uint64_t *)o == (uint64_t)(uintptr_t)(g_et_base + ET_UCMDGEN_VT) ? o : NULL;
+}
+static float six_force(void) {   // DM_GYRO_FORCE: 0 off, else the sensitivity a zero joy_gyroSensitivity is kept at
+    static float force = -1;
+    if (force < 0) { const char *e = getenv("DM_GYRO_FORCE"); force = e && *e && strcmp(e, "0") ? (atof(e) > 0 && atof(e) != 1 ? (float)atof(e) : 3.0f) : 0; }
+    return force;
+}
+static void six_gate(void) {
+    if (ec_ready() <= 0) return;
+    float force = six_force();
+    if (force > 0) {   // the value fields the readers load; the game's own Set overwrites them again
+        if (!ec_i(EC_GYRO_AIM)) ec_set(EC_GYRO_AIM, 1);
+        if (!ec_i(EC_AIM)) ec_set(EC_AIM, 1);
+        if (ec_f(EC_SENS) == 0) ec_set(EC_SENS, force);
+    }
+    static int32_t lg = -2, la, lz, lsm, lso; static float ls, lx, ly, lm, lt;
+    int32_t g = ec_i(EC_GYRO_AIM), a = ec_i(EC_AIM), z = ec_i(EC_ZOOM), sm = ec_i(EC_SMOOTH), so = ec_i(EC_STICKOVR);
+    float s = ec_f(EC_SENS), x = ec_f(EC_XS), y = ec_f(EC_YS), m = ec_f(EC_SMAX), t = ec_f(EC_THRESH);
+    if (g != lg || a != la || z != lz || sm != lsm || so != lso || s != ls || x != lx || y != ly || m != lm || t != lt) {
+        static int n; lg = g; la = a; lz = z; lsm = sm; lso = so; ls = s; lx = x; ly = y; lm = m; lt = t;
+        if (n++ < 60)
+            LOG("hid: gyro gate: g_setting_gyro_aim %d, joy_sixAxisAimToggle %d, joy_gyroSensitivity %.3f, X/Y %.3f/%.3f x SensitivityMax %.2f, "
+                "zoom mode %d, smooth %d, stick override %d, NXThreshold %.3f%s -> gyro look %s", g, a, s, x, y, m, z, sm, so, t,
+                force > 0 ? " [DM_GYRO_FORCE]" : "", g && a && s != 0 && m != 0 && (z || (x != 0 && y != 0)) ? "on" : "OFF");
+    }
+}
+static struct {
+    int state;                    // 0 not decided yet, 1 gyro path, -1 unusable (the stick path in DoomPadView takes over), -2 no gyro reads lately
+    double px, py;                // pending turn, tilt-seconds (x right, y down, as the finger)
+    double dpx, dpy;              // finger dp since the last log line
+    uint64_t t_read, t_nz;        // last gyro read; last read that carried a turn (or a delta added)
+    unsigned npad_no_read, no_ug, reads;
+} g_tl;
+static int tl_mode(void) {
+    static int m = -1;
+    if (m < 0) { const char *e = getenv("DM_TOUCH_LOOK"); m = !(e && !strcmp(e, "stick")); LOG("hid: touch look: %s (DM_TOUCH_LOOK)", m ? "gyro aim channel" : "right stick (DoomPadView)"); }
+    return m;
+}
+// UI thread (jni_android.c nativeLookDelta): a finger delta in dp and the tilt-seconds per dp. 0 = not taken: play it out on the stick.
+int dm_touch_look_add(float dx_dp, float dy_dp, float k) {
+    if (!tl_mode()) return 0;
+    pthread_mutex_lock(&g_six_mu);
+    int st = g_tl.state;
+    if (st >= 0) {
+        uint64_t now = now_ns();
+        if (!g_tl.t_read || now - g_tl.t_read > 250000000ull) g_tl.px = g_tl.py = 0;   // the game is not reading: no stale turn later
+        g_tl.px += (double)dx_dp * k; g_tl.py += (double)dy_dp * k; g_tl.dpx += dx_dp; g_tl.dpy += dy_dp;
+        if (dx_dp != 0 || dy_dp != 0) g_tl.t_nz = now;
+    }
+    pthread_mutex_unlock(&g_six_mu);
+    return st >= 0;
+}
+// Gates touch look opens (value fields only), the value it wrote, and what the field held before.
+enum { TF_EN, TF_AIM, TF_SENS, TF_XS, TF_YS, TF_SMAX, TF_YAW, TF_PITCH, TF_TH, TF_HOR, TF_VERT, TF_SMOOTH, TF_STICK, TF_N,
+       TF_GYRO_GATES = (1u << TF_TH) - 1 };   // TF_EN..TF_PITCH: the player's motion aiming itself is off
+static const struct { uint8_t cv, isint; float def; } k_tf[TF_N] = {   // same order as EC_GYRO_AIM..EC_STICKOVR
+    {EC_GYRO_AIM, 1, 1}, {EC_AIM, 1, 1}, {EC_SENS, 0, 3}, {EC_XS, 0, 0.5f}, {EC_YS, 0, 0.5f}, {EC_SMAX, 0, 10}, {EC_YAW, 0, 0.022f},
+    {EC_PITCH, 0, 0.022f}, {EC_THRESH, 0, 0}, {EC_HOR, 0, 1}, {EC_VERT, 0, 1}, {EC_SMOOTH, 1, 0}, {EC_STICKOVR, 1, 0}};
+static unsigned g_tf_mask; static float g_tf_val[TF_N], g_tf_orig[TF_N];
+static float tf_get(int i) { return k_tf[i].isint ? (float)ec_i(k_tf[i].cv) : ec_f(k_tf[i].cv); }
+static void tl_gates(int on) {
+    if (ec_ready() <= 0) return;
+    int gforce = six_force() > 0;   // DM_GYRO_FORCE keeps g_setting_gyro_aim / AimToggle / Sensitivity itself (six_gate)
+    for (int i = 0; i < TF_N; i++) {
+        if (gforce && (i == TF_EN || i == TF_AIM || i == TF_SENS)) continue;
+        float v = tf_get(i);
+        if ((g_tf_mask >> i & 1) && v != g_tf_val[i]) g_tf_mask &= ~(1u << i);   // the game wrote a new value: that one counts now
+        if (on) {
+            float n = NAN;
+            switch (i) {
+            case TF_EN: case TF_AIM: if (v == 0) n = 1; break;
+            case TF_TH: if (v > 0) n = 0; break;
+            case TF_HOR: case TF_VERT: if (!(fabsf(v) >= 1e-3f)) n = 1; break;
+            case TF_SMOOTH: case TF_STICK: if (v != 0) n = 0; break;
+            default: if (!(fabsf(v) > 1e-6f)) n = k_tf[i].def; break;   // sensitivities / scales
+            }
+            if (!isnan(n) && !(g_tf_mask >> i & 1)) { g_tf_orig[i] = v; g_tf_val[i] = n; g_tf_mask |= 1u << i; ec_set(k_tf[i].cv, n); }
+        } else if (g_tf_mask >> i & 1) {
+            float s; ec_set(k_tf[i].cv, ec_string(k_tf[i].cv, &s) ? s : g_tf_orig[i]);
+            g_tf_mask &= ~(1u << i);
+        }
+    }
+    static unsigned last = ~0u;
+    if (g_tf_mask != last) { last = g_tf_mask; static int n; if (n++ < 40) LOG("hid: touch look: opened gates %#x (1 g_setting_gyro_aim, 2 AimToggle, 4 Sensitivity, "
+        "8/0x10 X/YSensitivity, 0x20 SensitivityMax, 0x40/0x80 gyroYaw/Pitch, 0x100 NXThreshold, 0x200/0x400 Hor/VertScale, 0x800 gyroSmooth, 0x1000 StickOverride)", g_tf_mask); }
+}
+static int tl_active(uint64_t now) {   // a turn pending or one in the last 0.5 s (callers hold g_six_mu or accept a racy read)
+    return g_tl.px != 0 || g_tl.py != 0 || (g_tl.t_nz && now - g_tl.t_nz < 500000000ull);
+}
+// The npad read (GetNpadState, right before the game's six-axis read in PollInputEvents): open the gates early and nudge the centred
+// right stick so useAimAssist survives the gyro turn.
+static void tl_npad(NpadState *s) {
+    if (!tl_mode() || g_tl.state == -1) return;
+    pthread_mutex_lock(&g_six_mu);
+    int on = tl_active(now_ns());
+    if (on && ++g_tl.npad_no_read > 90 && g_tl.state >= 0) { g_tl.state = -2; g_tl.px = g_tl.py = 0; LOG("hid: touch look: npad read 90 times without a gyro read: stick path until the game reads the gyro again"); }
+    unsigned reads = g_tl.reads;
+    pthread_mutex_unlock(&g_six_mu);
+    tl_gates(on);
+    static int nudge = -1; if (nudge < 0) { const char *e = getenv("DM_TOUCH_LOOK_AA"); nudge = !(e && !strcmp(e, "0")); }
+    if (on && nudge && !s->rx && !s->ry && (s->attributes & ATTR_CONNECTED)) s->rx = reads & 1 ? 1 : -1;
+}
+static float tl_angdiff(float a, float b) { float d = fmodf(a - b, 360.0f); return d > 180 ? d - 360 : d < -180 ? d + 360 : d; }
+// The game's gyro read: add the pending turn as angular velocity (see above).
+static void tl_read(SixAxisState *s, uint32_t h, int why) {
+    if (!tl_mode() || g_tl.state == -1) return;
+    uint64_t now = now_ns();
+    pthread_mutex_lock(&g_six_mu);
+    if (g_tl.state == -2) { g_tl.state = 0; LOG("hid: touch look: gyro reads again"); }
+    double px = g_tl.px, py = g_tl.py, dpx = g_tl.dpx, dpy = g_tl.dpy;
+    g_tl.px = g_tl.py = 0; g_tl.t_read = now; g_tl.npad_no_read = 0; g_tl.reads++;
+    if (px != 0 || py != 0) g_tl.t_nz = now;
+    int on = tl_active(now);
+    pthread_mutex_unlock(&g_six_mu);
+    int er = ec_ready();
+    if (er < 0) { if (g_tl.state != -1) { g_tl.state = -1; LOG("hid: touch look: gyro path unusable (cvars): stick path"); } return; }
+    uint8_t *ug = er > 0 ? et_ug() : NULL;
+    if (!ug) {
+        if (on && ++g_tl.no_ug > 300) { g_tl.state = -1; LOG("hid: touch look: usercmdGen not found (main+%#x): stick path", ET_UCMDGEN); }
+        return;
+    }
+    if (g_tl.state == 0) { g_tl.state = 1; LOG("hid: touch look: gyro path ready (usercmdGen %p)", (void *)ug); }
+    if (why == 1) return;   // this handle's style is not connected
+    tl_gates(on);
+    static int logon = -1; if (logon < 0) logon = getenv("DM_TOUCH_LOOK_LOG") != NULL;
+    static float last_yaw, last_pitch; static int have_last; static double s_dpx, s_dpy, s_sy, s_sp, s_ay, s_ap; static unsigned s_reads, s_turn, s_zero, s_clamp; static uint64_t t0;
+    uint64_t cp = *(const uint64_t *)(ug + UG_CMD);
+    const uint8_t *cmd = aa_ptr_ok(cp) ? (const uint8_t *)(uintptr_t)cp : NULL;
+    if (logon && cmd) {   // what the previous usercmd turned (every source), read before this frame's turn is added
+        float yw = *(const float *)(cmd + 8), pt = *(const float *)(cmd + 4);
+        if (have_last) { s_ay += tl_angdiff(yw, last_yaw); s_ap += tl_angdiff(pt, last_pitch); }
+        last_yaw = yw; last_pitch = pt; have_last = 1;
+    }
+    // degrees one rev/s of gyro turns in one usercmd (the chain above, read live; the gates were opened just before)
+    float smax = ec_f(EC_SMAX), ax = ec_f(EC_XS) * smax, ay = ec_f(EC_YS) * smax;
+    if (ec_i(EC_ZOOM)) { float zs = ec_f(ec_i(EC_ZDBG) ? EC_ZDBGV : EC_ZSCALE); ax = ec_f(EC_ZXS) * smax * zs; ay = ec_f(EC_ZYS) * smax * zs; }
+    float sens = ec_f(EC_SENS), kx = 50 * ec_f(EC_HOR) * ax * sens * ec_f(EC_YAW), ky = 50 * ec_f(EC_VERT) * ay * sens * ec_f(EC_PITCH);
+    float yaw_deg = 0, pitch_deg = 0;
+    if (on) {
+        if (why) {   // no gyroscope (DM_GYRO=0) / no sample yet: still a connected, still controller
+            static int64_t smp; s->delta_ns = 5000000; s->sampling = ++smp; s->attributes = 1;
+            s->acc[2] = -1; s->dir[0] = s->dir[4] = s->dir[8] = 1;
+        }
+        if (g_tf_mask & TF_GYRO_GATES) { s->gyro[0] = s->gyro[1] = s->gyro[2] = 0; s_zero++; }   // motion aiming is off for the player: touch only
+        float yawsp = *(const float *)(ug + UG_YAWSP), pitchsp = *(const float *)(ug + UG_PITCHSP), scale = *(const float *)(ug + UG_SCALE);
+        float sx = ec_i(EC_INVX) ? -1.0f : 1.0f, sy = ec_i(EC_INVY) ? -1.0f : 1.0f;
+        float yd = (float)(-px * yawsp * scale), pd = (float)((ug[UG_INVJOY] ? -py : py) * pitchsp * scale);   // the stick path's degrees
+        if (!(fabsf(kx) > 1e-9f) || !(fabsf(ky) > 1e-9f) || !isfinite(kx) || !isfinite(ky) || !isfinite(yd) || !isfinite(pd)) {
+            static int n; if (n++ < 5) LOG("hid: touch look: no usable gyro scale (Hor %.2f Vert %.2f, X/Y x Max %.3f/%.3f, sensitivity %.3f, yaw/pitch %.4f/%.4f): turn dropped",
+                                           ec_f(EC_HOR), ec_f(EC_VERT), ax, ay, sens, ec_f(EC_YAW), ec_f(EC_PITCH));
+        } else {
+            // GetUsercmd's per-frame clamps (ug+0x934 yaw, +0x938 pitch, degrees): what does not fit waits for the next frame
+            float c1 = *(const float *)(ug + UG_YAWMAX), c2 = *(const float *)(ug + UG_PITCHMAX), f = 1;
+            if (c1 > 0 && fabsf(yd) > c1) f = c1 / fabsf(yd);
+            if (c2 > 0 && fabsf(pd * f) > c2) f *= c2 / fabsf(pd * f);
+            if (f < 1) { pthread_mutex_lock(&g_six_mu); g_tl.px += px * (1 - f); g_tl.py += py * (1 - f); pthread_mutex_unlock(&g_six_mu); s_clamp++; }
+            s->gyro[2] += sx * f * yd / kx;
+            s->gyro[0] -= sy * f * pd / ky;
+            yaw_deg = f * yd; pitch_deg = f * pd; s_turn += px != 0 || py != 0;
+        }
+    }
+    if (logon) {
+        s_reads++; s_sy += yaw_deg; s_sp += pitch_deg;
+        if (dpx != 0 || dpy != 0) { pthread_mutex_lock(&g_six_mu); g_tl.dpx -= dpx; g_tl.dpy -= dpy; pthread_mutex_unlock(&g_six_mu); s_dpx += dpx; s_dpy += dpy; }
+        uint64_t t = now / 1000000000ull;
+        if (t != t0) {
+            if (t0 && (s_turn || s_dpx != 0 || s_dpy != 0))
+                LOG("hid: touch look: finger %+.0f/%+.0f dp; sent yaw %+.2f pitch %+.2f deg (yaw + = left, pitch + = down) in %u of %u reads (%u clamped); "
+                    "usercmd turned yaw %+.2f pitch %+.2f deg (all sources); phone gyro zeroed %u; gates %#x; yaw/pitch speed %.0f/%.0f x scale %.3f, "
+                    "invert %d; gyro deg per rev/s yaw %.1f pitch %.1f",
+                    s_dpx, s_dpy, s_sy, s_sp, s_turn, s_reads, s_clamp, s_ay, s_ap, s_zero, g_tf_mask, *(const float *)(ug + UG_YAWSP), *(const float *)(ug + UG_PITCHSP),
+                    *(const float *)(ug + UG_SCALE), ug[UG_INVJOY], kx, ky);
+            s_dpx = s_dpy = s_sy = s_sp = s_ay = s_ap = 0; s_reads = s_turn = s_zero = s_clamp = 0; t0 = t;
+        }
+    } else if (dpx != 0 || dpy != 0) { pthread_mutex_lock(&g_six_mu); g_tl.dpx -= dpx; g_tl.dpy -= dpy; pthread_mutex_unlock(&g_six_mu); }
+    (void)h;
+}
+#define TL_READ(s, h, why) tl_read(s, h, why)
+#endif
 // What the game was given. The first reads and every change of the zero reason are always logged (one line each), so a session shows
 // whether the state reaches the game at all; DM_GYRO_LOG=1 adds one line a second with the read count and the peak rate.
 static void six_trace(const SixAxisState *s, uint32_t h, int why) {
@@ -1021,7 +1295,10 @@ HLE_FORCE("_ZN2nn3hid23GetSixAxisSensorHandlesEPNS0_19SixAxisSensorHandleEiRKjNS
     return k;
 }
 HLE_FORCE("_ZN2nn3hid18StartSixAxisSensorERKNS0_19SixAxisSensorHandleE", "six-axis sensor: the front end samples while the app is in front", void, h_hid_SixStart, const uint32_t *h) { (void)h; }
-HLE_FORCE("_ZN2nn3hid21GetSixAxisSensorStateEPNS0_18SixAxisSensorStateERKNS0_19SixAxisSensorHandleE", "six-axis sensor state: the phone's gyroscope / accelerometer", void, h_hid_SixState, SixAxisState *s, const uint32_t *h) { six_gate(); int why = six_fill(s, *h); six_trace(s, *h, why); }
+HLE_FORCE("_ZN2nn3hid21GetSixAxisSensorStateEPNS0_18SixAxisSensorStateERKNS0_19SixAxisSensorHandleE", "six-axis sensor state: the phone's gyroscope / accelerometer", void, h_hid_SixState, SixAxisState *s, const uint32_t *h) { six_gate(); int why = six_fill(s, *h); TL_READ(s, *h, why); six_trace(s, *h, why); }
+#endif
+#if !(defined(DM_GAME_ETERNAL) && defined(DM_HID_SIXAXIS_HERE))
+int dm_touch_look_add(float dx_dp, float dy_dp, float k) { (void)dx_dp; (void)dy_dp; (void)k; return 0; }   // DoomPadView keeps the stick (jni_android.c nativeLookDelta)
 #endif
 #else   // D2R: unchanged
 // 震动：设备数 0，游戏不会再初始化 / 发送
