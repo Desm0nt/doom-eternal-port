@@ -6820,6 +6820,7 @@ void set(const p_render_cond &c){
 inline bool skip_draw(){
     if(!kind)return false;++cond_draws;++cond_draws_total;
     if(mode<=0)return false;
+    if(mode==3 && ab_off("condr"))return false;   // A/B target condr: the off phase draws everything (mode 3 only)
     if(kind==1 || (kind==2 && !render && mode>=2)){++cond_skipped;return true;}
     return false;
 }
