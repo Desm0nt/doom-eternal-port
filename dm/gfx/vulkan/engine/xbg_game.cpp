@@ -686,7 +686,9 @@ struct Slot {
 // translation, so there was hardly a cut at all (~3.3 Vulkan submissions a frame). Switches, read at initialization (log "NVN submit:"):
 //  DM_GFX_SLOTS=3 (default; 2 = the former ring): a 3-slot ring. A cut needs only the oldest submission (the slot recorded next) to
 //    have signalled, so a submission can wait queued behind the running one. Slots are used and retired in ring (= submission) order.
-//  DM_GFX_SUBMIT_CHUNK_US=1000 (default; 0 = one submission per present, other values = the budget of translation per chunk).
+//  DM_GFX_SUBMIT_CHUNK_US=4000 (default; 0 = one submission per present, other values = the budget of translation per chunk). [ETERNAL] DOOM's
+//    default is 1000 for ~12 ms of translation a frame (~12 cuts); Eternal translates ~86-100 ms a frame, so 1000 would mean ~90 submissions a frame,
+//    each paying a bindless mirror sync, snapshot / memo reset, a full barrier and (mid-submit) a render pass split: 4000 keeps ~20 cuts.
 //  DM_GFX_CHUNK_MID=1 (default; 0 off; N = draws between forced checks, 1 = 32): a cut may also happen inside a guest submit
 //    (chunk_mid_check), at pass ends or every N draws/dispatches.
 //  [ETERNAL] DM_GFX_CHUNK_OPEN_US=0 (default): extra translation budget a cut needs while a render pass is still open (it ends the
@@ -700,7 +702,11 @@ inline Slot &ring_slot(unsigned k){unsigned i=slot_index+k;return slots[i>=slot_
 Slot *oldest_pending(){for(unsigned k=0;k<slot_count;k++){Slot &s=ring_slot(k);if(s.pending)return &s;}return nullptr;}
 Slot *newest_pending(){for(unsigned k=slot_count;k-->0;){Slot &s=ring_slot(k);if(s.pending)return &s;}return nullptr;}
 namespace chunk {
-long long us=-1;unsigned mid=0;bool diag=false;   // us: DM_GFX_SUBMIT_CHUNK_US; mid: draws between forced checks inside a guest submit (0 = off)
+long long us=-1;unsigned mid=0;bool diag=false;uint64_t next_try=0;   // us: DM_GFX_SUBMIT_CHUNK_US; mid: draws between forced checks inside a guest submit (0 = off); next_try: after a cut found the oldest slot busy, no fence poll before this time
+// [ETERNAL] Submissions per frame (average of the last ~10 presents). Several lifetimes below are counted in submissions (slot_serial) and were tuned for
+// ~4 a frame; scaled() keeps them about as long in frames when chunking makes a frame 20-90 submissions.
+double subs_ema=4;uint64_t frame_serial=0;
+inline uint64_t scaled(uint64_t v){return subs_ema>4.5?uint64_t(double(v)*subs_ema/4.0):v;}
 long long open_extra_us=0;   // [ETERNAL] DM_GFX_CHUNK_OPEN_US
 // acc_ns: translation since the last submission, up to t0 (start of this guest submit, or the last mid check that restarted
 // the budget); seen_*: perf.submits / draws+dispatches at the last check; was_open: a render pass was open at the last boundary.
@@ -1111,6 +1117,7 @@ extern uint64_t guest_barriers_skipped,storage_chained,storage_merges,barriers_a
 // Readings of the 3D picture brightening (defined in namespace bright before dispatch)
 namespace bright{extern bool enabled;extern uint64_t applied;extern float last_k;}
 void perf_frame(){
+    {const uint64_t d=slot_serial-chunk::frame_serial;if(chunk::frame_serial && d)chunk::subs_ema+=(double(std::min<uint64_t>(d,512))-chunk::subs_ema)*0.1;chunk::frame_serial=slot_serial;}   // [ETERNAL] submissions this frame
     {texel_distinct+=texel_frame_keys.size();for(auto k:texel_frame_keys)if(texel_prev_keys.count(k))++texel_reused;texel_prev_keys.swap(texel_frame_keys);texel_frame_keys.clear();}
     if(completion_wait_enabled)fold_completion_wait_stats();
     if(perf_frame_timed)++perf_timed_frames;perf_frame_timed=perf_sample && stats.presents.load()%perf_sample==0;   // the next frame
@@ -4240,7 +4247,7 @@ void texel_touch(uint64_t address,uint64_t bytes){
 void texel_evict(unsigned si,bool all){
     need(!slots[si].pending && (!slots[si].recording || !slots[si].ops),"Evict texel residents only after slot retirement");
     auto &map=texel_resident[si];
-    for(auto it=map.begin();it!=map.end();){if(all || it->second.used+128<slot_serial){vkDestroyBufferView(cfg.device,it->second.view,nullptr);texel_hole_bytes[si]+=it->first.bytes;texel_live_bytes[si]-=it->first.bytes;it=map.erase(it);++texel_evictions;}else ++it;}
+    for(auto it=map.begin();it!=map.end();){if(all || it->second.used+chunk::scaled(128)<slot_serial){vkDestroyBufferView(cfg.device,it->second.view,nullptr);texel_hole_bytes[si]+=it->first.bytes;texel_live_bytes[si]-=it->first.bytes;it=map.erase(it);++texel_evictions;}else ++it;}
     if(all || texel_hole_bytes[si]>8ull*1024*1024){for(auto &e:map)vkDestroyBufferView(cfg.device,e.second.view,nullptr);map.clear();texel_arena[si].release();texel_hole_bytes[si]=texel_live_bytes[si]=0;}
 }
 // [DOOM] A written storage range that pending GPU results only partly cover: start from guest memory and copy the pending parts
@@ -4625,7 +4632,7 @@ void begin_submission(){
     const int64_t limit=std::max<int64_t>(conf().budget-std::min<int64_t>(want_room,conf().sub_bytes),conf().budget/2);want_room=0;
     if(owned_bytes<=limit && scan_only<=conf().scan_budget)return;
     std::vector<std::pair<std::pair<uint64_t,uint64_t>,uint64_t>> order;order.reserve(owned.size());
-    for(auto &e:owned){const Owned &o=e.second;if(o.last_exact && o.last_exact+conf().keep>=slot_serial)continue;order.push_back({{o.last_exact,o.last_use},e.first});}
+    for(auto &e:owned){const Owned &o=e.second;if(o.last_exact && o.last_exact+chunk::scaled(conf().keep)>=slot_serial)continue;order.push_back({{o.last_exact,o.last_use},e.first});}
     std::sort(order.begin(),order.end());
     for(auto &e:order){if(owned_bytes<=limit && scan_only<=conf().scan_budget)break;auto it=owned.find(e.second);if(it==owned.end())continue;
         const bool scan=!it->second.last_exact;if(owned_bytes<=limit && !scan)continue;   // only the scan budget is over: evict scan-only ones
@@ -6529,7 +6536,8 @@ void chunk_mid_check(){
     const uint64_t spent=chunk::acc_ns+(now-chunk::t0);
     if(spent<uint64_t(chunk::us)*1000u){++chunk::budget_short;return;}
     if(open && chunk::open_extra_us>0 && spent<uint64_t(chunk::us+chunk::open_extra_us)*1000u){++chunk::open_short;return;}   // [ETERNAL] an open pass is not worth ending yet
-    const Slot &next=ring_slot(1);if(next.pending && vkGetFenceStatus(cfg.device,next.fence)!=VK_SUCCESS){++chunk::not_ready;return;}
+    if(now<chunk::next_try)return;   // [ETERNAL] the oldest slot was busy a moment ago: a fence query per 32 draws is a syscall each
+    const Slot &next=ring_slot(1);if(next.pending && vkGetFenceStatus(cfg.device,next.fence)!=VK_SUCCESS){++chunk::not_ready;chunk::next_try=now+200000;return;}
     if(open)++chunk::mid_open;
     {SiteScope site(SITE_CHUNK);submit_slots(false);}chunk::seen_submits=perf.submits;chunk::acc_ns=0;chunk::t0=timing_clock();chunk::was_open=false;++chunk::mid_cuts;
 }
@@ -6756,14 +6764,14 @@ extern "C" int xbg_game_initialize(const xbg_game_config *c,char *error,size_t b
     // DM_GFX_CHUNK_MID: 1 = mid-submit cuts with forced checks every 32 draws, N > 1 = every N, unset / 0 = off (also off without chunks);
     // DM_GFX_SUBMIT_CHUNK_US: translation budget of a chunk, 0 = one submission per present; DM_GFX_CHUNK_OPEN_US [ETERNAL]: extra budget
     // before a cut may end an open render pass. Read here, before any slot is used, and fixed for the session. DOOM defaults since 31.10
-    // (round 1 A/B, heavy windows 38.3 -> 40.9 fps, frame 26.1 -> 24.4 ms): 1000 us + mid-submit cuts + 3 slots; the former Eternal
+    // (round 1 A/B, heavy windows 38.3 -> 40.9 fps, frame 26.1 -> 24.4 ms): DOOM: 1000 us + mid-submit cuts + 3 slots (Eternal: 4000 us, see the top of the ring block); the former Eternal
     // behaviour is DM_GFX_SUBMIT_CHUNK_US=2000 DM_GFX_CHUNK_MID=0 DM_GFX_SLOTS=2.
-    {const char *e=getenv("DM_GFX_SUBMIT_CHUNK_US"),*oe=getenv("DM_GFX_CHUNK_OPEN_US");chunk::us=e?atoll(e):1000;chunk::open_extra_us=oe?std::max(0ll,atoll(oe)):0;
+    {const char *e=getenv("DM_GFX_SUBMIT_CHUNK_US"),*oe=getenv("DM_GFX_CHUNK_OPEN_US");chunk::us=e?atoll(e):4000;chunk::open_extra_us=oe?std::max(0ll,atoll(oe)):0;
      const char *sv=getenv("DM_GFX_SLOTS"),*mv=getenv("DM_GFX_CHUNK_MID");const int sn=sv?atoi(sv):3,mn=mv?atoi(mv):1;
      slot_count=sn>=3?3:2;chunk::mid=chunk::us>0 && mn>0?(mn==1?32u:unsigned(mn)):0;
      {const char *dv=getenv("DM_GFX_CHUNK_DIAG");chunk::diag=dv&&*dv?atoi(dv)!=0:chunk::us>0;}
      chunk::max_ticks=properties.limits.timestampPeriod>0?uint64_t(1e9/properties.limits.timestampPeriod):0;
-     chunk::acc_ns=chunk::seen_submits=chunk::seen_draws=chunk::t0=0;chunk::was_open=false;
+     chunk::acc_ns=chunk::seen_submits=chunk::seen_draws=chunk::t0=chunk::next_try=0;chunk::subs_ema=4;chunk::frame_serial=0;chunk::was_open=false;
      chunk::next_serial=chunk::last_end=chunk::busy_ticks=0;for(auto &sp:chunk::spans)sp=chunk::Span{};
      chunk::mid_cuts=chunk::end_cuts=chunk::not_ready=chunk::checks=chunk::budget_short=chunk::open_short=chunk::mid_open=chunk::guest_submits=chunk::guest_ns=chunk::guest_max_ns=chunk::rebases=chunk::bad_spans=0;
      char cuts[128];if(chunk::us<=0)snprintf(cuts,sizeof cuts,"chunks off (one submit per present)");else if(chunk::mid)snprintf(cuts,sizeof cuts,"chunk %lld us, mid-submit cuts at pass ends or every %u draws, open pass +%lld us",chunk::us,chunk::mid,chunk::open_extra_us);else snprintf(cuts,sizeof cuts,"chunk %lld us, cuts at guest-submit ends",chunk::us);
