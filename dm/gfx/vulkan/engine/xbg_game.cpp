@@ -807,10 +807,8 @@ void drain(){if(!worker)return;{std::lock_guard<std::mutex> l(mu);stop=true;}cv.
 // The outermost site wins, except that a ring wrap in recording_slot is always counted as ring.
 enum SyncSite{SITE_OTHER,SITE_RING,SITE_PRESENT,SITE_EVENT,SITE_ARENA,SITE_GPU_SYNC,SITE_COMPLETE,SITE_POLL,SITE_LEGACY_WAIT,SITE_CHUNK,SITE_COUNT};   // SITE_CHUNK: DM_GFX_CHUNK_MID cuts
 int sync_site=SITE_OTHER;uint64_t block_ns[SITE_COUNT],block_calls[SITE_COUNT],submit_by[SITE_COUNT],legacy_wait_ns=0;
-// [ETERNAL gpu-sync] DM_GFX_SLOTS (read once): command-slot ring depth. The ring is 2 deep by construction (slot_index^1 as "the other slot", pools[2],
-// desc_memo_slot[2], memo_pinned[2], Mirror::tex[2], cross-slot pending views and guards): a deeper ring needs all of those generalised, so any other
-// value is logged and ignored. The cost of the depth is visible in NVN PERF ring (fence waits for a slot to be reused) and poolreset.
-unsigned ring_depth_note(){static unsigned d=0;if(!d){d=2;const char *e=getenv("DM_GFX_SLOTS");const int want=e && *e?atoi(e):2;xbg_logf("NVN command-slot ring depth=%u (DM_GFX_SLOTS=%s%s)",d,e && *e?e:"unset",want!=2?": only depth 2 is supported by this build, ignored":"");}return d;}
+// [ETERNAL gpu-sync] Command-slot ring depth as configured by the round-1 ring (DM_GFX_SLOTS, slot_count; see ring_slot): only reported here.
+unsigned ring_depth_note(){return slot_count;}
 void fold_completion_wait_stats(){
     // 调用者持 engine；ns/calls 在同一 completion 小锁下成对取清，快返路径不写普通统计。
     // Caller holds engine; take/reset ns and calls as a pair under completion's lock, never writing plain counters on a lock-free return.
