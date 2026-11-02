@@ -5786,9 +5786,44 @@ void lrz_touch_before(const Pass &p,VkCommandBuffer cmd){
     lrz_prev_serial=dim->source.serial;
 }
 void begin_pass(Pass &p,Commands &c){lrz_touch_before(p,c.command);pass_prof_begin(p,c.command);VkRenderPassBeginInfo b{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};b.renderPass=p.pass;b.framebuffer=p.framebuffer;b.renderArea.extent={p.width,p.height};vkCmdBeginRenderPass(c.command,&b,VK_SUBPASS_CONTENTS_INLINE);}
+// [ETERNAL] DM_GFX_HOLES_FIX (bit mask, default 0 = off; level holes, walls / floor missing from the shading passes): bit 1 = the
+// polygon-offset enable of NVN is a per-primitive-class mask (POINT 1 / LINE 2 / FILL 4); the translation turned depth bias on for
+// any non-zero mask, also when only the point / line bit was set and the draw fills triangles. With the bit set the bias is enabled
+// only when the bit of the draw's own polygon mode is set (the way the hardware / GL do), so a pre-pass pipeline and the EQUAL
+// shading pipelines of the same geometry cannot differ by a stray bias that the GS-less pre-pass then shows as holes.
+inline int holes_fix(){static const int v=[]{const char *e=getenv("DM_GFX_HOLES_FIX");const int x=e?int(strtol(e,nullptr,0)):0;xbg_logf("NVN DM_GFX_HOLES_FIX=%#x (bit 1: depth bias enable follows the polygon mode's own offset bit)",x);return x;}();return v;}
+inline bool bias_effective(){const uint32_t e=state.poly.offset_en;if(!(holes_fix()&1))return e!=0;return (e&(state.poly.mode==2?4u:state.poly.mode==1?2u:1u))!=0;}
+// [ETERNAL] The raster / depth / stencil state of a draw on one line, for the capture (DRAW / PASS lines) and the pstat "what": one
+// capture then shows what differs between the depth pre-pass draws and the forward (EQUAL) draws. Keys are short, no spaces inside values.
+std::string raster_diag(){char b[960];const ds_st &d=state.ds;const tex_t *dp=state.rt.depth;
+    snprintf(b,sizeof b,"polyMode=%u offsetEn=%#x biasEn=%u bias=%g/%g/%g depthClamp=%u clampEff=%u depthBounds=%u[%g,%g] zRange=%g,%g discard=%u depthFmt=%#x depth=%llu dtest=%u dwrite=%u dfunc=%u cull=%u front=%u a2c=%u cmask=%#x blend=%#x nrt=%d "
+        "sten=%u sref=%u/%u scmask=%#x/%#x swmask=%#x/%#x sfunc=%u/%u sfail=%u/%u szfail=%u/%u szpass=%u/%u",
+        unsigned(state.poly.mode),unsigned(state.poly.offset_en),unsigned(bias_effective()),state.bias[0],state.bias[1],state.bias[2],unsigned(state.depth_clamp),unsigned(state.depth_clamp && cfg.enabled_core.depthClamp),
+        unsigned(state.bounds.enable),double(state.bounds.minimum),double(state.bounds.maximum),double(state.viewport.minDepth),double(state.viewport.maxDepth),unsigned(state.rast_discard),dp?unsigned(dp->d.format):0u,dp?(unsigned long long)dp->serial:0ull,
+        unsigned(d.dt),unsigned(d.dw),unsigned(d.df),unsigned(state.poly.cull),unsigned(state.poly.front),unsigned(state.ms.a2c),state.mask.mask,unsigned(state.color.blend_en),state.rt.n,
+        unsigned(d.st),state.stencil_ref[0],state.stencil_ref[1],state.stencil_compare[0],state.stencil_compare[1],state.stencil_write[0],state.stencil_write[1],unsigned(d.sf_f),unsigned(d.sf_b),unsigned(d.fail_f),unsigned(d.fail_b),unsigned(d.zfail_f),unsigned(d.zfail_b),unsigned(d.zpass_f),unsigned(d.zpass_b));
+    return b;}
+// Short form of raster_diag() without spaces, appended to the pstat "what" (one token: the report scripts split on spaces).
+std::string raster_brief(){char b[256];const ds_st &d=state.ds;const tex_t *dp=state.rt.depth;
+    snprintf(b,sizeof b,"rs{po=%u/%u/%g,%g,%g;dc=%u;db=%u;zr=%g-%g;dis=%u;df=%#x;dt=%u%u%u;st=%u;cu=%u%u;a2c=%u}",unsigned(state.poly.offset_en),unsigned(bias_effective()),state.bias[0],state.bias[1],state.bias[2],unsigned(state.depth_clamp),unsigned(state.bounds.enable),
+        double(state.viewport.minDepth),double(state.viewport.maxDepth),unsigned(state.rast_discard),dp?unsigned(dp->d.format):0u,unsigned(d.dt),unsigned(d.dw),unsigned(d.df),unsigned(d.st),unsigned(state.poly.cull),unsigned(state.poly.front),unsigned(state.ms.a2c));
+    return b;}
+// [ETERNAL] vertex input numeric class (shader: 0 float, 1 sint, 2 uint, from the SPIR-V input types) against the bound attribute
+// format (float / unorm / snorm / scaled -> 0, SINT -> 1, UINT -> 2). A mismatch is undefined in Vulkan (Adreno reads the raw bits
+// as the other class: garbage positions, i.e. stray / missing triangles). Logged once per (vs key, location); nothing is changed.
+inline int vk_attr_class(VkFormat f){switch(f){
+    case VK_FORMAT_R8_UINT:case VK_FORMAT_R8G8_UINT:case VK_FORMAT_R8G8B8_UINT:case VK_FORMAT_R8G8B8A8_UINT:case VK_FORMAT_R16_UINT:case VK_FORMAT_R16G16_UINT:case VK_FORMAT_R16G16B16_UINT:case VK_FORMAT_R16G16B16A16_UINT:
+    case VK_FORMAT_R32_UINT:case VK_FORMAT_R32G32_UINT:case VK_FORMAT_R32G32B32_UINT:case VK_FORMAT_R32G32B32A32_UINT:case VK_FORMAT_A2B10G10R10_UINT_PACK32:case VK_FORMAT_A2R10G10B10_UINT_PACK32:return 2;
+    case VK_FORMAT_R8_SINT:case VK_FORMAT_R8G8_SINT:case VK_FORMAT_R8G8B8_SINT:case VK_FORMAT_R8G8B8A8_SINT:case VK_FORMAT_R16_SINT:case VK_FORMAT_R16G16_SINT:case VK_FORMAT_R16G16B16_SINT:case VK_FORMAT_R16G16B16A16_SINT:
+    case VK_FORMAT_R32_SINT:case VK_FORMAT_R32G32_SINT:case VK_FORMAT_R32G32B32_SINT:case VK_FORMAT_R32G32B32A32_SINT:case VK_FORMAT_A2B10G10R10_SINT_PACK32:case VK_FORMAT_A2R10G10B10_SINT_PACK32:return 1;
+    default:return 0;}}
+void attr_class_mismatch(const Shader &vs,uint32_t loc,uint32_t shader_class,unsigned nvn_fmt,VkFormat f,int format_class){
+    static std::unordered_set<std::string> seen;static const char *const names[3]={"float","sint","uint"};
+    if(!seen.insert(vs.key+":"+std::to_string(loc)).second)return;
+    xbg_logf("NVN vertex input class mismatch: vs=%s location=%u shader=%s attribute=%s (nvn format %u, vk %u): undefined in Vulkan, the bits are read as the other class (%zu pairs so far)",vs.key.c_str(),loc,names[shader_class%3],names[format_class%3],nvn_fmt,unsigned(f),seen.size());}
 void capture_pass(Pass &pass,const char *phase="post-draw"){
     if(!capture.active)return;
-    capture_log("PASS width=%u height=%u samples=%u viewport=%g,%g,%g,%g scissor=%d,%d,%u,%u mask=%#x blendEnable=%#x cull=%u front=%u depthTest=%u depthWrite=%u depthFunc=%u stencil=%u",pass.width,pass.height,unsigned(pass.samples),state.viewport.x,state.viewport.y,state.viewport.width,state.viewport.height,state.scissor.offset.x,state.scissor.offset.y,state.scissor.extent.width,state.scissor.extent.height,state.mask.mask,state.color.blend_en,state.poly.cull,state.poly.front,unsigned(state.ds.dt),unsigned(state.ds.dw),unsigned(state.ds.df),unsigned(state.ds.st));
+    capture_log("PASS width=%u height=%u samples=%u viewport=%g,%g,%g,%g scissor=%d,%d,%u,%u mask=%#x blendEnable=%#x cull=%u front=%u depthTest=%u depthWrite=%u depthFunc=%u stencil=%u %s",pass.width,pass.height,unsigned(pass.samples),state.viewport.x,state.viewport.y,state.viewport.width,state.viewport.height,state.scissor.offset.x,state.scissor.offset.y,state.scissor.extent.width,state.scissor.extent.height,state.mask.mask,state.color.blend_en,state.poly.cull,state.poly.front,unsigned(state.ds.dt),unsigned(state.ds.dw),unsigned(state.ds.df),unsigned(state.ds.st),raster_diag().c_str());
     if(state.ds.st)capture_log("STENCIL front func=%u fail=%u zfail=%u zpass=%u ref=%u cmask=%#x wmask=%#x back func=%u fail=%u zfail=%u zpass=%u ref=%u cmask=%#x wmask=%#x cull=%u frontFace=%u",unsigned(state.ds.sf_f),unsigned(state.ds.fail_f),unsigned(state.ds.zfail_f),unsigned(state.ds.zpass_f),state.stencil_ref[0],state.stencil_compare[0],state.stencil_write[0],unsigned(state.ds.sf_b),unsigned(state.ds.fail_b),unsigned(state.ds.zfail_b),unsigned(state.ds.zpass_b),state.stencil_ref[1],state.stencil_compare[1],state.stencil_write[1],unsigned(state.poly.cull),unsigned(state.poly.front));
     {const blend_st &b0=state.blend[0];capture_log("BLEND rt0 en=%u src_rgb=%u dst_rgb=%u src_a=%u dst_a=%u eq_rgb=%u eq_a=%u mask0=%#x color=%g,%g,%g,%g alpha_func=%u",unsigned(state.color.blend_en&1),unsigned(b0.src_rgb),unsigned(b0.dst_rgb),unsigned(b0.src_a),unsigned(b0.dst_a),unsigned(b0.eq_rgb),unsigned(b0.eq_a),unsigned(state.mask.mask&15),state.blend_color[0],state.blend_color[1],state.blend_color[2],state.blend_color[3],unsigned(state.color.alpha_func));}
     for(int index=0;index<9;index++){
@@ -6037,7 +6072,28 @@ std::unordered_map<uint64_t,GsBypassRec> gs_bypass;uint64_t gs_bypass_hits=0,gs_
 // DM_GFX_GSCULL_BYPASS=2 also draws the depth-only culling pre-pass draws (no fragment shader) without their geometry shader: the
 // GS only passes gl_in[].gl_Position through for the triangles its tests keep, so every triangle reaches the depth buffer (level
 // holes 30.10: floors / walls missing from the pre-pass depth, so the shading passes' EQUAL test dropped them too).
-inline int gs_bypass_mode(){static const int m=[]{const char *e=getenv("DM_GFX_GSCULL_BYPASS");const int v=e?atoi(e):0;if(v)xbg_logf("NVN DM_GFX_GSCULL_BYPASS=%d: shading passes draw the pre-pass index lists%s",v,v>=2?"; depth-only pre-pass draws run without the culling GS":"");return v;}();return m;}
+// [ETERNAL] Compiled-in default 3 for Eternal (the audit 02.11: every culling GS in the pack is a pure filter and mode 3 pairs 97-98% of the
+// draws, without it 45-55% of the level holes stay); DM_GFX_GSCULL_BYPASS=0 still turns it off. Other games keep 0.
+inline int gs_bypass_mode(){static const int m=[]{const char *e=getenv("DM_GFX_GSCULL_BYPASS");
+#ifdef DM_GAME_ETERNAL
+    const int def=3;
+#else
+    const int def=0;
+#endif
+    const int v=e?atoi(e):def;xbg_logf("NVN DM_GFX_GSCULL_BYPASS=%d (%s): %s",v,e?"env":"default",v?(v>=2?"shading passes draw the pre-pass index lists; depth-only pre-pass draws run without the culling GS":"shading passes draw the pre-pass index lists"):"off");return v;}();return m;}
+// [ETERNAL] DM_GFX_BYPASS_STRICT (default 1; 0 = the former behaviour): a bypass record from an earlier present is a miss, not a hit. The
+// record address is a slot in the game's storage buffer, which belongs to another object once the frame has moved on (the audit saw no
+// stale hit: this only guards it). Records are also dropped when a memory pool is deleted (level unload), applied at the next frame.
+inline bool gs_bypass_strict(){static const bool v=[]{const char *e=getenv("DM_GFX_BYPASS_STRICT");const bool x=e?atoi(e)!=0:true;xbg_logf("NVN DM_GFX_BYPASS_STRICT=%d",int(x));return x;}();return v;}
+uint64_t gs_bypass_frame=UINT64_MAX;std::atomic<bool> gs_bypass_clear_req{false};   // frame of the newest record; pool deletion asks for a clear (any thread, under the engine mutex)
+// Misses (no record, or a stale one): one line per vs/ps pair for the frame that just ended, the first 8 per pair then one per 300 frames.
+struct BypassMissLog{uint64_t frame=UINT64_MAX,n=0,stale=0,total=0,rec=0,last=0;unsigned logged=0;};
+std::unordered_map<std::string,BypassMissLog> gs_bypass_miss_log;
+void gs_bypass_note_miss(bool stale,uint64_t record,const Shader *vs,const Shader *ps){
+    const uint64_t fr=stats.presents.load();std::string k=(vs?vs->key.substr(0,8):std::string("-"))+"/"+(ps?ps->key.substr(0,8):std::string("-"));BypassMissLog &m=gs_bypass_miss_log[k];
+    if(m.frame!=fr){if(m.n && (m.logged<8 || fr>=m.last+300)){++m.logged;m.last=fr;xbg_logf("NVN GS-cull bypass miss: vs/ps %s: %llu indexed indirect draws in frame %llu without a usable pre-pass record (%llu stale), %llu so far, e.g. record %#llx (%llu hits, %llu records)",k.c_str(),(unsigned long long)m.n,(unsigned long long)m.frame,(unsigned long long)m.stale,(unsigned long long)m.total,(unsigned long long)m.rec,(unsigned long long)gs_bypass_hits,(unsigned long long)gs_bypass_records);}
+        m.frame=fr;m.n=m.stale=0;m.rec=record;}
+    ++m.n;++m.total;if(stale)++m.stale;}
 inline bool gs_bypass_on(){return gs_bypass_mode()>0;}
 void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instances=1,uint32_t first_instance=0,const GpuIndirect *gi=nullptr){
     if(missing_program){if(!(missing_program_skips++&(missing_program_skips-1)))xbg_logf("draws/dispatches skipped for missing shader bundles: %llu",(unsigned long long)missing_program_skips);return;}
@@ -6059,6 +6115,7 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
             state.shader[3] && s0.address?int(overlaps_pending(at,20)):-1);}
     if(gs_bypass_on() && !gi && indexed && state.shader[3] && gscull_key(state.shader[3]->key)){const NVNbufferRange &u=state.ub[2][1],&s0=state.sb[2][0];
         if(u.address && s0.address && u.size>=8){const uint32_t obj=reinterpret_cast<const uint32_t*>(uintptr_t(u.address))[1]&16383u;
+            {const uint64_t fr=stats.presents.load();if(fr!=gs_bypass_frame){if(gs_bypass_clear_req.exchange(false) || gs_bypass.size()>65536)gs_bypass.clear();gs_bypass_frame=fr;}}   // frame boundary: apply a pending unload clear
             GsBypassRec &r=gs_bypass[s0.address+uint64_t(obj)*20];r.ibuf=indexed->ibuf;r.itype=indexed->itype;r.count=count;r.base_vertex=indexed->base_vertex;r.serial=stats.draws.load();r.frame=stats.presents.load();++gs_bypass_records;}
         // mode 3 also drops it from pre-pass draws with a fragment shader (alpha-tested: grates, stairs): the culling GSs copy their
         // varyings through unchanged (1899be72: in locations 2 / 3 -> out 2 / 3, position from gl_in), so the VS outputs feed the PS directly
@@ -6089,7 +6146,7 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
         quad_indexed={triangles.primitive,triangles.index_type,triangles.count,triangles.base_vertex,triangles.base_instance,triangles.instances,triangles.index_address};
         prim=4;first=0;count=triangles.count;indexed=&quad_indexed;
     }
-    if(capture_begin("draw",stats.presents,state.shader[0]->key.c_str(),state.shader[4]?state.shader[4]->key.c_str():nullptr))capture_log("DRAW number=%llu vs=%s ps=%s prim=%d first=%d count=%d indexed=%u instances=%u baseInstance=%u baseVertex=%d",(unsigned long long)stats.draws.load(),state.shader[0]->key.c_str(),state.shader[4]?state.shader[4]->key.c_str():"none",prim,first,count,indexed!=nullptr,indexed?indexed->instances:instances,indexed?indexed->base_instance:first_instance,indexed?indexed->base_vertex:0);
+    if(capture_begin("draw",stats.presents,state.shader[0]->key.c_str(),state.shader[4]?state.shader[4]->key.c_str():nullptr))capture_log("DRAW number=%llu vs=%s ps=%s prim=%d first=%d count=%d indexed=%u instances=%u baseInstance=%u baseVertex=%d gs=%s %s",(unsigned long long)stats.draws.load(),state.shader[0]->key.c_str(),state.shader[4]?state.shader[4]->key.c_str():"none",prim,first,count,indexed!=nullptr,indexed?indexed->instances:instances,indexed?indexed->base_instance:first_instance,indexed?indexed->base_vertex:0,(state.shader[3]?state.shader[3]->key:gs_passthru.saved?"dropped:"+gs_passthru.saved->key:std::string("none")).c_str(),raster_diag().c_str());
     double ui_uy=0,ui_vs=1;g_ui_moff=0;g_ui_moff_addr=0;
     if(g_ui_rect_fn && orig_count==4 && state.shader[0]->inputs.size()==2 && state.stream[0].stride==20){double uh=1;g_ui_rect_fn(&ui_uy,&uh);
         if(uh>0 && uh<1){if(ui_cover_all(uh))ui_vs=1/uh;else if(ui_uy>0){auto u=state.ub[0][0];if(u.address && u.size>=64 && u.size<=4096){g_ui_moff=2*ui_uy;g_ui_moff_addr=u.address;}}}
@@ -6117,7 +6174,7 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
             if(capture.active)capture_log("ATTRIBUTE location=%u constant=zero class=%u binding=%d",loc,cls,zero_binding);
             continue;
         }
-        need(a.stream<16,"Vertex stream out of bounds");VkFormat fmt=format(a.fmt);const VkFormatProperties &fp=format_properties(fmt);need(fp.bufferFeatures&VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT,"Vertex format unsupported");need(state.stream[a.stream].divisor<=1,"Instance divisor >1 unsupported");attributes.push_back({loc,a.stream,fmt,a.offset});binding_slots[a.stream]={a.stream,state.stream[a.stream].stride,state.stream[a.stream].divisor?VK_VERTEX_INPUT_RATE_INSTANCE:VK_VERTEX_INPUT_RATE_VERTEX};binding_used|=1u<<a.stream;if(capture.active)capture_log("ATTRIBUTE location=%u stream=%u format=%u vk=%u offset=%u stride=%u divisor=%u",loc,a.stream,a.fmt,unsigned(fmt),a.offset,state.stream[a.stream].stride,state.stream[a.stream].divisor);
+        need(a.stream<16,"Vertex stream out of bounds");VkFormat fmt=format(a.fmt);{const int fc=vk_attr_class(fmt);const uint32_t sc=state.shader[0]->input_classes[input];if(uint32_t(fc)!=sc)attr_class_mismatch(*state.shader[0],loc,sc,unsigned(a.fmt),fmt,fc);}const VkFormatProperties &fp=format_properties(fmt);need(fp.bufferFeatures&VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT,"Vertex format unsupported");need(state.stream[a.stream].divisor<=1,"Instance divisor >1 unsupported");attributes.push_back({loc,a.stream,fmt,a.offset});binding_slots[a.stream]={a.stream,state.stream[a.stream].stride,state.stream[a.stream].divisor?VK_VERTEX_INPUT_RATE_INSTANCE:VK_VERTEX_INPUT_RATE_VERTEX};binding_used|=1u<<a.stream;if(capture.active)capture_log("ATTRIBUTE location=%u stream=%u format=%u vk=%u offset=%u stride=%u divisor=%u",loc,a.stream,a.fmt,unsigned(fmt),a.offset,state.stream[a.stream].stride,state.stream[a.stream].divisor);
     }
     static std::vector<VkVertexInputBindingDescription> bindings;bindings.clear();for(uint32_t i=0;i<16;i++)if(binding_used&(1u<<i))bindings.push_back(binding_slots[i]);   // ascending binding order, as the former std::map
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};vi.vertexBindingDescriptionCount=bindings.size();vi.pVertexBindingDescriptions=bindings.data();vi.vertexAttributeDescriptionCount=attributes.size();vi.pVertexAttributeDescriptions=attributes.data();
@@ -6131,7 +6188,7 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
     ia.primitiveRestartEnable=state.restart_eff;
     VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};vp.viewportCount=vp.scissorCount=1;
     VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};rs.polygonMode=state.poly.mode==2?VK_POLYGON_MODE_FILL:state.poly.mode==1?VK_POLYGON_MODE_LINE:VK_POLYGON_MODE_POINT;need(rs.polygonMode==VK_POLYGON_MODE_FILL || cfg.enabled_core.fillModeNonSolid,"Non-solid polygon mode disabled");rs.cullMode=state.poly.cull;static const bool front_flip=[]{const char *e=getenv("DM_GFX_FRONT_FLIP");bool v=e && atoi(e);xbg_logf("NVN DM_GFX_FRONT_FLIP=%d",int(v));return v;}();   /* [ETERNAL] A/B: front face inverted (GL clip-control UPPER_LEFT semantics) */
-    rs.frontFace=((state.poly.front!=0)!=taafix::lower_left())!=front_flip?VK_FRONT_FACE_COUNTER_CLOCKWISE:VK_FRONT_FACE_CLOCKWISE;rs.lineWidth=1;rs.depthBiasEnable=state.poly.offset_en!=0;rs.depthBiasConstantFactor=state.bias[1]*(state.rt.depth && state.rt.depth->d.format==0x32 && depth16_as_d24?256.0f:1.0f);
+    rs.frontFace=((state.poly.front!=0)!=taafix::lower_left())!=front_flip?VK_FRONT_FACE_COUNTER_CLOCKWISE:VK_FRONT_FACE_CLOCKWISE;rs.lineWidth=1;rs.depthBiasEnable=bias_effective();   /* [ETERNAL] DM_GFX_HOLES_FIX bit 1: the enable bit of the polygon mode in use (default: any bit) */rs.depthBiasConstantFactor=state.bias[1]*(state.rt.depth && state.rt.depth->d.format==0x32 && depth16_as_d24?256.0f:1.0f);
     if(state.depth_clamp){if(cfg.enabled_core.depthClamp)rs.depthClampEnable=VK_TRUE;else{static bool noted=false;if(!noted){noted=true;xbg_logf("NVN depth clamp requested but depthClamp feature disabled: clipped instead");}}}
     rs.rasterizerDiscardEnable=state.rast_discard;
     rs.depthBiasSlopeFactor=state.bias[0];rs.depthBiasClamp=state.bias[2];need(!rs.depthBiasClamp || cfg.enabled_core.depthBiasClamp,"Depth bias clamp disabled");   // constant bias units: 2^-16 for D16, 2^-24 for the X8_D24 stand-in; slope and clamp do not depend on the format
@@ -6177,7 +6234,7 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
                 if(pstat_env && pstat_done.insert(v[i].first).second)pstat_log(v[i].first,v[i].second.what.c_str());}
             pstat_use.clear();};
         if(fr>=w0 && fr<w0+len){if(pstat_win!=w0){if(pstat_win!=UINT64_MAX && !pstat_logged && !pstat_use.empty())flush(pstat_win);pstat_win=w0;pstat_logged=false;pstat_use.clear();}
-            auto &u=pstat_use[pipeline.pipeline];++u.draws;if(u.what.empty())u.what=pstat_what()+" "+std::to_string(p.width)+"x"+std::to_string(p.height);}
+            auto &u=pstat_use[pipeline.pipeline];++u.draws;if(u.what.empty())u.what=pstat_what()+" "+std::to_string(p.width)+"x"+std::to_string(p.height)+" "+raster_brief();}
         else if(fr>=w0+len && !pstat_logged && pstat_win==w0)flush(w0);}
     DRAW_MARK(4);   // [perf4] section boundary (DM_GFX_DRAW_PROFILE): time since the previous mark goes to section 4-1
     // Buffer copies precede the draw; original guest layout remains unchanged.
@@ -6881,11 +6938,11 @@ void execute_indirect(const xbg_indirect &p,bool single){preflight_cpu_reads();
     if(gs_bypass_on() && single && p.index_type>0){uint64_t a0=0;xbg_draw_indirect_address(p.arguments,0,p.stride,p.index_type,&a0);auto it=gs_bypass.find(a0);
         // [ETERNAL] how the shading passes' records resolve: from this frame's pre-pass, from an older frame's (the slot may belong to
         // another object now), or not at all (drawn from the record on the GPU, which the dropped culling GS no longer writes)
-        { const bool hit=it!=gs_bypass.end() && it->second.count>0, stale=hit && it->second.frame!=stats.presents.load();
-          if(stale && !((++gs_bypass_stale)&(gs_bypass_stale-1)))xbg_logf("NVN GS-cull bypass: %llu indirect draws resolved from an older frame's pre-pass (record %#llx from frame %llu, now %llu; %llu hits, %llu misses)",(unsigned long long)gs_bypass_stale,(unsigned long long)a0,(unsigned long long)it->second.frame,(unsigned long long)stats.presents.load(),(unsigned long long)gs_bypass_hits,(unsigned long long)gs_bypass_miss);
-          if(!hit && !((++gs_bypass_miss)&(gs_bypass_miss-1)))xbg_logf("NVN GS-cull bypass: %llu indexed indirect draws with no pre-pass record (record %#llx, vs %.8s ps %.8s; %llu hits, %llu stale)",(unsigned long long)gs_bypass_miss,(unsigned long long)a0,state.shader[0]?state.shader[0]->key.c_str():"-",state.shader[4]?state.shader[4]->key.c_str():"-",(unsigned long long)gs_bypass_hits,(unsigned long long)gs_bypass_stale); }
-        if(it!=gs_bypass.end() && it->second.count>0){const GsBypassRec &r=it->second;p_draw_idx full{p.primitive,r.itype,r.count,r.base_vertex,0,1,r.ibuf};
-            if(!((++gs_bypass_hits)&(gs_bypass_hits-1)))xbg_logf("NVN GS-cull bypass: %llu indirect draws drawn from the pre-pass lists (%llu records; last count %d)",(unsigned long long)gs_bypass_hits,(unsigned long long)gs_bypass_records,r.count);
+        const uint64_t now=stats.presents.load();const bool have=it!=gs_bypass.end() && it->second.count>0,stale=have && it->second.frame!=now,use=have && !(stale && gs_bypass_strict());
+        if(stale){++gs_bypass_stale;if(!(gs_bypass_stale&(gs_bypass_stale-1)))xbg_logf("NVN GS-cull bypass: %llu indirect draws met an older frame's pre-pass record (record %#llx from frame %llu, now %llu; %s; %llu hits, %llu misses)",(unsigned long long)gs_bypass_stale,(unsigned long long)a0,(unsigned long long)it->second.frame,(unsigned long long)now,gs_bypass_strict()?"treated as a miss":"used anyway",(unsigned long long)gs_bypass_hits,(unsigned long long)gs_bypass_miss);}
+        if(!use){++gs_bypass_miss;gs_bypass_note_miss(stale,a0,state.shader[0],state.shader[4]);}
+        if(use){const GsBypassRec &r=it->second;p_draw_idx full{p.primitive,r.itype,r.count,r.base_vertex,0,1,r.ibuf};
+            ++gs_bypass_hits;if(!(gs_bypass_hits&(gs_bypass_hits-1)))xbg_logf("NVN GS-cull bypass: %llu indirect draws drawn from the pre-pass lists (%llu records; last count %d)",(unsigned long long)gs_bypass_hits,(unsigned long long)gs_bypass_records,r.count);
             draw(p.primitive,0,r.count,&full);return;}}
     if(gs_bypass_on() && !single && p.index_type>0){   // [ETERNAL] multi-draw over records the dropped culling GS used to fill?
         static uint64_t mdi=0,mdi_gs=0;uint64_t a0=0;xbg_draw_indirect_address(p.arguments,0,p.stride,p.index_type,&a0);++mdi;
@@ -7218,6 +7275,7 @@ extern "C" int xbg_game_initialize(const xbg_game_config *c,char *error,size_t b
       warm::keep_rewritten=shader_reuse!=0;xbg_logf("NVN shader loads take the warm-up's rewritten SPIR-V=%d (marker gfx-shader-reuse; 2 also rewrites and compares)",shader_reuse);}}
     xbg_module_id_hook=warm::module_id;{std::string lp=warm::list_path();FILE *nw=fopen((lp.substr(0,lp.find_last_of('/'))+"/gfx-no-warm").c_str(),"rb");warm::enabled=!nw;if(nw)fclose(nw);}warm::start();
     wtrack::enabled=false;state=State{};state.color.logic_op=3;state.color.alpha_func=8;for(unsigned i=0;i<8;i++)state.blend[i]={i,2,1,2,1,1,1};stats.reset();timing=XbgCpuTiming(timing_clock);++timing_gen;pipeline_counts={};pipeline_before={};pipeline_tick=0;timing_active=false;timing_first=timing_last=0;live_profile_used=false;descriptor_detail=false;descriptor_timing=XbgDescriptorTiming{};descriptor_root=nullptr;draw_detail=false;draw_timing=XbgDrawTiming{};draw_root=nullptr;completed=0;last_attachment_trace=UINT64_MAX;sampler_mirror_clamp_enabled=VK_FALSE;sampler_minmax_enabled=VK_FALSE;failed=false;error_text[0]=0;initialized=true;
+    (void)holes_fix();(void)gs_bypass_mode();(void)gs_bypass_strict();gs_bypass.clear();gs_bypass_frame=UINT64_MAX;gs_bypass_clear_req=false;gs_bypass_miss_log.clear();   // [ETERNAL] startup log of the hole-hunt switches, fresh bypass records
     {std::string dir=cfg.shader_directory;size_t cut=dir.find_last_of('/');FILE *m=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-sync-submit").c_str(),"rb");bool sync_submit=false;if(m){sync_submit=fgetc(m)=='1';fclose(m);}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-async-pool-reset").c_str(),"rb");poolreset::enabled=false;if(w){poolreset::enabled=fgetc(w)!='0';fclose(w);}else if(const char *e=getenv("DM_GFX_ASYNC_POOL_RESET"))poolreset::enabled=atoi(e)!=0;poolreset::start();xbg_logf("NVN async command pool reset=%d (marker gfx-async-pool-reset)",int(poolreset::enabled));}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-no-bindcache").c_str(),"rb");if(w){bind_cache_enabled=false;fclose(w);}}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-no-imgcache").c_str(),"rb");if(w){img_cache_enabled=false;fclose(w);}}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-pass-profile").c_str(),"rb");if(w){pass_prof_enabled=true;unsigned long long from=0,period=0,count=0;if(fscanf(w,"%llu %llu %llu",&from,&period,&count)>=2){pass_prof_next=from;pass_prof_period=period?period:1;if(count)pass_prof_until=from+count;}fclose(w);}}
     // [perf3] DM_GFX_PASS_PROF="from period count" (dm/env; "1" = 300 600 0): the per-pass GPU timestamp profile of the
     // gfx-pass-profile marker without a file push -- one frame every `period` presents logs NVN GPASS lines (tools/gpass_report.py).
@@ -7359,7 +7417,7 @@ extern "C" void xbg_game_frame_counters(xbg_frame_counters *out){if(out)*out={hu
 extern "C" void xbg_game_set_frame(uint64_t frame){hud::frame.store(frame,std::memory_order_relaxed);}
 extern "C" double xbg_game_gpu_ms(uint64_t frame){const hud::Gpu &g=hud::gpu[frame%64];if(g.frame.load(std::memory_order_acquire)!=frame)return -1;return double(g.ns.load(std::memory_order_acquire))/1e6;}
 static void xbg_legacy_pool_add_now(void *p,size_t n){std::lock_guard<std::recursive_mutex> lock(mutex);need(p&&n,"Invalid NVN pool");pools[uintptr_t(p)]=n;++live_gen;cmd_range_lo=0;cmd_range_bytes=0;auto epoch=provenance.pool(uint64_t(p),true);provenance_log("POOL_ADD mem=%p bytes=%zu epoch=%llu",p,n,epoch);}
-static void xbg_legacy_pool_del_now(void *p){std::lock_guard<std::recursive_mutex> lock(mutex);provenance_log("POOL_DEL mem=%p epoch=%llu",p,provenance.epoch(uint64_t(p)));provenance.pool(uint64_t(p),false);{auto pit=pools.find(uintptr_t(p));if(pit!=pools.end())vcache::drop_pool(uintptr_t(p),pit->second);}pools.erase(uintptr_t(p));++live_gen;cmd_range_lo=0;cmd_range_bytes=0;}
+static void xbg_legacy_pool_del_now(void *p){std::lock_guard<std::recursive_mutex> lock(mutex);gs_bypass_clear_req=true;   /* [ETERNAL] level unload: the bypass records name storage inside pools */provenance_log("POOL_DEL mem=%p epoch=%llu",p,provenance.epoch(uint64_t(p)));provenance.pool(uint64_t(p),false);{auto pit=pools.find(uintptr_t(p));if(pit!=pools.end())vcache::drop_pool(uintptr_t(p),pit->second);}pools.erase(uintptr_t(p));++live_gen;cmd_range_lo=0;cmd_range_bytes=0;}
 static void xbg_register_texture_now(const dpool_t *p,int id,const tex_t *t,const view_t *v){std::lock_guard<std::recursive_mutex> lock(mutex);need(p&&id>=0&&id<p->n&&t,"Invalid texture registration");auto &slot=textures[pool_key(p)][id];if(register_texture_record(slot,*t,v)){++memo_bump[0];note_reg(id);}}
 static void xbg_register_sampler_now(const dpool_t *p,int id,const samp_par *s){std::lock_guard<std::recursive_mutex> lock(mutex);need(p&&id>=0&&id<p->n&&s,"Invalid sampler registration");auto &slot=samplers[pool_key(p)][id];if(memcmp(&slot,s,sizeof(*s))){++memo_epoch;++memo_bump[1];}slot=*s;}
 static void xbg_legacy_tex_release_now(tex_t *t){std::lock_guard<std::recursive_mutex> lock(mutex);if(t){
