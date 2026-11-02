@@ -844,7 +844,7 @@ bool slot_pools_enabled=true,readback_cached=false;
 // samples_report_seen: the game has recorded a samples-passed report (D2R never does: its ~8 pending reports a frame are
 // all timestamps).
 bool heavy_timestamps=false;extern uint64_t pass_fast_hits;   // gfx-heavy-timestamps = '1': timestamp reports end the pass with full barriers, as before
-bool no_occlusion_queries=false,samples_report_seen=false;uint64_t samples_reports=0,samples_reported=0,counter_ops[3]={};extern uint64_t pipeline_fast_hits;extern bool pipe_memo;extern uint64_t pipe_memo_hits,pipe_memo_misses;extern uint64_t snap_front_hits,snap_map_hits,snap_invalidations,snap_invalidated;extern uint64_t snap_fast_skips;extern std::atomic<uint64_t> quad_rewrites,warp_rewrites,ldc_folds,temps_forwarded,nan_minmax_swaps;namespace vcache{extern bool enabled;extern uint64_t hits,hit_bytes,fills,fill_bytes,refills,volatiles,untracked,flushes;size_t live();VkDeviceSize arena_bytes();}   // counter_ops: resets, timestamp reports, samples reports recorded
+bool no_occlusion_queries=false,samples_report_seen=false;uint64_t samples_reports=0,samples_reported=0,counter_ops[3]={};extern uint64_t pipeline_fast_hits;extern bool pipe_memo;extern uint64_t pipe_draw_fast_hits;extern uint64_t pipe_memo_hits,pipe_memo_misses;extern uint64_t snap_front_hits,snap_map_hits,snap_invalidations,snap_invalidated;extern uint64_t snap_fast_skips;extern std::atomic<uint64_t> quad_rewrites,warp_rewrites,ldc_folds,temps_forwarded,nan_minmax_swaps;namespace vcache{extern bool enabled;extern uint64_t hits,hit_bytes,fills,fill_bytes,refills,volatiles,untracked,flushes;size_t live();VkDeviceSize arena_bytes();}   // counter_ops: resets, timestamp reports, samples reports recorded
 // Resident uniform texel copies (texel_acquire, before descriptors()).
 struct TexelKey{uint64_t base,bytes;uint32_t format;bool operator==(const TexelKey &o)const{return base==o.base&&bytes==o.bytes&&format==o.format;}};
 struct TexelKeyHash{size_t operator()(const TexelKey &k)const{uint64_t x=k.base*0x9E3779B97F4A7C15ull^k.bytes*0xC2B2AE3D27D4EB4Full^k.format;x^=x>>29;return size_t(x*0xBF58476D1CE4E5B9ull);}};
@@ -1228,7 +1228,7 @@ void perf_frame(){
     if(shaders_reused || shader_reuse_mismatches){xbg_logf("NVN PERF shader_reuse window reused=%llu mismatches=%llu",(unsigned long long)shaders_reused,(unsigned long long)shader_reuse_mismatches);shaders_reused=shader_reuse_mismatches=0;}
     if(samples_inpass_n){xbg_logf("NVN PERF samples_inpass=%.1f",samples_inpass_n/f);samples_inpass_n=0;}
     if(wb_skip){xbg_logf("NVN PERF wbskip ab=%d skipped=%.1f (%.2fMB)",int(ab_frame_on),wb_skipped/f,wb_skipped_bytes/1048576.0/f);wb_skipped=wb_skipped_bytes=0;}
-    if(pipe_memo){xbg_logf("NVN PERF pipememo ab=%d hits=%.1f misses=%.1f",int(ab_frame_on),pipe_memo_hits/f,pipe_memo_misses/f);pipe_memo_hits=pipe_memo_misses=0;}
+    if(pipe_memo){xbg_logf("NVN PERF pipememo ab=%d hits=%.1f misses=%.1f draw_fast=%.1f",int(ab_frame_on),pipe_memo_hits/f,pipe_memo_misses/f,pipe_draw_fast_hits/f);pipe_memo_hits=pipe_memo_misses=pipe_draw_fast_hits=0;}
     {extern int gs_passthru_on;extern uint64_t gs_passthru_skipped,gs_passthru_kept,memo_simg_hits;extern int memo_simg_on;   // [perf3] per frame
      if(gs_passthru_on>0 || memo_simg_on>0)xbg_logf("NVN PERF perf3 gs_passthru skipped=%.1f kept=%.1f memo_simg hits=%.1f",gs_passthru_skipped/f,gs_passthru_kept/f,memo_simg_hits/f);gs_passthru_skipped=gs_passthru_kept=memo_simg_hits=0;}
     {double gm=perf.gpu_samples?double(perf.gpu_ns)/1e6/f:-1.0,cm=double(perf.submit_cpu_ns)/1e6/f;perf_gpu_ms.store(gm);perf_cpu_ms.store(cm);}
@@ -3069,6 +3069,9 @@ struct PipeMemoKey{const void *shader[5];const void *layout,*pass_def;VkRenderPa
     uint8_t stencil[offsetof(State,copy_stride)-offsetof(State,blend_color)];      // blend_color, bias, stencil compare / write / reference
     uint8_t tail[offsetof(State,count_samples)-offsetof(State,patch_size)];};      // patch_size, bounds, restart, depth_clamp, rast_discard, restart_eff
 PipeMemoKey pipe_memo_key,pipe_memo_next;VkPipeline pipe_memo_pipeline=VK_NULL_HANDLE;bool pipe_memo=false;uint64_t pipe_memo_hits=0,pipe_memo_misses=0;
+// [ETERNAL] DM_GFX_DRAW_FAST (default 1, behaviour-preserving): draw() checks the pipeline memo before building the CreateInfo structs (draw(), 'fast block'); pipe_draw_fast_hits = draws that skipped them.
+uint64_t pipe_draw_fast_hits=0;
+bool draw_fast_enabled(){static const bool v=[]{const char *e=getenv("DM_GFX_DRAW_FAST");const bool on=!e || atoi(e)!=0;xbg_logf("NVN DM_GFX_DRAW_FAST=%d (pipeline memo checked before the CreateInfo build; provenance_draw once per draw)",int(on));return on;}();return v;}
 void pipe_memo_fill(PipeMemoKey &k,const void *layout,const void *pass_def,VkRenderPass pass,VkPipelineLayout pipeline_layout,int prim,VkSampleCountFlagBits samples,uint32_t colors){
     memset(&k,0,sizeof k);for(unsigned i=0;i<5;i++)k.shader[i]=state.shader[i];k.layout=layout;k.pass_def=pass_def;k.pass=pass;k.pipeline_layout=pipeline_layout;k.prim=prim;k.samples=uint32_t(samples);
     k.rt_n=uint32_t(state.rt.n);k.colors=colors;k.depth=state.rt.depth!=nullptr;k.depth_format=state.rt.depth?uint32_t(state.rt.depth->d.format):0;
@@ -3934,7 +3937,9 @@ void end(const std::string &key,bool ok){if(!marking)return;marking=false;remove
 // its SPIR-V stays the same. Deleting gfx-gpipe-skip restores them.
 std::mutex gmu;std::unordered_map<std::string,std::string> gskip;std::unordered_map<std::string,bool> gdecided;bool gloaded=false;std::atomic<size_t> gskip_n{0};
 std::string gkey(const std::string *const *keys,unsigned n){std::vector<std::string> v;for(unsigned i=0;i<n;i++)if(keys[i])v.push_back(*keys[i]);std::sort(v.begin(),v.end());std::string k;for(auto &x:v){if(!k.empty())k+='+';k+=x;}return k;}
+std::atomic<bool> gloaded_a{false};   // [ETERNAL] set (release) once the lists are read: the per-draw check is one acquire load instead of a mutex lock
 void gload(){
+    if(gloaded_a.load(std::memory_order_acquire))return;
     std::lock_guard<std::mutex> l(gmu);if(gloaded)return;gloaded=true;const std::string dir=base();char line[1024];
     read_list(dir+"/gfx-gpipe-skip"+drv(),gskip);
     std::unordered_set<std::string> prev,next;const std::string suspect=dir+"/gfx-gpipe-suspect"+drv();
@@ -3949,6 +3954,7 @@ void gload(){
             fclose(f);}remove(path.c_str());}closedir(d);}
     remove(suspect.c_str());if(!next.empty())if(FILE *f=fopen(suspect.c_str(),"wb")){for(auto &x:next)fprintf(f,"%s\n",x.c_str());fclose(f);}
     gskip_n=gskip.size();if(!gskip.empty())xbg_logf("NVN graphics pipelines listed=%zu (gfx-gpipe-skip%s; applied while their SPIR-V is unchanged)",gskip.size(),drv().c_str());
+    gloaded_a.store(true,std::memory_order_release);
 }
 bool gskipped(const std::string &k){gload();if(!gskip_n)return false;std::lock_guard<std::mutex> l(gmu);auto f=gskip.find(k);if(f==gskip.end())return false;
     auto d=gdecided.find(k);if(d==gdecided.end())d=gdecided.emplace(k,f->second==combo_spv(k)).first;return d->second;}
@@ -6209,9 +6215,14 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
     // [DOOM] the load screen without a boot movie draws before any render target is set: nothing to draw into, skip it
     if(!active_colors && !state.rt.depth){static unsigned told=0;if(told++<4)xbg_logf("NVN draw with no render target skipped (vs=%s)",state.shader[0]?state.shader[0]->key.c_str():"-");return;}
 #endif
-    static std::vector<VkPipelineShaderStageCreateInfo> stages;stages.assign(5,VkPipelineShaderStageCreateInfo{});uint32_t stage_count=0;   // draw(): graphics thread only, not re-entrant
-    int stage_result=xbg_graphics_stages(modules,state.rt.depth!=nullptr,active_colors,state.mask.mask,state.ms.a2c,stages.data(),&stage_count);
-    if(stage_result)xbg_fatalf("Invalid graphics stage/depth-only state: %d",stage_result);stages.resize(stage_count);need(count>=0 && first>=0,"Negative draw range");if(!count || (indexed && indexed->instances==0))return;provenance_draw();
+    static std::vector<VkPipelineShaderStageCreateInfo> stages;   // draw(): graphics thread only, not re-entrant
+    // [ETERNAL] DM_GFX_DRAW_FAST (default 1): stages / vertex input / CreateInfo are only needed to look a pipeline up, so a draw whose pipeline-memo key matches
+    // the previous draw's builds none of them (see the fast block below); stages is built by this lambda at the top of the miss path (off: right here, as before)
+    auto build_stages=[&]{stages.assign(5,VkPipelineShaderStageCreateInfo{});uint32_t stage_count=0;
+        const int stage_result=xbg_graphics_stages(modules,state.rt.depth!=nullptr,active_colors,state.mask.mask,state.ms.a2c,stages.data(),&stage_count);
+        if(stage_result)xbg_fatalf("Invalid graphics stage/depth-only state: %d",stage_result);stages.resize(stage_count);};
+    const bool draw_fast=draw_fast_enabled();if(!draw_fast)build_stages();
+    need(count>=0 && first>=0,"Negative draw range");if(!count || (indexed && indexed->instances==0))return;if(!draw_fast)provenance_draw();   // [ETERNAL] draw_fast: the provenance_draw() at the top of draw() already counted this draw
     const int orig_count=count;std::vector<uint32_t> quad_indices;p_draw_idx quad_indexed{};
     if(prim==7 && !indexed){
         need(instances<=INT32_MAX && first_instance<=INT32_MAX,"Quad instance range exceeds backend limits");
@@ -6237,8 +6248,26 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
     {VkCommandBuffer now=recording_slot().cmd;if(now!=c.command){static unsigned n=0;if(n++<8)xbg_logf("NVN draw: descriptors() ended the submission (cb %p -> %p); recording into the new one",(void*)c.command,(void*)now);c.command=now;}}
 #endif
 Pass p;create_pass(p,c);DRAW_MARK(2);
-    static std::vector<VkVertexInputAttributeDescription> attributes;attributes.clear();VkVertexInputBindingDescription binding_slots[16];uint32_t binding_used=0;
-    int zero_binding=-1;
+    VkVertexInputBindingDescription binding_slots[16];uint32_t binding_used=0;int zero_binding=-1;static std::vector<VkVertexInputBindingDescription> bindings;   // [ETERNAL] hoisted above the fast block: the draw's vertex buffers need them on both paths
+    PipelineLease pipeline;bool fast_hit=false;
+    // [ETERNAL] DM_GFX_DRAW_FAST fast block: the pipeline memo's key is raw state (pipe_memo_fill) + the layout / pass handles, all known here. Equal to the previous draw's key =
+    // the pipeline of the previous draw, so the ~12 CreateInfo structs (attribute loop with format_properties, blend conversion, depth-stencil, ...) are never built: only restart_eff
+    // (a key field) and the vertex binding list (the vertex-buffer snapshots below) are computed. Same inputs, same pipeline as the slow path's own memo check; capture runs keep the slow path (it logs).
+    if(draw_fast && pipe_memo && pipe_memo_valid && pipeline_fast_enabled && !capture.active && !ab_off("pipefast") && !ab_off("pipememo") && d.entry->definition.valid && p.definition->valid){
+        {const VkPrimitiveTopology t=topology(prim);uint32_t re=0;
+         if(state.restart.on && indexed && (t==VK_PRIMITIVE_TOPOLOGY_LINE_STRIP || t==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP || t==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN || t==VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY || t==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY))
+             re=state.restart.index==(indexed->itype==0?0xffu:indexed->itype==1?0xffffu:0xffffffffu)?1u:0u;
+         state.restart_eff=re;}
+        pipe_memo_fill(pipe_memo_next,&d.entry->definition,p.definition,p.pass,d.pipeline_layout,prim,p.samples,active_colors);
+        if(!memcmp(&pipe_memo_next,&pipe_memo_key,sizeof pipe_memo_next)){
+            bool ok=true;for(size_t input=0;input<state.shader[0]->inputs.size() && ok;input++){
+                const uint32_t loc=state.shader[0]->inputs[input];va_st a;if(loc>=16){ok=false;break;}memcpy(&a,&state.attrib[loc],4);
+                if(!a.fmt){if(zero_binding<0)zero_binding=xbg_vertex_zero_binding(state.attrib,state.shader[0]->inputs.data(),state.shader[0]->inputs.size());if(zero_binding<0 || zero_binding>=16){ok=false;break;}binding_slots[zero_binding]={uint32_t(zero_binding),0,VK_VERTEX_INPUT_RATE_VERTEX};binding_used|=1u<<zero_binding;}
+                else{if(a.stream>=16){ok=false;break;}binding_slots[a.stream]={a.stream,state.stream[a.stream].stride,state.stream[a.stream].divisor?VK_VERTEX_INPUT_RATE_INSTANCE:VK_VERTEX_INPUT_RATE_VERTEX};binding_used|=1u<<a.stream;}}
+            if(ok){bindings.clear();for(uint32_t i=0;i<16;i++)if(binding_used&(1u<<i))bindings.push_back(binding_slots[i]);pipeline.pipeline=pipe_memo_pipeline;++pipe_memo_hits;++pipe_draw_fast_hits;fast_hit=true;}
+            else{zero_binding=-1;binding_used=0;}}}
+    if(fast_hit)DRAW_MARK(3);   // [perf4] fast path: sections 2-3 end here (the slow path marks after ci)
+    static std::vector<VkVertexInputAttributeDescription> attributes;if(!fast_hit){build_stages();attributes.clear();
     for(size_t input=0;input<state.shader[0]->inputs.size();input++){
         uint32_t loc=state.shader[0]->inputs[input];need(loc<16,"Vertex input location out of bounds");va_st a;memcpy(&a,&state.attrib[loc],4);
         if(!a.fmt){
@@ -6253,7 +6282,7 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
         }
         need(a.stream<16,"Vertex stream out of bounds");VkFormat fmt=format(a.fmt);{const int fc=vk_attr_class(fmt);const uint32_t sc=state.shader[0]->input_classes[input];if(uint32_t(fc)!=sc)attr_class_mismatch(*state.shader[0],loc,sc,unsigned(a.fmt),fmt,fc);}const VkFormatProperties &fp=format_properties(fmt);need(fp.bufferFeatures&VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT,"Vertex format unsupported");need(state.stream[a.stream].divisor<=1,"Instance divisor >1 unsupported");attributes.push_back({loc,a.stream,fmt,a.offset});binding_slots[a.stream]={a.stream,state.stream[a.stream].stride,state.stream[a.stream].divisor?VK_VERTEX_INPUT_RATE_INSTANCE:VK_VERTEX_INPUT_RATE_VERTEX};binding_used|=1u<<a.stream;if(capture.active)capture_log("ATTRIBUTE location=%u stream=%u format=%u vk=%u offset=%u stride=%u divisor=%u",loc,a.stream,a.fmt,unsigned(fmt),a.offset,state.stream[a.stream].stride,state.stream[a.stream].divisor);
     }
-    static std::vector<VkVertexInputBindingDescription> bindings;bindings.clear();for(uint32_t i=0;i<16;i++)if(binding_used&(1u<<i))bindings.push_back(binding_slots[i]);   // ascending binding order, as the former std::map
+    bindings.clear();for(uint32_t i=0;i<16;i++)if(binding_used&(1u<<i))bindings.push_back(binding_slots[i]);   // ascending binding order, as the former std::map
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};vi.vertexBindingDescriptionCount=bindings.size();vi.pVertexBindingDescriptions=bindings.data();vi.vertexAttributeDescriptionCount=attributes.size();vi.pVertexAttributeDescriptions=attributes.data();
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};ia.topology=topology(prim);
     // Primitive restart: only on indexed strips / fans, and only when the restart index is the type's all-ones value (Vulkan's only one)
@@ -6288,7 +6317,7 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
     VkPipelineTessellationStateCreateInfo tess{VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO};tess.patchControlPoints=state.patch_size;need((state.shader[1]!=nullptr)==(state.shader[2]!=nullptr),"Incomplete tessellation shader pair");
     VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};ci.stageCount=stages.size();ci.pStages=stages.data();ci.pVertexInputState=&vi;ci.pInputAssemblyState=&ia;ci.pViewportState=&vp;ci.pRasterizationState=&rs;ci.pMultisampleState=&ms;ci.pDepthStencilState=&ds;ci.pColorBlendState=&blend;ci.pDynamicState=&dy;ci.pTessellationState=state.shader[1]?&tess:nullptr;ci.layout=d.pipeline_layout;ci.renderPass=p.pass;
     DRAW_MARK(3);   // [perf4] section boundary (DM_GFX_DRAW_PROFILE): time since the previous mark goes to section 3-1
-    PipelineLease pipeline;{CPU_SCOPE(Pipeline);
+    {CPU_SCOPE(Pipeline);
         static std::vector<uint32_t> fast;fast.clear();bool use_fast=pipeline_fast_enabled && !ab_off("pipefast") && d.entry->definition.valid && p.definition->valid;
         bool memo=use_fast && pipe_memo && !ab_off("pipememo");
         if(memo){pipe_memo_fill(pipe_memo_next,&d.entry->definition,p.definition,p.pass,d.pipeline_layout,prim,p.samples,active_colors);
@@ -6299,6 +6328,7 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
         if(!pipeline.pipeline){XbgPipelineKey key;bool cacheable=xbg_graphics_pipeline_key(key,ci,d.entry->definition.view(),p.definition->view());pipeline_lookup(pipeline,key,cacheable,&ci,nullptr,async_skippable(attachments,ds));
             if(use_fast && cacheable && !pipeline.transient)pipeline_fast.emplace(fast,pipeline.pipeline);}
         if(memo && use_fast && pipeline.pipeline && !pipeline.transient){pipe_memo_key=pipe_memo_next;pipe_memo_pipeline=pipeline.pipeline;pipe_memo_valid=true;}}
+    }   // [ETERNAL] !fast_hit
     // gfx-async-pipelines: this draw is skipped while its pipeline builds in the background
     if(!pipeline.pipeline)return;
     // [ETERNAL] The window is [w0, w0+len) with len 60, or half the period when the period is 60 or less: a period <= 60 kept every
