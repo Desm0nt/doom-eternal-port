@@ -49,6 +49,7 @@ static _Atomic int g_nr;
 static uintptr_t g_pg, g_shift;
 static _Atomic uint64_t g_now = 1;
 static _Atomic uint64_t g_faults, g_preps;
+static _Atomic uint64_t g_resets, g_reset_pages, g_reset_stale;   // [ETERNAL] nvn_dirty_reset_pages: calls, tracked pages reset, of which the tracker thought read-only
 static _Atomic uint64_t g_adds_total;
 static _Atomic int g_live, g_live_peak;   // 在册的池数与峰值（内存读数行用） | number of registered pools and peak (for the memory readout line)
 void nvn_dirty_stat(int *live, int *peak, int *cap) { *live = atomic_load(&g_live); *peak = atomic_load(&g_live_peak); *cap = MAX_RANGE; }
@@ -274,6 +275,50 @@ int nvn_dirty_tracked(const void *addr, size_t len) {
 int nvn_dirty_event_safe(const void *addr, size_t len) {
     range_t *r = find((uintptr_t)addr); return r && (uintptr_t)addr + len <= r->end && !atomic_load(&r->broken);
 }
+// [ETERNAL] The guest replaced the host pages behind [addr, addr+len) (hle_svc.c Map/UnmapPhysicalMemory: fresh private pages, then
+// PROT_READ|PROT_WRITE) without a fault or a prep_write call, so a tracked page recorded as PROT may now be writable (the game's new
+// contents are written without a fault and never noticed) and its gen does not show that the contents changed. For every live range
+// overlapping the region this sets each page back to "not protected, written at generation ++now": the page goes PROT/NONE -> BUSY
+// (so a concurrent nvn_dirty_protect on the translation thread either finishes first - we wait - or sees BUSY and leaves the page),
+// is opened with an explicit PROT_READ|PROT_WRITE (unprotect_run: the state is published as NONE only after the page is writable, the
+// invariant of the file header) and gets gen = ++g_now. Call it AFTER the remap and the zeroing, with the pages in their final (writable)
+// state: a stamp taken before the call is older than the new gen, so the next check re-reads the new contents. It never touches a page
+// outside a registered range, and takes g_slot_mu only (no pool is created or destroyed meanwhile; the fault path stays lock-free).
+// apply = 0: only count (DM_ALIAS_TRACK_RESET=2 dry run). Returns the tracked pages covered; *stale = how many of them the tracker
+// believed read-only (the hazard above); a page another thread kept BUSY past BUSY_WAIT_MS is skipped (reported once by busy_wait).
+uint64_t nvn_dirty_reset_pages(const void *addr, size_t len, int apply, uint64_t *stale) {
+    uint64_t seen = 0, prot = 0;
+    if (!len || !g_pg || nvn_dirty_disabled()) { if (stale) *stale = 0; return 0; }
+    uintptr_t a = (uintptr_t)addr & ~(g_pg - 1), e = ((uintptr_t)addr + len + g_pg - 1) & ~(g_pg - 1);
+    pthread_mutex_lock(&g_slot_mu);
+    int n = atomic_load(&g_nr);
+    for (int i = 0; i < n; i++) {
+        range_t *r = &g_r[i];
+        if (!atomic_load_explicit(&r->live, memory_order_acquire)) continue;
+        uintptr_t lo = a > r->base ? a : r->base, hi = e < r->end ? e : r->end;
+        if (lo >= hi) continue;
+        uintptr_t p0 = (lo - r->base) >> g_shift, p1 = (hi - r->base) >> g_shift, run = p0; int open = 0;
+        if (!apply) { for (uintptr_t p = p0; p < p1; p++) { uint8_t s = atomic_load(&r->state[p]); if (s != PG_BUSY) { seen++; prot += s == PG_PROT; } } continue; }
+        for (uintptr_t p = p0; p <= p1; p++) {
+            int took = 0;
+            while (p < p1) {   // claim the page from NONE or PROT; a BUSY page is waited out (the other side only runs one mprotect)
+                uint8_t s = atomic_load(&r->state[p]);
+                if (s == PG_BUSY) { if (!busy_wait(r, p)) break; continue; }
+                if (atomic_compare_exchange_strong(&r->state[p], &s, PG_BUSY)) { took = 1; seen++; prot += s == PG_PROT; break; }
+            }
+            if (took && !open) { run = p; open = 1; }
+            // a run is opened with one mprotect; if even that fails the pages go back to PROT inside unprotect_run, which is wrong here
+            // (they are writable): the range is marked broken instead (always dirty, never protected again)
+            if (!took && open) { if (!unprotect_run(r, run, p)) atomic_store(&r->broken, 1); open = 0; }
+        }
+    }
+    pthread_mutex_unlock(&g_slot_mu);
+    if (apply && seen) nvn_dirty_event_publish((void *)a, e - a);   // [ETERNAL] bindless-events: the remapped contents are new
+    if (apply) { atomic_fetch_add(&g_resets, 1); atomic_fetch_add(&g_reset_pages, seen); atomic_fetch_add(&g_reset_stale, prot); }
+    if (stale) *stale = prot;
+    return seen;
+}
+void nvn_dirty_reset_stats(uint64_t *calls, uint64_t *pages, uint64_t *stale) { *calls = atomic_load(&g_resets); *pages = atomic_load(&g_reset_pages); *stale = atomic_load(&g_reset_stale); }
 // 设只读：先把页标成 BUSY，mprotect 落地后才标 PROT（次序与不变式见文件头的状态说明）
 // Set read-only: mark the page BUSY first, and mark it PROT only after mprotect has landed (for the order and the invariant see the state notes at the top of the file)
 void nvn_dirty_protect(const void *addr, size_t len) {
