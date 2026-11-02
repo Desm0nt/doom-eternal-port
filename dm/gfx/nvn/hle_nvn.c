@@ -2590,6 +2590,32 @@ int dm_nvn_phys_live(const void *p, size_t n) {
     pthread_mutex_unlock(&g_vp_mu);
     return live;
 }
+// [ETERNAL] DM_ALIAS_TRACK_RESET (hle_svc.c): MapPhysicalMemory has just committed fresh, zeroed, writable pages at [p, p+n) of the alias
+// region. The graphics write trackers may still hold state for those addresses from before the pages were unmapped (a tracked pool
+// that outlived the unmap, a wtrack region that is only released with the renderer): a page recorded read-only is writable now, so
+// the game's new contents are written without a fault and the GPU keeps the old copy (black lobby after a level, 30.10). Reset them:
+//   nvn_dirty: tracked pages -> not protected, written at generation ++now (nvn_dirty_reset_pages);
+//   xbg_wtrack: pages of a region -> writable and dirty, so the next snapshot copies them again and protects them afresh.
+// Called after the remap and the zeroing, never on a page of a live physical pool (those stay their memfd pages and are never
+// remapped: Unmap refuses them). apply = 0 only counts what would be reset (DM_ALIAS_TRACK_RESET=2).
+__attribute__((weak)) size_t xbg_wtrack_remapped(void *addr, size_t len, int apply);
+void dm_nvn_alias_remapped(const void *p, size_t n, int apply) {
+    static _Atomic unsigned calls; static _Atomic uint64_t tot_pages, tot_stale, tot_wt;
+    if (!n) return;
+    if (dm_nvn_phys_live(p, n)) {   // rare: split by host page and skip the live pool's pages
+        size_t pg = (size_t)getpagesize(); const uint8_t *q = (const uint8_t *)p;
+        for (size_t at = 0; at < n; at += pg) if (!dm_nvn_phys_live(q + at, pg)) dm_nvn_alias_remapped(q + at, pg, apply);
+        return;
+    }
+    uint64_t stale = 0, pages = nvn_dirty_reset_pages(p, n, apply, &stale);
+    size_t wt = xbg_wtrack_remapped ? xbg_wtrack_remapped((void *)p, n, apply) : 0;
+    atomic_fetch_add(&tot_pages, pages); atomic_fetch_add(&tot_stale, stale); atomic_fetch_add(&tot_wt, wt);
+    if (!pages && !wt) return;   // the common case: nothing tracked there, nothing to say
+    unsigned c = atomic_fetch_add(&calls, 1) + 1;
+    if (c <= 16 || !(c & (c - 1)))
+        LOG("[mem] alias track reset%s: %p+%#zx: %llu dirty-tracked pages (%llu recorded read-only), %zu wtrack pages; total %u calls, %llu pages (%llu read-only), %llu wtrack pages",
+            apply ? "" : " (dry run)", p, n, (unsigned long long)pages, (unsigned long long)stale, wt, c, (unsigned long long)atomic_load(&tot_pages), (unsigned long long)atomic_load(&tot_stale), (unsigned long long)atomic_load(&tot_wt));
+}
 static int ps_find(const uint8_t *a, uint64_t n, int *fd, uint64_t *off) {   // caller holds g_vp_mu
     for (int i = 0; i < g_nps; i++) if (a >= g_ps[i].mem && (uint64_t)(a - g_ps[i].mem) <= g_ps[i].size && n <= g_ps[i].size - (uint64_t)(a - g_ps[i].mem)) { *fd = g_ps[i].fd; *off = (uint64_t)(a - g_ps[i].mem); return 1; }
     return 0;

@@ -1353,6 +1353,15 @@ void release(){
 extern "C" void xbg_wtrack_use_host_hooks(void){wtrack::installed=wtrack::host_hooks=true;if(wtrack::marker!=0)wtrack::enabled=true;if(nvn_dirty_disabled && nvn_dirty_disabled())wtrack::enabled=false;xbg_logf("NVN wtrack through host hooks enabled=%d",int(wtrack::enabled));}
 extern "C" int xbg_wtrack_fault(void *addr){return wtrack::unprotect(uintptr_t(addr),1);}
 extern "C" void xbg_wtrack_prepare(void *addr,size_t len){if(len)wtrack::unprotect(uintptr_t(addr),len);}
+// [ETERNAL] DM_ALIAS_TRACK_RESET (hle_svc.c, via hle_nvn.c dm_nvn_alias_remapped): MapPhysicalMemory committed fresh zeroed writable pages at [addr,addr+len),
+// replacing whatever protection a region had on those pages (Unmap made them PROT_NONE, Map PROT_READ|PROT_WRITE behind the tracker's back).
+// Pages of a region inside it become writable and dirty (what a fault would do), so the next snapshot of that storage buffer copies them and protects them again.
+// Returns the region pages covered; apply=0 only counts. Called after the remap and the zeroing, so a copy made earlier is always superseded by the dirty flag.
+extern "C" size_t xbg_wtrack_remapped(void *addr,size_t len,int apply){size_t pages=0;const uintptr_t a=uintptr_t(addr);if(!len || a>UINTPTR_MAX-len)return 0;
+    const unsigned n=wtrack::nregions.load(std::memory_order_acquire);
+    for(unsigned i=0;i<n;i++){const uintptr_t b=wtrack::regions[i].begin.load(std::memory_order_relaxed),e=wtrack::regions[i].end.load(std::memory_order_relaxed);
+        const uintptr_t lo=std::max(a,b),hi=std::min(a+len,e);if(lo>=hi)continue;pages+=((hi-1-b)>>12)-((lo-b)>>12)+1;}
+    if(apply && pages)wtrack::unprotect(a,len);return pages;}
 // Texture content checks through the write-protect tracker (nvn_dirty.c), as nvn_mtl.m tex_mtl does on iOS: once a texture
 // has been unchanged for 4 checks its pages are write-protected with the tracker's stamp, and a check then hashes it only if
 // the guest wrote its pages since. The hash checks re-hashed every bound texture on its 16th submission (~0.27 ms of the

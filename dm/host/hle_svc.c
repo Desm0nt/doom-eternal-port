@@ -187,11 +187,26 @@ static int memory_contains(uint64_t base, uint64_t capacity, uint64_t addr, uint
 void dm_hostwrite_log(uint64_t a, uint64_t n, uint32_t kind);   // [ETERNAL] below
 static uint64_t *g_alias_shared;    // [ETERNAL] one bit per host page an NVN physical pool put on a memfd (g_map_lock)
 static _Atomic int64_t g_alias_mapped;
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL] DM_ALIAS_TRACK_RESET (default 0), read once in doom_alias_init. After a MapPhysicalMemory has committed, zeroed and opened pages, tell the
+// graphics write trackers (hle_nvn.c dm_nvn_alias_remapped): every page in their ranges that the Map newly committed becomes "writable, written now".
+// How this differs from DM_ALIAS_PREP=1/2 (dm_guest_write_prepare over the whole request; PREP=2 turned the level black, HUD only - the phone run
+// showed 22k tracked pages PROT at Map time, i.e. the hazard is real, and ~1000 extra texture re-uploads, flat in PREP=0 runs): (1) it covers every page of the
+// request, committed ones too, where this covers only the pages the Map newly committed; (2) PREP=1 runs BEFORE the remap, so a re-protect by the translation
+// thread between prepare and remap restores the stale read-only state; (3) prepare walks the request page by page and looks each page up in all
+// dirty ranges (O(pages x ranges) under g_map_lock); (4) prepare only opens PROT pages (a NONE page keeps its old gen) and the wtrack side marks whole regions;
+// (5) it did not exclude live physical pool pages. Value 2 only counts and logs what would be reset (to see the hit pattern on the phone before enabling it).
+static int g_alias_track_reset;
+#endif
 void doom_alias_init(void) {
     size_t pg = (size_t)getpagesize();
     if (!(g_alias_bits = calloc((g_alias_cap >> 18) + 1, sizeof *g_alias_bits))) die("alias region page bitmap calloc");
     if (!(g_alias_exposed = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_exposed))) die("alias exposure bitmap calloc");
     if (!(g_alias_shared = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_shared))) die("alias shared bitmap calloc");
+#ifdef DM_GAME_ETERNAL
+    { const char *e = getenv("DM_ALIAS_TRACK_RESET"); g_alias_track_reset = e ? atoi(e) : 0;
+      LOG("[mem] DM_ALIAS_TRACK_RESET=%d (0 off, 1 reset the write trackers' pages of memory MapPhysicalMemory commits, 2 dry run: count and log only)", g_alias_track_reset); }
+#endif
 }
 // [ETERNAL] hle_nvn's phys_share: [p, p+n) of the alias region is now a MAP_SHARED memfd that virtual pools alias. Unmapping such
 // pages must keep that mapping (a fresh private mapping would cut the aliases off), so they are zeroed with MADV_REMOVE instead.
@@ -273,6 +288,22 @@ static uint64_t alias_run_end(uint64_t p, uint64_t end, int mapped) {
     }
     return end;
 }
+#ifdef DM_GAME_ETERNAL
+// g_map_lock held, bitmap not yet updated: the 4 KiB pages of [off, off+size) that this Map commits, as runs, rounded out to host pages
+static void alias_track_reset(uint64_t off, uint64_t size, int apply) {
+    extern void dm_nvn_alias_remapped(const void *p, size_t n, int apply);
+    uintptr_t pg = (uintptr_t)getpagesize(); uint64_t end = (off + size + 0xFFF) >> 12;
+    for (uint64_t p = off >> 12; p < end; ) {
+        int mapped = (atomic_load(&g_alias_bits[p >> 6]) >> (p & 63)) & 1;
+        uint64_t next = alias_run_end(p, end, mapped);
+        if (!mapped) {
+            uintptr_t lo = ((uintptr_t)g_alias + (p << 12)) & ~(pg - 1), hi = ((uintptr_t)g_alias + (next << 12) + pg - 1) & ~(pg - 1);
+            dm_nvn_alias_remapped((const void *)lo, hi - lo, apply);
+        }
+        p = next;
+    }
+}
+#endif
 static void alias_query(uint64_t addr, uint64_t *base, uint64_t *size, int *mapped) {
     uint64_t p = (addr - (uintptr_t)g_alias) >> 12, lo = p;
     *mapped = (atomic_load(&g_alias_bits[p >> 6]) >> (p & 63)) & 1;
@@ -582,6 +613,9 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         if (commit && changed) { dm_hostwrite_log(a, size, 7); alias_initialize(off, size); }   // newly committed pages read as zero, as on Horizon
 #ifdef DM_GAME_ETERNAL
         if (prep == 2 && commit && changed && mhi > mlo) dm_guest_write_prepare((void *)mlo, mhi - mlo);
+#endif
+#ifdef DM_GAME_ETERNAL
+        if (g_alias_track_reset && commit && changed && mhi > mlo) alias_track_reset(off, size, g_alias_track_reset == 1);   // after the remap and the zeroing, before the bitmap update
 #endif
         if (g_flag.svc) LOG("%sPhysicalMemory %p+%#zx", commit ? "Map" : "Unmap", (void *)a, size);
         alias_ring_add(a, size, commit);
