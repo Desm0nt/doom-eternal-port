@@ -36,6 +36,7 @@ extern "C" int xbg_completion_wait_selftest(char *report,size_t bytes);
 #include "xbg_spirv_gscull.h"
 #include "xbg_spirv_warp.h"
 #include "xbg_spirv_ldc.h"
+#include "xbg_spirv_peep.h"   // [ETERNAL gpu-ports] DM_GFX_F2I_NOTRUNC / DM_GFX_NO_PSIZE (ported from DOOM 2016)
 #include "xbg_spirv_temps.h"
 #include "xbg_spirv_raster.h"
 #include "xbg_spirv_gspass.h"
@@ -597,6 +598,11 @@ PendBox wb_box,rep_box;
 bool storage_unbarriered=false;std::vector<std::pair<uint64_t,uint64_t>> storage_dirty;   // [DOOM] ranges written since the last barrier (a read elsewhere needs none)
 int lazy_storage=-1;uint64_t lazy_storage_saved=0;
 void full_barrier(VkCommandBuffer cmd);void end_open_pass(int line=__builtin_LINE());std::map<int,uint64_t> pass_end_lines;   // [DOOM] which call site ends the open pass (NVN PERF pass_end_lines)
+// [ETERNAL gpu-ports, from DOOM 2016 r3] DM_GFX_LAZY_CLEAR (default 1; marker gfx-lazy-clear): a clear of the whole framebuffer that would begin its own pass
+// leaves open_pass naming that pass without beginning it (lazy_pending); the next draw in it begins it with loadOp CLEAR (lazy_clear_begin), anything that
+// ends the pass first begins it the old way, begin + vkCmdClearAttachments (lazy_clear_flush from end_open_pass). Turnip turns LRZ off for a pass with
+// vkCmdClearAttachments at draw 0 and for the later LOAD passes on that depth image. lazy_clear_flush is defined after begin_pass.
+bool lazy_clear_on=false,lazy_pending=false;void lazy_clear_flush();uint64_t gp_lazy_folded=0,gp_lazy_flushed=0,gp_lazy_appended=0,gp_clear_att=0;std::atomic<uint64_t> gp_canon{0},gp_canon_merges{0},gp_f2i{0},gp_psize{0},gp_nan_sat_kept{0};
 // Storage writebacks superseded by a newer GPU result (gfx-wb-skip). In the D2R camp five compute outputs, 1.37 MB a frame
 // (1.25 MB of it a buffer that changes by a few KB), were written back at every retire although nothing read them from guest
 // memory: the next frame's dispatches and draws take them from the pending GPU copy (pending_view), and by the time a slot
@@ -899,7 +905,7 @@ void begin_occlusion_query(VkCommandBuffer cmd,VkQueryPool pool,uint32_t index){
     need(!open_occlusion.cmd,"Nested occlusion query");
     vkCmdBeginQuery(cmd,pool,index,VK_QUERY_CONTROL_PRECISE_BIT);open_occlusion={cmd,pool,index};++occlusion_queries_started;
 }
-void end_open_pass(int line){if(open_pass.cmd){++pass_end_lines[line];end_occlusion_query();vkCmdEndRenderPass(open_pass.cmd);if(open_pass.depth_attached && !open_pass.depth_used){++depth_idle_passes;pass_prof_depth_idle(open_pass.cmd);}pass_prof_end(open_pass.cmd,line);open_pass=OpenPass{};++pass_end_by[cur_op<64?cur_op:63];}}
+void end_open_pass(int line){if(open_pass.cmd){if(lazy_pending)lazy_clear_flush();++pass_end_lines[line];end_occlusion_query();vkCmdEndRenderPass(open_pass.cmd);if(open_pass.depth_attached && !open_pass.depth_used){++depth_idle_passes;pass_prof_depth_idle(open_pass.cmd);}pass_prof_end(open_pass.cmd,line);open_pass=OpenPass{};++pass_end_by[cur_op<64?cur_op:63];}}
 void full_barrier(VkCommandBuffer cmd){storage_unbarriered=false;storage_dirty.clear();VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};b.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT;b.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,1,&b,0,nullptr,0,nullptr);barrier_seq=write_seq;++barrier_by[cur_op<64?cur_op:63];}
 struct PerfCounts{size_t pipelines,layouts,samplers,passes,images,host_segments,host_bytes;};
 PerfCounts perf_counts();
@@ -1190,6 +1196,7 @@ void perf_frame(){
     xbg_logf("NVN PERF wtrack copied_kb_per_frame=%.1f dirty_pages_per_frame=%.1f mismatches=%llu fallbacks=%llu",wtrack::copied_bytes/1024.0/f,wtrack::dirty_pages/f,(unsigned long long)wtrack::mismatches,(unsigned long long)wtrack::fallbacks);wtrack::copied_bytes=wtrack::dirty_pages=0;
     xbg_logf("NVN PERF uniform_trimmed_bindings=%llu snap_mb_per_frame other=%.2f vertex=%.2f index=%.2f storage=%.2f texel=%.2f uniform=%.2f requested vertex=%.2f index=%.2f storage=%.2f",(unsigned long long)uniform_trimmed,snap_site_bytes[0]/1048576.0/f,snap_site_bytes[1]/1048576.0/f,snap_site_bytes[2]/1048576.0/f,snap_site_bytes[3]/1048576.0/f,snap_site_bytes[4]/1048576.0/f,snap_site_bytes[5]/1048576.0/f,snap_site_req[1]/1048576.0/f,snap_site_req[2]/1048576.0/f,snap_site_req[3]/1048576.0/f);for(auto &b:snap_site_bytes)b=0;for(auto &b:snap_site_req)b=0;
     xbg_logf("NVN PERF quad_rewrites=%llu warp_rewrites=%llu ldc_folds=%llu temps_forwarded=%llu nan_minmax=%llu",(unsigned long long)quad_rewrites.load(std::memory_order_relaxed),(unsigned long long)warp_rewrites.load(std::memory_order_relaxed),(unsigned long long)ldc_folds.load(std::memory_order_relaxed),(unsigned long long)temps_forwarded.load(std::memory_order_relaxed),(unsigned long long)nan_minmax_swaps.load(std::memory_order_relaxed));
+    xbg_logf("NVN PERF gpu-ports ldc_canon=%llu canon_merges=%llu f2i_notrunc=%llu psize_modules=%llu nan_sat_kept=%llu lazy_clear folded=%.2f flushed=%.2f appended=%.2f clear_attachments=%.2f",(unsigned long long)gp_canon.load(std::memory_order_relaxed),(unsigned long long)gp_canon_merges.load(std::memory_order_relaxed),(unsigned long long)gp_f2i.load(std::memory_order_relaxed),(unsigned long long)gp_psize.load(std::memory_order_relaxed),(unsigned long long)gp_nan_sat_kept.load(std::memory_order_relaxed),gp_lazy_folded/f,gp_lazy_flushed/f,gp_lazy_appended/f,gp_clear_att/f);gp_lazy_folded=gp_lazy_flushed=gp_lazy_appended=gp_clear_att=0;
     xbg_logf("NVN PERF snapfront front_hits=%.1f map_hits=%.1f invalidations=%.1f erased=%.1f fast_skips=%.1f",snap_front_hits/f,snap_map_hits/f,snap_invalidations/f,snap_invalidated/f,snap_fast_skips/f);snap_fast_skips=0;zc::miss_report(f);
     if(snap_trim_mode() || snap_front_mode()){xbg_logf("NVN PERF snap-trim mode=%d trimmed_binds=%.1f saved_mb=%.2f untrimmed_binds=%.1f index_scans=%.1f scanned_kidx=%.1f | front mode=%d early_hits=%.1f sub_views=%.1f sub_mb=%.2f",snap_trim_mode(),snap_trim_binds/f,snap_trim_saved/1048576.0/f,snap_trim_full/f,snap_trim_scans/f,snap_trim_scan_idx/1000.0/f,snap_front_mode(),snap_front_early/f,snap_sub_views/f,snap_sub_bytes/1048576.0/f);snap_trim_binds=snap_trim_saved=snap_trim_full=snap_trim_scans=snap_trim_scan_idx=snap_front_early=snap_sub_views=snap_sub_bytes=0;}xbg_logf("NVN PERF textures bc_native=%llu bc_decoded=%llu live_images=%.1fMB bc_images=%.1fMB bc_payload=%.1fMB",(unsigned long long)native_bc_images,(unsigned long long)decoded_bc_images,image_bytes_live/1048576.0,bc_image_bytes_live/1048576.0,bc_data_bytes_live/1048576.0);snap_front_hits=snap_map_hits=snap_invalidations=snap_invalidated=0;
     if(bright::enabled){xbg_logf("NVN PERF bright applied=%.2f k=%.2f",bright::applied/f,bright::last_k);bright::applied=0;}
@@ -3019,7 +3026,8 @@ const RegisteredTexture *dim_check(const xbg_shader_binding &b,const RegisteredT
 
 /* SHA-256 over the original NVN 0x880-byte control segment. */
 std::string control_key(const void *data){char key[17];need(xbg_shader_control_key(data,key)==0,"Missing shader control segment");return key;}
-struct Shader {std::string key;uint32_t stage;VkShaderModule module{};std::vector<xbg_shader_binding> bindings;std::vector<uint32_t> inputs,input_classes;std::vector<uint8_t> c1;
+struct Shader {std::string key;uint32_t stage;VkShaderModule module{},module_np{};   // [ETERNAL gpu-ports] module_np: vertex stage without the gl_PointSize store (DM_GFX_NO_PSIZE)
+    std::vector<xbg_shader_binding> bindings;std::vector<uint32_t> inputs,input_classes;std::vector<uint8_t> c1;
     std::set<uint32_t> storage_writes; // Vulkan bindings of storage buffers the SPIR-V may write
     std::vector<std::pair<uint32_t,uint32_t>> image_formats; // [ETERNAL] set-0 storage images: binding -> SPIR-V ImageFormat of the final module (spirv_storage_formats)
     bool discards=true; // fragment shader may kill/demote (conservative default)
@@ -3029,7 +3037,7 @@ struct Shader {std::string key;uint32_t stage;VkShaderModule module{};std::vecto
     uint32_t pool_mask=0; // [ETERNAL] set-1 bindless pool arrays it reads (bindless::TEX2D/TEX3D/SAMP bits); stripped from bindings
     std::shared_ptr<const XbgPoolIdxProgram> pool_index; // [ETERNAL] how its pool indices are computed (bindless::analyze; null: none / not analysable)
     uint32_t image_format(uint32_t binding) const {for(auto &f:image_formats)if(f.first==binding)return f.second;return 0;}
-    ~Shader(){if(module)vkDestroyShaderModule(cfg.device,module,nullptr);}};
+    ~Shader(){if(module)vkDestroyShaderModule(cfg.device,module,nullptr);if(module_np)vkDestroyShaderModule(cfg.device,module_np,nullptr);}};
 // Storage buffers written by a shader. Pointers rooted at a storage-buffer
 // variable that reach OpStore/OpCopyMemory/atomics, function calls, phis or
 // selects mark that binding written; anything unprovable marks all written.
@@ -3372,6 +3380,11 @@ void warp_rewrite(std::vector<uint32_t> &words,uint32_t stage,const char *key,co
 // Redmi K50 Ultra camp at scale 0.75 with both: GPU 15.70 -> 14.34 ms a frame; the shadow map 1,498 -> 711 us, the main pass
 // 6,019 -> 5,435 us, the depth pre-pass 1,356 -> 1,059 us. Either one alone changed nothing measurable.
 bool ldc_fold=false,forward_temps=false;std::atomic<uint64_t> ldc_folds{0},temps_forwarded{0};
+// [ETERNAL gpu-ports, from DOOM 2016 r3] exact shader rewrites after the forwarding, default 1 (markers gfx-ldc-canon / gfx-f2i-notrunc / gfx-no-psize, env DM_GFX_...):
+// ldc_canon: DM_GFX_LDC_CANON, one vec4 index value per constant-buffer row so NIR merges the LDCs of a row (xbg_spirv_ldc.cpp); f2i_notrunc: DM_GFX_F2I_NOTRUNC,
+// Trunc dropped before ConvertFToU/S (xbg_spirv_peep.cpp); no_psize: DM_GFX_NO_PSIZE, a second vertex module without the gl_PointSize = 1.0 store that draw() takes
+// when no point is rasterized (Shader::module_np, warm-up key <key>!np). gp_nan_sat_kept: FClamp(x, 0, 1) left as it is by DM_GFX_NAN_SAT.
+bool ldc_canon=false,f2i_notrunc=false,no_psize=false;   // counters gp_canon ... gp_nan_sat_kept: next to lazy_clear_on (NVN PERF gpu-ports)
 // Maxwell 的浮点 min / max 与饱和（FMNMX、.SAT）遇 NaN 取另一个操作数（饱和得 0）；翻译器出的是 GLSL.std.450 的 FMin / FMax /
 // FClamp，有 NaN 操作数时结果 Vulkan 不作规定，驱动可以把 NaN 传下去，写进 UNORM 目标就成了黑块。DM_GFX_NAN_MINMAX（标记
 // gfx-nan-minmax）把它们原位换成 NMin / NMax / NClamp：操作数不变，非 NaN 时结果相同，遇 NaN 时与 Maxwell 一致。
@@ -3380,12 +3393,20 @@ bool ldc_fold=false,forward_temps=false;std::atomic<uint64_t> ldc_folds{0},temps
 // pass the NaN on, and written to a UNORM target it comes out black. DM_GFX_NAN_MINMAX (marker gfx-nan-minmax) swaps them in
 // place for NMin / NMax / NClamp: the same operands, the same result for values that are not NaN, and Maxwell's result for NaN.
 bool nan_minmax=false;std::atomic<uint64_t> nan_minmax_swaps{0};
+// [ETERNAL gpu-ports, from DOOM 2016 perf6] DM_GFX_NAN_SAT (default 1): keep FClamp(x, 0.0, 1.0) (Maxwell .SAT) instead of NClamp. NIR turns that FClamp into fsat,
+// which is defined as NaN -> 0 (Maxwell's saturate) and is a free (sat) modifier on ir3, while spirv_to_nir expands NClamp into fneu/bcsel NaN checks + max + min
+// (3-4 extra ALU each). Other min / max keep the NaN-safe forms. Only has an effect with DM_GFX_NAN_MINMAX on (the APK sets it). =0 swaps every FClamp as before.
 size_t nan_minmax_swap(std::vector<uint32_t> &w){
     uint32_t glsl=0;size_t k=0;
+    static const bool sat=[]{const char *e=getenv("DM_GFX_NAN_SAT");const bool on=e?atoi(e)!=0:true;xbg_logf("NVN DM_GFX_NAN_SAT=%d (FClamp(x,0,1) kept as fsat instead of NClamp)",int(on));return on;}();
+    std::unordered_map<uint32_t,uint32_t> fconst;   // OpConstant id -> bits (32-bit only)
     for(size_t i=5;i<w.size();){
         uint32_t op=w[i]&0xFFFFu,n=w[i]>>16;if(!n || i+n>w.size())break;
+        if(sat && op==43 && n==4)fconst[w[i+2]]=w[i+3];
         if(op==11 && n>=5 && !memcmp(&w[i+2],"GLSL.std.450",13))glsl=w[i+1];
-        else if(op==12 && n>=5 && glsl && w[i+3]==glsl){uint32_t &e=w[i+4];if(e==37){e=79;++k;}else if(e==40){e=80;++k;}else if(e==43){e=81;++k;}}
+        else if(op==12 && n>=5 && glsl && w[i+3]==glsl){uint32_t &e=w[i+4];
+            if(e==43 && sat && n>=8){auto lo=fconst.find(w[i+6]),hi=fconst.find(w[i+7]);if(lo!=fconst.end() && hi!=fconst.end() && lo->second==0u && hi->second==0x3f800000u){gp_nan_sat_kept.fetch_add(1,std::memory_order_relaxed);i+=n;continue;}}
+            if(e==37){e=79;++k;}else if(e==40){e=80;++k;}else if(e==43){e=81;++k;}}
         i+=n;
     }
     return k;
@@ -3395,6 +3416,9 @@ void tidy_rewrite(std::vector<uint32_t> &words){
     if(nan_minmax){size_t k=nan_minmax_swap(words);if(k)nan_minmax_swaps.fetch_add(k,std::memory_order_relaxed);}
     if(ldc_fold){size_t k=xbg_spirv_ldc_fold(words.data(),words.size(),out);if(k){words.swap(out);ldc_folds.fetch_add(k,std::memory_order_relaxed);}}
     if(forward_temps){size_t k=xbg_spirv_forward_temps(words.data(),words.size(),out);if(k){words.swap(out);temps_forwarded.fetch_add(k,std::memory_order_relaxed);}}
+    // [ETERNAL gpu-ports, from DOOM 2016 r3] after the forwarding, which leaves the translator's chains as SSA values (xbg_spirv_ldc.cpp, xbg_spirv_peep.cpp)
+    if(ldc_canon){size_t m=0,k=xbg_spirv_ldc_canon(words.data(),words.size(),out,&m);if(k){words.swap(out);gp_canon.fetch_add(k,std::memory_order_relaxed);gp_canon_merges.fetch_add(m,std::memory_order_relaxed);}}
+    if(f2i_notrunc){size_t k=xbg_spirv_f2i_notrunc(words.data(),words.size(),out);if(k){words.swap(out);gp_f2i.fetch_add(k,std::memory_order_relaxed);}}
 }
 // Diagnostic (files/dm/spv-override/<key>.spv): this SPIR-V replaces the bundle's, for offline-optimized test modules.
 bool spv_override(const std::string &key,std::vector<uint32_t> &words){
@@ -3550,7 +3574,10 @@ Shader *load_shader(const void *control){
     {bool unknown=false;p->storage_writes=spirv_storage_writes(words,unknown);if(unknown){for(auto &b:p->bindings)if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)p->storage_writes.insert(b.binding);}}
     if(h.stage==0){p->input_classes.resize(p->inputs.size());need(xbg_vertex_input_classes(words.data(),words.size(),p->inputs.data(),p->inputs.size(),p->input_classes.data())==0,"Unsupported vertex input scalar interface");}
     load_t3=timing_clock();
-    VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};ci.codeSize=words.size()*4;ci.pCode=words.data();capture_final_spirv(key,h.stage,ci);VK(vkCreateShaderModule(cfg.device,&ci,nullptr,&p->module));warm::register_module(p->module,key);Shader *out=p.get();shaders.emplace(key,std::move(p));++stats.shader_loads;++hud::shaders;const uint64_t load_t4=timing_clock();hud::shader_ns+=load_t4-load_t0;
+    VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};ci.codeSize=words.size()*4;ci.pCode=words.data();capture_final_spirv(key,h.stage,ci);VK(vkCreateShaderModule(cfg.device,&ci,nullptr,&p->module));warm::register_module(p->module,key);
+    // [ETERNAL gpu-ports, from DOOM 2016 r3] DM_GFX_NO_PSIZE: the vertex module without the gl_PointSize = 1.0 store, taken by draw() when no point is rasterized; its warm-up key is <key>!np
+    if(no_psize && h.stage==0){std::vector<uint32_t> o;if(xbg_spirv_strip_pointsize(words.data(),words.size(),o)){VkShaderModuleCreateInfo cn{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};cn.codeSize=o.size()*4;cn.pCode=o.data();VkShaderModule m{};if(vkCreateShaderModule(cfg.device,&cn,nullptr,&m)==VK_SUCCESS){p->module_np=m;warm::register_module(m,key+"!np");gp_psize.fetch_add(1,std::memory_order_relaxed);}}}
+    Shader *out=p.get();shaders.emplace(key,std::move(p));++stats.shader_loads;++hud::shaders;const uint64_t load_t4=timing_clock();hud::shader_ns+=load_t4-load_t0;
     xbg_logf("NVN shader %s stage=%u loaded words=%zu ms read=%.2f rewrite=%.2f analyse=%.2f module=%.2f reused=%d",key.c_str(),h.stage,words.size(),(load_t1-load_t0)/1e6,(load_t2-load_t1)/1e6,(load_t3-load_t2)/1e6,(load_t4-load_t3)/1e6,int(have_reused));return out;
 }
 // nvnProgramSetShaders assigns a new serial, and NVN shader control/code memory
@@ -3704,16 +3731,20 @@ bool keep_rewritten=false;std::unordered_map<std::string,std::vector<uint32_t>> 
 bool take_rewritten(const std::string &key,std::vector<uint32_t> &out){std::lock_guard<std::mutex> l(mu);auto it=rewritten.find(key);if(it==rewritten.end())return false;out.swap(it->second);rewritten.erase(it);return true;}
 VkShaderModule load_module(const std::string &key){
     {std::lock_guard<std::mutex> l(mu);auto it=modules.find(key);if(it!=modules.end())return it->second;}
-    FILE *f=fopen((std::string(cfg.shader_directory)+"/"+key+".xgs").c_str(),"rb");if(!f)return VK_NULL_HANDLE;
+    // [ETERNAL gpu-ports] <bundle>!np: the vertex module without the gl_PointSize store (load_shader, DM_GFX_NO_PSIZE); everything below works on the bundle name
+    std::string file=key;bool vnp=false;if(file.size()>3 && !file.compare(file.size()-3,3,"!np")){vnp=true;file.resize(file.size()-3);}
+    if(vnp && !no_psize)return VK_NULL_HANDLE;
+    FILE *f=fopen((std::string(cfg.shader_directory)+"/"+file+".xgs").c_str(),"rb");if(!f)return VK_NULL_HANDLE;
     fseek(f,0,SEEK_END);long n=ftell(f);rewind(f);if(n<32 || n>16*1024*1024){fclose(f);return VK_NULL_HANDLE;}std::vector<uint8_t> b(static_cast<size_t>(n));bool ok=fread(b.data(),1,b.size(),f)==b.size();fclose(f);if(!ok)return VK_NULL_HANDLE;
     xbg_shader_header h;memcpy(&h,b.data(),sizeof(h));if(h.magic!=0x31534758 || h.version!=1 || h.spirv_bytes%4)return VK_NULL_HANDLE;
     size_t off=sizeof(h)+size_t(h.binding_count)*sizeof(xbg_shader_binding)+size_t(h.input_count)*4+h.c1_bytes;if(off+h.spirv_bytes!=b.size())return VK_NULL_HANDLE;
-    std::vector<uint32_t> w(h.spirv_bytes/4);memcpy(w.data(),b.data()+off,h.spirv_bytes);spv_override(key,w);pipeguard::note_sha(key,w);
+    std::vector<uint32_t> w(h.spirv_bytes/4);memcpy(w.data(),b.data()+off,h.spirv_bytes);spv_override(file,w);pipeguard::note_sha(file,w);
 #ifdef DM_GAME_ETERNAL
-    {std::vector<xbg_shader_binding> bs(h.binding_count);if(h.binding_count)memcpy(bs.data(),b.data()+sizeof(h),bs.size()*sizeof(xbg_shader_binding));uint32_t mask=0;if(!bindless::rewrite(bs.data(),uint32_t(bs.size()),w,mask,key.c_str()))return VK_NULL_HANDLE;}
+    {std::vector<xbg_shader_binding> bs(h.binding_count);if(h.binding_count)memcpy(bs.data(),b.data()+sizeof(h),bs.size()*sizeof(xbg_shader_binding));uint32_t mask=0;if(!bindless::rewrite(bs.data(),uint32_t(bs.size()),w,mask,file.c_str()))return VK_NULL_HANDLE;}
 #endif
-    gscull_rewrite(w,h.stage,key.c_str(),"warm");lone_rewrite(w,h.stage,key.c_str(),"warm");early_tests_rewrite(w,h.stage,key.c_str());invariant_rewrite(w,h.stage,key.c_str());quad_rewrite(w,h.stage,key.c_str(),"warm");warp_rewrite(w,h.stage,key.c_str(),"warm");tidy_rewrite(w);
-    if(keep_rewritten || (compute_reuse && h.stage==5)){std::lock_guard<std::mutex> l(mu);rewritten.emplace(key,w);}
+    gscull_rewrite(w,h.stage,file.c_str(),"warm");lone_rewrite(w,h.stage,file.c_str(),"warm");early_tests_rewrite(w,h.stage,file.c_str());invariant_rewrite(w,h.stage,file.c_str());quad_rewrite(w,h.stage,file.c_str(),"warm");warp_rewrite(w,h.stage,file.c_str(),"warm");tidy_rewrite(w);
+    if(vnp){std::vector<uint32_t> o;if(h.stage!=0 || !xbg_spirv_strip_pointsize(w.data(),w.size(),o))return VK_NULL_HANDLE;w.swap(o);}
+    if(!vnp && (keep_rewritten || (compute_reuse && h.stage==5))){std::lock_guard<std::mutex> l(mu);rewritten.emplace(key,w);}
     VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};ci.codeSize=w.size()*4;ci.pCode=w.data();VkShaderModule m;if(vkCreateShaderModule(cfg.device,&ci,nullptr,&m)!=VK_SUCCESS)return VK_NULL_HANDLE;
     std::lock_guard<std::mutex> l(mu);auto ins=modules.emplace(key,m);if(!ins.second){vkDestroyShaderModule(cfg.device,m,nullptr);return ins.first->second;}return m;
 }
@@ -5834,9 +5865,14 @@ void last_pass_reset(){last_pass.valid=false;}
 uint64_t noload_passes=0;bool noload_enabled=false;
 // noload: the same pass with every color loadOp DONT_CARE (noload_enabled; first_draw_covers). Only load ops differ, so it is
 // compatible with pass and its pipelines and framebuffers.
+// [ETERNAL gpu-ports, from DOOM 2016 r3] DM_GFX_LAZY_CLEAR state (functions after begin_pass): the pending pass, its clears, the attachment index of each color
+// slot; create info of cached render passes and their load-op twins.
+struct LazyClear{Pass pass;std::vector<VkClearAttachment> clears;uint8_t slot_att[8]{};uint32_t colors=0;bool depth=false;} lzc;
+struct LazyInfo{std::vector<VkAttachmentDescription> desc;std::vector<VkAttachmentReference> colors;VkAttachmentReference depth{VK_ATTACHMENT_UNUSED,VK_IMAGE_LAYOUT_GENERAL};VkSubpassDependency dep[2]{};};
+std::unordered_map<VkRenderPass,LazyInfo> lazy_info;std::map<std::pair<VkRenderPass,uint32_t>,VkRenderPass> lazy_twins;
 struct RenderPassEntry {VkRenderPass pass{},noload{};PipelineDefinition definition;};
 std::map<std::vector<uint32_t>,RenderPassEntry> render_pass_cache;
-void clear_render_pass_cache(){for(auto &r:render_pass_cache){vkDestroyRenderPass(cfg.device,r.second.pass,nullptr);if(r.second.noload)vkDestroyRenderPass(cfg.device,r.second.noload,nullptr);}render_pass_cache.clear();pipeline_fast.clear();pipe_memo_valid=false;}
+void clear_render_pass_cache(){for(auto &tw:lazy_twins)if(tw.second)vkDestroyRenderPass(cfg.device,tw.second,nullptr);lazy_twins.clear();lazy_info.clear();lazy_pending=false;for(auto &r:render_pass_cache){vkDestroyRenderPass(cfg.device,r.second.pass,nullptr);if(r.second.noload)vkDestroyRenderPass(cfg.device,r.second.noload,nullptr);}render_pass_cache.clear();pipeline_fast.clear();pipe_memo_valid=false;}
 bool create_pass(Pass &p,Commands &c,int clear_color=-1,bool clear_depth=false,bool soft=false){CPU_SCOPE(Pass);
     const bool plain_draw=c.draw && clear_color<0 && !clear_depth && !soft && !provenance_file && !capture.active && !ab_off("passfast");
     if(plain_draw && last_pass.valid && open_pass.cmd==c.command && open_pass.pass==last_pass.pass.pass && open_pass.framebuffer==last_pass.pass.framebuffer && !memcmp(&state.rt,&last_pass.rt,sizeof state.rt)){
@@ -5884,6 +5920,7 @@ bool create_pass(Pass &p,Commands &c,int clear_color=-1,bool clear_depth=false,b
     {XbgPipelineKey key;bool valid=xbg_renderpass_key(key,rp);
         if(valid && key.valid){static std::vector<uint32_t> words;words.assign(key.words,key.words+key.count);auto it=render_pass_cache.find(words);
             if(it==render_pass_cache.end()){RenderPassEntry e;VK(vkCreateRenderPass(cfg.device,&rp,nullptr,&e.pass));e.definition.assign(key,true);
+                if(lazy_clear_on){LazyInfo &li=lazy_info[e.pass];li.desc.assign(descriptions.begin(),descriptions.end());li.colors.assign(colors.begin(),colors.end());li.depth=depth;li.dep[0]=dep[0];li.dep[1]=dep[1];}   // [ETERNAL gpu-ports] lazy_twin
                 if(noload_enabled && p.samples==VK_SAMPLE_COUNT_1_BIT){std::vector<VkAttachmentDescription> nl(descriptions.begin(),descriptions.end());bool any=false;
                     for(size_t k=0;k<nl.size() && k<p.images.size();k++)if(p.images[k]->aspects==VK_IMAGE_ASPECT_COLOR_BIT){nl[k].loadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE;any=true;}
                     if(any){VkRenderPassCreateInfo r2=rp;r2.pAttachments=nl.data();VK(vkCreateRenderPass(cfg.device,&r2,nullptr,&e.noload));}}
@@ -5946,6 +5983,49 @@ void lrz_touch_before(const Pass &p,VkCommandBuffer cmd){
     lrz_prev_serial=dim->source.serial;
 }
 void begin_pass(Pass &p,Commands &c){lrz_touch_before(p,c.command);pass_prof_begin(p,c.command);VkRenderPassBeginInfo b{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};b.renderPass=p.pass;b.framebuffer=p.framebuffer;b.renderArea.extent={p.width,p.height};vkCmdBeginRenderPass(c.command,&b,VK_SUBPASS_CONTENTS_INLINE);}
+// [ETERNAL gpu-ports, from DOOM 2016 r3] DM_GFX_LAZY_CLEAR. lazy_clear_open records the pass instead of beginning it; the clears of the whole framebuffer that
+// follow collect in lzc (later ones of the same aspect replace earlier ones, as they would overwrite them). The next draw in that pass (draw() matched open_pass, so
+// nothing read or wrote the attachments in between: every other use ends the open pass) begins it through a twin render pass with loadOp / stencilLoadOp CLEAR on
+// exactly those aspects and the same clear values; the twin differs only in load ops, so it is compatible with the framebuffer and the pipelines. Turnip then keeps
+// LRZ valid and the clear-only pass is gone. Anything that ends the open pass first (prepare_read of an attachment, copies, dispatches, submits, present, another
+// target) gets lazy_clear_flush: begin + vkCmdClearAttachments, exactly the former recording.
+bool lazy_clear_known(const Pass &p){return p.definition && p.definition->valid && lazy_info.count(p.pass) && p.images.size()<=9;}
+void lazy_clear_open(const Pass &p){lzc.pass=p;lzc.clears.clear();lzc.colors=0;for(int i=0;i<8;i++)lzc.slot_att[i]=255;for(int i=0;i<state.rt.n && i<8;i++)if(state.rt.color[i])lzc.slot_att[i]=uint8_t(lzc.colors++);lzc.depth=state.rt.depth!=nullptr;lazy_pending=true;}
+void lazy_clear_add(const VkClearAttachment &a){
+    for(auto &x:lzc.clears){const bool same=(x.aspectMask&VK_IMAGE_ASPECT_COLOR_BIT)?(a.aspectMask&VK_IMAGE_ASPECT_COLOR_BIT) && x.colorAttachment==a.colorAttachment:!(a.aspectMask&VK_IMAGE_ASPECT_COLOR_BIT);
+        if(!same)continue;
+        if(a.aspectMask&VK_IMAGE_ASPECT_COLOR_BIT){x.clearValue=a.clearValue;++gp_lazy_appended;return;}
+        if(a.aspectMask&VK_IMAGE_ASPECT_DEPTH_BIT)x.clearValue.depthStencil.depth=a.clearValue.depthStencil.depth;
+        if(a.aspectMask&VK_IMAGE_ASPECT_STENCIL_BIT)x.clearValue.depthStencil.stencil=a.clearValue.depthStencil.stencil;
+        x.aspectMask|=a.aspectMask;++gp_lazy_appended;return;}
+    lzc.clears.push_back(a);if(lzc.clears.size()>1)++gp_lazy_appended;}
+void lazy_clear_flush(){   // the former recording: begin the pass with its load ops, then the clears
+    lazy_pending=false;VkCommandBuffer cmd=open_pass.cmd;
+    lrz_touch_before(lzc.pass,cmd);pass_prof_begin(lzc.pass,cmd);VkRenderPassBeginInfo b{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};b.renderPass=lzc.pass.pass;b.framebuffer=lzc.pass.framebuffer;b.renderArea.extent={lzc.pass.width,lzc.pass.height};vkCmdBeginRenderPass(cmd,&b,VK_SUBPASS_CONTENTS_INLINE);
+    VkClearRect r{{{0,0},{lzc.pass.width,lzc.pass.height}},0,1};if(r.rect.extent.width && r.rect.extent.height)for(auto &a:lzc.clears){vkCmdClearAttachments(cmd,1,&a,1,&r);++gp_clear_att;}
+    ++gp_lazy_flushed;}
+VkRenderPass lazy_twin(VkRenderPass base,uint32_t mask){
+    auto tw=lazy_twins.find({base,mask});if(tw!=lazy_twins.end())return tw->second;
+    auto in=lazy_info.find(base);if(in==lazy_info.end())return VK_NULL_HANDLE;LazyInfo &li=in->second;
+    std::vector<VkAttachmentDescription> desc=li.desc;for(size_t k=0;k<desc.size();k++){if(mask&(1u<<(2*k)))desc[k].loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;if(mask&(2u<<(2*k)))desc[k].stencilLoadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;}
+    VkSubpassDescription sub{};sub.pipelineBindPoint=VK_PIPELINE_BIND_POINT_GRAPHICS;sub.colorAttachmentCount=uint32_t(li.colors.size());sub.pColorAttachments=li.colors.data();sub.pDepthStencilAttachment=li.depth.attachment!=VK_ATTACHMENT_UNUSED?&li.depth:nullptr;
+    VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};rp.attachmentCount=uint32_t(desc.size());rp.pAttachments=desc.data();rp.subpassCount=1;rp.pSubpasses=&sub;rp.dependencyCount=2;rp.pDependencies=li.dep;
+    VkRenderPass twin{};if(vkCreateRenderPass(cfg.device,&rp,nullptr,&twin)!=VK_SUCCESS)twin=VK_NULL_HANDLE;
+    lazy_twins.emplace(std::make_pair(base,mask),twin);return twin;}
+// Draw in the pending pass: begin it with the clears as load ops (fallback: the former recording, the pass stays open).
+void lazy_clear_begin(Pass &p,VkCommandBuffer cmd){
+    uint32_t mask=0;VkClearValue values[9]{};const uint32_t n=uint32_t(lzc.pass.images.size());bool ok=n<=9;
+    for(auto &a:lzc.clears){uint32_t k=lzc.colors;   // attachment index: color slots in order, then depth (create_pass)
+        if(a.aspectMask&VK_IMAGE_ASPECT_COLOR_BIT)k=a.colorAttachment<8?lzc.slot_att[a.colorAttachment]:255u;
+        else if(!lzc.depth)ok=false;
+        if(k>=n){ok=false;break;}
+        if(a.aspectMask&(VK_IMAGE_ASPECT_COLOR_BIT|VK_IMAGE_ASPECT_DEPTH_BIT))mask|=1u<<(2*k);if(a.aspectMask&VK_IMAGE_ASPECT_STENCIL_BIT)mask|=2u<<(2*k);
+        if(a.aspectMask&VK_IMAGE_ASPECT_COLOR_BIT)values[k].color=a.clearValue.color;
+        else{if(a.aspectMask&VK_IMAGE_ASPECT_DEPTH_BIT)values[k].depthStencil.depth=a.clearValue.depthStencil.depth;if(a.aspectMask&VK_IMAGE_ASPECT_STENCIL_BIT)values[k].depthStencil.stencil=a.clearValue.depthStencil.stencil;}}
+    VkRenderPass twin=ok?lazy_twin(lzc.pass.pass,mask):VK_NULL_HANDLE;
+    if(!twin){lazy_clear_flush();return;}
+    lazy_pending=false;lrz_touch_before(p,cmd);pass_prof_begin(p,cmd);VkRenderPassBeginInfo b{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};b.renderPass=twin;b.framebuffer=p.framebuffer;b.renderArea.extent={p.width,p.height};b.clearValueCount=n;b.pClearValues=values;
+    vkCmdBeginRenderPass(cmd,&b,VK_SUBPASS_CONTENTS_INLINE);++gp_lazy_folded;}
 // [ETERNAL] DM_GFX_HOLES_FIX (bit mask, default 0 = off; level holes, walls / floor missing from the shading passes): bit 1 = the
 // polygon-offset enable of NVN is a per-primitive-class mask (POINT 1 / LINE 2 / FILL 4); the translation turned depth bias on for
 // any non-zero mask, also when only the point / line bit was set and the draw fills triangles. With the bit set the bias is enabled
@@ -6340,6 +6420,9 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
         fprintf(draw_log_fp,"depth=%llu cmask=%#x blend0=%u/%u/%u\n",state.rt.depth?(unsigned long long)state.rt.depth->serial:0ull,state.mask.mask,unsigned(state.blend[0].src_rgb),unsigned(state.blend[0].dst_rgb),unsigned(state.blend[0].eq_rgb));}CPU_SCOPE(Draw);DrawRoot draw_timing_root(&cpu_scope);provenance_draw();
     need(state.rt.n>=0 && state.rt.n<=8,"Invalid draw color target count");
     VkShaderModule modules[5]{};for(unsigned i=0;i<5;i++)if(state.shader[i])modules[i]=state.shader[i]->module;
+    // [ETERNAL gpu-ports, from DOOM 2016 r3] DM_GFX_NO_PSIZE: no point is rasterized (not a point list, polygonMode FILL / LINE) and the vertex stage is the last geometry stage
+    // (no tessellation, no GS; a GS the pass-through bypass dropped above counts as gone): the vertex module without the gl_PointSize store. All that selects it is in the pipeline memo key.
+    if(no_psize && state.shader[0] && state.shader[0]->module_np && prim!=0 && (state.poly.mode==1 || state.poly.mode==2) && !state.shader[1] && !state.shader[2] && !state.shader[3] && !ab_off("psize"))modules[0]=state.shader[0]->module_np;
     uint32_t active_colors=0;for(int i=0;i<state.rt.n;i++)if(state.rt.color[i])active_colors|=1u<<i;
 #ifdef DM_GAME_DOOM
     // [DOOM] the load screen without a boot movie draws before any render target is set: nothing to draw into, skip it
@@ -6508,6 +6591,7 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
         if(!gi && p.pass_noload && quad_indices.empty() && !ab_off("noload") && ui_uy==0 && ui_vs==1 && first_draw_covers(p,prim,first,count,indexed,vertex_buffers,ib,index_type)){VkRenderPass keep=p.pass;p.pass=p.pass_noload;begin_pass(p,c);p.pass=keep;++noload_passes;}
         else begin_pass(p,c);
         open_pass.cmd=c.command;open_pass.pass=p.pass;open_pass.framebuffer=p.framebuffer;open_pass.images=p.images;open_pass.depth_attached=state.rt.depth!=nullptr;for(auto *pi:p.images)if(pi->prior_write>barrier_seq)open_pass.dirty_begin=true;++perf.passes;}
+    if(lazy_pending)lazy_clear_begin(p,c.command);   // [ETERNAL gpu-ports] the pending pass of a lazy clear (same pass and framebuffer): begin it, clears as load ops
     if(state.ds.dt || state.ds.st || state.bounds.enable)open_pass.depth_used=true;
     if(state.rt.depth && (state.ds.dw || state.ds.st))open_pass.depth_written=true;if(active_colors)open_pass.color_targets=true;
     if(new_run){end_occlusion_query();begin_occlusion_query(c.command,occlusion,occlusion_index);}
@@ -6764,9 +6848,15 @@ void clear_attachment(const p_clear_color *color,const p_clear_ds *depth,int sca
         if(!needs_preserve || ti.gpu_written || ti.uploaded){
             Commands c(true);Pass p;
             if(create_pass(p,c,-1,false,true)){
-                if(open_pass.cmd!=c.command || open_pass.pass!=p.pass || open_pass.framebuffer!=p.framebuffer){end_open_pass();begin_pass(p,c);open_pass.cmd=c.command;open_pass.pass=p.pass;open_pass.framebuffer=p.framebuffer;open_pass.images=p.images;open_pass.depth_attached=state.rt.depth!=nullptr;++perf.passes;}
-                if(depth){open_pass.depth_used=true;open_pass.depth_cleared=true;}
-                VkClearRect r{scissor(p),0,1};if(r.rect.extent.width && r.rect.extent.height)vkCmdClearAttachments(c.command,1,&a,1,&r);
+                // [ETERNAL gpu-ports, from DOOM 2016 r3] DM_GFX_LAZY_CLEAR: a clear of the whole framebuffer that would begin its own pass keeps it pending (see lazy_pending)
+                VkClearRect r{scissor(p),0,1};const bool whole=r.rect.offset.x==0 && r.rect.offset.y==0 && r.rect.extent.width==p.width && r.rect.extent.height==p.height;
+                const bool lazy=lazy_clear_on && whole && !ab_off("lazyclear") && lazy_clear_known(p);
+                if(open_pass.cmd!=c.command || open_pass.pass!=p.pass || open_pass.framebuffer!=p.framebuffer){end_open_pass();if(lazy)lazy_clear_open(p);else begin_pass(p,c);open_pass.cmd=c.command;open_pass.pass=p.pass;open_pass.framebuffer=p.framebuffer;open_pass.images=p.images;open_pass.depth_attached=state.rt.depth!=nullptr;++perf.passes;}
+                // with DM_GFX_LAZY_CLEAR a stencil-only clear no longer counts as a depth clear for the depth-feedback shortcut (prepare_read): the depth aspect keeps
+                // its contents; a packed D24S8 counts it as a depth/stencil write instead.
+                if(depth){open_pass.depth_used=true;if(!lazy_clear_on || (a.aspectMask&VK_IMAGE_ASPECT_DEPTH_BIT))open_pass.depth_cleared=true;else if(ti.fmt==VK_FORMAT_D24_UNORM_S8_UINT)open_pass.depth_written=true;}
+                if(lazy_pending){if(whole){lazy_clear_add(a);++perf.folded_clears;return;}lazy_clear_flush();}   // a partial clear: the pending pass begins the old way first
+                if(r.rect.extent.width && r.rect.extent.height){vkCmdClearAttachments(c.command,1,&a,1,&r);++gp_clear_att;}
                 ++perf.folded_clears;return;
             }
         }
@@ -7543,6 +7633,10 @@ extern "C" int xbg_game_initialize(const xbg_game_config *c,char *error,size_t b
      ldc_fold=dm("/gfx-ldc-fold","DM_GFX_LDC_FOLD");forward_temps=dm("/gfx-forward-temps","DM_GFX_FORWARD_TEMPS");nan_minmax=dm("/gfx-nan-minmax","DM_GFX_NAN_MINMAX");
      xbg_logf("NVN NaN-ignoring min / max / clamp like Maxwell=%d (marker gfx-nan-minmax)",int(nan_minmax));
      xbg_logf("NVN translator output clean-up: component fold=%d (marker gfx-ldc-fold) forwarded temporaries=%d (marker gfx-forward-temps)",int(ldc_fold),int(forward_temps));
+     // [ETERNAL gpu-ports, from DOOM 2016 r3] default ON (all four are exact / behaviour-preserving; =0 or a marker file holding 0 turns one off). Read here, before warm::start and the first shader load / pass.
+     auto dm_on=[&](const char *marker,const char *env){FILE *q=fopen((base+marker).c_str(),"rb");bool on=true;if(q){on=fgetc(q)!='0';fclose(q);}else if(const char *e=getenv(env))on=atoi(e)!=0;return on;};
+     ldc_canon=dm_on("/gfx-ldc-canon","DM_GFX_LDC_CANON");f2i_notrunc=dm_on("/gfx-f2i-notrunc","DM_GFX_F2I_NOTRUNC");no_psize=dm_on("/gfx-no-psize","DM_GFX_NO_PSIZE");lazy_clear_on=dm_on("/gfx-lazy-clear","DM_GFX_LAZY_CLEAR");lazy_pending=false;
+     xbg_logf("NVN gpu-ports (DOOM 2016): ldc_canon=%d f2i_notrunc=%d no_psize=%d lazy_clear=%d (markers gfx-ldc-canon / gfx-f2i-notrunc / gfx-no-psize / gfx-lazy-clear; DM_GFX_NAN_SAT is logged by the first shader rewrite)",int(ldc_canon),int(f2i_notrunc),int(no_psize),int(lazy_clear_on));
      {FILE *q=fopen((base+"/gfx-shader-reuse").c_str(),"rb");shader_reuse=0;if(q){int c=fgetc(q);shader_reuse=c=='0'?0:c=='2'?2:1;fclose(q);}else if(const char *e=getenv("DM_GFX_SHADER_REUSE"))shader_reuse=atoi(e);
       warm::keep_rewritten=shader_reuse!=0;xbg_logf("NVN shader loads take the warm-up's rewritten SPIR-V=%d (marker gfx-shader-reuse; 2 also rewrites and compares)",shader_reuse);}}
     xbg_module_id_hook=warm::module_id;{std::string lp=warm::list_path();FILE *nw=fopen((lp.substr(0,lp.find_last_of('/'))+"/gfx-no-warm").c_str(),"rb");warm::enabled=!nw;if(nw)fclose(nw);}warm::start();
