@@ -2786,6 +2786,10 @@ static struct vpool *vp_at(uint64_t a) {   // caller holds g_vp_mu
     return NULL;
 }
 int nvn_sparse_at(const void *a) { pthread_mutex_lock(&g_vp_mu); int r = vp_at((uint64_t)(uintptr_t)a) != NULL; pthread_mutex_unlock(&g_vp_mu); return r; }
+// [ETERNAL snap-reasons] diagnostics for the zero-copy miss counters (xbg_game.cpp zc::miss_note, sampled): what holds addr. 1 virtual pool host range, 2 physical (memfd) pool, 0 neither.
+int nvn_pool_kind(const void *a) { uint64_t x = (uint64_t)(uintptr_t)a; int r = 0; pthread_mutex_lock(&g_vp_mu);
+    if (vp_at(x)) r = 1; else for (int i = 0; i < g_nps; i++) if (x >= (uint64_t)(uintptr_t)g_ps[i].mem && x - (uint64_t)(uintptr_t)g_ps[i].mem < g_ps[i].size) { r = 2; break; }
+    pthread_mutex_unlock(&g_vp_mu); return r; }
 uint64_t nvn_sparse_gen(void) { return atomic_load(&g_vp_gen); }
 int nvn_sparse_alias(uint64_t lo, uint64_t hi) {   // [lo, hi) overlaps a virtual pool's host range (its bytes change without a write to them)
     if (hi <= lo) return 0;
