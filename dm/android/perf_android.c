@@ -269,7 +269,8 @@ int dm_cpu_cur_khz(int cpu) {
 }
 static double sysfs_mhz(long long v) { return v > 10000000 ? v / 1e6 : v > 10000 ? v / 1e3 : (double)v; }   // Hz (kgsl), kHz (cpufreq) or MHz
 static struct { int on, leaders[16], nlead, gpu_bad[3]; double gsum, gmin, gmax, dsum, bsum, bmax, csum[16]; int gn, dn, bn, cn; } S;
-static void sysfs_tick(int64_t now) {
+static pthread_mutex_t g_sysfs_mu = PTHREAD_MUTEX_INITIALIZER;   // S is written by the presenting thread (sysfs_tick) and read + reset by the game thread's 300-frame summary (dm_sysfs_window)
+static void sysfs_tick_locked(int64_t now) {
     static int64_t last; if (S.on < 0 || (last && now - last < 1000000000)) return; last = now;
     char b[64]; long long v;
     if (!S.on) {   // first call: switch, cluster leaders, one log line with what is readable
@@ -301,13 +302,18 @@ static void sysfs_tick(int64_t now) {
     for (int i = 0; i < S.nlead; i++) { int k = cpu_khz_read(S.leaders[i]); if (k > 0) S.csum[i] += k / 1000.0; }
     S.cn++;
 }
+static void sysfs_tick(int64_t now) {
+    static int64_t wl; if (wl && now - wl < 1000000000) return; wl = now;   // once a second, before taking the lock
+    pthread_mutex_lock(&g_sysfs_mu); sysfs_tick_locked(now); pthread_mutex_unlock(&g_sysfs_mu);
+}
 // The readings since the previous call as one fragment for the 300-frame summary (hle_nvn.c); returns the number of once-a-second samples (0: none / off).
 int dm_sysfs_window(char *out, size_t cap) {
-    if (S.on <= 0 || !S.cn) { if (cap) out[0] = 0; return 0; }
+    pthread_mutex_lock(&g_sysfs_mu);
+    if (S.on <= 0 || !S.cn) { pthread_mutex_unlock(&g_sysfs_mu); if (cap) out[0] = 0; return 0; }
     size_t o = (size_t)snprintf(out, cap, "GPU kgsl gpuclk 平均/最小/最大 %.0f/%.0f/%.0f MHz（%d 次）、devfreq %.0f MHz、忙碌 平均/最大 %.0f/%.0f%%；CPU 簇当前频率（秒采样均值）:",
         S.gn ? S.gsum / S.gn : -1.0, S.gn ? S.gmin : -1.0, S.gn ? S.gmax : -1.0, S.gn, S.dn ? S.dsum / S.dn : -1.0, S.bn ? S.bsum / S.bn : -1.0, S.bn ? S.bmax : -1.0);
     for (int i = 0; i < S.nlead && o < cap; i++) o += (size_t)snprintf(out + o, cap - o, " cpu%d %.0f", S.leaders[i], S.csum[i] / S.cn);
-    int n = S.cn; S.gsum = S.dsum = S.bsum = S.bmax = S.gmax = 0; S.gmin = 1e18; S.gn = S.dn = S.bn = S.cn = 0; memset(S.csum, 0, sizeof S.csum); return n;
+    int n = S.cn; S.gsum = S.dsum = S.bsum = S.bmax = S.gmax = 0; S.gmin = 1e18; S.gn = S.dn = S.bn = S.cn = 0; memset(S.csum, 0, sizeof S.csum); pthread_mutex_unlock(&g_sysfs_mu); return n;
 }
 
 // ---------------- per present ----------------
