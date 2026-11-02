@@ -14,6 +14,7 @@
 #include <unistd.h>
 #include <sched.h>
 #include <time.h>
+#include <mach/mach.h>
 
 // 预留一整块客体地址空间，按 Horizon 分区（地址值直接用宿主 mmap 得到的真地址）。只占地址、不占内存。
 // 大小从 5 GB 起降档重试（部分设备预留 5 GB 返回 ENOMEM(12)），下限 4864 MiB（游戏要 1 GB 别名+栈 + 3728 MB 堆，4864 − 1024 = 3840 > 3728 + 余量）。
@@ -987,16 +988,270 @@ static _Atomic uint64_t g_jw_kicks, g_jw_stuck;
 // (+0 header, +8 waiter / dependency word, +0x10 function, +0x18 argument), the manager's queues, the worker pool and every traced call
 // from 50 ms before the Acquire to 1 s after it. Followed incrementally: only the trace entries new since the last look are read.
 #define JWW_N 64
-static struct { uint64_t tp, tick, sem, x24, x19; int done; } g_jww[JWW_N];
+static struct { uint64_t tp, tick, sem, x24, x19, caller; int done; } g_jww[JWW_N];
+// JOBGRAPH_DECODER_BEGIN -- pure bounded decoder, exercised by the offline harness.
+#define JG_MAX_RECORDS 0x3800u  // main+2d1b2d8: count at manager+c0408, allocation count*128
+#define JG_MAX_POOL (0x80000u) // main+2d1b70c: external successor allocation
+#define JG_NODES 64
+#define JG_EDGES 128
+#define JG_SCAN_WORDS 1048576u
+#define JG_COMPARE_BYTES (16u * 1024u * 1024u)
+typedef struct { uint64_t w[16]; } jg_record;
+typedef struct {
+    const jg_record *a, *b;
+    const uint32_t *pa, *pb;
+    uint32_t count, pool_bytes;
+    uint64_t compared_bytes;
+    unsigned compare_limited;
+} jg_view;
+typedef struct { uint32_t index, parent, depth, incoming; } jg_node;
+typedef struct { uint32_t from, to, entry, flags; } jg_edge;
+typedef struct {
+    jg_node node[JG_NODES]; jg_edge edge[JG_EDGES];
+    unsigned nn, ne, unstable, invalid, stale, cycles, truncated, scanned;
+} jg_graph;
+enum { JG_LIST_OK, JG_LIST_UNSTABLE, JG_LIST_BOUNDS, JG_LIST_LIMIT };
+enum { JG_EDGE_STALE = 1, JG_EDGE_CYCLE = 2 };
+static int jg_equal(const void *a, const void *b, size_t n) {
+    const unsigned char *x = a, *y = b;
+    for (size_t k = 0; k < n; k++) if (x[k] != y[k]) return 0;
+    return 1;
+}
+static int jg_compare(jg_view *v, const void *a, const void *b, size_t n) {
+    // Charge the full requested span BEFORE comparing, including unequal lists and repeated scans.
+    if (v->compare_limited || n > JG_COMPARE_BYTES - v->compared_bytes) { v->compare_limited = 1; return -1; }
+    v->compared_bytes += n;
+    return jg_equal(a, b, n);
+}
+static int jg_stable(jg_view *v, uint32_t i) {
+    return i && i <= v->count && jg_compare(v, v->a + i - 1, v->b + i - 1, sizeof(jg_record)) > 0;
+}
+static int jg_free(const jg_record *r) { return (r->w[0] & UINT64_C(0x3fffffc)) == UINT64_C(0x3ffc000); }
+static int jg_list(jg_view *v, uint32_t i, const uint32_t **p, uint32_t *n) {
+    *p = NULL; *n = 0;
+    if (!i || i > v->count) return JG_LIST_BOUNDS;
+    if (!jg_stable(v, i)) return v->compare_limited ? JG_LIST_LIMIT : JG_LIST_UNSTABLE;
+    const jg_record *r = v->a + i - 1;
+    uint64_t w = r->w[1], off = (w >> 32) & 0xfffff;
+    uint32_t cnt = (uint32_t)(w & 0x7ffffff), cap = 1u << ((w >> 27) & 15);
+    if (cnt > cap) return JG_LIST_BOUNDS;
+    if (!off) {
+        if (cnt > 8) return JG_LIST_BOUNDS;
+        *p = (const uint32_t *)&r->w[12];
+    } else {
+        uint64_t byte = (off - 1) * 4, bytes = (uint64_t)cnt * 4;
+        if (byte > v->pool_bytes || bytes > v->pool_bytes - byte || !v->pa || !v->pb) return JG_LIST_BOUNDS;
+        int equal = jg_compare(v, (const unsigned char *)v->pa + byte, (const unsigned char *)v->pb + byte, (size_t)bytes);
+        if (equal < 0) return JG_LIST_LIMIT;
+        if (!equal) return JG_LIST_UNSTABLE;
+        *p = (const uint32_t *)((const unsigned char *)v->pa + byte);
+    }
+    *n = cnt; return JG_LIST_OK;
+}
+static void jg_walk(jg_view *v, uint32_t seed, jg_graph *g) {
+    // Caller zeroes g. No guest reads, allocations, locks, or recursion in this decoder.
+    if (!seed || seed > v->count) return;
+    g->node[0] = (jg_node){seed, 0, 0, 0}; g->nn = 1;
+    for (unsigned q = 0; q < g->nn; q++) {
+        for (uint32_t i = 1; i <= v->count; i++) {
+            const uint32_t *p; uint32_t n; int st = jg_list(v, i, &p, &n);
+            if (st == JG_LIST_LIMIT) { g->truncated++; return; }
+            if (st != JG_LIST_OK) { if (!q) { if (st == JG_LIST_UNSTABLE) g->unstable++; else g->invalid++; } continue; }
+            for (uint32_t k = 0; k < n; k++) {
+              if (g->scanned++ == JG_SCAN_WORDS) { g->truncated++; return; }
+              if ((p[k] & 0x3ffff) == g->node[q].index) {
+                unsigned flags = jg_free(v->a + i - 1) ? JG_EDGE_STALE : 0;
+                if (!flags) {
+                    unsigned a = q;
+                    for (;;) { if (g->node[a].index == i) { flags |= JG_EDGE_CYCLE; break; } if (!a) break; a = g->node[a].parent; }
+                    g->node[q].incoming++;
+                }
+                // Old free records retain successor bytes. Keep a few examples without letting
+                // stale index matches exhaust the edge budget before a live predecessor is found.
+                if (flags & JG_EDGE_STALE) { g->stale++; if (g->stale > 8) continue; }
+                if (g->ne == JG_EDGES) { g->truncated++; continue; }
+                g->edge[g->ne++] = (jg_edge){i, g->node[q].index, p[k], flags};
+                if (flags & JG_EDGE_STALE) continue;
+                if (flags & JG_EDGE_CYCLE) { g->cycles++; continue; }
+                unsigned j; for (j = 0; j < g->nn && g->node[j].index != i; j++) {}
+                if (j < g->nn) continue;
+                if (g->nn == JG_NODES || g->node[q].depth >= 16) { g->truncated++; continue; }
+                g->node[g->nn++] = (jg_node){i, q, g->node[q].depth + 1, 0};
+              }
+            }
+        }
+    }
+}
+// JOBGRAPH_DECODER_END
+static int jg_read(uint64_t a, void *p, size_t n) {
+    vm_size_t got = 0;
+    return a && a <= UINT64_MAX - n && !vm_read_overwrite(mach_task_self(), (vm_address_t)a, n, (vm_address_t)p, &got) && got == n;
+}
+// JOBGRAPH_RENDER_CAPTURE_BEGIN -- fixed-size safe reads, also exercised with a mock reader.
+#define JG_RENDER_BYTES 0x420u
+#define JG_RENDER_MAX 4u
+typedef struct {
+    uint64_t index, header, owner, record_status; // 0=different, 1=equal, 2=not compared/work limit
+    uint64_t before[2], after[2], status[2];
+    unsigned char data[2][JG_RENDER_BYTES];
+} jg_render_snapshot;
+static void jg_render_capture(jg_render_snapshot *s) {
+    // status: bit0 pointer-before readable, bit1 V bytes readable, bit2 pointer-after
+    // readable, bit3 same nonzero V before/after. Equal reads are not an atomic snapshot.
+    if (!s->owner || s->owner > UINT64_MAX - 0xac8) return;
+    for (unsigned k = 0; k < 2; k++) {
+        if (jg_read(s->owner + 0xac0, &s->before[k], sizeof s->before[k])) {
+            s->status[k] |= 1;
+            if (!(s->before[k] & 7) && jg_read(s->before[k], s->data[k], JG_RENDER_BYTES)) s->status[k] |= 2;
+        }
+        if (jg_read(s->owner + 0xac0, &s->after[k], sizeof s->after[k])) s->status[k] |= 4;
+        if ((s->status[k] & 5) == 5 && s->before[k] && s->before[k] == s->after[k]) s->status[k] |= 8;
+    }
+}
+// JOBGRAPH_RENDER_CAPTURE_END
+static uint64_t jg_render_word(const jg_render_snapshot *s, unsigned sample, unsigned offset) {
+    uint64_t value; memcpy(&value, s->data[sample] + offset, sizeof value); return value;
+}
+static void jobgraph_render_report(FILE *f, jg_view *v, const jg_graph *g, uint64_t tick) {
+    jg_render_snapshot *snap = calloc(JG_RENDER_MAX, sizeof *snap);
+    if (!snap) { fprintf(f, "render_owner snapshot unavailable: host allocation failed\n"); return; }
+    unsigned count = 0, omitted = 0;
+    for (unsigned j = 0; j < g->nn; j++) {
+        uint32_t index = g->node[j].index; const jg_record *r = v->a + index - 1;
+        // main+32a6530 is the acquire task created at3292064, arg=owner. Its creator
+        // stores a RET barrier in [owner->V+68] under V+3d0 at3292004. main+329885c
+        // submits that handle via manager+78 at32988cc, clears it and +3c2, then
+        // signals V+3c8. This is distinct from the LoadScreen callback-slot patch.
+        if (!g_jt_main_base || r->w[2] < g_jt_main_base || r->w[2] - g_jt_main_base != 0x32a6530 || jg_free(r)) continue;
+        unsigned k; for (k = 0; k < count && snap[k].owner != r->w[3]; k++) {}
+        if (k < count) continue;
+        if (count == JG_RENDER_MAX) { omitted++; continue; }
+        jg_render_snapshot *s = snap + count++; s->index = index; s->header = r->w[0]; s->owner = r->w[3]; s->record_status = jg_stable(v, index) ? 1 : v->compare_limited ? 2 : 0;
+        jg_render_capture(s);
+        fprintf(f, "render_owner node=%#llx header=%016llx generation=%#llx record_comparison=%s owner=%#llx V_source=owner+ac0; bounded two read observations, not atomic; status bits=pointer_before/V_bytes/pointer_after/same_nonzero_V\n",
+            (unsigned long long)s->index, (unsigned long long)s->header, (unsigned long long)(s->header & UINT64_C(0xfffffffffc000000)), s->record_status == 1 ? "equal" : s->record_status == 2 ? "unknown_work_limit" : "different", (unsigned long long)s->owner);
+        for (unsigned n = 0; n < 2; n++) {
+            fprintf(f, "  V_sample=%u status=%#llx before=%#llx after=%#llx", n, (unsigned long long)s->status[n], (unsigned long long)s->before[n], (unsigned long long)s->after[n]);
+            if (s->status[n] & 2) {
+                uint64_t handle = jg_render_word(s, n, 0x68); uint32_t hi = (uint32_t)(handle & 0x3ffff);
+                fprintf(f, " vptr_raw=%#llx event48_ptr_raw=%#llx slot60_raw=%#llx barrier68_handle=%#llx flag3c2_raw=%u event3c8_ptr_raw=%#llx mutex3d0_ptr_raw=%#llx",
+                    (unsigned long long)jg_render_word(s, n, 0), (unsigned long long)jg_render_word(s, n, 0x48), (unsigned long long)jg_render_word(s, n, 0x60), (unsigned long long)handle,
+                    s->data[n][0x3c2], (unsigned long long)jg_render_word(s, n, 0x3c8), (unsigned long long)jg_render_word(s, n, 0x3d0));
+                if (handle && hi && hi <= v->count) {
+                    const jg_record *h = v->a + hi - 1; unsigned in_graph = 0;
+                    for (unsigned q = 0; q < g->nn; q++) if (g->node[q].index == hi) in_graph = 1;
+                    fprintf(f, " handle_index=%#x priority=%u generation=%#llx record_generation_equal=%d record_complete_or_free=%d record_fn=%#llx in_graph=%u (record from earlier table observation)", hi, (unsigned)((handle >> 18) & 7),
+                        (unsigned long long)(handle & UINT64_C(0xfffffffffc000000)), (handle & UINT64_C(0xfffffffffc000000)) == (h->w[0] & UINT64_C(0xfffffffffc000000)), jg_free(h), (unsigned long long)h->w[2], in_graph);
+                } else if (handle) fprintf(f, " handle_index_out_of_table=1");
+            }
+            fputc('\n', f);
+        }
+        fprintf(f, "  V_observations_equal=%d identity_unchanged=%d; equality does not prove a committed transition or exclude ABA\n",
+            (s->status[0] & 2) && (s->status[1] & 2) && jg_equal(s->data[0], s->data[1], JG_RENDER_BYTES),
+            s->status[0] == 15 && s->status[1] == 15 && s->before[0] == s->before[1]);
+    }
+    if (count) {
+        static unsigned saved; fprintf(f, "render_owner snapshot_count=%u omitted_over_cap=%u max=%u\n", count, omitted, JG_RENDER_MAX);
+        // Fixed <9 KiB, at most two files/process. Failed reads remain explicitly flagged.
+        if (saved < 2) {
+            char path[1300]; const char *dir = getenv("DM_RUNTIME_DIR"); snprintf(path, sizeof path, "%s/render-owner-%llu.bin", dir ? dir : ".", (unsigned long long)tick);
+            FILE *out = fopen(path, "wb");
+            if (out) { uint64_t h[8] = {UINT64_C(0x3156524a4d44), 1, tick, count, JG_RENDER_BYTES, sizeof *snap, JG_RENDER_MAX, omitted};
+                saved++; int wrote = fwrite(h, sizeof h, 1, out) == 1 && fwrite(snap, sizeof *snap, count, out) == count; if (fclose(out)) wrote = 0;
+                fprintf(f, "render_owner binary %s complete=%d (eight LE u64 header: magic/version/tick/count/V_bytes/entry_bytes/max/omitted; entries: index/header/owner/record_status[0=different,1=equal,2=unknown_work_limit]/before[2]/after[2]/status[2], then V[2][0x420])\n", path, wrote);
+            }
+        }
+    }
+    free(snap);
+}
+static void jobgraph_report(FILE *f, uint64_t mgr, uint64_t rec, uint64_t tick) {
+    uint64_t m[27], m2[27]; jg_graph graph = {0};
+    // c0348: external allocator mutex/start/cursor/end; c0408: record count; c0410: base.
+    if (mgr > UINT64_MAX - 0xc0420 || !jg_read(mgr + 0xc0348, m, sizeof m)) { fprintf(f, "jobgraph unavailable: manager unreadable\n"); return; }
+    uint32_t count = (uint32_t)m[24]; uint64_t base = m[25], pool = m[1], cursor = m[2], end = m[3];
+    if (!count || count > JG_MAX_RECORDS || !base || (base & 127) || base > UINT64_MAX - (uint64_t)count * 128 || rec < base || (rec - base) % 128 || (rec - base) / 128 >= count) {
+        fprintf(f, "jobgraph unavailable: invalid record bounds base=%#llx count=%u rec=%#llx\n", (unsigned long long)base, count, (unsigned long long)rec); return;
+    }
+    uint32_t pool_bytes = 0; int pool_valid = pool && pool <= cursor && cursor <= end && end - pool <= JG_MAX_POOL;
+    if (pool_valid) pool_bytes = (uint32_t)(cursor - pool);
+    size_t bytes = (size_t)count * sizeof(jg_record), total = bytes * 2 + (size_t)pool_bytes * 2;
+    unsigned char *buf = malloc(total);
+    if (!buf) { fprintf(f, "jobgraph unavailable: host allocation %zu failed\n", total); return; }
+    jg_view v = {(const jg_record *)buf, (const jg_record *)(buf + bytes), (const uint32_t *)(buf + bytes * 2), (const uint32_t *)(buf + bytes * 2 + pool_bytes), count, pool_bytes};
+    uint64_t t0, t1, hz; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(t0)); __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+    int ok = jg_read(base, (void *)v.a, bytes) && (!pool_bytes || jg_read(pool, (void *)v.pa, pool_bytes)) &&
+             jg_read(base, (void *)v.b, bytes) && (!pool_bytes || jg_read(pool, (void *)v.pb, pool_bytes)) && jg_read(mgr + 0xc0348, m2, sizeof m2);
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(t1));
+    if (!ok || m[24] != m2[24] || m[25] != m2[25] || m[1] != m2[1]) { fprintf(f, "jobgraph unavailable: read failed or table identity changed\n"); free(buf); return; }
+    uint32_t seed = (uint32_t)((rec - base) / 128 + 1);
+    jg_walk(&v, seed, &graph);
+    fprintf(f, "jobgraph snapshot base=%#llx count=%u bytes=%zu external=%#llx/%u valid=%d metadata_changed=%d capture_ms=%.3f; two read observations, not an atomic global snapshot; trace ring publication is heuristic\n",
+        (unsigned long long)base, count, bytes, (unsigned long long)pool, pool_bytes, pool_valid, !jg_equal(m, m2, sizeof m), hz ? (double)(t1 - t0) * 1000 / hz : 0);
+    for (unsigned j = 0; j < graph.nn; j++) {
+        const jg_node *node = graph.node + j; const jg_record *r = v.a + node->index - 1; const uint32_t *p; uint32_t n; int ls = jg_list(&v, node->index, &p, &n);
+        fprintf(f, "  node idx=%#x rec=%#llx depth=%u stable=%d complete_or_free=%d header=%016llx word=%016llx generation=%#llx fn=%#llx main_offset=%#llx arg=%#llx dependencies=%u holds_raw=%u wait_slot=%u waiters=%u incoming_active=%u list_status=%d successors=%u",
+            node->index, (unsigned long long)(base + (node->index - 1) * 128), node->depth, jg_stable(&v, node->index), jg_free(r),
+            (unsigned long long)r->w[0], (unsigned long long)r->w[1], (unsigned long long)(r->w[0] & UINT64_C(0xfffffffffc000000)),
+            (unsigned long long)r->w[2], (unsigned long long)(r->w[2] >= g_jt_main_base ? r->w[2] - g_jt_main_base : UINT64_MAX), (unsigned long long)r->w[3],
+            (unsigned)((r->w[0] >> 2) & 4095), (unsigned)((r->w[0] >> 14) & 4095), (unsigned)((r->w[1] >> 52) & 63), (unsigned)((r->w[1] >> 58) & 7), node->incoming, ls, n);
+        if (ls == JG_LIST_OK) for (uint32_t k = 0; k < n && k < 8; k++) fprintf(f, " %08x", p[k]);
+        if (!node->incoming && (r->w[0] & 0x3ffc) && !jg_free(r)) {
+            if (graph.truncated || v.compare_limited) fprintf(f, " [scan incomplete/work limit: predecessor unknown]");
+            else fprintf(f, " [no stable active predecessor found: missing edge / explicit gate / snapshot race remain possible]");
+        }
+        fputc('\n', f);
+        // Bounded per-node history complements the snapshot. These ring entries are NOT committed events;
+        // pointer/index matches may belong to older generations, which remain visible in Done headers.
+        uint64_t tn = __atomic_load_n(&g_jt.idx, __ATOMIC_ACQUIRE), lo = tn > JT_N ? tn - JT_N : 0, at = base + (node->index - 1) * 128;
+        unsigned shown = 0;
+        for (uint64_t k = tn; k > lo && shown < 4; k--) { jt_ev_t x = g_jt.ev[(k - 1) & (JT_N - 1)];
+            if (!((x.fn >= 10 && x.fn <= 12 && x.arg == at) || (x.fn == 13 && x.sem == at) ||
+                  (x.fn >= 4 && x.fn <= 9 && (x.sem & 0x3ffff) == node->index))) continue;
+            shown++;
+            fprintf(f, "    history_heuristic %+.3f ms %s tp=%#llx caller=main+%#llx value=%#llx arg=%#llx new_or_context=%#llx handle_or_context=%#llx\n",
+                hz ? (double)(int64_t)(x.tick - tick) * 1000 / hz : 0, jt_names[x.fn & 15], (unsigned long long)x.tp,
+                (unsigned long long)(x.lr - g_jt_main_base), (unsigned long long)x.sem, (unsigned long long)x.arg, (unsigned long long)x.x19, (unsigned long long)x.x24);
+        }
+    }
+    for (unsigned j = 0; j < graph.ne; j++) { const jg_edge *e = graph.edge + j; unsigned kind = e->entry >> 30;
+        fprintf(f, "  edge %#x -> %#x raw=%08x kind=%s stale_or_free_candidate=%u cycle_candidate=%u (successor entries contain no generation)\n", e->from, e->to, e->entry,
+            kind == 0 ? "release4004/unblock" : kind == 1 ? "schedule" : "release4000", !!(e->flags & JG_EDGE_STALE), !!(e->flags & JG_EDGE_CYCLE)); }
+    jobgraph_render_report(f, &v, &graph, tick);
+    fprintf(f, "jobgraph summary nodes=%u edges=%u unstable_records=%u invalid_lists=%u stale_candidates=%u cycle_candidates=%u truncated=%u inspected_successors=%u compared_bytes=%llu compare_budget=%u validation_limited=%u\n", graph.nn, graph.ne, graph.unstable, graph.invalid, graph.stale, graph.cycles, graph.truncated, graph.scanned, (unsigned long long)v.compared_bytes, JG_COMPARE_BYTES, v.compare_limited);
+    // At most two <=2.25 MiB files per process, only while the waited record is still stable and pending.
+    static unsigned saved;
+    if (saved < 2 && jg_stable(&v, seed) && !jg_free(v.a + seed - 1)) {
+        char path[1300]; const char *dir = getenv("DM_RUNTIME_DIR");
+        snprintf(path, sizeof path, "%s/jobgraph-%llu.bin", dir ? dir : ".", (unsigned long long)tick);
+        FILE *out = fopen(path, "wb");
+        if (out) { uint64_t header[8] = {UINT64_C(0x48504152474a4d44), 1, base, count, pool, pool_bytes, tick, !jg_equal(m, m2, sizeof m)};
+            saved++; int wrote = fwrite(header, sizeof header, 1, out) == 1 && fwrite(v.a, bytes, 1, out) == 1 && (!pool_bytes || fwrite(v.pa, pool_bytes, 1, out) == 1);
+            if (fclose(out)) wrote = 0;
+            fprintf(f, "jobgraph binary %s complete=%d (header eight LE u64: magic/version/base/count/pool/pool_bytes/tick/metadata_changed; then records[128] and external bytes; first observation only)\n", path, wrote); }
+    }
+    free(buf);
+}
+extern void dm_thread_wait_snapshot(FILE *f);
 static void jobhang_report(int i, uint8_t *mg, uint64_t *pool, uint64_t frq) {
     char path[1300]; const char *d = getenv("DM_RUNTIME_DIR"); snprintf(path, sizeof path, "%s/jobhang.txt", d ? d : ".");
     FILE *f = fopen(path, "a"); if (!f) { LOG("[jobwatch] cannot write %s: errno %d", path, errno); return; }
     uint64_t now; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(now));
-    const uint64_t *r = (const uint64_t *)(uintptr_t)(g_jww[i].x24 - 0x80);
-    fprintf(f, "=== job wait of tp %#llx on semaphore %#llx for %.1f ms; semaphore count %d\n", (unsigned long long)g_jww[i].tp, (unsigned long long)g_jww[i].sem,
-        (double)(now - g_jww[i].tick) * 1000.0 / (double)frq, *(const volatile int32_t *)(uintptr_t)(g_jww[i].sem + 0x14));
-    fprintf(f, "record %p: header %016llx word %016llx fn main+%#llx arg %#llx\n", (const void *)r, (unsigned long long)r[0], (unsigned long long)r[1], (unsigned long long)(r[2] - g_jt_main_base), (unsigned long long)r[3]);
-    for (int k = 4; k < 16; k++) fprintf(f, " %016llx", (unsigned long long)r[k]); fputc('\n', f);
+    const int record_wait = g_jww[i].caller == 0x2d16138;
+    const uint64_t rec = g_jww[i].x24 >= 0x80 ? g_jww[i].x24 - 0x80 : 0;
+    uint64_t r[16]; int32_t sem_count = -1;
+    if (g_jww[i].sem <= UINT64_MAX - 0x14) jg_read(g_jww[i].sem + 0x14, &sem_count, sizeof sem_count);
+    const int have_record = record_wait && jg_read(rec, r, sizeof r);
+    fprintf(f, "=== %s wait of tp %#llx on semaphore %#llx for %.1f ms; semaphore count %d caller main+%#llx\n", record_wait ? "job" : "counter", (unsigned long long)g_jww[i].tp, (unsigned long long)g_jww[i].sem,
+        (double)(now - g_jww[i].tick) * 1000.0 / (double)frq, sem_count, (unsigned long long)g_jww[i].caller);
+    if (have_record) {
+        fprintf(f, "record %p: header %016llx word %016llx fn main+%#llx arg %#llx\n", (const void *)(uintptr_t)rec, (unsigned long long)r[0], (unsigned long long)r[1], (unsigned long long)(r[2] - g_jt_main_base), (unsigned long long)r[3]);
+        for (int k = 4; k < 16; k++) fprintf(f, " %016llx", (unsigned long long)r[k]); fputc('\n', f);
+    } else if (!record_wait) {
+        uint64_t raw[8]; fprintf(f, "counter object %#llx (not a job record):", (unsigned long long)g_jww[i].x24);
+        if (jg_read(g_jww[i].x24, raw, sizeof raw)) for (unsigned k = 0; k < 8; k++) fprintf(f, " %016llx", (unsigned long long)raw[k]);
+        else fprintf(f, " unreadable");
+        fputc('\n', f);
+    } else fprintf(f, "record %#llx unreadable\n", (unsigned long long)rec);
     if (mg) {
         fprintf(f, "pool %p state %016llx", (void *)pool, (unsigned long long)pool[0]); for (int k = 1; k < 13; k++) fprintf(f, " %016llx", (unsigned long long)pool[k]); fputc('\n', f);
         for (int q = 0; q < 6; q++) { const uint64_t w = *(const volatile uint64_t *)(mg + 0x100 + q * 8); const uint64_t *sl = (const uint64_t *)(mg + ((uint64_t)q << 17) + 0x180);
@@ -1009,12 +1264,13 @@ static void jobhang_report(int i, uint8_t *mg, uint64_t *pool, uint64_t frq) {
         for (int s = 0; s < 64; s++) { const uint64_t *e = (const uint64_t *)(mg + 0xc4780 + s * 16); if (e[0] == g_jww[i].sem || (uint32_t)e[1]) fprintf(f, " [%d]=%llx/%u", s + 1, (unsigned long long)e[0], (uint32_t)e[1]); }
         fputc('\n', f);
     }
-    if (mg) {   // the record's index (records at [manager + 0xc0410] + index * 128) and its newest queue pushes / pops
-        const uint64_t base = *(const uint64_t *)(mg + 0xc0410), rec = g_jww[i].x24 - 0x80, idx = (rec + 0x80 - base) / 128;
+    if (mg && have_record) {   // index 1 is at base; counter waits have no record at x24-0x80
+        const uint64_t base = *(const uint64_t *)(mg + 0xc0410), idx = (rec + 0x80 - base) / 128;
         uint64_t n = __atomic_load_n(&g_jt.idx, __ATOMIC_ACQUIRE), lo = n > JT_N ? n - JT_N : 0; int c = 0;
         fprintf(f, "record index %#llx: newest pushes / pops / runs of it (slot = the record a run read; records base %#llx):\n", (unsigned long long)idx, (unsigned long long)base);
         for (uint64_t k = n; k > lo && c < 24; k--) { const jt_ev_t *x = &g_jt.ev[(k - 1) & (JT_N - 1)];
-            if (x->fn == 13 && x->sem == rec) { c++; const uint64_t *a = (const uint64_t *)(uintptr_t)x->arg;
+            if (x->fn == 13 && x->sem == rec) { c++; uint64_t a[4];
+                if (!jg_read(x->arg, a, sizeof a)) { fprintf(f, "  Hold other record %#llx unreadable\n", (unsigned long long)x->arg); continue; }
                 fprintf(f, "  %+9.3f ms Hold on it by tp=%#llx from main+%#llx; other record %#llx now: header %016llx word %016llx fn main+%#llx\n",
                     (double)(int64_t)(x->tick - g_jww[i].tick) * 1000.0 / (double)frq, (unsigned long long)x->tp, (unsigned long long)(x->lr - g_jt_main_base),
                     (unsigned long long)x->arg, (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)(a[2] - g_jt_main_base)); continue; }
@@ -1024,30 +1280,22 @@ static void jobhang_report(int i, uint8_t *mg, uint64_t *pool, uint64_t frq) {
                 fprintf(f, "  %+9.3f ms %s value %#llx tp=%#llx main+%#llx slot %#llx prio %llu\n", (double)(int64_t)(x->tick - g_jww[i].tick) * 1000.0 / (double)frq, jt_names[x->fn & 15],
                     (unsigned long long)x->sem, (unsigned long long)x->tp, (unsigned long long)(x->lr - g_jt_main_base), (unsigned long long)x->arg, (unsigned long long)x->x24); } }
     }
+    if (mg && have_record) jobgraph_report(f, (uint64_t)(uintptr_t)mg, rec, g_jww[i].tick);
+    dm_thread_wait_snapshot(f);
+    fprintf(f, "trace notes: ring reservation precedes entry publication; raw events are heuristic; RunEnd repeats on completion CAS retry and also follows RunPar\n");
     const uint64_t t0 = g_jww[i].tick - frq / 20, t1 = g_jww[i].tick + frq;
     uint64_t n = __atomic_load_n(&g_jt.idx, __ATOMIC_ACQUIRE), lo = n > JT_N ? n - JT_N : 0; int c = 0;
     for (uint64_t j = lo; j < n && c < 3000; j++) { const jt_ev_t *x = &g_jt.ev[j & (JT_N - 1)]; if (x->tick < t0 || x->tick > t1) continue; c++;
         fprintf(f, "%+9.3f ms sem=%#llx tp=%#llx %s main+%#llx arg=%#llx x19=%#llx x24=%#llx\n", (double)(int64_t)(x->tick - g_jww[i].tick) * 1000.0 / (double)frq,
             (unsigned long long)x->sem, (unsigned long long)x->tp, jt_names[x->fn & 15], (unsigned long long)(x->lr - g_jt_main_base), (unsigned long long)x->arg, (unsigned long long)x->x19, (unsigned long long)x->x24); }
     fclose(f);
-    LOG("[jobwatch] thread tp %#llx waits in the job wait for over 1.5 s: report in %s", (unsigned long long)g_jww[i].tp, path);
+    LOG("[jobwatch] thread tp %#llx waits in %s wait for over 1.5 s: report in %s", (unsigned long long)g_jww[i].tp, record_wait ? "job" : "counter", path);
 }
-// [ETERNAL] Run / RunEnd pairing per thread (jobs nest: a job runs other jobs while it waits): RunEnd's x28 must be the record of
-// the innermost open Run of that thread. A mismatch = a callee-saved register changed across the job function.
-#define RE_TP 64
-#define RE_DEPTH 32
-static struct { uint64_t tp; int n; uint64_t rec[RE_DEPTH], val[RE_DEPTH]; } g_re[RE_TP];
+// RunEnd is the completion LDAXR retry head, not a unique function-return event; RunPar also converges there.
+// Keep the raw evidence, but suppress the former x28-clobber verdict: retries, parallel jobs, and uncommitted ring entries
+// can all produce an apparent mismatched stack. A future assertion needs committed events and complete per-thread coverage.
 static void runend_check(const jt_ev_t *x) {
-    int k = 0; while (k < RE_TP && g_re[k].tp && g_re[k].tp != x->tp) k++;
-    if (k == RE_TP) return;
-    g_re[k].tp = x->tp;
-    if (x->fn == 6) { if (g_re[k].n < RE_DEPTH) { g_re[k].rec[g_re[k].n] = x->arg; g_re[k].val[g_re[k].n] = x->sem; } g_re[k].n++; return; }
-    if (x->fn != 9) return;
-    if (g_re[k].n <= 0) return;   // trace started inside a job
-    int d = --g_re[k].n; if (d >= RE_DEPTH) return;
-    if (g_re[k].rec[d] != x->arg || g_re[k].val[d] != x->sem) { static unsigned told; if (told++ < 50)
-        LOG("[jobwatch] RunEnd MISMATCH (tp %#llx depth %d): Run record %#llx value %#llx -> after fn x28 %#llx x27 %#llx (callee-saved register changed across the job function)",
-            (unsigned long long)x->tp, d, (unsigned long long)g_re[k].rec[d], (unsigned long long)g_re[k].val[d], (unsigned long long)x->arg, (unsigned long long)x->sem); }
+    (void)x;
 }
 static void jobhang_follow(uint64_t *seen, uint8_t *mg, uint64_t *pool, uint64_t frq) {
     uint64_t n = __atomic_load_n(&g_jt.idx, __ATOMIC_ACQUIRE), j = *seen; if (n - j > JT_N / 2) j = n - JT_N / 2;
@@ -1060,12 +1308,15 @@ static void jobhang_follow(uint64_t *seen, uint8_t *mg, uint64_t *pool, uint64_t
         while (k < JWW_N && g_jww[k].tp && g_jww[k].tp != tp) k++;
         if (k == JWW_N) continue;
         if (x->fn == 0 && (x->lr - g_jt_main_base == 0x2d16138 || x->lr - g_jt_main_base == 0x2d162f0)) { if (g_jww[k].tp != tp || g_jww[k].tick != x->tick) { int dn = g_jww[k].tp == tp ? g_jww[k].done : 0;
-            g_jww[k].tp = tp; g_jww[k].tick = x->tick; g_jww[k].sem = x->sem; g_jww[k].x24 = x->x24; g_jww[k].x19 = x->x19; g_jww[k].done = dn & 2; } }
+            g_jww[k].tp = tp; g_jww[k].tick = x->tick; g_jww[k].sem = x->sem; g_jww[k].x24 = x->x24; g_jww[k].x19 = x->x19; g_jww[k].caller = x->lr - g_jt_main_base; g_jww[k].done = dn & 2; } }
         else if (g_jww[k].tp == tp) g_jww[k].tick = 0; }
     *seen = n;
     uint64_t now; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(now));
     for (int k = 0; k < JWW_N && g_jww[k].tp; k++) if (g_jww[k].tick && !(g_jww[k].done & 1) && now - g_jww[k].tick > frq * 3 / 2) {
-        static int reports; g_jww[k].done |= 1; if (reports++ < 4) jobhang_report(k, mg, pool, frq); }
+        static unsigned job_reports, counter_reports; g_jww[k].done |= 1;
+        unsigned *reports = g_jww[k].caller == 0x2d16138 ? &job_reports : &counter_reports;
+        unsigned cap = g_jww[k].caller == 0x2d16138 ? 4u : 1u;
+        if ((*reports)++ < cap) jobhang_report(k, mg, pool, frq); }
 }
 uint64_t dm_jobwatch_kicks(void) { return atomic_load(&g_jw_kicks); }
 static void *jobwatch_thread(void *arg) {
@@ -1121,9 +1372,54 @@ static void eternal_jobwatch_start(void) {
     if (mode <= 0) { LOG("[jobwatch] DM_JOB_WATCH=0: off"); return; }
     pthread_t t; if (pthread_create(&t, NULL, jobwatch_thread, (void *)(intptr_t)mode) == 0) pthread_detach(t);
 }
+static void eternal_render_handoff_patch(module_t *m) {
+    const char *e = getenv("DM_RENDER_HANDOFF_FIX");
+    if (e && !strcmp(e, "0")) { LOG("[patch] render handoff: DM_RENDER_HANDOFF_FIX=0, not patched"); return; }
+    // The render callback publishes V+5b0 through Submit, which wakes a worker before
+    // returning. That worker can complete the old child and run the next producer,
+    // overwriting V+5b0 before the old consumer's final clear. Take ownership BEFORE
+    // enqueueing, in both callback and synchronous paths. Keep the full handle in x1;
+    // no forced completion, new trampoline, register clobber, or source-file mutation.
+    static const uint64_t site[2] = {0x3298434, 0x3299038};
+    static const uint32_t original[4] = {0xf9400008, 0xf9403d08, 0xd63f0100, 0xf902da7f};
+    static const uint32_t replacement[4] = {0xf902da7f, 0xf9400008, 0xf9403d08, 0xd63f0100};
+    if (!m->base || m->size < site[1] + sizeof original || (m->text_end && m->text_end < site[1] + sizeof original)) {
+        LOG("[patch] render handoff: invalid main text bounds, not patched"); return;
+    }
+    // Validate BOTH sites before changing either page or instruction.
+    for (unsigned j = 0; j < 2; j++) {
+        uint32_t *w = (uint32_t *)(m->base + site[j]);
+        if (memcmp(w, original, sizeof original)) {
+            LOG("[patch] render handoff: main+%#llx = %08x %08x %08x %08x, unexpected build, neither site patched", (unsigned long long)site[j], w[0], w[1], w[2], w[3]); return;
+        }
+    }
+    uintptr_t pg = (uintptr_t)getpagesize(), page[2];
+    if (!pg || (pg & (pg - 1))) { LOG("[patch] render handoff: invalid page size, not patched"); return; }
+    page[0] = (uintptr_t)(m->base + site[0]) & ~(pg - 1); page[1] = (uintptr_t)(m->base + site[1]) & ~(pg - 1);
+    unsigned np = page[0] == page[1] ? 1 : 2, opened = 0;
+    for (; opened < np; opened++) if (mprotect((void *)page[opened], pg, PROT_READ | PROT_WRITE)) {
+        int saved_errno = errno, restore_ok = 1;
+        for (unsigned k = 0; k < opened; k++) if (mprotect((void *)page[k], pg, PROT_READ | PROT_EXEC)) {
+            LOG("[patch] render handoff: failed to restore RX page %#llx errno %d", (unsigned long long)page[k], errno); restore_ok = 0;
+        }
+        if (!restore_ok) die("render handoff: RX rollback failed; refusing to execute non-executable guest text");
+        LOG("[patch] render handoff: RW protection errno %d, no instructions changed", saved_errno); return;
+    }
+    for (unsigned j = 0; j < 2; j++) { memcpy(m->base + site[j], replacement, sizeof replacement); sys_icache_invalidate(m->base + site[j], sizeof replacement); }
+    int rx_ok = 1;
+    for (unsigned k = 0; k < np; k++) if (mprotect((void *)page[k], pg, PROT_READ | PROT_EXEC)) {
+        // Always attempt RX for every page, including when a previous restoration failed.
+        LOG("[patch] render handoff: failed to restore RX page %#llx errno %d", (unsigned long long)page[k], errno); rx_ok = 0;
+    }
+    if (!rx_ok) die("render handoff: RX restoration failed; refusing to execute non-executable guest text");
+    LOG("[patch] render handoff: V+5b0 taken before submit at main+3298434 and main+3299038 (DM_RENDER_HANDOFF_FIX=0 disables)");
+}
+#include "eternal_phase_sync.h"
 void eternal_runtime_patches(void) {
     module_t *m = NULL; for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) m = &g_mod[i];
     if (!m || !m->base) return;
+    eternal_render_handoff_patch(m);
+    eternal_phase_completion_patch(m);
     uint8_t *b = (uint8_t *)m->base;
     const uint64_t call = 0x32b6c8c, tramp = 0x356eae0;   // text ends at 0x356ead0, .rodata starts at 0x356f000
     uint32_t *w = (uint32_t *)(b + call), *t = (uint32_t *)(b + tramp);

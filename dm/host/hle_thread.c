@@ -717,6 +717,61 @@ void dm_nos_wait_end(void *tok) {
 #endif
     G_UNLOCK();
 }
+
+#ifdef DM_GAME_ETERNAL
+// Host-only hang evidence. Never wait for G, dereference a guest object, or do
+// file I/O while holding G. Only copy immutable or G-protected fields; the
+// last_svc/last_lr counters are deliberately excluded (written outside G).
+void dm_thread_wait_snapshot(FILE *f) {
+    enum { SNAP_MAX = 128 };
+    typedef struct {
+        uint32_t handle, wtag;
+        uint64_t id, entry, arg, tp, waddr, wkey, nw_obj, nw_lr, nw_ns;
+        int started, exited, wkind, woke, native_wait, nw_kind;
+    } wait_row;
+    wait_row *rows = calloc(SNAP_MAX, sizeof *rows);
+    if (!rows) { fprintf(f, "thread_wait_snapshot unavailable: allocation failed\n"); return; }
+    int rc = pthread_mutex_trylock(&G);
+    if (rc) {
+        free(rows);
+        fprintf(f, "thread_wait_snapshot unavailable: G trylock=%d holder_tid=%d holder_line=%d\n",
+                rc, atomic_load(&g_G_tid), atomic_load(&g_G_line));
+        return;
+    }
+    G_took(__LINE__);
+    uint64_t captured_ns = now_ns();
+    size_t n = 0;
+    thr_t *t = g_all;
+    for (; t && n < SNAP_MAX; t = t->all) {
+        wait_row *r = &rows[n++];
+        r->handle = t->handle; r->id = t->id;
+        r->entry = t->entry; r->arg = t->arg;
+        r->started = t->started; r->exited = t->exited;
+        r->wkind = t->wkind; r->woke = t->woke;
+        r->native_wait = t->native_wait; r->nw_kind = t->nw_kind;
+        // tp is initialized before the thread first takes G. A published wait
+        // establishes that initialization; a not-yet-started thread may race it.
+        if (r->wkind || r->native_wait) r->tp = t->tp;
+        if (r->wkind) { r->waddr = t->waddr; r->wkey = t->wkey; r->wtag = t->wtag; }
+        if (r->nw_kind) { r->nw_obj = t->nw_obj; r->nw_lr = t->nw_lr; r->nw_ns = t->nw_ns; }
+    }
+    int truncated = t != NULL;
+    G_UNLOCK();
+    fprintf(f, "thread_wait_snapshot ns=%llu rows=%zu truncated=%d (host waits only; separate observation from guest graph/V; zero tp means not captured)\n",
+            (unsigned long long)captured_ns, n, truncated);
+    for (size_t i = 0; i < n; ++i) {
+        const wait_row *r = &rows[i];
+        uint64_t age = r->nw_kind && captured_ns >= r->nw_ns ? captured_ns - r->nw_ns : 0;
+        fprintf(f, "thread_wait handle=%#x id=%llu tp=%#llx entry=%#llx arg=%#llx started=%d exited=%d wkind=%d woke=%d addr=%#llx key=%#llx tag=%#x native_depth=%d native_kind=%d native_obj=%#llx native_lr=%#llx native_age_ns=%llu\n",
+                r->handle, (unsigned long long)r->id, (unsigned long long)r->tp,
+                (unsigned long long)r->entry, (unsigned long long)r->arg, r->started, r->exited,
+                r->wkind, r->woke, (unsigned long long)r->waddr, (unsigned long long)r->wkey,
+                r->wtag, r->native_wait, r->nw_kind, (unsigned long long)r->nw_obj,
+                (unsigned long long)r->nw_lr, (unsigned long long)age);
+    }
+    free(rows);
+}
+#endif
 // 主线程的短等待先自旋再睡：D2R 主线程每帧约 45 次等工作线程持有的客体锁，81% 只等 10–25 µs（Redmi K50 Ultra 营地），其中大半是
 // futex 睡下、唤醒与核心退出空闲的开销，而不是持锁时间。先照常登记为等待者（交接仍会选中它），放开 G，轮询自己的 woke 至多
 // g_spin_ns，再照旧睡。宿主不要求就不开：DM_HLE_SPIN_US（安卓 App 设置）；只有客体主线程自旋。
@@ -1132,7 +1187,7 @@ void svc_thread_dump(void) {
         dm_jobtrace_dump(want, nw);
         void dm_nativeos_dump(const uint64_t *, const uint32_t *, int) __attribute__((weak));
         if (dm_nativeos_dump) { uint64_t no[64]; uint32_t nt[64]; int nn = 0;   // DM_NATIVE_OS: the objects native waiters sleep on
-            for (thr_t *t = g_all; t && nn < 64; t = t->all) if (t->nw_kind && !t->exited) { no[nn] = t->nw_obj; nt[nn] = t->handle; nn++; }
+            for (thr_t *t = g_all; t && nn < 64; t = t->all) if (t->nw_kind > 0 && t->nw_kind < 7 && !t->exited) { no[nn] = t->nw_obj; nt[nn] = t->handle; nn++; }
             dm_nativeos_dump(no, nt, nn); }
         for (thr_t *t = g_all; t; t = t->all) fprintf(stderr, "[dm] thread %#x tp=%#llx\n", t->handle, (unsigned long long)t->tp); }
 #endif
@@ -1184,9 +1239,9 @@ void svc_thread_dump(void) {
                 m ? m->name : "?", m ? t->last_lr - (uint64_t)m->base : t->last_lr);
 #ifdef DM_GAME_ETERNAL
         if (t->nw_kind) {   // [ETERNAL] DM_NATIVE_OS: sleeping on a host futex for an nn::os object (hle_nativeos.c)
-            static const char *const nk[] = {"?", "mutex", "condition variable", "semaphore", "event", "rw lock (read)", "rw lock (write)"};
+            static const char *const nk[] = {"?", "mutex", "condition variable", "semaphore", "event", "rw lock (read)", "rw lock (write)", "stream completion"};
             module_t *lm = module_of((void *)t->nw_lr);
-            fprintf(stderr, "[dm]   %#x native wait: %s %#llx for %.1f ms, called from %s+%#llx\n", t->handle, nk[t->nw_kind < 7 ? t->nw_kind : 0],
+            fprintf(stderr, "[dm]   %#x native wait: %s %#llx for %.1f ms, called from %s+%#llx\n", t->handle, nk[t->nw_kind < 8 ? t->nw_kind : 0],
                     (unsigned long long)t->nw_obj, (now_ns() - t->nw_ns) / 1e6, lm ? lm->name : "?", (unsigned long long)(lm ? t->nw_lr - (uint64_t)lm->base : t->nw_lr));
         }
         if (!t->exited && (g_csched > 0 || t->vcore >= 0))   // [ETERNAL] its emulated core

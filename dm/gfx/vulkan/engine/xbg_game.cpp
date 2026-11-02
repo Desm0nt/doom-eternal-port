@@ -5,6 +5,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <errno.h>
+#include <new>
 #include "../../nvn/nvn_copy_pitch.h"
 #include "../../xtrace.h"
 #include <pthread.h>
@@ -191,10 +192,28 @@ bool storage_without_format_listed(VkFormat f){
     }
 }
 uint64_t last_attachment_trace=UINT64_MAX;
+bool capture_details_enabled(){
+    static const bool enabled=[](){std::string dir=cfg.shader_directory;size_t cut=dir.find_last_of('/');if(cut!=std::string::npos)dir.resize(cut);
+        FILE *f=fopen((dir+"/gfx-capture-details").c_str(),"rb");if(!f)return false;fclose(f);return true;}();return enabled;
+}
+struct CaptureRange {
+    bool enabled=false;uint32_t binding=0,base_layer=0,layers=0,base_mip=0,mips=0;uint64_t serial=0;
+    bool matches(uint32_t b,uint64_t s)const{return enabled && binding==b && (!serial || serial==s);}
+};
+bool capture_range_parse(const char *selector,uint32_t layer,uint32_t layers,uint32_t mip,uint32_t mips,CaptureRange &out){
+    out=CaptureRange{};if(!selector || !*selector || !layers || !mips || layers>64 || mips>64 || uint64_t(layers)*mips>64 || layer>1048576 || mip>31)return false;
+    const char *p=selector;uint64_t binding=0,serial=0;
+    while(*p>='0' && *p<='9'){binding=binding*10+unsigned(*p++-'0');if(binding>4095)return false;}
+    if(p==selector)return false;
+    if(*p=='@'){const char *start=++p;while(*p>='0' && *p<='9'){unsigned digit=unsigned(*p++-'0');if(serial>(UINT64_MAX-digit)/10)return false;serial=serial*10+digit;}if(p==start || !serial)return false;}
+    if(*p)return false;
+    out={true,uint32_t(binding),layer,layers,mip,mips,serial};return true;
+}
 struct Capture {
     std::string directory;FILE *trace=nullptr;uint64_t frame=0,bytes=0;
     unsigned events=0,skip=0,seen=0,maxev=16;bool active=false;
     std::string match;bool matched=false;   // optional shader-key prefix: capture starts at the (skip+1)-th draw using it
+    CaptureRange range; // optional diagnostic input subrange; the actual descriptor view is unchanged
     ~Capture(){if(trace)fclose(trace);}
 } capture;
 uint64_t capture_limit=64ull*1024*1024;   // in-game capture: third number of gfx-capture-now (MiB) overrides it
@@ -221,6 +240,7 @@ bool capture_begin(const char *kind,uint64_t present,const char *vs=nullptr,cons
         auto hit=[](const char *k){return k && !std::strncmp(k,capture.match.c_str(),capture.match.size());};
         if(!hit(vs) && !hit(ps))return false;if(capture.seen++<capture.skip)return false;capture.matched=true;
     } else if(capture.match.empty() && capture.seen++<capture.skip)return false;
+    if(capture.frame==UINT64_MAX)capture.frame=present+1; // resolve the trigger wildcard only after prefix/skip matched
     capture.active=capture.events<capture.maxev;
     if(capture.active){++capture.events;capture_log("EVENT frame=%llu event=%u kind=%s",(unsigned long long)capture.frame,capture.events,kind);}
     return capture.active;
@@ -233,6 +253,12 @@ void capture_data(const char *label,const void *data,size_t bytes){
     if(!file){capture_log("IO_ERROR file=%s",leaf);return;}
     size_t written=fwrite(data,1,bytes,file);int closed=fclose(file);capture.bytes+=written;
     capture_log("FILE name=%s bytes=%zu requested=%zu closed=%d",leaf,written,bytes,closed);
+}
+void capture_complete(uint64_t present,uint64_t serial,VkImage presented){
+    if(!capture.trace || present!=capture.frame)return;
+    capture_log("END frame=%llu events=%u bytes=%llu presentedSerial=%llu image=%p",(unsigned long long)capture.frame,capture.events,(unsigned long long)capture.bytes,(unsigned long long)serial,(void*)presented);
+    fclose(capture.trace);capture.trace=nullptr;capture.active=false;
+    xbg_logf("NVN one-frame capture complete frame=%llu events=%u bytes=%llu",(unsigned long long)capture.frame,capture.events,(unsigned long long)capture.bytes);
 }
 // Diagnostic reads must remain available after runtime's fatal callback performs
 // a nonlocal exit with the backend mutex held. Counters do not own GPU state.
@@ -580,7 +606,7 @@ extern bool resolving_pending,read_preflight;
 uint64_t snap_site_bytes[6]={},snap_site_req[6]={};unsigned snap_site=0;
 std::unordered_set<uint64_t> storage_pages;uint64_t storage_snap_count=0;
 namespace wtrack{extern uint64_t copied_bytes,dirty_pages,mismatches,fallbacks;}
-extern std::atomic<uint64_t> memo_epoch;extern uint64_t key_diff[14];extern uint64_t memo_bump[5];extern uint64_t xmemo_hits,xmemo_drops;struct PinRef{VkDescriptorSetLayout layout;uint32_t refs;};extern std::unordered_map<VkDescriptorSet,PinRef> memo_pinned[2];
+extern std::atomic<uint64_t> memo_epoch,buffer_memo_epoch;extern uint64_t key_diff[14];extern uint64_t memo_bump[5];extern uint64_t xmemo_hits,xmemo_drops;struct PinRef{VkDescriptorSetLayout layout;uint32_t refs;};extern std::unordered_map<VkDescriptorSet,PinRef> memo_pinned[2];
 extern bool pipe_stats;   // [perf4, from DOOM 2016 port] warm builds capture statistics too (DM_GFX_PIPE_STATS)
 extern uint64_t memo_front_hits;extern uint64_t desc_memo_hits,desc_memo_misses,desc_memo_why[6],desc_ns[6],noload_passes,img_cache_hits,img_cache_misses,noload_why[8],binds_skipped,set_binds,set_bind_offsets,set_binds_offsets_only,offset_changes[10],offset_changed_at[32];
 namespace warm{extern uint64_t hits,creates,create_ns,create_max_ns;extern std::atomic<uint64_t> built,failed,build_ns,async_built,async_skips,compiled;extern bool async_on;void flush();void register_module(VkShaderModule m,const std::string &key);
@@ -621,7 +647,7 @@ struct Slot {
     bool xview=false;
     // 提交时的 HLE 帧：退休时这次提交的 GPU 时间记到它名下（hud::gpu_add）。
     // The HLE frame at submission: on retire this submission's GPU time is added to it (hud::gpu_add).
-    uint64_t hud_frame=0;
+    uint64_t hud_frame=0,zc_serial=0; // zc_serial: this slot's own recording generation, including after slot_index moves
     struct WaitCount{std::atomic<int> n{0};WaitCount()=default;WaitCount(const WaitCount&){}WaitCount &operator=(const WaitCount&){n.store(0);return *this;}} waiters;   // 不持引擎锁等本槽栅栏的线程数（xbg_legacy_wait）；复位栅栏前须等它们离开 | threads waiting on this slot's fence without the engine lock (xbg_legacy_wait); the fence is reset only after they leave
     VkCommandBuffer cmd{};VkCommandPool pool{};VkFence fence{};VkQueryPool timestamps{};bool recording=false,pending=false;uint64_t ops=0,covers=0; // covers: guest fence value complete once this slot retires
     std::vector<VkQueryPool> occlusion_pools,timestamp_pools;uint32_t occlusion_used=0,timestamp_used=0;
@@ -930,7 +956,7 @@ Slot &recording_slot(){
         if(!s.timestamps && timestamp_bits){VkQueryPoolCreateInfo q{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};q.queryType=VK_QUERY_TYPE_TIMESTAMP;q.queryCount=2;VK(vkCreateQueryPool(cfg.device,&q,nullptr,&s.timestamps));}
         bind_cache_reset();if(s.pool){if(s.reset_queued){poolreset::finish(s);s.reset_queued=false;if(s.reset_result==VK_TIMEOUT)xbg_fatalf("The GPU did not finish this slot's work within %llu ms (fence wait timed out), so the device is hung",(unsigned long long)(std::max<uint64_t>(cfg.fence_timeout_ns,10000000000ull)/1000000ull));else VK(s.reset_result);}else VK(vkResetCommandPool(cfg.device,s.pool,0));}else{VK(vkResetCommandBuffer(s.cmd,0));if(s.pro)VK(vkResetCommandBuffer(s.pro,0));}VkCommandBufferBeginInfo b{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};b.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;VK(vkBeginCommandBuffer(s.cmd,&b));
         if(s.timestamps){vkCmdResetQueryPool(s.cmd,s.timestamps,0,2);vkCmdWriteTimestamp(s.cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,s.timestamps,0);}
-        s.recording=true;s.ops=0;
+        s.recording=true;s.ops=0;s.zc_serial=slot_serial;
         const uint64_t frame=stats.presents.load()+1;
         if(pass_prof_enabled && timestamp_bits){
             if(stats.presents.load()>=pass_prof_next && stats.presents.load()<pass_prof_until && pass_prof_frame!=frame){pass_prof_frame=frame;pass_prof_next=stats.presents.load()+pass_prof_period;pass_prof_queries=pass_prof_slots=pass_prof_skipped_slots=0;}
@@ -1029,7 +1055,7 @@ void save_pipeline_cache(){
     cache_save_join();cache_save_busy=true;
     cache_saver=std::thread([unsaved]{setpriority(PRIO_PROCESS,0,10);write_pipeline_cache(unsaved);cache_save_busy=false;});
 }
-extern bool tex_dirty;extern uint64_t tex_dirty_tracked,tex_dirty_checks,tex_dirty_changed;extern uint64_t hash_site_bytes[4],hash_site_calls[4];extern std::map<int,uint64_t> pass_end_lines;extern uint64_t read_break_why[8],depth_feedback_reads;namespace zc{extern int enabled;extern uint64_t hits,sticky_misses,align_misses,pending_misses,mapped_bytes;}
+extern bool tex_dirty;extern uint64_t tex_dirty_tracked,tex_dirty_checks,tex_dirty_changed;extern uint64_t hash_site_bytes[4],hash_site_calls[4];extern std::map<int,uint64_t> pass_end_lines;extern uint64_t read_break_why[8],depth_feedback_reads;namespace zc{extern int enabled;extern uint64_t hits,sticky_misses,align_misses,pending_misses,mapped_bytes;void lifecycle_stats();}
 extern uint64_t guest_barriers_skipped,storage_chained,storage_merges,barriers_avoided,pro_copies,partial_blocks,partial_bytes,partial_uploads,partial_prologue,gpu_indirect_draws,gpu_indirect_fallbacks,gpu_indirect_cpu;   // texture checks through the dirty tracker (get_image)
 // 3D 画面加亮的读数（定义在 dispatch 前的 namespace bright）
 // Readings of the 3D picture brightening (defined in namespace bright before dispatch)
@@ -1066,7 +1092,7 @@ void perf_frame(){
     xbg_logf("NVN PERF quad_rewrites=%llu warp_rewrites=%llu ldc_folds=%llu temps_forwarded=%llu nan_minmax=%llu",(unsigned long long)quad_rewrites.load(std::memory_order_relaxed),(unsigned long long)warp_rewrites.load(std::memory_order_relaxed),(unsigned long long)ldc_folds.load(std::memory_order_relaxed),(unsigned long long)temps_forwarded.load(std::memory_order_relaxed),(unsigned long long)nan_minmax_swaps.load(std::memory_order_relaxed));
     xbg_logf("NVN PERF snapfront front_hits=%.1f map_hits=%.1f invalidations=%.1f erased=%.1f",snap_front_hits/f,snap_map_hits/f,snap_invalidations/f,snap_invalidated/f);xbg_logf("NVN PERF textures bc_native=%llu bc_decoded=%llu live_images=%.1fMB bc_images=%.1fMB bc_payload=%.1fMB",(unsigned long long)native_bc_images,(unsigned long long)decoded_bc_images,image_bytes_live/1048576.0,bc_image_bytes_live/1048576.0,bc_data_bytes_live/1048576.0);snap_front_hits=snap_map_hits=snap_invalidations=snap_invalidated=0;
     if(bright::enabled){xbg_logf("NVN PERF bright applied=%.2f k=%.2f",bright::applied/f,bright::last_k);bright::applied=0;}
-    if(tex_dirty){xbg_logf("NVN PERF texdirty tracked=%.1f checks=%.1f changed=%.1f",tex_dirty_tracked/f,tex_dirty_checks/f,tex_dirty_changed/f);tex_dirty_tracked=tex_dirty_checks=tex_dirty_changed=0;}{char buf[512];int at=0;std::vector<std::pair<uint64_t,int>> v;for(auto &e:pass_end_lines)v.push_back({e.second,e.first});std::sort(v.rbegin(),v.rend());for(size_t i=0;i<v.size() && i<8;i++)at+=snprintf(buf+at,sizeof buf-at," L%d=%.1f",v[i].second,v[i].first/f);pass_end_lines.clear();xbg_logf("NVN PERF pass_end_lines%s read_break layout/written/attach=%.1f/%.1f/%.1f/%.1f depth_feedback_reads=%.1f",at?buf:"",read_break_why[1]/f,read_break_why[2]/f,read_break_why[4]/f,(read_break_why[3]+read_break_why[5]+read_break_why[6]+read_break_why[7])/f,depth_feedback_reads/f);memset(read_break_why,0,sizeof read_break_why);depth_feedback_reads=0;}xbg_logf("NVN PERF hash_sites MB/calls other=%.2f/%.0f texcheck=%.2f/%.0f texel=%.2f/%.0f upload=%.2f/%.0f",hash_site_bytes[0]/f/1048576,hash_site_calls[0]/f,hash_site_bytes[1]/f/1048576,hash_site_calls[1]/f,hash_site_bytes[2]/f/1048576,hash_site_calls[2]/f,hash_site_bytes[3]/f/1048576,hash_site_calls[3]/f);memset(hash_site_bytes,0,sizeof hash_site_bytes);memset(hash_site_calls,0,sizeof hash_site_calls);if(zc::enabled>0){xbg_logf("NVN PERF zerocopy hits=%.1f sticky_miss=%.1f align_miss=%.1f pending_miss=%.1f mapped=%.0fMB",zc::hits/f,zc::sticky_misses/f,zc::align_misses/f,zc::pending_misses/f,zc::mapped_bytes/1048576.0);zc::hits=zc::sticky_misses=zc::align_misses=zc::pending_misses=0;}if(storage_chained || guest_barriers_skipped){xbg_logf("NVN PERF storage-chain reused=%.1f gpu_merges=%.1f prologue_copies=%.1f guest_barriers_skipped=%.1f barriers_avoided=%.1f",storage_chained/f,storage_merges/f,pro_copies/f,guest_barriers_skipped/f,barriers_avoided/f);storage_chained=storage_merges=pro_copies=guest_barriers_skipped=barriers_avoided=0;}if(gpu_indirect_draws || gpu_indirect_fallbacks){xbg_logf("NVN PERF gpu-indirect draws=%.1f fallbacks=%.1f cpu=%.1f",gpu_indirect_draws/f,gpu_indirect_fallbacks/f,gpu_indirect_cpu/f);gpu_indirect_draws=gpu_indirect_fallbacks=gpu_indirect_cpu=0;}if(partial_uploads){xbg_logf("NVN PERF partial-tex uploads=%.1f blocks=%.1f KB=%.1f prologue=%.1f",partial_uploads/f,partial_blocks/f,partial_bytes/f/1024,partial_prologue/f);partial_uploads=partial_blocks=partial_bytes=partial_prologue=0;}
+    if(tex_dirty){xbg_logf("NVN PERF texdirty tracked=%.1f checks=%.1f changed=%.1f",tex_dirty_tracked/f,tex_dirty_checks/f,tex_dirty_changed/f);tex_dirty_tracked=tex_dirty_checks=tex_dirty_changed=0;}{char buf[512];int at=0;std::vector<std::pair<uint64_t,int>> v;for(auto &e:pass_end_lines)v.push_back({e.second,e.first});std::sort(v.rbegin(),v.rend());for(size_t i=0;i<v.size() && i<8;i++)at+=snprintf(buf+at,sizeof buf-at," L%d=%.1f",v[i].second,v[i].first/f);pass_end_lines.clear();xbg_logf("NVN PERF pass_end_lines%s read_break layout/written/attach=%.1f/%.1f/%.1f/%.1f depth_feedback_reads=%.1f",at?buf:"",read_break_why[1]/f,read_break_why[2]/f,read_break_why[4]/f,(read_break_why[3]+read_break_why[5]+read_break_why[6]+read_break_why[7])/f,depth_feedback_reads/f);memset(read_break_why,0,sizeof read_break_why);depth_feedback_reads=0;}xbg_logf("NVN PERF hash_sites MB/calls other=%.2f/%.0f texcheck=%.2f/%.0f texel=%.2f/%.0f upload=%.2f/%.0f",hash_site_bytes[0]/f/1048576,hash_site_calls[0]/f,hash_site_bytes[1]/f/1048576,hash_site_calls[1]/f,hash_site_bytes[2]/f/1048576,hash_site_calls[2]/f,hash_site_bytes[3]/f/1048576,hash_site_calls[3]/f);memset(hash_site_bytes,0,sizeof hash_site_bytes);memset(hash_site_calls,0,sizeof hash_site_calls);if(zc::enabled>0){xbg_logf("NVN PERF zerocopy hits=%.1f sticky_miss=%.1f align_miss=%.1f pending_miss=%.1f mapped=%.0fMB",zc::hits/f,zc::sticky_misses/f,zc::align_misses/f,zc::pending_misses/f,zc::mapped_bytes/1048576.0);zc::hits=zc::sticky_misses=zc::align_misses=zc::pending_misses=0;zc::lifecycle_stats();}if(storage_chained || guest_barriers_skipped){xbg_logf("NVN PERF storage-chain reused=%.1f gpu_merges=%.1f prologue_copies=%.1f guest_barriers_skipped=%.1f barriers_avoided=%.1f",storage_chained/f,storage_merges/f,pro_copies/f,guest_barriers_skipped/f,barriers_avoided/f);storage_chained=storage_merges=pro_copies=guest_barriers_skipped=barriers_avoided=0;}if(gpu_indirect_draws || gpu_indirect_fallbacks){xbg_logf("NVN PERF gpu-indirect draws=%.1f fallbacks=%.1f cpu=%.1f",gpu_indirect_draws/f,gpu_indirect_fallbacks/f,gpu_indirect_cpu/f);gpu_indirect_draws=gpu_indirect_fallbacks=gpu_indirect_cpu=0;}if(partial_uploads){xbg_logf("NVN PERF partial-tex uploads=%.1f blocks=%.1f KB=%.1f prologue=%.1f",partial_uploads/f,partial_blocks/f,partial_bytes/f/1024,partial_prologue/f);partial_uploads=partial_blocks=partial_bytes=partial_prologue=0;}
     if(vcache::enabled){xbg_logf("NVN PERF vcache hits=%.1f (%.2fMB) fills=%.1f (%.2fMB) refills=%.2f volatile=%llu untracked=%llu flushes=%llu entries=%zu arena=%.1fMB pools=%d",vcache::hits/f,vcache::hit_bytes/1048576.0/f,vcache::fills/f,vcache::fill_bytes/1048576.0/f,vcache::refills/f,(unsigned long long)vcache::volatiles,(unsigned long long)vcache::untracked,(unsigned long long)vcache::flushes,vcache::live(),vcache::arena_bytes()/1048576.0,[]{int live=0,used=0;uint64_t adds=0;if(nvn_dirty_slot_stats)nvn_dirty_slot_stats(&live,&used,&adds);return used;}());vcache::hits=vcache::hit_bytes=vcache::fills=vcache::fill_bytes=vcache::refills=0;}
     {static uint64_t pm=0,pe=0;xbg_logf("NVN PERF pipelines_new=%llu evicted=%llu warm_hits=%llu created=%llu create_ms=%.1f create_max_ms=%.1f warm_built=%llu warm_failed=%llu warm_ms=%.0f async_skips=%llu async_built=%llu",(unsigned long long)(pipeline_counts.misses-pm),(unsigned long long)(pipeline_counts.evictions-pe),(unsigned long long)warm::hits,(unsigned long long)warm::creates,warm::create_ns/1e6,warm::create_max_ns/1e6,(unsigned long long)warm::built.load(),(unsigned long long)warm::failed.load(),warm::build_ns.load()/1e6,(unsigned long long)warm::async_skips.exchange(0),(unsigned long long)warm::async_built.load());warm::hits=warm::creates=warm::create_ns=warm::create_max_ns=0;pm=pipeline_counts.misses;pe=pipeline_counts.evictions;}
     xbg_logf("NVN PERF setcache ab=%d hits=%.1f misses=%.1f template=%.1f plain=%.1f memo_hits=%.1f memo_misses=%.1f memo_front=%.1f why=texel%.1f/simg%.1f/dm%.1f/dynbuf%.1f/store%.1f",int(ab_frame_on),set_cache_hits/f,set_cache_misses/f,template_updates/f,plain_updates/f,desc_memo_hits/f,desc_memo_misses/f,memo_front_hits/f,desc_memo_why[0]/f,desc_memo_why[1]/f,desc_memo_why[2]/f,desc_memo_why[3]/f,desc_memo_why[4]/f);desc_memo_hits=desc_memo_misses=memo_front_hits=0;for(auto &w:desc_memo_why)w=0;xbg_logf("NVN PERF keydiff shader%.0f pool%.0f ubo%.0f uaddr%.0f size%.0f vp%.0f alpha%.0f drv%.0f tex%.0f samp%.0f saddr%.0f same%.0f new%.0f len%.0f",key_diff[0]/tf,key_diff[1]/tf,key_diff[2]/tf,key_diff[3]/tf,key_diff[4]/tf,key_diff[5]/tf,key_diff[6]/tf,key_diff[7]/tf,key_diff[8]/tf,key_diff[9]/tf,key_diff[10]/tf,key_diff[11]/tf,key_diff[12]/tf,key_diff[13]/tf);for(auto &k:key_diff)k=0;   // per timed frame
@@ -1383,12 +1409,38 @@ bool lookup(uint64_t address,size_t bytes,Buffer &out){
 // GPU writes still land through the pending-writeback path. Pages the replay writes on the CPU while earlier recorded draws may
 // still read them (UpdateUniformBuffer, CPU buffer copies and clears) become "sticky" and keep the snapshot path.
 // DOOM: on by default, DM_GFX_ZEROCOPY=0 turns it off; it needs dma-buf mappings coherent with the GPU (work/zc_test).
+void zc_mapping_changed(uint64_t address,uint64_t bytes);
 namespace zc {
 constexpr size_t CHUNK=64u<<20;
-struct Chunk{uintptr_t lo=0;size_t n=0;VkBuffer buffer{};VkDeviceMemory memory{};AHardwareBuffer *ahb=nullptr;std::vector<uint8_t> sticky;};
+// Lifecycle callbacks and all view users hold the engine mutex; the lock order is engine -> mu.
+uint64_t backing_alive=0,maps=0,reuses=0,releases=0,capacity_fallbacks=0,generation=0,lifecycle_events=0;
+unsigned active=0,high_water=0;
+struct Backing {
+    VkDevice device=cfg.device;VkBuffer buffer{};VkDeviceMemory memory{};AHardwareBuffer *ahb=nullptr;uint64_t pinned_serial[2]={};
+    Backing(){++backing_alive;}
+    ~Backing(){if(buffer)vkDestroyBuffer(device,buffer,nullptr);if(memory)vkFreeMemory(device,memory,nullptr);if(ahb)AHardwareBuffer_release(ahb);--backing_alive;}
+};
+struct Chunk{uintptr_t lo=0;size_t n=0;const void *owner=nullptr;uintptr_t pool_lo=0;size_t pool_n=0;uint64_t generation=0;std::shared_ptr<Backing> backing;std::vector<uint8_t> sticky;};
 Chunk table[512];std::atomic<int> count{0};std::mutex mu;int enabled=-1;
+bool sample(uint64_t n){return n<=16 || !(n&(n-1));}
 uint64_t hits=0,sticky_misses=0,align_misses=0,pending_misses=0,mapped_bytes=0;
 PFN_vkGetAndroidHardwareBufferPropertiesANDROID get_props=nullptr;
+void lifecycle_stats(){xbg_logf("NVN ZC_LIFETIME active=%u high_water=%u backing_alive=%llu retired=%llu maps=%llu reuses=%llu released_chunks=%llu capacity_fallbacks=%llu mapped_MB=%.1f",
+    active,high_water,(unsigned long long)backing_alive,(unsigned long long)(backing_alive-active),(unsigned long long)maps,(unsigned long long)reuses,(unsigned long long)releases,(unsigned long long)capacity_fallbacks,mapped_bytes/1048576.0);}
+void drop(Chunk &c){if(!c.n)return;
+    // GPU-indirect preparation may obtain a view before a draw is skipped. Such an empty slot has no GPU reference;
+    // discard only this backing's speculative pin, so no-draw pool churn cannot wait forever for a future submit.
+    Slot &s=slots[slot_index];if(s.recording && !s.pending && !s.ops && s.pro_ops.empty() && s.pro_images.empty() && s.pro_desw.empty()){
+        auto &objects=s.retire.objects;objects.erase(std::remove_if(objects.begin(),objects.end(),[&](const std::shared_ptr<void> &p){return p.get()==c.backing.get();}),objects.end());}
+    mapped_bytes-=c.n;--active;++releases;c=Chunk{};}
+bool forget(const void *owner,uintptr_t lo,size_t n,bool overlaps){
+    bool changed=false;uint64_t first=UINT64_MAX,last=0;for(int i=0,e=count.load();i<e;i++){Chunk &c=table[i];if(!c.n)continue;
+        if((owner && c.owner==owner) || (overlaps && lo<c.lo+c.n && c.lo<lo+n)){first=std::min<uint64_t>(first,c.lo);last=std::max<uint64_t>(last,c.lo+c.n);drop(c);changed=true;}}
+    if(changed)zc_mapping_changed(first,last-first);
+    return changed;
+}
+void shutdown(){std::lock_guard<std::mutex> l(mu);for(auto &c:table)drop(c);count.store(0);high_water=0;lifecycle_stats();
+    maps=reuses=releases=capacity_fallbacks=generation=lifecycle_events=0;hits=sticky_misses=align_misses=pending_misses=0;enabled=-1;get_props=nullptr;}
 bool on(){
     if(enabled<0){const char *e=getenv("DM_GFX_ZEROCOPY");
 #ifdef DM_GAME_DOOM
@@ -1405,7 +1457,10 @@ int recv_fd(int sock){char buf[512];char ctrl[CMSG_SPACE(sizeof(int)*8)];iovec i
     if(recvmsg(sock,&m,0)<0)return -1;int fd=-1;
     for(cmsghdr *c=CMSG_FIRSTHDR(&m);c;c=CMSG_NXTHDR(&m,c))if(c->cmsg_level==SOL_SOCKET && c->cmsg_type==SCM_RIGHTS){int n=int((c->cmsg_len-CMSG_LEN(0))/sizeof(int));for(int i=0;i<n;i++){int f;memcpy(&f,CMSG_DATA(c)+i*sizeof(int),sizeof f);if(fd<0)fd=f;else close(f);}}
     return fd;}
-bool map_chunk(uint8_t *lo,size_t n){
+bool map_chunk(const void *owner,uintptr_t pool_lo,size_t pool_n,uint64_t gen,uint8_t *lo,size_t n){
+    int i=0,e=count.load();for(;i<e && table[i].n;i++){}if(i>=512){++capacity_fallbacks;if(sample(capacity_fallbacks))lifecycle_stats();return false;}
+    // Reserve metadata before MAP_FIXED; failure leaves the original guest storage available to the copy path.
+    Chunk next;next.sticky.assign((n+4095)/4096,0);next.backing=std::make_shared<Backing>();Backing &b=*next.backing;
     AHardwareBuffer_Desc d{};d.width=uint32_t(n);d.height=1;d.layers=1;d.format=AHARDWAREBUFFER_FORMAT_BLOB;
     d.usage=AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN|AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN|AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER;
     // [perf5, from DOOM 2016 port] DM_GFX_ZC_CPU (default 0): CPU usage of the zero-copy pools. 0 = READ_OFTEN|WRITE_OFTEN (CPU-cached pages; the GPU
@@ -1413,16 +1468,17 @@ bool map_chunk(uint8_t *lo,size_t n){
     // 1 = READ_RARELY|WRITE_OFTEN (gralloc may hand out write-combined, GPU-friendly pages; CPU reads of the pools get slow).
     {static int zc_cpu=-1;if(zc_cpu<0){const char *e=getenv("DM_GFX_ZC_CPU");zc_cpu=e?atoi(e):0;xbg_logf("NVN zero-copy DM_GFX_ZC_CPU=%d",zc_cpu);}
      if(zc_cpu==1)d.usage=AHARDWAREBUFFER_USAGE_CPU_READ_RARELY|AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN|AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER;}
-    AHardwareBuffer *ahb=nullptr;if(AHardwareBuffer_allocate(&d,&ahb)){xbg_logf("NVN zero-copy: AHardwareBuffer_allocate(%zu) failed",n);return false;}
-    int sv[2]={-1,-1};if(socketpair(AF_UNIX,SOCK_STREAM,0,sv)){AHardwareBuffer_release(ahb);return false;}
-    int fd=-1;if(!AHardwareBuffer_sendHandleToUnixSocket(ahb,sv[0]))fd=recv_fd(sv[1]);close(sv[0]);close(sv[1]);
-    if(fd<0){xbg_logf("NVN zero-copy: no dma-buf fd");AHardwareBuffer_release(ahb);return false;}
+    AHardwareBuffer *allocated_ahb=nullptr;if(AHardwareBuffer_allocate(&d,&allocated_ahb)){xbg_logf("NVN zero-copy: AHardwareBuffer_allocate(%zu) failed",n);return false;}b.ahb=allocated_ahb;
+    int sv[2]={-1,-1};if(socketpair(AF_UNIX,SOCK_STREAM,0,sv))return false;
+    int fd=-1;if(!AHardwareBuffer_sendHandleToUnixSocket(b.ahb,sv[0]))fd=recv_fd(sv[1]);close(sv[0]);close(sv[1]);
+    if(fd<0){xbg_logf("NVN zero-copy: no dma-buf fd");return false;}
     VkExternalMemoryBufferCreateInfo eb{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};eb.handleTypes=VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
-    VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bc.pNext=&eb;bc.size=n;bc.usage=arena_usage;VkBuffer buffer{};
+    VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bc.pNext=&eb;bc.size=n;bc.usage=arena_usage;
     VkAndroidHardwareBufferPropertiesANDROID props{VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID};
-    if(vkCreateBuffer(cfg.device,&bc,nullptr,&buffer) || get_props(cfg.device,ahb,&props)){xbg_logf("NVN zero-copy: buffer/properties failed");close(fd);AHardwareBuffer_release(ahb);return false;}
-    VkImportAndroidHardwareBufferInfoANDROID imp{VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID};imp.buffer=ahb;
-    VkMemoryDedicatedAllocateInfo ded{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};ded.buffer=buffer;imp.pNext=&ded;
+    VkBuffer created=VK_NULL_HANDLE;if(vkCreateBuffer(cfg.device,&bc,nullptr,&created)){xbg_logf("NVN zero-copy: buffer creation failed");close(fd);return false;}b.buffer=created;
+    if(get_props(cfg.device,b.ahb,&props)){xbg_logf("NVN zero-copy: buffer properties failed");close(fd);return false;}
+    VkImportAndroidHardwareBufferInfoANDROID imp{VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID};imp.buffer=b.ahb;
+    VkMemoryDedicatedAllocateInfo ded{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};ded.buffer=b.buffer;imp.pNext=&ded;
     VkMemoryAllocateInfo a{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};a.pNext=&imp;a.allocationSize=props.allocationSize;a.memoryTypeIndex=0;
     while(a.memoryTypeIndex<32 && !(props.memoryTypeBits&(1u<<a.memoryTypeIndex)))++a.memoryTypeIndex;
     // [ETERNAL] The pages are CPU-cached (READ_OFTEN|WRITE_OFTEN): import them as a HOST_CACHED|HOST_COHERENT type so the GPU reaches
@@ -1436,29 +1492,36 @@ bool map_chunk(uint8_t *lo,size_t n){
     {static unsigned told=0;if(told++<2){VkPhysicalDeviceMemoryProperties mp;vkGetPhysicalDeviceMemoryProperties(cfg.physical,&mp);
         std::string all;for(uint32_t t=0;t<mp.memoryTypeCount;t++){char b[48];snprintf(b,sizeof b," %u:%#x%s",t,unsigned(mp.memoryTypes[t].propertyFlags),props.memoryTypeBits>>t&1?"*":"");all+=b;}
         xbg_logf("NVN zero-copy memory: allowed=%#x picked=%u flags=%#x (1 dev-local 2 host-visible 4 coherent 8 cached); types%s",props.memoryTypeBits,a.memoryTypeIndex,a.memoryTypeIndex<mp.memoryTypeCount?unsigned(mp.memoryTypes[a.memoryTypeIndex].propertyFlags):0u,all.c_str());}}
-    VkDeviceMemory memory{};VkResult r=vkAllocateMemory(cfg.device,&a,nullptr,&memory);
-    if(r){imp.pNext=nullptr;r=vkAllocateMemory(cfg.device,&a,nullptr,&memory);}
-    if(r || vkBindBufferMemory(cfg.device,buffer,memory,0)){xbg_logf("NVN zero-copy: import failed %d",int(r));vkDestroyBuffer(cfg.device,buffer,nullptr);close(fd);AHardwareBuffer_release(ahb);return false;}
+    VkDeviceMemory allocated=VK_NULL_HANDLE;VkResult r=vkAllocateMemory(cfg.device,&a,nullptr,&allocated);
+    if(r){imp.pNext=nullptr;allocated=VK_NULL_HANDLE;r=vkAllocateMemory(cfg.device,&a,nullptr,&allocated);}
+    if(r){xbg_logf("NVN zero-copy: import failed %d",int(r));close(fd);return false;}b.memory=allocated;
+    if(vkBindBufferMemory(cfg.device,b.buffer,b.memory,0)){xbg_logf("NVN zero-copy: buffer bind failed");close(fd);return false;}
     // carry the current contents over, then put the shared pages at the guest address
     void *tmp=mmap(nullptr,n,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
-    if(tmp==MAP_FAILED){xbg_logf("NVN zero-copy: dma-buf mmap failed errno=%d",errno);close(fd);vkDestroyBuffer(cfg.device,buffer,nullptr);vkFreeMemory(cfg.device,memory,nullptr);AHardwareBuffer_release(ahb);return false;}
+    if(tmp==MAP_FAILED){xbg_logf("NVN zero-copy: dma-buf mmap failed errno=%d",errno);close(fd);return false;}
     memcpy(tmp,lo,n);
     void *fixed=mmap(lo,n,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_FIXED,fd,0);munmap(tmp,n);close(fd);
     if(fixed!=lo)xbg_fatalf("NVN zero-copy: MAP_FIXED of guest pool %p+%zu failed errno=%d",(void*)lo,n,errno);   // the range is gone: cannot continue
-    int i=count.load();if(i>=512)xbg_fatalf("NVN zero-copy: chunk table full");
-    Chunk &c=table[i];c.lo=uintptr_t(lo);c.n=n;c.buffer=buffer;c.memory=memory;c.ahb=ahb;c.sticky.assign((n+4095)/4096,0);count.store(i+1,std::memory_order_release);mapped_bytes+=n;
+    next.lo=uintptr_t(lo);next.n=n;next.owner=owner;next.pool_lo=pool_lo;next.pool_n=pool_n;next.generation=gen;
+    table[i]=std::move(next);if(i<e)++reuses;else count.store(i+1,std::memory_order_release);++active;high_water=std::max(high_water,active);mapped_bytes+=n;
     return true;
 }
 // a whole guest pool, called synchronously from nvnMemoryPoolInitialize (before the game uses it as GPU memory)
-void map_pool(void *p,size_t n){
-    if(!on() || !p || (uintptr_t(p)&4095) || n<(1u<<20) || (n&4095))return;
+void map_pool(const void *owner,void *p,size_t n){
+    if(!on() || !owner || !p || n>UINTPTR_MAX-uintptr_t(p))return;
     std::lock_guard<std::mutex> l(mu);
-    for(size_t at=0;at<n;at+=CHUNK)if(!map_chunk(static_cast<uint8_t*>(p)+at,std::min(CHUNK,n-at)))break;
-    static unsigned told=0;if(told++<16)xbg_logf("NVN zero-copy pool %p+%#zx mapped (total %.1f MB in %d chunks)",p,n,mapped_bytes/1048576.0,count.load());
+    ++maps;const uint64_t gen=++generation;bool changed=forget(owner,uintptr_t(p),n,true);
+    if(!(uintptr_t(p)&4095) && n>=(1u<<20) && !(n&4095))for(size_t at=0;at<n;at+=CHUNK){if(!map_chunk(owner,uintptr_t(p),n,gen,static_cast<uint8_t*>(p)+at,std::min(CHUNK,n-at)))break;changed=true;}
+    if(changed)zc_mapping_changed(uint64_t(uintptr_t(p)),n);
+    if(sample(++lifecycle_events)){xbg_logf("NVN ZC_MAP owner=%p generation=%llu range=%p+%zu",owner,(unsigned long long)gen,p,n);lifecycle_stats();}
 }
+void unmap_pool(const void *owner,void *p,size_t n){std::lock_guard<std::mutex> l(mu);bool changed=false;
+    uint64_t first=UINT64_MAX,last=0;for(int i=0,e=count.load();i<e;i++){Chunk &c=table[i];if(c.n && c.owner==owner && c.pool_lo==uintptr_t(p) && c.pool_n==n){first=std::min<uint64_t>(first,c.lo);last=std::max<uint64_t>(last,c.lo+c.n);drop(c);changed=true;}}
+    if(changed)zc_mapping_changed(first,last-first);
+    if(sample(++lifecycle_events)){xbg_logf("NVN ZC_UNMAP owner=%p range=%p+%zu changed=%d",owner,p,n,int(changed));lifecycle_stats();}}
 Chunk *find(uint64_t address,uint64_t bytes){
     int n=count.load(std::memory_order_acquire);
-    for(int i=0;i<n;i++){Chunk &c=table[i];if(address>=c.lo && address-c.lo<c.n){return address+bytes<=c.lo+c.n?&c:nullptr;}}
+    for(int i=0;i<n;i++){Chunk &c=table[i];if(address>=c.lo && address-c.lo<c.n){return bytes<=c.n-(address-c.lo)?&c:nullptr;}}
     return nullptr;
 }
 // replay-time CPU writes: never bind these pages directly again
@@ -1468,12 +1531,18 @@ void mark(uint64_t address,uint64_t bytes){
     for(int i=0;i<n;i++){Chunk &c=table[i];if(address+bytes>c.lo && address<c.lo+c.n){uint64_t a=std::max<uint64_t>(address,c.lo)-c.lo,b=std::min<uint64_t>(address+bytes,c.lo+c.n)-c.lo;for(uint64_t pg=a>>12;pg<=(b-1)>>12;pg++)c.sticky[pg]=1;}}
 }
 uint64_t tail(uint64_t address){int n=count.load(std::memory_order_acquire);for(int i=0;i<n;i++){Chunk &c=table[i];if(address>=c.lo && address-c.lo<c.n)return c.lo+c.n-address;}return 0;}   // bytes to the end of the chunk holding address
+void pin(const std::shared_ptr<Backing> &backing,Slot &slot){const size_t i=size_t(&slot-slots);if(backing->pinned_serial[i]!=slot.zc_serial){slot.retire.objects.push_back(backing);backing->pinned_serial[i]=slot.zc_serial;}}
+// Indirect arguments can survive a submission inside draw preparation; pin their actual handles again at command use.
+void pin_buffer(VkBuffer buffer,VkCommandBuffer command){if(enabled<=0 || !buffer)return;Slot *target=nullptr;for(auto &s:slots)if(s.cmd==command){target=&s;break;}
+    if(!target || !target->recording){static uint64_t stale=0;if(sample(++stale))xbg_logf("NVN ZC indirect command mismatch command=%p target=%d recording=%d pending=%d",(void*)command,target?int(target-slots):-1,target?int(target->recording):0,target?int(target->pending):0);if(!target || !target->pending)return;}
+    for(int i=0,e=count.load();i<e;i++){Chunk &c=table[i];if(c.n && c.backing->buffer==buffer){pin(c.backing,*target);return;}}}
 bool view(uint64_t address,uint64_t bytes,VkDeviceSize align,Buffer &out){
     if(enabled<=0 || !bytes)return false;
     Chunk *c=find(address,bytes);if(!c)return false;
     const uint64_t off=address-c->lo;if(align>1 && off%align){++align_misses;return false;}
     for(uint64_t pg=off>>12;pg<=(off+bytes-1)>>12;pg++)if(c->sticky[pg]){++sticky_misses;return false;}
-    out=Buffer{};out.buffer=c->buffer;out.memory=c->memory;out.offset=off;out.size=bytes;out.mapped=reinterpret_cast<void*>(address);out.coherent=true;++hits;return true;
+    Slot &s=recording_slot();Backing &b=*c->backing;pin(c->backing,s);
+    out=Buffer{};out.buffer=b.buffer;out.memory=b.memory;out.offset=off;out.size=bytes;out.mapped=reinterpret_cast<void*>(address);out.coherent=true;++hits;return true;
 }
 }
 bool overlaps_pending(uint64_t address,uint64_t bytes);
@@ -1595,6 +1664,7 @@ struct Image {
     uint64_t sparse_gen=0,sparse_stamp=0;bool sparse=false;   // [ETERNAL] storage in a virtual pool: mapping generation and dirty stamp of the checked content (sparse_check)
 #endif
     std::map<std::array<uint32_t,8>,VkImageView> views;std::vector<std::vector<uint64_t>> fb_keys; // fb_keys: persistent framebuffers using these views
+    std::map<VkImageView,VkComponentMapping> capture_components; // startup gfx-capture-details only, actual successful creation values
     ~Image(){image_bytes_live-=mem_bytes;bc_image_bytes_live-=bc_bytes;bc_data_bytes_live-=bc_data;forget_framebuffers(*this);for(auto &v:views)vkDestroyImageView(cfg.device,v.second,nullptr);if(image)vkDestroyImage(cfg.device,image,nullptr);if(memory)vkFreeMemory(cfg.device,memory,nullptr);}
     void transition(VkCommandBuffer cmd,VkImageLayout next){
         VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};b.oldLayout=layout;b.newLayout=next;b.image=image;b.srcQueueFamilyIndex=b.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
@@ -1666,9 +1736,17 @@ struct Image {
             VkComponentSwizzle out[4];for(unsigned c=0;c<4;c++){unsigned s=swz>>(3*c)&7;out[c]=s==0?VK_COMPONENT_SWIZZLE_ZERO:s==1?VK_COMPONENT_SWIZZLE_ONE:s<=5?src[s-2]:VK_COMPONENT_SWIZZLE_IDENTITY;}
             vi.components={out[0],out[1],out[2],out[3]};
             static unsigned notes=0;if(notes++<8)xbg_logf("NVN view swizzle nvn=%#x code=%#x -> %d,%d,%d,%d",source.d.format,swz&0xfff,int(out[0]),int(out[1]),int(out[2]),int(out[3]));}
-        VkImageView result;VK(vkCreateImageView(cfg.device,&vi,nullptr,&result));views[key]=result;return result;
+        VkImageView result;VK(vkCreateImageView(cfg.device,&vi,nullptr,&result));views[key]=result;if(capture_details_enabled())capture_components[result]=vi.components;return result;
     }
 };
+void capture_view_info(const Image &im,VkImageView view,const view_t *requested,const char *label){
+    if(!capture_details_enabled()){capture_log("VIEW label=%s view=%p available=0 reason=startup-details-disabled",label,(void*)view);return;}
+    auto components=im.capture_components.find(view);
+    for(const auto &v:im.views)if(v.second==view && components!=im.capture_components.end()){
+        const auto &k=v.first;const auto &c=components->second;
+        capture_log("VIEW label=%s view=%p available=1 image=%p baseMip=%u mipCount=%u baseLayer=%u layerCount=%u vk=%u type=%u aspect=%u usage=%u swizzleCode=%u components=%u/%u/%u/%u requestedDSModeSet=%u requestedDSMode=%u textureStencil=%u",label,(void*)view,(void*)im.image,k[0],k[1],k[2],k[3],k[4],k[5],k[6],k[7]&0xffffu,k[7]>>16,unsigned(c.r),unsigned(c.g),unsigned(c.b),unsigned(c.a),requested?requested->set_dsmode:0,requested?requested->dsmode:0,im.source.stencil);return;}
+    capture_log("VIEW label=%s view=%p available=0 reason=creation-metadata-missing",label,(void*)view);
+}
 std::map<uint64_t,std::shared_ptr<Image>> images;
 // Address-ordered index of image storage, rebuilt lazily when images are erased.
 // [ETERNAL] One entry per physical Image (aliases under other serials share it: the walk visited such an image once per serial)
@@ -1757,7 +1835,27 @@ void provenance_write(Image &im,unsigned site){im.provenance_writer=++provenance
 
 // Invoked only after a completed game draw/clear fence. Read the real Vulkan
 // subresources and restore their original layout before guest execution resumes.
-void capture_image(Image &im,const view_t *view,const char *role){
+struct CaptureLayout {uint32_t block_width=1,block_height=1,block_bytes=0;VkFormat payload_vk=VK_FORMAT_UNDEFINED;uint64_t row_bytes=0,rows=0,bytes=0;};
+bool capture_layout(uint32_t nvn_format,VkFormat backing,bool decoded,uint32_t bpp,VkImageAspectFlags plane,uint32_t w,uint32_t h,uint32_t z,CaptureLayout &out){
+    out=CaptureLayout{};if(!w || !h || !z)return false;out.payload_vk=backing;
+    if(plane==VK_IMAGE_ASPECT_DEPTH_BIT){
+        switch(backing){case VK_FORMAT_D16_UNORM:out.block_bytes=2;break;
+        case VK_FORMAT_X8_D24_UNORM_PACK32:case VK_FORMAT_D24_UNORM_S8_UINT:out.block_bytes=4;out.payload_vk=VK_FORMAT_X8_D24_UNORM_PACK32;break;
+        case VK_FORMAT_D32_SFLOAT:case VK_FORMAT_D32_SFLOAT_S8_UINT:out.block_bytes=4;out.payload_vk=VK_FORMAT_D32_SFLOAT;break;default:return false;}
+    }else if(plane==VK_IMAGE_ASPECT_STENCIL_BIT){
+        if(backing!=VK_FORMAT_S8_UINT && backing!=VK_FORMAT_D24_UNORM_S8_UINT && backing!=VK_FORMAT_D32_SFLOAT_S8_UINT)return false;
+        out.block_bytes=1;out.payload_vk=VK_FORMAT_S8_UINT;
+    }else if(plane==VK_IMAGE_ASPECT_COLOR_BIT){
+        out.block_bytes=bpp;int bw=1,bh=1,bb=nvn_fmt_bpb(nvn_format,&bw,&bh);
+        if(!decoded && bb>0 && bw>0 && bh>0 && (bw>1 || bh>1)){out.block_width=uint32_t(bw);out.block_height=uint32_t(bh);out.block_bytes=uint32_t(bb);}
+    }else return false;
+    if(!out.block_bytes)return false;
+    const uint64_t columns=(uint64_t(w)+out.block_width-1)/out.block_width;out.rows=(uint64_t(h)+out.block_height-1)/out.block_height;
+    if(columns>UINT64_MAX/out.block_bytes)return false;out.row_bytes=columns*out.block_bytes;
+    if(out.row_bytes>UINT64_MAX/out.rows)return false;const uint64_t slice=out.row_bytes*out.rows;
+    if(slice>UINT64_MAX/z)return false;out.bytes=slice*z;return true;
+}
+void capture_image(Image &im,const view_t *view,const char *role,const char *phase="post-draw",uint32_t binding=UINT32_MAX){
     if(!capture.active)return;
     uint32_t base=view&&view->set_levels?view->base_level:0,levels=view&&view->set_levels?view->nlevels:im.levels;
     uint32_t layer=view&&view->set_layers?view->min_layer:0,layers=view&&view->set_layers?view->nlayers:im.layers;
@@ -1765,16 +1863,21 @@ void capture_image(Image &im,const view_t *view,const char *role){
     capture_log("IMAGE role=%s serial=%llu image=%p source=%p sourceBytes=%llu format=%#x vk=%u extent=%ux%ux%u levels=%u baseMip=%u count=%u baseLayer=%u layers=%u layout=%u uploaded=%u gpuWritten=%u",role,(unsigned long long)im.source.serial,(void*)im.image,im.source.mem,(unsigned long long)im.source.L.size,im.source.d.format,unsigned(im.fmt),im.width,im.height,im.depth,im.levels,base,levels,layer,layers,unsigned(im.layout),im.uploaded,im.gpu_written);
     if(im.samples!=VK_SAMPLE_COUNT_1_BIT || im.layout==VK_IMAGE_LAYOUT_UNDEFINED){capture_log("SKIP role=%s reason=uninitialized-or-multisample",role);return;}
     if(base>=im.levels || levels>im.levels-base || layer>=im.layers || layers>im.layers-layer){capture_log("SKIP role=%s reason=invalid-view",role);return;}
-    unsigned subresources=0;
+    unsigned subresources=0;const bool ranged=capture.range.matches(binding,im.source.serial);
+    const uint32_t selected_base=base,selected_levels=levels,selected_layer=layer,selected_layers=layers;
+    if(ranged){const CaptureRange &r=capture.range;
+        if(r.base_mip<base || r.base_mip-base>=levels || r.mips>levels-(r.base_mip-base) || r.base_layer<layer || r.base_layer-layer>=layers || r.layers>layers-(r.base_layer-layer)){
+            capture_log("SKIP role=%s reason=diagnostic-range-outside-selected-view",role);return;}
+        base=r.base_mip;levels=r.mips;layer=r.base_layer;layers=r.layers;}
     // A layered or mipped view larger than 16 subresources (cube arrays, mip chains of arrays) keeps only its base mip of the
-    // first 12 layers: enough to see what a lighting or shadow pass actually read.
-    uint32_t mips=levels;if(uint64_t(levels)*layers>16){mips=1;layers=std::min(layers,12u);}
+    // first 12 layers. An explicit diagnostic range can select up to 64 subresources elsewhere in that same view.
+    uint32_t mips=levels;if(!ranged && uint64_t(levels)*layers>16){mips=1;layers=std::min(layers,12u);}
+    capture_log("CAPTURE_RANGE role=%s binding=%u serial=%llu explicit=%u selectedBaseMip=%u selectedMipCount=%u selectedBaseLayer=%u selectedLayerCount=%u diagnosticBaseMip=%u diagnosticMipCount=%u diagnosticBaseLayer=%u diagnosticLayerCount=%u",role,binding,(unsigned long long)im.source.serial,ranged,selected_base,selected_levels,selected_layer,selected_layers,base,mips,layer,layers);
     for(uint32_t l=layer;l<layer+layers;l++)for(uint32_t m=base;m<base+mips;m++){
-        if(++subresources>16){capture_log("SKIP role=%s reason=16-subresource-limit",role);return;}
+        if(++subresources>(ranged?64u:16u)){capture_log("SKIP role=%s reason=subresource-limit",role);return;}
         uint32_t w=std::max(1u,im.width>>m),h=std::max(1u,im.height>>m),z=std::max(1u,im.depth>>m);
-        VkImageAspectFlags plane=im.aspects&VK_IMAGE_ASPECT_DEPTH_BIT?VK_IMAGE_ASPECT_DEPTH_BIT:im.aspects;
-        uint32_t bpp=im.bpp;if(plane==VK_IMAGE_ASPECT_DEPTH_BIT){xbg_depth_format f;if(xbg_depth_format_info(im.source.d.format,&f)){capture_log("SKIP reason=unknown-depth-format");return;}bpp=im.source.d.format==0x32 && depth16_as_d24?4:f.depth_bytes;}
-        uint64_t bytes=uint64_t(w)*h*z*bpp;
+        for(VkImageAspectFlags plane:{VkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT),VkImageAspectFlags(VK_IMAGE_ASPECT_STENCIL_BIT)})if(im.aspects&plane){
+        CaptureLayout packed;if(!capture_layout(im.source.d.format,im.fmt,im.decoded,im.bpp,plane,w,h,z,packed)){capture_log("SKIP role=%s aspect=%u reason=unsupported-copy-layout",role,plane);continue;}const uint64_t bytes=packed.bytes;
         if(!bytes || bytes>capture_limit-capture.bytes){capture_log("SKIP role=%s mip=%u layer=%u bytes=%llu reason=budget",role,m,l,(unsigned long long)bytes);continue;}
         Buffer buffer=readback_buffer(size_t(bytes));Commands command;VkImageLayout saved=im.layout;
         im.transition(command.command,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);VkBufferImageCopy region{};region.imageSubresource={plane,m,l,1};region.imageExtent={w,h,z};
@@ -1782,9 +1885,10 @@ void capture_image(Image &im,const view_t *view,const char *role){
         VkBufferMemoryBarrier host{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};host.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;host.dstAccessMask=VK_ACCESS_HOST_READ_BIT;host.srcQueueFamilyIndex=host.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;host.buffer=buffer.buffer;host.offset=buffer.offset;host.size=buffer.size;
         vkCmdPipelineBarrier(command.command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&host,0,nullptr);
         im.transition(command.command,saved);command.finish();gpu_sync(perf.sync_readback);buffer.invalidate();
-        char label[160];snprintf(label,sizeof(label),"%s-s%llu-m%u-l%u",role,(unsigned long long)im.source.serial,m,l);
-        capture_log("PIXELS label=%s vk=%u aspect=%u width=%u height=%u depth=%u rowBytes=%u restoredLayout=%u",label,unsigned(im.fmt),plane,w,h,z,w*bpp,unsigned(im.layout));
+        char label[160];snprintf(label,sizeof(label),"%s-s%llu-a%u-m%u-l%u",role,(unsigned long long)im.source.serial,plane,m,l);
+        capture_log("PIXELS label=%s vk=%u payload_vk=%u aspect=%u width=%u height=%u depth=%u rowBytes=%llu rows=%llu blockWidth=%u blockHeight=%u blockBytes=%u bytes=%llu restoredLayout=%u phase=%s",label,unsigned(im.fmt),unsigned(packed.payload_vk),plane,w,h,z,(unsigned long long)packed.row_bytes,(unsigned long long)packed.rows,packed.block_width,packed.block_height,packed.block_bytes,(unsigned long long)bytes,unsigned(im.layout),phase);
         capture_data(label,buffer.mapped,size_t(bytes));
+        }
     }
 }
 // [DOOM] Debug frame dump: when <shader dir>/../gfx-dump-now exists at a present, every single-sample colour image the GPU has
@@ -1795,11 +1899,13 @@ FILE *draw_log_fp=nullptr;unsigned draw_log_n=0;
 uint64_t present_count_for_capture=0;
 void debug_dump_frame(const tex_t *presented){
     {static uint64_t tk=0;if(((++tk)%30)==0){std::string dir=cfg.shader_directory;size_t cut=dir.find_last_of('/');if(cut!=std::string::npos)dir.resize(cut);
-        const std::string trig=dir+"/gfx-capture-now";if(FILE *t=fopen(trig.c_str(),"rb")){unsigned sk=0,mx=16,mb=64;char key[64]={};if(fscanf(t,"%u %u %u %63s",&sk,&mx,&mb,key)<1)sk=0;fclose(t);capture_limit=uint64_t(std::max(1u,mb))<<20;
-            capture.match=key;capture.matched=false;remove(trig.c_str());
+        // Optional fields after the shader prefix: binding[@serial] baseLayer layerCount baseMip mipCount.
+        const std::string trig=dir+"/gfx-capture-now";if(FILE *t=fopen(trig.c_str(),"rb")){unsigned sk=0,mx=16,mb=64,bl=0,lc=0,bm=0,mc=0;char key[64]={},selector[64]={};int fields=fscanf(t,"%u %u %u %63s %63s %u %u %u %u",&sk,&mx,&mb,key,selector,&bl,&lc,&bm,&mc);if(fields<1)sk=0;fclose(t);CaptureRange range;const bool valid=fields<=4 || (fields==9 && capture_range_parse(selector,bl,lc,bm,mc,range));
+            remove(trig.c_str());if(!valid)xbg_logf("NVN capture trigger rejected: invalid input range");else{capture_limit=uint64_t(std::max(1u,mb))<<20;capture.range=range;
+            capture.match=key;capture.matched=false;
             const std::string out=dir+"/capture";mkdir(out.c_str(),0775);if(capture.trace)fclose(capture.trace);capture.trace=fopen((out+"/capture.txt").c_str(),"wb");capture.directory=out;
             capture.frame=UINT64_MAX;capture.bytes=0;capture.events=0;capture.seen=0;capture.skip=sk;capture.maxev=mx;capture.active=false;
-            xbg_logf("NVN in-game capture: next frame, skip %u %s, capture %u, budget %u MiB -> %s",sk,key[0]?key:"events",mx,mb,out.c_str());}
+            xbg_logf("NVN in-game capture: next frame, skip %u %s, capture %u, budget %u MiB -> %s",sk,key[0]?key:"events",mx,mb,out.c_str());}}
         const std::string itrig=dir+"/gfx-indlog-now";if(FILE *t=fopen(itrig.c_str(),"rb")){unsigned n=4000;int mk=0x2f;if(fscanf(t,"%u %i",&n,&mk)<1)n=4000;indlog_mask=unsigned(mk);fclose(t);remove(itrig.c_str());if(indlog_fp)fclose(indlog_fp);indlog_fp=fopen((dir+"/indlog.txt").c_str(),"wb");indlog_left=indlog_fp?n:0;xbg_logf("NVN IND armed: %u lines -> %s/indlog.txt",indlog_left,dir.c_str());}}}
     if(indlog_left)INDLOG("NVN IND present=%llu serial=%llu",(unsigned long long)stats.presents.load(),presented?(unsigned long long)presented->serial:0ull);
 
@@ -3016,6 +3122,26 @@ std::shared_ptr<const XbgPoolIdxProgram> analyze(const std::vector<xbg_shader_bi
 }
 } // namespace bindless
 #endif
+bool capture_shader_prefix(const char *text,size_t bytes,std::string &prefix){
+    prefix.clear();auto space=[](char c){return c==' ' || c=='\t' || c=='\r' || c=='\n';};size_t at=0;
+    while(at<bytes && space(text[at]))++at;
+    while(at<bytes && !space(text[at])){char c=text[at++];if(c>='A' && c<='F')c=char(c-'A'+'a');if(!((c>='0' && c<='9') || (c>='a' && c<='f')) || prefix.size()==16){prefix.clear();return false;}prefix+=c;}
+    while(at<bytes && space(text[at]))++at;if(prefix.empty() || at!=bytes){prefix.clear();return false;}return true;
+}
+void capture_final_spirv(const std::string &key,unsigned stage,const VkShaderModuleCreateInfo &ci){
+    struct OptIn {std::string directory,prefix;unsigned files=0;};
+    static OptIn opt=[](){OptIn o;std::string dir=cfg.shader_directory;size_t cut=dir.find_last_of('/');if(cut!=std::string::npos)dir.resize(cut);o.directory=dir+"/spv-final";
+        if(FILE *f=fopen((dir+"/gfx-spv-dump").c_str(),"rb")){char value[65];size_t n=fread(value,1,sizeof(value),f);bool ok=!ferror(f) && n<sizeof(value) && capture_shader_prefix(value,n,o.prefix);fclose(f);if(!ok)xbg_logf("NVN final SPIRV marker rejected: expected one hex prefix (1..16 chars)");}return o;}();
+    if(opt.prefix.empty() || key.compare(0,opt.prefix.size(),opt.prefix))return;
+    if(opt.files>=16 || !ci.codeSize || ci.codeSize>16u*1024*1024 || ci.codeSize%4 || !ci.pCode){xbg_logf("NVN final SPIRV key=%s stage=%u bytes=%zu skipped=limit",key.c_str(),stage,ci.codeSize);return;}
+    // Runtime shader keys are hex; also validate the filename independently of the opt-in prefix.
+    std::string checked;if(!capture_shader_prefix(key.data(),key.size(),checked) || checked!=key)return;
+    ++opt.files;mkdir(opt.directory.c_str(),0775);std::string path=opt.directory+"/"+key+".spv";size_t written=0;int closed=-1;
+    if(FILE *f=fopen(path.c_str(),"wb")){written=fwrite(ci.pCode,1,ci.codeSize,f);closed=fclose(f);}
+    const bool ok=written==ci.codeSize && closed==0;
+    if(FILE *meta=fopen((opt.directory+"/index.txt").c_str(),"ab")){fprintf(meta,"FINAL_SPIRV key=%s stage=%u words=%zu bytes=%zu written=%zu closed=%d success=%u file=%s.spv\n",key.c_str(),stage,ci.codeSize/4,ci.codeSize,written,closed,ok,key.c_str());fclose(meta);}
+    xbg_logf("NVN final SPIRV key=%s stage=%u words=%zu bytes=%zu written=%zu success=%u",key.c_str(),stage,ci.codeSize/4,ci.codeSize,written,ok);
+}
 Shader *load_shader(const void *control){
     std::string key=control_key(control);auto found=shaders.find(key);if(found!=shaders.end())return found->second.get();
     const uint64_t load_t0=timing_clock();
@@ -3069,7 +3195,7 @@ Shader *load_shader(const void *control){
     {bool unknown=false;p->storage_writes=spirv_storage_writes(words,unknown);if(unknown){for(auto &b:p->bindings)if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)p->storage_writes.insert(b.binding);}}
     if(h.stage==0){p->input_classes.resize(p->inputs.size());need(xbg_vertex_input_classes(words.data(),words.size(),p->inputs.data(),p->inputs.size(),p->input_classes.data())==0,"Unsupported vertex input scalar interface");}
     load_t3=timing_clock();
-    VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};ci.codeSize=words.size()*4;ci.pCode=words.data();VK(vkCreateShaderModule(cfg.device,&ci,nullptr,&p->module));warm::register_module(p->module,key);Shader *out=p.get();shaders.emplace(key,std::move(p));++stats.shader_loads;++hud::shaders;const uint64_t load_t4=timing_clock();hud::shader_ns+=load_t4-load_t0;
+    VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};ci.codeSize=words.size()*4;ci.pCode=words.data();capture_final_spirv(key,h.stage,ci);VK(vkCreateShaderModule(cfg.device,&ci,nullptr,&p->module));warm::register_module(p->module,key);Shader *out=p.get();shaders.emplace(key,std::move(p));++stats.shader_loads;++hud::shaders;const uint64_t load_t4=timing_clock();hud::shader_ns+=load_t4-load_t0;
     xbg_logf("NVN shader %s stage=%u loaded words=%zu ms read=%.2f rewrite=%.2f analyse=%.2f module=%.2f reused=%d",key.c_str(),h.stage,words.size(),(load_t1-load_t0)/1e6,(load_t2-load_t1)/1e6,(load_t3-load_t2)/1e6,(load_t4-load_t3)/1e6,int(have_reused));return out;
 }
 // nvnProgramSetShaders assigns a new serial, and NVN shader control/code memory
@@ -3604,8 +3730,10 @@ struct Descriptors {
     std::vector<Buffer> buffers;std::vector<VkBufferView> buffer_views; // buffers: reserved up front, pointers stay valid
     std::vector<std::pair<std::pair<uint64_t,uint64_t>,Buffer*>> storage; // alias lookup for storage bindings
     std::vector<std::pair<std::pair<uint64_t,uint64_t>,Buffer*>> written; // ranges the GPU may write
-    struct InputImage {Image *image;view_t view;bool has_view;std::string label;};
+    struct InputImage {Image *image;view_t view;bool has_view;std::string label;std::shared_ptr<Image> owner;Image *original;uint32_t binding;}; // owner survives capture readback slot retirement; feedback scratch is persistent
     std::vector<InputImage> capture_inputs;
+    struct InputBuffer {VkBuffer buffer;VkDeviceSize offset;size_t descriptor_bytes,available;std::string label;};
+    std::vector<InputBuffer> capture_buffers; // actual bound source, copied before any descriptor retirement
     ~Descriptors(){for(auto x:buffer_views)vkDestroyBufferView(cfg.device,x,nullptr);}
     Buffer *keep(const Buffer &b){need(buffers.size()<buffers.capacity(),"Descriptor buffer reservation exceeded");buffers.push_back(b);return &buffers.back();}
     bool needs_writeback()const{return !written.empty();}
@@ -3613,8 +3741,25 @@ struct Descriptors {
         if((gscull_mask()&0x100) && state.shader[3]){if(gscull_ranges.size()>8192)gscull_ranges.clear();for(auto &v:written)gscull_ranges[v.first.first]=v.first.second;}
         for(auto &v:written){alias_check(v.first.first,v.first.second,"storage-writeback");if(draw_detail)draw_timing.storage(v.first.second);snapshot_invalidate(v.first.first,v.first.second);pending_writebacks.push_back({v.first.first,v.first.second,*v.second,slot});wb_box.add(v.first.first,v.first.second);}}
     void writeback(){for(auto &v:written){if(draw_detail)draw_timing.storage(v.first.second);v.second->invalidate();invalidate_cpu_range(v.first.first,v.first.second);memcpy(reinterpret_cast<void*>(v.first.first),v.second->mapped,v.first.second);}}
-    void capture_read_images(){for(auto &i:capture_inputs)capture_image(*i.image,i.has_view?&i.view:nullptr,i.label.c_str());}
+    void capture_read_images(){for(auto &i:capture_inputs)capture_image(*i.image,i.has_view?&i.view:nullptr,i.label.c_str(),"post-draw",i.binding);}
 };
+void capture_read_buffers(const std::vector<Descriptors::InputBuffer> &inputs){
+    struct Staged {Descriptors::InputBuffer input;Buffer staging;size_t bytes;};std::vector<Staged> staged;
+    uint64_t reserved=0;const uint64_t available=capture_limit-capture.bytes;
+    for(const auto &input:inputs){
+        const uint64_t bytes=std::min<uint64_t>({input.descriptor_bytes,input.available,16ull*1024*1024,available-reserved});
+        if(!bytes || staged.size()>=256){capture_log("SKIP label=%s reason=descriptor-buffer-budget",input.label.c_str());continue;}
+        Buffer staging=readback_buffer(size_t(bytes));Commands command;VkBufferCopy copy{input.offset,staging.offset,bytes};
+        vkCmdCopyBuffer(command.command,input.buffer,staging.buffer,1,&copy);
+        VkBufferMemoryBarrier host{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};host.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;host.dstAccessMask=VK_ACCESS_HOST_READ_BIT;host.srcQueueFamilyIndex=host.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;host.buffer=staging.buffer;host.offset=staging.offset;host.size=bytes;
+        vkCmdPipelineBarrier(command.command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&host,0,nullptr);command.finish();
+        staged.push_back({input,staging,size_t(bytes)});reserved+=bytes;
+    }
+    // The caller has already deferred every descriptor writeback. resolve_pending copies them before publishing events;
+    // its CPU copies do not allocate or reuse these staging arenas. Export immediately, before any image readback.
+    if(!pending_writebacks.empty() || !pending_reports.empty())resolve_pending();else gpu_sync(perf.sync_readback);
+    for(auto &s:staged){s.staging.invalidate();capture_log("BUFFER label=%s phase=post-draw gpuCopy=1 buffer=%p bufferOffset=%llu descriptorBytes=%zu copiedBytes=%zu truncated=%u",s.input.label.c_str(),(void*)s.input.buffer,(unsigned long long)s.input.offset,s.input.descriptor_bytes,s.bytes,s.bytes!=s.input.descriptor_bytes);capture_data(s.input.label.c_str(),s.staging.mapped,s.bytes);}
+}
 // Per-draw descriptor records were one make_shared + vector reservations each (≈1800/frame, slow musl malloc). They live
 // until the slot's fence like before, then return to a free list with their capacity.
 std::vector<std::unique_ptr<Descriptors>> desc_all;std::vector<Descriptors*> desc_free;
@@ -3624,7 +3769,7 @@ Descriptors &acquire_descriptors(){
 }
 void release_descriptors(Slot &s){
     for(Descriptors *d:s.desc_used){for(auto x:d->buffer_views)vkDestroyBufferView(cfg.device,x,nullptr);
-        d->entry=nullptr;d->set=VK_NULL_HANDLE;d->pipeline_layout=VK_NULL_HANDLE;d->dynamic_offsets.clear();d->buffers.clear();d->buffer_views.clear();d->storage.clear();d->written.clear();d->capture_inputs.clear();
+        d->entry=nullptr;d->set=VK_NULL_HANDLE;d->pipeline_layout=VK_NULL_HANDLE;d->dynamic_offsets.clear();d->buffers.clear();d->buffer_views.clear();d->storage.clear();d->written.clear();d->capture_inputs.clear();d->capture_buffers.clear();
         desc_free.push_back(d);}
     s.desc_used.clear();
 }
@@ -3646,7 +3791,7 @@ std::vector<PendingWriteback> desc_chained;
 bool desc_abandon(Descriptors &out){
     if(!in_descriptors || slot_serial==desc_serial0)return false;
     for(auto x:out.buffer_views)vkDestroyBufferView(cfg.device,x,nullptr);
-    out.entry=nullptr;out.set=VK_NULL_HANDLE;out.pipeline_layout=VK_NULL_HANDLE;out.dynamic_offsets.clear();out.buffers.clear();out.buffer_views.clear();out.storage.clear();out.written.clear();out.capture_inputs.clear();
+    out.entry=nullptr;out.set=VK_NULL_HANDLE;out.pipeline_layout=VK_NULL_HANDLE;out.dynamic_offsets.clear();out.buffers.clear();out.buffer_views.clear();out.storage.clear();out.written.clear();out.capture_inputs.clear();out.capture_buffers.clear();
     if(desc_abandoned)return true;
     desc_abandoned=true;++desc_abandons;size_t applied=0,requeued=0;
     for(auto &w:desc_chained){const Slot *s=static_cast<const Slot*>(w.slot);
@@ -3716,6 +3861,13 @@ VkSampler sampler_slow(const samp_par &p,Image &im,VkFormat viewed,bool integer_
     auto it=sampler_cache.find(key);if(it!=sampler_cache.end())return it->second;
     VkSampler out;VK(vkCreateSampler(cfg.device,&s,nullptr,&out));sampler_cache.emplace(key,out);return out;
 }
+void capture_sampler_info(VkSampler sampler,unsigned stage,unsigned binding,int sid){
+    if(!capture_details_enabled()){capture_log("SAMPLER_VIEW st=%u binding=%u sid=%d sampler=%p available=0 reason=startup-details-disabled",stage,binding,sid,(void*)sampler);return;}
+    auto value=[](uint32_t bits){float f;memcpy(&f,&bits,sizeof(f));return f;};
+    for(const auto &entry:sampler_cache)if(entry.second==sampler){const auto &k=entry.first;
+        capture_log("SAMPLER_VIEW st=%u binding=%u sid=%d sampler=%p available=1 flags=%u mag=%u min=%u mipmapMode=%u addressU=%u addressV=%u addressW=%u mipLodBias=%g anisotropyEnable=%u maxAnisotropy=%g compareEnable=%u compareOp=%u minLod=%g maxLod=%g borderColor=%u unnormalizedCoordinates=%u reduction=%u",stage,binding,sid,(void*)sampler,k[0],k[1],k[2],k[3],k[4],k[5],k[6],value(k[7]),k[8],value(k[9]),k[10],k[11],value(k[12]),value(k[13]),k[14],k[15],k[16]);return;}
+    capture_log("SAMPLER_VIEW st=%u binding=%u sid=%d sampler=%p available=0 reason=actual-cache-missing",stage,binding,sid,(void*)sampler);
+}
 void fill_driver(uint8_t *data,unsigned ns,unsigned bank){
     if(bank==0){unsigned base=ns==0?0x110:ns==5?0x310:ns==1?0x510:0;need(base,"Unverified storage-table base for tessellation/geometry stage");for(unsigned r=0;r<16;r++){memcpy(data+base+16*r,&state.sb[ns][r].address,8);uint32_t n=uint32_t(state.sb[ns][r].size);memcpy(data+base+16*r+8,&n,4);}if(ns==5)for(unsigned r=0;r<16;r++){memcpy(data+0x210+16*r,&state.ub[ns][r].address,8);uint32_t n=uint32_t(state.ub[ns][r].size);memcpy(data+0x218+16*r,&n,4);}}
     else{for(unsigned r=0;r<128;r++){memcpy(data+0x168+8*r,&state.tex[ns][r],8);memcpy(data+0x568+8*r,&state.samp[ns][r],8);}for(unsigned r=0;r<9;r++)memcpy(data+0x120+8*r,&state.img[ns][r],8);
@@ -3766,6 +3918,9 @@ void frame(){if((min_bytes<=0 && race<=0) || stats.presents.load()-last_logged<3
     xbg_logf("NVN zc-ubo frames=300 bypassed=%llu tracked=%llu checks=%llu changed=%llu changed_KB=%llu",(unsigned long long)bypassed,(unsigned long long)tracked,(unsigned long long)checks,(unsigned long long)changed,(unsigned long long)(changed_bytes>>10));
     bypassed=tracked=checks=changed=changed_bytes=0;}
 }
+// CPU cache invalidation only; already-recorded descriptors and backing pins remain alive until their slot fence.
+void zc_mapping_changed(uint64_t address,uint64_t bytes){++buffer_memo_epoch;snapshot_reset();for(auto &s:slots)s.set_cache.clear();
+    auto &e=zcubo::entries;e.erase(std::remove_if(e.begin(),e.end(),[&](const zcubo::Entry &x){return x.addr<address+bytes && address<x.addr+x.bytes;}),e.end());}
 Buffer uniform_snapshot(uint64_t address,size_t copy){
     if(zc::enabled>0 && !(g_ui_moff!=0 && address==g_ui_moff_addr) && !zcubo::bypass(copy)){Buffer z;size_t n=uniform_range(copy);if(!overlaps_pending(address,n) && zc::view(address,n,properties.limits.minUniformBufferOffsetAlignment,z)){zcubo::bound(address,n);return z;}}
     if(g_ui_moff!=0 && address==g_ui_moff_addr && copy>=64){   // 界面下移：投影矩阵另拷一份加纵向偏移，不进快照缓存 | UI shift: a separate copy of the projection matrix with a vertical offset, kept out of the snapshot caches
@@ -3840,7 +3995,7 @@ void upgrade_mutable(Image &im,VkFormat want){
         for(uint32_t l=0;l<im.levels;l++){VkImageCopy rc{};rc.srcSubresource={im.aspects,l,0,im.layers};rc.dstSubresource=rc.srcSubresource;rc.extent={std::max(1u,im.width>>l),std::max(1u,im.height>>l),std::max(1u,im.depth>>l)};regions.push_back(rc);}
         vkCmdCopyImage(c.command,im.image,VK_IMAGE_LAYOUT_GENERAL,image,VK_IMAGE_LAYOUT_GENERAL,uint32_t(regions.size()),regions.data());}
     c.finish();
-    VkImage old_image=im.image;VkDeviceMemory old_memory=im.memory;std::vector<VkImageView> old_views;for(auto &v:im.views)old_views.push_back(v.second);im.views.clear();
+    VkImage old_image=im.image;VkDeviceMemory old_memory=im.memory;std::vector<VkImageView> old_views;for(auto &v:im.views)old_views.push_back(v.second);im.views.clear();im.capture_components.clear();
     std::vector<VkFramebuffer> old_fbs;forget_framebuffers(im,&old_fbs);
     retire_handle([old_image,old_memory,old_views,old_fbs]{for(auto f:old_fbs)vkDestroyFramebuffer(cfg.device,f,nullptr);for(auto v:old_views)vkDestroyImageView(cfg.device,v,nullptr);vkDestroyImage(cfg.device,old_image,nullptr);vkFreeMemory(cfg.device,old_memory,nullptr);});
     im.image=image;im.memory=memory;im.create=ci;im.mutable_format=true;im.layout=VK_IMAGE_LAYOUT_GENERAL;
@@ -3859,7 +4014,8 @@ struct DynUbo{uint64_t order,address;size_t copy;};
 // files/gfx-no-xmemo keeps the old per-submit behaviour.
 std::unordered_map<std::vector<uint64_t>,DescMemo,SetKeyHash> desc_memo_slot[2];std::unordered_map<VkDescriptorSet,PinRef> memo_pinned[2];
 size_t desc_memo_local[2]={};   // entries that are not persistent, which desc_memo_reset drops
-std::atomic<uint64_t> memo_epoch{1};bool dyn_partial_enabled=true;uint64_t key_diff[14]={};uint64_t memo_bump[5]={};uint64_t memo_slot_epoch[2]={1,1};bool xmemo_enabled=true,memo_dyn_ok=false;uint64_t xmemo_hits=0,xmemo_drops=0;
+// Buffer remaps invalidate descriptor memos without replacing image views or samplers.
+std::atomic<uint64_t> memo_epoch{1},buffer_memo_epoch{1};bool dyn_partial_enabled=true;uint64_t key_diff[14]={};uint64_t memo_bump[5]={};uint64_t memo_slot_epoch[2]={1,1},buffer_memo_slot_epoch[2]={1,1};bool xmemo_enabled=true,memo_dyn_ok=false;uint64_t xmemo_hits=0,xmemo_drops=0;
 #define desc_memo desc_memo_slot[slot_index]
 // Front of the memo lookup: a draw whose key equals the key last found reuses that entry without hashing the key and
 // walking its bucket. Any change that can erase an entry or rehash the map (clear, sweep, erase, insert) moves
@@ -3925,7 +4081,9 @@ unsigned dyn_mode_for(bool compute,bool *no_ubo=nullptr){unsigned all=0,vary=0;
     if(no_ubo)*no_ubo=all==0;unsigned lim=properties.limits.maxDescriptorSetUniformBuffersDynamic;
     return all && all<=lim?1:(vary && vary<=lim && dyn_partial_enabled?2:0);}
 void memo_unpin_all(unsigned si){Slot &s=slots[si];for(auto &pn:memo_pinned[si])s.used_sets[pn.second.layout].push_back(pn.first);memo_pinned[si].clear();desc_memo_slot[si].clear();desc_memo_local[si]=0;++memo_mod_gen;}
-void memo_check_epoch(){unsigned si=slot_index;if(memo_slot_epoch[si]!=memo_epoch || memo_pinned[si].size()>8192){if(!desc_memo_slot[si].empty())++xmemo_drops;memo_unpin_all(si);memo_slot_epoch[si]=memo_epoch;}}
+void memo_check_epoch(){unsigned si=slot_index;const uint64_t epoch=memo_epoch.load(),buffer_epoch=buffer_memo_epoch.load();
+    if(memo_slot_epoch[si]!=epoch || buffer_memo_slot_epoch[si]!=buffer_epoch || memo_pinned[si].size()>8192){
+        if(!desc_memo_slot[si].empty())++xmemo_drops;memo_unpin_all(si);memo_slot_epoch[si]=epoch;buffer_memo_slot_epoch[si]=buffer_epoch;}}
 // End of a submit for the recording slot: frame-local entries go (their snapshots are per submit); persistent ones stay.
 void desc_memo_reset(){img_cache.clear();
     if(!xmemo_enabled){memo_unpin_all(slot_index);return;}
@@ -4079,9 +4237,28 @@ uint64_t ubo_handle(unsigned ns,const xbg_shader_binding &b,const char *key){
         return 0;}
     return t;
 }
-// Source 11: SSBO whose u64 GPU address (= host pointer here) is at words word / word+1. Size: the u32 at word+2 when it is a
+// Eternal CB5 holds paired read/write addresses for lighting buffers, not address/size descriptors.
+// All five reset/resolve producers and their consumers use 64 uints per bin, with the screen and depth-bin counts
+// in CB5[230].z / CB5[231].z. Derive their shared range from that ABI rather than truncating it to the fallback cap.
+// The upstream light coarse queue has seven size classes, each with 1024 uint entries per CB5[231].w coarse cell.
+// Verify the paired address and the pool/device bounds before accepting the layout; other source-11 buffers stay unchanged.
+uint64_t lighting_list_bytes(unsigned ns,const xbg_shader_binding &b,uint64_t address,uint64_t pool_end,uint64_t limit){
+    uint32_t peer=b.slot^2u;bool coarse=false;
+    switch(b.slot){case 0x502a8:case 0x502aa:case 0x502e4:case 0x502e6:break;
+        case 0x5029e:peer=0x502a0;coarse=true;break;case 0x502a0:peer=0x5029e;coarse=true;break;default:return 0;}
+    uint32_t peer_lo=0,peer_hi=0;
+    if(!ubo_word(ns,peer,peer_lo) || !ubo_word(ns,peer+1,peer_hi) || (uint64_t(peer_hi)<<32|peer_lo)!=address)return 0;
+    uint64_t bytes=0;
+    if(coarse){uint32_t cells=0;if(!ubo_word(ns,0x5039f,cells))return 0;bytes=uint64_t(cells)*7u*1024u*sizeof(uint32_t);}
+    else{uint32_t screen=0,depth=0;if(!ubo_word(ns,0x5039a,screen) || !ubo_word(ns,0x5039e,depth))return 0;
+        bytes=(uint64_t(screen)+uint64_t(depth))*64u*sizeof(uint32_t);}
+    return bytes && bytes<=limit && address<pool_end && bytes<=pool_end-address?bytes:0;
+}
+// Source 11: SSBO whose u64 GPU address (= host pointer here) is at words word / word+1. Size: the known lighting-list ABI,
+// or the u32 at word+2 when it is a
 // plausible size inside the address's memory pool (Ryujinx's multi-target code assumes that layout), else the rest of the pool
-// capped at DM_GFX_UBO_SSBO_CAP bytes (default 256 KiB; robust access reads 0 past it). {0,0}: no address, or one in no NVN
+// capped at DM_GFX_UBO_SSBO_CAP bytes (default 256 KiB). Basic robust access does not promise zero for out-of-range reads.
+// {0,0}: no address, or one in no NVN
 // memory pool (the caller binds a zero buffer).
 NVNbufferRange ubo_storage(unsigned ns,const xbg_shader_binding &b,const char *key){
     ++ssbo_reads;uint32_t lo=0,hi=0,sz=0;
@@ -4090,11 +4267,17 @@ NVNbufferRange ubo_storage(unsigned ns,const xbg_shader_binding &b,const char *k
     const bool has_size=ubo_word(ns,b.slot+2,sz);
     uint64_t pool_base=0,pool_end=0;{auto it=pools.upper_bound(uintptr_t(a));if(it!=pools.begin()){--it;if(a>=it->first && a<it->first+it->second){pool_base=it->first;pool_end=it->first+it->second;}}}
     static uint64_t cap=0;if(!cap){const char *e=getenv("DM_GFX_UBO_SSBO_CAP");cap=e?strtoull(e,nullptr,0):0;if(!cap)cap=256*1024;}
-    const uint64_t limit=properties.limits.maxStorageBufferRange;NVNbufferRange r{};const char *how;
+    const uint64_t limit=properties.limits.maxStorageBufferRange;
+    const uint64_t lighting_bytes=lighting_list_bytes(ns,b,a,pool_end,limit);NVNbufferRange r{};const char *how;
     if(!pool_end){how="no-pool";++ssbo_null;}
+    else if(lighting_bytes){r.address=a;r.size=lighting_bytes;how="lighting-bins";++ssbo_from_ubo;}
     else if(has_size && sz && sz<=limit && a+sz<=pool_end){r.address=a;r.size=sz;how="ubo-size";++ssbo_from_ubo;}
     else{r.address=a;r.size=std::min<uint64_t>(std::min<uint64_t>(pool_end-a,limit),cap);how="pool-rest";++ssbo_from_pool;}
     if(r.size && !guest_ok(r.address,r.size)){const uint64_t av=mtl_addr_avail(r.address);if(av)r.size=std::min<uint64_t>(r.size,av);else{r={};how="unmapped";++ssbo_null;}}   // keep the live prefix   // `pools` lags the game thread's unmaps
+    static uint64_t lighting_logged=0;
+    const unsigned lighting_index=b.slot==0x502a8?0:b.slot==0x502aa?1:b.slot==0x502e4?2:b.slot==0x502e6?3:b.slot==0x5029e?4:b.slot==0x502a0?5:6;
+    if(lighting_index<6 && ns<6){const uint64_t bit=uint64_t(1)<<(ns*6+lighting_index);if(!(lighting_logged&bit)){lighting_logged|=bit;
+        xbg_logf("NVN lighting-list range shader=%s stage=%u slot=%#x addr=%#llx abiBytes=%llu actualBytes=%llu source=%s",key,ns,b.slot,(unsigned long long)a,(unsigned long long)lighting_bytes,(unsigned long long)r.size,how);}}
     static std::set<std::pair<std::string,uint32_t>> seen;
     if(seen.size()<64 && seen.insert({key,b.binding}).second){uint32_t w3=0;ubo_word(ns,b.slot+3,w3);
         xbg_logf("NVN bindless ssbo shader=%s binding=%u bank=%u word=%#x addr=%#llx w2=%#x w3=%#x pool=%#llx+%llu -> %s size=%llu",key,b.binding,b.slot>>16,b.slot&0xffffu,(unsigned long long)a,has_size?sz:0u,w3,
@@ -4113,6 +4296,60 @@ struct Mirror{VkDescriptorPool pool{};VkDescriptorSet set{};std::vector<TexEntry
     // tex_epoch: memo_epoch of the last texture walk (a mutable upgrade replaces views)
 Mirror mirror[2];uint64_t cache_gen=1;   // cache_gen: bumped when the sampler cache is destroyed (clear_descriptor_caches)
 uint64_t syncs=0,walks=0,tex_writes=0,samp_writes=0,shape_null=0,dead=0,walk_ns=0,full_walks=0,inc_syncs=0,why_walk[7]={};
+// Registrations are sparse ordered maps, but shaders address the fixed POOL range directly. Keep that same ID lookup on the
+// CPU: the warmed lobby asks for ~19k scan ids per frame, and map::find alone took ~13% of all sampled process cycles.
+// Map nodes remain alive until shutdown; updates change their revision in place. Keep four table indices (at most 8 MiB),
+// update changed IDs from reg_ids, and reuse them on table switches. Further tables keep the original map lookup rather than
+// evict/rebuild on each draw. Liveness depends only on the record's revision and live_gen (all pool/released-serial changes
+// bump it); cache that metadata too. Contents, dirty pages and image/layout state stay live.
+bool live(const tex_t &t);
+struct TextureRegistrationIndex {
+    struct Entry{const RegisteredTexture *record=nullptr;uint64_t revision=0,live_generation=0;bool alive=false;};
+    struct Table{const std::map<int,RegisteredTexture> *table=nullptr;uint64_t generation=UINT64_MAX,seen=0;std::vector<Entry> records;};
+    Table tables[4],*active=nullptr;const std::map<int,RegisteredTexture> *fallback=nullptr;
+    uint64_t builds=0,updates=0,fallbacks=0;
+    void rebuild(Table &index,const std::map<int,RegisteredTexture> *next,uint64_t gen){
+        index.records.assign(POOL,Entry{});
+        for(const auto &entry:*next)if(entry.first>0 && uint32_t(entry.first)<POOL)index.records[uint32_t(entry.first)].record=&entry.second;
+        index.table=next;index.generation=gen;index.seen=reg_base+reg_ids.size();++builds;
+    }
+    void select(const std::map<int,RegisteredTexture> *next,uint64_t gen){
+        if(active && active->table==next && active->generation==gen)return;
+        for(auto &index:tables)if(index.table==next){
+            active=&index;fallback=nullptr;
+            if(index.generation!=gen){
+                if(index.seen<reg_base)rebuild(index,next,gen);   // registration log compacted past this table
+                else{
+                    for(uint64_t n=index.seen-reg_base;n<reg_ids.size();n++){const uint32_t id=reg_ids[n];if(!id || id>=POOL)continue;
+                        auto found=next->find(int(id));const RegisteredTexture *record=found==next->end()?nullptr:&found->second;
+                        Entry &entry=index.records[id];if(entry.record!=record){entry=Entry{};entry.record=record;}++updates;
+                    }
+                    index.generation=gen;index.seen=reg_base+reg_ids.size();
+                }
+            }
+            return;
+        }
+        for(auto &index:tables)if(!index.table){rebuild(index,next,gen);active=&index;fallback=nullptr;return;}
+        active=nullptr;fallback=next;++fallbacks;
+    }
+    const RegisteredTexture *lookup(uint32_t id,int32_t count)const{
+        if(!id || id>=POOL || (count>0 && id>=uint32_t(count)))return nullptr;
+        if(active)return active->records[id].record;
+        auto found=fallback->find(int(id));return found==fallback->end()?nullptr:&found->second;
+    }
+    bool alive(uint32_t id,const RegisteredTexture &rec){
+        if(!active)return live(rec.texture);
+        Entry &entry=active->records[id];
+        if(entry.record!=&rec)return live(rec.texture);
+        if(entry.revision!=rec.revision || entry.live_generation!=live_gen){
+            entry.alive=live(rec.texture);entry.revision=rec.revision;entry.live_generation=live_gen;
+        }
+        return entry.alive;
+    }
+    size_t bytes()const{size_t n=0;for(const auto &index:tables)n+=index.records.size()*sizeof(Entry);return n;}
+    void reset(){for(auto &index:tables)index=Table{};active=nullptr;fallback=nullptr;builds=updates=fallbacks=0;}
+};
+TextureRegistrationIndex registration_index;
 // Registrations outlive their textures (nvnTextureFinalize does not unregister): a released serial, or storage outside every live
 // memory pool, is not touched (its image would be rebuilt from freed memory); its id reads a zero texture.
 std::unordered_set<uint64_t> released;
@@ -4123,7 +4360,7 @@ bool live(const tex_t &t){
 }
 void invalidate(){++cache_gen;for(auto &m:mirror){for(auto &t:m.tex)for(auto &e:t)e=TexEntry{};m.ttable=m.stable=nullptr;}}
 void reset_residency();
-void destroy(){released.clear();++live_gen;reset_residency();for(auto &m:mirror){if(m.pool)vkDestroyDescriptorPool(cfg.device,m.pool,nullptr);m=Mirror{};}
+void destroy(){released.clear();++live_gen;reset_residency();registration_index.reset();for(auto &m:mirror){if(m.pool)vkDestroyDescriptorPool(cfg.device,m.pool,nullptr);m=Mirror{};}
     std::lock_guard<std::mutex> g(layout_mu);if(layout_handle)vkDestroyDescriptorSetLayout(cfg.device,layout_handle,nullptr);layout_handle=VK_NULL_HANDLE;}
 bool uses(bool compute){for(unsigned st=0;st<6;st++)if(state.shader[st] && (st==5)==compute && state.shader[st]->pool_mask)return true;return false;}
 VkDescriptorSet slot_set(){VkDescriptorSet s=mirror[slot_index].set;need(s!=VK_NULL_HANDLE,"Bindless pool set used before its sync");return s;}
@@ -4316,15 +4553,14 @@ void sync(VkCommandBuffer cmd,bool compute){
     // slot's command buffer, never into the submitted one. `m` stays the old slot's mirror (retired, so its writes are safe);
     // the new slot's mirror is walked by the next sync (descriptors() syncs again; its build is abandoned and redone).
     const uint64_t s0=slot_serial;auto live_cmd=[&]{if(slot_serial!=s0)cmd=recording_slot().cmd;return cmd;};
-    auto lookup=[&](uint32_t id)->const RegisteredTexture*{
-        if(!id || id>=POOL || (state.texture_pool.n>0 && int(id)>=state.texture_pool.n))return nullptr;
-        auto f=tt->find(int(id));return f!=tt->end()?&f->second:nullptr;};
+    registration_index.select(tt,tex_reg_gen);
+    auto lookup=[&](uint32_t id)->const RegisteredTexture*{return registration_index.lookup(id,state.texture_pool.n);};
     std::vector<uint32_t> made;
     if(resident){request(compute);
         // Images for this submission's requests: exact ones first, then scan ones within the scan budget.
         auto serve=[&](std::vector<uint32_t> &want,size_t &done,bool exact){
             for(;done<want.size() && slot_serial==s0;done++){const uint32_t id=want[done];const RegisteredTexture *rec=lookup(id);
-                if(!rec || !live(rec->texture))continue;
+                if(!rec || !registration_index.alive(id,*rec))continue;
                 view_t v{};bool over=false;if(shape_of(*rec,v,over)<0)continue;
                 const uint64_t serial=rec->texture.serial;
                 if(Image *im=find_image(serial)){auto o=owned.find(serial);if(o!=owned.end() && o->second.im==im){o->second.last_use=slot_serial;if(exact){if(!o->second.last_exact)owned_scan_bytes-=o->second.bytes;o->second.last_exact=slot_serial;}}continue;}
@@ -4477,6 +4713,8 @@ void sync(VkCommandBuffer cmd,bool compute){
     if(syncs<=4 || (syncs&255)==0)xbg_logf("NVN bindless sync #%llu (full walks %llu: views %llu table %llu erased-log %llu n %llu reg-log %llu created-log %llu first %llu; incremental %llu) slot=%u writes=%zu (tex total %llu, samplers total %llu, shape-less %llu, dead %llu, lazy-null %llu, fast %llu, quiet %llu) tex_pool=%d samp_pool=%d registered=%zu/%zu %.2f ms (all syncs %.1f ms); ubo handles %llu (unreadable %llu, unregistered %llu) ssbo %llu (size from ubo %llu, pool rest %llu, null %llu); unmapped guest reads %llu",
         (unsigned long long)syncs,(unsigned long long)full_walks,(unsigned long long)why_walk[0],(unsigned long long)why_walk[1],(unsigned long long)why_walk[2],(unsigned long long)why_walk[3],(unsigned long long)why_walk[4],(unsigned long long)why_walk[5],(unsigned long long)why_walk[6],(unsigned long long)inc_syncs,slot_index,writes.size(),(unsigned long long)tex_writes,(unsigned long long)samp_writes,(unsigned long long)shape_null,(unsigned long long)dead,(unsigned long long)lazy_null,(unsigned long long)visit_fast,(unsigned long long)recheck_quiet,state.texture_pool.n,state.sampler_pool.n,tt->size(),stab->size(),dt/1e6,walk_ns/1e6,
         (unsigned long long)handle_reads,(unsigned long long)handle_misses,(unsigned long long)unregistered,(unsigned long long)ssbo_reads,(unsigned long long)ssbo_from_ubo,(unsigned long long)ssbo_from_pool,(unsigned long long)ssbo_null,(unsigned long long)guest_dead);
+    if(syncs<=4 || (syncs&255)==0)xbg_logf("NVN bindless native index builds=%llu changed_ids=%llu fallback_selects=%llu bytes=%zu",
+        (unsigned long long)registration_index.builds,(unsigned long long)registration_index.updates,(unsigned long long)registration_index.fallbacks,registration_index.bytes());
 }
 // Device shutdown: the images themselves go with the image cache.
 void reset_residency(){owned.clear();owned_bytes=0;owned_scan_bytes=0;exact_stamp.clear();scan_stamp.clear();valid.clear();want_exact.clear();want_scan.clear();done_exact=done_scan=0;want_sub=0;
@@ -4760,7 +4998,7 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
                 need(n && n<=size_t(is_storage?properties.limits.maxStorageBufferRange:properties.limits.maxUniformBufferRange),"Descriptor range exceeds device limit");
                 if(write.descriptorType==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC){buffer_infos.push_back({buffer->buffer,0,n});if(desc_memo_recording)desc_memo_dyn.push_back({(uint64_t(b.binding)<<32)|element,buffer->buffer,uint32_t(buffer->offset+buffer_offset),b.source==XBG_SOURCE_UNIFORM,uint8_t(b.source),uint8_t(ns),uint8_t(b.source==XBG_SOURCE_DRIVER0?0:1)});dynamic_list.push_back({(uint64_t(b.binding)<<32)|element,uint32_t(buffer->offset+buffer_offset)});}
                 else buffer_infos.push_back({buffer->buffer,buffer->offset+buffer_offset,n});write.pBufferInfo=&buffer_infos.back();
-                if(capture.active){char label[100];snprintf(label,sizeof(label),"st%u-bind%u-el%u-buffer",st,b.binding,element);capture_log("BUFFER label=%s shader=%s nvnStage=%u sourceKind=%u slot=%u guest=%p copied=%zu descriptorBytes=%zu bufferOffset=%zu",label,shader.key.c_str(),ns,b.source,slot,data,copy,n,buffer_offset);capture_data(label,static_cast<const uint8_t*>(buffer->mapped)+buffer_offset,n);}
+                if(capture.active){char label[100];snprintf(label,sizeof(label),"st%u-bind%u-el%u-buffer",st,b.binding,element);capture_log("BUFFER_BIND label=%s shader=%s nvnStage=%u sourceKind=%u slot=%u guest=%p copied=%zu descriptorBytes=%zu buffer=%p bufferOffset=%llu",label,shader.key.c_str(),ns,b.source,slot,data,copy,n,(void*)buffer->buffer,(unsigned long long)(buffer->offset+buffer_offset));if(out.capture_buffers.size()<256)out.capture_buffers.push_back({buffer->buffer,buffer->offset+buffer_offset,n,buffer_offset<buffer->size?buffer->size-buffer_offset:0,label});else capture_log("SKIP label=%s reason=descriptor-buffer-count",label);}
             }else{
                 DESC_SCOPE(ImageLookup);
                 bool img_fast=false,img_cacheable=false;ImgKey ikey{};
@@ -4823,13 +5061,17 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
                     Image *fbs=nullptr;   // [ETERNAL] same-draw feedback: sample a snapshot (fb_snapshot), not the attachment being written
                     if(!compute && (b.type==VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || b.type==VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) && fb_on()){uint32_t fb0,fbn,fl0,fln;im.view_range(registered.has_view?&registered.view:nullptr,fb0,fbn,fl0,fln);
                         if(fb_written(im,fb0,fbn,fl0,fln)){fbs=&fb_snapshot(im,registered.has_view?&registered.view:nullptr,commands.command,shader.key.c_str(),b.binding|ns<<16);img_cacheable=false;desc_memo_texel_fail=true;}}provenance_log("BIND shader=%s stage=%u slot=%u id=%d handle=%llu descriptorMem=%p descriptorOff=%lld type=%u",shader.key.c_str(),ns,slot,id,(unsigned long long)handle,state.texture_pool.pool?state.texture_pool.pool->mem:nullptr,(long long)state.texture_pool.off,unsigned(b.type));provenance_image("BIND",&texture,im,registered.has_view?&registered.view:nullptr);{Image &sm=im;if(b.type!=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && !sm.sampled_ever){sm.sampled_ever=true;}}DESC_CALL(ImageTransition, prepare_read(im,commands.command,b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE));if(desc_memo_recording)desc_memo_images.push_back({&texture,&im,record,record->revision,uint8_t(b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)});const VkFormat forced_fmt=storage_int_view(b,im,registered.has_view?&registered.view:nullptr,shader.image_format(b.binding),shader.key.c_str());ii.imageView=DESC_CALL(ImageView, (fbs?*fbs:im).view(registered.has_view?&registered.view:nullptr,false,b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,forced_fmt,dim_target));ii.imageLayout=VK_IMAGE_LAYOUT_GENERAL;
-                    if(capture.active){char label[100];snprintf(label,sizeof(label),"st%u-bind%u-el%u-input",st,b.binding,element);out.capture_inputs.push_back({&im,registered.view,registered.has_view,label});capture_log("TEXTURE label=%s shader=%s nvnStage=%u slot=%u handle=%#llx id=%d serial=%llu cachedSerial=%llu image=%p view=%p viewFormat=%u backingFormat=%u declaredFormat=%u viewTarget=%d feedbackCopy=%p sourceKind=%u",label,shader.key.c_str(),ns,slot,(unsigned long long)handle,id,(unsigned long long)texture.serial,(unsigned long long)im.source.serial,(void*)im.image,(void*)ii.imageView,unsigned(forced_fmt!=VK_FORMAT_UNDEFINED?forced_fmt:im.view_format(registered.has_view?&registered.view:nullptr)),unsigned(im.fmt),shader.image_format(b.binding),dim_target,fbs?(void*)fbs->image:nullptr,b.source);}   /* [ETERNAL] viewFormat: the format the view was made in (the forced integer storage format was not shown) */
+                    if(capture.active){char label[100];snprintf(label,sizeof(label),"st%u-bind%u-el%u-input",st,b.binding,element);Image *sampled=fbs?fbs:&im;auto capture_owner=image_owner(&im);std::shared_ptr<Image> owner=capture_owner!=images.end()?capture_owner->second:std::shared_ptr<Image>{};
+                        if(fbs || owner)out.capture_inputs.push_back({sampled,registered.view,registered.has_view,label,std::move(owner),&im,b.binding});else capture_log("SKIP role=%s reason=unowned-capture-image",label);
+                        capture_log("TEXTURE label=%s shader=%s nvnStage=%u slot=%u handle=%#llx id=%d serial=%llu cachedSerial=%llu image=%p view=%p viewFormat=%u backingFormat=%u declaredFormat=%u viewTarget=%d feedbackCopy=%p sourceKind=%u sampledImage=%p sampledSerial=%llu captureLifetime=%s",label,shader.key.c_str(),ns,slot,(unsigned long long)handle,id,(unsigned long long)texture.serial,(unsigned long long)im.source.serial,(void*)im.image,(void*)ii.imageView,unsigned(forced_fmt!=VK_FORMAT_UNDEFINED?forced_fmt:im.view_format(registered.has_view?&registered.view:nullptr)),unsigned(im.fmt),shader.image_format(b.binding),dim_target,fbs?(void*)fbs->image:nullptr,b.source,(void*)sampled->image,(unsigned long long)sampled->source.serial,fbs?"persistent-feedback-scratch":"shared-image-owner");
+                        capture_view_info(*sampled,ii.imageView,registered.has_view?&registered.view:nullptr,label);}   /* view metadata is copied before any capture sync can retire descriptors */
                     if(b.type==VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || b.type==VK_DESCRIPTOR_TYPE_SAMPLER){DESC_SCOPE(SamplerBind);uint64_t sh=handle;if(b.sampler_slot!=UINT32_MAX && !from_ubo){need(b.sampler_slot<128,"Sampler slot out of range");sh=state.samp[ns][b.sampler_slot];}int sid=int(sh>>20);samp_par parameters{};if(sid==0){parameters.ws=parameters.wt=parameters.wr=7;parameters.aniso=1;parameters.cmp_func=1;}
                         else{auto sp=samplers.find(pool_key(&state.sampler_pool));auto &table=sp==samplers.end()?legacy_samplers:sp->second;auto sa=table.find(sid);
                             if(sa!=table.end())parameters=sa->second;
                             else if(from_ubo){static unsigned told=0;if(told++<16)xbg_logf("NVN bindless: shader %s binding=%u handle=%#llx names unregistered sampler id=%d: default sampler",shader.key.c_str(),b.binding,(unsigned long long)handle,sid);parameters.ws=parameters.wt=parameters.wr=7;parameters.aniso=1;parameters.cmp_func=1;}
                             else xbg_fatalf("Unregistered sampler id=%d",sid);}
-                        compare_for_use(parameters,b.type==VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && ((b.flags>>14)&1));ii.sampler=sampler(parameters,im,im.view_format(registered.has_view?&registered.view:nullptr),((b.flags>>16)&3)!=0);if(capture.active)capture_log("SAMPLER st=%u binding=%u sid=%d samplerSlot=%u min=%u mag=%u wrap=%u/%u/%u lod=%g/%g bias=%g",st,b.binding,sid,b.sampler_slot,parameters.minf,parameters.magf,parameters.ws,parameters.wt,parameters.wr,parameters.lod_min,parameters.lod_max,parameters.lod_bias);}
+                        compare_for_use(parameters,b.type==VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && ((b.flags>>14)&1));ii.sampler=sampler(parameters,im,im.view_format(registered.has_view?&registered.view:nullptr),((b.flags>>16)&3)!=0);
+                        if(capture.active){capture_log("SAMPLER st=%u binding=%u sid=%d samplerSlot=%u min=%u mag=%u wrap=%u/%u/%u lod=%g/%g bias=%g border=%g/%g/%g/%g compare=%u/%u",st,b.binding,sid,b.sampler_slot,parameters.minf,parameters.magf,parameters.ws,parameters.wt,parameters.wr,parameters.lod_min,parameters.lod_max,parameters.lod_bias,parameters.border[0],parameters.border[1],parameters.border[2],parameters.border[3],parameters.cmp_mode,parameters.cmp_func);capture_sampler_info(ii.sampler,st,b.binding,sid);}}
                     if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && alias_log>0){static std::set<std::pair<uint64_t,std::string>> seen;if(seen.insert({texture.serial,shader.key}).second)xbg_logf("NVN storage-image bind shader=%s serial=%llu fmt=%#x %ux%u flags=%#x",shader.key.c_str(),(unsigned long long)texture.serial,texture.d.format,im.width,im.height,texture.d.flags);}
                     if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)storage_images_bound.push_back(&im);   // marked written after the draw / dispatch
                     if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE){VkFormat viewed=im.view_format(registered.has_view?&registered.view:nullptr);if(!(im.usage&VK_IMAGE_USAGE_STORAGE_BIT))xbg_fatalf("NVN storage image without IMAGE flag serial=%llu format=%#x flags=%#x",(unsigned long long)texture.serial,texture.d.format,texture.d.flags);const VkFormatProperties &fp=format_properties(viewed);need(fp.optimalTilingFeatures&VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT,"Format not usable as storage image");
@@ -5009,18 +5251,18 @@ void lrz_touch_before(const Pass &p,VkCommandBuffer cmd){
     lrz_prev_serial=dim->source.serial;
 }
 void begin_pass(Pass &p,Commands &c){lrz_touch_before(p,c.command);pass_prof_begin(p,c.command);VkRenderPassBeginInfo b{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};b.renderPass=p.pass;b.framebuffer=p.framebuffer;b.renderArea.extent={p.width,p.height};vkCmdBeginRenderPass(c.command,&b,VK_SUBPASS_CONTENTS_INLINE);}
-void capture_pass(Pass &pass){
+void capture_pass(Pass &pass,const char *phase="post-draw"){
     if(!capture.active)return;
     capture_log("PASS width=%u height=%u samples=%u viewport=%g,%g,%g,%g scissor=%d,%d,%u,%u mask=%#x blendEnable=%#x cull=%u front=%u depthTest=%u depthWrite=%u depthFunc=%u stencil=%u",pass.width,pass.height,unsigned(pass.samples),state.viewport.x,state.viewport.y,state.viewport.width,state.viewport.height,state.scissor.offset.x,state.scissor.offset.y,state.scissor.extent.width,state.scissor.extent.height,state.mask.mask,state.color.blend_en,state.poly.cull,state.poly.front,unsigned(state.ds.dt),unsigned(state.ds.dw),unsigned(state.ds.df),unsigned(state.ds.st));
     if(state.ds.st)capture_log("STENCIL front func=%u fail=%u zfail=%u zpass=%u ref=%u cmask=%#x wmask=%#x back func=%u fail=%u zfail=%u zpass=%u ref=%u cmask=%#x wmask=%#x cull=%u frontFace=%u",unsigned(state.ds.sf_f),unsigned(state.ds.fail_f),unsigned(state.ds.zfail_f),unsigned(state.ds.zpass_f),state.stencil_ref[0],state.stencil_compare[0],state.stencil_write[0],unsigned(state.ds.sf_b),unsigned(state.ds.fail_b),unsigned(state.ds.zfail_b),unsigned(state.ds.zpass_b),state.stencil_ref[1],state.stencil_compare[1],state.stencil_write[1],unsigned(state.poly.cull),unsigned(state.poly.front));
     {const blend_st &b0=state.blend[0];capture_log("BLEND rt0 en=%u src_rgb=%u dst_rgb=%u src_a=%u dst_a=%u eq_rgb=%u eq_a=%u mask0=%#x color=%g,%g,%g,%g alpha_func=%u",unsigned(state.color.blend_en&1),unsigned(b0.src_rgb),unsigned(b0.dst_rgb),unsigned(b0.src_a),unsigned(b0.dst_a),unsigned(b0.eq_rgb),unsigned(b0.eq_a),unsigned(state.mask.mask&15),state.blend_color[0],state.blend_color[1],state.blend_color[2],state.blend_color[3],unsigned(state.color.alpha_func));}
     for(int index=0;index<9;index++){
         const tex_t *t=index==8?state.rt.depth:index<state.rt.n?state.rt.color[index]:nullptr;if(!t)continue;
-        auto found=images.find(t->serial);if(found==images.end())continue;Image &im=*found->second;
+        auto found=images.find(t->serial);if(found==images.end())continue;auto owner=found->second;Image &im=*owner; // keep through readback retirement
         if(std::find(pass.images.begin(),pass.images.end(),&im)==pass.images.end())continue;
         bool has_view=index==8?state.rt.has_dview:state.rt.has_cview[index];view_t v=has_view?(index==8?state.rt.dview:state.rt.cview[index]):view_t{};
         if(!v.set_levels)v.base_level=0;if(!v.set_layers)v.min_layer=0;v.set_levels=v.set_layers=1;v.nlevels=v.nlayers=1;
-        char label[40];snprintf(label,sizeof(label),"rt%d-output",index==8?-1:index);capture_image(im,&v,label);
+        char label[40];snprintf(label,sizeof(label),"rt%d-output",index==8?-1:index);capture_image(im,&v,label,phase);
     }
 }
 VkPrimitiveTopology topology(int prim){switch(prim){case 0:return VK_PRIMITIVE_TOPOLOGY_POINT_LIST;case 1:return VK_PRIMITIVE_TOPOLOGY_LINE_LIST;case 3:return VK_PRIMITIVE_TOPOLOGY_LINE_STRIP;case 4:return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;case 5:return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;case 6:return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;case 10:return VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY;case 11:return VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY;case 12:return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY;case 13:return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY;case 14:return VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;default:xbg_fatalf("Unsupported draw primitive %d",prim);}}
@@ -5410,7 +5652,7 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
     if(indexed && gi){need(indexed->itype==1 || indexed->itype==2,"GPU indirect index type");index_type=indexed->itype==1?VK_INDEX_TYPE_UINT16:VK_INDEX_TYPE_UINT32;ib=gi->index;}
     else if(indexed){need(indexed->itype>=0 && indexed->itype<=2 && indexed->instances>0 && indexed->base_instance>=0,"Invalid indexed draw");size_t bytes=size_t(count)*(1u<<indexed->itype);need(indexed->ibuf,"Unbound index buffer");if(indexed->itype==0){if(draw_detail)draw_timing.index(uint64_t(count));std::vector<uint16_t> expanded(count);const uint8_t *src=reinterpret_cast<const uint8_t*>(indexed->ibuf);for(int i=0;i<count;i++)expanded[i]=src[i];ib=d.keep(stream_buffer(expanded.size()*2,expanded.data(),expanded.size()*2));}else{index_type=indexed->itype==1?VK_INDEX_TYPE_UINT16:VK_INDEX_TYPE_UINT32;snap_site=2;ib=indexed==&quad_indexed?d.keep(stream_buffer(bytes,reinterpret_cast<void*>(indexed->ibuf),bytes)):d.keep(snapshot(uint64_t(indexed->ibuf),bytes));snap_site=0;}}
     } // VertexPrepare excludes capture, recording and storage writeback.
-    if(capture.active){for(auto &v:vertex_buffers){char label[40];snprintf(label,sizeof(label),"vertex-stream%u",v.first);capture_log("VERTEX label=%s guest=%#llx bytes=%zu",label,(unsigned long long)state.vb[v.first].address,v.second->size);capture_data(label,v.second->mapped,v.second->size);}if(ib){capture_log("INDEX guest=%#llx vkType=%u bytes=%zu",(unsigned long long)indexed->ibuf,unsigned(index_type),ib->size);capture_data("index",ib->mapped,ib->size);}for(auto &input:d.capture_inputs)for(auto *output:p.images)if(input.image==output)capture_log("FEEDBACK input=%s serial=%llu",input.label.c_str(),(unsigned long long)output->source.serial);}
+    if(capture.active){for(auto &v:vertex_buffers){char label[40];snprintf(label,sizeof(label),"vertex-stream%u",v.first);capture_log("VERTEX label=%s guest=%#llx bytes=%zu",label,(unsigned long long)state.vb[v.first].address,v.second->size);capture_data(label,v.second->mapped,v.second->size);}if(ib){capture_log("INDEX guest=%#llx vkType=%u bytes=%zu",(unsigned long long)indexed->ibuf,unsigned(index_type),ib->size);capture_data("index",ib->mapped,ib->size);}for(auto &input:d.capture_inputs)for(auto *output:p.images)if(input.original==output)capture_log("FEEDBACK input=%s serial=%llu",input.label.c_str(),(unsigned long long)output->source.serial);}
     DRAW_MARK(5);   // [perf4] section boundary (DM_GFX_DRAW_PROFILE): time since the previous mark goes to section 5-1
     VkQueryPool occlusion{};uint32_t occlusion_index=0;const bool counting=state.count_samples && !no_occlusion_queries && !ab_off("occ");
     const bool new_run=counting && (!occlusion_batch_enabled || ab_off("query") || !open_occlusion.cmd || open_pass.cmd!=c.command || open_pass.pass!=p.pass || open_pass.framebuffer!=p.framebuffer);
@@ -5456,6 +5698,7 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
     if(!bc.has_sc || memcmp(&bc.sc,&sc,sizeof sc)){vkCmdSetScissor(c.command,0,1,&sc);bc.sc=sc;bc.has_sc=true;}else ++binds_skipped;
     for(auto &b:vertex_buffers){VkDeviceSize off=b.second->offset;if(b.first<16 && bc.vb[b.first]==b.second->buffer && bc.vbo[b.first]==off){++binds_skipped;continue;}
         vkCmdBindVertexBuffers(c.command,b.first,1,&b.second->buffer,&off);if(b.first<16){bc.vb[b.first]=b.second->buffer;bc.vbo[b.first]=off;}}
+    if(gi){zc::pin_buffer(gi->args->buffer,c.command);if(gi->count)zc::pin_buffer(gi->count->buffer,c.command);if(gi->index)zc::pin_buffer(gi->index->buffer,c.command);}
     pass_prof_draw(c.command);
     if(indexed){if(bc.ib!=ib->buffer || bc.ibo!=ib->offset || bc.it!=index_type){vkCmdBindIndexBuffer(c.command,ib->buffer,ib->offset,index_type);bc.ib=ib->buffer;bc.ibo=ib->offset;bc.it=index_type;}else ++binds_skipped;if(gi){if(gi->count)draw_indexed_indirect_count(c.command,gi->args->buffer,gi->args->offset,gi->count->buffer,gi->count->offset,gi->max_count,gi->stride);else vkCmdDrawIndexedIndirect(c.command,gi->args->buffer,gi->args->offset,1,gi->stride);}
         else vkCmdDrawIndexed(c.command,count,indexed->instances,0,indexed->base_vertex,indexed->base_instance);}
@@ -5464,14 +5707,15 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
     DRAW_MARK(6);   // [perf4] section boundary (DM_GFX_DRAW_PROFILE): time since the previous mark goes to section 6-1
     mark_storage_images();
     for(unsigned st=0;st<5 && !storage_image_draw;st++)if(state.shader[st])for(auto &b:state.shader[st]->bindings)if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE){storage_image_draw=true;break;}
+    // A capture writeback can retire the slot and clear d before the image readbacks; retain metadata and owners first.
+    std::vector<Descriptors::InputImage> capture_inputs;std::vector<Descriptors::InputBuffer> capture_buffers;if(capture.active){capture_inputs=d.capture_inputs;capture_buffers=d.capture_buffers;}
     if(!occlusion_batch_enabled)end_occlusion_query();c.finish();++perf.draws;++pass_prof_draws;pass_prof_verts+=uint64_t(uint32_t(count))*instances;
     if(lazy_storage<0){const char *e=getenv("DM_GFX_LAZY_STORAGE");lazy_storage=e?atoi(e)!=0:1;}
     if(d.needs_writeback() && !capture.active && lazy_storage){storage_unbarriered=true;++lazy_storage_saved;for(auto &v:d.written)storage_dirty.push_back({v.first.first,v.first.first+v.first.second});if(storage_dirty.size()>4096)storage_dirty.clear(),storage_dirty.push_back({0,UINT64_MAX});last_writer=(state.shader[0]?state.shader[0]->key.substr(0,6):std::string("-"))+"/"+(state.shader[3]?state.shader[3]->key.substr(0,6):std::string("-"))+"/"+(state.shader[4]?state.shader[4]->key.substr(0,6):std::string("-"));}
     else if(d.needs_writeback() || capture.active){unsigned saved=cur_op;cur_op=62;end_open_pass();full_barrier(c.command);cur_op=saved;VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;vkCmdPipelineBarrier(c.command,VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&barrier,0,nullptr,0,nullptr);}
     DRAW_MARK(7);
-    {DRAW_SCOPE(Writeback);if(capture.active){if(d.needs_writeback())gpu_sync(perf.sync_writeback);d.writeback();}else d.defer_writeback();}stats.draws.fetch_add(1,std::memory_order_relaxed);DRAW_MARK(8);   // diagnostics only: a seq_cst add (LDADDAL) waits for every earlier store, ~2.7% of the render thread
-    // the outputs' readbacks gpu_sync: that can recycle the slot and clear d's input list, so keep a copy first
-    if(capture.active){auto inputs=d.capture_inputs;capture_pass(p);for(auto &i:inputs)capture_image(*i.image,i.has_view?&i.view:nullptr,i.label.c_str());capture.active=false;}
+    {DRAW_SCOPE(Writeback);if(capture.active){if(d.needs_writeback())d.defer_writeback();capture_read_buffers(capture_buffers);}else d.defer_writeback();}stats.draws.fetch_add(1,std::memory_order_relaxed);DRAW_MARK(8);   // diagnostics only: a seq_cst add (LDADDAL) waits for every earlier store, ~2.7% of the render thread
+    if(capture.active){capture_pass(p);for(auto &i:capture_inputs)capture_image(*i.image,i.has_view?&i.view:nullptr,i.label.c_str(),"post-draw",i.binding);capture.active=false;}
 }
 // 3D 画面加亮（iOS dm/gfx/nvn/nvn_mtl.m bright_lut 的 Vulkan 版；#112 vickwv fe7b655 在 Android 上做过同样的移植）：游戏每帧用
 // 计算着色器 552f45c348a61b86 算色调映射的 32^3 调色表；那次派发之后把表拷一份，用 xbg_bright_lut.comp 按宿主 dm_bright_k() 给的
@@ -5667,7 +5911,7 @@ void clear_attachment(const p_clear_color *color,const p_clear_ds *depth,int sca
         else if(color)vkCmdClearAttachments(c.command,1,&a,1,&r);
     }
     vkCmdEndRenderPass(c.command);pass_prof_end(c.command);c.finish(); // transient pipeline/modules stay alive through this fence
-    if(capture.active){capture_pass(p);capture.active=false;}
+    if(capture.active){capture_pass(p,"post-clear");capture.active=false;}
 }
 void region_check(const Image &im,uint32_t level,uint32_t layer,const NVNcopyRegion &r){
     need(level<im.levels && layer<im.layers && r.xoffset>=0 && r.yoffset>=0 && r.zoffset>=0 && r.width>0 && r.height>0 && r.depth>0,"Invalid texture copy region");
@@ -6259,7 +6503,7 @@ PerfCounts perf_counts(){return {pipeline_objects.size(),layout_cache.size(),sam
 void destroy_slots(){
     poolreset::drain();for(auto &s:slots)s.reset_queued=false;
     texel_evict(0,true);texel_evict(1,true);
-    for(auto &s:slots){s.retire.run();release_descriptors(s);for(auto &v:s.texel_views)vkDestroyBufferView(cfg.device,v.second,nullptr);s.texel_views.clear();for(auto &f:s.framebuffers)vkDestroyFramebuffer(cfg.device,f.second,nullptr);s.framebuffers.clear();for(auto p:s.pools)vkDestroyDescriptorPool(cfg.device,p,nullptr);s.pools.clear();s.pool_next=0;s.stream.release();s.readback.release();s.viewed.clear();s.guard.clear();s.pro_ops.clear();s.pro=VK_NULL_HANDLE;if(s.fence)vkDestroyFence(cfg.device,s.fence,nullptr);if(s.timestamps)vkDestroyQueryPool(cfg.device,s.timestamps,nullptr);if(s.prof_pool)vkDestroyQueryPool(cfg.device,s.prof_pool,nullptr);for(auto q:s.occlusion_pools)vkDestroyQueryPool(cfg.device,q,nullptr);for(auto q:s.timestamp_pools)vkDestroyQueryPool(cfg.device,q,nullptr);if(s.pool)vkDestroyCommandPool(cfg.device,s.pool,nullptr);s=Slot{};}
+    for(auto &s:slots){release_descriptors(s);for(auto &v:s.texel_views)vkDestroyBufferView(cfg.device,v.second,nullptr);s.texel_views.clear();s.retire.run();for(auto &f:s.framebuffers)vkDestroyFramebuffer(cfg.device,f.second,nullptr);s.framebuffers.clear();for(auto p:s.pools)vkDestroyDescriptorPool(cfg.device,p,nullptr);s.pools.clear();s.pool_next=0;s.stream.release();s.readback.release();s.viewed.clear();s.guard.clear();s.pro_ops.clear();s.pro=VK_NULL_HANDLE;if(s.fence)vkDestroyFence(cfg.device,s.fence,nullptr);if(s.timestamps)vkDestroyQueryPool(cfg.device,s.timestamps,nullptr);if(s.prof_pool)vkDestroyQueryPool(cfg.device,s.prof_pool,nullptr);for(auto q:s.occlusion_pools)vkDestroyQueryPool(cfg.device,q,nullptr);for(auto q:s.timestamp_pools)vkDestroyQueryPool(cfg.device,q,nullptr);if(s.pool)vkDestroyCommandPool(cfg.device,s.pool,nullptr);s=Slot{};}
     slot_index=0;snapshot_reset();
 }
 } // namespace
@@ -6457,7 +6701,7 @@ extern "C" int xbg_game_capture_frame(const char *directory,uint64_t frame){
     if(!directory || !directory[0] || !frame || strlen(directory)>800)return -1;
     std::lock_guard<std::recursive_mutex> lock(mutex);if(!initialized || failed || stats.submissions || stats.draws || stats.dispatches || capture.trace || timing_first)return -1;
     std::string path=std::string(directory)+"/capture.txt";FILE *trace=fopen(path.c_str(),"wb");if(!trace)return -2;
-    capture.directory=directory;capture.trace=trace;capture.frame=frame;capture.bytes=0;capture.events=0;capture.active=false;
+    capture.directory=directory;capture.trace=trace;capture.frame=frame;capture.bytes=0;capture.events=0;capture.active=false;capture.range=CaptureRange{};
     capture_log("CAPTURE version=1 frame=%llu maxEvents=16 maxBytes=%llu semantics=post-fence-raw-no-state-replacement",(unsigned long long)frame,(unsigned long long)capture_limit);
     xbg_logf("NVN one-frame capture frame=%llu directory=%s maxEvents=16 maxBytes=%llu",(unsigned long long)frame,directory,(unsigned long long)capture_limit);return 0;
 }
@@ -6496,7 +6740,7 @@ extern "C" int xbg_game_profile_cpu(uint64_t first_frame,uint32_t frame_count){
     xbg_logf("NVN CPU_TIMING armed first=%llu count=%u maxSeconds=60 clock=steady elapsed-not-thread-cpu",(unsigned long long)first_frame,frame_count);
     if(first_frame==1)timing_start();return 0;
 }
-extern "C" int xbg_game_shutdown(){gfx_drain();gfx_async_stop();std::lock_guard<std::recursive_mutex> lock(mutex);if(!initialized)return 0;timing_report("shutdown-partial");provenance_close("SHUTDOWN");resolve_pending();submit_slots(true);save_pipeline_cache();pending_writebacks.clear();pending_reports.clear();pending_events.clear();recording_events.clear();epochs.clear();VkResult r=vkQueueWaitIdle(cfg.queue);if(r!=VK_SUCCESS)return r;wtrack::release();destroy_slots();clear_pipeline_objects();cache_save_join();warm::shutdown();bright::shutdown();gpudesw::shutdown();
+extern "C" int xbg_game_shutdown(){gfx_drain();gfx_async_stop();std::lock_guard<std::recursive_mutex> lock(mutex);if(!initialized)return 0;timing_report("shutdown-partial");provenance_close("SHUTDOWN");resolve_pending();submit_slots(true);save_pipeline_cache();pending_writebacks.clear();pending_reports.clear();pending_events.clear();recording_events.clear();epochs.clear();VkResult r=vkQueueWaitIdle(cfg.queue);if(r!=VK_SUCCESS)return r;wtrack::release();destroy_slots();zc::shutdown();clear_pipeline_objects();cache_save_join();warm::shutdown();bright::shutdown();gpudesw::shutdown();
 #ifdef DM_GAME_ETERNAL
     bindless::destroy();
 #endif
@@ -6662,12 +6906,13 @@ extern "C" void xbg_legacy_finish(){gfx_drain();std::lock_guard<std::recursive_m
    ++perf.why_finish;complete_all();VK(vkQueueWaitIdle(cfg.queue));}
 static void xbg_present_texture_now(const win_t *window,const tex_t *texture){std::lock_guard<std::recursive_mutex> lock(mutex);drain_regs();preflight_cpu_reads();cpu_visible_flush();debug_dump_frame(texture);{SiteScope site(SITE_PRESENT);cur_op=61;TimingRoot timing_root;CPU_SCOPE(Other);need(initialized&&cfg.present,"Game presentation callback not installed");uint64_t present_begin=timing_clock();Image &im=get_image(texture,false);need(im.gpu_written,"Game tried to present a texture never rendered");Commands c;im.transition(c.command,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     const VkImage shown=taafix::lower_left()?taafix::flip(c.command,im):im.image;   // DM_GFX_TAA_FIX 2: the lower-left window is stored bottom-up
-    c.finish();submit_slots(false);int r;{CPU_SCOPE(Present);r=cfg.present(cfg.userdata,window->native,shown,im.fmt,im.width,im.height,window->crop,window->interval);}if(r)xbg_fatalf("Game presentation failed: %d",r);++stats.presents;zcubo::frame();if(pass_prof_enabled && stats.presents.load()==pass_prof_frame)xbg_logf("NVN GPASS boundary frame=%llu slots=%u skipped_slots=%u reserved_queries=%u max_queries=%u max_slots=%u",(unsigned long long)pass_prof_frame,pass_prof_slots,pass_prof_skipped_slots,pass_prof_queries,pass_prof_query_limit,pass_prof_slot_limit);perf.present_cpu_ns+=timing_clock()-present_begin;perf_frame();if(provenance_file && stats.presents.load()>=provenance.target)provenance_close("END");if(capture.trace && stats.presents==capture.frame){capture_log("END frame=%llu events=%u bytes=%llu presentedSerial=%llu image=%p",(unsigned long long)capture.frame,capture.events,(unsigned long long)capture.bytes,(unsigned long long)texture->serial,(void*)im.image);fclose(capture.trace);capture.trace=nullptr;capture.active=false;xbg_logf("NVN one-frame capture complete frame=%llu events=%u bytes=%llu",(unsigned long long)capture.frame,capture.events,(unsigned long long)capture.bytes);}}timing_boundary();}
+    c.finish();submit_slots(false);int r;{CPU_SCOPE(Present);r=cfg.present(cfg.userdata,window->native,shown,im.fmt,im.width,im.height,window->crop,window->interval);}if(r)xbg_fatalf("Game presentation failed: %d",r);++stats.presents;zcubo::frame();if(pass_prof_enabled && stats.presents.load()==pass_prof_frame)xbg_logf("NVN GPASS boundary frame=%llu slots=%u skipped_slots=%u reserved_queries=%u max_queries=%u max_slots=%u",(unsigned long long)pass_prof_frame,pass_prof_slots,pass_prof_skipped_slots,pass_prof_queries,pass_prof_query_limit,pass_prof_slot_limit);perf.present_cpu_ns+=timing_clock()-present_begin;perf_frame();if(provenance_file && stats.presents.load()>=provenance.target)provenance_close("END");capture_complete(stats.presents.load(),texture->serial,im.image);}timing_boundary();}
 extern "C" void xbg_legacy_read_texels(const tex_t *t,unsigned level,unsigned layer,const NVNcopyRegion *r,uint8_t *dst,size_t row,size_t image){{static std::map<uint64_t,unsigned> rs;if(alias_log>0 && t && rs[t->serial]++<3)xbg_logf("NVN ReadTexels serial=%llu fmt=%#x",(unsigned long long)t->serial,t->d.format);}gfx_drain();std::lock_guard<std::recursive_mutex> lock(mutex);preflight_cpu_reads();need(t&&r&&dst,"Invalid ReadTexels arguments");auto found=images.find(t->serial);if(found==images.end() || !found->second->gpu_written){int bw,bh,bpp=nvn_fmt_bpb(t->d.format,&bw,&bh);need(bpp && r->xoffset==0 && r->yoffset==0 && r->zoffset==0 && r->depth==1 && uint32_t(r->width)==std::max(1u,t->d.width>>level) && uint32_t(r->height)==std::max(1u,t->d.height>>level),"CPU ReadTexels partial region unsupported");need(!(t->d.flags&0x10),"Linear CPU ReadTexels not implemented");need(nvn_deswizzle(&t->d,level,layer,t->mem,dst,row)==0,"ReadTexels deswizzle failed");}
     else{p_copy_b2t p{};p.src=uint64_t(dst);p.tex=t;p.has_view=1;p.view.set_levels=p.view.set_layers=1;p.view.base_level=level;p.view.nlevels=1;p.view.min_layer=layer;p.view.nlayers=1;p.r=*r;int64_t old=state.copy_stride,old_image=state.copy_image_stride;state.copy_stride=row;state.copy_image_stride=image;copy_texture_buffer(p,true);state.copy_stride=old;state.copy_image_stride=old_image;}}
 
 // ---- public entry points (queued in order on the graphics thread) ----
-extern "C" void xbg_zc_pool_map(void *p,size_t n){if(initialized)zc::map_pool(p,n);else{static int told=0;if(!told++)xbg_logf("NVN zero-copy: pool %p+%#zx before the engine is initialized, not mapped",p,n);}}
+extern "C" void xbg_zc_pool_map(const void *owner,void *p,size_t n){std::lock_guard<std::recursive_mutex> lock(mutex);if(initialized)zc::map_pool(owner,p,n);else{static int told=0;if(!told++)xbg_logf("NVN zero-copy: pool %p+%#zx before the engine is initialized, not mapped",p,n);}}
+extern "C" void xbg_zc_pool_unmap(const void *owner,void *p,size_t n){std::lock_guard<std::recursive_mutex> lock(mutex);if(initialized)zc::unmap_pool(owner,p,n);}
 extern "C" void xbg_legacy_pool_add(void *p,size_t n){gfx_enqueue([p,n]{xbg_legacy_pool_add_now(p,n);});}
 extern "C" void xbg_legacy_pool_del(void *p){gfx_enqueue([p]{xbg_legacy_pool_del_now(p);});}
 extern "C" void xbg_register_texture(const dpool_t *p,int id,const tex_t *t,const view_t *v){

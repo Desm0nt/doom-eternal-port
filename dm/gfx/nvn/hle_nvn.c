@@ -327,7 +327,8 @@ int nvn_pool_flags(const void *addr, size_t len) {
     pthread_mutex_unlock(&g_pool_flags_mu);
     return f;
 }
-void xbg_zc_pool_map(void *p, size_t n);
+void xbg_zc_pool_map(const void *owner, void *p, size_t n);
+void xbg_zc_pool_unmap(const void *owner, void *p, size_t n);
 #ifdef DM_GAME_ETERNAL
 static void vpool_init(pool_t *o); static void vpool_fini(pool_t *o); static void phys_share(pool_t *o); static void phys_unshare(const pool_t *o);   // [ETERNAL] sparse pools, see nvnMemoryPoolMapVirtual
 static uint8_t *vpool_host(const pool_t *o, int64_t off, uint64_t n);
@@ -342,10 +343,10 @@ NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBu
     o->vp = NULL;
     if (!o->mem && (o->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) vpool_init(o);
     else if (o->mem && (o->flags & NVN_MEMORY_POOL_FLAGS_PHYSICAL)) phys_share(o);
-    else if (o->mem) xbg_zc_pool_map(o->mem, o->size);
+    else if (o->mem) xbg_zc_pool_map(p, o->mem, o->size);
     if (o->mem && !o->vp) { mtl_pool_add(o->mem, o->size); nvn_dirty_add_range(o->mem, o->size); pool_flags_add(p,o->mem, o->size, o->flags); }
 #else
-    if (o->mem) xbg_zc_pool_map(o->mem, o->size);   // [DOOM] zero-copy guest memory (xbg_game.cpp zc, DM_GFX_ZEROCOPY)
+    if (o->mem) xbg_zc_pool_map(p, o->mem, o->size);   // [DOOM] zero-copy guest memory (xbg_game.cpp zc, DM_GFX_ZEROCOPY)
     if (o->mem) { mtl_pool_add(o->mem, o->size); nvn_dirty_add_range(o->mem, o->size); pool_flags_add(p,o->mem, o->size, o->flags); }
 #endif
     if (!o->mem && !(o->flags & 0x200)) LOG("【红】MemoryPoolInitialize 非虚拟池没有存储 flags=%#x size=%#llx", o->flags, o->size);
@@ -354,11 +355,13 @@ NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBu
 }
 #ifdef DM_GAME_ETERNAL
 NVN(nvnMemoryPoolFinalize, void, NVNmemoryPool *p) { pool_t *o = (pool_t *)p; pool_flags_del(p);
+    // Synchronous ownership release: a deferred pool-delete by VA could otherwise delete a newer pool generation.
+    if (o->mem) xbg_zc_pool_unmap(p, o->mem, o->size);
     if (o->vp) vpool_fini(o);   // [ETERNAL] its range, aliases and page table (it was never dirty-tracked)
     else if (o->mem) { nvn_dirty_remove_range(o->mem); mtl_pool_del(o->mem); if (o->flags & NVN_MEMORY_POOL_FLAGS_PHYSICAL) phys_unshare(o); }
     o->magic = 0; }
 #else
-NVN(nvnMemoryPoolFinalize, void, NVNmemoryPool *p) { pool_flags_del(p); if (((pool_t *)p)->mem) { nvn_dirty_remove_range(((pool_t *)p)->mem); mtl_pool_del(((pool_t *)p)->mem); } ((pool_t *)p)->magic = 0; }
+NVN(nvnMemoryPoolFinalize, void, NVNmemoryPool *p) { pool_flags_del(p); if (((pool_t *)p)->mem) { xbg_zc_pool_unmap(p, ((pool_t *)p)->mem, ((pool_t *)p)->size); nvn_dirty_remove_range(((pool_t *)p)->mem); mtl_pool_del(((pool_t *)p)->mem); } ((pool_t *)p)->magic = 0; }
 #endif
 NVN(nvnMemoryPoolFlushMappedRange, void, const NVNmemoryPool *p, ptrdiff_t off, size_t n) { (void)p; (void)off; (void)n; }
 NVN(nvnMemoryPoolGetBufferAddress, NVNbufferAddress, const NVNmemoryPool *p) { return (NVNbufferAddress)((const pool_t *)p)->mem; }
