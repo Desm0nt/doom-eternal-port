@@ -325,6 +325,7 @@ bool no_mutable_images=true;uint64_t mutable_upgrades=0;unsigned mutable_test=0;
 struct Image;void upgrade_mutable(Image &im,VkFormat want=VK_FORMAT_UNDEFINED);
 extern "C" int dm_vk_format_list __attribute__((weak));
 extern "C" int dm_vk_descriptor_indexing __attribute__((weak));   // [ETERNAL] vulkan_present.cpp: VK_EXT_descriptor_indexing enabled (partially bound + sampled-image update-after-bind)
+extern "C" int dm_vk_cond_render __attribute__((weak));   // [ETERNAL gpu-sync] vulkan_present.cpp: VK_EXT_conditional_rendering enabled (only with DM_GFX_COND_RENDER=1)
 bool perf_timing=true; // always-on wall-time breakdown for NVN PERF (exclusive deltas)
 // Every scope reads the clock twice (~85k reads per D2R camp frame; ~105 ns each through the vDSO on Adreno 730
 // phones, ~19% of the render thread when every frame was timed, still ~4% at one frame in 8). Time one frame in
@@ -556,6 +557,11 @@ struct EpochState{std::deque<EpochQuery> q;uint64_t base=0,known_upto=0,summed_u
 uint64_t counter_epoch=0;std::map<uint64_t,EpochState> epochs;
 struct PendingReport {uint64_t addr,type,epoch;size_t count;const void *slot;VkQueryPool ts;uint32_t ts_index;uint64_t ts_value;bool ts_known;};
 std::vector<PendingReport> pending_reports;
+// [ETERNAL gpu-sync] render-thread counters logged with NVN PERF: draws made between a SetRenderEnable* condition and its end (condr), dispatches
+// that ran without their own full barriers / COMPUTE->HOST barrier (DM_GFX_DISPATCH_LAZY)
+uint64_t cond_ops=0,cond_draws=0,cond_draws_total=0,cond_skipped=0,cond_gpu=0,cond_stale=0,cond_left_open=0,disp_lazy=0,disp_lazy_chain=0,disp_host_gated=0;
+bool cs_unbarriered=false;   // a DM_GFX_DISPATCH_LAZY=2 dispatch left its writeback without a barrier (cleared where an in-place chain barriers it; may be stale-true, which only costs one extra barrier)
+namespace condr{extern int mode;}int dispatch_lazy_mode();
 // Command-buffer SignalEvent (4 per frame in D2R) completes when the GPU reaches it. Completing all work at the signal stalls
 // the CPU on the GPU at every signal; marker file gfx-defer-events = '1' instead submits the work so far without waiting and
 // publishes the value when that submission's slot retires (as the Metal backend writes it from a completion handler).
@@ -801,6 +807,10 @@ void drain(){if(!worker)return;{std::lock_guard<std::mutex> l(mu);stop=true;}cv.
 // The outermost site wins, except that a ring wrap in recording_slot is always counted as ring.
 enum SyncSite{SITE_OTHER,SITE_RING,SITE_PRESENT,SITE_EVENT,SITE_ARENA,SITE_GPU_SYNC,SITE_COMPLETE,SITE_POLL,SITE_LEGACY_WAIT,SITE_CHUNK,SITE_COUNT};   // SITE_CHUNK: DM_GFX_CHUNK_MID cuts
 int sync_site=SITE_OTHER;uint64_t block_ns[SITE_COUNT],block_calls[SITE_COUNT],submit_by[SITE_COUNT],legacy_wait_ns=0;
+// [ETERNAL gpu-sync] DM_GFX_SLOTS (read once): command-slot ring depth. The ring is 2 deep by construction (slot_index^1 as "the other slot", pools[2],
+// desc_memo_slot[2], memo_pinned[2], Mirror::tex[2], cross-slot pending views and guards): a deeper ring needs all of those generalised, so any other
+// value is logged and ignored. The cost of the depth is visible in NVN PERF ring (fence waits for a slot to be reused) and poolreset.
+unsigned ring_depth_note(){static unsigned d=0;if(!d){d=2;const char *e=getenv("DM_GFX_SLOTS");const int want=e && *e?atoi(e):2;xbg_logf("NVN command-slot ring depth=%u (DM_GFX_SLOTS=%s%s)",d,e && *e?e:"unset",want!=2?": only depth 2 is supported by this build, ignored":"");}return d;}
 void fold_completion_wait_stats(){
     // 调用者持 engine；ns/calls 在同一 completion 小锁下成对取清，快返路径不写普通统计。
     // Caller holds engine; take/reset ns and calls as a pair under completion's lock, never writing plain counters on a lock-free return.
@@ -1139,6 +1149,10 @@ void perf_frame(){
     if(++perf.frames<60)return;
     double wall=double(now-perf.window_start)/1e6,f=double(perf.frames);
     if(poolreset::enabled){xbg_logf("NVN PERF poolreset queued=%.2f waits=%.2f wait_ms=%.3f",poolreset::queued/f,poolreset::waits/f,poolreset::wait_ns/1e6/f);poolreset::queued=poolreset::waits=poolreset::wait_ns=0;}
+    // [ETERNAL gpu-sync] ring = fence waits for a slot to be reused (the "ring=ms/calls" of the sync line below, cleared there), depth is fixed at 2
+    xbg_logf("NVN PERF ring depth=%u fence_wait_ms=%.2f waits=%.2f (DM_GFX_SLOTS)",ring_depth_note(),block_ns[SITE_RING]/1e6/f,block_calls[SITE_RING]/f);
+    if(cond_ops || cond_draws || cond_left_open){xbg_logf("NVN PERF condrender mode=%d conditions=%.1f draws_inside=%.1f skipped=%.1f gpu=%.1f stale=%.1f left_open=%llu total_draws_inside=%llu",condr::mode,cond_ops/f,cond_draws/f,cond_skipped/f,cond_gpu/f,cond_stale/f,(unsigned long long)cond_left_open,(unsigned long long)cond_draws_total);cond_ops=cond_draws=cond_skipped=cond_gpu=cond_stale=0;}
+    if(disp_lazy || disp_lazy_chain || disp_host_gated){xbg_logf("NVN PERF dispatch_lazy mode=%d lazy=%.1f chained_barrier=%.1f host_barrier_gated=%.1f",dispatch_lazy_mode(),disp_lazy/f,disp_lazy_chain/f,disp_host_gated/f);disp_lazy=disp_lazy_chain=disp_host_gated=0;}
     const double tf=perf_timed_frames?double(perf_timed_frames):1.0;   // parts and descriptor timers come from the timed frames only
     xbg_logf("NVN PERF v=1 sync=%d frames=%llu wall_ms=%.1f fps=%.2f submit_cpu_ms=%.2f present_cpu_ms=%.2f gpu_ms=%.2f gpu_samples=%llu submits=%.2f waits=%.2f sync_wb=%llu sync_rb=%llu sync_q=%llu ops=%.1f folded=%.1f passes=%.1f draws=%.1f dispatches=%.1f why=w%llu/p%llu/a%llu(%llu,%llu,%llu,%llu,%llu,%llu|%llu,%llu,%llu,%llu)/c%llu/f%llu/s%llu views=%llu snap_hit=%llu snap_miss=%llu snap_mb=%.1f arena_peak_mb=%.1f pipelines=%zu layouts=%zu samplers=%zu passes=%zu images=%zu host_segments=%zu host_mb=%.1f",
         int(sync_mode),(unsigned long long)perf.frames,wall,f*1000.0/wall,double(perf.submit_cpu_ns)/1e6/f,double(perf.present_cpu_ns)/1e6/f,perf.gpu_samples?double(perf.gpu_ns)/1e6/f:-1.0,(unsigned long long)perf.gpu_samples,
@@ -1723,14 +1737,16 @@ Buffer snapshot_slow(uint64_t address,size_t bytes,VkDeviceSize align){
     Buffer b=stream_buffer(bytes,reinterpret_cast<const void*>(address),bytes,false);snapshots.emplace(key,b);snapshot_maxlen=std::max<uint64_t>(snapshot_maxlen,bytes);return b;
 }
 struct Commands {
-    VkCommandBuffer command{};bool draw=false;
+    VkCommandBuffer command{};bool draw=false,lazy=false;
     // Non-draw operations keep the former submit-per-operation semantics: they
     // end any open pass and are fenced by full barriers before and after.
     // line: the constructing call site, so NVN PERF pass_end_lines / GPASS end= tell partial uploads, VT readbacks and other
     // non-draw ops apart (perf4; all of them used to show as this constructor's line).
-    explicit Commands(bool is_draw=false,int line=__builtin_LINE()):draw(is_draw){Slot &s=recording_slot();command=s.cmd;++perf.ops;++s.ops;
-        if(!draw){end_open_pass(line);full_barrier(command);}}
-    void finish(){if(!draw){end_open_pass();full_barrier(command);}}
+    // lazy_barriers [ETERNAL gpu-sync, DM_GFX_DISPATCH_LAZY=2 buffer-only dispatches]: the pass still ends (a dispatch cannot run inside
+    // one) but no full barrier is recorded; the caller orders hazards like a draw (storage_unbarriered / view_writeback).
+    explicit Commands(bool is_draw=false,int line=__builtin_LINE(),bool lazy_barriers=false):draw(is_draw),lazy(lazy_barriers){Slot &s=recording_slot();command=s.cmd;++perf.ops;++s.ops;
+        if(!draw){end_open_pass(line);if(!lazy)full_barrier(command);}}
+    void finish(){if(!draw){end_open_pass();if(!lazy)full_barrier(command);}}
 };
 VkFormat format(int f) {
     static const VkFormat table[]={VK_FORMAT_UNDEFINED,
@@ -5432,6 +5448,7 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
                 if(!xbg_wb_overlaps(base,bytes,w->addr,w->bytes))continue;
                 if(w->addr==base && w->bytes==bytes && (!pad || !(bytes&3)) && !w->viewed && w->slot==&slots[slot_index] && w->buffer.offset%properties.limits.minStorageBufferOffsetAlignment==0){
                     b=out.keep(w->buffer);
+                    if(cs_unbarriered){cs_unbarriered=false;if(storage_unbarriered){end_open_pass();full_barrier(recording_slot().cmd);}}   // [ETERNAL gpu-sync] chaining onto a lazy dispatch's result in place: the barrier that dispatch skipped
 #ifdef DM_GAME_ETERNAL
                     desc_chained.push_back(*w);   // [ETERNAL] restored by desc_abandon if this build is abandoned
 #endif
@@ -6035,6 +6052,58 @@ void draw_indexed_indirect_count(VkCommandBuffer c,VkBuffer b,VkDeviceSize o,VkB
 // is read from guest memory as uniform_snapshot would (UpdateUniformBuffer already applied in replay order); a pending GPU
 // result over it keeps the GS. With culling on (word == 1) nothing changes. Counters: NVN PERF gs_passthru.
 int gs_passthru_on=-1;uint64_t gs_passthru_skipped=0,gs_passthru_kept=0;
+// [ETERNAL gpu-sync] NVN conditional rendering (SetRenderEnable / SetRenderEnableConditional, recorded as OP_X_RENDER_COND). Until now every draw the
+// game fenced off with a render-enable condition was made. DM_GFX_COND_RENDER (read once): 0 (default) only counts the draws that fall inside a
+// condition (NVN PERF condrender); 1 = VK_EXT_conditional_rendering around those draws, predicate in a small host-visible buffer (needs the
+// extension: vulkan_present.cpp enables it only for this value, else logged and ignored); 2 = the host skips the draws (also saves their CPU cost).
+// SetRenderEnable(false) is applied by both 1 and 2. Predicate of RENDER_IF_EQUAL / RENDER_IF_NOT_EQUAL: NVN compares the two counter reports 16 bytes
+// apart at the address (a ReportCounter before and one after the occlusion test: equal = no sample passed) -- assumed from the Maxwell render-enable modes,
+// not yet checked on a device: the first evaluations are logged with their values. It is evaluated once, when the condition is set, from the
+// guest memory the engine has already written; a report still pending on the GPU (or a writeback) means "render" (counted as stale). A condition
+// left open at the end of a submission is dropped.
+namespace condr {
+int mode=-1,kind=0,nmode=0;uint64_t addr=0;bool render=true,gpu_ok=false;
+VkBuffer buf=VK_NULL_HANDLE;uint32_t *map=nullptr;uint32_t next=0,off=0;PFN_vkCmdBeginConditionalRenderingEXT pbegin=nullptr;PFN_vkCmdEndConditionalRenderingEXT pend=nullptr;
+void config(){
+    if(mode>=0)return;const char *e=getenv("DM_GFX_COND_RENDER");mode=e && *e?std::max(0,std::min(2,atoi(e))):0;
+    if(mode==1){
+        const bool ext=&dm_vk_cond_render && dm_vk_cond_render;
+        if(ext){pbegin=(PFN_vkCmdBeginConditionalRenderingEXT)vkGetDeviceProcAddr(cfg.device,"vkCmdBeginConditionalRenderingEXT");pend=(PFN_vkCmdEndConditionalRenderingEXT)vkGetDeviceProcAddr(cfg.device,"vkCmdEndConditionalRenderingEXT");}
+        if(pbegin && pend){
+            VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};ci.size=65536;ci.usage=VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT;ci.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
+            if(!vkCreateBuffer(cfg.device,&ci,nullptr,&buf)){
+                VkMemoryRequirements r;vkGetBufferMemoryRequirements(cfg.device,buf,&r);VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};ai.allocationSize=r.size;ai.memoryTypeIndex=find_memory(r.memoryTypeBits,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                VkDeviceMemory mem=VK_NULL_HANDLE;void *p=nullptr;
+                if(!vkAllocateMemory(cfg.device,&ai,nullptr,&mem) && !vkBindBufferMemory(cfg.device,buf,mem,0) && !vkMapMemory(cfg.device,mem,0,65536,0,&p) && p){map=static_cast<uint32_t*>(p);memset(map,0,65536);gpu_ok=true;}}}
+        xbg_logf("NVN DM_GFX_COND_RENDER=1: VK_EXT_conditional_rendering %s",gpu_ok?"on":"not available on this device, conditions are only counted");
+    }else xbg_logf("NVN DM_GFX_COND_RENDER=%d (%s)",mode,mode==2?"host skips conditional draws":"count only");
+}
+bool evaluate(){
+    if(!addr || (addr&7))return true;
+    if(rep_box.may(addr,32))for(auto &r:pending_reports)if(addr<r.addr+16 && addr+32>r.addr){++cond_stale;return true;}
+    if(overlaps_pending(addr,32)){++cond_stale;return true;}
+    uint64_t v[4];memcpy(v,reinterpret_cast<const void*>(addr),32);const bool equal=v[0]==v[2];
+    const bool r=nmode==NVN_CONDITIONAL_RENDER_MODE_RENDER_IF_EQUAL?equal:!equal;
+    static unsigned n=0;if(n++<24)xbg_logf("NVN cond-render: mode=%d addr=%#llx counters=%llu,%llu (timestamps %llu,%llu) -> %s",nmode,(unsigned long long)addr,(unsigned long long)v[0],(unsigned long long)v[2],(unsigned long long)v[1],(unsigned long long)v[3],r?"render":"skip");
+    return r;
+}
+void set(const p_render_cond &c){
+    config();++cond_ops;kind=c.kind;nmode=c.mode;addr=c.addr;render=true;
+    if(kind==2 && mode>=1){render=evaluate();if(mode==1 && gpu_ok){off=(next++&0x3fffu)*4;map[off/4]=render?1u:0u;}}
+}
+// true: the host skips this draw
+inline bool skip_draw(){
+    if(!kind)return false;++cond_draws;++cond_draws_total;
+    if(mode<=0)return false;
+    if(kind==1 || (kind==2 && !render && mode==2)){++cond_skipped;return true;}
+    return false;
+}
+inline bool gpu_begin(VkCommandBuffer cmd){
+    if(kind!=2 || mode!=1 || !gpu_ok)return false;
+    VkConditionalRenderingBeginInfoEXT bi{VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT};bi.buffer=buf;bi.offset=off;pbegin(cmd,&bi);++cond_gpu;return true;
+}
+inline void gpu_end(VkCommandBuffer cmd){pend(cmd);}
+}
 struct GsPassthru{Shader *saved=nullptr;
     GsPassthru(){if(gs_passthru_on<0){const char *e=getenv("DM_GFX_GS_PASSTHRU");gs_passthru_on=e?atoi(e)!=0:1;   /* default on since 28.10 (with MEMO_SIMG: heavy scenes 27.5 -> 34.8 fps, no holes seen) */xbg_logf("NVN GS pass-through DM_GFX_GS_PASSTHRU=%d",gs_passthru_on);}
         Shader *gs=state.shader[3];if(!gs_passthru_on || !gs || gs->gs_gate_slot<0 || capture.active)return;
@@ -6102,6 +6171,7 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
     if(pipeguard::gskip_n){const std::string *ks[5];for(unsigned i=0;i<5;i++)ks[i]=state.shader[i]?&state.shader[i]->key:nullptr;
         if(pipeguard::gskipped(pipeguard::gkey(ks,5))){static uint64_t n=0;if(!(n++&(n-1)))xbg_logf("draws skipped for gfx-gpipe-skip pipelines: %llu",(unsigned long long)n);return;}}
 #endif
+    if(condr::skip_draw())return;   // [ETERNAL gpu-sync] NVN render-enable condition (DM_GFX_COND_RENDER)
     DRAW_MARK(0);GsPassthru gs_passthru;preflight_cpu_reads();
     if(taafix::probe_on())taafix::probe();
     if(indlog_left && (indlog_mask&1) && (state.shader[3] || state.rt.n>=4)){const NVNbufferRange &u=state.ub[2][1],&s0=state.sb[2][0],&s1=state.sb[2][1];
@@ -6292,10 +6362,12 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
         vkCmdBindVertexBuffers(c.command,b.first,1,&b.second->buffer,&off);if(b.first<16){bc.vb[b.first]=b.second->buffer;bc.vbo[b.first]=off;}}
     if(gi){zc::pin_buffer(gi->args->buffer,c.command);if(gi->count)zc::pin_buffer(gi->count->buffer,c.command);if(gi->index)zc::pin_buffer(gi->index->buffer,c.command);}
     pass_prof_draw(c.command);
+    const bool cond_gpu_draw=condr::gpu_begin(c.command);
     if(indexed){if(bc.ib!=ib->buffer || bc.ibo!=ib->offset || bc.it!=index_type){vkCmdBindIndexBuffer(c.command,ib->buffer,ib->offset,index_type);bc.ib=ib->buffer;bc.ibo=ib->offset;bc.it=index_type;}else ++binds_skipped;if(gi){if(gi->count)draw_indexed_indirect_count(c.command,gi->args->buffer,gi->args->offset,gi->count->buffer,gi->count->offset,gi->max_count,gi->stride);else vkCmdDrawIndexedIndirect(c.command,gi->args->buffer,gi->args->offset,1,gi->stride);}
         else vkCmdDrawIndexed(c.command,count,indexed->instances,0,indexed->base_vertex,indexed->base_instance);}
     else if(gi){if(gi->count)draw_indirect_count(c.command,gi->args->buffer,gi->args->offset,gi->count->buffer,gi->count->offset,gi->max_count,gi->stride);else vkCmdDrawIndirect(c.command,gi->args->buffer,gi->args->offset,1,gi->stride);}
     else vkCmdDraw(c.command,count,instances,first,first_instance);
+    if(cond_gpu_draw)condr::gpu_end(c.command);
     DRAW_MARK(6);   // [perf4] section boundary (DM_GFX_DRAW_PROFILE): time since the previous mark goes to section 6-1
     mark_storage_images();
     for(unsigned st=0;st<5 && !storage_image_draw;st++)if(state.shader[st])for(auto &b:state.shader[st]->bindings)if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE){storage_image_draw=true;break;}
@@ -6403,6 +6475,15 @@ void after_dispatch(Commands &c){
 }
 }
 const Buffer *dispatch_indirect=nullptr;   // [DOOM] DispatchComputeIndirect whose arguments are pending GPU results (see gpu_indirect_try)
+// [ETERNAL gpu-sync] DM_GFX_DISPATCH_LAZY (read once, default 0 = every dispatch is fenced by two full barriers and a COMPUTE->HOST barrier, as before):
+//  1: the COMPUTE->HOST barrier is recorded only for a dispatch that writes back (or binds a storage image / is captured); a fence wait
+//     already makes device writes visible to the host, and a dispatch without a writeback has nothing the host reads.
+//  2: also no full barriers around a buffer-only dispatch (no storage image, no GPU-computed arguments, no capture, no storage-chained
+//     buffer): its outputs are fresh readback buffers, so the only hazards are reads of earlier GPU results, which the draw path already
+//     orders lazily (view_writeback / storage_unbarriered) and images (prepare_read). A dispatch that chains onto a previous result in place
+//     gets the full barrier after all.
+int dispatch_lazy_mode(){static int m=-1;if(m<0){const char *e=getenv("DM_GFX_DISPATCH_LAZY");m=e && *e?atoi(e):0;xbg_logf("NVN DM_GFX_DISPATCH_LAZY=%d (0 off, 1 COMPUTE->HOST barrier only for writeback dispatches, 2 also no full barriers around buffer-only dispatches)",m);}return m;}
+bool dispatch_buffers_only(const Shader &sh){for(const auto &b:sh.bindings)if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)return false;return true;}
 void dispatch(const p_dispatch &p){
     if(missing_program){if(!(missing_program_skips++&(missing_program_skips-1)))xbg_logf("draws/dispatches skipped for missing shader bundles: %llu",(unsigned long long)missing_program_skips);return;}
     preflight_cpu_reads();
@@ -6421,10 +6502,13 @@ void dispatch(const p_dispatch &p){
 #ifdef DM_GAME_ETERNAL
     if(bindless::uses(true))bindless::sync(recording_slot().cmd,true);   // [ETERNAL] as in draw(): sync before taking the command buffer
 #endif
-    Commands c;Descriptors &d=descriptors_stable(c,true);
+    const int lazy_mode=dispatch_lazy_mode();const bool storage_image_cs=!dispatch_buffers_only(*state.shader[5]);
+    const bool lazy=lazy_mode>=2 && !capture_compute && !capture.active && !dispatch_indirect && !storage_image_cs;const uint64_t chained0=storage_chained;
+    Commands c(false,__builtin_LINE(),lazy);Descriptors &d=descriptors_stable(c,true);
 #ifdef DM_GAME_ETERNAL
     {VkCommandBuffer now=recording_slot().cmd;if(now!=c.command){static unsigned n=0;if(n++<8)xbg_logf("NVN dispatch: descriptors() ended the submission (cb %p -> %p); recording into the new one",(void*)c.command,(void*)now);c.command=now;full_barrier(c.command);}}
 #endif
+    if(lazy){if(storage_chained!=chained0 && storage_unbarriered){full_barrier(c.command);++disp_lazy_chain;}else ++disp_lazy;}   // an in-place chain reads the previous dispatch's output: that barrier stays
     if(capture_compute){capture_compute_collect_buffers=false;capture.active=true;}
 VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};ci.stage={VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};ci.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;ci.stage.module=state.shader[5]->module;ci.stage.pName="main";ci.layout=d.pipeline_layout;PipelineLease pipeline;{CPU_SCOPE(Pipeline);XbgPipelineKey key;bool cacheable=xbg_compute_pipeline_key(key,ci,d.entry->definition.view());pipeline_lookup(pipeline,key,cacheable,nullptr,&ci);}if(!pipeline.pipeline){c.finish();if(capture_compute){capture_log("SKIP phase=dispatch reason=pipeline-unavailable");capture.active=false;}return;}
     ComputeCapture capture_batch;
@@ -6439,7 +6523,12 @@ VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};c
 #endif
      vkCmdBindDescriptorSets(c.command,VK_PIPELINE_BIND_POINT_COMPUTE,d.pipeline_layout,0,nsets,sets,uint32_t(d.dynamic_offsets.size()),d.dynamic_offsets.data());}int prof_dispatch=pass_prof_compute_begin(c.command,p);if(dispatch_indirect)vkCmdDispatchIndirect(c.command,dispatch_indirect->buffer,dispatch_indirect->offset);else vkCmdDispatch(c.command,p.x,p.y,p.z);
     if(capture_compute)capture_compute_stage(capture_batch,c.command,d.capture_buffers,"post-dispatch");
-    mark_storage_images();pass_prof_complete(c.command,prof_dispatch);bright::after_dispatch(c);VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};b.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;b.dstAccessMask=VK_ACCESS_HOST_READ_BIT;vkCmdPipelineBarrier(c.command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&b,0,nullptr,0,nullptr);c.finish();++perf.dispatches;d.defer_writeback();++stats.dispatches;
+    mark_storage_images();pass_prof_complete(c.command,prof_dispatch);bright::after_dispatch(c);
+    if(lazy){   // like the draw path: the writes are ordered when something reads them (view_writeback), the host sees them after the fence
+        if(d.needs_writeback()){storage_unbarriered=true;for(auto &v:d.written)storage_dirty.push_back({v.first.first,v.first.first+v.first.second});if(storage_dirty.size()>4096)storage_dirty.clear(),storage_dirty.push_back({0,UINT64_MAX});last_writer="cs";cs_unbarriered=true;}}
+    else if(lazy_mode<1 || d.needs_writeback() || capture_compute || capture.active || storage_image_cs){VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};b.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;b.dstAccessMask=VK_ACCESS_HOST_READ_BIT;vkCmdPipelineBarrier(c.command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&b,0,nullptr,0,nullptr);}
+    else ++disp_host_gated;
+    c.finish();++perf.dispatches;d.defer_writeback();++stats.dispatches;
     if(capture_compute){capture_compute_export(capture_batch);capture.active=false;}
 }
 
@@ -7021,6 +7110,7 @@ void chunk_mid_check(){
 }
 void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
     need(depth<64,"NVN command CALL nesting limit exceeded");
+    if(depth==0 && condr::kind){condr::kind=0;++cond_left_open;}   // [ETERNAL gpu-sync] a render-enable condition does not outlive a submission
     for(;;){need(budget++<10000000,"NVN command count/cycle limit exceeded");
         if(gfx_async && (budget&63)==0)poll_retire();
         // Bound host arena use per frame slot; only at command boundaries.
@@ -7121,6 +7211,7 @@ void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
         case OP_X_PRIM_RESTART:state.restart=payload<p_prim_restart>(p,n);break;
         case OP_X_DEPTH_CLAMP:state.depth_clamp=payload<p_flag>(p,n).on!=0;break;
         case OP_X_RAST_DISCARD:state.rast_discard=payload<p_flag>(p,n).on!=0;break;
+        case OP_X_RENDER_COND:condr::set(payload<p_render_cond>(p,n));break;
         case OP_X_FENCE_SYNC:break;   // fenced by the submit (hle_nvn.c nvnQueueSubmitCommands); nothing to replay
         case OP_X_CLEAR_BUF:{auto a=payload<p_clear_buf>(p,n);need(a.addr && !(a.addr&3) && a.size<=256ull*1024*1024,"Invalid buffer clear");uint64_t bytes=a.size&~uint64_t(3);if(!bytes)break;
             // Ordered like the CPU path of COPY_B2B: earlier GPU results in the range are resolved first, then the CPU fill is the new content

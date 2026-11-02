@@ -2390,10 +2390,17 @@ NVN(nvnCommandBufferSetLineWidth, void, NVNcommandBuffer *c, float w) { (void)c;
 NVN(nvnCommandBufferSetPointSize, void, NVNcommandBuffer *c, float w) { (void)c; static int once; if (w != 1.f && !once++) LOG("[nvn] SetPointSize %.2f ignored (shaders write gl_PointSize)", w); }
 NVN(nvnCommandBufferSetSampleMask, void, NVNcommandBuffer *c, int m) { (void)c; static int once; if ((m & 0xffff) != 0xffff && !once++) LOG("[nvn] SetSampleMask %#x ignored", m); }
 NVN(nvnCommandBufferSetAlphaRef, void, NVNcommandBuffer *c, float r) { (void)c; (void)r; }   // reported with ColorStateSetAlphaTest
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL] recorded for the engine (xbg_game.cpp OP_X_RENDER_COND): it always counts the draws between an enable and the next disable, and
+// with DM_GFX_COND_RENDER=1 / 2 applies them (VK_EXT_conditional_rendering / host skip). Default 0 = every draw is made, as before.
+NVN(nvnCommandBufferSetRenderEnable, void, NVNcommandBuffer *c, uint32_t en) { *REC(c, OP_X_RENDER_COND, p_render_cond) = (p_render_cond){B(en) ? 0 : 1, 0, 0}; }
+NVN(nvnCommandBufferSetRenderEnableConditional, void, NVNcommandBuffer *c, NVNconditionalRenderMode m, NVNbufferAddress a) { *REC(c, OP_X_RENDER_COND, p_render_cond) = (p_render_cond){2, (int32_t)m, a}; }
+#else
 NVN(nvnCommandBufferSetRenderEnable, void, NVNcommandBuffer *c, uint32_t en) { (void)c; static int once; if (!B(en) && !once++) LOG("【红】SetRenderEnable(false): the host draws anyway"); }
 NVN(nvnCommandBufferSetRenderEnableConditional, void, NVNcommandBuffer *c, NVNconditionalRenderMode m, NVNbufferAddress a) {
     (void)c; (void)a; static int once; if (!once++) LOG("【红】SetRenderEnableConditional mode %d: the host draws unconditionally", (int)m);
 }
+#endif
 NVN(nvnCommandBufferSetViewportSwizzles, void, NVNcommandBuffer *c, int first, int n, const NVNviewportSwizzle *s) {
     (void)c; static int once;
     for (int i = 0; i < n && !once; i++) if (s[4 * i] != 0 || s[4 * i + 1] != 2 || s[4 * i + 2] != 4 || s[4 * i + 3] != 6) { once = 1; LOG("【红】SetViewportSwizzles (viewport %d) not identity: ignored", first + i); }
