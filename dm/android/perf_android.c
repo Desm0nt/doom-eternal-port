@@ -13,6 +13,13 @@
 //   window or the wanted rate changes, with ANativeWindow_setFrameRateWithChangeStrategy(ONLY_IF_SEAMLESS) where available (Android 12), so a
 //   thermal step never blanks the screen for a mode switch.
 // Switches (env file): DM_NO_ADPF=1 no hint session; DM_THERMAL_VOTE=0 keep the marker vote whatever the temperature.
+// [ETERNAL][cpu-pin] ADPF A/B variants, all off by default (the return code of every call is logged):
+//   DM_ADPF_ONLY_XLAT=1   the session holds only the nvn-translate tid (dm_pin_translator_tid) and the 300-present thread scan is skipped;
+//   DM_ADPF_POWER_EFF=0|1 APerformanceHint_setPreferPowerEfficiency(session, false|true) (Android 15, dlsym);
+//   DM_ADPF_TARGET_MS=<ms>|auto  target work duration: a fixed value, or "auto" = the mean frame work of the last 60 reports (the 16.67 ms present
+//                         period is far below the real 45-120 ms, so the HAL sees every frame as a miss);
+//   DM_ADPF_CONFIG=1      create the session with ASessionCreationConfig / APerformanceHint_createSessionUsingConfig (Android 16, dlsym; falls back to
+//                         the old call), with DM_ADPF_GRAPHICS=1 also marking it a graphics pipeline and binding the window as native surface.
 // Hook: dm_aperf_present(window, frame_rate_vote) once per present on the presenting thread (vulkan_present.cpp present(), before
 // vkQueuePresentKHR); dm_aperf_start() once at boot (jni_android.c).
 // Portions ported from nx2android (https://github.com/seedds/nx2android) nxnative/dm/android/perf_android.c (ADPF session, thread scan),
@@ -25,6 +32,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,6 +41,7 @@
 #include <unistd.h>
 
 double dm_present_period(void);   // gfx/vulkan/nvn_vk.c: this present's pacing period (s)
+__attribute__((weak)) int dm_pin_translator_tid(void);   // vulkan_present.cpp: tid of the nvn-translate thread (0 before its first submit)
 __attribute__((weak)) double xbg_recent_gpu_ms(void);
 
 // ---------------- ADPF ----------------
@@ -50,6 +59,14 @@ static struct {
     int (*report2)(APerformanceHintSession *, AWorkDuration *);
 } H;
 static APerformanceHintSession *g_hint; static int64_t g_hint_target; static int32_t g_hint_tids[8]; static int g_hint_n;
+// [ETERNAL][cpu-pin] Android 15 / 16 additions, resolved with dlsym (the build targets android-31) and only used behind the DM_ADPF_* switches above.
+static struct {
+    void *(*cfg_create)(void); void (*cfg_release)(void *);
+    int (*cfg_tids)(void *, const int32_t *, size_t), (*cfg_target)(void *, int64_t), (*cfg_power)(void *, bool), (*cfg_gfx)(void *, bool), (*cfg_surf)(void *, ANativeWindow **, size_t);
+    int (*create_cfg)(APerformanceHintManager *, void *, APerformanceHintSession **);
+    int (*power)(APerformanceHintSession *, bool); bool (*supported)(int);
+} H2;
+static int g_adpf_only_xlat, g_adpf_power = -1, g_adpf_config, g_adpf_gfx, g_adpf_auto; static int64_t g_adpf_target_ns;
 static AWorkDuration *g_wd;
 
 static int64_t perf_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec; }
@@ -60,7 +77,7 @@ static int64_t thread_cpu_ns(int32_t tid) {
     return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
 
-static void hint_init(int64_t target) {
+static void hint_init(int64_t target, ANativeWindow *w) {
     static int tried; if (tried) return; tried = 1;
     if (getenv("DM_NO_ADPF")) { LOG("[perf] DM_NO_ADPF: CPU hints off"); return; }
     void *lib = dlopen("libandroid.so", RTLD_NOW); if (!lib) return;
@@ -73,7 +90,40 @@ static void hint_init(int64_t target) {
     if (!H.get || !H.create || !H.report) { LOG("[perf] no APerformanceHint on this Android: CPU hints off"); return; }
     APerformanceHintManager *m = H.get(); if (!m) return;
     g_hint_tids[0] = (int32_t)gettid(); g_hint_n = 1;
-    g_hint = H.create(m, g_hint_tids, (size_t)g_hint_n, target); g_hint_target = target;
+    {   // [ETERNAL][cpu-pin] A/B variants (all off unless their DM_ADPF_* variable is set)
+        const char *e;
+        g_adpf_only_xlat = (e = getenv("DM_ADPF_ONLY_XLAT")) && atoi(e) != 0;
+        if ((e = getenv("DM_ADPF_POWER_EFF")) && *e) g_adpf_power = atoi(e) != 0;
+        g_adpf_config = (e = getenv("DM_ADPF_CONFIG")) && atoi(e) != 0; g_adpf_gfx = (e = getenv("DM_ADPF_GRAPHICS")) && atoi(e) != 0;
+        if ((e = getenv("DM_ADPF_TARGET_MS")) && *e) { if (!strcmp(e, "auto")) g_adpf_auto = 1; else if (atof(e) > 0) g_adpf_target_ns = (int64_t)(atof(e) * 1e6); }
+        if (g_adpf_target_ns) target = g_adpf_target_ns;
+        LOG("[perf] ADPF variants: DM_ADPF_ONLY_XLAT=%d DM_ADPF_POWER_EFF=%d DM_ADPF_TARGET_MS=%s (%.2f ms) DM_ADPF_CONFIG=%d DM_ADPF_GRAPHICS=%d", g_adpf_only_xlat, g_adpf_power,
+            g_adpf_auto ? "auto" : g_adpf_target_ns ? "fixed" : "off", g_adpf_target_ns / 1e6, g_adpf_config, g_adpf_gfx);
+        if (g_adpf_only_xlat) { int t = dm_pin_translator_tid ? dm_pin_translator_tid() : 0; if (t > 0) g_hint_tids[0] = t; LOG("[perf] ADPF session thread: nvn-translate tid %d (presenting tid %d)", g_hint_tids[0], (int)gettid()); }
+        if (g_adpf_config || g_adpf_power >= 0) {
+            H2.cfg_create = dlsym(lib, "ASessionCreationConfig_create"); H2.cfg_release = dlsym(lib, "ASessionCreationConfig_release");
+            H2.cfg_tids = dlsym(lib, "ASessionCreationConfig_setTids"); H2.cfg_target = dlsym(lib, "ASessionCreationConfig_setTargetWorkDurationNanos");
+            H2.cfg_power = dlsym(lib, "ASessionCreationConfig_setPreferPowerEfficiency"); H2.cfg_gfx = dlsym(lib, "ASessionCreationConfig_setGraphicsPipeline");
+            H2.cfg_surf = dlsym(lib, "ASessionCreationConfig_setNativeSurfaces"); H2.create_cfg = dlsym(lib, "APerformanceHint_createSessionUsingConfig");
+            H2.power = dlsym(lib, "APerformanceHint_setPreferPowerEfficiency"); H2.supported = dlsym(lib, "APerformanceHint_isFeatureSupported");
+            LOG("[perf] ADPF symbols: config API %s, setPreferPowerEfficiency %s, isFeatureSupported %s", H2.cfg_create && H2.create_cfg ? "yes" : "no", H2.power ? "yes" : "no", H2.supported ? "yes" : "no");
+            if (H2.supported) { char l[128]; size_t o = 0; for (int f = 0; f < 6; f++) o += (size_t)snprintf(l + o, sizeof l - o, " %d:%d", f, (int)H2.supported(f)); LOG("[perf] ADPF isFeatureSupported (NDK order: sessions, power efficiency, surface binding, graphics pipeline, auto cpu, auto gpu):%s", l); }
+        }
+    }
+    if (g_adpf_config && H2.cfg_create && H2.create_cfg && H2.cfg_tids && H2.cfg_target) {
+        void *c = H2.cfg_create(); int rt = -1, rg = 0, rp = 0, rs = 0, rc = -1;
+        if (c) {
+            rt = H2.cfg_tids(c, g_hint_tids, (size_t)g_hint_n); H2.cfg_target(c, target);
+            if (g_adpf_power >= 0 && H2.cfg_power) rp = H2.cfg_power(c, g_adpf_power != 0);
+            if (g_adpf_gfx && H2.cfg_gfx) { rg = H2.cfg_gfx(c, true); if (w && H2.cfg_surf) rs = H2.cfg_surf(c, &w, 1); }
+            if (rt == 0) { APerformanceHintSession *sess = NULL; rc = H2.create_cfg(m, c, &sess); if (rc == 0) g_hint = sess; }
+            if (H2.cfg_release) H2.cfg_release(c);
+        }
+        LOG("[perf] ADPF createSessionUsingConfig: setTids %d, power-eff %d, graphics %d, surfaces %d -> rc %d, session %s%s", rt, rp, rg, rs, rc, g_hint ? "open" : "none", g_hint ? "" : " (falling back to createSession)");
+    }
+    if (!g_hint) g_hint = H.create(m, g_hint_tids, (size_t)g_hint_n, target);
+    g_hint_target = target;
+    if (g_hint && g_adpf_power >= 0 && H2.power) { int r = H2.power(g_hint, g_adpf_power != 0); LOG("[perf] ADPF setPreferPowerEfficiency(%s) -> %d", g_adpf_power ? "true" : "false", r); }
     if (g_hint && H.wd_create && H.wd_start && H.wd_total && H.wd_cpu && H.wd_gpu && H.report2) g_wd = H.wd_create();
     LOG("[perf] ADPF session %s (target %.2f ms, thread %d%s%s)", g_hint ? "open" : "refused", target / 1e6, g_hint_tids[0],
         H.set_threads ? ", threads join by load" : "", g_wd ? ", GPU time reported" : "");
@@ -208,11 +258,13 @@ void dm_aperf_present(ANativeWindow *w, float marker_vote) {
     if (perf_off()) return;
     double period = dm_present_period();
     int64_t p = period > 0 && period < 1 ? (int64_t)(period * 1e9) : 16666667, t = perf_now();
-    hint_init(p);
+    hint_init(g_adpf_target_ns ? g_adpf_target_ns : p, w);
+    if (g_adpf_target_ns) p = g_adpf_target_ns;   // [ETERNAL][cpu-pin] DM_ADPF_TARGET_MS: the hint target (p is only used for it and for the log below)
     static unsigned frames; static int64_t prev_t;
-    if (frames++ % 300 == 0) hint_threads_scan((int32_t)gettid());
+    if (frames++ % 300 == 0 && !g_adpf_only_xlat) hint_threads_scan((int32_t)gettid());
     if (g_hint) {
         if (!g_hint_n) { g_hint_tids[0] = (int32_t)gettid(); g_hint_n = 1; }
+        if (g_adpf_only_xlat && !g_hint_tids[0]) g_hint_tids[0] = (int32_t)gettid();
         int64_t work = frame_cpu_work(), iv = prev_t ? t - prev_t : 0;
         if (work > iv && iv > 0) work = iv;
         if (work > 0 && iv > 0 && iv < 250000000) {   // (a longer span: the game was held, by a load, the pause menu or the background)
@@ -222,8 +274,13 @@ void dm_aperf_present(ANativeWindow *w, float marker_vote) {
                 H.wd_start(g_wd, prev_t); H.wd_total(g_wd, work > g ? work : g); H.wd_cpu(g_wd, work); H.wd_gpu(g_wd, g);
                 if (H.report2(g_hint, g_wd)) H.report(g_hint, work);
             } else H.report(g_hint, work);
-            static int64_t wsum, wmax; static unsigned wn; wsum += work; if (work > wmax) wmax = work;
-            if (++wn == 600) { LOG("[perf] ADPF: frame CPU work mean %.1f / max %.1f ms against %.1f ms, thermal %s", wsum / 600 / 1e6, wmax / 1e6, p / 1e6, th_name(atomic_load(&g_tstatus))); wsum = wmax = 0; wn = 0; }
+            static int64_t wsum, wmax, asum; static unsigned wn, an; wsum += work; if (work > wmax) wmax = work;
+            if (g_adpf_auto && ++an == 60) {   // [ETERNAL][cpu-pin] DM_ADPF_TARGET_MS=auto: the target follows the mean work of the last 60 reports
+                int64_t m = (asum + work) / 60; if (m < 1000000) m = 1000000; if (m > 500000000) m = 500000000;
+                if (!g_adpf_target_ns || m > g_adpf_target_ns + g_adpf_target_ns / 10 || m < g_adpf_target_ns - g_adpf_target_ns / 10) g_adpf_target_ns = m;
+                asum = 0; an = 0;
+            } else asum += work;
+            if (++wn == 600) { LOG("[perf] ADPF: frame CPU work mean %.1f / max %.1f ms against %.1f ms, thermal %s", wsum / 600 / 1e6, wmax / 1e6, (g_hint_target ? g_hint_target : p) / 1e6, th_name(atomic_load(&g_tstatus))); wsum = wmax = 0; wn = 0; }
         }
         if (p != g_hint_target && H.update) { H.update(g_hint, p); g_hint_target = p; LOG("[perf] ADPF target %.2f ms", p / 1e6); }
     }

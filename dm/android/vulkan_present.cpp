@@ -25,9 +25,13 @@ extern "C" void dm_aperf_present(ANativeWindow*,float);
 #include <cstring>
 #include <cerrno>
 #include <sched.h>
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <time.h>
 extern "C" double dm_present_period(void);
+extern "C" void dm_pin_translator_start(void);   // [ETERNAL][cpu-pin] below: registers the calling thread as the translator (once)
 // 错过上屏节拍的帧数（晚于「上次期望时刻 + 周期」2 ms 以上）；自适应出图档按它降档 / 试升
 // Frames that missed their display slot (more than 2 ms later than "previous desired time + period"); the adaptive present tier steps down / probes up by it
 static std::atomic<uint64_t> dm_present_late{0};
@@ -77,16 +81,27 @@ unsigned pin_mask=0;int pin_ab=0;int pin_state=-1;unsigned pin_presents=0,pin_dr
 // pinned cores, the CPUs seen, and the drifts / repair failures so far, so a pin that keeps being undone is visible.
 uint64_t mono_ns(){timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);return uint64_t(ts.tv_sec)*1000000000ull+uint64_t(ts.tv_nsec);}
 uint64_t pin_check_ns=2000000000ull,pin_next_check=0,place_since=0;unsigned place_cpu[32],place_on=0,place_n=0;
+// [ETERNAL][cpu-pin] HyperOS undoes the pin within about a frame (drifts on every check, 0-2% of presents on cpu7), and the once-a-frame check in
+// present() leaves the whole frame's 75-117 ms of translation on the mid cores. DM_PIN_KICK (default 1) re-pins at the start of every x_submit
+// (hle_nvn.c, translation thread) when sched_getcpu() is outside the mask (2 = also when getaffinity differs from the mask: the thread may sit on an
+// allowed core under a reset mask); 0 = only the once-per-present check. DM_PIN_TRACE=1: a helper thread samples the translator's mask and cpu
+// every 5 ms and polls getaffinity every 1 ms for 3 s after each of our setaffinity calls, logging the changes only (dm_pin_trace_*), so the
+// reset latency and the leftover mask are visible. DM_PIN_UCLAMP=<1..1024>: one sched_setattr util_min try, logs errno only. The submit histogram
+// (kick_cpu) and the kick counters are written by the translator thread only (the same thread as present() / pin_update()).
+std::atomic<int> pin_xtid{0};int pin_kick_mode=1,pin_trace_cfg=0,pin_uclamp_cfg=0;std::once_flag pin_cfg_once;
+unsigned kick_cpu[32],kick_n=0,kick_on=0,kick_sets=0,kick_fail=0,kick_mask_drift=0;
+std::atomic<uint64_t> pin_set_seq{0},pin_set_ns{0},pin_set_bits{0};
 void memory_line();
 void placement_sample(uint64_t now){
     int c=sched_getcpu();if(c>=0 && c<32){++place_cpu[c];if(pin_state>0 && pin_mask>>c&1)++place_on;}++place_n;
     if(!place_since){place_since=now;return;}
     if(now-place_since<60000000000ull)return;
     char cpus[160]="";size_t o=0;for(int k=0;k<32 && o<sizeof cpus-12;k++)if(place_cpu[k])o+=size_t(snprintf(cpus+o,sizeof cpus-o," %d:%u",k,place_cpu[k]));
-    if(pin_mask)__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN pin placement tid=%d %.0f s presents=%u on pinned mask %x: %u%% cpus%s drifts=%u failures=%u (check every %llu ms)",int(gettid()),double(now-place_since)/1e9,place_n,pin_mask,
-        place_n?place_on*100/place_n:0u,cpus,pin_drifts,pin_failures,(unsigned long long)(pin_check_ns/1000000));
+    char scpus[160]="";{size_t so=0;for(int k=0;k<32 && so<sizeof scpus-12;k++)if(kick_cpu[k])so+=size_t(snprintf(scpus+so,sizeof scpus-so," %d:%u",k,kick_cpu[k]));}
+    if(pin_mask)__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN pin placement tid=%d %.0f s presents=%u on pinned mask %x: %u%% cpus%s drifts=%u failures=%u (check every %llu ms) | submits=%u at entry on mask %u%% cpus%s kick=%d re-pins=%u failed=%u mask-drifts=%u",int(gettid()),double(now-place_since)/1e9,place_n,pin_mask,
+        place_n?place_on*100/place_n:0u,cpus,pin_drifts,pin_failures,(unsigned long long)(pin_check_ns/1000000),kick_n,kick_n?kick_on*100/kick_n:0u,scpus,pin_kick_mode,kick_sets,kick_fail,kick_mask_drift);
     else __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN placement tid=%d %.0f s presents=%u cpus%s (no pin)",int(gettid()),double(now-place_since)/1e9,place_n,cpus);
-    memset(place_cpu,0,sizeof place_cpu);place_on=place_n=0;place_since=now;
+    memset(place_cpu,0,sizeof place_cpu);place_on=place_n=0;memset(kick_cpu,0,sizeof kick_cpu);kick_n=kick_on=0;place_since=now;
     memory_line();
 }
 unsigned fastest_cores(){
@@ -95,19 +110,105 @@ unsigned fastest_cores(){
         unsigned v=0;if(fscanf(f,"%u",&v)==1 && v){present|=1u<<c;if(v>best){best=v;mask=0;}if(v==best)mask|=1u<<c;}fclose(f);}
     return mask==present?0:mask;   // one core class: nothing to pick
 }
+void pin_capture_original(){if(!pin_have_original){CPU_ZERO(&pin_original);if(sched_getaffinity(0,sizeof pin_original,&pin_original))for(int c=0;c<32;c++)CPU_SET(c,&pin_original);pin_have_original=true;}}
+void pin_trace_note(const cpu_set_t &s){   // tells the DM_PIN_TRACE poller that we just called sched_setaffinity with this mask
+    if(!pin_trace_cfg)return;uint64_t b=0;for(int c=0;c<64;c++)if(CPU_ISSET(c,&s))b|=1ull<<c;
+    pin_set_bits.store(b,std::memory_order_relaxed);pin_set_ns.store(mono_ns(),std::memory_order_relaxed);pin_set_seq.fetch_add(1,std::memory_order_release);
+}
 void pin_update(){
-    const uint64_t now=mono_ns();placement_sample(now);
+    const uint64_t now=mono_ns();if(!pin_xtid.load(std::memory_order_relaxed))dm_pin_translator_start();placement_sample(now);
     if(!pin_mask)return;bool want=true;
     if(pin_ab>0){timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);want=((ts.tv_sec/pin_ab)&1)==0;}
     bool changed=int(want)!=pin_state;++pin_presents;if(!changed && now<pin_next_check)return;
     pin_next_check=now+pin_check_ns;
-    if(!pin_have_original){CPU_ZERO(&pin_original);if(sched_getaffinity(0,sizeof pin_original,&pin_original))for(int c=0;c<32;c++)CPU_SET(c,&pin_original);pin_have_original=true;}
+    pin_capture_original();
     cpu_set_t set;CPU_ZERO(&set);if(want){for(int c=0;c<32;c++)if(pin_mask>>c&1)CPU_SET(c,&set);}else set=pin_original;
     if(!changed){cpu_set_t cur;CPU_ZERO(&cur);if(!sched_getaffinity(0,sizeof cur,&cur) && CPU_EQUAL(&cur,&set))return;++pin_drifts;}
-    int r=sched_setaffinity(0,sizeof set,&set),err=r?errno:0;pin_state=want;if(r)++pin_failures;
+    int r=sched_setaffinity(0,sizeof set,&set),err=r?errno:0;pin_state=want;if(r)++pin_failures;else pin_trace_note(set);
     // Refused while the app's cpuset lacks the cores (Android moves the app between cpusets, at start for one): the kernel
     // keeps the request and applies it again when the cpuset allows, and the next check retries.
     if(changed || pin_drifts<=4 || (r && pin_failures<=4))__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN pin tid=%d %s mask=%x result=%d errno=%d drifts=%u failures=%u",int(gettid()),want?"pinned":"released",want?pin_mask:0u,r,err,pin_drifts,pin_failures);
+}
+// [ETERNAL][cpu-pin] --- DM_PIN_TRACE: what happens to the translator's mask / cpu after we pin it (see the block comment above pin_check_ns) ---
+uint64_t cpuset_bits(const cpu_set_t &s){uint64_t b=0;for(int c=0;c<64;c++)if(CPU_ISSET(c,&s))b|=1ull<<c;return b;}
+bool tid_affinity(int tid,uint64_t *bits){cpu_set_t s;CPU_ZERO(&s);if(sched_getaffinity(tid,sizeof s,&s))return false;*bits=cpuset_bits(s);return true;}
+bool tid_stat(int fd,int *cpu,int *nice){   // /proc/self/task/<tid>/stat: field 19 nice, field 39 processor (the cpu it last ran on)
+    char b[1024];ssize_t n=pread(fd,b,sizeof b-1,0);if(n<=0)return false;b[n]=0;char *c=strrchr(b,')');if(!c || !c[1])return false;
+    char *t=c+2;for(int f=3;f<=39;f++){if(f==19)*nice=atoi(t);if(f==39){*cpu=atoi(t);return true;}t=strchr(t,' ');if(!t)return false;++t;}return false;
+}
+void slurp_line(const char *path,char *out,size_t n){   // a small /proc or /sys file as one line ('|' for newlines); "-" when unreadable
+    out[0]='-';out[1]=0;int fd=open(path,O_RDONLY|O_CLOEXEC);if(fd<0)return;ssize_t r=read(fd,out,n-1);close(fd);if(r<=0){out[0]='-';out[1]=0;return;}
+    out[r]=0;while(r>0 && (out[r-1]=='\n' || out[r-1]==' '))out[--r]=0;for(ssize_t i=0;i<r;i++)if(out[i]=='\n')out[i]='|';
+}
+void pin_trace_oneshot(int tid,const char *tag){
+    char p[96],cg[384],ss[96],al[96],ta[64];
+    snprintf(p,sizeof p,"/proc/self/task/%d/cgroup",tid);slurp_line(p,cg,sizeof cg);snprintf(p,sizeof p,"/proc/self/task/%d/schedstat",tid);slurp_line(p,ss,sizeof ss);
+    snprintf(p,sizeof p,"/proc/self/task/%d/status",tid);al[0]='-';al[1]=0;
+    if(FILE *f=fopen(p,"r")){char l[256];while(fgets(l,sizeof l,f))if(!strncmp(l,"Cpus_allowed_list:",18)){char *v=l+18;while(*v==' '||*v=='\t')++v;size_t k=strlen(v);while(k && v[k-1]=='\n')v[--k]=0;snprintf(al,sizeof al,"%s",v);break;}fclose(f);}
+    slurp_line("/dev/cpuset/top-app/cpus",ta,sizeof ta);
+    __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN pin trace [%s] tid=%d policy=%d nice=%d Cpus_allowed_list=%s schedstat(run_ns wait_ns slices)=%s top-app cpus=%s cgroup=%s",tag,tid,sched_getscheduler(tid),getpriority(PRIO_PROCESS,tid),al,ss,ta,cg);
+}
+void pin_trace_thread(int tid){
+    pthread_setname_np(pthread_self(),"pin-trace");
+    char sp[64];snprintf(sp,sizeof sp,"/proc/self/task/%d/stat",tid);int fd=open(sp,O_RDONLY|O_CLOEXEC);
+    const uint64_t t0=mono_ns();uint64_t last_stat=0,seq_seen=pin_set_seq.load(std::memory_order_acquire),win_end=0,win_set=0,win_bits=0,hist_since=t0;bool win_on=false,shot2=false;
+    int last_cpu=-2,nice=0,fails=0;uint64_t last_bits=~0ull;unsigned cpu_budget=3000,mask_budget=500,win_budget=60,hist[64]={0},hist_n=0;
+    pin_trace_oneshot(tid,"start");
+    __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN pin trace: sampling tid=%d every 5 ms (changes only), getaffinity every 1 ms for 3 s after each of our setaffinity calls; requested pin mask=%x",tid,pin_mask);
+    for(;;){
+        const uint64_t now=mono_ns();
+        uint64_t seq=pin_set_seq.load(std::memory_order_acquire);
+        if(!win_on && seq!=seq_seen){seq_seen=seq;win_set=pin_set_ns.load(std::memory_order_relaxed);win_bits=pin_set_bits.load(std::memory_order_relaxed);win_end=now+3000000000ull;win_on=win_budget>0;if(win_on)--win_budget;}
+        if(win_on){   // right after our setaffinity: does the kernel / someone hand the old mask back, and how fast
+            uint64_t b=0;
+            if(tid_affinity(tid,&b) && b!=win_bits){int cpu=-1,nz=0;if(fd>=0)tid_stat(fd,&cpu,&nz);
+                __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN pin trace: mask CHANGED %.3f ms after our setaffinity(%llx): now %llx cpu=%d",double(now-win_set)/1e6,(unsigned long long)win_bits,(unsigned long long)b,cpu);win_on=false;}
+            else if(now>=win_end){__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN pin trace: mask %llx HELD for 3 s after our setaffinity",(unsigned long long)win_bits);win_on=false;}
+        }
+        if(now-last_stat>=5000000ull){
+            last_stat=now;int cpu=-1;
+            if(fd<0 || !tid_stat(fd,&cpu,&nice)){if(fd>=0){close(fd);fd=-1;}fd=open(sp,O_RDONLY|O_CLOEXEC);if(fd<0 && ++fails>40)break;}
+            else{
+                fails=0;uint64_t b=0;tid_affinity(tid,&b);if(cpu>=0 && cpu<64){++hist[cpu];++hist_n;}
+                if(cpu!=last_cpu || b!=last_bits){
+                    bool mc=b!=last_bits;unsigned &bud=mc?mask_budget:cpu_budget;
+                    if(bud){--bud;__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN pin trace: t=%.3f s tid=%d cpu=%d mask=%llx nice=%d%s",double(now-t0)/1e9,tid,cpu,(unsigned long long)b,nice,mc?" (mask changed)":"");}
+                    last_cpu=cpu;last_bits=b;
+                }
+            }
+            if(now-hist_since>=30000000000ull){
+                char l[256];size_t o=0;l[0]=0;for(int k=0;k<64 && o<sizeof l-14;k++)if(hist[k])o+=size_t(snprintf(l+o,sizeof l-o," %d:%u%%",k,hist[k]*100/(hist_n?hist_n:1)));
+                __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN pin trace: %u samples in %.0f s, share of 5 ms samples per cpu:%s",hist_n,double(now-hist_since)/1e9,l);memset(hist,0,sizeof hist);hist_n=0;hist_since=now;
+            }
+            if(!shot2 && now-t0>=10000000000ull){shot2=true;pin_trace_oneshot(tid,"+10s");}   // cgroup / cpuset change when the app gets to the foreground
+        }
+        timespec ts{0,win_on?1000000L:2000000L};nanosleep(&ts,nullptr);
+    }
+    if(fd>=0)close(fd);
+    __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN pin trace: tid=%d is gone, tracer stops",tid);
+}
+// [ETERNAL][cpu-pin] DM_PIN_UCLAMP=<1..1024>: one sched_setattr(util_min) try on the calling thread. An app without CAP_SYS_NICE is expected to get EPERM
+// (the kernel refuses raising a clamp unprivileged); only the errno is logged. Not a path to rely on.
+void pin_uclamp_once(){
+    if(pin_uclamp_cfg<=0)return;
+    struct{uint32_t size,policy;uint64_t flags;int32_t nice;uint32_t prio;uint64_t runtime,deadline,period;uint32_t umin,umax;}a;memset(&a,0,sizeof a);
+    a.size=sizeof a;a.flags=0x08|0x10|0x20;   // KEEP_POLICY | KEEP_PARAMS | UTIL_CLAMP_MIN
+    a.umin=uint32_t(std::min(pin_uclamp_cfg,1024));a.umax=1024;
+    long r=syscall(__NR_sched_setattr,0,&a,0u);int err=r?errno:0;
+    __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN pin uclamp: sched_setattr(util_min=%u) on tid=%d -> %ld errno=%d (%s)",a.umin,int(gettid()),r,err,err?strerror(err):"ok");
+}
+void pin_kick(){
+    if(!pin_mask || pin_kick_mode<=0)return;
+    if(pin_ab>0){timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);if(((ts.tv_sec/pin_ab)&1)!=0)return;}   // the A/B toggle's "released" half
+    const int c=sched_getcpu();const bool in=c>=0 && c<32 && (pin_mask>>c&1);
+    if(c>=0 && c<32)++kick_cpu[c];++kick_n;if(in)++kick_on;
+    bool bad=!in;
+    cpu_set_t set;CPU_ZERO(&set);for(int k=0;k<32;k++)if(pin_mask>>k&1)CPU_SET(k,&set);
+    if(in && pin_kick_mode>=2){cpu_set_t cur;CPU_ZERO(&cur);if(!sched_getaffinity(0,sizeof cur,&cur) && !CPU_EQUAL(&cur,&set)){bad=true;++kick_mask_drift;}}
+    if(!bad)return;
+    pin_capture_original();
+    int r=sched_setaffinity(0,sizeof set,&set),err=r?errno:0;++kick_sets;if(r)++kick_fail;else pin_trace_note(set);
+    if(kick_sets<=4 || (r && kick_fail<=4))__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN pin kick tid=%d at submit entry: cpu=%d mask %x -> setaffinity result=%d errno=%d (re-pins=%u)",int(gettid()),c,pin_mask,r,err,kick_sets);
 }
 // [ETERNAL] Once a minute (with the placement line), off the present thread: the process's VMA count (and how many are a single
 // 4 KiB page), vm.max_map_count, and the dirty-page tracker's mprotect calls / pages / time / faults since the last line, its
@@ -448,6 +549,21 @@ int present(void*,void*,VkImage source,VkFormat source_format,uint32_t width,uin
     }
 }
 }
+// [ETERNAL][cpu-pin] Called by hle_nvn.c (weak-linked there): x_thread once at its start (registers the translator), x_submit at every submit (the re-pin).
+extern "C" void dm_pin_translator_start(void){
+    std::call_once(pin_cfg_once,[]{
+        if(const char *e=getenv("DM_PIN_KICK");e && *e)pin_kick_mode=std::clamp(atoi(e),0,2);
+        if(const char *e=getenv("DM_PIN_TRACE");e && *e)pin_trace_cfg=atoi(e)!=0;
+        if(const char *e=getenv("DM_PIN_UCLAMP");e && *e)pin_uclamp_cfg=std::clamp(atoi(e),0,1024);
+        __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN pin cpu-pin switches: DM_PIN_KICK=%d (1 = re-pin at submit entry when off the mask, 2 = also when the mask differs, 0 = off) DM_PIN_TRACE=%d DM_PIN_UCLAMP=%d",pin_kick_mode,pin_trace_cfg,pin_uclamp_cfg);});
+    const int tid=int(gettid());int zero=0;if(!pin_xtid.compare_exchange_strong(zero,tid))return;
+    pin_uclamp_once();
+    if(pin_trace_cfg)std::thread(pin_trace_thread,tid).detach();
+}
+// Only the registered translator thread is ever pinned here: with DM_NVN_SYNC=1 x_submit runs on whichever game thread submits, and pin_kick()'s
+// sched_setaffinity(0) / the unsynchronised kick_* counters must not touch any other thread.
+extern "C" void dm_pin_kick(void){int x=pin_xtid.load(std::memory_order_acquire);if(!x){dm_pin_translator_start();x=pin_xtid.load(std::memory_order_acquire);}if(x==int(gettid()))pin_kick();}
+extern "C" int dm_pin_translator_tid(void){return pin_xtid.load(std::memory_order_relaxed);}   // 0 until the first submit / present; perf_android.c's ADPF session reads it
 extern "C" void dm_android_vk_set_window(ANativeWindow *window){if(window)ANativeWindow_acquire(window);{std::lock_guard<std::mutex> l(window_mutex);if(desired)ANativeWindow_release(desired);desired=window;++generation;}window_cv.notify_all();}
 extern "C" int dm_android_vk_has_window(){return has_window(nullptr);}
 extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t bytes){
@@ -564,7 +680,7 @@ extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t byte
      if(FILE *n=open_marker("/gfx-no-pin")){pin_mask=0;fclose(n);}
      // [perf4, from DOOM 2016 port] DM_GFX_PIN_CPU=<hex mask> (env; 0 = no pin): same as the gfx-pin-cpu marker, e.g. f0 = X4 + all A720 instead of
      // the X4 alone (the present thread is also the translation thread with DM_NVN_SYNC=1).
-     if(const char *e=getenv("DM_GFX_PIN_CPU");e && *e){unsigned v=0;if(sscanf(e,"%x",&v)==1)pin_mask=v;}
+     if(const char *e=getenv("DM_GFX_PIN_CPU");e && *e){unsigned v=0;if(sscanf(e,"%x",&v)==1)pin_mask=v;else __android_log_print(ANDROID_LOG_WARN,"dm-vulkan","NVN pin: DM_GFX_PIN_CPU='%s' is not a hex mask (e0, c0, f0, 0xe0), ignored",e);}   // %x takes e0 / E0 / 0xe0; cpu0..31 only
      if(FILE *t=open_marker("/gfx-ab-target")){char target[16]={0};if(fscanf(t,"%15s",target)==1 && !strcmp(target,"pin"))if(FILE *a=open_marker("/gfx-ab-toggle")){if(fscanf(a,"%d",&pin_ab)!=1)pin_ab=0;fclose(a);}fclose(t);}
      __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN pin mask=%x ab=%d check every %llu ms (markers gfx-no-pin, gfx-pin-cpu, gfx-ab-target=pin; DM_PIN_CHECK_MS)",pin_mask,pin_ab,(unsigned long long)(pin_check_ns/1000000));
      if(FILE *b=open_marker("/gfx-membench")){fclose(b);membench();}}
