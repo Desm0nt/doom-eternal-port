@@ -2598,7 +2598,8 @@ int dm_nvn_phys_live(const void *p, size_t n) {
 //   xbg_wtrack: pages of a region -> writable and dirty, so the next snapshot copies them again and protects them afresh.
 // Called after the remap and the zeroing, never on a page of a live physical pool (those stay their memfd pages and are never
 // remapped: Unmap refuses them). apply = 0 only counts what would be reset (DM_ALIAS_TRACK_RESET=2).
-__attribute__((weak)) size_t xbg_wtrack_remapped(void *addr, size_t len, int apply);
+// weak empty definition, not a weak declaration (see mtl_event_read: Apple linkers want every reference resolved); the Vulkan engine (xbg_game.cpp) gives the strong one
+__attribute__((weak)) size_t xbg_wtrack_remapped(void *addr, size_t len, int apply) { (void)addr; (void)len; (void)apply; return 0; }
 void dm_nvn_alias_remapped(const void *p, size_t n, int apply) {
     static _Atomic unsigned calls; static _Atomic uint64_t tot_pages, tot_stale, tot_wt;
     if (!n) return;
@@ -2608,7 +2609,7 @@ void dm_nvn_alias_remapped(const void *p, size_t n, int apply) {
         return;
     }
     uint64_t stale = 0, pages = nvn_dirty_reset_pages(p, n, apply, &stale);
-    size_t wt = xbg_wtrack_remapped ? xbg_wtrack_remapped((void *)p, n, apply) : 0;
+    size_t wt = xbg_wtrack_remapped((void *)p, n, apply);
     atomic_fetch_add(&tot_pages, pages); atomic_fetch_add(&tot_stale, stale); atomic_fetch_add(&tot_wt, wt);
     if (!pages && !wt) return;   // the common case: nothing tracked there, nothing to say
     unsigned c = atomic_fetch_add(&calls, 1) + 1;
