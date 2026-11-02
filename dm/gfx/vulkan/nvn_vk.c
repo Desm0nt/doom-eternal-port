@@ -76,6 +76,10 @@ static _Atomic unsigned long long g_pool_gen=1;
 unsigned long long mtl_pool_gen(void){return atomic_load(&g_pool_gen);}
 void mtl_pool_add(const void *mem,uint64_t size){mtl_init();if(!mem||!size||size>UINTPTR_MAX-(uintptr_t)mem)die("Invalid GPU pool");pthread_mutex_lock(&g_pool_mu);if(g_npool==4096)die("Too many GPU pools");g_pools[g_npool++]=(pool_range){(uintptr_t)mem,size};atomic_fetch_add(&g_pool_gen,1);pthread_mutex_unlock(&g_pool_mu);if(!g_null)xbg_legacy_pool_add((void*)mem,size);}
 void mtl_pool_del(const void *mem){if(!g_null)xbg_legacy_pool_del((void*)mem);pthread_mutex_lock(&g_pool_mu);for(int i=0;i<g_npool;i++)if(g_pools[i].lo==(uintptr_t)mem){g_pools[i]=g_pools[--g_npool];break;}atomic_fetch_add(&g_pool_gen,1);pthread_mutex_unlock(&g_pool_mu);}
+// [ETERNAL] DM_GFX_FAST_LOOKUPS: the live pools as one snapshot (lo,size pairs) with the generation it belongs to, taken under the lock
+// (mtl_pool_gen is bumped under it too), so the engine can answer "is this range in a live pool" from a sorted copy instead of a mutex +
+// linear scan per query. Returns the pool count, or -1 when cap is too small.
+int mtl_pool_snapshot(uint64_t *lo,uint64_t *size,int cap,unsigned long long *gen){pthread_mutex_lock(&g_pool_mu);int n=g_npool;if(n>cap){pthread_mutex_unlock(&g_pool_mu);return -1;}for(int i=0;i<n;i++){lo[i]=g_pools[i].lo;size[i]=g_pools[i].size;}*gen=atomic_load(&g_pool_gen);pthread_mutex_unlock(&g_pool_mu);return n;}
 // [ETERNAL] bytes readable from addr up to the end of the live pool holding it (0: none). A uniform block bound with 64 KiB
 // near a pool's end is valid on the Switch for its used part; callers read that prefix instead of rejecting the block.
 uint64_t mtl_addr_avail(uint64_t addr){uint64_t n=0;pthread_mutex_lock(&g_pool_mu);for(int i=0;i<g_npool;i++){pool_range p=g_pools[i];if(addr>=p.lo&&addr-p.lo<p.size){uint64_t a=p.size-(addr-p.lo);if(a>n)n=a;}}pthread_mutex_unlock(&g_pool_mu);return n;}
