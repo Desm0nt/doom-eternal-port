@@ -606,6 +606,12 @@ void full_barrier(VkCommandBuffer cmd);void end_open_pass(int line=__builtin_LIN
 // retires, guest memory after. Off unless the host asks (DM_GFX_WB_SKIP, which the Android app sets to 1); marker
 // gfx-wb-skip = 1 / 0; A/B target wbskip.
 bool wb_skip=false;uint64_t wb_skipped=0,wb_skipped_bytes=0;
+// [ETERNAL] DM_GFX_WB_NARROW (default 0): wb_skip drops an older writeback only when ONE newer pending writeback covers all of it; a retire/resolve also copied the
+// parts of an older writeback that newer ones (same CPU_NO_ACCESS pool, no image alias) overwrite anyway (24.9 MB a frame in the level, mostly whole SSBO ranges).
+// On, only the uncovered pieces are read back from the (uncached) readback buffer and copied; the final guest memory is identical, since the covering writebacks are applied
+// later in the same loop or at their own retire, and the game's CPU never reads such a pool. Counters: NVN PERF wbnarrow.
+bool wb_narrow_enabled(){static const bool v=[]{const char *e=getenv("DM_GFX_WB_NARROW");const bool on=e && atoi(e)!=0;xbg_logf("NVN DM_GFX_WB_NARROW=%d (partly overwritten storage writebacks are copied in pieces)",int(on));return on;}();return v;}
+uint64_t wb_narrowed=0,wb_narrow_whole=0,wb_narrow_copied=0,wb_narrow_pieces=0;
 void cpu_access(uint64_t address,uint64_t bytes,unsigned why=0);   // resolve pending GPU results overlapping a CPU access
 void resolve_pending();
 void resolve_slot_writebacks(const void *slot);
@@ -1228,6 +1234,7 @@ void perf_frame(){
     if(shaders_reused || shader_reuse_mismatches){xbg_logf("NVN PERF shader_reuse window reused=%llu mismatches=%llu",(unsigned long long)shaders_reused,(unsigned long long)shader_reuse_mismatches);shaders_reused=shader_reuse_mismatches=0;}
     if(samples_inpass_n){xbg_logf("NVN PERF samples_inpass=%.1f",samples_inpass_n/f);samples_inpass_n=0;}
     if(wb_skip){xbg_logf("NVN PERF wbskip ab=%d skipped=%.1f (%.2fMB)",int(ab_frame_on),wb_skipped/f,wb_skipped_bytes/1048576.0/f);wb_skipped=wb_skipped_bytes=0;}
+    if(wb_narrow_enabled()){xbg_logf("NVN PERF wbnarrow narrowed=%.1f pieces=%.1f whole=%.2fMB copied=%.2fMB saved=%.2fMB",wb_narrowed/f,wb_narrow_pieces/f,wb_narrow_whole/1048576.0/f,wb_narrow_copied/1048576.0/f,(wb_narrow_whole-wb_narrow_copied)/1048576.0/f);wb_narrowed=wb_narrow_whole=wb_narrow_copied=wb_narrow_pieces=0;}
     if(pipe_memo){xbg_logf("NVN PERF pipememo ab=%d hits=%.1f misses=%.1f draw_fast=%.1f",int(ab_frame_on),pipe_memo_hits/f,pipe_memo_misses/f,pipe_draw_fast_hits/f);pipe_memo_hits=pipe_memo_misses=pipe_draw_fast_hits=0;}
     {extern int gs_passthru_on;extern uint64_t gs_passthru_skipped,gs_passthru_kept,memo_simg_hits;extern int memo_simg_on;   // [perf3] per frame
      if(gs_passthru_on>0 || memo_simg_on>0)xbg_logf("NVN PERF perf3 gs_passthru skipped=%.1f kept=%.1f memo_simg hits=%.1f",gs_passthru_skipped/f,gs_passthru_kept/f,memo_simg_hits/f);gs_passthru_skipped=gs_passthru_kept=memo_simg_hits=0;}
@@ -2366,14 +2373,37 @@ bool writeback_superseded(size_t i){
         [](uint64_t address,uint64_t bytes){return nvn_pool_flags(reinterpret_cast<const void*>(uintptr_t(address)),size_t(bytes));},
         [](uint64_t address,uint64_t bytes){bool image=false;for_images_overlapping(address,bytes,[&](Image &){image=true;});return image;});
 }
+// [ETERNAL] DM_GFX_WB_NARROW: the writeback list as intervals sorted by start (+ prefix maximum of the ends), built once per resolve call, so "which newer writebacks overlap
+// this one" is a binary search plus a short scan instead of a pass over the whole list per writeback.
+struct WbIndex{struct E{uint64_t b,e;size_t idx;};std::vector<E> v;std::vector<uint64_t> maxe;
+    void build(const std::vector<PendingWriteback> &l){v.clear();for(size_t i=0;i<l.size();i++)if(xbg_wb_range_valid(l[i].addr,l[i].bytes))v.push_back({l[i].addr,l[i].addr+l[i].bytes,i});
+        std::sort(v.begin(),v.end(),[](const E &a,const E &b){return a.b<b.b;});maxe.resize(v.size());uint64_t m=0;for(size_t i=0;i<v.size();i++){m=std::max(m,v[i].e);maxe[i]=m;}}
+    // the parts of l[i] that no newer entry (index > i) overlaps; false = nothing to narrow (copy whole)
+    bool uncovered(const std::vector<PendingWriteback> &l,size_t i,std::vector<std::pair<uint64_t,uint64_t>> &out)const{
+        const uint64_t a=l[i].addr,e=a+l[i].bytes;static std::vector<std::pair<uint64_t,uint64_t>> cov;cov.clear();
+        size_t k=std::upper_bound(maxe.begin(),maxe.end(),a)-maxe.begin();   // first entry whose prefix maximum end exceeds a
+        for(;k<v.size() && v[k].b<e;k++){if(v[k].idx<=i || v[k].e<=a)continue;cov.push_back({std::max(v[k].b,a),std::min(v[k].e,e)});if(cov.size()>256)return false;}
+        if(cov.empty())return false;std::sort(cov.begin(),cov.end());out.clear();uint64_t at=a;
+        for(auto &c:cov){if(c.first>at)out.push_back({at,c.first});at=std::max(at,c.second);}
+        if(at<e)out.push_back({at,e});return true;}};
+// Applies l[i] to guest memory: all of it, or (DM_GFX_WB_NARROW, CPU_NO_ACCESS pool, no image alias) only the pieces no newer writeback of l overwrites.
+void wb_apply(std::vector<PendingWriteback> &l,size_t i,const WbIndex *index){
+    PendingWriteback &w=l[i];writeback_bytes+=w.bytes;w.buffer.invalidate();
+    if(index && nvn_pool_flags){static std::vector<std::pair<uint64_t,uint64_t>> pieces;
+        if(index->uncovered(l,i,pieces)){const int pf=nvn_pool_flags(reinterpret_cast<const void*>(uintptr_t(w.addr)),size_t(w.bytes));
+            bool image=false;if(pf>=0 && !(pf&~0x3ff) && (pf&7)==1 && !(pf&8))for_images_overlapping(w.addr,w.bytes,[&](Image &){image=true;});
+            if(pf>=0 && !(pf&~0x3ff) && (pf&7)==1 && !(pf&8) && !image){uint64_t copied=0;
+                for(auto &pc:pieces){invalidate_cpu_range(pc.first,pc.second-pc.first);memcpy(reinterpret_cast<void*>(pc.first),static_cast<const uint8_t*>(w.buffer.mapped)+(pc.first-w.addr),size_t(pc.second-pc.first));copied+=pc.second-pc.first;}
+                ++wb_narrowed;wb_narrow_pieces+=pieces.size();wb_narrow_whole+=w.bytes;wb_narrow_copied+=copied;return;}}}
+    invalidate_cpu_range(w.addr,w.bytes);memcpy(reinterpret_cast<void*>(w.addr),w.buffer.mapped,w.bytes);}
 // Writebacks of a slot whose fence has signalled can be applied without waiting.
 void resolve_slot_writebacks(const void *slot){
     apply_image_writebacks(slot);
     if(pending_writebacks.empty())return;resolving_pending=true;
-    std::vector<PendingWriteback> keep;
+    std::vector<PendingWriteback> keep;WbIndex narrow_index;const bool narrow=wb_narrow_enabled();if(narrow)narrow_index.build(pending_writebacks);
     for(size_t i=0;i<pending_writebacks.size();i++){auto &w=pending_writebacks[i];if(w.slot!=slot){keep.push_back(w);continue;}
         if(writeback_superseded(i)){++wb_skipped;wb_skipped_bytes+=w.bytes;continue;}
-        writeback_bytes+=w.bytes;w.buffer.invalidate();invalidate_cpu_range(w.addr,w.bytes);memcpy(reinterpret_cast<void*>(w.addr),w.buffer.mapped,w.bytes);}
+        wb_apply(pending_writebacks,i,narrow?&narrow_index:nullptr);}
     pending_writebacks.swap(keep);wb_box.reset();for(const auto &w:pending_writebacks)wb_box.add(w.addr,w.bytes);resolving_pending=false;
 }
 void write_report(const PendingReport &r){
@@ -2404,7 +2434,8 @@ void resolve_pending(){
     resolving_pending=true;
     gpu_sync(pending_writebacks.empty()?perf.sync_query:perf.sync_writeback);
     apply_image_writebacks(nullptr);auto writebacks=std::move(pending_writebacks);pending_writebacks.clear();wb_box.reset();
-    for(auto &w:writebacks){w.buffer.invalidate();invalidate_cpu_range(w.addr,w.bytes);memcpy(reinterpret_cast<void*>(w.addr),w.buffer.mapped,w.bytes);}
+    {WbIndex narrow_index;const bool narrow=wb_narrow_enabled();if(narrow)narrow_index.build(writebacks);
+     for(size_t i=0;i<writebacks.size();i++)wb_apply(writebacks,i,narrow?&narrow_index:nullptr);}
     for(auto &r:pending_reports)write_report(r);
     pending_reports.clear();rep_box.reset();
     for(auto it=epochs.begin();it!=epochs.end();)if(it->first!=counter_epoch)it=epochs.erase(it);else ++it;
