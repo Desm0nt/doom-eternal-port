@@ -21,3 +21,12 @@ void nvn_dirty_slot_stats(int *live, int *used_slots, uint64_t *adds_total); // 
 int nvn_texel_sync_on(void);
 void nvn_texel_lock(void);
 void nvn_texel_unlock(void);
+// [ETERNAL] bindless-events: ring of host ranges a write has opened (the pages' gen moved), for the translation thread's per-frame
+// texture content check (xbg_game.cpp bindless::sync). nvn_dirty_event_read: >= 0 events read (cursor advanced), -1 events were lost
+// (treat everything as changed). nvn_dirty_event_safe: the range is tracked and not broken (its writes always reach the ring).
+// nvn_dirty_event_publish: other writers of "this range may have changed" (virtual pool mappings, hle_nvn.c).
+typedef struct { uintptr_t lo; size_t len; } nvn_dirty_ev;
+void nvn_dirty_event_publish(const void *addr, size_t len);
+uint64_t nvn_dirty_event_head(void);
+int nvn_dirty_event_read(uint64_t *cursor, nvn_dirty_ev *out, int max);
+int nvn_dirty_event_safe(const void *addr, size_t len);

@@ -62,6 +62,13 @@ __attribute__((weak)) int nvn_sparse_since(const void *a,uint64_t n,uint64_t gen
 __attribute__((weak)) void nvn_sparse_protect(const void *a,uint64_t n);
 __attribute__((weak)) uint64_t nvn_sparse_refresh(const void *a,uint64_t n);
 __attribute__((weak)) int nvn_sparse_alias(uint64_t lo,uint64_t hi);
+// [ETERNAL] bindless-events (bindless::sync): the tracker's write-event ring and the sparse reverse map (nvn_dirty.c / hle_nvn.c). Weak like the rest.
+struct nvn_dirty_ev{uintptr_t lo;size_t len;};
+__attribute__((weak)) int nvn_dirty_event_read(uint64_t *cursor,nvn_dirty_ev *out,int max);
+__attribute__((weak)) uint64_t nvn_dirty_event_head(void);
+__attribute__((weak)) int nvn_dirty_event_safe(const void *addr,size_t len);
+__attribute__((weak)) int nvn_sparse_phys_users(const void *p,uint64_t n,uint64_t (*out)[2],int cap);
+__attribute__((weak)) int nvn_sparse_cov(const void *a,uint64_t n);
 #endif
 // 3D 画面加亮的曝光 k（宿主 dm/host/dm_bright.c）；弱：不链宿主的图形单测不加亮
 // Exposure k of the 3D picture brightening (the host's dm/host/dm_bright.c); weak: graphics unit tests without the host do not brighten
@@ -1662,6 +1669,7 @@ struct Image {
     uint64_t dirty_stamp=0,dirty_seen=0;   // tex_dirty: the tracker stamp of the checked content (0: not tracked yet) and the tracker generation last checked
 #ifdef DM_GAME_ETERNAL
     uint64_t sparse_gen=0,sparse_stamp=0;bool sparse=false;   // [ETERNAL] storage in a virtual pool: mapping generation and dirty stamp of the checked content (sparse_check)
+    uint64_t ev_mark=0;   // [ETERNAL] bindless-events: bev::mark of the drain this image was last appended to bev::log in
 #endif
     std::map<std::array<uint32_t,8>,VkImageView> views;std::vector<std::vector<uint64_t>> fb_keys; // fb_keys: persistent framebuffers using these views
     std::map<VkImageView,VkComponentMapping> capture_components; // startup gfx-capture-details only, actual successful creation values
@@ -1775,6 +1783,21 @@ template<class F> void for_images_overlapping(uint64_t address,uint64_t bytes,F 
     auto it=std::lower_bound(image_index.begin(),image_index.end(),lo,[](const ImageRange &r,uint64_t v){return r.begin<v;});
     for(;it!=image_index.end() && it->begin<address+bytes;++it)if(it->end>address)f(*it->image);
 }
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL] bindless-events (DM_GFX_BINDLESS_EVENTS, default 1; 0 = bindless::sync's old full per-frame content scan). Images whose guest
+// content may have changed since a mirror last looked: appended by bindless::ev_drain (tracker write events, mapped to images by
+// address) and by the few places that mark an image for re-upload without a guest write (note). Both slot mirrors replay it from
+// their own cursor, so the verdict is computed once per frame, not once per mirror. `base`: logical index of log[0]; `lost` moves
+// when events (or log entries) were dropped - every mirror then rebuilds with a full scan; `epoch`: images_epoch the pointers are valid for.
+namespace bev{
+bool on(){static const bool v=[]{const char *e=getenv("DM_GFX_BINDLESS_EVENTS");const bool on=!(e && *e=='0');xbg_logf("NVN bindless events=%d (DM_GFX_BINDLESS_EVENTS=0: full content scan per frame and mirror)",int(on));return on;}();return v;}
+std::vector<Image*> log;uint64_t base=0,mark=1,epoch=0,ring=0,lost=0;bool ring_init=false;
+inline void note(Image &im){if(im.ev_mark==mark || !on())return;im.ev_mark=mark;if(log.size()>=65536){base+=log.size();log.clear();++lost;}log.push_back(&im);}   // nobody draining (or a mirror that stopped syncing): drop it all, the mirrors rebuild
+}
+#define BEV_NOTE(im) bev::note(im)
+#else
+#define BEV_NOTE(im) ((void)0)
+#endif
 // The images entry that owns `im` (by its index serial; a linear walk of all images only when that serial no longer names it)
 std::map<uint64_t,std::shared_ptr<Image>>::iterator image_owner(Image *im){
     if(image_index_dirty)rebuild_image_index();
@@ -2159,7 +2182,7 @@ void invalidate_cpu_range(uint64_t address,uint64_t bytes){CPU_SCOPE(CpuWrite);d
         // A full storage overwrite replaces the prior GPU contents. A partial
         // overwrite requires GPU-to-NVN readback/merge before applying CPU data.
         need(!im.gpu_written || (address<=begin && address+bytes>=end),"Partial CPU write aliases GPU-written texture; readback/merge required");
-        im.gpu_written=false;provenance_write(im,__LINE__);im.uploaded=false;im.checked_submission=UINT64_MAX;
+        im.gpu_written=false;provenance_write(im,__LINE__);im.uploaded=false;im.checked_submission=UINT64_MAX;BEV_NOTE(im);
     });
 }
 
@@ -4339,7 +4362,11 @@ struct TexEntry{const RegisteredTexture *record=nullptr;uint64_t revision=0,seri
 struct Mirror{VkDescriptorPool pool{};VkDescriptorSet set{};std::vector<TexEntry> tex[2];std::vector<samp_par> par;std::vector<VkSampler> samp;
     const void *ttable=nullptr,*stable=nullptr;uint64_t lg_seen=0,submission=0,check_gen=0,images_epoch=0,samp_epoch=UINT64_MAX,tex_epoch=UINT64_MAX,cache_gen=0;int32_t tex_n=-1;
     std::vector<uint8_t> nn;std::vector<uint32_t> nn_list;std::unordered_map<uint64_t,std::vector<uint32_t>> by_serial;std::unordered_set<const void*> ims;   // ims: images any entry has held (superset; the layout log's membership test, aliases included)
-    uint64_t reg_gen=UINT64_MAX,created_seen=0,erased_seen=0,reg_seen=0,nn_frame=UINT64_MAX;};   // [ETERNAL] ids holding an image, ids per serial (incremental syncs)
+    uint64_t reg_gen=UINT64_MAX,created_seen=0,erased_seen=0,reg_seen=0,nn_frame=UINT64_MAX;   // [ETERNAL] ids holding an image, ids per serial (incremental syncs)
+    // [ETERNAL] bindless-events: which image covers an id (cov_im / cov: its content can only change through a write event of bev::log or
+    // an explicit note) and the ids that must still be looked at every frame (vol: untracked, not yet stable, not uploaded; vcls: in vol).
+    bool ev_valid=false;uint64_t ev_cur=0,ev_epoch=0,ev_live=0,ev_pgen=0,ev_lost=0,ev_rb=0,ev_streak=0,ev_hold=0;   // ev_rb/streak/hold: back-off when rebuilds follow each other
+    std::vector<const Image*> cov_im;std::unordered_map<const Image*,std::vector<uint32_t>> cov;std::vector<uint32_t> vol,vol_scr;std::vector<uint8_t> vcls;};
     // tex_epoch: memo_epoch of the last texture walk (a mutable upgrade replaces views)
 Mirror mirror[2];uint64_t cache_gen=1;   // cache_gen: bumped when the sampler cache is destroyed (clear_descriptor_caches)
 uint64_t syncs=0,walks=0,tex_writes=0,samp_writes=0,shape_null=0,dead=0,walk_ns=0,full_walks=0,inc_syncs=0,why_walk[7]={};
@@ -4571,6 +4598,23 @@ void begin_submission(){
         const bool scan=!it->second.last_exact;if(owned_bytes<=limit && !scan)continue;   // only the scan budget is over: evict scan-only ones
         if(scan)scan_only-=it->second.bytes;evict(e.second,it->second);owned.erase(it);}
 }
+// [ETERNAL] bindless-events: counters (logged with the sync line) and the drain of the tracker's write events into bev::log.
+uint64_t ev_passes=0,ev_rebuilds=0,ev_why[7]={},ev_events=0,ev_images=0,ev_replay=0,ev_vol=0,ev_volq=0,ev_drain_ns=0,ev_unknown=0,rc_ns=0,rc_passes=0,rc_examined=0,rc_visited=0,ev_cov_fail[3]={},ev_backoffs=0;
+void ev_drain(){
+    if(bev::epoch!=images_epoch){bev::base+=bev::log.size();bev::log.clear();bev::epoch=images_epoch;}   // an erased Image would dangle: every mirror rebuilds (its epoch differs)
+    if(!bev::ring_init){bev::ring_init=true;if(nvn_dirty_event_head)bev::ring=nvn_dirty_event_head();}   // the first pass of a mirror is a full scan anyway
+    ++bev::mark;nvn_dirty_ev buf[256];const size_t n0=bev::log.size();auto add=[](Image &im){bev::note(im);};
+    for(;;){const int n=nvn_dirty_event_read(&bev::ring,buf,256);
+        if(n<0){++bev::lost;continue;}   // events overwritten before they were read: nothing is known
+        if(!n)break;
+        for(int i=0;i<n;i++){++ev_events;
+            for_images_overlapping(uint64_t(buf[i].lo),uint64_t(buf[i].len),add);   // direct users of the written pages
+            if(nvn_sparse_phys_users){uint64_t out[64][2];const int r=nvn_sparse_phys_users(reinterpret_cast<const void*>(buf[i].lo),uint64_t(buf[i].len),out,64);   // textures of virtual pools that map them
+                if(r<0){++bev::lost;++ev_unknown;}else for(int k=0;k<r;k++)for_images_overlapping(out[k][0],out[k][1],add);}}}
+    ev_images+=bev::log.size()-n0;
+    uint64_t lo=bev::base+bev::log.size();for(auto &mm:mirror)if(mm.ev_valid && mm.ev_cur<lo)lo=mm.ev_cur;   // entries every valid mirror has replayed are dropped
+    if(lo>bev::base){bev::log.erase(bev::log.begin(),bev::log.begin()+ptrdiff_t(lo-bev::base));bev::base=lo;}
+}
 void sync(VkCommandBuffer cmd,bool compute){
     need(available,"Bindless pool arrays without descriptor indexing");Mirror &m=mirror[slot_index];
     if(!m.set){
@@ -4671,7 +4715,7 @@ void sync(VkCommandBuffer cmd,bool compute){
                 e.record=rec;e.revision=rec->revision;e.serial=rec->texture.serial;e.im=&im;e.gen=live_gen;e.pgen=pool_gen_now;
                 if(!owned.empty()){auto o=owned.find(e.serial);if(o!=owned.end() && o->second.im==&im)o->second.ids.insert(id);}
                 if(view!=e.view){e.view=view;put(uint32_t(k),id,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,view,VK_NULL_HANDLE);++tex_writes;}}};
-        if(walk){++walks;if(valid.size()!=POOL)valid.assign(POOL,0);m.nn.assign(POOL,0);m.nn_list.clear();m.by_serial.clear();
+        if(walk){++walks;m.ev_valid=false;if(valid.size()!=POOL)valid.assign(POOL,0);m.nn.assign(POOL,0);m.nn_list.clear();m.by_serial.clear();
             if(state.texture_pool.n>int32_t(POOL) && m.tex_n!=state.texture_pool.n)xbg_logf("NVN bindless: texture pool holds %d entries, the mirror (and the shaders' clamp) %u: ids >= %u read the last element",state.texture_pool.n,POOL,POOL);
             auto it=tt->begin();
             for(uint32_t id=0;id<POOL;id++){
@@ -4681,14 +4725,32 @@ void sync(VkCommandBuffer cmd,bool compute){
                 const bool has=m.tex[0][id].im || m.tex[1][id].im;m.nn[id]=has;if(has)m.nn_list.push_back(id);}
             m.ttable=tt;m.tex_n=state.texture_pool.n;m.submission=slot_serial;m.tex_epoch=epoch;m.reg_gen=tex_reg_gen;m.created_seen=created_base+created_serials.size();m.erased_seen=erased_base+erased_serials.size();m.reg_seen=reg_base+reg_ids.size();++full_walks;}
         else if(slot_serial==s0){
-            auto track=[&](uint32_t id){const bool has=m.tex[0][id].im || m.tex[1][id].im;if(has && !m.nn[id])m.nn_list.push_back(id);m.nn[id]=has;};
+            // [ETERNAL] bindless-events: after every look at an id, decide who has to ask again. Covered: the image of the id is rendered into
+            // (its content is not guest memory), or it is uploaded and a guest write to its pages is announced in the event ring (tracked and
+            // not broken, or every mapped physical page behind it is, per nvn_sparse_cov). Everything else stays volatile and is looked at every
+            // frame, as before. An id is covered only while its entries are current (live_gen, pool generation, registration revision).
+            bool evt=m.ev_valid && m.cov_im.size()==POOL;   // the coverage index is current: every look at an id below keeps it so
+            auto reclass=[&](uint32_t id){const Image *want=nullptr;bool has=false,ok=true;
+                for(int k=0;k<2 && ok;k++){const TexEntry &e=m.tex[k][id];const Image *im=e.im;if(!im)continue;has=true;
+                    if((want && want!=im) || e.gen!=live_gen || e.pgen!=pool_gen_now || !e.record || e.revision!=e.record->revision || find_image(e.serial)!=im){ok=false;break;}
+                    want=im;if(im->gpu_written)continue;
+                    const tex_t &t=e.record->texture;
+                    if(!im->uploaded || !t.mem){ok=false;break;}
+                    if(im->sparse){ok=nvn_sparse_cov && nvn_sparse_cov(t.mem,t.L.size);if(!ok)++ev_cov_fail[0];}
+                    else{ok=im->dirty_stamp && nvn_dirty_event_safe && nvn_dirty_event_safe(t.mem,t.L.size);if(!ok)++ev_cov_fail[im->dirty_stamp?1:2];}}
+                if(!ok || !has)want=nullptr;
+                const Image *old=m.cov_im[id];
+                if(old!=want){if(old){auto f=m.cov.find(old);if(f!=m.cov.end()){auto &v=f->second;auto q=std::find(v.begin(),v.end(),id);if(q!=v.end()){*q=v.back();v.pop_back();}if(v.empty())m.cov.erase(f);}}
+                    if(want)m.cov[want].push_back(id);m.cov_im[id]=want;}
+                if(!want && has && !m.vcls[id]){m.vcls[id]=1;m.vol.push_back(id);}};
+            auto track=[&](uint32_t id){const bool has=m.tex[0][id].im || m.tex[1][id].im;if(has && !m.nn[id])m.nn_list.push_back(id);m.nn[id]=has;if(evt)reclass(id);};
             // Content checks of the ids holding images (dropped ones leave the list): once per presented frame. Creations, erasures
             // and re-registrations are visited above / below from their logs, so neither a new submission (~10 a frame) nor a
             // memo_check_gen bump needs the whole list again (that was ~35% of the translation thread on the phone).
             // DM_GFX_BINDLESS_RECHECK=submit: every submission, as before.
             static const bool per_submit=[]{const char *e=getenv("DM_GFX_BINDLESS_RECHECK");return e && !strcmp(e,"submit");}();
             const uint64_t frame=stats.presents.load(std::memory_order_relaxed);
-            if(per_submit?(fresh || m.check_gen!=memo_check_gen):m.nn_frame!=frame){m.nn_frame=frame;
+            if(per_submit?(fresh || m.check_gen!=memo_check_gen):m.nn_frame!=frame){const uint64_t nn_prev=m.nn_frame;const uint64_t rc_t0=timing_clock();m.nn_frame=frame;
                 // the entry's registration node (std::map nodes stay put; a new table or pool size walks instead) saves a map lookup per id
                 // [ETERNAL] Round robin: each frame checks one slice of the list (DM_GFX_BINDLESS_RECHECK_SLICES, default 4), so a texture
                 // the CPU rewrites in place is seen within that many frames; the whole list per frame was ~20% of the translation thread
@@ -4716,9 +4778,43 @@ void sync(VkCommandBuffer cmd,bool compute){
                         if(im->dirty_stamp && dnow && im->dirty_seen==dnow)continue;
                         return false;}
                     return true;};
-                for(size_t i=phase;i<m.nn_list.size();i+=slices){const uint32_t id=m.nn_list[i];if(!m.nn[id])continue;if(quiet(id)){++recheck_quiet;continue;}
-                    const RegisteredTexture *rec=m.tex[0][id].record?m.tex[0][id].record:m.tex[1][id].record;visit(id,rec?rec:lookup(id));track(id);}
+                // [ETERNAL] bindless-events (DM_GFX_BINDLESS_EVENTS, default 1): the write events the tracker published since the last pass name the
+                // images that may have changed; only the ids holding those (m.cov, replayed from bev::log for each mirror) and the volatile ids
+                // (m.vol) are looked at, not the ~20k ids of nn_list. The full scan below is the fallback and also rebuilds the index: first pass,
+                // events lost, images erased, live/pool generation moved, views moved, a table walk. Needs the unsliced check (SLICES=1).
+                const bool evm=bev::on() && !per_submit && slices==1 && can_quiet && frame>=m.ev_hold && nvn_dirty_event_read && nvn_dirty_event_safe && nvn_sparse_cov && nvn_sparse_phys_users;
+                bool replayed=false,skip=false;
+                if(!evm)m.ev_valid=false;
+                else if(!fresh){m.nn_frame=nn_prev;skip=true;}   // a stale submission visits nothing: the next fresh one replays (the events stay in the log)
+                else{const uint64_t d0=timing_clock();ev_drain();ev_drain_ns+=timing_clock()-d0;
+                    const bool ok=m.ev_valid && m.cov_im.size()==POOL && m.ev_epoch==images_epoch && m.ev_live==live_gen && m.ev_pgen==pool_gen_now && m.ev_lost==bev::lost && m.ev_cur>=bev::base;
+                    if(ok){evt=true;replayed=true;++ev_passes;
+                        for(uint64_t c=m.ev_cur;c<bev::base+bev::log.size();c++){const Image *im=bev::log[size_t(c-bev::base)];auto f=m.cov.find(im);if(f==m.cov.end())continue;
+                            const std::vector<uint32_t> ids=f->second;   // a copy: the look at an id can move it to another image
+                            for(uint32_t id:ids){if(m.cov_im[id]!=im)continue;const RegisteredTexture *rec=m.tex[0][id].record?m.tex[0][id].record:m.tex[1][id].record;visit(id,rec?rec:lookup(id));track(id);++ev_replay;}}
+                        m.ev_cur=bev::base+bev::log.size();
+                        // volatile ids: untracked images are hashed only every 16th submission by get_image (staggered by serial): skip the other looks too
+                        auto quiet_v=[&](uint32_t id){if(quiet(id))return true;
+                            for(int k=0;k<2;k++){const TexEntry &e=m.tex[k][id];const Image *im=e.im;if(!im)continue;
+                                if(e.gen!=live_gen || e.pgen!=pool_gen_now || !e.record || e.revision!=e.record->revision)return false;
+                                if(im->gpu_written)continue;
+                                if(!im->uploaded || im->sparse || im->dirty_stamp || im->stable_checks<4 || ((stats.submissions+e.serial)&15)==0)return false;}
+                            return true;};
+                        std::vector<uint32_t> &cur=m.vol_scr;cur.clear();cur.swap(m.vol);   // track() puts back the ones that stay volatile
+                        for(uint32_t id:cur){m.vcls[id]=0;if(m.cov_im[id] || !m.nn[id])continue;
+                            if(quiet_v(id)){m.vcls[id]=1;m.vol.push_back(id);++ev_volq;continue;}
+                            const RegisteredTexture *rec=m.tex[0][id].record?m.tex[0][id].record:m.tex[1][id].record;visit(id,rec?rec:lookup(id));track(id);++ev_vol;}}
+                    else if(frame-m.ev_rb<=2 && m.ev_streak>=2){m.ev_hold=frame+120;m.ev_streak=0;m.ev_rb=frame;m.ev_valid=false;++ev_backoffs;   // rebuilds every frame (events lost over and over): the plain scan, without the classification, for a while
+                        evt=false;}
+                    else{if(frame-m.ev_rb<=2)++m.ev_streak;else m.ev_streak=0;m.ev_rb=frame;++ev_rebuilds;++ev_why[!m.ev_valid?0:m.ev_epoch!=images_epoch?1:m.ev_live!=live_gen?2:m.ev_pgen!=pool_gen_now?3:m.ev_lost!=bev::lost?4:m.cov_im.size()!=POOL?5:6];
+                        m.cov.clear();m.cov_im.assign(POOL,nullptr);m.vcls.assign(POOL,0);m.vol.clear();   // the scan below classifies every id
+                        m.ev_cur=bev::base+bev::log.size();m.ev_epoch=images_epoch;m.ev_live=live_gen;m.ev_pgen=pool_gen_now;m.ev_lost=bev::lost;m.ev_valid=true;evt=true;}}
+                if(!replayed && !skip){
+                for(size_t i=phase;i<m.nn_list.size();i+=slices){const uint32_t id=m.nn_list[i];if(!m.nn[id])continue;++rc_examined;if(quiet(id)){++recheck_quiet;if(evt)reclass(id);continue;}
+                    const RegisteredTexture *rec=m.tex[0][id].record?m.tex[0][id].record:m.tex[1][id].record;visit(id,rec?rec:lookup(id));track(id);++rc_visited;}
                 if(phase==slices-1){size_t w=0;for(size_t i=0;i<m.nn_list.size();i++){const uint32_t id=m.nn_list[i];if(m.nn[id])m.nn_list[w++]=id;}m.nn_list.resize(w);}}
+                if(!skip){rc_ns+=timing_clock()-rc_t0;++rc_passes;}
+                evt=m.ev_valid && m.cov_im.size()==POOL;}
             // (also after a sliced per-frame check: it visits only part of the list, the rest still needs its layouts)
             if(fresh){  // every submission: images a pass left in another layout (render targets sampled through the pools) go back
                              // to GENERAL in this command buffer, as visit's get_image did (without it: black lighting buffers, 29.10)
@@ -4760,6 +4856,11 @@ void sync(VkCommandBuffer cmd,bool compute){
     if(syncs<=4 || (syncs&255)==0)xbg_logf("NVN bindless sync #%llu (full walks %llu: views %llu table %llu erased-log %llu n %llu reg-log %llu created-log %llu first %llu; incremental %llu) slot=%u writes=%zu (tex total %llu, samplers total %llu, shape-less %llu, dead %llu, lazy-null %llu, fast %llu, quiet %llu) tex_pool=%d samp_pool=%d registered=%zu/%zu %.2f ms (all syncs %.1f ms); ubo handles %llu (unreadable %llu, unregistered %llu) ssbo %llu (size from ubo %llu, pool rest %llu, null %llu); unmapped guest reads %llu",
         (unsigned long long)syncs,(unsigned long long)full_walks,(unsigned long long)why_walk[0],(unsigned long long)why_walk[1],(unsigned long long)why_walk[2],(unsigned long long)why_walk[3],(unsigned long long)why_walk[4],(unsigned long long)why_walk[5],(unsigned long long)why_walk[6],(unsigned long long)inc_syncs,slot_index,writes.size(),(unsigned long long)tex_writes,(unsigned long long)samp_writes,(unsigned long long)shape_null,(unsigned long long)dead,(unsigned long long)lazy_null,(unsigned long long)visit_fast,(unsigned long long)recheck_quiet,state.texture_pool.n,state.sampler_pool.n,tt->size(),stab->size(),dt/1e6,walk_ns/1e6,
         (unsigned long long)handle_reads,(unsigned long long)handle_misses,(unsigned long long)unregistered,(unsigned long long)ssbo_reads,(unsigned long long)ssbo_from_ubo,(unsigned long long)ssbo_from_pool,(unsigned long long)ssbo_null,(unsigned long long)guest_dead);
+    if(syncs<=4 || (syncs&255)==0){const Mirror &em=mirror[slot_index];const double ps=rc_passes?double(rc_passes):1.0;
+        xbg_logf("NVN bindless recheck events=%d: %llu passes, %.3f ms/pass (%.1f ms total, drain %.2f ms), ids looked at %.0f/pass (event replay %llu + volatile %llu + full scan %llu; volatile skipped %llu; full scan examined %llu ids); event passes %llu, rebuilds %llu, back-offs %llu (why: invalid %llu epoch %llu live %llu pool %llu lost %llu size %llu other %llu); ring events %llu -> %llu images (unknown %llu, lost %llu); not coverable at a look: sparse %llu, tracked-but-unsafe %llu, untracked %llu; this mirror: valid %d, %zu covered images, %zu volatile ids",
+            int(bev::on()),(unsigned long long)rc_passes,rc_ns/1e6/ps,rc_ns/1e6,ev_drain_ns/1e6,double(ev_replay+ev_vol+rc_visited)/ps,(unsigned long long)ev_replay,(unsigned long long)ev_vol,(unsigned long long)rc_visited,(unsigned long long)ev_volq,(unsigned long long)rc_examined,
+            (unsigned long long)ev_passes,(unsigned long long)ev_rebuilds,(unsigned long long)ev_backoffs,(unsigned long long)ev_why[0],(unsigned long long)ev_why[1],(unsigned long long)ev_why[2],(unsigned long long)ev_why[3],(unsigned long long)ev_why[4],(unsigned long long)ev_why[5],(unsigned long long)ev_why[6],
+            (unsigned long long)ev_events,(unsigned long long)ev_images,(unsigned long long)ev_unknown,(unsigned long long)bev::lost,(unsigned long long)ev_cov_fail[0],(unsigned long long)ev_cov_fail[1],(unsigned long long)ev_cov_fail[2],int(em.ev_valid),em.cov.size(),em.vol.size());}
     if(syncs<=4 || (syncs&255)==0)xbg_logf("NVN bindless native index builds=%llu changed_ids=%llu fallback_selects=%llu bytes=%zu",
         (unsigned long long)registration_index.builds,(unsigned long long)registration_index.updates,(unsigned long long)registration_index.fallbacks,registration_index.bytes());
 }
@@ -6063,7 +6164,7 @@ void copy_texture_buffer(const p_copy_b2t &request,bool to_buffer){preflight_cpu
         XbgBcCopyRows plan{};need(xbg_bc_copy_rows(p.r.width,p.r.height,p.r.depth,bpb,state.copy_stride,state.copy_image_stride,&plan)==0,"Invalid BC copy row/image stride/extent");
         need(p.src<=UINT64_MAX-plan.guest_bytes,"BC copy address overflow");
         if(!to_buffer && !im.gpu_written && !(p.tex->d.flags&0x10)){cpu_access(p.src,plan.guest_bytes,9);invalidate_cpu_range(uint64_t(uintptr_t(p.tex->mem)),p.tex->L.size);
-            if(guest_texture_write(p.tex,level,layer,p.r,reinterpret_cast<const uint8_t*>(p.src),plan.row,plan.image)){im.uploaded=false;im.checked_submission=UINT64_MAX;return;}}
+            if(guest_texture_write(p.tex,level,layer,p.r,reinterpret_cast<const uint8_t*>(p.src),plan.row,plan.image)){im.uploaded=false;im.checked_submission=UINT64_MAX;BEV_NOTE(im);return;}}
         std::vector<uint8_t> packed;
         if(!to_buffer){
             cpu_access(p.src,plan.guest_bytes,9);
@@ -6092,7 +6193,7 @@ void copy_texture_buffer(const p_copy_b2t &request,bool to_buffer){preflight_cpu
         need(p.src<=UINT64_MAX-source_bytes,"BC copy address overflow");
         size_t bytes=size_t(p.r.width)*p.r.height*p.r.depth*im.bpp;
         if(!im.gpu_written && !(p.tex->d.flags&0x10)){invalidate_cpu_range(uint64_t(uintptr_t(p.tex->mem)),p.tex->L.size);
-            if(guest_texture_write(p.tex,level,layer,p.r,reinterpret_cast<const uint8_t*>(p.src),row,image)){im.uploaded=false;im.checked_submission=UINT64_MAX;return;}}
+            if(guest_texture_write(p.tex,level,layer,p.r,reinterpret_cast<const uint8_t*>(p.src),row,image)){im.uploaded=false;im.checked_submission=UINT64_MAX;BEV_NOTE(im);return;}}
         need(bytes<=256ull*1024*1024,"Decoded BC staging exceeds memory bound");std::vector<uint8_t> decoded(bytes);
         int result=xbg_decode_bc_linear(p.tex->d.format,p.r.width,p.r.height,p.r.depth,reinterpret_cast<const void*>(p.src),source_bytes,row,image,decoded.data(),decoded.size());
         if(result)xbg_fatalf("NVN BC staging decode failed format=%#x level=%u result=%d",p.tex->d.format,level,result);
@@ -6105,7 +6206,7 @@ void copy_texture_buffer(const p_copy_b2t &request,bool to_buffer){preflight_cpu
     need(nvn_copy_pitch(p.r.width,p.r.height,p.r.depth,1,1,im.bpp,state.copy_stride,state.copy_image_stride,&row,&image,&n) && n<=256ull*1024*1024,"Invalid or oversized color copy stride/extent");
     need(p.src<=UINT64_MAX-n,"Color copy address overflow");
     if(!to_buffer && !im.gpu_written && !(p.tex->d.flags&0x10)){invalidate_cpu_range(uint64_t(uintptr_t(p.tex->mem)),p.tex->L.size);
-        if(guest_texture_write(p.tex,level,layer,p.r,reinterpret_cast<const uint8_t*>(p.src),row,image)){im.uploaded=false;im.checked_submission=UINT64_MAX;return;}}
+        if(guest_texture_write(p.tex,level,layer,p.r,reinterpret_cast<const uint8_t*>(p.src),row,image)){im.uploaded=false;im.checked_submission=UINT64_MAX;BEV_NOTE(im);return;}}
     size_t slice_alignment=4;while(slice_alignment%im.bpp)slice_alignment+=4;
     size_t staging_row=size_t(p.r.width)*im.bpp;
     size_t staging_image=((staging_row*size_t(p.r.height)+slice_alignment-1)/slice_alignment)*slice_alignment,staging_bytes=staging_image*size_t(p.r.depth);
