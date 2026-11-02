@@ -5572,7 +5572,7 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
                         if(from_ubo && buffer_offset%properties.limits.minStorageBufferOffsetAlignment){static unsigned told=0;const bool w=shader.storage_writes.count(b.binding)!=0;
                             if(told++<16)xbg_logf("NVN bindless ssbo %#llx+%llu at unaligned offset %zu of a merged range: own %s copy (shader %s binding %u)",(unsigned long long)r.address,(unsigned long long)r.size,buffer_offset,w?"written":"read-only",shader.key.c_str(),b.binding);
                             if(w){cpu_access(r.address,r.size,3);buffer=out.keep(readback_buffer(size_t(r.size),reinterpret_cast<void*>(r.address),size_t(r.size)));out.written.push_back({{r.address,r.size},buffer});}
-                            else{snap_no_sync=true;buffer=out.keep(snapshot(r.address,size_t(r.size),properties.limits.minStorageBufferOffsetAlignment));snap_no_sync=false;}buffer_offset=0;}
+                            else{desc_memo_nopersist=true;snap_no_sync=true;buffer=out.keep(snapshot(r.address,size_t(r.size),properties.limits.minStorageBufferOffsetAlignment));snap_no_sync=false;}buffer_offset=0;}   // [ETERNAL] A3 review: this own copy is not in out.storage (no re-snapshot on a hit) and may be a per-frame stream copy: such a set is never persistent
 #endif
                         need(buffer_offset%properties.limits.minStorageBufferOffsetAlignment==0,"NVN storage offset violates Vulkan alignment");}
                     else{copy=std::min<size_t>(copy,b.bytes?b.bytes:65536);n=uniform_range(copy);buffer=out.keep(uniform_snapshot(r.address,copy));}
