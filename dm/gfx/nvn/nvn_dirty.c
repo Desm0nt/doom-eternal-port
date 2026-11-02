@@ -102,6 +102,43 @@ static int busy_wait(range_t *r, uintptr_t p) {
     }
     return 1;
 }
+// [ETERNAL] bindless-events: ring of host ranges whose protection a game/host write has opened (so their gen moved). The translation
+// thread reads it once per presented frame and visits only the images that overlap (xbg_game.cpp bindless::sync) instead of asking
+// every mirrored texture. Lock-free and signal-safe (publishing runs inside the fault handler): a writer claims an index with one
+// fetch_add and publishes the slot last (seq = index + 1); a reader that finds the slot overwritten reports the loss (-1) and the
+// caller falls back to its full scan. Published AFTER the pages' gen moved and BEFORE the faulting write re-executes / the host
+// write begins, so a write that has happened is always either in the ring or newer than the stamp a visitor compares with.
+#define EV_CAP 16384   // power of 2; ~4.5 fault events a frame in a level, ~40k during a level load (loss = one full scan)
+typedef struct { _Atomic uint64_t seq; _Atomic uintptr_t lo; _Atomic size_t len; } ev_slot;
+static ev_slot g_ev[EV_CAP];
+static _Atomic uint64_t g_ev_head;
+void nvn_dirty_event_publish(const void *addr, size_t len) {
+    uint64_t i = atomic_fetch_add_explicit(&g_ev_head, 1, memory_order_relaxed);
+    ev_slot *e = &g_ev[i & (EV_CAP - 1)];
+    atomic_store_explicit(&e->seq, 0, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&e->lo, (uintptr_t)addr, memory_order_relaxed); atomic_store_explicit(&e->len, len, memory_order_relaxed);
+    atomic_store_explicit(&e->seq, i + 1, memory_order_release);
+}
+uint64_t nvn_dirty_event_head(void) { return atomic_load(&g_ev_head); }
+// Reads events [*cursor, head) into out[0..max): returns how many (the cursor advances past them); -1: some were overwritten (or torn)
+// before they were read - *cursor is set to the head and the caller must treat everything as changed. A slot whose writer is still
+// publishing is waited for briefly, then left for the next call: its write has not happened yet (publishing precedes the write).
+int nvn_dirty_event_read(uint64_t *cursor, nvn_dirty_ev *out, int max) {
+    uint64_t head = atomic_load(&g_ev_head), c = *cursor;
+    if (c > head) { *cursor = head; return -1; }
+    if (head - c > EV_CAP) { *cursor = head; return -1; }
+    int n = 0;
+    while (c < head && n < max) {
+        ev_slot *e = &g_ev[c & (EV_CAP - 1)]; uint64_t s; unsigned spin = 0;
+        for (;;) { s = atomic_load_explicit(&e->seq, memory_order_acquire); if (s == c + 1) break; if (s > c + 1) { *cursor = head; return -1; } if (++spin > 20000) { *cursor = c; return n; } }
+        uintptr_t lo = atomic_load_explicit(&e->lo, memory_order_relaxed); size_t len = atomic_load_explicit(&e->len, memory_order_relaxed);
+        atomic_thread_fence(memory_order_acquire);
+        if (atomic_load_explicit(&e->seq, memory_order_relaxed) != c + 1) { *cursor = head; return -1; }
+        out[n].lo = lo; out[n].len = len; n++; c++;
+    }
+    *cursor = c; return n;
+}
 static _Atomic int g_find_hint;   // [ETERNAL] last range found: most lookups hit the same pool again (signal-safe: atomics only)
 static range_t *find(uintptr_t a) {
     int n = atomic_load(&g_nr), h = atomic_load_explicit(&g_find_hint, memory_order_relaxed);
@@ -119,7 +156,7 @@ static range_t *find(uintptr_t a) {
 static int unprotect_run(range_t *r, uintptr_t lo, uintptr_t hi) {
     if (mp(r->base + (lo << g_shift), (hi - lo) << g_shift, PROT_READ | PROT_WRITE)) {
         if (mp(r->base, r->end - r->base, PROT_READ | PROT_WRITE)) { for (uintptr_t k = lo; k < hi; k++) atomic_store(&r->state[k], PG_PROT); return 0; }
-        atomic_store(&r->broken, 1);
+        atomic_store(&r->broken, 1); nvn_dirty_event_publish((void *)r->base, r->end - r->base);   // [ETERNAL] bindless-events: the whole range stops being event-safe
     }
     uint64_t g = atomic_fetch_add(&g_now, 1) + 1;
     for (uintptr_t k = lo; k < hi; k++) { atomic_store(&r->gen[k], g); atomic_store(&r->state[k], PG_NONE); }
@@ -136,7 +173,9 @@ static int unprotect_fault(range_t *r, uintptr_t p) {
     uintptr_t np = (r->end - r->base) >> g_shift, b0 = p & ~(g_blk - 1), b1 = b0 + g_blk < np ? b0 + g_blk : np, lo = p, hi = p + 1;
     while (lo > b0) { uint8_t st = PG_PROT; if (!atomic_compare_exchange_strong(&r->state[lo - 1], &st, PG_BUSY)) break; lo--; }
     while (hi < b1) { uint8_t st = PG_PROT; if (!atomic_compare_exchange_strong(&r->state[hi], &st, PG_BUSY)) break; hi++; }
-    return unprotect_run(r, lo, hi);
+    int ok = unprotect_run(r, lo, hi);
+    if (ok) nvn_dirty_event_publish((void *)(r->base + (lo << g_shift)), (hi - lo) << g_shift);   // [ETERNAL] bindless-events
+    return ok;
 }
 static int on_fault(void *addr, int is_write, void *uc) {
     (void)uc;
@@ -156,12 +195,13 @@ static void prep_write(void *addr, size_t len) {
     while (len && a < e) {
         range_t *r = find(a);
         if (!r) { a = (a + g_pg) & ~(g_pg - 1); continue; }
-        uintptr_t stop = e < r->end ? e : r->end;
+        uintptr_t stop = e < r->end ? e : r->end; int opened = 0;
         for (uintptr_t p = (a - r->base) >> g_shift, q = (stop - 1 - r->base) >> g_shift; p <= q; p++) {
             for (;;) { uint8_t st = PG_PROT;   // 见 BUSY 等完要重看：对方可能是在设只读，等完这页是 PROT，照样得解 | After waiting out BUSY, look again: the other side may have been setting read-only, in which case the page is PROT after the wait and still has to be unprotected
-                if (atomic_compare_exchange_strong(&r->state[p], &st, PG_BUSY)) { if (unprotect_page(r, p)) atomic_fetch_add(&g_preps, 1); break; }   // [ETERNAL] still read-only after a failure: the host write gets EFAULT (reported once)
+                if (atomic_compare_exchange_strong(&r->state[p], &st, PG_BUSY)) { if (unprotect_page(r, p)) { atomic_fetch_add(&g_preps, 1); opened = 1; } break; }   // [ETERNAL] still read-only after a failure: the host write gets EFAULT (reported once)
                 if (st != PG_BUSY || !busy_wait(r, p)) break; }
         }
+        if (opened) nvn_dirty_event_publish((void *)a, stop - a);   // [ETERNAL] bindless-events: before the host write that follows
         a = stop;
     }
 }
@@ -230,6 +270,10 @@ void nvn_dirty_remove_range(const void *mem) {
 int nvn_dirty_tracked(const void *addr, size_t len) {
     range_t *r = find((uintptr_t)addr); return r && (uintptr_t)addr + len <= r->end;
 }
+// [ETERNAL] bindless-events: tracked and not broken = every write that opens one of its pages is announced in the event ring
+int nvn_dirty_event_safe(const void *addr, size_t len) {
+    range_t *r = find((uintptr_t)addr); return r && (uintptr_t)addr + len <= r->end && !atomic_load(&r->broken);
+}
 // 设只读：先把页标成 BUSY，mprotect 落地后才标 PROT（次序与不变式见文件头的状态说明）
 // Set read-only: mark the page BUSY first, and mark it PROT only after mprotect has landed (for the order and the invariant see the state notes at the top of the file)
 void nvn_dirty_protect(const void *addr, size_t len) {
@@ -248,7 +292,7 @@ void nvn_dirty_protect(const void *addr, size_t len) {
         if (took && !open) { run = i; open = 1; }
         // [ETERNAL] A failed read-only mprotect leaves the run writable: its pages go back to NONE (the invariant holds) and the range
         // becomes broken, so writes there that never fault cannot leave stale content behind (nvn_dirty_since reports it written).
-        if (!took && open) { int bad = mp(r->base + (run << g_shift), (i - run) << g_shift, PROT_READ); if (bad) atomic_store(&r->broken, 1);
+        if (!took && open) { int bad = mp(r->base + (run << g_shift), (i - run) << g_shift, PROT_READ); if (bad) { atomic_store(&r->broken, 1); nvn_dirty_event_publish((void *)r->base, r->end - r->base); }   // [ETERNAL] bindless-events
                              for (uintptr_t k = run; k < i; k++) atomic_store(&r->state[k], bad ? PG_NONE : PG_PROT); open = 0; }
     }
 }

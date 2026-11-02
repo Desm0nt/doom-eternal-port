@@ -2497,7 +2497,8 @@ enum { VPT_LEAF = 512 };                               // a page-table leaf cove
 #define VP_MAX_HOST (64ull << 30)                      // host range reserved per virtual pool at most (address space only)
 typedef struct { const uint8_t *phys; uint64_t gen; uint32_t alias; } vpte;   // alias: the host page is the physical page (else a copy)
 struct vpool { pool_t *pool; uint8_t *base; uint64_t len, size, nleaf, top; vpte **pt; };   // len: host range; size: the pool's
-struct pshare { const pool_t *pool; uint8_t *mem; uint64_t size; int fd; };                  // a physical pool on a memfd
+struct pshare { const pool_t *pool; uint8_t *mem; uint64_t size; int fd; uint64_t *rev; };   // a physical pool on a memfd; rev: see rev_set (bindless-events)
+static void rev_clear(const uint8_t *phys, uint64_t vp);   // [ETERNAL] bindless-events reverse map, below
 static struct vpool **g_vp; static int g_nvp, g_cvp;   // under g_vp_mu
 static struct pshare *g_ps; static int g_nps, g_cps;
 static pthread_mutex_t g_vp_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -2545,6 +2546,9 @@ static void vpool_fini(pool_t *o) {
         LOG("【红】virtual pool %p finalize: cannot reset its host range (errno %d)", (void *)o, errno);
     uint64_t r = atomic_fetch_add(&g_vp_retired, v->len) + v->len;
     LOG("[nvn] virtual pool %p finalized: host range %p+%#llx reset and kept reserved (%.1f GB retired)", (void *)o, v->base, (unsigned long long)v->len, (double)r / (1 << 30));
+    pthread_mutex_lock(&g_vp_mu);   // [ETERNAL] bindless-events: its pages stop being users of their physical pages
+    for (uint64_t l = 0; l < v->nleaf; l++) if (v->pt[l]) for (uint64_t k = 0; k < VPT_LEAF; k++) if (v->pt[l][k].phys) rev_clear(v->pt[l][k].phys, ((uint64_t)(uintptr_t)v->base + (l << 21) + (k << 12)) >> 12);
+    pthread_mutex_unlock(&g_vp_mu);
     for (uint64_t l = 0; l < v->nleaf; l++) free(v->pt[l]);
     free(v->pt); free(v); o->mem = NULL;
 }
@@ -2567,7 +2571,7 @@ static void phys_share(pool_t *o) {
     { extern void dm_alias_mark_shared(const void *p, size_t n); dm_alias_mark_shared(o->mem, o->size); }   // UnmapPhysicalMemory keeps it shared
     pthread_mutex_lock(&g_vp_mu);
     if (g_nps == g_cps && !(g_ps = realloc(g_ps, (size_t)(g_cps = g_cps ? 2 * g_cps : 64) * sizeof *g_ps))) die("physical pool table allocation failed");
-    g_ps[g_nps++] = (struct pshare){o, o->mem, o->size, fd};
+    g_ps[g_nps++] = (struct pshare){o, o->mem, o->size, fd, calloc((size_t)(o->size >> 12), sizeof(uint64_t))};   // [ETERNAL] rev: zero pages, committed only where pages get mapped
     int nps = g_nps;
     pthread_mutex_unlock(&g_vp_mu);
     static _Atomic unsigned told; if (atomic_fetch_add(&told, 1) < 16)
@@ -2576,7 +2580,7 @@ static void phys_share(pool_t *o) {
 static void phys_unshare(const pool_t *o) {   // the guest keeps the storage (still the shared pages, same bytes); only the fd goes
     pthread_mutex_lock(&g_vp_mu);
     int found = 0;
-    for (int i = 0; i < g_nps; i++) if (g_ps[i].pool == o && g_ps[i].mem == o->mem) { close(g_ps[i].fd); g_ps[i] = g_ps[--g_nps]; found = 1; break; }
+    for (int i = 0; i < g_nps; i++) if (g_ps[i].pool == o && g_ps[i].mem == o->mem) { close(g_ps[i].fd); free(g_ps[i].rev); g_ps[i] = g_ps[--g_nps]; found = 1; break; }
     pthread_mutex_unlock(&g_vp_mu);
     // [ETERNAL] the pages are ordinary guest memory again: the next UnmapPhysicalMemory detaches them (fresh private pages)
     if (found) { extern void dm_alias_unmark_shared(const void *p, size_t n); dm_alias_unmark_shared(o->mem, o->size); }
@@ -2596,14 +2600,44 @@ static int ps_find(const uint8_t *a, uint64_t n, int *fd, uint64_t *off) {   // 
 }
 // Page table of a virtual pool (see above). Caller holds g_vp_mu
 static const vpte *vpt_get(const struct vpool *v, uint64_t o) { const vpte *l = v->pt[o >> 21]; return l ? &l[(o >> 12) & (VPT_LEAF - 1)] : NULL; }
+// [ETERNAL] bindless-events: reverse of the page table, per physical page of a memfd-backed physical pool: the (up to two) virtual host
+// pages that map it, as page number + 1 in 29-bit fields (a | b << 29), bit 63 = a third mapping was dropped (unknown users). The
+// translation thread turns "the CPU wrote physical page P" into the textures that sample it (nvn_sparse_phys_users) instead of asking
+// every texture of a virtual pool whether it changed (nvn_sparse_since). Caller holds g_vp_mu.
+#define REV_MASK ((1ull << 29) - 1)
+#define REV_OVF (1ull << 63)
+static uint64_t *rev_slot(const uint8_t *p) {
+    static int last;
+    if (last < g_nps && p >= g_ps[last].mem && (uint64_t)(p - g_ps[last].mem) < g_ps[last].size) return g_ps[last].rev ? g_ps[last].rev + ((uint64_t)(p - g_ps[last].mem) >> 12) : NULL;
+    for (int i = 0; i < g_nps; i++) if (p >= g_ps[i].mem && (uint64_t)(p - g_ps[i].mem) < g_ps[i].size) { last = i; return g_ps[i].rev ? g_ps[i].rev + ((uint64_t)(p - g_ps[i].mem) >> 12) : NULL; }
+    return NULL;
+}
+static int rev_has(uint64_t e, uint64_t vp) { return vp + 1 <= REV_MASK && ((e & REV_MASK) == vp + 1 || ((e >> 29) & REV_MASK) == vp + 1); }
+static void rev_set(const uint8_t *phys, uint64_t vp) {
+    uint64_t *s = rev_slot(phys); if (!s) return;
+    if (vp + 1 > REV_MASK) { *s |= REV_OVF; return; }
+    if (rev_has(*s, vp)) return;
+    if (!(*s & REV_MASK)) *s |= vp + 1; else if (!((*s >> 29) & REV_MASK)) *s |= (vp + 1) << 29; else *s |= REV_OVF;
+}
+static void rev_clear(const uint8_t *phys, uint64_t vp) {
+    uint64_t *s = rev_slot(phys); if (!s || vp + 1 > REV_MASK) return;
+    uint64_t a = *s & REV_MASK, b = (*s >> 29) & REV_MASK;
+    if (a == vp + 1) a = b, b = 0; else if (b == vp + 1) b = 0; else return;
+    *s = (*s & REV_OVF) | a | (b << 29);
+}
 static void vpt_set(struct vpool *v, uint64_t voff, uint64_t size, const uint8_t *phys, uint32_t alias) {
     uint64_t gen = atomic_fetch_add(&g_vp_gen, 1) + 1;
     for (uint64_t o = 0; o < size; o += 0x1000) {
         vpte **l = &v->pt[(voff + o) >> 21];
         if (!*l && !phys) continue;   // never mapped: stays unmapped
         if (!*l && !(*l = calloc(VPT_LEAF, sizeof **l))) die("sparse pool page table allocation failed");
-        (*l)[((voff + o) >> 12) & (VPT_LEAF - 1)] = (vpte){phys ? phys + o : NULL, gen, alias};
+        vpte *e = &(*l)[((voff + o) >> 12) & (VPT_LEAF - 1)]; const uint64_t vp = ((uint64_t)(uintptr_t)v->base + voff + o) >> 12;
+        if (e->phys) rev_clear(e->phys, vp);
+        *e = (vpte){phys ? phys + o : NULL, gen, alias};
+        if (phys) rev_set(phys + o, vp);
     }
+    // [ETERNAL] bindless-events: textures in this virtual range may read other bytes now (the mapping generation moved)
+    if (size && voff < v->len) nvn_dirty_event_publish(v->base + voff, size < v->len - voff ? size : v->len - voff);
 }
 static int zero_pages(uint8_t *to, uint64_t n) {   // fresh zero pages over [to, to+n) of a host range (drops an alias there)
     { extern void dm_hostwrite_log(uint64_t a, uint64_t n, uint32_t kind); dm_hostwrite_log((uint64_t)(uintptr_t)to, n, 4); }
@@ -2694,6 +2728,48 @@ static int run_written(const uint8_t *p, uint64_t n, uint64_t stamp) { return nv
 static int run_protect(const uint8_t *p, uint64_t n, uint64_t unused) { (void)unused; nvn_dirty_protect(p, n); return 0; }
 int nvn_sparse_since(const void *a, uint64_t n, uint64_t gen, uint64_t stamp) { return vpt_walk(a, n, gen, run_written, stamp); }
 void nvn_sparse_protect(const void *a, uint64_t n) { vpt_walk(a, n, ~0ull, run_protect, 0); }
+// [ETERNAL] bindless-events. The virtual host ranges (out[i][0], out[i][1] = address, bytes) that map physical pages of [p, p+n):
+// the count, or -1 when it is not known (a page with three users, or more than cap ranges): the caller then treats all textures of
+// virtual pools as changed. Pages outside every memfd-backed physical pool have no users.
+int nvn_sparse_phys_users(const void *pp, uint64_t n, uint64_t (*out)[2], int cap) {
+    int cnt = 0, rc = 0; const uint64_t lo = (uint64_t)(uintptr_t)pp & ~0xFFFull, hi = (uint64_t)(uintptr_t)pp + n;
+    pthread_mutex_lock(&g_vp_mu);
+    // only the part inside each physical pool is walked: an event can name a huge virtual range (a whole pool mapped / unmapped), which no pool holds
+    for (int i = 0; i < g_nps && !rc; i++) {
+        const uint64_t b = (uint64_t)(uintptr_t)g_ps[i].mem, e = b + g_ps[i].size;
+        if (!g_ps[i].rev || hi <= b || e <= lo) continue;
+        for (uint64_t a = lo > b ? lo : b; a < hi && a < e && !rc; a += 0x1000) {
+            const uint64_t *s = g_ps[i].rev + ((a - b) >> 12); if (!*s) continue;
+            if (*s & REV_OVF) { rc = -1; break; }
+            for (int k = 0; k < 2; k++) {
+                uint64_t vp = (*s >> (29 * k)) & REV_MASK; if (!vp) continue;
+                uint64_t va = (vp - 1) << 12;
+                if (cnt && out[cnt - 1][0] + out[cnt - 1][1] == va) { out[cnt - 1][1] += 0x1000; continue; }
+                if (cnt >= cap) { rc = -1; break; }
+                out[cnt][0] = va; out[cnt][1] = 0x1000; cnt++;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_vp_mu); return rc ? rc : cnt;
+}
+// [ETERNAL] bindless-events. Every mapped page behind the texture [a, a+n) of a virtual pool is reachable from its physical page (the
+// reverse map names it) and dirty-tracked without a broken range: a CPU write to it reaches the event ring and the texture is found
+// again from it. Unmapped pages need nothing (a mapping change publishes an event of its own).
+int nvn_sparse_cov(const void *ap, uint64_t n) {
+    uint64_t a = (uint64_t)(uintptr_t)ap; int ok = 1;
+    pthread_mutex_lock(&g_vp_mu); struct vpool *v = vp_at(a);
+    if (!v) { pthread_mutex_unlock(&g_vp_mu); return 0; }
+    uint64_t o = a - (uint64_t)(uintptr_t)v->base;
+    if (o + n > v->len || o + n > v->size) ok = 0;
+    for (uint64_t at = o & ~0xFFFull; ok && at < o + n; at += 0x1000) {
+        const vpte *e = vpt_get(v, at);
+        if (!e) { at |= (2u << 20) - 1; at -= 0xFFF; continue; }   // a leaf never mapped: skip its 2 MB
+        if (!e->phys) continue;
+        const uint64_t *s = rev_slot(e->phys);
+        ok = s && rev_has(*s, (uint64_t)(uintptr_t)(v->base + at) >> 12) && nvn_dirty_event_safe(e->phys, 0x1000);
+    }
+    pthread_mutex_unlock(&g_vp_mu); return ok;
+}
 uint64_t nvn_sparse_refresh(const void *ap, uint64_t n) {   // copied (not aliased) pages of [a, a+n) re-read from their physical pages -> bytes copied
     uint64_t a = (uint64_t)(uintptr_t)ap, done = 0;
     pthread_mutex_lock(&g_vp_mu); struct vpool *v = vp_at(a);
