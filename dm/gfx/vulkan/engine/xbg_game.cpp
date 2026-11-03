@@ -796,7 +796,7 @@ namespace vkrec {
 int mode=0;bool on=false;   // on: the slot being recorded goes through packets (decided when a slot starts recording: A/B target recthread)
 enum Op:uint32_t{K_SKIP,K_BEGIN,K_END,K_SUBMIT,K_BARRIER,K_BEGIN_QUERY,K_END_QUERY,K_BEGIN_RP,K_END_RP,K_RESET_QP,K_TIMESTAMP,K_COPY_QP,K_COPY_BUF,
     K_COPY_B2I,K_COPY_I2B,K_COPY_IMG,K_BLIT,K_CLEAR_COLOR,K_CLEAR_DS,K_CLEAR_ATT,K_BIND_PIPE,K_BIND_SETS,K_VIEWPORT,K_SCISSOR,K_BIND_VB,K_BIND_IB,K_DRAW_IDX_IND,
-    K_DRAW_IND,K_DRAW_IDX,K_DRAW,K_DISPATCH,K_DISPATCH_IND,K_PUSH,K_RESOLVE,K_DRAW_IDX_IND_CNT,K_DRAW_IND_CNT,K_COND_BEGIN,K_COND_END,K_N};
+    K_DRAW_IND,K_DRAW_IDX,K_DRAW,K_DISPATCH,K_DISPATCH_IND,K_PUSH,K_RESOLVE,K_DRAW_IDX_IND_CNT,K_DRAW_IND_CNT,K_COND_BEGIN,K_COND_END,K_FILL_BUF,K_N};
 enum Why{W_SLOT,W_ALLOC,W_BIG,W_PNEXT,W_PRESENT,W_FINISH,W_SHUTDOWN,W_SPARSE,W_N};   // drains (NVN PERF rec sync_by=slot/alloc/big/pnext/present/finish/shutdown; [ETERNAL] sparse: zcv::flush, on the NVN PERF zcv line)
 struct Hdr{uint32_t op,bytes;VkCommandBuffer cmd;};   // bytes: the whole packet, a multiple of 16
 struct PQuery{VkQueryPool pool;uint32_t a,b;};struct PTimestamp{VkQueryPool pool;uint32_t stage,query;};
@@ -813,7 +813,8 @@ struct PDrawIdx{uint32_t ic,inst,fi;int32_t vo;uint32_t finst,pad;};struct PDraw
 struct PDispatchInd{VkBuffer b;VkDeviceSize off;};struct PPush{VkPipelineLayout l;uint32_t stages,off,size,pad;};
 struct PDrawCnt{void *pfn;VkBuffer b;VkDeviceSize off;VkBuffer cb;VkDeviceSize coff;uint32_t max,stride;};
 struct PSubmit{VkFence fence;uint64_t ticket;VkCommandBuffer cbs[2];uint32_t n,pad;};
-struct PCond{void *pfn;VkBuffer b;VkDeviceSize off;uint32_t flags,pad;};   // vkCmdBegin/EndConditionalRenderingEXT through the device function pointer (pfn)
+struct PCond{void *pfn;VkBuffer b;VkDeviceSize off;uint32_t flags,pad;};
+struct PFill{VkBuffer b;VkDeviceSize off,size;uint32_t data,pad;};   // [ETERNAL nx2b] vkCmdFillBuffer   // vkCmdBegin/EndConditionalRenderingEXT through the device function pointer (pfn)
 static_assert(sizeof(Hdr)==16 && sizeof(PBarrier)%8==0 && sizeof(PBeginRP)%8==0 && sizeof(PCopyBuf)%8==0 && sizeof(PB2I)%8==0 && sizeof(PImg2)%8==0 && sizeof(PBindSets)%8==0 && sizeof(PCount2)%8==0,"vkrec payload alignment");
 uint8_t *ring=nullptr;uint64_t cap=0,mask=0;
 std::atomic<uint64_t> head{0},tail{0};   // byte positions, monotonic: published by the producer / executed by the consumer
@@ -882,6 +883,7 @@ void exec(const Hdr *h){
     case K_DRAW_IND_CNT:{const PDrawCnt &q=*reinterpret_cast<const PDrawCnt*>(p);reinterpret_cast<PFN_vkCmdDrawIndirectCountKHR>(q.pfn)(c,q.b,q.off,q.cb,q.coff,q.max,q.stride);break;}
     case K_COND_BEGIN:{const PCond &q=*reinterpret_cast<const PCond*>(p);VkConditionalRenderingBeginInfoEXT bi{VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT};bi.buffer=q.b;bi.offset=q.off;bi.flags=q.flags;reinterpret_cast<PFN_vkCmdBeginConditionalRenderingEXT>(q.pfn)(c,&bi);break;}
     case K_COND_END:{const PCond &q=*reinterpret_cast<const PCond*>(p);reinterpret_cast<PFN_vkCmdEndConditionalRenderingEXT>(q.pfn)(c);break;}
+    case K_FILL_BUF:{const PFill &q=*reinterpret_cast<const PFill*>(p);vkCmdFillBuffer(c,q.b,q.off,q.size,q.data);break;}
     default:fail(Op(h->op),-1);break;}
 }
 // Executes every published packet on the calling thread (dm-record, or the producer in =2).
@@ -1078,6 +1080,8 @@ inline void CmdDrawIndirectCount(Op op,void *pfn,VkCommandBuffer c,VkBuffer b,Vk
 // vkCmdBegin/EndConditionalRenderingEXT through the device function pointers condr looked up (the packet carries the pointer). Callers test vkrec::on first.
 inline void CmdCondBegin(void *pfn,VkCommandBuffer c,VkBuffer b,VkDeviceSize off){Tm tm;PCond &q=*reinterpret_cast<PCond*>(alloc(K_COND_BEGIN,c,sizeof(PCond)));q.pfn=pfn;q.b=b;q.off=off;q.flags=0;q.pad=0;commit();}
 inline void CmdCondEnd(void *pfn,VkCommandBuffer c){Tm tm;PCond &q=*reinterpret_cast<PCond*>(alloc(K_COND_END,c,sizeof(PCond)));q.pfn=pfn;q.b=VK_NULL_HANDLE;q.off=0;q.flags=0;q.pad=0;commit();}
+// [ETERNAL nx2b] vkCmdFillBuffer (crumbs: GPU progress markers; vkCmdUpdateBuffer is not among the vk_tramp entry points).
+inline void CmdFillBuffer(VkCommandBuffer c,VkBuffer b,VkDeviceSize off,VkDeviceSize size,uint32_t data){Tm tm;if(!on){vkCmdFillBuffer(c,b,off,size,data);return;}PFill &q=*reinterpret_cast<PFill*>(alloc(K_FILL_BUF,c,sizeof(PFill)));q.b=b;q.off=off;q.size=size;q.data=data;q.pad=0;commit();}
 #undef VKREC_DIRECT
 // NVN PERF rec, once per PERF window (f = frames, tf = frames timed by the CPU sampler); also reset at an A/B phase flip (window_reset).
 uint64_t b_busy=0,b_exec=0,b_wakes=0,b_submit=0,b_submits=0,b_subwaits=0,b_subwait_ns=0;
@@ -1096,6 +1100,106 @@ void report(int ab,double f,double tf){
         mode==1?busy-sync_ms-full_ms-subwait_ms:0.0,max_lag/1024.0,(unsigned long long)drifts.load(std::memory_order_relaxed),err.load());
     window_reset();
 }
+}
+// [ETERNAL nx2b] DM_GFX_CRUMBS (default 0; nx2android DM_VK_CRUMBS, gfx_vk_exec.c, MIT): GPU progress markers for VK_ERROR_DEVICE_LOST and long GPU stalls
+// (the lobby's intermittent device lost / freeze when the player model first appears; which of 30 reverted vs/gs, ETERNAL_PORT.md). Every render pass end, every
+// dispatch and every command-buffer end (slot submit, DM_GFX_PARTS part) is a marker: an execution barrier ALL_COMMANDS -> TRANSFER, then vkCmdFillBuffer writes the
+// marker's number into a host-visible word, so the word holds the last marker whose earlier work the GPU finished (one queue, in order). The host keeps a ring of
+// the segments between markers: slot serial, marker index in the slot, kind, draws, and up to 8 distinct shader-key triples (vs/gs/ps, cs for a dispatch). On a
+// fatal (device lost, fence timeout: every one goes through xbg_fatalf) and when the word stops moving for DM_GFX_CRUMBS_STALL_MS (default 2000, 0 off; a watch
+// thread polls it every 100 ms) while submitted markers are outstanding, "NVN crumbs" lines print the last finished segment and the in-flight ones after it: the
+// first in-flight segment holds the work the GPU is stuck in. Cost: one barrier + fill per pass / dispatch (NVN PERF crumbs marks=); the barrier ends the overlap of
+// consecutive passes, so A/B gpu_ms before leaving it on. DM_GFX_CRUMBS=2: dispatches and command-buffer ends only (passes unmarked, cheaper, coarser).
+namespace crumbs {
+int mode=-1;bool active=false;unsigned stall_ms=2000;VkBuffer buf{};VkDeviceMemory mem{};volatile uint32_t *word=nullptr;
+enum Kind:uint8_t{PASS,DISPATCH,END,PART};const char *kind_name(int k){return k==PASS?"pass end":k==DISPATCH?"dispatch":k==END?"submit end":"part end";}
+constexpr unsigned RING=2048,KEYS=8;
+struct Seg{uint32_t seq=0,idx=0,draws=0,n=0;uint64_t serial=0;uint8_t kind=0;uint64_t k[KEYS][3]{};};
+Seg ring[RING],cur;std::mutex mu;uint32_t next_seq=0,idx=0;uint64_t idx_serial=0;std::atomic<uint32_t> sub_seq{0};
+uint64_t marks=0,notes=0;std::atomic<uint64_t> reports{0};   // NVN PERF crumbs, per window (reports: whole run)
+void report(const char *why);
+void watch(){
+    pthread_setname_np(pthread_self(),"dm-crumbs");uint32_t last=~0u,told=~0u;uint64_t since=timing_clock();
+    for(;;){std::this_thread::sleep_for(std::chrono::milliseconds(100));if(!stall_ms)continue;
+        const uint32_t w=*word,s=sub_seq.load(std::memory_order_acquire);const uint64_t now=timing_clock();
+        if(w!=last || int32_t(s-w)<=0){last=w;since=now;continue;}
+        if(now-since>=uint64_t(stall_ms)*1000000ull && told!=w){told=w;report("GPU stall");}}
+}
+bool init(){
+    if(mode>=0)return active;
+    {const char *e=getenv("DM_GFX_CRUMBS");mode=e && *e?std::clamp(atoi(e),0,2):0;const char *t=getenv("DM_GFX_CRUMBS_STALL_MS");if(t && *t)stall_ms=unsigned(std::max(0,atoi(t)));}
+    if(mode){VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bi.size=256;bi.usage=VK_BUFFER_USAGE_TRANSFER_DST_BIT;bi.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
+        void *p=nullptr;VkMemoryRequirements rq{};VkResult r=vkCreateBuffer(cfg.device,&bi,nullptr,&buf);
+        if(!r){vkGetBufferMemoryRequirements(cfg.device,buf,&rq);VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};ai.allocationSize=rq.size;ai.memoryTypeIndex=memory_type(rq.memoryTypeBits,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            r=vkAllocateMemory(cfg.device,&ai,nullptr,&mem);if(!r)r=vkBindBufferMemory(cfg.device,buf,mem,0);if(!r)r=vkMapMemory(cfg.device,mem,0,VK_WHOLE_SIZE,0,&p);}
+        if(r || !p){xbg_logf("NVN crumbs: marker buffer not created (%d), DM_GFX_CRUMBS off",int(r));mode=0;}
+        else{word=static_cast<volatile uint32_t*>(p);word[0]=0;active=true;std::thread(watch).detach();}}
+    xbg_logf("NVN crumbs switches: crumbs=%d (DM_GFX_CRUMBS: 0 off, 1 pass ends + dispatches + buffer ends, 2 dispatches + buffer ends) stall_ms=%u (DM_GFX_CRUMBS_STALL_MS)",mode,stall_ms);
+    return active;
+}
+// A draw of the open segment: its shader keys (deduplicated; the last triple first, consecutive draws mostly repeat it).
+inline void note_draw(uint64_t vs,uint64_t gs,uint64_t ps){
+    ++cur.draws;++notes;if(cur.n && cur.k[cur.n-1][0]==vs && cur.k[cur.n-1][1]==gs && cur.k[cur.n-1][2]==ps)return;
+    for(uint32_t i=0;i+1<cur.n;i++)if(cur.k[i][0]==vs && cur.k[i][1]==gs && cur.k[i][2]==ps)return;
+    if(cur.n<KEYS){cur.k[cur.n][0]=vs;cur.k[cur.n][1]=gs;cur.k[cur.n][2]=ps;++cur.n;}
+}
+// Close the open segment with a marker in cmd (outside a render pass). cs: the dispatch's compute key (kept as the segment's last entry).
+void mark(VkCommandBuffer cmd,Kind kind,uint64_t cs=0){
+    if(!active || !cmd || (mode==2 && kind==PASS))return;
+    if(kind==DISPATCH){const uint32_t i=cur.n<KEYS?cur.n++:KEYS-1;cur.k[i][0]=cs;cur.k[i][1]=cur.k[i][2]=0;}
+    if(idx_serial!=slot_serial){idx_serial=slot_serial;idx=0;}
+    cur.seq=++next_seq;if(!cur.seq)cur.seq=++next_seq;cur.serial=slot_serial;cur.idx=idx++;cur.kind=kind;
+    {std::lock_guard<std::mutex> l(mu);ring[cur.seq%RING]=cur;}const uint32_t seq=cur.seq;cur=Seg{};
+    vkrec::CmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,0,nullptr);
+    vkrec::CmdFillBuffer(cmd,buf,0,4,seq);++marks;
+}
+// The markers recorded so far went to the queue (submit_slots, part_cut).
+inline void submitted(){if(active)sub_seq.store(next_seq,std::memory_order_release);}
+void print_seg(const Seg &g,const char *state){
+    char line[900];int at=snprintf(line,sizeof line,"NVN crumbs   #%u %s: slot serial %llu marker %u (%s) draws=%u shaders",g.seq,state,(unsigned long long)g.serial,g.idx,kind_name(g.kind),g.draws);
+    for(uint32_t i=0;i<g.n && at<int(sizeof line)-80;i++)at+=g.kind==DISPATCH && i==g.n-1?snprintf(line+at,sizeof line-at," cs=%016llx",(unsigned long long)g.k[i][0]):
+        snprintf(line+at,sizeof line-at," [vs=%016llx gs=%016llx ps=%016llx]",(unsigned long long)g.k[i][0],(unsigned long long)g.k[i][1],(unsigned long long)g.k[i][2]);
+    if(!g.n)snprintf(line+at,sizeof line-at," none");
+    vkrec::rlog("%s",line);
+}
+// Any thread (the watch thread, a fatal on any thread): the log callback directly (xbg_logf's timing is translation-thread state).
+void report(const char *why){
+    if(!active || !word)return;reports.fetch_add(1,std::memory_order_relaxed);
+    const uint32_t done=*word,sub=sub_seq.load(std::memory_order_acquire),rec=next_seq;
+    vkrec::rlog("NVN crumbs (%s): the GPU finished through marker %u; submitted through %u, recorded through %u (ring %u)",why,done,sub,rec,RING);
+    std::lock_guard<std::mutex> l(mu);
+    if(done && rec-done<RING && ring[done%RING].seq==done)print_seg(ring[done%RING],"finished last");
+    unsigned shown=0;for(uint32_t q=done+1;int32_t(rec-q)>=0 && shown<16;q++,shown++){const Seg &g=ring[q%RING];if(g.seq!=q)continue;
+        print_seg(g,int32_t(sub-q)>=0?(q==done+1?"IN FLIGHT (first unfinished)":"in flight"):"recorded, not submitted");}
+    if(int32_t(rec-done)>16)vkrec::rlog("NVN crumbs   ... %u more markers after these",unsigned(rec-done-16));
+}
+void report_perf(double f){if(!active)return;xbg_logf("NVN PERF crumbs mode=%d marks=%.1f draws_noted=%.1f reports=%llu gpu_marker=%u submitted=%u",mode,marks/f,notes/f,(unsigned long long)reports.load(),unsigned(*word),sub_seq.load());marks=notes=0;}
+}
+// [ETERNAL nx2b] DM_GFX_SKIP_KEYS (bisection; nx2android DM_VK_X_SKIPVS / NOGS): draws and dispatches using a listed shader are left out. Entries are hex key prefixes
+// (".xgs" ignored), optionally stage-qualified "vs:", "tc:", "te:", "gs:", "ps:" (or "fs:"), "cs:" (unqualified: any stage), separated by commas / spaces / new lines,
+// '#' starts a comment entry; "@<path>" reads entries from a file (e.g. a copy of work/shaders-mt2/revert_vsgs.txt in dm/). DM_GFX_SKIP_RANGE=a-b keeps only entries
+// a..b-1 of the expanded list (bisection of 30 candidates in ~5 runs). Logged as "NVN skip-keys"; counted on the NVN PERF skip-keys line.
+namespace skipk {
+struct E{uint64_t v;uint8_t nib,stages;};std::vector<E> list;bool any=false;uint64_t draws=0,dispatches=0;
+void parse_into(const std::string &text,std::vector<std::string> &out,int depth){
+    size_t i=0;while(i<text.size()){while(i<text.size() && strchr(", ;\t\r\n",text[i]))i++;size_t j=i;while(j<text.size() && !strchr(", ;\t\r\n",text[j]))j++;if(j<=i)break;std::string t=text.substr(i,j-i);i=j;
+        if(t[0]=='@' && depth<2){if(FILE *f=fopen(t.c_str()+1,"rb")){std::string body;char b[4096];size_t n;while((n=fread(b,1,sizeof b,f))>0)body.append(b,n);fclose(f);parse_into(body,out,depth+1);}else xbg_logf("NVN skip-keys: %s not readable",t.c_str()+1);}
+        else if(t[0]!='#')out.push_back(t);}
+}
+void set(const char *keys,const char *range){
+    std::vector<std::string> toks;if(keys && *keys)parse_into(keys,toks,0);
+    size_t a=0,b=toks.size();if(range && *range){unsigned x=0,y=0;if(sscanf(range,"%u-%u",&x,&y)==2){a=std::min<size_t>(x,toks.size());b=std::clamp<size_t>(y,a,toks.size());}}
+    list.clear();std::string shown;static const char *const names[6]={"vs","tc","te","gs","ps","cs"};
+    for(size_t q=a;q<b;q++){std::string t=toks[q];uint8_t st=0x3f;
+        if(t.size()>3 && t[2]==':'){for(int s=0;s<6;s++)if(!t.compare(0,2,names[s]))st=uint8_t(1u<<s);if(!t.compare(0,2,"fs"))st=1u<<4;t=t.substr(3);}
+        if(t.size()>4 && !t.compare(t.size()-4,4,".xgs"))t.resize(t.size()-4);
+        size_t n=0;while(n<t.size() && n<16 && isxdigit(uint8_t(t[n])))n++;if(!n || n<t.size()){xbg_logf("NVN skip-keys: entry '%s' ignored (not a hex key)",toks[q].c_str());continue;}
+        list.push_back({strtoull(t.c_str(),nullptr,16),uint8_t(n),st});if(shown.size()<600)shown+=" "+toks[q];}
+    any=!list.empty();xbg_logf("NVN skip-keys: %zu entries (list %zu, range %zu-%zu)%s",list.size(),toks.size(),a,b,shown.c_str());
+}
+void init(){static bool done=false;if(done)return;done=true;const char *k=getenv("DM_GFX_SKIP_KEYS");if(k && *k)set(k,getenv("DM_GFX_SKIP_RANGE"));}
+inline bool hit(uint64_t key,unsigned stage){for(const E &e:list)if((e.stages>>stage&1) && (key>>(64-4*e.nib))==e.v)return true;return false;}
+void report(double f){if(any || draws || dispatches){xbg_logf("NVN PERF skip-keys entries=%zu draws=%.1f dispatches=%.1f",list.size(),draws/f,dispatches/f);draws=dispatches=0;}}
 }
 struct Slot {
     uint64_t rec_ticket=0;   /* [ETERNAL record-thread] the ticket of this submission's SUBMIT packet (0: submitted directly); its fence is waited for only after it ran */ bool reset_queued=false,reset_busy=false;VkResult reset_result=VK_SUCCESS;   // poolreset: a reset job was queued for this submission / still runs (under poolreset::mu)
@@ -1338,7 +1442,7 @@ void begin_occlusion_query(VkCommandBuffer cmd,VkQueryPool pool,uint32_t index){
     need(!open_occlusion.cmd,"Nested occlusion query");
     vkrec::CmdBeginQuery(cmd,pool,index,VK_QUERY_CONTROL_PRECISE_BIT);open_occlusion={cmd,pool,index};++occlusion_queries_started;
 }
-void end_open_pass(int line){if(open_pass.cmd){if(lazy_pending)lazy_clear_flush();++pass_end_lines[line];end_occlusion_query();vkrec::CmdEndRenderPass(open_pass.cmd);if(open_pass.depth_attached && !open_pass.depth_used){++depth_idle_passes;pass_prof_depth_idle(open_pass.cmd);}pass_prof_end(open_pass.cmd,line);open_pass=OpenPass{};++pass_end_by[cur_op<64?cur_op:63];}}
+void end_open_pass(int line){if(open_pass.cmd){if(lazy_pending)lazy_clear_flush();++pass_end_lines[line];end_occlusion_query();vkrec::CmdEndRenderPass(open_pass.cmd);if(open_pass.depth_attached && !open_pass.depth_used){++depth_idle_passes;pass_prof_depth_idle(open_pass.cmd);}pass_prof_end(open_pass.cmd,line);crumbs::mark(open_pass.cmd,crumbs::PASS);open_pass=OpenPass{};++pass_end_by[cur_op<64?cur_op:63];}}
 void full_barrier(VkCommandBuffer cmd){storage_unbarriered=false;storage_dirty.clear();VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};b.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT;b.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;vkrec::CmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,1,&b,0,nullptr,0,nullptr);barrier_seq=write_seq;++barrier_by[cur_op<64?cur_op:63];}
 struct PerfCounts{size_t pipelines,layouts,samplers,passes,images,host_segments,host_bytes;};
 PerfCounts perf_counts();
@@ -1542,6 +1646,7 @@ void submit_slots(bool wait){
             VkMemoryBarrier hb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};hb.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;hb.dstAccessMask=VK_ACCESS_HOST_READ_BIT;vkrec::CmdPipelineBarrier(s.cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&hb,0,nullptr,0,nullptr);
             s.query_copied=used;}
         if(storage_unbarriered){storage_unbarriered=false;full_barrier(s.cmd);VkMemoryBarrier hb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};hb.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT;hb.dstAccessMask=VK_ACCESS_HOST_READ_BIT;vkrec::CmdPipelineBarrier(s.cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&hb,0,nullptr,0,nullptr);}
+        crumbs::mark(s.cmd,crumbs::END);   // [ETERNAL nx2b] DM_GFX_CRUMBS: copies / clears after the last pass end
         if(s.timestamps)vkrec::CmdWriteTimestamp(s.cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,s.timestamps,1);
         vkrec::end(s.cmd);
         VkCommandBuffer cbs[2]{s.cmd,VK_NULL_HANDLE};uint32_t ncb=1;
@@ -1552,7 +1657,7 @@ void submit_slots(bool wait){
         // drained the record thread for that (it owns the queue otherwise), so the front submits directly then
         const VkSemaphore zw=zcv::flush(s);const VkPipelineStageFlags zw_stage=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};si.commandBufferCount=ncb;si.pCommandBuffers=cbs;if(zw){si.waitSemaphoreCount=1;si.pWaitSemaphores=&zw;si.pWaitDstStageMask=&zw_stage;}
-        {CPU_SCOPE(Submit);if(vkrec::on && !zw)s.rec_ticket=vkrec::submit(ncb,cbs,s.fence);else{s.rec_ticket=0;VK(vkQueueSubmit(cfg.queue,1,&si,s.fence));}}   /* [ETERNAL record-thread] the record thread submits */++submit_by[sync_site];poolreset::queue(s);
+        {CPU_SCOPE(Submit);if(vkrec::on && !zw)s.rec_ticket=vkrec::submit(ncb,cbs,s.fence);else{s.rec_ticket=0;VK(vkQueueSubmit(cfg.queue,1,&si,s.fence));}}   /* [ETERNAL record-thread] the record thread submits */crumbs::submitted();++submit_by[sync_site];poolreset::queue(s);
         if(cthread::mode>0)cthread::enqueue(s);   // [ETERNAL nx2a] before slot_index moves: the writebacks recorded so far name this slot
         s.recording=false;s.pending=true;s.covers=submitted;s.serial=slot_serial;s.hud_frame=hud::frame.load(std::memory_order_relaxed);slot_index=slot_index+1<slot_count?slot_index+1:0;++perf.submits;snapshot_reset();++slot_serial;
         pending_events.insert(pending_events.end(),recording_events.begin(),recording_events.end());recording_events.clear();
@@ -1601,11 +1706,11 @@ void part_cut(int where){
     const uint64_t t0=timing_clock();
     VkCommandBuffer cbs[2];uint32_t n=0;
     if(!s.pro_ops.empty() || !s.pro_images.empty()){VkCommandBuffer pro=part_buffer(s,s.part_pros,s.part_pro_n);prologue_record(s,pro);cbs[n++]=pro;++parts::with_pro;}
-    vkrec::end(s.cmd);cbs[n++]=s.cmd;
+    crumbs::mark(s.cmd,crumbs::PART);vkrec::end(s.cmd);cbs[n++]=s.cmd;
     const VkSemaphore zw=zcv::flush(s);const VkPipelineStageFlags zw_stage=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;   // DM_GFX_ZC_VIRTUAL binds since the last submission come first (as submit_slots)
     if(vkrec::on && !zw)vkrec::submit(n,cbs,VK_NULL_HANDLE);
     else{VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};si.commandBufferCount=n;si.pCommandBuffers=cbs;if(zw){si.waitSemaphoreCount=1;si.pWaitSemaphores=&zw;si.pWaitDstStageMask=&zw_stage;}VK(vkQueueSubmit(cfg.queue,1,&si,VK_NULL_HANDLE));}
-    s.cmd=part_buffer(s,s.part_cbs,s.part_n);vkrec::begin(s.cmd);++s.parts_sent;bind_cache_reset();
+    crumbs::submitted();s.cmd=part_buffer(s,s.part_cbs,s.part_n);vkrec::begin(s.cmd);++s.parts_sent;bind_cache_reset();
     parts::seen=perf.draws+perf.dispatches;++parts::cuts;++(where?parts::at_pass:parts::at_cmd);const uint64_t dt=timing_clock()-t0;parts::cut_ns+=dt;
     {static unsigned told=0;if(told++<6)xbg_logf("NVN parts: slot %u part %u sent early (%s, prologue %d, %.1f us)",slot_index,s.parts_sent,where?"before a new pass":"command boundary",int(n>1),dt/1e3);}
 }
@@ -1677,6 +1782,7 @@ void perf_frame(){
     // [ETERNAL gpu-sync] ring = fence waits for a slot to be reused (the "ring=ms/calls" of the sync line below, cleared there), depth is fixed at 2
     xbg_logf("NVN PERF ring depth=%u fence_wait_ms=%.2f waits=%.2f (DM_GFX_SLOTS)",ring_depth_note(),block_ns[SITE_RING]/1e6/f,block_calls[SITE_RING]/f);
     if(cond_ops || cond_draws || cond_left_open){xbg_logf("NVN PERF condrender mode=%d conditions=%.1f draws_inside=%.1f skipped=%.1f gpu=%.1f stale=%.1f stale_judged=%.1f left_open=%llu total_draws_inside=%llu",condr::mode,cond_ops/f,cond_draws/f,cond_skipped/f,cond_gpu/f,cond_stale/f,cond_stale_used/f,(unsigned long long)cond_left_open,(unsigned long long)cond_draws_total);cond_ops=cond_draws=cond_skipped=cond_gpu=cond_stale=cond_stale_used=0;}
+    crumbs::report_perf(f);skipk::report(f);   // [ETERNAL nx2b] NVN PERF crumbs / skip-keys
     if(disp_lazy || disp_lazy_chain || disp_host_gated){xbg_logf("NVN PERF dispatch_lazy mode=%d lazy=%.1f chained_barrier=%.1f host_barrier_gated=%.1f",dispatch_lazy_mode(),disp_lazy/f,disp_lazy_chain/f,disp_host_gated/f);disp_lazy=disp_lazy_chain=disp_host_gated=0;}
     const double tf=perf_timed_frames?double(perf_timed_frames):1.0;   // parts and descriptor timers come from the timed frames only
     xbg_logf("NVN PERF v=1 sync=%d frames=%llu wall_ms=%.1f fps=%.2f submit_cpu_ms=%.2f present_cpu_ms=%.2f gpu_ms=%.2f gpu_samples=%llu submits=%.2f waits=%.2f sync_wb=%llu sync_rb=%llu sync_q=%llu ops=%.1f folded=%.1f passes=%.1f draws=%.1f dispatches=%.1f why=w%llu/p%llu/a%llu(%llu,%llu,%llu,%llu,%llu,%llu|%llu,%llu,%llu,%llu)/c%llu/f%llu/s%llu views=%llu snap_hit=%llu snap_miss=%llu snap_mb=%.1f arena_peak_mb=%.1f pipelines=%zu layouts=%zu samplers=%zu passes=%zu images=%zu host_segments=%zu host_mb=%.1f",
@@ -4280,7 +4386,7 @@ const RegisteredTexture *dim_check(const xbg_shader_binding &b,const RegisteredT
 
 /* SHA-256 over the original NVN 0x880-byte control segment. */
 std::string control_key(const void *data){char key[17];need(xbg_shader_control_key(data,key)==0,"Missing shader control segment");return key;}
-struct Shader {std::string key;uint32_t stage;VkShaderModule module{},module_np{};   // [ETERNAL gpu-ports] module_np: vertex stage without the gl_PointSize store (DM_GFX_NO_PSIZE)
+struct Shader {std::string key;mutable uint64_t k64=0;uint32_t stage;   /* k64: [ETERNAL nx2b] the key as a number (shader_k64: crumbs, DM_GFX_SKIP_KEYS) */VkShaderModule module{},module_np{};   // [ETERNAL gpu-ports] module_np: vertex stage without the gl_PointSize store (DM_GFX_NO_PSIZE)
     std::vector<xbg_shader_binding> bindings;std::vector<uint32_t> inputs,input_classes;std::vector<uint8_t> c1;
     std::set<uint32_t> storage_writes; // Vulkan bindings of storage buffers the SPIR-V may write
     std::vector<std::pair<uint32_t,uint32_t>> image_formats; // [ETERNAL] set-0 storage images: binding -> SPIR-V ImageFormat of the final module (spirv_storage_formats)
@@ -4294,6 +4400,7 @@ struct Shader {std::string key;uint32_t stage;VkShaderModule module{},module_np{
     bool bda_has(uint32_t binding) const {for(uint32_t b:bda_bindings)if(b==binding)return true;return false;}
     uint32_t image_format(uint32_t binding) const {for(auto &f:image_formats)if(f.first==binding)return f.second;return 0;}
     ~Shader(){if(module)vkDestroyShaderModule(cfg.device,module,nullptr);if(module_np)vkDestroyShaderModule(cfg.device,module_np,nullptr);}};
+inline uint64_t shader_k64(const Shader *s){if(!s)return 0;if(!s->k64)s->k64=strtoull(s->key.c_str(),nullptr,16);return s->k64;}   // [ETERNAL nx2b] crumbs / DM_GFX_SKIP_KEYS
 // Storage buffers written by a shader. Pointers rooted at a storage-buffer
 // variable that reach OpStore/OpCopyMemory/atomics, function calls, phis or
 // selects mark that binding written; anything unprovable marks all written.
@@ -4897,7 +5004,7 @@ const std::array<Shader*,6> &program_shaders(const prog_t *prog){
 } // namespace
 
 extern "C" void xbg_logf(const char *fmt,...){CPU_SCOPE(Log);char text[1024];va_list a;va_start(a,fmt);vsnprintf(text,sizeof(text),fmt,a);va_end(a);if(cfg.log)cfg.log(cfg.userdata,text);else fprintf(stderr,"[xbg] %s\n",text);}
-extern "C" __attribute__((noreturn)) void xbg_fatalf(const char *fmt,...){va_list a;va_start(a,fmt);vsnprintf(error_text,sizeof(error_text),fmt,a);va_end(a);failed=true;xbg_logf("FATAL: %s",error_text);if(cfg.fatal)cfg.fatal(cfg.userdata,error_text);abort();}
+extern "C" __attribute__((noreturn)) void xbg_fatalf(const char *fmt,...){va_list a;va_start(a,fmt);vsnprintf(error_text,sizeof(error_text),fmt,a);va_end(a);failed=true;xbg_logf("FATAL: %s",error_text);crumbs::report("fatal");if(cfg.fatal)cfg.fatal(cfg.userdata,error_text);abort();}
 extern "C" int xbg_backend_failed(){return failed;}
 extern "C" const char *xbg_game_last_error(){return error_text;}
 extern "C" int xbg_device_integer(int p,int *out){
@@ -8175,6 +8282,8 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
         if(pipeguard::gskipped(pipeguard::gkey(ks,5))){static uint64_t n=0;if(!(n++&(n-1)))xbg_logf("draws skipped for gfx-gpipe-skip pipelines: %llu",(unsigned long long)n);return;}}
 #endif
     if(condr::skip_draw())return;   // [ETERNAL gpu-sync] NVN render-enable condition (DM_GFX_COND_RENDER)
+    if(skipk::any){bool hit=false;for(unsigned i=0;i<5 && !hit;i++)hit=state.shader[i] && skipk::hit(shader_k64(state.shader[i]),i);if(hit){++skipk::draws;return;}}   // [ETERNAL nx2b] DM_GFX_SKIP_KEYS
+    if(crumbs::active)crumbs::note_draw(shader_k64(state.shader[0]),shader_k64(state.shader[3]),shader_k64(state.shader[4]));   // [ETERNAL nx2b] DM_GFX_CRUMBS
     DRAW_MARK(0);GsPassthru gs_passthru;preflight_cpu_reads();
     if(taafix::probe_on())taafix::probe();
     if(indlog_left && (indlog_mask&1) && (state.shader[3] || state.rt.n>=4)){const NVNbufferRange &u=state.ub[2][1],&s0=state.sb[2][0],&s1=state.sb[2][1];
@@ -8545,7 +8654,7 @@ void dispatch(const p_dispatch &p){
     flk::init();if(flk::diag)++flk::disp;if(storage_unbarriered){if(flk::diag)++flk::disp_unbar;if(flk::barrier>0){end_open_pass();full_barrier(slots[slot_index].cmd);++flk::flushes;}}   // [ETERNAL light-flicker]
     preflight_cpu_reads();
     INDLOGK(4,"NVN IND dispatch cs=%.16s %dx%dx%d indirect=%d",state.shader[5]?state.shader[5]->key.c_str():"-",p.x,p.y,p.z,dispatch_indirect!=nullptr);
-    if(draw_log_fp)fprintf(draw_log_fp,"DISPATCH %u cs=%s %dx%dx%d\n",draw_log_n++,state.shader[5]?state.shader[5]->key.c_str():"-",p.x,p.y,p.z);CPU_SCOPE(Dispatch);provenance_log("DISPATCH shader=%s",state.shader[5]?state.shader[5]->key.c_str():"null");need(state.shader[5],"Dispatch has no genuine compute shader");need(p.x>=0 && p.y>=0 && p.z>=0,"Negative compute dispatch");if(!p.x||!p.y||!p.z)return;if(pipeguard::skipped(state.shader[5]->key))return;need(uint32_t(p.x)<=properties.limits.maxComputeWorkGroupCount[0] && uint32_t(p.y)<=properties.limits.maxComputeWorkGroupCount[1] && uint32_t(p.z)<=properties.limits.maxComputeWorkGroupCount[2],"Compute dispatch exceeds device limit");
+    if(draw_log_fp)fprintf(draw_log_fp,"DISPATCH %u cs=%s %dx%dx%d\n",draw_log_n++,state.shader[5]?state.shader[5]->key.c_str():"-",p.x,p.y,p.z);CPU_SCOPE(Dispatch);provenance_log("DISPATCH shader=%s",state.shader[5]?state.shader[5]->key.c_str():"null");need(state.shader[5],"Dispatch has no genuine compute shader");need(p.x>=0 && p.y>=0 && p.z>=0,"Negative compute dispatch");if(!p.x||!p.y||!p.z)return;if(pipeguard::skipped(state.shader[5]->key))return;if(skipk::any && skipk::hit(shader_k64(state.shader[5]),5)){++skipk::dispatches;return;}   /* [ETERNAL nx2b] DM_GFX_SKIP_KEYS */need(uint32_t(p.x)<=properties.limits.maxComputeWorkGroupCount[0] && uint32_t(p.y)<=properties.limits.maxComputeWorkGroupCount[1] && uint32_t(p.z)<=properties.limits.maxComputeWorkGroupCount[2],"Compute dispatch exceeds device limit");
     // Only an explicit unmatched CS prefix can begin a compute capture. This is
     // inside dispatch(), AFTER OP_COUNT_+2 selected GPU indirect execution; setting
     // capture.active in its caller would force the diagnostic onto the CPU path.
@@ -8585,6 +8694,7 @@ VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};c
         if(d.needs_writeback()){storage_unbarriered=true;for(auto &v:d.written)storage_dirty.push_back({v.first.first,v.first.first+v.first.second});if(storage_dirty.size()>4096)storage_dirty.clear(),storage_dirty.push_back({0,UINT64_MAX});last_writer="cs";cs_unbarriered=true;}}
     else if(lazy_mode<1 || d.needs_writeback() || capture_compute || capture.active || storage_image_cs){VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};b.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;b.dstAccessMask=VK_ACCESS_HOST_READ_BIT;vkrec::CmdPipelineBarrier(c.command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&b,0,nullptr,0,nullptr);}
     else ++disp_host_gated;
+    crumbs::mark(c.command,crumbs::DISPATCH,shader_k64(state.shader[5]));   // [ETERNAL nx2b] DM_GFX_CRUMBS
     c.finish();++perf.dispatches;d.defer_writeback();++stats.dispatches;
     if(capture_compute){capture_compute_export(capture_batch);capture.active=false;}
 }
@@ -8675,7 +8785,7 @@ void clear_attachment(const p_clear_color *color,const p_clear_ds *depth,int sca
         if(partial)masked.encode(c,p,r.rect,color?color->rgba:nullptr);
         else if(color)vkrec::CmdClearAttachments(c.command,1,&a,1,&r);
     }
-    vkrec::CmdEndRenderPass(c.command);pass_prof_end(c.command);c.finish(); // transient pipeline/modules stay alive through this fence
+    vkrec::CmdEndRenderPass(c.command);pass_prof_end(c.command);crumbs::mark(c.command,crumbs::PASS);c.finish(); // transient pipeline/modules stay alive through this fence
     if(capture.active){capture_pass(p,"post-clear");capture.active=false;}
 }
 void region_check(const Image &im,uint32_t level,uint32_t layer,const NVNcopyRegion &r){
@@ -8911,7 +9021,7 @@ void partial_clear_texture(Image &im,const p_clear_tex &request,uint32_t level,u
         begin_pass(p,c);
         if(partial)masked.encode(c,p,rect,&request.c);
         else{VkClearAttachment clear{};clear.aspectMask=im.aspects;if(color)memcpy(&clear.clearValue.color,&request.c,16);else clear.clearValue.depthStencil={im.aspects&VK_IMAGE_ASPECT_DEPTH_BIT?request.c.f[0]:0.0f,request.c.u[im.aspects&VK_IMAGE_ASPECT_DEPTH_BIT?1:0]};VkClearRect region{rect,0,1};vkrec::CmdClearAttachments(c.command,1,&clear,1,&region);}
-        vkrec::CmdEndRenderPass(c.command);pass_prof_end(c.command);c.finish();
+        vkrec::CmdEndRenderPass(c.command);pass_prof_end(c.command);crumbs::mark(c.command,crumbs::PASS);c.finish();
     }
     im.gpu_written=true,provenance_write(im,__LINE__);
 }
@@ -8947,7 +9057,7 @@ void clear_texture(const p_clear_tex &input){preflight_cpu_reads();
             VkImageView image_view=im.view(&view,true);VkFramebuffer fb;VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};fi.renderPass=pass;fi.attachmentCount=1;fi.pAttachments=&image_view;fi.width=w;fi.height=h;fi.layers=1;VK(vkCreateFramebuffer(cfg.device,&fi,nullptr,&fb));framebuffers.push_back(fb);
             VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};begin.renderPass=pass;begin.framebuffer=fb;begin.renderArea.extent={w,h};begin.clearValueCount=1;begin.pClearValues=&value;
             if(slots[slot_index].prof){Pass profile;profile.width=w;profile.height=h;profile.images.push_back(&im);pass_prof_begin(profile,c.command);}
-            vkrec::CmdBeginRenderPass(c.command,&begin,VK_SUBPASS_CONTENTS_INLINE);vkrec::CmdEndRenderPass(c.command);pass_prof_end(c.command);
+            vkrec::CmdBeginRenderPass(c.command,&begin,VK_SUBPASS_CONTENTS_INLINE);vkrec::CmdEndRenderPass(c.command);pass_prof_end(c.command);crumbs::mark(c.command,crumbs::PASS);
         }
         im.transition(c.command,VK_IMAGE_LAYOUT_GENERAL);c.finish();retire_handle([framebuffers,pass]{for(auto f:framebuffers)vkDestroyFramebuffer(cfg.device,f,nullptr);vkDestroyRenderPass(cfg.device,pass,nullptr);});
     }else{
@@ -9449,6 +9559,7 @@ extern "C" int xbg_game_initialize(const xbg_game_config *c,char *error,size_t b
      {FILE *q=fopen((base+"/gfx-shader-reuse").c_str(),"rb");shader_reuse=0;if(q){int c=fgetc(q);shader_reuse=c=='0'?0:c=='2'?2:1;fclose(q);}else if(const char *e=getenv("DM_GFX_SHADER_REUSE"))shader_reuse=atoi(e);
       warm::keep_rewritten=shader_reuse!=0;xbg_logf("NVN shader loads take the warm-up's rewritten SPIR-V=%d (marker gfx-shader-reuse; 2 also rewrites and compares)",shader_reuse);}}
     xbg_module_id_hook=warm::module_id;{std::string lp=warm::list_path();FILE *nw=fopen((lp.substr(0,lp.find_last_of('/'))+"/gfx-no-warm").c_str(),"rb");warm::enabled=!nw;if(nw)fclose(nw);}warm::start();
+    crumbs::init();skipk::init();   // [ETERNAL nx2b] DM_GFX_CRUMBS / DM_GFX_SKIP_KEYS (the device exists)
     wtrack::enabled=false;memogen_clear();state=State{};state.color.logic_op=3;state.color.alpha_func=8;for(unsigned i=0;i<8;i++)state.blend[i]={i,2,1,2,1,1,1};stats.reset();timing=XbgCpuTiming(timing_clock);++timing_gen;pipeline_counts={};pipeline_before={};pipeline_tick=0;timing_active=false;timing_first=timing_last=0;live_profile_used=false;descriptor_detail=false;descriptor_timing=XbgDescriptorTiming{};descriptor_root=nullptr;draw_detail=false;draw_timing=XbgDrawTiming{};draw_root=nullptr;completed=0;last_attachment_trace=UINT64_MAX;sampler_mirror_clamp_enabled=VK_FALSE;sampler_minmax_enabled=VK_FALSE;failed=false;error_text[0]=0;initialized=true;
     (void)holes_fix();(void)gs_bypass_mode();(void)gs_bypass_strict();(void)equal_bias_units();gs_bypass.clear();gs_bypass_more.clear();gs_bypass_frame=UINT64_MAX;gs_bypass_clear_req=false;gs_bypass_miss_log.clear();   // [ETERNAL] startup log of the hole-hunt switches, fresh bypass records
     {std::string dir=cfg.shader_directory;size_t cut=dir.find_last_of('/');FILE *m=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-sync-submit").c_str(),"rb");bool sync_submit=false;if(m){sync_submit=fgetc(m)=='1';fclose(m);}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-async-pool-reset").c_str(),"rb");poolreset::enabled=false;if(w){poolreset::enabled=fgetc(w)!='0';fclose(w);}else if(const char *e=getenv("DM_GFX_ASYNC_POOL_RESET"))poolreset::enabled=atoi(e)!=0;poolreset::start();cthread::start();xbg_logf("NVN async command pool reset=%d (marker gfx-async-pool-reset)",int(poolreset::enabled));}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-no-bindcache").c_str(),"rb");if(w){bind_cache_enabled=false;fclose(w);}}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-no-imgcache").c_str(),"rb");if(w){img_cache_enabled=false;fclose(w);}}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-pass-profile").c_str(),"rb");if(w){pass_prof_enabled=true;unsigned long long from=0,period=0,count=0;if(fscanf(w,"%llu %llu %llu",&from,&period,&count)>=2){pass_prof_next=from;pass_prof_period=period?period:1;if(count)pass_prof_until=from+count;}fclose(w);}}
