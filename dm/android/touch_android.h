@@ -24,6 +24,7 @@ void dm_android_touch_layout(float out[DM_ANDROID_TOUCH_DRAW_FLOATS]);
 int front_android_pad_key(int device, int keycode, int down);
 void front_android_pad_axes(int device, const float axes[8]);   /* x y z rz ltrigger rtrigger hat_x hat_y */
 void front_android_pad_removed(int device);
+void front_android_pad_release_all(void);   // [ETERNAL ui2] pause menu edges (nativeHold)
 void front_android_set_rotation(int rotation);                   /* Display.getRotation(): 0..3 */
 void front_android_sensors(int on);                              /* app in front: gyro / accelerometer sampling for the six-axis sensor */
 /* Rumble: the application Context (global reference) before the host starts; start after the env file is loaded. */

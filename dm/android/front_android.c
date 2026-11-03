@@ -148,6 +148,13 @@ void front_android_pad_axes(int device, const float axes[8]) {
     memcpy(g_pad_ax, axes, sizeof g_pad_ax);
     pad_publish();
 }
+// [ETERNAL ui2] The pause menu opened / closed (nativeHold): while it is open the Java side routes the controller to the menu, so a key or a
+// stick held when it opened would stay held for the game after it closed. Everything is let go on both edges (UI thread, like the rest).
+void front_android_pad_release_all(void) {
+    if (!g_pad_keys && !g_pad_trig && !g_pad_ax[0] && !g_pad_ax[1] && !g_pad_ax[2] && !g_pad_ax[3] && !g_pad_ax[4] && !g_pad_ax[5] && !g_pad_ax[6] && !g_pad_ax[7]) return;
+    g_pad_keys = g_pad_trig = 0; memset(g_pad_ax, 0, sizeof g_pad_ax);
+    dm_pad_set(0, 0, 0, 0, 0);
+}
 void front_android_pad_removed(int device) {
     if (device != g_pad_dev) return;
     g_pad_keys = g_pad_trig = 0; memset(g_pad_ax, 0, sizeof g_pad_ax); g_pad_dev = -1;
@@ -238,6 +245,7 @@ void front_android_sensors(int on) {
 int front_android_pad_key(int device, int keycode, int down) { (void)device; (void)keycode; (void)down; return 0; }
 void front_android_pad_axes(int device, const float axes[8]) { (void)device; (void)axes; }
 void front_android_pad_removed(int device) { (void)device; }
+void front_android_pad_release_all(void) {}
 void front_android_set_rotation(int rotation) { (void)rotation; }
 void front_android_sensors(int on) { (void)on; }
 #endif
