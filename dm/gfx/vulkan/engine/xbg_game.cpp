@@ -3701,8 +3701,13 @@ void lone_rewrite(std::vector<uint32_t> &words,uint32_t stage,const char *key,co
     // for that algorithm. Preserve the compiler-crash blacklist and unsupported
     // stage/operation fallbacks. A helper rejection retains the old behavior.
     static const bool lighting_warp32=[]{const char *e=getenv("DM_GFX_LIGHTING_WARP32");return e && *e=='1';}();
-    if(lighting_warp32 && !warp32 && !forced && !gs_warp && stage==5 && subgroup.subgroupSize>32 &&
-       !strcmp(key,"035b70bc3c9a5591") && (subgroup.supportedStages&(1u<<stage)) &&
+    // [ETERNAL] DM_GFX_WARP32_KEYS: more compute modules for the same exact 32-lane rewrite instead of lone-lane ("all" = every compute module
+    // with warp idioms, or a comma list of shader keys). 62 compute shaders use warp-aggregated lists; lone-lane is inexact for the shared-list ones
+    // (light grid / cluster builders are candidates for the missing direct light).
+    static const std::string warp32_keys=[]{const char *e=getenv("DM_GFX_WARP32_KEYS");std::string v=e?e:"";if(!v.empty())xbg_logf("NVN DM_GFX_WARP32_KEYS=%s",v.c_str());return v;}();
+    const bool key_opt=!warp32_keys.empty() && (warp32_keys=="all" || warp32_keys.find(key)!=std::string::npos);
+    if((lighting_warp32 || key_opt) && !warp32 && !forced && !gs_warp && stage==5 && subgroup.subgroupSize>32 &&
+       (key_opt || !strcmp(key,"035b70bc3c9a5591")) && (subgroup.supportedStages&(1u<<stage)) &&
        (subgroup.supportedOperations&groups)==groups){
         std::vector<uint32_t> out;size_t k=xbg_spirv_warp32(words.data(),words.size(),subgroup.subgroupSize,out);
         if(k){flk::cs_mode|=1;validate_capabilities(out,stage);words.swap(out);warp_rewrites.fetch_add(k,std::memory_order_relaxed);
