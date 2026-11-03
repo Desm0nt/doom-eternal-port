@@ -3613,7 +3613,7 @@ std::shared_ptr<Image> make(const tex_t *t){
     VkImageFormatProperties sup;if(vkGetPhysicalDeviceImageFormatProperties(cfg.physical,ci.format,ci.imageType,ci.tiling,ci.usage,ci.flags,&sup)!=VK_SUCCESS || sup.maxExtent.width<t->d.width || sup.maxExtent.height<t->d.height)return fail(R_FORMAT);
     VkImage image{};if(vkCreateImage(cfg.device,&ci,nullptr,&image)!=VK_SUCCESS)return fail(R_BIND);
     auto drop=[&](int r){vkDestroyImage(cfg.device,image,nullptr);return fail(r);};
-    VkImageSubresource sr{VK_IMAGE_ASPECT_COLOR_BIT,0,0};VkSubresourceLayout sl{};vkGetImageSubresourceLayout(cfg.device,image,&sr,&sl);
+    VkImageSubresource sr{VK_IMAGE_ASPECT_COLOR_BIT,0,0};VkSubresourceLayout sl{};static const PFN_vkGetImageSubresourceLayout get_layout=(PFN_vkGetImageSubresourceLayout)vkGetDeviceProcAddr(cfg.device,"vkGetImageSubresourceLayout");if(!get_layout)return drop(R_PITCH);get_layout(cfg.device,image,&sr,&sl);   // not in the loader stub the engine links against
     if(sl.offset || sl.rowPitch!=stride || sl.size>t->L.size)return drop(R_PITCH);
     VkMemoryRequirements r;vkGetImageMemoryRequirements(cfg.device,image,&r);const uint64_t off=addr-c->lo;
     if(!(r.memoryTypeBits>>c->backing->mtype&1))return drop(R_MEMTYPE);
