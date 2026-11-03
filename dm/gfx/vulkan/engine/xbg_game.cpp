@@ -622,7 +622,7 @@ struct EpochState{std::deque<EpochQuery> q;uint64_t base=0,known_upto=0,summed_u
     uint64_t prefix(uint64_t count){while(summed_upto<count && summed_upto<size()){sum+=q[summed_upto-base].value;++summed_upto;}return sum;}
     void trim(){while(base<summed_upto && !q.empty()){q.pop_front();++base;}}};
 uint64_t counter_epoch=0;std::map<uint64_t,EpochState> epochs;
-struct PendingReport {uint64_t addr,type,epoch;size_t count;const void *slot;VkQueryPool ts;uint32_t ts_index;uint64_t ts_value;bool ts_known;};
+struct PendingReport {uint64_t addr,type,epoch;size_t count;const void *slot;VkQueryPool ts;uint32_t ts_index;uint64_t ts_value;bool ts_known;bool visible=false;};   // visible: [ETERNAL async] a draw of the query was left out (apipe::left_in_query)
 std::vector<PendingReport> pending_reports;
 // [ETERNAL gpu-sync] render-thread counters logged with NVN PERF: draws made between a SetRenderEnable* condition and its end (condr), dispatches
 // that ran without their own full barriers / COMPUTE->HOST barrier (DM_GFX_DISPATCH_LAZY)
@@ -766,8 +766,14 @@ namespace apipe{int mode=-1;unsigned threads=2;uint64_t skipped=0,shader_skipped
     // after the first reset, so it named every draw of a level and the samples rule kept them all (device 23:40, pid 12499: left_out 0, kept_by samples = the
     // synchronous creates). refused: async_request said no (0 builders stopped, 1 failed in the background before, 2 a stage module without a bundle key); asked: it said yes
     bool samples_open=false;uint64_t refused[3]={},asked=0;
+    // [ETERNAL async] Why a graphics pipeline was built in the frame instead (one code per synchronous create, `last` set by the lookup's decision): counted per frame
+    // (fwhy, on the NVN async frame line) and per window (wwhy, NVN PERF async, integers). left_in_query: a draw was left out while a SAMPLES_PASSED query was open:
+    // its report reads at least 64 samples (visible), so condr never hides the object for a draw we dropped (nx2android leaves such draws out with no fix-up).
+    enum{W_NONE,W_UNCACHEABLE,W_OFF,W_DISCARD,W_LINEAR,W_STORAGE,W_QUERY,W_CAPTURE,W_NO_TARGET,W_YOUNG,W_IDLE_TARGET,W_STOPPED,W_FAILED_BEFORE,W_NO_MODULE_KEY,W_N};
+    const char *const wname[W_N]={"none","uncacheable","off","discard","linear_target","storage_write","open_query","capture","no_target","young_target","target_not_last_present","builders_stopped","failed_before","no_module_key"};
+    unsigned last=W_NONE;uint64_t fwhy[W_N]={},wwhy[W_N]={},why[W_N]={},left_in_query_n=0;bool left_in_query=false;
     int on(){if(mode<0){const char *e=getenv("DM_GFX_ASYNC_PIPE");mode=e && *e?int(strtol(e,nullptr,0))&7:0;e=getenv("DM_GFX_ASYNC_PIPE_THREADS");threads=unsigned(std::min(4L,std::max(1L,e && *e?strtol(e,nullptr,0):2L)));
-        xbg_logf("NVN DM_GFX_ASYNC_PIPE=%d threads=%u (0x1 graphics pipelines built in the background, the draw left out until ready when its targets are 3+ presents old; 0x2 also draws whose shader is still loading; 0x4 also draws inside reported occlusion queries)",mode,threads);}return mode;}}
+        xbg_logf("NVN DM_GFX_ASYNC_PIPE=%d threads=%u (0x1 graphics pipelines built in the background, the draw left out until ready when its targets are 3+ presents old; 0x2 also draws whose shader is still loading; 0x4 strict: never a draw inside an open occlusion query; default: left out and that query reports visible)",mode,threads);}return mode;}}
 // 长帧日志的读数（nvn_vk.c 把它们接到 hle_nvn.c 的 mtl_create_* / mtl_pkg_stats / mtl_upload_* / mtl_gpu_ms）：自启动起的累计，图形线程写、
 // 游戏线程读。只算帧里同步做的：管线现建（预热和后台建的不算）、着色器载入（读文件、SPIR-V 改写、建模块）、贴图整份上传（含解交错与 BC 解码）。
 // Readings for the long-frame log (nvn_vk.c wires them to hle_nvn.c's mtl_create_* / mtl_pkg_stats / mtl_upload_* / mtl_gpu_ms): totals since
@@ -3811,6 +3817,7 @@ void write_report(const PendingReport &r){
     // [ETERNAL] DM_GFX_OCC_ALL_VISIBLE=1 (diagnostic): every query counts 1024 samples, so the game sees every proxy (objects and light volumes) as visible.
     static const bool occ_all=[]{const char *e=getenv("DM_GFX_OCC_ALL_VISIBLE");const bool on=e && atoi(e)!=0;if(on)xbg_logf("NVN DM_GFX_OCC_ALL_VISIBLE=1: samples reports = 1024 per query");return on;}();
     if(occ_all)samples=uint64_t(r.count)*1024u;
+    if(r.visible && r.type==NVN_COUNTER_TYPE_SAMPLES_PASSED)samples=std::max<uint64_t>(samples,64);   // [ETERNAL async] a left-out draw counts as seen
     uint64_t value=r.ts_value;if(timestamp_bits<64)value&=(uint64_t(1)<<timestamp_bits)-1;
     if(r.type==NVN_COUNTER_TYPE_SAMPLES_PASSED){++samples_reports;samples_reported+=samples;}
     NVNcounterData result{};result.counter=r.type==NVN_COUNTER_TYPE_SAMPLES_PASSED?samples:0;result.timestamp=uint64_t(double(value)*properties.limits.timestampPeriod*384.0/625.0);   // NVN 614.4 MHz ticks
@@ -5870,8 +5877,8 @@ void async_worker(){
 // Queue the build of this draw's pipeline (once); false when the caller should build it now: a module without a bundle key,
 // a record that failed to build in the background before, or the warm-up threads stopped.
 bool async_request(const VkGraphicsPipelineCreateInfo &ci,const XbgPipelineKey &key,const std::string &bytes){
-    {std::lock_guard<std::mutex> l(mu);if(async_pending.count(bytes))return true;if(stop.load()){++apipe::refused[0];return false;}if(async_failed.count(bytes)){++apipe::refused[1];return false;}Rec r;
-        for(uint32_t i=0;i<ci.stageCount;i++){auto it=ids.find(ci.pStages[i].module);if(it==ids.end()){++apipe::refused[2];return false;}r.keys.push_back(id_keys[it->second]);}
+    {std::lock_guard<std::mutex> l(mu);if(async_pending.count(bytes))return true;if(stop.load()){++apipe::refused[0];apipe::last=apipe::W_STOPPED;return false;}if(async_failed.count(bytes)){++apipe::refused[1];apipe::last=apipe::W_FAILED_BEFORE;return false;}Rec r;
+        for(uint32_t i=0;i<ci.stageCount;i++){auto it=ids.find(ci.pStages[i].module);if(it==ids.end()){++apipe::refused[2];apipe::last=apipe::W_NO_MODULE_KEY;return false;}r.keys.push_back(id_keys[it->second]);}
         ++apipe::asked;
         r.words.assign(key.words,key.words+key.count);async_pending.insert(bytes);async_q.push_back(std::move(r));}
     if(async_threads.empty()){const unsigned n=apipe::on()?apipe::threads:1;for(unsigned i=0;i<n;i++)async_threads.emplace_back(async_worker);}
@@ -6185,16 +6192,17 @@ void pipeline_lookup(PipelineLease &out,const XbgPipelineKey &key,bool cacheable
         if(found!=pipeline_objects.end()){++pipeline_counts.hits;found->second.last_used=++pipeline_tick;out.pipeline=found->second.pipeline;return;}
         ++pipeline_counts.misses;
     }else ++pipeline_counts.bypass;
+    apipe::last=!graphics?apipe::W_NONE:!cacheable?apipe::W_UNCACHEABLE:ap?apipe::W_NONE:apipe::W_OFF;   // [ETERNAL async] why a sync create below was not left out
     if(graphics && cacheable && warm::take(bytes,out.pipeline)){++warm::hits;}
     // A draw that may be skipped gets no pipeline while its build is queued (warm::async_request); it is not cached.
     // [ETERNAL async] DM_GFX_ASYNC_PIPE: the attachment-age rule is asked only here, on a real miss (its why[] counters count the draws it kept)
-    else if(graphics && cacheable && (may_skip || (ap && apipe::may_skip(*ap))) && warm::async_request(*graphics,key,bytes)){out.pipeline=VK_NULL_HANDLE;out.transient=true;++warm::async_skips;++apipe::skipped;return;}
+    else if(graphics && cacheable && (may_skip || (ap && apipe::may_skip(*ap))) && warm::async_request(*graphics,key,bytes)){out.pipeline=VK_NULL_HANDLE;out.transient=true;++warm::async_skips;++apipe::skipped;if(state.count_samples && apipe::samples_open){apipe::left_in_query=true;++apipe::left_in_query_n;}return;}
     else if(compute && cacheable && warm::compute_on && warm::take(bytes,out.pipeline)){++warm::cs_hits;}   // [ETERNAL] built ahead by the warm threads from the list
     else if(graphics){uint64_t t0=timing_clock();VkGraphicsPipelineCreateInfo g=*graphics;if(pipe_stats)g.flags|=VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
 #ifdef DM_GAME_ETERNAL
         {const std::string *ks[5];for(unsigned i=0;i<5;i++)ks[i]=state.shader[i]?&state.shader[i]->key:nullptr;pipeguard::gbegin(pipeguard::gkey(ks,5));}
 #endif
-        VK(vkCreateGraphicsPipelines(cfg.device,pipeline_cache,1,&g,nullptr,&out.pipeline));
+        VK(vkCreateGraphicsPipelines(cfg.device,pipeline_cache,1,&g,nullptr,&out.pipeline));++apipe::fwhy[apipe::last];++apipe::wwhy[apipe::last];
 #ifdef DM_GAME_ETERNAL
         pipeguard::gend();
 #endif
@@ -8969,27 +8977,29 @@ namespace apipe{
 // at once. Never: rasterizer discard (it writes memory later draws read), a LINEAR / linear-render-target attachment (the CPU reads it), a capture.
 // Ours on top: no draw that writes storage (the culling GS lists, feedback buffers: later draws and dispatches read them) and, without bit 4, no draw
 // counted by an occlusion query the game reports (a left-out proxy reads as hidden: condr skips the object for a frame).
-// why: 1 discard, 2 linear target, 3 storage writes, 4 counted samples, 5 capture, 6 young / no attachment.
-uint64_t why[8]={};
+// why[] / last: the W_* codes (with the apipe switch above).
+bool no(unsigned w){last=w;++why[w];return false;}
 bool state_ok(const ImageList *imgs){
-    if(capture.active){++why[5];return false;}
-    if(state.rast_discard){++why[1];return false;}
-    for(int i=0;i<state.rt.n && i<8;i++)if(state.rt.color[i] && (state.rt.color[i]->d.flags&(0x10|0x40))){++why[2];return false;}
-    if(state.rt.depth && (state.rt.depth->d.flags&(0x10|0x40))){++why[2];return false;}
-    if(!(on()&4) && state.count_samples && samples_open){++why[4];return false;}
-    unsigned n=0;
-    if(imgs){for(Image *a:*imgs){++n;if(a->rt_frames<3){++why[6];return false;}}}
+    if(capture.active)return no(W_CAPTURE);
+    if(state.rast_discard)return no(W_DISCARD);
+    for(int i=0;i<state.rt.n && i<8;i++)if(state.rt.color[i] && (state.rt.color[i]->d.flags&(0x10|0x40)))return no(W_LINEAR);
+    if(state.rt.depth && (state.rt.depth->d.flags&(0x10|0x40)))return no(W_LINEAR);
+    if((on()&4) && state.count_samples && samples_open)return no(W_QUERY);   // 0x4: strict, no draw inside an open query (default: left out, the query reads visible)
+    // [ETERNAL async] age: rt_frames is the run of presents up to the attachment's last pass (rt_age at pass open, which for a draw opening its pass comes
+    // after this lookup): it counts only when that last pass was in this present or the previous one (rt_last >= present), else the run is stale.
+    const uint64_t cur=stats.presents.load(std::memory_order_relaxed);unsigned n=0;
+    auto aged=[&](const Image *a)->unsigned{if(!a)return W_YOUNG;if(a->rt_frames<3)return W_YOUNG;if(a->rt_last<cur)return W_IDLE_TARGET;return W_NONE;};
+    if(imgs){for(Image *a:*imgs){++n;if(const unsigned w=aged(a))return no(w);}}
     else{   // a pending program: the pass is not built yet; its attachments are the bound targets' images (none yet = a new target)
-        auto aged=[&](const tex_t *t){if(!t)return true;++n;Image *a=find_image(t->serial);return a && a->rt_frames>=3 && a->rt_last>=stats.presents.load(std::memory_order_relaxed);};
-        for(int i=0;i<state.rt.n && i<8;i++)if((state.mask.mask>>(4*i))&15)if(!aged(state.rt.color[i])){++why[6];return false;}
-        if(!aged(state.rt.depth)){++why[6];return false;}}
-    if(!n){++why[6];return false;}
+        for(int i=0;i<state.rt.n && i<8;i++)if(state.rt.color[i] && ((state.mask.mask>>(4*i))&15)){++n;if(const unsigned w=aged(find_image(state.rt.color[i]->serial)))return no(w);}
+        if(state.rt.depth){++n;if(const unsigned w=aged(find_image(state.rt.depth->serial)))return no(w);}}
+    if(!n)return no(W_NO_TARGET);
     return true;
 }
 // The pipeline of this draw may be built in the background (pipeline_lookup's may_skip): the state rule and no stage writing storage
 bool may_skip(const ImageList &imgs){
-    if(!(on()&1))return false;
-    for(unsigned i=0;i<5;i++)if(state.shader[i]){if(!state.shader[i]->storage_writes.empty()){++why[3];return false;}for(auto &b:state.shader[i]->bindings)if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE){++why[3];return false;}}
+    if(!(on()&1))return no(W_OFF);
+    for(unsigned i=0;i<5;i++)if(state.shader[i]){if(!state.shader[i]->storage_writes.empty())return no(W_STORAGE);for(auto &b:state.shader[i]->bindings)if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)return no(W_STORAGE);}
     return state_ok(&imgs);
 }
 }
@@ -9011,22 +9021,24 @@ void frame(){
     const uint64_t pipe_ns=c.pipe_ns-prev.pipe_ns,sh_ns=c.shader_ns-prev.shader_ns,up_ns=c.up_ns-prev.up_ns,mk_ns=c.made_ns-prev.made_ns,pt_ns=c.part_ns-prev.part_ns,sum=pipe_ns+sh_ns+up_ns+mk_ns+pt_ns;
     worst_ns=std::max(worst_ns,sum);
     if(log_ms && sum>=uint64_t(log_ms)*1000000ull){++long_frames;
-        if(logged++<200 || !(logged%50)){size_t q,pend,hq;queues(q,pend,hq);
-            xbg_logf("NVN async frame %llu: synchronous asset work %.1f ms = pipelines %llu (%.1f ms) + shaders %llu (%.1f ms) + texture uploads %llu (%.1f MB, %.1f ms) + images made %llu (%.1f ms) + partial re-uploads %.1f ms | left out: %llu draws (pipeline building), %llu (shader building) | background: pipelines building %zu (queued %zu), shader prep queue %zu, prebuilt this frame %llu, textures held %llu, landed %llu",
+        if(logged++<200 || !(logged%50)){size_t q,pend,hq;queues(q,pend,hq);char wb[400];int at=0;wb[0]=0;for(unsigned i=0;i<apipe::W_N;i++)if(apipe::fwhy[i])at+=snprintf(wb+at,sizeof wb-at>0?sizeof wb-at:0," %s=%llu",apipe::wname[i],(unsigned long long)apipe::fwhy[i]);
+            xbg_logf("NVN async frame %llu: synchronous asset work %.1f ms = pipelines %llu (%.1f ms) + shaders %llu (%.1f ms) + texture uploads %llu (%.1f MB, %.1f ms) + images made %llu (%.1f ms) + partial re-uploads %.1f ms | left out: %llu draws (pipeline building), %llu (shader building) | background: pipelines building %zu (queued %zu), shader prep queue %zu, prebuilt this frame %llu, textures held %llu, landed %llu | pipelines built here because:%s",
                 (unsigned long long)stats.presents.load(),sum/1e6,(unsigned long long)(c.pipes-prev.pipes),pipe_ns/1e6,(unsigned long long)(c.shaders-prev.shaders),sh_ns/1e6,(unsigned long long)(c.ups-prev.ups),(c.up_bytes-prev.up_bytes)/1048576.0,up_ns/1e6,
-                (unsigned long long)(c.made-prev.made),mk_ns/1e6,pt_ns/1e6,(unsigned long long)(c.skips-prev.skips),(unsigned long long)(c.sh_skips-prev.sh_skips),pend,q,hq,(unsigned long long)(c.prep_built-prev.prep_built),(unsigned long long)ts_held,(unsigned long long)(c.landed-prev.landed));}}
-    prev=c;
+                (unsigned long long)(c.made-prev.made),mk_ns/1e6,pt_ns/1e6,(unsigned long long)(c.skips-prev.skips),(unsigned long long)(c.sh_skips-prev.sh_skips),pend,q,hq,(unsigned long long)(c.prep_built-prev.prep_built),(unsigned long long)ts_held,(unsigned long long)(c.landed-prev.landed),at?wb:" -");}}
+    prev=c;for(auto &x:apipe::fwhy)x=0;
 }
 Snap wprev;
 void report(double f){
-    const Snap c=take();size_t q,pend,hq;queues(q,pend,hq);const uint64_t *w=apipe::why;
-    xbg_logf("NVN PERF async pipe=%d tex=%d per_frame sync pipelines=%.2f (%.2f ms) shaders=%.2f (%.2f ms) uploads=%.1f (%.2f ms) made=%.1f (%.2f ms) partial_ms=%.2f | left_out pipeline=%.1f shader=%.1f kept_by discard/linear/storage/samples/capture/young=%.1f/%.1f/%.1f/%.1f/%.1f/%.1f bg_requests=%llu refused stopped/failed_before/no_module_key=%llu/%llu/%llu shader_requests=%llu resolved=%llu | bg built=%llu avg_ms=%.1f max_ms=%.1f building=%zu queued=%zu | prep stages=%llu built=%llu known=%llu over_budget=%llu urgent=%llu dropped=%llu bad=%llu queue=%zu ms=%.0f untaken_mb=%.1f | list written_kb=%.1f max_ms=%.1f | frames_over_log=%llu worst_ms=%.1f",
+    const Snap c=take();size_t q,pend,hq;queues(q,pend,hq);
+    xbg_logf("NVN PERF async pipe=%d tex=%d per_frame sync pipelines=%.2f (%.2f ms) shaders=%.2f (%.2f ms) uploads=%.1f (%.2f ms) made=%.1f (%.2f ms) partial_ms=%.2f | left_out pipeline=%.1f shader=%.1f bg_requests=%llu refused stopped/failed_before/no_module_key=%llu/%llu/%llu shader_requests=%llu resolved=%llu | bg built=%llu avg_ms=%.1f max_ms=%.1f building=%zu queued=%zu | prep stages=%llu built=%llu known=%llu over_budget=%llu urgent=%llu dropped=%llu bad=%llu queue=%zu ms=%.0f untaken_mb=%.1f | list written_kb=%.1f max_ms=%.1f | frames_over_log=%llu worst_ms=%.1f",
         apipe::on(),ts::async_tex,(c.pipes-wprev.pipes)/f,(c.pipe_ns-wprev.pipe_ns)/1e6/f,(c.shaders-wprev.shaders)/f,(c.shader_ns-wprev.shader_ns)/1e6/f,(c.ups-wprev.ups)/f,(c.up_ns-wprev.up_ns)/1e6/f,(c.made-wprev.made)/f,(c.made_ns-wprev.made_ns)/1e6/f,(c.part_ns-wprev.part_ns)/1e6/f,
-        (c.skips-wprev.skips)/f,(c.sh_skips-wprev.sh_skips)/f,w[1]/f,w[2]/f,w[3]/f,w[4]/f,w[5]/f,w[6]/f,(unsigned long long)apipe::asked,(unsigned long long)apipe::refused[0],(unsigned long long)apipe::refused[1],(unsigned long long)apipe::refused[2],(unsigned long long)apipe::shader_requests,(unsigned long long)apipe::pending_resolved,
+        (c.skips-wprev.skips)/f,(c.sh_skips-wprev.sh_skips)/f,(unsigned long long)apipe::asked,(unsigned long long)apipe::refused[0],(unsigned long long)apipe::refused[1],(unsigned long long)apipe::refused[2],(unsigned long long)apipe::shader_requests,(unsigned long long)apipe::pending_resolved,
         (unsigned long long)warm::async_built.load(),warm::async_built.load()?warm::async_ns.load()/1e6/double(warm::async_built.load()):0.0,warm::async_max_ns.load()/1e6,pend,q,
         (unsigned long long)warm::h_stages.load(),(unsigned long long)warm::h_built.load(),(unsigned long long)warm::h_known.load(),(unsigned long long)warm::h_over.load(),(unsigned long long)warm::h_urgent.load(),(unsigned long long)warm::h_full.load(),(unsigned long long)warm::h_bad.load(),hq,warm::h_ns.load()/1e6,warm::prep_bytes.load()/1048576.0,
         warm::w_bytes.load()/1024.0,warm::w_max_ns.load()/1e6,(unsigned long long)long_frames,worst_ns/1e6);
-    for(auto &x:apipe::why)x=0;worst_ns=0;wprev=c;
+    {char b[600];int at=0;for(unsigned i=0;i<apipe::W_N;i++)if(apipe::wwhy[i] || apipe::why[i])at+=snprintf(b+at,sizeof b-at>0?sizeof b-at:0," %s=%llu/%llu",apipe::wname[i],(unsigned long long)apipe::wwhy[i],(unsigned long long)apipe::why[i]);
+     xbg_logf("NVN PERF async-window totals: sync_pipelines=%llu left_out=%llu (shader %llu, inside queries %llu) bg_built=%llu | why built here / refusals asked:%s",(unsigned long long)(c.pipes-wprev.pipes),(unsigned long long)(c.skips-wprev.skips),(unsigned long long)(c.sh_skips-wprev.sh_skips),(unsigned long long)apipe::left_in_query_n,(unsigned long long)warm::async_built.load(),at?b:" -");}
+    for(auto &x:apipe::why)x=0;for(auto &x:apipe::wwhy)x=0;apipe::left_in_query_n=0;worst_ns=0;wprev=c;
 }
 }
 void async_report(double f){asyncx::report(f);}
@@ -9181,7 +9193,7 @@ void gs_bypass_note_miss(bool stale,uint64_t record,const Shader *vs,const Shade
     ++m.n;++m.total;if(stale)++m.stale;}
 inline bool gs_bypass_on(){return gs_bypass_mode()>0;}
 void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instances=1,uint32_t first_instance=0,const GpuIndirect *gi=nullptr){
-    if(pending_prog.on){if(!pending_ready() && apipe::state_ok(nullptr)){++apipe::shader_skipped;return;}resolve_pending_prog();}   // [ETERNAL async] DM_GFX_ASYNC_PIPE 0x2: its shader still loading
+    if(pending_prog.on){if(!pending_ready() && apipe::state_ok(nullptr)){++apipe::shader_skipped;if(state.count_samples && apipe::samples_open){apipe::left_in_query=true;++apipe::left_in_query_n;}return;}resolve_pending_prog();}   // [ETERNAL async] DM_GFX_ASYNC_PIPE 0x2: its shader still loading
     if(missing_program){if(!(missing_program_skips++&(missing_program_skips-1)))xbg_logf("draws/dispatches skipped for missing shader bundles: %llu",(unsigned long long)missing_program_skips);return;}
 #ifdef DM_GAME_ETERNAL
     pipeguard::gload();
@@ -10342,9 +10354,9 @@ void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
         case OP_X_CLEAR_BUF:{auto a=payload<p_clear_buf>(p,n);need(a.addr && !(a.addr&3) && a.size<=256ull*1024*1024,"Invalid buffer clear");uint64_t bytes=a.size&~uint64_t(3);if(!bytes)break;
             // Ordered like the CPU path of COPY_B2B: earlier GPU results in the range are resolved first, then the CPU fill is the new content
             cpu_access(a.addr,bytes,11);zc::mark(a.addr,bytes);invalidate_cpu_range(a.addr,bytes);uint32_t *d=reinterpret_cast<uint32_t*>(a.addr);for(uint64_t i=0;i<bytes/4;i++)d[i]=a.value;break;}
-        case OP_RESET_COUNTER:{uint64_t type=payload<uint64_t>(p,n);need(type==NVN_COUNTER_TYPE_SAMPLES_PASSED,"Unsupported pipeline counter reset");state.samples_passed=0;end_occlusion_query();++counter_epoch;state.count_samples=true;++counter_ops[0];apipe::samples_open=true;   /* [ETERNAL async] */break;}   // the open run belongs to the old epoch
+        case OP_RESET_COUNTER:{uint64_t type=payload<uint64_t>(p,n);need(type==NVN_COUNTER_TYPE_SAMPLES_PASSED,"Unsupported pipeline counter reset");state.samples_passed=0;end_occlusion_query();++counter_epoch;state.count_samples=true;++counter_ops[0];apipe::samples_open=true;apipe::left_in_query=false;   /* [ETERNAL async] */break;}   // the open run belongs to the old epoch
         case OP_REPORT_COUNTER:{need(n>=16,"Truncated counter report");uint64_t type,addr;memcpy(&type,p,8);memcpy(&addr,p+8,8);need(addr,"Null counter output");need(type==NVN_COUNTER_TYPE_TIMESTAMP || type==NVN_COUNTER_TYPE_SAMPLES_PASSED,"Unsupported pipeline statistics query");need(timestamp_bits,"Queue family does not support GPU timestamps");++counter_ops[type==NVN_COUNTER_TYPE_TIMESTAMP?1:2];if(type==NVN_COUNTER_TYPE_SAMPLES_PASSED){samples_report_seen=true;apipe::samples_open=false;}   /* [ETERNAL async] */
-            PendingReport r{addr,type,counter_epoch,epochs[counter_epoch].size(),nullptr,VK_NULL_HANDLE,0,0,false};
+            PendingReport r{addr,type,counter_epoch,epochs[counter_epoch].size(),nullptr,VK_NULL_HANDLE,0,0,false};if(type==NVN_COUNTER_TYPE_SAMPLES_PASSED && apipe::left_in_query){r.visible=true;apipe::left_in_query=false;}   // [ETERNAL async]
             if(type==NVN_COUNTER_TYPE_TIMESTAMP && !heavy_timestamps && !ab_off("timestamps")){
                 // A bottom-of-pipe timestamp already waits for all earlier work and may be written inside a render pass: no pass
                 // end and no full barriers, so a timestamp report no longer splits a pass on a tiling GPU (4 per D2R frame).
