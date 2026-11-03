@@ -3975,6 +3975,17 @@ static bool format_known(int f){if((f>0 && f<=0x36) || (f>=0x41 && f<=0x50) || (
 //  (A/B of the worker); _GPU=0 de-swizzles on the worker's CPU; A/B target texstream. Log: NVN texstream at start, NVN PERF texstream per window.
 namespace ts {
 int mode=-1;bool thread_on=true,gpu_on=true,reg_on=true,ph_on=true;uint64_t sync_us=2000,frame_us=3000,frame_n=512,frame_bytes=48u<<20,ph_bytes=16384,min_bytes=65536,zero_ms=250,ready_cap=256u<<20;unsigned zero_tries=8;
+// [ETERNAL nx2b] first-use streaming of small / virtual-pool textures. The lobby's residency burst (serve: ~9000 images made synchronously in a few frames) is mostly
+// textures under DM_GFX_TEXSTREAM_MIN_KB and textures in virtual pools, which eligible() refused; MIN_KB=0 for everything flooded the worker with 52k registrations
+// (adoption 70 ms a frame). So the thresholds are per kind: DM_GFX_TEXSTREAM_REG_MIN_KB (registrations, default MIN_KB) and DM_GFX_TEXSTREAM_USE_MIN_KB (sampled
+// first uses, serve past the synchronous allowance; default MIN_KB = today; 0 = every size): a small texture is prepared only once a submission samples it, never
+// ahead of time, and lands within the frame budget like any other (its id samples the zero texture meanwhile, as a limited id). The get_image placeholder (ph_level)
+// keeps MIN_KB: it still creates the image synchronously, so small textures gain nothing there. DM_GFX_TEXSTREAM_SPARSE=1 (default 0): sampled first uses of
+// textures in virtual pools are prepared too. Why they were excluded: their bytes are a host range whose pages are aliases of physical pools, private copies or zero
+// pages, changed by MapVirtual without a CPU write; get_image_slow takes the mapping generation and write-protects the physical pages behind them BEFORE reading
+// (im.sparse*), so a later remap or write is seen (nvn_sparse_since -> rehash). The worker does exactly that before its copy (the nvn_sparse_* calls lock g_vp_mu,
+// nvn_dirty_protect is atomic per page; a finalized pool's range stays reserved as zero pages, so a late read cannot fault) and land() sets im.sparse* from it.
+uint64_t reg_min_bytes=65536,use_min_bytes=65536;bool sparse_on=false;
 bool sampled_ctx=false;   // the get_image caller samples the texture through a descriptor: a placeholder (small levels / the zero texture) is acceptable
 struct SampledCtx{bool old;explicit SampledCtx(bool v):old(sampled_ctx){sampled_ctx=v;}~SampledCtx(){sampled_ctx=old;}};
 bool on(){
@@ -3988,6 +3999,8 @@ bool on(){
         sync_us=uint64_t(std::max<long long>(num("DM_GFX_TEXSTREAM_SYNC_US",2000),0));frame_us=uint64_t(std::max<long long>(num("DM_GFX_TEXSTREAM_FRAME_US",3000),100));
         frame_n=uint64_t(std::max<long long>(num("DM_GFX_TEXSTREAM_FRAME_N",512),1));frame_bytes=uint64_t(std::max<long long>(num("DM_GFX_TEXSTREAM_FRAME_MB",48),1))<<20;
         ph_bytes=uint64_t(std::max<long long>(num("DM_GFX_TEXSTREAM_PH_KB",16),1))<<10;min_bytes=uint64_t(std::max<long long>(num("DM_GFX_TEXSTREAM_MIN_KB",64),1))<<10;
+        reg_min_bytes=uint64_t(std::max<long long>(num("DM_GFX_TEXSTREAM_REG_MIN_KB",(long long)(min_bytes>>10)),0))<<10;use_min_bytes=uint64_t(std::max<long long>(num("DM_GFX_TEXSTREAM_USE_MIN_KB",(long long)(min_bytes>>10)),0))<<10;sparse_on=num("DM_GFX_TEXSTREAM_SPARSE",0)!=0;   // [ETERNAL nx2b]
+        xbg_logf("NVN texstream first-use: reg_min_kb=%llu use_min_kb=%llu sparse=%d (DM_GFX_TEXSTREAM_REG_MIN_KB, _USE_MIN_KB, _SPARSE)",(unsigned long long)(reg_min_bytes>>10),(unsigned long long)(use_min_bytes>>10),int(sparse_on));
         zero_ms=uint64_t(std::max<long long>(num("DM_GFX_TEXSTREAM_ZERO_MS",250),0));zero_tries=unsigned(std::max<long long>(num("DM_GFX_TEXSTREAM_ZERO_TRIES",8),0));
         xbg_logf("NVN texstream mode=%d thread=%d gpu=%d reg=%d placeholder=%d sync_us=%llu frame n/MB/us=%llu/%llu/%llu ph_kb=%llu min_kb=%llu zero %llu ms x%u (DM_GFX_TEXSTREAM, _THREAD, _GPU, _REG, _PH, _SYNC_US, _FRAME_N, _FRAME_MB, _FRAME_US, _PH_KB, _MIN_KB, _ZERO_MS, _ZERO_TRIES)",
             mode,int(thread_on),int(gpu_on),int(reg_on),int(ph_on),(unsigned long long)sync_us,(unsigned long long)frame_n,(unsigned long long)(frame_bytes>>20),(unsigned long long)frame_us,(unsigned long long)(ph_bytes>>10),(unsigned long long)(min_bytes>>10),(unsigned long long)zero_ms,zero_tries);}
@@ -4019,7 +4032,8 @@ Slice slice(VkDeviceSize bytes,VkDeviceSize align){bytes=(bytes+15)&~VkDeviceSiz
 enum Kind:uint8_t{K_USE,K_PH,K_REG};   // a sampled request (serve), a placeholder's completion, a registration
 struct Job{uint64_t serial=0,seq=0,not_before=0,ph_gen=0;tex_t t{};Kind kind=K_USE;Image *im=nullptr;unsigned tries=0;
     uint32_t w=0,h=0,d=1,levels=1,layers=1,bpp=0;bool native=false;   // the image's geometry (from `im` for a completion, from image_make otherwise)
-    std::shared_ptr<Image> made;Slice src,dst;Slot::ProDesw desw;std::vector<VkBufferImageCopy> copies;uint64_t hash=0,bytes=0,prep_ns=0;bool gpu=false,failed=false;};
+    std::shared_ptr<Image> made;Slice src,dst;Slot::ProDesw desw;std::vector<VkBufferImageCopy> copies;uint64_t hash=0,bytes=0,prep_ns=0;bool gpu=false,failed=false;
+    bool sparse=false;uint64_t sparse_gen=0,sparse_stamp=0;};   // [ETERNAL nx2b] a virtual-pool texture: the mapping generation / dirty stamp taken before the worker read it
 std::map<uint64_t,Job> pending;std::multimap<uint64_t,uint64_t> order;std::deque<Job> ready;uint64_t seq=0,ready_bytes=0;   // under mu; order: (tier, seq) -> serial
 inline uint64_t okey(Kind k,uint64_t s){return (uint64_t(k==K_REG?1:0)<<56)|s;}
 // window counters (translation thread unless noted) for NVN PERF texstream
@@ -4029,6 +4043,7 @@ uint64_t frame=~0ull,f_n=0,f_bytes=0,f_ns=0,sync_ns=0;bool f_limited=false;   //
 // made or landed) - the bindless mirror's fast path (vg_fast) and its full visit (vg_visit), a descriptor-memo hit (vg_memo), the img_cache (vg_img).
 // Steady state without placeholders must show 0 there. want_*: why a request / registration was not queued (has an image, ineligible, dead).
 uint64_t vg_fast=0,vg_visit=0,vg_memo=0,vg_img=0,want_has=0,want_inel=0,want_dead=0;
+uint64_t want_small=0,want_sparse=0,q_small=0,q_sparse=0;   // [ETERNAL nx2b] not queued: below the kind's size threshold / in a virtual pool; queued: below REG_MIN_KB / from a virtual pool
 bool gpu_ready=false;
 void frame_tick(){const uint64_t f=stats.presents.load(std::memory_order_relaxed);if(f!=frame){frame=f;f_n=f_bytes=f_ns=sync_ns=0;f_limited=false;}}
 bool allow_sync(){frame_tick();return sync_ns<sync_us*1000;}   // this frame may still create / upload synchronously
@@ -4038,15 +4053,20 @@ bool bc_decoded_for(int fmt){xbg_bc_format info;if(xbg_bc_format_info(fmt,&info)
     return (format_properties(format(fmt)).optimalTilingFeatures&need_bc)!=need_bc;}
 // A texture the worker may prepare: what gpudesw::upload takes (colour, native blocks or uncompressed, block-linear, single-sampled, 1..16 bytes
 // per block, 64 KiB .. 255 MB, storage inside its pool) and no IMAGE flag, no virtual pool
-bool eligible(const tex_t &t){
-    if(!t.mem || !format_known(t.d.format) || (t.d.flags&(0x10|0x4)) || t.d.samples>1 || t.d.target==5 || t.d.target==6 || t.d.target>9 || !t.d.width || !t.d.height || !t.d.levels || t.d.levels>16 || !t.L.layers || t.L.size<min_bytes || t.L.size>(255u<<20) || aspect(t.d.format)!=VK_IMAGE_ASPECT_COLOR_BIT)return false;
-    int bw=1,bh=1;const int bpb=nvn_fmt_bpb(t.d.format,&bw,&bh);if(bpb<=0 || bpb>16 || (bpb&(bpb-1)) || uint32_t(bpb)!=t.L.bpb)return false;
-    if(bc_decoded_for(t.d.format) || !ETERNAL_TEX_STORAGE_OK(&t))return false;
+// [ETERNAL nx2b] why not (0 eligible, 1 below min, 2 virtual pool, 3 anything else); min: the kind's size threshold, sparse_ok: virtual pools allowed
+int ineligible(const tex_t &t,uint64_t min,bool sparse_ok){
+    if(!t.mem || !format_known(t.d.format) || (t.d.flags&(0x10|0x4)) || t.d.samples>1 || t.d.target==5 || t.d.target==6 || t.d.target>9 || !t.d.width || !t.d.height || !t.d.levels || t.d.levels>16 || !t.L.layers || !t.L.size || t.L.size>(255u<<20) || aspect(t.d.format)!=VK_IMAGE_ASPECT_COLOR_BIT)return 3;
+    int bw=1,bh=1;const int bpb=nvn_fmt_bpb(t.d.format,&bw,&bh);if(bpb<=0 || bpb>16 || (bpb&(bpb-1)) || uint32_t(bpb)!=t.L.bpb)return 3;
+    if(bc_decoded_for(t.d.format) || !ETERNAL_TEX_STORAGE_OK(&t))return 3;
+    if(t.L.size<std::max<uint64_t>(min,1))return 1;
 #ifdef DM_GAME_ETERNAL
-    if(nvn_sparse_at && nvn_sparse_at(t.mem))return false;
+    if(nvn_sparse_at && nvn_sparse_at(t.mem) && (!sparse_ok || !(nvn_sparse_gen && nvn_sparse_protect && nvn_sparse_refresh && nvn_dirty_now)))return 2;
+#else
+    (void)sparse_ok;
 #endif
-    return true;
+    return 0;
 }
+bool eligible(const tex_t &t){return !ineligible(t,min_bytes,false);}   // the get_image placeholder (and today's rule for every kind)
 // The first level a placeholder upload starts at: the smallest levels within ph_bytes (per texture, all layers), at least the last one; 0 = no placeholder (one level)
 uint32_t ph_level(const Image &im){
     if(!ph_on || im.levels<2)return 0;int bw=1,bh=1;nvn_fmt_bpb(im.source.d.format,&bw,&bh);if(im.decoded)bw=bh=1;
@@ -4064,7 +4084,11 @@ bool enqueue(const tex_t &t,Kind kind,Image *im){
 }
 // A sampled request / a registration for a texture without an image (engine mutex held)
 [[maybe_unused]] bool want(const tex_t &t,Kind kind){
-    if(!on())return false;if(find_image(t.serial)){++want_has;return false;}if(!eligible(t)){++want_inel;return false;}
+    if(!on())return false;if(find_image(t.serial)){++want_has;return false;}
+    if(const int why=ineligible(t,kind==K_REG?reg_min_bytes:use_min_bytes,kind==K_USE && sparse_on)){++(why==1?want_small:why==2?want_sparse:want_inel);return false;}   // [ETERNAL nx2b] per-kind thresholds
+#ifdef DM_GAME_ETERNAL
+    if(kind==K_USE){if(t.L.size<reg_min_bytes)++q_small;if(sparse_on && nvn_sparse_at && nvn_sparse_at(t.mem))++q_sparse;}
+#endif
     if(kind==K_REG){if(!reg_on)return false;if(!bindless::live(t)){++want_dead;return false;}if(!bindless::room(int64_t(t.L.size),true)){++q_over;return false;}}
     return enqueue(t,kind,nullptr);
 }
@@ -4077,6 +4101,11 @@ void prepare(Job &j){const uint64_t t0=timing_clock();const tex_t &t=j.t;const u
         for(size_t i=0;i<head && z;i+=8){uint64_t w;memcpy(&w,q+i,8);z=w==0;}
         for(size_t i=(size-tl)&~size_t(7);i+8<=size && z;i+=8){uint64_t w;memcpy(&w,q+i,8);z=w==0;}
         if(z){j.not_before=timing_clock()+zero_ms*1000000ull;++j.tries;return;}}
+#ifdef DM_GAME_ETERNAL
+    // [ETERNAL nx2b] a virtual-pool texture: as get_image_slow, the generation, the protection and the stamp come before the read, the copied pages are refreshed
+    if(sparse_on && j.kind==K_USE && nvn_sparse_at && nvn_sparse_at(t.mem) && nvn_sparse_gen && nvn_sparse_protect && nvn_sparse_refresh && nvn_dirty_now){
+        j.sparse=true;j.sparse_gen=nvn_sparse_gen();nvn_sparse_protect(t.mem,size);j.sparse_stamp=nvn_dirty_now();nvn_sparse_refresh(t.mem,size);}
+#endif
     if(!j.im){j.made=image_make(&t);const Image &im=*j.made;j.w=im.width;j.h=im.height;j.d=im.depth;j.levels=im.levels;j.layers=im.layers;j.bpp=im.bpp;int bw=1,bh=1;nvn_fmt_bpb(t.d.format,&bw,&bh);j.native=!im.decoded && (bw>1 || bh>1);
         if(im.aspects!=VK_IMAGE_ASPECT_COLOR_BIT || im.decoded || im.samples!=VK_SAMPLE_COUNT_1_BIT){j.failed=true;return;}}
     std::vector<XbgDeswLevel> plan;uint64_t shader_bytes=0;const uint64_t total=xbg_desw_plan(&t.d,j.w,j.h,j.d,j.levels,j.layers,j.bpp,j.native,0,size,plan,&shader_bytes);
@@ -4118,6 +4147,7 @@ void land(Job &j,Image &im){Slot &s=recording_slot();
     s.pro_images.push_back({im.image,im.layout,im.aspects,im.levels,im.layers,j.dst.hold->buffer,std::move(j.copies)});im.layout=VK_IMAGE_LAYOUT_GENERAL;++uploads_prologue;
     retire_object(j.dst.hold);if(j.src.hold)retire_object(j.src.hold);
     im.uploaded=true;im.dirty_stamp=0;im.stable_checks=0;im.cpu_hash=j.hash;im.checked_submission=stats.submissions;provenance_write(im,__LINE__);
+    if(j.sparse){im.sparse=true;im.sparse_gen=j.sparse_gen;im.sparse_stamp=j.sparse_stamp;}   // [ETERNAL nx2b] later remaps / writes since the worker's read are seen (get_image_slow's sparse re-check)
     if(partial_eligible(im,&im.source) && !ab_off("texdirty")){nvn_dirty_protect(im.source.mem,im.source.L.size);im.dirty_stamp=im.dirty_seen=nvn_dirty_now();im.stable_checks=4;}
     ++f_n;f_bytes+=j.bytes;}
 void adopt(Job &j){
@@ -4161,6 +4191,9 @@ void shutdown(){
 }
 void report(double f){
     if(mode<=0)return;size_t pend,rdy;uint64_t rb;{std::lock_guard<std::mutex> l(mu);pend=pending.size();rdy=ready.size();rb=ready_bytes;}
+    if(want_small||want_sparse||q_small||q_sparse)xbg_logf("NVN PERF texstream-firstuse per_frame queued_small=%.1f queued_sparse=%.1f not_queued: small=%.1f sparse=%.1f (use_min_kb=%llu reg_min_kb=%llu sparse=%d)",
+        q_small/f,q_sparse/f,want_small/f,want_sparse/f,(unsigned long long)(use_min_bytes>>10),(unsigned long long)(reg_min_bytes>>10),int(sparse_on));   // [ETERNAL nx2b]
+    q_small=q_sparse=want_small=want_sparse=0;
     if(q_use||q_ph||q_reg||q_dup||q_over||prepared||landed||landed_ph||deferred||ph_made||ph_full||ph_forced||drop_dup||drop_dead||drop_alias||drop_stale||drop_fail||zero_waits||forgot||pend||rdy||want_has||want_inel||want_dead)
     xbg_logf("NVN PERF texstream ab=%d per_frame queued use=%.1f ph=%.1f reg=%.1f (dup %.1f over_budget %.1f not: has_image %.1f ineligible %.1f dead %.1f) prepared=%.1f/%.2fMB landed=%.1f/%.2fMB (completions %.1f) placeholders made=%.1f full=%.1f forced=%.1f deferred_ids=%.1f worker_ms=%.2f adopt_ms=%.2f window dropped dup/dead/alias/stale/fail=%llu/%llu/%llu/%llu/%llu zero_waits=%llu forgot=%llu budget_frames=%llu inline=%llu backlog pending=%zu ready=%zu/%.1fMB chunks=%llu",
         int(ab_frame_on),q_use/f,q_ph/f,q_reg/f,q_dup/f,q_over/f,want_has/f,want_inel/f,want_dead/f,prepared/f,prepared_bytes/1048576.0/f,landed/f,landed_bytes/1048576.0/f,landed_ph/f,ph_made/f,ph_full/f,ph_forced/f,deferred/f,worker_ns/1e6/f,adopt_ns/1e6/f,
