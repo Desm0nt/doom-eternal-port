@@ -43,6 +43,7 @@ extern "C" int xbg_completion_wait_selftest(char *report,size_t bytes);
 #include "xbg_spirv_raster.h"
 #include "xbg_spirv_gspass.h"
 #include "xbg_spirv_poolidx.h"   // [ETERNAL] bindless residency: pool indices a draw can take
+#include "xbg_spirv_bda.h"   // [ETERNAL] DM_GFX_BDA: UBO-addressed storage buffers as physical pointers (namespace bda)
 #include "../../nvn/nvn_cover.h"
 extern "C" {
 #include "../../tex/nvn_deswizzle.h"
@@ -330,6 +331,7 @@ bool no_mutable_images=true;uint64_t mutable_upgrades=0;unsigned mutable_test=0;
 struct Image;void upgrade_mutable(Image &im,VkFormat want=VK_FORMAT_UNDEFINED);
 extern "C" int dm_vk_format_list __attribute__((weak));
 extern "C" int dm_vk_descriptor_indexing __attribute__((weak));   // [ETERNAL] vulkan_present.cpp: VK_EXT_descriptor_indexing enabled (partially bound + sampled-image update-after-bind)
+extern "C" int dm_vk_bda __attribute__((weak));   // [ETERNAL] vulkan_present.cpp: bufferDeviceAddress enabled (DM_GFX_BDA=1 and the device has it)
 extern "C" int dm_vk_cond_render __attribute__((weak));   // [ETERNAL gpu-sync] vulkan_present.cpp: VK_EXT_conditional_rendering enabled (only with DM_GFX_COND_RENDER=1)
 bool perf_timing=true; // always-on wall-time breakdown for NVN PERF (exclusive deltas)
 // Every scope reads the clock twice (~85k reads per D2R camp frame; ~105 ns each through the vDSO on Adreno 730
@@ -491,6 +493,45 @@ const VkFormatProperties &format_properties(VkFormat f){
 }
 struct ArenaChunk{VkBuffer buffer{};VkDeviceMemory memory{};uint8_t *mapped{};VkDeviceSize size=0,used=0;bool coherent=true;};
 constexpr VkBufferUsageFlags arena_usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT|VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT|VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT|VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT|VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_INDEX_BUFFER_BIT|VK_BUFFER_USAGE_VERTEX_BUFFER_BIT|VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+// [ETERNAL] DM_GFX_BDA (default 0): the storage buffers Ryujinx derived from a UBO-held 64-bit address (source 11) become physical pointers
+// (VK_KHR_buffer_device_address) into the zero-copy guest memory itself: no size, no copy, no writeback, as a Maxwell global-memory access
+// on the Switch. The shader keeps its descriptor; what is bound is a 32-byte pointer block (XbgBdaPointerBlock, xbg_spirv_bda.cpp) the build
+// fills per draw: base = device address of the guest address (the chunk's address + offset) when the address lies in a zero-copy chunk and no
+// hazard is known in its footprint, else of the snapshot / readback copy the old path makes (fallback). DM_GFX_BDA_GUARD: 0 bare pointer,
+// 1 (default) an access past limit_words lands in a scratch slot instead of faulting the GPU (a physical pointer has no robust access),
+// 2 also counts them per (shader, binding) and logs the counts (NVN PERF bda). DM_GFX_BDA_LIMIT=chunk (default: the rest of the chunk,
+// Switch semantics) | cap (the old bound size: the guard then reports exactly what the 256 KiB cap used to drop).
+// DM_GFX_BDA_FOOTPRINT (default 256 KiB): the part of the range the hazard checks (sticky pages, pending results) and the writeback
+// registration of a written binding cover; accesses beyond it are the Switch's unordered semantics (the shader sees whatever is there).
+// Every buffer that can back a converted binding (arenas, zero-copy chunks, wtrack versions) is created with SHADER_DEVICE_ADDRESS usage.
+namespace bda {
+int enabled=-1,guard=1;uint64_t footprint=256*1024;bool limit_cap=false;
+PFN_vkGetBufferDeviceAddressKHR get_address=nullptr;std::unordered_map<VkBuffer,VkDeviceAddress> addresses;
+uint64_t direct=0,direct_written=0,fallback=0,fb_why[5]={},blocks=0;std::atomic<uint64_t> shaders{0},bindings_converted{0},bindings_kept{0};   // fb_why: 0 no range 1 no chunk 2 no address 3 sticky 4 pending; shaders...: both loaders
+bool on(){
+#ifndef DM_GAME_ETERNAL
+    return false;
+#else
+    static const int once=[]{const char *e=getenv("DM_GFX_BDA");int want=e?atoi(e):0;const int dev=&dm_vk_bda?dm_vk_bda:0;   // a function-local static: the warm-up threads may ask first
+        if(want && dev)get_address=(PFN_vkGetBufferDeviceAddressKHR)vkGetDeviceProcAddr(cfg.device,"vkGetBufferDeviceAddressKHR");
+        if(want && dev && !get_address)get_address=(PFN_vkGetBufferDeviceAddressKHR)vkGetDeviceProcAddr(cfg.device,"vkGetBufferDeviceAddress");
+        enabled=want && dev && get_address && cfg.enabled_core.shaderInt64?1:0;
+        {const char *g=getenv("DM_GFX_BDA_GUARD");if(g)guard=atoi(g);if(guard<0)guard=0;if(guard>2)guard=2;}
+        {const char *f=getenv("DM_GFX_BDA_FOOTPRINT");if(f){footprint=strtoull(f,nullptr,0);if(footprint<4096)footprint=4096;}}
+        {const char *l=getenv("DM_GFX_BDA_LIMIT");limit_cap=l && !strcmp(l,"cap");}
+        xbg_logf("NVN DM_GFX_BDA=%d (wanted %d, device bufferDeviceAddress %d, proc %d, shaderInt64 %u): UBO-addressed storage buffers as physical pointers; guard=%d limit=%s footprint=%llu",enabled,want,dev,int(get_address!=nullptr),unsigned(cfg.enabled_core.shaderInt64),guard,limit_cap?"cap":"chunk",(unsigned long long)footprint);
+        return enabled;}();
+    return once>0;
+#endif
+}
+VkBufferUsageFlags usage(){return arena_usage|(on()?VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_KHR:0);}
+// chained into every allocation of such a buffer (a shared read-only struct: the allocate call does not write it)
+const VkMemoryAllocateFlagsInfoKHR alloc_flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO_KHR,nullptr,VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT_KHR,0};
+const void *alloc_pnext(const void *next){return on()?static_cast<const void*>(&alloc_flags):next;}   // only for chains that are otherwise empty
+VkDeviceAddress address(VkBuffer b){if(!b || !get_address)return 0;auto it=addresses.find(b);if(it!=addresses.end())return it->second;
+    VkBufferDeviceAddressInfoKHR info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO_KHR};info.buffer=b;const VkDeviceAddress a=get_address(cfg.device,&info);addresses.emplace(b,a);return a;}
+void forget(VkBuffer b){addresses.erase(b);}
+}
 constexpr VkDeviceSize arena_chunk_bytes=32ull*1024*1024;
 constexpr VkDeviceSize arena_flush_bytes=96ull*1024*1024;
 VkDeviceSize arena_alignment=256;
@@ -505,7 +546,7 @@ struct Arena {
     std::vector<ArenaChunk> chunks;size_t current=0;bool cached=false;VkDeviceSize used_total=0,peak=0;
     ArenaChunk make(VkDeviceSize bytes){
         CPU_SCOPE(Buffer);ArenaChunk c;c.size=bytes;
-        VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};ci.size=bytes;ci.usage=arena_usage;ci.sharingMode=VK_SHARING_MODE_EXCLUSIVE;VK(vkCreateBuffer(cfg.device,&ci,nullptr,&c.buffer));
+        VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};ci.size=bytes;ci.usage=bda::usage();ci.sharingMode=VK_SHARING_MODE_EXCLUSIVE;VK(vkCreateBuffer(cfg.device,&ci,nullptr,&c.buffer));
         VkMemoryRequirements r;vkGetBufferMemoryRequirements(cfg.device,c.buffer,&r);
         uint32_t type=cached?find_memory(r.memoryTypeBits,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,VK_MEMORY_PROPERTY_HOST_CACHED_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT):find_memory(r.memoryTypeBits,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         if(cached && !(memories.memoryTypes[type].propertyFlags&VK_MEMORY_PROPERTY_HOST_CACHED_BIT))type=find_memory(r.memoryTypeBits,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
@@ -517,7 +558,7 @@ struct Arena {
                 if((r.memoryTypeBits>>i&1) && (f&(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))==(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) && !(f&VK_MEMORY_PROPERTY_HOST_CACHED_BIT)){type=i;break;}}}
         c.coherent=(memories.memoryTypes[type].propertyFlags&VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)!=0;
         {static int logged[2];if(!logged[cached]++)xbg_logf("NVN arena chunk cached=%d memoryType=%u flags=%#x heap=%u",int(cached),type,unsigned(memories.memoryTypes[type].propertyFlags),memories.memoryTypes[type].heapIndex);}
-        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};ai.allocationSize=r.size;ai.memoryTypeIndex=type;
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};ai.pNext=bda::alloc_pnext(nullptr);ai.allocationSize=r.size;ai.memoryTypeIndex=type;
         VK(vkAllocateMemory(cfg.device,&ai,nullptr,&c.memory));VK(vkBindBufferMemory(cfg.device,c.buffer,c.memory,0));
         void *p=nullptr;VK(vkMapMemory(cfg.device,c.memory,0,VK_WHOLE_SIZE,0,&p));c.mapped=static_cast<uint8_t*>(p);return c;
     }
@@ -1490,6 +1531,7 @@ void save_pipeline_cache(){
 }
 extern bool tex_dirty;extern uint64_t tex_dirty_tracked,tex_dirty_checks,tex_dirty_changed;extern uint64_t hash_site_bytes[4],hash_site_calls[4];extern std::map<int,uint64_t> pass_end_lines;extern uint64_t read_break_why[8],depth_feedback_reads;namespace zc{extern int enabled;extern uint64_t hits,sticky_misses,align_misses,pending_misses,mapped_bytes;void lifecycle_stats();}
 namespace zc{void miss_report(double f);}   // [ETERNAL snap-reasons] NVN PERF snap-miss line
+namespace bda{void report(double f);}   // [ETERNAL] NVN PERF bda line (DM_GFX_BDA)
 int snap_trim_mode();int snap_front_mode();extern uint64_t snap_front_early,snap_sub_views,snap_sub_bytes,snap_trim_binds,snap_trim_saved,snap_trim_scans,snap_trim_scan_idx,snap_trim_full;
 extern uint64_t guest_barriers_skipped,storage_chained,storage_merges,barriers_avoided,pro_copies,partial_blocks,partial_bytes,partial_uploads,partial_prologue,gpu_indirect_draws,gpu_indirect_fallbacks,gpu_indirect_cpu;   // texture checks through the dirty tracker (get_image)
 // 3D 画面加亮的读数（定义在 dispatch 前的 namespace bright）
@@ -1545,7 +1587,7 @@ void perf_frame(){
     xbg_logf("NVN PERF uniform_trimmed_bindings=%llu snap_mb_per_frame other=%.2f vertex=%.2f index=%.2f storage=%.2f texel=%.2f uniform=%.2f requested vertex=%.2f index=%.2f storage=%.2f",(unsigned long long)uniform_trimmed,snap_site_bytes[0]/1048576.0/f,snap_site_bytes[1]/1048576.0/f,snap_site_bytes[2]/1048576.0/f,snap_site_bytes[3]/1048576.0/f,snap_site_bytes[4]/1048576.0/f,snap_site_bytes[5]/1048576.0/f,snap_site_req[1]/1048576.0/f,snap_site_req[2]/1048576.0/f,snap_site_req[3]/1048576.0/f);for(auto &b:snap_site_bytes)b=0;for(auto &b:snap_site_req)b=0;
     xbg_logf("NVN PERF quad_rewrites=%llu warp_rewrites=%llu ldc_folds=%llu temps_forwarded=%llu nan_minmax=%llu",(unsigned long long)quad_rewrites.load(std::memory_order_relaxed),(unsigned long long)warp_rewrites.load(std::memory_order_relaxed),(unsigned long long)ldc_folds.load(std::memory_order_relaxed),(unsigned long long)temps_forwarded.load(std::memory_order_relaxed),(unsigned long long)nan_minmax_swaps.load(std::memory_order_relaxed));
     xbg_logf("NVN PERF gpu-ports ldc_canon=%llu canon_merges=%llu f2i_notrunc=%llu psize_modules=%llu nan_sat_kept=%llu lazy_clear folded=%.2f flushed=%.2f appended=%.2f clear_attachments=%.2f",(unsigned long long)gp_canon.load(std::memory_order_relaxed),(unsigned long long)gp_canon_merges.load(std::memory_order_relaxed),(unsigned long long)gp_f2i.load(std::memory_order_relaxed),(unsigned long long)gp_psize.load(std::memory_order_relaxed),(unsigned long long)gp_nan_sat_kept.load(std::memory_order_relaxed),gp_lazy_folded/f,gp_lazy_flushed/f,gp_lazy_appended/f,gp_clear_att/f);gp_lazy_folded=gp_lazy_flushed=gp_lazy_appended=gp_clear_att=0;
-    xbg_logf("NVN PERF snapfront front_hits=%.1f map_hits=%.1f invalidations=%.1f erased=%.1f fast_skips=%.1f",snap_front_hits/f,snap_map_hits/f,snap_invalidations/f,snap_invalidated/f,snap_fast_skips/f);snap_fast_skips=0;zc::miss_report(f);
+    xbg_logf("NVN PERF snapfront front_hits=%.1f map_hits=%.1f invalidations=%.1f erased=%.1f fast_skips=%.1f",snap_front_hits/f,snap_map_hits/f,snap_invalidations/f,snap_invalidated/f,snap_fast_skips/f);snap_fast_skips=0;zc::miss_report(f);bda::report(f);
     if(snap_trim_mode() || snap_front_mode()){xbg_logf("NVN PERF snap-trim mode=%d trimmed_binds=%.1f saved_mb=%.2f untrimmed_binds=%.1f index_scans=%.1f scanned_kidx=%.1f | front mode=%d early_hits=%.1f sub_views=%.1f sub_mb=%.2f",snap_trim_mode(),snap_trim_binds/f,snap_trim_saved/1048576.0/f,snap_trim_full/f,snap_trim_scans/f,snap_trim_scan_idx/1000.0/f,snap_front_mode(),snap_front_early/f,snap_sub_views/f,snap_sub_bytes/1048576.0/f);snap_trim_binds=snap_trim_saved=snap_trim_full=snap_trim_scans=snap_trim_scan_idx=snap_front_early=snap_sub_views=snap_sub_bytes=0;}xbg_logf("NVN PERF textures bc_native=%llu bc_decoded=%llu live_images=%.1fMB bc_images=%.1fMB bc_payload=%.1fMB",(unsigned long long)native_bc_images,(unsigned long long)decoded_bc_images,image_bytes_live/1048576.0,bc_image_bytes_live/1048576.0,bc_data_bytes_live/1048576.0);snap_front_hits=snap_map_hits=snap_invalidations=snap_invalidated=0;
     if(bright::enabled){xbg_logf("NVN PERF bright applied=%.2f k=%.2f",bright::applied/f,bright::last_k);bright::applied=0;}
     if(holes_dx::pre || holes_dx::eq || holes_dx::a2c || holes_dx::restart_list || holes_dx::byp_over){using namespace holes_dx;xbg_logf("NVN PERF holes pre=%.1f eq=%.1f eq_nomatch=%.1f[mode=%.1f cull=%.1f front=%.1f bias=%.1f clamp=%.1f discard=%.1f bounds=%.1f vp=%.1f sc=%.1f nopre=%.1f] a2c=%.1f a2c_off=%.1f restart_list=%.1f bypass_overwrite=%.1f diff=%.1f nontrivial=%.1f extra_lists=%.1f inst_replay=%.1f eq_bias=%.1f",pre/f,eq/f,eq_nomatch/f,nomatch_field[0]/f,nomatch_field[1]/f,nomatch_field[2]/f,nomatch_field[3]/f,nomatch_field[4]/f,nomatch_field[5]/f,nomatch_field[6]/f,nomatch_field[7]/f,nomatch_field[8]/f,nomatch_field[9]/f,a2c/f,a2c_off/f,restart_list/f,byp_over/f,byp_over_diff/f,byp_nontriv/f,byp_extra/f,byp_inst/f,eq_bias/f);pre=eq=eq_nomatch=a2c=a2c_off=restart_list=byp_over=byp_over_diff=byp_nontriv=byp_extra=byp_inst=eq_bias=0;memset(nomatch_field,0,sizeof nomatch_field);}
@@ -1794,10 +1836,10 @@ bool activate(Tracked &t){
     size_t npages=(pend-t.pbegin)>>12;
     auto *dirty=new std::atomic<uint8_t>[npages];for(size_t i=0;i<npages;i++)dirty[i].store(0);
     for(unsigned vi=0;vi<slot_count;vi++){Version &v=t.v[vi];   // [DOOM r1] one version per ring slot
-        VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};ci.size=t.bytes;ci.usage=arena_usage;ci.sharingMode=VK_SHARING_MODE_EXCLUSIVE;VK(vkCreateBuffer(cfg.device,&ci,nullptr,&v.buffer));
+        VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};ci.size=t.bytes;ci.usage=bda::usage();ci.sharingMode=VK_SHARING_MODE_EXCLUSIVE;VK(vkCreateBuffer(cfg.device,&ci,nullptr,&v.buffer));
         VkMemoryRequirements r;vkGetBufferMemoryRequirements(cfg.device,v.buffer,&r);uint32_t type=find_memory(r.memoryTypeBits,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         v.coherent=(memories.memoryTypes[type].propertyFlags&VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)!=0;
-        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};ai.allocationSize=r.size;ai.memoryTypeIndex=type;VK(vkAllocateMemory(cfg.device,&ai,nullptr,&v.memory));VK(vkBindBufferMemory(cfg.device,v.buffer,v.memory,0));
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};ai.pNext=bda::alloc_pnext(nullptr);ai.allocationSize=r.size;ai.memoryTypeIndex=type;VK(vkAllocateMemory(cfg.device,&ai,nullptr,&v.memory));VK(vkBindBufferMemory(cfg.device,v.buffer,v.memory,0));
         void *p=nullptr;VK(vkMapMemory(cfg.device,v.memory,0,VK_WHOLE_SIZE,0,&p));v.mapped=static_cast<uint8_t*>(p);v.stale.assign(npages,1);
     }
     regions[n].dirty=dirty;regions[n].begin.store(t.pbegin);regions[n].end.store(pend);nregions.store(n+1,std::memory_order_release);t.region=n;
@@ -1957,8 +1999,9 @@ uint64_t backing_alive=0,maps=0,reuses=0,releases=0,capacity_fallbacks=0,generat
 unsigned active=0,high_water=0;
 struct Backing {
     VkDevice device=cfg.device;VkBuffer buffer{};VkDeviceMemory memory{};AHardwareBuffer *ahb=nullptr;uint64_t pinned_serial[slot_max]={};
+    VkDeviceAddress dev=0;   // [ETERNAL] DM_GFX_BDA: the buffer's device address (0: none); guest address a in the chunk -> dev + (a - lo)
     Backing(){++backing_alive;}
-    ~Backing(){if(buffer)vkDestroyBuffer(device,buffer,nullptr);if(memory)vkFreeMemory(device,memory,nullptr);if(ahb)AHardwareBuffer_release(ahb);--backing_alive;}
+    ~Backing(){if(buffer){bda::forget(buffer);vkDestroyBuffer(device,buffer,nullptr);}if(memory)vkFreeMemory(device,memory,nullptr);if(ahb)AHardwareBuffer_release(ahb);--backing_alive;}
 };
 struct Chunk{uintptr_t lo=0;size_t n=0;const void *owner=nullptr;uintptr_t pool_lo=0;size_t pool_n=0;uint64_t generation=0;std::shared_ptr<Backing> backing;std::vector<uint8_t> sticky;};
 Chunk table[512];std::atomic<int> count{0};std::mutex mu;int enabled=-1;
@@ -2021,13 +2064,16 @@ bool map_chunk(const void *owner,uintptr_t pool_lo,size_t pool_n,uint64_t gen,ui
     int fd=-1;if(!AHardwareBuffer_sendHandleToUnixSocket(b.ahb,sv[0]))fd=recv_fd(sv[1]);close(sv[0]);close(sv[1]);
     if(fd<0){xbg_logf("NVN zero-copy: no dma-buf fd");return false;}
     VkExternalMemoryBufferCreateInfo eb{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};eb.handleTypes=VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
-    VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bc.pNext=&eb;bc.size=n;bc.usage=arena_usage;
+    VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bc.pNext=&eb;bc.size=n;bc.usage=bda::usage();
     VkAndroidHardwareBufferPropertiesANDROID props{VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID};
     VkBuffer created=VK_NULL_HANDLE;if(vkCreateBuffer(cfg.device,&bc,nullptr,&created)){xbg_logf("NVN zero-copy: buffer creation failed");close(fd);return false;}b.buffer=created;
     if(get_props(cfg.device,b.ahb,&props)){xbg_logf("NVN zero-copy: buffer properties failed");close(fd);return false;}
     VkImportAndroidHardwareBufferInfoANDROID imp{VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID};imp.buffer=b.ahb;
     VkMemoryDedicatedAllocateInfo ded{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};ded.buffer=b.buffer;imp.pNext=&ded;
-    VkMemoryAllocateInfo a{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};a.pNext=&imp;a.allocationSize=props.allocationSize;a.memoryTypeIndex=0;
+    // [ETERNAL] DM_GFX_BDA: the imported pages get a device address too (an AHB import with VkMemoryAllocateFlagsInfo chained: the dedicated
+    // import is unchanged, the flag only asks the driver for an address; the retry below without the dedicated info keeps it)
+    VkMemoryAllocateFlagsInfoKHR bflags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO_KHR};bflags.flags=VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT_KHR;bflags.pNext=&imp;
+    VkMemoryAllocateInfo a{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};a.pNext=bda::on()?static_cast<const void*>(&bflags):static_cast<const void*>(&imp);a.allocationSize=props.allocationSize;a.memoryTypeIndex=0;
     while(a.memoryTypeIndex<32 && !(props.memoryTypeBits&(1u<<a.memoryTypeIndex)))++a.memoryTypeIndex;
     // [ETERNAL] The pages are CPU-cached (READ_OFTEN|WRITE_OFTEN): import them as a HOST_CACHED|HOST_COHERENT type so the GPU reaches
     // them IO-coherently. Qualcomm's driver lists such a type first; Turnip lists 0x7 (uncached) first and 0xf second, so the first
@@ -2044,6 +2090,7 @@ bool map_chunk(const void *owner,uintptr_t pool_lo,size_t pool_n,uint64_t gen,ui
     if(r){imp.pNext=nullptr;allocated=VK_NULL_HANDLE;r=vkAllocateMemory(cfg.device,&a,nullptr,&allocated);}
     if(r){xbg_logf("NVN zero-copy: import failed %d",int(r));close(fd);return false;}b.memory=allocated;
     if(vkBindBufferMemory(cfg.device,b.buffer,b.memory,0)){xbg_logf("NVN zero-copy: buffer bind failed");close(fd);return false;}
+    if(bda::on()){b.dev=bda::address(b.buffer);static unsigned told=0;if(told++<4 || !b.dev)xbg_logf("NVN BDA chunk guest=%p+%zu device=%#llx%s",(void*)lo,n,(unsigned long long)b.dev,b.dev?"":" (NO ADDRESS: this chunk falls back)");}
     // carry the current contents over, then put the shared pages at the guest address
     void *tmp=mmap(nullptr,n,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
     if(tmp==MAP_FAILED){xbg_logf("NVN zero-copy: dma-buf mmap failed errno=%d",errno);close(fd);return false;}
@@ -2832,8 +2879,12 @@ struct WbIndex{struct E{uint64_t b,e;size_t idx;};std::vector<E> v;std::vector<u
         for(auto &c:cov){if(c.first>at)out.push_back({at,c.first});at=std::max(at,c.second);}
         if(at<e)out.push_back({at,e});return true;}};
 // Applies l[i] to guest memory: all of it, or (DM_GFX_WB_NARROW, CPU_NO_ACCESS pool, no image alias) only the pieces no newer writeback of l overwrites.
+// [ETERNAL] DM_GFX_BDA: a writeback whose buffer IS the guest memory (a zero-copy chunk the GPU wrote through a pointer): nothing to copy,
+// the entry only made CPU reads and later GPU reads wait for / order after the write (cpu_access, pending_view).
+inline bool wb_direct(const PendingWriteback &w){return uintptr_t(w.buffer.mapped)==uintptr_t(w.addr);}
 void wb_apply(std::vector<PendingWriteback> &l,size_t i,const WbIndex *index){
     PendingWriteback &w=l[i];writeback_bytes+=w.bytes;w.buffer.invalidate();
+    if(wb_direct(w)){invalidate_cpu_range(w.addr,w.bytes);return;}
     if(index && nvn_pool_flags){static std::vector<std::pair<uint64_t,uint64_t>> pieces;
         if(index->uncovered(l,i,pieces)){const int pf=nvn_pool_flags(reinterpret_cast<const void*>(uintptr_t(w.addr)),size_t(w.bytes));
             bool image=false;if(pf>=0 && !(pf&~0x3ff) && (pf&7)==1 && !(pf&8))for_images_overlapping(w.addr,w.bytes,[&](Image &){image=true;});
@@ -3411,6 +3462,8 @@ struct Shader {std::string key;uint32_t stage;VkShaderModule module{},module_np{
     int gs_gate_slot=-1;uint32_t gs_gate_offset=0,gs_gate_value=0; // [perf3] pass-through GS: uniform slot / byte / value of its switch (xbg_spirv_gs_passthru_gate)
     uint32_t pool_mask=0; // [ETERNAL] set-1 bindless pool arrays it reads (bindless::TEX2D/TEX3D/SAMP bits); stripped from bindings
     std::shared_ptr<const XbgPoolIdxProgram> pool_index; // [ETERNAL] how its pool indices are computed (bindless::analyze; null: none / not analysable)
+    std::vector<uint32_t> bda_bindings; // [ETERNAL] DM_GFX_BDA: source-11 bindings the module reads through pointer blocks (xbg_spirv_bda_scan); the build binds a pointer block there
+    bool bda_has(uint32_t binding) const {for(uint32_t b:bda_bindings)if(b==binding)return true;return false;}
     uint32_t image_format(uint32_t binding) const {for(auto &f:image_formats)if(f.first==binding)return f.second;return 0;}
     ~Shader(){if(module)vkDestroyShaderModule(cfg.device,module,nullptr);if(module_np)vkDestroyShaderModule(cfg.device,module_np,nullptr);}};
 // Storage buffers written by a shader. Pointers rooted at a storage-buffer
@@ -3513,6 +3566,7 @@ std::set<uint32_t> spirv_storage_writes(const std::vector<uint32_t> &w,bool &unk
         // at OpFunctionCall, so stores through parameters need no extra mark.
         case 55:if(n>=3)root[w[i+2]]=0xffffffffu;break;
         case 65:case 66:case 67:case 83:case 124:if(n>=4){auto r=root.find(w[i+3]);if(r!=root.end())root[w[i+2]]=r->second;}break;
+        case 120:if(n>=4)root[w[i+2]]=0xfffffffeu;break; // [ETERNAL] OpConvertUToPtr: a physical pointer (DM_GFX_BDA, xbg_spirv_bda.cpp); its stores are no binding's (load_shader adds those from the pass)
         case 62:case 63:case 228:if(n>=2){if(root.count(w[i+1]))mark(w[i+1]);else unknown=true;}break; // OpStore/OpCopyMemory/OpAtomicStore
         case 57:for(uint32_t k=4;k<n;k++)mark(w[i+k]);break; // pointer arguments to calls
         case 169:case 245:for(uint32_t k=3;k<n;k++)mark(w[i+k]);break; // select/phi over pointers
@@ -3761,6 +3815,14 @@ void warp_rewrite(std::vector<uint32_t> &words,uint32_t stage,const char *key,co
 // Redmi K50 Ultra camp at scale 0.75 with both: GPU 15.70 -> 14.34 ms a frame; the shadow map 1,498 -> 711 us, the main pass
 // 6,019 -> 5,435 us, the depth pre-pass 1,356 -> 1,059 us. Either one alone changed nothing measurable.
 bool ldc_fold=false,forward_temps=false;std::atomic<uint64_t> ldc_folds{0},temps_forwarded{0};
+// [ETERNAL] DM_GFX_BDA: the source-11 storage buffers of a module as pointer blocks (xbg_spirv_bda.cpp), after every other rewrite (the pass
+// matches the translator's access form, which the rewrites above keep), in both loaders; a binding the pass cannot convert keeps its bounded SSBO.
+void bda_rewrite(std::vector<uint32_t> &words,const std::vector<xbg_shader_binding> &bs,const char *key,const char *loader){
+    if(!bda::on())return;std::vector<uint32_t> want;for(auto &b:bs)if(b.source==XBG_SOURCE_STORAGE_UBO && b.type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && b.count==1)want.push_back(b.binding);
+    if(want.empty())return;std::vector<uint32_t> out,conv;const size_t k=xbg_spirv_bda_rewrite(words.data(),words.size(),want.data(),want.size(),bda::guard,out,&conv);
+    if(k){words.swap(out);bda::shaders.fetch_add(1,std::memory_order_relaxed);bda::bindings_converted.fetch_add(k,std::memory_order_relaxed);}bda::bindings_kept.fetch_add(want.size()-k,std::memory_order_relaxed);
+    static std::atomic<unsigned> told{0};if(told.fetch_add(1,std::memory_order_relaxed)<64 || k<want.size())xbg_logf("NVN BDA shader=%s loader=%s source-11 bindings=%zu converted=%zu%s",key,loader,want.size(),k,k<want.size()?" (the rest keep bounded SSBOs: not the translator's access form)":"");
+}
 // [ETERNAL gpu-ports, from DOOM 2016 r3] exact shader rewrites after the forwarding, default 1 (markers gfx-ldc-canon / gfx-f2i-notrunc / gfx-no-psize, env DM_GFX_...):
 // ldc_canon: DM_GFX_LDC_CANON, one vec4 index value per constant-buffer row so NIR merges the LDCs of a row (xbg_spirv_ldc.cpp); f2i_notrunc: DM_GFX_F2I_NOTRUNC,
 // Trunc dropped before ConvertFToU/S (xbg_spirv_peep.cpp); no_psize: DM_GFX_NO_PSIZE, a second vertex module without the gl_PointSize = 1.0 store that draw() takes
@@ -3943,7 +4005,7 @@ Shader *load_shader(const void *control){
     // gfx-shader-reuse：预热线程已改写过这个着色器时直接取用；2 时照样改写，与取来的逐字比对。
     // gfx-shader-reuse: take the warm-up threads' rewrite of this shader when there is one; with 2, rewrite as well and compare word by word.
     std::vector<uint32_t> reused;const bool have_reused=(shader_reuse || (h.stage==5 && warm::compute_reuse)) && !ab_off("shreuse") && warm::take_rewritten(key,reused);   // [ETERNAL] compute: DM_GFX_WARM_COMPUTE_REUSE
-    if(!have_reused || shader_reuse==2){quad_rewrite(words,h.stage,key.c_str(),"runtime");warp_rewrite(words,h.stage,key.c_str(),"runtime");tidy_rewrite(words);
+    if(!have_reused || shader_reuse==2){quad_rewrite(words,h.stage,key.c_str(),"runtime");warp_rewrite(words,h.stage,key.c_str(),"runtime");tidy_rewrite(words);bda_rewrite(words,p->bindings,key.c_str(),"runtime");
         if(have_reused && reused!=words){++shader_reuse_mismatches;xbg_logf("NVN shader reuse MISMATCH %s stage=%u words=%zu/%zu",key.c_str(),h.stage,reused.size(),words.size());}}
     else words.swap(reused);
     if(have_reused)++shaders_reused;
@@ -3953,6 +4015,10 @@ Shader *load_shader(const void *control){
     p->raster=xbg_spirv_raster_facts(words.data(),words.size(),h.stage);
     p->image_formats=spirv_storage_formats(words);
     {bool unknown=false;p->storage_writes=spirv_storage_writes(words,unknown);if(unknown){for(auto &b:p->bindings)if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)p->storage_writes.insert(b.binding);}}
+#ifdef DM_GAME_ETERNAL
+    // [ETERNAL] DM_GFX_BDA: the bindings the (runtime or warm-up) rewrite turned into pointer blocks, and which of them the module writes through its pointers
+    if(bda::on()){std::vector<uint32_t> wr;xbg_spirv_bda_scan(words.data(),words.size(),p->bda_bindings,wr);for(uint32_t b:wr)p->storage_writes.insert(b);}
+#endif
     if(h.stage==0){p->input_classes.resize(p->inputs.size());need(xbg_vertex_input_classes(words.data(),words.size(),p->inputs.data(),p->inputs.size(),p->input_classes.data())==0,"Unsupported vertex input scalar interface");}
     load_t3=timing_clock();
     VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};ci.codeSize=words.size()*4;ci.pCode=words.data();capture_final_spirv(key,h.stage,ci);VK(vkCreateShaderModule(cfg.device,&ci,nullptr,&p->module));warm::register_module(p->module,key);
@@ -4121,9 +4187,13 @@ VkShaderModule load_module(const std::string &key){
     size_t off=sizeof(h)+size_t(h.binding_count)*sizeof(xbg_shader_binding)+size_t(h.input_count)*4+h.c1_bytes;if(off+h.spirv_bytes!=b.size())return VK_NULL_HANDLE;
     std::vector<uint32_t> w(h.spirv_bytes/4);memcpy(w.data(),b.data()+off,h.spirv_bytes);spv_override(file,w);pipeguard::note_sha(file,w);
 #ifdef DM_GAME_ETERNAL
-    {std::vector<xbg_shader_binding> bs(h.binding_count);if(h.binding_count)memcpy(bs.data(),b.data()+sizeof(h),bs.size()*sizeof(xbg_shader_binding));uint32_t mask=0;if(!bindless::rewrite(bs.data(),uint32_t(bs.size()),w,mask,file.c_str()))return VK_NULL_HANDLE;}
+    std::vector<xbg_shader_binding> bs(h.binding_count);if(h.binding_count)memcpy(bs.data(),b.data()+sizeof(h),bs.size()*sizeof(xbg_shader_binding));
+    {uint32_t mask=0;if(!bindless::rewrite(bs.data(),uint32_t(bs.size()),w,mask,file.c_str()))return VK_NULL_HANDLE;}
 #endif
     gscull_rewrite(w,h.stage,file.c_str(),"warm");lone_rewrite(w,h.stage,file.c_str(),"warm");early_tests_rewrite(w,h.stage,file.c_str());invariant_rewrite(w,h.stage,file.c_str());quad_rewrite(w,h.stage,file.c_str(),"warm");warp_rewrite(w,h.stage,file.c_str(),"warm");tidy_rewrite(w);
+#ifdef DM_GAME_ETERNAL
+    bda_rewrite(w,bs,file.c_str(),"warm");   // [ETERNAL] DM_GFX_BDA, the same last step as load_shader (shader reuse compares word by word)
+#endif
     if(vnp){std::vector<uint32_t> o;if(h.stage!=0 || !xbg_spirv_strip_pointsize(w.data(),w.size(),o))return VK_NULL_HANDLE;w.swap(o);}
     if(!vnp && (keep_rewritten || (compute_reuse && h.stage==5))){std::lock_guard<std::mutex> l(mu);rewritten.emplace(key,w);}
     VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};ci.codeSize=w.size()*4;ci.pCode=w.data();VkShaderModule m;if(vkCreateShaderModule(cfg.device,&ci,nullptr,&m)!=VK_SUCCESS)return VK_NULL_HANDLE;
@@ -4520,6 +4590,49 @@ std::map<std::vector<uint32_t>,LayoutEntry> layout_cache;
 std::map<std::array<const void*,7>,LayoutEntry*> shader_layouts; // shader set -> layout (bindings are immutable per shader)
 std::map<std::array<uint32_t,17>,VkSampler> sampler_cache;
 Arena static_arena; // never reset: immutable per-shader c1 constants
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL] DM_GFX_BDA, the build side (see the switch's comment at namespace bda above): the pointer blocks, the scratch slots an out-of-range
+// access lands in, and the per-build plan descriptors_build's two loops share for a source-11 binding.
+namespace bda {
+constexpr uint32_t SLOTS=2048,SLOT_BYTES=64;
+Buffer scratch{};VkDeviceAddress scratch_dev=0;
+std::map<std::pair<const void*,uint32_t>,uint32_t> slot_of;std::vector<std::pair<std::string,uint32_t>> slot_name;   // slot -> (shader key, binding); slot 0: every pair past SLOTS
+uint32_t slot(const Shader &s,uint32_t binding){
+    if(!scratch.buffer){scratch=static_arena.alloc(SLOTS*SLOT_BYTES);memset(scratch.mapped,0,SLOTS*SLOT_BYTES);scratch.flush();scratch_dev=address(scratch.buffer)+scratch.offset;slot_name.push_back({"overflow",0});}
+    const auto k=std::make_pair(static_cast<const void*>(&s),binding);auto it=slot_of.find(k);if(it!=slot_of.end())return it->second;
+    const uint32_t n=slot_name.size()<SLOTS?uint32_t(slot_name.size()):0;if(n)slot_name.push_back({s.key,binding});slot_of.emplace(k,n);return n;}
+// The 32-byte block bound at the binding: a per-submission stream allocation (a set holding one is never persistent, desc_memo_nopersist).
+Buffer block(VkDeviceAddress base,uint64_t limit_bytes,uint32_t sl){XbgBdaPointerBlock pb{};pb.base=base;pb.oob=scratch_dev+uint64_t(sl)*SLOT_BYTES;pb.limit_words=uint32_t(std::min<uint64_t>(limit_bytes/4,0xffffffffu));pb.slot=sl;++blocks;return stream_buffer(sizeof pb,&pb,sizeof pb);}
+struct Plan{unsigned st;uint32_t binding;NVNbufferRange r;zc::Chunk *chunk;uint64_t foot,limit;bool direct;};std::vector<Plan> plan;
+Plan *find_plan(unsigned st,uint32_t binding){for(auto &p:plan)if(p.st==st && p.binding==binding)return &p;return nullptr;}
+// Direct = the pointer goes into guest memory itself: the address lies in a zero-copy chunk with a device address, and in the footprint no page
+// is sticky (a replay-time CPU write would be seen out of order) and no pending GPU result of the copy path is still to land (an earlier
+// DIRECT write pending there is fine: it is already in place, and pending_view's barrier orders this read after it). limit: what the shader may
+// touch from the address (the rest of the chunk, or the old bound size with DM_GFX_BDA_LIMIT=cap).
+void decide(Plan &p){
+    p.chunk=nullptr;p.direct=false;p.foot=std::min<uint64_t>(p.r.size,footprint);p.limit=p.r.size;
+    if(!(p.r.address && p.r.size)){++fb_why[0];return;}
+    zc::Chunk *c=zc::find(p.r.address,1);if(!c){++fb_why[1];return;}
+    if(!c->backing->dev){++fb_why[2];return;}
+    const uint64_t off=p.r.address-c->lo,tail=c->n-off;p.foot=std::min<uint64_t>(p.foot,tail);p.limit=limit_cap?std::min<uint64_t>(p.r.size,tail):tail;
+    for(uint64_t pg=off>>12;pg<=(off+p.foot-1)>>12 && pg<c->sticky.size();pg++)if(c->sticky[pg]){++fb_why[3];return;}
+    if(overlaps_pending(p.r.address,p.foot)){Buffer v;if(!pending_view(p.r.address,p.foot,1,v) || v.buffer!=c->backing->buffer){++fb_why[4];return;}}
+    p.chunk=c;p.direct=true;}
+// A direct binding's view of the guest memory (the written range's writeback entry: Buffer.mapped == the guest address marks it in place)
+Buffer guest_view(const Plan &p){Buffer v{};v.buffer=p.chunk->backing->buffer;v.memory=p.chunk->backing->memory;v.offset=p.r.address-p.chunk->lo;v.size=size_t(p.foot);v.mapped=reinterpret_cast<void*>(uintptr_t(p.r.address));v.coherent=true;zc::pin(p.chunk->backing,recording_slot());return v;}
+void report(double f){if(!on())return;
+    xbg_logf("NVN PERF bda direct=%.1f (written %.1f) fallback=%.1f (no-range %.1f no-chunk %.1f no-address %.1f sticky %.1f pending %.1f) blocks=%.1f per frame; shaders=%llu bindings converted=%llu kept=%llu",
+        direct/f,direct_written/f,fallback/f,fb_why[0]/f,fb_why[1]/f,fb_why[2]/f,fb_why[3]/f,fb_why[4]/f,blocks/f,(unsigned long long)shaders.load(),(unsigned long long)bindings_converted.load(),(unsigned long long)bindings_kept.load());
+    direct=direct_written=fallback=blocks=0;memset(fb_why,0,sizeof fb_why);
+    if(guard>=2 && scratch.mapped){char line[1400];int at=snprintf(line,sizeof line,"NVN PERF bda oob (accesses past limit_words, per shader/binding since the last line):");unsigned shown=0,more=0;
+        for(uint32_t s=0;s<slot_name.size();s++){volatile uint32_t *cnt=reinterpret_cast<volatile uint32_t*>(static_cast<uint8_t*>(scratch.mapped)+size_t(s)*SLOT_BYTES+XBG_BDA_OOB_COUNT_OFFSET);const uint32_t v=*cnt;if(!v)continue;*cnt=0;
+            if(at<int(sizeof line)-96){at+=snprintf(line+at,sizeof line-at," %s/b%u=%u",slot_name[s].first.c_str(),slot_name[s].second,v);++shown;}else ++more;}
+        if(shown)xbg_logf("%s%s",line,more?" ...":"");}
+}
+}
+#else
+namespace bda{void report(double){}}
+#endif
 std::map<std::pair<float,float>,Buffer> support_static; // support block per viewport size (contents depend on it only)
 Buffer zero_ssbo_static{};   // [ETERNAL] A3: the zero buffer of a UBO-addressed SSBO without a range (read-only shaders): one immutable buffer, so a memoized set may hold it across frames
 struct SamplerFastKey{std::array<uint32_t,11> w;bool operator==(const SamplerFastKey &o)const{return w==o.w;}};
@@ -4571,7 +4684,7 @@ struct Descriptors {
     void defer_writeback(){const void *slot=&slots[slot_index];
         if((gscull_mask()&0x100) && state.shader[3]){if(gscull_ranges.size()>8192)gscull_ranges.clear();for(auto &v:written)gscull_ranges[v.first.first]=v.first.second;}
         for(auto &v:written){alias_check(v.first.first,v.first.second,"storage-writeback");if(draw_detail)draw_timing.storage(v.first.second);snapshot_invalidate(v.first.first,v.first.second);pending_writebacks.push_back({v.first.first,v.first.second,*v.second,slot});wb_box.add(v.first.first,v.first.second);}}
-    void writeback(){for(auto &v:written){if(draw_detail)draw_timing.storage(v.first.second);v.second->invalidate();invalidate_cpu_range(v.first.first,v.first.second);memcpy(reinterpret_cast<void*>(v.first.first),v.second->mapped,v.first.second);}}
+    void writeback(){for(auto &v:written){if(draw_detail)draw_timing.storage(v.first.second);v.second->invalidate();invalidate_cpu_range(v.first.first,v.first.second);if(uintptr_t(v.second->mapped)!=uintptr_t(v.first.first))memcpy(reinterpret_cast<void*>(v.first.first),v.second->mapped,v.first.second);}}   // [ETERNAL] DM_GFX_BDA: a direct (in-place) range copies nothing
     void capture_read_images(){for(auto &i:capture_inputs)capture_image(*i.image,i.has_view?&i.view:nullptr,i.label.c_str(),"post-draw",i.binding);}
 };
 void capture_read_buffers(const std::vector<Descriptors::InputBuffer> &inputs){
@@ -4657,7 +4770,7 @@ bool desc_abandon(Descriptors &out){
     for(auto &w:desc_chained){const Slot *s=static_cast<const Slot*>(w.slot);
         if(s->pending || s->recording){pending_writebacks.push_back(w);wb_box.add(w.addr,w.bytes);++requeued;continue;}   // still in flight: its retire applies it (newest for the range: at the end)
         // Retired (the waiting submission): its readback arena was reset but not reused (the slot does not record yet), apply as resolve_pending does.
-        const bool was=resolving_pending;resolving_pending=true;w.buffer.invalidate();invalidate_cpu_range(w.addr,w.bytes);memcpy(reinterpret_cast<void*>(w.addr),w.buffer.mapped,w.bytes);resolving_pending=was;++applied;}
+        const bool was=resolving_pending;resolving_pending=true;w.buffer.invalidate();invalidate_cpu_range(w.addr,w.bytes);if(!wb_direct(w))memcpy(reinterpret_cast<void*>(w.addr),w.buffer.mapped,w.bytes);resolving_pending=was;++applied;}
     desc_chained.clear();
     if(desc_abandons<=16 || (desc_abandons&255)==0)xbg_logf("NVN descriptors abandoned: submission inside the build (site=%d serial %llu -> %llu), chained writebacks applied=%zu requeued=%zu (total %llu)",
         desc_submit_site,(unsigned long long)desc_serial0,(unsigned long long)slot_serial,applied,requeued,(unsigned long long)desc_abandons);
@@ -6060,11 +6173,14 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
 void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCOPE(Descriptor);DescriptorRoot descriptor_measurement(&cpu_scope);
     // Uniform buffers use dynamic offsets (when the set fits the device limit) so per-draw constants do not change set contents.
     const unsigned dmode=dyn_mode_for(compute);
+#ifdef DM_GAME_ETERNAL
+    bda::plan.clear();   // [ETERNAL] DM_GFX_BDA: this build's decisions for its source-11 bindings
+#endif
     // Aliased NVN storage ranges must refer to the same VkBuffer allocation.
     // Snapshotting each binding separately loses writes observed through aliases.
     {DESC_SCOPE(Setup);
     struct Range{uint64_t begin,end;bool written;};static std::vector<Range> ranges,merged;static std::vector<uint32_t> key;ranges.clear();merged.clear();key.clear();
-    {size_t elements=0;for(unsigned st=0;st<6;st++)if(state.shader[st] && (st==5)==compute)for(auto &b:state.shader[st]->bindings)elements+=b.count;out.buffers.reserve(elements*2+40);}
+    {size_t elements=0;for(unsigned st=0;st<6;st++)if(state.shader[st] && (st==5)==compute)for(auto &b:state.shader[st]->bindings)elements+=b.count;out.buffers.reserve(elements*3+40);}   // [ETERNAL] 3: a BDA binding keeps a pointer block and a guest view
     std::array<const void*,7> shader_key{};for(unsigned st=0;st<6;st++)if((st==5)==compute)shader_key[st]=state.shader[st];shader_key[6]=reinterpret_cast<const void*>(uintptr_t(compute));
     for(unsigned st=0;st<6;st++)if(state.shader[st] && (st==5)==compute)for(auto &b:state.shader[st]->bindings){
         need(b.count && b.count<=128 && b.type<=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,"Unsupported descriptor array/type");
@@ -6077,7 +6193,10 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
         // [ETERNAL] SSBO addressed from a game uniform buffer: its range joins the alias merge like a bound one (no address: a zero buffer)
         if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && b.source==XBG_SOURCE_STORAGE_UBO){need(b.count==1,"UBO-addressed storage buffer array");
             auto r=bindless::ubo_storage(nvn_stage[st],b,state.shader[st]->key.c_str());
-            if(r.address && r.size)ranges.push_back({r.address,r.address+r.size,state.shader[st]->storage_writes.count(b.binding)!=0});}
+            // [ETERNAL] DM_GFX_BDA: a binding the module reads through a pointer block is decided here (direct: the pointer goes into guest memory,
+            // no range of the copy path; fallback: the range joins the merge like before and the block points at that copy)
+            bool direct=false;if(bda::on() && state.shader[st]->bda_has(b.binding)){bda::Plan p{st,b.binding,r,nullptr,0,0,false};bda::decide(p);direct=p.direct;bda::plan.push_back(p);}
+            if(!direct && r.address && r.size)ranges.push_back({r.address,r.address+r.size,state.shader[st]->storage_writes.count(b.binding)!=0});}
 #endif
     }
 #ifdef DM_GAME_ETERNAL
@@ -6169,6 +6288,17 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
                 // [ETERNAL] SSBO addressed from a game uniform buffer (same range as in the alias merge above); none: a zero buffer
                 NVNbufferRange ubo_ssbo{};const bool from_ubo=b.source==XBG_SOURCE_STORAGE_UBO;
                 if(from_ubo){need(is_storage,"UBO-addressed buffer must be a storage buffer");ubo_ssbo=bindless::ubo_storage(ns,b,shader.key.c_str());}
+                // [ETERNAL] DM_GFX_BDA: the module reads this binding through a pointer block (decided in the alias loop above). Direct: the block
+                // points into guest memory (the chunk's device address + offset), nothing is copied; a written one registers its footprint as an
+                // in-place writeback (guest_view) so CPU reads wait for it and later GPU reads are ordered after it. Fallback: the old path below
+                // resolves the copy, and the block points at that copy instead (after the abandon check).
+                const bda::Plan *bp=from_ubo && bda::on() && shader.bda_has(b.binding)?bda::find_plan(st,b.binding):nullptr;
+                if(bp && bp->direct){const bool w=shader.storage_writes.count(b.binding)!=0;desc_memo_nopersist=true;++bda::direct;
+                    const VkDeviceAddress base=bp->chunk->backing->dev+(bp->r.address-bp->chunk->lo);
+                    buffer=out.keep(bda::block(base,bp->limit,bda::slot(shader,b.binding)));buffer_offset=0;n=sizeof(XbgBdaPointerBlock);data=reinterpret_cast<void*>(uintptr_t(bp->r.address));copy=size_t(bp->foot);
+                    if(w){++bda::direct_written;Buffer *gv=out.keep(bda::guest_view(*bp));out.storage.push_back({{bp->r.address,bp->foot},gv});out.written.push_back({{bp->r.address,bp->foot},gv});}
+                    else (void)bda::guest_view(*bp);}   // pins the chunk for this submission
+                else
                 if(from_ubo && !(ubo_ssbo.address && ubo_ssbo.size)){++memo_bl[5];static const uint8_t zero[256]{};n=sizeof zero;data=zero;copy=0;
                     if(shader.storage_writes.count(b.binding)){desc_memo_nopersist=true;buffer=out.keep(readback_buffer(sizeof zero,zero,sizeof zero));}   // a writer must not scribble on the shared buffer
                     else{if(!zero_ssbo_static.buffer){zero_ssbo_static=static_arena.alloc(sizeof zero);memset(zero_ssbo_static.mapped,0,sizeof zero);zero_ssbo_static.flush();}buffer=out.keep(zero_ssbo_static);}}
@@ -6205,6 +6335,11 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
                     data=dc.buffer.mapped;copy=n;buffer=out.keep(dc.buffer);}
                 else xbg_fatalf("Unsupported shader buffer source %u",b.source);
                 if(DESC_ABANDON(out))return;   // [ETERNAL] a cpu_access / snapshot / uniform_snapshot of this binding submitted
+#ifdef DM_GAME_ETERNAL
+                // [ETERNAL] DM_GFX_BDA fallback: the pointer block points at the copy the old path resolved (its device address + offset), limit = its bytes
+                if(bp && !bp->direct){const VkDeviceAddress base=bda::address(buffer->buffer)+buffer->offset+buffer_offset;desc_memo_nopersist=true;++bda::fallback;
+                    buffer=out.keep(bda::block(base,n,bda::slot(shader,b.binding)));buffer_offset=0;n=sizeof(XbgBdaPointerBlock);}
+#endif
                 need(n && n<=size_t(is_storage?properties.limits.maxStorageBufferRange:properties.limits.maxUniformBufferRange),"Descriptor range exceeds device limit");
                 if(write.descriptorType==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC){buffer_infos.push_back({buffer->buffer,0,n});if(desc_memo_recording)desc_memo_dyn.push_back({(uint64_t(b.binding)<<32)|element,buffer->buffer,uint32_t(buffer->offset+buffer_offset),b.source==XBG_SOURCE_UNIFORM,uint8_t(b.source),uint8_t(ns),uint8_t(b.source==XBG_SOURCE_DRIVER0?0:1)});dynamic_list.push_back({(uint64_t(b.binding)<<32)|element,uint32_t(buffer->offset+buffer_offset)});}
                 else buffer_infos.push_back({buffer->buffer,buffer->offset+buffer_offset,n});write.pBufferInfo=&buffer_infos.back();
