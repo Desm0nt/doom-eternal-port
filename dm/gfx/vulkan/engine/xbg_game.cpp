@@ -623,7 +623,8 @@ struct PendingEvent {uint64_t addr;uint32_t mode,v;const void *slot;};
 std::vector<PendingEvent> pending_events,recording_events;   // recording_events: mode 2, slot not yet submitted
 int defer_events=0;uint64_t events_deferred=0,event_reads=0;
 std::string last_writer;
-struct PendingWriteback {uint64_t addr,bytes;Buffer buffer;const void *slot;bool viewed=false;};   // viewed: a GPU read was handed out (storage chaining must not write over it)
+namespace cthread{struct Item;}   // [ETERNAL nx2a] DM_GFX_COMPLETION_THREAD (defined with the writeback code)
+struct PendingWriteback {uint64_t addr,bytes;Buffer buffer;const void *slot;bool viewed=false;std::shared_ptr<cthread::Item> pre={};};   // pre: [ETERNAL nx2a] the completion thread may copy it first   // viewed: a GPU read was handed out (storage chaining must not write over it)
 int storage_chain=-1;uint64_t storage_chained=0,storage_merges=0,barriers_avoided=0;int guest_barrier=-1;uint64_t guest_barriers_skipped=0;bool storage_image_draw=false;   // a draw bound a storage image since the last honoured guest barrier
 struct Image;std::vector<Image*> storage_images_bound;void mark_storage_images();
 std::vector<PendingWriteback> pending_writebacks;
@@ -1110,6 +1111,7 @@ struct Slot {
     // (the slot fence after the last part covers them all). cmd0: the slot's first buffer (cmd is the current part); part_cbs / part_pros: buffers of later
     // parts and of their prologues, kept for the next recordings; part_n / part_pro_n: used by this recording; parts_sent: parts already handed to the queue.
     VkCommandBuffer cmd0{};std::vector<VkCommandBuffer> part_cbs,part_pros;unsigned part_n=0,part_pro_n=0,parts_sent=0;
+    std::shared_ptr<struct CJob> cjob;   // [ETERNAL nx2a] DM_GFX_COMPLETION_THREAD: this submission's writeback copies queued for the completion thread
     Retire retire;Arena stream,readback;std::vector<VkDescriptorPool> pools;size_t pool_next=0;
     // gfx-xview-guard (recording_slot, readback_buffer): ranges of this slot's readback buffers the other slot read through
     // pending views (viewed), the ranges guarded during this recording, and the copies and fills that write guarded
@@ -1391,6 +1393,7 @@ int fault(void *a,int w,void *uc){uintptr_t x=uintptr_t(a),p=pg(x);bool mine=fal
 #endif
     mprotect(reinterpret_cast<void*>(p),4096,PROT_READ|PROT_WRITE);for(int i=0;i<slots_n;i++)if(page[i].load()==p)reopened[i]=true;return 1;}
 }
+namespace cthread{extern int mode;void enqueue(Slot &s);void report(double f);void start();void shutdown();struct Hold{bool on;explicit Hold(Slot *s=nullptr);~Hold();};}   // [ETERNAL nx2a] DM_GFX_COMPLETION_THREAD
 void apply_event(uint64_t addr,uint32_t mode,uint32_t v){
     evguard::unguard(addr);snapshot_invalidate(addr,4);auto ptr=reinterpret_cast<uint32_t*>(addr);
     if(mode==NVN_EVENT_SIGNAL_MODE_ADD)__atomic_fetch_add(ptr,v,__ATOMIC_SEQ_CST);else{need(mode==NVN_EVENT_SIGNAL_MODE_WRITE,"Unknown event mode");__atomic_store_n(ptr,v,__ATOMIC_SEQ_CST);}
@@ -1430,6 +1433,7 @@ void retire_slot(Slot &s){
     if(s.timestamps){uint64_t t[2]{};if(vkGetQueryPoolResults(cfg.device,s.timestamps,0,2,sizeof(t),t,8,VK_QUERY_RESULT_64_BIT)==VK_SUCCESS && t[1]>=t[0]){uint64_t mask=timestamp_bits<64?(uint64_t(1)<<timestamp_bits)-1:~0ull;const uint64_t ns=uint64_t(double((t[1]-t[0])&mask)*properties.limits.timestampPeriod);perf.gpu_ns+=ns;++perf.gpu_samples;hud::gpu_add(s.hud_frame,ns);if(chunk::diag)chunk::gpu_span(s.serial,t[0],t[1]);}else if(chunk::diag)chunk::gpu_span(s.serial,0,0);}
     else if(chunk::diag)chunk::gpu_span(s.serial,0,0);   // an empty span keeps the submission order moving
     CPU_SCOPE(Cleanup);uint64_t c0=timing_clock();
+    cthread::Hold chold(&s);   // [ETERNAL nx2a] DM_GFX_COMPLETION_THREAD: the copies it has not made are taken here, and it waits while this retire applies writebacks (submission order)
     // One readback per occlusion pool (the fence has signalled, so every used query is available).
     {static std::vector<uint64_t> results;size_t used=s.occlusion_used;results.assign(used,0);
      if(s.query_copied==used && used){s.query_results.invalidate();memcpy(results.data(),s.query_results.mapped,used*8);}
@@ -1549,6 +1553,7 @@ void submit_slots(bool wait){
         const VkSemaphore zw=zcv::flush(s);const VkPipelineStageFlags zw_stage=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};si.commandBufferCount=ncb;si.pCommandBuffers=cbs;if(zw){si.waitSemaphoreCount=1;si.pWaitSemaphores=&zw;si.pWaitDstStageMask=&zw_stage;}
         {CPU_SCOPE(Submit);if(vkrec::on && !zw)s.rec_ticket=vkrec::submit(ncb,cbs,s.fence);else{s.rec_ticket=0;VK(vkQueueSubmit(cfg.queue,1,&si,s.fence));}}   /* [ETERNAL record-thread] the record thread submits */++submit_by[sync_site];poolreset::queue(s);
+        if(cthread::mode>0)cthread::enqueue(s);   // [ETERNAL nx2a] before slot_index moves: the writebacks recorded so far name this slot
         s.recording=false;s.pending=true;s.covers=submitted;s.serial=slot_serial;s.hud_frame=hud::frame.load(std::memory_order_relaxed);slot_index=slot_index+1<slot_count?slot_index+1:0;++perf.submits;snapshot_reset();++slot_serial;
         pending_events.insert(pending_events.end(),recording_events.begin(),recording_events.end());recording_events.clear();
     }
@@ -1755,6 +1760,7 @@ void perf_frame(){
      for(int i=0;i<64 && at<int(sizeof(line))-24;i++)if(barrier_by[i])at+=snprintf(line+at,sizeof(line)-at," op%d=%.1f",i,barrier_by[i]/f);
      if(at<int(sizeof(line))-24)at+=snprintf(line+at,sizeof(line)-at," depth_idle=%.1f",depth_idle_passes/f);
      xbg_logf("%s",line);for(int i=0;i<64;i++)pass_end_by[i]=barrier_by[i]=0;depth_idle_passes=0;}
+    cthread::report(f);   // [ETERNAL nx2a] DM_GFX_COMPLETION_THREAD
     xbg_logf("NVN PERF cleanup_ms_per_frame queries=%.2f writebacks=%.2f(%.1fMB) views=%.2f retire=%.2f arena_pools=%.2f",cleanup_ns[0]/1e6/f,cleanup_ns[1]/1e6/f,writeback_bytes/1048576.0/f,cleanup_ns[2]/1e6/f,cleanup_ns[3]/1e6/f,cleanup_ns[4]/1e6/f);for(auto &c:cleanup_ns)c=0;writeback_bytes=0;
     xbg_logf("NVN PERF xview views=%.2f races=%.2f guarded=%.2f guarded_kb=%.1f",xviews/f,xview_races/f,xview_guarded/f,xview_guarded_bytes/1024.0/f);xviews=xview_races=xview_guarded=xview_guarded_bytes=0;
     {if(regwait_calls.load()){xbg_logf("NVN PERF regwait calls=%.1f blocked=%.1f deferred=%.1f wait_ms=%.3f (per frame; game-thread registrations waiting for the translation thread)",regwait_calls.load()/f,regwait_blocked.load()/f,regwait_deferred.load()/f,regwait_ns.load()/f/1e6);regwait_calls=0;regwait_blocked=0;regwait_ns=0;regwait_deferred=0;}}
@@ -3309,8 +3315,70 @@ bool ssbofix::apply(const PendingWriteback &w){
 // [ETERNAL] DM_GFX_BDA: a writeback whose buffer IS the guest memory (a zero-copy chunk the GPU wrote through a pointer): nothing to copy,
 // the entry only made CPU reads and later GPU reads wait for / order after the write (cpu_access, pending_view).
 inline bool wb_direct(const PendingWriteback &w){return uintptr_t(w.buffer.mapped)==uintptr_t(w.addr);}
+// [ETERNAL nx2a] DM_GFX_COMPLETION_THREAD (default 0; nx2android's completion thread, gfx_vk_core.c, MIT): the storage writebacks of a submission are copied
+// into guest memory by a thread of their own as soon as the slot fence signals, instead of by the translation thread when it retires the slot (NVN PERF
+// cleanup_ms_per_frame writebacks=). Everything else of the retire (reports, events, images, caches, fence reset, guest fence publishing) stays on the
+// translation thread, so do invalidate_cpu_range and the hazard bookkeeping: the entry stays in pending_writebacks until the retire, so readers keep
+// taking the pending GPU copy (pending_view / cpu_access) and nothing reads the range half-copied. Order, the one thing that changes:
+//  - one thread, jobs in submission order, items in recording order; an item is copied (st 1) or taken by the translation thread (st 2), never both,
+//    decided under apply_mu;
+//  - a retire takes every item still waiting (Hold) and keeps apply_mu while it applies its writebacks, and resolve_pending does the same: a later
+//    submission's copy can never land before an earlier submission's writeback, whichever thread applies each;
+//  - a submission with image writebacks pending (any slot) queues nothing (those are applied at the retire, before the buffers: today's order), nor does
+//    DM_GFX_SSBO_FIX's diff writeback (it compares against a shadow at the retire); BDA in-place writebacks need no copy;
+//  - the slot's readback arena is only reset after its retire, when no item of it is left waiting; the thread waits on the fence as a counted waiter
+//    (Slot::waiters), so the retire never resets a fence it still waits on.
+struct CJob{Slot *slot=nullptr;VkFence fence{};uint64_t ticket=0;std::vector<std::shared_ptr<cthread::Item>> items;std::atomic<bool> retired{false};};
+namespace cthread {
+int mode=0;struct Item{uint64_t addr,bytes;Buffer src;int st=0;};   // st under apply_mu: 0 waiting, 1 copied by the thread, 2 taken by the translation thread
+std::mutex mu;std::recursive_mutex apply_mu;std::condition_variable cv;std::deque<std::shared_ptr<CJob>> q;std::thread *th=nullptr;bool stop=false;
+std::atomic<uint64_t> copied_items{0},copied_bytes{0},copy_ns{0},skipped_jobs{0};uint64_t jobs=0,items_n=0,taken=0,blocked_img=0,hold_waits=0,hold_wait_ns=0;   // NVN PERF cthread
+void run(){
+    pthread_setname_np(pthread_self(),"dm-complete");setpriority(PRIO_PROCESS,0,-2);
+    for(;;){std::shared_ptr<CJob> j;{std::unique_lock<std::mutex> l(mu);cv.wait(l,[]{return stop || !q.empty();});if(q.empty())return;j=q.front();q.pop_front();}
+        Slot &s=*j->slot;s.waiters.n.fetch_add(1,std::memory_order_seq_cst);
+        if(j->retired.load(std::memory_order_seq_cst)){s.waiters.n.fetch_sub(1,std::memory_order_seq_cst);++skipped_jobs;continue;}   // the retire was first (it takes the items)
+        VkResult r=vkrec::wait_submitted(j->ticket)?VK_TIMEOUT:VK_ERROR_DEVICE_LOST;
+        while(r==VK_TIMEOUT && !j->retired.load(std::memory_order_seq_cst)){r=vkWaitForFences(cfg.device,1,&j->fence,VK_TRUE,20000000ull);std::lock_guard<std::mutex> l(mu);if(stop)break;}
+        s.waiters.n.fetch_sub(1,std::memory_order_seq_cst);
+        if(r!=VK_SUCCESS){++skipped_jobs;continue;}   // a device error or a retire that took everything: the translation thread applies them
+        std::lock_guard<std::recursive_mutex> g(apply_mu);const uint64_t t0=timing_clock();
+        for(auto &it:j->items){if(it->st)continue;it->src.invalidate();memcpy(reinterpret_cast<void*>(uintptr_t(it->addr)),it->src.mapped,size_t(it->bytes));it->st=1;++copied_items;copied_bytes+=it->bytes;}
+        copy_ns+=timing_clock()-t0;}
+}
+bool on(){return mode>0 && th;}
+void start(){const char *e=getenv("DM_GFX_COMPLETION_THREAD");mode=e && *e?atoi(e):0;
+    if(mode>0 && !th){stop=false;th=new std::thread(run);}
+    xbg_logf("NVN completion thread DM_GFX_COMPLETION_THREAD=%d (storage writebacks copied into guest memory off the translation thread as their slot fence signals)",mode);}
+void shutdown(){if(!th)return;{std::lock_guard<std::mutex> l(mu);stop=true;}cv.notify_all();th->join();delete th;th=nullptr;q.clear();}
+void enqueue(Slot &s){
+    if(!on())return;
+#ifdef DM_GAME_ETERNAL
+    if(ssbofix::mode()&2)return;
+#endif
+    if(!pending_image_writebacks.empty()){++blocked_img;return;}
+    auto j=std::make_shared<CJob>();j->slot=&s;j->fence=s.fence;
+    for(auto &w:pending_writebacks)if(w.slot==&s && !wb_direct(w) && w.bytes){auto it=std::make_shared<Item>();it->addr=w.addr;it->bytes=w.bytes;it->src=w.buffer;w.pre=it;j->items.push_back(it);}
+    if(j->items.empty())return;
+    j->ticket=s.rec_ticket;   // set by the submit just before (0: submitted directly)
+    ++jobs;items_n+=j->items.size();s.cjob=j;{std::lock_guard<std::mutex> l(mu);q.push_back(j);}cv.notify_one();
+}
+Hold::Hold(Slot *s):on(cthread::on()){
+    if(!on)return;const uint64_t t0=timing_clock();
+    if(!apply_mu.try_lock()){apply_mu.lock();++hold_waits;hold_wait_ns+=timing_clock()-t0;}
+    if(s && s->cjob){for(auto &it:s->cjob->items)if(!it->st){it->st=2;++taken;}s->cjob->retired.store(true,std::memory_order_seq_cst);s->cjob.reset();}}
+Hold::~Hold(){if(on)apply_mu.unlock();}
+void report(double f){if(!on())return;
+    xbg_logf("NVN PERF cthread jobs=%.2f items=%.1f copied=%.1f/%.2fMB copy_ms=%.3f taken_by_retire=%.1f skipped_jobs=%.2f blocked_by_image_wb=%.2f retire_waits=%.2f/%.3fms (per frame)",
+        jobs/f,items_n/f,copied_items.load()/f,copied_bytes.load()/1048576.0/f,copy_ns.load()/1e6/f,taken/f,skipped_jobs.load()/f,blocked_img/f,hold_waits/f,hold_wait_ns/1e6/f);
+    jobs=items_n=taken=blocked_img=hold_waits=hold_wait_ns=0;copied_items=0;copied_bytes=0;copy_ns=0;skipped_jobs=0;}
+}
+// wb_apply: was this writeback copied by the completion thread already? (decided: its slot retired, so no item of it is waiting any more)
+bool cthread_copied(const PendingWriteback &w){return w.pre && w.pre->st==1;}
 void wb_apply(std::vector<PendingWriteback> &l,size_t i,const WbIndex *index){
-    PendingWriteback &w=l[i];writeback_bytes+=w.bytes;w.buffer.invalidate();
+    PendingWriteback &w=l[i];writeback_bytes+=w.bytes;
+    if(cthread_copied(w)){invalidate_cpu_range(w.addr,w.bytes);return;}   // [ETERNAL nx2a] DM_GFX_COMPLETION_THREAD: the bytes are in guest memory already
+    w.buffer.invalidate();
     if(wb_direct(w)){invalidate_cpu_range(w.addr,w.bytes);return;}
 #ifdef DM_GAME_ETERNAL
     if(ssbofix::apply(w))return;
@@ -3367,6 +3435,7 @@ void resolve_pending(){
     if(resolving_pending || (pending_writebacks.empty() && pending_reports.empty()))return;
     resolving_pending=true;
     gpu_sync(pending_writebacks.empty()?perf.sync_query:perf.sync_writeback);
+    cthread::Hold chold;   // [ETERNAL nx2a] every slot retired in gpu_sync (its copies taken); the completion thread waits while these land
     apply_image_writebacks(nullptr);auto writebacks=std::move(pending_writebacks);pending_writebacks.clear();wb_box.reset();
     {WbIndex narrow_index;const bool narrow=wb_narrow_enabled();if(narrow)narrow_index.build(writebacks);
      for(size_t i=0;i<writebacks.size();i++)wb_apply(writebacks,i,narrow?&narrow_index:nullptr);}
@@ -9234,6 +9303,7 @@ void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
 }
 PerfCounts perf_counts(){return {pipeline_objects.size(),layout_cache.size(),sampler_cache.size(),render_pass_cache.size(),images.size(),host_segments.size(),host_bytes};}
 void destroy_slots(){
+    cthread::shutdown();   // [ETERNAL nx2a] its jobs name the slots' fences and arenas
     poolreset::drain();for(auto &s:slots)s.reset_queued=false;
     for(unsigned i=0;i<slot_max;i++)texel_evict(i,true);
     for(auto &s:slots){release_descriptors(s);for(auto &v:s.texel_views)vkDestroyBufferView(cfg.device,v.second,nullptr);s.texel_views.clear();s.retire.run();for(auto &f:s.framebuffers)vkDestroyFramebuffer(cfg.device,f.second,nullptr);s.framebuffers.clear();for(auto p:s.pools)vkDestroyDescriptorPool(cfg.device,p,nullptr);s.pools.clear();s.pool_next=0;s.stream.release();s.readback.release();s.viewed.clear();s.guard.clear();s.pro_ops.clear();s.pro=VK_NULL_HANDLE;if(s.fence)vkDestroyFence(cfg.device,s.fence,nullptr);if(s.timestamps)vkDestroyQueryPool(cfg.device,s.timestamps,nullptr);if(s.prof_pool)vkDestroyQueryPool(cfg.device,s.prof_pool,nullptr);for(auto q:s.occlusion_pools)vkDestroyQueryPool(cfg.device,q,nullptr);for(auto q:s.timestamp_pools)vkDestroyQueryPool(cfg.device,q,nullptr);if(s.pool)vkDestroyCommandPool(cfg.device,s.pool,nullptr);s=Slot{};}
@@ -9366,7 +9436,7 @@ extern "C" int xbg_game_initialize(const xbg_game_config *c,char *error,size_t b
     xbg_module_id_hook=warm::module_id;{std::string lp=warm::list_path();FILE *nw=fopen((lp.substr(0,lp.find_last_of('/'))+"/gfx-no-warm").c_str(),"rb");warm::enabled=!nw;if(nw)fclose(nw);}warm::start();
     wtrack::enabled=false;memogen_clear();state=State{};state.color.logic_op=3;state.color.alpha_func=8;for(unsigned i=0;i<8;i++)state.blend[i]={i,2,1,2,1,1,1};stats.reset();timing=XbgCpuTiming(timing_clock);++timing_gen;pipeline_counts={};pipeline_before={};pipeline_tick=0;timing_active=false;timing_first=timing_last=0;live_profile_used=false;descriptor_detail=false;descriptor_timing=XbgDescriptorTiming{};descriptor_root=nullptr;draw_detail=false;draw_timing=XbgDrawTiming{};draw_root=nullptr;completed=0;last_attachment_trace=UINT64_MAX;sampler_mirror_clamp_enabled=VK_FALSE;sampler_minmax_enabled=VK_FALSE;failed=false;error_text[0]=0;initialized=true;
     (void)holes_fix();(void)gs_bypass_mode();(void)gs_bypass_strict();(void)equal_bias_units();gs_bypass.clear();gs_bypass_more.clear();gs_bypass_frame=UINT64_MAX;gs_bypass_clear_req=false;gs_bypass_miss_log.clear();   // [ETERNAL] startup log of the hole-hunt switches, fresh bypass records
-    {std::string dir=cfg.shader_directory;size_t cut=dir.find_last_of('/');FILE *m=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-sync-submit").c_str(),"rb");bool sync_submit=false;if(m){sync_submit=fgetc(m)=='1';fclose(m);}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-async-pool-reset").c_str(),"rb");poolreset::enabled=false;if(w){poolreset::enabled=fgetc(w)!='0';fclose(w);}else if(const char *e=getenv("DM_GFX_ASYNC_POOL_RESET"))poolreset::enabled=atoi(e)!=0;poolreset::start();xbg_logf("NVN async command pool reset=%d (marker gfx-async-pool-reset)",int(poolreset::enabled));}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-no-bindcache").c_str(),"rb");if(w){bind_cache_enabled=false;fclose(w);}}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-no-imgcache").c_str(),"rb");if(w){img_cache_enabled=false;fclose(w);}}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-pass-profile").c_str(),"rb");if(w){pass_prof_enabled=true;unsigned long long from=0,period=0,count=0;if(fscanf(w,"%llu %llu %llu",&from,&period,&count)>=2){pass_prof_next=from;pass_prof_period=period?period:1;if(count)pass_prof_until=from+count;}fclose(w);}}
+    {std::string dir=cfg.shader_directory;size_t cut=dir.find_last_of('/');FILE *m=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-sync-submit").c_str(),"rb");bool sync_submit=false;if(m){sync_submit=fgetc(m)=='1';fclose(m);}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-async-pool-reset").c_str(),"rb");poolreset::enabled=false;if(w){poolreset::enabled=fgetc(w)!='0';fclose(w);}else if(const char *e=getenv("DM_GFX_ASYNC_POOL_RESET"))poolreset::enabled=atoi(e)!=0;poolreset::start();cthread::start();xbg_logf("NVN async command pool reset=%d (marker gfx-async-pool-reset)",int(poolreset::enabled));}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-no-bindcache").c_str(),"rb");if(w){bind_cache_enabled=false;fclose(w);}}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-no-imgcache").c_str(),"rb");if(w){img_cache_enabled=false;fclose(w);}}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-pass-profile").c_str(),"rb");if(w){pass_prof_enabled=true;unsigned long long from=0,period=0,count=0;if(fscanf(w,"%llu %llu %llu",&from,&period,&count)>=2){pass_prof_next=from;pass_prof_period=period?period:1;if(count)pass_prof_until=from+count;}fclose(w);}}
     // [perf3] DM_GFX_PASS_PROF="from period count" (dm/env; "1" = 300 600 0): the per-pass GPU timestamp profile of the
     // gfx-pass-profile marker without a file push -- one frame every `period` presents logs NVN GPASS lines (tools/gpass_report.py).
     if(!pass_prof_enabled)if(const char *e=getenv("DM_GFX_PASS_PROF"))if(*e && strcmp(e,"0")){unsigned long long from=300,period=600,count=0;std::string v(e);for(char &ch:v)if(ch<'0'||ch>'9')ch=' ';   // dm/env keeps quotes / commas literally
