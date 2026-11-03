@@ -154,6 +154,17 @@ std::mutex ctl_mu;std::unordered_map<std::string,std::string> ctl_vals;std::atom
 bool ctl_env(const char *k,std::string &out){if(ctl_gen.load(std::memory_order_acquire)){std::lock_guard<std::mutex> l(ctl_mu);auto f=ctl_vals.find(k);if(f!=ctl_vals.end()){out=f->second;return true;}}const char *e=getenv(k);if(!e)return false;out=e;return true;}
 namespace ctl{void start();void apply();}   // DM_CTL (defined before xbg_submit_now)
 long long ctl_num(const char *k,long long d){std::string v;return ctl_env(k,v) && !v.empty()?strtoll(v.c_str(),nullptr,0):d;}
+// [ETERNAL nx2b] DM_GFX_PROBES (default 0; survey item 8, nx2android gfx_vk_tex.c, MIT): cheap counters / logs for lobby artefacts (white / dark patches, flashes,
+// device lost), no behaviour change. Bits: 0x1 alias-key flag normalization: a new image whose description equals an existing image's over the same storage but
+// for flags that do not change the layout (nx2android keeps LINEAR, SPARSE, LINEAR_RENDER_TARGET, MINIMAL_LAYOUT, and IMAGE for colour formats; our alias match
+// compares all flags, so such textures get separate images and one does not see what the other rendered: XC3's shadows / stencil were black so);
+// 0x2 BC: a block-compressed image overlapping a non-BC image over its storage (MK8D writes BC blocks through RGBA32UI views: separate images here, the BC one
+// never sees them), and any attachment / storage view asked of a BC image; 0x4 stale alias read: a sampled image whose storage another image wrote later
+// (rendered / storage write after this one's last content: upload, rendering or storage write). "NVN probe" lines (first cases), NVN PERF probes per window.
+namespace probes{int mode=-1;uint64_t alias_flags=0,alias_flags_gpu=0,bc_overlap=0,bc_over_rendered=0,bc_views=0,stale_reads=0,stale_checks=0;
+inline int on(){if(mode<0){mode=int(ctl_num("DM_GFX_PROBES",0));if(mode)xbg_logf("NVN DM_GFX_PROBES=%#x (0x1 alias flags, 0x2 BC overlaps / views, 0x4 stale alias reads)",mode);}return mode;}
+void report(double f){if(mode<=0)return;xbg_logf("NVN PERF probes mode=%#x since start alias_flags_only=%llu (rendered %llu) bc_overlap=%llu (bc over rendered %llu) bc_views=%llu stale_reads=%llu per_frame stale_checks=%.1f",mode,
+    (unsigned long long)alias_flags,(unsigned long long)alias_flags_gpu,(unsigned long long)bc_overlap,(unsigned long long)bc_over_rendered,(unsigned long long)bc_views,(unsigned long long)stale_reads,stale_checks/f);stale_checks=0;}}
 uint32_t deferred_live_profile=0;
 // ---- Asynchronous translation (Claude, C076): the game thread queues submits/presents/resource updates;
 // one graphics thread translates NVN -> Vulkan and owns the VkQueue, in order. Calls that need results
@@ -1804,7 +1815,7 @@ void perf_frame(){
     // [ETERNAL gpu-sync] ring = fence waits for a slot to be reused (the "ring=ms/calls" of the sync line below, cleared there), depth is fixed at 2
     xbg_logf("NVN PERF ring depth=%u fence_wait_ms=%.2f waits=%.2f (DM_GFX_SLOTS)",ring_depth_note(),block_ns[SITE_RING]/1e6/f,block_calls[SITE_RING]/f);
     if(cond_ops || cond_draws || cond_left_open){xbg_logf("NVN PERF condrender mode=%d conditions=%.1f draws_inside=%.1f skipped=%.1f gpu=%.1f stale=%.1f stale_judged=%.1f left_open=%llu total_draws_inside=%llu",condr::mode,cond_ops/f,cond_draws/f,cond_skipped/f,cond_gpu/f,cond_stale/f,cond_stale_used/f,(unsigned long long)cond_left_open,(unsigned long long)cond_draws_total);cond_ops=cond_draws=cond_skipped=cond_gpu=cond_stale=cond_stale_used=0;}
-    crumbs::report_perf(f);skipk::report(f);dynst::report(f);   // [ETERNAL nx2b] NVN PERF crumbs / skip-keys
+    crumbs::report_perf(f);skipk::report(f);dynst::report(f);probes::report(f);   // [ETERNAL nx2b] NVN PERF crumbs / skip-keys
     if(disp_lazy || disp_lazy_chain || disp_host_gated){xbg_logf("NVN PERF dispatch_lazy mode=%d lazy=%.1f chained_barrier=%.1f host_barrier_gated=%.1f",dispatch_lazy_mode(),disp_lazy/f,disp_lazy_chain/f,disp_host_gated/f);disp_lazy=disp_lazy_chain=disp_host_gated=0;}
     const double tf=perf_timed_frames?double(perf_timed_frames):1.0;   // parts and descriptor timers come from the timed frames only
     xbg_logf("NVN PERF v=1 sync=%d frames=%llu wall_ms=%.1f fps=%.2f submit_cpu_ms=%.2f present_cpu_ms=%.2f gpu_ms=%.2f gpu_samples=%llu submits=%.2f waits=%.2f sync_wb=%llu sync_rb=%llu sync_q=%llu ops=%.1f folded=%.1f passes=%.1f draws=%.1f dispatches=%.1f why=w%llu/p%llu/a%llu(%llu,%llu,%llu,%llu,%llu,%llu|%llu,%llu,%llu,%llu)/c%llu/f%llu/s%llu views=%llu snap_hit=%llu snap_miss=%llu snap_mb=%.1f arena_peak_mb=%.1f pipelines=%zu layouts=%zu samplers=%zu passes=%zu images=%zu host_segments=%zu host_mb=%.1f",
@@ -2834,6 +2845,7 @@ struct Image {
     // them); view_gen moves when the views a holder may use change (ph_base lands: TexEntry / MemoImage / ImgEntry compare it); ph_gen names the
     // content a queued completion was asked for (a re-upload meanwhile moves it: the completion is dropped and asked again).
     uint32_t ph_base=0,view_gen=0;uint64_t ph_gen=0;
+    uint64_t upload_seq=0,probe_seen=0;   // [ETERNAL nx2b] DM_GFX_PROBES 0x4: write_seq at the last upload; the newest overlapping write already reported
     // [ETERNAL] zcl (DM_GFX_ZC_LINEAR_TEX): a LINEAR texture sampled in place, the VkImage bound to a zero-copy chunk's memory (hold keeps the chunk
     // backing alive, zcl_gen = the chunk generation it was bound at); never uploaded, hashed or write-tracked; `memory` stays null (not ours to free).
     bool zcl=false;uint64_t zcl_gen=0;std::shared_ptr<void> zcl_hold;
@@ -2874,6 +2886,8 @@ struct Image {
         need(!zcl || (!attachment && !storage),"Zero-copy linear texture bound as a render target or storage image (set DM_GFX_ZC_LINEAR_TEX=0)");   // [ETERNAL] zcl: sampled only
         if(attachment){need(ls==1,"Layered rendering not implemented");n=1;}
         VkFormat vf=force!=VK_FORMAT_UNDEFINED?force:view_format(v);
+        if((attachment || storage) && (probes::on()&2)){xbg_bc_format bi;if(xbg_bc_format_info(source.d.format,&bi)==0){++probes::bc_views;static unsigned n=0;if(n++<24)xbg_logf("NVN probe bc-view: serial=%llu BC nvn=%#x %ux%u decoded=%d image vk=%d asked as %s view vk=%d (view nvn=%#x)",
+            (unsigned long long)source.serial,source.d.format,width,height,int(decoded),int(fmt),attachment?"attachment":"storage",int(vf),v && v->set_format?v->format:0);}}   // [ETERNAL nx2b] DM_GFX_PROBES 0x2
         if(vf!=fmt){static std::set<std::pair<int,int>> seen;if(seen.insert({int(fmt),int(vf)}).second)xbg_logf("NVN viewfmt image=%d view=%d nvn=%#x->%#x attachment=%d storage=%d mutable=%d",int(fmt),int(vf),source.d.format,v?v->format:0,int(attachment),int(storage),int(mutable_format));
             if(!mutable_format || (!view_formats.empty() && std::find(view_formats.begin(),view_formats.end(),vf)==view_formats.end()))upgrade_mutable(*this,vf);}
         else if(mutable_test && !mutable_format && !attachment && !storage && aspects==VK_IMAGE_ASPECT_COLOR_BIT && source.serial%mutable_test==0)upgrade_mutable(*this);
@@ -4168,7 +4182,7 @@ void land(Job &j,Image &im){Slot &s=recording_slot();
     if(j.gpu)s.pro_desw.push_back(std::move(j.desw));
     s.pro_images.push_back({im.image,im.layout,im.aspects,im.levels,im.layers,j.dst.hold->buffer,std::move(j.copies)});im.layout=VK_IMAGE_LAYOUT_GENERAL;++uploads_prologue;
     retire_object(j.dst.hold);if(j.src.hold)retire_object(j.src.hold);
-    im.uploaded=true;im.dirty_stamp=0;im.stable_checks=0;im.cpu_hash=j.hash;im.checked_submission=stats.submissions;provenance_write(im,__LINE__);
+    im.uploaded=true;im.upload_seq=write_seq;im.dirty_stamp=0;im.stable_checks=0;im.cpu_hash=j.hash;im.checked_submission=stats.submissions;provenance_write(im,__LINE__);
     if(j.sparse){im.sparse=true;im.sparse_gen=j.sparse_gen;im.sparse_stamp=j.sparse_stamp;}   // [ETERNAL nx2b] later remaps / writes since the worker's read are seen (get_image_slow's sparse re-check)
     if(partial_eligible(im,&im.source) && !ab_off("texdirty")){nvn_dirty_protect(im.source.mem,im.source.L.size);im.dirty_stamp=im.dirty_seen=nvn_dirty_now();im.stable_checks=4;}
     ++f_n;f_bytes+=j.bytes;}
@@ -4242,12 +4256,37 @@ void report(double f){
     vg_fast=vg_visit=vg_memo=vg_img=0;
 }
 }
+inline Image &get_image_impl(const tex_t *t,bool upload);void probe_stale(Image &im);void probe_created(const tex_t &t,Image &made);   // [ETERNAL nx2b] DM_GFX_PROBES
 inline Image &get_image(const tex_t *t,bool upload){
+    if(probes::mode>0 && (probes::mode&4) && ts::sampled_ctx){Image &im=get_image_impl(t,upload);probe_stale(im);return im;}   // [ETERNAL nx2b] DM_GFX_PROBES 0x4
+    return get_image_impl(t,upload);
+}
+inline Image &get_image_impl(const tex_t *t,bool upload){
     if(read_preflight)return get_image_read(t,upload);
     if(img_fast && t && t->serial && t->magic==MAGIC('T','E','X',0) && !provenance_file){
         if(Image *fi=front_find(t->serial)){Image &im=*fi;
             if(!upload || (im.checked_submission==stats.submissions && (im.uploaded || im.gpu_written))){im.slot_use=slot_serial;return im;}}}
     return get_image_slow(t,upload);
+}
+// [ETERNAL nx2b] DM_GFX_PROBES 0x1 / 0x2: what a newly made image overlaps (see namespace probes)
+void probe_created(const tex_t &t,Image &made){
+    auto keep=[](const tex_t &x){return uint32_t(x.d.flags)&(0x10u|0x20u|0x40u|0x200u|(aspect(x.d.format)==VK_IMAGE_ASPECT_COLOR_BIT?0x4u:0u));};
+    xbg_bc_format bi;const bool bc=xbg_bc_format_info(t.d.format,&bi)==0;
+    for_images_overlapping(uint64_t(uintptr_t(t.mem)),std::max<uint64_t>(t.L.size,1),[&](Image &o){if(&o==&made)return;
+        if((probes::mode&1) && o.source.mem==t.mem && o.source.d.flags!=t.d.flags){auto a=t.d,b=o.source.d;a.flags=keep(t);b.flags=keep(o.source);
+            if(!memcmp(&a,&b,sizeof a)){++probes::alias_flags;if(o.gpu_written)++probes::alias_flags_gpu;static unsigned n=0;if(n++<24)xbg_logf("NVN probe alias-flags: serial=%llu flags=%#x made a new image over serial=%llu flags=%#x (same storage and layout, only layout-neutral flags differ) fmt=%#x %ux%u other rendered=%d uploaded=%d",
+                (unsigned long long)t.serial,uint32_t(t.d.flags),(unsigned long long)o.source.serial,uint32_t(o.source.d.flags),t.d.format,t.d.width,t.d.height,int(o.gpu_written),int(o.uploaded));}}
+        if(probes::mode&2){xbg_bc_format ob;const bool obc=xbg_bc_format_info(o.source.d.format,&ob)==0;if(bc==obc)return;++probes::bc_overlap;if(bc && o.gpu_written)++probes::bc_over_rendered;
+            static unsigned n=0;if(n++<24)xbg_logf("NVN probe bc-overlap: new serial=%llu fmt=%#x%s %ux%u at %p+%#llx overlaps serial=%llu fmt=%#x%s %ux%u at %p+%#llx (other rendered=%d)",(unsigned long long)t.serial,t.d.format,bc?" (BC)":"",t.d.width,t.d.height,(const void*)t.mem,(unsigned long long)t.L.size,
+                (unsigned long long)o.source.serial,o.source.d.format,obc?" (BC)":"",o.source.d.width,o.source.d.height,(const void*)o.source.mem,(unsigned long long)o.source.L.size,int(o.gpu_written));}});
+}
+// [ETERNAL nx2b] DM_GFX_PROBES 0x4: im is about to be sampled; another image over its storage written after im's own content is a read the Switch would not make
+void probe_stale(Image &im){
+    if(!im.source.mem)return;++probes::stale_checks;const uint64_t mine=std::max({im.last_write,im.storage_write,im.upload_seq});
+    for_images_overlapping(uint64_t(uintptr_t(im.source.mem)),std::max<uint64_t>(im.source.L.size,1),[&](Image &o){if(&o==&im)return;const uint64_t w=std::max(o.last_write,o.storage_write);if(w<=mine || w<=im.probe_seen)return;
+        im.probe_seen=w;++probes::stale_reads;static unsigned n=0;if(n++<64)xbg_logf("NVN probe stale-read: serial=%llu fmt=%#x %ux%u levels=%u at %p+%#llx sampled (content seq %llu: %s), but serial=%llu fmt=%#x %ux%u at %p+%#llx %s over it later (seq %llu)",
+            (unsigned long long)im.source.serial,im.source.d.format,im.width,im.height,im.levels,(const void*)im.source.mem,(unsigned long long)im.source.L.size,(unsigned long long)mine,mine==im.upload_seq?"upload":"GPU write",
+            (unsigned long long)o.source.serial,o.source.d.format,o.width,o.height,(const void*)o.source.mem,(unsigned long long)o.source.L.size,o.storage_write>o.last_write?"wrote (storage)":"rendered",(unsigned long long)w);});
 }
 Image &get_image_slow(const tex_t *t,bool upload){CPU_SCOPE(Image);
     need(t && t->serial && t->magic==MAGIC('T','E','X',0),"Invalid NVN texture");
@@ -4265,6 +4304,7 @@ Image &get_image_slow(const tex_t *t,bool upload){CPU_SCOPE(Image);
         const uint64_t c0=timing_clock();   // [ETERNAL] texstream: synchronous creation counts against this frame's allowance
         auto p=zcl::make(t);if(!p)p=image_make(t);image_account(*p);   // [ETERNAL] zcl: a LINEAR texture sampled in its zero-copy chunk, else image_make (the former inline creation)
         it=images.emplace(t->serial,std::move(p)).first;image_index_add(t->serial,it->second.get());++memo_check_gen;++memo_bump[4];note_created(t->serial);provenance_image("CREATE",t,*it->second);
+        if(t->mem && (probes::on()&3))probe_created(*t,*it->second);   // [ETERNAL nx2b] DM_GFX_PROBES
         ts::sync_ns+=timing_clock()-c0;
     }
     hit=it->second.get();front_put(t->serial,hit);}
@@ -4381,7 +4421,7 @@ Image &get_image_slow(const tex_t *t,bool upload){CPU_SCOPE(Image);
         else{++uploads_inpass;if(open_pass.cmd)++uploads_broke_pass;
             Commands c;if(gpu_desw)gpudesw::record_now(c.command,desw);   // [ETERNAL] gpudesw: dispatch + compute -> transfer barrier ahead of the copy
             im.transition(c.command,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);vkrec::CmdCopyBufferToImage(c.command,staging.buffer,im.image,im.layout,copies.size(),copies.data());im.transition(c.command,VK_IMAGE_LAYOUT_GENERAL);c.finish();}
-        im.uploaded=true;provenance_write(im,__LINE__);hash_site=3;im.cpu_hash=hash_memory(t->mem,t->L.size);hash_site=0;im.checked_submission=stats.submissions;
+        im.uploaded=true;im.upload_seq=write_seq;provenance_write(im,__LINE__);hash_site=3;im.cpu_hash=hash_memory(t->mem,t->L.size);hash_site=0;im.checked_submission=stats.submissions;
         if(partial_eligible(im,t) && !ab_off("texdirty")){nvn_dirty_protect(t->mem,t->L.size);im.dirty_stamp=im.dirty_seen=nvn_dirty_now();im.stable_checks=4;}
         // [ETERNAL] texstream: a placeholder waits for its completion; a full upload of a former placeholder is its completion (holders re-visit: view_gen, note_created)
         if(level0){im.ph_base=level0;++im.ph_gen;++im.view_gen;++ts::ph_made;ts::complete(im);}
@@ -9676,7 +9716,7 @@ extern "C" int xbg_game_initialize(const xbg_game_config *c,char *error,size_t b
       warm::keep_rewritten=shader_reuse!=0;xbg_logf("NVN shader loads take the warm-up's rewritten SPIR-V=%d (marker gfx-shader-reuse; 2 also rewrites and compares)",shader_reuse);}}
     (void)dyn_state_mode();dynst::init();   // [ETERNAL nx2b] DM_GFX_DYN_STATE: before warm::start (its list file follows the mode)
     xbg_module_id_hook=warm::module_id;{std::string lp=warm::list_path();FILE *nw=fopen((lp.substr(0,lp.find_last_of('/'))+"/gfx-no-warm").c_str(),"rb");warm::enabled=!nw;if(nw)fclose(nw);}warm::start();
-    crumbs::init();skipk::init();ctl::start();   // [ETERNAL nx2b] DM_GFX_CRUMBS / DM_GFX_SKIP_KEYS (the device exists) / DM_CTL
+    crumbs::init();skipk::init();ctl::start();(void)probes::on();   // [ETERNAL nx2b] DM_GFX_CRUMBS / DM_GFX_SKIP_KEYS (the device exists) / DM_CTL
     wtrack::enabled=false;memogen_clear();state=State{};state.color.logic_op=3;state.color.alpha_func=8;for(unsigned i=0;i<8;i++)state.blend[i]={i,2,1,2,1,1,1};stats.reset();timing=XbgCpuTiming(timing_clock);++timing_gen;pipeline_counts={};pipeline_before={};pipeline_tick=0;timing_active=false;timing_first=timing_last=0;live_profile_used=false;descriptor_detail=false;descriptor_timing=XbgDescriptorTiming{};descriptor_root=nullptr;draw_detail=false;draw_timing=XbgDrawTiming{};draw_root=nullptr;completed=0;last_attachment_trace=UINT64_MAX;sampler_mirror_clamp_enabled=VK_FALSE;sampler_minmax_enabled=VK_FALSE;failed=false;error_text[0]=0;initialized=true;
     (void)holes_fix();(void)gs_bypass_mode();(void)gs_bypass_strict();(void)equal_bias_units();gs_bypass.clear();gs_bypass_more.clear();gs_bypass_frame=UINT64_MAX;gs_bypass_clear_req=false;gs_bypass_miss_log.clear();   // [ETERNAL] startup log of the hole-hunt switches, fresh bypass records
     {std::string dir=cfg.shader_directory;size_t cut=dir.find_last_of('/');FILE *m=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-sync-submit").c_str(),"rb");bool sync_submit=false;if(m){sync_submit=fgetc(m)=='1';fclose(m);}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-async-pool-reset").c_str(),"rb");poolreset::enabled=false;if(w){poolreset::enabled=fgetc(w)!='0';fclose(w);}else if(const char *e=getenv("DM_GFX_ASYNC_POOL_RESET"))poolreset::enabled=atoi(e)!=0;poolreset::start();cthread::start();xbg_logf("NVN async command pool reset=%d (marker gfx-async-pool-reset)",int(poolreset::enabled));}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-no-bindcache").c_str(),"rb");if(w){bind_cache_enabled=false;fclose(w);}}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-no-imgcache").c_str(),"rb");if(w){img_cache_enabled=false;fclose(w);}}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-pass-profile").c_str(),"rb");if(w){pass_prof_enabled=true;unsigned long long from=0,period=0,count=0;if(fscanf(w,"%llu %llu %llu",&from,&period,&count)>=2){pass_prof_next=from;pass_prof_period=period?period:1;if(count)pass_prof_until=from+count;}fclose(w);}}
