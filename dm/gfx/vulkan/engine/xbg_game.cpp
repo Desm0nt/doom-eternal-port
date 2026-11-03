@@ -1961,11 +1961,12 @@ struct Backing {
     ~Backing(){if(buffer)vkDestroyBuffer(device,buffer,nullptr);if(memory)vkFreeMemory(device,memory,nullptr);if(ahb)AHardwareBuffer_release(ahb);--backing_alive;}
 };
 struct Chunk{uintptr_t lo=0;size_t n=0;const void *owner=nullptr;uintptr_t pool_lo=0;size_t pool_n=0;uint64_t generation=0;std::shared_ptr<Backing> backing;std::vector<uint8_t> sticky;};
-Chunk table[512];std::atomic<int> count{0};std::mutex mu;int enabled=-1;
+constexpr int TABLE=2048;   // [ETERNAL] was 512: pools under 1 MiB (DM_GFX_ZC_MIN_KB) need a slot each
+Chunk table[TABLE];std::atomic<int> count{0};std::mutex mu;int enabled=-1;
 // [ETERNAL] DM_GFX_FAST_LOOKUPS: chunks never overlap (map_pool forgets overlapping ones first), so find/mark/tail binary-search a sorted copy of the table.
 // Every writer of `table` (map_chunk, drop) bumps `table_ver` (under the engine mutex like all users); the copy is rebuilt lazily on the next lookup.
-struct SortedChunk{uintptr_t lo,end;Chunk *c;};SortedChunk sorted[512];int sorted_n=0;uint64_t table_ver=1,sorted_ver=0;Chunk *mru=nullptr;
-void rebuild_sorted(){int e=count.load(std::memory_order_acquire);sorted_n=0;for(int i=0;i<e && i<512;i++){Chunk &c=table[i];if(c.n)sorted[sorted_n++]={c.lo,c.lo+c.n,&c};}
+struct SortedChunk{uintptr_t lo,end;Chunk *c;};SortedChunk sorted[TABLE];int sorted_n=0;uint64_t table_ver=1,sorted_ver=0;Chunk *mru=nullptr;
+void rebuild_sorted(){int e=count.load(std::memory_order_acquire);sorted_n=0;for(int i=0;i<e && i<TABLE;i++){Chunk &c=table[i];if(c.n)sorted[sorted_n++]={c.lo,c.lo+c.n,&c};}
     std::sort(sorted,sorted+sorted_n,[](const SortedChunk &a,const SortedChunk &b){return a.lo<b.lo;});sorted_ver=table_ver;mru=nullptr;}
 // the first sorted entry whose end is above `address` (the only one that can hold it, or the first one overlapping a range starting there)
 int sorted_first(uint64_t address){if(sorted_ver!=table_ver)rebuild_sorted();
@@ -2006,7 +2007,7 @@ int recv_fd(int sock){char buf[512];char ctrl[CMSG_SPACE(sizeof(int)*8)];iovec i
     for(cmsghdr *c=CMSG_FIRSTHDR(&m);c;c=CMSG_NXTHDR(&m,c))if(c->cmsg_level==SOL_SOCKET && c->cmsg_type==SCM_RIGHTS){int n=int((c->cmsg_len-CMSG_LEN(0))/sizeof(int));for(int i=0;i<n;i++){int f;memcpy(&f,CMSG_DATA(c)+i*sizeof(int),sizeof f);if(fd<0)fd=f;else close(f);}}
     return fd;}
 bool map_chunk(const void *owner,uintptr_t pool_lo,size_t pool_n,uint64_t gen,uint8_t *lo,size_t n){
-    int i=0,e=count.load();for(;i<e && table[i].n;i++){}if(i>=512){++capacity_fallbacks;if(sample(capacity_fallbacks))lifecycle_stats();return false;}
+    int i=0,e=count.load();for(;i<e && table[i].n;i++){}if(i>=TABLE){++capacity_fallbacks;if(sample(capacity_fallbacks))lifecycle_stats();return false;}
     // Reserve metadata before MAP_FIXED; failure leaves the original guest storage available to the copy path.
     Chunk next;next.sticky.assign((n+4095)/4096,0);next.backing=std::make_shared<Backing>();Backing &b=*next.backing;
     AHardwareBuffer_Desc d{};d.width=uint32_t(n);d.height=1;d.layers=1;d.format=AHARDWAREBUFFER_FORMAT_BLOB;
@@ -2059,7 +2060,10 @@ void map_pool(const void *owner,void *p,size_t n){
     if(!on() || !owner || !p || n>UINTPTR_MAX-uintptr_t(p))return;
     std::lock_guard<std::mutex> l(mu);
     ++maps;const uint64_t gen=++generation;bool changed=forget(owner,uintptr_t(p),n,true);
-    if(!(uintptr_t(p)&4095) && n>=(1u<<20) && !(n&4095))for(size_t at=0;at<n;at+=CHUNK){if(!map_chunk(owner,uintptr_t(p),n,gen,static_cast<uint8_t*>(p)+at,std::min(CHUNK,n-at)))break;changed=true;}
+    // [ETERNAL] DM_GFX_ZC_MIN_KB (default 1024): smallest pool mapped zero-copy. In the level ~180 uniform blocks a frame (6 MB) came from pools under
+    // 1 MiB and were copied (NVN PERF snap-miss "uniform ... nochunk: small"); 64 maps those as AHB chunks too.
+    static const size_t min_pool=[]{const char *e=getenv("DM_GFX_ZC_MIN_KB");const size_t kb=e?strtoull(e,nullptr,0):1024;xbg_logf("NVN DM_GFX_ZC_MIN_KB=%zu (smallest zero-copy pool)",kb);return std::max<size_t>(kb,4)<<10;}();
+    if(!(uintptr_t(p)&4095) && n>=min_pool && !(n&4095))for(size_t at=0;at<n;at+=CHUNK){if(!map_chunk(owner,uintptr_t(p),n,gen,static_cast<uint8_t*>(p)+at,std::min(CHUNK,n-at)))break;changed=true;}
     if(changed)zc_mapping_changed(uint64_t(uintptr_t(p)),n);
     if(sample(++lifecycle_events)){xbg_logf("NVN ZC_MAP owner=%p generation=%llu range=%p+%zu",owner,(unsigned long long)gen,p,n);lifecycle_stats();}
 }
