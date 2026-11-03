@@ -398,7 +398,8 @@ void wait_resize(){std::unique_lock<std::mutex> lock(window_mutex);window_cv.wai
 // 3D at a fraction and upscales it itself). Only for 8-bit UNORM RGBA/BGRA frames; anything else is presented unsharpened.
 extern "C" { int dm_vk_format_list=0; }   // VK_KHR_image_format_list enabled on the device (read by the Vulkan engine)
 extern "C" { int dm_vk_descriptor_indexing=0; }   // [ETERNAL] VK_EXT_descriptor_indexing enabled: partially bound + sampled-image update-after-bind (bindless pools)
-extern "C" { int dm_vk_cond_render=0; }   // [ETERNAL gpu-sync] VK_EXT_conditional_rendering enabled (only when DM_GFX_COND_RENDER=1; read by the Vulkan engine)
+extern "C" { int dm_vk_cond_render=0; }
+extern "C" { int dm_vk_unused_pending=0; }   // [ETERNAL nx2a] descriptorBindingUpdateUnusedWhilePending enabled (only with DM_GFX_PARTS: the bindless mirror is written while earlier parts of its slot run)   // [ETERNAL gpu-sync] VK_EXT_conditional_rendering enabled (only when DM_GFX_COND_RENDER=1; read by the Vulkan engine)
 extern "C" { int dm_vk_bda=0; }   // [ETERNAL] bufferDeviceAddress enabled (VK_KHR_buffer_device_address / core 1.2; only when DM_GFX_BDA=1; read by the Vulkan engine's namespace bda)
 namespace rcas {
 const uint32_t code[]={
@@ -690,10 +691,13 @@ extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t byte
      VkPhysicalDeviceDescriptorIndexingFeaturesEXT di{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES_EXT};
      if(di_ext || di_core){VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};f2.pNext=&di;vkGetPhysicalDeviceFeatures2(physical,&f2);}
      const bool ok=(di_ext || di_core) && di.descriptorBindingPartiallyBound && di.descriptorBindingSampledImageUpdateAfterBind;
-     if(ok){if(di_ext)dext.push_back(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);di_on.descriptorBindingPartiallyBound=VK_TRUE;di_on.descriptorBindingSampledImageUpdateAfterBind=VK_TRUE;di_on.pNext=draw.pNext;draw.pNext=&di_on;dm_vk_descriptor_indexing=1;}
-     __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","Descriptor indexing ext=%d core=%d partiallyBound=%u sampledImageUpdateAfterBind=%u runtimeArray=%u nonUniformSampled=%u dynamicIndexing=%u -> %s",
+     if(ok){if(di_ext)dext.push_back(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);di_on.descriptorBindingPartiallyBound=VK_TRUE;di_on.descriptorBindingSampledImageUpdateAfterBind=VK_TRUE;di_on.pNext=draw.pNext;draw.pNext=&di_on;dm_vk_descriptor_indexing=1;
+         // [ETERNAL nx2a] DM_GFX_PARTS: a slot is submitted in parts, so its bindless mirror can be written while earlier parts still run on the GPU; that is legal only
+         // for ids those parts do not use, with UPDATE_UNUSED_WHILE_PENDING on the bindings. Asked for only with parts on (default off = the device as before).
+         if(const char *pe=getenv("DM_GFX_PARTS");pe && atoi(pe)>0 && di.descriptorBindingUpdateUnusedWhilePending){di_on.descriptorBindingUpdateUnusedWhilePending=VK_TRUE;dm_vk_unused_pending=1;}}
+     __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","Descriptor indexing ext=%d core=%d partiallyBound=%u sampledImageUpdateAfterBind=%u runtimeArray=%u nonUniformSampled=%u dynamicIndexing=%u unusedWhilePending=%u(on %d) -> %s",
         int(di_ext),int(di_core),unsigned(di.descriptorBindingPartiallyBound),unsigned(di.descriptorBindingSampledImageUpdateAfterBind),unsigned(di.runtimeDescriptorArray),unsigned(di.shaderSampledImageArrayNonUniformIndexing),
-        unsigned(features.features.shaderSampledImageArrayDynamicIndexing),ok?"enabled":"off (bindless shaders are skipped)");}
+        unsigned(features.features.shaderSampledImageArrayDynamicIndexing),unsigned(di.descriptorBindingUpdateUnusedWhilePending),dm_vk_unused_pending,ok?"enabled":"off (bindless shaders are skipped)");}
 #endif
     float priority=1;VkDeviceQueueCreateInfo qc{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};qc.queueFamilyIndex=family;qc.queueCount=1;qc.pQueuePriorities=&priority;VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};dc.pNext=&draw;dc.pEnabledFeatures=&features.features;dc.queueCreateInfoCount=1;dc.pQueueCreateInfos=&qc;dc.enabledExtensionCount=uint32_t(dext.size());dc.ppEnabledExtensionNames=dext.data();if((r=vkCreateDevice(physical,&dc,nullptr,&device)))return fail("vkCreateDevice",r);vkGetDeviceQueue(device,family,0,&queue);
     for(;;){

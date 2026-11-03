@@ -333,7 +333,8 @@ struct Image;void upgrade_mutable(Image &im,VkFormat want=VK_FORMAT_UNDEFINED);
 extern "C" int dm_vk_format_list __attribute__((weak));
 extern "C" int dm_vk_descriptor_indexing __attribute__((weak));   // [ETERNAL] vulkan_present.cpp: VK_EXT_descriptor_indexing enabled (partially bound + sampled-image update-after-bind)
 extern "C" int dm_vk_bda __attribute__((weak));   // [ETERNAL] vulkan_present.cpp: bufferDeviceAddress enabled (DM_GFX_BDA=1 and the device has it)
-extern "C" int dm_vk_cond_render __attribute__((weak));   // [ETERNAL gpu-sync] vulkan_present.cpp: VK_EXT_conditional_rendering enabled (only with DM_GFX_COND_RENDER=1)
+extern "C" int dm_vk_cond_render __attribute__((weak));
+extern "C" int dm_vk_unused_pending __attribute__((weak));   // [ETERNAL nx2a] vulkan_present.cpp: descriptorBindingUpdateUnusedWhilePending enabled (only with DM_GFX_PARTS)   // [ETERNAL gpu-sync] vulkan_present.cpp: VK_EXT_conditional_rendering enabled (only with DM_GFX_COND_RENDER=1)
 bool perf_timing=true; // always-on wall-time breakdown for NVN PERF (exclusive deltas)
 // Every scope reads the clock twice (~85k reads per D2R camp frame; ~105 ns each through the vDSO on Adreno 730
 // phones, ~19% of the render thread when every frame was timed, still ~4% at one frame in 8). Time one frame in
@@ -1100,6 +1101,10 @@ struct Slot {
     struct WaitCount{std::atomic<int> n{0};WaitCount()=default;WaitCount(const WaitCount&){}WaitCount &operator=(const WaitCount&){n.store(0);return *this;}} waiters;   // 不持引擎锁等本槽栅栏的线程数（xbg_legacy_wait）；复位栅栏前须等它们离开 | threads waiting on this slot's fence without the engine lock (xbg_legacy_wait); the fence is reset only after they leave
     VkCommandBuffer cmd{};VkCommandPool pool{};VkFence fence{};VkQueryPool timestamps{};bool recording=false,pending=false;uint64_t ops=0,covers=0,serial=0; // covers: guest fence value complete once this slot retires
     std::vector<VkQueryPool> occlusion_pools,timestamp_pools;uint32_t occlusion_used=0,timestamp_used=0;
+    // [ETERNAL nx2a] DM_GFX_PARTS (part_cut): the recording goes to the GPU in parts, each a VkCommandBuffer of this slot's pool submitted in order without a fence
+    // (the slot fence after the last part covers them all). cmd0: the slot's first buffer (cmd is the current part); part_cbs / part_pros: buffers of later
+    // parts and of their prologues, kept for the next recordings; part_n / part_pro_n: used by this recording; parts_sent: parts already handed to the queue.
+    VkCommandBuffer cmd0{};std::vector<VkCommandBuffer> part_cbs,part_pros;unsigned part_n=0,part_pro_n=0,parts_sent=0;
     Retire retire;Arena stream,readback;std::vector<VkDescriptorPool> pools;size_t pool_next=0;
     // gfx-xview-guard (recording_slot, readback_buffer): ranges of this slot's readback buffers the other slot read through
     // pending views (viewed), the ranges guarded during this recording, and the copies and fills that write guarded
@@ -1460,12 +1465,14 @@ Slot &recording_slot(){
         s.readback.keep_chunks=s.guard.empty()?1:s.readback.chunks.size();s.readback.trim();
         if(texel_memo_enabled && (slot_serial&15)<slot_count)texel_evict(slot_index,false);   // this slot's copies: its previous submission retired (each ring slot once per 16 serials)
         vkrec::slot_start(!slot_pools_enabled);   // [ETERNAL record-thread] A/B switches only here; the shared pool (gfx-no-slot-pools) drains the record thread first
+        if(s.cmd0)s.cmd=s.cmd0;   // [ETERNAL nx2a] DM_GFX_PARTS: a recording starts in the first buffer again
         if(!s.cmd){if(slot_pools_enabled){VkCommandPoolCreateInfo cp{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};cp.queueFamilyIndex=cfg.queue_family;VK(vkCreateCommandPool(cfg.device,&cp,nullptr,&s.pool));}
-            VkCommandBufferAllocateInfo a{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};a.commandPool=s.pool?s.pool:command_pool;a.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;a.commandBufferCount=1;VK(vkAllocateCommandBuffers(cfg.device,&a,&s.cmd));}
+            VkCommandBufferAllocateInfo a{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};a.commandPool=s.pool?s.pool:command_pool;a.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;a.commandBufferCount=1;VK(vkAllocateCommandBuffers(cfg.device,&a,&s.cmd));s.cmd0=s.cmd;}
         s.readback.cached=readback_cached;
         if(!s.fence){VkFenceCreateInfo f{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};VK(vkCreateFence(cfg.device,&f,nullptr,&s.fence));}
         if(!s.timestamps && timestamp_bits){VkQueryPoolCreateInfo q{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};q.queryType=VK_QUERY_TYPE_TIMESTAMP;q.queryCount=2;VK(vkCreateQueryPool(cfg.device,&q,nullptr,&s.timestamps));}
-        bind_cache_reset();if(s.pool){if(s.reset_queued){poolreset::finish(s);s.reset_queued=false;if(s.reset_result==VK_TIMEOUT)xbg_fatalf("The GPU did not finish this slot's work within %llu ms (fence wait timed out), so the device is hung",(unsigned long long)(std::max<uint64_t>(cfg.fence_timeout_ns,10000000000ull)/1000000ull));else VK(s.reset_result);}else VK(vkResetCommandPool(cfg.device,s.pool,0));}else{VK(vkResetCommandBuffer(s.cmd,0));if(s.pro)VK(vkResetCommandBuffer(s.pro,0));}vkrec::begin(s.cmd);
+        bind_cache_reset();if(s.pool){if(s.reset_queued){poolreset::finish(s);s.reset_queued=false;if(s.reset_result==VK_TIMEOUT)xbg_fatalf("The GPU did not finish this slot's work within %llu ms (fence wait timed out), so the device is hung",(unsigned long long)(std::max<uint64_t>(cfg.fence_timeout_ns,10000000000ull)/1000000ull));else VK(s.reset_result);}else VK(vkResetCommandPool(cfg.device,s.pool,0));}else{VK(vkResetCommandBuffer(s.cmd,0));if(s.pro)VK(vkResetCommandBuffer(s.pro,0));for(unsigned i=0;i<s.part_n;i++)VK(vkResetCommandBuffer(s.part_cbs[i],0));for(unsigned i=0;i<s.part_pro_n;i++)VK(vkResetCommandBuffer(s.part_pros[i],0));}
+        s.part_n=s.part_pro_n=s.parts_sent=0;vkrec::begin(s.cmd);
         if(s.timestamps){vkrec::CmdResetQueryPool(s.cmd,s.timestamps,0,2);vkrec::CmdWriteTimestamp(s.cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,s.timestamps,0);}
         s.recording=true;s.ops=0;s.zc_serial=slot_serial;
         const uint64_t frame=stats.presents.load()+1;
@@ -1484,6 +1491,31 @@ Slot &recording_slot(){
         for(auto q:s.timestamp_pools)vkrec::CmdResetQueryPool(s.cmd,q,0,64);
     }
     return s;
+}
+// [ETERNAL nx2a] The prologue command buffer (xview-guard copies, gpudesw dispatches, whole image uploads) recorded into pro; submit_slots puts it ahead of the slot
+// buffer, part_cut ahead of the part that first needs it (DM_GFX_PARTS: a later part never reads what an earlier part's prologue still has to write).
+void prologue_record(Slot &s,VkCommandBuffer pro){
+    vkrec::begin(pro);
+    // Earlier submissions first (the other slot still reads these ranges), then the copies, then this submission.
+    VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};before.srcAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;before.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
+    VkPipelineStageFlags before_dst=VK_PIPELINE_STAGE_TRANSFER_BIT;if(!s.pro_desw.empty()){before_dst|=VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;before.dstAccessMask|=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;}   // [ETERNAL] gpudesw dispatches
+    vkrec::CmdPipelineBarrier(pro,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,before_dst,0,1,&before,0,nullptr,0,nullptr);
+    for(const auto &op:s.pro_ops){VkBufferCopy r{op.src_off,op.dst_off,op.size};vkrec::CmdCopyBuffer(pro,op.src,op.dst,1,&r);}
+    gpudesw::prologue(s,pro);   // [ETERNAL] de-swizzle into the staging buffers the image copies below read (compute write -> transfer read barrier)
+    // gfx-upload-prologue：所有图像一道屏障转成传输目标、各自拷贝、再一道屏障回到 GENERAL。
+    // gfx-upload-prologue: one barrier takes every image to a transfer destination, the copies, then one barrier back to GENERAL.
+    if(!s.pro_images.empty()){
+        std::vector<VkImageMemoryBarrier> ib(s.pro_images.size(),VkImageMemoryBarrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER});
+        for(size_t i=0;i<ib.size();i++){const auto &u=s.pro_images[i];auto &b=ib[i];b.oldLayout=u.from;b.newLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;b.image=u.image;b.srcQueueFamilyIndex=b.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
+            b.subresourceRange={u.aspects,0,u.levels,0,u.layers};b.srcAccessMask=u.from==VK_IMAGE_LAYOUT_UNDEFINED?0:VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;b.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;}
+        vkrec::CmdPipelineBarrier(pro,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,uint32_t(ib.size()),ib.data());
+        for(const auto &u:s.pro_images)vkrec::CmdCopyBufferToImage(pro,u.buffer,u.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,uint32_t(u.copies.size()),u.copies.data());
+        for(auto &b:ib){b.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;b.newLayout=VK_IMAGE_LAYOUT_GENERAL;b.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;b.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;}
+        vkrec::CmdPipelineBarrier(pro,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,0,nullptr,0,nullptr,uint32_t(ib.size()),ib.data());
+        s.pro_images.clear();}
+    VkMemoryBarrier after{VK_STRUCTURE_TYPE_MEMORY_BARRIER};after.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;after.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
+    vkrec::CmdPipelineBarrier(pro,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,1,&after,0,nullptr,0,nullptr);
+    vkrec::end(pro);s.pro_ops.clear();
 }
 // Submit the recording slot. With wait, block until all submitted work is done.
 extern int in_descriptors;int desc_submit_site=-1;   // sync site of the last submission inside descriptors() (desc_abandon's log)
@@ -1506,27 +1538,7 @@ void submit_slots(bool wait){
         VkCommandBuffer cbs[2]{s.cmd,VK_NULL_HANDLE};uint32_t ncb=1;
         if(!s.pro_ops.empty() || !s.pro_images.empty()){
             if(!s.pro){vkrec::sync(vkrec::W_ALLOC);VkCommandBufferAllocateInfo pa{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};pa.commandPool=s.pool?s.pool:command_pool;pa.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;pa.commandBufferCount=1;VK(vkAllocateCommandBuffers(cfg.device,&pa,&s.pro));}
-            vkrec::begin(s.pro);
-            // Earlier submissions first (the other slot still reads these ranges), then the copies, then this submission.
-            VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};before.srcAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;before.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
-            VkPipelineStageFlags before_dst=VK_PIPELINE_STAGE_TRANSFER_BIT;if(!s.pro_desw.empty()){before_dst|=VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;before.dstAccessMask|=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;}   // [ETERNAL] gpudesw dispatches
-            vkrec::CmdPipelineBarrier(s.pro,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,before_dst,0,1,&before,0,nullptr,0,nullptr);
-            for(const auto &op:s.pro_ops){VkBufferCopy r{op.src_off,op.dst_off,op.size};vkrec::CmdCopyBuffer(s.pro,op.src,op.dst,1,&r);}
-            gpudesw::prologue(s,s.pro);   // [ETERNAL] de-swizzle into the staging buffers the image copies below read (compute write -> transfer read barrier)
-            // gfx-upload-prologue：所有图像一道屏障转成传输目标、各自拷贝、再一道屏障回到 GENERAL。
-            // gfx-upload-prologue: one barrier takes every image to a transfer destination, the copies, then one barrier back to GENERAL.
-            if(!s.pro_images.empty()){
-                std::vector<VkImageMemoryBarrier> ib(s.pro_images.size(),VkImageMemoryBarrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER});
-                for(size_t i=0;i<ib.size();i++){const auto &u=s.pro_images[i];auto &b=ib[i];b.oldLayout=u.from;b.newLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;b.image=u.image;b.srcQueueFamilyIndex=b.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
-                    b.subresourceRange={u.aspects,0,u.levels,0,u.layers};b.srcAccessMask=u.from==VK_IMAGE_LAYOUT_UNDEFINED?0:VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;b.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;}
-                vkrec::CmdPipelineBarrier(s.pro,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,uint32_t(ib.size()),ib.data());
-                for(const auto &u:s.pro_images)vkrec::CmdCopyBufferToImage(s.pro,u.buffer,u.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,uint32_t(u.copies.size()),u.copies.data());
-                for(auto &b:ib){b.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;b.newLayout=VK_IMAGE_LAYOUT_GENERAL;b.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;b.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;}
-                vkrec::CmdPipelineBarrier(s.pro,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,0,nullptr,0,nullptr,uint32_t(ib.size()),ib.data());
-                s.pro_images.clear();}
-            VkMemoryBarrier after{VK_STRUCTURE_TYPE_MEMORY_BARRIER};after.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;after.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
-            vkrec::CmdPipelineBarrier(s.pro,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,1,&after,0,nullptr,0,nullptr);
-            vkrec::end(s.pro);cbs[0]=s.pro;cbs[1]=s.cmd;ncb=2;s.pro_ops.clear();}
+            prologue_record(s,s.pro);cbs[0]=s.pro;cbs[1]=s.cmd;ncb=2;}
         // [ETERNAL] DM_GFX_ZC_VIRTUAL: virtual pool mappings since the last submission are bound on the queue first and this submission waits for them; zcv::flush
         // drained the record thread for that (it owns the queue otherwise), so the front submits directly then
         const VkSemaphore zw=zcv::flush(s);const VkPipelineStageFlags zw_stage=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
@@ -1536,6 +1548,65 @@ void submit_slots(bool wait){
         pending_events.insert(pending_events.end(),recording_events.begin(),recording_events.end());recording_events.clear();
     }
     if(wait)for(unsigned k=0;k<slot_count;k++)retire_slot(ring_slot(k));   // oldest first: writebacks land in submission order
+}
+// [ETERNAL nx2a] DM_GFX_PARTS (default 0; nx2android vk_cmd_split, gfx_vk_core.c/gfx_vk_exec.c, MIT): cheap command-buffer parts inside a slot. A chunk cut
+// (submit_slots) takes the next slot of the ring and pays a bindless mirror sync, a snapshot / memo reset, the slot-start barrier and a fence; so cuts are rare
+// and the GPU starts on a frame late. A part only ends the current VkCommandBuffer between passes, submits it (with the prologue it needs ahead of it) and goes on
+// in a new buffer of the SAME slot: caches, the descriptor memo, the arenas, the snapshots, pending writebacks, the bindless mirror and every lazy-barrier flag
+// carry on untouched. Why that is exact:
+//  - ordering: parts go to the one queue in recording order, and a pipeline barrier's scopes reach every command earlier / later in submission order, across
+//    command buffers and submits; so the lazy storage barriers (storage_unbarriered, barrier_seq / write_seq) work as if it were one buffer;
+//  - what is per command buffer is closed at the cut: no render pass (cut only with none open), so no occlusion query either (it ends with its pass); conditional
+//    rendering begins and ends around one draw; the bind cache resets itself (bc.cmd != new buffer);
+//  - prologue (xview-guard copies, gpudesw, whole uploads of images this slot has not used yet): recorded into a prologue buffer of its own and submitted ahead
+//    of the part, so it lands before the first use; earlier parts never used those images (slot_use is per slot, not per part);
+//  - guest fences, writebacks, events, readbacks, occlusion results: all wait for the slot fence, which comes with the last part (submit_slots), as before;
+//  - the bindless mirror is the slot's: a sync after a part was sent writes it while that part may still run. With UPDATE_UNUSED_WHILE_PENDING (asked for with
+//    DM_GFX_PARTS, logged by vulkan_present.cpp) that is legal for ids the running parts do not read; an id they read and the guest re-registers inside the
+//    slot is the residual race (counted: late_syncs / late_writes; on Turnip a descriptor write is a CPU store into the set's buffer object).
+// Cut points: part_check() at execute() command boundaries with no pass open, and draw() before a draw that begins a new pass; DM_GFX_PART_DRAWS (default 128)
+// draws / dispatches since the slot start or the last part. DM_GFX_PART_MAX (default 48) parts per slot.
+namespace parts {
+int mode=0;unsigned every=128,max_parts=48;uint64_t seen=0,serial=UINT64_MAX;
+uint64_t cuts=0,at_pass=0,at_cmd=0,with_pro=0,cut_ns=0,allocs=0,late_syncs=0,late_writes=0,capped=0;   // NVN PERF parts, per window (allocs: whole run)
+}
+// Due: enough draws / dispatches in the current part (the counter restarts with every slot).
+bool part_due(){
+    Slot &s=slots[slot_index];if(!s.recording || !s.ops || failed || in_descriptors)return false;
+    const uint64_t d=perf.draws+perf.dispatches;
+    if(parts::serial!=slot_serial || d<parts::seen){parts::serial=slot_serial;parts::seen=d;return false;}   // a new slot, or the perf window restarted the counters
+    if(d-parts::seen<parts::every)return false;
+    if(s.parts_sent>=parts::max_parts){++parts::capped;parts::seen=d;return false;}
+    return true;
+}
+VkCommandBuffer part_buffer(Slot &s,std::vector<VkCommandBuffer> &v,unsigned &n){
+    if(n==v.size()){vkrec::sync(vkrec::W_ALLOC);   // the record thread may be recording into another buffer of this pool
+        VkCommandBufferAllocateInfo a{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};a.commandPool=s.pool?s.pool:command_pool;a.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;a.commandBufferCount=1;
+        VkCommandBuffer c{};VK(vkAllocateCommandBuffers(cfg.device,&a,&c));v.push_back(c);++parts::allocs;}
+    return v[n++];
+}
+// End the current part (no pass open), send it, go on in a new buffer of the same slot. where: 0 command boundary, 1 before a draw's new pass.
+void part_cut(int where){
+    Slot &s=slots[slot_index];if(!s.recording || open_pass.cmd || open_occlusion.cmd)return;
+    const uint64_t t0=timing_clock();
+    VkCommandBuffer cbs[2];uint32_t n=0;
+    if(!s.pro_ops.empty() || !s.pro_images.empty()){VkCommandBuffer pro=part_buffer(s,s.part_pros,s.part_pro_n);prologue_record(s,pro);cbs[n++]=pro;++parts::with_pro;}
+    vkrec::end(s.cmd);cbs[n++]=s.cmd;
+    const VkSemaphore zw=zcv::flush(s);const VkPipelineStageFlags zw_stage=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;   // DM_GFX_ZC_VIRTUAL binds since the last submission come first (as submit_slots)
+    if(vkrec::on && !zw)vkrec::submit(n,cbs,VK_NULL_HANDLE);
+    else{VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};si.commandBufferCount=n;si.pCommandBuffers=cbs;if(zw){si.waitSemaphoreCount=1;si.pWaitSemaphores=&zw;si.pWaitDstStageMask=&zw_stage;}VK(vkQueueSubmit(cfg.queue,1,&si,VK_NULL_HANDLE));}
+    s.cmd=part_buffer(s,s.part_cbs,s.part_n);vkrec::begin(s.cmd);++s.parts_sent;bind_cache_reset();
+    parts::seen=perf.draws+perf.dispatches;++parts::cuts;++(where?parts::at_pass:parts::at_cmd);const uint64_t dt=timing_clock()-t0;parts::cut_ns+=dt;
+    {static unsigned told=0;if(told++<6)xbg_logf("NVN parts: slot %u part %u sent early (%s, prologue %d, %.1f us)",slot_index,s.parts_sent,where?"before a new pass":"command boundary",int(n>1),dt/1e3);}
+}
+// execute() command boundary: only with no pass open (a lazy clear keeps open_pass set, so it is never cut here).
+inline void part_check(){if(!open_pass.cmd && part_due())part_cut(0);}
+void parts_report(double f){
+    if(parts::mode<=0)return;const double c=double(parts::cuts),subs=double(perf.submits);
+    xbg_logf("NVN PERF parts mode=%d every=%u per_frame=%.2f (before_pass %.2f, boundary %.2f, with_prologue %.2f) slot_submits=%.2f draws_per_cb=%.0f cut_us avg=%.1f ms_per_frame=%.3f late_mirror syncs=%.2f writes=%.1f capped=%.2f cbs=%llu unused_pending=%d",
+        parts::mode,parts::every,c/f,parts::at_pass/f,parts::at_cmd/f,parts::with_pro/f,subs/f,double(perf.draws+perf.dispatches)/std::max(1.0,c+subs),c?parts::cut_ns/1e3/c:0.0,parts::cut_ns/1e6/f,
+        parts::late_syncs/f,parts::late_writes/f,parts::capped/f,(unsigned long long)parts::allocs,int(&dm_vk_unused_pending && dm_vk_unused_pending));
+    parts::cuts=parts::at_pass=parts::at_cmd=parts::with_pro=parts::cut_ns=parts::late_syncs=parts::late_writes=parts::capped=0;
 }
 // Pipelines persist across launches (the driver validates the header and
 // ignores incompatible data), so later launches skip shader compilation.
@@ -1669,6 +1740,7 @@ void perf_frame(){
          slot_count,chunk::mid,chunk::us,chunk::open_extra_us,chunk::end_cuts/f,chunk::mid_cuts/f,chunk::mid_open/f,chunk::not_ready/f,chunk::budget_short/f,chunk::open_short/f,chunk::checks/f,chunk::guest_submits/f,
          chunk::guest_submits?chunk::guest_ns/1e6/double(chunk::guest_submits):0.0,chunk::guest_max_ns/1e6,busy,wall/f-busy,(unsigned long long)chunk::rebases,(unsigned long long)chunk::bad_spans);
      chunk::end_cuts=chunk::mid_cuts=chunk::not_ready=chunk::checks=chunk::busy_ticks=chunk::rebases=chunk::bad_spans=chunk::budget_short=chunk::open_short=chunk::mid_open=chunk::guest_submits=chunk::guest_ns=chunk::guest_max_ns=0;}
+    parts_report(f);   // [ETERNAL nx2a] DM_GFX_PARTS
     {char line[1024];int at=snprintf(line,sizeof(line),"NVN PERF pass_ends");
      for(int i=0;i<64 && at<int(sizeof(line))-24;i++)if(pass_end_by[i])at+=snprintf(line+at,sizeof(line)-at," op%d=%.1f",i,pass_end_by[i]/f);
      at+=snprintf(line+at,sizeof(line)-at," fb_hits=%.1f fb_creates=%.2f fb_live=%zu texel_binds=%.1f distinct=%.1f reused=%.1f resident=%zu/%zu hits=%.1f refresh=%.1f fallback=%.2f evict=%.2f occlusion=%.1f reports=%.1f samples=%.0f ops=%.1f/%.1f/%.1f pending=%zu pipe_fast=%.1f pass_fast=%.1f barriers",fb_hits/f,fb_creates/f,persistent_framebuffers.size(),texel_binds/f,texel_distinct/f,texel_reused/f,texel_resident[0].size(),texel_resident[1].size(),texel_hits/f,texel_refreshes/f,texel_fallbacks/f,texel_evictions/f,occlusion_queries_started/f,samples_reports/f,samples_reported/f,counter_ops[0]/f,counter_ops[1]/f,counter_ops[2]/f,pending_reports.size(),pipeline_fast_hits/f,pass_fast_hits/f);pipeline_fast_hits=0;pass_fast_hits=0;fb_hits=fb_creates=0;occlusion_queries_started=samples_reports=samples_reported=0;for(auto &c:counter_ops)c=0;texel_binds=texel_distinct=texel_reused=0;texel_hits=texel_refreshes=texel_fallbacks=texel_evictions=0;
@@ -4601,7 +4673,7 @@ VkDescriptorSetLayout layout(){
     if(!layout_handle && available){
         const VkShaderStageFlags all=VK_SHADER_STAGE_ALL_GRAPHICS|VK_SHADER_STAGE_COMPUTE_BIT;
         VkDescriptorSetLayoutBinding b[BINDINGS]={{TEX2D,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,POOL,all,nullptr},{TEX3D,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,POOL,all,nullptr},{SAMP,VK_DESCRIPTOR_TYPE_SAMPLER,POOL,all,nullptr}};
-        VkDescriptorBindingFlagsEXT f[BINDINGS];for(auto &x:f)x=VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT_EXT|VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT_EXT;
+        VkDescriptorBindingFlagsEXT f[BINDINGS];for(auto &x:f)x=VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT_EXT|VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT_EXT|(&dm_vk_unused_pending && dm_vk_unused_pending?VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT_EXT:0);   // [ETERNAL nx2a] DM_GFX_PARTS: see part_cut
         VkDescriptorSetLayoutBindingFlagsCreateInfoEXT fi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO_EXT};fi.bindingCount=BINDINGS;fi.pBindingFlags=f;
         VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};li.pNext=&fi;li.flags=VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT_EXT;li.bindingCount=BINDINGS;li.pBindings=b;
         VkResult r=vkCreateDescriptorSetLayout(cfg.device,&li,nullptr,&layout_handle);
@@ -6818,6 +6890,7 @@ void sync_impl(VkCommandBuffer cmd,bool compute,bool stamp_hit){
             VkSampler s=sampler(p,*dummy,VK_FORMAT_R8G8B8A8_UNORM,false);m.par[id]=p;
             if(s!=m.samp[id] || rebuild){m.samp[id]=s;put(SAMP,id,VK_DESCRIPTOR_TYPE_SAMPLER,VK_NULL_HANDLE,s);++samp_writes;}}
         m.stable=stab;m.samp_epoch=memo_epoch.load();m.cache_gen=cache_gen;}
+    if(!writes.empty() && slots[slot_index].parts_sent){++parts::late_syncs;parts::late_writes+=writes.size();}   // [ETERNAL nx2a] DM_GFX_PARTS: written while earlier parts of this slot may run
     if(!writes.empty())vkUpdateDescriptorSets(cfg.device,uint32_t(writes.size()),writes.data(),0,nullptr);
     // After the walk: its own get_image calls may have moved them. An incremental update of our own creations counts as current
     // only when the mirror was current before them and the submission did not end meanwhile.
@@ -8078,6 +8151,8 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
     } // VertexPrepare excludes capture, recording and storage writeback.
     if(capture.active){for(auto &v:vertex_buffers){char label[40];snprintf(label,sizeof(label),"vertex-stream%u",v.first);capture_log("VERTEX label=%s guest=%#llx bytes=%zu",label,(unsigned long long)state.vb[v.first].address,v.second->size);capture_data(label,v.second->mapped,v.second->size);}if(ib){capture_log("INDEX guest=%#llx vkType=%u bytes=%zu",(unsigned long long)indexed->ibuf,unsigned(index_type),ib->size);capture_data("index",ib->mapped,ib->size);}for(auto &input:d.capture_inputs)for(auto *output:p.images)if(input.original==output)capture_log("FEEDBACK input=%s serial=%llu",input.label.c_str(),(unsigned long long)output->source.serial);}
     DRAW_MARK(5);   // [perf4] section boundary (DM_GFX_DRAW_PROFILE): time since the previous mark goes to section 5-1
+    // [ETERNAL nx2a] DM_GFX_PARTS: this draw begins a new pass (or none is open): the pass boundary is where a part ends (part_cut); the draw goes on in the new buffer
+    if(parts::mode>0 && (!open_pass.cmd || open_pass.cmd!=c.command || open_pass.pass!=p.pass || open_pass.framebuffer!=p.framebuffer) && part_due()){end_open_pass();part_cut(1);c.command=recording_slot().cmd;}
     VkQueryPool occlusion{};uint32_t occlusion_index=0;const bool counting=state.count_samples && !no_occlusion_queries && !ab_off("occ");
     const bool new_run=counting && (!occlusion_batch_enabled || ab_off("query") || !open_occlusion.cmd || open_pass.cmd!=c.command || open_pass.pass!=p.pass || open_pass.framebuffer!=p.framebuffer);
     if(new_run){need(cfg.enabled_core.occlusionQueryPrecise,"Precise samples-passed query disabled");occlusion_query(occlusion,occlusion_index);}   // a new pool ends the pass first
@@ -8895,6 +8970,7 @@ void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
         // Bound host arena use per frame slot; only at command boundaries.
         {Slot &cur=slots[slot_index];if(cur.recording && cur.stream.used_total+cur.readback.used_total>arena_flush_bytes){SiteScope site(SITE_ARENA);submit_slots(false);}}
         if(chunk::mid)chunk_mid_check();   // [DOOM r1] DM_GFX_CHUNK_MID: same boundary, after the previous command is fully recorded
+        if(parts::mode>0)part_check();   // [ETERNAL nx2a] DM_GFX_PARTS: a cheap part instead (no pass open here)
         size_t available=command_available(pc);need(available>=8,"Truncated command header");op_hdr h;memcpy(&h,pc,8);need(h.size>=8 && !(h.size&7) && h.size<=available,"NVN command size outside pool");const uint8_t *p=pc+8;size_t n=h.size-8;cur_op=h.op;
         switch(h.op){
         case OP_END:return;
@@ -9119,6 +9195,9 @@ extern "C" int xbg_game_initialize(const xbg_game_config *c,char *error,size_t b
      slot_count=sn>=3?3:2;chunk::mid=chunk::us>0 && mn>0?(mn==1?32u:unsigned(mn)):0;
      {const char *dv=getenv("DM_GFX_CHUNK_DIAG");chunk::diag=dv&&*dv?atoi(dv)!=0:chunk::us>0;}
      chunk::max_ticks=properties.limits.timestampPeriod>0?uint64_t(1e9/properties.limits.timestampPeriod):0;
+     {const char *pe=getenv("DM_GFX_PARTS"),*pd=getenv("DM_GFX_PART_DRAWS"),*pm=getenv("DM_GFX_PART_MAX");parts::mode=pe && *pe?std::max(0,atoi(pe)):0;   // [ETERNAL nx2a] see part_cut
+      parts::every=pd && *pd?unsigned(std::max(8,atoi(pd))):128u;parts::max_parts=pm && *pm?unsigned(std::max(1,atoi(pm))):48u;parts::seen=0;parts::serial=UINT64_MAX;
+      xbg_logf("NVN parts: DM_GFX_PARTS=%d every %u draws/dispatches, max %u a slot, bindless unused-while-pending=%d (0 off: one command buffer per slot, as before)",parts::mode,parts::every,parts::max_parts,int(&dm_vk_unused_pending && dm_vk_unused_pending));}
      chunk::acc_ns=chunk::seen_submits=chunk::seen_draws=chunk::t0=chunk::next_try=0;chunk::subs_ema=4;chunk::frame_serial=0;chunk::was_open=false;
      chunk::next_serial=chunk::last_end=chunk::busy_ticks=0;for(auto &sp:chunk::spans)sp=chunk::Span{};
      chunk::mid_cuts=chunk::end_cuts=chunk::not_ready=chunk::checks=chunk::budget_short=chunk::open_short=chunk::mid_open=chunk::guest_submits=chunk::guest_ns=chunk::guest_max_ns=chunk::rebases=chunk::bad_spans=0;
