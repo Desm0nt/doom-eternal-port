@@ -4498,6 +4498,7 @@ const RegisteredTexture *dim_check(const xbg_shader_binding &b,const RegisteredT
 
 /* SHA-256 over the original NVN 0x880-byte control segment. */
 std::string control_key(const void *data){char key[17];need(xbg_shader_control_key(data,key)==0,"Missing shader control segment");return key;}
+struct StageLayout;   // [ETERNAL stagesets2]
 struct Shader {std::string key;mutable uint64_t k64=0;uint32_t stage;   /* k64: [ETERNAL nx2b] the key as a number (shader_k64: crumbs, DM_GFX_SKIP_KEYS) */VkShaderModule module{},module_np{};   // [ETERNAL gpu-ports] module_np: vertex stage without the gl_PointSize store (DM_GFX_NO_PSIZE)
     std::vector<xbg_shader_binding> bindings;std::vector<uint32_t> inputs,input_classes;std::vector<uint8_t> c1;
     std::set<uint32_t> storage_writes; // Vulkan bindings of storage buffers the SPIR-V may write
@@ -4509,6 +4510,7 @@ struct Shader {std::string key;mutable uint64_t k64=0;uint32_t stage;   /* k64: 
     uint32_t pool_mask=0; // [ETERNAL] set-1 bindless pool arrays it reads (bindless::TEX2D/TEX3D/SAMP bits); stripped from bindings
     std::shared_ptr<const XbgPoolIdxProgram> pool_index; // [ETERNAL] how its pool indices are computed (bindless::analyze; null: none / not analysable)
     std::vector<uint32_t> bda_bindings; // [ETERNAL] DM_GFX_BDA: source-11 bindings the module reads through pointer blocks (xbg_spirv_bda_scan); the build binds a pointer block there
+    const StageLayout *slay[3]={};uint64_t slay_gen=0;uint32_t elements=0; // [ETERNAL stagesets2] DM_GFX_STAGE_SETS=3: its set layout per dynamic mode (stagesets::stage_layout, slay_gen = stagesets::layout_gen), binding elements + 1 (0: not counted)
     bool bda_has(uint32_t binding) const {for(uint32_t b:bda_bindings)if(b==binding)return true;return false;}
     uint32_t image_format(uint32_t binding) const {for(auto &f:image_formats)if(f.first==binding)return f.second;return 0;}
     ~Shader(){if(module)vkDestroyShaderModule(cfg.device,module,nullptr);if(module_np)vkDestroyShaderModule(cfg.device,module_np,nullptr);}};
@@ -4974,7 +4976,8 @@ int classify(const xbg_shader_binding &b){
 }
 // Moves the pool arrays of a module to set 1 in place (OpDecorate DescriptorSet 34 / Binding 33); mask gets one bit per global
 // binding. False: an array that cannot be mirrored, or decorations not found. Deterministic, so the warm-up loader matches.
-bool rewrite(const xbg_shader_binding *bs,uint32_t n,std::vector<uint32_t> &w,uint32_t &mask,const char *key){
+// Set 1 by default; with DM_GFX_STAGE_SETS=3 the stage sets of a graphics module take 0-4 and the pool arrays go to set 5 (stagesets::pool_set).
+bool rewrite(const xbg_shader_binding *bs,uint32_t n,std::vector<uint32_t> &w,uint32_t &mask,const char *key,uint32_t pool_set=1){   // pool_set: [ETERNAL stagesets2] 5 for graphics modules under DM_GFX_STAGE_SETS=3
     mask=0;std::map<uint32_t,int> want;
     for(uint32_t i=0;i<n;i++){const xbg_shader_binding &b=bs[i];if(b.source<XBG_SOURCE_TEXTURE_POOL || b.source>XBG_SOURCE_IMAGE_POOL)continue;
         int g=classify(b);
@@ -4988,7 +4991,7 @@ bool rewrite(const xbg_shader_binding *bs,uint32_t n,std::vector<uint32_t> &w,ui
         if(op==71 && c>=4 && w[i+2]==33){auto f=want.find(w[i+3]);if(f!=want.end())target[w[i+1]]=f->second;}i+=c;}
     size_t sets=0,binds=0;
     for(size_t i=5;i<w.size();){uint32_t c=w[i]>>16,op=w[i]&0xffffu;if(op==54)break;
-        if(op==71 && c>=4){auto f=target.find(w[i+1]);if(f!=target.end()){if(w[i+2]==34){w[i+3]=1;++sets;}else if(w[i+2]==33){w[i+3]=uint32_t(f->second);++binds;}}}i+=c;}
+        if(op==71 && c>=4){auto f=target.find(w[i+1]);if(f!=target.end()){if(w[i+2]==34){w[i+3]=pool_set;++sets;}else if(w[i+2]==33){w[i+3]=uint32_t(f->second);++binds;}}}i+=c;}
     if(target.size()!=want.size() || sets!=target.size() || binds!=target.size()){xbg_logf("NVN bindless: shader %s pool decorations not found (arrays=%zu variables=%zu sets=%zu bindings=%zu): shader skipped",key,want.size(),target.size(),sets,binds);return false;}
     return true;
 }
@@ -5022,6 +5025,26 @@ std::shared_ptr<const XbgPoolIdxProgram> analyze(const std::vector<xbg_shader_bi
 }
 } // namespace bindless
 #endif
+// [ETERNAL stagesets2] DM_GFX_STAGE_SETS=3 (boot-only; nx2android gfx_vk_shader.c, MIT): one descriptor set per shader stage. The bundles number
+// bindings stage + 6k (disjoint across stages), so a stage's bindings keep their numbers and only the DescriptorSet decoration moves: at module
+// creation set 0 -> the stage's set (VS 0, PS 1, GS 2, TCS 3, TES 4: by how often a stage's part changes, so a changed run of sets is short),
+// the pool arrays bindless::rewrite put in set 1 -> set 5 (a module is shared by every tuple, so its set numbers are fixed). Compute keeps
+// set 0 + pool set 1. Absent stages between present ones take an empty layout and one static empty set. The rest (layouts, build, memo,
+// bind) is with the bind cache (namespace stagesets below) and in descriptors_build / descriptors.
+struct StageLayout{VkDescriptorSetLayout layout{};VkDescriptorUpdateTemplate tmpl{};std::vector<uint64_t> tmpl_sig;std::vector<uint32_t> words;};   // [ETERNAL stagesets2] one stage's set layout (words: binding / type / count / stageFlags per binding), shared by every shader with these bindings
+namespace stagesets{int mode=-1,boot=-1;inline bool ps(){return mode>=3;}constexpr uint32_t POOL_SET=5,SETS=6;constexpr uint8_t set_of[6]={0,3,4,2,1,0},st_of_ns[6]={0,4,3,1,2,5};
+size_t seg[5]={};uint8_t blss=0,dmode_now=0;   // the descriptor walk: where each stage's key part starts, the stages with a UBO-addressed SSBO range, the dynamic mode (memogen records them too)
+std::map<std::vector<uint32_t>,StageLayout> stage_layouts;uint64_t layout_gen=1,layouts_made=0,tuples_made=0;
+void layouts_clear(){for(auto &l:stage_layouts){if(l.second.tmpl)vkDestroyDescriptorUpdateTemplate(cfg.device,l.second.tmpl,nullptr);vkDestroyDescriptorSetLayout(cfg.device,l.second.layout,nullptr);}stage_layouts.clear();++layout_gen;}   // with clear_descriptor_caches (Shader::slay_gen then misses)
+inline uint32_t pool_set(unsigned stage){return ps() && stage<5?POOL_SET:1u;}   // the set bindless::rewrite moves a module's pool arrays to
+inline uint64_t dyn_order(unsigned st,uint32_t binding,unsigned element){return (ps()?uint64_t(set_of[st])<<40:0)|(uint64_t(binding)<<32)|element;}   // dynamic offsets: set-major, then binding / element
+// The module's DescriptorSet decorations: 0 -> the stage's set, the pool set stays. Anything else: the shader is skipped (its draws too).
+bool rewrite(std::vector<uint32_t> &w,unsigned stage,const char *key,const char *loader){
+    if(!ps() || stage>=5)return true;const uint32_t mine=set_of[stage];size_t moved=0;
+    for(size_t i=5;i<w.size();){const uint32_t c=w[i]>>16,op=w[i]&0xffffu;if(!c || i+c>w.size())return false;if(op==54)break;   // OpFunction: annotations are over
+        if(op==71 && c>=4 && w[i+2]==34){if(w[i+3]==0){w[i+3]=mine;++moved;}else if(w[i+3]!=POOL_SET){xbg_logf("NVN stage sets: shader %s (%s) binding in set %u: shader skipped",key,loader,w[i+3]);return false;}}i+=c;}
+    (void)moved;return true;}
+}
 bool capture_shader_prefix(const char *text,size_t bytes,std::string &prefix){
     prefix.clear();auto space=[](char c){return c==' ' || c=='\t' || c=='\r' || c=='\n';};size_t at=0;
     while(at<bytes && space(text[at]))++at;
@@ -5072,7 +5095,7 @@ std::unique_ptr<Shader> make_shader(const std::string &key,bool strict,ShaderTim
 #ifdef DM_GAME_ETERNAL
     // [ETERNAL] pool arrays -> set 1 (bindless::rewrite); they are bound from the slot's mirror, not built per draw.
     p->pool_index=bindless::analyze(p->bindings,words,key.c_str());   // before the rewrite: by the bundle's own binding numbers
-    if(!bindless::rewrite(p->bindings.data(),uint32_t(p->bindings.size()),words,p->pool_mask,key.c_str()))return nullptr;
+    if(!bindless::rewrite(p->bindings.data(),uint32_t(p->bindings.size()),words,p->pool_mask,key.c_str(),stagesets::pool_set(h.stage)))return nullptr;
     p->bindings.erase(std::remove_if(p->bindings.begin(),p->bindings.end(),[](const xbg_shader_binding &b){return b.source>=XBG_SOURCE_TEXTURE_POOL && b.source<=XBG_SOURCE_IMAGE_POOL;}),p->bindings.end());
     if(p->pool_mask){static std::atomic<unsigned> told{0};if(told++<4)xbg_logf("NVN bindless: shader %s stage=%u reads pool arrays mask=%#x (set 1)",key.c_str(),h.stage,p->pool_mask);}
 #endif
@@ -5108,6 +5131,7 @@ std::unique_ptr<Shader> make_shader(const std::string &key,bool strict,ShaderTim
 #endif
     if(h.stage==0){p->input_classes.resize(p->inputs.size());if(!chk(xbg_vertex_input_classes(words.data(),words.size(),p->inputs.data(),p->inputs.size(),p->input_classes.data())==0,"Unsupported vertex input scalar interface"))return nullptr;}
     tm.t3=timing_clock();
+    if(!chk(stagesets::rewrite(words,h.stage,key.c_str(),loader),"Shader binding outside set 0 (stage sets)"))return nullptr;   // [ETERNAL stagesets2] last: the analyses above read set 0
     VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};ci.codeSize=words.size()*4;ci.pCode=words.data();capture_final_spirv(key,h.stage,ci);if(strict)VK(vkCreateShaderModule(cfg.device,&ci,nullptr,&p->module));else if(vkCreateShaderModule(cfg.device,&ci,nullptr,&p->module)!=VK_SUCCESS){p->module=VK_NULL_HANDLE;return nullptr;}   // registered (warm::register_module) by load_shader
     // [ETERNAL gpu-ports, from DOOM 2016 r3] DM_GFX_NO_PSIZE: the vertex module without the gl_PointSize = 1.0 store, taken by draw() when no point is rasterized; its warm-up key is <key>!np
     if(no_psize && h.stage==0){std::vector<uint32_t> o;if(xbg_spirv_strip_pointsize(words.data(),words.size(),o)){VkShaderModuleCreateInfo cn{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};cn.codeSize=o.size()*4;cn.pCode=o.data();VkShaderModule m{};if(vkCreateShaderModule(cfg.device,&cn,nullptr,&m)==VK_SUCCESS){p->module_np=m;gp_psize.fetch_add(1,std::memory_order_relaxed);}}}
@@ -5264,7 +5288,7 @@ std::vector<std::string> sh_pending;void emit_shaders();   // translation thread
 struct Prep{int state=0;std::unique_ptr<Shader> sh;};   // 0 building, 1 ready, 2 failed / taken / claimed by the translation thread
 std::mutex pmu;std::condition_variable pcv;std::unordered_map<std::string,Prep> prepared;   // pmu: never held while building
 std::string base_key(const std::string &k){return k.size()>3 && !k.compare(k.size()-3,3,"!np")?k.substr(0,k.size()-3):k;}
-std::string list_path(){std::string dir=cfg.shader_directory;size_t cut=dir.find_last_of('/');return (cut==std::string::npos?dir:dir.substr(0,cut))+((dyn_state_mode()&1)?"/vk-pipeline-list-dyn1.bin":"/vk-pipeline-list.bin");}   // [ETERNAL nx2b] DM_GFX_DYN_STATE 0x1: records with the dynamic list in a list of their own (the versioned key)
+std::string list_path(){std::string dir=cfg.shader_directory;size_t cut=dir.find_last_of('/');return (cut==std::string::npos?dir:dir.substr(0,cut))+(stagesets::ps()?((dyn_state_mode()&1)?"/vk-pipeline-list-ss3-dyn1.bin":"/vk-pipeline-list-ss3.bin"):((dyn_state_mode()&1)?"/vk-pipeline-list-dyn1.bin":"/vk-pipeline-list.bin"));}   // [ETERNAL nx2b] DM_GFX_DYN_STATE 0x1: records with the dynamic list in a list of their own (the versioned key); [stagesets2] DM_GFX_STAGE_SETS=3: its layouts (SETS records) and modules differ, so a list of its own (-ss3) and the mode 0-2 lists stay valid
 void record(const VkGraphicsPipelineCreateInfo &ci,const XbgPipelineKey &key){
     std::string bytes(reinterpret_cast<const char*>(key.words),size_t(key.count)*4);
     std::vector<std::string> keys;{std::lock_guard<std::mutex> l(mu);if(!known.insert(bytes).second)return;
@@ -5332,7 +5356,7 @@ VkShaderModule load_module(const std::string &key){
     std::vector<uint32_t> w(h.spirv_bytes/4);memcpy(w.data(),b.data()+off,h.spirv_bytes);spv_override(file,w);pipeguard::note_sha(file,w);
 #ifdef DM_GAME_ETERNAL
     std::vector<xbg_shader_binding> bs(h.binding_count);if(h.binding_count)memcpy(bs.data(),b.data()+sizeof(h),bs.size()*sizeof(xbg_shader_binding));
-    {uint32_t mask=0;if(!bindless::rewrite(bs.data(),uint32_t(bs.size()),w,mask,file.c_str()))return VK_NULL_HANDLE;}
+    {uint32_t mask=0;if(!bindless::rewrite(bs.data(),uint32_t(bs.size()),w,mask,file.c_str(),stagesets::pool_set(h.stage)))return VK_NULL_HANDLE;}
 #endif
     gscull_rewrite(w,h.stage,file.c_str(),"warm");lone_rewrite(w,h.stage,file.c_str(),"warm");early_tests_rewrite(w,h.stage,file.c_str());invariant_rewrite(w,h.stage,file.c_str());quad_rewrite(w,h.stage,file.c_str(),"warm");warp_rewrite(w,h.stage,file.c_str(),"warm");tidy_rewrite(w);
 #ifdef DM_GAME_ETERNAL
@@ -5340,12 +5364,29 @@ VkShaderModule load_module(const std::string &key){
 #endif
     if(vnp){std::vector<uint32_t> o;if(h.stage!=0 || !xbg_spirv_strip_pointsize(w.data(),w.size(),o))return VK_NULL_HANDLE;w.swap(o);}
     if(!vnp && (keep_rewritten || (compute_reuse && h.stage==5))){std::lock_guard<std::mutex> l(mu);rewritten.emplace(key,w);}
+    if(!stagesets::rewrite(w,h.stage,file.c_str(),"warm"))return VK_NULL_HANDLE;   // [ETERNAL stagesets2] after the reuse copy, as make_shader does it after its analyses
     VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};ci.codeSize=w.size()*4;ci.pCode=w.data();VkShaderModule m;if(vkCreateShaderModule(cfg.device,&ci,nullptr,&m)!=VK_SUCCESS)return VK_NULL_HANDLE;
     std::lock_guard<std::mutex> l(mu);auto ins=modules.emplace(key,m);if(!ins.second){vkDestroyShaderModule(cfg.device,m,nullptr);return ins.first->second;}return m;
 }
 struct Reader{const uint32_t *w;size_t n,i=0;bool bad=false;uint32_t u(){if(i>=n){bad=true;return 0;}return w[i++];}uint64_t q(){uint64_t lo=u();return lo|(uint64_t(u())<<32);}float f(){uint32_t b=u();float x;memcpy(&x,&b,4);return x;}};
 VkPipelineLayout make_layout(const uint32_t *w,uint32_t n){
     std::string k(reinterpret_cast<const char*>(w),size_t(n)*4);{std::lock_guard<std::mutex> l(mu);auto it=layouts.find(k);if(it!=layouts.end())return it->second;}
+#ifdef DM_GAME_ETERNAL
+    // [ETERNAL stagesets2] the SETS record (stagesets::tuple_entry): 'SETS', pflags, nsets, np, per set {kind 0 empty / 1 bindings / 2 pool, nb, nb x (binding, type, count, stageFlags)}, push ranges
+    if(n>=4 && w[0]==0x53455453u){Reader r{w,n};r.u();VkPipelineLayoutCreateInfo p{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};p.flags=r.u();const uint32_t sets=r.u(),np=r.u();if(sets<1 || sets>8 || np>16)return VK_NULL_HANDLE;
+        std::vector<VkDescriptorSetLayoutBinding> all;std::vector<std::vector<VkDescriptorSetLayoutBinding>> per(sets);uint32_t kind[8]={};
+        for(uint32_t s=0;s<sets;s++){kind[s]=r.u();const uint32_t nb=r.u();if(kind[s]>2 || nb>4096 || (kind[s]!=1 && nb))return VK_NULL_HANDLE;per[s].resize(nb);for(auto &b:per[s]){b.binding=r.u();b.descriptorType=VkDescriptorType(r.u());b.descriptorCount=r.u();b.stageFlags=r.u();all.push_back(b);}}
+        std::vector<VkPushConstantRange> pr(np);for(auto &x:pr){x.stageFlags=r.u();x.offset=r.u();x.size=r.u();}
+        if(r.bad || r.i!=n)return VK_NULL_HANDLE;
+        if(!layout_within_limits(all.data(),uint32_t(all.size()),"warm list"))return VK_NULL_HANDLE;   // per-stage limits span every set of the layout
+        VkDescriptorSetLayout ls[8]={};std::vector<VkDescriptorSetLayout> made;bool bad=false;
+        for(uint32_t s=0;s<sets && !bad;s++){if(kind[s]==2){ls[s]=bindless::layout();bad=ls[s]==VK_NULL_HANDLE;continue;}
+            VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};li.bindingCount=uint32_t(per[s].size());li.pBindings=per[s].data();
+            if(vkCreateDescriptorSetLayout(cfg.device,&li,nullptr,&ls[s])!=VK_SUCCESS)bad=true;else made.push_back(ls[s]);}
+        VkPipelineLayout pl=VK_NULL_HANDLE;p.setLayoutCount=sets;p.pSetLayouts=ls;p.pushConstantRangeCount=np;p.pPushConstantRanges=pr.data();
+        if(bad || vkCreatePipelineLayout(cfg.device,&p,nullptr,&pl)!=VK_SUCCESS){for(auto l:made)vkDestroyDescriptorSetLayout(cfg.device,l,nullptr);return VK_NULL_HANDLE;}
+        std::lock_guard<std::mutex> l(mu);set_layouts.insert(set_layouts.end(),made.begin(),made.end());layouts.emplace(k,pl);return pl;}
+#endif
     Reader r{w,n};VkDescriptorSetLayoutCreateInfo s{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};s.flags=r.u();uint32_t nb=r.u();if(nb>4096)return VK_NULL_HANDLE;std::vector<VkDescriptorSetLayoutBinding> bs(nb);
     for(auto &b:bs){b.binding=r.u();b.descriptorType=VkDescriptorType(r.u());b.descriptorCount=r.u();b.stageFlags=r.u();}s.bindingCount=nb;s.pBindings=bs.data();
     VkPipelineLayoutCreateInfo p{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};p.flags=r.u();uint32_t sets=r.u(),np=r.u();
@@ -5489,7 +5530,7 @@ bool async_request(const VkGraphicsPipelineCreateInfo &ci,const XbgPipelineKey &
 // before the first fight instead of in it; records a device cannot build fail in the warm-up (warm_failed).
 void seed(){
     const std::string list=list_path();if(FILE *f=fopen(list.c_str(),"rb")){fclose(f);return;}
-    const std::string from=std::string(cfg.shader_directory)+"/vk-pipeline-list.seed";FILE *in=fopen(from.c_str(),"rb");if(!in)return;
+    const std::string from=std::string(cfg.shader_directory)+(stagesets::ps()?"/vk-pipeline-list-ss3.seed":"/vk-pipeline-list.seed");FILE *in=fopen(from.c_str(),"rb");if(!in)return;   // [ETERNAL stagesets2] a one-set seed would make pipelines no mode-3 draw asks for
     const std::string tmp=list+".tmp";FILE *out=fopen(tmp.c_str(),"wb");bool ok=out!=nullptr;size_t total=0;
     for(char buf[65536];ok;){size_t n=fread(buf,1,sizeof buf,in);if(!n)break;ok=fwrite(buf,1,n,out)==n;total+=n;}
     fclose(in);if(out)ok=fclose(out)==0 && ok;if(ok)ok=rename(tmp.c_str(),list.c_str())==0;if(!ok)remove(tmp.c_str());
@@ -5788,7 +5829,7 @@ struct PipelineDefinition {
 // Descriptor set layouts, pipeline layouts and samplers are immutable for a
 // given binding list / sampler state, so they are created once and cached.
 // Descriptor sets come from per-slot pools that are reset after the slot fence.
-struct LayoutEntry {VkDescriptorSetLayout layout{};VkPipelineLayout pipeline_layout{};PipelineDefinition definition;VkDescriptorUpdateTemplate tmpl{};std::vector<uint64_t> tmpl_sig;bool pool=false;};   // pool: [ETERNAL] set 1 = the slot's bindless pool mirror
+struct LayoutEntry {VkDescriptorSetLayout layout{};VkPipelineLayout pipeline_layout{};PipelineDefinition definition;VkDescriptorUpdateTemplate tmpl{};std::vector<uint64_t> tmpl_sig;bool pool=false;const StageLayout *stage[6]={};uint32_t nsets=0;};   // pool: [ETERNAL] set 1 = the slot's bindless pool mirror; stage / nsets: [stagesets2] mode 3, the tuple's set layouts by set index (null: empty or the pool set), layout stays null
 // One descriptor payload slot for update templates (image/buffer info or texel view).
 union DescEntry{VkDescriptorImageInfo image;VkDescriptorBufferInfo buffer;VkBufferView view;};
 
@@ -5853,7 +5894,7 @@ void clear_descriptor_caches(){
     bindless::invalidate();   // its samplers die with sampler_cache below
 #endif
     sampler_fast.clear();pipeline_fast.clear();dynst::pod_clear();pipe_memo_valid=false;
-    for(auto &l:layout_cache){if(l.second.tmpl)vkDestroyDescriptorUpdateTemplate(cfg.device,l.second.tmpl,nullptr);vkDestroyPipelineLayout(cfg.device,l.second.pipeline_layout,nullptr);vkDestroyDescriptorSetLayout(cfg.device,l.second.layout,nullptr);}layout_cache.clear();shader_layouts.clear();
+    for(auto &l:layout_cache){if(l.second.tmpl)vkDestroyDescriptorUpdateTemplate(cfg.device,l.second.tmpl,nullptr);vkDestroyPipelineLayout(cfg.device,l.second.pipeline_layout,nullptr);vkDestroyDescriptorSetLayout(cfg.device,l.second.layout,nullptr);}layout_cache.clear();shader_layouts.clear();stagesets::layouts_clear();   /* [ETERNAL stagesets2] */
     for(auto &x:sampler_cache)vkDestroySampler(cfg.device,x.second,nullptr);sampler_cache.clear();
     static_arena.release();support_static.clear();zero_ssbo_static=Buffer{};
 }
@@ -5878,6 +5919,8 @@ VkDescriptorSet allocate_set(VkDescriptorSetLayout layout){
 }
 struct Descriptors {
     const LayoutEntry *entry=nullptr;VkDescriptorSet set{};VkPipelineLayout pipeline_layout{};std::vector<uint32_t> dynamic_offsets;
+    VkDescriptorSet sets[6]{};std::vector<uint32_t> set_offs[6];uint32_t dyn_at[7]{};uint32_t nsets=0;   // [ETERNAL stagesets2] mode 3: the set and dynamic offsets per set index; dynamic_offsets = set-major concatenation, dyn_at[s] = where set s starts in it (set = sets[0])
+    void sets_clear(){for(auto &x:sets)x=VK_NULL_HANDLE;for(auto &v:set_offs)v.clear();memset(dyn_at,0,sizeof dyn_at);nsets=0;}
     std::vector<Buffer> buffers;std::vector<VkBufferView> buffer_views; // buffers: reserved up front, pointers stay valid
     std::vector<std::pair<std::pair<uint64_t,uint64_t>,Buffer*>> storage; // alias lookup for storage bindings
     std::vector<std::pair<std::pair<uint64_t,uint64_t>,Buffer*>> written; // ranges the GPU may write
@@ -5949,7 +5992,7 @@ Descriptors &acquire_descriptors(){
 }
 void release_descriptors(Slot &s){
     for(Descriptors *d:s.desc_used){for(auto x:d->buffer_views)vkDestroyBufferView(cfg.device,x,nullptr);
-        d->entry=nullptr;d->set=VK_NULL_HANDLE;d->pipeline_layout=VK_NULL_HANDLE;d->dynamic_offsets.clear();d->buffers.clear();d->buffer_views.clear();d->storage.clear();d->written.clear();d->capture_inputs.clear();d->capture_buffers.clear();
+        d->entry=nullptr;d->set=VK_NULL_HANDLE;d->pipeline_layout=VK_NULL_HANDLE;d->dynamic_offsets.clear();d->buffers.clear();d->buffer_views.clear();d->storage.clear();d->written.clear();d->capture_inputs.clear();d->capture_buffers.clear();d->sets_clear();
         desc_free.push_back(d);}
     s.desc_used.clear();
 }
@@ -5971,7 +6014,7 @@ std::vector<PendingWriteback> desc_chained;
 bool desc_abandon(Descriptors &out){
     if(!in_descriptors || slot_serial==desc_serial0)return false;
     for(auto x:out.buffer_views)vkDestroyBufferView(cfg.device,x,nullptr);
-    out.entry=nullptr;out.set=VK_NULL_HANDLE;out.pipeline_layout=VK_NULL_HANDLE;out.dynamic_offsets.clear();out.buffers.clear();out.buffer_views.clear();out.storage.clear();out.written.clear();out.capture_inputs.clear();out.capture_buffers.clear();
+    out.entry=nullptr;out.set=VK_NULL_HANDLE;out.pipeline_layout=VK_NULL_HANDLE;out.dynamic_offsets.clear();out.buffers.clear();out.buffer_views.clear();out.storage.clear();out.written.clear();out.capture_inputs.clear();out.capture_buffers.clear();out.sets_clear();
     if(desc_abandoned)return true;
     desc_abandoned=true;++desc_abandons;size_t applied=0,requeued=0;
     for(auto &w:desc_chained){const Slot *s=static_cast<const Slot*>(w.slot);
@@ -6243,7 +6286,7 @@ int memo_bindless_on=-1;bool memo_bindless(){
 int memo_simg_on=-1;uint64_t memo_simg_hits=0;   // [perf3] DM_GFX_MEMO_SIMG (default 0): memoize sets with storage images
 inline bool memo_simg(){if(memo_simg_on<0){const char *e=getenv("DM_GFX_MEMO_SIMG");memo_simg_on=e?atoi(e)!=0:1;   /* default on since 28.10: heavy scenes 27.5 -> 34.8 fps with GS_PASSTHRU */xbg_logf("NVN descriptor memo of storage-image sets DM_GFX_MEMO_SIMG=%d",memo_simg_on);}return memo_simg_on>0;}
 std::vector<DescMemo::Texel> desc_memo_texel;bool desc_memo_texel_fail=false,desc_memo_unstable=false,desc_memo_nopersist=false;   // [ETERNAL] unstable: the build used a result a later registration can change; nopersist: the set holds a per-frame zero buffer
-void descriptors_build(Descriptors &out,Commands &commands,bool compute);
+void descriptors_build(Descriptors &out,Commands &commands,bool compute,uint32_t smask=0x3f);   // smask: [ETERNAL stagesets2] the stages to build (mode 3: the others keep their memoized sets)
 // [ETERNAL] Same-draw feedback: a draw sampling a subresource that it also writes as an attachment (capture: 10 D16 atlas copies,
 // rendertexcopy-like PS 5e82cd7b texelFetch -> gl_FragDepth with depthWrite 1; 4 RG16F draws, PS 9f136549, sampling the bound
 // rt0 with mask 0xf). Vulkan forbids the simultaneous attachment write and non-attachment read without the feedback-loop
@@ -7309,7 +7352,7 @@ namespace memogen {
 int mode=-1,verify=0;uint64_t hits=0,stores=0,why[6]={},vchecks=0,vbad=0,iter_hits=0,patched=0,vtick=0;   // why: 0 no record / other shaders, 1 pools, 2 stage gens, 3 raw driver gens, 4 support values
 struct Bl{const xbg_shader_binding *b;const Shader *sh;uint32_t at;uint8_t ns,kind;};   // kind 0: source 9/10 handle at key[at]; 1: source 11 range at key[at], key[at+1]
 struct Dyn{uint64_t order;uint32_t bytes;uint8_t ns,slot;};
-struct Rec{const Shader *sh[5]={};uint64_t pool[5]={},gen[5][3]={},raw[5][2]={},vp=0,alpha=0;uint8_t full=0,rawm=0;bool support=false,valid=false,dyn_ok=false;
+struct Rec{const Shader *sh[5]={};uint64_t pool[5]={},gen[5][3]={},raw[5][2]={},vp=0,alpha=0;uint8_t full=0,rawm=0;bool support=false,valid=false,dyn_ok=false;size_t seg[5]={};uint8_t dmode=0;   // seg / dmode: [ETERNAL stagesets2] the walk's stage segments and dynamic mode (the per-stage memo cuts the key with them)
     std::vector<uint64_t> key;std::vector<Dyn> dyn;std::vector<Bl> bl;
     std::unordered_map<std::vector<uint64_t>,DescMemo,SetKeyHash>::iterator it;uint64_t it_gen=0;unsigned it_slot=~0u;};
 constexpr unsigned NUM=512;Rec table[NUM];
@@ -7335,11 +7378,12 @@ bool try_fast(std::vector<uint64_t> &key,std::vector<DynUbo> &dyn_ubos,bool &bl_
 #ifdef DM_GAME_ETERNAL
     for(const Bl &b:r.bl){
         if(b.kind==0){uint32_t h=0;const bool rd=bindless::ubo_handle_peek(b.ns,*b.b,h);++memo_bl[3];const uint64_t v=rd?uint64_t(h):(1ull<<63);if(r.key[b.at]!=v){r.key[b.at]=v;moved=true;}}
-        else{const NVNbufferRange q=bindless::ubo_storage(b.ns,*b.b,b.sh->key.c_str());++memo_bl[4];if(r.key[b.at]!=q.address || r.key[b.at+1]!=q.size){r.key[b.at]=q.address;r.key[b.at+1]=q.size;moved=true;}if(q.address && q.size)bl_ssbo=true;}}
+        else{const NVNbufferRange q=bindless::ubo_storage(b.ns,*b.b,b.sh->key.c_str());++memo_bl[4];if(r.key[b.at]!=q.address || r.key[b.at+1]!=q.size){r.key[b.at]=q.address;r.key[b.at+1]=q.size;moved=true;}if(q.address && q.size){bl_ssbo=true;stagesets::blss|=uint8_t(1u<<stagesets::st_of_ns[b.ns]);}}}
 #endif
     if(moved){r.it_gen=0;++patched;}   // the record now holds this key; its iterator was for the old one
     bl_key=!r.bl.empty();key.assign(r.key.begin(),r.key.end());
     for(const Dyn &d:r.dyn){const NVNbufferRange &u=state.ub[d.ns][d.slot];dyn_ubos.push_back({d.order,u.address,std::min<size_t>(u.size,d.bytes?d.bytes:65536)});}
+    memcpy(stagesets::seg,r.seg,sizeof r.seg);stagesets::dmode_now=r.dmode;   // [ETERNAL stagesets2]
     memo_dyn_ok=r.dyn_ok;rec=&r;++hits;return true;
 }
 bool verify_now(){return verify>0 && ++vtick%uint64_t(verify)==0;}
@@ -7354,7 +7398,7 @@ void end(bool ok,const std::vector<uint64_t> &key,const std::vector<DynUbo> &dyn
     Rec &r=table[index()];for(unsigned st=0;st<5;st++)r.sh[st]=state.shader[st];pools(r.pool);
     r.full=cur.full;r.rawm=cur.rawm;r.support=cur.support;r.vp=vp();r.alpha=uint64_t(state.color.alpha_func);
     for(unsigned st=0;st<5;st++)if(state.shader[st]){const unsigned ns=nvn_stage[st];r.gen[st][0]=(r.full>>st)&1?ubf_gen[ns]:ubs_gen[ns];r.gen[st][1]=sbf_gen[ns];r.gen[st][2]=tsi_gen[ns];r.raw[st][0]=tex_gen[ns];r.raw[st][1]=buf_gen[ns];}
-    r.key.assign(key.begin(),key.end());r.dyn=cur.dyn;r.bl=cur.bl;r.dyn_ok=memo_dyn_ok;r.it_gen=0;r.valid=true;rec=&r;++stores;
+    r.key.assign(key.begin(),key.end());r.dyn=cur.dyn;r.bl=cur.bl;r.dyn_ok=memo_dyn_ok;r.it_gen=0;r.valid=true;rec=&r;++stores;memcpy(r.seg,stagesets::seg,sizeof r.seg);r.dmode=stagesets::dmode_now;
 }
 void report(double f){if(mode<=0)return;
     xbg_logf("NVN PERF memogen mode=%d fast=%.1f slow: no_record=%.1f pools=%.1f gens=%.1f raw=%.1f support=%.1f patched=%.1f iter=%.1f stores=%.1f verify checks=%llu bad=%llu",
@@ -7362,6 +7406,87 @@ void report(double f){if(mode<=0)return;
     hits=stores=iter_hits=patched=0;for(auto &w:why)w=0;}
 } // namespace memogen
 void memogen_clear(){for(auto &r:memogen::table)r=memogen::Rec{};memogen::checking=false;}
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL stagesets2] DM_GFX_STAGE_SETS=3, the layouts and sets (the module rewrite is at namespace stagesets above, the memo below
+// descriptors_build, the bind with the bind cache). A stage's set layout is a function of its shader's bindings and the tuple's dynamic
+// mode (dyn_mode_for: which uniform blocks are dynamic), cached on the Shader; the tuple's pipeline layout lists the stage layouts by
+// set (empties between, the pool set last) and is cached by its definition words (layout_cache / shader_layouts as before). The
+// definition is the SETS record: 'SETS', pflags, nsets, np, per set {kind 0 empty / 1 bindings / 2 pool, nb, nb x (binding, type,
+// count, stageFlags)}; warm::make_layout reads it back and the pipeline keys carry it, so mode 3 has a warm list of its own.
+namespace stagesets{
+VkDescriptorSetLayout empty_layout=VK_NULL_HANDLE;VkDescriptorSet empty_set=VK_NULL_HANDLE;VkDescriptorPool empty_pool=VK_NULL_HANDLE;
+void empty_make(){if(empty_layout)return;
+    VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};VK(vkCreateDescriptorSetLayout(cfg.device,&li,nullptr,&empty_layout));
+    VkDescriptorPoolSize sz{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1};VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};pi.maxSets=1;pi.poolSizeCount=1;pi.pPoolSizes=&sz;VK(vkCreateDescriptorPool(cfg.device,&pi,nullptr,&empty_pool));
+    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};ai.descriptorPool=empty_pool;ai.descriptorSetCount=1;ai.pSetLayouts=&empty_layout;VK(vkAllocateDescriptorSets(cfg.device,&ai,&empty_set));}
+const StageLayout *stage_layout(Shader &sh,unsigned st,unsigned dmode){
+    if(sh.slay_gen!=layout_gen){for(auto &x:sh.slay)x=nullptr;sh.slay_gen=layout_gen;}
+    if(sh.slay[dmode])return sh.slay[dmode];
+    std::vector<uint32_t> w;w.reserve(sh.bindings.size()*4);
+    for(auto &b:sh.bindings){w.push_back(b.binding);w.push_back(UBO_DYN(dmode,b)?VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:b.type);w.push_back(b.count);w.push_back(1u<<st);}
+    auto it=stage_layouts.find(w);
+    if(it==stage_layouts.end()){StageLayout e;e.words=w;std::vector<VkDescriptorSetLayoutBinding> bs;
+        for(size_t i=0;i+4<=w.size();i+=4){VkDescriptorSetLayoutBinding l{};l.binding=w[i];l.descriptorType=VkDescriptorType(w[i+1]);l.descriptorCount=w[i+2];l.stageFlags=w[i+3];bs.push_back(l);}
+        VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};li.bindingCount=uint32_t(bs.size());li.pBindings=bs.data();VK(vkCreateDescriptorSetLayout(cfg.device,&li,nullptr,&e.layout));
+        it=stage_layouts.emplace(w,std::move(e)).first;++layouts_made;}
+    return sh.slay[dmode]=&it->second;}
+// The tuple's pipeline layout (shader_layouts: tuple -> entry; layout_cache: SETS words -> entry, so tuples with the same per-stage
+// layouts share one VkPipelineLayout and their sets stay bound across each other).
+LayoutEntry *tuple_entry(unsigned dmode,bool pool){
+    std::array<const void*,7> tk{};for(unsigned st=0;st<5;st++)tk[st]=state.shader[st];tk[6]=reinterpret_cast<const void*>(uintptr_t(3));   // a graphics tuple under mode 3 (compute keeps its one-set entries)
+    {auto quick=shader_layouts.find(tk);if(quick!=shader_layouts.end())return quick->second;}
+    const StageLayout *sl[SETS]={};uint32_t nsets=pool?SETS:0;
+    for(unsigned st=0;st<5;st++)if(state.shader[st]){const uint32_t s=set_of[st];sl[s]=stage_layout(*state.shader[st],st,dmode);if(s+1>nsets)nsets=s+1;}
+    static std::vector<uint32_t> key;key.assign({0x53455453u,0u,nsets,0u});
+    for(uint32_t s=0;s<nsets;s++){if(pool && s==POOL_SET){key.push_back(2);key.push_back(0);}else if(!sl[s]){key.push_back(0);key.push_back(0);}else{key.push_back(1);key.push_back(uint32_t(sl[s]->words.size()/4));key.insert(key.end(),sl[s]->words.begin(),sl[s]->words.end());}}
+    auto found=layout_cache.find(key);
+    if(found==layout_cache.end()){empty_make();LayoutEntry e;e.pool=pool;e.nsets=nsets;VkDescriptorSetLayout ls[SETS];std::vector<VkDescriptorSetLayoutBinding> all;
+        for(uint32_t s=0;s<nsets;s++){e.stage[s]=sl[s];ls[s]=pool && s==POOL_SET?bindless::layout():sl[s]?sl[s]->layout:empty_layout;
+            if(sl[s])for(size_t i=0;i+4<=sl[s]->words.size();i+=4){VkDescriptorSetLayoutBinding l{};l.binding=sl[s]->words[i];l.descriptorType=VkDescriptorType(sl[s]->words[i+1]);l.descriptorCount=sl[s]->words[i+2];l.stageFlags=sl[s]->words[i+3];all.push_back(l);}}
+        need(!pool || ls[POOL_SET]!=VK_NULL_HANDLE,"Bindless pool set layout unavailable");
+        warm::layout_within_limits(all.data(),uint32_t(all.size()),"live stage sets");   // logged only, as the one-set path
+        VkPipelineLayoutCreateInfo pi{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};pi.setLayoutCount=nsets;pi.pSetLayouts=ls;VK(vkCreatePipelineLayout(cfg.device,&pi,nullptr,&e.pipeline_layout));
+        {XbgPipelineKey k;for(uint32_t w:key)k.u(w);e.definition.assign(k,true);}
+        found=layout_cache.emplace(key,e).first;++tuples_made;}
+    LayoutEntry *entry=&found->second;shader_layouts.emplace(tk,entry);return entry;}
+// Per-stage bookkeeping of one build: where each stage's writes and memo records (images / dynamic entries / texel) start and end, and
+// the memo flags (bit 0 texel_fail, 1 unstable, 2 nopersist) it raised, so memo_store can keep a stage alone.
+struct Mark{uint32_t w0=0,w1=0,i0=0,i1=0,d0=0,d1=0,t0=0,t1=0;uint8_t f0=0,f1=0;};Mark marks[6];
+inline uint8_t memo_flags(){return uint8_t(unsigned(desc_memo_texel_fail)|unsigned(desc_memo_unstable)<<1|unsigned(desc_memo_nopersist)<<2);}
+inline void mark_begin(unsigned st,size_t w){Mark &m=marks[st];m.w0=uint32_t(w);m.i0=uint32_t(desc_memo_images.size());m.d0=uint32_t(desc_memo_dyn.size());m.t0=uint32_t(desc_memo_texel.size());m.f0=memo_flags();}
+inline void mark_end(unsigned st,size_t w){Mark &m=marks[st];m.w1=uint32_t(w);m.i1=uint32_t(desc_memo_images.size());m.d1=uint32_t(desc_memo_dyn.size());m.t1=uint32_t(desc_memo_texel.size());m.f1=uint8_t(memo_flags()&~m.f0);}
+uint64_t sets_made=0,sets_cached=0,builds=0,partial_builds=0,stages_built[5]={};
+// The draw's dynamic offsets, set-major (out.set_offs per set): vkCmdBindDescriptorSets takes them by set, then by binding.
+void finish(Descriptors &out){out.dynamic_offsets.clear();out.nsets=out.entry?out.entry->nsets:0;uint32_t at=0;
+    for(uint32_t s=0;s<SETS;s++){out.dyn_at[s]=at;if(s<out.nsets){out.dynamic_offsets.insert(out.dynamic_offsets.end(),out.set_offs[s].begin(),out.set_offs[s].end());at+=uint32_t(out.set_offs[s].size());}}out.dyn_at[SETS]=at;out.set=out.sets[0];}
+// The sets of the stages this build made (smask): per stage its writes -> the slot's set cache (contents -> set), else a set of the
+// stage's layout written through the layout's update template (one per StageLayout, the signature check as the one-set path).
+void make_sets(Descriptors &out,std::vector<VkWriteDescriptorSet> &writes,const std::vector<std::pair<uint64_t,uint32_t>> &dynamic_list,uint32_t smask){
+    ++builds;if(smask!=0x3f)++partial_builds;Slot &slot=recording_slot();static std::vector<uint64_t> sk,sig;static std::vector<DescEntry> data;
+    for(unsigned st=0;st<5;st++)if(state.shader[st] && ((smask>>st)&1)){const uint32_t s=set_of[st];const StageLayout *sl=out.entry->stage[s];need(sl,"Stage set without a layout");const Mark &m=marks[st];++stages_built[st];
+        out.set_offs[s].clear();for(auto &d:dynamic_list)if((d.first>>40)==s)out.set_offs[s].push_back(d.second);
+        uint64_t tk0=perf_clock();sk.clear();sk.push_back(uint64_t(sl->layout));
+        for(uint32_t i=m.w0;i<m.w1;i++){const VkWriteDescriptorSet &w=writes[i];sk.push_back((uint64_t(w.dstBinding)<<32)|w.dstArrayElement);sk.push_back(w.descriptorType);
+            if(w.pBufferInfo){sk.push_back(uint64_t(w.pBufferInfo->buffer));sk.push_back(w.pBufferInfo->offset);sk.push_back(w.pBufferInfo->range);}
+            else if(w.pImageInfo){sk.push_back(uint64_t(w.pImageInfo->sampler));sk.push_back(uint64_t(w.pImageInfo->imageView));sk.push_back(w.pImageInfo->imageLayout);}
+            else if(w.pTexelBufferView)sk.push_back(uint64_t(*w.pTexelBufferView));}
+        auto hit=slot.set_cache.find(sk);desc_ns[3]+=perf_clock()-tk0;
+        if(hit!=slot.set_cache.end()){out.sets[s]=hit->second;++set_cache_hits;++sets_cached;continue;}
+        {uint64_t t0=perf_clock();out.sets[s]=allocate_set(sl->layout);desc_ns[2]+=perf_clock()-t0;}++set_cache_misses;++sets_made;
+        if(m.w1>m.w0){StageLayout &e=*const_cast<StageLayout*>(sl);sig.clear();for(uint32_t i=m.w0;i<m.w1;i++)sig.push_back((uint64_t(writes[i].dstBinding)<<40)|(uint64_t(writes[i].dstArrayElement)<<8)|uint64_t(writes[i].descriptorType));
+            if(template_enabled && !e.tmpl){std::vector<VkDescriptorUpdateTemplateEntry> entries;for(uint32_t i=m.w0;i<m.w1;i++)entries.push_back({writes[i].dstBinding,writes[i].dstArrayElement,1,writes[i].descriptorType,size_t(i-m.w0)*sizeof(DescEntry),sizeof(DescEntry)});
+                VkDescriptorUpdateTemplateCreateInfo ti{VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO};ti.descriptorUpdateEntryCount=uint32_t(entries.size());ti.pDescriptorUpdateEntries=entries.data();ti.templateType=VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET;ti.descriptorSetLayout=e.layout;
+                if(vkCreateDescriptorUpdateTemplate(cfg.device,&ti,nullptr,&e.tmpl)==VK_SUCCESS)e.tmpl_sig=sig;else e.tmpl=VK_NULL_HANDLE;}
+            if(template_enabled && e.tmpl && sig==e.tmpl_sig){data.resize(m.w1-m.w0);
+                for(uint32_t i=m.w0;i<m.w1;i++){const VkWriteDescriptorSet &w=writes[i];DescEntry &d=data[i-m.w0];if(w.pBufferInfo)d.buffer=*w.pBufferInfo;else if(w.pImageInfo)d.image=*w.pImageInfo;else d.view=*w.pTexelBufferView;}
+                {uint64_t t0=perf_clock();vkUpdateDescriptorSetWithTemplate(cfg.device,out.sets[s],e.tmpl,data.data());desc_ns[1]+=perf_clock()-t0;}++template_updates;}
+            else{for(uint32_t i=m.w0;i<m.w1;i++)writes[i].dstSet=out.sets[s];vkUpdateDescriptorSets(cfg.device,m.w1-m.w0,writes.data()+m.w0,0,nullptr);++plain_updates;}}
+        slot.set_cache.emplace(sk,out.sets[s]);}
+    finish(out);}
+uint32_t memo_lookup(Descriptors &out,Commands &commands,const std::vector<uint64_t> &key,const std::vector<DynUbo> &dyn_ubos);void memo_store(Descriptors &out,const std::vector<uint64_t> &key,uint32_t smask);   // after descriptors_build
+uint64_t ns_total=0;
+} // namespace stagesets
+#endif
 int in_descriptors=0;   // [ETERNAL] a submission inside descriptors() invalidates its Descriptors / memo iterators: logged in submit_slots, handled by desc_abandon
 namespace stagesets{extern int mode;extern size_t seg[5];void potential(const std::vector<uint64_t> &key,bool ok,Shader *const *sh);}   // [ETERNAL nx2b] defined with the bind cache
 void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc{InDesc(){
@@ -7382,16 +7507,17 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
     bool ok=desc_memo_enabled && !compute && !capture.active && !provenance_file && g_ui_moff==0;
     bool bl_key=false,bl_ssbo=false;   // [ETERNAL] A3: the key holds values read from game uniform buffers (sources 9/10/11)
     const std::vector<uint64_t> *store_key=&key;bool keep_hit=false;   // [ETERNAL] DM_GFX_DESC_REUSE: where the rebuilt entry goes / whether the stale one stays
+    uint32_t smask=0x3f;const bool ss3=stagesets::ps() && !compute;   // [ETERNAL stagesets2] DM_GFX_STAGE_SETS=3: the per-stage memo (stagesets::memo_lookup / memo_store) instead of the whole-set one; smask = the stages the build makes
     if(ok){CPU_SCOPE(Descriptor);
-        static std::vector<DynUbo> dyn_ubos;dyn_ubos.clear();
+        static std::vector<DynUbo> dyn_ubos;dyn_ubos.clear();stagesets::blss=0;
         memogen::Rec *mrec=nullptr;bool mfast=false;   // [ETERNAL nx2a] DM_GFX_MEMO_GEN: the key from the shader tuple's record (a verify walk compares)
         if(memogen::on()){mfast=memogen::try_fast(key,dyn_ubos,bl_key,bl_ssbo,mrec);if(mfast && memogen::verify_now()){memogen::hold(key,dyn_ubos,bl_key,bl_ssbo);key.clear();dyn_ubos.clear();bl_key=bl_ssbo=false;mfast=false;mrec=nullptr;}}
         if(!mfast){
-        bool no_ubo=false;const unsigned dmode=dyn_mode_for(false,&no_ubo);memo_dyn_ok=dmode!=0 || no_ubo;memogen::begin();
+        bool no_ubo=false;const unsigned dmode=dyn_mode_for(false,&no_ubo);memo_dyn_ok=dmode!=0 || no_ubo;memogen::begin();stagesets::dmode_now=uint8_t(dmode);
         for(unsigned st=0;st<5;st++){key.push_back(uint64_t(uintptr_t(state.shader[st])));if(tags)ktag.push_back(0);}
         key.push_back(state.texture_pool.pool?uint64_t(uintptr_t(state.texture_pool.pool->mem)):0);key.push_back(uint64_t(state.texture_pool.off));key.push_back(uint64_t(state.texture_pool.n));if(tags)ktag.insert(ktag.end(),3,1);
         key.push_back(state.sampler_pool.pool?uint64_t(uintptr_t(state.sampler_pool.pool->mem)):0);key.push_back(uint64_t(state.sampler_pool.off));if(tags)ktag.insert(ktag.end(),2,1);
-        for(unsigned st=0;st<5 && ok;st++)if(state.shader[st]){Shader &shader=*state.shader[st];unsigned ns=nvn_stage[st];if(stagesets::mode==2)stagesets::seg[st]=key.size();   /* [ETERNAL nx2b] */
+        for(unsigned st=0;st<5 && ok;st++)if(state.shader[st]){Shader &shader=*state.shader[st];unsigned ns=nvn_stage[st];if(stagesets::mode>=2)stagesets::seg[st]=key.size();   /* [ETERNAL nx2b] mode 2: measurement; [stagesets2] mode 3: the per-stage keys */
             for(auto &b:shader.bindings){
                 // Texel view 属于 slot，退休时销毁；memo 不追踪其快照或生命周期，不能保留旧 set。
                 // Slot retirement destroys texel views; memo tracks neither their snapshots nor lifetime, so exclude both kinds.
@@ -7404,8 +7530,8 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
                 for(unsigned element=0;element<b.count;element++){unsigned slot=b.slot+element;
                     switch(b.source){
                     case XBG_SOURCE_UNIFORM:case XBG_SOURCE_STORAGE:{if(slot>=16){ok=false;++desc_memo_why[6];break;}auto r=b.source==XBG_SOURCE_UNIFORM?state.ub[ns][slot]:state.sb[ns][slot];
-                        if(UBO_DYN(dmode,b) && b.source==XBG_SOURCE_UNIFORM && r.address && r.size){size_t copy=std::min<size_t>(r.size,b.bytes?b.bytes:65536);key.push_back(copy);if(tags)ktag.push_back(2);dyn_ubos.push_back({(uint64_t(b.binding)<<32)|element,r.address,copy});
-                            memogen::cur.dyn.push_back({(uint64_t(b.binding)<<32)|element,b.bytes,uint8_t(ns),uint8_t(slot)});} // address only moves the dynamic offset
+                        if(UBO_DYN(dmode,b) && b.source==XBG_SOURCE_UNIFORM && r.address && r.size){size_t copy=std::min<size_t>(r.size,b.bytes?b.bytes:65536);key.push_back(copy);if(tags)ktag.push_back(2);dyn_ubos.push_back({stagesets::dyn_order(st,b.binding,element),r.address,copy});
+                            memogen::cur.dyn.push_back({stagesets::dyn_order(st,b.binding,element),b.bytes,uint8_t(ns),uint8_t(slot)});} // address only moves the dynamic offset
                         else{key.push_back(r.address);key.push_back(r.size);if(tags){ktag.push_back(b.source==XBG_SOURCE_UNIFORM?3:10);ktag.push_back(4);}if(b.source==XBG_SOURCE_UNIFORM)memogen::cur.full|=uint8_t(1u<<st);}break;}
                     case XBG_SOURCE_SUPPORT:key.push_back((uint64_t(uint32_t(state.viewport.width))<<32)|uint32_t(state.viewport.height));key.push_back(state.color.alpha_func);if(tags){ktag.push_back(5);ktag.push_back(6);}memogen::cur.support=true;break;
                     case XBG_SOURCE_C1:break;
@@ -7420,7 +7546,7 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
                     // [ETERNAL] A3 source 11: the SSBO range the build resolves (ubo_storage: address / size words, the lighting-list ABI, pool bounds). {0,0} = the
                     // build's zero buffer. The range then joins the build's alias merge and out.storage like a bound one, so the entry's stor re-snapshot covers it.
                     case XBG_SOURCE_STORAGE_UBO:{if(!memo_bindless()){ok=false;++desc_memo_why[5];break;}
-                        const NVNbufferRange r=bindless::ubo_storage(ns,b,state.shader[st]->key.c_str());++memo_bl[4];memogen::cur.bl.push_back({&b,state.shader[st],uint32_t(key.size()),uint8_t(ns),1});key.push_back(r.address);key.push_back(r.size);if(tags){ktag.push_back(10);ktag.push_back(4);}bl_key=true;if(r.address && r.size)bl_ssbo=true;break;}
+                        const NVNbufferRange r=bindless::ubo_storage(ns,b,state.shader[st]->key.c_str());++memo_bl[4];memogen::cur.bl.push_back({&b,state.shader[st],uint32_t(key.size()),uint8_t(ns),1});key.push_back(r.address);key.push_back(r.size);if(tags){ktag.push_back(10);ktag.push_back(4);}bl_key=true;if(r.address && r.size){bl_ssbo=true;stagesets::blss|=uint8_t(1u<<st);}break;}
 #endif
                     default:ok=false;++desc_memo_why[5];}
                     if(!ok)break;
@@ -7429,7 +7555,7 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
             }}
         if(stagesets::mode==2)stagesets::potential(key,ok,state.shader);   // [ETERNAL nx2b] DM_GFX_STAGE_SETS=2: what per-stage sets would keep
         if(memogen::mode>0)memogen::end(ok,key,dyn_ubos,bl_key,bl_ssbo,mrec);}   // [ETERNAL nx2a] the walk's record (or its verify)
-        if(ok){memo_check_epoch();auto hit=desc_memo.end();if(bl_key)++memo_bl[0];
+        if(ok && !ss3){memo_check_epoch();auto hit=desc_memo.end();if(bl_key)++memo_bl[0];
             if(mrec && mrec->it_gen==memo_mod_gen && mrec->it_slot==slot_index){hit=mrec->it;++memogen::iter_hits;}   // [ETERNAL nx2a] DM_GFX_MEMO_GEN: this key found that entry and the memo has not changed since
             else if(memo_front_gen==memo_mod_gen && memo_front_slot==slot_index && !ab_off("memofront") && memo_front_key==key){hit=memo_front_it;++memo_front_hits;}
             else{hit=desc_memo.find(key);if(hit!=desc_memo.end()){memo_front_key=key;memo_front_it=hit;memo_front_gen=memo_mod_gen;memo_front_slot=slot_index;}}
@@ -7502,12 +7628,19 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
                 if(!keep_hit){
                 if(m.persistent){auto pin=memo_pinned[slot_index].find(m.set);if(pin!=memo_pinned[slot_index].end() && --pin->second.refs==0){slots[slot_index].used_sets[pin->second.layout].push_back(m.set);memo_pinned[slot_index].erase(pin);}}
                 if(!m.persistent && desc_memo_local[slot_index])--desc_memo_local[slot_index];desc_memo.erase(hit);++memo_mod_gen;}}}
+#ifdef DM_GAME_ETERNAL
+        if(ok && ss3){memo_check_epoch();if(bl_key)++memo_bl[0];smask=stagesets::memo_lookup(out,commands,key,dyn_ubos);if(DESC_ABANDON(out))return;   // [ETERNAL stagesets2] the unchanged stages keep their sets, the rest (smask) are built
+            if(!smask){if(bl_key)++memo_bl[1];desc_ns[5]+=perf_clock()-tm0;stagesets::ns_total+=perf_clock()-tm0;return;}}
+#endif
     }
     desc_ns[0]+=perf_clock()-tm0;
     desc_memo_images.clear();desc_memo_dyn.clear();desc_memo_texel.clear();desc_memo_texel_fail=false;desc_memo_unstable=desc_memo_nopersist=false;desc_memo_recording=ok;
-    {uint64_t tb=perf_clock();descriptors_build(out,commands,compute);desc_ns[4]+=perf_clock()-tb;}
+    {uint64_t tb=perf_clock();descriptors_build(out,commands,compute,smask);desc_ns[4]+=perf_clock()-tb;}
     desc_memo_recording=false;
     if(DESC_ABANDON(out))return;   // [ETERNAL] the build was abandoned (or submitted after its last check): no memo entry from it
+#ifdef DM_GAME_ETERNAL
+    if(ss3){if(ok){stagesets::memo_store(out,key,smask);if(bl_key)++memo_bl[2];}stagesets::ns_total+=perf_clock()-tm0;return;}   // [ETERNAL stagesets2] the built stages become entries of their own
+#endif
     if(ok && desc_memo_texel_fail){ok=false;++desc_memo_why[0];}
     if(ok && desc_memo_unstable){ok=false;++desc_memo_why[9];}   // [ETERNAL] A3: an unregistered texture / sampler id from a UBO handle became a null resource: a later registration would change the set
     if(ok && !(out.written.empty() && out.buffer_views.empty() && out.set && out.dynamic_offsets.size()==desc_memo_dyn.size()))++desc_memo_why[4];
@@ -7525,7 +7658,7 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
             else{auto &u=slots[si].used_sets[lay];for(size_t i=0;i<u.size();i++)if(u[i]==out.set){u[i]=u.back();u.pop_back();break;}memo_pinned[si].emplace(out.set,PinRef{lay,1});}}
         if(bl_key)++memo_bl[2];bool local=!dm.persistent;if(store_key!=&key){++desc_variant_new;dm.vgen=desc_stream_gen[slot_index]+1;}if(desc_memo.emplace(*store_key,std::move(dm)).second && local)++desc_memo_local[slot_index];++memo_mod_gen;}
 }
-void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCOPE(Descriptor);DescriptorRoot descriptor_measurement(&cpu_scope);
+void descriptors_build(Descriptors &out,Commands &commands,bool compute,uint32_t smask){CPU_SCOPE(Descriptor);DescriptorRoot descriptor_measurement(&cpu_scope);
     // Uniform buffers use dynamic offsets (when the set fits the device limit) so per-draw constants do not change set contents.
     const unsigned dmode=dyn_mode_for(compute);
 #ifdef DM_GAME_ETERNAL
@@ -7537,7 +7670,7 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
     struct Range{uint64_t begin,end;bool written;};static std::vector<Range> ranges,merged;static std::vector<uint32_t> key;ranges.clear();merged.clear();key.clear();
     {size_t elements=0;for(unsigned st=0;st<6;st++)if(state.shader[st] && (st==5)==compute)for(auto &b:state.shader[st]->bindings)elements+=b.count;out.buffers.reserve(elements*3+40);}   // [ETERNAL] 3: a BDA binding keeps a pointer block and a guest view
     std::array<const void*,7> shader_key{};for(unsigned st=0;st<6;st++)if((st==5)==compute)shader_key[st]=state.shader[st];shader_key[6]=reinterpret_cast<const void*>(uintptr_t(compute));
-    for(unsigned st=0;st<6;st++)if(state.shader[st] && (st==5)==compute)for(auto &b:state.shader[st]->bindings){
+    for(unsigned st=0;st<6;st++)if(state.shader[st] && (st==5)==compute && ((smask>>st)&1))for(auto &b:state.shader[st]->bindings){
         need(b.count && b.count<=128 && b.type<=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,"Unsupported descriptor array/type");
         key.push_back(b.binding);key.push_back(UBO_DYN(dmode,b)?VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:b.type);key.push_back(b.count);key.push_back(1u<<st);
         if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && (b.source==XBG_SOURCE_STORAGE || b.source==XBG_SOURCE_UNIFORM)){bool written=state.shader[st]->storage_writes.count(b.binding)!=0;for(unsigned i=0;i<b.count;i++){
@@ -7613,7 +7746,11 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
         else{snap_site=3;out.storage.push_back({{base,bytes},out.keep(snapshot(base,bytes,properties.limits.minStorageBufferOffsetAlignment))});snap_site=0;}
         if(DESC_ABANDON(out))return;   // [ETERNAL] cpu_access / snapshot above submitted (the reported crash: cpu_access(base,bytes,3))
     }
-    LayoutEntry *entry=nullptr;{auto quick=shader_layouts.find(shader_key);if(quick!=shader_layouts.end())entry=quick->second;}
+    LayoutEntry *entry=nullptr;
+#ifdef DM_GAME_ETERNAL
+    if(stagesets::ps() && !compute)entry=stagesets::tuple_entry(dmode,pool_set);else   // [ETERNAL stagesets2] the tuple's per-stage layouts
+#endif
+    {auto quick=shader_layouts.find(shader_key);if(quick!=shader_layouts.end())entry=quick->second;}
     if(!entry){auto found=layout_cache.find(key);
     if(found==layout_cache.end()){
         std::vector<VkDescriptorSetLayoutBinding> bindings;
@@ -7641,7 +7778,10 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
     static std::vector<VkDescriptorBufferInfo> buffer_infos;static std::vector<VkDescriptorImageInfo> image_infos;static std::vector<VkBufferView> texel_views;static std::vector<VkWriteDescriptorSet> writes;static std::vector<std::pair<uint64_t,uint32_t>> dynamic_list;static std::vector<uint64_t> set_key;
     {size_t elements=0;for(unsigned st=0;st<6;st++)if(state.shader[st] && (st==5)==compute)for(auto &b:state.shader[st]->bindings)elements+=b.count;
      buffer_infos.clear();image_infos.clear();texel_views.clear();writes.clear();dynamic_list.clear();buffer_infos.reserve(elements);image_infos.reserve(elements);texel_views.reserve(elements);writes.reserve(elements);}
-    for(unsigned st=0;st<6;st++)if(state.shader[st] && (st==5)==compute){Shader &shader=*state.shader[st];unsigned ns=nvn_stage[st];
+    for(unsigned st=0;st<6;st++)if(state.shader[st] && (st==5)==compute && ((smask>>st)&1)){Shader &shader=*state.shader[st];unsigned ns=nvn_stage[st];
+#ifdef DM_GAME_ETERNAL
+        stagesets::mark_begin(st,writes.size());   // [ETERNAL stagesets2]
+#endif
         for(auto &b:shader.bindings)for(unsigned element=0;element<b.count;element++){DESC_SCOPE(ElementRest);
             VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};write.dstSet=VK_NULL_HANDLE;write.dstBinding=b.binding;write.dstArrayElement=element;write.descriptorCount=1;write.descriptorType=UBO_DYN(dmode,b)?VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:VkDescriptorType(b.type);
             if(b.type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || b.type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER){DESC_SCOPE(BufferBind);
@@ -7703,7 +7843,7 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
                     buffer=out.keep(bda::block(base,n,bda::slot(shader,b.binding)));buffer_offset=0;n=sizeof(XbgBdaPointerBlock);}
 #endif
                 need(n && n<=size_t(is_storage?properties.limits.maxStorageBufferRange:properties.limits.maxUniformBufferRange),"Descriptor range exceeds device limit");
-                if(write.descriptorType==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC){buffer_infos.push_back({buffer->buffer,0,n});if(desc_memo_recording)desc_memo_dyn.push_back({(uint64_t(b.binding)<<32)|element,buffer->buffer,uint32_t(buffer->offset+buffer_offset),b.source==XBG_SOURCE_UNIFORM,uint8_t(b.source),uint8_t(ns),uint8_t(b.source==XBG_SOURCE_DRIVER0?0:1)});dynamic_list.push_back({(uint64_t(b.binding)<<32)|element,uint32_t(buffer->offset+buffer_offset)});}
+                if(write.descriptorType==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC){buffer_infos.push_back({buffer->buffer,0,n});if(desc_memo_recording)desc_memo_dyn.push_back({stagesets::dyn_order(st,b.binding,element),buffer->buffer,uint32_t(buffer->offset+buffer_offset),b.source==XBG_SOURCE_UNIFORM,uint8_t(b.source),uint8_t(ns),uint8_t(b.source==XBG_SOURCE_DRIVER0?0:1)});dynamic_list.push_back({stagesets::dyn_order(st,b.binding,element),uint32_t(buffer->offset+buffer_offset)});}
                 else buffer_infos.push_back({buffer->buffer,buffer->offset+buffer_offset,n});write.pBufferInfo=&buffer_infos.back();
                 if(capture.active || capture_compute_collect_buffers){char label[100];snprintf(label,sizeof(label),"st%u-bind%u-el%u-buffer",st,b.binding,element);capture_log("BUFFER_BIND label=%s shader=%s nvnStage=%u sourceKind=%u slot=%u guest=%p copied=%zu descriptorBytes=%zu buffer=%p bufferOffset=%llu",label,shader.key.c_str(),ns,b.source,slot,data,copy,n,(void*)buffer->buffer,(unsigned long long)(buffer->offset+buffer_offset));if(out.capture_buffers.size()<256)out.capture_buffers.push_back({buffer->buffer,buffer->offset+buffer_offset,n,buffer_offset<buffer->size?buffer->size-buffer_offset:0,label});else capture_log("SKIP label=%s reason=descriptor-buffer-count",label);}
             }else{
@@ -7796,10 +7936,16 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
             if(DESC_ABANDON(out))return;   // [ETERNAL] catch-all for a submission in this element not checked above
             writes.push_back(write);
         }
+#ifdef DM_GAME_ETERNAL
+        stagesets::mark_end(st,writes.size());   // [ETERNAL stagesets2]
+#endif
     }
     // Dynamic offsets are consumed in binding/array-element order.
     std::sort(dynamic_list.begin(),dynamic_list.end());out.dynamic_offsets.clear();for(auto &d:dynamic_list)out.dynamic_offsets.push_back(d.second);
      if(!out.entry)return;   // [ETERNAL-safe] reset by a submission inside the build (descriptors_stable retries)
+#ifdef DM_GAME_ETERNAL
+     if(stagesets::ps() && !compute){stagesets::make_sets(out,writes,dynamic_list,smask);return;}   // [ETERNAL stagesets2] one set per built stage
+#endif
      if(!set_cache_enabled){out.set=allocate_set(out.entry->layout);if(writes.empty())return;
         // Update templates: one driver call with packed payloads instead of parsing VkWriteDescriptorSet per element.
         LayoutEntry &e=*const_cast<LayoutEntry*>(out.entry);static std::vector<uint64_t> sig;sig.clear();
@@ -7832,6 +7978,92 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
         else{for(auto &w:writes)w.dstSet=out.set;vkUpdateDescriptorSets(cfg.device,uint32_t(writes.size()),writes.data(),0,nullptr);++plain_updates;}}
     if(use_cache)slot.set_cache.emplace(set_key,out.set);
 }
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL stagesets2] The per-stage memo (DM_GFX_STAGE_SETS=3). descriptors()'s walk builds the whole key as before (shaders, pools, then
+// every stage's part; seg[st] = where a stage's part starts). A stage's key = {marker | stage | dyn mode, its shader, the pool words, its part}:
+// the same words the one-set memo compares for that stage, so an entry hits whenever that stage would have been unchanged in the
+// one-set key, whatever the other stages did (NVN PERF stagesets-potential measured that). The checks of a hit are the one-set hit's
+// (dynamic blocks re-snapshotted, image registrations / identity / views, resident texel copies, read-only storage re-snapshot,
+// feedback) on the stage's own records; a failed check drops that stage's entry and the stage is rebuilt alone (no DM_GFX_DESC_REUSE
+// variants: a stage build is a fraction of the old whole-set one). A memoizable draw with every stage hit touches no build at all.
+namespace stagesets{
+uint64_t hits[5]={},misses[5]={},stale[5]={},stores[5]={},full_hits=0,partial_hits=0,draws=0;
+inline void stage_key(const std::vector<uint64_t> &key,unsigned st,unsigned dmode,std::vector<uint64_t> &sk){
+    size_t end=key.size();for(unsigned n=st+1;n<5;n++)if(state.shader[n]){end=seg[n];break;}
+    sk.clear();sk.push_back(0x53530000ull|st|(uint64_t(dmode)<<8));sk.push_back(key[st]);sk.insert(sk.end(),key.begin()+5,key.begin()+10);sk.insert(sk.end(),key.begin()+ptrdiff_t(seg[st]),key.begin()+ptrdiff_t(end));}
+inline uint32_t reserve_for(){uint32_t e=0;for(unsigned st=0;st<5;st++)if(Shader *sh=state.shader[st]){if(!sh->elements){uint32_t n=0;for(auto &b:sh->bindings)n+=b.count;sh->elements=n+1;}e+=sh->elements-1;}return e*3+40;}
+// Returns the stages (bit per stage) with no usable entry; the others' sets and dynamic offsets are in out. A submission inside: the
+// caller's DESC_ABANDON check sees it.
+uint32_t memo_lookup(Descriptors &out,Commands &commands,const std::vector<uint64_t> &key,const std::vector<DynUbo> &dyn_ubos){
+    const unsigned dmode=dmode_now;++draws;
+    static std::vector<std::pair<uint64_t,Buffer>> fresh;fresh.clear();
+    for(auto &u:dyn_ubos)fresh.push_back({u.order,uniform_snapshot(u.address,u.copy)});
+    if(DESC_ABANDON(out))return 0;
+    std::sort(fresh.begin(),fresh.end(),[](const std::pair<uint64_t,Buffer> &a,const std::pair<uint64_t,Buffer> &b){return a.first<b.first;});
+    out.buffers.reserve(reserve_for());out.sets_clear();
+    static std::vector<uint64_t> sk;static std::vector<uint32_t> offsets;uint32_t miss=0,present=0;
+    for(unsigned st=0;st<5;st++)if(state.shader[st]){present|=1u<<st;const uint32_t s=set_of[st];
+        stage_key(key,st,dmode,sk);auto hit=desc_memo.find(sk);
+        if(hit==desc_memo.end()){miss|=1u<<st;++misses[st];continue;}
+        DescMemo &m=hit->second;bool same=true;int cause=-1;
+        {offsets.clear();size_t fi=0;while(fi<fresh.size() && (fresh[fi].first>>40)<s)++fi;
+         for(auto &d:m.dyn){if(!d.uniform){
+                if(d.src==XBG_SOURCE_SUPPORT || d.src==XBG_SOURCE_DRIVER0 || d.src==XBG_SOURCE_DRIVER2){Buffer &blk=d.src==XBG_SOURCE_SUPPORT?support_block():driver_block(d.ns,d.bank);if(blk.buffer!=d.buffer){same=false;cause=1;break;}out.keep(blk);offsets.push_back(uint32_t(blk.offset));}
+                else offsets.push_back(d.offset);continue;}
+            if(fi>=fresh.size() || fresh[fi].first!=d.order || fresh[fi].second.buffer!=d.buffer){same=false;cause=0;break;}offsets.push_back(uint32_t(fresh[fi].second.offset));++fi;}
+         if(same && fi<fresh.size() && (fresh[fi].first>>40)==s){same=false;cause=0;}}   // the walk has a dynamic block this entry has not
+        if(same && (m.checked_gen!=memo_check_gen || ab_off("hitgen"))){
+            for(size_t k=0;k<m.images.size();k++){const auto &cached=m.images[k];const tex_t *t=cached.first;
+                if(cached.record->revision!=cached.revision){same=false;cause=2;break;}
+                if(t->serial!=m.tex_ids[k].first || t->mem!=m.tex_ids[k].second){same=false;cause=3;break;}
+                if(find_image(t->serial)!=m.images[k].second){same=false;cause=4;break;}
+                if(m.images[k].second->view_gen!=cached.vgen){++ts::vg_memo;same=false;cause=4;break;}}
+            if(same)m.checked_gen=memo_check_gen;}
+        if(same)for(auto &tr:m.texel){const tex_t &tt=tr.record->texture;
+            if(tr.record->revision!=tr.revision || uint64_t(uintptr_t(tt.mem))!=tr.base || uint64_t(tt.L.size)!=tr.bytes){same=false;cause=5;break;}
+            TexelResident *r=texel_acquire(tr.base,tr.bytes,VkFormat(tr.format));if(!r || r->gen!=tr.gen){same=false;cause=5;break;}++texel_hits;}
+        if(same && m.persistent)for(auto &sr:m.stor){snap_site=3;Buffer b=snapshot(sr.base,size_t(sr.bytes),properties.limits.minStorageBufferOffsetAlignment);snap_site=0;
+            if(DESC_ABANDON(out))return 0;
+            if(b.buffer!=sr.buffer || b.offset!=sr.offset){same=false;cause=b.buffer!=sr.buffer?6:7;break;}}
+        if(same && fb_on())for(auto &ti:m.images)if(!ti.storage && fb_written(*ti.second,0,~0u,0,~0u)){same=false;cause=8;break;}
+        if(same){for(auto &ti:m.images){Image &im=[&]()->Image&{ts::SampledCtx sc(!ti.storage);return get_image(ti.first,true);}();
+                if(DESC_ABANDON(out))return 0;
+                prepare_read(im,commands.command,ti.storage?1:-1);
+                if(ti.storage){storage_images_bound.push_back(&im);im.gpu_written=true;im.storage_write=++write_seq;cpu_visible_mark(im,*ti.first);++memo_simg_hits;}}
+            out.sets[s]=m.set;out.set_offs[s]=offsets;++hits[st];if(m.persistent)++xmemo_hits;continue;}
+        ++stale[st];++desc_memo_why[3];if(cause>=0)++desc_stale[cause];
+        if(m.persistent){auto pin=memo_pinned[slot_index].find(m.set);if(pin!=memo_pinned[slot_index].end() && --pin->second.refs==0){slots[slot_index].used_sets[pin->second.layout].push_back(m.set);memo_pinned[slot_index].erase(pin);}}
+        if(!m.persistent && desc_memo_local[slot_index])--desc_memo_local[slot_index];desc_memo.erase(hit);++memo_mod_gen;miss|=1u<<st;}
+    if(!miss){out.entry=tuple_entry(dmode,bindless::uses(false));out.pipeline_layout=out.entry->pipeline_layout;finish(out);++full_hits;++desc_memo_hits;}
+    else if(miss!=present)++partial_hits;
+    return miss;}
+// The stages the build made (smask) become entries of their own, under the one-set memo's rules per stage: none with a per-frame texel
+// view or an unstable UBO handle; persistent (pinned, kept across frames) only without a per-frame copy (nopersist) and with dynamic
+// uniform blocks; a stage with a UBO-addressed SSBO range only when persistent (hits re-snapshot its range).
+void memo_store(Descriptors &out,const std::vector<uint64_t> &key,uint32_t smask){
+    const unsigned dmode=dmode_now;static std::vector<uint64_t> sk;
+    for(unsigned st=0;st<5;st++)if(state.shader[st] && ((smask>>st)&1)){const uint32_t s=set_of[st];const Mark &m=marks[st];
+        if(m.f1&1){++desc_memo_why[0];continue;}if(m.f1&2){++desc_memo_why[9];continue;}
+        if(!out.sets[s] || out.set_offs[s].size()!=size_t(m.d1-m.d0)){++desc_memo_why[4];continue;}
+        DescMemo dm{};dm.set=out.sets[s];dm.pipeline_layout=VK_NULL_HANDLE;dm.dynamic_offsets=out.set_offs[s];
+        dm.images.assign(desc_memo_images.begin()+m.i0,desc_memo_images.begin()+m.i1);dm.dyn.assign(desc_memo_dyn.begin()+m.d0,desc_memo_dyn.begin()+m.d1);dm.texel.assign(desc_memo_texel.begin()+m.t0,desc_memo_texel.begin()+m.t1);
+        std::sort(dm.dyn.begin(),dm.dyn.end(),[](const DescMemo::Dyn &a,const DescMemo::Dyn &b){return a.order<b.order;});
+        dm.persistent=xmemo_enabled && memo_dyn_ok && !(m.f1&4);
+        for(auto &d:dm.dyn)if(!d.uniform && d.src!=XBG_SOURCE_SUPPORT && d.src!=XBG_SOURCE_DRIVER0 && d.src!=XBG_SOURCE_DRIVER2 && d.src!=XBG_SOURCE_C1)dm.persistent=false;
+        for(auto &ti:dm.images)dm.tex_ids.push_back({ti.first->serial,ti.first->mem});
+        // the merged read-only ranges this stage's storage bindings landed in (re-snapshotted on persistent hits)
+        {Shader &sh=*state.shader[st];const unsigned ns=nvn_stage[st];for(auto &b:sh.bindings)if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)for(unsigned el=0;el<b.count;el++){NVNbufferRange r{};
+            if(b.source==XBG_SOURCE_STORAGE_UBO)r=bindless::ubo_storage(ns,b,sh.key.c_str());else if(b.source==XBG_SOURCE_UNIFORM || b.source==XBG_SOURCE_STORAGE){if(b.slot+el>=16)continue;r=b.source==XBG_SOURCE_UNIFORM?state.ub[ns][b.slot+el]:state.sb[ns][b.slot+el];}else continue;
+            if(!(r.address && r.size))continue;
+            for(auto &v:out.storage)if(r.address>=v.first.first && r.address+r.size<=v.first.first+v.first.second){bool dup=false;for(auto &x:dm.stor)if(x.base==v.first.first && x.bytes==v.first.second)dup=true;if(!dup)dm.stor.push_back({v.first.first,v.first.second,v.second->buffer,v.second->offset});break;}}}
+        if(((blss>>st)&1) && !dm.persistent){++desc_memo_why[10];continue;}
+        if(dm.persistent){const unsigned si=slot_index;const VkDescriptorSetLayout lay=out.entry->stage[s]->layout;
+            auto pin=memo_pinned[si].find(out.sets[s]);if(pin!=memo_pinned[si].end())++pin->second.refs;
+            else{auto &u=slots[si].used_sets[lay];for(size_t i=0;i<u.size();i++)if(u[i]==out.sets[s]){u[i]=u.back();u.pop_back();break;}memo_pinned[si].emplace(out.sets[s],PinRef{lay,1});}}
+        stage_key(key,st,dmode,sk);const bool local=!dm.persistent;if(desc_memo.emplace(sk,std::move(dm)).second && local)++desc_memo_local[slot_index];++memo_mod_gen;++stores[st];++desc_memo_misses;}
+}
+} // namespace stagesets
+#endif
 // Render passes are cached by their full definition; framebuffers are cached
 // per frame slot (they reference image views of possibly released images).
 struct Pass {
@@ -8101,6 +8333,7 @@ struct BindCache{VkCommandBuffer cmd=VK_NULL_HANDLE;VkPipeline pipe=VK_NULL_HAND
     uint32_t noff=UINT32_MAX,off[32]{};bool has_vp=false,has_sc=false;VkViewport vp{};VkRect2D sc{};VkBuffer vb[16]{};VkDeviceSize vbo[16]{};
     VkBuffer ib=VK_NULL_HANDLE;VkDeviceSize ibo=0;VkIndexType it=VK_INDEX_TYPE_MAX_ENUM;
     VkPipelineLayout bl=VK_NULL_HANDLE;VkDescriptorSet set1=VK_NULL_HANDLE;
+    VkDescriptorSet ss[6]{};uint32_t sn=0,sat[7]{},soff[64]{};   // [ETERNAL stagesets2] mode 3: the sets bound under bl, their dynamic offsets by set (sat: where each set's start)
     bool dyn=false;float blend[4]{},bias[3]{};uint32_t cmp[2]{},wr[2]{},ref[2]{};};   // [ETERNAL nx2b] DM_GFX_DYN_STATE: the dynamic values set in this command buffer (dyn: any set yet)   // [ETERNAL nx2a] DM_GFX_STAGE_SETS: the layout of the last set bind and the set 1 it left bound (any bind)
 // [ETERNAL nx2a] DM_GFX_STAGE_SETS (default 0; nx2android DM_VK_SETSPLIT, gfx_vk_exec.c, MIT). Stage 1 of per-stage descriptor sets: a draw rebinds only the
 // sets that changed. Today that is set 0 (the draw's own) against set 1 (the slot's bindless mirror): every set-0 change rebound both. Binding set 0 with the
@@ -8113,8 +8346,28 @@ struct BindCache{VkCommandBuffer cmd=VK_NULL_HANDLE;VkPipeline pipe=VK_NULL_HAND
 // module (bindless::rewrite) and the BDA pointer blocks would all change, and nothing on the phone says it pays (the whole-set memo already hits ~96%). So first
 // the number: on the descriptor walk (graphics, memo key built from the bindings), the key is cut per stage; for every draw whose whole key differs from the previous
 // draw's, a stage whose own part (with its shader) is unchanged would have kept its set (NVN PERF stagesets-potential: changed / vs_same / gs_same / ps_same).
-namespace stagesets{int mode=-1;uint64_t kept=0,both=0;
-size_t seg[5]={};uint64_t prev[5]={},prev_all=0,changed=0,same[5]={},walks=0;
+// [ETERNAL stagesets2] DM_GFX_STAGE_SETS=3 is stage 2 built: the module rewrite / layouts / build / memo are at the other stagesets blocks (search
+// "stagesets2"); here the bind (nx2android DM_VK_SETSPLIT): under the pipeline layout of the last bind, with the same set count and
+// dynamic-offset layout, only the run of sets whose handle or offsets changed is bound again; another layout binds them all. Absent
+// stages between present ones: the empty set; the pool set: the slot's mirror. Boot-only: modules are rewritten at load.
+namespace stagesets{uint64_t kept=0,both=0;
+uint64_t prev[5]={},prev_all=0,changed=0,same[5]={},walks=0;
+#ifdef DM_GAME_ETERNAL
+uint64_t bound_hist[SETS+1]={},bind_draws=0,run_binds=0,full_binds=0;
+void bind(BindCache &bc,VkCommandBuffer cmd,const Descriptors &d){
+    VkDescriptorSet sets[SETS]={};const uint32_t n=std::min<uint32_t>(d.nsets,SETS),no=d.dyn_at[SETS];++bind_draws;
+    for(uint32_t s=0;s<n;s++)sets[s]=d.entry && d.entry->pool && s==POOL_SET?bindless::slot_set():d.sets[s]?d.sets[s]:empty_set;
+    const uint32_t *off=d.dynamic_offsets.data();
+    if(bc.bl==d.pipeline_layout && bc.sn==n && n && no<=64 && !memcmp(bc.sat,d.dyn_at,sizeof bc.sat)){int lo=-1,hi=-1;
+        for(uint32_t s=0;s<n;s++)if(bc.ss[s]!=sets[s] || memcmp(bc.soff+d.dyn_at[s],off+d.dyn_at[s],size_t(d.dyn_at[s+1]-d.dyn_at[s])*4)){if(lo<0)lo=int(s);hi=int(s);}
+        if(lo<0){++binds_skipped;++bound_hist[0];return;}
+        const uint32_t k=uint32_t(hi-lo+1),nd=d.dyn_at[hi+1]-d.dyn_at[lo];
+        vkrec::CmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,d.pipeline_layout,uint32_t(lo),k,sets+lo,nd,off+d.dyn_at[lo]);
+        ++set_binds;set_bind_offsets+=nd;++bound_hist[k];++run_binds;
+        memcpy(bc.ss+lo,sets+lo,sizeof(VkDescriptorSet)*k);if(nd)memcpy(bc.soff+d.dyn_at[lo],off+d.dyn_at[lo],size_t(nd)*4);return;}
+    vkrec::CmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,d.pipeline_layout,0,n,sets,no,off);++set_binds;set_bind_offsets+=no;++bound_hist[n];++full_binds;
+    bc.bl=d.pipeline_layout;bc.sn=n;memcpy(bc.ss,sets,sizeof sets);memcpy(bc.sat,d.dyn_at,sizeof bc.sat);if(no<=64){if(no)memcpy(bc.soff,off,size_t(no)*4);}else bc.sn=0;}
+#endif
 void potential(const std::vector<uint64_t> &key,bool ok,Shader *const *sh){
     if(!ok)return;++walks;auto h=[&](size_t a,size_t b,uint64_t salt){uint64_t x=1469598103934665603ull^salt;for(size_t i=a;i<b && i<key.size();i++)x=(x^key[i])*1099511628211ull;return x;};
     const uint64_t all=h(0,key.size(),0);uint64_t cur[5]={};
@@ -8122,8 +8375,23 @@ void potential(const std::vector<uint64_t> &key,bool ok,Shader *const *sh){
     if(all!=prev_all){++changed;for(unsigned st=0;st<5;st++)if(sh[st] && cur[st]==prev[st])++same[st];}
     prev_all=all;memcpy(prev,cur,sizeof prev);
 }
-inline int on(){if(mode<0){const char *e=getenv("DM_GFX_STAGE_SETS");mode=e && *e?atoi(e):0;xbg_logf("NVN stage sets DM_GFX_STAGE_SETS=%d (1: rebind only the changed set; set 1 kept while its layout and mirror are the same)",mode);}return mode;}
+inline int on(){if(mode<0){const char *e=getenv("DM_GFX_STAGE_SETS");mode=e && *e?atoi(e):0;
+#ifndef DM_GAME_ETERNAL
+    if(mode>=3){xbg_logf("NVN stage sets: mode 3 is Eternal only, using 1");mode=1;}
+#endif
+    if(mode>=3 && properties.limits.maxBoundDescriptorSets<SETS){xbg_logf("NVN stage sets: mode 3 needs %u bound sets, device allows %u: using 1",SETS,properties.limits.maxBoundDescriptorSets);mode=1;}   // [ETERNAL stagesets2] Turnip 8, proprietary Adreno 4
+    boot=mode;xbg_logf("NVN stage sets DM_GFX_STAGE_SETS=%d (1: rebind only the changed set; set 1 kept while its layout and mirror are the same; 2: + per-stage measurement; 3: one set per stage, boot-only)",mode);}return mode;}
 void report(double f){if(mode<=0)return;xbg_logf("NVN PERF stagesets mode=%d set0_only=%.1f both=%.1f (per frame)",mode,kept/f,both/f);kept=both=0;
+#ifdef DM_GAME_ETERNAL
+    if(mode>=3){const double dr=draws?double(draws):1;
+        xbg_logf("NVN PERF stagesets3 per_frame draws=%.1f full_hits=%.1f partial_hits=%.1f builds=%.1f (partial %.1f) stages_built vs/tcs/tes/gs/ps=%.1f/%.1f/%.1f/%.1f/%.1f sets made=%.1f cached=%.1f; desc ns/draw=%.0f; layouts=%llu tuples=%llu",
+            draws/f,full_hits/f,partial_hits/f,builds/f,partial_builds/f,stages_built[0]/f,stages_built[1]/f,stages_built[2]/f,stages_built[3]/f,stages_built[4]/f,sets_made/f,sets_cached/f,double(ns_total)/dr,(unsigned long long)layouts_made,(unsigned long long)tuples_made);
+        xbg_logf("NVN PERF stagesets3 per_frame stage hits/misses/stale/stores vs=%.1f/%.1f/%.1f/%.1f tcs=%.1f/%.1f/%.1f/%.1f tes=%.1f/%.1f/%.1f/%.1f gs=%.1f/%.1f/%.1f/%.1f ps=%.1f/%.1f/%.1f/%.1f",
+            hits[0]/f,misses[0]/f,stale[0]/f,stores[0]/f,hits[1]/f,misses[1]/f,stale[1]/f,stores[1]/f,hits[2]/f,misses[2]/f,stale[2]/f,stores[2]/f,hits[3]/f,misses[3]/f,stale[3]/f,stores[3]/f,hits[4]/f,misses[4]/f,stale[4]/f,stores[4]/f);
+        xbg_logf("NVN PERF stagesets3 per_frame sets bound per draw 0/1/2/3/4/5/6=%.1f/%.1f/%.1f/%.1f/%.1f/%.1f/%.1f (draws %.1f; run-only binds %.1f, full binds %.1f)",
+            bound_hist[0]/f,bound_hist[1]/f,bound_hist[2]/f,bound_hist[3]/f,bound_hist[4]/f,bound_hist[5]/f,bound_hist[6]/f,bind_draws/f,run_binds/f,full_binds/f);
+        draws=full_hits=partial_hits=builds=partial_builds=sets_made=sets_cached=ns_total=bind_draws=run_binds=full_binds=0;for(auto &x:stages_built)x=0;for(auto &x:hits)x=0;for(auto &x:misses)x=0;for(auto &x:stale)x=0;for(auto &x:stores)x=0;for(auto &x:bound_hist)x=0;}
+#endif
     if(mode==2){xbg_logf("NVN PERF stagesets-potential per_frame walks=%.1f changed=%.1f vs_same=%.1f tcs_same=%.1f tes_same=%.1f gs_same=%.1f ps_same=%.1f (a per-stage set would be kept for *_same)",walks/f,changed/f,same[0]/f,same[1]/f,same[2]/f,same[3]/f,same[4]/f);
         walks=changed=0;for(auto &x:same)x=0;}}}
 BindCache bind_cache;bool bind_cache_enabled=true;uint64_t binds_skipped=0;
@@ -8697,6 +8965,9 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
         const float bias[3]={bias_constant(),state.bias[2],state.bias[0]};   // constant, clamp, slope (vkCmdSetDepthBias order)
         if(all || memcmp(bc.bias,bias,12)){memcpy(bc.bias,bias,12);vkrec::CmdDyn(c.command,4,0,bias,3);++dynst::sets[4];}
         if(all){const float lw=1.0f;vkrec::CmdDyn(c.command,5,0,&lw,1);++dynst::sets[5];}}
+#ifdef DM_GAME_ETERNAL
+    if(stagesets::ps())stagesets::bind(bc,c.command,d);else   // [ETERNAL stagesets2] the changed run of the per-stage sets
+#endif
     {const uint32_t no=uint32_t(d.dynamic_offsets.size());
      if(bc.layout!=d.pipeline_layout || bc.set!=d.set || bc.noff!=no || no>32 || (no && memcmp(bc.off,d.dynamic_offsets.data(),no*4))){
         ++set_binds;set_bind_offsets+=no;
@@ -10014,7 +10285,7 @@ void apply(){
         else if(!strcmp(k,"DM_GFX_ZC_RACE")){zcubo::init();zcubo::race=n!=0;}
         else if(!strcmp(k,"DM_GFX_ZC_INDEX"))zc_index=n!=0;
         else if(!strcmp(k,"DM_GFX_SKIP_KEYS") || !strcmp(k,"DM_GFX_SKIP_RANGE")){std::string keys_v,range_v;ctl_env("DM_GFX_SKIP_KEYS",keys_v);ctl_env("DM_GFX_SKIP_RANGE",range_v);skipk::set(keys_v.c_str(),range_v.c_str());}
-        else if(!strcmp(k,"DM_GFX_STAGE_SETS")){stagesets::on();stagesets::mode=int(n);bind_cache_reset();note="applied, bind cache reset";}
+        else if(!strcmp(k,"DM_GFX_STAGE_SETS")){stagesets::on();if(stagesets::boot>=3 || n>=3)note="refused: mode 3 is boot-only (modules and layouts are made for it at load)";else{stagesets::mode=int(n);bind_cache_reset();note="applied, bind cache reset";}}   // [ETERNAL stagesets2]
         else if(!strcmp(k,"DM_GFX_CRUMBS")){crumbs::live(int(n));continue;}
         else if(!strcmp(k,"DM_GFX_CRUMBS_STALL_MS"))crumbs::stall_ms=unsigned(std::max(0ll,n));
         else note="taken by hle_nvn.c at the next acquire";   // DM_NVN_AHEAD(_MS)
