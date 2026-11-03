@@ -799,11 +799,14 @@ bool ab_enabled(){if(ab_period<=0)return true;ab_on=((std::chrono::steady_clock:
 // The ring is never resized: a packet larger than 1/8 of it (or with a pNext chain) is executed synchronously after a drain (fallbacks=).
 extern "C" unsigned dm_pin_mask(void) __attribute__((weak));   // vulkan_present.cpp: the cores the translator is pinned to (0 = none)
 extern "C" void dm_record_thread_register(int tid) __attribute__((weak));   // vulkan_present.cpp -> perf_android.c: the ADPF session may hold dm-record
+// [ETERNAL nx2b] DM_GFX_DYN_STATE: vkCmdSet* entry points behind the dynamic states (not among the vk_tramp exports: vkGetDeviceProcAddr at initialization)
+namespace dynst{void report(double f);PFN_vkCmdSetBlendConstants pblend=nullptr;PFN_vkCmdSetStencilCompareMask pcmp=nullptr;PFN_vkCmdSetStencilWriteMask pwr=nullptr;PFN_vkCmdSetStencilReference pref=nullptr;
+    PFN_vkCmdSetDepthBias pbias=nullptr;PFN_vkCmdSetLineWidth plw=nullptr;}
 namespace vkrec {
 int mode=0;bool on=false;   // on: the slot being recorded goes through packets (decided when a slot starts recording: A/B target recthread)
 enum Op:uint32_t{K_SKIP,K_BEGIN,K_END,K_SUBMIT,K_BARRIER,K_BEGIN_QUERY,K_END_QUERY,K_BEGIN_RP,K_END_RP,K_RESET_QP,K_TIMESTAMP,K_COPY_QP,K_COPY_BUF,
     K_COPY_B2I,K_COPY_I2B,K_COPY_IMG,K_BLIT,K_CLEAR_COLOR,K_CLEAR_DS,K_CLEAR_ATT,K_BIND_PIPE,K_BIND_SETS,K_VIEWPORT,K_SCISSOR,K_BIND_VB,K_BIND_IB,K_DRAW_IDX_IND,
-    K_DRAW_IND,K_DRAW_IDX,K_DRAW,K_DISPATCH,K_DISPATCH_IND,K_PUSH,K_RESOLVE,K_DRAW_IDX_IND_CNT,K_DRAW_IND_CNT,K_COND_BEGIN,K_COND_END,K_FILL_BUF,K_N};
+    K_DRAW_IND,K_DRAW_IDX,K_DRAW,K_DISPATCH,K_DISPATCH_IND,K_PUSH,K_RESOLVE,K_DRAW_IDX_IND_CNT,K_DRAW_IND_CNT,K_COND_BEGIN,K_COND_END,K_FILL_BUF,K_DYN,K_N};
 enum Why{W_SLOT,W_ALLOC,W_BIG,W_PNEXT,W_PRESENT,W_FINISH,W_SHUTDOWN,W_SPARSE,W_N};   // drains (NVN PERF rec sync_by=slot/alloc/big/pnext/present/finish/shutdown; [ETERNAL] sparse: zcv::flush, on the NVN PERF zcv line)
 struct Hdr{uint32_t op,bytes;VkCommandBuffer cmd;};   // bytes: the whole packet, a multiple of 16
 struct PQuery{VkQueryPool pool;uint32_t a,b;};struct PTimestamp{VkQueryPool pool;uint32_t stage,query;};
@@ -821,7 +824,8 @@ struct PDispatchInd{VkBuffer b;VkDeviceSize off;};struct PPush{VkPipelineLayout 
 struct PDrawCnt{void *pfn;VkBuffer b;VkDeviceSize off;VkBuffer cb;VkDeviceSize coff;uint32_t max,stride;};
 struct PSubmit{VkFence fence;uint64_t ticket;VkCommandBuffer cbs[2];uint32_t n,pad;};
 struct PCond{void *pfn;VkBuffer b;VkDeviceSize off;uint32_t flags,pad;};
-struct PFill{VkBuffer b;VkDeviceSize off,size;uint32_t data,pad;};   // [ETERNAL nx2b] vkCmdFillBuffer   // vkCmdBegin/EndConditionalRenderingEXT through the device function pointer (pfn)
+struct PFill{VkBuffer b;VkDeviceSize off,size;uint32_t data,pad;};   // [ETERNAL nx2b] vkCmdFillBuffer
+struct PDyn{uint32_t what,face;float f[4];};   // [ETERNAL nx2b] DM_GFX_DYN_STATE: 0 blend constants f[0..3], 1/2/3 stencil compare / write mask / reference (face, value in f[0]'s bits), 4 depth bias f = constant, clamp, slope, 5 line width f[0]   // vkCmdBegin/EndConditionalRenderingEXT through the device function pointer (pfn)
 static_assert(sizeof(Hdr)==16 && sizeof(PBarrier)%8==0 && sizeof(PBeginRP)%8==0 && sizeof(PCopyBuf)%8==0 && sizeof(PB2I)%8==0 && sizeof(PImg2)%8==0 && sizeof(PBindSets)%8==0 && sizeof(PCount2)%8==0,"vkrec payload alignment");
 uint8_t *ring=nullptr;uint64_t cap=0,mask=0;
 std::atomic<uint64_t> head{0},tail{0};   // byte positions, monotonic: published by the producer / executed by the consumer
@@ -891,6 +895,8 @@ void exec(const Hdr *h){
     case K_COND_BEGIN:{const PCond &q=*reinterpret_cast<const PCond*>(p);VkConditionalRenderingBeginInfoEXT bi{VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT};bi.buffer=q.b;bi.offset=q.off;bi.flags=q.flags;reinterpret_cast<PFN_vkCmdBeginConditionalRenderingEXT>(q.pfn)(c,&bi);break;}
     case K_COND_END:{const PCond &q=*reinterpret_cast<const PCond*>(p);reinterpret_cast<PFN_vkCmdEndConditionalRenderingEXT>(q.pfn)(c);break;}
     case K_FILL_BUF:{const PFill &q=*reinterpret_cast<const PFill*>(p);vkCmdFillBuffer(c,q.b,q.off,q.size,q.data);break;}
+    case K_DYN:{const PDyn &q=*reinterpret_cast<const PDyn*>(p);uint32_t u;memcpy(&u,q.f,4);switch(q.what){case 0:dynst::pblend(c,q.f);break;case 1:dynst::pcmp(c,q.face,u);break;case 2:dynst::pwr(c,q.face,u);break;
+        case 3:dynst::pref(c,q.face,u);break;case 4:dynst::pbias(c,q.f[0],q.f[1],q.f[2]);break;default:dynst::plw(c,q.f[0]);break;}break;}
     default:fail(Op(h->op),-1);break;}
 }
 // Executes every published packet on the calling thread (dm-record, or the producer in =2).
@@ -1088,6 +1094,10 @@ inline void CmdDrawIndirectCount(Op op,void *pfn,VkCommandBuffer c,VkBuffer b,Vk
 inline void CmdCondBegin(void *pfn,VkCommandBuffer c,VkBuffer b,VkDeviceSize off){Tm tm;PCond &q=*reinterpret_cast<PCond*>(alloc(K_COND_BEGIN,c,sizeof(PCond)));q.pfn=pfn;q.b=b;q.off=off;q.flags=0;q.pad=0;commit();}
 inline void CmdCondEnd(void *pfn,VkCommandBuffer c){Tm tm;PCond &q=*reinterpret_cast<PCond*>(alloc(K_COND_END,c,sizeof(PCond)));q.pfn=pfn;q.b=VK_NULL_HANDLE;q.off=0;q.flags=0;q.pad=0;commit();}
 // [ETERNAL nx2b] vkCmdFillBuffer (crumbs: GPU progress markers; vkCmdUpdateBuffer is not among the vk_tramp entry points).
+// [ETERNAL nx2b] DM_GFX_DYN_STATE: one dynamic-state set (PDyn::what) through the vkCmdSet* pointer dynst looked up
+inline void CmdDyn(VkCommandBuffer c,uint32_t what,uint32_t face,const float *f,uint32_t nf){Tm tm;
+    if(!on){uint32_t u;memcpy(&u,f,4);switch(what){case 0:dynst::pblend(c,f);break;case 1:dynst::pcmp(c,face,u);break;case 2:dynst::pwr(c,face,u);break;case 3:dynst::pref(c,face,u);break;case 4:dynst::pbias(c,f[0],f[1],f[2]);break;default:dynst::plw(c,f[0]);break;}return;}
+    PDyn &q=*reinterpret_cast<PDyn*>(alloc(K_DYN,c,sizeof(PDyn)));q.what=what;q.face=face;memset(q.f,0,sizeof q.f);memcpy(q.f,f,nf*4);commit();}
 inline void CmdFillBuffer(VkCommandBuffer c,VkBuffer b,VkDeviceSize off,VkDeviceSize size,uint32_t data){Tm tm;if(!on){vkCmdFillBuffer(c,b,off,size,data);return;}PFill &q=*reinterpret_cast<PFill*>(alloc(K_FILL_BUF,c,sizeof(PFill)));q.b=b;q.off=off;q.size=size;q.data=data;q.pad=0;commit();}
 #undef VKREC_DIRECT
 // NVN PERF rec, once per PERF window (f = frames, tf = frames timed by the CPU sampler); also reset at an A/B phase flip (window_reset).
@@ -1794,7 +1804,7 @@ void perf_frame(){
     // [ETERNAL gpu-sync] ring = fence waits for a slot to be reused (the "ring=ms/calls" of the sync line below, cleared there), depth is fixed at 2
     xbg_logf("NVN PERF ring depth=%u fence_wait_ms=%.2f waits=%.2f (DM_GFX_SLOTS)",ring_depth_note(),block_ns[SITE_RING]/1e6/f,block_calls[SITE_RING]/f);
     if(cond_ops || cond_draws || cond_left_open){xbg_logf("NVN PERF condrender mode=%d conditions=%.1f draws_inside=%.1f skipped=%.1f gpu=%.1f stale=%.1f stale_judged=%.1f left_open=%llu total_draws_inside=%llu",condr::mode,cond_ops/f,cond_draws/f,cond_skipped/f,cond_gpu/f,cond_stale/f,cond_stale_used/f,(unsigned long long)cond_left_open,(unsigned long long)cond_draws_total);cond_ops=cond_draws=cond_skipped=cond_gpu=cond_stale=cond_stale_used=0;}
-    crumbs::report_perf(f);skipk::report(f);   // [ETERNAL nx2b] NVN PERF crumbs / skip-keys
+    crumbs::report_perf(f);skipk::report(f);dynst::report(f);   // [ETERNAL nx2b] NVN PERF crumbs / skip-keys
     if(disp_lazy || disp_lazy_chain || disp_host_gated){xbg_logf("NVN PERF dispatch_lazy mode=%d lazy=%.1f chained_barrier=%.1f host_barrier_gated=%.1f",dispatch_lazy_mode(),disp_lazy/f,disp_lazy_chain/f,disp_host_gated/f);disp_lazy=disp_lazy_chain=disp_host_gated=0;}
     const double tf=perf_timed_frames?double(perf_timed_frames):1.0;   // parts and descriptor timers come from the timed frames only
     xbg_logf("NVN PERF v=1 sync=%d frames=%llu wall_ms=%.1f fps=%.2f submit_cpu_ms=%.2f present_cpu_ms=%.2f gpu_ms=%.2f gpu_samples=%llu submits=%.2f waits=%.2f sync_wb=%llu sync_rb=%llu sync_q=%llu ops=%.1f folded=%.1f passes=%.1f draws=%.1f dispatches=%.1f why=w%llu/p%llu/a%llu(%llu,%llu,%llu,%llu,%llu,%llu|%llu,%llu,%llu,%llu)/c%llu/f%llu/s%llu views=%llu snap_hit=%llu snap_miss=%llu snap_mb=%.1f arena_peak_mb=%.1f pipelines=%zu layouts=%zu samplers=%zu passes=%zu images=%zu host_segments=%zu host_mb=%.1f",
@@ -4583,6 +4593,7 @@ struct PipeMemoKey{const void *shader[5];const void *layout,*pass_def;VkRenderPa
     uint8_t stencil[offsetof(State,copy_stride)-offsetof(State,blend_color)];      // blend_color, bias, stencil compare / write / reference
     uint8_t tail[offsetof(State,count_samples)-offsetof(State,patch_size)];};      // patch_size, bounds, restart, depth_clamp, rast_discard, restart_eff
 PipeMemoKey pipe_memo_key,pipe_memo_next;VkPipeline pipe_memo_pipeline=VK_NULL_HANDLE;bool pipe_memo=false;uint64_t pipe_memo_hits=0,pipe_memo_misses=0;
+int dyn_state_mode(){static const int v=[]{const char *e=getenv("DM_GFX_DYN_STATE");const int x=e && *e?int(strtol(e,nullptr,0))&3:0;xbg_logf("NVN DM_GFX_DYN_STATE=%d (0x1 blend constants / stencil masks + references / depth bias / line width dynamic, warm list vk-pipeline-list-dyn1.bin; 0x2 POD pipeline map before the CreateInfo build)",x);return x;}();return v;}   // [ETERNAL nx2b] see namespace dynst
 // [ETERNAL] DM_GFX_DRAW_FAST (default 1, behaviour-preserving): draw() checks the pipeline memo before building the CreateInfo structs (draw(), 'fast block'); pipe_draw_fast_hits = draws that skipped them.
 uint64_t pipe_draw_fast_hits=0;
 bool draw_fast_enabled(){static const bool v=[]{const char *e=getenv("DM_GFX_DRAW_FAST");const bool on=!e || atoi(e)!=0;xbg_logf("NVN DM_GFX_DRAW_FAST=%d (pipeline memo checked before the CreateInfo build; provenance_draw once per draw)",int(on));return on;}();return v;}
@@ -4590,6 +4601,32 @@ void pipe_memo_fill(PipeMemoKey &k,const void *layout,const void *pass_def,VkRen
     memset(&k,0,sizeof k);for(unsigned i=0;i<5;i++)k.shader[i]=state.shader[i];k.layout=layout;k.pass_def=pass_def;k.pass=pass;k.pipeline_layout=pipeline_layout;k.prim=prim;k.samples=uint32_t(samples);
     k.rt_n=uint32_t(state.rt.n);k.colors=colors;k.depth=state.rt.depth!=nullptr;k.depth_format=state.rt.depth?uint32_t(state.rt.depth->d.format):0;
     const uint8_t *b=reinterpret_cast<const uint8_t*>(&state);memcpy(k.fixed,b+offsetof(State,attrib),sizeof k.fixed);memcpy(k.stencil,b+offsetof(State,blend_color),sizeof k.stencil);memcpy(k.tail,b+offsetof(State,patch_size),sizeof k.tail);
+    if(dyn_state_mode()&1)memset(k.stencil,0,sizeof k.stencil);   // [ETERNAL nx2b] DM_GFX_DYN_STATE: blend constants, depth bias values and stencil masks / references are dynamic, not pipeline state
+}
+// [ETERNAL nx2b] DM_GFX_DYN_STATE (default 0, read at initialization; nx2android gfx_vk_exec.c, commit 8134ef7, MIT). Bit 0x1: blend constants, stencil compare /
+// write masks and references, depth bias (constant, clamp, slope) and line width are dynamic states (VK_DYNAMIC_STATE_*), so pipelines that differed only in those
+// values are one pipeline: the CreateInfo carries canonical zeros (line width 1) and the previous-draw memo key leaves the blend_color..stencil_ref slice out; draw()
+// sets the values after the pipeline bind, through the bind cache (only when changed, all of them again in a new command buffer or after a pipeline bind that had
+// them static: MaskedClear resets the bind cache). The depth bias enable stays static, and the constant keeps the DM_GFX_HOLES_FIX 0x10 EQUAL -> GEQUAL units
+// (bias_constant). Warm-up records carry the dynamic list, so their keys differ anyway; the list file is vk-pipeline-list-dyn1.bin with the bit (list_path):
+// the old list stays intact for runs without it. Bit 0x2: a map from the flat POD memo key (PipeMemoKey: shader / layout / pass identities + raw state slices, bytes
+// compared) to its pipeline, looked up before any CreateInfo work when the previous draw's key differs (A B A B pipelines); entries go wherever pipeline_fast
+// entries go (eviction, cache clears). NVN PERF dynstate line.
+struct PodHash{size_t operator()(const PipeMemoKey &k)const{const uint8_t *b=reinterpret_cast<const uint8_t*>(&k);uint64_t h=1469598103934665603ull,w;size_t i=0;for(;i+8<=sizeof k;i+=8){memcpy(&w,b+i,8);h=(h^w)*1099511628211ull;}for(;i<sizeof k;i++)h=(h^b[i])*1099511628211ull;return size_t(h^(h>>29));}};
+struct PodEq{bool operator()(const PipeMemoKey &a,const PipeMemoKey &b)const{return !memcmp(&a,&b,sizeof a);}};
+namespace dynst {
+std::unordered_map<PipeMemoKey,VkPipeline,PodHash,PodEq> pod;uint64_t pod_hits=0,pod_misses=0,pod_stores=0,sets[6]={};
+void pod_clear(){pod.clear();}
+void pod_erase(VkPipeline old){for(auto f=pod.begin();f!=pod.end();)if(f->second==old)f=pod.erase(f);else ++f;}
+void init(){
+    if(!(dyn_state_mode()&1))return;
+    pblend=(PFN_vkCmdSetBlendConstants)vkGetDeviceProcAddr(cfg.device,"vkCmdSetBlendConstants");pcmp=(PFN_vkCmdSetStencilCompareMask)vkGetDeviceProcAddr(cfg.device,"vkCmdSetStencilCompareMask");
+    pwr=(PFN_vkCmdSetStencilWriteMask)vkGetDeviceProcAddr(cfg.device,"vkCmdSetStencilWriteMask");pref=(PFN_vkCmdSetStencilReference)vkGetDeviceProcAddr(cfg.device,"vkCmdSetStencilReference");
+    pbias=(PFN_vkCmdSetDepthBias)vkGetDeviceProcAddr(cfg.device,"vkCmdSetDepthBias");plw=(PFN_vkCmdSetLineWidth)vkGetDeviceProcAddr(cfg.device,"vkCmdSetLineWidth");
+    need(pblend && pcmp && pwr && pref && pbias && plw,"DM_GFX_DYN_STATE: vkCmdSet* entry points missing");
+}
+void report(double f){if(!dyn_state_mode())return;xbg_logf("NVN PERF dynstate mode=%d per_frame pod_hits=%.1f pod_misses=%.1f pod_stores=%.1f pod_size=%zu sets blend=%.1f cmp=%.1f wr=%.1f ref=%.1f bias=%.1f lw=%.1f",
+    dyn_state_mode(),pod_hits/f,pod_misses/f,pod_stores/f,pod.size(),sets[0]/f,sets[1]/f,sets[2]/f,sets[3]/f,sets[4]/f,sets[5]/f);pod_hits=pod_misses=pod_stores=0;for(auto &x:sets)x=0;}
 }
 // [ETERNAL warmlibs] strict=false (the warm-up's prebuilt shaders, DM_GFX_WARM_SHADERS): false instead of a fatal error, so a listed shader this
 // device cannot run (a seed from another device) is not prebuilt and fails, as before, only when the game really binds it.
@@ -5170,7 +5207,7 @@ std::vector<std::string> sh_pending;void emit_shaders();   // translation thread
 struct Prep{int state=0;std::unique_ptr<Shader> sh;};   // 0 building, 1 ready, 2 failed / taken / claimed by the translation thread
 std::mutex pmu;std::condition_variable pcv;std::unordered_map<std::string,Prep> prepared;   // pmu: never held while building
 std::string base_key(const std::string &k){return k.size()>3 && !k.compare(k.size()-3,3,"!np")?k.substr(0,k.size()-3):k;}
-std::string list_path(){std::string dir=cfg.shader_directory;size_t cut=dir.find_last_of('/');return (cut==std::string::npos?dir:dir.substr(0,cut))+"/vk-pipeline-list.bin";}
+std::string list_path(){std::string dir=cfg.shader_directory;size_t cut=dir.find_last_of('/');return (cut==std::string::npos?dir:dir.substr(0,cut))+((dyn_state_mode()&1)?"/vk-pipeline-list-dyn1.bin":"/vk-pipeline-list.bin");}   // [ETERNAL nx2b] DM_GFX_DYN_STATE 0x1: records with the dynamic list in a list of their own (the versioned key)
 void record(const VkGraphicsPipelineCreateInfo &ci,const XbgPipelineKey &key){
     std::string bytes(reinterpret_cast<const char*>(key.words),size_t(key.count)*4);
     std::vector<std::string> keys;{std::lock_guard<std::mutex> l(mu);if(!known.insert(bytes).second)return;
@@ -5681,11 +5718,11 @@ if(pipe_stats && !pstat_env)pstat_log(out.pipeline);uint64_t dt=timing_clock()-t
         // All prior draws/dispatches waited their fence. This lookup occurs
         // before binding the current pipeline; no retained entry is in flight.
         auto oldest=std::min_element(pipeline_objects.begin(),pipeline_objects.end(),[](const auto &a,const auto &b){return a.second.last_used<b.second.last_used;});
-        {VkPipeline old=oldest->second.pipeline;retire_handle([old]{vkDestroyPipeline(cfg.device,old,nullptr);});for(auto f=pipeline_fast.begin();f!=pipeline_fast.end();)if(f->second==old)f=pipeline_fast.erase(f);else ++f;pipe_memo_valid=false;}pipeline_objects.erase(oldest);++pipeline_counts.evictions;
+        {VkPipeline old=oldest->second.pipeline;retire_handle([old]{vkDestroyPipeline(cfg.device,old,nullptr);});for(auto f=pipeline_fast.begin();f!=pipeline_fast.end();)if(f->second==old)f=pipeline_fast.erase(f);else ++f;dynst::pod_erase(old);pipe_memo_valid=false;}pipeline_objects.erase(oldest);++pipeline_counts.evictions;
     }
     pipeline_objects.emplace(std::string(bytes),PipelineEntry{out.pipeline,++pipeline_tick});
 }
-void clear_pipeline_objects(){for(auto &p:pipeline_objects)vkDestroyPipeline(cfg.device,p.second.pipeline,nullptr);pipeline_objects.clear();pipeline_fast.clear();pipe_memo_valid=false;}
+void clear_pipeline_objects(){for(auto &p:pipeline_objects)vkDestroyPipeline(cfg.device,p.second.pipeline,nullptr);pipeline_objects.clear();pipeline_fast.clear();dynst::pod_clear();pipe_memo_valid=false;}
 struct PipelineDefinition {
     std::vector<uint32_t> words;bool valid=false;
     void assign(const XbgPipelineKey &k,bool ok){valid=ok && k.valid;if(valid)words.assign(k.words,k.words+k.count);}
@@ -5758,7 +5795,7 @@ void clear_descriptor_caches(){
 #ifdef DM_GAME_ETERNAL
     bindless::invalidate();   // its samplers die with sampler_cache below
 #endif
-    sampler_fast.clear();pipeline_fast.clear();pipe_memo_valid=false;
+    sampler_fast.clear();pipeline_fast.clear();dynst::pod_clear();pipe_memo_valid=false;
     for(auto &l:layout_cache){if(l.second.tmpl)vkDestroyDescriptorUpdateTemplate(cfg.device,l.second.tmpl,nullptr);vkDestroyPipelineLayout(cfg.device,l.second.pipeline_layout,nullptr);vkDestroyDescriptorSetLayout(cfg.device,l.second.layout,nullptr);}layout_cache.clear();shader_layouts.clear();
     for(auto &x:sampler_cache)vkDestroySampler(cfg.device,x.second,nullptr);sampler_cache.clear();
     static_arena.release();support_static.clear();zero_ssbo_static=Buffer{};
@@ -7921,6 +7958,13 @@ void lazy_clear_begin(Pass &p,VkCommandBuffer cmd){
 inline int holes_fix(){static const int v=[]{const char *e=getenv("DM_GFX_HOLES_FIX");const int x=e?int(strtol(e,nullptr,0)):0;xbg_logf("NVN DM_GFX_HOLES_FIX=%#x (bit 1 0x1: depth bias enable follows the polygon mode's own offset bit; 0x2: A2C off on 1-sample passes; 0x4: GS-bypass replay keeps instances / base instance; 0x8: GS-bypass keeps every list of a slot per depth image; 0x10: EQUAL -> GEQUAL + DM_GFX_EQUAL_BIAS units)",x);return x;}();return v;}
 inline bool bias_effective(){const uint32_t e=state.poly.offset_en;if(!(holes_fix()&1))return e!=0;return (e&(state.poly.mode==2?4u:state.poly.mode==1?2u:1u))!=0;}
 // [ETERNAL fix2/holes] Bits 2..5 of DM_GFX_HOLES_FIX (default 0). 0x2: alpha-to-coverage is ignored on single-sample passes (Maxwell does nothing with A2C without multisampling; Vulkan applies it with 1 sample, so a shading draw whose PS alpha is 0 / arbitrary data loses coverage while the pre-pass wrote the depth). 0x4: the GS-bypass replay draws with the pre-pass draw's instance count and base instance (it forced 1 / 0). 0x8: the GS-bypass keeps every distinct list written to one record slot in the frame and replays those recorded on the consumer's depth image (only the last draw's list survived). 0x10: EQUAL -> GREATER_OR_EQUAL plus DM_GFX_EQUAL_BIAS (default 4) depth-bias units toward the camera: a shading position a few ulps farther than the pre-pass still passes (DM_GFX_EQUAL_RELAX=1 alone passes only the nearer / equal ones).
+int equal_relax(){static const int v=[]{const char *e=getenv("DM_GFX_EQUAL_RELAX");const int v=e?atoi(e):0;if(v)xbg_logf("NVN DM_GFX_EQUAL_RELAX=%d: depth EQUAL -> %s",v,v==1?"GREATER_OR_EQUAL":"LESS_OR_EQUAL");return v;}();return v;}   // draw(); [ETERNAL nx2b] a function: bias_constant needs it too
+inline int equal_bias_units();
+// [ETERNAL nx2b] DM_GFX_DYN_STATE: the depth bias constant draw() puts into the rasterization state, as a value of its own (the dynamic set): NVN polygon offset units
+// (x256 on the X8_D24 stand-in of D16) plus DM_GFX_HOLES_FIX 0x10's EQUAL -> GEQUAL units (that fix also forces the static enable)
+inline float bias_scale(){return state.rt.depth && state.rt.depth->d.format==0x32 && depth16_as_d24?256.0f:1.0f;}
+inline bool holes_eq_bias(){return (holes_fix()&0x10) && equal_relax()!=2 && state.ds.dt && VkCompareOp(state.ds.df-1)==VK_COMPARE_OP_EQUAL;}
+inline float bias_constant(){return state.bias[1]*bias_scale()+(holes_eq_bias()?float(equal_bias_units())*bias_scale():0.0f);}
 inline int equal_bias_units(){static const int v=[]{const char *e=getenv("DM_GFX_EQUAL_BIAS");const int x=e?atoi(e):4;if(holes_fix()&0x10)xbg_logf("NVN DM_GFX_EQUAL_BIAS=%d depth-bias units (DM_GFX_HOLES_FIX 0x10)",x);return x;}();return v;}
 // [ETERNAL fix2/holes] DM_GFX_HOLES_DIAG (default 0; 1 = count, 2 = also log): every EQUAL-test draw is compared with the depth-only draws of the same frame on the same depth image (polygon mode, cull, front face, bias, clamp, discard, depth bounds, viewport, scissor). A shading draw whose state equals no depth-only draw is counted per differing field (NVN PERF holes eq_nomatch[..]) and logged with the closest pre-pass state. Observation only.
 struct HolesSig{uint32_t mode,cull,front,bias_en,clamp,discard,bounds;float bias[3],vp[6];int32_t sc[4];uint32_t dlo,dhi;};
@@ -7995,7 +8039,8 @@ VkStencilOpState stencil(bool back){VkStencilOpState s{};s.failOp=VkStencilOp((b
 struct BindCache{VkCommandBuffer cmd=VK_NULL_HANDLE;VkPipeline pipe=VK_NULL_HANDLE;VkPipelineLayout layout=VK_NULL_HANDLE;VkDescriptorSet set=VK_NULL_HANDLE;
     uint32_t noff=UINT32_MAX,off[32]{};bool has_vp=false,has_sc=false;VkViewport vp{};VkRect2D sc{};VkBuffer vb[16]{};VkDeviceSize vbo[16]{};
     VkBuffer ib=VK_NULL_HANDLE;VkDeviceSize ibo=0;VkIndexType it=VK_INDEX_TYPE_MAX_ENUM;
-    VkPipelineLayout bl=VK_NULL_HANDLE;VkDescriptorSet set1=VK_NULL_HANDLE;};   // [ETERNAL nx2a] DM_GFX_STAGE_SETS: the layout of the last set bind and the set 1 it left bound (any bind)
+    VkPipelineLayout bl=VK_NULL_HANDLE;VkDescriptorSet set1=VK_NULL_HANDLE;
+    bool dyn=false;float blend[4]{},bias[3]{};uint32_t cmp[2]{},wr[2]{},ref[2]{};};   // [ETERNAL nx2b] DM_GFX_DYN_STATE: the dynamic values set in this command buffer (dyn: any set yet)   // [ETERNAL nx2a] DM_GFX_STAGE_SETS: the layout of the last set bind and the set 1 it left bound (any bind)
 // [ETERNAL nx2a] DM_GFX_STAGE_SETS (default 0; nx2android DM_VK_SETSPLIT, gfx_vk_exec.c, MIT). Stage 1 of per-stage descriptor sets: a draw rebinds only the
 // sets that changed. Today that is set 0 (the draw's own) against set 1 (the slot's bindless mirror): every set-0 change rebound both. Binding set 0 with the
 // same pipeline layout leaves set 1 bound (layouts compatible for set 0 disturb no higher set), so while bl and set1 match, set 0 is bound alone.
@@ -8415,18 +8460,21 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
     // [ETERNAL] DM_GFX_DRAW_FAST fast block: the pipeline memo's key is raw state (pipe_memo_fill) + the layout / pass handles, all known here. Equal to the previous draw's key =
     // the pipeline of the previous draw, so the ~12 CreateInfo structs (attribute loop with format_properties, blend conversion, depth-stencil, ...) are never built: only restart_eff
     // (a key field) and the vertex binding list (the vertex-buffer snapshots below) are computed. Same inputs, same pipeline as the slow path's own memo check; capture runs keep the slow path (it logs).
-    if(draw_fast && pipe_memo && pipe_memo_valid && pipeline_fast_enabled && !capture.active && !ab_off("pipefast") && !ab_off("pipememo") && d.entry->definition.valid && p.definition->valid){
+    if(draw_fast && pipe_memo && (pipe_memo_valid || (dyn_state_mode()&2)) && pipeline_fast_enabled && !capture.active && !ab_off("pipefast") && !ab_off("pipememo") && d.entry->definition.valid && p.definition->valid){
         {const VkPrimitiveTopology t=topology(prim);uint32_t re=0;
          if(state.restart.on && indexed && (t==VK_PRIMITIVE_TOPOLOGY_LINE_STRIP || t==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP || t==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN || t==VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY || t==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY))
              re=state.restart.index==(indexed->itype==0?0xffu:indexed->itype==1?0xffffu:0xffffffffu)?1u:0u;
          state.restart_eff=re;}
         pipe_memo_fill(pipe_memo_next,&d.entry->definition,p.definition,p.pass,d.pipeline_layout,prim,p.samples,active_colors);
-        if(!memcmp(&pipe_memo_next,&pipe_memo_key,sizeof pipe_memo_next)){
+        VkPipeline hit_pipe=pipe_memo_valid && !memcmp(&pipe_memo_next,&pipe_memo_key,sizeof pipe_memo_next)?pipe_memo_pipeline:VK_NULL_HANDLE;bool pod_hit=false;
+        if(!hit_pipe && (dyn_state_mode()&2)){auto f=dynst::pod.find(pipe_memo_next);if(f!=dynst::pod.end()){hit_pipe=f->second;pod_hit=true;++dynst::pod_hits;}else ++dynst::pod_misses;}   // [ETERNAL nx2b] DM_GFX_DYN_STATE 0x2
+        if(hit_pipe){
             bool ok=true;for(size_t input=0;input<state.shader[0]->inputs.size() && ok;input++){
                 const uint32_t loc=state.shader[0]->inputs[input];va_st a;if(loc>=16){ok=false;break;}memcpy(&a,&state.attrib[loc],4);
                 if(!a.fmt){if(zero_binding<0)zero_binding=xbg_vertex_zero_binding(state.attrib,state.shader[0]->inputs.data(),state.shader[0]->inputs.size());if(zero_binding<0 || zero_binding>=16){ok=false;break;}binding_slots[zero_binding]={uint32_t(zero_binding),0,VK_VERTEX_INPUT_RATE_VERTEX};binding_used|=1u<<zero_binding;}
                 else{if(a.stream>=16){ok=false;break;}binding_slots[a.stream]={a.stream,state.stream[a.stream].stride,state.stream[a.stream].divisor?VK_VERTEX_INPUT_RATE_INSTANCE:VK_VERTEX_INPUT_RATE_VERTEX};binding_used|=1u<<a.stream;}}
-            if(ok){bindings.clear();for(uint32_t i=0;i<16;i++)if(binding_used&(1u<<i))bindings.push_back(binding_slots[i]);pipeline.pipeline=pipe_memo_pipeline;++pipe_memo_hits;++pipe_draw_fast_hits;fast_hit=true;}
+            if(ok){bindings.clear();for(uint32_t i=0;i<16;i++)if(binding_used&(1u<<i))bindings.push_back(binding_slots[i]);pipeline.pipeline=hit_pipe;++pipe_memo_hits;++pipe_draw_fast_hits;fast_hit=true;
+                if(pod_hit){pipe_memo_key=pipe_memo_next;pipe_memo_pipeline=hit_pipe;pipe_memo_valid=true;}}
             else{zero_binding=-1;binding_used=0;}}}
     if(fast_hit)DRAW_MARK(3);   // [perf4] fast path: sections 2-3 end here (the slow path marks after ci)
     static std::vector<VkVertexInputAttributeDescription> attributes;if(!fast_hit){build_stages();attributes.clear();
@@ -8466,7 +8514,7 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
     // [ETERNAL] DM_GFX_EQUAL_RELAX (A/B, default 0): the shading passes test EQUAL against the depth pre-pass; with the culling GS
     // dropped (DM_GFX_GSCULL_BYPASS >= 2) the pre-pass depth comes from a different vertex path and may not match bit for bit
     // (holes showing the sky). 1 = EQUAL -> GREATER_OR_EQUAL (reverse Z), 2 = EQUAL -> LESS_OR_EQUAL.
-    {static const int relax=[]{const char *e=getenv("DM_GFX_EQUAL_RELAX");const int v=e?atoi(e):0;if(v)xbg_logf("NVN DM_GFX_EQUAL_RELAX=%d: depth EQUAL -> %s",v,v==1?"GREATER_OR_EQUAL":"LESS_OR_EQUAL");return v;}();
+    {const int relax=equal_relax();
      if((holes_fix()&0x10) && relax!=2 && ds.depthTestEnable && ds.depthCompareOp==VK_COMPARE_OP_EQUAL){ds.depthCompareOp=VK_COMPARE_OP_GREATER_OR_EQUAL;rs.depthBiasEnable=VK_TRUE;rs.depthBiasConstantFactor+=float(equal_bias_units())*(state.rt.depth && state.rt.depth->d.format==0x32 && depth16_as_d24?256.0f:1.0f);++holes_dx::eq_bias;}   /* [ETERNAL fix2/holes] DM_GFX_HOLES_FIX 0x10: EQUAL -> GEQUAL with a few units of bias toward the camera (reverse Z) */
      if(relax && ds.depthTestEnable && ds.depthCompareOp==VK_COMPARE_OP_EQUAL)ds.depthCompareOp=relax==1?VK_COMPARE_OP_GREATER_OR_EQUAL:VK_COMPARE_OP_LESS_OR_EQUAL;}ds.stencilTestEnable=state.ds.st;ds.front=stencil(false);ds.back=stencil(true);ds.depthBoundsTestEnable=state.bounds.enable;ds.minDepthBounds=state.bounds.minimum;ds.maxDepthBounds=state.bounds.maximum;need(!ds.depthBoundsTestEnable || cfg.enabled_core.depthBounds,"Depth bounds feature disabled");
 #ifdef DM_GAME_DOOM
@@ -8477,7 +8525,9 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
     need(!(ds.depthTestEnable || ds.stencilTestEnable) || state.rt.depth,"Depth/stencil state requires attachment");
     static std::vector<VkPipelineColorBlendAttachmentState> attachments;attachments.assign(size_t(state.rt.n),VkPipelineColorBlendAttachmentState{});for(int i=0;i<state.rt.n;i++){const blend_st &b=state.blend[i];xbg_draw2d convert{};need(xbg_2d_blend_from_nvn(&convert,(state.color.blend_en>>i)&1,b.src_rgb,b.dst_rgb,b.src_a,b.dst_a,b.eq_rgb,b.eq_a,(state.mask.mask>>(4*i))&15)==0,"Unsupported blend state");attachments[i]=convert.blend;}
     VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};blend.attachmentCount=attachments.size();blend.pAttachments=attachments.data();memcpy(blend.blendConstants,state.blend_color,16);need(state.color.logic_op==3,"Non-copy logic operation unsupported");
-    VkDynamicState dynamic[]={VK_DYNAMIC_STATE_VIEWPORT,VK_DYNAMIC_STATE_SCISSOR};VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};dy.dynamicStateCount=2;dy.pDynamicStates=dynamic;
+    VkDynamicState dynamic[]={VK_DYNAMIC_STATE_VIEWPORT,VK_DYNAMIC_STATE_SCISSOR,VK_DYNAMIC_STATE_BLEND_CONSTANTS,VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,VK_DYNAMIC_STATE_STENCIL_REFERENCE,VK_DYNAMIC_STATE_DEPTH_BIAS,VK_DYNAMIC_STATE_LINE_WIDTH};VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};dy.dynamicStateCount=2;dy.pDynamicStates=dynamic;
+    if(dyn_state_mode()&1){dy.dynamicStateCount=8;memset(blend.blendConstants,0,16);rs.depthBiasConstantFactor=rs.depthBiasClamp=rs.depthBiasSlopeFactor=0;rs.lineWidth=1;   // [ETERNAL nx2b] DM_GFX_DYN_STATE: canonical values, set per draw after the bind
+        for(VkStencilOpState *so:{&ds.front,&ds.back})so->compareMask=so->writeMask=so->reference=0;}
     VkPipelineTessellationStateCreateInfo tess{VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO};tess.patchControlPoints=state.patch_size;need((state.shader[1]!=nullptr)==(state.shader[2]!=nullptr),"Incomplete tessellation shader pair");
     VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};ci.stageCount=stages.size();ci.pStages=stages.data();ci.pVertexInputState=&vi;ci.pInputAssemblyState=&ia;ci.pViewportState=&vp;ci.pRasterizationState=&rs;ci.pMultisampleState=&ms;ci.pDepthStencilState=&ds;ci.pColorBlendState=&blend;ci.pDynamicState=&dy;ci.pTessellationState=state.shader[1]?&tess:nullptr;ci.layout=d.pipeline_layout;ci.renderPass=p.pass;
     DRAW_MARK(3);   // [perf4] section boundary (DM_GFX_DRAW_PROFILE): time since the previous mark goes to section 3-1
@@ -8491,7 +8541,8 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
             if(xbg_graphics_pipeline_key(fkey,ci,{ids,2,true},{ids+2,2,true})){fast.assign(fkey.words,fkey.words+fkey.count);auto f=pipeline_fast.find(fast);if(f!=pipeline_fast.end()){pipeline.pipeline=f->second;++pipeline_fast_hits;}}else use_fast=false;}
         if(!pipeline.pipeline){XbgPipelineKey key;bool cacheable=xbg_graphics_pipeline_key(key,ci,d.entry->definition.view(),p.definition->view());pipeline_lookup(pipeline,key,cacheable,&ci,nullptr,async_skippable(attachments,ds));
             if(use_fast && cacheable && !pipeline.transient)pipeline_fast.emplace(fast,pipeline.pipeline);}
-        if(memo && use_fast && pipeline.pipeline && !pipeline.transient){pipe_memo_key=pipe_memo_next;pipe_memo_pipeline=pipeline.pipeline;pipe_memo_valid=true;}}
+        if(memo && use_fast && pipeline.pipeline && !pipeline.transient){pipe_memo_key=pipe_memo_next;pipe_memo_pipeline=pipeline.pipeline;pipe_memo_valid=true;
+            if(dyn_state_mode()&2){dynst::pod[pipe_memo_next]=pipeline.pipeline;++dynst::pod_stores;}}}   // [ETERNAL nx2b] DM_GFX_DYN_STATE 0x2
     }   // [ETERNAL] !fast_hit
     // gfx-async-pipelines: this draw is skipped while its pipeline builds in the background
     if(!pipeline.pipeline)return;holes_diag_note(active_colors);   /* [ETERNAL fix2/holes] DM_GFX_HOLES_DIAG */
@@ -8550,6 +8601,17 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
     if(new_run){end_occlusion_query();begin_occlusion_query(c.command,occlusion,occlusion_index);}
     BindCache &bc=bind_cache;if(!bind_cache_enabled || bc.cmd!=c.command || pipeline.transient){bc=BindCache{};bc.cmd=c.command;}
     if(bc.pipe!=pipeline.pipeline){vkrec::CmdBindPipeline(c.command,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline.pipeline);bc.pipe=pipeline.pipeline;}else ++binds_skipped;
+    if(dyn_state_mode()&1){   // [ETERNAL nx2b] DM_GFX_DYN_STATE: the dynamic values this draw's state asks for, when they differ from what this command buffer holds
+        const bool all=!bc.dyn;bc.dyn=true;
+        if(all || memcmp(bc.blend,state.blend_color,16)){memcpy(bc.blend,state.blend_color,16);vkrec::CmdDyn(c.command,0,0,state.blend_color,4);++dynst::sets[0];}
+        const uint32_t *src[3]={state.stencil_compare,state.stencil_write,state.stencil_ref};uint32_t *dst[3]={bc.cmp,bc.wr,bc.ref};
+        for(unsigned w=0;w<3;w++){const bool f=all || dst[w][0]!=src[w][0],b=all || dst[w][1]!=src[w][1];if(!f && !b)continue;
+            if(f && b && src[w][0]==src[w][1]){float v;memcpy(&v,&src[w][0],4);vkrec::CmdDyn(c.command,1+w,VK_STENCIL_FACE_FRONT_AND_BACK,&v,1);}
+            else{if(f){float v;memcpy(&v,&src[w][0],4);vkrec::CmdDyn(c.command,1+w,VK_STENCIL_FACE_FRONT_BIT,&v,1);}if(b){float v;memcpy(&v,&src[w][1],4);vkrec::CmdDyn(c.command,1+w,VK_STENCIL_FACE_BACK_BIT,&v,1);}}
+            dst[w][0]=src[w][0];dst[w][1]=src[w][1];++dynst::sets[1+w];}
+        const float bias[3]={bias_constant(),state.bias[2],state.bias[0]};   // constant, clamp, slope (vkCmdSetDepthBias order)
+        if(all || memcmp(bc.bias,bias,12)){memcpy(bc.bias,bias,12);vkrec::CmdDyn(c.command,4,0,bias,3);++dynst::sets[4];}
+        if(all){const float lw=1.0f;vkrec::CmdDyn(c.command,5,0,&lw,1);++dynst::sets[5];}}
     {const uint32_t no=uint32_t(d.dynamic_offsets.size());
      if(bc.layout!=d.pipeline_layout || bc.set!=d.set || bc.noff!=no || no>32 || (no && memcmp(bc.off,d.dynamic_offsets.data(),no*4))){
         ++set_binds;set_bind_offsets+=no;
@@ -9612,6 +9674,7 @@ extern "C" int xbg_game_initialize(const xbg_game_config *c,char *error,size_t b
      xbg_logf("NVN gpu-ports (DOOM 2016): ldc_canon=%d f2i_notrunc=%d no_psize=%d lazy_clear=%d (markers gfx-ldc-canon / gfx-f2i-notrunc / gfx-no-psize / gfx-lazy-clear; DM_GFX_NAN_SAT is logged by the first shader rewrite)",int(ldc_canon),int(f2i_notrunc),int(no_psize),int(lazy_clear_on));
      {FILE *q=fopen((base+"/gfx-shader-reuse").c_str(),"rb");shader_reuse=0;if(q){int c=fgetc(q);shader_reuse=c=='0'?0:c=='2'?2:1;fclose(q);}else if(const char *e=getenv("DM_GFX_SHADER_REUSE"))shader_reuse=atoi(e);
       warm::keep_rewritten=shader_reuse!=0;xbg_logf("NVN shader loads take the warm-up's rewritten SPIR-V=%d (marker gfx-shader-reuse; 2 also rewrites and compares)",shader_reuse);}}
+    (void)dyn_state_mode();dynst::init();   // [ETERNAL nx2b] DM_GFX_DYN_STATE: before warm::start (its list file follows the mode)
     xbg_module_id_hook=warm::module_id;{std::string lp=warm::list_path();FILE *nw=fopen((lp.substr(0,lp.find_last_of('/'))+"/gfx-no-warm").c_str(),"rb");warm::enabled=!nw;if(nw)fclose(nw);}warm::start();
     crumbs::init();skipk::init();ctl::start();   // [ETERNAL nx2b] DM_GFX_CRUMBS / DM_GFX_SKIP_KEYS (the device exists) / DM_CTL
     wtrack::enabled=false;memogen_clear();state=State{};state.color.logic_op=3;state.color.alpha_func=8;for(unsigned i=0;i<8;i++)state.blend[i]={i,2,1,2,1,1,1};stats.reset();timing=XbgCpuTiming(timing_clock);++timing_gen;pipeline_counts={};pipeline_before={};pipeline_tick=0;timing_active=false;timing_first=timing_last=0;live_profile_used=false;descriptor_detail=false;descriptor_timing=XbgDescriptorTiming{};descriptor_root=nullptr;draw_detail=false;draw_timing=XbgDrawTiming{};draw_root=nullptr;completed=0;last_attachment_trace=UINT64_MAX;sampler_mirror_clamp_enabled=VK_FALSE;sampler_minmax_enabled=VK_FALSE;failed=false;error_text[0]=0;initialized=true;
