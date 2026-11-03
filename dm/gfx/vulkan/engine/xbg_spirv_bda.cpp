@@ -11,7 +11,15 @@
 //     in = idx < limit_words;  p = in ? base + idx * 4 : oob;   load / store / atomic through p (PhysicalStorageBuffer)
 // so an access past the limit (the chunk end, or the old cap in DM_GFX_BDA_LIMIT=cap) lands in a scratch slot instead of
 // faulting the GPU (a physical pointer has no robustBufferAccess), and mode 2 counts those accesses per (shader, binding) in
-// that slot: the diagnostic for writes the 256 KiB cap used to hide. Only the exact translator form is converted:
+// that slot: the diagnostic for writes the 256 KiB cap used to hide.
+// [ETERNAL zcfix] An out-of-range LOAD returns 0 (OpSelect after it), as robustBufferAccess2 and NVN's zero pages do: the scratch word it
+// reads is what any shader's out-of-range stores left there, and a loop bound or count read past the limit then ran on garbage. Mode 2
+// counted with an OpAtomicIAdd of (in ? 0 : 1) on ONE word for EVERY access, in range or not: every storage access of every converted
+// shader serialized on a system-memory atomic (the player model's skinning vertex shader in the lobby: millions per draw; the device run
+// that lost the device used GUARD=2). Now only out-of-range invocations count: the block is split at the access,
+//     OpSelectionMerge %cont; OpBranchConditional %in %cont %count; %count: atomic add 1; OpBranch %cont; %cont: rest of the block
+// with the successors' OpPhi parents moved to the last %cont (a loop header block, whose OpLoopMerge must stay in it, keeps the old form).
+// Only the exact translator form is converted:
 //     %p = OpAccessChain %_ptr_Uniform_uint %var %int_0 %idx     used by OpLoad / OpStore / OpAtomic* only
 // with %var a Uniform BufferBlock { uint data[]; }. Anything else leaves the binding untouched (the host binds it as before).
 #include "xbg_spirv_bda.h"
@@ -24,6 +32,7 @@
 namespace {
 enum : uint32_t {
     OpExtension = 10, OpExtInstImport = 11, OpMemoryModel = 14, OpCapability = 17, OpTypeBool = 20, OpTypeInt = 21,
+    OpPhi = 245, OpLoopMerge = 246, OpSelectionMerge = 247, OpLabel = 248, OpBranch = 249, OpBranchConditional = 250,
     OpTypeRuntimeArray = 29, OpTypeStruct = 30, OpTypePointer = 32, OpConstant = 43, OpFunction = 54, OpVariable = 59,
     OpLoad = 61, OpStore = 62, OpAccessChain = 65, OpInBoundsAccessChain = 66, OpUConvert = 113, OpConvertUToPtr = 120,
     OpBitcast = 124, OpIAdd = 128, OpSelect = 169, OpULessThan = 176, OpShiftLeftLogical = 196, OpAtomicLoad = 227,
@@ -63,6 +72,8 @@ bool has_result_type(uint32_t op) {
     if (op >= 333 && op <= 366) return true;     // group non-uniform
     return false;
 }
+// [ETERNAL zcfix] block terminators (mode 2 splits the block an access is in): branch .. unreachable, terminate invocation, ignore intersection / terminate ray
+bool terminator(uint32_t op) { return (op >= OpBranch && op <= 255) || op == 4416 || op == 4448 || op == 4449; }
 struct Int { uint32_t width = 0; bool is_signed = false; };
 struct Ptr { uint32_t sc = 0, pointee = 0; };
 struct Module {
@@ -184,6 +195,19 @@ size_t xbg_spirv_bda_rewrite(const uint32_t *words, size_t count, const uint32_t
     if (new_ulong) ulong_t = fresh(); if (new_bool) bool_t = fresh(); if (new_ptr_u_ulong) ptr_u_ulong = fresh();
     if (new_idx1) idx1 = fresh(); if (new_idx2) idx2 = fresh(); if (new_uint_0) uint_0 = fresh(); if (new_uint_1) uint_1 = fresh();
     const uint32_t pb_t = fresh(), ptr_u_pb = fresh(), t_t = fresh(), ptr_p_t = fresh(), ptr_p_uint = fresh(), ulong_2 = fresh(), ulong_8 = fresh();
+    // [ETERNAL zcfix] mode 2: which accesses split their block (their counting block, continuation label) and the label each split block's
+    // terminator ends up after (the OpPhi parent its successors name). A block holding an OpLoopMerge is not split.
+    struct Split { uint32_t cnt, cont; };
+    std::unordered_map<uint32_t, Split> split; std::unordered_map<uint32_t, uint32_t> last_label, guard_in;   // guard_in: chain -> its `in`
+    if (mode >= 2) {
+        uint32_t cur = 0; bool loop = false; std::vector<uint32_t> pend;
+        for (size_t i = m.first_function; i < count;) { const uint32_t c = words[i] >> 16, op = words[i] & 0xffffu;
+            if (op == OpLabel && c >= 2) { cur = words[i + 1]; loop = false; pend.clear(); }
+            else if (op == OpLoopMerge) loop = true;
+            else if ((op == OpAccessChain || op == OpInBoundsAccessChain) && c == 6) { auto ch = chain_var.find(words[i + 2]); if (ch != chain_var.end() && cands[ch->second].ok) pend.push_back(words[i + 2]); }
+            else if (terminator(op)) { if (!loop && cur) { uint32_t lastc = 0; for (uint32_t r : pend) { const Split s{fresh(), fresh()}; split[r] = s; lastc = s.cont; } if (lastc) last_label[cur] = lastc; } pend.clear(); }
+            i += c; }
+    }
     const uint32_t ptr_u_uint = m.find_ptr(ScUniform, uint_t);
     const uint32_t elem_ptr_t = ptr_u_uint;   // the chains' pointer type (the candidates were accepted against it)
     out.reserve(count + 64 + live * 8 + chain_var.size() * 40);
@@ -218,14 +242,27 @@ size_t xbg_spirv_bda_rewrite(const uint32_t *words, size_t count, const uint32_t
                     emit({OpAccessChain, ptr_u_ulong, pb1, var, idx1}); emit({OpLoad, ulong_t, oob, pb1});
                     emit({OpAccessChain, elem_ptr_t, pb2, var, idx2}); emit({OpLoad, uint_t, lim, pb2});
                     emit({OpUConvert, ulong_t, i64, u}); emit({OpShiftLeftLogical, ulong_t, off, i64, ulong_2}); emit({OpIAdd, ulong_t, a, base, off});
-                    if (mode >= 1) { emit({OpULessThan, bool_t, in, u, lim}); emit({OpSelect, ulong_t, sel, in, a, oob}); emit({OpConvertUToPtr, ptr_p_t, p, sel}); }
+                    if (mode >= 1) { emit({OpULessThan, bool_t, in, u, lim}); emit({OpSelect, ulong_t, sel, in, a, oob}); emit({OpConvertUToPtr, ptr_p_t, p, sel}); guard_in[res] = in; }
                     else emit({OpConvertUToPtr, ptr_p_t, p, a});   // mode 0: the bare pointer (Switch semantics, no guard)
                     emit({OpAccessChain, ptr_p_uint, res, p, idx0});
-                    if (mode >= 2) { const uint32_t miss = fresh(), pc = fresh(), pcp = fresh(), pcu = fresh(), x = fresh();
+                    auto sp = split.find(res);
+                    if (mode >= 2 && sp != split.end()) { const uint32_t pc = fresh(), pcp = fresh(), pcu = fresh(), x = fresh();   // [ETERNAL zcfix] out-of-range invocations only
+                        emit({OpSelectionMerge, sp->second.cont, 0}); emit({OpBranchConditional, in, sp->second.cont, sp->second.cnt});
+                        emit({OpLabel, sp->second.cnt}); emit({OpIAdd, ulong_t, pc, oob, ulong_8}); emit({OpConvertUToPtr, ptr_p_t, pcp, pc}); emit({OpAccessChain, ptr_p_uint, pcu, pcp, idx0});
+                        emit({OpAtomicIAdd, uint_t, x, pcu, uint_1, uint_0, uint_1}); emit({OpBranch, sp->second.cont}); emit({OpLabel, sp->second.cont}); }
+                    else if (mode >= 2) { const uint32_t miss = fresh(), pc = fresh(), pcp = fresh(), pcu = fresh(), x = fresh();   // a loop header block: every access adds 0 or 1
                         emit({OpSelect, uint_t, miss, in, uint_0, uint_1}); emit({OpIAdd, ulong_t, pc, oob, ulong_8}); emit({OpConvertUToPtr, ptr_p_t, pcp, pc}); emit({OpAccessChain, ptr_p_uint, pcu, pcp, idx0});
                         emit({OpAtomicIAdd, uint_t, x, pcu, uint_1, uint_0, miss}); }
                     i += c; continue; } }
-            if (op == OpLoad && c == 4) { auto ch = chain_var.find(words[i + 3]); if (ch != chain_var.end() && cands[ch->second].ok) { emit({OpLoad, words[i + 1], words[i + 2], words[i + 3], MemAligned, 4}); i += c; continue; } }
+            if (op == OpLoad && c == 4) { auto ch = chain_var.find(words[i + 3]); if (ch != chain_var.end() && cands[ch->second].ok) {
+                auto g = guard_in.find(words[i + 3]);   // [ETERNAL zcfix] guarded: an out-of-range load reads 0, not the scratch word
+                if (g != guard_in.end() && words[i + 1] == uint_t) { const uint32_t v = fresh(); emit({OpLoad, uint_t, v, words[i + 3], MemAligned, 4}); emit({OpSelect, uint_t, words[i + 2], g->second, v, uint_0}); }
+                else emit({OpLoad, words[i + 1], words[i + 2], words[i + 3], MemAligned, 4});
+                i += c; continue; } }
+            if (op == OpPhi && c >= 5 && !last_label.empty()) {   // [ETERNAL zcfix] a predecessor that was split ends in its last continuation block
+                const size_t at = out.size(); out.insert(out.end(), words + i, words + i + c);
+                for (uint32_t k = 4; k < c; k += 2) { auto l = last_label.find(out[at + k]); if (l != last_label.end()) out[at + k] = l->second; }
+                i += c; continue; }
             if (op == OpStore && c == 3) { auto ch = chain_var.find(words[i + 1]); if (ch != chain_var.end() && cands[ch->second].ok) { emit({OpStore, words[i + 1], words[i + 2], MemAligned, 4}); i += c; continue; } }
         }
         out.insert(out.end(), words + i, words + i + c); i += c;

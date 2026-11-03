@@ -429,6 +429,7 @@ extern "C" { int dm_vk_descriptor_indexing=0; }   // [ETERNAL] VK_EXT_descriptor
 extern "C" { int dm_vk_cond_render=0; }
 extern "C" { int dm_vk_unused_pending=0; }   // [ETERNAL nx2a] descriptorBindingUpdateUnusedWhilePending enabled (only with DM_GFX_PARTS: the bindless mirror is written while earlier parts of its slot run)   // [ETERNAL gpu-sync] VK_EXT_conditional_rendering enabled (only when DM_GFX_COND_RENDER=1; read by the Vulkan engine)
 extern "C" { int dm_vk_bda=0; }   // [ETERNAL] bufferDeviceAddress enabled (VK_KHR_buffer_device_address / core 1.2; only when DM_GFX_BDA=1; read by the Vulkan engine's namespace bda)
+extern "C" { int dm_vk_dmabuf=0; }   // [ETERNAL zcfix] VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf enabled (only when DM_GFX_ZC_EXPORT=1; the engine's zc::xport)
 namespace rcas {
 const uint32_t code[]={
 #include "shaders/rcas.spv.inc"
@@ -601,6 +602,8 @@ int present(void*,void*,VkImage source,VkFormat source_format,uint32_t width,uin
     }
 }
 }
+// [ETERNAL zcfix] instance-level entry points for the engine (it links only the loader stub's device-level names): vkGetPhysicalDevice*2 queries
+extern "C" PFN_vkVoidFunction dm_vk_instance_proc(const char *name){return instance?vkGetInstanceProcAddr(instance,name):nullptr;}
 // [ETERNAL][cpu-pin] Called by hle_nvn.c (weak-linked there): x_thread once at its start (registers the translator), x_submit at every submit (the re-pin).
 extern "C" void dm_pin_translator_start(void){
     std::call_once(pin_cfg_once,[]{
@@ -687,6 +690,12 @@ extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t byte
      if(want)__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","DM_FRAME_PACING=1: VK_GOOGLE_display_timing listed=%d -> %s",int(has),pace::on?"desired present times":"not available, presents as before");}
     // [DOOM] zero-copy guest memory imports AHardwareBuffer pages as buffer memory (xbg_game.cpp zc)
     if(ahb && foreign){dext.push_back(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);dext.push_back(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);}
+    // [ETERNAL zcfix] DM_GFX_ZC_EXPORT=1: zero-copy pool chunks from exported dma-buf memory (xbg_game.cpp zc::xport: memory an image may be bound to,
+    // unlike a BLOB AHardwareBuffer import; DM_GFX_ZC_LINEAR_TEX). Off unless asked for: the device as before.
+    {const char *e=getenv("DM_GFX_ZC_EXPORT");const bool want=e && atoi(e)>0;bool fd_ext=false,dmabuf=false;
+     for(auto &x:available){if(!strcmp(x.extensionName,VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME))fd_ext=true;if(!strcmp(x.extensionName,VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME))dmabuf=true;}
+     if(want && fd_ext && dmabuf){dext.push_back(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);dext.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);dm_vk_dmabuf=1;}
+     if(want)__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","DM_GFX_ZC_EXPORT=1: VK_KHR_external_memory_fd listed=%d VK_EXT_external_memory_dma_buf listed=%d -> %s",int(fd_ext),int(dmabuf),dm_vk_dmabuf?"enabled":"not available, AHB imports as before");}
 #ifdef DM_GAME_ETERNAL
     // [ETERNAL] DM_GFX_BDA=1: bufferDeviceAddress (VK_KHR_buffer_device_address, core in 1.2) for the engine's UBO-addressed storage buffers
     // as physical pointers into the zero-copy guest memory (xbg_game.cpp namespace bda, xbg_spirv_bda.cpp). Off unless asked for.
