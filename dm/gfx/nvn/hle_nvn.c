@@ -2577,6 +2577,14 @@ static pthread_mutex_t g_vp_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint64_t g_vp_gen;                      // bumped per mapping request
 static _Atomic uint64_t g_vp_calls, g_vp_reqs, g_vp_aliased, g_vp_copied, g_vp_unmapped, g_vp_retired;
 static uint64_t host_pg(void) { static uint64_t pg; if (!pg) pg = (uint64_t)sysconf(_SC_PAGESIZE); return pg; }
+// [ETERNAL] DM_GFX_ZC_VIRTUAL (xbg_game.cpp namespace zcv): zero-copy GPU access to virtual pools through sparse buffers. The Vulkan engine gives the strong
+// definitions; these weak empty ones keep a build without it on the memfd / copy path (weak definitions, not declarations: see xbg_wtrack_remapped).
+//  xbg_zcv_enabled: mapping ops wanted; xbg_zcv_phys_map: a physical pool on AHardwareBuffer chunks, their dma-buf fds out (0 = keep the memfd path);
+//  xbg_zcv_vpool_map: a virtual pool's sparse buffer; xbg_zcv_ops: the mapping requests, called under g_vp_mu (the engine takes only a leaf lock there).
+__attribute__((weak)) int xbg_zcv_enabled(void) { return 0; }
+__attribute__((weak)) int xbg_zcv_phys_map(const void *owner, void *p, size_t n, int *fds, int cap, size_t *chunk_bytes) { (void)owner; (void)p; (void)n; (void)fds; (void)cap; (void)chunk_bytes; return 0; }
+__attribute__((weak)) void xbg_zcv_vpool_map(const void *owner, void *base, size_t len, size_t size) { (void)owner; (void)base; (void)len; (void)size; }
+__attribute__((weak)) void xbg_zcv_ops(const void *vbase, const uint64_t (*op)[4], int n) { (void)vbase; (void)op; (void)n; }
 static uint8_t *vpool_host(const pool_t *o, int64_t off, uint64_t n) {   // host address of [off, off+n) of a virtual pool, NULL beyond its host range
     const struct vpool *v = (const struct vpool *)o->vp;
     if (!v || off < 0 || (uint64_t)off > v->len || n > v->len - (uint64_t)off) return NULL;
@@ -2600,6 +2608,7 @@ static void vpool_init(pool_t *o) {
     mtl_pool_add(a, len);
     // CPU_NO_ACCESS is dropped: the range aliases physical pools the CPU reads, so GPU results written here must reach memory
     pool_flags_add(o, a, len, (int)(o->flags & ~(uint32_t)NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS));
+    xbg_zcv_vpool_map(o, a, len, o->size);   // [ETERNAL] DM_GFX_ZC_VIRTUAL: its sparse buffer (nothing when off); Finalize's xbg_zc_pool_unmap drops it
     static _Atomic unsigned told; if (atomic_fetch_add(&told, 1) < 16 || len < o->size)
         LOG("%s virtual pool %p (%#llx bytes, flags %#x): host range %p+%#llx, zero until mapped (%d virtual pools)", len < o->size ? "【红】" : "[nvn]",
             (void *)o, (unsigned long long)o->size, o->flags, a, (unsigned long long)len, nvp);
@@ -2631,6 +2640,24 @@ static void phys_share(pool_t *o) {
         static int n; if (!n++) LOG("[nvn] physical pool %p+%#llx: not 4 KB aligned or host page %#llx: kept private, virtual pools copy its pages (later cases not logged)", (void *)o->mem, (unsigned long long)o->size, (unsigned long long)pg);
         return;
     }
+    // [ETERNAL] DM_GFX_ZC_VIRTUAL: the pool's pages become AHardwareBuffer (dma-buf) chunks the GPU imports, mapped at the pool's address (contents carried
+    // over by the engine); the aliases below then map those dma-bufs, one shared entry per chunk, so a virtual pool's sparse buffer binds the very pages its
+    // host range shows. No chunks (off, or a chunk failed): the memfd below, as before.
+    { int fds[64]; size_t cb = 0; const int nc = xbg_zcv_phys_map(o, o->mem, o->size, fds, 64, &cb);
+      if (nc > 0) {
+          { extern void dm_alias_mark_shared(const void *p, size_t n); dm_alias_mark_shared(o->mem, o->size); }   // UnmapPhysicalMemory keeps it shared
+          pthread_mutex_lock(&g_vp_mu);
+          for (int i = 0; i < nc; i++) {
+              const uint64_t at = (uint64_t)i * cb, n = o->size - at < cb ? o->size - at : cb;
+              if (g_nps == g_cps && !(g_ps = realloc(g_ps, (size_t)(g_cps = g_cps ? 2 * g_cps : 64) * sizeof *g_ps))) die("physical pool table allocation failed");
+              g_ps[g_nps++] = (struct pshare){o, o->mem + at, n, fds[i], calloc((size_t)(n >> 12), sizeof(uint64_t))};
+          }
+          const int nps = g_nps;
+          pthread_mutex_unlock(&g_vp_mu);
+          static _Atomic unsigned told; if (atomic_fetch_add(&told, 1) < 16)
+              LOG("[nvn] physical pool %p (%#llx bytes, flags %#x) at %p: on %d AHardwareBuffer chunk(s), virtual pools alias them and bind them on the GPU (%d shared)", (void *)o, (unsigned long long)o->size, o->flags, (void *)o->mem, nc, nps);
+          return;
+      } }
     int fd = (int)syscall(__NR_memfd_create, "nvn-physical-pool", MFD_CLOEXEC);
     if (fd < 0 || ftruncate(fd, (off_t)o->size)) { LOG("【红】physical pool %p+%#llx: memfd failed (errno %d): kept private, virtual pools copy its pages", (void *)o->mem, (unsigned long long)o->size, errno); if (fd >= 0) close(fd); return; }
     uint8_t *tmp = mmap(NULL, o->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -2652,7 +2679,8 @@ static void phys_share(pool_t *o) {
 static void phys_unshare(const pool_t *o) {   // the guest keeps the storage (still the shared pages, same bytes); only the fd goes
     pthread_mutex_lock(&g_vp_mu);
     int found = 0;
-    for (int i = 0; i < g_nps; i++) if (g_ps[i].pool == o && g_ps[i].mem == o->mem) { close(g_ps[i].fd); free(g_ps[i].rev); g_ps[i] = g_ps[--g_nps]; found = 1; break; }
+    // [ETERNAL] DM_GFX_ZC_VIRTUAL: a pool on AHardwareBuffer chunks has one entry per chunk (the memfd path: one)
+    for (int i = 0; i < g_nps;) if (g_ps[i].pool == o && g_ps[i].mem >= o->mem && g_ps[i].mem < o->mem + o->size) { close(g_ps[i].fd); free(g_ps[i].rev); g_ps[i] = g_ps[--g_nps]; found = 1; } else i++;
     pthread_mutex_unlock(&g_vp_mu);
     // [ETERNAL] the pages are ordinary guest memory again: the next UnmapPhysicalMemory detaches them (fresh private pages)
     if (found) { extern void dm_alias_unmark_shared(const void *p, size_t n); dm_alias_unmark_shared(o->mem, o->size); }
@@ -2692,6 +2720,10 @@ void dm_nvn_alias_remapped(const void *p, size_t n, int apply) {
     if (c <= 16 || !(c & (c - 1)))
         LOG("[mem] alias track reset%s: %p+%#zx: %llu dirty-tracked pages (%llu recorded read-only), %zu wtrack pages; total %u calls, %llu pages (%llu read-only), %llu wtrack pages",
             apply ? "" : " (dry run)", p, n, (unsigned long long)pages, (unsigned long long)stale, wt, c, (unsigned long long)atomic_load(&tot_pages), (unsigned long long)atomic_load(&tot_stale), (unsigned long long)atomic_load(&tot_wt));
+}
+static int ps_run(const uint8_t *a, uint64_t n, int *fd, uint64_t *off, uint64_t *run) {   // [ETERNAL] the shared entry holding a: *run = the part of n inside it. Caller holds g_vp_mu
+    for (int i = 0; i < g_nps; i++) if (a >= g_ps[i].mem && (uint64_t)(a - g_ps[i].mem) < g_ps[i].size) { *fd = g_ps[i].fd; *off = (uint64_t)(a - g_ps[i].mem); *run = n < g_ps[i].size - *off ? n : g_ps[i].size - *off; return 1; }
+    return 0;
 }
 static int ps_find(const uint8_t *a, uint64_t n, int *fd, uint64_t *off) {   // caller holds g_vp_mu
     for (int i = 0; i < g_nps; i++) if (a >= g_ps[i].mem && (uint64_t)(a - g_ps[i].mem) <= g_ps[i].size && n <= g_ps[i].size - (uint64_t)(a - g_ps[i].mem)) { *fd = g_ps[i].fd; *off = (uint64_t)(a - g_ps[i].mem); return 1; }
@@ -2743,34 +2775,50 @@ static int zero_pages(uint8_t *to, uint64_t n) {   // fresh zero pages over [to,
     if (host_pg() == 0x1000) return mmap(to, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == (void *)to;
     memset(to, 0, n); return 1;   // pages larger than 4 KB: never aliased (phys_share), private already
 }
-static int vpool_map(struct vpool *v, const map_req *r) {   // caller holds g_vp_mu; -> 0 on failure
+// [ETERNAL] DM_GFX_ZC_VIRTUAL: ops[*nops] gets what the host range now shows, for the engine's sparse buffer ({offset, bytes, physical address, kind}: kind 0
+// unmapped, 1 aliased, 2 copied); NULL when off
+static int vpool_map(struct vpool *v, const map_req *r, uint64_t (*ops)[4], int *nops) {   // caller holds g_vp_mu; -> 0 on failure
     if (r->voff < 0 || (uint64_t)r->voff > v->size || r->size > v->size - (uint64_t)r->voff) { LOG("【红】virtual pool %p: request at %#llx+%#llx is beyond the pool's %#llx", (void *)v->pool, (unsigned long long)r->voff, (unsigned long long)r->size, (unsigned long long)v->size); return 0; }
     if (((uint64_t)r->voff | r->size | (uint64_t)r->poff) & 0xFFF) { LOG("【红】virtual pool %p: request %#llx+%#llx (physical offset %#llx) is not 4 KB aligned", (void *)v->pool, (unsigned long long)r->voff, (unsigned long long)r->size, (unsigned long long)r->poff); return 0; }
     const pool_t *ph = (const pool_t *)r->phys;
     if (ph && (!ph->mem || r->poff < 0 || (uint64_t)r->poff > ph->size || r->size > ph->size - (uint64_t)r->poff)) { LOG("【红】virtual pool %p: physical pool %p (%#llx bytes, storage %p) cannot supply %#llx+%#llx", (void *)v->pool, (const void *)ph, (unsigned long long)ph->size, (void *)ph->mem, (unsigned long long)r->poff, (unsigned long long)r->size); return 0; }
     const uint8_t *phys = ph ? ph->mem + r->poff : NULL;
     uint64_t lo = (uint64_t)r->voff, hi = lo + r->size < v->len ? lo + r->size : v->len; uint32_t alias = 0;
+    uint64_t split = 0;   // [ETERNAL] DM_GFX_ZC_VIRTUAL: bytes aliased when only a first part of a request over several AHB chunks could be (the rest copied)
     if (lo < hi) {
-        uint8_t *to = v->base + lo; uint64_t n = hi - lo; int fd; uint64_t fo;
+        uint8_t *to = v->base + lo; uint64_t n = hi - lo; int fd; uint64_t fo, run;
         if (!phys) {   // unmap: zero pages again
             if (!zero_pages(to, n)) { LOG("【红】virtual pool %p: unmap %#llx+%#llx failed (errno %d)", (void *)v->pool, (unsigned long long)lo, (unsigned long long)n, errno); return 0; }
             atomic_fetch_add(&g_vp_unmapped, n);
+            if (ops) { ops[*nops][0] = lo; ops[*nops][1] = n; ops[*nops][2] = 0; ops[*nops][3] = 0; ++*nops; }
         } else {
             if (host_pg() == 0x1000 && ps_find(phys, n, &fd, &fo)) {
                 if (mmap(to, n, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, (off_t)fo) == (void *)to) { alias = 1; atomic_fetch_add(&g_vp_aliased, n); }
                 else LOG("【红】virtual pool %p: alias of %p over %#llx+%#llx failed (errno %d): copied", (void *)v->pool, (const void *)phys, (unsigned long long)lo, (unsigned long long)n, errno);
+            } else if (host_pg() == 0x1000 && ps_run(phys, n, &fd, &fo, &run) && run < n) {
+                // [ETERNAL] DM_GFX_ZC_VIRTUAL: a physical pool over 64 MB is several AHB chunks (one shared entry each): aliased chunk by chunk
+                uint64_t at = 0;
+                while (at < n && ps_run(phys + at, n - at, &fd, &fo, &run) && mmap(to + at, run, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, (off_t)fo) == (void *)(to + at)) at += run;
+                if (at == n) { alias = 1; atomic_fetch_add(&g_vp_aliased, n); }
+                else { if (at) { split = at; atomic_fetch_add(&g_vp_aliased, at); }
+                       LOG("【红】virtual pool %p: alias of %p over %#llx+%#llx stopped at %#llx (errno %d): the rest copied", (void *)v->pool, (const void *)phys, (unsigned long long)lo, (unsigned long long)n, (unsigned long long)at, errno); }
             }
             if (!alias) {   // a copy must not write through an older alias into another physical pool: fresh pages first
-                if (!zero_pages(to, n)) { LOG("【红】virtual pool %p: reset of %#llx+%#llx failed (errno %d)", (void *)v->pool, (unsigned long long)lo, (unsigned long long)n, errno); return 0; }
-                { extern void dm_hostwrite_log(uint64_t a, uint64_t n, uint32_t kind); dm_hostwrite_log((uint64_t)(uintptr_t)to, n, 3); }
-                memcpy(to, phys, n); atomic_fetch_add(&g_vp_copied, n);
+                if (!zero_pages(to + split, n - split)) { LOG("【红】virtual pool %p: reset of %#llx+%#llx failed (errno %d)", (void *)v->pool, (unsigned long long)(lo + split), (unsigned long long)(n - split), errno); return 0; }
+                { extern void dm_hostwrite_log(uint64_t a, uint64_t n, uint32_t kind); dm_hostwrite_log((uint64_t)(uintptr_t)(to + split), n - split, 3); }
+                memcpy(to + split, phys + split, n - split); atomic_fetch_add(&g_vp_copied, n - split);
                 static _Atomic unsigned nc; if (atomic_fetch_add(&nc, 1) < 8) LOG("[nvn] virtual pool %p: %#llx+%#llx from %p copied, not aliased (physical pool %p flags %#x not on a memfd): textures re-read it, buffers see the copy",
-                                                                         (void *)v->pool, (unsigned long long)lo, (unsigned long long)n, (const void *)phys, (const void *)ph, ph->flags);
+                                                                         (void *)v->pool, (unsigned long long)(lo + split), (unsigned long long)(n - split), (const void *)(phys + split), (const void *)ph, ph->flags);
+            }
+            if (ops) {
+                if (alias || split) { ops[*nops][0] = lo; ops[*nops][1] = alias ? n : split; ops[*nops][2] = (uint64_t)(uintptr_t)phys; ops[*nops][3] = 1; ++*nops; }
+                if (!alias) { ops[*nops][0] = lo + split; ops[*nops][1] = n - split; ops[*nops][2] = (uint64_t)(uintptr_t)(phys + split); ops[*nops][3] = 2; ++*nops; }
             }
         }
     }
     if ((uint64_t)r->voff + r->size > v->len) { static _Atomic unsigned nb; if (!atomic_fetch_add(&nb, 1)) LOG("【红】virtual pool %p: request %#llx+%#llx beyond its host range %#llx: page table only (later cases not logged)", (void *)v->pool, (unsigned long long)r->voff, (unsigned long long)r->size, (unsigned long long)v->len); }
-    vpt_set(v, (uint64_t)r->voff, r->size, phys, alias);
+    if (split) { vpt_set(v, lo, split, phys, 1); vpt_set(v, lo + split, r->size - split, phys + split, 0); }
+    else vpt_set(v, (uint64_t)r->voff, r->size, phys, alias);
     uint64_t end = (uint64_t)r->voff + r->size;
     if (phys && end >> 27 > v->top >> 27) LOG("[nvn] virtual pool %p: mapped up to %#llx", (void *)v->pool, (unsigned long long)end);
     if (phys && end > v->top) v->top = end;
@@ -2781,8 +2829,13 @@ NVN(nvnMemoryPoolMapVirtual, NVNboolean, NVNmemoryPool *p, int n, const NVNmappi
     uint64_t c = atomic_fetch_add(&g_vp_calls, 1); atomic_fetch_add(&g_vp_reqs, (uint64_t)(n > 0 ? n : 0));
     if (!o->vp) { static int once; if (!once++) LOG("【红】MemoryPoolMapVirtual pool %p (flags %#x) has no host range: accepted, not backed", (void *)p, o->flags); return 1; }
     int ok = 1;
+    // [ETERNAL] DM_GFX_ZC_VIRTUAL: what each request did goes to the engine's sparse buffer, under g_vp_mu so concurrent calls arrive in mapping order
+    uint64_t opbuf[32][4]; int nops = 0; const int zcv = xbg_zcv_enabled();
     pthread_mutex_lock(&g_vp_mu);
-    for (int i = 0; i < n && ok; i++) ok = vpool_map((struct vpool *)o->vp, &r[i]);
+    for (int i = 0; i < n && ok; i++) {
+        ok = vpool_map((struct vpool *)o->vp, &r[i], zcv ? opbuf : NULL, &nops);
+        if (nops > 30 || (nops && (i + 1 == n || !ok))) { xbg_zcv_ops(((struct vpool *)o->vp)->base, (const uint64_t (*)[4])opbuf, nops); nops = 0; }   // a request adds at most 2
+    }
     pthread_mutex_unlock(&g_vp_mu);
     if (c < 8 || !(c & (c - 1)) || !ok)
         LOG("%s MemoryPoolMapVirtual pool %p, %d requests (calls %llu, requests %llu): aliased %.1f MB, copied %.1f MB, unmapped %.1f MB in total", ok ? "[nvn]" : "【红】", (void *)p, n,
