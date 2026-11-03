@@ -1531,6 +1531,15 @@ static uint64_t g_pa_wait;   // 本帧取图里节拍等待（自适应出图档
 static uint64_t g_acq_wait_ns, g_pq_wait_ns;   // 取图里节拍等待 / 等出图队列归还的累计，出图时按帧记（一帧内可有多次取图） | Accumulated display-link wait / wait for the present queue to return inside acquire, recorded per frame at present (there can be several acquires within one frame)
 uint64_t dm_nvn_frame_count(void) { return g_frame; }
 extern uint64_t g_t0_ns;   // 宿主进程起点（main.c；UIMSG 时间戳同基） | Host process start point (main.c; same base as the UIMSG timestamps)
+// [ETERNAL] DM_NVN_AHEAD=3 (one frame of GPU run-ahead, bounded 50 ms) is the default since the owner's 2026-11-03 test: the white one-frame
+// flashes on walls (the game rewriting per-frame uniform rings the zero-copy GPU still reads) nearly vanished, waits ~0 ms per acquire.
+#ifdef DM_GAME_ETERNAL
+#define DM_NVN_AHEAD_DEFAULT 3
+#define DM_NVN_AHEAD_MS_DEFAULT 50
+#else
+#define DM_NVN_AHEAD_DEFAULT 0
+#define DM_NVN_AHEAD_MS_DEFAULT 100
+#endif
 static _Atomic uint64_t g_last_present_job;   // [ETERNAL] translation job of the latest present (DM_NVN_AHEAD)
 NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsync *s, int *idx) {
     win_t *o = (win_t *)w;
@@ -1565,7 +1574,7 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
     // the GPU is at most about a frame behind. 0 = the old pacing.
     // The wait is bounded (DM_NVN_AHEAD_MS, default 100): translation may itself wait for GPU work that waits for what the game does
     // next; an unbounded wait stalled all three (VK_ERROR_DEVICE_LOST at the title -> menu transition).
-    { static int ahead = -1; static uint64_t ahead_ns; if (ahead < 0) { const char *e = getenv("DM_NVN_AHEAD"), *m = getenv("DM_NVN_AHEAD_MS"); ahead = e ? atoi(e) : 0; ahead_ns = (uint64_t)(m ? atoi(m) : 100) * 1000000ull; LOG("[nvn] DM_NVN_AHEAD=%d (at most %llu ms)", ahead, (unsigned long long)(ahead_ns / 1000000)); }
+    { static int ahead = -1; static uint64_t ahead_ns; if (ahead < 0) { const char *e = getenv("DM_NVN_AHEAD"), *m = getenv("DM_NVN_AHEAD_MS"); ahead = e ? atoi(e) : DM_NVN_AHEAD_DEFAULT; ahead_ns = (uint64_t)(m ? atoi(m) : DM_NVN_AHEAD_MS_DEFAULT) * 1000000ull; LOG("[nvn] DM_NVN_AHEAD=%d (at most %llu ms)", ahead, (unsigned long long)(ahead_ns / 1000000)); }
       static _Atomic uint64_t timeouts; if (ahead > 0 && !g_x_sync && g_last_present_job) { uint64_t w0 = now_ns(); if (!x_wait_for(g_last_present_job, ahead_ns) && atomic_fetch_add(&timeouts, 1) % 100 == 0) LOG("[nvn] DM_NVN_AHEAD: translation still behind after %llu ms (%llu times)", (unsigned long long)(ahead_ns / 1000000), (unsigned long long)atomic_load(&timeouts)); g_pq_wait_ns += now_ns() - w0; }
 #ifndef __OHOS__
       // [ETERNAL light-flicker] DM_NVN_AHEAD=2 / 3: besides translation, wait until the GPU has finished the previous present's frame (2) or the one before it (3,
