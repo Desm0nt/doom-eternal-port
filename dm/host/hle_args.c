@@ -18,6 +18,33 @@ static int g_argc = -1;
 
 static void add(const char *s) { if (g_argc < 127) g_argv[g_argc++] = strdup(s); }
 
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL ui2] Which 3D scale the game renders at. Inputs: the gear menu's scale (DM_DOOM_RES, 0.67..0.85; unset = 100%), its DRS checkbox
+// (DM_DOOM_DRS=1), and the developer overrides in dm/env: DM_ETERNAL_RES=<0.25..1> (a fixed scale) and DM_ETERNAL_DRS=0/1.
+//   DRS: DM_ETERNAL_DRS when set, else the checkbox.
+//   Fixed scale: the gear's pick wins (the player chose it in the app); else DM_ETERNAL_RES, unless the DRS is on by the checkbox (the
+//   player's tick beats a leftover env override -- before, DM_ETERNAL_RES=1 in dm/env pinned the scale and silently disabled both the
+//   gear's scale and its DRS checkbox). A fixed scale makes the DRS moot (the game skips it).
+void dm_eternal_res_policy(float *forced, int *drs_on) {
+    static int done; static float f; static int d;
+    if (!done) {
+        const char *ui = getenv("DM_DOOM_RES"), *env = getenv("DM_ETERNAL_RES"), *ed = getenv("DM_ETERNAL_DRS"), *dd = getenv("DM_DOOM_DRS");
+        int tick = dd && atoi(dd);
+        d = ed && *ed ? *ed != '0' : tick;
+        double fu = ui && *ui ? atof(ui) : 0, fe = env && *env ? atof(env) : 0;
+        if (fu > 0 && fu < 0.999) f = (float)fu;
+        else if (fe > 0 && !(tick && !(ed && *ed))) f = (float)fe;
+        else f = 0;
+        if (f > 0) { if (f < 0.25f) f = 0.25f; if (f > 1) f = 1; }
+        if (f > 0) LOG("[res] 3D scale fixed at %.3f (rs_forceResolution; the game clamps it to the mode's maximum) (gear scale %s, gear DRS %d, DM_ETERNAL_RES %s, DM_ETERNAL_DRS %s)",
+                       f, ui ? ui : "-", tick, env ? env : "-", ed ? ed : "-");
+        else LOG("[res] 3D scale: %s (gear scale %s, gear DRS %d, DM_ETERNAL_RES %s, DM_ETERNAL_DRS %s)", d ? "the game's DRS (per-mode limits)" : "1.0 docked, the handheld budget handheld",
+                 ui ? ui : "-", tick, env ? env : "-", ed ? ed : "-");
+        done = 1;
+    }
+    *forced = f; *drs_on = d;
+}
+#endif
 static void build(void) {
     if (g_argc >= 0) return;
     g_argc = 0; add("doom");
@@ -127,16 +154,12 @@ static void build(void) {
     { const char *e = getenv("DM_AA_STRENGTH"); double a = e && *e ? atof(e) : 1;
       if (a > 0) { static char av[16]; if (a > 4) a = 4; snprintf(av, sizeof av, "%.2f", a);
                    add("+set"); add("aa_OPTIONS_FrictionScalar"); add(av); add("+set"); add("aa_OPTIONS_AdhesionScalar"); add(av); } }
-    // [ETERNAL, as DM_DOOM_RES] DM_ETERNAL_RES=<0.25..1>: fixed 3D render scale (rs_forceResolution, "Force a specific 0.0 to 1.0
-    // resolution scale"; the game's dynamic resolution stays as shipped otherwise). DM_ETERNAL_DRS=0 turns the game's DRS off.
-    { const char *res = getenv("DM_ETERNAL_RES"); if (!(res && *res)) res = getenv("DM_DOOM_RES");   // the gear menu's 3D resolution item writes DM_DOOM_RES
-      if (res && *res) { static char rv[16]; double f = atof(res); if (f < 0.25) f = 0.25; if (f > 1) f = 1; snprintf(rv, sizeof rv, "%.3f", f);
-                         add("+set"); add("rs_forceResolution"); add(rv); }
-      // DRS follows the gear menu's checkbox (DM_DOOM_DRS=1 when ticked; unticked by default, as the owner chose for DOOM: the game's
-      // dynamic resolution looked too soft), DM_ETERNAL_DRS=0/1 overrides it; a fixed scale makes DRS moot.
-      const char *drs = getenv("DM_ETERNAL_DRS"), *dd = getenv("DM_DOOM_DRS");
-      int drs_on = drs && *drs ? *drs != '0' : (dd && atoi(dd));
-      if (!drs_on && !(res && *res)) { add("+set"); add("rs_enable"); add("0"); } }
+    // [ETERNAL] 3D resolution (dm_eternal_res_policy above; hle_eternal_ui.c has the renderer's rule): a fixed scale -> rs_forceResolution
+    // (clamped by the game to the mode's maximum), else the DRS checkbox decides rs_enable; with the DRS off the handheld scale follows the
+    // operation mode live (hle_eternal_ui.c).
+    { float forced; int drs_on; dm_eternal_res_policy(&forced, &drs_on);
+      if (forced > 0) { static char rv[16]; snprintf(rv, sizeof rv, "%.3f", forced); add("+set"); add("rs_forceResolution"); add(rv); }
+      else if (!drs_on) { add("+set"); add("rs_enable"); add("0"); } }
 #endif
     const char *extra = getenv("DM_DOOM_ARGS");
     if (extra && *extra) {

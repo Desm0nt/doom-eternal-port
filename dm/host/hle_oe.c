@@ -360,7 +360,13 @@ static void scale3d_tick(void) {
         *(uint32_t *)(renderer + 0xee88), *(uint32_t *)(renderer + 0xee8c), (unsigned long long)dm_nvn_frame_count());
 #endif
 }
+#ifdef DM_GAME_ETERNAL
+void dm_eternal_frame_hook(void);   // hle_eternal_ui.c: the 3D scale follows the operation mode (the game main thread, between frames)
+#endif
 HLE_FORCE("_ZN2nn2oe25TryPopNotificationMessageEPj", "系统通知队列；前端状态变化入队", unsigned, h_oe_TryPopMsg, uint32_t *msg) {
+#ifdef DM_GAME_ETERNAL
+    dm_eternal_frame_hook();
+#endif
     scale3d_tick();
     pthread_once(&g_oe_once, oe_script_start);
     pthread_mutex_lock(&g_mq_lock);
