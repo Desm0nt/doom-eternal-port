@@ -3669,7 +3669,8 @@ std::shared_ptr<Image> image_make(const tex_t *t){
 void image_account(Image &p){image_bytes_live+=p.mem_bytes;xbg_bc_format info;
     if(xbg_bc_format_info(p.source.d.format,&info)==0){++(p.decoded?decoded_bc_images:native_bc_images);p.bc_bytes=p.mem_bytes;p.bc_data=int64_t(p.source.L.size);bc_image_bytes_live+=p.bc_bytes;bc_data_bytes_live+=p.bc_data;}}
 #ifdef DM_GAME_ETERNAL
-namespace bindless{bool live(const tex_t &t);bool guest_ok(uint64_t a,uint64_t len);bool room(int64_t est,bool scan);void adopt_made(uint64_t serial,Image *im,bool exact);}   // [ETERNAL] texstream: liveness, residency budget and the owned table (defined with the residency code)
+namespace bindless{bool live(const tex_t &t);bool guest_ok(uint64_t a,uint64_t len);bool room(int64_t est,bool scan);void adopt_made(uint64_t serial,Image *im,bool exact);   // [ETERNAL] texstream: liveness, residency budget and the owned table (defined with the residency code)
+    extern uint64_t rc_passes,rc_visited,ev_passes,ev_replay,ev_vol,recheck_quiet,visit_fast,rc_inline;}   // the per-frame content check's counters (NVN PERF texstream-check)
 #else
 namespace bindless{inline bool live(const tex_t &){return true;}inline bool guest_ok(uint64_t,uint64_t){return true;}inline bool room(int64_t,bool){return true;}inline void adopt_made(uint64_t,Image*,bool){}}   // no bindless residency in the other games (texstream is off there by default)
 #endif
@@ -3751,6 +3752,10 @@ inline uint64_t okey(Kind k,uint64_t s){return (uint64_t(k==K_REG?1:0)<<56)|s;}
 // window counters (translation thread unless noted) for NVN PERF texstream
 uint64_t q_use=0,q_ph=0,q_reg=0,q_dup=0,q_over=0,prepared=0,prepared_bytes=0,landed=0,landed_bytes=0,landed_ph=0,drop_dup=0,drop_dead=0,drop_alias=0,drop_stale=0,drop_fail=0,ph_made=0,ph_full=0,ph_forced=0,deferred=0,zero_waits=0,worker_ns=0,adopt_ns=0,budget_frames=0,forgot=0,inline_n=0;
 uint64_t frame=~0ull,f_n=0,f_bytes=0,f_ns=0,sync_ns=0;bool f_limited=false;   // this frame's adopted images / bytes / adoption CPU and synchronous creation + upload CPU
+// Proof counters (NVN PERF texstream "vgen_revalidations"): descriptor holders that re-validated ONLY because Image::view_gen moved (a placeholder
+// made or landed) - the bindless mirror's fast path (vg_fast) and its full visit (vg_visit), a descriptor-memo hit (vg_memo), the img_cache (vg_img).
+// Steady state without placeholders must show 0 there. want_*: why a request / registration was not queued (has an image, ineligible, dead).
+uint64_t vg_fast=0,vg_visit=0,vg_memo=0,vg_img=0,want_has=0,want_inel=0,want_dead=0;
 bool gpu_ready=false;
 void frame_tick(){const uint64_t f=stats.presents.load(std::memory_order_relaxed);if(f!=frame){frame=f;f_n=f_bytes=f_ns=sync_ns=0;f_limited=false;}}
 bool allow_sync(){frame_tick();return sync_ns<sync_us*1000;}   // this frame may still create / upload synchronously
@@ -3786,8 +3791,8 @@ bool enqueue(const tex_t &t,Kind kind,Image *im){
 }
 // A sampled request / a registration for a texture without an image (engine mutex held)
 [[maybe_unused]] bool want(const tex_t &t,Kind kind){
-    if(!on() || find_image(t.serial) || !eligible(t))return false;
-    if(kind==K_REG){if(!reg_on || !bindless::live(t))return false;if(!bindless::room(int64_t(t.L.size),true)){++q_over;return false;}}
+    if(!on())return false;if(find_image(t.serial)){++want_has;return false;}if(!eligible(t)){++want_inel;return false;}
+    if(kind==K_REG){if(!reg_on)return false;if(!bindless::live(t)){++want_dead;return false;}if(!bindless::room(int64_t(t.L.size),true)){++q_over;return false;}}
     return enqueue(t,kind,nullptr);
 }
 void complete(Image &im){enqueue(im.source,K_PH,&im);}   // the rest of a placeholder
@@ -3883,11 +3888,26 @@ void shutdown(){
 }
 void report(double f){
     if(mode<=0)return;size_t pend,rdy;uint64_t rb;{std::lock_guard<std::mutex> l(mu);pend=pending.size();rdy=ready.size();rb=ready_bytes;}
-    if(!(q_use||q_ph||q_reg||q_dup||q_over||prepared||landed||landed_ph||deferred||ph_made||ph_full||ph_forced||drop_dup||drop_dead||drop_alias||drop_stale||drop_fail||zero_waits||forgot||pend||rdy))return;
-    xbg_logf("NVN PERF texstream ab=%d per_frame queued use=%.1f ph=%.1f reg=%.1f (dup %.1f over_budget %.1f) prepared=%.1f/%.2fMB landed=%.1f/%.2fMB (completions %.1f) placeholders made=%.1f full=%.1f forced=%.1f deferred_ids=%.1f worker_ms=%.2f adopt_ms=%.2f window dropped dup/dead/alias/stale/fail=%llu/%llu/%llu/%llu/%llu zero_waits=%llu forgot=%llu budget_frames=%llu inline=%llu backlog pending=%zu ready=%zu/%.1fMB chunks=%llu",
-        int(ab_frame_on),q_use/f,q_ph/f,q_reg/f,q_dup/f,q_over/f,prepared/f,prepared_bytes/1048576.0/f,landed/f,landed_bytes/1048576.0/f,landed_ph/f,ph_made/f,ph_full/f,ph_forced/f,deferred/f,worker_ns/1e6/f,adopt_ns/1e6/f,
+    if(q_use||q_ph||q_reg||q_dup||q_over||prepared||landed||landed_ph||deferred||ph_made||ph_full||ph_forced||drop_dup||drop_dead||drop_alias||drop_stale||drop_fail||zero_waits||forgot||pend||rdy||want_has||want_inel||want_dead)
+    xbg_logf("NVN PERF texstream ab=%d per_frame queued use=%.1f ph=%.1f reg=%.1f (dup %.1f over_budget %.1f not: has_image %.1f ineligible %.1f dead %.1f) prepared=%.1f/%.2fMB landed=%.1f/%.2fMB (completions %.1f) placeholders made=%.1f full=%.1f forced=%.1f deferred_ids=%.1f worker_ms=%.2f adopt_ms=%.2f window dropped dup/dead/alias/stale/fail=%llu/%llu/%llu/%llu/%llu zero_waits=%llu forgot=%llu budget_frames=%llu inline=%llu backlog pending=%zu ready=%zu/%.1fMB chunks=%llu",
+        int(ab_frame_on),q_use/f,q_ph/f,q_reg/f,q_dup/f,q_over/f,want_has/f,want_inel/f,want_dead/f,prepared/f,prepared_bytes/1048576.0/f,landed/f,landed_bytes/1048576.0/f,landed_ph/f,ph_made/f,ph_full/f,ph_forced/f,deferred/f,worker_ns/1e6/f,adopt_ns/1e6/f,
         (unsigned long long)drop_dup,(unsigned long long)drop_dead,(unsigned long long)drop_alias,(unsigned long long)drop_stale,(unsigned long long)drop_fail,(unsigned long long)zero_waits,(unsigned long long)forgot,(unsigned long long)budget_frames,(unsigned long long)inline_n,pend,rdy,rb/1048576.0,(unsigned long long)chunks_made);
-    q_use=q_ph=q_reg=q_dup=q_over=prepared=prepared_bytes=landed=landed_bytes=landed_ph=ph_made=ph_full=ph_forced=deferred=worker_ns=adopt_ns=drop_dup=drop_dead=drop_alias=drop_stale=drop_fail=zero_waits=forgot=budget_frames=inline_n=0;
+    q_use=q_ph=q_reg=q_dup=q_over=prepared=prepared_bytes=landed=landed_bytes=landed_ph=ph_made=ph_full=ph_forced=deferred=worker_ns=adopt_ns=drop_dup=drop_dead=drop_alias=drop_stale=drop_fail=zero_waits=forgot=budget_frames=inline_n=want_has=want_inel=want_dead=0;
+    // Every window: what the per-frame bindless content check cost and why. vgen_revalidations: descriptor holders re-validated only because a
+    // placeholder's view_gen moved (0 without placeholders: texstream adds nothing to a steady frame). recheck: the mirror's per-frame look at the
+    // ids holding images - event passes look only at the images the write tracker named (replay), full scans (the event index invalid: an image
+    // erased, pools / live set moved, or the 120-frame back-off after rebuilds in consecutive frames) look at every non-quiet id, and every
+    // tracked id is non-quiet in a frame where any tracked page was written (the tracker generation is global): each such visit is a get_image_slow.
+#ifdef DM_GAME_ETERNAL
+    {static uint64_t p_rc=0,p_vis=0,p_ev=0,p_rep=0,p_vol=0,p_q=0,p_fast=0,p_inl=0;
+     const uint64_t rc=bindless::rc_passes-p_rc,vis=bindless::rc_visited-p_vis,ev=bindless::ev_passes-p_ev,rep=bindless::ev_replay-p_rep,vol=bindless::ev_vol-p_vol,q=bindless::recheck_quiet-p_q,fa=bindless::visit_fast-p_fast,inl=bindless::rc_inline-p_inl;
+     p_rc=bindless::rc_passes;p_vis=bindless::rc_visited;p_ev=bindless::ev_passes;p_rep=bindless::ev_replay;p_vol=bindless::ev_vol;p_q=bindless::recheck_quiet;p_fast=bindless::visit_fast;p_inl=bindless::rc_inline;
+     xbg_logf("NVN PERF texstream-check per_frame vgen_revalidations mirror_fast=%.1f mirror_visit=%.1f memo=%.1f imgcache=%.1f | recheck event_passes=%.2f (replayed %.1f volatile %.1f) full_scans=%.2f (visited %.1f quiet %.1f inline_quiet %.1f) mirror_fast_visits=%.1f",
+         vg_fast/f,vg_visit/f,vg_memo/f,vg_img/f,ev/f,rep/f,vol/f,rc/f,vis/f,q/f,inl/f,fa/f);}
+#else
+    if(vg_fast||vg_visit||vg_memo||vg_img)xbg_logf("NVN PERF texstream-check per_frame vgen_revalidations mirror_fast=%.1f mirror_visit=%.1f memo=%.1f imgcache=%.1f",vg_fast/f,vg_visit/f,vg_memo/f,vg_img/f);
+#endif
+    vg_fast=vg_visit=vg_memo=vg_img=0;
 }
 }
 inline Image &get_image(const tex_t *t,bool upload){
@@ -6475,6 +6495,7 @@ uint64_t sync_stamp(bool compute){
 }
 void sync_impl(VkCommandBuffer cmd,bool compute,bool stamp_hit);
 // [ETERNAL] bindless-events: counters (logged with the sync line) and the drain of the tracker's write events into bev::log.
+uint64_t rc_inline=0;   // [ETERNAL] tracked ids answered by the tracker inside the quiet check (DM_GFX_BINDLESS_RECHECK_INLINE), NVN PERF texstream-check
 uint64_t ev_passes=0,ev_rebuilds=0,ev_why[7]={},ev_events=0,ev_images=0,ev_replay=0,ev_vol=0,ev_volq=0,ev_drain_ns=0,ev_unknown=0,rc_ns=0,rc_passes=0,rc_examined=0,rc_visited=0,ev_cov_fail[3]={},ev_backoffs=0;
 void ev_drain(){
     if(bev::epoch!=images_epoch){bev::base+=bev::log.size();bev::log.clear();bev::carry.clear();bev::epoch=images_epoch;}   // an erased Image would dangle: every mirror rebuilds (its epoch differs)
@@ -6589,10 +6610,12 @@ void sync_impl(VkCommandBuffer cmd,bool compute,bool stamp_hit){
                 const int k=m.tex[0][id].record==rec?0:m.tex[1][id].record==rec?1:-1;
                 if(k>=0){TexEntry &e=m.tex[k][id];const TexEntry &o=m.tex[k^1][id];
                     if(!o.record && o.view==null_view[k^1] && e.revision==rec->revision && e.serial==rec->texture.serial && e.im && e.gen==live_gen
-                       && e.pgen==pool_gen_now && find_image(e.serial)==e.im && e.vgen==e.im->view_gen){   // [ETERNAL] vgen: a landed texstream placeholder needs its full view (below)
+                       && e.pgen==pool_gen_now && find_image(e.serial)==e.im){
+                        if(e.vgen!=e.im->view_gen)++ts::vg_fast;   // [ETERNAL] vgen: a landed texstream placeholder needs its full view (the full path below)
+                        else{
                         if(!fresh)return;
                         Image &im=get_image(&rec->texture,true);
-                        if(&im==e.im){if(im.layout!=VK_IMAGE_LAYOUT_GENERAL)prepare_read(im,live_cmd(),0);++visit_fast;return;}}}}
+                        if(&im==e.im){if(im.layout!=VK_IMAGE_LAYOUT_GENERAL)prepare_read(im,live_cmd(),0);++visit_fast;return;}}}}}
             if(rec && !live(rec->texture)){rec=nullptr;if(fresh)++dead;}
             view_t v{};bool over=false;const int shape=rec?shape_of(*rec,v,over):-1;if(rec && shape<0 && fresh)++shape_null;
             if(walk && valid.size()==POOL)valid[id]=shape>=0;
@@ -6600,7 +6623,8 @@ void sync_impl(VkCommandBuffer cmd,bool compute,bool stamp_hit){
                 auto set_null=[&]{if(e.view!=null_view[k] || e.record){e=TexEntry{};e.view=null_view[k];put(uint32_t(k),id,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,null_view[k],VK_NULL_HANDLE);++tex_writes;}};
                 if(shape!=k){set_null();continue;}
                 // A changed registration, a recreated image, or a new submission (get_image's per-submission content check).
-                const bool same=e.record==rec && e.revision==rec->revision && e.serial==rec->texture.serial && e.im && find_image(e.serial)==e.im && e.vgen==e.im->view_gen;   // [ETERNAL] vgen: texstream placeholder landed
+                const bool same0=e.record==rec && e.revision==rec->revision && e.serial==rec->texture.serial && e.im && find_image(e.serial)==e.im;
+                const bool same=same0 && e.vgen==e.im->view_gen;if(same0 && !same)++ts::vg_visit;   // [ETERNAL] vgen: texstream placeholder landed (counted: the only new reason to re-make the view)
                 if(same && !fresh && !views_moved)continue;
                 // Lazy: only textures that already have an image (direct bindings, render targets, copies, residency above).
                 if(conf().lazy && !find_image(rec->texture.serial)){set_null();++lazy_null;continue;}
@@ -6669,13 +6693,19 @@ void sync_impl(VkCommandBuffer cmd,bool compute,bool stamp_hit){
                 const unsigned phase=unsigned(frame%slices);
                 const bool can_quiet=quiet_on && m.images_epoch==images_epoch && !views_moved && !ab_off("texdirty");   // e.im still live: no image erased since they were stored
                 const uint64_t dnow=nvn_dirty_now?nvn_dirty_now():0;
+                // [ETERNAL] DM_GFX_BINDLESS_RECHECK_INLINE (default 1): a tracked image whose dirty_seen is behind the global generation is asked the
+                // tracker here (its pages since its stamp), exactly what visit -> get_image_slow's tracked branch does first; nothing written = quiet
+                // (dirty_seen moves as there). In a level any tracked page written in a frame moved every tracked id to a visit (~15k get_image_slow
+                // a frame in the full-scan mode, NVN PERF texstream-check); now only the ids the tracker names are visited. 0 = the former visits.
+                static const bool inline_on=[]{const char *e=getenv("DM_GFX_BINDLESS_RECHECK_INLINE");const bool v=!(e && *e=='0');xbg_logf("NVN bindless recheck inline=%d (DM_GFX_BINDLESS_RECHECK_INLINE: tracked ids answer the tracker in the quiet check)",int(v));return v;}();
                 auto quiet=[&](uint32_t id){if(!can_quiet)return false;
-                    for(int k=0;k<2;k++){const TexEntry &e=m.tex[k][id];const Image *im=e.im;if(!im)continue;
+                    for(int k=0;k<2;k++){const TexEntry &e=m.tex[k][id];Image *im=e.im;if(!im)continue;
                         if(e.gen!=live_gen || e.pgen!=pool_gen_now || !e.record || e.revision!=e.record->revision)return false;
                         if(im->gpu_written)continue;
                         if(!im->uploaded || im->sparse)return false;
                         if(im->checked_submission==stats.submissions)continue;
                         if(im->dirty_stamp && dnow && im->dirty_seen==dnow)continue;
+                        if(inline_on && im->dirty_stamp && dnow && nvn_dirty_since && im->source.mem && !nvn_dirty_since(im->source.mem,im->source.L.size,im->dirty_stamp)){im->dirty_seen=dnow;++rc_inline;continue;}
                         return false;}
                     return true;};
                 // [ETERNAL] bindless-events (DM_GFX_BINDLESS_EVENTS, default 1): the write events the tracker published since the last pass name the
@@ -6881,7 +6911,8 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
                     for(size_t k=0;k<m.images.size();k++){const auto &cached=m.images[k];const tex_t *t=cached.first;
                         if(cached.record->revision!=cached.revision){same=false;cause=2;break;}
                         if(t->serial!=m.tex_ids[k].first || t->mem!=m.tex_ids[k].second){same=false;cause=3;break;}
-                        if(find_image(t->serial)!=m.images[k].second || m.images[k].second->view_gen!=cached.vgen){same=false;cause=4;break;}}   // [ETERNAL] view_gen: a texstream placeholder landed (the set holds its clamped view)
+                        if(find_image(t->serial)!=m.images[k].second){same=false;cause=4;break;}
+                        if(m.images[k].second->view_gen!=cached.vgen){++ts::vg_memo;same=false;cause=4;break;}}   // [ETERNAL] view_gen: a texstream placeholder landed (the set holds its clamped view)
                     if(same)m.checked_gen=memo_check_gen;}
                 // Resident texel copies: same registration and range, the same copy the set holds (generation), content
                 // refreshed if the guest changed it since this slot last recorded.
@@ -7122,8 +7153,9 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
                         ikey={handle,sh,uint64_t(uintptr_t(state.texture_pool.pool->mem)),uint64_t(state.texture_pool.off),state.sampler_pool.pool?uint64_t(uintptr_t(state.sampler_pool.pool->mem)):0,uint64_t(state.sampler_pool.off),uint64_t(b.type)|(uint64_t((b.flags>>16)&3)<<8)|(uint64_t(b.flags>>8&0x7f)<<16)|(uint64_t(b.flags>>31)<<24)};img_cacheable=true;   // [ETERNAL] + shape (dim / array / MS / depth): one handle bound as 2D and as 3D needs two views
                         auto it=img_cache.find(ikey);
                         auto live=it==img_cache.end()?images.end():images.find(it->second.tex->serial);
-                        if(it!=img_cache.end() && it->second.record->revision==it->second.revision &&
-                            live!=images.end() && live->second.get()==it->second.im && it->second.im->view_gen==it->second.vgen && !(fb_on() && !compute && fb_written(*it->second.im,0,~0u,0,~0u))){   // [ETERNAL] view_gen: the cached view is the placeholder's
+                        const bool ic_ok=it!=img_cache.end() && it->second.record->revision==it->second.revision && live!=images.end() && live->second.get()==it->second.im && !(fb_on() && !compute && fb_written(*it->second.im,0,~0u,0,~0u));
+                        if(ic_ok && it->second.im->view_gen!=it->second.vgen)++ts::vg_img;   // [ETERNAL] view_gen: the cached view is a placeholder's (counted, then rebuilt below)
+                        if(ic_ok && it->second.im->view_gen==it->second.vgen){
                             Image *im;{ts::SampledCtx sc(b.type!=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);im=&get_image(it->second.tex,true);}   // [ETERNAL] texstream: a sampled binding may take a placeholder
                             if(DESC_ABANDON(out))return;   // [ETERNAL] get_image submitted: img_cache was cleared (`it` dangles), commands.command is stale
                             {Image &sm=*im;if(b.type!=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && !sm.sampled_ever){sm.sampled_ever=true;}}prepare_read(*im,commands.command,b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);if(desc_memo_recording)desc_memo_images.push_back({it->second.tex,im,it->second.record,it->second.revision,0,im->view_gen});
