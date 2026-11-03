@@ -683,6 +683,7 @@ NVN(nvnSamplerFinalize, void, NVNsampler *s) { ((samp_t *)s)->magic = 0; }
 
 // ---------- 程序 ----------
 // ---------- Programs ----------
+extern void xbg_game_program_hint(const void *const *controls, int n) __attribute__((weak));   // [ETERNAL async] xbg_game.cpp; absent in the graphics unit tests
 NVN(nvnProgramInitialize, NVNboolean, NVNprogram *p, NVNdevice *d) {
     (void)d; memset(p, 0, sizeof(prog_t)); ((prog_t *)p)->magic = MAGIC('P', 'R', 'O', 'G'); return 1;
 }
@@ -692,6 +693,8 @@ NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData 
     if (n < 0 || n > 6) { LOG("【红】ProgramSetShaders 阶段数 %d", n); return 0; }
     SNAP_DROP(o, prog_t); mtl_prog_release(o); o->nstage = n; memcpy(o->sd, sd, n * sizeof *sd); o->serial = nvn_new_serial();
     OLOG("ProgramSetShaders %p n=%d data0=%#llx", (void *)p, n, n ? (unsigned long long)sd[0].data : 0ull);
+    // [ETERNAL async] 引擎在首次绘制之前就后台预建这个程序的着色器（xbg_game.cpp warm::hint，DM_GFX_PREP_SHADERS）| the engine prebuilds this program's shaders in the background before its first draw
+    { const void *c[6]; for (int i = 0; i < n; i++) c[i] = sd[i].control; if (xbg_game_program_hint) xbg_game_program_hint(c, n); }
     return 1;
 }
 
