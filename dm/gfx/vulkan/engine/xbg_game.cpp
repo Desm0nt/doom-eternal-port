@@ -677,6 +677,39 @@ bool wb_skip=false;uint64_t wb_skipped=0,wb_skipped_bytes=0;
 // later in the same loop or at their own retire, and the game's CPU never reads such a pool. Counters: NVN PERF wbnarrow.
 bool wb_narrow_enabled(){static const bool v=[]{const char *e=getenv("DM_GFX_WB_NARROW");const bool on=e && atoi(e)!=0;xbg_logf("NVN DM_GFX_WB_NARROW=%d (partly overwritten storage writebacks are copied in pieces)",int(on));return on;}();return v;}
 uint64_t wb_narrowed=0,wb_narrow_whole=0,wb_narrow_copied=0,wb_narrow_pieces=0;
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL ssbofix] DM_GFX_SSBO_FIX (default 0). SSBOs whose address the game keeps in a uniform buffer (source 11, ubo_storage).
+// What the translator emits (Ryujinx GlobalToStorage, checked with an instrumented copy on 1270ae08 / 035b70bc / 05bbbb93 /
+// 5ffdc151 / 4d47d50a): every LDG/STG/ATOM/RED address is cbuf[word] + offset, the offset fully kept in the shader (immediates
+// and registers, also data read from other buffers); the shader indexes the binding from the u64 at UBO words word/word+1 (the
+// multi-target helpers from that value & ~15). So the base ubo_storage reads is right and nothing is lost; several bindings
+// legitimately share one base: CB5 words 0x2be..0x2d4 all hold the base of the 45 MB GPU heap pool and the shader adds offsets it
+// reads from the job buffer. What is wrong is the size: CB5 is a table of 8-byte pointers (read/write pairs), so word+2:word+3 is
+// the next pointer, not a size ("ubo-size" took 0x00fde9b0 of 0x1200fde9b0 as 16.6 MB, 0x013f3000 of 0x12013f3000 as 20.9 MB),
+// and the 256 KiB cap drops the heap writes past it. Widening alone (DM_GFX_SSBO_ZC_WHOLE) was not Switch semantics either: a
+// written SSBO is a readback copy that is written back whole when the slot retires, so every dispatch wrote the whole 45 MB heap
+// back as it was at record time plus the shader's few changes, over whatever the CPU (skinning matrices, per-frame data) and other
+// passes put there in between (jitter, then a GPU hang on stale loop bounds / counts).
+// Bit 1: size = rest of the NVN memory pool (the only bound a bare Switch GPU address has), capped by maxStorageBufferRange and
+//        DM_GFX_SSBO_FIX_CAP (bytes, 0 = none); word+2 is never taken as a size; only the lighting-bins ABI keeps its exact size.
+// Bit 2: written ranges over DM_GFX_SSBO_FIX_DIFF_MIN bytes (default 256 KiB, the old cap) get a copy of their initial contents
+//        (GPU copy before the draw / dispatch) and are written back as a diff: only words the GPU changed reach guest memory.
+// DM_GFX_SSBO_FIX=1 is read as 3 (both); 2 = diff writeback only.
+namespace ssbofix {
+int mode(){static const int v=[]{const char *e=getenv("DM_GFX_SSBO_FIX");int m=e?int(strtol(e,nullptr,0)):0;if(m==1)m=3;
+    xbg_logf("NVN DM_GFX_SSBO_FIX=%d (1 pool-rest sizes, 2 diff writeback of large written SSBOs)",m);return m;}();return v;}
+uint64_t cap(){static const uint64_t v=[]{const char *e=getenv("DM_GFX_SSBO_FIX_CAP");return e?strtoull(e,nullptr,0):0ull;}();return v;}
+uint64_t diff_min(){static const uint64_t v=[]{const char *e=getenv("DM_GFX_SSBO_FIX_DIFF_MIN");const uint64_t n=e?strtoull(e,nullptr,0):256*1024ull;
+    if(mode()&2)xbg_logf("NVN DM_GFX_SSBO_FIX_DIFF_MIN=%llu",(unsigned long long)n);return n;}();return v;}
+// key: the written buffer's mapped pointer (one readback allocation); addr/bytes must match at the writeback
+struct Shadow{uint64_t addr,bytes,serial;Buffer orig;};
+std::unordered_map<const void*,Shadow> shadows;
+// counters (NVN PERF ssbofix, per frame) and totals for the guards
+uint64_t diffs=0,diff_checked=0,diff_changed=0,diff_beyond=0,no_shadow=0,mismatch=0,shadows_made=0,shadow_bytes=0;
+uint64_t ptr_size=0,misaligned=0,widened=0;
+bool apply(const PendingWriteback &w);   // defined before wb_apply
+}
+#endif
 void cpu_access(uint64_t address,uint64_t bytes,unsigned why=0);   // resolve pending GPU results overlapping a CPU access
 void resolve_pending();
 void resolve_slot_writebacks(const void *slot);
@@ -1647,6 +1680,13 @@ void perf_frame(){
     if(shaders_reused || shader_reuse_mismatches){xbg_logf("NVN PERF shader_reuse window reused=%llu mismatches=%llu",(unsigned long long)shaders_reused,(unsigned long long)shader_reuse_mismatches);shaders_reused=shader_reuse_mismatches=0;}
     if(samples_inpass_n){xbg_logf("NVN PERF samples_inpass=%.1f",samples_inpass_n/f);samples_inpass_n=0;}
     if(wb_skip){xbg_logf("NVN PERF wbskip ab=%d skipped=%.1f (%.2fMB)",int(ab_frame_on),wb_skipped/f,wb_skipped_bytes/1048576.0/f);wb_skipped=wb_skipped_bytes=0;}
+#ifdef DM_GAME_ETERNAL
+    if(ssbofix::mode()){namespace s=ssbofix;   // [ETERNAL ssbofix] diff writebacks per frame; beyond = changed bytes past the old 256 KiB cap (writes it dropped)
+        xbg_logf("NVN PERF ssbofix mode=%d diff_wbs=%.1f checked=%.2fMB changed=%.1fKB beyond_cap=%.1fKB no_shadow=%.1f mismatch=%.1f shadows=%.1f (%.2fMB) live=%zu | totals widened=%llu ptr_as_size=%llu misaligned16=%llu",
+            s::mode(),s::diffs/f,s::diff_checked/1048576.0/f,s::diff_changed/1024.0/f,s::diff_beyond/1024.0/f,s::no_shadow/f,s::mismatch/f,s::shadows_made/f,s::shadow_bytes/1048576.0/f,s::shadows.size(),
+            (unsigned long long)s::widened,(unsigned long long)s::ptr_size,(unsigned long long)s::misaligned);
+        s::diffs=s::diff_checked=s::diff_changed=s::diff_beyond=s::no_shadow=s::mismatch=s::shadows_made=s::shadow_bytes=0;}
+#endif
     if(wb_narrow_enabled()){xbg_logf("NVN PERF wbnarrow narrowed=%.1f pieces=%.1f whole=%.2fMB copied=%.2fMB saved=%.2fMB",wb_narrowed/f,wb_narrow_pieces/f,wb_narrow_whole/1048576.0/f,wb_narrow_copied/1048576.0/f,(wb_narrow_whole-wb_narrow_copied)/1048576.0/f);wb_narrowed=wb_narrow_whole=wb_narrow_copied=wb_narrow_pieces=0;}
     if(pipe_memo){xbg_logf("NVN PERF pipememo ab=%d hits=%.1f misses=%.1f draw_fast=%.1f",int(ab_frame_on),pipe_memo_hits/f,pipe_memo_misses/f,pipe_draw_fast_hits/f);pipe_memo_hits=pipe_memo_misses=pipe_draw_fast_hits=0;}
     {extern int gs_passthru_on;extern uint64_t gs_passthru_skipped,gs_passthru_kept,memo_simg_hits;extern int memo_simg_on;   // [perf3] per frame
@@ -2883,12 +2923,37 @@ struct WbIndex{struct E{uint64_t b,e;size_t idx;};std::vector<E> v;std::vector<u
         for(auto &c:cov){if(c.first>at)out.push_back({at,c.first});at=std::max(at,c.second);}
         if(at<e)out.push_back({at,e});return true;}};
 // Applies l[i] to guest memory: all of it, or (DM_GFX_WB_NARROW, CPU_NO_ACCESS pool, no image alias) only the pieces no newer writeback of l overwrites.
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL ssbofix] the diff writeback: pages equal to the initial copy are skipped, in the others only the 4-byte words (tail bytes)
+// that differ are written, after invalidate_cpu_range of that page. False: no shadow for this writeback (the caller copies it whole).
+bool ssbofix::apply(const PendingWriteback &w){
+    if(shadows.empty())return false;
+    auto it=shadows.find(w.buffer.mapped);
+    if(it==shadows.end()){if(w.bytes>diff_min())++no_shadow;return false;}
+    if(it->second.addr!=w.addr || it->second.bytes!=w.bytes){++mismatch;shadows.erase(it);return false;}
+    Buffer orig=it->second.orig;shadows.erase(it);orig.invalidate();
+    const uint8_t *g=static_cast<const uint8_t*>(w.buffer.mapped),*o=static_cast<const uint8_t*>(orig.mapped);uint8_t *dst=reinterpret_cast<uint8_t*>(uintptr_t(w.addr));
+    const uint64_t old_cap=256*1024;uint64_t changed=0,beyond=0;
+    for(uint64_t p=0;p<w.bytes;p+=4096){const uint64_t n=std::min<uint64_t>(4096,w.bytes-p);if(!memcmp(g+p,o+p,size_t(n)))continue;
+        invalidate_cpu_range(w.addr+p,n);uint64_t q=p;const uint64_t e=p+n;
+        for(;q+4<=e;q+=4){uint32_t a,b;memcpy(&a,g+q,4);memcpy(&b,o+q,4);if(a!=b){memcpy(dst+q,&a,4);changed+=4;if(q>=old_cap)beyond+=4;}}
+        for(;q<e;q++)if(g[q]!=o[q]){dst[q]=g[q];++changed;if(q>=old_cap)++beyond;}}
+    ++diffs;diff_checked+=w.bytes;diff_changed+=changed;diff_beyond+=beyond;
+    static unsigned told=0;if(told<16 || !(told&(told-1)))xbg_logf("NVN ssbofix diff writeback %#llx+%llu: %llu bytes changed (%llu past the old 256 KiB cap), %llu so far",
+        (unsigned long long)w.addr,(unsigned long long)w.bytes,(unsigned long long)changed,(unsigned long long)beyond,(unsigned long long)diffs);
+    ++told;return true;
+}
+#endif
 // [ETERNAL] DM_GFX_BDA: a writeback whose buffer IS the guest memory (a zero-copy chunk the GPU wrote through a pointer): nothing to copy,
 // the entry only made CPU reads and later GPU reads wait for / order after the write (cpu_access, pending_view).
 inline bool wb_direct(const PendingWriteback &w){return uintptr_t(w.buffer.mapped)==uintptr_t(w.addr);}
 void wb_apply(std::vector<PendingWriteback> &l,size_t i,const WbIndex *index){
     PendingWriteback &w=l[i];writeback_bytes+=w.bytes;w.buffer.invalidate();
     if(wb_direct(w)){invalidate_cpu_range(w.addr,w.bytes);return;}
+#ifdef DM_GAME_ETERNAL
+    if(ssbofix::apply(w))return;
+    if(!ssbofix::shadows.empty())index=nullptr;   // a newer diff writeback does not overwrite all of its range: no narrowing under it
+#endif
     if(index && nvn_pool_flags){static std::vector<std::pair<uint64_t,uint64_t>> pieces;
         if(index->uncovered(l,i,pieces)){const int pf=nvn_pool_flags(reinterpret_cast<const void*>(uintptr_t(w.addr)),size_t(w.bytes));
             bool image=false;if(pf>=0 && !(pf&~0x3ff) && (pf&7)==1 && !(pf&8))for_images_overlapping(w.addr,w.bytes,[&](Image &){image=true;});
@@ -2902,7 +2967,11 @@ void resolve_slot_writebacks(const void *slot){
     if(pending_writebacks.empty())return;resolving_pending=true;
     std::vector<PendingWriteback> keep;WbIndex narrow_index;const bool narrow=wb_narrow_enabled();if(narrow)narrow_index.build(pending_writebacks);
     for(size_t i=0;i<pending_writebacks.size();i++){auto &w=pending_writebacks[i];if(w.slot!=slot){keep.push_back(w);continue;}
-        if(writeback_superseded(i)){++wb_skipped;wb_skipped_bytes+=w.bytes;continue;}
+        if(writeback_superseded(i)
+#ifdef DM_GAME_ETERNAL
+           && ssbofix::shadows.empty()   // [ETERNAL ssbofix] a covering diff writeback writes only its changes: this one must still land
+#endif
+           ){++wb_skipped;wb_skipped_bytes+=w.bytes;continue;}
         wb_apply(pending_writebacks,i,narrow?&narrow_index:nullptr);}
     pending_writebacks.swap(keep);wb_box.reset();for(const auto &w:pending_writebacks)wb_box.add(w.addr,w.bytes);resolving_pending=false;
 }
@@ -4774,7 +4843,7 @@ bool desc_abandon(Descriptors &out){
     for(auto &w:desc_chained){const Slot *s=static_cast<const Slot*>(w.slot);
         if(s->pending || s->recording){pending_writebacks.push_back(w);wb_box.add(w.addr,w.bytes);++requeued;continue;}   // still in flight: its retire applies it (newest for the range: at the end)
         // Retired (the waiting submission): its readback arena was reset but not reused (the slot does not record yet), apply as resolve_pending does.
-        const bool was=resolving_pending;resolving_pending=true;w.buffer.invalidate();invalidate_cpu_range(w.addr,w.bytes);if(!wb_direct(w))memcpy(reinterpret_cast<void*>(w.addr),w.buffer.mapped,w.bytes);resolving_pending=was;++applied;}
+        const bool was=resolving_pending;resolving_pending=true;w.buffer.invalidate();if(!wb_direct(w) && !ssbofix::apply(w)){invalidate_cpu_range(w.addr,w.bytes);memcpy(reinterpret_cast<void*>(w.addr),w.buffer.mapped,w.bytes);}else if(wb_direct(w))invalidate_cpu_range(w.addr,w.bytes);resolving_pending=was;++applied;}
     desc_chained.clear();
     if(desc_abandons<=16 || (desc_abandons&255)==0)xbg_logf("NVN descriptors abandoned: submission inside the build (site=%d serial %llu -> %llu), chained writebacks applied=%zu requeued=%zu (total %llu)",
         desc_submit_site,(unsigned long long)desc_serial0,(unsigned long long)slot_serial,applied,requeued,(unsigned long long)desc_abandons);
@@ -5193,6 +5262,23 @@ bool gpu_merge_pending(uint64_t base,uint64_t bytes,const std::function<Buffer()
             std::vector<Part> m;for(auto &d:done){if(!m.empty() && d.lo<=m.back().hi)m.back().hi=std::max(m.back().hi,d.hi);else m.push_back(d);}done.swap(m);}}
     full_barrier(cmd);++storage_merges;return true;
 }
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL ssbofix] bit 2: the initial contents of a large written storage range (however `b` was filled: CPU copy now, prologue
+// copy, GPU copy of a pending result) copied on the GPU right before the draw / dispatch, so its writeback can be a diff
+// (ssbofix::apply). A chained buffer (storage chain: the previous draw's pending result written in place) keeps the shadow of its
+// first use: the diff then carries both draws' changes.
+void ssbofix_shadow(uint64_t base,uint64_t bytes,const Buffer &b,bool chained){
+    namespace s=ssbofix;
+    for(auto i=s::shadows.begin();i!=s::shadows.end();)if(i->second.serial+2*slot_max+2<slot_serial)i=s::shadows.erase(i);else ++i;   // its slot retired long ago (abandoned build)
+    auto it=s::shadows.find(b.mapped);
+    if(chained && it!=s::shadows.end() && it->second.addr==base && it->second.bytes==bytes)return;
+    Slot &sl=recording_slot();Buffer o=sl.readback.alloc(size_t(bytes));
+    VkCommandBuffer cmd=sl.cmd;end_open_pass();VkBufferCopy region{b.offset,o.offset,VkDeviceSize(bytes)};vkrec::CmdCopyBuffer(cmd,b.buffer,o.buffer,1,&region);
+    full_barrier(cmd);VkMemoryBarrier hb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};hb.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;hb.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
+    vkrec::CmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&hb,0,nullptr,0,nullptr);
+    s::shadows[b.mapped]=s::Shadow{base,bytes,slot_serial,o};++s::shadows_made;s::shadow_bytes+=bytes;
+}
+#endif
 bool storage_gpu_merge(uint64_t base,uint64_t bytes,Descriptors &out,Buffer *&b,uint64_t alloc=0){
     if(alloc<bytes)alloc=bytes;
     Buffer dst;if(!gpu_merge_pending(base,bytes,[&]{return readback_buffer(size_t(alloc),reinterpret_cast<void*>(base),bytes);},dst))return false;
@@ -5314,8 +5400,22 @@ NVNbufferRange ubo_storage(unsigned ns,const xbg_shader_binding &b,const char *k
         // zero-copy chunk the binding is a view of guest memory (no copy), so it gets the rest of that chunk (Switch semantics) instead of the 256 KiB cap:
         // the light binning (05bbbb93 -> 035b70bc -> 4d47d50a) indexes 1280 x 256-byte tile masks = 320 KiB from such addresses and lost the tail.
         // DM_GFX_SSBO_ZC_WHOLE=0: the old cap everywhere.
-        static const int zc_whole=[]{const char *e=getenv("DM_GFX_SSBO_ZC_WHOLE");const int v=e?atoi(e):1;xbg_logf("NVN DM_GFX_SSBO_ZC_WHOLE=%d (pool-rest SSBOs in zero-copy memory span their chunk)",v);return v;}();
+        static const int zc_whole=[]{const char *e=getenv("DM_GFX_SSBO_ZC_WHOLE");const int v=e?atoi(e):0;xbg_logf("NVN DM_GFX_SSBO_ZC_WHOLE=%d (pool-rest SSBOs in zero-copy memory span their chunk)",v);return v;}();
         if(zc_whole && r.size<pool_end-a)if(zc::Chunk *c=zc::find(a,1)){const uint64_t room=std::min<uint64_t>(std::min<uint64_t>(c->lo+c->n-a,pool_end-a),limit);if(room>r.size){r.size=room;how="pool-rest-zc";}}}
+    // [ETERNAL ssbofix] bit 1 (see namespace ssbofix): the base stays the UBO pointer (what the translated shader indexes from), the size
+    // becomes the rest of its NVN memory pool; word+2 is not a size in Eternal's CB5 pointer table. Logged once per (shader, binding).
+    if(ssbofix::mode()&1){const NVNbufferRange old=r;const char *old_how=how;
+        if(pool_end && !lighting_bytes){uint64_t n=std::min<uint64_t>(pool_end-a,limit);if(ssbofix::cap())n=std::min<uint64_t>(n,ssbofix::cap());r.address=a;r.size=n;how="pool-fix";}
+        static std::set<std::pair<std::string,uint32_t>> fix_seen;
+        if(fix_seen.size()<2048 && fix_seen.insert({key,b.binding}).second){uint32_t w3=0;const bool has_w3=ubo_word(ns,b.slot+3,w3);
+            const uint64_t pair=uint64_t(w3)<<32|sz;bool pair_ptr=false;   // word+2:word+3 is itself a pointer into a live pool (or shares the address's high word)
+            if(has_size && has_w3){if(w3 && w3==hi)pair_ptr=true;else{auto it=pools.upper_bound(uintptr_t(pair));if(it!=pools.begin()){--it;pair_ptr=pair>=it->first && pair<it->first+it->second;}}}
+            if(!strcmp(old_how,"ubo-size") && pair_ptr)++ssbofix::ptr_size;
+            if(a&15)++ssbofix::misaligned;   // the translator's multi-target helpers index from base & ~15, its single-target code from base
+            if(r.size>old.size)++ssbofix::widened;
+            xbg_logf("NVN ssbofix shader=%s binding=%u bank=%u word=%#x base=%#llx (unchanged) old=%s size=%llu -> new=%s size=%llu pool=%#llx+%llu w2=%#x w3=%#x%s%s",
+                key,b.binding,b.slot>>16,b.slot&0xffffu,(unsigned long long)a,old_how,(unsigned long long)old.size,how,(unsigned long long)r.size,
+                (unsigned long long)pool_base,(unsigned long long)(pool_end-pool_base),has_size?sz:0u,w3,pair_ptr?" (w2:w3 is a pointer, not a size)":"",(a&15)?" BASE NOT 16-ALIGNED":"");}}
     if(r.size && !guest_ok(r.address,r.size)){const uint64_t av=mtl_addr_avail(r.address);if(av)r.size=std::min<uint64_t>(r.size,av);else{r={};how="unmapped";++ssbo_null;}}   // keep the live prefix   // `pools` lags the game thread's unmaps
     static uint64_t lighting_logged=0;
     const unsigned lighting_index=b.slot==0x502a8?0:b.slot==0x502aa?1:b.slot==0x502e4?2:b.slot==0x502e6?3:b.slot==0x5029e?4:b.slot==0x502a0?5:
@@ -6234,6 +6334,9 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
                     pending_writebacks.erase(std::next(w).base());++storage_chained;}
                 else{static unsigned n=0;if(n++<30)xbg_logf("NVN storage-chain miss bind=%#llx+%llu newest=%#llx+%llu viewed=%d same_slot=%d align=%llu pending=%zu",(unsigned long long)base,(unsigned long long)bytes,(unsigned long long)w->addr,(unsigned long long)w->bytes,int(w->viewed),int(w->slot==&slots[slot_index]),(unsigned long long)(w->buffer.offset%properties.limits.minStorageBufferOffsetAlignment),pending_writebacks.size());}
                 break;}
+#ifdef DM_GAME_ETERNAL
+            const bool ssbo_chained=b!=nullptr;   // [ETERNAL ssbofix] the storage chain handed out a pending result
+#endif
             if(b){}
             // [DOOM] The newest result for exactly this range comes from an earlier submission (last frame's culling output for
             // the same object): copy it in this submission's prologue instead of ending the open pass mid-frame (~230 splits a
@@ -6251,7 +6354,11 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
                     if(args[0]){++stale;static unsigned n=0;if(n++<60)xbg_logf("NVN GS-cull args start count=%u inst=%u first=%u base=%d addr=%#llx (stale %llu of %llu)%s",args[0],args[1],args[2],int32_t(args[3]),(unsigned long long)base,(unsigned long long)stale,(unsigned long long)seen,(gscull_mask()&0x400)?" -> 0":"");}
                     else if((seen&4095)==1)xbg_logf("NVN GS-cull args start ok (stale %llu of %llu)",(unsigned long long)stale,(unsigned long long)seen);
                     if(gscull_mask()&0x400)args[0]=0;}
-                b=out.keep(readback_buffer(size_t(alloc),gs_args?static_cast<const void*>(args):reinterpret_cast<void*>(base),bytes));}out.storage.push_back({{base,bytes},b});out.written.push_back({{base,bytes},b});}
+                b=out.keep(readback_buffer(size_t(alloc),gs_args?static_cast<const void*>(args):reinterpret_cast<void*>(base),bytes));}
+#ifdef DM_GAME_ETERNAL
+            if((ssbofix::mode()&2) && bytes>ssbofix::diff_min() && b && !capture.active)ssbofix_shadow(base,bytes,*b,ssbo_chained);   // [ETERNAL ssbofix] diff writeback reference
+#endif
+            out.storage.push_back({{base,bytes},b});out.written.push_back({{base,bytes},b});}
         else{snap_site=3;out.storage.push_back({{base,bytes},out.keep(snapshot(base,bytes,properties.limits.minStorageBufferOffsetAlignment))});snap_site=0;}
         if(DESC_ABANDON(out))return;   // [ETERNAL] cpu_access / snapshot above submitted (the reported crash: cpu_access(base,bytes,3))
     }
