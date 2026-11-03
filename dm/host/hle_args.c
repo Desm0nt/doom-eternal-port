@@ -22,9 +22,8 @@ static void add(const char *s) { if (g_argc < 127) g_argv[g_argc++] = strdup(s);
 // [ETERNAL ui2] Which 3D scale the game renders at. Inputs: the gear menu's scale (DM_DOOM_RES, 0.67..0.85; unset = 100%), its DRS checkbox
 // (DM_DOOM_DRS=1), and the developer overrides in dm/env: DM_ETERNAL_RES=<0.25..1> (a fixed scale) and DM_ETERNAL_DRS=0/1.
 //   DRS: DM_ETERNAL_DRS when set, else the checkbox.
-//   Fixed scale: the gear's pick wins (the player chose it in the app); else DM_ETERNAL_RES, unless the DRS is on by the checkbox (the
-//   player's tick beats a leftover env override -- before, DM_ETERNAL_RES=1 in dm/env pinned the scale and silently disabled both the
-//   gear's scale and its DRS checkbox). A fixed scale makes the DRS moot (the game skips it).
+//   Fixed scale (the DOOM 2016 rule): none while the DRS is on (the DRS decides inside the mode's limits; before, DM_ETERNAL_RES=1 in
+//   dm/env pinned the scale and silently disabled the DRS checkbox); with the DRS off the gear's pick, else DM_ETERNAL_RES.
 void dm_eternal_res_policy(float *forced, int *drs_on) {
     static int done; static float f; static int d;
     if (!done) {
@@ -32,8 +31,10 @@ void dm_eternal_res_policy(float *forced, int *drs_on) {
         int tick = dd && atoi(dd);
         d = ed && *ed ? *ed != '0' : tick;
         double fu = ui && *ui ? atof(ui) : 0, fe = env && *env ? atof(env) : 0;
-        if (fu > 0 && fu < 0.999) f = (float)fu;
-        else if (fe > 0 && !(tick && !(ed && *ed))) f = (float)fe;
+        // As DOOM 2016 (SWITCHES DM_DOOM_RES): while the DRS is on it decides (no fixed scale); off, the gear's scale, else the env override.
+        if (d) f = 0;
+        else if (fu > 0 && fu < 0.999) f = (float)fu;
+        else if (fe > 0) f = (float)fe;
         else f = 0;
         if (f > 0) { if (f < 0.25f) f = 0.25f; if (f > 1) f = 1; }
         if (f > 0) LOG("[res] 3D scale fixed at %.3f (rs_forceResolution; the game clamps it to the mode's maximum) (gear scale %s, gear DRS %d, DM_ETERNAL_RES %s, DM_ETERNAL_DRS %s)",
@@ -146,14 +147,10 @@ static void build(void) {
               {"joy_deltaPerMSLook", "1000"}, {"joy_edgeAccelerationScalar", "0"}, {"joy_mergedDeadZoneAngle", "0"}, {"joy_smoothingEnabled", "0"}};
           for (size_t i = 0; i < sizeof sets / sizeof *sets; i++) { add("+set"); add(sets[i][0]); add(sets[i][1]); }
       } }
-    // [ETERNAL] Aim assist strength (gear menu, DM_AA_STRENGTH; 0 = "as on the Switch"): Eternal has the scalars the console options
-    // use, aa_OPTIONS_FrictionScalar / aa_OPTIONS_AdhesionScalar ("Scales the strength of the final friction / adhesion value for
-    // player aim assist", float, default 1.0, unbounded: main+0xc79798 / 0xc797cc), so no game memory is touched (DOOM 2016's
-    // hle_hid.c path works on its own addresses and stays off here). g_setting_aim_assist (0 off, 1 on, 2 joystick only) stays the
-    // in-game option.
-    { const char *e = getenv("DM_AA_STRENGTH"); double a = e && *e ? atof(e) : 1;
-      if (a > 0) { static char av[16]; if (a > 4) a = 4; snprintf(av, sizeof av, "%.2f", a);
-                   add("+set"); add("aa_OPTIONS_FrictionScalar"); add(av); add("+set"); add("aa_OPTIONS_AdhesionScalar"); add(av); } }
+    // [ETERNAL, as DOOM 2016's DM_AA_STRENGTH] Aim assist on the single-player methods: aa_DESIGN_override 1 copies the weapon's SP aim
+    // assist data into the aa_DESIGN_* cvars (main+0x23dfcd4, the same mechanism as 2016); hle_eternal_ui.c then turns the MP methods off
+    // and holds those values x DM_AA_STRENGTH. DM_AA_STRENGTH=0 keeps the game's (weak) MP-method assist.
+    { const char *e = getenv("DM_AA_STRENGTH"); if (!(e && *e && atof(e) <= 0)) { add("+set"); add("aa_DESIGN_override"); add("1"); } }
     // [ETERNAL] 3D resolution (dm_eternal_res_policy above; hle_eternal_ui.c has the renderer's rule): a fixed scale -> rs_forceResolution
     // (clamped by the game to the mode's maximum), else the DRS checkbox decides rs_enable; with the DRS off the handheld scale follows the
     // operation mode live (hle_eternal_ui.c).

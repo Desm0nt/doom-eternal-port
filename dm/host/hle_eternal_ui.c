@@ -8,8 +8,8 @@
 // Resolution (main+0x3276a54.., the renderer's resolution scale, once a frame): rs_forceResolution > 0 -> scale = clamp(force, 0.1, the
 // mode's maximum: rs_maximumResolutionScale_Docked 1.0 / _Handheld 0.72); else rs_enable 0 (and rs_debug 0) -> scale 1.0 in either mode;
 // else the DRS between the mode's minimum and maximum. The scale picks one of 81 levels (main+0x65b1358) for the 3D targets; UI and the
-// final image stay at the output size. Policy (hle_args.c dm_eternal_res_policy): a scale picked in the gear menu (DM_DOOM_RES) or the
-// developer override DM_ETERNAL_RES is forced at boot (+set) and stays; with neither and the DRS off, docked renders at 1.0 (the owner's
+// final image stay at the output size. Policy (hle_args.c dm_eternal_res_policy, DOOM 2016's rule): DRS on -> the DRS decides; DRS off ->
+// the gear's scale (DM_DOOM_RES) or the developer override DM_ETERNAL_RES is forced at boot (+set) and stays; with neither, docked renders at 1.0 (the owner's
 // docked quality) and handheld - the "light mode" - at DM_ETERNAL_HANDHELD_RES (default 0.72 = the Switch's handheld maximum), written
 // here whenever the operation mode changes (nativeSetOpmode), as the Switch drops the handheld game to its handheld budget. DRS on: the
 // game's own limits per mode, nothing written.
@@ -37,10 +37,16 @@ static int base_ok(void) {
     if (!g_b) for (int m = 0; m < g_nmod; m++) if (!strcmp(g_mod[m].name, "main")) { g_sz = g_mod[m].size; g_b = g_mod[m].base; }
     return g_b != NULL;
 }
-enum { CV_RS_FORCE, CV_RS_ENABLE, CV_AA_SETTING, CV_IN_JOY, CV_MP_FRICTION, CV_MP_ADHESION, CV_MARK_INACTIVE, CV_N };
+enum { CV_RS_FORCE, CV_RS_ENABLE, CV_AA_SETTING, CV_IN_JOY, CV_MP_FRICTION, CV_MP_ADHESION, CV_MARK_INACTIVE,
+       CV_AA_OVERRIDE, CV_FMIN, CV_FMAX, CV_FMINZ, CV_FMAXZ, CV_ADH, CV_ADHZ, CV_FRAD, CV_ARAD, CV_RS_DROP_TH, CV_RS_RAISE_TH, CV_N };
 static const struct { uint32_t off; const char *name; } k_cv[CV_N] = {
     {0x78d9d20, "rs_forceResolution"}, {0x78d9c50, "rs_enable"}, {0x6948038, "g_setting_aim_assist"}, {0x7d26418, "in_joystick"},
-    {0x69bfb10, "aa_useMPFriction"}, {0x69bfa20, "aa_useMPAdhesion"}, {0x6a15618, "in_MarkJoystickInactiveOnMouseInput"}};
+    {0x69bfb10, "aa_useMPFriction"}, {0x69bfa20, "aa_useMPAdhesion"}, {0x6a15618, "in_MarkJoystickInactiveOnMouseInput"},
+    {0x69bf5e8, "aa_DESIGN_override"}, {0x69bf750, "aa_DESIGN_FrictionMultiplierMin"}, {0x69bf7c8, "aa_DESIGN_FrictionMultiplierMax"},
+    {0x69bf840, "aa_DESIGN_FrictionMultiplierMinZoom"}, {0x69bf8b8, "aa_DESIGN_FrictionMultiplierMaxZoom"},
+    {0x69bf660, "aa_DESIGN_AdhesionContributionPctMax"}, {0x69bf6d8, "aa_DESIGN_AdhesionContributionPctMaxZoom"},
+    {0x69bf930, "aa_DESIGN_FrictionOptimalRadius"}, {0x69bf9a8, "aa_DESIGN_AdhesionOptimalRadius"},
+    {0x78da350, "rs_dropThreshold"}, {0x78da3c8, "rs_raiseThreshold"}};
 // The value block of cvar i, NULL until the object is constructed (or when this is another executable: then never again).
 static uint8_t *cv(int i) {
     static int bad[CV_N];
@@ -52,6 +58,7 @@ static uint8_t *cv(int i) {
     return (uint8_t *)(uintptr_t)v;
 }
 static int cv_i(int i, int def) { uint8_t *p = cv(i); return p ? *(const int32_t *)(p + 8) : def; }
+static float cv_f(int i, float def) { uint8_t *p = cv(i); return p ? *(const float *)(p + 0xc) : def; }
 static void cv_set(int i, float v) { uint8_t *p = cv(i); if (p) { *(int32_t *)(p + 8) = (int32_t)v; *(float *)(p + 0xc) = v; } }
 
 // ---- resolution policy, live with the operation mode
@@ -84,6 +91,29 @@ static void aa_gates_log(void) {
     LOG("[aa] gates: g_setting_aim_assist %d (0 off, 1 on, 2 joystick only), in_joystick %d, aa_useMPFriction %d, aa_useMPAdhesion %d, "
         "in_MarkJoystickInactiveOnMouseInput %d -> %s", v[0], v[1], v[2], v[3], v[4], v[0] > 0 && v[1] > 0 ? "aim assist can run" : "aim assist OFF (a game gate)");
 }
+// [as DOOM 2016, BUGS_AND_FIXES 27 "РАБОТАЕТ!!1"] DM_AA_STRENGTH=<s> (default 1, gear menu): the game defaults to the MP friction /
+// adhesion methods (aa_useMPFriction / aa_useMPAdhesion "1"), whose friction floor comes from the weapon decl and barely slows the aim;
+// the SP methods read the aa_DESIGN_* values. hle_args.c passes +set aa_DESIGN_override 1, so the weapon's SP values are copied into
+// the aa_DESIGN_* cvars (main+0x23dfcd4) the first time a weapon's assist data is fetched; here the MP methods are switched off at every
+// npad read, the copied values are captured once (first non-zero, or after ~1 min of reads: then defaults) and held scaled by s
+// (missing / zero values take 0.35 / 0.6 friction, 0.6 / 0.8 adhesion, radius 160, as 2016). 0 = the game's MP-method assist.
+static void aa_strength(void) {
+    static float str = -1, base[8]; static int phase;
+    if (str < 0) { const char *e = getenv("DM_AA_STRENGTH"); str = e && *e ? (float)atof(e) : 1; if (!(str > 0)) str = 0; if (str > 4) str = 4;
+                   LOG("[aa] strength %.2f: %s", str, str > 0 ? "SP friction / adhesion methods with the weapon's aa_DESIGN_* values scaled (as DOOM 2016)" : "the game's MP methods"); }
+    if (str <= 0 || !cv(CV_MP_FRICTION) || !cv(CV_FMAX)) return;
+    cv_set(CV_MP_FRICTION, 0); cv_set(CV_MP_ADHESION, 0);
+    if (cv_i(CV_AA_OVERRIDE, 1) == 0) cv_set(CV_AA_OVERRIDE, 1);   // value only: the copy needs the +set (modified flag)
+    static const int k[8] = {CV_FMIN, CV_FMAX, CV_FMINZ, CV_FMAXZ, CV_ADH, CV_ADHZ, CV_FRAD, CV_ARAD};
+    static const float def[8] = {0.35f, 0.6f, 0.35f, 0.6f, 0.6f, 0.8f, 160, 160};
+    if (phase < 3600) { phase++; if (cv_f(CV_FMIN, 0) > 0 || cv_f(CV_FMAX, 0) > 0 || cv_f(CV_ADH, 0) > 0) phase = 3600; }
+    if (phase == 3600) {
+        for (int i = 0; i < 8; i++) { float v = cv_f(k[i], 0); base[i] = v > 0 ? v : def[i]; }
+        phase = 3601;
+        LOG("[aa] strength: base friction min/max %.2f/%.2f zoom %.2f/%.2f, adhesion %.2f/%.2f, radius %.0f/%.0f (x %.2f)", base[0], base[1], base[2], base[3], base[4], base[5], base[6], base[7], str);
+    }
+    if (phase == 3601) for (int i = 0; i < 8; i++) cv_set(k[i], i < 6 ? fminf(base[i] * str, i < 4 ? 0.95f : 1.0f) : base[i] * (str > 1 ? sqrtf(str) : 1));
+}
 // The npad read (hle_hid.c GetNpadState, inside GetUsercmd's joystick poll): before the game decides useAimAssist for this usercmd.
 void dm_eternal_npad_hook(void) {
     static int force = -1, log = -1;
@@ -91,6 +121,7 @@ void dm_eternal_npad_hook(void) {
                      if (force) LOG("[aa] DM_AIM_ASSIST_FORCE=1: g_setting_aim_assist / in_joystick kept on, useAimAssist set at every npad read"); }
     aa_gates_log();
     uint8_t *ug = ucmdgen(); if (!ug) return;
+    aa_strength();
     if (force) {
         if (cv_i(CV_AA_SETTING, 1) == 0) cv_set(CV_AA_SETTING, 1);
         if (cv_i(CV_IN_JOY, 1) == 0) cv_set(CV_IN_JOY, 1);
@@ -107,5 +138,22 @@ void dm_eternal_npad_hook(void) {
     }
 }
 // The game main thread fetching system notifications (hle_oe.c TryPopNotificationMessage): once a frame, between frames.
-void dm_eternal_frame_hook(void) { res_sync(); }
+// [as DOOM 2016's DM_DOOM_DRS_FPS] DRS target: Eternal drops above rs_dropThreshold x budget and raises below rs_raiseThreshold x budget,
+// budget = main+0x65b149c (33.3 ms; 50 in the game's 20 fps mode). While rs_enable != 0 the thresholds are set so the target is
+// DM_DOOM_DRS_FPS (default 60, 2016's gear default; 30 / 45 / 60): drop = (1000 / fps) / budget, raise = 0.945 x drop (2016's ratio);
+// re-applied when the game rewrites them. The GPU time the controller sees is our GPU busy time (xbg_game.cpp DM_GFX_TS_BUSY: the
+// counter report timestamps exclude GPU idle between our submissions -- 2016's "our GPU time" fed to the controller).
+// DM_DOOM_DRS_FPS=0: the game's thresholds (a 30 fps target).
+static void drs_target(void) {
+    static int fps = -1; if (fps < 0) { const char *e = getenv("DM_DOOM_DRS_FPS"); fps = e && *e ? atoi(e) : 60; if (fps && (fps < 20 || fps > 120)) fps = 60; }
+    if (!fps || cv_i(CV_RS_ENABLE, 0) == 0 || !cv(CV_RS_DROP_TH) || !base_ok()) return;
+    float budget = *(const float *)(g_b + 0x65b149c); if (!(budget > 5 && budget < 200)) return;
+    float drop = 1000.0f / fps / budget, raise = drop * 0.945f;
+    if (fabsf(cv_f(CV_RS_DROP_TH, 0) - drop) > 1e-4f || fabsf(cv_f(CV_RS_RAISE_TH, 0) - raise) > 1e-4f) {
+        cv_set(CV_RS_DROP_TH, drop); cv_set(CV_RS_RAISE_TH, raise);
+        static int n; if (n++ < 20) LOG("[drs] target %d fps: rs_dropThreshold %.3f rs_raiseThreshold %.3f (x budget %.2f ms = drop %.2f / raise %.2f ms of GPU busy time)",
+                                       fps, drop, raise, budget, drop * budget, raise * budget);
+    }
+}
+void dm_eternal_frame_hook(void) { res_sync(); drs_target(); }
 #endif
