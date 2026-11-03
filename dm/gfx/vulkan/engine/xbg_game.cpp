@@ -755,6 +755,14 @@ namespace warm{extern uint64_t hits,creates,create_ns,create_max_ns;extern std::
     extern bool compute_on,compute_reuse;extern uint64_t cs_hits,cs_creates,cs_create_ns,cs_create_max_ns;extern std::atomic<uint64_t> cs_built;void tick(uint64_t presents);}   // [ETERNAL] compute warm-up (DM_GFX_WARM_COMPUTE), periodic list flush
     namespace warm{extern bool cs_started;extern std::atomic<uint64_t> cs_all_found,cs_all_built,cs_all_skipped,cs_all_failed,cs_all_ns;extern uint64_t cs_all_late;void cs_all_live(const std::string &shader_key,const std::string &bytes);}   // [ETERNAL nx2a] DM_GFX_WARM_ALL_CS
     namespace warm{extern bool sh_on;extern uint64_t sh_hits,sh_waits,sh_wait_ns,sh_sync,sh_recorded;extern std::atomic<uint64_t> sh_built,sh_failed,sh_build_ns;}   // [ETERNAL warmlibs] prebuilt shaders (DM_GFX_WARM_SHADERS)
+// [ETERNAL async] DM_GFX_ASYNC_PIPE (default 0; proposed 3): a frame never waits for the driver's compile of a graphics pipeline (15-40 ms each on Turnip; 26 + 26 shader
+// loads = 392 ms in one frame entering a new part of a level). Bits: 1 = a draw whose pipeline is not built is left out while background threads build it
+// (warm::async_request; nx2android's attachment-age rule, apipe::state_ok), the record goes to the warm list at once; 2 = also a draw whose program's shader
+// is not loaded yet (OP_BIND_PROGRAM: prep threads load it, the draw is left out by the same rule, a dispatch loads it at once); 4 = draws counted by a
+// reported occlusion query may be left out too. DM_GFX_ASYNC_PIPE_THREADS (default 2) background builders. Live: DM_CTL can not change it (read once).
+namespace apipe{int mode=-1;unsigned threads=2;uint64_t skipped=0,shader_skipped=0,shader_requests=0,pending_resolved=0;
+    int on(){if(mode<0){const char *e=getenv("DM_GFX_ASYNC_PIPE");mode=e && *e?int(strtol(e,nullptr,0))&7:0;e=getenv("DM_GFX_ASYNC_PIPE_THREADS");threads=unsigned(std::min(4L,std::max(1L,e && *e?strtol(e,nullptr,0):2L)));
+        xbg_logf("NVN DM_GFX_ASYNC_PIPE=%d threads=%u (0x1 graphics pipelines built in the background, the draw left out until ready when its targets are 3+ presents old; 0x2 also draws whose shader is still loading; 0x4 also draws inside reported occlusion queries)",mode,threads);}return mode;}}
 // 长帧日志的读数（nvn_vk.c 把它们接到 hle_nvn.c 的 mtl_create_* / mtl_pkg_stats / mtl_upload_* / mtl_gpu_ms）：自启动起的累计，图形线程写、
 // 游戏线程读。只算帧里同步做的：管线现建（预热和后台建的不算）、着色器载入（读文件、SPIR-V 改写、建模块）、贴图整份上传（含解交错与 BC 解码）。
 // Readings for the long-frame log (nvn_vk.c wires them to hle_nvn.c's mtl_create_* / mtl_pkg_stats / mtl_upload_* / mtl_gpu_ms): totals since
@@ -763,6 +771,7 @@ namespace warm{extern uint64_t hits,creates,create_ns,create_max_ns;extern std::
 // deswizzle and BC decode).
 namespace hud{
 std::atomic<uint64_t> pipelines{0},pipeline_ns{0},shaders{0},shader_ns{0},uploads{0},reuploads{0},upload_bytes{0},upload_ns{0},frame{0};
+std::atomic<uint64_t> made{0},made_ns{0},partial_ns{0};   // [ETERNAL async] images created synchronously (vkCreateImage + memory) and partial re-upload CPU, for asyncx (not in the long-frame line)
 // 每帧的 GPU 时间：每个槽的时间戳跨度记到提交它时的 HLE 帧（xbg_game_set_frame）；读的是 8 帧以前的帧，与正在写的不是同一格。
 // GPU time per frame: each slot's timestamp span goes to the HLE frame current when it was submitted (xbg_game_set_frame); readers ask for a
 // frame 8 frames back, never the entry being written.
@@ -809,6 +818,10 @@ bool ab_enabled(){if(ab_period<=0)return true;ab_on=((std::chrono::steady_clock:
 //  - any direct queue operation of the front (present, vkQueueWaitIdle) drains first.
 // The ring is never resized: a packet larger than 1/8 of it (or with a pNext chain) is executed synchronously after a drain (fallbacks=).
 extern "C" unsigned dm_pin_mask(void) __attribute__((weak));   // vulkan_present.cpp: the cores the translator is pinned to (0 = none)
+// [ETERNAL async] A background asset thread (pipeline builders, shader prep, list writer): named, nice `nice`, and kept off the translator's pinned cores (it
+// inherits the affinity of whoever started it: the game thread or the translator itself), unless that leaves no core.
+void bg_thread_init(const char *name,int nice){pthread_setname_np(pthread_self(),name);setpriority(PRIO_PROCESS,0,nice);const unsigned pin=dm_pin_mask?dm_pin_mask():0u;if(!pin)return;
+    long n=sysconf(_SC_NPROCESSORS_CONF);if(n<1 || n>32)n=n<1?8:32;cpu_set_t set;CPU_ZERO(&set);for(long c=0;c<n;c++)if(!(pin>>c&1))CPU_SET(int(c),&set);if(CPU_COUNT(&set))sched_setaffinity(0,sizeof set,&set);}
 extern "C" void dm_record_thread_register(int tid) __attribute__((weak));   // vulkan_present.cpp -> perf_android.c: the ADPF session may hold dm-record
 // [ETERNAL nx2b] DM_GFX_DYN_STATE: vkCmdSet* entry points behind the dynamic states (not among the vk_tramp exports: vkGetDeviceProcAddr at initialization)
 namespace dynst{void report(double f);PFN_vkCmdSetBlendConstants pblend=nullptr;PFN_vkCmdSetStencilCompareMask pcmp=nullptr;PFN_vkCmdSetStencilWriteMask pwr=nullptr;PFN_vkCmdSetStencilReference pref=nullptr;
@@ -1815,7 +1828,9 @@ extern uint64_t guest_barriers_skipped,storage_chained,storage_merges,barriers_a
 namespace bright{extern bool enabled;extern uint64_t applied;extern float last_k;}
 // [ETERNAL fix2/holes] hole-hunt counters (NVN PERF holes, per window): pre = depth-only draws, eq = EQUAL-test draws, eq_nomatch = EQUAL draws whose raster / viewport / scissor state equals no depth-only draw of the frame on the same depth image (by field), a2c = draws with alpha-to-coverage on, a2c_off = of those turned off on a 1-sample pass (DM_GFX_HOLES_FIX bit 2), restart_list = draws with primitive restart on a list topology (Vulkan does not restart lists), bypass_overwrite = GS-bypass records written twice in one frame (diff = with another list), nontrivial = records of draws with instances != 1 / base instance != 0, extra_lists / inst_replay = bypass replays made by bits 8 / 4.
 namespace holes_dx{uint64_t pre=0,eq=0,eq_nomatch=0,a2c=0,a2c_off=0,restart_list=0,byp_over=0,byp_over_diff=0,byp_nontriv=0,byp_extra=0,byp_inst=0,eq_bias=0;uint64_t nomatch_field[10]={};}
+void async_report(double f);void async_frame();   // [ETERNAL async] defined after namespace ts
 void perf_frame(){
+    async_frame();
     {const uint64_t d=slot_serial-chunk::frame_serial;if(chunk::frame_serial && d)chunk::subs_ema+=(double(std::min<uint64_t>(d,512))-chunk::subs_ema)*0.1;chunk::frame_serial=slot_serial;}   // [ETERNAL] submissions this frame
     {texel_distinct+=texel_frame_keys.size();for(auto k:texel_frame_keys)if(texel_prev_keys.count(k))++texel_reused;texel_prev_keys.swap(texel_frame_keys);texel_frame_keys.clear();}
     if(completion_wait_enabled)fold_completion_wait_stats();
@@ -1930,6 +1945,7 @@ void perf_frame(){
          (unsigned long long)g::src_zc,(unsigned long long)g::src_copy,(unsigned long long)g::to_copy,(unsigned long long)g::cpu_levels,(unsigned long long)g::skipped[0],(unsigned long long)g::skipped[1],(unsigned long long)g::skipped[2],(unsigned long long)g::skipped[3],(unsigned long long)g::verified,(unsigned long long)g::mismatches);
      g::gpu_n=g::gpu_bytes=g::gpu_ns=g::cpu_n=g::cpu_bytes=g::cpu_ns=g::src_zc=g::src_copy=g::to_copy=g::cpu_levels=0;for(auto &k:g::skipped)k=0;}
     ts::report(f);zcl::report(f);   // [ETERNAL] NVN PERF texstream / zc-linear-tex
+    async_report(f);   // [ETERNAL async] NVN PERF async
     if(shaders_reused || shader_reuse_mismatches){xbg_logf("NVN PERF shader_reuse window reused=%llu mismatches=%llu",(unsigned long long)shaders_reused.load(),(unsigned long long)shader_reuse_mismatches.load());shaders_reused=shader_reuse_mismatches=0;}
     if(samples_inpass_n){xbg_logf("NVN PERF samples_inpass=%.1f",samples_inpass_n/f);samples_inpass_n=0;}
     if(wb_skip){xbg_logf("NVN PERF wbskip ab=%d skipped=%.1f (%.2fMB)",int(ab_frame_on),wb_skipped/f,wb_skipped_bytes/1048576.0/f);wb_skipped=wb_skipped_bytes=0;}
@@ -2863,6 +2879,7 @@ struct Image {
     uint32_t ph_base=0,view_gen=0;uint64_t ph_gen=0;
     uint64_t upload_seq=0,probe_seen=0;   // [ETERNAL nx2b] DM_GFX_PROBES 0x4: write_seq at the last upload; the newest overlapping write already reported
     uint64_t lrz_slot=0;   // [ETERNAL nx2b] DM_GFX_PARTS_LRZ: slot_serial of its last pass as a depth attachment
+    uint64_t rt_last=0,rt_frames=0;   // [ETERNAL async] DM_GFX_ASYNC_PIPE: 1 + the present it was last an attachment in, and in how many presents in a row up to it (rt_age)
     // [ETERNAL] zcl (DM_GFX_ZC_LINEAR_TEX): a LINEAR texture sampled in place, the VkImage bound to a zero-copy chunk's memory (hold keeps the chunk
     // backing alive, zcl_gen = the chunk generation it was bound at); never uploaded, hashed or write-tracked; `memory` stays null (not ours to free).
     bool zcl=false;uint64_t zcl_gen=0;std::shared_ptr<void> zcl_hold;
@@ -4039,6 +4056,14 @@ int mode=-1;bool thread_on=true,gpu_on=true,reg_on=true,ph_on=true;uint64_t sync
 // (im.sparse*), so a later remap or write is seen (nvn_sparse_since -> rehash). The worker does exactly that before its copy (the nvn_sparse_* calls lock g_vp_mu,
 // nvn_dirty_protect is atomic per page; a finalized pool's range stays reserved as zero pages, so a late read cannot fault) and land() sets im.sparse* from it.
 uint64_t reg_min_bytes=65536,use_min_bytes=65536;bool sparse_on=false;
+// [ETERNAL async] DM_GFX_ASYNC_TEX (default 1; proposed 3). Bit 1, hold: a texture already queued with the worker (pending, being prepared or prepared and not
+// landed: `inflight`) is never made again synchronously by serve, and is not queued twice. Before, serve's per-frame synchronous allowance (and the next
+// frame's) re-made queued textures on the translation thread, enqueue queued a texture again once its job had left `pending`, and the worker's results were
+// dropped as dup at adoption (session_all.log: dropped dup 4303-9999 per 60 frames, ready backlog 88113 jobs / 153 MB, ~0 landed; the adoption budget spent
+// on destroying them). A held registration (zero-content wait) is promoted to a sampled request (no more waiting). Bit 2: sampled first uses of textures in
+// virtual pools go to the worker too (DM_GFX_TEXSTREAM_SPARSE's default): the 1146 synchronous first uploads (148 MB, 125 ms) of the 189 s frame were those
+// (NVN PERF texstream-firstuse not_queued sparse=18.8/frame), as DM_GFX_TEXSTREAM_SPARSE=0 sent every one of them through serve's synchronous get_image.
+int async_tex=1;std::unordered_set<uint64_t> inflight;uint64_t held=0,held_promoted=0,held_frame=0,land_total=0;   // inflight: under mu; held*: translation thread
 bool sampled_ctx=false;   // the get_image caller samples the texture through a descriptor: a placeholder (small levels / the zero texture) is acceptable
 struct SampledCtx{bool old;explicit SampledCtx(bool v):old(sampled_ctx){sampled_ctx=v;}~SampledCtx(){sampled_ctx=old;}};
 bool on(){
@@ -4052,7 +4077,9 @@ bool on(){
         sync_us=uint64_t(std::max<long long>(num("DM_GFX_TEXSTREAM_SYNC_US",2000),0));frame_us=uint64_t(std::max<long long>(num("DM_GFX_TEXSTREAM_FRAME_US",3000),100));
         frame_n=uint64_t(std::max<long long>(num("DM_GFX_TEXSTREAM_FRAME_N",512),1));frame_bytes=uint64_t(std::max<long long>(num("DM_GFX_TEXSTREAM_FRAME_MB",48),1))<<20;
         ph_bytes=uint64_t(std::max<long long>(num("DM_GFX_TEXSTREAM_PH_KB",16),1))<<10;min_bytes=uint64_t(std::max<long long>(num("DM_GFX_TEXSTREAM_MIN_KB",64),1))<<10;
-        reg_min_bytes=uint64_t(std::max<long long>(num("DM_GFX_TEXSTREAM_REG_MIN_KB",(long long)(min_bytes>>10)),0))<<10;use_min_bytes=uint64_t(std::max<long long>(num("DM_GFX_TEXSTREAM_USE_MIN_KB",(long long)(min_bytes>>10)),0))<<10;sparse_on=num("DM_GFX_TEXSTREAM_SPARSE",0)!=0;   // [ETERNAL nx2b]
+        async_tex=int(num("DM_GFX_ASYNC_TEX",1))&3;   // [ETERNAL async]
+        reg_min_bytes=uint64_t(std::max<long long>(num("DM_GFX_TEXSTREAM_REG_MIN_KB",(long long)(min_bytes>>10)),0))<<10;use_min_bytes=uint64_t(std::max<long long>(num("DM_GFX_TEXSTREAM_USE_MIN_KB",(long long)(min_bytes>>10)),0))<<10;sparse_on=num("DM_GFX_TEXSTREAM_SPARSE",(async_tex&2)?1:0)!=0;   // [ETERNAL nx2b]
+        xbg_logf("NVN DM_GFX_ASYNC_TEX=%d (0x1 a texture queued with the texstream worker is never made synchronously meanwhile nor queued twice; 0x2 sampled first uses in virtual pools prepared by the worker: DM_GFX_TEXSTREAM_SPARSE default)",async_tex);
         xbg_logf("NVN texstream first-use: reg_min_kb=%llu use_min_kb=%llu sparse=%d (DM_GFX_TEXSTREAM_REG_MIN_KB, _USE_MIN_KB, _SPARSE)",(unsigned long long)(reg_min_bytes>>10),(unsigned long long)(use_min_bytes>>10),int(sparse_on));
         zero_ms=uint64_t(std::max<long long>(num("DM_GFX_TEXSTREAM_ZERO_MS",250),0));zero_tries=unsigned(std::max<long long>(num("DM_GFX_TEXSTREAM_ZERO_TRIES",8),0));
         xbg_logf("NVN texstream mode=%d thread=%d gpu=%d reg=%d placeholder=%d sync_us=%llu frame n/MB/us=%llu/%llu/%llu ph_kb=%llu min_kb=%llu zero %llu ms x%u (DM_GFX_TEXSTREAM, _THREAD, _GPU, _REG, _PH, _SYNC_US, _FRAME_N, _FRAME_MB, _FRAME_US, _PH_KB, _MIN_KB, _ZERO_MS, _ZERO_TRIES)",
@@ -4129,7 +4156,9 @@ uint32_t ph_level(const Image &im){
 bool enqueue(const tex_t &t,Kind kind,Image *im){
     std::lock_guard<std::mutex> l(mu);
     auto f=pending.find(t.serial);
-    if(f!=pending.end()){Job &j=f->second;if(kind!=K_REG && j.kind==K_REG){order.erase(okey(j.kind,j.seq));j.kind=kind;order.emplace(okey(kind,j.seq),t.serial);}++q_dup;return true;}
+    if(f!=pending.end()){Job &j=f->second;if(kind!=K_REG && j.kind==K_REG){order.erase(okey(j.kind,j.seq));j.kind=kind;if(async_tex&1){j.not_before=0;j.tries=zero_tries;}order.emplace(okey(kind,j.seq),t.serial);}++q_dup;return true;}
+    if((async_tex&1) && kind!=K_PH && inflight.count(t.serial)){++q_dup;return true;}   // [ETERNAL async] being prepared or prepared: one job per texture
+    if(kind!=K_PH)inflight.insert(t.serial);
     Job j;j.serial=t.serial;j.t=t;j.kind=kind;j.seq=++seq;j.im=im;
     if(im){j.ph_gen=im->ph_gen;j.w=im->width;j.h=im->height;j.d=im->depth;j.levels=im->levels;j.layers=im->layers;j.bpp=im->bpp;int bw=1,bh=1;nvn_fmt_bpb(t.d.format,&bw,&bh);j.native=!im->decoded && (bw>1 || bh>1);}
     order.emplace(okey(kind,j.seq),t.serial);pending.emplace(t.serial,std::move(j));++(kind==K_USE?q_use:kind==K_PH?q_ph:q_reg);
@@ -4204,7 +4233,7 @@ void land(Job &j,Image &im){Slot &s=recording_slot();
     if(partial_eligible(im,&im.source) && !ab_off("texdirty")){nvn_dirty_protect(im.source.mem,im.source.L.size);im.dirty_stamp=im.dirty_seen=nvn_dirty_now();im.stable_checks=4;}
     ++f_n;f_bytes+=j.bytes;}
 void adopt(Job &j){
-    {std::lock_guard<std::mutex> l(mu);ready_bytes-=std::min(ready_bytes,j.bytes+j.t.L.size);}cv.notify_one();
+    {std::lock_guard<std::mutex> l(mu);ready_bytes-=std::min(ready_bytes,j.bytes+j.t.L.size);if(j.kind!=K_PH)inflight.erase(j.serial);}cv.notify_one();
     if(j.failed || (j.kind!=K_PH && !j.made)){drop(j,drop_fail);return;}
     const tex_t &t=j.t;
     if(j.kind!=K_PH){
@@ -4212,13 +4241,13 @@ void adopt(Job &j){
         if(!bindless::live(t) || !bindless::guest_ok(uint64_t(uintptr_t(t.mem)),t.L.size)){drop(j,drop_dead);return;}
         {Image *alias=nullptr;for_images_overlapping(uint64_t(uintptr_t(t.mem)),1,[&](Image &c){if(!alias && c.source.mem==t.mem && !memcmp(&c.source.d,&t.d,sizeof(t.d)))alias=&c;});if(alias){drop(j,drop_alias);return;}}   // get_image_slow aliases it
         Image &im=*j.made;image_account(im);auto it=images.emplace(t.serial,std::move(j.made)).first;image_index_add(t.serial,it->second.get());++memo_check_gen;++memo_bump[4];note_created(t.serial);front_put(t.serial,&im);provenance_image("CREATE",&t,im);
-        land(j,im);bindless::adopt_made(t.serial,&im,j.kind==K_USE);++landed;landed_bytes+=j.bytes;
+        land(j,im);bindless::adopt_made(t.serial,&im,j.kind==K_USE);++landed;++land_total;landed_bytes+=j.bytes;
         {static unsigned n=0;if(n++<8)xbg_logf("NVN texstream landed serial=%llu fmt=%#x %ux%ux%u levels=%u layers=%u bytes=%llu kind=%d gpu=%d prep_ms=%.2f",(unsigned long long)t.serial,t.d.format,im.width,im.height,im.depth,im.levels,im.layers,(unsigned long long)j.bytes,int(j.kind),int(j.gpu),j.prep_ns/1e6);}
     }else{
         Image *im=find_image(t.serial);
         if(!im || im!=j.im || !im->ph_base || !im->uploaded || im->gpu_written){drop(j,drop_stale);return;}   // completed, re-uploaded, invalidated or rendered into meanwhile
         if(im->ph_gen!=j.ph_gen){drop(j,drop_stale);complete(*im);return;}   // blocks re-uploaded since: ask again for the newer content
-        land(j,*im);im->ph_base=0;++im->view_gen;++im->ph_gen;note_created(t.serial);++memo_check_gen;++memo_bump[4];++landed_ph;landed_bytes+=j.bytes;
+        land(j,*im);im->ph_base=0;++im->view_gen;++im->ph_gen;note_created(t.serial);++memo_check_gen;++memo_bump[4];++landed_ph;++land_total;landed_bytes+=j.bytes;
     }
 }
 // Translation thread, engine mutex held (every guest submit and present): adopt what the worker prepared, within this frame's budget
@@ -4234,11 +4263,15 @@ void pump(){
 }
 // A pool that goes away: no job of its range stays queued, and a worker read of it finishes first
 [[maybe_unused]] void pool_forget(uintptr_t lo,size_t n){if(!on())return;{std::unique_lock<std::shared_timed_mutex> g(guest_mu);}
-    std::lock_guard<std::mutex> l(mu);for(auto it=pending.begin();it!=pending.end();){const uintptr_t a=uintptr_t(it->second.t.mem);if(a>=lo && a-lo<n){order.erase(okey(it->second.kind,it->second.seq));it=pending.erase(it);++forgot;}else ++it;}}
-[[maybe_unused]] void forget_serial(uint64_t serial){if(!on())return;std::lock_guard<std::mutex> l(mu);auto f=pending.find(serial);if(f==pending.end())return;order.erase(okey(f->second.kind,f->second.seq));pending.erase(f);++forgot;}
+    std::lock_guard<std::mutex> l(mu);for(auto it=pending.begin();it!=pending.end();){const uintptr_t a=uintptr_t(it->second.t.mem);if(a>=lo && a-lo<n){order.erase(okey(it->second.kind,it->second.seq));inflight.erase(it->first);it=pending.erase(it);++forgot;}else ++it;}}
+[[maybe_unused]] void forget_serial(uint64_t serial){if(!on())return;std::lock_guard<std::mutex> l(mu);auto f=pending.find(serial);if(f==pending.end())return;order.erase(okey(f->second.kind,f->second.seq));pending.erase(f);inflight.erase(serial);++forgot;}
+// [ETERNAL async] DM_GFX_ASYNC_TEX 0x1, serve's side: is this texture with the worker? A held registration becomes a sampled request (no zero-content wait).
+bool hold(uint64_t serial){if(!(async_tex&1) || !on())return false;std::lock_guard<std::mutex> l(mu);if(!inflight.count(serial))return false;
+    auto f=pending.find(serial);if(f!=pending.end() && f->second.kind==K_REG){Job &j=f->second;order.erase(okey(j.kind,j.seq));j.kind=K_USE;j.not_before=0;j.tries=zero_tries;order.emplace(okey(K_USE,j.seq),serial);++held_promoted;}
+    ++held;++held_frame;return true;}
 void shutdown(){
     if(mode<=0)return;{std::lock_guard<std::mutex> l(mu);stop=true;}cv.notify_all();if(worker){worker->join();delete worker;worker=nullptr;}
-    std::deque<Job> r;std::map<uint64_t,Job> p;{std::lock_guard<std::mutex> l(mu);r.swap(ready);p.swap(pending);order.clear();ready_bytes=0;}
+    std::deque<Job> r;std::map<uint64_t,Job> p;{std::lock_guard<std::mutex> l(mu);r.swap(ready);p.swap(pending);order.clear();ready_bytes=0;inflight.clear();}
     for(Job &j:r)drop(j,drop_dead);r.clear();p.clear();cur.reset();
     std::vector<Chunk*> f;{std::lock_guard<std::mutex> l(mu);f.swap(free_chunks);stopped=true;}for(Chunk *c:f)chunk_destroy(c);
 }
@@ -4247,6 +4280,8 @@ void report(double f){
     if(want_small||want_sparse||q_small||q_sparse)xbg_logf("NVN PERF texstream-firstuse per_frame queued_small=%.1f queued_sparse=%.1f not_queued: small=%.1f sparse=%.1f (use_min_kb=%llu reg_min_kb=%llu sparse=%d)",
         q_small/f,q_sparse/f,want_small/f,want_sparse/f,(unsigned long long)(use_min_bytes>>10),(unsigned long long)(reg_min_bytes>>10),int(sparse_on));   // [ETERNAL nx2b]
     q_small=q_sparse=want_small=want_sparse=0;
+    if(held || held_promoted){size_t inf;{std::lock_guard<std::mutex> l(mu);inf=inflight.size();}   // [ETERNAL async] DM_GFX_ASYNC_TEX
+        xbg_logf("NVN PERF texstream-async mode=%d per_frame held=%.1f promoted_registrations=%.1f inflight=%zu",async_tex,held/f,held_promoted/f,inf);held=held_promoted=0;}
     if(q_use||q_ph||q_reg||q_dup||q_over||prepared||landed||landed_ph||deferred||ph_made||ph_full||ph_forced||drop_dup||drop_dead||drop_alias||drop_stale||drop_fail||zero_waits||forgot||pend||rdy||want_has||want_inel||want_dead)
     xbg_logf("NVN PERF texstream ab=%d per_frame queued use=%.1f ph=%.1f reg=%.1f (dup %.1f over_budget %.1f not: has_image %.1f ineligible %.1f dead %.1f) prepared=%.1f/%.2fMB landed=%.1f/%.2fMB (completions %.1f) placeholders made=%.1f full=%.1f forced=%.1f deferred_ids=%.1f worker_ms=%.2f adopt_ms=%.2f window dropped dup/dead/alias/stale/fail=%llu/%llu/%llu/%llu/%llu zero_waits=%llu forgot=%llu budget_frames=%llu inline=%llu backlog pending=%zu ready=%zu/%.1fMB chunks=%llu",
         int(ab_frame_on),q_use/f,q_ph/f,q_reg/f,q_dup/f,q_over/f,want_has/f,want_inel/f,want_dead/f,prepared/f,prepared_bytes/1048576.0/f,landed/f,landed_bytes/1048576.0/f,landed_ph/f,ph_made/f,ph_full/f,ph_forced/f,deferred/f,worker_ns/1e6/f,adopt_ns/1e6/f,
@@ -4322,7 +4357,7 @@ Image &get_image_slow(const tex_t *t,bool upload){CPU_SCOPE(Image);
         auto p=zcl::make(t);if(!p)p=image_make(t);image_account(*p);   // [ETERNAL] zcl: a LINEAR texture sampled in its zero-copy chunk, else image_make (the former inline creation)
         it=images.emplace(t->serial,std::move(p)).first;image_index_add(t->serial,it->second.get());++memo_check_gen;++memo_bump[4];note_created(t->serial);provenance_image("CREATE",t,*it->second);
         if(t->mem && (probes::on()&3))probe_created(*t,*it->second);   // [ETERNAL nx2b] DM_GFX_PROBES
-        ts::sync_ns+=timing_clock()-c0;
+        ts::sync_ns+=timing_clock()-c0;++hud::made;hud::made_ns+=timing_clock()-c0;   // [ETERNAL async] asyncx
     }
     hit=it->second.get();front_put(t->serial,hit);}
     Image &im=*hit;
@@ -4353,7 +4388,7 @@ Image &get_image_slow(const tex_t *t,bool upload){CPU_SCOPE(Image);
                 struct TexelGuard{bool on;TexelGuard():on(nvn_texel_sync_on && nvn_texel_lock && nvn_texel_unlock && nvn_texel_sync_on()){if(on)nvn_texel_lock();}~TexelGuard(){if(on)nvn_texel_unlock();}} texel_guard;
                 const uint64_t ck0=timing_clock();nvn_dirty_protect(t->mem,t->L.size);uint64_t stamp=nvn_dirty_now();++tex_dirty_checks;   // protect and stamp before reading
                 struct UplCheck{uint64_t t0;~UplCheck(){upl_check_ns+=timing_clock()-t0;++upl_check_n;}} upl_check{ck0};
-                bool part_ok=false;if(partial_eligible(im,t)){const uint64_t pt0=timing_clock();part_ok=partial_upload(im,t,im.dirty_stamp,stamp);const uint64_t dt=timing_clock()-pt0;upl_part_ns+=dt;upl_check.t0+=dt;}
+                bool part_ok=false;if(partial_eligible(im,t)){const uint64_t pt0=timing_clock();part_ok=partial_upload(im,t,im.dirty_stamp,stamp);const uint64_t dt=timing_clock()-pt0;upl_part_ns+=dt;upl_check.t0+=dt;hud::partial_ns+=dt;}
                 if(part_ok){im.dirty_stamp=stamp;if(im.ph_base)++im.ph_gen;}   // [ETERNAL] texstream: newer blocks than the queued completion holds (it is dropped and asked again)
                 else if((big_hash_note(im,t,"tracked"),hash_site=1,hash_memory(t->mem,t->L.size))!=im.cpu_hash){im.uploaded=false;im.stable_checks=0;++tex_dirty_changed;}else im.dirty_stamp=stamp;
                 now=stamp;}
@@ -5113,7 +5148,7 @@ std::unique_ptr<Shader> make_shader(const std::string &key,bool strict,ShaderTim
     if(no_psize && h.stage==0){std::vector<uint32_t> o;if(xbg_spirv_strip_pointsize(words.data(),words.size(),o)){VkShaderModuleCreateInfo cn{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};cn.codeSize=o.size()*4;cn.pCode=o.data();VkShaderModule m{};if(vkCreateShaderModule(cfg.device,&cn,nullptr,&m)==VK_SUCCESS){p->module_np=m;gp_psize.fetch_add(1,std::memory_order_relaxed);}}}
     tm.t4=timing_clock();tm.words=words.size();tm.reused=have_reused;return p;
 }
-namespace warm{bool take_prepared(const std::string &key,std::unique_ptr<Shader> &out,uint64_t &waited);void record_shader(const std::string &key);}
+namespace warm{bool take_prepared(const std::string &key,std::unique_ptr<Shader> &out,uint64_t &waited);void record_shader(const std::string &key);int prep_state(const std::string &key);void request(const std::string &key);}
 // [ETERNAL warmlibs] A shader the warm threads prebuilt is taken whole (waiting only while one of them is building it); any other is
 // built here as before and, when no list record names it yet, recorded so the next boot prebuilds it. Only the loads built or
 // waited for here count in hud::shaders (the long-frame "着色器库"): a ready one costs a map move.
@@ -5139,6 +5174,22 @@ const std::array<Shader*,6> &program_shaders(const prog_t *prog){
     std::array<Shader*,6> out{};for(unsigned i=0;i<prog->nstage && i<6;i++)out[i]=load_shader(prog->sd[i].control);
     if(!prog->serial){static std::array<Shader*,6> scratch;scratch=out;return scratch;}
     return program_cache.emplace(prog->serial,out).first->second;
+}
+// [ETERNAL async] DM_GFX_ASYNC_PIPE 0x2: a program bound while a shader of it is still building on a prep / warm thread (or nothing knew it: requested now,
+// ahead of the hints) is held here instead of loaded; draws left out while apipe::state_ok allows, else (and for a dispatch, a rebind of other stages,
+// a pending program whose shaders are all ready) resolve_pending_prog loads it as the bind would have (taking the prebuilt shaders, waiting only for one in flight).
+struct PendingProg{bool on=false;prog_t prog{};int32_t stages=0;std::string keys[6];} pending_prog;
+bool program_pending(const prog_t *prog){
+    if(!(apipe::on()&2) || !warm::sh_on || !prog->serial || program_cache.count(prog->serial))return false;   // no prebuilt shaders: nothing would ever build it
+    bool pend=false;for(auto &k:pending_prog.keys)k.clear();
+    for(unsigned i=0;i<prog->nstage && i<6;i++){if(!prog->sd[i].control)continue;std::string key=control_key(prog->sd[i].control);if(shaders.count(key))continue;
+        const int st=warm::prep_state(key);if(st==1 || st==2)continue;if(st<0){warm::request(key);++apipe::shader_requests;}pend=true;pending_prog.keys[i]=key;}
+    return pend;
+}
+bool pending_ready(){for(auto &k:pending_prog.keys)if(!k.empty() && warm::prep_state(k)==0)return false;return true;}   // nothing of it is still building
+void resolve_pending_prog(){
+    if(!pending_prog.on)return;pending_prog.on=false;++apipe::pending_resolved;const prog_t *prog=&pending_prog.prog;const std::array<Shader*,6> &loaded=program_shaders(prog);missing_program=false;
+    for(unsigned i=0;i<prog->nstage && i<6;i++){Shader *s=loaded[i];if(!s){missing_program=true;continue;}if(pending_prog.stages&(1u<<nvn_stage[s->stage]))state.shader[s->stage]=s;}
 }
 } // namespace
 
@@ -5261,7 +5312,8 @@ bool compute_on=true,compute_reuse=true;uint64_t cs_hits=0,cs_creates=0,cs_creat
 bool sh_on=true;uint64_t sh_hits=0,sh_waits=0,sh_wait_ns=0,sh_sync=0,sh_recorded=0;std::atomic<uint64_t> sh_built{0},sh_failed{0},sh_build_ns{0};
 std::unordered_set<std::string> shader_known;   // under mu: base shader keys some list record names (load_shader records the others)
 std::vector<std::string> sh_pending;void emit_shaders();   // translation thread: keys loaded here, shader-only records written at the next flush
-struct Prep{int state=0;std::unique_ptr<Shader> sh;};   // 0 building, 1 ready, 2 failed / taken / claimed by the translation thread
+struct Prep{int state=0;std::unique_ptr<Shader> sh;int64_t bytes=0;};   // 0 building, 1 ready, 2 failed / taken / claimed by the translation thread; bytes: [ETERNAL async] SPIR-V of a ready one (prep_bytes)
+std::atomic<int64_t> prep_bytes{0};   // [ETERNAL async] SPIR-V bytes of prebuilt shaders not taken yet (the DM_GFX_PREP_MB budget of hinted ones)
 std::mutex pmu;std::condition_variable pcv;std::unordered_map<std::string,Prep> prepared;   // pmu: never held while building
 std::string base_key(const std::string &k){return k.size()>3 && !k.compare(k.size()-3,3,"!np")?k.substr(0,k.size()-3):k;}
 std::string list_path(){std::string dir=cfg.shader_directory;size_t cut=dir.find_last_of('/');return (cut==std::string::npos?dir:dir.substr(0,cut))+((dyn_state_mode()&1)?"/vk-pipeline-list-dyn1.bin":"/vk-pipeline-list.bin");}   // [ETERNAL nx2b] DM_GFX_DYN_STATE 0x1: records with the dynamic list in a list of their own (the versioned key)
@@ -5283,12 +5335,26 @@ void record_cs(const VkComputePipelineCreateInfo &ci,const XbgPipelineKey &key){
     put(key.count);pending.insert(pending.end(),bytes.begin(),bytes.end());
     if(++cs_recorded<=96)xbg_logf("NVN warm list +compute %s (%llu new compute records this run)",k.c_str(),(unsigned long long)cs_recorded);
 }
-void flush(){emit_shaders();if(pending.empty())return;FILE *f=fopen(list_path().c_str(),"ab");if(!f)return;bool ok=fwrite(pending.data(),1,pending.size(),f)==pending.size();ok=fclose(f)==0&&ok;if(ok){static unsigned told=0;if(told++<32)xbg_logf("NVN warm list appended bytes=%zu",pending.size());pending.clear();}}
+// [ETERNAL async] The list append runs on a writer thread (nx2android pipe_record_thread): fopen / fwrite / fclose into the app's files folder (FUSE) can take
+// tens of ms, and it ran on the translation thread every 60 presents and inside save_pipeline_cache. flush() hands the bytes over; the writer appends them
+// (a failed append is retried with the next batch); shutdown() drains it. Records are self-contained, so batches may land in any order.
+std::mutex wmu;std::condition_variable wcv;std::vector<uint8_t> wq;std::thread wthread;bool wstop=false;std::atomic<uint64_t> w_bytes{0},w_ns{0},w_max_ns{0};
+bool append_file(const std::vector<uint8_t> &b){FILE *f=fopen(list_path().c_str(),"ab");if(!f)return false;bool ok=fwrite(b.data(),1,b.size(),f)==b.size();ok=fclose(f)==0&&ok;
+    if(ok){static std::atomic<unsigned> told{0};if(told++<32)xbg_logf("NVN warm list appended bytes=%zu",b.size());}return ok;}
+void writer(){bg_thread_init("dm-listw",10);
+    for(;;){std::vector<uint8_t> b;bool last;{std::unique_lock<std::mutex> l(wmu);wcv.wait(l,[]{return wstop || !wq.empty();});b.swap(wq);last=wstop;}
+        if(!b.empty()){const uint64_t t0=timing_clock();const bool ok=append_file(b);const uint64_t dt=timing_clock()-t0;w_ns+=dt;if(dt>w_max_ns.load())w_max_ns=dt;
+            if(ok)w_bytes+=b.size();else if(!last){std::lock_guard<std::mutex> l(wmu);wq.insert(wq.begin(),b.begin(),b.end());}}
+        if(last)return;}}
+void flush(){emit_shaders();if(pending.empty())return;
+    {std::lock_guard<std::mutex> l(wmu);if(wstop)return;wq.insert(wq.end(),pending.begin(),pending.end());if(!wthread.joinable())wthread=std::thread(writer);}wcv.notify_one();pending.clear();}
+void writer_stop(){{std::lock_guard<std::mutex> l(wmu);wstop=true;}wcv.notify_one();if(wthread.joinable())wthread.join();std::lock_guard<std::mutex> l(wmu);wq.clear();}
 // [ETERNAL] The list was written only from save_pipeline_cache (needs a pipeline that compiled >= 2 ms): records of pipelines the driver
 // cache answered quickly, and every compute record, stayed in memory and were lost when the app was force-stopped. Every 60 presents now.
 void cs_all_start();
 void tick(uint64_t presents){if(!cs_started && presents>=1)cs_all_start();   // [ETERNAL nx2a] DM_GFX_WARM_ALL_CS
-    if((pending.empty() && sh_pending.empty()) || presents<flush_frame+60)return;flush_frame=presents;flush();}
+    // [ETERNAL async] every 10 presents with DM_GFX_ASYNC_PIPE (the writer thread makes it cheap): a background build's record is on disk before a force-stop
+    if((pending.empty() && sh_pending.empty()) || presents<flush_frame+(apipe::on()?10:60))return;flush_frame=presents;flush();}
 // gfx-shader-reuse：预热改写好的 SPIR-V，按着色器键留到 load_shader 取走（取走即删）；没用到的随 shutdown 释放。
 // gfx-shader-reuse: SPIR-V the warm-up rewrote, kept by shader key until load_shader takes it (taking removes it); unused entries
 // are freed at shutdown.
@@ -5298,7 +5364,7 @@ bool take_rewritten(const std::string &key,std::vector<uint32_t> &out){std::lock
 void prepare(const std::string &key){
     if(!sh_on || stop.load())return;{std::lock_guard<std::mutex> l(pmu);if(!prepared.emplace(key,Prep{}).second)return;}
     const uint64_t t0=timing_clock();ShaderTimes tm;std::unique_ptr<Shader> sh=make_shader(key,false,tm);sh_build_ns+=timing_clock()-t0;if(sh)++sh_built;else ++sh_failed;
-    {std::lock_guard<std::mutex> l(pmu);Prep &p=prepared[key];p.state=sh?1:2;p.sh=std::move(sh);}pcv.notify_all();
+    {std::lock_guard<std::mutex> l(pmu);Prep &p=prepared[key];p.state=sh?1:2;p.sh=std::move(sh);if(p.sh){p.bytes=int64_t(tm.words)*4;prep_bytes+=p.bytes;}}pcv.notify_all();
 }
 // load_shader's side: true with the prebuilt Shader; waits (waited = ns) only while a warm thread is building this key. A key no
 // warm thread has started is claimed, so none builds it twice. Map references survive rehashing; entries are never erased in play.
@@ -5306,8 +5372,35 @@ bool take_prepared(const std::string &key,std::unique_ptr<Shader> &out,uint64_t 
     if(!sh_on)return false;std::unique_lock<std::mutex> l(pmu);auto it=prepared.find(key);
     if(it==prepared.end()){Prep c;c.state=2;prepared.emplace(key,std::move(c));return false;}
     Prep &p=it->second;if(p.state==0){const uint64_t t0=timing_clock();pcv.wait(l,[&]{return p.state!=0;});waited=std::max<uint64_t>(1,timing_clock()-t0);}
-    if(p.state!=1 || !p.sh)return false;out=std::move(p.sh);p.state=2;return true;
+    if(p.state!=1 || !p.sh)return false;out=std::move(p.sh);p.state=2;prep_bytes-=p.bytes;p.bytes=0;return true;
 }
+// [ETERNAL async] DM_GFX_ASYNC_PIPE 0x2: -1 nothing known of the key, 0 a thread is building it, 1 ready to take, 2 claimed / taken / failed (load_shader builds or reports it)
+int prep_state(const std::string &key){std::lock_guard<std::mutex> l(pmu);auto it=prepared.find(key);return it==prepared.end()?-1:it->second.state==1 && !it->second.sh?2:it->second.state;}
+// [ETERNAL async] Ahead-of-time shaders, DM_GFX_PREP_SHADERS (default 1). The warm list prebuilds the shaders earlier runs met; a part of a level no run has
+// seen still loaded 26-50 shaders on the translation thread in its first frame (2-15 ms each: the bundle read from shared storage alone 1-10 ms). The game
+// creates its programs (nvnProgramSetShaders) when it loads them, before it draws with them: hle_nvn.c hands each new program's control segments here
+// (xbg_game_program_hint, game thread: a copy, no hashing there), and DM_GFX_PREP_THREADS (default 2) threads at nice 10 key and prebuild them (prepare: the
+// same make_shader load_shader would run, taken whole by it). Bounded: at most 8192 queued programs' stages, and hinted shaders are prebuilt only while the
+// untaken prebuilt SPIR-V stays under DM_GFX_PREP_MB (default 192). Draw-time requests (DM_GFX_ASYNC_PIPE 0x2) go first and ignore the budget.
+bool hint_on=true;unsigned hint_threads=2;int64_t hint_cap=192ll<<20;
+struct HintItem{std::string key;std::unique_ptr<uint8_t[]> control;};
+std::mutex hmu;std::condition_variable hcv;std::deque<HintItem> hq;std::vector<std::thread> hthreads;bool hstop=false;
+std::atomic<uint64_t> h_stages{0},h_full{0},h_known{0},h_built{0},h_over{0},h_urgent{0},h_ns{0},h_bad{0};
+void hint_worker(){bg_thread_init("dm-prep",10);
+    for(;;){HintItem it;{std::unique_lock<std::mutex> l(hmu);hcv.wait(l,[]{return hstop || !hq.empty();});if(hstop)return;it=std::move(hq.front());hq.pop_front();}
+        std::string key=it.key;if(key.empty()){char k[17];if(xbg_shader_control_key(it.control.get(),k)){++h_bad;continue;}key=k;}
+        {std::lock_guard<std::mutex> l(pmu);if(prepared.count(key)){++h_known;continue;}}
+        if(it.control && prep_bytes.load()>hint_cap){++h_over;continue;}
+        const uint64_t t0=timing_clock();prepare(key);h_ns+=timing_clock()-t0;++h_built;}}
+void hint_launch(){if(hthreads.empty() && !hstop)for(unsigned i=0;i<hint_threads;i++)hthreads.emplace_back(hint_worker);}   // under hmu
+void hint(const void *const *controls,int n){   // game thread
+    if(!hint_on || !sh_on || n<=0)return;
+    {std::lock_guard<std::mutex> l(hmu);if(hstop)return;
+     for(int i=0;i<n && i<6;i++){if(!controls[i])continue;if(hq.size()>=8192){++h_full;continue;}HintItem it;it.control.reset(new uint8_t[0x880]);memcpy(it.control.get(),controls[i],0x880);hq.push_back(std::move(it));++h_stages;}
+     hint_launch();}
+    hcv.notify_all();}
+void request(const std::string &key){{std::lock_guard<std::mutex> l(hmu);if(hstop)return;HintItem it;it.key=key;hq.push_front(std::move(it));++h_urgent;hint_launch();}hcv.notify_one();}   // translation thread, ahead of the hints
+void hint_stop(){{std::lock_guard<std::mutex> l(hmu);hstop=true;hq.clear();}hcv.notify_all();for(auto &t:hthreads)if(t.joinable())t.join();hthreads.clear();}   // hstop stays set until the next start()
 // A shader loaded on the translation thread that no list record names (its pipelines were not cacheable or not built yet): a
 // shader-only record, so the next boot prebuilds it. Decided at the next list flush, not at the load: the load comes just before
 // record() of its first pipeline, and an early record would duplicate that one (the next boot would rewrite the shader twice and
@@ -5465,12 +5558,13 @@ void worker(){
 // record the warm-up list keeps; a later frame takes it ready-made (take). The effect then appears a few frames late
 // the first time, instead of the frame waiting 22-50 ms for the driver (OnePlus 13, new spell effects). Off unless the
 // host asks (DM_GFX_ASYNC_PIPELINES; marker gfx-async-pipelines 1 / 0).
-bool async_on=false;std::deque<Rec> async_q;std::unordered_set<std::string> async_pending,async_failed;std::condition_variable async_cv;std::thread async_thread;
+bool async_on=false;std::deque<Rec> async_q;std::unordered_set<std::string> async_pending,async_failed;std::condition_variable async_cv;std::vector<std::thread> async_threads;   // [ETERNAL async] DM_GFX_ASYNC_PIPE_THREADS builders
 std::atomic<uint64_t> async_built{0},async_skips{0};
+std::atomic<uint64_t> async_ns{0},async_max_ns{0};   // [ETERNAL async] background build time (NVN PERF async)
 void async_worker(){
-    setpriority(PRIO_PROCESS,0,5);
+    bg_thread_init("dm-apipe",5);
     for(;;){Rec r;{std::unique_lock<std::mutex> l(mu);async_cv.wait(l,[]{return stop.load() || !async_q.empty();});if(stop.load())return;r=std::move(async_q.front());async_q.pop_front();}
-        bool ok=build(r);if(ok)++async_built;else{++failed;note_failed(r,"async");}
+        const uint64_t t0=timing_clock();bool ok=build(r);if(ok)++async_built;else{++failed;note_failed(r,"async");}{const uint64_t dt=timing_clock()-t0;async_ns+=dt;uint64_t m=async_max_ns.load();while(dt>m && !async_max_ns.compare_exchange_weak(m,dt)){}}
         std::string bytes(reinterpret_cast<const char*>(r.words.data()),r.words.size()*4);std::lock_guard<std::mutex> l(mu);async_pending.erase(bytes);if(!ok)async_failed.insert(bytes);}
 }
 // Queue the build of this draw's pipeline (once); false when the caller should build it now: a module without a bundle key,
@@ -5479,7 +5573,7 @@ bool async_request(const VkGraphicsPipelineCreateInfo &ci,const XbgPipelineKey &
     {std::lock_guard<std::mutex> l(mu);if(async_pending.count(bytes))return true;if(stop.load() || async_failed.count(bytes))return false;Rec r;
         for(uint32_t i=0;i<ci.stageCount;i++){auto it=ids.find(ci.pStages[i].module);if(it==ids.end())return false;r.keys.push_back(id_keys[it->second]);}
         r.words.assign(key.words,key.words+key.count);async_pending.insert(bytes);async_q.push_back(std::move(r));}
-    if(!async_thread.joinable())async_thread=std::thread(async_worker);
+    if(async_threads.empty()){const unsigned n=apipe::on()?apipe::threads:1;for(unsigned i=0;i<n;i++)async_threads.emplace_back(async_worker);}
     async_cv.notify_one();record(ci,key);return true;
 }
 // 首次启动还没有列表。这时随着色器发的种子（shaders/vk-pipeline-list.seed，用 dm/android/tools/merge_warm_lists.py 合并各设备的
@@ -5540,6 +5634,25 @@ void cs_all_run(){
     cs_all_ns=timing_clock()-t0;
     xbg_logf("NVN warm all-cs: built %llu of %llu (skipped %llu, failed %llu) in %.0f ms",(unsigned long long)cs_all_built.load(),(unsigned long long)cs_all_found.load(),(unsigned long long)cs_all_skipped.load(),(unsigned long long)cs_all_failed.load(),cs_all_ns.load()/1e6);
 }
+// [ETERNAL async] A graphics list record (kind 1, warm::build's layout) in the key draw() makes with DM_GFX_DYN_STATE 0x1: blend constants, depth bias constant /
+// clamp / slope, the stencil compare / write masks and references take their canonical values (0; line width 1) and the dynamic list is the 8 states. In place;
+// false when the record does not parse. Converting a record already in that form gives it back unchanged.
+bool dyn1_convert(std::vector<uint32_t> &w){
+    const size_t n=w.size();size_t i=1;if(!n || w[0]!=1)return false;
+    auto skip=[&](size_t k){i+=k;return i<=n;};auto get=[&](uint32_t &v){if(i>=n)return false;v=w[i++];return true;};
+    uint32_t ln,pn,ns,nvb,nva,ht,vc,sc,hv,hs,samples,hm,nb,nd;
+    if(!get(ln)||!skip(ln)||!get(pn)||!skip(pn)||!skip(2)||!get(ns)||ns>5||!skip(size_t(ns)*4))return false;   // layout, pass, flags + subpass, stages (flags, stage, module id)
+    if(!skip(1)||!get(nvb)||nvb>32||!skip(size_t(nvb)*3)||!get(nva)||nva>32||!skip(size_t(nva)*4))return false;   // vertex input
+    if(!skip(3)||!get(ht)||(ht && !skip(2)))return false;   // input assembly, tessellation
+    if(!skip(1)||!get(vc)||!get(sc)||!get(hv)||!get(hs)||vc>16||sc>16||(hv && !skip(size_t(vc)*6))||(hs && !skip(size_t(sc)*4)))return false;   // viewport state
+    if(!skip(7)||i+4>n)return false;w[i]=0;w[i+1]=0;w[i+2]=0;w[i+3]=0x3f800000u;i+=4;   // rasterization: bias constant / clamp / slope 0, line width 1.0
+    if(!skip(1)||!get(samples)||!skip(4)||!get(hm))return false;if(hm && (samples>64 || !skip((samples+31)/32)))return false;   // multisample
+    if(!skip(6)||i+16>n)return false;for(int f=0;f<2;f++){w[i+4]=w[i+5]=w[i+6]=0;i+=7;}i+=2;   // depth-stencil: front / back compare mask, write mask, reference 0
+    if(!skip(3)||!get(nb)||nb>8||!skip(size_t(nb)*8)||i+4>n)return false;w[i]=w[i+1]=w[i+2]=w[i+3]=0;i+=4;   // colour blend: constants 0
+    if(!skip(1)||!get(nd)||nd>64||i+nd!=n)return false;
+    w.resize(i-1);w.push_back(8);for(VkDynamicState d:{VK_DYNAMIC_STATE_VIEWPORT,VK_DYNAMIC_STATE_SCISSOR,VK_DYNAMIC_STATE_BLEND_CONSTANTS,VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,VK_DYNAMIC_STATE_STENCIL_REFERENCE,VK_DYNAMIC_STATE_DEPTH_BIAS,VK_DYNAMIC_STATE_LINE_WIDTH})w.push_back(uint32_t(d));
+    return w.size()<=XbgPipelineKey::Capacity;
+}
 void cs_all_start(){cs_started=true;if(!cs_all_on || !enabled || !compute_on || !sh_on || stop.load())return;cs_thread=std::thread(cs_all_run);}
 // pipeline_lookup: a compute pipeline created live; was it one this pass built ahead?
 void cs_all_live(const std::string &shader_key,const std::string &bytes){if(!cs_started)return;bool built_key,built_bytes;{std::lock_guard<std::mutex> l(mu);built_key=cs_all_keys.count(shader_key)!=0;built_bytes=cs_all_bytes.count(bytes)!=0;}
@@ -5555,20 +5668,34 @@ void start(){
       if(FILE *m=fopen((d+"/gfx-ab-toggle").c_str(),"rb")){if(fscanf(m,"%d",&per)!=1)per=0;fclose(m);}if(FILE *t=fopen((d+"/gfx-ab-target").c_str(),"rb")){if(fscanf(t,"%15s",tg)!=1)tg[0]=0;fclose(t);}
       ab_sh=per>0 && !strcmp(tg,"shreuse");if(ab_sh)sh_on=false;}
      xbg_logf("NVN warm-up prebuilt shaders DM_GFX_WARM_SHADERS=%d%s (0: every first use loads its shader on the translation thread)",int(sh_on),ab_sh?" (off: gfx-ab-toggle on shreuse)":"");}
+    {auto num=[](const char *n,long long d){const char *e=getenv(n);return e && *e?strtoll(e,nullptr,0):d;};   // [ETERNAL async] ahead-of-time shaders (hint)
+     hint_on=num("DM_GFX_PREP_SHADERS",1)!=0;hint_threads=unsigned(std::min(4LL,std::max(1LL,num("DM_GFX_PREP_THREADS",2))));hint_cap=std::max(16LL,num("DM_GFX_PREP_MB",192))<<20;
+     {std::lock_guard<std::mutex> l(hmu);hstop=false;}{std::lock_guard<std::mutex> l(wmu);wstop=false;}
+     xbg_logf("NVN ahead-of-time shaders DM_GFX_PREP_SHADERS=%d threads=%u budget=%lld MB (programs the game creates are keyed and prebuilt at nice 10 before their first draw; needs DM_GFX_WARM_SHADERS)",int(hint_on && sh_on),hint_threads,(long long)(hint_cap>>20));}
     seed();
-    FILE *f=fopen(list_path().c_str(),"rb");if(f){fseek(f,0,SEEK_END);long n=ftell(f);rewind(f);std::vector<uint8_t> b(n>0 && n<(64l<<20)?size_t(n):0);bool ok=b.empty() || fread(b.data(),1,b.size(),f)==b.size();fclose(f);
+    // [ETERNAL async] conv: DM_GFX_DYN_STATE 0x1 reads its own list and converts every graphics record (dyn1_convert): the dyn1 list was empty on the first run with
+    // the switch (keys changed), so the 189 s frame of session_all.log built 26 pipelines its base list already held. Records that do not parse are skipped.
+    uint64_t conv_n=0,conv_bad=0;
+    auto load=[&](const std::string &path,bool conv)->size_t{const size_t before=recs.size();
+    FILE *f=fopen(path.c_str(),"rb");if(f){fseek(f,0,SEEK_END);long n=ftell(f);rewind(f);std::vector<uint8_t> b(n>0 && n<(64l<<20)?size_t(n):0);bool ok=b.empty() || fread(b.data(),1,b.size(),f)==b.size();fclose(f);
         size_t i=0;auto get=[&](uint32_t &v){if(i+4>b.size())return false;memcpy(&v,b.data()+i,4);i+=4;return true;};
         while(ok && i<b.size()){uint32_t magic,ns,count;if(!get(magic)||magic!=0x57504c58||!get(ns)||ns>5)break;Rec r;bool good=true;
             for(uint32_t s=0;s<ns && good;s++){uint32_t len;if(!get(len)||len>256||i+len>b.size()){good=false;break;}r.keys.emplace_back(reinterpret_cast<const char*>(b.data()+i),len);i+=len;}
             if(!good||!get(count)||count>XbgPipelineKey::Capacity||i+size_t(count)*4>b.size())break;r.words.resize(count);memcpy(r.words.data(),b.data()+i,size_t(count)*4);i+=size_t(count)*4;
             if(!sh_on && !r.words.empty() && r.words[0]==3)continue;   // [ETERNAL warmlibs] shader-only records: DM_GFX_WARM_SHADERS
+            if(conv && !r.words.empty() && r.words[0]==1){if(!dyn1_convert(r.words)){++conv_bad;continue;}++conv_n;}
             for(auto &k:r.keys)shader_known.insert(base_key(k));
             if((compute_on || r.words.empty() || r.words[0]!=2) && known.insert(std::string(reinterpret_cast<const char*>(r.words.data()),r.words.size()*4)).second)recs.push_back(std::move(r));}}
+    return recs.size()-before;};
+    const bool conv=(dyn_state_mode()&1) && [](){const char *e=getenv("DM_GFX_WARM_DYN_CONVERT");return !(e && *e=='0');}();
+    const size_t own=load(list_path(),conv);
+    if(conv){std::string dir=list_path();dir.resize(dir.find_last_of('/')==std::string::npos?0:dir.find_last_of('/'));const size_t got=load(dir+"/vk-pipeline-list.bin",true);
+        xbg_logf("NVN warm list DM_GFX_DYN_STATE: %zu records of its own list, %zu new from vk-pipeline-list.bin, %llu graphics records converted to the dynamic-state key (%llu did not parse) (DM_GFX_WARM_DYN_CONVERT=0: off)",own,got,(unsigned long long)conv_n,(unsigned long long)conv_bad);}
     {size_t cs=0;for(auto &x:recs)if(!x.words.empty() && x.words[0]==2)++cs;size_t so=0;for(auto &x:recs)if(!x.words.empty() && x.words[0]==3)++so;xbg_logf("NVN warm list=%zu enabled=%d compute=%zu shader-only=%zu shaders=%zu",recs.size(),int(enabled),cs,so,shader_known.size());}
     if(!enabled || recs.empty())return;stop=false;next=0;unsigned n=std::min<unsigned>(3,std::max(1u,std::thread::hardware_concurrency()/3));
     for(unsigned i=0;i<n;i++)threads.emplace_back(worker);
 }
-void shutdown(){{std::lock_guard<std::mutex> l(mu);stop=true;}async_cv.notify_all();for(auto &t:threads)if(t.joinable())t.join();threads.clear();if(cs_thread.joinable())cs_thread.join();cs_all_keys.clear();cs_all_bytes.clear();if(async_thread.joinable())async_thread.join();std::lock_guard<std::mutex> l(mu);async_q.clear();async_pending.clear();async_failed.clear();
+void hint_stop();void shutdown(){{std::lock_guard<std::mutex> l(mu);stop=true;}async_cv.notify_all();writer_stop();hint_stop();   /* [ETERNAL async] the list writer drains first; prep threads */for(auto &t:threads)if(t.joinable())t.join();threads.clear();if(cs_thread.joinable())cs_thread.join();cs_all_keys.clear();cs_all_bytes.clear();for(auto &t:async_threads)if(t.joinable())t.join();async_threads.clear();std::lock_guard<std::mutex> l(mu);async_q.clear();async_pending.clear();async_failed.clear();
     for(auto &p:ready)vkDestroyPipeline(cfg.device,p.second,nullptr);ready.clear();for(auto &p:layouts)vkDestroyPipelineLayout(cfg.device,p.second,nullptr);layouts.clear();for(auto s:set_layouts)vkDestroyDescriptorSetLayout(cfg.device,s,nullptr);set_layouts.clear();
     for(auto &p:passes)vkDestroyRenderPass(cfg.device,p.second,nullptr);passes.clear();for(auto &m:modules)vkDestroyShaderModule(cfg.device,m.second,nullptr);modules.clear();ids.clear();id_keys.clear();recs.clear();known.clear();rewritten.clear();shader_known.clear();sh_pending.clear();{std::lock_guard<std::mutex> pl(pmu);prepared.clear();}}
 bool take(const std::string &bytes,VkPipeline &out){std::lock_guard<std::mutex> l(mu);auto it=ready.find(bytes);if(it==ready.end())return false;out=it->second;ready.erase(it);return true;}
@@ -5748,7 +5875,8 @@ void gbegin(const std::string &k){gload();if(FILE *f=fopen(gpath().c_str(),"wb")
 void gend(){remove(gpath().c_str());}
 #endif
 }
-void pipeline_lookup(PipelineLease &out,const XbgPipelineKey &key,bool cacheable,const VkGraphicsPipelineCreateInfo *graphics,const VkComputePipelineCreateInfo *compute,bool may_skip=false){
+namespace apipe{bool may_skip(const ImageList &imgs);}   // [ETERNAL async] defined with async_skippable
+void pipeline_lookup(PipelineLease &out,const XbgPipelineKey &key,bool cacheable,const VkGraphicsPipelineCreateInfo *graphics,const VkComputePipelineCreateInfo *compute,bool may_skip=false,const ImageList *ap=nullptr){
     static std::string bytes;bytes.clear();   // reused key buffer (graphics thread only)
     if(cacheable){
         bytes.assign(reinterpret_cast<const char*>(key.words),size_t(key.count)*4);
@@ -5758,7 +5886,8 @@ void pipeline_lookup(PipelineLease &out,const XbgPipelineKey &key,bool cacheable
     }else ++pipeline_counts.bypass;
     if(graphics && cacheable && warm::take(bytes,out.pipeline)){++warm::hits;}
     // A draw that may be skipped gets no pipeline while its build is queued (warm::async_request); it is not cached.
-    else if(graphics && cacheable && may_skip && warm::async_request(*graphics,key,bytes)){out.pipeline=VK_NULL_HANDLE;out.transient=true;++warm::async_skips;return;}
+    // [ETERNAL async] DM_GFX_ASYNC_PIPE: the attachment-age rule is asked only here, on a real miss (its why[] counters count the draws it kept)
+    else if(graphics && cacheable && (may_skip || (ap && apipe::may_skip(*ap))) && warm::async_request(*graphics,key,bytes)){out.pipeline=VK_NULL_HANDLE;out.transient=true;++warm::async_skips;++apipe::skipped;return;}
     else if(compute && cacheable && warm::compute_on && warm::take(bytes,out.pipeline)){++warm::cs_hits;}   // [ETERNAL] built ahead by the warm threads from the list
     else if(graphics){uint64_t t0=timing_clock();VkGraphicsPipelineCreateInfo g=*graphics;if(pipe_stats)g.flags|=VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
 #ifdef DM_GAME_ETERNAL
@@ -7041,6 +7170,7 @@ void sync_impl(VkCommandBuffer cmd,bool compute,bool stamp_hit){
                 view_t v{};bool over=false;if(shape_of(*rec,v,over)<0){settled(id);continue;}
                 const uint64_t serial=rec->texture.serial;
                 if(Image *im=find_image(serial)){auto o=owned.find(serial);if(o!=owned.end() && o->second.im==im){o->second.last_use=slot_serial;if(exact){if(!o->second.last_exact)owned_scan_bytes-=o->second.bytes;o->second.last_exact=slot_serial;}}settled(id);continue;}
+                if(ts::hold(serial)){++cnt.limited;continue;}   // [ETERNAL async] DM_GFX_ASYNC_TEX 0x1: the worker has it; the id samples the zero texture until it lands
                 if(sub_made>=conf().sub_images || sub_made_bytes>=conf().sub_bytes){++cnt.limited;continue;}
                 const int64_t est=int64_t(rec->texture.L.size);
                 // [ETERNAL] texstream: past this frame's synchronous allowance the worker prepares it and the id samples the zero texture until it lands
@@ -8300,6 +8430,78 @@ bool async_skippable(const std::vector<VkPipelineColorBlendAttachmentState> &att
     for(unsigned i=0;i<5;i++)if(state.shader[i]){if(!state.shader[i]->storage_writes.empty())return false;for(auto &b:state.shader[i]->bindings)if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)return false;}
     return true;
 }
+// [ETERNAL async] An attachment's age (nx2android async_pipe, gfx_vk_exec.c, MIT): at every pass opened with it, in how many presents in a row it
+// was drawn into, this one included. rt_last = 1 + that present (0 = never an attachment).
+inline void rt_age(const ImageList &l){const uint64_t f=stats.presents.load(std::memory_order_relaxed);for(Image *a:l)if(a->rt_last!=f+1){a->rt_frames=a->rt_last==f?a->rt_frames+1:1;a->rt_last=f+1;}}
+namespace apipe{
+// apipe::state_ok: may a draw whose pipeline (or shader, bit 2) is not built yet be left out for a few frames while a background thread builds it?
+// nx2android's rule: only when every attachment of its pass was drawn in each of the last 3 presents (rt_age), so a target drawn every frame shows the
+// draw a few frames late; a target drawn for the first time or once (an environment map, a capture) would keep the hole for good, so that draw builds
+// at once. Never: rasterizer discard (it writes memory later draws read), a LINEAR / linear-render-target attachment (the CPU reads it), a capture.
+// Ours on top: no draw that writes storage (the culling GS lists, feedback buffers: later draws and dispatches read them) and, without bit 4, no draw
+// counted by an occlusion query the game reports (a left-out proxy reads as hidden: condr skips the object for a frame).
+// why: 1 discard, 2 linear target, 3 storage writes, 4 counted samples, 5 capture, 6 young / no attachment.
+uint64_t why[8]={};
+bool state_ok(const ImageList *imgs){
+    if(capture.active){++why[5];return false;}
+    if(state.rast_discard){++why[1];return false;}
+    for(int i=0;i<state.rt.n && i<8;i++)if(state.rt.color[i] && (state.rt.color[i]->d.flags&(0x10|0x40))){++why[2];return false;}
+    if(state.rt.depth && (state.rt.depth->d.flags&(0x10|0x40))){++why[2];return false;}
+    if(!(on()&4) && state.count_samples && samples_report_seen){++why[4];return false;}
+    unsigned n=0;
+    if(imgs){for(Image *a:*imgs){++n;if(a->rt_frames<3){++why[6];return false;}}}
+    else{   // a pending program: the pass is not built yet; its attachments are the bound targets' images (none yet = a new target)
+        auto aged=[&](const tex_t *t){if(!t)return true;++n;Image *a=find_image(t->serial);return a && a->rt_frames>=3 && a->rt_last>=stats.presents.load(std::memory_order_relaxed);};
+        for(int i=0;i<state.rt.n && i<8;i++)if((state.mask.mask>>(4*i))&15)if(!aged(state.rt.color[i])){++why[6];return false;}
+        if(!aged(state.rt.depth)){++why[6];return false;}}
+    if(!n){++why[6];return false;}
+    return true;
+}
+// The pipeline of this draw may be built in the background (pipeline_lookup's may_skip): the state rule and no stage writing storage
+bool may_skip(const ImageList &imgs){
+    if(!(on()&1))return false;
+    for(unsigned i=0;i<5;i++)if(state.shader[i]){if(!state.shader[i]->storage_writes.empty()){++why[3];return false;}for(auto &b:state.shader[i]->bindings)if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE){++why[3];return false;}}
+    return state_ok(&imgs);
+}
+}
+// [ETERNAL async] Counters per frame for the asset work a frame still does synchronously (asyncx::frame at every present, via perf_frame) and per window
+// (NVN PERF async). A frame whose synchronous asset work passes DM_GFX_ASYNC_LOG_MS (default 50; 0 = off) gets one line "NVN async frame" naming each part:
+// pipelines created here (graphics + compute) and shaders loaded / waited for here (the long-frame "新建管线 / 着色器库"), texture uploads and partial
+// re-uploads, images created (vkCreateImage + memory, not in the long-frame line), the draws left out for a pipeline (DM_GFX_ASYNC_PIPE 0x1) or a
+// shader (0x2) still building, and what the background has in hand (pipelines queued, prep threads' shaders, textures held / landed).
+namespace asyncx{
+struct Snap{uint64_t pipes=0,pipe_ns=0,shaders=0,shader_ns=0,ups=0,up_ns=0,up_bytes=0,made=0,made_ns=0,part_ns=0,skips=0,sh_skips=0,landed=0,prep_built=0;};
+Snap take(){Snap s;s.pipes=hud::pipelines;s.pipe_ns=hud::pipeline_ns;s.shaders=hud::shaders;s.shader_ns=hud::shader_ns;s.ups=hud::uploads+hud::reuploads;s.up_ns=hud::upload_ns;s.up_bytes=hud::upload_bytes;
+    s.made=hud::made;s.made_ns=hud::made_ns;s.part_ns=hud::partial_ns;s.skips=apipe::skipped;s.sh_skips=apipe::shader_skipped;s.landed=ts::land_total;s.prep_built=warm::h_built;return s;}
+Snap prev;bool have=false;int log_ms=-1;uint64_t logged=0,long_frames=0,worst_ns=0;
+void queues(size_t &q,size_t &pend,size_t &hq){{std::lock_guard<std::mutex> l(warm::mu);q=warm::async_q.size();pend=warm::async_pending.size();}{std::lock_guard<std::mutex> l(warm::hmu);hq=warm::hq.size();}}
+void frame(){
+    if(log_ms<0){const char *e=getenv("DM_GFX_ASYNC_LOG_MS");log_ms=e && *e?std::max(0,atoi(e)):50;xbg_logf("NVN async frame log DM_GFX_ASYNC_LOG_MS=%d (a frame whose synchronous asset work passes it is logged with its parts)",log_ms);}
+    const Snap c=take();if(!have){prev=c;have=true;return;}
+    const uint64_t ts_held=ts::held_frame;ts::held_frame=0;
+    const uint64_t pipe_ns=c.pipe_ns-prev.pipe_ns,sh_ns=c.shader_ns-prev.shader_ns,up_ns=c.up_ns-prev.up_ns,mk_ns=c.made_ns-prev.made_ns,pt_ns=c.part_ns-prev.part_ns,sum=pipe_ns+sh_ns+up_ns+mk_ns+pt_ns;
+    worst_ns=std::max(worst_ns,sum);
+    if(log_ms && sum>=uint64_t(log_ms)*1000000ull){++long_frames;
+        if(logged++<200 || !(logged%50)){size_t q,pend,hq;queues(q,pend,hq);
+            xbg_logf("NVN async frame %llu: synchronous asset work %.1f ms = pipelines %llu (%.1f ms) + shaders %llu (%.1f ms) + texture uploads %llu (%.1f MB, %.1f ms) + images made %llu (%.1f ms) + partial re-uploads %.1f ms | left out: %llu draws (pipeline building), %llu (shader building) | background: pipelines building %zu (queued %zu), shader prep queue %zu, prebuilt this frame %llu, textures held %llu, landed %llu",
+                (unsigned long long)stats.presents.load(),sum/1e6,(unsigned long long)(c.pipes-prev.pipes),pipe_ns/1e6,(unsigned long long)(c.shaders-prev.shaders),sh_ns/1e6,(unsigned long long)(c.ups-prev.ups),(c.up_bytes-prev.up_bytes)/1048576.0,up_ns/1e6,
+                (unsigned long long)(c.made-prev.made),mk_ns/1e6,pt_ns/1e6,(unsigned long long)(c.skips-prev.skips),(unsigned long long)(c.sh_skips-prev.sh_skips),pend,q,hq,(unsigned long long)(c.prep_built-prev.prep_built),(unsigned long long)ts_held,(unsigned long long)(c.landed-prev.landed));}}
+    prev=c;
+}
+Snap wprev;
+void report(double f){
+    const Snap c=take();size_t q,pend,hq;queues(q,pend,hq);const uint64_t *w=apipe::why;
+    xbg_logf("NVN PERF async pipe=%d tex=%d per_frame sync pipelines=%.2f (%.2f ms) shaders=%.2f (%.2f ms) uploads=%.1f (%.2f ms) made=%.1f (%.2f ms) partial_ms=%.2f | left_out pipeline=%.1f shader=%.1f kept_by discard/linear/storage/samples/capture/young=%.1f/%.1f/%.1f/%.1f/%.1f/%.1f shader_requests=%llu resolved=%llu | bg built=%llu avg_ms=%.1f max_ms=%.1f building=%zu queued=%zu | prep stages=%llu built=%llu known=%llu over_budget=%llu urgent=%llu dropped=%llu bad=%llu queue=%zu ms=%.0f untaken_mb=%.1f | list written_kb=%.1f max_ms=%.1f | frames_over_log=%llu worst_ms=%.1f",
+        apipe::on(),ts::async_tex,(c.pipes-wprev.pipes)/f,(c.pipe_ns-wprev.pipe_ns)/1e6/f,(c.shaders-wprev.shaders)/f,(c.shader_ns-wprev.shader_ns)/1e6/f,(c.ups-wprev.ups)/f,(c.up_ns-wprev.up_ns)/1e6/f,(c.made-wprev.made)/f,(c.made_ns-wprev.made_ns)/1e6/f,(c.part_ns-wprev.part_ns)/1e6/f,
+        (c.skips-wprev.skips)/f,(c.sh_skips-wprev.sh_skips)/f,w[1]/f,w[2]/f,w[3]/f,w[4]/f,w[5]/f,w[6]/f,(unsigned long long)apipe::shader_requests,(unsigned long long)apipe::pending_resolved,
+        (unsigned long long)warm::async_built.load(),warm::async_built.load()?warm::async_ns.load()/1e6/double(warm::async_built.load()):0.0,warm::async_max_ns.load()/1e6,pend,q,
+        (unsigned long long)warm::h_stages.load(),(unsigned long long)warm::h_built.load(),(unsigned long long)warm::h_known.load(),(unsigned long long)warm::h_over.load(),(unsigned long long)warm::h_urgent.load(),(unsigned long long)warm::h_full.load(),(unsigned long long)warm::h_bad.load(),hq,warm::h_ns.load()/1e6,warm::prep_bytes.load()/1048576.0,
+        warm::w_bytes.load()/1024.0,warm::w_max_ns.load()/1e6,(unsigned long long)long_frames,worst_ns/1e6);
+    for(auto &x:apipe::why)x=0;worst_ns=0;wprev=c;
+}
+}
+void async_report(double f){asyncx::report(f);}
+void async_frame(){asyncx::frame();}
 // 盖满整个界面矩形的无贴图块（同 nvn_mtl.m ui_cover_all）：顶点 4 个 × 20 字节，投影后正好铺满界面矩形
 // An untextured quad covering the whole UI rectangle (as nvn_mtl.m ui_cover_all): 4 vertices × 20 bytes that, after projection, exactly fill the UI rectangle
 bool ui_cover_all(double hf){
@@ -8450,6 +8652,7 @@ void gs_bypass_note_miss(bool stale,uint64_t record,const Shader *vs,const Shade
     ++m.n;++m.total;if(stale)++m.stale;}
 inline bool gs_bypass_on(){return gs_bypass_mode()>0;}
 void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instances=1,uint32_t first_instance=0,const GpuIndirect *gi=nullptr){
+    if(pending_prog.on){if(!pending_ready() && apipe::state_ok(nullptr)){++apipe::shader_skipped;return;}resolve_pending_prog();}   // [ETERNAL async] DM_GFX_ASYNC_PIPE 0x2: its shader still loading
     if(missing_program){if(!(missing_program_skips++&(missing_program_skips-1)))xbg_logf("draws/dispatches skipped for missing shader bundles: %llu",(unsigned long long)missing_program_skips);return;}
 #ifdef DM_GAME_ETERNAL
     pipeguard::gload();
@@ -8615,7 +8818,7 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
         if(use_fast && !pipeline.pipeline){uint64_t a=uint64_t(uintptr_t(&d.entry->definition)),b=uint64_t(uintptr_t(p.definition));uint32_t ids[4]={uint32_t(a),uint32_t(a>>32),uint32_t(b),uint32_t(b>>32)};
             static XbgPipelineKey fkey;fkey.count=0;fkey.valid=true;   // 16 KB: one static, graphics thread only
             if(xbg_graphics_pipeline_key(fkey,ci,{ids,2,true},{ids+2,2,true})){fast.assign(fkey.words,fkey.words+fkey.count);auto f=pipeline_fast.find(fast);if(f!=pipeline_fast.end()){pipeline.pipeline=f->second;++pipeline_fast_hits;}}else use_fast=false;}
-        if(!pipeline.pipeline){XbgPipelineKey key;bool cacheable=xbg_graphics_pipeline_key(key,ci,d.entry->definition.view(),p.definition->view());pipeline_lookup(pipeline,key,cacheable,&ci,nullptr,async_skippable(attachments,ds));
+        if(!pipeline.pipeline){XbgPipelineKey key;bool cacheable=xbg_graphics_pipeline_key(key,ci,d.entry->definition.view(),p.definition->view());pipeline_lookup(pipeline,key,cacheable,&ci,nullptr,async_skippable(attachments,ds),apipe::on()?&p.images:nullptr);
             if(use_fast && cacheable && !pipeline.transient)pipeline_fast.emplace(fast,pipeline.pipeline);}
         if(memo && use_fast && pipeline.pipeline && !pipeline.transient){pipe_memo_key=pipe_memo_next;pipe_memo_pipeline=pipeline.pipeline;pipe_memo_valid=true;
             if(dyn_state_mode()&2){dynst::pod[pipe_memo_next]=pipeline.pipeline;++dynst::pod_stores;}}}   // [ETERNAL nx2b] DM_GFX_DYN_STATE 0x2
@@ -8678,7 +8881,7 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
         // Proven full overwrite: begin with the color-DONT_CARE twin; open_pass keeps p.pass, so later draws continue this pass.
         if(!gi && p.pass_noload && quad_indices.empty() && !ab_off("noload") && ui_uy==0 && ui_vs==1 && first_draw_covers(p,prim,first,count,indexed,vertex_buffers,ib,index_type)){VkRenderPass keep=p.pass;p.pass=p.pass_noload;begin_pass(p,c);p.pass=keep;++noload_passes;}
         else begin_pass(p,c);
-        open_pass.cmd=c.command;open_pass.pass=p.pass;open_pass.framebuffer=p.framebuffer;open_pass.images=p.images;open_pass.depth_attached=state.rt.depth!=nullptr;for(auto *pi:p.images){if(pi->prior_write>barrier_seq)open_pass.dirty_begin=true;if(pi->aspects&VK_IMAGE_ASPECT_DEPTH_BIT)pi->lrz_slot=slot_serial;}++perf.passes;}
+        open_pass.cmd=c.command;open_pass.pass=p.pass;open_pass.framebuffer=p.framebuffer;open_pass.images=p.images;rt_age(p.images);/* [ETERNAL async] */open_pass.depth_attached=state.rt.depth!=nullptr;for(auto *pi:p.images){if(pi->prior_write>barrier_seq)open_pass.dirty_begin=true;if(pi->aspects&VK_IMAGE_ASPECT_DEPTH_BIT)pi->lrz_slot=slot_serial;}++perf.passes;}
     if(lazy_pending)lazy_clear_begin(p,c.command);   // [ETERNAL gpu-ports] the pending pass of a lazy clear (same pass and framebuffer): begin it, clears as load ops
     ++open_pass.draws;   // [ETERNAL nx2b] DM_GFX_PASS_SPLIT
     if(state.ds.dt || state.ds.st || state.bounds.enable)open_pass.depth_used=true;
@@ -8851,6 +9054,7 @@ const Buffer *dispatch_indirect=nullptr;   // [DOOM] DispatchComputeIndirect who
 int dispatch_lazy_mode(){static int m=-1;if(m<0){const char *e=getenv("DM_GFX_DISPATCH_LAZY");m=e && *e?atoi(e):0;xbg_logf("NVN DM_GFX_DISPATCH_LAZY=%d (0 off, 1 COMPUTE->HOST barrier only for writeback dispatches, 2 also no full barriers around buffer-only dispatches)",m);}return m;}
 bool dispatch_buffers_only(const Shader &sh){for(const auto &b:sh.bindings)if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)return false;return true;}
 void dispatch(const p_dispatch &p){
+    resolve_pending_prog();   // [ETERNAL async] a dispatch is never left out (it writes memory later work reads): a pending program loads now
     if(missing_program){if(!(missing_program_skips++&(missing_program_skips-1)))xbg_logf("draws/dispatches skipped for missing shader bundles: %llu",(unsigned long long)missing_program_skips);return;}
     flk::init();if(flk::diag)++flk::disp;if(storage_unbarriered){if(flk::diag)++flk::disp_unbar;if(flk::barrier>0){end_open_pass();full_barrier(slots[slot_index].cmd);++flk::flushes;}}   // [ETERNAL light-flicker]
     preflight_cpu_reads();
@@ -8954,7 +9158,7 @@ void clear_attachment(const p_clear_color *color,const p_clear_ds *depth,int sca
                 // [ETERNAL gpu-ports, from DOOM 2016 r3] DM_GFX_LAZY_CLEAR: a clear of the whole framebuffer that would begin its own pass keeps it pending (see lazy_pending)
                 VkClearRect r{scissor(p),0,1};const bool whole=r.rect.offset.x==0 && r.rect.offset.y==0 && r.rect.extent.width==p.width && r.rect.extent.height==p.height;
                 const bool lazy=lazy_clear_on && whole && !ab_off("lazyclear") && lazy_clear_known(p);
-                if(open_pass.cmd!=c.command || open_pass.pass!=p.pass || open_pass.framebuffer!=p.framebuffer){end_open_pass();if(lazy)lazy_clear_open(p);else begin_pass(p,c);open_pass.cmd=c.command;open_pass.pass=p.pass;open_pass.framebuffer=p.framebuffer;open_pass.images=p.images;open_pass.depth_attached=state.rt.depth!=nullptr;++perf.passes;}
+                if(open_pass.cmd!=c.command || open_pass.pass!=p.pass || open_pass.framebuffer!=p.framebuffer){end_open_pass();if(lazy)lazy_clear_open(p);else begin_pass(p,c);open_pass.cmd=c.command;open_pass.pass=p.pass;open_pass.framebuffer=p.framebuffer;open_pass.images=p.images;rt_age(p.images);/* [ETERNAL async] */open_pass.depth_attached=state.rt.depth!=nullptr;++perf.passes;}
                 // with DM_GFX_LAZY_CLEAR a stencil-only clear no longer counts as a depth clear for the depth-feedback shortcut (prepare_read): the depth aspect keeps
                 // its contents; a packed D24S8 counts it as a depth/stencil write instead.
                 if(depth){open_pass.depth_used=true;if(!lazy_clear_on || (a.aspectMask&VK_IMAGE_ASPECT_DEPTH_BIT))open_pass.depth_cleared=true;else if(ti.fmt==VK_FORMAT_D24_UNORM_S8_UINT)open_pass.depth_written=true;}
@@ -9537,7 +9741,11 @@ void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
         case OP_VIEWPORTS:{auto a=payload<p_viewports>(p,n);need(a.first==0 && a.n==1,"Multiple viewports unsupported");state.viewport.x=a.v[0][0];state.viewport.y=a.v[0][1];state.viewport.width=a.v[0][2];state.viewport.height=a.v[0][3];break;}
         case OP_SCISSOR:{auto a=payload<p_scissor>(p,n);need(a.w>=0 && a.h>=0,"Invalid scissor dimensions");state.scissor={{a.x,a.y},{uint32_t(a.w),uint32_t(a.h)}};break;}
         case OP_DEPTH_RANGE:{auto a=payload<p_depth_range>(p,n);state.viewport.minDepth=a.n;state.viewport.maxDepth=a.f;break;}
-        case OP_BIND_PROGRAM:{CPU_SCOPE(Program);auto a=payload<p_bind_program>(p,n);need(!a.prog || a.prog->nstage<=6,"Invalid bound program");for(unsigned st=0;st<6;st++)if(a.stages&(1u<<nvn_stage[st]))state.shader[st]=nullptr;if(!a.prog)break;const std::array<Shader*,6> &loaded=program_shaders(a.prog);missing_program=false;for(unsigned i=0;i<a.prog->nstage;i++){Shader *s=loaded[i];if(!s){missing_program=true;continue;}if(a.stages&(1u<<nvn_stage[s->stage]))state.shader[s->stage]=s;}break;}
+        case OP_BIND_PROGRAM:{CPU_SCOPE(Program);auto a=payload<p_bind_program>(p,n);need(!a.prog || a.prog->nstage<=6,"Invalid bound program");
+            if(pending_prog.on){if(a.prog && !(pending_prog.stages&~a.stages))pending_prog.on=false;else resolve_pending_prog();}   // [ETERNAL async] replaced whole, or its other stages must stay
+            for(unsigned st=0;st<6;st++)if(a.stages&(1u<<nvn_stage[st]))state.shader[st]=nullptr;if(!a.prog)break;
+            if(program_pending(a.prog)){pending_prog.on=true;pending_prog.prog=*a.prog;pending_prog.stages=a.stages;missing_program=false;break;}   // [ETERNAL async] DM_GFX_ASYNC_PIPE 0x2
+            const std::array<Shader*,6> &loaded=program_shaders(a.prog);missing_program=false;for(unsigned i=0;i<a.prog->nstage;i++){Shader *s=loaded[i];if(!s){missing_program=true;continue;}if(a.stages&(1u<<nvn_stage[s->stage]))state.shader[s->stage]=s;}break;}
         case OP_BIND_STATE:{auto a=payload<p_bind_state>(p,n);switch(a.kind){case 0:{blend_st b;memcpy(&b,a.bytes,sizeof(b));state.blend[b.target]=b;break;}case 1:memcpy(&state.color,a.bytes,sizeof(state.color));break;case 2:memcpy(&state.mask,a.bytes,sizeof(state.mask));break;case 3:memcpy(&state.ms,a.bytes,sizeof(state.ms));break;case 4:memcpy(&state.poly,a.bytes,sizeof(state.poly));break;case 5:memcpy(&state.ds,a.bytes,sizeof(state.ds));break;default:xbg_fatalf("Unknown NVN state object %d",a.kind);}break;}
         case OP_BIND_VATTR:{auto a=variable_payload<p_bind_vattr>(p,n);need(a.first==0 && a.n>=0 && a.n<=16 && n>=offsetof(p_bind_vattr,st)+size_t(a.n)*4,"Invalid vertex attribute record");need(xbg_vertex_attributes_replace(state.attrib,reinterpret_cast<const uint32_t*>(a.st),a.n)==0,"Invalid vertex attribute replacement");break;}
         case OP_BIND_VSTREAM:{auto a=variable_payload<p_bind_vstream>(p,n);need(a.first>=0 && a.n>=0 && a.first+a.n<=16 && n>=offsetof(p_bind_vstream,st)+size_t(a.n)*sizeof(vs_st),"Invalid vertex stream record");memcpy(state.stream+a.first,a.st,a.n*sizeof(vs_st));break;}
@@ -9909,6 +10117,8 @@ extern "C" int xbg_game_shutdown(){gfx_drain();gfx_async_stop();std::lock_guard<
 extern "C" void xbg_game_get_stats(xbg_game_stats *out){if(out)*out={stats.submissions.load(),stats.draws.load(),stats.dispatches.load(),stats.presents.load(),stats.shader_loads.load()};}
 extern "C" void xbg_game_frame_counters(xbg_frame_counters *out){if(out)*out={hud::pipelines.load(),hud::pipeline_ns.load(),hud::shaders.load(),hud::shader_ns.load(),hud::uploads.load(),hud::reuploads.load(),hud::upload_bytes.load(),hud::upload_ns.load()};}
 extern "C" void xbg_game_set_frame(uint64_t frame){hud::frame.store(frame,std::memory_order_relaxed);}
+// [ETERNAL async] nvnProgramSetShaders (hle_nvn.c, game thread): the new program's control segments, prebuilt ahead of its first draw (warm::hint)
+extern "C" void xbg_game_program_hint(const void *const *controls,int n){if(initialized && !failed)warm::hint(controls,n);}
 extern "C" double xbg_game_gpu_ms(uint64_t frame){const hud::Gpu &g=hud::gpu[frame%64];if(g.frame.load(std::memory_order_acquire)!=frame)return -1;return double(g.ns.load(std::memory_order_acquire))/1e6;}
 #ifdef DM_GAME_ETERNAL
 #define POOLS_SET(p,n) bindless::pool_change(p,true,n)   /* bindless-gen: live_gen moves only when a registered texture's liveness does */
