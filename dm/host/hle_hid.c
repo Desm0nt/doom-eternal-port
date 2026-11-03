@@ -786,6 +786,9 @@ HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_16NpadFullKeyStateERKj", "全键手柄�
 #ifdef DM_GAME_DOOM
     aa_own(s); TL_NPAD(s);
 #endif
+#ifdef DM_GAME_ETERNAL
+    void dm_eternal_npad_hook(void); dm_eternal_npad_hook();   // hle_eternal_ui.c: aim assist gates (log / DM_AIM_ASSIST_FORCE)
+#endif
 }
 HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_17NpadHandheldStateERKj", "掌机手柄状态；取 dm_input", void, h_hid_GetHandheld, NpadState *s, const uint32_t *id) {
 #ifdef DM_GAME_DOOM
@@ -794,6 +797,9 @@ HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_17NpadHandheldStateERKj", "掌机手柄
     fill(s, *id, STYLE_HANDHELD);
 #ifdef DM_GAME_DOOM
     aa_own(s); TL_NPAD(s);
+#endif
+#ifdef DM_GAME_ETERNAL
+    void dm_eternal_npad_hook(void); dm_eternal_npad_hook();
 #endif
 }
 #ifdef DM_GAME_DOOM
@@ -937,6 +943,19 @@ static int six_fill(SixAxisState *s, uint32_t h) {
     // knob below its menu slider). Default 1 = the sensor's real rate, as a Joy-Con reports it.
     static float gain = -1; if (gain < 0) { const char *e = getenv("DM_GYRO_GAIN"); gain = e && atof(e) > 0 ? (float)atof(e) : 1; }
     for (int i = 0; i < 3; i++) g[i] *= gain;
+    // [ETERNAL ui2] Zero-drift filter, as Horizon's six-axis sensor applies by default (GyroscopeZeroDriftMode_Standard): a controller at rest
+    // reports an exact zero rate. The phone's gyroscope never does (noise / bias around 0.0005 rev/s), and Eternal (joy_sixAxisNXThreshold 0)
+    // takes any non-zero rate as a motion-aim turn, which clears the aim assist's useAimAssist every usercmd (main+0x2c1ff6c) and makes the
+    // view creep. DM_GYRO_DEADBAND=<rev/s> per axis (default 0.003 = 1.1 deg/s in Eternal, 0 elsewhere; 0 = off). Real turns are far above it.
+    { static float db = -1;
+      if (db < 0) { const char *e = getenv("DM_GYRO_DEADBAND");
+#ifdef DM_GAME_ETERNAL
+        db = e && *e ? (float)atof(e) : 0.003f;
+#else
+        db = e && *e ? (float)atof(e) : 0;
+#endif
+        if (!(db > 0)) db = 0; LOG("hid: gyro zero-drift deadband %.4f rev/s (DM_GYRO_DEADBAND)", db); }
+      for (int i = 0; i < 3; i++) if (fabsf(g[i]) < db) g[i] = 0; }
     six_frame(fk, g_six.acc, s->acc); six_frame(fk, g, s->gyro); six_frame(fk, g_six.angle, s->angle);
     // direction: the reported controller's axes in a world frame turned the same way (fullkey: T R T^T with T the frame change above)
     for (int j = 0; j < 3; j++) {
