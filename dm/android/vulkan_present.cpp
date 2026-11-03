@@ -115,12 +115,32 @@ void pin_trace_note(const cpu_set_t &s){   // tells the DM_PIN_TRACE poller that
     if(!pin_trace_cfg)return;uint64_t b=0;for(int c=0;c<64;c++)if(CPU_ISSET(c,&s))b|=1ull<<c;
     pin_set_bits.store(b,std::memory_order_relaxed);pin_set_ns.store(mono_ns(),std::memory_order_relaxed);pin_set_seq.fetch_add(1,std::memory_order_release);
 }
+// [ETERNAL] DM_PIN_AUTO (default 1 when the mask came from fastest_cores): every pin check the translator goes to the cluster that is fastest NOW.
+// HyperOS's thermal caps hit the X4 prime core first (3.3 GHz -> 1.59 GHz on a warm phone while the A720s kept 1.92 GHz), so the fixed X4 pin
+// became the slowest choice. Score = scaling_max_freq x 1.0 for the top core class, x 0.8 for the others (X4 vs A720 IPC); switch only on a
+// 10 % gain. DM_PIN_AUTO=0: the mask stays as chosen at start.
+int pin_auto=-1;unsigned pin_auto_switches=0;
+unsigned pin_auto_pick(unsigned cur){
+    unsigned top=0;struct C{unsigned mask,maxf,cap;};C cl[8];int n=0;
+    for(int pol=0;pol<16 && n<8;pol++){char path[96],buf[128];snprintf(path,sizeof path,"/sys/devices/system/cpu/cpufreq/policy%d/related_cpus",pol);FILE *f=fopen(path,"rb");if(!f)continue;
+        unsigned m=0;if(fgets(buf,sizeof buf,f)){char *q=buf;while(*q){char *e;long c=strtol(q,&e,10);if(e==q){++q;continue;}if(c>=0 && c<32)m|=1u<<c;q=e;}}fclose(f);
+        unsigned mx=0,cap=0;snprintf(path,sizeof path,"/sys/devices/system/cpu/cpufreq/policy%d/cpuinfo_max_freq",pol);if((f=fopen(path,"rb"))){if(fscanf(f,"%u",&mx)!=1)mx=0;fclose(f);}
+        snprintf(path,sizeof path,"/sys/devices/system/cpu/cpufreq/policy%d/scaling_max_freq",pol);if((f=fopen(path,"rb"))){if(fscanf(f,"%u",&cap)!=1)cap=0;fclose(f);}
+        if(m && mx && cap){cl[n++]={m,mx,cap};if(mx>top)top=mx;}}
+    if(n<2)return cur;
+    auto score=[&](const C &c){return double(c.cap)*(c.maxf==top?1.0:0.8);};
+    int best=-1,curi=-1;for(int i=0;i<n;i++){if(best<0 || score(cl[i])>score(cl[best]))best=i;if((cl[i].mask&cur)==cur && cur)curi=i;}
+    if(best<0 || (curi>=0 && score(cl[best])<score(cl[curi])*1.1))return cur;
+    if(cl[best].mask!=cur){++pin_auto_switches;if(pin_auto_switches<=16)__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN pin auto: mask %x -> %x (cap %u kHz, class max %u kHz; switches %u)",cur,cl[best].mask,cl[best].cap,cl[best].maxf,pin_auto_switches);}
+    return cl[best].mask;
+}
 void pin_update(){
     const uint64_t now=mono_ns();if(!pin_xtid.load(std::memory_order_relaxed))dm_pin_translator_start();placement_sample(now);
     if(!pin_mask)return;bool want=true;
     if(pin_ab>0){timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);want=((ts.tv_sec/pin_ab)&1)==0;}
     bool changed=int(want)!=pin_state;++pin_presents;if(!changed && now<pin_next_check)return;
     pin_next_check=now+pin_check_ns;
+    if(pin_auto>0 && want){const unsigned m=pin_auto_pick(pin_mask);if(m!=pin_mask){pin_mask=m;changed=true;}}
     pin_capture_original();
     cpu_set_t set;CPU_ZERO(&set);if(want){for(int c=0;c<32;c++)if(pin_mask>>c&1)CPU_SET(c,&set);}else set=pin_original;
     if(!changed){cpu_set_t cur;CPU_ZERO(&cur);if(!sched_getaffinity(0,sizeof cur,&cur) && CPU_EQUAL(&cur,&set))return;++pin_drifts;}
@@ -693,13 +713,13 @@ extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t byte
     VkSemaphoreCreateInfo sc{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};if((r=vkCreateSemaphore(device,&sc,nullptr,&acquired)))return fail("Acquire semaphore",r);VkFenceCreateInfo fc{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};if((r=vkCreateFence(device,&fc,nullptr,&fence)))return fail("Present fence",r);
     {std::string dir=path;size_t cut=dir.find_last_of('/');FILE *m=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-present-overlap").c_str(),"rb");overlap=true;if(m){overlap=fgetc(m)!='0';fclose(m);}
      auto open_marker=[&](const char *name){return fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+name).c_str(),"rb");};
-     pin_mask=fastest_cores();pin_ab=0;pin_state=-1;pin_have_original=false;pin_presents=pin_drifts=0;pin_next_check=0;
+     pin_mask=fastest_cores();{const char *e=getenv("DM_PIN_AUTO");pin_auto=pin_mask?(e?atoi(e)!=0:1):0;}pin_ab=0;pin_state=-1;pin_have_original=false;pin_presents=pin_drifts=0;pin_next_check=0;
      if(const char *e=getenv("DM_PIN_CHECK_MS");e && *e)pin_check_ns=uint64_t(std::max(0,atoi(e)))*1000000ull;
-     if(FILE *p=open_marker("/gfx-pin-cpu")){if(fscanf(p,"%x",&pin_mask)!=1)pin_mask=0;fclose(p);}
+     if(FILE *p=open_marker("/gfx-pin-cpu")){if(fscanf(p,"%x",&pin_mask)!=1)pin_mask=0;fclose(p);pin_auto=0;}
      if(FILE *n=open_marker("/gfx-no-pin")){pin_mask=0;fclose(n);}
      // [perf4, from DOOM 2016 port] DM_GFX_PIN_CPU=<hex mask> (env; 0 = no pin): same as the gfx-pin-cpu marker, e.g. f0 = X4 + all A720 instead of
      // the X4 alone (the present thread is also the translation thread with DM_NVN_SYNC=1).
-     if(const char *e=getenv("DM_GFX_PIN_CPU");e && *e){unsigned v=0;if(sscanf(e,"%x",&v)==1)pin_mask=v;else __android_log_print(ANDROID_LOG_WARN,"dm-vulkan","NVN pin: DM_GFX_PIN_CPU='%s' is not a hex mask (e0, c0, f0, 0xe0), ignored",e);}   // %x takes e0 / E0 / 0xe0; cpu0..31 only
+     if(const char *e=getenv("DM_GFX_PIN_CPU");e && *e){unsigned v=0;if(sscanf(e,"%x",&v)==1){pin_mask=v;pin_auto=0;}else __android_log_print(ANDROID_LOG_WARN,"dm-vulkan","NVN pin: DM_GFX_PIN_CPU='%s' is not a hex mask (e0, c0, f0, 0xe0), ignored",e);}   // %x takes e0 / E0 / 0xe0; cpu0..31 only
      if(FILE *t=open_marker("/gfx-ab-target")){char target[16]={0};if(fscanf(t,"%15s",target)==1 && !strcmp(target,"pin"))if(FILE *a=open_marker("/gfx-ab-toggle")){if(fscanf(a,"%d",&pin_ab)!=1)pin_ab=0;fclose(a);}fclose(t);}
      __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN pin mask=%x ab=%d check every %llu ms (markers gfx-no-pin, gfx-pin-cpu, gfx-ab-target=pin; DM_PIN_CHECK_MS)",pin_mask,pin_ab,(unsigned long long)(pin_check_ns/1000000));
      if(FILE *b=open_marker("/gfx-membench")){fclose(b);membench();}}
