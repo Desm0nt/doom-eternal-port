@@ -2392,8 +2392,8 @@ bool probe(std::string &why){
     const size_t N=64*1024;Backing b;const int fd=alloc(b,N);if(fd<0){why="exportable allocation failed (no dma-heap access?)";return false;}
     uint8_t *m=static_cast<uint8_t*>(mmap(nullptr,N,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0));close(fd);if(m==MAP_FAILED){why="dma-buf mmap failed";return false;}
     for(size_t i=0;i<N;i++)m[i]=uint8_t(((i*131)^(i>>12)^0x5a)|1);
-    VkBuffer rb=VK_NULL_HANDLE;VkDeviceMemory rm=VK_NULL_HANDLE;VkCommandPool pool=VK_NULL_HANDLE;VkFence fence=VK_NULL_HANDLE;void *rp=nullptr;bool ok=false;
-    auto done=[&]{if(fence)vkDestroyFence(cfg.device,fence,nullptr);if(pool)vkDestroyCommandPool(cfg.device,pool,nullptr);if(rb)vkDestroyBuffer(cfg.device,rb,nullptr);if(rm)vkFreeMemory(cfg.device,rm,nullptr);munmap(m,N);return ok;};
+    VkBuffer rb=VK_NULL_HANDLE;VkDeviceMemory rm=VK_NULL_HANDLE;VkCommandPool pool=VK_NULL_HANDLE;VkFence fence=VK_NULL_HANDLE;void *rp=nullptr;bool ok=false,submitted=false;
+    auto done=[&]{if(submitted && !ok)vkQueueWaitIdle(cfg.queue);   /* a failed fence wait: the copy may still run */if(fence)vkDestroyFence(cfg.device,fence,nullptr);if(pool)vkDestroyCommandPool(cfg.device,pool,nullptr);if(rb)vkDestroyBuffer(cfg.device,rb,nullptr);if(rm)vkFreeMemory(cfg.device,rm,nullptr);munmap(m,N);return ok;};
     auto fail=[&](const char *s){why=s;return done();};
     {VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bc.size=N;bc.usage=VK_BUFFER_USAGE_TRANSFER_DST_BIT;bc.sharingMode=VK_SHARING_MODE_EXCLUSIVE;if(vkCreateBuffer(cfg.device,&bc,nullptr,&rb)){rb=VK_NULL_HANDLE;return fail("readback buffer");}
      VkMemoryRequirements r;vkGetBufferMemoryRequirements(cfg.device,rb,&r);VkMemoryAllocateInfo a{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};a.allocationSize=r.size;
@@ -2409,7 +2409,7 @@ bool probe(std::string &why){
     {VkMemoryBarrier hb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};hb.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;hb.dstAccessMask=VK_ACCESS_HOST_READ_BIT;vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&hb,0,nullptr,0,nullptr);}
     if(vkEndCommandBuffer(cb))return fail("end");
     vkrec::sync(vkrec::W_ALLOC);   // the record thread owns the queue otherwise
-    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};si.commandBufferCount=1;si.pCommandBuffers=&cb;if(vkQueueSubmit(cfg.queue,1,&si,fence))return fail("submit");
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};si.commandBufferCount=1;si.pCommandBuffers=&cb;if(vkQueueSubmit(cfg.queue,1,&si,fence))return fail("submit");submitted=true;
     if(vkWaitForFences(cfg.device,1,&fence,VK_TRUE,2000000000ull))return fail("fence wait");
     if(memcmp(rp,m,N/2))return fail("a CPU write through the dma-buf mapping is not what the GPU reads");
     for(size_t i=N/2;i<N/2+4096;i++)if(m[i]!=0xa5)return fail("a GPU write is not what the CPU reads through the dma-buf mapping");
@@ -4090,6 +4090,10 @@ std::shared_ptr<Image> make(const tex_t *t){
     ex.handleTypes=c->backing->exported?VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT:VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
     VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};ci.pNext=c->backing->exported || c->backing->ahb?&ex:nullptr;ci.imageType=VK_IMAGE_TYPE_2D;ci.format=fmt;ci.extent={t->d.width,t->d.height,1};ci.mipLevels=1;ci.arrayLayers=1;ci.samples=VK_SAMPLE_COUNT_1_BIT;ci.tiling=VK_IMAGE_TILING_LINEAR;
     ci.usage=VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT;ci.sharingMode=VK_SHARING_MODE_EXCLUSIVE;ci.initialLayout=VK_IMAGE_LAYOUT_PREINITIALIZED;   // PREINITIALIZED: the first transition keeps the guest bytes
+    // [ETERNAL zcfix] an image with VkExternalMemoryImageCreateInfo must be created UNDEFINED (VUID-VkImageCreateInfo-pNext-01443): exported chunks start
+    // there. A LINEAR colour image has no metadata in Turnip (no UBWC / fast clear), so the transition out of UNDEFINED leaves the guest bytes as they are;
+    // formally they are undefined after it (mode 2 keeps PREINITIALIZED, out of spec as the AHB binding itself).
+    if(c->backing->exported)ci.initialLayout=VK_IMAGE_LAYOUT_UNDEFINED;
     VkImageFormatProperties sup;if(vkGetPhysicalDeviceImageFormatProperties(cfg.physical,ci.format,ci.imageType,ci.tiling,ci.usage,ci.flags,&sup)!=VK_SUCCESS || sup.maxExtent.width<t->d.width || sup.maxExtent.height<t->d.height)return fail(R_FORMAT);
     if(c->backing->exported && !external_ok(ci))return fail(R_EXTERNAL);
     VkImage image{};if(vkCreateImage(cfg.device,&ci,nullptr,&image)!=VK_SUCCESS)return fail(R_BIND);
@@ -4103,7 +4107,7 @@ std::shared_ptr<Image> make(const tex_t *t){
     if(vkBindImageMemory(cfg.device,image,c->backing->memory,off)!=VK_SUCCESS)return drop(R_BIND);
     auto p=std::make_shared<Image>();p->source=*t;p->provenance_epoch=provenance.epoch(t->off>=0 && uint64_t(t->off)<=addr?addr-uint64_t(t->off):0);
     p->width=t->d.width;p->height=t->d.height;p->depth=1;p->levels=1;p->layers=1;p->aspects=VK_IMAGE_ASPECT_COLOR_BIT;p->samples=VK_SAMPLE_COUNT_1_BIT;p->fmt=fmt;p->bpp=uint32_t(bpb);p->usage=ci.usage;
-    p->image=image;p->create=ci;p->create.pNext=nullptr;p->layout=VK_IMAGE_LAYOUT_PREINITIALIZED;p->uploaded=true;p->zcl=true;p->zcl_gen=c->generation;p->zcl_hold=c->backing;p->mem_bytes=0;
+    p->image=image;p->create=ci;p->create.pNext=nullptr;p->layout=ci.initialLayout;p->uploaded=true;p->zcl=true;p->zcl_gen=c->generation;p->zcl_hold=c->backing;p->mem_bytes=0;
     ++served;served_bytes+=t->L.size;
     {static unsigned n=0;if(n++<16)xbg_logf("NVN zc-linear-tex serial=%llu fmt=%#x %ux%u stride=%llu chunk=%#llx+%llu memtype=%u dedicated=%d exported=%d (served %llu)",(unsigned long long)t->serial,t->d.format,t->d.width,t->d.height,(unsigned long long)stride,(unsigned long long)c->lo,(unsigned long long)off,c->backing->mtype,int(c->backing->dedicated),int(c->backing->exported),(unsigned long long)served);}
     return p;
@@ -6367,7 +6371,7 @@ void upgrade_mutable(Image &im,VkFormat want){
     VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};b.oldLayout=VK_IMAGE_LAYOUT_UNDEFINED;b.newLayout=VK_IMAGE_LAYOUT_GENERAL;b.image=image;b.srcQueueFamilyIndex=b.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
     b.subresourceRange={im.aspects,0,im.levels,0,im.layers};b.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
     vkrec::CmdPipelineBarrier(c.command,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,0,nullptr,0,nullptr,1,&b);
-    bool copied=im.layout!=VK_IMAGE_LAYOUT_UNDEFINED;   // nothing defined to copy yet
+    bool copied=im.layout!=VK_IMAGE_LAYOUT_UNDEFINED || im.zcl;   // nothing defined to copy yet ([ETERNAL zcfix] a zcl image over exported memory starts UNDEFINED with the guest bytes in it)
     if(copied){im.transition(c.command,VK_IMAGE_LAYOUT_GENERAL);std::vector<VkImageCopy> regions;
         for(uint32_t l=0;l<im.levels;l++){VkImageCopy rc{};rc.srcSubresource={im.aspects,l,0,im.layers};rc.dstSubresource=rc.srcSubresource;rc.extent={std::max(1u,im.width>>l),std::max(1u,im.height>>l),std::max(1u,im.depth>>l)};regions.push_back(rc);}
         vkrec::CmdCopyImage(c.command,im.image,VK_IMAGE_LAYOUT_GENERAL,image,VK_IMAGE_LAYOUT_GENERAL,uint32_t(regions.size()),regions.data());}
