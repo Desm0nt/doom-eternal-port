@@ -5944,10 +5944,10 @@ void start(){
             for(auto &k:r.keys)shader_known.insert(base_key(k));
             if((compute_on || r.words.empty() || r.words[0]!=2) && known.insert(std::string(reinterpret_cast<const char*>(r.words.data()),r.words.size()*4)).second)recs.push_back(std::move(r));}}
     return recs.size()-before;};
-    const bool conv=(dyn_state_mode()&1) && [](){const char *e=getenv("DM_GFX_WARM_DYN_CONVERT");return !(e && *e=='0');}();
+    const bool conv=(dyn_state_mode()&1) && !stagesets::ps() && [](){const char *e=getenv("DM_GFX_WARM_DYN_CONVERT");return !(e && *e=='0');}();
     const size_t own=load(list_path(),conv);
     if(conv){std::string dir=list_path();dir.resize(dir.find_last_of('/')==std::string::npos?0:dir.find_last_of('/'));const size_t got=load(dir+"/vk-pipeline-list.bin",true);
-        xbg_logf("NVN warm list DM_GFX_DYN_STATE: %zu records of its own list, %zu new from vk-pipeline-list.bin, %llu graphics records converted to the dynamic-state key (%llu did not parse) (DM_GFX_WARM_DYN_CONVERT=0: off)",own,got,(unsigned long long)conv_n,(unsigned long long)conv_bad);}
+        xbg_logf("NVN warm list DM_GFX_DYN_STATE: %zu records of its own list, %zu new from vk-pipeline-list.bin, %llu graphics records converted to the dynamic-state key (%llu did not parse) (DM_GFX_WARM_DYN_CONVERT=0: off)",own,got,(unsigned long long)conv_n,(unsigned long long)conv_bad);}   // [integ2] not with DM_GFX_STAGE_SETS=3: vk-pipeline-list.bin holds one-set layouts, building them against the per-stage modules crashed Turnip at boot
     {size_t cs=0;for(auto &x:recs)if(!x.words.empty() && x.words[0]==2)++cs;size_t so=0;for(auto &x:recs)if(!x.words.empty() && x.words[0]==3)++so;xbg_logf("NVN warm list=%zu enabled=%d compute=%zu shader-only=%zu shaders=%zu",recs.size(),int(enabled),cs,so,shader_known.size());}
     if(!enabled || recs.empty())return;stop=false;next=0;unsigned n=std::min<unsigned>(3,std::max(1u,std::thread::hardware_concurrency()/3));
     for(unsigned i=0;i<n;i++)threads.emplace_back(worker);
