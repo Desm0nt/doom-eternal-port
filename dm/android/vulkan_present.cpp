@@ -379,6 +379,7 @@ void wait_resize(){std::unique_lock<std::mutex> lock(window_mutex);window_cv.wai
 extern "C" { int dm_vk_format_list=0; }   // VK_KHR_image_format_list enabled on the device (read by the Vulkan engine)
 extern "C" { int dm_vk_descriptor_indexing=0; }   // [ETERNAL] VK_EXT_descriptor_indexing enabled: partially bound + sampled-image update-after-bind (bindless pools)
 extern "C" { int dm_vk_cond_render=0; }   // [ETERNAL gpu-sync] VK_EXT_conditional_rendering enabled (only when DM_GFX_COND_RENDER=1; read by the Vulkan engine)
+extern "C" { int dm_vk_bda=0; }   // [ETERNAL] bufferDeviceAddress enabled (VK_KHR_buffer_device_address / core 1.2; only when DM_GFX_BDA=1; read by the Vulkan engine's namespace bda)
 namespace rcas {
 const uint32_t code[]={
 #include "shaders/rcas.spv.inc"
@@ -631,6 +632,18 @@ extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t byte
     if(format_list){dext.push_back(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);dm_vk_format_list=1;}
     // [DOOM] zero-copy guest memory imports AHardwareBuffer pages as buffer memory (xbg_game.cpp zc)
     if(ahb && foreign){dext.push_back(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);dext.push_back(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);}
+#ifdef DM_GAME_ETERNAL
+    // [ETERNAL] DM_GFX_BDA=1: bufferDeviceAddress (VK_KHR_buffer_device_address, core in 1.2) for the engine's UBO-addressed storage buffers
+    // as physical pointers into the zero-copy guest memory (xbg_game.cpp namespace bda, xbg_spirv_bda.cpp). Off unless asked for.
+    VkPhysicalDeviceBufferDeviceAddressFeaturesKHR bda_on{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_KHR};
+    {const char *e=getenv("DM_GFX_BDA");const bool want=e && atoi(e)!=0;
+     bool has=false;for(auto &x:available)if(!strcmp(x.extensionName,VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME))has=true;
+     uint32_t dev_api=0;{VkPhysicalDeviceProperties pp;vkGetPhysicalDeviceProperties(physical,&pp);dev_api=pp.apiVersion;}
+     const bool core=dev_api>=VK_API_VERSION_1_2;VkPhysicalDeviceBufferDeviceAddressFeaturesKHR have{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_KHR};
+     if(want && (has || core)){VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};f2.pNext=&have;vkGetPhysicalDeviceFeatures2(physical,&f2);}
+     if(want && (has || core) && have.bufferDeviceAddress){if(has)dext.push_back(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);bda_on.bufferDeviceAddress=VK_TRUE;bda_on.pNext=draw.pNext;draw.pNext=&bda_on;dm_vk_bda=1;}
+     __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","VK_KHR_buffer_device_address: wanted=%d listed=%d core=%d feature=%u captureReplay=%u shaderInt64=%u -> %s",int(want),int(has),int(core),unsigned(have.bufferDeviceAddress),unsigned(have.bufferDeviceAddressCaptureReplay),unsigned(features.features.shaderInt64),dm_vk_bda?"enabled":"off");}
+#endif
     // Diagnostic (marker gfx-pipe-stats): the driver's per-pipeline statistics (VK_KHR_pipeline_executable_properties).
     VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pef{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
     // [perf4, from DOOM 2016 port] also DM_GFX_PIPE_STATS (env) — the engine logs the statistics of the hottest pipelines per window.
