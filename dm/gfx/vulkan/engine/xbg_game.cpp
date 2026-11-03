@@ -762,6 +762,10 @@ namespace warm{extern uint64_t hits,creates,create_ns,create_max_ns;extern std::
 // is not loaded yet (OP_BIND_PROGRAM: prep threads load it, the draw is left out by the same rule, a dispatch loads it at once); 4 = draws counted by a
 // reported occlusion query may be left out too. DM_GFX_ASYNC_PIPE_THREADS (default 2) background builders. Live: DM_CTL can not change it (read once).
 namespace apipe{int mode=-1;unsigned threads=2;uint64_t skipped=0,shader_skipped=0,shader_requests=0,pending_resolved=0;
+    // [ETERNAL async] samples_open: a SAMPLES_PASSED counter was reset and not reported yet (an occlusion query the game will read is open). count_samples stays on
+    // after the first reset, so it named every draw of a level and the samples rule kept them all (device 23:40, pid 12499: left_out 0, kept_by samples = the
+    // synchronous creates). refused: async_request said no (0 builders stopped, 1 failed in the background before, 2 a stage module without a bundle key); asked: it said yes
+    bool samples_open=false;uint64_t refused[3]={},asked=0;
     int on(){if(mode<0){const char *e=getenv("DM_GFX_ASYNC_PIPE");mode=e && *e?int(strtol(e,nullptr,0))&7:0;e=getenv("DM_GFX_ASYNC_PIPE_THREADS");threads=unsigned(std::min(4L,std::max(1L,e && *e?strtol(e,nullptr,0):2L)));
         xbg_logf("NVN DM_GFX_ASYNC_PIPE=%d threads=%u (0x1 graphics pipelines built in the background, the draw left out until ready when its targets are 3+ presents old; 0x2 also draws whose shader is still loading; 0x4 also draws inside reported occlusion queries)",mode,threads);}return mode;}}
 // 长帧日志的读数（nvn_vk.c 把它们接到 hle_nvn.c 的 mtl_create_* / mtl_pkg_stats / mtl_upload_* / mtl_gpu_ms）：自启动起的累计，图形线程写、
@@ -5827,8 +5831,9 @@ void async_worker(){
 // Queue the build of this draw's pipeline (once); false when the caller should build it now: a module without a bundle key,
 // a record that failed to build in the background before, or the warm-up threads stopped.
 bool async_request(const VkGraphicsPipelineCreateInfo &ci,const XbgPipelineKey &key,const std::string &bytes){
-    {std::lock_guard<std::mutex> l(mu);if(async_pending.count(bytes))return true;if(stop.load() || async_failed.count(bytes))return false;Rec r;
-        for(uint32_t i=0;i<ci.stageCount;i++){auto it=ids.find(ci.pStages[i].module);if(it==ids.end())return false;r.keys.push_back(id_keys[it->second]);}
+    {std::lock_guard<std::mutex> l(mu);if(async_pending.count(bytes))return true;if(stop.load()){++apipe::refused[0];return false;}if(async_failed.count(bytes)){++apipe::refused[1];return false;}Rec r;
+        for(uint32_t i=0;i<ci.stageCount;i++){auto it=ids.find(ci.pStages[i].module);if(it==ids.end()){++apipe::refused[2];return false;}r.keys.push_back(id_keys[it->second]);}
+        ++apipe::asked;
         r.words.assign(key.words,key.words+key.count);async_pending.insert(bytes);async_q.push_back(std::move(r));}
     if(async_threads.empty()){const unsigned n=apipe::on()?apipe::threads:1;for(unsigned i=0;i<n;i++)async_threads.emplace_back(async_worker);}
     async_cv.notify_one();record(ci,key);return true;
@@ -8932,7 +8937,7 @@ bool state_ok(const ImageList *imgs){
     if(state.rast_discard){++why[1];return false;}
     for(int i=0;i<state.rt.n && i<8;i++)if(state.rt.color[i] && (state.rt.color[i]->d.flags&(0x10|0x40))){++why[2];return false;}
     if(state.rt.depth && (state.rt.depth->d.flags&(0x10|0x40))){++why[2];return false;}
-    if(!(on()&4) && state.count_samples && samples_report_seen){++why[4];return false;}
+    if(!(on()&4) && state.count_samples && samples_open){++why[4];return false;}
     unsigned n=0;
     if(imgs){for(Image *a:*imgs){++n;if(a->rt_frames<3){++why[6];return false;}}}
     else{   // a pending program: the pass is not built yet; its attachments are the bound targets' images (none yet = a new target)
@@ -8976,9 +8981,9 @@ void frame(){
 Snap wprev;
 void report(double f){
     const Snap c=take();size_t q,pend,hq;queues(q,pend,hq);const uint64_t *w=apipe::why;
-    xbg_logf("NVN PERF async pipe=%d tex=%d per_frame sync pipelines=%.2f (%.2f ms) shaders=%.2f (%.2f ms) uploads=%.1f (%.2f ms) made=%.1f (%.2f ms) partial_ms=%.2f | left_out pipeline=%.1f shader=%.1f kept_by discard/linear/storage/samples/capture/young=%.1f/%.1f/%.1f/%.1f/%.1f/%.1f shader_requests=%llu resolved=%llu | bg built=%llu avg_ms=%.1f max_ms=%.1f building=%zu queued=%zu | prep stages=%llu built=%llu known=%llu over_budget=%llu urgent=%llu dropped=%llu bad=%llu queue=%zu ms=%.0f untaken_mb=%.1f | list written_kb=%.1f max_ms=%.1f | frames_over_log=%llu worst_ms=%.1f",
+    xbg_logf("NVN PERF async pipe=%d tex=%d per_frame sync pipelines=%.2f (%.2f ms) shaders=%.2f (%.2f ms) uploads=%.1f (%.2f ms) made=%.1f (%.2f ms) partial_ms=%.2f | left_out pipeline=%.1f shader=%.1f kept_by discard/linear/storage/samples/capture/young=%.1f/%.1f/%.1f/%.1f/%.1f/%.1f bg_requests=%llu refused stopped/failed_before/no_module_key=%llu/%llu/%llu shader_requests=%llu resolved=%llu | bg built=%llu avg_ms=%.1f max_ms=%.1f building=%zu queued=%zu | prep stages=%llu built=%llu known=%llu over_budget=%llu urgent=%llu dropped=%llu bad=%llu queue=%zu ms=%.0f untaken_mb=%.1f | list written_kb=%.1f max_ms=%.1f | frames_over_log=%llu worst_ms=%.1f",
         apipe::on(),ts::async_tex,(c.pipes-wprev.pipes)/f,(c.pipe_ns-wprev.pipe_ns)/1e6/f,(c.shaders-wprev.shaders)/f,(c.shader_ns-wprev.shader_ns)/1e6/f,(c.ups-wprev.ups)/f,(c.up_ns-wprev.up_ns)/1e6/f,(c.made-wprev.made)/f,(c.made_ns-wprev.made_ns)/1e6/f,(c.part_ns-wprev.part_ns)/1e6/f,
-        (c.skips-wprev.skips)/f,(c.sh_skips-wprev.sh_skips)/f,w[1]/f,w[2]/f,w[3]/f,w[4]/f,w[5]/f,w[6]/f,(unsigned long long)apipe::shader_requests,(unsigned long long)apipe::pending_resolved,
+        (c.skips-wprev.skips)/f,(c.sh_skips-wprev.sh_skips)/f,w[1]/f,w[2]/f,w[3]/f,w[4]/f,w[5]/f,w[6]/f,(unsigned long long)apipe::asked,(unsigned long long)apipe::refused[0],(unsigned long long)apipe::refused[1],(unsigned long long)apipe::refused[2],(unsigned long long)apipe::shader_requests,(unsigned long long)apipe::pending_resolved,
         (unsigned long long)warm::async_built.load(),warm::async_built.load()?warm::async_ns.load()/1e6/double(warm::async_built.load()):0.0,warm::async_max_ns.load()/1e6,pend,q,
         (unsigned long long)warm::h_stages.load(),(unsigned long long)warm::h_built.load(),(unsigned long long)warm::h_known.load(),(unsigned long long)warm::h_over.load(),(unsigned long long)warm::h_urgent.load(),(unsigned long long)warm::h_full.load(),(unsigned long long)warm::h_bad.load(),hq,warm::h_ns.load()/1e6,warm::prep_bytes.load()/1048576.0,
         warm::w_bytes.load()/1024.0,warm::w_max_ns.load()/1e6,(unsigned long long)long_frames,worst_ns/1e6);
@@ -10298,8 +10303,8 @@ void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
         case OP_X_CLEAR_BUF:{auto a=payload<p_clear_buf>(p,n);need(a.addr && !(a.addr&3) && a.size<=256ull*1024*1024,"Invalid buffer clear");uint64_t bytes=a.size&~uint64_t(3);if(!bytes)break;
             // Ordered like the CPU path of COPY_B2B: earlier GPU results in the range are resolved first, then the CPU fill is the new content
             cpu_access(a.addr,bytes,11);zc::mark(a.addr,bytes);invalidate_cpu_range(a.addr,bytes);uint32_t *d=reinterpret_cast<uint32_t*>(a.addr);for(uint64_t i=0;i<bytes/4;i++)d[i]=a.value;break;}
-        case OP_RESET_COUNTER:{uint64_t type=payload<uint64_t>(p,n);need(type==NVN_COUNTER_TYPE_SAMPLES_PASSED,"Unsupported pipeline counter reset");state.samples_passed=0;end_occlusion_query();++counter_epoch;state.count_samples=true;++counter_ops[0];break;}   // the open run belongs to the old epoch
-        case OP_REPORT_COUNTER:{need(n>=16,"Truncated counter report");uint64_t type,addr;memcpy(&type,p,8);memcpy(&addr,p+8,8);need(addr,"Null counter output");need(type==NVN_COUNTER_TYPE_TIMESTAMP || type==NVN_COUNTER_TYPE_SAMPLES_PASSED,"Unsupported pipeline statistics query");need(timestamp_bits,"Queue family does not support GPU timestamps");++counter_ops[type==NVN_COUNTER_TYPE_TIMESTAMP?1:2];if(type==NVN_COUNTER_TYPE_SAMPLES_PASSED)samples_report_seen=true;
+        case OP_RESET_COUNTER:{uint64_t type=payload<uint64_t>(p,n);need(type==NVN_COUNTER_TYPE_SAMPLES_PASSED,"Unsupported pipeline counter reset");state.samples_passed=0;end_occlusion_query();++counter_epoch;state.count_samples=true;++counter_ops[0];apipe::samples_open=true;   /* [ETERNAL async] */break;}   // the open run belongs to the old epoch
+        case OP_REPORT_COUNTER:{need(n>=16,"Truncated counter report");uint64_t type,addr;memcpy(&type,p,8);memcpy(&addr,p+8,8);need(addr,"Null counter output");need(type==NVN_COUNTER_TYPE_TIMESTAMP || type==NVN_COUNTER_TYPE_SAMPLES_PASSED,"Unsupported pipeline statistics query");need(timestamp_bits,"Queue family does not support GPU timestamps");++counter_ops[type==NVN_COUNTER_TYPE_TIMESTAMP?1:2];if(type==NVN_COUNTER_TYPE_SAMPLES_PASSED){samples_report_seen=true;apipe::samples_open=false;}   /* [ETERNAL async] */
             PendingReport r{addr,type,counter_epoch,epochs[counter_epoch].size(),nullptr,VK_NULL_HANDLE,0,0,false};
             if(type==NVN_COUNTER_TYPE_TIMESTAMP && !heavy_timestamps && !ab_off("timestamps")){
                 // A bottom-of-pipe timestamp already waits for all earlier work and may be written inside a render pass: no pass
