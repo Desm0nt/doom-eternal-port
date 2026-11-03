@@ -2004,18 +2004,18 @@ Buffer readback_buffer(size_t n,const void *data=nullptr,size_t copy=0,unsigned 
 // What stays a race is the game's own threads writing guest memory a submitted command buffer still reads (the exposure zero-copy has; here it widens from
 // the replay point to the next drain, at most one chunk). DM_GFX_MT=2 (verify) measures exactly that: the front copies as before, the same hooks run, and a
 // worker compares the guest bytes with the copy at the moment MT=1 would have copied: bad= is what MT=1 would have rendered differently (first ones logged).
-// Switches: DM_GFX_MT (live through DM_CTL), DM_GFX_MT_WORKERS (2), _WINDOW (16 jobs), _WINDOW_KB (128), _MIN_B (256), _SPIN_US (30: a worker's spin before it
-// sleeps on the condition variable), _CPUS (hex mask; default the big cores minus the translator's pin, re-applied after sleeps as dm-record), _SITES
+// Switches: DM_GFX_MT (live through DM_CTL), DM_GFX_MT_WORKERS (2), _WINDOW (32 jobs), _WINDOW_KB (256), _MIN_B (256), _SPIN_US (5) / _NAP_US (200) / _IDLE_MS (4) /
+// _KICK (4): how an idle worker waits (see loop), _CPUS (hex mask; default the big cores minus the translator's pin, re-applied after sleeps as dm-record), _SITES
 // (bit mask: 1 vertex, 2 index, 3 storage, 4 texel, 5 uniform snapshots, 6 written storage's initial bytes (readback_buffer); default all). NVN PERF mt line (per frame): jobs / MB handed to workers and the share
 // they ran, sync copies, windows, kicks, steals (the front ran a job before a write / read), waits (on a running job), drains by reason and their time,
 // front_cpu_ms (the translation thread's CPU time per frame, any mode), worker_busy_ms, verify checks / bad.
 namespace mt {
-unsigned nworkers=2,win_jobs=16,cpus_mask=0,big=0,site_mask=0x7f;size_t win_bytes=128*1024,min_bytes=256;uint64_t spin_ns=30000;bool inited=false,env_set=false,ever_on=false;
+unsigned nworkers=2,win_jobs=32,cpus_mask=0,big=0,site_mask=0x7f,kick_n=4;size_t win_bytes=256*1024,min_bytes=256;uint64_t spin_ns=5000,nap_ns=200000,idle_ns=4000000;bool inited=false,env_set=false,ever_on=false;
 struct Job{const uint8_t *src=nullptr;uint8_t *dst=nullptr;uint32_t n=0,zero=0;uint64_t win=0;uint8_t site=0;bool verify=false;std::atomic<uint8_t> st{2};};   // st: 0 queued, 1 running, 2 done
 struct Win{uint64_t first=0,count=0,bytes=0,slo=0,shi=0,dlo=0,dhi=0;std::atomic<uint32_t> left{0};};   // left: jobs not done yet (any thread decrements)
 constexpr unsigned JN=16384,WN=2048;Job jobs[JN];Win wins[WN];
 uint64_t wcur=0,wbase=0,wscan=0;   // front: the open window, the first window since the last drain, the first window that may not be done
-std::atomic<uint64_t> wpub{0},wnext{0};std::atomic<int> sleepers{0};std::mutex mu;std::condition_variable cv;std::vector<std::thread*> workers;
+std::atomic<uint64_t> wpub{0},wnext{0};std::atomic<int> sleepers{0},nappers{0};std::mutex mu;std::condition_variable cv;std::vector<std::thread*> workers;
 uint64_t n_jobs=0,n_bytes=0,n_sync=0,n_small=0,n_windows=0,n_kicks=0,n_steals=0,n_waits=0,n_dst=0,n_helped=0,drains[D_N]={},drain_ns=0;   // front (engine lock)
 std::atomic<uint64_t> busy_ns{0},w_jobs{0},v_checks{0},v_bad{0},v_bad_bytes{0},drifts{0};   // workers
 struct Bad{uint64_t src;uint32_t n,off;uint8_t site;};constexpr unsigned BADN=16;Bad bad[BADN];std::atomic<unsigned> bad_n{0};unsigned bad_logged=0;
@@ -2058,8 +2058,10 @@ void affinity(bool first,unsigned &last_pin,cpu_set_t &want_set){
     const int r=sched_setaffinity(0,sizeof set,&set);unsigned m=0;for(long c=0;c<n;c++)if(CPU_ISSET(c,&set))m|=1u<<c;want_set=set;
     if(first || drifts.load(std::memory_order_relaxed)<=4)vkrec::rlog("NVN mt worker tid=%d affinity=%#x (big cores %#x, translation pin %#x%s) result=%d nice=%d drifts=%llu",int(gettid()),m,big,pin,cpus_mask?", DM_GFX_MT_CPUS":"",r,getpriority(PRIO_PROCESS,0),(unsigned long long)drifts.load(std::memory_order_relaxed));
 }
-// dm-mt worker: claims published windows in order and runs every job of one it can claim; spins DM_GFX_MT_SPIN_US after the last window, then sleeps.
-// Touches only jobs / wins / its atomics, never engine state (no xbg_logf: CPU_SCOPE is translation-thread state).
+// dm-mt worker: claims published windows in order and runs every job of one it can claim. Idle: spins DM_GFX_MT_SPIN_US, then naps (timed waits of
+// DM_GFX_MT_NAP_US: the front kicks nobody while it records, a kick costs it a futex call), then after DM_GFX_MT_IDLE_MS without work sleeps until kicked
+// (the front kicks a sleeper at once, a napper only when DM_GFX_MT_KICK windows wait untaken). The front drains with its own hands anyway, so a late worker
+// costs time only, never correctness. Touches only jobs / wins / its atomics, never engine state (no xbg_logf: CPU_SCOPE is translation-thread state).
 void loop(unsigned idx){
     {char name[16];snprintf(name,sizeof name,"dm-mt%u",idx);pthread_setname_np(pthread_self(),name);}if(setpriority(PRIO_PROCESS,0,-4))setpriority(PRIO_PROCESS,0,-2);
     unsigned last_pin=~0u;cpu_set_t want_set;CPU_ZERO(&want_set);affinity(true,last_pin,want_set);uint64_t idle0=timing_clock();const int tid=int(gettid());idx&=7;
@@ -2069,9 +2071,10 @@ void loop(unsigned idx){
             const Win &W=wins[w%WN];const uint64_t f=W.first,c=W.count,t0=timing_clock();uint64_t done=0;
             for(uint64_t k=f;k<f+c;k++){Job &j=jobs[k%JN];if(claim(j)){run_guarded(j,idx,tid);complete(j);++done;}}
             const uint64_t t1=timing_clock();if(done){busy_ns.fetch_add(t1-t0,std::memory_order_relaxed);w_jobs.fetch_add(done,std::memory_order_relaxed);}idle0=t1;continue;}
-        if(timing_clock()-idle0<spin_ns){for(int i=0;i<32;i++)relax();continue;}
-        {std::unique_lock<std::mutex> l(mu);sleepers.fetch_add(1,std::memory_order_seq_cst);
-         cv.wait(l,[]{return wnext.load(std::memory_order_seq_cst)<wpub.load(std::memory_order_seq_cst);});sleepers.fetch_sub(1,std::memory_order_seq_cst);}
+        const uint64_t idle=timing_clock()-idle0;if(idle<spin_ns){for(int i=0;i<32;i++)relax();continue;}
+        auto ready=[]{return wnext.load(std::memory_order_seq_cst)<wpub.load(std::memory_order_seq_cst);};
+        if(idle<idle_ns){std::unique_lock<std::mutex> l(mu);nappers.fetch_add(1,std::memory_order_seq_cst);cv.wait_for(l,std::chrono::nanoseconds(nap_ns),ready);nappers.fetch_sub(1,std::memory_order_seq_cst);continue;}
+        {std::unique_lock<std::mutex> l(mu);sleepers.fetch_add(1,std::memory_order_seq_cst);cv.wait(l,ready);sleepers.fetch_sub(1,std::memory_order_seq_cst);}
         affinity(false,last_pin,want_set);idle0=timing_clock();   // HyperOS rewrites masks; the translator's pin may have come up after this thread started
     }
 }
@@ -2080,18 +2083,19 @@ void start(){if(!hooked && dm_fault_hook_register){hooked=true;dm_fault_hook_reg
 void init(){
     if(inited)return;inited=true;auto env_u=[](const char *n,long d){const char *e=getenv(n);return e && *e?strtol(e,nullptr,0):d;};
     {const char *e=getenv("DM_GFX_MT");env_set=e && *e;mode=std::clamp(int(env_u("DM_GFX_MT",0)),0,2);}
-    nworkers=unsigned(std::clamp<long>(env_u("DM_GFX_MT_WORKERS",2),1,6));win_jobs=unsigned(std::clamp<long>(env_u("DM_GFX_MT_WINDOW",16),1,1024));
-    win_bytes=size_t(std::clamp<long>(env_u("DM_GFX_MT_WINDOW_KB",128),4,16384))<<10;min_bytes=size_t(std::clamp<long>(env_u("DM_GFX_MT_MIN_B",256),1,1<<20));
-    spin_ns=uint64_t(std::clamp<long>(env_u("DM_GFX_MT_SPIN_US",30),0,5000))*1000;cpus_mask=unsigned(env_u("DM_GFX_MT_CPUS",0));site_mask=unsigned(env_u("DM_GFX_MT_SITES",0x7f));
-    if(env_set || mode)xbg_logf("NVN mt switches: DM_GFX_MT=%d (%s) workers=%u window=%u jobs / %zu KB min=%zu B spin_us=%llu cpus=%#x sites=%#x (DM_GFX_MT_WORKERS, _WINDOW, _WINDOW_KB, _MIN_B, _SPIN_US, _CPUS, _SITES; A/B target mt)",
-        mode,mode==2?"verify: front copies, workers compare":mode==1?"snapshot copies on dm-mt workers":"off",nworkers,win_jobs,win_bytes>>10,min_bytes,(unsigned long long)(spin_ns/1000),cpus_mask,site_mask);
+    nworkers=unsigned(std::clamp<long>(env_u("DM_GFX_MT_WORKERS",2),1,6));win_jobs=unsigned(std::clamp<long>(env_u("DM_GFX_MT_WINDOW",32),1,1024));
+    win_bytes=size_t(std::clamp<long>(env_u("DM_GFX_MT_WINDOW_KB",256),4,16384))<<10;min_bytes=size_t(std::clamp<long>(env_u("DM_GFX_MT_MIN_B",256),1,1<<20));
+    spin_ns=uint64_t(std::clamp<long>(env_u("DM_GFX_MT_SPIN_US",5),0,5000))*1000;nap_ns=uint64_t(std::clamp<long>(env_u("DM_GFX_MT_NAP_US",200),20,20000))*1000;
+    idle_ns=uint64_t(std::clamp<long>(env_u("DM_GFX_MT_IDLE_MS",4),1,1000))*1000000;kick_n=unsigned(std::clamp<long>(env_u("DM_GFX_MT_KICK",4),1,1024));cpus_mask=unsigned(env_u("DM_GFX_MT_CPUS",0));site_mask=unsigned(env_u("DM_GFX_MT_SITES",0x7f));
+    if(env_set || mode)xbg_logf("NVN mt switches: DM_GFX_MT=%d (%s) workers=%u window=%u jobs / %zu KB min=%zu B spin_us=%llu nap_us=%llu idle_ms=%llu kick=%u cpus=%#x sites=%#x (DM_GFX_MT_WORKERS, _WINDOW, _WINDOW_KB, _MIN_B, _SPIN_US, _NAP_US, _IDLE_MS, _KICK, _CPUS, _SITES; A/B target mt)",
+        mode,mode==2?"verify: front copies, workers compare":mode==1?"snapshot copies on dm-mt workers":"off",nworkers,win_jobs,win_bytes>>10,min_bytes,(unsigned long long)(spin_ns/1000),(unsigned long long)(nap_ns/1000),(unsigned long long)(idle_ns/1000000),kick_n,cpus_mask,site_mask);
     if(mode>0){ever_on=true;start();}
 }
 void publish(){
     Win &W=wins[wcur%WN];if(!W.count)return;
     wpub.store(wcur+1,std::memory_order_seq_cst);++wcur;++n_windows;
     Win &N=wins[wcur%WN];N.count=N.bytes=0;   // a slot of WN windows ago: long done (drain on wrap)
-    if(sleepers.load(std::memory_order_seq_cst)){std::lock_guard<std::mutex> l(mu);cv.notify_one();++n_kicks;}
+    if(sleepers.load(std::memory_order_seq_cst) || (nappers.load(std::memory_order_relaxed) && wpub.load(std::memory_order_relaxed)-wnext.load(std::memory_order_relaxed)>=kick_n)){std::lock_guard<std::mutex> l(mu);cv.notify_one();++n_kicks;}
 }
 void drain(int why){
     if(!busy())return;const uint64_t t0=timing_clock();++drains[why<D_N?why:D_OTHER];
