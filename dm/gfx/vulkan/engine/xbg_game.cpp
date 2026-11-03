@@ -753,6 +753,10 @@ uint64_t cleanup_ns[5]={},writeback_bytes=0; // perf: cleanup phase split
 // Driver/support constant buffers are rebuilt only when their inputs change (iOS: reuse parameter
 // blocks for identical inputs). Generations bump on binding ops; slot_serial on every frame-slot switch.
 uint64_t tex_gen[6]={},buf_gen[6]={},slot_serial=1;
+// [ETERNAL nx2a] DM_GFX_MEMO_GEN (namespace memogen): per NVN stage, bumped only when a bind really changes something (tex_gen / buf_gen count every bind,
+// and the game rebinds its per-draw constants at new addresses every draw). ubs: a UBO slot's shape (size, bound or not: all a dynamic-offset key holds),
+// ubf: a UBO slot's address or size, sbf: an SSBO slot, tsi: a texture / sampler / image handle.
+uint64_t ubs_gen[6]={},ubf_gen[6]={},sbf_gen[6]={},tsi_gen[6]={};void memogen_clear();namespace memogen{void report(double f);}
 struct DriverCache{uint64_t gen=0,slot=0;Buffer buffer;};DriverCache driver_cache[6][2];
 struct SupportCache{float w=-1,h=-1;uint64_t slot=0;Buffer buffer;};SupportCache support_cache;
 struct SetKeyHash{size_t operator()(const std::vector<uint64_t> &k)const{uint64_t h=1469598103934665603ull;for(uint64_t v:k){h^=v;h*=1099511628211ull;h^=h>>32;}return size_t(h);}};
@@ -1709,6 +1713,7 @@ void perf_frame(){
     // [ETERNAL warmlibs] shaders taken prebuilt at first use (hits; waits: still building, the wait counts in the long-frame "着色器库") vs built on this thread (sync)
     if(warm::sh_hits || warm::sh_sync){xbg_logf("NVN PERF warm_sh hits=%llu waits=%llu wait_ms=%.1f sync=%llu recorded=%llu prebuilt=%llu prebuild_failed=%llu prebuild_ms=%.0f",(unsigned long long)warm::sh_hits,(unsigned long long)warm::sh_waits,warm::sh_wait_ns/1e6,(unsigned long long)warm::sh_sync,(unsigned long long)warm::sh_recorded,(unsigned long long)warm::sh_built.load(),(unsigned long long)warm::sh_failed.load(),warm::sh_build_ns.load()/1e6);warm::sh_hits=warm::sh_waits=warm::sh_wait_ns=warm::sh_sync=0;}
     xbg_logf("NVN PERF setcache ab=%d hits=%.1f misses=%.1f template=%.1f plain=%.1f memo_hits=%.1f memo_misses=%.1f memo_front=%.1f why=texel%.1f/simg%.1f/dm%.1f/dynbuf%.1f/store%.1f/default%.1f/slot%.1f/tslot%.1f/unstable%.1f/ssbo_local%.1f bindless=%d draws%.1f/hits%.1f/stored%.1f/hpeek%.1f/speek%.1f/zero%.1f hit_pct=%.0f",int(ab_frame_on),set_cache_hits/f,set_cache_misses/f,template_updates/f,plain_updates/f,desc_memo_hits/f,desc_memo_misses/f,memo_front_hits/f,desc_memo_why[0]/f,desc_memo_why[1]/f,desc_memo_why[2]/f,desc_memo_why[3]/f,desc_memo_why[4]/f,desc_memo_why[5]/f,desc_memo_why[6]/f,desc_memo_why[7]/f,desc_memo_why[9]/f,desc_memo_why[10]/f,int(memo_bindless()),memo_bl[0]/f,memo_bl[1]/f,memo_bl[2]/f,memo_bl[3]/f,memo_bl[4]/f,memo_bl[5]/f,100.0*desc_memo_hits/std::max<double>(1,double(desc_memo_hits+set_cache_hits+set_cache_misses)));desc_memo_hits=desc_memo_misses=memo_front_hits=0;for(auto &w:desc_memo_why)w=0;for(auto &w:memo_bl)w=0;xbg_logf("NVN PERF keydiff shader%.0f pool%.0f ubo%.0f uaddr%.0f size%.0f vp%.0f alpha%.0f drv%.0f tex%.0f samp%.0f saddr%.0f same%.0f new%.0f len%.0f",key_diff[0]/tf,key_diff[1]/tf,key_diff[2]/tf,key_diff[3]/tf,key_diff[4]/tf,key_diff[5]/tf,key_diff[6]/tf,key_diff[7]/tf,key_diff[8]/tf,key_diff[9]/tf,key_diff[10]/tf,key_diff[11]/tf,key_diff[12]/tf,key_diff[13]/tf);for(auto &k:key_diff)k=0;   // per timed frame
+    memogen::report(f);   // [ETERNAL nx2a] DM_GFX_MEMO_GEN
     // [ETERNAL] desc_memo_why[3] ("dynbuf") counts every stale hit; split by cause. stale = memo entries found by key but rejected, per frame:
     // ubo = dynamic uniform buffer VkBuffer/order, blk = support/driver block buffer, rev/ident/find = image record revision / texture identity / live image,
     // texel = resident texel copy, stbuf/stoff = read-only storage snapshot landed in another buffer / at another offset, fb = feedback-written image;
@@ -5471,6 +5476,7 @@ std::unordered_map<SamplerFastKey,VkSampler,SamplerFastHash> sampler_fast;
 namespace bindless{void invalidate();}
 #endif
 void clear_descriptor_caches(){
+    memogen_clear();   // [ETERNAL nx2a] DM_GFX_MEMO_GEN records
 #ifdef DM_GAME_ETERNAL
     bindless::invalidate();   // its samplers die with sampler_cache below
 #endif
@@ -6917,6 +6923,73 @@ void reset_residency(){last_sync_stamp=0;scan_ok.clear();scan_would.clear();scan
 void before_pass(VkCommandBuffer cmd){if(write_seq>barrier_seq)full_barrier(cmd);}
 } // namespace bindless
 #endif
+// [ETERNAL nx2a] DM_GFX_MEMO_GEN (default 0; nx2android's per-stage set memo, gfx_vk_exec.c, MIT): the descriptor memo key without the walk. descriptors()
+// builds its key from every binding of every stage (state slots, pool words, peeked UBO handles) and then hashes and finds it. A record per shader tuple
+// (direct-mapped, NUM entries) keeps the last key built for those shaders together with what it was built from: the texture / sampler pool words, per stage
+// the change generations of the bound UBO shapes (or addresses, when a non-dynamic UBO is in the key), SSBOs and handles (ubs/ubf/sbf/tsi_gen, bumped only
+// on a real change), the raw tex_gen / buf_gen when a non-dynamic driver block is in the key, viewport / alpha when a support block is. All equal: the key is
+// the record's, the dynamic UBO list is rebuilt from the current slots (addresses move the dynamic offsets only), and the entry iterator found last time is
+// used while the memo has not changed (memo_mod_gen, slot). The game's UBO words behind sources 9 / 10 / 11 can change without any bind (the CPU writes the
+// constants in place), so those are peeked again on every fast hit exactly as the walk does (ubo_handle_peek / ubo_storage) and patched into the key.
+// Everything after the key (dynamic-offset check, image revisions, texel and storage re-snapshots, feedback, get_image) is unchanged.
+// DM_GFX_MEMO_GEN_VERIFY=N: every Nth fast hit walks as well and compares key, dynamic list and flags (NVN PERF memogen bad=; the walk's result is used).
+namespace memogen {
+int mode=-1,verify=0;uint64_t hits=0,stores=0,why[6]={},vchecks=0,vbad=0,iter_hits=0,patched=0,vtick=0;   // why: 0 no record / other shaders, 1 pools, 2 stage gens, 3 raw driver gens, 4 support values
+struct Bl{const xbg_shader_binding *b;const Shader *sh;uint32_t at;uint8_t ns,kind;};   // kind 0: source 9/10 handle at key[at]; 1: source 11 range at key[at], key[at+1]
+struct Dyn{uint64_t order;uint32_t bytes;uint8_t ns,slot;};
+struct Rec{const Shader *sh[5]={};uint64_t pool[5]={},gen[5][3]={},raw[5][2]={},vp=0,alpha=0;uint8_t full=0,rawm=0;bool support=false,valid=false,dyn_ok=false;
+    std::vector<uint64_t> key;std::vector<Dyn> dyn;std::vector<Bl> bl;
+    std::unordered_map<std::vector<uint64_t>,DescMemo,SetKeyHash>::iterator it;uint64_t it_gen=0;unsigned it_slot=~0u;};
+constexpr unsigned NUM=512;Rec table[NUM];
+Rec cur;bool checking=false;std::vector<uint64_t> held_key;std::vector<DynUbo> held_dyn;bool held_bl=false,held_ssbo=false,held_ok=false;   // the walk being recorded / the fast result a verify walk is compared with
+bool on(){if(mode<0){const char *e=getenv("DM_GFX_MEMO_GEN"),*v=getenv("DM_GFX_MEMO_GEN_VERIFY");mode=e && *e?atoi(e):0;verify=v && *v?std::max(0,atoi(v)):0;
+    xbg_logf("NVN memogen: DM_GFX_MEMO_GEN=%d verify every %d fast hits (DM_GFX_MEMO_GEN_VERIFY; 0 off) records=%u",mode,verify,NUM);}return mode>0;}
+inline unsigned index(){uint64_t h=0xcbf29ce484222325ull;for(unsigned st=0;st<5;st++)h=(h^uint64_t(uintptr_t(state.shader[st])))*0x100000001B3ull;return unsigned(h^(h>>31))&(NUM-1);}
+inline void pools(uint64_t *p){p[0]=state.texture_pool.pool?uint64_t(uintptr_t(state.texture_pool.pool->mem)):0;p[1]=uint64_t(state.texture_pool.off);p[2]=uint64_t(state.texture_pool.n);
+    p[3]=state.sampler_pool.pool?uint64_t(uintptr_t(state.sampler_pool.pool->mem)):0;p[4]=uint64_t(state.sampler_pool.off);}
+inline uint64_t vp(){return (uint64_t(uint32_t(state.viewport.width))<<32)|uint32_t(state.viewport.height);}
+// A walk begins: what it reads is noted in cur (the walk's own hooks).
+inline void begin(){cur.full=cur.rawm=0;cur.support=false;cur.dyn.clear();cur.bl.clear();}
+// The fast path: true with key / dyn_ubos / flags filled as the walk would; rec = the record (its iterator may be used).
+bool try_fast(std::vector<uint64_t> &key,std::vector<DynUbo> &dyn_ubos,bool &bl_key,bool &bl_ssbo,Rec *&rec){
+    Rec &r=table[index()];if(!r.valid){++why[0];return false;}
+    for(unsigned st=0;st<5;st++)if(r.sh[st]!=state.shader[st]){++why[0];return false;}
+    {uint64_t p[5];pools(p);if(memcmp(p,r.pool,sizeof p)){++why[1];return false;}}
+    for(unsigned st=0;st<5;st++)if(state.shader[st]){const unsigned ns=nvn_stage[st];
+        if(r.gen[st][0]!=((r.full>>st)&1?ubf_gen[ns]:ubs_gen[ns]) || r.gen[st][1]!=sbf_gen[ns] || r.gen[st][2]!=tsi_gen[ns]){++why[2];return false;}
+        if(((r.rawm>>st)&1) && (r.raw[st][0]!=tex_gen[ns] || r.raw[st][1]!=buf_gen[ns])){++why[3];return false;}}
+    if(r.support && (r.vp!=vp() || r.alpha!=uint64_t(state.color.alpha_func))){++why[4];return false;}
+    bool moved=false;
+#ifdef DM_GAME_ETERNAL
+    for(const Bl &b:r.bl){
+        if(b.kind==0){uint32_t h=0;const bool rd=bindless::ubo_handle_peek(b.ns,*b.b,h);++memo_bl[3];const uint64_t v=rd?uint64_t(h):(1ull<<63);if(r.key[b.at]!=v){r.key[b.at]=v;moved=true;}}
+        else{const NVNbufferRange q=bindless::ubo_storage(b.ns,*b.b,b.sh->key.c_str());++memo_bl[4];if(r.key[b.at]!=q.address || r.key[b.at+1]!=q.size){r.key[b.at]=q.address;r.key[b.at+1]=q.size;moved=true;}if(q.address && q.size)bl_ssbo=true;}}
+#endif
+    if(moved){r.it_gen=0;++patched;}   // the record now holds this key; its iterator was for the old one
+    bl_key=!r.bl.empty();key.assign(r.key.begin(),r.key.end());
+    for(const Dyn &d:r.dyn){const NVNbufferRange &u=state.ub[d.ns][d.slot];dyn_ubos.push_back({d.order,u.address,std::min<size_t>(u.size,d.bytes?d.bytes:65536)});}
+    memo_dyn_ok=r.dyn_ok;rec=&r;++hits;return true;
+}
+bool verify_now(){return verify>0 && ++vtick%uint64_t(verify)==0;}
+void hold(const std::vector<uint64_t> &key,const std::vector<DynUbo> &dyn,bool bl,bool ss){held_key=key;held_dyn=dyn;held_bl=bl;held_ssbo=ss;held_ok=memo_dyn_ok;checking=true;}
+// The walk ended (ok: memoizable): store its record, or compare it with the held fast result first (verify).
+void end(bool ok,const std::vector<uint64_t> &key,const std::vector<DynUbo> &dyn,bool bl,bool ss,Rec *&rec){
+    if(checking){checking=false;++vchecks;bool same=ok && key==held_key && bl==held_bl && ss==held_ssbo && memo_dyn_ok==held_ok && dyn.size()==held_dyn.size();
+        for(size_t i=0;same && i<dyn.size();i++)same=dyn[i].order==held_dyn[i].order && dyn[i].address==held_dyn[i].address && dyn[i].copy==held_dyn[i].copy;
+        if(!same){++vbad;static unsigned told=0;if(told++<8){size_t at=0;while(at<key.size() && at<held_key.size() && key[at]==held_key[at])at++;
+            xbg_logf("【红】NVN memogen verify MISMATCH ok=%d key %zu/%zu words (first difference at %zu) dyn %zu/%zu bl %d/%d ssbo %d/%d dyn_ok %d/%d ps=%s",int(ok),key.size(),held_key.size(),at,dyn.size(),held_dyn.size(),int(bl),int(held_bl),int(ss),int(held_ssbo),int(memo_dyn_ok),int(held_ok),state.shader[4]?state.shader[4]->key.c_str():"-");}}}
+    if(!ok)return;
+    Rec &r=table[index()];for(unsigned st=0;st<5;st++)r.sh[st]=state.shader[st];pools(r.pool);
+    r.full=cur.full;r.rawm=cur.rawm;r.support=cur.support;r.vp=vp();r.alpha=uint64_t(state.color.alpha_func);
+    for(unsigned st=0;st<5;st++)if(state.shader[st]){const unsigned ns=nvn_stage[st];r.gen[st][0]=(r.full>>st)&1?ubf_gen[ns]:ubs_gen[ns];r.gen[st][1]=sbf_gen[ns];r.gen[st][2]=tsi_gen[ns];r.raw[st][0]=tex_gen[ns];r.raw[st][1]=buf_gen[ns];}
+    r.key.assign(key.begin(),key.end());r.dyn=cur.dyn;r.bl=cur.bl;r.dyn_ok=memo_dyn_ok;r.it_gen=0;r.valid=true;rec=&r;++stores;
+}
+void report(double f){if(mode<=0)return;
+    xbg_logf("NVN PERF memogen mode=%d fast=%.1f slow: no_record=%.1f pools=%.1f gens=%.1f raw=%.1f support=%.1f patched=%.1f iter=%.1f stores=%.1f verify checks=%llu bad=%llu",
+        mode,hits/f,why[0]/f,why[1]/f,why[2]/f,why[3]/f,why[4]/f,patched/f,iter_hits/f,stores/f,(unsigned long long)vchecks,(unsigned long long)vbad);
+    hits=stores=iter_hits=patched=0;for(auto &w:why)w=0;}
+} // namespace memogen
+void memogen_clear(){for(auto &r:memogen::table)r=memogen::Rec{};memogen::checking=false;}
 int in_descriptors=0;   // [ETERNAL] a submission inside descriptors() invalidates its Descriptors / memo iterators: logged in submit_slots, handled by desc_abandon
 void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc{InDesc(){
 #ifdef DM_GAME_ETERNAL
@@ -6938,7 +7011,10 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
     const std::vector<uint64_t> *store_key=&key;bool keep_hit=false;   // [ETERNAL] DM_GFX_DESC_REUSE: where the rebuilt entry goes / whether the stale one stays
     if(ok){CPU_SCOPE(Descriptor);
         static std::vector<DynUbo> dyn_ubos;dyn_ubos.clear();
-        bool no_ubo=false;const unsigned dmode=dyn_mode_for(false,&no_ubo);memo_dyn_ok=dmode!=0 || no_ubo;
+        memogen::Rec *mrec=nullptr;bool mfast=false;   // [ETERNAL nx2a] DM_GFX_MEMO_GEN: the key from the shader tuple's record (a verify walk compares)
+        if(memogen::on()){mfast=memogen::try_fast(key,dyn_ubos,bl_key,bl_ssbo,mrec);if(mfast && memogen::verify_now()){memogen::hold(key,dyn_ubos,bl_key,bl_ssbo);key.clear();dyn_ubos.clear();bl_key=bl_ssbo=false;mfast=false;mrec=nullptr;}}
+        if(!mfast){
+        bool no_ubo=false;const unsigned dmode=dyn_mode_for(false,&no_ubo);memo_dyn_ok=dmode!=0 || no_ubo;memogen::begin();
         for(unsigned st=0;st<5;st++){key.push_back(uint64_t(uintptr_t(state.shader[st])));if(tags)ktag.push_back(0);}
         key.push_back(state.texture_pool.pool?uint64_t(uintptr_t(state.texture_pool.pool->mem)):0);key.push_back(uint64_t(state.texture_pool.off));key.push_back(uint64_t(state.texture_pool.n));if(tags)ktag.insert(ktag.end(),3,1);
         key.push_back(state.sampler_pool.pool?uint64_t(uintptr_t(state.sampler_pool.pool->mem)):0);key.push_back(uint64_t(state.sampler_pool.off));if(tags)ktag.insert(ktag.end(),2,1);
@@ -6955,31 +7031,35 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
                 for(unsigned element=0;element<b.count;element++){unsigned slot=b.slot+element;
                     switch(b.source){
                     case XBG_SOURCE_UNIFORM:case XBG_SOURCE_STORAGE:{if(slot>=16){ok=false;++desc_memo_why[6];break;}auto r=b.source==XBG_SOURCE_UNIFORM?state.ub[ns][slot]:state.sb[ns][slot];
-                        if(UBO_DYN(dmode,b) && b.source==XBG_SOURCE_UNIFORM && r.address && r.size){size_t copy=std::min<size_t>(r.size,b.bytes?b.bytes:65536);key.push_back(copy);if(tags)ktag.push_back(2);dyn_ubos.push_back({(uint64_t(b.binding)<<32)|element,r.address,copy});} // address only moves the dynamic offset
-                        else{key.push_back(r.address);key.push_back(r.size);if(tags){ktag.push_back(b.source==XBG_SOURCE_UNIFORM?3:10);ktag.push_back(4);}}break;}
-                    case XBG_SOURCE_SUPPORT:key.push_back((uint64_t(uint32_t(state.viewport.width))<<32)|uint32_t(state.viewport.height));key.push_back(state.color.alpha_func);if(tags){ktag.push_back(5);ktag.push_back(6);}break;
+                        if(UBO_DYN(dmode,b) && b.source==XBG_SOURCE_UNIFORM && r.address && r.size){size_t copy=std::min<size_t>(r.size,b.bytes?b.bytes:65536);key.push_back(copy);if(tags)ktag.push_back(2);dyn_ubos.push_back({(uint64_t(b.binding)<<32)|element,r.address,copy});
+                            memogen::cur.dyn.push_back({(uint64_t(b.binding)<<32)|element,b.bytes,uint8_t(ns),uint8_t(slot)});} // address only moves the dynamic offset
+                        else{key.push_back(r.address);key.push_back(r.size);if(tags){ktag.push_back(b.source==XBG_SOURCE_UNIFORM?3:10);ktag.push_back(4);}if(b.source==XBG_SOURCE_UNIFORM)memogen::cur.full|=uint8_t(1u<<st);}break;}
+                    case XBG_SOURCE_SUPPORT:key.push_back((uint64_t(uint32_t(state.viewport.width))<<32)|uint32_t(state.viewport.height));key.push_back(state.color.alpha_func);if(tags){ktag.push_back(5);ktag.push_back(6);}memogen::cur.support=true;break;
                     case XBG_SOURCE_C1:break;
-                    case XBG_SOURCE_DRIVER0:case XBG_SOURCE_DRIVER2:key.push_back(UBO_DYN(dmode,b)?uint64_t(0xD0D0+b.source):(b.source==XBG_SOURCE_DRIVER0?tex_gen[ns]:buf_gen[ns]));if(tags)ktag.push_back(7);break; // dynamic: block rebuilt from the current state on every hit (driver_block); otherwise its offset is baked into the set
+                    case XBG_SOURCE_DRIVER0:case XBG_SOURCE_DRIVER2:key.push_back(UBO_DYN(dmode,b)?uint64_t(0xD0D0+b.source):(b.source==XBG_SOURCE_DRIVER0?tex_gen[ns]:buf_gen[ns]));if(tags)ktag.push_back(7);if(!UBO_DYN(dmode,b))memogen::cur.rawm|=uint8_t(1u<<st);break; // dynamic: block rebuilt from the current state on every hit (driver_block); otherwise its offset is baked into the set
                     case XBG_SOURCE_TEXTURE:case XBG_SOURCE_IMAGE:{if(slot>=(b.source==XBG_SOURCE_IMAGE?16u:128u)){ok=false;++desc_memo_why[7];break;}key.push_back(b.source==XBG_SOURCE_IMAGE?state.img[ns][slot]:state.tex[ns][slot]);if(tags)ktag.push_back(8);
                         if(b.sampler_slot!=UINT32_MAX){if(b.sampler_slot>=128){ok=false;++desc_memo_why[7];break;}key.push_back(state.samp[ns][b.sampler_slot]);if(tags)ktag.push_back(9);}break;}
 #ifdef DM_GAME_ETERNAL
                     // [ETERNAL] A3 sources 9 / 10: the handle (texture | sampler << 20) the build reads from the game's uniform buffer. An unreadable word is the
                     // build's null handle 0 whatever the cause, so one sentinel stands for all of them. The texture pool / sampler pool are in the key above.
                     case XBG_SOURCE_TEXTURE_UBO:case XBG_SOURCE_IMAGE_UBO:{if(!memo_bindless()){ok=false;++desc_memo_why[5];break;}
-                        uint32_t h=0;const bool rd=bindless::ubo_handle_peek(ns,b,h);++memo_bl[3];key.push_back(rd?uint64_t(h):(1ull<<63));if(tags)ktag.push_back(8);bl_key=true;break;}
+                        uint32_t h=0;const bool rd=bindless::ubo_handle_peek(ns,b,h);++memo_bl[3];memogen::cur.bl.push_back({&b,state.shader[st],uint32_t(key.size()),uint8_t(ns),0});key.push_back(rd?uint64_t(h):(1ull<<63));if(tags)ktag.push_back(8);bl_key=true;break;}
                     // [ETERNAL] A3 source 11: the SSBO range the build resolves (ubo_storage: address / size words, the lighting-list ABI, pool bounds). {0,0} = the
                     // build's zero buffer. The range then joins the build's alias merge and out.storage like a bound one, so the entry's stor re-snapshot covers it.
                     case XBG_SOURCE_STORAGE_UBO:{if(!memo_bindless()){ok=false;++desc_memo_why[5];break;}
-                        const NVNbufferRange r=bindless::ubo_storage(ns,b,state.shader[st]->key.c_str());++memo_bl[4];key.push_back(r.address);key.push_back(r.size);if(tags){ktag.push_back(10);ktag.push_back(4);}bl_key=true;if(r.address && r.size)bl_ssbo=true;break;}
+                        const NVNbufferRange r=bindless::ubo_storage(ns,b,state.shader[st]->key.c_str());++memo_bl[4];memogen::cur.bl.push_back({&b,state.shader[st],uint32_t(key.size()),uint8_t(ns),1});key.push_back(r.address);key.push_back(r.size);if(tags){ktag.push_back(10);ktag.push_back(4);}bl_key=true;if(r.address && r.size)bl_ssbo=true;break;}
 #endif
                     default:ok=false;++desc_memo_why[5];}
                     if(!ok)break;
                 }
                 if(!ok)break;
             }}
+        if(memogen::mode>0)memogen::end(ok,key,dyn_ubos,bl_key,bl_ssbo,mrec);}   // [ETERNAL nx2a] the walk's record (or its verify)
         if(ok){memo_check_epoch();auto hit=desc_memo.end();if(bl_key)++memo_bl[0];
-            if(memo_front_gen==memo_mod_gen && memo_front_slot==slot_index && !ab_off("memofront") && memo_front_key==key){hit=memo_front_it;++memo_front_hits;}
+            if(mrec && mrec->it_gen==memo_mod_gen && mrec->it_slot==slot_index){hit=mrec->it;++memogen::iter_hits;}   // [ETERNAL nx2a] DM_GFX_MEMO_GEN: this key found that entry and the memo has not changed since
+            else if(memo_front_gen==memo_mod_gen && memo_front_slot==slot_index && !ab_off("memofront") && memo_front_key==key){hit=memo_front_it;++memo_front_hits;}
             else{hit=desc_memo.find(key);if(hit!=desc_memo.end()){memo_front_key=key;memo_front_it=hit;memo_front_gen=memo_mod_gen;memo_front_slot=slot_index;}}
+            if(mrec){if(hit!=desc_memo.end()){mrec->it=hit;mrec->it_gen=memo_mod_gen;mrec->it_slot=slot_index;}else mrec->it_gen=0;}
             if(hit==desc_memo.end())++desc_memo_cold;
             if(hit==desc_memo.end() && ktag.size()==key.size()){   // diagnostic: which key part differs from the last key of the same shaders
                 static std::unordered_map<std::vector<uint64_t>,std::vector<uint64_t>,SetKeyHash> last;std::vector<uint64_t> pre(key.begin(),key.begin()+5);
@@ -9013,8 +9093,10 @@ void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
         case OP_BIND_VATTR:{auto a=variable_payload<p_bind_vattr>(p,n);need(a.first==0 && a.n>=0 && a.n<=16 && n>=offsetof(p_bind_vattr,st)+size_t(a.n)*4,"Invalid vertex attribute record");need(xbg_vertex_attributes_replace(state.attrib,reinterpret_cast<const uint32_t*>(a.st),a.n)==0,"Invalid vertex attribute replacement");break;}
         case OP_BIND_VSTREAM:{auto a=variable_payload<p_bind_vstream>(p,n);need(a.first>=0 && a.n>=0 && a.first+a.n<=16 && n>=offsetof(p_bind_vstream,st)+size_t(a.n)*sizeof(vs_st),"Invalid vertex stream record");memcpy(state.stream+a.first,a.st,a.n*sizeof(vs_st));break;}
         case OP_BIND_VBUF:{auto a=variable_payload<p_bind_vbuf>(p,n);need(a.first>=0 && a.n>=0 && a.first+a.n<=16 && n>=offsetof(p_bind_vbuf,r)+size_t(a.n)*sizeof(NVNbufferRange),"Invalid vertex buffer record");memcpy(state.vb+a.first,a.r,a.n*sizeof(NVNbufferRange));break;}
-        case OP_BIND_UBO:case OP_BIND_SSBO:{auto a=payload<p_bind_buf>(p,n);need(a.stage>=0 && a.stage<6 && a.index>=0 && a.index<16,"Invalid shader buffer slot");(h.op==OP_BIND_UBO?state.ub:state.sb)[a.stage][a.index]={a.addr,a.size};++buf_gen[a.stage];break;}
-        case OP_BIND_TEX:case OP_BIND_SAMP:case OP_BIND_IMG:{auto a=variable_payload<p_bind_handles>(p,n);need(a.stage>=0 && a.stage<6 && a.first>=0 && a.n>=0 && a.n<=32 && a.first+a.n<=(h.op==OP_BIND_IMG?16:128) && n>=offsetof(p_bind_handles,h)+size_t(a.n)*8,"Invalid descriptor binding record");uint64_t *dst=h.op==OP_BIND_IMG?state.img[a.stage]:h.op==OP_BIND_SAMP?state.samp[a.stage]:state.tex[a.stage];memcpy(dst+a.first,a.h,a.n*8);++tex_gen[a.stage];break;}
+        case OP_BIND_UBO:case OP_BIND_SSBO:{auto a=payload<p_bind_buf>(p,n);need(a.stage>=0 && a.stage<6 && a.index>=0 && a.index<16,"Invalid shader buffer slot");{NVNbufferRange &d=(h.op==OP_BIND_UBO?state.ub:state.sb)[a.stage][a.index];   // [ETERNAL nx2a] memogen: real changes only
+             if(d.address!=uint64_t(a.addr) || d.size!=uint64_t(a.size)){if(h.op==OP_BIND_UBO){++ubf_gen[a.stage];if(d.size!=uint64_t(a.size) || !d.address!=!a.addr)++ubs_gen[a.stage];}else ++sbf_gen[a.stage];}}
+            (h.op==OP_BIND_UBO?state.ub:state.sb)[a.stage][a.index]={a.addr,a.size};++buf_gen[a.stage];break;}
+        case OP_BIND_TEX:case OP_BIND_SAMP:case OP_BIND_IMG:{auto a=variable_payload<p_bind_handles>(p,n);need(a.stage>=0 && a.stage<6 && a.first>=0 && a.n>=0 && a.n<=32 && a.first+a.n<=(h.op==OP_BIND_IMG?16:128) && n>=offsetof(p_bind_handles,h)+size_t(a.n)*8,"Invalid descriptor binding record");uint64_t *dst=h.op==OP_BIND_IMG?state.img[a.stage]:h.op==OP_BIND_SAMP?state.samp[a.stage]:state.tex[a.stage];if(memcmp(dst+a.first,a.h,a.n*8))++tsi_gen[a.stage];memcpy(dst+a.first,a.h,a.n*8);++tex_gen[a.stage];break;}
         case OP_STENCIL:{auto a=payload<p_stencil>(p,n);need(a.face>=0 && a.face<=3 && a.which>=0 && a.which<=2,"Invalid stencil state");for(unsigned i=0;i<2;i++)if(a.face&(1<<i)){if(a.which==0)state.stencil_compare[i]=a.value_mask;else if(a.which==1)state.stencil_write[i]=a.mask;else state.stencil_ref[i]=a.ref;}break;}
         case OP_POLY_OFFSET:{auto a=payload<p_poly_offset>(p,n);state.bias[0]=a.factor;state.bias[1]=a.units;state.bias[2]=a.clamp;break;}
         case OP_DRAW:{auto a=payload<p_draw>(p,n);draw(a.prim,a.first,a.count,nullptr);break;}
@@ -9227,7 +9309,7 @@ extern "C" int xbg_game_initialize(const xbg_game_config *c,char *error,size_t b
      {FILE *q=fopen((base+"/gfx-shader-reuse").c_str(),"rb");shader_reuse=0;if(q){int c=fgetc(q);shader_reuse=c=='0'?0:c=='2'?2:1;fclose(q);}else if(const char *e=getenv("DM_GFX_SHADER_REUSE"))shader_reuse=atoi(e);
       warm::keep_rewritten=shader_reuse!=0;xbg_logf("NVN shader loads take the warm-up's rewritten SPIR-V=%d (marker gfx-shader-reuse; 2 also rewrites and compares)",shader_reuse);}}
     xbg_module_id_hook=warm::module_id;{std::string lp=warm::list_path();FILE *nw=fopen((lp.substr(0,lp.find_last_of('/'))+"/gfx-no-warm").c_str(),"rb");warm::enabled=!nw;if(nw)fclose(nw);}warm::start();
-    wtrack::enabled=false;state=State{};state.color.logic_op=3;state.color.alpha_func=8;for(unsigned i=0;i<8;i++)state.blend[i]={i,2,1,2,1,1,1};stats.reset();timing=XbgCpuTiming(timing_clock);++timing_gen;pipeline_counts={};pipeline_before={};pipeline_tick=0;timing_active=false;timing_first=timing_last=0;live_profile_used=false;descriptor_detail=false;descriptor_timing=XbgDescriptorTiming{};descriptor_root=nullptr;draw_detail=false;draw_timing=XbgDrawTiming{};draw_root=nullptr;completed=0;last_attachment_trace=UINT64_MAX;sampler_mirror_clamp_enabled=VK_FALSE;sampler_minmax_enabled=VK_FALSE;failed=false;error_text[0]=0;initialized=true;
+    wtrack::enabled=false;memogen_clear();state=State{};state.color.logic_op=3;state.color.alpha_func=8;for(unsigned i=0;i<8;i++)state.blend[i]={i,2,1,2,1,1,1};stats.reset();timing=XbgCpuTiming(timing_clock);++timing_gen;pipeline_counts={};pipeline_before={};pipeline_tick=0;timing_active=false;timing_first=timing_last=0;live_profile_used=false;descriptor_detail=false;descriptor_timing=XbgDescriptorTiming{};descriptor_root=nullptr;draw_detail=false;draw_timing=XbgDrawTiming{};draw_root=nullptr;completed=0;last_attachment_trace=UINT64_MAX;sampler_mirror_clamp_enabled=VK_FALSE;sampler_minmax_enabled=VK_FALSE;failed=false;error_text[0]=0;initialized=true;
     (void)holes_fix();(void)gs_bypass_mode();(void)gs_bypass_strict();(void)equal_bias_units();gs_bypass.clear();gs_bypass_more.clear();gs_bypass_frame=UINT64_MAX;gs_bypass_clear_req=false;gs_bypass_miss_log.clear();   // [ETERNAL] startup log of the hole-hunt switches, fresh bypass records
     {std::string dir=cfg.shader_directory;size_t cut=dir.find_last_of('/');FILE *m=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-sync-submit").c_str(),"rb");bool sync_submit=false;if(m){sync_submit=fgetc(m)=='1';fclose(m);}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-async-pool-reset").c_str(),"rb");poolreset::enabled=false;if(w){poolreset::enabled=fgetc(w)!='0';fclose(w);}else if(const char *e=getenv("DM_GFX_ASYNC_POOL_RESET"))poolreset::enabled=atoi(e)!=0;poolreset::start();xbg_logf("NVN async command pool reset=%d (marker gfx-async-pool-reset)",int(poolreset::enabled));}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-no-bindcache").c_str(),"rb");if(w){bind_cache_enabled=false;fclose(w);}}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-no-imgcache").c_str(),"rb");if(w){img_cache_enabled=false;fclose(w);}}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-pass-profile").c_str(),"rb");if(w){pass_prof_enabled=true;unsigned long long from=0,period=0,count=0;if(fscanf(w,"%llu %llu %llu",&from,&period,&count)>=2){pass_prof_next=from;pass_prof_period=period?period:1;if(count)pass_prof_until=from+count;}fclose(w);}}
     // [perf3] DM_GFX_PASS_PROF="from period count" (dm/env; "1" = 300 600 0): the per-pass GPU timestamp profile of the
