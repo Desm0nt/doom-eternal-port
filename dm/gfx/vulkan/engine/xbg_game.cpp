@@ -2747,10 +2747,26 @@ namespace bev{
 bool on(){static const bool v=[]{const char *e=getenv("DM_GFX_BINDLESS_EVENTS");const bool on=!(e && *e=='0');xbg_logf("NVN bindless events=%d (DM_GFX_BINDLESS_EVENTS=0: full content scan per frame and mirror)",int(on));return on;}();return v;}
 std::vector<Image*> log,carry;uint64_t base=0,mark=1,epoch=0,ring=0,lost=0;bool ring_init=false;   // carry: images a replay could not look at (already checked in this submission), re-noted by the next drain
 inline void note(Image &im){if(im.ev_mark==mark || !on())return;im.ev_mark=mark;if(log.size()>=65536){base+=log.size();log.clear();++lost;}log.push_back(&im);}   // nobody draining (or a mirror that stopped syncing): drop it all, the mirrors rebuild
+// [ETERNAL] erase log (DM_GFX_BINDLESS_ERASE_LOG, default 1): every images.erase (a texture release, a scan eviction) used to bump images_epoch,
+// which dropped this log and made every mirror rebuild its coverage index (the entries hold Image pointers that would dangle); in a level
+// textures are released nearly every frame, so rebuilds came in consecutive frames and the back-off put the mirrors on the full per-frame
+// scan for 120 frames at a time (~15k visits a frame). Now an erase is an event of its own: (image, serial, the images_epoch after the
+// bump) joins elog, the pointer leaves log / carry, and each mirror replays elog at the start of its next sync (bindless::sync_impl):
+// the ids of that serial whose entry held the image are visited as the erased-serials loop does (nulled, uncovered, cov cleaned with the
+// pointer as a key only), after which its entries are current again and images_epoch is accepted without a rebuild. A mirror whose cursor
+// fell behind a compaction, or an epoch bump the log cannot explain (every bump must come with an entry), takes the old path once.
+// 0 = the former epoch drop. Counted in NVN PERF texstream-check (erase events, ids re-visited, fallbacks, rebuilds, back-offs).
+bool erase_on(){static const bool v=[]{const char *e=getenv("DM_GFX_BINDLESS_ERASE_LOG");const bool on=!(e && *e=='0');xbg_logf("NVN bindless erase log=%d (DM_GFX_BINDLESS_ERASE_LOG=0: an erased image drops the event index)",int(on));return on;}();return v;}
+struct Erased{Image *im;uint64_t serial,epoch;};std::vector<Erased> elog;uint64_t ebase=0,elost=0,erase_events=0;
+inline void erased(Image *im,uint64_t serial,uint64_t epoch){if(!on() || !erase_on())return;++erase_events;
+    if(im){log.erase(std::remove(log.begin(),log.end(),im),log.end());carry.erase(std::remove(carry.begin(),carry.end(),im),carry.end());}   // no dangling pointer stays in the write-event log
+    if(elog.size()>=65536){ebase+=elog.size();elog.clear();++elost;}elog.push_back({im,serial,epoch});}
 }
 #define BEV_NOTE(im) bev::note(im)
+#define BEV_ERASED(im,serial) bev::erased((im),(serial),images_epoch)   // after the images_epoch bump of the erase (images_epoch is declared later)
 #else
 #define BEV_NOTE(im) ((void)0)
+#define BEV_ERASED(im,serial) ((void)0)
 #endif
 // The images entry that owns `im` (by its index serial; a linear walk of all images only when that serial no longer names it)
 std::map<uint64_t,std::shared_ptr<Image>>::iterator image_owner(Image *im){
@@ -3670,7 +3686,7 @@ void image_account(Image &p){image_bytes_live+=p.mem_bytes;xbg_bc_format info;
     if(xbg_bc_format_info(p.source.d.format,&info)==0){++(p.decoded?decoded_bc_images:native_bc_images);p.bc_bytes=p.mem_bytes;p.bc_data=int64_t(p.source.L.size);bc_image_bytes_live+=p.bc_bytes;bc_data_bytes_live+=p.bc_data;}}
 #ifdef DM_GAME_ETERNAL
 namespace bindless{bool live(const tex_t &t);bool guest_ok(uint64_t a,uint64_t len);bool room(int64_t est,bool scan);void adopt_made(uint64_t serial,Image *im,bool exact);   // [ETERNAL] texstream: liveness, residency budget and the owned table (defined with the residency code)
-    extern uint64_t rc_passes,rc_visited,ev_passes,ev_replay,ev_vol,recheck_quiet,visit_fast,rc_inline;}   // the per-frame content check's counters (NVN PERF texstream-check)
+    extern uint64_t rc_passes,rc_visited,ev_passes,ev_replay,ev_vol,recheck_quiet,visit_fast,rc_inline,ev_rebuilds,ev_backoffs,ev_erase_ids,ev_erase_replays,ev_erase_fallbacks,ev_erase_caught;}   // the per-frame content check's counters (NVN PERF texstream-check)
 #else
 namespace bindless{inline bool live(const tex_t &){return true;}inline bool guest_ok(uint64_t,uint64_t){return true;}inline bool room(int64_t,bool){return true;}inline void adopt_made(uint64_t,Image*,bool){}}   // no bindless residency in the other games (texstream is off there by default)
 #endif
@@ -3899,11 +3915,15 @@ void report(double f){
     // erased, pools / live set moved, or the 120-frame back-off after rebuilds in consecutive frames) look at every non-quiet id, and every
     // tracked id is non-quiet in a frame where any tracked page was written (the tracker generation is global): each such visit is a get_image_slow.
 #ifdef DM_GAME_ETERNAL
-    {static uint64_t p_rc=0,p_vis=0,p_ev=0,p_rep=0,p_vol=0,p_q=0,p_fast=0,p_inl=0;
-     const uint64_t rc=bindless::rc_passes-p_rc,vis=bindless::rc_visited-p_vis,ev=bindless::ev_passes-p_ev,rep=bindless::ev_replay-p_rep,vol=bindless::ev_vol-p_vol,q=bindless::recheck_quiet-p_q,fa=bindless::visit_fast-p_fast,inl=bindless::rc_inline-p_inl;
-     p_rc=bindless::rc_passes;p_vis=bindless::rc_visited;p_ev=bindless::ev_passes;p_rep=bindless::ev_replay;p_vol=bindless::ev_vol;p_q=bindless::recheck_quiet;p_fast=bindless::visit_fast;p_inl=bindless::rc_inline;
-     xbg_logf("NVN PERF texstream-check per_frame vgen_revalidations mirror_fast=%.1f mirror_visit=%.1f memo=%.1f imgcache=%.1f | recheck event_passes=%.2f (replayed %.1f volatile %.1f) full_scans=%.2f (visited %.1f quiet %.1f inline_quiet %.1f) mirror_fast_visits=%.1f",
-         vg_fast/f,vg_visit/f,vg_memo/f,vg_img/f,ev/f,rep/f,vol/f,rc/f,vis/f,q/f,inl/f,fa/f);}
+    {static uint64_t p_rc=0,p_vis=0,p_ev=0,p_rep=0,p_vol=0,p_q=0,p_fast=0,p_inl=0,p_rb=0,p_bo=0,p_ee=0,p_ei=0,p_er=0,p_ef=0,p_ec=0;
+     namespace b=bindless;
+     const uint64_t rc=b::rc_passes-p_rc,vis=b::rc_visited-p_vis,ev=b::ev_passes-p_ev,rep=b::ev_replay-p_rep,vol=b::ev_vol-p_vol,q=b::recheck_quiet-p_q,fa=b::visit_fast-p_fast,inl=b::rc_inline-p_inl,
+         rb=b::ev_rebuilds-p_rb,bo=b::ev_backoffs-p_bo,ee=bev::erase_events-p_ee,ei=b::ev_erase_ids-p_ei,er=b::ev_erase_replays-p_er,ef=b::ev_erase_fallbacks-p_ef,ec=b::ev_erase_caught-p_ec;
+     p_rc=b::rc_passes;p_vis=b::rc_visited;p_ev=b::ev_passes;p_rep=b::ev_replay;p_vol=b::ev_vol;p_q=b::recheck_quiet;p_fast=b::visit_fast;p_inl=b::rc_inline;
+     p_rb=b::ev_rebuilds;p_bo=b::ev_backoffs;p_ee=bev::erase_events;p_ei=b::ev_erase_ids;p_er=b::ev_erase_replays;p_ef=b::ev_erase_fallbacks;p_ec=b::ev_erase_caught;
+     xbg_logf("NVN PERF texstream-check per_frame vgen_revalidations mirror_fast=%.1f mirror_visit=%.1f memo=%.1f imgcache=%.1f | recheck event_passes=%.2f (replayed %.1f volatile %.1f) full_scans=%.2f (visited %.1f quiet %.1f inline_quiet %.1f) mirror_fast_visits=%.1f | window rebuilds=%llu back-offs=%llu erase_log=%d erased=%llu replays=%llu ids=%llu epochs_accepted=%llu fallbacks=%llu",
+         vg_fast/f,vg_visit/f,vg_memo/f,vg_img/f,ev/f,rep/f,vol/f,rc/f,vis/f,q/f,inl/f,fa/f,
+         (unsigned long long)rb,(unsigned long long)bo,int(bev::erase_on()),(unsigned long long)ee,(unsigned long long)er,(unsigned long long)ei,(unsigned long long)ec,(unsigned long long)ef);}
 #else
     if(vg_fast||vg_visit||vg_memo||vg_img)xbg_logf("NVN PERF texstream-check per_frame vgen_revalidations mirror_fast=%.1f mirror_visit=%.1f memo=%.1f imgcache=%.1f",vg_fast/f,vg_visit/f,vg_memo/f,vg_img/f);
 #endif
@@ -6111,7 +6131,8 @@ struct Mirror{VkDescriptorPool pool{};VkDescriptorSet set{};std::vector<TexEntry
     bool ev_valid=false;uint64_t ev_cur=0,ev_epoch=0,ev_live=0,ev_pgen=0,ev_lost=0,ev_rb=0,ev_streak=0,ev_hold=0;   // ev_rb/streak/hold: back-off when rebuilds follow each other
     std::vector<const Image*> cov_im;std::unordered_map<const Image*,std::vector<uint32_t>> cov;std::vector<uint32_t> vol,vol_scr;std::vector<uint8_t> vcls;
     // [ETERNAL] bindless-gen: lvx::log cursor and the live_gen / pool generation this mirror's entries are current for; lv_pend: ids whose liveness changed (looked at in full by the next fresh sync, lv_flag marks them)
-    uint64_t lv_cur=0,lv_live=0,lv_pg=0;std::vector<uint32_t> lv_pend;std::vector<uint8_t> lv_flag;};
+    uint64_t lv_cur=0,lv_live=0,lv_pg=0;std::vector<uint32_t> lv_pend;std::vector<uint8_t> lv_flag;
+    uint64_t ecur=0,elost=0;};   // [ETERNAL] bev::elog cursor and the elost it is valid for (erase replay, sync_impl)
     // tex_epoch: memo_epoch of the last texture walk (a mutable upgrade replaces views)
 Mirror mirror[slot_max];uint64_t cache_gen=1;   // cache_gen: bumped when the sampler cache is destroyed (clear_descriptor_caches)
 uint64_t syncs=0,walks=0,tex_writes=0,samp_writes=0,shape_null=0,dead=0,walk_ns=0,full_walks=0,inc_syncs=0,why_walk[7]={};
@@ -6428,7 +6449,7 @@ void adopt_made(uint64_t serial,Image *im,bool exact){if(!conf().lazy || !conf()
 // entry that points at it, so no later walk can keep a descriptor of the dead view.
 void evict(uint64_t serial,Owned &o){
     auto it=images.find(serial);
-    if(it!=images.end() && it->second.get()==o.im){note_erased(it->first);retire_object(it->second);images.erase(it);image_index_dirty=true;++images_epoch;++memo_check_gen;++memo_bump[2];}
+    if(it!=images.end() && it->second.get()==o.im){const uint64_t es=it->first;Image *const eim=o.im;note_erased(es);retire_object(it->second);images.erase(it);image_index_dirty=true;++images_epoch;++memo_check_gen;++memo_bump[2];BEV_ERASED(eim,es);}
     for(uint32_t id:o.ids)for(auto &m:mirror)for(auto &t:m.tex)if(id<t.size() && t[id].serial==serial)t[id]=TexEntry{};
     ++cnt.evicted;cnt.evicted_bytes+=uint64_t(o.bytes);forget(o);
 }
@@ -6496,9 +6517,10 @@ uint64_t sync_stamp(bool compute){
 void sync_impl(VkCommandBuffer cmd,bool compute,bool stamp_hit);
 // [ETERNAL] bindless-events: counters (logged with the sync line) and the drain of the tracker's write events into bev::log.
 uint64_t rc_inline=0;   // [ETERNAL] tracked ids answered by the tracker inside the quiet check (DM_GFX_BINDLESS_RECHECK_INLINE), NVN PERF texstream-check
+uint64_t ev_erase_ids=0,ev_erase_replays=0,ev_erase_fallbacks=0,ev_erase_caught=0;   // [ETERNAL] erase log replay (bev::erase_on): ids re-visited, replays, mirrors that fell behind the log, epochs accepted without a rebuild
 uint64_t ev_passes=0,ev_rebuilds=0,ev_why[7]={},ev_events=0,ev_images=0,ev_replay=0,ev_vol=0,ev_volq=0,ev_drain_ns=0,ev_unknown=0,rc_ns=0,rc_passes=0,rc_examined=0,rc_visited=0,ev_cov_fail[3]={},ev_backoffs=0;
 void ev_drain(){
-    if(bev::epoch!=images_epoch){bev::base+=bev::log.size();bev::log.clear();bev::carry.clear();bev::epoch=images_epoch;}   // an erased Image would dangle: every mirror rebuilds (its epoch differs)
+    if(bev::epoch!=images_epoch){if(!bev::erase_on()){bev::base+=bev::log.size();bev::log.clear();bev::carry.clear();}bev::epoch=images_epoch;}   // an erased Image would dangle: every mirror rebuilds (its epoch differs); with the erase log the pointer left at the erase
     if(!bev::ring_init){bev::ring_init=true;if(nvn_dirty_event_head)bev::ring=nvn_dirty_event_head();}   // the first pass of a mirror is a full scan anyway
     nvn_dirty_ev buf[256];const size_t n0=bev::log.size();auto add=[](Image &im){bev::note(im);};
     for(Image *im:bev::carry)bev::note(*im);bev::carry.clear();   // get_image skipped these in the submission their event was replayed in (checked already): look again now
@@ -6666,6 +6688,21 @@ void sync_impl(VkCommandBuffer cmd,bool compute,bool stamp_hit){
                     if(want)m.cov[want].push_back(id);m.cov_im[id]=want;}
                 if(!want && has && !m.vcls[id]){m.vcls[id]=1;m.vol.push_back(id);}};
             auto track=[&](uint32_t id){const bool has=m.tex[0][id].im || m.tex[1][id].im;if(has && !m.nn[id])m.nn_list.push_back(id);m.nn[id]=has;if(evt)reclass(id);};
+            // [ETERNAL] erase log replay (bev::erase_on): the ids whose entry held an erased image are visited now, before any quiet / coverage
+            // decision (visit nulls the entry: no live image for the serial; an alias serial still holding it is unchanged), and the erased pointer
+            // leaves this mirror's coverage index as a key. When the last entry explains the current images_epoch (every bump logs one), the
+            // mirror's entries are current again: images_epoch is accepted (quiet checks stay on, no rebuild) instead of the former drop.
+            if(bev::erase_on()){
+                if(m.elost!=bev::elost || m.ecur<bev::ebase){++ev_erase_fallbacks;m.ecur=bev::ebase+bev::elog.size();m.elost=bev::elost;}   // the log moved past this mirror: the old path once (no quiet this sync, the index rebuilds)
+                else{uint64_t n=0,last=0;
+                    for(uint64_t c=m.ecur;c<bev::ebase+bev::elog.size();c++){const bev::Erased &en=bev::elog[size_t(c-bev::ebase)];++n;last=en.epoch;
+                        if(!en.im)continue;auto f=m.by_serial.find(en.serial);if(f==m.by_serial.end())continue;
+                        const std::vector<uint32_t> ids=f->second;   // a copy: a visit can move by_serial
+                        for(uint32_t id:ids)if(m.tex[0][id].im==en.im || m.tex[1][id].im==en.im){visit(id,lookup(id));track(id);++ev_erase_ids;}}
+                    m.ecur=bev::ebase+bev::elog.size();
+                    if(n){++ev_erase_replays;if(last==images_epoch && m.images_epoch!=images_epoch){m.images_epoch=images_epoch;if(m.ev_valid)m.ev_epoch=images_epoch;++ev_erase_caught;}}
+                    uint64_t lo=bev::ebase+bev::elog.size();for(auto &mm:mirror)if(mm.set && mm.ecur<lo)lo=mm.ecur;   // entries every mirror replayed are dropped
+                    if(lo>bev::ebase){bev::elog.erase(bev::elog.begin(),bev::elog.begin()+ptrdiff_t(lo-bev::ebase));bev::ebase=lo;}}}
             if(fresh && !m.lv_pend.empty()){std::vector<uint32_t> pv;pv.swap(m.lv_pend);for(uint32_t id:pv)m.lv_flag[id]=0;   // [ETERNAL] bindless-gen: ids whose texture's liveness changed (lv_replay), looked at in full before any pass
                 for(uint32_t id:pv){visit(id,lookup(id));track(id);++lvx::n_visit;}}
             // Content checks of the ids holding images (dropped ones leave the list): once per presented frame. Creations, erasures
@@ -9276,7 +9313,7 @@ static void xbg_legacy_tex_release_now(tex_t *t){std::lock_guard<std::recursive_
 #ifdef DM_GAME_ETERNAL
     bindless::tex_released(t->serial);   // its registration stays: keep the pool mirror off its freed memory
 #endif
-    auto i=images.find(t->serial);if(i!=images.end()){provenance_image("RELEASE",t,*i->second);retire_object(i->second);++memo_bump[2];note_erased(t->serial);}images.erase(t->serial);image_index_dirty=true;++images_epoch;++memo_check_gen;}}
+    auto i=images.find(t->serial);Image *const eim=i!=images.end()?i->second.get():nullptr;if(i!=images.end()){provenance_image("RELEASE",t,*i->second);retire_object(i->second);++memo_bump[2];note_erased(t->serial);}images.erase(t->serial);image_index_dirty=true;++images_epoch;++memo_check_gen;BEV_ERASED(eim,t->serial);}}
 static void xbg_legacy_prog_release_now(prog_t *p){/* Immutable shader modules are keyed by original control digest, shared safely. */std::lock_guard<std::recursive_mutex> lock(mutex);if(p && p->serial)program_cache.erase(p->serial);}
 static void xbg_texture_invalidate_now(const tex_t *t){std::lock_guard<std::recursive_mutex> lock(mutex);if(t){auto i=images.find(t->serial);if(i!=images.end()){need(!i->second->gpu_written,"CPU invalidation of GPU-written texture needs explicit range merge");i->second->uploaded=false;}}}
 extern "C" void *xbg_host_command_memory(cmd_t *owner,size_t n){gfx_drain();std::lock_guard<std::recursive_mutex> lock(mutex);need(n<=64*1024*1024 && host_bytes+n<=256ull*1024*1024,"Host command memory cap reached; finalize handles before reusing");auto p=std::make_unique<uint8_t[]>(n);void *out=p.get();host_ranges[uintptr_t(out)]=n;host_segments.push_back({owner,std::move(p),n});host_bytes+=n;return out;}
