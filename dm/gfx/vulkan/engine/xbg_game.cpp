@@ -1724,6 +1724,13 @@ int mode=0;unsigned every=128,max_parts=48;uint64_t seen=0,serial=UINT64_MAX;
 // inside a draw with rasterizer discard, never with a lazy clear pending. Each split stores and reloads the colour attachments (sysmem on Turnip: cheap).
 // Counted on the NVN PERF parts line (pass_splits / depth_refused).
 unsigned split_n=0;uint64_t splits=0,split_depth=0;
+// [ETERNAL nx2b] DM_GFX_PARTS_LRZ (default 0 = count only; nx2android cuts only before a pass whose depth image this submission has not used, exec.c 568-582):
+// a part cut before a pass whose depth image an earlier pass of the same slot used makes that depth buffer go on in another command buffer. The proprietary
+// Adreno driver then applied stale LRZ (whole triangles rejected). Turnip keeps LRZ state with the image (a7xx GPU direction tracking, the LRZ fast-clear
+// buffer) and our slot cuts already continue every depth buffer in new command buffers many times a frame with no such artefact, so the rule is not applied by
+// default; lrz_cont counts how often a part cut lands there. 1: such a cut is not made (the next due pass boundary cuts); 2: it is made and the depth image gets
+// lrz_touch's one-texel copy out and in before the pass (a transfer write: the driver drops that image's LRZ until its next clear).
+int lrz_mode=0;uint64_t lrz_cont=0,lrz_refused=0,lrz_touched=0;
 uint64_t cuts=0,at_pass=0,at_cmd=0,with_pro=0,cut_ns=0,allocs=0,late_syncs=0,late_writes=0,capped=0;   // NVN PERF parts, per window (allocs: whole run)
 }
 // Due: enough draws / dispatches in the current part (the counter restarts with every slot).
@@ -1763,8 +1770,8 @@ void parts_report(double f){
     xbg_logf("NVN PERF parts mode=%d every=%u per_frame=%.2f (before_pass %.2f, boundary %.2f, with_prologue %.2f) slot_submits=%.2f draws_per_cb=%.0f cut_us avg=%.1f ms_per_frame=%.3f late_mirror syncs=%.2f writes=%.1f capped=%.2f cbs=%llu unused_pending=%d",
         parts::mode,parts::every,c/f,parts::at_pass/f,parts::at_cmd/f,parts::with_pro/f,subs/f,double(perf.draws+perf.dispatches)/std::max(1.0,c+subs),c?parts::cut_ns/1e3/c:0.0,parts::cut_ns/1e6/f,
         parts::late_syncs/f,parts::late_writes/f,parts::capped/f,(unsigned long long)parts::allocs,int(&dm_vk_unused_pending && dm_vk_unused_pending));
-    if(parts::split_n)xbg_logf("NVN PERF parts pass_split=%u per_frame pass_splits=%.2f depth_refused=%.2f",parts::split_n,parts::splits/f,parts::split_depth/f);   // [ETERNAL nx2b]
-    parts::cuts=parts::at_pass=parts::at_cmd=parts::with_pro=parts::cut_ns=parts::late_syncs=parts::late_writes=parts::capped=parts::splits=parts::split_depth=0;
+    xbg_logf("NVN PERF parts-lrz mode=%d pass_split=%u per_frame lrz_cont=%.2f refused=%.2f touched=%.2f pass_splits=%.2f split_depth_refused=%.2f",parts::lrz_mode,parts::split_n,parts::lrz_cont/f,parts::lrz_refused/f,parts::lrz_touched/f,parts::splits/f,parts::split_depth/f);   // [ETERNAL nx2b]
+    parts::cuts=parts::at_pass=parts::at_cmd=parts::with_pro=parts::cut_ns=parts::late_syncs=parts::late_writes=parts::capped=parts::splits=parts::split_depth=parts::lrz_cont=parts::lrz_refused=parts::lrz_touched=0;
 }
 // Pipelines persist across launches (the driver validates the header and
 // ignores incompatible data), so later launches skip shader compilation.
@@ -2855,6 +2862,7 @@ struct Image {
     // content a queued completion was asked for (a re-upload meanwhile moves it: the completion is dropped and asked again).
     uint32_t ph_base=0,view_gen=0;uint64_t ph_gen=0;
     uint64_t upload_seq=0,probe_seen=0;   // [ETERNAL nx2b] DM_GFX_PROBES 0x4: write_seq at the last upload; the newest overlapping write already reported
+    uint64_t lrz_slot=0;   // [ETERNAL nx2b] DM_GFX_PARTS_LRZ: slot_serial of its last pass as a depth attachment
     // [ETERNAL] zcl (DM_GFX_ZC_LINEAR_TEX): a LINEAR texture sampled in place, the VkImage bound to a zero-copy chunk's memory (hold keeps the chunk
     // backing alive, zcl_gen = the chunk generation it was bound at); never uploaded, hashed or write-tracked; `memory` stays null (not ours to free).
     bool zcl=false;uint64_t zcl_gen=0;std::shared_ptr<void> zcl_hold;
@@ -7942,17 +7950,19 @@ int pass_prof_compute_begin(VkCommandBuffer cmd,const p_dispatch &p){int index=p
 // the previous depth image back (copied out and in, value unchanged). Adreno otherwise kept applying the previous depth buffer's
 // low-resolution Z in later passes on other depth buffers and rejected whole triangles (XC3 clouds; +0.6-0.8 ms GPU there).
 int lrz_touch_on=-1;uint64_t lrz_prev_serial=0,lrz_touches=0;
+// One depth texel copied out and back (value unchanged): a transfer write to the depth image (lrz_touch_before; DM_GFX_PARTS_LRZ=2)
+bool lrz_touch_image(Image &pi,VkCommandBuffer cmd){
+    if(pi.layout!=VK_IMAGE_LAYOUT_GENERAL || pi.samples!=VK_SAMPLE_COUNT_1_BIT)return false;Buffer b=readback_buffer(64);
+    VkBufferImageCopy c{};c.bufferOffset=b.offset;c.imageSubresource={VK_IMAGE_ASPECT_DEPTH_BIT,0,0,1};c.imageExtent={1,1,1};
+    full_barrier(cmd);vkrec::CmdCopyImageToBuffer(cmd,pi.image,VK_IMAGE_LAYOUT_GENERAL,b.buffer,1,&c);full_barrier(cmd);
+    vkrec::CmdCopyBufferToImage(cmd,b.buffer,pi.image,VK_IMAGE_LAYOUT_GENERAL,1,&c);full_barrier(cmd);return true;
+}
 void lrz_touch_before(const Pass &p,VkCommandBuffer cmd){
     if(lrz_touch_on<0){const char *e=getenv("DM_GFX_LRZ_TOUCH");lrz_touch_on=e?atoi(e)!=0:0;}
     if(!lrz_touch_on)return;
     Image *dim=nullptr;for(auto *im:p.images)if(im->aspects&VK_IMAGE_ASPECT_DEPTH_BIT)dim=im;
     if(!dim)return;
-    if(lrz_prev_serial && lrz_prev_serial!=dim->source.serial){auto it=images.find(lrz_prev_serial);
-        if(it!=images.end()){Image &pi=*it->second;
-            if(pi.layout==VK_IMAGE_LAYOUT_GENERAL && pi.samples==VK_SAMPLE_COUNT_1_BIT){Buffer b=readback_buffer(64);
-                VkBufferImageCopy c{};c.bufferOffset=b.offset;c.imageSubresource={VK_IMAGE_ASPECT_DEPTH_BIT,0,0,1};c.imageExtent={1,1,1};
-                full_barrier(cmd);vkrec::CmdCopyImageToBuffer(cmd,pi.image,VK_IMAGE_LAYOUT_GENERAL,b.buffer,1,&c);full_barrier(cmd);
-                vkrec::CmdCopyBufferToImage(cmd,b.buffer,pi.image,VK_IMAGE_LAYOUT_GENERAL,1,&c);full_barrier(cmd);++lrz_touches;}}}
+    if(lrz_prev_serial && lrz_prev_serial!=dim->source.serial){auto it=images.find(lrz_prev_serial);if(it!=images.end() && lrz_touch_image(*it->second,cmd))++lrz_touches;}
     lrz_prev_serial=dim->source.serial;
 }
 void begin_pass(Pass &p,Commands &c){flk::on_pass(p.width,p.height);if(flk::barrier>0 && storage_unbarriered){full_barrier(c.command);++flk::flushes;}lrz_touch_before(p,c.command);pass_prof_begin(p,c.command);VkRenderPassBeginInfo b{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};b.renderPass=p.pass;b.framebuffer=p.framebuffer;b.renderArea.extent={p.width,p.height};vkrec::CmdBeginRenderPass(c.command,&b,VK_SUBPASS_CONTENTS_INLINE);}
@@ -8636,7 +8646,11 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
         if(open_pass.depth_attached)++parts::split_depth;
         else{{static unsigned n=0;if(n++<4)xbg_logf("NVN parts: pass split after %u draws (%ux%u, %u colour targets)",open_pass.draws,p.width,p.height,p.color_slots);}end_open_pass();++parts::splits;}}
     // [ETERNAL nx2a] DM_GFX_PARTS: this draw begins a new pass (or none is open): the pass boundary is where a part ends (part_cut); the draw goes on in the new buffer
-    if(parts::mode>0 && (!open_pass.cmd || open_pass.cmd!=c.command || open_pass.pass!=p.pass || open_pass.framebuffer!=p.framebuffer) && part_due()){end_open_pass();part_cut(1);c.command=recording_slot().cmd;}
+    if(parts::mode>0 && (!open_pass.cmd || open_pass.cmd!=c.command || open_pass.pass!=p.pass || open_pass.framebuffer!=p.framebuffer) && part_due()){
+        Image *dim=nullptr;for(auto *im:p.images)if(im->aspects&VK_IMAGE_ASPECT_DEPTH_BIT)dim=im;const bool cont=dim && dim->lrz_slot==slot_serial;   // [ETERNAL nx2b] DM_GFX_PARTS_LRZ
+        if(cont)++parts::lrz_cont;
+        if(cont && parts::lrz_mode==1)++parts::lrz_refused;
+        else{end_open_pass();part_cut(1);c.command=recording_slot().cmd;if(cont && parts::lrz_mode==2 && lrz_touch_image(*dim,c.command))++parts::lrz_touched;}}
     VkQueryPool occlusion{};uint32_t occlusion_index=0;const bool counting=state.count_samples && !no_occlusion_queries && !ab_off("occ");
     const bool new_run=counting && (!occlusion_batch_enabled || ab_off("query") || !open_occlusion.cmd || open_pass.cmd!=c.command || open_pass.pass!=p.pass || open_pass.framebuffer!=p.framebuffer);
     if(new_run){need(cfg.enabled_core.occlusionQueryPrecise,"Precise samples-passed query disabled");occlusion_query(occlusion,occlusion_index);}   // a new pool ends the pass first
@@ -8647,7 +8661,7 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
         // Proven full overwrite: begin with the color-DONT_CARE twin; open_pass keeps p.pass, so later draws continue this pass.
         if(!gi && p.pass_noload && quad_indices.empty() && !ab_off("noload") && ui_uy==0 && ui_vs==1 && first_draw_covers(p,prim,first,count,indexed,vertex_buffers,ib,index_type)){VkRenderPass keep=p.pass;p.pass=p.pass_noload;begin_pass(p,c);p.pass=keep;++noload_passes;}
         else begin_pass(p,c);
-        open_pass.cmd=c.command;open_pass.pass=p.pass;open_pass.framebuffer=p.framebuffer;open_pass.images=p.images;open_pass.depth_attached=state.rt.depth!=nullptr;for(auto *pi:p.images)if(pi->prior_write>barrier_seq)open_pass.dirty_begin=true;++perf.passes;}
+        open_pass.cmd=c.command;open_pass.pass=p.pass;open_pass.framebuffer=p.framebuffer;open_pass.images=p.images;open_pass.depth_attached=state.rt.depth!=nullptr;for(auto *pi:p.images){if(pi->prior_write>barrier_seq)open_pass.dirty_begin=true;if(pi->aspects&VK_IMAGE_ASPECT_DEPTH_BIT)pi->lrz_slot=slot_serial;}++perf.passes;}
     if(lazy_pending)lazy_clear_begin(p,c.command);   // [ETERNAL gpu-ports] the pending pass of a lazy clear (same pass and framebuffer): begin it, clears as load ops
     ++open_pass.draws;   // [ETERNAL nx2b] DM_GFX_PASS_SPLIT
     if(state.ds.dt || state.ds.st || state.bounds.enable)open_pass.depth_used=true;
@@ -9697,6 +9711,7 @@ extern "C" int xbg_game_initialize(const xbg_game_config *c,char *error,size_t b
      {const char *dv=getenv("DM_GFX_CHUNK_DIAG");chunk::diag=dv&&*dv?atoi(dv)!=0:chunk::us>0;}
      chunk::max_ticks=properties.limits.timestampPeriod>0?uint64_t(1e9/properties.limits.timestampPeriod):0;
      {const char *pe=getenv("DM_GFX_PARTS"),*pd=getenv("DM_GFX_PART_DRAWS"),*pm=getenv("DM_GFX_PART_MAX");parts::mode=pe && *pe?std::max(0,atoi(pe)):0;   // [ETERNAL nx2a] see part_cut
+      parts::lrz_mode=int(std::clamp(ctl_num("DM_GFX_PARTS_LRZ",0),0ll,2ll));if(parts::lrz_mode)xbg_logf("NVN parts: DM_GFX_PARTS_LRZ=%d (%s)",parts::lrz_mode,parts::lrz_mode==1?"no part cut before a pass going on with a depth image of this slot":"such a cut touches the depth image (LRZ dropped)");
       parts::split_n=unsigned(std::max(0ll,ctl_num("DM_GFX_PASS_SPLIT",0)));if(parts::split_n)xbg_logf("NVN parts: DM_GFX_PASS_SPLIT=%u (depth-less passes ended after that many draws when a part is due)",parts::split_n);   // [ETERNAL nx2b]
       parts::every=pd && *pd?unsigned(std::max(8,atoi(pd))):128u;parts::max_parts=pm && *pm?unsigned(std::max(1,atoi(pm))):48u;parts::seen=0;parts::serial=UINT64_MAX;
       stagesets::on();   // [ETERNAL nx2a] DM_GFX_STAGE_SETS, read with the other submission switches
@@ -9925,7 +9940,7 @@ extern "C" void xbg_invoke_command_callback(cmd_t *c,size_t n){uint64_t args[]={
 // The translation thread applies changed values at the next guest submit (ctl::apply, engine mutex held) and logs each one ("NVN ctl: K a -> b"; refused ones
 // say why). Live: DM_GFX_COND_RENDER, DM_GFX_MEMO_GEN(_VERIFY) (records cleared), DM_GFX_PARTS / _PART_DRAWS (on only if the device was created with
 // UPDATE_UNUSED_WHILE_PENDING, i.e. DM_GFX_PARTS at boot), DM_GFX_TEXSTREAM and _USE_MIN_KB / _REG_MIN_KB / _SPARSE / _SYNC_US / _FRAME_N / _FRAME_MB / _FRAME_US
-// (off: placeholders re-upload in full at their next use), DM_GFX_PASS_SPLIT, DM_GFX_ZC_UBO_MIN / DM_GFX_ZC_RACE / DM_GFX_ZC_INDEX (per bind / per draw decisions; the other ZC_*
+// (off: placeholders re-upload in full at their next use), DM_GFX_PASS_SPLIT, DM_GFX_PARTS_LRZ, DM_GFX_ZC_UBO_MIN / DM_GFX_ZC_RACE / DM_GFX_ZC_INDEX (per bind / per draw decisions; the other ZC_*
 // shape memory at pool creation and stay boot-only), DM_GFX_SKIP_KEYS / _RANGE, DM_GFX_STAGE_SETS (bind cache reset), DM_GFX_CRUMBS / _STALL_MS, and
 // DM_NVN_AHEAD / _MS (hle_nvn.c re-reads them at the next acquire through dm_ctl_get).
 namespace {
@@ -9933,7 +9948,7 @@ namespace ctl {
 std::string path;std::thread *worker=nullptr;uint64_t seen=0;
 const char *const keys[]={"DM_GFX_COND_RENDER","DM_GFX_MEMO_GEN","DM_GFX_MEMO_GEN_VERIFY","DM_GFX_PARTS","DM_GFX_PART_DRAWS","DM_GFX_TEXSTREAM","DM_GFX_TEXSTREAM_USE_MIN_KB",
     "DM_GFX_TEXSTREAM_REG_MIN_KB","DM_GFX_TEXSTREAM_SPARSE","DM_GFX_TEXSTREAM_SYNC_US","DM_GFX_TEXSTREAM_FRAME_N","DM_GFX_TEXSTREAM_FRAME_MB","DM_GFX_TEXSTREAM_FRAME_US",
-    "DM_GFX_ZC_UBO_MIN","DM_GFX_ZC_RACE","DM_GFX_ZC_INDEX","DM_GFX_SKIP_KEYS","DM_GFX_SKIP_RANGE","DM_GFX_STAGE_SETS","DM_GFX_CRUMBS","DM_GFX_CRUMBS_STALL_MS","DM_NVN_AHEAD","DM_NVN_AHEAD_MS","DM_GFX_PASS_SPLIT"};
+    "DM_GFX_ZC_UBO_MIN","DM_GFX_ZC_RACE","DM_GFX_ZC_INDEX","DM_GFX_SKIP_KEYS","DM_GFX_SKIP_RANGE","DM_GFX_STAGE_SETS","DM_GFX_CRUMBS","DM_GFX_CRUMBS_STALL_MS","DM_NVN_AHEAD","DM_NVN_AHEAD_MS","DM_GFX_PASS_SPLIT","DM_GFX_PARTS_LRZ"};
 constexpr size_t NK=sizeof keys/sizeof keys[0];std::string last[NK];std::atomic<bool> want_state{false};
 void loop(){
     pthread_setname_np(pthread_self(),"dm-ctl");long off=0;char line[1100];
@@ -9971,6 +9986,7 @@ void apply(){
             else{parts::mode=int(std::max(0ll,n));parts::seen=0;parts::serial=UINT64_MAX;}}
         else if(!strcmp(k,"DM_GFX_PART_DRAWS"))parts::every=unsigned(std::max(8ll,n?n:128));
         else if(!strcmp(k,"DM_GFX_PASS_SPLIT"))parts::split_n=unsigned(std::max(0ll,n));
+        else if(!strcmp(k,"DM_GFX_PARTS_LRZ"))parts::lrz_mode=int(std::clamp(n,0ll,2ll));
         else if(!strcmp(k,"DM_GFX_TEXSTREAM")){ts::on();const int old=ts::mode;ts::mode=int(n);
             if(n>0 && old<=0)ts::start();   // the worker (and the GPU de-swizzle) come with the first enable
             if(n<=0 && old>0){uint64_t forced=0;for(auto &e:images)if(e.second && e.second->ph_base){e.second->uploaded=false;++e.second->ph_gen;++forced;}ts::ph_forced+=forced;note=forced?"applied, placeholders re-upload in full at their next use":"applied";}}
