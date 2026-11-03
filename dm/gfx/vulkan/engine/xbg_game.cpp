@@ -4063,7 +4063,8 @@ uint64_t reg_min_bytes=65536,use_min_bytes=65536;bool sparse_on=false;
 // on destroying them). A held registration (zero-content wait) is promoted to a sampled request (no more waiting). Bit 2: sampled first uses of textures in
 // virtual pools go to the worker too (DM_GFX_TEXSTREAM_SPARSE's default): the 1146 synchronous first uploads (148 MB, 125 ms) of the 189 s frame were those
 // (NVN PERF texstream-firstuse not_queued sparse=18.8/frame), as DM_GFX_TEXSTREAM_SPARSE=0 sent every one of them through serve's synchronous get_image.
-int async_tex=1;std::unordered_set<uint64_t> inflight;uint64_t held=0,held_promoted=0,held_frame=0,land_total=0;   // inflight: under mu; held*: translation thread
+int async_tex=1;std::unordered_set<uint64_t> inflight;uint64_t held=0,held_promoted=0,held_frame=0,land_total=0;
+uint64_t reg_why[7]={};   // [ETERNAL async] registrations (K_REG) asked: 0 queued, 1 had an image, 2 below REG_MIN_KB, 3 virtual pool, 4 other ineligible, 5 dead, 6 over the scan budget   // inflight: under mu; held*: translation thread
 bool sampled_ctx=false;   // the get_image caller samples the texture through a descriptor: a placeholder (small levels / the zero texture) is acceptable
 struct SampledCtx{bool old;explicit SampledCtx(bool v):old(sampled_ctx){sampled_ctx=v;}~SampledCtx(){sampled_ctx=old;}};
 bool on(){
@@ -4146,7 +4147,8 @@ int ineligible(const tex_t &t,uint64_t min,bool sparse_ok){
 #endif
     return 0;
 }
-bool eligible(const tex_t &t){return !ineligible(t,min_bytes,false);}   // the get_image placeholder (and today's rule for every kind)
+// the get_image placeholder (min_bytes); [ETERNAL async] with DM_GFX_ASYNC_TEX 0x2 a virtual-pool texture too (its completion reads it as get_image_slow would)
+bool ph_eligible(const tex_t &t){return !ineligible(t,min_bytes,(async_tex&2) && sparse_on);}
 // The first level a placeholder upload starts at: the smallest levels within ph_bytes (per texture, all layers), at least the last one; 0 = no placeholder (one level)
 uint32_t ph_level(const Image &im){
     if(!ph_on || im.levels<2)return 0;int bw=1,bh=1;nvn_fmt_bpb(im.source.d.format,&bw,&bh);if(im.decoded)bw=bh=1;
@@ -4166,12 +4168,12 @@ bool enqueue(const tex_t &t,Kind kind,Image *im){
 }
 // A sampled request / a registration for a texture without an image (engine mutex held)
 [[maybe_unused]] bool want(const tex_t &t,Kind kind){
-    if(!on())return false;if(find_image(t.serial)){++want_has;return false;}
-    if(const int why=ineligible(t,kind==K_REG?reg_min_bytes:use_min_bytes,kind==K_USE && sparse_on)){++(why==1?want_small:why==2?want_sparse:want_inel);return false;}   // [ETERNAL nx2b] per-kind thresholds
+    if(!on())return false;if(find_image(t.serial)){++want_has;if(kind==K_REG)++reg_why[1];return false;}
+    if(const int why=ineligible(t,kind==K_REG?reg_min_bytes:use_min_bytes,kind==K_USE && sparse_on)){++(why==1?want_small:why==2?want_sparse:want_inel);if(kind==K_REG)++reg_why[why==1?2:why==2?3:4];return false;}   // [ETERNAL nx2b] per-kind thresholds
 #ifdef DM_GAME_ETERNAL
     if(kind==K_USE){if(t.L.size<reg_min_bytes)++q_small;if(sparse_on && nvn_sparse_at && nvn_sparse_at(t.mem))++q_sparse;}
 #endif
-    if(kind==K_REG){if(!reg_on)return false;if(!bindless::live(t)){++want_dead;return false;}if(!bindless::room(int64_t(t.L.size),true)){++q_over;return false;}}
+    if(kind==K_REG){if(!reg_on)return false;if(!bindless::live(t)){++want_dead;++reg_why[5];return false;}if(!bindless::room(int64_t(t.L.size),true)){++q_over;++reg_why[6];return false;}++reg_why[0];}
     return enqueue(t,kind,nullptr);
 }
 void complete(Image &im){enqueue(im.source,K_PH,&im);}   // the rest of a placeholder
@@ -4185,7 +4187,7 @@ void prepare(Job &j){const uint64_t t0=timing_clock();const tex_t &t=j.t;const u
         if(z){j.not_before=timing_clock()+zero_ms*1000000ull;++j.tries;return;}}
 #ifdef DM_GAME_ETERNAL
     // [ETERNAL nx2b] a virtual-pool texture: as get_image_slow, the generation, the protection and the stamp come before the read, the copied pages are refreshed
-    if(sparse_on && j.kind==K_USE && nvn_sparse_at && nvn_sparse_at(t.mem) && nvn_sparse_gen && nvn_sparse_protect && nvn_sparse_refresh && nvn_dirty_now){
+    if(sparse_on && j.kind!=K_REG && nvn_sparse_at && nvn_sparse_at(t.mem) && nvn_sparse_gen && nvn_sparse_protect && nvn_sparse_refresh && nvn_dirty_now){   // [ETERNAL async] a placeholder's completion too (DM_GFX_ASYNC_TEX 0x2)
         j.sparse=true;j.sparse_gen=nvn_sparse_gen();nvn_sparse_protect(t.mem,size);j.sparse_stamp=nvn_dirty_now();nvn_sparse_refresh(t.mem,size);}
 #endif
     if(!j.im){j.made=image_make(&t);const Image &im=*j.made;j.w=im.width;j.h=im.height;j.d=im.depth;j.levels=im.levels;j.layers=im.layers;j.bpp=im.bpp;int bw=1,bh=1;nvn_fmt_bpb(t.d.format,&bw,&bh);j.native=!im.decoded && (bw>1 || bh>1);
@@ -4261,6 +4263,12 @@ void pump(){
         Job j=std::move(got.front());got.pop_front();const uint64_t t0=timing_clock();adopt(j);const uint64_t dt=timing_clock()-t0;f_ns+=dt;adopt_ns+=dt;}
     if(!got.empty()){std::lock_guard<std::mutex> l(mu);for(auto it=got.rbegin();it!=got.rend();++it)ready.push_front(std::move(*it));}
 }
+// [ETERNAL async] DM_GFX_ASYNC_TEX 0x1: a sampled get_image (a bound texture descriptor) of a texture without an image whose job is prepared already lands
+// it here (adopt: the same checks and budget-free) instead of making it again synchronously and dropping the job later as dup. False: none ready.
+uint64_t adopted_now=0;
+bool adopt_now(uint64_t serial){if(!(async_tex&1) || !on())return false;Job j;bool got=false;
+    {std::lock_guard<std::mutex> l(mu);if(!inflight.count(serial))return false;for(auto it=ready.begin();it!=ready.end();++it)if(it->serial==serial && it->kind!=K_PH){j=std::move(*it);ready.erase(it);got=true;break;}}
+    if(!got)return false;const uint64_t t0=timing_clock();adopt(j);adopt_ns+=timing_clock()-t0;++adopted_now;return images.find(serial)!=images.end();}
 // A pool that goes away: no job of its range stays queued, and a worker read of it finishes first
 [[maybe_unused]] void pool_forget(uintptr_t lo,size_t n){if(!on())return;{std::unique_lock<std::shared_timed_mutex> g(guest_mu);}
     std::lock_guard<std::mutex> l(mu);for(auto it=pending.begin();it!=pending.end();){const uintptr_t a=uintptr_t(it->second.t.mem);if(a>=lo && a-lo<n){order.erase(okey(it->second.kind,it->second.seq));inflight.erase(it->first);it=pending.erase(it);++forgot;}else ++it;}}
@@ -4280,8 +4288,9 @@ void report(double f){
     if(want_small||want_sparse||q_small||q_sparse)xbg_logf("NVN PERF texstream-firstuse per_frame queued_small=%.1f queued_sparse=%.1f not_queued: small=%.1f sparse=%.1f (use_min_kb=%llu reg_min_kb=%llu sparse=%d)",
         q_small/f,q_sparse/f,want_small/f,want_sparse/f,(unsigned long long)(use_min_bytes>>10),(unsigned long long)(reg_min_bytes>>10),int(sparse_on));   // [ETERNAL nx2b]
     q_small=q_sparse=want_small=want_sparse=0;
-    if(held || held_promoted){size_t inf;{std::lock_guard<std::mutex> l(mu);inf=inflight.size();}   // [ETERNAL async] DM_GFX_ASYNC_TEX
-        xbg_logf("NVN PERF texstream-async mode=%d per_frame held=%.1f promoted_registrations=%.1f inflight=%zu",async_tex,held/f,held_promoted/f,inf);held=held_promoted=0;}
+    {uint64_t rw=0;for(auto x:reg_why)rw+=x;if(held || held_promoted || adopted_now || rw){size_t inf;{std::lock_guard<std::mutex> l(mu);inf=inflight.size();}   // [ETERNAL async] DM_GFX_ASYNC_TEX
+        xbg_logf("NVN PERF texstream-async mode=%d per_frame held=%.1f promoted_registrations=%.1f adopted_by_get_image=%.1f inflight=%zu | registrations queued/has_image/small/virtual/ineligible/dead/over_budget=%.1f/%.1f/%.1f/%.1f/%.1f/%.1f/%.1f",
+            async_tex,held/f,held_promoted/f,adopted_now/f,inf,reg_why[0]/f,reg_why[1]/f,reg_why[2]/f,reg_why[3]/f,reg_why[4]/f,reg_why[5]/f,reg_why[6]/f);held=held_promoted=adopted_now=0;for(auto &x:reg_why)x=0;}}
     if(q_use||q_ph||q_reg||q_dup||q_over||prepared||landed||landed_ph||deferred||ph_made||ph_full||ph_forced||drop_dup||drop_dead||drop_alias||drop_stale||drop_fail||zero_waits||forgot||pend||rdy||want_has||want_inel||want_dead)
     xbg_logf("NVN PERF texstream ab=%d per_frame queued use=%.1f ph=%.1f reg=%.1f (dup %.1f over_budget %.1f not: has_image %.1f ineligible %.1f dead %.1f) prepared=%.1f/%.2fMB landed=%.1f/%.2fMB (completions %.1f) placeholders made=%.1f full=%.1f forced=%.1f deferred_ids=%.1f worker_ms=%.2f adopt_ms=%.2f window dropped dup/dead/alias/stale/fail=%llu/%llu/%llu/%llu/%llu zero_waits=%llu forgot=%llu budget_frames=%llu inline=%llu backlog pending=%zu ready=%zu/%.1fMB chunks=%llu",
         int(ab_frame_on),q_use/f,q_ph/f,q_reg/f,q_dup/f,q_over/f,want_has/f,want_inel/f,want_dead/f,prepared/f,prepared_bytes/1048576.0/f,landed/f,landed_bytes/1048576.0/f,landed_ph/f,ph_made/f,ph_full/f,ph_forced/f,deferred/f,worker_ns/1e6/f,adopt_ns/1e6/f,
@@ -4352,6 +4361,7 @@ Image &get_image_slow(const tex_t *t,bool upload){CPU_SCOPE(Image);
         Image *alias=nullptr;for_images_overlapping(uint64_t(uintptr_t(t->mem)),1,[&](Image &c){if(!alias && c.source.mem==t->mem && !memcmp(&c.source.d,&t->d,sizeof(t->d)))alias=&c;});
         if(alias){auto candidate=image_owner(alias);if(candidate!=images.end()){it=images.emplace(t->serial,candidate->second).first;image_index_alias();++memo_check_gen;++memo_bump[3];note_created(t->serial);provenance_image("ALIAS",t,*it->second);}}
     }
+    if(it==images.end() && t->mem && ts::sampled_ctx && ts::adopt_now(t->serial))it=images.find(t->serial);   // [ETERNAL async] the worker has it ready: land it now instead of making it again
     if(it==images.end()){
         const uint64_t c0=timing_clock();   // [ETERNAL] texstream: synchronous creation counts against this frame's allowance
         auto p=zcl::make(t);if(!p)p=image_make(t);image_account(*p);   // [ETERNAL] zcl: a LINEAR texture sampled in its zero-copy chunk, else image_make (the former inline creation)
@@ -4433,7 +4443,7 @@ Image &get_image_slow(const tex_t *t,bool upload){CPU_SCOPE(Image);
         // [ETERNAL] texstream placeholder: a sampled first use past this frame's synchronous allowance uploads only the smallest levels (from level0)
         // now and asks the worker for the rest; the sampled views are clamped to those levels until it lands (Image::ph_base, ts::adopt)
         uint32_t level0=0;
-        if(ts::sampled_ctx && im.aspects==VK_IMAGE_ASPECT_COLOR_BIT && !im.decoded && ts::on() && !ts::allow_sync() && ts::eligible(*t))level0=ts::ph_level(im);
+        if(ts::sampled_ctx && im.aspects==VK_IMAGE_ASPECT_COLOR_BIT && !im.decoded && ts::on() && !ts::allow_sync() && ts::ph_eligible(*t))level0=ts::ph_level(im);
         // [ETERNAL] gpudesw: the shader de-swizzles into the staging (the layout and regions of the loop below); false leaves the upload to the CPU loop
         const bool pro=upload_prologue && im.slot_use!=slot_serial && !ab_off("uppro");Buffer staging{};size_t staged=0;Slot::ProDesw desw;
         const bool gpu_desw=!level0 && gpudesw::upload(im,t,pro,desw,staging,copies,staged);const uint64_t cpu_t0=timing_clock();
