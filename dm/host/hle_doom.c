@@ -118,7 +118,11 @@ HLE_FORCE("_ZN2nn8settings12LanguageCode4MakeENS0_8LanguageE", "Language enum ->
 // offline, so the ro service "works" but every module load fails: the game then has no Party (its Party* imports stay host stubs).
 // ---- [ETERNAL] oe calls DOOM (2016) never made (each would IPC the applet service, which the host does not have, and abort)
 HLE_FORCE("_ZN2nn2oe25GetProgramTotalActiveTimeEv", "oe: active time = guest uptime (TimeSpan ns)", int64_t, h_oe_ActiveTime, void) { return (int64_t)guest_ns(); }
-HLE_FORCE("_ZN2nn2oe27GetPerformanceConfigurationENS0_15PerformanceModeE", "oe: clocks of a mode (handheld default 0x92220007)", uint32_t, h_oe_GetPerfConf, int mode) { (void)mode; return 0x92220007u; }
+// [ETERNAL ui2] As apm does: the configuration the game set for that mode (hle_oe.c SetPerformanceConfiguration), not a fixed one. Eternal
+// re-reads it at notification 31 (main+0xf62280 -> main+0x68e6be4) and its handheld DRS steps the GPU clock 307 / 384 / 460.8 MHz
+// (main+0xf622b0: 0x20003 / 0x20004 / 0x92220008) by comparing that value; the fixed 0x92220007 matched none of them.
+uint32_t dm_oe_perf_config(int mode);
+HLE_FORCE("_ZN2nn2oe27GetPerformanceConfigurationENS0_15PerformanceModeE", "oe: the configuration set for that mode (apm semantics)", uint32_t, h_oe_GetPerfConf, int mode) { return dm_oe_perf_config(mode); }
 HLE_FORCE("_ZN2nn2oe15SetCpuBoostModeENS0_12CpuBoostModeE", "oe: CPU boost is the phone's", void, h_oe_CpuBoost, int mode) { LOG("oe::SetCpuBoostMode %d (ignored)", mode); }
 // [ETERNAL] nn::settings::operator==(LanguageCode, Language): the SDK asks the settings service ("set") to turn the Language enum
 // into its code; the host answers from Horizon's table (settings::Language order) and compares the 8-byte codes.

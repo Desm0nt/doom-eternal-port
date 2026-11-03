@@ -1562,6 +1562,41 @@ void apply_ready_events(){
     size_t k=0;for(;k<pending_events.size();++k){const PendingEvent &e=pending_events[k];if(static_cast<const Slot*>(e.slot)->pending)break;apply_event(e.addr,e.mode,e.v);}
     pending_events.erase(pending_events.begin(),pending_events.begin()+k);
 }
+// [ETERNAL ui2] GPU timestamps for the game's dynamic resolution: a busy clock (DM_GFX_TS_BUSY, default on in Eternal).
+// Eternal's DRS (main+0x3276a34: drop above rs_dropThreshold x 33.3 ms, raise below rs_raiseThreshold x 33.3 ms) takes its "GPU time"
+// from two counter reports per frame: (end.timestamp - begin.timestamp) x 1.6667 ns, accumulated per frame (main+0x3288cb4 ->
+// main+0x788ad40[frame % 3] -> render params +0x40 -> main+0x32829c0 -> DRS +0x20). On the Switch the GPU eats a frame's commands as
+// fast as the game writes them, so that span is GPU work. Here the frame reaches the GPU in chunks behind our translator, and the
+// span also counts the GPU idling between our submissions (1.5-3 ms a frame measured, more when the translator lags) and, after a
+// GPU power collapse, the always-on counter restarting lower (a negative span, clamped to the game's 2 s cap = "max load").
+// So the DRS dropped the resolution for CPU time that a lower resolution does not save. The busy clock maps every report timestamp
+// to "GPU busy time so far": each slot counts only from max(its top-of-pipe stamp, the previous slot's end) to its bottom-of-pipe
+// stamp, a report inside a slot gets the busy time before the slot + its offset into the slot; idle gaps between slots and clock
+// restarts drop out. Slots retire in submission order, so the clock is monotonic. DM_GFX_TS_BUSY=0: raw GPU timestamps (as before).
+namespace tsbusy{
+bool enabled=[]{
+#ifdef DM_GAME_ETERNAL
+    const char *e=getenv("DM_GFX_TS_BUSY");const bool on=!(e && *e=='0');
+#else
+    const char *e=getenv("DM_GFX_TS_BUSY");const bool on=e && *e=='1';
+#endif
+    if(on)xbg_logf("NVN DM_GFX_TS_BUSY=1: counter report timestamps on a GPU busy clock (idle gaps between submissions excluded; the game's DRS reads them)");
+    return on;}();
+uint64_t last_end=0,busy=uint64_t(1)<<24,slot_base=0,slot_b=0,slot_e=0,gap_ticks=0,busy_win=0,rebases=0,slots_seen=0;bool slot_ok=false;
+void slot(uint64_t t0,uint64_t t1,bool ok){
+    slot_ok=ok && t1>=t0;slot_base=busy;++slots_seen;   // the caller logs a line every 1800 slots (it has the device's timestamp period)
+    if(!slot_ok){slot_b=slot_e=0;return;}
+    if(last_end && t1<last_end){++rebases;last_end=0;}            // the always-on counter restarted lower: new base
+    const uint64_t b=std::max(t0,last_end);
+    if(last_end && t0>last_end)gap_ticks+=t0-last_end;
+    slot_b=b;slot_e=t1;if(t1>b){busy+=t1-b;busy_win+=t1-b;}last_end=std::max(last_end,t1);
+}
+uint64_t map(uint64_t v){
+    if(!slot_ok)return slot_base;
+    if(v<=slot_b)return slot_base;
+    return slot_base+(std::min(v,slot_e)-slot_b);
+}
+}
 void retire_slot(Slot &s){
     if(!s.pending)return;
     poolreset::finish(s);
@@ -1589,8 +1624,11 @@ void retire_slot(Slot &s){
         if(complete)span_us=double((last-first)&mask)*per;
         xbg_logf("NVN GPASS frame=%llu slot=%u ring=%u summary recorded=%zu complete=%zu skipped=%u queries=%u result=%d pass_us=%.0f compute_us=%.0f span_us=%.0f",(unsigned long long)s.prof_frame,s.prof_slot,unsigned(&s-slots),s.prof_recs.size(),complete,s.prof_skipped,s.prof_used,int(status),pass_us,compute_us,span_us);
     }
-    if(s.timestamps){uint64_t t[2]{};if(vkGetQueryPoolResults(cfg.device,s.timestamps,0,2,sizeof(t),t,8,VK_QUERY_RESULT_64_BIT)==VK_SUCCESS && t[1]>=t[0]){uint64_t mask=timestamp_bits<64?(uint64_t(1)<<timestamp_bits)-1:~0ull;const uint64_t ns=uint64_t(double((t[1]-t[0])&mask)*properties.limits.timestampPeriod);perf.gpu_ns+=ns;++perf.gpu_samples;hud::gpu_add(s.hud_frame,ns);if(chunk::diag)chunk::gpu_span(s.serial,t[0],t[1]);}else if(chunk::diag)chunk::gpu_span(s.serial,0,0);}
-    else if(chunk::diag)chunk::gpu_span(s.serial,0,0);   // an empty span keeps the submission order moving
+    if(s.timestamps){uint64_t t[2]{};const bool tok=vkGetQueryPoolResults(cfg.device,s.timestamps,0,2,sizeof(t),t,8,VK_QUERY_RESULT_64_BIT)==VK_SUCCESS;
+        if(tsbusy::enabled){const uint64_t m=timestamp_bits<64?(uint64_t(1)<<timestamp_bits)-1:~0ull;tsbusy::slot(t[0]&m,t[1]&m,tok);
+            if(tsbusy::slots_seen%1800==0 && tsbusy::slots_seen){const double ms=properties.limits.timestampPeriod*1e-6;xbg_logf("NVN DRS busy clock: last 1800 slots busy %.1f ms, idle gaps between submissions %.1f ms (%.0f%% of the raw span), clock restarts %llu",double(tsbusy::busy_win)*ms,double(tsbusy::gap_ticks)*ms,tsbusy::busy_win+tsbusy::gap_ticks?100.0*double(tsbusy::gap_ticks)/double(tsbusy::busy_win+tsbusy::gap_ticks):0.0,(unsigned long long)tsbusy::rebases);tsbusy::busy_win=tsbusy::gap_ticks=0;}}
+        if(tok && t[1]>=t[0]){uint64_t mask=timestamp_bits<64?(uint64_t(1)<<timestamp_bits)-1:~0ull;const uint64_t ns=uint64_t(double((t[1]-t[0])&mask)*properties.limits.timestampPeriod);perf.gpu_ns+=ns;++perf.gpu_samples;hud::gpu_add(s.hud_frame,ns);if(chunk::diag)chunk::gpu_span(s.serial,t[0],t[1]);}else if(chunk::diag)chunk::gpu_span(s.serial,0,0);}
+    else{if(tsbusy::enabled)tsbusy::slot(0,0,false);if(chunk::diag)chunk::gpu_span(s.serial,0,0);}   // an empty span keeps the submission order moving
     CPU_SCOPE(Cleanup);uint64_t c0=timing_clock();
     cthread::Hold chold(&s);   // [ETERNAL nx2a] DM_GFX_COMPLETION_THREAD: the copies it has not made are taken here, and it waits while this retire applies writebacks (submission order)
     // One readback per occlusion pool (the fence has signalled, so every used query is available).
@@ -1601,7 +1639,8 @@ void retire_slot(Slot &s){
      for(size_t i=0;i<s.query_refs.size();i++){auto e=epochs.find(s.query_refs[i].first);if(e==epochs.end())continue;uint64_t a=s.query_refs[i].second;
          if(a>=e->second.base && a<e->second.size()){auto &q=e->second.q[a-e->second.base];q.value=i<used?results[i]:0;q.known=true;}}
      s.query_refs.clear();for(auto &e:epochs)e.second.advance_known();}
-    for(auto &r:pending_reports)if(r.slot==&s && !r.ts_known){uint64_t v=0;if(vkGetQueryPoolResults(cfg.device,r.ts,r.ts_index,1,sizeof(v),&v,sizeof(v),VK_QUERY_RESULT_64_BIT)==VK_SUCCESS)r.ts_value=v;r.ts_known=true;}
+    for(auto &r:pending_reports)if(r.slot==&s && !r.ts_known){uint64_t v=0;if(vkGetQueryPoolResults(cfg.device,r.ts,r.ts_index,1,sizeof(v),&v,sizeof(v),VK_QUERY_RESULT_64_BIT)==VK_SUCCESS)r.ts_value=v;
+        if(tsbusy::enabled){const uint64_t m=timestamp_bits<64?(uint64_t(1)<<timestamp_bits)-1:~0ull;r.ts_value=tsbusy::map(r.ts_value&m);}r.ts_known=true;}
     s.occlusion_used=0;s.timestamp_used=0;uint64_t c1=timing_clock();
     if(!resolving_pending){resolve_slot_writebacks(&s);resolve_known_reports();
         bool waiting=false;for(auto &r:pending_reports)if(r.slot==&s)waiting=true;if(!waiting)publish_completed(std::max(completed.load(),s.covers));}

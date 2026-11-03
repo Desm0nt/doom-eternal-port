@@ -67,6 +67,11 @@ void dm_set_opmode(int m) {   // 前端调（过热降级等）：改状态并�
     int old = dm_opmode(); if (old == m) return;
     g_opmode = m;
     LOG("oe 运行模式 %d → %d", old, m);
+    // As the Switch going into / out of its dock: operation mode and performance mode change together (GetPerformanceMode follows
+    // dm_opmode), the npad style follows (hle_hid.c connected_id: full key docked, handheld undocked) and the game is told by
+    // notification 30 (operation mode) and 31 (performance mode) when it enabled them; Eternal enables both (main+0xf62380) and re-reads
+    // GetOperationMode (30) / GetPerformanceMode + GetPerformanceConfiguration (31, main+0xf62280: DRS limits, LOD scale, frame budget).
+    LOG("[opmode] %s: notifications %s%s", m ? "docked (console, boost)" : "handheld (normal)", g_ntf_opmode ? "30 " : "", g_ntf_perfmode ? "31" : "(31 not enabled by the game)");
     if (g_ntf_opmode) mq_push(MSG_OPMODE);
     if (g_ntf_perfmode) mq_push(MSG_PERFMODE);
 }
@@ -98,8 +103,13 @@ HLE_FORCE("_ZN2nn2oe17DisableScreenShotEv", "截图开关；宿主无系统截�
 // OperationMode: 0 Handheld, 1 Console; PerformanceMode: 0 Normal, 1 Boost (one-to-one with the operation mode)
 HLE_FORCE("_ZN2nn2oe16GetOperationModeEv", "运行模式查询；按 DM_OPMODE 给固定值", int, h_oe_GetOpMode, void) { int u = g_ui_opmode; if (atomic_exchange(&g_ui_armed, 0)) atomic_fetch_add(&g_ui_reads, 1); return u >= 0 ? u : opmode(); }
 HLE_FORCE("_ZN2nn2oe18GetPerformanceModeEv", "性能模式查询；与运行模式一致", int, h_oe_GetPerfMode, void) { return opmode(); }
-HLE_FORCE("_ZN2nn2oe27SetPerformanceConfigurationENS0_15PerformanceModeEi", "设 CPU/GPU 频率档；宿主不调频", void, h_oe_SetPerfCfg, int mode, int cfg) {
-    LOG("oe::SetPerformanceConfiguration mode=%d cfg=%#x（忽略）", mode, cfg);
+// Performance configuration per performance mode, as apm keeps it: GetPerformanceConfiguration(mode) answers what the application set
+// for that mode (default: handheld 0x20003 = GPU 307.2 MHz, docked 0x10001 = GPU 768 MHz). The host does not change clocks.
+static _Atomic uint32_t g_perf_cfg[2] = {0x00020003u, 0x00010001u};
+uint32_t dm_oe_perf_config(int mode) { return atomic_load(&g_perf_cfg[mode == 1]); }
+HLE_FORCE("_ZN2nn2oe27SetPerformanceConfigurationENS0_15PerformanceModeEi", "设 CPU/GPU 频率档；宿主不调频（按模式记下，Get 照答）", void, h_oe_SetPerfCfg, int mode, int cfg) {
+    uint32_t old = atomic_exchange(&g_perf_cfg[mode == 1], (uint32_t)cfg);
+    if (old != (uint32_t)cfg) LOG("oe::SetPerformanceConfiguration mode=%d cfg=%#x (kept for GetPerformanceConfiguration; clocks unchanged)", mode, cfg);
 }
 
 // 脚本化状态变化（无窗口验证生命周期 / 过热降级）：DM_OE_SCRIPT="focus=3@10,focus=1@20,opmode=0@30"（第 N 秒）
@@ -350,7 +360,13 @@ static void scale3d_tick(void) {
         *(uint32_t *)(renderer + 0xee88), *(uint32_t *)(renderer + 0xee8c), (unsigned long long)dm_nvn_frame_count());
 #endif
 }
+#ifdef DM_GAME_ETERNAL
+void dm_eternal_frame_hook(void);   // hle_eternal_ui.c: the 3D scale follows the operation mode (the game main thread, between frames)
+#endif
 HLE_FORCE("_ZN2nn2oe25TryPopNotificationMessageEPj", "系统通知队列；前端状态变化入队", unsigned, h_oe_TryPopMsg, uint32_t *msg) {
+#ifdef DM_GAME_ETERNAL
+    dm_eternal_frame_hook();
+#endif
     scale3d_tick();
     pthread_once(&g_oe_once, oe_script_start);
     pthread_mutex_lock(&g_mq_lock);
