@@ -1541,6 +1541,9 @@ extern uint64_t g_t0_ns;   // 宿主进程起点（main.c；UIMSG 时间戳同�
 #define DM_NVN_AHEAD_MS_DEFAULT 100
 #endif
 static _Atomic uint64_t g_last_present_job;   // [ETERNAL] translation job of the latest present (DM_NVN_AHEAD)
+// [ETERNAL nx2b] DM_CTL (xbg_game.cpp namespace ctl): a live value of a key, else the boot environment; dm_ctl_gen moves with every ctl line
+__attribute__((weak)) int dm_ctl_get(const char *k, char *out, size_t n); __attribute__((weak)) uint64_t dm_ctl_gen(void);
+__attribute__((unused)) static const char *ctl_getenv(const char *k, char *buf, size_t n) { if (dm_ctl_get && dm_ctl_gen && dm_ctl_gen() && dm_ctl_get(k, buf, n)) return buf; return getenv(k); }
 NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsync *s, int *idx) {
     win_t *o = (win_t *)w;
     *idx = o->ntex ? o->next++ % o->ntex : 0;
@@ -1574,7 +1577,13 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
     // the GPU is at most about a frame behind. 0 = the old pacing.
     // The wait is bounded (DM_NVN_AHEAD_MS, default 100): translation may itself wait for GPU work that waits for what the game does
     // next; an unbounded wait stalled all three (VK_ERROR_DEVICE_LOST at the title -> menu transition).
-    { static int ahead = -1; static uint64_t ahead_ns; if (ahead < 0) { const char *e = getenv("DM_NVN_AHEAD"), *m = getenv("DM_NVN_AHEAD_MS"); ahead = e ? atoi(e) : DM_NVN_AHEAD_DEFAULT; ahead_ns = (uint64_t)(m ? atoi(m) : DM_NVN_AHEAD_MS_DEFAULT) * 1000000ull; LOG("[nvn] DM_NVN_AHEAD=%d (at most %llu ms)", ahead, (unsigned long long)(ahead_ns / 1000000)); }
+    // [ETERNAL nx2b] re-read when a DM_CTL line arrived (dm_ctl_gen moved): DM_NVN_AHEAD / _MS are live switches
+    { static int ahead = -1; static uint64_t ahead_ns, ahead_gen; const uint64_t cg = dm_ctl_gen ? dm_ctl_gen() : 0;
+      if (ahead < 0 || cg != ahead_gen) { ahead_gen = cg; char b1[32], b2[32]; const char *e = ctl_getenv("DM_NVN_AHEAD", b1, sizeof b1), *m = ctl_getenv("DM_NVN_AHEAD_MS", b2, sizeof b2);
+          const int na = e ? atoi(e) : DM_NVN_AHEAD_DEFAULT; const uint64_t nn = (uint64_t)(m ? atoi(m) : DM_NVN_AHEAD_MS_DEFAULT) * 1000000ull;
+          if (ahead < 0) LOG("[nvn] DM_NVN_AHEAD=%d (at most %llu ms)", na, (unsigned long long)(nn / 1000000));
+          else if (na != ahead || nn != ahead_ns) LOG("[nvn] DM_CTL: DM_NVN_AHEAD %d -> %d (at most %llu -> %llu ms)", ahead, na, (unsigned long long)(ahead_ns / 1000000), (unsigned long long)(nn / 1000000));
+          ahead = na; ahead_ns = nn; }
       static _Atomic uint64_t timeouts; if (ahead > 0 && !g_x_sync && g_last_present_job) { uint64_t w0 = now_ns(); if (!x_wait_for(g_last_present_job, ahead_ns) && atomic_fetch_add(&timeouts, 1) % 100 == 0) LOG("[nvn] DM_NVN_AHEAD: translation still behind after %llu ms (%llu times)", (unsigned long long)(ahead_ns / 1000000), (unsigned long long)atomic_load(&timeouts)); g_pq_wait_ns += now_ns() - w0; }
 #ifndef __OHOS__
       // [ETERNAL light-flicker] DM_NVN_AHEAD=2 / 3: besides translation, wait until the GPU has finished the previous present's frame (2) or the one before it (3,

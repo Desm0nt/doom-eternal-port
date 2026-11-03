@@ -147,6 +147,13 @@ extern "C" void xbg_set_ui_rect_fn(void (*fn)(double *y,double *h)){g_ui_rect_fn
 namespace {
 xbg_game_config cfg{};
 std::recursive_mutex mutex;
+// [ETERNAL nx2b] DM_CTL live values (namespace ctl, before xbg_submit_now): "env K=V" lines of the control file land here, never in the process environment
+// (setenv while other threads getenv is a race on bionic). The live switches read through ctl_env / ctl_num, which fall back to getenv; with no ctl line
+// (ctl_gen 0, always so without DM_CTL) that is exactly getenv.
+std::mutex ctl_mu;std::unordered_map<std::string,std::string> ctl_vals;std::atomic<uint64_t> ctl_gen{0};
+bool ctl_env(const char *k,std::string &out){if(ctl_gen.load(std::memory_order_acquire)){std::lock_guard<std::mutex> l(ctl_mu);auto f=ctl_vals.find(k);if(f!=ctl_vals.end()){out=f->second;return true;}}const char *e=getenv(k);if(!e)return false;out=e;return true;}
+namespace ctl{void start();void apply();}   // DM_CTL (defined before xbg_submit_now)
+long long ctl_num(const char *k,long long d){std::string v;return ctl_env(k,v) && !v.empty()?strtoll(v.c_str(),nullptr,0):d;}
 uint32_t deferred_live_profile=0;
 // ---- Asynchronous translation (Claude, C076): the game thread queues submits/presents/resource updates;
 // one graphics thread translates NVN -> Vulkan and owns the VkQueue, in order. Calls that need results
@@ -609,7 +616,7 @@ std::vector<PendingReport> pending_reports;
 // that ran without their own full barriers / COMPUTE->HOST barrier (DM_GFX_DISPATCH_LAZY)
 uint64_t cond_stale_used=0,cond_ops=0,cond_draws=0,cond_draws_total=0,cond_skipped=0,cond_gpu=0,cond_stale=0,cond_left_open=0,disp_lazy=0,disp_lazy_chain=0,disp_host_gated=0;
 bool cs_unbarriered=false;   // a DM_GFX_DISPATCH_LAZY=2 dispatch left its writeback without a barrier (cleared where an in-place chain barriers it; may be stale-true, which only costs one extra barrier)
-namespace condr{extern int mode;}int dispatch_lazy_mode();
+namespace condr{extern int mode;}int dispatch_lazy_mode();int zc_index=-1;   // zc_index: DM_GFX_ZC_INDEX (execute_indirect)
 // Command-buffer SignalEvent (4 per frame in D2R) completes when the GPU reaches it. Completing all work at the signal stalls
 // the CPU on the GPU at every signal; marker file gfx-defer-events = '1' instead submits the work so far without waiting and
 // publishes the value when that submission's slot retires (as the Metal backend writes it from a completion handler).
@@ -1111,7 +1118,7 @@ void report(int ab,double f,double tf){
 // first in-flight segment holds the work the GPU is stuck in. Cost: one barrier + fill per pass / dispatch (NVN PERF crumbs marks=); the barrier ends the overlap of
 // consecutive passes, so A/B gpu_ms before leaving it on. DM_GFX_CRUMBS=2: dispatches and command-buffer ends only (passes unmarked, cheaper, coarser).
 namespace crumbs {
-int mode=-1;bool active=false;unsigned stall_ms=2000;VkBuffer buf{};VkDeviceMemory mem{};volatile uint32_t *word=nullptr;
+int mode=-1;bool active=false;std::atomic<unsigned> stall_ms{2000};VkBuffer buf{};VkDeviceMemory mem{};volatile uint32_t *word=nullptr;
 enum Kind:uint8_t{PASS,DISPATCH,END,PART};const char *kind_name(int k){return k==PASS?"pass end":k==DISPATCH?"dispatch":k==END?"submit end":"part end";}
 constexpr unsigned RING=2048,KEYS=8;
 struct Seg{uint32_t seq=0,idx=0,draws=0,n=0;uint64_t serial=0;uint8_t kind=0;uint64_t k[KEYS][3]{};};
@@ -1120,23 +1127,28 @@ uint64_t marks=0,notes=0;std::atomic<uint64_t> reports{0};   // NVN PERF crumbs,
 void report(const char *why);
 void watch(){
     pthread_setname_np(pthread_self(),"dm-crumbs");uint32_t last=~0u,told=~0u;uint64_t since=timing_clock();
-    for(;;){std::this_thread::sleep_for(std::chrono::milliseconds(100));if(!stall_ms)continue;
+    for(;;){std::this_thread::sleep_for(std::chrono::milliseconds(100));const unsigned st=stall_ms.load(std::memory_order_relaxed);if(!st)continue;
         const uint32_t w=*word,s=sub_seq.load(std::memory_order_acquire);const uint64_t now=timing_clock();
         if(w!=last || int32_t(s-w)<=0){last=w;since=now;continue;}
-        if(now-since>=uint64_t(stall_ms)*1000000ull && told!=w){told=w;report("GPU stall");}}
+        if(now-since>=uint64_t(st)*1000000ull && told!=w){told=w;report("GPU stall");}}
+}
+bool create(){
+    if(word)return true;VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bi.size=256;bi.usage=VK_BUFFER_USAGE_TRANSFER_DST_BIT;bi.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
+    void *p=nullptr;VkMemoryRequirements rq{};VkResult r=vkCreateBuffer(cfg.device,&bi,nullptr,&buf);
+    if(!r){vkGetBufferMemoryRequirements(cfg.device,buf,&rq);VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};ai.allocationSize=rq.size;ai.memoryTypeIndex=memory_type(rq.memoryTypeBits,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        r=vkAllocateMemory(cfg.device,&ai,nullptr,&mem);if(!r)r=vkBindBufferMemory(cfg.device,buf,mem,0);if(!r)r=vkMapMemory(cfg.device,mem,0,VK_WHOLE_SIZE,0,&p);}
+    if(r || !p){xbg_logf("NVN crumbs: marker buffer not created (%d), DM_GFX_CRUMBS off",int(r));return false;}
+    word=static_cast<volatile uint32_t*>(p);word[0]=0;std::thread(watch).detach();return true;
 }
 bool init(){
     if(mode>=0)return active;
-    {const char *e=getenv("DM_GFX_CRUMBS");mode=e && *e?std::clamp(atoi(e),0,2):0;const char *t=getenv("DM_GFX_CRUMBS_STALL_MS");if(t && *t)stall_ms=unsigned(std::max(0,atoi(t)));}
-    if(mode){VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bi.size=256;bi.usage=VK_BUFFER_USAGE_TRANSFER_DST_BIT;bi.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
-        void *p=nullptr;VkMemoryRequirements rq{};VkResult r=vkCreateBuffer(cfg.device,&bi,nullptr,&buf);
-        if(!r){vkGetBufferMemoryRequirements(cfg.device,buf,&rq);VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};ai.allocationSize=rq.size;ai.memoryTypeIndex=memory_type(rq.memoryTypeBits,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-            r=vkAllocateMemory(cfg.device,&ai,nullptr,&mem);if(!r)r=vkBindBufferMemory(cfg.device,buf,mem,0);if(!r)r=vkMapMemory(cfg.device,mem,0,VK_WHOLE_SIZE,0,&p);}
-        if(r || !p){xbg_logf("NVN crumbs: marker buffer not created (%d), DM_GFX_CRUMBS off",int(r));mode=0;}
-        else{word=static_cast<volatile uint32_t*>(p);word[0]=0;active=true;std::thread(watch).detach();}}
-    xbg_logf("NVN crumbs switches: crumbs=%d (DM_GFX_CRUMBS: 0 off, 1 pass ends + dispatches + buffer ends, 2 dispatches + buffer ends) stall_ms=%u (DM_GFX_CRUMBS_STALL_MS)",mode,stall_ms);
+    mode=int(std::clamp(ctl_num("DM_GFX_CRUMBS",0),0ll,2ll));stall_ms=unsigned(std::max(0ll,ctl_num("DM_GFX_CRUMBS_STALL_MS",2000)));
+    if(mode && !create())mode=0;active=mode>0;
+    xbg_logf("NVN crumbs switches: crumbs=%d (DM_GFX_CRUMBS: 0 off, 1 pass ends + dispatches + buffer ends, 2 dispatches + buffer ends) stall_ms=%u (DM_GFX_CRUMBS_STALL_MS)",mode,stall_ms.load());
     return active;
 }
+// [ETERNAL nx2b] DM_CTL: on / off / mode at a submit boundary (the buffer and the watch thread come with the first enable; the open segment carries on)
+void live(int m){m=std::clamp(m,0,2);init();if(m==mode)return;const int old=mode;if(m && !create()){xbg_logf("NVN ctl: DM_GFX_CRUMBS %d -> %d refused (no marker buffer)",old,m);return;}mode=m;active=m>0;xbg_logf("NVN ctl: DM_GFX_CRUMBS %d -> %d",old,m);}
 // A draw of the open segment: its shader keys (deduplicated; the last triple first, consecutive draws mostly repeat it).
 inline void note_draw(uint64_t vs,uint64_t gs,uint64_t ps){
     ++cur.draws;++notes;if(cur.n && cur.k[cur.n-1][0]==vs && cur.k[cur.n-1][1]==gs && cur.k[cur.n-1][2]==ps)return;
@@ -8198,9 +8210,19 @@ int gs_passthru_on=-1;uint64_t gs_passthru_skipped=0,gs_passthru_kept=0;
 namespace condr {
 int mode=-1,kind=0,nmode=0;uint64_t addr=0;bool render=true,gpu_ok=false;
 VkBuffer buf=VK_NULL_HANDLE;uint32_t *map=nullptr;uint32_t next=0,off=0;PFN_vkCmdBeginConditionalRenderingEXT pbegin=nullptr;PFN_vkCmdEndConditionalRenderingEXT pend=nullptr;
+void gpu_setup();
 void config(){
-    if(mode>=0)return;const char *e=getenv("DM_GFX_COND_RENDER");mode=e && *e?std::max(0,std::min(3,atoi(e))):0;
-    if(mode==1){
+    if(mode>=0)return;mode=int(std::max(0ll,std::min(3ll,ctl_num("DM_GFX_COND_RENDER",0))));   // [ETERNAL nx2b] ctl_num: live through DM_CTL (live())
+    if(mode==1){gpu_setup();
+        xbg_logf("NVN DM_GFX_COND_RENDER=1: VK_EXT_conditional_rendering %s",gpu_ok?"on":"not available on this device, conditions are only counted");
+    }else xbg_logf("NVN DM_GFX_COND_RENDER=%d (%s)",mode,mode==3?"host skips conditional draws, a report still on the GPU is judged by the value in guest memory (the previous frame's)":mode==2?"host skips conditional draws":"count only");
+}
+// [ETERNAL nx2b] DM_CTL: a new mode at a submit boundary. The condition being recorded is dropped (the next SetRenderEnableConditional sets one up again), so
+// a block that began under the old mode draws everything until then; mode 1 creates the GPU condition buffer on first use.
+void live(int m){m=std::max(0,std::min(3,m));config();if(m==mode)return;const int old=mode;mode=m;kind=0;render=true;if(m==1)gpu_setup();
+    xbg_logf("NVN ctl: DM_GFX_COND_RENDER %d -> %d%s",old,m,m==1 && !gpu_ok?" (no VK_EXT_conditional_rendering: counted only)":"");}
+void gpu_setup(){
+    if(gpu_ok || buf)return;{
         const bool ext=&dm_vk_cond_render && dm_vk_cond_render;
         if(ext){pbegin=(PFN_vkCmdBeginConditionalRenderingEXT)vkGetDeviceProcAddr(cfg.device,"vkCmdBeginConditionalRenderingEXT");pend=(PFN_vkCmdEndConditionalRenderingEXT)vkGetDeviceProcAddr(cfg.device,"vkCmdEndConditionalRenderingEXT");}
         if(pbegin && pend){
@@ -8209,8 +8231,7 @@ void config(){
                 VkMemoryRequirements r;vkGetBufferMemoryRequirements(cfg.device,buf,&r);VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};ai.allocationSize=r.size;ai.memoryTypeIndex=find_memory(r.memoryTypeBits,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
                 VkDeviceMemory mem=VK_NULL_HANDLE;void *p=nullptr;
                 if(!vkAllocateMemory(cfg.device,&ai,nullptr,&mem) && !vkBindBufferMemory(cfg.device,buf,mem,0) && !vkMapMemory(cfg.device,mem,0,65536,0,&p) && p){map=static_cast<uint32_t*>(p);memset(map,0,65536);gpu_ok=true;}}}
-        xbg_logf("NVN DM_GFX_COND_RENDER=1: VK_EXT_conditional_rendering %s",gpu_ok?"on":"not available on this device, conditions are only counted");
-    }else xbg_logf("NVN DM_GFX_COND_RENDER=%d (%s)",mode,mode==3?"host skips conditional draws, a report still on the GPU is judged by the value in guest memory (the previous frame's)":mode==2?"host skips conditional draws":"count only");
+    }
 }
 // [ETERNAL] DM_GFX_COND_RENDER=3: in game ~87% of draws sit inside a SetRenderEnableConditional (the occlusion proxy's two counter
 // reports), and with the 3-slot ring and chunked submits those reports are still pending on the GPU when the draws are recorded, so
@@ -9189,7 +9210,7 @@ bool gpu_indirect_try(const xbg_indirect &p,bool single){
             static const bool strict=[]{const char *e=getenv("DM_GFX_GPU_INDEX_STRICT");return !(e && *e=='0');}();
             if(avail>cap){if(strict){static uint64_t n=0;const uint64_t k=++n;if(!(k&(k-1)))xbg_logf("NVN GPU indirect: guest indices at %#llx have %zu bytes of storage after them, over the %zu MiB snapshot cap: CPU path (%llu)",(unsigned long long)p.index_address,avail,cap>>20,(unsigned long long)k);++gpu_indirect_fallbacks;return false;}avail=cap;}
             // zero-copy: bind the guest indices themselves (a pending result elsewhere in the range is not an index the draw reads)
-            static int zc_index=-1;if(zc_index<0){const char *e=getenv("DM_GFX_ZC_INDEX");zc_index=e?atoi(e)!=0:0;}   // binding AHB memory as an indirect draw's index buffer crashed the Adreno driver later (vkCmdBeginRenderPass)
+            if(zc_index<0)zc_index=ctl_num("DM_GFX_ZC_INDEX",0)!=0;   // [ETERNAL nx2b] live through DM_CTL   // binding AHB memory as an indirect draw's index buffer crashed the Adreno driver later (vkCmdBeginRenderPass)
             if(!(zc_index && zc::view(p.index_address,avail&~size_t(3),4,index_b))){snap_no_sync=true;index_b=snapshot(p.index_address,avail);snap_no_sync=false;}}
         gi.index=&index_b;
     }
@@ -9592,7 +9613,7 @@ extern "C" int xbg_game_initialize(const xbg_game_config *c,char *error,size_t b
      {FILE *q=fopen((base+"/gfx-shader-reuse").c_str(),"rb");shader_reuse=0;if(q){int c=fgetc(q);shader_reuse=c=='0'?0:c=='2'?2:1;fclose(q);}else if(const char *e=getenv("DM_GFX_SHADER_REUSE"))shader_reuse=atoi(e);
       warm::keep_rewritten=shader_reuse!=0;xbg_logf("NVN shader loads take the warm-up's rewritten SPIR-V=%d (marker gfx-shader-reuse; 2 also rewrites and compares)",shader_reuse);}}
     xbg_module_id_hook=warm::module_id;{std::string lp=warm::list_path();FILE *nw=fopen((lp.substr(0,lp.find_last_of('/'))+"/gfx-no-warm").c_str(),"rb");warm::enabled=!nw;if(nw)fclose(nw);}warm::start();
-    crumbs::init();skipk::init();   // [ETERNAL nx2b] DM_GFX_CRUMBS / DM_GFX_SKIP_KEYS (the device exists)
+    crumbs::init();skipk::init();ctl::start();   // [ETERNAL nx2b] DM_GFX_CRUMBS / DM_GFX_SKIP_KEYS (the device exists) / DM_CTL
     wtrack::enabled=false;memogen_clear();state=State{};state.color.logic_op=3;state.color.alpha_func=8;for(unsigned i=0;i<8;i++)state.blend[i]={i,2,1,2,1,1,1};stats.reset();timing=XbgCpuTiming(timing_clock);++timing_gen;pipeline_counts={};pipeline_before={};pipeline_tick=0;timing_active=false;timing_first=timing_last=0;live_profile_used=false;descriptor_detail=false;descriptor_timing=XbgDescriptorTiming{};descriptor_root=nullptr;draw_detail=false;draw_timing=XbgDrawTiming{};draw_root=nullptr;completed=0;last_attachment_trace=UINT64_MAX;sampler_mirror_clamp_enabled=VK_FALSE;sampler_minmax_enabled=VK_FALSE;failed=false;error_text[0]=0;initialized=true;
     (void)holes_fix();(void)gs_bypass_mode();(void)gs_bypass_strict();(void)equal_bias_units();gs_bypass.clear();gs_bypass_more.clear();gs_bypass_frame=UINT64_MAX;gs_bypass_clear_req=false;gs_bypass_miss_log.clear();   // [ETERNAL] startup log of the hole-hunt switches, fresh bypass records
     {std::string dir=cfg.shader_directory;size_t cut=dir.find_last_of('/');FILE *m=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-sync-submit").c_str(),"rb");bool sync_submit=false;if(m){sync_submit=fgetc(m)=='1';fclose(m);}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-async-pool-reset").c_str(),"rb");poolreset::enabled=false;if(w){poolreset::enabled=fgetc(w)!='0';fclose(w);}else if(const char *e=getenv("DM_GFX_ASYNC_POOL_RESET"))poolreset::enabled=atoi(e)!=0;poolreset::start();cthread::start();xbg_logf("NVN async command pool reset=%d (marker gfx-async-pool-reset)",int(poolreset::enabled));}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-no-bindcache").c_str(),"rb");if(w){bind_cache_enabled=false;fclose(w);}}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-no-imgcache").c_str(),"rb");if(w){img_cache_enabled=false;fclose(w);}}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-pass-profile").c_str(),"rb");if(w){pass_prof_enabled=true;unsigned long long from=0,period=0,count=0;if(fscanf(w,"%llu %llu %llu",&from,&period,&count)>=2){pass_prof_next=from;pass_prof_period=period?period:1;if(count)pass_prof_until=from+count;}fclose(w);}}
@@ -9778,6 +9799,80 @@ extern "C" void xbg_copy_commands(cmd_t *command,int count,const uint64_t *handl
     for(size_t offset=0;offset<bytes;){op_hdr h;memcpy(&h,snapshot.data()+offset,8);xbg_record_command(command,snapshot.data()+offset,h.size);offset+=h.size;}
 }
 extern "C" void xbg_invoke_command_callback(cmd_t *c,size_t n){uint64_t args[]={uint64_t(c),NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY,n,uint64_t(c->cb_data)};if(cfg.invoke_guest)cfg.invoke_guest(cfg.userdata,reinterpret_cast<void*>(c->cb),args,4);else c->cb(reinterpret_cast<NVNcommandBuffer*>(c),NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY,n,c->cb_data);}
+// [ETERNAL nx2b] DM_CTL (default off; nx2android's DM_CTL, host/hle_hid.c + gfx_vk_exec.c x_read, MIT): a live control channel. Thermal throttling (CPU 75-88 C, the
+// X4 at 1.59 GHz) makes two separate runs incomparable, so A/B switches flip inside ONE run. DM_CTL=1 polls <DM_RUNTIME_DIR>/ctl.txt (next to the env file),
+// DM_CTL=<path> that file, every 100 ms on a dm-ctl thread; only lines appended after the start count (the file outlives the run; one cut shorter starts over):
+//   env K=V   K takes the value V for the live switches below (ctl_vals, not the process environment); "env K" alone drops it (back to the boot environment)
+//   crumbs    prints the DM_GFX_CRUMBS report now;   state   logs every live switch's current value;   # ...  a comment
+// The translation thread applies changed values at the next guest submit (ctl::apply, engine mutex held) and logs each one ("NVN ctl: K a -> b"; refused ones
+// say why). Live: DM_GFX_COND_RENDER, DM_GFX_MEMO_GEN(_VERIFY) (records cleared), DM_GFX_PARTS / _PART_DRAWS (on only if the device was created with
+// UPDATE_UNUSED_WHILE_PENDING, i.e. DM_GFX_PARTS at boot), DM_GFX_TEXSTREAM and _USE_MIN_KB / _REG_MIN_KB / _SPARSE / _SYNC_US / _FRAME_N / _FRAME_MB / _FRAME_US
+// (off: placeholders re-upload in full at their next use), DM_GFX_ZC_UBO_MIN / DM_GFX_ZC_RACE / DM_GFX_ZC_INDEX (per bind / per draw decisions; the other ZC_*
+// shape memory at pool creation and stay boot-only), DM_GFX_SKIP_KEYS / _RANGE, DM_GFX_STAGE_SETS (bind cache reset), DM_GFX_CRUMBS / _STALL_MS, and
+// DM_NVN_AHEAD / _MS (hle_nvn.c re-reads them at the next acquire through dm_ctl_get).
+namespace {
+namespace ctl {
+std::string path;std::thread *worker=nullptr;uint64_t seen=0;
+const char *const keys[]={"DM_GFX_COND_RENDER","DM_GFX_MEMO_GEN","DM_GFX_MEMO_GEN_VERIFY","DM_GFX_PARTS","DM_GFX_PART_DRAWS","DM_GFX_TEXSTREAM","DM_GFX_TEXSTREAM_USE_MIN_KB",
+    "DM_GFX_TEXSTREAM_REG_MIN_KB","DM_GFX_TEXSTREAM_SPARSE","DM_GFX_TEXSTREAM_SYNC_US","DM_GFX_TEXSTREAM_FRAME_N","DM_GFX_TEXSTREAM_FRAME_MB","DM_GFX_TEXSTREAM_FRAME_US",
+    "DM_GFX_ZC_UBO_MIN","DM_GFX_ZC_RACE","DM_GFX_ZC_INDEX","DM_GFX_SKIP_KEYS","DM_GFX_SKIP_RANGE","DM_GFX_STAGE_SETS","DM_GFX_CRUMBS","DM_GFX_CRUMBS_STALL_MS","DM_NVN_AHEAD","DM_NVN_AHEAD_MS"};
+constexpr size_t NK=sizeof keys/sizeof keys[0];std::string last[NK];std::atomic<bool> want_state{false};
+void loop(){
+    pthread_setname_np(pthread_self(),"dm-ctl");long off=0;char line[1100];
+    {FILE *f=fopen(path.c_str(),"r");if(f){if(!fseek(f,0,SEEK_END))off=ftell(f);fclose(f);}}
+    for(;;){std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        FILE *f=fopen(path.c_str(),"r");if(!f)continue;
+        if(!fseek(f,0,SEEK_END) && ftell(f)<off)off=0;
+        if(!fseek(f,off,SEEK_SET))while(fgets(line,sizeof line,f)){
+            size_t n=strlen(line);if(!n || line[n-1]!='\n')break;   // a line still being written: next time
+            off+=long(n);line[--n]=0;if(n && line[n-1]=='\r')line[--n]=0;if(!n || line[0]=='#')continue;
+            if(!strncmp(line,"env ",4)){char *k=line+4;while(*k==' ')k++;char *eq=strchr(k,'=');
+                {std::lock_guard<std::mutex> l(ctl_mu);if(eq){*eq=0;ctl_vals[k]=eq+1;}else ctl_vals.erase(k);}ctl_gen.fetch_add(1,std::memory_order_acq_rel);
+                vkrec::rlog("NVN ctl: env %s%s%s (live switches apply at the next guest submit)",k,eq?"=":" dropped",eq?eq+1:"");continue;}
+            if(!strcmp(line,"crumbs")){crumbs::report("DM_CTL");continue;}
+            if(!strcmp(line,"state")){want_state=true;ctl_gen.fetch_add(1,std::memory_order_acq_rel);continue;}
+            vkrec::rlog("NVN ctl: unknown line '%s' (env K=V, env K, crumbs, state)",line);}
+        fclose(f);}
+}
+void start(){
+    if(worker)return;const char *e=getenv("DM_CTL");if(!e || !*e || !strcmp(e,"0"))return;
+    if(!strcmp(e,"1")){const char *d=getenv("DM_RUNTIME_DIR");path=std::string(d && *d?d:".")+"/ctl.txt";}else path=e;
+    for(size_t i=0;i<NK;i++){const char *v=getenv(keys[i]);last[i]=v?v:"";}
+    worker=new std::thread(loop);worker->detach();   // never joined: it sleeps between polls
+    xbg_logf("NVN ctl: DM_CTL polls %s every 100 ms (lines appended from now: env K=V / env K / crumbs / state; %zu live switches)",path.c_str(),NK);
+}
+// Translation thread, engine mutex held (xbg_submit_now): apply what changed since the last look.
+void apply(){
+    const uint64_t g=ctl_gen.load(std::memory_order_acquire);if(g==seen)return;seen=g;
+    if(want_state.exchange(false)){std::string all;for(size_t i=0;i<NK;i++){std::string v;ctl_env(keys[i],v);all+=" ";all+=keys[i];all+="=";all+=v;}xbg_logf("NVN ctl: state%s",all.c_str());}
+    for(size_t i=0;i<NK;i++){std::string v;ctl_env(keys[i],v);if(v==last[i])continue;const std::string was=last[i];last[i]=v;const char *k=keys[i];const long long n=v.empty()?0:strtoll(v.c_str(),nullptr,0);
+        const char *note="applied";
+        if(!strcmp(k,"DM_GFX_COND_RENDER")){condr::live(int(n));continue;}
+        else if(!strcmp(k,"DM_GFX_MEMO_GEN") || !strcmp(k,"DM_GFX_MEMO_GEN_VERIFY")){memogen::on();if(k[15])memogen::verify=int(std::max(0ll,n));else memogen::mode=int(n);memogen_clear();note="applied, records cleared";}
+        else if(!strcmp(k,"DM_GFX_PARTS")){if(n>0 && !(&dm_vk_unused_pending && dm_vk_unused_pending)){note="REFUSED (the device was created without UPDATE_UNUSED_WHILE_PENDING: set DM_GFX_PARTS in the env file at boot)";last[i]=was;}
+            else{parts::mode=int(std::max(0ll,n));parts::seen=0;parts::serial=UINT64_MAX;}}
+        else if(!strcmp(k,"DM_GFX_PART_DRAWS"))parts::every=unsigned(std::max(8ll,n?n:128));
+        else if(!strcmp(k,"DM_GFX_TEXSTREAM")){ts::on();const int old=ts::mode;ts::mode=int(n);
+            if(n>0 && old<=0)ts::start();   // the worker (and the GPU de-swizzle) come with the first enable
+            if(n<=0 && old>0){uint64_t forced=0;for(auto &e:images)if(e.second && e.second->ph_base){e.second->uploaded=false;++e.second->ph_gen;++forced;}ts::ph_forced+=forced;note=forced?"applied, placeholders re-upload in full at their next use":"applied";}}
+        else if(!strncmp(k,"DM_GFX_TEXSTREAM_",17)){ts::on();const char *t=k+17;const uint64_t u=uint64_t(std::max(0ll,n));
+            if(!strcmp(t,"USE_MIN_KB"))ts::use_min_bytes=u<<10;else if(!strcmp(t,"REG_MIN_KB"))ts::reg_min_bytes=u<<10;else if(!strcmp(t,"SPARSE"))ts::sparse_on=n!=0;
+            else if(!strcmp(t,"SYNC_US"))ts::sync_us=u;else if(!strcmp(t,"FRAME_N"))ts::frame_n=std::max<uint64_t>(u,1);else if(!strcmp(t,"FRAME_MB"))ts::frame_bytes=std::max<uint64_t>(u,1)<<20;else if(!strcmp(t,"FRAME_US"))ts::frame_us=std::max<uint64_t>(u,100);}
+        else if(!strcmp(k,"DM_GFX_ZC_UBO_MIN")){zcubo::init();zcubo::min_bytes=int(std::max(0ll,n));}
+        else if(!strcmp(k,"DM_GFX_ZC_RACE")){zcubo::init();zcubo::race=n!=0;}
+        else if(!strcmp(k,"DM_GFX_ZC_INDEX"))zc_index=n!=0;
+        else if(!strcmp(k,"DM_GFX_SKIP_KEYS") || !strcmp(k,"DM_GFX_SKIP_RANGE")){std::string keys_v,range_v;ctl_env("DM_GFX_SKIP_KEYS",keys_v);ctl_env("DM_GFX_SKIP_RANGE",range_v);skipk::set(keys_v.c_str(),range_v.c_str());}
+        else if(!strcmp(k,"DM_GFX_STAGE_SETS")){stagesets::on();stagesets::mode=int(n);bind_cache_reset();note="applied, bind cache reset";}
+        else if(!strcmp(k,"DM_GFX_CRUMBS")){crumbs::live(int(n));continue;}
+        else if(!strcmp(k,"DM_GFX_CRUMBS_STALL_MS"))crumbs::stall_ms=unsigned(std::max(0ll,n));
+        else note="taken by hle_nvn.c at the next acquire";   // DM_NVN_AHEAD(_MS)
+        xbg_logf("NVN ctl: %s '%s' -> '%s' %s",k,was.c_str(),v.c_str(),note);}
+}
+}
+}
+// hle_nvn.c (weak there): the DM_CTL value of a key (1, copied into out) or 0 (the caller reads getenv), and the change generation.
+extern "C" int dm_ctl_get(const char *k,char *out,size_t n){if(!ctl_gen.load(std::memory_order_acquire) || !n)return 0;std::lock_guard<std::mutex> l(ctl_mu);auto f=ctl_vals.find(k);if(f==ctl_vals.end())return 0;snprintf(out,n,"%s",f->second.c_str());return 1;}
+extern "C" uint64_t dm_ctl_gen(void){return ctl_gen.load(std::memory_order_acquire);}
 // [DOOM] Chunked submit (DM_GFX_SUBMIT_CHUNK_US=N, default 2000 in DOOM before round 1, now 1000 (see the init block); A/B of 28.10 on the Mi 14 Ultra: ~47 fps median vs ~20
 // with one vkQueueSubmit per frame at present, fewer long frames than DM_NVN_SYNC_LAG; 0 = off). DOOM spin-waits
 // on its newest fence every frame, so frame time = translation (~11-13 ms) + GPU (~31 ms) with the GPU idle during translation
@@ -9819,7 +9914,7 @@ static void reg_submit(const DeferredReg &r){
         const uint64_t t0=timing_clock();l.lock();regwait_ns+=timing_clock()-t0;++regwait_blocked;}
     drain_regs();apply_reg(r);
 }
-static void xbg_submit_now(int n,const uint64_t *handles){std::lock_guard<std::recursive_mutex> lock(mutex);drain_regs();zcv::apply();   /* [ETERNAL] DM_GFX_ZC_VIRTUAL: mappings made before this submit was queued */
+static void xbg_submit_now(int n,const uint64_t *handles){std::lock_guard<std::recursive_mutex> lock(mutex);drain_regs();ctl::apply();   /* [ETERNAL nx2b] DM_CTL */zcv::apply();   /* [ETERNAL] DM_GFX_ZC_VIRTUAL: mappings made before this submit was queued */
     ts::pump();   // [ETERNAL] texstream: prepared textures land ahead of this submit's commands (per-frame budget)
     if(deferred_live_profile && !timing.top){uint64_t current=stats.presents.load();timing=XbgCpuTiming(timing_clock);++timing_gen;timing_first=current+2;timing_last=timing_first+deferred_live_profile-1;deferred_live_profile=0;}
    TimingRoot timing_root;CPU_SCOPE(Other);need(initialized && !failed,"Game Vulkan backend not initialized/healthy");uint64_t begin=timing_clock();chunk::t0=begin;zcubo::check();snapshot_reset();uint64_t budget=0;for(int i=0;i<n;i++)execute(reinterpret_cast<const uint8_t*>(handles[i]),0,budget);if(vt_fix_mask()&1)cpu_visible_flush();++stats.submissions;++submitted;if(sync_mode)complete_all();const uint64_t spent=timing_clock()-begin;perf.submit_cpu_ns+=spent;++chunk::guest_submits;chunk::guest_ns+=spent;chunk::guest_max_ns=std::max(chunk::guest_max_ns,spent);submit_chunk(spent);}
