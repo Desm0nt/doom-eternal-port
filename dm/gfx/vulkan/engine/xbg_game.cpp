@@ -1611,6 +1611,7 @@ void part_cut(int where){
 }
 // execute() command boundary: only with no pass open (a lazy clear keeps open_pass set, so it is never cut here).
 inline void part_check(){if(!open_pass.cmd && part_due())part_cut(0);}
+void stagesets_report(double f);
 void parts_report(double f){
     if(parts::mode<=0)return;const double c=double(parts::cuts),subs=double(perf.submits);
     xbg_logf("NVN PERF parts mode=%d every=%u per_frame=%.2f (before_pass %.2f, boundary %.2f, with_prologue %.2f) slot_submits=%.2f draws_per_cb=%.0f cut_us avg=%.1f ms_per_frame=%.3f late_mirror syncs=%.2f writes=%.1f capped=%.2f cbs=%llu unused_pending=%d",
@@ -1754,6 +1755,7 @@ void perf_frame(){
          chunk::guest_submits?chunk::guest_ns/1e6/double(chunk::guest_submits):0.0,chunk::guest_max_ns/1e6,busy,wall/f-busy,(unsigned long long)chunk::rebases,(unsigned long long)chunk::bad_spans);
      chunk::end_cuts=chunk::mid_cuts=chunk::not_ready=chunk::checks=chunk::busy_ticks=chunk::rebases=chunk::bad_spans=chunk::budget_short=chunk::open_short=chunk::mid_open=chunk::guest_submits=chunk::guest_ns=chunk::guest_max_ns=0;}
     parts_report(f);   // [ETERNAL nx2a] DM_GFX_PARTS
+    stagesets_report(f);   // [ETERNAL nx2a] DM_GFX_STAGE_SETS
     {char line[1024];int at=snprintf(line,sizeof(line),"NVN PERF pass_ends");
      for(int i=0;i<64 && at<int(sizeof(line))-24;i++)if(pass_end_by[i])at+=snprintf(line+at,sizeof(line)-at," op%d=%.1f",i,pass_end_by[i]/f);
      at+=snprintf(line+at,sizeof(line)-at," fb_hits=%.1f fb_creates=%.2f fb_live=%zu texel_binds=%.1f distinct=%.1f reused=%.1f resident=%zu/%zu hits=%.1f refresh=%.1f fallback=%.2f evict=%.2f occlusion=%.1f reports=%.1f samples=%.0f ops=%.1f/%.1f/%.1f pending=%zu pipe_fast=%.1f pass_fast=%.1f barriers",fb_hits/f,fb_creates/f,persistent_framebuffers.size(),texel_binds/f,texel_distinct/f,texel_reused/f,texel_resident[0].size(),texel_resident[1].size(),texel_hits/f,texel_refreshes/f,texel_fallbacks/f,texel_evictions/f,occlusion_queries_started/f,samples_reports/f,samples_reported/f,counter_ops[0]/f,counter_ops[1]/f,counter_ops[2]/f,pending_reports.size(),pipeline_fast_hits/f,pass_fast_hits/f);pipeline_fast_hits=0;pass_fast_hits=0;fb_hits=fb_creates=0;occlusion_queries_started=samples_reports=samples_reported=0;for(auto &c:counter_ops)c=0;texel_binds=texel_distinct=texel_reused=0;texel_hits=texel_refreshes=texel_fallbacks=texel_evictions=0;
@@ -7840,7 +7842,17 @@ VkStencilOpState stencil(bool back){VkStencilOpState s{};s.failOp=VkStencilOp((b
 // command-buffer begin reset it. files/gfx-no-bindcache disables.
 struct BindCache{VkCommandBuffer cmd=VK_NULL_HANDLE;VkPipeline pipe=VK_NULL_HANDLE;VkPipelineLayout layout=VK_NULL_HANDLE;VkDescriptorSet set=VK_NULL_HANDLE;
     uint32_t noff=UINT32_MAX,off[32]{};bool has_vp=false,has_sc=false;VkViewport vp{};VkRect2D sc{};VkBuffer vb[16]{};VkDeviceSize vbo[16]{};
-    VkBuffer ib=VK_NULL_HANDLE;VkDeviceSize ibo=0;VkIndexType it=VK_INDEX_TYPE_MAX_ENUM;};
+    VkBuffer ib=VK_NULL_HANDLE;VkDeviceSize ibo=0;VkIndexType it=VK_INDEX_TYPE_MAX_ENUM;
+    VkPipelineLayout bl=VK_NULL_HANDLE;VkDescriptorSet set1=VK_NULL_HANDLE;};   // [ETERNAL nx2a] DM_GFX_STAGE_SETS: the layout of the last set bind and the set 1 it left bound (any bind)
+// [ETERNAL nx2a] DM_GFX_STAGE_SETS (default 0; nx2android DM_VK_SETSPLIT, gfx_vk_exec.c, MIT). Stage 1 of per-stage descriptor sets: a draw rebinds only the
+// sets that changed. Today that is set 0 (the draw's own) against set 1 (the slot's bindless mirror): every set-0 change rebound both. Binding set 0 with the
+// same pipeline layout leaves set 1 bound (layouts compatible for set 0 disturb no higher set), so while bl and set1 match, set 0 is bound alone.
+// bl / set1 follow every graphics set bind (bind_cache keeps no layout when a draw has more than 32 dynamic offsets); a new command buffer resets them.
+// Stage 2 (one set per shader stage via a DescriptorSet rewrite of the modules, sets shared by identical stage layouts, per-stage memo) is not built: see the
+// port journal.
+namespace stagesets{int mode=-1;uint64_t kept=0,both=0;
+inline int on(){if(mode<0){const char *e=getenv("DM_GFX_STAGE_SETS");mode=e && *e?atoi(e):0;xbg_logf("NVN stage sets DM_GFX_STAGE_SETS=%d (1: rebind only the changed set; set 1 kept while its layout and mirror are the same)",mode);}return mode;}
+void report(double f){if(mode<=0)return;xbg_logf("NVN PERF stagesets mode=%d set0_only=%.1f both=%.1f (per frame)",mode,kept/f,both/f);kept=both=0;}}
 BindCache bind_cache;bool bind_cache_enabled=true;uint64_t binds_skipped=0;
 // Descriptor-set binds per frame (NVN PERF binds): how many, their dynamic offsets, and how many rebind the same set with new
 // offsets only.
@@ -7849,6 +7861,7 @@ uint64_t set_binds=0,set_bind_offsets=0,set_binds_offsets_only=0;
 // offset position does. A push-constant path for a uniform block that changes on every draw would need them few and fixed.
 uint64_t offset_changes[10]={},offset_changed_at[32]={};
 void bind_cache_reset(){bind_cache=BindCache{};}
+void stagesets_report(double f){stagesets::report(f);}
 // 顶点数量与全 viewport/scissor 不能证明几何覆盖所有像素（局部三角形也满足）。所以只在几何上证明了的时候才不读旧内容：
 // 与 Metal 侧（nvn_mtl.m 的 first_draw_covers）同一套条件与同一个纯函数 nvn_cover.h（单测 t_cover.c），位置从这次绘制
 // 实际交给 GPU 的顶点 / 索引快照里读。不成立就照旧 LOAD。
@@ -8383,6 +8396,7 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
 #ifdef DM_GAME_ETERNAL
          if(d.entry && d.entry->pool){sets[1]=bindless::slot_set();nsets=2;}   // [ETERNAL] set 1: the slot's bindless pool mirror
 #endif
+         if(stagesets::mode>0){if(nsets==2 && bc.bl==d.pipeline_layout && bc.set1==sets[1]){nsets=1;++stagesets::kept;}else{if(nsets==2)++stagesets::both;bc.set1=nsets==2?sets[1]:(bc.bl==d.pipeline_layout?bc.set1:VK_NULL_HANDLE);}bc.bl=d.pipeline_layout;}   // [ETERNAL nx2a] DM_GFX_STAGE_SETS
          vkrec::CmdBindDescriptorSets(c.command,VK_PIPELINE_BIND_POINT_GRAPHICS,d.pipeline_layout,0,nsets,sets,no,d.dynamic_offsets.data());}
         if(no<=32){bc.layout=d.pipeline_layout;bc.set=d.set;bc.noff=no;if(no)memcpy(bc.off,d.dynamic_offsets.data(),no*4);}else bc.noff=UINT32_MAX;}
      else ++binds_skipped;}
@@ -9404,6 +9418,7 @@ extern "C" int xbg_game_initialize(const xbg_game_config *c,char *error,size_t b
      chunk::max_ticks=properties.limits.timestampPeriod>0?uint64_t(1e9/properties.limits.timestampPeriod):0;
      {const char *pe=getenv("DM_GFX_PARTS"),*pd=getenv("DM_GFX_PART_DRAWS"),*pm=getenv("DM_GFX_PART_MAX");parts::mode=pe && *pe?std::max(0,atoi(pe)):0;   // [ETERNAL nx2a] see part_cut
       parts::every=pd && *pd?unsigned(std::max(8,atoi(pd))):128u;parts::max_parts=pm && *pm?unsigned(std::max(1,atoi(pm))):48u;parts::seen=0;parts::serial=UINT64_MAX;
+      stagesets::on();   // [ETERNAL nx2a] DM_GFX_STAGE_SETS, read with the other submission switches
       xbg_logf("NVN parts: DM_GFX_PARTS=%d every %u draws/dispatches, max %u a slot, bindless unused-while-pending=%d (0 off: one command buffer per slot, as before)",parts::mode,parts::every,parts::max_parts,int(&dm_vk_unused_pending && dm_vk_unused_pending));}
      chunk::acc_ns=chunk::seen_submits=chunk::seen_draws=chunk::t0=chunk::next_try=0;chunk::subs_ema=4;chunk::frame_serial=0;chunk::was_open=false;
      chunk::next_serial=chunk::last_end=chunk::busy_ticks=0;for(auto &sp:chunk::spans)sp=chunk::Span{};
