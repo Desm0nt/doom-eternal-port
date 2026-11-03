@@ -1836,7 +1836,8 @@ static void sleep_until_ns(uint64_t dl) {   // 单调时钟上的绝对时刻 | 
 // 4181 SaveIndicatorPanel entries and capped at 60 fps gives 0, which matches the ground truth), so uncapped is a semantically wrong way to run and must not be used as a criterion / cross-check / default. Unit tests set it directly with nvn_present_config
 static _Atomic int g_pa = -1; static int g_pa_k; static double g_pa_ema, g_pa_screen_hz; static unsigned g_pa_up; static uint64_t g_pa_last;
 static int pace_adapt_enabled(void) {
-    if (g_pa < 0) { const char *e = getenv("DM_PACE_ADAPT"); g_pa = e && *e == '1'; }
+    // [ETERNAL nx2a] DM_FRAME_PACING=1 (vulkan_present.cpp: display-timed presents that count real misses) turns the adaptive tier on unless DM_PACE_ADAPT says otherwise
+    if (g_pa < 0) { const char *e = getenv("DM_PACE_ADAPT"); if (e) g_pa = *e == '1'; else { const char *fp = getenv("DM_FRAME_PACING"); g_pa = fp && atoi(fp) > 0; } }
     return g_pa;
 }
 static double present_auto_hz(double screen_hz) {

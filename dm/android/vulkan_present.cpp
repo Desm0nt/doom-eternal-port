@@ -36,6 +36,7 @@ extern "C" void dm_pin_translator_start(void);   // [ETERNAL][cpu-pin] below: re
 // Frames that missed their display slot (more than 2 ms later than "previous desired time + period"); the adaptive present tier steps down / probes up by it
 static std::atomic<uint64_t> dm_present_late{0};
 extern "C" uint64_t dm_present_late_count(void){return dm_present_late.load(std::memory_order_relaxed);}
+extern "C" double xbg_recent_gpu_ms(void) __attribute__((weak));   // [ETERNAL nx2a] xbg_game.cpp: GPU ms a frame (the pacer's earliest-vsync estimate)
 namespace {
 std::mutex window_mutex;std::condition_variable window_cv;
 // Vulkan状态仅宿主线程使用；UI锁只保护窗口快照，不跨GPU等待。
@@ -43,6 +44,32 @@ std::mutex window_mutex;std::condition_variable window_cv;
 std::mutex render_mutex;
 ANativeWindow *desired=nullptr,*active=nullptr;uint64_t generation=0,active_generation=0;
 VkInstance instance;VkPhysicalDevice physical;VkDevice device;VkQueue queue;uint32_t family;
+// [ETERNAL nx2a] DM_FRAME_PACING (default 0; nx2android gfx_vk_present.c pace_desired, MIT): with VK_GOOGLE_display_timing every present carries a desired
+// present time. Without one a frame goes out at the first vsync after it is latched, so frames finished a little early or late alternate one- and two-vsync
+// holds (judder at a steady game rate). The time is the previous one plus the pacing period (dm_present_period: the tier hle_nvn.c picked), on the display's
+// vsync grid (anchored at a past frame's actual present time), half a vsync early so it cannot go out a vsync too soon. A frame that cannot make its slot
+// (now + GPU estimate + one vsync) moves the cadence to the first vsync it can make (a resync). Frames shown a vsync or more after their time count into
+// dm_present_late, the misses hle_nvn.c's adaptive tier (DM_PACE_ADAPT, which DM_FRAME_PACING=1 turns on when it is unset) steps 60 / 40 / 30 by.
+namespace pace{bool on=false;PFN_vkGetRefreshCycleDurationGOOGLE refresh_fn=nullptr;PFN_vkGetPastPresentationTimingGOOGLE past_fn=nullptr;
+uint64_t refresh=0,target=0,anchor=0,n=0,resyncs=0,slips=0,timed=0;uint32_t id=0;
+uint64_t mono(){timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return uint64_t(t.tv_sec)*1000000000ull+uint64_t(t.tv_nsec);}
+void reset(){refresh=target=anchor=0;}
+uint64_t snap(uint64_t t){const uint64_t r=refresh,a=anchor;if(t<=a)return a-(a-t)/r*r;return a+(t-a+r-1)/r*r;}   // the first vsync at or after t on the grid through the anchor
+uint64_t desired(VkSwapchainKHR sc,double period){   // 0: no time for this present
+    if(!on || !sc)return 0;
+    if(!refresh || n%120==0){VkRefreshCycleDurationGOOGLE rc{};const uint64_t was=refresh;if(refresh_fn(device,sc,&rc)==VK_SUCCESS && rc.refreshDuration>1000000)refresh=rc.refreshDuration;
+        if(refresh && refresh!=was){__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","Frame pacing: display refresh %.3f ms",refresh/1e6);target=0;}}
+    VkPastPresentationTimingGOOGLE pt[16];uint32_t np=16;
+    if(past_fn(device,sc,&np,pt)>=0)for(uint32_t i=0;i<np;i++){if(pt[i].actualPresentTime>anchor)anchor=pt[i].actualPresentTime;
+        if(pt[i].desiredPresentTime && refresh && pt[i].actualPresentTime>pt[i].desiredPresentTime+refresh){++slips;dm_present_late.fetch_add(1,std::memory_order_relaxed);}}   // a vsync or more after its own time
+    if(++n%600==0)__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","Frame pacing: %llu presents, %llu timed, %llu resyncs, %llu shown a vsync or more late (cumulative), refresh %.3f ms period %.2f ms",
+        (unsigned long long)n,(unsigned long long)timed,(unsigned long long)resyncs,(unsigned long long)slips,refresh/1e6,period*1e3);
+    if(!refresh || !anchor || period<=0){target=0;return 0;}
+    const double g=xbg_recent_gpu_ms?xbg_recent_gpu_ms():-1;const uint64_t gpu=uint64_t((g>4?g:4)*1e6)+3000000ull,now=mono();
+    uint64_t t=target?snap(target+uint64_t(period*1e9)-refresh/2):0;
+    if(t<now+gpu+refresh){if(target)++resyncs;t=snap(now+gpu+refresh*3/2);}   // restart half a vsync further out than the earliest: room for the jitter
+    target=t;++timed;return t-refresh/2;
+}}
 VkSurfaceKHR surface;VkSwapchainKHR swapchain;VkFormat swap_format;VkExtent2D extent;
 VkSurfaceTransformFlagBitsKHR created_transform;VkExtent2D created_surface_extent;
 // 无旋转 blit 由系统合成器旋转；记录属性以免 SUBOPTIMAL 触发逐帧重建。
@@ -305,7 +332,8 @@ int create_surface(){
     VkResult r=vkCreateAndroidSurfaceKHR(instance,&ci,nullptr,&surface);if(r)return r;
     if(!device)return 0;VkBool32 supported=VK_FALSE;r=vkGetPhysicalDeviceSurfaceSupportKHR(physical,family,surface,&supported);if(r||!supported)return r?r:VK_ERROR_FEATURE_NOT_PRESENT;return 0;
 }
-int create_swap(){
+int create_swap(){pace::reset();   // [ETERNAL nx2a] DM_FRAME_PACING: a new swapchain has no timing history
+    
     VkSurfaceCapabilitiesKHR cap;VkResult r=vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical,surface,&cap);if(r)return r;
     if(!(cap.supportedUsageFlags&VK_IMAGE_USAGE_TRANSFER_DST_BIT))return VK_ERROR_FORMAT_NOT_SUPPORTED;
     if(!(cap.supportedTransforms&VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR))return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -556,6 +584,8 @@ int present(void*,void*,VkImage source,VkFormat source_format,uint32_t width,uin
 #ifdef DM_GAME_DOOM
     dm_aperf_present(active,frame_rate_vote);   // ADPF work report + display rate vote (perf_android.c)
 #endif
+    VkPresentTimeGOOGLE ptm{};VkPresentTimesInfoGOOGLE pti{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE};   // [ETERNAL nx2a] DM_FRAME_PACING: the desired time of this present (0: none)
+    if(pace::on){ptm.presentID=++pace::id;ptm.desiredPresentTime=pace::desired(swapchain,dm_present_period());pti.swapchainCount=1;pti.pTimes=&ptm;pti.pNext=pi.pNext;pi.pNext=&pti;}
     XTRACE_BEGIN("dm-queue-present");VkResult pr=vkQueuePresentKHR(queue,&pi);XTRACE_END();
     // 呈现失败时先排空，拆除路径要求队列空闲。
     // Drain a failed present before teardown, which requires an idle queue.
@@ -651,6 +681,10 @@ extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t byte
     if(indirect_count)dext.push_back(VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME);
     // [DOOM] format lists keep UBWC compression on images that need a second view format (xbg_game.cpp upgrade_mutable)
     if(format_list){dext.push_back(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);dm_vk_format_list=1;}
+    // [ETERNAL nx2a] DM_FRAME_PACING=1: VK_GOOGLE_display_timing (namespace pace). Off unless asked for: the device as before.
+    {const char *e=getenv("DM_FRAME_PACING");const bool want=e && atoi(e)>0;bool has=false;for(auto &x:available)if(!strcmp(x.extensionName,VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME))has=true;
+     if(want && has){dext.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);pace::on=true;}
+     if(want)__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","DM_FRAME_PACING=1: VK_GOOGLE_display_timing listed=%d -> %s",int(has),pace::on?"desired present times":"not available, presents as before");}
     // [DOOM] zero-copy guest memory imports AHardwareBuffer pages as buffer memory (xbg_game.cpp zc)
     if(ahb && foreign){dext.push_back(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);dext.push_back(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);}
 #ifdef DM_GAME_ETERNAL
@@ -700,6 +734,7 @@ extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t byte
         unsigned(features.features.shaderSampledImageArrayDynamicIndexing),unsigned(di.descriptorBindingUpdateUnusedWhilePending),dm_vk_unused_pending,ok?"enabled":"off (bindless shaders are skipped)");}
 #endif
     float priority=1;VkDeviceQueueCreateInfo qc{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};qc.queueFamilyIndex=family;qc.queueCount=1;qc.pQueuePriorities=&priority;VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};dc.pNext=&draw;dc.pEnabledFeatures=&features.features;dc.queueCreateInfoCount=1;dc.pQueueCreateInfos=&qc;dc.enabledExtensionCount=uint32_t(dext.size());dc.ppEnabledExtensionNames=dext.data();if((r=vkCreateDevice(physical,&dc,nullptr,&device)))return fail("vkCreateDevice",r);vkGetDeviceQueue(device,family,0,&queue);
+    if(pace::on){pace::refresh_fn=(PFN_vkGetRefreshCycleDurationGOOGLE)vkGetDeviceProcAddr(device,"vkGetRefreshCycleDurationGOOGLE");pace::past_fn=(PFN_vkGetPastPresentationTimingGOOGLE)vkGetDeviceProcAddr(device,"vkGetPastPresentationTimingGOOGLE");if(!pace::refresh_fn || !pace::past_fn)pace::on=false;}   // [ETERNAL nx2a] DM_FRAME_PACING
     for(;;){
         wait_window();
         if(!surface||window_changed()){
