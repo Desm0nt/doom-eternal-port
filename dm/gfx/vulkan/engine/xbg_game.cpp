@@ -2853,6 +2853,9 @@ void resolve_slot_writebacks(const void *slot){
 }
 void write_report(const PendingReport &r){
     uint64_t samples=0;auto e=epochs.find(r.epoch);if(e!=epochs.end()){e->second.advance_known();samples=e->second.prefix(r.count);}
+    // [ETERNAL] DM_GFX_OCC_ALL_VISIBLE=1 (diagnostic): every query counts 1024 samples, so the game sees every proxy (objects and light volumes) as visible.
+    static const bool occ_all=[]{const char *e=getenv("DM_GFX_OCC_ALL_VISIBLE");const bool on=e && atoi(e)!=0;if(on)xbg_logf("NVN DM_GFX_OCC_ALL_VISIBLE=1: samples reports = 1024 per query");return on;}();
+    if(occ_all)samples=uint64_t(r.count)*1024u;
     uint64_t value=r.ts_value;if(timestamp_bits<64)value&=(uint64_t(1)<<timestamp_bits)-1;
     if(r.type==NVN_COUNTER_TYPE_SAMPLES_PASSED){++samples_reports;samples_reported+=samples;}
     NVNcounterData result{};result.counter=r.type==NVN_COUNTER_TYPE_SAMPLES_PASSED?samples:0;result.timestamp=uint64_t(double(value)*properties.limits.timestampPeriod*384.0/625.0);   // NVN 614.4 MHz ticks
