@@ -5188,7 +5188,7 @@ const std::array<Shader*,6> &program_shaders(const prog_t *prog){
 // [ETERNAL async] DM_GFX_ASYNC_PIPE 0x2: a program bound while a shader of it is still building on a prep / warm thread (or nothing knew it: requested now,
 // ahead of the hints) is held here instead of loaded; draws left out while apipe::state_ok allows, else (and for a dispatch, a rebind of other stages,
 // a pending program whose shaders are all ready) resolve_pending_prog loads it as the bind would have (taking the prebuilt shaders, waiting only for one in flight).
-struct PendingProg{bool on=false;prog_t prog{};int32_t stages=0;std::string keys[6];} pending_prog;
+struct PendingProg{bool on=false;prog_t prog{};int32_t stages=0;std::string keys[6];uint64_t since=0,since_serial=0;} pending_prog;   // since: the present the program (since_serial) was first held at (30 presents at most)
 bool program_pending(const prog_t *prog){
     if(!(apipe::on()&2) || !warm::sh_on || !prog->serial || program_cache.count(prog->serial))return false;   // no prebuilt shaders: nothing would ever build it
     bool pend=false;for(auto &k:pending_prog.keys)k.clear();
@@ -5196,7 +5196,8 @@ bool program_pending(const prog_t *prog){
         const int st=warm::prep_state(key);if(st==1 || st==2)continue;if(st<0){warm::request(key);++apipe::shader_requests;}pend=true;pending_prog.keys[i]=key;}
     return pend;
 }
-bool pending_ready(){for(auto &k:pending_prog.keys)if(!k.empty() && warm::prep_state(k)==0)return false;return true;}   // nothing of it is still building
+bool pending_ready(){if(stats.presents.load(std::memory_order_relaxed)>pending_prog.since+30)return true;   // a prep thread that never got to it: load it here
+    for(auto &k:pending_prog.keys)if(!k.empty()){const int st=warm::prep_state(k);if(st==0 || st<0)return false;}return true;}   // every shader of it ready (or failed: load_shader reports it); -1 = requested, not started yet
 void resolve_pending_prog(){
     if(!pending_prog.on)return;pending_prog.on=false;++apipe::pending_resolved;const prog_t *prog=&pending_prog.prog;const std::array<Shader*,6> &loaded=program_shaders(prog);missing_program=false;
     for(unsigned i=0;i<prog->nstage && i<6;i++){Shader *s=loaded[i];if(!s){missing_program=true;continue;}if(pending_prog.stages&(1u<<nvn_stage[s->stage]))state.shader[s->stage]=s;}
@@ -9754,7 +9755,7 @@ void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
         case OP_BIND_PROGRAM:{CPU_SCOPE(Program);auto a=payload<p_bind_program>(p,n);need(!a.prog || a.prog->nstage<=6,"Invalid bound program");
             if(pending_prog.on){if(a.prog && !(pending_prog.stages&~a.stages))pending_prog.on=false;else resolve_pending_prog();}   // [ETERNAL async] replaced whole, or its other stages must stay
             for(unsigned st=0;st<6;st++)if(a.stages&(1u<<nvn_stage[st]))state.shader[st]=nullptr;if(!a.prog)break;
-            if(program_pending(a.prog)){pending_prog.on=true;pending_prog.prog=*a.prog;pending_prog.stages=a.stages;missing_program=false;break;}   // [ETERNAL async] DM_GFX_ASYNC_PIPE 0x2
+            if(program_pending(a.prog)){if(pending_prog.since_serial!=a.prog->serial){pending_prog.since_serial=a.prog->serial;pending_prog.since=stats.presents.load(std::memory_order_relaxed);}pending_prog.on=true;pending_prog.prog=*a.prog;pending_prog.stages=a.stages;missing_program=false;break;}   // [ETERNAL async] DM_GFX_ASYNC_PIPE 0x2
             const std::array<Shader*,6> &loaded=program_shaders(a.prog);missing_program=false;for(unsigned i=0;i<a.prog->nstage;i++){Shader *s=loaded[i];if(!s){missing_program=true;continue;}if(a.stages&(1u<<nvn_stage[s->stage]))state.shader[s->stage]=s;}break;}
         case OP_BIND_STATE:{auto a=payload<p_bind_state>(p,n);switch(a.kind){case 0:{blend_st b;memcpy(&b,a.bytes,sizeof(b));state.blend[b.target]=b;break;}case 1:memcpy(&state.color,a.bytes,sizeof(state.color));break;case 2:memcpy(&state.mask,a.bytes,sizeof(state.mask));break;case 3:memcpy(&state.ms,a.bytes,sizeof(state.ms));break;case 4:memcpy(&state.poly,a.bytes,sizeof(state.poly));break;case 5:memcpy(&state.ds,a.bytes,sizeof(state.ds));break;default:xbg_fatalf("Unknown NVN state object %d",a.kind);}break;}
         case OP_BIND_VATTR:{auto a=variable_payload<p_bind_vattr>(p,n);need(a.first==0 && a.n>=0 && a.n<=16 && n>=offsetof(p_bind_vattr,st)+size_t(a.n)*4,"Invalid vertex attribute record");need(xbg_vertex_attributes_replace(state.attrib,reinterpret_cast<const uint32_t*>(a.st),a.n)==0,"Invalid vertex attribute replacement");break;}
