@@ -5192,7 +5192,13 @@ NVNbufferRange ubo_storage(unsigned ns,const xbg_shader_binding &b,const char *k
     if(!pool_end){how="no-pool";++ssbo_null;}
     else if(lighting_bytes){r.address=a;r.size=lighting_bytes;how="lighting-bins";++ssbo_from_ubo;}
     else if(has_size && sz && sz<=limit && a+sz<=pool_end){r.address=a;r.size=sz;how="ubo-size";++ssbo_from_ubo;}
-    else{r.address=a;r.size=std::min<uint64_t>(std::min<uint64_t>(pool_end-a,limit),cap);how="pool-rest";++ssbo_from_pool;}
+    else{r.address=a;r.size=std::min<uint64_t>(std::min<uint64_t>(pool_end-a,limit),cap);how="pool-rest";++ssbo_from_pool;
+        // [ETERNAL] On the Switch an SSBO is a bare GPU address: the shader may touch anything mapped after it, there is no size. When the address lies in a
+        // zero-copy chunk the binding is a view of guest memory (no copy), so it gets the rest of that chunk (Switch semantics) instead of the 256 KiB cap:
+        // the light binning (05bbbb93 -> 035b70bc -> 4d47d50a) indexes 1280 x 256-byte tile masks = 320 KiB from such addresses and lost the tail.
+        // DM_GFX_SSBO_ZC_WHOLE=0: the old cap everywhere.
+        static const int zc_whole=[]{const char *e=getenv("DM_GFX_SSBO_ZC_WHOLE");const int v=e?atoi(e):1;xbg_logf("NVN DM_GFX_SSBO_ZC_WHOLE=%d (pool-rest SSBOs in zero-copy memory span their chunk)",v);return v;}();
+        if(zc_whole && r.size<pool_end-a)if(zc::Chunk *c=zc::find(a,1)){const uint64_t room=std::min<uint64_t>(std::min<uint64_t>(c->lo+c->n-a,pool_end-a),limit);if(room>r.size){r.size=room;how="pool-rest-zc";}}}
     if(r.size && !guest_ok(r.address,r.size)){const uint64_t av=mtl_addr_avail(r.address);if(av)r.size=std::min<uint64_t>(r.size,av);else{r={};how="unmapped";++ssbo_null;}}   // keep the live prefix   // `pools` lags the game thread's unmaps
     static uint64_t lighting_logged=0;
     const unsigned lighting_index=b.slot==0x502a8?0:b.slot==0x502aa?1:b.slot==0x502e4?2:b.slot==0x502e6?3:b.slot==0x5029e?4:b.slot==0x502a0?5:
