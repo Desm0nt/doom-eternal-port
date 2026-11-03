@@ -4338,7 +4338,7 @@ std::unique_ptr<Shader> make_shader(const std::string &key,bool strict,ShaderTim
         if(p->gs_gate_slot<0)xbg_logf("NVN GS pass-through gate shader=%s: no match (stays a geometry shader)",key.c_str());}
     // gfx-shader-reuse：预热线程已改写过这个着色器时直接取用；2 时照样改写，与取来的逐字比对。
     // gfx-shader-reuse: take the warm-up threads' rewrite of this shader when there is one; with 2, rewrite as well and compare word by word.
-    std::vector<uint32_t> reused;const bool have_reused=(shader_reuse || (h.stage==5 && warm::compute_reuse)) && !ab_off("shreuse") && warm::take_rewritten(key,reused);   // [ETERNAL] compute: DM_GFX_WARM_COMPUTE_REUSE
+    std::vector<uint32_t> reused;const bool have_reused=(shader_reuse || (h.stage==5 && warm::compute_reuse)) && (!strict || !ab_off("shreuse")) && warm::take_rewritten(key,reused);   // [ETERNAL] compute: DM_GFX_WARM_COMPUTE_REUSE; [warmlibs] ab state is the translation thread's (an A/B on shreuse turns the prebuilds off, warm::start)
     if(!have_reused || shader_reuse==2){quad_rewrite(words,h.stage,key.c_str(),loader);warp_rewrite(words,h.stage,key.c_str(),loader);tidy_rewrite(words);bda_rewrite(words,p->bindings,key.c_str(),loader);
         if(have_reused && reused!=words){++shader_reuse_mismatches;xbg_logf("NVN shader reuse MISMATCH %s stage=%u words=%zu/%zu",key.c_str(),h.stage,reused.size(),words.size());}}
     else words.swap(reused);
@@ -4360,14 +4360,14 @@ std::unique_ptr<Shader> make_shader(const std::string &key,bool strict,ShaderTim
     if(no_psize && h.stage==0){std::vector<uint32_t> o;if(xbg_spirv_strip_pointsize(words.data(),words.size(),o)){VkShaderModuleCreateInfo cn{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};cn.codeSize=o.size()*4;cn.pCode=o.data();VkShaderModule m{};if(vkCreateShaderModule(cfg.device,&cn,nullptr,&m)==VK_SUCCESS){p->module_np=m;gp_psize.fetch_add(1,std::memory_order_relaxed);}}}
     tm.t4=timing_clock();tm.words=words.size();tm.reused=have_reused;return p;
 }
-namespace warm{bool take_prepared(const std::string &key,std::unique_ptr<Shader> &out,uint64_t &waited);void record_shader(const std::string &key);bool shader_ab();}
+namespace warm{bool take_prepared(const std::string &key,std::unique_ptr<Shader> &out,uint64_t &waited);void record_shader(const std::string &key);}
 // [ETERNAL warmlibs] A shader the warm threads prebuilt is taken whole (waiting only while one of them is building it); any other is
 // built here as before and, when no list record names it yet, recorded so the next boot prebuilds it. Only the loads built or
 // waited for here count in hud::shaders (the long-frame "着色器库"): a ready one costs a map move.
 Shader *load_shader(const void *control){
     std::string key=control_key(control);auto found=shaders.find(key);if(found!=shaders.end())return found->second.get();
     const uint64_t load_t0=timing_clock();std::unique_ptr<Shader> p;ShaderTimes tm;uint64_t waited=0;
-    const bool pre=!warm::shader_ab() && warm::take_prepared(key,p,waited);
+    const bool pre=warm::take_prepared(key,p,waited);
     if(!pre){p=make_shader(key,true,tm);if(!p)return nullptr;warm::record_shader(key);}
     warm::register_module(p->module,key);if(p->module_np)warm::register_module(p->module_np,key+"!np");
     Shader *out=p.get();const uint32_t stage=p->stage;shaders.emplace(key,std::move(p));++stats.shader_loads;const uint64_t load_t4=timing_clock();
@@ -4507,6 +4507,7 @@ bool compute_on=true,compute_reuse=true;uint64_t cs_hits=0,cs_creates=0,cs_creat
 // without this treat it as an unparsable record, warm_failed). Same object either way (make_shader), so on by default.
 bool sh_on=true;uint64_t sh_hits=0,sh_waits=0,sh_wait_ns=0,sh_sync=0,sh_recorded=0;std::atomic<uint64_t> sh_built{0},sh_failed{0},sh_build_ns{0};
 std::unordered_set<std::string> shader_known;   // under mu: base shader keys some list record names (load_shader records the others)
+std::vector<std::string> sh_pending;void emit_shaders();   // translation thread: keys loaded here, shader-only records written at the next flush
 struct Prep{int state=0;std::unique_ptr<Shader> sh;};   // 0 building, 1 ready, 2 failed / taken / claimed by the translation thread
 std::mutex pmu;std::condition_variable pcv;std::unordered_map<std::string,Prep> prepared;   // pmu: never held while building
 std::string base_key(const std::string &k){return k.size()>3 && !k.compare(k.size()-3,3,"!np")?k.substr(0,k.size()-3):k;}
@@ -4529,10 +4530,10 @@ void record_cs(const VkComputePipelineCreateInfo &ci,const XbgPipelineKey &key){
     put(key.count);pending.insert(pending.end(),bytes.begin(),bytes.end());
     if(++cs_recorded<=96)xbg_logf("NVN warm list +compute %s (%llu new compute records this run)",k.c_str(),(unsigned long long)cs_recorded);
 }
-void flush(){if(pending.empty())return;FILE *f=fopen(list_path().c_str(),"ab");if(!f)return;bool ok=fwrite(pending.data(),1,pending.size(),f)==pending.size();ok=fclose(f)==0&&ok;if(ok){static unsigned told=0;if(told++<32)xbg_logf("NVN warm list appended bytes=%zu",pending.size());pending.clear();}}
+void flush(){emit_shaders();if(pending.empty())return;FILE *f=fopen(list_path().c_str(),"ab");if(!f)return;bool ok=fwrite(pending.data(),1,pending.size(),f)==pending.size();ok=fclose(f)==0&&ok;if(ok){static unsigned told=0;if(told++<32)xbg_logf("NVN warm list appended bytes=%zu",pending.size());pending.clear();}}
 // [ETERNAL] The list was written only from save_pipeline_cache (needs a pipeline that compiled >= 2 ms): records of pipelines the driver
 // cache answered quickly, and every compute record, stayed in memory and were lost when the app was force-stopped. Every 60 presents now.
-void tick(uint64_t presents){if(pending.empty() || presents<flush_frame+60)return;flush_frame=presents;flush();}
+void tick(uint64_t presents){if((pending.empty() && sh_pending.empty()) || presents<flush_frame+60)return;flush_frame=presents;flush();}
 // gfx-shader-reuse：预热改写好的 SPIR-V，按着色器键留到 load_shader 取走（取走即删）；没用到的随 shutdown 释放。
 // gfx-shader-reuse: SPIR-V the warm-up rewrote, kept by shader key until load_shader takes it (taking removes it); unused entries
 // are freed at shutdown.
@@ -4552,14 +4553,17 @@ bool take_prepared(const std::string &key,std::unique_ptr<Shader> &out,uint64_t 
     Prep &p=it->second;if(p.state==0){const uint64_t t0=timing_clock();pcv.wait(l,[&]{return p.state!=0;});waited=std::max<uint64_t>(1,timing_clock()-t0);}
     if(p.state!=1 || !p.sh)return false;out=std::move(p.sh);p.state=2;return true;
 }
-bool shader_ab(){return ab_period>0 && !strcmp(ab_target,"shreuse");}   // gfx-ab-toggle on shader reuse: measure the loads as they were
 // A shader loaded on the translation thread that no list record names (its pipelines were not cacheable or not built yet): a
-// shader-only record, so the next boot prebuilds it. Translation thread only, like record() (pending).
-void record_shader(const std::string &key){
-    if(!sh_on)return;{std::lock_guard<std::mutex> l(mu);if(!shader_known.insert(key).second)return;}const uint64_t id=fnv(key);
-    auto put=[](uint32_t v){for(int i=0;i<4;i++)pending.push_back(uint8_t(v>>(8*i)));};
-    put(0x57504c58);put(1);put(uint32_t(key.size()));pending.insert(pending.end(),key.begin(),key.end());put(3);put(3);put(uint32_t(id));put(uint32_t(id>>32));
-    if(++sh_recorded<=64)xbg_logf("NVN warm list +shader %s (%llu shader-only records this run)",key.c_str(),(unsigned long long)sh_recorded);
+// shader-only record, so the next boot prebuilds it. Decided at the next list flush, not at the load: the load comes just before
+// record() of its first pipeline, and an early record would duplicate that one (the next boot would rewrite the shader twice and
+// park a rewritten copy nobody takes). Translation thread only, like record() (pending).
+void record_shader(const std::string &key){if(sh_on)sh_pending.push_back(key);}
+void emit_shaders(){
+    for(const std::string &key:sh_pending){{std::lock_guard<std::mutex> l(mu);if(!shader_known.insert(key).second)continue;}const uint64_t id=fnv(key);
+        auto put=[](uint32_t v){for(int i=0;i<4;i++)pending.push_back(uint8_t(v>>(8*i)));};
+        put(0x57504c58);put(1);put(uint32_t(key.size()));pending.insert(pending.end(),key.begin(),key.end());put(3);put(3);put(uint32_t(id));put(uint32_t(id>>32));
+        if(++sh_recorded<=64)xbg_logf("NVN warm list +shader %s (%llu shader-only records this run)",key.c_str(),(unsigned long long)sh_recorded);}
+    sh_pending.clear();
 }
 VkShaderModule load_module(const std::string &key){
     {std::lock_guard<std::mutex> l(mu);auto it=modules.find(key);if(it!=modules.end())return it->second;}
@@ -4739,7 +4743,13 @@ void seed(){
 void start(){
     {const char *e=getenv("DM_GFX_WARM_COMPUTE");compute_on=e?atoi(e)!=0:true;e=getenv("DM_GFX_WARM_COMPUTE_REUSE");compute_reuse=compute_on && (e?atoi(e)!=0:true);
      xbg_logf("NVN warm-up compute pipelines DM_GFX_WARM_COMPUTE=%d DM_GFX_WARM_COMPUTE_REUSE=%d",int(compute_on),int(compute_reuse));
-     e=getenv("DM_GFX_WARM_SHADERS");sh_on=e?atoi(e)!=0:true;xbg_logf("NVN warm-up prebuilt shaders DM_GFX_WARM_SHADERS=%d (0: every first use loads its shader on the translation thread)",int(sh_on));}
+     e=getenv("DM_GFX_WARM_SHADERS");sh_on=e?atoi(e)!=0:true;
+     // [ETERNAL warmlibs] gfx-ab-toggle on shreuse measures the loads with and without the warm-up's SPIR-V: no prebuilds then. Read here from the
+     // markers (ab_period / ab_target are set after warm::start, and the warm threads must not read the per-frame ab state).
+     bool ab_sh=false;{std::string d=list_path();d.resize(d.find_last_of('/')==std::string::npos?0:d.find_last_of('/'));int per=0;char tg[16]={0};
+      if(FILE *m=fopen((d+"/gfx-ab-toggle").c_str(),"rb")){if(fscanf(m,"%d",&per)!=1)per=0;fclose(m);}if(FILE *t=fopen((d+"/gfx-ab-target").c_str(),"rb")){if(fscanf(t,"%15s",tg)!=1)tg[0]=0;fclose(t);}
+      ab_sh=per>0 && !strcmp(tg,"shreuse");if(ab_sh)sh_on=false;}
+     xbg_logf("NVN warm-up prebuilt shaders DM_GFX_WARM_SHADERS=%d%s (0: every first use loads its shader on the translation thread)",int(sh_on),ab_sh?" (off: gfx-ab-toggle on shreuse)":"");}
     seed();
     FILE *f=fopen(list_path().c_str(),"rb");if(f){fseek(f,0,SEEK_END);long n=ftell(f);rewind(f);std::vector<uint8_t> b(n>0 && n<(64l<<20)?size_t(n):0);bool ok=b.empty() || fread(b.data(),1,b.size(),f)==b.size();fclose(f);
         size_t i=0;auto get=[&](uint32_t &v){if(i+4>b.size())return false;memcpy(&v,b.data()+i,4);i+=4;return true;};
@@ -4755,7 +4765,7 @@ void start(){
 }
 void shutdown(){{std::lock_guard<std::mutex> l(mu);stop=true;}async_cv.notify_all();for(auto &t:threads)if(t.joinable())t.join();threads.clear();if(async_thread.joinable())async_thread.join();std::lock_guard<std::mutex> l(mu);async_q.clear();async_pending.clear();async_failed.clear();
     for(auto &p:ready)vkDestroyPipeline(cfg.device,p.second,nullptr);ready.clear();for(auto &p:layouts)vkDestroyPipelineLayout(cfg.device,p.second,nullptr);layouts.clear();for(auto s:set_layouts)vkDestroyDescriptorSetLayout(cfg.device,s,nullptr);set_layouts.clear();
-    for(auto &p:passes)vkDestroyRenderPass(cfg.device,p.second,nullptr);passes.clear();for(auto &m:modules)vkDestroyShaderModule(cfg.device,m.second,nullptr);modules.clear();ids.clear();id_keys.clear();recs.clear();known.clear();rewritten.clear();shader_known.clear();{std::lock_guard<std::mutex> pl(pmu);prepared.clear();}}
+    for(auto &p:passes)vkDestroyRenderPass(cfg.device,p.second,nullptr);passes.clear();for(auto &m:modules)vkDestroyShaderModule(cfg.device,m.second,nullptr);modules.clear();ids.clear();id_keys.clear();recs.clear();known.clear();rewritten.clear();shader_known.clear();sh_pending.clear();{std::lock_guard<std::mutex> pl(pmu);prepared.clear();}}
 bool take(const std::string &bytes,VkPipeline &out){std::lock_guard<std::mutex> l(mu);auto it=ready.find(bytes);if(it==ready.end())return false;out=it->second;ready.erase(it);return true;}
 }
 // Diagnostic (marker gfx-pipe-stats, with the warm-up off): the driver's statistics of each pipeline as it is created, and
