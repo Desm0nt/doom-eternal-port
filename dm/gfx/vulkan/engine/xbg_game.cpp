@@ -7363,6 +7363,7 @@ void report(double f){if(mode<=0)return;
 } // namespace memogen
 void memogen_clear(){for(auto &r:memogen::table)r=memogen::Rec{};memogen::checking=false;}
 int in_descriptors=0;   // [ETERNAL] a submission inside descriptors() invalidates its Descriptors / memo iterators: logged in submit_slots, handled by desc_abandon
+namespace stagesets{extern int mode;extern size_t seg[5];void potential(const std::vector<uint64_t> &key,bool ok,Shader *const *sh);}   // [ETERNAL nx2b] defined with the bind cache
 void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc{InDesc(){
 #ifdef DM_GAME_ETERNAL
         if(!in_descriptors){desc_serial0=slot_serial;desc_abandoned=false;desc_chained.clear();}   // [ETERNAL] desc_abandon's reference point
@@ -7390,7 +7391,7 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
         for(unsigned st=0;st<5;st++){key.push_back(uint64_t(uintptr_t(state.shader[st])));if(tags)ktag.push_back(0);}
         key.push_back(state.texture_pool.pool?uint64_t(uintptr_t(state.texture_pool.pool->mem)):0);key.push_back(uint64_t(state.texture_pool.off));key.push_back(uint64_t(state.texture_pool.n));if(tags)ktag.insert(ktag.end(),3,1);
         key.push_back(state.sampler_pool.pool?uint64_t(uintptr_t(state.sampler_pool.pool->mem)):0);key.push_back(uint64_t(state.sampler_pool.off));if(tags)ktag.insert(ktag.end(),2,1);
-        for(unsigned st=0;st<5 && ok;st++)if(state.shader[st]){Shader &shader=*state.shader[st];unsigned ns=nvn_stage[st];
+        for(unsigned st=0;st<5 && ok;st++)if(state.shader[st]){Shader &shader=*state.shader[st];unsigned ns=nvn_stage[st];if(stagesets::mode==2)stagesets::seg[st]=key.size();   /* [ETERNAL nx2b] */
             for(auto &b:shader.bindings){
                 // Texel view 属于 slot，退休时销毁；memo 不追踪其快照或生命周期，不能保留旧 set。
                 // Slot retirement destroys texel views; memo tracks neither their snapshots nor lifetime, so exclude both kinds.
@@ -7426,6 +7427,7 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
                 }
                 if(!ok)break;
             }}
+        if(stagesets::mode==2)stagesets::potential(key,ok,state.shader);   // [ETERNAL nx2b] DM_GFX_STAGE_SETS=2: what per-stage sets would keep
         if(memogen::mode>0)memogen::end(ok,key,dyn_ubos,bl_key,bl_ssbo,mrec);}   // [ETERNAL nx2a] the walk's record (or its verify)
         if(ok){memo_check_epoch();auto hit=desc_memo.end();if(bl_key)++memo_bl[0];
             if(mrec && mrec->it_gen==memo_mod_gen && mrec->it_slot==slot_index){hit=mrec->it;++memogen::iter_hits;}   // [ETERNAL nx2a] DM_GFX_MEMO_GEN: this key found that entry and the memo has not changed since
@@ -8106,9 +8108,24 @@ struct BindCache{VkCommandBuffer cmd=VK_NULL_HANDLE;VkPipeline pipe=VK_NULL_HAND
 // bl / set1 follow every graphics set bind (bind_cache keeps no layout when a draw has more than 32 dynamic offsets); a new command buffer resets them.
 // Stage 2 (one set per shader stage via a DescriptorSet rewrite of the modules, sets shared by identical stage layouts, per-stage memo) is not built: see the
 // port journal.
+// [ETERNAL nx2b] DM_GFX_STAGE_SETS=2: stage 1 plus a measurement of what stage 2 (a set per shader stage) would keep. Stage 2 itself is not built: one set layout,
+// pipeline layout and update template per shader tuple (layout_cache), the warm list's layout words, set 1 = the bindless mirror hard-wired in every rewritten
+// module (bindless::rewrite) and the BDA pointer blocks would all change, and nothing on the phone says it pays (the whole-set memo already hits ~96%). So first
+// the number: on the descriptor walk (graphics, memo key built from the bindings), the key is cut per stage; for every draw whose whole key differs from the previous
+// draw's, a stage whose own part (with its shader) is unchanged would have kept its set (NVN PERF stagesets-potential: changed / vs_same / gs_same / ps_same).
 namespace stagesets{int mode=-1;uint64_t kept=0,both=0;
+size_t seg[5]={};uint64_t prev[5]={},prev_all=0,changed=0,same[5]={},walks=0;
+void potential(const std::vector<uint64_t> &key,bool ok,Shader *const *sh){
+    if(!ok)return;++walks;auto h=[&](size_t a,size_t b,uint64_t salt){uint64_t x=1469598103934665603ull^salt;for(size_t i=a;i<b && i<key.size();i++)x=(x^key[i])*1099511628211ull;return x;};
+    const uint64_t all=h(0,key.size(),0);uint64_t cur[5]={};
+    for(unsigned st=0;st<5;st++)if(sh[st]){size_t end=key.size();for(unsigned n=st+1;n<5;n++)if(sh[n]){end=seg[n];break;}cur[st]=h(seg[st],end,uint64_t(uintptr_t(sh[st])));}
+    if(all!=prev_all){++changed;for(unsigned st=0;st<5;st++)if(sh[st] && cur[st]==prev[st])++same[st];}
+    prev_all=all;memcpy(prev,cur,sizeof prev);
+}
 inline int on(){if(mode<0){const char *e=getenv("DM_GFX_STAGE_SETS");mode=e && *e?atoi(e):0;xbg_logf("NVN stage sets DM_GFX_STAGE_SETS=%d (1: rebind only the changed set; set 1 kept while its layout and mirror are the same)",mode);}return mode;}
-void report(double f){if(mode<=0)return;xbg_logf("NVN PERF stagesets mode=%d set0_only=%.1f both=%.1f (per frame)",mode,kept/f,both/f);kept=both=0;}}
+void report(double f){if(mode<=0)return;xbg_logf("NVN PERF stagesets mode=%d set0_only=%.1f both=%.1f (per frame)",mode,kept/f,both/f);kept=both=0;
+    if(mode==2){xbg_logf("NVN PERF stagesets-potential per_frame walks=%.1f changed=%.1f vs_same=%.1f tcs_same=%.1f tes_same=%.1f gs_same=%.1f ps_same=%.1f (a per-stage set would be kept for *_same)",walks/f,changed/f,same[0]/f,same[1]/f,same[2]/f,same[3]/f,same[4]/f);
+        walks=changed=0;for(auto &x:same)x=0;}}}
 BindCache bind_cache;bool bind_cache_enabled=true;uint64_t binds_skipped=0;
 // Descriptor-set binds per frame (NVN PERF binds): how many, their dynamic offsets, and how many rebind the same set with new
 // offsets only.
