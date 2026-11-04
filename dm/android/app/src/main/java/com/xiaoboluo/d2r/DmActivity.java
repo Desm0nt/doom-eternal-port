@@ -70,6 +70,10 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
     static native void nativeQuit();
     static native int nativeOpmode();
     static native void nativeSetOpmode(int mode);
+    // [ETERNAL ui2] dynamic resolution live, as DOOM 2016's gear (hle_eternal_ui.c): the game's rs_enable (-1 not known yet) and the DRS target fps
+    static native int nativeGetDrs();
+    static native boolean nativeSetDrs(boolean on);
+    static native void nativeSetDrsFps(int fps);
     static final String FRONT_DATA_DIR = "DOOM Eternal Mobile";   // Download/<this>: the player's data folder; save exports go to its saves/
     private FrontMenu front;
     private SaveTransfer saves;
@@ -294,6 +298,8 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
     static final String[] LOOK_LABELS = {"0.6", "0.8", "1.0", "1.3", "1.7"};
     static final float[] DEADZONES = {0f, 0.08f, 0.15f, 0.25f};
     static final String[] DEADZONE_LABELS = {"Нет", "Малая", "Средняя", "Большая"};
+    static final int[] DRS_FPS = {30, 45, 60};   // [ETERNAL ui2] DRS target (DM_DOOM_DRS_FPS, as DOOM 2016's r6 option)
+    static final int DRS_FPS_DEFAULT = 60;
     static int nearest(float[] v, float x) { int b = 0; for (int i = 1; i < v.length; i++) if (Math.abs(v[i] - x) < Math.abs(v[b] - x)) b = i; return b; }
 
     private SharedPreferences doomPrefs() { return getSharedPreferences("doom_graphics", MODE_PRIVATE); }
@@ -303,6 +309,7 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
         try {
             if (p.getInt("front_opmode", 1) == 0) Os.setenv("DM_OPMODE", "0", true);   // [front] the pause menu's handheld pick (docked = the default, unset)
             if (p.getBoolean("drs", false)) Os.setenv("DM_DOOM_DRS", "1", true); else Os.unsetenv("DM_DOOM_DRS");
+            Os.setenv("DM_DOOM_DRS_FPS", String.valueOf(p.getInt("drs_fps", DRS_FPS_DEFAULT)), true);   // [ETERNAL ui2] used while the DRS is on
             int res = p.getInt("res", 0);
             if (res > 0 && res < RES_FRACTIONS.length) Os.setenv("DM_DOOM_RES", String.valueOf(RES_FRACTIONS[res]), true); else Os.unsetenv("DM_DOOM_RES");
             int sh = p.getInt("sharpen", 0);
@@ -366,7 +373,16 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
         runOnUiThread(() -> {
             SharedPreferences p = doomPrefs();
             LinearLayout box = new LinearLayout(this); box.setOrientation(LinearLayout.VERTICAL); box.setPadding(48, 24, 48, 0);
-            CheckBox drs = new CheckBox(this); drs.setText("Динамическое разрешение DOOM (снижает 3D при нагрузке)"); drs.setChecked(p.getBoolean("drs", false)); box.addView(drs);
+            // [ETERNAL ui2] dynamic resolution: switched live (nativeSetDrs), its target fps shown while ticked (nativeSetDrsFps), both kept for the next start
+            int drsNow = -1; try { if (libraryLoaded) drsNow = nativeGetDrs(); } catch (Throwable t) { android.util.Log.e("dm", "nativeGetDrs: " + t); }
+            CheckBox drs = new CheckBox(this); drs.setText("Динамическое разрешение (снижает 3D при нагрузке, сразу)"); drs.setChecked(drsNow >= 0 ? drsNow == 1 : p.getBoolean("drs", false)); box.addView(drs);
+            TextView drsFpsL = new TextView(this); drsFpsL.setText("Цель динамического разрешения, кадров/с:"); drsFpsL.setPadding(0, 12, 0, 0); box.addView(drsFpsL);
+            RadioGroup drsFps = new RadioGroup(this); drsFps.setOrientation(RadioGroup.HORIZONTAL);
+            for (int i = 0; i < DRS_FPS.length; i++) { RadioButton r = new RadioButton(this); r.setText(String.valueOf(DRS_FPS[i])); r.setId(9500 + i); drsFps.addView(r); }
+            { int at = DRS_FPS.length - 1; for (int i = 0; i < DRS_FPS.length; i++) if (DRS_FPS[i] == p.getInt("drs_fps", DRS_FPS_DEFAULT)) at = i; drsFps.check(9500 + at); }
+            box.addView(drsFps);
+            Runnable drsFpsShow = () -> { int v = drs.isChecked() ? android.view.View.VISIBLE : android.view.View.GONE; drsFpsL.setVisibility(v); drsFps.setVisibility(v); };
+            drsFpsShow.run(); drs.setOnCheckedChangeListener((b, c) -> drsFpsShow.run());
             // Vulkan driver: the system one, or any adrenotools package found under Download/<DATA_DIR>/drivers/<name>/ (one folder
             // per package, e.g. Turnip builds for different Adreno generations), labelled with the name from its meta.json.
             TextView drvL = new TextView(this); drvL.setText("Драйвер Vulkan (со следующего запуска):"); drvL.setPadding(0, 24, 0, 0); box.addView(drvL);
@@ -416,6 +432,10 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
                     getSharedPreferences("doom_controls", MODE_PRIVATE).edit().putBoolean("fps", fps.isChecked()).putFloat("look", LOOK_GAINS[Math.min(li, LOOK_GAINS.length - 1)])
                         .putFloat("move_dz", DEADZONES[Math.min(di, DEADZONES.length - 1)]).apply();
                     if (doomPad != null) doomPad.reloadSettings();
+                    int fpsPick = DRS_FPS[Math.min(Math.max(0, drsFps.getCheckedRadioButtonId() - 9500), DRS_FPS.length - 1)];
+                    p.edit().putInt("drs_fps", fpsPick).apply();
+                    if (libraryLoaded && started) try { nativeSetDrsFps(fpsPick); nativeSetDrs(drs.isChecked()); android.util.Log.i("dm", "[java] DRS " + (drs.isChecked() ? "on, target " + fpsPick + " fps" : "off")); }
+                        catch (Throwable t) { android.util.Log.e("dm", "nativeSetDrs: " + t); }
                 })
                 .setNegativeButton("Отмена", null).show();
         });

@@ -447,3 +447,10 @@ void dm_hold_quit(void);
 JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeQuit(JNIEnv *env, jclass cls) { (void)env; (void)cls; LOG("[java] the app ends (pause menu)"); dm_hold_quit(); }
 JNIEXPORT jint JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeOpmode(JNIEnv *env, jclass cls) { (void)env; (void)cls; return dm_opmode(); }
 JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeSetOpmode(JNIEnv *env, jclass cls, jint m) { (void)env; (void)cls; dm_set_opmode(m ? 1 : 0); }
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL ui2] The gear's dynamic resolution, live (hle_eternal_ui.c), with DOOM 2016's names: rs_enable (-1 = not known yet), set, target fps.
+int dm_eternal_drs_get(void); int dm_eternal_drs_set(int on); void dm_eternal_drs_fps(int fps);
+JNIEXPORT jint JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeGetDrs(JNIEnv *env, jclass cls) { (void)env; (void)cls; return dm_eternal_drs_get(); }
+JNIEXPORT jboolean JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeSetDrs(JNIEnv *env, jclass cls, jboolean on) { (void)env; (void)cls; return dm_eternal_drs_set(on ? 1 : 0) ? JNI_TRUE : JNI_FALSE; }
+JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeSetDrsFps(JNIEnv *env, jclass cls, jint fps) { (void)env; (void)cls; dm_eternal_drs_fps(fps); }
+#endif
