@@ -2392,7 +2392,25 @@ NVN_NOPROTO(nvnWindowSetNumActiveTextures, void, NVNwindow *w, int n) {   // all
 NVN_NOPROTO(nvnWindowBuilderSetNumActiveTextures, void, NVNwindowBuilder *b, int n) { (void)b; (void)n; }
 
 // ReportValue = write `v` to `addr` when the GPU reaches this point: an in-stream event in WRITE mode.
+// [ETERNAL ui2] NVN's ReportValue writes a 16-byte report: the value, then the GPU timestamp at +8 (a semaphore release with timestamp).
+// Eternal's dynamic resolution takes its GPU time from such pairs (main+0x3289898 / 0x328cd70: ReportValue 0x10 at the frame's start,
+// 0 at its end; main+0x3288cb4: (end+8 - start+8) x 1.6667 ns), exactly as DOOM 2016 (its 0x1c71310) -- and we wrote only the value, so
+// the DRS saw a GPU time of 0 and never lowered the resolution. DM_GFX_REPORT_VALUE_TS (default 1 in Eternal) records it as a timestamp
+// counter report carrying the value (xbg_game.cpp: counter = value, timestamp on the DRS busy clock, DM_GFX_TS_BUSY).
+static int report_value_ts(void) {
+    static int on = -1;
+#ifdef DM_GAME_ETERNAL
+    if (on < 0) { const char *e = getenv("DM_GFX_REPORT_VALUE_TS"); on = !(e && *e == '0'); LOG("[nvn] ReportValue %s (DM_GFX_REPORT_VALUE_TS)", on ? "with the GPU timestamp at +8" : "value only"); }
+#else
+    if (on < 0) { const char *e = getenv("DM_GFX_REPORT_VALUE_TS"); on = e && *e == '1'; }
+#endif
+    return on;
+}
 NVN(nvnCommandBufferReportValue, void, NVNcommandBuffer *c, uint32_t v, NVNbufferAddress addr) {
+    if (report_value_ts()) {
+        uint8_t *q = cmd_alloc(CB(c), 32); put_hdr(q, OP_REPORT_COUNTER, 32); uint64_t tt = NVN_COUNTER_TYPE_TIMESTAMP, a = addr, vv = (uint64_t)v | 1ull << 63;
+        memcpy(q + 8, &tt, 8); memcpy(q + 16, &a, 8); memcpy(q + 24, &vv, 8); return;
+    }
     uint8_t *p = cmd_alloc(CB(c), 24); put_hdr(p, OP_SIGNAL_EVENT, 24);
     uint64_t a = addr; uint32_t mm = NVN_EVENT_SIGNAL_MODE_WRITE;
     memcpy(p + 8, &a, 8); memcpy(p + 16, &mm, 4); memcpy(p + 20, &v, 4);

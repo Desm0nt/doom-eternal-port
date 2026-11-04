@@ -63,17 +63,30 @@ static void cv_set(int i, float v) { uint8_t *p = cv(i); if (p) { *(int32_t *)(p
 
 // ---- resolution policy, live with the operation mode
 void dm_eternal_res_policy(float *forced, int *drs_on);   // hle_args.c
+// [ETERNAL ui2] The gear's DRS checkbox, live as DOOM 2016's (JNI nativeGetDrs / nativeSetDrs / nativeSetDrsFps): -1 = the boot policy.
+static _Atomic int g_drs_want = -1, g_drs_fps = -1;
+int dm_eternal_drs_get(void) { return cv(CV_RS_ENABLE) ? cv_i(CV_RS_ENABLE, 0) != 0 : -1; }
+int dm_eternal_drs_set(int on) { atomic_store(&g_drs_want, on != 0); return 1; }
+void dm_eternal_drs_fps(int fps) { atomic_store(&g_drs_fps, fps); }
 static void res_sync(void) {
-    static int last_mode = -1, said; static float last_w = -1;
+    static int last_mode = -1, last_drs = -1; static float last_w = -1;
     float forced; int drs; dm_eternal_res_policy(&forced, &drs);
-    if (forced > 0 || drs) { if (!said++) LOG("[res] %s: the scale is not changed with the operation mode", forced > 0 ? "a fixed 3D scale was picked" : "the game's DRS is on"); return; }
-    int m = dm_opmode(); if (m == last_mode && last_w >= 0) return;
-    uint8_t *p = cv(CV_RS_FORCE); if (!p) return;   // not constructed yet: next frame
+    int want = atomic_load(&g_drs_want);
+    if (want >= 0) {   // the gear switched the DRS: rs_enable follows (re-applied when the game rewrites it)
+        drs = want;
+        if (cv(CV_RS_ENABLE) && cv_i(CV_RS_ENABLE, -1) != want) { cv_set(CV_RS_ENABLE, (float)want); LOG("[drs] gear: rs_enable -> %d", want); }
+    }
+    int m = dm_opmode();
+    if (m == last_mode && drs == last_drs && last_w >= 0) return;
+    if (!cv(CV_RS_FORCE)) return;   // not constructed yet: next frame
     static float hh = -1; if (hh < 0) { const char *e = getenv("DM_ETERNAL_HANDHELD_RES"); hh = e && *e ? (float)atof(e) : 0.72f; if (hh < 0) hh = 0; if (hh > 1) hh = 1; }
-    float w = m ? 0 : hh;   // 0 = not forced: rs_enable 0 renders 1.0
+    // DOOM 2016's rule: DRS on -> no fixed scale (the DRS decides inside the mode's limits); off -> the fixed scale, else 1.0 docked /
+    // the handheld budget handheld (0 = not forced: with rs_enable 0 the game renders 1.0)
+    float w = drs ? 0 : forced > 0 ? forced : m ? 0 : hh;
     cv_set(CV_RS_FORCE, w);
-    LOG("[res] operation mode %s: 3D scale %s (rs_forceResolution %.2f)", m ? "docked" : "handheld", w > 0 ? "fixed at the handheld budget" : "1.0 (full)", w);
-    last_mode = m; last_w = w;
+    LOG("[res] %s, %s: rs_forceResolution %.2f (%s)", m ? "docked" : "handheld", drs ? "DRS on" : "DRS off", w,
+        drs ? "the DRS decides" : w > 0 ? (forced > 0 ? "the picked fixed scale" : "the handheld budget") : "full 1.0");
+    last_mode = m; last_drs = drs; last_w = w;
 }
 
 // ---- aim assist gates
@@ -145,7 +158,8 @@ void dm_eternal_npad_hook(void) {
 // counter report timestamps exclude GPU idle between our submissions -- 2016's "our GPU time" fed to the controller).
 // DM_DOOM_DRS_FPS=0: the game's thresholds (a 30 fps target).
 static void drs_target(void) {
-    static int fps = -1; if (fps < 0) { const char *e = getenv("DM_DOOM_DRS_FPS"); fps = e && *e ? atoi(e) : 60; if (fps && (fps < 20 || fps > 120)) fps = 60; }
+    static int fps0 = -1; if (fps0 < 0) { const char *e = getenv("DM_DOOM_DRS_FPS"); fps0 = e && *e ? atoi(e) : 60; if (fps0 && (fps0 < 20 || fps0 > 120)) fps0 = 60; }
+    int fps = atomic_load(&g_drs_fps); if (fps < 0) fps = fps0; else if (fps && (fps < 20 || fps > 120)) fps = 60;
     if (!fps || cv_i(CV_RS_ENABLE, 0) == 0 || !cv(CV_RS_DROP_TH) || !base_ok()) return;
     float budget = *(const float *)(g_b + 0x65b149c); if (!(budget > 5 && budget < 200)) return;
     float drop = 1000.0f / fps / budget, raise = drop * 0.945f;
