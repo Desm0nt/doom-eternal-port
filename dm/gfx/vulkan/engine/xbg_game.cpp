@@ -698,6 +698,9 @@ void full_barrier(VkCommandBuffer cmd);void end_open_pass(int line=__builtin_LIN
 // ends the pass first begins it the old way, begin + vkCmdClearAttachments (lazy_clear_flush from end_open_pass). Turnip turns LRZ off for a pass with
 // vkCmdClearAttachments at draw 0 and for the later LOAD passes on that depth image. lazy_clear_flush is defined after begin_pass.
 bool lazy_clear_on=false,lazy_pending=false;void lazy_clear_flush();uint64_t gp_lazy_folded=0,gp_lazy_flushed=0,gp_lazy_appended=0,gp_clear_att=0;std::atomic<uint64_t> gp_canon{0},gp_canon_merges{0},gp_f2i{0},gp_psize{0},gp_nan_sat_kept{0};
+#define XBG_GSYNC_EARLY
+#include "xbg_gsync.h"   // [ETERNAL gpu] G3/G4 switches and counters (DM_GFX_RP_DEPS / _DISPATCH_RUNS / _CLEAR_OUTSIDE / _PASS_GMEM)
+#undef XBG_GSYNC_EARLY
 // [ETERNAL light-flicker] Lighting flickers between wrong and correct (docs/PERF_RESEARCH item "light flicker"). Two env switches, both default 0, one startup log line:
 //   DM_FLK_DIAG=1    one "NVN FLK" line every 300 presents (+ a "NVN FLK zc-ubo" line, see zcubo) that tells which hypothesis holds: size_changes / set_changes = the frame's
 //                    render-target sizes move between frames (dynamic resolution; history and light buffers sampled at another scale), passes_unbar / disp_unbar = render passes and
@@ -1528,8 +1531,8 @@ void begin_occlusion_query(VkCommandBuffer cmd,VkQueryPool pool,uint32_t index){
     need(!open_occlusion.cmd,"Nested occlusion query");
     vkrec::CmdBeginQuery(cmd,pool,index,VK_QUERY_CONTROL_PRECISE_BIT);open_occlusion={cmd,pool,index};++occlusion_queries_started;
 }
-void end_open_pass(int line){if(open_pass.cmd){if(lazy_pending)lazy_clear_flush();++pass_end_lines[line];end_occlusion_query();vkrec::CmdEndRenderPass(open_pass.cmd);if(open_pass.depth_attached && !open_pass.depth_used){++depth_idle_passes;pass_prof_depth_idle(open_pass.cmd);}pass_prof_end(open_pass.cmd,line);crumbs::mark(open_pass.cmd,crumbs::PASS);open_pass=OpenPass{};++pass_end_by[cur_op<64?cur_op:63];}}
-void full_barrier(VkCommandBuffer cmd){storage_unbarriered=false;storage_dirty.clear();VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};b.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT;b.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;vkrec::CmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,1,&b,0,nullptr,0,nullptr);barrier_seq=write_seq;++barrier_by[cur_op<64?cur_op:63];}
+void end_open_pass(int line){if(open_pass.cmd){if(lazy_pending){if(gsync::clear_outside_try()){open_pass=OpenPass{};return;}lazy_clear_flush();}++pass_end_lines[line];end_occlusion_query();gsync::on_end(open_pass.cmd,open_pass.framebuffer,open_pass.draws,open_pass.depth_attached);vkrec::CmdEndRenderPass(open_pass.cmd);if(open_pass.depth_attached && !open_pass.depth_used){++depth_idle_passes;pass_prof_depth_idle(open_pass.cmd);}pass_prof_end(open_pass.cmd,line);crumbs::mark(open_pass.cmd,crumbs::PASS);open_pass=OpenPass{};++pass_end_by[cur_op<64?cur_op:63];}}
+void full_barrier(VkCommandBuffer cmd){gsync::barrier_note();storage_unbarriered=false;storage_dirty.clear();VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};b.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT;b.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;vkrec::CmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,1,&b,0,nullptr,0,nullptr);barrier_seq=write_seq;++barrier_by[cur_op<64?cur_op:63];}
 struct PerfCounts{size_t pipelines,layouts,samplers,passes,images,host_segments,host_bytes;};
 PerfCounts perf_counts();
 struct Perf {
@@ -2027,6 +2030,7 @@ void perf_frame(){
      for(int i=0;i<64 && at<int(sizeof(line))-24;i++)if(barrier_by[i])at+=snprintf(line+at,sizeof(line)-at," op%d=%.1f",i,barrier_by[i]/f);
      if(at<int(sizeof(line))-24)at+=snprintf(line+at,sizeof(line)-at," depth_idle=%.1f",depth_idle_passes/f);
      xbg_logf("%s",line);for(int i=0;i<64;i++)pass_end_by[i]=barrier_by[i]=0;depth_idle_passes=0;}
+    gsync::report(f);   // [ETERNAL gpu] NVN PERF gpu-sync
     cthread::report(f);   // [ETERNAL nx2a] DM_GFX_COMPLETION_THREAD
     xbg_logf("NVN PERF cleanup_ms_per_frame queries=%.2f writebacks=%.2f(%.1fMB) views=%.2f retire=%.2f arena_pools=%.2f",cleanup_ns[0]/1e6/f,cleanup_ns[1]/1e6/f,writeback_bytes/1048576.0/f,cleanup_ns[2]/1e6/f,cleanup_ns[3]/1e6/f,cleanup_ns[4]/1e6/f);for(auto &c:cleanup_ns)c=0;writeback_bytes=0;
     xbg_logf("NVN PERF xview views=%.2f races=%.2f guarded=%.2f guarded_kb=%.1f",xviews/f,xview_races/f,xview_guarded/f,xview_guarded_bytes/1024.0/f);xviews=xview_races=xview_guarded=xview_guarded_bytes=0;
@@ -3182,8 +3186,9 @@ struct Commands {
     // lazy_barriers [ETERNAL gpu-sync, DM_GFX_DISPATCH_LAZY=2 buffer-only dispatches]: the pass still ends (a dispatch cannot run inside
     // one) but no full barrier is recorded; the caller orders hazards like a draw (storage_unbarriered / view_writeback).
     explicit Commands(bool is_draw=false,int line=__builtin_LINE(),bool lazy_barriers=false):draw(is_draw),lazy(lazy_barriers){Slot &s=recording_slot();command=s.cmd;++perf.ops;++s.ops;
+        if(gsync::post_pending){gsync::post_pending=false;end_open_pass(line);full_barrier(command);++gsync::disp_flushed;}   // [ETERNAL gpu] DM_GFX_DISPATCH_RUNS: a run of dispatches ends here
         if(!draw){end_open_pass(line);if(!lazy)full_barrier(command);}}
-    void finish(){if(!draw){end_open_pass();if(!lazy)full_barrier(command);}}
+    void finish(){if(!draw){++gsync::work;end_open_pass();if(!lazy)full_barrier(command);}}
 };
 VkFormat format(int f) {
     static const VkFormat table[]={VK_FORMAT_UNDEFINED,
@@ -3469,7 +3474,7 @@ void prepare_read(Image &im,VkCommandBuffer cmd,int storage=-1){
        && (!open_pass.depth_written || !open_pass.color_targets) && !open_pass.dirty_begin && im.storage_write<=barrier_seq){
         // "Only farther than the truth" fails when the read texels are not the ones being written (atlas tile -> atlas tile copy):
         // mode 2 falls through to the pass break once this pass has written depth (see depth_feedback_mode).
-        if(!(open_pass.depth_written && depth_feedback_mode()==2)){++depth_feedback_reads;return;}
+        if(!(open_pass.depth_written && depth_feedback_mode()==2)){++depth_feedback_reads;gsync::cur_veto=true;return;}
         static unsigned n=0;if(n++<16)xbg_logf("NVN depth-feedback break (DM_GFX_DEPTH_FEEDBACK=2) serial=%llu fmt=%#x %ux%u frame=%llu",(unsigned long long)im.source.serial,im.source.d.format,im.width,im.height,(unsigned long long)stats.presents.load());}
     if(im.layout!=VK_IMAGE_LAYOUT_GENERAL || written || in_open){
         if(open_pass.cmd){unsigned why=(im.layout!=VK_IMAGE_LAYOUT_GENERAL)|written<<1|in_open<<2;++read_break_why[why&7];
@@ -3477,7 +3482,7 @@ void prepare_read(Image &im,VkCommandBuffer cmd,int storage=-1){
         end_open_pass();if(im.layout!=VK_IMAGE_LAYOUT_GENERAL)im.transition(cmd,VK_IMAGE_LAYOUT_GENERAL);full_barrier(cmd);
     }
 }
-void mark_storage_images(){for(Image *im:storage_images_bound){im->storage_write=++write_seq;im->storage_dirty=true;}storage_images_bound.clear();}
+void mark_storage_images(){if(open_pass.cmd && !storage_images_bound.empty())gsync::cur_veto=true;for(Image *im:storage_images_bound){im->storage_write=++write_seq;im->storage_dirty=true;}storage_images_bound.clear();}
 void prepare_attachment(Image &im,VkCommandBuffer cmd){
     bool in_open=open_pass.cmd && std::find(open_pass.images.begin(),open_pass.images.end(),&im)!=open_pass.images.end();
     if(im.layout!=VK_IMAGE_LAYOUT_GENERAL && !in_open){end_open_pass();im.transition(cmd,VK_IMAGE_LAYOUT_GENERAL);}
@@ -8684,6 +8689,7 @@ void memo_store(Descriptors &out,const std::vector<uint64_t> &key,uint32_t smask
 struct Pass {
     const PipelineDefinition *definition=nullptr;
     VkRenderPass pass{},pass_noload{};VkFramebuffer framebuffer{};uint32_t width{},height{},color_slots{};VkSampleCountFlagBits samples=VK_SAMPLE_COUNT_1_BIT;ImageList images;
+    uint8_t att_level[9]{};uint16_t att_layer[9]{};VkFormat att_fmt[9]{};   // [ETERNAL gpu] per attachment (images order): view mip, base layer, view format (DM_GFX_CLEAR_OUTSIDE)
 };
 // Draws inside the open pass with unchanged render-target state get the same Pass: non-draw ops end the pass, so nothing
 // else touched its attachments since. Only the attachments' write marks are refreshed (as prepare_attachment does).
@@ -8698,8 +8704,11 @@ uint64_t noload_passes=0;bool noload_enabled=false;
 // [ETERNAL gpu-ports, from DOOM 2016 r3] DM_GFX_LAZY_CLEAR state (functions after begin_pass): the pending pass, its clears, the attachment index of each color
 // slot; create info of cached render passes and their load-op twins.
 struct LazyClear{Pass pass;std::vector<VkClearAttachment> clears;uint8_t slot_att[8]{};uint32_t colors=0;bool depth=false;} lzc;
-struct LazyInfo{std::vector<VkAttachmentDescription> desc;std::vector<VkAttachmentReference> colors;VkAttachmentReference depth{VK_ATTACHMENT_UNUSED,VK_IMAGE_LAYOUT_GENERAL};VkSubpassDependency dep[2]{};};
+struct LazyInfo{std::vector<VkAttachmentDescription> desc;std::vector<VkAttachmentReference> colors;VkAttachmentReference depth{VK_ATTACHMENT_UNUSED,VK_IMAGE_LAYOUT_GENERAL};VkSubpassDependency dep[3]{};uint32_t ndep=2;};
 std::unordered_map<VkRenderPass,LazyInfo> lazy_info;std::map<std::pair<VkRenderPass,uint32_t>,VkRenderPass> lazy_twins;
+#define XBG_GSYNC_LATE
+#include "xbg_gsync.h"   // [ETERNAL gpu] rp_deps_make, lean_pre, on_end, clear_outside_try, dispatch_pre / _post, report
+#undef XBG_GSYNC_LATE
 struct RenderPassEntry {VkRenderPass pass{},noload{};PipelineDefinition definition;};
 std::map<std::vector<uint32_t>,RenderPassEntry> render_pass_cache;
 void clear_render_pass_cache(){for(auto &tw:lazy_twins)if(tw.second)vkDestroyRenderPass(cfg.device,tw.second,nullptr);lazy_twins.clear();lazy_info.clear();lazy_pending=false;for(auto &r:render_pass_cache){vkDestroyRenderPass(cfg.device,r.second.pass,nullptr);if(r.second.noload)vkDestroyRenderPass(cfg.device,r.second.noload,nullptr);}render_pass_cache.clear();pipeline_fast.clear();pipe_memo_valid=false;}
@@ -8741,23 +8750,25 @@ bool create_pass(Pass &p,Commands &c,int clear_color=-1,bool clear_depth=false,b
         Image &im=get_image(targets[slot],false);const view_t *view=selected[slot];
         need((slot==8)==(im.aspects!=VK_IMAGE_ASPECT_COLOR_BIT),"Color/depth attachment role mismatches texture aspects");
         if(c.draw)prepare_attachment(im,c.command);else im.transition(c.command,VK_IMAGE_LAYOUT_GENERAL);VkAttachmentDescription a{};a.format=im.view_format(view);a.samples=im.samples;a.loadOp=VK_ATTACHMENT_LOAD_OP_LOAD;a.storeOp=VK_ATTACHMENT_STORE_OP_STORE;a.stencilLoadOp=VK_ATTACHMENT_LOAD_OP_LOAD;a.stencilStoreOp=VK_ATTACHMENT_STORE_OP_STORE;a.initialLayout=a.finalLayout=VK_IMAGE_LAYOUT_GENERAL;
-        uint32_t index=descriptions.size();descriptions.push_back(a);views.push_back(im.view(view,true));p.images.push_back(&im);im.gpu_written=true,provenance_write(im,__LINE__);
+        uint32_t index=descriptions.size();descriptions.push_back(a);views.push_back(im.view(view,true));p.images.push_back(&im);if(index<9){uint32_t vb,vn,vl,vls;im.view_range(view,vb,vn,vl,vls);p.att_level[index]=uint8_t(vb);p.att_layer[index]=uint16_t(vl);p.att_fmt[index]=a.format;}im.gpu_written=true,provenance_write(im,__LINE__);
         if(slot==8)depth.attachment=index;else colors[slot].attachment=index;
     }
     p.color_slots=colors.size();VkSubpassDescription sub{};sub.pipelineBindPoint=VK_PIPELINE_BIND_POINT_GRAPHICS;sub.colorAttachmentCount=colors.size();sub.pColorAttachments=colors.data();sub.pDepthStencilAttachment=depth.attachment!=VK_ATTACHMENT_UNUSED?&depth:nullptr;
     VkSubpassDependency dep[2]{};dep[0]={VK_SUBPASS_EXTERNAL,0,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,VK_ACCESS_MEMORY_WRITE_BIT,VK_ACCESS_COLOR_ATTACHMENT_READ_BIT|VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,0};dep[1]={0,VK_SUBPASS_EXTERNAL,VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT,0};
     VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};rp.attachmentCount=descriptions.size();rp.pAttachments=descriptions.data();rp.subpassCount=1;rp.pSubpasses=&sub;rp.dependencyCount=2;rp.pDependencies=dep;
+    // [ETERNAL gpu] DM_GFX_RP_DEPS / DM_GFX_PASS_GMEM: the pass is created with crp's dependencies; the key (pipelines, warm list) keeps rp's
+    VkSubpassDependency cdep[3];VkRenderPassCreateInfo crp=rp;crp.dependencyCount=gsync::rp_deps_make(dep,depth.attachment!=VK_ATTACHMENT_UNUSED,cdep);crp.pDependencies=cdep;
     {XbgPipelineKey key;bool valid=xbg_renderpass_key(key,rp);
         if(valid && key.valid){static std::vector<uint32_t> words;words.assign(key.words,key.words+key.count);auto it=render_pass_cache.find(words);
-            if(it==render_pass_cache.end()){RenderPassEntry e;VK(vkCreateRenderPass(cfg.device,&rp,nullptr,&e.pass));e.definition.assign(key,true);
-                if(lazy_clear_on){LazyInfo &li=lazy_info[e.pass];li.desc.assign(descriptions.begin(),descriptions.end());li.colors.assign(colors.begin(),colors.end());li.depth=depth;li.dep[0]=dep[0];li.dep[1]=dep[1];}   // [ETERNAL gpu-ports] lazy_twin
+            if(it==render_pass_cache.end()){RenderPassEntry e;VK(vkCreateRenderPass(cfg.device,&crp,nullptr,&e.pass));e.definition.assign(key,true);
+                if(lazy_clear_on){LazyInfo &li=lazy_info[e.pass];li.desc.assign(descriptions.begin(),descriptions.end());li.colors.assign(colors.begin(),colors.end());li.depth=depth;li.ndep=crp.dependencyCount;for(uint32_t k=0;k<li.ndep;k++)li.dep[k]=cdep[k];}   // [ETERNAL gpu-ports] lazy_twin
                 if(noload_enabled && p.samples==VK_SAMPLE_COUNT_1_BIT){std::vector<VkAttachmentDescription> nl(descriptions.begin(),descriptions.end());bool any=false;
                     for(size_t k=0;k<nl.size() && k<p.images.size();k++)if(p.images[k]->aspects==VK_IMAGE_ASPECT_COLOR_BIT){nl[k].loadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE;any=true;}
-                    if(any){VkRenderPassCreateInfo r2=rp;r2.pAttachments=nl.data();VK(vkCreateRenderPass(cfg.device,&r2,nullptr,&e.noload));}}
+                    if(any){VkRenderPassCreateInfo r2=crp;r2.pAttachments=nl.data();VK(vkCreateRenderPass(cfg.device,&r2,nullptr,&e.noload));}}
                 it=render_pass_cache.emplace(words,std::move(e)).first;}
             p.pass=it->second.pass;p.pass_noload=it->second.noload;p.definition=&it->second.definition;
         }
-        else{VK(vkCreateRenderPass(cfg.device,&rp,nullptr,&p.pass));VkRenderPass rpass=p.pass;retire_handle([rpass]{vkDestroyRenderPass(cfg.device,rpass,nullptr);});static PipelineDefinition invalid;p.definition=&invalid;}
+        else{VK(vkCreateRenderPass(cfg.device,&crp,nullptr,&p.pass));VkRenderPass rpass=p.pass;retire_handle([rpass]{vkDestroyRenderPass(cfg.device,rpass,nullptr);});static PipelineDefinition invalid;p.definition=&invalid;}
     }
     Slot &slot=recording_slot();static std::vector<uint64_t> fb_key;fb_key.assign({uint64_t(p.pass),p.width,p.height});for(auto v:views)fb_key.push_back(uint64_t(v));
     // Cached render passes live until shutdown, so their framebuffers can outlive the frame; they go with the first of their
@@ -8814,7 +8825,7 @@ void lrz_touch_before(const Pass &p,VkCommandBuffer cmd){
     if(lrz_prev_serial && lrz_prev_serial!=dim->source.serial){auto it=images.find(lrz_prev_serial);if(it!=images.end() && lrz_touch_image(*it->second,cmd))++lrz_touches;}
     lrz_prev_serial=dim->source.serial;
 }
-void begin_pass(Pass &p,Commands &c){flk::on_pass(p.width,p.height);if(flk::barrier>0 && storage_unbarriered){full_barrier(c.command);++flk::flushes;}lrz_touch_before(p,c.command);pass_prof_begin(p,c.command);VkRenderPassBeginInfo b{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};b.renderPass=p.pass;b.framebuffer=p.framebuffer;b.renderArea.extent={p.width,p.height};vkrec::CmdBeginRenderPass(c.command,&b,VK_SUBPASS_CONTENTS_INLINE);}
+void begin_pass(Pass &p,Commands &c){flk::on_pass(p.width,p.height);if(flk::barrier>0 && storage_unbarriered){full_barrier(c.command);++flk::flushes;}lrz_touch_before(p,c.command);gsync::lean_pre(p,c.command);gsync::on_begin(p.framebuffer,p.width,p.height);pass_prof_begin(p,c.command);VkRenderPassBeginInfo b{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};b.renderPass=p.pass;b.framebuffer=p.framebuffer;b.renderArea.extent={p.width,p.height};vkrec::CmdBeginRenderPass(c.command,&b,VK_SUBPASS_CONTENTS_INLINE);}
 // [ETERNAL gpu-ports, from DOOM 2016 r3] DM_GFX_LAZY_CLEAR. lazy_clear_open records the pass instead of beginning it; the clears of the whole framebuffer that
 // follow collect in lzc (later ones of the same aspect replace earlier ones, as they would overwrite them). The next draw in that pass (draw() matched open_pass, so
 // nothing read or wrote the attachments in between: every other use ends the open pass) begins it through a twin render pass with loadOp / stencilLoadOp CLEAR on
@@ -8833,15 +8844,15 @@ void lazy_clear_add(const VkClearAttachment &a){
     lzc.clears.push_back(a);if(lzc.clears.size()>1)++gp_lazy_appended;}
 void lazy_clear_flush(){   // the former recording: begin the pass with its load ops, then the clears
     lazy_pending=false;VkCommandBuffer cmd=open_pass.cmd;
-    flk::on_pass(lzc.pass.width,lzc.pass.height);if(flk::barrier>0 && storage_unbarriered){full_barrier(cmd);++flk::flushes;}lrz_touch_before(lzc.pass,cmd);pass_prof_begin(lzc.pass,cmd);VkRenderPassBeginInfo b{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};b.renderPass=lzc.pass.pass;b.framebuffer=lzc.pass.framebuffer;b.renderArea.extent={lzc.pass.width,lzc.pass.height};vkrec::CmdBeginRenderPass(cmd,&b,VK_SUBPASS_CONTENTS_INLINE);
-    VkClearRect r{{{0,0},{lzc.pass.width,lzc.pass.height}},0,1};if(r.rect.extent.width && r.rect.extent.height)for(auto &a:lzc.clears){vkrec::CmdClearAttachments(cmd,1,&a,1,&r);++gp_clear_att;}
+    flk::on_pass(lzc.pass.width,lzc.pass.height);if(flk::barrier>0 && storage_unbarriered){full_barrier(cmd);++flk::flushes;}lrz_touch_before(lzc.pass,cmd);gsync::lean_pre(lzc.pass,cmd);gsync::on_begin(lzc.pass.framebuffer,lzc.pass.width,lzc.pass.height);pass_prof_begin(lzc.pass,cmd);VkRenderPassBeginInfo b{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};b.renderPass=lzc.pass.pass;b.framebuffer=lzc.pass.framebuffer;b.renderArea.extent={lzc.pass.width,lzc.pass.height};vkrec::CmdBeginRenderPass(cmd,&b,VK_SUBPASS_CONTENTS_INLINE);
+    VkClearRect r{{{0,0},{lzc.pass.width,lzc.pass.height}},0,1};if(r.rect.extent.width && r.rect.extent.height)for(auto &a:lzc.clears){vkrec::CmdClearAttachments(cmd,1,&a,1,&r);++gp_clear_att;if(a.aspectMask&VK_IMAGE_ASPECT_DEPTH_BIT)++gsync::clear_att_depth;}
     ++gp_lazy_flushed;}
 VkRenderPass lazy_twin(VkRenderPass base,uint32_t mask){
     auto tw=lazy_twins.find({base,mask});if(tw!=lazy_twins.end())return tw->second;
     auto in=lazy_info.find(base);if(in==lazy_info.end())return VK_NULL_HANDLE;LazyInfo &li=in->second;
     std::vector<VkAttachmentDescription> desc=li.desc;for(size_t k=0;k<desc.size();k++){if(mask&(1u<<(2*k)))desc[k].loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;if(mask&(2u<<(2*k)))desc[k].stencilLoadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;}
     VkSubpassDescription sub{};sub.pipelineBindPoint=VK_PIPELINE_BIND_POINT_GRAPHICS;sub.colorAttachmentCount=uint32_t(li.colors.size());sub.pColorAttachments=li.colors.data();sub.pDepthStencilAttachment=li.depth.attachment!=VK_ATTACHMENT_UNUSED?&li.depth:nullptr;
-    VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};rp.attachmentCount=uint32_t(desc.size());rp.pAttachments=desc.data();rp.subpassCount=1;rp.pSubpasses=&sub;rp.dependencyCount=2;rp.pDependencies=li.dep;
+    VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};rp.attachmentCount=uint32_t(desc.size());rp.pAttachments=desc.data();rp.subpassCount=1;rp.pSubpasses=&sub;rp.dependencyCount=li.ndep;rp.pDependencies=li.dep;
     VkRenderPass twin{};if(vkCreateRenderPass(cfg.device,&rp,nullptr,&twin)!=VK_SUCCESS)twin=VK_NULL_HANDLE;
     lazy_twins.emplace(std::make_pair(base,mask),twin);return twin;}
 // Draw in the pending pass: begin it with the clears as load ops (fallback: the former recording, the pass stays open).
@@ -8856,7 +8867,7 @@ void lazy_clear_begin(Pass &p,VkCommandBuffer cmd){
         else{if(a.aspectMask&VK_IMAGE_ASPECT_DEPTH_BIT)values[k].depthStencil.depth=a.clearValue.depthStencil.depth;if(a.aspectMask&VK_IMAGE_ASPECT_STENCIL_BIT)values[k].depthStencil.stencil=a.clearValue.depthStencil.stencil;}}
     VkRenderPass twin=ok?lazy_twin(lzc.pass.pass,mask):VK_NULL_HANDLE;
     if(!twin){lazy_clear_flush();return;}
-    lazy_pending=false;flk::on_pass(p.width,p.height);if(flk::barrier>0 && storage_unbarriered){full_barrier(cmd);++flk::flushes;}lrz_touch_before(p,cmd);pass_prof_begin(p,cmd);VkRenderPassBeginInfo b{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};b.renderPass=twin;b.framebuffer=p.framebuffer;b.renderArea.extent={p.width,p.height};b.clearValueCount=n;b.pClearValues=values;
+    lazy_pending=false;flk::on_pass(p.width,p.height);if(flk::barrier>0 && storage_unbarriered){full_barrier(cmd);++flk::flushes;}lrz_touch_before(p,cmd);gsync::lean_pre(p,cmd);gsync::on_begin(p.framebuffer,p.width,p.height);pass_prof_begin(p,cmd);VkRenderPassBeginInfo b{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};b.renderPass=twin;b.framebuffer=p.framebuffer;b.renderArea.extent={p.width,p.height};b.clearValueCount=n;b.pClearValues=values;
     vkrec::CmdBeginRenderPass(cmd,&b,VK_SUBPASS_CONTENTS_INLINE);++gp_lazy_folded;}
 // [ETERNAL] DM_GFX_HOLES_FIX (bit mask, default 0 = off; level holes, walls / floor missing from the shading passes): bit 1 = the
 // polygon-offset enable of NVN is a per-primitive-class mask (POINT 1 / LINE 2 / FILL 4); the translation turned depth bias on for
@@ -9705,7 +9716,7 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
     for(unsigned st=0;st<5 && !storage_image_draw;st++)if(state.shader[st])for(auto &b:state.shader[st]->bindings)if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE){storage_image_draw=true;break;}
     // A capture writeback can retire the slot and clear d before the image readbacks; retain metadata and owners first.
     std::vector<Descriptors::InputImage> capture_inputs;std::vector<Descriptors::InputBuffer> capture_buffers;if(capture.active){capture_inputs=d.capture_inputs;capture_buffers=d.capture_buffers;}
-    if(!occlusion_batch_enabled)end_occlusion_query();c.finish();++perf.draws;++pass_prof_draws;pass_prof_verts+=uint64_t(uint32_t(count))*instances;
+    if(!occlusion_batch_enabled)end_occlusion_query();c.finish();++perf.draws;++gsync::work;if(d.needs_writeback())gsync::cur_veto=true;++pass_prof_draws;pass_prof_verts+=uint64_t(uint32_t(count))*instances;
     if(lazy_storage<0){const char *e=getenv("DM_GFX_LAZY_STORAGE");lazy_storage=e?atoi(e)!=0:1;}
     if(d.needs_writeback() && !capture.active && lazy_storage){storage_unbarriered=true;++lazy_storage_saved;for(auto &v:d.written)storage_dirty.push_back({v.first.first,v.first.first+v.first.second});if(storage_dirty.size()>4096)storage_dirty.clear(),storage_dirty.push_back({0,UINT64_MAX});last_writer=(state.shader[0]?state.shader[0]->key.substr(0,6):std::string("-"))+"/"+(state.shader[3]?state.shader[3]->key.substr(0,6):std::string("-"))+"/"+(state.shader[4]?state.shader[4]->key.substr(0,6):std::string("-"));}
     else if(d.needs_writeback() || capture.active){unsigned saved=cur_op;cur_op=62;end_open_pass();full_barrier(c.command);cur_op=saved;VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;vkrec::CmdPipelineBarrier(c.command,VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&barrier,0,nullptr,0,nullptr);}
@@ -9838,13 +9849,14 @@ void dispatch(const p_dispatch &p){
 #endif
     const int lazy_mode=dispatch_lazy_mode();const bool storage_image_cs=!dispatch_buffers_only(*state.shader[5]);
     const bool lazy=lazy_mode>=2 && !capture_compute && !capture.active && !dispatch_indirect && !storage_image_cs;const uint64_t chained0=storage_chained;
-    Commands c(false,__builtin_LINE(),lazy);Descriptors &d=descriptors_stable(c,true);
+    const bool run_excluded=capture_compute || capture.active || dispatch_indirect;const bool run_skip=gsync::dispatch_pre(run_excluded);   // [ETERNAL gpu] DM_GFX_DISPATCH_RUNS
+    Commands c(false,__builtin_LINE(),lazy || run_skip);Descriptors &d=descriptors_stable(c,true);
 #ifdef DM_GAME_ETERNAL
     {VkCommandBuffer now=recording_slot().cmd;if(now!=c.command){static unsigned n=0;if(n++<8)xbg_logf("NVN dispatch: descriptors() ended the submission (cb %p -> %p); recording into the new one",(void*)c.command,(void*)now);c.command=now;full_barrier(c.command);}}
 #endif
     if(lazy){if(storage_chained!=chained0 && storage_unbarriered){full_barrier(c.command);++disp_lazy_chain;}else ++disp_lazy;}   // an in-place chain reads the previous dispatch's output: that barrier stays
     if(capture_compute){capture_compute_collect_buffers=false;capture.active=true;}
-VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};ci.stage={VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};ci.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;ci.stage.module=state.shader[5]->module;ci.stage.pName="main";ci.layout=d.pipeline_layout;PipelineLease pipeline;{CPU_SCOPE(Pipeline);XbgPipelineKey key;bool cacheable=xbg_compute_pipeline_key(key,ci,d.entry->definition.view());pipeline_lookup(pipeline,key,cacheable,nullptr,&ci);}if(!pipeline.pipeline){c.finish();if(capture_compute){capture_log("SKIP phase=dispatch reason=pipeline-unavailable");capture.active=false;}return;}
+VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};ci.stage={VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};ci.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;ci.stage.module=state.shader[5]->module;ci.stage.pName="main";ci.layout=d.pipeline_layout;PipelineLease pipeline;{CPU_SCOPE(Pipeline);XbgPipelineKey key;bool cacheable=xbg_compute_pipeline_key(key,ci,d.entry->definition.view());pipeline_lookup(pipeline,key,cacheable,nullptr,&ci);}if(!pipeline.pipeline){if(run_skip)gsync::post_pending=true;c.finish();if(capture_compute){capture_log("SKIP phase=dispatch reason=pipeline-unavailable");capture.active=false;}return;}
     ComputeCapture capture_batch;
     if(capture_compute){
         if(dispatch_indirect){std::vector<Descriptors::InputBuffer> args{{dispatch_indirect->buffer,dispatch_indirect->offset,12,dispatch_indirect->size,"indirect-args"}};capture_compute_stage(capture_batch,c.command,args,"pre-dispatch");}
@@ -9863,7 +9875,7 @@ VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};c
     else if(lazy_mode<1 || d.needs_writeback() || capture_compute || capture.active || storage_image_cs){VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};b.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;b.dstAccessMask=VK_ACCESS_HOST_READ_BIT;vkrec::CmdPipelineBarrier(c.command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&b,0,nullptr,0,nullptr);}
     else ++disp_host_gated;
     crumbs::mark(c.command,crumbs::DISPATCH,shader_k64(state.shader[5]));   // [ETERNAL nx2b] DM_GFX_CRUMBS
-    c.finish();++perf.dispatches;d.defer_writeback();++stats.dispatches;
+    gsync::dispatch_post(c,d,run_excluded || capture_compute,lazy,run_skip);++perf.dispatches;d.defer_writeback();++stats.dispatches;
     if(capture_compute){capture_compute_export(capture_batch);capture.active=false;}
 }
 
@@ -9926,7 +9938,7 @@ void clear_attachment(const p_clear_color *color,const p_clear_ds *depth,int sca
                 // its contents; a packed D24S8 counts it as a depth/stencil write instead.
                 if(depth){open_pass.depth_used=true;if(!lazy_clear_on || (a.aspectMask&VK_IMAGE_ASPECT_DEPTH_BIT))open_pass.depth_cleared=true;else if(ti.fmt==VK_FORMAT_D24_UNORM_S8_UINT)open_pass.depth_written=true;}
                 if(lazy_pending){if(whole){lazy_clear_add(a);++perf.folded_clears;return;}lazy_clear_flush();}   // a partial clear: the pending pass begins the old way first
-                if(r.rect.extent.width && r.rect.extent.height){vkrec::CmdClearAttachments(c.command,1,&a,1,&r);++gp_clear_att;}
+                if(r.rect.extent.width && r.rect.extent.height){vkrec::CmdClearAttachments(c.command,1,&a,1,&r);++gp_clear_att;if(a.aspectMask&VK_IMAGE_ASPECT_DEPTH_BIT)++gsync::clear_att_depth;}
                 ++perf.folded_clears;return;
             }
         }
@@ -10529,7 +10541,7 @@ void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
         // reloads the whole render target. The engine orders hazards itself (images: last_write/barrier_seq in prepare_read;
         // buffers: pending GPU results through pending_view and the lazy storage barrier), so the guest barrier is redundant
         // there. DM_GFX_GUEST_BARRIER=1 honours it again.
-        case OP_BARRIER:{if(guest_barrier<0){const char *e=getenv("DM_GFX_GUEST_BARRIER");guest_barrier=e?atoi(e)!=0:0;}if(!guest_barrier && !capture.active && !storage_image_draw){++guest_barriers_skipped;break;}storage_image_draw=false;Commands c;if(ab_off("barrier3")){VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};b.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT;b.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;vkrec::CmdPipelineBarrier(c.command,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,1,&b,0,nullptr,0,nullptr);c.finish();}break;}
+        case OP_BARRIER:{gsync::guest_seen=true;if(guest_barrier<0){const char *e=getenv("DM_GFX_GUEST_BARRIER");guest_barrier=e?atoi(e)!=0:0;}if(!guest_barrier && !capture.active && !storage_image_draw){++guest_barriers_skipped;break;}storage_image_draw=false;Commands c;if(ab_off("barrier3")){VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};b.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT;b.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;vkrec::CmdPipelineBarrier(c.command,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,1,&b,0,nullptr,0,nullptr);c.finish();}break;}
         case OP_SET_TEX_POOL:{auto a=payload<p_set_pool>(p,n);need(a.pool,"Null texture pool");state.texture_pool=*a.pool;
 #ifdef DM_GAME_ETERNAL
             {static std::set<std::pair<uintptr_t,int32_t>> seen;if(seen.size()<16 && seen.insert({uintptr_t(a.pool->pool?a.pool->pool->mem:nullptr)+uintptr_t(a.pool->off),a.pool->n}).second)
@@ -10738,6 +10750,7 @@ extern "C" int xbg_game_initialize(const xbg_game_config *c,char *error,size_t b
      auto dm_on=[&](const char *marker,const char *env){FILE *q=fopen((base+marker).c_str(),"rb");bool on=true;if(q){on=fgetc(q)!='0';fclose(q);}else if(const char *e=getenv(env))on=atoi(e)!=0;return on;};
      ldc_canon=dm_on("/gfx-ldc-canon","DM_GFX_LDC_CANON");f2i_notrunc=dm_on("/gfx-f2i-notrunc","DM_GFX_F2I_NOTRUNC");no_psize=dm_on("/gfx-no-psize","DM_GFX_NO_PSIZE");lazy_clear_on=dm_on("/gfx-lazy-clear","DM_GFX_LAZY_CLEAR");lazy_pending=false;
      xbg_logf("NVN gpu-ports (DOOM 2016): ldc_canon=%d f2i_notrunc=%d no_psize=%d lazy_clear=%d (markers gfx-ldc-canon / gfx-f2i-notrunc / gfx-no-psize / gfx-lazy-clear; DM_GFX_NAN_SAT is logged by the first shader rewrite)",int(ldc_canon),int(f2i_notrunc),int(no_psize),int(lazy_clear_on));
+     gsync::init();   // [ETERNAL gpu] NVN gpu-sync switches (xbg_gsync.h)
      {FILE *q=fopen((base+"/gfx-shader-reuse").c_str(),"rb");shader_reuse=0;if(q){int c=fgetc(q);shader_reuse=c=='0'?0:c=='2'?2:1;fclose(q);}else if(const char *e=getenv("DM_GFX_SHADER_REUSE"))shader_reuse=atoi(e);
       warm::keep_rewritten=shader_reuse!=0;xbg_logf("NVN shader loads take the warm-up's rewritten SPIR-V=%d (marker gfx-shader-reuse; 2 also rewrites and compares)",shader_reuse);}}
     (void)dyn_state_mode();dynst::init();   // [ETERNAL nx2b] DM_GFX_DYN_STATE: before warm::start (its list file follows the mode)
@@ -10947,7 +10960,8 @@ std::string path;std::thread *worker=nullptr;uint64_t seen=0;
 const char *const keys[]={"DM_GFX_COND_RENDER","DM_GFX_MEMO_GEN","DM_GFX_MEMO_GEN_VERIFY","DM_GFX_PARTS","DM_GFX_PART_DRAWS","DM_GFX_TEXSTREAM","DM_GFX_TEXSTREAM_USE_MIN_KB",
     "DM_GFX_TEXSTREAM_REG_MIN_KB","DM_GFX_TEXSTREAM_SPARSE","DM_GFX_TEXSTREAM_SYNC_US","DM_GFX_TEXSTREAM_FRAME_N","DM_GFX_TEXSTREAM_FRAME_MB","DM_GFX_TEXSTREAM_FRAME_US",
     "DM_GFX_ZC_UBO_MIN","DM_GFX_ZC_RACE","DM_GFX_ZC_INDEX","DM_GFX_SKIP_KEYS","DM_GFX_SKIP_RANGE","DM_GFX_STAGE_SETS","DM_GFX_CRUMBS","DM_GFX_CRUMBS_STALL_MS","DM_NVN_AHEAD","DM_NVN_AHEAD_MS","DM_GFX_PASS_SPLIT","DM_GFX_PARTS_LRZ","DM_GFX_MT",
-    "DM_GFX_SAMPLES_TS","DM_GFX_OCC_TAIL","DM_GFX_PROBE_SCISSOR1","DM_GFX_DIAG"};   // [ETERNAL g1]
+    "DM_GFX_SAMPLES_TS","DM_GFX_OCC_TAIL","DM_GFX_PROBE_SCISSOR1","DM_GFX_DIAG",   // [ETERNAL g1]
+    "DM_GFX_DISPATCH_RUNS","DM_GFX_CLEAR_OUTSIDE","DM_GFX_PASS_GMEM","DM_GFX_PASS_GMEM_DRAWS","DM_GFX_PASS_GMEM_PIXELS"};   // [ETERNAL gpu] xbg_gsync.h
 constexpr size_t NK=sizeof keys/sizeof keys[0];std::string last[NK];std::atomic<bool> want_state{false};
 void loop(){
     pthread_setname_np(pthread_self(),"dm-ctl");long off=0;char line[1100];
@@ -10986,6 +11000,11 @@ void apply(){
         else if(!strcmp(k,"DM_GFX_PART_DRAWS"))parts::every=unsigned(std::max(8ll,n?n:128));
         else if(!strcmp(k,"DM_GFX_PASS_SPLIT"))parts::split_n=unsigned(std::max(0ll,n));
         else if(!strcmp(k,"DM_GFX_PARTS_LRZ"))parts::lrz_mode=int(std::clamp(n,0ll,2ll));
+        else if(!strcmp(k,"DM_GFX_DISPATCH_RUNS")){gsync::init();gsync::disp_runs=int(n);}   // [ETERNAL gpu] a pending closing barrier still lands at the next operation
+        else if(!strcmp(k,"DM_GFX_CLEAR_OUTSIDE")){gsync::init();gsync::clear_outside=int(n);}
+        else if(!strcmp(k,"DM_GFX_PASS_GMEM")){gsync::init();if(!gsync::gmem_dep && n>0){note="REFUSED (render passes have no self-dependency: set DM_GFX_PASS_GMEM, e.g. =0, in the env file at boot)";last[i]=was;}else gsync::pass_gmem=int(n);}
+        else if(!strcmp(k,"DM_GFX_PASS_GMEM_DRAWS")){gsync::init();gsync::gmem_draws=unsigned(std::max(0ll,n));}
+        else if(!strcmp(k,"DM_GFX_PASS_GMEM_PIXELS")){gsync::init();gsync::gmem_pixels=uint64_t(std::max(0ll,n));}
         else if(!strcmp(k,"DM_GFX_TEXSTREAM")){ts::on();const int old=ts::mode;ts::mode=int(n);
             if(n>0 && old<=0)ts::start();   // the worker (and the GPU de-swizzle) come with the first enable
             if(n<=0 && old>0){uint64_t forced=0;for(auto &e:images)if(e.second && e.second->ph_base){e.second->uploaded=false;++e.second->ph_gen;++forced;}ts::ph_forced+=forced;note=forced?"applied, placeholders re-upload in full at their next use":"applied";}}
