@@ -858,7 +858,7 @@ namespace vkrec {
 int mode=0;bool on=false;   // on: the slot being recorded goes through packets (decided when a slot starts recording: A/B target recthread)
 enum Op:uint32_t{K_SKIP,K_BEGIN,K_END,K_SUBMIT,K_BARRIER,K_BEGIN_QUERY,K_END_QUERY,K_BEGIN_RP,K_END_RP,K_RESET_QP,K_TIMESTAMP,K_COPY_QP,K_COPY_BUF,
     K_COPY_B2I,K_COPY_I2B,K_COPY_IMG,K_BLIT,K_CLEAR_COLOR,K_CLEAR_DS,K_CLEAR_ATT,K_BIND_PIPE,K_BIND_SETS,K_VIEWPORT,K_SCISSOR,K_BIND_VB,K_BIND_IB,K_DRAW_IDX_IND,
-    K_DRAW_IND,K_DRAW_IDX,K_DRAW,K_DISPATCH,K_DISPATCH_IND,K_PUSH,K_RESOLVE,K_DRAW_IDX_IND_CNT,K_DRAW_IND_CNT,K_COND_BEGIN,K_COND_END,K_FILL_BUF,K_DYN,K_N};
+    K_DRAW_IND,K_DRAW_IDX,K_DRAW,K_DISPATCH,K_DISPATCH_IND,K_PUSH,K_RESOLVE,K_DRAW_IDX_IND_CNT,K_DRAW_IND_CNT,K_COND_BEGIN,K_COND_END,K_FILL_BUF,K_DYN,K_DRAW_FAT,K_N};
 enum Why{W_SLOT,W_ALLOC,W_BIG,W_PNEXT,W_PRESENT,W_FINISH,W_SHUTDOWN,W_SPARSE,W_N};   // drains (NVN PERF rec sync_by=slot/alloc/big/pnext/present/finish/shutdown; [ETERNAL] sparse: zcv::flush, on the NVN PERF zcv line)
 struct Hdr{uint32_t op,bytes;VkCommandBuffer cmd;};   // bytes: the whole packet, a multiple of 16
 struct PQuery{VkQueryPool pool;uint32_t a,b;};struct PTimestamp{VkQueryPool pool;uint32_t stage,query;};
@@ -878,10 +878,27 @@ struct PSubmit{VkFence fence;uint64_t ticket;VkCommandBuffer cbs[2];uint32_t n,p
 struct PCond{void *pfn;VkBuffer b;VkDeviceSize off;uint32_t flags,pad;};
 struct PFill{VkBuffer b;VkDeviceSize off,size;uint32_t data,pad;};   // [ETERNAL nx2b] vkCmdFillBuffer
 struct PDyn{uint32_t what,face;float f[4];};   // [ETERNAL nx2b] DM_GFX_DYN_STATE: 0 blend constants f[0..3], 1/2/3 stencil compare / write mask / reference (face, value in f[0]'s bits), 4 depth bias f = constant, clamp, slope, 5 line width f[0]   // vkCmdBegin/EndConditionalRenderingEXT through the device function pointer (pfn)
+// [ETERNAL cpu] DM_GFX_RECORD_FAT=1 (S5.2): one packet per ordinary draw. The front sends the draw's whole bind state (pipeline, set 0 + bindless set 1 with dynamic
+// offsets, viewport, scissor, vertex / index buffers, dynamic state values) and its arguments; dm-record keeps the bind cache (RBC: what this command buffer
+// has bound) and records only what changed, then the draw. Followed by uint32_t offsets[noff] (padded to 8) and FVb[nvb].
+struct PDrawFat{VkPipeline pipe;VkPipelineLayout layout;VkDescriptorSet sets[2];VkBuffer ib;VkDeviceSize ibo;VkViewport vp;VkRect2D sc;float blend[4],bias[3];uint32_t cmp[2],wr[2],ref[2];
+    uint32_t flags,nsets,noff,nvb,itype,count,inst,first,finst;int32_t vo;};
+struct FVb{uint32_t binding,pad;VkBuffer b;VkDeviceSize o;};
+enum:uint32_t{F_IDX=1,F_DYN=2,F_SS=4,F_TRANSIENT=8};
+static_assert(sizeof(PDrawFat)%8==0 && sizeof(FVb)%8==0,"vkrec fat draw alignment");
 static_assert(sizeof(Hdr)==16 && sizeof(PBarrier)%8==0 && sizeof(PBeginRP)%8==0 && sizeof(PCopyBuf)%8==0 && sizeof(PB2I)%8==0 && sizeof(PImg2)%8==0 && sizeof(PBindSets)%8==0 && sizeof(PCount2)%8==0,"vkrec payload alignment");
 uint8_t *ring=nullptr;uint64_t cap=0,mask=0;
 std::atomic<uint64_t> head{0},tail{0};   // byte positions, monotonic: published by the producer / executed by the consumer
 uint64_t wpos=0,pend=0;                  // producer: next write position, size of the packet being written
+// [ETERNAL cpu] DM_GFX_RECORD_BATCH=<KB> (default 0 = every packet published at once, as before): head is published when that many bytes are unpublished, at
+// the end of every draw / dispatch (draw_done), at every urgent packet (SUBMIT) and before any wait (sync / make_room); the producer also checks the ring
+// room against its last seen tail (tail_seen) and reloads tail only when that says full, and dm-record stores tail per 64 packets instead of per packet.
+// Before, every packet cost the producer a seq_cst head store, a tail load and a state load of cache lines dm-record writes (cross-core misses ~6x a draw).
+uint64_t pub=0,tail_seen=0,batch_bytes=0,publishes=0;bool fat=false;
+struct RBC{VkCommandBuffer cmd=VK_NULL_HANDLE;VkPipeline pipe=VK_NULL_HANDLE;VkPipelineLayout layout=VK_NULL_HANDLE,bl=VK_NULL_HANDLE;VkDescriptorSet set=VK_NULL_HANDLE,set1=VK_NULL_HANDLE;
+    uint32_t noff=UINT32_MAX,off[32]{};bool has_vp=false,has_sc=false,dyn=false;VkViewport vp{};VkRect2D sc{};VkBuffer vb[16]{};VkDeviceSize vbo[16]{};VkBuffer ib=VK_NULL_HANDLE;VkDeviceSize ibo=0;uint32_t it=~0u;
+    float blend[4]{},bias[3]{};uint32_t cmp[2]{},wr[2]{},ref[2]{};} rbc;   // consumer side (dm-record, or the producer in =2): DM_GFX_RECORD_FAT bind cache
+std::atomic<uint64_t> fat_draws{0},fat_binds{0},fat_skipped{0};uint64_t fat_front=0;   // [ETERNAL cpu] NVN PERF rec fat=
 std::atomic<int> state{0};               // dm-record: 0 running, 1 napping (timed wait), 2 asleep (woken by the next packet)
 std::atomic<int> waiters{0};std::mutex mu;std::condition_variable cv,done_cv;
 std::atomic<uint64_t> sub_done{0};uint64_t sub_enq=0;   // SUBMIT tickets: run by the consumer / handed out by the producer
@@ -902,7 +919,7 @@ void exec(const Hdr *h){
     if(dead && h->op!=K_SUBMIT)return;   // after a failure only the tickets move (waiters wake and see err)
     switch(h->op){
     case K_SKIP:break;
-    case K_BEGIN:{VkCommandBufferBeginInfo b{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};b.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;const VkResult r=vkBeginCommandBuffer(c,&b);if(r)fail(K_BEGIN,r);break;}
+    case K_BEGIN:{if(rbc.cmd==c)rbc.cmd=VK_NULL_HANDLE;VkCommandBufferBeginInfo b{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};b.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;const VkResult r=vkBeginCommandBuffer(c,&b);if(r)fail(K_BEGIN,r);break;}
     case K_END:{const VkResult r=vkEndCommandBuffer(c);if(r)fail(K_END,r);break;}
     case K_SUBMIT:{const PSubmit &q=*reinterpret_cast<const PSubmit*>(p);
         if(!dead){const uint64_t t0=timing_clock();VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};si.commandBufferCount=q.n;si.pCommandBuffers=q.cbs;
@@ -928,13 +945,13 @@ void exec(const Hdr *h){
     case K_CLEAR_COLOR:{const PClearColor &q=*reinterpret_cast<const PClearColor*>(p);vkCmdClearColorImage(c,q.img,VkImageLayout(q.layout),&q.v,q.n,reinterpret_cast<const VkImageSubresourceRange*>(&q+1));break;}
     case K_CLEAR_DS:{const PClearDS &q=*reinterpret_cast<const PClearDS*>(p);vkCmdClearDepthStencilImage(c,q.img,VkImageLayout(q.layout),&q.v,q.n,reinterpret_cast<const VkImageSubresourceRange*>(&q+1));break;}
     case K_CLEAR_ATT:{const PCount2 &q=*reinterpret_cast<const PCount2*>(p);const auto *a=reinterpret_cast<const VkClearAttachment*>(&q+1);vkCmdClearAttachments(c,q.a,a,q.b,reinterpret_cast<const VkClearRect*>(a+q.a));break;}
-    case K_BIND_PIPE:{const PBindPipe &q=*reinterpret_cast<const PBindPipe*>(p);vkCmdBindPipeline(c,VkPipelineBindPoint(q.bp),q.p);break;}
-    case K_BIND_SETS:{const PBindSets &q=*reinterpret_cast<const PBindSets*>(p);const auto *s=reinterpret_cast<const VkDescriptorSet*>(&q+1);
+    case K_BIND_PIPE:{const PBindPipe &q=*reinterpret_cast<const PBindPipe*>(p);if(q.bp==VK_PIPELINE_BIND_POINT_GRAPHICS && rbc.cmd==c)rbc.cmd=VK_NULL_HANDLE;vkCmdBindPipeline(c,VkPipelineBindPoint(q.bp),q.p);break;}
+    case K_BIND_SETS:{const PBindSets &q=*reinterpret_cast<const PBindSets*>(p);if(q.bp==VK_PIPELINE_BIND_POINT_GRAPHICS && rbc.cmd==c)rbc.cmd=VK_NULL_HANDLE;const auto *s=reinterpret_cast<const VkDescriptorSet*>(&q+1);
         vkCmdBindDescriptorSets(c,VkPipelineBindPoint(q.bp),q.l,q.first,q.ns,s,q.nd,q.nd?reinterpret_cast<const uint32_t*>(s+q.ns):nullptr);break;}
-    case K_VIEWPORT:{const PCount2 &q=*reinterpret_cast<const PCount2*>(p);vkCmdSetViewport(c,q.a,q.b,reinterpret_cast<const VkViewport*>(&q+1));break;}
-    case K_SCISSOR:{const PCount2 &q=*reinterpret_cast<const PCount2*>(p);vkCmdSetScissor(c,q.a,q.b,reinterpret_cast<const VkRect2D*>(&q+1));break;}
-    case K_BIND_VB:{const PCount2 &q=*reinterpret_cast<const PCount2*>(p);const auto *b=reinterpret_cast<const VkBuffer*>(&q+1);vkCmdBindVertexBuffers(c,q.a,q.b,b,reinterpret_cast<const VkDeviceSize*>(b+q.b));break;}
-    case K_BIND_IB:{const PBindIB &q=*reinterpret_cast<const PBindIB*>(p);vkCmdBindIndexBuffer(c,q.b,q.off,VkIndexType(q.type));break;}
+    case K_VIEWPORT:{if(rbc.cmd==c)rbc.cmd=VK_NULL_HANDLE;const PCount2 &q=*reinterpret_cast<const PCount2*>(p);vkCmdSetViewport(c,q.a,q.b,reinterpret_cast<const VkViewport*>(&q+1));break;}
+    case K_SCISSOR:{if(rbc.cmd==c)rbc.cmd=VK_NULL_HANDLE;const PCount2 &q=*reinterpret_cast<const PCount2*>(p);vkCmdSetScissor(c,q.a,q.b,reinterpret_cast<const VkRect2D*>(&q+1));break;}
+    case K_BIND_VB:{if(rbc.cmd==c)rbc.cmd=VK_NULL_HANDLE;const PCount2 &q=*reinterpret_cast<const PCount2*>(p);const auto *b=reinterpret_cast<const VkBuffer*>(&q+1);vkCmdBindVertexBuffers(c,q.a,q.b,b,reinterpret_cast<const VkDeviceSize*>(b+q.b));break;}
+    case K_BIND_IB:{if(rbc.cmd==c)rbc.cmd=VK_NULL_HANDLE;const PBindIB &q=*reinterpret_cast<const PBindIB*>(p);vkCmdBindIndexBuffer(c,q.b,q.off,VkIndexType(q.type));break;}
     case K_DRAW_IDX_IND:{const PDrawInd &q=*reinterpret_cast<const PDrawInd*>(p);vkCmdDrawIndexedIndirect(c,q.b,q.off,q.count,q.stride);break;}
     case K_DRAW_IND:{const PDrawInd &q=*reinterpret_cast<const PDrawInd*>(p);vkCmdDrawIndirect(c,q.b,q.off,q.count,q.stride);break;}
     case K_DRAW_IDX:{const PDrawIdx &q=*reinterpret_cast<const PDrawIdx*>(p);vkCmdDrawIndexed(c,q.ic,q.inst,q.fi,q.vo,q.finst);break;}
@@ -947,14 +964,43 @@ void exec(const Hdr *h){
     case K_COND_BEGIN:{const PCond &q=*reinterpret_cast<const PCond*>(p);VkConditionalRenderingBeginInfoEXT bi{VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT};bi.buffer=q.b;bi.offset=q.off;bi.flags=q.flags;reinterpret_cast<PFN_vkCmdBeginConditionalRenderingEXT>(q.pfn)(c,&bi);break;}
     case K_COND_END:{const PCond &q=*reinterpret_cast<const PCond*>(p);reinterpret_cast<PFN_vkCmdEndConditionalRenderingEXT>(q.pfn)(c);break;}
     case K_FILL_BUF:{const PFill &q=*reinterpret_cast<const PFill*>(p);vkCmdFillBuffer(c,q.b,q.off,q.size,q.data);break;}
-    case K_DYN:{const PDyn &q=*reinterpret_cast<const PDyn*>(p);uint32_t u;memcpy(&u,q.f,4);switch(q.what){case 0:dynst::pblend(c,q.f);break;case 1:dynst::pcmp(c,q.face,u);break;case 2:dynst::pwr(c,q.face,u);break;
+    case K_DYN:{if(rbc.cmd==c)rbc.cmd=VK_NULL_HANDLE;const PDyn &q=*reinterpret_cast<const PDyn*>(p);uint32_t u;memcpy(&u,q.f,4);switch(q.what){case 0:dynst::pblend(c,q.f);break;case 1:dynst::pcmp(c,q.face,u);break;case 2:dynst::pwr(c,q.face,u);break;
         case 3:dynst::pref(c,q.face,u);break;case 4:dynst::pbias(c,q.f[0],q.f[1],q.f[2]);break;default:dynst::plw(c,q.f[0]);break;}break;}
+    case K_DRAW_FAT:{const PDrawFat &q=*reinterpret_cast<const PDrawFat*>(p);const uint32_t *off=reinterpret_cast<const uint32_t*>(&q+1);   // [ETERNAL cpu] DM_GFX_RECORD_FAT
+        const FVb *vb=reinterpret_cast<const FVb*>(reinterpret_cast<const uint8_t*>(off)+((q.noff*4u+7u)&~7u));RBC &b=rbc;uint64_t binds=0,skips=0;
+        if(b.cmd!=c || (q.flags&F_TRANSIENT)){b=RBC{};b.cmd=c;}
+        if(b.pipe!=q.pipe){vkCmdBindPipeline(c,VK_PIPELINE_BIND_POINT_GRAPHICS,q.pipe);b.pipe=q.pipe;++binds;}else ++skips;
+        if(q.flags&F_DYN){const bool all=!b.dyn;b.dyn=true;   // as draw()'s DM_GFX_DYN_STATE block
+            if(all || memcmp(b.blend,q.blend,16)){memcpy(b.blend,q.blend,16);dynst::pblend(c,q.blend);}
+            const uint32_t *src[3]={q.cmp,q.wr,q.ref};uint32_t *dst[3]={b.cmp,b.wr,b.ref};
+            for(unsigned w=0;w<3;w++){const bool fr=all || dst[w][0]!=src[w][0],bk=all || dst[w][1]!=src[w][1];if(!fr && !bk)continue;
+                auto set=[&](VkStencilFaceFlags face,uint32_t v){if(w==0)dynst::pcmp(c,face,v);else if(w==1)dynst::pwr(c,face,v);else dynst::pref(c,face,v);};
+                if(fr && bk && src[w][0]==src[w][1])set(VK_STENCIL_FACE_FRONT_AND_BACK,src[w][0]);else{if(fr)set(VK_STENCIL_FACE_FRONT_BIT,src[w][0]);if(bk)set(VK_STENCIL_FACE_BACK_BIT,src[w][1]);}
+                dst[w][0]=src[w][0];dst[w][1]=src[w][1];}
+            if(all || memcmp(b.bias,q.bias,12)){memcpy(b.bias,q.bias,12);dynst::pbias(c,q.bias[0],q.bias[1],q.bias[2]);}
+            if(all)dynst::plw(c,1.0f);}
+        {const uint32_t no=q.noff;
+         if(b.layout!=q.layout || b.set!=q.sets[0] || b.noff!=no || no>32 || (no && memcmp(b.off,off,no*4))){
+            VkDescriptorSet sets[2]={q.sets[0],q.sets[1]};uint32_t ns=q.nsets;
+            if(q.flags&F_SS){if(ns==2 && b.bl==q.layout && b.set1==sets[1])ns=1;else b.set1=ns==2?sets[1]:(b.bl==q.layout?b.set1:VK_NULL_HANDLE);b.bl=q.layout;}   // as draw()'s DM_GFX_STAGE_SETS rule
+            vkCmdBindDescriptorSets(c,VK_PIPELINE_BIND_POINT_GRAPHICS,q.layout,0,ns,sets,no,no?off:nullptr);++binds;
+            if(no<=32){b.layout=q.layout;b.set=q.sets[0];b.noff=no;if(no)memcpy(b.off,off,no*4);}else b.noff=UINT32_MAX;}
+         else ++skips;}
+        if(!b.has_vp || memcmp(&b.vp,&q.vp,sizeof q.vp)){vkCmdSetViewport(c,0,1,&q.vp);b.vp=q.vp;b.has_vp=true;++binds;}else ++skips;
+        if(!b.has_sc || memcmp(&b.sc,&q.sc,sizeof q.sc)){vkCmdSetScissor(c,0,1,&q.sc);b.sc=q.sc;b.has_sc=true;++binds;}else ++skips;
+        for(uint32_t i=0;i<q.nvb;i++){const FVb &v=vb[i];if(v.binding<16 && b.vb[v.binding]==v.b && b.vbo[v.binding]==v.o){++skips;continue;}
+            vkCmdBindVertexBuffers(c,v.binding,1,&v.b,&v.o);++binds;if(v.binding<16){b.vb[v.binding]=v.b;b.vbo[v.binding]=v.o;}}
+        if(q.flags&F_IDX){if(b.ib!=q.ib || b.ibo!=q.ibo || b.it!=q.itype){vkCmdBindIndexBuffer(c,q.ib,q.ibo,VkIndexType(q.itype));b.ib=q.ib;b.ibo=q.ibo;b.it=q.itype;++binds;}else ++skips;
+            vkCmdDrawIndexed(c,q.count,q.inst,0,q.vo,q.finst);}
+        else vkCmdDraw(c,q.count,q.inst,q.first,q.finst);
+        fat_draws.fetch_add(1,std::memory_order_relaxed);fat_binds.fetch_add(binds,std::memory_order_relaxed);fat_skipped.fetch_add(skips,std::memory_order_relaxed);break;}
     default:fail(Op(h->op),-1);break;}
 }
 // Executes every published packet on the calling thread (dm-record, or the producer in =2).
 void run_avail(){
     uint64_t t=tail.load(std::memory_order_relaxed),n=0;
     for(;;){const uint64_t h=head.load(std::memory_order_acquire);if(t>=h)break;
+        if(batch_bytes){while(t<h){const Hdr *p=reinterpret_cast<const Hdr*>(ring+(t&mask));exec(p);t+=p->bytes;if(!(++n&63))tail.store(t,std::memory_order_release);}tail.store(t,std::memory_order_seq_cst);continue;}   // [ETERNAL cpu] DM_GFX_RECORD_BATCH
         while(t<h){const Hdr *p=reinterpret_cast<const Hdr*>(ring+(t&mask));exec(p);t+=p->bytes;tail.store(t,std::memory_order_seq_cst);++n;}}
     executed.fetch_add(n,std::memory_order_relaxed);
 }
@@ -1006,14 +1052,17 @@ void wait_tail(uint64_t target){
     waiters.fetch_sub(1,std::memory_order_seq_cst);
 }
 // Wait until every published packet ran (mode 2: run them here). Call before anything that needs the command buffers or the queue idle.
+void publish(bool urgent);
 void sync(int why){
     if(!mode)return;
+    if(pub!=wpos)publish(false);   // [ETERNAL cpu] DM_GFX_RECORD_BATCH: what is still unpublished goes first
     if(tail.load(std::memory_order_acquire)>=wpos){check_err();return;}
     ++syncs[why];const uint64_t t0=timing_clock();
     if(mode==2)run_inline();else{wake();wait_tail(wpos);}
     sync_ns+=timing_clock()-t0;check_err();
 }
 void make_room(uint64_t need){
+    if(pub!=wpos)publish(false);   // [ETERNAL cpu] DM_GFX_RECORD_BATCH: dm-record frees only what it can see
     const uint64_t t0=timing_clock();++full_waits;
     if(mode==2)run_inline();else{wake();wait_tail(wpos+need-cap);}
     full_ns+=timing_clock()-t0;check_err();
@@ -1032,11 +1081,20 @@ bool wait_submitted(uint64_t t,uint64_t timeout_ns=UINT64_MAX){
 inline uint8_t *alloc(Op op,VkCommandBuffer c,size_t payload){
     const uint64_t n=(sizeof(Hdr)+payload+15)&~uint64_t(15);if(n>cap/8)return nullptr;
     uint64_t off=wpos&mask;const uint64_t skip=off+n>cap?cap-off:0;
-    if(wpos+skip+n-tail.load(std::memory_order_acquire)>cap)make_room(skip+n);
+    if(batch_bytes){if(wpos+skip+n-tail_seen>cap){tail_seen=tail.load(std::memory_order_acquire);if(wpos+skip+n-tail_seen>cap){make_room(skip+n);tail_seen=tail.load(std::memory_order_acquire);}}}   // [ETERNAL cpu] DM_GFX_RECORD_BATCH
+    else if(wpos+skip+n-tail.load(std::memory_order_acquire)>cap)make_room(skip+n);
     if(skip){Hdr *k=reinterpret_cast<Hdr*>(ring+off);k->op=K_SKIP;k->bytes=uint32_t(skip);k->cmd=VK_NULL_HANDLE;wpos+=skip;bytes+=skip;off=0;}
     Hdr *h=reinterpret_cast<Hdr*>(ring+off);h->op=op;h->bytes=uint32_t(n);h->cmd=c;pend=n;return reinterpret_cast<uint8_t*>(h+1);
 }
+void publish(bool urgent){   // [ETERNAL cpu] DM_GFX_RECORD_BATCH: hand everything written so far to dm-record (mode 2: run it here if urgent)
+    pub=wpos;++publishes;head.store(wpos,std::memory_order_seq_cst);
+    if(mode==2){if(urgent)run_inline();return;}
+    const uint64_t lag=wpos-tail.load(std::memory_order_relaxed);if(lag>max_lag)max_lag=lag;if(lag>cap/4)urgent=true;
+    const int st=state.load(std::memory_order_seq_cst);if(st==2 || (st==1 && urgent))wake();
+}
+inline void draw_done(){if(batch_bytes && on && pub!=wpos)publish(false);}   // [ETERNAL cpu] end of a draw / dispatch
 inline void commit(bool urgent=false){
+    if(batch_bytes){wpos+=pend;bytes+=pend;pend=0;++packets;if(urgent || wpos-pub>=batch_bytes)publish(urgent);return;}   // [ETERNAL cpu] DM_GFX_RECORD_BATCH
     wpos+=pend;bytes+=pend;pend=0;++packets;head.store(wpos,std::memory_order_seq_cst);
     if(mode==2){if(urgent)run_inline();return;}
     const uint64_t lag=wpos-tail.load(std::memory_order_relaxed);if(lag>max_lag)max_lag=lag;if(lag>cap/4)urgent=true;
@@ -1063,7 +1121,9 @@ void init(){
     if(!ring){auto env_u=[](const char *n,long d){const char *e=getenv(n);return e && *e?strtol(e,nullptr,0):d;};
         uint64_t mb=uint64_t(std::clamp<long>(env_u("DM_GFX_RECORD_RING_MB",8),1,64));cap=mb<<20;mask=cap-1;
         void *mem=nullptr;if(posix_memalign(&mem,64,size_t(cap)))mem=nullptr;ring=static_cast<uint8_t*>(mem);if(!ring){xbg_logf("NVN rec: ring of %llu MB not allocated, DM_GFX_RECORD_THREAD off",(unsigned long long)mb);mode=0;return;}
-        nap_ns=uint64_t(std::clamp<long>(env_u("DM_GFX_RECORD_NAP_US",200),20,5000))*1000;cpus_mask=unsigned(env_u("DM_GFX_RECORD_CPUS",0));}
+        nap_ns=uint64_t(std::clamp<long>(env_u("DM_GFX_RECORD_NAP_US",200),20,5000))*1000;cpus_mask=unsigned(env_u("DM_GFX_RECORD_CPUS",0));
+        batch_bytes=uint64_t(std::clamp<long>(env_u("DM_GFX_RECORD_BATCH",0),0,1024))<<10;fat=env_u("DM_GFX_RECORD_FAT",0)!=0;   // [ETERNAL cpu]
+        xbg_logf("NVN rec [cpu]: DM_GFX_RECORD_BATCH=%lluKB (0: publish per packet) DM_GFX_RECORD_FAT=%d (one packet per draw, bind cache on dm-record)",(unsigned long long)(batch_bytes>>10),int(fat));}
     xbg_logf("NVN rec switches: record_thread=%d (%s) ring=%lluMB nap_us=%llu cpus=%#x (A/B target recthread; DM_GFX_RECORD_THREAD, _RING_MB, _NAP_US, _CPUS)",mode,mode==1?"dm-record thread":"same packets replayed inline",(unsigned long long)(cap>>20),(unsigned long long)(nap_ns/1000),cpus_mask);
 }
 // Wrappers: the engine's vkCmd* calls. Off: the call itself. A pNext chain or an oversized packet: drain, then the call (fallbacks=).
@@ -1151,6 +1211,12 @@ inline void CmdDyn(VkCommandBuffer c,uint32_t what,uint32_t face,const float *f,
     if(!on){uint32_t u;memcpy(&u,f,4);switch(what){case 0:dynst::pblend(c,f);break;case 1:dynst::pcmp(c,face,u);break;case 2:dynst::pwr(c,face,u);break;case 3:dynst::pref(c,face,u);break;case 4:dynst::pbias(c,f[0],f[1],f[2]);break;default:dynst::plw(c,f[0]);break;}return;}
     PDyn &q=*reinterpret_cast<PDyn*>(alloc(K_DYN,c,sizeof(PDyn)));q.what=what;q.face=face;memset(q.f,0,sizeof q.f);memcpy(q.f,f,nf*4);commit();}
 inline void CmdFillBuffer(VkCommandBuffer c,VkBuffer b,VkDeviceSize off,VkDeviceSize size,uint32_t data){Tm tm;if(!on){vkCmdFillBuffer(c,b,off,size,data);return;}PFill &q=*reinterpret_cast<PFill*>(alloc(K_FILL_BUF,c,sizeof(PFill)));q.b=b;q.off=off;q.size=size;q.data=data;q.pad=0;commit();}
+// [ETERNAL cpu] DM_GFX_RECORD_FAT: the draw's packet (see PDrawFat); false = too big for the ring, the caller records the classic way
+inline bool CmdDrawFat(VkCommandBuffer c,const PDrawFat &d,const uint32_t *off,const FVb *vb){Tm tm;
+    const size_t ob=(size_t(d.noff)*4+7)&~size_t(7);uint8_t *p=alloc(K_DRAW_FAT,c,sizeof(PDrawFat)+ob+size_t(d.nvb)*sizeof(FVb));if(!p)return false;
+    memcpy(p,&d,sizeof d);uint8_t *w=p+sizeof d;if(d.noff)memcpy(w,off,size_t(d.noff)*4);if(ob>size_t(d.noff)*4)memset(w+size_t(d.noff)*4,0,ob-size_t(d.noff)*4);w+=ob;if(d.nvb)memcpy(w,vb,size_t(d.nvb)*sizeof(FVb));
+    ++fat_front;commit();return true;}
+inline bool fat_on(){return fat && on;}
 #undef VKREC_DIRECT
 // NVN PERF rec, once per PERF window (f = frames, tf = frames timed by the CPU sampler); also reset at an A/B phase flip (window_reset).
 uint64_t b_busy=0,b_exec=0,b_wakes=0,b_submit=0,b_submits=0,b_subwaits=0,b_subwait_ns=0;
@@ -1162,11 +1228,14 @@ void report(int ab,double f,double tf){
     const double busy=(busy_ns.load()-b_busy)/1e6/f,sync_ms=sync_ns/1e6/f,full_ms=full_ns/1e6/f,subwait_ms=(sub_wait_ns.load()-b_subwait_ns)/1e6/f;
     uint64_t sync_n=0;for(auto s:syncs)sync_n+=s;
     xbg_logf("NVN PERF rec ab=%d mode=%d on=%.2f cmd_ms=%.3f cmd_calls=%.0f packets=%.0f kb=%.1f executed=%.0f kicks=%.1f wakes=%.1f syncs=%.2f sync_ms=%.3f sync_by=slot%llu/alloc%llu/big%llu/pnext%llu/present%llu/finish%llu/shutdown%llu"
-        " full=%.2f full_ms=%.3f subwaits=%.2f subwait_ms=%.3f fallbacks=%llu busy_ms=%.3f submit_ms=%.3f submits=%.2f saved_ms=%.3f max_lag_kb=%.1f drifts=%llu err=%d",
+        " full=%.2f full_ms=%.3f subwaits=%.2f subwait_ms=%.3f fallbacks=%llu busy_ms=%.3f submit_ms=%.3f submits=%.2f saved_ms=%.3f max_lag_kb=%.1f drifts=%llu err=%d"
+        " publishes=%.0f batch_kb=%llu fat=%.0f/%.0f fat_binds=%.0f fat_skipped=%.0f",   /* [ETERNAL cpu] publishes: head stores per frame (= packets without DM_GFX_RECORD_BATCH); fat=front/executed */
         ab,mode,slots_all?double(slots_on)/double(slots_all):0.0,tf>0?cmd_ns/1e6/tf:-1.0,tf>0?cmd_calls/tf:-1.0,packets/f,bytes/1024.0/f,(executed.load()-b_exec)/f,kicks/f,(wakes.load()-b_wakes)/f,sync_n/f,sync_ms,
         (unsigned long long)syncs[W_SLOT],(unsigned long long)syncs[W_ALLOC],(unsigned long long)syncs[W_BIG],(unsigned long long)syncs[W_PNEXT],(unsigned long long)syncs[W_PRESENT],(unsigned long long)syncs[W_FINISH],(unsigned long long)syncs[W_SHUTDOWN],
         full_waits/f,full_ms,(sub_waits.load()-b_subwaits)/f,subwait_ms,(unsigned long long)fallbacks,busy,(submit_ns.load()-b_submit)/1e6/f,(submits.load()-b_submits)/f,
-        mode==1?busy-sync_ms-full_ms-subwait_ms:0.0,max_lag/1024.0,(unsigned long long)drifts.load(std::memory_order_relaxed),err.load());
+        mode==1?busy-sync_ms-full_ms-subwait_ms:0.0,max_lag/1024.0,(unsigned long long)drifts.load(std::memory_order_relaxed),err.load(),
+        batch_bytes?publishes/f:packets/f,(unsigned long long)(batch_bytes>>10),fat_front/f,fat_draws.load()/f,fat_binds.load()/f,fat_skipped.load()/f);
+    publishes=0;fat_front=0;fat_draws=0;fat_binds=0;fat_skipped=0;
     window_reset();
 }
 }
@@ -9428,6 +9497,7 @@ inline bool skip_draw(){
     if(kind==1 || (kind==2 && !render && mode>=2)){++cond_skipped;return true;}
     return false;
 }
+inline bool gpu_would(){return kind==2 && mode==1 && gpu_ok;}   // [ETERNAL cpu] gpu_begin would record a conditional rendering begin
 inline bool gpu_begin(VkCommandBuffer cmd){
     if(kind!=2 || mode!=1 || !gpu_ok)return false;
     VkConditionalRenderingBeginInfoEXT bi{VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT};bi.buffer=buf;bi.offset=off;if(vkrec::on)vkrec::CmdCondBegin(reinterpret_cast<void*>(pbegin),cmd,buf,off);else pbegin(cmd,&bi);++cond_gpu;return true;
@@ -9732,6 +9802,38 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
     if(state.ds.dt || state.ds.st || state.bounds.enable)open_pass.depth_used=true;
     if(state.rt.depth && (state.ds.dw || state.ds.st))open_pass.depth_written=true;if(active_colors)open_pass.color_targets=true;
     if(new_run){end_occlusion_query();begin_occlusion_query(c.command,occlusion,occlusion_index);}
+    // [ETERNAL cpu] the viewport / scissor of this draw (shared by the classic bind block and DM_GFX_RECORD_FAT); false: the draw is skipped
+    auto draw_viewport=[&](VkViewport &viewport)->bool{
+    if(xbg_nvn_viewport(&viewport,state.viewport.x,state.viewport.y,state.viewport.width,state.viewport.height*float(ui_vs),state.viewport.minDepth,state.viewport.maxDepth)!=0){
+        static unsigned told=0;if(told++<8)xbg_logf("NVN draw skipped: invalid viewport x=%g y=%g w=%g h=%g depth %g..%g",state.viewport.x,state.viewport.y,state.viewport.width,state.viewport.height,state.viewport.minDepth,state.viewport.maxDepth);
+        return false;}
+    if(taafix::lower_left()){viewport.y+=viewport.height;viewport.height=-viewport.height;}   // DM_GFX_TAA_FIX 2: NVN lower-left, NDC -1 -> row y
+    need(viewport.width<=properties.limits.maxViewportDimensions[0] && std::fabs(viewport.height)<=properties.limits.maxViewportDimensions[1] && viewport.x>=properties.limits.viewportBoundsRange[0] && viewport.x+viewport.width<=properties.limits.viewportBoundsRange[1] && viewport.y>=properties.limits.viewportBoundsRange[0] && viewport.y<=properties.limits.viewportBoundsRange[1] && viewport.y+viewport.height>=properties.limits.viewportBoundsRange[0],"NVN viewport exceeds device bounds");
+        return true;};
+    auto draw_scissor=[&]()->VkRect2D{
+    VkRect2D sc=scissor(p);
+    if(ui_uy>0 || ui_vs!=1){long so=g_ui_moff!=0?lround(ui_uy*p.height):0;int64_t y0=sc.offset.y<=0?0:sc.offset.y+so,y1=ui_vs!=1?int64_t(p.height):int64_t(sc.offset.y)+sc.extent.height+so;   // 剪裁跟着下移；从顶边起的不动（宿主上提的贴顶控件） | the scissor moves down with it; ones starting at the top edge stay (controls the host lifted to the top)
+        if(y1>int64_t(p.height))y1=p.height;if(y1<y0)y1=y0;sc.offset.y=int32_t(y0);sc.extent.height=uint32_t(y1-y0);}
+        return sc;};
+    // [ETERNAL cpu] DM_GFX_RECORD_FAT (needs DM_GFX_RECORD_THREAD): the whole bind state and the draw as one packet; dm-record dedups the binds (vkrec::RBC).
+    // Not for GPU-indirect draws, GPU conditional rendering (COND_RENDER=1), pass profiling or STAGE_SETS=3: those keep the classic packets below.
+    bool fat_done=false;
+    if(vkrec::fat_on() && !gi && !condr::gpu_would() && !slots[slot_index].prof && !stagesets::ps()){
+        VkViewport viewport{};if(!draw_viewport(viewport))return;const VkRect2D sc=draw_scissor();
+        vkrec::PDrawFat q{};q.pipe=pipeline.pipeline;q.layout=d.pipeline_layout;q.sets[0]=d.set;q.nsets=1;
+#ifdef DM_GAME_ETERNAL
+        if(d.entry && d.entry->pool){q.sets[1]=bindless::slot_set();q.nsets=2;}   // set 1: the slot's bindless pool mirror
+#endif
+        q.vp=viewport;q.sc=sc;q.flags=(pipeline.transient?vkrec::F_TRANSIENT:0u)|(stagesets::mode>0?vkrec::F_SS:0u);
+        if(dyn_state_mode()&1){q.flags|=vkrec::F_DYN;memcpy(q.blend,state.blend_color,16);for(unsigned k=0;k<2;k++){q.cmp[k]=state.stencil_compare[k];q.wr[k]=state.stencil_write[k];q.ref[k]=state.stencil_ref[k];}
+            q.bias[0]=bias_constant();q.bias[1]=state.bias[2];q.bias[2]=state.bias[0];}
+        q.noff=uint32_t(d.dynamic_offsets.size());
+        static std::vector<vkrec::FVb> fvb;fvb.clear();for(auto &v:vertex_buffers)fvb.push_back({v.first,0u,v.second->buffer,v.second->offset});q.nvb=uint32_t(fvb.size());
+        if(indexed){q.flags|=vkrec::F_IDX;q.ib=ib->buffer;q.ibo=ib->offset;q.itype=uint32_t(index_type);q.count=uint32_t(count);q.inst=uint32_t(indexed->instances);q.vo=indexed->base_vertex;q.finst=uint32_t(indexed->base_instance);}
+        else{q.count=uint32_t(count);q.inst=instances;q.first=uint32_t(first);q.finst=first_instance;}
+        if(vkrec::CmdDrawFat(c.command,q,d.dynamic_offsets.data(),fvb.data())){bind_cache.cmd=VK_NULL_HANDLE;fat_done=true;}   // the front's bind cache no longer knows this command buffer
+    }
+    if(!fat_done){
     BindCache &bc=bind_cache;if(!bind_cache_enabled || bc.cmd!=c.command || pipeline.transient){bc=BindCache{};bc.cmd=c.command;}
     if(bc.pipe!=pipeline.pipeline){vkrec::CmdBindPipeline(c.command,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline.pipeline);bc.pipe=pipeline.pipeline;}else ++binds_skipped;
     if(dyn_state_mode()&1){   // [ETERNAL nx2b] DM_GFX_DYN_STATE: the dynamic values this draw's state asks for, when they differ from what this command buffer holds
@@ -9764,16 +9866,9 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
     // [DOOM] A viewport Vulkan cannot take (zero / negative size, depth range outside [0,1], non-finite) used to be fatal; DOOM
     // sets one now and then (a crash on 28.10 right after two gamepad buttons, menu / pause transition). Such a draw covers no pixels
     // on the Switch either: it is skipped (and logged a few times) instead of ending the game.
-    VkViewport viewport{};
-    if(xbg_nvn_viewport(&viewport,state.viewport.x,state.viewport.y,state.viewport.width,state.viewport.height*float(ui_vs),state.viewport.minDepth,state.viewport.maxDepth)!=0){
-        static unsigned told=0;if(told++<8)xbg_logf("NVN draw skipped: invalid viewport x=%g y=%g w=%g h=%g depth %g..%g",state.viewport.x,state.viewport.y,state.viewport.width,state.viewport.height,state.viewport.minDepth,state.viewport.maxDepth);
-        return;}
-    if(taafix::lower_left()){viewport.y+=viewport.height;viewport.height=-viewport.height;}   // DM_GFX_TAA_FIX 2: NVN lower-left, NDC -1 -> row y
-    need(viewport.width<=properties.limits.maxViewportDimensions[0] && std::fabs(viewport.height)<=properties.limits.maxViewportDimensions[1] && viewport.x>=properties.limits.viewportBoundsRange[0] && viewport.x+viewport.width<=properties.limits.viewportBoundsRange[1] && viewport.y>=properties.limits.viewportBoundsRange[0] && viewport.y<=properties.limits.viewportBoundsRange[1] && viewport.y+viewport.height>=properties.limits.viewportBoundsRange[0],"NVN viewport exceeds device bounds");
+    VkViewport viewport{};if(!draw_viewport(viewport))return;
     if(!bc.has_vp || memcmp(&bc.vp,&viewport,sizeof viewport)){vkrec::CmdSetViewport(c.command,0,1,&viewport);bc.vp=viewport;bc.has_vp=true;}else ++binds_skipped;
-    VkRect2D sc=scissor(p);
-    if(ui_uy>0 || ui_vs!=1){long so=g_ui_moff!=0?lround(ui_uy*p.height):0;int64_t y0=sc.offset.y<=0?0:sc.offset.y+so,y1=ui_vs!=1?int64_t(p.height):int64_t(sc.offset.y)+sc.extent.height+so;   // 剪裁跟着下移；从顶边起的不动（宿主上提的贴顶控件） | the scissor moves down with it; ones starting at the top edge stay (controls the host lifted to the top)
-        if(y1>int64_t(p.height))y1=p.height;if(y1<y0)y1=y0;sc.offset.y=int32_t(y0);sc.extent.height=uint32_t(y1-y0);}
+    VkRect2D sc=draw_scissor();
     if(!bc.has_sc || memcmp(&bc.sc,&sc,sizeof sc)){vkrec::CmdSetScissor(c.command,0,1,&sc);bc.sc=sc;bc.has_sc=true;}else ++binds_skipped;
     for(auto &b:vertex_buffers){VkDeviceSize off=b.second->offset;if(b.first<16 && bc.vb[b.first]==b.second->buffer && bc.vbo[b.first]==off){++binds_skipped;continue;}
         vkrec::CmdBindVertexBuffers(c.command,b.first,1,&b.second->buffer,&off);if(b.first<16){bc.vb[b.first]=b.second->buffer;bc.vbo[b.first]=off;}}
@@ -9785,6 +9880,8 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
     else if(gi){if(gi->count)draw_indirect_count(c.command,gi->args->buffer,gi->args->offset,gi->count->buffer,gi->count->offset,gi->max_count,gi->stride);else vkrec::CmdDrawIndirect(c.command,gi->args->buffer,gi->args->offset,1,gi->stride);}
     else vkrec::CmdDraw(c.command,count,instances,first,first_instance);
     if(cond_gpu_draw)condr::gpu_end(c.command);
+    }   // !fat_done
+    vkrec::draw_done();   // [ETERNAL cpu] DM_GFX_RECORD_BATCH: the draw's packets go to dm-record together
     DRAW_MARK(6);   // [perf4] section boundary (DM_GFX_DRAW_PROFILE): time since the previous mark goes to section 6-1
     mark_storage_images();
     for(unsigned st=0;st<5 && !storage_image_draw;st++)if(state.shader[st])for(auto &b:state.shader[st]->bindings)if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE){storage_image_draw=true;break;}
@@ -11128,7 +11225,7 @@ static void reg_submit(const DeferredReg &r){
 static void xbg_submit_now(int n,const uint64_t *handles){std::lock_guard<std::recursive_mutex> lock(mutex);mt::Submit mt_scope;   /* [ETERNAL S5] DM_GFX_MT: copies deferred only inside, all landed before the mutex is released */drain_regs();ctl::apply();   /* [ETERNAL nx2b] DM_CTL */zcv::apply();   /* [ETERNAL] DM_GFX_ZC_VIRTUAL: mappings made before this submit was queued */
     ts::pump();   // [ETERNAL] texstream: prepared textures land ahead of this submit's commands (per-frame budget)
     if(deferred_live_profile && !timing.top){uint64_t current=stats.presents.load();timing=XbgCpuTiming(timing_clock);++timing_gen;timing_first=current+2;timing_last=timing_first+deferred_live_profile-1;deferred_live_profile=0;}
-   TimingRoot timing_root;CPU_SCOPE(Other);need(initialized && !failed,"Game Vulkan backend not initialized/healthy");uint64_t begin=timing_clock();chunk::t0=begin;{CPU_SCOPE2(SubmitPre);zcubo::check();snapshot_reset();}uint64_t budget=0;for(int i=0;i<n;i++)execute(reinterpret_cast<const uint8_t*>(handles[i]),0,budget);if(vt_fix_mask()&1)cpu_visible_flush();++stats.submissions;++submitted;if(sync_mode)complete_all();const uint64_t spent=timing_clock()-begin;perf.submit_cpu_ns+=spent;++chunk::guest_submits;chunk::guest_ns+=spent;chunk::guest_max_ns=std::max(chunk::guest_max_ns,spent);submit_chunk(spent);}
+   TimingRoot timing_root;CPU_SCOPE(Other);need(initialized && !failed,"Game Vulkan backend not initialized/healthy");uint64_t begin=timing_clock();chunk::t0=begin;{CPU_SCOPE2(SubmitPre);zcubo::check();snapshot_reset();}uint64_t budget=0;for(int i=0;i<n;i++)execute(reinterpret_cast<const uint8_t*>(handles[i]),0,budget);if(vt_fix_mask()&1)cpu_visible_flush();vkrec::draw_done();/* [ETERNAL cpu] DM_GFX_RECORD_BATCH */++stats.submissions;++submitted;if(sync_mode)complete_all();const uint64_t spent=timing_clock()-begin;perf.submit_cpu_ns+=spent;++chunk::guest_submits;chunk::guest_ns+=spent;chunk::guest_max_ns=std::max(chunk::guest_max_ns,spent);submit_chunk(spent);}
 extern "C" uint64_t xbg_legacy_last_fence(){return gfx_async?gfx_enqueued.load():[]{std::lock_guard<std::recursive_mutex> lock(mutex);return submitted;}();}
 extern "C" int xbg_legacy_wait(uint64_t fence,uint64_t timeout){
     // 不取锁的提前返回只用于新写法；旧写法（非鸿蒙缺省）先判 failed，与原来逐条相同
