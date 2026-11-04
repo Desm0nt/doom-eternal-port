@@ -746,7 +746,9 @@ extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t byte
      if(ok){if(di_ext)dext.push_back(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);di_on.descriptorBindingPartiallyBound=VK_TRUE;di_on.descriptorBindingSampledImageUpdateAfterBind=VK_TRUE;di_on.pNext=draw.pNext;draw.pNext=&di_on;dm_vk_descriptor_indexing=1;
          // [ETERNAL nx2a] DM_GFX_PARTS: a slot is submitted in parts, so its bindless mirror can be written while earlier parts still run on the GPU; that is legal only
          // for ids those parts do not use, with UPDATE_UNUSED_WHILE_PENDING on the bindings. Asked for only with parts on (default off = the device as before).
-         if(const char *pe=getenv("DM_GFX_PARTS");pe && atoi(pe)>0 && di.descriptorBindingUpdateUnusedWhilePending){di_on.descriptorBindingUpdateUnusedWhilePending=VK_TRUE;dm_vk_unused_pending=1;}}
+         // [ETERNAL p3] DM_GFX_BINDLESS_HEAP: one pool heap for every frame slot (xbg_game.cpp bindless::heap_mode) is written while earlier submissions run: the same flag.
+         auto env_on=[](const char *n){const char *e=getenv(n);return e && atoi(e)>0;};
+         if((env_on("DM_GFX_PARTS") || env_on("DM_GFX_BINDLESS_HEAP")) && di.descriptorBindingUpdateUnusedWhilePending){di_on.descriptorBindingUpdateUnusedWhilePending=VK_TRUE;dm_vk_unused_pending=1;}}
      __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","Descriptor indexing ext=%d core=%d partiallyBound=%u sampledImageUpdateAfterBind=%u runtimeArray=%u nonUniformSampled=%u dynamicIndexing=%u unusedWhilePending=%u(on %d) -> %s",
         int(di_ext),int(di_core),unsigned(di.descriptorBindingPartiallyBound),unsigned(di.descriptorBindingSampledImageUpdateAfterBind),unsigned(di.runtimeDescriptorArray),unsigned(di.shaderSampledImageArrayNonUniformIndexing),
         unsigned(features.features.shaderSampledImageArrayDynamicIndexing),unsigned(di.descriptorBindingUpdateUnusedWhilePending),dm_vk_unused_pending,ok?"enabled":"off (bindless shaders are skipped)");}

@@ -99,6 +99,7 @@ static void flags_init(void) {
     g_flag.thr = !!getenv("DM_THR"); g_flag.svc = !!getenv("DM_SVC"); g_flag.fs = !!getenv("DM_FS");
     g_flag.movie = !!getenv("DM_MOVIE"); g_flag.dbg = !!getenv("DM_DBG"); g_flag.imports = !!getenv("DM_IMPORTS");
     g_flag.bootprof = !!getenv("DM_BOOTPROF");
+    { const char *dg = getenv("DM_GFX_DIAG"); if (dg && dg[0] == '0' && !dg[1]) g_flag.dbg = 0; }   // [ETERNAL g1] DM_GFX_DIAG=0: no guest debug prints (xbg_game.cpp namespace g1)
 }
 
 // 启动时间线零点 = 进程创建时刻（sysctl KERN_PROC_PID 的 p_starttime，墙钟）换算到 now_ns 单调时基；Mac / iOS 同口径
