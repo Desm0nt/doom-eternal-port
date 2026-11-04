@@ -757,6 +757,7 @@ constexpr unsigned slot_max=3;   // [DOOM r1] frame slots allocated; slot_count 
 namespace wtrack{extern uint64_t copied_bytes,dirty_pages,mismatches,fallbacks;}
 extern bool dyn_partial_enabled;extern std::atomic<uint64_t> memo_epoch,buffer_memo_epoch;extern uint64_t key_diff[14];extern uint64_t memo_bump[5];extern uint64_t xmemo_hits,xmemo_drops;struct PinRef{VkDescriptorSetLayout layout;uint32_t refs;};extern std::unordered_map<VkDescriptorSet,PinRef> memo_pinned[slot_max];
 extern bool pipe_stats;   // [perf4, from DOOM 2016 port] warm builds capture statistics too (DM_GFX_PIPE_STATS)
+namespace descfast{void report(double f,double tf);}   // [P5] DM_GFX_DESC_FAST
 extern bool memo_bindless();extern uint64_t desc_stale[9],desc_variant_hits,desc_variant_new,desc_memo_cold;extern bool desc_reuse();extern uint64_t desc_stream_gen[3];   // [ETERNAL] descriptor memo stale causes (DM_GFX_DESC_REUSE)
 extern uint64_t memo_front_hits;extern uint64_t desc_memo_hits,desc_memo_misses,desc_memo_why[12],memo_bl[6],desc_ns[6],noload_passes,img_cache_hits,img_cache_misses,noload_why[8],binds_skipped,set_binds,set_bind_offsets,set_binds_offsets_only,offset_changes[10],offset_changed_at[32];
 namespace warm{extern uint64_t hits,creates,create_ns,create_max_ns;extern std::atomic<uint64_t> built,failed,build_ns,async_built,async_skips,compiled;extern bool async_on;void flush();void register_module(VkShaderModule m,const std::string &key);
@@ -1959,6 +1960,7 @@ void perf_frame(){
     if(warm::sh_hits || warm::sh_sync){xbg_logf("NVN PERF warm_sh hits=%llu waits=%llu wait_ms=%.1f sync=%llu recorded=%llu prebuilt=%llu prebuild_failed=%llu prebuild_ms=%.0f",(unsigned long long)warm::sh_hits,(unsigned long long)warm::sh_waits,warm::sh_wait_ns/1e6,(unsigned long long)warm::sh_sync,(unsigned long long)warm::sh_recorded,(unsigned long long)warm::sh_built.load(),(unsigned long long)warm::sh_failed.load(),warm::sh_build_ns.load()/1e6);warm::sh_hits=warm::sh_waits=warm::sh_wait_ns=warm::sh_sync=0;}
     xbg_logf("NVN PERF setcache ab=%d hits=%.1f misses=%.1f template=%.1f plain=%.1f memo_hits=%.1f memo_misses=%.1f memo_front=%.1f why=texel%.1f/simg%.1f/dm%.1f/dynbuf%.1f/store%.1f/default%.1f/slot%.1f/tslot%.1f/unstable%.1f/ssbo_local%.1f bindless=%d draws%.1f/hits%.1f/stored%.1f/hpeek%.1f/speek%.1f/zero%.1f hit_pct=%.0f",int(ab_frame_on),set_cache_hits/f,set_cache_misses/f,template_updates/f,plain_updates/f,desc_memo_hits/f,desc_memo_misses/f,memo_front_hits/f,desc_memo_why[0]/f,desc_memo_why[1]/f,desc_memo_why[2]/f,desc_memo_why[3]/f,desc_memo_why[4]/f,desc_memo_why[5]/f,desc_memo_why[6]/f,desc_memo_why[7]/f,desc_memo_why[9]/f,desc_memo_why[10]/f,int(memo_bindless()),memo_bl[0]/f,memo_bl[1]/f,memo_bl[2]/f,memo_bl[3]/f,memo_bl[4]/f,memo_bl[5]/f,100.0*desc_memo_hits/std::max<double>(1,double(desc_memo_hits+set_cache_hits+set_cache_misses)));desc_memo_hits=desc_memo_misses=memo_front_hits=0;for(auto &w:desc_memo_why)w=0;for(auto &w:memo_bl)w=0;xbg_logf("NVN PERF keydiff shader%.0f pool%.0f ubo%.0f uaddr%.0f size%.0f vp%.0f alpha%.0f drv%.0f tex%.0f samp%.0f saddr%.0f same%.0f new%.0f len%.0f",key_diff[0]/tf,key_diff[1]/tf,key_diff[2]/tf,key_diff[3]/tf,key_diff[4]/tf,key_diff[5]/tf,key_diff[6]/tf,key_diff[7]/tf,key_diff[8]/tf,key_diff[9]/tf,key_diff[10]/tf,key_diff[11]/tf,key_diff[12]/tf,key_diff[13]/tf);for(auto &k:key_diff)k=0;   // per timed frame
     memogen::report(f);   // [ETERNAL nx2a] DM_GFX_MEMO_GEN
+    descfast::report(f,tf);   // [P5] DM_GFX_DESC_FAST
     // [ETERNAL] desc_memo_why[3] ("dynbuf") counts every stale hit; split by cause. stale = memo entries found by key but rejected, per frame:
     // ubo = dynamic uniform buffer VkBuffer/order, blk = support/driver block buffer, rev/ident/find = image record revision / texture identity / live image,
     // texel = resident texel copy, stbuf/stoff = read-only storage snapshot landed in another buffer / at another offset, fb = feedback-written image;
@@ -6825,8 +6827,11 @@ void upgrade_mutable(Image &im,VkFormat want){
     ++memo_epoch;img_cache.clear();++mutable_upgrades;last_pass_reset();
     xbg_logf("NVN mutable upgrade serial=%llu fmt=%d listed_formats=%zu %ux%ux%u levels=%u layers=%u copied=%d total=%llu",(unsigned long long)im.source.serial,int(im.fmt),im.view_formats.size(),im.width,im.height,im.depth,im.levels,im.layers,int(copied),(unsigned long long)mutable_upgrades);
 }
-struct DescMemo{const LayoutEntry *entry;VkDescriptorSet set;VkPipelineLayout pipeline_layout;std::vector<uint32_t> dynamic_offsets;std::vector<MemoImage> images;struct Dyn{uint64_t order;VkBuffer buffer;uint32_t offset;bool uniform;uint8_t src=0,ns=0,bank=0;};std::vector<Dyn> dyn;bool persistent=false;std::vector<std::pair<uint64_t,const void*>> tex_ids;struct Stor{uint64_t base,bytes;VkBuffer buffer;VkDeviceSize offset;};std::vector<Stor> stor;
-    struct Texel{const RegisteredTexture *record;uint64_t revision,base,bytes,gen;uint32_t format;};std::vector<Texel> texel;uint64_t checked_gen=0;size_t reserve=0;uint64_t vgen=0;};   // vgen: DM_GFX_DESC_REUSE variant, desc_stream_gen+1 when stored; checked_gen: memo_check_gen at its last passed image checks   // texel: resident uniform texel buffers (texel_acquire)
+struct DescMemo{const LayoutEntry *entry;VkDescriptorSet set;VkPipelineLayout pipeline_layout;std::vector<uint32_t> dynamic_offsets;std::vector<MemoImage> images;struct Dyn{uint64_t order;VkBuffer buffer;uint32_t offset;bool uniform;uint8_t src=0,ns=0,bank=0;uint16_t w=0xffff;};std::vector<Dyn> dyn;   // w: [P5] the write (payload index) of this dynamic buffer
+bool persistent=false;std::vector<std::pair<uint64_t,const void*>> tex_ids;struct Stor{uint64_t base,bytes;VkBuffer buffer;VkDeviceSize offset;};std::vector<Stor> stor;
+    struct Texel{const RegisteredTexture *record;uint64_t revision,base,bytes,gen;uint32_t format;};std::vector<Texel> texel;uint64_t checked_gen=0;size_t reserve=0;uint64_t vgen=0;
+    struct VF{DescMemo *v=nullptr;uint64_t egen=0,h=0;};VF vf[2];uint8_t vf_next=0;   // [P5] DM_GFX_DESC_FAST 1: variants of this (base) entry by dynamic-buffer signature (h), valid while no entry of the slot's memo was erased (egen)
+    std::vector<DescEntry> payload;uint64_t psig=0;bool pay_ok=false;};   // [P5] DM_GFX_DESC_FAST 2: the build's template payload (write order) and its signature hash   // vgen: DM_GFX_DESC_REUSE variant, desc_stream_gen+1 when stored; checked_gen: memo_check_gen at its last passed image checks   // texel: resident uniform texel buffers (texel_acquire)
 struct DynUbo{uint64_t order,address;size_t copy;};
 // Cross-frame memo (Claude C147): the memo lives per frame slot and survives submits. An entry is persistent when its set
 // holds no per-frame snapshot except dynamic uniform buffers (re-snapshotted on every hit, only the offset moves) and the
@@ -6853,6 +6858,55 @@ std::vector<MemoImage> desc_memo_images;std::vector<DescMemo::Dyn> desc_memo_dyn
 // buffers finds that variant. The set is the one a rebuild would write (same buffers, offsets from the fresh snapshots), so rendering is unchanged.
 uint64_t desc_stale[9]={},desc_variant_hits=0,desc_variant_new=0,desc_memo_cold=0,desc_stream_gen[3]={};int desc_reuse_on=-1;
 bool desc_reuse(){if(desc_reuse_on<0){const char *e=getenv("DM_GFX_DESC_REUSE");desc_reuse_on=e?atoi(e)!=0:1;xbg_logf("NVN descriptor memo variants DM_GFX_DESC_REUSE=%d",desc_reuse_on);}return desc_reuse_on>0;}
+// [P5] DM_GFX_DESC_FAST (default 0 = the old path exactly): less per-draw work for a descriptor memo hit, every part a function of the state it reads. Bits:
+//  1 VFRONT: a DM_GFX_DESC_REUSE variant is found through a pointer front in its base entry instead of copying the key, appending the buffer handles and
+//    hashing / comparing ~50 words again (~1800 of ~2600 hits a heavy frame went that way, NVN PERF descstale "variant hits"). A front entry is taken only
+//    when the variant's own dynamic-buffer test passes for the current buffers (then its key is the key + buffer handles the find would build: the same
+//    entry); otherwise the find runs as before. Fronts die with any erase from the slot's memo (memo_erase_gen; entries never move on insert).
+//  2 VCLONE: an entry stale only by its dynamic buffers (a uniform block / support / driver block now in another VkBuffer: "stale ubo/blk", 30-80 full
+//    rebuilds of ~40 us a heavy frame) is not rebuilt. Its other checks (image records, resident texel copies, read-only storage, feedback) and the
+//    hit's image binds run as on a hit; when they pass, a new set is written from the entry's stored template payload with the current dynamic buffers
+//    (one vkUpdateDescriptorSetWithTemplate) and stored where the rebuild would have stored it (variant key, pinned when persistent). The checks are what
+//    makes a hit equal to a rebuild; the dynamic buffers are the only inputs that differ, and they are written from the current state.
+//  4 LOGCACHE: ubo_storage's log de-duplication (std::set of (shader key string, binding), every source-11 peek) is fronted by a direct-mapped cache of
+//    the pairs already inserted (same lines are logged unless a freed shader's key string is reallocated at the same address).
+//  8 FBLAZY: fb_begin no longer looks every written attachment's image up per draw; fb_written resolves them when a sampled image is compared.
+// DM_GFX_DESC_FAST_VERIFY=N: every Nth VFRONT hit also runs the find and compares the entry (NVN PERF descfast verify bad= must stay 0).
+// DM_GFX_DESC_PROF=1: on profiled frames the hit path is split into phases (NVN PERF descfast-prof; costs a clock read per phase itself, off by default).
+// NVN PERF descfast (every window): per-frame counts of the fast paths, and on profiled frames ns per descriptors() call by outcome (hit / build / clone /
+// other) and the frame's total descriptors() wall time (includes bindless::sync and the build's nested scopes, unlike parts_ms "descriptor").
+namespace descfast{
+int mode=-1,verify=0,prof=0;uint64_t vtick=0,vchecks=0,vbad=0;
+uint64_t vfront_hits=0,vfront_misses=0,clones=0,clone_ineligible=0,clone_failed=0,lc_hits=0;
+uint64_t ns[4]={},nt[4]={};   // profiled frames, by outcome: 0 hit, 1 build (memoizable or not), 2 clone, 3 other (abandoned / not reached)
+uint64_t ph[8]={},ph_n=0;     // DM_GFX_DESC_PROF hit phases: 0 pre (fb_begin, bindless sync) 1 key 2 lookup 3 uniform snapshots 4 dynamic check + variant 5 records 6 image binds 7 out
+uint64_t memo_erase_gen[slot_max]={1,1,1};
+std::vector<DescEntry> payload;uint64_t psig=0;bool pay_ok=false;   // the payload descriptors_build captured for the entry being stored
+enum{VFRONT=1,VCLONE=2,LOGCACHE=4,FBLAZY=8};
+void init(){if(mode>=0)return;const char *e=getenv("DM_GFX_DESC_FAST"),*v=getenv("DM_GFX_DESC_FAST_VERIFY"),*p=getenv("DM_GFX_DESC_PROF");
+    mode=e && *e?int(strtol(e,nullptr,0)):0;if(mode<0)mode=0;verify=v && *v?std::max(0,atoi(v)):0;prof=p && *p?atoi(p):0;
+    xbg_logf("NVN descfast: DM_GFX_DESC_FAST=%#x (1 variant front, 2 clone sets stale by dynamic buffers, 4 ssbo log cache, 8 lazy feedback lookup) verify every %d (DM_GFX_DESC_FAST_VERIFY, 0 off) prof=%d (DM_GFX_DESC_PROF)",mode,verify,prof);}
+inline bool on(int bit){if(mode<0)init();return (mode&bit)!=0;}
+inline bool prof_on(){if(mode<0)init();return prof>0;}
+inline bool verify_now(){return verify>0 && ++vtick%uint64_t(verify)==0;}
+void bad(const char *what,const char *detail){++vbad;static unsigned told=0;if(told++<8)xbg_logf("【红】NVN descfast verify MISMATCH %s: %s (bad %llu of %llu checks)",what,detail,(unsigned long long)vbad,(unsigned long long)vchecks);}
+inline uint64_t suf_hash(const std::vector<uint64_t> &v){uint64_t h=1469598103934665603ull^v.size();for(uint64_t x:v)h=(h^x)*1099511628211ull;return h^(h>>29);}
+DescMemo *vfront_find(DescMemo &base,const std::vector<uint64_t> &suf){const uint64_t h=suf_hash(suf),g=memo_erase_gen[slot_index];
+    for(auto &f:base.vf)if(f.v && f.egen==g && f.h==h)return f.v;return nullptr;}
+void vfront_put(DescMemo &base,const std::vector<uint64_t> &suf,DescMemo *v){const uint64_t h=suf_hash(suf),g=memo_erase_gen[slot_index];
+    for(auto &f:base.vf)if(f.h==h || f.egen!=g || !f.v){f={v,g,h};return;}base.vf[base.vf_next++&1]={v,g,h};}
+// The template signature hash descriptors_build computes over its writes (binding << 40 | element << 8 | type), here over a layout's template signature.
+inline uint64_t sig_hash(const std::vector<uint64_t> &sig){uint64_t h=1469598103934665603ull;for(uint64_t w:sig)h=(h^w)*1099511628211ull;return h^sig.size();}
+// An entry can be cloned: it has the payload of its build and the layout's template takes it.
+bool clone_ok(const DescMemo &m){return m.pay_ok && m.set && m.entry && m.entry->tmpl && m.payload.size()==m.entry->tmpl_sig.size() && m.psig==sig_hash(m.entry->tmpl_sig);}
+void report(double f,double tf){if(mode<0)init();
+    auto per=[](int i){return nt[i]?double(ns[i])/double(nt[i]):0.0;};
+    xbg_logf("NVN PERF descfast mode=%#x per_frame vfront=%.1f vfind=%.1f clones=%.1f clone_ineligible=%.1f clone_failed=%.1f logcache=%.1f | profiled ns/call hit=%.0f (%.1f) build=%.0f (%.1f) clone=%.0f (%.1f) other=%.0f (%.1f) total_ms=%.2f | verify checks=%llu bad=%llu",
+        mode,vfront_hits/f,vfront_misses/f,clones/f,clone_ineligible/f,clone_failed/f,lc_hits/f,per(0),nt[0]/tf,per(1),nt[1]/tf,per(2),nt[2]/tf,per(3),nt[3]/tf,(ns[0]+ns[1]+ns[2]+ns[3])/1e6/tf,(unsigned long long)vchecks,(unsigned long long)vbad);
+    if(prof>0 && ph_n){const double n=double(ph_n);xbg_logf("NVN PERF descfast-prof hit ns pre=%.0f key=%.0f lookup=%.0f ubo=%.0f dyn=%.0f records=%.0f images=%.0f out=%.0f (profiled hits %.1f a frame)",ph[0]/n,ph[1]/n,ph[2]/n,ph[3]/n,ph[4]/n,ph[5]/n,ph[6]/n,ph[7]/n,n/tf);}
+    vfront_hits=vfront_misses=clones=clone_ineligible=clone_failed=lc_hits=0;for(auto &x:ns)x=0;for(auto &x:nt)x=0;for(auto &x:ph)x=0;ph_n=0;}
+}
+#define DF_PH(i) do{if(dfc.t){const uint64_t df_n=perf_clock();if(df_n>=dfc.t)dfc.ph[i]+=df_n-dfc.t;dfc.t=df_n;}}while(0)   // [P5] DM_GFX_DESC_PROF phase mark
 // [ETERNAL] DM_GFX_MEMO_BINDLESS (default 1, A3): sets of shaders whose texture / image handles (sources 9 / 10) and SSBO addresses (source 11) are
 // read from the game's uniform buffers are memoized too. The key holds the values those sources read at draw time (bindless::ubo_handle_peek /
 // ubo_storage, the functions the build calls), so an entry is only found for the set a rebuild would write; the entry's image / storage checks
@@ -6883,7 +6937,7 @@ bool fb_on(){if(fb_copy_on<0){const char *e=getenv("DM_GFX_FEEDBACK_COPY");fb_co
 // made yet is looked up again when asked), and whether it writes `im` in mips [base, base+n) x layers [layer, layer+ls)
 struct FbTarget{const tex_t *t;uint32_t level,layer;Image *im;};FbTarget fb_targets[9];unsigned fb_count=0;
 void fb_begin(bool compute){fb_count=0;if(compute || !fb_on())return;
-    auto add=[](const tex_t *t,const view_t *v){if(t && t->serial)fb_targets[fb_count++]={t,uint32_t(v&&v->set_levels?v->base_level:0),uint32_t(v&&v->set_layers?v->min_layer:0),find_image(t->serial)};};
+    auto add=[](const tex_t *t,const view_t *v){if(t && t->serial)fb_targets[fb_count++]={t,uint32_t(v&&v->set_levels?v->base_level:0),uint32_t(v&&v->set_layers?v->min_layer:0),descfast::on(descfast::FBLAZY)?nullptr:find_image(t->serial)};};   // [P5] FBLAZY: fb_written looks it up
     for(int i=0;i<state.rt.n && i<8;i++)if(state.rt.color[i] && ((state.mask.mask>>(4*i))&15))add(state.rt.color[i],state.rt.has_cview[i]?&state.rt.cview[i]:nullptr);
     if(state.rt.depth && ((state.ds.dt && state.ds.dw) || state.ds.st))add(state.rt.depth,state.rt.has_dview?&state.rt.dview:nullptr);}
 bool fb_written(const Image &im,uint32_t base,uint32_t n,uint32_t layer,uint32_t ls){
@@ -6921,7 +6975,7 @@ unsigned dyn_mode_for(bool compute,bool *no_ubo=nullptr){unsigned all=0,vary=0;
     for(unsigned st=0;st<6;st++)if(state.shader[st] && (st==5)==compute)for(auto &b:state.shader[st]->bindings)if(b.type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER){all+=b.count;if(b.source==XBG_SOURCE_UNIFORM||b.source==XBG_SOURCE_DRIVER0||b.source==XBG_SOURCE_DRIVER2)vary+=b.count;}
     if(no_ubo)*no_ubo=all==0;unsigned lim=properties.limits.maxDescriptorSetUniformBuffersDynamic;
     return all && all<=lim?1:(vary && vary<=lim && dyn_partial_enabled?2:0);}
-void memo_unpin_all(unsigned si){Slot &s=slots[si];for(auto &pn:memo_pinned[si])s.used_sets[pn.second.layout].push_back(pn.first);memo_pinned[si].clear();desc_memo_slot[si].clear();desc_memo_local[si]=0;++memo_mod_gen;}
+void memo_unpin_all(unsigned si){Slot &s=slots[si];for(auto &pn:memo_pinned[si])s.used_sets[pn.second.layout].push_back(pn.first);memo_pinned[si].clear();desc_memo_slot[si].clear();desc_memo_local[si]=0;++memo_mod_gen;++descfast::memo_erase_gen[si];}
 void memo_check_epoch(){unsigned si=slot_index;const uint64_t epoch=memo_epoch.load(),buffer_epoch=buffer_memo_epoch.load();
     if(memo_slot_epoch[si]!=epoch || buffer_memo_slot_epoch[si]!=buffer_epoch || memo_pinned[si].size()>(memo_bindless()?16384u:8192u)){
         if(!desc_memo_slot[si].empty())++xmemo_drops;memo_unpin_all(si);memo_slot_epoch[si]=epoch;buffer_memo_slot_epoch[si]=buffer_epoch;}}
@@ -6931,7 +6985,7 @@ void desc_memo_reset(){img_cache.clear();
     // Sweep only when the slot holds frame-local entries: walking its ~600-800 persistent entries every submission to find
     // none was ~1% of the D2R camp's render thread on the Redmi K50 Ultra.
     if(!desc_memo_local[slot_index])return;
-    auto &m=desc_memo_slot[slot_index];for(auto it=m.begin();it!=m.end();){if(it->second.persistent)++it;else it=m.erase(it);}desc_memo_local[slot_index]=0;++memo_mod_gen;}
+    auto &m=desc_memo_slot[slot_index];for(auto it=m.begin();it!=m.end();){if(it->second.persistent)++it;else it=m.erase(it);}desc_memo_local[slot_index]=0;++memo_mod_gen;++descfast::memo_erase_gen[slot_index];}
 Buffer &support_block(){size_t n=1392;auto k=std::make_pair(state.viewport.width,state.viewport.height);
     auto it=support_static.find(k);if(it!=support_static.end())return it->second;
     Buffer s=static_arena.alloc(uniform_range(n));xbg_support_defaults(s.mapped,state.viewport.width,state.viewport.height);s.flush();return support_static.emplace(k,s).first->second;}
@@ -7186,7 +7240,13 @@ NVNbufferRange ubo_storage(unsigned ns,const xbg_shader_binding &b,const char *k
     // a size that hit DM_GFX_UBO_SSBO_CAP (pool-rest, truncated) logs once more per (shader,binding,size) from its own 512-entry set.
     static std::set<std::pair<std::string,uint32_t>> seen;static std::set<std::tuple<std::string,uint32_t,uint64_t>> seen_capped;
     static const size_t log_cap=[]{const char *e=getenv("DM_GFX_SSBO_LOG_CAP");const long v=e?atol(e):512;return size_t(v>0?v:0);}();
-    const bool first_seen=seen.size()<log_cap && seen.insert({key,b.binding}).second,capped_new=!first_seen && r.size && r.size==cap && !strcmp(how,"pool-rest") && seen_capped.size()<512 && seen_capped.insert({key,b.binding,r.size}).second;
+    // [P5] DM_GFX_DESC_FAST 4: a (key pointer, binding[, size]) already inserted skips the string set (insert would return false: no line either way)
+    struct LcSlot{const char *k;uint32_t b;uint64_t sz;};static LcSlot lc_seen[1024],lc_cap[256];const bool lc=descfast::on(descfast::LOGCACHE);
+    const uint64_t lch=(uint64_t(uintptr_t(key))>>3)*0x9E3779B97F4A7C15ull^uint64_t(b.binding)*0xC2B2AE3D27D4EB4Full;LcSlot &ls=lc_seen[(lch>>40)&1023],&lcp=lc_cap[((lch^r.size*0x165667B19E3779F9ull)>>40)&255];
+    const bool known=lc && ls.k==key && ls.b==b.binding;if(known)++descfast::lc_hits;
+    const bool first_seen=!known && seen.size()<log_cap && seen.insert({key,b.binding}).second;if(lc && !known)ls={key,b.binding,0};
+    const bool capped_cand=!first_seen && r.size && r.size==cap && !strcmp(how,"pool-rest"),cknown=lc && capped_cand && lcp.k==key && lcp.b==b.binding && lcp.sz==r.size;
+    const bool capped_new=capped_cand && !cknown && seen_capped.size()<512 && seen_capped.insert({key,b.binding,r.size}).second;if(lc && capped_cand && !cknown)lcp={key,b.binding,r.size};
     if(first_seen || capped_new){uint32_t w3=0;ubo_word(ns,b.slot+3,w3);
         xbg_logf("NVN bindless ssbo shader=%s binding=%u bank=%u word=%#x addr=%#llx w2=%#x w3=%#x pool=%#llx+%llu -> %s size=%llu",key,b.binding,b.slot>>16,b.slot&0xffffu,(unsigned long long)a,has_size?sz:0u,w3,
             (unsigned long long)pool_base,(unsigned long long)(pool_end-pool_base),how,(unsigned long long)r.size);}
@@ -8076,13 +8136,17 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
 #ifdef DM_GAME_ETERNAL
         if(!in_descriptors){desc_serial0=slot_serial;desc_abandoned=false;desc_chained.clear();}   // [ETERNAL] desc_abandon's reference point
 #endif
-        ++in_descriptors;}~InDesc(){--in_descriptors;}}in_desc_scope;storage_images_bound.clear();fb_begin(compute);   // [ETERNAL] same-draw feedback targets
+        ++in_descriptors;}~InDesc(){--in_descriptors;}}in_desc_scope;
+    // [P5] DM_GFX_DESC_FAST: ns of this call by outcome (kind 0 hit, 1 build, 2 clone, 3 other) and, with DM_GFX_DESC_PROF, a hit's phases; profiled frames only
+    struct DfClock{uint64_t t0;int kind;uint64_t t,ph[8];~DfClock(){if(!t0)return;const uint64_t t1=perf_clock();if(t1<t0)return;descfast::ns[kind]+=t1-t0;++descfast::nt[kind];
+        if(kind==0 && t){for(int i=0;i<8;i++)descfast::ph[i]+=ph[i];++descfast::ph_n;}}} dfc{perf_clock(),3,0,{}};if(dfc.t0 && descfast::prof_on())dfc.t=dfc.t0;
+    storage_images_bound.clear();fb_begin(compute);   // [ETERNAL] same-draw feedback targets
 #ifdef DM_GAME_ETERNAL
     if(bindless::uses(compute))bindless::sync(commands.command,compute);   // before the memo: a memo hit binds set 1 too
     if(DESC_ABANDON(out))return;   // [ETERNAL] the sync's get_image ended the submission
 #endif
     need(!read_preflight || (pending_writebacks.empty() && pending_reports.empty()),"Unresolved CPU reads at descriptor entry");
-    uint64_t tm0=perf_clock();struct MemoClock{uint64_t t0;~MemoClock(){}} mc{tm0};
+    DF_PH(0);uint64_t tm0=perf_clock();struct MemoClock{uint64_t t0;~MemoClock(){}} mc{tm0};
     static std::vector<uint64_t> key;key.clear();static std::vector<uint8_t> ktag;ktag.clear();
     // ktag (which part of the key each word is) only feeds the keydiff census, so it is filled on timed frames only (one in
     // perf_sample); a miss without tags skips the census. A/B target ktag tags every frame again.
@@ -8138,6 +8202,7 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
             }}
         if(stagesets::mode==2)stagesets::potential(key,ok,state.shader);   // [ETERNAL nx2b] DM_GFX_STAGE_SETS=2: what per-stage sets would keep
         if(memogen::mode>0)memogen::end(ok,key,dyn_ubos,bl_key,bl_ssbo,mrec);}   // [ETERNAL nx2a] the walk's record (or its verify)
+        DF_PH(1);
         if(ok && !ss3){memo_check_epoch();auto hit=desc_memo.end();if(bl_key)++memo_bl[0];
             if(mrec && mrec->it_gen==memo_mod_gen && mrec->it_slot==slot_index){hit=mrec->it;++memogen::iter_hits;}   // [ETERNAL nx2a] DM_GFX_MEMO_GEN: this key found that entry and the memo has not changed since
             else if(memo_front_gen==memo_mod_gen && memo_front_slot==slot_index && !ab_off("memofront") && memo_front_key==key){hit=memo_front_it;++memo_front_hits;}
@@ -8148,6 +8213,7 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
                 static std::unordered_map<std::vector<uint64_t>,std::vector<uint64_t>,SetKeyHash> last;std::vector<uint64_t> pre(key.begin(),key.begin()+5);
                 auto &prev=last[pre];if(prev.size()==key.size()){bool any=false;for(size_t i=0;i<key.size();i++)if(prev[i]!=key[i]){++key_diff[ktag[i]<12?ktag[i]:11];any=true;}if(!any)++key_diff[11];}else ++key_diff[prev.empty()?12:13];
                 prev=key;}
+            DF_PH(2);
             if(hit!=desc_memo.end()){
                 static std::vector<std::pair<uint64_t,Buffer>> fresh;fresh.clear();
                 for(auto &u:dyn_ubos)fresh.push_back({u.order,uniform_snapshot(u.address,u.copy)});
@@ -8157,7 +8223,8 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
                 // Room for keep() below (support / driver blocks) and draw()'s vertex/index buffers. The count of the shaders' bindings
                 // is stored in the entry when it is made: the shaders are part of the key. A/B target descreserve counts them again.
                 if(ab_off("descreserve")){size_t elements=0;for(unsigned st=0;st<5;st++)if(state.shader[st])for(auto &b:state.shader[st]->bindings)elements+=b.count;out.buffers.reserve(elements*2+40);}
-                else out.buffers.reserve(hit->second.reserve);
+                else out.buffers.reserve(hit->second.reserve+(descfast::on(descfast::VFRONT|descfast::VCLONE)?48:0));   // [P5] room for the block keeps of the front / clone tests
+                DF_PH(3);
                 // [ETERNAL] the dynamic-buffer test as a function of the entry: 0 ok, 1 a uniform block sits in another VkBuffer (or order), 2 a support/driver block does
                 auto dyn_check=[&](DescMemo &mm)->int{offsets.clear();size_t fi=0;
                     for(auto &d:mm.dyn){if(!d.uniform){
@@ -8167,14 +8234,33 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
                         if(fi>=fresh.size() || fresh[fi].first!=d.order || fresh[fi].second.buffer!=d.buffer)return 1;offsets.push_back(uint32_t(fresh[fi].second.offset));++fi;}
                     return fi==fresh.size()?0:1;};
                 int dc=dyn_check(hit->second);bool via_variant=false;
+                // [P5] mp: the entry in use (hit is its iterator unless it_ok is false: a variant from the front); base: the entry found by key (holds the front)
+                DescMemo *mp=&hit->second,*const base=mp;bool it_ok=true;static std::vector<uint64_t> key2,vsuf;bool key2_ok=false;
+                auto make_key2=[&]{if(!key2_ok){key2.assign(key.begin(),key.end());key2.push_back(0xDE5C0B0FF5E7ull);key2.insert(key2.end(),vsuf.begin(),vsuf.end());key2_ok=true;}};
                 if(dc && desc_reuse()){   // look the variant for these buffers up (or make room to store one) instead of erasing the entry
-                    static std::vector<uint64_t> key2;key2.assign(key.begin(),key.end());key2.push_back(0xDE5C0B0FF5E7ull);{size_t fi=0;
-                        for(auto &d:hit->second.dyn){if(!d.uniform){if(d.src==XBG_SOURCE_SUPPORT || d.src==XBG_SOURCE_DRIVER0 || d.src==XBG_SOURCE_DRIVER2){Buffer &blk=d.src==XBG_SOURCE_SUPPORT?support_block():driver_block(d.ns,d.bank);key2.push_back(uint64_t(uintptr_t(blk.buffer)));}continue;}
-                            key2.push_back(fi<fresh.size()?uint64_t(uintptr_t(fresh[fi].second.buffer)):0);++fi;}}
-                    auto h2=desc_memo.find(key2);
-                    if(h2!=desc_memo.end()){++desc_stale[dc==2?1:0];hit=h2;dc=dyn_check(h2->second);if(dc==0 && h2->second.vgen!=desc_stream_gen[slot_index]+1)dc=3;store_key=&key2;via_variant=dc==0;}   // a variant that is stale itself is replaced below
-                    else if(memo_pinned[slot_index].size()<(memo_bindless()?8192u:4096u) && desc_memo.size()<(memo_bindless()?16384u:8192u)){++desc_stale[dc==2?1:0];keep_hit=true;store_key=&key2;dc=-1;}}
-                DescMemo &m=hit->second;bool same=dc==0;int cause=dc==1?0:dc==2?1:-1;
+                    vsuf.clear();{size_t fi=0;   // the variant key's tail: the current buffers in the base entry's dynamic order
+                        for(auto &d:base->dyn){if(!d.uniform){if(d.src==XBG_SOURCE_SUPPORT || d.src==XBG_SOURCE_DRIVER0 || d.src==XBG_SOURCE_DRIVER2){Buffer &blk=d.src==XBG_SOURCE_SUPPORT?support_block():driver_block(d.ns,d.bank);vsuf.push_back(uint64_t(uintptr_t(blk.buffer)));}continue;}
+                            vsuf.push_back(fi<fresh.size()?uint64_t(uintptr_t(fresh[fi].second.buffer)):0);++fi;}}
+                    DescMemo *v=nullptr;
+                    if(descfast::on(descfast::VFRONT)){v=descfast::vfront_find(*base,vsuf);   // [P5] VFRONT: taken only when the variant's own buffers are these (its key is then key2)
+                        if(v){int vdc=dyn_check(*v);if(vdc==0 && v->vgen!=desc_stream_gen[slot_index]+1)vdc=3;if(vdc)v=nullptr;}
+                        if(v && descfast::verify_now()){make_key2();auto hv=desc_memo.find(key2);++descfast::vchecks;if(hv==desc_memo.end() || &hv->second!=v)descfast::bad("vfront",hv==desc_memo.end()?"the find has no entry":"the find has another entry");}}
+                    if(v){++desc_stale[dc==2?1:0];mp=v;it_ok=false;dc=0;store_key=&key2;via_variant=true;++descfast::vfront_hits;}
+                    else{make_key2();
+                    auto h2=desc_memo.find(key2);if(descfast::on(descfast::VFRONT))++descfast::vfront_misses;
+                    if(h2!=desc_memo.end()){++desc_stale[dc==2?1:0];hit=h2;mp=&h2->second;dc=dyn_check(h2->second);if(dc==0 && h2->second.vgen!=desc_stream_gen[slot_index]+1)dc=3;store_key=&key2;via_variant=dc==0;   // a variant that is stale itself is replaced below
+                        if(via_variant && descfast::on(descfast::VFRONT))descfast::vfront_put(*base,vsuf,mp);}
+                    else if(memo_pinned[slot_index].size()<(memo_bindless()?8192u:4096u) && desc_memo.size()<(memo_bindless()?16384u:8192u)){++desc_stale[dc==2?1:0];keep_hit=true;store_key=&key2;dc=-1;}}}
+                DescMemo &m=*mp;bool same=dc==0;int cause=dc==1?0:dc==2?1:-1;
+                // [P5] VCLONE: stale by its dynamic buffers only (dc 1/2: another VkBuffer; 3: a variant older than a stream-chunk trim). The record checks
+                // below run as on a hit; cdyn / offsets = the entry's dynamic list with the current buffers (false: the dynamic structure differs, rebuild).
+                DF_PH(4);const int dyn_cause=cause;bool clone=false;static std::vector<DescMemo::Dyn> cdyn;
+                auto rebind=[&](const DescMemo &mm)->bool{offsets.clear();cdyn.assign(mm.dyn.begin(),mm.dyn.end());size_t fi=0;
+                    for(auto &d:cdyn){if(d.w>=mm.payload.size())return false;
+                        if(!d.uniform){if(d.src==XBG_SOURCE_SUPPORT || d.src==XBG_SOURCE_DRIVER0 || d.src==XBG_SOURCE_DRIVER2){Buffer &blk=d.src==XBG_SOURCE_SUPPORT?support_block():driver_block(d.ns,d.bank);out.keep(blk);d.buffer=blk.buffer;d.offset=uint32_t(blk.offset);}offsets.push_back(d.offset);continue;}
+                        if(fi>=fresh.size() || fresh[fi].first!=d.order)return false;d.buffer=fresh[fi].second.buffer;d.offset=uint32_t(fresh[fi].second.offset);offsets.push_back(d.offset);++fi;}
+                    return fi==fresh.size();};
+                if(!same && (dc>0 || keep_hit) && descfast::on(descfast::VCLONE)){if(descfast::clone_ok(m) && rebind(m)){clone=true;same=true;}else ++descfast::clone_ineligible;}
                 // 每个缓存项均核注册版本（包括 view）和存活图像；仅重建失效项。
                 // Every cached entry checks registration revision (including view) and live image identity.
                 // Repeated only when memo_check_gen moved since this entry's last pass: re-reading every record was ~12% of
@@ -8198,6 +8284,8 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
                     if(DESC_ABANDON(out))return;   // [ETERNAL] the snapshot's cpu_access submitted
                     if(b.buffer!=st.buffer || b.offset!=st.offset){same=false;cause=b.buffer!=st.buffer?6:7;break;}}
                 if(same && fb_on())for(auto &ti:m.images)if(!ti.storage && fb_written(*ti.second,0,~0u,0,~0u)){same=false;cause=8;break;}   // [ETERNAL] feedback: rebuild (fb_snapshot)
+                if(clone && !same){clone=false;cause=dyn_cause;++descfast::clone_failed;}   // [P5] a record check failed: rebuilt as before (counted as the dynamic stale it was)
+                DF_PH(5);
                 if(same){
                 // 命中也走既有按 submit 节流的 CPU 内容复核，不强制重传。
                 // Hits retain get_image's bounded per-submit CPU checks, without forcing uploads.
@@ -8206,18 +8294,39 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
                     prepare_read(im,commands.command,ti.storage?1:-1);
                     // Same as descriptors_build's storage-image bind: written now and again after the draw (mark_storage_images).
                     if(ti.storage){storage_images_bound.push_back(&im);im.gpu_written=true;im.storage_write=++write_seq;cpu_visible_mark(im,*ti.first);++memo_simg_hits;}}
-                out.entry=m.entry;out.set=m.set;out.pipeline_layout=m.pipeline_layout;out.dynamic_offsets=offsets;++desc_memo_hits;if(bl_key)++memo_bl[1];if(via_variant)++desc_variant_hits;if(m.persistent)++xmemo_hits;desc_ns[5]+=perf_clock()-tm0;return;}
+                DF_PH(6);
+                if(clone){   // [P5] VCLONE: the set the rebuild would write = the entry's payload with the current dynamic buffers (the checks above passed), stored where the rebuild would go
+                    if(store_key==&key2)make_key2();
+                    LayoutEntry &e=*const_cast<LayoutEntry*>(m.entry);DescMemo dm=m;for(auto &f:dm.vf)f=DescMemo::VF{};dm.vf_next=0;dm.dyn=cdyn;dm.dynamic_offsets=offsets;dm.vgen=0;
+                    static std::vector<DescEntry> pay;pay.assign(m.payload.begin(),m.payload.end());for(auto &d:cdyn)pay[d.w].buffer.buffer=d.buffer;   // dynamic buffers: offset 0 and range as built, the offset is dynamic
+                    dm.set=allocate_set(e.layout);vkUpdateDescriptorSetWithTemplate(cfg.device,dm.set,e.tmpl,pay.data());++template_updates;
+                    ++desc_memo_why[3];if(dyn_cause>=0)++desc_stale[dyn_cause];
+                    const bool base_gone=!keep_hit && mp==base;
+                    if(!keep_hit){   // the stale entry goes, as before its rebuild
+                        if(!it_ok){hit=desc_memo.find(key2);need(hit!=desc_memo.end() && &hit->second==mp,"descfast: variant front entry not in the memo");}
+                        if(m.persistent){auto pin=memo_pinned[slot_index].find(m.set);if(pin!=memo_pinned[slot_index].end() && --pin->second.refs==0){slots[slot_index].used_sets[pin->second.layout].push_back(m.set);memo_pinned[slot_index].erase(pin);}}
+                        if(!m.persistent && desc_memo_local[slot_index])--desc_memo_local[slot_index];desc_memo.erase(hit);++memo_mod_gen;++descfast::memo_erase_gen[slot_index];}   // m dangles from here
+                    if(store_key!=&key){++desc_variant_new;dm.vgen=desc_stream_gen[slot_index]+1;}
+                    const bool persistent=dm.persistent;const VkDescriptorSet nset=dm.set;const VkDescriptorSetLayout lay=e.layout;
+                    out.entry=dm.entry;out.set=nset;out.pipeline_layout=dm.pipeline_layout;out.dynamic_offsets=offsets;
+                    auto ins=desc_memo.emplace(*store_key,std::move(dm));
+                    if(ins.second){if(persistent){unsigned si=slot_index;auto &u=slots[si].used_sets[lay];for(size_t i=0;i<u.size();i++)if(u[i]==nset){u[i]=u.back();u.pop_back();break;}memo_pinned[si].emplace(nset,PinRef{lay,1});}else ++desc_memo_local[slot_index];
+                        ++desc_memo_misses;if(bl_key)++memo_bl[2];if(!base_gone && store_key==&key2 && descfast::on(descfast::VFRONT))descfast::vfront_put(*base,vsuf,&ins.first->second);}
+                    ++memo_mod_gen;++descfast::clones;dfc.kind=2;return;}
+                out.entry=m.entry;out.set=m.set;out.pipeline_layout=m.pipeline_layout;out.dynamic_offsets=offsets;++desc_memo_hits;if(bl_key)++memo_bl[1];if(via_variant)++desc_variant_hits;if(m.persistent)++xmemo_hits;desc_ns[5]+=perf_clock()-tm0;DF_PH(7);dfc.kind=0;return;}
                 ++desc_memo_why[3];if(cause>=0)++desc_stale[cause];
+                if(store_key==&key2)make_key2();   // [P5] a front hit leaves key2 unbuilt
                 if(!keep_hit){
+                if(!it_ok){hit=desc_memo.find(key2);need(hit!=desc_memo.end() && &hit->second==mp,"descfast: variant front entry not in the memo");}   // [P5] the variant's own iterator
                 if(m.persistent){auto pin=memo_pinned[slot_index].find(m.set);if(pin!=memo_pinned[slot_index].end() && --pin->second.refs==0){slots[slot_index].used_sets[pin->second.layout].push_back(m.set);memo_pinned[slot_index].erase(pin);}}
-                if(!m.persistent && desc_memo_local[slot_index])--desc_memo_local[slot_index];desc_memo.erase(hit);++memo_mod_gen;}}}
+                if(!m.persistent && desc_memo_local[slot_index])--desc_memo_local[slot_index];desc_memo.erase(hit);++memo_mod_gen;++descfast::memo_erase_gen[slot_index];}}}
 #ifdef DM_GAME_ETERNAL
         if(ok && ss3){memo_check_epoch();if(bl_key)++memo_bl[0];smask=stagesets::memo_lookup(out,commands,key,dyn_ubos);if(DESC_ABANDON(out))return;   // [ETERNAL stagesets2] the unchanged stages keep their sets, the rest (smask) are built
-            if(!smask){if(bl_key)++memo_bl[1];desc_ns[5]+=perf_clock()-tm0;stagesets::ns_total+=perf_clock()-tm0;return;}}
+            if(!smask){if(bl_key)++memo_bl[1];desc_ns[5]+=perf_clock()-tm0;stagesets::ns_total+=perf_clock()-tm0;dfc.kind=0;return;}}
 #endif
     }
     desc_ns[0]+=perf_clock()-tm0;
-    desc_memo_images.clear();desc_memo_dyn.clear();desc_memo_texel.clear();desc_memo_texel_fail=false;desc_memo_unstable=desc_memo_nopersist=false;desc_memo_recording=ok;
+    desc_memo_images.clear();desc_memo_dyn.clear();desc_memo_texel.clear();desc_memo_texel_fail=false;desc_memo_unstable=desc_memo_nopersist=false;desc_memo_recording=ok;descfast::pay_ok=false;dfc.kind=1;
     {uint64_t tb=perf_clock();descriptors_build(out,commands,compute,smask);desc_ns[4]+=perf_clock()-tb;}
     desc_memo_recording=false;
     if(DESC_ABANDON(out))return;   // [ETERNAL] the build was abandoned (or submitted after its last check): no memo entry from it
@@ -8230,6 +8339,7 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
     if(ok && out.written.empty() && out.buffer_views.empty() && out.set && out.dynamic_offsets.size()==desc_memo_dyn.size()){++desc_memo_misses;
         std::sort(desc_memo_dyn.begin(),desc_memo_dyn.end(),[](const DescMemo::Dyn &a,const DescMemo::Dyn &b){return a.order<b.order;});
         DescMemo dm{out.entry,out.set,out.pipeline_layout,out.dynamic_offsets,desc_memo_images,desc_memo_dyn};dm.texel=desc_memo_texel;
+        if(descfast::pay_ok){dm.payload.swap(descfast::payload);dm.psig=descfast::psig;dm.pay_ok=true;descfast::pay_ok=false;}   // [P5] VCLONE
         {size_t elements=0;for(unsigned st=0;st<5;st++)if(state.shader[st])for(auto &b:state.shader[st]->bindings)elements+=b.count;dm.reserve=elements*2+40;}
         dm.persistent=xmemo_enabled && memo_dyn_ok && out.written.empty() && !desc_memo_nopersist;   // [ETERNAL] nopersist: a per-frame zero buffer (source 11 without a range) would be reused by a later frame
         for(auto &st:out.storage)dm.stor.push_back({st.first.first,st.first.second,st.second->buffer,st.second->offset});
@@ -8428,7 +8538,7 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute,uint32_t
                     buffer=out.keep(bda::block(base,n,bda::slot(shader,b.binding)));buffer_offset=0;n=sizeof(XbgBdaPointerBlock);}
 #endif
                 need(n && n<=size_t(is_storage?properties.limits.maxStorageBufferRange:properties.limits.maxUniformBufferRange),"Descriptor range exceeds device limit");
-                if(write.descriptorType==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC){buffer_infos.push_back({buffer->buffer,0,n});if(desc_memo_recording)desc_memo_dyn.push_back({stagesets::dyn_order(st,b.binding,element),buffer->buffer,uint32_t(buffer->offset+buffer_offset),b.source==XBG_SOURCE_UNIFORM,uint8_t(b.source),uint8_t(ns),uint8_t(b.source==XBG_SOURCE_DRIVER0?0:1)});dynamic_list.push_back({stagesets::dyn_order(st,b.binding,element),uint32_t(buffer->offset+buffer_offset)});}
+                if(write.descriptorType==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC){buffer_infos.push_back({buffer->buffer,0,n});if(desc_memo_recording){desc_memo_dyn.push_back({stagesets::dyn_order(st,b.binding,element),buffer->buffer,uint32_t(buffer->offset+buffer_offset),b.source==XBG_SOURCE_UNIFORM,uint8_t(b.source),uint8_t(ns),uint8_t(b.source==XBG_SOURCE_DRIVER0?0:1)});desc_memo_dyn.back().w=uint16_t(std::min<size_t>(writes.size(),0xffff));}   /* [P5] w: this write's index */dynamic_list.push_back({stagesets::dyn_order(st,b.binding,element),uint32_t(buffer->offset+buffer_offset)});}
                 else buffer_infos.push_back({buffer->buffer,buffer->offset+buffer_offset,n});write.pBufferInfo=&buffer_infos.back();
                 if(capture.active || capture_compute_collect_buffers){char label[100];snprintf(label,sizeof(label),"st%u-bind%u-el%u-buffer",st,b.binding,element);capture_log("BUFFER_BIND label=%s shader=%s nvnStage=%u sourceKind=%u slot=%u guest=%p copied=%zu descriptorBytes=%zu buffer=%p bufferOffset=%llu",label,shader.key.c_str(),ns,b.source,slot,data,copy,n,(void*)buffer->buffer,(unsigned long long)(buffer->offset+buffer_offset));if(out.capture_buffers.size()<256)out.capture_buffers.push_back({buffer->buffer,buffer->offset+buffer_offset,n,buffer_offset<buffer->size?buffer->size-buffer_offset:0,label});else capture_log("SKIP label=%s reason=descriptor-buffer-count",label);}
             }else{
@@ -8527,6 +8637,11 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute,uint32_t
     }
     // Dynamic offsets are consumed in binding/array-element order.
     std::sort(dynamic_list.begin(),dynamic_list.end());out.dynamic_offsets.clear();for(auto &d:dynamic_list)out.dynamic_offsets.push_back(d.second);
+    if(desc_memo_recording && descfast::on(descfast::VCLONE) && !(stagesets::ps() && !compute)){   // [P5] DM_GFX_DESC_FAST 2: the template payload (write order) a clone of this set writes
+        auto &pl=descfast::payload;pl.resize(writes.size());uint64_t h=1469598103934665603ull;
+        for(size_t i=0;i<writes.size();i++){const VkWriteDescriptorSet &w=writes[i];if(w.pBufferInfo)pl[i].buffer=*w.pBufferInfo;else if(w.pImageInfo)pl[i].image=*w.pImageInfo;else pl[i].view=*w.pTexelBufferView;
+            h=(h^((uint64_t(w.dstBinding)<<40)|(uint64_t(w.dstArrayElement)<<8)|uint64_t(w.descriptorType)))*1099511628211ull;}
+        descfast::psig=h^writes.size();descfast::pay_ok=true;}
      if(!out.entry)return;   // [ETERNAL-safe] reset by a submission inside the build (descriptors_stable retries)
 #ifdef DM_GAME_ETERNAL
      if(stagesets::ps() && !compute){stagesets::make_sets(out,writes,dynamic_list,smask);return;}   // [ETERNAL stagesets2] one set per built stage
@@ -8618,7 +8733,7 @@ uint32_t memo_lookup(Descriptors &out,Commands &commands,const std::vector<uint6
             out.sets[s]=m.set;out.set_offs[s]=offsets;++hits[st];if(m.persistent)++xmemo_hits;continue;}
         ++stale[st];++desc_memo_why[3];if(cause>=0)++desc_stale[cause];
         if(m.persistent){auto pin=memo_pinned[slot_index].find(m.set);if(pin!=memo_pinned[slot_index].end() && --pin->second.refs==0){slots[slot_index].used_sets[pin->second.layout].push_back(m.set);memo_pinned[slot_index].erase(pin);}}
-        if(!m.persistent && desc_memo_local[slot_index])--desc_memo_local[slot_index];desc_memo.erase(hit);++memo_mod_gen;miss|=1u<<st;}
+        if(!m.persistent && desc_memo_local[slot_index])--desc_memo_local[slot_index];desc_memo.erase(hit);++memo_mod_gen;++descfast::memo_erase_gen[slot_index];miss|=1u<<st;}
     if(!miss){out.entry=tuple_entry(dmode,bindless::uses(false));out.pipeline_layout=out.entry->pipeline_layout;finish(out);++full_hits;++desc_memo_hits;}
     else if(miss!=present)++partial_hits;
     return miss;}
