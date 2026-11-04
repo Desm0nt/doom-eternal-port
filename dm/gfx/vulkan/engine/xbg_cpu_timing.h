@@ -5,7 +5,9 @@
 // Caller serializes a recorder; scopes must close before reporting/resetting.
 struct XbgCpuTiming {
     enum Kind { Other, Draw, Dispatch, Descriptor, Pass, Buffer, Pipeline,
-        Submit, Fence, Present, Cleanup, Hash, Image, Log, Program, CpuWrite, Snapshot, Count };
+        Submit, Fence, Present, Cleanup, Hash, Image, Log, Program, CpuWrite, Snapshot,
+        // [ETERNAL cpu] DM_GFX_PERF_SCOPES=1: finer scopes that split the former "other" (decode loop) time; never entered when off
+        DrawPre, Cond, Report, UbUpdate, Chunk, Indirect, Event, Bind, SubmitPre, Count };
     struct Counter { uint64_t calls=0, exclusive_ns=0, inclusive_ns=0, max_ns=0; } counters[Count];
     struct Scope;
     uint64_t (*clock)();
