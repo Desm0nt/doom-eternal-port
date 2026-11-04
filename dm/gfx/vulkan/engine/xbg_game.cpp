@@ -351,6 +351,8 @@ bool no_mutable_images=true;uint64_t mutable_upgrades=0;unsigned mutable_test=0;
 struct Image;void upgrade_mutable(Image &im,VkFormat want=VK_FORMAT_UNDEFINED);
 extern "C" int dm_vk_format_list __attribute__((weak));
 extern "C" int dm_vk_descriptor_indexing __attribute__((weak));   // [ETERNAL] vulkan_present.cpp: VK_EXT_descriptor_indexing enabled (partially bound + sampled-image update-after-bind)
+extern "C" int dm_vk_dmabuf __attribute__((weak));   // [ETERNAL zcfix] vulkan_present.cpp: VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf enabled (DM_GFX_ZC_EXPORT=1)
+extern "C" PFN_vkVoidFunction dm_vk_instance_proc(const char *name) __attribute__((weak));   // [ETERNAL zcfix] vulkan_present.cpp: vkGetInstanceProcAddr on its instance
 extern "C" int dm_vk_bda __attribute__((weak));   // [ETERNAL] vulkan_present.cpp: bufferDeviceAddress enabled (DM_GFX_BDA=1 and the device has it)
 extern "C" int dm_vk_cond_render __attribute__((weak));
 extern "C" int dm_vk_unused_pending __attribute__((weak));   // [ETERNAL nx2a] vulkan_present.cpp: descriptorBindingUpdateUnusedWhilePending enabled (only with DM_GFX_PARTS)   // [ETERNAL gpu-sync] vulkan_present.cpp: VK_EXT_conditional_rendering enabled (only with DM_GFX_COND_RENDER=1)
@@ -528,7 +530,7 @@ constexpr VkBufferUsageFlags arena_usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUF
 namespace bda {
 int enabled=-1,guard=1;uint64_t footprint=256*1024;bool limit_cap=false;
 PFN_vkGetBufferDeviceAddressKHR get_address=nullptr;std::unordered_map<VkBuffer,VkDeviceAddress> addresses;
-uint64_t direct=0,direct_written=0,fallback=0,fb_why[5]={},blocks=0;std::atomic<uint64_t> shaders{0},bindings_converted{0},bindings_kept{0};   // fb_why: 0 no range 1 no chunk 2 no address 3 sticky 4 pending; shaders...: both loaders
+uint64_t direct=0,direct_written=0,fallback=0,fb_why[7]={},blocks=0;std::atomic<uint64_t> shaders{0},bindings_converted{0},bindings_kept{0};   // fb_why: 0 no range 1 no chunk 2 no address 3 sticky 4 pending 5 unaligned 6 vunbound (zcfix); shaders...: both loaders
 bool on(){
 #ifndef DM_GAME_ETERNAL
     return false;
@@ -549,9 +551,15 @@ VkBufferUsageFlags usage(){return arena_usage|(on()?VK_BUFFER_USAGE_SHADER_DEVIC
 // chained into every allocation of such a buffer (a shared read-only struct: the allocate call does not write it)
 const VkMemoryAllocateFlagsInfoKHR alloc_flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO_KHR,nullptr,VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT_KHR,0};
 const void *alloc_pnext(const void *next){return on()?static_cast<const void*>(&alloc_flags):next;}   // only for chains that are otherwise empty
-VkDeviceAddress address(VkBuffer b){if(!b || !get_address)return 0;auto it=addresses.find(b);if(it!=addresses.end())return it->second;
+// [ETERNAL zcfix] The cache is keyed by the VkBuffer handle, and Turnip hands a destroyed buffer's handle (its freed object) to the next
+// vkCreateBuffer: every destroy of a buffer that may have been asked for its address must forget it (zc::Backing, Arena::destroy - the stream /
+// readback arenas trim every slot, vcache flushes, texel arenas - and wtrack versions). Before, only zc::Backing did: a fallback pointer block
+// over a re-created stream chunk carried the freed chunk's GPU address (a page fault = VK_ERROR_DEVICE_LOST under KGSL, or another buffer's bytes).
+// amu: Backing destructors may run on whichever thread drops the last pin.
+std::mutex amu;
+VkDeviceAddress address(VkBuffer b){if(!b || !get_address)return 0;std::lock_guard<std::mutex> l(amu);auto it=addresses.find(b);if(it!=addresses.end())return it->second;
     VkBufferDeviceAddressInfoKHR info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO_KHR};info.buffer=b;const VkDeviceAddress a=get_address(cfg.device,&info);addresses.emplace(b,a);return a;}
-void forget(VkBuffer b){addresses.erase(b);}
+void forget(VkBuffer b){if(!b || !get_address)return;std::lock_guard<std::mutex> l(amu);addresses.erase(b);}
 }
 constexpr VkDeviceSize arena_chunk_bytes=32ull*1024*1024;
 constexpr VkDeviceSize arena_flush_bytes=96ull*1024*1024;
@@ -603,7 +611,7 @@ struct Arena {
         for(auto &c:chunks){if(c.size==arena_chunk_bytes && kept<std::max<size_t>(keep_chunks,6)){keep.push_back(c);++kept;}else destroy(c);}   // [DOOM] keep what a frame uses (~100 MB): allocate/free per frame cost kgsl ioctls
         chunks.swap(keep);current=0;
     }
-    static void destroy(ArenaChunk &c){if(c.mapped)vkUnmapMemory(cfg.device,c.memory);if(c.buffer)vkDestroyBuffer(cfg.device,c.buffer,nullptr);if(c.memory)vkFreeMemory(cfg.device,c.memory,nullptr);c=ArenaChunk{};}
+    static void destroy(ArenaChunk &c){if(c.mapped)vkUnmapMemory(cfg.device,c.memory);if(c.buffer){bda::forget(c.buffer);vkDestroyBuffer(cfg.device,c.buffer,nullptr);}if(c.memory)vkFreeMemory(cfg.device,c.memory,nullptr);c=ArenaChunk{};}   // [ETERNAL zcfix] forget: the handle comes back, no stale BDA address
     void release(){for(auto &c:chunks)destroy(c);chunks.clear();current=0;used_total=0;}
 };
 // Deferred destruction until the GPU finished the slot that referenced objects.
@@ -2426,7 +2434,7 @@ void release(){
     nregions=0;
     for(auto &t:tracked)for(auto &v:t.second->v){
         if(v.mapped)vkUnmapMemory(cfg.device,v.memory);
-        if(v.buffer)vkDestroyBuffer(cfg.device,v.buffer,nullptr);
+        if(v.buffer){bda::forget(v.buffer);vkDestroyBuffer(cfg.device,v.buffer,nullptr);}   // [ETERNAL zcfix] see bda::address
         if(v.memory)vkFreeMemory(cfg.device,v.memory,nullptr);
     }
     tracked.clear();exhausted=false;
@@ -2541,6 +2549,7 @@ struct Backing {
     // refs = the physical chunks a virtual pool's sparse buffer has bound: their memory outlives every binding (released after the buffer, members go last)
     uint32_t mtype=~0u;std::vector<std::shared_ptr<Backing>> refs;
     bool dedicated=true;   // [ETERNAL] imported with VkMemoryDedicatedAllocateInfo (buffer): no image may be bound to it (zcl, DM_GFX_ZC_LINEAR_TEX=2 overrides)
+    bool exported=false;   // [ETERNAL zcfix] zc::xport: exported dma-buf memory (no AHB, not dedicated): an image may be bound to it (zcl)
     Backing(){++backing_alive;}
     ~Backing(){if(buffer){bda::forget(buffer);vkDestroyBuffer(device,buffer,nullptr);}if(memory)vkFreeMemory(device,memory,nullptr);if(ahb)AHardwareBuffer_release(ahb);--backing_alive;}
 };
@@ -2595,12 +2604,83 @@ int recv_fd(int sock){char buf[512];char ctrl[CMSG_SPACE(sizeof(int)*8)];iovec i
     if(recvmsg(sock,&m,0)<0)return -1;int fd=-1;
     for(cmsghdr *c=CMSG_FIRSTHDR(&m);c;c=CMSG_NXTHDR(&m,c))if(c->cmsg_level==SOL_SOCKET && c->cmsg_type==SCM_RIGHTS){int n=int((c->cmsg_len-CMSG_LEN(0))/sizeof(int));for(int i=0;i<n;i++){int f;memcpy(&f,CMSG_DATA(c)+i*sizeof(int),sizeof f);if(fd<0)fd=f;else close(f);}}
     return fd;}
+// [ETERNAL zcfix] DM_GFX_ZC_EXPORT (default 0): pool chunks (kind 0) from EXPORTED Vulkan memory (VkExportMemoryAllocateInfo DMA_BUF, VK_EXT_external_memory_dma_buf;
+// Turnip on KGSL allocates exportable memory from /dev/dma_heap/system and imports that dma-buf, which is what a BLOB AHardwareBuffer is too) instead of an
+// AHardwareBuffer import; its fd (vkGetMemoryFdKHR) is mapped MAP_FIXED at the guest address the same way. What it buys: memory that is neither an AHB
+// import nor dedicated, so an image may legally be bound to it (zcl, DM_GFX_ZC_LINEAR_TEX=1, with VkExternalMemoryImageCreateInfo DMA_BUF): AHB images are
+// dedicated-only and a BLOB AHB can back buffers only. Checked once: the extensions (vulkan_present.cpp), the external buffer properties (exportable, not
+// dedicated-only) and a probe on the game's queue (a CPU write through the fd mapping read by a GPU copy, a GPU fill read through the mapping; the
+// pages are CPU-cached like the AHB chunks, so the GPU must reach them IO-coherently). A failed allocation: that chunk takes the AHB path; a failed
+// probe: the switch is off. Physical pool chunks (kind 1, DM_GFX_ZC_VIRTUAL) stay AHB imports: the zcv probe proved sparse binds of those.
+namespace xport{
+int mode=-1;PFN_vkGetMemoryFdKHR get_fd=nullptr;uint64_t chunks=0,failed=0;
+// a buffer + exported memory + its dma-buf fd in b (b.exported); -> the fd, or -1 with b left empty
+int alloc(Backing &b,size_t n){
+    auto undo=[&]{if(b.buffer)vkDestroyBuffer(cfg.device,b.buffer,nullptr);if(b.memory)vkFreeMemory(cfg.device,b.memory,nullptr);b.buffer=VK_NULL_HANDLE;b.memory=VK_NULL_HANDLE;++failed;return -1;};
+    VkExternalMemoryBufferCreateInfo eb{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};eb.handleTypes=VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bc.pNext=&eb;bc.size=n;bc.usage=bda::usage();bc.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
+    if(vkCreateBuffer(cfg.device,&bc,nullptr,&b.buffer)){b.buffer=VK_NULL_HANDLE;return undo();}
+    VkMemoryRequirements r;vkGetBufferMemoryRequirements(cfg.device,b.buffer,&r);uint32_t type=32;
+    for(VkMemoryPropertyFlags want:{VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT|VK_MEMORY_PROPERTY_HOST_CACHED_BIT),VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)})
+        for(uint32_t t=0;type==32 && t<memories.memoryTypeCount;t++)if((r.memoryTypeBits>>t&1) && (memories.memoryTypes[t].propertyFlags&want)==want)type=t;   // CPU-cached first, as the AHB path picks
+    if(type==32)return undo();
+    VkExportMemoryAllocateInfo ex{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};ex.handleTypes=VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    VkMemoryAllocateFlagsInfoKHR fl{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO_KHR};fl.flags=VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT_KHR;fl.pNext=&ex;
+    VkMemoryAllocateInfo a{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};a.pNext=bda::on()?static_cast<const void*>(&fl):static_cast<const void*>(&ex);a.allocationSize=r.size;a.memoryTypeIndex=type;
+    if(vkAllocateMemory(cfg.device,&a,nullptr,&b.memory)){b.memory=VK_NULL_HANDLE;return undo();}
+    if(vkBindBufferMemory(cfg.device,b.buffer,b.memory,0))return undo();
+    VkMemoryGetFdInfoKHR gi{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};gi.memory=b.memory;gi.handleType=VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;int fd=-1;
+    if(get_fd(cfg.device,&gi,&fd)!=VK_SUCCESS || fd<0)return undo();
+    b.mtype=type;b.dedicated=false;b.exported=true;return fd;}
+bool probe(std::string &why){
+    const size_t N=64*1024;Backing b;const int fd=alloc(b,N);if(fd<0){why="exportable allocation failed (no dma-heap access?)";return false;}
+    uint8_t *m=static_cast<uint8_t*>(mmap(nullptr,N,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0));close(fd);if(m==MAP_FAILED){why="dma-buf mmap failed";return false;}
+    for(size_t i=0;i<N;i++)m[i]=uint8_t(((i*131)^(i>>12)^0x5a)|1);
+    VkBuffer rb=VK_NULL_HANDLE;VkDeviceMemory rm=VK_NULL_HANDLE;VkCommandPool pool=VK_NULL_HANDLE;VkFence fence=VK_NULL_HANDLE;void *rp=nullptr;bool ok=false,submitted=false;
+    auto done=[&]{if(submitted && !ok)vkQueueWaitIdle(cfg.queue);   /* a failed fence wait: the copy may still run */if(fence)vkDestroyFence(cfg.device,fence,nullptr);if(pool)vkDestroyCommandPool(cfg.device,pool,nullptr);if(rb)vkDestroyBuffer(cfg.device,rb,nullptr);if(rm)vkFreeMemory(cfg.device,rm,nullptr);munmap(m,N);return ok;};
+    auto fail=[&](const char *s){why=s;return done();};
+    {VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bc.size=N;bc.usage=VK_BUFFER_USAGE_TRANSFER_DST_BIT;bc.sharingMode=VK_SHARING_MODE_EXCLUSIVE;if(vkCreateBuffer(cfg.device,&bc,nullptr,&rb)){rb=VK_NULL_HANDLE;return fail("readback buffer");}
+     VkMemoryRequirements r;vkGetBufferMemoryRequirements(cfg.device,rb,&r);VkMemoryAllocateInfo a{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};a.allocationSize=r.size;
+     a.memoryTypeIndex=find_memory(r.memoryTypeBits,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+     if(vkAllocateMemory(cfg.device,&a,nullptr,&rm)){rm=VK_NULL_HANDLE;return fail("readback memory");}if(vkBindBufferMemory(cfg.device,rb,rm,0) || vkMapMemory(cfg.device,rm,0,VK_WHOLE_SIZE,0,&rp))return fail("readback map");}
+    VkCommandPoolCreateInfo pc{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};pc.queueFamilyIndex=cfg.queue_family;if(vkCreateCommandPool(cfg.device,&pc,nullptr,&pool)){pool=VK_NULL_HANDLE;return fail("command pool");}
+    VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};ca.commandPool=pool;ca.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;ca.commandBufferCount=1;VkCommandBuffer cb=VK_NULL_HANDLE;
+    if(vkAllocateCommandBuffers(cfg.device,&ca,&cb))return fail("command buffer");
+    VkFenceCreateInfo fc{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};if(vkCreateFence(cfg.device,&fc,nullptr,&fence)){fence=VK_NULL_HANDLE;return fail("fence");}
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};bi.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;vkBeginCommandBuffer(cb,&bi);
+    {VkMemoryBarrier hw{VK_STRUCTURE_TYPE_MEMORY_BARRIER};hw.srcAccessMask=VK_ACCESS_HOST_WRITE_BIT;hw.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT;vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_HOST_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,1,&hw,0,nullptr,0,nullptr);}
+    VkBufferCopy region{0,0,N/2};vkCmdCopyBuffer(cb,b.buffer,rb,1,&region);vkCmdFillBuffer(cb,b.buffer,N/2,4096,0xa5a5a5a5u);
+    {VkMemoryBarrier hb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};hb.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;hb.dstAccessMask=VK_ACCESS_HOST_READ_BIT;vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&hb,0,nullptr,0,nullptr);}
+    if(vkEndCommandBuffer(cb))return fail("end");
+    vkrec::sync(vkrec::W_ALLOC);   // the record thread owns the queue otherwise
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};si.commandBufferCount=1;si.pCommandBuffers=&cb;if(vkQueueSubmit(cfg.queue,1,&si,fence))return fail("submit");submitted=true;
+    if(vkWaitForFences(cfg.device,1,&fence,VK_TRUE,2000000000ull))return fail("fence wait");
+    if(memcmp(rp,m,N/2))return fail("a CPU write through the dma-buf mapping is not what the GPU reads");
+    for(size_t i=N/2;i<N/2+4096;i++)if(m[i]!=0xa5)return fail("a GPU write is not what the CPU reads through the dma-buf mapping");
+    ok=true;return done();}
+bool on(){
+    if(mode>=0)return mode>0;mode=0;const char *e=getenv("DM_GFX_ZC_EXPORT");if(!(e && atoi(e)>0))return false;
+    std::string why="ok";const uint64_t t0=timing_clock();
+    if(!(&dm_vk_dmabuf && dm_vk_dmabuf))why="the device has no VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf enabled";
+    else if(!(get_fd=(PFN_vkGetMemoryFdKHR)vkGetDeviceProcAddr(cfg.device,"vkGetMemoryFdKHR")))why="no vkGetMemoryFdKHR";
+    else{auto ebp=&dm_vk_instance_proc?(PFN_vkGetPhysicalDeviceExternalBufferProperties)dm_vk_instance_proc("vkGetPhysicalDeviceExternalBufferProperties"):nullptr;
+        VkPhysicalDeviceExternalBufferInfo bi{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO};bi.usage=bda::usage();bi.handleType=VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+        VkExternalBufferProperties ep{VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};if(ebp)ebp(cfg.physical,&bi,&ep);const VkExternalMemoryFeatureFlags f=ep.externalMemoryProperties.externalMemoryFeatures;
+        if(!ebp)why="no vkGetPhysicalDeviceExternalBufferProperties";
+        else if(!(f&VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) || (f&VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT)){char b[96];snprintf(b,sizeof b,"dma-buf buffers not exportable without a dedicated allocation (features %#x)",unsigned(f));why=b;}
+        else if(probe(why))mode=1;}
+    xbg_logf("NVN zc-export=%d (DM_GFX_ZC_EXPORT): %s (%.1f ms; pool chunks from exported dma-buf memory instead of AHardwareBuffer imports)",mode,why.c_str(),(timing_clock()-t0)/1e6);
+    return mode>0;}
+}
 // [ETERNAL] keep_fd (DM_GFX_ZC_VIRTUAL, a physical pool's chunk, kind 1): the dma-buf fd is handed out instead of closed (hle_nvn's phys_share aliases
 // its pages into virtual pools with it) and the import is not dedicated (memory bound to a sparse buffer must not be a dedicated allocation).
 bool map_chunk(const void *owner,uintptr_t pool_lo,size_t pool_n,uint64_t gen,uint8_t *lo,size_t n,int *keep_fd=nullptr,uint8_t kind=0){
     int i=0,e=count.load();for(;i<e && table[i].n;i++){}if(i>=TABLE){++capacity_fallbacks;if(sample(capacity_fallbacks))lifecycle_stats();return false;}
     // Reserve metadata before MAP_FIXED; failure leaves the original guest storage available to the copy path.
     Chunk next;next.sticky.assign((n+4095)/4096,0);next.backing=std::make_shared<Backing>();Backing &b=*next.backing;
+    // [ETERNAL zcfix] DM_GFX_ZC_EXPORT: exported dma-buf memory (namespace xport) for a pool chunk; the AHB import below otherwise (and when that fails)
+    const int xfd=!keep_fd && xport::on()?xport::alloc(b,n):-1;if(xfd>=0)++xport::chunks;
+    auto ahb_import=[&]()->int{
     AHardwareBuffer_Desc d{};d.width=uint32_t(n);d.height=1;d.layers=1;d.format=AHARDWAREBUFFER_FORMAT_BLOB;
     d.usage=AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN|AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN|AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER;
     // [perf5, from DOOM 2016 port] DM_GFX_ZC_CPU (default 0): CPU usage of the zero-copy pools. 0 = READ_OFTEN|WRITE_OFTEN (CPU-cached pages; the GPU
@@ -2608,15 +2688,15 @@ bool map_chunk(const void *owner,uintptr_t pool_lo,size_t pool_n,uint64_t gen,ui
     // 1 = READ_RARELY|WRITE_OFTEN (gralloc may hand out write-combined, GPU-friendly pages; CPU reads of the pools get slow).
     {static int zc_cpu=-1;if(zc_cpu<0){const char *e=getenv("DM_GFX_ZC_CPU");zc_cpu=e?atoi(e):0;xbg_logf("NVN zero-copy DM_GFX_ZC_CPU=%d",zc_cpu);}
      if(zc_cpu==1)d.usage=AHARDWAREBUFFER_USAGE_CPU_READ_RARELY|AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN|AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER;}
-    AHardwareBuffer *allocated_ahb=nullptr;if(AHardwareBuffer_allocate(&d,&allocated_ahb)){xbg_logf("NVN zero-copy: AHardwareBuffer_allocate(%zu) failed",n);return false;}b.ahb=allocated_ahb;
-    int sv[2]={-1,-1};if(socketpair(AF_UNIX,SOCK_STREAM,0,sv))return false;
+    AHardwareBuffer *allocated_ahb=nullptr;if(AHardwareBuffer_allocate(&d,&allocated_ahb)){xbg_logf("NVN zero-copy: AHardwareBuffer_allocate(%zu) failed",n);return -1;}b.ahb=allocated_ahb;
+    int sv[2]={-1,-1};if(socketpair(AF_UNIX,SOCK_STREAM,0,sv))return -1;
     int fd=-1;if(!AHardwareBuffer_sendHandleToUnixSocket(b.ahb,sv[0]))fd=recv_fd(sv[1]);close(sv[0]);close(sv[1]);
-    if(fd<0){xbg_logf("NVN zero-copy: no dma-buf fd");return false;}
+    if(fd<0){xbg_logf("NVN zero-copy: no dma-buf fd");return -1;}
     VkExternalMemoryBufferCreateInfo eb{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};eb.handleTypes=VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
     VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bc.pNext=&eb;bc.size=n;bc.usage=bda::usage();
     VkAndroidHardwareBufferPropertiesANDROID props{VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID};
-    VkBuffer created=VK_NULL_HANDLE;if(vkCreateBuffer(cfg.device,&bc,nullptr,&created)){xbg_logf("NVN zero-copy: buffer creation failed");close(fd);return false;}b.buffer=created;
-    if(get_props(cfg.device,b.ahb,&props)){xbg_logf("NVN zero-copy: buffer properties failed");close(fd);return false;}
+    VkBuffer created=VK_NULL_HANDLE;if(vkCreateBuffer(cfg.device,&bc,nullptr,&created)){xbg_logf("NVN zero-copy: buffer creation failed");close(fd);return -1;}b.buffer=created;
+    if(get_props(cfg.device,b.ahb,&props)){xbg_logf("NVN zero-copy: buffer properties failed");close(fd);return -1;}
     VkImportAndroidHardwareBufferInfoANDROID imp{VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID};imp.buffer=b.ahb;
     VkMemoryDedicatedAllocateInfo ded{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};ded.buffer=b.buffer;imp.pNext=keep_fd?nullptr:&ded;
     // [ETERNAL] DM_GFX_BDA: the imported pages get a device address too (an AHB import with VkMemoryAllocateFlagsInfo chained: the dedicated
@@ -2637,8 +2717,10 @@ bool map_chunk(const void *owner,uintptr_t pool_lo,size_t pool_n,uint64_t gen,ui
         xbg_logf("NVN zero-copy memory: allowed=%#x picked=%u flags=%#x (1 dev-local 2 host-visible 4 coherent 8 cached); types%s",props.memoryTypeBits,a.memoryTypeIndex,a.memoryTypeIndex<mp.memoryTypeCount?unsigned(mp.memoryTypes[a.memoryTypeIndex].propertyFlags):0u,all.c_str());}}
     VkDeviceMemory allocated=VK_NULL_HANDLE;VkResult r=vkAllocateMemory(cfg.device,&a,nullptr,&allocated);
     if(r){imp.pNext=nullptr;allocated=VK_NULL_HANDLE;r=vkAllocateMemory(cfg.device,&a,nullptr,&allocated);}
-    if(r){xbg_logf("NVN zero-copy: import failed %d",int(r));close(fd);return false;}b.memory=allocated;b.mtype=a.memoryTypeIndex;b.dedicated=imp.pNext==&ded;
-    if(vkBindBufferMemory(cfg.device,b.buffer,b.memory,0)){xbg_logf("NVN zero-copy: buffer bind failed");close(fd);return false;}
+    if(r){xbg_logf("NVN zero-copy: import failed %d",int(r));close(fd);return -1;}b.memory=allocated;b.mtype=a.memoryTypeIndex;b.dedicated=imp.pNext==&ded;
+    if(vkBindBufferMemory(cfg.device,b.buffer,b.memory,0)){xbg_logf("NVN zero-copy: buffer bind failed");close(fd);return -1;}
+    return fd;};
+    const int fd=xfd>=0?xfd:ahb_import();if(fd<0)return false;
     if(bda::on()){b.dev=bda::address(b.buffer);static unsigned told=0;if(told++<4 || !b.dev)xbg_logf("NVN BDA chunk guest=%p+%zu device=%#llx%s",(void*)lo,n,(unsigned long long)b.dev,b.dev?"":" (NO ADDRESS: this chunk falls back)");}
     // carry the current contents over, then put the shared pages at the guest address
     void *tmp=mmap(nullptr,n,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
@@ -2768,12 +2850,23 @@ namespace zcv {
 std::atomic<int> mode{-1};VkDeviceSize page=0;PFN_vkQueueBindSparse bind_sparse=nullptr;
 struct Op{uint64_t vbase,voff,size,phys;int kind;};   // kind 0 unmapped, 1 aliased (bind the physical chunk behind phys), 2 copied (not bindable)
 std::mutex qmu;std::vector<Op> queue;std::atomic<bool> queued{false};   // qmu: a leaf lock (hle_nvn pushes under its g_vp_mu)
-struct Dirty{uint64_t vbase,gen,lo,hi;};std::vector<Dirty> dirty;bool replace=false;VkSemaphore sems[slot_max]={};
-uint64_t ops=0,bind_calls=0,bind_ranges=0,bind_ns=0,idle_waits=0,failures=0,unbindable=0,vpools=0,phys_chunks=0;
+struct Dirty{uint64_t vbase,gen,lo,hi;};std::vector<Dirty> dirty;bool replace=false;
+// [ETERNAL zcfix] sems[slot]: the binary semaphores of the slot's binds, a fresh one per batch of a recording (sem_next, reset when slot_serial
+// moves: the slot's previous recording retired, so every wait on them has executed); a signal never meets a semaphore whose wait is still pending.
+std::vector<VkSemaphore> sems[slot_max];size_t sem_next[slot_max]={};uint64_t sem_serial[slot_max]={};
+uint64_t ops=0,bind_calls=0,bind_ranges=0,bind_ns=0,idle_waits=0,failures=0,unbindable=0,vpools=0,phys_chunks=0,invalid=0,batches=0,phys_refused=0,vspace_refused=0;
+// [ETERNAL zcfix] DM_GFX_ZC_VIRTUAL_BATCH (default 256, the probe binds that many single-page ranges in one batch first): ranges per vkQueueBindSparse
+// batch, batches of one flush chained by semaphores (KGSL takes one bind-ranges ioctl per batch; a count it refuses must not reach the game's device).
+// DM_GFX_ZC_VIRTUAL_PHYS_MB (default 1024): physical pools moved onto AHB chunks at most (an AHB is committed when allocated, a memfd page when
+// first written: 80 x 8 MB = 640 MB up front); DM_GFX_ZC_VIRTUAL_RESERVE_MB (default 1024): MemAvailable left after a physical pool's chunks.
+// A pool past either stays on its memfd (its virtual pages are copies: ST_UNBOUND, the snapshot path, as with DM_GFX_ZC_VIRTUAL=0).
+size_t batch_ranges(){static const size_t v=[]{const char *e=getenv("DM_GFX_ZC_VIRTUAL_BATCH");const long n=e?atol(e):256;return size_t(n<16?16:n>256?256:n);}();return v;}
+uint64_t env_mb(const char *name,uint64_t dflt){const char *e=getenv(name);return (e&&*e?strtoull(e,nullptr,0):dflt)<<20;}
+uint64_t mem_available(){FILE *f=fopen("/proc/meminfo","r");if(!f)return 0;char line[128];uint64_t kb=0;while(fgets(line,sizeof line,f))if(sscanf(line,"MemAvailable: %llu kB",reinterpret_cast<unsigned long long*>(&kb))==1)break;fclose(f);return kb<<10;}
 bool probe(std::string &why){
-    VkDevice d=VK_NULL_HANDLE;VkQueue q=VK_NULL_HANDLE;AHardwareBuffer *ahb=nullptr;int fd=-1;uint8_t *cpu=nullptr,*resv=nullptr,*dst=nullptr;const size_t N=64*1024;bool ok=false;
-    VkDeviceMemory mem=VK_NULL_HANDLE,dmem=VK_NULL_HANDLE;VkBuffer sb=VK_NULL_HANDLE,db=VK_NULL_HANDLE;VkCommandPool pool=VK_NULL_HANDLE;VkCommandBuffer cb=VK_NULL_HANDLE;VkFence fence=VK_NULL_HANDLE;
-    auto done=[&]{if(q)vkQueueWaitIdle(q);if(fence)vkDestroyFence(d,fence,nullptr);if(pool)vkDestroyCommandPool(d,pool,nullptr);if(sb)vkDestroyBuffer(d,sb,nullptr);if(db)vkDestroyBuffer(d,db,nullptr);
+    VkDevice d=VK_NULL_HANDLE;VkQueue q=VK_NULL_HANDLE;AHardwareBuffer *ahb=nullptr;int fd=-1;uint8_t *cpu=nullptr,*resv=nullptr,*dst=nullptr;const size_t N=batch_ranges()*4096;bool ok=false;   // [ETERNAL zcfix] N: one page per range of a full batch
+    VkDeviceMemory mem=VK_NULL_HANDLE,dmem=VK_NULL_HANDLE;VkBuffer sb=VK_NULL_HANDLE,db=VK_NULL_HANDLE;VkCommandPool pool=VK_NULL_HANDLE;VkCommandBuffer cb=VK_NULL_HANDLE;VkFence fence=VK_NULL_HANDLE;VkSemaphore sem=VK_NULL_HANDLE;
+    auto done=[&]{if(q)vkQueueWaitIdle(q);if(sem)vkDestroySemaphore(d,sem,nullptr);if(fence)vkDestroyFence(d,fence,nullptr);if(pool)vkDestroyCommandPool(d,pool,nullptr);if(sb)vkDestroyBuffer(d,sb,nullptr);if(db)vkDestroyBuffer(d,db,nullptr);
         if(mem)vkFreeMemory(d,mem,nullptr);if(dmem)vkFreeMemory(d,dmem,nullptr);if(d)vkDestroyDevice(d,nullptr);if(cpu)munmap(cpu,N);if(resv)munmap(resv,N);if(fd>=0)close(fd);if(ahb)AHardwareBuffer_release(ahb);return ok;};
     auto fail=[&](const char *step,long long v){char b[192];snprintf(b,sizeof b,"probe failed: %s (%lld)",step,v);why=b;return done();};
     auto zero=[](const uint8_t *p,size_t n){for(size_t i=0;i<n;i++)if(p[i])return false;return true;};
@@ -2841,6 +2934,29 @@ bool probe(std::string &why){
     if(VkResult r=rebind(&off,1))return fail("unbind",r);
     if(VkResult r=readback())return fail("GPU copy after the unbind",r);
     if(!zero(dst,16384) || memcmp(dst+32768,cpu,4096))return fail("after the unbind",0);
+    // [ETERNAL zcfix] what flush does too: replace a bound page (other memory offset under it), a full batch of single-page ranges (a KGSL range
+    // count limit shows here, not on the game's device), two batches of one call ordered by a semaphore (flush's chain), and a GPU write into a
+    // bound page that the CPU sees through the dma-buf mapping (BDA direct writes into a virtual pool).
+    {const VkSparseMemoryBind rp{32768,4096,mem,12288,0};if(VkResult r=rebind(&rp,1))return fail("replace a bound page",r);
+     if(VkResult r=readback())return fail("GPU copy after the replace",r);if(memcmp(dst+32768,cpu+12288,4096))return fail("after the replace",0);}
+    {std::vector<VkSparseMemoryBind> many(N/4096);for(size_t i=0;i<many.size();i++)many[i]={VkDeviceSize(i*4096),4096,mem,VkDeviceSize((many.size()-1-i)*4096),0};
+     if(VkResult r=rebind(many.data(),uint32_t(many.size())))return fail("one batch of single-page ranges",r);
+     if(VkResult r=readback())return fail("GPU copy after the batch",r);
+     for(size_t i=0;i<many.size();i++)if(memcmp(dst+i*4096,cpu+(many.size()-1-i)*4096,4096))return fail("a page of the batch reads other bytes",(long long)i);}
+    {VkSemaphoreCreateInfo sc{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};if(VkResult r=vkCreateSemaphore(d,&sc,nullptr,&sem)){sem=VK_NULL_HANDLE;return fail("semaphore",r);}
+     const VkSparseMemoryBind b0{0,8192,VK_NULL_HANDLE,0,0},b1{0,4096,mem,40960,0};VkSparseBufferMemoryBindInfo i0{sb,1,&b0},i1{sb,1,&b1};
+     VkBindSparseInfo two_i[2]={{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO},{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO}};
+     two_i[0].bufferBindCount=1;two_i[0].pBufferBinds=&i0;two_i[0].signalSemaphoreCount=1;two_i[0].pSignalSemaphores=&sem;
+     two_i[1].waitSemaphoreCount=1;two_i[1].pWaitSemaphores=&sem;two_i[1].bufferBindCount=1;two_i[1].pBufferBinds=&i1;
+     if(VkResult r=bind(q,2,two_i,fence))return fail("two chained batches",r);if(VkResult r=wait())return fail("two chained batches (fence)",r);
+     if(VkResult r=readback())return fail("GPU copy after the chained batches",r);
+     if(memcmp(dst,cpu+40960,4096) || !zero(dst+4096,4096))return fail("the chained batches applied out of order",0);}
+    {vkResetCommandBuffer(cb,0);VkCommandBufferBeginInfo b{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};b.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+     if(VkResult r=vkBeginCommandBuffer(cb,&b))return fail("fill begin",r);vkCmdFillBuffer(cb,sb,0,256,0xa5a5a5a5u);
+     VkMemoryBarrier hb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};hb.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;hb.dstAccessMask=VK_ACCESS_HOST_READ_BIT;vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&hb,0,nullptr,0,nullptr);
+     if(VkResult r=vkEndCommandBuffer(cb))return fail("fill end",r);VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};si.commandBufferCount=1;si.pCommandBuffers=&cb;
+     if(VkResult r=vkQueueSubmit(q,1,&si,fence))return fail("fill submit",r);if(VkResult r=wait())return fail("fill (fence)",r);
+     for(size_t i=0;i<256;i++)if(cpu[40960+i]!=0xa5)return fail("a GPU write into a bound page is not seen by the CPU",(long long)i);}
     ok=true;return done();
 }
 bool on(){
@@ -2856,7 +2972,8 @@ bool on(){
         else if(!cfg.enabled_core.sparseBinding || !cfg.enabled_core.sparseResidencyBuffer)why="sparseBinding / sparseResidencyBuffer not enabled on the device";
         else if(!(qflags&VK_QUEUE_SPARSE_BINDING_BIT))why="the queue family has no sparse binding";
         else if(!bind_sparse)why="no vkQueueBindSparse";
-        else{const uint64_t t0=timing_clock();if(probe(why)){m=1;char b[96];snprintf(b,sizeof b,"probe ok in %.1f ms",(timing_clock()-t0)/1e6);why=b;}}}
+        else{const uint64_t t0=timing_clock();vkrec::sync(vkrec::W_SPARSE);vkQueueWaitIdle(cfg.queue);   // [ETERNAL zcfix] a fault of the throwaway device may reset the GPU: nothing of the game's in flight then
+            if(probe(why)){m=1;char b[96];snprintf(b,sizeof b,"probe ok in %.1f ms",(timing_clock()-t0)/1e6);why=b;}}}
     xbg_logf("NVN zc-virtual=%d (DM_GFX_ZC_VIRTUAL=%d): %s; sparseBinding=%u residencyBuffer=%u queue family %u flags=%#x sparse page=%llu (virtual pools as sparse buffers over AHB-backed physical pools)",
         m,want,why.c_str(),unsigned(cfg.enabled_core.sparseBinding),unsigned(cfg.enabled_core.sparseResidencyBuffer),cfg.queue_family,unsigned(qflags),(unsigned long long)page);
     mode.store(m,std::memory_order_release);return m>0;
@@ -2865,6 +2982,12 @@ bool on(){
 // a physical pool (hle_nvn phys_share, before its pages are shared): zero-copy chunks whose dma-buf fds go to the caller (fds[i]: the chunk at i * *chunk_bytes)
 int map_phys(const void *owner,void *p,size_t n,int *fds,int cap,size_t *chunk_bytes){
     if(!on() || !owner || !p || !n || ((uintptr_t(p)|n)&4095) || (n+zc::CHUNK-1)/zc::CHUNK>size_t(cap))return 0;
+    {static const uint64_t budget=env_mb("DM_GFX_ZC_VIRTUAL_PHYS_MB",1024),reserve=env_mb("DM_GFX_ZC_VIRTUAL_RESERVE_MB",1024);   // [ETERNAL zcfix] see batch_ranges
+     uint64_t live=0;for(int i=0,e=zc::count.load();i<e;i++)if(zc::table[i].n && zc::table[i].kind==1)live+=zc::table[i].n;
+     const uint64_t avail=mem_available();
+     if(live+n>budget || (avail && avail<n+reserve)){++phys_refused;static unsigned told=0;if(told++<8 || !(phys_refused&(phys_refused-1))){
+        xbg_logf("【红】NVN zc-virtual: physical pool %p+%#zx stays on its memfd (AHB chunks live %.0f MB, budget %.0f MB, MemAvailable %.0f MB, reserve %.0f MB; %llu refused): its virtual pages are copies",
+            p,n,live/1048576.0,budget/1048576.0,avail/1048576.0,reserve/1048576.0,(unsigned long long)phys_refused);}return 0;}}
     std::lock_guard<std::mutex> l(zc::mu);++zc::maps;const uint64_t gen=++zc::generation;zc::forget(owner,uintptr_t(p),n,true);
     int k=0;bool ok=true;for(size_t at=0;at<n;at+=zc::CHUNK,k++){int fd=-1;if(!zc::map_chunk(owner,uintptr_t(p),n,gen,static_cast<uint8_t*>(p)+at,std::min(zc::CHUNK,n-at),&fd,1)){ok=false;break;}fds[k]=fd;}
     if(!ok){for(int i=0;i<k;i++)close(fds[i]);zc::forget(owner,0,0,false);xbg_logf("【红】NVN zc-virtual: physical pool %p+%#zx not mapped zero-copy (chunk %d failed): memfd, its virtual pages are copied",p,n,k);return 0;}
@@ -2875,6 +2998,8 @@ int map_phys(const void *owner,void *p,size_t n,int *fds,int cap,size_t *chunk_b
 // a virtual pool (hle_nvn vpool_init): a sparse residency buffer over its host range [base, base+len); size = the pool's (nvnMemoryPoolFinalize unmaps by it)
 void map_vpool(const void *owner,uint8_t *base,size_t len,size_t size){
     if(!on() || !owner || !base || !len || ((uintptr_t(base)|len)&4095))return;
+    {uint64_t live=0;for(int i=0,e=zc::count.load();i<e;i++)if(zc::table[i].n && zc::table[i].kind==2 && zc::table[i].owner!=owner)live+=zc::table[i].n;   // [ETERNAL zcfix] the device's sparse address space
+     if(live+len>properties.limits.sparseAddressSpaceSize){++vspace_refused;xbg_logf("【红】NVN zc-virtual: virtual pool %p+%#zx past sparseAddressSpaceSize %llu (%llu in sparse buffers): snapshots",(void*)base,len,(unsigned long long)properties.limits.sparseAddressSpaceSize,(unsigned long long)live);return;}}
     std::lock_guard<std::mutex> l(zc::mu);zc::forget(owner,uintptr_t(base),len,true);
     int i=0,e=zc::count.load();for(;i<e && zc::table[i].n;i++){}if(i>=zc::TABLE){++zc::capacity_fallbacks;xbg_logf("【红】NVN zc-virtual: chunk table full, virtual pool %p snapshots",(void*)base);return;}
     zc::Chunk next;next.backing=std::make_shared<zc::Backing>();zc::Backing &b=*next.backing;
@@ -2928,36 +3053,51 @@ VkSemaphore flush(Slot &s){
     for(const Dirty &d:merged){zc::Chunk *c=zc::find(d.vbase,1);if(!c || c->kind!=2 || c->lo!=d.vbase || c->generation!=d.gen)continue;   // the pool went away, its buffer with it
         const size_t first=mb.size();keep.push_back(c->backing);
         for(uint64_t a=d.lo,hi=std::min<uint64_t>(d.hi,c->n);a<hi;){const uint64_t ph=c->vphys[a>>12];zc::Chunk *pc=ph?zc::find(ph,1):nullptr;if(pc && pc->kind!=1)pc=nullptr;
-            if(ph && !pc){c->vphys[a>>12]=0;c->sticky[a>>12]|=zc::ST_UNBOUND;}   // its physical pool went away since the request: unbound, the snapshot path reads the host page
+            if(ph && !pc){c->vphys[a>>12]=0;c->sticky[a>>12]|=zc::ST_UNBOUND;replace=true;}   // its physical pool went away since the request: unbound, the snapshot path reads the host page ([ETERNAL zcfix] an unbind of a page in use: idle first)
             uint64_t e=a+4096;
             if(pc)while(e<hi && c->vphys[e>>12]==ph+(e-a) && ph+(e-a)<pc->lo+pc->n)e+=4096;else while(e<hi && !c->vphys[e>>12])e+=4096;
-            VkSparseMemoryBind b{};b.resourceOffset=a;b.size=e-a;b.memory=pc?pc->backing->memory:VK_NULL_HANDLE;b.memoryOffset=pc?ph-pc->lo:0;mb.push_back(b);if(pc)keep.push_back(pc->backing);
+            VkSparseMemoryBind b{};b.resourceOffset=a;b.size=e-a;b.memory=pc?pc->backing->memory:VK_NULL_HANDLE;b.memoryOffset=pc?ph-pc->lo:0;
+            // [ETERNAL zcfix] every bind validated before KGSL sees it (Turnip marks the device lost when the kernel refuses one): page-aligned, inside the
+            // sparse buffer, and a memory bind inside its physical chunk, of a type the buffer accepts, not a dedicated import. A bad memory bind becomes an
+            // unbind of the same range (always valid) with its pages ST_UNBOUND (copies, the snapshot path); a bad resource range is dropped.
+            if(((b.resourceOffset|b.size)&(page-1)) || !b.size || b.resourceOffset+b.size>c->n){++invalid;a=e;continue;}
+            if(b.memory && (((b.memoryOffset)&(page-1)) || b.memoryOffset+b.size>pc->n || !(c->backing->mtype>>pc->backing->mtype&1) || pc->backing->dedicated)){
+                ++invalid;{static unsigned told=0;if(told++<8)xbg_logf("【红】NVN zc-virtual: refused bind %#llx+%#llx -> chunk %#llx+%#llx (types %#x / %u, dedicated %d): unbound, copied",(unsigned long long)b.resourceOffset,(unsigned long long)b.size,(unsigned long long)b.memoryOffset,(unsigned long long)pc->n,c->backing->mtype,pc->backing->mtype,int(pc->backing->dedicated));}
+                for(uint64_t q=a;q<e;q+=4096){c->vphys[q>>12]=0;c->sticky[q>>12]|=zc::ST_UNBOUND;}b.memory=VK_NULL_HANDLE;b.memoryOffset=0;replace=true;}
+            mb.push_back(b);if(b.memory)keep.push_back(pc->backing);
             a=e;}
         if(mb.size()>first)per.push_back({c->backing->buffer,{first,mb.size()-first}});}
     if(mb.empty()){replace=false;return VK_NULL_HANDLE;}
-    std::vector<VkSparseBufferMemoryBindInfo> bi;for(auto &p:per)bi.push_back({p.first,uint32_t(p.second.second),mb.data()+p.second.first});
+    // [ETERNAL zcfix] batches of at most batch_ranges() ranges (a buffer's ranges split across them), each waiting for the previous one's semaphore
+    const size_t B=batch_ranges();std::vector<std::vector<VkSparseBufferMemoryBindInfo>> bb(1);size_t fill=0;
+    for(auto &p:per){size_t first=p.second.first,n=p.second.second;while(n){if(fill==B){bb.emplace_back();fill=0;}const size_t take=std::min(n,B-fill);bb.back().push_back({p.first,uint32_t(take),mb.data()+first});first+=take;n-=take;fill+=take;}}
     vkrec::sync(vkrec::W_SPARSE);
     if(replace){const VkResult r=vkQueueWaitIdle(cfg.queue);++idle_waits;replace=false;if(r)xbg_logf("【红】NVN zc-virtual: vkQueueWaitIdle before a rebind = %d",int(r));}
-    VkSemaphore &sem=sems[&s-slots];
-    if(!sem){VkSemaphoreCreateInfo sc{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};if(vkCreateSemaphore(cfg.device,&sc,nullptr,&sem)!=VK_SUCCESS)sem=VK_NULL_HANDLE;}
-    VkBindSparseInfo info{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO};info.bufferBindCount=uint32_t(bi.size());info.pBufferBinds=bi.data();if(sem){info.signalSemaphoreCount=1;info.pSignalSemaphores=&sem;}
-    const VkResult r=sem?bind_sparse(cfg.queue,1,&info,VK_NULL_HANDLE):VK_ERROR_OUT_OF_HOST_MEMORY;
-    ++bind_calls;bind_ranges+=mb.size();bind_ns+=timing_clock()-t0;
+    const size_t si=size_t(&s-slots);if(sem_serial[si]!=slot_serial){sem_serial[si]=slot_serial;sem_next[si]=0;}
+    std::vector<VkSemaphore> chain;
+    for(size_t k=0;k<bb.size();k++){if(sem_next[si]==sems[si].size()){VkSemaphore x=VK_NULL_HANDLE;VkSemaphoreCreateInfo sc{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};if(vkCreateSemaphore(cfg.device,&sc,nullptr,&x)!=VK_SUCCESS)break;sems[si].push_back(x);}
+        chain.push_back(sems[si][sem_next[si]++]);}
+    std::vector<VkBindSparseInfo> infos(bb.size(),VkBindSparseInfo{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO});
+    for(size_t k=0;k<bb.size() && chain.size()==bb.size();k++){infos[k].bufferBindCount=uint32_t(bb[k].size());infos[k].pBufferBinds=bb[k].data();infos[k].signalSemaphoreCount=1;infos[k].pSignalSemaphores=&chain[k];
+        if(k){infos[k].waitSemaphoreCount=1;infos[k].pWaitSemaphores=&chain[k-1];}}
+    const VkSemaphore sem=chain.size()==bb.size()?chain.back():VK_NULL_HANDLE;
+    const VkResult r=sem?bind_sparse(cfg.queue,uint32_t(infos.size()),infos.data(),VK_NULL_HANDLE):VK_ERROR_OUT_OF_HOST_MEMORY;
+    ++bind_calls;bind_ranges+=mb.size();batches+=bb.size();bind_ns+=timing_clock()-t0;
     for(auto &k:keep)s.retire.objects.push_back(k);   // the buffers and the memory the binds name live until this submission retired
     if(r){++failures;mode.store(0,std::memory_order_release);   // no further ops; every virtual page snapshots from now on
         for(int i=0,e=zc::count.load();i<e;i++)if(zc::table[i].n && zc::table[i].kind==2)for(auto &st:zc::table[i].sticky)st|=zc::ST_UNBOUND;
         xbg_logf("【红】NVN zc-virtual: vkQueueBindSparse (%zu ranges) = %d: off, virtual pools snapshot",mb.size(),int(r));return VK_NULL_HANDLE;}
-    {static unsigned told=0;if(told++<8 || !(bind_calls&(bind_calls-1)))xbg_logf("NVN zc-virtual: bound %zu ranges in %zu buffers (%.3f ms; %llu calls, %llu idle waits)",mb.size(),bi.size(),(timing_clock()-t0)/1e6,(unsigned long long)bind_calls,(unsigned long long)idle_waits);}
+    {static unsigned told=0;if(told++<8 || !(bind_calls&(bind_calls-1)))xbg_logf("NVN zc-virtual: bound %zu ranges of %zu buffers in %zu batches (%.3f ms; %llu calls, %llu idle waits, %llu refused binds)",mb.size(),per.size(),bb.size(),(timing_clock()-t0)/1e6,(unsigned long long)bind_calls,(unsigned long long)idle_waits,(unsigned long long)invalid);}
     return sem;
 }
 // NVN PERF zcv: views per frame, binds per window
 void report(double f){
     if(mode.load(std::memory_order_acquire)<=0 && !failures)return;
-    xbg_logf("NVN PERF zcv hits=%.1f fallbacks=%.1f (unbound %.1f sticky %.1f straddle %.1f) per frame; window: ops=%llu bind_calls=%llu ranges=%llu bind_ms=%.3f idle_waits=%llu rec_drains=%llu failures=%llu | unbindable_MB=%.1f vpools=%llu phys_chunks=%llu alias_unknown=%llu",
-        zc::v_hits/f,zc::v_falls/f,zc::v_unbound/f,zc::v_sticky/f,zc::v_straddle/f,(unsigned long long)ops,(unsigned long long)bind_calls,(unsigned long long)bind_ranges,bind_ns/1e6,(unsigned long long)idle_waits,(unsigned long long)vkrec::syncs[vkrec::W_SPARSE],
-        (unsigned long long)failures,unbindable/1048576.0,(unsigned long long)vpools,(unsigned long long)phys_chunks,(unsigned long long)zc::alias_unknown);
-    zc::v_hits=zc::v_falls=zc::v_unbound=zc::v_sticky=zc::v_straddle=0;ops=bind_calls=bind_ranges=bind_ns=idle_waits=0;}
-void shutdown(){for(auto &s:sems)if(s){vkDestroySemaphore(cfg.device,s,nullptr);s=VK_NULL_HANDLE;}dirty.clear();replace=false;{std::lock_guard<std::mutex> l(qmu);queue.clear();queued.store(false);}
+    xbg_logf("NVN PERF zcv hits=%.1f fallbacks=%.1f (unbound %.1f sticky %.1f straddle %.1f) per frame; window: ops=%llu bind_calls=%llu batches=%llu ranges=%llu bind_ms=%.3f idle_waits=%llu rec_drains=%llu failures=%llu refused_binds=%llu | unbindable_MB=%.1f vpools=%llu phys_chunks=%llu phys_refused=%llu vspace_refused=%llu alias_unknown=%llu",
+        zc::v_hits/f,zc::v_falls/f,zc::v_unbound/f,zc::v_sticky/f,zc::v_straddle/f,(unsigned long long)ops,(unsigned long long)bind_calls,(unsigned long long)batches,(unsigned long long)bind_ranges,bind_ns/1e6,(unsigned long long)idle_waits,(unsigned long long)vkrec::syncs[vkrec::W_SPARSE],
+        (unsigned long long)failures,(unsigned long long)invalid,unbindable/1048576.0,(unsigned long long)vpools,(unsigned long long)phys_chunks,(unsigned long long)phys_refused,(unsigned long long)vspace_refused,(unsigned long long)zc::alias_unknown);
+    zc::v_hits=zc::v_falls=zc::v_unbound=zc::v_sticky=zc::v_straddle=0;ops=bind_calls=bind_ranges=bind_ns=idle_waits=batches=0;}
+void shutdown(){for(unsigned i=0;i<slot_max;i++){for(VkSemaphore x:sems[i])vkDestroySemaphore(cfg.device,x,nullptr);sems[i].clear();sem_next[i]=0;sem_serial[i]=0;}dirty.clear();replace=false;{std::lock_guard<std::mutex> l(qmu);queue.clear();queued.store(false);}
     mode.store(-1,std::memory_order_release);vpools=phys_chunks=unbindable=failures=0;}
 }
 // [ETERNAL snap-reasons] DM_GFX_SNAP_TRIM (default 0): vertex snapshots cover what the draw reads instead of the whole bound range (see snap_trim_bytes at the draw).
@@ -4163,9 +4303,22 @@ bool upload(Image &im,const tex_t *t,bool pro,Slot::ProDesw &job,Buffer &staging
 // and is counted by reason (NVN PERF zc-linear-tex). A chunk that moved under it (pool re-mapped) is counted as stale (the texture is released
 // with its pool; the image reads the old import until then).
 namespace zcl {
-int mode=-1;uint64_t served=0,served_bytes=0,stale=0,reported=0;enum{R_NOCHUNK,R_VIRTUAL,R_DEDICATED,R_SHAPE,R_FLAGS,R_FORMAT,R_SIZE,R_PITCH,R_ALIGN,R_MEMTYPE,R_ROOM,R_BIND,R_N};uint64_t fall[R_N]={};
-static const char *rn[R_N]={"nochunk","virtual","dedicated","shape","flags","format","size","pitch","align","memtype","room","bind"};
-int on(){if(mode<0){const char *e=getenv("DM_GFX_ZC_LINEAR_TEX");mode=e?atoi(e):0;xbg_logf("NVN zc-linear-tex mode=%d (DM_GFX_ZC_LINEAR_TEX: 0 off, 1 LINEAR textures in zero-copy chunks sampled in place, 2 also over dedicated chunk imports)",mode);}return mode;}
+// [ETERNAL zcfix] The spec forbids mode 1's old target as well: every chunk was an AHardwareBuffer import, and AHB memory may back an image only as
+// a dedicated import of a non-BLOB AHB (VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT for AHB images; a BLOB AHB backs buffers only), so a LINEAR image
+// bound into a BLOB chunk, dedicated or not, is undefined behaviour that Turnip happens to accept. The legal memory is exported dma-buf memory
+// (DM_GFX_ZC_EXPORT=1, zc::xport: allocated by the driver, not dedicated): mode 1 serves only such chunks, with the image created for the DMA_BUF handle
+// type after vkGetPhysicalDeviceImageFormatProperties2 accepts that format / usage for it without a dedicated allocation (else "external").
+// Mode 2 keeps the out-of-spec AHB binding (A/B only). Without DM_GFX_ZC_EXPORT, mode 1 serves nothing (every chunk falls back as "ahb-import").
+int mode=-1;uint64_t served=0,served_bytes=0,stale=0,reported=0;enum{R_NOCHUNK,R_VIRTUAL,R_DEDICATED,R_SHAPE,R_FLAGS,R_FORMAT,R_SIZE,R_PITCH,R_ALIGN,R_MEMTYPE,R_ROOM,R_BIND,R_EXTERNAL,R_N};uint64_t fall[R_N]={};
+static const char *rn[R_N]={"nochunk","virtual","ahb-import","shape","flags","format","size","pitch","align","memtype","room","bind","external"};
+int on(){if(mode<0){const char *e=getenv("DM_GFX_ZC_LINEAR_TEX");mode=e?atoi(e):0;xbg_logf("NVN zc-linear-tex mode=%d (DM_GFX_ZC_LINEAR_TEX: 0 off, 1 LINEAR textures in exported zero-copy chunks (DM_GFX_ZC_EXPORT=1) sampled in place, 2 also over AHB imports, out of spec)",mode);}return mode;}
+// the format / usage / tiling as an image over exported dma-buf memory: compatible with DMA_BUF and not dedicated-only
+bool external_ok(const VkImageCreateInfo &ci){static PFN_vkGetPhysicalDeviceImageFormatProperties2 q=&dm_vk_instance_proc?(PFN_vkGetPhysicalDeviceImageFormatProperties2)dm_vk_instance_proc("vkGetPhysicalDeviceImageFormatProperties2"):nullptr;if(!q)return false;
+    VkPhysicalDeviceExternalImageFormatInfo xi{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO};xi.handleType=VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    VkPhysicalDeviceImageFormatInfo2 fi{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2};fi.pNext=&xi;fi.format=ci.format;fi.type=ci.imageType;fi.tiling=ci.tiling;fi.usage=ci.usage;fi.flags=ci.flags;
+    VkExternalImageFormatProperties xp{VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};VkImageFormatProperties2 fp{VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};fp.pNext=&xp;
+    if(q(cfg.physical,&fi,&fp)!=VK_SUCCESS)return false;const VkExternalMemoryProperties &m=xp.externalMemoryProperties;
+    return (m.compatibleHandleTypes&VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) && !(m.externalMemoryFeatures&VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT);}
 std::shared_ptr<Image> make(const tex_t *t){
     if(on()<=0 || !(t->d.flags&0x10) || zc::enabled<=0 || !t->mem)return nullptr;
     auto fail=[&](int r){++fall[r];static unsigned n=0;if(n++<24)xbg_logf("NVN zc-linear-tex fallback=%s serial=%llu fmt=%#x %ux%u stride=%u flags=%#x size=%llu",rn[r],(unsigned long long)t->serial,t->d.format,t->d.width,t->d.height,t->d.stride,t->d.flags,(unsigned long long)t->L.size);return std::shared_ptr<Image>();};
@@ -4179,11 +4332,17 @@ std::shared_ptr<Image> make(const tex_t *t){
     const uint64_t stride=t->d.stride?t->d.stride:((uint64_t(t->d.width)*uint64_t(bpb)+31)&~uint64_t(31));   // as the CPU upload reads a LINEAR texture
     if(stride<uint64_t(t->d.width)*uint64_t(bpb) || stride*t->d.height>t->L.size)return fail(R_SIZE);
     const uint64_t addr=uint64_t(uintptr_t(t->mem));zc::Chunk *c=zc::find(addr,t->L.size);if(!c)return fail(R_NOCHUNK);
-    if(c->kind==2)return fail(R_VIRTUAL);if(c->backing->dedicated && mode<2)return fail(R_DEDICATED);
-    VkExternalMemoryImageCreateInfo ex{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};ex.handleTypes=VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;   // memory imported from an AHB: the image says so too
-    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};ci.pNext=c->backing->ahb?&ex:nullptr;ci.imageType=VK_IMAGE_TYPE_2D;ci.format=fmt;ci.extent={t->d.width,t->d.height,1};ci.mipLevels=1;ci.arrayLayers=1;ci.samples=VK_SAMPLE_COUNT_1_BIT;ci.tiling=VK_IMAGE_TILING_LINEAR;
+    if(c->kind==2)return fail(R_VIRTUAL);if(!c->backing->exported && mode<2)return fail(R_DEDICATED);   // [ETERNAL zcfix] mode 1: exported chunks only (see above)
+    VkExternalMemoryImageCreateInfo ex{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};   // the memory's handle type: exported dma-buf, or imported from an AHB (mode 2)
+    ex.handleTypes=c->backing->exported?VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT:VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};ci.pNext=c->backing->exported || c->backing->ahb?&ex:nullptr;ci.imageType=VK_IMAGE_TYPE_2D;ci.format=fmt;ci.extent={t->d.width,t->d.height,1};ci.mipLevels=1;ci.arrayLayers=1;ci.samples=VK_SAMPLE_COUNT_1_BIT;ci.tiling=VK_IMAGE_TILING_LINEAR;
     ci.usage=VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT;ci.sharingMode=VK_SHARING_MODE_EXCLUSIVE;ci.initialLayout=VK_IMAGE_LAYOUT_PREINITIALIZED;   // PREINITIALIZED: the first transition keeps the guest bytes
+    // [ETERNAL zcfix] an image with VkExternalMemoryImageCreateInfo must be created UNDEFINED (VUID-VkImageCreateInfo-pNext-01443): exported chunks start
+    // there. A LINEAR colour image has no metadata in Turnip (no UBWC / fast clear), so the transition out of UNDEFINED leaves the guest bytes as they are;
+    // formally they are undefined after it (mode 2 keeps PREINITIALIZED, out of spec as the AHB binding itself).
+    if(c->backing->exported)ci.initialLayout=VK_IMAGE_LAYOUT_UNDEFINED;
     VkImageFormatProperties sup;if(vkGetPhysicalDeviceImageFormatProperties(cfg.physical,ci.format,ci.imageType,ci.tiling,ci.usage,ci.flags,&sup)!=VK_SUCCESS || sup.maxExtent.width<t->d.width || sup.maxExtent.height<t->d.height)return fail(R_FORMAT);
+    if(c->backing->exported && !external_ok(ci))return fail(R_EXTERNAL);
     VkImage image{};if(vkCreateImage(cfg.device,&ci,nullptr,&image)!=VK_SUCCESS)return fail(R_BIND);
     auto drop=[&](int r){vkDestroyImage(cfg.device,image,nullptr);return fail(r);};
     VkImageSubresource sr{VK_IMAGE_ASPECT_COLOR_BIT,0,0};VkSubresourceLayout sl{};static const PFN_vkGetImageSubresourceLayout get_layout=(PFN_vkGetImageSubresourceLayout)vkGetDeviceProcAddr(cfg.device,"vkGetImageSubresourceLayout");if(!get_layout)return drop(R_PITCH);get_layout(cfg.device,image,&sr,&sl);   // not in the loader stub the engine links against
@@ -4195,9 +4354,9 @@ std::shared_ptr<Image> make(const tex_t *t){
     if(vkBindImageMemory(cfg.device,image,c->backing->memory,off)!=VK_SUCCESS)return drop(R_BIND);
     auto p=std::make_shared<Image>();p->source=*t;p->provenance_epoch=provenance.epoch(t->off>=0 && uint64_t(t->off)<=addr?addr-uint64_t(t->off):0);
     p->width=t->d.width;p->height=t->d.height;p->depth=1;p->levels=1;p->layers=1;p->aspects=VK_IMAGE_ASPECT_COLOR_BIT;p->samples=VK_SAMPLE_COUNT_1_BIT;p->fmt=fmt;p->bpp=uint32_t(bpb);p->usage=ci.usage;
-    p->image=image;p->create=ci;p->create.pNext=nullptr;p->layout=VK_IMAGE_LAYOUT_PREINITIALIZED;p->uploaded=true;p->zcl=true;p->zcl_gen=c->generation;p->zcl_hold=c->backing;p->mem_bytes=0;
+    p->image=image;p->create=ci;p->create.pNext=nullptr;p->layout=ci.initialLayout;p->uploaded=true;p->zcl=true;p->zcl_gen=c->generation;p->zcl_hold=c->backing;p->mem_bytes=0;
     ++served;served_bytes+=t->L.size;
-    {static unsigned n=0;if(n++<16)xbg_logf("NVN zc-linear-tex serial=%llu fmt=%#x %ux%u stride=%llu chunk=%#llx+%llu memtype=%u dedicated=%d (served %llu)",(unsigned long long)t->serial,t->d.format,t->d.width,t->d.height,(unsigned long long)stride,(unsigned long long)c->lo,(unsigned long long)off,c->backing->mtype,int(c->backing->dedicated),(unsigned long long)served);}
+    {static unsigned n=0;if(n++<16)xbg_logf("NVN zc-linear-tex serial=%llu fmt=%#x %ux%u stride=%llu chunk=%#llx+%llu memtype=%u dedicated=%d exported=%d (served %llu)",(unsigned long long)t->serial,t->d.format,t->d.width,t->d.height,(unsigned long long)stride,(unsigned long long)c->lo,(unsigned long long)off,c->backing->mtype,int(c->backing->dedicated),int(c->backing->exported),(unsigned long long)served);}
     return p;
 }
 // get_image, every use: the chunk the image was bound to must still be the one under the storage (counted, the texture goes with its pool)
@@ -4205,7 +4364,7 @@ void check(Image &im){const uint64_t a=uint64_t(uintptr_t(im.source.mem));zc::Ch
     if(!c || c->backing.get()!=im.zcl_hold.get()){++stale;static unsigned n=0;if(n++<8)xbg_logf("NVN zc-linear-tex stale serial=%llu: the zero-copy chunk under %#llx moved (generation %llu)",(unsigned long long)im.source.serial,(unsigned long long)a,(unsigned long long)im.zcl_gen);}}
 void report(double){if(mode<=0)return;uint64_t total=served+stale;for(uint64_t v:fall)total+=v;if(total==reported)return;reported=total;
     char buf[400];int at=0;for(int i=0;i<R_N;i++)if(fall[i])at+=snprintf(buf+at,sizeof buf-at," %s=%llu",rn[i],(unsigned long long)fall[i]);
-    xbg_logf("NVN PERF zc-linear-tex mode=%d served=%llu (%.1f MB) stale=%llu fallbacks:%s",mode,(unsigned long long)served,served_bytes/1048576.0,(unsigned long long)stale,at?buf:" none");}
+    xbg_logf("NVN PERF zc-linear-tex mode=%d served=%llu (%.1f MB) stale=%llu exported_chunks=%llu export_failures=%llu fallbacks:%s",mode,(unsigned long long)served,served_bytes/1048576.0,(unsigned long long)stale,(unsigned long long)zc::xport::chunks,(unsigned long long)zc::xport::failed,at?buf:" none");}
 }
 // get_image_slow's image creation (describe, create, allocate, bind) on its own: no engine state is read that another thread writes, so the
 // texstream worker (namespace ts) runs it too. image_account adds the result to the live counters (translation thread, when the image joins
@@ -6235,6 +6394,7 @@ std::map<std::array<const void*,7>,LayoutEntry*> shader_layouts; // shader set -
 std::map<std::array<uint32_t,17>,VkSampler> sampler_cache;
 Arena static_arena; // never reset: immutable per-shader c1 constants
 #ifdef DM_GAME_ETERNAL
+namespace bindless{uint64_t pool_avail(uint64_t addr);}   // [ETERNAL zcfix] bytes from addr to the end of its NVN pool (bda::decide)
 // [ETERNAL] DM_GFX_BDA, the build side (see the switch's comment at namespace bda above): the pointer blocks, the scratch slots an out-of-range
 // access lands in, and the per-build plan descriptors_build's two loops share for a source-11 binding.
 namespace bda {
@@ -6247,27 +6407,51 @@ uint32_t slot(const Shader &s,uint32_t binding){
     const uint32_t n=slot_name.size()<SLOTS?uint32_t(slot_name.size()):0;if(n)slot_name.push_back({s.key,binding});slot_of.emplace(k,n);return n;}
 // The 32-byte block bound at the binding: a per-submission stream allocation (a set holding one is never persistent, desc_memo_nopersist).
 Buffer block(VkDeviceAddress base,uint64_t limit_bytes,uint32_t sl){XbgBdaPointerBlock pb{};pb.base=base;pb.oob=scratch_dev+uint64_t(sl)*SLOT_BYTES;pb.limit_words=uint32_t(std::min<uint64_t>(limit_bytes/4,0xffffffffu));pb.slot=sl;++blocks;return stream_buffer(sizeof pb,&pb,sizeof pb);}
-struct Plan{unsigned st;uint32_t binding;NVNbufferRange r;zc::Chunk *chunk;uint64_t foot,limit;bool direct;};std::vector<Plan> plan;
+struct Plan{unsigned st;uint32_t binding;NVNbufferRange r;zc::Chunk *chunk;uint64_t foot,limit;bool direct,written;};std::vector<Plan> plan;
 Plan *find_plan(unsigned st,uint32_t binding){for(auto &p:plan)if(p.st==st && p.binding==binding)return &p;return nullptr;}
+// [ETERNAL zcfix] size rule and the virtual-pool limit. ubo_storage's size is a guess: "ubo-size" takes word+2, which in id Tech 7's CB5 pointer
+// table is the next pointer's low word (vertex shader 924e53d7 binding 18: 279 bytes, not even a multiple of 4; its guard counted ~1.6M accesses
+// past it per window). A bare Switch GPU address has no size; the only bound is the pool. So (DM_GFX_BDA_WIDEN, default 1):
+//  - direct: limit = the rest of the chunk (Switch semantics; a 46 MB pool is one chunk), and the hazard footprint is at least
+//    min(pool rest, DM_GFX_BDA_FOOTPRINT) instead of the guessed size (sticky pages / pending results past 279 bytes were never looked at);
+//  - read-only fallback: the copy covers at least min(pool rest, footprint) (what pool-rest gave every other source-11 SSBO before ssbofix),
+//    so the shader reads real data there instead of the scratch slot;
+//  - a written fallback keeps the guessed size: its copy is written back whole at the retire (ssbofix's whole-range clobber), and accesses past
+//    it land in the scratch slot.
+// Virtual pools (zc chunk kind 2, DM_GFX_ZC_VIRTUAL): a page is GPU memory only while bound. The limit stops at the first page that is mapped
+// but not bound (ST_UNBOUND: its bytes are a host copy), and for a written binding also at the first unmapped page (an unbound sparse page is
+// KGSL's shared zero page or no page at all: a write there corrupts every unbound read or faults); the scan covers DM_GFX_BDA_VSCAN_KB (4096).
+// A base that is not 4-byte aligned is never direct: the pointer accesses are declared Aligned 4 (the copy path keeps the old semantics).
+int widen_mode=-1;uint64_t vscan=0,widened=0,vclamped=0;
+int widen(){if(widen_mode<0){const char *e=getenv("DM_GFX_BDA_WIDEN");widen_mode=e?atoi(e):1;const char *v=getenv("DM_GFX_BDA_VSCAN_KB");vscan=(v?strtoull(v,nullptr,0):4096)<<10;if(vscan<4096)vscan=4096;
+    xbg_logf("NVN DM_GFX_BDA_WIDEN=%d (read-only fallback copies and direct footprints span min(pool rest, footprint), not word+2) DM_GFX_BDA_VSCAN_KB=%llu",widen_mode,(unsigned long long)(vscan>>10));}return widen_mode;}
 // Direct = the pointer goes into guest memory itself: the address lies in a zero-copy chunk with a device address, and in the footprint no page
 // is sticky (a replay-time CPU write would be seen out of order) and no pending GPU result of the copy path is still to land (an earlier
 // DIRECT write pending there is fine: it is already in place, and pending_view's barrier orders this read after it). limit: what the shader may
 // touch from the address (the rest of the chunk, or the old bound size with DM_GFX_BDA_LIMIT=cap).
 void decide(Plan &p){
-    p.chunk=nullptr;p.direct=false;p.foot=std::min<uint64_t>(p.r.size,footprint);p.limit=p.r.size;
+    p.chunk=nullptr;p.direct=false;
+    uint64_t wide=p.r.size;if(p.r.address && p.r.size && widen()>0)wide=std::max<uint64_t>(p.r.size,std::min<uint64_t>(std::min<uint64_t>(bindless::pool_avail(p.r.address),footprint),properties.limits.maxStorageBufferRange));
+    p.foot=std::min<uint64_t>(wide,footprint);p.limit=p.r.size;
+    auto fb=[&](int why){++fb_why[why];if(!p.written && wide>p.r.size){p.r.size=wide;++widened;}p.limit=p.r.size;};   // the copy path; read-only: the widened copy
     if(!(p.r.address && p.r.size)){++fb_why[0];return;}
-    zc::Chunk *c=zc::find(p.r.address,1);if(!c){++fb_why[1];return;}
-    if(!c->backing->dev){++fb_why[2];return;}
-    const uint64_t off=p.r.address-c->lo,tail=c->n-off;p.foot=std::min<uint64_t>(p.foot,tail);p.limit=limit_cap?std::min<uint64_t>(p.r.size,tail):tail;
-    for(uint64_t pg=off>>12;pg<=(off+p.foot-1)>>12 && pg<c->sticky.size();pg++)if(c->sticky[pg]){++fb_why[3];return;}
-    if(overlaps_pending(p.r.address,p.foot)){Buffer v;if(!pending_view(p.r.address,p.foot,1,v) || v.buffer!=c->backing->buffer){++fb_why[4];return;}}
+    if(p.r.address&3)return fb(5);
+    zc::Chunk *c=zc::find(p.r.address,1);if(!c)return fb(1);
+    if(!c->backing->dev)return fb(2);
+    const uint64_t off=p.r.address-c->lo;uint64_t tail=c->n-off;
+    if(c->kind==2){uint64_t pg=off>>12;const uint64_t end=std::min<uint64_t>(c->sticky.size(),pg+(vscan>>12));
+        for(;pg<end;pg++){if(c->sticky[pg]&zc::ST_UNBOUND)break;if(p.written && (pg>=c->vphys.size() || !c->vphys[pg]))break;}
+        const uint64_t run=(pg<<12)>off?(pg<<12)-off:0;if(run<tail){tail=run;++vclamped;}if(!tail)return fb(6);}
+    p.foot=std::min<uint64_t>(p.foot,tail);p.limit=limit_cap?std::min<uint64_t>(p.r.size,tail):tail;
+    for(uint64_t pg=off>>12;pg<=(off+p.foot-1)>>12 && pg<c->sticky.size();pg++)if(c->sticky[pg])return fb(3);
+    if(overlaps_pending(p.r.address,p.foot)){Buffer v;if(!pending_view(p.r.address,p.foot,1,v) || v.buffer!=c->backing->buffer)return fb(4);}
     p.chunk=c;p.direct=true;}
 // A direct binding's view of the guest memory (the written range's writeback entry: Buffer.mapped == the guest address marks it in place)
 Buffer guest_view(const Plan &p){Buffer v{};v.buffer=p.chunk->backing->buffer;v.memory=p.chunk->backing->memory;v.offset=p.r.address-p.chunk->lo;v.size=size_t(p.foot);v.mapped=reinterpret_cast<void*>(uintptr_t(p.r.address));v.coherent=true;zc::pin(p.chunk->backing,recording_slot());return v;}
 void report(double f){if(!on())return;
-    xbg_logf("NVN PERF bda direct=%.1f (written %.1f) fallback=%.1f (no-range %.1f no-chunk %.1f no-address %.1f sticky %.1f pending %.1f) blocks=%.1f per frame; shaders=%llu bindings converted=%llu kept=%llu",
-        direct/f,direct_written/f,fallback/f,fb_why[0]/f,fb_why[1]/f,fb_why[2]/f,fb_why[3]/f,fb_why[4]/f,blocks/f,(unsigned long long)shaders.load(),(unsigned long long)bindings_converted.load(),(unsigned long long)bindings_kept.load());
-    direct=direct_written=fallback=blocks=0;memset(fb_why,0,sizeof fb_why);
+    xbg_logf("NVN PERF bda direct=%.1f (written %.1f) fallback=%.1f (no-range %.1f no-chunk %.1f no-address %.1f sticky %.1f pending %.1f unaligned %.1f vunbound %.1f) blocks=%.1f widened=%.1f vclamped=%.1f per frame; shaders=%llu bindings converted=%llu kept=%llu",
+        direct/f,direct_written/f,fallback/f,fb_why[0]/f,fb_why[1]/f,fb_why[2]/f,fb_why[3]/f,fb_why[4]/f,fb_why[5]/f,fb_why[6]/f,blocks/f,widened/f,vclamped/f,(unsigned long long)shaders.load(),(unsigned long long)bindings_converted.load(),(unsigned long long)bindings_kept.load());
+    direct=direct_written=fallback=blocks=widened=vclamped=0;memset(fb_why,0,sizeof fb_why);
     if(guard>=2 && scratch.mapped){char line[1400];int at=snprintf(line,sizeof line,"NVN PERF bda oob (accesses past limit_words, per shader/binding since the last line):");unsigned shown=0,more=0;
         for(uint32_t s=0;s<slot_name.size();s++){volatile uint32_t *cnt=reinterpret_cast<volatile uint32_t*>(static_cast<uint8_t*>(scratch.mapped)+size_t(s)*SLOT_BYTES+XBG_BDA_OOB_COUNT_OFFSET);const uint32_t v=*cnt;if(!v)continue;*cnt=0;
             if(at<int(sizeof line)-96){at+=snprintf(line+at,sizeof line-at," %s/b%u=%u",slot_name[s].first.c_str(),slot_name[s].second,v);++shown;}else ++more;}
@@ -6627,7 +6811,7 @@ void upgrade_mutable(Image &im,VkFormat want){
     VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};b.oldLayout=VK_IMAGE_LAYOUT_UNDEFINED;b.newLayout=VK_IMAGE_LAYOUT_GENERAL;b.image=image;b.srcQueueFamilyIndex=b.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
     b.subresourceRange={im.aspects,0,im.levels,0,im.layers};b.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
     vkrec::CmdPipelineBarrier(c.command,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,0,nullptr,0,nullptr,1,&b);
-    bool copied=im.layout!=VK_IMAGE_LAYOUT_UNDEFINED;   // nothing defined to copy yet
+    bool copied=im.layout!=VK_IMAGE_LAYOUT_UNDEFINED || im.zcl;   // nothing defined to copy yet ([ETERNAL zcfix] a zcl image over exported memory starts UNDEFINED with the guest bytes in it)
     if(copied){im.transition(c.command,VK_IMAGE_LAYOUT_GENERAL);std::vector<VkImageCopy> regions;
         for(uint32_t l=0;l<im.levels;l++){VkImageCopy rc{};rc.srcSubresource={im.aspects,l,0,im.layers};rc.dstSubresource=rc.srcSubresource;rc.extent={std::max(1u,im.width>>l),std::max(1u,im.height>>l),std::max(1u,im.depth>>l)};regions.push_back(rc);}
         vkrec::CmdCopyImage(c.command,im.image,VK_IMAGE_LAYOUT_GENERAL,image,VK_IMAGE_LAYOUT_GENERAL,uint32_t(regions.size()),regions.data());}
@@ -8081,7 +8265,8 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute,uint32_t
             auto r=bindless::ubo_storage(nvn_stage[st],b,state.shader[st]->key.c_str());
             // [ETERNAL] DM_GFX_BDA: a binding the module reads through a pointer block is decided here (direct: the pointer goes into guest memory,
             // no range of the copy path; fallback: the range joins the merge like before and the block points at that copy)
-            bool direct=false;if(bda::on() && state.shader[st]->bda_has(b.binding)){bda::Plan p{st,b.binding,r,nullptr,0,0,false};bda::decide(p);direct=p.direct;bda::plan.push_back(p);}
+            // [ETERNAL zcfix] a fallback's range is the plan's (bda::decide may widen a read-only copy past the guessed size); loop 2 binds the same one
+            bool direct=false;if(bda::on() && state.shader[st]->bda_has(b.binding)){bda::Plan p{st,b.binding,r,nullptr,0,0,false,state.shader[st]->storage_writes.count(b.binding)!=0};bda::decide(p);direct=p.direct;r=p.r;bda::plan.push_back(p);}
             if(!direct && r.address && r.size)ranges.push_back({r.address,r.address+r.size,state.shader[st]->storage_writes.count(b.binding)!=0});}
 #endif
     }
@@ -8193,6 +8378,7 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute,uint32_t
                 // in-place writeback (guest_view) so CPU reads wait for it and later GPU reads are ordered after it. Fallback: the old path below
                 // resolves the copy, and the block points at that copy instead (after the abandon check).
                 const bda::Plan *bp=from_ubo && bda::on() && shader.bda_has(b.binding)?bda::find_plan(st,b.binding):nullptr;
+                if(bp && !bp->direct && bp->r.address==ubo_ssbo.address)ubo_ssbo=bp->r;   // [ETERNAL zcfix] the range loop 1 merged (a widened read-only copy)
                 if(bp && bp->direct){const bool w=shader.storage_writes.count(b.binding)!=0;desc_memo_nopersist=true;++bda::direct;
                     const VkDeviceAddress base=bp->chunk->backing->dev+(bp->r.address-bp->chunk->lo);
                     buffer=out.keep(bda::block(base,bp->limit,bda::slot(shader,b.binding)));buffer_offset=0;n=sizeof(XbgBdaPointerBlock);data=reinterpret_cast<void*>(uintptr_t(bp->r.address));copy=size_t(bp->foot);
