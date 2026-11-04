@@ -57,6 +57,10 @@ android {
     }
     if (!prebuilt) externalNativeBuild { cmake { path '../CMakeLists.txt'; version '3.31.6' } }
     if (prebuilt) sourceSets { main { jniLibs.srcDirs = [prebuilt] } }
+    // [front] -PdmDriverAssets=<dir>: bundle <dir> as APK assets: drivers/<name>/ (Turnip packages) and the unified front end's gamepad themes
+    // (overlay_default.tsv, themes/<pack>/: frontend-common/assets, PadTheme / PadSkin), as DOOM 2016's build.gradle does
+    def driverAssets = project.findProperty('dmDriverAssets')
+    if (driverAssets) sourceSets { main { assets.srcDirs += [driverAssets] } }
     sourceSets { main { res.srcDir(startupStrings.get().asFile); res.srcDir(launcherIcon.get().asFile) } }
     packaging { jniLibs { useLegacyPackaging true;   // extracted: adrenotools loads its hooks from nativeLibraryDir
          keepDebugSymbols += ['**/*.so'] } }
