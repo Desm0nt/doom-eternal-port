@@ -673,7 +673,7 @@ std::vector<PendingEvent> pending_events,recording_events;   // recording_events
 int defer_events=0;uint64_t events_deferred=0,event_reads=0;
 std::string last_writer;
 namespace cthread{struct Item;}   // [ETERNAL nx2a] DM_GFX_COMPLETION_THREAD (defined with the writeback code)
-struct PendingWriteback {uint64_t addr,bytes;Buffer buffer;const void *slot;bool viewed=false;std::shared_ptr<cthread::Item> pre={};};   // pre: [ETERNAL nx2a] the completion thread may copy it first   // viewed: a GPU read was handed out (storage chaining must not write over it)
+struct PendingWriteback {uint64_t addr,bytes;Buffer buffer;const void *slot;bool viewed=false;std::shared_ptr<cthread::Item> pre={};const void *known=nullptr;};   // pre: [ETERNAL nx2a] the completion thread may copy it first   // viewed: a GPU read was handed out (storage chaining must not write over it)   // known: [ETERNAL zc31] DM_GFX_ZC_STICKY=2: the bytes the GPU will write are known now (a staged replay write): CPU readers of UBO words take them (zcst::overlay)
 int storage_chain=-1;uint64_t storage_chained=0,storage_merges=0,barriers_avoided=0;int guest_barrier=-1;uint64_t guest_barriers_skipped=0;bool storage_image_draw=false;   // a draw bound a storage image since the last honoured guest barrier
 struct Image;std::vector<Image*> storage_images_bound;void mark_storage_images();
 std::vector<PendingWriteback> pending_writebacks;
@@ -1917,7 +1917,7 @@ void save_pipeline_cache(){
     cache_saver=std::thread([unsaved]{setpriority(PRIO_PROCESS,0,10);write_pipeline_cache(unsaved);cache_save_busy=false;});
 }
 extern bool tex_dirty;extern uint64_t tex_dirty_tracked,tex_dirty_checks,tex_dirty_changed;extern uint64_t hash_site_bytes[4],hash_site_calls[4];extern std::map<int,uint64_t> pass_end_lines;extern uint64_t read_break_why[8],depth_feedback_reads;namespace zc{extern int enabled;extern uint64_t hits,sticky_misses,align_misses,pending_misses,mapped_bytes;void lifecycle_stats();}
-namespace zc{void miss_report(double f);}   // [ETERNAL snap-reasons] NVN PERF snap-miss line
+namespace zc{void miss_report(double f);void flat_report(double f);void stamp_view_addr(uint64_t address,uint64_t bytes);}namespace zcst{void report(double f);}namespace zcw{void report(double f);}   // [ETERNAL snap-reasons] NVN PERF snap-miss line; [ETERNAL zc31] zc-flat / zc-sticky / zcw lines
 namespace bda{void report(double f);}   // [ETERNAL] NVN PERF bda line (DM_GFX_BDA)
 #ifdef DM_GAME_ETERNAL
 namespace bindless{void perf_report(double f);}   // [ETERNAL p3] NVN PERF bindless line
@@ -1984,7 +1984,7 @@ void perf_frame(){
     xbg_logf("NVN PERF uniform_trimmed_bindings=%llu snap_mb_per_frame other=%.2f vertex=%.2f index=%.2f storage=%.2f texel=%.2f uniform=%.2f requested vertex=%.2f index=%.2f storage=%.2f",(unsigned long long)uniform_trimmed.load(),snap_site_bytes[0]/1048576.0/f,snap_site_bytes[1]/1048576.0/f,snap_site_bytes[2]/1048576.0/f,snap_site_bytes[3]/1048576.0/f,snap_site_bytes[4]/1048576.0/f,snap_site_bytes[5]/1048576.0/f,snap_site_req[1]/1048576.0/f,snap_site_req[2]/1048576.0/f,snap_site_req[3]/1048576.0/f);for(auto &b:snap_site_bytes)b=0;for(auto &b:snap_site_req)b=0;
     xbg_logf("NVN PERF quad_rewrites=%llu warp_rewrites=%llu ldc_folds=%llu temps_forwarded=%llu nan_minmax=%llu",(unsigned long long)quad_rewrites.load(std::memory_order_relaxed),(unsigned long long)warp_rewrites.load(std::memory_order_relaxed),(unsigned long long)ldc_folds.load(std::memory_order_relaxed),(unsigned long long)temps_forwarded.load(std::memory_order_relaxed),(unsigned long long)nan_minmax_swaps.load(std::memory_order_relaxed));
     xbg_logf("NVN PERF gpu-ports ldc_canon=%llu canon_merges=%llu f2i_notrunc=%llu psize_modules=%llu nan_sat_kept=%llu lazy_clear folded=%.2f flushed=%.2f appended=%.2f clear_attachments=%.2f",(unsigned long long)gp_canon.load(std::memory_order_relaxed),(unsigned long long)gp_canon_merges.load(std::memory_order_relaxed),(unsigned long long)gp_f2i.load(std::memory_order_relaxed),(unsigned long long)gp_psize.load(std::memory_order_relaxed),(unsigned long long)gp_nan_sat_kept.load(std::memory_order_relaxed),gp_lazy_folded/f,gp_lazy_flushed/f,gp_lazy_appended/f,gp_clear_att/f);gp_lazy_folded=gp_lazy_flushed=gp_lazy_appended=gp_clear_att=0;
-    xbg_logf("NVN PERF snapfront front_hits=%.1f map_hits=%.1f invalidations=%.1f erased=%.1f fast_skips=%.1f",snap_front_hits/f,snap_map_hits/f,snap_invalidations/f,snap_invalidated/f,snap_fast_skips/f);snap_fast_skips=0;zc::miss_report(f);bda::report(f);zcv::report(f);
+    xbg_logf("NVN PERF snapfront front_hits=%.1f map_hits=%.1f invalidations=%.1f erased=%.1f fast_skips=%.1f",snap_front_hits/f,snap_map_hits/f,snap_invalidations/f,snap_invalidated/f,snap_fast_skips/f);snap_fast_skips=0;zc::miss_report(f);bda::report(f);zcv::report(f);zcst::report(f);zc::flat_report(f);zcw::report(f);   /* [ETERNAL zc31] */
     if(snap_trim_mode() || snap_front_mode()){xbg_logf("NVN PERF snap-trim mode=%d trimmed_binds=%.1f saved_mb=%.2f untrimmed_binds=%.1f index_scans=%.1f scanned_kidx=%.1f | front mode=%d early_hits=%.1f sub_views=%.1f sub_mb=%.2f",snap_trim_mode(),snap_trim_binds/f,snap_trim_saved/1048576.0/f,snap_trim_full/f,snap_trim_scans/f,snap_trim_scan_idx/1000.0/f,snap_front_mode(),snap_front_early/f,snap_sub_views/f,snap_sub_bytes/1048576.0/f);snap_trim_binds=snap_trim_saved=snap_trim_full=snap_trim_scans=snap_trim_scan_idx=snap_front_early=snap_sub_views=snap_sub_bytes=0;}xbg_logf("NVN PERF textures bc_native=%llu bc_decoded=%llu live_images=%.1fMB bc_images=%.1fMB bc_payload=%.1fMB",(unsigned long long)native_bc_images,(unsigned long long)decoded_bc_images,image_bytes_live/1048576.0,bc_image_bytes_live/1048576.0,bc_data_bytes_live/1048576.0);snap_front_hits=snap_map_hits=snap_invalidations=snap_invalidated=0;
     if(bright::enabled){xbg_logf("NVN PERF bright applied=%.2f k=%.2f",bright::applied/f,bright::last_k);bright::applied=0;}
     if(holes_dx::pre || holes_dx::eq || holes_dx::a2c || holes_dx::restart_list || holes_dx::byp_over){using namespace holes_dx;xbg_logf("NVN PERF holes pre=%.1f eq=%.1f eq_nomatch=%.1f[mode=%.1f cull=%.1f front=%.1f bias=%.1f clamp=%.1f discard=%.1f bounds=%.1f vp=%.1f sc=%.1f nopre=%.1f] a2c=%.1f a2c_off=%.1f restart_list=%.1f bypass_overwrite=%.1f diff=%.1f nontrivial=%.1f extra_lists=%.1f inst_replay=%.1f eq_bias=%.1f",pre/f,eq/f,eq_nomatch/f,nomatch_field[0]/f,nomatch_field[1]/f,nomatch_field[2]/f,nomatch_field[3]/f,nomatch_field[4]/f,nomatch_field[5]/f,nomatch_field[6]/f,nomatch_field[7]/f,nomatch_field[8]/f,nomatch_field[9]/f,a2c/f,a2c_off/f,restart_list/f,byp_over/f,byp_over_diff/f,byp_nontriv/f,byp_extra/f,byp_inst/f,eq_bias/f);pre=eq=eq_nomatch=a2c=a2c_off=restart_list=byp_over=byp_over_diff=byp_nontriv=byp_extra=byp_inst=eq_bias=0;memset(nomatch_field,0,sizeof nomatch_field);}
@@ -2370,6 +2370,7 @@ bool view_writeback(PendingWriteback *w,uint64_t address,uint64_t bytes,VkDevice
         if(storage_unbarriered){bool hit=storage_dirty.empty();for(auto &q:storage_dirty)if(address<q.second && address+bytes>q.first){hit=true;break;}
             if(hit){end_open_pass();full_barrier(slots[slot_index].cmd);}else ++barriers_avoided;}
         w->viewed=true;
+        if(uintptr_t(w->buffer.mapped)==uintptr_t(w->addr))zc::stamp_view_addr(address,bytes);   // [ETERNAL zc31] an in-place result (the zero-copy memory itself): a GPU read in flight of its pages
         out=w->buffer;out.offset+=delta;out.mapped=static_cast<uint8_t*>(out.mapped)+delta;out.size=bytes;++perf.pending_views;
         if(w->slot!=&slots[slot_index]){++xviews;slots[slot_index].xview=true;
             const_cast<Slot*>(static_cast<const Slot*>(w->slot))->viewed.push_back({out.buffer,out.offset,out.offset+bytes});
@@ -2579,6 +2580,55 @@ static bool fast_lookups(){static const bool on=[]{const char *e=getenv("DM_GFX_
     const bool v=e&&*e?atoi(e)!=0:false;
 #endif
     xbg_logf("NVN fast lookups=%d (DM_GFX_FAST_LOOKUPS: image hash, zero-copy chunk index, pool snapshot)",int(v));return v;}();return on;}
+// [ETERNAL zc31] DM_GFX_ZC_STICKY (default 0 = unchanged: a replay-time CPU write of a zero-copy page, zc::mark at OP_UPDATE_UB / the CPU path of
+// OP_COPY_B2B / OP_X_CLEAR_BUF, makes the page a snapshot page for good; ~1400 uniform copies a frame in a level came from such pages). Why the rule
+// exists: draws already recorded (this submission, or earlier ones in flight) that bound the page zero-copy would read the new bytes, out of order.
+// 1 = recoverable. Two 16-bit stamps per page (committed lazily, mmap NORESERVE: a 64 GB virtual pool host range commits only the pages touched):
+//   wst = the submission of the last replay-time CPU write, vst = the submission of the last zero-copy view (a GPU read or write in flight).
+//   A write is a HAZARD when the page was viewed by a submission still recording or in flight (vst's age <= slot_serial - live_min). Mode 1: a hazard
+//   write makes the page ST_CPU for good (today's rule, but only for a page that is hot: written while a draw reads it); every other write only
+//   cools the page, no zero-copy view for DM_GFX_ZC_COOL (16) submissions, then zero-copy again: the write is in the past for every draw recorded
+//   from now on, which is exactly the order the Switch gives. The glitch budget is today's: at most one hazard write per page per session.
+// 2 = + a hazard write goes to the GPU instead, in command order, through the zero-copy buffer (zc::gpu_write: vkCmdCopyBuffer from a staging copy,
+//   vkCmdFillBuffer for a clear, between full barriers; UpdateUniformBuffer / CopyBuffer / ClearBuffer ARE GPU commands on the Switch), registered
+//   as an in-place pending writeback (buffer.mapped == the guest address, wb_direct: nothing to copy at the retire) so CPU readers of the range wait
+//   for it (cpu_access) and later GPU reads are ordered after it (pending_view); the page keeps its zero-copy views (no cooling). The engine's own
+//   CPU reads of UBO words at draw time (ubo_word: bindless handles, UBO-held SSBO addresses) take the staged bytes (zcst::overlay) instead of the
+//   stale guest memory. A hazard write the GPU cannot make (no chunk, a virtual page not bound, an image aliases the range, a copy-path GPU result
+//   still pending there, a fill not 4-aligned) takes the CPU path and marks ST_CPU as mode 1 does. Cost: a GPU write inside a render pass ends it
+//   (NVN PERF zc-sticky gpu_in_pass); a hot page written every draw costs one GPU write per DM_GFX_ZC_COOL window at most (its views cool between).
+// NVN PERF zc-sticky: cool misses (views refused while cooling), recovered (views of pages written earlier), hazard_perm (pages made ST_CPU),
+// gpu writes per site (ub / b2b / clear) with bytes, gpu_in_pass, gpu refused by reason, overlay hits. DM_GFX_ZC_STICKY_LOG=n logs the first n hazards.
+struct LazyStamps{uint16_t *p=nullptr;size_t n=0;LazyStamps()=default;LazyStamps(const LazyStamps&)=delete;LazyStamps &operator=(const LazyStamps&)=delete;
+    LazyStamps(LazyStamps &&o)noexcept:p(o.p),n(o.n){o.p=nullptr;o.n=0;}LazyStamps &operator=(LazyStamps &&o)noexcept{if(this!=&o){release();p=o.p;n=o.n;o.p=nullptr;o.n=0;}return *this;}
+    ~LazyStamps(){release();}
+    void release(){if(p)munmap(p,n*sizeof(uint16_t));p=nullptr;n=0;}
+    bool ensure(size_t pages){if(p)return n>=pages;if(!pages)return false;void *m=mmap(nullptr,pages*sizeof(uint16_t),PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0);if(m==MAP_FAILED)return false;p=static_cast<uint16_t*>(m);n=pages;return true;}};
+namespace zcst {
+int mode=-1;uint32_t cool=16;unsigned log_left=0;
+uint64_t cool_misses=0,recovered=0,hazard_perm=0,hazard_writes=0,gw[3]={},gw_bytes=0,gw_in_pass=0,gw_refused[6]={},overlay_hits=0,overlay_stale=0,probes=0;
+int on(){if(mode<0){const char *e=getenv("DM_GFX_ZC_STICKY");int m=e&&*e?atoi(e):0;if(m<0)m=0;if(m>2)m=2;const char *c=getenv("DM_GFX_ZC_COOL");cool=c&&*c?uint32_t(strtoul(c,nullptr,0)):16;if(cool<1)cool=1;if(cool>60000)cool=60000;
+    const char *l=getenv("DM_GFX_ZC_STICKY_LOG");log_left=l&&*l?unsigned(atoi(l)):0;mode=m;
+    xbg_logf("NVN DM_GFX_ZC_STICKY=%d (0 a replay-time CPU write makes the page a snapshot page for good, 1 recoverable after DM_GFX_ZC_COOL=%u submissions / hazard writes make it permanent, 2 + hazard writes go to the GPU in command order)",mode,cool);}
+    return mode;}
+inline uint16_t stamp(uint64_t serial){return uint16_t(1+serial%65535);}
+inline uint32_t age(uint64_t serial,uint16_t st){return uint32_t((serial%65535+65535-(st-1))%65535);}   // submissions since the stamp (st != 0)
+// the oldest submission still recording or in flight: a view stamped at or after it may still be read by the GPU
+uint64_t live_min_serial(){uint64_t m=slot_serial;for(unsigned k=0;k<slot_count && k<slot_max;k++){const Slot &s=slots[k];if(s.recording)m=std::min(m,s.zc_serial);else if(s.pending)m=std::min(m,s.serial);}return m;}
+inline bool cooling(uint16_t wst){return wst && age(slot_serial,wst)<cool;}
+// mode 2: the staged bytes of GPU-ordered replay writes still in flight, newest last (ubo_word reads UBO words from them: the guest memory holds the old bytes until the GPU ran)
+struct Ov{uint64_t addr,bytes,serial;const void *p;};std::vector<Ov> overlay;
+void overlay_prune(){const uint64_t lm=live_min_serial();overlay.erase(std::remove_if(overlay.begin(),overlay.end(),[&](const Ov &o){return o.serial<lm;}),overlay.end());}
+void overlay_add(uint64_t a,uint64_t n,const void *p){overlay_prune();if(overlay.size()>=64)overlay.erase(overlay.begin());overlay.push_back({a,n,slot_serial,p});}
+void overlay_forget(uint64_t a,uint64_t n){if(overlay.empty())return;overlay.erase(std::remove_if(overlay.begin(),overlay.end(),[&](const Ov &o){return a<o.addr+o.bytes && o.addr<a+n;}),overlay.end());}   // a CPU write landed over them: guest memory is newer
+bool overlay_read(uint64_t a,uint64_t n,void *dst){if(overlay.empty())return false;const uint64_t lm=live_min_serial();
+    for(auto it=overlay.rbegin();it!=overlay.rend();++it){if(it->serial<lm){++overlay_stale;continue;}if(a>=it->addr && a+n<=it->addr+it->bytes){memcpy(dst,static_cast<const uint8_t*>(it->p)+(a-it->addr),size_t(n));++overlay_hits;return true;}}
+    return false;}
+void report(double f){if(mode<=0)return;
+    xbg_logf("NVN PERF zc-sticky mode=%d cool=%u cool_miss=%.1f recovered=%.1f hazard_writes=%.1f hazard_perm_pages=%llu gpu_writes ub=%.1f b2b=%.1f clear=%.1f (%.2fMB) gpu_in_pass=%.1f refused nochunk=%.1f vunbound=%.1f unaligned=%.1f pending_copy=%.1f image=%.1f overlay_hits=%.1f stale=%.1f per frame",
+        mode,cool,cool_misses/f,recovered/f,hazard_writes/f,(unsigned long long)hazard_perm,gw[0]/f,gw[1]/f,gw[2]/f,gw_bytes/1048576.0/f,gw_in_pass/f,gw_refused[0]/f,gw_refused[1]/f,gw_refused[2]/f,gw_refused[3]/f,gw_refused[4]/f,overlay_hits/f,overlay_stale/f);
+    cool_misses=recovered=hazard_writes=gw_bytes=gw_in_pass=overlay_hits=overlay_stale=0;memset(gw,0,sizeof gw);memset(gw_refused,0,sizeof gw_refused);}
+}
 namespace zc {
 constexpr size_t CHUNK=64u<<20;
 // Lifecycle callbacks and all view users hold the engine mutex; the lock order is engine -> mu.
@@ -2599,14 +2649,30 @@ struct Backing {
 // buffer over its whole host range). sticky: bit 0 = a replay-time CPU write (zc::mark), bit 1 (kind 2) = mapped, but not bound on the GPU (zcv);
 // vphys (kind 2): per 4 KB page the physical guest address bound there (0 none).
 enum:uint8_t{ST_CPU=1,ST_UNBOUND=2};
-struct Chunk{uintptr_t lo=0;size_t n=0;const void *owner=nullptr;uintptr_t pool_lo=0;size_t pool_n=0;uint64_t generation=0;std::shared_ptr<Backing> backing;std::vector<uint8_t> sticky;uint8_t kind=0;std::vector<uint64_t> vphys;};
+struct Chunk{uintptr_t lo=0;size_t n=0;const void *owner=nullptr;uintptr_t pool_lo=0;size_t pool_n=0;uint64_t generation=0;std::shared_ptr<Backing> backing;std::vector<uint8_t> sticky;uint8_t kind=0;std::vector<uint64_t> vphys;
+    LazyStamps wst,vst;};   // [ETERNAL zc31] DM_GFX_ZC_STICKY: per page the submission of the last replay-time CPU write / the last zero-copy view (0 none; committed on first use)
 constexpr int TABLE=2048;   // [ETERNAL] was 512: pools under 1 MiB (DM_GFX_ZC_MIN_KB) need a slot each
 Chunk table[TABLE];std::atomic<int> count{0};std::mutex mu;int enabled=-1;
 // [ETERNAL] DM_GFX_FAST_LOOKUPS: chunks never overlap (map_pool forgets overlapping ones first), so find/mark/tail binary-search a sorted copy of the table.
 // Every writer of `table` (map_chunk, drop) bumps `table_ver` (under the engine mutex like all users); the copy is rebuilt lazily on the next lookup.
 struct SortedChunk{uintptr_t lo,end;Chunk *c;};SortedChunk sorted[TABLE];int sorted_n=0;uint64_t table_ver=1,sorted_ver=0;Chunk *mru=nullptr;
+// [ETERNAL zc31] DM_GFX_ZC_FLAT (default 0): the chunk lookup as a flat slice table, guest address >> 26 -> the entries of `sorted` inside that 64 MB slice
+// (contiguous: sorted by start, chunks never overlap), over the span of the mapped chunks (the guest address space is one reservation, hle_svc.c g_as, plus the
+// virtual pools' host ranges below 1 TiB), rebuilt with `sorted` on every table change. A slice holds one chunk nearly always (find = one index + a bounds
+// check: no MRU, no binary search over the table), a slice with several (pools under 64 MB) searches its few entries; outside the span: no chunk. A span
+// over 16 TiB (256k slices) keeps the binary search. NVN PERF zc-flat: finds by outcome, rebuilds.
+struct Slice{int32_t first,count;};std::vector<Slice> flat;uintptr_t flat_lo=0;size_t flat_n=0;uint64_t flat_single=0,flat_multi=0,flat_none=0,flat_rebuilds=0;
+int flat_mode(){static int m=-1;if(m<0){const char *e=getenv("DM_GFX_ZC_FLAT");m=e&&*e?atoi(e):0;xbg_logf("NVN DM_GFX_ZC_FLAT=%d (zero-copy chunk lookup by a flat 64 MB slice table instead of MRU + binary search)",m);}return m;}
+void rebuild_flat(){++flat_rebuilds;flat_n=0;if(!sorted_n)return;flat_lo=sorted[0].lo&~uintptr_t((1u<<26)-1);const uintptr_t hi=sorted[sorted_n-1].end;const uint64_t n=(uint64_t(hi-flat_lo)+(1ull<<26)-1)>>26;
+    if(n>(1u<<18)){static bool told=false;if(!told){told=true;xbg_logf("NVN zc-flat: chunk span %.1f GB is too wide for a slice table: binary search",double(hi-flat_lo)/1073741824.0);}return;}
+    flat.assign(size_t(n),Slice{0,0});for(int k=0;k<sorted_n;k++){const size_t s0=size_t((sorted[k].lo-flat_lo)>>26),s1=size_t((sorted[k].end-1-flat_lo)>>26);for(size_t s=s0;s<=s1;s++){Slice &sl=flat[s];if(!sl.count)sl.first=k;sl.count=k-sl.first+1;}}flat_n=size_t(n);}
+inline Chunk *flat_find(uint64_t address){if(address<flat_lo){++flat_none;return nullptr;}const uint64_t s=(address-flat_lo)>>26;if(s>=flat_n){++flat_none;return nullptr;}const Slice &sl=flat[size_t(s)];
+    if(sl.count==1){const SortedChunk &e=sorted[sl.first];if(address>=e.lo && address<e.end){++flat_single;return e.c;}++flat_none;return nullptr;}
+    if(!sl.count){++flat_none;return nullptr;}++flat_multi;int lo=sl.first,hi=sl.first+sl.count;while(lo<hi){const int mid=(lo+hi)>>1;if(sorted[mid].end>address)hi=mid;else lo=mid+1;}
+    return lo<sl.first+sl.count && sorted[lo].lo<=address?sorted[lo].c:nullptr;}
+void flat_report(double f){if(flat_mode()<=0)return;xbg_logf("NVN PERF zc-flat finds single=%.1f multi=%.1f none=%.1f per frame, slices=%zu rebuilds=%llu",flat_single/f,flat_multi/f,flat_none/f,flat_n,(unsigned long long)flat_rebuilds);flat_single=flat_multi=flat_none=0;}
 void rebuild_sorted(){int e=count.load(std::memory_order_acquire);sorted_n=0;for(int i=0;i<e && i<TABLE;i++){Chunk &c=table[i];if(c.n)sorted[sorted_n++]={c.lo,c.lo+c.n,&c};}
-    std::sort(sorted,sorted+sorted_n,[](const SortedChunk &a,const SortedChunk &b){return a.lo<b.lo;});sorted_ver=table_ver;mru=nullptr;}
+    std::sort(sorted,sorted+sorted_n,[](const SortedChunk &a,const SortedChunk &b){return a.lo<b.lo;});sorted_ver=table_ver;mru=nullptr;if(flat_mode()>0)rebuild_flat();}
 // the first sorted entry whose end is above `address` (the only one that can hold it, or the first one overlapping a range starting there)
 int sorted_first(uint64_t address){if(sorted_ver!=table_ver)rebuild_sorted();
     int lo=0,hi=sorted_n;while(lo<hi){const int mid=(lo+hi)>>1;if(sorted[mid].end>address)hi=mid;else lo=mid+1;}return lo;}
@@ -2639,7 +2705,7 @@ bool on(){
 #endif
 
         if(enabled && !(get_props=(PFN_vkGetAndroidHardwareBufferPropertiesANDROID)vkGetDeviceProcAddr(cfg.device,"vkGetAndroidHardwareBufferPropertiesANDROID"))){enabled=0;xbg_logf("NVN zero-copy: AHardwareBuffer import unavailable, off");}
-        xbg_logf("NVN zero-copy guest memory=%d (DM_GFX_ZEROCOPY)",enabled);}
+        xbg_logf("NVN zero-copy guest memory=%d (DM_GFX_ZEROCOPY)",enabled);if(enabled>0){zcst::on();flat_mode();}}   // [ETERNAL zc31] DM_GFX_ZC_STICKY / DM_GFX_ZC_FLAT decided with it
     return enabled>0;
 }
 int recv_fd(int sock){char buf[512];char ctrl[CMSG_SPACE(sizeof(int)*8)];iovec io{buf,sizeof buf};msghdr m{};m.msg_iov=&io;m.msg_iovlen=1;m.msg_control=ctrl;m.msg_controllen=sizeof ctrl;
@@ -2793,36 +2859,59 @@ void unmap_pool(const void *owner,void *p,size_t n){std::lock_guard<std::mutex> 
 Chunk *find(uint64_t address,uint64_t bytes){
     if(fast_lookups()){   // MRU (consecutive draws read the same pool chunk), then binary search
         if(sorted_ver!=table_ver)rebuild_sorted();
+        if(flat_n){Chunk *c=flat_find(address);return c && bytes<=c->n-(address-c->lo)?c:nullptr;}   // [ETERNAL zc31] DM_GFX_ZC_FLAT
         Chunk *c=mru;if(!c || address<c->lo || address-c->lo>=c->n){const int k=sorted_first(address);if(k<sorted_n && sorted[k].lo<=address){c=sorted[k].c;mru=c;}else c=nullptr;}
         return c && bytes<=c->n-(address-c->lo)?c:nullptr;}
     int n=count.load(std::memory_order_acquire);
     for(int i=0;i<n;i++){Chunk &c=table[i];if(address>=c.lo && address-c.lo<c.n){return bytes<=c.n-(address-c.lo)?&c:nullptr;}}
     return nullptr;
 }
-// replay-time CPU writes: never bind these pages directly again
-void mark_at(uint64_t address,uint64_t bytes,bool alias);
+// replay-time CPU writes: never bind these pages directly again (DM_GFX_ZC_STICKY=0); with DM_GFX_ZC_STICKY the stamps decide (see namespace zcst)
+// Mark: probe = only tell whether the write is a hazard (nothing changes); cpu = the bytes land on the CPU now (a hazard then makes the pages ST_CPU),
+// else the GPU writes them in order (zc::gpu_write: the pages only get their write stamp).
+struct Mark{bool probe=false,cpu=true,hazard=false;};
+void mark_at(uint64_t address,uint64_t bytes,bool alias,Mark *m);
 uint64_t alias_unknown=0;   // [ETERNAL] DM_GFX_ZC_VIRTUAL: a physical page with unknown virtual users was written (every virtual pool went sticky)
-void mark_chunk(Chunk &c,uint64_t address,uint64_t bytes,bool alias){const uint64_t a=std::max<uint64_t>(address,c.lo)-c.lo,b=std::min<uint64_t>(address+bytes,c.lo+c.n)-c.lo;
-    for(uint64_t pg=a>>12;pg<=(b-1)>>12;pg++)c.sticky[pg]|=ST_CPU;
+void mark_chunk(Chunk &c,uint64_t address,uint64_t bytes,bool alias,Mark *m){const uint64_t a=std::max<uint64_t>(address,c.lo)-c.lo,b=std::min<uint64_t>(address+bytes,c.lo+c.n)-c.lo;
+    const uint64_t pg0=a>>12,pg1=(b-1)>>12;
+    if(zcst::mode<=0 || !m){for(uint64_t pg=pg0;pg<=pg1;pg++)c.sticky[pg]|=ST_CPU;}
+    else{   // [ETERNAL zc31] DM_GFX_ZC_STICKY: a hazard = a page of the range viewed zero-copy by a submission still recording or in flight
+        bool hz=false;if(c.vst.p){const uint64_t span=slot_serial-zcst::live_min_serial();for(uint64_t pg=pg0;pg<=pg1;pg++){const uint16_t v=c.vst.p[pg];if(v && zcst::age(slot_serial,v)<=span){hz=true;break;}}}
+        if(hz)m->hazard=true;
+        if(!m->probe){if(c.wst.ensure(c.sticky.size())){const uint16_t st=zcst::stamp(slot_serial);for(uint64_t pg=pg0;pg<=pg1;pg++)c.wst.p[pg]=st;}
+            if(hz && m->cpu){uint64_t made=0;for(uint64_t pg=pg0;pg<=pg1;pg++){if(!(c.sticky[pg]&ST_CPU))++made;c.sticky[pg]|=ST_CPU;}zcst::hazard_perm+=made;
+                if(zcst::log_left){--zcst::log_left;xbg_logf("NVN zc-sticky hazard: CPU write %#llx+%llu (op %u) over pages viewed zero-copy in flight: %llu page(s) snapshot for good (kind %u)",(unsigned long long)address,(unsigned long long)bytes,cur_op,(unsigned long long)made,unsigned(c.kind));}}}}
     if(!alias || !c.kind)return;
     // [ETERNAL] DM_GFX_ZC_VIRTUAL: the same memory has a second address. A write through a virtual page is a write to the physical page bound there, and a
     // write to a physical page reaches every virtual page that maps it (hle_nvn's reverse map); both sides go sticky.
-    if(c.kind==2){for(uint64_t pg=a>>12;pg<=(b-1)>>12 && pg<c.vphys.size();pg++)if(c.vphys[pg])mark_at(c.vphys[pg],4096,false);return;}
+    if(c.kind==2){for(uint64_t pg=pg0;pg<=pg1 && pg<c.vphys.size();pg++)if(c.vphys[pg])mark_at(c.vphys[pg],4096,false,m);return;}
 #ifdef DM_GAME_ETERNAL
     if(!nvn_sparse_phys_users)return;uint64_t out[64][2];const int r=nvn_sparse_phys_users(reinterpret_cast<const void*>(c.lo+a),b-a,out,64);
-    if(r>=0){for(int i=0;i<r;i++)mark_at(out[i][0],out[i][1],false);return;}
+    if(r>=0){for(int i=0;i<r;i++)mark_at(out[i][0],out[i][1],false,m);return;}
+    if(m && m->probe){m->hazard=true;return;}   // unknown users: a hazard (the CPU path, every virtual pool sticky as before)
     ++alias_unknown;for(int i=0,e=count.load();i<e;i++)if(table[i].n && table[i].kind==2)for(auto &st:table[i].sticky)st|=ST_CPU;
 #endif
 }
-void mark_at(uint64_t address,uint64_t bytes,bool alias){
-    if(fast_lookups()){for(int k=sorted_first(address);k<sorted_n && sorted[k].lo<address+bytes;k++)mark_chunk(*sorted[k].c,address,bytes,alias);return;}   // every chunk overlapping [address, address+bytes)
+void mark_at(uint64_t address,uint64_t bytes,bool alias,Mark *m){
+    if(fast_lookups()){for(int k=sorted_first(address);k<sorted_n && sorted[k].lo<address+bytes;k++)mark_chunk(*sorted[k].c,address,bytes,alias,m);return;}   // every chunk overlapping [address, address+bytes)
     int n=count.load(std::memory_order_acquire);
-    for(int i=0;i<n;i++){Chunk &c=table[i];if(c.n && address+bytes>c.lo && address<c.lo+c.n)mark_chunk(c,address,bytes,alias);}
+    for(int i=0;i<n;i++){Chunk &c=table[i];if(c.n && address+bytes>c.lo && address<c.lo+c.n)mark_chunk(c,address,bytes,alias,m);}
 }
 void mark(uint64_t address,uint64_t bytes){
     if(enabled<=0 || !bytes)return;
-    mark_at(address,bytes,true);
+    Mark m;m.cpu=true;mark_at(address,bytes,true,zcst::on()>0?&m:nullptr);
+    if(zcst::mode>0){if(m.hazard)++zcst::hazard_writes;zcst::overlay_forget(address,bytes);}
 }
+// [ETERNAL zc31] DM_GFX_ZC_STICKY: a GPU access of [address, address+bytes) through the zero-copy memory that did not come through view() (a BDA pointer
+// block, a pending in-place result handed out by view_writeback): the pages get their view stamp, so a replay-time CPU write over them is seen as a hazard
+void stamp_view(Chunk *c,uint64_t off,uint64_t bytes){if(zcst::mode<=0 || !c || !bytes || !c->vst.ensure(c->sticky.size()))return;const uint16_t st=zcst::stamp(slot_serial);for(uint64_t pg=off>>12,e=std::min<uint64_t>((off+bytes-1)>>12,c->vst.n-1);pg<=e;pg++)c->vst.p[pg]=st;}
+void stamp_view_addr(uint64_t address,uint64_t bytes){if(zcst::mode<=0 || enabled<=0)return;Chunk *c=find(address,0);if(c)stamp_view(c,address-c->lo,std::min<uint64_t>(bytes,c->n-(address-c->lo)));}
+// [ETERNAL zc31] DM_GFX_ZC_STICKY: would a CPU write of [address, address+bytes) now be a hazard (a page of it viewed zero-copy by a submission still live)?
+bool write_hazard(uint64_t address,uint64_t bytes){
+    if(enabled<=0 || !bytes || zcst::on()<=0)return false;++zcst::probes;Mark m;m.probe=true;mark_at(address,bytes,true,&m);return m.hazard;
+}
+// after zc::gpu_write recorded the write: the pages get their write stamp only (no ST_CPU: the GPU writes in order)
+void mark_gpu(uint64_t address,uint64_t bytes){if(enabled<=0 || !bytes)return;Mark m;m.cpu=false;mark_at(address,bytes,true,&m);++zcst::hazard_writes;}
 uint64_t tail(uint64_t address){if(fast_lookups()){const Chunk *c=find(address,0);return c?c->lo+c->n-address:0;}int n=count.load(std::memory_order_acquire);for(int i=0;i<n;i++){Chunk &c=table[i];if(address>=c.lo && address-c.lo<c.n)return c.lo+c.n-address;}return 0;}   // bytes to the end of the chunk holding address
 void pin(const std::shared_ptr<Backing> &backing,Slot &slot){const size_t i=size_t(&slot-slots);if(backing->pinned_serial[i]!=slot.zc_serial){slot.retire.objects.push_back(backing);backing->pinned_serial[i]=slot.zc_serial;}}
 // Indirect arguments can survive a submission inside draw preparation; pin their actual handles again at command use.
@@ -2853,8 +2942,12 @@ bool view(uint64_t address,uint64_t bytes,VkDeviceSize align,Buffer &out){
     Chunk *c=find(address,bytes);if(!c){const Chunk *p=find(address,0);why=p?ZW_STRADDLE:ZW_NOCHUNK;if(p && p->kind==2){++v_falls;++v_straddle;}return false;}
     const uint64_t off=address-c->lo;if(align>1 && off%align){++align_misses;why=ZW_ALIGN;if(c->kind==2)++v_falls;return false;}
     // [ETERNAL] DM_GFX_ZC_VIRTUAL: a virtual pool's page also misses when it is mapped but not bound on the GPU (ST_UNBOUND: its bytes are a copy, the bind failed)
-    for(uint64_t pg=off>>12;pg<=(off+bytes-1)>>12;pg++)if(c->sticky[pg]){if(c->sticky[pg]&ST_CPU){++sticky_misses;why=ZW_STICKY;}else why=ZW_VUNBOUND;
+    const uint64_t pg0=off>>12,pg1=(off+bytes-1)>>12;
+    for(uint64_t pg=pg0;pg<=pg1;pg++)if(c->sticky[pg]){if(c->sticky[pg]&ST_CPU){++sticky_misses;why=ZW_STICKY;}else why=ZW_VUNBOUND;
         if(c->kind==2){++v_falls;++(c->sticky[pg]&ST_CPU?v_sticky:v_unbound);}return false;}
+    if(zcst::mode>0){   // [ETERNAL zc31] DM_GFX_ZC_STICKY: a page written by the replay less than DM_GFX_ZC_COOL submissions ago is not viewed (a next write would be a hazard)
+        if(c->wst.p){bool was=false;for(uint64_t pg=pg0;pg<=pg1;pg++){const uint16_t w=c->wst.p[pg];if(!w)continue;was=true;if(zcst::cooling(w)){++zcst::cool_misses;++sticky_misses;why=ZW_STICKY;if(c->kind==2){++v_falls;++v_sticky;}return false;}}if(was)++zcst::recovered;}
+        if(c->vst.ensure(c->sticky.size())){const uint16_t st=zcst::stamp(slot_serial);for(uint64_t pg=pg0;pg<=pg1;pg++)c->vst.p[pg]=st;}}   // the GPU reads these pages from this submission on
     Slot &s=recording_slot();Backing &b=*c->backing;pin(c->backing,s);
     out=Buffer{};out.buffer=b.buffer;out.memory=b.memory;out.offset=off;out.size=bytes;out.mapped=reinterpret_cast<void*>(address);out.coherent=true;++hits;if(c->kind==2)++v_hits;return true;
 }
@@ -6541,7 +6634,7 @@ void decide(Plan &p){
     if(overlaps_pending(p.r.address,p.foot)){Buffer v;if(!pending_view(p.r.address,p.foot,1,v) || v.buffer!=c->backing->buffer)return fb(4);}
     p.chunk=c;p.direct=true;}
 // A direct binding's view of the guest memory (the written range's writeback entry: Buffer.mapped == the guest address marks it in place)
-Buffer guest_view(const Plan &p){Buffer v{};v.buffer=p.chunk->backing->buffer;v.memory=p.chunk->backing->memory;v.offset=p.r.address-p.chunk->lo;v.size=size_t(p.foot);v.mapped=reinterpret_cast<void*>(uintptr_t(p.r.address));v.coherent=true;zc::pin(p.chunk->backing,recording_slot());return v;}
+Buffer guest_view(const Plan &p){Buffer v{};v.buffer=p.chunk->backing->buffer;v.memory=p.chunk->backing->memory;v.offset=p.r.address-p.chunk->lo;v.size=size_t(p.foot);v.mapped=reinterpret_cast<void*>(uintptr_t(p.r.address));v.coherent=true;zc::pin(p.chunk->backing,recording_slot());zc::stamp_view(p.chunk,v.offset,p.foot);   /* [ETERNAL zc31] a GPU access in flight */return v;}
 void report(double f){if(!on())return;
     xbg_logf("NVN PERF bda direct=%.1f (written %.1f) fallback=%.1f (no-range %.1f no-chunk %.1f no-address %.1f sticky %.1f pending %.1f unaligned %.1f vunbound %.1f) blocks=%.1f widened=%.1f vclamped=%.1f per frame; shaders=%llu bindings converted=%llu kept=%llu",
         direct/f,direct_written/f,fallback/f,fb_why[0]/f,fb_why[1]/f,fb_why[2]/f,fb_why[3]/f,fb_why[4]/f,fb_why[5]/f,fb_why[6]/f,blocks/f,widened/f,vclamped/f,(unsigned long long)shaders.load(),(unsigned long long)bindings_converted.load(),(unsigned long long)bindings_kept.load());
@@ -6554,6 +6647,34 @@ void report(double f){if(!on())return;
 }
 #else
 namespace bda{void report(double){}}
+#endif
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL zc31] DM_GFX_ZC_WRITE (default 0): a WRITTEN storage binding (a bound SSBO the shader stores to, or UBO-sourced storage) whose range lies in a
+// zero-copy chunk is bound in place: the GPU writes guest memory itself, as on the Switch, instead of a readback copy (readback_buffer + the whole-range
+// memcpy at the retire, NVN PERF cleanup writebacks=; ssbofix's diff writeback; the storage chain's copies between slots). The entry in pending_writebacks
+// is in place (wb_direct: Buffer.mapped == the guest address): CPU readers of the range wait for the GPU (cpu_access) and later GPU reads / writes are
+// ordered after it (pending_view / the chain) exactly as the copy path's entry was. Several bindings of one draw aliasing one heap (the compute 1270ae08
+// case: separate 256 KB windows of a 45 MB heap, copied and written back whole each) naturally share the one memory. Rules, as bda::decide: the whole
+// (padded) range in one chunk with a GPU buffer, offset aligned to minStorageBufferOffsetAlignment, no sticky / cooling / unbound page, every page of a
+// virtual pool bound (a store to an unbound sparse page is lost), and a pending result in the range only if the newest one covering it is in place in the
+// same chunk (a copy-path result's writeback at the retire would land over the GPU's stores). Not under a capture. NVN PERF zcw.
+namespace zcw {
+int mode=-1;uint64_t direct=0,direct_bytes=0,fb[6]={};   // fb: 0 no chunk / no buffer 1 straddle or alignment 2 sticky / cooling / unbound 3 unbound virtual page 4 copy-path result pending 5 chain/pending-direct view refused
+int on(){if(mode<0){const char *e=getenv("DM_GFX_ZC_WRITE");mode=e&&*e?atoi(e)!=0:0;if(mode && !zc::on()){mode=0;xbg_logf("NVN DM_GFX_ZC_WRITE: needs DM_GFX_ZEROCOPY=1, off");}
+    xbg_logf("NVN DM_GFX_ZC_WRITE=%d (written storage bindings in zero-copy guest memory bound in place: the GPU writes it, no readback copy / writeback)",mode);}return mode;}
+// [base, base+bytes) the merged written range, alloc the descriptor's size (bytes padded to a word): the in-place view, or false
+bool decide(uint64_t base,uint64_t bytes,uint64_t alloc,Buffer &out){
+    if(on()<=0 || capture.active)return false;
+    zc::Chunk *c=zc::find(base,alloc);if(!c){c=zc::find(base,bytes);if(c)alloc=bytes;}if(!c || !c->backing->buffer){++fb[0];return false;}
+    const uint64_t off=base-c->lo;
+    if(c->kind==2)for(uint64_t pg=off>>12;pg<=(off+alloc-1)>>12;pg++)if(pg>=c->vphys.size() || !c->vphys[pg]){++fb[3];return false;}
+    if(overlaps_pending(base,alloc)){Buffer v;if(!pending_view(base,alloc,1,v)){++fb[4];return false;}if(v.buffer!=c->backing->buffer){++fb[5];return false;}}
+    if(!zc::view(base,alloc,properties.limits.minStorageBufferOffsetAlignment,out)){++fb[zc::why==zc::ZW_ALIGN || zc::why==zc::ZW_STRADDLE || zc::why==zc::ZW_NOCHUNK?1:2];return false;}
+    ++direct;direct_bytes+=bytes;return true;}
+void report(double f){if(mode<=0)return;xbg_logf("NVN PERF zcw in_place=%.1f (%.2fMB) fallback nochunk=%.1f align=%.1f sticky=%.1f vunbound=%.1f pending_copy=%.1f pending_other=%.1f per frame",direct/f,direct_bytes/1048576.0/f,fb[0]/f,fb[1]/f,fb[2]/f,fb[3]/f,fb[4]/f,fb[5]/f);direct=direct_bytes=0;memset(fb,0,sizeof fb);}
+}
+#else
+namespace zcw{void report(double){}inline bool decide(uint64_t,uint64_t,uint64_t,Buffer &){return false;}}
 #endif
 std::map<std::pair<float,float>,Buffer> support_static; // support block per viewport size (contents depend on it only)
 Buffer zero_ssbo_static{};   // [ETERNAL] A3: the zero buffer of a UBO-addressed SSBO without a range (read-only shaders): one immutable buffer, so a memoized set may hold it across frames
@@ -7189,6 +7310,7 @@ bool ubo_word(unsigned ns,uint32_t bank_word,uint32_t &out){
     unsigned bank=bank_word>>16,word=bank_word&0xffffu;if(bank<3 || bank-3>=16)return false;
     const NVNbufferRange &r=state.ub[ns][bank-3];if(!r.address || uint64_t(word)*4+4>r.size)return false;
     if(!guest_ok(r.address+uint64_t(word)*4,4))return false;   // the word only: a block may be bound with more than its pool holds
+    if(!zcst::overlay.empty() && zcst::overlay_read(r.address+uint64_t(word)*4,4,&out))return true;   // [ETERNAL zc31] DM_GFX_ZC_STICKY=2: a GPU-ordered UpdateUniformBuffer of the word has not run yet: its staged bytes
     memcpy(&out,reinterpret_cast<const void*>(uintptr_t(r.address+uint64_t(word)*4)),4);return true;
 }
 uint64_t handle_reads=0,handle_misses=0,ssbo_reads=0,ssbo_from_ubo=0,ssbo_from_pool=0,ssbo_null=0,unregistered=0;
@@ -8444,7 +8566,11 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute,uint32_t
             // of this slot covers exactly this range, the draw writes into that same buffer and its writeback supersedes the older one.
             // Ordering between the draws is the guest's (NVN barriers); DM_GFX_STORAGE_CHAIN=0 restores the copy.
             if(storage_chain<0){const char *e=getenv("DM_GFX_STORAGE_CHAIN");storage_chain=e?atoi(e)!=0:1;}
-            if(storage_chain && !capture.active)for(auto w=pending_writebacks.rbegin();w!=pending_writebacks.rend();++w){
+#ifdef DM_GAME_ETERNAL
+            // [ETERNAL zc31] DM_GFX_ZC_WRITE: the range bound in place in its zero-copy chunk (the GPU writes guest memory; the entry is in place, nothing copied back)
+            bool zc_in_place=false;{Buffer gw;if(zcw::decide(base,bytes,alloc,gw)){b=out.keep(gw);zc_in_place=true;if(cs_unbarriered){cs_unbarriered=false;if(storage_unbarriered){end_open_pass();full_barrier(recording_slot().cmd);}}}}
+#endif
+            if(!b && storage_chain && !capture.active)for(auto w=pending_writebacks.rbegin();w!=pending_writebacks.rend();++w){
                 if(!xbg_wb_overlaps(base,bytes,w->addr,w->bytes))continue;
                 if(w->addr==base && w->bytes==bytes && (!pad || !(bytes&3)) && !w->viewed && w->slot==&slots[slot_index] && w->buffer.offset%properties.limits.minStorageBufferOffsetAlignment==0){
                     b=out.keep(w->buffer);
@@ -8456,7 +8582,7 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute,uint32_t
                 else{static unsigned n=0;if(n++<30)xbg_logf("NVN storage-chain miss bind=%#llx+%llu newest=%#llx+%llu viewed=%d same_slot=%d align=%llu pending=%zu",(unsigned long long)base,(unsigned long long)bytes,(unsigned long long)w->addr,(unsigned long long)w->bytes,int(w->viewed),int(w->slot==&slots[slot_index]),(unsigned long long)(w->buffer.offset%properties.limits.minStorageBufferOffsetAlignment),pending_writebacks.size());}
                 break;}
 #ifdef DM_GAME_ETERNAL
-            const bool ssbo_chained=b!=nullptr;   // [ETERNAL ssbofix] the storage chain handed out a pending result
+            const bool ssbo_chained=b!=nullptr && !zc_in_place;   // [ETERNAL ssbofix] the storage chain handed out a pending result
 #endif
             if(b){}
             // [DOOM] The newest result for exactly this range comes from an earlier submission (last frame's culling output for
@@ -8477,7 +8603,7 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute,uint32_t
                     if(gscull_mask()&0x400)args[0]=0;}
                 b=out.keep(readback_buffer(size_t(alloc),gs_args?static_cast<const void*>(args):reinterpret_cast<void*>(base),bytes,gs_args?~0u:6u));}   // [ETERNAL S5] DM_GFX_MT site 6 (args: a stack copy, never deferred)
 #ifdef DM_GAME_ETERNAL
-            if((ssbofix::mode()&2) && bytes>ssbofix::diff_min() && b && !capture.active)ssbofix_shadow(base,bytes,*b,ssbo_chained);   // [ETERNAL ssbofix] diff writeback reference
+            if((ssbofix::mode()&2) && bytes>ssbofix::diff_min() && b && !capture.active && !zc_in_place)ssbofix_shadow(base,bytes,*b,ssbo_chained);   // [ETERNAL ssbofix] diff writeback reference (an in-place binding writes only what the shader stores: no diff needed)
 #endif
             out.storage.push_back({{base,bytes},b});out.written.push_back({{base,bytes},b});}
         else{snap_site=3;out.storage.push_back({{base,bytes},out.keep(snapshot(base,bytes,properties.limits.minStorageBufferOffsetAlignment))});snap_site=0;}
@@ -10379,6 +10505,47 @@ bool gpu_buffer_copy(uint64_t src,uint64_t dst,uint64_t n){preflight_cpu_reads()
     VkBufferCopy region{view.offset,b.offset,n};vkrec::CmdCopyBuffer(s.cmd,view.buffer,b.buffer,1,&region);full_barrier(s.cmd);
     pending_writebacks.push_back({dst,n,b,&s});wb_box.add(dst,n);return true;
 }
+namespace zc {
+// [ETERNAL zc31] DM_GFX_ZC_STICKY=2: a replay-time write of guest memory made by the GPU, in command order, through the zero-copy buffer of the chunk
+// holding [addr, addr+bytes) (see the switch's comment at namespace zcst). data: the bytes (staged in the stream arena, copied by vkCmdCopyBuffer; the
+// staging doubles as the overlay for ubo_word), or null: vkCmdFillBuffer with `fill` (4-aligned). Between full barriers (Commands): draws recorded before
+// it read the old bytes, draws after it the new ones. Registered as an in-place pending writeback of this slot: cpu_access makes a CPU reader of the range
+// wait for the GPU, pending_view hands later GPU reads the chunk itself. False (the caller writes on the CPU as before): no chunk with a GPU buffer, a
+// virtual page not bound (the write would be lost), a copy-path GPU result pending in the range (its writeback at the retire would land over this write),
+// an image aliases the range (its upload tracking reads the guest bytes on the CPU), a fill not 4-aligned. site: 0 OP_UPDATE_UB, 1 OP_COPY_B2B, 2 OP_X_CLEAR_BUF.
+bool gpu_write(uint64_t addr,uint64_t bytes,const void *data,uint32_t fill,unsigned site){
+    if(enabled<=0 || !bytes)return false;
+    Chunk *c=find(addr,bytes);if(!c || !c->backing->buffer){++zcst::gw_refused[0];return false;}
+    const uint64_t off=addr-c->lo;
+    if(c->kind==2)for(uint64_t pg=off>>12;pg<=(off+bytes-1)>>12;pg++)if((c->sticky[pg]&ST_UNBOUND) || pg>=c->vphys.size() || !c->vphys[pg]){++zcst::gw_refused[1];return false;}
+    if(!data && ((addr|bytes)&3)){++zcst::gw_refused[2];return false;}
+    if(wb_box.may(addr,bytes))for(auto &w:pending_writebacks)if(xbg_wb_overlaps(addr,bytes,w.addr,w.bytes) && !wb_direct(w)){++zcst::gw_refused[3];return false;}
+    {bool image=false;for_images_overlapping(addr,bytes,[&](Image &){image=true;});if(image){++zcst::gw_refused[4];return false;}}
+    const bool in_pass=open_pass.cmd!=VK_NULL_HANDLE;
+    Commands cmd(false,__LINE__);   // ends the open pass, full barrier before (draws recorded earlier read the old bytes) and after (later reads see the write)
+    Buffer st{};
+    if(data){st=stream_buffer(size_t(bytes),data,size_t(bytes),false);VkBufferCopy r{st.offset,off,bytes};vkrec::CmdCopyBuffer(cmd.command,st.buffer,c->backing->buffer,1,&r);}
+    else vkrec::CmdFillBuffer(cmd.command,c->backing->buffer,off,bytes,fill);
+    cmd.finish();
+    // the CPU-side bookkeeping of a write to these bytes (invalidate_cpu_range without its wait for pending results: the GPU orders this write after them)
+    dm_hostwrite_log(addr,bytes,1);snapshot_invalidate(addr,bytes);gpudesw::cpu_write(addr,bytes);
+    Slot &s=recording_slot();pin(c->backing,s);
+    Buffer gv{};gv.buffer=c->backing->buffer;gv.memory=c->backing->memory;gv.offset=off;gv.size=size_t(bytes);gv.mapped=reinterpret_cast<void*>(uintptr_t(addr));gv.coherent=true;
+    pending_writebacks.push_back({addr,bytes,gv,&s});pending_writebacks.back().known=st.mapped;wb_box.add(addr,bytes);
+    if(st.mapped)zcst::overlay_add(addr,bytes,st.mapped);
+    mark_gpu(addr,bytes);++zcst::gw[site<3?site:0];zcst::gw_bytes+=bytes;if(in_pass)++zcst::gw_in_pass;
+    if(zcst::log_left){--zcst::log_left;xbg_logf("NVN zc-sticky hazard: write %#llx+%llu (op %u) made by the GPU in order through chunk %#llx (kind %u)%s",(unsigned long long)addr,(unsigned long long)bytes,cur_op,(unsigned long long)c->lo,unsigned(c->kind),in_pass?", a render pass ended for it":"");}
+    return true;
+}
+// a replay-time write: on the GPU when DM_GFX_ZC_STICKY=2 says it is a hazard (or a GPU-ordered write of the same bytes is still in flight: a CPU
+// write now would overtake it), else false and the caller takes the CPU path (zc::mark + the memcpy / fill as before)
+bool replay_write(uint64_t addr,uint64_t bytes,const void *data,uint32_t fill,unsigned site){
+    if(enabled<=0 || !bytes || zcst::on()<2)return false;
+    bool hz=write_hazard(addr,bytes);
+    if(!hz && wb_box.may(addr,bytes))for(auto &w:pending_writebacks)if(xbg_wb_overlaps(addr,bytes,w.addr,w.bytes) && wb_direct(w)){hz=true;break;}
+    return hz && gpu_write(addr,bytes,data,fill,site);
+}
+}
 void resolve_texture(const p_copy_t2t &p){preflight_cpu_reads();
     Image &s=get_image(p.src,true),&d=get_image(p.dst,false);
     need(s.samples!=VK_SAMPLE_COUNT_1_BIT && d.samples==VK_SAMPLE_COUNT_1_BIT && s.fmt==d.fmt,"Resolve requires matching MS source / single-sample destination");
@@ -10620,9 +10787,12 @@ void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
 #endif
             need(a[0]&&a[1]&&a[2]<=256ull*1024*1024,"Invalid buffer copy");
             INDLOGK(8,"NVN IND copy src=%#llx dst=%#llx bytes=%llu pend=%d/%d src_words=%s",(unsigned long long)a[0],(unsigned long long)a[1],(unsigned long long)a[2],int(overlaps_pending(a[0],a[2])),int(overlaps_pending(a[1],a[2])),indlog_words(a[0],unsigned(std::min<uint64_t>(a[2]/4,5))).c_str());
-            if(gpu_buffer_copy(a[0],a[1],a[2]))break;cpu_access(a[0],a[2],11);if(gscull_mask()&64)cpu_access(a[1],a[2],11);zc::mark(a[1],a[2]);invalidate_cpu_range(a[1],a[2]);memmove(reinterpret_cast<void*>(a[1]),reinterpret_cast<void*>(a[0]),a[2]);break;}
+            if(gpu_buffer_copy(a[0],a[1],a[2]))break;cpu_access(a[0],a[2],11);
+            if(zc::replay_write(a[1],a[2],reinterpret_cast<const void*>(uintptr_t(a[0])),0,1))break;   // [ETERNAL zc31] DM_GFX_ZC_STICKY=2: a hazard write goes to the GPU in order (staged from the source)
+            if(gscull_mask()&64)cpu_access(a[1],a[2],11);zc::mark(a[1],a[2]);invalidate_cpu_range(a[1],a[2]);memmove(reinterpret_cast<void*>(a[1]),reinterpret_cast<void*>(a[0]),a[2]);break;}
         case OP_UPDATE_UB:{need(n>=16,"Truncated uniform update");uint64_t a[2];memcpy(a,p,16);need(a[0] && a[1]<=n-16,"Invalid uniform update");
-            if(indlog_left && (indlog_mask&16) && a[1]<=64){std::string w;char b[16];for(unsigned i=0;i<a[1]/4 && i<8;i++){uint32_t v;memcpy(&v,p+16+i*4,4);snprintf(b,sizeof b,"%s%x",i?",":"",v);w+=b;}INDLOG("NVN IND ubupdate dst=%#llx bytes=%llu data=%s",(unsigned long long)a[0],(unsigned long long)a[1],w.c_str());}if(gscull_mask()&64)cpu_access(a[0],a[1],11);zc::mark(a[0],a[1]);invalidate_cpu_range(a[0],a[1]);memcpy(reinterpret_cast<void*>(a[0]),p+16,a[1]);
+            if(indlog_left && (indlog_mask&16) && a[1]<=64){std::string w;char b[16];for(unsigned i=0;i<a[1]/4 && i<8;i++){uint32_t v;memcpy(&v,p+16+i*4,4);snprintf(b,sizeof b,"%s%x",i?",":"",v);w+=b;}INDLOG("NVN IND ubupdate dst=%#llx bytes=%llu data=%s",(unsigned long long)a[0],(unsigned long long)a[1],w.c_str());}if(gscull_mask()&64)cpu_access(a[0],a[1],11);
+            if(!zc::replay_write(a[0],a[1],p+16,0,0)){zc::mark(a[0],a[1]);invalidate_cpu_range(a[0],a[1]);memcpy(reinterpret_cast<void*>(a[0]),p+16,a[1]);}   // [ETERNAL zc31] DM_GFX_ZC_STICKY=2: a hazard update is a GPU write in order, as nvnCommandBufferUpdateUniformBuffer is
 #ifdef DM_GAME_ETERNAL
             bindless::ub_written(a[0],a[1]);
 #endif
@@ -10702,6 +10872,7 @@ void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
         case OP_X_FENCE_SYNC:break;   // fenced by the submit (hle_nvn.c nvnQueueSubmitCommands); nothing to replay
         case OP_X_CLEAR_BUF:{auto a=payload<p_clear_buf>(p,n);need(a.addr && !(a.addr&3) && a.size<=256ull*1024*1024,"Invalid buffer clear");uint64_t bytes=a.size&~uint64_t(3);if(!bytes)break;
             // Ordered like the CPU path of COPY_B2B: earlier GPU results in the range are resolved first, then the CPU fill is the new content
+            if(zc::replay_write(a.addr,bytes,nullptr,a.value,2))break;   // [ETERNAL zc31] DM_GFX_ZC_STICKY=2: a hazard clear is a vkCmdFillBuffer in order
             cpu_access(a.addr,bytes,11);zc::mark(a.addr,bytes);invalidate_cpu_range(a.addr,bytes);uint32_t *d=reinterpret_cast<uint32_t*>(a.addr);for(uint64_t i=0;i<bytes/4;i++)d[i]=a.value;break;}
         case OP_RESET_COUNTER:{uint64_t type=payload<uint64_t>(p,n);need(type==NVN_COUNTER_TYPE_SAMPLES_PASSED,"Unsupported pipeline counter reset");state.samples_passed=0;end_occlusion_query();++counter_epoch;state.count_samples=true;++counter_ops[0];g1::tail_gap=false;g1::tail_gap_draws=0;   /* [ETERNAL g1] DM_GFX_OCC_TAIL: the new epoch counts */apipe::samples_open=true;apipe::left_in_query=false;   /* [ETERNAL async] */break;}   // the open run belongs to the old epoch
         case OP_REPORT_COUNTER:{need(n>=16,"Truncated counter report");uint64_t type,addr;memcpy(&type,p,8);memcpy(&addr,p+8,8);need(addr,"Null counter output");need(type==NVN_COUNTER_TYPE_TIMESTAMP || type==NVN_COUNTER_TYPE_SAMPLES_PASSED,"Unsupported pipeline statistics query");need(timestamp_bits,"Queue family does not support GPU timestamps");++counter_ops[type==NVN_COUNTER_TYPE_TIMESTAMP?1:2];if(type==NVN_COUNTER_TYPE_SAMPLES_PASSED){samples_report_seen=true;apipe::samples_open=false;}   /* [ETERNAL async] */
