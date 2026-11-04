@@ -82,6 +82,7 @@ __attribute__((weak)) float dm_bright_k(void);
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <optional>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -399,6 +400,12 @@ struct TimingRoot {
 };
 inline XbgCpuTiming *timing_now(){return (!tls_gate || timing_any.load(std::memory_order_relaxed))?timing_current:nullptr;}
 #define CPU_SCOPE(kind) XbgCpuTiming::Scope cpu_scope(timing_now(),XbgCpuTiming::kind)
+// [ETERNAL cpu] DM_GFX_PERF_SCOPES=1 (default 0, boot): finer scopes inside what NVN PERF parts_ms_per_frame calls "other" (draw prologue, render-enable skips,
+// counter reports, uniform updates, chunk / part cuts, indirect draw preparation, events, bind ops, the submit prologue), printed as NVN PERF parts2_ms_per_frame,
+// plus per-opcode counts (NVN PERF ops). Off: the scopes get a null recorder (one predictable branch) and both lines are absent.
+bool perf_scopes=[]{const char *e=getenv("DM_GFX_PERF_SCOPES");return e && atoi(e)!=0;}();
+#define CPU_SCOPE2(kind) XbgCpuTiming::Scope cpu_scope2(perf_scopes?timing_now():nullptr,XbgCpuTiming::kind)
+uint64_t op_counts[128]={};   // DM_GFX_PERF_SCOPES: commands decoded per opcode (all frames), NVN PERF ops
 // Hot-path sub-timers: free on untimed frames.
 inline uint64_t perf_clock(){return timing_now()?timing_clock():0;}
 void timing_start(){
@@ -417,7 +424,8 @@ void timing_report(const char *reason){
         (unsigned long long)(stats.draws-timing_before.draws),(unsigned long long)(stats.dispatches-timing_before.dispatches),
         (unsigned long long)(stats.submissions-timing_before.submissions),(unsigned long long)(stats.shader_loads-timing_before.shader_loads));
     report_pipeline_cache();
-    static const char *names[]={"other","draw","dispatch","descriptor","pass","buffer","pipeline","submit","fence","present","cleanup","hash","image","log","program","cpuwrite","snapshot"};
+    static const char *names[]={"other","draw","dispatch","descriptor","pass","buffer","pipeline","submit","fence","present","cleanup","hash","image","log","program","cpuwrite","snapshot",
+        "drawpre","cond","report","ubupdate","chunk","indirect","event","bind","submitpre"};static_assert(sizeof(names)/sizeof(names[0])==XbgCpuTiming::Count,"timing names");
     for(unsigned i=0;i<XbgCpuTiming::Count;i++){const auto &c=timing.counters[i];xbg_logf("NVN CPU_TIMING part=%s calls=%llu exclusive_ns=%llu inclusive_ns=%llu max_ns=%llu",names[i],(unsigned long long)c.calls,(unsigned long long)c.exclusive_ns,(unsigned long long)c.inclusive_ns,(unsigned long long)c.max_ns);}
     descriptor_report();
     draw_report();
@@ -1841,7 +1849,7 @@ void part_cut(int where){
     {static unsigned told=0;if(told++<6)xbg_logf("NVN parts: slot %u part %u sent early (%s, prologue %d, %.1f us)",slot_index,s.parts_sent,where?"before a new pass":"command boundary",int(n>1),dt/1e3);}
 }
 // execute() command boundary: only with no pass open (a lazy clear keeps open_pass set, so it is never cut here).
-inline void part_check(){if(!open_pass.cmd && part_due())part_cut(0);}
+inline void part_check(){if(!open_pass.cmd && part_due()){CPU_SCOPE2(Chunk);part_cut(0);}}
 void stagesets_report(double f);
 void parts_report(double f){
     if(parts::mode<=0)return;const double c=double(parts::cuts),subs=double(perf.submits);
@@ -1920,14 +1928,18 @@ void perf_frame(){
         double(perf.submits)/f,double(perf.waits)/f,(unsigned long long)perf.sync_writeback,(unsigned long long)perf.sync_readback,(unsigned long long)perf.sync_query,double(perf.ops)/f,double(perf.folded_clears)/f,double(perf.passes)/f,double(perf.draws)/f,double(perf.dispatches)/f,
         (unsigned long long)perf.why_wait,(unsigned long long)perf.why_poll,(unsigned long long)perf.why_access,(unsigned long long)perf.access_by[1],(unsigned long long)perf.access_by[2],(unsigned long long)perf.access_by[3],(unsigned long long)perf.access_by[4],(unsigned long long)perf.access_by[5],(unsigned long long)perf.access_by[6],(unsigned long long)perf.access_by[8],(unsigned long long)perf.access_by[9],(unsigned long long)perf.access_by[10],(unsigned long long)perf.access_by[11],(unsigned long long)perf.why_cmdwait,(unsigned long long)perf.why_finish,(unsigned long long)perf.why_slot,(unsigned long long)perf.pending_views,(unsigned long long)perf.snapshot_hits,(unsigned long long)perf.snapshot_misses,double(perf.snapshot_bytes)/1048576.0,double(perf.arena_peak)/1048576.0,perf_counts().pipelines,perf_counts().layouts,perf_counts().samplers,perf_counts().passes,perf_counts().images,perf_counts().host_segments,double(perf_counts().host_bytes)/1048576.0);
     if(!timing_active){
-        static const char *names[]={"other","draw","dispatch","descriptor","pass","buffer","pipeline","submit","fence","present","cleanup","hash","image","log","program","cpuwrite","snapshot"};
+        static const char *names[]={"other","draw","dispatch","descriptor","pass","buffer","pipeline","submit","fence","present","cleanup","hash","image","log","program","cpuwrite","snapshot",
+            "drawpre","cond","report","ubupdate","chunk","indirect","event","bind","submitpre"};static_assert(sizeof(names)/sizeof(names[0])==XbgCpuTiming::Count,"timing names");
+        char line2[1024];int at2=snprintf(line2,sizeof(line2),"NVN PERF parts2_ms_per_frame timed=%llu (DM_GFX_PERF_SCOPES: split of other)",(unsigned long long)perf_timed_frames);   // [ETERNAL cpu]
         // [ETERNAL] A live profile recreates `timing` in the middle of a window: a counter whose calls grew past the old baseline while
         // its time had not gave unsigned-underflowed parts (~3e11 ms). The baselines are dropped with the recorder (timing_gen), and
         // per counter whenever calls or time went back; such a window is marked reset=1 (it covers only the time since).
         static uint64_t seen_gen=0;const bool reset=seen_gen!=timing_gen;if(reset){for(auto &b:perf_timing_before)b=XbgCpuTiming::Counter{};seen_gen=timing_gen;}
         char line[1024];int at=snprintf(line,sizeof(line),"NVN PERF parts_ms_per_frame timed=%llu reset=%d",(unsigned long long)perf_timed_frames,int(reset));
         uint64_t tot_calls=0;
-        for(unsigned i=0;i<XbgCpuTiming::Count && at<int(sizeof(line))-48;i++){const auto &c=timing.counters[i];if(c.calls<perf_timing_before[i].calls || c.exclusive_ns<perf_timing_before[i].exclusive_ns)perf_timing_before[i]=XbgCpuTiming::Counter{};uint64_t ns=c.exclusive_ns-perf_timing_before[i].exclusive_ns,calls=c.calls-perf_timing_before[i].calls;tot_calls+=calls;at+=snprintf(line+at,sizeof(line)-at," %s=%.2f/%.1f",names[i],double(ns)/1e6/tf,double(calls)/tf);perf_timing_before[i]=c;}
+        for(unsigned i=0;i<XbgCpuTiming::Count && at<int(sizeof(line))-48;i++){const auto &c=timing.counters[i];if(c.calls<perf_timing_before[i].calls || c.exclusive_ns<perf_timing_before[i].exclusive_ns)perf_timing_before[i]=XbgCpuTiming::Counter{};uint64_t ns=c.exclusive_ns-perf_timing_before[i].exclusive_ns,calls=c.calls-perf_timing_before[i].calls;tot_calls+=calls;perf_timing_before[i]=c;
+            if(i>=XbgCpuTiming::DrawPre){if(perf_scopes && at2<int(sizeof(line2))-48)at2+=snprintf(line2+at2,sizeof(line2)-at2," %s=%.2f/%.1f",names[i],double(ns)/1e6/tf,double(calls)/tf);continue;}   // [ETERNAL cpu] the main line keeps its fields
+            at+=snprintf(line+at,sizeof(line)-at," %s=%.2f/%.1f",names[i],double(ns)/1e6/tf,double(calls)/tf);}
         // [ETERNAL][measure] A0: what the sampling itself costs per frame of the window (2 clock reads per scope call x the measured clock read, spread over all frames),
         // so a device run shows it stays under ~0.2 ms. With the default sample (32, no marker / env) a window over DM_GFX_PERF_BUDGET_US (default 200; 0 = never adapt) doubles
         // the interval up to 64: 6000 draws x ~25 scopes at 32 would otherwise cost ~0.3 ms/frame. Switches: marker gfx-perf-sample / DM_GFX_PERF_SAMPLE (explicit = fixed).
@@ -1939,6 +1951,11 @@ void perf_frame(){
          at+=snprintf(line+at,sizeof(line)-at," sample=%u est_cost_ms=%.3f",perf_sample,est);
          if(autosample && perf_sample && perf_sample<64 && est*1000.0>double(budget_us)){perf_sample*=2;xbg_logf("NVN perf sample interval -> %u (estimated %.3f ms/frame over DM_GFX_PERF_BUDGET_US=%ld)",perf_sample,est,budget_us);}}
         xbg_logf("%s",line);
+        if(perf_scopes){xbg_logf("%s",line2);   // [ETERNAL cpu] DM_GFX_PERF_SCOPES: commands per frame, the 12 most frequent opcodes
+            unsigned idx[128];for(unsigned k=0;k<128;k++)idx[k]=k;std::partial_sort(idx,idx+12,idx+128,[](unsigned a,unsigned b){return op_counts[a]>op_counts[b];});
+            uint64_t all=0;for(auto v:op_counts)all+=v;char ol[512];int oa=snprintf(ol,sizeof ol,"NVN PERF ops per_frame=%.0f",double(all)/f);
+            for(unsigned k=0;k<12 && op_counts[idx[k]];k++)oa+=snprintf(ol+oa,sizeof ol-oa," op%u=%.0f",idx[k],double(op_counts[idx[k]])/f);
+            xbg_logf("%s",ol);memset(op_counts,0,sizeof op_counts);}
     }
     xbg_logf("NVN PERF storage_snapshots_per_frame=%.1f union_mb_per_frame=%.2f",storage_snap_count/f,storage_pages.size()*4096.0/1048576.0/tf);storage_pages.clear();storage_snap_count=0;
     xbg_logf("NVN PERF wtrack copied_kb_per_frame=%.1f dirty_pages_per_frame=%.1f mismatches=%llu fallbacks=%llu",wtrack::copied_bytes/1024.0/f,wtrack::dirty_pages/f,(unsigned long long)wtrack::mismatches,(unsigned long long)wtrack::fallbacks);wtrack::copied_bytes=wtrack::dirty_pages=0;
@@ -9380,6 +9397,7 @@ void gs_bypass_note_miss(bool stale,uint64_t record,const Shader *vs,const Shade
     ++m.n;++m.total;if(stale)++m.stale;}
 inline bool gs_bypass_on(){return gs_bypass_mode()>0;}
 void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instances=1,uint32_t first_instance=0,const GpuIndirect *gi=nullptr){
+    std::optional<XbgCpuTiming::Scope> pre_scope;if(perf_scopes)pre_scope.emplace(timing_now(),XbgCpuTiming::DrawPre);   // [ETERNAL cpu] DM_GFX_PERF_SCOPES: until CPU_SCOPE(Draw) below (skipped draws end here too)
     if(pending_prog.on){if(!pending_ready() && apipe::state_ok(nullptr)){++apipe::shader_skipped;if(state.count_samples && apipe::samples_open){apipe::left_in_query=true;++apipe::left_in_query_n;}return;}resolve_pending_prog();}   // [ETERNAL async] DM_GFX_ASYNC_PIPE 0x2: its shader still loading
     if(missing_program){if(!(missing_program_skips++&(missing_program_skips-1)))xbg_logf("draws/dispatches skipped for missing shader bundles: %llu",(unsigned long long)missing_program_skips);return;}
 #ifdef DM_GAME_ETERNAL
@@ -9387,7 +9405,7 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
     if(pipeguard::gskip_n){const std::string *ks[5];for(unsigned i=0;i<5;i++)ks[i]=state.shader[i]?&state.shader[i]->key:nullptr;
         if(pipeguard::gskipped(pipeguard::gkey(ks,5))){static uint64_t n=0;if(!(n++&(n-1)))xbg_logf("draws skipped for gfx-gpipe-skip pipelines: %llu",(unsigned long long)n);return;}}
 #endif
-    if(condr::skip_draw())return;   // [ETERNAL gpu-sync] NVN render-enable condition (DM_GFX_COND_RENDER)
+    if([]{CPU_SCOPE2(Cond);return condr::skip_draw();}())return;   // [ETERNAL gpu-sync] NVN render-enable condition (DM_GFX_COND_RENDER)
     if(skipk::any){bool hit=false;for(unsigned i=0;i<5 && !hit;i++)hit=state.shader[i] && skipk::hit(shader_k64(state.shader[i]),i);if(hit){++skipk::draws;return;}}   // [ETERNAL nx2b] DM_GFX_SKIP_KEYS
     if(crumbs::active)crumbs::note_draw(shader_k64(state.shader[0]),shader_k64(state.shader[3]),shader_k64(state.shader[4]));   // [ETERNAL nx2b] DM_GFX_CRUMBS
     DRAW_MARK(0);GsPassthru gs_passthru;preflight_cpu_reads();
@@ -9418,7 +9436,7 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
         for(int i=0;i<state.rt.n;i++)fprintf(draw_log_fp,"%llu:%#x ",state.rt.color[i]?(unsigned long long)state.rt.color[i]->serial:0ull,state.rt.color[i]?state.rt.color[i]->d.format:0);
         {const NVNbufferRange &u=state.ub[1][1];fprintf(draw_log_fp,"fs_c4=%#llx+%llu ",(unsigned long long)u.address,(unsigned long long)u.size);
          if(u.address && u.size>=13*16){const float *f=reinterpret_cast<const float*>(uintptr_t(u.address)+12*16);fprintf(draw_log_fp,"c4[12]=%g,%g,%g,%g ",f[0],f[1],f[2],f[3]);}}
-        fprintf(draw_log_fp,"depth=%llu cmask=%#x blend0=%u/%u/%u\n",state.rt.depth?(unsigned long long)state.rt.depth->serial:0ull,state.mask.mask,unsigned(state.blend[0].src_rgb),unsigned(state.blend[0].dst_rgb),unsigned(state.blend[0].eq_rgb));}CPU_SCOPE(Draw);DrawRoot draw_timing_root(&cpu_scope);provenance_draw();
+        fprintf(draw_log_fp,"depth=%llu cmask=%#x blend0=%u/%u/%u\n",state.rt.depth?(unsigned long long)state.rt.depth->serial:0ull,state.mask.mask,unsigned(state.blend[0].src_rgb),unsigned(state.blend[0].dst_rgb),unsigned(state.blend[0].eq_rgb));}pre_scope.reset();CPU_SCOPE(Draw);DrawRoot draw_timing_root(&cpu_scope);provenance_draw();
     need(state.rt.n>=0 && state.rt.n<=8,"Invalid draw color target count");
     VkShaderModule modules[5]{};for(unsigned i=0;i<5;i++)if(state.shader[i])modules[i]=state.shader[i]->module;
     // [ETERNAL gpu-ports, from DOOM 2016 r3] DM_GFX_NO_PSIZE: no point is rasterized (not a point list, polygonMode FILL / LINE) and the vertex stage is the last geometry stage
@@ -10234,7 +10252,7 @@ void resolve_texture(const p_copy_t2t &p){preflight_cpu_reads();
 // and clear it; host segments are freed only at shutdown).
 uintptr_t cmd_range_lo=0;size_t cmd_range_bytes=0;
 size_t command_available(const uint8_t *p){uintptr_t address=uintptr_t(p);if(address-cmd_range_lo<cmd_range_bytes)return cmd_range_bytes-(address-cmd_range_lo);auto it=pools.upper_bound(address);if(it!=pools.begin()){--it;if(address>=it->first && address-it->first<it->second){cmd_range_lo=it->first;cmd_range_bytes=it->second;return it->second-(address-it->first);}}{auto h=host_ranges.upper_bound(address);if(h!=host_ranges.begin()){--h;if(address>=h->first && address-h->first<h->second){cmd_range_lo=h->first;cmd_range_bytes=h->second;return h->second-(address-h->first);}}}xbg_fatalf("NVN command address %#llx is outside registered command pools",(unsigned long long)address);}
-void execute_draw_call(const xbg_draw_call &p){
+void execute_draw_call(const xbg_draw_call &p){CPU_SCOPE2(Indirect);
     need(p.index_type>=-1 && p.index_type<=2 && p.first>=0 && p.count>=0 && p.instances>=0 && p.base_instance>=0,"Invalid recorded draw plan");
     if(!p.count || !p.instances)return;
     if(p.index_type<0)draw(p.primitive,p.first,p.count,nullptr,uint32_t(p.instances),uint32_t(p.base_instance));
@@ -10327,7 +10345,7 @@ bool gpu_indirect_try(const xbg_indirect &p,bool single){
                     else{static unsigned ok=0;if(ok++%2000==0)xbg_logf("NVN GS-cull args ok checked=%llu bad=%llu (last count=%u of %llu, gpu)",(unsigned long long)gscull_checked,(unsigned long long)gscull_bad,v[0],(unsigned long long)(cap>>isz));}}});}}
     return true;
 }
-void execute_indirect(const xbg_indirect &p,bool single){preflight_cpu_reads();
+void execute_indirect(const xbg_indirect &p,bool single){CPU_SCOPE2(Indirect);preflight_cpu_reads();
     need(p.arguments && p.max_count>=0 && p.max_count<=1000000,"Invalid indirect draw request");
     if(indlog_left && (indlog_mask&2)){uint64_t a0=0;xbg_draw_indirect_address(p.arguments,0,p.stride,p.index_type,&a0);
         INDLOG("NVN IND indirect single=%d args=%#llx cnt=%#llx max=%d stride=%d idx=%#llx it=%d vs=%.8s ps=%.8s rt0=%llu nrt=%d pend=%d/%d/%d guest=%s count_guest=%s",int(single),(unsigned long long)a0,(unsigned long long)p.count_address,p.max_count,p.stride,
@@ -10415,7 +10433,7 @@ void chunk_mid_check(){
     const bool open=open_pass.cmd!=VK_NULL_HANDLE,ended=chunk::was_open && !open;chunk::was_open=open;
     const uint64_t d=perf.draws+perf.dispatches;   // perf resets per window: the wrap then only checks once early
     if(!ended && d-chunk::seen_draws<chunk::mid)return;
-    chunk::seen_draws=d;Slot &cur=slots[slot_index];++chunk::checks;if(!cur.recording || !cur.ops || failed)return;
+    CPU_SCOPE2(Chunk);chunk::seen_draws=d;Slot &cur=slots[slot_index];++chunk::checks;if(!cur.recording || !cur.ops || failed)return;
     const uint64_t now=timing_clock();
     if(perf.submits!=chunk::seen_submits){chunk::seen_submits=perf.submits;chunk::acc_ns=0;chunk::t0=now;}   // another submission (arena, event, wait) restarted the budget
     const uint64_t spent=chunk::acc_ns+(now-chunk::t0);
@@ -10435,13 +10453,13 @@ void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
         {Slot &cur=slots[slot_index];if(cur.recording && cur.stream.used_total+cur.readback.used_total>arena_flush_bytes){SiteScope site(SITE_ARENA);submit_slots(false);}}
         if(chunk::mid)chunk_mid_check();   // [DOOM r1] DM_GFX_CHUNK_MID: same boundary, after the previous command is fully recorded
         if(parts::mode>0)part_check();   // [ETERNAL nx2a] DM_GFX_PARTS: a cheap part instead (no pass open here)
-        size_t available=command_available(pc);need(available>=8,"Truncated command header");op_hdr h;memcpy(&h,pc,8);need(h.size>=8 && !(h.size&7) && h.size<=available,"NVN command size outside pool");const uint8_t *p=pc+8;size_t n=h.size-8;cur_op=h.op;
+        size_t available=command_available(pc);need(available>=8,"Truncated command header");op_hdr h;memcpy(&h,pc,8);need(h.size>=8 && !(h.size&7) && h.size<=available,"NVN command size outside pool");const uint8_t *p=pc+8;size_t n=h.size-8;cur_op=h.op;if(perf_scopes)++op_counts[h.op&127];
         switch(h.op){
         case OP_END:return;
         case OP_BEGIN:break;
         case OP_JUMP:pc=reinterpret_cast<const uint8_t*>(payload<uint64_t>(p,n));continue;
         case OP_CALL:execute(reinterpret_cast<const uint8_t*>(payload<uint64_t>(p,n)),depth+1,budget);break;
-        case OP_SIGNAL_EVENT:{need(n>=16,"Truncated event");uint64_t addr;uint32_t mode,v;memcpy(&addr,p,8);memcpy(&mode,p+8,4);memcpy(&v,p+12,4);need(addr,"Null event address");SiteScope site(SITE_EVENT);
+        case OP_SIGNAL_EVENT:{CPU_SCOPE2(Event);need(n>=16,"Truncated event");uint64_t addr;uint32_t mode,v;memcpy(&addr,p,8);memcpy(&mode,p+8,4);memcpy(&v,p+12,4);need(addr,"Null event address");SiteScope site(SITE_EVENT);
             if(defer_events){   // hand the work so far to the GPU without waiting; publish when that submission retires
                 Slot &cur=slots[slot_index];
                 if(defer_events==2 && cur.recording && cur.ops){recording_events.push_back({addr,mode,v,&cur});++events_deferred;evguard::guard(addr);break;}
@@ -10459,7 +10477,7 @@ void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
             need(a[0]&&a[1]&&a[2]<=256ull*1024*1024,"Invalid buffer copy");
             INDLOGK(8,"NVN IND copy src=%#llx dst=%#llx bytes=%llu pend=%d/%d src_words=%s",(unsigned long long)a[0],(unsigned long long)a[1],(unsigned long long)a[2],int(overlaps_pending(a[0],a[2])),int(overlaps_pending(a[1],a[2])),indlog_words(a[0],unsigned(std::min<uint64_t>(a[2]/4,5))).c_str());
             if(gpu_buffer_copy(a[0],a[1],a[2]))break;cpu_access(a[0],a[2],11);if(gscull_mask()&64)cpu_access(a[1],a[2],11);zc::mark(a[1],a[2]);invalidate_cpu_range(a[1],a[2]);memmove(reinterpret_cast<void*>(a[1]),reinterpret_cast<void*>(a[0]),a[2]);break;}
-        case OP_UPDATE_UB:{need(n>=16,"Truncated uniform update");uint64_t a[2];memcpy(a,p,16);need(a[0] && a[1]<=n-16,"Invalid uniform update");
+        case OP_UPDATE_UB:{CPU_SCOPE2(UbUpdate);need(n>=16,"Truncated uniform update");uint64_t a[2];memcpy(a,p,16);need(a[0] && a[1]<=n-16,"Invalid uniform update");
             if(indlog_left && (indlog_mask&16) && a[1]<=64){std::string w;char b[16];for(unsigned i=0;i<a[1]/4 && i<8;i++){uint32_t v;memcpy(&v,p+16+i*4,4);snprintf(b,sizeof b,"%s%x",i?",":"",v);w+=b;}INDLOG("NVN IND ubupdate dst=%#llx bytes=%llu data=%s",(unsigned long long)a[0],(unsigned long long)a[1],w.c_str());}if(gscull_mask()&64)cpu_access(a[0],a[1],11);zc::mark(a[0],a[1]);invalidate_cpu_range(a[0],a[1]);memcpy(reinterpret_cast<void*>(a[0]),p+16,a[1]);
 #ifdef DM_GAME_ETERNAL
             bindless::ub_written(a[0],a[1]);
@@ -10481,10 +10499,10 @@ void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
         case OP_BIND_VATTR:{auto a=variable_payload<p_bind_vattr>(p,n);need(a.first==0 && a.n>=0 && a.n<=16 && n>=offsetof(p_bind_vattr,st)+size_t(a.n)*4,"Invalid vertex attribute record");need(xbg_vertex_attributes_replace(state.attrib,reinterpret_cast<const uint32_t*>(a.st),a.n)==0,"Invalid vertex attribute replacement");break;}
         case OP_BIND_VSTREAM:{auto a=variable_payload<p_bind_vstream>(p,n);need(a.first>=0 && a.n>=0 && a.first+a.n<=16 && n>=offsetof(p_bind_vstream,st)+size_t(a.n)*sizeof(vs_st),"Invalid vertex stream record");memcpy(state.stream+a.first,a.st,a.n*sizeof(vs_st));break;}
         case OP_BIND_VBUF:{auto a=variable_payload<p_bind_vbuf>(p,n);need(a.first>=0 && a.n>=0 && a.first+a.n<=16 && n>=offsetof(p_bind_vbuf,r)+size_t(a.n)*sizeof(NVNbufferRange),"Invalid vertex buffer record");memcpy(state.vb+a.first,a.r,a.n*sizeof(NVNbufferRange));break;}
-        case OP_BIND_UBO:case OP_BIND_SSBO:{auto a=payload<p_bind_buf>(p,n);need(a.stage>=0 && a.stage<6 && a.index>=0 && a.index<16,"Invalid shader buffer slot");{NVNbufferRange &d=(h.op==OP_BIND_UBO?state.ub:state.sb)[a.stage][a.index];   // [ETERNAL nx2a] memogen: real changes only
+        case OP_BIND_UBO:case OP_BIND_SSBO:{CPU_SCOPE2(Bind);auto a=payload<p_bind_buf>(p,n);need(a.stage>=0 && a.stage<6 && a.index>=0 && a.index<16,"Invalid shader buffer slot");{NVNbufferRange &d=(h.op==OP_BIND_UBO?state.ub:state.sb)[a.stage][a.index];   // [ETERNAL nx2a] memogen: real changes only
              if(d.address!=uint64_t(a.addr) || d.size!=uint64_t(a.size)){if(h.op==OP_BIND_UBO){++ubf_gen[a.stage];if(d.size!=uint64_t(a.size) || !d.address!=!a.addr)++ubs_gen[a.stage];}else ++sbf_gen[a.stage];}}
             (h.op==OP_BIND_UBO?state.ub:state.sb)[a.stage][a.index]={a.addr,a.size};++buf_gen[a.stage];break;}
-        case OP_BIND_TEX:case OP_BIND_SAMP:case OP_BIND_IMG:{auto a=variable_payload<p_bind_handles>(p,n);need(a.stage>=0 && a.stage<6 && a.first>=0 && a.n>=0 && a.n<=32 && a.first+a.n<=(h.op==OP_BIND_IMG?16:128) && n>=offsetof(p_bind_handles,h)+size_t(a.n)*8,"Invalid descriptor binding record");uint64_t *dst=h.op==OP_BIND_IMG?state.img[a.stage]:h.op==OP_BIND_SAMP?state.samp[a.stage]:state.tex[a.stage];if(memcmp(dst+a.first,a.h,a.n*8))++tsi_gen[a.stage];memcpy(dst+a.first,a.h,a.n*8);++tex_gen[a.stage];break;}
+        case OP_BIND_TEX:case OP_BIND_SAMP:case OP_BIND_IMG:{CPU_SCOPE2(Bind);auto a=variable_payload<p_bind_handles>(p,n);need(a.stage>=0 && a.stage<6 && a.first>=0 && a.n>=0 && a.n<=32 && a.first+a.n<=(h.op==OP_BIND_IMG?16:128) && n>=offsetof(p_bind_handles,h)+size_t(a.n)*8,"Invalid descriptor binding record");uint64_t *dst=h.op==OP_BIND_IMG?state.img[a.stage]:h.op==OP_BIND_SAMP?state.samp[a.stage]:state.tex[a.stage];if(memcmp(dst+a.first,a.h,a.n*8))++tsi_gen[a.stage];memcpy(dst+a.first,a.h,a.n*8);++tex_gen[a.stage];break;}
         case OP_STENCIL:{auto a=payload<p_stencil>(p,n);need(a.face>=0 && a.face<=3 && a.which>=0 && a.which<=2,"Invalid stencil state");for(unsigned i=0;i<2;i++)if(a.face&(1<<i)){if(a.which==0)state.stencil_compare[i]=a.value_mask;else if(a.which==1)state.stencil_write[i]=a.mask;else state.stencil_ref[i]=a.ref;}break;}
         case OP_POLY_OFFSET:{auto a=payload<p_poly_offset>(p,n);state.bias[0]=a.factor;state.bias[1]=a.units;state.bias[2]=a.clamp;break;}
         case OP_DRAW:{auto a=payload<p_draw>(p,n);draw(a.prim,a.first,a.count,nullptr);break;}
@@ -10542,7 +10560,7 @@ void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
             // Ordered like the CPU path of COPY_B2B: earlier GPU results in the range are resolved first, then the CPU fill is the new content
             cpu_access(a.addr,bytes,11);zc::mark(a.addr,bytes);invalidate_cpu_range(a.addr,bytes);uint32_t *d=reinterpret_cast<uint32_t*>(a.addr);for(uint64_t i=0;i<bytes/4;i++)d[i]=a.value;break;}
         case OP_RESET_COUNTER:{uint64_t type=payload<uint64_t>(p,n);need(type==NVN_COUNTER_TYPE_SAMPLES_PASSED,"Unsupported pipeline counter reset");state.samples_passed=0;end_occlusion_query();++counter_epoch;state.count_samples=true;++counter_ops[0];apipe::samples_open=true;apipe::left_in_query=false;   /* [ETERNAL async] */break;}   // the open run belongs to the old epoch
-        case OP_REPORT_COUNTER:{need(n>=16,"Truncated counter report");uint64_t type,addr;memcpy(&type,p,8);memcpy(&addr,p+8,8);need(addr,"Null counter output");need(type==NVN_COUNTER_TYPE_TIMESTAMP || type==NVN_COUNTER_TYPE_SAMPLES_PASSED,"Unsupported pipeline statistics query");need(timestamp_bits,"Queue family does not support GPU timestamps");++counter_ops[type==NVN_COUNTER_TYPE_TIMESTAMP?1:2];if(type==NVN_COUNTER_TYPE_SAMPLES_PASSED){samples_report_seen=true;apipe::samples_open=false;}   /* [ETERNAL async] */
+        case OP_REPORT_COUNTER:{CPU_SCOPE2(Report);need(n>=16,"Truncated counter report");uint64_t type,addr;memcpy(&type,p,8);memcpy(&addr,p+8,8);need(addr,"Null counter output");need(type==NVN_COUNTER_TYPE_TIMESTAMP || type==NVN_COUNTER_TYPE_SAMPLES_PASSED,"Unsupported pipeline statistics query");need(timestamp_bits,"Queue family does not support GPU timestamps");++counter_ops[type==NVN_COUNTER_TYPE_TIMESTAMP?1:2];if(type==NVN_COUNTER_TYPE_SAMPLES_PASSED){samples_report_seen=true;apipe::samples_open=false;}   /* [ETERNAL async] */
             PendingReport r{addr,type,counter_epoch,epochs[counter_epoch].size(),nullptr,VK_NULL_HANDLE,0,0,false};if(n>=24){uint64_t vv;memcpy(&vv,p+16,8);if(vv>>63){r.has_value=true;r.value=uint32_t(vv);++report_values;}}if(type==NVN_COUNTER_TYPE_SAMPLES_PASSED && apipe::left_in_query){r.visible=true;apipe::left_in_query=false;}   // [ETERNAL async]
             if(type==NVN_COUNTER_TYPE_TIMESTAMP && !heavy_timestamps && !ab_off("timestamps")){
                 // A bottom-of-pipe timestamp already waits for all earlier work and may be written inside a render pass: no pass
@@ -11011,7 +11029,7 @@ static void reg_submit(const DeferredReg &r){
 static void xbg_submit_now(int n,const uint64_t *handles){std::lock_guard<std::recursive_mutex> lock(mutex);mt::Submit mt_scope;   /* [ETERNAL S5] DM_GFX_MT: copies deferred only inside, all landed before the mutex is released */drain_regs();ctl::apply();   /* [ETERNAL nx2b] DM_CTL */zcv::apply();   /* [ETERNAL] DM_GFX_ZC_VIRTUAL: mappings made before this submit was queued */
     ts::pump();   // [ETERNAL] texstream: prepared textures land ahead of this submit's commands (per-frame budget)
     if(deferred_live_profile && !timing.top){uint64_t current=stats.presents.load();timing=XbgCpuTiming(timing_clock);++timing_gen;timing_first=current+2;timing_last=timing_first+deferred_live_profile-1;deferred_live_profile=0;}
-   TimingRoot timing_root;CPU_SCOPE(Other);need(initialized && !failed,"Game Vulkan backend not initialized/healthy");uint64_t begin=timing_clock();chunk::t0=begin;zcubo::check();snapshot_reset();uint64_t budget=0;for(int i=0;i<n;i++)execute(reinterpret_cast<const uint8_t*>(handles[i]),0,budget);if(vt_fix_mask()&1)cpu_visible_flush();++stats.submissions;++submitted;if(sync_mode)complete_all();const uint64_t spent=timing_clock()-begin;perf.submit_cpu_ns+=spent;++chunk::guest_submits;chunk::guest_ns+=spent;chunk::guest_max_ns=std::max(chunk::guest_max_ns,spent);submit_chunk(spent);}
+   TimingRoot timing_root;CPU_SCOPE(Other);need(initialized && !failed,"Game Vulkan backend not initialized/healthy");uint64_t begin=timing_clock();chunk::t0=begin;{CPU_SCOPE2(SubmitPre);zcubo::check();snapshot_reset();}uint64_t budget=0;for(int i=0;i<n;i++)execute(reinterpret_cast<const uint8_t*>(handles[i]),0,budget);if(vt_fix_mask()&1)cpu_visible_flush();++stats.submissions;++submitted;if(sync_mode)complete_all();const uint64_t spent=timing_clock()-begin;perf.submit_cpu_ns+=spent;++chunk::guest_submits;chunk::guest_ns+=spent;chunk::guest_max_ns=std::max(chunk::guest_max_ns,spent);submit_chunk(spent);}
 extern "C" uint64_t xbg_legacy_last_fence(){return gfx_async?gfx_enqueued.load():[]{std::lock_guard<std::recursive_mutex> lock(mutex);return submitted;}();}
 extern "C" int xbg_legacy_wait(uint64_t fence,uint64_t timeout){
     // 不取锁的提前返回只用于新写法；旧写法（非鸿蒙缺省）先判 failed，与原来逐条相同
