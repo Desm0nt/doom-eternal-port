@@ -168,7 +168,8 @@ long long ctl_num(const char *k,long long d){std::string v;return ctl_env(k,v) &
 //        scene's later draws inside a query. A second samples report in one epoch after such draws reads visible (never a false hide) and turns it off (logged).
 //  scissor1: DM_GFX_PROBE_SCISSOR1 (default 0; a probe, breaks the picture): every game draw's scissor at most 1x1, so the GPU time left is front end + clears + compute.
 //  diag_off: DM_GFX_DIAG=0 (default 1: each switch as set): diagnostics off whatever their own switches say: DM_GFX_CRUMBS, DM_GFX_MEMO_GEN_VERIFY, DM_GFX_ZC_RACE,
-//        DM_FLK_DIAG (not DM_FLK_BARRIER, a fix), DM_GFX_PROBES (live), and at boot DM_GFX_CHUNK_DIAG, DM_GFX_HOLES_DIAG, DM_GFX_VT_DIAG, DM_DBG (host/main.c).
+//        DM_FLK_DIAG (not DM_FLK_BARRIER, a fix), DM_GFX_PROBES (live), and at boot DM_GFX_HOLES_DIAG, DM_GFX_VT_DIAG, DM_DBG (host/main.c). Measurements stay
+//        (DM_GFX_CHUNK_DIAG: per-slot GPU busy / idle, NVN PERF chunk; CPU scopes: DM_GFX_PERF_SAMPLE; DM_GFX_PASS_PROF).
 namespace g1{
 int ts=-1;bool tail=false,tail_gap=false,tail_broken=false,scissor1=false,diag_off=false;uint64_t ts_derived=0,ts_top=0,tail_draws=0,tail_gap_draws=0,rep_epoch=UINT64_MAX,last_raw=0;
 void config(){if(ts>=0)return;ts=int(std::clamp(ctl_num("DM_GFX_SAMPLES_TS",1),0ll,2ll));tail=ctl_num("DM_GFX_OCC_TAIL",0)!=0;scissor1=ctl_num("DM_GFX_PROBE_SCISSOR1",0)!=0;diag_off=ctl_num("DM_GFX_DIAG",1)==0;
@@ -10703,7 +10704,7 @@ extern "C" int xbg_game_initialize(const xbg_game_config *c,char *error,size_t b
     {const char *e=getenv("DM_GFX_SUBMIT_CHUNK_US"),*oe=getenv("DM_GFX_CHUNK_OPEN_US");chunk::us=e?atoll(e):4000;chunk::open_extra_us=oe?std::max(0ll,atoll(oe)):0;
      const char *sv=getenv("DM_GFX_SLOTS"),*mv=getenv("DM_GFX_CHUNK_MID");const int sn=sv?atoi(sv):3,mn=mv?atoi(mv):1;
      slot_count=sn>=3?3:2;chunk::mid=chunk::us>0 && mn>0?(mn==1?32u:unsigned(mn)):0;
-     {const char *dv=getenv("DM_GFX_CHUNK_DIAG");chunk::diag=g1::diag_on() && (dv&&*dv?atoi(dv)!=0:chunk::us>0);}   // [ETERNAL g1] DM_GFX_DIAG=0
+     {const char *dv=getenv("DM_GFX_CHUNK_DIAG");chunk::diag=dv&&*dv?atoi(dv)!=0:chunk::us>0;}
      chunk::max_ticks=properties.limits.timestampPeriod>0?uint64_t(1e9/properties.limits.timestampPeriod):0;
      {const char *pe=getenv("DM_GFX_PARTS"),*pd=getenv("DM_GFX_PART_DRAWS"),*pm=getenv("DM_GFX_PART_MAX");parts::mode=pe && *pe?std::max(0,atoi(pe)):0;   // [ETERNAL nx2a] see part_cut
       parts::lrz_mode=int(std::clamp(ctl_num("DM_GFX_PARTS_LRZ",0),0ll,2ll));if(parts::lrz_mode)xbg_logf("NVN parts: DM_GFX_PARTS_LRZ=%d (%s)",parts::lrz_mode,parts::lrz_mode==1?"no part cut before a pass going on with a depth image of this slot":"such a cut touches the depth image (LRZ dropped)");
