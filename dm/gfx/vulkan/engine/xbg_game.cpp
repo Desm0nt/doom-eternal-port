@@ -44,6 +44,7 @@ extern "C" int xbg_completion_wait_selftest(char *report,size_t bytes);
 #include "xbg_spirv_gspass.h"
 #include "xbg_spirv_poolidx.h"   // [ETERNAL] bindless residency: pool indices a draw can take
 #include "xbg_spirv_bda.h"   // [ETERNAL] DM_GFX_BDA: UBO-addressed storage buffers as physical pointers (namespace bda)
+#include "xbg_spirv_poolfb.h"   // [ETERNAL p3] DM_GFX_BINDLESS_FEEDBACK: pool accesses report their ids to the GPU usage bitmap
 #include "../../nvn/nvn_cover.h"
 extern "C" {
 #include "../../tex/nvn_deswizzle.h"
@@ -1918,6 +1919,9 @@ void save_pipeline_cache(){
 extern bool tex_dirty;extern uint64_t tex_dirty_tracked,tex_dirty_checks,tex_dirty_changed;extern uint64_t hash_site_bytes[4],hash_site_calls[4];extern std::map<int,uint64_t> pass_end_lines;extern uint64_t read_break_why[8],depth_feedback_reads;namespace zc{extern int enabled;extern uint64_t hits,sticky_misses,align_misses,pending_misses,mapped_bytes;void lifecycle_stats();}
 namespace zc{void miss_report(double f);}   // [ETERNAL snap-reasons] NVN PERF snap-miss line
 namespace bda{void report(double f);}   // [ETERNAL] NVN PERF bda line (DM_GFX_BDA)
+#ifdef DM_GAME_ETERNAL
+namespace bindless{void perf_report(double f);}   // [ETERNAL p3] NVN PERF bindless line
+#endif
 int snap_trim_mode();int snap_front_mode();extern uint64_t snap_front_early,snap_sub_views,snap_sub_bytes,snap_trim_binds,snap_trim_saved,snap_trim_scans,snap_trim_scan_idx,snap_trim_full;
 extern uint64_t guest_barriers_skipped,storage_chained,storage_merges,barriers_avoided,pro_copies,partial_blocks,partial_bytes,partial_uploads,partial_prologue,gpu_indirect_draws,gpu_indirect_fallbacks,gpu_indirect_cpu;   // texture checks through the dirty tracker (get_image)
 // 3D 画面加亮的读数（定义在 dispatch 前的 namespace bright）
@@ -1945,6 +1949,9 @@ void perf_frame(){
     xbg_logf("NVN PERF ring depth=%u fence_wait_ms=%.2f waits=%.2f (DM_GFX_SLOTS)",ring_depth_note(),block_ns[SITE_RING]/1e6/f,block_calls[SITE_RING]/f);
     if(cond_ops || cond_draws || cond_left_open){xbg_logf("NVN PERF condrender mode=%d conditions=%.1f draws_inside=%.1f skipped=%.1f gpu=%.1f stale=%.1f stale_judged=%.1f left_open=%llu total_draws_inside=%llu",condr::mode,cond_ops/f,cond_draws/f,cond_skipped/f,cond_gpu/f,cond_stale/f,cond_stale_used/f,(unsigned long long)cond_left_open,(unsigned long long)cond_draws_total);cond_ops=cond_draws=cond_skipped=cond_gpu=cond_stale=cond_stale_used=0;}
     crumbs::report_perf(f);skipk::report(f);dynst::report(f);probes::report(f);   // [ETERNAL nx2b] NVN PERF crumbs / skip-keys
+#ifdef DM_GAME_ETERNAL
+    bindless::perf_report(f);   // [ETERNAL p3]
+#endif
     if(disp_lazy || disp_lazy_chain || disp_host_gated){xbg_logf("NVN PERF dispatch_lazy mode=%d lazy=%.1f chained_barrier=%.1f host_barrier_gated=%.1f",dispatch_lazy_mode(),disp_lazy/f,disp_lazy_chain/f,disp_host_gated/f);disp_lazy=disp_lazy_chain=disp_host_gated=0;}
     const double tf=perf_timed_frames?double(perf_timed_frames):1.0;   // parts and descriptor timers come from the timed frames only
     xbg_logf("NVN PERF v=1 sync=%d frames=%llu wall_ms=%.1f fps=%.2f submit_cpu_ms=%.2f present_cpu_ms=%.2f gpu_ms=%.2f gpu_samples=%llu submits=%.2f waits=%.2f sync_wb=%llu sync_rb=%llu sync_q=%llu ops=%.1f folded=%.1f passes=%.1f draws=%.1f dispatches=%.1f why=w%llu/p%llu/a%llu(%llu,%llu,%llu,%llu,%llu,%llu|%llu,%llu,%llu,%llu)/c%llu/f%llu/s%llu views=%llu snap_hit=%llu snap_miss=%llu snap_mb=%.1f arena_peak_mb=%.1f pipelines=%zu layouts=%zu samplers=%zu passes=%zu images=%zu host_segments=%zu host_mb=%.1f",
@@ -5004,6 +5011,7 @@ struct Shader {std::string key;mutable uint64_t k64=0;uint32_t stage;   /* k64: 
     int gs_gate_slot=-1;uint32_t gs_gate_offset=0,gs_gate_value=0; // [perf3] pass-through GS: uniform slot / byte / value of its switch (xbg_spirv_gs_passthru_gate)
     uint32_t pool_mask=0; // [ETERNAL] set-1 bindless pool arrays it reads (bindless::TEX2D/TEX3D/SAMP bits); stripped from bindings
     std::shared_ptr<const XbgPoolIdxProgram> pool_index; // [ETERNAL] how its pool indices are computed (bindless::analyze; null: none / not analysable)
+    bool fb_inst=false; // [ETERNAL p3] its pool accesses set the GPU usage bitmap (bindless::feedback_rewrite, DM_GFX_BINDLESS_FEEDBACK)
     std::vector<uint32_t> bda_bindings; // [ETERNAL] DM_GFX_BDA: source-11 bindings the module reads through pointer blocks (xbg_spirv_bda_scan); the build binds a pointer block there
     const StageLayout *slay[3]={};uint64_t slay_gen=0;uint32_t elements=0; // [ETERNAL stagesets2] DM_GFX_STAGE_SETS=3: its set layout per dynamic mode (stagesets::stage_layout, slay_gen = stagesets::layout_gen), binding elements + 1 (0: not counted)
     bool bda_has(uint32_t binding) const {for(uint32_t b:bda_bindings)if(b==binding)return true;return false;}
@@ -5456,8 +5464,38 @@ bool spv_override(const std::string &key,std::vector<uint32_t> &words){
 // Live set (3758 stages): 1211 read the 2D pool and the sampler pool, 9 also a 3D pool; no other pool shapes occur.
 namespace bindless {
 constexpr uint32_t POOL=65536;   // POOL_TEX / POOL_SAMP of dmsh_vk_eternal.py (Eternal sets a 65536-entry texture pool)
-enum {TEX2D=0,TEX3D=1,SAMP=2,BINDINGS=3};
+enum {TEX2D=0,TEX3D=1,SAMP=2,BINDINGS=3,FB=3};   // FB: [ETERNAL p3] the GPU usage bitmap (DM_GFX_BINDLESS_FEEDBACK), a storage buffer after the pool arrays
 bool available=false;std::string why_unavailable="not initialized";
+// [ETERNAL p3] NVN's texture / sampler pools are one table in GPU memory: nvnTexturePoolRegisterTexture writes the descriptor there and every
+// command buffer in flight reads that same table (the game never rewrites an entry the GPU may still read). The port kept one mirror set per frame
+// slot instead (mirror[slot_max]): each mirror replayed every registration / creation / erasure / liveness log on its own, ran the per-frame
+// content recheck on its own, rebuilt its own event index - the bindless work was done slot_max times. Boot-only switches (env file), all default 0:
+//  DM_GFX_BINDLESS_HEAP=1: one shared update-after-bind heap (mirror[0]) for every slot, written in command order as NVN writes its pool: the logs,
+//    walks and the recheck run once. A descriptor may then change while earlier submissions are pending, which needs
+//    UPDATE_UNUSED_WHILE_PENDING (vulkan_present.cpp enables it for this switch; without it the switch is refused). Objects stay valid for pending
+//    work: a replaced view belongs to its Image, and erased Images and upgraded views are retired with the recording slot (after every pending one).
+//  DM_GFX_BINDLESS_FEEDBACK=1: the GPU reports the pool ids it indexed (xbg_spirv_poolfb.cpp: one bit per id in an 8 KiB host-visible bitmap, set-1
+//    binding FB). The first sync of each submission reads and clears it: a used id without an image is asked for exactly like an exact request (made
+//    within the budgets, so a texture the CPU could not predict appears one submission cycle later instead of never), and a used resident id
+//    refreshes its eviction stamp. DM_GFX_BINDLESS_FEEDBACK_STAGES (bit per stage VS..CS, default 0x3f) limits the instrumented stages; fragment
+//    shaders that discard / write depth are never instrumented (they would lose early depth testing), nor any stage the device has no stores for.
+//  DM_GFX_BINDLESS_REQUEST (bit mask, default 7 = as before): what bindless::request still does for a stage whose shader is instrumented:
+//    1 evaluate its index slice (exact ids, made before the draw samples them), 2 scan the uniform tables of wide accesses, 4 re-read every word an
+//    evaluation read on each cache hit. 0 leaves the residency of instrumented shaders to the feedback alone.
+//  DM_GFX_BINDLESS_SYNC_SKIP=1: when no bound pool shader needs a request, a draw skips the sync unless something it depends on moved (logs,
+//    generations, pools, submission): the per-draw state stamp without the per-draw terms.
+// Counters: NVN PERF bindless (per frame).
+int heap_mode(){static const int v=[]{const char *e=getenv("DM_GFX_BINDLESS_HEAP");int m=e && *e?atoi(e):0;
+    if(m && !(&dm_vk_unused_pending && dm_vk_unused_pending)){xbg_logf("NVN bindless heap: DM_GFX_BINDLESS_HEAP=%d REFUSED (the device was created without UPDATE_UNUSED_WHILE_PENDING): per-slot mirrors",m);m=0;}
+    xbg_logf("NVN bindless heap DM_GFX_BINDLESS_HEAP=%d (%s)",m,m?"one shared pool heap":"one mirror per frame slot");return m;}();return v;}
+uint32_t fb_stages(){static const uint32_t v=[]{auto num=[](const char *n,long long d){const char *e=getenv(n);return e && *e?strtoll(e,nullptr,0):d;};
+    uint32_t m=num("DM_GFX_BINDLESS_FEEDBACK",0)?uint32_t(num("DM_GFX_BINDLESS_FEEDBACK_STAGES",0x3f))&0x3fu:0u;const uint32_t want=m;
+    if(!cfg.enabled_core.vertexPipelineStoresAndAtomics)m&=~0x0fu;if(!cfg.enabled_core.fragmentStoresAndAtomics)m&=~0x10u;
+    xbg_logf("NVN bindless feedback DM_GFX_BINDLESS_FEEDBACK stages=%#x (asked %#x; device stores: vertex pipeline %u, fragment %u)",m,want,unsigned(cfg.enabled_core.vertexPipelineStoresAndAtomics),unsigned(cfg.enabled_core.fragmentStoresAndAtomics));return m;}();return v;}
+inline bool fb_on(){return fb_stages()!=0;}
+uint32_t request_mask(){static const uint32_t v=[]{const char *e=getenv("DM_GFX_BINDLESS_REQUEST");const uint32_t m=e && *e?uint32_t(strtoul(e,nullptr,0))&7u:7u;xbg_logf("NVN bindless DM_GFX_BINDLESS_REQUEST=%u (instrumented shaders: 1 exact evaluation, 2 table scans, 4 word re-check)",m);return m;}();return v;}
+bool sync_skip(){static const bool v=[]{const char *e=getenv("DM_GFX_BINDLESS_SYNC_SKIP");const bool b=e && *e && *e!='0';xbg_logf("NVN bindless DM_GFX_BINDLESS_SYNC_SKIP=%d",int(b));return b;}();return v;}
+std::atomic<uint64_t> fb_shaders{0},fb_accesses{0},fb_refused{0};   // modules instrumented (runtime and warm loaders), their accesses, modules refused
 VkDescriptorSetLayout layout_handle=VK_NULL_HANDLE;std::mutex layout_mu;
 // Global set-1 binding of a pool array, or -1 when its shape is not mirrored.
 int classify(const xbg_shader_binding &b){
@@ -5495,10 +5533,11 @@ VkDescriptorSetLayout layout(){
     std::lock_guard<std::mutex> g(layout_mu);
     if(!layout_handle && available){
         const VkShaderStageFlags all=VK_SHADER_STAGE_ALL_GRAPHICS|VK_SHADER_STAGE_COMPUTE_BIT;
-        VkDescriptorSetLayoutBinding b[BINDINGS]={{TEX2D,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,POOL,all,nullptr},{TEX3D,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,POOL,all,nullptr},{SAMP,VK_DESCRIPTOR_TYPE_SAMPLER,POOL,all,nullptr}};
-        VkDescriptorBindingFlagsEXT f[BINDINGS];for(auto &x:f)x=VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT_EXT|VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT_EXT|(&dm_vk_unused_pending && dm_vk_unused_pending?VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT_EXT:0);   // [ETERNAL nx2a] DM_GFX_PARTS: see part_cut
-        VkDescriptorSetLayoutBindingFlagsCreateInfoEXT fi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO_EXT};fi.bindingCount=BINDINGS;fi.pBindingFlags=f;
-        VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};li.pNext=&fi;li.flags=VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT_EXT;li.bindingCount=BINDINGS;li.pBindings=b;
+        VkDescriptorSetLayoutBinding b[BINDINGS+1]={{TEX2D,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,POOL,all,nullptr},{TEX3D,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,POOL,all,nullptr},{SAMP,VK_DESCRIPTOR_TYPE_SAMPLER,POOL,all,nullptr},{FB,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,all,nullptr}};
+        VkDescriptorBindingFlagsEXT f[BINDINGS+1];for(auto &x:f)x=VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT_EXT|VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT_EXT|(&dm_vk_unused_pending && dm_vk_unused_pending?VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT_EXT:0);   // [ETERNAL nx2a] DM_GFX_PARTS: see part_cut
+        f[FB]=0;const uint32_t nb=fb_on()?BINDINGS+1:BINDINGS;   // [ETERNAL p3] the usage bitmap: written once when the set is made, never after a bind
+        VkDescriptorSetLayoutBindingFlagsCreateInfoEXT fi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO_EXT};fi.bindingCount=nb;fi.pBindingFlags=f;
+        VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};li.pNext=&fi;li.flags=VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT_EXT;li.bindingCount=nb;li.pBindings=b;
         VkResult r=vkCreateDescriptorSetLayout(cfg.device,&li,nullptr,&layout_handle);
         if(r!=VK_SUCCESS){layout_handle=VK_NULL_HANDLE;available=false;why_unavailable="set-1 layout creation failed";xbg_logf("NVN bindless: set-1 layout creation failed (%d)",int(r));}}
     return layout_handle;
@@ -5517,6 +5556,19 @@ std::shared_ptr<const XbgPoolIdxProgram> analyze(const std::vector<xbg_shader_bi
     if(an<=4 || (an&255)==0)xbg_logf("NVN bindless index: shader %s accesses=%zu nodes=%zu ubo-reads=%u unknown-leaves=%u cycles=%u key-words=%zu tables=%#x%s (analysed %llu shaders, %llu accesses)",
         key,p->access.size(),p->nodes.size(),p->ubo_nodes,p->top_leaves,p->cycles,p->key_words.size(),p->table_slots,p->truncated?" TRUNCATED":"",(unsigned long long)an,(unsigned long long)acc);
     return p;
+}
+// [ETERNAL p3] DM_GFX_BINDLESS_FEEDBACK: the usage-bitmap stores after a module's 2D / 3D pool accesses (xbg_spirv_poolfb.cpp). Both loaders call it
+// right before stagesets::rewrite (after the reuse copy and the analyses, so storage_writes never sees the bitmap): the same words either way.
+// True: instrumented, so request may leave this shader's residency to the feedback (DM_GFX_BINDLESS_REQUEST).
+bool feedback_rewrite(std::vector<uint32_t> &w,uint32_t stage,const char *key,const char *loader,uint32_t pool_set){
+    if(stage>5 || !(fb_stages()>>stage&1))return false;
+    static const bool fs_ok=[]{const char *e=getenv("DM_GFX_EARLY_Z");return e?atoi(e)!=0:true;}();   // as early_tests_rewrite: no early tests, no fragment stores
+    std::vector<uint32_t> o;XbgPoolFbStats s;const int r=xbg_spirv_pool_feedback(w.data(),w.size(),stage,pool_set,(1u<<TEX2D)|(1u<<TEX3D),FB,fs_ok,o,&s);
+    if(r<0){const uint64_t n=++fb_refused;if(n<=16 || !(n&(n-1)))xbg_logf("NVN bindless feedback: %s shader %s stage=%u not instrumented (%s): its residency stays on the CPU requests (%llu refused)",loader,key,stage,s.why,(unsigned long long)n);return false;}
+    if(!r)return false;
+    w.swap(o);const uint64_t n=++fb_shaders;fb_accesses+=uint64_t(r);
+    if(n<=4 || !(n&(n-1)))xbg_logf("NVN bindless feedback: %s shader %s stage=%u: %d pool accesses report their ids (%llu modules)",loader,key,stage,r,(unsigned long long)n);
+    return true;
 }
 } // namespace bindless
 #endif
@@ -5626,6 +5678,9 @@ std::unique_ptr<Shader> make_shader(const std::string &key,bool strict,ShaderTim
 #endif
     if(h.stage==0){p->input_classes.resize(p->inputs.size());if(!chk(xbg_vertex_input_classes(words.data(),words.size(),p->inputs.data(),p->inputs.size(),p->input_classes.data())==0,"Unsupported vertex input scalar interface"))return nullptr;}
     tm.t3=timing_clock();
+#ifdef DM_GAME_ETERNAL
+    p->fb_inst=p->pool_mask && bindless::feedback_rewrite(words,h.stage,key.c_str(),loader,stagesets::pool_set(h.stage));   // [ETERNAL p3] after the analyses, as warm::load_module
+#endif
     if(!chk(stagesets::rewrite(words,h.stage,key.c_str(),loader),"Shader binding outside set 0 (stage sets)"))return nullptr;   // [ETERNAL stagesets2] last: the analyses above read set 0
     VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};ci.codeSize=words.size()*4;ci.pCode=words.data();capture_final_spirv(key,h.stage,ci);if(strict)VK(vkCreateShaderModule(cfg.device,&ci,nullptr,&p->module));else if(vkCreateShaderModule(cfg.device,&ci,nullptr,&p->module)!=VK_SUCCESS){p->module=VK_NULL_HANDLE;return nullptr;}   // registered (warm::register_module) by load_shader
     // [ETERNAL gpu-ports, from DOOM 2016 r3] DM_GFX_NO_PSIZE: the vertex module without the gl_PointSize = 1.0 store, taken by draw() when no point is rasterized; its warm-up key is <key>!np
@@ -5918,6 +5973,9 @@ VkShaderModule load_module(const std::string &key){
 #endif
     if(vnp){std::vector<uint32_t> o;if(h.stage!=0 || !xbg_spirv_strip_pointsize(w.data(),w.size(),o))return VK_NULL_HANDLE;w.swap(o);}
     if(!vnp && (keep_rewritten || (compute_reuse && h.stage==5))){std::lock_guard<std::mutex> l(mu);rewritten.emplace(key,w);}
+#ifdef DM_GAME_ETERNAL
+    bindless::feedback_rewrite(w,h.stage,file.c_str(),"warm",stagesets::pool_set(h.stage));   // [ETERNAL p3] DM_GFX_BINDLESS_FEEDBACK, after the reuse copy as in make_shader
+#endif
     if(!stagesets::rewrite(w,h.stage,file.c_str(),"warm"))return VK_NULL_HANDLE;   // [ETERNAL stagesets2] after the reuse copy, as make_shader does it after its analyses
     VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};ci.codeSize=w.size()*4;ci.pCode=w.data();VkShaderModule m;if(vkCreateShaderModule(cfg.device,&ci,nullptr,&m)!=VK_SUCCESS)return VK_NULL_HANDLE;
     std::lock_guard<std::mutex> l(mu);auto ins=modules.emplace(key,m);if(!ins.second){vkDestroyShaderModule(cfg.device,m,nullptr);return ins.first->second;}return m;
@@ -7245,6 +7303,24 @@ struct Mirror{VkDescriptorPool pool{};VkDescriptorSet set{};std::vector<TexEntry
     uint64_t ecur=0,elost=0;};   // [ETERNAL] bev::elog cursor and the elost it is valid for (erase replay, sync_impl)
     // tex_epoch: memo_epoch of the last texture walk (a mutable upgrade replaces views)
 Mirror mirror[slot_max];uint64_t cache_gen=1;   // cache_gen: bumped when the sampler cache is destroyed (clear_descriptor_caches)
+inline Mirror &cur_mirror(){return mirror[heap_mode()?0:slot_index];}   // [ETERNAL p3] DM_GFX_BINDLESS_HEAP: the one heap every slot binds
+// [ETERNAL p3] DM_GFX_BINDLESS_FEEDBACK: the usage bitmap the instrumented shaders set (bit per pool id), host-visible + coherent; read and cleared by
+// the first sync of every submission (a bit a running submission sets after the clear is seen at the next read; a later command buffer starts with
+// invalidated GPU caches, so it sees the cleared words). Counters: NVN PERF bindless fb_*.
+namespace fbm{VkBuffer buf=VK_NULL_HANDLE;VkDeviceMemory mem=VK_NULL_HANDLE;volatile uint32_t *bits=nullptr;std::vector<uint64_t> stamp;
+    uint64_t reads=0,words=0,ids=0,asked_null=0,asked_lru=0,invalid=0,ns=0;}
+bool fb_buffer(){
+    if(fbm::bits)return true;VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bi.size=POOL/8;bi.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;bi.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
+    void *p=nullptr;VkMemoryRequirements rq{};VkResult r=vkCreateBuffer(cfg.device,&bi,nullptr,&fbm::buf);
+    // cached + coherent when the device has it (Adreno does): the CPU reads all 2048 words each submission, ~1 us cached instead of ~0.2 ms uncached
+    const VkMemoryPropertyFlags want=VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;uint32_t type=UINT32_MAX;
+    if(!r){vkGetBufferMemoryRequirements(cfg.device,fbm::buf,&rq);
+        for(uint32_t i=0;i<memories.memoryTypeCount && type==UINT32_MAX;i++)if((rq.memoryTypeBits>>i&1) && (memories.memoryTypes[i].propertyFlags&(want|VK_MEMORY_PROPERTY_HOST_CACHED_BIT))==(want|VK_MEMORY_PROPERTY_HOST_CACHED_BIT))type=i;
+        if(type==UINT32_MAX)type=memory_type(rq.memoryTypeBits,want);
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};ai.allocationSize=rq.size;ai.memoryTypeIndex=type;
+        r=vkAllocateMemory(cfg.device,&ai,nullptr,&fbm::mem);if(!r)r=vkBindBufferMemory(cfg.device,fbm::buf,fbm::mem,0);if(!r)r=vkMapMemory(cfg.device,fbm::mem,0,VK_WHOLE_SIZE,0,&p);}
+    need(!r && p,"Bindless feedback bitmap not created");fbm::bits=static_cast<volatile uint32_t*>(p);for(uint32_t i=0;i<POOL/32;i++)fbm::bits[i]=0;
+    xbg_logf("NVN bindless feedback: usage bitmap %u bytes, memory type %u flags %#x",POOL/8,type,unsigned(memories.memoryTypes[type].propertyFlags));return true;}
 uint64_t syncs=0,walks=0,tex_writes=0,samp_writes=0,shape_null=0,dead=0,walk_ns=0,full_walks=0,inc_syncs=0,why_walk[7]={};
 // Registrations are sparse ordered maps, but shaders address the fixed POOL range directly. Keep that same ID lookup on the
 // CPU: the warmed lobby asks for ~19k scan ids per frame, and map::find alone took ~13% of all sampled process cycles.
@@ -7385,9 +7461,10 @@ void lv_replay(Mirror &m,uint64_t pg){
 void invalidate(){++cache_gen;for(auto &m:mirror){for(auto &t:m.tex)for(auto &e:t)e=TexEntry{};m.ttable=m.stable=nullptr;}}
 void reset_residency();
 void destroy(){released.clear();++live_gen;++lvx::n_other;reset_residency();registration_index.reset();for(auto &m:mirror){if(m.pool)vkDestroyDescriptorPool(cfg.device,m.pool,nullptr);m=Mirror{};}
+    if(fbm::buf){vkDestroyBuffer(cfg.device,fbm::buf,nullptr);vkFreeMemory(cfg.device,fbm::mem,nullptr);fbm::buf=VK_NULL_HANDLE;fbm::mem=VK_NULL_HANDLE;fbm::bits=nullptr;fbm::stamp.clear();}   // [ETERNAL p3]
     std::lock_guard<std::mutex> g(layout_mu);if(layout_handle)vkDestroyDescriptorSetLayout(cfg.device,layout_handle,nullptr);layout_handle=VK_NULL_HANDLE;}
 bool uses(bool compute){for(unsigned st=0;st<6;st++)if(state.shader[st] && (st==5)==compute && state.shader[st]->pool_mask)return true;return false;}
-VkDescriptorSet slot_set(){VkDescriptorSet s=mirror[slot_index].set;need(s!=VK_NULL_HANDLE,"Bindless pool set used before its sync");return s;}
+VkDescriptorSet slot_set(){VkDescriptorSet s=cur_mirror().set;need(s!=VK_NULL_HANDLE,"Bindless pool set used before its sync");return s;}
 // The shape the mirror offers a texture in: 2D textures and rectangles as they are; 2D arrays and cube (arrays) as a 2D view of
 // their first layer (a 2D sampler on Maxwell reads layer 0 of an arrayed header too); 3D textures in the 3D array.
 // 1D, multisample and buffer textures appear in neither (zero texture there).
@@ -7454,7 +7531,7 @@ uint32_t sub_made=0;int64_t sub_made_bytes=0,want_room=0;std::unordered_map<uint
 // DM_GFX_BINDLESS_EVAL_CHECK=0: the old range-only key with its 64-submission lifetime and per-submission scans.
 struct Hit{uint64_t stamp=0;std::vector<uint32_t> ids;uint16_t scan=0;bool overflow=false;std::vector<std::pair<uint32_t,uint64_t>> reads;};std::unordered_map<uint64_t,Hit> eval_cache;
 bool eval_check(){static const bool on=[]{const char *e=getenv("DM_GFX_BINDLESS_EVAL_CHECK");const bool v=!(e && *e=='0');if(!v)xbg_logf("NVN DM_GFX_BINDLESS_EVAL_CHECK=0 (bindless id cache by range only)");return v;}();return on;}
-uint64_t eval_stale=0,scan_forgot=0;
+uint64_t eval_stale=0,scan_forgot=0,req_ns_total=0,scan_words_total=0;   // req_ns_total / scan_words_total: [ETERNAL p3] since start (NVN PERF bindless)
 // [ETERNAL] DM_GFX_RESIDENCY_FAST (default 1; 2 = verify: the shortcuts are computed but the old work still runs and any difference is
 // logged): begin_submission walked all ~13k owned images every submission (find_image + gpu_written, ~0.6 ms), the scan requests of
 // bound uniform tables (~4k ids a submission, the same ids every time) were pushed and served again each submission, and sync ran
@@ -7502,7 +7579,7 @@ void scan_table(unsigned ns,unsigned slot){
     if(!scanned.emplace((u.address*31)^u.size^(uint64_t(slot)<<58),std::make_pair(u.address,u.size)).second)return;
     const int mode=res_fast();const bool fast=mode>=1 && scan_ok.size()==POOL;const uint64_t gen=fast?res_gen():0;
     const uint64_t words=std::min<uint64_t>(std::min<uint64_t>(u.size,pool_avail(u.address))/4,conf().scan_words);if(!words || !guest_ok(u.address,words*4)){++cnt.unmapped;return;}
-    ++cnt.scans;cnt.scan_words+=words;const uint32_t *p=reinterpret_cast<const uint32_t*>(uintptr_t(u.address));
+    ++cnt.scans;cnt.scan_words+=words;scan_words_total+=words;const uint32_t *p=reinterpret_cast<const uint32_t*>(uintptr_t(u.address));
     for(uint64_t i=0;i<words;i++){const uint32_t v=p[i];const uint32_t c[3]={v&0xfffffu,v&0xffffu,v>>16};
         for(uint32_t id:c)if(id && id<POOL && valid[id] && scan_stamp[id]!=slot_serial && exact_stamp[id]!=slot_serial){scan_stamp[id]=slot_serial;   // scan_stamp doubles as the LRU stamp of scan_lru_evict
             if(fast && scan_ok[id]==gen){if(mode==1){++rf.scan_skipped;continue;}scan_would[id]=slot_serial;}   // settled at this registration / image generation: nothing for serve to do (mode 2: asked anyway, serve checks)
@@ -7526,27 +7603,28 @@ void request(bool compute){
     const uint64_t t0=timing_clock();
     if(eval_cache.size()>16384)eval_cache.clear();
     for(unsigned st=0;st<6;st++){if(!state.shader[st] || (st==5)!=compute || !state.shader[st]->pool_index)continue;
+        const uint32_t rq=state.shader[st]->fb_inst?request_mask():7u;if(!(rq&3))continue;const bool chk=eval_check() && (rq&4);   // [ETERNAL p3] an instrumented shader: DM_GFX_BINDLESS_REQUEST
         const XbgPoolIdxProgram &p=*state.shader[st]->pool_index;const unsigned ns=nvn_stage[st];Reader rd{ns};
         // Key: the program, the words it reads at constant addresses, and the bound ranges of the tables it indexes.
         uint64_t h=uint64_t(uintptr_t(&p))*0x9E3779B97F4A7C15ull^ns;
         for(uint32_t kw:p.key_words){uint32_t v=0;if(!read_word(&rd,kw>>24,kw&0xffffffu,&v))v=0xdeadbeefu;h=(h^v^(uint64_t(kw)<<32))*0x100000001B3ull;}
         for(unsigned s=0;s<16;s++)if(p.table_slots>>s&1){const NVNbufferRange &u=state.ub[ns][s];h=(h^u.address)*0x100000001B3ull;h=(h^u.size^(uint64_t(s)<<56))*0x100000001B3ull;}
         Hit &hit=eval_cache[h];bool stale=!hit.stamp || slot_serial-hit.stamp>64;   // the range key alone: re-read now and then
-        if(!stale && eval_check()){   // the words the evaluation read, as they are now
+        if(!stale && chk){   // the words the evaluation read, as they are now
             if(hit.overflow)stale=hit.stamp!=slot_serial;
             else{Reader cr{ns};for(auto &w:hit.reads){uint32_t v=0;const bool ok=read_word_raw(cr,w.first>>24,w.first&0xffffffu,&v);if(((ok?uint64_t(v):0)|uint64_t(ok)<<32)!=w.second){stale=true;break;}}}
             if(stale)++eval_stale;}
         if(stale){
             result.ids[0].clear();result.ids[1].clear();result.scan[0]=result.scan[1]=0;result.narrow=result.wide=0;
-            hit.reads.clear();if(eval_check())rd.log=&hit.reads;
+            hit.reads.clear();if(chk)rd.log=&hit.reads;
             xbg_spirv_poolidx_eval(p,read_word,&rd,scratch,result);++cnt.evals;cnt.narrow+=result.narrow;cnt.wide+=result.wide;
-            hit.overflow=eval_check() && !rd.log;rd.log=nullptr;if(hit.overflow)hit.reads.clear();
+            hit.overflow=chk && !rd.log;rd.log=nullptr;if(hit.overflow)hit.reads.clear();
             hit.ids.clear();for(auto &v:result.ids)for(uint32_t id:v)if(id && id<POOL)hit.ids.push_back(id);std::sort(hit.ids.begin(),hit.ids.end());hit.ids.erase(std::unique(hit.ids.begin(),hit.ids.end()),hit.ids.end());
             hit.scan=uint16_t(result.scan[0]|result.scan[1]);hit.stamp=slot_serial;}
         else ++cnt.cache_hits;
-        for(uint32_t id:hit.ids)if(exact_stamp[id]!=slot_serial){exact_stamp[id]=slot_serial;want_exact.push_back(id);++cnt.asked_exact;}
-        if(hit.scan && conf().scan_budget)for(unsigned s=0;s<16;s++)if(hit.scan>>s&1)scan_table(ns,s);}
-    cnt.eval_ns+=timing_clock()-t0;
+        if(rq&1)for(uint32_t id:hit.ids)if(exact_stamp[id]!=slot_serial){exact_stamp[id]=slot_serial;want_exact.push_back(id);++cnt.asked_exact;}
+        if((rq&2) && hit.scan && conf().scan_budget)for(unsigned s=0;s<16;s++)if(hit.scan>>s&1)scan_table(ns,s);}
+    const uint64_t dt=timing_clock()-t0;cnt.eval_ns+=dt;req_ns_total+=dt;
 }
 void forget(Owned &o){owned_bytes-=o.bytes;if(!o.last_exact)owned_scan_bytes-=o.bytes;o.bytes=0;}
 // [ETERNAL] texstream: the residency budget a background conversion must fit (scan: a registration, the scan share too), and an image the worker
@@ -7614,16 +7692,24 @@ void begin_submission(){
 }
 // [ETERNAL] State the mirror sync depends on (see sync): equal before the second sync of a draw to the value the first one finished with
 // means nothing it looks at moved, and it would only repeat request()'s early-out and the dirty tests (~0.5 us, twice a draw).
-uint64_t sync_stamp(bool compute){
-    uint64_t h=(stats.draws.load(std::memory_order_relaxed)+stats.dispatches.load(std::memory_order_relaxed))*2+uint64_t(compute);
+// [ETERNAL p3] global (DM_GFX_BINDLESS_SYNC_SKIP, no bound shader needs a request): without the per-draw terms (draw count, shaders, their bindings).
+uint64_t sync_stamp(bool compute,bool global=false){
+    uint64_t h=(global?0x5bd1e995ull:(stats.draws.load(std::memory_order_relaxed)+stats.dispatches.load(std::memory_order_relaxed))*2)+uint64_t(compute);
     auto mix=[&](uint64_t v){h=(h^v)*0x100000001B3ull;h^=h>>29;};
     mix(slot_serial);mix(slot_index);mix(tex_reg_gen);mix(memo_check_gen);mix(images_epoch);mix(live_gen);mix(memo_epoch.load());mix(cache_gen);mix(uint64_t(mtl_pool_gen()));
     mix(created_base+created_serials.size());mix(erased_base+erased_serials.size());mix(reg_base+reg_ids.size());mix(left_general_base+left_general.size());
     mix(state.texture_pool.pool?uint64_t(uintptr_t(state.texture_pool.pool->mem)):0);mix(uint64_t(state.texture_pool.off));mix(uint64_t(uint32_t(state.texture_pool.n)));
     mix(state.sampler_pool.pool?uint64_t(uintptr_t(state.sampler_pool.pool->mem)):0);mix(uint64_t(state.sampler_pool.off));mix(uint64_t(uint32_t(state.sampler_pool.n)));
-    for(unsigned st=0;st<6;st++)if(state.shader[st] && (st==5)==compute){mix(uint64_t(uintptr_t(state.shader[st])));mix(buf_gen[nvn_stage[st]]);mix(tex_gen[nvn_stage[st]]);}
+    if(!global)for(unsigned st=0;st<6;st++)if(state.shader[st] && (st==5)==compute){mix(uint64_t(uintptr_t(state.shader[st])));mix(buf_gen[nvn_stage[st]]);mix(tex_gen[nvn_stage[st]]);}
     return h|1;
 }
+// [ETERNAL p3] whether request() has work for the bound shaders (an analysable pool shader that is not instrumented, or DM_GFX_BINDLESS_REQUEST asks for it)
+bool request_needed(bool compute){
+    if(!conf().lazy || !conf().resident)return false;
+    for(unsigned st=0;st<6;st++){const Shader *sh=state.shader[st];if(sh && (st==5)==compute && sh->pool_index && (!sh->fb_inst || (request_mask()&3)))return true;}
+    return false;
+}
+uint64_t sync_global=0,heap_restamps=0;   // [ETERNAL p3] syncs judged by the global stamp; heap syncs a submission ended inside (NVN PERF bindless)
 void sync_impl(VkCommandBuffer cmd,bool compute,bool stamp_hit);
 // [ETERNAL] bindless-events: counters (logged with the sync line) and the drain of the tracker's write events into bev::log.
 uint64_t rc_inline=0;   // [ETERNAL] tracked ids answered by the tracker inside the quiet check (DM_GFX_BINDLESS_RECHECK_INLINE), NVN PERF texstream-check
@@ -7648,20 +7734,22 @@ void ev_drain(){
 }
 void sync(VkCommandBuffer cmd,bool compute){
     const int mode=res_fast();if(!mode){sync_impl(cmd,compute,false);return;}
-    const bool hit=sync_stamp(compute)==last_sync_stamp;
+    const bool global=sync_skip() && !request_needed(compute);if(global)++sync_global;   // [ETERNAL p3] DM_GFX_BINDLESS_SYNC_SKIP
+    const bool hit=sync_stamp(compute,global)==last_sync_stamp;
     if(hit && mode==1){++rf.sync_skipped;return;}   // the first sync of this draw / dispatch finished with this very state
     ++rf.sync_runs;const uint64_t ss=slot_serial;
     sync_impl(cmd,compute,hit);
-    last_sync_stamp=slot_serial==ss?sync_stamp(compute):0;   // a submission that ended inside: the new slot's mirror is walked by the next sync
+    last_sync_stamp=slot_serial==ss?sync_stamp(compute,global):0;   // a submission that ended inside: the new slot's mirror is walked by the next sync
 }
 void sync_impl(VkCommandBuffer cmd,bool compute,bool stamp_hit){
-    need(available,"Bindless pool arrays without descriptor indexing");Mirror &m=mirror[slot_index];
+    need(available,"Bindless pool arrays without descriptor indexing");Mirror &m=cur_mirror();   // [ETERNAL p3] the slot's mirror, or the shared heap
     ts::SampledCtx sampled(true);   // [ETERNAL] texstream: every get_image below serves a sampled pool entry (a placeholder is acceptable)
     if(!m.set){
-        VkDescriptorPoolSize sizes[2]={{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,2*POOL},{VK_DESCRIPTOR_TYPE_SAMPLER,POOL}};
-        VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};pi.flags=VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT_EXT;pi.maxSets=1;pi.poolSizeCount=2;pi.pPoolSizes=sizes;
+        VkDescriptorPoolSize sizes[3]={{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,2*POOL},{VK_DESCRIPTOR_TYPE_SAMPLER,POOL},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1}};const bool fb=fb_on() && fb_buffer();   // [ETERNAL p3] + the usage bitmap
+        VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};pi.flags=VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT_EXT;pi.maxSets=1;pi.poolSizeCount=fb?3:2;pi.pPoolSizes=sizes;
         VK(vkCreateDescriptorPool(cfg.device,&pi,nullptr,&m.pool));VkDescriptorSetLayout l=layout();need(l!=VK_NULL_HANDLE,"Bindless set-1 layout unavailable");
         VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};ai.descriptorPool=m.pool;ai.descriptorSetCount=1;ai.pSetLayouts=&l;VK(vkAllocateDescriptorSets(cfg.device,&ai,&m.set));
+        if(fb){VkDescriptorBufferInfo bi{fbm::buf,0,VK_WHOLE_SIZE};VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};wr.dstSet=m.set;wr.dstBinding=FB;wr.descriptorCount=1;wr.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;wr.pBufferInfo=&bi;vkUpdateDescriptorSets(cfg.device,1,&wr,0,nullptr);}
         for(auto &t:m.tex)t.assign(POOL,TexEntry{});m.par.assign(POOL,samp_par{});m.samp.assign(POOL,VK_NULL_HANDLE);
         xbg_logf("NVN bindless: slot %u pool mirror set created (%u 2D + %u 3D textures, %u samplers, update-after-bind)",slot_index,POOL,POOL,POOL);}
     const uint64_t pgn=pool_gen_eff();lv_replay(m,pgn);   // [ETERNAL] bindless-gen: liveness events first (entries are compared with live_gen / pgn below)
@@ -7691,6 +7779,19 @@ void sync_impl(VkCommandBuffer cmd,bool compute,bool stamp_hit){
     auto lookup=[&](uint32_t id)->const RegisteredTexture*{return registration_index.lookup(id,state.texture_pool.n);};
     std::vector<uint32_t> made;
     res_tt=tt;res_n=state.texture_pool.n;
+    if(resident && fresh && fbm::bits){   // [ETERNAL p3] DM_GFX_BINDLESS_FEEDBACK: the ids the GPU indexed since the last read, asked for like exact requests
+        const uint64_t f0=timing_clock();++fbm::reads;
+        if(exact_stamp.size()!=POOL){exact_stamp.assign(POOL,0);scan_stamp.assign(POOL,0);scan_ok.assign(POOL,0);scan_would.assign(POOL,0);}
+        if(want_sub!=slot_serial)reset_submission();if(fbm::stamp.size()!=POOL)fbm::stamp.assign(POOL,0);
+        for(uint32_t wi=0;wi<POOL/32;wi++){uint32_t v=fbm::bits[wi];if(!v)continue;fbm::bits[wi]=0;++fbm::words;
+            for(;v;v&=v-1){const uint32_t id=wi*32+uint32_t(__builtin_ctz(v));++fbm::ids;
+                if(!id || exact_stamp[id]==slot_serial)continue;
+                // resident (its eviction stamp refreshed lately), or not mirrorable at the last look (unregistered / dead / no shape: valid can lag a
+                // revival, so it is asked again every 16 submissions rather than never): not asked again now
+                const bool has=m.nn.size()==POOL && m.nn[id],bad=valid.size()==POOL && !valid[id];if(bad)++fbm::invalid;
+                if((has || bad) && fbm::stamp[id]+16>slot_serial)continue;
+                fbm::stamp[id]=slot_serial;exact_stamp[id]=slot_serial;want_exact.push_back(id);++cnt.asked_exact;if(has)++fbm::asked_lru;else ++fbm::asked_null;}}
+        fbm::ns+=timing_clock()-f0;}
     if(resident){request(compute);
         // Images for this submission's requests: exact ones first, then scan ones within the scan budget.
         auto serve=[&](std::vector<uint32_t> &want,size_t &done,bool exact){
@@ -7929,6 +8030,9 @@ void sync_impl(VkCommandBuffer cmd,bool compute,bool stamp_hit){
             VkSampler s=sampler(p,*dummy,VK_FORMAT_R8G8B8A8_UNORM,false);m.par[id]=p;
             if(s!=m.samp[id] || rebuild){m.samp[id]=s;put(SAMP,id,VK_DESCRIPTOR_TYPE_SAMPLER,VK_NULL_HANDLE,s);++samp_writes;}}
         m.stable=stab;m.samp_epoch=memo_epoch.load();m.cache_gen=cache_gen;}
+    // [ETERNAL p3] the submission ended inside this sync (a get_image): a slot's mirror is behind its slot anyway, but the shared heap was just
+    // stamped with the NEW submission, whose own per-submission work (begin_submission, layouts, feedback, recheck) must still run at its first sync
+    if(heap_mode() && slot_serial!=s0 && m.submission==slot_serial){m.submission=s0;++heap_restamps;}
     if(!writes.empty() && slots[slot_index].parts_sent){++parts::late_syncs;parts::late_writes+=writes.size();}   // [ETERNAL nx2a] DM_GFX_PARTS: written while earlier parts of this slot may run
     if(!writes.empty())vkUpdateDescriptorSets(cfg.device,uint32_t(writes.size()),writes.data(),0,nullptr);
     // After the walk: its own get_image calls may have moved them. An incremental update of our own creations counts as current
@@ -7938,7 +8042,7 @@ void sync_impl(VkCommandBuffer cmd,bool compute,bool stamp_hit){
     if(syncs<=4 || (syncs&255)==0)xbg_logf("NVN bindless sync #%llu (full walks %llu: views %llu table %llu erased-log %llu n %llu reg-log %llu created-log %llu first %llu; incremental %llu) slot=%u writes=%zu (tex total %llu, samplers total %llu, shape-less %llu, dead %llu, lazy-null %llu, fast %llu, quiet %llu) tex_pool=%d samp_pool=%d registered=%zu/%zu %.2f ms (all syncs %.1f ms); ubo handles %llu (unreadable %llu, unregistered %llu) ssbo %llu (size from ubo %llu, pool rest %llu, null %llu); unmapped guest reads %llu",
         (unsigned long long)syncs,(unsigned long long)full_walks,(unsigned long long)why_walk[0],(unsigned long long)why_walk[1],(unsigned long long)why_walk[2],(unsigned long long)why_walk[3],(unsigned long long)why_walk[4],(unsigned long long)why_walk[5],(unsigned long long)why_walk[6],(unsigned long long)inc_syncs,slot_index,writes.size(),(unsigned long long)tex_writes,(unsigned long long)samp_writes,(unsigned long long)shape_null,(unsigned long long)dead,(unsigned long long)lazy_null,(unsigned long long)visit_fast,(unsigned long long)recheck_quiet,state.texture_pool.n,state.sampler_pool.n,tt->size(),stab->size(),dt/1e6,walk_ns/1e6,
         (unsigned long long)handle_reads,(unsigned long long)handle_misses,(unsigned long long)unregistered,(unsigned long long)ssbo_reads,(unsigned long long)ssbo_from_ubo,(unsigned long long)ssbo_from_pool,(unsigned long long)ssbo_null,(unsigned long long)guest_dead);
-    if(syncs<=4 || (syncs&255)==0){const Mirror &em=mirror[slot_index];const double ps=rc_passes?double(rc_passes):1.0;
+    if(syncs<=4 || (syncs&255)==0){const Mirror &em=cur_mirror();const double ps=rc_passes?double(rc_passes):1.0;
         xbg_logf("NVN bindless recheck events=%d: %llu passes, %.3f ms/pass (%.1f ms total, drain %.2f ms), ids looked at %.0f/pass (event replay %llu + volatile %llu + full scan %llu; volatile skipped %llu; full scan examined %llu ids); event passes %llu, rebuilds %llu, back-offs %llu (why: invalid %llu epoch %llu live %llu pool %llu lost %llu size %llu other %llu); ring events %llu -> %llu images (unknown %llu, lost %llu); not coverable at a look: sparse %llu, tracked-but-unsafe %llu, untracked %llu; this mirror: valid %d, %zu covered images, %zu volatile ids; bindless-gen precise=%d, bumps (events / moved a registered texture): pool add %llu/%llu del %llu/%llu release %llu/%llu game pools %llu/%llu, other %llu, ring overflow %llu; live_gen %llu; mirror replays %llu (%llu serials, %llu entries re-stamped, %llu ids visited, fallbacks %llu) %.2f ms",
             int(bev::on()),(unsigned long long)rc_passes,rc_ns/1e6/ps,rc_ns/1e6,ev_drain_ns/1e6,double(ev_replay+ev_vol+rc_visited)/ps,(unsigned long long)ev_replay,(unsigned long long)ev_vol,(unsigned long long)rc_visited,(unsigned long long)ev_volq,(unsigned long long)rc_examined,
             (unsigned long long)ev_passes,(unsigned long long)ev_rebuilds,(unsigned long long)ev_backoffs,(unsigned long long)ev_why[0],(unsigned long long)ev_why[1],(unsigned long long)ev_why[2],(unsigned long long)ev_why[3],(unsigned long long)ev_why[4],(unsigned long long)ev_why[5],(unsigned long long)ev_why[6],
@@ -7954,6 +8058,20 @@ void reset_residency(){last_sync_stamp=0;scan_ok.clear();scan_would.clear();scan
 // Before a draw that reads the pools begins a new render pass: the shader may sample anything written so far, so order every
 // write since the last full barrier before it (the per-texture read breaks of descriptors_build cannot know which it reads).
 void before_pass(VkCommandBuffer cmd){if(write_seq>barrier_seq)full_barrier(cmd);}
+// [ETERNAL p3] NVN PERF bindless, per frame of the window: the bindless CPU work (sync runs / skips, the time of the syncs' walks + replays, of the
+// per-frame content recheck, of the event drain, of request() evaluations and of the feedback read), descriptor writes, table-scan words, and the
+// feedback (bitmap words / ids seen, ids asked for because they had no image / to refresh a resident one, ids not registered), instrumented modules.
+// Measure P3 / P4 with it: heap=1 should cut walk_ms + recheck_ms, fb=1 with DM_GFX_BINDLESS_REQUEST=1 / 0 should cut request_ms and scan_kw.
+void perf_report(double f){
+    struct Last{uint64_t runs,skips,glob,walk,rc,drain,req,scanw,writes,fbr,fbw,fbi,fbn,fbl,fbv,fbns,made;};static Last l{};
+    const uint64_t writes=tex_writes+samp_writes,made=cnt_total.made+cnt.made;
+    if(!f || (rf.sync_runs==l.runs && rf.sync_skipped==l.skips && !fb_on() && !heap_mode()))return;   // no bindless draws in the window and nothing switched on
+    xbg_logf("NVN PERF bindless heap=%d fb=%#x request=%u sync_skip=%d per_frame syncs=%.1f skipped=%.1f global=%.1f walk_ms=%.3f recheck_ms=%.3f drain_ms=%.3f request_ms=%.3f fb_ms=%.3f writes=%.1f scan_kw=%.1f made=%.1f fb_reads=%.1f fb_words=%.1f fb_ids=%.1f fb_null=%.1f fb_lru=%.1f fb_invalid=%.1f | heap_restamps=%llu modules instrumented=%llu accesses=%llu refused=%llu",
+        heap_mode(),fb_stages(),request_mask(),int(sync_skip()),(rf.sync_runs-l.runs)/f,(rf.sync_skipped-l.skips)/f,(sync_global-l.glob)/f,(walk_ns-l.walk)/1e6/f,(rc_ns-l.rc)/1e6/f,(ev_drain_ns-l.drain)/1e6/f,
+        (req_ns_total-l.req)/1e6/f,(fbm::ns-l.fbns)/1e6/f,(writes-l.writes)/f,(scan_words_total-l.scanw)/1000.0/f,(made-l.made)/f,(fbm::reads-l.fbr)/f,(fbm::words-l.fbw)/f,(fbm::ids-l.fbi)/f,(fbm::asked_null-l.fbn)/f,(fbm::asked_lru-l.fbl)/f,(fbm::invalid-l.fbv)/f,
+        (unsigned long long)heap_restamps,(unsigned long long)fb_shaders.load(),(unsigned long long)fb_accesses.load(),(unsigned long long)fb_refused.load());
+    l={rf.sync_runs,rf.sync_skipped,sync_global,walk_ns,rc_ns,ev_drain_ns,req_ns_total,scan_words_total,writes,fbm::reads,fbm::words,fbm::ids,fbm::asked_null,fbm::asked_lru,fbm::invalid,fbm::ns,made};
+}
 } // namespace bindless
 #endif
 // [ETERNAL nx2a] DM_GFX_MEMO_GEN (default 0; nx2android's per-stage set memo, gfx_vk_exec.c, MIT): the descriptor memo key without the walk. descriptors()
