@@ -806,6 +806,7 @@ struct Gpu{std::atomic<uint64_t> frame{~0ull},ns{0};};Gpu gpu[64];
 void gpu_add(uint64_t f,uint64_t ns){Gpu &g=gpu[f%64];if(g.frame.load(std::memory_order_relaxed)!=f){g.ns.store(0,std::memory_order_relaxed);g.frame.store(f,std::memory_order_release);}g.ns.fetch_add(ns,std::memory_order_release);}
 }
 uint64_t cleanup_ns[5]={},writeback_bytes=0; // perf: cleanup phase split
+int cpu_fix();uint64_t snap_inval_walk=0,snap_inval_big=0;   // [ETERNAL cpu] DM_GFX_CPU_FIX (see SnapArena); NVN PERF snapfront walked= / big_checks=
 // Driver/support constant buffers are rebuilt only when their inputs change (iOS: reuse parameter
 // blocks for identical inputs). Generations bump on binding ops; slot_serial on every frame-slot switch.
 uint64_t tex_gen[6]={},buf_gen[6]={},slot_serial=1;
@@ -1620,9 +1621,32 @@ uint64_t map(uint64_t v){
     return slot_base+(std::min(v,slot_e)-slot_b);
 }
 }
+// [ETERNAL cpu] DM_GFX_RETIRE_THREAD=1 (default 0, boot; needs DM_GFX_COMPLETION_THREAD>0): the slot-local half of retire_slot runs on dm-complete as soon as
+// the slot fence signals (after that job's writeback copies), so the translation thread's retire only applies what touches shared engine state.
+// Moved (pre_read, local=true): the occlusion results readback, the slot's two span timestamps, every counter-report timestamp of the slot read per pool
+// (one vkGetQueryPoolResults per 64 instead of one per report), and the slot's framebuffers / per-frame texel views / set cache dropped. Not moved, and why:
+// epochs / pending reports / writebacks / events / published fence (shared, ordered: the translation thread under the engine mutex), arenas and
+// used_sets -> spare_sets (memo pinning moves sets between slots), Retire handles (arbitrary engine lambdas), release_descriptors (desc_free).
+// Ownership: CJob::pre_st 0 -> 1 (dm-complete claims, after its fence wait succeeded) -> 2 (done, release), or 0 -> 3 (the retire came first and reads
+// itself); a retire that finds 1 waits for 2 (the reads are ~0.1 ms). The slot is pending throughout: nothing else writes the fields pre_read reads.
+// DM_GFX_CPU_FIX 0x4 does the same reads inline in the retire (no thread). NVN PERF cthread rt_*; NVN PERF cleanup_ms_per_frame wb/rep/pub split.
+struct PreRetire{std::vector<uint64_t> occ,ts;std::vector<uint8_t> ts_ok;uint64_t t2[2]={};bool t2_read=false,t2_ok=false;};
+void pre_read(Slot &s,PreRetire &p,bool local){
+    const size_t used=s.occlusion_used;p.occ.assign(used,0);
+    if(s.query_copied==used && used){s.query_results.invalidate();memcpy(p.occ.data(),s.query_results.mapped,used*8);}
+    else for(size_t i=0;i*256<used;i++){uint32_t n=uint32_t(std::min<size_t>(256,used-i*256));if(vkGetQueryPoolResults(cfg.device,s.occlusion_pools[i],0,n,n*sizeof(uint64_t),p.occ.data()+i*256,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT)!=VK_SUCCESS)for(uint32_t k=0;k<n;k++)p.occ[i*256+k]=0;}
+    const size_t tu=s.timestamp_used,np=std::min<size_t>((tu+63)/64,s.timestamp_pools.size());p.ts.assign(np*64,0);p.ts_ok.assign(np,0);
+    for(size_t k=0;k<np;k++){const uint32_t n=uint32_t(std::min<size_t>(64,tu-k*64));p.ts_ok[k]=vkGetQueryPoolResults(cfg.device,s.timestamp_pools[k],0,n,n*sizeof(uint64_t),p.ts.data()+k*64,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT)==VK_SUCCESS;}
+    p.t2_read=local && s.timestamps;if(p.t2_read)p.t2_ok=vkGetQueryPoolResults(cfg.device,s.timestamps,0,2,sizeof(p.t2),p.t2,8,VK_QUERY_RESULT_64_BIT)==VK_SUCCESS;
+    if(local){for(auto &f:s.framebuffers)vkDestroyFramebuffer(cfg.device,f.second,nullptr);s.framebuffers.clear();
+        for(auto &v:s.texel_views)vkDestroyBufferView(cfg.device,v.second,nullptr);s.texel_views.clear();s.set_cache.clear();}
+}
+PreRetire *retire_pre_take(Slot &s,std::shared_ptr<CJob> &keep);   // defined with namespace cthread (null: no dm-complete reads for this slot)
+uint64_t cleanup_sub_ns[3]={};   // [ETERNAL cpu] the cleanup "writebacks" bucket split: slot writebacks, known reports, publish (NVN PERF cleanup_ms_per_frame)
 void retire_slot(Slot &s){
     if(!s.pending)return;
     poolreset::finish(s);
+    std::shared_ptr<CJob> pre_job;PreRetire *pre=retire_pre_take(s,pre_job);   // [ETERNAL cpu] DM_GFX_RETIRE_THREAD
     {CPU_SCOPE(Fence);bool busy=vkGetFenceStatus(cfg.device,s.fence)==VK_NOT_READY;uint64_t b0=busy?timing_clock():0;
      vkrec::wait_submitted(s.rec_ticket);vkrec::check_err();   // [ETERNAL record-thread] its SUBMIT packet ran (0: submitted directly); a failed SUBMIT still publishes its ticket, so the error is checked here too instead of waiting 10 s on a fence that was never submitted
      VK(vkWaitForFences(cfg.device,1,&s.fence,VK_TRUE,std::max<uint64_t>(cfg.fence_timeout_ns,10000000000ull)));
@@ -1647,7 +1671,7 @@ void retire_slot(Slot &s){
         if(complete)span_us=double((last-first)&mask)*per;
         xbg_logf("NVN GPASS frame=%llu slot=%u ring=%u summary recorded=%zu complete=%zu skipped=%u queries=%u result=%d pass_us=%.0f compute_us=%.0f span_us=%.0f",(unsigned long long)s.prof_frame,s.prof_slot,unsigned(&s-slots),s.prof_recs.size(),complete,s.prof_skipped,s.prof_used,int(status),pass_us,compute_us,span_us);
     }
-    if(s.timestamps){uint64_t t[2]{};const bool tok=vkGetQueryPoolResults(cfg.device,s.timestamps,0,2,sizeof(t),t,8,VK_QUERY_RESULT_64_BIT)==VK_SUCCESS;
+    if(s.timestamps){uint64_t t[2]{};const bool tok=pre && pre->t2_read?(memcpy(t,pre->t2,sizeof t),pre->t2_ok):vkGetQueryPoolResults(cfg.device,s.timestamps,0,2,sizeof(t),t,8,VK_QUERY_RESULT_64_BIT)==VK_SUCCESS;
         if(tsbusy::enabled){const uint64_t m=timestamp_bits<64?(uint64_t(1)<<timestamp_bits)-1:~0ull;tsbusy::slot(t[0]&m,t[1]&m,tok);
             if(tsbusy::slots_seen%1800==0 && tsbusy::slots_seen){const double ms=properties.limits.timestampPeriod*1e-6;xbg_logf("NVN DRS busy clock: last 1800 slots busy %.1f ms, idle gaps between submissions %.1f ms (%.0f%% of the raw span), clock restarts %llu, ReportValue+timestamp reports %llu",double(tsbusy::busy_win)*ms,double(tsbusy::gap_ticks)*ms,tsbusy::busy_win+tsbusy::gap_ticks?100.0*double(tsbusy::gap_ticks)/double(tsbusy::busy_win+tsbusy::gap_ticks):0.0,(unsigned long long)tsbusy::rebases,(unsigned long long)report_values);report_values=0;tsbusy::busy_win=tsbusy::gap_ticks=0;}}
         if(tok && t[1]>=t[0]){uint64_t mask=timestamp_bits<64?(uint64_t(1)<<timestamp_bits)-1:~0ull;const uint64_t ns=uint64_t(double((t[1]-t[0])&mask)*properties.limits.timestampPeriod);perf.gpu_ns+=ns;++perf.gpu_samples;hud::gpu_add(s.hud_frame,ns);if(chunk::diag)chunk::gpu_span(s.serial,t[0],t[1]);}else if(chunk::diag)chunk::gpu_span(s.serial,0,0);}
@@ -1655,18 +1679,30 @@ void retire_slot(Slot &s){
     CPU_SCOPE(Cleanup);uint64_t c0=timing_clock();
     cthread::Hold chold(&s);   // [ETERNAL nx2a] DM_GFX_COMPLETION_THREAD: the copies it has not made are taken here, and it waits while this retire applies writebacks (submission order)
     // One readback per occlusion pool (the fence has signalled, so every used query is available).
-    {static std::vector<uint64_t> results;size_t used=s.occlusion_used;results.assign(used,0);
+    static PreRetire inline_pre;if(!pre && (cpu_fix()&4)){pre_read(s,inline_pre,false);pre=&inline_pre;}   // [ETERNAL cpu] DM_GFX_CPU_FIX 0x4
+    {static std::vector<uint64_t> results;size_t used=s.occlusion_used;const uint64_t *res=nullptr;
+     if(pre && pre->occ.size()==used)res=pre->occ.data();   // [ETERNAL cpu] read by pre_read (dm-complete or inline)
+     else{results.assign(used,0);
      if(s.query_copied==used && used){s.query_results.invalidate();memcpy(results.data(),s.query_results.mapped,used*8);}
      else for(size_t i=0;i*256<used;i++){uint32_t n=uint32_t(std::min<size_t>(256,used-i*256));if(vkGetQueryPoolResults(cfg.device,s.occlusion_pools[i],0,n,n*sizeof(uint64_t),results.data()+i*256,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT)!=VK_SUCCESS)for(uint32_t k=0;k<n;k++)results[i*256+k]=0;}
+     res=results.data();}
      s.query_copied=0;
-     for(size_t i=0;i<s.query_refs.size();i++){auto e=epochs.find(s.query_refs[i].first);if(e==epochs.end())continue;uint64_t a=s.query_refs[i].second;
-         if(a>=e->second.base && a<e->second.size()){auto &q=e->second.q[a-e->second.base];q.value=i<used?results[i]:0;q.known=true;}}
+     uint64_t last_e=UINT64_MAX;EpochState *last_es=nullptr;   // [ETERNAL cpu] with pre: the refs of a slot are nearly all of one epoch, one map lookup for a run
+     for(size_t i=0;i<s.query_refs.size();i++){EpochState *es;
+         if(pre && s.query_refs[i].first==last_e)es=last_es;else{auto e=epochs.find(s.query_refs[i].first);es=e==epochs.end()?nullptr:&e->second;last_e=s.query_refs[i].first;last_es=es;}
+         if(!es)continue;uint64_t a=s.query_refs[i].second;
+         if(a>=es->base && a<es->size()){auto &q=es->q[a-es->base];q.value=i<used?res[i]:0;q.known=true;}}
      s.query_refs.clear();for(auto &e:epochs)e.second.advance_known();}
-    for(auto &r:pending_reports)if(r.slot==&s && !r.ts_known){uint64_t v=0;if(vkGetQueryPoolResults(cfg.device,r.ts,r.ts_index,1,sizeof(v),&v,sizeof(v),VK_QUERY_RESULT_64_BIT)==VK_SUCCESS)r.ts_value=v;
-        if(tsbusy::enabled){const uint64_t m=timestamp_bits<64?(uint64_t(1)<<timestamp_bits)-1:~0ull;r.ts_value=tsbusy::map(r.ts_value&m);}r.ts_known=true;}
+    {size_t pk=0;
+    for(auto &r:pending_reports)if(r.slot==&s && !r.ts_known){uint64_t v=0;bool got=false;
+        if(pre){if(pk>=s.timestamp_pools.size() || s.timestamp_pools[pk]!=r.ts){pk=0;while(pk<s.timestamp_pools.size() && s.timestamp_pools[pk]!=r.ts)++pk;}   // [ETERNAL cpu] the pool's bulk read
+            if(pk<pre->ts_ok.size() && pre->ts_ok[pk] && r.ts_index<64){r.ts_value=pre->ts[pk*64+r.ts_index];got=true;}}
+        if(!got && vkGetQueryPoolResults(cfg.device,r.ts,r.ts_index,1,sizeof(v),&v,sizeof(v),VK_QUERY_RESULT_64_BIT)==VK_SUCCESS)r.ts_value=v;
+        if(tsbusy::enabled){const uint64_t m=timestamp_bits<64?(uint64_t(1)<<timestamp_bits)-1:~0ull;r.ts_value=tsbusy::map(r.ts_value&m);}r.ts_known=true;}}
     s.occlusion_used=0;s.timestamp_used=0;uint64_t c1=timing_clock();
-    if(!resolving_pending){resolve_slot_writebacks(&s);resolve_known_reports();
-        bool waiting=false;for(auto &r:pending_reports)if(r.slot==&s)waiting=true;if(!waiting)publish_completed(std::max(completed.load(),s.covers));}
+    if(!resolving_pending){resolve_slot_writebacks(&s);const uint64_t cw=timing_clock();resolve_known_reports();const uint64_t cr=timing_clock();
+        bool waiting=false;for(auto &r:pending_reports)if(r.slot==&s)waiting=true;if(!waiting)publish_completed(std::max(completed.load(),s.covers));
+        cleanup_sub_ns[0]+=cw-c1;cleanup_sub_ns[1]+=cr-cw;cleanup_sub_ns[2]+=timing_clock()-cr;}
     uint64_t c2=timing_clock();while(s.waiters.n.load())std::this_thread::yield();VK(vkResetFences(cfg.device,1,&s.fence));   // 栅栏已发信号，等待者马上返回 | the fence has signalled, so waiters return at once
     for(auto &f:s.framebuffers)vkDestroyFramebuffer(cfg.device,f.second,nullptr);s.framebuffers.clear();
     for(auto &v:s.texel_views)vkDestroyBufferView(cfg.device,v.second,nullptr);s.texel_views.clear();
@@ -1962,7 +1998,7 @@ void perf_frame(){
     xbg_logf("NVN PERF uniform_trimmed_bindings=%llu snap_mb_per_frame other=%.2f vertex=%.2f index=%.2f storage=%.2f texel=%.2f uniform=%.2f requested vertex=%.2f index=%.2f storage=%.2f",(unsigned long long)uniform_trimmed.load(),snap_site_bytes[0]/1048576.0/f,snap_site_bytes[1]/1048576.0/f,snap_site_bytes[2]/1048576.0/f,snap_site_bytes[3]/1048576.0/f,snap_site_bytes[4]/1048576.0/f,snap_site_bytes[5]/1048576.0/f,snap_site_req[1]/1048576.0/f,snap_site_req[2]/1048576.0/f,snap_site_req[3]/1048576.0/f);for(auto &b:snap_site_bytes)b=0;for(auto &b:snap_site_req)b=0;
     xbg_logf("NVN PERF quad_rewrites=%llu warp_rewrites=%llu ldc_folds=%llu temps_forwarded=%llu nan_minmax=%llu",(unsigned long long)quad_rewrites.load(std::memory_order_relaxed),(unsigned long long)warp_rewrites.load(std::memory_order_relaxed),(unsigned long long)ldc_folds.load(std::memory_order_relaxed),(unsigned long long)temps_forwarded.load(std::memory_order_relaxed),(unsigned long long)nan_minmax_swaps.load(std::memory_order_relaxed));
     xbg_logf("NVN PERF gpu-ports ldc_canon=%llu canon_merges=%llu f2i_notrunc=%llu psize_modules=%llu nan_sat_kept=%llu lazy_clear folded=%.2f flushed=%.2f appended=%.2f clear_attachments=%.2f",(unsigned long long)gp_canon.load(std::memory_order_relaxed),(unsigned long long)gp_canon_merges.load(std::memory_order_relaxed),(unsigned long long)gp_f2i.load(std::memory_order_relaxed),(unsigned long long)gp_psize.load(std::memory_order_relaxed),(unsigned long long)gp_nan_sat_kept.load(std::memory_order_relaxed),gp_lazy_folded/f,gp_lazy_flushed/f,gp_lazy_appended/f,gp_clear_att/f);gp_lazy_folded=gp_lazy_flushed=gp_lazy_appended=gp_clear_att=0;
-    xbg_logf("NVN PERF snapfront front_hits=%.1f map_hits=%.1f invalidations=%.1f erased=%.1f fast_skips=%.1f",snap_front_hits/f,snap_map_hits/f,snap_invalidations/f,snap_invalidated/f,snap_fast_skips/f);snap_fast_skips=0;zc::miss_report(f);bda::report(f);zcv::report(f);
+    xbg_logf("NVN PERF snapfront front_hits=%.1f map_hits=%.1f invalidations=%.1f erased=%.1f fast_skips=%.1f walked=%.1f big_checks=%.1f",snap_front_hits/f,snap_map_hits/f,snap_invalidations/f,snap_invalidated/f,snap_fast_skips/f,snap_inval_walk/f,snap_inval_big/f);snap_fast_skips=0;snap_inval_walk=snap_inval_big=0;/* [ETERNAL cpu] walked / big_checks: DM_GFX_CPU_FIX 0x1 */zc::miss_report(f);bda::report(f);zcv::report(f);
     if(snap_trim_mode() || snap_front_mode()){xbg_logf("NVN PERF snap-trim mode=%d trimmed_binds=%.1f saved_mb=%.2f untrimmed_binds=%.1f index_scans=%.1f scanned_kidx=%.1f | front mode=%d early_hits=%.1f sub_views=%.1f sub_mb=%.2f",snap_trim_mode(),snap_trim_binds/f,snap_trim_saved/1048576.0/f,snap_trim_full/f,snap_trim_scans/f,snap_trim_scan_idx/1000.0/f,snap_front_mode(),snap_front_early/f,snap_sub_views/f,snap_sub_bytes/1048576.0/f);snap_trim_binds=snap_trim_saved=snap_trim_full=snap_trim_scans=snap_trim_scan_idx=snap_front_early=snap_sub_views=snap_sub_bytes=0;}xbg_logf("NVN PERF textures bc_native=%llu bc_decoded=%llu live_images=%.1fMB bc_images=%.1fMB bc_payload=%.1fMB",(unsigned long long)native_bc_images,(unsigned long long)decoded_bc_images,image_bytes_live/1048576.0,bc_image_bytes_live/1048576.0,bc_data_bytes_live/1048576.0);snap_front_hits=snap_map_hits=snap_invalidations=snap_invalidated=0;
     if(bright::enabled){xbg_logf("NVN PERF bright applied=%.2f k=%.2f",bright::applied/f,bright::last_k);bright::applied=0;}
     if(holes_dx::pre || holes_dx::eq || holes_dx::a2c || holes_dx::restart_list || holes_dx::byp_over){using namespace holes_dx;xbg_logf("NVN PERF holes pre=%.1f eq=%.1f eq_nomatch=%.1f[mode=%.1f cull=%.1f front=%.1f bias=%.1f clamp=%.1f discard=%.1f bounds=%.1f vp=%.1f sc=%.1f nopre=%.1f] a2c=%.1f a2c_off=%.1f restart_list=%.1f bypass_overwrite=%.1f diff=%.1f nontrivial=%.1f extra_lists=%.1f inst_replay=%.1f eq_bias=%.1f",pre/f,eq/f,eq_nomatch/f,nomatch_field[0]/f,nomatch_field[1]/f,nomatch_field[2]/f,nomatch_field[3]/f,nomatch_field[4]/f,nomatch_field[5]/f,nomatch_field[6]/f,nomatch_field[7]/f,nomatch_field[8]/f,nomatch_field[9]/f,a2c/f,a2c_off/f,restart_list/f,byp_over/f,byp_over_diff/f,byp_nontriv/f,byp_extra/f,byp_inst/f,eq_bias/f);pre=eq=eq_nomatch=a2c=a2c_off=restart_list=byp_over=byp_over_diff=byp_nontriv=byp_extra=byp_inst=eq_bias=0;memset(nomatch_field,0,sizeof nomatch_field);}
@@ -2016,7 +2052,7 @@ void perf_frame(){
      if(at<int(sizeof(line))-24)at+=snprintf(line+at,sizeof(line)-at," depth_idle=%.1f",depth_idle_passes/f);
      xbg_logf("%s",line);for(int i=0;i<64;i++)pass_end_by[i]=barrier_by[i]=0;depth_idle_passes=0;}
     cthread::report(f);   // [ETERNAL nx2a] DM_GFX_COMPLETION_THREAD
-    xbg_logf("NVN PERF cleanup_ms_per_frame queries=%.2f writebacks=%.2f(%.1fMB) views=%.2f retire=%.2f arena_pools=%.2f",cleanup_ns[0]/1e6/f,cleanup_ns[1]/1e6/f,writeback_bytes/1048576.0/f,cleanup_ns[2]/1e6/f,cleanup_ns[3]/1e6/f,cleanup_ns[4]/1e6/f);for(auto &c:cleanup_ns)c=0;writeback_bytes=0;
+    xbg_logf("NVN PERF cleanup_ms_per_frame queries=%.2f writebacks=%.2f(%.1fMB) views=%.2f retire=%.2f arena_pools=%.2f | writebacks: slot_wb=%.2f reports=%.2f publish=%.2f",cleanup_ns[0]/1e6/f,cleanup_ns[1]/1e6/f,writeback_bytes/1048576.0/f,cleanup_ns[2]/1e6/f,cleanup_ns[3]/1e6/f,cleanup_ns[4]/1e6/f,cleanup_sub_ns[0]/1e6/f,cleanup_sub_ns[1]/1e6/f,cleanup_sub_ns[2]/1e6/f);for(auto &c:cleanup_ns)c=0;for(auto &c:cleanup_sub_ns)c=0;writeback_bytes=0;   // [ETERNAL cpu] | split
     xbg_logf("NVN PERF xview views=%.2f races=%.2f guarded=%.2f guarded_kb=%.1f",xviews/f,xview_races/f,xview_guarded/f,xview_guarded_bytes/1024.0/f);xviews=xview_races=xview_guarded=xview_guarded_bytes=0;
     {if(regwait_calls.load()){xbg_logf("NVN PERF regwait calls=%.1f blocked=%.1f deferred=%.1f wait_ms=%.3f (per frame; game-thread registrations waiting for the translation thread)",regwait_calls.load()/f,regwait_blocked.load()/f,regwait_deferred.load()/f,regwait_ns.load()/f/1e6);regwait_calls=0;regwait_blocked=0;regwait_ns=0;regwait_deferred=0;}}
     if(uploads_prologue || uploads_inpass || upl_check_n){xbg_logf("NVN PERF uploads window prologue=%llu inpass=%llu broke_pass=%llu full=%llu full_MB=%.2f cpu_ms_per_frame full=%.2f partial=%.2f checks=%.2f (%.1f/frame)",(unsigned long long)uploads_prologue,(unsigned long long)uploads_inpass,(unsigned long long)uploads_broke_pass,(unsigned long long)upl_full_n,upl_full_bytes/1048576.0,upl_full_ns/f/1e6,upl_part_ns/f/1e6,upl_check_ns/f/1e6,upl_check_n/f);uploads_prologue=uploads_inpass=uploads_broke_pass=0;upl_full_ns=upl_full_bytes=upl_full_n=upl_part_ns=upl_check_ns=upl_check_n=0;}
@@ -2267,6 +2303,17 @@ bool snap_fast_on(){static const bool v=[]{
     bool on=false;
 #endif
     xbg_logf("NVN snapshot fast paths=%d (DM_GFX_SNAP_FAST: invalidate page index, vcache auto-off, uniform extent literal fix)",int(on));return on;}();return v;}
+// [ETERNAL cpu] DM_GFX_CPU_FIX (default 0, boot; bits): CPU waste in the translator found by reading, each bit independent, rendering unchanged.
+//  0x1 snapshot_invalidate scans each snapshot map from address - (longest SMALL snapshot, < 64 KB) instead of address - (longest snapshot of the
+//      submission): one 20 MB storage view made every CPU write (uniform updates, writebacks, reports, events) walk every map entry of the 20 MB below
+//      it. Snapshots >= 64 KB are kept in a per-map list (256; past that the old scan) and checked one by one; the snapshot page index takes 256 big
+//      ranges instead of 48 before it gives up ("all"). NVN PERF snapfront walked= (map entries visited per frame) shows the effect.
+//  0x2 the GS-cull key test of a draw (gscull_key: mutex + std::string hash per indexed draw with a geometry shader) is cached on the Shader,
+//      revalidated when a new GS-cull key is registered.
+//  0x4 retire_slot: one vkGetQueryPoolResults per timestamp pool of the slot instead of one per counter report (~1400 reports a frame), and the
+//      occlusion results go to their epochs through a cached map lookup (the refs of a slot are nearly all one epoch).
+int cpu_fix(){static const int v=[]{const char *e=getenv("DM_GFX_CPU_FIX");const int x=e && *e?int(strtol(e,nullptr,0)):0;
+    xbg_logf("NVN DM_GFX_CPU_FIX=%#x (0x1 snapshot invalidation bounded by small snapshots, 0x2 GS-cull key cached per shader, 0x4 bulk report timestamps at retire)",unsigned(x));return x;}();return v;}
 struct SnapArena{
     static constexpr size_t chunk_bytes=256*1024;std::vector<uint8_t*> chunks;size_t chunk=0,used=0;
     void *alloc(size_t n){n=(n+15)&~size_t(15);need(n<=chunk_bytes,"Snapshot map node too large");
@@ -2286,12 +2333,12 @@ using SnapMapBase=std::map<std::pair<uint64_t,uint64_t>,Buffer,std::less<std::pa
 // touches none. Hashed page bits (a collision only sends the write down the old scan), snapshots over 64 pages are kept as ranges
 // (more than 48 of them: always scan). Emplace marks the key's range, which is also the range the invalidation compares.
 struct SnapIndex{
-    static constexpr unsigned bits=1u<<16,max_big=48;static constexpr uint64_t small_pages=64;
+    static constexpr unsigned bits=1u<<16,max_big=256;static constexpr uint64_t small_pages=64;   // [ETERNAL cpu] max_big: 48 used (256 with DM_GFX_CPU_FIX 0x1)
     uint64_t words[bits/64];struct R{uint64_t lo,hi;} big[max_big];unsigned nbig;bool all;
     void clear(){memset(words,0,sizeof words);nbig=0;all=false;}
     static unsigned h(uint64_t pg){return unsigned((pg*0x9E3779B97F4A7C15ull)>>48);}
     void mark(uint64_t a,uint64_t n){uint64_t p0=a>>12,p1=(a+(n?n-1:0))>>12;
-        if(p1-p0>=small_pages){if(nbig<max_big)big[nbig++]={a,a+n};else all=true;return;}
+        if(p1-p0>=small_pages){if(nbig<((cpu_fix()&1)?max_big:48u))big[nbig++]={a,a+n};else all=true;return;}
         for(uint64_t p=p0;p<=p1;p++){unsigned x=h(p);words[x>>6]|=1ull<<(x&63);}}
     bool may_overlap(uint64_t a,uint64_t n)const{
         if(all || !n || a+n<a)return true;
@@ -2302,7 +2349,13 @@ struct SnapIndex{
 };
 SnapIndex snap_index;uint64_t snap_fast_skips=0;
 struct SnapMap:SnapMapBase{
-    template<class V> auto emplace(const std::pair<uint64_t,uint64_t> &k,V &&v){if(snap_fast_on())snap_index.mark(k.first,k.second);return SnapMapBase::emplace(k,std::forward<V>(v));}
+    // [ETERNAL cpu] DM_GFX_CPU_FIX 0x1: small_max = longest key under big_bytes, bigk = the keys of big_bytes or more (bounds big_lo..big_hi), max_all = longest key
+    static constexpr unsigned max_big=256;static constexpr uint64_t big_bytes=64*1024;
+    uint64_t small_max=0,max_all=0,big_lo=UINT64_MAX,big_hi=0;unsigned nbig=0;bool big_over=false;std::pair<uint64_t,uint64_t> bigk[max_big];
+    template<class V> auto emplace(const std::pair<uint64_t,uint64_t> &k,V &&v){if(snap_fast_on())snap_index.mark(k.first,k.second);
+        if(cpu_fix()&1){max_all=std::max(max_all,k.second);if(k.second<big_bytes)small_max=std::max(small_max,k.second);
+            else if(nbig<max_big){bigk[nbig++]=k;big_lo=std::min(big_lo,k.first);big_hi=std::max(big_hi,k.first+k.second);}else big_over=true;}
+        return SnapMapBase::emplace(k,std::forward<V>(v));}
 };
 static_assert(std::is_trivially_destructible<Buffer>::value,"snapshot_reset skips the map nodes' destructors");
 SnapMap &snapshots=*new SnapMap(),&uniform_snapshots=*new SnapMap();
@@ -2323,9 +2376,15 @@ void snapshot_invalidate(uint64_t address,uint64_t bytes){
     if(address<texel_hi && address+bytes>texel_lo)texel_touch(address,bytes);
     if(snap_fast_on() && !snap_index.may_overlap(address,bytes)){++snap_fast_skips;return;}   // [ETERNAL] no snapshot of this submission on these pages
     uint64_t lo=address>snapshot_maxlen?address-snapshot_maxlen:0;int which=0;
+    const bool fix=cpu_fix()&1;
     for(auto *m:{&snapshots,&uniform_snapshots}){
-        for(auto it=m->lower_bound({lo,0});it!=m->end() && it->first.first<address+bytes;){uint64_t b=it->first.first,n=it->first.second,e=b+n;
+        // [ETERNAL cpu] DM_GFX_CPU_FIX 0x1: a key starting below address - small_max that reaches address is >= 64 KB, so it is in bigk (unless the list overflowed)
+        const uint64_t span=fix?(m->big_over?m->max_all:m->small_max):snapshot_maxlen,lo2=fix?(address>span?address-span:0):lo;
+        for(auto it=m->lower_bound({lo2,0});it!=m->end() && it->first.first<address+bytes;){uint64_t b=it->first.first,n=it->first.second,e=b+n;++snap_inval_walk;
             if(address<e && address+bytes>b){SnapFront &f=snap_front_for(which,b,n);if(f.address==b && f.bytes==n)f.epoch=0;++snap_invalidated;it=m->erase(it);}else ++it;}
+        if(fix && !m->big_over && m->nbig && address<m->big_hi && address+bytes>m->big_lo)
+            for(unsigned i=0;i<m->nbig;i++){const auto k=m->bigk[i];if(k.first>=lo2 || !(address<k.first+k.second && address+bytes>k.first))continue;++snap_inval_big;
+                auto it=m->find(k);if(it==m->end())continue;SnapFront &f=snap_front_for(which,k.first,k.second);if(f.address==k.first && f.bytes==k.second)f.epoch=0;++snap_invalidated;m->erase(it);}
         ++which;}
 }
 // GPU-resident view of a guest range whose newest content is a pending
@@ -3893,9 +3952,11 @@ inline bool wb_direct(const PendingWriteback &w){return uintptr_t(w.buffer.mappe
 //    DM_GFX_SSBO_FIX's diff writeback (it compares against a shadow at the retire); BDA in-place writebacks need no copy;
 //  - the slot's readback arena is only reset after its retire, when no item of it is left waiting; the thread waits on the fence as a counted waiter
 //    (Slot::waiters), so the retire never resets a fence it still waits on.
-struct CJob{Slot *slot=nullptr;VkFence fence{};uint64_t ticket=0;std::vector<std::shared_ptr<cthread::Item>> items;std::atomic<bool> retired{false};};
+struct CJob{Slot *slot=nullptr;VkFence fence{};uint64_t ticket=0;std::vector<std::shared_ptr<cthread::Item>> items;std::atomic<bool> retired{false};
+    std::atomic<int> pre_st{0};PreRetire pre;};   // [ETERNAL cpu] DM_GFX_RETIRE_THREAD: pre_st 0 free, 1 dm-complete reading, 2 read, 3 the retire reads itself (see retire_slot)
 namespace cthread {
-int mode=0;struct Item{uint64_t addr,bytes;Buffer src;int st=0;};   // st under apply_mu: 0 waiting, 1 copied by the thread, 2 taken by the translation thread
+int mode=0;bool rt_mode=false;std::atomic<uint64_t> rt_done{0},rt_ns{0};uint64_t rt_used=0,rt_inline=0,rt_waits=0,rt_wait_ns=0,rt_jobs=0;   // [ETERNAL cpu] DM_GFX_RETIRE_THREAD
+struct Item{uint64_t addr,bytes;Buffer src;int st=0;};   // st under apply_mu: 0 waiting, 1 copied by the thread, 2 taken by the translation thread
 std::mutex mu;std::recursive_mutex apply_mu;std::condition_variable cv;std::deque<std::shared_ptr<CJob>> q;std::thread *th=nullptr;bool stop=false;
 std::atomic<uint64_t> copied_items{0},copied_bytes{0},copy_ns{0},skipped_jobs{0};uint64_t jobs=0,items_n=0,taken=0,blocked_img=0,hold_waits=0,hold_wait_ns=0;   // NVN PERF cthread
 void run(){
@@ -3907,12 +3968,16 @@ void run(){
         while(r==VK_TIMEOUT && !j->retired.load(std::memory_order_seq_cst)){r=vkWaitForFences(cfg.device,1,&j->fence,VK_TRUE,20000000ull);std::lock_guard<std::mutex> l(mu);if(stop)break;}
         s.waiters.n.fetch_sub(1,std::memory_order_seq_cst);
         if(r!=VK_SUCCESS){++skipped_jobs;continue;}   // a device error or a retire that took everything: the translation thread applies them
-        std::lock_guard<std::recursive_mutex> g(apply_mu);const uint64_t t0=timing_clock();
+        if(!j->items.empty()){std::lock_guard<std::recursive_mutex> g(apply_mu);const uint64_t t0=timing_clock();
         for(auto &it:j->items){if(it->st)continue;it->src.invalidate();memcpy(reinterpret_cast<void*>(uintptr_t(it->addr)),it->src.mapped,size_t(it->bytes));it->st=1;++copied_items;copied_bytes+=it->bytes;}
         copy_ns+=timing_clock()-t0;}
+        if(rt_mode){int z=0;if(j->pre_st.compare_exchange_strong(z,1,std::memory_order_acq_rel)){const uint64_t t0=timing_clock();pre_read(s,j->pre,true);   // [ETERNAL cpu] DM_GFX_RETIRE_THREAD
+            rt_ns.fetch_add(timing_clock()-t0,std::memory_order_relaxed);rt_done.fetch_add(1,std::memory_order_relaxed);j->pre_st.store(2,std::memory_order_release);}}}
 }
 bool on(){return mode>0 && th;}
 void start(){const char *e=getenv("DM_GFX_COMPLETION_THREAD");mode=e && *e?atoi(e):0;
+    {const char *r=getenv("DM_GFX_RETIRE_THREAD");const bool want=r && atoi(r)!=0;rt_mode=want && mode>0;
+     if(want)xbg_logf("NVN retire thread DM_GFX_RETIRE_THREAD=1: %s",rt_mode?"slot-local retire reads (queries, timestamps, framebuffers, texel views, set cache) on dm-complete":"OFF, needs DM_GFX_COMPLETION_THREAD>0");}
     if(mode>0 && !th){stop=false;th=new std::thread(run);}
     xbg_logf("NVN completion thread DM_GFX_COMPLETION_THREAD=%d (storage writebacks copied into guest memory off the translation thread as their slot fence signals)",mode);}
 void shutdown(){if(!th)return;{std::lock_guard<std::mutex> l(mu);stop=true;}cv.notify_all();th->join();delete th;th=nullptr;q.clear();}
@@ -3921,10 +3986,12 @@ void enqueue(Slot &s){
 #ifdef DM_GAME_ETERNAL
     if(ssbofix::mode()&2)return;
 #endif
-    if(!pending_image_writebacks.empty()){++blocked_img;return;}
+    if(!pending_image_writebacks.empty()){++blocked_img;if(!rt_mode)return;}
     auto j=std::make_shared<CJob>();j->slot=&s;j->fence=s.fence;
+    if(pending_image_writebacks.empty())   // [ETERNAL cpu] DM_GFX_RETIRE_THREAD: a job without copies still does the slot's retire reads
     for(auto &w:pending_writebacks)if(w.slot==&s && !wb_direct(w) && w.bytes){auto it=std::make_shared<Item>();it->addr=w.addr;it->bytes=w.bytes;it->src=w.buffer;w.pre=it;j->items.push_back(it);}
-    if(j->items.empty())return;
+    if(j->items.empty() && !rt_mode)return;
+    if(rt_mode)++rt_jobs;
     j->ticket=s.rec_ticket;   // set by the submit just before (0: submitted directly)
     ++jobs;items_n+=j->items.size();s.cjob=j;{std::lock_guard<std::mutex> l(mu);q.push_back(j);}cv.notify_one();
 }
@@ -3933,9 +4000,19 @@ Hold::Hold(Slot *s):on(cthread::on()){
     if(!apply_mu.try_lock()){apply_mu.lock();++hold_waits;hold_wait_ns+=timing_clock()-t0;}
     if(s && s->cjob){for(auto &it:s->cjob->items)if(!it->st){it->st=2;++taken;}s->cjob->retired.store(true,std::memory_order_seq_cst);s->cjob.reset();}}
 Hold::~Hold(){if(on)apply_mu.unlock();}
+}
+PreRetire *retire_pre_take(Slot &s,std::shared_ptr<CJob> &keep){
+    if(!cthread::rt_mode || !cthread::on() || !s.cjob)return nullptr;keep=s.cjob;int z=0;
+    if(keep->pre_st.compare_exchange_strong(z,3,std::memory_order_acq_rel)){++cthread::rt_inline;return nullptr;}   // dm-complete has not started on it: this retire reads itself
+    if(z==1){const uint64_t t0=timing_clock();while(keep->pre_st.load(std::memory_order_acquire)==1)std::this_thread::yield();cthread::rt_wait_ns+=timing_clock()-t0;++cthread::rt_waits;}
+    if(keep->pre_st.load(std::memory_order_acquire)!=2)return nullptr;
+    ++cthread::rt_used;return &keep->pre;}
+namespace cthread {
 void report(double f){if(!on())return;
     xbg_logf("NVN PERF cthread jobs=%.2f items=%.1f copied=%.1f/%.2fMB copy_ms=%.3f taken_by_retire=%.1f skipped_jobs=%.2f blocked_by_image_wb=%.2f retire_waits=%.2f/%.3fms (per frame)",
         jobs/f,items_n/f,copied_items.load()/f,copied_bytes.load()/1048576.0/f,copy_ns.load()/1e6/f,taken/f,skipped_jobs.load()/f,blocked_img/f,hold_waits/f,hold_wait_ns/1e6/f);
+    if(rt_mode){xbg_logf("NVN PERF cthread-rt jobs=%.2f rt_read=%.2f rt_used=%.2f rt_inline=%.2f rt_waits=%.2f/%.3fms rt_read_ms=%.3f (DM_GFX_RETIRE_THREAD, per frame)",
+        rt_jobs/f,rt_done.load()/f,rt_used/f,rt_inline/f,rt_waits/f,rt_wait_ns/1e6/f,rt_ns.load()/1e6/f);rt_jobs=rt_used=rt_inline=rt_waits=rt_wait_ns=0;rt_done=0;rt_ns=0;}   // [ETERNAL cpu]
     jobs=items_n=taken=blocked_img=hold_waits=hold_wait_ns=0;copied_items=0;copied_bytes=0;copy_ns=0;skipped_jobs=0;}
 }
 // wb_apply: was this writeback copied by the completion thread already? (decided: its slot retired, so no item of it is waiting any more)
@@ -4976,7 +5053,7 @@ const RegisteredTexture *dim_check(const xbg_shader_binding &b,const RegisteredT
 /* SHA-256 over the original NVN 0x880-byte control segment. */
 std::string control_key(const void *data){char key[17];need(xbg_shader_control_key(data,key)==0,"Missing shader control segment");return key;}
 struct StageLayout;   // [ETERNAL stagesets2]
-struct Shader {std::string key;mutable uint64_t k64=0;uint32_t stage;   /* k64: [ETERNAL nx2b] the key as a number (shader_k64: crumbs, DM_GFX_SKIP_KEYS) */VkShaderModule module{},module_np{};   // [ETERNAL gpu-ports] module_np: vertex stage without the gl_PointSize store (DM_GFX_NO_PSIZE)
+struct Shader {std::string key;mutable uint64_t k64=0,gsck_gen=0;mutable bool gsck=false;uint32_t stage;   /* gsck: [ETERNAL cpu] DM_GFX_CPU_FIX 0x2 cached gscull_key(key) at gscull_keys_gen gsck_gen */   /* k64: [ETERNAL nx2b] the key as a number (shader_k64: crumbs, DM_GFX_SKIP_KEYS) */VkShaderModule module{},module_np{};   // [ETERNAL gpu-ports] module_np: vertex stage without the gl_PointSize store (DM_GFX_NO_PSIZE)
     std::vector<xbg_shader_binding> bindings;std::vector<uint32_t> inputs,input_classes;std::vector<uint8_t> c1;
     std::set<uint32_t> storage_writes; // Vulkan bindings of storage buffers the SPIR-V may write
     std::vector<std::pair<uint32_t,uint32_t>> image_formats; // [ETERNAL] set-0 storage images: binding -> SPIR-V ImageFormat of the final module (spirv_storage_formats)
@@ -5276,6 +5353,8 @@ std::map<uint64_t,uint64_t> gscull_ranges;uint64_t gscull_checked=0,gscull_bad=0
 // Keys of the culling geometry shaders (shape match), for the argument checks below.
 std::mutex gscull_keys_mutex;std::unordered_set<std::string> gscull_keys;
 bool gscull_key(const std::string &k){std::lock_guard<std::mutex> g(gscull_keys_mutex);return gscull_keys.count(k)!=0;}
+std::atomic<uint64_t> gscull_keys_gen{1};   // [ETERNAL cpu] DM_GFX_CPU_FIX 0x2: bumped (under gscull_keys_mutex) after every key registered
+inline bool gscull_key_of(const Shader *s){if(!(cpu_fix()&2))return gscull_key(s->key);const uint64_t g=gscull_keys_gen.load(std::memory_order_acquire);if(s->gsck_gen!=g){s->gsck=gscull_key(s->key);s->gsck_gen=g;}return s->gsck;}
 inline int gscull_mask(){if(gscull_fix<0){const char *e=getenv("DM_GFX_GSCULL_FIX");gscull_fix=e?int(strtol(e,nullptr,0)):1|32|64;}return gscull_fix;}
 void gscull_rewrite(std::vector<uint32_t> &w,uint32_t stage,const char *key,const char *loader){
     const int mask=gscull_mask();
@@ -5288,7 +5367,7 @@ void gscull_rewrite(std::vector<uint32_t> &w,uint32_t stage,const char *key,cons
     // (xbg_spirv_cas_int_temps). Round 7: with 0x800 applied (log has the carrier lines) holes stayed, this is the last
     // place the index bits ride in a float.
     if(mask&0x1000){size_t k=xbg_spirv_cas_int_temps(w);xbg_logf("NVN GS-cull CAS int temps shader=%s loader=%s retyped=%zu",key,loader,k);}
-    {std::lock_guard<std::mutex> g(gscull_keys_mutex);gscull_keys.insert(key);}
+    {std::lock_guard<std::mutex> g(gscull_keys_mutex);gscull_keys.insert(key);gscull_keys_gen.fetch_add(1,std::memory_order_acq_rel);}
     if(!(mask&(30|0x200))){xbg_logf("NVN GS culling shader=%s loader=%s mask=%#x (no test / identity bits)",key,loader,unsigned(mask));return;}
     uint32_t applied=0;size_t k=(mask&30)?xbg_spirv_gscull_relax(w,uint32_t(mask),&applied):0;if(k)gscull_rewrites.fetch_add(k,std::memory_order_relaxed);
     // 0x200 (diagnostic): identity compaction, slot = 3 * PrimitiveId (xbg_spirv_gscull_identity); meaningful with every test
@@ -8334,7 +8413,7 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute,uint32_t
                 // the index count it appends to with atomics) must start at 0 every frame. 0x100 logs a non-zero start (a stale
                 // count: the game's reset lost, e.g. under an older writeback; the GS then appends past the range -> dropped
                 // triangles, and the draw reads indices beyond it -> garbage triangles); 0x400 forces the start to 0.
-                uint32_t args[5];const bool gs_args=bytes==20 && (gscull_mask()&0x500) && state.shader[3] && gscull_key(state.shader[3]->key);
+                uint32_t args[5];const bool gs_args=bytes==20 && (gscull_mask()&0x500) && state.shader[3] && gscull_key_of(state.shader[3]);
                 if(gs_args){memcpy(args,reinterpret_cast<const void*>(base),20);static uint64_t seen=0,stale=0;++seen;
                     if(args[0]){++stale;static unsigned n=0;if(n++<60)xbg_logf("NVN GS-cull args start count=%u inst=%u first=%u base=%d addr=%#llx (stale %llu of %llu)%s",args[0],args[1],args[2],int32_t(args[3]),(unsigned long long)base,(unsigned long long)stale,(unsigned long long)seen,(gscull_mask()&0x400)?" -> 0":"");}
                     else if((seen&4095)==1)xbg_logf("NVN GS-cull args start ok (stale %llu of %llu)",(unsigned long long)stale,(unsigned long long)seen);
@@ -9419,7 +9498,7 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
             state.rt.n && state.rt.color[0]?(unsigned long long)state.rt.color[0]->serial:0ull,state.rt.n,(unsigned long long)u.address,(unsigned long long)u.size,uw.c_str(),
             (unsigned long long)s0.address,(unsigned long long)s0.size,(unsigned long long)s1.address,(unsigned long long)s1.size,obj,state.shader[3] && s0.address?indlog_words(at,5).c_str():"-",
             state.shader[3] && s0.address?int(overlaps_pending(at,20)):-1);}
-    if(gs_bypass_on() && !gi && indexed && state.shader[3] && gscull_key(state.shader[3]->key)){const NVNbufferRange &u=state.ub[2][1],&s0=state.sb[2][0];
+    if(gs_bypass_on() && !gi && indexed && state.shader[3] && gscull_key_of(state.shader[3])){const NVNbufferRange &u=state.ub[2][1],&s0=state.sb[2][0];
         if(u.address && s0.address && u.size>=8){const uint32_t obj=reinterpret_cast<const uint32_t*>(uintptr_t(u.address))[1]&16383u;
             {const uint64_t fr=stats.presents.load();if(fr!=gs_bypass_frame){if(gs_bypass_clear_req.exchange(false) || gs_bypass.size()>65536){gs_bypass.clear();gs_bypass_more.clear();}gs_bypass_frame=fr;}}   // frame boundary: apply a pending unload clear
             const uint64_t slot=s0.address+uint64_t(obj)*20,rec_now=stats.presents.load(),dser=state.rt.depth?state.rt.depth->serial:0;GsBypassRec &r=gs_bypass[slot];
