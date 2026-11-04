@@ -427,6 +427,7 @@ void wait_resize(){std::unique_lock<std::mutex> lock(window_mutex);window_cv.wai
 extern "C" { int dm_vk_format_list=0; }   // VK_KHR_image_format_list enabled on the device (read by the Vulkan engine)
 extern "C" { int dm_vk_descriptor_indexing=0; }   // [ETERNAL] VK_EXT_descriptor_indexing enabled: partially bound + sampled-image update-after-bind (bindless pools)
 extern "C" { int dm_vk_cond_render=0; }
+extern "C" { int dm_vk_push_desc=0,dm_vk_push_max=0; }   // [P5] VK_KHR_push_descriptor enabled (only with DM_GFX_PUSH_DESC>0) and its maxPushDescriptors (read by the Vulkan engine's namespace pushd)
 extern "C" { int dm_vk_unused_pending=0; }   // [ETERNAL nx2a] descriptorBindingUpdateUnusedWhilePending enabled (only with DM_GFX_PARTS: the bindless mirror is written while earlier parts of its slot run)   // [ETERNAL gpu-sync] VK_EXT_conditional_rendering enabled (only when DM_GFX_COND_RENDER=1; read by the Vulkan engine)
 extern "C" { int dm_vk_bda=0; }   // [ETERNAL] bufferDeviceAddress enabled (VK_KHR_buffer_device_address / core 1.2; only when DM_GFX_BDA=1; read by the Vulkan engine's namespace bda)
 extern "C" { int dm_vk_dmabuf=0; }   // [ETERNAL zcfix] VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf enabled (only when DM_GFX_ZC_EXPORT=1; the engine's zc::xport)
@@ -722,6 +723,14 @@ extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t byte
         if(has){VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};f2.pNext=&have;vkGetPhysicalDeviceFeatures2(physical,&f2);}
         if(has && have.conditionalRendering){dext.push_back(VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME);crf.conditionalRendering=VK_TRUE;crf.pNext=draw.pNext;draw.pNext=&crf;dm_vk_cond_render=1;}
         __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","VK_EXT_conditional_rendering: listed=%d feature=%u -> %s",int(has),unsigned(have.conditionalRendering),dm_vk_cond_render?"enabled":"off");
+    }
+    // [P5] DM_GFX_PUSH_DESC>0: VK_KHR_push_descriptor for the engine's per-draw set 0 (xbg_game.cpp namespace pushd). Off unless asked for.
+    if(const char *pd=getenv("DM_GFX_PUSH_DESC");pd && atoi(pd)>0){
+        bool has=false;for(auto &x:available)if(!strcmp(x.extensionName,VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME))has=true;
+        VkPhysicalDevicePushDescriptorPropertiesKHR pp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR};
+        if(has){VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};p2.pNext=&pp;vkGetPhysicalDeviceProperties2(physical,&p2);}
+        if(has && pp.maxPushDescriptors){dext.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);dm_vk_push_desc=1;dm_vk_push_max=int(pp.maxPushDescriptors);}
+        __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","VK_KHR_push_descriptor: listed=%d maxPushDescriptors=%u -> %s",int(has),unsigned(pp.maxPushDescriptors),dm_vk_push_desc?"enabled":"off");
     }
 #ifdef DM_GAME_ETERNAL
     // [ETERNAL] id Tech 7 shaders index the whole texture / sampler pools: the engine mirrors them in update-after-bind descriptor
