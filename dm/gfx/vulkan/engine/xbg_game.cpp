@@ -41,7 +41,7 @@ extern "C" int xbg_completion_wait_selftest(char *report,size_t bytes);
 #include "xbg_spirv_peep.h"   // [ETERNAL gpu-ports] DM_GFX_F2I_NOTRUNC / DM_GFX_NO_PSIZE (ported from DOOM 2016)
 #include "xbg_spirv_temps.h"
 #include "xbg_spirv_raster.h"
-#include "xbg_spirv_occb.h"   // [ETERNAL occbatch] DM_GFX_OCC_BATCH: batched occlusion proxies
+#include "xbg_spirv_occb.h"   // [ETERNAL occbatch] DM_GFX_OCC_BATCH: counted draws without occlusion queries
 #include "xbg_spirv_gspass.h"
 #include "xbg_spirv_poolidx.h"   // [ETERNAL] bindless residency: pool indices a draw can take
 #include "xbg_spirv_bda.h"   // [ETERNAL] DM_GFX_BDA: UBO-addressed storage buffers as physical pointers (namespace bda)
@@ -1468,7 +1468,7 @@ struct Slot {
     std::map<std::array<uint64_t,4>,VkBufferView> texel_views; // per-frame texel views (same snapshot -> one view)
     Buffer query_results;size_t query_copied=0; // occlusion results copied by the GPU at the end of the frame
     std::vector<std::pair<uint64_t,uint64_t>> query_refs; // (epoch, absolute index) per used occlusion query, in result order
-    std::vector<std::array<uint64_t,3>> occb_refs; // [ETERNAL occbatch] (epoch, absolute index, counter) per batched occlusion proxy recorded in this slot (DM_GFX_OCC_BATCH)
+    std::vector<std::array<uint64_t,3>> occb_refs; // [ETERNAL occbatch] (epoch, absolute index, counter | 1<<32 for verify) per draw counted by the counting FS in this slot (DM_GFX_OCC_BATCH)
     std::unordered_map<std::vector<uint64_t>,VkDescriptorSet,SetKeyHash> set_cache; // identical descriptor contents -> one set per frame
     std::unordered_map<VkDescriptorSetLayout,std::vector<VkDescriptorSet>> spare_sets; // batch-allocated, reset with the pools
     struct PassRec {
@@ -1494,8 +1494,7 @@ struct Slot {
 //    pass: on a tiler a store and a reload of every attachment); 0 = DOOM behaviour.
 // DM_GFX_SLOTS=2 DM_GFX_SUBMIT_CHUNK_US=2000 DM_GFX_CHUNK_MID=0 is the old Eternal behaviour.
 Slot slots[slot_max];unsigned slot_index=0,slot_count=2;
-namespace occb{enum{S_PASS,S_PIPE,S_SET,S_OFFS,S_VIEW,S_DYN,S_FULL,S_OP,S_DRAW,S_END,S_SUBMIT,S_CTL,S_N};   // [ETERNAL occbatch] DM_GFX_OCC_BATCH (defined before draw()); S_*: what ended a batch
-    extern unsigned pending;void flush(int why=S_OP);void slot_begin(unsigned si);void retire(Slot &s);void slot_end(Slot &s);bool keeps(uint32_t op,const uint8_t *p,size_t n);void forget(VkPipeline p);void forget_all();void report(double f);const char *live(int which,long long n);}
+namespace occb{void slot_begin(unsigned si);void retire(Slot &s);void slot_end(Slot &s);void forget(VkPipeline p);void forget_all();void report(double f);const char *live(long long n);extern uint64_t counted_epoch;}   // [ETERNAL occbatch] DM_GFX_OCC_BATCH (defined before draw())
 namespace zcv{VkSemaphore flush(Slot &s);void report(double f);}   // [ETERNAL] DM_GFX_ZC_VIRTUAL, defined after namespace zc
 // ring_slot(k), k < slot_count, in submission order: ring_slot(0) = slots[slot_index], recorded now or reused next (its
 // submission, if still pending, is the oldest); ring_slot(slot_count-1) holds the newest. With 2 slots ring_slot(1) is the
@@ -1679,7 +1678,7 @@ void begin_occlusion_query(VkCommandBuffer cmd,VkQueryPool pool,uint32_t index){
     need(!open_occlusion.cmd,"Nested occlusion query");
     vkrec::CmdBeginQuery(cmd,pool,index,VK_QUERY_CONTROL_PRECISE_BIT);open_occlusion={cmd,pool,index};++occlusion_queries_started;
 }
-void end_open_pass(int line){if(open_pass.cmd){if(occb::pending)occb::flush(occb::S_END);   /* [ETERNAL occbatch] batched proxies of this pass first */if(lazy_pending){if(gsync::clear_outside_try()){open_pass=OpenPass{};return;}lazy_clear_flush();}++pass_end_lines[line];end_occlusion_query();gsync::on_end(open_pass.cmd,open_pass.framebuffer,open_pass.draws,open_pass.depth_attached);vkrec::CmdEndRenderPass(open_pass.cmd);if(open_pass.depth_attached && !open_pass.depth_used){++depth_idle_passes;pass_prof_depth_idle(open_pass.cmd);}pass_prof_end(open_pass.cmd,line);crumbs::mark(open_pass.cmd,crumbs::PASS);open_pass=OpenPass{};++pass_end_by[cur_op<64?cur_op:63];}}
+void end_open_pass(int line){if(open_pass.cmd){if(lazy_pending){if(gsync::clear_outside_try()){open_pass=OpenPass{};return;}lazy_clear_flush();}++pass_end_lines[line];end_occlusion_query();gsync::on_end(open_pass.cmd,open_pass.framebuffer,open_pass.draws,open_pass.depth_attached);vkrec::CmdEndRenderPass(open_pass.cmd);if(open_pass.depth_attached && !open_pass.depth_used){++depth_idle_passes;pass_prof_depth_idle(open_pass.cmd);}pass_prof_end(open_pass.cmd,line);crumbs::mark(open_pass.cmd,crumbs::PASS);open_pass=OpenPass{};++pass_end_by[cur_op<64?cur_op:63];}}
 void full_barrier(VkCommandBuffer cmd){gsync::barrier_note();storage_unbarriered=false;storage_dirty.clear();VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};b.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT;b.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;vkrec::CmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,1,&b,0,nullptr,0,nullptr);barrier_seq=write_seq;++barrier_by[cur_op<64?cur_op:63];}
 struct PerfCounts{size_t pipelines,layouts,samplers,passes,images,host_segments,host_bytes;};
 PerfCounts perf_counts();
@@ -1857,7 +1856,7 @@ void retire_slot(Slot &s){
          if(!es)continue;uint64_t a=s.query_refs[i].second;
          if(a>=es->base && a<es->size()){auto &q=es->q[a-es->base];q.value=i<used?res[i]:0;q.known=true;}}
      s.query_refs.clear();for(auto &e:epochs)e.second.advance_known();}
-    if(!s.occb_refs.empty()){occb::retire(s);for(auto &e:epochs)e.second.advance_known();}   // [ETERNAL occbatch] the batched proxies' counters (DM_GFX_OCC_BATCH)
+    if(!s.occb_refs.empty()){occb::retire(s);for(auto &e:epochs)e.second.advance_known();}   // [ETERNAL occbatch] the counting-FS counters of this slot's counted draws (DM_GFX_OCC_BATCH)
     // [ETERNAL g1] DM_GFX_SAMPLES_TS: a report without a GPU timestamp (ts_mode 1) gets one spread evenly between its neighbours in the slot (the slot's begin, the GPU
     // timestamps recorded around it, the slot's end); a top-of-pipe one (ts_mode 2) never goes below an earlier report of the slot. Bottom-of-pipe values stay as read.
     // [ETERNAL cpu] with pre (DM_GFX_RETIRE_THREAD / CPU_FIX 0x4) a report's own timestamp comes from its pool's bulk read; ts_mode 1 reports have no query (none read)
@@ -1912,7 +1911,7 @@ Slot &recording_slot(){
         bind_cache_reset();if(s.pool){if(s.reset_queued){poolreset::finish(s);s.reset_queued=false;if(s.reset_result==VK_TIMEOUT)xbg_fatalf("The GPU did not finish this slot's work within %llu ms (fence wait timed out), so the device is hung",(unsigned long long)(std::max<uint64_t>(cfg.fence_timeout_ns,10000000000ull)/1000000ull));else VK(s.reset_result);}else VK(vkResetCommandPool(cfg.device,s.pool,0));}else{VK(vkResetCommandBuffer(s.cmd,0));if(s.pro)VK(vkResetCommandBuffer(s.pro,0));for(unsigned i=0;i<s.part_n;i++)VK(vkResetCommandBuffer(s.part_cbs[i],0));for(unsigned i=0;i<s.part_pro_n;i++)VK(vkResetCommandBuffer(s.part_pros[i],0));}
         s.part_n=s.part_pro_n=s.parts_sent=0;vkrec::begin(s.cmd);
         if(s.timestamps){vkrec::CmdResetQueryPool(s.cmd,s.timestamps,0,2);vkrec::CmdWriteTimestamp(s.cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,s.timestamps,0);}
-        s.recording=true;s.ops=0;s.zc_serial=slot_serial;s.occb_refs.clear();occb::slot_begin(slot_index);   // [ETERNAL occbatch] this recording's proxy counters start at 0
+        s.recording=true;s.ops=0;s.zc_serial=slot_serial;s.occb_refs.clear();occb::slot_begin(slot_index);   // [ETERNAL occbatch] this recording's counters start at 0
         const uint64_t frame=stats.presents.load()+1;
         if(pass_prof_enabled && timestamp_bits){
             if(stats.presents.load()>=pass_prof_next && stats.presents.load()<pass_prof_until && pass_prof_frame!=frame){pass_prof_frame=frame;pass_prof_next=stats.presents.load()+pass_prof_period;pass_prof_queries=pass_prof_slots=pass_prof_skipped_slots=0;}
@@ -1964,7 +1963,6 @@ void submit_slots(bool wait){
         xbg_logf("%s",line);}}
     Slot &s=slots[slot_index];
     if(s.recording){
-        if(occb::pending)occb::flush(occb::S_SUBMIT);   // [ETERNAL occbatch] the batch is recorded in its open pass first (end_open_pass below would too)
         if(open_pass.cmd==s.cmd){unsigned saved=cur_op;cur_op=60;end_open_pass();cur_op=saved;}barrier_seq=0;
         occb::slot_end(s);   // [ETERNAL occbatch] FS counter stores -> host reads after the fence
         // Occlusion results: GPU copies them into mapped memory (vkGetQueryPoolResults is slow on this driver).
@@ -6827,7 +6825,7 @@ if(pipe_stats && !pstat_env)pstat_log(out.pipeline);uint64_t dt=timing_clock()-t
         // All prior draws/dispatches waited their fence. This lookup occurs
         // before binding the current pipeline; no retained entry is in flight.
         auto oldest=std::min_element(pipeline_objects.begin(),pipeline_objects.end(),[](const auto &a,const auto &b){return a.second.last_used<b.second.last_used;});
-        {VkPipeline old=oldest->second.pipeline;occb::forget(old);   /* [ETERNAL occbatch] its batched variant goes too */retire_handle([old]{vkDestroyPipeline(cfg.device,old,nullptr);});for(auto f=pipeline_fast.begin();f!=pipeline_fast.end();)if(f->second==old)f=pipeline_fast.erase(f);else ++f;dynst::pod_erase(old);pipe_memo_valid=false;}pipeline_objects.erase(oldest);++pipeline_counts.evictions;
+        {VkPipeline old=oldest->second.pipeline;occb::forget(old);   /* [ETERNAL occbatch] its counting variant goes too */retire_handle([old]{vkDestroyPipeline(cfg.device,old,nullptr);});for(auto f=pipeline_fast.begin();f!=pipeline_fast.end();)if(f->second==old)f=pipeline_fast.erase(f);else ++f;dynst::pod_erase(old);pipe_memo_valid=false;}pipeline_objects.erase(oldest);++pipeline_counts.evictions;
     }
     pipeline_objects.emplace(std::string(bytes),PipelineEntry{out.pipeline,++pipeline_tick});
 }
@@ -10100,281 +10098,145 @@ void gs_bypass_note_miss(bool stale,uint64_t record,const Shader *vs,const Shade
         m.frame=fr;m.n=m.stale=0;m.rec=record;}
     ++m.n;++m.total;if(stale)++m.stale;}
 inline bool gs_bypass_on(){return gs_bypass_mode()>0;}
-// [ETERNAL occbatch] DM_GFX_OCC_BATCH (default 0, live through DM_CTL): counted draws replayed in batches, without occlusion queries.
+// [ETERNAL occbatch] DM_GFX_OCC_BATCH (default 0, live through DM_CTL): counted draws without occlusion queries.
 // What Eternal counts (RE, docs/ETERNAL_CVARS_PERF_2026-11-04.md §2.2): GPU triangle culling. main+0x3313f20 draws every surface packet of
 // the depth pre-pass (prezdraw rpf_gscull: VS 2d648f247a14270d / 5849e49d0ed6efc3 / b68ff29651e9067c ..., no PS, depth written, culling GS
 // dropped here by DM_GFX_GSCULL_BYPASS 3) inside ResetCounter(SAMPLES_PASSED) / ReportCounter(*(0x76a2978)+idx*32); RB_DrawModelSurfaces
 // then draws the packet indirectly under SetRenderEnableConditional on that report (condr: conditions ~2200, ~1700 skipped a heavy frame).
-// So the counted draw is the pre-pass draw itself (it cannot be dropped: its depth is what the shading passes test EQUAL against), and
-// its count only gates the later draw. Each was a draw of its own (offset-only set rebind: the SP_UPDATE_CNTL descriptor invalidation)
-// inside a query of its own (two ZPASS_DONE events, an LRZ / depth-plane rebuild, a CCU invalidate at the pass end) plus a bottom-of-pipe
-// timestamp for its report (a WFI): ~10 us GPU and ~11 us CPU per packet, half of all draws. (Box queries for lights / flares and the
-// per-model queries around shading draws also go through here; with colour written they keep the classic path, fallback "shape".)
-// A draw that is counted (an open SAMPLES_PASSED epoch, apipe::samples_open), writes no colour (mask 0 or no target), has no tessellation /
-// geometry stage, rasterizes 1 sample, and whose fragment shader (if any) can be swapped without changing which samples pass
-// (xbg_spirv_occb_fs_replaceable: no discard / depth / sample-mask output / side effects), joins the batch instead. Depth writes and stencil
-// are fine: the batch keeps the draws' order exactly (it is recorded before any other draw or GPU op, multi-draw indirect keeps primitive
-// order), so every draw sees the depth / stencil the earlier ones left and counts the same samples.
-//  - its vertex-stage uniform blocks of <= DM_GFX_OCC_BATCH_UBO bytes (default 1024: the per-packet c3 / c4, 15 rows each; XBG_SOURCE_UNIFORM)
-//    are copied from guest memory into the slot's occb buffer as the draw's record (rows of 16 bytes); the batched vertex shader
-//    (xbg_spirv_occb_vs) reads them by gl_DrawID from one 64 KiB uniform window (occ set, binding 0, dynamic offset = the batch's window);
-//    the other set-0 bindings (c13 per view, c1, support buffer) must be the batch's own (same set, same dynamic offsets there);
-//  - an epoch entry (EpochQuery, no pool) per draw, counter index c in the slot's counts array (zeroed by the CPU); the counting fragment
-//    shader (EarlyFragmentTests, xbg_spirv_occb_fs) adds every fragment that passed the depth / stencil tests to counts[c] (atomicAdd; one
-//    atomic per subgroup when its lanes share c): SAMPLES_PASSED for 1-sample targets, exactly (condr's equal test and flare ratios unchanged);
-//  - its samples report gets a derived timestamp (ts_mode 1, as DM_GFX_SAMPLES_TS=0) instead of a bottom-of-pipe one.
-// The batch is recorded (flush) inside its pass, before anything that records other GPU work or ends the pass: a draw that is not
-// batched, any op outside keeps() (copies, clears, dispatches, barriers, events, timestamp reports, ...), end_open_pass, submit_slots,
-// a DM_CTL change. One pipeline bind (the pipeline's variant: batched VS + counting FS, colour writes off, the same fixed state),
-// one set-0 bind with the first draw's offsets, the occ set, then runs of draws whose vertex / index buffers differ only by offsets that
-// are whole vertices / indices as one vkCmdDrawIndexedIndirect (multiDrawIndirect, drawCount = run, commands in the occb buffer), the rest
-// one direct draw each (push constants select the record). retire_slot reads the counts after the slot's fence into the epoch entries;
-// the reports resolve as before (exact sums per epoch). A batch whose pass is gone without a flush (should not happen) reads visible
-// (count 1, never a false "hidden"). Bits: 1 on; 2 no multi-draw indirect (direct draws, still no queries / rebinds); 4 counting FS without
-// subgroup ops. DM_GFX_OCC_BATCH_MAX (default 1024, at most 4096 / rows) draws per batch; DM_GFX_OCC_BATCH_UBO (64..16384, default 1024)
-// the largest vertex uniform block moved into the records (live: the variants are rebuilt). NVN PERF occbatch: counted draws seen /
-// batched, batches, draws issued (MDI runs + their draws, direct), fallbacks by reason, what ended the batches, CPU ms in flush.
+// The counted draw is the pre-pass draw itself (its depth is what the shading passes test EQUAL against), so it stays; only its query
+// and the report's bottom-of-pipe timestamp can go.
+// History: 2d4f0cc replayed runs of them as multi-draw batches (per-draw uniforms copied into a batch block, read by gl_DrawID). On the
+// device (work/logs/g1/occb1, 04.11) that broke distant geometry (white / garbage patches; condr skipped ~2000 instead of ~1740 a frame) and
+// gained nothing (GPU 39.8 -> 42.4 ms, CPU +4.6 ms): ~18700 uniform binds a frame are zero-copy, i.e. read by the GPU when it executes,
+// while the batch read them at record time, and the rewritten vertex shader was no longer bit-identical to the one the EQUAL pass pairs
+// with; consecutive packets also alternate pipelines and sets (batches of 1.9). The same run had 2244 -> 153 queries a frame and showed
+// no GPU gain from that, so the per-draw GPU cost is not the query.
+// Now (bit 1): a counted draw keeps everything (its own pipeline state and vertex module, its descriptor sets and dynamic offsets, its
+// buffers, its place in the command stream) and swaps only the occlusion query for a counting fragment shader: its pipeline's variant
+// (built once per pipeline, the same create info with the fragment stage replaced or added: EarlyFragmentTests, atomicAdd(counts[slot], 1)
+// per fragment that passed the depth / stencil tests, one atomic per subgroup; colour writes off) and a push constant with the draw's
+// counter. That is SAMPLES_PASSED for 1-sample targets, exactly. An epoch entry per draw (EpochQuery, no pool) is filled from the slot's
+// counts in retire_slot after the fence; the reports resolve as before (exact sums per epoch); its samples report gets a derived timestamp
+// (ts_mode 1, no WFI). Taken: counted draws (an open SAMPLES_PASSED epoch) that write no colour, rasterize 1 sample and whose fragment
+// shader (if any) can be replaced (xbg_spirv_occb_fs_replaceable: no discard / depth / sample-mask output / side effects); depth writes,
+// stencil, storage writes in the vertex stage and GPU-indirect draws are fine (nothing moves). Others keep the query (fallback reasons).
+// Bit 4: counting FS without subgroup ops. Bit 8: verify: the draw also keeps its query (one run per counted draw) and retire compares the
+// two counts per draw (NVN PERF occbatch verify ...; mismatches logged): proof on the device that the counts are exact.
 namespace occb{
-int mode=-1;unsigned max_batch=1024,ubo_max=1024;unsigned pending=0;int slow_once=0;bool in_flush=false;   // slow_once: draws that skip DM_GFX_DRAW_FAST's fast block so prepare() sees their create info
-enum{R_SHAPE,R_FS,R_VS,R_PIPE,R_PATH,R_UBO,R_CAP,R_N};
-uint64_t seen=0,taken=0,batches=0,mdi_runs=0,mdi_draws=0,direct=0,abandoned=0,fb[R_N]={},ends[S_N]={},flush_ns=0,variants=0,variant_fail=0,logged=0;
-void config(){if(mode>=0)return;mode=int(std::clamp(ctl_num("DM_GFX_OCC_BATCH",0),0ll,7ll));max_batch=unsigned(std::clamp(ctl_num("DM_GFX_OCC_BATCH_MAX",1024),1ll,4096ll));ubo_max=unsigned(std::clamp(ctl_num("DM_GFX_OCC_BATCH_UBO",1024),64ll,16384ll));
-    xbg_logf("NVN occbatch: DM_GFX_OCC_BATCH=%d (1 occlusion proxies batched without queries, 2 no multi-draw indirect, 4 no subgroup counting) DM_GFX_OCC_BATCH_MAX=%u DM_GFX_OCC_BATCH_UBO=%u multiDrawIndirect=%u drawIndirectFirstInstance=%u drawParameters=%u fragmentStores=%u",
-             mode,max_batch,ubo_max,unsigned(cfg.enabled_core.multiDrawIndirect),unsigned(cfg.enabled_core.drawIndirectFirstInstance),unsigned(cfg.enabled_shader_draw_parameters),unsigned(cfg.enabled_core.fragmentStoresAndAtomics));}
-inline bool on(){config();return (mode&1) && cfg.enabled_shader_draw_parameters && cfg.enabled_core.fragmentStoresAndAtomics;}
-// The slot's occb buffer: counts[CNT] | record data (DATA, + a 64 KiB tail so any batch window is a full uniform range) | indirect commands
-constexpr uint32_t CNT=16384;constexpr VkDeviceSize DATA_OFF=CNT*4,DATA=4u<<20,IND_OFF=DATA_OFF+DATA+65536,TOTAL=IND_OFF+CNT*20;
-struct Res{VkBuffer buf{};VkDeviceMemory mem{};uint8_t *map=nullptr;bool coherent=true;VkDescriptorSet set{};uint32_t cnt=0;VkDeviceSize data=0,ind=0;} res[slot_max];
+int mode=-1;int slow_once=0;uint64_t counted_epoch=UINT64_MAX;   // slow_once: draws that skip DM_GFX_DRAW_FAST's fast block so prepare() sees their create info
+enum{R_SHAPE,R_FS,R_PIPE,R_PATH,R_CAP,R_N};
+uint64_t seen=0,taken=0,fb[R_N]={},variants=0,variant_fail=0,logged=0,v_checked=0,v_equal=0,v_lower=0,v_higher=0,v_zero=0,v_logged=0;
+void config(){if(mode>=0)return;mode=int(std::clamp(ctl_num("DM_GFX_OCC_BATCH",0),0ll,15ll));
+    xbg_logf("NVN occbatch: DM_GFX_OCC_BATCH=%d (1 counted draws without occlusion queries: counting fragment shader, 4 no subgroup counting, 8 verify against the query) drawParameters=%u fragmentStores=%u",
+             mode,unsigned(cfg.enabled_shader_draw_parameters),unsigned(cfg.enabled_core.fragmentStoresAndAtomics));}
+inline bool on(){config();return (mode&1) && cfg.enabled_core.fragmentStoresAndAtomics;}
+inline bool verify(){return (mode&8)!=0;}
+// The slot's counts (host-visible, coherent; zeroed by the CPU as handed out, read in retire_slot)
+constexpr uint32_t CNT=16384;
+struct Res{VkBuffer buf{};VkDeviceMemory mem{};uint8_t *map=nullptr;bool coherent=true;VkDescriptorSet set{};uint32_t cnt=0;} res[slot_max];
 VkDescriptorSetLayout slay{};VkDescriptorPool dpool{};int res_state=0;   // 1 ready, -1 failed
 bool init_res(){
     if(res_state)return res_state>0;res_state=-1;
-    VkDescriptorSetLayoutBinding b[2]{};b[0].binding=0;b[0].descriptorType=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;b[0].descriptorCount=1;b[0].stageFlags=VK_SHADER_STAGE_VERTEX_BIT;
-    b[1].binding=1;b[1].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;b[1].descriptorCount=1;b[1].stageFlags=VK_SHADER_STAGE_FRAGMENT_BIT;
-    VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};li.bindingCount=2;li.pBindings=b;if(vkCreateDescriptorSetLayout(cfg.device,&li,nullptr,&slay)!=VK_SUCCESS)return false;
-    VkDescriptorPoolSize ps[2]={{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,slot_max},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,slot_max}};
-    VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};pi.maxSets=slot_max;pi.poolSizeCount=2;pi.pPoolSizes=ps;if(vkCreateDescriptorPool(cfg.device,&pi,nullptr,&dpool)!=VK_SUCCESS)return false;
+    VkDescriptorSetLayoutBinding b{};b.binding=0;b.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;b.descriptorCount=1;b.stageFlags=VK_SHADER_STAGE_FRAGMENT_BIT;
+    VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};li.bindingCount=1;li.pBindings=&b;if(vkCreateDescriptorSetLayout(cfg.device,&li,nullptr,&slay)!=VK_SUCCESS)return false;
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,slot_max};
+    VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};pi.maxSets=slot_max;pi.poolSizeCount=1;pi.pPoolSizes=&ps;if(vkCreateDescriptorPool(cfg.device,&pi,nullptr,&dpool)!=VK_SUCCESS)return false;
     for(unsigned i=0;i<slot_max;i++){Res &r=res[i];
-        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bi.size=TOTAL;bi.usage=VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT|VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;bi.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bi.size=CNT*4;bi.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;bi.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
         if(vkCreateBuffer(cfg.device,&bi,nullptr,&r.buf)!=VK_SUCCESS)return false;
         VkMemoryRequirements mr;vkGetBufferMemoryRequirements(cfg.device,r.buf,&mr);VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};ai.allocationSize=mr.size;
         ai.memoryTypeIndex=find_memory(mr.memoryTypeBits,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
         void *m=nullptr;if(vkAllocateMemory(cfg.device,&ai,nullptr,&r.mem)!=VK_SUCCESS || vkBindBufferMemory(cfg.device,r.buf,r.mem,0)!=VK_SUCCESS || vkMapMemory(cfg.device,r.mem,0,VK_WHOLE_SIZE,0,&m)!=VK_SUCCESS || !m)return false;
         r.map=static_cast<uint8_t*>(m);r.coherent=(memories.memoryTypes[ai.memoryTypeIndex].propertyFlags&VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)!=0;
         VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};da.descriptorPool=dpool;da.descriptorSetCount=1;da.pSetLayouts=&slay;if(vkAllocateDescriptorSets(cfg.device,&da,&r.set)!=VK_SUCCESS)return false;
-        VkDescriptorBufferInfo ub{r.buf,DATA_OFF,65536},sb{r.buf,0,DATA_OFF};VkWriteDescriptorSet wr[2]{{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET},{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
-        wr[0].dstSet=r.set;wr[0].dstBinding=0;wr[0].descriptorCount=1;wr[0].descriptorType=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;wr[0].pBufferInfo=&ub;
-        wr[1].dstSet=r.set;wr[1].dstBinding=1;wr[1].descriptorCount=1;wr[1].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;wr[1].pBufferInfo=&sb;vkUpdateDescriptorSets(cfg.device,2,wr,0,nullptr);}
-    res_state=1;xbg_logf("NVN occbatch: %u slot buffers of %llu KiB (counts %u, record data %llu KiB, indirect commands %u)",slot_max,(unsigned long long)(TOTAL>>10),CNT,(unsigned long long)(DATA>>10),CNT);return true;}
-void slot_begin(unsigned si){if(si<slot_max){res[si].cnt=0;res[si].data=0;res[si].ind=0;}}
-// Vertex-stage variants (per shader and occ set index), fragment-shader checks, counting fragment shaders, pipeline layouts, pipelines
-struct Vs{bool ok=false;VkShaderModule mod{};uint32_t loc=0,rows=0;std::vector<uint32_t> slot,nrows,binding;std::string why;};   // per redirected block: its NVN uniform slot, rows, Vulkan binding
-std::map<std::pair<const Shader*,uint32_t>,Vs> vs_cache;std::map<const Shader*,std::string> fs_cache;   // fs: "" replaceable, else why not
-std::map<std::array<uint32_t,3>,VkShaderModule> cfs;std::map<const LayoutEntry*,VkPipelineLayout> layouts;
-struct Var{VkPipeline pipe{};VkPipelineLayout layout{};uint32_t occ_set=1;const Vs *vs=nullptr;bool ok=false;};
+        VkDescriptorBufferInfo sb{r.buf,0,CNT*4};VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};wr.dstSet=r.set;wr.dstBinding=0;wr.descriptorCount=1;wr.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;wr.pBufferInfo=&sb;
+        vkUpdateDescriptorSets(cfg.device,1,&wr,0,nullptr);}
+    res_state=1;xbg_logf("NVN occbatch: %u slot count buffers of %u counters",slot_max,CNT);return true;}
+void slot_begin(unsigned si){if(si<slot_max)res[si].cnt=0;}
+// Fragment-shader checks, counting fragment shaders, pipeline layouts, pipeline variants
+std::map<const Shader*,std::string> fs_cache;std::map<std::array<uint32_t,2>,VkShaderModule> cfs;std::map<const LayoutEntry*,VkPipelineLayout> layouts;
+struct Var{VkPipeline pipe{};VkPipelineLayout layout{};uint32_t occ_set=1;bool ok=false;};
 std::unordered_map<VkPipeline,Var> vars;
 void note(const char *what,const std::string &key,const std::string &why){if(logged++<48)xbg_logf("NVN occbatch: %s %s: %s",what,key.c_str(),why.c_str());}
-bool final_words(const Shader *s,std::vector<uint32_t> &w){ShaderTimes tm;w.clear();std::unique_ptr<Shader> t=make_shader(s->key,false,tm,&w);return t!=nullptr && !w.empty();}
-const Vs &vs_variant(const Shader *vs,uint32_t occ_set,bool points){
-    auto f=vs_cache.find({vs,occ_set});if(f!=vs_cache.end())return f->second;Vs &v=vs_cache[{vs,occ_set}];
-    std::vector<XbgOccbRedirect> red;uint32_t row=0;
-    for(auto &b:vs->bindings)if(b.type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && b.source==XBG_SOURCE_UNIFORM && b.count==1 && b.slot<16 && b.bytes && b.bytes<=ubo_max){
-        const uint32_t n=(b.bytes+15)/16;red.push_back({0,b.binding,row});v.slot.push_back(b.slot);v.nrows.push_back(n);v.binding.push_back(b.binding);row+=n;}
-    v.rows=std::max(row,1u);std::vector<uint32_t> w,o;
-    if(!final_words(vs,w)){v.why="final module unavailable";note("vertex shader refused",vs->key,v.why);return v;}
-    if(!points && no_psize){std::vector<uint32_t> np;if(xbg_spirv_strip_pointsize(w.data(),w.size(),np))w.swap(np);}
-    XbgOccbVsInfo info;if(!xbg_spirv_occb_vs(w.data(),w.size(),red.data(),red.size(),v.rows,occ_set,0,o,&info)){v.why=info.why?info.why:"?";note("vertex shader refused",vs->key,v.why);return v;}
-    VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};ci.codeSize=o.size()*4;ci.pCode=o.data();
-    if(vkCreateShaderModule(cfg.device,&ci,nullptr,&v.mod)!=VK_SUCCESS){v.mod=VK_NULL_HANDLE;v.why="module creation failed";note("vertex shader refused",vs->key,v.why);return v;}
-    v.loc=info.location;v.ok=true;
-    if(logged++<48)xbg_logf("NVN occbatch: vertex shader %s batched (set %u): %zu blocks redirected (%u rows a proxy), %u access chains, slot location %u",vs->key.c_str(),occ_set,red.size(),v.rows,info.chains,v.loc);
-    return v;}
-const std::string &fs_check(const Shader *fs){auto f=fs_cache.find(fs);if(f!=fs_cache.end())return f->second;std::string &why=fs_cache[fs];std::vector<uint32_t> w;
-    if(!final_words(fs,w))why="final module unavailable";else{const char *y=nullptr;if(!xbg_spirv_occb_fs_replaceable(w.data(),w.size(),&y))why=y?y:"?";}
+const std::string &fs_check(const Shader *fs){auto f=fs_cache.find(fs);if(f!=fs_cache.end())return f->second;std::string &why=fs_cache[fs];std::vector<uint32_t> w;ShaderTimes tm;
+    std::unique_ptr<Shader> t=make_shader(fs->key,false,tm,&w);
+    if(!t || w.empty())why="final module unavailable";else{const char *y=nullptr;if(!xbg_spirv_occb_fs_replaceable(w.data(),w.size(),&y))why=y?y:"?";}
     if(!why.empty())note("fragment shader kept",fs->key,why);return why;}
-VkShaderModule counting_fs(uint32_t loc,uint32_t set){const bool sg=!(mode&4) && (subgroup.supportedStages&VK_SHADER_STAGE_FRAGMENT_BIT) && (subgroup.supportedOperations&(VK_SUBGROUP_FEATURE_BALLOT_BIT|VK_SUBGROUP_FEATURE_VOTE_BIT))==(VK_SUBGROUP_FEATURE_BALLOT_BIT|VK_SUBGROUP_FEATURE_VOTE_BIT);
-    const std::array<uint32_t,3> k{loc,set,uint32_t(sg)};auto f=cfs.find(k);if(f!=cfs.end())return f->second;VkShaderModule &m=cfs[k];std::vector<uint32_t> w;
-    if(!xbg_spirv_occb_fs(loc,set,1,sg,w))return m;VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};ci.codeSize=w.size()*4;ci.pCode=w.data();
+VkShaderModule counting_fs(uint32_t set){const bool sg=!(mode&4) && (subgroup.supportedStages&VK_SHADER_STAGE_FRAGMENT_BIT) && (subgroup.supportedOperations&(VK_SUBGROUP_FEATURE_BASIC_BIT|VK_SUBGROUP_FEATURE_BALLOT_BIT))==(VK_SUBGROUP_FEATURE_BASIC_BIT|VK_SUBGROUP_FEATURE_BALLOT_BIT);
+    const std::array<uint32_t,2> k{set,uint32_t(sg)};auto f=cfs.find(k);if(f!=cfs.end())return f->second;VkShaderModule &m=cfs[k];std::vector<uint32_t> w;
+    if(!xbg_spirv_occb_fs(set,0,sg,w))return m;VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};ci.codeSize=w.size()*4;ci.pCode=w.data();
     if(vkCreateShaderModule(cfg.device,&ci,nullptr,&m)!=VK_SUCCESS)m=VK_NULL_HANDLE;return m;}
 VkPipelineLayout layout_for(const LayoutEntry *e){auto f=layouts.find(e);if(f!=layouts.end())return f->second;VkPipelineLayout &l=layouts[e];
     VkDescriptorSetLayout ls[3]={e->layout,VK_NULL_HANDLE,VK_NULL_HANDLE};uint32_t n=1;
 #ifdef DM_GAME_ETERNAL
     if(e->pool)ls[n++]=bindless::layout();
 #endif
-    ls[n++]=slay;VkPushConstantRange pr{VK_SHADER_STAGE_VERTEX_BIT,0,8};
+    ls[n++]=slay;VkPushConstantRange pr{VK_SHADER_STAGE_FRAGMENT_BIT,0,4};
     VkPipelineLayoutCreateInfo pi{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};pi.setLayoutCount=n;pi.pSetLayouts=ls;pi.pushConstantRangeCount=1;pi.pPushConstantRanges=&pr;
     if(vkCreatePipelineLayout(cfg.device,&pi,nullptr,&l)!=VK_SUCCESS)l=VK_NULL_HANDLE;return l;}
-// The state of an occlusion proxy (draw-time, cheap); R_N = it is one
+// The state of a countable draw (draw-time, cheap); R_N = it is one
 int shape(uint32_t active_colors){
-    if(!state.shader[0] || state.shader[1] || state.shader[2] || state.shader[3])return R_SHAPE;
-    if(state.rast_discard || state.ms.a2c)return R_SHAPE;   // depth writes / stencil are fine: the batch keeps the draw order
+    if(state.rast_discard || state.ms.a2c)return R_SHAPE;
     for(int i=0;i<state.rt.n && i<8;i++)if((active_colors>>i&1) && ((state.mask.mask>>(4*i))&15))return R_SHAPE;
     if(const Shader *fs=state.shader[4]){if(fs->discards || fs->raster.sample_mask || !fs->storage_writes.empty() || !fs->image_formats.empty())return R_FS;}
-    if(!state.shader[0]->storage_writes.empty() || !state.shader[0]->image_formats.empty())return R_VS;
     return R_N;}
-// Slow draw path (ci built): the variant of a proxy pipeline, once per pipeline
+// Slow draw path (ci built): the variant of a counted draw's pipeline, once per pipeline
 void prepare(VkPipeline orig,const VkGraphicsPipelineCreateInfo &ci,const Descriptors &d,uint32_t active_colors,VkSampleCountFlagBits samples){
     if(slow_once>0)--slow_once;
     if(!on() || vars.count(orig) || !state.count_samples || !apipe::samples_open || samples!=VK_SAMPLE_COUNT_1_BIT || !d.entry || d.push || stagesets::ps())return;
     if(shape(active_colors)!=R_N || !init_res())return;
     Var &v=vars[orig];v.occ_set=d.entry->pool?2:1;
-    const bool points=ci.pInputAssemblyState && ci.pInputAssemblyState->topology==VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
-    const Vs &vs=vs_variant(state.shader[0],v.occ_set,points);if(!vs.ok){++variant_fail;return;}
     if(state.shader[4] && !fs_check(state.shader[4]).empty()){++variant_fail;return;}
-    const VkShaderModule fsm=counting_fs(vs.loc,v.occ_set);v.layout=layout_for(d.entry);if(!fsm || !v.layout){++variant_fail;note("pipeline refused",state.shader[0]->key,"counting fragment shader / layout failed");return;}
-    VkPipelineShaderStageCreateInfo st[2]{{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
-    st[0].stage=VK_SHADER_STAGE_VERTEX_BIT;st[0].module=vs.mod;st[0].pName="main";st[1].stage=VK_SHADER_STAGE_FRAGMENT_BIT;st[1].module=fsm;st[1].pName="main";
+    const VkShaderModule fsm=counting_fs(v.occ_set);v.layout=layout_for(d.entry);if(!fsm || !v.layout){++variant_fail;note("pipeline refused",state.shader[0]?state.shader[0]->key:"-","counting fragment shader / layout failed");return;}
+    std::vector<VkPipelineShaderStageCreateInfo> st(ci.pStages,ci.pStages+ci.stageCount);bool have_fs=false;
+    for(auto &s:st)if(s.stage==VK_SHADER_STAGE_FRAGMENT_BIT){s.module=fsm;s.pName="main";s.pSpecializationInfo=nullptr;s.pNext=nullptr;s.flags=0;have_fs=true;}
+    if(!have_fs){VkPipelineShaderStageCreateInfo s{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};s.stage=VK_SHADER_STAGE_FRAGMENT_BIT;s.module=fsm;s.pName="main";st.push_back(s);}
     VkPipelineColorBlendStateCreateInfo blend=ci.pColorBlendState?*ci.pColorBlendState:VkPipelineColorBlendStateCreateInfo{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     std::vector<VkPipelineColorBlendAttachmentState> att(blend.pAttachments?blend.pAttachments:nullptr,blend.pAttachments?blend.pAttachments+blend.attachmentCount:nullptr);
     for(auto &a:att){a.blendEnable=VK_FALSE;a.colorWriteMask=0;}blend.pAttachments=att.data();blend.logicOpEnable=VK_FALSE;
-    VkGraphicsPipelineCreateInfo c2=ci;c2.pNext=nullptr;c2.flags=0;c2.stageCount=2;c2.pStages=st;c2.pColorBlendState=&blend;c2.pTessellationState=nullptr;c2.layout=v.layout;c2.basePipelineHandle=VK_NULL_HANDLE;c2.basePipelineIndex=-1;
+    VkGraphicsPipelineCreateInfo c2=ci;c2.pNext=nullptr;c2.flags=0;c2.stageCount=uint32_t(st.size());c2.pStages=st.data();c2.pColorBlendState=&blend;c2.layout=v.layout;c2.basePipelineHandle=VK_NULL_HANDLE;c2.basePipelineIndex=-1;
     const uint64_t t0=timing_clock();
-    if(vkCreateGraphicsPipelines(cfg.device,pipeline_cache,1,&c2,nullptr,&v.pipe)!=VK_SUCCESS){v.pipe=VK_NULL_HANDLE;++variant_fail;note("pipeline refused",state.shader[0]->key,"vkCreateGraphicsPipelines failed");return;}
-    v.vs=&vs;v.ok=true;++variants;
-    if(logged++<48)xbg_logf("NVN occbatch: variant %llu of pipeline %p (vs %s, ps %s, %u colour targets, occ set %u) built in %.2f ms",(unsigned long long)variants,(void*)orig,state.shader[0]->key.c_str(),state.shader[4]?state.shader[4]->key.c_str():"-",blend.attachmentCount,v.occ_set,(timing_clock()-t0)/1e6);}
-void forget(VkPipeline p){auto f=vars.find(p);if(f==vars.end())return;if(pending)flush(S_PIPE);if(f->second.pipe){VkPipeline x=f->second.pipe;retire_handle([x]{vkDestroyPipeline(cfg.device,x,nullptr);});}vars.erase(f);}
-void forget_all(){if(pending)flush(S_PIPE);for(auto &v:vars)if(v.second.pipe)vkDestroyPipeline(cfg.device,v.second.pipe,nullptr);vars.clear();}
-// The batch
-struct Rec{VkBuffer vb[16];VkDeviceSize vbo[16];uint32_t stride[16];uint16_t vbmask=0,instmask=0;VkBuffer ib{};VkDeviceSize ibo=0;VkIndexType it=VK_INDEX_TYPE_UINT16;bool indexed=false;
-    uint32_t count=0,inst=1,first=0,finst=0;int32_t vo=0;uint64_t epoch=0,abs=0;};
-struct Batch{VkCommandBuffer cmd{};VkRenderPass pass{};VkFramebuffer fb{};const Var *var=nullptr;VkDescriptorSet set{},set1{};uint32_t nsets=1;std::vector<uint32_t> offs;std::vector<uint8_t> fixed;
-    VkViewport vp{};VkRect2D sc{};bool dyn=false;float blend[4]{},bias[3]{};uint32_t cmp[2]{},wr[2]{},ref[2]{};unsigned si=0;uint32_t cnt0=0;VkDeviceSize data0=0;} b;
-std::vector<Rec> recs;
-// Dynamic offsets of the draw (set-major binding / element order, as descriptors() sorts them) that belong to redirected blocks: those may differ in a batch
-std::vector<uint8_t> fixed_now;
-bool fixed_positions(const Vs &vs,size_t noff){
-    static std::vector<std::pair<uint64_t,uint8_t>> keys;keys.clear();const unsigned dmode=dyn_mode_for(false);
-    for(unsigned st=0;st<5;st++)if(state.shader[st])for(auto &bb:state.shader[st]->bindings)if(UBO_DYN(dmode,bb))for(unsigned e=0;e<bb.count;e++){
-        bool red=false;if(st==0)for(uint32_t x:vs.binding)if(x==bb.binding)red=true;keys.push_back({stagesets::dyn_order(st,bb.binding,e),uint8_t(red?0:1)});}
-    if(keys.size()!=noff)return false;std::sort(keys.begin(),keys.end());fixed_now.resize(noff);for(size_t i=0;i<noff;i++)fixed_now[i]=keys[i].second;return true;}
-void flush(int why);
-// Draw-time decision (before the query run would begin). Null: the draw goes the classic way (reason counted).
-const Var *want(VkPipeline pipe,bool transient,const Pass &p,const Descriptors &d,uint32_t active_colors,bool gi,bool plain){
+    if(vkCreateGraphicsPipelines(cfg.device,pipeline_cache,1,&c2,nullptr,&v.pipe)!=VK_SUCCESS){v.pipe=VK_NULL_HANDLE;++variant_fail;note("pipeline refused",state.shader[0]?state.shader[0]->key:"-","vkCreateGraphicsPipelines failed");return;}
+    v.ok=true;++variants;
+    if(logged++<48)xbg_logf("NVN occbatch: variant %llu of pipeline %p (vs %s, ps %s -> counting FS, %u stages, %u colour targets, occ set %u) built in %.2f ms",(unsigned long long)variants,(void*)orig,
+                            state.shader[0]?state.shader[0]->key.c_str():"-",state.shader[4]?state.shader[4]->key.c_str():"-",c2.stageCount,blend.attachmentCount,v.occ_set,(timing_clock()-t0)/1e6);}
+void forget(VkPipeline p){auto f=vars.find(p);if(f==vars.end())return;if(f->second.pipe){VkPipeline x=f->second.pipe;retire_handle([x]{vkDestroyPipeline(cfg.device,x,nullptr);});}vars.erase(f);}
+void forget_all(){for(auto &v:vars)if(v.second.pipe)vkDestroyPipeline(cfg.device,v.second.pipe,nullptr);vars.clear();}
+// Draw-time decision (before the query run would begin). Null: the draw keeps its query (reason counted).
+const Var *want(VkPipeline pipe,bool transient,const Pass &p,const Descriptors &d,uint32_t active_colors){
     ++seen;auto no=[&](int r){++fb[r];return (const Var*)nullptr;};
     const int sh=shape(active_colors);if(sh!=R_N)return no(sh);
-    if(gi || !plain || p.samples!=VK_SAMPLE_COUNT_1_BIT || capture.active || d.push || stagesets::ps() || condr::gpu_would() || slots[slot_index].prof || dcost::tri1 || d.needs_writeback() || !d.set || !d.entry)return no(R_PATH);
+    if(p.samples!=VK_SAMPLE_COUNT_1_BIT || capture.active || d.push || stagesets::ps() || condr::gpu_would() || !d.entry)return no(R_PATH);
     if(transient)return no(R_PIPE);
-    auto f=vars.find(pipe);if(f==vars.end()){slow_once=2;return no(R_PIPE);}   // the next such draw takes the slow path, which builds the variant
-    const Var &v=f->second;if(!v.ok)return no(v.vs?R_PIPE:(state.shader[4] && !fs_check(state.shader[4]).empty()?R_FS:R_VS));
-    if(!fixed_positions(*v.vs,d.dynamic_offsets.size()))return no(R_PATH);
-    const unsigned si=slot_index;const Res &r=res[si];
-    if(r.cnt>=CNT || r.data+64+v.vs->rows*16>DATA || r.ind+20>CNT*20 || v.vs->rows*16>65536)return no(R_CAP);
-    for(size_t k=0;k<v.vs->slot.size();k++){const NVNbufferRange u=state.ub[nvn_stage[0]][v.vs->slot[k]];if(!u.address || !u.size)return no(R_UBO);
-        const uint64_t n=std::min<uint64_t>(u.size,v.vs->nrows[k]*16);void *pb=nullptr;uint64_t po=0;if(overlaps_pending(u.address,n) || !mtl_addr(u.address,n,&pb,&po))return no(R_UBO);}
+    auto f=vars.find(pipe);if(f==vars.end()){slow_once=2;return no(R_PIPE);}   // the next draws take the slow path, which builds the variant
+    const Var &v=f->second;if(!v.ok)return no(state.shader[4] && !fs_check(state.shader[4]).empty()?R_FS:R_PIPE);
+    if(res[slot_index].cnt>=CNT)return no(R_CAP);
     return &v;}
-// Records the proxy into the batch (want() said yes; never refuses)
-void add(const Var &v,VkCommandBuffer cmd,const Pass &p,const Descriptors &d,const VkViewport &vp,const VkRect2D &sc,const std::vector<std::pair<uint32_t,Buffer*>> &vbs,
-             const std::vector<VkVertexInputBindingDescription> &binds,const Buffer *ib,VkIndexType it,const p_draw_idx *indexed,int count,int first,uint32_t instances,uint32_t first_instance){
-    const unsigned si=slot_index;Res &r=res[si];const Vs &vs=*v.vs;const uint32_t rows=vs.rows;
-    VkDescriptorSet set1=VK_NULL_HANDLE;uint32_t nsets=1;
-#ifdef DM_GAME_ETERNAL
-    if(d.entry->pool){set1=bindless::slot_set();nsets=2;}
-#endif
-    const bool dyn=(dyn_state_mode()&1)!=0;float blend[4];memcpy(blend,state.blend_color,16);const float bias[3]={bias_constant(),state.bias[2],state.bias[0]};
-    int end=-1;
-    if(pending){
-        if(b.cmd!=cmd || b.pass!=p.pass || b.fb!=p.framebuffer)end=S_PASS;else if(b.var!=&v)end=S_PIPE;else if(b.set!=d.set || b.set1!=set1 || b.si!=si)end=S_SET;
-        else if(b.offs.size()!=d.dynamic_offsets.size() || b.fixed!=fixed_now)end=S_OFFS;
-        else if(memcmp(&b.vp,&vp,sizeof vp) || memcmp(&b.sc,&sc,sizeof sc))end=S_VIEW;
-        else if(b.dyn!=dyn || (dyn && (memcmp(b.blend,blend,16) || memcmp(b.bias,bias,12) || memcmp(b.cmp,state.stencil_compare,8) || memcmp(b.wr,state.stencil_write,8) || memcmp(b.ref,state.stencil_ref,8))))end=S_DYN;
-        else if(pending>=max_batch || (pending+1)*rows*16>65536)end=S_FULL;
-        else for(size_t i=0;i<b.offs.size();i++)if(b.fixed[i] && b.offs[i]!=d.dynamic_offsets[i]){end=S_OFFS;break;}
-        if(end>=0)flush(end);}
-    if(!pending){b.cmd=cmd;b.pass=p.pass;b.fb=p.framebuffer;b.var=&v;b.set=d.set;b.set1=set1;b.nsets=nsets;b.offs=d.dynamic_offsets;b.fixed=fixed_now;b.vp=vp;b.sc=sc;b.dyn=dyn;
-        memcpy(b.blend,blend,16);memcpy(b.bias,bias,12);memcpy(b.cmp,state.stencil_compare,8);memcpy(b.wr,state.stencil_write,8);memcpy(b.ref,state.stencil_ref,8);
-        b.si=si;b.cnt0=r.cnt;const VkDeviceSize al=std::max<VkDeviceSize>(64,properties.limits.minUniformBufferOffsetAlignment);b.data0=(r.data+al-1)/al*al;r.data=b.data0;recs.clear();}
-    // the record: the redirected blocks from guest memory (what descriptors() snapshotted for this draw), zeros past each block's bound size
-    uint8_t *dst=r.map+DATA_OFF+r.data;memset(dst,0,rows*16);
-    for(size_t k=0;k<vs.slot.size();k++){const NVNbufferRange u=state.ub[nvn_stage[0]][vs.slot[k]];const size_t n=size_t(std::min<uint64_t>(u.size,vs.nrows[k]*16));
-        uint32_t row=0;for(size_t j=0;j<k;j++)row+=vs.nrows[j];memcpy(dst+row*16,reinterpret_cast<const void*>(uintptr_t(u.address)),n);}
-    r.data+=rows*16;
-    const uint32_t c=r.cnt++;reinterpret_cast<uint32_t*>(r.map)[c]=0;
-    Rec q;for(auto &x:vbs){const uint32_t bi=x.first;if(bi>=16)continue;q.vbmask|=uint16_t(1u<<bi);q.vb[bi]=x.second->buffer;q.vbo[bi]=x.second->offset;q.stride[bi]=0;
-        for(auto &bd:binds)if(bd.binding==bi){q.stride[bi]=bd.stride;if(bd.inputRate==VK_VERTEX_INPUT_RATE_INSTANCE)q.instmask|=uint16_t(1u<<bi);}}
-    if(indexed){q.indexed=true;q.ib=ib->buffer;q.ibo=ib->offset;q.it=it;q.count=uint32_t(count);q.inst=uint32_t(indexed->instances);q.vo=indexed->base_vertex;q.finst=uint32_t(indexed->base_instance);}
-    else{q.count=uint32_t(count);q.inst=instances;q.first=uint32_t(first);q.finst=first_instance;}
-    {auto &e=epochs[counter_epoch];e.q.push_back({&recording_slot(),VK_NULL_HANDLE,c,0,false});q.epoch=counter_epoch;q.abs=e.size()-1;}
-    recs.push_back(q);++pending;++taken;}
-// Same buffers as a (the run's first proxy), offsets apart by whole vertices / indices: k's vertex shift (sh) and first index (fi)
-bool mergeable(const Rec &a,const Rec &k,int64_t &sh,uint32_t &fi){
-    if(a.indexed!=k.indexed || a.vbmask!=k.vbmask || a.instmask!=k.instmask)return false;
-    if(k.finst && !cfg.enabled_core.drawIndirectFirstInstance)return false;
-    bool have=false;sh=0;
-    for(unsigned i=0;i<16;i++)if(a.vbmask>>i&1){if(a.vb[i]!=k.vb[i] || a.stride[i]!=k.stride[i])return false;const int64_t dd=int64_t(k.vbo[i])-int64_t(a.vbo[i]);
-        if((a.instmask>>i&1) || !a.stride[i]){if(dd)return false;continue;}
-        if(dd%int64_t(a.stride[i]))return false;const int64_t s=dd/int64_t(a.stride[i]);if(have && s!=sh)return false;sh=s;have=true;}
-    fi=0;if(a.indexed){if(a.ib!=k.ib || a.it!=k.it)return false;const uint32_t isz=a.it==VK_INDEX_TYPE_UINT32?4:2;if(k.ibo<a.ibo || (k.ibo-a.ibo)%isz)return false;fi=uint32_t((k.ibo-a.ibo)/isz);
-        const int64_t vo=int64_t(k.vo)+sh;if(vo<INT32_MIN || vo>INT32_MAX)return false;}
-    else{const int64_t fv=int64_t(k.first)+sh;if(fv<0 || fv>UINT32_MAX)return false;}
-    return true;}
-void register_refs(Slot &s){for(size_t k=0;k<recs.size();k++)s.occb_refs.push_back({recs[k].epoch,recs[k].abs,b.cnt0+uint32_t(k)});}
-// The batch cannot be recorded: its entries read 1 sample now (visible: never a false hide)
-void read_visible(){for(auto &q:recs){auto e=epochs.find(q.epoch);if(e==epochs.end())continue;EpochState &es=e->second;if(q.abs>=es.base && q.abs<es.size()){auto &x=es.q[q.abs-es.base];x.value=1;x.known=true;}}}
-void flush(int why){
-    if(!pending || in_flush)return;in_flush=true;const uint64_t t0=timing_clock();++ends[why>=0 && why<S_N?why:S_OP];++batches;
-    Slot &s=slots[slot_index];Res &r=res[b.si];
-    if(!s.recording || b.si!=slot_index || open_pass.cmd!=b.cmd || open_pass.pass!=b.pass || open_pass.framebuffer!=b.fb){   // no pass to record into: the proxies read visible
-        ++abandoned;static unsigned told=0;if(told++<8)xbg_logf("【红】NVN occbatch: a batch of %u proxies lost its pass before it was recorded: they read visible",pending);
-        read_visible();}
-    else{
-        end_occlusion_query();const VkCommandBuffer cmd=b.cmd;const Var &v=*b.var;
-        vkrec::CmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,v.pipe);
-        {VkDescriptorSet sets[2]={b.set,b.set1};vkrec::CmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,v.layout,0,b.nsets,sets,uint32_t(b.offs.size()),b.offs.data());}
-        {const uint32_t off=uint32_t(DATA_OFF+b.data0);vkrec::CmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,v.layout,v.occ_set,1,&r.set,1,&off);}
-        vkrec::CmdSetViewport(cmd,0,1,&b.vp);vkrec::CmdSetScissor(cmd,0,1,&b.sc);
-        if(b.dyn){vkrec::CmdDyn(cmd,0,0,b.blend,4);
-            for(unsigned w=0;w<3;w++){const uint32_t *src=w==0?b.cmp:w==1?b.wr:b.ref;for(unsigned face=0;face<2;face++){float x;memcpy(&x,&src[face],4);vkrec::CmdDyn(cmd,1+w,face?VK_STENCIL_FACE_BACK_BIT:VK_STENCIL_FACE_FRONT_BIT,&x,1);}}
-            vkrec::CmdDyn(cmd,4,0,b.bias,3);const float lw=1.0f;vkrec::CmdDyn(cmd,5,0,&lw,1);}
-        VkBuffer cvb[16]{};VkDeviceSize cvbo[16]{};VkBuffer cib=VK_NULL_HANDLE;VkDeviceSize cibo=0;VkIndexType cit=VK_INDEX_TYPE_MAX_ENUM;
-        auto bind=[&](const Rec &q){for(unsigned i=0;i<16;i++)if(q.vbmask>>i&1){if(cvb[i]==q.vb[i] && cvbo[i]==q.vbo[i])continue;vkrec::CmdBindVertexBuffers(cmd,i,1,&q.vb[i],&q.vbo[i]);cvb[i]=q.vb[i];cvbo[i]=q.vbo[i];}
-            if(q.indexed && (cib!=q.ib || cibo!=q.ibo || cit!=q.it)){vkrec::CmdBindIndexBuffer(cmd,q.ib,q.ibo,q.it);cib=q.ib;cibo=q.ibo;cit=q.it;}};
-        const bool mdi=!(mode&2) && cfg.enabled_core.multiDrawIndirect;
-        for(size_t i=0;i<recs.size();){const Rec &a=recs[i];size_t j=i+1;
-            if(mdi){int64_t sh;uint32_t fi;while(j<recs.size() && mergeable(a,recs[j],sh,fi))++j;}
-            bind(a);const uint32_t pc[2]={b.cnt0,uint32_t(i)};vkrec::CmdPushConstants(cmd,v.layout,VK_SHADER_STAGE_VERTEX_BIT,0,8,pc);
-            if(j-i==1){if(a.indexed)vkrec::CmdDrawIndexed(cmd,a.count,a.inst,0,a.vo,a.finst);else vkrec::CmdDraw(cmd,a.count,a.inst,a.first,a.finst);++direct;}
-            else{const VkDeviceSize at=IND_OFF+r.ind;uint8_t *o=r.map+at;
-                for(size_t k=i;k<j;k++){int64_t sh=0;uint32_t fi=0;mergeable(a,recs[k],sh,fi);const Rec &q=recs[k];
-                    if(a.indexed){const VkDrawIndexedIndirectCommand dc{q.count,q.inst,fi,int32_t(int64_t(q.vo)+sh),q.finst};memcpy(o+(k-i)*20,&dc,20);}
-                    else{const VkDrawIndirectCommand dc{q.count,q.inst,uint32_t(int64_t(q.first)+sh),q.finst};memcpy(o+(k-i)*20,&dc,16);}}
-                r.ind+=VkDeviceSize(j-i)*20;
-                if(a.indexed)vkrec::CmdDrawIndexedIndirect(cmd,r.buf,at,uint32_t(j-i),20);else vkrec::CmdDrawIndirect(cmd,r.buf,at,uint32_t(j-i),20);
-                ++mdi_runs;mdi_draws+=j-i;}
-            i=j;}
-        bind_cache.cmd=VK_NULL_HANDLE;   // the next classic draw binds everything again (pipeline layout, sets, viewport, buffers)
-        register_refs(s);}
-    if(!r.coherent){VkMappedMemoryRange mr{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};mr.memory=r.mem;mr.size=VK_WHOLE_SIZE;vkFlushMappedMemoryRanges(cfg.device,1,&mr);}
-    recs.clear();pending=0;flush_ns+=timing_clock()-t0;in_flush=false;}
+// The draw's counter (zeroed now) and what retire fills from it: its own epoch entry, or (verify) the query entry it is compared with
+uint32_t counter(uint64_t query_abs){Res &r=res[slot_index];const uint32_t c=r.cnt++;reinterpret_cast<uint32_t*>(r.map)[c]=0;++taken;
+    if(verify())slots[slot_index].occb_refs.push_back({counter_epoch,query_abs,uint64_t(c)|(1ull<<32)});
+    else{auto &e=epochs[counter_epoch];e.q.push_back({&recording_slot(),VK_NULL_HANDLE,c,0,false});slots[slot_index].occb_refs.push_back({counter_epoch,e.size()-1,c});counted_epoch=counter_epoch;}
+    return c;}
 void slot_end(Slot &s){if(s.occb_refs.empty())return;
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};mb.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;mb.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
     vkrec::CmdPipelineBarrier(s.cmd,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&mb,0,nullptr,0,nullptr);}
 void retire(Slot &s){const unsigned si=unsigned(&s-slots);if(si>=slot_max || !res[si].map){s.occb_refs.clear();return;}Res &r=res[si];
     if(!r.coherent){VkMappedMemoryRange mr{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};mr.memory=r.mem;mr.size=VK_WHOLE_SIZE;vkInvalidateMappedMemoryRanges(cfg.device,1,&mr);}
     const uint32_t *cnt=reinterpret_cast<const uint32_t*>(r.map);
-    for(auto &x:s.occb_refs){auto e=epochs.find(x[0]);if(e==epochs.end())continue;EpochState &es=e->second;if(x[1]>=es.base && x[1]<es.size()){auto &q=es.q[x[1]-es.base];q.value=x[2]<CNT?cnt[x[2]]:1;q.known=true;}}
+    for(auto &x:s.occb_refs){auto e=epochs.find(x[0]);if(e==epochs.end())continue;EpochState &es=e->second;if(x[1]<es.base || x[1]>=es.size())continue;auto &q=es.q[x[1]-es.base];
+        const uint32_t c=uint32_t(x[2]);const uint64_t fs=c<CNT?cnt[c]:1;
+        if(x[2]>>32){if(!q.known)continue;++v_checked;   // verify: the query's value was read above in this retire
+            if(q.value==fs)++v_equal;else{if(fs<q.value)++v_lower;else ++v_higher;if((fs==0)!=(q.value==0))++v_zero;
+                if(v_logged++<32)xbg_logf("NVN occbatch verify: epoch %llu query %llu counting FS %llu",(unsigned long long)x[0],(unsigned long long)q.value,(unsigned long long)fs);}}
+        else{q.value=fs;q.known=true;}}
     s.occb_refs.clear();}
-// Ops that leave a pending batch alone: state binds, guest-memory uniform updates (the records are copies), counter resets, samples reports,
-// render conditions (a report still pending reads as stale = render), draws (draw() decides). Everything else records it first.
-bool keeps(uint32_t op,const uint8_t *p,size_t n){
-    switch(op){
-    case OP_BEGIN:case OP_END:case OP_JUMP:case OP_CALL:case OP_SET_RT:case OP_VIEWPORTS:case OP_SCISSOR:case OP_DEPTH_RANGE:case OP_BIND_PROGRAM:case OP_BIND_STATE:
-    case OP_BIND_VATTR:case OP_BIND_VSTREAM:case OP_BIND_VBUF:case OP_BIND_UBO:case OP_BIND_SSBO:case OP_BIND_TEX:case OP_BIND_SAMP:case OP_BIND_IMG:case OP_STENCIL:
-    case OP_POLY_OFFSET:case OP_DRAW:case OP_DRAW_IDX:case OP_BLEND_COLOR:case OP_COUNT_:case OP_COUNT_+5:case OP_X_PRIM_RESTART:case OP_X_DEPTH_CLAMP:case OP_X_RAST_DISCARD:
-    case OP_X_RENDER_COND:case OP_X_FENCE_SYNC:case OP_RESET_COUNTER:case OP_UPDATE_UB:case OP_COPY_STRIDE:case OP_COPY_IMAGE_STRIDE:return true;
-    case OP_REPORT_COUNTER:{if(n<8)return false;uint64_t t;memcpy(&t,p,8);return t==NVN_COUNTER_TYPE_SAMPLES_PASSED;}
-    default:return false;}}
-const char *live(int which,long long n){config();if(pending)flush(S_CTL);
-    if(which==0){mode=n<0?int(std::clamp(strtoll(getenv("DM_GFX_OCC_BATCH")?getenv("DM_GFX_OCC_BATCH"):"0",nullptr,0),0ll,7ll)):int(std::clamp(n,0ll,7ll));return mode&1?"applied (proxies batched from the next one)":"applied (off: classic queries)";}
-    if(which==1){max_batch=unsigned(n<0?1024:std::clamp(n,1ll,4096ll));return "applied (next batches)";}
-    ubo_max=unsigned(n<0?1024:std::clamp(n,64ll,16384ll));for(auto &v:vars)if(v.second.pipe){VkPipeline x=v.second.pipe;retire_handle([x]{vkDestroyPipeline(cfg.device,x,nullptr);});}vars.clear();
-    for(auto &v:vs_cache)if(v.second.mod){VkShaderModule m=v.second.mod;retire_handle([m]{vkDestroyShaderModule(cfg.device,m,nullptr);});}vs_cache.clear();return "applied (batched variants rebuilt from the next draws)";}
+const char *live(long long n){config();mode=n<0?int(std::clamp(strtoll(getenv("DM_GFX_OCC_BATCH")?getenv("DM_GFX_OCC_BATCH"):"0",nullptr,0),0ll,15ll)):int(std::clamp(n,0ll,15ll));
+    return mode&1?(mode&8?"applied (counted draws: counting FS and the query, compared)":"applied (counted draws without queries from the next one)"):"applied (off: classic queries)";}
 void report(double f){config();if(!(mode&1) && !seen && !taken)return;
-    xbg_logf("NVN PERF occbatch on=%d seen=%.1f batched=%.1f batches=%.1f per_batch=%.1f mdi_runs=%.1f mdi_draws=%.1f direct=%.1f abandoned=%.2f "
-             "fallback shape=%.1f fs=%.1f vs=%.1f pipe=%.1f path=%.1f ubo=%.1f cap=%.1f ends pass=%.1f pipe=%.1f set=%.1f offs=%.1f view=%.1f dyn=%.1f full=%.1f op=%.1f draw=%.1f pass_end=%.1f submit=%.1f ctl=%.1f flush_ms=%.3f variants=%llu failed=%llu",
-             mode,seen/f,taken/f,batches/f,batches?double(taken)/double(batches):0.0,mdi_runs/f,mdi_draws/f,direct/f,abandoned/f,
-             fb[R_SHAPE]/f,fb[R_FS]/f,fb[R_VS]/f,fb[R_PIPE]/f,fb[R_PATH]/f,fb[R_UBO]/f,fb[R_CAP]/f,
-             ends[S_PASS]/f,ends[S_PIPE]/f,ends[S_SET]/f,ends[S_OFFS]/f,ends[S_VIEW]/f,ends[S_DYN]/f,ends[S_FULL]/f,ends[S_OP]/f,ends[S_DRAW]/f,ends[S_END]/f,ends[S_SUBMIT]/f,ends[S_CTL]/f,
-             flush_ns/1e6/f,(unsigned long long)variants,(unsigned long long)variant_fail);
-    seen=taken=batches=mdi_runs=mdi_draws=direct=abandoned=flush_ns=0;for(auto &x:fb)x=0;for(auto &x:ends)x=0;}
+    xbg_logf("NVN PERF occbatch on=%d seen=%.1f counted=%.1f fallback shape=%.1f fs=%.1f pipe=%.1f path=%.1f cap=%.1f variants=%llu failed=%llu verify checked=%.1f equal=%.1f fs_lower=%.1f fs_higher=%.1f zero_flips=%.1f",
+             mode,seen/f,taken/f,fb[R_SHAPE]/f,fb[R_FS]/f,fb[R_PIPE]/f,fb[R_PATH]/f,fb[R_CAP]/f,(unsigned long long)variants,(unsigned long long)variant_fail,
+             v_checked/f,v_equal/f,v_lower/f,v_higher/f,v_zero/f);
+    seen=taken=v_checked=v_equal=v_lower=v_higher=v_zero=0;for(auto &x:fb)x=0;}
 }
 void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instances=1,uint32_t first_instance=0,const GpuIndirect *gi=nullptr){
     std::optional<XbgCpuTiming::Scope> pre_scope;if(perf_scopes)pre_scope.emplace(timing_now(),XbgCpuTiming::DrawPre);   // [ETERNAL cpu] DM_GFX_PERF_SCOPES: until CPU_SCOPE(Draw) below (skipped draws end here too)
@@ -10548,7 +10410,7 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
             if(use_fast && cacheable && !pipeline.transient)pipeline_fast.emplace(fast,pipeline.pipeline);}
         if(memo && use_fast && pipeline.pipeline && !pipeline.transient){pipe_memo_key=pipe_memo_next;pipe_memo_pipeline=pipeline.pipeline;pipe_memo_valid=true;
             if(dyn_state_mode()&2){dynst::pod[pipe_memo_next]=pipeline.pipeline;++dynst::pod_stores;}}}   // [ETERNAL nx2b] DM_GFX_DYN_STATE 0x2
-    if(pipeline.pipeline && !pipeline.transient)occb::prepare(pipeline.pipeline,ci,d,active_colors,p.samples);else if(occb::slow_once>0)--occb::slow_once;   // [ETERNAL occbatch] a proxy pipeline's batched variant is built here, where ci exists
+    if(pipeline.pipeline && !pipeline.transient)occb::prepare(pipeline.pipeline,ci,d,active_colors,p.samples);else if(occb::slow_once>0)--occb::slow_once;   // [ETERNAL occbatch] a counted draw's pipeline gets its counting variant here, where ci exists
     }   // [ETERNAL] !fast_hit
     // gfx-async-pipelines: this draw is skipped while its pipeline builds in the background
     if(!pipeline.pipeline)return;holes_diag_note(active_colors);   /* [ETERNAL fix2/holes] DM_GFX_HOLES_DIAG */
@@ -10600,11 +10462,11 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
         else{end_open_pass();part_cut(1);c.command=recording_slot().cmd;if(cont && parts::lrz_mode==2 && lrz_touch_image(*dim,c.command))++parts::lrz_touched;}}
     VkQueryPool occlusion{};uint32_t occlusion_index=0;bool counting=state.count_samples && !no_occlusion_queries && !ab_off("occ");
     if(counting && g1::tail_gap){counting=false;++g1::tail_draws;++g1::tail_gap_draws;}   // [ETERNAL g1] DM_GFX_OCC_TAIL: after the epoch's report no report reads these samples
-    // [ETERNAL occbatch] DM_GFX_OCC_BATCH: an occlusion proxy joins the batch (counted by the batch's counting FS) instead of a query run and a draw of its own
-    const occb::Var *ob_var=counting && apipe::samples_open && occb::on()?occb::want(pipeline.pipeline,pipeline.transient,p,d,active_colors,gi!=nullptr,quad_indices.empty() && ui_uy==0 && ui_vs==1):nullptr;
-    if(ob_var)counting=false;
+    // [ETERNAL occbatch] DM_GFX_OCC_BATCH: a counted draw is counted by its pipeline's counting-FS variant instead of a query run (verify: both)
+    const occb::Var *ob_var=counting && apipe::samples_open && occb::on()?occb::want(pipeline.pipeline,pipeline.transient,p,d,active_colors):nullptr;uint64_t ob_qabs=0;
+    if(ob_var){if(occb::verify())end_occlusion_query();else counting=false;}   // verify: a query run of its own
     const bool new_run=counting && (!occlusion_batch_enabled || ab_off("query") || !open_occlusion.cmd || open_pass.cmd!=c.command || open_pass.pass!=p.pass || open_pass.framebuffer!=p.framebuffer);
-    if(new_run){need(cfg.enabled_core.occlusionQueryPrecise,"Precise samples-passed query disabled");occlusion_query(occlusion,occlusion_index);}   // a new pool ends the pass first
+    if(new_run){need(cfg.enabled_core.occlusionQueryPrecise,"Precise samples-passed query disabled");occlusion_query(occlusion,occlusion_index);ob_qabs=epochs[counter_epoch].size()-1;}   // a new pool ends the pass first
     if(open_pass.cmd!=c.command || open_pass.pass!=p.pass || open_pass.framebuffer!=p.framebuffer){end_open_pass();
 #ifdef DM_GAME_ETERNAL
         if(d.entry && d.entry->pool)bindless::before_pass(c.command);   // [ETERNAL] a bindless draw may sample anything written before
@@ -10617,7 +10479,6 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
     ++open_pass.draws;   // [ETERNAL nx2b] DM_GFX_PASS_SPLIT
     if(state.ds.dt || state.ds.st || state.bounds.enable)open_pass.depth_used=true;
     if(state.rt.depth && (state.ds.dw || state.ds.st))open_pass.depth_written=true;if(active_colors)open_pass.color_targets=true;
-    if(!ob_var && occb::pending)occb::flush(occb::S_DRAW);   // [ETERNAL occbatch] the batched proxies go before this draw (and its query run)
     if(new_run){end_occlusion_query();begin_occlusion_query(c.command,occlusion,occlusion_index);}
     // [ETERNAL cpu] the viewport / scissor of this draw (shared by the classic bind block and DM_GFX_RECORD_FAT); false: the draw is skipped
     auto draw_viewport=[&](VkViewport &viewport)->bool{
@@ -10636,8 +10497,7 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
     // [ETERNAL cpu] DM_GFX_RECORD_FAT (needs DM_GFX_RECORD_THREAD): the whole bind state and the draw as one packet; dm-record dedups the binds (vkrec::RBC).
     // Not for GPU-indirect draws, GPU conditional rendering (COND_RENDER=1), pass profiling, STAGE_SETS=3 or pushed set 0 (DM_GFX_PUSH_DESC): those keep the classic packets below.
     bool fat_done=false;
-    if(ob_var){VkViewport viewport{};if(!draw_viewport(viewport))return;occb::add(*ob_var,c.command,p,d,viewport,draw_scissor(),vertex_buffers,bindings,ib,index_type,indexed,count,first,instances,first_instance);fat_done=true;}   // [ETERNAL occbatch] recorded with its batch
-    if(!fat_done && vkrec::fat_on() && !gi && !condr::gpu_would() && !slots[slot_index].prof && !stagesets::ps() && !d.push){   // [P5] DM_GFX_PUSH_DESC draws: the classic path (K_PUSH_DESC)
+    if(!ob_var && vkrec::fat_on() && !gi && !condr::gpu_would() && !slots[slot_index].prof && !stagesets::ps() && !d.push){   // [P5] DM_GFX_PUSH_DESC draws: the classic path (K_PUSH_DESC)
         VkViewport viewport{};if(!draw_viewport(viewport))return;const VkRect2D sc=draw_scissor();
         vkrec::PDrawFat q{};q.pipe=pipeline.pipeline;q.layout=d.pipeline_layout;q.sets[0]=d.set;q.nsets=1;
 #ifdef DM_GAME_ETERNAL
@@ -10654,6 +10514,7 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
         if(vkrec::CmdDrawFat(c.command,q,d.dynamic_offsets.data(),fvb.data())){bind_cache.cmd=VK_NULL_HANDLE;fat_done=true;++dcost::draws;}   // the front's bind cache no longer knows this command buffer
     }
     if(!fat_done){
+    struct ObSwap{PipelineLease &pl;Descriptors &dd;VkPipeline p;VkPipelineLayout l;bool on;~ObSwap(){if(on){pl.pipeline=p;dd.pipeline_layout=l;}}} ob_swap{pipeline,d,pipeline.pipeline,d.pipeline_layout,ob_var!=nullptr};if(ob_var){pipeline.pipeline=ob_var->pipe;d.pipeline_layout=ob_var->layout;}   // [ETERNAL occbatch] the counting variant (put back when the block ends)
     BindCache &bc=bind_cache;if(!bind_cache_enabled || bc.cmd!=c.command || pipeline.transient){bc=BindCache{};bc.cmd=c.command;}
     dcost::config();++dcost::draws;bool dc_touch=false;const bool dc_q=open_occlusion.cmd!=VK_NULL_HANDLE;if(dc_q)++dcost::inquery;   // [ETERNAL drawcost] NVN PERF drawcost
     const uint64_t dc_dyn0=dynst::sets[0]+dynst::sets[1]+dynst::sets[2]+dynst::sets[3]+dynst::sets[4]+dynst::sets[5];
@@ -10677,16 +10538,17 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
     if(d.push)pushd::bind(bc,c.command,d);else   // [P5] DM_GFX_PUSH_DESC
     {const uint32_t no=uint32_t(d.dynamic_offsets.size());
      // [ETERNAL drawcost] DM_GFX_PROBE_KEEPSETS (probe): under the layout bound last, same offset count, the rebind is not recorded (1: only offsets differ, 2: the handle too)
-     const bool dc_keep=dcost::keepsets && bc.layout==d.pipeline_layout && bc.noff==no && no<=32 && (dcost::keepsets>=2 || bc.set==d.set);
+     const bool dc_keep=!ob_var && dcost::keepsets && bc.layout==d.pipeline_layout && bc.noff==no && no<=32 && (dcost::keepsets>=2 || bc.set==d.set);
      if(!dc_keep && (bc.layout!=d.pipeline_layout || bc.set!=d.set || bc.noff!=no || no>32 || (no && memcmp(bc.off,d.dynamic_offsets.data(),no*4)))){
         ++set_binds;set_bind_offsets+=no;if(bc.layout==d.pipeline_layout && bc.set==d.set){++dcost::set_offonly;if(dc_q)++dcost::set_inquery;}
         if(bc.layout==d.pipeline_layout && bc.set==d.set){++set_binds_offsets_only;
             if(bc.noff==no && no<=32){unsigned changed=0;for(uint32_t k=0;k<no;k++)if(bc.off[k]!=d.dynamic_offsets[k]){++changed;++offset_changed_at[k];}++offset_changes[changed<9?changed:9];}}
-        {VkDescriptorSet sets[2]={d.set,VK_NULL_HANDLE};uint32_t nsets=1;
+        {VkDescriptorSet sets[3]={d.set,VK_NULL_HANDLE,VK_NULL_HANDLE};uint32_t nsets=1;
 #ifdef DM_GAME_ETERNAL
          if(d.entry && d.entry->pool){sets[1]=bindless::slot_set();nsets=2;}   // [ETERNAL] set 1: the slot's bindless pool mirror
 #endif
-         if(stagesets::mode>0){if(nsets==2 && bc.bl==d.pipeline_layout && bc.set1==sets[1]){nsets=1;++stagesets::kept;}else{if(nsets==2)++stagesets::both;bc.set1=nsets==2?sets[1]:(bc.bl==d.pipeline_layout?bc.set1:VK_NULL_HANDLE);}bc.bl=d.pipeline_layout;}   // [ETERNAL nx2a] DM_GFX_STAGE_SETS
+         if(ob_var){sets[nsets++]=occb::res[slot_index].set;bc.bl=VK_NULL_HANDLE;bc.set1=VK_NULL_HANDLE;}   // [ETERNAL occbatch] + the counts set (index occ_set = nsets)
+         else if(stagesets::mode>0){if(nsets==2 && bc.bl==d.pipeline_layout && bc.set1==sets[1]){nsets=1;++stagesets::kept;}else{if(nsets==2)++stagesets::both;bc.set1=nsets==2?sets[1]:(bc.bl==d.pipeline_layout?bc.set1:VK_NULL_HANDLE);}bc.bl=d.pipeline_layout;}   // [ETERNAL nx2a] DM_GFX_STAGE_SETS
          vkrec::CmdBindDescriptorSets(c.command,VK_PIPELINE_BIND_POINT_GRAPHICS,d.pipeline_layout,0,nsets,sets,no,d.dynamic_offsets.data());bc.push_l=VK_NULL_HANDLE;}
         if(no<=32){bc.layout=d.pipeline_layout;bc.set=d.set;bc.noff=no;if(no)memcpy(bc.off,d.dynamic_offsets.data(),no*4);}else bc.noff=UINT32_MAX;}
      else if(dc_keep && (bc.set!=d.set || (no && memcmp(bc.off,d.dynamic_offsets.data(),no*4))))++dcost::kept;   // bc keeps what is bound
@@ -10706,12 +10568,14 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
     if(gi){zc::pin_buffer(gi->args->buffer,c.command);if(gi->count)zc::pin_buffer(gi->count->buffer,c.command);if(gi->index)zc::pin_buffer(gi->index->buffer,c.command);}
     pass_prof_draw(c.command);
     const bool cond_gpu_draw=condr::gpu_begin(c.command);
+    if(ob_var){const uint32_t oc=occb::counter(ob_qabs);vkrec::CmdPushConstants(c.command,d.pipeline_layout,VK_SHADER_STAGE_FRAGMENT_BIT,0,4,&oc);}   // [ETERNAL occbatch] this draw's counter
     if(indexed){if(bc.ib!=ib->buffer || bc.ibo!=ib->offset || bc.it!=index_type){vkrec::CmdBindIndexBuffer(c.command,ib->buffer,ib->offset,index_type);bc.ib=ib->buffer;bc.ibo=ib->offset;bc.it=index_type;++dcost::ib_binds;dc_touch=true;}else ++binds_skipped;if(gi){if(gi->count)draw_indexed_indirect_count(c.command,gi->args->buffer,gi->args->offset,gi->count->buffer,gi->count->offset,gi->max_count,gi->stride);else vkrec::CmdDrawIndexedIndirect(c.command,gi->args->buffer,gi->args->offset,1,gi->stride);}
         else vkrec::CmdDrawIndexed(c.command,dcost::count(prim,uint32_t(count)),dcost::inst(indexed->instances),0,indexed->base_vertex,indexed->base_instance);}   // [ETERNAL drawcost] DM_GFX_PROBE_TRI1
     else if(gi){if(gi->count)draw_indirect_count(c.command,gi->args->buffer,gi->args->offset,gi->count->buffer,gi->count->offset,gi->max_count,gi->stride);else vkrec::CmdDrawIndirect(c.command,gi->args->buffer,gi->args->offset,1,gi->stride);}
     else vkrec::CmdDraw(c.command,dcost::count(prim,uint32_t(count)),dcost::inst(instances),first,first_instance);   // [ETERNAL drawcost] DM_GFX_PROBE_TRI1
     if(!dc_touch)++dcost::quiet;
     if(cond_gpu_draw)condr::gpu_end(c.command);
+    if(ob_var && occb::verify())end_occlusion_query();   // [ETERNAL occbatch] verify: the run holds this draw only
     }   // !fat_done
     vkrec::draw_done();   // [ETERNAL cpu] DM_GFX_RECORD_BATCH: the draw's packets go to dm-record together
     DRAW_MARK(6);   // [perf4] section boundary (DM_GFX_DRAW_PROFILE): time since the previous mark goes to section 6-1
@@ -11524,7 +11388,6 @@ void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
         if(chunk::mid)chunk_mid_check();   // [DOOM r1] DM_GFX_CHUNK_MID: same boundary, after the previous command is fully recorded
         if(parts::mode>0)part_check();   // [ETERNAL nx2a] DM_GFX_PARTS: a cheap part instead (no pass open here)
         size_t available=command_available(pc);need(available>=8,"Truncated command header");op_hdr h;memcpy(&h,pc,8);need(h.size>=8 && !(h.size&7) && h.size<=available,"NVN command size outside pool");const uint8_t *p=pc+8;size_t n=h.size-8;cur_op=h.op;if(perf_scopes)++op_counts[h.op&127];
-        if(occb::pending && !occb::keeps(h.op,p,n))occb::flush();   // [ETERNAL occbatch] an op that records GPU work (or reads what the proxies count) ends the batch
         switch(h.op){
         case OP_END:return;
         case OP_BEGIN:break;
@@ -11643,7 +11506,7 @@ void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
                 g1::rep_epoch=counter_epoch;g1::tail_gap_draws=0;g1::tail_gap=g1::tail && !g1::tail_broken;}
             // [ETERNAL g1] DM_GFX_SAMPLES_TS: what marks a samples report's completion (timestamp reports keep the bottom-of-pipe timestamp)
             const VkPipelineStageFlagBits samples_stage=samples_report && g1::ts==2?VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT:VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
-            auto samples_mark=[&](VkCommandBuffer cmd){if(samples_report && (g1::ts==0 || occb::pending)){   /* [ETERNAL occbatch] a report of batched proxies: its draws are recorded later, a timestamp now would precede them */r.slot=&recording_slot();r.ts_mode=1;++g1::ts_derived;return;}
+            auto samples_mark=[&](VkCommandBuffer cmd){if(samples_report && (g1::ts==0 || occb::counted_epoch==counter_epoch)){   /* [ETERNAL occbatch] an epoch counted by the counting FS: no bottom-of-pipe timestamp (WFI) */r.slot=&recording_slot();r.ts_mode=1;++g1::ts_derived;return;}
                 timestamp_query(r.ts,r.ts_index,r.slot);if(cmd==VK_NULL_HANDLE){Slot &ts=recording_slot();++ts.ops;++perf.ops;cmd=ts.cmd;}   // a new pool is reset outside the pass first
                 vkrec::CmdWriteTimestamp(cmd,samples_stage,r.ts,r.ts_index);if(samples_stage==VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT){r.ts_mode=2;++g1::ts_top;}};
             if(type==NVN_COUNTER_TYPE_TIMESTAMP && !heavy_timestamps && !ab_off("timestamps")){
@@ -12012,7 +11875,7 @@ const char *const keys[]={"DM_GFX_COND_RENDER","DM_GFX_MEMO_GEN","DM_GFX_MEMO_GE
     "DM_GFX_SAMPLES_TS","DM_GFX_OCC_TAIL","DM_GFX_PROBE_SCISSOR1","DM_GFX_DIAG",   // [ETERNAL g1]
     "DM_GFX_DISPATCH_RUNS","DM_GFX_CLEAR_OUTSIDE","DM_GFX_PASS_GMEM","DM_GFX_PASS_GMEM_DRAWS","DM_GFX_PASS_GMEM_PIXELS","DM_GFX_OCC_COPY_WFI",   // [ETERNAL gpu] xbg_gsync.h
     "DM_GFX_PROBE_TRI1","DM_GFX_PROBE_KEEPSETS","DM_GFX_RP_DEPS",   // [ETERNAL drawcost]
-    "DM_GFX_OCC_BATCH","DM_GFX_OCC_BATCH_MAX","DM_GFX_OCC_BATCH_UBO"};   // [ETERNAL occbatch]
+    "DM_GFX_OCC_BATCH"};   // [ETERNAL occbatch]
 constexpr size_t NK=sizeof keys/sizeof keys[0];std::string last[NK];std::atomic<bool> want_state{false};
 void loop(){
     pthread_setname_np(pthread_self(),"dm-ctl");long off=0;char line[1100];
@@ -12077,7 +11940,7 @@ void apply(){
         else if(!strcmp(k,"DM_GFX_PROBE_KEEPSETS")){dcost::config();dcost::keepsets=int(std::clamp(n,0ll,2ll));}
         else if(!strcmp(k,"DM_GFX_RP_DEPS")){gsync::init();gsync::rp_deps=int(n)&3;   // [ETERNAL drawcost] render passes cached per mode (key word), pipelines stay
             note="applied to passes begun from now (the open one keeps its dependencies; switching 2 -> 0 can show one frame of a stale depth-feedback read)";}
-        else if(!strncmp(k,"DM_GFX_OCC_BATCH",16)){note=occb::live(k[16]==0?0:!strcmp(k+16,"_MAX")?1:2,v.empty()?-1:n);}   // [ETERNAL occbatch] the next proxies (a pending batch is recorded first)
+        else if(!strcmp(k,"DM_GFX_OCC_BATCH")){note=occb::live(v.empty()?-1:n);}   // [ETERNAL occbatch] the next counted draws
         else if(!strcmp(k,"DM_GFX_OCC_COPY_WFI")){occ::config();occ::copy_wfi=v.empty()?-1:int(std::clamp(n,-1ll,1ll));note=occ::copy_drain()?"applied (on)":"applied (off)";}   // [ETERNAL occ] the next slot's copies
         else if(!strcmp(k,"DM_GFX_DIAG")){g1::config();g1::diag_off=!v.empty() && n==0;const bool on=!g1::diag_off;   // [ETERNAL g1] each switch back to its own value when on
             crumbs::live(on?int(ctl_num("DM_GFX_CRUMBS",0)):0);

@@ -1,4 +1,8 @@
-// [ETERNAL occbatch] Batched occlusion proxies (DM_GFX_OCC_BATCH). Eternal tests ~2200 objects a frame with the depthocclusion
+// [ETERNAL occbatch] Counted draws without occlusion queries (DM_GFX_OCC_BATCH). History: 2d4f0cc batched them (this file's
+// xbg_spirv_occb_vs + one multi-draw per run); on the device the batched depth pre-pass broke distant geometry (per-draw uniforms copied at
+// record time vs. the zero-copy reads of the shading pass, and a vertex shader no longer bit-identical to the one the EQUAL pass pairs
+// with), so the engine now keeps every draw as it was and only swaps the occlusion query for the counting fragment shader below.
+// Original notes of the batched design: Eternal tests ~2200 objects a frame with the depthocclusion
 // renderprog (a96b7a4b300306c1 / 6e29cfbbfb7de75f: position x c3[0..3], no colour written): ResetCounter, one proxy draw,
 // ReportCounter, each with its own UBO offset. The host collects runs of such draws and replays them as one draw (multi-draw
 // indirect) or a few, without occlusion queries: the proxy's vertex shader reads its per-draw uniforms from one batch block indexed
@@ -195,11 +199,11 @@ bool xbg_spirv_occb_fs_replaceable(const uint32_t *w,size_t n,const char **why){
     return true;
 }
 
-bool xbg_spirv_occb_fs(uint32_t location,uint32_t set,uint32_t binding,bool subgroup,std::vector<uint32_t> &out){
+bool xbg_spirv_occb_fs(uint32_t set,uint32_t binding,bool subgroup,std::vector<uint32_t> &out){
     if(subgroup)out.assign(std::begin(xbg_occb_fs_sg_spv),std::end(xbg_occb_fs_sg_spv));else out.assign(std::begin(xbg_occb_fs_plain_spv),std::end(xbg_occb_fs_plain_spv));
     unsigned patched=0;
     for(size_t i=5;i<out.size();){const uint32_t c=out[i]>>16,op=out[i]&0xffffu;if(!c || i+c>out.size())return false;
-        if(op==OpDecorate && c==4){if(out[i+2]==DecLocation){out[i+3]=location;++patched;}else if(out[i+2]==DecDescriptorSet){out[i+3]=set;++patched;}else if(out[i+2]==DecBinding){out[i+3]=binding;++patched;}}
+        if(op==OpDecorate && c==4){if(out[i+2]==DecDescriptorSet){out[i+3]=set;++patched;}else if(out[i+2]==DecBinding){out[i+3]=binding;++patched;}}
         if(op==OpFunction)break;i+=c;}
-    return patched==3;
+    return patched==2;
 }
