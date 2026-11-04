@@ -1928,7 +1928,7 @@ void save_pipeline_cache(){
     cache_saver=std::thread([unsaved]{setpriority(PRIO_PROCESS,0,10);write_pipeline_cache(unsaved);cache_save_busy=false;});
 }
 extern bool tex_dirty;extern uint64_t tex_dirty_tracked,tex_dirty_checks,tex_dirty_changed;extern uint64_t hash_site_bytes[4],hash_site_calls[4];extern std::map<int,uint64_t> pass_end_lines;extern uint64_t read_break_why[8],depth_feedback_reads;namespace zc{extern int enabled;extern uint64_t hits,sticky_misses,align_misses,pending_misses,mapped_bytes;void lifecycle_stats();}
-namespace zc{void miss_report(double f);}   // [ETERNAL snap-reasons] NVN PERF snap-miss line
+namespace zc{void miss_report(double f);void copy_report(double f);}   // [ETERNAL snap-reasons] NVN PERF snap-miss line
 namespace bda{void report(double f);}   // [ETERNAL] NVN PERF bda line (DM_GFX_BDA)
 int snap_trim_mode();int snap_front_mode();extern uint64_t snap_front_early,snap_sub_views,snap_sub_bytes,snap_trim_binds,snap_trim_saved,snap_trim_scans,snap_trim_scan_idx,snap_trim_full;
 extern uint64_t guest_barriers_skipped,storage_chained,storage_merges,barriers_avoided,pro_copies,partial_blocks,partial_bytes,partial_uploads,partial_prologue,gpu_indirect_draws,gpu_indirect_fallbacks,gpu_indirect_cpu;   // texture checks through the dirty tracker (get_image)
@@ -1998,7 +1998,7 @@ void perf_frame(){
     xbg_logf("NVN PERF uniform_trimmed_bindings=%llu snap_mb_per_frame other=%.2f vertex=%.2f index=%.2f storage=%.2f texel=%.2f uniform=%.2f requested vertex=%.2f index=%.2f storage=%.2f",(unsigned long long)uniform_trimmed.load(),snap_site_bytes[0]/1048576.0/f,snap_site_bytes[1]/1048576.0/f,snap_site_bytes[2]/1048576.0/f,snap_site_bytes[3]/1048576.0/f,snap_site_bytes[4]/1048576.0/f,snap_site_bytes[5]/1048576.0/f,snap_site_req[1]/1048576.0/f,snap_site_req[2]/1048576.0/f,snap_site_req[3]/1048576.0/f);for(auto &b:snap_site_bytes)b=0;for(auto &b:snap_site_req)b=0;
     xbg_logf("NVN PERF quad_rewrites=%llu warp_rewrites=%llu ldc_folds=%llu temps_forwarded=%llu nan_minmax=%llu",(unsigned long long)quad_rewrites.load(std::memory_order_relaxed),(unsigned long long)warp_rewrites.load(std::memory_order_relaxed),(unsigned long long)ldc_folds.load(std::memory_order_relaxed),(unsigned long long)temps_forwarded.load(std::memory_order_relaxed),(unsigned long long)nan_minmax_swaps.load(std::memory_order_relaxed));
     xbg_logf("NVN PERF gpu-ports ldc_canon=%llu canon_merges=%llu f2i_notrunc=%llu psize_modules=%llu nan_sat_kept=%llu lazy_clear folded=%.2f flushed=%.2f appended=%.2f clear_attachments=%.2f",(unsigned long long)gp_canon.load(std::memory_order_relaxed),(unsigned long long)gp_canon_merges.load(std::memory_order_relaxed),(unsigned long long)gp_f2i.load(std::memory_order_relaxed),(unsigned long long)gp_psize.load(std::memory_order_relaxed),(unsigned long long)gp_nan_sat_kept.load(std::memory_order_relaxed),gp_lazy_folded/f,gp_lazy_flushed/f,gp_lazy_appended/f,gp_clear_att/f);gp_lazy_folded=gp_lazy_flushed=gp_lazy_appended=gp_clear_att=0;
-    xbg_logf("NVN PERF snapfront front_hits=%.1f map_hits=%.1f invalidations=%.1f erased=%.1f fast_skips=%.1f walked=%.1f big_checks=%.1f",snap_front_hits/f,snap_map_hits/f,snap_invalidations/f,snap_invalidated/f,snap_fast_skips/f,snap_inval_walk/f,snap_inval_big/f);snap_fast_skips=0;snap_inval_walk=snap_inval_big=0;/* [ETERNAL cpu] walked / big_checks: DM_GFX_CPU_FIX 0x1 */zc::miss_report(f);bda::report(f);zcv::report(f);
+    xbg_logf("NVN PERF snapfront front_hits=%.1f map_hits=%.1f invalidations=%.1f erased=%.1f fast_skips=%.1f walked=%.1f big_checks=%.1f",snap_front_hits/f,snap_map_hits/f,snap_invalidations/f,snap_invalidated/f,snap_fast_skips/f,snap_inval_walk/f,snap_inval_big/f);snap_fast_skips=0;snap_inval_walk=snap_inval_big=0;/* [ETERNAL cpu] walked / big_checks: DM_GFX_CPU_FIX 0x1 */zc::miss_report(f);zc::copy_report(f);bda::report(f);zcv::report(f);
     if(snap_trim_mode() || snap_front_mode()){xbg_logf("NVN PERF snap-trim mode=%d trimmed_binds=%.1f saved_mb=%.2f untrimmed_binds=%.1f index_scans=%.1f scanned_kidx=%.1f | front mode=%d early_hits=%.1f sub_views=%.1f sub_mb=%.2f",snap_trim_mode(),snap_trim_binds/f,snap_trim_saved/1048576.0/f,snap_trim_full/f,snap_trim_scans/f,snap_trim_scan_idx/1000.0/f,snap_front_mode(),snap_front_early/f,snap_sub_views/f,snap_sub_bytes/1048576.0/f);snap_trim_binds=snap_trim_saved=snap_trim_full=snap_trim_scans=snap_trim_scan_idx=snap_front_early=snap_sub_views=snap_sub_bytes=0;}xbg_logf("NVN PERF textures bc_native=%llu bc_decoded=%llu live_images=%.1fMB bc_images=%.1fMB bc_payload=%.1fMB",(unsigned long long)native_bc_images,(unsigned long long)decoded_bc_images,image_bytes_live/1048576.0,bc_image_bytes_live/1048576.0,bc_data_bytes_live/1048576.0);snap_front_hits=snap_map_hits=snap_invalidations=snap_invalidated=0;
     if(bright::enabled){xbg_logf("NVN PERF bright applied=%.2f k=%.2f",bright::applied/f,bright::last_k);bright::applied=0;}
     if(holes_dx::pre || holes_dx::eq || holes_dx::a2c || holes_dx::restart_list || holes_dx::byp_over){using namespace holes_dx;xbg_logf("NVN PERF holes pre=%.1f eq=%.1f eq_nomatch=%.1f[mode=%.1f cull=%.1f front=%.1f bias=%.1f clamp=%.1f discard=%.1f bounds=%.1f vp=%.1f sc=%.1f nopre=%.1f] a2c=%.1f a2c_off=%.1f restart_list=%.1f bypass_overwrite=%.1f diff=%.1f nontrivial=%.1f extra_lists=%.1f inst_replay=%.1f eq_bias=%.1f",pre/f,eq/f,eq_nomatch/f,nomatch_field[0]/f,nomatch_field[1]/f,nomatch_field[2]/f,nomatch_field[3]/f,nomatch_field[4]/f,nomatch_field[5]/f,nomatch_field[6]/f,nomatch_field[7]/f,nomatch_field[8]/f,nomatch_field[9]/f,a2c/f,a2c_off/f,restart_list/f,byp_over/f,byp_over_diff/f,byp_nontriv/f,byp_extra/f,byp_inst/f,eq_bias/f);pre=eq=eq_nomatch=a2c=a2c_off=restart_list=byp_over=byp_over_diff=byp_nontriv=byp_extra=byp_inst=eq_bias=0;memset(nomatch_field,0,sizeof nomatch_field);}
@@ -2879,7 +2879,27 @@ void classify(unsigned s,unsigned w,uint64_t a,uint64_t n,uint64_t weight){
 #endif
     if(k==1)c=C_VIRT;else if(k==2)c=C_PHYS;else{uint64_t lo=0,hi=0;if(mtl_addr_range(a,n,&lo,&hi)){const uint64_t sz=hi-lo;c=(lo&4095)||(sz&4095)?C_UNAL:sz<(1u<<20)?C_SMALL:C_BIG;}}
     cls_n[w==ZW_STRADDLE][s][c]+=weight;}
-inline void miss_note(uint8_t w,uint64_t a,uint64_t n,unsigned site=snap_site){const int m=reasons_mode();if(!m)return;const unsigned s=site<6?site:0;++miss_n[s][w];miss_b[s][w]+=n;
+// [ETERNAL cpu] DM_GFX_SNAP_COPY=1 (default 0): what a zero-copy miss turned into, per snap site x miss reason (NVN PERF snap-copy): copied (CPU memcpy into the
+// arena: copy, plus merge = copy + GPU patch of pending results, zero = unmapped block read as zeros, wtrack = dirty pages of a write-tracked storage copy)
+// or served without a copy (map = an earlier snapshot of the submission, view = a pending GPU result, sub = a view into an earlier snapshot, vcache).
+// "zcoff" = the zero-copy lookup was not asked (DM_GFX_ZEROCOPY off, a UI-shifted block, DM_GFX_ZC_UBO_MIN). Copies outside snapshot(): idx8 (8-bit index
+// lists widened to 16 bits on the CPU; Turnip has VK_KHR_index_type_uint8, not enabled), quad (quad lists expanded to triangles), zvb (zero vertex binding).
+int copy_mode(){static int m=-1;if(m<0){const char *e=getenv("DM_GFX_SNAP_COPY");m=e&&*e?atoi(e):0;if(m)xbg_logf("NVN snap-copy=%d (DM_GFX_SNAP_COPY: zero-copy misses by outcome)",m);}return m;}
+enum Out:uint8_t{O_MAP,O_VIEW,O_SUB,O_VCACHE,O_WTRACK,O_MERGE,O_COPY,O_ZERO,O_N};
+uint8_t last_why=ZW_N;   // the reason the current snapshot() / uniform_snapshot() missed zero-copy (ZW_N: not asked)
+uint64_t out_n[6][ZW_N+1][O_N]={},out_b[6][ZW_N+1][O_N]={},xcopy_n[3]={},xcopy_b[3]={};
+inline void out_note(unsigned site,uint8_t o,uint64_t bytes){if(copy_mode()<=0)return;const unsigned s=site<6?site:0;++out_n[s][last_why][o];out_b[s][last_why][o]+=bytes;}
+inline void xcopy(unsigned k,uint64_t bytes){if(copy_mode()<=0)return;++xcopy_n[k];xcopy_b[k]+=bytes;}
+void copy_report(double f){if(copy_mode()<=0)return;static const char *sn[6]={"other","vertex","index","storage","texel","uniform"},*wn[ZW_N+1]={"ok","sync","pend","nochunk","straddle","align","sticky","vunbound","zcoff"},
+        *on[O_N]={"map","view","sub","vcache","wtrack","merge","copy","zero"};
+    char line[1600];int at=snprintf(line,sizeof line,"NVN PERF snap-copy");
+    for(unsigned s=0;s<6 && at<int(sizeof line)-160;s++){uint64_t any=0;for(unsigned w=0;w<=ZW_N;w++)for(unsigned o=0;o<O_N;o++)any+=out_n[s][w][o];if(!any)continue;
+        at+=snprintf(line+at,sizeof line-at," | %s",sn[s]);
+        for(unsigned o=O_WTRACK;o<O_N && at<int(sizeof line)-100;o++)for(unsigned w=0;w<=ZW_N && at<int(sizeof line)-60;w++)if(out_n[s][w][o])at+=snprintf(line+at,sizeof line-at," %s:%s=%.0f(%.2fMB)",on[o],wn[w],out_n[s][w][o]/f,out_b[s][w][o]/1048576.0/f);
+        at+=snprintf(line+at,sizeof line-at," nocopy");for(unsigned o=0;o<O_WTRACK && at<int(sizeof line)-40;o++){uint64_t n=0;for(unsigned w=0;w<=ZW_N;w++)n+=out_n[s][w][o];if(n)at+=snprintf(line+at,sizeof line-at," %s=%.0f",on[o],n/f);}}
+    at+=snprintf(line+at,sizeof line-at," | other idx8=%.0f(%.2fMB) quad=%.0f(%.2fMB) zvb=%.0f",xcopy_n[0]/f,xcopy_b[0]/1048576.0/f,xcopy_n[1]/f,xcopy_b[1]/1048576.0/f,xcopy_n[2]/f);
+    xbg_logf("%s",line);memset(out_n,0,sizeof out_n);memset(out_b,0,sizeof out_b);memset(xcopy_n,0,sizeof xcopy_n);memset(xcopy_b,0,sizeof xcopy_b);}
+inline void miss_note(uint8_t w,uint64_t a,uint64_t n,unsigned site=snap_site){last_why=w;const int m=reasons_mode();if(!m)return;const unsigned s=site<6?site:0;++miss_n[s][w];miss_b[s][w]+=n;
     if((w==ZW_NOCHUNK || w==ZW_STRADDLE) && (m>=2 || !(++nc_tick&63)))classify(s,w,a,n,m>=2?1:64);}
 inline void note_hit(unsigned site=snap_site){++site_hit[site<6?site:0];}
 bool view(uint64_t address,uint64_t bytes,VkDeviceSize align,Buffer &out){
@@ -3192,7 +3212,7 @@ const Buffer *snap_containing(const SnapMap &m,uint64_t address,uint64_t bytes,u
 bool overlaps_pending(uint64_t address,uint64_t bytes);
 bool snap_no_sync=false;bool gpu_merge_pending(uint64_t base,uint64_t bytes,const std::function<Buffer()> &alloc,Buffer &dst);   // [DOOM] GPU-indirect index range: overlapping pending results are arguments, not indices
 Buffer snapshot_slow(uint64_t address,size_t bytes,VkDeviceSize align);
-Buffer snapshot(uint64_t address,size_t bytes,VkDeviceSize align=4){CPU_SCOPE(Snapshot);
+Buffer snapshot(uint64_t address,size_t bytes,VkDeviceSize align=4){CPU_SCOPE(Snapshot);zc::last_why=zc::ZW_N;
     SnapFront &f=snap_front_for(0,address,bytes);
     if(snap_front_mode()>=1 && f.epoch==snapshot_epoch && f.address==address && f.bytes==bytes){++perf.snapshot_hits;++snap_front_hits;++snap_front_early;return f.buffer;}   // [ETERNAL snap-reasons] DM_GFX_SNAP_FRONT
     if(zc::enabled>0){if(!snap_no_sync){Buffer z;if(!overlaps_pending(address,bytes)){if(zc::view(address,bytes,align,z)){zc::note_hit();return z;}zc::miss_note(zc::why,address,bytes);}else{if(zc::find(address,bytes))++zc::pending_misses;zc::miss_note(zc::ZW_PEND,address,bytes);}}else zc::miss_note(zc::ZW_SYNC,address,bytes);}
@@ -3201,23 +3221,23 @@ Buffer snapshot(uint64_t address,size_t bytes,VkDeviceSize align=4){CPU_SCOPE(Sn
 }
 Buffer snapshot_slow(uint64_t address,size_t bytes,VkDeviceSize align){
     auto key=std::make_pair(address,uint64_t(bytes));auto it=snapshots.find(key);
-    if(it!=snapshots.end()){++perf.snapshot_hits;++snap_map_hits;return it->second;}
-    {Buffer view;if(pending_view(address,bytes,align,view)){snapshots.emplace(key,view);snapshot_maxlen=std::max<uint64_t>(snapshot_maxlen,bytes);return view;}}
+    if(it!=snapshots.end()){++perf.snapshot_hits;++snap_map_hits;zc::out_note(snap_site,zc::O_MAP,bytes);return it->second;}
+    {Buffer view;if(pending_view(address,bytes,align,view)){snapshots.emplace(key,view);snapshot_maxlen=std::max<uint64_t>(snapshot_maxlen,bytes);zc::out_note(snap_site,zc::O_VIEW,bytes);return view;}}
     // [ETERNAL snap-reasons] a miss whose range lies inside an earlier snapshot of this submission (DM_GFX_SNAP_FRONT=2: a view into it; else counted, sampled 1 in 64)
     if(snap_front_mode()>=2 || zc::reasons_mode()){static unsigned tick=0;if(snap_front_mode()>=2 || zc::reasons_mode()>=2 || !(++tick&63)){uint64_t base=0;bool same=false;const Buffer *e=snap_containing(snapshots,address,bytes,base,same);
         const unsigned st=snap_site<6?snap_site:0,wgt=snap_front_mode()>=2 || zc::reasons_mode()>=2?1:64;
         if(same)zc::probe_same[st]+=wgt;if(e){zc::probe_in[st]+=wgt;zc::probe_in_b[st]+=uint64_t(bytes)*wgt;
             if(snap_front_mode()>=2 && e->buffer && !overlaps_pending(address,bytes)){Buffer sub=*e;const uint64_t delta=address-base;if(!((sub.offset+delta)%std::max<VkDeviceSize>(align,4))){sub.offset+=delta;sub.size=bytes;if(sub.mapped)sub.mapped=static_cast<uint8_t*>(sub.mapped)+delta;
-                snapshots.emplace(key,sub);++snap_sub_views;snap_sub_bytes+=bytes;return sub;}}}}}
+                snapshots.emplace(key,sub);++snap_sub_views;snap_sub_bytes+=bytes;zc::out_note(snap_site,zc::O_SUB,bytes);return sub;}}}}}
     ++perf.snapshot_misses;perf.snapshot_bytes+=bytes;snap_site_req[snap_site<6?snap_site:0]+=bytes;if(snap_site==3){static unsigned logged=0;if(logged<40 && bytes>=65536){++logged;xbg_logf("NVN PERF storage_snapshot addr=%#llx bytes=%zu frame=%llu",(unsigned long long)address,bytes,(unsigned long long)stats.presents.load());}++storage_snap_count;if(timing_now())for(uint64_t pg=address>>12;pg<=(address+bytes-1)>>12;pg++)storage_pages.insert(pg);}   // page union: timed frames only (~4.8k inserts per D2R frame)
     {static unsigned n=0;for(auto &w:pending_writebacks)if(xbg_wb_overlaps(address,bytes,w.addr,w.bytes)){if(n++<20)xbg_logf("NVN snapshot partial-cover sync site=%u read=%#llx+%zu writeback=%#llx+%llu align=%llu",snap_site,(unsigned long long)address,bytes,(unsigned long long)w.addr,(unsigned long long)w.bytes,(unsigned long long)align);break;}}
-    {Buffer m;if(!snap_no_sync && gpu_merge_pending(address,bytes,[&]{return stream_buffer(bytes,reinterpret_cast<const void*>(address),bytes);},m))return m;}
+    {Buffer m;if(!snap_no_sync && gpu_merge_pending(address,bytes,[&]{return stream_buffer(bytes,reinterpret_cast<const void*>(address),bytes);},m)){zc::out_note(snap_site,zc::O_MERGE,bytes);return m;}}
     if(!snap_no_sync)
     cpu_access(address,bytes,1);   // a pending GPU result that only partly covers the range (or is misaligned for a view) lands first
-    if(snap_site==3 && bytes>=wtrack::min_bytes && wtrack::enabled && !ab_off("wtrack")){Buffer t;if(wtrack::snapshot(address,bytes,t)){snapshots.emplace(key,t);snapshot_maxlen=std::max<uint64_t>(snapshot_maxlen,bytes);return t;}}
-    if((snap_site==1 || snap_site==2) && vcache::enabled && !ab_off("vcache")){Buffer v;if(vcache::lookup(address,bytes,v)){snapshots.emplace(key,v);snapshot_maxlen=std::max<uint64_t>(snapshot_maxlen,bytes);return v;}}
+    if(snap_site==3 && bytes>=wtrack::min_bytes && wtrack::enabled && !ab_off("wtrack")){Buffer t;if(wtrack::snapshot(address,bytes,t)){snapshots.emplace(key,t);snapshot_maxlen=std::max<uint64_t>(snapshot_maxlen,bytes);zc::out_note(snap_site,zc::O_WTRACK,bytes);return t;}}
+    if((snap_site==1 || snap_site==2) && vcache::enabled && !ab_off("vcache")){Buffer v;if(vcache::lookup(address,bytes,v)){snapshots.emplace(key,v);snapshot_maxlen=std::max<uint64_t>(snapshot_maxlen,bytes);zc::out_note(snap_site,zc::O_VCACHE,bytes);return v;}}
     snap_site_bytes[snap_site<6?snap_site:0]+=bytes;
-    Buffer b=mt::copy(bytes,reinterpret_cast<const void*>(address),bytes,false,!snap_no_sync,snap_site);snapshots.emplace(key,b);snapshot_maxlen=std::max<uint64_t>(snapshot_maxlen,bytes);return b;   // [ETERNAL S5] DM_GFX_MT: the copy may run on a dm-mt worker
+    Buffer b=mt::copy(bytes,reinterpret_cast<const void*>(address),bytes,false,!snap_no_sync,snap_site);snapshots.emplace(key,b);snapshot_maxlen=std::max<uint64_t>(snapshot_maxlen,bytes);zc::out_note(snap_site,zc::O_COPY,bytes);return b;   // [ETERNAL S5] DM_GFX_MT: the copy may run on a dm-mt worker
 }
 struct Commands {
     VkCommandBuffer command{};bool draw=false,lazy=false;
@@ -6838,7 +6858,7 @@ void flk_frame(){flk::init();if(!flk::diag)return;++flk::frames;
 // CPU cache invalidation only; already-recorded descriptors and backing pins remain alive until their slot fence.
 void zc_mapping_changed(uint64_t address,uint64_t bytes){if(mt::busy())mt::drain(mt::D_MAP);   /* [ETERNAL S5] DM_GFX_MT: no deferred copy reads a range being remapped */++buffer_memo_epoch;snapshot_reset();for(auto &s:slots)s.set_cache.clear();
     auto &e=zcubo::entries;e.erase(std::remove_if(e.begin(),e.end(),[&](const zcubo::Entry &x){return x.addr<address+bytes && address<x.addr+x.bytes;}),e.end());}
-Buffer uniform_snapshot(uint64_t address,size_t copy){
+Buffer uniform_snapshot(uint64_t address,size_t copy){zc::last_why=zc::ZW_N;
     if(snap_front_mode()>=1 && !(g_ui_moff!=0 && address==g_ui_moff_addr)){SnapFront &f=snap_front_for(1,address,copy);if(f.epoch==snapshot_epoch && f.address==address && f.bytes==copy){++perf.snapshot_hits;++snap_front_hits;++snap_front_early;return f.buffer;}}   // [ETERNAL snap-reasons] DM_GFX_SNAP_FRONT
     if(zc::enabled>0 && !(g_ui_moff!=0 && address==g_ui_moff_addr) && !zcubo::bypass(copy)){Buffer z;size_t n=uniform_range(copy);if(!overlaps_pending(address,n)){if(zc::view(address,n,properties.limits.minUniformBufferOffsetAlignment,z)){zc::note_hit(5);zcubo::bound(address,n);return z;}zc::miss_note(zc::why,address,n,5);}else zc::miss_note(zc::ZW_PEND,address,n,5);}
     if(g_ui_moff!=0 && address==g_ui_moff_addr && copy>=64){   // 界面下移：投影矩阵另拷一份加纵向偏移，不进快照缓存 | UI shift: a separate copy of the projection matrix with a vertical offset, kept out of the snapshot caches
@@ -6853,8 +6873,8 @@ Buffer uniform_snapshot_cached(uint64_t address,size_t copy){CPU_SCOPE(Snapshot)
 uint64_t uniform_gpu_merges=0;   // [ETERNAL] uniform blocks completed from pending GPU results on the GPU
 Buffer uniform_snapshot_slow(uint64_t address,size_t copy){
     size_t n=uniform_range(copy);auto key=std::make_pair(address,uint64_t(copy));
-    auto it=uniform_snapshots.find(key);if(it!=uniform_snapshots.end()){++perf.snapshot_hits;++snap_map_hits;return it->second;}
-    {Buffer view;if(pending_view(address,n,properties.limits.minUniformBufferOffsetAlignment,view)){uniform_snapshots.emplace(key,view);snapshot_maxlen=std::max<uint64_t>(snapshot_maxlen,n);return view;}}
+    auto it=uniform_snapshots.find(key);if(it!=uniform_snapshots.end()){++perf.snapshot_hits;++snap_map_hits;zc::out_note(5,zc::O_MAP,copy);return it->second;}
+    {Buffer view;if(pending_view(address,n,properties.limits.minUniformBufferOffsetAlignment,view)){uniform_snapshots.emplace(key,view);snapshot_maxlen=std::max<uint64_t>(snapshot_maxlen,n);zc::out_note(5,zc::O_VIEW,copy);return view;}}
     ++perf.snapshot_misses;perf.snapshot_bytes+=copy;snap_site_bytes[5]+=copy;snap_site_req[5]+=copy;
 #ifdef DM_GAME_ETERNAL
     // [ETERNAL] a (re)submitted command buffer can bind a uniform block in guest memory the game has unmapped since (VAMM):
@@ -6865,16 +6885,16 @@ Buffer uniform_snapshot_slow(uint64_t address,size_t copy){
         const uint64_t avail=std::min<uint64_t>(mtl_addr_avail(address),copy);
         static uint64_t nz=0;if(!(nz++&(nz-1)))xbg_logf("NVN uniform block %#llx+%zu: %llu bytes in a live memory pool, zeros after (%llu times)",(unsigned long long)address,copy,(unsigned long long)avail,(unsigned long long)nz);
         std::vector<uint8_t> tmp(copy,0);if(avail){cpu_access(address,avail,2);memcpy(tmp.data(),reinterpret_cast<const void*>(address),size_t(avail));}
-        Buffer z=stream_buffer(n,tmp.data(),copy,true);uniform_snapshots.emplace(key,z);return z;}}
+        Buffer z=stream_buffer(n,tmp.data(),copy,true);uniform_snapshots.emplace(key,z);zc::out_note(5,zc::O_ZERO,copy);return z;}}
 #endif
 #ifdef DM_GAME_ETERNAL
     // [ETERNAL] a block partly written by pending GPU work (a compute pass's results read as uniforms by the next draws, as on the
     // Switch where the GPU just reads its own writes): copy the GPU results over the guest bytes on the GPU instead of stopping the CPU
     // for them (cpu_access why 2: about half of the ~4 full GPU syncs a menu frame took on an Adreno 750)
-    if(!snap_no_sync){Buffer m;if(gpu_merge_pending(address,copy,[&]{return stream_buffer(n,reinterpret_cast<const void*>(address),copy,true);},m)){++uniform_gpu_merges;uniform_snapshots.emplace(key,m);snapshot_maxlen=std::max<uint64_t>(snapshot_maxlen,copy);return m;}}
+    if(!snap_no_sync){Buffer m;if(gpu_merge_pending(address,copy,[&]{return stream_buffer(n,reinterpret_cast<const void*>(address),copy,true);},m)){++uniform_gpu_merges;uniform_snapshots.emplace(key,m);snapshot_maxlen=std::max<uint64_t>(snapshot_maxlen,copy);zc::out_note(5,zc::O_MERGE,copy);return m;}}
 #endif
     cpu_access(address,copy,2);
-    Buffer b=mt::copy(n,reinterpret_cast<const void*>(address),copy,true,!snap_no_sync,5);uniform_snapshots.emplace(key,b);   /* [ETERNAL S5] DM_GFX_MT */snapshot_maxlen=std::max<uint64_t>(snapshot_maxlen,copy);return b;
+    Buffer b=mt::copy(n,reinterpret_cast<const void*>(address),copy,true,!snap_no_sync,5);uniform_snapshots.emplace(key,b);   /* [ETERNAL S5] DM_GFX_MT */snapshot_maxlen=std::max<uint64_t>(snapshot_maxlen,copy);zc::out_note(5,zc::O_COPY,copy);return b;
 }
 // Descriptor memo (iOS "same inputs -> reuse the parameter block"): within one guest submit, a draw whose shaders and
 // bound inputs (buffer ranges, texture/sampler handles, pools, driver generations, viewport) equal an earlier draw's
@@ -9677,12 +9697,12 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
                     else{const uint32_t *q=static_cast<const uint32_t*>(ib->mapped);uint32_t m=0;for(int i=0;i<count;i++)m=std::max(m,q[i]);mx=m;}
                     const int64_t top=int64_t(indexed->base_vertex)+int64_t(mx)+1;   // a restart-value maximum (all ones) or a non-positive top: keep the whole range
                     if(mx!=(indexed->itype==1?0xFFFFu:0xFFFFFFFFu) && top>0)trim_vn=uint64_t(top);}}}}
-    for(auto &b:bindings){if(int(b.binding)==zero_binding){const uint32_t zero[4]={0};vertex_buffers.push_back({b.binding,d.keep(stream_buffer(sizeof(zero),zero,sizeof(zero)))});continue;}auto r=state.vb[b.binding];need(r.address && r.size,"Unbound vertex buffer");
+    for(auto &b:bindings){if(int(b.binding)==zero_binding){const uint32_t zero[4]={0};vertex_buffers.push_back({b.binding,d.keep(stream_buffer(sizeof(zero),zero,sizeof(zero)))});zc::xcopy(2,sizeof(zero));continue;}auto r=state.vb[b.binding];need(r.address && r.size,"Unbound vertex buffer");
         size_t vsz=r.size;if(trim_vn|trim_in){const uint64_t n=b.inputRate==VK_VERTEX_INPUT_RATE_INSTANCE?trim_in:trim_vn;uint32_t end=0;for(auto &a:attributes)if(a.binding==b.binding)end=std::max(end,a.offset+16);   // 16 = widest vertex attribute
             if(n && end){uint64_t want=(n-1)*b.stride+end;want=want<=4096?(want+255)&~uint64_t(255):(want+4095)&~uint64_t(4095);if(want<vsz){snap_trim_saved+=vsz-size_t(want);++snap_trim_binds;vsz=size_t(want);}else ++snap_trim_full;}else ++snap_trim_full;}
         snap_site=1;vertex_buffers.push_back({b.binding,d.keep(snapshot(r.address,vsz))});snap_site=0;}
     if(indexed && gi){need(indexed->itype==1 || indexed->itype==2,"GPU indirect index type");index_type=indexed->itype==1?VK_INDEX_TYPE_UINT16:VK_INDEX_TYPE_UINT32;ib=gi->index;}
-    else if(indexed && !ib){need(indexed->itype>=0 && indexed->itype<=2 && indexed->instances>0 && indexed->base_instance>=0,"Invalid indexed draw");size_t bytes=size_t(count)*(1u<<indexed->itype);need(indexed->ibuf,"Unbound index buffer");if(indexed->itype==0){if(draw_detail)draw_timing.index(uint64_t(count));std::vector<uint16_t> expanded(count);const uint8_t *src=reinterpret_cast<const uint8_t*>(indexed->ibuf);for(int i=0;i<count;i++)expanded[i]=src[i];ib=d.keep(stream_buffer(expanded.size()*2,expanded.data(),expanded.size()*2));}else{index_type=indexed->itype==1?VK_INDEX_TYPE_UINT16:VK_INDEX_TYPE_UINT32;snap_site=2;ib=indexed==&quad_indexed?d.keep(stream_buffer(bytes,reinterpret_cast<void*>(indexed->ibuf),bytes)):d.keep(snapshot(uint64_t(indexed->ibuf),bytes));snap_site=0;}}
+    else if(indexed && !ib){need(indexed->itype>=0 && indexed->itype<=2 && indexed->instances>0 && indexed->base_instance>=0,"Invalid indexed draw");size_t bytes=size_t(count)*(1u<<indexed->itype);need(indexed->ibuf,"Unbound index buffer");if(indexed->itype==0){if(draw_detail)draw_timing.index(uint64_t(count));std::vector<uint16_t> expanded(count);const uint8_t *src=reinterpret_cast<const uint8_t*>(indexed->ibuf);for(int i=0;i<count;i++)expanded[i]=src[i];ib=d.keep(stream_buffer(expanded.size()*2,expanded.data(),expanded.size()*2));zc::xcopy(0,expanded.size()*2);}else{index_type=indexed->itype==1?VK_INDEX_TYPE_UINT16:VK_INDEX_TYPE_UINT32;snap_site=2;ib=indexed==&quad_indexed?(zc::xcopy(1,bytes),d.keep(stream_buffer(bytes,reinterpret_cast<void*>(indexed->ibuf),bytes))):d.keep(snapshot(uint64_t(indexed->ibuf),bytes));snap_site=0;}}
     } // VertexPrepare excludes capture, recording and storage writeback.
     if(capture.active){for(auto &v:vertex_buffers){char label[40];snprintf(label,sizeof(label),"vertex-stream%u",v.first);capture_log("VERTEX label=%s guest=%#llx bytes=%zu",label,(unsigned long long)state.vb[v.first].address,v.second->size);capture_data(label,v.second->mapped,v.second->size);}if(ib){capture_log("INDEX guest=%#llx vkType=%u bytes=%zu",(unsigned long long)indexed->ibuf,unsigned(index_type),ib->size);capture_data("index",ib->mapped,ib->size);}for(auto &input:d.capture_inputs)for(auto *output:p.images)if(input.original==output)capture_log("FEEDBACK input=%s serial=%llu",input.label.c_str(),(unsigned long long)output->source.serial);}
     DRAW_MARK(5);   // [perf4] section boundary (DM_GFX_DRAW_PROFILE): time since the previous mark goes to section 5-1
