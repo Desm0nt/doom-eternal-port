@@ -4,7 +4,8 @@
 // Every switch defaults to 0 = the former recording. One line per perf window: NVN PERF gpu-sync (counters run in every mode, so a mode-0 log
 // already shows what each switch could remove).
 //
-//  DM_GFX_RP_DEPS (boot only; render passes are cached): the external subpass dependencies of every render pass.
+//  DM_GFX_RP_DEPS (live through DM_CTL since drawcost: the render-pass cache key gets the mode as one more word when it is not 0, so each mode has
+//    its own cached passes; passes begun after the switch take it, the open one keeps its own): the external subpass dependencies of every render pass.
 //    0: start ALL_COMMANDS / MEMORY_WRITE -> attachment access, end attachment writes -> ALL_COMMANDS / MEMORY_READ|WRITE. On Turnip (tu_barrier,
 //       tu_flush_for_access / _for_stage) the end one is a CCU clean + invalidate of every cache (UCHE, CCU, CCHE) + WFI + WAIT_FOR_BR and a
 //       pending WAIT_FOR_ME at every pass end, the start one a clean of every cache + WFI.

@@ -178,6 +178,42 @@ void config(){if(ts>=0)return;ts=int(std::clamp(ctl_num("DM_GFX_SAMPLES_TS",1),0
     xbg_logf("NVN g1: DM_GFX_SAMPLES_TS=%d (samples report timestamp: 1 bottom of pipe, 0 from the slot's span on the CPU, 2 top of pipe) DM_GFX_OCC_TAIL=%d DM_GFX_PROBE_SCISSOR1=%d DM_GFX_DIAG=%d",ts,int(tail),int(scissor1),int(!diag_off));}
 inline bool diag_on(){config();return !diag_off;}
 }
+// [ETERNAL drawcost] What every draw makes Turnip emit, and two probes that split the GPU time per draw (all live through DM_CTL, default off).
+// Turnip a7xx cost model (Mesa 1c3a936 src/freedreno/vulkan, sysmem, as on the phone):
+//  - vkCmdBindDescriptorSets (any set, any offset): tu_bind_descriptor_sets copies the dynamic UBO/SSBO descriptors with the offsets applied into a
+//    fresh tu_cs_alloc block (the reserved set), and the next draw runs tu6_emit_descriptor_sets: a new DESC_SETS draw-state IB = SP_GFX_BINDLESS_BASE
+//    of every set bound so far + the reserved set's base + SP_UPDATE_CNTL(gfx_bindless = 0xff), which invalidates the bindless descriptor state of ALL
+//    sets (set 1, the 3 x 65536 pool mirror, too), so the draw's texture / sampler / UBO descriptors are fetched again. DESC_SETS_LOAD is empty on
+//    A7XX (tu_pipeline.cc: preload only for A6XX), so no prefetch traffic.
+//  - vkCmdBindPipeline: TU_CMD_DIRTY_DESC_SETS | SHADER_CONSTS | VS_PARAMS | PROGRAM; CP_SET_DRAW_STATE of ~10 program groups (VS / FS / VPC /
+//    PROGRAM_CONFIG with SP_UPDATE_CNTL vs..fs_state + gfx_uav: shader state invalidation, all marked DIRTY = always executed) + its static groups;
+//    the descriptor work of the bind above follows from DESC_SETS dirty even when no set changes.
+//  - vkCmdSetViewport / Scissor / BlendConstants / Stencil* / DepthBias: one small dynamic draw-state group each (registers only).
+//  - vkCmdBindVertexBuffers: one VB group per draw however many calls; index buffer: registers in the draw packet.
+//  - occlusion query begin / end: CP_EVENT_WRITE7 ZPASS_DONE each (an event also flips the HW context), TU_CMD_DIRTY_DISABLE_FS | LRZ (the LRZ +
+//    depth-plane group of the next draw is rebuilt), an FD_CCU_INVALIDATE_DEPTH per query end appended to the pass epilogue (has_generic_clear),
+//    and the CP_WAIT_FOR_IDLE that turnip27-occ removes.
+// NVN PERF drawcost: per frame, what draw() handed Turnip (classic path; DM_GFX_RECORD_FAT draws count as draws only).
+//  tri1:     DM_GFX_PROBE_TRI1 (probe, breaks the picture): every direct game draw is cut to its first primitive (3 vertices / indices for triangles, 2
+//            lines, 1 point; patches unchanged) and one instance. State, binds, queries, passes and barriers stay; with DM_GFX_PROBE_SCISSOR1 the GPU
+//            time left is the fixed per-draw / per-pass cost plus compute. Base - tri1 = vertex / geometry work.
+//  keepsets: DM_GFX_PROBE_KEEPSETS (probe, breaks the picture): 1 = a set rebind under the same pipeline layout that only changes dynamic offsets is
+//            not recorded (the draw reads the previous draw's uniforms: same buffers, still live); 2 = also one that changes the set handle. Base - keepsets
+//            = what those binds cost the GPU (the SP_UPDATE_CNTL invalidation + descriptor refetch), an upper bound for any change that drops them.
+namespace dcost{
+bool inited=false,tri1=false;int keepsets=0;
+uint64_t draws=0,quiet=0,pipe_binds=0,set_draws=0,set_offonly=0,set_inquery=0,vp_sets=0,sc_sets=0,vb_calls=0,vb_draws=0,ib_binds=0,dyn_draws=0,inquery=0,kept=0,cut=0;
+void config(){if(inited)return;inited=true;tri1=ctl_num("DM_GFX_PROBE_TRI1",0)!=0;keepsets=int(std::clamp(ctl_num("DM_GFX_PROBE_KEEPSETS",0),0ll,2ll));
+    xbg_logf("NVN drawcost: DM_GFX_PROBE_TRI1=%d (probe: direct draws cut to one primitive, one instance) DM_GFX_PROBE_KEEPSETS=%d (probe: 1 offset-only set rebinds dropped, 2 any same-layout rebind dropped)",int(tri1),keepsets);}
+// NVN primitive (draw()'s prim after the quad expansion) -> vertices of its first primitive; 0 = leave the count (patches, unknown)
+inline uint32_t first_prim(int prim){switch(prim){case 0:return 1;case 1:case 3:return 2;case 4:case 5:case 6:return 3;case 10:case 11:return 4;case 12:case 13:return 6;default:return 0;}}
+inline uint32_t count(int prim,uint32_t n){if(!tri1)return n;const uint32_t k=first_prim(prim);if(k && n>k){++cut;return k;}return n;}
+inline uint32_t inst(uint32_t n){return tri1 && n>1?1u:n;}
+void report(double f){config();
+    xbg_logf("NVN PERF drawcost per_frame draws=%.1f quiet=%.1f pipe_binds=%.1f set_draws=%.1f (offsets_only %.1f, in_query %.1f) dyn_draws=%.1f viewport=%.1f scissor=%.1f vb_draws=%.1f (calls %.1f) ib=%.1f in_query_draws=%.1f "
+             "| probes tri1=%d cut=%.1f keepsets=%d kept=%.1f",draws/f,quiet/f,pipe_binds/f,set_draws/f,set_offonly/f,set_inquery/f,dyn_draws/f,vp_sets/f,sc_sets/f,vb_draws/f,vb_calls/f,ib_binds/f,inquery/f,int(tri1),cut/f,keepsets,kept/f);
+    draws=quiet=pipe_binds=set_draws=set_offonly=set_inquery=vp_sets=sc_sets=vb_calls=vb_draws=ib_binds=dyn_draws=inquery=kept=cut=0;}
+}
 // [ETERNAL occ] Occlusion query ends without a GPU drain (route B of the occ task, 04.11). Turnip a7xx (Mesa 1c3a936 tu_query_pool.cc emit_end_occlusion_query,
 // has_event_write_sample_count: FD740 / FD750) ends every occlusion query with CP_EVENT_WRITE7 ZPASS_DONE (sample count, accumulate diff) and emit_counter_barrier
 // = CP_WAIT_FOR_IDLE: one full pipeline drain per proxy draw (~2470 a heavy Eternal frame). The patched package turnip27-occ (dm/android/tools/turnip_occ_patch.py:
@@ -2161,6 +2197,7 @@ void perf_frame(){
     xbg_logf("NVN PERF binds_skipped_per_frame=%.1f xmemo_hits=%.1f drops=%llu bumps=%llu/%llu/%llu/%llu/%llu pinned=%zu/%zu",binds_skipped/f,xmemo_hits/f,(unsigned long long)xmemo_drops,(unsigned long long)memo_bump[0],(unsigned long long)memo_bump[1],(unsigned long long)memo_bump[2],(unsigned long long)memo_bump[3],(unsigned long long)memo_bump[4],memo_pinned[0].size(),memo_pinned[1].size());binds_skipped=0;{char top[160]="";int at=0;bool used[32]={};
      for(int r=0;r<4;r++){int best=-1;for(int k=0;k<32;k++)if(!used[k] && offset_changed_at[k] && (best<0 || offset_changed_at[k]>offset_changed_at[best]))best=k;if(best<0)break;used[best]=true;at+=snprintf(top+at,sizeof(top)-size_t(at),"%s%d:%.1f",r?",":"",best,offset_changed_at[best]/f);}
      xbg_logf("NVN PERF binds set_binds=%.1f offsets_per_bind=%.1f offsets_only=%.1f changed n1=%.1f n2=%.1f n3=%.1f n4+=%.1f at=%s",set_binds/f,set_binds?double(set_bind_offsets)/double(set_binds):0.0,set_binds_offsets_only/f,offset_changes[1]/f,offset_changes[2]/f,offset_changes[3]/f,(offset_changes[4]+offset_changes[5]+offset_changes[6]+offset_changes[7]+offset_changes[8]+offset_changes[9])/f,top);}
+    dcost::report(f);   // [ETERNAL drawcost]
     set_binds=set_bind_offsets=set_binds_offsets_only=0;for(auto &x:offset_changes)x=0;for(auto &x:offset_changed_at)x=0;xmemo_hits=0;xbg_logf("NVN PERF noload_passes_per_frame=%.2f img_cache_hits=%.1f misses=%.1f why=%.1f/%.1f/%.1f/%.1f/%.1f/%.1f/%.1f/%.1f",noload_passes/f,img_cache_hits/f,img_cache_misses/f,noload_why[0]/f,noload_why[1]/f,noload_why[2]/f,noload_why[3]/f,noload_why[4]/f,noload_why[5]/f,noload_why[6]/f,noload_why[7]/f);for(auto &w:noload_why)w=0;noload_passes=0;img_cache_hits=img_cache_misses=0;xbg_logf("NVN PERF desc_ns_per_frame memo_key=%.2f tmpl_update=%.2f alloc=%.2f setkey=%.2f build=%.2f hit_total=%.2f",desc_ns[0]/1e6/tf,desc_ns[1]/1e6/tf,desc_ns[2]/1e6/tf,desc_ns[3]/1e6/tf,desc_ns[4]/1e6/tf,desc_ns[5]/1e6/tf);for(auto &x:desc_ns)x=0;template_updates=plain_updates=0;set_cache_hits=set_cache_misses=0;
     xbg_logf("NVN PERF async=%d drains=%.2f drain_ms=%.2f pace_ms=%.2f waits=%.2f",int(gfx_async),gfx_drain_calls.exchange(0)/f,gfx_drain_ns.exchange(0)/1e6/f,gfx_pace_ns.exchange(0)/1e6/f,gfx_wait_calls.exchange(0)/f);xbg_logf("NVN PERF events defer=%d deferred=%.2f cpu_reads_pending=%llu epochs=%zu reports=%zu",int(defer_events),events_deferred/f,(unsigned long long)event_reads,epochs.size(),pending_reports.size());if(evguard::enabled){Dl_info di{};uintptr_t pc=evguard::last_pc.load();const char *mod=pc && dladdr(reinterpret_cast<void*>(pc),&di) && di.dli_fname?di.dli_fname:"?";xbg_logf("NVN PERF evguard guards=%llu exact=%llu other=%llu writes=%llu last_addr=%#llx last_pc=%#llx in %s",(unsigned long long)evguard::guards.load(),(unsigned long long)evguard::exact.load(),(unsigned long long)evguard::other.load(),(unsigned long long)evguard::writes.load(),(unsigned long long)evguard::last_addr.load(),(unsigned long long)pc,mod);
      xbg_logf("NVN PERF evguard engine_opens=%llu recloses=%llu",(unsigned long long)evguard::engine_opens.load(),(unsigned long long)evguard::recloses.load());
@@ -9382,7 +9419,8 @@ bool create_pass(Pass &p,Commands &c,int clear_color=-1,bool clear_depth=false,b
     // [ETERNAL gpu] DM_GFX_RP_DEPS / DM_GFX_PASS_GMEM: the pass is created with crp's dependencies; the key (pipelines, warm list) keeps rp's
     VkSubpassDependency cdep[3];VkRenderPassCreateInfo crp=rp;crp.dependencyCount=gsync::rp_deps_make(dep,depth.attachment!=VK_ATTACHMENT_UNUSED,cdep);crp.pDependencies=cdep;
     {XbgPipelineKey key;bool valid=xbg_renderpass_key(key,rp);
-        if(valid && key.valid){static std::vector<uint32_t> words;words.assign(key.words,key.words+key.count);auto it=render_pass_cache.find(words);
+        if(valid && key.valid){static std::vector<uint32_t> words;words.assign(key.words,key.words+key.count);if(gsync::rp_deps)words.push_back(0x52504400u|uint32_t(gsync::rp_deps));   // [ETERNAL drawcost] DM_GFX_RP_DEPS live: one cached pass per mode (mode 0: the key as before)
+            auto it=render_pass_cache.find(words);
             if(it==render_pass_cache.end()){RenderPassEntry e;VK(vkCreateRenderPass(cfg.device,&crp,nullptr,&e.pass));e.definition.assign(key,true);
                 if(lazy_clear_on){LazyInfo &li=lazy_info[e.pass];li.desc.assign(descriptions.begin(),descriptions.end());li.colors.assign(colors.begin(),colors.end());li.depth=depth;li.ndep=crp.dependencyCount;for(uint32_t k=0;k<li.ndep;k++)li.dep[k]=cdep[k];}   // [ETERNAL gpu-ports] lazy_twin
                 if(noload_enabled && p.samples==VK_SAMPLE_COUNT_1_BIT){std::vector<VkAttachmentDescription> nl(descriptions.begin(),descriptions.end());bool any=false;
@@ -10321,11 +10359,14 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
         static std::vector<vkrec::FVb> fvb;fvb.clear();for(auto &v:vertex_buffers)fvb.push_back({v.first,0u,v.second->buffer,v.second->offset});q.nvb=uint32_t(fvb.size());
         if(indexed){q.flags|=vkrec::F_IDX;q.ib=ib->buffer;q.ibo=ib->offset;q.itype=uint32_t(index_type);q.count=uint32_t(count);q.inst=uint32_t(indexed->instances);q.vo=indexed->base_vertex;q.finst=uint32_t(indexed->base_instance);}
         else{q.count=uint32_t(count);q.inst=instances;q.first=uint32_t(first);q.finst=first_instance;}
-        if(vkrec::CmdDrawFat(c.command,q,d.dynamic_offsets.data(),fvb.data())){bind_cache.cmd=VK_NULL_HANDLE;fat_done=true;}   // the front's bind cache no longer knows this command buffer
+        dcost::config();if(dcost::tri1){q.count=dcost::count(prim,q.count);q.inst=dcost::inst(q.inst);}   // [ETERNAL drawcost] DM_GFX_PROBE_TRI1
+        if(vkrec::CmdDrawFat(c.command,q,d.dynamic_offsets.data(),fvb.data())){bind_cache.cmd=VK_NULL_HANDLE;fat_done=true;++dcost::draws;}   // the front's bind cache no longer knows this command buffer
     }
     if(!fat_done){
     BindCache &bc=bind_cache;if(!bind_cache_enabled || bc.cmd!=c.command || pipeline.transient){bc=BindCache{};bc.cmd=c.command;}
-    if(bc.pipe!=pipeline.pipeline){vkrec::CmdBindPipeline(c.command,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline.pipeline);bc.pipe=pipeline.pipeline;}else ++binds_skipped;
+    dcost::config();++dcost::draws;bool dc_touch=false;const bool dc_q=open_occlusion.cmd!=VK_NULL_HANDLE;if(dc_q)++dcost::inquery;   // [ETERNAL drawcost] NVN PERF drawcost
+    const uint64_t dc_dyn0=dynst::sets[0]+dynst::sets[1]+dynst::sets[2]+dynst::sets[3]+dynst::sets[4]+dynst::sets[5];
+    if(bc.pipe!=pipeline.pipeline){vkrec::CmdBindPipeline(c.command,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline.pipeline);bc.pipe=pipeline.pipeline;++dcost::pipe_binds;dc_touch=true;}else ++binds_skipped;
     if(dyn_state_mode()&1){   // [ETERNAL nx2b] DM_GFX_DYN_STATE: the dynamic values this draw's state asks for, when they differ from what this command buffer holds
         const bool all=!bc.dyn;bc.dyn=true;
         if(all || memcmp(bc.blend,state.blend_color,16)){memcpy(bc.blend,state.blend_color,16);vkrec::CmdDyn(c.command,0,0,state.blend_color,4);++dynst::sets[0];}
@@ -10337,13 +10378,17 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
         const float bias[3]={bias_constant(),state.bias[2],state.bias[0]};   // constant, clamp, slope (vkCmdSetDepthBias order)
         if(all || memcmp(bc.bias,bias,12)){memcpy(bc.bias,bias,12);vkrec::CmdDyn(c.command,4,0,bias,3);++dynst::sets[4];}
         if(all){const float lw=1.0f;vkrec::CmdDyn(c.command,5,0,&lw,1);++dynst::sets[5];}}
+    if(dynst::sets[0]+dynst::sets[1]+dynst::sets[2]+dynst::sets[3]+dynst::sets[4]+dynst::sets[5]!=dc_dyn0){++dcost::dyn_draws;dc_touch=true;}
+    const uint64_t dc_sb0=set_binds;
 #ifdef DM_GAME_ETERNAL
     if(stagesets::ps())stagesets::bind(bc,c.command,d);else   // [ETERNAL stagesets2] the changed run of the per-stage sets
 #endif
     if(d.push)pushd::bind(bc,c.command,d);else   // [P5] DM_GFX_PUSH_DESC
     {const uint32_t no=uint32_t(d.dynamic_offsets.size());
-     if(bc.layout!=d.pipeline_layout || bc.set!=d.set || bc.noff!=no || no>32 || (no && memcmp(bc.off,d.dynamic_offsets.data(),no*4))){
-        ++set_binds;set_bind_offsets+=no;
+     // [ETERNAL drawcost] DM_GFX_PROBE_KEEPSETS (probe): under the layout bound last, same offset count, the rebind is not recorded (1: only offsets differ, 2: the handle too)
+     const bool dc_keep=dcost::keepsets && bc.layout==d.pipeline_layout && bc.noff==no && no<=32 && (dcost::keepsets>=2 || bc.set==d.set);
+     if(!dc_keep && (bc.layout!=d.pipeline_layout || bc.set!=d.set || bc.noff!=no || no>32 || (no && memcmp(bc.off,d.dynamic_offsets.data(),no*4)))){
+        ++set_binds;set_bind_offsets+=no;if(bc.layout==d.pipeline_layout && bc.set==d.set){++dcost::set_offonly;if(dc_q)++dcost::set_inquery;}
         if(bc.layout==d.pipeline_layout && bc.set==d.set){++set_binds_offsets_only;
             if(bc.noff==no && no<=32){unsigned changed=0;for(uint32_t k=0;k<no;k++)if(bc.off[k]!=d.dynamic_offsets[k]){++changed;++offset_changed_at[k];}++offset_changes[changed<9?changed:9];}}
         {VkDescriptorSet sets[2]={d.set,VK_NULL_HANDLE};uint32_t nsets=1;
@@ -10353,23 +10398,28 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
          if(stagesets::mode>0){if(nsets==2 && bc.bl==d.pipeline_layout && bc.set1==sets[1]){nsets=1;++stagesets::kept;}else{if(nsets==2)++stagesets::both;bc.set1=nsets==2?sets[1]:(bc.bl==d.pipeline_layout?bc.set1:VK_NULL_HANDLE);}bc.bl=d.pipeline_layout;}   // [ETERNAL nx2a] DM_GFX_STAGE_SETS
          vkrec::CmdBindDescriptorSets(c.command,VK_PIPELINE_BIND_POINT_GRAPHICS,d.pipeline_layout,0,nsets,sets,no,d.dynamic_offsets.data());bc.push_l=VK_NULL_HANDLE;}
         if(no<=32){bc.layout=d.pipeline_layout;bc.set=d.set;bc.noff=no;if(no)memcpy(bc.off,d.dynamic_offsets.data(),no*4);}else bc.noff=UINT32_MAX;}
+     else if(dc_keep && (bc.set!=d.set || (no && memcmp(bc.off,d.dynamic_offsets.data(),no*4))))++dcost::kept;   // bc keeps what is bound
      else ++binds_skipped;}
+    if(set_binds!=dc_sb0){++dcost::set_draws;dc_touch=true;}
     // [DOOM] A viewport Vulkan cannot take (zero / negative size, depth range outside [0,1], non-finite) used to be fatal; DOOM
     // sets one now and then (a crash on 28.10 right after two gamepad buttons, menu / pause transition). Such a draw covers no pixels
     // on the Switch either: it is skipped (and logged a few times) instead of ending the game.
     VkViewport viewport{};if(!draw_viewport(viewport))return;
-    if(!bc.has_vp || memcmp(&bc.vp,&viewport,sizeof viewport)){vkrec::CmdSetViewport(c.command,0,1,&viewport);bc.vp=viewport;bc.has_vp=true;}else ++binds_skipped;
+    if(!bc.has_vp || memcmp(&bc.vp,&viewport,sizeof viewport)){vkrec::CmdSetViewport(c.command,0,1,&viewport);bc.vp=viewport;bc.has_vp=true;++dcost::vp_sets;dc_touch=true;}else ++binds_skipped;
     VkRect2D sc=draw_scissor();
-    if(!bc.has_sc || memcmp(&bc.sc,&sc,sizeof sc)){vkrec::CmdSetScissor(c.command,0,1,&sc);bc.sc=sc;bc.has_sc=true;}else ++binds_skipped;
+    if(!bc.has_sc || memcmp(&bc.sc,&sc,sizeof sc)){vkrec::CmdSetScissor(c.command,0,1,&sc);bc.sc=sc;bc.has_sc=true;++dcost::sc_sets;dc_touch=true;}else ++binds_skipped;
+    {const uint64_t vb0=dcost::vb_calls;
     for(auto &b:vertex_buffers){VkDeviceSize off=b.second->offset;if(b.first<16 && bc.vb[b.first]==b.second->buffer && bc.vbo[b.first]==off){++binds_skipped;continue;}
-        vkrec::CmdBindVertexBuffers(c.command,b.first,1,&b.second->buffer,&off);if(b.first<16){bc.vb[b.first]=b.second->buffer;bc.vbo[b.first]=off;}}
+        vkrec::CmdBindVertexBuffers(c.command,b.first,1,&b.second->buffer,&off);++dcost::vb_calls;if(b.first<16){bc.vb[b.first]=b.second->buffer;bc.vbo[b.first]=off;}}
+    if(dcost::vb_calls!=vb0){++dcost::vb_draws;dc_touch=true;}}
     if(gi){zc::pin_buffer(gi->args->buffer,c.command);if(gi->count)zc::pin_buffer(gi->count->buffer,c.command);if(gi->index)zc::pin_buffer(gi->index->buffer,c.command);}
     pass_prof_draw(c.command);
     const bool cond_gpu_draw=condr::gpu_begin(c.command);
-    if(indexed){if(bc.ib!=ib->buffer || bc.ibo!=ib->offset || bc.it!=index_type){vkrec::CmdBindIndexBuffer(c.command,ib->buffer,ib->offset,index_type);bc.ib=ib->buffer;bc.ibo=ib->offset;bc.it=index_type;}else ++binds_skipped;if(gi){if(gi->count)draw_indexed_indirect_count(c.command,gi->args->buffer,gi->args->offset,gi->count->buffer,gi->count->offset,gi->max_count,gi->stride);else vkrec::CmdDrawIndexedIndirect(c.command,gi->args->buffer,gi->args->offset,1,gi->stride);}
-        else vkrec::CmdDrawIndexed(c.command,count,indexed->instances,0,indexed->base_vertex,indexed->base_instance);}
+    if(indexed){if(bc.ib!=ib->buffer || bc.ibo!=ib->offset || bc.it!=index_type){vkrec::CmdBindIndexBuffer(c.command,ib->buffer,ib->offset,index_type);bc.ib=ib->buffer;bc.ibo=ib->offset;bc.it=index_type;++dcost::ib_binds;dc_touch=true;}else ++binds_skipped;if(gi){if(gi->count)draw_indexed_indirect_count(c.command,gi->args->buffer,gi->args->offset,gi->count->buffer,gi->count->offset,gi->max_count,gi->stride);else vkrec::CmdDrawIndexedIndirect(c.command,gi->args->buffer,gi->args->offset,1,gi->stride);}
+        else vkrec::CmdDrawIndexed(c.command,dcost::count(prim,uint32_t(count)),dcost::inst(indexed->instances),0,indexed->base_vertex,indexed->base_instance);}   // [ETERNAL drawcost] DM_GFX_PROBE_TRI1
     else if(gi){if(gi->count)draw_indirect_count(c.command,gi->args->buffer,gi->args->offset,gi->count->buffer,gi->count->offset,gi->max_count,gi->stride);else vkrec::CmdDrawIndirect(c.command,gi->args->buffer,gi->args->offset,1,gi->stride);}
-    else vkrec::CmdDraw(c.command,count,instances,first,first_instance);
+    else vkrec::CmdDraw(c.command,dcost::count(prim,uint32_t(count)),dcost::inst(instances),first,first_instance);   // [ETERNAL drawcost] DM_GFX_PROBE_TRI1
+    if(!dc_touch)++dcost::quiet;
     if(cond_gpu_draw)condr::gpu_end(c.command);
     }   // !fat_done
     vkrec::draw_done();   // [ETERNAL cpu] DM_GFX_RECORD_BATCH: the draw's packets go to dm-record together
@@ -11668,7 +11718,8 @@ const char *const keys[]={"DM_GFX_COND_RENDER","DM_GFX_MEMO_GEN","DM_GFX_MEMO_GE
     "DM_GFX_TEXSTREAM_REG_MIN_KB","DM_GFX_TEXSTREAM_SPARSE","DM_GFX_TEXSTREAM_SYNC_US","DM_GFX_TEXSTREAM_FRAME_N","DM_GFX_TEXSTREAM_FRAME_MB","DM_GFX_TEXSTREAM_FRAME_US",
     "DM_GFX_ZC_UBO_MIN","DM_GFX_ZC_RACE","DM_GFX_ZC_INDEX","DM_GFX_SKIP_KEYS","DM_GFX_SKIP_RANGE","DM_GFX_STAGE_SETS","DM_GFX_CRUMBS","DM_GFX_CRUMBS_STALL_MS","DM_NVN_AHEAD","DM_NVN_AHEAD_MS","DM_GFX_PASS_SPLIT","DM_GFX_PARTS_LRZ","DM_GFX_MT",
     "DM_GFX_SAMPLES_TS","DM_GFX_OCC_TAIL","DM_GFX_PROBE_SCISSOR1","DM_GFX_DIAG",   // [ETERNAL g1]
-    "DM_GFX_DISPATCH_RUNS","DM_GFX_CLEAR_OUTSIDE","DM_GFX_PASS_GMEM","DM_GFX_PASS_GMEM_DRAWS","DM_GFX_PASS_GMEM_PIXELS","DM_GFX_OCC_COPY_WFI"};   // [ETERNAL gpu] xbg_gsync.h
+    "DM_GFX_DISPATCH_RUNS","DM_GFX_CLEAR_OUTSIDE","DM_GFX_PASS_GMEM","DM_GFX_PASS_GMEM_DRAWS","DM_GFX_PASS_GMEM_PIXELS","DM_GFX_OCC_COPY_WFI",   // [ETERNAL gpu] xbg_gsync.h
+    "DM_GFX_PROBE_TRI1","DM_GFX_PROBE_KEEPSETS","DM_GFX_RP_DEPS"};   // [ETERNAL drawcost]
 constexpr size_t NK=sizeof keys/sizeof keys[0];std::string last[NK];std::atomic<bool> want_state{false};
 void loop(){
     pthread_setname_np(pthread_self(),"dm-ctl");long off=0;char line[1100];
@@ -11729,6 +11780,10 @@ void apply(){
         else if(!strcmp(k,"DM_GFX_SAMPLES_TS")){g1::config();g1::ts=v.empty()?1:int(std::clamp(n,0ll,2ll));}   // [ETERNAL g1] the next reports
         else if(!strcmp(k,"DM_GFX_OCC_TAIL")){g1::config();g1::tail=n!=0;if(!g1::tail)g1::tail_gap=false;}
         else if(!strcmp(k,"DM_GFX_PROBE_SCISSOR1")){g1::config();g1::scissor1=n!=0;}
+        else if(!strcmp(k,"DM_GFX_PROBE_TRI1")){dcost::config();dcost::tri1=n!=0;}   // [ETERNAL drawcost] the next draws
+        else if(!strcmp(k,"DM_GFX_PROBE_KEEPSETS")){dcost::config();dcost::keepsets=int(std::clamp(n,0ll,2ll));}
+        else if(!strcmp(k,"DM_GFX_RP_DEPS")){gsync::init();gsync::rp_deps=int(n)&3;   // [ETERNAL drawcost] render passes cached per mode (key word), pipelines stay
+            note="applied to passes begun from now (the open one keeps its dependencies; switching 2 -> 0 can show one frame of a stale depth-feedback read)";}
         else if(!strcmp(k,"DM_GFX_OCC_COPY_WFI")){occ::config();occ::copy_wfi=v.empty()?-1:int(std::clamp(n,-1ll,1ll));note=occ::copy_drain()?"applied (on)":"applied (off)";}   // [ETERNAL occ] the next slot's copies
         else if(!strcmp(k,"DM_GFX_DIAG")){g1::config();g1::diag_off=!v.empty() && n==0;const bool on=!g1::diag_off;   // [ETERNAL g1] each switch back to its own value when on
             crumbs::live(on?int(ctl_num("DM_GFX_CRUMBS",0)):0);
