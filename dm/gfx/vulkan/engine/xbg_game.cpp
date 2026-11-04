@@ -178,6 +178,26 @@ void config(){if(ts>=0)return;ts=int(std::clamp(ctl_num("DM_GFX_SAMPLES_TS",1),0
     xbg_logf("NVN g1: DM_GFX_SAMPLES_TS=%d (samples report timestamp: 1 bottom of pipe, 0 from the slot's span on the CPU, 2 top of pipe) DM_GFX_OCC_TAIL=%d DM_GFX_PROBE_SCISSOR1=%d DM_GFX_DIAG=%d",ts,int(tail),int(scissor1),int(!diag_off));}
 inline bool diag_on(){config();return !diag_off;}
 }
+// [ETERNAL occ] Occlusion query ends without a GPU drain (route B of the occ task, 04.11). Turnip a7xx (Mesa 1c3a936 tu_query_pool.cc emit_end_occlusion_query,
+// has_event_write_sample_count: FD740 / FD750) ends every occlusion query with CP_EVENT_WRITE7 ZPASS_DONE (sample count, accumulate diff) and emit_counter_barrier
+// = CP_WAIT_FOR_IDLE: one full pipeline drain per proxy draw (~2470 a heavy Eternal frame). The patched package turnip27-occ (dm/android/tools/turnip_occ_patch.py:
+// that one CP_WAIT_FOR_IDLE becomes a CP_NOP in tu_CmdEndQueryIndexedEXT<A7XX>) leaves the accumulation in flight. Its only readers here: the slot-end
+// vkCmdCopyQueryPoolResults (CP_MEM_TO_MEM, gated by the available bit the CP writes at the pass end, so it can run before the RB's accumulate lands) and the
+// host after the slot's fence (safe). So the copy gets one drain of its own:
+//  DM_GFX_OCC_COPY_WFI (live): -1 auto (default): on when DM_VK_DRIVER names a "-occ" package; 1 on; 0 off. On = a full ALL_COMMANDS -> TRANSFER barrier before the
+//        slot's query copies (Turnip: WAIT_FOR_IDLE before the copy), one per submitted slot with queries instead of one per query end.
+//  pipeguard lists (gfx-pipe-skip / gfx-lone-lane) follow DM_PIPEGUARD_DRIVER when set, else DM_VK_DRIVER without a trailing "-occ": the patch touches no compiler
+//        code (same build-id, pipelineCacheUUID and driverVersion), so turnip27-occ keeps turnip27's lists and vk-pipeline-cache.bin.
+namespace occ{
+int copy_wfi=-2;uint64_t copies=0;
+bool driver_occ(){static int r=-1;if(r<0){const char *e=getenv("DM_VK_DRIVER");r=e && strstr(e,"-occ")?1:0;}return r!=0;}
+void config(){if(copy_wfi!=-2)return;copy_wfi=int(std::clamp(ctl_num("DM_GFX_OCC_COPY_WFI",-1),-1ll,1ll));const char *e=getenv("DM_VK_DRIVER");
+    xbg_logf("NVN occ: DM_GFX_OCC_COPY_WFI=%d (query copy drain: -1 auto = on for a -occ driver package, 1 on, 0 off; now %s) driver=%s",copy_wfi,copy_wfi>0 || (copy_wfi<0 && driver_occ())?"on":"off",e && *e?e:"system");}
+inline bool copy_drain(){config();return copy_wfi>0 || (copy_wfi<0 && driver_occ());}
+// The driver name the pipeguard lists are kept under ("" = the system driver)
+std::string guard_driver(){const char *a=getenv("DM_PIPEGUARD_DRIVER");if(a && *a)return a;const char *e=getenv("DM_VK_DRIVER");if(!e || !*e)return "";std::string s=e;
+    if(s.size()>4 && s.compare(s.size()-4,4,"-occ")==0)s.resize(s.size()-4);return s;}
+}
 // [ETERNAL nx2b] DM_GFX_PROBES (default 0; survey item 8, nx2android gfx_vk_tex.c, MIT): cheap counters / logs for lobby artefacts (white / dark patches, flashes,
 // device lost), no behaviour change. Bits: 0x1 alias-key flag normalization: a new image whose description equals an existing image's over the same storage but
 // for flags that do not change the layout (nx2android keeps LINEAR, SPARSE, LINEAR_RENDER_TARGET, MINIMAL_LAYOUT, and IMAGE for colour formats; our alias match
@@ -1906,6 +1926,8 @@ void submit_slots(bool wait){
         if(open_pass.cmd==s.cmd){unsigned saved=cur_op;cur_op=60;end_open_pass();cur_op=saved;}barrier_seq=0;
         // Occlusion results: GPU copies them into mapped memory (vkGetQueryPoolResults is slow on this driver).
         s.query_copied=0;if(s.occlusion_used){size_t used=s.occlusion_used;s.query_results=s.readback.alloc(used*8);
+            if(occ::copy_drain()){VkMemoryBarrier qb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};qb.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT;qb.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT;   // [ETERNAL occ] DM_GFX_OCC_COPY_WFI: the query ends' accumulations land first
+                vkrec::CmdPipelineBarrier(s.cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,1,&qb,0,nullptr,0,nullptr);++occ::copies;}
             for(size_t i=0;i*256<used;i++){uint32_t n=uint32_t(std::min<size_t>(256,used-i*256));vkrec::CmdCopyQueryPoolResults(s.cmd,s.occlusion_pools[i],0,n,s.query_results.buffer,s.query_results.offset+i*256*8,8,VK_QUERY_RESULT_64_BIT);}
             VkMemoryBarrier hb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};hb.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;hb.dstAccessMask=VK_ACCESS_HOST_READ_BIT;vkrec::CmdPipelineBarrier(s.cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&hb,0,nullptr,0,nullptr);
             s.query_copied=used;}
@@ -6504,7 +6526,7 @@ std::unordered_map<std::string,std::string> skip;std::mutex skip_mu;std::once_fl
 std::string base(){std::string dir=cfg.shader_directory;size_t cut=dir.find_last_of('/');return cut==std::string::npos?dir:dir.substr(0,cut);}
 // [ETERNAL] pipeguard lists are per Vulkan driver (DM_VK_DRIVER, the picker's adrenotools package; none = the system driver):
 // a pipeline that kills Qualcomm's compiler may build fine on Turnip, and the other way round
-std::string drv(){static std::string s;static bool done=false;if(!done){done=true;const char *e=getenv("DM_VK_DRIVER");if(e && *e){s="-";for(const char *c=e;*c;c++)s+=(isalnum((unsigned char)*c)||*c=='_'||*c=='.')?*c:'_';}}return s;}
+std::string drv(){static std::string s;static bool done=false;if(!done){done=true;const std::string g=occ::guard_driver();const char *e=g.c_str();if(*e){s="-";for(const char *c=e;*c;c++)s+=(isalnum((unsigned char)*c)||*c=='_'||*c=='.')?*c:'_';}}return s;}   // [ETERNAL occ] occ::guard_driver
 std::string hex16(const void *data,size_t n){char out[17];xbg_sha256_hex16(data,n,out);return out;}
 std::mutex sha_mu;std::unordered_map<std::string,std::string> shas;   // shader key -> spv
 void note_sha(const std::string &key,const std::vector<uint32_t> &words){const std::string h=hex16(words.data(),words.size()*4);std::lock_guard<std::mutex> l(sha_mu);shas[key]=h;}
@@ -6521,7 +6543,7 @@ std::string spv_of(const std::string &key){
 }
 std::string combo_spv(const std::string &gk){std::string all;size_t at=0;while(at<=gk.size()){size_t plus=gk.find('+',at);if(plus==std::string::npos)plus=gk.size();all+=spv_of(gk.substr(at,plus-at));all+='+';at=plus+1;}return hex16(all.data(),all.size());}
 std::string header(){
-    static const std::string h=[]{const char *e=getenv("DM_VK_DRIVER");char uuid[2*VK_UUID_SIZE+1];for(unsigned i=0;i<VK_UUID_SIZE;i++)snprintf(uuid+2*i,3,"%02x",properties.pipelineCacheUUID[i]);
+    static const std::string h=[]{const std::string g=occ::guard_driver();const char *e=g.c_str();char uuid[2*VK_UUID_SIZE+1];   /* [ETERNAL occ] occ::guard_driver */for(unsigned i=0;i<VK_UUID_SIZE;i++)snprintf(uuid+2*i,3,"%02x",properties.pipelineCacheUUID[i]);
         std::string tr="-";if(FILE *f=fopen((std::string(cfg.shader_directory)+"/_chain.json").c_str(),"rb")){std::string c;char buf[4096];size_t n;while((n=fread(buf,1,sizeof buf,f))>0)c.append(buf,n);fclose(f);if(!c.empty())tr=hex16(c.data(),c.size());}
         char line[256];snprintf(line,sizeof line,"# pipeguard v2 driver=%s driverVersion=%#x cache=%s translator=%s",e && *e?e:"system",properties.driverVersion,uuid,tr.c_str());return std::string(line);}();
     return h;
@@ -11473,7 +11495,7 @@ const char *const keys[]={"DM_GFX_COND_RENDER","DM_GFX_MEMO_GEN","DM_GFX_MEMO_GE
     "DM_GFX_TEXSTREAM_REG_MIN_KB","DM_GFX_TEXSTREAM_SPARSE","DM_GFX_TEXSTREAM_SYNC_US","DM_GFX_TEXSTREAM_FRAME_N","DM_GFX_TEXSTREAM_FRAME_MB","DM_GFX_TEXSTREAM_FRAME_US",
     "DM_GFX_ZC_UBO_MIN","DM_GFX_ZC_RACE","DM_GFX_ZC_INDEX","DM_GFX_SKIP_KEYS","DM_GFX_SKIP_RANGE","DM_GFX_STAGE_SETS","DM_GFX_CRUMBS","DM_GFX_CRUMBS_STALL_MS","DM_NVN_AHEAD","DM_NVN_AHEAD_MS","DM_GFX_PASS_SPLIT","DM_GFX_PARTS_LRZ","DM_GFX_MT",
     "DM_GFX_SAMPLES_TS","DM_GFX_OCC_TAIL","DM_GFX_PROBE_SCISSOR1","DM_GFX_DIAG",   // [ETERNAL g1]
-    "DM_GFX_DISPATCH_RUNS","DM_GFX_CLEAR_OUTSIDE","DM_GFX_PASS_GMEM","DM_GFX_PASS_GMEM_DRAWS","DM_GFX_PASS_GMEM_PIXELS"};   // [ETERNAL gpu] xbg_gsync.h
+    "DM_GFX_DISPATCH_RUNS","DM_GFX_CLEAR_OUTSIDE","DM_GFX_PASS_GMEM","DM_GFX_PASS_GMEM_DRAWS","DM_GFX_PASS_GMEM_PIXELS","DM_GFX_OCC_COPY_WFI"};   // [ETERNAL gpu] xbg_gsync.h
 constexpr size_t NK=sizeof keys/sizeof keys[0];std::string last[NK];std::atomic<bool> want_state{false};
 void loop(){
     pthread_setname_np(pthread_self(),"dm-ctl");long off=0;char line[1100];
@@ -11534,6 +11556,7 @@ void apply(){
         else if(!strcmp(k,"DM_GFX_SAMPLES_TS")){g1::config();g1::ts=v.empty()?1:int(std::clamp(n,0ll,2ll));}   // [ETERNAL g1] the next reports
         else if(!strcmp(k,"DM_GFX_OCC_TAIL")){g1::config();g1::tail=n!=0;if(!g1::tail)g1::tail_gap=false;}
         else if(!strcmp(k,"DM_GFX_PROBE_SCISSOR1")){g1::config();g1::scissor1=n!=0;}
+        else if(!strcmp(k,"DM_GFX_OCC_COPY_WFI")){occ::config();occ::copy_wfi=v.empty()?-1:int(std::clamp(n,-1ll,1ll));note=occ::copy_drain()?"applied (on)":"applied (off)";}   // [ETERNAL occ] the next slot's copies
         else if(!strcmp(k,"DM_GFX_DIAG")){g1::config();g1::diag_off=!v.empty() && n==0;const bool on=!g1::diag_off;   // [ETERNAL g1] each switch back to its own value when on
             crumbs::live(on?int(ctl_num("DM_GFX_CRUMBS",0)):0);
             memogen::on();memogen::verify=on?int(std::max(0ll,ctl_num("DM_GFX_MEMO_GEN_VERIFY",0))):0;memogen_clear();
