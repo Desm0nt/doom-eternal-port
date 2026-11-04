@@ -2827,13 +2827,15 @@ struct Backing {
 // buffer over its whole host range). sticky: bit 0 = a replay-time CPU write (zc::mark), bit 1 (kind 2) = mapped, but not bound on the GPU (zcv);
 // vphys (kind 2): per 4 KB page the physical guest address bound there (0 none).
 enum:uint8_t{ST_CPU=1,ST_UNBOUND=2};
+struct Chunk;inline void set_unbound(Chunk &c,uint64_t pg,bool on);   // [ETERNAL zc31] ST_UNBOUND with the chunk's count of such pages
 struct Chunk{uintptr_t lo=0;size_t n=0;const void *owner=nullptr;uintptr_t pool_lo=0;size_t pool_n=0;uint64_t generation=0;std::shared_ptr<Backing> backing;std::vector<uint8_t> sticky;uint8_t kind=0;std::vector<uint64_t> vphys;
-    LazyStamps wst,vst;};   // [ETERNAL zc31] DM_GFX_ZC_STICKY: per page the submission of the last replay-time CPU write / the last zero-copy view (0 none; committed on first use)
+    LazyStamps wst,vst;uint32_t unbound_pages=0;};   // [ETERNAL zc31] DM_GFX_ZC_STICKY: per page the submission of the last replay-time CPU write / the last zero-copy view (0 none; committed on first use); unbound_pages: pages with ST_UNBOUND (kind 2: 0 = no page of the pool is a copy, bda::decide needs no scan for a read-only binding)
 constexpr int TABLE=2048;   // [ETERNAL] was 512: pools under 1 MiB (DM_GFX_ZC_MIN_KB) need a slot each
 Chunk table[TABLE];std::atomic<int> count{0};std::mutex mu;int enabled=-1;
 // [ETERNAL] DM_GFX_FAST_LOOKUPS: chunks never overlap (map_pool forgets overlapping ones first), so find/mark/tail binary-search a sorted copy of the table.
 // Every writer of `table` (map_chunk, drop) bumps `table_ver` (under the engine mutex like all users); the copy is rebuilt lazily on the next lookup.
 struct SortedChunk{uintptr_t lo,end;Chunk *c;};SortedChunk sorted[TABLE];int sorted_n=0;uint64_t table_ver=1,sorted_ver=0;Chunk *mru=nullptr;
+inline void set_unbound(Chunk &c,uint64_t pg,bool on){const bool was=(c.sticky[pg]&ST_UNBOUND)!=0;if(on==was)return;if(on){c.sticky[pg]|=ST_UNBOUND;++c.unbound_pages;}else{c.sticky[pg]&=uint8_t(~ST_UNBOUND);--c.unbound_pages;}}
 // [ETERNAL zc31] DM_GFX_ZC_FLAT (default 0): the chunk lookup as a flat slice table, guest address >> 26 -> the entries of `sorted` inside that 64 MB slice
 // (contiguous: sorted by start, chunks never overlap), over the span of the mapped chunks (the guest address space is one reservation, hle_svc.c g_as, plus the
 // virtual pools' host ranges below 1 TiB), rebuilt with `sorted` on every table change. A slice holds one chunk nearly always (find = one index + a bounds
@@ -3360,7 +3362,7 @@ void range(zc::Chunk &c,uint64_t voff,uint64_t size,uint64_t phys,int kind){
         const uint64_t vo=voff+at;bool was=false;
         for(uint64_t pg=vo>>12,e=std::min<uint64_t>((vo+run)>>12,c.vphys.size());pg<e;pg++){const uint64_t want=pc?phys+at+((pg<<12)-vo):0;
             if(c.vphys[pg]){was=true;if(c.vphys[pg]!=want)replace=true;}
-            c.vphys[pg]=want;if(pc || !kind)c.sticky[pg]&=uint8_t(~zc::ST_UNBOUND);else c.sticky[pg]|=zc::ST_UNBOUND;}
+            c.vphys[pg]=want;zc::set_unbound(c,pg,!(pc || !kind));}
         if(kind && !pc)unbindable+=run;
         if(pc){dirty.push_back({c.lo,c.generation,vo,vo+run});auto &refs=c.backing->refs;if(std::find(refs.begin(),refs.end(),pc->backing)==refs.end())refs.push_back(pc->backing);}
         else if(was)dirty.push_back({c.lo,c.generation,vo,vo+run});   // pages never bound need no unbind
@@ -3386,7 +3388,7 @@ VkSemaphore flush(Slot &s){
     for(const Dirty &d:merged){zc::Chunk *c=zc::find(d.vbase,1);if(!c || c->kind!=2 || c->lo!=d.vbase || c->generation!=d.gen)continue;   // the pool went away, its buffer with it
         const size_t first=mb.size();keep.push_back(c->backing);
         for(uint64_t a=d.lo,hi=std::min<uint64_t>(d.hi,c->n);a<hi;){const uint64_t ph=c->vphys[a>>12];zc::Chunk *pc=ph?zc::find(ph,1):nullptr;if(pc && pc->kind!=1)pc=nullptr;
-            if(ph && !pc){c->vphys[a>>12]=0;c->sticky[a>>12]|=zc::ST_UNBOUND;replace=true;}   // its physical pool went away since the request: unbound, the snapshot path reads the host page ([ETERNAL zcfix] an unbind of a page in use: idle first)
+            if(ph && !pc){c->vphys[a>>12]=0;zc::set_unbound(*c,a>>12,true);replace=true;}   // its physical pool went away since the request: unbound, the snapshot path reads the host page ([ETERNAL zcfix] an unbind of a page in use: idle first)
             uint64_t e=a+4096;
             if(pc)while(e<hi && c->vphys[e>>12]==ph+(e-a) && ph+(e-a)<pc->lo+pc->n)e+=4096;else while(e<hi && !c->vphys[e>>12])e+=4096;
             VkSparseMemoryBind b{};b.resourceOffset=a;b.size=e-a;b.memory=pc?pc->backing->memory:VK_NULL_HANDLE;b.memoryOffset=pc?ph-pc->lo:0;
@@ -3396,7 +3398,7 @@ VkSemaphore flush(Slot &s){
             if(((b.resourceOffset|b.size)&(page-1)) || !b.size || b.resourceOffset+b.size>c->n){++invalid;a=e;continue;}
             if(b.memory && (((b.memoryOffset)&(page-1)) || b.memoryOffset+b.size>pc->n || !(c->backing->mtype>>pc->backing->mtype&1) || pc->backing->dedicated)){
                 ++invalid;{static unsigned told=0;if(told++<8)xbg_logf("【红】NVN zc-virtual: refused bind %#llx+%#llx -> chunk %#llx+%#llx (types %#x / %u, dedicated %d): unbound, copied",(unsigned long long)b.resourceOffset,(unsigned long long)b.size,(unsigned long long)b.memoryOffset,(unsigned long long)pc->n,c->backing->mtype,pc->backing->mtype,int(pc->backing->dedicated));}
-                for(uint64_t q=a;q<e;q+=4096){c->vphys[q>>12]=0;c->sticky[q>>12]|=zc::ST_UNBOUND;}b.memory=VK_NULL_HANDLE;b.memoryOffset=0;replace=true;}
+                for(uint64_t q=a;q<e;q+=4096){c->vphys[q>>12]=0;zc::set_unbound(*c,q>>12,true);}b.memory=VK_NULL_HANDLE;b.memoryOffset=0;replace=true;}
             mb.push_back(b);if(b.memory)keep.push_back(pc->backing);
             a=e;}
         if(mb.size()>first)per.push_back({c->backing->buffer,{first,mb.size()-first}});}
@@ -3418,7 +3420,7 @@ VkSemaphore flush(Slot &s){
     ++bind_calls;bind_ranges+=mb.size();batches+=bb.size();bind_ns+=timing_clock()-t0;
     for(auto &k:keep)s.retire.objects.push_back(k);   // the buffers and the memory the binds name live until this submission retired
     if(r){++failures;mode.store(0,std::memory_order_release);   // no further ops; every virtual page snapshots from now on
-        for(int i=0,e=zc::count.load();i<e;i++)if(zc::table[i].n && zc::table[i].kind==2)for(auto &st:zc::table[i].sticky)st|=zc::ST_UNBOUND;
+        for(int i=0,e=zc::count.load();i<e;i++)if(zc::table[i].n && zc::table[i].kind==2){for(auto &st:zc::table[i].sticky)st|=zc::ST_UNBOUND;zc::table[i].unbound_pages=uint32_t(zc::table[i].sticky.size());}
         xbg_logf("【红】NVN zc-virtual: vkQueueBindSparse (%zu ranges) = %d: off, virtual pools snapshot",mb.size(),int(r));return VK_NULL_HANDLE;}
     {static unsigned told=0;if(told++<8 || !(bind_calls&(bind_calls-1)))xbg_logf("NVN zc-virtual: bound %zu ranges of %zu buffers in %zu batches (%.3f ms; %llu calls, %llu idle waits, %llu refused binds)",mb.size(),per.size(),bb.size(),(timing_clock()-t0)/1e6,(unsigned long long)bind_calls,(unsigned long long)idle_waits,(unsigned long long)invalid);}
     return sem;
@@ -6827,10 +6829,10 @@ Plan *find_plan(unsigned st,uint32_t binding){for(auto &p:plan)if(p.st==st && p.
 //    it land in the scratch slot.
 // Virtual pools (zc chunk kind 2, DM_GFX_ZC_VIRTUAL): a page is GPU memory only while bound. The limit stops at the first page that is mapped
 // but not bound (ST_UNBOUND: its bytes are a host copy), and for a written binding also at the first unmapped page (an unbound sparse page is
-// KGSL's shared zero page or no page at all: a write there corrupts every unbound read or faults); the scan covers DM_GFX_BDA_VSCAN_KB (4096).
+// KGSL's shared zero page or no page at all: a write there corrupts every unbound read or faults); the scan covers DM_GFX_BDA_VSCAN_KB (65536, [ETERNAL zc31] was 4096: a big heap's pointer was clamped at 4 MB).
 // A base that is not 4-byte aligned is never direct: the pointer accesses are declared Aligned 4 (the copy path keeps the old semantics).
 int widen_mode=-1;uint64_t vscan=0,widened=0,vclamped=0;
-int widen(){if(widen_mode<0){const char *e=getenv("DM_GFX_BDA_WIDEN");widen_mode=e?atoi(e):1;const char *v=getenv("DM_GFX_BDA_VSCAN_KB");vscan=(v?strtoull(v,nullptr,0):4096)<<10;if(vscan<4096)vscan=4096;
+int widen(){if(widen_mode<0){const char *e=getenv("DM_GFX_BDA_WIDEN");widen_mode=e?atoi(e):1;const char *v=getenv("DM_GFX_BDA_VSCAN_KB");vscan=(v?strtoull(v,nullptr,0):65536)<<10;if(vscan<4096)vscan=4096;   // [ETERNAL zc31] default was 4096 KB: a pointer into a heap larger than that had its limit clamped there (reads past it hit the scratch slot)
     xbg_logf("NVN DM_GFX_BDA_WIDEN=%d (read-only fallback copies and direct footprints span min(pool rest, footprint), not word+2) DM_GFX_BDA_VSCAN_KB=%llu",widen_mode,(unsigned long long)(vscan>>10));}return widen_mode;}
 // Direct = the pointer goes into guest memory itself: the address lies in a zero-copy chunk with a device address, and in the footprint no page
 // is sticky (a replay-time CPU write would be seen out of order) and no pending GPU result of the copy path is still to land (an earlier
@@ -6846,11 +6848,11 @@ void decide(Plan &p){
     zc::Chunk *c=zc::find(p.r.address,1);if(!c)return fb(1);
     if(!c->backing->dev)return fb(2);
     const uint64_t off=p.r.address-c->lo;uint64_t tail=c->n-off;
-    if(c->kind==2){uint64_t pg=off>>12;const uint64_t end=std::min<uint64_t>(c->sticky.size(),pg+(vscan>>12));
+    if(c->kind==2 && (p.written || c->unbound_pages)){uint64_t pg=off>>12;const uint64_t end=std::min<uint64_t>(c->sticky.size(),pg+(vscan>>12));   // [ETERNAL zc31] a read-only binding of a pool with no copied page: the whole chunk (an unbound page reads zero, as on the Switch)
         for(;pg<end;pg++){if(c->sticky[pg]&zc::ST_UNBOUND)break;if(p.written && (pg>=c->vphys.size() || !c->vphys[pg]))break;}
         const uint64_t run=(pg<<12)>off?(pg<<12)-off:0;if(run<tail){tail=run;++vclamped;}if(!tail)return fb(6);}
     p.foot=std::min<uint64_t>(p.foot,tail);p.limit=limit_cap?std::min<uint64_t>(p.r.size,tail):tail;
-    for(uint64_t pg=off>>12;pg<=(off+p.foot-1)>>12 && pg<c->sticky.size();pg++)if(c->sticky[pg])return fb(3);
+    for(uint64_t pg=off>>12;pg<=(off+p.foot-1)>>12 && pg<c->sticky.size();pg++)if(c->sticky[pg] || (c->wst.p && zcst::cooling(c->wst.p[pg])))return fb(3);   // [ETERNAL zc31] a cooling page (DM_GFX_ZC_STICKY) is refused like a sticky one
     if(overlaps_pending(p.r.address,p.foot)){Buffer v;if(!pending_view(p.r.address,p.foot,1,v) || v.buffer!=c->backing->buffer)return fb(4);}
     p.chunk=c;p.direct=true;}
 // A direct binding's view of the guest memory (the written range's writeback entry: Buffer.mapped == the guest address marks it in place)
