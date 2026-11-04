@@ -299,7 +299,7 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
     static final float[] DEADZONES = {0f, 0.08f, 0.15f, 0.25f};
     static final String[] DEADZONE_LABELS = {"Нет", "Малая", "Средняя", "Большая"};
     static final int[] DRS_FPS = {30, 45, 60};   // [ETERNAL ui2] DRS target (DM_DOOM_DRS_FPS, as DOOM 2016's r6 option)
-    static final int DRS_FPS_DEFAULT = 60;
+    static final int DRS_FPS_DEFAULT = 45;   // hle_eternal_ui.c default too
     static int nearest(float[] v, float x) { int b = 0; for (int i = 1; i < v.length; i++) if (Math.abs(v[i] - x) < Math.abs(v[b] - x)) b = i; return b; }
 
     private SharedPreferences doomPrefs() { return getSharedPreferences("doom_graphics", MODE_PRIVATE); }
