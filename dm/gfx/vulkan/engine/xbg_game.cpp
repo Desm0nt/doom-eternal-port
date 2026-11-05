@@ -4557,7 +4557,13 @@ void cpu_access(uint64_t address,uint64_t bytes,unsigned why){
     if(!bytes)return;
     need(xbg_wb_range_valid(address,bytes),"CPU access range overflow");
     if(resolving_pending)return;
-    if(wb_box.may(address,bytes))for(auto &w:pending_writebacks)if(xbg_wb_overlaps(address,bytes,w.addr,w.bytes)){++perf.why_access;if(why<12)++perf.access_by[why];resolve_pending();return;}
+    if(wb_box.may(address,bytes))for(auto &w:pending_writebacks)if(xbg_wb_overlaps(address,bytes,w.addr,w.bytes)){++perf.why_access;if(why<12)++perf.access_by[why];
+        // [ETERNAL nrec] DM_GFX_SYNC_LOG=N (default 0, live): the first N CPU accesses that wait for pending GPU results, with the writeback they hit (in place = a direct
+        // BDA / ZC_WRITE write, else a copy-path readback), its size, and how long the wait took (the BDA=1 stall, 05.11: why 11 = a CPU buffer copy / clear)
+        static long long sl_left=-1;if(sl_left<0)sl_left=std::max(0ll,ctl_num("DM_GFX_SYNC_LOG",0));
+        if(sl_left>0){--sl_left;const bool direct=wb_direct(w);const uint64_t wa=w.addr,wn=w.bytes;const size_t npend=pending_writebacks.size();const uint64_t t0=timing_clock();resolve_pending();
+            xbg_logf("NVN sync-log why=%u access=%#llx+%llu hit writeback=%#llx+%llu %s pending=%zu waited_ms=%.2f op=%u frame=%llu",why,(unsigned long long)address,(unsigned long long)bytes,(unsigned long long)wa,(unsigned long long)wn,direct?"in-place":"copy",npend,(timing_clock()-t0)/1e6,cur_op,(unsigned long long)stats.presents.load());return;}
+        resolve_pending();return;}
     // GPU reads of counter memory (snapshots) see the last resolved report, i.e.
     // one frame of latency for occlusion-driven effects instead of a full stall.
     if(why==1 || why==2)return;
