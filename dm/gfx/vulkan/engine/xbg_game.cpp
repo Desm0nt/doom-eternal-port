@@ -437,6 +437,7 @@ extern "C" int dm_vk_dmabuf __attribute__((weak));   // [ETERNAL zcfix] vulkan_p
 extern "C" PFN_vkVoidFunction dm_vk_instance_proc(const char *name) __attribute__((weak));   // [ETERNAL zcfix] vulkan_present.cpp: vkGetInstanceProcAddr on its instance
 extern "C" int dm_vk_bda __attribute__((weak));   // [ETERNAL] vulkan_present.cpp: bufferDeviceAddress enabled (DM_GFX_BDA=1 and the device has it)
 extern "C" int dm_vk_cond_render __attribute__((weak));
+extern "C" int dm_vk_dynall __attribute__((weak));   // [ETERNAL nrec] vulkan_present.cpp: extended dynamic state 1/2/3 + vertex input dynamic enabled (only with DM_GFX_PIPE_SHADERS>0)
 extern "C" int dm_vk_push_desc __attribute__((weak)),dm_vk_push_max __attribute__((weak));   // [P5] vulkan_present.cpp: VK_KHR_push_descriptor enabled (only with DM_GFX_PUSH_DESC>0), its maxPushDescriptors
 extern "C" int dm_vk_unused_pending __attribute__((weak));   // [ETERNAL nx2a] vulkan_present.cpp: descriptorBindingUpdateUnusedWhilePending enabled (only with DM_GFX_PARTS)   // [ETERNAL gpu-sync] vulkan_present.cpp: VK_EXT_conditional_rendering enabled (only with DM_GFX_COND_RENDER=1)
 bool perf_timing=true; // always-on wall-time breakdown for NVN PERF (exclusive deltas)
@@ -2159,7 +2160,7 @@ namespace bda{void report(double f);}   // [ETERNAL] NVN PERF bda line (DM_GFX_B
 #ifdef DM_GAME_ETERNAL
 namespace bindless{void perf_report(double f);}   // [ETERNAL p3] NVN PERF bindless line
 namespace recxl{void report(double f);}   // [ETERNAL recxl] NVN PERF recxl line
-namespace nrecdiag{void report_impl(double f);}   // [ETERNAL nrec] S0 NVN PERF pipewhy / ubhist lines (xbg_nrec_diag.h)
+namespace nrecdiag{void report_impl(double f);}namespace dynall{void report(double f);void clear();}   // [ETERNAL nrec] S0 NVN PERF pipewhy / ubhist lines (xbg_nrec_diag.h)
 #endif
 int snap_trim_mode();int snap_front_mode();extern uint64_t snap_front_early,snap_sub_views,snap_sub_bytes,snap_trim_binds,snap_trim_saved,snap_trim_scans,snap_trim_scan_idx,snap_trim_full;
 extern uint64_t guest_barriers_skipped,storage_chained,storage_merges,barriers_avoided,pro_copies,partial_blocks,partial_bytes,partial_uploads,partial_prologue,gpu_indirect_draws,gpu_indirect_fallbacks,gpu_indirect_cpu;   // texture checks through the dirty tracker (get_image)
@@ -2249,6 +2250,7 @@ void perf_frame(){
     memogen::report(f);   // [ETERNAL nx2a] DM_GFX_MEMO_GEN
     recxl::report(f);   // [ETERNAL recxl] DM_GFX_RECXL
     nrecdiag::report_impl(f);   // [ETERNAL nrec] DM_GFX_PIPE_WHY / DM_GFX_UBHIST
+    dynall::report(f);   // [ETERNAL nrec] DM_GFX_PIPE_SHADERS
     fcache::report(f);   // [ETERNAL fcache] DM_GFX_FCACHE
     descfast::report(f,tf);   // [P5] DM_GFX_DESC_FAST
     pushd::report(f);   // [P5] DM_GFX_PUSH_DESC
@@ -5591,7 +5593,7 @@ struct PipeMemoKey{const void *shader[5];const void *layout,*pass_def;VkRenderPa
     uint8_t fixed[offsetof(State,viewport)-offsetof(State,attrib)];               // attrib, stream, blend, color, mask, ms, poly, ds
     uint8_t stencil[offsetof(State,copy_stride)-offsetof(State,blend_color)];      // blend_color, bias, stencil compare / write / reference
     uint8_t tail[offsetof(State,count_samples)-offsetof(State,patch_size)];};      // patch_size, bounds, restart, depth_clamp, rast_discard, restart_eff
-PipeMemoKey pipe_memo_key,pipe_memo_next;VkPipeline pipe_memo_pipeline=VK_NULL_HANDLE;bool pipe_memo=false;uint64_t pipe_memo_hits=0,pipe_memo_misses=0;
+PipeMemoKey pipe_memo_key,pipe_memo_next;VkPipeline pipe_memo_pipeline=VK_NULL_HANDLE;bool pipe_memo=false,pipe_memo_dyn=false;   /* pipe_memo_dyn: [ETERNAL nrec] pipe_memo_pipeline is a DM_GFX_PIPE_SHADERS pipeline (dynall::cur holds its values) */uint64_t pipe_memo_hits=0,pipe_memo_misses=0;
 int dyn_state_mode(){static const int v=[]{const char *e=getenv("DM_GFX_DYN_STATE");const int x=e && *e?int(strtol(e,nullptr,0))&3:0;xbg_logf("NVN DM_GFX_DYN_STATE=%d (0x1 blend constants / stencil masks + references / depth bias / line width dynamic, warm list vk-pipeline-list-dyn1.bin; 0x2 POD pipeline map before the CreateInfo build)",x);return x;}();return v;}   // [ETERNAL nx2b] see namespace dynst
 // [ETERNAL] DM_GFX_DRAW_FAST (default 1, behaviour-preserving): draw() checks the pipeline memo before building the CreateInfo structs (draw(), 'fast block'); pipe_draw_fast_hits = draws that skipped them.
 uint64_t pipe_draw_fast_hits=0;
@@ -6915,7 +6917,7 @@ if(pipe_stats && !pstat_env)pstat_log(out.pipeline);uint64_t dt=timing_clock()-t
     }
     pipeline_objects.emplace(std::string(bytes),PipelineEntry{out.pipeline,++pipeline_tick});
 }
-void clear_pipeline_objects(){occb::forget_all();   /* [ETERNAL occbatch] */for(auto &p:pipeline_objects)vkDestroyPipeline(cfg.device,p.second.pipeline,nullptr);pipeline_objects.clear();pipeline_fast.clear();dynst::pod_clear();pipe_memo_valid=false;++fcache::pipe_gen;}
+void clear_pipeline_objects(){dynall::clear();   /* [ETERNAL nrec] DM_GFX_PIPE_SHADERS */occb::forget_all();   /* [ETERNAL occbatch] */for(auto &p:pipeline_objects)vkDestroyPipeline(cfg.device,p.second.pipeline,nullptr);pipeline_objects.clear();pipeline_fast.clear();dynst::pod_clear();pipe_memo_valid=false;++fcache::pipe_gen;}
 struct PipelineDefinition {
     std::vector<uint32_t> words;bool valid=false;
     void assign(const XbgPipelineKey &k,bool ok){valid=ok && k.valid;if(valid)words.assign(k.words,k.words+k.count);}
@@ -9722,7 +9724,8 @@ struct BindCache{VkCommandBuffer cmd=VK_NULL_HANDLE;VkPipeline pipe=VK_NULL_HAND
     VkBuffer ib=VK_NULL_HANDLE;VkDeviceSize ibo=0;VkIndexType it=VK_INDEX_TYPE_MAX_ENUM;
     VkPipelineLayout bl=VK_NULL_HANDLE;VkDescriptorSet set1=VK_NULL_HANDLE;
     VkDescriptorSet ss[6]{};uint32_t sn=0,sat[7]{},soff[64]{};   // [ETERNAL stagesets2] mode 3: the sets bound under bl, their dynamic offsets by set (sat: where each set's start)
-    bool dyn=false;float blend[4]{},bias[3]{};uint32_t cmp[2]{},wr[2]{},ref[2]{};VkPipelineLayout push_l=VK_NULL_HANDLE;std::vector<DescEntry> push_p;};   // push_l / push_p: [P5] DM_GFX_PUSH_DESC, the set 0 pushed last in this command buffer   // [ETERNAL nx2b] DM_GFX_DYN_STATE: the dynamic values set in this command buffer (dyn: any set yet)   // [ETERNAL nx2a] DM_GFX_STAGE_SETS: the layout of the last set bind and the set 1 it left bound (any bind)
+    bool dyn=false;float blend[4]{},bias[3]{};uint32_t cmp[2]{},wr[2]{},ref[2]{};VkPipelineLayout push_l=VK_NULL_HANDLE;std::vector<DescEntry> push_p;
+    bool dall=false;};   // dall: [ETERNAL nrec] DM_GFX_PIPE_SHADERS, dynall::cache holds this command buffer's dynamic values   // push_l / push_p: [P5] DM_GFX_PUSH_DESC, the set 0 pushed last in this command buffer   // [ETERNAL nx2b] DM_GFX_DYN_STATE: the dynamic values set in this command buffer (dyn: any set yet)   // [ETERNAL nx2a] DM_GFX_STAGE_SETS: the layout of the last set bind and the set 1 it left bound (any bind)
 // [ETERNAL nx2a] DM_GFX_STAGE_SETS (default 0; nx2android DM_VK_SETSPLIT, gfx_vk_exec.c, MIT). Stage 1 of per-stage descriptor sets: a draw rebinds only the
 // sets that changed. Today that is set 0 (the draw's own) against set 1 (the slot's bindless mirror): every set-0 change rebound both. Binding set 0 with the
 // same pipeline layout leaves set 1 bound (layouts compatible for set 0 disturb no higher set), so while bl and set1 match, set 0 is bound alone.
@@ -9790,6 +9793,7 @@ uint64_t set_binds=0,set_bind_offsets=0,set_binds_offsets_only=0;
 // offset position does. A push-constant path for a uniform block that changes on every draw would need them few and fixed.
 uint64_t offset_changes[10]={},offset_changed_at[32]={};
 void bind_cache_reset(){bind_cache=BindCache{};}
+#include "xbg_dynall.h"   // [ETERNAL nrec] S1a DM_GFX_PIPE_SHADERS (needs BindCache)
 // [P5] DM_GFX_PUSH_DESC: set 0 pushed when its payload or layout changed (any other set-0 bind forgets push_l), then the bindless set 1 when the layout
 // or the mirror changed (a push with another layout disturbs it).
 namespace pushd{void bind(BindCache &bc,VkCommandBuffer cmd,const Descriptors &d){const uint32_t bytes=uint32_t(d.payload.size()*sizeof(DescEntry));
@@ -10427,6 +10431,9 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
     {VkCommandBuffer now=recording_slot().cmd;if(now!=c.command){static unsigned n=0;if(n++<8)xbg_logf("NVN draw: descriptors() ended the submission (cb %p -> %p); recording into the new one",(void*)c.command,(void*)now);c.command=now;}}
 #endif
 Pass p;create_pass(p,c);DRAW_MARK(2);
+    // [ETERNAL nrec] DM_GFX_PIPE_SHADERS (xbg_dynall.h): this draw may take a pipeline by shaders with the fixed-function state dynamic (dyn_pipe); dyn_draw: it did
+    bool dyn_draw=false;const bool dyn_pipe=dynall::on() && [&]{int w=-1;if(vkrec::on)w=dynall::W_VKREC;else if(capture.active)w=dynall::W_CAPTURE;else if(occb::on())w=dynall::W_OCCB;else if(fcache::cur)w=dynall::W_FCACHE;
+        else if(stagesets::ps())w=dynall::W_STAGESETS;else if(pipe_stats)w=dynall::W_PSTAT;if(w>=0){++dynall::statics[w];return false;}return true;}();
     VkVertexInputBindingDescription binding_slots[16];uint32_t binding_used=0;int zero_binding=-1;static std::vector<VkVertexInputBindingDescription> bindings;   // [ETERNAL] hoisted above the fast block: the draw's vertex buffers need them on both paths
     PipelineLease pipeline;bool fast_hit=false;
     // [ETERNAL fcache] DM_GFX_FCACHE 0x1: the plan's pipeline, under the DRAW_FAST block's own conditions (the plan key is the state part of the pipeline memo key,
@@ -10438,21 +10445,21 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
     // [ETERNAL] DM_GFX_DRAW_FAST fast block: the pipeline memo's key is raw state (pipe_memo_fill) + the layout / pass handles, all known here. Equal to the previous draw's key =
     // the pipeline of the previous draw, so the ~12 CreateInfo structs (attribute loop with format_properties, blend conversion, depth-stencil, ...) are never built: only restart_eff
     // (a key field) and the vertex binding list (the vertex-buffer snapshots below) are computed. Same inputs, same pipeline as the slow path's own memo check; capture runs keep the slow path (it logs).
-    if(!fc_pipe && draw_fast && pipe_memo && (pipe_memo_valid || (dyn_state_mode()&2)) && pipeline_fast_enabled && !capture.active && !occb::slow_once && !ab_off("pipefast") && !ab_off("pipememo") && d.entry->definition.valid && p.definition->valid){
+    if(!fc_pipe && draw_fast && pipe_memo && (pipe_memo_valid || (dyn_state_mode()&2)) && !(dyn_pipe && dynall::mode==2) && pipeline_fast_enabled && !capture.active && !occb::slow_once && !ab_off("pipefast") && !ab_off("pipememo") && d.entry->definition.valid && p.definition->valid){
         {const VkPrimitiveTopology t=topology(prim);uint32_t re=0;
          if(state.restart.on && indexed && (t==VK_PRIMITIVE_TOPOLOGY_LINE_STRIP || t==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP || t==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN || t==VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY || t==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY))
              re=state.restart.index==(indexed->itype==0?0xffu:indexed->itype==1?0xffffu:0xffffffffu)?1u:0u;
          state.restart_eff=re;}
         pipe_memo_fill(pipe_memo_next,&d.entry->definition,p.definition,p.pass,d.pipeline_layout,prim,p.samples,active_colors);
-        VkPipeline hit_pipe=pipe_memo_valid && !memcmp(&pipe_memo_next,&pipe_memo_key,sizeof pipe_memo_next)?pipe_memo_pipeline:VK_NULL_HANDLE;bool pod_hit=false;
-        if(!hit_pipe && (dyn_state_mode()&2)){auto f=dynst::pod.find(pipe_memo_next);if(f!=dynst::pod.end()){hit_pipe=f->second;pod_hit=true;++dynst::pod_hits;}else ++dynst::pod_misses;}   // [ETERNAL nx2b] DM_GFX_DYN_STATE 0x2
+        VkPipeline hit_pipe=pipe_memo_valid && pipe_memo_dyn==dyn_pipe && !memcmp(&pipe_memo_next,&pipe_memo_key,sizeof pipe_memo_next)?pipe_memo_pipeline:VK_NULL_HANDLE;bool pod_hit=false;   // [ETERNAL nrec] a dynall pipeline only for a dynall draw and back
+        if(!hit_pipe && !dyn_pipe && (dyn_state_mode()&2)){auto f=dynst::pod.find(pipe_memo_next);if(f!=dynst::pod.end()){hit_pipe=f->second;pod_hit=true;++dynst::pod_hits;}else ++dynst::pod_misses;}   // [ETERNAL nx2b] DM_GFX_DYN_STATE 0x2
         if(hit_pipe){
             bool ok=true;for(size_t input=0;input<state.shader[0]->inputs.size() && ok;input++){
                 const uint32_t loc=state.shader[0]->inputs[input];va_st a;if(loc>=16){ok=false;break;}memcpy(&a,&state.attrib[loc],4);
                 if(!a.fmt){if(zero_binding<0)zero_binding=xbg_vertex_zero_binding(state.attrib,state.shader[0]->inputs.data(),state.shader[0]->inputs.size());if(zero_binding<0 || zero_binding>=16){ok=false;break;}binding_slots[zero_binding]={uint32_t(zero_binding),0,VK_VERTEX_INPUT_RATE_VERTEX};binding_used|=1u<<zero_binding;}
                 else{if(a.stream>=16){ok=false;break;}binding_slots[a.stream]={a.stream,state.stream[a.stream].stride,state.stream[a.stream].divisor?VK_VERTEX_INPUT_RATE_INSTANCE:VK_VERTEX_INPUT_RATE_VERTEX};binding_used|=1u<<a.stream;}}
-            if(ok){bindings.clear();for(uint32_t i=0;i<16;i++)if(binding_used&(1u<<i))bindings.push_back(binding_slots[i]);pipeline.pipeline=hit_pipe;++pipe_memo_hits;++pipe_draw_fast_hits;fast_hit=true;
-                if(pod_hit){pipe_memo_key=pipe_memo_next;pipe_memo_pipeline=hit_pipe;pipe_memo_valid=true;}}
+            if(ok){bindings.clear();for(uint32_t i=0;i<16;i++)if(binding_used&(1u<<i))bindings.push_back(binding_slots[i]);pipeline.pipeline=hit_pipe;++pipe_memo_hits;++pipe_draw_fast_hits;fast_hit=true;dyn_draw=dyn_pipe;
+                if(pod_hit){pipe_memo_key=pipe_memo_next;pipe_memo_pipeline=hit_pipe;pipe_memo_valid=true;pipe_memo_dyn=false;}}
             else{zero_binding=-1;binding_used=0;}}}
     if(fast_hit)DRAW_MARK(3);   // [perf4] fast path: sections 2-3 end here (the slow path marks after ci)
     static std::vector<VkVertexInputAttributeDescription> attributes;if(!fast_hit){build_stages();attributes.clear();
@@ -10510,17 +10517,23 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
     VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};ci.stageCount=stages.size();ci.pStages=stages.data();ci.pVertexInputState=&vi;ci.pInputAssemblyState=&ia;ci.pViewportState=&vp;ci.pRasterizationState=&rs;ci.pMultisampleState=&ms;ci.pDepthStencilState=&ds;ci.pColorBlendState=&blend;ci.pDynamicState=&dy;ci.pTessellationState=state.shader[1]?&tess:nullptr;ci.layout=d.pipeline_layout;ci.renderPass=p.pass;
     DRAW_MARK(3);   // [perf4] section boundary (DM_GFX_DRAW_PROFILE): time since the previous mark goes to section 3-1
     {CPU_SCOPE(Pipeline);
+     if(dyn_pipe){   // [ETERNAL nrec] DM_GFX_PIPE_SHADERS: the values out of ci, the pipeline by shaders / layout / pass (xbg_dynall.h); the memo key decides when ci is built again
+        dynall::Vals fresh;dynall::vals_of(fresh,ci,bindings,attributes);pipe_memo_fill(pipe_memo_next,&d.entry->definition,p.definition,p.pass,d.pipeline_layout,prim,p.samples,active_colors);
+        if(dynall::mode==2 && pipe_memo_valid && pipe_memo_dyn && dynall::cur_ok && !memcmp(&pipe_memo_next,&pipe_memo_key,sizeof pipe_memo_next))dynall::verify_check(fresh);
+        pipeline.pipeline=dynall::lookup(ci);dynall::cur=fresh;dynall::cur_ok=true;
+        if(pipeline.pipeline){pipe_memo_key=pipe_memo_next;pipe_memo_pipeline=pipeline.pipeline;pipe_memo_valid=pipe_memo;pipe_memo_dyn=true;dyn_draw=true;}else pipe_memo_valid=false;}
+     else{
         static std::vector<uint32_t> fast;fast.clear();bool use_fast=pipeline_fast_enabled && !ab_off("pipefast") && d.entry->definition.valid && p.definition->valid;
         bool memo=use_fast && pipe_memo && !ab_off("pipememo");
         if(memo){pipe_memo_fill(pipe_memo_next,&d.entry->definition,p.definition,p.pass,d.pipeline_layout,prim,p.samples,active_colors);
-            if(pipe_memo_valid && !memcmp(&pipe_memo_next,&pipe_memo_key,sizeof pipe_memo_next)){pipeline.pipeline=pipe_memo_pipeline;++pipe_memo_hits;}else ++pipe_memo_misses;}
+            if(pipe_memo_valid && !pipe_memo_dyn && !memcmp(&pipe_memo_next,&pipe_memo_key,sizeof pipe_memo_next)){pipeline.pipeline=pipe_memo_pipeline;++pipe_memo_hits;}else ++pipe_memo_misses;}
         if(use_fast && !pipeline.pipeline){uint64_t a=uint64_t(uintptr_t(&d.entry->definition)),b=uint64_t(uintptr_t(p.definition));uint32_t ids[4]={uint32_t(a),uint32_t(a>>32),uint32_t(b),uint32_t(b>>32)};
             static XbgPipelineKey fkey;fkey.count=0;fkey.valid=true;   // 16 KB: one static, graphics thread only
             if(xbg_graphics_pipeline_key(fkey,ci,{ids,2,true},{ids+2,2,true})){fast.assign(fkey.words,fkey.words+fkey.count);auto f=pipeline_fast.find(fast);if(f!=pipeline_fast.end()){pipeline.pipeline=f->second;++pipeline_fast_hits;}}else use_fast=false;}
         if(!pipeline.pipeline){XbgPipelineKey key;bool cacheable=xbg_graphics_pipeline_key(key,ci,d.entry->definition.view(),p.definition->view());pipeline_lookup(pipeline,key,cacheable,&ci,nullptr,async_skippable(attachments,ds),apipe::on()?&p.images:nullptr);
             if(use_fast && cacheable && !pipeline.transient)pipeline_fast.emplace(fast,pipeline.pipeline);}
-        if(memo && use_fast && pipeline.pipeline && !pipeline.transient){pipe_memo_key=pipe_memo_next;pipe_memo_pipeline=pipeline.pipeline;pipe_memo_valid=true;
-            if(dyn_state_mode()&2){dynst::pod[pipe_memo_next]=pipeline.pipeline;++dynst::pod_stores;}}}   // [ETERNAL nx2b] DM_GFX_DYN_STATE 0x2
+        if(memo && use_fast && pipeline.pipeline && !pipeline.transient){pipe_memo_key=pipe_memo_next;pipe_memo_pipeline=pipeline.pipeline;pipe_memo_valid=true;pipe_memo_dyn=false;
+            if(dyn_state_mode()&2){dynst::pod[pipe_memo_next]=pipeline.pipeline;++dynst::pod_stores;}}}}   // [ETERNAL nx2b] DM_GFX_DYN_STATE 0x2; the last brace: [ETERNAL nrec] the dyn_pipe else
     if(pipeline.pipeline && !pipeline.transient)occb::prepare(pipeline.pipeline,ci,d,active_colors,p.samples);else if(occb::slow_once>0)--occb::slow_once;   // [ETERNAL occbatch] a counted draw's pipeline gets its counting variant here, where ci exists
     }   // [ETERNAL] !fast_hit
     // gfx-async-pipelines: this draw is skipped while its pipeline builds in the background
@@ -10632,8 +10645,9 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
     BindCache &bc=bind_cache;if(!bind_cache_enabled || bc.cmd!=c.command || pipeline.transient){bc=BindCache{};bc.cmd=c.command;}
     dcost::config();++dcost::draws;bool dc_touch=false;const bool dc_q=open_occlusion.cmd!=VK_NULL_HANDLE;if(dc_q)++dcost::inquery;   // [ETERNAL drawcost] NVN PERF drawcost
     const uint64_t dc_dyn0=dynst::sets[0]+dynst::sets[1]+dynst::sets[2]+dynst::sets[3]+dynst::sets[4]+dynst::sets[5];
-    if(bc.pipe!=pipeline.pipeline){vkrec::CmdBindPipeline(c.command,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline.pipeline);bc.pipe=pipeline.pipeline;++dcost::pipe_binds;dc_touch=true;}else ++binds_skipped;
-    if(dyn_state_mode()&1){   // [ETERNAL nx2b] DM_GFX_DYN_STATE: the dynamic values this draw's state asks for, when they differ from what this command buffer holds
+    if(bc.pipe!=pipeline.pipeline){vkrec::CmdBindPipeline(c.command,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline.pipeline);bc.pipe=pipeline.pipeline;++dcost::pipe_binds;dc_touch=true;if(dyn_draw)++dynall::binds;else bc.dall=false;}else ++binds_skipped;   // bc.dall: [ETERNAL nrec] a static pipeline ends what the dynall values were
+    if(dyn_draw){dynall::apply(c.command,bc);++dynall::draws;}   // [ETERNAL nrec] DM_GFX_PIPE_SHADERS: the values that differ from this command buffer's
+    if((dyn_state_mode()&1) && !dyn_draw){   // [ETERNAL nx2b] DM_GFX_DYN_STATE: the dynamic values this draw's state asks for, when they differ from what this command buffer holds
         const bool all=!bc.dyn;bc.dyn=true;
         if(all || memcmp(bc.blend,state.blend_color,16)){memcpy(bc.blend,state.blend_color,16);vkrec::CmdDyn(c.command,0,0,state.blend_color,4);++dynst::sets[0];}
         const uint32_t *src[3]={state.stencil_compare,state.stencil_write,state.stencil_ref};uint32_t *dst[3]={bc.cmp,bc.wr,bc.ref};
@@ -12032,7 +12046,8 @@ const char *const keys[]={"DM_GFX_COND_RENDER","DM_GFX_MEMO_GEN","DM_GFX_MEMO_GE
     "DM_GFX_RECXL","DM_GFX_RECXL_ELIM","DM_GFX_RECXL_VERIFY","DM_GFX_RECXL_MAX",   // [ETERNAL recxl]
     "DM_GFX_FCACHE","DM_GFX_FCACHE_VERIFY",   // [ETERNAL fcache]
     "DM_GFX_PIPE_WHY","DM_GFX_UBHIST","DM_GFX_NREC_UB_RING_MAX",   // [ETERNAL nrec] S0
-    "DM_GFX_ZC_STRICT"};   // [ETERNAL nrec] S2
+    "DM_GFX_ZC_STRICT",   // [ETERNAL nrec] S2
+    "DM_GFX_PIPE_SHADERS"};   // [ETERNAL nrec] S1
 constexpr size_t NK=sizeof keys/sizeof keys[0];std::string last[NK];std::atomic<bool> want_state{false};
 void loop(){
     pthread_setname_np(pthread_self(),"dm-ctl");long off=0;char line[1100];
@@ -12102,6 +12117,7 @@ void apply(){
         else if(!strcmp(k,"DM_GFX_FCACHE"))note=fcache::live(n);   // [ETERNAL fcache] the next draws
         else if(!strcmp(k,"DM_GFX_FCACHE_VERIFY"))fcache::live_verify(n);
         else if(!strcmp(k,"DM_GFX_PIPE_WHY") || !strcmp(k,"DM_GFX_UBHIST") || !strcmp(k,"DM_GFX_NREC_UB_RING_MAX"))note=nrecdiag::live(k,n);   // [ETERNAL nrec] S0
+        else if(!strcmp(k,"DM_GFX_PIPE_SHADERS"))note=dynall::live(v.empty()?ctl_num("DM_GFX_PIPE_SHADERS",0):n);   // [ETERNAL nrec] S1: the next draws
         else if(!strcmp(k,"DM_GFX_ZC_STRICT")){zc::strict_mode();zc::strict=int(std::clamp(n,0ll,2ll));zc::strict_told=0;}   // [ETERNAL nrec] S2: the next copies
         else if(!strcmp(k,"DM_GFX_OCC_COPY_WFI")){occ::config();occ::copy_wfi=v.empty()?-1:int(std::clamp(n,-1ll,1ll));note=occ::copy_drain()?"applied (on)":"applied (off)";}   // [ETERNAL occ] the next slot's copies
         else if(!strcmp(k,"DM_GFX_DIAG")){g1::config();g1::diag_off=!v.empty() && n==0;const bool on=!g1::diag_off;   // [ETERNAL g1] each switch back to its own value when on

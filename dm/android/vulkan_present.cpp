@@ -468,6 +468,7 @@ extern "C" { int dm_vk_cond_render=0; }
 extern "C" { int dm_vk_push_desc=0,dm_vk_push_max=0; }   // [P5] VK_KHR_push_descriptor enabled (only with DM_GFX_PUSH_DESC>0) and its maxPushDescriptors (read by the Vulkan engine's namespace pushd)
 extern "C" { int dm_vk_unused_pending=0; }   // [ETERNAL nx2a] descriptorBindingUpdateUnusedWhilePending enabled (only with DM_GFX_PARTS: the bindless mirror is written while earlier parts of its slot run)   // [ETERNAL gpu-sync] VK_EXT_conditional_rendering enabled (only when DM_GFX_COND_RENDER=1; read by the Vulkan engine)
 extern "C" { int dm_vk_bda=0; }   // [ETERNAL] bufferDeviceAddress enabled (VK_KHR_buffer_device_address / core 1.2; only when DM_GFX_BDA=1; read by the Vulkan engine's namespace bda)
+extern "C" { int dm_vk_dynall=0; }   // [ETERNAL nrec] S1: VK_EXT_extended_dynamic_state 1/2/3 + VK_EXT_vertex_input_dynamic_state enabled (only with DM_GFX_PIPE_SHADERS>0; the engine's namespace dynall)
 extern "C" { int dm_vk_dmabuf=0; }   // [ETERNAL zcfix] VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf enabled (only when DM_GFX_ZC_EXPORT=1; the engine's zc::xport)
 namespace rcas {
 const uint32_t code[]={
@@ -773,6 +774,31 @@ extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t byte
         __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","VK_KHR_push_descriptor: listed=%d maxPushDescriptors=%u -> %s",int(has),unsigned(pp.maxPushDescriptors),dm_vk_push_desc?"enabled":"off");
     }
 #ifdef DM_GAME_ETERNAL
+    // [ETERNAL nrec] DM_GFX_PIPE_SHADERS>0 (NVN_NATIVE_DRIVER_PLAN S1): the fixed-function state a pipeline holds today becomes dynamic (xbg_game.cpp namespace dynall):
+    // VK_EXT_extended_dynamic_state (cull / front / topology / depth / stencil), _2 (discard / bias enable / restart), _3 (polygon mode, depth clamp, alpha to coverage,
+    // colour blend enable / equation / write mask) and VK_EXT_vertex_input_dynamic_state. All of them or none: the engine keeps today's pipelines without them.
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds1_on{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
+    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT eds2_on{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_on{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
+    VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vid_on{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT};
+    if(const char *ps=getenv("DM_GFX_PIPE_SHADERS");ps && atoi(ps)>0){
+        bool h1=false,h2=false,h3=false,hv=false;for(auto &x:available){if(!strcmp(x.extensionName,VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME))h1=true;if(!strcmp(x.extensionName,VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME))h2=true;
+            if(!strcmp(x.extensionName,VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME))h3=true;if(!strcmp(x.extensionName,VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME))hv=true;}
+        VkPhysicalDeviceExtendedDynamicStateFeaturesEXT f1{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};VkPhysicalDeviceExtendedDynamicState2FeaturesEXT f2s{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};
+        VkPhysicalDeviceExtendedDynamicState3FeaturesEXT f3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT fv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT};
+        f1.pNext=&f2s;f2s.pNext=&f3;f3.pNext=&fv;
+        if(h1 && h2 && h3 && hv){VkPhysicalDeviceFeatures2 q2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};q2.pNext=&f1;vkGetPhysicalDeviceFeatures2(physical,&q2);}
+        const bool ok=h1 && h2 && h3 && hv && f1.extendedDynamicState && f2s.extendedDynamicState2 && fv.vertexInputDynamicState && f3.extendedDynamicState3PolygonMode && f3.extendedDynamicState3DepthClampEnable
+            && f3.extendedDynamicState3AlphaToCoverageEnable && f3.extendedDynamicState3ColorBlendEnable && f3.extendedDynamicState3ColorBlendEquation && f3.extendedDynamicState3ColorWriteMask;
+        if(ok){dext.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);dext.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);dext.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);dext.push_back(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
+            eds1_on.extendedDynamicState=VK_TRUE;eds2_on.extendedDynamicState2=VK_TRUE;vid_on.vertexInputDynamicState=VK_TRUE;
+            eds3_on.extendedDynamicState3PolygonMode=eds3_on.extendedDynamicState3DepthClampEnable=eds3_on.extendedDynamicState3AlphaToCoverageEnable=VK_TRUE;
+            eds3_on.extendedDynamicState3ColorBlendEnable=eds3_on.extendedDynamicState3ColorBlendEquation=eds3_on.extendedDynamicState3ColorWriteMask=VK_TRUE;
+            eds1_on.pNext=&eds2_on;eds2_on.pNext=&eds3_on;eds3_on.pNext=&vid_on;vid_on.pNext=draw.pNext;draw.pNext=&eds1_on;dm_vk_dynall=1;}
+        __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","dynall (DM_GFX_PIPE_SHADERS=%s): eds1 listed=%d feature=%u eds2 listed=%d feature=%u eds3 listed=%d polygon=%u clamp=%u a2c=%u blend_en=%u blend_eq=%u wmask=%u vertex_input listed=%d feature=%u -> %s",
+            ps,int(h1),unsigned(f1.extendedDynamicState),int(h2),unsigned(f2s.extendedDynamicState2),int(h3),unsigned(f3.extendedDynamicState3PolygonMode),unsigned(f3.extendedDynamicState3DepthClampEnable),unsigned(f3.extendedDynamicState3AlphaToCoverageEnable),
+            unsigned(f3.extendedDynamicState3ColorBlendEnable),unsigned(f3.extendedDynamicState3ColorBlendEquation),unsigned(f3.extendedDynamicState3ColorWriteMask),int(hv),unsigned(fv.vertexInputDynamicState),dm_vk_dynall?"enabled":"off (pipelines as before)");
+    }
     // [ETERNAL] id Tech 7 shaders index the whole texture / sampler pools: the engine mirrors them in update-after-bind descriptor
     // arrays (xbg_game.cpp namespace bindless). Only the features it uses are enabled; it logs and skips such shaders without them.
     VkPhysicalDeviceDescriptorIndexingFeaturesEXT di_on{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES_EXT};
