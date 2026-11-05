@@ -754,6 +754,41 @@ struct PendBox{uint64_t lo=UINT64_MAX,hi=0;bool wide=false;std::unordered_set<ui
     bool may(uint64_t a,uint64_t n)const{if(!n)n=1;if(!(a<hi && lo<a+n))return false;if(wide || n>(1u<<20))return true;
         for(uint64_t c=a>>16,e=(a+n-1)>>16;c<=e;c++)if(chunks.count(c))return true;return false;}};
 PendBox wb_box,rep_box;
+// [ETERNAL reptab] DM_GFX_REP_TABLE (boot; default 0 off, 1 on, 2 verify): the samples-passed reports of the GPU triangle culling kept in a host
+// table instead of guest memory. The game writes ~2100 ReportCounter(SAMPLES_PASSED) a frame into its packet array (*(main+0x76a2978) + slot*32)
+// and reads them only through SetRenderEnableConditional: no CPU reader exists (docs/GAMEPATCH_2026-11-05.md 2.3), on the Switch the GPU
+// evaluates the predicate. Here condr::evaluate reads the pair from guest memory, so write_report had to land every report there
+// (epoch prefix sum, snapshot_invalidate, memcpy: NVN PERF cleanup "reports=" ~2.6 ms a frame), and evaluate walked pending_reports once per
+// condition (~2100 x the pending list, rep_box never says no: the array is one block).
+//   mode 1: a report whose address a condition named within the last WINDOW presents is stored in the table only (the guest words stay
+//           stale; a report of an address no condition names, e.g. the game's light / model query ring read by GetQueryResult, is written as
+//           before); evaluate takes the table value when there is one and asks pend (reports pending per address) instead of the walk.
+//   mode 2: table and guest memory both written, evaluate compares them (verify_bad) and the fast pending test against the walk
+//           (verify_stale_bad); no saving, for the A/B on a device first.
+// Counters: NVN PERF reptab. The WINDOW keeps an address that stops being a conditional target (level change reuses memory) from losing
+// its guest copy for long: after WINDOW presents without a condition the guest write resumes.
+namespace reptab{
+int mode=-1;const uint64_t WINDOW=8;
+struct Entry{NVNcounterData v{};uint64_t written=0,cond=0;};   // written / cond: present+1 of the last table write / the last condition naming this address (0 = never)
+std::unordered_map<uint64_t,Entry> tab;std::unordered_map<uint64_t,uint32_t> pend;
+uint64_t hits=0,guest=0,skipped=0,written=0,stale_fast=0,verify_bad=0,verify_stale_bad=0,pend_miss=0;
+inline int get(){if(mode<0){const char *e=getenv("DM_GFX_REP_TABLE");mode=e?std::max(0,std::min(2,atoi(e))):0;
+    if(mode)xbg_logf("NVN DM_GFX_REP_TABLE=%d (%s)",mode,mode==2?"verify: reports written to guest memory and the table, evaluate compares":"samples reports of conditional-render addresses kept in a host table, no guest write");}return mode;}
+inline bool on(){return get()>0;}
+inline void pend_add(uint64_t a){if(on())++pend[a];}
+inline void pend_del(uint64_t a){if(!on())return;auto it=pend.find(a);if(it==pend.end()){++pend_miss;return;}if(--it->second==0)pend.erase(it);}
+// a pending report overlapping [a, a+32) (the walk's test: a < r.addr+16 && a+32 > r.addr) for 8-aligned report addresses
+inline bool pending_over(uint64_t a){for(int k=-1;k<4;k++)if(pend.count(a+uint64_t(8*k)))return true;return false;}
+// write_report: the value goes to the table; true = skip the guest write (mode 1, a conditional named this address recently)
+inline bool store(uint64_t a,const NVNcounterData &v,uint64_t now){if(!on())return false;Entry &e=tab[a];e.v=v;e.written=now+1;++written;
+    if(get()==1 && e.cond && now+1-e.cond<=WINDOW){++skipped;return true;}return false;}
+// evaluate: the table's value for this report address (null = read guest memory); records the condition for store()
+inline const NVNcounterData *lookup(uint64_t a,uint64_t now){if(!on())return nullptr;Entry &e=tab[a];e.cond=now+1;if(!e.written){++guest;return nullptr;}++hits;return &e.v;}
+inline void report(double f){if(!on())return;
+    xbg_logf("NVN PERF reptab mode=%d per_frame written=%.1f skipped_guest_writes=%.1f lookups hits=%.1f guest=%.1f stale_fast=%.1f | tab=%zu pend=%zu pend_miss=%llu verify_bad=%llu verify_stale_bad=%llu",
+        mode,written/f,skipped/f,hits/f,guest/f,stale_fast/f,tab.size(),pend.size(),(unsigned long long)pend_miss,(unsigned long long)verify_bad,(unsigned long long)verify_stale_bad);
+    written=skipped=hits=guest=stale_fast=0;}
+}
 // [DOOM] Lazy storage barrier: a draw that writes storage buffers no longer ends the render pass and barriers right away (DOOM's
 // depth pre-pass culling geometry shaders write disjoint ranges from ~180 draws a frame, so that split the pass ~180 times).
 // The barrier is placed before the first GPU read of a pending range (pending_view) and before the command buffer ends.
@@ -2149,6 +2184,7 @@ void perf_frame(){
     // [ETERNAL gpu-sync] ring = fence waits for a slot to be reused (the "ring=ms/calls" of the sync line below, cleared there), depth is fixed at 2
     xbg_logf("NVN PERF ring depth=%u fence_wait_ms=%.2f waits=%.2f (DM_GFX_SLOTS)",ring_depth_note(),block_ns[SITE_RING]/1e6/f,block_calls[SITE_RING]/f);
     if(cond_ops || cond_draws || cond_left_open){xbg_logf("NVN PERF condrender mode=%d conditions=%.1f draws_inside=%.1f skipped=%.1f gpu=%.1f stale=%.1f stale_judged=%.1f left_open=%llu total_draws_inside=%llu",condr::mode,cond_ops/f,cond_draws/f,cond_skipped/f,cond_gpu/f,cond_stale/f,cond_stale_used/f,(unsigned long long)cond_left_open,(unsigned long long)cond_draws_total);cond_ops=cond_draws=cond_skipped=cond_gpu=cond_stale=cond_stale_used=0;}
+    reptab::report(f);   // [ETERNAL reptab] NVN PERF reptab
     crumbs::report_perf(f);skipk::report(f);dynst::report(f);probes::report(f);   // [ETERNAL nx2b] NVN PERF crumbs / skip-keys
 #ifdef DM_GAME_ETERNAL
     bindless::perf_report(f);   // [ETERNAL p3]
@@ -4375,6 +4411,8 @@ void write_report(const PendingReport &r){
     uint64_t value=r.ts_value;if(timestamp_bits<64)value&=(uint64_t(1)<<timestamp_bits)-1;
     if(r.type==NVN_COUNTER_TYPE_SAMPLES_PASSED){++samples_reports;samples_reported+=samples;}
     NVNcounterData result{};result.counter=r.type==NVN_COUNTER_TYPE_SAMPLES_PASSED?samples:r.has_value?r.value:0;result.timestamp=uint64_t(double(value)*properties.limits.timestampPeriod*384.0/625.0);   // NVN 614.4 MHz ticks
+    reptab::pend_del(r.addr);   // [ETERNAL reptab] every pending report passes here once before it leaves pending_reports
+    if(reptab::store(r.addr,result,stats.presents.load()))return;   // [ETERNAL reptab] mode 1: a conditional-render address, table only
     snapshot_invalidate(r.addr,sizeof(result));evguard::EngineRead er(reinterpret_cast<void*>(r.addr),sizeof(result));memcpy(reinterpret_cast<void*>(r.addr),&result,sizeof(result));
 }
 // Reports whose timestamp and samples are all known are written in order.
@@ -10037,11 +10075,16 @@ void gpu_setup(){
 // one frame late. Counters only grow, so a pair mixing a new begin and an old end reads as not equal (render), never a false skip.
 bool evaluate(){
     if(!addr || (addr&7))return true;
-    bool stale=false;
-    if(rep_box.may(addr,32))for(auto &r:pending_reports)if(addr<r.addr+16 && addr+32>r.addr){stale=true;break;}
+    bool stale=false;const uint64_t now=stats.presents.load();
+    if(reptab::get()==1){stale=reptab::pending_over(addr);if(stale)++reptab::stale_fast;}   // [ETERNAL reptab] O(1) in place of the walk
+    else{if(rep_box.may(addr,32))for(auto &r:pending_reports)if(addr<r.addr+16 && addr+32>r.addr){stale=true;break;}
+        if(reptab::get()==2 && reptab::pending_over(addr)!=stale)++reptab::verify_stale_bad;}
     if(!stale && overlaps_pending(addr,32))stale=true;
     if(stale){++cond_stale;if(mode<3)return true;++cond_stale_used;}
-    uint64_t v[4];memcpy(v,reinterpret_cast<const void*>(addr),32);const bool equal=v[0]==v[2];
+    uint64_t v[4];memcpy(v,reinterpret_cast<const void*>(addr),32);
+    if(reptab::on())for(int h=0;h<2;h++){const NVNcounterData *t=reptab::lookup(addr+16*h,now);if(!t)continue;   // [ETERNAL reptab] both halves of the pair may be reports
+        if(reptab::get()==2){if(t->counter!=v[2*h])++reptab::verify_bad;}else{v[2*h]=t->counter;v[2*h+1]=t->timestamp;}}
+    const bool equal=v[0]==v[2];
     const bool r=nmode==NVN_CONDITIONAL_RENDER_MODE_RENDER_IF_EQUAL?equal:!equal;
     static unsigned n=0;if(n++<24)xbg_logf("NVN cond-render: mode=%d addr=%#llx counters=%llu,%llu (timestamps %llu,%llu) -> %s",nmode,(unsigned long long)addr,(unsigned long long)v[0],(unsigned long long)v[2],(unsigned long long)v[1],(unsigned long long)v[3],r?"render":"skip");
     return r;
@@ -11566,7 +11609,7 @@ void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
                 // and is resolved on the CPU after its slot's fence, so no barrier is needed; the next counted draw opens a new run.
                 end_occlusion_query();samples_mark(VK_NULL_HANDLE);++samples_inpass_n;}   // a new timestamp pool ends the pass first (rare)
             else{Commands c;samples_mark(c.command);c.finish();}
-            pending_reports.push_back(r);rep_box.add(r.addr,16);break;}
+            pending_reports.push_back(r);rep_box.add(r.addr,16);reptab::pend_add(r.addr);break;}   // [ETERNAL reptab]
         default:xbg_fatalf("NVN opcode %u at %#llx not implemented",h.op,(unsigned long long)uintptr_t(pc));
         }
         pc+=h.size;
@@ -11848,7 +11891,7 @@ extern "C" int xbg_game_profile_cpu(uint64_t first_frame,uint32_t frame_count){
     xbg_logf("NVN CPU_TIMING armed first=%llu count=%u maxSeconds=60 clock=steady elapsed-not-thread-cpu",(unsigned long long)first_frame,frame_count);
     if(first_frame==1)timing_start();return 0;
 }
-extern "C" int xbg_game_shutdown(){gfx_drain();gfx_async_stop();std::lock_guard<std::recursive_mutex> lock(mutex);if(!initialized)return 0;timing_report("shutdown-partial");provenance_close("SHUTDOWN");resolve_pending();submit_slots(true);save_pipeline_cache();warm::flush();pending_writebacks.clear();pending_reports.clear();pending_events.clear();recording_events.clear();epochs.clear();vkrec::sync(vkrec::W_SHUTDOWN);VkResult r=vkQueueWaitIdle(cfg.queue);if(r!=VK_SUCCESS)return r;wtrack::release();ts::shutdown();destroy_slots();zc::shutdown();zcv::shutdown();clear_pipeline_objects();cache_save_join();warm::shutdown();bright::shutdown();gpudesw::shutdown();
+extern "C" int xbg_game_shutdown(){gfx_drain();gfx_async_stop();std::lock_guard<std::recursive_mutex> lock(mutex);if(!initialized)return 0;timing_report("shutdown-partial");provenance_close("SHUTDOWN");resolve_pending();submit_slots(true);save_pipeline_cache();warm::flush();pending_writebacks.clear();pending_reports.clear();reptab::pend.clear();pending_events.clear();recording_events.clear();epochs.clear();vkrec::sync(vkrec::W_SHUTDOWN);VkResult r=vkQueueWaitIdle(cfg.queue);if(r!=VK_SUCCESS)return r;wtrack::release();ts::shutdown();destroy_slots();zc::shutdown();zcv::shutdown();clear_pipeline_objects();cache_save_join();warm::shutdown();bright::shutdown();gpudesw::shutdown();
 #ifdef DM_GAME_ETERNAL
     bindless::destroy();
 #endif
