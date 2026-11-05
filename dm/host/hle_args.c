@@ -156,7 +156,7 @@ static void build(void) {
     // operation mode live (hle_eternal_ui.c).
     { float forced; int drs_on; dm_eternal_res_policy(&forced, &drs_on);
       if (forced > 0) { static char rv[16]; snprintf(rv, sizeof rv, "%.3f", forced); add("+set"); add("rs_forceResolution"); add(rv); }
-      else if (!drs_on) { add("+set"); add("rs_enable"); add("0"); } }
+      if (!drs_on) { add("+set"); add("rs_enable"); add("0"); } }   // also with a fixed scale: the game keeps rs_enable in its saved config
 #endif
     const char *extra = getenv("DM_DOOM_ARGS");
     if (extra && *extra) {
