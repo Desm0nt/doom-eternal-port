@@ -2180,7 +2180,7 @@ namespace bda{void report(double f);}   // [ETERNAL] NVN PERF bda line (DM_GFX_B
 #ifdef DM_GAME_ETERNAL
 namespace bindless{void perf_report(double f);}   // [ETERNAL p3] NVN PERF bindless line
 namespace recxl{void report(double f);}   // [ETERNAL recxl] NVN PERF recxl line
-namespace nrecdiag{void report_impl(double f);}namespace dynall{void report(double f);void clear();}namespace gbar{void report(double f);}   // [ETERNAL nrec] S0 NVN PERF pipewhy / ubhist lines (xbg_nrec_diag.h)
+namespace nrecdiag{void report_impl(double f);}namespace dynall{void report(double f);void clear();void forget(VkPipeline p);}namespace gbar{void report(double f);}   // [ETERNAL nrec] S0 NVN PERF pipewhy / ubhist lines (xbg_nrec_diag.h)
 #endif
 int snap_trim_mode();int snap_front_mode();extern uint64_t snap_front_early,snap_sub_views,snap_sub_bytes,snap_trim_binds,snap_trim_saved,snap_trim_scans,snap_trim_scan_idx,snap_trim_full;
 extern uint64_t guest_barriers_skipped,storage_chained,storage_merges,barriers_avoided,pro_copies,partial_blocks,partial_bytes,partial_uploads,partial_prologue,gpu_indirect_draws,gpu_indirect_fallbacks,gpu_indirect_cpu;   // texture checks through the dirty tracker (get_image)
@@ -6323,7 +6323,9 @@ struct Prep{int state=0;std::unique_ptr<Shader> sh;int64_t bytes=0;};   // 0 bui
 std::atomic<int64_t> prep_bytes{0};   // [ETERNAL async] SPIR-V bytes of prebuilt shaders not taken yet (the DM_GFX_PREP_MB budget of hinted ones)
 std::mutex pmu;std::condition_variable pcv;std::unordered_map<std::string,Prep> prepared;   // pmu: never held while building
 std::string base_key(const std::string &k){return k.size()>3 && !k.compare(k.size()-3,3,"!np")?k.substr(0,k.size()-3):k;}
-std::string list_path(){std::string dir=cfg.shader_directory;size_t cut=dir.find_last_of('/');return (cut==std::string::npos?dir:dir.substr(0,cut))+(stagesets::ps()?((dyn_state_mode()&1)?"/vk-pipeline-list-ss3-dyn1.bin":"/vk-pipeline-list-ss3.bin"):((dyn_state_mode()&1)?"/vk-pipeline-list-dyn1.bin":"/vk-pipeline-list.bin"));}   // [ETERNAL nx2b] DM_GFX_DYN_STATE 0x1: records with the dynamic list in a list of their own (the versioned key); [stagesets2] DM_GFX_STAGE_SETS=3: its layouts (SETS records) and modules differ, so a list of its own (-ss3) and the mode 0-2 lists stay valid
+std::string list_path(){std::string dir=cfg.shader_directory;size_t cut=dir.find_last_of('/');std::string f=(cut==std::string::npos?dir:dir.substr(0,cut))+(stagesets::ps()?((dyn_state_mode()&1)?"/vk-pipeline-list-ss3-dyn1.bin":"/vk-pipeline-list-ss3.bin"):((dyn_state_mode()&1)?"/vk-pipeline-list-dyn1.bin":"/vk-pipeline-list.bin"));
+    if(&dm_vk_dynall && dm_vk_dynall)f.insert(f.size()-4,"-dynall");   // [ETERNAL nrec] DM_GFX_PIPE_SHADERS: records with the extended dynamic states only on devices created with them
+    return f;}   // [ETERNAL nx2b] DM_GFX_DYN_STATE 0x1: records with the dynamic list in a list of their own (the versioned key); [stagesets2] DM_GFX_STAGE_SETS=3: its layouts (SETS records) and modules differ, so a list of its own (-ss3) and the mode 0-2 lists stay valid
 void record(const VkGraphicsPipelineCreateInfo &ci,const XbgPipelineKey &key){
     std::string bytes(reinterpret_cast<const char*>(key.words),size_t(key.count)*4);
     std::vector<std::string> keys;{std::lock_guard<std::mutex> l(mu);if(!known.insert(bytes).second)return;
@@ -6937,7 +6939,7 @@ if(pipe_stats && !pstat_env)pstat_log(out.pipeline);uint64_t dt=timing_clock()-t
         // All prior draws/dispatches waited their fence. This lookup occurs
         // before binding the current pipeline; no retained entry is in flight.
         auto oldest=std::min_element(pipeline_objects.begin(),pipeline_objects.end(),[](const auto &a,const auto &b){return a.second.last_used<b.second.last_used;});
-        {VkPipeline old=oldest->second.pipeline;occb::forget(old);   /* [ETERNAL occbatch] its counting variant goes too */retire_handle([old]{vkDestroyPipeline(cfg.device,old,nullptr);});for(auto f=pipeline_fast.begin();f!=pipeline_fast.end();)if(f->second==old)f=pipeline_fast.erase(f);else ++f;dynst::pod_erase(old);pipe_memo_valid=false;++fcache::pipe_gen;}pipeline_objects.erase(oldest);++pipeline_counts.evictions;
+        {VkPipeline old=oldest->second.pipeline;occb::forget(old);dynall::forget(old);   /* [ETERNAL nrec] DM_GFX_PIPE_SHADERS front map */   /* [ETERNAL occbatch] its counting variant goes too */retire_handle([old]{vkDestroyPipeline(cfg.device,old,nullptr);});for(auto f=pipeline_fast.begin();f!=pipeline_fast.end();)if(f->second==old)f=pipeline_fast.erase(f);else ++f;dynst::pod_erase(old);pipe_memo_valid=false;++fcache::pipe_gen;}pipeline_objects.erase(oldest);++pipeline_counts.evictions;
     }
     pipeline_objects.emplace(std::string(bytes),PipelineEntry{out.pipeline,++pipeline_tick});
 }
@@ -10544,8 +10546,8 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
      if(dyn_pipe){   // [ETERNAL nrec] DM_GFX_PIPE_SHADERS: the values out of ci, the pipeline by shaders / layout / pass (xbg_dynall.h); the memo key decides when ci is built again
         dynall::Vals fresh;dynall::vals_of(fresh,ci,bindings,attributes);pipe_memo_fill(pipe_memo_next,&d.entry->definition,p.definition,p.pass,d.pipeline_layout,prim,p.samples,active_colors);
         if(dynall::mode==2 && pipe_memo_valid && pipe_memo_dyn && dynall::cur_ok && !memcmp(&pipe_memo_next,&pipe_memo_key,sizeof pipe_memo_next))dynall::verify_check(fresh);
-        pipeline.pipeline=dynall::lookup(ci);dynall::cur=fresh;dynall::cur_ok=true;
-        if(pipeline.pipeline){pipe_memo_key=pipe_memo_next;pipe_memo_pipeline=pipeline.pipeline;pipe_memo_valid=pipe_memo;pipe_memo_dyn=true;dyn_draw=true;}else pipe_memo_valid=false;}
+        dynall::lookup(pipeline,ci,d.entry->definition.view(),p.definition->view(),async_skippable(attachments,ds),apipe::on()?&p.images:nullptr);dynall::cur=fresh;dynall::cur_ok=true;
+        dyn_draw=pipeline.pipeline!=VK_NULL_HANDLE;if(pipeline.pipeline && !pipeline.transient){pipe_memo_key=pipe_memo_next;pipe_memo_pipeline=pipeline.pipeline;pipe_memo_valid=pipe_memo;pipe_memo_dyn=true;}else pipe_memo_valid=false;}
      else{
         static std::vector<uint32_t> fast;fast.clear();bool use_fast=pipeline_fast_enabled && !ab_off("pipefast") && d.entry->definition.valid && p.definition->valid;
         bool memo=use_fast && pipe_memo && !ab_off("pipememo");

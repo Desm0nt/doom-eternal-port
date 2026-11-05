@@ -128,9 +128,11 @@ Key key_of(const VkGraphicsPipelineCreateInfo &ci) {
     k.ncolor = ci.pColorBlendState->attachmentCount; k.patch = ci.pTessellationState ? ci.pTessellationState->patchControlPoints : 0;
     return k; }
 
-// The dynall pipeline for this create info (made on a miss: canonical values for everything dynamic).
-VkPipeline lookup(const VkGraphicsPipelineCreateInfo &ci) {
-    const Key k = key_of(ci); auto f = pipes.find(k); if (f != pipes.end()) return f->second;
+// The dynall pipeline for this create info. pipes is a front map (Key -> pipeline); a miss goes through the engine's pipeline_lookup with the dynall create info
+// (canonical values for everything dynamic): the pipeline object cache (it owns the pipeline; an eviction drops the front entry, forget), the warm list
+// (vk-pipeline-list*-dynall.bin: built at the next boot) and DM_GFX_ASYNC_PIPE's skip-while-building as for any pipeline. Uncacheable / skipped: transient, not kept.
+void lookup(PipelineLease &out, const VkGraphicsPipelineCreateInfo &ci, XbgPipelineKeyView ldef, XbgPipelineKeyView pdef, bool may_skip, const ImageList *ap) {
+    const Key k = key_of(ci); auto f = pipes.find(k); if (f != pipes.end()) { out.pipeline = f->second; return; }
     VkPipelineVertexInputStateCreateInfo vi{ VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
     VkPipelineInputAssemblyStateCreateInfo ia{ VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO }; ia.topology = k.patch ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST : ci.pInputAssemblyState->topology;   // the class matters only without dynamicPrimitiveTopologyUnrestricted; keeping the first draw's is always valid
     VkPipelineRasterizationStateCreateInfo rs{ VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO }; rs.polygonMode = VK_POLYGON_MODE_FILL; rs.cullMode = VK_CULL_MODE_NONE; rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE; rs.lineWidth = 1;
@@ -148,17 +150,14 @@ VkPipeline lookup(const VkGraphicsPipelineCreateInfo &ci) {
     VkPipelineDynamicStateCreateInfo dy{ VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO }; dy.dynamicStateCount = uint32_t(sizeof dyn / sizeof dyn[0]); dy.pDynamicStates = dyn;
     VkGraphicsPipelineCreateInfo g = ci; g.pVertexInputState = &vi; g.pInputAssemblyState = &ia; g.pRasterizationState = &rs; g.pMultisampleState = &ms; g.pDepthStencilState = &ds; g.pColorBlendState = &cb; g.pDynamicState = &dy;
     g.basePipelineHandle = VK_NULL_HANDLE; g.basePipelineIndex = -1;
-    const uint64_t t0 = timing_clock(); VkPipeline p = VK_NULL_HANDLE;
-#ifdef DM_GAME_ETERNAL
-    { const std::string *ks[5]; for (unsigned i = 0; i < 5; i++) ks[i] = state.shader[i] ? &state.shader[i]->key : nullptr; pipeguard::gbegin(pipeguard::gkey(ks, 5)); }
-#endif
-    const VkResult r = vkCreateGraphicsPipelines(cfg.device, pipeline_cache, 1, &g, nullptr, &p);
-#ifdef DM_GAME_ETERNAL
-    pipeguard::gend();
-#endif
-    const uint64_t dt = timing_clock() - t0; ++creates; create_ns += dt; create_max_ns = std::max(create_max_ns, dt); ++pipelines_unsaved; ++hud::pipelines; hud::pipeline_ns += dt;
-    if (r != VK_SUCCESS) { static unsigned told = 0; if (told++ < 8) xbg_logf("【红】NVN dynall: vkCreateGraphicsPipelines failed (%d) for vs=%s ps=%s: the draw is skipped", int(r), state.shader[0] ? state.shader[0]->key.c_str() : "-", state.shader[4] ? state.shader[4]->key.c_str() : "-"); return VK_NULL_HANDLE; }
-    pipes.emplace(k, p); return p; }
+    const uint64_t t0 = timing_clock();
+    static XbgPipelineKey key; key.count = 0; key.valid = true;   // 16 KB: one static, translation thread only
+    const bool cacheable = xbg_graphics_pipeline_key(key, g, ldef, pdef);
+    pipeline_lookup(out, key, cacheable, &g, nullptr, may_skip, ap);
+    const uint64_t dt = timing_clock() - t0; ++creates; create_ns += dt; create_max_ns = std::max(create_max_ns, dt);
+    if (out.pipeline && !out.transient) pipes.emplace(k, out.pipeline); }
+// The pipeline object cache evicted / destroyed this pipeline.
+void forget(VkPipeline p) { for (auto it = pipes.begin(); it != pipes.end();) if (it->second == p) it = pipes.erase(it); else ++it; if (p == VK_NULL_HANDLE) return; }
 
 // After the bind (draw(), classic path): the values of `cur` and the State's core dynamic values, those that differ from what this
 // command buffer holds (all of them when bc.dall is false: new command buffer, bind cache reset, a static pipeline bound since).
@@ -208,13 +207,13 @@ void verify_check(const Vals &fresh) {
     if (told++ < 16) xbg_logf("【红】NVN dynall verify: draw with the previous draw's pipeline memo key has different %s values (vs=%s ps=%s; bad %llu): the fast block would have reused stale dynamic state",
         d, state.shader[0] ? state.shader[0]->key.c_str() : "-", state.shader[4] ? state.shader[4]->key.c_str() : "-", (unsigned long long)v_bad_total); }
 
-void clear() { for (auto &p : pipes) vkDestroyPipeline(cfg.device, p.second, nullptr); pipes.clear(); cur_ok = false; }
+void clear() { pipes.clear(); cur_ok = false; }   // clear_pipeline_objects destroys the pipelines themselves
 
 void report(double f) {
     if (mode <= 0) return;
     char line[900]; int at = snprintf(line, sizeof line, "NVN PERF dynall mode=%d per_frame draws=%.1f binds=%.1f static=", mode, draws / f, binds / f);
     for (unsigned i = 0; i < W_N; i++) if (statics[i]) at += snprintf(line + at, sizeof line - at, "%s:%.1f ", why_names[i], statics[i] / f);
-    at += snprintf(line + at, sizeof line - at, "| pipelines=%zu creates=%llu create_ms=%.1f max_ms=%.1f | sets", pipes.size(), (unsigned long long)creates, create_ns / 1e6, create_max_ns / 1e6);
+    at += snprintf(line + at, sizeof line - at, "| pipelines=%zu misses=%llu miss_ms=%.1f max_ms=%.1f | sets", pipes.size(), (unsigned long long)creates, create_ns / 1e6, create_max_ns / 1e6);
     for (unsigned i = 0; i < S_N; i++) at += snprintf(line + at, sizeof line - at, " %s=%.1f", grp_names[i], sets[i] / f);
     snprintf(line + at, sizeof line - at, " | verify checks=%llu bad=%llu", (unsigned long long)v_checks, (unsigned long long)v_bad);
     xbg_logf("%s", line);
