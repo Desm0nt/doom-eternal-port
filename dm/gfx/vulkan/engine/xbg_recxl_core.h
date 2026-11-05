@@ -54,6 +54,7 @@ struct Block {
     std::vector<Op> ops; std::vector<Entry> ent;
     bool valid = true, verify = false; const char *why = nullptr;   // valid = false: the serial path runs this handle (why: the first record the compiler refused)
     uint32_t n_ops = 0, n_state = 0, n_pass = 0, n_red = 0, n_dead = 0, n_draw = 0, n_complete = 0, n_calls = 0, inherited[G_N] = {};
+    uint32_t inh_fixed[6] = {};   // [ETERNAL nrec] G_FIXED split: blend[0], color, mask, ms, poly, ds (which part of the fixed group the draws inherit)
     uint32_t hist[128] = {};
     size_t bytes() const { return ops.capacity() * sizeof(Op) + ent.capacity() * sizeof(Entry) + sizeof *this; }
 };

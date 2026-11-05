@@ -27,7 +27,7 @@
 namespace recxl {
 std::atomic<int> rec_mode{0}; int mode = -1, elim = 3, verify_n = 0; size_t max_blocks = 256; const uint64_t max_age = 8;
 rxc::Table table;
-std::atomic<uint64_t> rec_handles{0}, rec_ns{0}, rec_ops{0}, rec_state{0}, rec_ent{0}, rec_red{0}, rec_dead{0}, rec_draws{0}, rec_complete{0}, rec_refused{0}, rec_calls{0}, rec_inh[rxc::G_N] = {}, rec_serial{0}, rec_bytes{0};
+std::atomic<uint64_t> rec_handles{0}, rec_ns{0}, rec_ops{0}, rec_state{0}, rec_ent{0}, rec_red{0}, rec_dead{0}, rec_draws{0}, rec_complete{0}, rec_refused{0}, rec_calls{0}, rec_inh[rxc::G_N] = {}, rec_inh_fixed[6] = {}, rec_serial{0}, rec_bytes{0};
 uint64_t exec_pre = 0, exec_fallback = 0, exec_discard = 0, exec_ops = 0, exec_ent = 0, exec_delta = 0, apply_ns = 0, apply_n = 0, ver_blocks = 0, ver_cmp = 0, ver_bad = 0, ver_bad_total = 0;
 struct Layout { uint32_t rt, rt_n, vp, sc, attrib, stream, vb, ub, sb, tex, samp, img, blend, blend_n, color, color_n, mask, mask_n, ms, ms_n, poly, poly_n, ds, ds_n, blend_color, bias, st_cmp, st_wr, st_ref, copy_stride, copy_image_stride, bounds, bounds_n, restart, size; } L;
 void layout() {
@@ -115,7 +115,9 @@ rxc::Block *compile(const uint8_t *begin, const bool red, const bool dead, const
                 auto inh = [&](rxc::Group g, bool known) { if (!known) { ++b->inherited[g]; complete = false; } };
                 inh(rxc::G_PROG, prog_set); inh(rxc::G_RT, sh.known(L.rt, L.rt_n)); inh(rxc::G_VP, sh.known(L.vp, 16)); inh(rxc::G_SC, sh.known(L.sc, 16)); inh(rxc::G_ATTRIB, sh.known(L.attrib, 64));
                 inh(rxc::G_STREAM, any_known(sh, L.stream, sizeof(vs_st), 16));
-                inh(rxc::G_FIXED, sh.known(L.blend, L.blend_n) && sh.known(L.color, L.color_n) && sh.known(L.mask, L.mask_n) && sh.known(L.ms, L.ms_n) && sh.known(L.poly, L.poly_n) && sh.known(L.ds, L.ds_n));
+                { const bool fk[6] = { sh.known(L.blend, L.blend_n), sh.known(L.color, L.color_n), sh.known(L.mask, L.mask_n), sh.known(L.ms, L.ms_n), sh.known(L.poly, L.poly_n), sh.known(L.ds, L.ds_n) };   // [ETERNAL nrec] the split of G_FIXED
+                  for (unsigned i = 0; i < 6; i++) if (!fk[i]) ++b->inh_fixed[i];
+                  inh(rxc::G_FIXED, fk[0] && fk[1] && fk[2] && fk[3] && fk[4] && fk[5]); }
                 const bool stencil_any = sh.known(L.blend_color, 16) || sh.known(L.bias, 12) || any_known(sh, L.st_cmp, 4, 2) || any_known(sh, L.st_wr, 4, 2) || any_known(sh, L.st_ref, 4, 2); if (!stencil_any) ++b->inherited[rxc::G_STENCIL];
                 if (!any_known(sh, L.vb, 16, 16)) ++b->inherited[rxc::G_VB]; if (!any_known(sh, L.ub, 16, 96)) ++b->inherited[rxc::G_UB]; if (!any_known(sh, L.tex, 8, 6 * 128)) ++b->inherited[rxc::G_TEX];
                 if (complete) ++b->n_complete; }
@@ -139,6 +141,7 @@ extern "C" void xbg_recxl_record(const uint8_t *begin) {
     rec_ent.fetch_add(b->ent.size(), std::memory_order_relaxed); rec_red.fetch_add(b->n_red, std::memory_order_relaxed); rec_dead.fetch_add(b->n_dead, std::memory_order_relaxed);
     rec_draws.fetch_add(b->n_draw, std::memory_order_relaxed); rec_complete.fetch_add(b->n_complete, std::memory_order_relaxed); rec_calls.fetch_add(b->n_calls, std::memory_order_relaxed);
     for (unsigned g = 0; g < rxc::G_N; g++) rec_inh[g].fetch_add(b->inherited[g], std::memory_order_relaxed);
+    for (unsigned i = 0; i < 6; i++) rec_inh_fixed[i].fetch_add(b->inh_fixed[i], std::memory_order_relaxed);   // [ETERNAL nrec]
     if (!b->valid) { rec_refused.fetch_add(1, std::memory_order_relaxed); static std::atomic<unsigned> told{0}; if (told.fetch_add(1) < 8) xbg_logf("NVN recxl: handle %p refused (%s): the serial path runs it", (const void*)begin, b->why ? b->why : "?"); delete b; }
     else table.put(b);
     rec_ns.fetch_add(timing_clock() - t0, std::memory_order_relaxed);
@@ -155,7 +158,8 @@ const char *field_of(size_t off) { const char *n = "?"; for (auto &f : field_nam
 void report(double f) {
     init(); if (!f || (mode <= 0 && !rec_handles.load())) return;
     const double rh = double(rec_handles.exchange(0)), rns = double(rec_ns.exchange(0)), rops = double(rec_ops.exchange(0)), rst = double(rec_state.exchange(0)), rent = double(rec_ent.exchange(0)), rred = double(rec_red.exchange(0)), rdead = double(rec_dead.exchange(0)), rdr = double(rec_draws.exchange(0)), rcomp = double(rec_complete.exchange(0)), rref = double(rec_refused.exchange(0)), rcall = double(rec_calls.exchange(0));
-    char inh[256]; int at = 0; for (unsigned g = 0; g < rxc::G_N; g++) { const double v = double(rec_inh[g].exchange(0)); at += snprintf(inh + at, sizeof inh - size_t(at), " %s=%.0f", rxc::group_names[g], v / f); }
+    char inh[400]; int at = 0; for (unsigned g = 0; g < rxc::G_N; g++) { const double v = double(rec_inh[g].exchange(0)); at += snprintf(inh + at, sizeof inh - size_t(at), " %s=%.0f", rxc::group_names[g], v / f); }
+    { static const char *const fn[6] = { "blend0", "color", "mask", "ms", "poly", "ds" }; at += snprintf(inh + at, sizeof inh - size_t(at), " (fixed_by"); for (unsigned i = 0; i < 6; i++) at += snprintf(inh + at, sizeof inh - size_t(at), " %s=%.0f", fn[i], double(rec_inh_fixed[i].exchange(0)) / f); at += snprintf(inh + at, sizeof inh - size_t(at), ")"); }   // [ETERNAL nrec] which part of fixed
     xbg_logf("NVN PERF recxl mode=%d elim=%#x verify=%d | rec handles=%.1f refused=%.1f calls=%.1f ops=%.0f state=%.0f entries=%.0f redundant=%.0f dead=%.0f rec_ms=%.2f (%.0f ns/op, on the recording threads) | draws=%.0f complete=%.0f inherited:%s | exec blocks=%.1f fallback=%.1f discard=%.1f ops=%.0f deltas=%.0f entries=%.0f apply_ns/entry=%.0f | verify blocks=%llu cmp=%llu bad=%llu | table=%zu blocks %.2f MB replaced=%llu expired=%llu dropped=%llu",
         mode, elim, verify_n, rh / f, rref / f, rcall / f, rops / f, rst / f, rent / f, rred / f, rdead / f, rns / 1e6 / f, rops ? rns / rops : 0.0, rdr / f, rcomp / f, inh,
         double(exec_pre) / f, double(exec_fallback) / f, double(exec_discard) / f, double(exec_ops) / f, double(exec_delta) / f, double(exec_ent) / f, apply_n ? double(apply_ns) / double(apply_n) : 0.0,
