@@ -2154,7 +2154,7 @@ void save_pipeline_cache(){
     cache_saver=std::thread([unsaved]{setpriority(PRIO_PROCESS,0,10);write_pipeline_cache(unsaved);cache_save_busy=false;});
 }
 extern bool tex_dirty;extern uint64_t tex_dirty_tracked,tex_dirty_checks,tex_dirty_changed;extern uint64_t hash_site_bytes[4],hash_site_calls[4];extern std::map<int,uint64_t> pass_end_lines;extern uint64_t read_break_why[8],depth_feedback_reads;namespace zc{extern int enabled;extern uint64_t hits,sticky_misses,align_misses,pending_misses,mapped_bytes;void lifecycle_stats();}
-namespace zc{void miss_report(double f);void copy_report(double f);void flat_report(double f);void stamp_view_addr(uint64_t address,uint64_t bytes);}namespace zcst{void report(double f);}namespace zcw{void report(double f);}   // [ETERNAL snap-reasons] NVN PERF snap-miss line; [ETERNAL cpu] snap-copy; [ETERNAL zc31] zc-flat / zc-sticky / zcw lines
+namespace zc{void strict_readback(uint64_t bytes,const void *data);   /* [ETERNAL nrec] DM_GFX_ZC_STRICT */void miss_report(double f);void copy_report(double f);void flat_report(double f);void stamp_view_addr(uint64_t address,uint64_t bytes);}namespace zcst{void report(double f);}namespace zcw{void report(double f);}   // [ETERNAL snap-reasons] NVN PERF snap-miss line; [ETERNAL cpu] snap-copy; [ETERNAL zc31] zc-flat / zc-sticky / zcw lines
 namespace bda{void report(double f);}   // [ETERNAL] NVN PERF bda line (DM_GFX_BDA)
 #ifdef DM_GAME_ETERNAL
 namespace bindless{void perf_report(double f);}   // [ETERNAL p3] NVN PERF bindless line
@@ -2352,7 +2352,7 @@ Buffer readback_buffer(size_t n,const void *data=nullptr,size_t copy=0,unsigned 
         if(data && copy)need(copy<=n,"Buffer copy overflow");
         Buffer src=stream_buffer(n,data,data?copy:0,true);s.pro_ops.push_back({src.buffer,b.buffer,src.offset,b.offset,VkDeviceSize(n)});
         ++xview_guarded;xview_guarded_bytes+=n;return b;}
-    if(data && copy){need(copy<=n,"Buffer copy overflow");const int how=mt_site!=~0u && b.coherent?mt::plan(data,copy,mt_site,true):0;   // [ETERNAL S5] 1 deferred, 2 verify
+    if(data && copy){need(copy<=n,"Buffer copy overflow");zc::strict_readback(copy,data);   /* [ETERNAL nrec] DM_GFX_ZC_STRICT */const int how=mt_site!=~0u && b.coherent?mt::plan(data,copy,mt_site,true):0;   // [ETERNAL S5] 1 deferred, 2 verify
         if(how==1)mt::push(data,b.mapped,copy,0,mt_site);else{memcpy(b.mapped,data,copy);if(how==2)mt::push(data,b.mapped,copy,0,mt_site);}}else copy=0;
     if(copy<n)memset(static_cast<uint8_t*>(b.mapped)+copy,0,n-copy);   // only the bytes the copy leaves (outside a deferred job's range)
     b.flush();return b;
@@ -3219,13 +3219,35 @@ void classify(unsigned s,unsigned w,uint64_t a,uint64_t n,uint64_t weight){
 // or served without a copy (map = an earlier snapshot of the submission, view = a pending GPU result, sub = a view into an earlier snapshot, vcache).
 // "zcoff" = the zero-copy lookup was not asked (DM_GFX_ZEROCOPY off, a UI-shifted block, DM_GFX_ZC_UBO_MIN). Copies outside snapshot(): idx8 (8-bit index
 // lists widened to 16 bits on the CPU; Turnip has VK_KHR_index_type_uint8, not enabled), quad (quad lists expanded to triangles), zvb (zero vertex binding).
-int copy_mode(){static int m=-1;if(m<0){const char *e=getenv("DM_GFX_SNAP_COPY");m=e&&*e?atoi(e):0;if(m)xbg_logf("NVN snap-copy=%d (DM_GFX_SNAP_COPY: zero-copy misses by outcome)",m);}return m;}
+// [ETERNAL nrec] DM_GFX_ZC_STRICT (NVN_NATIVE_DRIVER_PLAN S2.2; default 0, live through DM_CTL): 1 = the snap-copy counters run (as DM_GFX_SNAP_COPY=1) and one more
+// line sums every guest byte the engine still copies instead of letting the GPU read it in place: NVN PERF zc-strict copies / MB per frame, by site (the snap
+// sites + readback = written storage's initial bytes, readback_buffer) and by zero-copy miss reason; 2 = also the first 32 copies in the log with address, size,
+// site, reason and pool kind (virtual / physical / other). The goal before nrec S6: copies < 10 and MB < 0.1 a frame; what is left is nrec's DEFER list.
+int strict=-1;uint64_t strict_told=0,rb_n=0,rb_b=0;
+inline int strict_mode(){if(strict<0){strict=int(std::clamp(ctl_num("DM_GFX_ZC_STRICT",0),0ll,2ll));if(strict)xbg_logf("NVN zc-strict DM_GFX_ZC_STRICT=%d (every remaining guest copy counted; 2: first 32 logged; live via DM_CTL)",strict);}return strict;}
+int copy_mode(){static int m=-1;if(m<0){const char *e=getenv("DM_GFX_SNAP_COPY");m=e&&*e?atoi(e):0;if(m)xbg_logf("NVN snap-copy=%d (DM_GFX_SNAP_COPY: zero-copy misses by outcome)",m);}return m>0?m:strict_mode()>0?1:0;}
 enum Out:uint8_t{O_MAP,O_VIEW,O_SUB,O_VCACHE,O_WTRACK,O_MERGE,O_COPY,O_ZERO,O_N};
 uint8_t last_why=ZW_N;   // the reason the current snapshot() / uniform_snapshot() missed zero-copy (ZW_N: not asked)
 uint64_t out_n[6][ZW_N+1][O_N]={},out_b[6][ZW_N+1][O_N]={},xcopy_n[3]={},xcopy_b[3]={};
-inline void out_note(unsigned site,uint8_t o,uint64_t bytes){if(copy_mode()<=0)return;const unsigned s=site<6?site:0;++out_n[s][last_why][o];out_b[s][last_why][o]+=bytes;}
+void strict_log(const char *site,uint64_t a,uint64_t bytes,unsigned w){static const char *wn[ZW_N+1]={"ok","sync","pend","nochunk","straddle","align","sticky","vunbound","zcoff"};int k=0;
+#ifdef DM_GAME_ETERNAL
+    if(nvn_pool_kind && a)k=nvn_pool_kind(reinterpret_cast<const void*>(uintptr_t(a)));
+#endif
+    xbg_logf("NVN zc-strict copy #%llu site=%s addr=%#llx bytes=%llu why=%s pool=%s",(unsigned long long)strict_told,site,(unsigned long long)a,(unsigned long long)bytes,wn[w<=ZW_N?w:ZW_N],k==1?"virtual":k==2?"physical":"other");}
+inline void out_note(unsigned site,uint8_t o,uint64_t bytes,uint64_t address=0){if(copy_mode()<=0)return;const unsigned s=site<6?site:0;++out_n[s][last_why][o];out_b[s][last_why][o]+=bytes;
+    if(strict>=2 && o>=O_WTRACK && strict_told<32){static const char *sn[6]={"other","vertex","index","storage","texel","uniform"};++strict_told;strict_log(sn[s],address,bytes,last_why);}}   // [ETERNAL nrec] DM_GFX_ZC_STRICT=2
+void strict_readback(uint64_t bytes,const void *data){if(strict_mode()<=0)return;++rb_n;rb_b+=bytes;if(strict>=2 && strict_told<32){++strict_told;strict_log("readback",uint64_t(uintptr_t(data)),bytes,ZW_N);}}
+// The zc-strict sum over the snap-copy table (outcomes that copy: wtrack / merge / copy / zero) + readback; before copy_report clears the table.
+void strict_report(double f){if(strict_mode()<=0)return;static const char *sn[6]={"other","vertex","index","storage","texel","uniform"},*wn[ZW_N+1]={"ok","sync","pend","nochunk","straddle","align","sticky","vunbound","zcoff"};
+    uint64_t n=rb_n,b=rb_b,ns[6]={},bs[6]={},nw[ZW_N+1]={};
+    for(unsigned s=0;s<6;s++)for(unsigned w=0;w<=ZW_N;w++)for(unsigned o=O_WTRACK;o<O_N;o++){n+=out_n[s][w][o];b+=out_b[s][w][o];ns[s]+=out_n[s][w][o];bs[s]+=out_b[s][w][o];nw[w]+=out_n[s][w][o];}
+    char line[900];int at=snprintf(line,sizeof line,"NVN PERF zc-strict per_frame copies=%.1f MB=%.3f by_site",n/f,b/1048576.0/f);
+    for(unsigned s=0;s<6;s++)if(ns[s])at+=snprintf(line+at,sizeof line-at," %s=%.1f(%.3fMB)",sn[s],ns[s]/f,bs[s]/1048576.0/f);
+    if(rb_n)at+=snprintf(line+at,sizeof line-at," readback=%.1f(%.3fMB)",rb_n/f,rb_b/1048576.0/f);
+    at+=snprintf(line+at,sizeof line-at," by_why");for(unsigned w=0;w<=ZW_N;w++)if(nw[w])at+=snprintf(line+at,sizeof line-at," %s=%.1f",wn[w],nw[w]/f);
+    xbg_logf("%s",line);rb_n=rb_b=0;}
 inline void xcopy(unsigned k,uint64_t bytes){if(copy_mode()<=0)return;++xcopy_n[k];xcopy_b[k]+=bytes;}
-void copy_report(double f){if(copy_mode()<=0)return;static const char *sn[6]={"other","vertex","index","storage","texel","uniform"},*wn[ZW_N+1]={"ok","sync","pend","nochunk","straddle","align","sticky","vunbound","zcoff"},
+void copy_report(double f){if(copy_mode()<=0)return;strict_report(f);   /* [ETERNAL nrec] DM_GFX_ZC_STRICT */static const char *sn[6]={"other","vertex","index","storage","texel","uniform"},*wn[ZW_N+1]={"ok","sync","pend","nochunk","straddle","align","sticky","vunbound","zcoff"},
         *on[O_N]={"map","view","sub","vcache","wtrack","merge","copy","zero"};
     char line[1600];int at=snprintf(line,sizeof line,"NVN PERF snap-copy");
     for(unsigned s=0;s<6 && at<int(sizeof line)-160;s++){uint64_t any=0;for(unsigned w=0;w<=ZW_N;w++)for(unsigned o=0;o<O_N;o++)any+=out_n[s][w][o];if(!any)continue;
@@ -3570,13 +3592,13 @@ Buffer snapshot_slow(uint64_t address,size_t bytes,VkDeviceSize align){
                 snapshots.emplace(key,sub);++snap_sub_views;snap_sub_bytes+=bytes;zc::out_note(snap_site,zc::O_SUB,bytes);return sub;}}}}}
     ++perf.snapshot_misses;perf.snapshot_bytes+=bytes;snap_site_req[snap_site<6?snap_site:0]+=bytes;if(snap_site==3){static unsigned logged=0;if(logged<40 && bytes>=65536){++logged;xbg_logf("NVN PERF storage_snapshot addr=%#llx bytes=%zu frame=%llu",(unsigned long long)address,bytes,(unsigned long long)stats.presents.load());}++storage_snap_count;if(timing_now())for(uint64_t pg=address>>12;pg<=(address+bytes-1)>>12;pg++)storage_pages.insert(pg);}   // page union: timed frames only (~4.8k inserts per D2R frame)
     {static unsigned n=0;for(auto &w:pending_writebacks)if(xbg_wb_overlaps(address,bytes,w.addr,w.bytes)){if(n++<20)xbg_logf("NVN snapshot partial-cover sync site=%u read=%#llx+%zu writeback=%#llx+%llu align=%llu",snap_site,(unsigned long long)address,bytes,(unsigned long long)w.addr,(unsigned long long)w.bytes,(unsigned long long)align);break;}}
-    {Buffer m;if(!snap_no_sync && gpu_merge_pending(address,bytes,[&]{return stream_buffer(bytes,reinterpret_cast<const void*>(address),bytes);},m)){zc::out_note(snap_site,zc::O_MERGE,bytes);return m;}}
+    {Buffer m;if(!snap_no_sync && gpu_merge_pending(address,bytes,[&]{return stream_buffer(bytes,reinterpret_cast<const void*>(address),bytes);},m)){zc::out_note(snap_site,zc::O_MERGE,bytes,address);return m;}}
     if(!snap_no_sync)
     cpu_access(address,bytes,1);   // a pending GPU result that only partly covers the range (or is misaligned for a view) lands first
     if(snap_site==3 && bytes>=wtrack::min_bytes && wtrack::enabled && !ab_off("wtrack")){Buffer t;if(wtrack::snapshot(address,bytes,t)){snapshots.emplace(key,t);snapshot_maxlen=std::max<uint64_t>(snapshot_maxlen,bytes);zc::out_note(snap_site,zc::O_WTRACK,bytes);return t;}}
     if((snap_site==1 || snap_site==2) && vcache::enabled && !ab_off("vcache")){Buffer v;if(vcache::lookup(address,bytes,v)){snapshots.emplace(key,v);snapshot_maxlen=std::max<uint64_t>(snapshot_maxlen,bytes);zc::out_note(snap_site,zc::O_VCACHE,bytes);return v;}}
     snap_site_bytes[snap_site<6?snap_site:0]+=bytes;
-    Buffer b=mt::copy(bytes,reinterpret_cast<const void*>(address),bytes,false,!snap_no_sync,snap_site);snapshots.emplace(key,b);snapshot_maxlen=std::max<uint64_t>(snapshot_maxlen,bytes);zc::out_note(snap_site,zc::O_COPY,bytes);return b;   // [ETERNAL S5] DM_GFX_MT: the copy may run on a dm-mt worker
+    Buffer b=mt::copy(bytes,reinterpret_cast<const void*>(address),bytes,false,!snap_no_sync,snap_site);snapshots.emplace(key,b);snapshot_maxlen=std::max<uint64_t>(snapshot_maxlen,bytes);zc::out_note(snap_site,zc::O_COPY,bytes,address);return b;   // [ETERNAL S5] DM_GFX_MT: the copy may run on a dm-mt worker
 }
 struct Commands {
     VkCommandBuffer command{};bool draw=false,lazy=false;
@@ -7315,7 +7337,7 @@ Buffer uniform_snapshot_slow(uint64_t address,size_t copy){
         const uint64_t avail=std::min<uint64_t>(mtl_addr_avail(address),copy);
         static uint64_t nz=0;if(!(nz++&(nz-1)))xbg_logf("NVN uniform block %#llx+%zu: %llu bytes in a live memory pool, zeros after (%llu times)",(unsigned long long)address,copy,(unsigned long long)avail,(unsigned long long)nz);
         std::vector<uint8_t> tmp(copy,0);if(avail){cpu_access(address,avail,2);memcpy(tmp.data(),reinterpret_cast<const void*>(address),size_t(avail));}
-        Buffer z=stream_buffer(n,tmp.data(),copy,true);uniform_snapshots.emplace(key,z);zc::out_note(5,zc::O_ZERO,copy);return z;}}
+        Buffer z=stream_buffer(n,tmp.data(),copy,true);uniform_snapshots.emplace(key,z);zc::out_note(5,zc::O_ZERO,copy,address);return z;}}
 #endif
 #ifdef DM_GAME_ETERNAL
     // [ETERNAL] a block partly written by pending GPU work (a compute pass's results read as uniforms by the next draws, as on the
@@ -7324,7 +7346,7 @@ Buffer uniform_snapshot_slow(uint64_t address,size_t copy){
     if(!snap_no_sync){Buffer m;if(gpu_merge_pending(address,copy,[&]{return stream_buffer(n,reinterpret_cast<const void*>(address),copy,true);},m)){++uniform_gpu_merges;uniform_snapshots.emplace(key,m);snapshot_maxlen=std::max<uint64_t>(snapshot_maxlen,copy);zc::out_note(5,zc::O_MERGE,copy);return m;}}
 #endif
     cpu_access(address,copy,2);
-    Buffer b=mt::copy(n,reinterpret_cast<const void*>(address),copy,true,!snap_no_sync,5);uniform_snapshots.emplace(key,b);   /* [ETERNAL S5] DM_GFX_MT */snapshot_maxlen=std::max<uint64_t>(snapshot_maxlen,copy);zc::out_note(5,zc::O_COPY,copy);return b;
+    Buffer b=mt::copy(n,reinterpret_cast<const void*>(address),copy,true,!snap_no_sync,5);uniform_snapshots.emplace(key,b);   /* [ETERNAL S5] DM_GFX_MT */snapshot_maxlen=std::max<uint64_t>(snapshot_maxlen,copy);zc::out_note(5,zc::O_COPY,copy,address);return b;
 }
 // Descriptor memo (iOS "same inputs -> reuse the parameter block"): within one guest submit, a draw whose shaders and
 // bound inputs (buffer ranges, texture/sampler handles, pools, driver generations, viewport) equal an earlier draw's
@@ -12009,7 +12031,8 @@ const char *const keys[]={"DM_GFX_COND_RENDER","DM_GFX_MEMO_GEN","DM_GFX_MEMO_GE
     "DM_GFX_OCC_BATCH",   // [ETERNAL occbatch]
     "DM_GFX_RECXL","DM_GFX_RECXL_ELIM","DM_GFX_RECXL_VERIFY","DM_GFX_RECXL_MAX",   // [ETERNAL recxl]
     "DM_GFX_FCACHE","DM_GFX_FCACHE_VERIFY",   // [ETERNAL fcache]
-    "DM_GFX_PIPE_WHY","DM_GFX_UBHIST","DM_GFX_NREC_UB_RING_MAX"};   // [ETERNAL nrec] S0
+    "DM_GFX_PIPE_WHY","DM_GFX_UBHIST","DM_GFX_NREC_UB_RING_MAX",   // [ETERNAL nrec] S0
+    "DM_GFX_ZC_STRICT"};   // [ETERNAL nrec] S2
 constexpr size_t NK=sizeof keys/sizeof keys[0];std::string last[NK];std::atomic<bool> want_state{false};
 void loop(){
     pthread_setname_np(pthread_self(),"dm-ctl");long off=0;char line[1100];
@@ -12079,6 +12102,7 @@ void apply(){
         else if(!strcmp(k,"DM_GFX_FCACHE"))note=fcache::live(n);   // [ETERNAL fcache] the next draws
         else if(!strcmp(k,"DM_GFX_FCACHE_VERIFY"))fcache::live_verify(n);
         else if(!strcmp(k,"DM_GFX_PIPE_WHY") || !strcmp(k,"DM_GFX_UBHIST") || !strcmp(k,"DM_GFX_NREC_UB_RING_MAX"))note=nrecdiag::live(k,n);   // [ETERNAL nrec] S0
+        else if(!strcmp(k,"DM_GFX_ZC_STRICT")){zc::strict_mode();zc::strict=int(std::clamp(n,0ll,2ll));zc::strict_told=0;}   // [ETERNAL nrec] S2: the next copies
         else if(!strcmp(k,"DM_GFX_OCC_COPY_WFI")){occ::config();occ::copy_wfi=v.empty()?-1:int(std::clamp(n,-1ll,1ll));note=occ::copy_drain()?"applied (on)":"applied (off)";}   // [ETERNAL occ] the next slot's copies
         else if(!strcmp(k,"DM_GFX_DIAG")){g1::config();g1::diag_off=!v.empty() && n==0;const bool on=!g1::diag_off;   // [ETERNAL g1] each switch back to its own value when on
             crumbs::live(on?int(ctl_num("DM_GFX_CRUMBS",0)):0);
