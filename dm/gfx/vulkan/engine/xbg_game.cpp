@@ -10717,6 +10717,14 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
     VkRect2D sc=draw_scissor();
     if(!bc.has_sc || memcmp(&bc.sc,&sc,sizeof sc)){vkrec::CmdSetScissor(c.command,0,1,&sc);bc.sc=sc;bc.has_sc=true;++dcost::sc_sets;dc_touch=true;}else ++binds_skipped;
     {const uint64_t vb0=dcost::vb_calls;
+    if(nrecdiag::vb_one()){   // [ETERNAL nrec] DM_GFX_VB_ONECALL: the changed bindings in one call (Turnip emits the whole VB draw state per vkCmdBindVertexBuffers, plan §4.1)
+        VkBuffer vb[16];VkDeviceSize vo[16];uint32_t lo=16,hi=0;
+        for(auto &b:vertex_buffers){if(b.first>=16){lo=17;break;}VkDeviceSize off=b.second->offset;if(bc.vb[b.first]==b.second->buffer && bc.vbo[b.first]==off){++binds_skipped;continue;}lo=std::min(lo,b.first);hi=std::max(hi,b.first);}
+        if(lo==17){for(auto &b:vertex_buffers){VkDeviceSize off=b.second->offset;vkrec::CmdBindVertexBuffers(c.command,b.first,1,&b.second->buffer,&off);++dcost::vb_calls;if(b.first<16){bc.vb[b.first]=b.second->buffer;bc.vbo[b.first]=off;}}}   // a binding past 16: as before
+        else if(lo<=hi){VkBuffer any=VK_NULL_HANDLE;for(auto &b:vertex_buffers){vb[b.first]=b.second->buffer;vo[b.first]=b.second->offset;if(!any)any=b.second->buffer;}
+            for(uint32_t k=lo;k<=hi;k++){bool used=false;for(auto &b:vertex_buffers)if(b.first==k)used=true;if(!used){vb[k]=bc.vb[k]?bc.vb[k]:any;vo[k]=bc.vb[k]?bc.vbo[k]:0;++nrecdiag::vb_filled;}}   // a gap: what this command buffer holds there, else any buffer (the pipeline reads no unused binding)
+            vkrec::CmdBindVertexBuffers(c.command,lo,hi-lo+1,vb+lo,vo+lo);++dcost::vb_calls;for(uint32_t k=lo;k<=hi;k++){bc.vb[k]=vb[k];bc.vbo[k]=vo[k];}}}
+    else
     for(auto &b:vertex_buffers){VkDeviceSize off=b.second->offset;if(b.first<16 && bc.vb[b.first]==b.second->buffer && bc.vbo[b.first]==off){++binds_skipped;continue;}
         vkrec::CmdBindVertexBuffers(c.command,b.first,1,&b.second->buffer,&off);++dcost::vb_calls;if(b.first<16){bc.vb[b.first]=b.second->buffer;bc.vbo[b.first]=off;}}
     if(dcost::vb_calls!=vb0){++dcost::vb_draws;dc_touch=true;}}
@@ -12073,7 +12081,7 @@ const char *const keys[]={"DM_GFX_COND_RENDER","DM_GFX_MEMO_GEN","DM_GFX_MEMO_GE
     "DM_GFX_OCC_BATCH",   // [ETERNAL occbatch]
     "DM_GFX_RECXL","DM_GFX_RECXL_ELIM","DM_GFX_RECXL_VERIFY","DM_GFX_RECXL_MAX",   // [ETERNAL recxl]
     "DM_GFX_FCACHE","DM_GFX_FCACHE_VERIFY",   // [ETERNAL fcache]
-    "DM_GFX_PIPE_WHY","DM_GFX_UBHIST","DM_GFX_NREC_UB_RING_MAX","DM_GFX_NREC_CENSUS",   // [ETERNAL nrec] S0
+    "DM_GFX_PIPE_WHY","DM_GFX_UBHIST","DM_GFX_NREC_UB_RING_MAX","DM_GFX_NREC_CENSUS","DM_GFX_VB_ONECALL",   // [ETERNAL nrec] S0
     "DM_GFX_ZC_STRICT",   // [ETERNAL nrec] S2
     "DM_GFX_PIPE_SHADERS",   // [ETERNAL nrec] S1
     "DM_GFX_GUEST_BARRIER","DM_GFX_NREC_INFER"};   // [ETERNAL nrec] S5
@@ -12145,7 +12153,7 @@ void apply(){
         else if(!strncmp(k,"DM_GFX_RECXL",12)){note=recxl::live(k,v.empty()?(!strcmp(k,"DM_GFX_RECXL_ELIM")?3:!strcmp(k,"DM_GFX_RECXL_MAX")?256:0):n);}   // [ETERNAL recxl]
         else if(!strcmp(k,"DM_GFX_FCACHE"))note=fcache::live(n);   // [ETERNAL fcache] the next draws
         else if(!strcmp(k,"DM_GFX_FCACHE_VERIFY"))fcache::live_verify(n);
-        else if(!strcmp(k,"DM_GFX_PIPE_WHY") || !strcmp(k,"DM_GFX_UBHIST") || !strcmp(k,"DM_GFX_NREC_UB_RING_MAX") || !strcmp(k,"DM_GFX_NREC_CENSUS"))note=nrecdiag::live(k,n);   // [ETERNAL nrec] S0
+        else if(!strcmp(k,"DM_GFX_PIPE_WHY") || !strcmp(k,"DM_GFX_UBHIST") || !strcmp(k,"DM_GFX_NREC_UB_RING_MAX") || !strcmp(k,"DM_GFX_NREC_CENSUS") || !strcmp(k,"DM_GFX_VB_ONECALL"))note=nrecdiag::live(k,n);   // [ETERNAL nrec] S0
         else if(!strcmp(k,"DM_GFX_GUEST_BARRIER")){gbar::mode();gbar::m=int(std::clamp(v.empty()?ctl_num("DM_GFX_GUEST_BARRIER",0):n,0ll,2ll));note=gbar::m>=2?"applied (guest barriers only)":gbar::m?"applied (guest barriers + inference)":"applied (inference only)";}   // [ETERNAL nrec] S5
         else if(!strcmp(k,"DM_GFX_NREC_INFER")){gbar::mode();gbar::infer=n!=0;gbar::told=0;}
         else if(!strcmp(k,"DM_GFX_PIPE_SHADERS"))note=dynall::live(v.empty()?ctl_num("DM_GFX_PIPE_SHADERS",0):n);   // [ETERNAL nrec] S1: the next draws

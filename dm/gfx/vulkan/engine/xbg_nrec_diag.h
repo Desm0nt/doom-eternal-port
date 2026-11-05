@@ -116,10 +116,19 @@ void cen_report(double f) {
     snprintf(line + at, sizeof line - at, " | rt_runs=%.1f skipped=%.1f", cen_rt_runs / f, cen_skipped / f);
     xbg_logf("%s", line); cen_draws = cen_native = cen_rt_runs = cen_skipped = 0; for (auto &x : cen_why) x = 0; }
 
+// ---- DM_GFX_VB_ONECALL ----
+// [ETERNAL nrec] DM_GFX_VB_ONECALL=1 (default 0, live): draw() binds the vertex buffers that changed with one vkCmdBindVertexBuffers over the range they span
+// (a gap inside the range rebinds what the command buffer holds there, or any of the draw's buffers when it holds nothing: the pipeline reads no unused
+// binding). Today: one call per changed binding (~2 per draw, NVN PERF drawcost vb_draws / calls); Turnip writes the whole VB draw state on every call.
+// vb_filled: gap bindings filled per frame (in the NVN PERF nrec-census line's neighbour, nrec-vb).
+int vb_mode = -1; uint64_t vb_filled = 0;
+inline bool vb_one() { if (vb_mode < 0) { vb_mode = int(ctl_num("DM_GFX_VB_ONECALL", 0) != 0); if (vb_mode) xbg_logf("NVN DM_GFX_VB_ONECALL=1 (changed vertex buffers in one bind call; live via DM_CTL)"); } return vb_mode > 0; }
+
 // ---- DM_CTL / report ----
 const char *live(const char *k, long long n) {
     if (!strcmp(k, "DM_GFX_PIPE_WHY")) { pw_mode = int(std::clamp(n, 0ll, 1ll)); pw_have = false; pw_last_pipe = VK_NULL_HANDLE; return "applied"; }
     if (!strcmp(k, "DM_GFX_UBHIST")) { ub_on(); ub_mode = int(std::clamp(n, 0ll, 1ll)); return "applied"; }
+    if (!strcmp(k, "DM_GFX_VB_ONECALL")) { vb_one(); vb_mode = n != 0; return "applied"; }
     if (!strcmp(k, "DM_GFX_NREC_CENSUS")) { cen_on(); cen_mode = int(std::clamp(n, 0ll, 1ll)); cen_rt_have = false; return "applied"; }
     if (!strcmp(k, "DM_GFX_NREC_UB_RING_MAX")) { ub_on(); ub_ring_max = uint32_t(std::clamp(n ? n : 4096, 16ll, 65536ll)); return "applied"; }
     return "unknown"; }
@@ -139,6 +148,7 @@ void report_impl(double f) {
         snprintf(line + at, sizeof line - at, "unbound=%.1f storage=%.1f ring_ok=%.1f (ring max %u)", ub_unbound / f, ub_storage / f, ub_ring_ok / f, ub_ring_max);
         xbg_logf("%s", line); }
     ub_n = ub_bytes = ub_unbound = ub_storage = ub_ring_ok = 0; for (auto &x : ub_size) x = 0; for (auto &x : ub_bound) x = 0;
-    cen_report(f); }
+    cen_report(f);
+    if (vb_mode > 0) { xbg_logf("NVN PERF nrec-vb onecall=1 per_frame gap_fills=%.1f (calls: NVN PERF drawcost vb_draws / calls)", vb_filled / f); vb_filled = 0; } }
 
 } // namespace nrecdiag
