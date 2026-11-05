@@ -31,7 +31,7 @@ VkPhysicalDeviceDescriptorBufferPropertiesEXT props{VK_STRUCTURE_TYPE_PHYSICAL_D
 PFN_vkGetDescriptorSetLayoutSizeEXT p_size=nullptr;PFN_vkGetDescriptorSetLayoutBindingOffsetEXT p_boff=nullptr;PFN_vkGetDescriptorEXT p_get=nullptr;
 PFN_vkCmdBindDescriptorBuffersEXT p_bind=nullptr;PFN_vkCmdSetDescriptorBufferOffsetsEXT p_offs=nullptr;PFN_vkGetBufferDeviceAddress p_addr=nullptr;
 uint64_t blocks=0,full=0,patched=0,skipped=0,getdesc=0,cache_hits=0,write_ns=0,write_n=0,buf_binds=0,setoffs=0,heap_writes=0,ring_used=0,whole=0,noview=0,vchecks=0,vbad=0,hchecks=0,hbad=0,builds=0,memo_hits=0;
-uint64_t sample_tick=0,verify_tick=0;bool audit_due=false;   // audit_due: DM_GFX_DESC_BUF=2, the next bindless sync audits its region (xbg_descbuf_bind.h audit)
+uint64_t sample_tick=0,verify_tick=0,gd_ns=0,gd_n=0;bool audit_due=false;   // audit_due: DM_GFX_DESC_BUF=2, the next bindless sync audits its region (xbg_descbuf_bind.h audit)
 bool addr_boot(){static const bool v=[]{const char *e=getenv("DM_GFX_DESC_BUF");return e && atoi(e)>0 && &dm_vk_desc_buf && dm_vk_desc_buf>0;}();return v;}   // bda::usage: buffers get SHADER_DEVICE_ADDRESS
 uint32_t dsize(VkDescriptorType t){const bool rb=cfg.enabled_core.robustBufferAccess;switch(t){
     case VK_DESCRIPTOR_TYPE_SAMPLER:return uint32_t(props.samplerDescriptorSize);case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:return uint32_t(props.combinedImageSamplerDescriptorSize);
@@ -115,7 +115,7 @@ void get(VkDescriptorType t,const DescEntry &e,uint8_t *dst,uint32_t n,bool fres
     if(cacheable){std::lock_guard<std::mutex> g(cmu);auto f=cache.find(ckey(h,unsigned(kind)));if(f!=cache.end()){memcpy(dst,f->second.data(),n);++cache_hits;
         if(mode==2 && (cache_hits&63)==0){uint8_t chk[256];p_get(cfg.device,&gi,n,chk);++getdesc;++vchecks;if(memcmp(chk,dst,n)){++vbad;static unsigned told=0;if(told++<16)xbg_logf("【红】NVN descbuf verify: cached descriptor of %s %#llx differs from the driver's (a destroyed handle reused without forget?)",kind==2?"sampler":"image view",(unsigned long long)h);memcpy(dst,chk,n);}}
         return;}}
-    p_get(cfg.device,&gi,n,dst);++getdesc;
+    if((getdesc&63)==0){const uint64_t t0=timing_clock();p_get(cfg.device,&gi,n,dst);gd_ns+=timing_clock()-t0;++gd_n;}else p_get(cfg.device,&gi,n,dst);++getdesc;   // 1 in 64 timed (the clock read is in it)
     if(cacheable){std::array<uint8_t,64> c{};memcpy(c.data(),dst,n);std::lock_guard<std::mutex> g(cmu);cache[ckey(h,unsigned(kind))]=c;}}
 // ---- set 0 layouts: per LayoutEntry (db) the slot layout of its block, made from the first build's writes (like pushd::ensure_tmpl: later builds of the
 // tuple make the same writes in the same order, checked by the signature)
