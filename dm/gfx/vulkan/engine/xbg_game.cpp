@@ -2159,6 +2159,7 @@ namespace bda{void report(double f);}   // [ETERNAL] NVN PERF bda line (DM_GFX_B
 #ifdef DM_GAME_ETERNAL
 namespace bindless{void perf_report(double f);}   // [ETERNAL p3] NVN PERF bindless line
 namespace recxl{void report(double f);}   // [ETERNAL recxl] NVN PERF recxl line
+namespace nrecdiag{void report_impl(double f);}   // [ETERNAL nrec] S0 NVN PERF pipewhy / ubhist lines (xbg_nrec_diag.h)
 #endif
 int snap_trim_mode();int snap_front_mode();extern uint64_t snap_front_early,snap_sub_views,snap_sub_bytes,snap_trim_binds,snap_trim_saved,snap_trim_scans,snap_trim_scan_idx,snap_trim_full;
 extern uint64_t guest_barriers_skipped,storage_chained,storage_merges,barriers_avoided,pro_copies,partial_blocks,partial_bytes,partial_uploads,partial_prologue,gpu_indirect_draws,gpu_indirect_fallbacks,gpu_indirect_cpu;   // texture checks through the dirty tracker (get_image)
@@ -2247,6 +2248,7 @@ void perf_frame(){
     xbg_logf("NVN PERF setcache ab=%d hits=%.1f misses=%.1f template=%.1f plain=%.1f memo_hits=%.1f memo_misses=%.1f memo_front=%.1f why=texel%.1f/simg%.1f/dm%.1f/dynbuf%.1f/store%.1f/default%.1f/slot%.1f/tslot%.1f/unstable%.1f/ssbo_local%.1f bindless=%d draws%.1f/hits%.1f/stored%.1f/hpeek%.1f/speek%.1f/zero%.1f hit_pct=%.0f",int(ab_frame_on),set_cache_hits/f,set_cache_misses/f,template_updates/f,plain_updates/f,desc_memo_hits/f,desc_memo_misses/f,memo_front_hits/f,desc_memo_why[0]/f,desc_memo_why[1]/f,desc_memo_why[2]/f,desc_memo_why[3]/f,desc_memo_why[4]/f,desc_memo_why[5]/f,desc_memo_why[6]/f,desc_memo_why[7]/f,desc_memo_why[9]/f,desc_memo_why[10]/f,int(memo_bindless()),memo_bl[0]/f,memo_bl[1]/f,memo_bl[2]/f,memo_bl[3]/f,memo_bl[4]/f,memo_bl[5]/f,100.0*desc_memo_hits/std::max<double>(1,double(desc_memo_hits+set_cache_hits+set_cache_misses)));desc_memo_hits=desc_memo_misses=memo_front_hits=0;for(auto &w:desc_memo_why)w=0;for(auto &w:memo_bl)w=0;xbg_logf("NVN PERF keydiff shader%.0f pool%.0f ubo%.0f uaddr%.0f size%.0f vp%.0f alpha%.0f drv%.0f tex%.0f samp%.0f saddr%.0f same%.0f new%.0f len%.0f",key_diff[0]/tf,key_diff[1]/tf,key_diff[2]/tf,key_diff[3]/tf,key_diff[4]/tf,key_diff[5]/tf,key_diff[6]/tf,key_diff[7]/tf,key_diff[8]/tf,key_diff[9]/tf,key_diff[10]/tf,key_diff[11]/tf,key_diff[12]/tf,key_diff[13]/tf);for(auto &k:key_diff)k=0;   // per timed frame
     memogen::report(f);   // [ETERNAL nx2a] DM_GFX_MEMO_GEN
     recxl::report(f);   // [ETERNAL recxl] DM_GFX_RECXL
+    nrecdiag::report_impl(f);   // [ETERNAL nrec] DM_GFX_PIPE_WHY / DM_GFX_UBHIST
     fcache::report(f);   // [ETERNAL fcache] DM_GFX_FCACHE
     descfast::report(f,tf);   // [P5] DM_GFX_DESC_FAST
     pushd::report(f);   // [P5] DM_GFX_PUSH_DESC
@@ -5578,6 +5580,7 @@ void pipe_memo_fill(PipeMemoKey &k,const void *layout,const void *pass_def,VkRen
     const uint8_t *b=reinterpret_cast<const uint8_t*>(&state);memcpy(k.fixed,b+offsetof(State,attrib),sizeof k.fixed);memcpy(k.stencil,b+offsetof(State,blend_color),sizeof k.stencil);memcpy(k.tail,b+offsetof(State,patch_size),sizeof k.tail);
     if(dyn_state_mode()&1)memset(k.stencil,0,sizeof k.stencil);   // [ETERNAL nx2b] DM_GFX_DYN_STATE: blend constants, depth bias values and stencil masks / references are dynamic, not pipeline state
 }
+#include "xbg_nrec_diag.h"   // [ETERNAL nrec] S0: DM_GFX_PIPE_WHY / DM_GFX_UBHIST (needs pipe_memo_fill)
 // [ETERNAL nx2b] DM_GFX_DYN_STATE (default 0, read at initialization; nx2android gfx_vk_exec.c, commit 8134ef7, MIT). Bit 0x1: blend constants, stencil compare /
 // write masks and references, depth bias (constant, clamp, slope) and line width are dynamic states (VK_DYNAMIC_STATE_*), so pipelines that differed only in those
 // values are one pipeline: the CreateInfo carries canonical zeros (line width 1) and the previous-draw memo key leaves the blend_color..stencil_ref slice out; draw()
@@ -10584,6 +10587,7 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
         return sc;};
     // [ETERNAL cpu] DM_GFX_RECORD_FAT (needs DM_GFX_RECORD_THREAD): the whole bind state and the draw as one packet; dm-record dedups the binds (vkrec::RBC).
     // Not for GPU-indirect draws, GPU conditional rendering (COND_RENDER=1), pass profiling, STAGE_SETS=3 or pushed set 0 (DM_GFX_PUSH_DESC): those keep the classic packets below.
+    nrecdiag::pw_note(pipeline.pipeline,&d.entry->definition,p.definition,p.pass,d.pipeline_layout,prim,p.samples,active_colors);   // [ETERNAL nrec] DM_GFX_PIPE_WHY
     bool fat_done=false;
     if(!ob_var && vkrec::fat_on() && !gi && !condr::gpu_would() && !slots[slot_index].prof && !stagesets::ps() && !d.push){   // [P5] DM_GFX_PUSH_DESC draws: the classic path (K_PUSH_DESC)
         VkViewport viewport{};if(!draw_viewport(viewport))return;const VkRect2D sc=draw_scissor();
@@ -11501,7 +11505,7 @@ void execute_op(const uint32_t op,const uint8_t *p,const size_t n,unsigned depth
             if(gpu_buffer_copy(a[0],a[1],a[2]))break;cpu_access(a[0],a[2],11);
             if(zc::replay_write(a[1],a[2],reinterpret_cast<const void*>(uintptr_t(a[0])),0,1))break;   // [ETERNAL zc31] DM_GFX_ZC_STICKY=2: a hazard write goes to the GPU in order (staged from the source)
             if(gscull_mask()&64)cpu_access(a[1],a[2],11);zc::mark(a[1],a[2]);invalidate_cpu_range(a[1],a[2]);memmove(reinterpret_cast<void*>(a[1]),reinterpret_cast<void*>(a[0]),a[2]);break;}
-        case OP_UPDATE_UB:{CPU_SCOPE2(UbUpdate);need(n>=16,"Truncated uniform update");uint64_t a[2];memcpy(a,p,16);need(a[0] && a[1]<=n-16,"Invalid uniform update");
+        case OP_UPDATE_UB:{CPU_SCOPE2(UbUpdate);need(n>=16,"Truncated uniform update");uint64_t a[2];memcpy(a,p,16);need(a[0] && a[1]<=n-16,"Invalid uniform update");if(nrecdiag::ub_mode)nrecdiag::ub_note(a[0],a[1]);   /* [ETERNAL nrec] DM_GFX_UBHIST */
             if(indlog_left && (indlog_mask&16) && a[1]<=64){std::string w;char b[16];for(unsigned i=0;i<a[1]/4 && i<8;i++){uint32_t v;memcpy(&v,p+16+i*4,4);snprintf(b,sizeof b,"%s%x",i?",":"",v);w+=b;}INDLOG("NVN IND ubupdate dst=%#llx bytes=%llu data=%s",(unsigned long long)a[0],(unsigned long long)a[1],w.c_str());}if(gscull_mask()&64)cpu_access(a[0],a[1],11);
             if(!zc::replay_write(a[0],a[1],p+16,0,0)){zc::mark(a[0],a[1]);invalidate_cpu_range(a[0],a[1]);memcpy(reinterpret_cast<void*>(a[0]),p+16,a[1]);}   // [ETERNAL zc31] DM_GFX_ZC_STICKY=2: a hazard update is a GPU write in order, as nvnCommandBufferUpdateUniformBuffer is
 #ifdef DM_GAME_ETERNAL
@@ -12004,7 +12008,8 @@ const char *const keys[]={"DM_GFX_COND_RENDER","DM_GFX_MEMO_GEN","DM_GFX_MEMO_GE
     "DM_GFX_PROBE_TRI1","DM_GFX_PROBE_KEEPSETS","DM_GFX_RP_DEPS",   // [ETERNAL drawcost]
     "DM_GFX_OCC_BATCH",   // [ETERNAL occbatch]
     "DM_GFX_RECXL","DM_GFX_RECXL_ELIM","DM_GFX_RECXL_VERIFY","DM_GFX_RECXL_MAX",   // [ETERNAL recxl]
-    "DM_GFX_FCACHE","DM_GFX_FCACHE_VERIFY"};   // [ETERNAL fcache]
+    "DM_GFX_FCACHE","DM_GFX_FCACHE_VERIFY",   // [ETERNAL fcache]
+    "DM_GFX_PIPE_WHY","DM_GFX_UBHIST","DM_GFX_NREC_UB_RING_MAX"};   // [ETERNAL nrec] S0
 constexpr size_t NK=sizeof keys/sizeof keys[0];std::string last[NK];std::atomic<bool> want_state{false};
 void loop(){
     pthread_setname_np(pthread_self(),"dm-ctl");long off=0;char line[1100];
@@ -12073,6 +12078,7 @@ void apply(){
         else if(!strncmp(k,"DM_GFX_RECXL",12)){note=recxl::live(k,v.empty()?(!strcmp(k,"DM_GFX_RECXL_ELIM")?3:!strcmp(k,"DM_GFX_RECXL_MAX")?256:0):n);}   // [ETERNAL recxl]
         else if(!strcmp(k,"DM_GFX_FCACHE"))note=fcache::live(n);   // [ETERNAL fcache] the next draws
         else if(!strcmp(k,"DM_GFX_FCACHE_VERIFY"))fcache::live_verify(n);
+        else if(!strcmp(k,"DM_GFX_PIPE_WHY") || !strcmp(k,"DM_GFX_UBHIST") || !strcmp(k,"DM_GFX_NREC_UB_RING_MAX"))note=nrecdiag::live(k,n);   // [ETERNAL nrec] S0
         else if(!strcmp(k,"DM_GFX_OCC_COPY_WFI")){occ::config();occ::copy_wfi=v.empty()?-1:int(std::clamp(n,-1ll,1ll));note=occ::copy_drain()?"applied (on)":"applied (off)";}   // [ETERNAL occ] the next slot's copies
         else if(!strcmp(k,"DM_GFX_DIAG")){g1::config();g1::diag_off=!v.empty() && n==0;const bool on=!g1::diag_off;   // [ETERNAL g1] each switch back to its own value when on
             crumbs::live(on?int(ctl_num("DM_GFX_CRUMBS",0)):0);
