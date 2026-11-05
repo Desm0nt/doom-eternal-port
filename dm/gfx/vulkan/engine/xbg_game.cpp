@@ -3297,8 +3297,41 @@ bool view(uint64_t address,uint64_t bytes,VkDeviceSize align,Buffer &out){
     Slot &s=recording_slot();Backing &b=*c->backing;pin(c->backing,s);
     out=Buffer{};out.buffer=b.buffer;out.memory=b.memory;out.offset=off;out.size=bytes;out.mapped=reinterpret_cast<void*>(address);out.coherent=true;++hits;if(c->kind==2)++v_hits;return true;
 }
+// [ETERNAL nrec] S2.3 of NVN_NATIVE_DRIVER_PLAN: zero-copy lookups from any thread (nrec's recording threads). The table above is written under the
+// engine mutex (map_pool / unmap_pool / drop) and read by its users under it; a recording thread cannot take that mutex per draw. publish() (engine mutex
+// held: every guest submit, and right after a pool map / unmap) copies the live chunks into an immutable sorted Snap and swaps it in (shared_ptr: a reader
+// keeps the one it took alive, with every Backing it lists, so a buffer it hands out outlives the unmap until the reader drops it; nrec blocks hold theirs
+// until the slot they were stitched into retires). view_fast() = binary search + bounds + alignment; a virtual pool with any unbound page is not served (no
+// per-page state in the snapshot); sticky / pending ranges are NOT checked: valid once the replay never writes zero-copy pages on the CPU behind the GPU
+// (DM_GFX_ZC_STICKY=2 / ZC_WRITE). DM_GFX_ZC_VIEWFAST (default 0, live): 1 publish; 2 also verify: every zero-copy snapshot() decision on the translation
+// thread asks view_fast too and counts agree / fast_only (view refused: sticky, pending, align ...) / view_only (snapshot stale or unbound) / differ (a
+// bug: other buffer or offset; 【红】, first 8). NVN PERF zc-fast.
+struct FastEnt{uintptr_t lo,end;VkBuffer buffer;VkDeviceMemory memory;VkDeviceAddress dev;Backing *bk;uint8_t kind;bool unbound;};
+struct Snap{std::vector<FastEnt> e;std::vector<std::shared_ptr<Backing>> keep;uint64_t ver=0;};
+std::shared_ptr<const Snap> snap_sp;std::atomic<uint64_t> snap_gen{0};uint64_t snap_ver=0;int vf_mode=-1;
+uint64_t vf_pub=0,vf_agree=0,vf_fast_only=0,vf_view_only=0,vf_differ=0;
+inline int vf_on(){if(vf_mode<0){vf_mode=int(std::clamp(ctl_num("DM_GFX_ZC_VIEWFAST",0),0ll,2ll));if(vf_mode)xbg_logf("NVN zc-fast DM_GFX_ZC_VIEWFAST=%d (thread-safe zero-copy snapshot%s; live via DM_CTL)",vf_mode,vf_mode==2?", verify":"");}return vf_mode;}
+// engine mutex held
+uint64_t snap_unb=0;   // the unbound-page signature the snapshot was made with (zcv binds / unbinds virtual pages without a table change)
+void publish(bool force=false){if(vf_on()<=0 && !force)return;uint64_t unb=0;{const int e=count.load(std::memory_order_acquire);for(int i=0;i<e && i<TABLE;i++)if(table[i].kind==2)unb=unb*31+table[i].unbound_pages+1;}
+    if(snap_sp && snap_ver==table_ver && unb==snap_unb)return;snap_unb=unb;
+    auto s=std::make_shared<Snap>();{std::lock_guard<std::mutex> l(mu);const int e=count.load(std::memory_order_acquire);
+        for(int i=0;i<e && i<TABLE;i++){const Chunk &c=table[i];if(!c.n || !c.backing)continue;s->e.push_back(FastEnt{c.lo,c.lo+c.n,c.backing->buffer,c.backing->memory,c.backing->dev,c.backing.get(),c.kind,c.kind==2 && c.unbound_pages>0});s->keep.push_back(c.backing);}}
+    std::sort(s->e.begin(),s->e.end(),[](const FastEnt &a,const FastEnt &b){return a.lo<b.lo;});s->ver=table_ver;snap_ver=table_ver;
+    std::atomic_store_explicit(&snap_sp,std::shared_ptr<const Snap>(std::move(s)),std::memory_order_release);snap_gen.fetch_add(1,std::memory_order_acq_rel);++vf_pub;}
+inline std::shared_ptr<const Snap> take_snap(){return std::atomic_load_explicit(&snap_sp,std::memory_order_acquire);}
+// any thread: the zero-copy buffer range of [a, a+n) in snapshot s (bk: its Backing, for pinning at submit)
+inline bool view_fast(const Snap *s,uint64_t a,uint64_t n,VkDeviceSize align,Buffer &out,Backing **bk=nullptr){
+    if(!s || !n || s->e.empty())return false;size_t lo=0,hi=s->e.size();while(lo<hi){const size_t mid=(lo+hi)>>1;if(s->e[mid].end>a)hi=mid;else lo=mid+1;}
+    if(lo>=s->e.size())return false;const FastEnt &f=s->e[lo];if(a<f.lo || n>f.end-a || f.unbound)return false;const uint64_t off=a-f.lo;if(align>1 && off%align)return false;
+    out=Buffer{};out.buffer=f.buffer;out.memory=f.memory;out.offset=off;out.size=size_t(n);out.mapped=reinterpret_cast<void*>(uintptr_t(a));out.coherent=true;if(bk)*bk=f.bk;return true;}
+// translation thread, DM_GFX_ZC_VIEWFAST=2: zc::view's decision (hit: its buffer) against view_fast's
+void vf_verify(uint64_t a,uint64_t n,VkDeviceSize align,bool hit,const Buffer &b){if(vf_mode<2)return;publish();const auto s=take_snap();Buffer f;const bool fh=view_fast(s.get(),a,n,align,f);
+    if(hit && fh){if(f.buffer==b.buffer && f.offset==b.offset)++vf_agree;else{++vf_differ;static unsigned told=0;if(told++<8)xbg_logf("【红】NVN zc-fast verify: %#llx+%llu view buffer %p+%llu, view_fast %p+%llu",(unsigned long long)a,(unsigned long long)n,(void*)b.buffer,(unsigned long long)b.offset,(void*)f.buffer,(unsigned long long)f.offset);}}
+    else if(fh)++vf_fast_only;else if(hit)++vf_view_only;else ++vf_agree;}
+void vf_report(double f){if(vf_mode<=0)return;xbg_logf("NVN PERF zc-fast mode=%d per_frame agree=%.1f fast_only=%.1f view_only=%.1f differ=%.1f | publishes=%llu chunks=%zu",vf_mode,vf_agree/f,vf_fast_only/f,vf_view_only/f,vf_differ/f,(unsigned long long)vf_pub,snap_sp?snap_sp->e.size():size_t(0));vf_agree=vf_fast_only=vf_view_only=vf_differ=0;}
 // one line per NVN PERF block (f frames); counts are per frame
-void miss_report(double f){if(enabled<=0 || !reasons_mode())return;static const char *sn[6]={"other","vertex","index","storage","texel","uniform"},*wn[ZW_N]={"","sync","pend","nochunk","straddle","align","sticky","vunbound"},*cn[C_N]={"virt","phys","small","unal","big","none"};
+void miss_report(double f){vf_report(f);   /* [ETERNAL nrec] DM_GFX_ZC_VIEWFAST */if(enabled<=0 || !reasons_mode())return;static const char *sn[6]={"other","vertex","index","storage","texel","uniform"},*wn[ZW_N]={"","sync","pend","nochunk","straddle","align","sticky","vunbound"},*cn[C_N]={"virt","phys","small","unal","big","none"};
     char line[1400];int at=snprintf(line,sizeof line,"NVN PERF snap-miss");
     for(unsigned s=0;s<6;s++){uint64_t miss=0;for(unsigned w=1;w<ZW_N;w++)miss+=miss_n[s][w];if(!miss && !site_hit[s])continue;
         at+=snprintf(line+at,sizeof line-at," | %s zc=%.0f miss=%.0f",sn[s],site_hit[s]/f,miss/f);
@@ -3599,7 +3632,7 @@ Buffer snapshot_slow(uint64_t address,size_t bytes,VkDeviceSize align);
 Buffer snapshot(uint64_t address,size_t bytes,VkDeviceSize align=4){CPU_SCOPE(Snapshot);zc::last_why=zc::ZW_N;
     SnapFront &f=snap_front_for(0,address,bytes);
     if(snap_front_mode()>=1 && f.epoch==snapshot_epoch && f.address==address && f.bytes==bytes){++perf.snapshot_hits;++snap_front_hits;++snap_front_early;return f.buffer;}   // [ETERNAL snap-reasons] DM_GFX_SNAP_FRONT
-    if(zc::enabled>0){if(!snap_no_sync){Buffer z;if(!overlaps_pending(address,bytes)){if(zc::view(address,bytes,align,z)){zc::note_hit();return z;}zc::miss_note(zc::why,address,bytes);}else{if(zc::find(address,bytes))++zc::pending_misses;zc::miss_note(zc::ZW_PEND,address,bytes);}}else zc::miss_note(zc::ZW_SYNC,address,bytes);}
+    if(zc::enabled>0){if(!snap_no_sync){Buffer z;if(!overlaps_pending(address,bytes)){if(zc::view(address,bytes,align,z)){if(zc::vf_mode>1)zc::vf_verify(address,bytes,align,true,z);zc::note_hit();return z;}if(zc::vf_mode>1)zc::vf_verify(address,bytes,align,false,z);zc::miss_note(zc::why,address,bytes);}else{if(zc::find(address,bytes))++zc::pending_misses;zc::miss_note(zc::ZW_PEND,address,bytes);}}else zc::miss_note(zc::ZW_SYNC,address,bytes);}
     if(f.epoch==snapshot_epoch && f.address==address && f.bytes==bytes){++perf.snapshot_hits;++snap_front_hits;return f.buffer;}
     Buffer b=snapshot_slow(address,bytes,align);f.address=address;f.bytes=bytes;f.epoch=snapshot_epoch;f.buffer=b;return b;
 }
@@ -12084,7 +12117,8 @@ const char *const keys[]={"DM_GFX_COND_RENDER","DM_GFX_MEMO_GEN","DM_GFX_MEMO_GE
     "DM_GFX_PIPE_WHY","DM_GFX_UBHIST","DM_GFX_NREC_UB_RING_MAX","DM_GFX_NREC_CENSUS","DM_GFX_VB_ONECALL",   // [ETERNAL nrec] S0
     "DM_GFX_ZC_STRICT",   // [ETERNAL nrec] S2
     "DM_GFX_PIPE_SHADERS",   // [ETERNAL nrec] S1
-    "DM_GFX_GUEST_BARRIER","DM_GFX_NREC_INFER"};   // [ETERNAL nrec] S5
+    "DM_GFX_GUEST_BARRIER","DM_GFX_NREC_INFER",   // [ETERNAL nrec] S5
+    "DM_GFX_ZC_VIEWFAST"};   // [ETERNAL nrec] S2.3
 constexpr size_t NK=sizeof keys/sizeof keys[0];std::string last[NK];std::atomic<bool> want_state{false};
 void loop(){
     pthread_setname_np(pthread_self(),"dm-ctl");long off=0;char line[1100];
@@ -12154,6 +12188,7 @@ void apply(){
         else if(!strcmp(k,"DM_GFX_FCACHE"))note=fcache::live(n);   // [ETERNAL fcache] the next draws
         else if(!strcmp(k,"DM_GFX_FCACHE_VERIFY"))fcache::live_verify(n);
         else if(!strcmp(k,"DM_GFX_PIPE_WHY") || !strcmp(k,"DM_GFX_UBHIST") || !strcmp(k,"DM_GFX_NREC_UB_RING_MAX") || !strcmp(k,"DM_GFX_NREC_CENSUS") || !strcmp(k,"DM_GFX_VB_ONECALL"))note=nrecdiag::live(k,n);   // [ETERNAL nrec] S0
+        else if(!strcmp(k,"DM_GFX_ZC_VIEWFAST")){zc::vf_on();zc::vf_mode=int(std::clamp(n,0ll,2ll));zc::publish();}   // [ETERNAL nrec] S2.3
         else if(!strcmp(k,"DM_GFX_GUEST_BARRIER")){gbar::mode();gbar::m=int(std::clamp(v.empty()?ctl_num("DM_GFX_GUEST_BARRIER",0):n,0ll,2ll));note=gbar::m>=2?"applied (guest barriers only)":gbar::m?"applied (guest barriers + inference)":"applied (inference only)";}   // [ETERNAL nrec] S5
         else if(!strcmp(k,"DM_GFX_NREC_INFER")){gbar::mode();gbar::infer=n!=0;gbar::told=0;}
         else if(!strcmp(k,"DM_GFX_PIPE_SHADERS"))note=dynall::live(v.empty()?ctl_num("DM_GFX_PIPE_SHADERS",0):n);   // [ETERNAL nrec] S1: the next draws
@@ -12214,7 +12249,7 @@ static void reg_submit(const DeferredReg &r){
         const uint64_t t0=timing_clock();l.lock();regwait_ns+=timing_clock()-t0;++regwait_blocked;}
     drain_regs();apply_reg(r);
 }
-static void xbg_submit_now(int n,const uint64_t *handles){std::lock_guard<std::recursive_mutex> lock(mutex);mt::Submit mt_scope;   /* [ETERNAL S5] DM_GFX_MT: copies deferred only inside, all landed before the mutex is released */drain_regs();ctl::apply();   /* [ETERNAL nx2b] DM_CTL */zcv::apply();   /* [ETERNAL] DM_GFX_ZC_VIRTUAL: mappings made before this submit was queued */recxl::submit_tick();   /* [ETERNAL recxl] DM_GFX_RECXL: init, expiry of never-submitted blocks */
+static void xbg_submit_now(int n,const uint64_t *handles){std::lock_guard<std::recursive_mutex> lock(mutex);mt::Submit mt_scope;   /* [ETERNAL S5] DM_GFX_MT: copies deferred only inside, all landed before the mutex is released */drain_regs();ctl::apply();   /* [ETERNAL nx2b] DM_CTL */zcv::apply();   /* [ETERNAL] DM_GFX_ZC_VIRTUAL: mappings made before this submit was queued */recxl::submit_tick();   /* [ETERNAL recxl] DM_GFX_RECXL: init, expiry of never-submitted blocks */zc::publish();   /* [ETERNAL nrec] DM_GFX_ZC_VIEWFAST */
     ts::pump();   // [ETERNAL] texstream: prepared textures land ahead of this submit's commands (per-frame budget)
     if(deferred_live_profile && !timing.top){uint64_t current=stats.presents.load();timing=XbgCpuTiming(timing_clock);++timing_gen;timing_first=current+2;timing_last=timing_first+deferred_live_profile-1;deferred_live_profile=0;}
    TimingRoot timing_root;CPU_SCOPE(Other);need(initialized && !failed,"Game Vulkan backend not initialized/healthy");uint64_t begin=timing_clock();chunk::t0=begin;{CPU_SCOPE2(SubmitPre);zcubo::check();snapshot_reset();}uint64_t budget=0;for(int i=0;i<n;i++)execute(reinterpret_cast<const uint8_t*>(handles[i]),0,budget);if(vt_fix_mask()&1)cpu_visible_flush();vkrec::draw_done();/* [ETERNAL cpu] DM_GFX_RECORD_BATCH */++stats.submissions;++submitted;if(sync_mode)complete_all();const uint64_t spent=timing_clock()-begin;perf.submit_cpu_ns+=spent;++chunk::guest_submits;chunk::guest_ns+=spent;chunk::guest_max_ns=std::max(chunk::guest_max_ns,spent);submit_chunk(spent);}
@@ -12310,8 +12345,8 @@ extern "C" void xbg_legacy_read_texels(const tex_t *t,unsigned level,unsigned la
     else{p_copy_b2t p{};p.src=uint64_t(dst);p.tex=t;p.has_view=1;p.view.set_levels=p.view.set_layers=1;p.view.base_level=level;p.view.nlevels=1;p.view.min_layer=layer;p.view.nlayers=1;p.r=*r;int64_t old=state.copy_stride,old_image=state.copy_image_stride;state.copy_stride=row;state.copy_image_stride=image;copy_texture_buffer(p,true);state.copy_stride=old;state.copy_image_stride=old_image;}}
 
 // ---- public entry points (queued in order on the graphics thread) ----
-extern "C" void xbg_zc_pool_map(const void *owner,void *p,size_t n){std::lock_guard<std::recursive_mutex> lock(mutex);if(initialized)zc::map_pool(owner,p,n);else{static int told=0;if(!told++)xbg_logf("NVN zero-copy: pool %p+%#zx before the engine is initialized, not mapped",p,n);}}
-extern "C" void xbg_zc_pool_unmap(const void *owner,void *p,size_t n){std::lock_guard<std::recursive_mutex> lock(mutex);if(mt::busy())mt::drain(mt::D_MAP);   /* [ETERNAL S5] DM_GFX_MT */if(initialized)zc::unmap_pool(owner,p,n);}
+extern "C" void xbg_zc_pool_map(const void *owner,void *p,size_t n){std::lock_guard<std::recursive_mutex> lock(mutex);if(initialized){zc::map_pool(owner,p,n);zc::publish();}   /* [ETERNAL nrec] DM_GFX_ZC_VIEWFAST: the new chunk visible to recording threads */else{static int told=0;if(!told++)xbg_logf("NVN zero-copy: pool %p+%#zx before the engine is initialized, not mapped",p,n);}}
+extern "C" void xbg_zc_pool_unmap(const void *owner,void *p,size_t n){std::lock_guard<std::recursive_mutex> lock(mutex);if(mt::busy())mt::drain(mt::D_MAP);   /* [ETERNAL S5] DM_GFX_MT */if(initialized){zc::unmap_pool(owner,p,n);zc::publish();}}   // [ETERNAL nrec] DM_GFX_ZC_VIEWFAST
 // [ETERNAL] DM_GFX_ZC_VIRTUAL (namespace zcv), for hle_nvn.c (which has weak empty definitions for builds without this engine). enabled: whether mapping ops are
 // wanted (decided at the first pool the engine sees); phys_map: a physical pool's zero-copy chunks and their dma-buf fds (0: keep the memfd path); vpool_map:
 // a virtual pool's sparse buffer; ops: mapping requests, called under hle_nvn's g_vp_mu (takes only zcv's leaf lock, never the engine lock).
