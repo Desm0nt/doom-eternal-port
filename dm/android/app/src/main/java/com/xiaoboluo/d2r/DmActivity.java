@@ -328,7 +328,10 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
             Os.setenv("DM_NATIVE_LIB_DIR", getApplicationInfo().nativeLibraryDir, true);
             File drivers = new File(getFilesDir(), "drivers");
             Os.setenv("DM_DRIVERS_DIR", drivers.getAbsolutePath(), true);
+            importAssetDrivers(drivers);
             importDrivers(new File(Environment.getExternalStorageDirectory(), "Download/" + DATA_DIR + "/drivers"), drivers);
+            // [ETERNAL drv] our Turnip's patch 0001 options (TU_DM_OPT): the ones verified on the device; dm/env (TU_DM_OPT=...) overrides
+            Os.setenv("TU_DM_OPT", DEFAULT_TU_DM_OPT, false);
             // Game language (DOOM takes it from the system like on the Switch: hle_oe.c GetDesiredLanguage reads DM_LANG; jni sets
             // DM_LANG from the phone locale only when it is unset). "" = follow the phone.
             // Aim assist strength (hle_hid.c DM_AA_STRENGTH: the game's single-player assist scaled; 0 = the game's weak MP-method assist)
@@ -337,7 +340,7 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
             Os.setenv("DM_RUMBLE", p.getBoolean("rumble", false) ? "1" : "0", true);
             String lang = p.getString("lang", "");
             if (!lang.isEmpty()) Os.setenv("DM_LANG", lang, true);
-            String drv = p.getString("driver", "");
+            String drv = chosenDriver(p);
             if (!drv.isEmpty()) Os.setenv("DM_VK_DRIVER", drv, true); else Os.unsetenv("DM_VK_DRIVER");
         } catch (ErrnoException e) { android.util.Log.e("dm", "doom settings: " + e); }
     }
@@ -358,6 +361,34 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
             if (!t.isEmpty()) return t + " (" + name + ")";
         } catch (Exception e) { /* no or unreadable meta.json */ }
         return name;
+    }
+
+    // [ETERNAL drv] The driver package bundled in the APK (assets/drivers/<name>/, -PdmDriverAssets) is the default until the player picks
+    // one in the dialog ("" there = the system driver). vk_driver.c falls back to the system driver where it does not load (no Adreno).
+    static final String DEFAULT_DRIVER = "turnip27-occ3", DEFAULT_TU_DM_OPT = "occ,ccu,lrz";
+    private String chosenDriver(SharedPreferences p) {
+        if (p.contains("driver")) return p.getString("driver", "");
+        return new File(new File(new File(getFilesDir(), "drivers"), DEFAULT_DRIVER), "libvulkan_freedreno.so").isFile() ? DEFAULT_DRIVER : "";
+    }
+    // Copy the APK's driver packages (assets/drivers/<name>/) into <dst>/<name>/ once per APK install (stamp = lastUpdateTime).
+    private void importAssetDrivers(File dst) {
+        android.content.res.AssetManager am = getAssets(); long stamp;
+        try { stamp = getPackageManager().getPackageInfo(getPackageName(), 0).lastUpdateTime; } catch (Exception e) { return; }
+        String[] names; try { names = am.list("drivers"); } catch (java.io.IOException e) { return; }
+        if (names == null) return;
+        for (String name : names) {
+            String[] files; try { files = am.list("drivers/" + name); } catch (java.io.IOException e) { continue; }
+            if (files == null || files.length == 0) continue;
+            File out = new File(dst, name), st = new File(out, ".apk-stamp"); out.mkdirs();
+            if (st.length() > 0) try (java.io.FileInputStream in = new java.io.FileInputStream(st)) {
+                byte[] b = new byte[32]; int n = in.read(b); if (n > 0 && new String(b, 0, n).trim().equals(String.valueOf(stamp))) continue;
+            } catch (java.io.IOException e) { /* copy again */ }
+            boolean ok = true;
+            for (String f : files) try (java.io.InputStream in = am.open("drivers/" + name + "/" + f); java.io.OutputStream os = new java.io.FileOutputStream(new File(out, f))) {
+                byte[] buf = new byte[1 << 16]; int n; while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+            } catch (java.io.IOException e) { ok = false; android.util.Log.e("dm", "bundled driver " + name + ": " + e); }
+            if (ok) try (java.io.FileOutputStream os = new java.io.FileOutputStream(st)) { os.write(String.valueOf(stamp).getBytes()); android.util.Log.i("dm", "bundled driver " + name + " installed"); } catch (java.io.IOException e) { /* next launch copies again */ }
+        }
     }
 
     // Copy every driver package <src>/<name>/{meta.json, library} into <dst>/<name>/ when missing or of another size.
@@ -398,7 +429,7 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
             final String[] drvNames = driverPackages();
             { RadioButton r = new RadioButton(this); r.setText("Системный (драйвер производителя)"); r.setId(7000); drvG.addView(r); }
             for (int i = 0; i < drvNames.length; i++) { RadioButton r = new RadioButton(this); r.setText(driverLabel(drvNames[i])); r.setId(7001 + i); drvG.addView(r); }
-            { String cur = p.getString("driver", ""); int di = -1; for (int i = 0; i < drvNames.length; i++) if (drvNames[i].equals(cur)) di = i; drvG.check(7000 + di + 1); }
+            { String cur = chosenDriver(p); int di = -1; for (int i = 0; i < drvNames.length; i++) if (drvNames[i].equals(cur)) di = i; drvG.check(7000 + di + 1); }
             box.addView(drvG);
             TextView langL = new TextView(this); langL.setText("Язык игры (тексты и озвучка, со следующего запуска):"); langL.setPadding(0, 24, 0, 0); box.addView(langL);
             RadioGroup langG = new RadioGroup(this); langG.setOrientation(RadioGroup.HORIZONTAL);

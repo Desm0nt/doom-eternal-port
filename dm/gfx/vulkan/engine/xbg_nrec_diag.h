@@ -117,6 +117,16 @@ void cen_report(double f) {
     snprintf(line + at, sizeof line - at, " | rt_runs=%.1f skipped=%.1f", cen_rt_runs / f, cen_skipped / f);
     xbg_logf("%s", line); cen_draws = cen_native = cen_native_s6d = cen_dyn_capable = cen_rt_runs = cen_skipped = 0; for (auto &x : cen_why) x = 0; }
 
+// ---- DM_GFX_ZC_ALIGN ----
+// [ETERNAL nrec] DM_GFX_ZC_ALIGN (default 0 = as before: vertex and index snapshots ask zero-copy for 4-byte aligned offsets). With DM_GFX_ZC_VIRTUAL the virtual pools'
+// VB / IB ranges are in chunks but ~1050 a frame sit at 2-byte offsets (NVN PERF snap-miss vertex/index align=) and are copied. 1 = an index buffer needs only
+// its index size (Vulkan: vkCmdBindIndexBuffer offset a multiple of the index type size); 2 = also vertex buffers at 2-byte offsets (Vulkan requires each
+// attribute address to be a multiple of its component size: 4-byte components at a 2-byte base read misaligned on the GPU: A/B with the picture, stop on garbage).
+int al_mode = -1;
+inline int al_on() { if (al_mode < 0) { al_mode = int(std::clamp(ctl_num("DM_GFX_ZC_ALIGN", 0), 0ll, 2ll)); if (al_mode) xbg_logf("NVN DM_GFX_ZC_ALIGN=%d (zero-copy index buffers at their index size%s; live via DM_CTL)", al_mode, al_mode >= 2 ? ", vertex buffers at 2 bytes" : ""); } return al_mode; }
+inline VkDeviceSize ib_align(int itype) { return al_on() >= 1 && itype >= 1 && itype <= 2 ? VkDeviceSize(1u << itype) : 4; }
+inline VkDeviceSize vb_align() { return al_on() >= 2 ? 2 : 4; }
+
 // ---- DM_GFX_VB_ONECALL ----
 // [ETERNAL nrec] DM_GFX_VB_ONECALL=1 (default 0, live): draw() binds the vertex buffers that changed with one vkCmdBindVertexBuffers over the range they span
 // (a gap inside the range rebinds what the command buffer holds there, or any of the draw's buffers when it holds nothing: the pipeline reads no unused
@@ -129,6 +139,7 @@ inline bool vb_one() { if (vb_mode < 0) { vb_mode = int(ctl_num("DM_GFX_VB_ONECA
 const char *live(const char *k, long long n) {
     if (!strcmp(k, "DM_GFX_PIPE_WHY")) { pw_mode = int(std::clamp(n, 0ll, 1ll)); pw_have = false; pw_last_pipe = VK_NULL_HANDLE; return "applied"; }
     if (!strcmp(k, "DM_GFX_UBHIST")) { ub_on(); ub_mode = int(std::clamp(n, 0ll, 1ll)); return "applied"; }
+    if (!strcmp(k, "DM_GFX_ZC_ALIGN")) { al_on(); al_mode = int(std::clamp(n, 0ll, 2ll)); return "applied"; }
     if (!strcmp(k, "DM_GFX_VB_ONECALL")) { vb_one(); vb_mode = n != 0; return "applied"; }
     if (!strcmp(k, "DM_GFX_NREC_CENSUS")) { cen_on(); cen_mode = int(std::clamp(n, 0ll, 1ll)); cen_rt_have = false; return "applied"; }
     if (!strcmp(k, "DM_GFX_NREC_UB_RING_MAX")) { ub_on(); ub_ring_max = uint32_t(std::clamp(n ? n : 4096, 16ll, 65536ll)); return "applied"; }
