@@ -76,10 +76,51 @@ void ub_note(uint64_t a, uint64_t n) {
     if (best == UINT64_MAX) { ++ub_unbound; if (sb) ++ub_storage; return; }
     ++ub_bound[ub_class(best)]; if (best <= ub_ring_max) ++ub_ring_ok; }
 
+
+// ---- census (DM_GFX_NREC_CENSUS, S6 prerequisite) ----
+// [ETERNAL nrec] DM_GFX_NREC_CENSUS=1 (default 0, live): for every draw that reaches the bind, which of plan S6b.2's DEFER reasons it has today, i.e. whether a
+// recording-thread encoder (nrec) could write it into a secondary command buffer with no help from nvn-translate. Reasons (a draw counts once per reason; native =
+// none): gi (GPU-indirect arguments), cond (a render-enable condition in effect: GPU predicate, S6d), occ (counted by an occlusion query: S6d), diag (capture /
+// provenance), ui (UI shift), dyn (no DM_GFX_PIPE_SHADERS pipeline: a static one), vb / ib / ub / sb (a vertex / index / uniform / storage range not in a
+// zero-copy chunk: a snapshot copy today), tex (a texture / image bound outside the pools: needs the Image on the recording thread), blub (a texture / image handle
+// read from a uniform buffer: nrec needs the shader-side read), bda (an SSBO address read from a uniform buffer). Also rt_runs: draws whose render targets differ
+// from the previous draw's (segments of S6b) and skipped = draws the CPU predicate dropped before (nrec records them with the GPU predicate).
+// NVN PERF nrec-census per frame: draws native= and per reason, rt_runs, skipped.
+int cen_mode = -1;
+enum CenWhy { CW_GI, CW_COND, CW_OCC, CW_DIAG, CW_UI, CW_DYN, CW_VB, CW_IB, CW_UB, CW_SB, CW_TEX, CW_BLUB, CW_BDA, CW_N };
+static const char *const cen_names[CW_N] = { "gi", "cond", "occ", "diag", "ui", "dyn", "vb", "ib", "ub", "sb", "tex", "blub", "bda" };
+uint64_t cen_draws = 0, cen_native = 0, cen_why[CW_N] = {}, cen_rt_runs = 0, cen_skipped = 0; p_set_rt cen_rt{}; bool cen_rt_have = false;
+inline bool cen_on() { if (cen_mode < 0) { cen_mode = int(std::clamp(ctl_num("DM_GFX_NREC_CENSUS", 0), 0ll, 1ll)); if (cen_mode) xbg_logf("NVN nrec-census DM_GFX_NREC_CENSUS=%d (S6 DEFER reasons per draw; live via DM_CTL)", cen_mode); } return cen_mode > 0; }
+inline bool cen_zc(uint64_t a, uint64_t n) { return a && n && zc::enabled > 0 && zc::find(a, n) != nullptr; }
+void census(bool gi, const p_draw_idx *indexed, int count, bool counting, bool diag, bool ui, bool dyn, const std::vector<VkVertexInputBindingDescription> &vbind, int zero_binding) {
+    if (!cen_on()) return;
+    bool w[CW_N] = {};
+    w[CW_GI] = gi; w[CW_COND] = condr::kind != 0; w[CW_OCC] = counting; w[CW_DIAG] = diag; w[CW_UI] = ui; w[CW_DYN] = !dyn;
+    for (auto &b : vbind) { if (int(b.binding) == zero_binding) continue; const NVNbufferRange &r = state.vb[b.binding]; if (r.address && r.size && !cen_zc(r.address, r.size)) w[CW_VB] = true; }
+    if (indexed && !gi && indexed->ibuf && count > 0 && indexed->itype >= 0 && indexed->itype <= 2) { if (!cen_zc(indexed->ibuf, uint64_t(count) << indexed->itype)) w[CW_IB] = true; }
+    for (unsigned st = 0; st < 5; st++) if (state.shader[st]) { const unsigned ns = nvn_stage[st];
+        for (auto &b : state.shader[st]->bindings) for (unsigned e = 0; e < b.count && e < 16; e++) { const unsigned slot = b.slot + e;
+            switch (b.source) {
+            case XBG_SOURCE_UNIFORM: if (slot < 16) { const NVNbufferRange &r = state.ub[ns][slot]; if (r.address && r.size && !cen_zc(r.address, std::min<uint64_t>(r.size, b.bytes ? b.bytes : r.size))) w[CW_UB] = true; } break;
+            case XBG_SOURCE_STORAGE: if (slot < 16) { const NVNbufferRange &r = state.sb[ns][slot]; if (r.address && r.size && !cen_zc(r.address, r.size)) w[CW_SB] = true; } break;
+            case XBG_SOURCE_TEXTURE: case XBG_SOURCE_IMAGE: w[CW_TEX] = true; break;
+            case XBG_SOURCE_TEXTURE_UBO: case XBG_SOURCE_IMAGE_UBO: w[CW_BLUB] = true; break;
+            case XBG_SOURCE_STORAGE_UBO: w[CW_BDA] = true; break;
+            default: break; } } }
+    ++cen_draws; bool any = false; for (unsigned i = 0; i < CW_N; i++) if (w[i]) { ++cen_why[i]; any = true; } if (!any) ++cen_native;
+    if (!cen_rt_have || memcmp(&cen_rt, &state.rt, sizeof cen_rt)) { ++cen_rt_runs; cen_rt = state.rt; cen_rt_have = true; } }
+void cen_report(double f) {
+    if (cen_mode <= 0 || !(cen_draws + cen_skipped)) return;
+    char line[700]; int at = snprintf(line, sizeof line, "NVN PERF nrec-census per_frame draws=%.1f native=%.1f defer:", cen_draws / f, cen_native / f);
+    for (unsigned i = 0; i < CW_N; i++) if (cen_why[i]) at += snprintf(line + at, sizeof line - at, " %s=%.1f", cen_names[i], cen_why[i] / f);
+    snprintf(line + at, sizeof line - at, " | rt_runs=%.1f skipped=%.1f", cen_rt_runs / f, cen_skipped / f);
+    xbg_logf("%s", line); cen_draws = cen_native = cen_rt_runs = cen_skipped = 0; for (auto &x : cen_why) x = 0; }
+
 // ---- DM_CTL / report ----
 const char *live(const char *k, long long n) {
     if (!strcmp(k, "DM_GFX_PIPE_WHY")) { pw_mode = int(std::clamp(n, 0ll, 1ll)); pw_have = false; pw_last_pipe = VK_NULL_HANDLE; return "applied"; }
     if (!strcmp(k, "DM_GFX_UBHIST")) { ub_on(); ub_mode = int(std::clamp(n, 0ll, 1ll)); return "applied"; }
+    if (!strcmp(k, "DM_GFX_NREC_CENSUS")) { cen_on(); cen_mode = int(std::clamp(n, 0ll, 1ll)); cen_rt_have = false; return "applied"; }
     if (!strcmp(k, "DM_GFX_NREC_UB_RING_MAX")) { ub_on(); ub_ring_max = uint32_t(std::clamp(n ? n : 4096, 16ll, 65536ll)); return "applied"; }
     return "unknown"; }
 void report_impl(double f) {
@@ -97,6 +138,7 @@ void report_impl(double f) {
         for (unsigned i = 0; i < 10; i++) if (ub_bound[i]) at += snprintf(line + at, sizeof line - at, "%s:%.1f ", cn[i], ub_bound[i] / f);
         snprintf(line + at, sizeof line - at, "unbound=%.1f storage=%.1f ring_ok=%.1f (ring max %u)", ub_unbound / f, ub_storage / f, ub_ring_ok / f, ub_ring_max);
         xbg_logf("%s", line); }
-    ub_n = ub_bytes = ub_unbound = ub_storage = ub_ring_ok = 0; for (auto &x : ub_size) x = 0; for (auto &x : ub_bound) x = 0; }
+    ub_n = ub_bytes = ub_unbound = ub_storage = ub_ring_ok = 0; for (auto &x : ub_size) x = 0; for (auto &x : ub_bound) x = 0;
+    cen_report(f); }
 
 } // namespace nrecdiag

@@ -727,7 +727,7 @@ std::vector<PendingReport> pending_reports;
 // that ran without their own full barriers / COMPUTE->HOST barrier (DM_GFX_DISPATCH_LAZY)
 uint64_t cond_stale_used=0,cond_ops=0,cond_draws=0,cond_draws_total=0,cond_skipped=0,cond_gpu=0,cond_stale=0,cond_left_open=0,disp_lazy=0,disp_lazy_chain=0,disp_host_gated=0;
 bool cs_unbarriered=false;   // a DM_GFX_DISPATCH_LAZY=2 dispatch left its writeback without a barrier (cleared where an in-place chain barriers it; may be stale-true, which only costs one extra barrier)
-namespace condr{extern int mode;}int dispatch_lazy_mode();int zc_index=-1;   // zc_index: DM_GFX_ZC_INDEX (execute_indirect)
+namespace condr{extern int mode,kind;}int dispatch_lazy_mode();int zc_index=-1;   // zc_index: DM_GFX_ZC_INDEX (execute_indirect)
 // Command-buffer SignalEvent (4 per frame in D2R) completes when the GPU reaches it. Completing all work at the signal stalls
 // the CPU on the GPU at every signal; marker file gfx-defer-events = '1' instead submits the work so far without waiting and
 // publishes the value when that submission's slot retires (as the Metal backend writes it from a completion handler).
@@ -10379,7 +10379,7 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
     if(pipeguard::gskip_n){const std::string *ks[5];for(unsigned i=0;i<5;i++)ks[i]=state.shader[i]?&state.shader[i]->key:nullptr;
         if(pipeguard::gskipped(pipeguard::gkey(ks,5))){static uint64_t n=0;if(!(n++&(n-1)))xbg_logf("draws skipped for gfx-gpipe-skip pipelines: %llu",(unsigned long long)n);return;}}
 #endif
-    if([]{CPU_SCOPE2(Cond);return condr::skip_draw();}())return;   // [ETERNAL gpu-sync] NVN render-enable condition (DM_GFX_COND_RENDER)
+    if([]{CPU_SCOPE2(Cond);return condr::skip_draw();}()){if(nrecdiag::cen_mode>0)++nrecdiag::cen_skipped;return;}   // [ETERNAL gpu-sync] NVN render-enable condition (DM_GFX_COND_RENDER)
     if(skipk::any){bool hit=false;for(unsigned i=0;i<5 && !hit;i++)hit=state.shader[i] && skipk::hit(shader_k64(state.shader[i]),i);if(hit){++skipk::draws;return;}}   // [ETERNAL nx2b] DM_GFX_SKIP_KEYS
     if(crumbs::active)crumbs::note_draw(shader_k64(state.shader[0]),shader_k64(state.shader[3]),shader_k64(state.shader[4]));   // [ETERNAL nx2b] DM_GFX_CRUMBS
     DRAW_MARK(0);GsPassthru gs_passthru;preflight_cpu_reads();
@@ -10647,6 +10647,7 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
     // [ETERNAL cpu] DM_GFX_RECORD_FAT (needs DM_GFX_RECORD_THREAD): the whole bind state and the draw as one packet; dm-record dedups the binds (vkrec::RBC).
     // Not for GPU-indirect draws, GPU conditional rendering (COND_RENDER=1), pass profiling, STAGE_SETS=3 or pushed set 0 (DM_GFX_PUSH_DESC): those keep the classic packets below.
     nrecdiag::pw_note(pipeline.pipeline,&d.entry->definition,p.definition,p.pass,d.pipeline_layout,prim,p.samples,active_colors);   // [ETERNAL nrec] DM_GFX_PIPE_WHY
+    if(nrecdiag::cen_mode)nrecdiag::census(gi!=nullptr,indexed,count,counting,capture.active || provenance_file!=nullptr,ui_uy>0 || ui_vs!=1,dyn_draw,bindings,zero_binding);   // [ETERNAL nrec] DM_GFX_NREC_CENSUS
     bool fat_done=false;
     if(!ob_var && vkrec::fat_on() && !gi && !condr::gpu_would() && !slots[slot_index].prof && !stagesets::ps() && !d.push){   // [P5] DM_GFX_PUSH_DESC draws: the classic path (K_PUSH_DESC)
         VkViewport viewport{};if(!draw_viewport(viewport))return;const VkRect2D sc=draw_scissor();
@@ -12070,7 +12071,7 @@ const char *const keys[]={"DM_GFX_COND_RENDER","DM_GFX_MEMO_GEN","DM_GFX_MEMO_GE
     "DM_GFX_OCC_BATCH",   // [ETERNAL occbatch]
     "DM_GFX_RECXL","DM_GFX_RECXL_ELIM","DM_GFX_RECXL_VERIFY","DM_GFX_RECXL_MAX",   // [ETERNAL recxl]
     "DM_GFX_FCACHE","DM_GFX_FCACHE_VERIFY",   // [ETERNAL fcache]
-    "DM_GFX_PIPE_WHY","DM_GFX_UBHIST","DM_GFX_NREC_UB_RING_MAX",   // [ETERNAL nrec] S0
+    "DM_GFX_PIPE_WHY","DM_GFX_UBHIST","DM_GFX_NREC_UB_RING_MAX","DM_GFX_NREC_CENSUS",   // [ETERNAL nrec] S0
     "DM_GFX_ZC_STRICT",   // [ETERNAL nrec] S2
     "DM_GFX_PIPE_SHADERS",   // [ETERNAL nrec] S1
     "DM_GFX_GUEST_BARRIER","DM_GFX_NREC_INFER"};   // [ETERNAL nrec] S5
@@ -12142,7 +12143,7 @@ void apply(){
         else if(!strncmp(k,"DM_GFX_RECXL",12)){note=recxl::live(k,v.empty()?(!strcmp(k,"DM_GFX_RECXL_ELIM")?3:!strcmp(k,"DM_GFX_RECXL_MAX")?256:0):n);}   // [ETERNAL recxl]
         else if(!strcmp(k,"DM_GFX_FCACHE"))note=fcache::live(n);   // [ETERNAL fcache] the next draws
         else if(!strcmp(k,"DM_GFX_FCACHE_VERIFY"))fcache::live_verify(n);
-        else if(!strcmp(k,"DM_GFX_PIPE_WHY") || !strcmp(k,"DM_GFX_UBHIST") || !strcmp(k,"DM_GFX_NREC_UB_RING_MAX"))note=nrecdiag::live(k,n);   // [ETERNAL nrec] S0
+        else if(!strcmp(k,"DM_GFX_PIPE_WHY") || !strcmp(k,"DM_GFX_UBHIST") || !strcmp(k,"DM_GFX_NREC_UB_RING_MAX") || !strcmp(k,"DM_GFX_NREC_CENSUS"))note=nrecdiag::live(k,n);   // [ETERNAL nrec] S0
         else if(!strcmp(k,"DM_GFX_GUEST_BARRIER")){gbar::mode();gbar::m=int(std::clamp(v.empty()?ctl_num("DM_GFX_GUEST_BARRIER",0):n,0ll,2ll));note=gbar::m>=2?"applied (guest barriers only)":gbar::m?"applied (guest barriers + inference)":"applied (inference only)";}   // [ETERNAL nrec] S5
         else if(!strcmp(k,"DM_GFX_NREC_INFER")){gbar::mode();gbar::infer=n!=0;gbar::told=0;}
         else if(!strcmp(k,"DM_GFX_PIPE_SHADERS"))note=dynall::live(v.empty()?ctl_num("DM_GFX_PIPE_SHADERS",0):n);   // [ETERNAL nrec] S1: the next draws
