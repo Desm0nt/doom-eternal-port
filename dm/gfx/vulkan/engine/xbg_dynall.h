@@ -55,7 +55,7 @@ struct Vals {
 };
 Vals cur; bool cur_ok = false;   // the values of the draw that stored the pipeline memo key last (pipe_memo_dyn): a fast-block hit reuses them
 
-struct Key { VkShaderModule mod[5]; uint32_t stage[5]; uint64_t spec; VkPipelineLayout layout; VkRenderPass pass; uint32_t subpass, samples, ncolor, patch, nstage, pad; };
+struct Key { VkShaderModule mod[5]; uint32_t stage[5]; uint64_t spec; VkPipelineLayout layout; VkRenderPass pass; uint32_t subpass, samples, ncolor, patch, nstage, topo; };   // topo: the topology class (its list topology)
 struct KeyHash { size_t operator()(const Key &k) const { const uint8_t *b = reinterpret_cast<const uint8_t*>(&k); uint64_t h = 1469598103934665603ull; for (size_t i = 0; i < sizeof k; i++) h = (h ^ b[i]) * 1099511628211ull; return size_t(h ^ (h >> 29)); } };
 struct KeyEq { bool operator()(const Key &a, const Key &b) const { return !memcmp(&a, &b, sizeof a); } };
 std::unordered_map<Key, VkPipeline, KeyHash, KeyEq> pipes;
@@ -117,6 +117,12 @@ const char *vals_diff(const Vals &x, const Vals &y) {
     if (x.nvb != y.nvb || x.nva != y.nva || memcmp(x.vb, y.vb, sizeof x.vb) || memcmp(x.va, y.va, sizeof x.va)) return "vi";
     return nullptr; }
 
+// The list topology of a topology's class: the pipeline keeps its class (valid with or without dynamicPrimitiveTopologyUnrestricted), the draw sets the topology.
+inline uint32_t topo_class(VkPrimitiveTopology t) {
+    switch (t) { case VK_PRIMITIVE_TOPOLOGY_POINT_LIST: return VK_PRIMITIVE_TOPOLOGY_POINT_LIST; case VK_PRIMITIVE_TOPOLOGY_LINE_LIST: case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP: return VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+    case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY: case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY: return VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY;
+    case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY: case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY;
+    case VK_PRIMITIVE_TOPOLOGY_PATCH_LIST: return VK_PRIMITIVE_TOPOLOGY_PATCH_LIST; default: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; } }
 Key key_of(const VkGraphicsPipelineCreateInfo &ci) {
     Key k; memset(&k, 0, sizeof k); uint64_t h = 1469598103934665603ull;
     k.nstage = std::min<uint32_t>(ci.stageCount, 5);
@@ -125,7 +131,7 @@ Key key_of(const VkGraphicsPipelineCreateInfo &ci) {
         if (const VkSpecializationInfo *sp = s.pSpecializationInfo) { const uint8_t *d = static_cast<const uint8_t*>(sp->pData); for (size_t j = 0; j < sp->dataSize; j++) h = (h ^ d[j]) * 1099511628211ull;
             for (uint32_t j = 0; j < sp->mapEntryCount; j++) h = (h ^ (uint64_t(sp->pMapEntries[j].constantID) << 32 | sp->pMapEntries[j].offset)) * 1099511628211ull; } }
     k.spec = h; k.layout = ci.layout; k.pass = ci.renderPass; k.subpass = ci.subpass; k.samples = uint32_t(ci.pMultisampleState->rasterizationSamples);
-    k.ncolor = ci.pColorBlendState->attachmentCount; k.patch = ci.pTessellationState ? ci.pTessellationState->patchControlPoints : 0;
+    k.ncolor = ci.pColorBlendState->attachmentCount; k.patch = ci.pTessellationState ? ci.pTessellationState->patchControlPoints : 0; k.topo = topo_class(ci.pInputAssemblyState->topology);
     return k; }
 
 // The dynall pipeline for this create info. pipes is a front map (Key -> pipeline); a miss goes through the engine's pipeline_lookup with the dynall create info
@@ -134,7 +140,7 @@ Key key_of(const VkGraphicsPipelineCreateInfo &ci) {
 void lookup(PipelineLease &out, const VkGraphicsPipelineCreateInfo &ci, XbgPipelineKeyView ldef, XbgPipelineKeyView pdef, bool may_skip, const ImageList *ap) {
     const Key k = key_of(ci); auto f = pipes.find(k); if (f != pipes.end()) { out.pipeline = f->second; return; }
     VkPipelineVertexInputStateCreateInfo vi{ VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
-    VkPipelineInputAssemblyStateCreateInfo ia{ VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO }; ia.topology = k.patch ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST : ci.pInputAssemblyState->topology;   // the class matters only without dynamicPrimitiveTopologyUnrestricted; keeping the first draw's is always valid
+    VkPipelineInputAssemblyStateCreateInfo ia{ VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO }; ia.topology = VkPrimitiveTopology(k.topo);   // the class's list topology (the draw sets its own)
     VkPipelineRasterizationStateCreateInfo rs{ VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO }; rs.polygonMode = VK_POLYGON_MODE_FILL; rs.cullMode = VK_CULL_MODE_NONE; rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE; rs.lineWidth = 1;
     VkPipelineMultisampleStateCreateInfo ms = *ci.pMultisampleState; ms.alphaToCoverageEnable = VK_FALSE;
     VkPipelineDepthStencilStateCreateInfo ds{ VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO }; ds.maxDepthBounds = 1;
