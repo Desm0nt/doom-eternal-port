@@ -743,6 +743,26 @@ int defer_events=0;uint64_t events_deferred=0,event_reads=0;
 std::string last_writer;
 namespace cthread{struct Item;}   // [ETERNAL nx2a] DM_GFX_COMPLETION_THREAD (defined with the writeback code)
 struct PendingWriteback {uint64_t addr,bytes;Buffer buffer;const void *slot;bool viewed=false;std::shared_ptr<cthread::Item> pre={};const void *known=nullptr;};   // pre: [ETERNAL nx2a] the completion thread may copy it first   // viewed: a GPU read was handed out (storage chaining must not write over it)   // known: [ETERNAL zc31] DM_GFX_ZC_STICKY=2: the bytes the GPU will write are known now (a staged replay write): CPU readers of UBO words take them (zcst::overlay)
+// [ETERNAL nrec] S5 of docs/NVN_NATIVE_DRIVER_PLAN_2026-11-05.md: hazards from the guest's barriers, as on the Switch (NVN orders nothing by itself: the game's
+// nvnCommandBufferBarrier ORDER_* / INVALIDATE_* bits are the only ordering). Today (DM_GFX_GUEST_BARRIER=0, default) the guest barriers are dropped and the engine
+// infers hazards itself; =1 honours the guest barriers on top of the inference; =2 (new) honours them and turns the inference off at four places: a sampled /
+// storage image read of an image written since the last full barrier (prepare_read: the render pass break + barrier; layout changes and reads of an attachment of
+// the open pass keep theirs), the bindless "before pass" barrier, the storage barrier at a render pass start (light-flicker rule), and the barriers a dispatch puts
+// before / after itself and before an in-place chained dispatch. The engine's own operations (uploads, copies, readbacks, query copies) keep their barriers.
+// DM_GFX_NREC_INFER=1 (any mode): census of the inference: per site how often it fires (mode 2: would fire) and how often no guest barrier came after the write it
+// orders ("uncovered": the game relied on something else, plan R8); the first 16 uncovered reads go to the log. NVN PERF guestbar. Both live through DM_CTL.
+namespace gbar{
+int m=-1,infer=0;uint64_t guest_seq=0,seen=0,honoured=0,n[4]={},unc[4]={},told=0;   // guest_seq: write_seq at the last guest barrier record (honoured or not)
+enum{I_READ,I_BEFORE_PASS,I_STORAGE_PASS,I_DISPATCH,I_N};
+inline int mode(){if(m<0){m=int(std::clamp(ctl_num("DM_GFX_GUEST_BARRIER",0),0ll,2ll));infer=ctl_num("DM_GFX_NREC_INFER",0)!=0;if(m || infer)xbg_logf("NVN guestbar DM_GFX_GUEST_BARRIER=%d (0 inferred hazards, 1 guest barriers too, 2 guest barriers only) DM_GFX_NREC_INFER=%d (census); live via DM_CTL",m,infer);}return m;}
+inline bool skip(){return mode()>=2;}   // the inference is off
+inline void note(unsigned site,bool uncovered){if(!infer && m<2)return;++n[site];if(uncovered)++unc[site];}
+inline bool keep(unsigned site,bool uncovered){mode();note(site,uncovered);return m<2;}   // an inference site: true = place its barrier
+void report(double f){if(m<=0 && !infer)return;static const char *sn[I_N]={"read","before_pass","storage_pass","dispatch"};
+    char line[600];int at=snprintf(line,sizeof line,"NVN PERF guestbar mode=%d infer=%d per_frame guest=%.1f honoured=%.1f | inferred%s",m,infer,seen/f,honoured/f,m>=2?" (not placed)":"");
+    for(unsigned i=0;i<I_N;i++)at+=snprintf(line+at,sizeof line-at," %s=%.1f(uncovered %.1f)",sn[i],n[i]/f,unc[i]/f);
+    xbg_logf("%s",line);seen=honoured=0;for(auto &x:n)x=0;for(auto &x:unc)x=0;}
+}
 int storage_chain=-1;uint64_t storage_chained=0,storage_merges=0,barriers_avoided=0;int guest_barrier=-1;uint64_t guest_barriers_skipped=0;bool storage_image_draw=false;   // a draw bound a storage image since the last honoured guest barrier
 struct Image;std::vector<Image*> storage_images_bound;void mark_storage_images();
 std::vector<PendingWriteback> pending_writebacks;
@@ -2160,7 +2180,7 @@ namespace bda{void report(double f);}   // [ETERNAL] NVN PERF bda line (DM_GFX_B
 #ifdef DM_GAME_ETERNAL
 namespace bindless{void perf_report(double f);}   // [ETERNAL p3] NVN PERF bindless line
 namespace recxl{void report(double f);}   // [ETERNAL recxl] NVN PERF recxl line
-namespace nrecdiag{void report_impl(double f);}namespace dynall{void report(double f);void clear();}   // [ETERNAL nrec] S0 NVN PERF pipewhy / ubhist lines (xbg_nrec_diag.h)
+namespace nrecdiag{void report_impl(double f);}namespace dynall{void report(double f);void clear();}namespace gbar{void report(double f);}   // [ETERNAL nrec] S0 NVN PERF pipewhy / ubhist lines (xbg_nrec_diag.h)
 #endif
 int snap_trim_mode();int snap_front_mode();extern uint64_t snap_front_early,snap_sub_views,snap_sub_bytes,snap_trim_binds,snap_trim_saved,snap_trim_scans,snap_trim_scan_idx,snap_trim_full;
 extern uint64_t guest_barriers_skipped,storage_chained,storage_merges,barriers_avoided,pro_copies,partial_blocks,partial_bytes,partial_uploads,partial_prologue,gpu_indirect_draws,gpu_indirect_fallbacks,gpu_indirect_cpu;   // texture checks through the dirty tracker (get_image)
@@ -2251,6 +2271,7 @@ void perf_frame(){
     recxl::report(f);   // [ETERNAL recxl] DM_GFX_RECXL
     nrecdiag::report_impl(f);   // [ETERNAL nrec] DM_GFX_PIPE_WHY / DM_GFX_UBHIST
     dynall::report(f);   // [ETERNAL nrec] DM_GFX_PIPE_SHADERS
+    gbar::report(f);   // [ETERNAL nrec] DM_GFX_GUEST_BARRIER / DM_GFX_NREC_INFER
     fcache::report(f);   // [ETERNAL fcache] DM_GFX_FCACHE
     descfast::report(f,tf);   // [P5] DM_GFX_DESC_FAST
     pushd::report(f);   // [P5] DM_GFX_PUSH_DESC
@@ -3901,6 +3922,9 @@ void prepare_read(Image &im,VkCommandBuffer cmd,int storage=-1){
         // mode 2 falls through to the pass break once this pass has written depth (see depth_feedback_mode).
         if(!(open_pass.depth_written && depth_feedback_mode()==2)){++depth_feedback_reads;gsync::cur_veto=true;return;}
         static unsigned n=0;if(n++<16)xbg_logf("NVN depth-feedback break (DM_GFX_DEPTH_FEEDBACK=2) serial=%llu fmt=%#x %ux%u frame=%llu",(unsigned long long)im.source.serial,im.source.d.format,im.width,im.height,(unsigned long long)stats.presents.load());}
+    if(written && !in_open && im.layout==VK_IMAGE_LAYOUT_GENERAL){const bool unc=im.last_write>gbar::guest_seq || (!as_storage && im.storage_write>gbar::guest_seq);   // [ETERNAL nrec] DM_GFX_GUEST_BARRIER=2 / DM_GFX_NREC_INFER
+        if(unc && (gbar::infer || gbar::m>=2) && gbar::told<16){++gbar::told;xbg_logf("NVN guestbar uncovered read #%llu: serial=%llu fmt=%#x %ux%u as_storage=%d last_write=%llu storage_write=%llu guest_seq=%llu op=%u",(unsigned long long)gbar::told,(unsigned long long)im.source.serial,im.source.d.format,im.width,im.height,int(as_storage),(unsigned long long)im.last_write,(unsigned long long)im.storage_write,(unsigned long long)gbar::guest_seq,cur_op);}
+        if(!gbar::keep(gbar::I_READ,unc))return;}
     if(im.layout!=VK_IMAGE_LAYOUT_GENERAL || written || in_open){
         if(open_pass.cmd){unsigned why=(im.layout!=VK_IMAGE_LAYOUT_GENERAL)|written<<1|in_open<<2;++read_break_why[why&7];
             read_break_log(why,im,in_open);}
@@ -8626,7 +8650,7 @@ void reset_residency(){last_sync_stamp=0;scan_ok.clear();scan_would.clear();scan
     sub_made=0;sub_made_bytes=0;want_room=0;scanned.clear();eval_cache.clear();}
 // Before a draw that reads the pools begins a new render pass: the shader may sample anything written so far, so order every
 // write since the last full barrier before it (the per-texture read breaks of descriptors_build cannot know which it reads).
-void before_pass(VkCommandBuffer cmd){if(write_seq>barrier_seq)full_barrier(cmd);}
+void before_pass(VkCommandBuffer cmd){if(write_seq>barrier_seq && gbar::keep(gbar::I_BEFORE_PASS,write_seq>gbar::guest_seq))full_barrier(cmd);}   // [ETERNAL nrec] gbar: DM_GFX_GUEST_BARRIER=2 leaves it to the guest
 // [ETERNAL p3] NVN PERF bindless, per frame of the window: the bindless CPU work (sync runs / skips, the time of the syncs' walks + replays, of the
 // per-frame content recheck, of the event drain, of request() evaluations and of the feedback read), descriptor writes, table-scan words, and the
 // feedback (bitmap words / ids seen, ids asked for because they had no image / to refresh a resident one, ids not registered), instrumented modules.
@@ -9589,7 +9613,7 @@ void lrz_touch_before(const Pass &p,VkCommandBuffer cmd){
     if(lrz_prev_serial && lrz_prev_serial!=dim->source.serial){auto it=images.find(lrz_prev_serial);if(it!=images.end() && lrz_touch_image(*it->second,cmd))++lrz_touches;}
     lrz_prev_serial=dim->source.serial;
 }
-void begin_pass(Pass &p,Commands &c){flk::on_pass(p.width,p.height);if(flk::barrier>0 && storage_unbarriered){full_barrier(c.command);++flk::flushes;}lrz_touch_before(p,c.command);gsync::lean_pre(p,c.command);gsync::on_begin(p.framebuffer,p.width,p.height);pass_prof_begin(p,c.command);VkRenderPassBeginInfo b{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};b.renderPass=p.pass;b.framebuffer=p.framebuffer;b.renderArea.extent={p.width,p.height};vkrec::CmdBeginRenderPass(c.command,&b,VK_SUBPASS_CONTENTS_INLINE);}
+void begin_pass(Pass &p,Commands &c){flk::on_pass(p.width,p.height);if(flk::barrier>0 && storage_unbarriered && gbar::keep(gbar::I_STORAGE_PASS,write_seq>gbar::guest_seq)){full_barrier(c.command);++flk::flushes;}lrz_touch_before(p,c.command);gsync::lean_pre(p,c.command);gsync::on_begin(p.framebuffer,p.width,p.height);pass_prof_begin(p,c.command);VkRenderPassBeginInfo b{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};b.renderPass=p.pass;b.framebuffer=p.framebuffer;b.renderArea.extent={p.width,p.height};vkrec::CmdBeginRenderPass(c.command,&b,VK_SUBPASS_CONTENTS_INLINE);}
 // [ETERNAL gpu-ports, from DOOM 2016 r3] DM_GFX_LAZY_CLEAR. lazy_clear_open records the pass instead of beginning it; the clears of the whole framebuffer that
 // follow collect in lzc (later ones of the same aspect replace earlier ones, as they would overwrite them). The next draw in that pass (draw() matched open_pass, so
 // nothing read or wrote the attachments in between: every other use ends the open pass) begins it through a twin render pass with loadOp / stencilLoadOp CLEAR on
@@ -9608,7 +9632,7 @@ void lazy_clear_add(const VkClearAttachment &a){
     lzc.clears.push_back(a);if(lzc.clears.size()>1)++gp_lazy_appended;}
 void lazy_clear_flush(){   // the former recording: begin the pass with its load ops, then the clears
     lazy_pending=false;VkCommandBuffer cmd=open_pass.cmd;
-    flk::on_pass(lzc.pass.width,lzc.pass.height);if(flk::barrier>0 && storage_unbarriered){full_barrier(cmd);++flk::flushes;}lrz_touch_before(lzc.pass,cmd);gsync::lean_pre(lzc.pass,cmd);gsync::on_begin(lzc.pass.framebuffer,lzc.pass.width,lzc.pass.height);pass_prof_begin(lzc.pass,cmd);VkRenderPassBeginInfo b{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};b.renderPass=lzc.pass.pass;b.framebuffer=lzc.pass.framebuffer;b.renderArea.extent={lzc.pass.width,lzc.pass.height};vkrec::CmdBeginRenderPass(cmd,&b,VK_SUBPASS_CONTENTS_INLINE);
+    flk::on_pass(lzc.pass.width,lzc.pass.height);if(flk::barrier>0 && storage_unbarriered && gbar::keep(gbar::I_STORAGE_PASS,write_seq>gbar::guest_seq)){full_barrier(cmd);++flk::flushes;}lrz_touch_before(lzc.pass,cmd);gsync::lean_pre(lzc.pass,cmd);gsync::on_begin(lzc.pass.framebuffer,lzc.pass.width,lzc.pass.height);pass_prof_begin(lzc.pass,cmd);VkRenderPassBeginInfo b{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};b.renderPass=lzc.pass.pass;b.framebuffer=lzc.pass.framebuffer;b.renderArea.extent={lzc.pass.width,lzc.pass.height};vkrec::CmdBeginRenderPass(cmd,&b,VK_SUBPASS_CONTENTS_INLINE);
     VkClearRect r{{{0,0},{lzc.pass.width,lzc.pass.height}},0,1};if(r.rect.extent.width && r.rect.extent.height)for(auto &a:lzc.clears){vkrec::CmdClearAttachments(cmd,1,&a,1,&r);++gp_clear_att;if(a.aspectMask&VK_IMAGE_ASPECT_DEPTH_BIT)++gsync::clear_att_depth;}
     ++gp_lazy_flushed;}
 VkRenderPass lazy_twin(VkRenderPass base,uint32_t mask){
@@ -9631,7 +9655,7 @@ void lazy_clear_begin(Pass &p,VkCommandBuffer cmd){
         else{if(a.aspectMask&VK_IMAGE_ASPECT_DEPTH_BIT)values[k].depthStencil.depth=a.clearValue.depthStencil.depth;if(a.aspectMask&VK_IMAGE_ASPECT_STENCIL_BIT)values[k].depthStencil.stencil=a.clearValue.depthStencil.stencil;}}
     VkRenderPass twin=ok?lazy_twin(lzc.pass.pass,mask):VK_NULL_HANDLE;
     if(!twin){lazy_clear_flush();return;}
-    lazy_pending=false;flk::on_pass(p.width,p.height);if(flk::barrier>0 && storage_unbarriered){full_barrier(cmd);++flk::flushes;}lrz_touch_before(p,cmd);gsync::lean_pre(p,cmd);gsync::on_begin(p.framebuffer,p.width,p.height);pass_prof_begin(p,cmd);VkRenderPassBeginInfo b{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};b.renderPass=twin;b.framebuffer=p.framebuffer;b.renderArea.extent={p.width,p.height};b.clearValueCount=n;b.pClearValues=values;
+    lazy_pending=false;flk::on_pass(p.width,p.height);if(flk::barrier>0 && storage_unbarriered && gbar::keep(gbar::I_STORAGE_PASS,write_seq>gbar::guest_seq)){full_barrier(cmd);++flk::flushes;}lrz_touch_before(p,cmd);gsync::lean_pre(p,cmd);gsync::on_begin(p.framebuffer,p.width,p.height);pass_prof_begin(p,cmd);VkRenderPassBeginInfo b{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};b.renderPass=twin;b.framebuffer=p.framebuffer;b.renderArea.extent={p.width,p.height};b.clearValueCount=n;b.pClearValues=values;
     vkrec::CmdBeginRenderPass(cmd,&b,VK_SUBPASS_CONTENTS_INLINE);++gp_lazy_folded;}
 // [ETERNAL] DM_GFX_HOLES_FIX (bit mask, default 0 = off; level holes, walls / floor missing from the shading passes): bit 1 = the
 // polygon-offset enable of NVN is a per-primitive-class mask (POINT 1 / LINE 2 / FILL 4); the translation turned depth bias on for
@@ -10826,7 +10850,7 @@ bool dispatch_buffers_only(const Shader &sh){for(const auto &b:sh.bindings)if(b.
 void dispatch(const p_dispatch &p){
     resolve_pending_prog();   // [ETERNAL async] a dispatch is never left out (it writes memory later work reads): a pending program loads now
     if(missing_program){if(!(missing_program_skips++&(missing_program_skips-1)))xbg_logf("draws/dispatches skipped for missing shader bundles: %llu",(unsigned long long)missing_program_skips);return;}
-    flk::init();if(flk::diag)++flk::disp;if(storage_unbarriered){if(flk::diag)++flk::disp_unbar;if(flk::barrier>0){end_open_pass();full_barrier(slots[slot_index].cmd);++flk::flushes;}}   // [ETERNAL light-flicker]
+    flk::init();if(flk::diag)++flk::disp;if(storage_unbarriered){if(flk::diag)++flk::disp_unbar;if(flk::barrier>0 && gbar::keep(gbar::I_DISPATCH,write_seq>gbar::guest_seq)){end_open_pass();full_barrier(slots[slot_index].cmd);++flk::flushes;}}   // [ETERNAL light-flicker]
     preflight_cpu_reads();
     INDLOGK(4,"NVN IND dispatch cs=%.16s %dx%dx%d indirect=%d",state.shader[5]?state.shader[5]->key.c_str():"-",p.x,p.y,p.z,dispatch_indirect!=nullptr);
     if(draw_log_fp)fprintf(draw_log_fp,"DISPATCH %u cs=%s %dx%dx%d\n",draw_log_n++,state.shader[5]?state.shader[5]->key.c_str():"-",p.x,p.y,p.z);CPU_SCOPE(Dispatch);provenance_log("DISPATCH shader=%s",state.shader[5]?state.shader[5]->key.c_str():"null");need(state.shader[5],"Dispatch has no genuine compute shader");need(p.x>=0 && p.y>=0 && p.z>=0,"Negative compute dispatch");if(!p.x||!p.y||!p.z)return;if(pipeguard::skipped(state.shader[5]->key))return;if(skipk::any && skipk::hit(shader_k64(state.shader[5]),5)){++skipk::dispatches;return;}   /* [ETERNAL nx2b] DM_GFX_SKIP_KEYS */need(uint32_t(p.x)<=properties.limits.maxComputeWorkGroupCount[0] && uint32_t(p.y)<=properties.limits.maxComputeWorkGroupCount[1] && uint32_t(p.z)<=properties.limits.maxComputeWorkGroupCount[2],"Compute dispatch exceeds device limit");
@@ -10846,11 +10870,12 @@ void dispatch(const p_dispatch &p){
     const int lazy_mode=dispatch_lazy_mode();const bool storage_image_cs=!dispatch_buffers_only(*state.shader[5]);
     const bool lazy=lazy_mode>=2 && !capture_compute && !capture.active && !dispatch_indirect && !storage_image_cs;const uint64_t chained0=storage_chained;
     const bool run_excluded=capture_compute || capture.active || dispatch_indirect;const bool run_skip=gsync::dispatch_pre(run_excluded);   // [ETERNAL gpu] DM_GFX_DISPATCH_RUNS
-    Commands c(false,__builtin_LINE(),lazy || run_skip);Descriptors &d=descriptors_stable(c,true);
+    const bool gb_lazy=!lazy && !run_skip && gbar::skip() && !capture_compute && !capture.active;if(!lazy && !run_skip)gbar::note(gbar::I_DISPATCH,write_seq>gbar::guest_seq);   // [ETERNAL nrec] DM_GFX_GUEST_BARRIER=2: the dispatch's own barriers go (the pass still ends)
+    Commands c(false,__builtin_LINE(),lazy || run_skip || gb_lazy);Descriptors &d=descriptors_stable(c,true);
 #ifdef DM_GAME_ETERNAL
     {VkCommandBuffer now=recording_slot().cmd;if(now!=c.command){static unsigned n=0;if(n++<8)xbg_logf("NVN dispatch: descriptors() ended the submission (cb %p -> %p); recording into the new one",(void*)c.command,(void*)now);c.command=now;full_barrier(c.command);}}
 #endif
-    if(lazy){if(storage_chained!=chained0 && storage_unbarriered){full_barrier(c.command);++disp_lazy_chain;}else ++disp_lazy;}   // an in-place chain reads the previous dispatch's output: that barrier stays
+    if(lazy){if(storage_chained!=chained0 && storage_unbarriered && gbar::keep(gbar::I_DISPATCH,write_seq>gbar::guest_seq)){full_barrier(c.command);++disp_lazy_chain;}else ++disp_lazy;}   // an in-place chain reads the previous dispatch's output: that barrier stays
     if(capture_compute){capture_compute_collect_buffers=false;capture.active=true;}
 VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};ci.stage={VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};ci.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;ci.stage.module=state.shader[5]->module;ci.stage.pName="main";ci.layout=d.pipeline_layout;PipelineLease pipeline;{CPU_SCOPE(Pipeline);XbgPipelineKey key;bool cacheable=xbg_compute_pipeline_key(key,ci,d.entry->definition.view());pipeline_lookup(pipeline,key,cacheable,nullptr,&ci);}if(!pipeline.pipeline){if(run_skip)gsync::post_pending=true;c.finish();if(capture_compute){capture_log("SKIP phase=dispatch reason=pipeline-unavailable");capture.active=false;}return;}
     ComputeCapture capture_batch;
@@ -11580,7 +11605,7 @@ void execute_op(const uint32_t op,const uint8_t *p,const size_t n,unsigned depth
         // reloads the whole render target. The engine orders hazards itself (images: last_write/barrier_seq in prepare_read;
         // buffers: pending GPU results through pending_view and the lazy storage barrier), so the guest barrier is redundant
         // there. DM_GFX_GUEST_BARRIER=1 honours it again.
-        case OP_BARRIER:{gsync::guest_seen=true;if(guest_barrier<0){const char *e=getenv("DM_GFX_GUEST_BARRIER");guest_barrier=e?atoi(e)!=0:0;}if(!guest_barrier && !capture.active && !storage_image_draw){++guest_barriers_skipped;break;}storage_image_draw=false;Commands c;if(ab_off("barrier3")){VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};b.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT;b.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;vkrec::CmdPipelineBarrier(c.command,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,1,&b,0,nullptr,0,nullptr);c.finish();}break;}
+        case OP_BARRIER:{gsync::guest_seen=true;guest_barrier=gbar::mode()!=0;gbar::guest_seq=write_seq;++gbar::seen;   /* [ETERNAL nrec] gbar: live mode; the writes so far are ordered by the guest */if(!guest_barrier && !capture.active && !storage_image_draw){++guest_barriers_skipped;break;}++gbar::honoured;storage_image_draw=false;Commands c;if(ab_off("barrier3")){VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};b.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT;b.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;vkrec::CmdPipelineBarrier(c.command,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,1,&b,0,nullptr,0,nullptr);c.finish();}break;}
         case OP_SET_TEX_POOL:{auto a=payload<p_set_pool>(p,n);need(a.pool,"Null texture pool");state.texture_pool=*a.pool;
 #ifdef DM_GAME_ETERNAL
             {static std::set<std::pair<uintptr_t,int32_t>> seen;if(seen.size()<16 && seen.insert({uintptr_t(a.pool->pool?a.pool->pool->mem:nullptr)+uintptr_t(a.pool->off),a.pool->n}).second)
@@ -12047,7 +12072,8 @@ const char *const keys[]={"DM_GFX_COND_RENDER","DM_GFX_MEMO_GEN","DM_GFX_MEMO_GE
     "DM_GFX_FCACHE","DM_GFX_FCACHE_VERIFY",   // [ETERNAL fcache]
     "DM_GFX_PIPE_WHY","DM_GFX_UBHIST","DM_GFX_NREC_UB_RING_MAX",   // [ETERNAL nrec] S0
     "DM_GFX_ZC_STRICT",   // [ETERNAL nrec] S2
-    "DM_GFX_PIPE_SHADERS"};   // [ETERNAL nrec] S1
+    "DM_GFX_PIPE_SHADERS",   // [ETERNAL nrec] S1
+    "DM_GFX_GUEST_BARRIER","DM_GFX_NREC_INFER"};   // [ETERNAL nrec] S5
 constexpr size_t NK=sizeof keys/sizeof keys[0];std::string last[NK];std::atomic<bool> want_state{false};
 void loop(){
     pthread_setname_np(pthread_self(),"dm-ctl");long off=0;char line[1100];
@@ -12117,6 +12143,8 @@ void apply(){
         else if(!strcmp(k,"DM_GFX_FCACHE"))note=fcache::live(n);   // [ETERNAL fcache] the next draws
         else if(!strcmp(k,"DM_GFX_FCACHE_VERIFY"))fcache::live_verify(n);
         else if(!strcmp(k,"DM_GFX_PIPE_WHY") || !strcmp(k,"DM_GFX_UBHIST") || !strcmp(k,"DM_GFX_NREC_UB_RING_MAX"))note=nrecdiag::live(k,n);   // [ETERNAL nrec] S0
+        else if(!strcmp(k,"DM_GFX_GUEST_BARRIER")){gbar::mode();gbar::m=int(std::clamp(v.empty()?ctl_num("DM_GFX_GUEST_BARRIER",0):n,0ll,2ll));note=gbar::m>=2?"applied (guest barriers only)":gbar::m?"applied (guest barriers + inference)":"applied (inference only)";}   // [ETERNAL nrec] S5
+        else if(!strcmp(k,"DM_GFX_NREC_INFER")){gbar::mode();gbar::infer=n!=0;gbar::told=0;}
         else if(!strcmp(k,"DM_GFX_PIPE_SHADERS"))note=dynall::live(v.empty()?ctl_num("DM_GFX_PIPE_SHADERS",0):n);   // [ETERNAL nrec] S1: the next draws
         else if(!strcmp(k,"DM_GFX_ZC_STRICT")){zc::strict_mode();zc::strict=int(std::clamp(n,0ll,2ll));zc::strict_told=0;}   // [ETERNAL nrec] S2: the next copies
         else if(!strcmp(k,"DM_GFX_OCC_COPY_WFI")){occ::config();occ::copy_wfi=v.empty()?-1:int(std::clamp(n,-1ll,1ll));note=occ::copy_drain()?"applied (on)":"applied (off)";}   // [ETERNAL occ] the next slot's copies
