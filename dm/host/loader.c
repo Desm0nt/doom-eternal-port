@@ -418,6 +418,72 @@ static uint8_t *slurp(const char *path, size_t *n) {
     close(fd); *n = st.st_size; return p;
 }
 
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL gamepatch] DM_GAME_PATCH=<name>[,<name>...] (or "all"): load-time word patches of the game's own code, applied to the RW copy
+// of main just before its text is sealed (map_image below), so an A/B needs only a dm/env line and a restart, no new patched.bin.
+// Every word's original is checked first (the tables are for update v983040 main, build id 3aaa4d3e5a1a0f88...); one mismatch skips
+// that whole patch with a log, so another build or a conflicting patch_nso.py cut can never leave half a patch behind.
+//   fwd_direct  idTech 7 GPU triangle culling (docs/GAMEPATCH_2026-11-05.md): the depth pre-pass draws each packet inside
+//               ResetCounter / ReportCounter(SAMPLES_PASSED) through a culling geometry shader that writes a compacted index list and a
+//               DrawElementsIndirect record; the shading passes then draw the packet with RB_DrawElementsIndirect_A under
+//               SetRenderEnableConditional on that report. The engine already runs the pre-pass without the GS (DM_GFX_GSCULL_BYPASS 3)
+//               and turns the indirect draws back into draws of the surface's own index list through a per-record map, falling back to
+//               a real indirect draw of records nobody writes when the map misses ("GS-cull bypass miss": the object is lost that frame).
+//               This patch makes the game ask for that directly: RB_DrawModelSurfaces's six RB_DrawElementsIndirect_A sites (main+0x334d394,
+//               ...) call RB_DrawElements_B with the three indirect arguments (record buffer, record offset, count buffer) zeroed, exactly
+//               as its own non-culled branch does; the conditional before them stays, so DM_GFX_COND_RENDER 2/3 still skip the hidden
+//               packets on the CPU. RB_DrawElementsIndirect_A has no other caller in the binary. With it the engine's record map is
+//               idle (DM_GFX_GSCULL_BYPASS picks 4 by default then: GS dropped, no records).
+typedef struct { uint64_t off; uint32_t old, new; } gp_word_t;
+typedef struct { const char *name; const gp_word_t *w; unsigned n; const char *why; } gp_patch_t;
+static const gp_word_t gp_fwd_direct[] = {   // per site: str x8,[sp,#0x10] / str w28|w26,[sp,#8] / str x9,[sp] -> xzr/wzr stores; bl 0x328b898 -> bl 0x328b0d0
+    {0x334d388, 0xf9000be8, 0xf9000bff}, {0x334d38c, 0xb9000bfc, 0xb9000bff}, {0x334d390, 0xf90003e9, 0xf90003ff}, {0x334d394, 0x97fcf941, 0x97fcf74f},
+    {0x334d7e8, 0xf9000be8, 0xf9000bff}, {0x334d7ec, 0xb9000bfa, 0xb9000bff}, {0x334d7f0, 0xf90003e9, 0xf90003ff}, {0x334d7f4, 0x97fcf829, 0x97fcf637},
+    {0x334db1c, 0xf9000be8, 0xf9000bff}, {0x334db20, 0xb9000bfa, 0xb9000bff}, {0x334db24, 0xf90003e9, 0xf90003ff}, {0x334db28, 0x97fcf75c, 0x97fcf56a},
+    {0x334ddec, 0xf9000be8, 0xf9000bff}, {0x334ddf0, 0xb9000bfa, 0xb9000bff}, {0x334ddf4, 0xf90003e9, 0xf90003ff}, {0x334ddf8, 0x97fcf6a8, 0x97fcf4b6},
+    {0x334e0e8, 0xf9000be8, 0xf9000bff}, {0x334e0ec, 0xb9000bfa, 0xb9000bff}, {0x334e0f0, 0xf90003e9, 0xf90003ff}, {0x334e0f4, 0x97fcf5e9, 0x97fcf3f7},
+    {0x334e5ac, 0xf9000be8, 0xf9000bff}, {0x334e5b0, 0xb9000bfa, 0xb9000bff}, {0x334e5b4, 0xf90003e9, 0xf90003ff}, {0x334e5b8, 0x97fcf4b8, 0x97fcf2c6},
+};
+static const gp_patch_t gp_patches[] = {
+    {"fwd_direct", gp_fwd_direct, sizeof gp_fwd_direct / sizeof gp_fwd_direct[0], "RB_DrawModelSurfaces: culled packets drawn with RB_DrawElements_B (full index list) under the conditional, not RB_DrawElementsIndirect_A"},
+};
+static int gp_wanted(const char *list, const char *name) {
+    if (!list) return 0;
+    if (!strcmp(list, "all") || !strcmp(list, "1")) return 1;
+    size_t n = strlen(name);
+    for (const char *p = list; *p; ) {
+        const char *e = strchr(p, ','); size_t l = e ? (size_t)(e - p) : strlen(p);
+        if (l == n && !strncmp(p, name, n)) return 1;
+        if (!e) break; p = e + 1;
+    }
+    return 0;
+}
+// Called on the RW copy of the image (text not yet sealed); only main carries game code we patch.
+static void apply_game_patches(module_t *m) {
+    const char *list = getenv("DM_GAME_PATCH");
+    if (!list || !*list || *list == '0' || strcmp(m->name, "main")) return;
+    for (unsigned i = 0; i < sizeof gp_patches / sizeof gp_patches[0]; i++) {
+        const gp_patch_t *g = &gp_patches[i];
+        if (!gp_wanted(list, g->name)) continue;
+        unsigned bad = 0;
+        for (unsigned k = 0; k < g->n; k++) {
+            uint32_t cur; if (g->w[k].off + 4 > m->text_end) { bad++; continue; }
+            memcpy(&cur, m->base + g->w[k].off, 4);
+            if (cur != g->w[k].old && cur != g->w[k].new) { if (bad < 3) LOG("【红】[gamepatch] %s: main+%#llx holds %08x, expected %08x: other build or a conflicting cut, patch skipped", g->name, (unsigned long long)g->w[k].off, cur, g->w[k].old); bad++; }
+        }
+        if (bad) continue;
+        for (unsigned k = 0; k < g->n; k++) memcpy(m->base + g->w[k].off, &g->w[k].new, 4);
+        LOG("[gamepatch] %s: %u words patched (%s)", g->name, g->n, g->why);
+    }
+    for (const char *p = list; *p; ) {   // names nobody knows: say so instead of silently doing nothing
+        const char *e = strchr(p, ','); size_t l = e ? (size_t)(e - p) : strlen(p); int known = (l == 3 && !strncmp(p, "all", 3)) || (l == 1 && *p == '1');
+        for (unsigned i = 0; i < sizeof gp_patches / sizeof gp_patches[0] && !known; i++) known = strlen(gp_patches[i].name) == l && !strncmp(p, gp_patches[i].name, l);
+        if (!known) LOG("【红】[gamepatch] DM_GAME_PATCH names an unknown patch: %.*s", (int)l, p);
+        if (!e) break; p = e + 1;
+    }
+}
+#endif
+
 // 拷入匿名页后立即封代码区（页 16 KB）：[0, text_end) 与补丁区只读+执行，此后对代码区的任何写入都会当场崩；
 // 之间（ro 与 data 同页只能一起）可写
 // Seal the code area immediately after copying into anonymous pages (16 KB pages): [0, text_end) and the patch area are read-only+execute, and from then on any write to the code area crashes on the spot;
@@ -431,7 +497,11 @@ static void map_image(module_t *m, const char *dir) {
     uint8_t *map = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (map == MAP_FAILED) die("%s mmap", m->name);
     m->base = map + pre; m->size = total - pre;
-    memcpy(map, raw, sz); free(raw); install_key_page(m);
+    memcpy(map, raw, sz); free(raw);
+#ifdef DM_GAME_ETERNAL
+    apply_game_patches(m);   // [ETERNAL gamepatch] DM_GAME_PATCH, before the text is sealed
+#endif
+    install_key_page(m);
     uint64_t rx = (m->text_end + 0x3FFF) & ~0x3FFFull;
     if (mprotect(m->base, rx, PROT_READ | PROT_EXEC)) die("%s mprotect text", m->name);
     if (pre) { if (mprotect(map, pre, PROT_READ | PROT_EXEC)) die("%s mprotect patch", m->name); }

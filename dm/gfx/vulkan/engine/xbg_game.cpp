@@ -10105,13 +10105,18 @@ std::unordered_map<uint64_t,std::vector<GsBypassRec>> gs_bypass_more;   // [ETER
 // holes 30.10: floors / walls missing from the pre-pass depth, so the shading passes' EQUAL test dropped them too).
 // [ETERNAL] Compiled-in default 3 for Eternal (the audit 02.11: every culling GS in the pack is a pure filter and mode 3 pairs 97-98% of the
 // draws, without it 45-55% of the level holes stay); DM_GFX_GSCULL_BYPASS=0 still turns it off. Other games keep 0.
+// [ETERNAL gamepatch] Mode 4 = mode 3 without the record map: the GS is dropped from the pre-pass draws, but no pre-pass record is kept and no
+// indirect draw is rewritten. For DM_GAME_PATCH=fwd_direct (loader.c: the game's shading passes call RB_DrawElements_B themselves, so no
+// indexed indirect draw of a culling record is ever recorded), where the map's ~2100 inserts a frame would be dead work; it is the default
+// then. Any indexed indirect draw that still arrives in mode 4 runs as recorded (its record is never written once the GS is gone), so a
+// stray one shows as a missing object: NVN PERF holes counts them (bypass miss stays 0 by construction).
 inline int gs_bypass_mode(){static const int m=[]{const char *e=getenv("DM_GFX_GSCULL_BYPASS");
 #ifdef DM_GAME_ETERNAL
-    const int def=3;
+    const char *gp=getenv("DM_GAME_PATCH");const bool fwd=gp && (strstr(gp,"fwd_direct") || !strcmp(gp,"all") || !strcmp(gp,"1"));const int def=fwd?4:3;
 #else
     const int def=0;
 #endif
-    const int v=e?atoi(e):def;xbg_logf("NVN DM_GFX_GSCULL_BYPASS=%d (%s): %s",v,e?"env":"default",v?(v>=2?"shading passes draw the pre-pass index lists; depth-only pre-pass draws run without the culling GS":"shading passes draw the pre-pass index lists"):"off");return v;}();return m;}
+    const int v=e?atoi(e):def;xbg_logf("NVN DM_GFX_GSCULL_BYPASS=%d (%s): %s",v,e?"env":"default",v?(v>=4?"depth-only pre-pass draws run without the culling GS; no record map (DM_GAME_PATCH fwd_direct draws the shading passes directly)":v>=2?"shading passes draw the pre-pass index lists; depth-only pre-pass draws run without the culling GS":"shading passes draw the pre-pass index lists"):"off");return v;}();return m;}
 // [ETERNAL] DM_GFX_BYPASS_STRICT (default 1; 0 = the former behaviour): a bypass record from an earlier present is a miss, not a hit. The
 // record address is a slot in the game's storage buffer, which belongs to another object once the frame has moved on (the audit saw no
 // stale hit: this only guards it). Records are also dropped when a memory pool is deleted (level unload), applied at the next frame.
@@ -10125,7 +10130,7 @@ void gs_bypass_note_miss(bool stale,uint64_t record,const Shader *vs,const Shade
     if(m.frame!=fr){if(m.n && (m.logged<8 || fr>=m.last+300)){++m.logged;m.last=fr;xbg_logf("NVN GS-cull bypass miss: vs/ps %s: %llu indexed indirect draws in frame %llu without a usable pre-pass record (%llu stale), %llu so far, e.g. record %#llx (%llu hits, %llu records)",k.c_str(),(unsigned long long)m.n,(unsigned long long)m.frame,(unsigned long long)m.stale,(unsigned long long)m.total,(unsigned long long)m.rec,(unsigned long long)gs_bypass_hits,(unsigned long long)gs_bypass_records);}
         m.frame=fr;m.n=m.stale=0;m.rec=record;}
     ++m.n;++m.total;if(stale)++m.stale;}
-inline bool gs_bypass_on(){return gs_bypass_mode()>0;}
+inline bool gs_bypass_on(){const int m=gs_bypass_mode();return m>0 && m<4;}   // [ETERNAL gamepatch] mode 4: GS dropped (gs_bypass_mode()>=2 below), records and indirect rewrites off
 // [ETERNAL occbatch] DM_GFX_OCC_BATCH (default 0, live through DM_CTL): counted draws without occlusion queries.
 // What Eternal counts (RE, docs/ETERNAL_CVARS_PERF_2026-11-04.md §2.2): GPU triangle culling. main+0x3313f20 draws every surface packet of
 // the depth pre-pass (prezdraw rpf_gscull: VS 2d648f247a14270d / 5849e49d0ed6efc3 / b68ff29651e9067c ..., no PS, depth written, culling GS
@@ -10289,8 +10294,8 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
             state.rt.n && state.rt.color[0]?(unsigned long long)state.rt.color[0]->serial:0ull,state.rt.n,(unsigned long long)u.address,(unsigned long long)u.size,uw.c_str(),
             (unsigned long long)s0.address,(unsigned long long)s0.size,(unsigned long long)s1.address,(unsigned long long)s1.size,obj,state.shader[3] && s0.address?indlog_words(at,5).c_str():"-",
             state.shader[3] && s0.address?int(overlaps_pending(at,20)):-1);}
-    if(gs_bypass_on() && !gi && indexed && state.shader[3] && gscull_key_of(state.shader[3])){const NVNbufferRange &u=state.ub[2][1],&s0=state.sb[2][0];
-        if(u.address && s0.address && u.size>=8){const uint32_t obj=reinterpret_cast<const uint32_t*>(uintptr_t(u.address))[1]&16383u;
+    if(gs_bypass_mode()>0 && !gi && indexed && state.shader[3] && gscull_key_of(state.shader[3])){const NVNbufferRange &u=state.ub[2][1],&s0=state.sb[2][0];   // [ETERNAL gamepatch] mode 4: GS drop below, no record
+        if(gs_bypass_on() && u.address && s0.address && u.size>=8){const uint32_t obj=reinterpret_cast<const uint32_t*>(uintptr_t(u.address))[1]&16383u;
             {const uint64_t fr=stats.presents.load();if(fr!=gs_bypass_frame){if(gs_bypass_clear_req.exchange(false) || gs_bypass.size()>65536){gs_bypass.clear();gs_bypass_more.clear();}gs_bypass_frame=fr;}}   // frame boundary: apply a pending unload clear
             const uint64_t slot=s0.address+uint64_t(obj)*20,rec_now=stats.presents.load(),dser=state.rt.depth?state.rt.depth->serial:0;GsBypassRec &r=gs_bypass[slot];
             /* [ETERNAL fix2/holes] a slot written twice in one frame: the second list replaces the first (NVN PERF holes bypass_overwrite / diff); DM_GFX_HOLES_FIX 0x8 keeps the older distinct ones */
