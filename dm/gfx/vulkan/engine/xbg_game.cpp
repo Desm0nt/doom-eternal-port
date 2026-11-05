@@ -2180,7 +2180,7 @@ namespace bda{void report(double f);}   // [ETERNAL] NVN PERF bda line (DM_GFX_B
 #ifdef DM_GAME_ETERNAL
 namespace bindless{void perf_report(double f);}   // [ETERNAL p3] NVN PERF bindless line
 namespace recxl{void report(double f);}   // [ETERNAL recxl] NVN PERF recxl line
-namespace nrecdiag{void report_impl(double f);}namespace dynall{void report(double f);void clear();void forget(VkPipeline p);}namespace gbar{void report(double f);}   // [ETERNAL nrec] S0 NVN PERF pipewhy / ubhist lines (xbg_nrec_diag.h)
+namespace nrecdiag{void report_impl(double f);}namespace dynall{void report(double f);void clear();void forget(VkPipeline p);}namespace bindless{namespace heapguard{void report(double f);}}namespace gbar{void report(double f);}   // [ETERNAL nrec] S0 NVN PERF pipewhy / ubhist lines (xbg_nrec_diag.h)
 #endif
 int snap_trim_mode();int snap_front_mode();extern uint64_t snap_front_early,snap_sub_views,snap_sub_bytes,snap_trim_binds,snap_trim_saved,snap_trim_scans,snap_trim_scan_idx,snap_trim_full;
 extern uint64_t guest_barriers_skipped,storage_chained,storage_merges,barriers_avoided,pro_copies,partial_blocks,partial_bytes,partial_uploads,partial_prologue,gpu_indirect_draws,gpu_indirect_fallbacks,gpu_indirect_cpu;   // texture checks through the dirty tracker (get_image)
@@ -2272,6 +2272,7 @@ void perf_frame(){
     nrecdiag::report_impl(f);   // [ETERNAL nrec] DM_GFX_PIPE_WHY / DM_GFX_UBHIST
     dynall::report(f);   // [ETERNAL nrec] DM_GFX_PIPE_SHADERS
     gbar::report(f);   // [ETERNAL nrec] DM_GFX_GUEST_BARRIER / DM_GFX_NREC_INFER
+    bindless::heapguard::report(f);   // [ETERNAL nrec] DM_GFX_BINDLESS_HEAP_GUARD
     fcache::report(f);   // [ETERNAL fcache] DM_GFX_FCACHE
     descfast::report(f,tf);   // [P5] DM_GFX_DESC_FAST
     pushd::report(f);   // [P5] DM_GFX_PUSH_DESC
@@ -7956,6 +7957,23 @@ bool fb_buffer(){
         r=vkAllocateMemory(cfg.device,&ai,nullptr,&fbm::mem);if(!r)r=vkBindBufferMemory(cfg.device,fbm::buf,fbm::mem,0);if(!r)r=vkMapMemory(cfg.device,fbm::mem,0,VK_WHOLE_SIZE,0,&p);}
     need(!r && p,"Bindless feedback bitmap not created");fbm::bits=static_cast<volatile uint32_t*>(p);for(uint32_t i=0;i<POOL/32;i++)fbm::bits[i]=0;
     xbg_logf("NVN bindless feedback: usage bitmap %u bytes, memory type %u flags %#x",POOL/8,type,unsigned(memories.memoryTypes[type].propertyFlags));return true;}
+// [ETERNAL nrec] S3.3 DM_GFX_BINDLESS_HEAP_GUARD=1 (default 0, live; needs DM_GFX_BINDLESS_HEAP=1 and DM_GFX_BINDLESS_FEEDBACK=1): NVN's rule for the one texture /
+// sampler pool every command buffer reads is "do not rewrite an entry the GPU may still read" (the game's job). The shared heap is written in command order, so
+// a heap write of an id whose descriptor a pending submission may still read breaks it. The feedback bitmap says which ids the GPU indexed (read at the first
+// sync of a submission); such an id is stamped with the newest pending submission at that read (an upper bound of the one that used it). A later heap write of
+// the id while a submission at least that new is still pending counts as a hit: NVN PERF heapguard writes / hits per frame, first 16 hits logged
+// (【红】). 0 hits on a level = the single heap is safe for nrec (no per-parity copies needed, plan R5).
+namespace heapguard{
+int mode=-1;std::vector<uint64_t> used_at;uint64_t writes=0,hits=0,told=0;
+inline bool on(){if(mode<0){mode=int(ctl_num("DM_GFX_BINDLESS_HEAP_GUARD",0)!=0);if(mode)xbg_logf("NVN heapguard DM_GFX_BINDLESS_HEAP_GUARD=1 (heap writes of ids a pending submission may read; needs BINDLESS_HEAP + FEEDBACK; live via DM_CTL)");}return mode>0;}
+inline uint64_t newest_pending(){uint64_t n=0;for(auto &s:slots)if(s.pending)n=std::max(n,s.serial);return n;}
+inline void used(uint32_t id,uint64_t newest){if(used_at.size()!=POOL)used_at.assign(POOL,0);if(id<POOL)used_at[id]=std::max(used_at[id],newest);}
+void check(const std::vector<VkWriteDescriptorSet> &w){if(used_at.size()!=POOL)return;
+    for(const auto &x:w){if(x.dstBinding>SAMP || x.dstArrayElement>=POOL)continue;++writes;const uint64_t u=used_at[x.dstArrayElement];if(!u)continue;
+        bool live=false;for(auto &s:slots)if(s.pending && s.serial>=u)live=true;if(!live)continue;++hits;
+        if(told<16){++told;xbg_logf("【红】NVN heapguard: %s id %u rewritten while submission %llu (which may read it) is pending (recording %llu)",x.dstBinding==SAMP?"sampler":"texture",x.dstArrayElement,(unsigned long long)u,(unsigned long long)slot_serial);}}}
+void report(double f){if(mode<=0)return;xbg_logf("NVN PERF heapguard per_frame writes=%.1f hits=%.1f (total logged %llu)",writes/f,hits/f,(unsigned long long)told);writes=hits=0;}
+}
 uint64_t syncs=0,walks=0,tex_writes=0,samp_writes=0,shape_null=0,dead=0,walk_ns=0,full_walks=0,inc_syncs=0,why_walk[7]={};
 // Registrations are sparse ordered maps, but shaders address the fixed POOL range directly. Keep that same ID lookup on the
 // CPU: the warmed lobby asks for ~19k scan ids per frame, and map::find alone took ~13% of all sampled process cycles.
@@ -8418,8 +8436,9 @@ void sync_impl(VkCommandBuffer cmd,bool compute,bool stamp_hit){
         const uint64_t f0=timing_clock();++fbm::reads;
         if(exact_stamp.size()!=POOL){exact_stamp.assign(POOL,0);scan_stamp.assign(POOL,0);scan_ok.assign(POOL,0);scan_would.assign(POOL,0);}
         if(want_sub!=slot_serial)reset_submission();if(fbm::stamp.size()!=POOL)fbm::stamp.assign(POOL,0);
+        const uint64_t hg_newest=heap_mode() && heapguard::on()?heapguard::newest_pending():0;   // [ETERNAL nrec] DM_GFX_BINDLESS_HEAP_GUARD
         for(uint32_t wi=0;wi<POOL/32;wi++){uint32_t v=fbm::bits[wi];if(!v)continue;fbm::bits[wi]=0;++fbm::words;
-            for(;v;v&=v-1){const uint32_t id=wi*32+uint32_t(__builtin_ctz(v));++fbm::ids;
+            for(;v;v&=v-1){const uint32_t id=wi*32+uint32_t(__builtin_ctz(v));++fbm::ids;if(hg_newest)heapguard::used(id,hg_newest);
                 if(!id || exact_stamp[id]==slot_serial)continue;
                 // resident (its eviction stamp refreshed lately), or not mirrorable at the last look (unregistered / dead / no shape: valid can lag a
                 // revival, so it is asked again every 16 submissions rather than never): not asked again now
@@ -8669,6 +8688,7 @@ void sync_impl(VkCommandBuffer cmd,bool compute,bool stamp_hit){
     // stamped with the NEW submission, whose own per-submission work (begin_submission, layouts, feedback, recheck) must still run at its first sync
     if(heap_mode() && slot_serial!=s0 && m.submission==slot_serial){m.submission=s0;++heap_restamps;}
     if(!writes.empty() && slots[slot_index].parts_sent){++parts::late_syncs;parts::late_writes+=writes.size();}   // [ETERNAL nx2a] DM_GFX_PARTS: written while earlier parts of this slot may run
+    if(!writes.empty() && heap_mode() && heapguard::mode>0)heapguard::check(writes);   // [ETERNAL nrec] DM_GFX_BINDLESS_HEAP_GUARD
     if(!writes.empty())vkUpdateDescriptorSets(cfg.device,uint32_t(writes.size()),writes.data(),0,nullptr);
     // After the walk: its own get_image calls may have moved them. An incremental update of our own creations counts as current
     // only when the mirror was current before them and the submission did not end meanwhile.
@@ -12125,7 +12145,8 @@ const char *const keys[]={"DM_GFX_COND_RENDER","DM_GFX_MEMO_GEN","DM_GFX_MEMO_GE
     "DM_GFX_ZC_STRICT",   // [ETERNAL nrec] S2
     "DM_GFX_PIPE_SHADERS",   // [ETERNAL nrec] S1
     "DM_GFX_GUEST_BARRIER","DM_GFX_NREC_INFER",   // [ETERNAL nrec] S5
-    "DM_GFX_ZC_VIEWFAST"};   // [ETERNAL nrec] S2.3
+    "DM_GFX_ZC_VIEWFAST",   // [ETERNAL nrec] S2.3
+    "DM_GFX_BINDLESS_HEAP_GUARD"};   // [ETERNAL nrec] S3.3
 constexpr size_t NK=sizeof keys/sizeof keys[0];std::string last[NK];std::atomic<bool> want_state{false};
 void loop(){
     pthread_setname_np(pthread_self(),"dm-ctl");long off=0;char line[1100];
@@ -12195,6 +12216,7 @@ void apply(){
         else if(!strcmp(k,"DM_GFX_FCACHE"))note=fcache::live(n);   // [ETERNAL fcache] the next draws
         else if(!strcmp(k,"DM_GFX_FCACHE_VERIFY"))fcache::live_verify(n);
         else if(!strcmp(k,"DM_GFX_PIPE_WHY") || !strcmp(k,"DM_GFX_UBHIST") || !strcmp(k,"DM_GFX_NREC_UB_RING_MAX") || !strcmp(k,"DM_GFX_NREC_CENSUS") || !strcmp(k,"DM_GFX_VB_ONECALL"))note=nrecdiag::live(k,n);   // [ETERNAL nrec] S0
+        else if(!strcmp(k,"DM_GFX_BINDLESS_HEAP_GUARD")){bindless::heapguard::on();bindless::heapguard::mode=n!=0;bindless::heapguard::told=0;}   // [ETERNAL nrec] S3.3
         else if(!strcmp(k,"DM_GFX_ZC_VIEWFAST")){zc::vf_on();zc::vf_mode=int(std::clamp(n,0ll,2ll));zc::publish();}   // [ETERNAL nrec] S2.3
         else if(!strcmp(k,"DM_GFX_GUEST_BARRIER")){gbar::mode();gbar::m=int(std::clamp(v.empty()?ctl_num("DM_GFX_GUEST_BARRIER",0):n,0ll,2ll));note=gbar::m>=2?"applied (guest barriers only)":gbar::m?"applied (guest barriers + inference)":"applied (inference only)";}   // [ETERNAL nrec] S5
         else if(!strcmp(k,"DM_GFX_NREC_INFER")){gbar::mode();gbar::infer=n!=0;gbar::told=0;}
