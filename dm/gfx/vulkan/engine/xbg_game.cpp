@@ -639,6 +639,14 @@ bool on(){
 #endif
 }
 VkBufferUsageFlags usage(){return arena_usage|(on()?VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_KHR:0);}
+// [ETERNAL nrec] DM_GFX_BDA_SPARSE (default 1 = as before): 0 = the virtual pools' sparse buffers (DM_GFX_ZC_VIRTUAL) are made WITHOUT device-address usage and get
+// no device address: a source-11 pointer into a virtual pool falls back to the copy path (bda fallback no-address). Isolates sparse + BDA on KGSL (DEVICE_LOST with
+// BDA=1 + ZC_VIRTUAL=1, 05.11). DM_GFX_BDA_CHECK=1 (live): per frame the source-11 bindings descriptors_build saw / of shaders whose module holds pointer blocks
+// (bda_has) / of shaders whose module was CONVERTED but have no scanned binding (missing: such a draw binds a plain SSBO the shader reads as a pointer block
+// = a wild GPU pointer), first 16 missing logged. NVN PERF bda-check.
+int sparse_mode=-1,check=-1;uint64_t chk_seen=0,chk_has=0,chk_missing=0,chk_told=0;
+inline bool sparse_dev(){if(sparse_mode<0){const char *e=getenv("DM_GFX_BDA_SPARSE");sparse_mode=e?atoi(e)!=0:1;if(!sparse_mode)xbg_logf("NVN DM_GFX_BDA_SPARSE=0: sparse virtual-pool buffers without device addresses (BDA falls back to copies there)");}return sparse_mode>0;}
+VkBufferUsageFlags sparse_usage(){return sparse_dev()?usage():arena_usage;}
 // chained into every allocation of such a buffer (a shared read-only struct: the allocate call does not write it)
 const VkMemoryAllocateFlagsInfoKHR alloc_flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO_KHR,nullptr,VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT_KHR,0};
 const void *alloc_pnext(const void *next){return on()?static_cast<const void*>(&alloc_flags):next;}   // only for chains that are otherwise empty
@@ -3518,11 +3526,11 @@ void map_vpool(const void *owner,uint8_t *base,size_t len,size_t size){
     std::lock_guard<std::mutex> l(zc::mu);zc::forget(owner,uintptr_t(base),len,true);
     int i=0,e=zc::count.load();for(;i<e && zc::table[i].n;i++){}if(i>=zc::TABLE){++zc::capacity_fallbacks;xbg_logf("【红】NVN zc-virtual: chunk table full, virtual pool %p snapshots",(void*)base);return;}
     zc::Chunk next;next.backing=std::make_shared<zc::Backing>();zc::Backing &b=*next.backing;
-    VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bc.flags=VK_BUFFER_CREATE_SPARSE_BINDING_BIT|VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;bc.size=len;bc.usage=bda::usage();bc.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
+    VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bc.flags=VK_BUFFER_CREATE_SPARSE_BINDING_BIT|VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;bc.size=len;bc.usage=bda::sparse_usage();   /* [ETERNAL nrec] DM_GFX_BDA_SPARSE */bc.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
     VkBuffer created=VK_NULL_HANDLE;if(VkResult r=vkCreateBuffer(cfg.device,&bc,nullptr,&created)){xbg_logf("【红】NVN zc-virtual: sparse buffer of %#zx bytes failed (%d), virtual pool %p snapshots",len,int(r),(void*)base);return;}b.buffer=created;
     VkMemoryRequirements req;vkGetBufferMemoryRequirements(cfg.device,b.buffer,&req);b.mtype=req.memoryTypeBits;
     if(req.alignment!=page){xbg_logf("【红】NVN zc-virtual: sparse buffer alignment %llu, probed page %llu: virtual pool %p snapshots",(unsigned long long)req.alignment,(unsigned long long)page,(void*)base);return;}
-    if(bda::on())b.dev=bda::address(b.buffer);
+    if(bda::on() && bda::sparse_dev())b.dev=bda::address(b.buffer);   // [ETERNAL nrec] DM_GFX_BDA_SPARSE=0: no address, copies
     const size_t pages=len>>12;next.sticky.assign(pages,0);next.vphys.assign(pages,0);next.kind=2;
     next.lo=uintptr_t(base);next.n=len;next.owner=owner;next.pool_lo=uintptr_t(base);next.pool_n=size;next.generation=++zc::generation;
     zc::table[i]=std::move(next);++zc::table_ver;if(i<e)++zc::reuses;else zc::count.store(i+1,std::memory_order_release);++zc::active;zc::high_water=std::max(zc::high_water,zc::active);zc::mapped_bytes+=len;++vpools;
@@ -5516,6 +5524,7 @@ struct Shader {std::string key;mutable uint64_t k64=0,gsck_gen=0;mutable bool gs
     uint32_t pool_mask=0; // [ETERNAL] set-1 bindless pool arrays it reads (bindless::TEX2D/TEX3D/SAMP bits); stripped from bindings
     std::shared_ptr<const XbgPoolIdxProgram> pool_index; // [ETERNAL] how its pool indices are computed (bindless::analyze; null: none / not analysable)
     bool fb_inst=false; // [ETERNAL p3] its pool accesses set the GPU usage bitmap (bindless::feedback_rewrite, DM_GFX_BINDLESS_FEEDBACK)
+    uint32_t bda_converted=0;   // [ETERNAL nrec] DM_GFX_BDA_CHECK: pointer-block bindings the rewrite made in this module (0: none / not known)
     std::vector<uint32_t> bda_bindings; // [ETERNAL] DM_GFX_BDA: source-11 bindings the module reads through pointer blocks (xbg_spirv_bda_scan); the build binds a pointer block there
     const StageLayout *slay[3]={};uint64_t slay_gen=0;uint32_t elements=0; // [ETERNAL stagesets2] DM_GFX_STAGE_SETS=3: its set layout per dynamic mode (stagesets::stage_layout, slay_gen = stagesets::layout_gen), binding elements + 1 (0: not counted)
     bool bda_has(uint32_t binding) const {for(uint32_t b:bda_bindings)if(b==binding)return true;return false;}
@@ -6181,7 +6190,11 @@ std::unique_ptr<Shader> make_shader(const std::string &key,bool strict,ShaderTim
     {bool unknown=false;p->storage_writes=spirv_storage_writes(words,unknown);if(unknown){for(auto &b:p->bindings)if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)p->storage_writes.insert(b.binding);}}
 #ifdef DM_GAME_ETERNAL
     // [ETERNAL] DM_GFX_BDA: the bindings the (runtime or warm-up) rewrite turned into pointer blocks, and which of them the module writes through its pointers
-    if(bda::on()){std::vector<uint32_t> wr;xbg_spirv_bda_scan(words.data(),words.size(),p->bda_bindings,wr);for(uint32_t b:wr)p->storage_writes.insert(b);}
+    if(bda::on()){std::vector<uint32_t> wr;xbg_spirv_bda_scan(words.data(),words.size(),p->bda_bindings,wr);for(uint32_t b:wr)p->storage_writes.insert(b);
+        // [ETERNAL nrec] DM_GFX_BDA_CHECK: a module with physical pointers (capability PhysicalStorageBufferAddresses, 5347: only the BDA pass adds it) whose scan found no
+        // pointer-block binding: every source-11 binding of it would be bound as a plain SSBO
+        if(p->bda_bindings.empty()){bool phys=false;for(size_t i=5;i<words.size();){const uint32_t n=words[i]>>16,op=words[i]&0xffff;if(!n)break;if(op==17 && n>=2 && words[i+1]==5347){phys=true;break;}if(op==54)break;i+=n;}
+            if(phys){for(auto &b:p->bindings)if(b.source==XBG_SOURCE_STORAGE_UBO)++p->bda_converted;static std::atomic<unsigned> told{0};if(told.fetch_add(1)<16)xbg_logf("【红】NVN bda-check: shader %s (%s) has physical pointers but no scanned pointer-block binding (%u source-11 bindings)",key.c_str(),loader,p->bda_converted);}}}
 #endif
     if(h.stage==0){p->input_classes.resize(p->inputs.size());if(!chk(xbg_vertex_input_classes(words.data(),words.size(),p->inputs.data(),p->inputs.size(),p->input_classes.data())==0,"Unsupported vertex input scalar interface"))return nullptr;}
     tm.t3=timing_clock();
@@ -7057,6 +7070,7 @@ void decide(Plan &p){
 // A direct binding's view of the guest memory (the written range's writeback entry: Buffer.mapped == the guest address marks it in place)
 Buffer guest_view(const Plan &p){Buffer v{};v.buffer=p.chunk->backing->buffer;v.memory=p.chunk->backing->memory;v.offset=p.r.address-p.chunk->lo;v.size=size_t(p.foot);v.mapped=reinterpret_cast<void*>(uintptr_t(p.r.address));v.coherent=true;zc::pin(p.chunk->backing,recording_slot());zc::stamp_view(p.chunk,v.offset,p.foot);   /* [ETERNAL zc31] a GPU access in flight */return v;}
 void report(double f){if(!on())return;
+    if(check<0)check=int(ctl_num("DM_GFX_BDA_CHECK",0)!=0);if(check>0){xbg_logf("NVN PERF bda-check per_frame seen=%.1f has=%.1f missing=%.1f (sparse_dev=%d)",chk_seen/f,chk_has/f,chk_missing/f,int(sparse_dev()));chk_seen=chk_has=chk_missing=0;}   // [ETERNAL nrec]
     xbg_logf("NVN PERF bda direct=%.1f (written %.1f) fallback=%.1f (no-range %.1f no-chunk %.1f no-address %.1f sticky %.1f pending %.1f unaligned %.1f vunbound %.1f) blocks=%.1f widened=%.1f vclamped=%.1f per frame; shaders=%llu bindings converted=%llu kept=%llu",
         direct/f,direct_written/f,fallback/f,fb_why[0]/f,fb_why[1]/f,fb_why[2]/f,fb_why[3]/f,fb_why[4]/f,fb_why[5]/f,fb_why[6]/f,blocks/f,widened/f,vclamped/f,(unsigned long long)shaders.load(),(unsigned long long)bindings_converted.load(),(unsigned long long)bindings_kept.load());
     direct=direct_written=fallback=blocks=widened=vclamped=0;memset(fb_why,0,sizeof fb_why);
@@ -9133,6 +9147,7 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute,uint32_t
             // [ETERNAL] DM_GFX_BDA: a binding the module reads through a pointer block is decided here (direct: the pointer goes into guest memory,
             // no range of the copy path; fallback: the range joins the merge like before and the block points at that copy)
             // [ETERNAL zcfix] a fallback's range is the plan's (bda::decide may widen a read-only copy past the guessed size); loop 2 binds the same one
+            if(bda::check>0 && bda::on()){++bda::chk_seen;if(state.shader[st]->bda_has(b.binding))++bda::chk_has;else if(state.shader[st]->bda_converted){++bda::chk_missing;if(bda::chk_told<16){++bda::chk_told;xbg_logf("【红】NVN bda-check: shader %s binding %u converted (%u pointer blocks) but not scanned: a plain SSBO is bound where the module reads a pointer block",state.shader[st]->key.c_str(),b.binding,state.shader[st]->bda_converted);}}}   // [ETERNAL nrec] DM_GFX_BDA_CHECK
             bool direct=false;if(bda::on() && state.shader[st]->bda_has(b.binding)){bda::Plan p{st,b.binding,r,nullptr,0,0,false,state.shader[st]->storage_writes.count(b.binding)!=0};bda::decide(p);direct=p.direct;r=p.r;bda::plan.push_back(p);}
             if(!direct && r.address && r.size)ranges.push_back({r.address,r.address+r.size,state.shader[st]->storage_writes.count(b.binding)!=0});}
 #endif
@@ -12146,7 +12161,8 @@ const char *const keys[]={"DM_GFX_COND_RENDER","DM_GFX_MEMO_GEN","DM_GFX_MEMO_GE
     "DM_GFX_PIPE_SHADERS",   // [ETERNAL nrec] S1
     "DM_GFX_GUEST_BARRIER","DM_GFX_NREC_INFER",   // [ETERNAL nrec] S5
     "DM_GFX_ZC_VIEWFAST",   // [ETERNAL nrec] S2.3
-    "DM_GFX_BINDLESS_HEAP_GUARD"};   // [ETERNAL nrec] S3.3
+    "DM_GFX_BINDLESS_HEAP_GUARD",   // [ETERNAL nrec] S3.3
+    "DM_GFX_BDA_CHECK"};   // [ETERNAL nrec] BDA
 constexpr size_t NK=sizeof keys/sizeof keys[0];std::string last[NK];std::atomic<bool> want_state{false};
 void loop(){
     pthread_setname_np(pthread_self(),"dm-ctl");long off=0;char line[1100];
@@ -12216,6 +12232,7 @@ void apply(){
         else if(!strcmp(k,"DM_GFX_FCACHE"))note=fcache::live(n);   // [ETERNAL fcache] the next draws
         else if(!strcmp(k,"DM_GFX_FCACHE_VERIFY"))fcache::live_verify(n);
         else if(!strcmp(k,"DM_GFX_PIPE_WHY") || !strcmp(k,"DM_GFX_UBHIST") || !strcmp(k,"DM_GFX_NREC_UB_RING_MAX") || !strcmp(k,"DM_GFX_NREC_CENSUS") || !strcmp(k,"DM_GFX_VB_ONECALL"))note=nrecdiag::live(k,n);   // [ETERNAL nrec] S0
+        else if(!strcmp(k,"DM_GFX_BDA_CHECK")){bda::check=n!=0;bda::chk_told=0;}   // [ETERNAL nrec]
         else if(!strcmp(k,"DM_GFX_BINDLESS_HEAP_GUARD")){bindless::heapguard::on();bindless::heapguard::mode=n!=0;bindless::heapguard::told=0;}   // [ETERNAL nrec] S3.3
         else if(!strcmp(k,"DM_GFX_ZC_VIEWFAST")){zc::vf_on();zc::vf_mode=int(std::clamp(n,0ll,2ll));zc::publish();}   // [ETERNAL nrec] S2.3
         else if(!strcmp(k,"DM_GFX_GUEST_BARRIER")){gbar::mode();gbar::m=int(std::clamp(v.empty()?ctl_num("DM_GFX_GUEST_BARRIER",0):n,0ll,2ll));note=gbar::m>=2?"applied (guest barriers only)":gbar::m?"applied (guest barriers + inference)":"applied (inference only)";}   // [ETERNAL nrec] S5
