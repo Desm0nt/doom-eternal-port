@@ -516,7 +516,15 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
             catch (UnsatisfiedLinkError error) { showStartError(getString(R.string.dmAndroidLibrary)); return; }
             nativeContext(getApplicationContext());
         }
-        if (DOOM && doomPad == null) { doomPad = new DoomPadView(this); gameFrame.addView(doomPad, new FrameLayout.LayoutParams(-1, -1)); updatePadVisibility();   // [DOOM] on-screen controller
+        if (DOOM && doomPad == null) { doomPad = new DoomPadView(this);
+            // [anrfix] the pad is drawn on its own surface and thread (PadSurface.java), above the game's surface and below the window; the UI thread
+            // then draws nothing while the game runs and cannot be held by HWUI waiting for a GPU our Vulkan work occupies (the ANR of nrec4-b1).
+            // Debug extras: --ez dmPadHwui true = the old drawing on the window; --ei dmPadStallMs N = the pad's draw thread sleeps N ms holding a buffer.
+            boolean hwui = getIntent().getBooleanExtra("dmPadHwui", false);
+            PadSurface.stallMs = Math.max(0, getIntent().getIntExtra("dmPadStallMs", 0));
+            if (!hwui) gameFrame.addView(doomPad.attachSurface(), new FrameLayout.LayoutParams(-1, -1));
+            android.util.Log.i("dm", "[java] pad drawn " + (hwui ? "on the window (HWUI, dmPadHwui)" : "on its own surface (draw thread dm-pad-draw)") + (PadSurface.stallMs > 0 ? ", test stall " + PadSurface.stallMs + " ms" : ""));
+            gameFrame.addView(doomPad, new FrameLayout.LayoutParams(-1, -1)); updatePadVisibility();   // [DOOM] on-screen controller
             front = new FrontMenu(this, this, doomPad, gameFrame); }   // [front] the pause menu over it (the gear button opens it)
         if (touchOverlay == null && !DOOM) {   // [DOOM] the D2R touch layout does not apply; a DOOM layout comes later
             int[] gameIds = {R.string.dmAndroidAttack, R.string.dmAndroidSkill1, R.string.dmAndroidSkill2, R.string.dmAndroidSkill3, R.string.dmAndroidSkill4,

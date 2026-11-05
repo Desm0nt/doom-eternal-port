@@ -363,6 +363,18 @@ JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeSurface(JNIEnv *e
     LOG("前端：画面 %s %dx%d", g_win ? "就绪" : "收回", w, h);
 }
 
+// [anrfix] PadSurface (the on-screen pad's own surface, drawn on its own thread): a second Java Surface over the same native window. The draw
+// thread locks this one; SurfaceView's own Surface object, whose Java lock the UI thread takes on surface changes, is never held by a draw
+// that waits for a buffer while the GPU / compositor is stalled.
+JNIEXPORT jobject JNICALL Java_com_xiaoboluo_d2r_PadSurface_nativeWrap(JNIEnv *env, jclass cls, jobject surface) {
+    (void)cls;
+    ANativeWindow *w = surface ? ANativeWindow_fromSurface(env, surface) : NULL;
+    if (!w) return NULL;
+    jobject out = ANativeWindow_toSurface(env, w);   // holds its own reference
+    ANativeWindow_release(w);
+    return out;
+}
+
 // 触点：Java 按手指槽号（最小空槽，抬起前不变）交整组归一化坐标，n = 0 = 全抬起
 // Touch points: Java hands over the whole set of normalized coordinates by finger slot number (lowest free slot, unchanged until lifted), n = 0 = all lifted
 JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeTouch(JNIEnv *env, jclass cls, jint n, jintArray ids, jfloatArray xs, jfloatArray ys) {
