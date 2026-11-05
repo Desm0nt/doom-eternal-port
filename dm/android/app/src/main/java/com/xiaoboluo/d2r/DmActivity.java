@@ -298,6 +298,7 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
     static final String[] LOOK_LABELS = {"0.6", "0.8", "1.0", "1.3", "1.7"};
     static final float[] DEADZONES = {0f, 0.08f, 0.15f, 0.25f};
     static final String[] DEADZONE_LABELS = {"Нет", "Малая", "Средняя", "Большая"};
+    static final String[] GEAR_LABELS = {"Обычная", "Полупрозрачная"};   // DoomPadView.GEAR_* (settings/gear button look, as DOOM 2016's gear dialog)
     static final int[] DRS_FPS = {30, 45, 60};   // [ETERNAL ui2] DRS target (DM_DOOM_DRS_FPS, as DOOM 2016's r6 option)
     static final int DRS_FPS_DEFAULT = 45;   // hle_eternal_ui.c default too
     static int nearest(float[] v, float x) { int b = 0; for (int i = 1; i < v.length; i++) if (Math.abs(v[i] - x) < Math.abs(v[b] - x)) b = i; return b; }
@@ -422,6 +423,24 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
             RadioGroup dz = new RadioGroup(this); dz.setOrientation(RadioGroup.HORIZONTAL);
             for (int i = 0; i < DEADZONES.length; i++) { RadioButton r = new RadioButton(this); r.setText(DEADZONE_LABELS[i]); r.setId(4000 + i); dz.addView(r); }
             dz.check(4000 + nearest(DEADZONES, cp.getFloat("move_dz", 0f))); box.addView(dz);
+            // Settings button (gear, DoomPadView.GEAR_*): normal / faded, with the faded opacity slider below (as DOOM 2016's gear dialog).
+            TextView gl = new TextView(this); gl.setText("Кнопка настроек (шестерня):"); gl.setPadding(0, 24, 0, 0); box.addView(gl);
+            RadioGroup gearG = new RadioGroup(this); gearG.setOrientation(RadioGroup.HORIZONTAL);
+            for (int i = 0; i < GEAR_LABELS.length; i++) { RadioButton r = new RadioButton(this); r.setText(GEAR_LABELS[i]); r.setId(9000 + i); gearG.addView(r); }
+            gearG.check(9000 + (cp.getInt("gear_mode", DoomPadView.GEAR_NORMAL) == DoomPadView.GEAR_NORMAL ? 0 : 1)); box.addView(gearG);
+            TextView gearNote = new TextView(this); gearNote.setText("Полупрозрачная: едва видна, работает как раньше; насколько видна — задаёт ползунок ниже."); box.addView(gearNote);
+            // Faded opacity, 1..100 % of the usual alpha; saved and shown on the pad while sliding (the pad is visible behind the dialog).
+            final int alphaWas = Math.max(1, Math.min(100, cp.getInt("gear_alpha", DoomPadView.GEAR_ALPHA_DEFAULT)));
+            final TextView alphaT = new TextView(this); alphaT.setText("Видимость полупрозрачной кнопки: " + alphaWas + "%"); box.addView(alphaT);
+            android.widget.SeekBar alphaS = new android.widget.SeekBar(this); alphaS.setMax(99); alphaS.setProgress(alphaWas - 1); box.addView(alphaS);
+            alphaS.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+                public void onProgressChanged(android.widget.SeekBar sb, int v, boolean user) {
+                    alphaT.setText("Видимость полупрозрачной кнопки: " + (v + 1) + "%"); cp.edit().putInt("gear_alpha", v + 1).apply();
+                    if (doomPad != null) doomPad.reloadSettings();
+                }
+                public void onStartTrackingTouch(android.widget.SeekBar sb) {}
+                public void onStopTrackingTouch(android.widget.SeekBar sb) {}
+            });
             box.addView(note);
             android.widget.ScrollView scroll = new android.widget.ScrollView(this); scroll.addView(box);
             new AlertDialog.Builder(this).setTitle("Графика").setView(scroll)
@@ -429,8 +448,9 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
                     p.edit().putBoolean("drs", drs.isChecked()).putString("driver", drvG.getCheckedRadioButtonId() > 7000 && drvG.getCheckedRadioButtonId() - 7001 < drvNames.length ? drvNames[drvG.getCheckedRadioButtonId() - 7001] : "").putBoolean("rumble", rumble.isChecked()).putFloat("aa", AA_STRENGTHS[Math.min(Math.max(0, aaG.getCheckedRadioButtonId() - 6000), AA_STRENGTHS.length - 1)]).putString("lang", LANG_CODES[Math.min(Math.max(0, langG.getCheckedRadioButtonId() - 5000), LANG_CODES.length - 1)])
                         .putInt("res", Math.max(0, res.getCheckedRadioButtonId() - 1000)).putInt("sharpen", Math.max(0, sh.getCheckedRadioButtonId() - 2000)).apply();
                     int li = Math.max(0, look.getCheckedRadioButtonId() - 3000), di = Math.max(0, dz.getCheckedRadioButtonId() - 4000);
+                    int gearPick = Math.max(0, Math.min(GEAR_LABELS.length - 1, gearG.getCheckedRadioButtonId() - 9000));
                     getSharedPreferences("doom_controls", MODE_PRIVATE).edit().putBoolean("fps", fps.isChecked()).putFloat("look", LOOK_GAINS[Math.min(li, LOOK_GAINS.length - 1)])
-                        .putFloat("move_dz", DEADZONES[Math.min(di, DEADZONES.length - 1)]).apply();
+                        .putFloat("move_dz", DEADZONES[Math.min(di, DEADZONES.length - 1)]).putInt("gear_mode", gearPick).apply();
                     if (doomPad != null) doomPad.reloadSettings();
                     int fpsPick = DRS_FPS[Math.min(Math.max(0, drsFps.getCheckedRadioButtonId() - 9500), DRS_FPS.length - 1)];
                     p.edit().putInt("drs_fps", fpsPick).apply();
