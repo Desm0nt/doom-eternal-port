@@ -76,6 +76,7 @@ static void res_sync(void) {
         drs = want;
         if (cv(CV_RS_ENABLE) && cv_i(CV_RS_ENABLE, -1) != want) { cv_set(CV_RS_ENABLE, (float)want); LOG("[drs] gear: rs_enable -> %d", want); }
     }
+    else if (!drs && cv(CV_RS_ENABLE) && cv_i(CV_RS_ENABLE, 0) != 0) { cv_set(CV_RS_ENABLE, 0.f); LOG("[drs] boot policy off: rs_enable from the saved config -> 0"); }
     int m = dm_opmode();
     if (m == last_mode && drs == last_drs && last_w >= 0) return;
     if (!cv(CV_RS_FORCE)) return;   // not constructed yet: next frame
