@@ -120,7 +120,11 @@ void get(VkDescriptorType t,const DescEntry &e,uint8_t *dst,uint32_t n,bool fres
 // ---- set 0 layouts: per LayoutEntry (db) the slot layout of its block, made from the first build's writes (like pushd::ensure_tmpl: later builds of the
 // tuple make the same writes in the same order, checked by the signature)
 struct Lay{VkDescriptorSetLayout l=VK_NULL_HANDLE;uint32_t size=0;std::vector<uint64_t> sig;dbc::SlotLayout sl;};
-std::unordered_map<const LayoutEntry*,Lay> lays;uint64_t lay_made=0,lay_uncovered=0;
+std::unordered_map<const LayoutEntry*,Lay> lays;uint64_t lay_made=0,lay_uncovered=0,lay_refused=0;
+// A graphics tuple's binding key (binding, type, count, stageFlags per binding): every type has a descriptor size here (no inline uniform blocks, nothing
+// the driver reports 0 bytes for). False: this tuple keeps the classic set 0 + classic bindless set 1 (the mirrors stay written for it), logged.
+bool types_ok(const std::vector<uint32_t> &key){for(size_t i=0;i+4<=key.size();i+=4){const VkDescriptorType t=VkDescriptorType(key[i+1]);if(t==VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK || !dsize(t) || dsize(t)>256){
+    if(lay_refused++<8)xbg_logf("NVN descbuf: tuple with binding %u type %u (no descriptor-buffer size) keeps classic descriptor sets",key[i],unsigned(t));return false;}}return true;}
 VkDescriptorSetLayoutCreateFlags layout_flags(){return VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;}
 bool ensure_lay(const LayoutEntry &e,const std::vector<VkWriteDescriptorSet> &writes){
     static std::vector<uint64_t> sig;sig.clear();for(auto &w:writes)sig.push_back((uint64_t(w.dstBinding)<<40)|(uint64_t(w.dstArrayElement)<<8)|uint64_t(plain(w.descriptorType)));

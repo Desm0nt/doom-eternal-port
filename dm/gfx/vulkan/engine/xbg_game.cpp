@@ -9223,7 +9223,7 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute,uint32_t
     {auto quick=shader_layouts.find(shader_key);if(quick!=shader_layouts.end())entry=quick->second;}
     if(!entry){
     // [P5] DM_GFX_PUSH_DESC: a graphics tuple whose set 0 fits maxPushDescriptors gets a push layout (a key of its own: the marker word)
-    const bool db=!compute && descbuf::on() && !stagesets::ps();if(db)key.push_back(0x44425546u);   // [ETERNAL descbuf] DM_GFX_DESC_BUF: every graphics tuple (a key of its own: the marker word)
+    const bool db=!compute && descbuf::on() && !stagesets::ps() && descbuf::types_ok(key);if(db)key.push_back(0x44425546u);   // [ETERNAL descbuf] DM_GFX_DESC_BUF: every graphics tuple (a key of its own: the marker word)
     bool push=false;if(!db && !compute && pushd::on() && !stagesets::ps()){uint32_t nd=0;for(size_t i=0;i+4<=key.size();i+=4)nd+=key[i+2];push=nd<=pushd::max;if(push)key.push_back(0x50555348u);else ++pushd::too_big;}
     auto found=layout_cache.find(key);
     if(found==layout_cache.end()){
