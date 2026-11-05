@@ -4605,19 +4605,26 @@ std::vector<ImgHashSlot> img_hash;uint32_t img_hash_n=0,img_hash_shift=0;
 static inline uint32_t img_hash_at(uint64_t serial){return uint32_t((serial*0x9E3779B97F4A7C15ull)>>img_hash_shift);}
 static Image *img_hash_find(uint64_t serial){if(!serial || img_hash.empty())return nullptr;const uint32_t mask=uint32_t(img_hash.size()-1);
     for(uint32_t i=img_hash_at(serial);img_hash[i].serial;i=(i+1)&mask)if(img_hash[i].serial==serial)return img_hash[i].im;return nullptr;}
-static void img_hash_put(uint64_t serial,Image *im){if(!serial)return;
+// [ETERNAL nrec] S6b: recording threads read img_hash through img_find_shared under img_mu (shared); the translation thread (the only writer) takes it unique
+// around every change. img_gen moves on every erase / clear (the Image is retired with the recording slot): a block recorded under an older generation that
+// used an Image is not stitched. Only filled with DM_GFX_FAST_LOOKUPS (front_put); otherwise a recording thread finds nothing (DEFER).
+std::shared_mutex img_mu;std::atomic<uint64_t> img_gen{1};
+[[maybe_unused]] static Image *img_find_shared(uint64_t serial,uint64_t &gen){std::shared_lock<std::shared_mutex> l(img_mu);gen=img_gen.load(std::memory_order_acquire);return img_hash_find(serial);}
+static void img_hash_put_locked(uint64_t serial,Image *im);
+static void img_hash_put(uint64_t serial,Image *im){if(!serial)return;std::unique_lock<std::shared_mutex> l(img_mu);img_hash_put_locked(serial,im);}
+static void img_hash_put_locked(uint64_t serial,Image *im){
     if((img_hash_n+1)*2>img_hash.size()){std::vector<ImgHashSlot> old;old.swap(img_hash);size_t cap=old.empty()?(size_t(1)<<15):old.size()*2;img_hash.assign(cap,ImgHashSlot{0,nullptr});img_hash_shift=64-uint32_t(__builtin_ctzll(cap));img_hash_n=0;
         for(const ImgHashSlot &e:old)if(e.serial){uint32_t i=img_hash_at(e.serial);const uint32_t mask=uint32_t(cap-1);while(img_hash[i].serial)i=(i+1)&mask;img_hash[i]=e;++img_hash_n;}}
     const uint32_t mask=uint32_t(img_hash.size()-1);uint32_t i=img_hash_at(serial);
     for(;img_hash[i].serial;i=(i+1)&mask)if(img_hash[i].serial==serial){img_hash[i].im=im;return;}
     img_hash[i]={serial,im};++img_hash_n;}
-static void img_hash_del(uint64_t serial){if(!serial || img_hash.empty())return;const uint32_t mask=uint32_t(img_hash.size()-1);uint32_t i=img_hash_at(serial);
+static void img_hash_del(uint64_t serial){if(!serial || img_hash.empty())return;std::unique_lock<std::shared_mutex> l(img_mu);img_gen.fetch_add(1,std::memory_order_acq_rel);const uint32_t mask=uint32_t(img_hash.size()-1);uint32_t i=img_hash_at(serial);
     while(img_hash[i].serial!=serial){if(!img_hash[i].serial)return;i=(i+1)&mask;}
     img_hash[i]={0,nullptr};--img_hash_n;
     for(uint32_t j=i;;){j=(j+1)&mask;if(!img_hash[j].serial)break;const uint32_t k=img_hash_at(img_hash[j].serial);
         if(i<=j?(i<k && k<=j):(i<k || k<=j))continue;   // its home lies cyclically in (i, j]: it stays reachable
         img_hash[i]=img_hash[j];img_hash[j]={0,nullptr};i=j;}}
-static void img_hash_clear(){std::fill(img_hash.begin(),img_hash.end(),ImgHashSlot{0,nullptr});img_hash_n=0;}
+static void img_hash_clear(){std::unique_lock<std::shared_mutex> l(img_mu);img_gen.fetch_add(1,std::memory_order_acq_rel);std::fill(img_hash.begin(),img_hash.end(),ImgHashSlot{0,nullptr});img_hash_n=0;}
 // The cached Image of a serial (null: unknown, ask images) and its fill; fast_lookups() picks the hash, otherwise the old direct-mapped front.
 static inline Image *front_find(uint64_t serial){if(fast_lookups())return img_hash_find(serial);
     const ImgFront &f=img_front[(serial*0x9E3779B97F4A7C15ull)>>54];return f.epoch==images_epoch && f.serial==serial?f.im:nullptr;}

@@ -27,6 +27,7 @@
 // NVN PERF dynall per frame: draws (dynall) / static (draws that kept today's pipelines while the switch is on, by reason), binds,
 // pipelines (live objects), creates + ms (this window), vkCmdSet* calls by group, verify checks / bad.
 #pragma once
+#include <shared_mutex>
 
 namespace dynall {
 int mode = -1; bool loaded = false;   // 0 off, 1 on, 2 verify (the device needs the extensions: DM_GFX_PIPE_SHADERS>0 in the env at boot; then live 0/1/2); loaded: entry points found
@@ -59,6 +60,11 @@ struct Key { VkShaderModule mod[5]; uint32_t stage[5]; uint64_t spec; VkPipeline
 struct KeyHash { size_t operator()(const Key &k) const { const uint8_t *b = reinterpret_cast<const uint8_t*>(&k); uint64_t h = 1469598103934665603ull; for (size_t i = 0; i < sizeof k; i++) h = (h ^ b[i]) * 1099511628211ull; return size_t(h ^ (h >> 29)); } };
 struct KeyEq { bool operator()(const Key &a, const Key &b) const { return !memcmp(&a, &b, sizeof a); } };
 std::unordered_map<Key, VkPipeline, KeyHash, KeyEq> pipes;
+// [ETERNAL nrec] S6b: recording threads read `pipes` under pipes_mu (shared); the translation thread is the only writer (unique lock around every change;
+// its own reads need no lock). pipes_gen moves when an entry goes (eviction / clear: the pipeline is destroyed after the recording slot): a block recorded
+// with an older generation is not stitched (its pipelines may be gone), the submit falls back.
+std::shared_mutex pipes_mu; std::atomic<uint64_t> pipes_gen{1};
+inline bool find_shared(const Key &k, VkPipeline &out, uint64_t &gen) { std::shared_lock<std::shared_mutex> l(pipes_mu); gen = pipes_gen.load(std::memory_order_acquire); auto f = pipes.find(k); if (f == pipes.end()) return false; out = f->second; return true; }
 
 // The BindCache side (BindCache::dall says whether this is valid for the command buffer the bind cache follows).
 struct Cache { Vals v; float blend[4], bias[3]; uint32_t cmp[2], wr[2], ref[2]; };
@@ -161,9 +167,9 @@ void lookup(PipelineLease &out, const VkGraphicsPipelineCreateInfo &ci, XbgPipel
     const bool cacheable = xbg_graphics_pipeline_key(key, g, ldef, pdef);
     pipeline_lookup(out, key, cacheable, &g, nullptr, may_skip, ap);
     const uint64_t dt = timing_clock() - t0; ++creates; create_ns += dt; create_max_ns = std::max(create_max_ns, dt);
-    if (out.pipeline && !out.transient) pipes.emplace(k, out.pipeline); }
+    if (out.pipeline && !out.transient) { std::unique_lock<std::shared_mutex> l(pipes_mu); pipes.emplace(k, out.pipeline); } }
 // The pipeline object cache evicted / destroyed this pipeline.
-void forget(VkPipeline p) { for (auto it = pipes.begin(); it != pipes.end();) if (it->second == p) it = pipes.erase(it); else ++it; if (p == VK_NULL_HANDLE) return; }
+void forget(VkPipeline p) { std::unique_lock<std::shared_mutex> l(pipes_mu); bool any = false; for (auto it = pipes.begin(); it != pipes.end();) if (it->second == p) { it = pipes.erase(it); any = true; } else ++it; if (any) pipes_gen.fetch_add(1, std::memory_order_acq_rel); }
 
 // After the bind (draw(), classic path): the values of `cur` and the State's core dynamic values, those that differ from what this
 // command buffer holds (all of them when bc.dall is false: new command buffer, bind cache reset, a static pipeline bound since).
@@ -213,7 +219,7 @@ void verify_check(const Vals &fresh) {
     if (told++ < 16) xbg_logf("【红】NVN dynall verify: draw with the previous draw's pipeline memo key has different %s values (vs=%s ps=%s; bad %llu): the fast block would have reused stale dynamic state",
         d, state.shader[0] ? state.shader[0]->key.c_str() : "-", state.shader[4] ? state.shader[4]->key.c_str() : "-", (unsigned long long)v_bad_total); }
 
-void clear() { pipes.clear(); cur_ok = false; }   // clear_pipeline_objects destroys the pipelines themselves
+void clear() { std::unique_lock<std::shared_mutex> l(pipes_mu); pipes.clear(); cur_ok = false; pipes_gen.fetch_add(1, std::memory_order_acq_rel); }   // clear_pipeline_objects destroys the pipelines themselves
 
 void report(double f) {
     if (mode <= 0) return;
