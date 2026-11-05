@@ -1,4 +1,6 @@
-// [ETERNAL occbatch] SPIR-V for batched occlusion proxies (DM_GFX_OCC_BATCH, namespace occb of xbg_game.cpp; design notes in xbg_spirv_occb.cpp).
+// [ETERNAL occbatch] SPIR-V for counted draws without occlusion queries (DM_GFX_OCC_BATCH, namespace occb of xbg_game.cpp). The engine uses
+// the counting fragment shader and the replaceability check; xbg_spirv_occb_vs (per-draw uniforms by gl_DrawID for multi-draw batches) is
+// kept for a later batched mode (see xbg_spirv_occb.cpp: the first batched mode broke the depth pre-pass and is gone).
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -28,6 +30,6 @@ bool xbg_spirv_occb_vs(const uint32_t *words,size_t count,const XbgOccbRedirect 
 // terminate, no FragDepth / SampleMask / stencil-reference output, no depth-replacing execution mode, no side effects.
 bool xbg_spirv_occb_fs_replaceable(const uint32_t *words,size_t count,const char **why);
 
-// The counting fragment shader (EarlyFragmentTests; atomicAdd(counts[slot], 1) per fragment, or with subgroup=true one atomic per
-// subgroup when all its lanes count the same proxy) with its slot input at `location` and its counts buffer at (set, binding).
-bool xbg_spirv_occb_fs(uint32_t location,uint32_t set,uint32_t binding,bool subgroup,std::vector<uint32_t> &out);
+// The counting fragment shader (EarlyFragmentTests; atomicAdd(counts[slot], 1) per fragment that passed the depth / stencil tests, or with
+// subgroup=true one atomic per subgroup) with its counts buffer at (set, binding); slot = push constant 0 (fragment stage, 4 bytes).
+bool xbg_spirv_occb_fs(uint32_t set,uint32_t binding,bool subgroup,std::vector<uint32_t> &out);

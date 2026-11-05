@@ -2,7 +2,7 @@
 //   spirv_occb_test OUT_DIR VS.spv[:set:binding[:set:binding...]] ... [--fs FS.spv ...]
 // Each vertex shader is rewritten with its listed uniform blocks redirected (rows 4 each, in order), occ set 1 binding 0, and written
 // to OUT_DIR/<name>.occb.spv; each --fs module is checked with xbg_spirv_occb_fs_replaceable; the two counting fragment shaders are
-// written as OUT_DIR/occb_fs_plain.spv / occb_fs_sg.spv (location 3, set 1, binding 1). Run spirv-val on the outputs
+// written as OUT_DIR/occb_fs_plain.spv / occb_fs_sg.spv (set 1, binding 1). Run spirv-val on the outputs
 // (--target-env vulkan1.1). Exit status 1 when a rewrite or a module that should pass is refused.
 #include "../xbg_spirv_occb.h"
 #include <cstdio>
@@ -27,6 +27,6 @@ int main(int argc,char **argv){
         if(!xbg_spirv_occb_vs(w.data(),w.size(),r.data(),r.size(),rows?rows:1,1,0,o,&info)){std::cout<<"vs "<<path<<": REFUSED ("<<(info.why?info.why:"?")<<")\n";++bad;continue;}
         std::string name=path.substr(path.find_last_of("/\\")+1);name=name.substr(0,name.size()-4);save(out+"/"+name+".occb.spv",o);
         std::cout<<"vs "<<path<<": "<<info.chains<<" chains redirected, slot location "<<info.location<<", words "<<w.size()<<" -> "<<o.size()<<"\n";}
-    for(int sg=0;sg<2;sg++){std::vector<uint32_t> f;if(!xbg_spirv_occb_fs(3,1,1,sg!=0,f)){std::cout<<"counting fs "<<sg<<": patch FAILED\n";++bad;continue;}save(out+(sg?"/occb_fs_sg.spv":"/occb_fs_plain.spv"),f);}
+    for(int sg=0;sg<2;sg++){std::vector<uint32_t> f;if(!xbg_spirv_occb_fs(1,1,sg!=0,f)){std::cout<<"counting fs "<<sg<<": patch FAILED\n";++bad;continue;}save(out+(sg?"/occb_fs_sg.spv":"/occb_fs_plain.spv"),f);}
     return bad?1:0;
 }
