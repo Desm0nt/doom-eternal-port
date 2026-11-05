@@ -948,10 +948,18 @@ NVN(nvnCommandBufferBeginRecording, void, NVNcommandBuffer *c) {
     o->recording = 1;
     uint8_t *p = cmd_alloc(o, 8); put_hdr(p, OP_BEGIN, 8); o->begin = p;
 }
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL recxl] xbg_game.cpp (xbg_recxl_engine.h): record-time pre-translation of the handle just recorded, on this (game) thread; a no-op
+// while DM_GFX_RECXL is off. Weak: absent in the Metal build and the graphics unit tests.
+extern void xbg_recxl_record(const uint8_t *begin) __attribute__((weak));
+#endif
 NVN(nvnCommandBufferEndRecording, NVNcommandHandle, NVNcommandBuffer *c) {
     cmd_t *o = CB(c);
     uint8_t *p = cmd_alloc(o, 8); put_hdr(p, OP_END, 8);
     o->recording = 0;
+#ifdef DM_GAME_ETERNAL
+    if (xbg_recxl_record) xbg_recxl_record(o->begin);
+#endif
     return (NVNcommandHandle)o->begin;
 }
 NVN(nvnCommandBufferIsRecording, NVNboolean, const NVNcommandBuffer *c) { return ((const cmd_t *)c)->recording != 0; }
