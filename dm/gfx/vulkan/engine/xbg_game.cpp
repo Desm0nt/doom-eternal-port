@@ -43,6 +43,7 @@ extern "C" int xbg_completion_wait_selftest(char *report,size_t bytes);
 #include "xbg_spirv_raster.h"
 #include "xbg_spirv_occb.h"   // [ETERNAL occbatch] DM_GFX_OCC_BATCH: counted draws without occlusion queries
 #include "xbg_spirv_gspass.h"
+#include "xbg_fcache_core.h"   // [ETERNAL fcache] DM_GFX_FCACHE: digest / tokens / plan table (host test tests/fcache_core_test.cpp)
 #include "xbg_spirv_poolidx.h"   // [ETERNAL] bindless residency: pool indices a draw can take
 #include "xbg_spirv_bda.h"   // [ETERNAL] DM_GFX_BDA: UBO-addressed storage buffers as physical pointers (namespace bda)
 #include "xbg_spirv_poolfb.h"   // [ETERNAL p3] DM_GFX_BINDLESS_FEEDBACK: pool accesses report their ids to the GPU usage bitmap
@@ -910,6 +911,8 @@ bool ab_frame_on=true;
 // Which optimization gfx-ab-toggle switches off in its off phase (marker gfx-ab-target: wtrack, pipefast, query or timestamps).
 char ab_target[16]={0};
 inline bool ab_off(const char *name){return ab_period>0 && !ab_frame_on && !strcmp(ab_target,name);}
+// [ETERNAL fcache] DM_GFX_FCACHE switches and the epochs that invalidate its plans (the cache: xbg_fcache_engine.h, included before descriptors())
+namespace fcache{int mode=-1,verify=0;uint64_t epoch=1,pipe_gen=1;void report(double f);fcc::Tokens tokens;}
 bool ab_enabled(){if(ab_period<=0)return true;ab_on=((std::chrono::steady_clock::now().time_since_epoch().count()/1000000000ll/ab_period)&1)==0;return ab_on;}
 // [ETERNAL record-thread] DM_GFX_RECORD_THREAD=0|1|2 (default 0), ported from DOOM 2016 (xbg_game.cpp namespace vkrec; BUGS_AND_FIXES 3.21 there).
 // 0: every vkrec::Cmd* wrapper calls Vulkan directly, exactly as before (one predictable branch per call). 1: the translation thread keeps every
@@ -2205,6 +2208,7 @@ void perf_frame(){
     if(warm::sh_hits || warm::sh_sync){xbg_logf("NVN PERF warm_sh hits=%llu waits=%llu wait_ms=%.1f sync=%llu recorded=%llu prebuilt=%llu prebuild_failed=%llu prebuild_ms=%.0f",(unsigned long long)warm::sh_hits,(unsigned long long)warm::sh_waits,warm::sh_wait_ns/1e6,(unsigned long long)warm::sh_sync,(unsigned long long)warm::sh_recorded,(unsigned long long)warm::sh_built.load(),(unsigned long long)warm::sh_failed.load(),warm::sh_build_ns.load()/1e6);warm::sh_hits=warm::sh_waits=warm::sh_wait_ns=warm::sh_sync=0;}
     xbg_logf("NVN PERF setcache ab=%d hits=%.1f misses=%.1f template=%.1f plain=%.1f memo_hits=%.1f memo_misses=%.1f memo_front=%.1f why=texel%.1f/simg%.1f/dm%.1f/dynbuf%.1f/store%.1f/default%.1f/slot%.1f/tslot%.1f/unstable%.1f/ssbo_local%.1f bindless=%d draws%.1f/hits%.1f/stored%.1f/hpeek%.1f/speek%.1f/zero%.1f hit_pct=%.0f",int(ab_frame_on),set_cache_hits/f,set_cache_misses/f,template_updates/f,plain_updates/f,desc_memo_hits/f,desc_memo_misses/f,memo_front_hits/f,desc_memo_why[0]/f,desc_memo_why[1]/f,desc_memo_why[2]/f,desc_memo_why[3]/f,desc_memo_why[4]/f,desc_memo_why[5]/f,desc_memo_why[6]/f,desc_memo_why[7]/f,desc_memo_why[9]/f,desc_memo_why[10]/f,int(memo_bindless()),memo_bl[0]/f,memo_bl[1]/f,memo_bl[2]/f,memo_bl[3]/f,memo_bl[4]/f,memo_bl[5]/f,100.0*desc_memo_hits/std::max<double>(1,double(desc_memo_hits+set_cache_hits+set_cache_misses)));desc_memo_hits=desc_memo_misses=memo_front_hits=0;for(auto &w:desc_memo_why)w=0;for(auto &w:memo_bl)w=0;xbg_logf("NVN PERF keydiff shader%.0f pool%.0f ubo%.0f uaddr%.0f size%.0f vp%.0f alpha%.0f drv%.0f tex%.0f samp%.0f saddr%.0f same%.0f new%.0f len%.0f",key_diff[0]/tf,key_diff[1]/tf,key_diff[2]/tf,key_diff[3]/tf,key_diff[4]/tf,key_diff[5]/tf,key_diff[6]/tf,key_diff[7]/tf,key_diff[8]/tf,key_diff[9]/tf,key_diff[10]/tf,key_diff[11]/tf,key_diff[12]/tf,key_diff[13]/tf);for(auto &k:key_diff)k=0;   // per timed frame
     memogen::report(f);   // [ETERNAL nx2a] DM_GFX_MEMO_GEN
+    fcache::report(f);   // [ETERNAL fcache] DM_GFX_FCACHE
     descfast::report(f,tf);   // [P5] DM_GFX_DESC_FAST
     pushd::report(f);   // [P5] DM_GFX_PUSH_DESC
     // [ETERNAL] desc_memo_why[3] ("dynbuf") counts every stale hit; split by cause. stale = memo entries found by key but rejected, per frame:
@@ -6841,11 +6845,11 @@ if(pipe_stats && !pstat_env)pstat_log(out.pipeline);uint64_t dt=timing_clock()-t
         // All prior draws/dispatches waited their fence. This lookup occurs
         // before binding the current pipeline; no retained entry is in flight.
         auto oldest=std::min_element(pipeline_objects.begin(),pipeline_objects.end(),[](const auto &a,const auto &b){return a.second.last_used<b.second.last_used;});
-        {VkPipeline old=oldest->second.pipeline;occb::forget(old);   /* [ETERNAL occbatch] its counting variant goes too */retire_handle([old]{vkDestroyPipeline(cfg.device,old,nullptr);});for(auto f=pipeline_fast.begin();f!=pipeline_fast.end();)if(f->second==old)f=pipeline_fast.erase(f);else ++f;dynst::pod_erase(old);pipe_memo_valid=false;}pipeline_objects.erase(oldest);++pipeline_counts.evictions;
+        {VkPipeline old=oldest->second.pipeline;occb::forget(old);   /* [ETERNAL occbatch] its counting variant goes too */retire_handle([old]{vkDestroyPipeline(cfg.device,old,nullptr);});for(auto f=pipeline_fast.begin();f!=pipeline_fast.end();)if(f->second==old)f=pipeline_fast.erase(f);else ++f;dynst::pod_erase(old);pipe_memo_valid=false;++fcache::pipe_gen;}pipeline_objects.erase(oldest);++pipeline_counts.evictions;
     }
     pipeline_objects.emplace(std::string(bytes),PipelineEntry{out.pipeline,++pipeline_tick});
 }
-void clear_pipeline_objects(){occb::forget_all();   /* [ETERNAL occbatch] */for(auto &p:pipeline_objects)vkDestroyPipeline(cfg.device,p.second.pipeline,nullptr);pipeline_objects.clear();pipeline_fast.clear();dynst::pod_clear();pipe_memo_valid=false;}
+void clear_pipeline_objects(){occb::forget_all();   /* [ETERNAL occbatch] */for(auto &p:pipeline_objects)vkDestroyPipeline(cfg.device,p.second.pipeline,nullptr);pipeline_objects.clear();pipeline_fast.clear();dynst::pod_clear();pipe_memo_valid=false;++fcache::pipe_gen;}
 struct PipelineDefinition {
     std::vector<uint32_t> words;bool valid=false;
     void assign(const XbgPipelineKey &k,bool ok){valid=ok && k.valid;if(valid)words.assign(k.words,k.words+k.count);}
@@ -6968,6 +6972,7 @@ namespace bindless{void invalidate();}
 #endif
 void clear_descriptor_caches(){
     memogen_clear();   // [ETERNAL nx2a] DM_GFX_MEMO_GEN records
+    ++fcache::epoch;++fcache::pipe_gen;   // [ETERNAL fcache] every plan (layouts / pipelines go)
 #ifdef DM_GAME_ETERNAL
     bindless::invalidate();   // its samplers die with sampler_cache below
 #endif
@@ -7322,11 +7327,15 @@ void upgrade_mutable(Image &im,VkFormat want){
     ++memo_epoch;img_cache.clear();++mutable_upgrades;last_pass_reset();
     xbg_logf("NVN mutable upgrade serial=%llu fmt=%d listed_formats=%zu %ux%ux%u levels=%u layers=%u copied=%d total=%llu",(unsigned long long)im.source.serial,int(im.fmt),im.view_formats.size(),im.width,im.height,im.depth,im.levels,im.layers,int(copied),(unsigned long long)mutable_upgrades);
 }
+// [ETERNAL fcache] liveness token of a DescMemo: a plan holds (slot, uid) instead of trusting the pointer; the entry's death (erase, clear, slot memo
+// drop) releases the slot. A copy is another entry (no token), a move hands the token over.
+struct FcTok{uint32_t i=0;FcTok()=default;FcTok(const FcTok&){}FcTok(FcTok &&o)noexcept:i(o.i){o.i=0;}FcTok &operator=(const FcTok&){fcache::tokens.release(i);i=0;return *this;}
+    FcTok &operator=(FcTok &&o)noexcept{if(this!=&o){fcache::tokens.release(i);i=o.i;o.i=0;}return *this;}~FcTok(){fcache::tokens.release(i);}};
 struct DescMemo{const LayoutEntry *entry;VkDescriptorSet set;VkPipelineLayout pipeline_layout;std::vector<uint32_t> dynamic_offsets;std::vector<MemoImage> images;struct Dyn{uint64_t order;VkBuffer buffer;uint32_t offset;bool uniform;uint8_t src=0,ns=0,bank=0;uint16_t w=0xffff;};std::vector<Dyn> dyn;   // w: [P5] the write (payload index) of this dynamic buffer
 bool persistent=false;std::vector<std::pair<uint64_t,const void*>> tex_ids;struct Stor{uint64_t base,bytes;VkBuffer buffer;VkDeviceSize offset;};std::vector<Stor> stor;
     struct Texel{const RegisteredTexture *record;uint64_t revision,base,bytes,gen;uint32_t format;};std::vector<Texel> texel;uint64_t checked_gen=0;size_t reserve=0;uint64_t vgen=0;
     struct VF{DescMemo *v=nullptr;uint64_t egen=0,h=0;};VF vf[2];uint8_t vf_next=0;   // [P5] DM_GFX_DESC_FAST 1: variants of this (base) entry by dynamic-buffer signature (h), valid while no entry of the slot's memo was erased (egen)
-    std::vector<DescEntry> payload;uint64_t psig=0;bool pay_ok=false;};   // [P5] DM_GFX_DESC_FAST 2: the build's template payload (write order) and its signature hash   // vgen: DM_GFX_DESC_REUSE variant, desc_stream_gen+1 when stored; checked_gen: memo_check_gen at its last passed image checks   // texel: resident uniform texel buffers (texel_acquire)
+    std::vector<DescEntry> payload;uint64_t psig=0;bool pay_ok=false;FcTok fct;};   // [P5] DM_GFX_DESC_FAST 2: the build's template payload (write order) and its signature hash   // vgen: DM_GFX_DESC_REUSE variant, desc_stream_gen+1 when stored; checked_gen: memo_check_gen at its last passed image checks   // texel: resident uniform texel buffers (texel_acquire)
 struct DynUbo{uint64_t order,address;size_t copy;};
 // Cross-frame memo (Claude C147): the memo lives per frame slot and survives submits. An entry is persistent when its set
 // holds no per-frame snapshot except dynamic uniform buffers (re-snapshotted on every hit, only the offset moves) and the
@@ -8715,6 +8724,7 @@ uint32_t memo_lookup(Descriptors &out,Commands &commands,const std::vector<uint6
 uint64_t ns_total=0;
 } // namespace stagesets
 #endif
+#include "xbg_fcache_engine.h"   // [ETERNAL fcache] DM_GFX_FCACHE (namespace fcache)
 int in_descriptors=0;   // [ETERNAL] a submission inside descriptors() invalidates its Descriptors / memo iterators: logged in submit_slots, handled by desc_abandon
 namespace stagesets{extern int mode;extern size_t seg[5];void potential(const std::vector<uint64_t> &key,bool ok,Shader *const *sh);}   // [ETERNAL nx2b] defined with the bind cache
 void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc{InDesc(){
@@ -8731,6 +8741,7 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
     if(DESC_ABANDON(out))return;   // [ETERNAL] the sync's get_image ended the submission
 #endif
     need(!read_preflight || (pending_writebacks.empty() && pending_reports.empty()),"Unresolved CPU reads at descriptor entry");
+    {const int fr=fcache::desc_try(out,commands,compute);if(fr==1){dfc.kind=0;return;}if(fr==2)return;}   // [ETERNAL fcache] DM_GFX_FCACHE 0x2: the plan's memo entry (0: not taken, go on)
     DF_PH(0);uint64_t tm0=perf_clock();struct MemoClock{uint64_t t0;~MemoClock(){}} mc{tm0};
     static std::vector<uint64_t> key;key.clear();static std::vector<uint8_t> ktag;ktag.clear();
     // ktag (which part of the key each word is) only feeds the keydiff census, so it is filled on timed frames only (one in
@@ -8902,6 +8913,7 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
                         ++desc_memo_misses;if(bl_key)++memo_bl[2];if(!base_gone && store_key==&key2 && descfast::on(descfast::VFRONT))descfast::vfront_put(*base,vsuf,&ins.first->second);}
                     ++memo_mod_gen;++descfast::clones;dfc.kind=2;return;}
                 if(hpush){out.push=true;out.payload.assign(m.payload.begin(),m.payload.end());for(auto &d:cdyn){out.payload[d.w].buffer.buffer=d.buffer;out.payload[d.w].buffer.offset=d.offset;}++pushd::hits;}   // [P5] DM_GFX_PUSH_DESC
+                fcache::note_desc(m,mrec,hpush);   // [ETERNAL fcache] this slot's entry for the draw's plan
                 out.entry=m.entry;out.set=m.set;out.pipeline_layout=m.pipeline_layout;out.dynamic_offsets=offsets;++desc_memo_hits;if(bl_key)++memo_bl[1];if(via_variant)++desc_variant_hits;if(m.persistent)++xmemo_hits;desc_ns[5]+=perf_clock()-tm0;DF_PH(7);dfc.kind=0;return;}
                 ++desc_memo_why[3];if(cause>=0)++desc_stale[cause];
                 if(store_key==&key2)make_key2();   // [P5] a front hit leaves key2 unbuilt
@@ -10296,6 +10308,7 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
          if(u.address && u.size>=13*16){const float *f=reinterpret_cast<const float*>(uintptr_t(u.address)+12*16);fprintf(draw_log_fp,"c4[12]=%g,%g,%g,%g ",f[0],f[1],f[2],f[3]);}}
         fprintf(draw_log_fp,"depth=%llu cmask=%#x blend0=%u/%u/%u\n",state.rt.depth?(unsigned long long)state.rt.depth->serial:0ull,state.mask.mask,unsigned(state.blend[0].src_rgb),unsigned(state.blend[0].dst_rgb),unsigned(state.blend[0].eq_rgb));}pre_scope.reset();CPU_SCOPE(Draw);DrawRoot draw_timing_root(&cpu_scope);provenance_draw();
     need(state.rt.n>=0 && state.rt.n<=8,"Invalid draw color target count");
+    fcache::Draw fc_draw(prim,indexed,gi!=nullptr);   // [ETERNAL fcache] DM_GFX_FCACHE: this draw's plan (state digest key, after the prologue)
     VkShaderModule modules[5]{};for(unsigned i=0;i<5;i++)if(state.shader[i])modules[i]=state.shader[i]->module;
     // [ETERNAL gpu-ports, from DOOM 2016 r3] DM_GFX_NO_PSIZE: no point is rasterized (not a point list, polygonMode FILL / LINE) and the vertex stage is the last geometry stage
     // (no tessellation, no GS; a GS the pass-through bypass dropped above counts as gone): the vertex module without the gl_PointSize store. All that selects it is in the pipeline memo key.
@@ -10333,17 +10346,23 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
 #ifdef DM_GAME_ETERNAL
     if(bindless::uses(false))bindless::sync(recording_slot().cmd,false);   // [ETERNAL] mirror sync may end the submission (uploads): do it before taking the command buffer
 #endif
-    Commands c(true);Descriptors &d=descriptors_stable(c,false);
+    const uint64_t fc_t0=perf_clock();Commands c(true);Descriptors &d=descriptors_stable(c,false);if(fc_t0)fcache::time_desc(perf_clock()-fc_t0);fcache::desc_verify(d);   // [ETERNAL fcache] timing / verify
 #ifdef DM_GAME_ETERNAL
     {VkCommandBuffer now=recording_slot().cmd;if(now!=c.command){static unsigned n=0;if(n++<8)xbg_logf("NVN draw: descriptors() ended the submission (cb %p -> %p); recording into the new one",(void*)c.command,(void*)now);c.command=now;}}
 #endif
 Pass p;create_pass(p,c);DRAW_MARK(2);
     VkVertexInputBindingDescription binding_slots[16];uint32_t binding_used=0;int zero_binding=-1;static std::vector<VkVertexInputBindingDescription> bindings;   // [ETERNAL] hoisted above the fast block: the draw's vertex buffers need them on both paths
     PipelineLease pipeline;bool fast_hit=false;
+    // [ETERNAL fcache] DM_GFX_FCACHE 0x1: the plan's pipeline, under the DRAW_FAST block's own conditions (the plan key is the state part of the pipeline memo key,
+    // pipe_try compares the rest: layout / pass definitions, render pass, pipeline layout, samples, colours)
+    const uint64_t fc_tp=perf_clock();bool fc_pipe=false;
+    if(fcache::cur && draw_fast && pipe_memo && pipeline_fast_enabled && !capture.active && !occb::slow_once && !ab_off("pipefast") && !ab_off("pipememo") && d.entry->definition.valid && p.definition->valid
+       && fcache::pipe_try(&d.entry->definition,p.definition,p.pass,d.pipeline_layout,p.samples,active_colors)){const fcache::Plan &fp=*fcache::cur;
+        pipeline.pipeline=fp.pipe;bindings.assign(fp.b,fp.b+fp.nb);zero_binding=fp.zero;state.restart_eff=fp.restart_eff;++pipe_memo_hits;++pipe_draw_fast_hits;fast_hit=fc_pipe=true;}
     // [ETERNAL] DM_GFX_DRAW_FAST fast block: the pipeline memo's key is raw state (pipe_memo_fill) + the layout / pass handles, all known here. Equal to the previous draw's key =
     // the pipeline of the previous draw, so the ~12 CreateInfo structs (attribute loop with format_properties, blend conversion, depth-stencil, ...) are never built: only restart_eff
     // (a key field) and the vertex binding list (the vertex-buffer snapshots below) are computed. Same inputs, same pipeline as the slow path's own memo check; capture runs keep the slow path (it logs).
-    if(draw_fast && pipe_memo && (pipe_memo_valid || (dyn_state_mode()&2)) && pipeline_fast_enabled && !capture.active && !occb::slow_once && !ab_off("pipefast") && !ab_off("pipememo") && d.entry->definition.valid && p.definition->valid){
+    if(!fc_pipe && draw_fast && pipe_memo && (pipe_memo_valid || (dyn_state_mode()&2)) && pipeline_fast_enabled && !capture.active && !occb::slow_once && !ab_off("pipefast") && !ab_off("pipememo") && d.entry->definition.valid && p.definition->valid){
         {const VkPrimitiveTopology t=topology(prim);uint32_t re=0;
          if(state.restart.on && indexed && (t==VK_PRIMITIVE_TOPOLOGY_LINE_STRIP || t==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP || t==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN || t==VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY || t==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY))
              re=state.restart.index==(indexed->itype==0?0xffu:indexed->itype==1?0xffffu:0xffffffffu)?1u:0u;
@@ -10430,6 +10449,8 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
     }   // [ETERNAL] !fast_hit
     // gfx-async-pipelines: this draw is skipped while its pipeline builds in the background
     if(!pipeline.pipeline)return;holes_diag_note(active_colors);   /* [ETERNAL fix2/holes] DM_GFX_HOLES_DIAG */
+    if(fc_tp)fcache::time_pipe(perf_clock()-fc_tp,fc_pipe,fast_hit);   // [ETERNAL fcache] the plan learns (and a verify draw compares) what the full path chose
+    if(!fc_pipe)fcache::pipe_after(&d.entry->definition,p.definition,p.pass,d.pipeline_layout,p.samples,active_colors,pipeline.pipeline,pipeline.transient,bindings,zero_binding,state.restart_eff);
     // [ETERNAL] The window is [w0, w0+len) with len 60, or half the period when the period is 60 or less: a period <= 60 kept every
     // frame inside some window, so `fr >= w0+60` never came and nothing was printed. A window still unprinted when the next one
     // starts is printed then (pstat_win: the window being collected).
@@ -10596,7 +10617,8 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
     vkrec::draw_done();   // [ETERNAL cpu] DM_GFX_RECORD_BATCH: the draw's packets go to dm-record together
     DRAW_MARK(6);   // [perf4] section boundary (DM_GFX_DRAW_PROFILE): time since the previous mark goes to section 6-1
     mark_storage_images();
-    for(unsigned st=0;st<5 && !storage_image_draw;st++)if(state.shader[st])for(auto &b:state.shader[st]->bindings)if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE){storage_image_draw=true;break;}
+    if(!storage_image_draw){const int fs=fcache::simg();   // [ETERNAL fcache] 0x4: the shaders' storage-image test from the plan
+        if(fs>=0)storage_image_draw=fs!=0;else{bool si=false;for(unsigned st=0;st<5 && !si;st++)if(state.shader[st])for(auto &b:state.shader[st]->bindings)if(b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE){si=true;break;}storage_image_draw=si;fcache::simg_store(si);}}
     // A capture writeback can retire the slot and clear d before the image readbacks; retain metadata and owners first.
     std::vector<Descriptors::InputImage> capture_inputs;std::vector<Descriptors::InputBuffer> capture_buffers;if(capture.active){capture_inputs=d.capture_inputs;capture_buffers=d.capture_buffers;}
     if(!occlusion_batch_enabled)end_occlusion_query();c.finish();++perf.draws;++gsync::work;if(d.needs_writeback())gsync::cur_veto=true;++pass_prof_draws;pass_prof_verts+=uint64_t(uint32_t(count))*instances;
@@ -11436,28 +11458,28 @@ void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
             bindless::ub_written(a[0],a[1]);
 #endif
             break;}
-        case OP_SET_RT:state.rt=payload<p_set_rt>(p,n);break;
+        case OP_SET_RT:state.rt=payload<p_set_rt>(p,n);FC_MARK(&state.rt,sizeof state.rt);break;   // FC_MARK: [ETERNAL fcache] the state digest (xbg_fcache_engine.h)
         case OP_CLEAR_COLOR:{auto a=payload<p_clear_color>(p,n);clear_attachment(&a,nullptr);break;}
         case OP_COUNT_+9:{auto a=payload<xbg_typed_clear>(p,n);clear_attachment(&a.color,nullptr,a.scalar);break;}
         case OP_CLEAR_DS:{auto a=payload<p_clear_ds>(p,n);clear_attachment(nullptr,&a);break;}
-        case OP_VIEWPORTS:{auto a=payload<p_viewports>(p,n);need(a.first==0 && a.n==1,"Multiple viewports unsupported");state.viewport.x=a.v[0][0];state.viewport.y=a.v[0][1];state.viewport.width=a.v[0][2];state.viewport.height=a.v[0][3];break;}
-        case OP_SCISSOR:{auto a=payload<p_scissor>(p,n);need(a.w>=0 && a.h>=0,"Invalid scissor dimensions");state.scissor={{a.x,a.y},{uint32_t(a.w),uint32_t(a.h)}};break;}
-        case OP_DEPTH_RANGE:{auto a=payload<p_depth_range>(p,n);state.viewport.minDepth=a.n;state.viewport.maxDepth=a.f;break;}
+        case OP_VIEWPORTS:{auto a=payload<p_viewports>(p,n);need(a.first==0 && a.n==1,"Multiple viewports unsupported");state.viewport.x=a.v[0][0];state.viewport.y=a.v[0][1];state.viewport.width=a.v[0][2];state.viewport.height=a.v[0][3];FC_MARK(&state.viewport,sizeof state.viewport);break;}
+        case OP_SCISSOR:{auto a=payload<p_scissor>(p,n);need(a.w>=0 && a.h>=0,"Invalid scissor dimensions");state.scissor={{a.x,a.y},{uint32_t(a.w),uint32_t(a.h)}};FC_MARK(&state.scissor,sizeof state.scissor);break;}
+        case OP_DEPTH_RANGE:{auto a=payload<p_depth_range>(p,n);state.viewport.minDepth=a.n;state.viewport.maxDepth=a.f;FC_MARK(&state.viewport,sizeof state.viewport);break;}
         case OP_BIND_PROGRAM:{CPU_SCOPE(Program);auto a=payload<p_bind_program>(p,n);need(!a.prog || a.prog->nstage<=6,"Invalid bound program");
             if(pending_prog.on){if(a.prog && !(pending_prog.stages&~a.stages))pending_prog.on=false;else resolve_pending_prog();}   // [ETERNAL async] replaced whole, or its other stages must stay
             for(unsigned st=0;st<6;st++)if(a.stages&(1u<<nvn_stage[st]))state.shader[st]=nullptr;if(!a.prog)break;
             if(program_pending(a.prog)){if(pending_prog.since_serial!=a.prog->serial){pending_prog.since_serial=a.prog->serial;pending_prog.since=stats.presents.load(std::memory_order_relaxed);}pending_prog.on=true;pending_prog.prog=*a.prog;pending_prog.stages=a.stages;missing_program=false;break;}   // [ETERNAL async] DM_GFX_ASYNC_PIPE 0x2
             const std::array<Shader*,6> &loaded=program_shaders(a.prog);missing_program=false;for(unsigned i=0;i<a.prog->nstage;i++){Shader *s=loaded[i];if(!s){missing_program=true;continue;}if(a.stages&(1u<<nvn_stage[s->stage]))state.shader[s->stage]=s;}break;}
-        case OP_BIND_STATE:{auto a=payload<p_bind_state>(p,n);switch(a.kind){case 0:{blend_st b;memcpy(&b,a.bytes,sizeof(b));state.blend[b.target]=b;break;}case 1:memcpy(&state.color,a.bytes,sizeof(state.color));break;case 2:memcpy(&state.mask,a.bytes,sizeof(state.mask));break;case 3:memcpy(&state.ms,a.bytes,sizeof(state.ms));break;case 4:memcpy(&state.poly,a.bytes,sizeof(state.poly));break;case 5:memcpy(&state.ds,a.bytes,sizeof(state.ds));break;default:xbg_fatalf("Unknown NVN state object %d",a.kind);}break;}
-        case OP_BIND_VATTR:{auto a=variable_payload<p_bind_vattr>(p,n);need(a.first==0 && a.n>=0 && a.n<=16 && n>=offsetof(p_bind_vattr,st)+size_t(a.n)*4,"Invalid vertex attribute record");need(xbg_vertex_attributes_replace(state.attrib,reinterpret_cast<const uint32_t*>(a.st),a.n)==0,"Invalid vertex attribute replacement");break;}
-        case OP_BIND_VSTREAM:{auto a=variable_payload<p_bind_vstream>(p,n);need(a.first>=0 && a.n>=0 && a.first+a.n<=16 && n>=offsetof(p_bind_vstream,st)+size_t(a.n)*sizeof(vs_st),"Invalid vertex stream record");memcpy(state.stream+a.first,a.st,a.n*sizeof(vs_st));break;}
+        case OP_BIND_STATE:{auto a=payload<p_bind_state>(p,n);switch(a.kind){case 0:{blend_st b;memcpy(&b,a.bytes,sizeof(b));state.blend[b.target]=b;break;}case 1:memcpy(&state.color,a.bytes,sizeof(state.color));break;case 2:memcpy(&state.mask,a.bytes,sizeof(state.mask));break;case 3:memcpy(&state.ms,a.bytes,sizeof(state.ms));break;case 4:memcpy(&state.poly,a.bytes,sizeof(state.poly));break;case 5:memcpy(&state.ds,a.bytes,sizeof(state.ds));break;default:xbg_fatalf("Unknown NVN state object %d",a.kind);}FC_MARK(state.blend,offsetof(State,viewport)-offsetof(State,blend));break;}
+        case OP_BIND_VATTR:{auto a=variable_payload<p_bind_vattr>(p,n);need(a.first==0 && a.n>=0 && a.n<=16 && n>=offsetof(p_bind_vattr,st)+size_t(a.n)*4,"Invalid vertex attribute record");need(xbg_vertex_attributes_replace(state.attrib,reinterpret_cast<const uint32_t*>(a.st),a.n)==0,"Invalid vertex attribute replacement");FC_MARK(state.attrib,sizeof state.attrib);break;}
+        case OP_BIND_VSTREAM:{auto a=variable_payload<p_bind_vstream>(p,n);need(a.first>=0 && a.n>=0 && a.first+a.n<=16 && n>=offsetof(p_bind_vstream,st)+size_t(a.n)*sizeof(vs_st),"Invalid vertex stream record");memcpy(state.stream+a.first,a.st,a.n*sizeof(vs_st));FC_MARK(state.stream+a.first,a.n*sizeof(vs_st));break;}
         case OP_BIND_VBUF:{auto a=variable_payload<p_bind_vbuf>(p,n);need(a.first>=0 && a.n>=0 && a.first+a.n<=16 && n>=offsetof(p_bind_vbuf,r)+size_t(a.n)*sizeof(NVNbufferRange),"Invalid vertex buffer record");memcpy(state.vb+a.first,a.r,a.n*sizeof(NVNbufferRange));break;}
         case OP_BIND_UBO:case OP_BIND_SSBO:{CPU_SCOPE2(Bind);auto a=payload<p_bind_buf>(p,n);need(a.stage>=0 && a.stage<6 && a.index>=0 && a.index<16,"Invalid shader buffer slot");{NVNbufferRange &d=(h.op==OP_BIND_UBO?state.ub:state.sb)[a.stage][a.index];   // [ETERNAL nx2a] memogen: real changes only
              if(d.address!=uint64_t(a.addr) || d.size!=uint64_t(a.size)){if(h.op==OP_BIND_UBO){++ubf_gen[a.stage];if(d.size!=uint64_t(a.size) || !d.address!=!a.addr)++ubs_gen[a.stage];}else ++sbf_gen[a.stage];}}
-            (h.op==OP_BIND_UBO?state.ub:state.sb)[a.stage][a.index]={a.addr,a.size};++buf_gen[a.stage];break;}
-        case OP_BIND_TEX:case OP_BIND_SAMP:case OP_BIND_IMG:{CPU_SCOPE2(Bind);auto a=variable_payload<p_bind_handles>(p,n);need(a.stage>=0 && a.stage<6 && a.first>=0 && a.n>=0 && a.n<=32 && a.first+a.n<=(h.op==OP_BIND_IMG?16:128) && n>=offsetof(p_bind_handles,h)+size_t(a.n)*8,"Invalid descriptor binding record");uint64_t *dst=h.op==OP_BIND_IMG?state.img[a.stage]:h.op==OP_BIND_SAMP?state.samp[a.stage]:state.tex[a.stage];if(memcmp(dst+a.first,a.h,a.n*8))++tsi_gen[a.stage];memcpy(dst+a.first,a.h,a.n*8);++tex_gen[a.stage];break;}
-        case OP_STENCIL:{auto a=payload<p_stencil>(p,n);need(a.face>=0 && a.face<=3 && a.which>=0 && a.which<=2,"Invalid stencil state");for(unsigned i=0;i<2;i++)if(a.face&(1<<i)){if(a.which==0)state.stencil_compare[i]=a.value_mask;else if(a.which==1)state.stencil_write[i]=a.mask;else state.stencil_ref[i]=a.ref;}break;}
-        case OP_POLY_OFFSET:{auto a=payload<p_poly_offset>(p,n);state.bias[0]=a.factor;state.bias[1]=a.units;state.bias[2]=a.clamp;break;}
+            (h.op==OP_BIND_UBO?state.ub:state.sb)[a.stage][a.index]={a.addr,a.size};FC_MARK(&(h.op==OP_BIND_UBO?state.ub:state.sb)[a.stage][a.index],sizeof(NVNbufferRange));++buf_gen[a.stage];break;}
+        case OP_BIND_TEX:case OP_BIND_SAMP:case OP_BIND_IMG:{CPU_SCOPE2(Bind);auto a=variable_payload<p_bind_handles>(p,n);need(a.stage>=0 && a.stage<6 && a.first>=0 && a.n>=0 && a.n<=32 && a.first+a.n<=(h.op==OP_BIND_IMG?16:128) && n>=offsetof(p_bind_handles,h)+size_t(a.n)*8,"Invalid descriptor binding record");uint64_t *dst=h.op==OP_BIND_IMG?state.img[a.stage]:h.op==OP_BIND_SAMP?state.samp[a.stage]:state.tex[a.stage];if(memcmp(dst+a.first,a.h,a.n*8))++tsi_gen[a.stage];memcpy(dst+a.first,a.h,a.n*8);FC_MARK(dst+a.first,size_t(a.n)*8);++tex_gen[a.stage];break;}
+        case OP_STENCIL:{auto a=payload<p_stencil>(p,n);need(a.face>=0 && a.face<=3 && a.which>=0 && a.which<=2,"Invalid stencil state");for(unsigned i=0;i<2;i++)if(a.face&(1<<i)){if(a.which==0)state.stencil_compare[i]=a.value_mask;else if(a.which==1)state.stencil_write[i]=a.mask;else state.stencil_ref[i]=a.ref;}FC_MARK(state.stencil_compare,offsetof(State,copy_stride)-offsetof(State,stencil_compare));break;}
+        case OP_POLY_OFFSET:{auto a=payload<p_poly_offset>(p,n);state.bias[0]=a.factor;state.bias[1]=a.units;state.bias[2]=a.clamp;FC_MARK(state.bias,sizeof state.bias);break;}
         case OP_DRAW:{auto a=payload<p_draw>(p,n);draw(a.prim,a.first,a.count,nullptr);break;}
         case OP_DRAW_IDX:{auto a=payload<p_draw_idx>(p,n);draw(a.prim,0,a.count,&a);break;}
         case OP_DISPATCH:dispatch(payload<p_dispatch>(p,n));break;
@@ -11487,8 +11509,8 @@ void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
         case OP_CLEAR_TEX:clear_texture(payload<p_clear_tex>(p,n));break;
         case OP_COPY_STRIDE:state.copy_stride=payload<p_copy_stride>(p,n).stride;need(state.copy_stride>=0,"Negative copy stride");break;
         case OP_COPY_IMAGE_STRIDE:state.copy_image_stride=payload<p_copy_stride>(p,n).stride;need(state.copy_image_stride>=0,"Negative copy image stride");break;
-        case OP_BLEND_COLOR:{auto a=payload<p_blend_color>(p,n);memcpy(state.blend_color,a.rgba,16);break;}
-        case OP_COUNT_:{uint32_t size=payload<uint32_t>(p,n);need(size && size<=properties.limits.maxTessellationPatchSize,"Invalid tessellation patch size");state.patch_size=size;break;}
+        case OP_BLEND_COLOR:{auto a=payload<p_blend_color>(p,n);memcpy(state.blend_color,a.rgba,16);FC_MARK(state.blend_color,16);break;}
+        case OP_COUNT_:{uint32_t size=payload<uint32_t>(p,n);need(size && size<=properties.limits.maxTessellationPatchSize,"Invalid tessellation patch size");state.patch_size=size;FC_MARK(&state.patch_size,sizeof state.patch_size);break;}
         case OP_COUNT_+1:{auto s=payload<sync_t>(p,n);need(s.fenced && s.fence<=submitted+1,"Command wait on unresolved external sync");
             // GPU-side wait on an earlier fence of this same in-order queue: already
             // satisfied by submission order (every operation starts with a barrier).
@@ -11502,11 +11524,11 @@ void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
         case OP_COUNT_+4:{auto a=payload<xbg_wait_event>(p,n);need(a.address && a.mode<=1,"Invalid event wait");
             for(auto *list:{&pending_events,&recording_events})if(std::any_of(list->begin(),list->end(),[&](const PendingEvent &e){return e.addr==a.address;})){complete_all();break;}
             auto deadline=std::chrono::steady_clock::now()+std::chrono::nanoseconds(cfg.fence_timeout_ns);for(;;){uint32_t value=__atomic_load_n(reinterpret_cast<uint32_t*>(a.address),__ATOMIC_ACQUIRE);if(a.mode==0?value==a.value:int32_t(value-a.value)>=0)break;need(std::chrono::steady_clock::now()<deadline,"NVN event wait timeout");std::this_thread::yield();}break;}
-        case OP_COUNT_+5:state.bounds=payload<xbg_depth_bounds>(p,n);break;
+        case OP_COUNT_+5:state.bounds=payload<xbg_depth_bounds>(p,n);FC_MARK(&state.bounds,sizeof state.bounds);break;
         case OP_COUNT_+6:resolve_texture(payload<p_copy_t2t>(p,n));break;
-        case OP_X_PRIM_RESTART:state.restart=payload<p_prim_restart>(p,n);break;
-        case OP_X_DEPTH_CLAMP:state.depth_clamp=payload<p_flag>(p,n).on!=0;break;
-        case OP_X_RAST_DISCARD:state.rast_discard=payload<p_flag>(p,n).on!=0;break;
+        case OP_X_PRIM_RESTART:state.restart=payload<p_prim_restart>(p,n);FC_MARK(&state.restart,sizeof state.restart);break;
+        case OP_X_DEPTH_CLAMP:state.depth_clamp=payload<p_flag>(p,n).on!=0;FC_MARK(&state.depth_clamp,4);break;
+        case OP_X_RAST_DISCARD:state.rast_discard=payload<p_flag>(p,n).on!=0;FC_MARK(&state.rast_discard,4);break;
         case OP_X_RENDER_COND:condr::set(payload<p_render_cond>(p,n));break;
         case OP_X_FENCE_SYNC:break;   // fenced by the submit (hle_nvn.c nvnQueueSubmitCommands); nothing to replay
         case OP_X_CLEAR_BUF:{auto a=payload<p_clear_buf>(p,n);need(a.addr && !(a.addr&3) && a.size<=256ull*1024*1024,"Invalid buffer clear");uint64_t bytes=a.size&~uint64_t(3);if(!bytes)break;
@@ -11684,7 +11706,7 @@ extern "C" int xbg_game_initialize(const xbg_game_config *c,char *error,size_t b
     (void)dyn_state_mode();dynst::init();   // [ETERNAL nx2b] DM_GFX_DYN_STATE: before warm::start (its list file follows the mode)
     xbg_module_id_hook=warm::module_id;{std::string lp=warm::list_path();FILE *nw=fopen((lp.substr(0,lp.find_last_of('/'))+"/gfx-no-warm").c_str(),"rb");warm::enabled=!nw;if(nw)fclose(nw);}warm::start();
     crumbs::init();skipk::init();ctl::start();(void)probes::on();   // [ETERNAL nx2b] DM_GFX_CRUMBS / DM_GFX_SKIP_KEYS (the device exists) / DM_CTL
-    wtrack::enabled=false;memogen_clear();state=State{};state.color.logic_op=3;state.color.alpha_func=8;for(unsigned i=0;i<8;i++)state.blend[i]={i,2,1,2,1,1,1};stats.reset();timing=XbgCpuTiming(timing_clock);++timing_gen;pipeline_counts={};pipeline_before={};pipeline_tick=0;timing_active=false;timing_first=timing_last=0;live_profile_used=false;descriptor_detail=false;descriptor_timing=XbgDescriptorTiming{};descriptor_root=nullptr;draw_detail=false;draw_timing=XbgDrawTiming{};draw_root=nullptr;completed=0;last_attachment_trace=UINT64_MAX;sampler_mirror_clamp_enabled=VK_FALSE;sampler_minmax_enabled=VK_FALSE;failed=false;error_text[0]=0;initialized=true;
+    wtrack::enabled=false;memogen_clear();state=State{};state.color.logic_op=3;state.color.alpha_func=8;for(unsigned i=0;i<8;i++)state.blend[i]={i,2,1,2,1,1,1};fcache::state_reset();stats.reset();timing=XbgCpuTiming(timing_clock);++timing_gen;pipeline_counts={};pipeline_before={};pipeline_tick=0;timing_active=false;timing_first=timing_last=0;live_profile_used=false;descriptor_detail=false;descriptor_timing=XbgDescriptorTiming{};descriptor_root=nullptr;draw_detail=false;draw_timing=XbgDrawTiming{};draw_root=nullptr;completed=0;last_attachment_trace=UINT64_MAX;sampler_mirror_clamp_enabled=VK_FALSE;sampler_minmax_enabled=VK_FALSE;failed=false;error_text[0]=0;initialized=true;
     (void)holes_fix();(void)gs_bypass_mode();(void)gs_bypass_strict();(void)equal_bias_units();gs_bypass.clear();gs_bypass_more.clear();gs_bypass_frame=UINT64_MAX;gs_bypass_clear_req=false;gs_bypass_miss_log.clear();   // [ETERNAL] startup log of the hole-hunt switches, fresh bypass records
     {std::string dir=cfg.shader_directory;size_t cut=dir.find_last_of('/');FILE *m=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-sync-submit").c_str(),"rb");bool sync_submit=false;if(m){sync_submit=fgetc(m)=='1';fclose(m);}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-async-pool-reset").c_str(),"rb");poolreset::enabled=false;if(w){poolreset::enabled=fgetc(w)!='0';fclose(w);}else if(const char *e=getenv("DM_GFX_ASYNC_POOL_RESET"))poolreset::enabled=atoi(e)!=0;poolreset::start();cthread::start();xbg_logf("NVN async command pool reset=%d (marker gfx-async-pool-reset)",int(poolreset::enabled));}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-no-bindcache").c_str(),"rb");if(w){bind_cache_enabled=false;fclose(w);}}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-no-imgcache").c_str(),"rb");if(w){img_cache_enabled=false;fclose(w);}}{FILE *w=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-pass-profile").c_str(),"rb");if(w){pass_prof_enabled=true;unsigned long long from=0,period=0,count=0;if(fscanf(w,"%llu %llu %llu",&from,&period,&count)>=2){pass_prof_next=from;pass_prof_period=period?period:1;if(count)pass_prof_until=from+count;}fclose(w);}}
     // [perf3] DM_GFX_PASS_PROF="from period count" (dm/env; "1" = 300 600 0): the per-pass GPU timestamp profile of the
@@ -11891,7 +11913,8 @@ const char *const keys[]={"DM_GFX_COND_RENDER","DM_GFX_MEMO_GEN","DM_GFX_MEMO_GE
     "DM_GFX_SAMPLES_TS","DM_GFX_OCC_TAIL","DM_GFX_PROBE_SCISSOR1","DM_GFX_DIAG",   // [ETERNAL g1]
     "DM_GFX_DISPATCH_RUNS","DM_GFX_CLEAR_OUTSIDE","DM_GFX_PASS_GMEM","DM_GFX_PASS_GMEM_DRAWS","DM_GFX_PASS_GMEM_PIXELS","DM_GFX_OCC_COPY_WFI",   // [ETERNAL gpu] xbg_gsync.h
     "DM_GFX_PROBE_TRI1","DM_GFX_PROBE_KEEPSETS","DM_GFX_RP_DEPS",   // [ETERNAL drawcost]
-    "DM_GFX_OCC_BATCH"};   // [ETERNAL occbatch]
+    "DM_GFX_OCC_BATCH",   // [ETERNAL occbatch]
+    "DM_GFX_FCACHE","DM_GFX_FCACHE_VERIFY"};   // [ETERNAL fcache]
 constexpr size_t NK=sizeof keys/sizeof keys[0];std::string last[NK];std::atomic<bool> want_state{false};
 void loop(){
     pthread_setname_np(pthread_self(),"dm-ctl");long off=0;char line[1100];
@@ -11921,7 +11944,7 @@ void start(){
 void apply(){
     const uint64_t g=ctl_gen.load(std::memory_order_acquire);if(g==seen)return;seen=g;
     if(want_state.exchange(false)){std::string all;for(size_t i=0;i<NK;i++){std::string v;ctl_env(keys[i],v);all+=" ";all+=keys[i];all+="=";all+=v;}xbg_logf("NVN ctl: state%s",all.c_str());}
-    for(size_t i=0;i<NK;i++){std::string v;ctl_env(keys[i],v);if(v==last[i])continue;const std::string was=last[i];last[i]=v;const char *k=keys[i];const long long n=v.empty()?0:strtoll(v.c_str(),nullptr,0);
+    for(size_t i=0;i<NK;i++){std::string v;ctl_env(keys[i],v);if(v==last[i])continue;const std::string was=last[i];last[i]=v;++fcache::epoch;   /* [ETERNAL fcache] any live switch drops the plans */const char *k=keys[i];const long long n=v.empty()?0:strtoll(v.c_str(),nullptr,0);
         const char *note="applied";
         if(!strcmp(k,"DM_GFX_COND_RENDER")){condr::live(int(n));continue;}
         else if(!strcmp(k,"DM_GFX_MEMO_GEN") || !strcmp(k,"DM_GFX_MEMO_GEN_VERIFY")){memogen::on();if(k[15])memogen::verify=g1::diag_off?0:int(std::max(0ll,n));else memogen::mode=int(n);memogen_clear();note="applied, records cleared";}
@@ -11957,6 +11980,8 @@ void apply(){
         else if(!strcmp(k,"DM_GFX_RP_DEPS")){gsync::init();gsync::rp_deps=int(n)&3;   // [ETERNAL drawcost] render passes cached per mode (key word), pipelines stay
             note="applied to passes begun from now (the open one keeps its dependencies; switching 2 -> 0 can show one frame of a stale depth-feedback read)";}
         else if(!strcmp(k,"DM_GFX_OCC_BATCH")){note=occb::live(v.empty()?-1:n);}   // [ETERNAL occbatch] the next counted draws
+        else if(!strcmp(k,"DM_GFX_FCACHE"))note=fcache::live(n);   // [ETERNAL fcache] the next draws
+        else if(!strcmp(k,"DM_GFX_FCACHE_VERIFY"))fcache::live_verify(n);
         else if(!strcmp(k,"DM_GFX_OCC_COPY_WFI")){occ::config();occ::copy_wfi=v.empty()?-1:int(std::clamp(n,-1ll,1ll));note=occ::copy_drain()?"applied (on)":"applied (off)";}   // [ETERNAL occ] the next slot's copies
         else if(!strcmp(k,"DM_GFX_DIAG")){g1::config();g1::diag_off=!v.empty() && n==0;const bool on=!g1::diag_off;   // [ETERNAL g1] each switch back to its own value when on
             crumbs::live(on?int(ctl_num("DM_GFX_CRUMBS",0)):0);
