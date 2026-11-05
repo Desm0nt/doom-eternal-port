@@ -89,13 +89,14 @@ void ub_note(uint64_t a, uint64_t n) {
 int cen_mode = -1;
 enum CenWhy { CW_GI, CW_COND, CW_OCC, CW_DIAG, CW_UI, CW_DYN, CW_VB, CW_IB, CW_UB, CW_SB, CW_TEX, CW_BLUB, CW_BDA, CW_N };
 static const char *const cen_names[CW_N] = { "gi", "cond", "occ", "diag", "ui", "dyn", "vb", "ib", "ub", "sb", "tex", "blub", "bda" };
+uint64_t cen_native_s6d = 0, cen_dyn_capable = 0;   // native_s6d: the only reasons are occ / cond (nrec S6d records them natively: GPU queries + GPU predicate)
 uint64_t cen_draws = 0, cen_native = 0, cen_why[CW_N] = {}, cen_rt_runs = 0, cen_skipped = 0; p_set_rt cen_rt{}; bool cen_rt_have = false;
 inline bool cen_on() { if (cen_mode < 0) { cen_mode = int(std::clamp(ctl_num("DM_GFX_NREC_CENSUS", 0), 0ll, 1ll)); if (cen_mode) xbg_logf("NVN nrec-census DM_GFX_NREC_CENSUS=%d (S6 DEFER reasons per draw; live via DM_CTL)", cen_mode); } return cen_mode > 0; }
 inline bool cen_zc(uint64_t a, uint64_t n) { return a && n && zc::enabled > 0 && zc::find(a, n) != nullptr; }
 void census(bool gi, const p_draw_idx *indexed, int count, bool counting, bool diag, bool ui, bool dyn, const std::vector<VkVertexInputBindingDescription> &vbind, int zero_binding) {
     if (!cen_on()) return;
     bool w[CW_N] = {};
-    w[CW_GI] = gi; w[CW_COND] = condr::kind != 0; w[CW_OCC] = counting; w[CW_DIAG] = diag; w[CW_UI] = ui; w[CW_DYN] = !dyn;
+    w[CW_GI] = gi; w[CW_COND] = condr::kind != 0; w[CW_OCC] = counting; w[CW_DIAG] = diag; w[CW_UI] = ui; w[CW_DYN] = !dyn; if (dyn) ++cen_dyn_capable;   // dyn: a dynall pipeline was taken or could be (nrec makes its own)
     for (auto &b : vbind) { if (int(b.binding) == zero_binding) continue; const NVNbufferRange &r = state.vb[b.binding]; if (r.address && r.size && !cen_zc(r.address, r.size)) w[CW_VB] = true; }
     if (indexed && !gi && indexed->ibuf && count > 0 && indexed->itype >= 0 && indexed->itype <= 2) { if (!cen_zc(indexed->ibuf, uint64_t(count) << indexed->itype)) w[CW_IB] = true; }
     for (unsigned st = 0; st < 5; st++) if (state.shader[st]) { const unsigned ns = nvn_stage[st];
@@ -107,14 +108,14 @@ void census(bool gi, const p_draw_idx *indexed, int count, bool counting, bool d
             case XBG_SOURCE_TEXTURE_UBO: case XBG_SOURCE_IMAGE_UBO: w[CW_BLUB] = true; break;
             case XBG_SOURCE_STORAGE_UBO: w[CW_BDA] = true; break;
             default: break; } } }
-    ++cen_draws; bool any = false; for (unsigned i = 0; i < CW_N; i++) if (w[i]) { ++cen_why[i]; any = true; } if (!any) ++cen_native;
+    ++cen_draws; bool any = false, other = false; for (unsigned i = 0; i < CW_N; i++) if (w[i]) { ++cen_why[i]; any = true; if (i != CW_OCC && i != CW_COND) other = true; } if (!any) ++cen_native; if (!other) ++cen_native_s6d;
     if (!cen_rt_have || memcmp(&cen_rt, &state.rt, sizeof cen_rt)) { ++cen_rt_runs; cen_rt = state.rt; cen_rt_have = true; } }
 void cen_report(double f) {
     if (cen_mode <= 0 || !(cen_draws + cen_skipped)) return;
-    char line[700]; int at = snprintf(line, sizeof line, "NVN PERF nrec-census per_frame draws=%.1f native=%.1f defer:", cen_draws / f, cen_native / f);
+    char line[700]; int at = snprintf(line, sizeof line, "NVN PERF nrec-census per_frame draws=%.1f native=%.1f native_s6d=%.1f dyn_capable=%.1f defer:", cen_draws / f, cen_native / f, cen_native_s6d / f, cen_dyn_capable / f);
     for (unsigned i = 0; i < CW_N; i++) if (cen_why[i]) at += snprintf(line + at, sizeof line - at, " %s=%.1f", cen_names[i], cen_why[i] / f);
     snprintf(line + at, sizeof line - at, " | rt_runs=%.1f skipped=%.1f", cen_rt_runs / f, cen_skipped / f);
-    xbg_logf("%s", line); cen_draws = cen_native = cen_rt_runs = cen_skipped = 0; for (auto &x : cen_why) x = 0; }
+    xbg_logf("%s", line); cen_draws = cen_native = cen_native_s6d = cen_dyn_capable = cen_rt_runs = cen_skipped = 0; for (auto &x : cen_why) x = 0; }
 
 // ---- DM_GFX_VB_ONECALL ----
 // [ETERNAL nrec] DM_GFX_VB_ONECALL=1 (default 0, live): draw() binds the vertex buffers that changed with one vkCmdBindVertexBuffers over the range they span

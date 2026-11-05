@@ -10709,7 +10709,7 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
     // [ETERNAL cpu] DM_GFX_RECORD_FAT (needs DM_GFX_RECORD_THREAD): the whole bind state and the draw as one packet; dm-record dedups the binds (vkrec::RBC).
     // Not for GPU-indirect draws, GPU conditional rendering (COND_RENDER=1), pass profiling, STAGE_SETS=3 or pushed set 0 (DM_GFX_PUSH_DESC): those keep the classic packets below.
     nrecdiag::pw_note(pipeline.pipeline,&d.entry->definition,p.definition,p.pass,d.pipeline_layout,prim,p.samples,active_colors);   // [ETERNAL nrec] DM_GFX_PIPE_WHY
-    if(nrecdiag::cen_mode)nrecdiag::census(gi!=nullptr,indexed,count,counting,capture.active || provenance_file!=nullptr,ui_uy>0 || ui_vs!=1,dyn_draw,bindings,zero_binding);   // [ETERNAL nrec] DM_GFX_NREC_CENSUS
+    if(nrecdiag::cen_mode)nrecdiag::census(gi!=nullptr,indexed,count,counting,capture.active || provenance_file!=nullptr,ui_uy>0 || ui_vs!=1,dyn_draw || (!dynall::on() && !vkrec::on && !capture.active && !occb::on() && !fcache::cur && !stagesets::ps() && !pipe_stats),bindings,zero_binding);   /* dyn: taken, or would be with DM_GFX_PIPE_SHADERS (the census counts static only where dynall refuses) */   // [ETERNAL nrec] DM_GFX_NREC_CENSUS
     bool fat_done=false;
     if(!ob_var && vkrec::fat_on() && !gi && !condr::gpu_would() && !slots[slot_index].prof && !stagesets::ps() && !d.push){   // [P5] DM_GFX_PUSH_DESC draws: the classic path (K_PUSH_DESC)
         VkViewport viewport{};if(!draw_viewport(viewport))return;const VkRect2D sc=draw_scissor();
