@@ -4,7 +4,7 @@
 # Run: python tests/fcache_marks_test.py
 import re,sys,os
 src=open(os.path.join(os.path.dirname(__file__),'..','xbg_game.cpp'),encoding='utf-8').read()
-start=src.index('void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){')
+start=src.index('void execute_op(const uint32_t op,')   # [ETERNAL recxl] the switch body lives in execute_op now (execute() walks, execute_pre applies compiled deltas, each marked)
 body=src[start:src.index('\n}\n',start) if '\n}\n' in src[start:] else len(src)]
 body=body[:body.index('\r\n}\r\n')] if '\r\n}\r\n' in body else body
 excluded={'shader','vb','texture_pool','sampler_pool','copy_stride','copy_image_stride','restart_eff','count_samples','samples_passed'}
