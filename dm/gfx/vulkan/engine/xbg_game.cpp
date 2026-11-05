@@ -933,7 +933,19 @@ bool ab_enabled(){if(ab_period<=0)return true;ab_on=((std::chrono::steady_clock:
 extern "C" unsigned dm_pin_mask(void) __attribute__((weak));   // vulkan_present.cpp: the cores the translator is pinned to (0 = none)
 // [ETERNAL async] A background asset thread (pipeline builders, shader prep, list writer): named, nice `nice`, and kept off the translator's pinned cores (it
 // inherits the affinity of whoever started it: the game thread or the translator itself), unless that leaves no core.
-void bg_thread_init(const char *name,int nice){pthread_setname_np(pthread_self(),name);setpriority(PRIO_PROCESS,0,nice);const unsigned pin=dm_pin_mask?dm_pin_mask():0u;if(!pin)return;
+extern "C" unsigned dm_helper_mask(void) __attribute__((weak));   // vulkan_present.cpp [ETERNAL][adpf]: the mid (A720) cores minus the translator's pin (0 = no placement)
+// [ETERNAL][adpf] Frame helper threads (dm-complete, poolreset, texstream, warm builders, dm-apipe) go to the mid cores (A720s) minus the translator's pin:
+// they used to inherit the creator's mask, which for threads started by the translator is its prime-core pin (they then queued behind it on cpu7), and
+// the A520s are too slow for frame work. Set once at thread start (no re-pin loop: HyperOS rewrites masks and is not fought here).
+// DM_HELPER_CPUS=<hex> picks the mask, DM_HELPER_CPUS=0 turns the placement off (threads keep the inherited mask, the old behaviour).
+void helper_place(const char *what){
+    const unsigned m=dm_helper_mask?dm_helper_mask():0u;if(!m)return;
+    cpu_set_t set;CPU_ZERO(&set);for(int c=0;c<32;c++)if(m>>c&1)CPU_SET(c,&set);const int r=sched_setaffinity(0,sizeof set,&set),err=r?errno:0;
+    static std::atomic<unsigned> told{0};if(told.fetch_add(1,std::memory_order_relaxed)<16)xbg_logf("NVN helper placement: %s tid=%d affinity=%#x result=%d errno=%d",what,int(gettid()),m,r,err);
+}
+void bg_thread_init(const char *name,int nice){pthread_setname_np(pthread_self(),name);setpriority(PRIO_PROCESS,0,nice);
+    if(nice<10 && dm_helper_mask && dm_helper_mask()){helper_place(name);return;}   // [ETERNAL][adpf] dm-apipe (nice 5); the nice-10 idle writers keep every core but the pin
+    const unsigned pin=dm_pin_mask?dm_pin_mask():0u;if(!pin)return;
     long n=sysconf(_SC_NPROCESSORS_CONF);if(n<1 || n>32)n=n<1?8:32;cpu_set_t set;CPU_ZERO(&set);for(long c=0;c<n;c++)if(!(pin>>c&1))CPU_SET(int(c),&set);if(CPU_COUNT(&set))sched_setaffinity(0,sizeof set,&set);}
 extern "C" void dm_record_thread_register(int tid) __attribute__((weak));   // vulkan_present.cpp -> perf_android.c: the ADPF session may hold dm-record
 // [ETERNAL nx2b] DM_GFX_DYN_STATE: vkCmdSet* entry points behind the dynamic states (not among the vk_tramp exports: vkGetDeviceProcAddr at initialization)
@@ -1573,6 +1585,7 @@ bool enabled=false,stop=false;std::thread *worker=nullptr;std::mutex mu;std::con
 struct Job{Slot *slot;VkFence fence;VkCommandPool pool;uint64_t ticket;};std::vector<Job> jobs;
 uint64_t queued=0,waits=0,wait_ns=0;   // render thread only
 void run(){
+    helper_place("poolreset");   // [ETERNAL][adpf]
     for(;;){Job j;{std::unique_lock<std::mutex> l(mu);cv.wait(l,[]{return stop || !jobs.empty();});if(jobs.empty())return;j=jobs.front();jobs.erase(jobs.begin());}
         const uint64_t timeout=std::max<uint64_t>(cfg.fence_timeout_ns,10000000000ull);
         VkResult r=vkrec::wait_submitted(j.ticket)?vkWaitForFences(cfg.device,1,&j.fence,VK_TRUE,timeout):VK_ERROR_DEVICE_LOST;   // [ETERNAL record-thread] the record thread submitted it first
@@ -4262,7 +4275,7 @@ struct Item{uint64_t addr,bytes;Buffer src;int st=0;};   // st under apply_mu: 0
 std::mutex mu;std::recursive_mutex apply_mu;std::condition_variable cv;std::deque<std::shared_ptr<CJob>> q;std::thread *th=nullptr;bool stop=false;
 std::atomic<uint64_t> copied_items{0},copied_bytes{0},copy_ns{0},skipped_jobs{0};uint64_t jobs=0,items_n=0,taken=0,blocked_img=0,hold_waits=0,hold_wait_ns=0;   // NVN PERF cthread
 void run(){
-    pthread_setname_np(pthread_self(),"dm-complete");setpriority(PRIO_PROCESS,0,-2);
+    pthread_setname_np(pthread_self(),"dm-complete");setpriority(PRIO_PROCESS,0,-2);helper_place("dm-complete");   // [ETERNAL][adpf]
     for(;;){std::shared_ptr<CJob> j;{std::unique_lock<std::mutex> l(mu);cv.wait(l,[]{return stop || !q.empty();});if(q.empty())return;j=q.front();q.pop_front();}
         Slot &s=*j->slot;s.waiters.n.fetch_add(1,std::memory_order_seq_cst);
         if(j->retired.load(std::memory_order_seq_cst)){s.waiters.n.fetch_sub(1,std::memory_order_seq_cst);++skipped_jobs;continue;}   // the retire was first (it takes the items)
@@ -5007,6 +5020,7 @@ void finish(Job &j){std::lock_guard<std::mutex> l(mu);
     if(j.not_before){order.emplace(okey(j.kind,j.seq),j.serial);pending.emplace(j.serial,std::move(j));++zero_waits;return;}   // back in line until its storage is written
     ready_bytes+=j.bytes+j.t.L.size;++prepared;prepared_bytes+=j.bytes;worker_ns+=j.prep_ns;ready.push_back(std::move(j));}
 void run(){
+    helper_place("texstream");   // [ETERNAL][adpf]
     for(;;){Job j;
         {std::unique_lock<std::mutex> l(mu);
          for(;;){if(stop)return;uint64_t wait=0;if(ready_bytes<ready_cap && take(j,&wait))break;
@@ -6467,6 +6481,7 @@ bool build(const Rec &rec){
 }
 void worker(){
     setpriority(PRIO_PROCESS,0,5); // below the game and graphics threads
+    helper_place("warm");   // [ETERNAL][adpf]
     for(;;){if(stop.load())return;size_t i=next.fetch_add(1);if(i>=recs.size())return;const Rec &rec=recs[i];
         if(rec.words.size()==3 && rec.words[0]==3){if(rec.keys.size()==1 && (uint64_t(rec.words[1])|(uint64_t(rec.words[2])<<32))==fnv(rec.keys[0]))prepare(rec.keys[0]);continue;}   // [ETERNAL warmlibs] shader-only record
         uint64_t t0=timing_clock();if(build(rec))++built;else{++failed;note_failed(rec,"list");}build_ns+=timing_clock()-t0;
@@ -6534,7 +6549,8 @@ bool cs_words(const Shader &sh,const std::string &key,std::vector<uint32_t> &w){
     return w.size()<=XbgPipelineKey::Capacity;
 }
 void cs_all_run(){
-    setpriority(PRIO_PROCESS,0,5);const uint64_t t0=timing_clock();
+    setpriority(PRIO_PROCESS,0,5);helper_place("warm-cs");   // [ETERNAL][adpf]
+   const uint64_t t0=timing_clock();
     std::unordered_set<std::string> listed;for(auto &r:recs)if(!r.words.empty() && r.words[0]==2 && r.keys.size()==1)listed.insert(r.keys[0]);   // recs is fixed after start()
     std::vector<std::string> keys;
     if(DIR *d=opendir(cfg.shader_directory)){while(dirent *e=readdir(d)){const size_t n=strlen(e->d_name);if(n<5 || strcmp(e->d_name+n-4,".xgs"))continue;

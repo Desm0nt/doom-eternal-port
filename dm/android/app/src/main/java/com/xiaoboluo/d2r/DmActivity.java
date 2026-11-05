@@ -112,6 +112,13 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
         inputs = getSystemService(InputManager.class);
         if (inputs != null) inputs.registerInputDeviceListener(this, null);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        // [adpf] Read only: the mode the system's game service gives us (the manifest already declares appCategory="game" / isGame; HyperOS's
+        // joyose ignores both without its whitelist). 0 unsupported, 1 standard, 2 performance, 3 battery, 4 custom. Sustained performance mode is
+        // deliberately not requested (it caps clocks lower for steadiness).
+        try {
+            android.app.GameManager gm = getSystemService(android.app.GameManager.class);
+            android.util.Log.i("dm", "[perf] GameManager game mode " + (gm != null ? gm.getGameMode() : -1) + " (0 unsupported, 1 standard, 2 performance, 3 battery, 4 custom)");
+        } catch (Throwable t) { android.util.Log.i("dm", "[perf] GameManager unavailable: " + t); }
         getWindow().getAttributes().layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
         view = new SurfaceView(this);
         view.getHolder().addCallback(this);

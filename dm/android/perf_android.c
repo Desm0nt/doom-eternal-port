@@ -20,6 +20,23 @@
 //                         period is far below the real 45-120 ms, so the HAL sees every frame as a miss);
 //   DM_ADPF_CONFIG=1      create the session with ASessionCreationConfig / APerformanceHint_createSessionUsingConfig (Android 16, dlsym; falls back to
 //                         the old call), with DM_ADPF_GRAPHICS=1 also marking it a graphics pipeline and binding the window as native surface.
+// [ETERNAL][adpf] 2026-11-05 (perfetto: nvn-translate busy 89% while the X4 averaged 1378 MHz under a 2246 MHz cap; the hint session was open but
+// its effect was never visible). Defaults now:
+//   - target = min(present period, frame budget DM_ADPF_BUDGET_MS, default 33.33 = the Switch's 30 fps): the old target followed the pacer's tier,
+//     so when slow frames pushed the tier to 41.67 / 50 ms the hint relaxed with it and asked for less clock exactly when the game was late (a
+//     feedback trap). DM_ADPF_TARGET_MS=period is the old behaviour; <ms> fixed; auto as before. Target changes are sent at most every 2 s.
+//   - reports: the return code of every report is counted (ok / with GPU time / failed + last errno); EPIPE (session lost) closes the session and
+//     re-opens it after 5 s (at most 8 times). A frame longer than 1 s, or longer than 250 ms with < 25% CPU, is a hold (load, pause) and is
+//     not reported (was: every interval >= 250 ms, which dropped every slow level frame at 2-4 fps).
+//   - members: re-scanned every DM_ADPF_SCAN_MS (5000; was every 300 presents = 20-150 s at level fps), only the game's threads (the Java UI
+//     thread, RenderThread, binder, audio, JIT, GC and our idle helpers are never members), join at >= 15% of a core, leave after two scans
+//     below 5%; the presenting thread, nvn-translate and dm-record are always members; at most DM_ADPF_MAX_THREADS (6) tids.
+//   - DM_ADPF_POWER_EFF default 0: setPreferPowerEfficiency(false) is called once (Android 15; -1 = do not call).
+//   - DM_ADPF_DIAG_MS (10000; 0 = off): "[perf] ADPF 10s:" line with the report counters, work vs target, each member's name / last cpu /
+//     uclamp.min (from /proc/self/task/<tid>/sched when the kernel exposes it: the HAL boosts a session by raising its threads' uclamp.min) and
+//     every cpufreq policy's scaling_min / cur / max (a perf-lock style HAL raises scaling_min instead). Shows whether HyperOS acts on the hints.
+//   - DM_ADPF_CONFIG=1 (Android 16 config API) stays opt-in; its setters' return codes are no longer trusted (the session is judged by the
+//     create call); DM_ADPF_SURFACE=1 binds the window (only with DM_ADPF_GRAPHICS=1). isFeatureSupported is logged whenever it exists.
 // Hook: dm_aperf_present(window, frame_rate_vote) once per present on the presenting thread (vulkan_present.cpp present(), before
 // vkQueuePresentKHR); dm_aperf_start() once at boot (jni_android.c).
 // Portions ported from nx2android (https://github.com/seedds/nx2android) nxnative/dm/android/perf_android.c (ADPF session, thread scan),
@@ -56,21 +73,33 @@ static struct {
     APerformanceHintSession *(*create)(APerformanceHintManager *, const int32_t *, size_t, int64_t);
     int (*update)(APerformanceHintSession *, int64_t);
     int (*report)(APerformanceHintSession *, int64_t);
+    void (*close)(APerformanceHintSession *);
     int (*set_threads)(APerformanceHintSession *, const int32_t *, size_t);   // Android 14
     AWorkDuration *(*wd_create)(void);                                        // Android 15
     void (*wd_start)(AWorkDuration *, int64_t), (*wd_total)(AWorkDuration *, int64_t), (*wd_cpu)(AWorkDuration *, int64_t), (*wd_gpu)(AWorkDuration *, int64_t);
     int (*report2)(APerformanceHintSession *, AWorkDuration *);
 } H;
+static APerformanceHintManager *g_hint_mgr;
 static APerformanceHintSession *g_hint; static int64_t g_hint_target; static int32_t g_hint_tids[8]; static int g_hint_n;
-// [ETERNAL][cpu-pin] Android 15 / 16 additions, resolved with dlsym (the build targets android-31) and only used behind the DM_ADPF_* switches above.
+static uint8_t g_hint_low[8];   // [ETERNAL][adpf] consecutive scans each member spent below 5% of a core
+// [ETERNAL][cpu-pin] Android 15 / 16 additions, resolved with dlsym (the build targets android-31). The config setters are declared returning int but
+// their results are not trusted (the final API 36 signatures could not be checked against this NDK): the create call decides. setNativeSurfaces takes
+// (windows, count, surface controls, count): declared with all five so a 5-argument implementation never reads garbage.
 static struct {
     void *(*cfg_create)(void); void (*cfg_release)(void *);
-    int (*cfg_tids)(void *, const int32_t *, size_t), (*cfg_target)(void *, int64_t), (*cfg_power)(void *, bool), (*cfg_gfx)(void *, bool), (*cfg_surf)(void *, ANativeWindow **, size_t);
+    int (*cfg_tids)(void *, const int32_t *, size_t), (*cfg_target)(void *, int64_t), (*cfg_power)(void *, bool), (*cfg_gfx)(void *, bool);
+    int (*cfg_surf)(void *, ANativeWindow **, size_t, void **, size_t);
     int (*create_cfg)(APerformanceHintManager *, void *, APerformanceHintSession **);
     int (*power)(APerformanceHintSession *, bool); bool (*supported)(int);
+    int (*max_gfx)(APerformanceHintManager *);
 } H2;
-static int g_adpf_only_xlat, g_adpf_power = -1, g_adpf_config, g_adpf_gfx, g_adpf_auto; static int64_t g_adpf_target_ns;
+static int g_adpf_only_xlat, g_adpf_power = 0, g_adpf_config, g_adpf_gfx, g_adpf_surface, g_adpf_auto, g_adpf_period_mode, g_adpf_max_threads = 6;
+static int64_t g_adpf_target_ns, g_adpf_budget_ns = 33333333, g_adpf_scan_ns = 5000000000LL, g_adpf_diag_ns = 10000000000LL;
 static AWorkDuration *g_wd;
+static ANativeWindow *g_hint_window;
+// [ETERNAL][adpf] report counters (presenting thread only), printed by the 10 s diagnostic line
+static struct { unsigned ok, ok2, fail2, fail, lost, reopened; int last_err; int64_t wsum, wmax; unsigned wn; } g_rep;
+static int64_t g_hint_reopen_at; static int64_t g_hint_last_update;
 
 static int64_t perf_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec; }
 // CPU time of any thread of this process: the kernel's per-thread CPU clock id (MAKE_THREAD_CPUCLOCK(tid, CPUCLOCK_SCHED)).
@@ -79,106 +108,174 @@ static int64_t thread_cpu_ns(int32_t tid) {
     if (clock_gettime(c, &ts)) return -1;
     return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
+// /proc/self/task/<tid>/stat: comm, utime + stime (clock ticks), the CPU it last ran on (field 39) (from DOOM 2016's r2 perf_android.c)
+typedef struct { uint64_t ticks; int cpu; char comm[16]; } tstat_t;
+static int task_stat(int tid, tstat_t *o) {
+    char p[64], b[1024]; snprintf(p, sizeof p, "/proc/self/task/%d/stat", tid);
+    o->ticks = 0; o->cpu = -1; o->comm[0] = 0;
+    int fd = open(p, O_RDONLY | O_CLOEXEC); if (fd < 0) return -1;
+    ssize_t n = read(fd, b, sizeof b - 1); close(fd); if (n <= 0) return -1;
+    b[n] = 0;
+    char *l = strchr(b, '('), *r = strrchr(b, ')'); if (!l || !r || r < l) return -1;
+    size_t cl = (size_t)(r - l - 1); if (cl > 15) cl = 15;
+    memcpy(o->comm, l + 1, cl); o->comm[cl] = 0;
+    unsigned long long ut = 0, st = 0; int field = 2;
+    for (char *t = r + 1; *t; t++) if (*t == ' ') { field++;
+        if (field == 14) ut = strtoull(t + 1, NULL, 10); else if (field == 15) st = strtoull(t + 1, NULL, 10);
+        else if (field == 39) { o->cpu = atoi(t + 1); break; } }
+    o->ticks = ut + st; return 0;
+}
 
-static void hint_init(int64_t target, ANativeWindow *w) {
+static void adpf_cfg_read(void) {
+    const char *e;
+    g_adpf_only_xlat = (e = getenv("DM_ADPF_ONLY_XLAT")) && atoi(e) != 0;
+    if ((e = getenv("DM_ADPF_POWER_EFF")) && *e) g_adpf_power = atoi(e) < 0 ? -1 : atoi(e) != 0;
+    g_adpf_config = (e = getenv("DM_ADPF_CONFIG")) && atoi(e) != 0; g_adpf_gfx = (e = getenv("DM_ADPF_GRAPHICS")) && atoi(e) != 0;
+    g_adpf_surface = (e = getenv("DM_ADPF_SURFACE")) && atoi(e) != 0;
+    if ((e = getenv("DM_ADPF_TARGET_MS")) && *e) {
+        if (!strcmp(e, "auto")) g_adpf_auto = 1; else if (!strcmp(e, "period")) g_adpf_period_mode = 1;
+        else if (atof(e) > 0.5 && atof(e) < 500) g_adpf_target_ns = (int64_t)(atof(e) * 1e6);
+    }
+    if ((e = getenv("DM_ADPF_BUDGET_MS")) && *e && atof(e) > 0.5 && atof(e) < 500) g_adpf_budget_ns = (int64_t)(atof(e) * 1e6);
+    if ((e = getenv("DM_ADPF_SCAN_MS")) && *e && atoi(e) >= 500) g_adpf_scan_ns = (int64_t)atoi(e) * 1000000;
+    if ((e = getenv("DM_ADPF_DIAG_MS")) && *e) g_adpf_diag_ns = (int64_t)(atoi(e) > 0 ? atoi(e) : 0) * 1000000;
+    if ((e = getenv("DM_ADPF_MAX_THREADS")) && *e) { int v = atoi(e); g_adpf_max_threads = v < 1 ? 1 : v > 8 ? 8 : v; }
+    LOG("[perf] ADPF switches: DM_ADPF_TARGET_MS=%s DM_ADPF_BUDGET_MS=%.2f DM_ADPF_POWER_EFF=%d DM_ADPF_SCAN_MS=%lld DM_ADPF_MAX_THREADS=%d DM_ADPF_DIAG_MS=%lld"
+        " DM_ADPF_ONLY_XLAT=%d DM_ADPF_CONFIG=%d DM_ADPF_GRAPHICS=%d DM_ADPF_SURFACE=%d",
+        g_adpf_auto ? "auto" : g_adpf_period_mode ? "period" : g_adpf_target_ns ? "fixed" : "budget(default)", g_adpf_budget_ns / 1e6, g_adpf_power,
+        (long long)(g_adpf_scan_ns / 1000000), g_adpf_max_threads, (long long)(g_adpf_diag_ns / 1000000), g_adpf_only_xlat, g_adpf_config, g_adpf_gfx, g_adpf_surface);
+}
+// The target the session gets for a present period p (ns): fixed / auto value, the period itself (old), or the period capped at the frame budget.
+static int64_t adpf_target(int64_t p) {
+    if (g_adpf_target_ns) return g_adpf_target_ns;
+    if (g_adpf_period_mode) return p;
+    return p < g_adpf_budget_ns ? p : g_adpf_budget_ns;
+}
+static void hint_create(int64_t target) {
+    ANativeWindow *w = g_hint_window;
+    if (g_adpf_config && H2.cfg_create && H2.create_cfg && H2.cfg_tids && H2.cfg_target) {
+        void *c = H2.cfg_create(); int rc = -1, gfx = 0, surf = 0;
+        if (c) {
+            H2.cfg_tids(c, g_hint_tids, (size_t)g_hint_n); H2.cfg_target(c, target);
+            if (g_adpf_power >= 0 && H2.cfg_power) H2.cfg_power(c, g_adpf_power != 0);
+            if (g_adpf_gfx && H2.cfg_gfx) { H2.cfg_gfx(c, true); gfx = 1; if (g_adpf_surface && w && H2.cfg_surf) { H2.cfg_surf(c, &w, 1, NULL, 0); surf = 1; } }
+            APerformanceHintSession *sess = NULL; rc = H2.create_cfg(g_hint_mgr, c, &sess); if (rc == 0 && sess) g_hint = sess;
+            if (H2.cfg_release) H2.cfg_release(c);
+        }
+        LOG("[perf] ADPF createSessionUsingConfig (graphics %d, surface %d, %d threads) -> rc %d, session %s", gfx, surf, g_hint_n, rc, g_hint ? "open" : "none (falling back to createSession)");
+    }
+    if (!g_hint) g_hint = H.create(g_hint_mgr, g_hint_tids, (size_t)g_hint_n, target);
+    g_hint_target = target; g_hint_last_update = perf_now();
+    if (g_hint && g_adpf_power >= 0 && H2.power) { int r = H2.power(g_hint, g_adpf_power != 0); LOG("[perf] ADPF setPreferPowerEfficiency(%s) -> %d", g_adpf_power ? "true" : "false", r); }
+}
+static void hint_init(int64_t period, ANativeWindow *w) {
     static int tried; if (tried) return; tried = 1;
     if (getenv("DM_NO_ADPF")) { LOG("[perf] DM_NO_ADPF: CPU hints off"); return; }
     void *lib = dlopen("libandroid.so", RTLD_NOW); if (!lib) return;
     H.get = dlsym(lib, "APerformanceHint_getManager"); H.create = dlsym(lib, "APerformanceHint_createSession");
     H.update = dlsym(lib, "APerformanceHint_updateTargetWorkDuration"); H.report = dlsym(lib, "APerformanceHint_reportActualWorkDuration");
-    H.set_threads = dlsym(lib, "APerformanceHint_setThreads");
+    H.close = dlsym(lib, "APerformanceHint_closeSession"); H.set_threads = dlsym(lib, "APerformanceHint_setThreads");
     H.wd_create = dlsym(lib, "AWorkDuration_create"); H.wd_start = dlsym(lib, "AWorkDuration_setWorkPeriodStartTimestampNanos");
     H.wd_total = dlsym(lib, "AWorkDuration_setActualTotalDurationNanos"); H.wd_cpu = dlsym(lib, "AWorkDuration_setActualCpuDurationNanos");
     H.wd_gpu = dlsym(lib, "AWorkDuration_setActualGpuDurationNanos"); H.report2 = dlsym(lib, "APerformanceHint_reportActualWorkDuration2");
     if (!H.get || !H.create || !H.report) { LOG("[perf] no APerformanceHint on this Android: CPU hints off"); return; }
-    APerformanceHintManager *m = H.get(); if (!m) return;
+    adpf_cfg_read();
+    const int64_t target = adpf_target(period);
+    H2.cfg_create = dlsym(lib, "ASessionCreationConfig_create"); H2.cfg_release = dlsym(lib, "ASessionCreationConfig_release");
+    H2.cfg_tids = dlsym(lib, "ASessionCreationConfig_setTids"); H2.cfg_target = dlsym(lib, "ASessionCreationConfig_setTargetWorkDurationNanos");
+    H2.cfg_power = dlsym(lib, "ASessionCreationConfig_setPreferPowerEfficiency"); H2.cfg_gfx = dlsym(lib, "ASessionCreationConfig_setGraphicsPipeline");
+    H2.cfg_surf = dlsym(lib, "ASessionCreationConfig_setNativeSurfaces"); H2.create_cfg = dlsym(lib, "APerformanceHint_createSessionUsingConfig");
+    H2.power = dlsym(lib, "APerformanceHint_setPreferPowerEfficiency"); H2.supported = dlsym(lib, "APerformanceHint_isFeatureSupported");
+    H2.max_gfx = dlsym(lib, "APerformanceHint_getMaxGraphicsPipelineThreadsCount");
+    LOG("[perf] ADPF symbols: setThreads %s, reportActualWorkDuration2 %s, setPreferPowerEfficiency %s, config API %s, isFeatureSupported %s",
+        H.set_threads ? "yes" : "no", H.report2 ? "yes" : "no", H2.power ? "yes" : "no", H2.cfg_create && H2.create_cfg ? "yes" : "no", H2.supported ? "yes" : "no");
+    g_hint_mgr = H.get(); if (!g_hint_mgr) { LOG("[perf] ADPF: APerformanceHint_getManager returned NULL: CPU hints off"); return; }
+    if (H2.supported) { char l[128]; size_t o = 0; for (int f = 0; f < 6; f++) o += (size_t)snprintf(l + o, sizeof l - o, " %d:%d", f, (int)H2.supported(f)); LOG("[perf] ADPF isFeatureSupported (NDK order: sessions, power efficiency, surface binding, graphics pipeline, auto cpu, auto gpu):%s", l); }
+    if (g_adpf_gfx && H2.max_gfx) { int mx = H2.max_gfx(g_hint_mgr); LOG("[perf] ADPF graphics pipeline thread limit %d", mx); if (mx > 0 && mx < g_adpf_max_threads) g_adpf_max_threads = mx; }
     g_hint_tids[0] = (int32_t)gettid(); g_hint_n = 1;
-    {   // [ETERNAL][cpu-pin] A/B variants (all off unless their DM_ADPF_* variable is set)
-        const char *e;
-        g_adpf_only_xlat = (e = getenv("DM_ADPF_ONLY_XLAT")) && atoi(e) != 0;
-        if ((e = getenv("DM_ADPF_POWER_EFF")) && *e) g_adpf_power = atoi(e) != 0;
-        g_adpf_config = (e = getenv("DM_ADPF_CONFIG")) && atoi(e) != 0; g_adpf_gfx = (e = getenv("DM_ADPF_GRAPHICS")) && atoi(e) != 0;
-        if ((e = getenv("DM_ADPF_TARGET_MS")) && *e) { if (!strcmp(e, "auto")) g_adpf_auto = 1; else if (atof(e) > 0) g_adpf_target_ns = (int64_t)(atof(e) * 1e6); }
-        if (g_adpf_target_ns) target = g_adpf_target_ns;
-        LOG("[perf] ADPF variants: DM_ADPF_ONLY_XLAT=%d DM_ADPF_POWER_EFF=%d DM_ADPF_TARGET_MS=%s (%.2f ms) DM_ADPF_CONFIG=%d DM_ADPF_GRAPHICS=%d", g_adpf_only_xlat, g_adpf_power,
-            g_adpf_auto ? "auto" : g_adpf_target_ns ? "fixed" : "off", g_adpf_target_ns / 1e6, g_adpf_config, g_adpf_gfx);
-        if (g_adpf_only_xlat) { int t = dm_pin_translator_tid ? dm_pin_translator_tid() : 0; if (t > 0) g_hint_tids[0] = t; LOG("[perf] ADPF session thread: nvn-translate tid %d (presenting tid %d)", g_hint_tids[0], (int)gettid()); }
-        if (g_adpf_config || g_adpf_power >= 0) {
-            H2.cfg_create = dlsym(lib, "ASessionCreationConfig_create"); H2.cfg_release = dlsym(lib, "ASessionCreationConfig_release");
-            H2.cfg_tids = dlsym(lib, "ASessionCreationConfig_setTids"); H2.cfg_target = dlsym(lib, "ASessionCreationConfig_setTargetWorkDurationNanos");
-            H2.cfg_power = dlsym(lib, "ASessionCreationConfig_setPreferPowerEfficiency"); H2.cfg_gfx = dlsym(lib, "ASessionCreationConfig_setGraphicsPipeline");
-            H2.cfg_surf = dlsym(lib, "ASessionCreationConfig_setNativeSurfaces"); H2.create_cfg = dlsym(lib, "APerformanceHint_createSessionUsingConfig");
-            H2.power = dlsym(lib, "APerformanceHint_setPreferPowerEfficiency"); H2.supported = dlsym(lib, "APerformanceHint_isFeatureSupported");
-            LOG("[perf] ADPF symbols: config API %s, setPreferPowerEfficiency %s, isFeatureSupported %s", H2.cfg_create && H2.create_cfg ? "yes" : "no", H2.power ? "yes" : "no", H2.supported ? "yes" : "no");
-            if (H2.supported) { char l[128]; size_t o = 0; for (int f = 0; f < 6; f++) o += (size_t)snprintf(l + o, sizeof l - o, " %d:%d", f, (int)H2.supported(f)); LOG("[perf] ADPF isFeatureSupported (NDK order: sessions, power efficiency, surface binding, graphics pipeline, auto cpu, auto gpu):%s", l); }
-        }
-    }
-    if (g_adpf_config && H2.cfg_create && H2.create_cfg && H2.cfg_tids && H2.cfg_target) {
-        void *c = H2.cfg_create(); int rt = -1, rg = 0, rp = 0, rs = 0, rc = -1;
-        if (c) {
-            rt = H2.cfg_tids(c, g_hint_tids, (size_t)g_hint_n); H2.cfg_target(c, target);
-            if (g_adpf_power >= 0 && H2.cfg_power) rp = H2.cfg_power(c, g_adpf_power != 0);
-            if (g_adpf_gfx && H2.cfg_gfx) { rg = H2.cfg_gfx(c, true); if (w && H2.cfg_surf) rs = H2.cfg_surf(c, &w, 1); }
-            if (rt == 0) { APerformanceHintSession *sess = NULL; rc = H2.create_cfg(m, c, &sess); if (rc == 0) g_hint = sess; }
-            if (H2.cfg_release) H2.cfg_release(c);
-        }
-        LOG("[perf] ADPF createSessionUsingConfig: setTids %d, power-eff %d, graphics %d, surfaces %d -> rc %d, session %s%s", rt, rp, rg, rs, rc, g_hint ? "open" : "none", g_hint ? "" : " (falling back to createSession)");
-    }
-    if (!g_hint) g_hint = H.create(m, g_hint_tids, (size_t)g_hint_n, target);
-    g_hint_target = target;
-    if (g_hint && g_adpf_power >= 0 && H2.power) { int r = H2.power(g_hint, g_adpf_power != 0); LOG("[perf] ADPF setPreferPowerEfficiency(%s) -> %d", g_adpf_power ? "true" : "false", r); }
+    if (g_adpf_only_xlat) { int t = dm_pin_translator_tid ? dm_pin_translator_tid() : 0; if (t > 0) g_hint_tids[0] = t; LOG("[perf] ADPF session thread: nvn-translate tid %d (presenting tid %d)", g_hint_tids[0], (int)gettid()); }
+    else { int t = dm_pin_translator_tid ? dm_pin_translator_tid() : 0; if (t > 0 && t != g_hint_tids[0] && g_adpf_max_threads > 1) g_hint_tids[g_hint_n++] = t; }   // nvn-translate from the start
+    g_hint_window = w;
+    hint_create(target);
     if (g_hint && H.wd_create && H.wd_start && H.wd_total && H.wd_cpu && H.wd_gpu && H.report2) g_wd = H.wd_create();
-    LOG("[perf] ADPF session %s (target %.2f ms, thread %d%s%s)", g_hint ? "open" : "refused", target / 1e6, g_hint_tids[0],
-        H.set_threads ? ", threads join by load" : "", g_wd ? ", GPU time reported" : "");
+    LOG("[perf] ADPF session %s (target %.2f ms, threads %d%s%s%s)", g_hint ? "open" : "refused", target / 1e6, g_hint_n,
+        H.set_threads ? ", threads join by load" : "", g_wd ? ", GPU time reported" : "", g_adpf_only_xlat ? ", translator only" : "");
+}
+// EPIPE from a report: the system dropped the session (binder death, HAL restart). Close it and open a new one 5 s later (at most 8 times).
+static void hint_lost(int64_t now) {
+    if (!g_hint) return;
+    if (H.close) H.close(g_hint);
+    g_hint = NULL; g_rep.lost++;
+    g_hint_reopen_at = g_rep.lost <= 8 ? now + 5000000000LL : 0;
+    LOG("[perf] ADPF session lost (EPIPE, %u so far): %s", g_rep.lost, g_hint_reopen_at ? "re-opening in 5 s" : "giving up");
+}
+// [ETERNAL][adpf] Which threads may join by load: the game's (guest threads, unnamed: they carry the process name) and our own frame threads; never
+// the Java UI thread (tid = pid), the platform's threads or our idle / diagnostic helpers, whose load is not the frame's.
+static int adpf_thread_ok(int tid, const char *comm) {
+    if (tid == (int)getpid()) return 0;
+    static const char *const deny[] = {"RenderThread", "binder:", "HwBinder:", "AudioTrack", "AAudio", "Jit thread", "HeapTaskDaemon", "hwuiTask",
+        "blastAsyncWork", "FinalizerDaemon", "FinalizerWatchd", "ReferenceQueueD", "Signal Catcher", "Profile Saver", "perfetto", "queued-work",
+        "GPU completion", "ADB-JDWP", "dm-sensors", "dm-ctl", "pin-trace", "dm-crumbs", "dm-lifecycle", "dm-java-input", "haptics", "dm-listw",
+        "dm-prep", "dm-hold", "dm-l3mem", "dm-csched"};
+    for (size_t i = 0; i < sizeof deny / sizeof deny[0]; i++) if (!strncmp(comm, deny[i], strlen(deny[i]))) return 0;
+    return 1;
 }
 // The other threads that do frame work: the presenting thread is the Vulkan backend's, the game's main thread (simulation) and its job workers
-// set the pace as much. Every 300 presents the threads that used at least 15% of a core since the last look join the session (up to 5 besides
-// the presenting one), the ones that went idle leave it (nx2android: without them the main thread stayed on mid cores and its bursts made long frames).
-static uint64_t task_ticks(int tid) {
-    char p[64], b[512]; snprintf(p, sizeof p, "/proc/self/task/%d/stat", tid);
-    FILE *f = fopen(p, "r"); if (!f) return 0;
-    size_t n = fread(b, 1, sizeof b - 1, f); fclose(f); b[n] = 0;
-    char *c = strrchr(b, ')'); if (!c) return 0;
-    unsigned long long ut = 0, st = 0; int field = 2;
-    for (char *t = c + 1; *t && field < 15; t++) if (*t == ' ') { field++; if (field == 14) ut = strtoull(t + 1, NULL, 10); else if (field == 15) st = strtoull(t + 1, NULL, 10); }
-    return ut + st;
-}
+// set the pace as much (nx2android: without them the main thread stayed on mid cores and its bursts made long frames).
+// [ETERNAL][adpf] Every DM_ADPF_SCAN_MS: the presenting thread, nvn-translate and dm-record are always members; the other members stay unless they
+// spent < 5% of a core on two scans in a row; free places go to the busiest allowed threads with >= 15% of a core (DOOM 2016 r2 DM_ADPF_HYST).
 static void hint_threads_scan(int32_t self) {
     static struct { int tid; uint64_t ticks; } prev[512]; static int np; static int64_t last;
     int64_t now = perf_now(); double secs = last ? (now - last) / 1e9 : 0; last = now;
     DIR *d = opendir("/proc/self/task"); if (!d) return;
-    static struct { int tid; uint64_t used; } cur[512]; int nc = 0; struct dirent *e;
-    while ((e = readdir(d)) && nc < 512) { int tid = atoi(e->d_name); if (tid <= 0) continue; cur[nc].tid = tid; cur[nc].used = task_ticks(tid); nc++; }
+    static struct { int tid; uint64_t used, u; int was, ok; char comm[16]; } cur[512]; int nc = 0; struct dirent *e;
+    while ((e = readdir(d)) && nc < 512) { int tid = atoi(e->d_name); if (tid <= 0) continue;
+        tstat_t ts; task_stat(tid, &ts); cur[nc].tid = tid; cur[nc].used = ts.ticks; memcpy(cur[nc].comm, ts.comm, sizeof ts.comm); nc++; }
     closedir(d);
-    int32_t pick[8]; int npick = 0; pick[npick++] = self;
+    for (int i = 0; i < nc; i++) {
+        uint64_t was = 0; for (int j = 0; j < np; j++) if (prev[j].tid == cur[i].tid) { was = prev[j].ticks; break; }
+        cur[i].was = was != 0; cur[i].u = cur[i].used > was ? cur[i].used - was : 0; cur[i].ok = adpf_thread_ok(cur[i].tid, cur[i].comm);
+    }
+    np = 0; for (int i = 0; i < nc; i++) { prev[np].tid = cur[i].tid; prev[np].ticks = cur[i].used; np++; }
+    long hz = sysconf(_SC_CLK_TCK); double tick_s = secs * (double)(hz > 0 ? hz : 100), need = 0.15 * tick_s, low = 0.05 * tick_s;
+    int max = g_adpf_max_threads; if (max > 8) max = 8;
+    int32_t pick[8]; uint8_t plow[8] = {0}; int npick = 0; pick[npick++] = self;
+    #define ALIVE(t) ({ int _a = 0; for (int _i = 0; _i < nc; _i++) _a |= cur[_i].tid == (t); _a; })
+    #define TAKEN(t) ({ int _k = 0; for (int _j = 0; _j < npick; _j++) _k |= pick[_j] == (t); _k; })
+    int xt = dm_pin_translator_tid ? dm_pin_translator_tid() : 0, rt = dm_record_tid ? dm_record_tid() : 0;
+    if (xt > 0 && npick < max && !TAKEN(xt) && ALIVE(xt)) pick[npick++] = xt;
+    if (rt > 0 && npick < max && !TAKEN(rt) && ALIVE(rt)) pick[npick++] = rt;
     if (secs > 0) {
-        long hz = sysconf(_SC_CLK_TCK); double need = 0.15 * secs * (double)(hz > 0 ? hz : 100);
-        for (int k = 0; k < 5; k++) {   // the busiest first
+        for (int m = 0; m < g_hint_n && npick < max; m++) {   // members stay unless idle on two scans in a row
+            int tid = g_hint_tids[m], k = -1; if (TAKEN(tid)) continue;
+            for (int i = 0; i < nc; i++) if (cur[i].tid == tid) { k = i; break; }
+            if (k < 0 || !cur[k].ok) continue;   // the thread ended
+            int l = cur[k].u < low ? g_hint_low[m] + 1 : 0;
+            if (l >= 2) continue;
+            plow[npick] = (uint8_t)l; pick[npick++] = tid;
+        }
+        while (npick < max) {   // the busiest first
             int best = -1; uint64_t bu = 0;
             for (int i = 0; i < nc; i++) {
-                if (cur[i].tid == self) continue;
-                int taken = 0; for (int j = 0; j < npick; j++) taken |= pick[j] == cur[i].tid;
-                if (taken) continue;
-                uint64_t was = 0; for (int j = 0; j < np; j++) if (prev[j].tid == cur[i].tid) { was = prev[j].ticks; break; }
-                uint64_t u = cur[i].used > was ? cur[i].used - was : 0;
-                if (was && u >= need && u > bu) { bu = u; best = i; }
+                if (!cur[i].ok || !cur[i].was || TAKEN(cur[i].tid)) continue;
+                if (cur[i].u >= need && cur[i].u > bu) { bu = cur[i].u; best = i; }
             }
             if (best < 0) break;
             pick[npick++] = cur[best].tid;
         }
     }
-    {   // [ETERNAL record-thread] dm-record always joins the session (it is a frame-critical big-core thread, whatever its load share)
-        int rt = dm_record_tid ? dm_record_tid() : 0; int in = 0; for (int j = 0; j < npick; j++) in |= pick[j] == rt;
-        if (rt > 0 && !in && npick < 8) pick[npick++] = rt;
-    }
-    np = 0; for (int i = 0; i < nc; i++) { prev[np].tid = cur[i].tid; prev[np].ticks = cur[i].used; np++; }
+    #undef ALIVE
+    #undef TAKEN
     if (!g_hint || !H.set_threads) return;
     int same = npick == g_hint_n;
     for (int i = 0; same && i < npick; i++) { int in = 0; for (int j = 0; j < g_hint_n; j++) in |= g_hint_tids[j] == pick[i]; same = in; }
-    if (same) return;
-    if (H.set_threads(g_hint, pick, (size_t)npick)) { LOG("[perf] ADPF: the session refused threads"); return; }
-    memcpy(g_hint_tids, pick, sizeof(int32_t) * (size_t)npick); g_hint_n = npick;
-    char l[160]; size_t o = 0; for (int i = 0; i < npick && o < sizeof l; i++) o += (size_t)snprintf(l + o, sizeof l - o, " %d", pick[i]);
+    if (same) { for (int i = 0; i < npick; i++) for (int j = 0; j < g_hint_n; j++) if (g_hint_tids[j] == pick[i]) g_hint_low[j] = plow[i]; return; }
+    int r = H.set_threads(g_hint, pick, (size_t)npick);
+    if (r) { static unsigned told; if (told++ < 8) LOG("[perf] ADPF: the session refused %d threads (rc %d)", npick, r); if (r == EPIPE) hint_lost(now); return; }
+    memcpy(g_hint_tids, pick, sizeof(int32_t) * (size_t)npick); memcpy(g_hint_low, plow, (size_t)npick); g_hint_n = npick;
+    char l[320]; size_t o = 0;
+    for (int i = 0; i < npick && o < sizeof l; i++) { const char *nm = "?"; for (int k = 0; k < nc; k++) if (cur[k].tid == pick[i]) { nm = cur[k].comm; break; }
+        o += (size_t)snprintf(l + o, sizeof l - o, " %d:%s", pick[i], nm); }
     LOG("[perf] ADPF session threads:%s", l);
 }
 // The session threads' CPU time since the previous present: the largest one is the frame's work (the critical path's CPU share).
@@ -192,6 +289,43 @@ static int64_t frame_cpu_work(void) {
         g_tid_cpu[i] = c; g_tid_seen[i] = g_hint_tids[i];
     }
     return worst;
+}
+// [ETERNAL][adpf] DM_ADPF_DIAG_MS: does the system act on the hints? A boosting HAL either raises the session threads' uclamp.min (AOSP / Pixel
+// ADPF: /proc/self/task/<tid>/sched shows it when the kernel has CONFIG_SCHED_DEBUG + uclamp) or takes a perf lock that raises a cluster's
+// scaling_min_freq. File reads only (no sched_getattr: the app seccomp policy is not known to allow it).
+static int uclamp_of(int tid, int *umin, int *eff) {
+    char p[64], b[4096]; snprintf(p, sizeof p, "/proc/self/task/%d/sched", tid); *umin = *eff = -1;
+    int fd = open(p, O_RDONLY | O_CLOEXEC); if (fd < 0) return -1;
+    ssize_t n = read(fd, b, sizeof b - 1); close(fd); if (n <= 0) return -1; b[n] = 0;
+    for (char *s = b; s && *s; s = strchr(s, '\n'), s = s ? s + 1 : NULL) {
+        char *c = strchr(s, ':'); if (!c) continue;
+        if (!strncmp(s, "uclamp.min", 10)) *umin = atoi(c + 1); else if (!strncmp(s, "effective uclamp.min", 20)) *eff = atoi(c + 1);
+    }
+    return *umin >= 0 ? 0 : -1;
+}
+static int read_khz(const char *path) { char b[32]; int fd = open(path, O_RDONLY | O_CLOEXEC); if (fd < 0) return -1; ssize_t r = read(fd, b, sizeof b - 1); close(fd); if (r <= 0) return -1; b[r] = 0; return atoi(b); }
+static void adpf_diag(int64_t now, int64_t target) {
+    static int64_t last; if (!g_adpf_diag_ns || (last && now - last < g_adpf_diag_ns)) return;
+    if (!last) { last = now; return; }
+    double secs = (now - last) / 1e9; last = now;
+    char l[1024]; size_t o = (size_t)snprintf(l, sizeof l, "[perf] ADPF %.0fs: session %s target %.2f ms; reports ok %u (with GPU time %u, GPU refused %u) failed %u (last rc %d) lost %u;"
+        " work mean %.1f / max %.1f ms; threads", secs, g_hint ? "open" : "none", target / 1e6, g_rep.ok, g_rep.ok2, g_rep.fail2, g_rep.fail, g_rep.last_err, g_rep.lost,
+        g_rep.wn ? g_rep.wsum / g_rep.wn / 1e6 : 0.0, g_rep.wmax / 1e6);
+    for (int i = 0; i < g_hint_n && o < sizeof l; i++) {
+        tstat_t ts; int um, ue; task_stat(g_hint_tids[i], &ts); uclamp_of(g_hint_tids[i], &um, &ue);
+        o += (size_t)snprintf(l + o, sizeof l - o, " %d:%s@cpu%d", g_hint_tids[i], ts.comm[0] ? ts.comm : "?", ts.cpu);
+        if (um >= 0 && o < sizeof l) o += (size_t)snprintf(l + o, sizeof l - o, " uclamp.min %d/eff %d", um, ue);
+    }
+    if (o < sizeof l) o += (size_t)snprintf(l + o, sizeof l - o, "; policies MHz min/cur/max:");
+    for (int p = 0; p < 16 && o < sizeof l; p++) {
+        char path[96]; snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/policy%d/scaling_cur_freq", p);
+        int cur = read_khz(path); if (cur < 0) continue;
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/policy%d/scaling_min_freq", p); int mn = read_khz(path);
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/policy%d/scaling_max_freq", p); int mx = read_khz(path);
+        o += (size_t)snprintf(l + o, sizeof l - o, " p%d %d/%d/%d", p, mn > 0 ? mn / 1000 : -1, cur / 1000, mx > 0 ? mx / 1000 : -1);
+    }
+    LOG("%s", l);
+    g_rep.ok = g_rep.ok2 = g_rep.fail2 = g_rep.fail = 0; g_rep.wsum = g_rep.wmax = 0; g_rep.wn = 0;   // per window (lost / last rc are totals)
 }
 
 // ---------------- thermal ----------------
@@ -345,22 +479,35 @@ void dm_aperf_present(ANativeWindow *w, float marker_vote) {
     if (perf_off()) return;
     double period = dm_present_period();
     int64_t p = period > 0 && period < 1 ? (int64_t)(period * 1e9) : 16666667, t = perf_now();
-    hint_init(g_adpf_target_ns ? g_adpf_target_ns : p, w);
-    if (g_adpf_target_ns) p = g_adpf_target_ns;   // [ETERNAL][cpu-pin] DM_ADPF_TARGET_MS: the hint target (p is only used for it and for the log below)
-    static unsigned frames; static int64_t prev_t;
-    if (frames++ % 300 == 0 && !g_adpf_only_xlat) hint_threads_scan((int32_t)gettid());
+    hint_init(p, w);
+    p = adpf_target(p);   // [ETERNAL][adpf] the hint target: min(period, budget) by default (DM_ADPF_TARGET_MS: fixed / auto / period)
+    static unsigned frames; static int64_t prev_t, next_scan;
+    // [ETERNAL][adpf] a lost session (EPIPE) is re-opened here, with the current members
+    if (!g_hint && g_hint_reopen_at && t >= g_hint_reopen_at && g_hint_mgr) {
+        g_hint_reopen_at = 0; hint_create(p); if (g_hint) g_rep.reopened++;
+        LOG("[perf] ADPF session re-open %s (%d threads, target %.2f ms)", g_hint ? "ok" : "refused", g_hint_n, p / 1e6);
+    }
+    if (!g_adpf_only_xlat && (frames++ == 0 || t >= next_scan)) { next_scan = t + g_adpf_scan_ns; hint_threads_scan((int32_t)gettid()); }
     if (g_hint) {
         if (!g_hint_n) { g_hint_tids[0] = (int32_t)gettid(); g_hint_n = 1; }
         if (g_adpf_only_xlat && !g_hint_tids[0]) g_hint_tids[0] = (int32_t)gettid();
         int64_t work = frame_cpu_work(), iv = prev_t ? t - prev_t : 0;
         if (work > iv && iv > 0) work = iv;
-        if (work > 0 && iv > 0 && iv < 250000000) {   // (a longer span: the game was held, by a load, the pause menu or the background)
-            double gms = xbg_recent_gpu_ms ? xbg_recent_gpu_ms() : -1;
+        // A hold (load screen, pause menu, background) is not a frame: longer than 1 s, or longer than 250 ms with under 25% CPU. Slow real
+        // frames (the level at 2-4 fps) are reported: they are exactly the frames the governor should see.
+        const int held = iv <= 0 || iv >= 1000000000 || (iv >= 250000000 && work < iv / 4);
+        if (work > 0 && !held) {
+            double gms = xbg_recent_gpu_ms ? xbg_recent_gpu_ms() : -1; int rc;
             if (g_wd && gms > 0) {
                 int64_t g = (int64_t)(gms * 1e6);
                 H.wd_start(g_wd, prev_t); H.wd_total(g_wd, work > g ? work : g); H.wd_cpu(g_wd, work); H.wd_gpu(g_wd, g);
-                if (H.report2(g_hint, g_wd)) H.report(g_hint, work);
-            } else H.report(g_hint, work);
+                rc = H.report2(g_hint, g_wd);
+                if (rc) { g_rep.fail2++; rc = H.report(g_hint, work); } else g_rep.ok2++;
+            } else rc = H.report(g_hint, work);
+            if (rc) { g_rep.fail++; g_rep.last_err = rc; static unsigned told; if (told++ < 4) LOG("[perf] ADPF report of %.2f ms failed: rc %d (%s)", work / 1e6, rc, strerror(rc));
+                if (rc == EPIPE) hint_lost(t); }
+            else g_rep.ok++;
+            g_rep.wsum += work; g_rep.wn++; if (work > g_rep.wmax) g_rep.wmax = work;
             static int64_t wsum, wmax, asum; static unsigned wn, an; wsum += work; if (work > wmax) wmax = work;
             if (g_adpf_auto && ++an == 60) {   // [ETERNAL][cpu-pin] DM_ADPF_TARGET_MS=auto: the target follows the mean work of the last 60 reports
                 int64_t m = (asum + work) / 60; if (m < 1000000) m = 1000000; if (m > 500000000) m = 500000000;
@@ -369,8 +516,14 @@ void dm_aperf_present(ANativeWindow *w, float marker_vote) {
             } else asum += work;
             if (++wn == 600) { LOG("[perf] ADPF: frame CPU work mean %.1f / max %.1f ms against %.1f ms, thermal %s", wsum / 600 / 1e6, wmax / 1e6, (g_hint_target ? g_hint_target : p) / 1e6, th_name(atomic_load(&g_tstatus))); wsum = wmax = 0; wn = 0; }
         }
-        if (p != g_hint_target && H.update) { H.update(g_hint, p); g_hint_target = p; LOG("[perf] ADPF target %.2f ms", p / 1e6); }
+        // [ETERNAL][adpf] target changes at most every 2 s (the pacer's tier moves every few seconds; each update is a binder call and a HAL re-tune)
+        if (g_hint && p != g_hint_target && H.update && t - g_hint_last_update >= 2000000000LL) {
+            int r = H.update(g_hint, p); g_hint_last_update = t;
+            if (!r) { g_hint_target = p; static unsigned told; if (told++ < 32) LOG("[perf] ADPF target %.2f ms", p / 1e6); }
+            else { LOG("[perf] ADPF target %.2f ms refused: rc %d", p / 1e6, r); if (r == EPIPE) hint_lost(t); }
+        }
     }
+    if (g_hint_mgr) adpf_diag(t, g_hint_target ? g_hint_target : p);
     prev_t = t;
     static ANativeWindow *voted_w; static float voted;
     float want = vote_for(marker_vote, period);

@@ -116,6 +116,9 @@ uint64_t pin_check_ns=2000000000ull,pin_next_check=0,place_since=0;unsigned plac
 // reset latency and the leftover mask are visible. DM_PIN_UCLAMP=<1..1024>: one sched_setattr util_min try, logs errno only. The submit histogram
 // (kick_cpu) and the kick counters are written by the translator thread only (the same thread as present() / pin_update()).
 std::atomic<int> pin_xtid{0};int pin_kick_mode=1,pin_trace_cfg=0,pin_uclamp_cfg=0;std::once_flag pin_cfg_once;
+// [ETERNAL][adpf] DM_PIN_KICK_MS=<ms> (default 0 = no limit, as before): at most one kick re-pin per that many ms; the skipped ones count as kick-limited=.
+uint64_t pin_kick_min_ns=0,kick_last_ns=0;unsigned kick_limited=0;
+unsigned helper_mask_impl();size_t pin_caps_str(char *out,size_t n);extern int pin_auto;extern unsigned pin_auto_switches;
 unsigned kick_cpu[32],kick_n=0,kick_on=0,kick_sets=0,kick_fail=0,kick_mask_drift=0;
 std::atomic<uint64_t> pin_set_seq{0},pin_set_ns{0},pin_set_bits{0};
 void memory_line();
@@ -125,9 +128,10 @@ void placement_sample(uint64_t now){
     if(now-place_since<60000000000ull)return;
     char cpus[160]="";size_t o=0;for(int k=0;k<32 && o<sizeof cpus-12;k++)if(place_cpu[k])o+=size_t(snprintf(cpus+o,sizeof cpus-o," %d:%u",k,place_cpu[k]));
     char scpus[160]="";{size_t so=0;for(int k=0;k<32 && so<sizeof scpus-12;k++)if(kick_cpu[k])so+=size_t(snprintf(scpus+so,sizeof scpus-so," %d:%u",k,kick_cpu[k]));}
-    if(pin_mask)__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN pin placement tid=%d %.0f s presents=%u on pinned mask %x: %u%% cpus%s drifts=%u failures=%u (check every %llu ms) | submits=%u at entry on mask %u%% cpus%s kick=%d re-pins=%u failed=%u mask-drifts=%u",int(gettid()),double(now-place_since)/1e9,place_n,pin_mask,
-        place_n?place_on*100/place_n:0u,cpus,pin_drifts,pin_failures,(unsigned long long)(pin_check_ns/1000000),kick_n,kick_n?kick_on*100/kick_n:0u,scpus,pin_kick_mode,kick_sets,kick_fail,kick_mask_drift);
-    else __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN placement tid=%d %.0f s presents=%u cpus%s (no pin)",int(gettid()),double(now-place_since)/1e9,place_n,cpus);
+    char caps[256];pin_caps_str(caps,sizeof caps);   // [ETERNAL][adpf] the clusters' current caps, to read the auto pick against
+    if(pin_mask)__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN pin placement tid=%d %.0f s presents=%u on pinned mask %x: %u%% cpus%s drifts=%u failures=%u (check every %llu ms) | submits=%u at entry on mask %u%% cpus%s kick=%d re-pins=%u failed=%u mask-drifts=%u kick-limited=%u | auto=%d switches=%u helpers=%x | clusters%s",int(gettid()),double(now-place_since)/1e9,place_n,pin_mask,
+        place_n?place_on*100/place_n:0u,cpus,pin_drifts,pin_failures,(unsigned long long)(pin_check_ns/1000000),kick_n,kick_n?kick_on*100/kick_n:0u,scpus,pin_kick_mode,kick_sets,kick_fail,kick_mask_drift,kick_limited,pin_auto,pin_auto_switches,helper_mask_impl(),caps);
+    else __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN placement tid=%d %.0f s presents=%u cpus%s (no pin) helpers=%x | clusters%s",int(gettid()),double(now-place_since)/1e9,place_n,cpus,helper_mask_impl(),caps);
     memset(place_cpu,0,sizeof place_cpu);place_on=place_n=0;memset(kick_cpu,0,sizeof kick_cpu);kick_n=kick_on=0;place_since=now;
     memory_line();
 }
@@ -147,19 +151,52 @@ void pin_trace_note(const cpu_set_t &s){   // tells the DM_PIN_TRACE poller that
 // became the slowest choice. Score = scaling_max_freq x 1.0 for the top core class, x 0.8 for the others (X4 vs A720 IPC); switch only on a
 // 10 % gain. DM_PIN_AUTO=0: the mask stays as chosen at start.
 int pin_auto=-1;unsigned pin_auto_switches=0;
-unsigned pin_auto_pick(unsigned cur){
-    unsigned top=0;struct C{unsigned mask,maxf,cap;};C cl[8];int n=0;
-    for(int pol=0;pol<16 && n<8;pol++){char path[96],buf[128];snprintf(path,sizeof path,"/sys/devices/system/cpu/cpufreq/policy%d/related_cpus",pol);FILE *f=fopen(path,"rb");if(!f)continue;
+// [ETERNAL][adpf] 2026-11-05: the old score weighted every non-top class 0.8, the A520s included, so a warm phone whose A520 cap stayed at 2.27 GHz
+// while the big cores were capped got `pin auto: mask 80 -> 3` (+1.4 ms a frame, docs/PERDRAW_HUNT_2026-11-05.md). Now the little class (lowest
+// cpuinfo_max_freq, below 80% of the top class: A520 2265 vs X4 3302 MHz) is never chosen (DM_PIN_AUTO_LITTLE=1: allowed again at weight 0.35),
+// and a better cluster must win DM_PIN_AUTO_HOLD (default 2) checks in a row (~4 s at DM_PIN_CHECK_MS=2000) before the translator moves: every move
+// costs its caches and the new cluster's DVFS ramp, so a cap that flickers no longer bounces it between the X4 and the A720s.
+struct PinCl{unsigned mask,maxf,cap;int pol;};
+int pin_clusters(PinCl *cl,int max){
+    int n=0;
+    for(int pol=0;pol<16 && n<max;pol++){char path[96],buf[128];snprintf(path,sizeof path,"/sys/devices/system/cpu/cpufreq/policy%d/related_cpus",pol);FILE *f=fopen(path,"rb");if(!f)continue;
         unsigned m=0;if(fgets(buf,sizeof buf,f)){char *q=buf;while(*q){char *e;long c=strtol(q,&e,10);if(e==q){++q;continue;}if(c>=0 && c<32)m|=1u<<c;q=e;}}fclose(f);
         unsigned mx=0,cap=0;snprintf(path,sizeof path,"/sys/devices/system/cpu/cpufreq/policy%d/cpuinfo_max_freq",pol);if((f=fopen(path,"rb"))){if(fscanf(f,"%u",&mx)!=1)mx=0;fclose(f);}
         snprintf(path,sizeof path,"/sys/devices/system/cpu/cpufreq/policy%d/scaling_max_freq",pol);if((f=fopen(path,"rb"))){if(fscanf(f,"%u",&cap)!=1)cap=0;fclose(f);}
-        if(m && mx && cap){cl[n++]={m,mx,cap};if(mx>top)top=mx;}}
-    if(n<2)return cur;
-    auto score=[&](const C &c){return double(c.cap)*(c.maxf==top?1.0:0.8);};
-    int best=-1,curi=-1;for(int i=0;i<n;i++){if(best<0 || score(cl[i])>score(cl[best]))best=i;if((cl[i].mask&cur)==cur && cur)curi=i;}
-    if(best<0 || (curi>=0 && score(cl[best])<score(cl[curi])*1.1))return cur;
-    if(cl[best].mask!=cur){++pin_auto_switches;if(pin_auto_switches<=16)__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN pin auto: mask %x -> %x (cap %u kHz, class max %u kHz; switches %u)",cur,cl[best].mask,cl[best].cap,cl[best].maxf,pin_auto_switches);}
+        if(m && mx)cl[n++]={m,mx,cap?cap:mx,pol};}
+    return n;
+}
+unsigned pin_top_mask=0,pin_mid_mask=0,pin_little_mask=0;std::once_flag pin_classes_once;
+void pin_classes(){std::call_once(pin_classes_once,[]{
+    PinCl cl[8];const int n=pin_clusters(cl,8);unsigned top=0,low=~0u;for(int i=0;i<n;i++){top=std::max(top,cl[i].maxf);low=std::min(low,cl[i].maxf);}
+    for(int i=0;i<n;i++){if(cl[i].maxf==top)pin_top_mask|=cl[i].mask;else if(n>=2 && cl[i].maxf==low && low<top-top/5)pin_little_mask|=cl[i].mask;else pin_mid_mask|=cl[i].mask;}});}
+// " p0=3 2265/2265 little" per cluster: policy, cpu mask, current cap / class max (MHz), class
+size_t pin_caps_str(char *out,size_t n){
+    PinCl cl[8];const int k=pin_clusters(cl,8);pin_classes();size_t o=0;out[0]=0;
+    for(int i=0;i<k && o+40<n;i++)o+=size_t(snprintf(out+o,n-o," p%d=%x %u/%u%s",cl[i].pol,cl[i].mask,cl[i].cap/1000,cl[i].maxf/1000,(cl[i].mask&pin_little_mask)?" little":(cl[i].mask&pin_top_mask)?" top":""));
+    return o;
+}
+int pin_auto_little=0,pin_auto_hold=2,pin_auto_pending_n=0;unsigned pin_auto_pending=0;
+unsigned pin_auto_pick(unsigned cur){
+    PinCl cl[8];const int n=pin_clusters(cl,8);if(n<2)return cur;pin_classes();
+    auto score=[&](const PinCl &c)->double{if(c.mask&pin_little_mask)return pin_auto_little?double(c.cap)*0.35:-1.0;return double(c.cap)*((c.mask&pin_top_mask)?1.0:0.8);};
+    int best=-1,curi=-1;for(int i=0;i<n;i++){const double sc=score(cl[i]);if(sc>0 && (best<0 || sc>score(cl[best])))best=i;if(cur && (cl[i].mask&cur)==cur)curi=i;}
+    if(best<0 || (curi>=0 && score(cl[curi])>0 && score(cl[best])<score(cl[curi])*1.1)){pin_auto_pending=0;pin_auto_pending_n=0;return cur;}
+    if(curi>=0 && score(cl[curi])>0 && pin_auto_hold>1){   // the current cluster is allowed: move only after pin_auto_hold checks in a row
+        if(pin_auto_pending!=cl[best].mask){pin_auto_pending=cl[best].mask;pin_auto_pending_n=1;return cur;}
+        if(++pin_auto_pending_n<pin_auto_hold)return cur;}
+    pin_auto_pending=0;pin_auto_pending_n=0;
+    if(cl[best].mask!=cur){++pin_auto_switches;if(pin_auto_switches<=16){char caps[256];pin_caps_str(caps,sizeof caps);
+        __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN pin auto: mask %x -> %x (cap %u kHz, class max %u kHz; switches %u; clusters%s)",cur,cl[best].mask,cl[best].cap,cl[best].maxf,pin_auto_switches,caps);}}
     return cl[best].mask;
+}
+// [ETERNAL][adpf] Helper threads' cores (xbg_game.cpp helper_place: dm-complete, poolreset, texstream, warm builders, dm-apipe): the mid class (A720s)
+// minus the translator's current pin; when that is empty, every non-little core minus the pin. DM_HELPER_CPUS=<hex> fixes the mask (0 = no placement).
+unsigned helper_mask_impl(){
+    static int forced=-1;static unsigned forced_mask=0;
+    if(forced<0){const char *e=getenv("DM_HELPER_CPUS");unsigned v=0;if(e && *e && sscanf(e,"%x",&v)==1){forced_mask=v;forced=1;}else forced=0;}
+    if(forced)return forced_mask;
+    pin_classes();const unsigned pin=pin_mask;unsigned m=pin_mid_mask&~pin;if(!m)m=(pin_mid_mask|pin_top_mask)&~pin;return m;
 }
 void pin_update(){
     const uint64_t now=mono_ns();if(!pin_xtid.load(std::memory_order_relaxed))dm_pin_translator_start();placement_sample(now);
@@ -253,6 +290,7 @@ void pin_kick(){
     cpu_set_t set;CPU_ZERO(&set);for(int k=0;k<32;k++)if(pin_mask>>k&1)CPU_SET(k,&set);
     if(in && pin_kick_mode>=2){cpu_set_t cur;CPU_ZERO(&cur);if(!sched_getaffinity(0,sizeof cur,&cur) && !CPU_EQUAL(&cur,&set)){bad=true;++kick_mask_drift;}}
     if(!bad)return;
+    if(pin_kick_min_ns){const uint64_t now=mono_ns();if(now-kick_last_ns<pin_kick_min_ns){++kick_limited;return;}kick_last_ns=now;}   // [ETERNAL][adpf] DM_PIN_KICK_MS
     pin_capture_original();
     int r=sched_setaffinity(0,sizeof set,&set),err=r?errno:0;++kick_sets;if(r)++kick_fail;else pin_trace_note(set);
     if(kick_sets<=4 || (r && kick_fail<=4))__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN pin kick tid=%d at submit entry: cpu=%d mask %x -> setaffinity result=%d errno=%d (re-pins=%u)",int(gettid()),c,pin_mask,r,err,kick_sets);
@@ -611,7 +649,8 @@ extern "C" void dm_pin_translator_start(void){
         if(const char *e=getenv("DM_PIN_KICK");e && *e)pin_kick_mode=std::clamp(atoi(e),0,2);
         if(const char *e=getenv("DM_PIN_TRACE");e && *e)pin_trace_cfg=atoi(e)!=0;
         if(const char *e=getenv("DM_PIN_UCLAMP");e && *e)pin_uclamp_cfg=std::clamp(atoi(e),0,1024);
-        __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN pin cpu-pin switches: DM_PIN_KICK=%d (1 = re-pin at submit entry when off the mask, 2 = also when the mask differs, 0 = off) DM_PIN_TRACE=%d DM_PIN_UCLAMP=%d",pin_kick_mode,pin_trace_cfg,pin_uclamp_cfg);});
+        if(const char *e=getenv("DM_PIN_KICK_MS");e && *e)pin_kick_min_ns=uint64_t(std::clamp(atoi(e),0,60000))*1000000ull;
+        __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN pin cpu-pin switches: DM_PIN_KICK=%d (1 = re-pin at submit entry when off the mask, 2 = also when the mask differs, 0 = off) DM_PIN_KICK_MS=%llu DM_PIN_TRACE=%d DM_PIN_UCLAMP=%d",pin_kick_mode,(unsigned long long)(pin_kick_min_ns/1000000),pin_trace_cfg,pin_uclamp_cfg);});
     const int tid=int(gettid());int zero=0;if(!pin_xtid.compare_exchange_strong(zero,tid))return;
     pin_uclamp_once();
     if(pin_trace_cfg)std::thread(pin_trace_thread,tid).detach();
@@ -623,6 +662,7 @@ extern "C" int dm_pin_translator_tid(void){return pin_xtid.load(std::memory_orde
 // [ETERNAL record-thread] dm-record (xbg_game.cpp vkrec, DM_GFX_RECORD_THREAD=1) is a big-core thread next to the translator: it reads the translator's pin mask to stay off that core,
 // and registers its tid so the ADPF session (perf_android.c hint_threads_scan) always holds it besides the busiest threads.
 extern "C" unsigned dm_pin_mask(void){return pin_mask;}
+extern "C" unsigned dm_helper_mask(void){return helper_mask_impl();}   // [ETERNAL][adpf] xbg_game.cpp helper_place
 static std::atomic<int> record_tid{0};
 extern "C" void dm_record_thread_register(int tid){record_tid.store(tid,std::memory_order_relaxed);}
 extern "C" int dm_record_tid(void){return record_tid.load(std::memory_order_relaxed);}
@@ -781,6 +821,12 @@ extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t byte
      if(const char *e=getenv("DM_GFX_PIN_CPU");e && *e){unsigned v=0;if(sscanf(e,"%x",&v)==1){pin_mask=v;pin_auto=0;}else __android_log_print(ANDROID_LOG_WARN,"dm-vulkan","NVN pin: DM_GFX_PIN_CPU='%s' is not a hex mask (e0, c0, f0, 0xe0), ignored",e);}   // %x takes e0 / E0 / 0xe0; cpu0..31 only
      if(FILE *t=open_marker("/gfx-ab-target")){char target[16]={0};if(fscanf(t,"%15s",target)==1 && !strcmp(target,"pin"))if(FILE *a=open_marker("/gfx-ab-toggle")){if(fscanf(a,"%d",&pin_ab)!=1)pin_ab=0;fclose(a);}fclose(t);}
      __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN pin mask=%x ab=%d check every %llu ms (markers gfx-no-pin, gfx-pin-cpu, gfx-ab-target=pin; DM_PIN_CHECK_MS)",pin_mask,pin_ab,(unsigned long long)(pin_check_ns/1000000));
+     // [ETERNAL][adpf] the placement plan: translator pin, the classes the auto pick sees, the helper threads' mask
+     if(const char *e=getenv("DM_PIN_AUTO_LITTLE");e && *e)pin_auto_little=atoi(e)!=0;
+     if(const char *e=getenv("DM_PIN_AUTO_HOLD");e && *e)pin_auto_hold=std::clamp(atoi(e),1,30);
+     {pin_classes();char caps[256];pin_caps_str(caps,sizeof caps);
+      __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN placement plan: translator mask %x (DM_PIN_AUTO=%d: top class %x 1.0, mid %x 0.8, little %x %s, hold %d checks), helper threads %x (DM_HELPER_CPUS), clusters%s",
+          pin_mask,pin_auto,pin_top_mask,pin_mid_mask,pin_little_mask,pin_auto_little?"0.35 (DM_PIN_AUTO_LITTLE=1)":"never",pin_auto_hold,helper_mask_impl(),caps);}
      if(FILE *b=open_marker("/gfx-membench")){fclose(b);membench();}}
     if(overlap){if((r=vkCreateCommandPool(device,&cp,nullptr,&overlap_pool)))return fail("Present command pool",r);ca.commandPool=overlap_pool;if((r=vkAllocateCommandBuffers(device,&ca,&overlap_command)))return fail("Present command",r);
         if((r=vkCreateSemaphore(device,&sc,nullptr,&overlap_acquired)))return fail("Acquire semaphore",r);if((r=vkCreateFence(device,&fc,nullptr,&overlap_fence)))return fail("Present fence",r);}
