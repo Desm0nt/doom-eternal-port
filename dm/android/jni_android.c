@@ -34,6 +34,7 @@ void front_android_set_window(void *win, int w, int h);
 void front_android_set_refresh(float hz);
 int dm_main(int argc, char **argv);
 void front_android_boot_failed(int code);
+void dm_stall_watch_start(void); void dm_stall_quiet(int bit, int on);   // [anrfix] stall_android.c: the frame stall watch
 
 static char g_files[1024], g_ext[1024], g_src[1024], g_runtime[1100];
 static FILE *g_logf;
@@ -344,7 +345,7 @@ JNIEXPORT jint JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeStart(JNIEnv *env
     dm_haptics_android_start();   // rumble thread, after the env file (DM_RUMBLE...) and before the game asks for vibration devices
     pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 8u << 20);
     pthread_t th; int rc = pthread_create(&th, &a, host_thread, NULL); pthread_attr_destroy(&a);
-    if (!rc) { started = 1; pthread_detach(th); }
+    if (!rc) { started = 1; pthread_detach(th); dm_stall_watch_start(); }   // [anrfix] stall_android.c: 【红】 thread report when a frame takes > 2 s
     return rc ? -1 : n;
 }
 
@@ -391,6 +392,7 @@ JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeTouch(JNIEnv *env
 JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeFocus(JNIEnv *env, jclass cls, jint ev) {
     (void)env; (void)cls;
     dm_android_touch_focus(ev == 2 || ev == 3);
+    dm_stall_quiet(2, ev <= 1);                          // [anrfix] no stall reports while unfocused / in the background
     front_android_sensors(ev == 2 || ev == 3);          // motion sensors only while in front
     dm_haptics_android_foreground(ev == 2 || ev == 3);  // no rumble left running in the background
     if (lifecycle_ready()) {
@@ -452,6 +454,7 @@ JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeHold(JNIEnv *env,
     dm_haptics_android_foreground(on ? 0 : 1);   // no rumble left running under the menu
     front_android_pad_release_all();             // [ETERNAL ui2] nothing held across the menu (the menu takes the controller meanwhile)
     dm_hold_menu(on ? 1 : 0);
+    dm_stall_quiet(1, on);                       // [anrfix] the held game presents nothing: not a stall
 }
 // [ETERNAL ui2] nativeQuit waits for a save in progress (hle_hold.c dm_hold_quit: the game runs on muted until the save is committed and
 // quiet, at most DM_QUIT_SAVE_WAIT_MS), then exits gracefully; it does not return (Java's System.exit after it is never reached).

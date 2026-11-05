@@ -474,7 +474,9 @@ static int perf_off(void) {
     if (off) LOG("[perf] performance hints off (%s)", e && !strcmp(e, "0") ? "DM_ADPF=0" : "ARM translation layer detected");
     return off;
 }
+void dm_stall_present(void);   // [anrfix] stall_android.c: the frame stall watch's present clock
 void dm_aperf_present(ANativeWindow *w, float marker_vote) {
+    dm_stall_present();
     sysfs_tick(perf_now());   // [ETERNAL][measure] once a second; before perf_off(): plain sysfs reads are safe under a translation layer
     if (perf_off()) return;
     double period = dm_present_period();
