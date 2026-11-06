@@ -699,6 +699,22 @@ NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData 
 }
 
 // ---------- 同步 / 事件 ----------
+// [ETERNAL nx2b] DM_CTL (xbg_game.cpp namespace ctl): a live value of a key, else the boot environment; dm_ctl_gen moves with every ctl line
+__attribute__((weak)) int dm_ctl_get(const char *k, char *out, size_t n); __attribute__((weak)) uint64_t dm_ctl_gen(void);
+__attribute__((unused)) static const char *ctl_getenv(const char *k, char *buf, size_t n) { if (dm_ctl_get && dm_ctl_gen && dm_ctl_gen() && dm_ctl_get(k, buf, n)) return buf; return getenv(k); }
+// [ETERNAL cmp16] Pacing counters (NVN PERF pace, xbg_game.cpp perf report via dm_nvn_pace_take): acquires, translation wait ns and timeouts,
+// GPU wait ns and timeouts, swapchain-ticket wait ns; nvnSyncWait translation waits (DM_NVN_SYNC_XWAIT): calls, ns, timeouts, untranslated targets seen.
+enum { PC_ACQ, PC_XWAIT_NS, PC_XWAIT_TO, PC_GWAIT_NS, PC_GWAIT_TO, PC_TICKET_NS, PC_SX_CALLS, PC_SX_NS, PC_SX_TO, PC_SX_UNTR, PC_N };
+static _Atomic uint64_t g_pace_ctr[PC_N];
+static _Atomic int g_pace_mode;   // the DM_NVN_AHEAD value in use (for the PERF line)
+void dm_nvn_pace_take(uint64_t out[PC_N + 1]) { for (int i = 0; i < PC_N; i++) out[i] = atomic_exchange(&g_pace_ctr[i], 0); out[PC_N] = (uint64_t)atomic_load(&g_pace_mode); }
+// [ETERNAL cmp16] GPU wait without the engine lock: the translation thread holds the engine mutex for a whole guest submit (one heavy-spot
+// submit takes up to ~60 ms), so mtl_wait(fence, timeout) from the game thread would queue behind it. A poll (timeout 0) only reads
+// `completed` or try_locks; between polls sleep 250 us. 1 = done, 0 = timeout.
+static int gpu_wait_poll(uint64_t fence, uint64_t timeout_ns) {
+    const uint64_t t0 = now_ns();
+    for (;;) { if (mtl_wait(fence, 0)) return 1; if (now_ns() - t0 >= timeout_ns) return 0; struct timespec d = {0, 250000}; nanosleep(&d, NULL); }
+}
 // ---------- Sync / events ----------
 NVN(nvnSyncInitialize, NVNboolean, NVNsync *s, NVNdevice *d) { (void)d; *(sync_t *)s = (sync_t){MAGIC('S', 'Y', 'N', 'C'), 0, 0}; return 1; }
 NVN(nvnSyncFinalize, void, NVNsync *s) { ((sync_t *)s)->magic = 0; }
@@ -720,6 +736,7 @@ static void gw_report(void) {
         sn / 300.0, hit / 300.0, an / 300.0, sns / 300e6, sn ? (double)lag / sn : 0, en / 300.0, ens / 300e6);
 }
 static int x_wait_sub(uint64_t sub, uint64_t timeout);
+static int x_sub_translated(uint64_t sub);   // [ETERNAL cmp16] 1 = submit `sub` is translated (DM_NVN_SYNC_XWAIT)
 #ifndef __OHOS__
 // [Android] Fence of the last present (p0) and of the one before (p1), set in nvnQueuePresentTexture. A SyncWait target is
 // classed by frame age: 0 = <= p1 (two+ frames old), 1 = (p1, p0] (the frame just presented), 2 = > p0 (frame being built).
@@ -760,6 +777,23 @@ NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
     if (!o->fenced) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
 #else
     if (!o->fenced) return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
+#endif
+#ifndef __OHOS__
+    // [ETERNAL cmp16] DM_NVN_SYNC_XWAIT=1 (default 0; live via DM_CTL; DM_NVN_SYNC_XWAIT_MS cap, default 100): a wait with a timeout on a fence whose
+    // submit is not translated yet first waits on the translation queue (as the OHOS path does), bounded by min(timeout, cap), then asks the GPU with
+    // the rest of the timeout. Without it xbg_legacy_wait answers such a wait at once with TIMEOUT_EXPIRED (fence > submitted), even for an
+    // infinite timeout; on the Switch the call blocks. That matters once the game runs a frame ahead of translation (DM_NVN_AHEAD=4): the
+    // game's own fence waits (frame contexts, GetQueryResult with r_waitForQuery = nvnSyncWait(inf)) must hold it like on the hardware.
+    // Counted in NVN PERF pace (sx_calls / sx_ms / sx_timeouts / untranslated: waits that found the target untranslated, with or without the switch).
+    { static int sx = -1; static uint64_t sx_cap, sx_gen; const uint64_t cg = dm_ctl_gen ? dm_ctl_gen() : 0;
+      if (sx < 0 || cg != sx_gen) { sx_gen = cg; char b1[32], b2[32]; const char *e = ctl_getenv("DM_NVN_SYNC_XWAIT", b1, sizeof b1), *m = ctl_getenv("DM_NVN_SYNC_XWAIT_MS", b2, sizeof b2);
+          const int nv = e ? atoi(e) : 0; const uint64_t nc = (uint64_t)(m ? atoi(m) : 100) * 1000000ull;
+          if (sx < 0 || nv != sx || nc != sx_cap) LOG("[nvn] DM_NVN_SYNC_XWAIT=%d (cap %llu ms)", nv, (unsigned long long)(nc / 1000000)); sx = nv; sx_cap = nc; }
+      if (timeout && !x_sub_translated(o->fence)) { atomic_fetch_add(&g_pace_ctr[PC_SX_UNTR], 1);
+          if (sx) { const uint64_t t0 = now_ns(), cap = timeout < sx_cap ? timeout : sx_cap; atomic_fetch_add(&g_pace_ctr[PC_SX_CALLS], 1);
+              const int ok = x_wait_sub(o->fence, cap); const uint64_t used = now_ns() - t0; atomic_fetch_add(&g_pace_ctr[PC_SX_NS], used);
+              if (!ok) atomic_fetch_add(&g_pace_ctr[PC_SX_TO], 1);
+              if (timeout < 3600000000000ull) timeout = used >= timeout ? 0 : timeout - used; } } }
 #endif
 #ifdef __OHOS__   // 鸿蒙：先在翻译队列上等目标提交译完再问 GPU，并记等待统计（其他平台保持原逻辑）| HarmonyOS: wait on the translation queue for the target submit first, then ask the GPU, with wait statistics (other platforms keep the original logic)
     atomic_fetch_add(&g_gw_sync_n, 1); atomic_fetch_add(&g_gw_sync_lag, x_fence() - o->fence); if ((const void *)s == g_acq_sync) atomic_fetch_add(&g_gw_acq_n, 1); gw_report();
@@ -1416,6 +1450,7 @@ static int x_wait_sub(uint64_t sub, uint64_t timeout) {
     XTRACE_COUNT("dm-x-wait-done-out", g_xsub_done);
     pthread_mutex_unlock(&g_xmu); XTRACE_END(); return ok;
 }
+static int x_sub_translated(uint64_t sub) { if (g_x_sync) return 1; pthread_mutex_lock(&g_xmu); const int ok = g_xsub_done >= sub; pthread_mutex_unlock(&g_xmu); return ok; }   // [ETERNAL cmp16]
 static uint64_t x_present_ticket(uint64_t job) {   // 出图任务执行完后换来的出图线程票号（0 = 那次出图被丢弃，不用等） | Present thread ticket obtained after the present job runs (0 = that present was dropped, nothing to wait for)
     x_wait(job);
     pthread_mutex_lock(&g_xmu); uint64_t tk = g_xtk[job % XTK].job == job ? g_xtk[job % XTK].tk : 0; int lost = g_xtk[job % XTK].job != job; pthread_mutex_unlock(&g_xmu);
@@ -1552,9 +1587,8 @@ extern uint64_t g_t0_ns;   // 宿主进程起点（main.c；UIMSG 时间戳同�
 #define DM_NVN_AHEAD_MS_DEFAULT 100
 #endif
 static _Atomic uint64_t g_last_present_job;   // [ETERNAL] translation job of the latest present (DM_NVN_AHEAD)
-// [ETERNAL nx2b] DM_CTL (xbg_game.cpp namespace ctl): a live value of a key, else the boot environment; dm_ctl_gen moves with every ctl line
-__attribute__((weak)) int dm_ctl_get(const char *k, char *out, size_t n); __attribute__((weak)) uint64_t dm_ctl_gen(void);
-__attribute__((unused)) static const char *ctl_getenv(const char *k, char *buf, size_t n) { if (dm_ctl_get && dm_ctl_gen && dm_ctl_gen() && dm_ctl_get(k, buf, n)) return buf; return getenv(k); }
+static _Atomic uint64_t g_prev_present_job;   // [ETERNAL cmp16] translation job of the present before the latest (DM_NVN_AHEAD=4)
+// [ETERNAL nx2b] DM_CTL helpers (dm_ctl_get / dm_ctl_gen / ctl_getenv): declared with the sync section above ([ETERNAL cmp16] moved, nvnSyncWait uses them)
 NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsync *s, int *idx) {
     win_t *o = (win_t *)w;
     *idx = o->ntex ? o->next++ % o->ntex : 0;
@@ -1578,7 +1612,7 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
     // 该张上一次出图还没被出图线程处理完（显示跟不上、落后一整轮交换链）：等它归还，再交给游戏画
     // The previous present of this texture has not yet been processed by the present thread (display cannot keep up, a whole swapchain round behind): wait for it to be returned, then hand it to the game to draw
     uint64_t tk = *idx < 4 ? o->ticket[*idx] : 0;
-    if (tk) { uint64_t w0 = now_ns(), rt = x_present_ticket(tk); if (rt) mtl_present_wait(rt); g_pq_wait_ns += now_ns() - w0; }   // tk 是翻译队列的出图任务号 | tk is the translation queue's present job number
+    if (tk) { uint64_t w0 = now_ns(), rt = x_present_ticket(tk); if (rt) mtl_present_wait(rt); g_pq_wait_ns += now_ns() - w0; atomic_fetch_add(&g_pace_ctr[PC_TICKET_NS], now_ns() - w0); }   // [cmp16 counter] tk 是翻译队列的出图任务号 | tk is the translation queue's present job number
 #ifdef DM_GAME_ETERNAL
     // [ETERNAL] DM_NVN_AHEAD (default 0 = off: with it the title -> menu transition hit VK_ERROR_DEVICE_LOST 3 of 4 times, and in game it
     // only capped the frame rate; kept for experiments) = 1: the game starts a frame only once translation has taken in the previous frame's present.
@@ -1595,7 +1629,15 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
           if (ahead < 0) LOG("[nvn] DM_NVN_AHEAD=%d (at most %llu ms)", na, (unsigned long long)(nn / 1000000));
           else if (na != ahead || nn != ahead_ns) LOG("[nvn] DM_CTL: DM_NVN_AHEAD %d -> %d (at most %llu -> %llu ms)", ahead, na, (unsigned long long)(ahead_ns / 1000000), (unsigned long long)(nn / 1000000));
           ahead = na; ahead_ns = nn; }
-      static _Atomic uint64_t timeouts; if (ahead > 0 && !g_x_sync && g_last_present_job) { uint64_t w0 = now_ns(); if (!x_wait_for(g_last_present_job, ahead_ns) && atomic_fetch_add(&timeouts, 1) % 100 == 0) LOG("[nvn] DM_NVN_AHEAD: translation still behind after %llu ms (%llu times)", (unsigned long long)(ahead_ns / 1000000), (unsigned long long)atomic_load(&timeouts)); g_pq_wait_ns += now_ns() - w0; }
+      // [ETERNAL cmp16] DM_NVN_AHEAD=4: the Switch bound only. At acquire of frame K the GPU must have finished frame K-2 (pf1, as AHEAD=3), but
+      // translation may still work on frame K-1: the wait is for the present job *before* the latest (K-2), which a 1-frame lead keeps done.
+      // AHEAD=1..3 wait for the latest present (K-1) to be translated, so the game builds nothing while the translator finishes K-1 and the
+      // translator then idles for the game's lead before its first submit of K (~20 ms a frame at the 4400-draw spot: 76 ms = 20 + 56).
+      atomic_store(&g_pace_mode, ahead); atomic_fetch_add(&g_pace_ctr[PC_ACQ], 1);
+      const uint64_t xjob = ahead == 4 ? atomic_load(&g_prev_present_job) : atomic_load(&g_last_present_job);
+      static _Atomic uint64_t timeouts; if (ahead > 0 && !g_x_sync && xjob) { uint64_t w0 = now_ns(); const int xok = x_wait_for(xjob, ahead_ns); if (!xok) atomic_fetch_add(&g_pace_ctr[PC_XWAIT_TO], 1);
+          if (!xok && atomic_fetch_add(&timeouts, 1) % 100 == 0) LOG("[nvn] DM_NVN_AHEAD=%d: translation still behind after %llu ms (%llu times)", ahead, (unsigned long long)(ahead_ns / 1000000), (unsigned long long)atomic_load(&timeouts));
+          const uint64_t dw = now_ns() - w0; g_pq_wait_ns += dw; atomic_fetch_add(&g_pace_ctr[PC_XWAIT_NS], dw); }
 #ifndef __OHOS__
       // [ETERNAL light-flicker] DM_NVN_AHEAD=2 / 3: besides translation, wait until the GPU has finished the previous present's frame (2) or the one before it (3,
       // one frame of run-ahead), bounded by DM_NVN_AHEAD_MS. The game then rewrites its per-frame uniform rings (light / shadow tables the zero-copy GPU reads in place)
@@ -1603,7 +1645,8 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
       // Costs the CPU/GPU overlap of the game thread (it is idle most of the frame anyway while translation is the bottleneck). Log every 300 acquires: "[nvn] AHEAD".
       static uint64_t st_n, st_gpu_ns, st_gpu_to;
       if (ahead >= 2 && !g_x_sync) { uint64_t fence = ahead == 2 ? atomic_load(&g_pf0) : atomic_load(&g_pf1), g0 = now_ns();
-          if (fence && !mtl_wait(fence, ahead_ns)) st_gpu_to++; st_gpu_ns += now_ns() - g0; g_pq_wait_ns += now_ns() - g0; }
+          if (fence && !(ahead == 4 ? gpu_wait_poll(fence, ahead_ns) : mtl_wait(fence, ahead_ns))) { st_gpu_to++; atomic_fetch_add(&g_pace_ctr[PC_GWAIT_TO], 1); }   // [ETERNAL cmp16] 4: lock-free poll
+          const uint64_t dg = now_ns() - g0; st_gpu_ns += dg; g_pq_wait_ns += dg; atomic_fetch_add(&g_pace_ctr[PC_GWAIT_NS], dg); }
       if (ahead >= 2 && ++st_n >= 300) { LOG("[nvn] AHEAD=%d gpu wait %.2f ms/acquire, %llu timeouts of %llu", ahead, st_gpu_ns / 1e6 / (double)st_n, (unsigned long long)st_gpu_to, (unsigned long long)st_n); st_n = st_gpu_ns = st_gpu_to = 0; }
 #endif
     }
@@ -1972,7 +2015,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     uint64_t t0 = now_ns();
     if (idx >= 0 && idx < o->ntex && idx < 4) {   // 只入队，立即返回；ticket 存翻译队列的任务号 | Enqueue only and return at once; ticket holds the translation queue's job number
         xjob j = {XJ_PRESENT, 0, NULL, snap_tex(o->tex[idx]), present_period(o) / 1e9}; memcpy(j.crop, o->crop, sizeof j.crop);
-        o->ticket[idx] = x_push(&j); o->done[idx] = x_fence(); g_last_present_job = o->ticket[idx];
+        o->ticket[idx] = x_push(&j); o->done[idx] = x_fence(); atomic_store(&g_prev_present_job, atomic_load(&g_last_present_job)); g_last_present_job = o->ticket[idx];   // [ETERNAL cmp16] prev: DM_NVN_AHEAD=4
 #ifndef __OHOS__
         atomic_store(&g_pf1, atomic_load(&g_pf0)); atomic_store(&g_pf0, o->done[idx]);   // frame-age classes for nvnSyncWait (DM_NVN_SYNC_LAG / GW stats)
 #endif

@@ -140,6 +140,7 @@ extern "C" int mtl_pool_snapshot(uint64_t *lo,uint64_t *size,int cap,unsigned lo
 // Flags of the NVN memory pool that holds a guest range (dm/gfx/nvn/hle_nvn.c), or -1. Weak: hosts without it keep every
 // storage writeback.
 extern "C" __attribute__((weak)) int nvn_pool_flags(const void *addr,size_t len);
+extern "C" __attribute__((weak)) void dm_nvn_pace_take(uint64_t out[11]);   // [ETERNAL cmp16] hle_nvn.c: pacing / SyncWait translation-wait counters (NVN PERF pace)
 // 真全屏界面下移（同 nvn_mtl.m 的 g_ui_rect_fn / ui_mat_patch；鸿蒙平台层登记，其他平台不登记 = 一切照旧）：屏幕比 16:9 窄时宿主把界面按 16:9
 // 摆在画面底部（dm/host/dm_uiscreen.c），前端登记界面矩形的纵向位置与高（画面高的比例）；界面绘制（4 顶点、2 个属性、顶点 20 字节）的投影矩阵加纵向偏移、
 // 剪裁跟着下移，盖满整个界面矩形的无贴图块（开面板压暗、转场黑幕）视口纵向放大到整个画面。
@@ -2338,6 +2339,9 @@ void perf_frame(){
     cthread::report(f);   // [ETERNAL nx2a] DM_GFX_COMPLETION_THREAD
     xbg_logf("NVN PERF cleanup_ms_per_frame queries=%.2f writebacks=%.2f(%.1fMB) views=%.2f retire=%.2f arena_pools=%.2f | writebacks: slot_wb=%.2f reports=%.2f publish=%.2f",cleanup_ns[0]/1e6/f,cleanup_ns[1]/1e6/f,writeback_bytes/1048576.0/f,cleanup_ns[2]/1e6/f,cleanup_ns[3]/1e6/f,cleanup_ns[4]/1e6/f,cleanup_sub_ns[0]/1e6/f,cleanup_sub_ns[1]/1e6/f,cleanup_sub_ns[2]/1e6/f);for(auto &c:cleanup_ns)c=0;for(auto &c:cleanup_sub_ns)c=0;writeback_bytes=0;   // [ETERNAL cpu] | split
     xbg_logf("NVN PERF xview views=%.2f races=%.2f guarded=%.2f guarded_kb=%.1f",xviews/f,xview_races/f,xview_guarded/f,xview_guarded_bytes/1024.0/f);xviews=xview_races=xview_guarded=xview_guarded_bytes=0;
+    {uint64_t pc[11]={};if(dm_nvn_pace_take){dm_nvn_pace_take(pc);   // [ETERNAL cmp16] DM_NVN_AHEAD / DM_NVN_SYNC_XWAIT waits of the game threads (hle_nvn.c)
+        xbg_logf("NVN PERF pace ahead=%d per_frame acquires=%.2f xwait_ms=%.2f xwait_timeouts=%.2f gpu_wait_ms=%.2f gpu_timeouts=%.2f ticket_ms=%.2f | syncwait untranslated=%.2f xwaits=%.2f xwait_ms=%.3f xwait_timeouts=%.2f",
+            int(pc[10]),pc[0]/f,pc[1]/1e6/f,pc[2]/f,pc[3]/1e6/f,pc[4]/f,pc[5]/1e6/f,pc[9]/f,pc[6]/f,pc[7]/1e6/f,pc[8]/f);}}
     {if(regwait_calls.load()){xbg_logf("NVN PERF regwait calls=%.1f blocked=%.1f deferred=%.1f wait_ms=%.3f (per frame; game-thread registrations waiting for the translation thread)",regwait_calls.load()/f,regwait_blocked.load()/f,regwait_deferred.load()/f,regwait_ns.load()/f/1e6);regwait_calls=0;regwait_blocked=0;regwait_ns=0;regwait_deferred=0;}}
     if(uploads_prologue || uploads_inpass || upl_check_n){xbg_logf("NVN PERF uploads window prologue=%llu inpass=%llu broke_pass=%llu full=%llu full_MB=%.2f cpu_ms_per_frame full=%.2f partial=%.2f checks=%.2f (%.1f/frame)",(unsigned long long)uploads_prologue,(unsigned long long)uploads_inpass,(unsigned long long)uploads_broke_pass,(unsigned long long)upl_full_n,upl_full_bytes/1048576.0,upl_full_ns/f/1e6,upl_part_ns/f/1e6,upl_check_ns/f/1e6,upl_check_n/f);uploads_prologue=uploads_inpass=uploads_broke_pass=0;upl_full_ns=upl_full_bytes=upl_full_n=upl_part_ns=upl_check_ns=upl_check_n=0;}
     // [ETERNAL] gpudesw: textures/MB per frame de-swizzled on the GPU vs the CPU, the CPU ms of both paths, and the CPU ms the GPU path saved
