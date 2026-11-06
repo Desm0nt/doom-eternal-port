@@ -31,12 +31,14 @@
 //   big        plain with 8-cell (128 px) triangles (~8000 pixels each): a pixel-work reference
 //   pass       N / 8 render passes (LOAD, ALL_COMMANDS external dependencies like DM_GFX_RP_DEPS=0) of 8 plain draws each; "per draw" is per pass here
 //   barrier    pass + a full ALL_COMMANDS memory barrier between the passes (per pass)
+//   dyn_cc     dyn with the UBO in HOST_CACHED | COHERENT memory (type 6 = 0xf, the arenas' type: IO-coherent GPU reads); dyn / ib use an uncached type
+//   ib_cc      ib with the index buffer in that cached-coherent memory
 namespace gpubench {
 #include "xbg_gpubench_spv.h"
 struct Res{
     bool made=false,bad=false;VkImage depth{},color{},tex[4]{};VkDeviceMemory mem[6]{};VkImageView dview{},cview{},tview[4]{};VkSampler samp{};
-    VkBuffer ubo{},ssbo{},ibuf{};VkDeviceMemory umem{},smem{},imem{};VkRenderPass rp_d{},rp_dl{},rp_c{};VkFramebuffer fb_d{},fb_dl{},fb_c{};
-    VkDescriptorSetLayout dsl{},csl{};VkPipelineLayout pl{},cpl{};VkDescriptorPool dp{};VkDescriptorSet set{},cset{};
+    VkBuffer ubo{},ssbo{},ibuf{},ubo_cc{},ibuf_cc{};VkDeviceMemory umem{},smem{},imem{},umem_cc{},imem_cc{};uint32_t type_unc=0,type_cc=0;VkRenderPass rp_d{},rp_dl{},rp_c{};VkFramebuffer fb_d{},fb_dl{},fb_c{};
+    VkDescriptorSetLayout dsl{},csl{};VkPipelineLayout pl{},cpl{};VkDescriptorPool dp{};VkDescriptorSet set{},cset{},set_cc{};
     VkShaderModule vs{},fs{},cs{};VkPipeline p_d{},p_d2{},p_c{},p_cs{};VkQueryPool tsq{},occ{},tsn{};VkCommandPool pool{};VkCommandBuffer cb{};VkFence fence{};
     uint32_t align=256,n=0;
 } R;
@@ -50,10 +52,16 @@ inline bool image(VkImage &img,VkDeviceMemory &mem,VkFormat f,uint32_t w,uint32_
     a.memoryTypeIndex=memory_type(r.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);GB_OK(vkAllocateMemory(cfg.device,&a,nullptr,&mem));GB_OK(vkBindImageMemory(cfg.device,img,mem,0));return true;}
 inline bool view(VkImageView &v,VkImage img,VkFormat f,VkImageAspectFlags asp){
     VkImageViewCreateInfo vc{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};vc.image=img;vc.viewType=VK_IMAGE_VIEW_TYPE_2D;vc.format=f;vc.subresourceRange={asp,0,1,0,1};GB_OK(vkCreateImageView(cfg.device,&vc,nullptr,&v));return true;}
-inline bool buffer(VkBuffer &b,VkDeviceMemory &m,VkDeviceSize n,VkBufferUsageFlags u){
+inline bool buffer(VkBuffer &b,VkDeviceMemory &m,VkDeviceSize n,VkBufferUsageFlags u,bool cc=false){
     VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bc.size=n;bc.usage=u;bc.sharingMode=VK_SHARING_MODE_EXCLUSIVE;GB_OK(vkCreateBuffer(cfg.device,&bc,nullptr,&b));
     VkMemoryRequirements r;vkGetBufferMemoryRequirements(cfg.device,b,&r);VkMemoryAllocateInfo a{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};a.allocationSize=r.size;
-    a.memoryTypeIndex=memory_type(r.memoryTypeBits,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);GB_OK(vkAllocateMemory(cfg.device,&a,nullptr,&m));GB_OK(vkBindBufferMemory(cfg.device,b,m,0));
+    // cc: HOST_CACHED | COHERENT (type 6 = 0xf on the A750, what the arenas use: the GPU reads it IO-coherently); else the first coherent type without CACHED (0x7)
+    a.memoryTypeIndex=UINT32_MAX;
+    for(uint32_t i=0;i<memories.memoryTypeCount && a.memoryTypeIndex==UINT32_MAX;i++){const VkMemoryPropertyFlags f=memories.memoryTypes[i].propertyFlags;const VkMemoryPropertyFlags w=VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        if((r.memoryTypeBits>>i&1) && (f&w)==w && bool(f&VK_MEMORY_PROPERTY_HOST_CACHED_BIT)==cc)a.memoryTypeIndex=i;}
+    if(a.memoryTypeIndex==UINT32_MAX)a.memoryTypeIndex=memory_type(r.memoryTypeBits,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    (cc?R.type_cc:R.type_unc)=a.memoryTypeIndex;
+    GB_OK(vkAllocateMemory(cfg.device,&a,nullptr,&m));GB_OK(vkBindBufferMemory(cfg.device,b,m,0));
     void *p=nullptr;GB_OK(vkMapMemory(cfg.device,m,0,VK_WHOLE_SIZE,0,&p));memset(p,0,size_t(n));vkUnmapMemory(cfg.device,m);return true;}
 // render pass: depth only (load: CLEAR from UNDEFINED / LOAD from attachment-optimal), or color + depth; external dependencies as DM_GFX_RP_DEPS=0
 inline bool pass(VkRenderPass &rp,bool color,bool load){
@@ -92,8 +100,9 @@ inline bool make(){
     for(int i=0;i<4;i++)if(!view(R.tview[i],R.tex[i],VK_FORMAT_R8G8B8A8_UNORM,VK_IMAGE_ASPECT_COLOR_BIT))return false;
     {VkSamplerCreateInfo s{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};s.magFilter=s.minFilter=VK_FILTER_LINEAR;s.addressModeU=s.addressModeV=s.addressModeW=VK_SAMPLER_ADDRESS_MODE_REPEAT;s.maxLod=0;GB_OK(vkCreateSampler(cfg.device,&s,nullptr,&R.samp));}
     if(!buffer(R.ubo,R.umem,VkDeviceSize(R.align)*UBO_SLOTS,VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) || !buffer(R.ssbo,R.smem,4096,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT))return false;
-    if(!buffer(R.ibuf,R.imem,65536,VK_BUFFER_USAGE_INDEX_BUFFER_BIT))return false;
-    {void *p=nullptr;GB_OK(vkMapMemory(cfg.device,R.imem,0,VK_WHOLE_SIZE,0,&p));uint16_t *ix=static_cast<uint16_t*>(p);for(uint32_t i=0;i<32768;i++)ix[i]=uint16_t(i%3);vkUnmapMemory(cfg.device,R.imem);}
+    if(!buffer(R.ibuf,R.imem,65536,VK_BUFFER_USAGE_INDEX_BUFFER_BIT) || !buffer(R.ibuf_cc,R.imem_cc,65536,VK_BUFFER_USAGE_INDEX_BUFFER_BIT,true))return false;
+    if(!buffer(R.ubo_cc,R.umem_cc,VkDeviceSize(R.align)*UBO_SLOTS,VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,true))return false;
+    for(VkDeviceMemory m:{R.imem,R.imem_cc}){void *p=nullptr;GB_OK(vkMapMemory(cfg.device,m,0,VK_WHOLE_SIZE,0,&p));uint16_t *ix=static_cast<uint16_t*>(p);for(uint32_t i=0;i<32768;i++)ix[i]=uint16_t(i%3);vkUnmapMemory(cfg.device,m);}
     if(!pass(R.rp_d,false,false) || !pass(R.rp_dl,false,true) || !pass(R.rp_c,true,false))return false;
     {VkFramebufferCreateInfo f{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};f.width=W;f.height=H;f.layers=1;f.attachmentCount=1;f.pAttachments=&R.dview;
      f.renderPass=R.rp_d;GB_OK(vkCreateFramebuffer(cfg.device,&f,nullptr,&R.fb_d));f.renderPass=R.rp_dl;GB_OK(vkCreateFramebuffer(cfg.device,&f,nullptr,&R.fb_dl));
@@ -105,16 +114,17 @@ inline bool make(){
      VkPushConstantRange pr{VK_SHADER_STAGE_VERTEX_BIT,0,16};VkPipelineLayoutCreateInfo pc{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};pc.setLayoutCount=1;pc.pSetLayouts=&R.dsl;pc.pushConstantRangeCount=1;pc.pPushConstantRanges=&pr;
      GB_OK(vkCreatePipelineLayout(cfg.device,&pc,nullptr,&R.pl));
      VkPushConstantRange cr{VK_SHADER_STAGE_COMPUTE_BIT,0,4};pc.pSetLayouts=&R.csl;pc.pPushConstantRanges=&cr;GB_OK(vkCreatePipelineLayout(cfg.device,&pc,nullptr,&R.cpl));
-     VkDescriptorPoolSize ps[3]{{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,1},{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,4},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1}};
-     VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};dp.maxSets=2;dp.poolSizeCount=3;dp.pPoolSizes=ps;GB_OK(vkCreateDescriptorPool(cfg.device,&dp,nullptr,&R.dp));
+     VkDescriptorPoolSize ps[3]{{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,2},{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,8},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1}};
+     VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};dp.maxSets=3;dp.poolSizeCount=3;dp.pPoolSizes=ps;GB_OK(vkCreateDescriptorPool(cfg.device,&dp,nullptr,&R.dp));
      VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};da.descriptorPool=R.dp;da.descriptorSetCount=1;da.pSetLayouts=&R.dsl;GB_OK(vkAllocateDescriptorSets(cfg.device,&da,&R.set));
-     da.pSetLayouts=&R.csl;GB_OK(vkAllocateDescriptorSets(cfg.device,&da,&R.cset));
+     GB_OK(vkAllocateDescriptorSets(cfg.device,&da,&R.set_cc));da.pSetLayouts=&R.csl;GB_OK(vkAllocateDescriptorSets(cfg.device,&da,&R.cset));
      VkDescriptorBufferInfo ub{R.ubo,0,16},sb{R.ssbo,0,4096};VkDescriptorImageInfo ii[4];for(int i=0;i<4;i++)ii[i]={R.samp,R.tview[i],VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
      VkWriteDescriptorSet w[3]{};for(auto &x:w)x.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
      w[0].dstSet=R.set;w[0].dstBinding=0;w[0].descriptorCount=1;w[0].descriptorType=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;w[0].pBufferInfo=&ub;
      w[1].dstSet=R.set;w[1].dstBinding=1;w[1].descriptorCount=4;w[1].descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;w[1].pImageInfo=ii;
      w[2].dstSet=R.cset;w[2].dstBinding=0;w[2].descriptorCount=1;w[2].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;w[2].pBufferInfo=&sb;
-     vkUpdateDescriptorSets(cfg.device,3,w,0,nullptr);}
+     vkUpdateDescriptorSets(cfg.device,3,w,0,nullptr);
+     VkDescriptorBufferInfo ucc{R.ubo_cc,0,16};w[0].dstSet=R.set_cc;w[0].pBufferInfo=&ucc;w[1].dstSet=R.set_cc;vkUpdateDescriptorSets(cfg.device,2,w,0,nullptr);}
     if(!module(R.vs,xbg_gpubench_vs,sizeof xbg_gpubench_vs) || !module(R.fs,xbg_gpubench_fs,sizeof xbg_gpubench_fs) || !module(R.cs,xbg_gpubench_cs,sizeof xbg_gpubench_cs))return false;
     if(!gfx_pipe(R.p_d,R.rp_d,false,VK_COMPARE_OP_LESS_OR_EQUAL) || !gfx_pipe(R.p_d2,R.rp_d,false,VK_COMPARE_OP_ALWAYS) || !gfx_pipe(R.p_c,R.rp_c,true,VK_COMPARE_OP_LESS_OR_EQUAL))return false;
     {VkComputePipelineCreateInfo cc{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};cc.stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;cc.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;
@@ -125,15 +135,16 @@ inline bool make(){
      VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};ca.commandPool=R.pool;ca.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;ca.commandBufferCount=1;GB_OK(vkAllocateCommandBuffers(cfg.device,&ca,&R.cb));
      VkFenceCreateInfo fc{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};GB_OK(vkCreateFence(cfg.device,&fc,nullptr,&R.fence));}
     R.made=true;return true;}
-enum Case{C_PLAIN,C_PC,C_DYN,C_QUERY,C_QUERY_TS,C_TS,C_TS_TOP,C_DYN_QUERY,C_DYN_Q_TS,C_PIPE,C_IB,C_TEX,C_TEX_DYN,C_BIG,C_PASS,C_BARRIER,C_N};
-const char *const case_name[C_N]={"plain","pc","dyn","query","query_ts","ts","ts_top","dyn_query","dyn_q_ts","pipe","ib","tex","tex_dyn","big","pass","barrier"};
+enum Case{C_PLAIN,C_PC,C_DYN,C_QUERY,C_QUERY_TS,C_TS,C_TS_TOP,C_DYN_QUERY,C_DYN_Q_TS,C_PIPE,C_IB,C_TEX,C_TEX_DYN,C_BIG,C_PASS,C_BARRIER,C_DYN_CC,C_IB_CC,C_N};
+const char *const case_name[C_N]={"plain","pc","dyn","query","query_ts","ts","ts_top","dyn_query","dyn_q_ts","pipe","ib","tex","tex_dyn","big","pass","barrier","dyn_cc","ib_cc"};
 inline void full_barrier_cb(VkCommandBuffer cb){VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};b.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT;b.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
     vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,1,&b,0,nullptr,0,nullptr);}
 // one case: timestamps q0 / q1 of R.tsq around it (bottom of pipe, so each starts on an idle GPU)
 inline void record_case(VkCommandBuffer cb,int c,uint32_t n,uint32_t q0){
     const VkClearValue clr[2]{{{{0,0,0,0}}},{{{1.0f,0}}}};VkClearValue dclr;dclr.depthStencil={1.0f,0};
     const bool tex=c==C_TEX || c==C_TEX_DYN,query=c==C_QUERY || c==C_QUERY_TS || c==C_DYN_QUERY || c==C_DYN_Q_TS,ts_bottom=c==C_QUERY_TS || c==C_TS || c==C_DYN_Q_TS;
-    const bool dyn=c==C_DYN || c==C_DYN_QUERY || c==C_DYN_Q_TS || c==C_TEX_DYN,pc=c!=C_PLAIN && c!=C_IB && c!=C_BIG && c!=C_PASS && c!=C_BARRIER && !dyn;
+    const bool cc=c==C_DYN_CC || c==C_IB_CC,ib=c==C_IB || c==C_IB_CC;const VkDescriptorSet set=c==C_DYN_CC?R.set_cc:R.set;const VkBuffer ibuf=c==C_IB_CC?R.ibuf_cc:R.ibuf;(void)cc;
+    const bool dyn=c==C_DYN || c==C_DYN_QUERY || c==C_DYN_Q_TS || c==C_TEX_DYN || c==C_DYN_CC,pc=c!=C_PLAIN && !ib && c!=C_BIG && c!=C_PASS && c!=C_BARRIER && !dyn;
     if(query)vkCmdResetQueryPool(cb,R.occ,0,n);
     if(ts_bottom || c==C_TS_TOP)vkCmdResetQueryPool(cb,R.tsn,0,n);
     float p[4]={0,0,c==C_BIG?8.0f:0.5f,0.5f};
@@ -153,15 +164,15 @@ inline void record_case(VkCommandBuffer cb,int c,uint32_t n,uint32_t q0){
     b.clearValueCount=tex?2:1;b.pClearValues=tex?clr:&dclr;
     vkCmdBeginRenderPass(cb,&b,VK_SUBPASS_CONTENTS_INLINE);
     vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,tex?R.p_c:R.p_d);
-    uint32_t uoff=0;vkCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,R.pl,0,1,&R.set,1,&uoff);vkCmdPushConstants(cb,R.pl,VK_SHADER_STAGE_VERTEX_BIT,0,16,p);
-    if(c==C_IB)vkCmdBindIndexBuffer(cb,R.ibuf,0,VK_INDEX_TYPE_UINT16);
+    uint32_t uoff=0;vkCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,R.pl,0,1,&set,1,&uoff);vkCmdPushConstants(cb,R.pl,VK_SHADER_STAGE_VERTEX_BIT,0,16,p);
+    if(ib)vkCmdBindIndexBuffer(cb,ibuf,0,VK_INDEX_TYPE_UINT16);
     vkCmdWriteTimestamp(cb,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,R.tsq,q0);
     for(uint32_t i=0;i<n;i++){
         if(pc){p[0]=float(i&7)*1e-4f;vkCmdPushConstants(cb,R.pl,VK_SHADER_STAGE_VERTEX_BIT,0,16,p);}
-        if(dyn){uoff=(i%UBO_SLOTS)*R.align;vkCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,R.pl,0,1,&R.set,1,&uoff);}
+        if(dyn){uoff=(i%UBO_SLOTS)*R.align;vkCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,R.pl,0,1,&set,1,&uoff);}
         if(c==C_PIPE)vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,(i&1)?R.p_d2:R.p_d);
         if(query)vkCmdBeginQuery(cb,R.occ,i,VK_QUERY_CONTROL_PRECISE_BIT);
-        if(c==C_IB){vkCmdBindIndexBuffer(cb,R.ibuf,VkDeviceSize((i*6)%60000),VK_INDEX_TYPE_UINT16);vkCmdDrawIndexed(cb,3,1,0,0,i);}
+        if(ib){vkCmdBindIndexBuffer(cb,ibuf,VkDeviceSize((i*6)%60000),VK_INDEX_TYPE_UINT16);vkCmdDrawIndexed(cb,3,1,0,0,i);}
         else vkCmdDraw(cb,3,1,0,i);
         if(query)vkCmdEndQuery(cb,R.occ,i);
         if(ts_bottom)vkCmdWriteTimestamp(cb,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,R.tsn,i);
@@ -210,8 +221,8 @@ inline void maybe_run(){
     const double wall=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
     std::vector<double> allcan;for(int c=0;c<C_N;c++)for(double k:can[c])allcan.push_back(k);
     const double can_med=median(allcan),can_min=*std::min_element(allcan.begin(),allcan.end()),can_max=*std::max_element(allcan.begin(),allcan.end());
-    xbg_logf("NVN gpubench run=%lld N=%u reps=%u canary=%u steps: canary us median %.1f min %.1f max %.1f (max/min %.2f = clock change during the run) wall %.0f ms driver=%s TU_DM_OPT=%s",
-             id,n,reps,steps,can_med,can_min,can_max,can_min>0?can_max/can_min:0.0,wall,getenv("DM_VK_DRIVER")?getenv("DM_VK_DRIVER"):"system",getenv("TU_DM_OPT")?getenv("TU_DM_OPT"):"(unset)");
+    xbg_logf("NVN gpubench run=%lld N=%u reps=%u canary=%u steps (memory types: uncached %u, cached-coherent %u): canary us median %.1f min %.1f max %.1f (max/min %.2f = clock change during the run) wall %.0f ms driver=%s TU_DM_OPT=%s",
+             id,n,reps,steps,R.type_unc,R.type_cc,can_med,can_min,can_max,can_min>0?can_max/can_min:0.0,wall,getenv("DM_VK_DRIVER")?getenv("DM_VK_DRIVER"):"system",getenv("TU_DM_OPT")?getenv("TU_DM_OPT"):"(unset)");
     double plain_min=0,plain_cu=0;
     for(int c=0;c<C_N;c++){
         const bool per_pass=c==C_PASS || c==C_BARRIER;const double div=per_pass?double((n+7)/8):double(n);
