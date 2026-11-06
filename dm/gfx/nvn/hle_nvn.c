@@ -1635,7 +1635,8 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
       // translator then idles for the game's lead before its first submit of K (~20 ms a frame at the 4400-draw spot: 76 ms = 20 + 56).
       atomic_store(&g_pace_mode, ahead); atomic_fetch_add(&g_pace_ctr[PC_ACQ], 1);
       const uint64_t xjob = ahead == 4 ? atomic_load(&g_prev_present_job) : atomic_load(&g_last_present_job);
-      static _Atomic uint64_t timeouts; if (ahead > 0 && !g_x_sync && xjob) { uint64_t w0 = now_ns(); const int xok = x_wait_for(xjob, ahead_ns); if (!xok) atomic_fetch_add(&g_pace_ctr[PC_XWAIT_TO], 1);
+      int xok = 1;   // [ETERNAL cmp16] AHEAD=4 skips the GPU poll when the translation wait already timed out (its fence would not be translated)
+      static _Atomic uint64_t timeouts; if (ahead > 0 && !g_x_sync && xjob) { uint64_t w0 = now_ns(); xok = x_wait_for(xjob, ahead_ns); if (!xok) atomic_fetch_add(&g_pace_ctr[PC_XWAIT_TO], 1);
           if (!xok && atomic_fetch_add(&timeouts, 1) % 100 == 0) LOG("[nvn] DM_NVN_AHEAD=%d: translation still behind after %llu ms (%llu times)", ahead, (unsigned long long)(ahead_ns / 1000000), (unsigned long long)atomic_load(&timeouts));
           const uint64_t dw = now_ns() - w0; g_pq_wait_ns += dw; atomic_fetch_add(&g_pace_ctr[PC_XWAIT_NS], dw); }
 #ifndef __OHOS__
@@ -1644,7 +1645,7 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
       // at most 0 / 1 frames before the GPU has read them, as on the Switch; 1 only bounds the game by translation, which finishes long before the GPU reads the tables.
       // Costs the CPU/GPU overlap of the game thread (it is idle most of the frame anyway while translation is the bottleneck). Log every 300 acquires: "[nvn] AHEAD".
       static uint64_t st_n, st_gpu_ns, st_gpu_to;
-      if (ahead >= 2 && !g_x_sync) { uint64_t fence = ahead == 2 ? atomic_load(&g_pf0) : atomic_load(&g_pf1), g0 = now_ns();
+      if (ahead >= 2 && !g_x_sync && (ahead != 4 || (xok && xjob))) { uint64_t fence = ahead == 2 ? atomic_load(&g_pf0) : atomic_load(&g_pf1), g0 = now_ns();
           if (fence && !(ahead == 4 ? gpu_wait_poll(fence, ahead_ns) : mtl_wait(fence, ahead_ns))) { st_gpu_to++; atomic_fetch_add(&g_pace_ctr[PC_GWAIT_TO], 1); }   // [ETERNAL cmp16] 4: lock-free poll
           const uint64_t dg = now_ns() - g0; st_gpu_ns += dg; g_pq_wait_ns += dg; atomic_fetch_add(&g_pace_ctr[PC_GWAIT_NS], dg); }
       if (ahead >= 2 && ++st_n >= 300) { LOG("[nvn] AHEAD=%d gpu wait %.2f ms/acquire, %llu timeouts of %llu", ahead, st_gpu_ns / 1e6 / (double)st_n, (unsigned long long)st_gpu_to, (unsigned long long)st_n); st_n = st_gpu_ns = st_gpu_to = 0; }
