@@ -407,7 +407,7 @@ int dm_cpu_cur_khz(int cpu) {
     int k = cpu_khz_read(cpu); atomic_store_explicit(&g_cpu_khz[cpu], k, memory_order_relaxed); atomic_store_explicit(&g_cpu_khz_t[cpu], now, memory_order_relaxed); return k;
 }
 static double sysfs_mhz(long long v) { return v > 10000000 ? v / 1e6 : v > 10000 ? v / 1e3 : (double)v; }   // Hz (kgsl), kHz (cpufreq) or MHz
-static struct { int on, leaders[16], nlead, gpu_bad[3]; double gsum, gmin, gmax, dsum, bsum, bmax, csum[16], msum[16]; int gn, dn, bn, cn; } S;
+static struct { int on, leaders[16], nlead, gpu_bad[4]; double gsum, gmin, gmax, dsum, bsum, bmax, csum[16], msum[16]; int gn, dn, bn, cn; } S;
 static pthread_mutex_t g_sysfs_mu = PTHREAD_MUTEX_INITIALIZER;   // S is written by the presenting thread (sysfs_tick) and read + reset by the game thread's 300-frame summary (dm_sysfs_window)
 static void sysfs_tick_locked(int64_t now) {
     static int64_t last; if (S.on < 0 || (last && now - last < 1000000000)) return; last = now;
@@ -432,14 +432,15 @@ static void sysfs_tick_locked(int64_t now) {
             sysfs_read("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage", b, sizeof b) > 0 ? "readable" : "unreadable", sysfs_read("/sys/class/kgsl/kgsl-3d0/gpubusy", b, sizeof b) > 0 ? "readable" : "unreadable");
         // [ETERNAL] HyperOS denies kgsl to untrusted_app (SELinux): every denied read is an avc audit line, so an unreadable node is not tried again.
         S.gpu_bad[0] = sysfs_read("/sys/class/kgsl/kgsl-3d0/gpuclk", b, sizeof b) <= 0; S.gpu_bad[1] = sysfs_read("/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq", b, sizeof b) <= 0;
-        S.gpu_bad[2] = sysfs_read("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage", b, sizeof b) <= 0 && sysfs_read("/sys/class/kgsl/kgsl-3d0/gpubusy", b, sizeof b) <= 0;
+        // [ETERNAL gpucost] gpu_busy_percentage and gpubusy separately: HyperOS denies the first (one avc line per second before) and allows the second
+        S.gpu_bad[2] = sysfs_read("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage", b, sizeof b) <= 0; S.gpu_bad[3] = sysfs_read("/sys/class/kgsl/kgsl-3d0/gpubusy", b, sizeof b) <= 0;
         S.gmin = 1e18;
     }
     if (!S.gpu_bad[0] && sysfs_read("/sys/class/kgsl/kgsl-3d0/gpuclk", b, sizeof b) > 0 && (v = atoll(b)) > 0) { double m = sysfs_mhz(v); S.gsum += m; S.gn++; if (m < S.gmin) S.gmin = m; if (m > S.gmax) S.gmax = m; }
     if (!S.gpu_bad[1] && sysfs_read("/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq", b, sizeof b) > 0 && (v = atoll(b)) > 0) { S.dsum += sysfs_mhz(v); S.dn++; }
     double busy = -1;
-    if (S.gpu_bad[2]) {} else if (sysfs_read("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage", b, sizeof b) > 0) busy = atof(b);
-    else if (sysfs_read("/sys/class/kgsl/kgsl-3d0/gpubusy", b, sizeof b) > 0) { long long bu = 0, tot = 0; if (sscanf(b, "%lld %lld", &bu, &tot) == 2 && tot > 0) busy = 100.0 * (double)bu / (double)tot; }
+    if (!S.gpu_bad[2] && sysfs_read("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage", b, sizeof b) > 0) busy = atof(b);
+    else if (!S.gpu_bad[3] && sysfs_read("/sys/class/kgsl/kgsl-3d0/gpubusy", b, sizeof b) > 0) { long long bu = 0, tot = 0; if (sscanf(b, "%lld %lld", &bu, &tot) == 2 && tot > 0) busy = 100.0 * (double)bu / (double)tot; }
     if (busy >= 0) { S.bsum += busy; S.bn++; if (busy > S.bmax) S.bmax = busy; }
     for (int i = 0; i < S.nlead; i++) { int k = cpu_khz_read(S.leaders[i]); if (k > 0) S.csum[i] += k / 1000.0; }
     // [ETERNAL] the cluster's current cap (scaling_max_freq): mi_thermald / power policies lower it below cpuinfo_max_freq for apps it does not treat as games

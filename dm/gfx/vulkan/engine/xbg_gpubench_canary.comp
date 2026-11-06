@@ -1,0 +1,11 @@
+#version 450
+// [ETERNAL gpucost] DM_GFX_GPUBENCH clock canary: one workgroup, a dependent FMA chain of pc.n steps; its time is ~ n x latency / GPU clock,
+// so the ratio of a case's time to the canary next to it does not depend on the DCVS clock of the moment.
+layout(local_size_x = 64) in;
+layout(push_constant) uniform PC { uint n; } pc;
+layout(set = 0, binding = 0) buffer B { float o[]; } b;
+void main() {
+    float x = float(gl_LocalInvocationID.x) * 1e-3 + 1.0, y = 0.5;
+    for (uint i = 0u; i < pc.n; i++) { x = fma(x, 1.0000001, y); y = fma(y, 0.9999999, x * 1e-7); }
+    b.o[gl_LocalInvocationID.x] = x + y;
+}
