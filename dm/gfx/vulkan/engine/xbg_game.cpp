@@ -2217,6 +2217,7 @@ namespace bright{extern bool enabled;extern uint64_t applied;extern float last_k
 // [ETERNAL fix2/holes] hole-hunt counters (NVN PERF holes, per window): pre = depth-only draws, eq = EQUAL-test draws, eq_nomatch = EQUAL draws whose raster / viewport / scissor state equals no depth-only draw of the frame on the same depth image (by field), a2c = draws with alpha-to-coverage on, a2c_off = of those turned off on a 1-sample pass (DM_GFX_HOLES_FIX bit 2), restart_list = draws with primitive restart on a list topology (Vulkan does not restart lists), bypass_overwrite = GS-bypass records written twice in one frame (diff = with another list), nontrivial = records of draws with instances != 1 / base instance != 0, extra_lists / inst_replay = bypass replays made by bits 8 / 4.
 namespace holes_dx{uint64_t pre=0,eq=0,eq_nomatch=0,a2c=0,a2c_off=0,restart_list=0,byp_over=0,byp_over_diff=0,byp_nontriv=0,byp_extra=0,byp_inst=0,eq_bias=0;uint64_t nomatch_field[10]={};}
 void async_report(double f);void async_frame();   // [ETERNAL async] defined after namespace ts
+#include "xbg_gpubench.h"   // [ETERNAL gpucost] DM_GFX_GPUBENCH: per-draw GPU cost microbenchmark (live, run once per new value)
 void perf_frame(){
     async_frame();
     {const uint64_t d=slot_serial-chunk::frame_serial;if(chunk::frame_serial && d)chunk::subs_ema+=(double(std::min<uint64_t>(d,512))-chunk::subs_ema)*0.1;chunk::frame_serial=slot_serial;}   // [ETERNAL] submissions this frame
@@ -2246,7 +2247,9 @@ void perf_frame(){
         int(sync_mode),(unsigned long long)perf.frames,wall,f*1000.0/wall,double(perf.submit_cpu_ns)/1e6/f,double(perf.present_cpu_ns)/1e6/f,perf.gpu_samples?double(perf.gpu_ns)/1e6/f:-1.0,(unsigned long long)perf.gpu_samples,
         double(perf.submits)/f,double(perf.waits)/f,(unsigned long long)perf.sync_writeback,(unsigned long long)perf.sync_readback,(unsigned long long)perf.sync_query,double(perf.ops)/f,double(perf.folded_clears)/f,double(perf.passes)/f,double(perf.draws)/f,double(perf.dispatches)/f,
         (unsigned long long)perf.why_wait,(unsigned long long)perf.why_poll,(unsigned long long)perf.why_access,(unsigned long long)perf.access_by[1],(unsigned long long)perf.access_by[2],(unsigned long long)perf.access_by[3],(unsigned long long)perf.access_by[4],(unsigned long long)perf.access_by[5],(unsigned long long)perf.access_by[6],(unsigned long long)perf.access_by[8],(unsigned long long)perf.access_by[9],(unsigned long long)perf.access_by[10],(unsigned long long)perf.access_by[11],(unsigned long long)perf.why_cmdwait,(unsigned long long)perf.why_finish,(unsigned long long)perf.why_slot,(unsigned long long)perf.pending_views,(unsigned long long)perf.snapshot_hits,(unsigned long long)perf.snapshot_misses,double(perf.snapshot_bytes)/1048576.0,double(perf.arena_peak)/1048576.0,perf_counts().pipelines,perf_counts().layouts,perf_counts().samplers,perf_counts().passes,perf_counts().images,perf_counts().host_segments,double(perf_counts().host_bytes)/1048576.0);
-    gpuctr::report(f,wall,double(perf.draws)/f);   // [ETERNAL gpucost] DM_GFX_GPUCTR: NVN PERF gpuctr (KGSL perf counters over this window)
+    gpuctr::report(f,wall,double(perf.draws)/f);
+    gpubench::maybe_run();   // [ETERNAL gpucost] DM_GFX_GPUBENCH
+    gpubench::clock_tick();   // [ETERNAL gpucost] DM_GFX_GPUCLK: NVN PERF gpuclk (canary clock meter)   // [ETERNAL gpucost] DM_GFX_GPUCTR: NVN PERF gpuctr (KGSL perf counters over this window)
     if(!timing_active){
         static const char *names[]={"other","draw","dispatch","descriptor","pass","buffer","pipeline","submit","fence","present","cleanup","hash","image","log","program","cpuwrite","snapshot",
             "drawpre","cond","report","ubupdate","chunk","indirect","event","bind","submitpre"};static_assert(sizeof(names)/sizeof(names[0])==XbgCpuTiming::Count,"timing names");
@@ -12315,7 +12318,7 @@ const char *const keys[]={"DM_GFX_COND_RENDER","DM_GFX_MEMO_GEN","DM_GFX_MEMO_GE
     "DM_GFX_ZC_VIEWFAST",   // [ETERNAL nrec] S2.3
     "DM_GFX_BINDLESS_HEAP_GUARD",   // [ETERNAL nrec] S3.3
     "DM_GFX_BDA_CHECK",   // [ETERNAL nrec] BDA
-    "DM_GFX_GPUCTR","DM_GFX_GPUCTR_EXTRA"};   // [ETERNAL gpucost] read at every window end (gpuctr::report)
+    "DM_GFX_GPUCTR","DM_GFX_GPUCTR_EXTRA","DM_GFX_GPUBENCH","DM_GFX_GPUBENCH_N","DM_GFX_GPUBENCH_REPS","DM_GFX_GPUBENCH_CANARY","DM_GFX_GPUCLK","DM_GFX_GPUCLK_CAL_MHZ_US"};   // [ETERNAL gpucost] read at every window end (gpuctr::report)
 constexpr size_t NK=sizeof keys/sizeof keys[0];std::string last[NK];std::atomic<bool> want_state{false};
 void loop(){
     pthread_setname_np(pthread_self(),"dm-ctl");long off=0;char line[1100];
@@ -12388,6 +12391,8 @@ void apply(){
         else if(!strcmp(k,"DM_GFX_FCACHE_VERIFY"))fcache::live_verify(n);
         else if(!strcmp(k,"DM_GFX_PIPE_WHY") || !strcmp(k,"DM_GFX_UBHIST") || !strcmp(k,"DM_GFX_NREC_UB_RING_MAX") || !strcmp(k,"DM_GFX_NREC_CENSUS") || !strcmp(k,"DM_GFX_VB_ONECALL") || !strcmp(k,"DM_GFX_ZC_ALIGN"))note=nrecdiag::live(k,n);   // [ETERNAL nrec] S0
         else if(!strcmp(k,"DM_GFX_BDA_CHECK")){bda::check=n!=0;bda::chk_told=0;}   // [ETERNAL nrec]
+        else if(!strncmp(k,"DM_GFX_GPUCLK",13))note="applied at the next PERF window end";   // [ETERNAL gpucost]
+        else if(!strncmp(k,"DM_GFX_GPUBENCH",15))note="runs once at the next PERF window end for each new DM_GFX_GPUBENCH value (N / REPS / CANARY are read then)";   // [ETERNAL gpucost]
         else if(!strncmp(k,"DM_GFX_GPUCTR",13))note="applied at the next PERF window end (the first window after a change only takes the baseline)";   // [ETERNAL gpucost]
         else if(!strcmp(k,"DM_GFX_BINDLESS_HEAP_GUARD")){bindless::heapguard::on();bindless::heapguard::mode=n!=0;bindless::heapguard::told=0;}   // [ETERNAL nrec] S3.3
         else if(!strcmp(k,"DM_GFX_ZC_VIEWFAST")){zc::vf_on();zc::vf_mode=int(std::clamp(n,0ll,2ll));zc::publish();}   // [ETERNAL nrec] S2.3
