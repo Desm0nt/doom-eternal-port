@@ -1313,7 +1313,7 @@ inline void CmdPipelineBarrier(VkCommandBuffer c,VkPipelineStageFlags s,VkPipeli
 inline void CmdBeginQuery(VkCommandBuffer c,VkQueryPool pool,uint32_t i,VkQueryControlFlags f){Tm tm;if(!on){vkCmdBeginQuery(c,pool,i,f);return;}PQuery &q=*reinterpret_cast<PQuery*>(alloc(K_BEGIN_QUERY,c,sizeof(PQuery)));q.pool=pool;q.a=i;q.b=f;commit();}
 inline void CmdEndQuery(VkCommandBuffer c,VkQueryPool pool,uint32_t i){Tm tm;if(!on){vkCmdEndQuery(c,pool,i);return;}PQuery &q=*reinterpret_cast<PQuery*>(alloc(K_END_QUERY,c,sizeof(PQuery)));q.pool=pool;q.a=i;q.b=0;commit();}
 inline void CmdResetQueryPool(VkCommandBuffer c,VkQueryPool pool,uint32_t first,uint32_t n){Tm tm;if(!on){vkCmdResetQueryPool(c,pool,first,n);return;}PQuery &q=*reinterpret_cast<PQuery*>(alloc(K_RESET_QP,c,sizeof(PQuery)));q.pool=pool;q.a=first;q.b=n;commit();}
-inline void CmdWriteTimestamp(VkCommandBuffer c,VkPipelineStageFlagBits stage,VkQueryPool pool,uint32_t i){Tm tm;if(!on){vkCmdWriteTimestamp(c,stage,pool,i);return;}PTimestamp &q=*reinterpret_cast<PTimestamp*>(alloc(K_TIMESTAMP,c,sizeof(PTimestamp)));q.pool=pool;q.stage=uint32_t(stage);q.query=i;commit();}
+inline void CmdWriteTimestamp(VkCommandBuffer c,VkPipelineStageFlagBits stage,VkQueryPool pool,uint32_t i){Tm tm;drains::timestamp(stage==VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);   /* [ETERNAL gpucost] */if(!on){vkCmdWriteTimestamp(c,stage,pool,i);return;}PTimestamp &q=*reinterpret_cast<PTimestamp*>(alloc(K_TIMESTAMP,c,sizeof(PTimestamp)));q.pool=pool;q.stage=uint32_t(stage);q.query=i;commit();}
 inline void CmdCopyQueryPoolResults(VkCommandBuffer c,VkQueryPool pool,uint32_t first,uint32_t n,VkBuffer dst,VkDeviceSize off,VkDeviceSize stride,VkQueryResultFlags f){Tm tm;
     if(!on){vkCmdCopyQueryPoolResults(c,pool,first,n,dst,off,stride,f);return;}PCopyQP &q=*reinterpret_cast<PCopyQP*>(alloc(K_COPY_QP,c,sizeof(PCopyQP)));q.pool=pool;q.dst=dst;q.off=off;q.stride=stride;q.first=first;q.count=n;q.flags=f;q.pad=0;commit();}
 inline void CmdBeginRenderPass(VkCommandBuffer c,const VkRenderPassBeginInfo *b,VkSubpassContents contents){Tm tm;
@@ -1763,13 +1763,13 @@ bool occlusion_batch_enabled=true;uint64_t occlusion_queries_started=0;
 uint64_t samples_inpass_n=0;int samples_inpass_flag=-1;
 bool samples_inpass(){if(samples_inpass_flag<0){const char *e=getenv("DM_GFX_SAMPLES_INPASS");samples_inpass_flag=e?atoi(e)!=0:1;xbg_logf("NVN DM_GFX_SAMPLES_INPASS=%d",samples_inpass_flag);}return samples_inpass_flag!=0;}
 void end_occlusion_query(){
-    if(open_occlusion.cmd){vkrec::CmdEndQuery(open_occlusion.cmd,open_occlusion.pool,open_occlusion.index);open_occlusion=OpenOcclusion{};}
+    if(open_occlusion.cmd){vkrec::CmdEndQuery(open_occlusion.cmd,open_occlusion.pool,open_occlusion.index);open_occlusion=OpenOcclusion{};drains::query_end();}   // [ETERNAL gpucost] NVN PERF drains
 }
 void begin_occlusion_query(VkCommandBuffer cmd,VkQueryPool pool,uint32_t index){
     need(!open_occlusion.cmd,"Nested occlusion query");
     vkrec::CmdBeginQuery(cmd,pool,index,VK_QUERY_CONTROL_PRECISE_BIT);open_occlusion={cmd,pool,index};++occlusion_queries_started;
 }
-void end_open_pass(int line){if(open_pass.cmd){if(lazy_pending){if(gsync::clear_outside_try()){open_pass=OpenPass{};return;}lazy_clear_flush();}++pass_end_lines[line];end_occlusion_query();gsync::on_end(open_pass.cmd,open_pass.framebuffer,open_pass.draws,open_pass.depth_attached);vkrec::CmdEndRenderPass(open_pass.cmd);if(open_pass.depth_attached && !open_pass.depth_used){++depth_idle_passes;pass_prof_depth_idle(open_pass.cmd);}pass_prof_end(open_pass.cmd,line);crumbs::mark(open_pass.cmd,crumbs::PASS);open_pass=OpenPass{};++pass_end_by[cur_op<64?cur_op:63];}}
+void end_open_pass(int line){if(open_pass.cmd){if(lazy_pending){if(gsync::clear_outside_try()){open_pass=OpenPass{};return;}lazy_clear_flush();}++pass_end_lines[line];end_occlusion_query();gsync::on_end(open_pass.cmd,open_pass.framebuffer,open_pass.draws,open_pass.depth_attached);vkrec::CmdEndRenderPass(open_pass.cmd);drains::pass_end();if(open_pass.depth_attached && !open_pass.depth_used){++depth_idle_passes;pass_prof_depth_idle(open_pass.cmd);}pass_prof_end(open_pass.cmd,line);crumbs::mark(open_pass.cmd,crumbs::PASS);open_pass=OpenPass{};++pass_end_by[cur_op<64?cur_op:63];}}
 void full_barrier(VkCommandBuffer cmd){gsync::barrier_note();storage_unbarriered=false;storage_dirty.clear();VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};b.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT;b.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;vkrec::CmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,1,&b,0,nullptr,0,nullptr);barrier_seq=write_seq;++barrier_by[cur_op<64?cur_op:63];}
 struct PerfCounts{size_t pipelines,layouts,samplers,passes,images,host_segments,host_bytes;};
 PerfCounts perf_counts();
@@ -2338,6 +2338,11 @@ void perf_frame(){
      for(int i=0;i<64 && at<int(sizeof(line))-24;i++)if(barrier_by[i])at+=snprintf(line+at,sizeof(line)-at," op%d=%.1f",i,barrier_by[i]/f);
      if(at<int(sizeof(line))-24)at+=snprintf(line+at,sizeof(line)-at," depth_idle=%.1f",depth_idle_passes/f);
      xbg_logf("%s",line);for(int i=0;i<64;i++)pass_end_by[i]=barrier_by[i]=0;depth_idle_passes=0;}
+    {const bool occ_drv=occ::driver_occ();const double fb_drains=double(gsync::fb_all-gsync::fb_merged)/f,passes=double(gsync::begins)/f;   // [ETERNAL gpucost] before gsync::report clears its counters
+     const double q=double(drains::q_end)/f,qp=double(drains::q_passes)/f,qw=occ_drv?qp:q,tb=double(drains::ts_bottom)/f,pd=passes*((gsync::rp_deps&2)?1.0:2.0);
+     xbg_logf("NVN PERF drains per_frame est_wfi=%.1f (per draw %.2f) | query_ends=%.1f -> wfi %.1f (driver %s, passes with queries %.1f) ts_bottom=%.1f ts_top=%.1f full_barriers=%.1f pass_deps=%.1f (rp_deps=%d, %.1f passes) | samples_ts=%d",
+              qw+tb+fb_drains+pd,perf.draws?(qw+tb+fb_drains+pd)*f/double(perf.draws):0.0,q,qw,occ_drv?"-occ: one per pass epilogue":"stock: one per query end",qp,tb,double(drains::ts_top)/f,fb_drains,pd,gsync::rp_deps,passes,g1::ts);
+     drains::ts_bottom=drains::ts_top=drains::q_end=drains::q_passes=0;}
     gsync::report(f);   // [ETERNAL gpu] NVN PERF gpu-sync
     cthread::report(f);   // [ETERNAL nx2a] DM_GFX_COMPLETION_THREAD
     xbg_logf("NVN PERF cleanup_ms_per_frame queries=%.2f writebacks=%.2f(%.1fMB) views=%.2f retire=%.2f arena_pools=%.2f | writebacks: slot_wb=%.2f reports=%.2f publish=%.2f",cleanup_ns[0]/1e6/f,cleanup_ns[1]/1e6/f,writeback_bytes/1048576.0/f,cleanup_ns[2]/1e6/f,cleanup_ns[3]/1e6/f,cleanup_ns[4]/1e6/f,cleanup_sub_ns[0]/1e6/f,cleanup_sub_ns[1]/1e6/f,cleanup_sub_ns[2]/1e6/f);for(auto &c:cleanup_ns)c=0;for(auto &c:cleanup_sub_ns)c=0;writeback_bytes=0;   // [ETERNAL cpu] | split

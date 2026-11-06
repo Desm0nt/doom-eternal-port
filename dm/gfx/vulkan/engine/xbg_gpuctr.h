@@ -105,3 +105,17 @@ inline void report(double f,double wall_ms,double draws){
 #endif
 }
 }
+// [ETERNAL gpucost] NVN PERF drains: the full pipeline drains (CP_WAIT_FOR_IDLE) our command stream makes Turnip emit, by source, per frame
+// (Mesa 1c3a936 a7xx, sysmem): vkCmdWriteTimestamp at any stage but TOP_OF_PIPE = WFI (tu_CmdWriteTimestamp2 emit_counter_barrier); vkCmdEndQuery of an
+// occlusion query in a pass = WFI on stock Turnip (emit_end_occlusion_query), on a "-occ" package (TU_DM_OPT occ) one WFI per pass epilogue that had
+// queries instead; a full barrier with work since the last one = WFI (+ cache clean / invalidate); render pass dependencies with DM_GFX_RP_DEPS=0 = WFI at
+// the start and at the end of every pass, bit 0x2 drops the end one. Always counted (cheap); the line is the model, cp_pm4_wfi_stall of
+// DM_GFX_GPUCTR=1 is the measurement. The heavy spot before this branch (stock turnip27, DM_GFX_SAMPLES_TS=1): ~3100 query-end WFIs + ~3070
+// bottom-of-pipe samples timestamps, i.e. one or two drains around every counted pre-pass draw; every A/B of 04-05.11 removed only one of the two.
+namespace drains{
+uint64_t ts_bottom=0,ts_top=0,q_end=0,q_passes=0;bool pass_had_q=false;
+inline void timestamp(bool top){if(top)++ts_top;else ++ts_bottom;}
+inline void query_end(){++q_end;pass_had_q=true;}
+inline void pass_end(){if(pass_had_q){++q_passes;pass_had_q=false;}}
+}
+
