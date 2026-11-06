@@ -1035,6 +1035,18 @@ static void *rec(NVNcommandBuffer *c, uint32_t op, size_t payload) {
     return p + 8;
 }
 #define REC(c, OP, T) ((T *)rec((c), (OP), sizeof(T)))
+// [ETERNAL cmp16] DM_NVN_WAIT_EVENT=1 (default 0, read at record time, live via DM_CTL): record nvnCommandBufferWaitEvent as OP_X_WAIT_EVENT, which the
+// engine replays as a wait for the event value (as the Switch GPU front end does). Eternal's render backend end-frame (main 0x3297924) records
+// WaitEvent(event[n & 3], EQUAL, ++n) before its 13 submits and queues an upload record whose CPU worker (0x33a717c -> 0x33a7490: memcpy of
+// textures / buffers from the staging ring, then nvnEventSignal) runs after submit: the GPU must not read that frame's uploaded data before the
+// signal. A no-op wait let the GPU (and our snapshots) read the destinations before or while the worker rewrote them; DM_NVN_AHEAD=3 hid it with
+// a ~20 ms translator gap per frame, AHEAD=4 removes the gap (flicker of lights / shadows / the weapon on the device, 2026-11-06).
+NVN(nvnCommandBufferWaitEvent, void, NVNcommandBuffer *c, const NVNevent *e, NVNeventWaitMode m, uint32_t v) {
+    static int on = -1; static uint64_t gen; const uint64_t cg = dm_ctl_gen ? dm_ctl_gen() : 0;
+    if (on < 0 || cg != gen) { gen = cg; char b[16]; const char *x = ctl_getenv("DM_NVN_WAIT_EVENT", b, sizeof b); const int nv = x ? atoi(x) : 0; if (on != nv) LOG("[nvn] DM_NVN_WAIT_EVENT=%d (command-buffer event waits %s)", nv, nv ? "replayed" : "ignored"); on = nv; }
+    if (!on || !e) return;
+    const ev_t *ev = (const ev_t *)e; *REC(c, OP_X_WAIT_EVENT, xbg_wait_event) = (xbg_wait_event){(uint64_t)(uintptr_t)ev->val, (uint32_t)m, v};
+}
 // 带数组的绑定记录按实际个数分配：前缀字段 + n 个元素（回放端只读前 n 个）。原先按最大个数定长记（绑顶点缓冲 272 字节、绑贴图 / 采样器 280 字节，
 // 实际常只有 1–2 个），空尾占每帧命令字节的四到五成；88 级法师的高级属性页每帧录 12.5 MB，把游戏自己的命令内存池（约每帧 105 段 × 128 KB）用空
 // Binding records with arrays are allocated by the actual count: prefix fields + n elements (the replay side reads only the first n). Previously they were recorded at fixed length for the maximum count (bind vertex buffers 272 bytes, bind textures / samplers 280 bytes,
@@ -1513,7 +1525,8 @@ static const char *const g_nops[] = {
     "nvnCommandBufferPushDebugGroupDynamic",
     "nvnCommandBufferPopDebugGroup",
     "nvnCommandBufferInsertDebugMarkerDynamic",
-    "nvnCommandBufferWaitEvent",   // 每帧 2 次。等的是同一命令流里更早的 SignalEvent（每帧 4 次）或 CPU 的 EventSignal（只在初始化时 6 次，早已到位）； | 2 times per frame. Waits on an earlier SignalEvent in the same command stream (4 times per frame) or a CPU EventSignal (only 6 times at init, long since reached);
+    // [ETERNAL cmp16] nvnCommandBufferWaitEvent is no longer a no-op here: implemented below (DM_NVN_WAIT_EVENT); the old note:
+    //  每帧 2 次。等的是同一命令流里更早的 SignalEvent（每帧 4 次）或 CPU 的 EventSignal（只在初始化时 6 次，早已到位）； | 2 times per frame. Waits on an earlier SignalEvent in the same command stream (4 times per frame) or a CPU EventSignal (only 6 times at init, long since reached);
                                    // 单队列按序执行，GPU 不会越过前面的命令，空跑即正确（若等的是其后才发的信号，Switch 真机单队列会卡死，不可能）
                                    // A single queue executes in order and the GPU never passes earlier commands, so a no-op is correct (if it waited on a signal issued later, a single queue on real Switch hardware would deadlock, which cannot happen)
     "nvnWindowFinalize",

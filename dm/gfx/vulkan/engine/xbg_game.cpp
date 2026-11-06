@@ -1837,13 +1837,24 @@ int fault(void *a,int w,void *uc){uintptr_t x=uintptr_t(a),p=pg(x);bool mine=fal
     mprotect(reinterpret_cast<void*>(p),4096,PROT_READ|PROT_WRITE);for(int i=0;i<slots_n;i++)if(page[i].load()==p)reopened[i]=true;return 1;}
 }
 namespace cthread{extern int mode;void enqueue(Slot &s);void report(double f);void start();void shutdown();struct Hold{bool on;explicit Hold(Slot *s=nullptr);~Hold();};}   // [ETERNAL nx2a] DM_GFX_COMPLETION_THREAD
+// [ETERNAL cmp16] DM_NVN_WAIT_EVENT=1 (hle_nvn.c records nvnCommandBufferWaitEvent as OP_X_WAIT_EVENT; boot env recommended, live works): the replay
+// waits for the event value like the Switch GPU front end. Before waiting it hands the work recorded so far to the GPU and, while waiting, retires
+// finished slots so `completed` moves: Eternal's upload worker first waits (nvnSyncWait) for a fence of earlier GPU work, then memcpys and
+// signals the event. The worker must not need the engine mutex, which this thread holds for the whole guest submit: the first such op turns
+// on DM_GFX_COMPLETION_WAIT (a game-thread fence wait returns at the publish point without the lock) and the lock-free filter below, so a CPU
+// nvnEventSignal / GetValue on an address with no deferred GPU SignalEvent skips xbg_game_event_read's lock. Bounded by DM_NVN_WAIT_EVENT_MS
+// (default 50): on timeout the replay goes on as before (no fatal). NVN PERF waitev.
+namespace waitev{bool on=false;int cap_ms=[]{const char *e=getenv("DM_NVN_WAIT_EVENT_MS");return e && *e?std::max(1,atoi(e)):50;}();uint64_t ops=0,ready=0,waited=0,timeouts=0,wait_ns=0,retired=0,gpu_events=0;
+    std::atomic<uint32_t> filt[256];inline unsigned h(uint64_t a){return (unsigned(a>>2)*0x9E3779B1u)>>24;}
+    void add(uint64_t a){filt[h(a)].fetch_add(1,std::memory_order_relaxed);}void del(uint64_t a){filt[h(a)].fetch_sub(1,std::memory_order_relaxed);}
+    bool maybe(uint64_t a){return filt[h(a)].load(std::memory_order_relaxed)!=0;}void clear(){for(auto &f:filt)f.store(0);}}
 void apply_event(uint64_t addr,uint32_t mode,uint32_t v){
     evguard::unguard(addr);snapshot_invalidate(addr,4);auto ptr=reinterpret_cast<uint32_t*>(addr);
     if(mode==NVN_EVENT_SIGNAL_MODE_ADD)__atomic_fetch_add(ptr,v,__ATOMIC_SEQ_CST);else{need(mode==NVN_EVENT_SIGNAL_MODE_WRITE,"Unknown event mode");__atomic_store_n(ptr,v,__ATOMIC_SEQ_CST);}
 }
 // Deferred events in recording order; stop at the first whose slot is still in flight (slots retire in submission order).
 void apply_ready_events(){
-    size_t k=0;for(;k<pending_events.size();++k){const PendingEvent &e=pending_events[k];if(static_cast<const Slot*>(e.slot)->pending)break;apply_event(e.addr,e.mode,e.v);}
+    size_t k=0;for(;k<pending_events.size();++k){const PendingEvent &e=pending_events[k];if(static_cast<const Slot*>(e.slot)->pending)break;apply_event(e.addr,e.mode,e.v);waitev::del(e.addr);}
     pending_events.erase(pending_events.begin(),pending_events.begin()+k);
 }
 // [ETERNAL ui2] GPU timestamps for the game's dynamic resolution: a busy clock (DM_GFX_TS_BUSY, default on in Eternal).
@@ -2357,6 +2368,7 @@ void perf_frame(){
      drains::ts_bottom=drains::ts_top=drains::q_end=drains::q_passes=0;}
     gsync::report(f);   // [ETERNAL gpu] NVN PERF gpu-sync
     cthread::report(f);   // [ETERNAL nx2a] DM_GFX_COMPLETION_THREAD
+    if(waitev::ops){xbg_logf("NVN PERF waitev per_frame ops=%.2f ready=%.2f waited=%.2f wait_ms=%.3f timeouts=%.2f retired=%.2f gpu_event_drains=%.2f (DM_NVN_WAIT_EVENT, bound %d ms)",waitev::ops/f,waitev::ready/f,waitev::waited/f,waitev::wait_ns/1e6/f,waitev::timeouts/f,waitev::retired/f,waitev::gpu_events/f,waitev::cap_ms);waitev::ops=waitev::ready=waitev::waited=waitev::timeouts=waitev::wait_ns=waitev::retired=waitev::gpu_events=0;}   // [ETERNAL cmp16]
     if(repfast::calls){xbg_logf("NVN PERF reports fast=%d per_frame resolves=%.1f written=%.1f pending_avg=%.1f epochs_avg=%.1f verify checks=%llu bad=%llu",repfast::mode(),repfast::calls/f,repfast::written/f,double(repfast::pending_sum)/double(repfast::calls),double(repfast::epochs_sum)/double(repfast::calls),(unsigned long long)repfast::checks,(unsigned long long)repfast::bad);repfast::calls=repfast::pending_sum=repfast::epochs_sum=repfast::written=0;}   // [ETERNAL cmp16]
     xbg_logf("NVN PERF cleanup_ms_per_frame queries=%.2f writebacks=%.2f(%.1fMB) views=%.2f retire=%.2f arena_pools=%.2f | writebacks: slot_wb=%.2f reports=%.2f publish=%.2f",cleanup_ns[0]/1e6/f,cleanup_ns[1]/1e6/f,writeback_bytes/1048576.0/f,cleanup_ns[2]/1e6/f,cleanup_ns[3]/1e6/f,cleanup_ns[4]/1e6/f,cleanup_sub_ns[0]/1e6/f,cleanup_sub_ns[1]/1e6/f,cleanup_sub_ns[2]/1e6/f);for(auto &c:cleanup_ns)c=0;for(auto &c:cleanup_sub_ns)c=0;writeback_bytes=0;   // [ETERNAL cpu] | split
     xbg_logf("NVN PERF xview views=%.2f races=%.2f guarded=%.2f guarded_kb=%.1f",xviews/f,xview_races/f,xview_guarded/f,xview_guarded_bytes/1024.0/f);xviews=xview_races=xview_guarded=xview_guarded_bytes=0;
@@ -11799,10 +11811,10 @@ void execute_op(const uint32_t op,const uint8_t *p,const size_t n,unsigned depth
         case OP_SIGNAL_EVENT:{CPU_SCOPE2(Event);need(n>=16,"Truncated event");uint64_t addr;uint32_t mode,v;memcpy(&addr,p,8);memcpy(&mode,p+8,4);memcpy(&v,p+12,4);need(addr,"Null event address");SiteScope site(SITE_EVENT);
             if(defer_events){   // hand the work so far to the GPU without waiting; publish when that submission retires
                 Slot &cur=slots[slot_index];
-                if(defer_events==2 && cur.recording && cur.ops){recording_events.push_back({addr,mode,v,&cur});++events_deferred;evguard::guard(addr);break;}
+                if(defer_events==2 && cur.recording && cur.ops){recording_events.push_back({addr,mode,v,&cur});waitev::add(addr);++events_deferred;evguard::guard(addr);break;}
                 if(cur.recording && cur.ops)submit_slots(false);
                 Slot &last=ring_slot(slot_count-1);   // most recent submission (just made, or the previous one)
-                if(last.pending){pending_events.push_back({addr,mode,v,&last});++events_deferred;evguard::guard(addr);}else apply_event(addr,mode,v);
+                if(last.pending){pending_events.push_back({addr,mode,v,&last});waitev::add(addr);++events_deferred;evguard::guard(addr);}else apply_event(addr,mode,v);
                 break;}
             complete_all();cpu_access(addr,4,10);snapshot_invalidate(addr,4);auto ptr=reinterpret_cast<uint32_t*>(addr);if(mode==NVN_EVENT_SIGNAL_MODE_ADD)__atomic_fetch_add(ptr,v,__ATOMIC_SEQ_CST);else{need(mode==NVN_EVENT_SIGNAL_MODE_WRITE,"Unknown event mode");__atomic_store_n(ptr,v,__ATOMIC_SEQ_CST);}break;}
         case OP_COPY_B2B:{need(n>=24,"Truncated buffer copy");uint64_t a[3];memcpy(a,p,24);alias_check(a[1],a[2],"copy-b2b");
@@ -11886,9 +11898,21 @@ void execute_op(const uint32_t op,const uint8_t *p,const size_t n,unsigned depth
         case OP_COUNT_+3:execute_indirect(payload<xbg_indirect>(p,n),false);break;
         case OP_COUNT_+7:execute_draw_call(payload<xbg_draw_call>(p,n));break;
         case OP_COUNT_+8:execute_indirect(payload<xbg_indirect>(p,n),true);break;
-        case OP_COUNT_+4:{auto a=payload<xbg_wait_event>(p,n);need(a.address && a.mode<=1,"Invalid event wait");
-            for(auto *list:{&pending_events,&recording_events})if(std::any_of(list->begin(),list->end(),[&](const PendingEvent &e){return e.addr==a.address;})){complete_all();break;}
-            auto deadline=std::chrono::steady_clock::now()+std::chrono::nanoseconds(cfg.fence_timeout_ns);for(;;){uint32_t value=__atomic_load_n(reinterpret_cast<uint32_t*>(a.address),__ATOMIC_ACQUIRE);if(a.mode==0?value==a.value:int32_t(value-a.value)>=0)break;need(std::chrono::steady_clock::now()<deadline,"NVN event wait timeout");std::this_thread::yield();}break;}
+        case OP_COUNT_+4:{auto a=payload<xbg_wait_event>(p,n);need(a.address && a.mode<=1,"Invalid event wait");SiteScope site(SITE_EVENT);   // [ETERNAL cmp16] DM_NVN_WAIT_EVENT (namespace waitev)
+            if(!waitev::on){waitev::on=true;completion_wait_enabled=true;xbg_logf("NVN wait-event: first OP_X_WAIT_EVENT replayed: DM_GFX_COMPLETION_WAIT forced on, lock-free event filter on, bound %d ms",waitev::cap_ms);}
+            ++waitev::ops;
+            for(auto *list:{&pending_events,&recording_events})if(std::any_of(list->begin(),list->end(),[&](const PendingEvent &e){return e.addr==a.address;})){++waitev::gpu_events;complete_all();break;}
+            auto sat=[&]{const uint32_t value=__atomic_load_n(reinterpret_cast<uint32_t*>(a.address),__ATOMIC_ACQUIRE);return a.mode==0?value==a.value:int32_t(value-a.value)>=0;};
+            if(sat()){++waitev::ready;break;}
+            ++waitev::waited;const uint64_t w0=timing_clock();
+            {Slot &cur=slots[slot_index];if(cur.recording && cur.ops)submit_slots(false);}   // the work before the wait (and the fence the signalling CPU worker waits for) reaches the GPU
+            const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(waitev::cap_ms);bool ok=false;
+            for(;;){if(sat()){ok=true;break;}if(std::chrono::steady_clock::now()>=deadline)break;
+                for(unsigned i=0;i<slot_count;i++){Slot *o=oldest_pending();if(!o || vkGetFenceStatus(cfg.device,o->fence)!=VK_SUCCESS)break;retire_slot(*o);++waitev::retired;}   // publishes `completed`: the worker's fence wait returns
+                std::this_thread::sleep_for(std::chrono::microseconds(100));}
+            waitev::wait_ns+=timing_clock()-w0;
+            if(!ok){++waitev::timeouts;static unsigned told=0;if(told++<8)xbg_logf("【红】NVN wait-event: event %#llx still %u, not %s %u after %d ms; replay goes on",(unsigned long long)a.address,__atomic_load_n(reinterpret_cast<uint32_t*>(a.address),__ATOMIC_ACQUIRE),a.mode==0?"==":">=",a.value,waitev::cap_ms);}
+            break;}
         case OP_COUNT_+5:state.bounds=payload<xbg_depth_bounds>(p,n);FC_MARK(&state.bounds,sizeof state.bounds);break;
         case OP_COUNT_+6:resolve_texture(payload<p_copy_t2t>(p,n));break;
         case OP_X_PRIM_RESTART:state.restart=payload<p_prim_restart>(p,n);FC_MARK(&state.restart,sizeof state.restart);break;
@@ -12171,6 +12195,7 @@ extern "C" int xbg_game_initialize(const xbg_game_config *c,char *error,size_t b
 // nvnEventGetValue on a deferred event: finish the GPU work the signal covers, then the value is published (apply_ready_events).
 extern "C" int xbg_evguard_fault(void *addr,int is_write,void *uc){return evguard::enabled?evguard::fault(addr,is_write,uc):0;}
 extern "C" void xbg_game_event_read(const void *addr){
+    if(waitev::on && !waitev::maybe(uint64_t(reinterpret_cast<uintptr_t>(addr))))return;   // [ETERNAL cmp16] no deferred GPU SignalEvent on this address: nothing to land, no lock
     gfx_drain();
     std::lock_guard<std::recursive_mutex> lock(mutex);if(!initialized || failed)return;
     for(auto *list:{&pending_events,&recording_events})for(auto &e:*list)if(e.addr==uint64_t(reinterpret_cast<uintptr_t>(addr))){++event_reads;complete_all();return;}
@@ -12249,7 +12274,7 @@ extern "C" int xbg_game_profile_cpu(uint64_t first_frame,uint32_t frame_count){
     xbg_logf("NVN CPU_TIMING armed first=%llu count=%u maxSeconds=60 clock=steady elapsed-not-thread-cpu",(unsigned long long)first_frame,frame_count);
     if(first_frame==1)timing_start();return 0;
 }
-extern "C" int xbg_game_shutdown(){gfx_drain();gfx_async_stop();std::lock_guard<std::recursive_mutex> lock(mutex);if(!initialized)return 0;timing_report("shutdown-partial");provenance_close("SHUTDOWN");resolve_pending();submit_slots(true);save_pipeline_cache();warm::flush();pending_writebacks.clear();pending_reports.clear();reptab::pend.clear();pending_events.clear();recording_events.clear();epochs.clear();vkrec::sync(vkrec::W_SHUTDOWN);VkResult r=vkQueueWaitIdle(cfg.queue);if(r!=VK_SUCCESS)return r;wtrack::release();ts::shutdown();destroy_slots();zc::shutdown();zcv::shutdown();clear_pipeline_objects();cache_save_join();warm::shutdown();bright::shutdown();gpudesw::shutdown();
+extern "C" int xbg_game_shutdown(){gfx_drain();gfx_async_stop();std::lock_guard<std::recursive_mutex> lock(mutex);if(!initialized)return 0;timing_report("shutdown-partial");provenance_close("SHUTDOWN");resolve_pending();submit_slots(true);save_pipeline_cache();warm::flush();pending_writebacks.clear();pending_reports.clear();reptab::pend.clear();pending_events.clear();recording_events.clear();waitev::clear();epochs.clear();vkrec::sync(vkrec::W_SHUTDOWN);VkResult r=vkQueueWaitIdle(cfg.queue);if(r!=VK_SUCCESS)return r;wtrack::release();ts::shutdown();destroy_slots();zc::shutdown();zcv::shutdown();clear_pipeline_objects();cache_save_join();warm::shutdown();bright::shutdown();gpudesw::shutdown();
 #ifdef DM_GAME_ETERNAL
     bindless::destroy();
 #endif
@@ -12315,7 +12340,7 @@ namespace ctl {
 std::string path;std::thread *worker=nullptr;uint64_t seen=0;
 const char *const keys[]={"DM_GFX_COND_RENDER","DM_GFX_MEMO_GEN","DM_GFX_MEMO_GEN_VERIFY","DM_GFX_PARTS","DM_GFX_PART_DRAWS","DM_GFX_TEXSTREAM","DM_GFX_TEXSTREAM_USE_MIN_KB",
     "DM_GFX_TEXSTREAM_REG_MIN_KB","DM_GFX_TEXSTREAM_SPARSE","DM_GFX_TEXSTREAM_SYNC_US","DM_GFX_TEXSTREAM_FRAME_N","DM_GFX_TEXSTREAM_FRAME_MB","DM_GFX_TEXSTREAM_FRAME_US",
-    "DM_GFX_ZC_UBO_MIN","DM_GFX_ZC_RACE","DM_GFX_ZC_INDEX","DM_GFX_SKIP_KEYS","DM_GFX_SKIP_RANGE","DM_GFX_STAGE_SETS","DM_GFX_CRUMBS","DM_GFX_CRUMBS_STALL_MS","DM_NVN_AHEAD","DM_NVN_AHEAD_MS","DM_NVN_SYNC_XWAIT","DM_NVN_SYNC_XWAIT_MS","DM_GFX_PASS_SPLIT","DM_GFX_PARTS_LRZ","DM_GFX_MT",
+    "DM_GFX_ZC_UBO_MIN","DM_GFX_ZC_RACE","DM_GFX_ZC_INDEX","DM_GFX_SKIP_KEYS","DM_GFX_SKIP_RANGE","DM_GFX_STAGE_SETS","DM_GFX_CRUMBS","DM_GFX_CRUMBS_STALL_MS","DM_NVN_AHEAD","DM_NVN_AHEAD_MS","DM_NVN_SYNC_XWAIT","DM_NVN_SYNC_XWAIT_MS","DM_NVN_WAIT_EVENT","DM_GFX_PASS_SPLIT","DM_GFX_PARTS_LRZ","DM_GFX_MT",
     "DM_GFX_SAMPLES_TS","DM_GFX_OCC_TAIL","DM_GFX_PROBE_SCISSOR1","DM_GFX_DIAG",   // [ETERNAL g1]
     "DM_GFX_DISPATCH_RUNS","DM_GFX_CLEAR_OUTSIDE","DM_GFX_PASS_GMEM","DM_GFX_PASS_GMEM_DRAWS","DM_GFX_PASS_GMEM_PIXELS","DM_GFX_OCC_COPY_WFI",   // [ETERNAL gpu] xbg_gsync.h
     "DM_GFX_PROBE_TRI1","DM_GFX_PROBE_KEEPSETS","DM_GFX_RP_DEPS",   // [ETERNAL drawcost]
