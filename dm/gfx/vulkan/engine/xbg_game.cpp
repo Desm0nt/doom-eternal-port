@@ -906,7 +906,7 @@ void resolve_slot_writebacks(const void *slot);
 struct PendingImageWriteback{uint64_t serial;Buffer buffer;const void *slot;uint32_t w,h,pitch;uint64_t sub=0;};   // sub: stats.submissions at the copy (DM_GFX_VT_DIAG latency)
 std::vector<PendingImageWriteback> pending_image_writebacks;void apply_image_writebacks(const void *slot);
 extern "C" void dm_hostwrite_log(uint64_t a,uint64_t n,uint32_t kind);   // [ETERNAL] hle_svc.c host-write ring
-void resolve_known_reports();
+void resolve_known_reports();namespace repfast{extern uint64_t calls,pending_sum,epochs_sum,written,checks,bad;int mode();}   // [ETERNAL cmp16] DM_GFX_REPORT_FAST
 extern bool resolving_pending,read_preflight;
 // perf, by caller (0 other, 1 vertex, 2 index, 3 storage, 4 texel, 5 uniform): snap_site_bytes = bytes copied in full,
 // snap_site_req = bytes asked for, before the vertex cache, write tracking and pending-result views (their copies are logged
@@ -2337,6 +2337,7 @@ void perf_frame(){
      xbg_logf("%s",line);for(int i=0;i<64;i++)pass_end_by[i]=barrier_by[i]=0;depth_idle_passes=0;}
     gsync::report(f);   // [ETERNAL gpu] NVN PERF gpu-sync
     cthread::report(f);   // [ETERNAL nx2a] DM_GFX_COMPLETION_THREAD
+    if(repfast::calls){xbg_logf("NVN PERF reports fast=%d per_frame resolves=%.1f written=%.1f pending_avg=%.1f epochs_avg=%.1f verify checks=%llu bad=%llu",repfast::mode(),repfast::calls/f,repfast::written/f,double(repfast::pending_sum)/double(repfast::calls),double(repfast::epochs_sum)/double(repfast::calls),(unsigned long long)repfast::checks,(unsigned long long)repfast::bad);repfast::calls=repfast::pending_sum=repfast::epochs_sum=repfast::written=0;}   // [ETERNAL cmp16]
     xbg_logf("NVN PERF cleanup_ms_per_frame queries=%.2f writebacks=%.2f(%.1fMB) views=%.2f retire=%.2f arena_pools=%.2f | writebacks: slot_wb=%.2f reports=%.2f publish=%.2f",cleanup_ns[0]/1e6/f,cleanup_ns[1]/1e6/f,writeback_bytes/1048576.0/f,cleanup_ns[2]/1e6/f,cleanup_ns[3]/1e6/f,cleanup_ns[4]/1e6/f,cleanup_sub_ns[0]/1e6/f,cleanup_sub_ns[1]/1e6/f,cleanup_sub_ns[2]/1e6/f);for(auto &c:cleanup_ns)c=0;for(auto &c:cleanup_sub_ns)c=0;writeback_bytes=0;   // [ETERNAL cpu] | split
     xbg_logf("NVN PERF xview views=%.2f races=%.2f guarded=%.2f guarded_kb=%.1f",xviews/f,xview_races/f,xview_guarded/f,xview_guarded_bytes/1024.0/f);xviews=xview_races=xview_guarded=xview_guarded_bytes=0;
     {uint64_t pc[11]={};if(dm_nvn_pace_take){dm_nvn_pace_take(pc);   // [ETERNAL cmp16] DM_NVN_AHEAD / DM_NVN_SYNC_XWAIT waits of the game threads (hle_nvn.c)
@@ -4524,10 +4525,29 @@ void write_report(const PendingReport &r){
     snapshot_invalidate(r.addr,sizeof(result));evguard::EngineRead er(reinterpret_cast<void*>(r.addr),sizeof(result));memcpy(reinterpret_cast<void*>(r.addr),&result,sizeof(result));
 }
 // Reports whose timestamp and samples are all known are written in order.
+namespace repfast{uint64_t calls=0,pending_sum=0,epochs_sum=0,written=0,checks=0,bad=0;   // [ETERNAL cmp16] DM_GFX_REPORT_FAST (resolve_known_reports)
+    int mode(){static const int m=[]{const char *e=getenv("DM_GFX_REPORT_FAST");const int v=e && *e?atoi(e):0;xbg_logf("NVN DM_GFX_REPORT_FAST=%d (1 merge walk of pending reports and epochs instead of a std::map per retire, 2 + verify)",v);return v;}();return m;}}
 void resolve_known_reports(){
     size_t done=0;
     for(;done<pending_reports.size();done++){const auto &r=pending_reports[done];if(!r.ts_known)break;auto e=epochs.find(r.epoch);bool known=true;if(e!=epochs.end()){e->second.advance_known();known=e->second.known_upto>=std::min<uint64_t>(r.count,e->second.size());}if(!known)break;write_report(r);}
     if(done){pending_reports.erase(pending_reports.begin(),pending_reports.begin()+done);if(pending_reports.empty())rep_box.reset();}
+    // [ETERNAL cmp16] DM_GFX_REPORT_FAST (boot; 0 = off default, 1 = on, 2 = on + verify against the map path): Eternal resets the samples counter
+    // before nearly every query, so there is one epoch per query (~3000 a frame) and ~16 retires a frame each rebuilt a std::map over every pending
+    // report and looked every epoch up in it (NVN PERF cleanup reports= ~5.3 ms a frame at the heavy spot). pending_reports is only appended in
+    // record order and erased from the front, and a report names the epoch current when recorded (counter_epoch only grows), so the reports are
+    // sorted by epoch and, inside one, by count: the earliest needed count of an epoch is its first pending report's. One merge walk of the two
+    // ordered sequences replaces the map, without allocations. Verify (2) recomputes the map and logs the first mismatches.
+    ++repfast::calls;repfast::pending_sum+=pending_reports.size();repfast::epochs_sum+=epochs.size();repfast::written+=done;
+    if(repfast::mode()){
+        if(repfast::mode()==2){std::map<uint64_t,uint64_t> ref;for(auto &r:pending_reports){auto f=ref.find(r.epoch);if(f==ref.end())ref.emplace(r.epoch,r.count);else if(r.count<f->second)f->second=r.count;}
+            size_t j=0;for(auto &e:epochs){while(j<pending_reports.size() && pending_reports[j].epoch<e.first)++j;const bool has=j<pending_reports.size() && pending_reports[j].epoch==e.first;auto f=ref.find(e.first);
+                if(has!=(f!=ref.end()) || (has && pending_reports[j].count!=f->second)){if(repfast::bad++<16)xbg_logf("【红】NVN report-fast verify: epoch %llu fast=%d/%llu map=%d/%llu",(unsigned long long)e.first,int(has),(unsigned long long)(has?pending_reports[j].count:0),int(f!=ref.end()),(unsigned long long)(f!=ref.end()?f->second:0));}}
+            ++repfast::checks;}
+        size_t j=0;
+        for(auto it=epochs.begin();it!=epochs.end();){while(j<pending_reports.size() && pending_reports[j].epoch<it->first)++j;const bool needed=j<pending_reports.size() && pending_reports[j].epoch==it->first;
+            uint64_t limit=it->second.known_upto;if(needed)limit=std::min<uint64_t>(limit,pending_reports[j].count);it->second.prefix(limit);it->second.trim();
+            if(needed || it->first==counter_epoch)++it;else it=epochs.erase(it);}
+        return;}
     // Fold known queries into the running sum up to the earliest count still needed by a pending report, then drop them.
     // [ETERNAL] one pass over the pending reports for every epoch's earliest needed count (was epochs x reports: ~2400 reports a frame in game)
     static std::map<uint64_t,uint64_t> need_upto;need_upto.clear();
