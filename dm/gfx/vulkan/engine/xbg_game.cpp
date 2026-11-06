@@ -7049,6 +7049,21 @@ uint32_t slot(const Shader &s,uint32_t binding){
     const uint32_t n=slot_name.size()<SLOTS?uint32_t(slot_name.size()):0;if(n)slot_name.push_back({s.key,binding});slot_of.emplace(k,n);return n;}
 // The 32-byte block bound at the binding: a per-submission stream allocation (a set holding one is never persistent, desc_memo_nopersist).
 Buffer block(VkDeviceAddress base,uint64_t limit_bytes,uint32_t sl){XbgBdaPointerBlock pb{};pb.base=base;pb.oob=scratch_dev+uint64_t(sl)*SLOT_BYTES;pb.limit_words=uint32_t(std::min<uint64_t>(limit_bytes/4,0xffffffffu));pb.slot=sl;++blocks;return stream_buffer(sizeof pb,&pb,sizeof pb);}
+// [ETERNAL nrec6] DM_GFX_BDA_MEMO (default 0, boot): a READ-ONLY direct binding's pointer block comes from a permanent cache keyed by its contents (base, limit,
+// slot; static arena, at most 65536 blocks) instead of a per-draw stream copy, and the descriptor memo may keep the set across slots (it was never persistent:
+// every BDA draw rebuilt its descriptors, NVN PERF desc_ns_per_frame build 2.7 -> 23.8 ms in fast5). A memo hit re-runs decide() for each such binding (the key
+// already holds its UBO-read range): still direct with the same limit -> the hit stands (the chunk is pinned / view-stamped as on a build), else the entry is
+// rebuilt. Written and fallback bindings keep per-draw blocks (their sets stay frame-local). NVN PERF bda ... memo_blocks= memo_rechecks= memo_stale=.
+int memo_mode=-1;uint64_t memo_blocks=0,memo_rechecks=0,memo_stale=0;
+bool memo_on(){if(memo_mode<0){const char *e=getenv("DM_GFX_BDA_MEMO");memo_mode=e && atoi(e)>0?1:0;if(memo_mode)xbg_logf("NVN DM_GFX_BDA_MEMO=1: read-only direct pointer blocks cached by contents; their descriptor sets may persist (re-checked on every hit)");}return memo_mode>0;}
+struct BKey{VkDeviceAddress base;uint32_t limit,slot;bool operator==(const BKey &o)const{return base==o.base && limit==o.limit && slot==o.slot;}};
+struct BKeyHash{size_t operator()(const BKey &k)const{return size_t((k.base*1099511628211ull)^(uint64_t(k.limit)<<20)^k.slot);}};
+std::unordered_map<BKey,Buffer,BKeyHash> bcache;
+const Buffer *block_static(VkDeviceAddress base,uint64_t limit_bytes,uint32_t sl){
+    BKey k{base,uint32_t(std::min<uint64_t>(limit_bytes/4,0xffffffffu)),sl};auto f=bcache.find(k);if(f!=bcache.end()){++blocks;return &f->second;}
+    if(bcache.size()>=65536)return nullptr;Buffer b=static_arena.alloc(256);if(b.offset%std::max<VkDeviceSize>(properties.limits.minStorageBufferOffsetAlignment,1))return nullptr;
+    XbgBdaPointerBlock pb{};pb.base=base;pb.oob=scratch_dev+uint64_t(sl)*SLOT_BYTES;pb.limit_words=k.limit;pb.slot=sl;memcpy(b.mapped,&pb,sizeof pb);b.flush();b.size=sizeof pb;++memo_blocks;++blocks;
+    return &bcache.emplace(k,b).first->second;}
 struct Plan{unsigned st;uint32_t binding;NVNbufferRange r;zc::Chunk *chunk;uint64_t foot,limit;bool direct,written;};std::vector<Plan> plan;
 Plan *find_plan(unsigned st,uint32_t binding){for(auto &p:plan)if(p.st==st && p.binding==binding)return &p;return nullptr;}
 // [ETERNAL zcfix] size rule and the virtual-pool limit. ubo_storage's size is a guess: "ubo-size" takes word+2, which in id Tech 7's CB5 pointer
@@ -7103,9 +7118,9 @@ void decide(Plan &p){
 Buffer guest_view(const Plan &p){Buffer v{};v.buffer=p.chunk->backing->buffer;v.memory=p.chunk->backing->memory;v.offset=p.r.address-p.chunk->lo;v.size=size_t(p.foot);v.mapped=reinterpret_cast<void*>(uintptr_t(p.r.address));v.coherent=true;zc::pin(p.chunk->backing,recording_slot());zc::stamp_view(p.chunk,v.offset,p.foot);   /* [ETERNAL zc31] a GPU access in flight */return v;}
 void report(double f){if(!on())return;
     if(check<0)check=int(ctl_num("DM_GFX_BDA_CHECK",0)!=0);if(check>0){xbg_logf("NVN PERF bda-check per_frame seen=%.1f has=%.1f missing=%.1f (sparse_dev=%d)",chk_seen/f,chk_has/f,chk_missing/f,int(sparse_dev()));chk_seen=chk_has=chk_missing=0;}   // [ETERNAL nrec]
-    xbg_logf("NVN PERF bda direct=%.1f (written %.1f) fallback=%.1f (no-range %.1f no-chunk %.1f no-address %.1f sticky %.1f pending %.1f unaligned %.1f vunbound %.1f excluded %.1f) blocks=%.1f widened=%.1f vclamped=%.1f per frame; shaders=%llu bindings converted=%llu kept=%llu",
-        direct/f,direct_written/f,fallback/f,fb_why[0]/f,fb_why[1]/f,fb_why[2]/f,fb_why[3]/f,fb_why[4]/f,fb_why[5]/f,fb_why[6]/f,fb_why[7]/f,blocks/f,widened/f,vclamped/f,(unsigned long long)shaders.load(),(unsigned long long)bindings_converted.load(),(unsigned long long)bindings_kept.load());
-    direct=direct_written=fallback=blocks=widened=vclamped=0;memset(fb_why,0,sizeof fb_why);
+    xbg_logf("NVN PERF bda direct=%.1f (written %.1f) fallback=%.1f (no-range %.1f no-chunk %.1f no-address %.1f sticky %.1f pending %.1f unaligned %.1f vunbound %.1f excluded %.1f) blocks=%.1f widened=%.1f vclamped=%.1f memo_blocks=%llu memo_rechecks=%.1f memo_stale=%.1f per frame; shaders=%llu bindings converted=%llu kept=%llu",
+        direct/f,direct_written/f,fallback/f,fb_why[0]/f,fb_why[1]/f,fb_why[2]/f,fb_why[3]/f,fb_why[4]/f,fb_why[5]/f,fb_why[6]/f,fb_why[7]/f,blocks/f,widened/f,vclamped/f,(unsigned long long)memo_blocks,memo_rechecks/f,memo_stale/f,(unsigned long long)shaders.load(),(unsigned long long)bindings_converted.load(),(unsigned long long)bindings_kept.load());
+    direct=direct_written=fallback=blocks=widened=vclamped=0;memo_rechecks=memo_stale=0;memset(fb_why,0,sizeof fb_why);
     if(guard>=2 && scratch.mapped){char line[1400];int at=snprintf(line,sizeof line,"NVN PERF bda oob (accesses past limit_words, per shader/binding since the last line):");unsigned shown=0,more=0;
         for(uint32_t s=0;s<slot_name.size();s++){volatile uint32_t *cnt=reinterpret_cast<volatile uint32_t*>(static_cast<uint8_t*>(scratch.mapped)+size_t(s)*SLOT_BYTES+XBG_BDA_OOB_COUNT_OFFSET);const uint32_t v=*cnt;if(!v)continue;*cnt=0;
             if(at<int(sizeof line)-96){at+=snprintf(line+at,sizeof line-at," %s/b%u=%u",slot_name[s].first.c_str(),slot_name[s].second,v);++shown;}else ++more;}
@@ -7518,7 +7533,8 @@ struct DescMemo{const LayoutEntry *entry;VkDescriptorSet set;VkPipelineLayout pi
 bool persistent=false;std::vector<std::pair<uint64_t,const void*>> tex_ids;struct Stor{uint64_t base,bytes;VkBuffer buffer;VkDeviceSize offset;};std::vector<Stor> stor;
     struct Texel{const RegisteredTexture *record;uint64_t revision,base,bytes,gen;uint32_t format;};std::vector<Texel> texel;uint64_t checked_gen=0;size_t reserve=0;uint64_t vgen=0;
     struct VF{DescMemo *v=nullptr;uint64_t egen=0,h=0;};VF vf[2];uint8_t vf_next=0;   // [P5] DM_GFX_DESC_FAST 1: variants of this (base) entry by dynamic-buffer signature (h), valid while no entry of the slot's memo was erased (egen)
-    std::vector<DescEntry> payload;uint64_t psig=0;bool pay_ok=false;FcTok fct;};   // [P5] DM_GFX_DESC_FAST 2: the build's template payload (write order) and its signature hash   // vgen: DM_GFX_DESC_REUSE variant, desc_stream_gen+1 when stored; checked_gen: memo_check_gen at its last passed image checks   // texel: resident uniform texel buffers (texel_acquire)
+    std::vector<DescEntry> payload;uint64_t psig=0;bool pay_ok=false;FcTok fct;
+    struct Bda{uint8_t st;uint32_t binding;NVNbufferRange r;uint64_t limit;};std::vector<Bda> bda;};   // [ETERNAL nrec6] DM_GFX_BDA_MEMO: read-only direct pointer blocks of the set (re-decided on a hit)   // [P5] DM_GFX_DESC_FAST 2: the build's template payload (write order) and its signature hash   // vgen: DM_GFX_DESC_REUSE variant, desc_stream_gen+1 when stored; checked_gen: memo_check_gen at its last passed image checks   // texel: resident uniform texel buffers (texel_acquire)
 struct DynUbo{uint64_t order,address;size_t copy;};
 // Cross-frame memo (Claude C147): the memo lives per frame slot and survives submits. An entry is persistent when its set
 // holds no per-frame snapshot except dynamic uniform buffers (re-snapshotted on every hit, only the offset moves) and the
@@ -7638,6 +7654,7 @@ int memo_bindless_on=-1;bool memo_bindless(){
 }
 int memo_simg_on=-1;uint64_t memo_simg_hits=0;   // [perf3] DM_GFX_MEMO_SIMG (default 0): memoize sets with storage images
 inline bool memo_simg(){if(memo_simg_on<0){const char *e=getenv("DM_GFX_MEMO_SIMG");memo_simg_on=e?atoi(e)!=0:1;   /* default on since 28.10: heavy scenes 27.5 -> 34.8 fps with GS_PASSTHRU */xbg_logf("NVN descriptor memo of storage-image sets DM_GFX_MEMO_SIMG=%d",memo_simg_on);}return memo_simg_on>0;}
+std::vector<DescMemo::Bda> desc_memo_bda;   /* [ETERNAL nrec6] */
 std::vector<DescMemo::Texel> desc_memo_texel;bool desc_memo_texel_fail=false,desc_memo_unstable=false,desc_memo_nopersist=false;   // [ETERNAL] unstable: the build used a result a later registration can change; nopersist: the set holds a per-frame zero buffer
 void descriptors_build(Descriptors &out,Commands &commands,bool compute,uint32_t smask=0x3f);   // smask: [ETERNAL stagesets2] the stages to build (mode 3: the others keep their memoized sets)
 // [ETERNAL] Same-draw feedback: a draw sampling a subresource that it also writes as an attachment (capture: 10 D16 atlas copies,
@@ -9088,6 +9105,8 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
                 if(same && m.persistent)for(auto &st:m.stor){snap_site=3;Buffer b=snapshot(st.base,st.bytes,properties.limits.minStorageBufferOffsetAlignment);snap_site=0;
                     if(DESC_ABANDON(out))return;   // [ETERNAL] the snapshot's cpu_access submitted
                     if(b.buffer!=st.buffer || b.offset!=st.offset){same=false;cause=b.buffer!=st.buffer?6:7;break;}}
+                if(same)for(auto &x:m.bda){++bda::memo_rechecks;bda::Plan p{x.st,x.binding,x.r,nullptr,0,0,false,false};bda::decide(p);   // [ETERNAL nrec6] DM_GFX_BDA_MEMO
+                    if(!p.direct || p.limit!=x.limit){++bda::memo_stale;same=false;cause=6;break;}++bda::direct;(void)bda::guest_view(p);}
                 if(same && fb_on())for(auto &ti:m.images)if(!ti.storage && fb_written(*ti.second,0,~0u,0,~0u)){same=false;cause=8;break;}   // [ETERNAL] feedback: rebuild (fb_snapshot)
                 if(clone && !same){clone=false;cause=dyn_cause;++descfast::clone_failed;}   // [P5] a record check failed: rebuilt as before (counted as the dynamic stale it was)
                 DF_PH(5);
@@ -9133,7 +9152,7 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
 #endif
     }
     desc_ns[0]+=perf_clock()-tm0;
-    desc_memo_images.clear();desc_memo_dyn.clear();desc_memo_texel.clear();desc_memo_texel_fail=false;desc_memo_unstable=desc_memo_nopersist=false;desc_memo_recording=ok;descfast::pay_ok=false;dfc.kind=1;
+    desc_memo_images.clear();desc_memo_dyn.clear();desc_memo_texel.clear();desc_memo_bda.clear();desc_memo_texel_fail=false;desc_memo_unstable=desc_memo_nopersist=false;desc_memo_recording=ok;descfast::pay_ok=false;dfc.kind=1;
     {uint64_t tb=perf_clock();descriptors_build(out,commands,compute,smask);desc_ns[4]+=perf_clock()-tb;}
     desc_memo_recording=false;
     if(DESC_ABANDON(out))return;   // [ETERNAL] the build was abandoned (or submitted after its last check): no memo entry from it
@@ -9145,7 +9164,7 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
     if(ok && !(out.written.empty() && out.buffer_views.empty() && (out.set || out.push) && out.dynamic_offsets.size()==desc_memo_dyn.size()))++desc_memo_why[4];
     if(ok && out.written.empty() && out.buffer_views.empty() && (out.set || out.push) && out.dynamic_offsets.size()==desc_memo_dyn.size()){++desc_memo_misses;   // push: [P5] DM_GFX_PUSH_DESC
         std::sort(desc_memo_dyn.begin(),desc_memo_dyn.end(),[](const DescMemo::Dyn &a,const DescMemo::Dyn &b){return a.order<b.order;});
-        DescMemo dm{out.entry,out.set,out.pipeline_layout,out.dynamic_offsets,desc_memo_images,desc_memo_dyn};dm.texel=desc_memo_texel;
+        DescMemo dm{out.entry,out.set,out.pipeline_layout,out.dynamic_offsets,desc_memo_images,desc_memo_dyn};dm.texel=desc_memo_texel;dm.bda=desc_memo_bda;
         if(descfast::pay_ok){dm.payload.swap(descfast::payload);dm.psig=descfast::psig;dm.pay_ok=true;descfast::pay_ok=false;}   // [P5] VCLONE
         if(out.push){dm.payload=out.payload;dm.pay_ok=true;}   // [P5] DM_GFX_PUSH_DESC: what a hit pushes (its dynamic buffers re-resolved)
         {size_t elements=0;for(unsigned st=0;st<5;st++)if(state.shader[st])for(auto &b:state.shader[st]->bindings)elements+=b.count;dm.reserve=elements*2+40;}
@@ -9308,9 +9327,11 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute,uint32_t
                 // resolves the copy, and the block points at that copy instead (after the abandon check).
                 const bda::Plan *bp=from_ubo && bda::on() && shader.bda_has(b.binding)?bda::find_plan(st,b.binding):nullptr;
                 if(bp && !bp->direct && bp->r.address==ubo_ssbo.address)ubo_ssbo=bp->r;   // [ETERNAL zcfix] the range loop 1 merged (a widened read-only copy)
-                if(bp && bp->direct){const bool w=shader.storage_writes.count(b.binding)!=0;desc_memo_nopersist=true;++bda::direct;
+                if(bp && bp->direct){const bool w=shader.storage_writes.count(b.binding)!=0;++bda::direct;
                     const VkDeviceAddress base=bp->chunk->backing->dev+(bp->r.address-bp->chunk->lo);
-                    buffer=out.keep(bda::block(base,bp->limit,bda::slot(shader,b.binding)));buffer_offset=0;n=sizeof(XbgBdaPointerBlock);data=reinterpret_cast<void*>(uintptr_t(bp->r.address));copy=size_t(bp->foot);
+                    const Buffer *sb=!w && bda::memo_on()?bda::block_static(base,bp->limit,bda::slot(shader,b.binding)):nullptr;   // [ETERNAL nrec6] DM_GFX_BDA_MEMO
+                    if(sb){desc_memo_bda.push_back({uint8_t(st),b.binding,bp->r,bp->limit});buffer=out.keep(*sb);}else{desc_memo_nopersist=true;
+                    buffer=out.keep(bda::block(base,bp->limit,bda::slot(shader,b.binding)));}buffer_offset=0;n=sizeof(XbgBdaPointerBlock);data=reinterpret_cast<void*>(uintptr_t(bp->r.address));copy=size_t(bp->foot);
                     if(w){++bda::direct_written;Buffer *gv=out.keep(bda::guest_view(*bp));out.storage.push_back({{bp->r.address,bp->foot},gv});out.written.push_back({{bp->r.address,bp->foot},gv});}
                     else (void)bda::guest_view(*bp);}   // pins the chunk for this submission
                 else
