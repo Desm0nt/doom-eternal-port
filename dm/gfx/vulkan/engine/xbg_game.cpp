@@ -1572,9 +1572,10 @@ struct Slot {
     struct PassRec {
         uint32_t q0=0,q1=0,w=0,h=0,att=0,fmt=0,draws0=0,draws1=0,x=0,y=0,z=0;uint64_t verts0=0,verts1=0;int end_line=0;   // end_line: end_open_pass call site (perf4)
         bool compute=false,complete=false,mixed=false,dz=false;std::string first,last;
+        bool xfer=false,wrap=false,clear_begin=false;unsigned op=0;int line=0;std::string fmts;   // [ETERNAL gpucost] GPROF: non-draw Commands (xfer), nested work (wrap), lazy-clear begin, NVN op, call site, attachment formats
     };
     bool prof=false;VkQueryPool prof_pool{};uint32_t prof_used=0,prof_slot=0,prof_skipped=0;uint64_t prof_frame=0;
-    std::vector<PassRec> prof_recs;int prof_open=-1;
+    std::vector<PassRec> prof_recs;int prof_open=-1,prof_xopen=-1;
     std::unordered_map<VkDescriptorSetLayout,std::vector<VkDescriptorSet>> used_sets;
     std::vector<struct Descriptors*> desc_used; // pooled per-draw descriptor records, returned after this slot's fence // handed out this frame; recycled into spare_sets after the slot fence (no per-frame pool reset)
 };
@@ -1754,6 +1755,26 @@ bool pass_prof_enabled=false;uint64_t pass_prof_next=300,pass_prof_draws=0,pass_
 uint64_t pass_prof_verts=0;
 uint32_t pass_prof_queries=0,pass_prof_slots=0,pass_prof_skipped_slots=0;
 void pass_prof_end(VkCommandBuffer cmd,int line=0);
+// [ETERNAL gpucost] GPROF (rides on DM_GFX_PASS_PROF): every non-draw Commands (copies, clears, blits, uploads, readbacks, snapshot merges: kind=xfer, by
+// call site and NVN op) gets its own timestamp pair too, and each profiled frame ends with NVN GPROF lines: totals by kind, the gap (span minus all
+// intervals = barriers, cache flushes and idle between them) and the top DM_GFX_GPROF_TOP (default 20) intervals by us with sizes, formats, draws,
+// shaders and the begin (load / clear). An xfer that has a pass or a dispatch inside (builtin clear passes) is marked wrap=1 and left out of sums.
+int pass_prof_xfer_begin(VkCommandBuffer cmd,int line);void pass_prof_complete(VkCommandBuffer cmd,int index);
+bool gprof_no_xfer=false,gprof_clear_begin=false;
+namespace gprof{
+struct E{double us;int kind;std::string d;};std::vector<E> v;uint64_t frame=UINT64_MAX;double span=0;unsigned slots=0;
+inline void flush(){
+    if(v.empty()){frame=UINT64_MAX;span=0;slots=0;return;}
+    double tot[3]{};unsigned n[3]{};for(auto &e:v){tot[e.kind]+=e.us;++n[e.kind];}
+    const double sum=tot[0]+tot[1]+tot[2];
+    xbg_logf("NVN GPROF frame=%llu slots=%u span_us=%.0f pass_us=%.0f (%u) compute_us=%.0f (%u) xfer_us=%.0f (%u) gap_us=%.0f (span - intervals: barriers / flushes / idle between them; bottom-of-pipe stamps)",
+             (unsigned long long)frame,slots,span,tot[0],n[0],tot[1],n[1],tot[2],n[2],span-sum);
+    std::sort(v.begin(),v.end(),[](const E &a,const E &b){return a.us>b.us;});
+    const size_t top=size_t(std::clamp(ctl_num("DM_GFX_GPROF_TOP",20),1ll,200ll));static const char *kn[3]={"pass","compute","xfer"};
+    for(size_t i=0;i<v.size() && i<top;i++)xbg_logf("NVN GPROF frame=%llu #%zu %s us=%.0f share=%.1f%% %s",(unsigned long long)frame,i+1,kn[v[i].kind],v[i].us,span>0?100.0*v[i].us/span:0.0,v[i].d.c_str());
+    v.clear();frame=UINT64_MAX;span=0;slots=0;
+}
+}
 void pass_prof_depth_idle(VkCommandBuffer cmd);
 uint64_t depth_idle_passes=0;
 // Diagnostic (NVN PERF pass_ends): render-pass ends and full barriers per frame, by the guest op being executed
@@ -1932,17 +1953,23 @@ void retire_slot(Slot &s){
         struct Stamp{uint64_t value=0,available=0;};std::vector<Stamp> t(s.prof_used);
         VkResult status=s.prof_used?vkGetQueryPoolResults(cfg.device,s.prof_pool,0,s.prof_used,t.size()*sizeof(Stamp),t.data(),sizeof(Stamp),VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WITH_AVAILABILITY_BIT):VK_SUCCESS;
         const uint64_t mask=timestamp_bits<64?(uint64_t(1)<<timestamp_bits)-1:~0ull;
-        double per=properties.limits.timestampPeriod/1000.0,pass_us=0,compute_us=0,span_us=-1;size_t complete=0;
+        double per=properties.limits.timestampPeriod/1000.0,pass_us=0,compute_us=0,xfer_us=0,span_us=-1;size_t complete=0;
         uint64_t first=0,last=0;
         if(status==VK_SUCCESS || status==VK_NOT_READY)for(size_t i=0;i<s.prof_recs.size();++i){const auto &r=s.prof_recs[i];
             if(!r.complete || r.q0>=t.size() || r.q1>=t.size() || !t[r.q0].available || !t[r.q1].available)continue;
             double us=double((t[r.q1].value-t[r.q0].value)&mask)*per;
             if(!complete)first=t[r.q0].value;last=t[r.q1].value;++complete;
-            if(r.compute){compute_us+=us;xbg_logf("NVN GPASS frame=%llu slot=%u ring=%u i=%zu kind=compute us=%.0f cs=%s groups=%u,%u,%u",(unsigned long long)s.prof_frame,s.prof_slot,unsigned(&s-slots),i,us,r.first.c_str(),r.x,r.y,r.z);}
-            else{pass_us+=us;xbg_logf("NVN GPASS frame=%llu slot=%u ring=%u i=%zu kind=pass us=%.0f %ux%u att=%u fmt=%u draws=%u verts=%llu first=%s last=%s mixed=%u dz=%u end=L%d",(unsigned long long)s.prof_frame,s.prof_slot,unsigned(&s-slots),i,us,r.w,r.h,r.att,r.fmt,r.draws1-r.draws0,(unsigned long long)(r.verts1-r.verts0),r.first.empty()?"builtin-clear/no-game-draw":r.first.c_str(),r.last.empty()?"builtin-clear/no-game-draw":r.last.c_str(),unsigned(r.mixed),unsigned(r.dz),r.end_line);}
+            if(gprof::frame!=s.prof_frame){gprof::flush();gprof::frame=s.prof_frame;}   // [ETERNAL gpucost] GPROF: one frame at a time
+            if(r.xfer){if(!r.wrap)xfer_us+=us;xbg_logf("NVN GPASS frame=%llu slot=%u ring=%u i=%zu kind=xfer us=%.0f op=%u line=L%d wrap=%u",(unsigned long long)s.prof_frame,s.prof_slot,unsigned(&s-slots),i,us,r.op,r.line,unsigned(r.wrap));
+                if(!r.wrap){char d[96];snprintf(d,sizeof d,"op=%u line=L%d",r.op,r.line);gprof::v.push_back({us,2,d});}continue;}
+            if(r.compute){compute_us+=us;xbg_logf("NVN GPASS frame=%llu slot=%u ring=%u i=%zu kind=compute us=%.0f cs=%s groups=%u,%u,%u",(unsigned long long)s.prof_frame,s.prof_slot,unsigned(&s-slots),i,us,r.first.c_str(),r.x,r.y,r.z);
+                char d[200];snprintf(d,sizeof d,"cs=%s groups=%u,%u,%u",r.first.c_str(),r.x,r.y,r.z);gprof::v.push_back({us,1,d});}
+            else{pass_us+=us;
+                {char d[900];snprintf(d,sizeof d,"%ux%u att=%u fmts=%s begin=%s draws=%u verts=%llu op=%u first=%s last=%s mixed=%u dz=%u end=L%d",r.w,r.h,r.att,r.fmts.c_str(),r.clear_begin?"clear":"load",r.draws1-r.draws0,(unsigned long long)(r.verts1-r.verts0),r.op,
+                    r.first.empty()?"none":r.first.c_str(),r.last.empty()?"none":r.last.c_str(),unsigned(r.mixed),unsigned(r.dz),r.end_line);gprof::v.push_back({us,0,d});}xbg_logf("NVN GPASS frame=%llu slot=%u ring=%u i=%zu kind=pass us=%.0f %ux%u att=%u fmt=%u draws=%u verts=%llu first=%s last=%s mixed=%u dz=%u end=L%d",(unsigned long long)s.prof_frame,s.prof_slot,unsigned(&s-slots),i,us,r.w,r.h,r.att,r.fmt,r.draws1-r.draws0,(unsigned long long)(r.verts1-r.verts0),r.first.empty()?"builtin-clear/no-game-draw":r.first.c_str(),r.last.empty()?"builtin-clear/no-game-draw":r.last.c_str(),unsigned(r.mixed),unsigned(r.dz),r.end_line);}
         }
-        if(complete)span_us=double((last-first)&mask)*per;
-        xbg_logf("NVN GPASS frame=%llu slot=%u ring=%u summary recorded=%zu complete=%zu skipped=%u queries=%u result=%d pass_us=%.0f compute_us=%.0f span_us=%.0f",(unsigned long long)s.prof_frame,s.prof_slot,unsigned(&s-slots),s.prof_recs.size(),complete,s.prof_skipped,s.prof_used,int(status),pass_us,compute_us,span_us);
+        if(complete){span_us=double((last-first)&mask)*per;if(gprof::frame==s.prof_frame){gprof::span+=span_us;++gprof::slots;}}
+        xbg_logf("NVN GPASS frame=%llu slot=%u ring=%u summary recorded=%zu complete=%zu skipped=%u queries=%u result=%d pass_us=%.0f compute_us=%.0f xfer_us=%.0f span_us=%.0f",(unsigned long long)s.prof_frame,s.prof_slot,unsigned(&s-slots),s.prof_recs.size(),complete,s.prof_skipped,s.prof_used,int(status),pass_us,compute_us,xfer_us,span_us);
     }
     uint64_t slot_t[2]{};bool slot_tok=false;   // [ETERNAL g1] the slot's GPU span for the reports without a timestamp of their own (DM_GFX_SAMPLES_TS)
     if(s.timestamps){uint64_t t[2]{};const bool tok=pre && pre->t2_read?(memcpy(t,pre->t2,sizeof t),pre->t2_ok):vkGetQueryPoolResults(cfg.device,s.timestamps,0,2,sizeof(t),t,8,VK_QUERY_RESULT_64_BIT)==VK_SUCCESS;slot_t[0]=t[0];slot_t[1]=t[1];slot_tok=tok;   // [ETERNAL cpu] pre: read on dm-complete
@@ -2260,6 +2287,7 @@ void perf_frame(){
         (unsigned long long)perf.why_wait,(unsigned long long)perf.why_poll,(unsigned long long)perf.why_access,(unsigned long long)perf.access_by[1],(unsigned long long)perf.access_by[2],(unsigned long long)perf.access_by[3],(unsigned long long)perf.access_by[4],(unsigned long long)perf.access_by[5],(unsigned long long)perf.access_by[6],(unsigned long long)perf.access_by[8],(unsigned long long)perf.access_by[9],(unsigned long long)perf.access_by[10],(unsigned long long)perf.access_by[11],(unsigned long long)perf.why_cmdwait,(unsigned long long)perf.why_finish,(unsigned long long)perf.why_slot,(unsigned long long)perf.pending_views,(unsigned long long)perf.snapshot_hits,(unsigned long long)perf.snapshot_misses,double(perf.snapshot_bytes)/1048576.0,double(perf.arena_peak)/1048576.0,perf_counts().pipelines,perf_counts().layouts,perf_counts().samplers,perf_counts().passes,perf_counts().images,perf_counts().host_segments,double(perf_counts().host_bytes)/1048576.0);
     gpuctr::report(f,wall,double(perf.draws)/f);
     gpubench::maybe_run();   // [ETERNAL gpucost] DM_GFX_GPUBENCH
+    if(!gprof::v.empty() && gprof::frame!=UINT64_MAX && stats.presents.load()>gprof::frame+8)gprof::flush();   // [ETERNAL gpucost] every slot of the profiled frame has retired
     gpubench::clock_tick();   // [ETERNAL gpucost] DM_GFX_GPUCLK: NVN PERF gpuclk (canary clock meter)   // [ETERNAL gpucost] DM_GFX_GPUCTR: NVN PERF gpuctr (KGSL perf counters over this window)
     if(!timing_active){
         static const char *names[]={"other","draw","dispatch","descriptor","pass","buffer","pipeline","submit","fence","present","cleanup","hash","image","log","program","cpuwrite","snapshot",
@@ -3712,7 +3740,7 @@ Buffer snapshot_slow(uint64_t address,size_t bytes,VkDeviceSize align){
     Buffer b=mt::copy(bytes,reinterpret_cast<const void*>(address),bytes,false,!snap_no_sync,snap_site);snapshots.emplace(key,b);snapshot_maxlen=std::max<uint64_t>(snapshot_maxlen,bytes);zc::out_note(snap_site,zc::O_COPY,bytes,address);return b;   // [ETERNAL S5] DM_GFX_MT: the copy may run on a dm-mt worker
 }
 struct Commands {
-    VkCommandBuffer command{};bool draw=false,lazy=false;
+    VkCommandBuffer command{};bool draw=false,lazy=false;int prof_x=-1;   // prof_x: [ETERNAL gpucost] GPROF xfer interval
     // Non-draw operations keep the former submit-per-operation semantics: they
     // end any open pass and are fenced by full barriers before and after.
     // line: the constructing call site, so NVN PERF pass_end_lines / GPASS end= tell partial uploads, VT readbacks and other
@@ -3721,8 +3749,8 @@ struct Commands {
     // one) but no full barrier is recorded; the caller orders hazards like a draw (storage_unbarriered / view_writeback).
     explicit Commands(bool is_draw=false,int line=__builtin_LINE(),bool lazy_barriers=false):draw(is_draw),lazy(lazy_barriers){Slot &s=recording_slot();command=s.cmd;++perf.ops;++s.ops;
         if(gsync::post_pending){gsync::post_pending=false;end_open_pass(line);full_barrier(command);++gsync::disp_flushed;}   // [ETERNAL gpu] DM_GFX_DISPATCH_RUNS: a run of dispatches ends here
-        if(!draw){end_open_pass(line);if(!lazy)full_barrier(command);}}
-    void finish(){if(!draw){++gsync::work;end_open_pass();if(!lazy)full_barrier(command);}}
+        if(!draw){end_open_pass(line);if(!lazy)full_barrier(command);if(!gprof_no_xfer)prof_x=pass_prof_xfer_begin(command,line);}gprof_no_xfer=false;}   // [ETERNAL gpucost] GPROF xfer interval
+    void finish(){if(!draw){++gsync::work;end_open_pass();if(prof_x>=0){pass_prof_complete(command,prof_x);prof_x=-1;}if(!lazy)full_barrier(command);}}
 };
 VkFormat format(int f) {
     static const VkFormat table[]={VK_FORMAT_UNDEFINED,
@@ -9770,18 +9798,26 @@ int pass_prof_reserve(VkCommandBuffer cmd){Slot &s=slots[slot_index];if(!s.prof 
     vkrec::CmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,s.prof_pool,s.prof_recs[index].q0);return index;
 }
 void pass_prof_complete(VkCommandBuffer cmd,int index){Slot &s=slots[slot_index];if(!s.prof || cmd!=s.cmd || index<0 || size_t(index)>=s.prof_recs.size())return;
+    if(index==s.prof_xopen)s.prof_xopen=-1;   // [ETERNAL gpucost]
     auto &r=s.prof_recs[index];r.draws1=uint32_t(pass_prof_draws);r.verts1=pass_prof_verts;vkrec::CmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,s.prof_pool,r.q1);r.complete=true;
 }
 void pass_prof_end(VkCommandBuffer cmd,int line){Slot &s=slots[slot_index];if(!s.prof || cmd!=s.cmd)return;if(s.prof_open>=0 && size_t(s.prof_open)<s.prof_recs.size())s.prof_recs[size_t(s.prof_open)].end_line=line;pass_prof_complete(cmd,s.prof_open);s.prof_open=-1;}
 void pass_prof_depth_idle(VkCommandBuffer cmd){Slot &s=slots[slot_index];if(!s.prof || cmd!=s.cmd || s.prof_open<0 || size_t(s.prof_open)>=s.prof_recs.size())return;s.prof_recs[size_t(s.prof_open)].dz=true;}
-void pass_prof_begin(const Pass &p,VkCommandBuffer cmd){Slot &s=slots[slot_index];s.prof_open=pass_prof_reserve(cmd);if(s.prof_open<0)return;
+void pass_prof_begin(const Pass &p,VkCommandBuffer cmd){Slot &s=slots[slot_index];const bool clr=gprof_clear_begin;gprof_clear_begin=false;s.prof_open=pass_prof_reserve(cmd);if(s.prof_open<0)return;
+    if(s.prof_xopen>=0 && size_t(s.prof_xopen)<s.prof_recs.size())s.prof_recs[size_t(s.prof_xopen)].wrap=true;   // [ETERNAL gpucost] a pass inside an xfer
     auto &r=s.prof_recs[s.prof_open];r.w=p.width;r.h=p.height;r.att=uint32_t(p.images.size());r.fmt=p.images.empty()?0u:uint32_t(p.images[0]->fmt);
+    r.clear_begin=clr;r.op=cur_op;for(size_t k=0;k<p.images.size() && k<9;k++){if(!r.fmts.empty())r.fmts+='/';const Image *im=p.images[k];   // [ETERNAL gpucost] view format:WxH(sN)
+        r.fmts+=std::to_string(int(p.att_fmt[k]?p.att_fmt[k]:VkFormat(im->fmt)))+":"+std::to_string(im->width)+"x"+std::to_string(im->height)+(int(im->samples)>1?"s"+std::to_string(int(im->samples)):"");}
+}
+int pass_prof_xfer_begin(VkCommandBuffer cmd,int line){Slot &s=slots[slot_index];const int index=pass_prof_reserve(cmd);if(index<0)return index;   // [ETERNAL gpucost] GPROF
+    auto &r=s.prof_recs[size_t(index)];r.xfer=true;r.line=line;r.op=cur_op;s.prof_xopen=index;return index;
 }
 void pass_prof_draw(VkCommandBuffer cmd){Slot &s=slots[slot_index];if(!s.prof || cmd!=s.cmd || s.prof_open<0)return;
     std::string keys;for(unsigned st=0;st<5;++st)if(state.shader[st]){if(!keys.empty())keys+=';';keys+=std::to_string(st)+":"+state.shader[st]->key;}
     auto &r=s.prof_recs[s.prof_open];if(r.first.empty())r.first=keys;else if(r.last!=keys)r.mixed=true;r.last=std::move(keys);
 }
 int pass_prof_compute_begin(VkCommandBuffer cmd,const p_dispatch &p){int index=pass_prof_reserve(cmd);if(index<0)return index;
+    {Slot &s=slots[slot_index];if(s.prof_xopen>=0 && size_t(s.prof_xopen)<s.prof_recs.size())s.prof_recs[size_t(s.prof_xopen)].wrap=true;}   // [ETERNAL gpucost]
     auto &r=slots[slot_index].prof_recs[index];r.compute=true;r.first=state.shader[5]->key;r.last=r.first;r.x=uint32_t(p.x);r.y=uint32_t(p.y);r.z=uint32_t(p.z);return index;
 }
 // [DOOM] LRZ touch (nx2android lrz_touch, MIT; DM_GFX_LRZ_TOUCH=1): when a pass switches to another depth image, write one texel of
@@ -9822,7 +9858,7 @@ void lazy_clear_add(const VkClearAttachment &a){
     lzc.clears.push_back(a);if(lzc.clears.size()>1)++gp_lazy_appended;}
 void lazy_clear_flush(){   // the former recording: begin the pass with its load ops, then the clears
     lazy_pending=false;VkCommandBuffer cmd=open_pass.cmd;
-    flk::on_pass(lzc.pass.width,lzc.pass.height);if(flk::barrier>0 && storage_unbarriered && gbar::keep(gbar::I_STORAGE_PASS,write_seq>gbar::guest_seq)){full_barrier(cmd);++flk::flushes;}lrz_touch_before(lzc.pass,cmd);gsync::lean_pre(lzc.pass,cmd);gsync::on_begin(lzc.pass.framebuffer,lzc.pass.width,lzc.pass.height);pass_prof_begin(lzc.pass,cmd);VkRenderPassBeginInfo b{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};b.renderPass=lzc.pass.pass;b.framebuffer=lzc.pass.framebuffer;b.renderArea.extent={lzc.pass.width,lzc.pass.height};vkrec::CmdBeginRenderPass(cmd,&b,VK_SUBPASS_CONTENTS_INLINE);
+    flk::on_pass(lzc.pass.width,lzc.pass.height);if(flk::barrier>0 && storage_unbarriered && gbar::keep(gbar::I_STORAGE_PASS,write_seq>gbar::guest_seq)){full_barrier(cmd);++flk::flushes;}lrz_touch_before(lzc.pass,cmd);gsync::lean_pre(lzc.pass,cmd);gsync::on_begin(lzc.pass.framebuffer,lzc.pass.width,lzc.pass.height);gprof_clear_begin=true;pass_prof_begin(lzc.pass,cmd);VkRenderPassBeginInfo b{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};b.renderPass=lzc.pass.pass;b.framebuffer=lzc.pass.framebuffer;b.renderArea.extent={lzc.pass.width,lzc.pass.height};vkrec::CmdBeginRenderPass(cmd,&b,VK_SUBPASS_CONTENTS_INLINE);
     VkClearRect r{{{0,0},{lzc.pass.width,lzc.pass.height}},0,1};if(r.rect.extent.width && r.rect.extent.height)for(auto &a:lzc.clears){vkrec::CmdClearAttachments(cmd,1,&a,1,&r);++gp_clear_att;if(a.aspectMask&VK_IMAGE_ASPECT_DEPTH_BIT)++gsync::clear_att_depth;}
     ++gp_lazy_flushed;}
 VkRenderPass lazy_twin(VkRenderPass base,uint32_t mask){
@@ -9845,7 +9881,7 @@ void lazy_clear_begin(Pass &p,VkCommandBuffer cmd){
         else{if(a.aspectMask&VK_IMAGE_ASPECT_DEPTH_BIT)values[k].depthStencil.depth=a.clearValue.depthStencil.depth;if(a.aspectMask&VK_IMAGE_ASPECT_STENCIL_BIT)values[k].depthStencil.stencil=a.clearValue.depthStencil.stencil;}}
     VkRenderPass twin=ok?lazy_twin(lzc.pass.pass,mask):VK_NULL_HANDLE;
     if(!twin){lazy_clear_flush();return;}
-    lazy_pending=false;flk::on_pass(p.width,p.height);if(flk::barrier>0 && storage_unbarriered && gbar::keep(gbar::I_STORAGE_PASS,write_seq>gbar::guest_seq)){full_barrier(cmd);++flk::flushes;}lrz_touch_before(p,cmd);gsync::lean_pre(p,cmd);gsync::on_begin(p.framebuffer,p.width,p.height);pass_prof_begin(p,cmd);VkRenderPassBeginInfo b{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};b.renderPass=twin;b.framebuffer=p.framebuffer;b.renderArea.extent={p.width,p.height};b.clearValueCount=n;b.pClearValues=values;
+    lazy_pending=false;flk::on_pass(p.width,p.height);if(flk::barrier>0 && storage_unbarriered && gbar::keep(gbar::I_STORAGE_PASS,write_seq>gbar::guest_seq)){full_barrier(cmd);++flk::flushes;}lrz_touch_before(p,cmd);gsync::lean_pre(p,cmd);gsync::on_begin(p.framebuffer,p.width,p.height);gprof_clear_begin=true;pass_prof_begin(p,cmd);VkRenderPassBeginInfo b{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};b.renderPass=twin;b.framebuffer=p.framebuffer;b.renderArea.extent={p.width,p.height};b.clearValueCount=n;b.pClearValues=values;
     vkrec::CmdBeginRenderPass(cmd,&b,pass_contents());++gp_lazy_folded;}   // [ETERNAL nrec6] pass_contents
 // [ETERNAL] DM_GFX_HOLES_FIX (bit mask, default 0 = off; level holes, walls / floor missing from the shading passes): bit 1 = the
 // polygon-offset enable of NVN is a per-primitive-class mask (POINT 1 / LINE 2 / FILL 4); the translation turned depth bias on for
@@ -11076,7 +11112,7 @@ void dispatch(const p_dispatch &p){
     const bool lazy=lazy_mode>=2 && !capture_compute && !capture.active && !dispatch_indirect && !storage_image_cs;const uint64_t chained0=storage_chained;
     const bool run_excluded=capture_compute || capture.active || dispatch_indirect;const bool run_skip=gsync::dispatch_pre(run_excluded);   // [ETERNAL gpu] DM_GFX_DISPATCH_RUNS
     const bool gb_lazy=!lazy && !run_skip && gbar::skip() && !capture_compute && !capture.active;if(!lazy && !run_skip)gbar::note(gbar::I_DISPATCH,write_seq>gbar::guest_seq);   // [ETERNAL nrec] DM_GFX_GUEST_BARRIER=2: the dispatch's own barriers go (the pass still ends)
-    Commands c(false,__builtin_LINE(),lazy || run_skip || gb_lazy);Descriptors &d=descriptors_stable(c,true);
+    gprof_no_xfer=true;Commands c(false,__builtin_LINE(),lazy || run_skip || gb_lazy);Descriptors &d=descriptors_stable(c,true);   // [ETERNAL gpucost] the dispatch has its own GPROF interval
 #ifdef DM_GAME_ETERNAL
     {VkCommandBuffer now=recording_slot().cmd;if(now!=c.command){static unsigned n=0;if(n++<8)xbg_logf("NVN dispatch: descriptors() ended the submission (cb %p -> %p); recording into the new one",(void*)c.command,(void*)now);c.command=now;full_barrier(c.command);}}
 #endif
