@@ -1761,6 +1761,7 @@ void pass_prof_end(VkCommandBuffer cmd,int line=0);
 // shaders and the begin (load / clear). An xfer that has a pass or a dispatch inside (builtin clear passes) is marked wrap=1 and left out of sums.
 int pass_prof_xfer_begin(VkCommandBuffer cmd,int line);void pass_prof_complete(VkCommandBuffer cmd,int index);
 bool gprof_no_xfer=false,gprof_clear_begin=false;
+namespace ppcull{void report(double f);}   // [ETERNAL gpucost] DM_GFX_PREPASS_CULL (defined before GsPassthru)
 namespace gprof{
 struct E{double us;int kind;std::string d;};std::vector<E> v;uint64_t frame=UINT64_MAX;double span=0;unsigned slots=0;
 inline void flush(){
@@ -2395,6 +2396,7 @@ void perf_frame(){
               qw+tb+fb_drains+pd,perf.draws?(qw+tb+fb_drains+pd)*f/double(perf.draws):0.0,q,qw,occ_drv?"-occ: one per pass epilogue":"stock: one per query end",qp,tb,double(drains::ts_top)/f,fb_drains,pd,gsync::rp_deps,passes,g1::ts);
      drains::ts_bottom=drains::ts_top=drains::q_end=drains::q_passes=0;}
     gsync::report(f);   // [ETERNAL gpu] NVN PERF gpu-sync
+    ppcull::report(f);   // [ETERNAL gpucost] NVN PERF prepass
     cthread::report(f);   // [ETERNAL nx2a] DM_GFX_COMPLETION_THREAD
     if(waitev::ops){xbg_logf("NVN PERF waitev per_frame ops=%.2f ready=%.2f waited=%.2f wait_ms=%.3f timeouts=%.2f retired=%.2f gpu_event_drains=%.2f (DM_NVN_WAIT_EVENT, bound %d ms)",waitev::ops/f,waitev::ready/f,waitev::waited/f,waitev::wait_ns/1e6/f,waitev::timeouts/f,waitev::retired/f,waitev::gpu_events/f,waitev::cap_ms);waitev::ops=waitev::ready=waitev::waited=waitev::timeouts=waitev::wait_ns=waitev::retired=waitev::gpu_events=0;}   // [ETERNAL cmp16]
     if(repfast::calls){xbg_logf("NVN PERF reports fast=%d per_frame resolves=%.1f written=%.1f pending_avg=%.1f epochs_avg=%.1f verify checks=%llu bad=%llu",repfast::mode(),repfast::calls/f,repfast::written/f,double(repfast::pending_sum)/double(repfast::calls),double(repfast::epochs_sum)/double(repfast::calls),(unsigned long long)repfast::checks,(unsigned long long)repfast::bad);repfast::calls=repfast::pending_sum=repfast::epochs_sum=repfast::written=0;}   // [ETERNAL cmp16]
@@ -10391,7 +10393,21 @@ inline bool gpu_begin(VkCommandBuffer cmd){
 }
 inline void gpu_end(VkCommandBuffer cmd){if(vkrec::on)vkrec::CmdCondEnd(reinterpret_cast<void*>(pend),cmd);else pend(cmd);}
 }
-struct GsPassthru{Shader *saved=nullptr;
+// [ETERNAL gpucost] DM_GFX_PREPASS_CULL (live, default 0): the counted depth pre-pass draws (no fragment shader) that run without their culling GS
+// (DM_GFX_GSCULL_BYPASS >= 2) lost the GS's triangle tests (back face, small triangle, frustum, Hi-Z, xbg_spirv_gscull.h). GPROF 06.11 (fast7):
+// these passes are 55-60% of the GPU frame (~4400 draws, ~4.7M indices). When such a draw's NVN cull mode is NONE (the GS culled instead),
+// 1 = rasterize it with back-face culling (the draw's own front face), 2 = front-face culling (only to check the winding convention: holes
+// everywhere = wrong one). Draws with a cull mode of their own are left alone. Risk: a two-sided surface in a depth-only draw loses its back
+// side in the pre-pass depth (holes seen from behind). Always counted: NVN PERF prepass (GS-dropped depth-only draws by NVN cull mode).
+namespace ppcull{
+int mode=-1;uint64_t draws=0,by_cull[4]{},forced=0,indices=0;
+inline int get(){if(mode<0)mode=int(std::clamp(ctl_num("DM_GFX_PREPASS_CULL",0),0ll,2ll));return mode;}
+void report(double f){if(!draws && mode<=0)return;
+    xbg_logf("NVN PERF prepass per_frame gs_dropped_depth_only=%.1f indices=%.0f cull none=%.1f front=%.1f back=%.1f both=%.1f forced=%.1f | DM_GFX_PREPASS_CULL=%d",
+             draws/f,indices/f,by_cull[0]/f,by_cull[1]/f,by_cull[2]/f,by_cull[3]/f,forced/f,get());
+    draws=indices=forced=0;for(auto &c:by_cull)c=0;}
+}
+struct GsPassthru{Shader *saved=nullptr;int cull_saved=-1;   // cull_saved: [ETERNAL gpucost] DM_GFX_PREPASS_CULL, restored with the GS
     GsPassthru(){if(gs_passthru_on<0){const char *e=getenv("DM_GFX_GS_PASSTHRU");gs_passthru_on=e?atoi(e)!=0:1;   /* default on since 28.10 (with MEMO_SIMG: heavy scenes 27.5 -> 34.8 fps, no holes seen) */xbg_logf("NVN GS pass-through DM_GFX_GS_PASSTHRU=%d",gs_passthru_on);}
         Shader *gs=state.shader[3];if(!gs_passthru_on || !gs || gs->gs_gate_slot<0 || capture.active)return;
         const NVNbufferRange r=state.ub[nvn_stage[3]][gs->gs_gate_slot];const uint64_t a=r.address+gs->gs_gate_offset;
@@ -10399,7 +10415,7 @@ struct GsPassthru{Shader *saved=nullptr;
         for(auto &w:pending_writebacks)if(xbg_wb_overlaps(a,4,w.addr,w.bytes)){++gs_passthru_kept;return;}
         uint32_t v;memcpy(&v,reinterpret_cast<const void*>(uintptr_t(a)),4);if(v==gs->gs_gate_value){++gs_passthru_kept;return;}
         saved=gs;state.shader[3]=nullptr;++gs_passthru_skipped;}
-    ~GsPassthru(){if(saved)state.shader[3]=saved;}};
+    ~GsPassthru(){if(saved)state.shader[3]=saved;if(cull_saved>=0)state.poly.cull=uint32_t(cull_saved)&3u;}};
 // A get_image inside descriptors() can end the submission (readback gpu_sync, arena flush); the slot's Descriptors are then
 // released (entry = null) and the command buffer is stale. Rebuild in the new slot until the build is stable (the second pass
 // finds the images ready). [ETERNAL: menu loads hit this constantly]
@@ -10633,7 +10649,9 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
             r.ibuf=indexed->ibuf;r.itype=indexed->itype;r.count=count;r.base_vertex=indexed->base_vertex;r.serial=stats.draws.load();r.frame=rec_now;r.instances=indexed->instances;r.base_instance=indexed->base_instance;r.dlo=uint32_t(dser);r.dhi=uint32_t(dser>>32);++gs_bypass_records;}
         // mode 3 also drops it from pre-pass draws with a fragment shader (alpha-tested: grates, stairs): the culling GSs copy their
         // varyings through unchanged (1899be72: in locations 2 / 3 -> out 2 / 3, position from gl_in), so the VS outputs feed the PS directly
-        if(gs_bypass_mode()>=2 && (!state.shader[4] || gs_bypass_mode()>=3) && !gs_passthru.saved){gs_passthru.saved=state.shader[3];state.shader[3]=nullptr;static uint64_t dropped=0;if(!(dropped&(dropped+1)))xbg_logf("NVN GS-cull bypass: depth-only pre-pass draws without the culling GS: %llu",(unsigned long long)dropped+1);++dropped;}}
+        if(gs_bypass_mode()>=2 && (!state.shader[4] || gs_bypass_mode()>=3) && !gs_passthru.saved){gs_passthru.saved=state.shader[3];state.shader[3]=nullptr;static uint64_t dropped=0;if(!(dropped&(dropped+1)))xbg_logf("NVN GS-cull bypass: depth-only pre-pass draws without the culling GS: %llu",(unsigned long long)dropped+1);++dropped;
+            if(!state.shader[4]){++ppcull::draws;ppcull::indices+=uint64_t(uint32_t(count))*std::max<uint32_t>(1,indexed->instances);++ppcull::by_cull[state.poly.cull&3u];   // [ETERNAL gpucost] DM_GFX_PREPASS_CULL
+                if(ppcull::get()>0 && state.poly.cull==0){gs_passthru.cull_saved=0;state.poly.cull=ppcull::get()==1?2u:1u;++ppcull::forced;}}}}
     if(draw_log_fp){fprintf(draw_log_fp,"DRAW %u ind=%d vs=%s ps=%s gs=%s count=%d inst=%u rt=",draw_log_n++,gi?(gi->count?2:1):0,state.shader[0]?state.shader[0]->key.c_str():"-",state.shader[4]?state.shader[4]->key.c_str():"-",state.shader[3]?state.shader[3]->key.c_str():"-",count,instances);
         for(int i=0;i<state.rt.n;i++)fprintf(draw_log_fp,"%llu:%#x ",state.rt.color[i]?(unsigned long long)state.rt.color[i]->serial:0ull,state.rt.color[i]?state.rt.color[i]->d.format:0);
         {const NVNbufferRange &u=state.ub[1][1];fprintf(draw_log_fp,"fs_c4=%#llx+%llu ",(unsigned long long)u.address,(unsigned long long)u.size);
@@ -12414,7 +12432,7 @@ const char *const keys[]={"DM_GFX_COND_RENDER","DM_GFX_MEMO_GEN","DM_GFX_MEMO_GE
     "DM_GFX_ZC_VIEWFAST",   // [ETERNAL nrec] S2.3
     "DM_GFX_BINDLESS_HEAP_GUARD",   // [ETERNAL nrec] S3.3
     "DM_GFX_BDA_CHECK",   // [ETERNAL nrec] BDA
-    "DM_GFX_GPUCTR","DM_GFX_GPUCTR_EXTRA","DM_GFX_GPUBENCH","DM_GFX_GPUBENCH_N","DM_GFX_GPUBENCH_REPS","DM_GFX_GPUBENCH_CANARY","DM_GFX_GPUCLK","DM_GFX_GPUCLK_CAL_MHZ_US"};   // [ETERNAL gpucost] read at every window end (gpuctr::report)
+    "DM_GFX_GPUCTR","DM_GFX_GPUCTR_EXTRA","DM_GFX_GPUBENCH","DM_GFX_GPUBENCH_N","DM_GFX_GPUBENCH_REPS","DM_GFX_GPUBENCH_CANARY","DM_GFX_GPUCLK","DM_GFX_GPUCLK_CAL_MHZ_US","DM_GFX_PREPASS_CULL"};   // [ETERNAL gpucost] read at every window end (gpuctr::report)
 constexpr size_t NK=sizeof keys/sizeof keys[0];std::string last[NK];std::atomic<bool> want_state{false};
 void loop(){
     pthread_setname_np(pthread_self(),"dm-ctl");long off=0;char line[1100];
@@ -12487,6 +12505,7 @@ void apply(){
         else if(!strcmp(k,"DM_GFX_FCACHE_VERIFY"))fcache::live_verify(n);
         else if(!strcmp(k,"DM_GFX_PIPE_WHY") || !strcmp(k,"DM_GFX_UBHIST") || !strcmp(k,"DM_GFX_NREC_UB_RING_MAX") || !strcmp(k,"DM_GFX_NREC_CENSUS") || !strcmp(k,"DM_GFX_VB_ONECALL") || !strcmp(k,"DM_GFX_ZC_ALIGN"))note=nrecdiag::live(k,n);   // [ETERNAL nrec] S0
         else if(!strcmp(k,"DM_GFX_BDA_CHECK")){bda::check=n!=0;bda::chk_told=0;}   // [ETERNAL nrec]
+        else if(!strcmp(k,"DM_GFX_PREPASS_CULL")){ppcull::mode=int(std::clamp(n,0ll,2ll));note=ppcull::mode==1?"applied (GS-dropped depth-only draws with cull NONE: back-face culling)":ppcull::mode==2?"applied (front-face culling: winding check only)":"applied (off)";}   // [ETERNAL gpucost]
         else if(!strncmp(k,"DM_GFX_GPUCLK",13))note="applied at the next PERF window end";   // [ETERNAL gpucost]
         else if(!strncmp(k,"DM_GFX_GPUBENCH",15))note="runs once at the next PERF window end for each new DM_GFX_GPUBENCH value (N / REPS / CANARY are read then)";   // [ETERNAL gpucost]
         else if(!strncmp(k,"DM_GFX_GPUCTR",13))note="applied at the next PERF window end (the first window after a change only takes the baseline)";   // [ETERNAL gpucost]
