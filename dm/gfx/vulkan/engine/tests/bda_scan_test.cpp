@@ -14,7 +14,8 @@ enum { XBG_SOURCE_STORAGE_UBO = 11 };
 #include <fstream>
 #include <vector>
 int main(int argc, char **argv) {
-    if (argc < 2) { printf("usage: bda_scan_test <dir with .xgs>\n"); return 2; }
+    if (argc < 2) { printf("usage: bda_scan_test <dir with .xgs> [dump dir: guarded rewrites of modules with atomics, for spirv-val]\n"); return 2; }
+    size_t dumped = 0;
     size_t files = 0, with = 0, conv = 0, miss = 0, extra = 0, mism_files = 0, written = 0;
     for (auto &e : std::filesystem::directory_iterator(argv[1])) {
         if (e.path().extension() != ".xgs") continue; std::ifstream f(e.path(), std::ios::binary); std::vector<uint8_t> b((std::istreambuf_iterator<char>(f)), {});
@@ -28,10 +29,12 @@ int main(int argc, char **argv) {
             if (!k) continue; std::vector<uint32_t> sc, wr; xbg_spirv_bda_scan(out.data(), out.size(), sc, wr);
             std::sort(cv.begin(), cv.end()); std::sort(sc.begin(), sc.end());
             if (mode == 1) { conv += cv.size(); written += wr.size(); }
+            if (argc >= 3 && mode >= 1) { bool atom = false; for (size_t i = 5; i < w.size();) { const uint32_t op = w[i] & 0xffff, c = w[i] >> 16; if (op >= 227 && op <= 242) { atom = true; break; } if (!c) break; i += c; }   // [nrec6] the guarded-atomic fix
+                if (atom) { std::string p = std::string(argv[2]) + "/" + e.path().stem().string() + ".m" + char('0' + mode) + ".spv"; std::ofstream o(p, std::ios::binary); o.write(reinterpret_cast<const char*>(out.data()), std::streamsize(out.size() * 4)); ++dumped; } }
             if (cv != sc) { ++mism_files; for (uint32_t x : cv) if (!std::count(sc.begin(), sc.end(), x)) ++miss; for (uint32_t x : sc) if (!std::count(cv.begin(), cv.end(), x)) ++extra;
                 static int told = 0; if (told++ < 10) { printf("MISMATCH %s mode=%d converted:", e.path().filename().string().c_str(), mode); for (uint32_t x : cv) printf(" %u", x); printf(" scanned:"); for (uint32_t x : sc) printf(" %u", x); printf("\n"); } }
         }
     }
-    printf("bda_scan_test: %zu bundles, %zu with source-11 SSBOs, %zu bindings converted (mode 1), %zu written; mismatching rewrites %zu (missed %zu, extra %zu)\n", files, with, conv, written, mism_files, miss, extra);
+    printf("bda_scan_test: %zu bundles, %zu with source-11 SSBOs, %zu bindings converted (mode 1), %zu written; mismatching rewrites %zu (missed %zu, extra %zu); dumped %zu\n", files, with, conv, written, mism_files, miss, extra, dumped);
     return mism_files ? 1 : 0;
 }

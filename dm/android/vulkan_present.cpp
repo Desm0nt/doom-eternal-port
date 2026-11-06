@@ -469,7 +469,8 @@ extern "C" { int dm_vk_push_desc=0,dm_vk_push_max=0; }   // [P5] VK_KHR_push_des
 extern "C" { int dm_vk_unused_pending=0; }   // [ETERNAL nx2a] descriptorBindingUpdateUnusedWhilePending enabled (only with DM_GFX_PARTS: the bindless mirror is written while earlier parts of its slot run)   // [ETERNAL gpu-sync] VK_EXT_conditional_rendering enabled (only when DM_GFX_COND_RENDER=1; read by the Vulkan engine)
 extern "C" { int dm_vk_bda=0; }   // [ETERNAL] bufferDeviceAddress enabled (VK_KHR_buffer_device_address / core 1.2; only when DM_GFX_BDA=1; read by the Vulkan engine's namespace bda)
 extern "C" { int dm_vk_desc_buf=0; }   // [ETERNAL descbuf] S4: VK_EXT_descriptor_buffer enabled (only with DM_GFX_DESC_BUF>0; 2 = bufferDeviceAddress enabled for it, not by DM_GFX_BDA; the engine's namespace descbuf)
-extern "C" { int dm_vk_dynall=0; }   // [ETERNAL nrec] S1: VK_EXT_extended_dynamic_state 1/2/3 + VK_EXT_vertex_input_dynamic_state enabled (only with DM_GFX_PIPE_SHADERS>0; the engine's namespace dynall)
+extern "C" { int dm_vk_dynall=0; }
+extern "C" { int dm_vk_nested=0; }   // [ETERNAL nrec6] S6: VK_EXT_nested_command_buffer enabled (only with DM_GFX_NREC>0 at boot): render passes take inline commands and nrec's secondaries together   // [ETERNAL nrec] S1: VK_EXT_extended_dynamic_state 1/2/3 + VK_EXT_vertex_input_dynamic_state enabled (only with DM_GFX_PIPE_SHADERS>0; the engine's namespace dynall)
 extern "C" { int dm_vk_dmabuf=0; }   // [ETERNAL zcfix] VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf enabled (only when DM_GFX_ZC_EXPORT=1; the engine's zc::xport)
 namespace rcas {
 const uint32_t code[]={
@@ -668,6 +669,14 @@ extern "C" unsigned dm_helper_mask(void){return helper_mask_impl();}   // [ETERN
 static std::atomic<int> record_tid{0};
 extern "C" void dm_record_thread_register(int tid){record_tid.store(tid,std::memory_order_relaxed);}
 extern "C" int dm_record_tid(void){return record_tid.load(std::memory_order_relaxed);}
+// [ETERNAL nrec6] S7.2: a game thread that records nrec secondaries (xbg_game.cpp nrec::tl, once per thread). DM_PIN_REC=1: it is placed on the non-little cores
+// minus the translator's pin (X4 / A720s: these threads now do the draw encoding nvn-translate did); DM_PIN_REC_MASK=<hex>: that mask. Default: nothing changes
+// (the ADPF session already takes the busiest threads, which these become). Logged once per thread.
+extern "C" void dm_nrec_thread_place(void){
+    static const int on=[]{const char *e=getenv("DM_PIN_REC");return e && atoi(e)>0?1:0;}();static const unsigned forced=[]{const char *e=getenv("DM_PIN_REC_MASK");unsigned v=0;if(e && *e && sscanf(e,"%x",&v)==1)return v;return 0u;}();
+    if(!on && !forced)return;pin_classes();unsigned m=forced?forced:((pin_top_mask|pin_mid_mask)&~pin_mask);if(!m)m=pin_top_mask|pin_mid_mask;if(!m)return;
+    cpu_set_t set;CPU_ZERO(&set);for(int c=0;c<32;c++)if(m>>c&1)CPU_SET(c,&set);const int r=sched_setaffinity(0,sizeof set,&set);
+    __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN pin nrec recording thread %d -> mask %x (%s)%s",int(gettid()),m,forced?"DM_PIN_REC_MASK":"non-little minus the translator",r?" FAILED":"");}
 extern "C" void dm_android_vk_set_window(ANativeWindow *window){if(window)ANativeWindow_acquire(window);{std::lock_guard<std::mutex> l(window_mutex);if(desired)ANativeWindow_release(desired);desired=window;++generation;}window_cv.notify_all();}
 extern "C" int dm_android_vk_has_window(){return has_window(nullptr);}
 extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t bytes){
@@ -816,6 +825,18 @@ extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t byte
         __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","dynall (DM_GFX_PIPE_SHADERS=%s): eds1 listed=%d feature=%u eds2 listed=%d feature=%u eds3 listed=%d polygon=%u clamp=%u a2c=%u blend_en=%u blend_eq=%u wmask=%u vertex_input listed=%d feature=%u -> %s",
             ps,int(h1),unsigned(f1.extendedDynamicState),int(h2),unsigned(f2s.extendedDynamicState2),int(h3),unsigned(f3.extendedDynamicState3PolygonMode),unsigned(f3.extendedDynamicState3DepthClampEnable),unsigned(f3.extendedDynamicState3AlphaToCoverageEnable),
             unsigned(f3.extendedDynamicState3ColorBlendEnable),unsigned(f3.extendedDynamicState3ColorBlendEquation),unsigned(f3.extendedDynamicState3ColorWriteMask),int(hv),unsigned(fv.vertexInputDynamicState),dm_vk_dynall?"enabled":"off (pipelines as before)");
+    }
+    // [ETERNAL nrec6] S6 (DM_GFX_NREC>0 at boot): VK_EXT_nested_command_buffer, for VK_SUBPASS_CONTENTS_INLINE_AND_SECONDARY_COMMAND_BUFFERS_EXT (the engine's
+    // inline draws and nrec's secondary command buffers in one render pass instance, xbg_game.cpp namespace nrec). Off unless asked for: the device as before.
+    VkPhysicalDeviceNestedCommandBufferFeaturesEXT nest_on{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NESTED_COMMAND_BUFFER_FEATURES_EXT};
+    if(const char *ne=getenv("DM_GFX_NREC");ne && atoi(ne)>0){
+        bool has=false;for(auto &x:available)if(!strcmp(x.extensionName,VK_EXT_NESTED_COMMAND_BUFFER_EXTENSION_NAME))has=true;
+        VkPhysicalDeviceNestedCommandBufferFeaturesEXT fn{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NESTED_COMMAND_BUFFER_FEATURES_EXT};
+        if(has){VkPhysicalDeviceFeatures2 q2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};q2.pNext=&fn;vkGetPhysicalDeviceFeatures2(physical,&q2);}
+        if(has && fn.nestedCommandBuffer && fn.nestedCommandBufferRendering){dext.push_back(VK_EXT_NESTED_COMMAND_BUFFER_EXTENSION_NAME);nest_on.nestedCommandBuffer=VK_TRUE;nest_on.nestedCommandBufferRendering=VK_TRUE;
+            nest_on.pNext=draw.pNext;draw.pNext=&nest_on;dm_vk_nested=1;}
+        __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","nrec (DM_GFX_NREC=%s): VK_EXT_nested_command_buffer listed=%d nested=%u rendering=%u simultaneous=%u inheritedQueries=%u -> %s",ne,int(has),unsigned(fn.nestedCommandBuffer),
+            unsigned(fn.nestedCommandBufferRendering),unsigned(fn.nestedCommandBufferSimultaneousUse),unsigned(features.features.inheritedQueries),dm_vk_nested?"enabled":"off (nrec refuses)");
     }
     // [ETERNAL] id Tech 7 shaders index the whole texture / sampler pools: the engine mirrors them in update-after-bind descriptor
     // arrays (xbg_game.cpp namespace bindless). Only the features it uses are enabled; it logs and skips such shaders without them.
