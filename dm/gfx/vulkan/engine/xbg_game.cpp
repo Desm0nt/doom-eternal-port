@@ -180,11 +180,11 @@ long long ctl_num(const char *k,long long d){std::string v;return ctl_env(k,v) &
 namespace g1{
 int ts=-1;bool tail=false,tail_gap=false,tail_broken=false,scissor1=false,diag_off=false;uint64_t ts_derived=0,ts_top=0,tail_draws=0,tail_gap_draws=0,rep_epoch=UINT64_MAX,last_raw=0;
 void config(){if(ts>=0)return;ts=int(std::clamp(ctl_num("DM_GFX_SAMPLES_TS",1),0ll,2ll));tail=ctl_num("DM_GFX_OCC_TAIL",0)!=0;scissor1=ctl_num("DM_GFX_PROBE_SCISSOR1",0)!=0;diag_off=ctl_num("DM_GFX_DIAG",1)==0;
-    xbg_logf("NVN g1: DM_GFX_SAMPLES_TS=%d (samples report timestamp: 1 bottom of pipe, 0 from the slot's span on the CPU, 2 top of pipe) DM_GFX_OCC_TAIL=%d DM_GFX_PROBE_SCISSOR1=%d DM_GFX_DIAG=%d",ts,int(tail),int(scissor1),int(!diag_off));}
+    xbg_logf("NVN g1: DM_GFX_SAMPLES_TS=%d (samples report timestamp: 1 bottom of pipe, 0 from the slot's span on the CPU, 2 top of pipe) DM_GFX_OCC_TAIL=%d DM_GFX_PROBE_SCISSOR1=%d DM_GFX_DIAG=%d",ts,int(tail),int(scissor1),int(!diag_off));
     // [ETERNAL gpucost] a counted draw is drained by its query end (stock Turnip) AND by its samples report's bottom-of-pipe timestamp (ts 1): only both off removes the drain
     {const char *drv=getenv("DM_VK_DRIVER");const bool occ_drv=drv && strstr(drv,"-occ");
      xbg_logf("NVN g1: per counted draw drains: query end %s, samples timestamp %s -> %s (docs/GPUCOST_2026-11-05.md: DM_VK_DRIVER=turnip27-occ3 + DM_GFX_SAMPLES_TS=0)",
-              occ_drv?"none (-occ driver)":"WFI (stock driver)",ts==1?"WFI (bottom of pipe)":"none",occ_drv && ts!=1?"drain-free":"still drained");}
+              occ_drv?"none (-occ driver)":"WFI (stock driver)",ts==1?"WFI (bottom of pipe)":"none",occ_drv && ts!=1?"drain-free":"still drained");}}
 inline bool diag_on(){config();return !diag_off;}
 }
 #include "xbg_gpuctr.h"   // [ETERNAL gpucost] DM_GFX_GPUCTR: KGSL hardware perf counters, NVN PERF gpuctr (DCVS-proof GPU cycles)
