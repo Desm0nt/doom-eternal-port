@@ -259,6 +259,14 @@ size_t xbg_spirv_bda_rewrite(const uint32_t *words, size_t count, const uint32_t
                 if (g != guard_in.end() && words[i + 1] == uint_t) { const uint32_t v = fresh(); emit({OpLoad, uint_t, v, words[i + 3], MemAligned, 4}); emit({OpSelect, uint_t, words[i + 2], g->second, v, uint_0}); }
                 else emit({OpLoad, words[i + 1], words[i + 2], words[i + 3], MemAligned, 4});
                 i += c; continue; } }
+            // [ETERNAL nrec6] a guarded out-of-range ATOMIC (it runs on the scratch word) returns what an out-of-range load returns, 0, and a compare-exchange
+            // returns its comparator (= "it swapped"). Before, the shader read 0 there (the load's OpSelect) but the atomic returned the scratch word: a CAS loop
+            // emulating a 16-bit store (compute b5534bdbcd262596: v = s6[i]; while (CAS(&s6[i], v, insert(v, x)) != v) ...) saw 0 != scratch after the first
+            // out-of-range invocation wrote it and spun forever: the lobby GPU hang of fast2 (work/logs/fast2-stage2-crash.log, docs E17).
+            if ((op == OpAtomicLoad || (op >= OpAtomicExchange && op <= OpAtomicXor)) && c >= 4 && words[i + 1] == uint_t) { auto g = guard_in.find(words[i + 3]);
+                if (g != guard_in.end()) { const uint32_t r = fresh(); const size_t at = out.size(); out.insert(out.end(), words + i, words + i + c); out[at + 2] = r;
+                    const bool cas = (op == OpAtomicExchange + 1 || op == OpAtomicExchange + 2) && c >= 9;   // OpAtomicCompareExchange(Weak): ... value, comparator
+                    emit({OpSelect, uint_t, words[i + 2], g->second, r, cas ? words[i + 8] : uint_0}); i += c; continue; } }
             if (op == OpPhi && c >= 5 && !last_label.empty()) {   // [ETERNAL zcfix] a predecessor that was split ends in its last continuation block
                 const size_t at = out.size(); out.insert(out.end(), words + i, words + i + c);
                 for (uint32_t k = 4; k < c; k += 2) { auto l = last_label.find(out[at + k]); if (l != last_label.end()) out[at + k] = l->second; }
