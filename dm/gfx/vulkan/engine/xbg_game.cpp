@@ -12055,6 +12055,9 @@ extern "C" int xbg_game_initialize(const xbg_game_config *c,char *error,size_t b
     // 沿用宿主保证初始化/关闭时没有活跃等待者的前提；不引入重置通知或新会话世代。
     // Retain the host's quiescent initialize/shutdown requirement; do not add reset notifications or session generations.
     fold_completion_wait_stats();completion_wait_enabled=completion_wait_default;
+#ifdef DM_GAME_ETERNAL
+    {const char *we=getenv("DM_NVN_WAIT_EVENT");if(!we || atoi(we)!=0){waitev::on=true;completion_wait_enabled=true;xbg_logf("NVN wait-event: on from boot (Eternal default; DM_NVN_WAIT_EVENT=0 = off): DM_GFX_COMPLETION_WAIT on, lock-free event filter on");}}   // [ETERNAL cmp16]
+#endif
     if(const char *mode=getenv("DM_GFX_COMPLETION_WAIT")){if(!strcmp(mode,"0"))completion_wait_enabled=false;else if(!strcmp(mode,"1"))completion_wait_enabled=true;}
     {std::string dir=c->shader_directory?c->shader_directory:"";size_t cut=dir.find_last_of('/');FILE *m=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-legacy-waitall").c_str(),"rb");if(m){legacy_waitall=fgetc(m)=='1';fclose(m);}}
     cfg=*c;xbg_logf("NVN completion_wait enabled=%d legacy_waitall=%d",int(completion_wait_enabled),int(legacy_waitall));vkGetPhysicalDeviceProperties(cfg.physical,&properties);vkGetPhysicalDeviceMemoryProperties(cfg.physical,&memories);{char line[512];int at=snprintf(line,sizeof line,"NVN caps memory types");for(uint32_t i=0;i<memories.memoryTypeCount && at<int(sizeof line)-24;i++)at+=snprintf(line+at,sizeof line-at," %u:%#x/h%u",i,unsigned(memories.memoryTypes[i].propertyFlags),memories.memoryTypes[i].heapIndex);xbg_logf("%s",line);}

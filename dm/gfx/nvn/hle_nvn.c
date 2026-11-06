@@ -737,6 +737,16 @@ static void gw_report(void) {
 }
 static int x_wait_sub(uint64_t sub, uint64_t timeout);
 static int x_sub_translated(uint64_t sub);   // [ETERNAL cmp16] 1 = submit `sub` is translated (DM_NVN_SYNC_XWAIT)
+// [ETERNAL cmp16] defaults since device run 2: Eternal 1 (with AHEAD=4 GetQueryResult's nvnSyncWait(inf) on the previous frame's queries found
+// them untranslated 4-17 times a frame and got TIMEOUT at once = "not visible" for lights; with 1 one wait a frame, ~35 ms on that game thread,
+// same fps). Other games 0.
+#ifdef DM_GAME_ETERNAL
+#define DM_NVN_SYNC_XWAIT_DEFAULT 1
+#define DM_NVN_WAIT_EVENT_DEFAULT 1
+#else
+#define DM_NVN_SYNC_XWAIT_DEFAULT 0
+#define DM_NVN_WAIT_EVENT_DEFAULT 0
+#endif
 #ifndef __OHOS__
 // [Android] Fence of the last present (p0) and of the one before (p1), set in nvnQueuePresentTexture. A SyncWait target is
 // classed by frame age: 0 = <= p1 (two+ frames old), 1 = (p1, p0] (the frame just presented), 2 = > p0 (frame being built).
@@ -787,7 +797,7 @@ NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
     // Counted in NVN PERF pace (sx_calls / sx_ms / sx_timeouts / untranslated: waits that found the target untranslated, with or without the switch).
     { static int sx = -1; static uint64_t sx_cap, sx_gen; const uint64_t cg = dm_ctl_gen ? dm_ctl_gen() : 0;
       if (sx < 0 || cg != sx_gen) { sx_gen = cg; char b1[32], b2[32]; const char *e = ctl_getenv("DM_NVN_SYNC_XWAIT", b1, sizeof b1), *m = ctl_getenv("DM_NVN_SYNC_XWAIT_MS", b2, sizeof b2);
-          const int nv = e ? atoi(e) : 0; const uint64_t nc = (uint64_t)(m ? atoi(m) : 100) * 1000000ull;
+          const int nv = e ? atoi(e) : DM_NVN_SYNC_XWAIT_DEFAULT; const uint64_t nc = (uint64_t)(m ? atoi(m) : 100) * 1000000ull;
           if (sx < 0 || nv != sx || nc != sx_cap) LOG("[nvn] DM_NVN_SYNC_XWAIT=%d (cap %llu ms)", nv, (unsigned long long)(nc / 1000000)); sx = nv; sx_cap = nc; }
       if (timeout && !x_sub_translated(o->fence)) { atomic_fetch_add(&g_pace_ctr[PC_SX_UNTR], 1);
           if (sx) { const uint64_t t0 = now_ns(), cap = timeout < sx_cap ? timeout : sx_cap; atomic_fetch_add(&g_pace_ctr[PC_SX_CALLS], 1);
@@ -1043,7 +1053,7 @@ static void *rec(NVNcommandBuffer *c, uint32_t op, size_t payload) {
 // a ~20 ms translator gap per frame, AHEAD=4 removes the gap (flicker of lights / shadows / the weapon on the device, 2026-11-06).
 NVN(nvnCommandBufferWaitEvent, void, NVNcommandBuffer *c, const NVNevent *e, NVNeventWaitMode m, uint32_t v) {
     static int on = -1; static uint64_t gen; const uint64_t cg = dm_ctl_gen ? dm_ctl_gen() : 0;
-    if (on < 0 || cg != gen) { gen = cg; char b[16]; const char *x = ctl_getenv("DM_NVN_WAIT_EVENT", b, sizeof b); const int nv = x ? atoi(x) : 0; if (on != nv) LOG("[nvn] DM_NVN_WAIT_EVENT=%d (command-buffer event waits %s)", nv, nv ? "replayed" : "ignored"); on = nv; }
+    if (on < 0 || cg != gen) { gen = cg; char b[16]; const char *x = ctl_getenv("DM_NVN_WAIT_EVENT", b, sizeof b); const int nv = x ? atoi(x) : DM_NVN_WAIT_EVENT_DEFAULT; if (on != nv) LOG("[nvn] DM_NVN_WAIT_EVENT=%d (command-buffer event waits %s)", nv, nv ? "replayed" : "ignored"); on = nv; }
     if (!on || !e) return;
     const ev_t *ev = (const ev_t *)e; *REC(c, OP_X_WAIT_EVENT, xbg_wait_event) = (xbg_wait_event){(uint64_t)(uintptr_t)ev->val, (uint32_t)m, v};
 }
@@ -1593,7 +1603,10 @@ extern uint64_t g_t0_ns;   // 宿主进程起点（main.c；UIMSG 时间戳同�
 // [ETERNAL] DM_NVN_AHEAD=3 (one frame of GPU run-ahead, bounded 50 ms) is the default since the owner's 2026-11-03 test: the white one-frame
 // flashes on walls (the game rewriting per-frame uniform rings the zero-copy GPU still reads) nearly vanished, waits ~0 ms per acquire.
 #ifdef DM_GAME_ETERNAL
-#define DM_NVN_AHEAD_DEFAULT 3
+// [ETERNAL cmp16] default 4 since device run 2 (2026-11-06, fast5, ~6150 draws): AHEAD=3 11.2-11.4 fps (the game sat ~50 ms in every acquire),
+// AHEAD=4 + WAIT_EVENT + SYNC_XWAIT 12.8-13.2 fps with only rare flashes left (run 1's heavy flicker was mostly the BDA atomic-loop bug).
+// DM_NVN_AHEAD=3 restores the old pacing.
+#define DM_NVN_AHEAD_DEFAULT 4
 #define DM_NVN_AHEAD_MS_DEFAULT 50
 #else
 #define DM_NVN_AHEAD_DEFAULT 0
