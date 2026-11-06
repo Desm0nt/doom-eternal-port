@@ -26,6 +26,7 @@
 // executed / fallen back by reason, front_us per native draw, verify checks / bad.
 #pragma once
 #include <shared_mutex>
+extern "C" void dm_nrec_thread_place(void) __attribute__((weak));   // [ETERNAL nrec6] S7.2 (vulkan_present.cpp): DM_PIN_REC / DM_PIN_REC_MASK
 
 namespace nrec {
 // ---- switches ----
@@ -140,7 +141,7 @@ bool ring_alloc(Ring &r, VkDeviceSize n, VkDeviceSize align, VkBufferUsageFlags 
 struct Gen { uint64_t frame = UINT64_MAX; VkCommandPool pool = VK_NULL_HANDLE; std::vector<VkCommandBuffer> cbs; size_t used = 0; Ring desc, data; };
 struct TL { unsigned id = 0; Gen g[NG]; State rs; };
 std::atomic<unsigned> tl_ids{0};
-TL &tl() { thread_local TL *t = nullptr; if (!t) { t = new TL; t->id = tl_ids.fetch_add(1) & 7; } return *t; }
+TL &tl() { thread_local TL *t = nullptr; if (!t) { t = new TL; t->id = tl_ids.fetch_add(1) & 7; if (dm_nrec_thread_place) dm_nrec_thread_place(); } return *t; }   // S7.2: DM_PIN_REC (vulkan_present.cpp)
 Gen &gen_for(TL &t, uint64_t frame) { Gen &g = t.g[frame % NG];
     if (g.frame != frame) {   // reused after NG frames: the GPU finished it long ago (a block older than 6 frames is never executed)
         if (g.pool) vkResetCommandPool(cfg.device, g.pool, 0); g.used = 0; g.desc.cur = 0; g.desc.used = 0; g.data.cur = 0; g.data.used = 0; g.frame = frame; }

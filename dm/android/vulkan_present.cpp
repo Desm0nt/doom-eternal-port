@@ -669,6 +669,14 @@ extern "C" unsigned dm_helper_mask(void){return helper_mask_impl();}   // [ETERN
 static std::atomic<int> record_tid{0};
 extern "C" void dm_record_thread_register(int tid){record_tid.store(tid,std::memory_order_relaxed);}
 extern "C" int dm_record_tid(void){return record_tid.load(std::memory_order_relaxed);}
+// [ETERNAL nrec6] S7.2: a game thread that records nrec secondaries (xbg_game.cpp nrec::tl, once per thread). DM_PIN_REC=1: it is placed on the non-little cores
+// minus the translator's pin (X4 / A720s: these threads now do the draw encoding nvn-translate did); DM_PIN_REC_MASK=<hex>: that mask. Default: nothing changes
+// (the ADPF session already takes the busiest threads, which these become). Logged once per thread.
+extern "C" void dm_nrec_thread_place(void){
+    static const int on=[]{const char *e=getenv("DM_PIN_REC");return e && atoi(e)>0?1:0;}();static const unsigned forced=[]{const char *e=getenv("DM_PIN_REC_MASK");unsigned v=0;if(e && *e && sscanf(e,"%x",&v)==1)return v;return 0u;}();
+    if(!on && !forced)return;pin_classes();unsigned m=forced?forced:((pin_top_mask|pin_mid_mask)&~pin_mask);if(!m)m=pin_top_mask|pin_mid_mask;if(!m)return;
+    cpu_set_t set;CPU_ZERO(&set);for(int c=0;c<32;c++)if(m>>c&1)CPU_SET(c,&set);const int r=sched_setaffinity(0,sizeof set,&set);
+    __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN pin nrec recording thread %d -> mask %x (%s)%s",int(gettid()),m,forced?"DM_PIN_REC_MASK":"non-little minus the translator",r?" FAILED":"");}
 extern "C" void dm_android_vk_set_window(ANativeWindow *window){if(window)ANativeWindow_acquire(window);{std::lock_guard<std::mutex> l(window_mutex);if(desired)ANativeWindow_release(desired);desired=window;++generation;}window_cv.notify_all();}
 extern "C" int dm_android_vk_has_window(){return has_window(nullptr);}
 extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t bytes){
