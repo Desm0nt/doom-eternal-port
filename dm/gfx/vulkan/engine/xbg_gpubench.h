@@ -33,6 +33,10 @@
 //   barrier    pass + a full ALL_COMMANDS memory barrier between the passes (per pass)
 //   dyn_cc     dyn with the UBO in HOST_CACHED | COHERENT memory (type 6 = 0xf, the arenas' type: IO-coherent GPU reads); dyn / ib use an uncached type
 //   ib_cc      ib with the index buffer in that cached-coherent memory
+//   geo        1176-index draws (14 x 14 grid, 392 triangles, half back-facing and culled), vec4 float position stride 16, every draw its own mesh
+//              copy (1024 copies: cold fetch like the game's pre-pass), uncached memory; geo_cc: cached-coherent (the zero-copy pools' type 6);
+//              geo_dl: device-local (no host access); geo_w64: stride 64 (only 16 bytes used, like an interleaved vertex); geo_q: geo_cc + dynamic
+//              rebind + occlusion query per draw (the pre-pass with DM_GFX_SAMPLES_TS=0); geo_qts: + the bottom-of-pipe timestamp (TS=1)
 namespace gpubench {
 #include "xbg_gpubench_spv.h"
 struct Res{
@@ -41,7 +45,10 @@ struct Res{
     VkDescriptorSetLayout dsl{},csl{};VkPipelineLayout pl{},cpl{};VkDescriptorPool dp{};VkDescriptorSet set{},cset{},set_cc{};
     VkShaderModule vs{},fs{},cs{};VkPipeline p_d{},p_d2{},p_c{},p_cs{};VkQueryPool tsq{},occ{},tsn{};VkCommandPool pool{};VkCommandBuffer cb{};VkFence fence{};
     uint32_t align=256,n=0;
+    // [ETERNAL gpucost] geometry cases: vertex buffers 0 uncached stride 16, 1 cached-coherent 16, 2 device-local 16, 3 uncached stride 64; index buffers 0 / 1 / 2
+    VkShaderModule gvs{};VkPipeline p_g16{},p_g64{};VkBuffer vb[4]{},ib3[3]{},stage{};VkDeviceMemory vbm[4]{},ibm[3]{},stagem{};bool uploaded=false;uint32_t type_dl=0;
 } R;
+constexpr uint32_t GEO_G=14,GEO_VERTS=(GEO_G+1)*(GEO_G+1),GEO_IDX=GEO_G*GEO_G*6,GEO_COPIES=1024;   // 1176 indices (392 triangles, half back-facing) per draw, a fresh copy per draw
 uint64_t last_run=0;
 constexpr uint32_t W=512,H=512,UBO_SLOTS=256;
 #define GB_OK(x) do{VkResult r_=(x);if(r_!=VK_SUCCESS){xbg_logf("NVN gpubench: %s failed: %d (benchmark off)",#x,int(r_));R.bad=true;return false;}}while(0)
@@ -90,6 +97,44 @@ inline bool gfx_pipe(VkPipeline &p,VkRenderPass rp,bool tex,VkCompareOp cmp){
     VkGraphicsPipelineCreateInfo gc{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};gc.stageCount=tex?2:1;gc.pStages=st;gc.pVertexInputState=&vi;gc.pInputAssemblyState=&ia;gc.pViewportState=&vs;
     gc.pRasterizationState=&rs;gc.pMultisampleState=&ms;gc.pDepthStencilState=&ds;gc.pColorBlendState=&cb;gc.layout=R.pl;gc.renderPass=rp;gc.subpass=0;
     GB_OK(vkCreateGraphicsPipelines(cfg.device,VK_NULL_HANDLE,1,&gc,nullptr,&p));return true;}
+// mode 0 uncached host-coherent, 1 cached-coherent (the zero-copy pools' type), 2 device-local (filled from a staging copy at the first round)
+inline bool geo_buffer(VkBuffer &b,VkDeviceMemory &m,VkDeviceSize n,VkBufferUsageFlags u,int mode){
+    if(mode<2)return buffer(b,m,n,u,mode==1);
+    VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bc.size=n;bc.usage=u|VK_BUFFER_USAGE_TRANSFER_DST_BIT;bc.sharingMode=VK_SHARING_MODE_EXCLUSIVE;GB_OK(vkCreateBuffer(cfg.device,&bc,nullptr,&b));
+    VkMemoryRequirements r;vkGetBufferMemoryRequirements(cfg.device,b,&r);VkMemoryAllocateInfo a{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};a.allocationSize=r.size;
+    a.memoryTypeIndex=UINT32_MAX;for(uint32_t i=0;i<memories.memoryTypeCount && a.memoryTypeIndex==UINT32_MAX;i++)if((r.memoryTypeBits>>i&1) && memories.memoryTypes[i].propertyFlags==VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)a.memoryTypeIndex=i;
+    if(a.memoryTypeIndex==UINT32_MAX)a.memoryTypeIndex=memory_type(r.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);R.type_dl=a.memoryTypeIndex;
+    GB_OK(vkAllocateMemory(cfg.device,&a,nullptr,&m));GB_OK(vkBindBufferMemory(cfg.device,b,m,0));return true;}
+// vertices: GEO_COPIES copies of a (G+1)^2 grid (x / G, y / G, tiny z per copy, 1) at `stride`; indices: per quad two triangles, quad rows alternate
+// the winding (odd rows back-facing, culled), replicated per copy so every draw reads its own memory
+inline void geo_fill_vb(uint8_t *dst,uint32_t stride){for(uint32_t c=0;c<GEO_COPIES;c++)for(uint32_t y=0;y<=GEO_G;y++)for(uint32_t x=0;x<=GEO_G;x++){
+    float *v=reinterpret_cast<float*>(dst+(size_t(c)*GEO_VERTS+y*(GEO_G+1)+x)*stride);v[0]=float(x)/GEO_G;v[1]=float(y)/GEO_G;v[2]=float(c&15)*1e-5f;v[3]=1;}}
+inline void geo_fill_ib(uint16_t *dst){for(uint32_t c=0;c<GEO_COPIES;c++){uint16_t *o=dst+size_t(c)*GEO_IDX;
+    for(uint32_t y=0;y<GEO_G;y++)for(uint32_t x=0;x<GEO_G;x++){const uint16_t a=uint16_t(y*(GEO_G+1)+x),b=uint16_t(a+1),cc=uint16_t(a+GEO_G+1),d=uint16_t(cc+1);
+        if(!(y&1)){*o++=a;*o++=b;*o++=d;*o++=a;*o++=d;*o++=cc;}else{*o++=a;*o++=d;*o++=b;*o++=a;*o++=cc;*o++=d;}}}}
+inline bool geo_make(){
+    const VkDeviceSize vb16=VkDeviceSize(GEO_COPIES)*GEO_VERTS*16,vb64=vb16*4,ibn=VkDeviceSize(GEO_COPIES)*GEO_IDX*2;
+    for(int k=0;k<3;k++)if(!geo_buffer(R.vb[k],R.vbm[k],vb16,VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,k) || !geo_buffer(R.ib3[k],R.ibm[k],ibn,VK_BUFFER_USAGE_INDEX_BUFFER_BIT,k))return false;
+    if(!geo_buffer(R.vb[3],R.vbm[3],vb64,VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,0))return false;
+    if(!buffer(R.stage,R.stagem,vb16+ibn,VK_BUFFER_USAGE_TRANSFER_SRC_BIT))return false;
+    auto fill=[&](VkDeviceMemory m,bool vbuf,uint32_t stride)->bool{void *p=nullptr;GB_OK(vkMapMemory(cfg.device,m,0,VK_WHOLE_SIZE,0,&p));if(vbuf)geo_fill_vb(static_cast<uint8_t*>(p),stride);else geo_fill_ib(static_cast<uint16_t*>(p));vkUnmapMemory(cfg.device,m);return true;};
+    if(!fill(R.vbm[0],true,16) || !fill(R.vbm[1],true,16) || !fill(R.vbm[3],true,64) || !fill(R.ibm[0],false,0) || !fill(R.ibm[1],false,0))return false;
+    {void *p=nullptr;GB_OK(vkMapMemory(cfg.device,R.stagem,0,VK_WHOLE_SIZE,0,&p));geo_fill_vb(static_cast<uint8_t*>(p),16);geo_fill_ib(reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(p)+vb16));vkUnmapMemory(cfg.device,R.stagem);}
+    if(!module(R.gvs,xbg_gpubench_geo_vs,sizeof xbg_gpubench_geo_vs))return false;
+    for(uint32_t stride:{16u,64u}){
+        VkPipelineShaderStageCreateInfo st{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};st.stage=VK_SHADER_STAGE_VERTEX_BIT;st.module=R.gvs;st.pName="main";
+        VkVertexInputBindingDescription bd{0,stride,VK_VERTEX_INPUT_RATE_VERTEX};VkVertexInputAttributeDescription ad{0,0,VK_FORMAT_R32G32B32A32_SFLOAT,0};
+        VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};vi.vertexBindingDescriptionCount=1;vi.pVertexBindingDescriptions=&bd;vi.vertexAttributeDescriptionCount=1;vi.pVertexAttributeDescriptions=&ad;
+        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};ia.topology=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkViewport vp{0,0,float(W),float(H),0,1};VkRect2D sc{{0,0},{W,H}};VkPipelineViewportStateCreateInfo vs{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};vs.viewportCount=1;vs.pViewports=&vp;vs.scissorCount=1;vs.pScissors=&sc;
+        VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};rs.polygonMode=VK_POLYGON_MODE_FILL;rs.cullMode=VK_CULL_MODE_BACK_BIT;rs.frontFace=VK_FRONT_FACE_COUNTER_CLOCKWISE;rs.lineWidth=1;
+        VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};ms.rasterizationSamples=VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};ds.depthTestEnable=VK_TRUE;ds.depthWriteEnable=VK_TRUE;ds.depthCompareOp=VK_COMPARE_OP_LESS_OR_EQUAL;
+        VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        VkGraphicsPipelineCreateInfo gc{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};gc.stageCount=1;gc.pStages=&st;gc.pVertexInputState=&vi;gc.pInputAssemblyState=&ia;gc.pViewportState=&vs;
+        gc.pRasterizationState=&rs;gc.pMultisampleState=&ms;gc.pDepthStencilState=&ds;gc.pColorBlendState=&cb;gc.layout=R.pl;gc.renderPass=R.rp_d;gc.subpass=0;
+        GB_OK(vkCreateGraphicsPipelines(cfg.device,VK_NULL_HANDLE,1,&gc,nullptr,stride==16?&R.p_g16:&R.p_g64));}
+    return true;}
 inline bool make(){
     if(R.made)return true;if(R.bad)return false;
     R.align=std::max<uint32_t>(256,uint32_t(properties.limits.minUniformBufferOffsetAlignment));
@@ -134,13 +179,33 @@ inline bool make(){
     {VkCommandPoolCreateInfo pc{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};pc.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;pc.queueFamilyIndex=cfg.queue_family;GB_OK(vkCreateCommandPool(cfg.device,&pc,nullptr,&R.pool));
      VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};ca.commandPool=R.pool;ca.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;ca.commandBufferCount=1;GB_OK(vkAllocateCommandBuffers(cfg.device,&ca,&R.cb));
      VkFenceCreateInfo fc{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};GB_OK(vkCreateFence(cfg.device,&fc,nullptr,&R.fence));}
+    if(!geo_make())return false;
     R.made=true;return true;}
-enum Case{C_PLAIN,C_PC,C_DYN,C_QUERY,C_QUERY_TS,C_TS,C_TS_TOP,C_DYN_QUERY,C_DYN_Q_TS,C_PIPE,C_IB,C_TEX,C_TEX_DYN,C_BIG,C_PASS,C_BARRIER,C_DYN_CC,C_IB_CC,C_N};
-const char *const case_name[C_N]={"plain","pc","dyn","query","query_ts","ts","ts_top","dyn_query","dyn_q_ts","pipe","ib","tex","tex_dyn","big","pass","barrier","dyn_cc","ib_cc"};
+enum Case{C_PLAIN,C_PC,C_DYN,C_QUERY,C_QUERY_TS,C_TS,C_TS_TOP,C_DYN_QUERY,C_DYN_Q_TS,C_PIPE,C_IB,C_TEX,C_TEX_DYN,C_BIG,C_PASS,C_BARRIER,C_DYN_CC,C_IB_CC,C_GEO,C_GEO_CC,C_GEO_DL,C_GEO_W64,C_GEO_Q,C_GEO_QTS,C_N};
+const char *const case_name[C_N]={"plain","pc","dyn","query","query_ts","ts","ts_top","dyn_query","dyn_q_ts","pipe","ib","tex","tex_dyn","big","pass","barrier","dyn_cc","ib_cc","geo","geo_cc","geo_dl","geo_w64","geo_q","geo_qts"};
 inline void full_barrier_cb(VkCommandBuffer cb){VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};b.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT;b.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
     vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,1,&b,0,nullptr,0,nullptr);}
 // one case: timestamps q0 / q1 of R.tsq around it (bottom of pipe, so each starts on an idle GPU)
+// [ETERNAL gpucost] geometry cases: N indexed draws of GEO_IDX indices, each from its own mesh copy (vertexOffset / firstIndex), back-face culled
+inline bool geo_case(int c){return c>=C_GEO && c<=C_GEO_QTS;}
+inline void record_geo(VkCommandBuffer cb,int c,uint32_t n,uint32_t q0){
+    const int vbk=c==C_GEO_CC || c==C_GEO_Q || c==C_GEO_QTS?1:c==C_GEO_DL?2:c==C_GEO_W64?3:0,ibk=vbk==3?0:vbk;const bool q=c==C_GEO_Q || c==C_GEO_QTS,ts=c==C_GEO_QTS;
+    if(q)vkCmdResetQueryPool(cb,R.occ,0,n);if(ts)vkCmdResetQueryPool(cb,R.tsn,0,n);
+    VkClearValue dclr;dclr.depthStencil={1.0f,0};VkRenderPassBeginInfo b{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};b.renderPass=R.rp_d;b.framebuffer=R.fb_d;b.renderArea.extent={W,H};b.clearValueCount=1;b.pClearValues=&dclr;
+    vkCmdBeginRenderPass(cb,&b,VK_SUBPASS_CONTENTS_INLINE);vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,vbk==3?R.p_g64:R.p_g16);
+    uint32_t uoff=0;vkCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,R.pl,0,1,&R.set_cc,1,&uoff);float p[4]={0,0,1,0.5f};vkCmdPushConstants(cb,R.pl,VK_SHADER_STAGE_VERTEX_BIT,0,16,p);
+    VkDeviceSize zero=0;vkCmdBindVertexBuffers(cb,0,1,&R.vb[vbk],&zero);vkCmdBindIndexBuffer(cb,R.ib3[ibk],0,VK_INDEX_TYPE_UINT16);
+    vkCmdWriteTimestamp(cb,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,R.tsq,q0);
+    for(uint32_t i=0;i<n;i++){const uint32_t copy=i%GEO_COPIES;
+        if(q){uoff=(i%UBO_SLOTS)*R.align;vkCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,R.pl,0,1,&R.set_cc,1,&uoff);vkCmdBeginQuery(cb,R.occ,i,VK_QUERY_CONTROL_PRECISE_BIT);}
+        else{p[0]=float(i&7)*1e-4f;vkCmdPushConstants(cb,R.pl,VK_SHADER_STAGE_VERTEX_BIT,0,16,p);}
+        vkCmdDrawIndexed(cb,GEO_IDX,1,copy*GEO_IDX,int32_t(copy*GEO_VERTS),i);
+        if(q)vkCmdEndQuery(cb,R.occ,i);
+        if(ts)vkCmdWriteTimestamp(cb,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,R.tsn,i);}
+    vkCmdWriteTimestamp(cb,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,R.tsq,q0+1);vkCmdEndRenderPass(cb);
+}
 inline void record_case(VkCommandBuffer cb,int c,uint32_t n,uint32_t q0){
+    if(geo_case(c)){record_geo(cb,c,n,q0);return;}
     const VkClearValue clr[2]{{{{0,0,0,0}}},{{{1.0f,0}}}};VkClearValue dclr;dclr.depthStencil={1.0f,0};
     const bool tex=c==C_TEX || c==C_TEX_DYN,query=c==C_QUERY || c==C_QUERY_TS || c==C_DYN_QUERY || c==C_DYN_Q_TS,ts_bottom=c==C_QUERY_TS || c==C_TS || c==C_DYN_Q_TS;
     const bool cc=c==C_DYN_CC || c==C_IB_CC,ib=c==C_IB || c==C_IB_CC;const VkDescriptorSet set=c==C_DYN_CC?R.set_cc:R.set;const VkBuffer ibuf=c==C_IB_CC?R.ibuf_cc:R.ibuf;(void)cc;
@@ -190,6 +255,8 @@ inline bool run_round(uint32_t n,uint32_t steps,double us[C_N],double can[C_N]){
     VkCommandBuffer cb=R.cb;GB_OK(vkResetCommandBuffer(cb,0));
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};bi.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;GB_OK(vkBeginCommandBuffer(cb,&bi));
     vkCmdResetQueryPool(cb,R.tsq,0,4*C_N);
+    if(!R.uploaded){R.uploaded=true;const VkDeviceSize vb16=VkDeviceSize(GEO_COPIES)*GEO_VERTS*16,ibn=VkDeviceSize(GEO_COPIES)*GEO_IDX*2;   // [ETERNAL gpucost] device-local geometry
+        VkBufferCopy a{0,0,vb16},b{vb16,0,ibn};vkCmdCopyBuffer(cb,R.stage,R.vb[2],1,&a);vkCmdCopyBuffer(cb,R.stage,R.ib3[2],1,&b);full_barrier_cb(cb);}
     {VkImageMemoryBarrier ib[4]{};for(int i=0;i<4;i++){ib[i].sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;ib[i].srcAccessMask=0;ib[i].dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;ib[i].oldLayout=VK_IMAGE_LAYOUT_UNDEFINED;
         ib[i].newLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;ib[i].srcQueueFamilyIndex=ib[i].dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;ib[i].image=R.tex[i];ib[i].subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};}
      vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,4,ib);
@@ -221,8 +288,8 @@ inline void maybe_run(){
     const double wall=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
     std::vector<double> allcan;for(int c=0;c<C_N;c++)for(double k:can[c])allcan.push_back(k);
     const double can_med=median(allcan),can_min=*std::min_element(allcan.begin(),allcan.end()),can_max=*std::max_element(allcan.begin(),allcan.end());
-    xbg_logf("NVN gpubench run=%lld N=%u reps=%u canary=%u steps (memory types: uncached %u, cached-coherent %u): canary us median %.1f min %.1f max %.1f (max/min %.2f = clock change during the run) wall %.0f ms driver=%s TU_DM_OPT=%s",
-             id,n,reps,steps,R.type_unc,R.type_cc,can_med,can_min,can_max,can_min>0?can_max/can_min:0.0,wall,getenv("DM_VK_DRIVER")?getenv("DM_VK_DRIVER"):"system",getenv("TU_DM_OPT")?getenv("TU_DM_OPT"):"(unset)");
+    xbg_logf("NVN gpubench run=%lld N=%u reps=%u canary=%u steps (memory types: uncached %u, cached-coherent %u, device-local %u): canary us median %.1f min %.1f max %.1f (max/min %.2f = clock change during the run) wall %.0f ms driver=%s TU_DM_OPT=%s",
+             id,n,reps,steps,R.type_unc,R.type_cc,R.type_dl,can_med,can_min,can_max,can_min>0?can_max/can_min:0.0,wall,getenv("DM_VK_DRIVER")?getenv("DM_VK_DRIVER"):"system",getenv("TU_DM_OPT")?getenv("TU_DM_OPT"):"(unset)");
     double plain_min=0,plain_cu=0;
     for(int c=0;c<C_N;c++){
         const bool per_pass=c==C_PASS || c==C_BARRIER;const double div=per_pass?double((n+7)/8):double(n);
@@ -231,8 +298,9 @@ inline void maybe_run(){
         if(c==C_PLAIN){plain_min=mn/div;plain_cu=cum/div;}
         // per pass cases: the pass cost without its 8 draws (plain's per draw x 8)
         const double extra=per_pass?mn/div-8.0*plain_min:mn/div-plain_min,extra_cu=per_pass?cum/div-8.0*plain_cu:cum/div-plain_cu;
-        xbg_logf("NVN gpubench %-9s %s min %.2f us median %.2f us | extra over plain %+.2f us | cu %.2f (extra %+.2f) | rounds us:%s",case_name[c],per_pass?"per pass":"per draw",
-                 mn/div,md/div,c==C_PLAIN?0.0:extra,1000.0*cum/div,c==C_PLAIN?0.0:1000.0*extra_cu,[&]{static char b[160];int o=0;for(double v:us[c])o+=snprintf(b+o,sizeof b-o," %.0f",v);return b;}());
+        xbg_logf("NVN gpubench %-9s %s min %.2f us median %.2f us | extra over plain %+.2f us | cu %.2f (extra %+.2f)%s | rounds us:%s",case_name[c],per_pass?"per pass":"per draw",
+                 mn/div,md/div,c==C_PLAIN?0.0:extra,1000.0*cum/div,c==C_PLAIN?0.0:1000.0*extra_cu,
+                 geo_case(c)?[&]{static char g[96];snprintf(g,sizeof g," | %u indices: %.2f ns/index",GEO_IDX,1000.0*md/div/GEO_IDX);return g;}():"",[&]{static char b[160];int o=0;for(double v:us[c])o+=snprintf(b+o,sizeof b-o," %.0f",v);return b;}());
     }
     xbg_logf("NVN gpubench done (cu = 1000 x case time / canary time next to it: clock-free; compare cases of one run, and runs by cu)");
 }
