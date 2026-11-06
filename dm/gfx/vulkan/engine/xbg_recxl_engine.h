@@ -62,8 +62,9 @@ rxc::Block *compile(const uint8_t *begin, const bool red, const bool dead, const
     thread_local rxc::Shadow sh;
     rxc::Block *b = new rxc::Block; b->handle = uintptr_t(begin); b->frame = stats.presents.load(std::memory_order_relaxed); b->verify = verify;
     rxc::Builder bd(*b, sh, L.size, red, dead); bool prog_set = false;
+    nrec::Rec *nr = nrec::rec_begin(b, &sh);   // [ETERNAL nrec6] DM_GFX_NREC: native recording in the same walk (null: off / a verify block)
     const uint8_t *pc = begin;
-    auto state = [&](uint32_t dst, uint32_t len, const uint8_t *src, rxc::Cls cls, uint8_t st) { bd.push_state(dst, len, src, cls, st); };
+    auto state = [&](uint32_t dst, uint32_t len, const uint8_t *src, rxc::Cls cls, uint8_t st) { if (nr) nrec::st_write(nr, dst, len, src); bd.push_state(dst, len, src, cls, st); };
     for (unsigned guard = 0; b->valid; guard++) {
         if (guard > 4000000) { bd.refuse("record limit"); break; }
         op_hdr h; memcpy(&h, pc, 8); if (h.size < 8 || (h.size & 7)) { bd.refuse("bad record size"); break; }
@@ -122,11 +123,13 @@ rxc::Block *compile(const uint8_t *begin, const bool red, const bool dead, const
                 if (!any_known(sh, L.vb, 16, 16)) ++b->inherited[rxc::G_VB]; if (!any_known(sh, L.ub, 16, 96)) ++b->inherited[rxc::G_UB]; if (!any_known(sh, L.tex, 8, 6 * 128)) ++b->inherited[rxc::G_TEX];
                 if (complete) ++b->n_complete; }
             bd.push_op(uint16_t(h.op), p, n);
+            if (nr) nrec::op(nr, h.op, p, n, uint32_t(b->ops.size() - 1));   // [ETERNAL nrec6]
         }
         if (st_op) { ++b->n_state; if (verify) bd.push_orig(uint16_t(h.op), p, n); }   // verify: the serial path runs the compiled record too (before the run's delta reaches the shadow)
         pc += h.size;
     }
     bd.close_run();
+    if (nr) nrec::rec_end(nr, b);   // [ETERNAL nrec6]
     return b;
 }
 } // namespace recxl

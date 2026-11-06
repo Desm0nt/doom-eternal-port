@@ -1,0 +1,424 @@
+// [ETERNAL nrec6] S6 of docs/NVN_NATIVE_DRIVER_PLAN_2026-11-05.md (execution log E14): native recording of draws on the game's recording threads (DM_GFX_NREC).
+// Textually included by xbg_game.cpp right before draw() (needs State, Shader, zc, descbuf, dynall, dynst, bindless, Pass / create_pass / begin_pass, the occlusion
+// run helpers, the diagnostics' switches). The record side runs inside recxl::compile (xbg_recxl_engine.h): the same walk of a handle at nvnCommandBufferEndRecording
+// on the game thread that compiles the state deltas; the submit side runs inside execute_pre (xbg_game.cpp) on nvn-translate.
+//
+// Where the Switch does it: each nvnCommandBuffer* call writes GPU methods on the calling job thread; nvnQueueSubmitCommands only links them. Here:
+//  - record (game thread, no engine lock): the recorder keeps its own State (rec): the queue's last state (carry, published by nvn-translate after each handle) plus
+//    the handle's own writes. A draw whose translation is known (a recipe, below) and whose every input is a zero-copy range is encoded into a secondary command
+//    buffer (VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT, inheriting the recipe's render pass and the primary's occlusion query): pipeline, dynamic state, set 0
+//    as descriptor-buffer bytes in a thread-local ring (vkGetDescriptorEXT), set 1 = the shared bindless heap, vertex / index buffers, the draw. Consecutive native
+//    draws of one render-target tuple share a secondary (a run); state records, program binds and uniform updates that no earlier draw of the run reads stay inside a
+//    run, anything else ends it. Every other draw (DEFER, with a reason) and op stays a record for the old path.
+//  - recipes (nvn-translate): draw() publishes, for the state it just translated, what the old code chose (dynall pipeline, layout, render pass, dynamic values,
+//    vertex bindings, the set-0 block layout and where each element comes from). The translation itself is never duplicated: a recorder that finds no recipe
+//    for its state DEFERs that draw; the old path then publishes one and the next frame hits.
+//  - submit (nvn-translate, execute_pre): at a run's first draw the State bytes the run depends on and the recorder did not write itself (taken from carry) are
+//    compared with the real State (plus shader[], count_samples, the generations, the diagnostics); a mismatch runs the whole run on the old path. A run that
+//    passes skips its draws and, at its last draw, opens the pass with draw()'s own code (create_pass, parts, occlusion run, begin_pass, lazy clear) and
+//    executes the secondary there (render passes begin with INLINE_AND_SECONDARY contents: VK_EXT_nested_command_buffer, pass_contents()).
+//  - S6d: occlusion queries stay the engine's (ResetCounter / ReportCounter end runs; the secondary's draws count in the query the primary has open: inheritedQueries,
+//    occlusionQueryEnable, PRECISE). A render-enable condition in effect at the submit runs the run on the old path.
+// DM_GFX_NREC (boot >0 for the device: nested command buffers; then live 0/1/2): 0 off; 1 on; 2 verify: record natively, never execute the secondaries; the old path
+// runs every draw and compares at its bind site what it bound with what the recorder encoded (pipeline, dynamic values, viewport / scissor, set-0 buffers, vertex /
+// index buffers, draw arguments): 【红】NVN nrec verify. Needs DM_GFX_RECXL=1, DM_GFX_PIPE_SHADERS=1, DM_GFX_DESC_BUF=1, DM_GFX_BINDLESS_HEAP=1, no record thread.
+// NVN PERF nrec: per frame recorded handles / draws native / deferred by reason, runs, run draws, rec_ms (game threads) and per thread, recipes, submit: runs
+// executed / fallen back by reason, front_us per native draw, verify checks / bad.
+#pragma once
+#include <shared_mutex>
+extern "C" void dm_nrec_thread_place(void) __attribute__((weak));   // [ETERNAL nrec6] S7.2 (vulkan_present.cpp): DM_PIN_REC / DM_PIN_REC_MASK
+
+namespace nrec {
+// ---- switches ----
+int mode = -1; std::atomic<int> rec_mode{0}; const char *why_off = "";
+enum Def { D_RECIPE, D_PROG, D_QUAD, D_GS, D_UI, D_U8, D_OTHERDRAW, D_SRC, D_VB, D_IB, D_UB, D_SB, D_WRITE, D_REQUEST, D_VIEWPORT, D_SUPPORT, D_RING, D_EMPTY, D_N };
+static const char *const def_names[D_N] = { "recipe", "prog", "quad", "gs", "ui", "u8", "otherdraw", "src", "vb", "ib", "ub", "sb", "write", "request", "viewport", "support", "ring", "empty" };
+enum Fb { F_GLOBAL, F_AGE, F_GEN, F_SHADER, F_SLICE, F_COND, F_COUNT, F_PENDING, F_N };
+static const char *const fb_names[F_N] = { "global", "age", "gen", "shader", "slice", "cond", "count", "pending" };
+std::atomic<uint64_t> r_handles{0}, r_ns{0}, r_draws{0}, r_native{0}, r_runs{0}, r_def[D_N] = {}, r_thread_ns[8] = {};
+uint64_t v_copied = 0, s_runs = 0, s_draws = 0, s_fb[F_N] = {}, s_fb_draws = 0, s_ns = 0, s_blocks = 0, v_checks = 0, v_bad = 0, v_bad_total = 0, pub_new = 0, pub_n = 0;
+bool init_done = false; PFN_vkCmdExecuteCommands p_exec = nullptr;   // not in the trampoline table (android/vk_tramp_names.h): from the device
+bool prereq(const char *&why) {
+    if (!(&dm_vk_nested && dm_vk_nested > 0)) { why = "no VK_EXT_nested_command_buffer (DM_GFX_NREC>0 must be in the env at boot)"; return false; }
+    if (!cfg.enabled_core.inheritedQueries || !cfg.enabled_core.occlusionQueryPrecise) { why = "no inheritedQueries / occlusionQueryPrecise"; return false; }
+    if (!dynall::on()) { why = "needs DM_GFX_PIPE_SHADERS=1"; return false; }
+    if (descbuf::mode.load() <= 0) { why = "needs DM_GFX_DESC_BUF=1"; return false; }
+    if (bindless::heap_mode() <= 0) { why = "needs DM_GFX_BINDLESS_HEAP=1"; return false; }
+    if (zc::enabled <= 0 || zcst::on() < 2) { why = "needs zero-copy with DM_GFX_ZC_STICKY=2 (native draws read guest memory in place; replay-time writes over it must be GPU-ordered)"; return false; }
+    if (!descbuf::p_get || !descbuf::p_bind || !descbuf::p_offs || !descbuf::p_addr) { why = "descriptor-buffer entry points missing"; return false; }
+    if (!p_exec) p_exec = (PFN_vkCmdExecuteCommands)vkGetDeviceProcAddr(cfg.device, "vkCmdExecuteCommands"); if (!p_exec) { why = "no vkCmdExecuteCommands"; return false; }
+    return true; }
+void init() { if (init_done) return; init_done = true; mode = int(std::clamp(ctl_num("DM_GFX_NREC", 0), 0ll, 2ll));
+    if (mode && !prereq(why_off)) { xbg_logf("NVN nrec DM_GFX_NREC=%d REFUSED: %s", mode, why_off); mode = 0; }
+    else if (mode) xbg_logf("NVN nrec DM_GFX_NREC=%d (%s): draws recorded into secondary command buffers on the game's recording threads (needs DM_GFX_RECXL=1); live via DM_CTL", mode, mode == 2 ? "verify: the old path runs and compares" : "on");
+    rec_mode.store(mode, std::memory_order_release); }
+inline bool active() { if (!init_done) init(); return mode > 0; }
+const char *live(long long n) { init(); if (n && !prereq(why_off)) return why_off; mode = int(std::clamp(n, 0ll, 2ll)); rec_mode.store(mode, std::memory_order_release); return "applied (handles recorded from now)"; }
+
+// ---- published by nvn-translate, read by the recorders ----
+// carry: the State after the last handle executed (the queue's state the next handle starts from on the Switch)
+std::mutex carry_mu; State carry; bool carry_ok = false;
+void carry_publish() { if (rec_mode.load(std::memory_order_relaxed) <= 0) return; std::lock_guard<std::mutex> l(carry_mu); memcpy(&carry, &state, sizeof(State)); carry_ok = true; }
+// programs: the shaders program_shaders() gave a program (only fully loaded ones)
+struct ProgVal { Shader *sh[6]; uint32_t serial; };
+std::shared_mutex prog_mu; std::unordered_map<const void*, ProgVal> progs;
+void prog_publish(const prog_t *p, const std::array<Shader*,6> &loaded) {
+    if (rec_mode.load(std::memory_order_relaxed) <= 0 || !p) return;
+    { std::shared_lock<std::shared_mutex> l(prog_mu); auto f = progs.find(p); if (f != progs.end() && f->second.serial == uint32_t(p->serial)) return; }
+    ProgVal v{}; for (unsigned i = 0; i < 6; i++) v.sh[i] = i < p->nstage ? loaded[i] : nullptr; v.serial = uint32_t(p->serial);
+    for (unsigned i = 0; i < p->nstage && i < 6; i++) if (!v.sh[i]) return;
+    std::unique_lock<std::shared_mutex> l(prog_mu); if (progs.size() > 65536) progs.clear(); progs[p] = v; }
+// support blocks (static per viewport size)
+std::shared_mutex sup_mu; std::map<std::pair<float,float>, Buffer> sups;
+// recipes
+constexpr size_t FIX0 = offsetof(State, attrib), FIX1 = offsetof(State, viewport), ST0 = offsetof(State, blend_color), ST1 = offsetof(State, copy_stride), TL0 = offsetof(State, patch_size), TL1 = offsetof(State, restart_eff);
+struct RKey { const Shader *sh[5]; int32_t prim, itype; uint8_t rt[sizeof(p_set_rt)]; uint8_t fixed[FIX1 - FIX0], stencil[ST1 - ST0], tail[TL1 - TL0]; };
+struct RKeyHash { size_t operator()(const RKey &k) const { const uint64_t *w = reinterpret_cast<const uint64_t*>(&k); uint64_t h = 1469598103934665603ull; const size_t n = sizeof k / 8; for (size_t i = 0; i < n; i++) h = (h ^ w[i]) * 1099511628211ull; return size_t(h ^ (h >> 29)); } };
+struct RKeyEq { bool operator()(const RKey &a, const RKey &b) const { return !memcmp(&a, &b, sizeof a); } };
+void key_of(RKey &k, const State &s, int prim, int itype) { memset(&k, 0, sizeof k); for (unsigned i = 0; i < 5; i++) k.sh[i] = s.shader[i]; k.prim = prim; k.itype = itype;
+    memcpy(k.rt, &s.rt, sizeof(p_set_rt)); const uint8_t *b = reinterpret_cast<const uint8_t*>(&s); memcpy(k.fixed, b + FIX0, sizeof k.fixed); memcpy(k.stencil, b + ST0, sizeof k.stencil); memcpy(k.tail, b + TL0, sizeof k.tail); }
+enum SrcKind : uint8_t { S_UB, S_SB, S_SUPPORT, S_C1, S_DRV0, S_DRV2, S_NONE };
+struct Src { uint8_t kind, ns; uint16_t slot; uint32_t bytes, off, dsize; VkDescriptorType type; const Buffer *c1; };
+struct Recipe {
+    VkPipeline pipe; VkPipelineLayout layout; VkRenderPass pass; uint32_t width, height; dynall::Vals vals; uint32_t nb; VkVertexInputBindingDescription b[16]; int zero;
+    uint32_t restart_eff; bool pool, support, request; uint32_t lay_size; std::vector<Src> src; VkDeviceAddress heap_dev; VkDeviceSize heap_off; uint64_t pipes_gen; bool writes; };
+std::shared_mutex rec_mu; std::unordered_map<RKey, std::shared_ptr<const Recipe>, RKeyHash, RKeyEq> recipes; std::atomic<uint64_t> recipes_gen{1};
+void recipes_clear() { std::unique_lock<std::shared_mutex> l(rec_mu); recipes.clear(); recipes_gen.fetch_add(1, std::memory_order_acq_rel); }
+std::shared_ptr<const Recipe> recipe_find(const RKey &k) { std::shared_lock<std::shared_mutex> l(rec_mu); auto f = recipes.find(k); return f == recipes.end() ? nullptr : f->second; }
+
+// draw() (nvn-translate), at its bind site: publish what it chose for this state. Only dynall + descriptor-buffer draws with nothing special about them.
+void publish(int prim, const p_draw_idx *indexed, VkPipeline pipe, const Descriptors &d, const Pass &p, const std::vector<VkVertexInputBindingDescription> &bindings, int zero_binding) {
+    if (rec_mode.load(std::memory_order_relaxed) <= 0 || !pipe || !d.push || !d.entry || !d.entry->db || bindings.size() > 16) return;
+    if (!state.shader[0] || state.shader[1] || state.shader[2] || state.shader[3]) return;   // v1: VS (+PS) only
+    RKey k; key_of(k, state, prim, indexed ? indexed->itype : -1); const uint64_t pg = dynall::pipes_gen.load(std::memory_order_acquire);
+    { std::shared_lock<std::shared_mutex> l(rec_mu); auto f = recipes.find(k); if (f != recipes.end() && f->second->pipe == pipe && f->second->pipes_gen == pg) return; }
+    ++pub_n; const descbuf::Lay *L = descbuf::lay_of(d.entry); if (!L) return;
+    auto r = std::make_shared<Recipe>(); r->pipe = pipe; r->layout = d.pipeline_layout; r->pass = p.pass; r->width = p.width; r->height = p.height; r->vals = dynall::cur;
+    r->nb = uint32_t(bindings.size()); for (uint32_t i = 0; i < r->nb; i++) r->b[i] = bindings[i]; r->zero = zero_binding; r->restart_eff = state.restart_eff; r->pool = d.entry->pool;
+    r->support = false; r->request = false; r->writes = false; r->lay_size = L->size; r->pipes_gen = pg; r->heap_dev = r->pool ? descbuf::heap.dev : 0; r->heap_off = r->pool ? descbuf::region_off(0) : 0;
+    if (r->pool && !r->heap_dev) return;
+    size_t i = 0;
+    for (unsigned st = 0; st < 5; st++) { const Shader *sh = state.shader[st]; if (!sh) continue; const unsigned ns = nvn_stage[st];
+        if (sh->pool_index && (!sh->fb_inst || (bindless::request_mask() & 3))) r->request = true;
+        if (!sh->storage_writes.empty()) r->writes = true;
+        for (auto &b : sh->bindings) for (unsigned e = 0; e < b.count; e++, i++) {
+            if (i >= L->sl.off.size()) return;
+            Src s{}; s.ns = uint8_t(ns); s.slot = uint16_t(b.slot + e); s.bytes = b.bytes; s.off = L->sl.off[i]; s.type = VkDescriptorType(L->sl.type[i]); s.dsize = L->sl.bytes[i]; s.c1 = nullptr;
+            const bool buf = s.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || s.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            switch (b.source) {
+            case XBG_SOURCE_UNIFORM: s.kind = buf && s.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ? S_UB : S_NONE; break;
+            case XBG_SOURCE_STORAGE: s.kind = buf && s.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && !sh->storage_writes.count(b.binding) ? S_SB : S_NONE; break;
+            case XBG_SOURCE_SUPPORT: s.kind = S_SUPPORT; r->support = true; break;
+            case XBG_SOURCE_C1: s.kind = sh->c1_ready && sh->c1_buffer.buffer ? S_C1 : S_NONE; s.c1 = &sh->c1_buffer; break;
+            case XBG_SOURCE_DRIVER0: s.kind = S_DRV0; break;
+            case XBG_SOURCE_DRIVER2: s.kind = S_DRV2; break;
+            default: s.kind = S_NONE; }
+            if (s.kind != S_NONE && !buf) s.kind = S_NONE;
+            r->src.push_back(s); } }
+    if (i != L->sl.off.size()) return;
+    if (r->support) { const Buffer &sb = support_block(); std::unique_lock<std::shared_mutex> l(sup_mu); sups[{state.viewport.width, state.viewport.height}] = sb; }
+    { std::unique_lock<std::shared_mutex> l(rec_mu); if (recipes.size() > 32768) recipes.clear(); recipes[k] = std::move(r); } ++pub_new; }
+
+// ---- record side (game threads) ----
+constexpr unsigned NG = 8;   // generation = frame % NG; a block older than AGE frames is never executed, so a generation is reset NG - AGE frames after its last possible use
+struct Ring { struct C { VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; uint8_t *map = nullptr; VkDeviceAddress dev = 0; }; std::vector<C> c; uint32_t cur = 0; VkDeviceSize used = 0; };
+constexpr VkDeviceSize RING_CHUNK = 256 * 1024; constexpr uint64_t AGE = 4; std::atomic<uint64_t> ring_chunks{0};
+bool ring_chunk(Ring::C &c, VkBufferUsageFlags usage) {
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; bi.size = RING_CHUNK; bi.usage = usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT; bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(cfg.device, &bi, nullptr, &c.buf) != VK_SUCCESS) return false;
+    VkMemoryRequirements rq{}; vkGetBufferMemoryRequirements(cfg.device, c.buf, &rq); const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    uint32_t type = UINT32_MAX; for (uint32_t i = 0; i < memories.memoryTypeCount; i++) if ((rq.memoryTypeBits >> i & 1) && (memories.memoryTypes[i].propertyFlags & want) == want) { type = i; break; }
+    if (type == UINT32_MAX) { vkDestroyBuffer(cfg.device, c.buf, nullptr); c.buf = VK_NULL_HANDLE; return false; }
+    VkMemoryAllocateFlagsInfo fl{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO}; fl.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT; VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO}; ai.pNext = &fl; ai.allocationSize = rq.size; ai.memoryTypeIndex = type;
+    if (vkAllocateMemory(cfg.device, &ai, nullptr, &c.mem) != VK_SUCCESS) { vkDestroyBuffer(cfg.device, c.buf, nullptr); c.buf = VK_NULL_HANDLE; return false; }
+    vkBindBufferMemory(cfg.device, c.buf, c.mem, 0); void *p = nullptr; vkMapMemory(cfg.device, c.mem, 0, VK_WHOLE_SIZE, 0, &p); c.map = static_cast<uint8_t*>(p);
+    VkBufferDeviceAddressInfo a{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO}; a.buffer = c.buf; c.dev = descbuf::p_addr(cfg.device, &a); ring_chunks.fetch_add(1, std::memory_order_relaxed); return c.dev != 0; }
+// bump allocation; out: chunk index + offset. A new chunk when the current one is full (chunks stay until the thread ends; reused by generation).
+bool ring_alloc(Ring &r, VkDeviceSize n, VkDeviceSize align, VkBufferUsageFlags usage, uint32_t &ci, VkDeviceSize &off) {
+    if (n > RING_CHUNK) return false;
+    for (;;) { if (r.cur >= r.c.size()) { r.c.emplace_back(); if (!ring_chunk(r.c.back(), usage)) { r.c.pop_back(); return false; } }
+        VkDeviceSize o = (r.used + align - 1) & ~(align - 1); if (o + n <= RING_CHUNK) { ci = r.cur; off = o; r.used = o + n; return true; } ++r.cur; r.used = 0; } }
+struct Gen { uint64_t frame = UINT64_MAX; VkCommandPool pool = VK_NULL_HANDLE; std::vector<VkCommandBuffer> cbs; size_t used = 0; Ring desc, data; };
+struct TL { unsigned id = 0; Gen g[NG]; State rs; };
+std::atomic<unsigned> tl_ids{0};
+TL &tl() { thread_local TL *t = nullptr; if (!t) { t = new TL; t->id = tl_ids.fetch_add(1) & 7; if (dm_nrec_thread_place) dm_nrec_thread_place(); } return *t; }   // S7.2: DM_PIN_REC (vulkan_present.cpp)
+Gen &gen_for(TL &t, uint64_t frame) { Gen &g = t.g[frame % NG];
+    if (g.frame != frame) {   // reused after NG frames: the GPU finished it long ago (a block older than 6 frames is never executed)
+        if (g.pool) vkResetCommandPool(cfg.device, g.pool, 0); g.used = 0; g.desc.cur = 0; g.desc.used = 0; g.data.cur = 0; g.data.used = 0; g.frame = frame; }
+    if (!g.pool) { VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; pi.queueFamilyIndex = cfg.queue_family; if (vkCreateCommandPool(cfg.device, &pi, nullptr, &g.pool) != VK_SUCCESS) g.pool = VK_NULL_HANDLE; }
+    return g; }
+VkCommandBuffer cb_take(Gen &g) { if (!g.pool) return VK_NULL_HANDLE;
+    if (g.used == g.cbs.size()) { VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO}; ai.commandPool = g.pool; ai.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY; ai.commandBufferCount = 16;
+        VkCommandBuffer b[16]; if (vkAllocateCommandBuffers(cfg.device, &ai, b) != VK_SUCCESS) return VK_NULL_HANDLE; g.cbs.insert(g.cbs.end(), b, b + 16); }
+    return g.cbs[g.used++]; }
+
+// what the verify mode compares at the old path's bind site
+struct VRec { VkPipeline pipe; dynall::Vals vals; VkViewport vp; VkRect2D sc; uint32_t vbmask; VkBuffer vb[16]; VkDeviceSize vbo[16]; VkBuffer ib; VkDeviceSize ibo; VkIndexType it;
+    uint32_t count, inst, first, first_inst; int32_t base_vertex; std::vector<VkDescriptorBufferInfo> pay; std::vector<uint8_t> pay_kind; };
+struct Slice { uint32_t off, len, at; };
+struct Run {
+    uint32_t first_op = 0, last_op = 0, draws = 0; VkCommandBuffer cb = VK_NULL_HANDLE;
+    std::vector<Slice> chk; std::vector<uint8_t> blob; const Shader *sh[6] = {}; bool count_samples = false, pool = false, depth_used = false, depth_written = false, color = false;
+    uint32_t restart_eff = 0; uint64_t pipes_gen = 0, recipes_gen = 0; std::vector<std::pair<uint64_t,uint64_t>> views; std::vector<VRec> vr; int state = 0;   // state at submit: 0 not seen, 1 committed, 2 old path
+    std::vector<std::pair<uint64_t,uint64_t>> reads; };   // reads: guest ranges the run's draws read (uniform / storage / vertex / index), for the uniform-update split
+struct Native { std::vector<Run> runs; std::vector<int32_t> at; std::vector<uint16_t> draw_ix; uint64_t frame = 0; unsigned tid = 0; std::shared_ptr<const zc::Snap> snap; std::vector<std::shared_ptr<const Recipe>> keep; };
+// one recorder per thread, alive between rec_begin and rec_end of one handle
+struct Rec {
+    TL *t = nullptr; Gen *g = nullptr; rxc::Block *b = nullptr; Native *nat = nullptr; const rxc::Shadow *sh = nullptr; bool prog_ok = true, cond = false, verify = false; int open = -1;
+    uint64_t t0 = 0, recipes_gen = 0; const zc::Snap *snap = nullptr;
+    // the open run's encoder state
+    VkPipeline cur_pipe = VK_NULL_HANDLE; dynall::Cache dc; bool dc_all = true; VkViewport vp{}; VkRect2D sc{}; bool have_vp = false; uint32_t desc_chunk = UINT32_MAX; VkPipelineLayout cur_layout = VK_NULL_HANDLE;
+    VkBuffer vb[16] = {}; VkDeviceSize vbo[16] = {}; uint32_t vbn = 0; VkBuffer ib = VK_NULL_HANDLE; VkDeviceSize ibo = 0; VkIndexType it = VK_INDEX_TYPE_UINT16; const Recipe *cur_r = nullptr; VkRenderPass cur_pass = VK_NULL_HANDLE;
+    uint8_t rt[sizeof(p_set_rt)] = {};
+    struct Drv { bool ok = false; VkDeviceAddress a = 0; VkBuffer buf = VK_NULL_HANDLE; VkDeviceSize off = 0; std::vector<uint8_t> src; } drv[6][2];   // the last driver block per (stage, bank) of this handle
+    uint32_t def[D_N] = {}, draws = 0, native = 0, runs = 0;
+};
+VkBuffer zero_vb = VK_NULL_HANDLE;   // 64 KiB of zeros (vertex attributes without a buffer), made at the first submit with nrec on
+void make_zero_vb() { if (zero_vb) return; Ring::C c; if (!ring_chunk(c, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)) return; memset(c.map, 0, RING_CHUNK); zero_vb = c.buf; }
+Rec *rec_begin(rxc::Block *b, const rxc::Shadow *sh) {
+    if (rec_mode.load(std::memory_order_acquire) <= 0 || b->verify || !zero_vb) return nullptr;
+    thread_local Rec r; r = Rec{}; r.t = &tl(); r.b = b; r.sh = sh; r.t0 = timing_clock(); r.verify = rec_mode.load(std::memory_order_relaxed) == 2;
+    { std::lock_guard<std::mutex> l(carry_mu); if (!carry_ok) return nullptr; memcpy(&r.t->rs, &carry, sizeof(State)); }
+    r.nat = new Native; r.nat->frame = stats.presents.load(std::memory_order_relaxed); r.nat->tid = r.t->id; r.nat->snap = zc::take_snap(); r.snap = r.nat->snap.get();
+    if (!r.snap) { delete r.nat; return nullptr; }
+    r.g = &gen_for(*r.t, r.nat->frame); r.recipes_gen = recipes_gen.load(std::memory_order_acquire); return &r; }
+inline void st_write(Rec *r, uint32_t dst, uint32_t len, const uint8_t *src) { if (dst + uint64_t(len) <= sizeof(State)) memcpy(reinterpret_cast<uint8_t*>(&r->t->rs) + dst, src, len); }
+void close_run(Rec &r) {
+    if (r.open < 0) return; Run &run = r.nat->runs[size_t(r.open)]; vkEndCommandBuffer(run.cb); r.open = -1; r.cur_r = nullptr; }
+inline bool overlaps(const std::vector<std::pair<uint64_t,uint64_t>> &v, uint64_t a, uint64_t n) { for (auto &x : v) if (a < x.first + x.second && x.first < a + n) return true; return false; }
+// the State slices a draw reads, minus what the handle wrote itself (Shadow known): compared at the submit
+void add_slices(Rec &r, Run &run, const Recipe &rc) {
+    const State &s = r.t->rs; auto add = [&](size_t off, size_t len) { if (!len || (r.sh && r.sh->known(uint32_t(off), uint32_t(len)))) return;
+        run.chk.push_back(Slice{ uint32_t(off), uint32_t(len), uint32_t(run.blob.size()) }); const uint8_t *p = reinterpret_cast<const uint8_t*>(&s) + off; run.blob.insert(run.blob.end(), p, p + len); };
+    add(offsetof(State, rt), sizeof(p_set_rt)); add(FIX0, FIX1 - FIX0); add(offsetof(State, viewport), sizeof(VkViewport) + sizeof(VkRect2D)); add(ST0, offsetof(State, stencil_ref) + sizeof(s.stencil_ref) - ST0);
+    add(TL0, TL1 - TL0); add(offsetof(State, vb), sizeof(s.vb));
+    bool drv2[6] = {}; for (auto &x : rc.src) if (x.kind == S_DRV2) drv2[x.ns] = true;
+    for (unsigned st = 0; st < 5; st++) if (s.shader[st]) { const unsigned ns = nvn_stage[st]; add(offsetof(State, ub) + ns * sizeof(s.ub[0]), sizeof(s.ub[0])); add(offsetof(State, sb) + ns * sizeof(s.sb[0]), sizeof(s.sb[0]));
+        if (drv2[ns]) { add(offsetof(State, tex) + ns * sizeof(s.tex[0]), sizeof(s.tex[0])); add(offsetof(State, samp) + ns * sizeof(s.samp[0]), sizeof(s.samp[0])); add(offsetof(State, img) + ns * sizeof(s.img[0]), sizeof(s.img[0])); } } }
+// fill_driver on the recorder's State (xbg_game.cpp fill_driver: the same layout)
+void fill_driver_of(const State &s, uint8_t *data, unsigned ns, unsigned bank) {
+    if (bank == 0) { unsigned base = ns == 0 ? 0x110 : ns == 5 ? 0x310 : ns == 1 ? 0x510 : 0; for (unsigned r = 0; r < 16; r++) { memcpy(data + base + 16 * r, &s.sb[ns][r].address, 8); uint32_t n = uint32_t(s.sb[ns][r].size); memcpy(data + base + 16 * r + 8, &n, 4); } }
+    else { for (unsigned r = 0; r < 128; r++) { memcpy(data + 0x168 + 8 * r, &s.tex[ns][r], 8); memcpy(data + 0x568 + 8 * r, &s.samp[ns][r], 8); } for (unsigned r = 0; r < 9; r++) memcpy(data + 0x120 + 8 * r, &s.img[ns][r], 8); } }
+inline float bias_constant_of(const State &s) { const float sc = s.rt.depth && s.rt.depth->d.format == 0x32 && depth16_as_d24 ? 256.0f : 1.0f;
+    const bool eq = (holes_fix() & 0x10) && equal_relax() != 2 && s.ds.dt && VkCompareOp(s.ds.df - 1) == VK_COMPARE_OP_EQUAL; return s.bias[1] * sc + (eq ? float(equal_bias_units()) * sc : 0.0f); }
+// dynall::apply on a secondary with the recorder's values (all = the first draw of the secondary)
+void dyn_apply(VkCommandBuffer cmd, dynall::Cache &c, bool all, const dynall::Vals &v, const State &s) {
+    using namespace dynall; Vals &o = c.v;
+    if (all || o.cull != v.cull) p_cull(cmd, v.cull); if (all || o.front != v.front) p_front(cmd, VkFrontFace(v.front)); if (all || o.poly != v.poly) p_poly(cmd, VkPolygonMode(v.poly));
+    if (all || o.bias_en != v.bias_en) p_bias_en(cmd, v.bias_en); if (all || o.clamp != v.clamp) p_clamp(cmd, v.clamp); if (all || o.discard != v.discard) p_discard(cmd, v.discard); if (all || o.a2c != v.a2c) p_a2c(cmd, v.a2c);
+    if (all || o.topo != v.topo) p_topo(cmd, VkPrimitiveTopology(v.topo)); if (all || o.restart != v.restart) p_restart(cmd, v.restart);
+    if (all || o.dt != v.dt) p_dt(cmd, v.dt); if (all || o.dw != v.dw) p_dw(cmd, v.dw); if (all || o.dcmp != v.dcmp) p_dcmp(cmd, VkCompareOp(v.dcmp)); if (all || o.dbt != v.dbt) p_dbt(cmd, v.dbt); if (all || o.st != v.st) p_st(cmd, v.st);
+    if (all || memcmp(o.sf, v.sf, sizeof v.sf)) p_sop(cmd, VK_STENCIL_FACE_FRONT_BIT, VkStencilOp(v.sf[0]), VkStencilOp(v.sf[1]), VkStencilOp(v.sf[2]), VkCompareOp(v.sf[3]));
+    if (all || memcmp(o.sb, v.sb, sizeof v.sb)) p_sop(cmd, VK_STENCIL_FACE_BACK_BIT, VkStencilOp(v.sb[0]), VkStencilOp(v.sb[1]), VkStencilOp(v.sb[2]), VkCompareOp(v.sb[3]));
+    if (all || memcmp(o.bounds, v.bounds, sizeof v.bounds)) p_bounds(cmd, v.bounds[0], v.bounds[1]);
+    if (v.natt) { if (all || o.natt != v.natt || memcmp(o.ben, v.ben, v.natt * sizeof v.ben[0])) p_ben(cmd, 0, v.natt, v.ben); if (all || o.natt != v.natt || memcmp(o.eq, v.eq, v.natt * sizeof v.eq[0])) p_beq(cmd, 0, v.natt, v.eq);
+        if (all || o.natt != v.natt || memcmp(o.wm, v.wm, v.natt * sizeof v.wm[0])) p_wm(cmd, 0, v.natt, v.wm); }
+    if (all || o.nvb != v.nvb || o.nva != v.nva || memcmp(o.vb, v.vb, v.nvb * sizeof v.vb[0]) || memcmp(o.va, v.va, v.nva * sizeof v.va[0])) p_vi(cmd, v.nvb, v.vb, v.nva, v.va);
+    o = v;
+    if (all || memcmp(c.blend, s.blend_color, 16)) { memcpy(c.blend, s.blend_color, 16); dynst::pblend(cmd, s.blend_color); }
+    const uint32_t *src[3] = { s.stencil_compare, s.stencil_write, s.stencil_ref }; uint32_t *dst[3] = { c.cmp, c.wr, c.ref };
+    for (unsigned w = 0; w < 3; w++) { const bool f = all || dst[w][0] != src[w][0], b = all || dst[w][1] != src[w][1]; if (!f && !b) continue;
+        auto set = [&](VkStencilFaceFlags face, uint32_t val) { if (w == 0) dynst::pcmp(cmd, face, val); else if (w == 1) dynst::pwr(cmd, face, val); else dynst::pref(cmd, face, val); };
+        if (f) set(VK_STENCIL_FACE_FRONT_BIT, src[w][0]); if (b) set(VK_STENCIL_FACE_BACK_BIT, src[w][1]); dst[w][0] = src[w][0]; dst[w][1] = src[w][1]; }
+    const float bias[3] = { bias_constant_of(s), s.bias[2], s.bias[0] }; if (all || memcmp(c.bias, bias, 12)) { memcpy(c.bias, bias, 12); dynst::pbias(cmd, bias[0], bias[1], bias[2]); }
+    if (all) dynst::plw(cmd, 1.0f); }
+// one draw: true = encoded natively into the open (or a new) run
+bool draw(Rec &r, uint32_t op_index, int prim, int first, int count, const p_draw_idx *ix) {
+    State &s = r.t->rs; auto no = [&](Def d) { ++r.def[d]; return false; };
+    if (!r.prog_ok) return no(D_PROG); if (count <= 0 || (ix && ix->instances <= 0)) return no(D_EMPTY); if (prim == 7) return no(D_QUAD);
+    if (!s.shader[0] || s.shader[1] || s.shader[2] || s.shader[3]) return no(D_GS);
+    if (g_ui_rect_fn && count == 4 && s.shader[0]->inputs.size() == 2 && s.stream[0].stride == 20) return no(D_UI);
+    if (ix && (ix->itype < 1 || ix->itype > 2 || !ix->ibuf || ix->base_instance < 0)) return no(D_U8);
+    RKey k; key_of(k, s, prim, ix ? ix->itype : -1); auto rp = recipe_find(k); if (!rp || rp->pipes_gen != dynall::pipes_gen.load(std::memory_order_acquire)) return no(D_RECIPE);
+    const Recipe &rc = *rp; if (rc.request) return no(D_REQUEST); if (rc.writes) return no(D_WRITE);
+    if (s.color.alpha_func != 8 && rc.support) return no(D_SUPPORT);
+    VkViewport vp{}; if (xbg_nvn_viewport(&vp, s.viewport.x, s.viewport.y, s.viewport.width, s.viewport.height, s.viewport.minDepth, s.viewport.maxDepth) != 0) return no(D_VIEWPORT);
+    if (taafix::lower_left()) { vp.y += vp.height; vp.height = -vp.height; }
+    VkRect2D sc{}; if (xbg_clear_rectangle(rc.width, rc.height, s.scissor.offset.x, s.scissor.offset.y, s.scissor.extent.width, s.scissor.extent.height, &sc) != 0) return no(D_VIEWPORT);
+    // buffers
+    std::vector<std::pair<uint64_t,uint64_t>> reads; VkBuffer vb[16] = {}; VkDeviceSize vbo[16] = {}; uint32_t vbn = 0;
+    for (uint32_t i = 0; i < rc.nb; i++) { const uint32_t bi = rc.b[i].binding; if (bi >= 16) return no(D_VB); vbn = std::max(vbn, bi + 1);
+        if (int(bi) == rc.zero) { vb[bi] = zero_vb; vbo[bi] = 0; continue; }
+        const NVNbufferRange &v = s.vb[bi]; Buffer out; if (!(v.address && v.size) || !zc::view_fast(r.snap, v.address, v.size, nrecdiag::vb_align(), out)) return no(D_VB);
+        vb[bi] = out.buffer; vbo[bi] = out.offset; reads.push_back({ v.address, v.size }); }
+    for (uint32_t i = 0; i < vbn; i++) if (!vb[i]) { vb[i] = zero_vb; vbo[i] = 0; }   // a gap the pipeline does not read
+    Buffer ibuf{}; VkIndexType it = VK_INDEX_TYPE_UINT16;
+    if (ix) { const uint64_t bytes = uint64_t(count) << ix->itype; it = ix->itype == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32; if (!zc::view_fast(r.snap, ix->ibuf, bytes, nrecdiag::ib_align(ix->itype), ibuf)) return no(D_IB); reads.push_back({ ix->ibuf, bytes }); }
+    // set 0 payload (before anything is written: a refusal must leave the run as it was)
+    struct E { VkDescriptorType t; VkDeviceAddress a; VkDeviceSize n; uint32_t off, dsize; VkBuffer vb; VkDeviceSize vo; uint8_t kind; uint8_t ns; };
+    thread_local std::vector<E> pay; pay.clear(); const VkDeviceSize ua = properties.limits.minUniformBufferOffsetAlignment, sa = properties.limits.minStorageBufferOffsetAlignment;
+    for (const Src &x : rc.src) { E e{}; e.t = x.type; e.off = x.off; e.dsize = x.dsize; e.kind = x.kind; e.ns = x.ns; Buffer out; zc::Backing *bk = nullptr;
+        switch (x.kind) {
+        case S_UB: { const NVNbufferRange &u = s.ub[x.ns][x.slot]; if (!(u.address && u.size)) return no(D_UB); const uint64_t copy = std::min<uint64_t>(u.size, x.bytes ? x.bytes : 65536);
+            if (!zc::view_fast(r.snap, u.address, copy, ua, out, &bk)) return no(D_UB); e.a = descbuf::addr(out.buffer) + out.offset; if (!e.a) return no(D_UB); e.n = uniform_range(size_t(copy)); e.vb = out.buffer; e.vo = out.offset; reads.push_back({ u.address, copy }); break; }
+        case S_SB: { const NVNbufferRange &u = s.sb[x.ns][x.slot]; if (!(u.address && u.size)) return no(D_SB);
+            if (!zc::view_fast(r.snap, u.address, u.size, sa, out, &bk)) return no(D_SB); e.a = descbuf::addr(out.buffer) + out.offset; if (!e.a) return no(D_SB); e.n = u.size; e.vb = out.buffer; e.vo = out.offset; reads.push_back({ u.address, u.size }); break; }
+        case S_SUPPORT: { std::shared_lock<std::shared_mutex> l(sup_mu); auto f = sups.find({ s.viewport.width, s.viewport.height }); if (f == sups.end()) return no(D_SUPPORT);
+            e.vb = f->second.buffer; e.vo = f->second.offset; e.n = 1392; break; }
+        case S_C1: e.vb = x.c1->buffer; e.vo = x.c1->offset; e.n = x.c1->size; break;
+        case S_DRV0: case S_DRV2: e.n = 0x1000; break;   // filled below (ring)
+        default: return no(D_SRC); }
+        pay.push_back(e); }
+    // ---- commit: from here the draw is native ----
+    Gen &g = *r.g; const bool rt_same = r.open >= 0 && r.cur_pass == rc.pass && !memcmp(r.rt, &s.rt, sizeof(p_set_rt));
+    if (r.open >= 0 && !rt_same) close_run(r);
+    if (r.open < 0) {
+        VkCommandBuffer cb = cb_take(g); if (!cb) return no(D_RING);
+        VkCommandBufferInheritanceInfo inh{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO}; inh.renderPass = rc.pass; inh.subpass = 0; inh.occlusionQueryEnable = VK_TRUE; inh.queryFlags = VK_QUERY_CONTROL_PRECISE_BIT;
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT | VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT; bi.pInheritanceInfo = &inh;
+        if (vkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) return no(D_RING);
+        Run run; run.cb = cb; run.first_op = op_index; run.recipes_gen = r.recipes_gen; run.pipes_gen = rc.pipes_gen; for (unsigned i = 0; i < 6; i++) run.sh[i] = s.shader[i]; run.count_samples = s.count_samples;
+        add_slices(r, run, rc); r.nat->runs.push_back(std::move(run)); r.open = int(r.nat->runs.size() - 1); ++r.runs;
+        r.cur_pipe = VK_NULL_HANDLE; r.dc_all = true; r.have_vp = false; r.desc_chunk = UINT32_MAX; r.cur_layout = VK_NULL_HANDLE; r.vbn = 0; memset(r.vb, 0, sizeof r.vb); r.ib = VK_NULL_HANDLE; r.cur_pass = rc.pass; memcpy(r.rt, &s.rt, sizeof(p_set_rt)); }
+    Run &run = r.nat->runs[size_t(r.open)]; const VkCommandBuffer cb = run.cb;
+    // set 0 block
+    uint32_t dci = 0; VkDeviceSize doff = 0;
+    if (!ring_alloc(g.desc, std::max<VkDeviceSize>(rc.lay_size, 1), std::max<VkDeviceSize>(descbuf::props.descriptorBufferOffsetAlignment, 1), VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT | VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT, dci, doff)) {
+        ++r.def[D_RING]; return false; }   // nothing recorded into the run for this draw yet: it is still a plain DEFER (the run stays as it was)
+    uint8_t *blk = g.desc.c[dci].map + doff; memset(blk, 0, size_t(rc.lay_size));
+    for (E &e : pay) {
+        if (e.kind == S_DRV0 || e.kind == S_DRV2) { const unsigned bank = e.kind == S_DRV2 ? 1 : 0; Rec::Drv &dv = r.drv[e.ns][bank];
+            thread_local std::vector<uint8_t> key; key.clear(); auto put = [&](const void *p, size_t n) { const uint8_t *b = static_cast<const uint8_t*>(p); key.insert(key.end(), b, b + n); };
+            if (bank == 0) put(s.sb[e.ns], sizeof s.sb[0]); else { put(s.tex[e.ns], sizeof s.tex[0]); put(s.samp[e.ns], sizeof s.samp[0]); put(s.img[e.ns], sizeof s.img[0]); }
+            if (!dv.ok || dv.src != key) { uint32_t ci; VkDeviceSize o; if (!ring_alloc(g.data, 0x1000, std::max<VkDeviceSize>(ua, 16), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, ci, o)) { e.a = 0; dv.ok = false; continue; }
+                uint8_t *dst = g.data.c[ci].map + o; memset(dst, 0, 0x1000); fill_driver_of(s, dst, e.ns, bank ? 2 : 0); dv.ok = true; dv.a = g.data.c[ci].dev + o; dv.buf = g.data.c[ci].buf; dv.off = o; dv.src = key; }
+            e.a = dv.a; e.vb = dv.buf; e.vo = dv.off; }
+        else if (!e.a && e.vb) e.a = descbuf::addr(e.vb) + e.vo;
+        VkDescriptorGetInfoEXT gi{VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT}; gi.type = e.t; VkDescriptorAddressInfoEXT ad{VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT}; ad.address = e.a; ad.range = e.n;
+        if (e.t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) gi.data.pUniformBuffer = e.a ? &ad : nullptr; else gi.data.pStorageBuffer = e.a ? &ad : nullptr;
+        if (e.off + e.dsize <= rc.lay_size) descbuf::p_get(cfg.device, &gi, e.dsize, blk + e.off); }
+    // encode
+    if (r.cur_pipe != rc.pipe) { vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, rc.pipe); r.cur_pipe = rc.pipe; }
+    dyn_apply(cb, r.dc, r.dc_all, rc.vals, s); r.dc_all = false;
+    if (!r.have_vp || memcmp(&r.vp, &vp, sizeof vp)) { vkCmdSetViewport(cb, 0, 1, &vp); r.vp = vp; }
+    if (!r.have_vp || memcmp(&r.sc, &sc, sizeof sc)) { vkCmdSetScissor(cb, 0, 1, &sc); r.sc = sc; } r.have_vp = true;
+    if (r.desc_chunk != dci) { VkDescriptorBufferBindingInfoEXT bb[2]{}; for (int i = 0; i < 2; i++) { bb[i].sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT; bb[i].usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT | VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT; }
+        bb[0].address = g.desc.c[dci].dev; bb[1].address = rc.pool ? rc.heap_dev : g.desc.c[dci].dev; descbuf::p_bind(cb, 2, bb); r.desc_chunk = dci; r.cur_layout = VK_NULL_HANDLE; }
+    { const uint32_t idx[2] = { 0, 1 }; const VkDeviceSize off[2] = { doff, rc.heap_off }; const bool both = rc.pool && r.cur_layout != rc.layout; descbuf::p_offs(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, rc.layout, 0, both ? 2 : 1, idx, off); r.cur_layout = rc.layout; }
+    if (vbn && (r.vbn != vbn || memcmp(r.vb, vb, vbn * sizeof vb[0]) || memcmp(r.vbo, vbo, vbn * sizeof vbo[0]))) { vkCmdBindVertexBuffers(cb, 0, vbn, vb, vbo); memcpy(r.vb, vb, sizeof vb); memcpy(r.vbo, vbo, sizeof vbo); r.vbn = vbn; }
+    if (ix) { if (r.ib != ibuf.buffer || r.ibo != ibuf.offset || r.it != it) { vkCmdBindIndexBuffer(cb, ibuf.buffer, ibuf.offset, it); r.ib = ibuf.buffer; r.ibo = ibuf.offset; r.it = it; }
+        vkCmdDrawIndexed(cb, dcost::count(prim, uint32_t(count)), dcost::inst(uint32_t(ix->instances)), 0, ix->base_vertex, uint32_t(ix->base_instance)); }
+    else vkCmdDraw(cb, dcost::count(prim, uint32_t(count)), 1, uint32_t(first), 0);
+    // bookkeeping
+    run.last_op = op_index; ++run.draws; run.restart_eff = rc.restart_eff; run.pool |= rc.pool; run.reads.insert(run.reads.end(), reads.begin(), reads.end());
+    if (s.ds.dt || s.ds.st || s.bounds.enable) run.depth_used = true; if (s.rt.depth && (s.ds.dw || s.ds.st)) run.depth_written = true; for (int i = 0; i < s.rt.n && i < 8; i++) if (s.rt.color[i]) run.color = true;
+    r.nat->keep.push_back(rp);
+    if (r.verify) { VRec v{}; v.pipe = rc.pipe; v.vals = rc.vals; v.vp = vp; v.sc = sc; v.vbmask = 0; for (uint32_t i = 0; i < rc.nb; i++) { const uint32_t bi = rc.b[i].binding; if (int(bi) != rc.zero) { v.vbmask |= 1u << bi; v.vb[bi] = vb[bi]; v.vbo[bi] = vbo[bi]; } }
+        v.ib = ix ? ibuf.buffer : VK_NULL_HANDLE; v.ibo = ix ? ibuf.offset : 0; v.it = it; v.count = uint32_t(count); v.inst = ix ? uint32_t(ix->instances) : 1; v.first = ix ? 0 : uint32_t(first); v.first_inst = ix ? uint32_t(ix->base_instance) : 0; v.base_vertex = ix ? ix->base_vertex : 0;
+        for (auto &e : pay) { v.pay.push_back({ e.vb, e.vo, e.n }); v.pay_kind.push_back(e.kind); } run.vr.push_back(std::move(v)); }
+    if (r.nat->at.size() <= op_index) { r.nat->at.resize(op_index + 1, -1); r.nat->draw_ix.resize(op_index + 1, 0); }
+    r.nat->at[op_index] = r.open; r.nat->draw_ix[op_index] = uint16_t(std::min<uint32_t>(run.draws - 1, 0xffff)); ++r.native;
+    return true; }
+// a kept record (not a state delta): op_index = its index in the block's ops
+void op(Rec *rp, uint32_t o, const uint8_t *p, uint32_t n, uint32_t op_index) {
+    Rec &r = *rp; State &s = r.t->rs;
+    switch (o) {
+    case OP_DRAW: { ++r.draws; if (n < sizeof(p_draw)) { close_run(r); return; } p_draw a; memcpy(&a, p, sizeof a); if (!draw(r, op_index, a.prim, a.first, a.count, nullptr)) close_run(r); return; }
+    case OP_DRAW_IDX: { ++r.draws; if (n < sizeof(p_draw_idx)) { close_run(r); return; } p_draw_idx a; memcpy(&a, p, sizeof a); if (!draw(r, op_index, a.prim, 0, a.count, &a)) close_run(r); return; }
+    case OP_BIND_PROGRAM: { if (n < sizeof(p_bind_program)) { r.prog_ok = false; return; } p_bind_program a; memcpy(&a, p, sizeof a);
+        for (unsigned st = 0; st < 6; st++) if (a.stages & (1u << nvn_stage[st])) s.shader[st] = nullptr; if (!a.prog) return;
+        ProgVal v{}; bool hit = false; { std::shared_lock<std::shared_mutex> l(prog_mu); auto f = progs.find(a.prog); if (f != progs.end() && f->second.serial == uint32_t(a.prog->serial)) { v = f->second; hit = true; } }
+        if (!hit) { r.prog_ok = false; return; } r.prog_ok = true;
+        for (unsigned i = 0; i < 6; i++) { Shader *x = v.sh[i]; if (x && (a.stages & (1u << nvn_stage[x->stage]))) s.shader[x->stage] = x; } return; }   // stays in the run (deterministic: the program's shaders)
+    case OP_UPDATE_UB: { if (n >= 16 && r.open >= 0) { uint64_t a[2]; memcpy(a, p, 16); if (overlaps(r.nat->runs[size_t(r.open)].reads, a[0], a[1])) close_run(r); } return; }   // memory, not State: ends the run only when a draw of it read the bytes
+    case OP_RESET_COUNTER: s.count_samples = true; close_run(r); return;
+    case OP_X_RENDER_COND: close_run(r); return;
+    case OP_X_FENCE_SYNC: return;
+    case OP_COUNT_: if (n >= 4) memcpy(&s.patch_size, p, 4); return;
+    case OP_X_DEPTH_CLAMP: if (n >= 4) { p_flag f; memcpy(&f, p, sizeof f); s.depth_clamp = f.on != 0; } return;
+    case OP_X_RAST_DISCARD: if (n >= 4) { p_flag f; memcpy(&f, p, sizeof f); s.rast_discard = f.on != 0; } return;
+    case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: close_run(r); return;
+    default:
+        if (o == OP_COUNT_ + 3 || o == OP_COUNT_ + 7 || o == OP_COUNT_ + 8) { ++r.draws; ++r.def[D_OTHERDRAW]; }
+        close_run(r); return; }   // anything else: the old path at its place, the next draw opens a new run
+}
+void rec_end(Rec *rp, rxc::Block *b) {
+    Rec &r = *rp; close_run(r);
+    // runs whose first op lies after a refusal never reach the submit (the block is dropped); a block without runs carries nothing
+    if (!b->valid || r.nat->runs.empty()) { delete r.nat; r.nat = nullptr; }
+    else { r.nat->at.resize(b->ops.size(), -1); r.nat->draw_ix.resize(b->ops.size(), 0); Native *nat = r.nat; b->nr = std::shared_ptr<void>(nat, [](void *x) { delete static_cast<Native*>(x); }); }
+    const uint64_t ns = timing_clock() - r.t0; r_ns.fetch_add(ns, std::memory_order_relaxed); r_thread_ns[r.t->id & 7].fetch_add(ns, std::memory_order_relaxed); r_handles.fetch_add(1, std::memory_order_relaxed);
+    r_draws.fetch_add(r.draws, std::memory_order_relaxed); r_native.fetch_add(r.native, std::memory_order_relaxed); r_runs.fetch_add(r.runs, std::memory_order_relaxed);
+    for (unsigned i = 0; i < D_N; i++) if (r.def[i]) r_def[i].fetch_add(r.def[i], std::memory_order_relaxed); }
+
+// ---- submit side (nvn-translate) ----
+const VRec *vcur = nullptr;   // verify: the native encoding of the draw the old path is running
+bool globals_ok() {
+    return mode == 1 && !capture.active && !draw_log_fp && !indlog_left && !taafix::probe_on() && !crumbs::active && !skipk::any && !pipeguard::gskip_n && !pending_prog.on && !missing_program
+        && !vkrec::on && !occb::on() && !fcache::cur && !stagesets::ps() && !pipe_stats && dynall::mode == 1 && condr::kind == 0; }
+// draw()'s pass part for the current State (create_pass, parts, occlusion run, begin_pass, lazy clear)
+void open_pass_for(Run &run) {
+#ifdef DM_GAME_ETERNAL
+    if (run.pool && bindless::uses(false)) bindless::sync(recording_slot().cmd, false);
+#endif
+    Commands c(true); Pass p; create_pass(p, c);
+    if (parts::mode > 0 && (!open_pass.cmd || open_pass.cmd != c.command || open_pass.pass != p.pass || open_pass.framebuffer != p.framebuffer) && part_due()) { end_open_pass(); part_cut(1); c.command = recording_slot().cmd; }
+    VkQueryPool occlusion{}; uint32_t occlusion_index = 0; bool counting = state.count_samples && !no_occlusion_queries && !ab_off("occ");
+    if (counting && g1::tail_gap) { counting = false; ++g1::tail_draws; ++g1::tail_gap_draws; }
+    const bool new_run = counting && (!occlusion_batch_enabled || ab_off("query") || !open_occlusion.cmd || open_pass.cmd != c.command || open_pass.pass != p.pass || open_pass.framebuffer != p.framebuffer);
+    if (new_run) occlusion_query(occlusion, occlusion_index);
+    if (open_pass.cmd != c.command || open_pass.pass != p.pass || open_pass.framebuffer != p.framebuffer) { end_open_pass();
+#ifdef DM_GAME_ETERNAL
+        if (run.pool) bindless::before_pass(c.command);
+#endif
+        begin_pass(p, c); open_pass.cmd = c.command; open_pass.pass = p.pass; open_pass.framebuffer = p.framebuffer; open_pass.images = p.images; rt_age(p.images); open_pass.depth_attached = state.rt.depth != nullptr;
+        for (auto *pi : p.images) { if (pi->prior_write > barrier_seq) open_pass.dirty_begin = true; if (pi->aspects & VK_IMAGE_ASPECT_DEPTH_BIT) pi->lrz_slot = slot_serial; } ++perf.passes; }
+    if (lazy_pending) lazy_clear_begin(p, c.command);
+    open_pass.draws += run.draws; if (run.depth_used) open_pass.depth_used = true; if (run.depth_written) open_pass.depth_written = true; if (run.color) open_pass.color_targets = true;
+    if (new_run) { end_occlusion_query(); begin_occlusion_query(c.command, occlusion, occlusion_index); }
+    for (auto &v : run.reads) zc::stamp_view_addr(v.first, v.second);   // [zc31] a replay-time CPU write over these pages is now a hazard (a GPU write in order)
+    p_exec(c.command, 1, &run.cb);
+    bind_cache_reset();   // the primary's bound state is undefined after vkCmdExecuteCommands
+    state.restart_eff = run.restart_eff; pipe_memo_valid = false; }
+// execute_pre, before a kept record: 1 = the record was a native draw (skipped or executed with its run); 0 = run it on the old path
+int at_op(rxc::Block *b, uint32_t i) {
+    Native *nat = static_cast<Native*>(b->nr.get()); if (!nat || i >= nat->at.size() || nat->at[i] < 0) return 0;
+    Run &run = nat->runs[size_t(nat->at[i])];
+    if (i == run.first_op) {
+        auto fb = [&](Fb f) { ++s_fb[f]; s_fb_draws += run.draws; run.state = 2; return 0; };
+        if (mode == 2) { run.state = 2; }
+        else if (!globals_ok()) return fb(F_GLOBAL);
+        else if (stats.presents.load(std::memory_order_relaxed) > nat->frame + AGE) return fb(F_AGE);
+        else if (run.recipes_gen != recipes_gen.load(std::memory_order_acquire) || run.pipes_gen != dynall::pipes_gen.load(std::memory_order_acquire)) return fb(F_GEN);
+        else if (memcmp(state.shader, run.sh, sizeof run.sh)) return fb(F_SHADER);
+        else if (state.count_samples != run.count_samples) return fb(F_COUNT);
+        else { for (auto &c : run.chk) if (memcmp(reinterpret_cast<const uint8_t*>(&state) + c.off, run.blob.data() + c.at, c.len)) return fb(F_SLICE);
+            // a copy-path GPU result pending over bytes the run reads in place: the old path reads the result (pending_view), guest memory does not have it yet
+            for (auto &v : run.reads) if (wb_box.may(v.first, v.second)) for (auto &w : pending_writebacks) if (!wb_direct(w) && xbg_wb_overlaps(v.first, v.second, w.addr, w.bytes)) return fb(F_PENDING);
+            run.state = 1; } }
+    if (run.state == 2) { if (mode == 2 && nat->draw_ix[i] < run.vr.size()) vcur = &run.vr[nat->draw_ix[i]]; return 0; }
+    if (run.state != 1) return 0;
+    if (i == run.last_op) { if (condr::kind != 0) { ++s_fb[F_COND]; }   // (cannot happen: a condition op ends the run)
+        const uint64_t t0 = timing_clock(); open_pass_for(run); stats.draws.fetch_add(run.draws, std::memory_order_relaxed); ++s_runs; s_draws += run.draws; s_ns += timing_clock() - t0;
+        Slot &sl = recording_slot(); sl.retire.objects.push_back(b->nr);   // the secondary's pool generation, the snapshot's Backings and the recipes' pipelines outlive the GPU's use
+    }
+    return 1; }
+// verify (DM_GFX_NREC=2): draw() at its bind site, with what it bound
+bool is_zc_buffer(VkBuffer b) { const auto s = zc::take_snap(); if (!s) return false; for (auto &e : s->e) if (e.buffer == b) return true; return false; }
+void verify_draw(VkPipeline pipe, const VkViewport &vp, const VkRect2D &sc, const std::vector<std::pair<uint32_t,Buffer*>> &vbs, const Buffer *ib, VkIndexType it, const Descriptors &d,
+                 uint32_t count, uint32_t inst, uint32_t first, uint32_t first_inst, int32_t base_vertex, bool indexed) {
+    const VRec *v = vcur; vcur = nullptr; if (!v) return; ++v_checks; const char *bad = nullptr; char detail[160] = "";
+    if (pipe != v->pipe) bad = "pipeline";
+    else if (const char *w = dynall::vals_diff(dynall::cur, v->vals)) { bad = "dynamic values"; snprintf(detail, sizeof detail, "%s", w); }
+    else if (memcmp(&vp, &v->vp, sizeof vp)) bad = "viewport";
+    else if (memcmp(&sc, &v->sc, sizeof sc)) bad = "scissor";
+    else if (indexed && ib && is_zc_buffer(ib->buffer) && (ib->buffer != v->ib || ib->offset != v->ibo || it != v->it)) bad = "index buffer";
+    else if (count != v->count || inst != v->inst || (!indexed && first != v->first) || (indexed && (base_vertex != v->base_vertex || first_inst != v->first_inst))) bad = "draw arguments";
+    else { for (auto &x : vbs) if (x.first < 16 && (v->vbmask >> x.first & 1) && is_zc_buffer(x.second->buffer) && (x.second->buffer != v->vb[x.first] || x.second->offset != v->vbo[x.first])) { bad = "vertex buffer"; snprintf(detail, sizeof detail, "binding %u", x.first); break; }
+        if (!bad) { if (d.payload.size() != v->pay.size()) bad = "set-0 size";
+            else for (size_t i = 0; i < v->pay.size(); i++) { const uint8_t k = v->pay_kind[i]; if (k == S_DRV0 || k == S_DRV2) continue; const VkDescriptorBufferInfo &o = d.payload[i].buffer, &m = v->pay[i];
+                if (o.buffer != m.buffer && !is_zc_buffer(o.buffer)) { ++v_copied; continue; }   // the old path copied these bytes (sticky / snapshot): nrec reads them in place (ZC_STICKY=2)
+                if (o.buffer != m.buffer || o.offset != m.offset || (o.range != m.range && o.range != VK_WHOLE_SIZE)) { bad = "set-0 buffer"; snprintf(detail, sizeof detail, "element %zu kind %u old %p+%llu/%llu nrec %p+%llu/%llu", i, unsigned(k), (void*)o.buffer, (unsigned long long)o.offset, (unsigned long long)o.range, (void*)m.buffer, (unsigned long long)m.offset, (unsigned long long)m.range); break; } } } }
+    if (bad) { ++v_bad; if (v_bad_total++ < 16) xbg_logf("【红】NVN nrec verify: draw %llu: %s differs %s (vs=%s ps=%s)", (unsigned long long)stats.draws.load(), bad, detail, state.shader[0] ? state.shader[0]->key.c_str() : "-", state.shader[4] ? state.shader[4]->key.c_str() : "-"); } }
+void report(double f) {
+    init(); const double rh = double(r_handles.exchange(0)); if (mode <= 0 && !rh && !s_runs) return;
+    const double rns = double(r_ns.exchange(0)), rd = double(r_draws.exchange(0)), rn = double(r_native.exchange(0)), rr = double(r_runs.exchange(0));
+    char def[400]; int at = 0; for (unsigned i = 0; i < D_N; i++) { const double x = double(r_def[i].exchange(0)); if (x) at += snprintf(def + at, sizeof def - size_t(at), " %s=%.1f", def_names[i], x / f); } def[at] = 0;
+    char th[200]; int tt = 0; for (unsigned i = 0; i < 8; i++) { const double x = double(r_thread_ns[i].exchange(0)); if (x) tt += snprintf(th + tt, sizeof th - size_t(tt), " t%u=%.2f", i, x / 1e6 / f); } th[tt] = 0;
+    char fbs[300]; int fa = 0; for (unsigned i = 0; i < F_N; i++) if (s_fb[i]) fa += snprintf(fbs + fa, sizeof fbs - size_t(fa), " %s=%.1f", fb_names[i], s_fb[i] / f); fbs[fa] = 0;
+    xbg_logf("NVN PERF nrec mode=%d per_frame rec handles=%.1f draws=%.1f native=%.1f runs=%.1f (%.1f draws/run) defer:%s | rec_ms=%.2f by_thread:%s | recipes=%zu new=%.1f pub_checks=%.1f | submit runs=%.1f draws=%.1f front_us/draw=%.2f fallback runs:%s (draws %.1f) | verify checks=%.1f bad=%.1f old_copied=%.1f | ring_mb=%.1f",
+        mode, rh / f, rd / f, rn / f, rr / f, rr ? rn / rr : 0.0, def, rns / 1e6 / f, th, recipes.size(), pub_new / f, pub_n / f, s_runs / f, s_draws / f, s_draws ? double(s_ns) / 1e3 / double(s_draws) : 0.0, fbs, s_fb_draws / f, v_checks / f, v_bad / f, v_copied / f, double(ring_chunks.load()) * double(RING_CHUNK) / 1048576.0);
+    s_runs = s_draws = s_ns = s_fb_draws = v_checks = v_bad = v_copied = pub_new = pub_n = 0; for (auto &x : s_fb) x = 0; }
+} // namespace nrec
+void nrec_report(double f) { nrec::report(f); }
+void nrec_recipes_clear() { nrec::recipes_clear(); }
