@@ -10406,11 +10406,14 @@ inline void gpu_end(VkCommandBuffer cmd){if(vkrec::on)vkrec::CmdCondEnd(reinterp
 // everywhere = wrong one). Draws with a cull mode of their own are left alone. Risk: a two-sided surface in a depth-only draw loses its back
 // side in the pre-pass depth (holes seen from behind). Always counted: NVN PERF prepass (GS-dropped depth-only draws by NVN cull mode).
 namespace ppcull{
-int mode=-1;uint64_t draws=0,by_cull[4]{},forced=0,indices=0;
+int mode=-1;uint64_t draws=0,by_cull[4]{},forced=0,indices=0;std::map<std::array<uint32_t,5>,uint64_t> vi;   // vi: (inputs, NVN format of the first, offset, stride, index type) -> draws
 inline int get(){if(mode<0)mode=int(std::clamp(ctl_num("DM_GFX_PREPASS_CULL",0),0ll,2ll));return mode;}
 void report(double f){if(!draws && mode<=0)return;
     xbg_logf("NVN PERF prepass per_frame gs_dropped_depth_only=%.1f indices=%.0f cull none=%.1f front=%.1f back=%.1f both=%.1f forced=%.1f | DM_GFX_PREPASS_CULL=%d",
              draws/f,indices/f,by_cull[0]/f,by_cull[1]/f,by_cull[2]/f,by_cull[3]/f,forced/f,get());
+    {std::vector<std::pair<uint64_t,std::array<uint32_t,5>>> v;for(auto &e:vi)v.push_back({e.second,e.first});std::sort(v.begin(),v.end(),[](auto &x,auto &y){return x.first>y.first;});
+     std::string t;for(size_t i=0;i<v.size() && i<4;i++){char b[128];const auto &k=v[i].second;snprintf(b,sizeof b," [inputs=%u fmt=%u vk=%u off=%u stride=%u itype=%u: %.1f]",k[0],k[1]>>16,k[1]&0xffff,k[2],k[3],k[4],v[i].first/f);t+=b;}
+     if(!t.empty())xbg_logf("NVN PERF prepass_vi per_frame (vertex input of those draws, top 4):%s",t.c_str());vi.clear();}
     draws=indices=forced=0;for(auto &c:by_cull)c=0;}
 }
 struct GsPassthru{Shader *saved=nullptr;int cull_saved=-1;   // cull_saved: [ETERNAL gpucost] DM_GFX_PREPASS_CULL, restored with the GS
@@ -10656,7 +10659,9 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
         // mode 3 also drops it from pre-pass draws with a fragment shader (alpha-tested: grates, stairs): the culling GSs copy their
         // varyings through unchanged (1899be72: in locations 2 / 3 -> out 2 / 3, position from gl_in), so the VS outputs feed the PS directly
         if(gs_bypass_mode()>=2 && (!state.shader[4] || gs_bypass_mode()>=3) && !gs_passthru.saved){gs_passthru.saved=state.shader[3];state.shader[3]=nullptr;static uint64_t dropped=0;if(!(dropped&(dropped+1)))xbg_logf("NVN GS-cull bypass: depth-only pre-pass draws without the culling GS: %llu",(unsigned long long)dropped+1);++dropped;
-            if(!state.shader[4]){++ppcull::draws;ppcull::indices+=uint64_t(uint32_t(count))*std::max<uint32_t>(1,indexed->instances);++ppcull::by_cull[state.poly.cull&3u];   // [ETERNAL gpucost] DM_GFX_PREPASS_CULL
+            if(!state.shader[4]){++ppcull::draws;ppcull::indices+=uint64_t(uint32_t(count))*std::max<uint32_t>(1,indexed->instances);++ppcull::by_cull[state.poly.cull&3u];
+                {const Shader *vs=state.shader[0];std::array<uint32_t,5> k{0,0,0,0,uint32_t(indexed->itype)};if(vs && !vs->inputs.empty() && vs->inputs[0]<16){va_st a;memcpy(&a,&state.attrib[vs->inputs[0]],4);   // [ETERNAL gpucost] NVN PERF prepass_vi
+                    k[0]=uint32_t(vs->inputs.size());k[1]=(uint32_t(a.fmt)<<16)|(uint32_t(format(a.fmt))&0xffffu);k[2]=a.offset;k[3]=a.stream<16?state.stream[a.stream].stride:0;}if(ppcull::vi.size()<256)++ppcull::vi[k];}   // [ETERNAL gpucost] DM_GFX_PREPASS_CULL
                 if(ppcull::get()>0 && state.poly.cull==0){gs_passthru.cull_saved=0;state.poly.cull=ppcull::get()==1?2u:1u;++ppcull::forced;}}}}
     if(draw_log_fp){fprintf(draw_log_fp,"DRAW %u ind=%d vs=%s ps=%s gs=%s count=%d inst=%u rt=",draw_log_n++,gi?(gi->count?2:1):0,state.shader[0]?state.shader[0]->key.c_str():"-",state.shader[4]?state.shader[4]->key.c_str():"-",state.shader[3]?state.shader[3]->key.c_str():"-",count,instances);
         for(int i=0;i<state.rt.n;i++)fprintf(draw_log_fp,"%llu:%#x ",state.rt.color[i]?(unsigned long long)state.rt.color[i]->serial:0ull,state.rt.color[i]?state.rt.color[i]->d.format:0);
