@@ -437,7 +437,10 @@ extern "C" int dm_vk_dmabuf __attribute__((weak));   // [ETERNAL zcfix] vulkan_p
 extern "C" PFN_vkVoidFunction dm_vk_instance_proc(const char *name) __attribute__((weak));   // [ETERNAL zcfix] vulkan_present.cpp: vkGetInstanceProcAddr on its instance
 extern "C" int dm_vk_bda __attribute__((weak));   // [ETERNAL] vulkan_present.cpp: bufferDeviceAddress enabled (DM_GFX_BDA=1 and the device has it)
 extern "C" int dm_vk_cond_render __attribute__((weak));
-extern "C" int dm_vk_desc_buf __attribute__((weak));   // [ETERNAL descbuf] vulkan_present.cpp: VK_EXT_descriptor_buffer enabled (only with DM_GFX_DESC_BUF>0)
+extern "C" int dm_vk_desc_buf __attribute__((weak));
+extern "C" int dm_vk_nested __attribute__((weak));   // [ETERNAL nrec6] vulkan_present.cpp: VK_EXT_nested_command_buffer enabled (DM_GFX_NREC>0 at boot)
+// [ETERNAL nrec6] render passes begin with inline + secondary contents when nrec may execute secondaries in them (namespace nrec)
+inline VkSubpassContents pass_contents(){static const VkSubpassContents v=[]{const char *e=getenv("DM_GFX_NREC");return e && atoi(e)>0 && &dm_vk_nested && dm_vk_nested>0?VK_SUBPASS_CONTENTS_INLINE_AND_SECONDARY_COMMAND_BUFFERS_EXT:VK_SUBPASS_CONTENTS_INLINE;}();return v;}   // [ETERNAL descbuf] vulkan_present.cpp: VK_EXT_descriptor_buffer enabled (only with DM_GFX_DESC_BUF>0)
 namespace descbuf{extern bool audit_due;void audit(unsigned);bool addr_boot();bool on();VkDescriptorSetLayout heap_layout();void forget_view(VkImageView);void forget_samplers();void layouts_cleared();void slot_retired(unsigned);void report(double);const char *ctl(const char*,long long);}   // [ETERNAL descbuf] xbg_descbuf.h / xbg_descbuf_bind.h
 extern "C" int dm_vk_dynall __attribute__((weak));   // [ETERNAL nrec] vulkan_present.cpp: extended dynamic state 1/2/3 + vertex input dynamic enabled (only with DM_GFX_PIPE_SHADERS>0)
 extern "C" int dm_vk_push_desc __attribute__((weak)),dm_vk_push_max __attribute__((weak));   // [P5] vulkan_present.cpp: VK_KHR_push_descriptor enabled (only with DM_GFX_PUSH_DESC>0), its maxPushDescriptors
@@ -9714,7 +9717,7 @@ void lrz_touch_before(const Pass &p,VkCommandBuffer cmd){
     if(lrz_prev_serial && lrz_prev_serial!=dim->source.serial){auto it=images.find(lrz_prev_serial);if(it!=images.end() && lrz_touch_image(*it->second,cmd))++lrz_touches;}
     lrz_prev_serial=dim->source.serial;
 }
-void begin_pass(Pass &p,Commands &c){flk::on_pass(p.width,p.height);if(flk::barrier>0 && storage_unbarriered && gbar::keep(gbar::I_STORAGE_PASS,write_seq>gbar::guest_seq)){full_barrier(c.command);++flk::flushes;}lrz_touch_before(p,c.command);gsync::lean_pre(p,c.command);gsync::on_begin(p.framebuffer,p.width,p.height);pass_prof_begin(p,c.command);VkRenderPassBeginInfo b{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};b.renderPass=p.pass;b.framebuffer=p.framebuffer;b.renderArea.extent={p.width,p.height};vkrec::CmdBeginRenderPass(c.command,&b,VK_SUBPASS_CONTENTS_INLINE);}
+void begin_pass(Pass &p,Commands &c){flk::on_pass(p.width,p.height);if(flk::barrier>0 && storage_unbarriered && gbar::keep(gbar::I_STORAGE_PASS,write_seq>gbar::guest_seq)){full_barrier(c.command);++flk::flushes;}lrz_touch_before(p,c.command);gsync::lean_pre(p,c.command);gsync::on_begin(p.framebuffer,p.width,p.height);pass_prof_begin(p,c.command);VkRenderPassBeginInfo b{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};b.renderPass=p.pass;b.framebuffer=p.framebuffer;b.renderArea.extent={p.width,p.height};vkrec::CmdBeginRenderPass(c.command,&b,pass_contents());}   /* [ETERNAL nrec6] */
 // [ETERNAL gpu-ports, from DOOM 2016 r3] DM_GFX_LAZY_CLEAR. lazy_clear_open records the pass instead of beginning it; the clears of the whole framebuffer that
 // follow collect in lzc (later ones of the same aspect replace earlier ones, as they would overwrite them). The next draw in that pass (draw() matched open_pass, so
 // nothing read or wrote the attachments in between: every other use ends the open pass) begins it through a twin render pass with loadOp / stencilLoadOp CLEAR on
@@ -9757,7 +9760,7 @@ void lazy_clear_begin(Pass &p,VkCommandBuffer cmd){
     VkRenderPass twin=ok?lazy_twin(lzc.pass.pass,mask):VK_NULL_HANDLE;
     if(!twin){lazy_clear_flush();return;}
     lazy_pending=false;flk::on_pass(p.width,p.height);if(flk::barrier>0 && storage_unbarriered && gbar::keep(gbar::I_STORAGE_PASS,write_seq>gbar::guest_seq)){full_barrier(cmd);++flk::flushes;}lrz_touch_before(p,cmd);gsync::lean_pre(p,cmd);gsync::on_begin(p.framebuffer,p.width,p.height);pass_prof_begin(p,cmd);VkRenderPassBeginInfo b{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};b.renderPass=twin;b.framebuffer=p.framebuffer;b.renderArea.extent={p.width,p.height};b.clearValueCount=n;b.pClearValues=values;
-    vkrec::CmdBeginRenderPass(cmd,&b,VK_SUBPASS_CONTENTS_INLINE);++gp_lazy_folded;}
+    vkrec::CmdBeginRenderPass(cmd,&b,pass_contents());++gp_lazy_folded;}   // [ETERNAL nrec6] pass_contents
 // [ETERNAL] DM_GFX_HOLES_FIX (bit mask, default 0 = off; level holes, walls / floor missing from the shading passes): bit 1 = the
 // polygon-offset enable of NVN is a per-primitive-class mask (POINT 1 / LINE 2 / FILL 4); the translation turned depth bias on for
 // any non-zero mask, also when only the point / line bit was set and the draw fills triangles. With the bit set the bias is enabled
