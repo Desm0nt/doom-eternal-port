@@ -8302,7 +8302,9 @@ const Conf &conf(){
         // instead of a blank surface, as the Switch never shows a referenced texture missing).
         long long def_mb=768,def_scan=192,def_sub=24,def_sub_mb=48;
         {long long kb=0;if(FILE *m=fopen("/proc/meminfo","r")){char ln[128];while(fgets(ln,sizeof ln,m))if(sscanf(ln,"MemTotal: %lld kB",&kb)==1)break;fclose(m);}
-         if(kb>=11ll<<20){def_mb=2048;def_scan=1280;def_sub=1024;def_sub_mb=1024;}else if(kb>=7ll<<20){def_mb=1024;def_scan=512;def_sub=96;def_sub_mb=192;}}
+         // [ETERNAL cmp16] >= 11 GB was 2048 / 1280: moving in the 6000-draw area kept scan-only at the 1280 cap (owned 1480 of 2048), every ~10 s a scan
+         // request was refused and its id sampled the null texture for a submission (owner: "pieces of textures turn white for a moment while moving")
+         if(kb>=11ll<<20){def_mb=3072;def_scan=2304;def_sub=1024;def_sub_mb=1024;}else if(kb>=7ll<<20){def_mb=1024;def_scan=512;def_sub=96;def_sub_mb=192;}}
         c.budget=std::max<long long>(num("DM_GFX_BINDLESS_MB",def_mb),16)<<20;c.scan_budget=std::max<long long>(num("DM_GFX_BINDLESS_SCAN_MB",def_scan),0)<<20;
         if(c.scan_budget>c.budget)c.scan_budget=c.budget;
         c.sub_images=uint32_t(std::max<long long>(num("DM_GFX_BINDLESS_PER_SUB",def_sub),1));c.sub_bytes=std::max<long long>(num("DM_GFX_BINDLESS_PER_SUB_MB",def_sub_mb),1)<<20;
@@ -8344,11 +8346,12 @@ uint64_t eval_stale=0,scan_forgot=0,req_ns_total=0,scan_words_total=0;   // req_
 // DM_GFX_SCAN_EVICT_EVERY submissions); before, scan-only images filled the scan budget in the first minute and were never evicted.
 int res_fast(){static const int v=[]{const char *e=getenv("DM_GFX_RESIDENCY_FAST");int v=e && *e?atoi(e):1;xbg_logf("NVN DM_GFX_RESIDENCY_FAST=%d (owned walk / scan re-asks / second sync per draw; 2 = verify)",v);return v;}();return v;}
 bool scan_evict_on(){static const bool v=[]{const char *e=getenv("DM_GFX_SCAN_EVICT");const bool v=!(e && *e=='0');xbg_logf("NVN DM_GFX_SCAN_EVICT=%d (LRU eviction of stale scan-only images when scan requests are refused)",int(v));return v;}();return v;}
-struct EvictConf{uint64_t age,every;int64_t bytes;};
+struct EvictConf{uint64_t age,every;int64_t bytes,margin;};
 const EvictConf &evict_conf(){static const EvictConf c=[]{auto num=[](const char *n,long long d){const char *e=getenv(n);return e && *e?strtoll(e,nullptr,0):d;};
-    EvictConf c{uint64_t(std::max<long long>(num("DM_GFX_SCAN_EVICT_AGE",600),2)),uint64_t(std::max<long long>(num("DM_GFX_SCAN_EVICT_EVERY",32),1)),std::max<long long>(num("DM_GFX_SCAN_EVICT_MB",64),1)<<20};
-    xbg_logf("NVN scan evict: age %llu submissions, one round per %llu, %lld MB per round",(unsigned long long)c.age,(unsigned long long)c.every,(long long)(c.bytes>>20));return c;}();return c;}
-struct RFast{uint64_t walk_skipped=0,walks=0,scan_skipped=0,sync_skipped=0,sync_runs=0,verify_bad=0,evict_rounds=0,evict_none=0,refused=0;}rf;
+    EvictConf c{uint64_t(std::max<long long>(num("DM_GFX_SCAN_EVICT_AGE",600),2)),uint64_t(std::max<long long>(num("DM_GFX_SCAN_EVICT_EVERY",32),1)),std::max<long long>(num("DM_GFX_SCAN_EVICT_MB",64),1)<<20,
+        std::max<long long>(num("DM_GFX_SCAN_EVICT_MARGIN_MB",256),0)<<20};   // [ETERNAL cmp16] evict ahead once scan-only is within this of the scan budget (0 = only after a refusal, the old way)
+    xbg_logf("NVN scan evict: age %llu submissions, one round per %llu, %lld MB per round, ahead within %lld MB of the scan budget",(unsigned long long)c.age,(unsigned long long)c.every,(long long)(c.bytes>>20),(long long)(c.margin>>20));return c;}();return c;}
+struct RFast{uint64_t walk_skipped=0,walks=0,scan_skipped=0,sync_skipped=0,sync_runs=0,verify_bad=0,evict_rounds=0,evict_none=0,refused=0,evict_ahead=0;}rf;
 std::vector<uint64_t> scan_ok,scan_would;   // per id: res_gen() at which its scan request was settled (0: ask)
 const void *res_tt=nullptr;int32_t res_n=0;   // the registration table / size the current sync looks ids up in
 uint64_t res_gen(){uint64_t h=(tex_reg_gen+1)*0x9E3779B97F4A7C15ull;h=(h^live_gen)*0x100000001B3ull;h=(h^images_epoch)*0x100000001B3ull;h=(h^uint64_t(uintptr_t(res_tt)))*0x100000001B3ull;h=(h^uint64_t(uint32_t(res_n)))*0x100000001B3ull;return h|1;}
@@ -8448,8 +8451,11 @@ uint64_t owned_checked_epoch=0;   // images_epoch at the last owned check: no im
 // for the scan budget (note_refused): the guesses of an earlier area give way to the current one. Only images the last two
 // submissions did not touch (slot_use); the image is retired with the recording slot (evict) so a submission in flight keeps it.
 void scan_lru_evict(){
-    if(!scan_pressure || slot_serial<scan_evict_next || !scan_evict_on() || scan_stamp.size()!=POOL)return;
-    const EvictConf &ec=evict_conf();scan_pressure=false;scan_evict_next=slot_serial+ec.every;++rf.evict_rounds;
+    // [ETERNAL cmp16] ahead: scan-only within DM_GFX_SCAN_EVICT_MARGIN_MB of the scan budget counts as pressure, so the stale guesses go at this
+    // safe point (the first sync of a submission) before a request has to be refused (a refused id samples the null texture for a submission).
+    const bool ahead=!scan_pressure && evict_conf().margin>0 && owned_scan_bytes+evict_conf().margin>conf().scan_budget;
+    if(!(scan_pressure || ahead) || slot_serial<scan_evict_next || !scan_evict_on() || scan_stamp.size()!=POOL)return;
+    const EvictConf &ec=evict_conf();scan_pressure=false;scan_evict_next=slot_serial+ec.every;++rf.evict_rounds;if(ahead)++rf.evict_ahead;
     std::vector<std::pair<uint64_t,uint64_t>> victims;
     for(auto &e:owned){const Owned &o=e.second;if(o.last_exact || o.im->gpu_written || o.im->slot_use+2>slot_serial)continue;
         uint64_t last=o.last_use;for(uint32_t id:o.ids)if(id<POOL)last=std::max(last,std::max(scan_stamp[id],exact_stamp[id]));   // asked for since (scan_table stamps without serving)
@@ -8459,8 +8465,8 @@ void scan_lru_evict(){
     for(auto &v:victims){if(freed>=ec.bytes)break;auto it=owned.find(v.second);if(it==owned.end())continue;
         freed+=it->second.bytes;++n;evict(v.second,it->second);owned.erase(it);}
     if(!n){++rf.evict_none;if(rf.evict_none<=4)xbg_logf("NVN scan evict sub=%llu: scan requests refused but no scan-only image is stale (%zu candidates younger than %llu submissions; scan-only %.1f MB)",(unsigned long long)slot_serial,owned.size(),(unsigned long long)ec.age,owned_scan_bytes/1048576.0);return;}
-    if(rf.evict_rounds<=16 || (rf.evict_rounds&63)==0)xbg_logf("NVN scan evict sub=%llu: evicted %zu scan-only images %.1f MB (%zu stale; oldest asked %llu submissions ago); scan-only %.1f -> %.1f MB",
-        (unsigned long long)slot_serial,n,freed/1048576.0,victims.size(),(unsigned long long)(slot_serial-victims.front().first),scan_before/1048576.0,owned_scan_bytes/1048576.0);
+    if(rf.evict_rounds<=16 || (rf.evict_rounds&63)==0)xbg_logf("NVN scan evict sub=%llu: %s evicted %zu scan-only images %.1f MB (%zu stale; oldest asked %llu submissions ago); scan-only %.1f -> %.1f MB (rounds %llu, ahead %llu, refused requests %llu)",
+        (unsigned long long)slot_serial,ahead?"ahead:":"after a refusal:",n,freed/1048576.0,victims.size(),(unsigned long long)(slot_serial-victims.front().first),scan_before/1048576.0,owned_scan_bytes/1048576.0,(unsigned long long)rf.evict_rounds,(unsigned long long)rf.evict_ahead,(unsigned long long)rf.refused);
 }
 void begin_submission(){
     int64_t scan_only=0;const bool recheck=owned_checked_epoch!=images_epoch;const uint64_t epoch0=images_epoch;owned_checked_epoch=images_epoch;
