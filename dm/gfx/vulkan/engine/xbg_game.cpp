@@ -626,7 +626,7 @@ constexpr VkBufferUsageFlags arena_usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUF
 namespace bda {
 int enabled=-1,guard=1;uint64_t footprint=256*1024;bool limit_cap=false;
 PFN_vkGetBufferDeviceAddressKHR get_address=nullptr;std::unordered_map<VkBuffer,VkDeviceAddress> addresses;
-uint64_t direct=0,direct_written=0,fallback=0,fb_why[7]={},blocks=0;std::atomic<uint64_t> shaders{0},bindings_converted{0},bindings_kept{0};   // fb_why: 0 no range 1 no chunk 2 no address 3 sticky 4 pending 5 unaligned 6 vunbound (zcfix); shaders...: both loaders
+uint64_t direct=0,direct_written=0,fallback=0,fb_why[8]={},blocks=0;std::atomic<uint64_t> shaders{0},bindings_converted{0},bindings_kept{0};   // fb_why: 0 no range 1 no chunk 2 no address 3 sticky 4 pending 5 unaligned 6 vunbound (zcfix) 7 excluded (nrec6 DM_GFX_BDA_EXCLUDE); shaders...: both loaders
 bool on(){
 #ifndef DM_GAME_ETERNAL
     return false;
@@ -7071,8 +7071,19 @@ int widen(){if(widen_mode<0){const char *e=getenv("DM_GFX_BDA_WIDEN");widen_mode
 // is sticky (a replay-time CPU write would be seen out of order) and no pending GPU result of the copy path is still to land (an earlier
 // DIRECT write pending there is fine: it is already in place, and pending_view's barrier orders this read after it). limit: what the shader may
 // touch from the address (the rest of the chunk, or the old bound size with DM_GFX_BDA_LIMIT=cap).
+// [ETERNAL nrec6] DM_GFX_BDA_EXCLUDE=<shader key>/<binding>[,<key>/<binding>...] (boot; also "<key>/*" for every binding of a shader): these bindings are never
+// direct and never widened: the copy path with the old bound size, i.e. exactly the non-BDA SSBO semantics (reads past it read zero). For bisecting a GPU
+// hang to one pointer (the keys and bindings are the ones NVN PERF bda oob prints). Logged once.
+std::vector<std::pair<std::string,int>> excl;int excl_loaded=0;
+bool excluded(const Plan &p){
+    if(!excl_loaded){excl_loaded=1;if(const char *e=getenv("DM_GFX_BDA_EXCLUDE")){std::string s(e);size_t at=0;while(at<s.size()){size_t c=s.find(',',at);if(c==std::string::npos)c=s.size();std::string it=s.substr(at,c-at);at=c+1;
+            const size_t sl=it.find('/');if(sl==std::string::npos || !sl)continue;const std::string b=it.substr(sl+1);excl.push_back({it.substr(0,sl),b=="*"?-1:atoi(b.c_str()+(b[0]=='b'?1:0))});}
+        xbg_logf("NVN DM_GFX_BDA_EXCLUDE: %zu binding(s) kept on the copy path with their old size (%s)",excl.size(),e);}}
+    if(excl.empty() || p.st>=6 || !state.shader[p.st])return false;const std::string &k=state.shader[p.st]->key;
+    for(auto &x:excl)if((x.second<0 || uint32_t(x.second)==p.binding) && !k.compare(0,x.first.size(),x.first))return true;return false;}
 void decide(Plan &p){
     p.chunk=nullptr;p.direct=false;
+    if(p.r.address && p.r.size && excluded(p)){++fb_why[7];p.limit=p.r.size;p.foot=std::min<uint64_t>(p.r.size,footprint);return;}   // [ETERNAL nrec6] DM_GFX_BDA_EXCLUDE
     uint64_t wide=p.r.size;if(p.r.address && p.r.size && widen()>0)wide=std::max<uint64_t>(p.r.size,std::min<uint64_t>(std::min<uint64_t>(bindless::pool_avail(p.r.address),footprint),properties.limits.maxStorageBufferRange));
     p.foot=std::min<uint64_t>(wide,footprint);p.limit=p.r.size;
     auto fb=[&](int why){++fb_why[why];if(!p.written && wide>p.r.size){p.r.size=wide;++widened;}p.limit=p.r.size;};   // the copy path; read-only: the widened copy
@@ -7092,8 +7103,8 @@ void decide(Plan &p){
 Buffer guest_view(const Plan &p){Buffer v{};v.buffer=p.chunk->backing->buffer;v.memory=p.chunk->backing->memory;v.offset=p.r.address-p.chunk->lo;v.size=size_t(p.foot);v.mapped=reinterpret_cast<void*>(uintptr_t(p.r.address));v.coherent=true;zc::pin(p.chunk->backing,recording_slot());zc::stamp_view(p.chunk,v.offset,p.foot);   /* [ETERNAL zc31] a GPU access in flight */return v;}
 void report(double f){if(!on())return;
     if(check<0)check=int(ctl_num("DM_GFX_BDA_CHECK",0)!=0);if(check>0){xbg_logf("NVN PERF bda-check per_frame seen=%.1f has=%.1f missing=%.1f (sparse_dev=%d)",chk_seen/f,chk_has/f,chk_missing/f,int(sparse_dev()));chk_seen=chk_has=chk_missing=0;}   // [ETERNAL nrec]
-    xbg_logf("NVN PERF bda direct=%.1f (written %.1f) fallback=%.1f (no-range %.1f no-chunk %.1f no-address %.1f sticky %.1f pending %.1f unaligned %.1f vunbound %.1f) blocks=%.1f widened=%.1f vclamped=%.1f per frame; shaders=%llu bindings converted=%llu kept=%llu",
-        direct/f,direct_written/f,fallback/f,fb_why[0]/f,fb_why[1]/f,fb_why[2]/f,fb_why[3]/f,fb_why[4]/f,fb_why[5]/f,fb_why[6]/f,blocks/f,widened/f,vclamped/f,(unsigned long long)shaders.load(),(unsigned long long)bindings_converted.load(),(unsigned long long)bindings_kept.load());
+    xbg_logf("NVN PERF bda direct=%.1f (written %.1f) fallback=%.1f (no-range %.1f no-chunk %.1f no-address %.1f sticky %.1f pending %.1f unaligned %.1f vunbound %.1f excluded %.1f) blocks=%.1f widened=%.1f vclamped=%.1f per frame; shaders=%llu bindings converted=%llu kept=%llu",
+        direct/f,direct_written/f,fallback/f,fb_why[0]/f,fb_why[1]/f,fb_why[2]/f,fb_why[3]/f,fb_why[4]/f,fb_why[5]/f,fb_why[6]/f,fb_why[7]/f,blocks/f,widened/f,vclamped/f,(unsigned long long)shaders.load(),(unsigned long long)bindings_converted.load(),(unsigned long long)bindings_kept.load());
     direct=direct_written=fallback=blocks=widened=vclamped=0;memset(fb_why,0,sizeof fb_why);
     if(guard>=2 && scratch.mapped){char line[1400];int at=snprintf(line,sizeof line,"NVN PERF bda oob (accesses past limit_words, per shader/binding since the last line):");unsigned shown=0,more=0;
         for(uint32_t s=0;s<slot_name.size();s++){volatile uint32_t *cnt=reinterpret_cast<volatile uint32_t*>(static_cast<uint8_t*>(scratch.mapped)+size_t(s)*SLOT_BYTES+XBG_BDA_OOB_COUNT_OFFSET);const uint32_t v=*cnt;if(!v)continue;*cnt=0;
