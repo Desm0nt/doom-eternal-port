@@ -12193,13 +12193,13 @@ extern "C" void xbg_invoke_command_callback(cmd_t *c,size_t n){uint64_t args[]={
 // UPDATE_UNUSED_WHILE_PENDING, i.e. DM_GFX_PARTS at boot), DM_GFX_TEXSTREAM and _USE_MIN_KB / _REG_MIN_KB / _SPARSE / _SYNC_US / _FRAME_N / _FRAME_MB / _FRAME_US
 // (off: placeholders re-upload in full at their next use), DM_GFX_PASS_SPLIT, DM_GFX_PARTS_LRZ, DM_GFX_ZC_UBO_MIN / DM_GFX_ZC_RACE / DM_GFX_ZC_INDEX (per bind / per draw decisions; the other ZC_*
 // shape memory at pool creation and stay boot-only), DM_GFX_SKIP_KEYS / _RANGE, DM_GFX_STAGE_SETS (bind cache reset), DM_GFX_CRUMBS / _STALL_MS, DM_GFX_MT (drains first), and
-// DM_NVN_AHEAD / _MS (hle_nvn.c re-reads them at the next acquire through dm_ctl_get).
+// DM_NVN_AHEAD / _MS (hle_nvn.c re-reads them at the next acquire through dm_ctl_get; 4 = [ETERNAL cmp16] GPU bound only), DM_NVN_SYNC_XWAIT / _MS ([ETERNAL cmp16], re-read at the next nvnSyncWait).
 namespace {
 namespace ctl {
 std::string path;std::thread *worker=nullptr;uint64_t seen=0;
 const char *const keys[]={"DM_GFX_COND_RENDER","DM_GFX_MEMO_GEN","DM_GFX_MEMO_GEN_VERIFY","DM_GFX_PARTS","DM_GFX_PART_DRAWS","DM_GFX_TEXSTREAM","DM_GFX_TEXSTREAM_USE_MIN_KB",
     "DM_GFX_TEXSTREAM_REG_MIN_KB","DM_GFX_TEXSTREAM_SPARSE","DM_GFX_TEXSTREAM_SYNC_US","DM_GFX_TEXSTREAM_FRAME_N","DM_GFX_TEXSTREAM_FRAME_MB","DM_GFX_TEXSTREAM_FRAME_US",
-    "DM_GFX_ZC_UBO_MIN","DM_GFX_ZC_RACE","DM_GFX_ZC_INDEX","DM_GFX_SKIP_KEYS","DM_GFX_SKIP_RANGE","DM_GFX_STAGE_SETS","DM_GFX_CRUMBS","DM_GFX_CRUMBS_STALL_MS","DM_NVN_AHEAD","DM_NVN_AHEAD_MS","DM_GFX_PASS_SPLIT","DM_GFX_PARTS_LRZ","DM_GFX_MT",
+    "DM_GFX_ZC_UBO_MIN","DM_GFX_ZC_RACE","DM_GFX_ZC_INDEX","DM_GFX_SKIP_KEYS","DM_GFX_SKIP_RANGE","DM_GFX_STAGE_SETS","DM_GFX_CRUMBS","DM_GFX_CRUMBS_STALL_MS","DM_NVN_AHEAD","DM_NVN_AHEAD_MS","DM_NVN_SYNC_XWAIT","DM_NVN_SYNC_XWAIT_MS","DM_GFX_PASS_SPLIT","DM_GFX_PARTS_LRZ","DM_GFX_MT",
     "DM_GFX_SAMPLES_TS","DM_GFX_OCC_TAIL","DM_GFX_PROBE_SCISSOR1","DM_GFX_DIAG",   // [ETERNAL g1]
     "DM_GFX_DISPATCH_RUNS","DM_GFX_CLEAR_OUTSIDE","DM_GFX_PASS_GMEM","DM_GFX_PASS_GMEM_DRAWS","DM_GFX_PASS_GMEM_PIXELS","DM_GFX_OCC_COPY_WFI",   // [ETERNAL gpu] xbg_gsync.h
     "DM_GFX_PROBE_TRI1","DM_GFX_PROBE_KEEPSETS","DM_GFX_RP_DEPS",   // [ETERNAL drawcost]
