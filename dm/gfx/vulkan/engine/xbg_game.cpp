@@ -4543,8 +4543,8 @@ void resolve_slot_writebacks(const void *slot){
         wb_apply(pending_writebacks,i,narrow?&narrow_index:nullptr);}
     pending_writebacks.swap(keep);wb_box.reset();for(const auto &w:pending_writebacks)wb_box.add(w.addr,w.bytes);resolving_pending=false;
 }
-void write_report(const PendingReport &r){
-    uint64_t samples=0;auto e=epochs.find(r.epoch);if(e!=epochs.end()){e->second.advance_known();samples=e->second.prefix(r.count);}
+void write_report(const PendingReport &r,EpochState *es_known=nullptr,bool es_given=false){   // [ETERNAL cmp16] es_given: the caller looked the epoch up already (REPORT_FAST)
+    uint64_t samples=0;EpochState *es=es_given?es_known:[&]()->EpochState*{auto e=epochs.find(r.epoch);return e==epochs.end()?nullptr:&e->second;}();if(es){es->advance_known();samples=es->prefix(r.count);}
     // [ETERNAL] DM_GFX_OCC_ALL_VISIBLE=1 (diagnostic): every query counts 1024 samples, so the game sees every proxy (objects and light volumes) as visible.
     static const bool occ_all=[]{const char *e=getenv("DM_GFX_OCC_ALL_VISIBLE");const bool on=e && atoi(e)!=0;if(on)xbg_logf("NVN DM_GFX_OCC_ALL_VISIBLE=1: samples reports = 1024 per query");return on;}();
     if(occ_all)samples=uint64_t(r.count)*1024u;
@@ -4558,10 +4558,10 @@ void write_report(const PendingReport &r){
 }
 // Reports whose timestamp and samples are all known are written in order.
 namespace repfast{uint64_t calls=0,pending_sum=0,epochs_sum=0,written=0,checks=0,bad=0;   // [ETERNAL cmp16] DM_GFX_REPORT_FAST (resolve_known_reports)
-    int mode(){static const int m=[]{const char *e=getenv("DM_GFX_REPORT_FAST");const int v=e && *e?atoi(e):0;xbg_logf("NVN DM_GFX_REPORT_FAST=%d (1 merge walk of pending reports and epochs instead of a std::map per retire, 2 + verify)",v);return v;}();return m;}}
+    int mode(){static const int m=[]{const char *e=getenv("DM_GFX_REPORT_FAST");const int v=e && *e?atoi(e):1;xbg_logf("NVN DM_GFX_REPORT_FAST=%d (1 merge walk of pending reports and epochs instead of a std::map per retire, 2 + verify)",v);return v;}();return m;}}
 void resolve_known_reports(){
     size_t done=0;
-    for(;done<pending_reports.size();done++){const auto &r=pending_reports[done];if(!r.ts_known)break;auto e=epochs.find(r.epoch);bool known=true;if(e!=epochs.end()){e->second.advance_known();known=e->second.known_upto>=std::min<uint64_t>(r.count,e->second.size());}if(!known)break;write_report(r);}
+    for(;done<pending_reports.size();done++){const auto &r=pending_reports[done];if(!r.ts_known)break;auto e=epochs.find(r.epoch);bool known=true;if(e!=epochs.end()){e->second.advance_known();known=e->second.known_upto>=std::min<uint64_t>(r.count,e->second.size());}if(!known)break;if(repfast::mode())write_report(r,e==epochs.end()?nullptr:&e->second,true);else write_report(r);}
     if(done){pending_reports.erase(pending_reports.begin(),pending_reports.begin()+done);if(pending_reports.empty())rep_box.reset();}
     // [ETERNAL cmp16] DM_GFX_REPORT_FAST (boot; 0 = off default, 1 = on, 2 = on + verify against the map path): Eternal resets the samples counter
     // before nearly every query, so there is one epoch per query (~3000 a frame) and ~16 retires a frame each rebuilt a std::map over every pending
