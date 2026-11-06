@@ -6,6 +6,8 @@
 #include <unistd.h>
 #include <sys/resource.h>   // [ETERNAL record-thread] setpriority for dm-record
 #include <sched.h>
+#include <fcntl.h>        // [ETERNAL gpucost] DM_GFX_GPUCTR: /dev/kgsl-3d0
+#include <sys/ioctl.h>    // [ETERNAL gpucost] KGSL perfcounter ioctls
 #include <errno.h>
 #include <new>
 #include "../../nvn/nvn_copy_pitch.h"
@@ -179,9 +181,14 @@ long long ctl_num(const char *k,long long d){std::string v;return ctl_env(k,v) &
 namespace g1{
 int ts=-1;bool tail=false,tail_gap=false,tail_broken=false,scissor1=false,diag_off=false;uint64_t ts_derived=0,ts_top=0,tail_draws=0,tail_gap_draws=0,rep_epoch=UINT64_MAX,last_raw=0;
 void config(){if(ts>=0)return;ts=int(std::clamp(ctl_num("DM_GFX_SAMPLES_TS",1),0ll,2ll));tail=ctl_num("DM_GFX_OCC_TAIL",0)!=0;scissor1=ctl_num("DM_GFX_PROBE_SCISSOR1",0)!=0;diag_off=ctl_num("DM_GFX_DIAG",1)==0;
-    xbg_logf("NVN g1: DM_GFX_SAMPLES_TS=%d (samples report timestamp: 1 bottom of pipe, 0 from the slot's span on the CPU, 2 top of pipe) DM_GFX_OCC_TAIL=%d DM_GFX_PROBE_SCISSOR1=%d DM_GFX_DIAG=%d",ts,int(tail),int(scissor1),int(!diag_off));}
+    xbg_logf("NVN g1: DM_GFX_SAMPLES_TS=%d (samples report timestamp: 1 bottom of pipe, 0 from the slot's span on the CPU, 2 top of pipe) DM_GFX_OCC_TAIL=%d DM_GFX_PROBE_SCISSOR1=%d DM_GFX_DIAG=%d",ts,int(tail),int(scissor1),int(!diag_off));
+    // [ETERNAL gpucost] a counted draw is drained by its query end (stock Turnip) AND by its samples report's bottom-of-pipe timestamp (ts 1): only both off removes the drain
+    {const char *drv=getenv("DM_VK_DRIVER");const bool occ_drv=drv && strstr(drv,"-occ");
+     xbg_logf("NVN g1: per counted draw drains: query end %s, samples timestamp %s -> %s (docs/GPUCOST_2026-11-05.md: DM_VK_DRIVER=turnip27-occ3 + DM_GFX_SAMPLES_TS=0)",
+              occ_drv?"none (-occ driver)":"WFI (stock driver)",ts==1?"WFI (bottom of pipe)":"none",occ_drv && ts!=1?"drain-free":"still drained");}}
 inline bool diag_on(){config();return !diag_off;}
 }
+#include "xbg_gpuctr.h"   // [ETERNAL gpucost] DM_GFX_GPUCTR: KGSL hardware perf counters, NVN PERF gpuctr (DCVS-proof GPU cycles)
 // [ETERNAL drawcost] What every draw makes Turnip emit, and two probes that split the GPU time per draw (all live through DM_CTL, default off).
 // Turnip a7xx cost model (Mesa 1c3a936 src/freedreno/vulkan, sysmem, as on the phone):
 //  - vkCmdBindDescriptorSets (any set, any offset): tu_bind_descriptor_sets copies the dynamic UBO/SSBO descriptors with the offsets applied into a
@@ -1311,7 +1318,7 @@ inline void CmdPipelineBarrier(VkCommandBuffer c,VkPipelineStageFlags s,VkPipeli
 inline void CmdBeginQuery(VkCommandBuffer c,VkQueryPool pool,uint32_t i,VkQueryControlFlags f){Tm tm;if(!on){vkCmdBeginQuery(c,pool,i,f);return;}PQuery &q=*reinterpret_cast<PQuery*>(alloc(K_BEGIN_QUERY,c,sizeof(PQuery)));q.pool=pool;q.a=i;q.b=f;commit();}
 inline void CmdEndQuery(VkCommandBuffer c,VkQueryPool pool,uint32_t i){Tm tm;if(!on){vkCmdEndQuery(c,pool,i);return;}PQuery &q=*reinterpret_cast<PQuery*>(alloc(K_END_QUERY,c,sizeof(PQuery)));q.pool=pool;q.a=i;q.b=0;commit();}
 inline void CmdResetQueryPool(VkCommandBuffer c,VkQueryPool pool,uint32_t first,uint32_t n){Tm tm;if(!on){vkCmdResetQueryPool(c,pool,first,n);return;}PQuery &q=*reinterpret_cast<PQuery*>(alloc(K_RESET_QP,c,sizeof(PQuery)));q.pool=pool;q.a=first;q.b=n;commit();}
-inline void CmdWriteTimestamp(VkCommandBuffer c,VkPipelineStageFlagBits stage,VkQueryPool pool,uint32_t i){Tm tm;if(!on){vkCmdWriteTimestamp(c,stage,pool,i);return;}PTimestamp &q=*reinterpret_cast<PTimestamp*>(alloc(K_TIMESTAMP,c,sizeof(PTimestamp)));q.pool=pool;q.stage=uint32_t(stage);q.query=i;commit();}
+inline void CmdWriteTimestamp(VkCommandBuffer c,VkPipelineStageFlagBits stage,VkQueryPool pool,uint32_t i){Tm tm;drains::timestamp(stage==VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);   /* [ETERNAL gpucost] */if(!on){vkCmdWriteTimestamp(c,stage,pool,i);return;}PTimestamp &q=*reinterpret_cast<PTimestamp*>(alloc(K_TIMESTAMP,c,sizeof(PTimestamp)));q.pool=pool;q.stage=uint32_t(stage);q.query=i;commit();}
 inline void CmdCopyQueryPoolResults(VkCommandBuffer c,VkQueryPool pool,uint32_t first,uint32_t n,VkBuffer dst,VkDeviceSize off,VkDeviceSize stride,VkQueryResultFlags f){Tm tm;
     if(!on){vkCmdCopyQueryPoolResults(c,pool,first,n,dst,off,stride,f);return;}PCopyQP &q=*reinterpret_cast<PCopyQP*>(alloc(K_COPY_QP,c,sizeof(PCopyQP)));q.pool=pool;q.dst=dst;q.off=off;q.stride=stride;q.first=first;q.count=n;q.flags=f;q.pad=0;commit();}
 inline void CmdBeginRenderPass(VkCommandBuffer c,const VkRenderPassBeginInfo *b,VkSubpassContents contents){Tm tm;
@@ -1761,13 +1768,13 @@ bool occlusion_batch_enabled=true;uint64_t occlusion_queries_started=0;
 uint64_t samples_inpass_n=0;int samples_inpass_flag=-1;
 bool samples_inpass(){if(samples_inpass_flag<0){const char *e=getenv("DM_GFX_SAMPLES_INPASS");samples_inpass_flag=e?atoi(e)!=0:1;xbg_logf("NVN DM_GFX_SAMPLES_INPASS=%d",samples_inpass_flag);}return samples_inpass_flag!=0;}
 void end_occlusion_query(){
-    if(open_occlusion.cmd){vkrec::CmdEndQuery(open_occlusion.cmd,open_occlusion.pool,open_occlusion.index);open_occlusion=OpenOcclusion{};}
+    if(open_occlusion.cmd){vkrec::CmdEndQuery(open_occlusion.cmd,open_occlusion.pool,open_occlusion.index);open_occlusion=OpenOcclusion{};drains::query_end();}   // [ETERNAL gpucost] NVN PERF drains
 }
 void begin_occlusion_query(VkCommandBuffer cmd,VkQueryPool pool,uint32_t index){
     need(!open_occlusion.cmd,"Nested occlusion query");
     vkrec::CmdBeginQuery(cmd,pool,index,VK_QUERY_CONTROL_PRECISE_BIT);open_occlusion={cmd,pool,index};++occlusion_queries_started;
 }
-void end_open_pass(int line){if(open_pass.cmd){if(lazy_pending){if(gsync::clear_outside_try()){open_pass=OpenPass{};return;}lazy_clear_flush();}++pass_end_lines[line];end_occlusion_query();gsync::on_end(open_pass.cmd,open_pass.framebuffer,open_pass.draws,open_pass.depth_attached);vkrec::CmdEndRenderPass(open_pass.cmd);if(open_pass.depth_attached && !open_pass.depth_used){++depth_idle_passes;pass_prof_depth_idle(open_pass.cmd);}pass_prof_end(open_pass.cmd,line);crumbs::mark(open_pass.cmd,crumbs::PASS);open_pass=OpenPass{};++pass_end_by[cur_op<64?cur_op:63];}}
+void end_open_pass(int line){if(open_pass.cmd){if(lazy_pending){if(gsync::clear_outside_try()){open_pass=OpenPass{};return;}lazy_clear_flush();}++pass_end_lines[line];end_occlusion_query();gsync::on_end(open_pass.cmd,open_pass.framebuffer,open_pass.draws,open_pass.depth_attached);vkrec::CmdEndRenderPass(open_pass.cmd);drains::pass_end();if(open_pass.depth_attached && !open_pass.depth_used){++depth_idle_passes;pass_prof_depth_idle(open_pass.cmd);}pass_prof_end(open_pass.cmd,line);crumbs::mark(open_pass.cmd,crumbs::PASS);open_pass=OpenPass{};++pass_end_by[cur_op<64?cur_op:63];}}
 void full_barrier(VkCommandBuffer cmd){gsync::barrier_note();storage_unbarriered=false;storage_dirty.clear();VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};b.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT;b.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;vkrec::CmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,1,&b,0,nullptr,0,nullptr);barrier_seq=write_seq;++barrier_by[cur_op<64?cur_op:63];}
 struct PerfCounts{size_t pipelines,layouts,samplers,passes,images,host_segments,host_bytes;};
 PerfCounts perf_counts();
@@ -2236,6 +2243,7 @@ void perf_frame(){
         int(sync_mode),(unsigned long long)perf.frames,wall,f*1000.0/wall,double(perf.submit_cpu_ns)/1e6/f,double(perf.present_cpu_ns)/1e6/f,perf.gpu_samples?double(perf.gpu_ns)/1e6/f:-1.0,(unsigned long long)perf.gpu_samples,
         double(perf.submits)/f,double(perf.waits)/f,(unsigned long long)perf.sync_writeback,(unsigned long long)perf.sync_readback,(unsigned long long)perf.sync_query,double(perf.ops)/f,double(perf.folded_clears)/f,double(perf.passes)/f,double(perf.draws)/f,double(perf.dispatches)/f,
         (unsigned long long)perf.why_wait,(unsigned long long)perf.why_poll,(unsigned long long)perf.why_access,(unsigned long long)perf.access_by[1],(unsigned long long)perf.access_by[2],(unsigned long long)perf.access_by[3],(unsigned long long)perf.access_by[4],(unsigned long long)perf.access_by[5],(unsigned long long)perf.access_by[6],(unsigned long long)perf.access_by[8],(unsigned long long)perf.access_by[9],(unsigned long long)perf.access_by[10],(unsigned long long)perf.access_by[11],(unsigned long long)perf.why_cmdwait,(unsigned long long)perf.why_finish,(unsigned long long)perf.why_slot,(unsigned long long)perf.pending_views,(unsigned long long)perf.snapshot_hits,(unsigned long long)perf.snapshot_misses,double(perf.snapshot_bytes)/1048576.0,double(perf.arena_peak)/1048576.0,perf_counts().pipelines,perf_counts().layouts,perf_counts().samplers,perf_counts().passes,perf_counts().images,perf_counts().host_segments,double(perf_counts().host_bytes)/1048576.0);
+    gpuctr::report(f,wall,double(perf.draws)/f);   // [ETERNAL gpucost] DM_GFX_GPUCTR: NVN PERF gpuctr (KGSL perf counters over this window)
     if(!timing_active){
         static const char *names[]={"other","draw","dispatch","descriptor","pass","buffer","pipeline","submit","fence","present","cleanup","hash","image","log","program","cpuwrite","snapshot",
             "drawpre","cond","report","ubupdate","chunk","indirect","event","bind","submitpre"};static_assert(sizeof(names)/sizeof(names[0])==XbgCpuTiming::Count,"timing names");
@@ -2335,6 +2343,11 @@ void perf_frame(){
      for(int i=0;i<64 && at<int(sizeof(line))-24;i++)if(barrier_by[i])at+=snprintf(line+at,sizeof(line)-at," op%d=%.1f",i,barrier_by[i]/f);
      if(at<int(sizeof(line))-24)at+=snprintf(line+at,sizeof(line)-at," depth_idle=%.1f",depth_idle_passes/f);
      xbg_logf("%s",line);for(int i=0;i<64;i++)pass_end_by[i]=barrier_by[i]=0;depth_idle_passes=0;}
+    {const bool occ_drv=occ::driver_occ();const double fb_drains=double(gsync::fb_all-gsync::fb_merged)/f,passes=double(gsync::begins)/f;   // [ETERNAL gpucost] before gsync::report clears its counters
+     const double q=double(drains::q_end)/f,qp=double(drains::q_passes)/f,qw=occ_drv?qp:q,tb=double(drains::ts_bottom)/f,pd=passes*((gsync::rp_deps&2)?1.0:2.0);
+     xbg_logf("NVN PERF drains per_frame est_wfi=%.1f (per draw %.2f) | query_ends=%.1f -> wfi %.1f (driver %s, passes with queries %.1f) ts_bottom=%.1f ts_top=%.1f full_barriers=%.1f pass_deps=%.1f (rp_deps=%d, %.1f passes) | samples_ts=%d",
+              qw+tb+fb_drains+pd,perf.draws?(qw+tb+fb_drains+pd)*f/double(perf.draws):0.0,q,qw,occ_drv?"-occ: one per pass epilogue":"stock: one per query end",qp,tb,double(drains::ts_top)/f,fb_drains,pd,gsync::rp_deps,passes,g1::ts);
+     drains::ts_bottom=drains::ts_top=drains::q_end=drains::q_passes=0;}
     gsync::report(f);   // [ETERNAL gpu] NVN PERF gpu-sync
     cthread::report(f);   // [ETERNAL nx2a] DM_GFX_COMPLETION_THREAD
     if(repfast::calls){xbg_logf("NVN PERF reports fast=%d per_frame resolves=%.1f written=%.1f pending_avg=%.1f epochs_avg=%.1f verify checks=%llu bad=%llu",repfast::mode(),repfast::calls/f,repfast::written/f,double(repfast::pending_sum)/double(repfast::calls),double(repfast::epochs_sum)/double(repfast::calls),(unsigned long long)repfast::checks,(unsigned long long)repfast::bad);repfast::calls=repfast::pending_sum=repfast::epochs_sum=repfast::written=0;}   // [ETERNAL cmp16]
@@ -12212,7 +12225,8 @@ const char *const keys[]={"DM_GFX_COND_RENDER","DM_GFX_MEMO_GEN","DM_GFX_MEMO_GE
     "DM_GFX_GUEST_BARRIER","DM_GFX_NREC_INFER",   // [ETERNAL nrec] S5
     "DM_GFX_ZC_VIEWFAST",   // [ETERNAL nrec] S2.3
     "DM_GFX_BINDLESS_HEAP_GUARD",   // [ETERNAL nrec] S3.3
-    "DM_GFX_BDA_CHECK"};   // [ETERNAL nrec] BDA
+    "DM_GFX_BDA_CHECK",   // [ETERNAL nrec] BDA
+    "DM_GFX_GPUCTR","DM_GFX_GPUCTR_EXTRA"};   // [ETERNAL gpucost] read at every window end (gpuctr::report)
 constexpr size_t NK=sizeof keys/sizeof keys[0];std::string last[NK];std::atomic<bool> want_state{false};
 void loop(){
     pthread_setname_np(pthread_self(),"dm-ctl");long off=0;char line[1100];
@@ -12284,6 +12298,7 @@ void apply(){
         else if(!strcmp(k,"DM_GFX_FCACHE_VERIFY"))fcache::live_verify(n);
         else if(!strcmp(k,"DM_GFX_PIPE_WHY") || !strcmp(k,"DM_GFX_UBHIST") || !strcmp(k,"DM_GFX_NREC_UB_RING_MAX") || !strcmp(k,"DM_GFX_NREC_CENSUS") || !strcmp(k,"DM_GFX_VB_ONECALL") || !strcmp(k,"DM_GFX_ZC_ALIGN"))note=nrecdiag::live(k,n);   // [ETERNAL nrec] S0
         else if(!strcmp(k,"DM_GFX_BDA_CHECK")){bda::check=n!=0;bda::chk_told=0;}   // [ETERNAL nrec]
+        else if(!strncmp(k,"DM_GFX_GPUCTR",13))note="applied at the next PERF window end (the first window after a change only takes the baseline)";   // [ETERNAL gpucost]
         else if(!strcmp(k,"DM_GFX_BINDLESS_HEAP_GUARD")){bindless::heapguard::on();bindless::heapguard::mode=n!=0;bindless::heapguard::told=0;}   // [ETERNAL nrec] S3.3
         else if(!strcmp(k,"DM_GFX_ZC_VIEWFAST")){zc::vf_on();zc::vf_mode=int(std::clamp(n,0ll,2ll));zc::publish();}   // [ETERNAL nrec] S2.3
         else if(!strcmp(k,"DM_GFX_GUEST_BARRIER")){gbar::mode();gbar::m=int(std::clamp(v.empty()?ctl_num("DM_GFX_GUEST_BARRIER",0):n,0ll,2ll));note=gbar::m>=2?"applied (guest barriers only)":gbar::m?"applied (guest barriers + inference)":"applied (inference only)";}   // [ETERNAL nrec] S5
