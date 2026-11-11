@@ -12623,7 +12623,7 @@ const char *const keys[]={"DM_GFX_COND_RENDER","DM_GFX_MEMO_GEN","DM_GFX_MEMO_GE
     "DM_GFX_DESC_RECYCLE",   // [ETERNAL xlat]
     "DM_GFX_DESC_BUF_MEMO","DM_GFX_DESC_BUF_CACHE","DM_GFX_DESC_BUF_VERIFY_EVERY","DM_GFX_DESC_BUF_HEAPBIND","DM_GFX_DESC_BUF_MEM",   // [ETERNAL descfix] handled below (descbuf::ctl) but never listed: a live change of the first three did not reach it
     "DM_GFX_ZC_STRICT",   // [ETERNAL nrec] S2
-    "DM_GFX_NREC","DM_GFX_NREC_OPS","DM_GFX_NREC_RUN_MAX",   // [ETERNAL nrec6] S6 (DM_GFX_NREC was handled below but never listed: a live change did not reach nrec::live)
+    "DM_GFX_NREC","DM_GFX_NREC_OPS","DM_GFX_NREC_RUN_MAX","DM_GFX_NREC_RUN_MIN","DM_GFX_NREC_CB_MAX",   // [ETERNAL nrec6] S6 (DM_GFX_NREC was handled below but never listed: a live change did not reach nrec::live)
     "DM_GFX_PIPE_SHADERS",   // [ETERNAL nrec] S1
     "DM_GFX_GUEST_BARRIER","DM_GFX_NREC_INFER",   // [ETERNAL nrec] S5
     "DM_GFX_ZC_VIEWFAST",   // [ETERNAL nrec] S2.3
