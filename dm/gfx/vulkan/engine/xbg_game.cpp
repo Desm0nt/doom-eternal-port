@@ -460,7 +460,7 @@ extern "C" int dm_vk_desc_buf __attribute__((weak));
 extern "C" int dm_vk_nested __attribute__((weak));   // [ETERNAL nrec6] vulkan_present.cpp: VK_EXT_nested_command_buffer enabled (DM_GFX_NREC>0 at boot)
 // [ETERNAL nrec6] render passes begin with inline + secondary contents when nrec may execute secondaries in them (namespace nrec)
 inline VkSubpassContents pass_contents(){static const VkSubpassContents v=[]{const char *e=getenv("DM_GFX_NREC");return e && atoi(e)>0 && &dm_vk_nested && dm_vk_nested>0?VK_SUBPASS_CONTENTS_INLINE_AND_SECONDARY_COMMAND_BUFFERS_EXT:VK_SUBPASS_CONTENTS_INLINE;}();return v;}   // [ETERNAL descbuf] vulkan_present.cpp: VK_EXT_descriptor_buffer enabled (only with DM_GFX_DESC_BUF>0)
-namespace descbuf{extern bool audit_due;void audit(unsigned);bool addr_boot();bool on();VkDescriptorSetLayout heap_layout();void forget_view(VkImageView);void forget_samplers();void layouts_cleared();void slot_retired(unsigned);void report(double);const char *ctl(const char*,long long);}   // [ETERNAL descbuf] xbg_descbuf.h / xbg_descbuf_bind.h
+namespace descbuf{extern bool audit_due;void audit(unsigned);bool addr_boot();bool on();VkDescriptorSetLayout heap_layout();void forget_view(VkImageView);void forget_samplers();void layouts_cleared();void slot_retired(unsigned,uint64_t);void report(double);const char *ctl(const char*,long long,bool);}   // [ETERNAL descbuf] xbg_descbuf.h / xbg_descbuf_bind.h
 extern "C" int dm_vk_dynall __attribute__((weak));   // [ETERNAL nrec] vulkan_present.cpp: extended dynamic state 1/2/3 + vertex input dynamic enabled (only with DM_GFX_PIPE_SHADERS>0)
 extern "C" int dm_vk_push_desc __attribute__((weak)),dm_vk_push_max __attribute__((weak));   // [P5] vulkan_present.cpp: VK_KHR_push_descriptor enabled (only with DM_GFX_PUSH_DESC>0), its maxPushDescriptors
 extern "C" int dm_vk_unused_pending __attribute__((weak));   // [ETERNAL nx2a] vulkan_present.cpp: descriptorBindingUpdateUnusedWhilePending enabled (only with DM_GFX_PARTS)   // [ETERNAL gpu-sync] vulkan_present.cpp: VK_EXT_conditional_rendering enabled (only with DM_GFX_COND_RENDER=1)
@@ -1957,7 +1957,6 @@ PreRetire *retire_pre_take(Slot &s,std::shared_ptr<CJob> &keep);   // defined wi
 uint64_t cleanup_sub_ns[3]={};   // [ETERNAL cpu] the cleanup "writebacks" bucket split: slot writebacks, known reports, publish (NVN PERF cleanup_ms_per_frame)
 void retire_slot(Slot &s){
     if(!s.pending)return;
-    descbuf::slot_retired(unsigned(&s-slots));   // [ETERNAL descbuf] the slot's set-0 ring blocks are free again
     poolreset::finish(s);
     std::shared_ptr<CJob> pre_job;PreRetire *pre=retire_pre_take(s,pre_job);   // [ETERNAL cpu] DM_GFX_RETIRE_THREAD
     {CPU_SCOPE(Fence);bool busy=vkGetFenceStatus(cfg.device,s.fence)==VK_NOT_READY;uint64_t b0=busy?timing_clock():0;
@@ -1965,6 +1964,7 @@ void retire_slot(Slot &s){
      VK(vkWaitForFences(cfg.device,1,&s.fence,VK_TRUE,std::max<uint64_t>(cfg.fence_timeout_ns,10000000000ull)));
      if(busy){block_ns[sync_site]+=timing_clock()-b0;++block_calls[sync_site];}}
     ++perf.waits;
+    descbuf::slot_retired(unsigned(&s-slots),slot_serial-s.serial-1);   // [ETERNAL descbuf] the slot's set-0 ring blocks are free again; [descfix] after the fence wait (its GPU work is done here, not before)
     if(s.prof){
         s.prof=false;
         // 栅栏不替代查询可用性检查；按有效位数计算环绕差，只报告完整查询对。
@@ -8131,7 +8131,7 @@ struct TexEntry{const RegisteredTexture *record=nullptr;uint64_t revision=0,seri
 struct Mirror{VkDescriptorPool pool{};VkDescriptorSet set{};std::vector<TexEntry> tex[2];std::vector<samp_par> par;std::vector<VkSampler> samp;
     const void *ttable=nullptr,*stable=nullptr;uint64_t lg_seen=0,submission=0,check_gen=0,images_epoch=0,samp_epoch=UINT64_MAX,tex_epoch=UINT64_MAX,cache_gen=0;int32_t tex_n=-1;
     std::vector<uint8_t> nn;std::vector<uint32_t> nn_list;std::unordered_map<uint64_t,std::vector<uint32_t>> by_serial;std::unordered_set<const void*> ims;   // ims: images any entry has held (superset; the layout log's membership test, aliases included)
-    uint64_t reg_gen=UINT64_MAX,created_seen=0,erased_seen=0,reg_seen=0,nn_frame=UINT64_MAX;   // [ETERNAL] ids holding an image, ids per serial (incremental syncs)
+    uint64_t reg_gen=UINT64_MAX,created_seen=0,erased_seen=0,reg_seen=0,nn_frame=UINT64_MAX;uint32_t nn_pass=0;   /* nn_pass: [ETERNAL descfix] content passes made in nn_frame (DM_GFX_BINDLESS_HEAP_PASSES) */   // [ETERNAL] ids holding an image, ids per serial (incremental syncs)
     // [ETERNAL] bindless-events: which image covers an id (cov_im / cov: its content can only change through a write event of bev::log or
     // an explicit note) and the ids that must still be looked at every frame (vol: untracked, not yet stable, not uploaded; vcls: in vol).
     bool ev_valid=false;uint64_t ev_cur=0,ev_epoch=0,ev_live=0,ev_pgen=0,ev_lost=0,ev_rb=0,ev_streak=0,ev_hold=0;   // ev_rb/streak/hold: back-off when rebuilds follow each other
@@ -8571,6 +8571,25 @@ bool request_needed(bool compute){
     return false;
 }
 uint64_t sync_global=0,heap_restamps=0;   // [ETERNAL p3] syncs judged by the global stamp; heap syncs a submission ended inside (NVN PERF bindless)
+// [ETERNAL descfix] DM_GFX_BINDLESS_HEAP=1 against one mirror per slot (the only two differences; the switch itself only picks mirror[0]):
+//  (a) every write to the one heap is seen at once by the submissions already recorded: the slots still pending and the parts of the recording slot
+//      already sent. A slot's own mirror was written only while that slot recorded, so a submission sampled the entries as they stood at its own
+//      recording: an id made resident later still read the zero texture there, an evicted one its old image (retired with the recording slot).
+//      With the heap such a submission reads the new image before the upload in the later slot's prologue has run, or the zero texture where its
+//      image was. Counted when work is in flight (NVN PERF heap-hazard): new (zero texture -> image; made = by this sync's own requests),
+//      nulled (image -> zero texture), swapped (image -> another view), samplers; the first 32 logged with id and texture (NVN heap hazard).
+//      DM_GFX_BINDLESS_HEAP_SAFE (live, default 0): 1 = such a batch waits for the queue to be idle first (vkQueueWaitIdle: everything submitted
+//      has run before the entries change; the price is the pipelining, so it is the proof switch, not the fix).
+//  (b) the per-frame content pass (write events replayed, volatile ids looked at, changed textures uploaded again) ran once per mirror and frame:
+//      three passes, at the first sync of each of the frame's first three submissions; the heap made one, at the first. A texture the game writes
+//      after that point of the frame was uploaded a frame later than before. DM_GFX_BINDLESS_HEAP_PASSES (live, default 0 = the slot count: the
+//      mirrors' cadence; 1 = one pass, fast14's heap): the heap's later passes replay only the events since its previous one (extra_passes).
+int heap_safe=-1,heap_passes=0;uint64_t hz_new=0,hz_made=0,hz_null=0,hz_swap=0,hz_samp=0,hz_drains=0,hz_told=0,hz_extra=0,hz_batches=0;
+inline bool heap_in_flight(unsigned *pend=nullptr){unsigned n=0;for(unsigned i=0;i<slot_count;i++)if(slots[i].pending)++n;if(pend)*pend=n;return n || slots[slot_index].parts_sent;}
+void heap_conf(){if(heap_safe>=0)return;auto num=[](const char *n,long long d){const char *e=getenv(n);return e && *e?strtoll(e,nullptr,0):d;};
+    heap_safe=num("DM_GFX_BINDLESS_HEAP_SAFE",0)!=0?1:0;heap_passes=int(std::clamp(num("DM_GFX_BINDLESS_HEAP_PASSES",0),0ll,(long long)slot_max));
+    if(heap_mode())xbg_logf("NVN bindless heap: DM_GFX_BINDLESS_HEAP_SAFE=%d (1: a batch that changes entries under work in flight waits for the queue first) DM_GFX_BINDLESS_HEAP_PASSES=%d (content passes a frame; 0 = the slot count %u, as one mirror per slot made them; 1 = one)",heap_safe,heap_passes,slot_count);}
+inline unsigned heap_pass_n(){return heap_passes>0?unsigned(heap_passes):slot_count;}
 void sync_impl(VkCommandBuffer cmd,bool compute,bool stamp_hit);
 // [ETERNAL] bindless-events: counters (logged with the sync line) and the drain of the tracker's write events into bev::log.
 uint64_t rc_inline=0;   // [ETERNAL] tracked ids answered by the tracker inside the quiet check (DM_GFX_BINDLESS_RECHECK_INLINE), NVN PERF texstream-check
@@ -8605,6 +8624,7 @@ void sync(VkCommandBuffer cmd,bool compute){
 }
 void sync_impl(VkCommandBuffer cmd,bool compute,bool stamp_hit){
     need(available,"Bindless pool arrays without descriptor indexing");Mirror &m=cur_mirror();   // [ETERNAL p3] the slot's mirror, or the shared heap
+    heap_conf();unsigned hz_pend=0;const bool hz_on=heap_mode() && m.set && heap_in_flight(&hz_pend);uint32_t hz_here=0;   // [ETERNAL descfix] entries changed by this sync while recorded work may still read them
     ts::SampledCtx sampled(true);   // [ETERNAL] texstream: every get_image below serves a sampled pool entry (a placeholder is acceptable)
     if(!m.set){
         VkDescriptorPoolSize sizes[3]={{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,2*POOL},{VK_DESCRIPTOR_TYPE_SAMPLER,POOL},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1}};const bool fb=fb_on() && fb_buffer();   // [ETERNAL p3] + the usage bitmap
@@ -8718,7 +8738,10 @@ void sync_impl(VkCommandBuffer cmd,bool compute,bool stamp_hit){
             view_t v{};bool over=false;const int shape=rec?shape_of(*rec,v,over):-1;if(rec && shape<0 && fresh)++shape_null;
             if(walk && valid.size()==POOL)valid[id]=shape>=0;
             for(int k=0;k<2;k++){TexEntry &e=m.tex[k][id];
-                auto set_null=[&]{if(e.view!=null_view[k] || e.record){e=TexEntry{};e.view=null_view[k];put(uint32_t(k),id,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,null_view[k],VK_NULL_HANDLE);++tex_writes;}};
+                auto set_null=[&]{if(e.view!=null_view[k] || e.record){
+                    if(hz_on && !walk && e.view!=null_view[k]){++hz_null;++hz_here;   // an image's view (or an entry evict() cleared: its view is still in the set) -> the zero texture
+                        if(hz_told++<32 || (hz_told&4095)==0)xbg_logf("NVN heap hazard #%llu: id %u (%s) NULLED: its image (serial %llx) goes while %u submissions are pending and %u parts of this slot are sent (sub %llu frame %llu)",(unsigned long long)hz_told,id,k?"3D":"2D",(unsigned long long)e.serial,hz_pend,unsigned(slots[slot_index].parts_sent),(unsigned long long)slot_serial,(unsigned long long)stats.presents.load(std::memory_order_relaxed));}
+                    e=TexEntry{};e.view=null_view[k];put(uint32_t(k),id,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,null_view[k],VK_NULL_HANDLE);++tex_writes;}};
                 if(shape!=k){set_null();continue;}
                 // A changed registration, a recreated image, or a new submission (get_image's per-submission content check).
                 const bool same0=e.record==rec && e.revision==rec->revision && e.serial==rec->texture.serial && e.im && find_image(e.serial)==e.im;
@@ -8733,7 +8756,12 @@ void sync_impl(VkCommandBuffer cmd,bool compute,bool stamp_hit){
                 if(e.im!=&im)m.ims.insert(&im);
                 e.record=rec;e.revision=rec->revision;e.serial=rec->texture.serial;e.im=&im;e.gen=live_gen;e.pgen=pool_gen_now;e.vgen=im.view_gen;
                 if(!owned.empty()){auto o=owned.find(e.serial);if(o!=owned.end() && o->second.im==&im)o->second.ids.insert(id);}
-                if(view!=e.view){e.view=view;put(uint32_t(k),id,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,view,VK_NULL_HANDLE);++tex_writes;}}};
+                if(view!=e.view){
+                    if(hz_on && !walk){const bool was_null=e.view==null_view[k] || e.view==VK_NULL_HANDLE,mine=std::find(made.begin(),made.end(),id)!=made.end();if(was_null){++hz_new;if(mine)++hz_made;}else ++hz_swap;++hz_here;
+                        if(hz_told++<32 || (hz_told&4095)==0)xbg_logf("NVN heap hazard #%llu: id %u (%s) %s: serial %llx %ux%ux%u levels %u layers %u vkfmt %d %lld KiB gpu_written %d sparse %d, %s; %u submissions pending, %u parts of this slot sent (sub %llu frame %llu)",(unsigned long long)hz_told,id,k?"3D":"2D",
+                            was_null?"NEW (zero texture -> image; its upload runs with this slot)":"SWAPPED (another view)",(unsigned long long)rec->texture.serial,im.width,im.height,im.depth,im.levels,im.layers,int(im.create.format),(long long)(im.mem_bytes>>10),int(im.gpu_written),int(im.sparse),
+                            mine?"made by this sync's requests":"made elsewhere (created log / content pass)",hz_pend,unsigned(slots[slot_index].parts_sent),(unsigned long long)slot_serial,(unsigned long long)stats.presents.load(std::memory_order_relaxed));}
+                    e.view=view;put(uint32_t(k),id,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,view,VK_NULL_HANDLE);++tex_writes;}}};
         if(walk){++walks;m.ev_valid=false;if(valid.size()!=POOL)valid.assign(POOL,0);m.nn.assign(POOL,0);m.nn_list.clear();m.by_serial.clear();
             if(state.texture_pool.n>int32_t(POOL) && m.tex_n!=state.texture_pool.n)xbg_logf("NVN bindless: texture pool holds %d entries, the mirror (and the shaders' clamp) %u: ids >= %u read the last element",state.texture_pool.n,POOL,POOL);
             auto it=tt->begin();
@@ -8787,7 +8815,8 @@ void sync_impl(VkCommandBuffer cmd,bool compute,bool stamp_hit){
             // DM_GFX_BINDLESS_RECHECK=submit: every submission, as before.
             static const bool per_submit=[]{const char *e=getenv("DM_GFX_BINDLESS_RECHECK");return e && !strcmp(e,"submit");}();
             const uint64_t frame=stats.presents.load(std::memory_order_relaxed);
-            if(per_submit?(fresh || m.check_gen!=memo_check_gen):m.nn_frame!=frame){const uint64_t nn_prev=m.nn_frame;const uint64_t rc_t0=timing_clock();m.nn_frame=frame;
+            const bool hz_extra_pass=!per_submit && heap_mode() && fresh && m.nn_frame==frame && m.nn_pass<heap_pass_n();   // [ETERNAL descfix] the heap's 2nd .. Nth pass of the frame (one mirror per slot made them: each mirror its own)
+            if(per_submit?(fresh || m.check_gen!=memo_check_gen):(m.nn_frame!=frame || hz_extra_pass)){const uint64_t nn_prev=m.nn_frame;const uint64_t rc_t0=timing_clock();m.nn_frame=frame;
                 // the entry's registration node (std::map nodes stay put; a new table or pool size walks instead) saves a map lookup per id
                 // [ETERNAL] Round robin: each frame checks one slice of the list (DM_GFX_BINDLESS_RECHECK_SLICES, default 4), so a texture
                 // the CPU rewrites in place is seen within that many frames; the whole list per frame was ~20% of the translation thread
@@ -8884,7 +8913,7 @@ void sync_impl(VkCommandBuffer cmd,bool compute,bool stamp_hit){
                 for(size_t i=phase;i<m.nn_list.size();i+=slices){const uint32_t id=m.nn_list[i];if(!m.nn[id])continue;++rc_examined;if(quiet(id)){++recheck_quiet;if(evt)reclass(id);continue;}
                     const RegisteredTexture *rec=m.tex[0][id].record?m.tex[0][id].record:m.tex[1][id].record;visit(id,rec?rec:lookup(id));track(id);++rc_visited;}
                 if(phase==slices-1){size_t w=0;for(size_t i=0;i<m.nn_list.size();i++){const uint32_t id=m.nn_list[i];if(m.nn[id])m.nn_list[w++]=id;}m.nn_list.resize(w);}}
-                if(!skip){rc_ns+=timing_clock()-rc_t0;++rc_passes;}
+                if(!skip){rc_ns+=timing_clock()-rc_t0;++rc_passes;if(nn_prev!=frame)m.nn_pass=1;else{++m.nn_pass;if(hz_extra_pass)++hz_extra;}}
                 evt=m.ev_valid && m.cov_im.size()==POOL;}
             // (also after a sliced per-frame check: it visits only part of the list, the rest still needs its layouts)
             if(fresh){  // every submission: images a pass left in another layout (render targets sampled through the pools) go back
@@ -8917,13 +8946,15 @@ void sync_impl(VkCommandBuffer cmd,bool compute,bool stamp_hit){
             samp_par p=it!=stab->end() && it->first==int(id) && id!=0?it->second:def;compare_for_use(p,false);
             if(!rebuild && m.samp[id] && !memcmp(&m.par[id],&p,sizeof p))continue;
             VkSampler s=sampler(p,*dummy,VK_FORMAT_R8G8B8A8_UNORM,false);m.par[id]=p;
-            if(s!=m.samp[id] || rebuild){m.samp[id]=s;put(SAMP,id,VK_DESCRIPTOR_TYPE_SAMPLER,VK_NULL_HANDLE,s);++samp_writes;}}
+            if(s!=m.samp[id] || rebuild){if(hz_on && m.samp[id] && s!=m.samp[id]){++hz_samp;++hz_here;}m.samp[id]=s;put(SAMP,id,VK_DESCRIPTOR_TYPE_SAMPLER,VK_NULL_HANDLE,s);++samp_writes;}}
         m.stable=stab;m.samp_epoch=memo_epoch.load();m.cache_gen=cache_gen;}
     // [ETERNAL p3] the submission ended inside this sync (a get_image): a slot's mirror is behind its slot anyway, but the shared heap was just
     // stamped with the NEW submission, whose own per-submission work (begin_submission, layouts, feedback, recheck) must still run at its first sync
     if(heap_mode() && slot_serial!=s0 && m.submission==slot_serial){m.submission=s0;++heap_restamps;}
     if(!writes.empty() && slots[slot_index].parts_sent){++parts::late_syncs;parts::late_writes+=writes.size();}   // [ETERNAL nx2a] DM_GFX_PARTS: written while earlier parts of this slot may run
     if(!writes.empty() && heap_mode() && heapguard::mode>0)heapguard::check(writes);   // [ETERNAL nrec] DM_GFX_BINDLESS_HEAP_GUARD
+    if(hz_here){++hz_batches;   // [ETERNAL descfix] DM_GFX_BINDLESS_HEAP_SAFE=1: everything submitted so far runs before these entries change (the images made above upload with this slot, behind it)
+        if(heap_safe>0 && !writes.empty()){vkrec::sync(vkrec::W_FINISH);const VkResult qr=vkQueueWaitIdle(cfg.queue);++hz_drains;if(qr){static unsigned told=0;if(told++<4)xbg_logf("【红】NVN bindless heap: vkQueueWaitIdle before a heap batch = %d",int(qr));}}}
     if(!writes.empty())vkUpdateDescriptorSets(cfg.device,uint32_t(writes.size()),writes.data(),0,nullptr);
     if(!writes.empty() && descbuf::on())descbuf::heap_put(unsigned(&m-mirror),writes.data(),writes.size());
     if(descbuf::audit_due)descbuf::audit(unsigned(&m-mirror));   // [ETERNAL descbuf] DM_GFX_DESC_BUF=2: once a PERF window, the region against the just synced mirror   // [ETERNAL descbuf] the mirror's heap region, the same writes
@@ -8982,6 +9013,10 @@ void perf_report(double f){
         heap_mode(),fb_stages(),request_mask(),int(sync_skip()),(rf.sync_runs-l.runs)/f,(rf.sync_skipped-l.skips)/f,(sync_global-l.glob)/f,(walk_ns-l.walk)/1e6/f,(rc_ns-l.rc)/1e6/f,(ev_drain_ns-l.drain)/1e6/f,
         (req_ns_total-l.req)/1e6/f,(fbm::ns-l.fbns)/1e6/f,(writes-l.writes)/f,(scan_words_total-l.scanw)/1000.0/f,(made-l.made)/f,(fbm::reads-l.fbr)/f,(fbm::words-l.fbw)/f,(fbm::ids-l.fbi)/f,(fbm::asked_null-l.fbn)/f,(fbm::asked_lru-l.fbl)/f,(fbm::invalid-l.fbv)/f,
         (unsigned long long)heap_restamps,(unsigned long long)fb_shaders.load(),(unsigned long long)fb_accesses.load(),(unsigned long long)fb_refused.load());
+    if(heap_mode()){heap_conf();   // [ETERNAL descfix] entries changed while recorded work could still read them (per frame), see heap_safe above
+        xbg_logf("NVN PERF heap-hazard safe=%d passes=%u per_frame batches=%.2f new=%.2f (made_here=%.2f) nulled=%.2f swapped=%.2f samplers=%.2f | drains=%.2f extra_passes=%.2f | logged=%llu",
+            heap_safe,heap_pass_n(),hz_batches/f,hz_new/f,hz_made/f,hz_null/f,hz_swap/f,hz_samp/f,hz_drains/f,hz_extra/f,(unsigned long long)std::min<uint64_t>(hz_told,32));
+        hz_batches=hz_new=hz_made=hz_null=hz_swap=hz_samp=hz_drains=hz_extra=0;}
     l={rf.sync_runs,rf.sync_skipped,sync_global,walk_ns,rc_ns,ev_drain_ns,req_ns_total,scan_words_total,writes,fbm::reads,fbm::words,fbm::ids,fbm::asked_null,fbm::asked_lru,fbm::invalid,fbm::ns,made};
     vol_census();   // [ETERNAL xlat]
 }
@@ -10084,7 +10119,8 @@ struct BindCache{VkCommandBuffer cmd=VK_NULL_HANDLE;VkPipeline pipe=VK_NULL_HAND
     VkPipelineLayout bl=VK_NULL_HANDLE;VkDescriptorSet set1=VK_NULL_HANDLE;
     VkDescriptorSet ss[6]{};uint32_t sn=0,sat[7]{},soff[64]{};   // [ETERNAL stagesets2] mode 3: the sets bound under bl, their dynamic offsets by set (sat: where each set's start)
     bool dyn=false;float blend[4]{},bias[3]{};uint32_t cmp[2]{},wr[2]{},ref[2]{};VkPipelineLayout push_l=VK_NULL_HANDLE;std::vector<DescEntry> push_p;
-    bool dall=false;uint8_t db_bound=0;uint32_t db_chunk=0;VkDeviceSize db_hoff=0;uint8_t *db_prev=nullptr;};   // db_*: [ETERNAL descbuf] ring chunk + heap bound in this command buffer, the set-1 region offset, the last block (patch source)   // dall: [ETERNAL nrec] DM_GFX_PIPE_SHADERS, dynall::cache holds this command buffer's dynamic values   // push_l / push_p: [P5] DM_GFX_PUSH_DESC, the set 0 pushed last in this command buffer   // [ETERNAL nx2b] DM_GFX_DYN_STATE: the dynamic values set in this command buffer (dyn: any set yet)   // [ETERNAL nx2a] DM_GFX_STAGE_SETS: the layout of the last set bind and the set 1 it left bound (any bind)
+    bool dall=false;dbc::BindState db;VkDeviceSize db_hoff=0;bool db_have=false;std::vector<uint8_t> db_blk;
+    VkDeviceAddress dv_buf[2]{},dv_set[2]{};bool dv_ok[2]{};VkPipelineLayout dv_l1=VK_NULL_HANDLE;};   // dv_*: [ETERNAL descfix] DM_GFX_DESC_BUF=2, what the driver holds after the calls recorded so far (buffer addresses, set addresses, offsets still valid)   // db*: [ETERNAL descbuf] the buffers bound in this command buffer (dbc::plan), the set-1 region offset, the last block's bytes (db_have: of push_l / push_p; the patch source, [descfix] a copy: the ring is not read back)   // dall: [ETERNAL nrec] DM_GFX_PIPE_SHADERS, dynall::cache holds this command buffer's dynamic values   // push_l / push_p: [P5] DM_GFX_PUSH_DESC, the set 0 pushed last in this command buffer   // [ETERNAL nx2b] DM_GFX_DYN_STATE: the dynamic values set in this command buffer (dyn: any set yet)   // [ETERNAL nx2a] DM_GFX_STAGE_SETS: the layout of the last set bind and the set 1 it left bound (any bind)
 // [ETERNAL nx2a] DM_GFX_STAGE_SETS (default 0; nx2android DM_VK_SETSPLIT, gfx_vk_exec.c, MIT). Stage 1 of per-stage descriptor sets: a draw rebinds only the
 // sets that changed. Today that is set 0 (the draw's own) against set 1 (the slot's bindless mirror): every set-0 change rebound both. Binding set 0 with the
 // same pipeline layout leaves set 1 bound (layouts compatible for set 0 disturb no higher set), so while bl and set1 match, set 0 is bound alone.
@@ -12585,12 +12621,14 @@ const char *const keys[]={"DM_GFX_COND_RENDER","DM_GFX_MEMO_GEN","DM_GFX_MEMO_GE
     "DM_GFX_FCACHE","DM_GFX_FCACHE_VERIFY",   // [ETERNAL fcache]
     "DM_GFX_PIPE_WHY","DM_GFX_UBHIST","DM_GFX_NREC_UB_RING_MAX","DM_GFX_NREC_CENSUS","DM_GFX_VB_ONECALL","DM_GFX_ZC_ALIGN",   // [ETERNAL nrec] S0
     "DM_GFX_DESC_RECYCLE",   // [ETERNAL xlat]
+    "DM_GFX_DESC_BUF_MEMO","DM_GFX_DESC_BUF_CACHE","DM_GFX_DESC_BUF_VERIFY_EVERY","DM_GFX_DESC_BUF_HEAPBIND","DM_GFX_DESC_BUF_MEM",   // [ETERNAL descfix] handled below (descbuf::ctl) but never listed: a live change of the first three did not reach it
     "DM_GFX_ZC_STRICT",   // [ETERNAL nrec] S2
     "DM_GFX_NREC","DM_GFX_NREC_OPS","DM_GFX_NREC_RUN_MAX",   // [ETERNAL nrec6] S6 (DM_GFX_NREC was handled below but never listed: a live change did not reach nrec::live)
     "DM_GFX_PIPE_SHADERS",   // [ETERNAL nrec] S1
     "DM_GFX_GUEST_BARRIER","DM_GFX_NREC_INFER",   // [ETERNAL nrec] S5
     "DM_GFX_ZC_VIEWFAST",   // [ETERNAL nrec] S2.3
     "DM_GFX_BINDLESS_HEAP_GUARD",   // [ETERNAL nrec] S3.3
+    "DM_GFX_BINDLESS_HEAP_SAFE","DM_GFX_BINDLESS_HEAP_PASSES",   // [ETERNAL descfix] the heap against in-flight work / its content passes per frame
     "DM_GFX_BDA_CHECK",   // [ETERNAL nrec] BDA
     "DM_GFX_GPUCTR","DM_GFX_GPUCTR_EXTRA","DM_GFX_GPUBENCH","DM_GFX_GPUBENCH_N","DM_GFX_GPUBENCH_REPS","DM_GFX_GPUBENCH_CANARY","DM_GFX_GPUBENCH_VS","DM_GFX_GPUCLK","DM_GFX_GPUCLK_CAL_MHZ_US","DM_GFX_PREPASS_CULL"};   // [ETERNAL gpucost] read at every window end (gpuctr::report)
 constexpr size_t NK=sizeof keys/sizeof keys[0];std::string last[NK];std::atomic<bool> want_state{false};
@@ -12625,7 +12663,7 @@ void apply(){
     for(size_t i=0;i<NK;i++){std::string v;ctl_env(keys[i],v);if(v==last[i])continue;const std::string was=last[i];last[i]=v;++fcache::epoch;   /* [ETERNAL fcache] any live switch drops the plans */const char *k=keys[i];const long long n=v.empty()?0:strtoll(v.c_str(),nullptr,0);
         const char *note="applied";
         if(!strcmp(k,"DM_GFX_COND_RENDER")){condr::live(int(n));continue;}
-        else if(!strncmp(k,"DM_GFX_DESC_BUF",15)){note=descbuf::ctl(k,n);}   // [ETERNAL descbuf]
+        else if(!strncmp(k,"DM_GFX_DESC_BUF",15)){note=descbuf::ctl(k,n,!v.empty());}   // [ETERNAL descbuf]
         else if(!strcmp(k,"DM_GFX_MEMO_GEN") || !strcmp(k,"DM_GFX_MEMO_GEN_VERIFY")){memogen::on();if(k[15])memogen::verify=g1::diag_off?0:int(std::max(0ll,n));else memogen::mode=int(n);memogen_clear();note="applied, records cleared";}
         else if(!strcmp(k,"DM_GFX_PARTS")){if(n>0 && !(&dm_vk_unused_pending && dm_vk_unused_pending)){note="REFUSED (the device was created without UPDATE_UNUSED_WHILE_PENDING: set DM_GFX_PARTS in the env file at boot)";last[i]=was;}
             else{parts::mode=int(std::max(0ll,n));parts::seen=0;parts::serial=UINT64_MAX;}}
@@ -12672,6 +12710,8 @@ void apply(){
         else if(!strncmp(k,"DM_GFX_GPUCLK",13))note="applied at the next PERF window end";   // [ETERNAL gpucost]
         else if(!strncmp(k,"DM_GFX_GPUBENCH",15))note="runs once at the next PERF window end for each new DM_GFX_GPUBENCH value (N / REPS / CANARY are read then)";   // [ETERNAL gpucost]
         else if(!strncmp(k,"DM_GFX_GPUCTR",13))note="applied at the next PERF window end (the first window after a change only takes the baseline)";   // [ETERNAL gpucost]
+        else if(!strcmp(k,"DM_GFX_BINDLESS_HEAP_SAFE")){bindless::heap_conf();bindless::heap_safe=n!=0?1:0;bindless::hz_told=0;note=bindless::heap_mode()?"applied (the hazard log starts again)":"applied (no effect: DM_GFX_BINDLESS_HEAP is off)";}   // [ETERNAL descfix]
+        else if(!strcmp(k,"DM_GFX_BINDLESS_HEAP_PASSES")){bindless::heap_conf();bindless::heap_passes=int(std::clamp(n,0ll,(long long)slot_max));note=bindless::heap_mode()?"applied (0 = the slot count)":"applied (no effect: DM_GFX_BINDLESS_HEAP is off)";}
         else if(!strcmp(k,"DM_GFX_BINDLESS_HEAP_GUARD")){bindless::heapguard::on();bindless::heapguard::mode=n!=0;bindless::heapguard::told=0;}   // [ETERNAL nrec] S3.3
         else if(!strcmp(k,"DM_GFX_ZC_VIEWFAST")){zc::vf_on();zc::vf_mode=int(std::clamp(n,0ll,2ll));zc::publish();}   // [ETERNAL nrec] S2.3
         else if(!strcmp(k,"DM_GFX_GUEST_BARRIER")){gbar::mode();gbar::m=int(std::clamp(v.empty()?ctl_num("DM_GFX_GUEST_BARRIER",0):n,0ll,2ll));note=gbar::m>=2?"applied (guest barriers only)":gbar::m?"applied (guest barriers + inference)":"applied (inference only)";}   // [ETERNAL nrec] S5

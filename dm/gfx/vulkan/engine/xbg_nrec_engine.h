@@ -245,7 +245,7 @@ struct Rec {
     TL *t = nullptr; Gen *g = nullptr; rxc::Block *b = nullptr; Native *nat = nullptr; const rxc::Shadow *sh = nullptr; bool prog_ok = true, cond = false, verify = false; int open = -1;
     uint64_t t0 = 0, recipes_gen = 0; const zc::Snap *snap = nullptr;
     // the open run's encoder state
-    VkPipeline cur_pipe = VK_NULL_HANDLE; dynall::Cache dc; bool dc_all = true, cur_pipe_dyn = false; VkViewport vp{}; VkRect2D sc{}; bool have_vp = false; uint32_t desc_chunk = UINT32_MAX; VkPipelineLayout cur_layout = VK_NULL_HANDLE;
+    VkPipeline cur_pipe = VK_NULL_HANDLE; dynall::Cache dc; bool dc_all = true, cur_pipe_dyn = false; VkViewport vp{}; VkRect2D sc{}; bool have_vp = false; uint32_t desc_chunk = UINT32_MAX; bool desc_heap = false;   /* [ETERNAL descfix] buffer index 1 of the run's secondary is the heap */ VkPipelineLayout cur_layout = VK_NULL_HANDLE;
     VkBuffer vb[16] = {}; VkDeviceSize vbo[16] = {}; uint32_t vbn = 0; VkBuffer ib = VK_NULL_HANDLE; VkDeviceSize ibo = 0; VkIndexType it = VK_INDEX_TYPE_UINT16; const Recipe *cur_r = nullptr; VkRenderPass cur_pass = VK_NULL_HANDLE;
     uint8_t rt[sizeof(p_set_rt)] = {};
     struct Drv { bool ok = false; VkDeviceAddress a = 0; VkBuffer buf = VK_NULL_HANDLE; VkDeviceSize off = 0; std::vector<uint8_t> src; } drv[6][2];   // the last driver block per (stage, bank) of this handle
@@ -384,7 +384,7 @@ bool draw(Rec &r, uint32_t op_index, int prim, int first, int count, const p_dra
         if (op_on(8) && c_ok()) { run.lead = pred_scope(r, cb); run.own_c = run.lead != nullptr; }   // the draws before the run's first condition record: under the condition in effect at the submit
         run.first_op = op_index; run.recipes_gen = r.recipes_gen; run.pipes_gen = rc.pipes_gen; for (unsigned i = 0; i < 6; i++) run.sh[i] = s.shader[i]; run.count_samples = s.count_samples;
         add_slices(r, run, rc); r.nat->runs.push_back(std::move(run)); r.open = int(r.nat->runs.size() - 1); ++r.runs;
-        r.cur_pipe = VK_NULL_HANDLE; r.dc_all = true; r.cur_pipe_dyn = false; r.have_vp = false; r.desc_chunk = UINT32_MAX; r.cur_layout = VK_NULL_HANDLE; r.vbn = 0; memset(r.vb, 0, sizeof r.vb); r.ib = VK_NULL_HANDLE; r.cur_pass = rc.pass; memcpy(r.rt, &s.rt, sizeof(p_set_rt)); r.upd.clear(); }
+        r.cur_pipe = VK_NULL_HANDLE; r.dc_all = true; r.cur_pipe_dyn = false; r.have_vp = false; r.desc_chunk = UINT32_MAX; r.desc_heap = false; r.cur_layout = VK_NULL_HANDLE; r.vbn = 0; memset(r.vb, 0, sizeof r.vb); r.ib = VK_NULL_HANDLE; r.cur_pass = rc.pass; memcpy(r.rt, &s.rt, sizeof(p_set_rt)); r.upd.clear(); }
     Run &run = r.nat->runs[size_t(r.open)]; const VkCommandBuffer cb = run.cb;
     // set 0 block
     uint32_t dci = 0; VkDeviceSize doff = 0;
@@ -409,8 +409,10 @@ bool draw(Rec &r, uint32_t op_index, int prim, int first, int count, const p_dra
     dyn_apply(cb, r.dc, r.dc_all || r.cur_pipe_dyn != rc.dyn, rc.vals, s, rc.dyn, rc.smask, rc.core); r.dc_all = false; r.cur_pipe_dyn = rc.dyn;
     if (!r.have_vp || memcmp(&r.vp, &vp, sizeof vp)) { vkCmdSetViewport(cb, 0, 1, &vp); r.vp = vp; }
     if (!r.have_vp || memcmp(&r.sc, &sc, sizeof sc)) { vkCmdSetScissor(cb, 0, 1, &sc); r.sc = sc; } r.have_vp = true;
-    if (r.desc_chunk != dci) { VkDescriptorBufferBindingInfoEXT bb[2]{}; for (int i = 0; i < 2; i++) { bb[i].sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT; bb[i].usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT | VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT; }
-        bb[0].address = g.desc.c[dci].dev; bb[1].address = rc.pool ? rc.heap_dev : g.desc.c[dci].dev; descbuf::p_bind(cb, 2, bb); r.desc_chunk = dci; r.cur_layout = VK_NULL_HANDLE; }
+    // [ETERNAL descfix] DB2: also when a pool recipe finds the ring chunk at index 1 (a non-pool draw bound the buffers of this run: before, the pool draw then
+    // set its set-1 offset against the ring chunk and read the pool arrays from it; same rule as dbc::plan, the recipe carries the heap address only when pool)
+    if (r.desc_chunk != dci || (rc.pool && !r.desc_heap)) { VkDescriptorBufferBindingInfoEXT bb[2]{}; for (int i = 0; i < 2; i++) { bb[i].sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT; bb[i].usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT | VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT; }
+        bb[0].address = g.desc.c[dci].dev; bb[1].address = rc.pool ? rc.heap_dev : g.desc.c[dci].dev; descbuf::p_bind(cb, 2, bb); r.desc_chunk = dci; r.desc_heap = rc.pool; r.cur_layout = VK_NULL_HANDLE; }
     { const uint32_t idx[2] = { 0, 1 }; const VkDeviceSize off[2] = { doff, rc.heap_off }; const bool both = rc.pool && r.cur_layout != rc.layout; descbuf::p_offs(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, rc.layout, 0, both ? 2 : 1, idx, off); r.cur_layout = rc.layout; }
     if (vbn && (r.vbn != vbn || memcmp(r.vb, vb, vbn * sizeof vb[0]) || memcmp(r.vbo, vbo, vbn * sizeof vbo[0]))) { vkCmdBindVertexBuffers(cb, 0, vbn, vb, vbo); memcpy(r.vb, vb, sizeof vb); memcpy(r.vbo, vbo, sizeof vbo); r.vbn = vbn; }
     if (ix) { if (r.ib != ibuf.buffer || r.ibo != ibuf.offset || r.it != it) { vkCmdBindIndexBuffer(cb, ibuf.buffer, ibuf.offset, it); r.ib = ibuf.buffer; r.ibo = ibuf.offset; r.it = it; }

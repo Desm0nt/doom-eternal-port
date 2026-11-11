@@ -38,6 +38,24 @@ struct SlotLayout{
         for(auto &x:span){if(x.first<end){why="entries overlap";return false;}covered_bytes+=x.second;end=x.first+x.second;}
         return true;}
 };
+// What a descriptor-buffer draw records for its command buffer's two buffer bindings (index 0 = the ring chunk of its block, index 1 = the heap that
+// set 1 reads, or the ring chunk again while no heap exists: nothing reads set 1 then). BindState is the command buffer's (reset with its bind cache).
+//   pool        the tuple reads the pool arrays (its pipeline layout has set 1)
+//   heap_ready  the heap buffer exists (always true for a pool draw: the caller makes it first)
+//   chunk       the ring chunk this draw's block lies in
+//   sets_kept   nothing else bound sets in this command buffer since its last descriptor-buffer draw (false: its first one, or a classic bind since)
+//   layout_same that last draw used this pipeline layout; hoff_same: and this set-1 offset
+//   fix         false = the rule of 0ec8974 (fast14): index 1 is the heap only when the draw that binds the buffers is a pool draw, and a later pool
+//               draw sets its set-1 offset against whatever index 1 holds: after a non-pool draw bound the buffers, set 1 = ring chunk + 0
+// plan() returns: rebind (vkCmdBindDescriptorBuffersEXT, index 1 = the heap when .heap), both (set 0 and set 1 offsets, else set 0 alone), old_wrong
+// (a pool draw whose set 1 the old rule left on the ring chunk: counted in either mode).
+struct BindState{bool bound=false,heap=false,old_heap=false;uint32_t chunk=0;};
+struct BindPlan{bool rebind,heap,both,old_wrong;};
+inline BindPlan plan(BindState &s,bool pool,bool heap_ready,uint32_t chunk,bool sets_kept,bool layout_same,bool hoff_same,bool fix){
+    const bool old_rebind=!s.bound || s.chunk!=chunk || !sets_kept;if(old_rebind)s.old_heap=pool;
+    BindPlan p{};p.old_wrong=pool && !s.old_heap;p.rebind=old_rebind || (fix && pool && !s.heap);
+    if(p.rebind){p.heap=fix?heap_ready:pool;s.bound=true;s.chunk=chunk;s.heap=p.heap;}else p.heap=s.heap;
+    p.both=pool && (p.rebind || !layout_same || !hoff_same);return p;}
 inline uint64_t fnv(const void *p,size_t n,uint64_t h=1469598103934665603ull){const uint8_t *b=static_cast<const uint8_t*>(p);for(size_t i=0;i<n;i++){h^=b[i];h*=1099511628211ull;}return h;}
 // Which entries of a payload changed against the previous block of the same layout (patch write: copy the previous block, then write only these).
 inline size_t changed(const uint8_t *prev,const uint8_t *cur,size_t n,size_t stride,uint32_t *out){size_t k=0;for(size_t i=0;i<n;i++)if(memcmp(prev+i*stride,cur+i*stride,stride))out[k++]=uint32_t(i);return k;}
