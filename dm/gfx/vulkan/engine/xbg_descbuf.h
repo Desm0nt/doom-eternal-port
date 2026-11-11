@@ -35,6 +35,9 @@
 //  - the heap layout passes VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT (boot DM_GFX_DESC_BUF_HEAP_PB, default 1), set 0 none: stock Turnip ignores it
 //    (every descriptor-buffer binding is partially bound there: no UBO load is speculatable, see tools/turnip_build patches/0002); with turnip27-occ4
 //    and TU_DM_OPT=...,dbspec set 0 is compiled like a classic set (its blocks are fully written, as the classic sets are).
+//  - DM_GFX_DESC_BUF=2 also checks the binding itself (verify compared descriptor bytes only, which is why it stayed clean in fast14): after every
+//    draw, the set-0 address the recorded calls leave in the driver = this draw's block, and a pool draw's set-1 address = heap + region
+//    (bind_checks / bind_bad, 【红】NVN descbuf verify bind). With DM_GFX_DESC_BUF_HEAPBIND=0 bind_bad must count (= heap_miss).
 //  - counters: heap_rw (a heap entry that held a descriptor got other bytes) / heap_rw_live (while a submission is pending or parts of the recording
 //    slot were sent: the GPU may still read the old entry; same store as the classic heap mirror's) / heap_same (identical bytes, not stored);
 //    ring_resets, age_min (submissions made after a slot's own before its ring was reset; the reset is behind the slot's fence wait), foreign (a block
@@ -43,7 +46,7 @@
 namespace descbuf{
 std::atomic<int> mode{-1};bool memo=false,cache_on=true;int verify_every=1;uint32_t ring_bytes=4u<<20;const char *why_off="not asked";
 bool heapbind=true,heap_pb=true;int mem_want=0;   // [ETERNAL descfix] DM_GFX_DESC_BUF_HEAPBIND / _HEAP_PB / _MEM
-uint64_t old_wrong=0,heap_miss=0,heap_rw=0,heap_rw_live=0,heap_same=0,ring_resets=0,ring_age_min=UINT64_MAX,ring_foreign=0;
+uint64_t bchecks=0,bbad=0,old_wrong=0,heap_miss=0,heap_rw=0,heap_rw_live=0,heap_same=0,ring_resets=0,ring_age_min=UINT64_MAX,ring_foreign=0;
 VkPhysicalDeviceDescriptorBufferPropertiesEXT props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT};
 PFN_vkGetDescriptorSetLayoutSizeEXT p_size=nullptr;PFN_vkGetDescriptorSetLayoutBindingOffsetEXT p_boff=nullptr;PFN_vkGetDescriptorEXT p_get=nullptr;
 PFN_vkCmdBindDescriptorBuffersEXT p_bind=nullptr;PFN_vkCmdSetDescriptorBufferOffsetsEXT p_offs=nullptr;PFN_vkGetBufferDeviceAddress p_addr=nullptr;
