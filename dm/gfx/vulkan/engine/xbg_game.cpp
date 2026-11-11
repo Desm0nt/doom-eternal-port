@@ -3410,6 +3410,10 @@ inline bool view_fast(const Snap *s,uint64_t a,uint64_t n,VkDeviceSize align,Buf
     if(!s || !n || s->e.empty())return false;size_t lo=0,hi=s->e.size();while(lo<hi){const size_t mid=(lo+hi)>>1;if(s->e[mid].end>a)hi=mid;else lo=mid+1;}
     if(lo>=s->e.size())return false;const FastEnt &f=s->e[lo];if(a<f.lo || n>f.end-a || f.unbound)return false;const uint64_t off=a-f.lo;if(align>1 && off%align)return false;
     out=Buffer{};out.buffer=f.buffer;out.memory=f.memory;out.offset=off;out.size=size_t(n);out.mapped=reinterpret_cast<void*>(uintptr_t(a));out.coherent=true;if(bk)*bk=f.bk;return true;}
+// [ETERNAL nrec6] any thread: the snapshot's chunk holding address a (null: none). nrec's pointer blocks: device address = dev + (a - lo), limit = end - a.
+inline const FastEnt *ent_fast(const Snap *s,uint64_t a){
+    if(!s || s->e.empty())return nullptr;size_t lo=0,hi=s->e.size();while(lo<hi){const size_t mid=(lo+hi)>>1;if(s->e[mid].end>a)hi=mid;else lo=mid+1;}
+    return lo<s->e.size() && a>=s->e[lo].lo?&s->e[lo]:nullptr;}
 // translation thread, DM_GFX_ZC_VIEWFAST=2: zc::view's decision (hit: its buffer) against view_fast's
 void vf_verify(uint64_t a,uint64_t n,VkDeviceSize align,bool hit,const Buffer &b){if(vf_mode<2)return;publish();const auto s=take_snap();Buffer f;const bool fh=view_fast(s.get(),a,n,align,f);
     if(hit && fh){if(f.buffer==b.buffer && f.offset==b.offset)++vf_agree;else{++vf_differ;static unsigned told=0;if(told++<8)xbg_logf("【红】NVN zc-fast verify: %#llx+%llu view buffer %p+%llu, view_fast %p+%llu",(unsigned long long)a,(unsigned long long)n,(void*)b.buffer,(unsigned long long)b.offset,(void*)f.buffer,(unsigned long long)f.offset);}}
@@ -7175,15 +7179,19 @@ int widen(){if(widen_mode<0){const char *e=getenv("DM_GFX_BDA_WIDEN");widen_mode
 // direct and never widened: the copy path with the old bound size, i.e. exactly the non-BDA SSBO semantics (reads past it read zero). For bisecting a GPU
 // hang to one pointer (the keys and bindings are the ones NVN PERF bda oob prints). Logged once.
 std::vector<std::pair<std::string,int>> excl;int excl_loaded=0;
+bool excluded_key(const std::string &k,uint32_t binding);
 bool excluded(const Plan &p){
     if(!excl_loaded){excl_loaded=1;if(const char *e=getenv("DM_GFX_BDA_EXCLUDE")){std::string s(e);size_t at=0;while(at<s.size()){size_t c=s.find(',',at);if(c==std::string::npos)c=s.size();std::string it=s.substr(at,c-at);at=c+1;
             const size_t sl=it.find('/');if(sl==std::string::npos || !sl)continue;const std::string b=it.substr(sl+1);excl.push_back({it.substr(0,sl),b=="*"?-1:atoi(b.c_str()+(b[0]=='b'?1:0))});}
         xbg_logf("NVN DM_GFX_BDA_EXCLUDE: %zu binding(s) kept on the copy path with their old size (%s)",excl.size(),e);}}
-    if(excl.empty() || p.st>=6 || !state.shader[p.st])return false;const std::string &k=state.shader[p.st]->key;
-    for(auto &x:excl)if((x.second<0 || uint32_t(x.second)==p.binding) && !k.compare(0,x.first.size(),x.first))return true;return false;}
-void decide(Plan &p){
+    if(excl.empty() || p.st>=6 || !state.shader[p.st])return false;return excluded_key(state.shader[p.st]->key,p.binding);}
+bool excluded_key(const std::string &k,uint32_t binding){   // [ETERNAL nrec6] by name (nrec::publish: such a binding is never a native pointer block); after excluded() loaded the list
+    if(!excl_loaded){Plan z{};z.st=6;(void)excluded(z);}   // loads the list (st 6: no shader looked at)
+    for(auto &x:excl)if((x.second<0 || uint32_t(x.second)==binding) && !k.compare(0,x.first.size(),x.first))return true;return false;}
+// check_excl=false: [ETERNAL nrec6] nrec's check of a recorded pointer at the submit (the State's shaders are not the draw's; exclusions were applied at the publish)
+void decide(Plan &p,bool check_excl=true){
     p.chunk=nullptr;p.direct=false;
-    if(p.r.address && p.r.size && excluded(p)){++fb_why[7];p.limit=p.r.size;p.foot=std::min<uint64_t>(p.r.size,footprint);return;}   // [ETERNAL nrec6] DM_GFX_BDA_EXCLUDE
+    if(check_excl && p.r.address && p.r.size && excluded(p)){++fb_why[7];p.limit=p.r.size;p.foot=std::min<uint64_t>(p.r.size,footprint);return;}   // [ETERNAL nrec6] DM_GFX_BDA_EXCLUDE
     uint64_t wide=p.r.size;if(p.r.address && p.r.size && widen()>0)wide=std::max<uint64_t>(p.r.size,std::min<uint64_t>(std::min<uint64_t>(bindless::pool_avail(p.r.address),footprint),properties.limits.maxStorageBufferRange));
     p.foot=std::min<uint64_t>(wide,footprint);p.limit=p.r.size;
     auto fb=[&](int why){++fb_why[why];if(!p.written && wide>p.r.size){p.r.size=wide;++widened;}p.limit=p.r.size;};   // the copy path; read-only: the widened copy

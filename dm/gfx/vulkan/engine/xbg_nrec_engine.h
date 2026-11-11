@@ -31,10 +31,18 @@ extern "C" void dm_nrec_thread_place(void) __attribute__((weak));   // [ETERNAL 
 namespace nrec {
 // ---- switches ----
 int mode = -1; std::atomic<int> rec_mode{0}; const char *why_off = "";
-enum Def { D_RECIPE, D_PROG, D_QUAD, D_GS, D_UI, D_U8, D_OTHERDRAW, D_SRC, D_VB, D_IB, D_UB, D_SB, D_WRITE, D_REQUEST, D_VIEWPORT, D_SUPPORT, D_RING, D_EMPTY, D_N };
-static const char *const def_names[D_N] = { "recipe", "prog", "quad", "gs", "ui", "u8", "otherdraw", "src", "vb", "ib", "ub", "sb", "write", "request", "viewport", "support", "ring", "empty" };
-enum Fb { F_GLOBAL, F_AGE, F_GEN, F_SHADER, F_SLICE, F_COND, F_COUNT, F_PENDING, F_N };
-static const char *const fb_names[F_N] = { "global", "age", "gen", "shader", "slice", "cond_gpu", "count", "pending" };
+enum Def { D_RECIPE, D_PROG, D_QUAD, D_GS, D_UI, D_U8, D_OTHERDRAW, D_SRC, D_VB, D_IB, D_UB, D_SB, D_WRITE, D_REQUEST, D_VIEWPORT, D_SUPPORT, D_RING, D_EMPTY, D_PTR, D_BDA, D_N };
+static const char *const def_names[D_N] = { "recipe", "prog", "quad", "gs", "ui", "u8", "otherdraw", "src", "vb", "ib", "ub", "sb", "write", "request", "viewport", "support", "ring", "empty", "ptr", "bda" };
+enum Fb { F_GLOBAL, F_AGE, F_GEN, F_SHADER, F_SLICE, F_COND, F_COUNT, F_PENDING, F_PTR, F_BDA, F_N };
+static const char *const fb_names[F_N] = { "global", "age", "gen", "shader", "slice", "cond_gpu", "count", "pending", "ptr", "bda" };
+// DM_GFX_NREC_OPS=<mask> (default 0, live via DM_CTL; recipes are dropped on a change): what else the recorders take natively.
+//  1 = source-11 bindings the module reads through a pointer block (DM_GFX_BDA, read-only): the recorder reads the pointer words from the uniform buffer its State
+//      binds, finds the zero-copy chunk in its snapshot and writes the 32-byte block (base = the chunk's device address + offset, limit = the rest of the chunk,
+//      slot / oob from the recipe) into its data ring. At the submit the words are read again as the old path reads them (ubo_word: overlay, then guest memory;
+//      fallback ptr) and bda::decide runs for every distinct pointer of the run (sticky / cooling / pending / virtual-page rules: fallback bda unless it is
+//      direct with the same base and limit). Needs DM_GFX_BDA_WIDEN > 0 and no DM_GFX_BDA_LIMIT=cap (then the decision does not depend on the guessed size).
+std::atomic<int> ops_mask{0}; uint64_t ops_ctl = ~0ull; uint64_t v_unread = 0;
+inline bool op_on(int bit) { return (ops_mask.load(std::memory_order_relaxed) & bit) != 0; }
 std::atomic<uint64_t> r_handles{0}, r_ns{0}, r_draws{0}, r_native{0}, r_runs{0}, r_def[D_N] = {}, r_thread_ns[8] = {};
 uint64_t v_copied = 0, s_runs = 0, s_draws = 0, s_fb[F_N] = {}, s_fb_draws = 0, s_ns = 0, s_blocks = 0, v_checks = 0, v_bad = 0, v_bad_total = 0, pub_new = 0, pub_n = 0;
 uint64_t s_skip_runs = 0, s_skip_draws = 0, s_cond_runs = 0, v_runs = 0, s_global[16] = {};   // skip: runs the render-enable condition left out (the host's predicate); cond: runs executed under a condition; v_runs: verify runs compared; s_global: which global switch refused
@@ -52,7 +60,11 @@ void init() { if (init_done) return; init_done = true; mode = int(std::clamp(ctl
     if (mode && !prereq(why_off)) { xbg_logf("NVN nrec DM_GFX_NREC=%d REFUSED: %s", mode, why_off); mode = 0; }
     else if (mode) xbg_logf("NVN nrec DM_GFX_NREC=%d (%s): draws recorded into secondary command buffers on the game's recording threads (needs DM_GFX_RECXL=1); live via DM_CTL", mode, mode == 2 ? "verify: the old path runs and compares" : "on");
     rec_mode.store(mode, std::memory_order_release); }
-inline bool active() { if (!init_done) init(); return mode > 0; }
+void recipes_clear();
+// nvn-translate, every guest submit: the live sub-switch
+inline void ops_refresh() { const uint64_t g = ctl_gen.load(std::memory_order_acquire); if (g == ops_ctl) return; ops_ctl = g; const int m = int(ctl_num("DM_GFX_NREC_OPS", 0)) & 7;
+    if (m != ops_mask.load(std::memory_order_relaxed)) { xbg_logf("NVN nrec DM_GFX_NREC_OPS=%#x (1 pointer blocks of source-11 bindings, 2 pre-pass draws whose culling GS draw() drops, 4 occlusion queries inside the secondaries)", m); ops_mask.store(m, std::memory_order_release); recipes_clear(); } }
+inline bool active() { if (!init_done) init(); if (mode > 0) ops_refresh(); return mode > 0; }
 const char *live(long long n) { init(); if (n && !prereq(why_off)) return why_off; mode = int(std::clamp(n, 0ll, 2ll)); rec_mode.store(mode, std::memory_order_release); return "applied (handles recorded from now)"; }
 
 // ---- published by nvn-translate, read by the recorders ----
@@ -77,17 +89,18 @@ struct RKeyHash { size_t operator()(const RKey &k) const { const uint64_t *w = r
 struct RKeyEq { bool operator()(const RKey &a, const RKey &b) const { return !memcmp(&a, &b, sizeof a); } };
 void key_of(RKey &k, const State &s, int prim, int itype) { memset(&k, 0, sizeof k); for (unsigned i = 0; i < 5; i++) k.sh[i] = s.shader[i]; k.prim = prim; k.itype = itype;
     memcpy(k.rt, &s.rt, sizeof(p_set_rt)); const uint8_t *b = reinterpret_cast<const uint8_t*>(&s); memcpy(k.fixed, b + FIX0, sizeof k.fixed); memcpy(k.stencil, b + ST0, sizeof k.stencil); memcpy(k.tail, b + TL0, sizeof k.tail); }
-enum SrcKind : uint8_t { S_UB, S_SB, S_SUPPORT, S_C1, S_DRV0, S_DRV2, S_NONE };
-struct Src { uint8_t kind, ns; uint16_t slot; uint32_t bytes, off, dsize; VkDescriptorType type; const Buffer *c1; };
+enum SrcKind : uint8_t { S_UB, S_SB, S_SUPPORT, S_C1, S_DRV0, S_DRV2, S_NONE, S_BDA };
+struct Src { uint8_t kind, ns; uint16_t slot; uint32_t bytes, off, dsize; VkDescriptorType type; const Buffer *c1;
+    uint32_t word, bslot; VkDeviceAddress oob; };   // S_BDA: the pointer's bank << 16 | word in the stage's uniform buffers, the binding's scratch slot and its address
 struct Recipe {
     VkPipeline pipe; VkPipelineLayout layout; VkRenderPass pass; uint32_t width, height; dynall::Vals vals; uint32_t nb; VkVertexInputBindingDescription b[16]; int zero;
-    uint32_t restart_eff; bool pool, support, request; uint32_t lay_size; std::vector<Src> src; VkDeviceAddress heap_dev; VkDeviceSize heap_off; uint64_t pipes_gen; bool writes;
+    uint32_t restart_eff; bool pool, support, request; uint32_t lay_size; std::vector<Src> src; VkDeviceAddress heap_dev; VkDeviceSize heap_off; uint64_t pipes_gen; bool writes, bda;
     bool dyn; uint32_t smask; bool core;   // [ETERNAL nrec6] dyn: a DM_GFX_PIPE_SHADERS pipeline (vals apply; smask = DM_GFX_DYNALL_STATIC at the publish); else static: only viewport / scissor, + the core values when core (DM_GFX_DYN_STATE 0x1)
 };
 // the generation every recipe pipeline depends on: dynall's front map + the pipeline object cache (both only grow)
 inline uint64_t pipe_gen() { return dynall::pipes_gen.load(std::memory_order_acquire) + nrec_sgen.load(std::memory_order_acquire); }
 std::shared_mutex rec_mu; std::unordered_map<RKey, std::shared_ptr<const Recipe>, RKeyHash, RKeyEq> recipes; std::atomic<uint64_t> recipes_gen{1};
-void recipes_clear() { std::unique_lock<std::shared_mutex> l(rec_mu); recipes.clear(); recipes_gen.fetch_add(1, std::memory_order_acq_rel); }
+inline void recipes_clear() { std::unique_lock<std::shared_mutex> l(rec_mu); recipes.clear(); recipes_gen.fetch_add(1, std::memory_order_acq_rel); }
 std::shared_ptr<const Recipe> recipe_find(const RKey &k) { std::shared_lock<std::shared_mutex> l(rec_mu); auto f = recipes.find(k); return f == recipes.end() ? nullptr : f->second; }
 
 // draw() (nvn-translate), at its bind site: publish what it chose for this state. Only dynall + descriptor-buffer draws with nothing special about them.
@@ -99,7 +112,7 @@ void publish(int prim, const p_draw_idx *indexed, VkPipeline pipe, const Descrip
     ++pub_n; const descbuf::Lay *L = descbuf::lay_of(d.entry); if (!L) return;
     auto r = std::make_shared<Recipe>(); r->pipe = pipe; r->layout = d.pipeline_layout; r->pass = p.pass; r->width = p.width; r->height = p.height; r->vals = dynall::cur;
     r->nb = uint32_t(bindings.size()); for (uint32_t i = 0; i < r->nb; i++) r->b[i] = bindings[i]; r->zero = zero_binding; r->restart_eff = state.restart_eff; r->pool = d.entry->pool;
-    r->support = false; r->request = false; r->writes = false; r->lay_size = L->size; r->pipes_gen = pg; r->dyn = dyn; r->smask = dyn ? dynall::smask : 0; r->core = dyn || (dyn_state_mode() & 1); r->heap_dev = r->pool ? descbuf::heap.dev : 0; r->heap_off = r->pool ? descbuf::region_off(0) : 0;
+    r->support = false; r->request = false; r->writes = false; r->bda = false; r->lay_size = L->size; r->pipes_gen = pg; r->dyn = dyn; r->smask = dyn ? dynall::smask : 0; r->core = dyn || (dyn_state_mode() & 1); r->heap_dev = r->pool ? descbuf::heap.dev : 0; r->heap_off = r->pool ? descbuf::region_off(0) : 0;
     if (r->pool && !r->heap_dev) return;
     size_t i = 0;
     for (unsigned st = 0; st < 5; st++) { const Shader *sh = state.shader[st]; if (!sh) continue; const unsigned ns = nvn_stage[st];
@@ -116,6 +129,14 @@ void publish(int prim, const p_draw_idx *indexed, VkPipeline pipe, const Descrip
             case XBG_SOURCE_C1: s.kind = sh->c1_ready && sh->c1_buffer.buffer ? S_C1 : S_NONE; s.c1 = &sh->c1_buffer; break;
             case XBG_SOURCE_DRIVER0: s.kind = S_DRV0; break;
             case XBG_SOURCE_DRIVER2: s.kind = S_DRV2; break;
+#ifdef DM_GAME_ETERNAL
+            case XBG_SOURCE_STORAGE_UBO:   // DM_GFX_NREC_OPS 1: a read-only pointer block
+                if (op_on(1) && buf && s.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && b.count == 1 && bda::on() && bda::widen() > 0 && !bda::limit_cap && sh->bda_has(b.binding)
+                    && !sh->storage_writes.count(b.binding) && !bda::excluded_key(sh->key, b.binding)) {
+                    s.kind = S_BDA; s.word = b.slot; s.bslot = bda::slot(*sh, b.binding); s.oob = bda::scratch_dev + uint64_t(s.bslot) * bda::SLOT_BYTES; r->bda = true; }
+                else s.kind = S_NONE;
+                break;
+#endif
             default: s.kind = S_NONE; }
             if (s.kind != S_NONE && !buf) s.kind = S_NONE;
             r->src.push_back(s); } }
@@ -142,13 +163,17 @@ bool ring_alloc(Ring &r, VkDeviceSize n, VkDeviceSize align, VkBufferUsageFlags 
     if (n > RING_CHUNK) return false;
     for (;;) { if (r.cur >= r.c.size()) { r.c.emplace_back(); if (!ring_chunk(r.c.back(), usage)) { r.c.pop_back(); return false; } }
         VkDeviceSize o = (r.used + align - 1) & ~(align - 1); if (o + n <= RING_CHUNK) { ci = r.cur; off = o; r.used = o + n; return true; } ++r.cur; r.used = 0; } }
-struct Gen { uint64_t frame = UINT64_MAX; VkCommandPool pool = VK_NULL_HANDLE; std::vector<VkCommandBuffer> cbs; size_t used = 0; Ring desc, data; };
+struct PBlock { VkDeviceAddress a; VkBuffer buf; VkDeviceSize off; };
+struct PKey { VkDeviceAddress base; uint32_t limit, slot; bool operator==(const PKey &o) const { return base == o.base && limit == o.limit && slot == o.slot; } };
+struct PKeyHash { size_t operator()(const PKey &k) const { return size_t((k.base * 1099511628211ull) ^ (uint64_t(k.limit) << 20) ^ k.slot); } };
+struct Gen { uint64_t frame = UINT64_MAX; VkCommandPool pool = VK_NULL_HANDLE; std::vector<VkCommandBuffer> cbs; size_t used = 0; Ring desc, data;
+    std::unordered_map<PKey, PBlock, PKeyHash> pb; };   // pb: this generation's pointer blocks by contents (S_BDA)
 struct TL { unsigned id = 0; Gen g[NG]; State rs; };
 std::atomic<unsigned> tl_ids{0};
 TL &tl() { thread_local TL *t = nullptr; if (!t) { t = new TL; t->id = tl_ids.fetch_add(1) & 7; if (dm_nrec_thread_place) dm_nrec_thread_place(); } return *t; }   // S7.2: DM_PIN_REC (vulkan_present.cpp)
 Gen &gen_for(TL &t, uint64_t frame) { Gen &g = t.g[frame % NG];
     if (g.frame != frame) {   // reused after NG frames: the GPU finished it long ago (a block older than 6 frames is never executed)
-        if (g.pool) vkResetCommandPool(cfg.device, g.pool, 0); g.used = 0; g.desc.cur = 0; g.desc.used = 0; g.data.cur = 0; g.data.used = 0; g.frame = frame; }
+        if (g.pool) vkResetCommandPool(cfg.device, g.pool, 0); g.used = 0; g.desc.cur = 0; g.desc.used = 0; g.data.cur = 0; g.data.used = 0; g.pb.clear(); g.frame = frame; }
     if (!g.pool) { VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; pi.queueFamilyIndex = cfg.queue_family; if (vkCreateCommandPool(cfg.device, &pi, nullptr, &g.pool) != VK_SUCCESS) g.pool = VK_NULL_HANDLE; }
     return g; }
 VkCommandBuffer cb_take(Gen &g) { if (!g.pool) return VK_NULL_HANDLE;
@@ -158,14 +183,17 @@ VkCommandBuffer cb_take(Gen &g) { if (!g.pool) return VK_NULL_HANDLE;
 
 // what the verify mode compares at the old path's bind site
 struct VRec { VkPipeline pipe; bool dyn; dynall::Vals vals; VkViewport vp; VkRect2D sc; uint32_t vbmask; VkBuffer vb[16]; VkDeviceSize vbo[16]; VkBuffer ib; VkDeviceSize ibo; VkIndexType it;
-    uint32_t count, inst, first, first_inst; int32_t base_vertex; std::vector<VkDescriptorBufferInfo> pay; std::vector<uint8_t> pay_kind; };
+    uint32_t count, inst, first, first_inst; int32_t base_vertex; std::vector<VkDescriptorBufferInfo> pay; std::vector<uint8_t> pay_kind; std::vector<PKey> pb; };   // pb: per element, the pointer block's contents (S_BDA)
+struct PtrWords { uint64_t wa; uint32_t lo, hi; };   // the two words of a pointer the recorder read at guest address wa
+struct PtrRef { uint64_t a; VkDeviceAddress base; uint32_t limit; };   // a pointer of the run: guest address, the block's base and limit (words)
 struct Slice { uint32_t off, len, at; };
 struct Run {
     uint32_t first_op = 0, last_op = 0, draws = 0; VkCommandBuffer cb = VK_NULL_HANDLE;
     std::vector<Slice> chk; std::vector<uint8_t> blob; const Shader *sh[6] = {}; bool count_samples = false, pool = false, depth_used = false, depth_written = false, color = false;
     uint32_t restart_eff = 0; uint64_t pipes_gen = 0, recipes_gen = 0; std::vector<std::pair<uint64_t,uint64_t>> views; std::vector<VRec> vr; int state = 0;   // state at submit: 0 not seen, 1 committed, 2 old path, 3 left out by the render-enable condition, 4 verify (old path, compared)
     const Shader *crumb[8][3] = {}; uint32_t ncrumb = 0;   // distinct (vs, gs, ps) of its draws for DM_GFX_CRUMBS (the first 8)
-    std::vector<std::pair<uint64_t,uint64_t>> reads; };   // reads: guest ranges the run's draws read (uniform / storage / vertex / index), for the uniform-update split
+    std::vector<std::pair<uint64_t,uint64_t>> reads;   // reads: guest ranges the run's draws read (uniform / storage / vertex / index / a pointer's footprint), for the uniform-update split
+    std::vector<PtrWords> pw; std::vector<PtrRef> ptr; uint32_t nbda = 0; };   // S_BDA: the distinct pointer words / pointers its draws used, checked at the submit; nbda: pointer-block elements
 struct Native { std::vector<Run> runs; std::vector<int32_t> at; std::vector<uint32_t> draw_ix;   /* draw_ix: the draw's index in its run (UINT32_MAX: a record of the run that is not a draw) */ uint64_t frame = 0; unsigned tid = 0; std::shared_ptr<const zc::Snap> snap; std::vector<std::shared_ptr<const Recipe>> keep; };
 // one recorder per thread, alive between rec_begin and rec_end of one handle
 struct Rec {
@@ -177,7 +205,12 @@ struct Rec {
     uint8_t rt[sizeof(p_set_rt)] = {};
     struct Drv { bool ok = false; VkDeviceAddress a = 0; VkBuffer buf = VK_NULL_HANDLE; VkDeviceSize off = 0; std::vector<uint8_t> src; } drv[6][2];   // the last driver block per (stage, bank) of this handle
     uint32_t def[D_N] = {}, draws = 0, native = 0, runs = 0;
+    std::vector<std::pair<uint64_t,uint64_t>> upd;   // uniform updates recorded since the open run began: a pointer read from such bytes needs a new run (the submit check sees guest memory at the run's first record)
 };
+// a guest range inside one live memory pool (any thread: mtl_addr_range takes the pool mutex; the last pools are kept per thread until the pool set changes)
+inline bool guest_ok_rec(uint64_t a, uint64_t n) { struct C { uint64_t lo, hi; unsigned long long gen; }; thread_local C pc[4] = {}; thread_local unsigned next = 0; const unsigned long long g = mtl_pool_gen();
+    if (!a || a + n < a) return false; for (const C &c : pc) if (c.hi && c.gen == g && a >= c.lo && a + n <= c.hi) return true;
+    uint64_t lo = 0, hi = 0; if (!mtl_addr_range(a, n, &lo, &hi)) return false; pc[next++ & 3] = C{ lo, hi, g }; return true; }
 VkBuffer zero_vb = VK_NULL_HANDLE;   // 64 KiB of zeros (vertex attributes without a buffer), made at the first submit with nrec on
 void make_zero_vb() { if (zero_vb) return; Ring::C c; if (!ring_chunk(c, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)) return; memset(c.map, 0, RING_CHUNK); zero_vb = c.buf; }
 Rec *rec_begin(rxc::Block *b, const rxc::Shadow *sh) {
@@ -254,7 +287,8 @@ bool draw(Rec &r, uint32_t op_index, int prim, int first, int count, const p_dra
     Buffer ibuf{}; VkIndexType it = VK_INDEX_TYPE_UINT16;
     if (ix) { const uint64_t bytes = uint64_t(count) << ix->itype; it = ix->itype == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32; if (!zc::view_fast(r.snap, ix->ibuf, bytes, nrecdiag::ib_align(ix->itype), ibuf)) return no(D_IB); reads.push_back({ ix->ibuf, bytes }); }
     // set 0 payload (before anything is written: a refusal must leave the run as it was)
-    struct E { VkDescriptorType t; VkDeviceAddress a; VkDeviceSize n; uint32_t off, dsize; VkBuffer vb; VkDeviceSize vo; uint8_t kind; uint8_t ns; };
+    struct E { VkDescriptorType t; VkDeviceAddress a; VkDeviceSize n; uint32_t off, dsize; VkBuffer vb; VkDeviceSize vo; uint8_t kind; uint8_t ns; PKey pk; PtrWords w; uint64_t ga; };
+    bool cut = false;   // a pointer word lies in bytes a uniform update inside the open run writes: this draw begins a new run
     thread_local std::vector<E> pay; pay.clear(); const VkDeviceSize ua = properties.limits.minUniformBufferOffsetAlignment, sa = properties.limits.minStorageBufferOffsetAlignment;
     for (const Src &x : rc.src) { E e{}; e.t = x.type; e.off = x.off; e.dsize = x.dsize; e.kind = x.kind; e.ns = x.ns; Buffer out; zc::Backing *bk = nullptr;
         switch (x.kind) {
@@ -266,11 +300,26 @@ bool draw(Rec &r, uint32_t op_index, int prim, int first, int count, const p_dra
             e.vb = f->second.buffer; e.vo = f->second.offset; e.n = 1392; break; }
         case S_C1: e.vb = x.c1->buffer; e.vo = x.c1->offset; e.n = x.c1->size; break;
         case S_DRV0: case S_DRV2: e.n = 0x1000; break;   // filled below (ring)
+#ifdef DM_GAME_ETERNAL
+        case S_BDA: {   // the pointer the old path reads with bindless::ubo_storage, the block bda::decide + bda::block build (direct, read-only)
+            const unsigned bank = x.word >> 16, word = x.word & 0xffffu; if (bank < 3 || bank - 3 >= 16) return no(D_PTR);
+            const NVNbufferRange &u = s.ub[x.ns][bank - 3]; if (!u.address || uint64_t(word) * 4 + 8 > u.size) return no(D_PTR);
+            const uint64_t wa = u.address + uint64_t(word) * 4; if (!guest_ok_rec(wa, 8)) return no(D_PTR);
+            if (r.open >= 0 && overlaps(r.upd, wa, 8)) cut = true;
+            uint32_t w2[2]; memcpy(w2, reinterpret_cast<const void*>(uintptr_t(wa)), 8); const uint64_t ga = w2[0] | uint64_t(w2[1]) << 32; if (!ga) return no(D_PTR); if (ga & 3) return no(D_BDA);
+            const zc::FastEnt *f = zc::ent_fast(r.snap, ga); if (!f || f->unbound || !f->dev || f->end - ga < 4) return no(D_BDA);
+            const uint64_t tail = f->end - ga; e.pk = PKey{ f->dev + (ga - f->lo), uint32_t(std::min<uint64_t>(tail / 4, 0xffffffffu)), x.bslot }; e.w = PtrWords{ wa, w2[0], w2[1] }; e.ga = ga; e.n = sizeof(XbgBdaPointerBlock);
+            auto pf = r.g->pb.find(e.pk);
+            if (pf == r.g->pb.end()) { uint32_t ci; VkDeviceSize o; if (!ring_alloc(r.g->data, sizeof(XbgBdaPointerBlock), std::max<VkDeviceSize>(std::max(ua, sa), 16), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, ci, o)) return no(D_RING);
+                XbgBdaPointerBlock pb{}; pb.base = e.pk.base; pb.oob = x.oob; pb.limit_words = e.pk.limit; pb.slot = x.bslot; memcpy(r.g->data.c[ci].map + o, &pb, sizeof pb);
+                pf = r.g->pb.emplace(e.pk, PBlock{ r.g->data.c[ci].dev + o, r.g->data.c[ci].buf, o }).first; }
+            e.a = pf->second.a; e.vb = pf->second.buf; e.vo = pf->second.off; reads.push_back({ ga, std::min<uint64_t>(tail, bda::footprint) }); break; }
+#endif
         default: return no(D_SRC); }
         pay.push_back(e); }
     // ---- commit: from here the draw is native ----
     Gen &g = *r.g; const bool rt_same = r.open >= 0 && r.cur_pass == rc.pass && !memcmp(r.rt, &s.rt, sizeof(p_set_rt));
-    if (r.open >= 0 && !rt_same) close_run(r);
+    if (r.open >= 0 && (!rt_same || cut)) close_run(r);
     if (r.open < 0) {
         VkCommandBuffer cb = cb_take(g); if (!cb) return no(D_RING);
         VkCommandBufferInheritanceInfo inh{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO}; inh.renderPass = rc.pass; inh.subpass = 0; inh.occlusionQueryEnable = VK_TRUE; inh.queryFlags = VK_QUERY_CONTROL_PRECISE_BIT;
@@ -278,7 +327,7 @@ bool draw(Rec &r, uint32_t op_index, int prim, int first, int count, const p_dra
         if (vkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) return no(D_RING);
         Run run; run.cb = cb; run.first_op = op_index; run.recipes_gen = r.recipes_gen; run.pipes_gen = rc.pipes_gen; for (unsigned i = 0; i < 6; i++) run.sh[i] = s.shader[i]; run.count_samples = s.count_samples;
         add_slices(r, run, rc); r.nat->runs.push_back(std::move(run)); r.open = int(r.nat->runs.size() - 1); ++r.runs;
-        r.cur_pipe = VK_NULL_HANDLE; r.dc_all = true; r.cur_pipe_dyn = false; r.have_vp = false; r.desc_chunk = UINT32_MAX; r.cur_layout = VK_NULL_HANDLE; r.vbn = 0; memset(r.vb, 0, sizeof r.vb); r.ib = VK_NULL_HANDLE; r.cur_pass = rc.pass; memcpy(r.rt, &s.rt, sizeof(p_set_rt)); }
+        r.cur_pipe = VK_NULL_HANDLE; r.dc_all = true; r.cur_pipe_dyn = false; r.have_vp = false; r.desc_chunk = UINT32_MAX; r.cur_layout = VK_NULL_HANDLE; r.vbn = 0; memset(r.vb, 0, sizeof r.vb); r.ib = VK_NULL_HANDLE; r.cur_pass = rc.pass; memcpy(r.rt, &s.rt, sizeof(p_set_rt)); r.upd.clear(); }
     Run &run = r.nat->runs[size_t(r.open)]; const VkCommandBuffer cb = run.cb;
     // set 0 block
     uint32_t dci = 0; VkDeviceSize doff = 0;
@@ -289,7 +338,7 @@ bool draw(Rec &r, uint32_t op_index, int prim, int first, int count, const p_dra
         if (e.kind == S_DRV0 || e.kind == S_DRV2) { const unsigned bank = e.kind == S_DRV2 ? 1 : 0; Rec::Drv &dv = r.drv[e.ns][bank];
             thread_local std::vector<uint8_t> key; key.clear(); auto put = [&](const void *p, size_t n) { const uint8_t *b = static_cast<const uint8_t*>(p); key.insert(key.end(), b, b + n); };
             if (bank == 0) put(s.sb[e.ns], sizeof s.sb[0]); else { put(s.tex[e.ns], sizeof s.tex[0]); put(s.samp[e.ns], sizeof s.samp[0]); put(s.img[e.ns], sizeof s.img[0]); }
-            if (!dv.ok || dv.src != key) { uint32_t ci; VkDeviceSize o; if (!ring_alloc(g.data, 0x1000, std::max<VkDeviceSize>(ua, 16), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, ci, o)) { e.a = 0; dv.ok = false; continue; }
+            if (!dv.ok || dv.src != key) { uint32_t ci; VkDeviceSize o; if (!ring_alloc(g.data, 0x1000, std::max<VkDeviceSize>(ua, 16), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, ci, o)) { e.a = 0; dv.ok = false; continue; }
                 uint8_t *dst = g.data.c[ci].map + o; memset(dst, 0, 0x1000); fill_driver_of(s, dst, e.ns, bank ? 2 : 0); dv.ok = true; dv.a = g.data.c[ci].dev + o; dv.buf = g.data.c[ci].buf; dv.off = o; dv.src = key; }
             e.a = dv.a; e.vb = dv.buf; e.vo = dv.off; }
         else if (!e.a && e.vb) e.a = descbuf::addr(e.vb) + e.vo;
@@ -312,11 +361,14 @@ bool draw(Rec &r, uint32_t op_index, int prim, int first, int count, const p_dra
     run.last_op = op_index; ++run.draws; run.restart_eff = rc.restart_eff; run.pool |= rc.pool; run.reads.insert(run.reads.end(), reads.begin(), reads.end());
     if (s.ds.dt || s.ds.st || s.bounds.enable) run.depth_used = true; if (s.rt.depth && (s.ds.dw || s.ds.st)) run.depth_written = true; for (int i = 0; i < s.rt.n && i < 8; i++) if (s.rt.color[i]) run.color = true;
     r.nat->keep.push_back(rp);
+    if (rc.bda) for (auto &e : pay) if (e.kind == S_BDA) { ++run.nbda;   // the submit checks each distinct word pair / pointer once
+        bool hw = false; for (size_t q = run.pw.size(); q-- > 0 && run.pw.size() - q <= 8 && !hw;) hw = run.pw[q].wa == e.w.wa; if (!hw) run.pw.push_back(e.w);
+        bool hp = false; for (size_t q = run.ptr.size(); q-- > 0 && run.ptr.size() - q <= 8 && !hp;) hp = run.ptr[q].a == e.ga && run.ptr[q].base == e.pk.base && run.ptr[q].limit == e.pk.limit; if (!hp) run.ptr.push_back(PtrRef{ e.ga, e.pk.base, e.pk.limit }); }
     { bool have = false; for (uint32_t i = 0; i < run.ncrumb && !have; i++) have = run.crumb[i][0] == s.shader[0] && run.crumb[i][1] == s.shader[3] && run.crumb[i][2] == s.shader[4];
       if (!have && run.ncrumb < 8) { run.crumb[run.ncrumb][0] = s.shader[0]; run.crumb[run.ncrumb][1] = s.shader[3]; run.crumb[run.ncrumb][2] = s.shader[4]; ++run.ncrumb; } }
     if (r.verify) { VRec v{}; v.pipe = rc.pipe; v.dyn = rc.dyn; v.vals = rc.vals; v.vp = vp; v.sc = sc; v.vbmask = 0; for (uint32_t i = 0; i < rc.nb; i++) { const uint32_t bi = rc.b[i].binding; if (int(bi) != rc.zero) { v.vbmask |= 1u << bi; v.vb[bi] = vb[bi]; v.vbo[bi] = vbo[bi]; } }
         v.ib = ix ? ibuf.buffer : VK_NULL_HANDLE; v.ibo = ix ? ibuf.offset : 0; v.it = it; v.count = uint32_t(count); v.inst = ix ? uint32_t(ix->instances) : 1; v.first = ix ? 0 : uint32_t(first); v.first_inst = ix ? uint32_t(ix->base_instance) : 0; v.base_vertex = ix ? ix->base_vertex : 0;
-        for (auto &e : pay) { v.pay.push_back({ e.vb, e.vo, e.n }); v.pay_kind.push_back(e.kind); } run.vr.push_back(std::move(v)); }
+        for (auto &e : pay) { v.pay.push_back({ e.vb, e.vo, e.n }); v.pay_kind.push_back(e.kind); v.pb.push_back(e.kind == S_BDA ? e.pk : PKey{}); } run.vr.push_back(std::move(v)); }
     if (r.nat->at.size() <= op_index) { r.nat->at.resize(op_index + 1, -1); r.nat->draw_ix.resize(op_index + 1, UINT32_MAX); }
     r.nat->at[op_index] = r.open; r.nat->draw_ix[op_index] = run.draws - 1; ++r.native;
     return true; }
@@ -331,7 +383,7 @@ void op(Rec *rp, uint32_t o, const uint8_t *p, uint32_t n, uint32_t op_index) {
         ProgVal v{}; bool hit = false; { std::shared_lock<std::shared_mutex> l(prog_mu); auto f = progs.find(a.prog); if (f != progs.end() && f->second.serial == uint32_t(a.prog->serial)) { v = f->second; hit = true; } }
         if (!hit) { r.prog_ok = false; return; } r.prog_ok = true;
         for (unsigned i = 0; i < 6; i++) { Shader *x = v.sh[i]; if (x && (a.stages & (1u << nvn_stage[x->stage]))) s.shader[x->stage] = x; } return; }   // stays in the run (deterministic: the program's shaders)
-    case OP_UPDATE_UB: { if (n >= 16 && r.open >= 0) { uint64_t a[2]; memcpy(a, p, 16); if (overlaps(r.nat->runs[size_t(r.open)].reads, a[0], a[1])) close_run(r); } return; }   // memory, not State: ends the run only when a draw of it read the bytes
+    case OP_UPDATE_UB: { if (n >= 16 && r.open >= 0) { uint64_t a[2]; memcpy(a, p, 16); if (overlaps(r.nat->runs[size_t(r.open)].reads, a[0], a[1])) close_run(r); else r.upd.push_back({ a[0], a[1] }); } return; }   // memory, not State: ends the run only when a draw of it read the bytes
     case OP_RESET_COUNTER: s.count_samples = true; close_run(r); return;
     case OP_X_RENDER_COND: close_run(r); return;
     case OP_X_FENCE_SYNC: return;
@@ -414,6 +466,14 @@ int at_op(rxc::Block *b, uint32_t i) {
         for (auto &c : run.chk) if (memcmp(reinterpret_cast<const uint8_t*>(&state) + c.off, run.blob.data() + c.at, c.len)) return fb(F_SLICE);
         // a copy-path GPU result pending over bytes the run reads in place: the old path reads the result (pending_view), guest memory does not have it yet
         for (auto &v : run.reads) if (wb_box.may(v.first, v.second)) for (auto &w : pending_writebacks) if (!wb_direct(w) && xbg_wb_overlaps(v.first, v.second, w.addr, w.bytes)) return fb(F_PENDING);
+#ifdef DM_GAME_ETERNAL
+        // S_BDA: the pointer words as the old path reads them now (bindless::ubo_word), then the old path's decision for each pointer
+        for (auto &w : run.pw) { uint32_t v[2]; if (!bindless::guest_ok(w.wa, 8)) return fb(F_PTR);
+            for (int k = 0; k < 2; k++) { const uint64_t wa = w.wa + 4 * uint64_t(k); if (zcst::overlay.empty() || !zcst::overlay_read(wa, 4, &v[k])) memcpy(&v[k], reinterpret_cast<const void*>(uintptr_t(wa)), 4); }
+            if (v[0] != w.lo || v[1] != w.hi) return fb(F_PTR); }
+        for (auto &q : run.ptr) { bda::Plan p{}; p.r.address = q.a; p.r.size = 4; p.written = false; bda::decide(p, false);   // size 4: with DM_GFX_BDA_WIDEN the footprint and the limit do not depend on the guessed size
+            if (!p.direct || p.chunk->backing->dev + (q.a - p.chunk->lo) != q.base || uint32_t(std::min<uint64_t>(p.limit / 4, 0xffffffffu)) != q.limit) return fb(F_BDA); }
+#endif
         const int cd = cond_decision(); if (cd == 2) return fb(F_COND);
         if (ver) { run.state = cd == 1 ? 2 : 4; if (cd == 1) { ++s_skip_runs; s_skip_draws += run.draws; } else ++v_runs; }   // verify: the old path leaves those draws out itself (and counts them)
         else { run.state = cd == 1 ? 3 : 1;
@@ -421,7 +481,11 @@ int at_op(rxc::Block *b, uint32_t i) {
     if (run.state == 4) { if (nat->draw_ix[i] < run.vr.size()) vcur = &run.vr[nat->draw_ix[i]]; return 0; }
     if (run.state != 1 && run.state != 3) return 0;
     if (i == run.last_op && run.state == 1) {
-        const uint64_t t0 = timing_clock(); open_pass_for(run); run_crumbs(run); stats.draws.fetch_add(run.draws, std::memory_order_relaxed); ++s_runs; s_draws += run.draws; s_ns += timing_clock() - t0;
+        const uint64_t t0 = timing_clock(); open_pass_for(run); run_crumbs(run);
+#ifdef DM_GAME_ETERNAL
+        bda::direct += run.nbda;   // NVN PERF bda
+#endif
+        stats.draws.fetch_add(run.draws, std::memory_order_relaxed); ++s_runs; s_draws += run.draws; s_ns += timing_clock() - t0;
         Slot &sl = recording_slot(); sl.retire.objects.push_back(b->nr);   // the secondary's pool generation, the snapshot's Backings and the recipes' pipelines outlive the GPU's use
     }
     return 1; }
@@ -439,6 +503,12 @@ void verify_draw(VkPipeline pipe, const VkViewport &vp, const VkRect2D &sc, cons
     else { for (auto &x : vbs) if (x.first < 16 && (v->vbmask >> x.first & 1) && is_zc_buffer(x.second->buffer) && (x.second->buffer != v->vb[x.first] || x.second->offset != v->vbo[x.first])) { bad = "vertex buffer"; snprintf(detail, sizeof detail, "binding %u", x.first); break; }
         if (!bad) { if (d.payload.size() != v->pay.size()) bad = "set-0 size";
             else for (size_t i = 0; i < v->pay.size(); i++) { const uint8_t k = v->pay_kind[i]; if (k == S_DRV0 || k == S_DRV2) continue; const VkDescriptorBufferInfo &o = d.payload[i].buffer, &m = v->pay[i];
+                if (k == S_BDA) {   // the two paths keep their blocks in different buffers: the contents must agree (base, limit, slot)
+                    const Buffer *ob = nullptr; for (auto &x : d.buffers) if (x.buffer == o.buffer && x.offset == o.offset && x.mapped) { ob = &x; break; }
+                    if (!ob) { ++v_unread; continue; }
+                    XbgBdaPointerBlock pb; memcpy(&pb, ob->mapped, sizeof pb); const PKey &n = v->pb[i];
+                    if (pb.base != n.base || pb.limit_words != n.limit || pb.slot != n.slot) { bad = "pointer block"; snprintf(detail, sizeof detail, "element %zu old base %#llx limit %u slot %u nrec base %#llx limit %u slot %u", i, (unsigned long long)pb.base, pb.limit_words, pb.slot, (unsigned long long)n.base, n.limit, n.slot); break; }
+                    continue; }
                 if (o.buffer != m.buffer && !is_zc_buffer(o.buffer)) { ++v_copied; continue; }   // the old path copied these bytes (sticky / snapshot): nrec reads them in place (ZC_STICKY=2)
                 if (o.buffer != m.buffer || o.offset != m.offset || (o.range != m.range && o.range != VK_WHOLE_SIZE)) { bad = "set-0 buffer"; snprintf(detail, sizeof detail, "element %zu kind %u old %p+%llu/%llu nrec %p+%llu/%llu", i, unsigned(k), (void*)o.buffer, (unsigned long long)o.offset, (unsigned long long)o.range, (void*)m.buffer, (unsigned long long)m.offset, (unsigned long long)m.range); break; } } } }
     if (bad) { ++v_bad; if (v_bad_total++ < 16) xbg_logf("【红】NVN nrec verify: draw %llu: %s differs %s (vs=%s ps=%s)", (unsigned long long)stats.draws.load(), bad, detail, state.shader[0] ? state.shader[0]->key.c_str() : "-", state.shader[4] ? state.shader[4]->key.c_str() : "-"); } }
@@ -449,9 +519,9 @@ void report(double f) {
     char th[200]; int tt = 0; for (unsigned i = 0; i < 8; i++) { const double x = double(r_thread_ns[i].exchange(0)); if (x) tt += snprintf(th + tt, sizeof th - size_t(tt), " t%u=%.2f", i, x / 1e6 / f); } th[tt] = 0;
     char fbs[300]; int fa = 0; for (unsigned i = 0; i < F_N; i++) if (s_fb[i]) fa += snprintf(fbs + fa, sizeof fbs - size_t(fa), " %s=%.1f", fb_names[i], s_fb[i] / f); fbs[fa] = 0;
     char gl[300]; int ga = 0; gl[0] = 0; for (unsigned i = 1; i < 16; i++) if (s_global[i]) ga += snprintf(gl + ga, sizeof gl - size_t(ga), "%s%s=%.1f", ga ? " " : " global: ", global_names[i - 1], s_global[i] / f);
-    xbg_logf("NVN PERF nrec mode=%d per_frame rec handles=%.1f draws=%.1f native=%.1f runs=%.1f (%.1f draws/run) defer:%s | rec_ms=%.2f by_thread:%s | recipes=%zu new=%.1f pub_checks=%.1f | submit runs=%.1f draws=%.1f front_us/draw=%.2f cond runs=%.1f skipped runs=%.1f (draws %.1f) fallback runs:%s (draws %.1f)%s | verify runs=%.1f checks=%.1f bad=%.1f old_copied=%.1f | ring_mb=%.1f",
-        mode, rh / f, rd / f, rn / f, rr / f, rr ? rn / rr : 0.0, def, rns / 1e6 / f, th, recipes.size(), pub_new / f, pub_n / f, s_runs / f, s_draws / f, s_draws ? double(s_ns) / 1e3 / double(s_draws) : 0.0, s_cond_runs / f, s_skip_runs / f, s_skip_draws / f, fbs, s_fb_draws / f, gl, v_runs / f, v_checks / f, v_bad / f, v_copied / f, double(ring_chunks.load()) * double(RING_CHUNK) / 1048576.0);
-    s_runs = s_draws = s_ns = s_fb_draws = v_checks = v_bad = v_copied = pub_new = pub_n = s_skip_runs = s_skip_draws = s_cond_runs = v_runs = 0; for (auto &x : s_fb) x = 0; for (auto &x : s_global) x = 0; }
+    xbg_logf("NVN PERF nrec mode=%d per_frame rec handles=%.1f draws=%.1f native=%.1f runs=%.1f (%.1f draws/run) defer:%s | rec_ms=%.2f by_thread:%s | recipes=%zu new=%.1f pub_checks=%.1f | submit runs=%.1f draws=%.1f front_us/draw=%.2f cond runs=%.1f skipped runs=%.1f (draws %.1f) fallback runs:%s (draws %.1f)%s | verify runs=%.1f checks=%.1f bad=%.1f old_copied=%.1f blocks_unread=%.1f | ops=%#x ring_mb=%.1f",
+        mode, rh / f, rd / f, rn / f, rr / f, rr ? rn / rr : 0.0, def, rns / 1e6 / f, th, recipes.size(), pub_new / f, pub_n / f, s_runs / f, s_draws / f, s_draws ? double(s_ns) / 1e3 / double(s_draws) : 0.0, s_cond_runs / f, s_skip_runs / f, s_skip_draws / f, fbs, s_fb_draws / f, gl, v_runs / f, v_checks / f, v_bad / f, v_copied / f, v_unread / f, unsigned(ops_mask.load()), double(ring_chunks.load()) * double(RING_CHUNK) / 1048576.0);
+    s_runs = s_draws = s_ns = s_fb_draws = v_checks = v_bad = v_copied = pub_new = pub_n = s_skip_runs = s_skip_draws = s_cond_runs = v_runs = v_unread = 0; for (auto &x : s_fb) x = 0; for (auto &x : s_global) x = 0; }
 } // namespace nrec
 void nrec_report(double f) { nrec::report(f); }
 void nrec_recipes_clear() { nrec::recipes_clear(); }
