@@ -56,7 +56,7 @@ struct Vals {
 };
 Vals cur; bool cur_ok = false;   // the values of the draw that stored the pipeline memo key last (pipe_memo_dyn): a fast-block hit reuses them
 
-struct Key { VkShaderModule mod[5]; uint32_t stage[5]; uint64_t spec; VkPipelineLayout layout; VkRenderPass pass; uint32_t subpass, samples, ncolor, patch, nstage, topo; };   // topo: the topology class (its list topology)
+struct Key { VkShaderModule mod[5]; uint32_t stage[5]; uint64_t spec; VkPipelineLayout layout; VkRenderPass pass; uint32_t subpass, samples, ncolor, patch, nstage, topo, smask; uint64_t baked; };   // smask / baked: [ETERNAL nrec6] DM_GFX_DYNALL_STATIC groups and a hash of their values   // topo: the topology class (its list topology)
 struct KeyHash { size_t operator()(const Key &k) const { const uint8_t *b = reinterpret_cast<const uint8_t*>(&k); uint64_t h = 1469598103934665603ull; for (size_t i = 0; i < sizeof k; i++) h = (h ^ b[i]) * 1099511628211ull; return size_t(h ^ (h >> 29)); } };
 struct KeyEq { bool operator()(const Key &a, const Key &b) const { return !memcmp(&a, &b, sizeof a); } };
 std::unordered_map<Key, VkPipeline, KeyHash, KeyEq> pipes;
@@ -69,6 +69,15 @@ inline bool find_shared(const Key &k, VkPipeline &out, uint64_t &gen) { std::sha
 // The BindCache side (BindCache::dall says whether this is valid for the command buffer the bind cache follows).
 struct Cache { Vals v; float blend[4], bias[3]; uint32_t cmp[2], wr[2], ref[2]; };
 Cache cache;
+
+// [ETERNAL nrec6] DM_GFX_DYNALL_STATIC=<mask> (default 0, live via DM_CTL; plan R1): the groups in the mask go back into the dynall pipeline (baked from the old
+// path's create info, part of the key) instead of being dynamic: 1 rast (cull, front face, polygon mode, depth bias enable, depth clamp, rasterizer discard,
+// alpha to coverage), 2 topo (topology, primitive restart), 4 ds (depth test / write / compare, depth bounds test enable, stencil test enable), 8 stencil ops,
+// 16 depth bounds, 32 blend (enable, equation, write mask), 64 vertex input. Bisects the PIPE_SHADERS=1 flicker to a group on the device in one session; 127 =
+// every group baked (only the core dynamic state stays dynamic). A change empties the front map (new pipelines by the new keys; the old ones stay cached).
+uint32_t smask = 0; uint64_t smask_ctl = ~0ull; void clear();
+inline uint32_t static_mask() { const uint64_t g = ctl_gen.load(std::memory_order_acquire); if (g != smask_ctl) { smask_ctl = g; const uint32_t m = uint32_t(ctl_num("DM_GFX_DYNALL_STATIC", 0)) & 127u;
+        if (m != smask) { xbg_logf("NVN dynall DM_GFX_DYNALL_STATIC=%#x (baked groups: rast 1 topo 2 ds 4 stencil 8 bounds 16 blend 32 vi 64)", m); smask = m; clear(); pipe_memo_valid = false; bind_cache.dall = false; dynst::pod_clear(); } } return smask; }   // the memo / POD map / this buffer's values may hold pipelines of the old mask
 
 bool init() {
     if (mode >= 0) return mode > 0;
@@ -138,6 +147,18 @@ Key key_of(const VkGraphicsPipelineCreateInfo &ci) {
             for (uint32_t j = 0; j < sp->mapEntryCount; j++) h = (h ^ (uint64_t(sp->pMapEntries[j].constantID) << 32 | sp->pMapEntries[j].offset)) * 1099511628211ull; } }
     k.spec = h; k.layout = ci.layout; k.pass = ci.renderPass; k.subpass = ci.subpass; k.samples = uint32_t(ci.pMultisampleState->rasterizationSamples);
     k.ncolor = ci.pColorBlendState->attachmentCount; k.patch = ci.pTessellationState ? ci.pTessellationState->patchControlPoints : 0; k.topo = topo_class(ci.pInputAssemblyState->topology);
+    k.smask = static_mask();
+    if (k.smask) { const VkPipelineVertexInputStateCreateInfo *vi = ci.pVertexInputState;   // [ETERNAL nrec6] the baked groups' values
+        std::vector<VkVertexInputBindingDescription> b; std::vector<VkVertexInputAttributeDescription> a; if (vi) { b.assign(vi->pVertexBindingDescriptions, vi->pVertexBindingDescriptions + vi->vertexBindingDescriptionCount); a.assign(vi->pVertexAttributeDescriptions, vi->pVertexAttributeDescriptions + vi->vertexAttributeDescriptionCount); }
+        Vals v; vals_of(v, ci, b, a); uint64_t x = 1469598103934665603ull; auto mix = [&](const void *p, size_t n) { const uint8_t *q = static_cast<const uint8_t*>(p); for (size_t i = 0; i < n; i++) x = (x ^ q[i]) * 1099511628211ull; };
+        if (k.smask & 1) { mix(&v.cull, 4); mix(&v.front, 4); mix(&v.poly, 4); mix(&v.bias_en, 4); mix(&v.clamp, 4); mix(&v.discard, 4); mix(&v.a2c, 4); }
+        if (k.smask & 2) { mix(&v.topo, 4); mix(&v.restart, 4); }
+        if (k.smask & 4) { mix(&v.dt, 4); mix(&v.dw, 4); mix(&v.dcmp, 4); mix(&v.dbt, 4); mix(&v.st, 4); }
+        if (k.smask & 8) { mix(v.sf, sizeof v.sf); mix(v.sb, sizeof v.sb); }
+        if (k.smask & 16) mix(v.bounds, sizeof v.bounds);
+        if (k.smask & 32) { mix(&v.natt, 4); mix(v.ben, v.natt * sizeof v.ben[0]); mix(v.eq, v.natt * sizeof v.eq[0]); mix(v.wm, v.natt * sizeof v.wm[0]); }
+        if (k.smask & 64) { mix(&v.nvb, 4); mix(&v.nva, 4); mix(v.vb, v.nvb * sizeof v.vb[0]); mix(v.va, v.nva * sizeof v.va[0]); }
+        k.baked = x; }
     return k; }
 
 // The dynall pipeline for this create info. pipes is a front map (Key -> pipeline); a miss goes through the engine's pipeline_lookup with the dynall create info
@@ -160,6 +181,25 @@ void lookup(PipelineLease &out, const VkGraphicsPipelineCreateInfo &ci, XbgPipel
         VK_DYNAMIC_STATE_POLYGON_MODE_EXT, VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT, VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT,
         VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT, VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT, VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT };
     VkPipelineDynamicStateCreateInfo dy{ VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO }; dy.dynamicStateCount = uint32_t(sizeof dyn / sizeof dyn[0]); dy.pDynamicStates = dyn;
+    static std::vector<VkDynamicState> dsel;   // [ETERNAL nrec6] DM_GFX_DYNALL_STATIC: the baked groups from the old path's create info, their dynamic states left out
+    if (k.smask) { const uint32_t m = k.smask; auto baked = [&](VkDynamicState s) -> bool { switch (s) {
+            case VK_DYNAMIC_STATE_CULL_MODE_EXT: case VK_DYNAMIC_STATE_FRONT_FACE_EXT: case VK_DYNAMIC_STATE_POLYGON_MODE_EXT: case VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE_EXT: case VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT:
+            case VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE_EXT: case VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT: return m & 1;
+            case VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY_EXT: case VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE_EXT: return m & 2;
+            case VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE_EXT: case VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE_EXT: case VK_DYNAMIC_STATE_DEPTH_COMPARE_OP_EXT: case VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE_EXT: case VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE_EXT: return m & 4;
+            case VK_DYNAMIC_STATE_STENCIL_OP_EXT: return m & 8; case VK_DYNAMIC_STATE_DEPTH_BOUNDS: return m & 16;
+            case VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT: case VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT: case VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT: return m & 32;
+            case VK_DYNAMIC_STATE_VERTEX_INPUT_EXT: return m & 64; default: return false; } };
+        dsel.clear(); for (VkDynamicState s : dyn) if (!baked(s)) dsel.push_back(s); dy.dynamicStateCount = uint32_t(dsel.size()); dy.pDynamicStates = dsel.data();
+        const VkPipelineRasterizationStateCreateInfo &crs = *ci.pRasterizationState; const VkPipelineDepthStencilStateCreateInfo &cds = *ci.pDepthStencilState;
+        if (m & 1) { rs.cullMode = crs.cullMode; rs.frontFace = crs.frontFace; rs.polygonMode = crs.polygonMode; rs.depthBiasEnable = crs.depthBiasEnable; rs.depthClampEnable = crs.depthClampEnable; rs.rasterizerDiscardEnable = crs.rasterizerDiscardEnable; ms.alphaToCoverageEnable = ci.pMultisampleState->alphaToCoverageEnable; }
+        if (m & 2) { ia.topology = ci.pInputAssemblyState->topology; ia.primitiveRestartEnable = ci.pInputAssemblyState->primitiveRestartEnable; }
+        if (m & 4) { ds.depthTestEnable = cds.depthTestEnable; ds.depthWriteEnable = cds.depthWriteEnable; ds.depthCompareOp = cds.depthCompareOp; ds.depthBoundsTestEnable = cds.depthBoundsTestEnable; ds.stencilTestEnable = cds.stencilTestEnable; }
+        if (m & 8) { ds.front.failOp = cds.front.failOp; ds.front.passOp = cds.front.passOp; ds.front.depthFailOp = cds.front.depthFailOp; ds.front.compareOp = cds.front.compareOp;
+            ds.back.failOp = cds.back.failOp; ds.back.passOp = cds.back.passOp; ds.back.depthFailOp = cds.back.depthFailOp; ds.back.compareOp = cds.back.compareOp; }
+        if (m & 16) { ds.minDepthBounds = cds.minDepthBounds; ds.maxDepthBounds = cds.maxDepthBounds; }
+        if (m & 32) { for (uint32_t i = 0; i < k.ncolor && i < ci.pColorBlendState->attachmentCount; i++) att[i] = ci.pColorBlendState->pAttachments[i]; }
+        if (m & 64) vi = *ci.pVertexInputState; }
     VkGraphicsPipelineCreateInfo g = ci; g.pVertexInputState = &vi; g.pInputAssemblyState = &ia; g.pRasterizationState = &rs; g.pMultisampleState = &ms; g.pDepthStencilState = &ds; g.pColorBlendState = &cb; g.pDynamicState = &dy;
     g.basePipelineHandle = VK_NULL_HANDLE; g.basePipelineIndex = -1;
     const uint64_t t0 = timing_clock();
@@ -175,30 +215,32 @@ void forget(VkPipeline p) { std::unique_lock<std::shared_mutex> l(pipes_mu); boo
 // command buffer holds (all of them when bc.dall is false: new command buffer, bind cache reset, a static pipeline bound since).
 void apply(VkCommandBuffer cmd, BindCache &bc) {
     const bool all = !bc.dall; bc.dall = true; Cache &c = cache; const Vals &v = cur; Vals &o = c.v;
-    if (all || o.cull != v.cull) { p_cull(cmd, v.cull); ++sets[S_RAST]; }
-    if (all || o.front != v.front) { p_front(cmd, VkFrontFace(v.front)); ++sets[S_RAST]; }
-    if (all || o.poly != v.poly) { p_poly(cmd, VkPolygonMode(v.poly)); ++sets[S_RAST]; }
-    if (all || o.bias_en != v.bias_en) { p_bias_en(cmd, v.bias_en); ++sets[S_RAST]; }
-    if (all || o.clamp != v.clamp) { p_clamp(cmd, v.clamp); ++sets[S_RAST]; }
-    if (all || o.discard != v.discard) { p_discard(cmd, v.discard); ++sets[S_RAST]; }
-    if (all || o.a2c != v.a2c) { p_a2c(cmd, v.a2c); ++sets[S_RAST]; }
-    if (all || o.topo != v.topo) { p_topo(cmd, VkPrimitiveTopology(v.topo)); ++sets[S_TOPO]; }
-    if (all || o.restart != v.restart) { p_restart(cmd, v.restart); ++sets[S_TOPO]; }
-    if (all || o.dt != v.dt) { p_dt(cmd, v.dt); ++sets[S_DS]; }
-    if (all || o.dw != v.dw) { p_dw(cmd, v.dw); ++sets[S_DS]; }
-    if (all || o.dcmp != v.dcmp) { p_dcmp(cmd, VkCompareOp(v.dcmp)); ++sets[S_DS]; }
-    if (all || o.dbt != v.dbt) { p_dbt(cmd, v.dbt); ++sets[S_DS]; }
-    if (all || o.st != v.st) { p_st(cmd, v.st); ++sets[S_DS]; }
-    { const bool f = all || memcmp(o.sf, v.sf, sizeof v.sf), b = all || memcmp(o.sb, v.sb, sizeof v.sb);
+    const uint32_t sm = smask;   // [ETERNAL nrec6] DM_GFX_DYNALL_STATIC: a baked group is never set (its values are the pipeline's)
+    const bool gR = !(sm & 1), gT = !(sm & 2), gD = !(sm & 4), gS = !(sm & 8), gB = !(sm & 16), gL = !(sm & 32), gV = !(sm & 64);
+    if (gR && (all || o.cull != v.cull)) { p_cull(cmd, v.cull); ++sets[S_RAST]; }
+    if (gR && (all || o.front != v.front)) { p_front(cmd, VkFrontFace(v.front)); ++sets[S_RAST]; }
+    if (gR && (all || o.poly != v.poly)) { p_poly(cmd, VkPolygonMode(v.poly)); ++sets[S_RAST]; }
+    if (gR && (all || o.bias_en != v.bias_en)) { p_bias_en(cmd, v.bias_en); ++sets[S_RAST]; }
+    if (gR && (all || o.clamp != v.clamp)) { p_clamp(cmd, v.clamp); ++sets[S_RAST]; }
+    if (gR && (all || o.discard != v.discard)) { p_discard(cmd, v.discard); ++sets[S_RAST]; }
+    if (gR && (all || o.a2c != v.a2c)) { p_a2c(cmd, v.a2c); ++sets[S_RAST]; }
+    if (gT && (all || o.topo != v.topo)) { p_topo(cmd, VkPrimitiveTopology(v.topo)); ++sets[S_TOPO]; }
+    if (gT && (all || o.restart != v.restart)) { p_restart(cmd, v.restart); ++sets[S_TOPO]; }
+    if (gD && (all || o.dt != v.dt)) { p_dt(cmd, v.dt); ++sets[S_DS]; }
+    if (gD && (all || o.dw != v.dw)) { p_dw(cmd, v.dw); ++sets[S_DS]; }
+    if (gD && (all || o.dcmp != v.dcmp)) { p_dcmp(cmd, VkCompareOp(v.dcmp)); ++sets[S_DS]; }
+    if (gD && (all || o.dbt != v.dbt)) { p_dbt(cmd, v.dbt); ++sets[S_DS]; }
+    if (gD && (all || o.st != v.st)) { p_st(cmd, v.st); ++sets[S_DS]; }
+    if (gS) { const bool f = all || memcmp(o.sf, v.sf, sizeof v.sf), b = all || memcmp(o.sb, v.sb, sizeof v.sb);
       if (f && b && !memcmp(v.sf, v.sb, sizeof v.sf)) { p_sop(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, VkStencilOp(v.sf[0]), VkStencilOp(v.sf[1]), VkStencilOp(v.sf[2]), VkCompareOp(v.sf[3])); ++sets[S_STENCIL]; }
       else { if (f) { p_sop(cmd, VK_STENCIL_FACE_FRONT_BIT, VkStencilOp(v.sf[0]), VkStencilOp(v.sf[1]), VkStencilOp(v.sf[2]), VkCompareOp(v.sf[3])); ++sets[S_STENCIL]; }
              if (b) { p_sop(cmd, VK_STENCIL_FACE_BACK_BIT, VkStencilOp(v.sb[0]), VkStencilOp(v.sb[1]), VkStencilOp(v.sb[2]), VkCompareOp(v.sb[3])); ++sets[S_STENCIL]; } } }
-    if (all || memcmp(o.bounds, v.bounds, sizeof v.bounds)) { p_bounds(cmd, v.bounds[0], v.bounds[1]); ++sets[S_BOUNDS]; }
-    if (v.natt) {
+    if (gB && (all || memcmp(o.bounds, v.bounds, sizeof v.bounds))) { p_bounds(cmd, v.bounds[0], v.bounds[1]); ++sets[S_BOUNDS]; }
+    if (gL && v.natt) {
         if (all || o.natt != v.natt || memcmp(o.ben, v.ben, v.natt * sizeof v.ben[0])) { p_ben(cmd, 0, v.natt, v.ben); ++sets[S_BLEND]; }
         if (all || o.natt != v.natt || memcmp(o.eq, v.eq, v.natt * sizeof v.eq[0])) { p_beq(cmd, 0, v.natt, v.eq); ++sets[S_BLEND]; }
         if (all || o.natt != v.natt || memcmp(o.wm, v.wm, v.natt * sizeof v.wm[0])) { p_wm(cmd, 0, v.natt, v.wm); ++sets[S_BLEND]; } }
-    if (all || o.nvb != v.nvb || o.nva != v.nva || memcmp(o.vb, v.vb, v.nvb * sizeof v.vb[0]) || memcmp(o.va, v.va, v.nva * sizeof v.va[0])) { p_vi(cmd, v.nvb, v.vb, v.nva, v.va); ++sets[S_VI]; }
+    if (gV && (all || o.nvb != v.nvb || o.nva != v.nva || memcmp(o.vb, v.vb, v.nvb * sizeof v.vb[0]) || memcmp(o.va, v.va, v.nva * sizeof v.va[0]))) { p_vi(cmd, v.nvb, v.vb, v.nva, v.va); ++sets[S_VI]; }
     o = v;
     // core dynamic values from the State (as DM_GFX_DYN_STATE 0x1 sets them)
     if (all || memcmp(c.blend, state.blend_color, 16)) { memcpy(c.blend, state.blend_color, 16); dynst::pblend(cmd, state.blend_color); ++sets[S_CORE]; }

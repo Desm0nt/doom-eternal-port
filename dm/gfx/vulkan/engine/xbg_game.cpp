@@ -454,6 +454,8 @@ extern "C" int dm_vk_dmabuf __attribute__((weak));   // [ETERNAL zcfix] vulkan_p
 extern "C" PFN_vkVoidFunction dm_vk_instance_proc(const char *name) __attribute__((weak));   // [ETERNAL zcfix] vulkan_present.cpp: vkGetInstanceProcAddr on its instance
 extern "C" int dm_vk_bda __attribute__((weak));   // [ETERNAL] vulkan_present.cpp: bufferDeviceAddress enabled (DM_GFX_BDA=1 and the device has it)
 extern "C" int dm_vk_cond_render __attribute__((weak));
+extern "C" int dm_vk_host_qreset __attribute__((weak));   // [ETERNAL nrec6] S6d: hostQueryReset (vulkan_present.cpp, with DM_GFX_NREC>0 at boot)
+uint64_t nrec_q_read=0,nrec_q_unavail=0;   // [ETERNAL nrec6] S6d: occlusion queries of nrec's secondaries read at their slot's retire / of them not available (read as visible; a bug)
 extern "C" int dm_vk_desc_buf __attribute__((weak));
 extern "C" int dm_vk_nested __attribute__((weak));   // [ETERNAL nrec6] vulkan_present.cpp: VK_EXT_nested_command_buffer enabled (DM_GFX_NREC>0 at boot)
 // [ETERNAL nrec6] render passes begin with inline + secondary contents when nrec may execute secondaries in them (namespace nrec)
@@ -1580,6 +1582,7 @@ struct Slot {
     std::map<std::vector<uint64_t>,VkFramebuffer> framebuffers;
     std::map<std::array<uint64_t,4>,VkBufferView> texel_views; // per-frame texel views (same snapshot -> one view)
     Buffer query_results;size_t query_copied=0; // occlusion results copied by the GPU at the end of the frame
+    struct NrecQ{VkQueryPool pool;uint32_t index;uint64_t epoch,abs;};std::vector<NrecQ> nrec_q;   // [ETERNAL nrec6] S6d: the occlusion queries nrec's secondaries executed in this slot ran (pools of the recording threads), in order
     std::vector<std::pair<uint64_t,uint64_t>> query_refs; // (epoch, absolute index) per used occlusion query, in result order
     std::vector<std::array<uint64_t,3>> occb_refs; // [ETERNAL occbatch] (epoch, absolute index, counter | 1<<32 for verify) per draw counted by the counting FS in this slot (DM_GFX_OCC_BATCH)
     std::unordered_map<std::vector<uint64_t>,VkDescriptorSet,SetKeyHash> set_cache; // identical descriptor contents -> one set per frame
@@ -2013,6 +2016,17 @@ void retire_slot(Slot &s){
          if(!es)continue;uint64_t a=s.query_refs[i].second;
          if(a>=es->base && a<es->size()){auto &q=es->q[a-es->base];q.value=i<used?res[i]:0;q.known=true;++g1::occ_read;if(q.value>>34){++g1::occ_wrapped;g1::occ_wrapped_max=std::max<uint64_t>(g1::occ_wrapped_max,q.value);}}}
      if(last_es)last_es->advance_known();s.query_refs.clear();}
+    if(!s.nrec_q.empty()){   // [ETERNAL nrec6] S6d (DM_GFX_NREC_OPS 4): one read per run of consecutive queries of a pool; the fence has signalled, so each is available
+        static std::vector<uint64_t> nres;EpochSeek seek;uint64_t last_e=UINT64_MAX;EpochState *last_es=nullptr;
+        for(size_t i=0;i<s.nrec_q.size();){size_t j=i+1;while(j<s.nrec_q.size() && s.nrec_q[j].pool==s.nrec_q[i].pool && s.nrec_q[j].index==s.nrec_q[j-1].index+1)++j;
+            const uint32_t n=uint32_t(j-i);nres.assign(n,0);
+            const bool ok=vkGetQueryPoolResults(cfg.device,s.nrec_q[i].pool,s.nrec_q[i].index,n,n*sizeof(uint64_t),nres.data(),sizeof(uint64_t),VK_QUERY_RESULT_64_BIT)==VK_SUCCESS;
+            if(!ok){nrec_q_unavail+=n;static unsigned told=0;if(told++<8)xbg_logf("【红】NVN nrec: %u occlusion queries of a secondary (pool %p from %u) are not available after their slot's fence: read as visible",n,(void*)s.nrec_q[i].pool,s.nrec_q[i].index);}
+            nrec_q_read+=n;
+            for(size_t k=i;k<j;k++){EpochState *es;if(s.nrec_q[k].epoch==last_e)es=last_es;else{if(last_es)last_es->advance_known();es=seek.at(s.nrec_q[k].epoch);last_e=s.nrec_q[k].epoch;last_es=es;}
+                if(!es)continue;const uint64_t a=s.nrec_q[k].abs;if(a>=es->base && a<es->size()){auto &q=es->q[a-es->base];q.value=ok?nres[k-i]:1;q.known=true;}}
+            i=j;}
+        if(last_es)last_es->advance_known();s.nrec_q.clear();}
     if(!s.occb_refs.empty()){occb::retire(s);for(auto &e:epochs)e.second.advance_known();}   // [ETERNAL occbatch] the counting-FS counters of this slot's counted draws (DM_GFX_OCC_BATCH)
     // [ETERNAL g1] DM_GFX_SAMPLES_TS: a report without a GPU timestamp (ts_mode 1) gets one spread evenly between its neighbours in the slot (the slot's begin, the GPU
     // timestamps recorded around it, the slot's end); a top-of-pipe one (ts_mode 2) never goes below an earlier report of the slot. Bottom-of-pipe values stay as read.
@@ -3434,6 +3448,10 @@ inline bool view_fast(const Snap *s,uint64_t a,uint64_t n,VkDeviceSize align,Buf
     if(!s || !n || s->e.empty())return false;size_t lo=0,hi=s->e.size();while(lo<hi){const size_t mid=(lo+hi)>>1;if(s->e[mid].end>a)hi=mid;else lo=mid+1;}
     if(lo>=s->e.size())return false;const FastEnt &f=s->e[lo];if(a<f.lo || n>f.end-a || f.unbound)return false;const uint64_t off=a-f.lo;if(align>1 && off%align)return false;
     out=Buffer{};out.buffer=f.buffer;out.memory=f.memory;out.offset=off;out.size=size_t(n);out.mapped=reinterpret_cast<void*>(uintptr_t(a));out.coherent=true;if(bk)*bk=f.bk;return true;}
+// [ETERNAL nrec6] any thread: the snapshot's chunk holding address a (null: none). nrec's pointer blocks: device address = dev + (a - lo), limit = end - a.
+inline const FastEnt *ent_fast(const Snap *s,uint64_t a){
+    if(!s || s->e.empty())return nullptr;size_t lo=0,hi=s->e.size();while(lo<hi){const size_t mid=(lo+hi)>>1;if(s->e[mid].end>a)hi=mid;else lo=mid+1;}
+    return lo<s->e.size() && a>=s->e[lo].lo?&s->e[lo]:nullptr;}
 // translation thread, DM_GFX_ZC_VIEWFAST=2: zc::view's decision (hit: its buffer) against view_fast's
 void vf_verify(uint64_t a,uint64_t n,VkDeviceSize align,bool hit,const Buffer &b){if(vf_mode<2)return;publish();const auto s=take_snap();Buffer f;const bool fh=view_fast(s.get(),a,n,align,f);
     if(hit && fh){if(f.buffer==b.buffer && f.offset==b.offset)++vf_agree;else{++vf_differ;static unsigned told=0;if(told++<8)xbg_logf("【红】NVN zc-fast verify: %#llx+%llu view buffer %p+%llu, view_fast %p+%llu",(unsigned long long)a,(unsigned long long)n,(void*)b.buffer,(unsigned long long)b.offset,(void*)f.buffer,(unsigned long long)f.offset);}}
@@ -6427,6 +6445,7 @@ std::map<std::string,PipelineEntry> pipeline_objects;
 // caches; an evicted pipeline is dropped from it.
 struct FastKeyHash{size_t operator()(const std::vector<uint32_t> &v)const{uint64_t h=1469598103934665603ull;for(uint32_t x:v){h^=x;h*=1099511628211ull;}return size_t(h^(h>>29));}};
 std::unordered_map<std::vector<uint32_t>,VkPipeline,FastKeyHash> pipeline_fast;bool pipeline_fast_enabled=true;uint64_t pipeline_fast_hits=0;
+std::atomic<uint64_t> nrec_sgen{1};   // [ETERNAL nrec6] bumped when the pipeline object cache evicts / destroys pipelines (nrec recipes of static pipelines)
 bool pipe_memo_valid=false;   // the previous draw's pipeline (pipe_memo_key below); cleared wherever pipeline_fast drops entries
 uint64_t pipeline_tick=0;
 constexpr size_t pipeline_object_limit=4096; // field scenes exceed 256 live pipelines; eviction+rebuild caused 100ms+ hitches
@@ -7124,11 +7143,11 @@ if(pipe_stats && !pstat_env)pstat_log(out.pipeline);uint64_t dt=timing_clock()-t
         // All prior draws/dispatches waited their fence. This lookup occurs
         // before binding the current pipeline; no retained entry is in flight.
         auto oldest=std::min_element(pipeline_objects.begin(),pipeline_objects.end(),[](const auto &a,const auto &b){return a.second.last_used<b.second.last_used;});
-        {VkPipeline old=oldest->second.pipeline;occb::forget(old);dynall::forget(old);   /* [ETERNAL nrec] DM_GFX_PIPE_SHADERS front map */   /* [ETERNAL occbatch] its counting variant goes too */retire_handle([old]{vkDestroyPipeline(cfg.device,old,nullptr);});for(auto f=pipeline_fast.begin();f!=pipeline_fast.end();)if(f->second==old)f=pipeline_fast.erase(f);else ++f;dynst::pod_erase(old);pipe_memo_valid=false;++fcache::pipe_gen;}pipeline_objects.erase(oldest);++pipeline_counts.evictions;
+        {VkPipeline old=oldest->second.pipeline;nrec_sgen.fetch_add(1,std::memory_order_acq_rel);   /* [ETERNAL nrec6] a static recipe may name it */occb::forget(old);dynall::forget(old);   /* [ETERNAL nrec] DM_GFX_PIPE_SHADERS front map */   /* [ETERNAL occbatch] its counting variant goes too */retire_handle([old]{vkDestroyPipeline(cfg.device,old,nullptr);});for(auto f=pipeline_fast.begin();f!=pipeline_fast.end();)if(f->second==old)f=pipeline_fast.erase(f);else ++f;dynst::pod_erase(old);pipe_memo_valid=false;++fcache::pipe_gen;}pipeline_objects.erase(oldest);++pipeline_counts.evictions;
     }
     pipeline_objects.emplace(std::string(bytes),PipelineEntry{out.pipeline,++pipeline_tick});
 }
-void clear_pipeline_objects(){dynall::clear();   /* [ETERNAL nrec] DM_GFX_PIPE_SHADERS */occb::forget_all();   /* [ETERNAL occbatch] */for(auto &p:pipeline_objects)vkDestroyPipeline(cfg.device,p.second.pipeline,nullptr);pipeline_objects.clear();pipeline_fast.clear();dynst::pod_clear();pipe_memo_valid=false;++fcache::pipe_gen;}
+void clear_pipeline_objects(){nrec_sgen.fetch_add(1,std::memory_order_acq_rel);   /* [ETERNAL nrec6] */dynall::clear();   /* [ETERNAL nrec] DM_GFX_PIPE_SHADERS */occb::forget_all();   /* [ETERNAL occbatch] */for(auto &p:pipeline_objects)vkDestroyPipeline(cfg.device,p.second.pipeline,nullptr);pipeline_objects.clear();pipeline_fast.clear();dynst::pod_clear();pipe_memo_valid=false;++fcache::pipe_gen;}
 struct PipelineDefinition {
     std::vector<uint32_t> words;bool valid=false;
     void assign(const XbgPipelineKey &k,bool ok){valid=ok && k.valid;if(valid)words.assign(k.words,k.words+k.count);}
@@ -7200,15 +7219,19 @@ int widen(){if(widen_mode<0){const char *e=getenv("DM_GFX_BDA_WIDEN");widen_mode
 // direct and never widened: the copy path with the old bound size, i.e. exactly the non-BDA SSBO semantics (reads past it read zero). For bisecting a GPU
 // hang to one pointer (the keys and bindings are the ones NVN PERF bda oob prints). Logged once.
 std::vector<std::pair<std::string,int>> excl;int excl_loaded=0;
+bool excluded_key(const std::string &k,uint32_t binding);
 bool excluded(const Plan &p){
     if(!excl_loaded){excl_loaded=1;if(const char *e=getenv("DM_GFX_BDA_EXCLUDE")){std::string s(e);size_t at=0;while(at<s.size()){size_t c=s.find(',',at);if(c==std::string::npos)c=s.size();std::string it=s.substr(at,c-at);at=c+1;
             const size_t sl=it.find('/');if(sl==std::string::npos || !sl)continue;const std::string b=it.substr(sl+1);excl.push_back({it.substr(0,sl),b=="*"?-1:atoi(b.c_str()+(b[0]=='b'?1:0))});}
         xbg_logf("NVN DM_GFX_BDA_EXCLUDE: %zu binding(s) kept on the copy path with their old size (%s)",excl.size(),e);}}
-    if(excl.empty() || p.st>=6 || !state.shader[p.st])return false;const std::string &k=state.shader[p.st]->key;
-    for(auto &x:excl)if((x.second<0 || uint32_t(x.second)==p.binding) && !k.compare(0,x.first.size(),x.first))return true;return false;}
-void decide(Plan &p){
+    if(excl.empty() || p.st>=6 || !state.shader[p.st])return false;return excluded_key(state.shader[p.st]->key,p.binding);}
+bool excluded_key(const std::string &k,uint32_t binding){   // [ETERNAL nrec6] by name (nrec::publish: such a binding is never a native pointer block); after excluded() loaded the list
+    if(!excl_loaded){Plan z{};z.st=6;(void)excluded(z);}   // loads the list (st 6: no shader looked at)
+    for(auto &x:excl)if((x.second<0 || uint32_t(x.second)==binding) && !k.compare(0,x.first.size(),x.first))return true;return false;}
+// check_excl=false: [ETERNAL nrec6] nrec's check of a recorded pointer at the submit (the State's shaders are not the draw's; exclusions were applied at the publish)
+void decide(Plan &p,bool check_excl=true){
     p.chunk=nullptr;p.direct=false;
-    if(p.r.address && p.r.size && excluded(p)){++fb_why[7];p.limit=p.r.size;p.foot=std::min<uint64_t>(p.r.size,footprint);return;}   // [ETERNAL nrec6] DM_GFX_BDA_EXCLUDE
+    if(check_excl && p.r.address && p.r.size && excluded(p)){++fb_why[7];p.limit=p.r.size;p.foot=std::min<uint64_t>(p.r.size,footprint);return;}   // [ETERNAL nrec6] DM_GFX_BDA_EXCLUDE
     uint64_t wide=p.r.size;if(p.r.address && p.r.size && widen()>0)wide=std::max<uint64_t>(p.r.size,std::min<uint64_t>(std::min<uint64_t>(bindless::pool_avail(p.r.address),footprint),properties.limits.maxStorageBufferRange));
     p.foot=std::min<uint64_t>(wide,footprint);p.limit=p.r.size;
     auto fb=[&](int why){++fb_why[why];if(!p.written && wide>p.r.size){p.r.size=wide;++widened;}p.limit=p.r.size;};   // the copy path; read-only: the widened copy
@@ -10501,7 +10524,7 @@ void report(double f){if(!draws && mode<=0)return;
               cmd[0]/f,cmd[1]/f,cmd[2]/f,cmd[3]/f,cmd[6]/f,cmd[7]/f,cmd[4]/f,cmd[5]/f,cmd[8]/f,cmd[9]/f,cmd[10]/f,cmd[1]/n,cmd[2]/n,cmd[3]/n,cmd[6]/n,cmd[7]/n);}
     draws=indices=forced=0;for(auto &c:by_cull)c=0;for(auto &c:cmd)c=0;}
 }
-struct GsPassthru{Shader *saved=nullptr;int cull_saved=-1;   // cull_saved: [ETERNAL gpucost] DM_GFX_PREPASS_CULL, restored with the GS
+struct GsPassthru{Shader *saved=nullptr;bool bypass=false;   /* bypass: [ETERNAL nrec6] dropped by DM_GFX_GSCULL_BYPASS (always, for this state), not by the gate word */int cull_saved=-1;   // cull_saved: [ETERNAL gpucost] DM_GFX_PREPASS_CULL, restored with the GS
     GsPassthru(){if(gs_passthru_on<0){const char *e=getenv("DM_GFX_GS_PASSTHRU");gs_passthru_on=e?atoi(e)!=0:1;   /* default on since 28.10 (with MEMO_SIMG: heavy scenes 27.5 -> 34.8 fps, no holes seen) */xbg_logf("NVN GS pass-through DM_GFX_GS_PASSTHRU=%d",gs_passthru_on);}
         Shader *gs=state.shader[3];if(!gs_passthru_on || !gs || gs->gs_gate_slot<0 || capture.active)return;
         const NVNbufferRange r=state.ub[nvn_stage[3]][gs->gs_gate_slot];const uint64_t a=r.address+gs->gs_gate_offset;
@@ -10777,7 +10800,7 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
             r.ibuf=indexed->ibuf;r.itype=indexed->itype;r.count=count;r.base_vertex=indexed->base_vertex;r.serial=stats.draws.load();r.frame=rec_now;r.instances=indexed->instances;r.base_instance=indexed->base_instance;r.dlo=uint32_t(dser);r.dhi=uint32_t(dser>>32);++gs_bypass_records;}
         // mode 3 also drops it from pre-pass draws with a fragment shader (alpha-tested: grates, stairs): the culling GSs copy their
         // varyings through unchanged (1899be72: in locations 2 / 3 -> out 2 / 3, position from gl_in), so the VS outputs feed the PS directly
-        if(gs_bypass_mode()>=2 && (!state.shader[4] || gs_bypass_mode()>=3) && !gs_passthru.saved){gs_passthru.saved=state.shader[3];state.shader[3]=nullptr;static uint64_t dropped=0;if(!(dropped&(dropped+1)))xbg_logf("NVN GS-cull bypass: depth-only pre-pass draws without the culling GS: %llu",(unsigned long long)dropped+1);++dropped;
+        if(gs_bypass_mode()>=2 && (!state.shader[4] || gs_bypass_mode()>=3) && !gs_passthru.saved){gs_passthru.saved=state.shader[3];gs_passthru.bypass=true;state.shader[3]=nullptr;static uint64_t dropped=0;if(!(dropped&(dropped+1)))xbg_logf("NVN GS-cull bypass: depth-only pre-pass draws without the culling GS: %llu",(unsigned long long)dropped+1);++dropped;
             if(!state.shader[4]){ppcull::cur=true;++ppcull::draws;ppcull::indices+=uint64_t(uint32_t(count))*std::max<uint32_t>(1,indexed->instances);++ppcull::by_cull[state.poly.cull&3u];
                 {const Shader *vs=state.shader[0];std::array<uint32_t,5> k{0,0,0,0,uint32_t(indexed->itype)};if(vs && !vs->inputs.empty() && vs->inputs[0]<16){va_st a;memcpy(&a,&state.attrib[vs->inputs[0]],4);   // [ETERNAL gpucost] NVN PERF prepass_vi
                     k[0]=uint32_t(vs->inputs.size());k[1]=(uint32_t(a.fmt)<<16)|(uint32_t(format(a.fmt))&0xffffu);k[2]=a.offset;k[3]=a.stream<16?state.stream[a.stream].stride:0;}if(ppcull::vi.size()<256)++ppcull::vi[k];}   // [ETERNAL gpucost] DM_GFX_PREPASS_CULL
@@ -11116,7 +11139,8 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
     if(cond_gpu_draw)condr::gpu_end(c.command);
     if(nrec::rec_mode.load(std::memory_order_relaxed)>0){   // [ETERNAL nrec6] DM_GFX_NREC: this draw's recipe for the recorders; verify: compare with the native encoding
         if(nrec::vcur)nrec::verify_draw(pipeline.pipeline,viewport,sc,vertex_buffers,ib,index_type,d,uint32_t(count),indexed?uint32_t(indexed->instances):instances,uint32_t(first),indexed?uint32_t(indexed->base_instance):first_instance,indexed?indexed->base_vertex:0,indexed!=nullptr);
-        if(dyn_draw && !gi && quad_indices.empty() && ui_uy==0 && ui_vs==1 && !gs_passthru.saved && !ob_var && !capture.active && !fc_pipe)nrec::publish(prim,indexed,pipeline.pipeline,d,p,bindings,zero_binding);}
+        const bool nr_gs=gs_passthru.saved && gs_passthru.bypass && gs_passthru.cull_saved<0 && !gs_bypass_on() && nrec::op_on(2);   // DM_GFX_NREC_OPS 2: the culling GS this draw ran without (mode 4: no record map to keep)
+        if(!pipeline.transient && !gi && quad_indices.empty() && ui_uy==0 && ui_vs==1 && (!gs_passthru.saved || nr_gs) && !ob_var && !capture.active && !fc_pipe)nrec::publish(prim,indexed,pipeline.pipeline,d,p,bindings,zero_binding,dyn_draw,nr_gs?gs_passthru.saved:nullptr);}   // [ETERNAL nrec6] static pipelines too
     if(ob_var && occb::verify())end_occlusion_query();   // [ETERNAL occbatch] verify: the run holds this draw only
     }   // !fat_done
     vkrec::draw_done();   // [ETERNAL cpu] DM_GFX_RECORD_BATCH: the draw's packets go to dm-record together
@@ -12562,6 +12586,7 @@ const char *const keys[]={"DM_GFX_COND_RENDER","DM_GFX_MEMO_GEN","DM_GFX_MEMO_GE
     "DM_GFX_PIPE_WHY","DM_GFX_UBHIST","DM_GFX_NREC_UB_RING_MAX","DM_GFX_NREC_CENSUS","DM_GFX_VB_ONECALL","DM_GFX_ZC_ALIGN",   // [ETERNAL nrec] S0
     "DM_GFX_DESC_RECYCLE",   // [ETERNAL xlat]
     "DM_GFX_ZC_STRICT",   // [ETERNAL nrec] S2
+    "DM_GFX_NREC","DM_GFX_NREC_OPS","DM_GFX_NREC_RUN_MAX",   // [ETERNAL nrec6] S6 (DM_GFX_NREC was handled below but never listed: a live change did not reach nrec::live)
     "DM_GFX_PIPE_SHADERS",   // [ETERNAL nrec] S1
     "DM_GFX_GUEST_BARRIER","DM_GFX_NREC_INFER",   // [ETERNAL nrec] S5
     "DM_GFX_ZC_VIEWFAST",   // [ETERNAL nrec] S2.3
@@ -12709,7 +12734,7 @@ static void reg_submit(const DeferredReg &r){
         const uint64_t t0=timing_clock();l.lock();regwait_ns+=timing_clock()-t0;++regwait_blocked;}
     drain_regs();apply_reg(r);
 }
-static void xbg_submit_now(int n,const uint64_t *handles){std::lock_guard<std::recursive_mutex> lock(mutex);mt::Submit mt_scope;   /* [ETERNAL S5] DM_GFX_MT: copies deferred only inside, all landed before the mutex is released */drain_regs();ctl::apply();   /* [ETERNAL nx2b] DM_CTL */zcv::apply();   /* [ETERNAL] DM_GFX_ZC_VIRTUAL: mappings made before this submit was queued */recxl::submit_tick();   /* [ETERNAL recxl] DM_GFX_RECXL: init, expiry of never-submitted blocks */if(nrec::active()){nrec::make_zero_vb();zc::publish(true);}   /* [ETERNAL nrec6] DM_GFX_NREC: the zero vertex buffer, the zero-copy snapshot the recorders read */zc::publish();   /* [ETERNAL nrec] DM_GFX_ZC_VIEWFAST */
+static void xbg_submit_now(int n,const uint64_t *handles){std::lock_guard<std::recursive_mutex> lock(mutex);mt::Submit mt_scope;   /* [ETERNAL S5] DM_GFX_MT: copies deferred only inside, all landed before the mutex is released */drain_regs();ctl::apply();   /* [ETERNAL nx2b] DM_CTL */zcv::apply();   /* [ETERNAL] DM_GFX_ZC_VIRTUAL: mappings made before this submit was queued */recxl::submit_tick();   /* [ETERNAL recxl] DM_GFX_RECXL: init, expiry of never-submitted blocks */if(dynall::on())dynall::static_mask();   /* [ETERNAL nrec6] DM_GFX_DYNALL_STATIC (live) */if(nrec::active()){nrec::make_zero_vb();zc::publish(true);}   /* [ETERNAL nrec6] DM_GFX_NREC: the zero vertex buffer, the zero-copy snapshot the recorders read */zc::publish();   /* [ETERNAL nrec] DM_GFX_ZC_VIEWFAST */
     ts::pump();   // [ETERNAL] texstream: prepared textures land ahead of this submit's commands (per-frame budget)
     if(deferred_live_profile && !timing.top){uint64_t current=stats.presents.load();timing=XbgCpuTiming(timing_clock);++timing_gen;timing_first=current+2;timing_last=timing_first+deferred_live_profile-1;deferred_live_profile=0;}
    TimingRoot timing_root;CPU_SCOPE(Other);need(initialized && !failed,"Game Vulkan backend not initialized/healthy");uint64_t begin=timing_clock();chunk::t0=begin;{CPU_SCOPE2(SubmitPre);zcubo::check();snapshot_reset();}uint64_t budget=0;for(int i=0;i<n;i++)execute(reinterpret_cast<const uint8_t*>(handles[i]),0,budget);if(vt_fix_mask()&1)cpu_visible_flush();vkrec::draw_done();/* [ETERNAL cpu] DM_GFX_RECORD_BATCH */++stats.submissions;++submitted;if(sync_mode)complete_all();const uint64_t spent=timing_clock()-begin;perf.submit_cpu_ns+=spent;++chunk::guest_submits;chunk::guest_ns+=spent;chunk::guest_max_ns=std::max(chunk::guest_max_ns,spent);submit_chunk(spent);}
