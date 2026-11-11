@@ -786,7 +786,8 @@ extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t byte
     if(FILE *ps=[&]{std::string dir=path;size_t cut=dir.find_last_of('/');FILE *f=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-pipe-stats").c_str(),"rb");if(!f && pe && pipe_stats_env())f=fopen("/proc/self/stat","rb");return f;}()){fclose(ps);dext.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);pef.pipelineExecutableInfo=VK_TRUE;pef.pNext=draw.pNext;draw.pNext=&pef;}
     // [ETERNAL gpu-sync] DM_GFX_COND_RENDER=1: VK_EXT_conditional_rendering for NVN SetRenderEnableConditional (xbg_game.cpp condr). Off unless asked for.
     VkPhysicalDeviceConditionalRenderingFeaturesEXT crf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT};
-    if(const char *ce=getenv("DM_GFX_COND_RENDER");ce && atoi(ce)==1){
+    const bool nrec_cond=[]{const char *ne=getenv("DM_GFX_NREC");return ne && atoi(ne)>0;}();   // [ETERNAL nrec6] S6d (DM_GFX_NREC_OPS 8): the predicate of a native run's draws (the engine's own use still needs DM_GFX_COND_RENDER=1)
+    if(const char *ce=getenv("DM_GFX_COND_RENDER");(ce && atoi(ce)==1) || nrec_cond){
         bool has=false;for(auto &x:available)if(!strcmp(x.extensionName,VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME))has=true;
         VkPhysicalDeviceConditionalRenderingFeaturesEXT have{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT};
         if(has){VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};f2.pNext=&have;vkGetPhysicalDeviceFeatures2(physical,&f2);}
