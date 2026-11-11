@@ -180,6 +180,9 @@ long long ctl_num(const char *k,long long d){std::string v;return ctl_env(k,v) &
 //        (DM_GFX_CHUNK_DIAG: per-slot GPU busy / idle, NVN PERF chunk; CPU scopes: DM_GFX_PERF_SAMPLE; DM_GFX_PASS_PROF).
 namespace g1{
 int ts=-1;bool tail=false,tail_gap=false,tail_broken=false,scissor1=false,diag_off=false;uint64_t ts_derived=0,ts_top=0,tail_draws=0,tail_gap_draws=0,rep_epoch=UINT64_MAX,last_raw=0;
+// [ETERNAL gpucost] occ_wrapped: occlusion results >= 2^34 read at retire (a whole 720p frame of 6000 full-screen draws is 2^32.4 samples: such a value is a begin / end pair
+// the GPU accumulated out of order, end - begin wrapped; fast10-run-ts1 had a window with samples=1.16e10 per frame, TS=0 with AHEAD=4 ~1e17). A picture-free check of a stamp / drain setting (DM_GFX_SAMPLES_TS, TU_DM_OPT occ): it must stay 0. NVN PERF g1 occ_wrapped= (per frame), occ_wrapped_max=.
+uint64_t occ_wrapped=0,occ_wrapped_max=0,occ_read=0;
 void config(){if(ts>=0)return;ts=int(std::clamp(ctl_num("DM_GFX_SAMPLES_TS",1),0ll,2ll));tail=ctl_num("DM_GFX_OCC_TAIL",0)!=0;scissor1=ctl_num("DM_GFX_PROBE_SCISSOR1",0)!=0;diag_off=ctl_num("DM_GFX_DIAG",1)==0;
     xbg_logf("NVN g1: DM_GFX_SAMPLES_TS=%d (samples report timestamp: 1 bottom of pipe, 0 from the slot's span on the CPU, 2 top of pipe) DM_GFX_OCC_TAIL=%d DM_GFX_PROBE_SCISSOR1=%d DM_GFX_DIAG=%d",ts,int(tail),int(scissor1),int(!diag_off));
     // [ETERNAL gpucost] a counted draw is drained by its query end (stock Turnip) AND by its samples report's bottom-of-pipe timestamp (ts 1): only both off removes the drain
@@ -1993,7 +1996,7 @@ void retire_slot(Slot &s){
      for(size_t i=0;i<s.query_refs.size();i++){EpochState *es;
          if(pre && s.query_refs[i].first==last_e)es=last_es;else{auto e=epochs.find(s.query_refs[i].first);es=e==epochs.end()?nullptr:&e->second;last_e=s.query_refs[i].first;last_es=es;}
          if(!es)continue;uint64_t a=s.query_refs[i].second;
-         if(a>=es->base && a<es->size()){auto &q=es->q[a-es->base];q.value=i<used?res[i]:0;q.known=true;}}
+         if(a>=es->base && a<es->size()){auto &q=es->q[a-es->base];q.value=i<used?res[i]:0;q.known=true;++g1::occ_read;if(q.value>>34){++g1::occ_wrapped;g1::occ_wrapped_max=std::max<uint64_t>(g1::occ_wrapped_max,q.value);}}}
      s.query_refs.clear();for(auto &e:epochs)e.second.advance_known();}
     if(!s.occb_refs.empty()){occb::retire(s);for(auto &e:epochs)e.second.advance_known();}   // [ETERNAL occbatch] the counting-FS counters of this slot's counted draws (DM_GFX_OCC_BATCH)
     // [ETERNAL g1] DM_GFX_SAMPLES_TS: a report without a GPU timestamp (ts_mode 1) gets one spread evenly between its neighbours in the slot (the slot's begin, the GPU
@@ -2419,7 +2422,7 @@ void perf_frame(){
     async_report(f);   // [ETERNAL async] NVN PERF async
     if(shaders_reused || shader_reuse_mismatches){xbg_logf("NVN PERF shader_reuse window reused=%llu mismatches=%llu",(unsigned long long)shaders_reused.load(),(unsigned long long)shader_reuse_mismatches.load());shaders_reused=shader_reuse_mismatches=0;}
     if(samples_inpass_n){xbg_logf("NVN PERF samples_inpass=%.1f",samples_inpass_n/f);samples_inpass_n=0;}
-    if(g1::ts>=0){xbg_logf("NVN PERF g1 samples_ts=%d derived=%.1f top=%.1f occ_tail=%d%s uncounted_draws=%.1f probe_scissor1=%d diag=%d",g1::ts,g1::ts_derived/f,g1::ts_top/f,int(g1::tail),g1::tail_broken?" (off: second report)":"",g1::tail_draws/f,int(g1::scissor1),int(!g1::diag_off));g1::ts_derived=g1::ts_top=g1::tail_draws=0;}   // [ETERNAL g1]
+    if(g1::ts>=0){xbg_logf("NVN PERF g1 samples_ts=%d derived=%.1f top=%.1f occ_tail=%d%s uncounted_draws=%.1f probe_scissor1=%d diag=%d occ_read=%.1f occ_wrapped=%.3f occ_wrapped_max=%llu",g1::ts,g1::ts_derived/f,g1::ts_top/f,int(g1::tail),g1::tail_broken?" (off: second report)":"",g1::tail_draws/f,int(g1::scissor1),int(!g1::diag_off),g1::occ_read/f,g1::occ_wrapped/f,(unsigned long long)g1::occ_wrapped_max);g1::ts_derived=g1::ts_top=g1::tail_draws=0;g1::occ_read=g1::occ_wrapped=g1::occ_wrapped_max=0;}   // [ETERNAL g1]
     if(wb_skip){xbg_logf("NVN PERF wbskip ab=%d skipped=%.1f (%.2fMB)",int(ab_frame_on),wb_skipped/f,wb_skipped_bytes/1048576.0/f);wb_skipped=wb_skipped_bytes=0;}
 #ifdef DM_GAME_ETERNAL
     if(ssbofix::mode()){namespace s=ssbofix;   // [ETERNAL ssbofix] diff writebacks per frame; beyond = changed bytes past the old 256 KiB cap (writes it dropped)
