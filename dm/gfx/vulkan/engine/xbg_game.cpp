@@ -8917,6 +8917,26 @@ void before_pass(VkCommandBuffer cmd){if(write_seq>barrier_seq && gbar::keep(gba
 // per-frame content recheck, of the event drain, of request() evaluations and of the feedback read), descriptor writes, table-scan words, and the
 // feedback (bitmap words / ids seen, ids asked for because they had no image / to refresh a resident one, ids not registered), instrumented modules.
 // Measure P3 / P4 with it: heap=1 should cut walk_ms + recheck_ms, fb=1 with DM_GFX_BINDLESS_REQUEST=1 / 0 should cut request_ms and scan_kw.
+// [ETERNAL xlat] NVN PERF bindless-volatile: why the ids of the current mirror's volatile list are not covered by write events. Every recheck pass looks at
+// each of them (quiet_v: ~8.5k ids a pass, three mirrors a frame at the heavy spot = most of recheck_ms, 1.5 ms a pass in fast11-prof) only to find nothing
+// to do, so the reason they cannot be covered is what decides how to remove the pass. One walk per PERF window with the tests of sync_impl's reclass in its
+// order, against the generations the mirror's index was built at; diagnostics only (DM_GFX_DIAG), nothing is changed.
+void vol_census(){const Mirror &m=cur_mirror();if(!g1::diag_on() || !m.ev_valid || m.cov_im.size()!=POOL || m.vol.empty())return;
+    enum{UNTRACKED,NOT_UPLOADED,SOURCE,STALE,TWO,SPARSE,UNSAFE,NONE,COVERABLE,N};uint64_t n[N]={},rt=0;std::unordered_set<const Image*> ims;
+    for(uint32_t id:m.vol){if(id>=POOL)continue;const Image *want=nullptr;int why=-1;bool has=false;
+        for(int k=0;k<2 && why<0;k++){const TexEntry &e=m.tex[k][id];const Image *im=e.im;if(!im)continue;has=true;ims.insert(im);
+            if(want && want!=im){why=TWO;break;}
+            if(e.gen!=m.ev_live || e.pgen!=m.ev_pgen || !e.record || e.revision!=e.record->revision || find_image(e.serial)!=im){why=STALE;break;}
+            want=im;if(im->gpu_written){++rt;continue;}
+            const tex_t &t=e.record->texture;
+            if(!im->uploaded){why=NOT_UPLOADED;break;}
+            if(!t.mem || t.mem!=im->source.mem || t.L.size>im->source.L.size){why=SOURCE;break;}
+            if(im->sparse){if(!(nvn_sparse_cov && nvn_sparse_cov(t.mem,t.L.size)))why=SPARSE;}
+            else if(!im->dirty_stamp)why=UNTRACKED;
+            else if(!(nvn_dirty_event_safe && nvn_dirty_event_safe(t.mem,t.L.size)))why=UNSAFE;}
+        ++n[why>=0?why:has?COVERABLE:NONE];}
+    xbg_logf("NVN PERF bindless-volatile ids=%zu images=%zu why: untracked=%llu not_uploaded=%llu source_differs=%llu stale_entry=%llu two_images=%llu sparse=%llu tracked_unsafe=%llu no_image=%llu coverable_now=%llu (render targets among them %llu) | the recording slot's mirror; each id is looked at by every recheck pass",
+        m.vol.size(),ims.size(),(unsigned long long)n[UNTRACKED],(unsigned long long)n[NOT_UPLOADED],(unsigned long long)n[SOURCE],(unsigned long long)n[STALE],(unsigned long long)n[TWO],(unsigned long long)n[SPARSE],(unsigned long long)n[UNSAFE],(unsigned long long)n[NONE],(unsigned long long)n[COVERABLE],(unsigned long long)rt);}
 void perf_report(double f){
     struct Last{uint64_t runs,skips,glob,walk,rc,drain,req,scanw,writes,fbr,fbw,fbi,fbn,fbl,fbv,fbns,made;};static Last l{};
     const uint64_t writes=tex_writes+samp_writes,made=cnt_total.made+cnt.made;
@@ -8926,6 +8946,7 @@ void perf_report(double f){
         (req_ns_total-l.req)/1e6/f,(fbm::ns-l.fbns)/1e6/f,(writes-l.writes)/f,(scan_words_total-l.scanw)/1000.0/f,(made-l.made)/f,(fbm::reads-l.fbr)/f,(fbm::words-l.fbw)/f,(fbm::ids-l.fbi)/f,(fbm::asked_null-l.fbn)/f,(fbm::asked_lru-l.fbl)/f,(fbm::invalid-l.fbv)/f,
         (unsigned long long)heap_restamps,(unsigned long long)fb_shaders.load(),(unsigned long long)fb_accesses.load(),(unsigned long long)fb_refused.load());
     l={rf.sync_runs,rf.sync_skipped,sync_global,walk_ns,rc_ns,ev_drain_ns,req_ns_total,scan_words_total,writes,fbm::reads,fbm::words,fbm::ids,fbm::asked_null,fbm::asked_lru,fbm::invalid,fbm::ns,made};
+    vol_census();   // [ETERNAL xlat]
 }
 } // namespace bindless
 #endif
