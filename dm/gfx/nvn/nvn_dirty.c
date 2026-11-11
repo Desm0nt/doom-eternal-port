@@ -43,7 +43,9 @@ enum { BUSY_WAIT_MS = 2000 };
 // [ETERNAL] broken: an mprotect on this range failed, so its pages' protection can no longer be trusted to catch every write:
 // nvn_dirty_since reports the whole range as written (always re-upload) and nvn_dirty_protect leaves it alone. The range stays
 // live and the fault hook still serves it (pages that are read-only keep faulting into it and are opened as before).
-typedef struct { uintptr_t base, end; _Atomic uint8_t *state; _Atomic uint64_t *gen; size_t cap; _Atomic int live, broken; } range_t;
+// [ETERNAL xlat] blk: per block of 64 pages the newest gen of any page in it (atomic max, written where gen is), so nvn_dirty_since
+// skips 64 unwritten pages with one load (DM_DIRTY_SUMMARY, default 1; 0 = the page loop; 2 = both, a disagreement logged in red).
+typedef struct { uintptr_t base, end; _Atomic uint8_t *state; _Atomic uint64_t *gen; _Atomic uint64_t *blk; size_t cap; _Atomic int live, broken; } range_t;
 static range_t g_r[MAX_RANGE];
 static _Atomic int g_nr;
 static uintptr_t g_pg, g_shift;
@@ -160,6 +162,8 @@ static int unprotect_run(range_t *r, uintptr_t lo, uintptr_t hi) {
         atomic_store(&r->broken, 1); nvn_dirty_event_publish((void *)r->base, r->end - r->base);   // [ETERNAL] bindless-events: the whole range stops being event-safe
     }
     uint64_t g = atomic_fetch_add(&g_now, 1) + 1;
+    // [ETERNAL xlat] block summary first (a reader that sees the page's gen must not find its block older): atomic max, lock-free
+    for (uintptr_t k = lo >> 6; k <= (hi - 1) >> 6; k++) { uint64_t o = atomic_load(&r->blk[k]); while (o < g && !atomic_compare_exchange_weak(&r->blk[k], &o, g)) {} }
     for (uintptr_t k = lo; k < hi; k++) { atomic_store(&r->gen[k], g); atomic_store(&r->state[k], PG_NONE); }
     return 1;
 }
@@ -246,16 +250,17 @@ void nvn_dirty_add_range(const void *mem, size_t size) {
     size_t np = (end - base) >> g_shift;
     _Atomic uint8_t *state = r->state;
     _Atomic uint64_t *gen = r->gen;
+    _Atomic uint64_t *blk = r->blk;   // [ETERNAL xlat] block summary
     if (r->cap < np) {
-        state = calloc(np, 1); gen = calloc(np, sizeof *gen);
-        if (!state || !gen) die("脏页表分配失败（%zu 页）", np);
+        state = calloc(np, 1); gen = calloc(np, sizeof *gen); blk = calloc((np + 63) / 64, sizeof *blk);
+        if (!state || !gen || !blk) die("脏页表分配失败（%zu 页）", np);
         // 旧数组不 free：信号处理里可能仍有极短暂的陈旧读者，泄漏量 = 每页 9 字节。
         // The old array is not freed: the signal handler may still have a very brief stale reader; leak = 9 bytes per page.
         r->cap = np;
     } else {
-        memset((void *)state, 0, np); memset((void *)gen, 0, np * sizeof *gen);
+        memset((void *)state, 0, np); memset((void *)gen, 0, np * sizeof *gen); memset((void *)blk, 0, (np + 63) / 64 * sizeof *blk);
     }
-    r->base = base; r->end = end; r->state = state; r->gen = gen; atomic_store(&r->broken, 0);
+    r->base = base; r->end = end; r->state = state; r->gen = gen; r->blk = blk; atomic_store(&r->broken, 0);
     if (slot == n) atomic_store(&g_nr, n + 1);
     atomic_store_explicit(&r->live, 1, memory_order_release);
     pthread_mutex_unlock(&g_slot_mu);
@@ -342,14 +347,30 @@ void nvn_dirty_protect(const void *addr, size_t len) {
     }
 }
 uint64_t nvn_dirty_now(void) { return atomic_load(&g_now); }
+static int dirty_summary_mode(void) { static int m = -1; if (m < 0) { const char *e = getenv("DM_DIRTY_SUMMARY"); m = e ? atoi(e) : 1; LOG("[nvn] DM_DIRTY_SUMMARY=%d (nvn_dirty_since: 64-page block summary; 0 page loop, 2 verify)", m); } return m; }
+static _Atomic uint64_t g_sum_bad;
+static int since_pages(range_t *r, uintptr_t p, uintptr_t q, uint64_t stamp) { for (uintptr_t i = p; i <= q; i++) if (atomic_load(&r->gen[i]) > stamp) return 1; return 0; }
+static int since_blocks(range_t *r, uintptr_t p, uintptr_t q, uint64_t stamp) {
+    for (uintptr_t i = p; i <= q;) {
+        if (!(i & 63) && i + 63 <= q) { if (atomic_load(&r->blk[i >> 6]) <= stamp) { i += 64; continue; } }   // a whole block unwritten since the stamp
+        if (atomic_load(&r->gen[i]) > stamp) return 1;
+        ++i;
+    }
+    return 0;
+}
 int nvn_dirty_since(const void *addr, size_t len, uint64_t stamp) {
     if (!len) return 0;
-    if (!nvn_dirty_tracked(addr, len)) return 1;   // 未跟踪时保守视为脏，宁可多传也不显示旧内容 | When untracked, conservatively treat as dirty: better to upload more than to show stale content
+    // [ETERNAL xlat] one range lookup (was nvn_dirty_tracked + find: two linear scans when the hint misses)
     range_t *r = find((uintptr_t)addr);
+    if (!r || (uintptr_t)addr + len > r->end) return 1;   // 未跟踪时保守视为脏，宁可多传也不显示旧内容 | When untracked, conservatively treat as dirty: better to upload more than to show stale content
     if (atomic_load(&r->broken)) return 1;   // [ETERNAL] an mprotect on this range failed: protection no longer catches every write
     uintptr_t a = (uintptr_t)addr, p = (a - r->base) >> g_shift, q = (a + len - 1 - r->base) >> g_shift;
-    for (uintptr_t i = p; i <= q; i++) if (atomic_load(&r->gen[i]) > stamp) return 1;   // 上传前最后一次写的代号 ≤ 戳；之后的写必 > 戳 | The generation of the last write before upload is <= the stamp; any later write must be > the stamp
-    return 0;
+    // 上传前最后一次写的代号 ≤ 戳；之后的写必 > 戳 | The generation of the last write before upload is <= the stamp; any later write must be > the stamp
+    const int m = dirty_summary_mode();
+    if (!m || !r->blk) return since_pages(r, p, q, stamp);
+    const int fast = since_blocks(r, p, q, stamp);
+    if (m == 2) { const int slow = since_pages(r, p, q, stamp); if (slow != fast && atomic_fetch_add(&g_sum_bad, 1) < 8) LOG("【红】[nvn] DM_DIRTY_SUMMARY verify: %p+%zu stamp %llu: blocks %d pages %d", addr, len, (unsigned long long)stamp, fast, slow); return slow; }
+    return fast;
 }
 void nvn_dirty_slot_stats(int *live, int *used_slots, uint64_t *adds_total) {
     int n = atomic_load(&g_nr), active = 0;
