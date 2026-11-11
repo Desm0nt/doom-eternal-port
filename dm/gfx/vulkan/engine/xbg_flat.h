@@ -49,6 +49,20 @@ template<class T> struct SmallQueue {
     }
 };
 
+// find() on an ordered map (std::map) for keys that mostly ascend: a few steps from the last position, lower_bound otherwise. Returns what
+// m.find(k) would. Valid while nothing is inserted into or erased from the map between calls.
+template<class M> struct Seek {
+    M &m; typename M::iterator cur; bool have = false;
+    explicit Seek(M &map) : m(map), cur(map.end()) {}
+    typename M::iterator find(const typename M::key_type &k) {
+        if (have && cur != m.end() && !(k < cur->first)) {
+            for (int i = 0; i < 4 && cur != m.end() && cur->first < k; i++) ++cur;
+            if (cur != m.end() && cur->first < k) cur = m.lower_bound(k);
+        } else { cur = m.lower_bound(k); have = true; }
+        return cur != m.end() && !(k < cur->first) ? cur : m.end();
+    }
+};
+
 // Open-addressing map from a non-zero 64-bit key (guest addresses) to V: linear probing, backward-shift deletion, no per-entry
 // allocation. Key 0 marks an empty cell (callers never use address 0).
 template<class V> struct U64Map {

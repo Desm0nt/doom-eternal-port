@@ -744,6 +744,10 @@ struct EpochState{xflat::SmallQueue<EpochQuery> q;   // [ETERNAL xlat] was std::
     uint64_t prefix(uint64_t count){while(summed_upto<count && summed_upto<size()){sum+=q[summed_upto-base].value;++summed_upto;}return sum;}
     void trim(){while(base<summed_upto && !q.empty()){q.pop_front();++base;}}};
 uint64_t counter_epoch=0;std::map<uint64_t,EpochState,std::less<uint64_t>,xflat::FreeListAlloc<std::pair<const uint64_t,EpochState>>> epochs;   // [ETERNAL xlat] nodes from a free list
+// [ETERNAL xlat] epochs.find() for keys that mostly ascend (a slot's query refs and the pending reports are in record order, and Eternal has one epoch
+// per query): xflat::Seek, a few steps from the last position, lower_bound otherwise. Returns what find would (null: no such epoch). Valid while nothing
+// is inserted or erased between calls.
+struct EpochSeek{xflat::Seek<decltype(epochs)> s{epochs};EpochState *at(uint64_t ep){auto it=s.find(ep);return it==epochs.end()?nullptr:&it->second;}};
 struct PendingReport {uint64_t addr,type,epoch;size_t count;const void *slot;VkQueryPool ts;uint32_t ts_index;uint64_t ts_value;bool ts_known;bool visible=false;bool has_value=false;uint32_t value=0;uint8_t ts_mode=0;};   // ts_mode: [ETERNAL g1] DM_GFX_SAMPLES_TS, 0 bottom-of-pipe GPU timestamp, 1 none (retire spreads one), 2 top of pipe   // has_value: [ETERNAL ui2] a ReportValue (hle_nvn.c): counter = value   // visible: [ETERNAL async] a draw of the query was left out (apipe::left_in_query)
 std::vector<PendingReport> pending_reports;
 // [ETERNAL gpu-sync] render-thread counters logged with NVN PERF: draws made between a SetRenderEnable* condition and its end (condr), dispatches
@@ -1991,12 +1995,15 @@ void retire_slot(Slot &s){
      else for(size_t i=0;i*256<used;i++){uint32_t n=uint32_t(std::min<size_t>(256,used-i*256));if(vkGetQueryPoolResults(cfg.device,s.occlusion_pools[i],0,n,n*sizeof(uint64_t),results.data()+i*256,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT)!=VK_SUCCESS)for(uint32_t k=0;k<n;k++)results[i*256+k]=0;}
      res=results.data();}
      s.query_copied=0;
-     uint64_t last_e=UINT64_MAX;EpochState *last_es=nullptr;   // [ETERNAL cpu] with pre: the refs of a slot are nearly all of one epoch, one map lookup for a run
+     // [ETERNAL xlat] one lookup for a run of refs of one epoch, and the next epoch from a cursor (EpochSeek) instead of a tree search per ref. Only the epochs
+     // these results landed in are advanced: known flags are set nowhere else (occb::retire below advances all), every epoch's known_upto is at its maximum
+     // before this loop, so the walk over all epochs (~960 a retire, ~13 retires a frame) advanced nothing but these.
+     uint64_t last_e=UINT64_MAX;EpochState *last_es=nullptr;EpochSeek seek;
      for(size_t i=0;i<s.query_refs.size();i++){EpochState *es;
-         if(pre && s.query_refs[i].first==last_e)es=last_es;else{auto e=epochs.find(s.query_refs[i].first);es=e==epochs.end()?nullptr:&e->second;last_e=s.query_refs[i].first;last_es=es;}
+         if(s.query_refs[i].first==last_e)es=last_es;else{if(last_es)last_es->advance_known();es=seek.at(s.query_refs[i].first);last_e=s.query_refs[i].first;last_es=es;}
          if(!es)continue;uint64_t a=s.query_refs[i].second;
          if(a>=es->base && a<es->size()){auto &q=es->q[a-es->base];q.value=i<used?res[i]:0;q.known=true;}}
-     s.query_refs.clear();for(auto &e:epochs)e.second.advance_known();}
+     if(last_es)last_es->advance_known();s.query_refs.clear();}
     if(!s.occb_refs.empty()){occb::retire(s);for(auto &e:epochs)e.second.advance_known();}   // [ETERNAL occbatch] the counting-FS counters of this slot's counted draws (DM_GFX_OCC_BATCH)
     // [ETERNAL g1] DM_GFX_SAMPLES_TS: a report without a GPU timestamp (ts_mode 1) gets one spread evenly between its neighbours in the slot (the slot's begin, the GPU
     // timestamps recorded around it, the slot's end); a top-of-pipe one (ts_mode 2) never goes below an earlier report of the slot. Bottom-of-pipe values stay as read.
@@ -4594,7 +4601,8 @@ namespace repfast{uint64_t calls=0,pending_sum=0,epochs_sum=0,written=0,checks=0
     int mode(){static const int m=[]{const char *e=getenv("DM_GFX_REPORT_FAST");const int v=e && *e?atoi(e):1;xbg_logf("NVN DM_GFX_REPORT_FAST=%d (1 merge walk of pending reports and epochs instead of a std::map per retire, 2 + verify)",v);return v;}();return m;}}
 void resolve_known_reports(){
     size_t done=0;
-    for(;done<pending_reports.size();done++){const auto &r=pending_reports[done];if(!r.ts_known)break;auto e=epochs.find(r.epoch);bool known=true;if(e!=epochs.end()){e->second.advance_known();known=e->second.known_upto>=std::min<uint64_t>(r.count,e->second.size());}if(!known)break;if(repfast::mode())write_report(r,e==epochs.end()?nullptr:&e->second,true);else write_report(r);}
+    EpochSeek seek;   // [ETERNAL xlat] the reports are sorted by epoch: the epoch of the next one from a cursor, not a tree search per report (write_report does not touch the map)
+    for(;done<pending_reports.size();done++){const auto &r=pending_reports[done];if(!r.ts_known)break;EpochState *const es=seek.at(r.epoch);bool known=true;if(es){es->advance_known();known=es->known_upto>=std::min<uint64_t>(r.count,es->size());}if(!known)break;if(repfast::mode())write_report(r,es,true);else write_report(r);}
     if(done){pending_reports.erase(pending_reports.begin(),pending_reports.begin()+done);if(pending_reports.empty())rep_box.reset();}
     // [ETERNAL cmp16] DM_GFX_REPORT_FAST (boot; 0 = off default, 1 = on, 2 = on + verify against the map path): Eternal resets the samples counter
     // before nearly every query, so there is one epoch per query (~3000 a frame) and ~16 retires a frame each rebuilt a std::map over every pending

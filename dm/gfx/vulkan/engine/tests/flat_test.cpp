@@ -6,6 +6,7 @@
 #include <deque>
 #include <map>
 #include <random>
+#include <algorithm>
 #include <unordered_map>
 int main() {
     std::mt19937_64 r(7); xflat::U64Map<uint32_t> m; std::unordered_map<uint64_t, uint32_t> ref; uint64_t ops = 0;
@@ -35,6 +36,19 @@ int main() {
     std::map<uint64_t, int, std::less<uint64_t>, xflat::FreeListAlloc<std::pair<const uint64_t, int>>> fm; std::map<uint64_t, int> rm;
     for (int i = 0; i < 500000; i++) { const uint64_t k = r() % 5000; if (r() & 1) { fm[k] = i; rm[k] = i; } else { fm.erase(k); rm.erase(k); } assert(fm.size() == rm.size()); }
     auto a = fm.begin(); for (auto &e : rm) { assert(a->first == e.first && a->second == e.second); ++a; }
+    {   // Seek::find = map::find for ascending runs, gaps, repeats and jumps back, on maps with holes
+        uint64_t finds = 0, found = 0;
+        for (int round = 0; round < 2000; round++) {
+            std::map<uint64_t, int> sm; const uint64_t span = 1 + r() % 3000; for (uint64_t k = 0; k < span; k++) if (r() % 4) sm[100 + k] = int(k);
+            xflat::Seek<std::map<uint64_t, int>> sk(sm); uint64_t k = 90 + r() % 20;
+            for (int i = 0; i < 400; i++) {
+                const unsigned w = unsigned(r() % 100);
+                if (w < 70) k += 1; else if (w < 80) k += r() % 6; else if (w < 88) k += r() % 400; else if (w < 96) k -= std::min<uint64_t>(k, r() % 50); else k = 90 + r() % (span + 30);
+                auto a = sk.find(k); auto b = sm.find(k); assert(a == b); ++finds; if (b != sm.end()) ++found;
+            }
+        }
+        assert(found > finds / 4 && found < finds);
+    }
     std::printf("flat_test: OK (%llu map ops, final size %zu)\n", (unsigned long long)ops, m.size());
     return 0;
 }
