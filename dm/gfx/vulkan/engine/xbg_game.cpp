@@ -6401,6 +6401,7 @@ std::map<std::string,PipelineEntry> pipeline_objects;
 // caches; an evicted pipeline is dropped from it.
 struct FastKeyHash{size_t operator()(const std::vector<uint32_t> &v)const{uint64_t h=1469598103934665603ull;for(uint32_t x:v){h^=x;h*=1099511628211ull;}return size_t(h^(h>>29));}};
 std::unordered_map<std::vector<uint32_t>,VkPipeline,FastKeyHash> pipeline_fast;bool pipeline_fast_enabled=true;uint64_t pipeline_fast_hits=0;
+std::atomic<uint64_t> nrec_sgen{1};   // [ETERNAL nrec6] bumped when the pipeline object cache evicts / destroys pipelines (nrec recipes of static pipelines)
 bool pipe_memo_valid=false;   // the previous draw's pipeline (pipe_memo_key below); cleared wherever pipeline_fast drops entries
 uint64_t pipeline_tick=0;
 constexpr size_t pipeline_object_limit=4096; // field scenes exceed 256 live pipelines; eviction+rebuild caused 100ms+ hitches
@@ -7098,11 +7099,11 @@ if(pipe_stats && !pstat_env)pstat_log(out.pipeline);uint64_t dt=timing_clock()-t
         // All prior draws/dispatches waited their fence. This lookup occurs
         // before binding the current pipeline; no retained entry is in flight.
         auto oldest=std::min_element(pipeline_objects.begin(),pipeline_objects.end(),[](const auto &a,const auto &b){return a.second.last_used<b.second.last_used;});
-        {VkPipeline old=oldest->second.pipeline;occb::forget(old);dynall::forget(old);   /* [ETERNAL nrec] DM_GFX_PIPE_SHADERS front map */   /* [ETERNAL occbatch] its counting variant goes too */retire_handle([old]{vkDestroyPipeline(cfg.device,old,nullptr);});for(auto f=pipeline_fast.begin();f!=pipeline_fast.end();)if(f->second==old)f=pipeline_fast.erase(f);else ++f;dynst::pod_erase(old);pipe_memo_valid=false;++fcache::pipe_gen;}pipeline_objects.erase(oldest);++pipeline_counts.evictions;
+        {VkPipeline old=oldest->second.pipeline;nrec_sgen.fetch_add(1,std::memory_order_acq_rel);   /* [ETERNAL nrec6] a static recipe may name it */occb::forget(old);dynall::forget(old);   /* [ETERNAL nrec] DM_GFX_PIPE_SHADERS front map */   /* [ETERNAL occbatch] its counting variant goes too */retire_handle([old]{vkDestroyPipeline(cfg.device,old,nullptr);});for(auto f=pipeline_fast.begin();f!=pipeline_fast.end();)if(f->second==old)f=pipeline_fast.erase(f);else ++f;dynst::pod_erase(old);pipe_memo_valid=false;++fcache::pipe_gen;}pipeline_objects.erase(oldest);++pipeline_counts.evictions;
     }
     pipeline_objects.emplace(std::string(bytes),PipelineEntry{out.pipeline,++pipeline_tick});
 }
-void clear_pipeline_objects(){dynall::clear();   /* [ETERNAL nrec] DM_GFX_PIPE_SHADERS */occb::forget_all();   /* [ETERNAL occbatch] */for(auto &p:pipeline_objects)vkDestroyPipeline(cfg.device,p.second.pipeline,nullptr);pipeline_objects.clear();pipeline_fast.clear();dynst::pod_clear();pipe_memo_valid=false;++fcache::pipe_gen;}
+void clear_pipeline_objects(){nrec_sgen.fetch_add(1,std::memory_order_acq_rel);   /* [ETERNAL nrec6] */dynall::clear();   /* [ETERNAL nrec] DM_GFX_PIPE_SHADERS */occb::forget_all();   /* [ETERNAL occbatch] */for(auto &p:pipeline_objects)vkDestroyPipeline(cfg.device,p.second.pipeline,nullptr);pipeline_objects.clear();pipeline_fast.clear();dynst::pod_clear();pipe_memo_valid=false;++fcache::pipe_gen;}
 struct PipelineDefinition {
     std::vector<uint32_t> words;bool valid=false;
     void assign(const XbgPipelineKey &k,bool ok){valid=ok && k.valid;if(valid)words.assign(k.words,k.words+k.count);}
@@ -11024,7 +11025,7 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
     if(cond_gpu_draw)condr::gpu_end(c.command);
     if(nrec::rec_mode.load(std::memory_order_relaxed)>0){   // [ETERNAL nrec6] DM_GFX_NREC: this draw's recipe for the recorders; verify: compare with the native encoding
         if(nrec::vcur)nrec::verify_draw(pipeline.pipeline,viewport,sc,vertex_buffers,ib,index_type,d,uint32_t(count),indexed?uint32_t(indexed->instances):instances,uint32_t(first),indexed?uint32_t(indexed->base_instance):first_instance,indexed?indexed->base_vertex:0,indexed!=nullptr);
-        if(dyn_draw && !gi && quad_indices.empty() && ui_uy==0 && ui_vs==1 && !gs_passthru.saved && !ob_var && !capture.active && !fc_pipe)nrec::publish(prim,indexed,pipeline.pipeline,d,p,bindings,zero_binding);}
+        if(!pipeline.transient && !gi && quad_indices.empty() && ui_uy==0 && ui_vs==1 && !gs_passthru.saved && !ob_var && !capture.active && !fc_pipe)nrec::publish(prim,indexed,pipeline.pipeline,d,p,bindings,zero_binding,dyn_draw);}   // [ETERNAL nrec6] static pipelines too
     if(ob_var && occb::verify())end_occlusion_query();   // [ETERNAL occbatch] verify: the run holds this draw only
     }   // !fat_done
     vkrec::draw_done();   // [ETERNAL cpu] DM_GFX_RECORD_BATCH: the draw's packets go to dm-record together

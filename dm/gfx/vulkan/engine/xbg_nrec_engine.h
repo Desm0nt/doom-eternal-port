@@ -41,7 +41,6 @@ bool init_done = false; PFN_vkCmdExecuteCommands p_exec = nullptr;   // not in t
 bool prereq(const char *&why) {
     if (!(&dm_vk_nested && dm_vk_nested > 0)) { why = "no VK_EXT_nested_command_buffer (DM_GFX_NREC>0 must be in the env at boot)"; return false; }
     if (!cfg.enabled_core.inheritedQueries || !cfg.enabled_core.occlusionQueryPrecise) { why = "no inheritedQueries / occlusionQueryPrecise"; return false; }
-    if (!dynall::on()) { why = "needs DM_GFX_PIPE_SHADERS=1"; return false; }
     if (descbuf::mode.load() <= 0) { why = "needs DM_GFX_DESC_BUF=1"; return false; }
     if (bindless::heap_mode() <= 0) { why = "needs DM_GFX_BINDLESS_HEAP=1"; return false; }
     if (zc::enabled <= 0 || zcst::on() < 2) { why = "needs zero-copy with DM_GFX_ZC_STICKY=2 (native draws read guest memory in place; replay-time writes over it must be GPU-ordered)"; return false; }
@@ -81,21 +80,25 @@ enum SrcKind : uint8_t { S_UB, S_SB, S_SUPPORT, S_C1, S_DRV0, S_DRV2, S_NONE };
 struct Src { uint8_t kind, ns; uint16_t slot; uint32_t bytes, off, dsize; VkDescriptorType type; const Buffer *c1; };
 struct Recipe {
     VkPipeline pipe; VkPipelineLayout layout; VkRenderPass pass; uint32_t width, height; dynall::Vals vals; uint32_t nb; VkVertexInputBindingDescription b[16]; int zero;
-    uint32_t restart_eff; bool pool, support, request; uint32_t lay_size; std::vector<Src> src; VkDeviceAddress heap_dev; VkDeviceSize heap_off; uint64_t pipes_gen; bool writes; };
+    uint32_t restart_eff; bool pool, support, request; uint32_t lay_size; std::vector<Src> src; VkDeviceAddress heap_dev; VkDeviceSize heap_off; uint64_t pipes_gen; bool writes;
+    bool dyn; uint32_t smask; bool core;   // [ETERNAL nrec6] dyn: a DM_GFX_PIPE_SHADERS pipeline (vals apply; smask = DM_GFX_DYNALL_STATIC at the publish); else static: only viewport / scissor, + the core values when core (DM_GFX_DYN_STATE 0x1)
+};
+// the generation every recipe pipeline depends on: dynall's front map + the pipeline object cache (both only grow)
+inline uint64_t pipe_gen() { return dynall::pipes_gen.load(std::memory_order_acquire) + nrec_sgen.load(std::memory_order_acquire); }
 std::shared_mutex rec_mu; std::unordered_map<RKey, std::shared_ptr<const Recipe>, RKeyHash, RKeyEq> recipes; std::atomic<uint64_t> recipes_gen{1};
 void recipes_clear() { std::unique_lock<std::shared_mutex> l(rec_mu); recipes.clear(); recipes_gen.fetch_add(1, std::memory_order_acq_rel); }
 std::shared_ptr<const Recipe> recipe_find(const RKey &k) { std::shared_lock<std::shared_mutex> l(rec_mu); auto f = recipes.find(k); return f == recipes.end() ? nullptr : f->second; }
 
 // draw() (nvn-translate), at its bind site: publish what it chose for this state. Only dynall + descriptor-buffer draws with nothing special about them.
-void publish(int prim, const p_draw_idx *indexed, VkPipeline pipe, const Descriptors &d, const Pass &p, const std::vector<VkVertexInputBindingDescription> &bindings, int zero_binding) {
+void publish(int prim, const p_draw_idx *indexed, VkPipeline pipe, const Descriptors &d, const Pass &p, const std::vector<VkVertexInputBindingDescription> &bindings, int zero_binding, bool dyn) {
     if (rec_mode.load(std::memory_order_relaxed) <= 0 || !pipe || !d.push || !d.entry || !d.entry->db || bindings.size() > 16) return;
     if (!state.shader[0] || state.shader[1] || state.shader[2] || state.shader[3]) return;   // v1: VS (+PS) only
-    RKey k; key_of(k, state, prim, indexed ? indexed->itype : -1); const uint64_t pg = dynall::pipes_gen.load(std::memory_order_acquire);
+    RKey k; key_of(k, state, prim, indexed ? indexed->itype : -1); const uint64_t pg = pipe_gen();
     { std::shared_lock<std::shared_mutex> l(rec_mu); auto f = recipes.find(k); if (f != recipes.end() && f->second->pipe == pipe && f->second->pipes_gen == pg) return; }
     ++pub_n; const descbuf::Lay *L = descbuf::lay_of(d.entry); if (!L) return;
     auto r = std::make_shared<Recipe>(); r->pipe = pipe; r->layout = d.pipeline_layout; r->pass = p.pass; r->width = p.width; r->height = p.height; r->vals = dynall::cur;
     r->nb = uint32_t(bindings.size()); for (uint32_t i = 0; i < r->nb; i++) r->b[i] = bindings[i]; r->zero = zero_binding; r->restart_eff = state.restart_eff; r->pool = d.entry->pool;
-    r->support = false; r->request = false; r->writes = false; r->lay_size = L->size; r->pipes_gen = pg; r->heap_dev = r->pool ? descbuf::heap.dev : 0; r->heap_off = r->pool ? descbuf::region_off(0) : 0;
+    r->support = false; r->request = false; r->writes = false; r->lay_size = L->size; r->pipes_gen = pg; r->dyn = dyn; r->smask = dyn ? dynall::smask : 0; r->core = dyn || (dyn_state_mode() & 1); r->heap_dev = r->pool ? descbuf::heap.dev : 0; r->heap_off = r->pool ? descbuf::region_off(0) : 0;
     if (r->pool && !r->heap_dev) return;
     size_t i = 0;
     for (unsigned st = 0; st < 5; st++) { const Shader *sh = state.shader[st]; if (!sh) continue; const unsigned ns = nvn_stage[st];
@@ -153,7 +156,7 @@ VkCommandBuffer cb_take(Gen &g) { if (!g.pool) return VK_NULL_HANDLE;
     return g.cbs[g.used++]; }
 
 // what the verify mode compares at the old path's bind site
-struct VRec { VkPipeline pipe; dynall::Vals vals; VkViewport vp; VkRect2D sc; uint32_t vbmask; VkBuffer vb[16]; VkDeviceSize vbo[16]; VkBuffer ib; VkDeviceSize ibo; VkIndexType it;
+struct VRec { VkPipeline pipe; bool dyn; dynall::Vals vals; VkViewport vp; VkRect2D sc; uint32_t vbmask; VkBuffer vb[16]; VkDeviceSize vbo[16]; VkBuffer ib; VkDeviceSize ibo; VkIndexType it;
     uint32_t count, inst, first, first_inst; int32_t base_vertex; std::vector<VkDescriptorBufferInfo> pay; std::vector<uint8_t> pay_kind; };
 struct Slice { uint32_t off, len, at; };
 struct Run {
@@ -167,7 +170,7 @@ struct Rec {
     TL *t = nullptr; Gen *g = nullptr; rxc::Block *b = nullptr; Native *nat = nullptr; const rxc::Shadow *sh = nullptr; bool prog_ok = true, cond = false, verify = false; int open = -1;
     uint64_t t0 = 0, recipes_gen = 0; const zc::Snap *snap = nullptr;
     // the open run's encoder state
-    VkPipeline cur_pipe = VK_NULL_HANDLE; dynall::Cache dc; bool dc_all = true; VkViewport vp{}; VkRect2D sc{}; bool have_vp = false; uint32_t desc_chunk = UINT32_MAX; VkPipelineLayout cur_layout = VK_NULL_HANDLE;
+    VkPipeline cur_pipe = VK_NULL_HANDLE; dynall::Cache dc; bool dc_all = true, cur_pipe_dyn = false; VkViewport vp{}; VkRect2D sc{}; bool have_vp = false; uint32_t desc_chunk = UINT32_MAX; VkPipelineLayout cur_layout = VK_NULL_HANDLE;
     VkBuffer vb[16] = {}; VkDeviceSize vbo[16] = {}; uint32_t vbn = 0; VkBuffer ib = VK_NULL_HANDLE; VkDeviceSize ibo = 0; VkIndexType it = VK_INDEX_TYPE_UINT16; const Recipe *cur_r = nullptr; VkRenderPass cur_pass = VK_NULL_HANDLE;
     uint8_t rt[sizeof(p_set_rt)] = {};
     struct Drv { bool ok = false; VkDeviceAddress a = 0; VkBuffer buf = VK_NULL_HANDLE; VkDeviceSize off = 0; std::vector<uint8_t> src; } drv[6][2];   // the last driver block per (stage, bank) of this handle
@@ -202,19 +205,23 @@ void fill_driver_of(const State &s, uint8_t *data, unsigned ns, unsigned bank) {
 inline float bias_constant_of(const State &s) { const float sc = s.rt.depth && s.rt.depth->d.format == 0x32 && depth16_as_d24 ? 256.0f : 1.0f;
     const bool eq = (holes_fix() & 0x10) && equal_relax() != 2 && s.ds.dt && VkCompareOp(s.ds.df - 1) == VK_COMPARE_OP_EQUAL; return s.bias[1] * sc + (eq ? float(equal_bias_units()) * sc : 0.0f); }
 // dynall::apply on a secondary with the recorder's values (all = the first draw of the secondary)
-void dyn_apply(VkCommandBuffer cmd, dynall::Cache &c, bool all, const dynall::Vals &v, const State &s) {
+void dyn_apply(VkCommandBuffer cmd, dynall::Cache &c, bool all, const dynall::Vals &v, const State &s, bool dyn, uint32_t sm, bool core) {
     using namespace dynall; Vals &o = c.v;
-    if (all || o.cull != v.cull) p_cull(cmd, v.cull); if (all || o.front != v.front) p_front(cmd, VkFrontFace(v.front)); if (all || o.poly != v.poly) p_poly(cmd, VkPolygonMode(v.poly));
-    if (all || o.bias_en != v.bias_en) p_bias_en(cmd, v.bias_en); if (all || o.clamp != v.clamp) p_clamp(cmd, v.clamp); if (all || o.discard != v.discard) p_discard(cmd, v.discard); if (all || o.a2c != v.a2c) p_a2c(cmd, v.a2c);
-    if (all || o.topo != v.topo) p_topo(cmd, VkPrimitiveTopology(v.topo)); if (all || o.restart != v.restart) p_restart(cmd, v.restart);
-    if (all || o.dt != v.dt) p_dt(cmd, v.dt); if (all || o.dw != v.dw) p_dw(cmd, v.dw); if (all || o.dcmp != v.dcmp) p_dcmp(cmd, VkCompareOp(v.dcmp)); if (all || o.dbt != v.dbt) p_dbt(cmd, v.dbt); if (all || o.st != v.st) p_st(cmd, v.st);
-    if (all || memcmp(o.sf, v.sf, sizeof v.sf)) p_sop(cmd, VK_STENCIL_FACE_FRONT_BIT, VkStencilOp(v.sf[0]), VkStencilOp(v.sf[1]), VkStencilOp(v.sf[2]), VkCompareOp(v.sf[3]));
-    if (all || memcmp(o.sb, v.sb, sizeof v.sb)) p_sop(cmd, VK_STENCIL_FACE_BACK_BIT, VkStencilOp(v.sb[0]), VkStencilOp(v.sb[1]), VkStencilOp(v.sb[2]), VkCompareOp(v.sb[3]));
-    if (all || memcmp(o.bounds, v.bounds, sizeof v.bounds)) p_bounds(cmd, v.bounds[0], v.bounds[1]);
-    if (v.natt) { if (all || o.natt != v.natt || memcmp(o.ben, v.ben, v.natt * sizeof v.ben[0])) p_ben(cmd, 0, v.natt, v.ben); if (all || o.natt != v.natt || memcmp(o.eq, v.eq, v.natt * sizeof v.eq[0])) p_beq(cmd, 0, v.natt, v.eq);
+    if (!dyn) goto core_part;   // [ETERNAL nrec6] a static pipeline: no group is dynamic
+    { const bool gR = !(sm & 1), gT = !(sm & 2), gD = !(sm & 4), gS = !(sm & 8), gB = !(sm & 16), gL = !(sm & 32), gV = !(sm & 64);   // DM_GFX_DYNALL_STATIC: baked groups are never set
+    if (gR && (all || o.cull != v.cull)) p_cull(cmd, v.cull); if (gR && (all || o.front != v.front)) p_front(cmd, VkFrontFace(v.front)); if (gR && (all || o.poly != v.poly)) p_poly(cmd, VkPolygonMode(v.poly));
+    if (gR && (all || o.bias_en != v.bias_en)) p_bias_en(cmd, v.bias_en); if (gR && (all || o.clamp != v.clamp)) p_clamp(cmd, v.clamp); if (gR && (all || o.discard != v.discard)) p_discard(cmd, v.discard); if (gR && (all || o.a2c != v.a2c)) p_a2c(cmd, v.a2c);
+    if (gT && (all || o.topo != v.topo)) p_topo(cmd, VkPrimitiveTopology(v.topo)); if (gT && (all || o.restart != v.restart)) p_restart(cmd, v.restart);
+    if (gD && (all || o.dt != v.dt)) p_dt(cmd, v.dt); if (gD && (all || o.dw != v.dw)) p_dw(cmd, v.dw); if (gD && (all || o.dcmp != v.dcmp)) p_dcmp(cmd, VkCompareOp(v.dcmp)); if (gD && (all || o.dbt != v.dbt)) p_dbt(cmd, v.dbt); if (gD && (all || o.st != v.st)) p_st(cmd, v.st);
+    if (gS && (all || memcmp(o.sf, v.sf, sizeof v.sf))) p_sop(cmd, VK_STENCIL_FACE_FRONT_BIT, VkStencilOp(v.sf[0]), VkStencilOp(v.sf[1]), VkStencilOp(v.sf[2]), VkCompareOp(v.sf[3]));
+    if (gS && (all || memcmp(o.sb, v.sb, sizeof v.sb))) p_sop(cmd, VK_STENCIL_FACE_BACK_BIT, VkStencilOp(v.sb[0]), VkStencilOp(v.sb[1]), VkStencilOp(v.sb[2]), VkCompareOp(v.sb[3]));
+    if (gB && (all || memcmp(o.bounds, v.bounds, sizeof v.bounds))) p_bounds(cmd, v.bounds[0], v.bounds[1]);
+    if (gL && v.natt) { if (all || o.natt != v.natt || memcmp(o.ben, v.ben, v.natt * sizeof v.ben[0])) p_ben(cmd, 0, v.natt, v.ben); if (all || o.natt != v.natt || memcmp(o.eq, v.eq, v.natt * sizeof v.eq[0])) p_beq(cmd, 0, v.natt, v.eq);
         if (all || o.natt != v.natt || memcmp(o.wm, v.wm, v.natt * sizeof v.wm[0])) p_wm(cmd, 0, v.natt, v.wm); }
-    if (all || o.nvb != v.nvb || o.nva != v.nva || memcmp(o.vb, v.vb, v.nvb * sizeof v.vb[0]) || memcmp(o.va, v.va, v.nva * sizeof v.va[0])) p_vi(cmd, v.nvb, v.vb, v.nva, v.va);
-    o = v;
+    if (gV && (all || o.nvb != v.nvb || o.nva != v.nva || memcmp(o.vb, v.vb, v.nvb * sizeof v.vb[0]) || memcmp(o.va, v.va, v.nva * sizeof v.va[0]))) p_vi(cmd, v.nvb, v.vb, v.nva, v.va);
+    o = v; }
+    core_part:
+    if (!core) return;
     if (all || memcmp(c.blend, s.blend_color, 16)) { memcpy(c.blend, s.blend_color, 16); dynst::pblend(cmd, s.blend_color); }
     const uint32_t *src[3] = { s.stencil_compare, s.stencil_write, s.stencil_ref }; uint32_t *dst[3] = { c.cmp, c.wr, c.ref };
     for (unsigned w = 0; w < 3; w++) { const bool f = all || dst[w][0] != src[w][0], b = all || dst[w][1] != src[w][1]; if (!f && !b) continue;
@@ -229,7 +236,7 @@ bool draw(Rec &r, uint32_t op_index, int prim, int first, int count, const p_dra
     if (!s.shader[0] || s.shader[1] || s.shader[2] || s.shader[3]) return no(D_GS);
     if (g_ui_rect_fn && count == 4 && s.shader[0]->inputs.size() == 2 && s.stream[0].stride == 20) return no(D_UI);
     if (ix && (ix->itype < 1 || ix->itype > 2 || !ix->ibuf || ix->base_instance < 0)) return no(D_U8);
-    RKey k; key_of(k, s, prim, ix ? ix->itype : -1); auto rp = recipe_find(k); if (!rp || rp->pipes_gen != dynall::pipes_gen.load(std::memory_order_acquire)) return no(D_RECIPE);
+    RKey k; key_of(k, s, prim, ix ? ix->itype : -1); auto rp = recipe_find(k); if (!rp || rp->pipes_gen != pipe_gen()) return no(D_RECIPE);
     const Recipe &rc = *rp; if (rc.request) return no(D_REQUEST); if (rc.writes) return no(D_WRITE);
     if (s.color.alpha_func != 8 && rc.support) return no(D_SUPPORT);
     VkViewport vp{}; if (xbg_nvn_viewport(&vp, s.viewport.x, s.viewport.y, s.viewport.width, s.viewport.height, s.viewport.minDepth, s.viewport.maxDepth) != 0) return no(D_VIEWPORT);
@@ -269,7 +276,7 @@ bool draw(Rec &r, uint32_t op_index, int prim, int first, int count, const p_dra
         if (vkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) return no(D_RING);
         Run run; run.cb = cb; run.first_op = op_index; run.recipes_gen = r.recipes_gen; run.pipes_gen = rc.pipes_gen; for (unsigned i = 0; i < 6; i++) run.sh[i] = s.shader[i]; run.count_samples = s.count_samples;
         add_slices(r, run, rc); r.nat->runs.push_back(std::move(run)); r.open = int(r.nat->runs.size() - 1); ++r.runs;
-        r.cur_pipe = VK_NULL_HANDLE; r.dc_all = true; r.have_vp = false; r.desc_chunk = UINT32_MAX; r.cur_layout = VK_NULL_HANDLE; r.vbn = 0; memset(r.vb, 0, sizeof r.vb); r.ib = VK_NULL_HANDLE; r.cur_pass = rc.pass; memcpy(r.rt, &s.rt, sizeof(p_set_rt)); }
+        r.cur_pipe = VK_NULL_HANDLE; r.dc_all = true; r.cur_pipe_dyn = false; r.have_vp = false; r.desc_chunk = UINT32_MAX; r.cur_layout = VK_NULL_HANDLE; r.vbn = 0; memset(r.vb, 0, sizeof r.vb); r.ib = VK_NULL_HANDLE; r.cur_pass = rc.pass; memcpy(r.rt, &s.rt, sizeof(p_set_rt)); }
     Run &run = r.nat->runs[size_t(r.open)]; const VkCommandBuffer cb = run.cb;
     // set 0 block
     uint32_t dci = 0; VkDeviceSize doff = 0;
@@ -289,7 +296,7 @@ bool draw(Rec &r, uint32_t op_index, int prim, int first, int count, const p_dra
         if (e.off + e.dsize <= rc.lay_size) descbuf::p_get(cfg.device, &gi, e.dsize, blk + e.off); }
     // encode
     if (r.cur_pipe != rc.pipe) { vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, rc.pipe); r.cur_pipe = rc.pipe; }
-    dyn_apply(cb, r.dc, r.dc_all, rc.vals, s); r.dc_all = false;
+    dyn_apply(cb, r.dc, r.dc_all || r.cur_pipe_dyn != rc.dyn, rc.vals, s, rc.dyn, rc.smask, rc.core); r.dc_all = false; r.cur_pipe_dyn = rc.dyn;
     if (!r.have_vp || memcmp(&r.vp, &vp, sizeof vp)) { vkCmdSetViewport(cb, 0, 1, &vp); r.vp = vp; }
     if (!r.have_vp || memcmp(&r.sc, &sc, sizeof sc)) { vkCmdSetScissor(cb, 0, 1, &sc); r.sc = sc; } r.have_vp = true;
     if (r.desc_chunk != dci) { VkDescriptorBufferBindingInfoEXT bb[2]{}; for (int i = 0; i < 2; i++) { bb[i].sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT; bb[i].usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT | VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT; }
@@ -303,7 +310,7 @@ bool draw(Rec &r, uint32_t op_index, int prim, int first, int count, const p_dra
     run.last_op = op_index; ++run.draws; run.restart_eff = rc.restart_eff; run.pool |= rc.pool; run.reads.insert(run.reads.end(), reads.begin(), reads.end());
     if (s.ds.dt || s.ds.st || s.bounds.enable) run.depth_used = true; if (s.rt.depth && (s.ds.dw || s.ds.st)) run.depth_written = true; for (int i = 0; i < s.rt.n && i < 8; i++) if (s.rt.color[i]) run.color = true;
     r.nat->keep.push_back(rp);
-    if (r.verify) { VRec v{}; v.pipe = rc.pipe; v.vals = rc.vals; v.vp = vp; v.sc = sc; v.vbmask = 0; for (uint32_t i = 0; i < rc.nb; i++) { const uint32_t bi = rc.b[i].binding; if (int(bi) != rc.zero) { v.vbmask |= 1u << bi; v.vb[bi] = vb[bi]; v.vbo[bi] = vbo[bi]; } }
+    if (r.verify) { VRec v{}; v.pipe = rc.pipe; v.dyn = rc.dyn; v.vals = rc.vals; v.vp = vp; v.sc = sc; v.vbmask = 0; for (uint32_t i = 0; i < rc.nb; i++) { const uint32_t bi = rc.b[i].binding; if (int(bi) != rc.zero) { v.vbmask |= 1u << bi; v.vb[bi] = vb[bi]; v.vbo[bi] = vbo[bi]; } }
         v.ib = ix ? ibuf.buffer : VK_NULL_HANDLE; v.ibo = ix ? ibuf.offset : 0; v.it = it; v.count = uint32_t(count); v.inst = ix ? uint32_t(ix->instances) : 1; v.first = ix ? 0 : uint32_t(first); v.first_inst = ix ? uint32_t(ix->base_instance) : 0; v.base_vertex = ix ? ix->base_vertex : 0;
         for (auto &e : pay) { v.pay.push_back({ e.vb, e.vo, e.n }); v.pay_kind.push_back(e.kind); } run.vr.push_back(std::move(v)); }
     if (r.nat->at.size() <= op_index) { r.nat->at.resize(op_index + 1, -1); r.nat->draw_ix.resize(op_index + 1, 0); }
@@ -345,7 +352,7 @@ void rec_end(Rec *rp, rxc::Block *b) {
 const VRec *vcur = nullptr;   // verify: the native encoding of the draw the old path is running
 bool globals_ok() {
     return mode == 1 && !capture.active && !draw_log_fp && !indlog_left && !taafix::probe_on() && !crumbs::active && !skipk::any && !pipeguard::gskip_n && !pending_prog.on && !missing_program
-        && !vkrec::on && !occb::on() && !fcache::cur && !stagesets::ps() && !pipe_stats && dynall::mode == 1 && condr::kind == 0; }
+        && !vkrec::on && !occb::on() && !fcache::cur && !stagesets::ps() && !pipe_stats && dynall::mode <= 1 && condr::kind == 0; }
 // draw()'s pass part for the current State (create_pass, parts, occlusion run, begin_pass, lazy clear)
 void open_pass_for(Run &run) {
 #ifdef DM_GAME_ETERNAL
@@ -379,7 +386,7 @@ int at_op(rxc::Block *b, uint32_t i) {
         if (mode == 2) { run.state = 2; }
         else if (!globals_ok()) return fb(F_GLOBAL);
         else if (stats.presents.load(std::memory_order_relaxed) > nat->frame + AGE) return fb(F_AGE);
-        else if (run.recipes_gen != recipes_gen.load(std::memory_order_acquire) || run.pipes_gen != dynall::pipes_gen.load(std::memory_order_acquire)) return fb(F_GEN);
+        else if (run.recipes_gen != recipes_gen.load(std::memory_order_acquire) || run.pipes_gen != pipe_gen()) return fb(F_GEN);
         else if (memcmp(state.shader, run.sh, sizeof run.sh)) return fb(F_SHADER);
         else if (state.count_samples != run.count_samples) return fb(F_COUNT);
         else { for (auto &c : run.chk) if (memcmp(reinterpret_cast<const uint8_t*>(&state) + c.off, run.blob.data() + c.at, c.len)) return fb(F_SLICE);
@@ -399,7 +406,7 @@ void verify_draw(VkPipeline pipe, const VkViewport &vp, const VkRect2D &sc, cons
                  uint32_t count, uint32_t inst, uint32_t first, uint32_t first_inst, int32_t base_vertex, bool indexed) {
     const VRec *v = vcur; vcur = nullptr; if (!v) return; ++v_checks; const char *bad = nullptr; char detail[160] = "";
     if (pipe != v->pipe) bad = "pipeline";
-    else if (const char *w = dynall::vals_diff(dynall::cur, v->vals)) { bad = "dynamic values"; snprintf(detail, sizeof detail, "%s", w); }
+    else if (const char *w = v->dyn ? dynall::vals_diff(dynall::cur, v->vals) : nullptr) { bad = "dynamic values"; snprintf(detail, sizeof detail, "%s", w); }
     else if (memcmp(&vp, &v->vp, sizeof vp)) bad = "viewport";
     else if (memcmp(&sc, &v->sc, sizeof sc)) bad = "scissor";
     else if (indexed && ib && is_zc_buffer(ib->buffer) && (ib->buffer != v->ib || ib->offset != v->ibo || it != v->it)) bad = "index buffer";
