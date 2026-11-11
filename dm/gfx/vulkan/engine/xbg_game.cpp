@@ -3840,6 +3840,7 @@ struct Image {
 #ifdef DM_GAME_ETERNAL
     uint64_t sparse_gen=0,sparse_stamp=0;bool sparse=false;   // [ETERNAL] storage in a virtual pool: mapping generation and dirty stamp of the checked content (sparse_check)
     uint64_t ev_mark=0;   // [ETERNAL] bindless-events: bev::mark of the drain this image was last appended to bev::log in
+    uint64_t ev_pass=0;   // [ETERNAL] bindless-events once: the mirror pass that last replayed this image (bindless::ev_pass_serial)
 #endif
     // [ETERNAL] texstream (namespace ts): ph_base > 0 = a placeholder, only levels >= ph_base hold content yet (view() clamps every sampled view to
     // them); view_gen moves when the views a holder may use change (ph_base lands: TexEntry / MemoImage / ImgEntry compare it); ph_gen names the
@@ -4573,8 +4574,8 @@ void resolve_slot_writebacks(const void *slot){
         wb_apply(pending_writebacks,i,narrow?&narrow_index:nullptr);}
     pending_writebacks.swap(keep);wb_box.reset();for(const auto &w:pending_writebacks)wb_box.add(w.addr,w.bytes);resolving_pending=false;
 }
-void write_report(const PendingReport &r){
-    uint64_t samples=0;auto e=epochs.find(r.epoch);if(e!=epochs.end()){e->second.advance_known();samples=e->second.prefix(r.count);}
+void write_report(const PendingReport &r,EpochState *es_known=nullptr,bool es_given=false){   // [ETERNAL cmp16] es_given: the caller looked the epoch up already (REPORT_FAST)
+    uint64_t samples=0;EpochState *es=es_given?es_known:[&]()->EpochState*{auto e=epochs.find(r.epoch);return e==epochs.end()?nullptr:&e->second;}();if(es){es->advance_known();samples=es->prefix(r.count);}
     // [ETERNAL] DM_GFX_OCC_ALL_VISIBLE=1 (diagnostic): every query counts 1024 samples, so the game sees every proxy (objects and light volumes) as visible.
     static const bool occ_all=[]{const char *e=getenv("DM_GFX_OCC_ALL_VISIBLE");const bool on=e && atoi(e)!=0;if(on)xbg_logf("NVN DM_GFX_OCC_ALL_VISIBLE=1: samples reports = 1024 per query");return on;}();
     if(occ_all)samples=uint64_t(r.count)*1024u;
@@ -4588,10 +4589,10 @@ void write_report(const PendingReport &r){
 }
 // Reports whose timestamp and samples are all known are written in order.
 namespace repfast{uint64_t calls=0,pending_sum=0,epochs_sum=0,written=0,checks=0,bad=0;   // [ETERNAL cmp16] DM_GFX_REPORT_FAST (resolve_known_reports)
-    int mode(){static const int m=[]{const char *e=getenv("DM_GFX_REPORT_FAST");const int v=e && *e?atoi(e):0;xbg_logf("NVN DM_GFX_REPORT_FAST=%d (1 merge walk of pending reports and epochs instead of a std::map per retire, 2 + verify)",v);return v;}();return m;}}
+    int mode(){static const int m=[]{const char *e=getenv("DM_GFX_REPORT_FAST");const int v=e && *e?atoi(e):1;xbg_logf("NVN DM_GFX_REPORT_FAST=%d (1 merge walk of pending reports and epochs instead of a std::map per retire, 2 + verify)",v);return v;}();return m;}}
 void resolve_known_reports(){
     size_t done=0;
-    for(;done<pending_reports.size();done++){const auto &r=pending_reports[done];if(!r.ts_known)break;auto e=epochs.find(r.epoch);bool known=true;if(e!=epochs.end()){e->second.advance_known();known=e->second.known_upto>=std::min<uint64_t>(r.count,e->second.size());}if(!known)break;write_report(r);}
+    for(;done<pending_reports.size();done++){const auto &r=pending_reports[done];if(!r.ts_known)break;auto e=epochs.find(r.epoch);bool known=true;if(e!=epochs.end()){e->second.advance_known();known=e->second.known_upto>=std::min<uint64_t>(r.count,e->second.size());}if(!known)break;if(repfast::mode())write_report(r,e==epochs.end()?nullptr:&e->second,true);else write_report(r);}
     if(done){pending_reports.erase(pending_reports.begin(),pending_reports.begin()+done);if(pending_reports.empty())rep_box.reset();}
     // [ETERNAL cmp16] DM_GFX_REPORT_FAST (boot; 0 = off default, 1 = on, 2 = on + verify against the map path): Eternal resets the samples counter
     // before nearly every query, so there is one epoch per query (~3000 a frame) and ~16 retires a frame each rebuilt a std::map over every pending
@@ -5057,7 +5058,7 @@ void image_account(Image &p){image_bytes_live+=p.mem_bytes;xbg_bc_format info;
     if(xbg_bc_format_info(p.source.d.format,&info)==0){++(p.decoded?decoded_bc_images:native_bc_images);p.bc_bytes=p.mem_bytes;p.bc_data=int64_t(p.source.L.size);bc_image_bytes_live+=p.bc_bytes;bc_data_bytes_live+=p.bc_data;}}
 #ifdef DM_GAME_ETERNAL
 namespace bindless{bool live(const tex_t &t);bool guest_ok(uint64_t a,uint64_t len);bool room(int64_t est,bool scan);void adopt_made(uint64_t serial,Image *im,bool exact);   // [ETERNAL] texstream: liveness, residency budget and the owned table (defined with the residency code)
-    extern uint64_t rc_passes,rc_visited,ev_passes,ev_replay,ev_vol,recheck_quiet,visit_fast,rc_inline,ev_rebuilds,ev_backoffs,ev_erase_ids,ev_erase_replays,ev_erase_fallbacks,ev_erase_caught;}   // the per-frame content check's counters (NVN PERF texstream-check)
+    extern uint64_t ev_dup,ev_same,ev_carried,ev_once_bad,rc_passes,rc_visited,ev_passes,ev_replay,ev_vol,recheck_quiet,visit_fast,rc_inline,ev_rebuilds,ev_backoffs,ev_erase_ids,ev_erase_replays,ev_erase_fallbacks,ev_erase_caught;}   // the per-frame content check's counters (NVN PERF texstream-check)
 #else
 namespace bindless{inline bool live(const tex_t &){return true;}inline bool guest_ok(uint64_t,uint64_t){return true;}inline bool room(int64_t,bool){return true;}inline void adopt_made(uint64_t,Image*,bool){}}   // no bindless residency in the other games (texstream is off there by default)
 #endif
@@ -5365,15 +5366,16 @@ void report(double f){
     // erased, pools / live set moved, or the 120-frame back-off after rebuilds in consecutive frames) look at every non-quiet id, and every
     // tracked id is non-quiet in a frame where any tracked page was written (the tracker generation is global): each such visit is a get_image_slow.
 #ifdef DM_GAME_ETERNAL
-    {static uint64_t p_rc=0,p_vis=0,p_ev=0,p_rep=0,p_vol=0,p_q=0,p_fast=0,p_inl=0,p_rb=0,p_bo=0,p_ee=0,p_ei=0,p_er=0,p_ef=0,p_ec=0;
+    {static uint64_t p_dup=0,p_same=0,p_car=0,p_rc=0,p_vis=0,p_ev=0,p_rep=0,p_vol=0,p_q=0,p_fast=0,p_inl=0,p_rb=0,p_bo=0,p_ee=0,p_ei=0,p_er=0,p_ef=0,p_ec=0;
      namespace b=bindless;
      const uint64_t rc=b::rc_passes-p_rc,vis=b::rc_visited-p_vis,ev=b::ev_passes-p_ev,rep=b::ev_replay-p_rep,vol=b::ev_vol-p_vol,q=b::recheck_quiet-p_q,fa=b::visit_fast-p_fast,inl=b::rc_inline-p_inl,
          rb=b::ev_rebuilds-p_rb,bo=b::ev_backoffs-p_bo,ee=bev::erase_events-p_ee,ei=b::ev_erase_ids-p_ei,er=b::ev_erase_replays-p_er,ef=b::ev_erase_fallbacks-p_ef,ec=b::ev_erase_caught-p_ec;
+     const uint64_t dup=b::ev_dup-p_dup,same=b::ev_same-p_same,car=b::ev_carried-p_car;p_dup=b::ev_dup;p_same=b::ev_same;p_car=b::ev_carried;
      p_rc=b::rc_passes;p_vis=b::rc_visited;p_ev=b::ev_passes;p_rep=b::ev_replay;p_vol=b::ev_vol;p_q=b::recheck_quiet;p_fast=b::visit_fast;p_inl=b::rc_inline;
      p_rb=b::ev_rebuilds;p_bo=b::ev_backoffs;p_ee=bev::erase_events;p_ei=b::ev_erase_ids;p_er=b::ev_erase_replays;p_ef=b::ev_erase_fallbacks;p_ec=b::ev_erase_caught;
-     xbg_logf("NVN PERF texstream-check per_frame vgen_revalidations mirror_fast=%.1f mirror_visit=%.1f memo=%.1f imgcache=%.1f | recheck event_passes=%.2f (replayed %.1f volatile %.1f) full_scans=%.2f (visited %.1f quiet %.1f inline_quiet %.1f) mirror_fast_visits=%.1f | window rebuilds=%llu back-offs=%llu erase_log=%d erased=%llu replays=%llu ids=%llu epochs_accepted=%llu fallbacks=%llu",
+     xbg_logf("NVN PERF texstream-check per_frame vgen_revalidations mirror_fast=%.1f mirror_visit=%.1f memo=%.1f imgcache=%.1f | recheck event_passes=%.2f (replayed %.1f volatile %.1f) full_scans=%.2f (visited %.1f quiet %.1f inline_quiet %.1f) mirror_fast_visits=%.1f | window rebuilds=%llu back-offs=%llu erase_log=%d erased=%llu replays=%llu ids=%llu epochs_accepted=%llu fallbacks=%llu | once per_frame dup_entries=%.1f same_texture_ids=%.1f carried=%.1f verify_bad=%llu",
          vg_fast/f,vg_visit/f,vg_memo/f,vg_img/f,ev/f,rep/f,vol/f,rc/f,vis/f,q/f,inl/f,fa/f,
-         (unsigned long long)rb,(unsigned long long)bo,int(bev::erase_on()),(unsigned long long)ee,(unsigned long long)er,(unsigned long long)ei,(unsigned long long)ec,(unsigned long long)ef);}
+         (unsigned long long)rb,(unsigned long long)bo,int(bev::erase_on()),(unsigned long long)ee,(unsigned long long)er,(unsigned long long)ei,(unsigned long long)ec,(unsigned long long)ef,dup/f,same/f,car/f,(unsigned long long)b::ev_once_bad);}
 #else
     if(vg_fast||vg_visit||vg_memo||vg_img)xbg_logf("NVN PERF texstream-check per_frame vgen_revalidations mirror_fast=%.1f mirror_visit=%.1f memo=%.1f imgcache=%.1f",vg_fast/f,vg_visit/f,vg_memo/f,vg_img/f);
 #endif
@@ -7131,6 +7133,21 @@ uint32_t slot(const Shader &s,uint32_t binding){
     const uint32_t n=slot_name.size()<SLOTS?uint32_t(slot_name.size()):0;if(n)slot_name.push_back({s.key,binding});slot_of.emplace(k,n);return n;}
 // The 32-byte block bound at the binding: a per-submission stream allocation (a set holding one is never persistent, desc_memo_nopersist).
 Buffer block(VkDeviceAddress base,uint64_t limit_bytes,uint32_t sl){XbgBdaPointerBlock pb{};pb.base=base;pb.oob=scratch_dev+uint64_t(sl)*SLOT_BYTES;pb.limit_words=uint32_t(std::min<uint64_t>(limit_bytes/4,0xffffffffu));pb.slot=sl;++blocks;return stream_buffer(sizeof pb,&pb,sizeof pb);}
+// [ETERNAL nrec6] DM_GFX_BDA_MEMO (default 0, boot): a READ-ONLY direct binding's pointer block comes from a permanent cache keyed by its contents (base, limit,
+// slot; static arena, at most 65536 blocks) instead of a per-draw stream copy, and the descriptor memo may keep the set across slots (it was never persistent:
+// every BDA draw rebuilt its descriptors, NVN PERF desc_ns_per_frame build 2.7 -> 23.8 ms in fast5). A memo hit re-runs decide() for each such binding (the key
+// already holds its UBO-read range): still direct with the same limit -> the hit stands (the chunk is pinned / view-stamped as on a build), else the entry is
+// rebuilt. Written and fallback bindings keep per-draw blocks (their sets stay frame-local). NVN PERF bda ... memo_blocks= memo_rechecks= memo_stale=.
+int memo_mode=-1;uint64_t memo_blocks=0,memo_rechecks=0,memo_stale=0;
+bool memo_on(){if(memo_mode<0){const char *e=getenv("DM_GFX_BDA_MEMO");memo_mode=e && atoi(e)>0?1:0;if(memo_mode)xbg_logf("NVN DM_GFX_BDA_MEMO=1: read-only direct pointer blocks cached by contents; their descriptor sets may persist (re-checked on every hit)");}return memo_mode>0;}
+struct BKey{VkDeviceAddress base;uint32_t limit,slot;bool operator==(const BKey &o)const{return base==o.base && limit==o.limit && slot==o.slot;}};
+struct BKeyHash{size_t operator()(const BKey &k)const{return size_t((k.base*1099511628211ull)^(uint64_t(k.limit)<<20)^k.slot);}};
+std::unordered_map<BKey,Buffer,BKeyHash> bcache;
+const Buffer *block_static(VkDeviceAddress base,uint64_t limit_bytes,uint32_t sl){
+    BKey k{base,uint32_t(std::min<uint64_t>(limit_bytes/4,0xffffffffu)),sl};auto f=bcache.find(k);if(f!=bcache.end()){++blocks;return &f->second;}
+    if(bcache.size()>=65536)return nullptr;Buffer b=static_arena.alloc(256);if(b.offset%std::max<VkDeviceSize>(properties.limits.minStorageBufferOffsetAlignment,1))return nullptr;
+    XbgBdaPointerBlock pb{};pb.base=base;pb.oob=scratch_dev+uint64_t(sl)*SLOT_BYTES;pb.limit_words=k.limit;pb.slot=sl;memcpy(b.mapped,&pb,sizeof pb);b.flush();b.size=sizeof pb;++memo_blocks;++blocks;
+    return &bcache.emplace(k,b).first->second;}
 struct Plan{unsigned st;uint32_t binding;NVNbufferRange r;zc::Chunk *chunk;uint64_t foot,limit;bool direct,written;};std::vector<Plan> plan;
 Plan *find_plan(unsigned st,uint32_t binding){for(auto &p:plan)if(p.st==st && p.binding==binding)return &p;return nullptr;}
 // [ETERNAL zcfix] size rule and the virtual-pool limit. ubo_storage's size is a guess: "ubo-size" takes word+2, which in id Tech 7's CB5 pointer
@@ -7185,9 +7202,9 @@ void decide(Plan &p){
 Buffer guest_view(const Plan &p){Buffer v{};v.buffer=p.chunk->backing->buffer;v.memory=p.chunk->backing->memory;v.offset=p.r.address-p.chunk->lo;v.size=size_t(p.foot);v.mapped=reinterpret_cast<void*>(uintptr_t(p.r.address));v.coherent=true;zc::pin(p.chunk->backing,recording_slot());zc::stamp_view(p.chunk,v.offset,p.foot);   /* [ETERNAL zc31] a GPU access in flight */return v;}
 void report(double f){if(!on())return;
     if(check<0)check=int(ctl_num("DM_GFX_BDA_CHECK",0)!=0);if(check>0){xbg_logf("NVN PERF bda-check per_frame seen=%.1f has=%.1f missing=%.1f (sparse_dev=%d)",chk_seen/f,chk_has/f,chk_missing/f,int(sparse_dev()));chk_seen=chk_has=chk_missing=0;}   // [ETERNAL nrec]
-    xbg_logf("NVN PERF bda direct=%.1f (written %.1f) fallback=%.1f (no-range %.1f no-chunk %.1f no-address %.1f sticky %.1f pending %.1f unaligned %.1f vunbound %.1f excluded %.1f) blocks=%.1f widened=%.1f vclamped=%.1f per frame; shaders=%llu bindings converted=%llu kept=%llu",
-        direct/f,direct_written/f,fallback/f,fb_why[0]/f,fb_why[1]/f,fb_why[2]/f,fb_why[3]/f,fb_why[4]/f,fb_why[5]/f,fb_why[6]/f,fb_why[7]/f,blocks/f,widened/f,vclamped/f,(unsigned long long)shaders.load(),(unsigned long long)bindings_converted.load(),(unsigned long long)bindings_kept.load());
-    direct=direct_written=fallback=blocks=widened=vclamped=0;memset(fb_why,0,sizeof fb_why);
+    xbg_logf("NVN PERF bda direct=%.1f (written %.1f) fallback=%.1f (no-range %.1f no-chunk %.1f no-address %.1f sticky %.1f pending %.1f unaligned %.1f vunbound %.1f excluded %.1f) blocks=%.1f widened=%.1f vclamped=%.1f memo_blocks=%llu memo_rechecks=%.1f memo_stale=%.1f per frame; shaders=%llu bindings converted=%llu kept=%llu",
+        direct/f,direct_written/f,fallback/f,fb_why[0]/f,fb_why[1]/f,fb_why[2]/f,fb_why[3]/f,fb_why[4]/f,fb_why[5]/f,fb_why[6]/f,fb_why[7]/f,blocks/f,widened/f,vclamped/f,(unsigned long long)memo_blocks,memo_rechecks/f,memo_stale/f,(unsigned long long)shaders.load(),(unsigned long long)bindings_converted.load(),(unsigned long long)bindings_kept.load());
+    direct=direct_written=fallback=blocks=widened=vclamped=0;memo_rechecks=memo_stale=0;memset(fb_why,0,sizeof fb_why);
     if(guard>=2 && scratch.mapped){char line[1400];int at=snprintf(line,sizeof line,"NVN PERF bda oob (accesses past limit_words, per shader/binding since the last line):");unsigned shown=0,more=0;
         for(uint32_t s=0;s<slot_name.size();s++){volatile uint32_t *cnt=reinterpret_cast<volatile uint32_t*>(static_cast<uint8_t*>(scratch.mapped)+size_t(s)*SLOT_BYTES+XBG_BDA_OOB_COUNT_OFFSET);const uint32_t v=*cnt;if(!v)continue;*cnt=0;
             if(at<int(sizeof line)-96){at+=snprintf(line+at,sizeof line-at," %s/b%u=%u",slot_name[s].first.c_str(),slot_name[s].second,v);++shown;}else ++more;}
@@ -7600,7 +7617,8 @@ struct DescMemo{const LayoutEntry *entry;VkDescriptorSet set;VkPipelineLayout pi
 bool persistent=false;std::vector<std::pair<uint64_t,const void*>> tex_ids;struct Stor{uint64_t base,bytes;VkBuffer buffer;VkDeviceSize offset;};std::vector<Stor> stor;
     struct Texel{const RegisteredTexture *record;uint64_t revision,base,bytes,gen;uint32_t format;};std::vector<Texel> texel;uint64_t checked_gen=0;size_t reserve=0;uint64_t vgen=0;
     struct VF{DescMemo *v=nullptr;uint64_t egen=0,h=0;};VF vf[2];uint8_t vf_next=0;   // [P5] DM_GFX_DESC_FAST 1: variants of this (base) entry by dynamic-buffer signature (h), valid while no entry of the slot's memo was erased (egen)
-    std::vector<DescEntry> payload;uint64_t psig=0;bool pay_ok=false;FcTok fct;};   // [P5] DM_GFX_DESC_FAST 2: the build's template payload (write order) and its signature hash   // vgen: DM_GFX_DESC_REUSE variant, desc_stream_gen+1 when stored; checked_gen: memo_check_gen at its last passed image checks   // texel: resident uniform texel buffers (texel_acquire)
+    std::vector<DescEntry> payload;uint64_t psig=0;bool pay_ok=false;FcTok fct;
+    struct Bda{uint8_t st;uint32_t binding;NVNbufferRange r;uint64_t limit;};std::vector<Bda> bda;};   // [ETERNAL nrec6] DM_GFX_BDA_MEMO: read-only direct pointer blocks of the set (re-decided on a hit)   // [P5] DM_GFX_DESC_FAST 2: the build's template payload (write order) and its signature hash   // vgen: DM_GFX_DESC_REUSE variant, desc_stream_gen+1 when stored; checked_gen: memo_check_gen at its last passed image checks   // texel: resident uniform texel buffers (texel_acquire)
 struct DynUbo{uint64_t order,address;size_t copy;};
 // Cross-frame memo (Claude C147): the memo lives per frame slot and survives submits. An entry is persistent when its set
 // holds no per-frame snapshot except dynamic uniform buffers (re-snapshotted on every hit, only the offset moves) and the
@@ -7720,6 +7738,7 @@ int memo_bindless_on=-1;bool memo_bindless(){
 }
 int memo_simg_on=-1;uint64_t memo_simg_hits=0;   // [perf3] DM_GFX_MEMO_SIMG (default 0): memoize sets with storage images
 inline bool memo_simg(){if(memo_simg_on<0){const char *e=getenv("DM_GFX_MEMO_SIMG");memo_simg_on=e?atoi(e)!=0:1;   /* default on since 28.10: heavy scenes 27.5 -> 34.8 fps with GS_PASSTHRU */xbg_logf("NVN descriptor memo of storage-image sets DM_GFX_MEMO_SIMG=%d",memo_simg_on);}return memo_simg_on>0;}
+std::vector<DescMemo::Bda> desc_memo_bda;   /* [ETERNAL nrec6] */
 std::vector<DescMemo::Texel> desc_memo_texel;bool desc_memo_texel_fail=false,desc_memo_unstable=false,desc_memo_nopersist=false;   // [ETERNAL] unstable: the build used a result a later registration can change; nopersist: the set holds a per-frame zero buffer
 void descriptors_build(Descriptors &out,Commands &commands,bool compute,uint32_t smask=0x3f);   // smask: [ETERNAL stagesets2] the stages to build (mode 3: the others keep their memoized sets)
 // [ETERNAL] Same-draw feedback: a draw sampling a subresource that it also writes as an attachment (capture: 10 D16 atlas copies,
@@ -8285,7 +8304,9 @@ const Conf &conf(){
         // instead of a blank surface, as the Switch never shows a referenced texture missing).
         long long def_mb=768,def_scan=192,def_sub=24,def_sub_mb=48;
         {long long kb=0;if(FILE *m=fopen("/proc/meminfo","r")){char ln[128];while(fgets(ln,sizeof ln,m))if(sscanf(ln,"MemTotal: %lld kB",&kb)==1)break;fclose(m);}
-         if(kb>=11ll<<20){def_mb=2048;def_scan=1280;def_sub=1024;def_sub_mb=1024;}else if(kb>=7ll<<20){def_mb=1024;def_scan=512;def_sub=96;def_sub_mb=192;}}
+         // [ETERNAL cmp16] >= 11 GB was 2048 / 1280: moving in the 6000-draw area kept scan-only at the 1280 cap (owned 1480 of 2048), every ~10 s a scan
+         // request was refused and its id sampled the null texture for a submission (owner: "pieces of textures turn white for a moment while moving")
+         if(kb>=11ll<<20){def_mb=3072;def_scan=2304;def_sub=1024;def_sub_mb=1024;}else if(kb>=7ll<<20){def_mb=1024;def_scan=512;def_sub=96;def_sub_mb=192;}}
         c.budget=std::max<long long>(num("DM_GFX_BINDLESS_MB",def_mb),16)<<20;c.scan_budget=std::max<long long>(num("DM_GFX_BINDLESS_SCAN_MB",def_scan),0)<<20;
         if(c.scan_budget>c.budget)c.scan_budget=c.budget;
         c.sub_images=uint32_t(std::max<long long>(num("DM_GFX_BINDLESS_PER_SUB",def_sub),1));c.sub_bytes=std::max<long long>(num("DM_GFX_BINDLESS_PER_SUB_MB",def_sub_mb),1)<<20;
@@ -8327,11 +8348,12 @@ uint64_t eval_stale=0,scan_forgot=0,req_ns_total=0,scan_words_total=0;   // req_
 // DM_GFX_SCAN_EVICT_EVERY submissions); before, scan-only images filled the scan budget in the first minute and were never evicted.
 int res_fast(){static const int v=[]{const char *e=getenv("DM_GFX_RESIDENCY_FAST");int v=e && *e?atoi(e):1;xbg_logf("NVN DM_GFX_RESIDENCY_FAST=%d (owned walk / scan re-asks / second sync per draw; 2 = verify)",v);return v;}();return v;}
 bool scan_evict_on(){static const bool v=[]{const char *e=getenv("DM_GFX_SCAN_EVICT");const bool v=!(e && *e=='0');xbg_logf("NVN DM_GFX_SCAN_EVICT=%d (LRU eviction of stale scan-only images when scan requests are refused)",int(v));return v;}();return v;}
-struct EvictConf{uint64_t age,every;int64_t bytes;};
+struct EvictConf{uint64_t age,every;int64_t bytes,margin;};
 const EvictConf &evict_conf(){static const EvictConf c=[]{auto num=[](const char *n,long long d){const char *e=getenv(n);return e && *e?strtoll(e,nullptr,0):d;};
-    EvictConf c{uint64_t(std::max<long long>(num("DM_GFX_SCAN_EVICT_AGE",600),2)),uint64_t(std::max<long long>(num("DM_GFX_SCAN_EVICT_EVERY",32),1)),std::max<long long>(num("DM_GFX_SCAN_EVICT_MB",64),1)<<20};
-    xbg_logf("NVN scan evict: age %llu submissions, one round per %llu, %lld MB per round",(unsigned long long)c.age,(unsigned long long)c.every,(long long)(c.bytes>>20));return c;}();return c;}
-struct RFast{uint64_t walk_skipped=0,walks=0,scan_skipped=0,sync_skipped=0,sync_runs=0,verify_bad=0,evict_rounds=0,evict_none=0,refused=0;}rf;
+    EvictConf c{uint64_t(std::max<long long>(num("DM_GFX_SCAN_EVICT_AGE",600),2)),uint64_t(std::max<long long>(num("DM_GFX_SCAN_EVICT_EVERY",32),1)),std::max<long long>(num("DM_GFX_SCAN_EVICT_MB",64),1)<<20,
+        std::max<long long>(num("DM_GFX_SCAN_EVICT_MARGIN_MB",256),0)<<20};   // [ETERNAL cmp16] evict ahead once scan-only is within this of the scan budget (0 = only after a refusal, the old way)
+    xbg_logf("NVN scan evict: age %llu submissions, one round per %llu, %lld MB per round, ahead within %lld MB of the scan budget",(unsigned long long)c.age,(unsigned long long)c.every,(long long)(c.bytes>>20),(long long)(c.margin>>20));return c;}();return c;}
+struct RFast{uint64_t walk_skipped=0,walks=0,scan_skipped=0,sync_skipped=0,sync_runs=0,verify_bad=0,evict_rounds=0,evict_none=0,refused=0,evict_ahead=0;}rf;
 std::vector<uint64_t> scan_ok,scan_would;   // per id: res_gen() at which its scan request was settled (0: ask)
 const void *res_tt=nullptr;int32_t res_n=0;   // the registration table / size the current sync looks ids up in
 uint64_t res_gen(){uint64_t h=(tex_reg_gen+1)*0x9E3779B97F4A7C15ull;h=(h^live_gen)*0x100000001B3ull;h=(h^images_epoch)*0x100000001B3ull;h=(h^uint64_t(uintptr_t(res_tt)))*0x100000001B3ull;h=(h^uint64_t(uint32_t(res_n)))*0x100000001B3ull;return h|1;}
@@ -8431,8 +8453,11 @@ uint64_t owned_checked_epoch=0;   // images_epoch at the last owned check: no im
 // for the scan budget (note_refused): the guesses of an earlier area give way to the current one. Only images the last two
 // submissions did not touch (slot_use); the image is retired with the recording slot (evict) so a submission in flight keeps it.
 void scan_lru_evict(){
-    if(!scan_pressure || slot_serial<scan_evict_next || !scan_evict_on() || scan_stamp.size()!=POOL)return;
-    const EvictConf &ec=evict_conf();scan_pressure=false;scan_evict_next=slot_serial+ec.every;++rf.evict_rounds;
+    // [ETERNAL cmp16] ahead: scan-only within DM_GFX_SCAN_EVICT_MARGIN_MB of the scan budget counts as pressure, so the stale guesses go at this
+    // safe point (the first sync of a submission) before a request has to be refused (a refused id samples the null texture for a submission).
+    const bool ahead=!scan_pressure && evict_conf().margin>0 && owned_scan_bytes+evict_conf().margin>conf().scan_budget;
+    if(!(scan_pressure || ahead) || slot_serial<scan_evict_next || !scan_evict_on() || scan_stamp.size()!=POOL)return;
+    const EvictConf &ec=evict_conf();scan_pressure=false;scan_evict_next=slot_serial+ec.every;++rf.evict_rounds;if(ahead)++rf.evict_ahead;
     std::vector<std::pair<uint64_t,uint64_t>> victims;
     for(auto &e:owned){const Owned &o=e.second;if(o.last_exact || o.im->gpu_written || o.im->slot_use+2>slot_serial)continue;
         uint64_t last=o.last_use;for(uint32_t id:o.ids)if(id<POOL)last=std::max(last,std::max(scan_stamp[id],exact_stamp[id]));   // asked for since (scan_table stamps without serving)
@@ -8442,8 +8467,8 @@ void scan_lru_evict(){
     for(auto &v:victims){if(freed>=ec.bytes)break;auto it=owned.find(v.second);if(it==owned.end())continue;
         freed+=it->second.bytes;++n;evict(v.second,it->second);owned.erase(it);}
     if(!n){++rf.evict_none;if(rf.evict_none<=4)xbg_logf("NVN scan evict sub=%llu: scan requests refused but no scan-only image is stale (%zu candidates younger than %llu submissions; scan-only %.1f MB)",(unsigned long long)slot_serial,owned.size(),(unsigned long long)ec.age,owned_scan_bytes/1048576.0);return;}
-    if(rf.evict_rounds<=16 || (rf.evict_rounds&63)==0)xbg_logf("NVN scan evict sub=%llu: evicted %zu scan-only images %.1f MB (%zu stale; oldest asked %llu submissions ago); scan-only %.1f -> %.1f MB",
-        (unsigned long long)slot_serial,n,freed/1048576.0,victims.size(),(unsigned long long)(slot_serial-victims.front().first),scan_before/1048576.0,owned_scan_bytes/1048576.0);
+    if(rf.evict_rounds<=16 || (rf.evict_rounds&63)==0)xbg_logf("NVN scan evict sub=%llu: %s evicted %zu scan-only images %.1f MB (%zu stale; oldest asked %llu submissions ago); scan-only %.1f -> %.1f MB (rounds %llu, ahead %llu, refused requests %llu)",
+        (unsigned long long)slot_serial,ahead?"ahead:":"after a refusal:",n,freed/1048576.0,victims.size(),(unsigned long long)(slot_serial-victims.front().first),scan_before/1048576.0,owned_scan_bytes/1048576.0,(unsigned long long)rf.evict_rounds,(unsigned long long)rf.evict_ahead,(unsigned long long)rf.refused);
 }
 void begin_submission(){
     int64_t scan_only=0;const bool recheck=owned_checked_epoch!=images_epoch;const uint64_t epoch0=images_epoch;owned_checked_epoch=images_epoch;
@@ -8498,6 +8523,7 @@ void sync_impl(VkCommandBuffer cmd,bool compute,bool stamp_hit);
 // [ETERNAL] bindless-events: counters (logged with the sync line) and the drain of the tracker's write events into bev::log.
 uint64_t rc_inline=0;   // [ETERNAL] tracked ids answered by the tracker inside the quiet check (DM_GFX_BINDLESS_RECHECK_INLINE), NVN PERF texstream-check
 uint64_t ev_erase_ids=0,ev_erase_replays=0,ev_erase_fallbacks=0,ev_erase_caught=0;   // [ETERNAL] erase log replay (bev::erase_on): ids re-visited, replays, mirrors that fell behind the log, epochs accepted without a rebuild
+uint64_t ev_dup=0,ev_same=0,ev_carried=0,ev_once_bad=0,ev_fat=0,ev_pass_serial=0;   // [ETERNAL] bindless-events once (DM_GFX_BINDLESS_EV_ONCE): log copies of an image skipped in a pass, ids skipped as the same texture, images handed to the next drain, verify mismatches, replays of images with >= 256 ids
 uint64_t ev_passes=0,ev_rebuilds=0,ev_why[7]={},ev_events=0,ev_images=0,ev_replay=0,ev_vol=0,ev_volq=0,ev_drain_ns=0,ev_unknown=0,rc_ns=0,rc_passes=0,rc_examined=0,rc_visited=0,ev_cov_fail[3]={},ev_backoffs=0;
 void ev_drain(){
     if(bev::epoch!=images_epoch){if(!bev::erase_on()){bev::base+=bev::log.size();bev::log.clear();bev::carry.clear();}bev::epoch=images_epoch;}   // an erased Image would dangle: every mirror rebuilds (its epoch differs); with the erase log the pointer left at the erase
@@ -8756,10 +8782,35 @@ void sync_impl(VkCommandBuffer cmd,bool compute,bool stamp_hit){
                     if(ok){evt=true;replayed=true;++ev_passes;
                         // get_image does nothing for an image already checked in this submission (checked_submission): its event would be consumed
                         // unseen (the old scan looked again a frame later, the log does not) - hand those to the next drain
-                        for(uint64_t c=m.ev_cur;c<bev::base+bev::log.size();c++){Image *const im=bev::log[size_t(c-bev::base)];if(im->checked_submission==stats.submissions)bev::carry.push_back(im);}
-                        for(uint64_t c=m.ev_cur;c<bev::base+bev::log.size();c++){if(c<bev::base)break;const Image *im=bev::log[size_t(c-bev::base)];auto f=m.cov.find(im);if(f==m.cov.end())continue;
+                        for(uint64_t c=m.ev_cur;c<bev::base+bev::log.size();c++){Image *const im=bev::log[size_t(c-bev::base)];if(im->checked_submission==stats.submissions){bev::carry.push_back(im);++ev_carried;}}
+                        // [ETERNAL] bindless-events once (DM_GFX_BINDLESS_EV_ONCE, default 1; 0 = as before; 2 = verify: the skipped looks are made anyway and
+                        // counted when one changes its entry). While moving in a level ~10-15 images a pass were named with ~2000-3500 ids each
+                        // (fast10-run-ts1: `replayed` 100k a frame against ~150 standing): every drain since this mirror's last pass appends a written
+                        // image again (3 copies a pass), and each copy looked at every id the image is registered under (find_image + get_image +
+                        // reclass each): 15-18 ms of the translation thread per frame. Now (a) an image is replayed once per pass, and (b) after the
+                        // first id's look left the image as it was (same Image, view generation, GENERAL layout, still covered), the other ids
+                        // registered with the same texture serial whose entries are current are not looked at: that look would only repeat
+                        // get_image's "checked in this submission" early-out. A changed registration has its own log (reg_ids, below).
+                        static const int ev_once=[]{const char *e=getenv("DM_GFX_BINDLESS_EV_ONCE");const int v=e?atoi(e):1;xbg_logf("NVN bindless events once=%d (DM_GFX_BINDLESS_EV_ONCE: 0 every log copy and id, 1 an image once per pass + same-texture ids skipped, 2 verify)",v);return v;}();
+                        const uint64_t pass_id=++ev_pass_serial;
+                        for(uint64_t c=m.ev_cur;c<bev::base+bev::log.size();c++){if(c<bev::base)break;Image *const im=bev::log[size_t(c-bev::base)];auto f=m.cov.find(im);if(f==m.cov.end())continue;
+                            if(ev_once){if(im->ev_pass==pass_id){++ev_dup;continue;}im->ev_pass=pass_id;}
                             const std::vector<uint32_t> ids=f->second;   // a copy: the look at an id can move it to another image
-                            for(uint32_t id:ids){if(m.cov_im[id]!=im)continue;const RegisteredTexture *rec=m.tex[0][id].record?m.tex[0][id].record:m.tex[1][id].record;visit(id,rec?rec:lookup(id));track(id);++ev_replay;}}
+                            bool same=false;uint64_t same_serial=0;uint32_t same_vgen=0;size_t skipped=0;
+                            for(uint32_t id:ids){if(m.cov_im[id]!=im)continue;
+                                if(same){const TexEntry &e=m.tex[m.tex[0][id].im?0:1][id],&o=m.tex[m.tex[0][id].im?1:0][id];
+                                    if(e.im==im && !o.im && !o.record && e.serial==same_serial && e.vgen==same_vgen && e.record && e.revision==e.record->revision && e.record->texture.serial==same_serial && e.gen==live_gen && e.pgen==pool_gen_now){
+                                        ++ev_same;++skipped;if(ev_once!=2)continue;
+                                        const VkImageView v0=e.view;const RegisteredTexture *const r0=e.record;visit(id,r0);track(id);
+                                        const TexEntry &e2=m.tex[m.tex[0][id].im?0:1][id];
+                                        if(m.cov_im[id]!=im || e2.im!=im || e2.view!=v0 || e2.record!=r0){if(++ev_once_bad<=8)xbg_logf("NVN bindless events once verify: the skipped look at id %u changed its entry (image %d view %d record %d covered %d), serial %llx",id,int(e2.im!=im),int(e2.view!=v0),int(e2.record!=r0),int(m.cov_im[id]==im),(unsigned long long)same_serial);}
+                                        continue;}}
+                                const RegisteredTexture *rec=m.tex[0][id].record?m.tex[0][id].record:m.tex[1][id].record;visit(id,rec?rec:lookup(id));track(id);++ev_replay;
+                                if(ev_once && !same && m.cov_im[id]==im){const TexEntry &e=m.tex[m.tex[0][id].im?0:1][id];
+                                    if(e.im==im && im->layout==VK_IMAGE_LAYOUT_GENERAL && e.vgen==im->view_gen && find_image(e.serial)==im){same=true;same_serial=e.serial;same_vgen=e.vgen;}}}
+                            if(ids.size()>=256 && (++ev_fat<=12 || (ev_fat&4095)==0))
+                                xbg_logf("NVN bindless events fat image #%llu: %zu ids in this mirror (%zu skipped as the same texture, serial %llx), %ux%u levels %u layers %u vkfmt %d, source %p + %llu bytes, sparse %d tracked %d gpu_written %d uploaded %d, checked in this submission %d, log copies skipped %llu, carried %llu",
+                                    (unsigned long long)ev_fat,ids.size(),skipped,(unsigned long long)same_serial,im->width,im->height,im->levels,im->layers,int(im->create.format),(const void*)im->source.mem,(unsigned long long)im->source.L.size,int(im->sparse),int(im->dirty_stamp!=0),int(im->gpu_written),int(im->uploaded),int(im->checked_submission==stats.submissions),(unsigned long long)ev_dup,(unsigned long long)ev_carried);}
                         m.ev_cur=bev::base+bev::log.size();
                         // volatile ids: untracked images are hashed only every 16th submission by get_image (staggered by serial): skip the other looks too
                         auto quiet_v=[&](uint32_t id){if(quiet(id))return true;
@@ -9170,6 +9221,8 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
                 if(same && m.persistent)for(auto &st:m.stor){snap_site=3;Buffer b=snapshot(st.base,st.bytes,properties.limits.minStorageBufferOffsetAlignment);snap_site=0;
                     if(DESC_ABANDON(out))return;   // [ETERNAL] the snapshot's cpu_access submitted
                     if(b.buffer!=st.buffer || b.offset!=st.offset){same=false;cause=b.buffer!=st.buffer?6:7;break;}}
+                if(same)for(auto &x:m.bda){++bda::memo_rechecks;bda::Plan p{x.st,x.binding,x.r,nullptr,0,0,false,false};bda::decide(p);   // [ETERNAL nrec6] DM_GFX_BDA_MEMO
+                    if(!p.direct || p.limit!=x.limit){++bda::memo_stale;same=false;cause=6;break;}++bda::direct;(void)bda::guest_view(p);}
                 if(same && fb_on())for(auto &ti:m.images)if(!ti.storage && fb_written(*ti.second,0,~0u,0,~0u)){same=false;cause=8;break;}   // [ETERNAL] feedback: rebuild (fb_snapshot)
                 if(clone && !same){clone=false;cause=dyn_cause;++descfast::clone_failed;}   // [P5] a record check failed: rebuilt as before (counted as the dynamic stale it was)
                 DF_PH(5);
@@ -9215,7 +9268,7 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
 #endif
     }
     desc_ns[0]+=perf_clock()-tm0;
-    desc_memo_images.clear();desc_memo_dyn.clear();desc_memo_texel.clear();desc_memo_texel_fail=false;desc_memo_unstable=desc_memo_nopersist=false;desc_memo_recording=ok;descfast::pay_ok=false;dfc.kind=1;
+    desc_memo_images.clear();desc_memo_dyn.clear();desc_memo_texel.clear();desc_memo_bda.clear();desc_memo_texel_fail=false;desc_memo_unstable=desc_memo_nopersist=false;desc_memo_recording=ok;descfast::pay_ok=false;dfc.kind=1;
     {uint64_t tb=perf_clock();descriptors_build(out,commands,compute,smask);desc_ns[4]+=perf_clock()-tb;}
     desc_memo_recording=false;
     if(DESC_ABANDON(out))return;   // [ETERNAL] the build was abandoned (or submitted after its last check): no memo entry from it
@@ -9227,7 +9280,7 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
     if(ok && !(out.written.empty() && out.buffer_views.empty() && (out.set || out.push) && out.dynamic_offsets.size()==desc_memo_dyn.size()))++desc_memo_why[4];
     if(ok && out.written.empty() && out.buffer_views.empty() && (out.set || out.push) && out.dynamic_offsets.size()==desc_memo_dyn.size()){++desc_memo_misses;   // push: [P5] DM_GFX_PUSH_DESC
         std::sort(desc_memo_dyn.begin(),desc_memo_dyn.end(),[](const DescMemo::Dyn &a,const DescMemo::Dyn &b){return a.order<b.order;});
-        DescMemo dm{out.entry,out.set,out.pipeline_layout,out.dynamic_offsets,desc_memo_images,desc_memo_dyn};dm.texel=desc_memo_texel;
+        DescMemo dm{out.entry,out.set,out.pipeline_layout,out.dynamic_offsets,desc_memo_images,desc_memo_dyn};dm.texel=desc_memo_texel;dm.bda=desc_memo_bda;
         if(descfast::pay_ok){dm.payload.swap(descfast::payload);dm.psig=descfast::psig;dm.pay_ok=true;descfast::pay_ok=false;}   // [P5] VCLONE
         if(out.push){dm.payload=out.payload;dm.pay_ok=true;}   // [P5] DM_GFX_PUSH_DESC: what a hit pushes (its dynamic buffers re-resolved)
         {size_t elements=0;for(unsigned st=0;st<5;st++)if(state.shader[st])for(auto &b:state.shader[st]->bindings)elements+=b.count;dm.reserve=elements*2+40;}
@@ -9390,9 +9443,11 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute,uint32_t
                 // resolves the copy, and the block points at that copy instead (after the abandon check).
                 const bda::Plan *bp=from_ubo && bda::on() && shader.bda_has(b.binding)?bda::find_plan(st,b.binding):nullptr;
                 if(bp && !bp->direct && bp->r.address==ubo_ssbo.address)ubo_ssbo=bp->r;   // [ETERNAL zcfix] the range loop 1 merged (a widened read-only copy)
-                if(bp && bp->direct){const bool w=shader.storage_writes.count(b.binding)!=0;desc_memo_nopersist=true;++bda::direct;
+                if(bp && bp->direct){const bool w=shader.storage_writes.count(b.binding)!=0;++bda::direct;
                     const VkDeviceAddress base=bp->chunk->backing->dev+(bp->r.address-bp->chunk->lo);
-                    buffer=out.keep(bda::block(base,bp->limit,bda::slot(shader,b.binding)));buffer_offset=0;n=sizeof(XbgBdaPointerBlock);data=reinterpret_cast<void*>(uintptr_t(bp->r.address));copy=size_t(bp->foot);
+                    const Buffer *sb=!w && bda::memo_on()?bda::block_static(base,bp->limit,bda::slot(shader,b.binding)):nullptr;   // [ETERNAL nrec6] DM_GFX_BDA_MEMO
+                    if(sb){desc_memo_bda.push_back({uint8_t(st),b.binding,bp->r,bp->limit});buffer=out.keep(*sb);}else{desc_memo_nopersist=true;
+                    buffer=out.keep(bda::block(base,bp->limit,bda::slot(shader,b.binding)));}buffer_offset=0;n=sizeof(XbgBdaPointerBlock);data=reinterpret_cast<void*>(uintptr_t(bp->r.address));copy=size_t(bp->foot);
                     if(w){++bda::direct_written;Buffer *gv=out.keep(bda::guest_view(*bp));out.storage.push_back({{bp->r.address,bp->foot},gv});out.written.push_back({{bp->r.address,bp->foot},gv});}
                     else (void)bda::guest_view(*bp);}   // pins the chunk for this submission
                 else
