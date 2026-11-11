@@ -41,11 +41,15 @@ static const char *const fb_names[F_N] = { "global", "age", "gen", "shader", "sl
 //      slot / oob from the recipe) into its data ring. At the submit the words are read again as the old path reads them (ubo_word: overlay, then guest memory;
 //      fallback ptr) and bda::decide runs for every distinct pointer of the run (sticky / cooling / pending / virtual-page rules: fallback bda unless it is
 //      direct with the same base and limit). Needs DM_GFX_BDA_WIDEN > 0 and no DM_GFX_BDA_LIMIT=cap (then the decision does not depend on the guessed size).
+//  2 = indexed draws whose culling geometry shader draw() drops (DM_GFX_GSCULL_BYPASS 4: the depth pre-pass, ~3600 of ~5800 draws at the heavy spot). The recorder's
+//      State holds the GS; draw() publishes the recipe of the GS-less draw under a key WITH the GS (the drop is unconditional for that key: bypass mode, a culling
+//      GS, indexed, no fragment shader or mode >= 3), so a recipe found for a State with a GS means "this draw runs without it". Not with the record map
+//      (bypass modes 1-3) or DM_GFX_PREPASS_CULL. NVN PERF prepass counts the native ones too (not its prepass_vi list).
 std::atomic<int> ops_mask{0}; uint64_t ops_ctl = ~0ull; uint64_t v_unread = 0;
 inline bool op_on(int bit) { return (ops_mask.load(std::memory_order_relaxed) & bit) != 0; }
 std::atomic<uint64_t> r_handles{0}, r_ns{0}, r_draws{0}, r_native{0}, r_runs{0}, r_def[D_N] = {}, r_thread_ns[8] = {};
 uint64_t v_copied = 0, s_runs = 0, s_draws = 0, s_fb[F_N] = {}, s_fb_draws = 0, s_ns = 0, s_blocks = 0, v_checks = 0, v_bad = 0, v_bad_total = 0, pub_new = 0, pub_n = 0;
-uint64_t s_skip_runs = 0, s_skip_draws = 0, s_cond_runs = 0, v_runs = 0, s_global[16] = {};   // skip: runs the render-enable condition left out (the host's predicate); cond: runs executed under a condition; v_runs: verify runs compared; s_global: which global switch refused
+uint64_t s_skip_runs = 0, s_skip_draws = 0, s_cond_runs = 0, v_runs = 0, s_global[17] = {};   // skip: runs the render-enable condition left out (the host's predicate); cond: runs executed under a condition; v_runs: verify runs compared; s_global: which global switch refused
 bool init_done = false; PFN_vkCmdExecuteCommands p_exec = nullptr;   // not in the trampoline table (android/vk_tramp_names.h): from the device
 bool prereq(const char *&why) {
     if (!(&dm_vk_nested && dm_vk_nested > 0)) { why = "no VK_EXT_nested_command_buffer (DM_GFX_NREC>0 must be in the env at boot)"; return false; }
@@ -87,14 +91,14 @@ constexpr size_t FIX0 = offsetof(State, attrib), FIX1 = offsetof(State, viewport
 struct RKey { const Shader *sh[5]; int32_t prim, itype; uint8_t rt[sizeof(p_set_rt)]; uint8_t fixed[FIX1 - FIX0], stencil[ST1 - ST0], tail[TL1 - TL0]; };
 struct RKeyHash { size_t operator()(const RKey &k) const { const uint64_t *w = reinterpret_cast<const uint64_t*>(&k); uint64_t h = 1469598103934665603ull; const size_t n = sizeof k / 8; for (size_t i = 0; i < n; i++) h = (h ^ w[i]) * 1099511628211ull; return size_t(h ^ (h >> 29)); } };
 struct RKeyEq { bool operator()(const RKey &a, const RKey &b) const { return !memcmp(&a, &b, sizeof a); } };
-void key_of(RKey &k, const State &s, int prim, int itype) { memset(&k, 0, sizeof k); for (unsigned i = 0; i < 5; i++) k.sh[i] = s.shader[i]; k.prim = prim; k.itype = itype;
+void key_of(RKey &k, const State &s, int prim, int itype, const Shader *gs = nullptr) { memset(&k, 0, sizeof k); for (unsigned i = 0; i < 5; i++) k.sh[i] = s.shader[i]; if (gs) k.sh[3] = gs;   /* gs: the GS draw() dropped (the recorder's State has it) */ k.prim = prim; k.itype = itype;
     memcpy(k.rt, &s.rt, sizeof(p_set_rt)); const uint8_t *b = reinterpret_cast<const uint8_t*>(&s); memcpy(k.fixed, b + FIX0, sizeof k.fixed); memcpy(k.stencil, b + ST0, sizeof k.stencil); memcpy(k.tail, b + TL0, sizeof k.tail); }
 enum SrcKind : uint8_t { S_UB, S_SB, S_SUPPORT, S_C1, S_DRV0, S_DRV2, S_NONE, S_BDA };
 struct Src { uint8_t kind, ns; uint16_t slot; uint32_t bytes, off, dsize; VkDescriptorType type; const Buffer *c1;
     uint32_t word, bslot; VkDeviceAddress oob; };   // S_BDA: the pointer's bank << 16 | word in the stage's uniform buffers, the binding's scratch slot and its address
 struct Recipe {
     VkPipeline pipe; VkPipelineLayout layout; VkRenderPass pass; uint32_t width, height; dynall::Vals vals; uint32_t nb; VkVertexInputBindingDescription b[16]; int zero;
-    uint32_t restart_eff; bool pool, support, request; uint32_t lay_size; std::vector<Src> src; VkDeviceAddress heap_dev; VkDeviceSize heap_off; uint64_t pipes_gen; bool writes, bda;
+    uint32_t restart_eff; bool pool, support, request; uint32_t lay_size; std::vector<Src> src; VkDeviceAddress heap_dev; VkDeviceSize heap_off; uint64_t pipes_gen; bool writes, bda, gsdrop;
     bool dyn; uint32_t smask; bool core;   // [ETERNAL nrec6] dyn: a DM_GFX_PIPE_SHADERS pipeline (vals apply; smask = DM_GFX_DYNALL_STATIC at the publish); else static: only viewport / scissor, + the core values when core (DM_GFX_DYN_STATE 0x1)
 };
 // the generation every recipe pipeline depends on: dynall's front map + the pipeline object cache (both only grow)
@@ -104,15 +108,16 @@ inline void recipes_clear() { std::unique_lock<std::shared_mutex> l(rec_mu); rec
 std::shared_ptr<const Recipe> recipe_find(const RKey &k) { std::shared_lock<std::shared_mutex> l(rec_mu); auto f = recipes.find(k); return f == recipes.end() ? nullptr : f->second; }
 
 // draw() (nvn-translate), at its bind site: publish what it chose for this state. Only dynall + descriptor-buffer draws with nothing special about them.
-void publish(int prim, const p_draw_idx *indexed, VkPipeline pipe, const Descriptors &d, const Pass &p, const std::vector<VkVertexInputBindingDescription> &bindings, int zero_binding, bool dyn) {
+void publish(int prim, const p_draw_idx *indexed, VkPipeline pipe, const Descriptors &d, const Pass &p, const std::vector<VkVertexInputBindingDescription> &bindings, int zero_binding, bool dyn, const Shader *gs_dropped = nullptr) {
     if (rec_mode.load(std::memory_order_relaxed) <= 0 || !pipe || !d.push || !d.entry || !d.entry->db || bindings.size() > 16) return;
     if (!state.shader[0] || state.shader[1] || state.shader[2] || state.shader[3]) return;   // v1: VS (+PS) only
-    RKey k; key_of(k, state, prim, indexed ? indexed->itype : -1); const uint64_t pg = pipe_gen();
+    if (gs_dropped && !indexed) return;
+    RKey k; key_of(k, state, prim, indexed ? indexed->itype : -1, gs_dropped); const uint64_t pg = pipe_gen();
     { std::shared_lock<std::shared_mutex> l(rec_mu); auto f = recipes.find(k); if (f != recipes.end() && f->second->pipe == pipe && f->second->pipes_gen == pg) return; }
     ++pub_n; const descbuf::Lay *L = descbuf::lay_of(d.entry); if (!L) return;
     auto r = std::make_shared<Recipe>(); r->pipe = pipe; r->layout = d.pipeline_layout; r->pass = p.pass; r->width = p.width; r->height = p.height; r->vals = dynall::cur;
     r->nb = uint32_t(bindings.size()); for (uint32_t i = 0; i < r->nb; i++) r->b[i] = bindings[i]; r->zero = zero_binding; r->restart_eff = state.restart_eff; r->pool = d.entry->pool;
-    r->support = false; r->request = false; r->writes = false; r->bda = false; r->lay_size = L->size; r->pipes_gen = pg; r->dyn = dyn; r->smask = dyn ? dynall::smask : 0; r->core = dyn || (dyn_state_mode() & 1); r->heap_dev = r->pool ? descbuf::heap.dev : 0; r->heap_off = r->pool ? descbuf::region_off(0) : 0;
+    r->support = false; r->request = false; r->writes = false; r->bda = false; r->gsdrop = gs_dropped != nullptr; r->lay_size = L->size; r->pipes_gen = pg; r->dyn = dyn; r->smask = dyn ? dynall::smask : 0; r->core = dyn || (dyn_state_mode() & 1); r->heap_dev = r->pool ? descbuf::heap.dev : 0; r->heap_off = r->pool ? descbuf::region_off(0) : 0;
     if (r->pool && !r->heap_dev) return;
     size_t i = 0;
     for (unsigned st = 0; st < 5; st++) { const Shader *sh = state.shader[st]; if (!sh) continue; const unsigned ns = nvn_stage[st];
@@ -190,6 +195,7 @@ struct Slice { uint32_t off, len, at; };
 struct Run {
     uint32_t first_op = 0, last_op = 0, draws = 0; VkCommandBuffer cb = VK_NULL_HANDLE;
     std::vector<Slice> chk; std::vector<uint8_t> blob; const Shader *sh[6] = {}; bool count_samples = false, pool = false, depth_used = false, depth_written = false, color = false;
+    uint32_t gs_draws = 0, gs_cull[4] = {}; uint64_t gs_idx = 0;   // DM_GFX_NREC_OPS 2: its depth-only draws without their culling GS (NVN PERF prepass)
     uint32_t restart_eff = 0; uint64_t pipes_gen = 0, recipes_gen = 0; std::vector<std::pair<uint64_t,uint64_t>> views; std::vector<VRec> vr; int state = 0;   // state at submit: 0 not seen, 1 committed, 2 old path, 3 left out by the render-enable condition, 4 verify (old path, compared)
     const Shader *crumb[8][3] = {}; uint32_t ncrumb = 0;   // distinct (vs, gs, ps) of its draws for DM_GFX_CRUMBS (the first 8)
     std::vector<std::pair<uint64_t,uint64_t>> reads;   // reads: guest ranges the run's draws read (uniform / storage / vertex / index / a pointer's footprint), for the uniform-update split
@@ -231,7 +237,7 @@ void add_slices(Rec &r, Run &run, const Recipe &rc) {
     add(offsetof(State, rt), sizeof(p_set_rt)); add(FIX0, FIX1 - FIX0); add(offsetof(State, viewport), sizeof(VkViewport) + sizeof(VkRect2D)); add(ST0, offsetof(State, stencil_ref) + sizeof(s.stencil_ref) - ST0);
     add(TL0, TL1 - TL0); add(offsetof(State, vb), sizeof(s.vb));
     bool drv2[6] = {}; for (auto &x : rc.src) if (x.kind == S_DRV2) drv2[x.ns] = true;
-    for (unsigned st = 0; st < 5; st++) if (s.shader[st]) { const unsigned ns = nvn_stage[st]; add(offsetof(State, ub) + ns * sizeof(s.ub[0]), sizeof(s.ub[0])); add(offsetof(State, sb) + ns * sizeof(s.sb[0]), sizeof(s.sb[0]));
+    for (unsigned st = 0; st < 5; st++) if (s.shader[st] && !(st == 3 && rc.gsdrop)) { const unsigned ns = nvn_stage[st]; add(offsetof(State, ub) + ns * sizeof(s.ub[0]), sizeof(s.ub[0])); add(offsetof(State, sb) + ns * sizeof(s.sb[0]), sizeof(s.sb[0]));
         if (drv2[ns]) { add(offsetof(State, tex) + ns * sizeof(s.tex[0]), sizeof(s.tex[0])); add(offsetof(State, samp) + ns * sizeof(s.samp[0]), sizeof(s.samp[0])); add(offsetof(State, img) + ns * sizeof(s.img[0]), sizeof(s.img[0])); } } }
 // fill_driver on the recorder's State (xbg_game.cpp fill_driver: the same layout)
 void fill_driver_of(const State &s, uint8_t *data, unsigned ns, unsigned bank) {
@@ -268,11 +274,11 @@ void dyn_apply(VkCommandBuffer cmd, dynall::Cache &c, bool all, const dynall::Va
 bool draw(Rec &r, uint32_t op_index, int prim, int first, int count, const p_draw_idx *ix) {
     State &s = r.t->rs; auto no = [&](Def d) { ++r.def[d]; return false; };
     if (!r.prog_ok) return no(D_PROG); if (count <= 0 || (ix && ix->instances <= 0)) return no(D_EMPTY); if (prim == 7) return no(D_QUAD);
-    if (!s.shader[0] || s.shader[1] || s.shader[2] || s.shader[3]) return no(D_GS);
+    if (!s.shader[0] || s.shader[1] || s.shader[2] || (s.shader[3] && !(ix && op_on(2)))) return no(D_GS);
     if (g_ui_rect_fn && count == 4 && s.shader[0]->inputs.size() == 2 && s.stream[0].stride == 20) return no(D_UI);
     if (ix && (ix->itype < 1 || ix->itype > 2 || !ix->ibuf || ix->base_instance < 0)) return no(D_U8);
-    RKey k; key_of(k, s, prim, ix ? ix->itype : -1); auto rp = recipe_find(k); if (!rp || rp->pipes_gen != pipe_gen()) return no(D_RECIPE);
-    const Recipe &rc = *rp; if (rc.request) return no(D_REQUEST); if (rc.writes) return no(D_WRITE);
+    RKey k; key_of(k, s, prim, ix ? ix->itype : -1); auto rp = recipe_find(k); if (!rp || rp->pipes_gen != pipe_gen()) return no(s.shader[3] ? D_GS : D_RECIPE);   // with a GS: no recipe = draw() does not drop it (or has not yet)
+    const Recipe &rc = *rp; if ((s.shader[3] != nullptr) != rc.gsdrop) return no(D_GS); if (rc.request) return no(D_REQUEST); if (rc.writes) return no(D_WRITE);
     if (s.color.alpha_func != 8 && rc.support) return no(D_SUPPORT);
     VkViewport vp{}; if (xbg_nvn_viewport(&vp, s.viewport.x, s.viewport.y, s.viewport.width, s.viewport.height, s.viewport.minDepth, s.viewport.maxDepth) != 0) return no(D_VIEWPORT);
     if (taafix::lower_left()) { vp.y += vp.height; vp.height = -vp.height; }
@@ -361,6 +367,7 @@ bool draw(Rec &r, uint32_t op_index, int prim, int first, int count, const p_dra
     run.last_op = op_index; ++run.draws; run.restart_eff = rc.restart_eff; run.pool |= rc.pool; run.reads.insert(run.reads.end(), reads.begin(), reads.end());
     if (s.ds.dt || s.ds.st || s.bounds.enable) run.depth_used = true; if (s.rt.depth && (s.ds.dw || s.ds.st)) run.depth_written = true; for (int i = 0; i < s.rt.n && i < 8; i++) if (s.rt.color[i]) run.color = true;
     r.nat->keep.push_back(rp);
+    if (rc.gsdrop && !s.shader[4]) { ++run.gs_draws; run.gs_idx += uint64_t(uint32_t(count)) * std::max<uint32_t>(1, ix ? uint32_t(ix->instances) : 1); ++run.gs_cull[s.poly.cull & 3u]; }
     if (rc.bda) for (auto &e : pay) if (e.kind == S_BDA) { ++run.nbda;   // the submit checks each distinct word pair / pointer once
         bool hw = false; for (size_t q = run.pw.size(); q-- > 0 && run.pw.size() - q <= 8 && !hw;) hw = run.pw[q].wa == e.w.wa; if (!hw) run.pw.push_back(e.w);
         bool hp = false; for (size_t q = run.ptr.size(); q-- > 0 && run.ptr.size() - q <= 8 && !hp;) hp = run.ptr[q].a == e.ga && run.ptr[q].base == e.pk.base && run.ptr[q].limit == e.pk.limit; if (!hp) run.ptr.push_back(PtrRef{ e.ga, e.pk.base, e.pk.limit }); }
@@ -408,11 +415,11 @@ void rec_end(Rec *rp, rxc::Block *b) {
 const VRec *vcur = nullptr;   // verify: the native encoding of the draw the old path is running
 // The switches under which draw() does more than translate (logs, probes, skips, other pipelines): such runs go to the old path. 0 = none; else 1 + the index
 // (NVN PERF nrec "global:" names it). DM_GFX_CRUMBS and the render-enable condition are served natively (run_crumbs; the condition at the run's first record).
-static const char *const global_names[15] = { "capture", "drawlog", "indlog", "taaprobe", "skipkeys", "gskip", "pendprog", "missprog", "vkrec", "occb", "fcache", "stagesets", "pstat", "dynverify", "passprof" };
-int globals_why() {
-    const bool c[15] = { capture.active, draw_log_fp != nullptr, indlog_left != 0, taafix::probe_on(), skipk::any, pipeguard::gskip_n != 0, pending_prog.on, missing_program,
-        vkrec::on, occb::on(), fcache::cur != nullptr, stagesets::ps(), pipe_stats, dynall::mode > 1, slots[slot_index].prof };
-    for (int i = 0; i < 15; i++) if (c[i]) return 1 + i;
+static const char *const global_names[16] = { "capture", "drawlog", "indlog", "taaprobe", "skipkeys", "gskip", "pendprog", "missprog", "vkrec", "occb", "fcache", "stagesets", "pstat", "dynverify", "passprof", "ppcull" };
+int globals_why(const Run &run) {
+    const bool c[16] = { capture.active, draw_log_fp != nullptr, indlog_left != 0, taafix::probe_on(), skipk::any, pipeguard::gskip_n != 0, pending_prog.on, missing_program,
+        vkrec::on, occb::on(), fcache::cur != nullptr, stagesets::ps(), pipe_stats, dynall::mode > 1, slots[slot_index].prof, run.gs_draws && ppcull::get() > 0 };
+    for (int i = 0; i < 16; i++) if (c[i]) return 1 + i;
     return 0; }
 // The render-enable condition in effect (condr; set by the OP_X_RENDER_COND record before the run: a condition record always ends a run), for a whole run:
 // 0 draw it, 1 the host leaves it out (DM_GFX_COND_RENDER 2 / 3: what condr::skip_draw decides for each of its draws), 2 GPU conditional rendering (mode 1): old path.
@@ -458,7 +465,7 @@ int at_op(rxc::Block *b, uint32_t i) {
     if (i == run.first_op) {
         auto fb = [&](Fb f) { ++s_fb[f]; s_fb_draws += run.draws; run.state = 2; return 0; };
         if (mode <= 0) { run.state = 2; return 0; }
-        if (const int g = globals_why()) { ++s_global[g]; return fb(F_GLOBAL); }
+        if (const int g = globals_why(run)) { ++s_global[g]; return fb(F_GLOBAL); }
         if (stats.presents.load(std::memory_order_relaxed) > nat->frame + AGE) return fb(F_AGE);
         if (run.recipes_gen != recipes_gen.load(std::memory_order_acquire) || run.pipes_gen != pipe_gen()) return fb(F_GEN);
         if (memcmp(state.shader, run.sh, sizeof run.sh)) return fb(F_SHADER);
@@ -485,6 +492,7 @@ int at_op(rxc::Block *b, uint32_t i) {
 #ifdef DM_GAME_ETERNAL
         bda::direct += run.nbda;   // NVN PERF bda
 #endif
+        if (run.gs_draws) { ppcull::draws += run.gs_draws; ppcull::indices += run.gs_idx; for (unsigned q = 0; q < 4; q++) ppcull::by_cull[q] += run.gs_cull[q]; }   // NVN PERF prepass
         stats.draws.fetch_add(run.draws, std::memory_order_relaxed); ++s_runs; s_draws += run.draws; s_ns += timing_clock() - t0;
         Slot &sl = recording_slot(); sl.retire.objects.push_back(b->nr);   // the secondary's pool generation, the snapshot's Backings and the recipes' pipelines outlive the GPU's use
     }
@@ -518,7 +526,7 @@ void report(double f) {
     char def[400]; int at = 0; for (unsigned i = 0; i < D_N; i++) { const double x = double(r_def[i].exchange(0)); if (x) at += snprintf(def + at, sizeof def - size_t(at), " %s=%.1f", def_names[i], x / f); } def[at] = 0;
     char th[200]; int tt = 0; for (unsigned i = 0; i < 8; i++) { const double x = double(r_thread_ns[i].exchange(0)); if (x) tt += snprintf(th + tt, sizeof th - size_t(tt), " t%u=%.2f", i, x / 1e6 / f); } th[tt] = 0;
     char fbs[300]; int fa = 0; for (unsigned i = 0; i < F_N; i++) if (s_fb[i]) fa += snprintf(fbs + fa, sizeof fbs - size_t(fa), " %s=%.1f", fb_names[i], s_fb[i] / f); fbs[fa] = 0;
-    char gl[300]; int ga = 0; gl[0] = 0; for (unsigned i = 1; i < 16; i++) if (s_global[i]) ga += snprintf(gl + ga, sizeof gl - size_t(ga), "%s%s=%.1f", ga ? " " : " global: ", global_names[i - 1], s_global[i] / f);
+    char gl[300]; int ga = 0; gl[0] = 0; for (unsigned i = 1; i < 17; i++) if (s_global[i]) ga += snprintf(gl + ga, sizeof gl - size_t(ga), "%s%s=%.1f", ga ? " " : " global: ", global_names[i - 1], s_global[i] / f);
     xbg_logf("NVN PERF nrec mode=%d per_frame rec handles=%.1f draws=%.1f native=%.1f runs=%.1f (%.1f draws/run) defer:%s | rec_ms=%.2f by_thread:%s | recipes=%zu new=%.1f pub_checks=%.1f | submit runs=%.1f draws=%.1f front_us/draw=%.2f cond runs=%.1f skipped runs=%.1f (draws %.1f) fallback runs:%s (draws %.1f)%s | verify runs=%.1f checks=%.1f bad=%.1f old_copied=%.1f blocks_unread=%.1f | ops=%#x ring_mb=%.1f",
         mode, rh / f, rd / f, rn / f, rr / f, rr ? rn / rr : 0.0, def, rns / 1e6 / f, th, recipes.size(), pub_new / f, pub_n / f, s_runs / f, s_draws / f, s_draws ? double(s_ns) / 1e3 / double(s_draws) : 0.0, s_cond_runs / f, s_skip_runs / f, s_skip_draws / f, fbs, s_fb_draws / f, gl, v_runs / f, v_checks / f, v_bad / f, v_copied / f, v_unread / f, unsigned(ops_mask.load()), double(ring_chunks.load()) * double(RING_CHUNK) / 1048576.0);
     s_runs = s_draws = s_ns = s_fb_draws = v_checks = v_bad = v_copied = pub_new = pub_n = s_skip_runs = s_skip_draws = s_cond_runs = v_runs = v_unread = 0; for (auto &x : s_fb) x = 0; for (auto &x : s_global) x = 0; }

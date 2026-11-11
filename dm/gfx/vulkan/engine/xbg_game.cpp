@@ -10453,7 +10453,7 @@ void report(double f){if(!draws && mode<=0)return;
      if(!t.empty())xbg_logf("NVN PERF prepass_vi per_frame (vertex input of those draws, top 4):%s",t.c_str());vi.clear();}
     draws=indices=forced=0;for(auto &c:by_cull)c=0;}
 }
-struct GsPassthru{Shader *saved=nullptr;int cull_saved=-1;   // cull_saved: [ETERNAL gpucost] DM_GFX_PREPASS_CULL, restored with the GS
+struct GsPassthru{Shader *saved=nullptr;bool bypass=false;   /* bypass: [ETERNAL nrec6] dropped by DM_GFX_GSCULL_BYPASS (always, for this state), not by the gate word */int cull_saved=-1;   // cull_saved: [ETERNAL gpucost] DM_GFX_PREPASS_CULL, restored with the GS
     GsPassthru(){if(gs_passthru_on<0){const char *e=getenv("DM_GFX_GS_PASSTHRU");gs_passthru_on=e?atoi(e)!=0:1;   /* default on since 28.10 (with MEMO_SIMG: heavy scenes 27.5 -> 34.8 fps, no holes seen) */xbg_logf("NVN GS pass-through DM_GFX_GS_PASSTHRU=%d",gs_passthru_on);}
         Shader *gs=state.shader[3];if(!gs_passthru_on || !gs || gs->gs_gate_slot<0 || capture.active)return;
         const NVNbufferRange r=state.ub[nvn_stage[3]][gs->gs_gate_slot];const uint64_t a=r.address+gs->gs_gate_offset;
@@ -10695,7 +10695,7 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
             r.ibuf=indexed->ibuf;r.itype=indexed->itype;r.count=count;r.base_vertex=indexed->base_vertex;r.serial=stats.draws.load();r.frame=rec_now;r.instances=indexed->instances;r.base_instance=indexed->base_instance;r.dlo=uint32_t(dser);r.dhi=uint32_t(dser>>32);++gs_bypass_records;}
         // mode 3 also drops it from pre-pass draws with a fragment shader (alpha-tested: grates, stairs): the culling GSs copy their
         // varyings through unchanged (1899be72: in locations 2 / 3 -> out 2 / 3, position from gl_in), so the VS outputs feed the PS directly
-        if(gs_bypass_mode()>=2 && (!state.shader[4] || gs_bypass_mode()>=3) && !gs_passthru.saved){gs_passthru.saved=state.shader[3];state.shader[3]=nullptr;static uint64_t dropped=0;if(!(dropped&(dropped+1)))xbg_logf("NVN GS-cull bypass: depth-only pre-pass draws without the culling GS: %llu",(unsigned long long)dropped+1);++dropped;
+        if(gs_bypass_mode()>=2 && (!state.shader[4] || gs_bypass_mode()>=3) && !gs_passthru.saved){gs_passthru.saved=state.shader[3];gs_passthru.bypass=true;state.shader[3]=nullptr;static uint64_t dropped=0;if(!(dropped&(dropped+1)))xbg_logf("NVN GS-cull bypass: depth-only pre-pass draws without the culling GS: %llu",(unsigned long long)dropped+1);++dropped;
             if(!state.shader[4]){++ppcull::draws;ppcull::indices+=uint64_t(uint32_t(count))*std::max<uint32_t>(1,indexed->instances);++ppcull::by_cull[state.poly.cull&3u];
                 {const Shader *vs=state.shader[0];std::array<uint32_t,5> k{0,0,0,0,uint32_t(indexed->itype)};if(vs && !vs->inputs.empty() && vs->inputs[0]<16){va_st a;memcpy(&a,&state.attrib[vs->inputs[0]],4);   // [ETERNAL gpucost] NVN PERF prepass_vi
                     k[0]=uint32_t(vs->inputs.size());k[1]=(uint32_t(a.fmt)<<16)|(uint32_t(format(a.fmt))&0xffffu);k[2]=a.offset;k[3]=a.stream<16?state.stream[a.stream].stride:0;}if(ppcull::vi.size()<256)++ppcull::vi[k];}   // [ETERNAL gpucost] DM_GFX_PREPASS_CULL
@@ -11033,7 +11033,8 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
     if(cond_gpu_draw)condr::gpu_end(c.command);
     if(nrec::rec_mode.load(std::memory_order_relaxed)>0){   // [ETERNAL nrec6] DM_GFX_NREC: this draw's recipe for the recorders; verify: compare with the native encoding
         if(nrec::vcur)nrec::verify_draw(pipeline.pipeline,viewport,sc,vertex_buffers,ib,index_type,d,uint32_t(count),indexed?uint32_t(indexed->instances):instances,uint32_t(first),indexed?uint32_t(indexed->base_instance):first_instance,indexed?indexed->base_vertex:0,indexed!=nullptr);
-        if(!pipeline.transient && !gi && quad_indices.empty() && ui_uy==0 && ui_vs==1 && !gs_passthru.saved && !ob_var && !capture.active && !fc_pipe)nrec::publish(prim,indexed,pipeline.pipeline,d,p,bindings,zero_binding,dyn_draw);}   // [ETERNAL nrec6] static pipelines too
+        const bool nr_gs=gs_passthru.saved && gs_passthru.bypass && gs_passthru.cull_saved<0 && !gs_bypass_on() && nrec::op_on(2);   // DM_GFX_NREC_OPS 2: the culling GS this draw ran without (mode 4: no record map to keep)
+        if(!pipeline.transient && !gi && quad_indices.empty() && ui_uy==0 && ui_vs==1 && (!gs_passthru.saved || nr_gs) && !ob_var && !capture.active && !fc_pipe)nrec::publish(prim,indexed,pipeline.pipeline,d,p,bindings,zero_binding,dyn_draw,nr_gs?gs_passthru.saved:nullptr);}   // [ETERNAL nrec6] static pipelines too
     if(ob_var && occb::verify())end_occlusion_query();   // [ETERNAL occbatch] verify: the run holds this draw only
     }   // !fat_done
     vkrec::draw_done();   // [ETERNAL cpu] DM_GFX_RECORD_BATCH: the draw's packets go to dm-record together
