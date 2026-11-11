@@ -2256,6 +2256,7 @@ namespace bright{extern bool enabled;extern uint64_t applied;extern float last_k
 // [ETERNAL fix2/holes] hole-hunt counters (NVN PERF holes, per window): pre = depth-only draws, eq = EQUAL-test draws, eq_nomatch = EQUAL draws whose raster / viewport / scissor state equals no depth-only draw of the frame on the same depth image (by field), a2c = draws with alpha-to-coverage on, a2c_off = of those turned off on a 1-sample pass (DM_GFX_HOLES_FIX bit 2), restart_list = draws with primitive restart on a list topology (Vulkan does not restart lists), bypass_overwrite = GS-bypass records written twice in one frame (diff = with another list), nontrivial = records of draws with instances != 1 / base instance != 0, extra_lists / inst_replay = bypass replays made by bits 8 / 4.
 namespace holes_dx{uint64_t pre=0,eq=0,eq_nomatch=0,a2c=0,a2c_off=0,restart_list=0,byp_over=0,byp_over_diff=0,byp_nontriv=0,byp_extra=0,byp_inst=0,eq_bias=0;uint64_t nomatch_field[10]={};}
 void async_report(double f);void async_frame();   // [ETERNAL async] defined after namespace ts
+bool gpubench_game_vs(const char *key,VkShaderModule &m,std::vector<xbg_shader_binding> &b);   // [ETERNAL gpucost] defined after the shader table
 #include "xbg_gpubench.h"   // [ETERNAL gpucost] DM_GFX_GPUBENCH: per-draw GPU cost microbenchmark (live, run once per new value)
 void perf_frame(){
     async_frame();
@@ -5747,6 +5748,7 @@ std::set<uint32_t> spirv_storage_writes(const std::vector<uint32_t> &w,bool &unk
     return out;
 }
 std::map<std::string,std::unique_ptr<Shader>> shaders;
+bool gpubench_game_vs(const char *key,VkShaderModule &m,std::vector<xbg_shader_binding> &b){auto f=shaders.find(key);if(f==shaders.end() || !f->second)return false;m=f->second->module;b=f->second->bindings;return true;}   // [ETERNAL gpucost] DM_GFX_GPUBENCH rvs cases
 const uint32_t nvn_stage[6]={0,3,4,2,1,5};
 struct State {
     p_set_rt rt{};Shader *shader[6]{};NVNbufferRange ub[6][16]{},sb[6][16]{},vb[16]{};
@@ -12471,7 +12473,7 @@ const char *const keys[]={"DM_GFX_COND_RENDER","DM_GFX_MEMO_GEN","DM_GFX_MEMO_GE
     "DM_GFX_ZC_VIEWFAST",   // [ETERNAL nrec] S2.3
     "DM_GFX_BINDLESS_HEAP_GUARD",   // [ETERNAL nrec] S3.3
     "DM_GFX_BDA_CHECK",   // [ETERNAL nrec] BDA
-    "DM_GFX_GPUCTR","DM_GFX_GPUCTR_EXTRA","DM_GFX_GPUBENCH","DM_GFX_GPUBENCH_N","DM_GFX_GPUBENCH_REPS","DM_GFX_GPUBENCH_CANARY","DM_GFX_GPUCLK","DM_GFX_GPUCLK_CAL_MHZ_US","DM_GFX_PREPASS_CULL"};   // [ETERNAL gpucost] read at every window end (gpuctr::report)
+    "DM_GFX_GPUCTR","DM_GFX_GPUCTR_EXTRA","DM_GFX_GPUBENCH","DM_GFX_GPUBENCH_N","DM_GFX_GPUBENCH_REPS","DM_GFX_GPUBENCH_CANARY","DM_GFX_GPUBENCH_VS","DM_GFX_GPUCLK","DM_GFX_GPUCLK_CAL_MHZ_US","DM_GFX_PREPASS_CULL"};   // [ETERNAL gpucost] read at every window end (gpuctr::report)
 constexpr size_t NK=sizeof keys/sizeof keys[0];std::string last[NK];std::atomic<bool> want_state{false};
 void loop(){
     pthread_setname_np(pthread_self(),"dm-ctl");long off=0;char line[1100];

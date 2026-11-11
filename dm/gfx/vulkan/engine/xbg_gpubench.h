@@ -37,6 +37,10 @@
 //              copy (1024 copies: cold fetch like the game's pre-pass), uncached memory; geo_cc: cached-coherent (the zero-copy pools' type 6);
 //              geo_dl: device-local (no host access); geo_w64: stride 64 (only 16 bytes used, like an interleaved vertex); geo_q: geo_cc + dynamic
 //              rebind + occlusion query per draw (the pre-pass with DM_GFX_SAMPLES_TS=0); geo_qts: + the bottom-of-pipe timestamp (TS=1)
+//   rvs        the game's own pre-pass vertex module (DM_GFX_GPUBENCH_VS, default 2d648f247a14270d, taken from the engine's shader table) on the
+//              geo meshes: its constant-indexed UBO reads (vp_c13 vec4 4..256, ~4 KB) become the preamble's const loads per draw; rvs_dyn: all
+//              its dynamic UBO offsets move to a cold 4 KB window every draw (as the game's per-object uniforms); rvs_dq: + query;
+//              rvs_dqts: + bottom timestamp = the shipped pre-pass draw. Gap to geo_qts = what the game's shader / uniforms add.
 namespace gpubench {
 #include "xbg_gpubench_spv.h"
 struct Res{
@@ -46,6 +50,8 @@ struct Res{
     VkShaderModule vs{},fs{},cs{};VkPipeline p_d{},p_d2{},p_c{},p_cs{};VkQueryPool tsq{},occ{},tsn{};VkCommandPool pool{};VkCommandBuffer cb{};VkFence fence{};
     uint32_t align=256,n=0;
     // [ETERNAL gpucost] geometry cases: vertex buffers 0 uncached stride 16, 1 cached-coherent 16, 2 device-local 16, 3 uncached stride 64; index buffers 0 / 1 / 2
+    // [ETERNAL gpucost] the game's own depth pre-pass vertex module (DM_GFX_GPUBENCH_VS, default 2d648f247a14270d) with a layout of its UBO bindings, all dynamic
+    VkDescriptorSetLayout rdsl{};VkPipelineLayout rpl{};VkDescriptorSet rset{};VkDescriptorPool rdp{};VkBuffer rubo{};VkDeviceMemory rumem{};VkPipeline p_rvs{};int rvs=-1;uint32_t rvs_n=0;std::string rvs_key;
     VkShaderModule gvs{};VkPipeline p_g16{},p_g64{};VkBuffer vb[4]{},ib3[3]{},stage{};VkDeviceMemory vbm[4]{},ibm[3]{},stagem{};bool uploaded=false;uint32_t type_dl=0;
 } R;
 constexpr uint32_t GEO_G=14,GEO_VERTS=(GEO_G+1)*(GEO_G+1),GEO_IDX=GEO_G*GEO_G*6,GEO_COPIES=1024;   // 1176 indices (392 triangles, half back-facing) per draw, a fresh copy per draw
@@ -112,6 +118,41 @@ inline void geo_fill_vb(uint8_t *dst,uint32_t stride){for(uint32_t c=0;c<GEO_COP
 inline void geo_fill_ib(uint16_t *dst){for(uint32_t c=0;c<GEO_COPIES;c++){uint16_t *o=dst+size_t(c)*GEO_IDX;
     for(uint32_t y=0;y<GEO_G;y++)for(uint32_t x=0;x<GEO_G;x++){const uint16_t a=uint16_t(y*(GEO_G+1)+x),b=uint16_t(a+1),cc=uint16_t(a+GEO_G+1),d=uint16_t(cc+1);
         if(!(y&1)){*o++=a;*o++=b;*o++=d;*o++=a;*o++=d;*o++=cc;}else{*o++=a;*o++=d;*o++=b;*o++=a;*o++=cc;*o++=d;}}}}
+// The real vertex module: looked up in the engine's shader table (gpubench_game_vs, xbg_game.cpp); its UBO bindings get a set layout of
+// UNIFORM_BUFFER_DYNAMIC (as the engine binds them, offsets per draw), the bench's stride-16 vec4 position at location 0, no fragment stage.
+// The UBO memory (8 MB, cached-coherent like the zero-copy pools) is zero: the positions collapse, so this measures the per-draw cost of
+// the module's preamble (constant-indexed UBO reads promoted to consts) and VS, not pixels.
+inline bool rvs_make(){
+    std::string key="2d648f247a14270d";{std::string v;if(ctl_env("DM_GFX_GPUBENCH_VS",v) && !v.empty())key=v;}
+    if(R.rvs>=0 && key==R.rvs_key)return R.rvs>0;
+    R.rvs_key=key;R.rvs=0;VkShaderModule mod{};std::vector<xbg_shader_binding> b;
+    {const char *e=getenv("DM_GFX_STAGE_SETS");if(e && atoi(e)>=3){xbg_logf("NVN gpubench: DM_GFX_STAGE_SETS>=3 remaps the modules' descriptor sets: rvs cases skipped");return false;}}
+    if(!gpubench_game_vs(key.c_str(),mod,b) || !mod){xbg_logf("NVN gpubench: vertex module %s not loaded yet (rvs cases skipped; run again after the game drew with it)",key.c_str());R.rvs=-1;return false;}
+    std::vector<VkDescriptorSetLayoutBinding> lb;for(const auto &x:b){if(x.type!=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER){xbg_logf("NVN gpubench: %s binding %u type %u is not a uniform buffer (rvs cases skipped)",key.c_str(),x.binding,x.type);return false;}
+        lb.push_back({x.binding,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,1,VK_SHADER_STAGE_VERTEX_BIT,nullptr});}
+    std::sort(lb.begin(),lb.end(),[](const VkDescriptorSetLayoutBinding &a,const VkDescriptorSetLayoutBinding &c){return a.binding<c.binding;});R.rvs_n=uint32_t(lb.size());
+    VkDescriptorSetLayoutCreateInfo l{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};l.bindingCount=R.rvs_n;l.pBindings=lb.data();GB_OK(vkCreateDescriptorSetLayout(cfg.device,&l,nullptr,&R.rdsl));
+    VkPipelineLayoutCreateInfo pc{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};pc.setLayoutCount=1;pc.pSetLayouts=&R.rdsl;GB_OK(vkCreatePipelineLayout(cfg.device,&pc,nullptr,&R.rpl));
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,std::max<uint32_t>(1,R.rvs_n)};VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};dp.maxSets=1;dp.poolSizeCount=1;dp.pPoolSizes=&ps;
+    GB_OK(vkCreateDescriptorPool(cfg.device,&dp,nullptr,&R.rdp));VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};da.descriptorPool=R.rdp;da.descriptorSetCount=1;da.pSetLayouts=&R.rdsl;
+    GB_OK(vkAllocateDescriptorSets(cfg.device,&da,&R.rset));
+    if(!buffer(R.rubo,R.rumem,8u<<20,VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,true))return false;
+    std::vector<VkDescriptorBufferInfo> bi(R.rvs_n,VkDescriptorBufferInfo{R.rubo,0,65536});std::vector<VkWriteDescriptorSet> w(R.rvs_n);
+    for(uint32_t i=0;i<R.rvs_n;i++){w[i]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};w[i].dstSet=R.rset;w[i].dstBinding=lb[i].binding;w[i].descriptorCount=1;w[i].descriptorType=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;w[i].pBufferInfo=&bi[i];}
+    vkUpdateDescriptorSets(cfg.device,R.rvs_n,w.data(),0,nullptr);
+    VkPipelineShaderStageCreateInfo st{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};st.stage=VK_SHADER_STAGE_VERTEX_BIT;st.module=mod;st.pName="main";
+    VkVertexInputBindingDescription bd{0,16,VK_VERTEX_INPUT_RATE_VERTEX};VkVertexInputAttributeDescription ad{0,0,VK_FORMAT_R32G32B32A32_SFLOAT,0};
+    VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};vi.vertexBindingDescriptionCount=1;vi.pVertexBindingDescriptions=&bd;vi.vertexAttributeDescriptionCount=1;vi.pVertexAttributeDescriptions=&ad;
+    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};ia.topology=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkViewport vp{0,0,float(W),float(H),0,1};VkRect2D sc{{0,0},{W,H}};VkPipelineViewportStateCreateInfo vs{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};vs.viewportCount=1;vs.pViewports=&vp;vs.scissorCount=1;vs.pScissors=&sc;
+    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};rs.polygonMode=VK_POLYGON_MODE_FILL;rs.cullMode=VK_CULL_MODE_BACK_BIT;rs.frontFace=VK_FRONT_FACE_COUNTER_CLOCKWISE;rs.lineWidth=1;
+    VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};ms.rasterizationSamples=VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};ds.depthTestEnable=VK_TRUE;ds.depthWriteEnable=VK_TRUE;ds.depthCompareOp=VK_COMPARE_OP_LESS_OR_EQUAL;
+    VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    VkGraphicsPipelineCreateInfo gc{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};gc.stageCount=1;gc.pStages=&st;gc.pVertexInputState=&vi;gc.pInputAssemblyState=&ia;gc.pViewportState=&vs;
+    gc.pRasterizationState=&rs;gc.pMultisampleState=&ms;gc.pDepthStencilState=&ds;gc.pColorBlendState=&cb;gc.layout=R.rpl;gc.renderPass=R.rp_d;gc.subpass=0;
+    GB_OK(vkCreateGraphicsPipelines(cfg.device,VK_NULL_HANDLE,1,&gc,nullptr,&R.p_rvs));
+    xbg_logf("NVN gpubench: game vertex module %s: %u dynamic UBO bindings, pipeline made",key.c_str(),R.rvs_n);R.rvs=1;return true;}
 inline bool geo_make(){
     const VkDeviceSize vb16=VkDeviceSize(GEO_COPIES)*GEO_VERTS*16,vb64=vb16*4,ibn=VkDeviceSize(GEO_COPIES)*GEO_IDX*2;
     for(int k=0;k<3;k++)if(!geo_buffer(R.vb[k],R.vbm[k],vb16,VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,k) || !geo_buffer(R.ib3[k],R.ibm[k],ibn,VK_BUFFER_USAGE_INDEX_BUFFER_BIT,k))return false;
@@ -181,13 +222,14 @@ inline bool make(){
      VkFenceCreateInfo fc{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};GB_OK(vkCreateFence(cfg.device,&fc,nullptr,&R.fence));}
     if(!geo_make())return false;
     R.made=true;return true;}
-enum Case{C_PLAIN,C_PC,C_DYN,C_QUERY,C_QUERY_TS,C_TS,C_TS_TOP,C_DYN_QUERY,C_DYN_Q_TS,C_PIPE,C_IB,C_TEX,C_TEX_DYN,C_BIG,C_PASS,C_BARRIER,C_DYN_CC,C_IB_CC,C_GEO,C_GEO_CC,C_GEO_DL,C_GEO_W64,C_GEO_Q,C_GEO_QTS,C_N};
-const char *const case_name[C_N]={"plain","pc","dyn","query","query_ts","ts","ts_top","dyn_query","dyn_q_ts","pipe","ib","tex","tex_dyn","big","pass","barrier","dyn_cc","ib_cc","geo","geo_cc","geo_dl","geo_w64","geo_q","geo_qts"};
+enum Case{C_PLAIN,C_PC,C_DYN,C_QUERY,C_QUERY_TS,C_TS,C_TS_TOP,C_DYN_QUERY,C_DYN_Q_TS,C_PIPE,C_IB,C_TEX,C_TEX_DYN,C_BIG,C_PASS,C_BARRIER,C_DYN_CC,C_IB_CC,C_GEO,C_GEO_CC,C_GEO_DL,C_GEO_W64,C_GEO_Q,C_GEO_QTS,C_RVS,C_RVS_DYN,C_RVS_DQ,C_RVS_DQTS,C_N};
+const char *const case_name[C_N]={"plain","pc","dyn","query","query_ts","ts","ts_top","dyn_query","dyn_q_ts","pipe","ib","tex","tex_dyn","big","pass","barrier","dyn_cc","ib_cc","geo","geo_cc","geo_dl","geo_w64","geo_q","geo_qts","rvs","rvs_dyn","rvs_dq","rvs_dqts"};
 inline void full_barrier_cb(VkCommandBuffer cb){VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};b.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT;b.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
     vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,1,&b,0,nullptr,0,nullptr);}
 // one case: timestamps q0 / q1 of R.tsq around it (bottom of pipe, so each starts on an idle GPU)
 // [ETERNAL gpucost] geometry cases: N indexed draws of GEO_IDX indices, each from its own mesh copy (vertexOffset / firstIndex), back-face culled
 inline bool geo_case(int c){return c>=C_GEO && c<=C_GEO_QTS;}
+inline bool rvs_case(int c){return c>=C_RVS && c<=C_RVS_DQTS;}
 inline void record_geo(VkCommandBuffer cb,int c,uint32_t n,uint32_t q0){
     const int vbk=c==C_GEO_CC || c==C_GEO_Q || c==C_GEO_QTS?1:c==C_GEO_DL?2:c==C_GEO_W64?3:0,ibk=vbk==3?0:vbk;const bool q=c==C_GEO_Q || c==C_GEO_QTS,ts=c==C_GEO_QTS;
     if(q)vkCmdResetQueryPool(cb,R.occ,0,n);if(ts)vkCmdResetQueryPool(cb,R.tsn,0,n);
@@ -204,8 +246,29 @@ inline void record_geo(VkCommandBuffer cb,int c,uint32_t n,uint32_t q0){
         if(ts)vkCmdWriteTimestamp(cb,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,R.tsn,i);}
     vkCmdWriteTimestamp(cb,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,R.tsq,q0+1);vkCmdEndRenderPass(cb);
 }
+// rvs: the game's pre-pass vertex module on the geo meshes (cached-coherent copy), its UBO offsets fixed; rvs_dyn: every draw rebinds the set
+// with all its dynamic offsets moved to a fresh 4 KB window (1024 windows over 4 MB: cold, as the game's per-object uniforms); rvs_dq: + occlusion
+// query; rvs_dqts: + bottom-of-pipe timestamp (the shipped DM_GFX_SAMPLES_TS=1 pre-pass draw)
+inline void record_rvs(VkCommandBuffer cb,int c,uint32_t n,uint32_t q0){
+    if(R.rvs<=0){vkCmdWriteTimestamp(cb,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,R.tsq,q0);vkCmdWriteTimestamp(cb,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,R.tsq,q0+1);return;}
+    const bool dyn=c!=C_RVS,q=c==C_RVS_DQ || c==C_RVS_DQTS,ts=c==C_RVS_DQTS;
+    if(q)vkCmdResetQueryPool(cb,R.occ,0,n);if(ts)vkCmdResetQueryPool(cb,R.tsn,0,n);
+    VkClearValue dclr;dclr.depthStencil={1.0f,0};VkRenderPassBeginInfo b{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};b.renderPass=R.rp_d;b.framebuffer=R.fb_d;b.renderArea.extent={W,H};b.clearValueCount=1;b.pClearValues=&dclr;
+    vkCmdBeginRenderPass(cb,&b,VK_SUBPASS_CONTENTS_INLINE);vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,R.p_rvs);
+    uint32_t off[32]{};const uint32_t nb=std::min<uint32_t>(R.rvs_n,32);vkCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,R.rpl,0,1,&R.rset,nb,off);
+    VkDeviceSize zero=0;vkCmdBindVertexBuffers(cb,0,1,&R.vb[1],&zero);vkCmdBindIndexBuffer(cb,R.ib3[1],0,VK_INDEX_TYPE_UINT16);
+    vkCmdWriteTimestamp(cb,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,R.tsq,q0);
+    for(uint32_t i=0;i<n;i++){const uint32_t copy=i%GEO_COPIES;
+        if(dyn){for(uint32_t k=0;k<nb;k++)off[k]=((i+k*97)%1024)*4096u;vkCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,R.rpl,0,1,&R.rset,nb,off);}
+        if(q)vkCmdBeginQuery(cb,R.occ,i,VK_QUERY_CONTROL_PRECISE_BIT);
+        vkCmdDrawIndexed(cb,GEO_IDX,1,copy*GEO_IDX,int32_t(copy*GEO_VERTS),i);
+        if(q)vkCmdEndQuery(cb,R.occ,i);
+        if(ts)vkCmdWriteTimestamp(cb,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,R.tsn,i);}
+    vkCmdWriteTimestamp(cb,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,R.tsq,q0+1);vkCmdEndRenderPass(cb);
+}
 inline void record_case(VkCommandBuffer cb,int c,uint32_t n,uint32_t q0){
     if(geo_case(c)){record_geo(cb,c,n,q0);return;}
+    if(rvs_case(c)){record_rvs(cb,c,n,q0);return;}
     const VkClearValue clr[2]{{{{0,0,0,0}}},{{{1.0f,0}}}};VkClearValue dclr;dclr.depthStencil={1.0f,0};
     const bool tex=c==C_TEX || c==C_TEX_DYN,query=c==C_QUERY || c==C_QUERY_TS || c==C_DYN_QUERY || c==C_DYN_Q_TS,ts_bottom=c==C_QUERY_TS || c==C_TS || c==C_DYN_Q_TS;
     const bool cc=c==C_DYN_CC || c==C_IB_CC,ib=c==C_IB || c==C_IB_CC;const VkDescriptorSet set=c==C_DYN_CC?R.set_cc:R.set;const VkBuffer ibuf=c==C_IB_CC?R.ibuf_cc:R.ibuf;(void)cc;
@@ -282,6 +345,7 @@ inline void maybe_run(){
     vkQueueWaitIdle(cfg.queue);
     const auto t0=std::chrono::steady_clock::now();
     if(!make())return;
+    rvs_make();   // [ETERNAL gpucost] the rvs cases record nothing when the game module is not loaded
     std::vector<double> us[C_N],can[C_N];
     for(uint32_t r=0;r<reps;r++){double u[C_N],k[C_N];if(!run_round(n,steps,u,k))return;for(int c=0;c<C_N;c++){us[c].push_back(u[c]);can[c].push_back(k[c]);}}
     vkQueueWaitIdle(cfg.queue);
