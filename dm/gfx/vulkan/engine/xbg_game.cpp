@@ -734,14 +734,20 @@ struct Retire {
 // Deferred GPU->CPU results. Storage writebacks and counter reports are
 // resolved at the end of each guest submission (when the guest may observe
 // completion) or earlier if anything touches the affected guest memory.
+#include "xbg_flat.h"   // [ETERNAL xlat] allocation-free containers (epochs, reptab)
 struct EpochQuery {const void *slot;VkQueryPool pool;uint32_t index;uint64_t value;bool known;};
 // Occlusion counters accumulate from the last reset; the game may never reset, so queries are kept
 // incrementally: known prefix and folded prefix sum advance once, consumed entries are dropped (C103).
-struct EpochState{std::deque<EpochQuery> q;uint64_t base=0,known_upto=0,summed_upto=0,sum=0;uint64_t size()const{return base+q.size();}
+struct EpochState{xflat::SmallQueue<EpochQuery> q;   // [ETERNAL xlat] was std::deque: a 4 KB block + map array per epoch, one epoch per query in Eternal
+    uint64_t base=0,known_upto=0,summed_upto=0,sum=0;uint64_t size()const{return base+q.size();}
     void advance_known(){while(known_upto<size() && q[known_upto-base].known)++known_upto;}
     uint64_t prefix(uint64_t count){while(summed_upto<count && summed_upto<size()){sum+=q[summed_upto-base].value;++summed_upto;}return sum;}
     void trim(){while(base<summed_upto && !q.empty()){q.pop_front();++base;}}};
-uint64_t counter_epoch=0;std::map<uint64_t,EpochState> epochs;
+uint64_t counter_epoch=0;std::map<uint64_t,EpochState,std::less<uint64_t>,xflat::FreeListAlloc<std::pair<const uint64_t,EpochState>>> epochs;   // [ETERNAL xlat] nodes from a free list
+// [ETERNAL xlat] epochs.find() for keys that mostly ascend (a slot's query refs and the pending reports are in record order, and Eternal has one epoch
+// per query): xflat::Seek, a few steps from the last position, lower_bound otherwise. Returns what find would (null: no such epoch). Valid while nothing
+// is inserted or erased between calls.
+struct EpochSeek{xflat::Seek<decltype(epochs)> s{epochs};EpochState *at(uint64_t ep){auto it=s.find(ep);return it==epochs.end()?nullptr:&it->second;}};
 struct PendingReport {uint64_t addr,type,epoch;size_t count;const void *slot;VkQueryPool ts;uint32_t ts_index;uint64_t ts_value;bool ts_known;bool visible=false;bool has_value=false;uint32_t value=0;uint8_t ts_mode=0;};   // ts_mode: [ETERNAL g1] DM_GFX_SAMPLES_TS, 0 bottom-of-pipe GPU timestamp, 1 none (retire spreads one), 2 top of pipe   // has_value: [ETERNAL ui2] a ReportValue (hle_nvn.c): counter = value   // visible: [ETERNAL async] a draw of the query was left out (apipe::left_in_query)
 std::vector<PendingReport> pending_reports;
 // [ETERNAL gpu-sync] render-thread counters logged with NVN PERF: draws made between a SetRenderEnable* condition and its end (condr), dispatches
@@ -813,15 +819,15 @@ PendBox wb_box,rep_box;
 namespace reptab{
 int mode=-1;const uint64_t WINDOW=8;
 struct Entry{NVNcounterData v{};uint64_t written=0,cond=0;};   // written / cond: present+1 of the last table write / the last condition naming this address (0 = never)
-std::unordered_map<uint64_t,Entry> tab;std::unordered_map<uint64_t,uint32_t> pend;
+xflat::U64Map<Entry> tab;xflat::U64Map<uint32_t> pend;   // [ETERNAL xlat] flat open addressing (was unordered_map: a node malloc per pending report, ~3.7 ms a frame with tab[] and the probes)
 uint64_t hits=0,guest=0,skipped=0,written=0,stale_fast=0,verify_bad=0,verify_stale_bad=0,pend_miss=0;
 inline int get(){if(mode<0){const char *e=getenv("DM_GFX_REP_TABLE");mode=e?std::max(0,std::min(2,atoi(e))):0;
     if(mode)xbg_logf("NVN DM_GFX_REP_TABLE=%d (%s)",mode,mode==2?"verify: reports written to guest memory and the table, evaluate compares":"samples reports of conditional-render addresses kept in a host table, no guest write");}return mode;}
 inline bool on(){return get()>0;}
 inline void pend_add(uint64_t a){if(on())++pend[a];}
-inline void pend_del(uint64_t a){if(!on())return;auto it=pend.find(a);if(it==pend.end()){++pend_miss;return;}if(--it->second==0)pend.erase(it);}
+inline void pend_del(uint64_t a){if(!on())return;uint32_t *it=pend.find(a);if(!it){++pend_miss;return;}if(--*it==0)pend.erase(a);}
 // a pending report overlapping [a, a+32) (the walk's test: a < r.addr+16 && a+32 > r.addr) for 8-aligned report addresses
-inline bool pending_over(uint64_t a){for(int k=-1;k<4;k++)if(pend.count(a+uint64_t(8*k)))return true;return false;}
+inline bool pending_over(uint64_t a){if(!pend.size())return false;for(int k=-1;k<4;k++)if(pend.count_of(a+uint64_t(8*k)))return true;return false;}
 // write_report: the value goes to the table; true = skip the guest write (mode 1, a conditional named this address recently)
 inline bool store(uint64_t a,const NVNcounterData &v,uint64_t now){if(!on())return false;Entry &e=tab[a];e.v=v;e.written=now+1;++written;
     if(get()==1 && e.cond && now+1-e.cond<=WINDOW){++skipped;return true;}return false;}
@@ -1989,12 +1995,15 @@ void retire_slot(Slot &s){
      else for(size_t i=0;i*256<used;i++){uint32_t n=uint32_t(std::min<size_t>(256,used-i*256));if(vkGetQueryPoolResults(cfg.device,s.occlusion_pools[i],0,n,n*sizeof(uint64_t),results.data()+i*256,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT)!=VK_SUCCESS)for(uint32_t k=0;k<n;k++)results[i*256+k]=0;}
      res=results.data();}
      s.query_copied=0;
-     uint64_t last_e=UINT64_MAX;EpochState *last_es=nullptr;   // [ETERNAL cpu] with pre: the refs of a slot are nearly all of one epoch, one map lookup for a run
+     // [ETERNAL xlat] one lookup for a run of refs of one epoch, and the next epoch from a cursor (EpochSeek) instead of a tree search per ref. Only the epochs
+     // these results landed in are advanced: known flags are set nowhere else (occb::retire below advances all), every epoch's known_upto is at its maximum
+     // before this loop, so the walk over all epochs (~960 a retire, ~13 retires a frame) advanced nothing but these.
+     uint64_t last_e=UINT64_MAX;EpochState *last_es=nullptr;EpochSeek seek;
      for(size_t i=0;i<s.query_refs.size();i++){EpochState *es;
-         if(pre && s.query_refs[i].first==last_e)es=last_es;else{auto e=epochs.find(s.query_refs[i].first);es=e==epochs.end()?nullptr:&e->second;last_e=s.query_refs[i].first;last_es=es;}
+         if(s.query_refs[i].first==last_e)es=last_es;else{if(last_es)last_es->advance_known();es=seek.at(s.query_refs[i].first);last_e=s.query_refs[i].first;last_es=es;}
          if(!es)continue;uint64_t a=s.query_refs[i].second;
          if(a>=es->base && a<es->size()){auto &q=es->q[a-es->base];q.value=i<used?res[i]:0;q.known=true;}}
-     s.query_refs.clear();for(auto &e:epochs)e.second.advance_known();}
+     if(last_es)last_es->advance_known();s.query_refs.clear();}
     if(!s.occb_refs.empty()){occb::retire(s);for(auto &e:epochs)e.second.advance_known();}   // [ETERNAL occbatch] the counting-FS counters of this slot's counted draws (DM_GFX_OCC_BATCH)
     // [ETERNAL g1] DM_GFX_SAMPLES_TS: a report without a GPU timestamp (ts_mode 1) gets one spread evenly between its neighbours in the slot (the slot's begin, the GPU
     // timestamps recorded around it, the slot's end); a top-of-pipe one (ts_mode 2) never goes below an earlier report of the slot. Bottom-of-pipe values stay as read.
@@ -2241,6 +2250,7 @@ void save_pipeline_cache(){
     cache_saver=std::thread([unsaved]{setpriority(PRIO_PROCESS,0,10);write_pipeline_cache(unsaved);cache_save_busy=false;});
 }
 extern bool tex_dirty;extern uint64_t tex_dirty_tracked,tex_dirty_checks,tex_dirty_changed;extern uint64_t hash_site_bytes[4],hash_site_calls[4];extern std::map<int,uint64_t> pass_end_lines;extern uint64_t read_break_why[8],depth_feedback_reads;namespace zc{extern int enabled;extern uint64_t hits,sticky_misses,align_misses,pending_misses,mapped_bytes;void lifecycle_stats();}
+struct Descriptors;namespace drecy{void check(Descriptors *d);void report(double f);}   // [ETERNAL xlat] DM_GFX_DESC_RECYCLE (defined before draw())
 namespace zc{void strict_readback(uint64_t bytes,const void *data);   /* [ETERNAL nrec] DM_GFX_ZC_STRICT */void miss_report(double f);void copy_report(double f);void flat_report(double f);void stamp_view_addr(uint64_t address,uint64_t bytes);}namespace zcst{void report(double f);}void zord_report(double f);   /* [ETERNAL nrec6] */namespace zcw{void report(double f);}   // [ETERNAL snap-reasons] NVN PERF snap-miss line; [ETERNAL cpu] snap-copy; [ETERNAL zc31] zc-flat / zc-sticky / zcw lines
 namespace bda{void report(double f);}   // [ETERNAL] NVN PERF bda line (DM_GFX_BDA)
 #ifdef DM_GAME_ETERNAL
@@ -2358,6 +2368,7 @@ void perf_frame(){
      for(int r=0;r<4;r++){int best=-1;for(int k=0;k<32;k++)if(!used[k] && offset_changed_at[k] && (best<0 || offset_changed_at[k]>offset_changed_at[best]))best=k;if(best<0)break;used[best]=true;at+=snprintf(top+at,sizeof(top)-size_t(at),"%s%d:%.1f",r?",":"",best,offset_changed_at[best]/f);}
      xbg_logf("NVN PERF binds set_binds=%.1f offsets_per_bind=%.1f offsets_only=%.1f changed n1=%.1f n2=%.1f n3=%.1f n4+=%.1f at=%s",set_binds/f,set_binds?double(set_bind_offsets)/double(set_binds):0.0,set_binds_offsets_only/f,offset_changes[1]/f,offset_changes[2]/f,offset_changes[3]/f,(offset_changes[4]+offset_changes[5]+offset_changes[6]+offset_changes[7]+offset_changes[8]+offset_changes[9])/f,top);}
     dcost::report(f);   // [ETERNAL drawcost]
+    drecy::report(f);   // [ETERNAL xlat]
     occb::report(f);   // [ETERNAL occbatch]
     set_binds=set_bind_offsets=set_binds_offsets_only=0;for(auto &x:offset_changes)x=0;for(auto &x:offset_changed_at)x=0;xmemo_hits=0;xbg_logf("NVN PERF noload_passes_per_frame=%.2f img_cache_hits=%.1f misses=%.1f why=%.1f/%.1f/%.1f/%.1f/%.1f/%.1f/%.1f/%.1f",noload_passes/f,img_cache_hits/f,img_cache_misses/f,noload_why[0]/f,noload_why[1]/f,noload_why[2]/f,noload_why[3]/f,noload_why[4]/f,noload_why[5]/f,noload_why[6]/f,noload_why[7]/f);for(auto &w:noload_why)w=0;noload_passes=0;img_cache_hits=img_cache_misses=0;xbg_logf("NVN PERF desc_ns_per_frame memo_key=%.2f tmpl_update=%.2f alloc=%.2f setkey=%.2f build=%.2f hit_total=%.2f",desc_ns[0]/1e6/tf,desc_ns[1]/1e6/tf,desc_ns[2]/1e6/tf,desc_ns[3]/1e6/tf,desc_ns[4]/1e6/tf,desc_ns[5]/1e6/tf);for(auto &x:desc_ns)x=0;template_updates=plain_updates=0;set_cache_hits=set_cache_misses=0;
     xbg_logf("NVN PERF async=%d drains=%.2f drain_ms=%.2f pace_ms=%.2f waits=%.2f",int(gfx_async),gfx_drain_calls.exchange(0)/f,gfx_drain_ns.exchange(0)/1e6/f,gfx_pace_ns.exchange(0)/1e6/f,gfx_wait_calls.exchange(0)/f);xbg_logf("NVN PERF events defer=%d deferred=%.2f cpu_reads_pending=%llu epochs=%zu reports=%zu",int(defer_events),events_deferred/f,(unsigned long long)event_reads,epochs.size(),pending_reports.size());if(evguard::enabled){Dl_info di{};uintptr_t pc=evguard::last_pc.load();const char *mod=pc && dladdr(reinterpret_cast<void*>(pc),&di) && di.dli_fname?di.dli_fname:"?";xbg_logf("NVN PERF evguard guards=%llu exact=%llu other=%llu writes=%llu last_addr=%#llx last_pc=%#llx in %s",(unsigned long long)evguard::guards.load(),(unsigned long long)evguard::exact.load(),(unsigned long long)evguard::other.load(),(unsigned long long)evguard::writes.load(),(unsigned long long)evguard::last_addr.load(),(unsigned long long)pc,mod);
@@ -4596,7 +4607,8 @@ namespace repfast{uint64_t calls=0,pending_sum=0,epochs_sum=0,written=0,checks=0
     int mode(){static const int m=[]{const char *e=getenv("DM_GFX_REPORT_FAST");const int v=e && *e?atoi(e):1;xbg_logf("NVN DM_GFX_REPORT_FAST=%d (1 merge walk of pending reports and epochs instead of a std::map per retire, 2 + verify)",v);return v;}();return m;}}
 void resolve_known_reports(){
     size_t done=0;
-    for(;done<pending_reports.size();done++){const auto &r=pending_reports[done];if(!r.ts_known)break;auto e=epochs.find(r.epoch);bool known=true;if(e!=epochs.end()){e->second.advance_known();known=e->second.known_upto>=std::min<uint64_t>(r.count,e->second.size());}if(!known)break;if(repfast::mode())write_report(r,e==epochs.end()?nullptr:&e->second,true);else write_report(r);}
+    EpochSeek seek;   // [ETERNAL xlat] the reports are sorted by epoch: the epoch of the next one from a cursor, not a tree search per report (write_report does not touch the map)
+    for(;done<pending_reports.size();done++){const auto &r=pending_reports[done];if(!r.ts_known)break;EpochState *const es=seek.at(r.epoch);bool known=true;if(es){es->advance_known();known=es->known_upto>=std::min<uint64_t>(r.count,es->size());}if(!known)break;if(repfast::mode())write_report(r,es,true);else write_report(r);}
     if(done){pending_reports.erase(pending_reports.begin(),pending_reports.begin()+done);if(pending_reports.empty())rep_box.reset();}
     // [ETERNAL cmp16] DM_GFX_REPORT_FAST (boot; 0 = off default, 1 = on, 2 = on + verify against the map path): Eternal resets the samples counter
     // before nearly every query, so there is one epoch per query (~3000 a frame) and ~16 retires a frame each rebuilt a std::map over every pending
@@ -7294,6 +7306,7 @@ VkDescriptorSet allocate_set(VkDescriptorSetLayout layout){
 struct Descriptors {
     const LayoutEntry *entry=nullptr;VkDescriptorSet set{};VkPipelineLayout pipeline_layout{};std::vector<uint32_t> dynamic_offsets;
     bool push=false;std::vector<DescEntry> payload;   // [P5] DM_GFX_PUSH_DESC: set 0 is pushed from payload with entry->ptmpl (set stays null; dynamic_offsets are folded into the payload)
+    uint64_t rsig=0;   // [ETERNAL xlat] DM_GFX_DESC_RECYCLE=2: the record's digest at the end of its draw (0: none), compared when the slot releases it
     VkDescriptorSet sets[6]{};std::vector<uint32_t> set_offs[6];uint32_t dyn_at[7]{};uint32_t nsets=0;   // [ETERNAL stagesets2] mode 3: the set and dynamic offsets per set index; dynamic_offsets = set-major concatenation, dyn_at[s] = where set s starts in it (set = sets[0])
     void sets_clear(){for(auto &x:sets)x=VK_NULL_HANDLE;for(auto &v:set_offs)v.clear();memset(dyn_at,0,sizeof dyn_at);nsets=0;}
     std::vector<Buffer> buffers;std::vector<VkBufferView> buffer_views; // buffers: reserved up front, pointers stay valid
@@ -7365,9 +7378,11 @@ Descriptors &acquire_descriptors(){
     Descriptors *d;if(desc_free.empty()){desc_all.push_back(std::make_unique<Descriptors>());d=desc_all.back().get();}else{d=desc_free.back();desc_free.pop_back();}
     recording_slot().desc_used.push_back(d);return *d;
 }
+inline void desc_reset(Descriptors *d){d->entry=nullptr;d->push=false;d->set=VK_NULL_HANDLE;d->pipeline_layout=VK_NULL_HANDLE;d->dynamic_offsets.clear();d->buffers.clear();d->buffer_views.clear();d->storage.clear();d->written.clear();d->capture_inputs.clear();d->capture_buffers.clear();d->sets_clear();}
 void release_descriptors(Slot &s){
     for(Descriptors *d:s.desc_used){for(auto x:d->buffer_views)vkDestroyBufferView(cfg.device,x,nullptr);
-        d->entry=nullptr;d->push=false;d->set=VK_NULL_HANDLE;d->pipeline_layout=VK_NULL_HANDLE;d->dynamic_offsets.clear();d->buffers.clear();d->buffer_views.clear();d->storage.clear();d->written.clear();d->capture_inputs.clear();d->capture_buffers.clear();d->sets_clear();
+        if(d->rsig)drecy::check(d);   // [ETERNAL xlat] DM_GFX_DESC_RECYCLE=2
+        desc_reset(d);
         desc_free.push_back(d);}
     s.desc_used.clear();
 }
@@ -8911,6 +8926,26 @@ void before_pass(VkCommandBuffer cmd){if(write_seq>barrier_seq && gbar::keep(gba
 // per-frame content recheck, of the event drain, of request() evaluations and of the feedback read), descriptor writes, table-scan words, and the
 // feedback (bitmap words / ids seen, ids asked for because they had no image / to refresh a resident one, ids not registered), instrumented modules.
 // Measure P3 / P4 with it: heap=1 should cut walk_ms + recheck_ms, fb=1 with DM_GFX_BINDLESS_REQUEST=1 / 0 should cut request_ms and scan_kw.
+// [ETERNAL xlat] NVN PERF bindless-volatile: why the ids of the current mirror's volatile list are not covered by write events. Every recheck pass looks at
+// each of them (quiet_v: ~8.5k ids a pass, three mirrors a frame at the heavy spot = most of recheck_ms, 1.5 ms a pass in fast11-prof) only to find nothing
+// to do, so the reason they cannot be covered is what decides how to remove the pass. One walk per PERF window with the tests of sync_impl's reclass in its
+// order, against the generations the mirror's index was built at; diagnostics only (DM_GFX_DIAG), nothing is changed.
+void vol_census(){const Mirror &m=cur_mirror();if(!g1::diag_on() || !m.ev_valid || m.cov_im.size()!=POOL || m.vol.empty())return;
+    enum{UNTRACKED,NOT_UPLOADED,SOURCE,STALE,TWO,SPARSE,UNSAFE,NONE,COVERABLE,N};uint64_t n[N]={},rt=0;std::unordered_set<const Image*> ims;
+    for(uint32_t id:m.vol){if(id>=POOL)continue;const Image *want=nullptr;int why=-1;bool has=false;
+        for(int k=0;k<2 && why<0;k++){const TexEntry &e=m.tex[k][id];const Image *im=e.im;if(!im)continue;has=true;ims.insert(im);
+            if(want && want!=im){why=TWO;break;}
+            if(e.gen!=m.ev_live || e.pgen!=m.ev_pgen || !e.record || e.revision!=e.record->revision || find_image(e.serial)!=im){why=STALE;break;}
+            want=im;if(im->gpu_written){++rt;continue;}
+            const tex_t &t=e.record->texture;
+            if(!im->uploaded){why=NOT_UPLOADED;break;}
+            if(!t.mem || t.mem!=im->source.mem || t.L.size>im->source.L.size){why=SOURCE;break;}
+            if(im->sparse){if(!(nvn_sparse_cov && nvn_sparse_cov(t.mem,t.L.size)))why=SPARSE;}
+            else if(!im->dirty_stamp)why=UNTRACKED;
+            else if(!(nvn_dirty_event_safe && nvn_dirty_event_safe(t.mem,t.L.size)))why=UNSAFE;}
+        ++n[why>=0?why:has?COVERABLE:NONE];}
+    xbg_logf("NVN PERF bindless-volatile ids=%zu images=%zu why: untracked=%llu not_uploaded=%llu source_differs=%llu stale_entry=%llu two_images=%llu sparse=%llu tracked_unsafe=%llu no_image=%llu coverable_now=%llu (render targets among them %llu) | the recording slot's mirror; each id is looked at by every recheck pass",
+        m.vol.size(),ims.size(),(unsigned long long)n[UNTRACKED],(unsigned long long)n[NOT_UPLOADED],(unsigned long long)n[SOURCE],(unsigned long long)n[STALE],(unsigned long long)n[TWO],(unsigned long long)n[SPARSE],(unsigned long long)n[UNSAFE],(unsigned long long)n[NONE],(unsigned long long)n[COVERABLE],(unsigned long long)rt);}
 void perf_report(double f){
     struct Last{uint64_t runs,skips,glob,walk,rc,drain,req,scanw,writes,fbr,fbw,fbi,fbn,fbl,fbv,fbns,made;};static Last l{};
     const uint64_t writes=tex_writes+samp_writes,made=cnt_total.made+cnt.made;
@@ -8920,6 +8955,7 @@ void perf_report(double f){
         (req_ns_total-l.req)/1e6/f,(fbm::ns-l.fbns)/1e6/f,(writes-l.writes)/f,(scan_words_total-l.scanw)/1000.0/f,(made-l.made)/f,(fbm::reads-l.fbr)/f,(fbm::words-l.fbw)/f,(fbm::ids-l.fbi)/f,(fbm::asked_null-l.fbn)/f,(fbm::asked_lru-l.fbl)/f,(fbm::invalid-l.fbv)/f,
         (unsigned long long)heap_restamps,(unsigned long long)fb_shaders.load(),(unsigned long long)fb_accesses.load(),(unsigned long long)fb_refused.load());
     l={rf.sync_runs,rf.sync_skipped,sync_global,walk_ns,rc_ns,ev_drain_ns,req_ns_total,scan_words_total,writes,fbm::reads,fbm::words,fbm::ids,fbm::asked_null,fbm::asked_lru,fbm::invalid,fbm::ns,made};
+    vol_census();   // [ETERNAL xlat]
 }
 } // namespace bindless
 #endif
@@ -10660,6 +10696,39 @@ void report(double f){config();if(!(mode&1) && !seen && !taken)return;
     seen=taken=v_checked=v_equal=v_lower=v_higher=v_zero=0;for(auto &x:fb)x=0;}
 }
 #include "xbg_nrec_engine.h"   // [ETERNAL nrec6] S6: DM_GFX_NREC, draws recorded on the game's recording threads (namespace nrec)
+// [ETERNAL xlat] DM_GFX_DESC_RECYCLE (default 0; 1 on; 2 verify; live via DM_CTL). Every draw takes a Descriptors record (acquire_descriptors) that stays with
+// the slot until its fence (release_descriptors): ~5800 records a frame, each last touched three submissions of that slot ago, so what the draw writes into it
+// (set, layout, dynamic offsets, the kept vertex / index / block Buffers) and the release loop work on cold memory (fast11-prof: release_descriptors 0.35 %,
+// vector<Buffer>::reserve 0.41 %, Descriptors::keep 0.31 % of all samples). Nothing reads a draw's record after draw() returns unless it holds texel buffer
+// views (destroyed at the fence), capture inputs, or one of the paths named below may keep a pointer to it. Mode 1: such a record goes back to the free list
+// at the end of draw(), so the next draw takes the same, warm one. Not recycled: a record that is not the last one of the recording slot (the submission
+// ended inside the draw), one with buffer views / capture inputs / storage writebacks / a pushed payload, and any draw while the record thread, nrec, an
+// fcache plan, per-stage sets, the counting-FS occlusion batch, a capture or the provenance file are active. Mode 2 (verify): nothing is recycled; the record's
+// digest at the end of draw() is compared when the slot releases it: a difference = something wrote the record after its draw (bad=, the first 8 are logged).
+// A late reader that only reads is not detected by it. NVN PERF descrecycle.
+namespace drecy{
+int mode=-1;uint64_t recycled=0,kept[3]={},checks=0,bad=0;
+inline int get(){if(mode<0){mode=int(std::clamp(ctl_num("DM_GFX_DESC_RECYCLE",0),0ll,2ll));if(mode)xbg_logf("NVN DM_GFX_DESC_RECYCLE=%d (1: a draw's descriptor record returns to the free list when the draw ends, 2: verify only; live via DM_CTL)",mode);}return mode;}
+uint64_t sig(const Descriptors &d){uint64_t h=0x9E3779B97F4A7C15ull;auto mix=[&](uint64_t v){h=(h^v)*0x100000001B3ull;h^=h>>29;};
+    mix(uint64_t(uintptr_t(d.entry)));mix(uint64_t(uintptr_t(d.set)));mix(uint64_t(uintptr_t(d.pipeline_layout)));mix(uint64_t(d.push));mix(d.nsets);
+    mix(d.dynamic_offsets.size());for(uint32_t o:d.dynamic_offsets)mix(o);
+    mix(d.buffers.size());for(const Buffer &b:d.buffers){mix(uint64_t(uintptr_t(b.buffer)));mix(b.offset);mix(b.size);}
+    mix(d.buffer_views.size());mix(d.storage.size());mix(d.written.size());mix(d.capture_inputs.size());mix(d.capture_buffers.size());return h|1;}
+void check(Descriptors *d){++checks;
+    if(sig(*d)!=d->rsig && ++bad<=8)xbg_logf("【红】NVN desc-recycle verify: a draw's descriptor record changed after its draw (entry %p set %p offsets %zu buffers %zu written %zu views %zu)",(const void*)d->entry,(void*)d->set,d->dynamic_offsets.size(),d->buffers.size(),d->written.size(),d->buffer_views.size());
+    d->rsig=0;}
+inline void done(Descriptors &d){const int m=get();if(!m)return;
+    Slot &s=slots[slot_index];
+    if(s.desc_used.empty() || s.desc_used.back()!=&d){++kept[0];return;}
+    if(!d.buffer_views.empty() || !d.capture_inputs.empty() || !d.capture_buffers.empty() || !d.written.empty() || d.push){++kept[1];return;}
+    if(vkrec::on || nrec::rec_mode.load(std::memory_order_relaxed)>0 || fcache::cur || stagesets::ps() || occb::on() || capture.active || provenance_file){++kept[2];return;}
+    if(m==2){d.rsig=sig(d);return;}
+    s.desc_used.pop_back();desc_reset(&d);desc_free.push_back(&d);++recycled;}
+void report(double f){if(mode<=0 && !recycled && !checks)return;
+    xbg_logf("NVN PERF descrecycle mode=%d per_frame recycled=%.1f kept: not_last=%.1f views_or_writes=%.1f other_path=%.1f | records=%zu free=%zu | verify checks=%llu bad=%llu",
+        mode,recycled/f,kept[0]/f,kept[1]/f,kept[2]/f,desc_all.size(),desc_free.size(),(unsigned long long)checks,(unsigned long long)bad);
+    recycled=0;for(auto &x:kept)x=0;}
+}
 void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instances=1,uint32_t first_instance=0,const GpuIndirect *gi=nullptr){
     std::optional<XbgCpuTiming::Scope> pre_scope;if(perf_scopes)pre_scope.emplace(timing_now(),XbgCpuTiming::DrawPre);   // [ETERNAL cpu] DM_GFX_PERF_SCOPES: until CPU_SCOPE(Draw) below (skipped draws end here too)
     if(pending_prog.on){if(!pending_ready() && apipe::state_ok(nullptr)){++apipe::shader_skipped;if(state.count_samples && apipe::samples_open){apipe::left_in_query=true;++apipe::left_in_query_n;}return;}resolve_pending_prog();}   // [ETERNAL async] DM_GFX_ASYNC_PIPE 0x2: its shader still loading
@@ -11050,6 +11119,7 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
     else if(d.needs_writeback() || capture.active){unsigned saved=cur_op;cur_op=62;end_open_pass();full_barrier(c.command);cur_op=saved;VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;vkrec::CmdPipelineBarrier(c.command,VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&barrier,0,nullptr,0,nullptr);}
     DRAW_MARK(7);
     {DRAW_SCOPE(Writeback);if(capture.active){if(d.needs_writeback())d.defer_writeback();capture_read_buffers(capture_buffers);}else d.defer_writeback();}stats.draws.fetch_add(1,std::memory_order_relaxed);DRAW_MARK(8);   // diagnostics only: a seq_cst add (LDADDAL) waits for every earlier store, ~2.7% of the render thread
+    drecy::done(d);   // [ETERNAL xlat] DM_GFX_DESC_RECYCLE: nothing below reads d (the capture took its copies above)
     if(capture.active){capture_pass(p);for(auto &i:capture_inputs)capture_image(*i.image,i.has_view?&i.view:nullptr,i.label.c_str(),"post-draw",i.binding);capture.active=false;}
 }
 // 3D 画面加亮（iOS dm/gfx/nvn/nvn_mtl.m bright_lut 的 Vulkan 版；#112 vickwv fe7b655 在 Android 上做过同样的移植）：游戏每帧用
@@ -12475,6 +12545,7 @@ const char *const keys[]={"DM_GFX_COND_RENDER","DM_GFX_MEMO_GEN","DM_GFX_MEMO_GE
     "DM_GFX_RECXL","DM_GFX_RECXL_ELIM","DM_GFX_RECXL_VERIFY","DM_GFX_RECXL_MAX",   // [ETERNAL recxl]
     "DM_GFX_FCACHE","DM_GFX_FCACHE_VERIFY",   // [ETERNAL fcache]
     "DM_GFX_PIPE_WHY","DM_GFX_UBHIST","DM_GFX_NREC_UB_RING_MAX","DM_GFX_NREC_CENSUS","DM_GFX_VB_ONECALL","DM_GFX_ZC_ALIGN",   // [ETERNAL nrec] S0
+    "DM_GFX_DESC_RECYCLE",   // [ETERNAL xlat]
     "DM_GFX_ZC_STRICT",   // [ETERNAL nrec] S2
     "DM_GFX_PIPE_SHADERS",   // [ETERNAL nrec] S1
     "DM_GFX_GUEST_BARRIER","DM_GFX_NREC_INFER",   // [ETERNAL nrec] S5
@@ -12553,6 +12624,7 @@ void apply(){
         else if(!strcmp(k,"DM_GFX_FCACHE"))note=fcache::live(n);   // [ETERNAL fcache] the next draws
         else if(!strcmp(k,"DM_GFX_FCACHE_VERIFY"))fcache::live_verify(n);
         else if(!strcmp(k,"DM_GFX_PIPE_WHY") || !strcmp(k,"DM_GFX_UBHIST") || !strcmp(k,"DM_GFX_NREC_UB_RING_MAX") || !strcmp(k,"DM_GFX_NREC_CENSUS") || !strcmp(k,"DM_GFX_VB_ONECALL") || !strcmp(k,"DM_GFX_ZC_ALIGN"))note=nrecdiag::live(k,n);   // [ETERNAL nrec] S0
+        else if(!strcmp(k,"DM_GFX_DESC_RECYCLE")){drecy::get();drecy::mode=int(std::clamp(n,0ll,2ll));}   // [ETERNAL xlat] the next draws
         else if(!strcmp(k,"DM_GFX_BDA_CHECK")){bda::check=n!=0;bda::chk_told=0;}   // [ETERNAL nrec]
         else if(!strcmp(k,"DM_GFX_PREPASS_CULL")){ppcull::mode=int(std::clamp(n,0ll,2ll));note=ppcull::mode==1?"applied (GS-dropped depth-only draws with cull NONE: back-face culling)":ppcull::mode==2?"applied (front-face culling: winding check only)":"applied (off)";}   // [ETERNAL gpucost]
         else if(!strncmp(k,"DM_GFX_GPUCLK",13))note="applied at the next PERF window end";   // [ETERNAL gpucost]
