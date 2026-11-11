@@ -183,8 +183,14 @@ int ts=-1;bool tail=false,tail_gap=false,tail_broken=false,scissor1=false,diag_o
 // [ETERNAL gpucost] occ_wrapped: occlusion results >= 2^34 read at retire (a whole 720p frame of 6000 full-screen draws is 2^32.4 samples: such a value is a begin / end pair
 // the GPU accumulated out of order, end - begin wrapped; fast10-run-ts1 had a window with samples=1.16e10 per frame, TS=0 with AHEAD=4 ~1e17). A picture-free check of a stamp / drain setting (DM_GFX_SAMPLES_TS, TU_DM_OPT occ): it must stay 0. NVN PERF g1 occ_wrapped= (per frame), occ_wrapped_max=.
 uint64_t occ_wrapped=0,occ_wrapped_max=0,occ_read=0;
-void config(){if(ts>=0)return;ts=int(std::clamp(ctl_num("DM_GFX_SAMPLES_TS",1),0ll,2ll));tail=ctl_num("DM_GFX_OCC_TAIL",0)!=0;scissor1=ctl_num("DM_GFX_PROBE_SCISSOR1",0)!=0;diag_off=ctl_num("DM_GFX_DIAG",1)==0;
-    xbg_logf("NVN g1: DM_GFX_SAMPLES_TS=%d (samples report timestamp: 1 bottom of pipe, 0 from the slot's span on the CPU, 2 top of pipe) DM_GFX_OCC_TAIL=%d DM_GFX_PROBE_SCISSOR1=%d DM_GFX_DIAG=%d",ts,int(tail),int(scissor1),int(!diag_off));
+// [ETERNAL gpucost] DM_GFX_SAMPLES_TS=3 (live, default stays 1): thinned stamps. GPROF regression 11.11 (docs/GPUCOST_2026-11-05.md 11.1): the bottom-of-pipe stamp per
+// samples report costs ~1.35 us of GPU per counted pre-pass draw (~4200 a frame = 5-6 ms); mode 0 (none) removes it but was rejected (wrong sample counts / flicker with
+// AHEAD=4). Mode 3 records the bottom-of-pipe stamp for one report in DM_GFX_SAMPLES_TS_EVERY (live, default 8, 2..64); the others get the mode-0 value (spread between
+// the real stamps around them in the slot), so the stream keeps a drain every N query ends. DM_GFX_SAMPLES_TS_VERIFY=1 (live): every report still gets its real stamp
+// (the mode-1 stream and values, no gain) and the value mode 3 would have derived is compared with it: NVN PERF g1 ts_checked / ts_err_avg_us / ts_err_max_us.
+int ts_every=8,ts_skip=0;bool ts_verify=false;uint64_t ts_real=0,tsv_n=0,tsv_err=0,tsv_max=0;
+void config(){if(ts>=0)return;ts=int(std::clamp(ctl_num("DM_GFX_SAMPLES_TS",1),0ll,3ll));ts_every=int(std::clamp(ctl_num("DM_GFX_SAMPLES_TS_EVERY",8),2ll,64ll));ts_verify=ctl_num("DM_GFX_SAMPLES_TS_VERIFY",0)!=0;tail=ctl_num("DM_GFX_OCC_TAIL",0)!=0;scissor1=ctl_num("DM_GFX_PROBE_SCISSOR1",0)!=0;diag_off=ctl_num("DM_GFX_DIAG",1)==0;
+    xbg_logf("NVN g1: DM_GFX_SAMPLES_TS=%d (samples report timestamp: 1 bottom of pipe, 0 from the slot's span on the CPU, 2 top of pipe, 3 bottom of pipe for one report in DM_GFX_SAMPLES_TS_EVERY=%d, DM_GFX_SAMPLES_TS_VERIFY=%d) DM_GFX_OCC_TAIL=%d DM_GFX_PROBE_SCISSOR1=%d DM_GFX_DIAG=%d",ts,ts_every,int(ts_verify),int(tail),int(scissor1),int(!diag_off));
     // [ETERNAL gpucost] a counted draw is drained by its query end (stock Turnip) AND by its samples report's bottom-of-pipe timestamp (ts 1): only both off removes the drain
     {const char *drv=getenv("DM_VK_DRIVER");const bool occ_drv=drv && strstr(drv,"-occ");
      xbg_logf("NVN g1: per counted draw drains: query end %s, samples timestamp %s -> %s (docs/GPUCOST_2026-11-05.md: DM_VK_DRIVER=turnip27-occ3 + DM_GFX_SAMPLES_TS=0)",
@@ -745,7 +751,7 @@ struct EpochState{std::deque<EpochQuery> q;uint64_t base=0,known_upto=0,summed_u
     uint64_t prefix(uint64_t count){while(summed_upto<count && summed_upto<size()){sum+=q[summed_upto-base].value;++summed_upto;}return sum;}
     void trim(){while(base<summed_upto && !q.empty()){q.pop_front();++base;}}};
 uint64_t counter_epoch=0;std::map<uint64_t,EpochState> epochs;
-struct PendingReport {uint64_t addr,type,epoch;size_t count;const void *slot;VkQueryPool ts;uint32_t ts_index;uint64_t ts_value;bool ts_known;bool visible=false;bool has_value=false;uint32_t value=0;uint8_t ts_mode=0;};   // ts_mode: [ETERNAL g1] DM_GFX_SAMPLES_TS, 0 bottom-of-pipe GPU timestamp, 1 none (retire spreads one), 2 top of pipe   // has_value: [ETERNAL ui2] a ReportValue (hle_nvn.c): counter = value   // visible: [ETERNAL async] a draw of the query was left out (apipe::left_in_query)
+struct PendingReport {uint64_t addr,type,epoch;size_t count;const void *slot;VkQueryPool ts;uint32_t ts_index;uint64_t ts_value;bool ts_known;bool visible=false;bool has_value=false;uint32_t value=0;uint8_t ts_mode=0;};   // ts_mode (3 = real stamp kept and compared with the derived value, DM_GFX_SAMPLES_TS=3 verify): [ETERNAL g1] DM_GFX_SAMPLES_TS, 0 bottom-of-pipe GPU timestamp, 1 none (retire spreads one), 2 top of pipe   // has_value: [ETERNAL ui2] a ReportValue (hle_nvn.c): counter = value   // visible: [ETERNAL async] a draw of the query was left out (apipe::left_in_query)
 std::vector<PendingReport> pending_reports;
 // [ETERNAL gpu-sync] render-thread counters logged with NVN PERF: draws made between a SetRenderEnable* condition and its end (condr), dispatches
 // that ran without their own full barriers / COMPUTE->HOST barrier (DM_GFX_DISPATCH_LAZY)
@@ -2003,12 +2009,15 @@ void retire_slot(Slot &s){
     // timestamps recorded around it, the slot's end); a top-of-pipe one (ts_mode 2) never goes below an earlier report of the slot. Bottom-of-pipe values stay as read.
     // [ETERNAL cpu] with pre (DM_GFX_RETIRE_THREAD / CPU_FIX 0x4) a report's own timestamp comes from its pool's bulk read; ts_mode 1 reports have no query (none read)
     {const uint64_t m=timestamp_bits<64?(uint64_t(1)<<timestamp_bits)-1:~0ull;uint64_t prev=slot_tok?slot_t[0]&m:g1::last_raw;static std::vector<PendingReport*> mine,run;mine.clear();run.clear();size_t pk=0;
-     auto spread=[&](uint64_t upto){upto=std::max(upto,prev);const uint64_t step=(upto-prev)/(run.size()+1);for(size_t i=0;i<run.size();i++)run[i]->ts_value=prev+step*(i+1);run.clear();prev=upto;};
+     // [ETERNAL gpucost] ts_mode 3 (DM_GFX_SAMPLES_TS=3 verify): the report has its real stamp; the value the thinned mode would give it is compared, the real one stays
+     auto spread=[&](uint64_t upto){upto=std::max(upto,prev);const uint64_t step=(upto-prev)/(run.size()+1);for(size_t i=0;i<run.size();i++){const uint64_t dv=prev+step*(i+1);
+            if(run[i]->ts_mode==3){const uint64_t real=run[i]->ts_value&m,e=real>dv?real-dv:dv-real;++g1::tsv_n;g1::tsv_err+=e;g1::tsv_max=std::max(g1::tsv_max,e);}else run[i]->ts_value=dv;}run.clear();prev=upto;};
      for(auto &r:pending_reports)if(r.slot==&s && !r.ts_known){mine.push_back(&r);if(r.ts_mode==1){run.push_back(&r);continue;}
         uint64_t v=0;bool got=false;
         if(pre){if(pk>=s.timestamp_pools.size() || s.timestamp_pools[pk]!=r.ts){pk=0;while(pk<s.timestamp_pools.size() && s.timestamp_pools[pk]!=r.ts)++pk;}
             if(pk<pre->ts_ok.size() && pre->ts_ok[pk] && r.ts_index<64){r.ts_value=pre->ts[pk*64+r.ts_index];got=true;}}
         if(!got && vkGetQueryPoolResults(cfg.device,r.ts,r.ts_index,1,sizeof(v),&v,sizeof(v),VK_QUERY_RESULT_64_BIT)==VK_SUCCESS)r.ts_value=v;
+        if(r.ts_mode==3){run.push_back(&r);continue;}   // [ETERNAL gpucost] verify: compared in spread at the next kept stamp
         if(r.ts_mode==2 && (r.ts_value&m)<prev)r.ts_value=prev;spread(r.ts_value&m);}
      spread(slot_tok?slot_t[1]&m:prev);g1::last_raw=prev;
      for(auto *r:mine){if(tsbusy::enabled)r->ts_value=tsbusy::map(r->ts_value&m);r->ts_known=true;}}
@@ -2422,7 +2431,7 @@ void perf_frame(){
     async_report(f);   // [ETERNAL async] NVN PERF async
     if(shaders_reused || shader_reuse_mismatches){xbg_logf("NVN PERF shader_reuse window reused=%llu mismatches=%llu",(unsigned long long)shaders_reused.load(),(unsigned long long)shader_reuse_mismatches.load());shaders_reused=shader_reuse_mismatches=0;}
     if(samples_inpass_n){xbg_logf("NVN PERF samples_inpass=%.1f",samples_inpass_n/f);samples_inpass_n=0;}
-    if(g1::ts>=0){xbg_logf("NVN PERF g1 samples_ts=%d derived=%.1f top=%.1f occ_tail=%d%s uncounted_draws=%.1f probe_scissor1=%d diag=%d occ_read=%.1f occ_wrapped=%.3f occ_wrapped_max=%llu",g1::ts,g1::ts_derived/f,g1::ts_top/f,int(g1::tail),g1::tail_broken?" (off: second report)":"",g1::tail_draws/f,int(g1::scissor1),int(!g1::diag_off),g1::occ_read/f,g1::occ_wrapped/f,(unsigned long long)g1::occ_wrapped_max);g1::ts_derived=g1::ts_top=g1::tail_draws=0;g1::occ_read=g1::occ_wrapped=g1::occ_wrapped_max=0;}   // [ETERNAL g1]
+    if(g1::ts>=0){xbg_logf("NVN PERF g1 samples_ts=%d derived=%.1f top=%.1f occ_tail=%d%s uncounted_draws=%.1f probe_scissor1=%d diag=%d occ_read=%.1f occ_wrapped=%.3f occ_wrapped_max=%llu ts_every=%d ts_real=%.1f ts_verify=%d ts_checked=%.1f ts_err_avg_us=%.1f ts_err_max_us=%.1f",g1::ts,g1::ts_derived/f,g1::ts_top/f,int(g1::tail),g1::tail_broken?" (off: second report)":"",g1::tail_draws/f,int(g1::scissor1),int(!g1::diag_off),g1::occ_read/f,g1::occ_wrapped/f,(unsigned long long)g1::occ_wrapped_max,g1::ts_every,g1::ts_real/f,int(g1::ts_verify),g1::tsv_n/f,g1::tsv_n?double(g1::tsv_err)/double(g1::tsv_n)*double(properties.limits.timestampPeriod)/1000.0:0.0,double(g1::tsv_max)*double(properties.limits.timestampPeriod)/1000.0);g1::ts_derived=g1::ts_top=g1::tail_draws=0;g1::occ_read=g1::occ_wrapped=g1::occ_wrapped_max=0;g1::ts_real=g1::tsv_n=g1::tsv_err=g1::tsv_max=0;}   // [ETERNAL g1]
     if(wb_skip){xbg_logf("NVN PERF wbskip ab=%d skipped=%.1f (%.2fMB)",int(ab_frame_on),wb_skipped/f,wb_skipped_bytes/1048576.0/f);wb_skipped=wb_skipped_bytes=0;}
 #ifdef DM_GAME_ETERNAL
     if(ssbofix::mode()){namespace s=ssbofix;   // [ETERNAL ssbofix] diff writebacks per frame; beyond = changed bytes past the old 256 KiB cap (writes it dropped)
@@ -12062,9 +12071,11 @@ void execute_op(const uint32_t op,const uint8_t *p,const size_t n,unsigned depth
                 g1::rep_epoch=counter_epoch;g1::tail_gap_draws=0;g1::tail_gap=g1::tail && !g1::tail_broken;}
             // [ETERNAL g1] DM_GFX_SAMPLES_TS: what marks a samples report's completion (timestamp reports keep the bottom-of-pipe timestamp)
             const VkPipelineStageFlagBits samples_stage=samples_report && g1::ts==2?VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT:VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
-            auto samples_mark=[&](VkCommandBuffer cmd){if(samples_report && (g1::ts==0 || occb::counted_epoch==counter_epoch)){   /* [ETERNAL occbatch] an epoch counted by the counting FS: no bottom-of-pipe timestamp (WFI) */r.slot=&recording_slot();r.ts_mode=1;++g1::ts_derived;return;}
+            // [ETERNAL gpucost] DM_GFX_SAMPLES_TS=3: thin = this report is not the one in ts_every that keeps its stamp (verify: it keeps it, as ts_mode 3, to be compared)
+            const bool ts_thin=samples_report && g1::ts==3 && ++g1::ts_skip<g1::ts_every;if(samples_report && g1::ts==3 && !ts_thin)g1::ts_skip=0;
+            auto samples_mark=[&](VkCommandBuffer cmd){if(samples_report && (g1::ts==0 || (ts_thin && !g1::ts_verify) || occb::counted_epoch==counter_epoch)){   /* [ETERNAL occbatch] an epoch counted by the counting FS: no bottom-of-pipe timestamp (WFI) */r.slot=&recording_slot();r.ts_mode=1;++g1::ts_derived;return;}
                 timestamp_query(r.ts,r.ts_index,r.slot);if(cmd==VK_NULL_HANDLE){Slot &ts=recording_slot();++ts.ops;++perf.ops;cmd=ts.cmd;}   // a new pool is reset outside the pass first
-                vkrec::CmdWriteTimestamp(cmd,samples_stage,r.ts,r.ts_index);if(samples_stage==VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT){r.ts_mode=2;++g1::ts_top;}};
+                vkrec::CmdWriteTimestamp(cmd,samples_stage,r.ts,r.ts_index);if(samples_stage==VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT){r.ts_mode=2;++g1::ts_top;}else if(ts_thin)r.ts_mode=3;if(samples_report)++g1::ts_real;};
             if(type==NVN_COUNTER_TYPE_TIMESTAMP && !heavy_timestamps && !ab_off("timestamps")){
                 // A bottom-of-pipe timestamp already waits for all earlier work and may be written inside a render pass: no pass
                 // end and no full barriers, so a timestamp report no longer splits a pass on a tiling GPU (4 per D2R frame).
@@ -12472,7 +12483,7 @@ std::string path;std::thread *worker=nullptr;uint64_t seen=0;
 const char *const keys[]={"DM_GFX_COND_RENDER","DM_GFX_MEMO_GEN","DM_GFX_MEMO_GEN_VERIFY","DM_GFX_PARTS","DM_GFX_PART_DRAWS","DM_GFX_TEXSTREAM","DM_GFX_TEXSTREAM_USE_MIN_KB",
     "DM_GFX_TEXSTREAM_REG_MIN_KB","DM_GFX_TEXSTREAM_SPARSE","DM_GFX_TEXSTREAM_SYNC_US","DM_GFX_TEXSTREAM_FRAME_N","DM_GFX_TEXSTREAM_FRAME_MB","DM_GFX_TEXSTREAM_FRAME_US",
     "DM_GFX_ZC_UBO_MIN","DM_GFX_ZC_RACE","DM_GFX_ZC_INDEX","DM_GFX_SKIP_KEYS","DM_GFX_SKIP_RANGE","DM_GFX_STAGE_SETS","DM_GFX_CRUMBS","DM_GFX_CRUMBS_STALL_MS","DM_NVN_AHEAD","DM_NVN_AHEAD_MS","DM_NVN_SYNC_XWAIT","DM_NVN_SYNC_XWAIT_MS","DM_NVN_WAIT_EVENT","DM_GFX_PASS_SPLIT","DM_GFX_PARTS_LRZ","DM_GFX_MT",
-    "DM_GFX_SAMPLES_TS","DM_GFX_OCC_TAIL","DM_GFX_PROBE_SCISSOR1","DM_GFX_DIAG",   // [ETERNAL g1]
+    "DM_GFX_SAMPLES_TS","DM_GFX_SAMPLES_TS_EVERY","DM_GFX_SAMPLES_TS_VERIFY","DM_GFX_OCC_TAIL","DM_GFX_PROBE_SCISSOR1","DM_GFX_DIAG",   // [ETERNAL g1]
     "DM_GFX_DISPATCH_RUNS","DM_GFX_CLEAR_OUTSIDE","DM_GFX_PASS_GMEM","DM_GFX_PASS_GMEM_DRAWS","DM_GFX_PASS_GMEM_PIXELS","DM_GFX_OCC_COPY_WFI",   // [ETERNAL gpu] xbg_gsync.h
     "DM_GFX_PROBE_TRI1","DM_GFX_PROBE_KEEPSETS","DM_GFX_RP_DEPS",   // [ETERNAL drawcost]
     "DM_GFX_OCC_BATCH",   // [ETERNAL occbatch]
@@ -12544,7 +12555,9 @@ void apply(){
         else if(!strcmp(k,"DM_GFX_CRUMBS")){crumbs::live(g1::diag_off?0:int(n));continue;}   // [ETERNAL g1] DM_GFX_DIAG=0 keeps them off
         else if(!strcmp(k,"DM_GFX_CRUMBS_STALL_MS"))crumbs::stall_ms=unsigned(std::max(0ll,n));
         else if(!strcmp(k,"DM_GFX_MT")){mt::set_mode(int(n));note=mt::mode==2?"applied (verify)":mt::mode?"applied (workers started)":"applied (off)";}   // [ETERNAL S5]
-        else if(!strcmp(k,"DM_GFX_SAMPLES_TS")){g1::config();g1::ts=v.empty()?1:int(std::clamp(n,0ll,2ll));}   // [ETERNAL g1] the next reports
+        else if(!strcmp(k,"DM_GFX_SAMPLES_TS")){g1::config();g1::ts=v.empty()?1:int(std::clamp(n,0ll,3ll));g1::ts_skip=0;}
+        else if(!strcmp(k,"DM_GFX_SAMPLES_TS_EVERY")){g1::config();g1::ts_every=v.empty()?8:int(std::clamp(n,2ll,64ll));}   // [ETERNAL gpucost] the next reports
+        else if(!strcmp(k,"DM_GFX_SAMPLES_TS_VERIFY")){g1::config();g1::ts_verify=n!=0;}   // [ETERNAL g1] the next reports
         else if(!strcmp(k,"DM_GFX_OCC_TAIL")){g1::config();g1::tail=n!=0;if(!g1::tail)g1::tail_gap=false;}
         else if(!strcmp(k,"DM_GFX_PROBE_SCISSOR1")){g1::config();g1::scissor1=n!=0;}
         else if(!strcmp(k,"DM_GFX_PROBE_TRI1")){dcost::config();dcost::tri1=n!=0;}   // [ETERNAL drawcost] the next draws
