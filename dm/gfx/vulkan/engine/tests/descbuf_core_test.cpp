@@ -4,6 +4,10 @@
 //  - SlotLayout: random layouts (binding offsets as a driver packs them, Turnip-like sizes 64 / 128 / 192) and payloads; build() accepts every
 //    valid payload with the exact offsets, refuses missing bindings, elements past the block and overlaps, and covered_bytes is the union size;
 //  - changed(): the indices whose stride bytes differ.
+//  - plan() / BindState (descfix DB2): random command buffers (pool / non-pool tuples, classic binds in between, ring chunk switches, the heap made late,
+//    skipped identical draws) against a model of what the driver holds (two buffer bindings, the set offsets, offsets dropped by a buffer bind / a classic
+//    bind / an incompatible layout): with fix every draw's set 0 is its block and every pool draw's set 1 is heap + region; without it (the rule of
+//    0ec8974) the pool draws that follow a buffer bind made by a non-pool draw read set 1 from the ring chunk, exactly the draws old_wrong counts.
 // Build (any host C++17 compiler):
 //   clang++ -std=c++17 -O1 -UNDEBUG -o descbuf_core_test descbuf_core_test.cpp && ./descbuf_core_test
 #include "../xbg_descbuf_core.h"
@@ -54,6 +58,34 @@ int main(){
     for(int run=0;run<2000;run++){const size_t n=1+rng()%32,stride=8+8*(rng()%4);std::vector<uint8_t> a(n*stride),b;for(auto &x:a)x=uint8_t(rng());b=a;std::vector<uint32_t> want;
         for(size_t i=0;i<n;i++)if(rng()%3==0){b[i*stride+rng()%stride]^=uint8_t(1+rng()%255);want.push_back(uint32_t(i));}
         std::vector<uint32_t> got(n);const size_t k=changed(a.data(),b.data(),n,stride,got.data());got.resize(k);assert(got==want);}
+    // plan(): the driver's view
+    uint64_t pd_draws=0,pd_pool=0,pd_bad_old=0,pd_bad_fix=0,pd_oldwrong_old=0,pd_oldwrong_fix=0,pd_rebinds_old=0,pd_rebinds_fix=0;
+    {const uint64_t HEAP=0x4096442000ull,CH0=0x406d7f4000ull,CHS=0x4000000ull;
+     struct Drv{uint64_t buf[2]={0,0};uint64_t set[2]={0,0};bool valid[2]={false,false};int l1=-1;};
+     for(int fix=0;fix<2;fix++){std::mt19937_64 r2(777);   // the same sequences for both rules
+        for(int cb=0;cb<20000;cb++){
+            Drv d;BindState st;int push_l=-1;uint64_t prev_off=0,prev_hoff=0;uint32_t chunk=0;uint64_t off=0;bool heap_ready=(r2()%8)!=0;
+            const int nl=2+int(r2()%6);bool lpool[8];for(int i=0;i<nl;i++)lpool[i]=(r2()%10)<3;   // ~30% pool tuples (the level: 1418-1910 of 4778-6000 draws)
+            const int n=1+int(r2()%40);
+            for(int i=0;i<n;i++){
+                if(r2()%23==0){d.valid[0]=d.valid[1]=false;push_l=-1;}   // a classic vkCmdBindDescriptorSets (helper draw): the bind cache forgets push_l
+                const int L=int(r2()%nl);const bool pool=lpool[L];if(pool)heap_ready=true;   // heap_ensure before a pool draw
+                const uint64_t hoff=0;
+                if(push_l==L && st.bound && prev_hoff==hoff && r2()%5==0){   // identical payload: nothing recorded
+                    ++pd_draws;if(pool){++pd_pool;if(!st.old_heap)++(fix?pd_oldwrong_fix:pd_oldwrong_old);}
+                    const bool ok=d.valid[0] && d.set[0]==CH0+chunk*CHS+prev_off && (!pool || (d.valid[1] && d.set[1]==HEAP+hoff));if(!ok)++(fix?pd_bad_fix:pd_bad_old);continue;}
+                if(r2()%37==0)++chunk;off+=64*(1+r2()%30);
+                const BindPlan p=plan(st,pool,heap_ready,chunk,push_l>=0,push_l==L,prev_hoff==hoff,fix!=0);
+                if(p.old_wrong)++(fix?pd_oldwrong_fix:pd_oldwrong_old);
+                if(p.rebind){d.buf[0]=CH0+chunk*CHS;d.buf[1]=p.heap?HEAP:d.buf[0];d.valid[0]=d.valid[1]=false;++(fix?pd_rebinds_fix:pd_rebinds_old);}
+                d.set[0]=d.buf[0]+off;d.valid[0]=true;
+                if(p.both){d.set[1]=d.buf[1]+hoff;d.valid[1]=true;d.l1=L;}else if(d.l1!=L)d.valid[1]=false;   // another layout's set 0 alone: set 1 no longer usable
+                push_l=L;prev_off=off;prev_hoff=hoff;++pd_draws;if(pool)++pd_pool;
+                const bool ok=d.valid[0] && d.set[0]==CH0+chunk*CHS+off && (!pool || (d.valid[1] && d.set[1]==HEAP+hoff));if(!ok)++(fix?pd_bad_fix:pd_bad_old);
+                if(fix)assert(ok);
+                if(!fix && pool)assert(ok==!p.old_wrong);}}}   // the old rule's wrong draws are exactly the ones old_wrong counts
+     assert(pd_bad_fix==0);assert(pd_bad_old>0);assert(pd_bad_old==pd_oldwrong_old);assert(pd_oldwrong_fix==pd_oldwrong_old);}
+    printf("descbuf_core_test: bind plan: %llu draws (%llu pool; each sequence once per rule): rule of 0ec8974 %llu pool draws with set 1 on the ring chunk (old_wrong %llu, %llu buffer binds); fixed rule %llu wrong (old_wrong still counts %llu, %llu buffer binds)\n",(unsigned long long)pd_draws,(unsigned long long)pd_pool,(unsigned long long)pd_bad_old,(unsigned long long)pd_oldwrong_old,(unsigned long long)pd_rebinds_old,(unsigned long long)pd_bad_fix,(unsigned long long)pd_oldwrong_fix,(unsigned long long)pd_rebinds_fix);
     printf("descbuf_core_test: OK (%llu blocks, %llu chunk switches, %llu resets, %llu layouts, %llu refused payloads)\n",(unsigned long long)blocks,(unsigned long long)switches,(unsigned long long)resets,(unsigned long long)layouts,(unsigned long long)refused);
     return 0;
 }
