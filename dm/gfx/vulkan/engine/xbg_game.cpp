@@ -10437,6 +10437,10 @@ inline void gpu_end(VkCommandBuffer cmd){if(vkrec::on)vkrec::CmdCondEnd(reinterp
 // side in the pre-pass depth (holes seen from behind). Always counted: NVN PERF prepass (GS-dropped depth-only draws by NVN cull mode).
 namespace ppcull{
 int mode=-1;uint64_t draws=0,by_cull[4]{},forced=0,indices=0;std::map<std::array<uint32_t,5>,uint64_t> vi;   // vi: (inputs, NVN format of the first, offset, stride, index type) -> draws
+// [ETERNAL gpucost] NVN PERF prepass_cmds: what the engine records in front of those draws (the weights for the DM_GFX_GPUBENCH cases): 0 draws on the
+// bind-cache path, 1 pipeline binds, 2 set binds, 3 dynamic offsets in them, 4 viewport, 5 scissor, 6 vertex buffer calls, 7 index buffer binds, 8 draws with
+// a dynamic-state call, 9 draws inside an occlusion query, 10 draws on the fat path (one packet, not split here)
+bool cur=false;uint64_t cmd[11]{};
 inline int get(){if(mode<0)mode=int(std::clamp(ctl_num("DM_GFX_PREPASS_CULL",0),0ll,2ll));return mode;}
 void report(double f){if(!draws && mode<=0)return;
     xbg_logf("NVN PERF prepass per_frame gs_dropped_depth_only=%.1f indices=%.0f cull none=%.1f front=%.1f back=%.1f both=%.1f forced=%.1f | DM_GFX_PREPASS_CULL=%d",
@@ -10444,7 +10448,10 @@ void report(double f){if(!draws && mode<=0)return;
     {std::vector<std::pair<uint64_t,std::array<uint32_t,5>>> v;for(auto &e:vi)v.push_back({e.second,e.first});std::sort(v.begin(),v.end(),[](auto &x,auto &y){return x.first>y.first;});
      std::string t;for(size_t i=0;i<v.size() && i<4;i++){char b[128];const auto &k=v[i].second;snprintf(b,sizeof b," [inputs=%u fmt=%u vk=%u off=%u stride=%u itype=%u: %.1f]",k[0],k[1]>>16,k[1]&0xffff,k[2],k[3],k[4],v[i].first/f);t+=b;}
      if(!t.empty())xbg_logf("NVN PERF prepass_vi per_frame (vertex input of those draws, top 4):%s",t.c_str());vi.clear();}
-    draws=indices=forced=0;for(auto &c:by_cull)c=0;}
+    {const double n=cmd[0]?double(cmd[0]):1.0;
+     xbg_logf("NVN PERF prepass_cmds per_frame draws=%.1f pipe_binds=%.1f set_binds=%.1f dyn_offsets=%.1f vb_calls=%.1f ib_binds=%.1f viewport=%.1f scissor=%.1f dyn_state_draws=%.1f in_query=%.1f fat=%.1f | per draw pipe=%.3f set=%.3f offsets=%.2f vb=%.3f ib=%.3f",
+              cmd[0]/f,cmd[1]/f,cmd[2]/f,cmd[3]/f,cmd[6]/f,cmd[7]/f,cmd[4]/f,cmd[5]/f,cmd[8]/f,cmd[9]/f,cmd[10]/f,cmd[1]/n,cmd[2]/n,cmd[3]/n,cmd[6]/n,cmd[7]/n);}
+    draws=indices=forced=0;for(auto &c:by_cull)c=0;for(auto &c:cmd)c=0;}
 }
 struct GsPassthru{Shader *saved=nullptr;int cull_saved=-1;   // cull_saved: [ETERNAL gpucost] DM_GFX_PREPASS_CULL, restored with the GS
     GsPassthru(){if(gs_passthru_on<0){const char *e=getenv("DM_GFX_GS_PASSTHRU");gs_passthru_on=e?atoi(e)!=0:1;   /* default on since 28.10 (with MEMO_SIMG: heavy scenes 27.5 -> 34.8 fps, no holes seen) */xbg_logf("NVN GS pass-through DM_GFX_GS_PASSTHRU=%d",gs_passthru_on);}
@@ -10654,6 +10661,7 @@ void report(double f){config();if(!(mode&1) && !seen && !taken)return;
 }
 #include "xbg_nrec_engine.h"   // [ETERNAL nrec6] S6: DM_GFX_NREC, draws recorded on the game's recording threads (namespace nrec)
 void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instances=1,uint32_t first_instance=0,const GpuIndirect *gi=nullptr){
+    ppcull::cur=false;   // [ETERNAL gpucost] NVN PERF prepass_cmds: set below when this draw is a GS-dropped depth-only one
     std::optional<XbgCpuTiming::Scope> pre_scope;if(perf_scopes)pre_scope.emplace(timing_now(),XbgCpuTiming::DrawPre);   // [ETERNAL cpu] DM_GFX_PERF_SCOPES: until CPU_SCOPE(Draw) below (skipped draws end here too)
     if(pending_prog.on){if(!pending_ready() && apipe::state_ok(nullptr)){++apipe::shader_skipped;if(state.count_samples && apipe::samples_open){apipe::left_in_query=true;++apipe::left_in_query_n;}return;}resolve_pending_prog();}   // [ETERNAL async] DM_GFX_ASYNC_PIPE 0x2: its shader still loading
     if(missing_program){if(!(missing_program_skips++&(missing_program_skips-1)))xbg_logf("draws/dispatches skipped for missing shader bundles: %llu",(unsigned long long)missing_program_skips);return;}
@@ -10689,7 +10697,7 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
         // mode 3 also drops it from pre-pass draws with a fragment shader (alpha-tested: grates, stairs): the culling GSs copy their
         // varyings through unchanged (1899be72: in locations 2 / 3 -> out 2 / 3, position from gl_in), so the VS outputs feed the PS directly
         if(gs_bypass_mode()>=2 && (!state.shader[4] || gs_bypass_mode()>=3) && !gs_passthru.saved){gs_passthru.saved=state.shader[3];state.shader[3]=nullptr;static uint64_t dropped=0;if(!(dropped&(dropped+1)))xbg_logf("NVN GS-cull bypass: depth-only pre-pass draws without the culling GS: %llu",(unsigned long long)dropped+1);++dropped;
-            if(!state.shader[4]){++ppcull::draws;ppcull::indices+=uint64_t(uint32_t(count))*std::max<uint32_t>(1,indexed->instances);++ppcull::by_cull[state.poly.cull&3u];
+            if(!state.shader[4]){ppcull::cur=true;++ppcull::draws;ppcull::indices+=uint64_t(uint32_t(count))*std::max<uint32_t>(1,indexed->instances);++ppcull::by_cull[state.poly.cull&3u];
                 {const Shader *vs=state.shader[0];std::array<uint32_t,5> k{0,0,0,0,uint32_t(indexed->itype)};if(vs && !vs->inputs.empty() && vs->inputs[0]<16){va_st a;memcpy(&a,&state.attrib[vs->inputs[0]],4);   // [ETERNAL gpucost] NVN PERF prepass_vi
                     k[0]=uint32_t(vs->inputs.size());k[1]=(uint32_t(a.fmt)<<16)|(uint32_t(format(a.fmt))&0xffffu);k[2]=a.offset;k[3]=a.stream<16?state.stream[a.stream].stride:0;}if(ppcull::vi.size()<256)++ppcull::vi[k];}   // [ETERNAL gpucost] DM_GFX_PREPASS_CULL
                 if(ppcull::get()>0 && state.poly.cull==0){gs_passthru.cull_saved=0;state.poly.cull=ppcull::get()==1?2u:1u;++ppcull::forced;}}}}
@@ -10951,14 +10959,15 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
         if(indexed){q.flags|=vkrec::F_IDX;q.ib=ib->buffer;q.ibo=ib->offset;q.itype=uint32_t(index_type);q.count=uint32_t(count);q.inst=uint32_t(indexed->instances);q.vo=indexed->base_vertex;q.finst=uint32_t(indexed->base_instance);}
         else{q.count=uint32_t(count);q.inst=instances;q.first=uint32_t(first);q.finst=first_instance;}
         dcost::config();if(dcost::tri1){q.count=dcost::count(prim,q.count);q.inst=dcost::inst(q.inst);}   // [ETERNAL drawcost] DM_GFX_PROBE_TRI1
-        if(vkrec::CmdDrawFat(c.command,q,d.dynamic_offsets.data(),fvb.data())){bind_cache.cmd=VK_NULL_HANDLE;fat_done=true;++dcost::draws;}   // the front's bind cache no longer knows this command buffer
+        if(vkrec::CmdDrawFat(c.command,q,d.dynamic_offsets.data(),fvb.data())){bind_cache.cmd=VK_NULL_HANDLE;fat_done=true;++dcost::draws;if(ppcull::cur)++ppcull::cmd[10];}   // the front's bind cache no longer knows this command buffer
     }
     if(!fat_done){
     struct ObSwap{PipelineLease &pl;Descriptors &dd;VkPipeline p;VkPipelineLayout l;bool on;~ObSwap(){if(on){pl.pipeline=p;dd.pipeline_layout=l;}}} ob_swap{pipeline,d,pipeline.pipeline,d.pipeline_layout,ob_var!=nullptr};if(ob_var){pipeline.pipeline=ob_var->pipe;d.pipeline_layout=ob_var->layout;}   // [ETERNAL occbatch] the counting variant (put back when the block ends)
     BindCache &bc=bind_cache;if(!bind_cache_enabled || bc.cmd!=c.command || pipeline.transient){bc=BindCache{};bc.cmd=c.command;}
     dcost::config();++dcost::draws;bool dc_touch=false;const bool dc_q=open_occlusion.cmd!=VK_NULL_HANDLE;if(dc_q)++dcost::inquery;   // [ETERNAL drawcost] NVN PERF drawcost
+    const bool dc_pp=ppcull::cur;if(dc_pp){++ppcull::cmd[0];if(dc_q)++ppcull::cmd[9];}   // [ETERNAL gpucost] NVN PERF prepass_cmds
     const uint64_t dc_dyn0=dynst::sets[0]+dynst::sets[1]+dynst::sets[2]+dynst::sets[3]+dynst::sets[4]+dynst::sets[5];
-    if(bc.pipe!=pipeline.pipeline){vkrec::CmdBindPipeline(c.command,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline.pipeline);bc.pipe=pipeline.pipeline;++dcost::pipe_binds;dc_touch=true;if(dyn_draw)++dynall::binds;else bc.dall=false;}else ++binds_skipped;   // bc.dall: [ETERNAL nrec] a static pipeline ends what the dynall values were
+    if(bc.pipe!=pipeline.pipeline){vkrec::CmdBindPipeline(c.command,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline.pipeline);bc.pipe=pipeline.pipeline;++dcost::pipe_binds;if(dc_pp)++ppcull::cmd[1];dc_touch=true;if(dyn_draw)++dynall::binds;else bc.dall=false;}else ++binds_skipped;   // bc.dall: [ETERNAL nrec] a static pipeline ends what the dynall values were
     if(dyn_draw){dynall::apply(c.command,bc);++dynall::draws;}   // [ETERNAL nrec] DM_GFX_PIPE_SHADERS: the values that differ from this command buffer's
     if((dyn_state_mode()&1) && !dyn_draw){   // [ETERNAL nx2b] DM_GFX_DYN_STATE: the dynamic values this draw's state asks for, when they differ from what this command buffer holds
         const bool all=!bc.dyn;bc.dyn=true;
@@ -10971,7 +10980,7 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
         const float bias[3]={bias_constant(),state.bias[2],state.bias[0]};   // constant, clamp, slope (vkCmdSetDepthBias order)
         if(all || memcmp(bc.bias,bias,12)){memcpy(bc.bias,bias,12);vkrec::CmdDyn(c.command,4,0,bias,3);++dynst::sets[4];}
         if(all){const float lw=1.0f;vkrec::CmdDyn(c.command,5,0,&lw,1);++dynst::sets[5];}}
-    if(dynst::sets[0]+dynst::sets[1]+dynst::sets[2]+dynst::sets[3]+dynst::sets[4]+dynst::sets[5]!=dc_dyn0){++dcost::dyn_draws;dc_touch=true;}
+    if(dynst::sets[0]+dynst::sets[1]+dynst::sets[2]+dynst::sets[3]+dynst::sets[4]+dynst::sets[5]!=dc_dyn0){++dcost::dyn_draws;if(dc_pp)++ppcull::cmd[8];dc_touch=true;}
     const uint64_t dc_sb0=set_binds;
 #ifdef DM_GAME_ETERNAL
     if(stagesets::ps())stagesets::bind(bc,c.command,d);else   // [ETERNAL stagesets2] the changed run of the per-stage sets
@@ -10994,14 +11003,14 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
         if(no<=32){bc.layout=d.pipeline_layout;bc.set=d.set;bc.noff=no;if(no)memcpy(bc.off,d.dynamic_offsets.data(),no*4);}else bc.noff=UINT32_MAX;}
      else if(dc_keep && (bc.set!=d.set || (no && memcmp(bc.off,d.dynamic_offsets.data(),no*4))))++dcost::kept;   // bc keeps what is bound
      else ++binds_skipped;}
-    if(set_binds!=dc_sb0){++dcost::set_draws;dc_touch=true;}
+    if(set_binds!=dc_sb0){++dcost::set_draws;if(dc_pp){++ppcull::cmd[2];ppcull::cmd[3]+=d.dynamic_offsets.size();}dc_touch=true;}
     // [DOOM] A viewport Vulkan cannot take (zero / negative size, depth range outside [0,1], non-finite) used to be fatal; DOOM
     // sets one now and then (a crash on 28.10 right after two gamepad buttons, menu / pause transition). Such a draw covers no pixels
     // on the Switch either: it is skipped (and logged a few times) instead of ending the game.
     VkViewport viewport{};if(!draw_viewport(viewport))return;
-    if(!bc.has_vp || memcmp(&bc.vp,&viewport,sizeof viewport)){vkrec::CmdSetViewport(c.command,0,1,&viewport);bc.vp=viewport;bc.has_vp=true;++dcost::vp_sets;dc_touch=true;}else ++binds_skipped;
+    if(!bc.has_vp || memcmp(&bc.vp,&viewport,sizeof viewport)){vkrec::CmdSetViewport(c.command,0,1,&viewport);bc.vp=viewport;bc.has_vp=true;++dcost::vp_sets;if(dc_pp)++ppcull::cmd[4];dc_touch=true;}else ++binds_skipped;
     VkRect2D sc=draw_scissor();
-    if(!bc.has_sc || memcmp(&bc.sc,&sc,sizeof sc)){vkrec::CmdSetScissor(c.command,0,1,&sc);bc.sc=sc;bc.has_sc=true;++dcost::sc_sets;dc_touch=true;}else ++binds_skipped;
+    if(!bc.has_sc || memcmp(&bc.sc,&sc,sizeof sc)){vkrec::CmdSetScissor(c.command,0,1,&sc);bc.sc=sc;bc.has_sc=true;++dcost::sc_sets;if(dc_pp)++ppcull::cmd[5];dc_touch=true;}else ++binds_skipped;
     {const uint64_t vb0=dcost::vb_calls;
     if(nrecdiag::vb_one()){   // [ETERNAL nrec] DM_GFX_VB_ONECALL: the changed bindings in one call (Turnip emits the whole VB draw state per vkCmdBindVertexBuffers, plan §4.1)
         VkBuffer vb[16];VkDeviceSize vo[16];uint32_t lo=16,hi=0;
@@ -11013,12 +11022,12 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
     else
     for(auto &b:vertex_buffers){VkDeviceSize off=b.second->offset;if(b.first<16 && bc.vb[b.first]==b.second->buffer && bc.vbo[b.first]==off){++binds_skipped;continue;}
         vkrec::CmdBindVertexBuffers(c.command,b.first,1,&b.second->buffer,&off);++dcost::vb_calls;if(b.first<16){bc.vb[b.first]=b.second->buffer;bc.vbo[b.first]=off;}}
-    if(dcost::vb_calls!=vb0){++dcost::vb_draws;dc_touch=true;}}
+    if(dcost::vb_calls!=vb0){++dcost::vb_draws;if(dc_pp)ppcull::cmd[6]+=dcost::vb_calls-vb0;dc_touch=true;}}
     if(gi){zc::pin_buffer(gi->args->buffer,c.command);if(gi->count)zc::pin_buffer(gi->count->buffer,c.command);if(gi->index)zc::pin_buffer(gi->index->buffer,c.command);}
     pass_prof_draw(c.command);
     const bool cond_gpu_draw=condr::gpu_begin(c.command);
     if(ob_var){const uint32_t oc=occb::counter(ob_qabs);vkrec::CmdPushConstants(c.command,d.pipeline_layout,VK_SHADER_STAGE_FRAGMENT_BIT,0,4,&oc);}   // [ETERNAL occbatch] this draw's counter
-    if(indexed){if(bc.ib!=ib->buffer || bc.ibo!=ib->offset || bc.it!=index_type){vkrec::CmdBindIndexBuffer(c.command,ib->buffer,ib->offset,index_type);bc.ib=ib->buffer;bc.ibo=ib->offset;bc.it=index_type;++dcost::ib_binds;dc_touch=true;}else ++binds_skipped;if(gi){if(gi->count)draw_indexed_indirect_count(c.command,gi->args->buffer,gi->args->offset,gi->count->buffer,gi->count->offset,gi->max_count,gi->stride);else vkrec::CmdDrawIndexedIndirect(c.command,gi->args->buffer,gi->args->offset,1,gi->stride);}
+    if(indexed){if(bc.ib!=ib->buffer || bc.ibo!=ib->offset || bc.it!=index_type){vkrec::CmdBindIndexBuffer(c.command,ib->buffer,ib->offset,index_type);bc.ib=ib->buffer;bc.ibo=ib->offset;bc.it=index_type;++dcost::ib_binds;if(dc_pp)++ppcull::cmd[7];dc_touch=true;}else ++binds_skipped;if(gi){if(gi->count)draw_indexed_indirect_count(c.command,gi->args->buffer,gi->args->offset,gi->count->buffer,gi->count->offset,gi->max_count,gi->stride);else vkrec::CmdDrawIndexedIndirect(c.command,gi->args->buffer,gi->args->offset,1,gi->stride);}
         else vkrec::CmdDrawIndexed(c.command,dcost::count(prim,uint32_t(count)),dcost::inst(indexed->instances),0,indexed->base_vertex,indexed->base_instance);}   // [ETERNAL drawcost] DM_GFX_PROBE_TRI1
     else if(gi){if(gi->count)draw_indirect_count(c.command,gi->args->buffer,gi->args->offset,gi->count->buffer,gi->count->offset,gi->max_count,gi->stride);else vkrec::CmdDrawIndirect(c.command,gi->args->buffer,gi->args->offset,1,gi->stride);}
     else vkrec::CmdDraw(c.command,dcost::count(prim,uint32_t(count)),dcost::inst(instances),first,first_instance);   // [ETERNAL drawcost] DM_GFX_PROBE_TRI1
