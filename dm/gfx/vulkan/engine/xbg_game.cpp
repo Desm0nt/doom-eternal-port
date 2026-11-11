@@ -12561,6 +12561,7 @@ const char *const keys[]={"DM_GFX_COND_RENDER","DM_GFX_MEMO_GEN","DM_GFX_MEMO_GE
     "DM_GFX_PIPE_WHY","DM_GFX_UBHIST","DM_GFX_NREC_UB_RING_MAX","DM_GFX_NREC_CENSUS","DM_GFX_VB_ONECALL","DM_GFX_ZC_ALIGN",   // [ETERNAL nrec] S0
     "DM_GFX_DESC_RECYCLE",   // [ETERNAL xlat]
     "DM_GFX_ZC_STRICT",   // [ETERNAL nrec] S2
+    "DM_GFX_NREC","DM_GFX_NREC_OPS","DM_GFX_NREC_RUN_MAX",   // [ETERNAL nrec6] S6 (DM_GFX_NREC was handled below but never listed: a live change did not reach nrec::live)
     "DM_GFX_PIPE_SHADERS",   // [ETERNAL nrec] S1
     "DM_GFX_GUEST_BARRIER","DM_GFX_NREC_INFER",   // [ETERNAL nrec] S5
     "DM_GFX_ZC_VIEWFAST",   // [ETERNAL nrec] S2.3

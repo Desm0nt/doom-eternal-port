@@ -60,7 +60,9 @@ static const char *const fb_names[F_N] = { "global", "age", "gen", "shader", "sl
 //      order through condr::set and writes each word (0 = the host would leave the draws out). A skipped draw still costs the GPU its state commands (as on the
 //      Switch); a run without a condition record that the host leaves out whole is still not executed at all. VK_EXT_conditional_rendering is enabled with
 //      DM_GFX_NREC>0 at boot. DM_GFX_COND_RENDER=1 (the engine's own GPU predicate) keeps such runs on the old path (fallback cond_gpu).
-std::atomic<int> ops_mask{0}; uint64_t ops_ctl = ~0ull; uint64_t v_unread = 0;
+// DM_GFX_NREC_RUN_MAX=<draws> (default 512, live): a run ends after that many draws (bits 4 / 8 make runs as long as a pass: one run executes in one slot, so
+// an unbounded one would hand the GPU a whole pass late and leave slot cuts nothing to cut between).
+std::atomic<int> ops_mask{0}; std::atomic<uint32_t> run_max{512}; uint64_t ops_ctl = ~0ull; uint64_t v_unread = 0;
 inline bool op_on(int bit) { return (ops_mask.load(std::memory_order_relaxed) & bit) != 0; }
 std::atomic<uint64_t> r_handles{0}, r_ns{0}, r_draws{0}, r_native{0}, r_runs{0}, r_def[D_N] = {}, r_thread_ns[8] = {};
 uint64_t v_copied = 0, s_runs = 0, s_draws = 0, s_fb[F_N] = {}, s_fb_draws = 0, s_ns = 0, s_blocks = 0, v_checks = 0, v_bad = 0, v_bad_total = 0, pub_new = 0, pub_n = 0;
@@ -81,8 +83,8 @@ void init() { if (init_done) return; init_done = true; mode = int(std::clamp(ctl
     rec_mode.store(mode, std::memory_order_release); }
 void recipes_clear(); inline bool q_ok(); inline bool c_ok();
 // nvn-translate, every guest submit: the live sub-switch
-inline void ops_refresh() { const uint64_t g = ctl_gen.load(std::memory_order_acquire); if (g == ops_ctl) return; ops_ctl = g; const int m = int(ctl_num("DM_GFX_NREC_OPS", 0)) & 7;
-    if (m != ops_mask.load(std::memory_order_relaxed)) { xbg_logf("NVN nrec DM_GFX_NREC_OPS=%#x (1 pointer blocks of source-11 bindings, 2 pre-pass draws whose culling GS draw() drops, 4 occlusion queries inside the secondaries)", m); if (m & 4) q_ok(); if (m & 8) c_ok();   /* looked up here, before a recorder sees the bit */ ops_mask.store(m, std::memory_order_release); recipes_clear(); } }
+inline void ops_refresh() { const uint64_t g = ctl_gen.load(std::memory_order_acquire); if (g == ops_ctl) return; ops_ctl = g; const int m = int(ctl_num("DM_GFX_NREC_OPS", 0)) & 15; run_max.store(uint32_t(std::clamp(ctl_num("DM_GFX_NREC_RUN_MAX", 512), 1ll, 1000000ll)), std::memory_order_relaxed);
+    if (m != ops_mask.load(std::memory_order_relaxed)) { xbg_logf("NVN nrec DM_GFX_NREC_OPS=%#x (1 pointer blocks of source-11 bindings, 2 pre-pass draws whose culling GS draw() drops, 4 samples resets / reports inside runs with their own occlusion queries, 8 render-enable conditions inside runs as GPU predicates) DM_GFX_NREC_RUN_MAX=%u", m, run_max.load()); if (m & 4) q_ok(); if (m & 8) c_ok();   /* looked up here, before a recorder sees the bit */ ops_mask.store(m, std::memory_order_release); recipes_clear(); } }
 inline bool active() { if (!init_done) init(); if (mode > 0) ops_refresh(); return mode > 0; }
 const char *live(long long n) { init(); if (n && !prereq(why_off)) return why_off; mode = int(std::clamp(n, 0ll, 2ll)); rec_mode.store(mode, std::memory_order_release); return "applied (handles recorded from now)"; }
 
@@ -369,7 +371,7 @@ bool draw(Rec &r, uint32_t op_index, int prim, int first, int count, const p_dra
     if (s.count_samples && (want_q || (r.open >= 0 && r.nat->runs[size_t(r.open)].own_q)) && !q_reserve(*r.g)) return no(D_RING);   // whichever run takes the draw
     // ---- commit: from here the draw is native ----
     Gen &g = *r.g; const bool rt_same = r.open >= 0 && r.cur_pass == rc.pass && !memcmp(r.rt, &s.rt, sizeof(p_set_rt));
-    if (r.open >= 0 && (!rt_same || cut)) close_run(r);
+    if (r.open >= 0 && (!rt_same || cut || r.nat->runs[size_t(r.open)].draws >= run_max.load(std::memory_order_relaxed))) close_run(r);
     if (r.open < 0) {
         VkCommandBuffer cb = cb_take(g); if (!cb) return no(D_RING);
         VkCommandBufferInheritanceInfo inh{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO}; inh.renderPass = rc.pass; inh.subpass = 0; inh.occlusionQueryEnable = want_q ? VK_FALSE : VK_TRUE; inh.queryFlags = want_q ? 0 : VK_QUERY_CONTROL_PRECISE_BIT;   // want_q: no query is open in the primary when it executes
