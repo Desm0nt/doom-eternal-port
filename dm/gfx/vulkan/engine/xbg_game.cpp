@@ -460,7 +460,7 @@ extern "C" int dm_vk_desc_buf __attribute__((weak));
 extern "C" int dm_vk_nested __attribute__((weak));   // [ETERNAL nrec6] vulkan_present.cpp: VK_EXT_nested_command_buffer enabled (DM_GFX_NREC>0 at boot)
 // [ETERNAL nrec6] render passes begin with inline + secondary contents when nrec may execute secondaries in them (namespace nrec)
 inline VkSubpassContents pass_contents(){static const VkSubpassContents v=[]{const char *e=getenv("DM_GFX_NREC");return e && atoi(e)>0 && &dm_vk_nested && dm_vk_nested>0?VK_SUBPASS_CONTENTS_INLINE_AND_SECONDARY_COMMAND_BUFFERS_EXT:VK_SUBPASS_CONTENTS_INLINE;}();return v;}   // [ETERNAL descbuf] vulkan_present.cpp: VK_EXT_descriptor_buffer enabled (only with DM_GFX_DESC_BUF>0)
-namespace descbuf{extern bool audit_due;void audit(unsigned);bool addr_boot();bool on();VkDescriptorSetLayout heap_layout();void forget_view(VkImageView);void forget_samplers();void layouts_cleared();void slot_retired(unsigned);void report(double);const char *ctl(const char*,long long);}   // [ETERNAL descbuf] xbg_descbuf.h / xbg_descbuf_bind.h
+namespace descbuf{extern bool audit_due;void audit(unsigned);bool addr_boot();bool on();VkDescriptorSetLayout heap_layout();void forget_view(VkImageView);void forget_samplers();void layouts_cleared();void slot_retired(unsigned,uint64_t);void report(double);const char *ctl(const char*,long long,bool);}   // [ETERNAL descbuf] xbg_descbuf.h / xbg_descbuf_bind.h
 extern "C" int dm_vk_dynall __attribute__((weak));   // [ETERNAL nrec] vulkan_present.cpp: extended dynamic state 1/2/3 + vertex input dynamic enabled (only with DM_GFX_PIPE_SHADERS>0)
 extern "C" int dm_vk_push_desc __attribute__((weak)),dm_vk_push_max __attribute__((weak));   // [P5] vulkan_present.cpp: VK_KHR_push_descriptor enabled (only with DM_GFX_PUSH_DESC>0), its maxPushDescriptors
 extern "C" int dm_vk_unused_pending __attribute__((weak));   // [ETERNAL nx2a] vulkan_present.cpp: descriptorBindingUpdateUnusedWhilePending enabled (only with DM_GFX_PARTS)   // [ETERNAL gpu-sync] vulkan_present.cpp: VK_EXT_conditional_rendering enabled (only with DM_GFX_COND_RENDER=1)
@@ -1957,7 +1957,6 @@ PreRetire *retire_pre_take(Slot &s,std::shared_ptr<CJob> &keep);   // defined wi
 uint64_t cleanup_sub_ns[3]={};   // [ETERNAL cpu] the cleanup "writebacks" bucket split: slot writebacks, known reports, publish (NVN PERF cleanup_ms_per_frame)
 void retire_slot(Slot &s){
     if(!s.pending)return;
-    descbuf::slot_retired(unsigned(&s-slots));   // [ETERNAL descbuf] the slot's set-0 ring blocks are free again
     poolreset::finish(s);
     std::shared_ptr<CJob> pre_job;PreRetire *pre=retire_pre_take(s,pre_job);   // [ETERNAL cpu] DM_GFX_RETIRE_THREAD
     {CPU_SCOPE(Fence);bool busy=vkGetFenceStatus(cfg.device,s.fence)==VK_NOT_READY;uint64_t b0=busy?timing_clock():0;
@@ -1965,6 +1964,7 @@ void retire_slot(Slot &s){
      VK(vkWaitForFences(cfg.device,1,&s.fence,VK_TRUE,std::max<uint64_t>(cfg.fence_timeout_ns,10000000000ull)));
      if(busy){block_ns[sync_site]+=timing_clock()-b0;++block_calls[sync_site];}}
     ++perf.waits;
+    descbuf::slot_retired(unsigned(&s-slots),slot_serial-s.serial-1);   // [ETERNAL descbuf] the slot's set-0 ring blocks are free again; [descfix] after the fence wait (its GPU work is done here, not before)
     if(s.prof){
         s.prof=false;
         // 栅栏不替代查询可用性检查；按有效位数计算环绕差，只报告完整查询对。
@@ -10084,7 +10084,7 @@ struct BindCache{VkCommandBuffer cmd=VK_NULL_HANDLE;VkPipeline pipe=VK_NULL_HAND
     VkPipelineLayout bl=VK_NULL_HANDLE;VkDescriptorSet set1=VK_NULL_HANDLE;
     VkDescriptorSet ss[6]{};uint32_t sn=0,sat[7]{},soff[64]{};   // [ETERNAL stagesets2] mode 3: the sets bound under bl, their dynamic offsets by set (sat: where each set's start)
     bool dyn=false;float blend[4]{},bias[3]{};uint32_t cmp[2]{},wr[2]{},ref[2]{};VkPipelineLayout push_l=VK_NULL_HANDLE;std::vector<DescEntry> push_p;
-    bool dall=false;uint8_t db_bound=0;uint32_t db_chunk=0;VkDeviceSize db_hoff=0;uint8_t *db_prev=nullptr;};   // db_*: [ETERNAL descbuf] ring chunk + heap bound in this command buffer, the set-1 region offset, the last block (patch source)   // dall: [ETERNAL nrec] DM_GFX_PIPE_SHADERS, dynall::cache holds this command buffer's dynamic values   // push_l / push_p: [P5] DM_GFX_PUSH_DESC, the set 0 pushed last in this command buffer   // [ETERNAL nx2b] DM_GFX_DYN_STATE: the dynamic values set in this command buffer (dyn: any set yet)   // [ETERNAL nx2a] DM_GFX_STAGE_SETS: the layout of the last set bind and the set 1 it left bound (any bind)
+    bool dall=false;dbc::BindState db;VkDeviceSize db_hoff=0;bool db_have=false;std::vector<uint8_t> db_blk;};   // db*: [ETERNAL descbuf] the buffers bound in this command buffer (dbc::plan), the set-1 region offset, the last block's bytes (db_have: of push_l / push_p; the patch source, [descfix] a copy: the ring is not read back)   // dall: [ETERNAL nrec] DM_GFX_PIPE_SHADERS, dynall::cache holds this command buffer's dynamic values   // push_l / push_p: [P5] DM_GFX_PUSH_DESC, the set 0 pushed last in this command buffer   // [ETERNAL nx2b] DM_GFX_DYN_STATE: the dynamic values set in this command buffer (dyn: any set yet)   // [ETERNAL nx2a] DM_GFX_STAGE_SETS: the layout of the last set bind and the set 1 it left bound (any bind)
 // [ETERNAL nx2a] DM_GFX_STAGE_SETS (default 0; nx2android DM_VK_SETSPLIT, gfx_vk_exec.c, MIT). Stage 1 of per-stage descriptor sets: a draw rebinds only the
 // sets that changed. Today that is set 0 (the draw's own) against set 1 (the slot's bindless mirror): every set-0 change rebound both. Binding set 0 with the
 // same pipeline layout leaves set 1 bound (layouts compatible for set 0 disturb no higher set), so while bl and set1 match, set 0 is bound alone.
@@ -12585,6 +12585,7 @@ const char *const keys[]={"DM_GFX_COND_RENDER","DM_GFX_MEMO_GEN","DM_GFX_MEMO_GE
     "DM_GFX_FCACHE","DM_GFX_FCACHE_VERIFY",   // [ETERNAL fcache]
     "DM_GFX_PIPE_WHY","DM_GFX_UBHIST","DM_GFX_NREC_UB_RING_MAX","DM_GFX_NREC_CENSUS","DM_GFX_VB_ONECALL","DM_GFX_ZC_ALIGN",   // [ETERNAL nrec] S0
     "DM_GFX_DESC_RECYCLE",   // [ETERNAL xlat]
+    "DM_GFX_DESC_BUF_MEMO","DM_GFX_DESC_BUF_CACHE","DM_GFX_DESC_BUF_VERIFY_EVERY","DM_GFX_DESC_BUF_HEAPBIND","DM_GFX_DESC_BUF_MEM",   // [ETERNAL descfix] handled below (descbuf::ctl) but never listed: a live change of the first three did not reach it
     "DM_GFX_ZC_STRICT",   // [ETERNAL nrec] S2
     "DM_GFX_NREC","DM_GFX_NREC_OPS","DM_GFX_NREC_RUN_MAX",   // [ETERNAL nrec6] S6 (DM_GFX_NREC was handled below but never listed: a live change did not reach nrec::live)
     "DM_GFX_PIPE_SHADERS",   // [ETERNAL nrec] S1
@@ -12625,7 +12626,7 @@ void apply(){
     for(size_t i=0;i<NK;i++){std::string v;ctl_env(keys[i],v);if(v==last[i])continue;const std::string was=last[i];last[i]=v;++fcache::epoch;   /* [ETERNAL fcache] any live switch drops the plans */const char *k=keys[i];const long long n=v.empty()?0:strtoll(v.c_str(),nullptr,0);
         const char *note="applied";
         if(!strcmp(k,"DM_GFX_COND_RENDER")){condr::live(int(n));continue;}
-        else if(!strncmp(k,"DM_GFX_DESC_BUF",15)){note=descbuf::ctl(k,n);}   // [ETERNAL descbuf]
+        else if(!strncmp(k,"DM_GFX_DESC_BUF",15)){note=descbuf::ctl(k,n,!v.empty());}   // [ETERNAL descbuf]
         else if(!strcmp(k,"DM_GFX_MEMO_GEN") || !strcmp(k,"DM_GFX_MEMO_GEN_VERIFY")){memogen::on();if(k[15])memogen::verify=g1::diag_off?0:int(std::max(0ll,n));else memogen::mode=int(n);memogen_clear();note="applied, records cleared";}
         else if(!strcmp(k,"DM_GFX_PARTS")){if(n>0 && !(&dm_vk_unused_pending && dm_vk_unused_pending)){note="REFUSED (the device was created without UPDATE_UNUSED_WHILE_PENDING: set DM_GFX_PARTS in the env file at boot)";last[i]=was;}
             else{parts::mode=int(std::max(0ll,n));parts::seen=0;parts::serial=UINT64_MAX;}}

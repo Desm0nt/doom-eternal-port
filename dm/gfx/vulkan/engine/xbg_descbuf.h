@@ -24,9 +24,26 @@
 // or a layout holds inline uniforms (none here): counted as setoff calls, visible as CPU in the PERF line.
 // NVN PERF descbuf (per frame): blocks / full / patched / skipped (same payload), getdesc calls / cache hits / ns per block (sampled), buffer binds /
 // offset calls, heap writes, ring KiB, chunks / peak KiB; verify checks / bad.
+// [ETERNAL descfix] DB2 (the first device run, fast14: flicker + GPU time):
+//  - the bind (xbg_descbuf_bind.h, dbc::plan): buffer index 1 is the heap whenever the heap exists. Before, a non-pool draw that bound the buffers put
+//    the ring chunk there and later pool draws of that command buffer read set 1 (the pool arrays) from ring chunk + 0. DM_GFX_DESC_BUF_HEAPBIND (live,
+//    default 1; 0 = that old rule, only to reproduce it). old_wrong = pool draws the old rule leaves on the ring chunk (counted in either mode).
+//  - a block is built in the bind cache's copy (the patch source) and stored into the ring once: the ring is never read back (verify aside), so it may
+//    be write-combined memory. DM_GFX_DESC_BUF_MEM (live, default 0): 0 = HOST_CACHED | COHERENT (as before: the GPU reads it IO-coherently),
+//    1 = the first HOST_VISIBLE | COHERENT type without HOST_CACHED (what Turnip's own descriptor pools are). A slot takes the kind when it retires; the
+//    heap of the other kind is made on demand as a copy and both are written from then on (command buffers recorded before the change stay valid).
+//  - the heap layout passes VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT (boot DM_GFX_DESC_BUF_HEAP_PB, default 1), set 0 none: stock Turnip ignores it
+//    (every descriptor-buffer binding is partially bound there: no UBO load is speculatable, see tools/turnip_build patches/0002); with turnip27-occ4
+//    and TU_DM_OPT=...,dbspec set 0 is compiled like a classic set (its blocks are fully written, as the classic sets are).
+//  - counters: heap_rw (a heap entry that held a descriptor got other bytes) / heap_rw_live (while a submission is pending or parts of the recording
+//    slot were sent: the GPU may still read the old entry; same store as the classic heap mirror's) / heap_same (identical bytes, not stored);
+//    ring_resets, age_min (submissions made after a slot's own before its ring was reset; the reset is behind the slot's fence wait), foreign (a block
+//    written for a command buffer that is not the recording slot's: its ring would be reset under it; must be 0).
 #include "xbg_descbuf_core.h"
 namespace descbuf{
 std::atomic<int> mode{-1};bool memo=false,cache_on=true;int verify_every=1;uint32_t ring_bytes=4u<<20;const char *why_off="not asked";
+bool heapbind=true,heap_pb=true;int mem_want=0;   // [ETERNAL descfix] DM_GFX_DESC_BUF_HEAPBIND / _HEAP_PB / _MEM
+uint64_t old_wrong=0,heap_miss=0,heap_rw=0,heap_rw_live=0,heap_same=0,ring_resets=0,ring_age_min=UINT64_MAX,ring_foreign=0;
 VkPhysicalDeviceDescriptorBufferPropertiesEXT props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT};
 PFN_vkGetDescriptorSetLayoutSizeEXT p_size=nullptr;PFN_vkGetDescriptorSetLayoutBindingOffsetEXT p_boff=nullptr;PFN_vkGetDescriptorEXT p_get=nullptr;
 PFN_vkCmdBindDescriptorBuffersEXT p_bind=nullptr;PFN_vkCmdSetDescriptorBufferOffsetsEXT p_offs=nullptr;PFN_vkGetBufferDeviceAddress p_addr=nullptr;
@@ -45,6 +62,7 @@ inline VkDescriptorType plain(VkDescriptorType t){return t==VK_DESCRIPTOR_TYPE_U
 bool on(){if(mode>=0)return mode>0;static std::mutex om;std::lock_guard<std::mutex> g(om);if(mode>=0)return mode>0;   // warm threads may ask first (make_layout)
     auto num=[](const char *n,long long d){const char *e=getenv(n);return e && *e?strtoll(e,nullptr,0):d;};
     const int want=int(num("DM_GFX_DESC_BUF",0));memo=num("DM_GFX_DESC_BUF_MEMO",0)!=0;cache_on=num("DM_GFX_DESC_BUF_CACHE",1)!=0;verify_every=int(std::max(1ll,num("DM_GFX_DESC_BUF_VERIFY_EVERY",1)));
+    heapbind=num("DM_GFX_DESC_BUF_HEAPBIND",1)!=0;heap_pb=num("DM_GFX_DESC_BUF_HEAP_PB",1)!=0;mem_want=num("DM_GFX_DESC_BUF_MEM",0)!=0?1:0;   // [ETERNAL descfix]
     ring_bytes=uint32_t(std::clamp(num("DM_GFX_DESC_BUF_RING_KB",4096),256ll,65536ll))<<10;int m=0;
     auto refuse=[&](const char *w){why_off=w;m=0;};
     if(want<=0)refuse("DM_GFX_DESC_BUF=0");
@@ -66,6 +84,7 @@ bool on(){if(mode>=0)return mode>0;static std::mutex om;std::lock_guard<std::mut
             || props.maxSamplerDescriptorBufferRange<heap_need || props.maxResourceDescriptorBufferRange<heap_need)refuse("descriptor buffer address space / range below heap + rings");
         else m=want>=2?2:1;}
     mode=m;
+    if(m)xbg_logf("NVN descbuf: heapbind=%d (DM_GFX_DESC_BUF_HEAPBIND: 1 buffer index 1 is the heap whenever it exists, 0 the rule of fast14) mem=%d (DM_GFX_DESC_BUF_MEM: 0 cached coherent, 1 uncached) heap_pb=%d (DM_GFX_DESC_BUF_HEAP_PB: the heap layout's bindings flagged PARTIALLY_BOUND)",int(heapbind),mem_want,int(heap_pb));
     xbg_logf("NVN descbuf DM_GFX_DESC_BUF=%d -> %s%s%s (memo=%d DM_GFX_DESC_BUF_MEMO, cache=%d, verify every %d, ring %u KiB a chunk) props: align=%llu bindings=%u/%u/%u sizes ubo=%zu ssbo=%zu img=%zu simg=%zu samp=%zu comb=%zu utex=%zu stex=%zu robust=%u bufferless_push=%u",
         want,m==2?"VERIFY":m?"on":"off",m?"":": ",m?"":why_off,int(memo),int(cache_on),verify_every,ring_bytes>>10,(unsigned long long)props.descriptorBufferOffsetAlignment,props.maxDescriptorBufferBindings,props.maxResourceDescriptorBufferBindings,props.maxSamplerDescriptorBufferBindings,
         props.uniformBufferDescriptorSize,props.storageBufferDescriptorSize,props.sampledImageDescriptorSize,props.storageImageDescriptorSize,props.samplerDescriptorSize,props.combinedImageSamplerDescriptorSize,props.uniformTexelBufferDescriptorSize,props.storageTexelBufferDescriptorSize,
@@ -73,18 +92,19 @@ bool on(){if(mode>=0)return mode>0;static std::mutex om;std::lock_guard<std::mut
     return m>0;}
 inline bool verify_now(){return mode==2 && (++verify_tick%uint64_t(verify_every))==0;}
 inline bool nomemo(){return mode>0 && !memo;}   // descriptors(): the graphics memo is skipped
-// ---- memory: host-visible coherent (cached if the device has it: the patch copy and verify read it back), DESCRIPTOR_BUFFER usage + device address
+// ---- memory: host-visible coherent, DESCRIPTOR_BUFFER usage + device address. kind 0: HOST_CACHED too if the device has such a type (as before DB2);
+// kind 1: the first such type without HOST_CACHED (write-combined on Turnip / KGSL; the ring and the heap are only stored into, verify aside)
 struct Mem{VkBuffer buf=VK_NULL_HANDLE;VkDeviceMemory mem=VK_NULL_HANDLE;uint8_t *map=nullptr;VkDeviceAddress dev=0;VkDeviceSize size=0;};
 constexpr VkBufferUsageFlags usage_bits=VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT|VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT|VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 uint64_t mem_bytes=0;
-Mem make_mem(VkDeviceSize n,const char *what){Mem m;m.size=n;VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bi.size=n;bi.usage=usage_bits;bi.sharingMode=VK_SHARING_MODE_EXCLUSIVE;VK(vkCreateBuffer(cfg.device,&bi,nullptr,&m.buf));
+Mem make_mem(VkDeviceSize n,const char *what,int kind=0){Mem m;m.size=n;VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bi.size=n;bi.usage=usage_bits;bi.sharingMode=VK_SHARING_MODE_EXCLUSIVE;VK(vkCreateBuffer(cfg.device,&bi,nullptr,&m.buf));
     VkMemoryRequirements rq{};vkGetBufferMemoryRequirements(cfg.device,m.buf,&rq);const VkMemoryPropertyFlags want=VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;uint32_t type=UINT32_MAX;
-    for(uint32_t i=0;i<memories.memoryTypeCount && type==UINT32_MAX;i++)if((rq.memoryTypeBits>>i&1) && (memories.memoryTypes[i].propertyFlags&(want|VK_MEMORY_PROPERTY_HOST_CACHED_BIT))==(want|VK_MEMORY_PROPERTY_HOST_CACHED_BIT))type=i;
-    if(type==UINT32_MAX)type=memory_type(rq.memoryTypeBits,want);
+    for(uint32_t i=0;i<memories.memoryTypeCount && type==UINT32_MAX;i++)if((rq.memoryTypeBits>>i&1) && (memories.memoryTypes[i].propertyFlags&(want|VK_MEMORY_PROPERTY_HOST_CACHED_BIT))==(kind?want:(want|VK_MEMORY_PROPERTY_HOST_CACHED_BIT)))type=i;
+    if(type==UINT32_MAX)type=memory_type(rq.memoryTypeBits,want);   // no type of that kind: any coherent one (logged below with its flags)
     VkMemoryAllocateFlagsInfo fl{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};fl.flags=VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};ai.pNext=&fl;ai.allocationSize=rq.size;ai.memoryTypeIndex=type;
     VK(vkAllocateMemory(cfg.device,&ai,nullptr,&m.mem));VK(vkBindBufferMemory(cfg.device,m.buf,m.mem,0));void *p=nullptr;VK(vkMapMemory(cfg.device,m.mem,0,VK_WHOLE_SIZE,0,&p));m.map=static_cast<uint8_t*>(p);memset(m.map,0,size_t(n));
     VkBufferDeviceAddressInfo a{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};a.buffer=m.buf;m.dev=p_addr(cfg.device,&a);mem_bytes+=n;
-    xbg_logf("NVN descbuf: %s %llu KiB at %#llx (memory type %u flags %#x; %llu KiB of descriptor buffers)",what,(unsigned long long)(n>>10),(unsigned long long)m.dev,type,unsigned(memories.memoryTypes[type].propertyFlags),(unsigned long long)(mem_bytes>>10));
+    xbg_logf("NVN descbuf: %s %llu KiB at %#llx (kind %d: memory type %u flags %#x; %llu KiB of descriptor buffers)",what,(unsigned long long)(n>>10),(unsigned long long)m.dev,kind,type,unsigned(memories.memoryTypes[type].propertyFlags),(unsigned long long)(mem_bytes>>10));
     need(m.dev && (m.dev%props.descriptorBufferOffsetAlignment)==0,"Descriptor buffer address not aligned");return m;}
 inline VkDeviceAddress addr(VkBuffer b){if(!b)return 0;VkBufferDeviceAddressInfo a{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};a.buffer=b;return p_addr(cfg.device,&a);}   // no cache: Turnip reuses destroyed handles (bda::forget's lesson); its call is a field read
 // ---- the descriptor bytes of a payload entry (one classic write's content: buffer info with the dynamic offset folded in / image info / texel view)
@@ -139,45 +159,68 @@ bool ensure_lay(const LayoutEntry &e,const std::vector<VkWriteDescriptorSet> &wr
     lays.emplace(&e,std::move(L));return true;}
 const Lay *lay_of(const LayoutEntry *e){auto f=lays.find(e);return f==lays.end()?nullptr:&f->second;}
 void layouts_cleared(){lays.clear();}   // clear_descriptor_caches: the LayoutEntry objects go
-// Writes a block: prev (same layout, the block before in this command buffer) copied and only the changed entries got again, else every entry over zeros.
-void write_block(uint8_t *dst,const Lay &L,const DescEntry *pay,size_t n,const uint8_t *prev,const DescEntry *prev_pay){
+// Writes a block. blk is the command buffer's copy of its last block (the bind cache's): patch = it holds a block of this layout whose payload was
+// prev_pay, so only the changed entries are got again; else every entry over zeros. Then one store into the ring (never read back: verify aside).
+void write_block(uint8_t *dst,const Lay &L,const DescEntry *pay,size_t n,std::vector<uint8_t> &blk,bool patch,const DescEntry *prev_pay){
     const bool timed=(++sample_tick&15)==0;const uint64_t t0=timed?timing_clock():0;
-    if(prev && prev_pay){memcpy(dst,prev,L.size);static std::vector<uint32_t> ch;ch.resize(n);const size_t k=dbc::changed(reinterpret_cast<const uint8_t*>(prev_pay),reinterpret_cast<const uint8_t*>(pay),n,sizeof(DescEntry),ch.data());
-        for(size_t j=0;j<k;j++){const uint32_t i=ch[j];get(VkDescriptorType(L.sl.type[i]),pay[i],dst+L.sl.off[i],L.sl.bytes[i]);}++patched;}
-    else{memset(dst,0,L.size);for(size_t i=0;i<n;i++)get(VkDescriptorType(L.sl.type[i]),pay[i],dst+L.sl.off[i],L.sl.bytes[i]);++full;}
+    if(patch && prev_pay && blk.size()==L.size){static std::vector<uint32_t> ch;ch.resize(n);const size_t k=dbc::changed(reinterpret_cast<const uint8_t*>(prev_pay),reinterpret_cast<const uint8_t*>(pay),n,sizeof(DescEntry),ch.data());
+        for(size_t j=0;j<k;j++){const uint32_t i=ch[j];get(VkDescriptorType(L.sl.type[i]),pay[i],blk.data()+L.sl.off[i],L.sl.bytes[i]);}++patched;}
+    else{patch=false;blk.assign(L.size,0);for(size_t i=0;i<n;i++)get(VkDescriptorType(L.sl.type[i]),pay[i],blk.data()+L.sl.off[i],L.sl.bytes[i]);++full;}
+    memcpy(dst,blk.data(),L.size);
     if(timed){write_ns+=(timing_clock()-t0)*16;write_n+=16;}
-    if(verify_now()){uint8_t chk[256];for(size_t i=0;i<n;i++){get(VkDescriptorType(L.sl.type[i]),pay[i],chk,L.sl.bytes[i],true);++vchecks;
+    if(verify_now()){uint8_t chk[256];for(size_t i=0;i<n;i++){get(VkDescriptorType(L.sl.type[i]),pay[i],chk,L.sl.bytes[i],true);++vchecks;   // the ring's bytes (what the GPU reads), not the copy
         if(memcmp(chk,dst+L.sl.off[i],L.sl.bytes[i])){++vbad;static unsigned told=0;if(told++<16)xbg_logf("【红】NVN descbuf verify set0: layout %p entry %zu binding %u element %u type %u at +%u differs from the classic write's descriptor (%s block)",
-            (void*)L.l,i,unsigned(L.sig[i]>>40),unsigned((L.sig[i]>>8)&0xffffffffu),L.sl.type[i],L.sl.off[i],prev?"patched":"full");}}}}
+            (void*)L.l,i,unsigned(L.sig[i]>>40),unsigned((L.sig[i]>>8)&0xffffffffu),L.sl.type[i],L.sl.off[i],patch?"patched":"full");}}}}
 // ---- the heap (set 1): one region per bindless mirror, the layout of bindless::layout() with DESCRIPTOR_BUFFER_BIT (no update-after-bind flags)
-std::mutex hmu;VkDescriptorSetLayout heap_l=VK_NULL_HANDLE;uint32_t heap_region=0,heap_off[4]={},heap_n=0;Mem heap;
+std::mutex hmu;VkDescriptorSetLayout heap_l=VK_NULL_HANDLE;uint32_t heap_region=0,heap_off[4]={},heap_n=0;
+Mem heaps[2];Mem heap;   // [ETERNAL descfix] heaps[kind] (DM_GFX_DESC_BUF_MEM), both written once both exist; heap = the kind new slots bind (nrec's recipes read heap.dev)
 VkDescriptorSetLayout heap_layout(){if(!on())return VK_NULL_HANDLE;std::lock_guard<std::mutex> g(hmu);
     if(!heap_l && bindless::available){using namespace bindless;const VkShaderStageFlags all=VK_SHADER_STAGE_ALL_GRAPHICS|VK_SHADER_STAGE_COMPUTE_BIT;
         VkDescriptorSetLayoutBinding b[BINDINGS+1]={{TEX2D,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,POOL,all,nullptr},{TEX3D,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,POOL,all,nullptr},{SAMP,VK_DESCRIPTOR_TYPE_SAMPLER,POOL,all,nullptr},{FB,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,all,nullptr}};
         const uint32_t nb=fb_on()?BINDINGS+1:BINDINGS;VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};li.flags=layout_flags();li.bindingCount=nb;li.pBindings=b;
-        if(vkCreateDescriptorSetLayout(cfg.device,&li,nullptr,&heap_l)!=VK_SUCCESS){heap_l=VK_NULL_HANDLE;xbg_logf("【红】NVN descbuf: heap layout creation failed");return heap_l;}
+        // [ETERNAL descfix] the pool arrays are partially bound (as bindless::layout() says for the classic mirror); said explicitly, so a driver that
+        // takes descriptor-buffer layouts at their word (turnip27-occ4 TU_DM_OPT dbspec) keeps treating the heap so while set 0 becomes fully bound
+        VkDescriptorBindingFlags pbf[BINDINGS+1];for(auto &x:pbf)x=VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+        VkDescriptorSetLayoutBindingFlagsCreateInfo bfi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};bfi.bindingCount=nb;bfi.pBindingFlags=pbf;if(heap_pb)li.pNext=&bfi;
+        if(vkCreateDescriptorSetLayout(cfg.device,&li,nullptr,&heap_l)!=VK_SUCCESS){heap_l=VK_NULL_HANDLE;xbg_logf("【红】NVN descbuf: heap layout creation failed (heap_pb=%d: DM_GFX_DESC_BUF_HEAP_PB=0 leaves the binding flags out)",int(heap_pb));return heap_l;}
         VkDeviceSize sz=0;p_size(cfg.device,heap_l,&sz);const VkDeviceSize al=props.descriptorBufferOffsetAlignment;heap_region=uint32_t((sz+al-1)/al*al);
         for(uint32_t i=0;i<nb;i++){VkDeviceSize o=0;p_boff(cfg.device,heap_l,i,&o);heap_off[i]=uint32_t(o);}
-        xbg_logf("NVN descbuf: heap layout %u bindings, region %u KiB (2D +%u 3D +%u samplers +%u fb +%u)",nb,heap_region>>10,heap_off[0],heap_off[1],heap_off[2],nb>3?heap_off[3]:0);}
+        xbg_logf("NVN descbuf: heap layout %u bindings, region %u KiB (2D +%u 3D +%u samplers +%u fb +%u) partially_bound flags=%d",nb,heap_region>>10,heap_off[0],heap_off[1],heap_off[2],nb>3?heap_off[3]:0,int(heap_pb));}
     return heap_l;}
 inline unsigned regions(){return bindless::heap_mode()?1u:slot_max;}
-void heap_ensure(){if(heap.buf)return;need(heap_layout()!=VK_NULL_HANDLE,"Descriptor-buffer heap layout unavailable");heap_n=regions();heap=make_mem(VkDeviceSize(heap_region)*heap_n,"heap (set 1)");}
+// The heap of a kind: made on demand; the second one starts as a copy of the first (every entry written so far).
+void heap_ensure(int kind){kind=kind?1:0;if(heaps[kind].buf)return;need(heap_layout()!=VK_NULL_HANDLE,"Descriptor-buffer heap layout unavailable");if(!heap_n)heap_n=regions();
+    Mem m=make_mem(VkDeviceSize(heap_region)*heap_n,kind?"heap (set 1, uncached)":"heap (set 1)",kind);const Mem &o=heaps[kind^1];if(o.buf)memcpy(m.map,o.map,size_t(m.size));
+    heaps[kind]=m;if(kind==mem_want || !heap.buf)heap=m;}
+inline const Mem &heap_ref(){return heaps[0].buf?heaps[0]:heaps[1];}   // read side (rewrite counters, audit): the cached one when it exists
 inline VkDeviceSize region_off(unsigned mi){return VkDeviceSize(mi<heap_n?mi:0)*heap_region;}
+// The GPU may still read the heap: a submission not retired, or parts of the recording slot already sent.
+inline bool heap_in_flight(){for(unsigned i=0;i<slot_count;i++)if(slots[i].pending)return true;return slots[slot_index].parts_sent!=0;}
 // bindless::sync_impl's writes to mirror mi (dstBinding = TEX2D / TEX3D / SAMP / FB, dstArrayElement = pool id): the same descriptors into its region.
-void heap_put(unsigned mi,const VkWriteDescriptorSet *w,size_t n){if(mode<=0)return;heap_ensure();uint8_t *base=heap.map+region_off(mi);
+void heap_put(unsigned mi,const VkWriteDescriptorSet *w,size_t n){if(mode<=0)return;heap_ensure(mem_want);if(heap.buf!=heaps[mem_want].buf)heap=heaps[mem_want];const bool live=heap_in_flight();const Mem &rd=heap_ref();
     for(size_t i=0;i<n;i++){const uint32_t b=w[i].dstBinding;if(b>3 || !w[i].descriptorCount)continue;const VkDescriptorType t=w[i].descriptorType;const uint32_t s=dsize(t);
         for(uint32_t k=0;k<w[i].descriptorCount;k++){DescEntry e{};if(w[i].pBufferInfo)e.buffer=w[i].pBufferInfo[k];else if(w[i].pImageInfo)e.image=w[i].pImageInfo[k];else if(w[i].pTexelBufferView)e.view=w[i].pTexelBufferView[k];
-            uint8_t *dst=base+heap_off[b]+uint64_t(w[i].dstArrayElement+k)*s;get(t,e,dst,s);++heap_writes;
-            if(mode==2 && (heap_writes%uint64_t(verify_every))==0){uint8_t chk[256];get(t,e,chk,s,true);++hchecks;if(memcmp(chk,dst,s)){++hbad;static unsigned told=0;if(told++<16)xbg_logf("【红】NVN descbuf verify heap: mirror %u binding %u id %u differs from the driver's descriptor",mi,b,w[i].dstArrayElement+k);}}}}}
+            const VkDeviceSize at=region_off(mi)+heap_off[b]+uint64_t(w[i].dstArrayElement+k)*s;uint8_t tmp[256];get(t,e,tmp,s);++heap_writes;
+            const uint8_t *old=rd.map+at;
+            if(!memcmp(old,tmp,s))++heap_same;   // the entry already holds these bytes: no store (nothing changes under a submission that reads it)
+            else{bool had=false;for(uint32_t z=0;z<s && !had;z++)had=old[z]!=0;if(had){++heap_rw;if(live)++heap_rw_live;}
+                for(Mem &h:heaps)if(h.buf)memcpy(h.map+at,tmp,s);}
+            if(mode==2 && (heap_writes%uint64_t(verify_every))==0){uint8_t chk[256];get(t,e,chk,s,true);
+                for(Mem &h:heaps)if(h.buf){++hchecks;if(memcmp(chk,h.map+at,s)){++hbad;static unsigned told=0;if(told++<16)xbg_logf("【红】NVN descbuf verify heap: mirror %u binding %u id %u differs from the driver's descriptor (heap kind %d)",mi,b,w[i].dstArrayElement+k,int(&h-heaps));}}}}}}
 // ---- the frame slots' rings (set 0 blocks); reset when the slot retires (its submissions finished on the GPU)
-struct SlotRing{dbc::Ring r;std::vector<Mem> chunks;};SlotRing rings[slot_max];uint64_t chunk_made=0;
-SlotRing &ring(unsigned si){SlotRing &s=rings[si];if(!s.r.chunk_bytes)s.r.init(ring_bytes,uint32_t(props.descriptorBufferOffsetAlignment));return s;}
-void slot_retired(unsigned si){if(mode<=0 || si>=slot_max)return;SlotRing &s=rings[si];if(s.r.chunk_bytes){ring_used+=s.r.used;s.r.reset();}}
+struct SlotRing{dbc::Ring r;std::vector<Mem> chunks[2];int kind=0;};SlotRing rings[slot_max];uint64_t chunk_made=0;   // chunks[kind]; kind: what this slot's recording uses (taken at its retire)
+SlotRing &ring(unsigned si){SlotRing &s=rings[si];if(!s.r.chunk_bytes){s.r.init(ring_bytes,uint32_t(props.descriptorBufferOffsetAlignment));s.kind=mem_want;}return s;}
+// retire_slot, after the slot's fence wait: nothing of this slot runs on the GPU any more. age: submissions made after this slot's own.
+void slot_retired(unsigned si,uint64_t age){if(mode<=0 || si>=slot_max)return;SlotRing &s=rings[si];if(!s.r.chunk_bytes)return;
+    if(s.r.used){++ring_resets;ring_age_min=std::min(ring_age_min,age);}ring_used+=s.r.used;s.r.reset();s.kind=mem_want;}
 // DM_CTL (live): DM_GFX_DESC_BUF_MEMO / _CACHE / _VERIFY_EVERY; DM_GFX_DESC_BUF itself is boot-only.
-const char *ctl(const char *k,long long n){if(!strcmp(k,"DM_GFX_DESC_BUF"))return "refused: boot-only (device extension, layouts and pipelines are made for it)";
+const char *ctl(const char *k,long long n,bool has){if(!strcmp(k,"DM_GFX_DESC_BUF"))return "refused: boot-only (device extension, layouts and pipelines are made for it)";
     on();if(mode<=0)return "refused: DM_GFX_DESC_BUF is off";
     if(!strcmp(k,"DM_GFX_DESC_BUF_MEMO")){memo=n!=0;return "applied (graphics descriptor memo)";}
-    if(!strcmp(k,"DM_GFX_DESC_BUF_CACHE")){cache_on=n!=0;if(!cache_on){std::lock_guard<std::mutex> g(cmu);cache.clear();}return "applied";}
+    if(!strcmp(k,"DM_GFX_DESC_BUF_CACHE")){cache_on=has?n!=0:true;if(!cache_on){std::lock_guard<std::mutex> g(cmu);cache.clear();}return "applied";}
     if(!strcmp(k,"DM_GFX_DESC_BUF_VERIFY_EVERY")){verify_every=int(std::max(1ll,n));return mode==2?"applied":"applied (verify needs DM_GFX_DESC_BUF=2 at boot)";}
+    if(!strcmp(k,"DM_GFX_DESC_BUF_HEAPBIND")){heapbind=has?n!=0:true;bind_cache_reset();return heapbind?"applied (buffer index 1 = the heap whenever it exists)":"applied (0: the rule of fast14, pool draws after a non-pool buffer bind read set 1 from the ring chunk; diagnosis only)";}
+    if(!strcmp(k,"DM_GFX_DESC_BUF_MEM")){mem_want=has && n!=0?1:0;return "applied (each slot takes the kind at its next retire: 0 cached coherent, 1 uncached)";}
+    if(!strcmp(k,"DM_GFX_DESC_BUF_HEAP_PB"))return "refused: boot-only (the heap layout is made once)";
     return "unknown DM_GFX_DESC_BUF_* name";}
 }
