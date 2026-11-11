@@ -734,14 +734,16 @@ struct Retire {
 // Deferred GPU->CPU results. Storage writebacks and counter reports are
 // resolved at the end of each guest submission (when the guest may observe
 // completion) or earlier if anything touches the affected guest memory.
+#include "xbg_flat.h"   // [ETERNAL xlat] allocation-free containers (epochs, reptab)
 struct EpochQuery {const void *slot;VkQueryPool pool;uint32_t index;uint64_t value;bool known;};
 // Occlusion counters accumulate from the last reset; the game may never reset, so queries are kept
 // incrementally: known prefix and folded prefix sum advance once, consumed entries are dropped (C103).
-struct EpochState{std::deque<EpochQuery> q;uint64_t base=0,known_upto=0,summed_upto=0,sum=0;uint64_t size()const{return base+q.size();}
+struct EpochState{xflat::SmallQueue<EpochQuery> q;   // [ETERNAL xlat] was std::deque: a 4 KB block + map array per epoch, one epoch per query in Eternal
+    uint64_t base=0,known_upto=0,summed_upto=0,sum=0;uint64_t size()const{return base+q.size();}
     void advance_known(){while(known_upto<size() && q[known_upto-base].known)++known_upto;}
     uint64_t prefix(uint64_t count){while(summed_upto<count && summed_upto<size()){sum+=q[summed_upto-base].value;++summed_upto;}return sum;}
     void trim(){while(base<summed_upto && !q.empty()){q.pop_front();++base;}}};
-uint64_t counter_epoch=0;std::map<uint64_t,EpochState> epochs;
+uint64_t counter_epoch=0;std::map<uint64_t,EpochState,std::less<uint64_t>,xflat::FreeListAlloc<std::pair<const uint64_t,EpochState>>> epochs;   // [ETERNAL xlat] nodes from a free list
 struct PendingReport {uint64_t addr,type,epoch;size_t count;const void *slot;VkQueryPool ts;uint32_t ts_index;uint64_t ts_value;bool ts_known;bool visible=false;bool has_value=false;uint32_t value=0;uint8_t ts_mode=0;};   // ts_mode: [ETERNAL g1] DM_GFX_SAMPLES_TS, 0 bottom-of-pipe GPU timestamp, 1 none (retire spreads one), 2 top of pipe   // has_value: [ETERNAL ui2] a ReportValue (hle_nvn.c): counter = value   // visible: [ETERNAL async] a draw of the query was left out (apipe::left_in_query)
 std::vector<PendingReport> pending_reports;
 // [ETERNAL gpu-sync] render-thread counters logged with NVN PERF: draws made between a SetRenderEnable* condition and its end (condr), dispatches
@@ -813,15 +815,15 @@ PendBox wb_box,rep_box;
 namespace reptab{
 int mode=-1;const uint64_t WINDOW=8;
 struct Entry{NVNcounterData v{};uint64_t written=0,cond=0;};   // written / cond: present+1 of the last table write / the last condition naming this address (0 = never)
-std::unordered_map<uint64_t,Entry> tab;std::unordered_map<uint64_t,uint32_t> pend;
+xflat::U64Map<Entry> tab;xflat::U64Map<uint32_t> pend;   // [ETERNAL xlat] flat open addressing (was unordered_map: a node malloc per pending report, ~3.7 ms a frame with tab[] and the probes)
 uint64_t hits=0,guest=0,skipped=0,written=0,stale_fast=0,verify_bad=0,verify_stale_bad=0,pend_miss=0;
 inline int get(){if(mode<0){const char *e=getenv("DM_GFX_REP_TABLE");mode=e?std::max(0,std::min(2,atoi(e))):0;
     if(mode)xbg_logf("NVN DM_GFX_REP_TABLE=%d (%s)",mode,mode==2?"verify: reports written to guest memory and the table, evaluate compares":"samples reports of conditional-render addresses kept in a host table, no guest write");}return mode;}
 inline bool on(){return get()>0;}
 inline void pend_add(uint64_t a){if(on())++pend[a];}
-inline void pend_del(uint64_t a){if(!on())return;auto it=pend.find(a);if(it==pend.end()){++pend_miss;return;}if(--it->second==0)pend.erase(it);}
+inline void pend_del(uint64_t a){if(!on())return;uint32_t *it=pend.find(a);if(!it){++pend_miss;return;}if(--*it==0)pend.erase(a);}
 // a pending report overlapping [a, a+32) (the walk's test: a < r.addr+16 && a+32 > r.addr) for 8-aligned report addresses
-inline bool pending_over(uint64_t a){for(int k=-1;k<4;k++)if(pend.count(a+uint64_t(8*k)))return true;return false;}
+inline bool pending_over(uint64_t a){if(!pend.size())return false;for(int k=-1;k<4;k++)if(pend.count_of(a+uint64_t(8*k)))return true;return false;}
 // write_report: the value goes to the table; true = skip the guest write (mode 1, a conditional named this address recently)
 inline bool store(uint64_t a,const NVNcounterData &v,uint64_t now){if(!on())return false;Entry &e=tab[a];e.v=v;e.written=now+1;++written;
     if(get()==1 && e.cond && now+1-e.cond<=WINDOW){++skipped;return true;}return false;}
