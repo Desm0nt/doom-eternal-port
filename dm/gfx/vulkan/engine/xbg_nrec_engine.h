@@ -17,11 +17,14 @@
 //    compared with the real State (plus shader[], count_samples, the generations, the diagnostics); a mismatch runs the whole run on the old path. A run that
 //    passes skips its draws and, at its last draw, opens the pass with draw()'s own code (create_pass, parts, occlusion run, begin_pass, lazy clear) and
 //    executes the secondary there (render passes begin with INLINE_AND_SECONDARY contents: VK_EXT_nested_command_buffer, pass_contents()).
-//  - S6d: occlusion queries stay the engine's (ResetCounter / ReportCounter end runs; the secondary's draws count in the query the primary has open: inheritedQueries,
-//    occlusionQueryEnable, PRECISE). A render-enable condition in effect at the submit runs the run on the old path.
+//  - S6d: by default occlusion queries stay the engine's (ResetCounter / ReportCounter end runs; the secondary's draws count in the query the primary has open:
+//    inheritedQueries, occlusionQueryEnable, PRECISE) and a render-enable condition record ends a run (the condition in effect at the submit decides the whole
+//    run as condr::skip_draw would). DM_GFX_NREC_OPS bits 4 / 8 keep both inside runs (own queries, GPU predicate words): see the switch's comment below.
 // DM_GFX_NREC (boot >0 for the device: nested command buffers; then live 0/1/2): 0 off; 1 on; 2 verify: record natively, never execute the secondaries; the old path
 // runs every draw and compares at its bind site what it bound with what the recorder encoded (pipeline, dynamic values, viewport / scissor, set-0 buffers, vertex /
-// index buffers, draw arguments): 【红】NVN nrec verify. Needs DM_GFX_RECXL=1, DM_GFX_PIPE_SHADERS=1, DM_GFX_DESC_BUF=1, DM_GFX_BINDLESS_HEAP=1, no record thread.
+// index buffers, draw arguments, pointer blocks, the condition record, the draws under each samples report): 【红】NVN nrec verify; it runs mode 1's checks at a
+// run's first record and compares only the runs mode 1 would execute. Needs DM_GFX_RECXL=1, DM_GFX_DESC_BUF=1, DM_GFX_BINDLESS_HEAP=1, zero-copy with
+// DM_GFX_ZC_STICKY=2, no record thread; works with today's static pipelines and with DM_GFX_PIPE_SHADERS=1. DM_GFX_NREC_OPS (below) adds what v1 deferred.
 // NVN PERF nrec: per frame recorded handles / draws native / deferred by reason, runs, run draws, rec_ms (game threads) and per thread, recipes, submit: runs
 // executed / fallen back by reason, front_us per native draw, verify checks / bad.
 #pragma once
