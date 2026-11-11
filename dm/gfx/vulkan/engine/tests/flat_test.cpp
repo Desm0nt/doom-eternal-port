@@ -23,6 +23,15 @@ int main() {
         if (op < 2) { q.push_back(i); dq.push_back(i); } else if (!dq.empty()) { q.pop_front(); dq.pop_front(); }
         assert(q.size() == dq.size()); for (std::size_t k = 0; k < dq.size() && k < 4; k++) assert(q[k] == dq[k]); if (!dq.empty()) assert(q[dq.size() - 1] == dq.back());
     }
+    {   // a queue that never drains (an epoch without resets): the consumed overflow must not accumulate
+        xflat::SmallQueue<int> lq; std::deque<int> ld; std::size_t cap = 0;
+        for (int i = 0; i < 3000000; i++) {
+            lq.push_back(i); ld.push_back(i); if (ld.size() > 40 + std::size_t(r() % 8)) { lq.pop_front(); ld.pop_front(); }
+            assert(lq.size() == ld.size() && lq[0] == ld.front() && lq[ld.size() - 1] == ld.back()); if (lq.overflow_capacity() > cap) cap = lq.overflow_capacity();
+        }
+        for (std::size_t k = 0; k < ld.size(); k++) assert(lq[k] == ld[k]);
+        assert(cap < 4096);
+    }
     std::map<uint64_t, int, std::less<uint64_t>, xflat::FreeListAlloc<std::pair<const uint64_t, int>>> fm; std::map<uint64_t, int> rm;
     for (int i = 0; i < 500000; i++) { const uint64_t k = r() % 5000; if (r() & 1) { fm[k] = i; rm[k] = i; } else { fm.erase(k); rm.erase(k); } assert(fm.size() == rm.size()); }
     auto a = fm.begin(); for (auto &e : rm) { assert(a->first == e.first && a->second == e.second); ++a; }

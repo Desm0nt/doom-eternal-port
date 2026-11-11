@@ -12,12 +12,14 @@ namespace xflat {
 
 // Node allocator for std::map / std::set: single nodes come from a per-type, per-thread free list instead of malloc / free (scudo
 // takes and releases a lock per call: ~40 % of the translator's allocator time was HybridMutex::unlock). The list keeps at most
-// 65536 nodes; anything else goes to operator new / delete.
+// 65536 nodes; anything else goes to operator new / delete. Not thread-safe: the containers using it are touched only under the
+// engine mutex (a plain static, no TLS lookup: tlsdesc_resolver_dynamic already shows in the translator's profile). The list is
+// never destroyed: a global container using it may be destroyed after any function-local static at exit.
 template<class T> struct FreeListAlloc {
     using value_type = T;
     FreeListAlloc() = default;
     template<class U> FreeListAlloc(const FreeListAlloc<U> &) {}
-    static std::vector<void *> &fl() { thread_local std::vector<void *> v; return v; }
+    static std::vector<void *> &fl() { static std::vector<void *> &v = *new std::vector<void *>; return v; }
     T *allocate(std::size_t n) {
         if (n == 1) { auto &v = fl(); if (!v.empty()) { void *p = v.back(); v.pop_back(); return static_cast<T *>(p); } }
         return static_cast<T *>(::operator new(n * sizeof(T)));
@@ -31,15 +33,20 @@ template<class T> struct FreeListAlloc {
 };
 
 // A queue with two elements inline (most counter epochs of Eternal hold one query) and a vector behind them; indices are logical
-// (0 = the front). pop_front only moves the head; the storage is reused once the queue is empty.
+// (0 = the front). pop_front only moves the head; the storage is reused once the queue is empty, and the consumed part of the
+// overflow vector is dropped when it is at least half of it (an epoch that is never reset and never drains must not grow).
 template<class T> struct SmallQueue {
     T in[2]; std::vector<T> ov; uint32_t head = 0, n = 0;
+    std::size_t overflow_capacity() const { return ov.capacity(); }
     std::size_t size() const { return n - head; }
     bool empty() const { return n == head; }
     T &operator[](std::size_t i) { const std::size_t k = head + i; return k < 2 ? in[k] : ov[k - 2]; }
     const T &operator[](std::size_t i) const { const std::size_t k = head + i; return k < 2 ? in[k] : ov[k - 2]; }
     void push_back(const T &e) { if (n < 2) in[n] = e; else ov.push_back(e); ++n; }
-    void pop_front() { ++head; if (head == n) { head = n = 0; ov.clear(); } }
+    void pop_front() {
+        ++head; if (head == n) { head = n = 0; ov.clear(); return; }
+        if (head >= 34 && std::size_t(head - 2) * 2 >= ov.size()) { ov.erase(ov.begin(), ov.begin() + (head - 2)); head = 2; n = uint32_t(2 + ov.size()); }
+    }
 };
 
 // Open-addressing map from a non-zero 64-bit key (guest addresses) to V: linear probing, backward-shift deletion, no per-entry
