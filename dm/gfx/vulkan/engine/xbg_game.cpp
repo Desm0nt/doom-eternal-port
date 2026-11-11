@@ -3840,6 +3840,7 @@ struct Image {
 #ifdef DM_GAME_ETERNAL
     uint64_t sparse_gen=0,sparse_stamp=0;bool sparse=false;   // [ETERNAL] storage in a virtual pool: mapping generation and dirty stamp of the checked content (sparse_check)
     uint64_t ev_mark=0;   // [ETERNAL] bindless-events: bev::mark of the drain this image was last appended to bev::log in
+    uint64_t ev_pass=0;   // [ETERNAL] bindless-events once: the mirror pass that last replayed this image (bindless::ev_pass_serial)
 #endif
     // [ETERNAL] texstream (namespace ts): ph_base > 0 = a placeholder, only levels >= ph_base hold content yet (view() clamps every sampled view to
     // them); view_gen moves when the views a holder may use change (ph_base lands: TexEntry / MemoImage / ImgEntry compare it); ph_gen names the
@@ -5057,7 +5058,7 @@ void image_account(Image &p){image_bytes_live+=p.mem_bytes;xbg_bc_format info;
     if(xbg_bc_format_info(p.source.d.format,&info)==0){++(p.decoded?decoded_bc_images:native_bc_images);p.bc_bytes=p.mem_bytes;p.bc_data=int64_t(p.source.L.size);bc_image_bytes_live+=p.bc_bytes;bc_data_bytes_live+=p.bc_data;}}
 #ifdef DM_GAME_ETERNAL
 namespace bindless{bool live(const tex_t &t);bool guest_ok(uint64_t a,uint64_t len);bool room(int64_t est,bool scan);void adopt_made(uint64_t serial,Image *im,bool exact);   // [ETERNAL] texstream: liveness, residency budget and the owned table (defined with the residency code)
-    extern uint64_t rc_passes,rc_visited,ev_passes,ev_replay,ev_vol,recheck_quiet,visit_fast,rc_inline,ev_rebuilds,ev_backoffs,ev_erase_ids,ev_erase_replays,ev_erase_fallbacks,ev_erase_caught;}   // the per-frame content check's counters (NVN PERF texstream-check)
+    extern uint64_t ev_dup,ev_same,ev_carried,ev_once_bad,rc_passes,rc_visited,ev_passes,ev_replay,ev_vol,recheck_quiet,visit_fast,rc_inline,ev_rebuilds,ev_backoffs,ev_erase_ids,ev_erase_replays,ev_erase_fallbacks,ev_erase_caught;}   // the per-frame content check's counters (NVN PERF texstream-check)
 #else
 namespace bindless{inline bool live(const tex_t &){return true;}inline bool guest_ok(uint64_t,uint64_t){return true;}inline bool room(int64_t,bool){return true;}inline void adopt_made(uint64_t,Image*,bool){}}   // no bindless residency in the other games (texstream is off there by default)
 #endif
@@ -5365,15 +5366,16 @@ void report(double f){
     // erased, pools / live set moved, or the 120-frame back-off after rebuilds in consecutive frames) look at every non-quiet id, and every
     // tracked id is non-quiet in a frame where any tracked page was written (the tracker generation is global): each such visit is a get_image_slow.
 #ifdef DM_GAME_ETERNAL
-    {static uint64_t p_rc=0,p_vis=0,p_ev=0,p_rep=0,p_vol=0,p_q=0,p_fast=0,p_inl=0,p_rb=0,p_bo=0,p_ee=0,p_ei=0,p_er=0,p_ef=0,p_ec=0;
+    {static uint64_t p_dup=0,p_same=0,p_car=0,p_rc=0,p_vis=0,p_ev=0,p_rep=0,p_vol=0,p_q=0,p_fast=0,p_inl=0,p_rb=0,p_bo=0,p_ee=0,p_ei=0,p_er=0,p_ef=0,p_ec=0;
      namespace b=bindless;
      const uint64_t rc=b::rc_passes-p_rc,vis=b::rc_visited-p_vis,ev=b::ev_passes-p_ev,rep=b::ev_replay-p_rep,vol=b::ev_vol-p_vol,q=b::recheck_quiet-p_q,fa=b::visit_fast-p_fast,inl=b::rc_inline-p_inl,
          rb=b::ev_rebuilds-p_rb,bo=b::ev_backoffs-p_bo,ee=bev::erase_events-p_ee,ei=b::ev_erase_ids-p_ei,er=b::ev_erase_replays-p_er,ef=b::ev_erase_fallbacks-p_ef,ec=b::ev_erase_caught-p_ec;
+     const uint64_t dup=b::ev_dup-p_dup,same=b::ev_same-p_same,car=b::ev_carried-p_car;p_dup=b::ev_dup;p_same=b::ev_same;p_car=b::ev_carried;
      p_rc=b::rc_passes;p_vis=b::rc_visited;p_ev=b::ev_passes;p_rep=b::ev_replay;p_vol=b::ev_vol;p_q=b::recheck_quiet;p_fast=b::visit_fast;p_inl=b::rc_inline;
      p_rb=b::ev_rebuilds;p_bo=b::ev_backoffs;p_ee=bev::erase_events;p_ei=b::ev_erase_ids;p_er=b::ev_erase_replays;p_ef=b::ev_erase_fallbacks;p_ec=b::ev_erase_caught;
-     xbg_logf("NVN PERF texstream-check per_frame vgen_revalidations mirror_fast=%.1f mirror_visit=%.1f memo=%.1f imgcache=%.1f | recheck event_passes=%.2f (replayed %.1f volatile %.1f) full_scans=%.2f (visited %.1f quiet %.1f inline_quiet %.1f) mirror_fast_visits=%.1f | window rebuilds=%llu back-offs=%llu erase_log=%d erased=%llu replays=%llu ids=%llu epochs_accepted=%llu fallbacks=%llu",
+     xbg_logf("NVN PERF texstream-check per_frame vgen_revalidations mirror_fast=%.1f mirror_visit=%.1f memo=%.1f imgcache=%.1f | recheck event_passes=%.2f (replayed %.1f volatile %.1f) full_scans=%.2f (visited %.1f quiet %.1f inline_quiet %.1f) mirror_fast_visits=%.1f | window rebuilds=%llu back-offs=%llu erase_log=%d erased=%llu replays=%llu ids=%llu epochs_accepted=%llu fallbacks=%llu | once per_frame dup_entries=%.1f same_texture_ids=%.1f carried=%.1f verify_bad=%llu",
          vg_fast/f,vg_visit/f,vg_memo/f,vg_img/f,ev/f,rep/f,vol/f,rc/f,vis/f,q/f,inl/f,fa/f,
-         (unsigned long long)rb,(unsigned long long)bo,int(bev::erase_on()),(unsigned long long)ee,(unsigned long long)er,(unsigned long long)ei,(unsigned long long)ec,(unsigned long long)ef);}
+         (unsigned long long)rb,(unsigned long long)bo,int(bev::erase_on()),(unsigned long long)ee,(unsigned long long)er,(unsigned long long)ei,(unsigned long long)ec,(unsigned long long)ef,dup/f,same/f,car/f,(unsigned long long)b::ev_once_bad);}
 #else
     if(vg_fast||vg_visit||vg_memo||vg_img)xbg_logf("NVN PERF texstream-check per_frame vgen_revalidations mirror_fast=%.1f mirror_visit=%.1f memo=%.1f imgcache=%.1f",vg_fast/f,vg_visit/f,vg_memo/f,vg_img/f);
 #endif
@@ -8521,6 +8523,7 @@ void sync_impl(VkCommandBuffer cmd,bool compute,bool stamp_hit);
 // [ETERNAL] bindless-events: counters (logged with the sync line) and the drain of the tracker's write events into bev::log.
 uint64_t rc_inline=0;   // [ETERNAL] tracked ids answered by the tracker inside the quiet check (DM_GFX_BINDLESS_RECHECK_INLINE), NVN PERF texstream-check
 uint64_t ev_erase_ids=0,ev_erase_replays=0,ev_erase_fallbacks=0,ev_erase_caught=0;   // [ETERNAL] erase log replay (bev::erase_on): ids re-visited, replays, mirrors that fell behind the log, epochs accepted without a rebuild
+uint64_t ev_dup=0,ev_same=0,ev_carried=0,ev_once_bad=0,ev_fat=0,ev_pass_serial=0;   // [ETERNAL] bindless-events once (DM_GFX_BINDLESS_EV_ONCE): log copies of an image skipped in a pass, ids skipped as the same texture, images handed to the next drain, verify mismatches, replays of images with >= 256 ids
 uint64_t ev_passes=0,ev_rebuilds=0,ev_why[7]={},ev_events=0,ev_images=0,ev_replay=0,ev_vol=0,ev_volq=0,ev_drain_ns=0,ev_unknown=0,rc_ns=0,rc_passes=0,rc_examined=0,rc_visited=0,ev_cov_fail[3]={},ev_backoffs=0;
 void ev_drain(){
     if(bev::epoch!=images_epoch){if(!bev::erase_on()){bev::base+=bev::log.size();bev::log.clear();bev::carry.clear();}bev::epoch=images_epoch;}   // an erased Image would dangle: every mirror rebuilds (its epoch differs); with the erase log the pointer left at the erase
@@ -8779,10 +8782,35 @@ void sync_impl(VkCommandBuffer cmd,bool compute,bool stamp_hit){
                     if(ok){evt=true;replayed=true;++ev_passes;
                         // get_image does nothing for an image already checked in this submission (checked_submission): its event would be consumed
                         // unseen (the old scan looked again a frame later, the log does not) - hand those to the next drain
-                        for(uint64_t c=m.ev_cur;c<bev::base+bev::log.size();c++){Image *const im=bev::log[size_t(c-bev::base)];if(im->checked_submission==stats.submissions)bev::carry.push_back(im);}
-                        for(uint64_t c=m.ev_cur;c<bev::base+bev::log.size();c++){if(c<bev::base)break;const Image *im=bev::log[size_t(c-bev::base)];auto f=m.cov.find(im);if(f==m.cov.end())continue;
+                        for(uint64_t c=m.ev_cur;c<bev::base+bev::log.size();c++){Image *const im=bev::log[size_t(c-bev::base)];if(im->checked_submission==stats.submissions){bev::carry.push_back(im);++ev_carried;}}
+                        // [ETERNAL] bindless-events once (DM_GFX_BINDLESS_EV_ONCE, default 1; 0 = as before; 2 = verify: the skipped looks are made anyway and
+                        // counted when one changes its entry). While moving in a level ~10-15 images a pass were named with ~2000-3500 ids each
+                        // (fast10-run-ts1: `replayed` 100k a frame against ~150 standing): every drain since this mirror's last pass appends a written
+                        // image again (3 copies a pass), and each copy looked at every id the image is registered under (find_image + get_image +
+                        // reclass each): 15-18 ms of the translation thread per frame. Now (a) an image is replayed once per pass, and (b) after the
+                        // first id's look left the image as it was (same Image, view generation, GENERAL layout, still covered), the other ids
+                        // registered with the same texture serial whose entries are current are not looked at: that look would only repeat
+                        // get_image's "checked in this submission" early-out. A changed registration has its own log (reg_ids, below).
+                        static const int ev_once=[]{const char *e=getenv("DM_GFX_BINDLESS_EV_ONCE");const int v=e?atoi(e):1;xbg_logf("NVN bindless events once=%d (DM_GFX_BINDLESS_EV_ONCE: 0 every log copy and id, 1 an image once per pass + same-texture ids skipped, 2 verify)",v);return v;}();
+                        const uint64_t pass_id=++ev_pass_serial;
+                        for(uint64_t c=m.ev_cur;c<bev::base+bev::log.size();c++){if(c<bev::base)break;Image *const im=bev::log[size_t(c-bev::base)];auto f=m.cov.find(im);if(f==m.cov.end())continue;
+                            if(ev_once){if(im->ev_pass==pass_id){++ev_dup;continue;}im->ev_pass=pass_id;}
                             const std::vector<uint32_t> ids=f->second;   // a copy: the look at an id can move it to another image
-                            for(uint32_t id:ids){if(m.cov_im[id]!=im)continue;const RegisteredTexture *rec=m.tex[0][id].record?m.tex[0][id].record:m.tex[1][id].record;visit(id,rec?rec:lookup(id));track(id);++ev_replay;}}
+                            bool same=false;uint64_t same_serial=0;uint32_t same_vgen=0;size_t skipped=0;
+                            for(uint32_t id:ids){if(m.cov_im[id]!=im)continue;
+                                if(same){const TexEntry &e=m.tex[m.tex[0][id].im?0:1][id],&o=m.tex[m.tex[0][id].im?1:0][id];
+                                    if(e.im==im && !o.im && !o.record && e.serial==same_serial && e.vgen==same_vgen && e.record && e.revision==e.record->revision && e.record->texture.serial==same_serial && e.gen==live_gen && e.pgen==pool_gen_now){
+                                        ++ev_same;++skipped;if(ev_once!=2)continue;
+                                        const VkImageView v0=e.view;const RegisteredTexture *const r0=e.record;visit(id,r0);track(id);
+                                        const TexEntry &e2=m.tex[m.tex[0][id].im?0:1][id];
+                                        if(m.cov_im[id]!=im || e2.im!=im || e2.view!=v0 || e2.record!=r0){if(++ev_once_bad<=8)xbg_logf("NVN bindless events once verify: the skipped look at id %u changed its entry (image %d view %d record %d covered %d), serial %llx",id,int(e2.im!=im),int(e2.view!=v0),int(e2.record!=r0),int(m.cov_im[id]==im),(unsigned long long)same_serial);}
+                                        continue;}}
+                                const RegisteredTexture *rec=m.tex[0][id].record?m.tex[0][id].record:m.tex[1][id].record;visit(id,rec?rec:lookup(id));track(id);++ev_replay;
+                                if(ev_once && !same && m.cov_im[id]==im){const TexEntry &e=m.tex[m.tex[0][id].im?0:1][id];
+                                    if(e.im==im && im->layout==VK_IMAGE_LAYOUT_GENERAL && e.vgen==im->view_gen && find_image(e.serial)==im){same=true;same_serial=e.serial;same_vgen=e.vgen;}}}
+                            if(ids.size()>=256 && (++ev_fat<=12 || (ev_fat&4095)==0))
+                                xbg_logf("NVN bindless events fat image #%llu: %zu ids in this mirror (%zu skipped as the same texture, serial %llx), %ux%u levels %u layers %u vkfmt %d, source %p + %llu bytes, sparse %d tracked %d gpu_written %d uploaded %d, checked in this submission %d, log copies skipped %llu, carried %llu",
+                                    (unsigned long long)ev_fat,ids.size(),skipped,(unsigned long long)same_serial,im->width,im->height,im->levels,im->layers,int(im->create.format),(const void*)im->source.mem,(unsigned long long)im->source.L.size,int(im->sparse),int(im->dirty_stamp!=0),int(im->gpu_written),int(im->uploaded),int(im->checked_submission==stats.submissions),(unsigned long long)ev_dup,(unsigned long long)ev_carried);}
                         m.ev_cur=bev::base+bev::log.size();
                         // volatile ids: untracked images are hashed only every 16th submission by get_image (staggered by serial): skip the other looks too
                         auto quiet_v=[&](uint32_t id){if(quiet(id))return true;
