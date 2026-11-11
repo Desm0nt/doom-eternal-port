@@ -34,9 +34,10 @@ int mode = -1; std::atomic<int> rec_mode{0}; const char *why_off = "";
 enum Def { D_RECIPE, D_PROG, D_QUAD, D_GS, D_UI, D_U8, D_OTHERDRAW, D_SRC, D_VB, D_IB, D_UB, D_SB, D_WRITE, D_REQUEST, D_VIEWPORT, D_SUPPORT, D_RING, D_EMPTY, D_N };
 static const char *const def_names[D_N] = { "recipe", "prog", "quad", "gs", "ui", "u8", "otherdraw", "src", "vb", "ib", "ub", "sb", "write", "request", "viewport", "support", "ring", "empty" };
 enum Fb { F_GLOBAL, F_AGE, F_GEN, F_SHADER, F_SLICE, F_COND, F_COUNT, F_PENDING, F_N };
-static const char *const fb_names[F_N] = { "global", "age", "gen", "shader", "slice", "cond", "count", "pending" };
+static const char *const fb_names[F_N] = { "global", "age", "gen", "shader", "slice", "cond_gpu", "count", "pending" };
 std::atomic<uint64_t> r_handles{0}, r_ns{0}, r_draws{0}, r_native{0}, r_runs{0}, r_def[D_N] = {}, r_thread_ns[8] = {};
 uint64_t v_copied = 0, s_runs = 0, s_draws = 0, s_fb[F_N] = {}, s_fb_draws = 0, s_ns = 0, s_blocks = 0, v_checks = 0, v_bad = 0, v_bad_total = 0, pub_new = 0, pub_n = 0;
+uint64_t s_skip_runs = 0, s_skip_draws = 0, s_cond_runs = 0, v_runs = 0, s_global[16] = {};   // skip: runs the render-enable condition left out (the host's predicate); cond: runs executed under a condition; v_runs: verify runs compared; s_global: which global switch refused
 bool init_done = false; PFN_vkCmdExecuteCommands p_exec = nullptr;   // not in the trampoline table (android/vk_tramp_names.h): from the device
 bool prereq(const char *&why) {
     if (!(&dm_vk_nested && dm_vk_nested > 0)) { why = "no VK_EXT_nested_command_buffer (DM_GFX_NREC>0 must be in the env at boot)"; return false; }
@@ -162,9 +163,10 @@ struct Slice { uint32_t off, len, at; };
 struct Run {
     uint32_t first_op = 0, last_op = 0, draws = 0; VkCommandBuffer cb = VK_NULL_HANDLE;
     std::vector<Slice> chk; std::vector<uint8_t> blob; const Shader *sh[6] = {}; bool count_samples = false, pool = false, depth_used = false, depth_written = false, color = false;
-    uint32_t restart_eff = 0; uint64_t pipes_gen = 0, recipes_gen = 0; std::vector<std::pair<uint64_t,uint64_t>> views; std::vector<VRec> vr; int state = 0;   // state at submit: 0 not seen, 1 committed, 2 old path
+    uint32_t restart_eff = 0; uint64_t pipes_gen = 0, recipes_gen = 0; std::vector<std::pair<uint64_t,uint64_t>> views; std::vector<VRec> vr; int state = 0;   // state at submit: 0 not seen, 1 committed, 2 old path, 3 left out by the render-enable condition, 4 verify (old path, compared)
+    const Shader *crumb[8][3] = {}; uint32_t ncrumb = 0;   // distinct (vs, gs, ps) of its draws for DM_GFX_CRUMBS (the first 8)
     std::vector<std::pair<uint64_t,uint64_t>> reads; };   // reads: guest ranges the run's draws read (uniform / storage / vertex / index), for the uniform-update split
-struct Native { std::vector<Run> runs; std::vector<int32_t> at; std::vector<uint16_t> draw_ix; uint64_t frame = 0; unsigned tid = 0; std::shared_ptr<const zc::Snap> snap; std::vector<std::shared_ptr<const Recipe>> keep; };
+struct Native { std::vector<Run> runs; std::vector<int32_t> at; std::vector<uint32_t> draw_ix;   /* draw_ix: the draw's index in its run (UINT32_MAX: a record of the run that is not a draw) */ uint64_t frame = 0; unsigned tid = 0; std::shared_ptr<const zc::Snap> snap; std::vector<std::shared_ptr<const Recipe>> keep; };
 // one recorder per thread, alive between rec_begin and rec_end of one handle
 struct Rec {
     TL *t = nullptr; Gen *g = nullptr; rxc::Block *b = nullptr; Native *nat = nullptr; const rxc::Shadow *sh = nullptr; bool prog_ok = true, cond = false, verify = false; int open = -1;
@@ -310,11 +312,13 @@ bool draw(Rec &r, uint32_t op_index, int prim, int first, int count, const p_dra
     run.last_op = op_index; ++run.draws; run.restart_eff = rc.restart_eff; run.pool |= rc.pool; run.reads.insert(run.reads.end(), reads.begin(), reads.end());
     if (s.ds.dt || s.ds.st || s.bounds.enable) run.depth_used = true; if (s.rt.depth && (s.ds.dw || s.ds.st)) run.depth_written = true; for (int i = 0; i < s.rt.n && i < 8; i++) if (s.rt.color[i]) run.color = true;
     r.nat->keep.push_back(rp);
+    { bool have = false; for (uint32_t i = 0; i < run.ncrumb && !have; i++) have = run.crumb[i][0] == s.shader[0] && run.crumb[i][1] == s.shader[3] && run.crumb[i][2] == s.shader[4];
+      if (!have && run.ncrumb < 8) { run.crumb[run.ncrumb][0] = s.shader[0]; run.crumb[run.ncrumb][1] = s.shader[3]; run.crumb[run.ncrumb][2] = s.shader[4]; ++run.ncrumb; } }
     if (r.verify) { VRec v{}; v.pipe = rc.pipe; v.dyn = rc.dyn; v.vals = rc.vals; v.vp = vp; v.sc = sc; v.vbmask = 0; for (uint32_t i = 0; i < rc.nb; i++) { const uint32_t bi = rc.b[i].binding; if (int(bi) != rc.zero) { v.vbmask |= 1u << bi; v.vb[bi] = vb[bi]; v.vbo[bi] = vbo[bi]; } }
         v.ib = ix ? ibuf.buffer : VK_NULL_HANDLE; v.ibo = ix ? ibuf.offset : 0; v.it = it; v.count = uint32_t(count); v.inst = ix ? uint32_t(ix->instances) : 1; v.first = ix ? 0 : uint32_t(first); v.first_inst = ix ? uint32_t(ix->base_instance) : 0; v.base_vertex = ix ? ix->base_vertex : 0;
         for (auto &e : pay) { v.pay.push_back({ e.vb, e.vo, e.n }); v.pay_kind.push_back(e.kind); } run.vr.push_back(std::move(v)); }
-    if (r.nat->at.size() <= op_index) { r.nat->at.resize(op_index + 1, -1); r.nat->draw_ix.resize(op_index + 1, 0); }
-    r.nat->at[op_index] = r.open; r.nat->draw_ix[op_index] = uint16_t(std::min<uint32_t>(run.draws - 1, 0xffff)); ++r.native;
+    if (r.nat->at.size() <= op_index) { r.nat->at.resize(op_index + 1, -1); r.nat->draw_ix.resize(op_index + 1, UINT32_MAX); }
+    r.nat->at[op_index] = r.open; r.nat->draw_ix[op_index] = run.draws - 1; ++r.native;
     return true; }
 // a kept record (not a state delta): op_index = its index in the block's ops
 void op(Rec *rp, uint32_t o, const uint8_t *p, uint32_t n, uint32_t op_index) {
@@ -343,16 +347,32 @@ void rec_end(Rec *rp, rxc::Block *b) {
     Rec &r = *rp; close_run(r);
     // runs whose first op lies after a refusal never reach the submit (the block is dropped); a block without runs carries nothing
     if (!b->valid || r.nat->runs.empty()) { delete r.nat; r.nat = nullptr; }
-    else { r.nat->at.resize(b->ops.size(), -1); r.nat->draw_ix.resize(b->ops.size(), 0); Native *nat = r.nat; b->nr = std::shared_ptr<void>(nat, [](void *x) { delete static_cast<Native*>(x); }); }
+    else { r.nat->at.resize(b->ops.size(), -1); r.nat->draw_ix.resize(b->ops.size(), UINT32_MAX); Native *nat = r.nat; b->nr = std::shared_ptr<void>(nat, [](void *x) { delete static_cast<Native*>(x); }); }
     const uint64_t ns = timing_clock() - r.t0; r_ns.fetch_add(ns, std::memory_order_relaxed); r_thread_ns[r.t->id & 7].fetch_add(ns, std::memory_order_relaxed); r_handles.fetch_add(1, std::memory_order_relaxed);
     r_draws.fetch_add(r.draws, std::memory_order_relaxed); r_native.fetch_add(r.native, std::memory_order_relaxed); r_runs.fetch_add(r.runs, std::memory_order_relaxed);
     for (unsigned i = 0; i < D_N; i++) if (r.def[i]) r_def[i].fetch_add(r.def[i], std::memory_order_relaxed); }
 
 // ---- submit side (nvn-translate) ----
 const VRec *vcur = nullptr;   // verify: the native encoding of the draw the old path is running
-bool globals_ok() {
-    return mode == 1 && !capture.active && !draw_log_fp && !indlog_left && !taafix::probe_on() && !crumbs::active && !skipk::any && !pipeguard::gskip_n && !pending_prog.on && !missing_program
-        && !vkrec::on && !occb::on() && !fcache::cur && !stagesets::ps() && !pipe_stats && dynall::mode <= 1 && condr::kind == 0; }
+// The switches under which draw() does more than translate (logs, probes, skips, other pipelines): such runs go to the old path. 0 = none; else 1 + the index
+// (NVN PERF nrec "global:" names it). DM_GFX_CRUMBS and the render-enable condition are served natively (run_crumbs; the condition at the run's first record).
+static const char *const global_names[15] = { "capture", "drawlog", "indlog", "taaprobe", "skipkeys", "gskip", "pendprog", "missprog", "vkrec", "occb", "fcache", "stagesets", "pstat", "dynverify", "passprof" };
+int globals_why() {
+    const bool c[15] = { capture.active, draw_log_fp != nullptr, indlog_left != 0, taafix::probe_on(), skipk::any, pipeguard::gskip_n != 0, pending_prog.on, missing_program,
+        vkrec::on, occb::on(), fcache::cur != nullptr, stagesets::ps(), pipe_stats, dynall::mode > 1, slots[slot_index].prof };
+    for (int i = 0; i < 15; i++) if (c[i]) return 1 + i;
+    return 0; }
+// The render-enable condition in effect (condr; set by the OP_X_RENDER_COND record before the run: a condition record always ends a run), for a whole run:
+// 0 draw it, 1 the host leaves it out (DM_GFX_COND_RENDER 2 / 3: what condr::skip_draw decides for each of its draws), 2 GPU conditional rendering (mode 1): old path.
+inline int cond_decision() {
+    if (!condr::kind) return 0;
+    if (condr::gpu_would()) return 2;
+    if (condr::mode <= 0) return 0;
+    if (condr::mode == 3 && ab_off("condr")) return 0;
+    return condr::kind == 1 || (condr::kind == 2 && !condr::render && condr::mode >= 2) ? 1 : 0; }
+void run_crumbs(const Run &run) { if (!crumbs::active || !run.ncrumb) return;
+    for (uint32_t i = 0; i < run.ncrumb; i++) crumbs::note_draw(shader_k64(run.crumb[i][0]), shader_k64(run.crumb[i][1]), shader_k64(run.crumb[i][2]));
+    crumbs::cur.draws += run.draws > run.ncrumb ? run.draws - run.ncrumb : 0; }
 // draw()'s pass part for the current State (create_pass, parts, occlusion run, begin_pass, lazy clear)
 void open_pass_for(Run &run) {
 #ifdef DM_GAME_ETERNAL
@@ -377,26 +397,31 @@ void open_pass_for(Run &run) {
     p_exec(c.command, 1, &run.cb);
     bind_cache_reset();   // the primary's bound state is undefined after vkCmdExecuteCommands
     state.restart_eff = run.restart_eff; pipe_memo_valid = false; }
-// execute_pre, before a kept record: 1 = the record was a native draw (skipped or executed with its run); 0 = run it on the old path
+// execute_pre, before a kept record: 1 = the record belongs to a native run (skipped here; the run executes at its last record); 0 = run it on the old path.
+// The checks at a run's first record are the same in verify mode (DM_GFX_NREC=2): only a run mode 1 would execute is compared with the old path, the others
+// count as the fallbacks / condition skips mode 1 would have, so a verify run predicts the native share and never reports a run that would not have executed.
 int at_op(rxc::Block *b, uint32_t i) {
     Native *nat = static_cast<Native*>(b->nr.get()); if (!nat || i >= nat->at.size() || nat->at[i] < 0) return 0;
-    Run &run = nat->runs[size_t(nat->at[i])];
+    Run &run = nat->runs[size_t(nat->at[i])]; const bool ver = mode == 2;
     if (i == run.first_op) {
         auto fb = [&](Fb f) { ++s_fb[f]; s_fb_draws += run.draws; run.state = 2; return 0; };
-        if (mode == 2) { run.state = 2; }
-        else if (!globals_ok()) return fb(F_GLOBAL);
-        else if (stats.presents.load(std::memory_order_relaxed) > nat->frame + AGE) return fb(F_AGE);
-        else if (run.recipes_gen != recipes_gen.load(std::memory_order_acquire) || run.pipes_gen != pipe_gen()) return fb(F_GEN);
-        else if (memcmp(state.shader, run.sh, sizeof run.sh)) return fb(F_SHADER);
-        else if (state.count_samples != run.count_samples) return fb(F_COUNT);
-        else { for (auto &c : run.chk) if (memcmp(reinterpret_cast<const uint8_t*>(&state) + c.off, run.blob.data() + c.at, c.len)) return fb(F_SLICE);
-            // a copy-path GPU result pending over bytes the run reads in place: the old path reads the result (pending_view), guest memory does not have it yet
-            for (auto &v : run.reads) if (wb_box.may(v.first, v.second)) for (auto &w : pending_writebacks) if (!wb_direct(w) && xbg_wb_overlaps(v.first, v.second, w.addr, w.bytes)) return fb(F_PENDING);
-            run.state = 1; } }
-    if (run.state == 2) { if (mode == 2 && nat->draw_ix[i] < run.vr.size()) vcur = &run.vr[nat->draw_ix[i]]; return 0; }
-    if (run.state != 1) return 0;
-    if (i == run.last_op) { if (condr::kind != 0) { ++s_fb[F_COND]; }   // (cannot happen: a condition op ends the run)
-        const uint64_t t0 = timing_clock(); open_pass_for(run); stats.draws.fetch_add(run.draws, std::memory_order_relaxed); ++s_runs; s_draws += run.draws; s_ns += timing_clock() - t0;
+        if (mode <= 0) { run.state = 2; return 0; }
+        if (const int g = globals_why()) { ++s_global[g]; return fb(F_GLOBAL); }
+        if (stats.presents.load(std::memory_order_relaxed) > nat->frame + AGE) return fb(F_AGE);
+        if (run.recipes_gen != recipes_gen.load(std::memory_order_acquire) || run.pipes_gen != pipe_gen()) return fb(F_GEN);
+        if (memcmp(state.shader, run.sh, sizeof run.sh)) return fb(F_SHADER);
+        if (state.count_samples != run.count_samples) return fb(F_COUNT);
+        for (auto &c : run.chk) if (memcmp(reinterpret_cast<const uint8_t*>(&state) + c.off, run.blob.data() + c.at, c.len)) return fb(F_SLICE);
+        // a copy-path GPU result pending over bytes the run reads in place: the old path reads the result (pending_view), guest memory does not have it yet
+        for (auto &v : run.reads) if (wb_box.may(v.first, v.second)) for (auto &w : pending_writebacks) if (!wb_direct(w) && xbg_wb_overlaps(v.first, v.second, w.addr, w.bytes)) return fb(F_PENDING);
+        const int cd = cond_decision(); if (cd == 2) return fb(F_COND);
+        if (ver) { run.state = cd == 1 ? 2 : 4; if (cd == 1) { ++s_skip_runs; s_skip_draws += run.draws; } else ++v_runs; }   // verify: the old path leaves those draws out itself (and counts them)
+        else { run.state = cd == 1 ? 3 : 1;
+            if (condr::kind) { cond_draws += run.draws; cond_draws_total += run.draws; if (cd == 1) { cond_skipped += run.draws; ++s_skip_runs; s_skip_draws += run.draws; } else ++s_cond_runs; } } }   // NVN PERF condrender, as skip_draw counts
+    if (run.state == 4) { if (nat->draw_ix[i] < run.vr.size()) vcur = &run.vr[nat->draw_ix[i]]; return 0; }
+    if (run.state != 1 && run.state != 3) return 0;
+    if (i == run.last_op && run.state == 1) {
+        const uint64_t t0 = timing_clock(); open_pass_for(run); run_crumbs(run); stats.draws.fetch_add(run.draws, std::memory_order_relaxed); ++s_runs; s_draws += run.draws; s_ns += timing_clock() - t0;
         Slot &sl = recording_slot(); sl.retire.objects.push_back(b->nr);   // the secondary's pool generation, the snapshot's Backings and the recipes' pipelines outlive the GPU's use
     }
     return 1; }
@@ -423,9 +448,10 @@ void report(double f) {
     char def[400]; int at = 0; for (unsigned i = 0; i < D_N; i++) { const double x = double(r_def[i].exchange(0)); if (x) at += snprintf(def + at, sizeof def - size_t(at), " %s=%.1f", def_names[i], x / f); } def[at] = 0;
     char th[200]; int tt = 0; for (unsigned i = 0; i < 8; i++) { const double x = double(r_thread_ns[i].exchange(0)); if (x) tt += snprintf(th + tt, sizeof th - size_t(tt), " t%u=%.2f", i, x / 1e6 / f); } th[tt] = 0;
     char fbs[300]; int fa = 0; for (unsigned i = 0; i < F_N; i++) if (s_fb[i]) fa += snprintf(fbs + fa, sizeof fbs - size_t(fa), " %s=%.1f", fb_names[i], s_fb[i] / f); fbs[fa] = 0;
-    xbg_logf("NVN PERF nrec mode=%d per_frame rec handles=%.1f draws=%.1f native=%.1f runs=%.1f (%.1f draws/run) defer:%s | rec_ms=%.2f by_thread:%s | recipes=%zu new=%.1f pub_checks=%.1f | submit runs=%.1f draws=%.1f front_us/draw=%.2f fallback runs:%s (draws %.1f) | verify checks=%.1f bad=%.1f old_copied=%.1f | ring_mb=%.1f",
-        mode, rh / f, rd / f, rn / f, rr / f, rr ? rn / rr : 0.0, def, rns / 1e6 / f, th, recipes.size(), pub_new / f, pub_n / f, s_runs / f, s_draws / f, s_draws ? double(s_ns) / 1e3 / double(s_draws) : 0.0, fbs, s_fb_draws / f, v_checks / f, v_bad / f, v_copied / f, double(ring_chunks.load()) * double(RING_CHUNK) / 1048576.0);
-    s_runs = s_draws = s_ns = s_fb_draws = v_checks = v_bad = v_copied = pub_new = pub_n = 0; for (auto &x : s_fb) x = 0; }
+    char gl[300]; int ga = 0; gl[0] = 0; for (unsigned i = 1; i < 16; i++) if (s_global[i]) ga += snprintf(gl + ga, sizeof gl - size_t(ga), "%s%s=%.1f", ga ? " " : " global: ", global_names[i - 1], s_global[i] / f);
+    xbg_logf("NVN PERF nrec mode=%d per_frame rec handles=%.1f draws=%.1f native=%.1f runs=%.1f (%.1f draws/run) defer:%s | rec_ms=%.2f by_thread:%s | recipes=%zu new=%.1f pub_checks=%.1f | submit runs=%.1f draws=%.1f front_us/draw=%.2f cond runs=%.1f skipped runs=%.1f (draws %.1f) fallback runs:%s (draws %.1f)%s | verify runs=%.1f checks=%.1f bad=%.1f old_copied=%.1f | ring_mb=%.1f",
+        mode, rh / f, rd / f, rn / f, rr / f, rr ? rn / rr : 0.0, def, rns / 1e6 / f, th, recipes.size(), pub_new / f, pub_n / f, s_runs / f, s_draws / f, s_draws ? double(s_ns) / 1e3 / double(s_draws) : 0.0, s_cond_runs / f, s_skip_runs / f, s_skip_draws / f, fbs, s_fb_draws / f, gl, v_runs / f, v_checks / f, v_bad / f, v_copied / f, double(ring_chunks.load()) * double(RING_CHUNK) / 1048576.0);
+    s_runs = s_draws = s_ns = s_fb_draws = v_checks = v_bad = v_copied = pub_new = pub_n = s_skip_runs = s_skip_draws = s_cond_runs = v_runs = 0; for (auto &x : s_fb) x = 0; for (auto &x : s_global) x = 0; }
 } // namespace nrec
 void nrec_report(double f) { nrec::report(f); }
 void nrec_recipes_clear() { nrec::recipes_clear(); }
