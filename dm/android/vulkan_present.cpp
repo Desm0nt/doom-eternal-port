@@ -470,6 +470,7 @@ extern "C" { int dm_vk_unused_pending=0; }   // [ETERNAL nx2a] descriptorBinding
 extern "C" { int dm_vk_bda=0; }   // [ETERNAL] bufferDeviceAddress enabled (VK_KHR_buffer_device_address / core 1.2; only when DM_GFX_BDA=1; read by the Vulkan engine's namespace bda)
 extern "C" { int dm_vk_desc_buf=0; }   // [ETERNAL descbuf] S4: VK_EXT_descriptor_buffer enabled (only with DM_GFX_DESC_BUF>0; 2 = bufferDeviceAddress enabled for it, not by DM_GFX_BDA; the engine's namespace descbuf)
 extern "C" { int dm_vk_dynall=0; }
+extern "C" { int dm_vk_host_qreset=0; }   // [ETERNAL nrec6] S6d: hostQueryReset enabled (with DM_GFX_NREC>0 at boot): nrec's recording threads reset their own occlusion query pools
 extern "C" { int dm_vk_nested=0; }   // [ETERNAL nrec6] S6: VK_EXT_nested_command_buffer enabled (only with DM_GFX_NREC>0 at boot): render passes take inline commands and nrec's secondaries together   // [ETERNAL nrec] S1: VK_EXT_extended_dynamic_state 1/2/3 + VK_EXT_vertex_input_dynamic_state enabled (only with DM_GFX_PIPE_SHADERS>0; the engine's namespace dynall)
 extern "C" { int dm_vk_dmabuf=0; }   // [ETERNAL zcfix] VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf enabled (only when DM_GFX_ZC_EXPORT=1; the engine's zc::xport)
 namespace rcas {
@@ -829,12 +830,19 @@ extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t byte
     // [ETERNAL nrec6] S6 (DM_GFX_NREC>0 at boot): VK_EXT_nested_command_buffer, for VK_SUBPASS_CONTENTS_INLINE_AND_SECONDARY_COMMAND_BUFFERS_EXT (the engine's
     // inline draws and nrec's secondary command buffers in one render pass instance, xbg_game.cpp namespace nrec). Off unless asked for: the device as before.
     VkPhysicalDeviceNestedCommandBufferFeaturesEXT nest_on{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NESTED_COMMAND_BUFFER_FEATURES_EXT};
+    VkPhysicalDeviceHostQueryResetFeaturesEXT hqr_on{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES_EXT};
     if(const char *ne=getenv("DM_GFX_NREC");ne && atoi(ne)>0){
         bool has=false;for(auto &x:available)if(!strcmp(x.extensionName,VK_EXT_NESTED_COMMAND_BUFFER_EXTENSION_NAME))has=true;
         VkPhysicalDeviceNestedCommandBufferFeaturesEXT fn{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NESTED_COMMAND_BUFFER_FEATURES_EXT};
         if(has){VkPhysicalDeviceFeatures2 q2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};q2.pNext=&fn;vkGetPhysicalDeviceFeatures2(physical,&q2);}
         if(has && fn.nestedCommandBuffer && fn.nestedCommandBufferRendering){dext.push_back(VK_EXT_NESTED_COMMAND_BUFFER_EXTENSION_NAME);nest_on.nestedCommandBuffer=VK_TRUE;nest_on.nestedCommandBufferRendering=VK_TRUE;
             nest_on.pNext=draw.pNext;draw.pNext=&nest_on;dm_vk_nested=1;}
+        // S6d (DM_GFX_NREC_OPS 4): occlusion queries inside nrec's secondaries come from per-thread pools, reset from the host (vkResetQueryPool needs no command buffer)
+        {bool hq=false;for(auto &x:available)if(!strcmp(x.extensionName,VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME))hq=true;
+         VkPhysicalDeviceHostQueryResetFeaturesEXT hf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES_EXT};
+         if(hq){VkPhysicalDeviceFeatures2 q3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};q3.pNext=&hf;vkGetPhysicalDeviceFeatures2(physical,&q3);}
+         if(dm_vk_nested && hq && hf.hostQueryReset){dext.push_back(VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME);hqr_on.hostQueryReset=VK_TRUE;hqr_on.pNext=draw.pNext;draw.pNext=&hqr_on;dm_vk_host_qreset=1;}
+         __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","nrec: VK_EXT_host_query_reset listed=%d feature=%u -> %s",int(hq),unsigned(hf.hostQueryReset),dm_vk_host_qreset?"enabled":"off (DM_GFX_NREC_OPS 4 refuses)");}
         __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","nrec (DM_GFX_NREC=%s): VK_EXT_nested_command_buffer listed=%d nested=%u rendering=%u simultaneous=%u inheritedQueries=%u -> %s",ne,int(has),unsigned(fn.nestedCommandBuffer),
             unsigned(fn.nestedCommandBufferRendering),unsigned(fn.nestedCommandBufferSimultaneousUse),unsigned(features.features.inheritedQueries),dm_vk_nested?"enabled":"off (nrec refuses)");
     }

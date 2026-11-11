@@ -445,6 +445,8 @@ extern "C" int dm_vk_dmabuf __attribute__((weak));   // [ETERNAL zcfix] vulkan_p
 extern "C" PFN_vkVoidFunction dm_vk_instance_proc(const char *name) __attribute__((weak));   // [ETERNAL zcfix] vulkan_present.cpp: vkGetInstanceProcAddr on its instance
 extern "C" int dm_vk_bda __attribute__((weak));   // [ETERNAL] vulkan_present.cpp: bufferDeviceAddress enabled (DM_GFX_BDA=1 and the device has it)
 extern "C" int dm_vk_cond_render __attribute__((weak));
+extern "C" int dm_vk_host_qreset __attribute__((weak));   // [ETERNAL nrec6] S6d: hostQueryReset (vulkan_present.cpp, with DM_GFX_NREC>0 at boot)
+uint64_t nrec_q_read=0,nrec_q_unavail=0;   // [ETERNAL nrec6] S6d: occlusion queries of nrec's secondaries read at their slot's retire / of them not available (read as visible; a bug)
 extern "C" int dm_vk_desc_buf __attribute__((weak));
 extern "C" int dm_vk_nested __attribute__((weak));   // [ETERNAL nrec6] vulkan_present.cpp: VK_EXT_nested_command_buffer enabled (DM_GFX_NREC>0 at boot)
 // [ETERNAL nrec6] render passes begin with inline + secondary contents when nrec may execute secondaries in them (namespace nrec)
@@ -1571,6 +1573,7 @@ struct Slot {
     std::map<std::vector<uint64_t>,VkFramebuffer> framebuffers;
     std::map<std::array<uint64_t,4>,VkBufferView> texel_views; // per-frame texel views (same snapshot -> one view)
     Buffer query_results;size_t query_copied=0; // occlusion results copied by the GPU at the end of the frame
+    struct NrecQ{VkQueryPool pool;uint32_t index;uint64_t epoch,abs;};std::vector<NrecQ> nrec_q;   // [ETERNAL nrec6] S6d: the occlusion queries nrec's secondaries executed in this slot ran (pools of the recording threads), in order
     std::vector<std::pair<uint64_t,uint64_t>> query_refs; // (epoch, absolute index) per used occlusion query, in result order
     std::vector<std::array<uint64_t,3>> occb_refs; // [ETERNAL occbatch] (epoch, absolute index, counter | 1<<32 for verify) per draw counted by the counting FS in this slot (DM_GFX_OCC_BATCH)
     std::unordered_map<std::vector<uint64_t>,VkDescriptorSet,SetKeyHash> set_cache; // identical descriptor contents -> one set per frame
@@ -2004,6 +2007,17 @@ void retire_slot(Slot &s){
          if(!es)continue;uint64_t a=s.query_refs[i].second;
          if(a>=es->base && a<es->size()){auto &q=es->q[a-es->base];q.value=i<used?res[i]:0;q.known=true;}}
      if(last_es)last_es->advance_known();s.query_refs.clear();}
+    if(!s.nrec_q.empty()){   // [ETERNAL nrec6] S6d (DM_GFX_NREC_OPS 4): one read per run of consecutive queries of a pool; the fence has signalled, so each is available
+        static std::vector<uint64_t> nres;EpochSeek seek;uint64_t last_e=UINT64_MAX;EpochState *last_es=nullptr;
+        for(size_t i=0;i<s.nrec_q.size();){size_t j=i+1;while(j<s.nrec_q.size() && s.nrec_q[j].pool==s.nrec_q[i].pool && s.nrec_q[j].index==s.nrec_q[j-1].index+1)++j;
+            const uint32_t n=uint32_t(j-i);nres.assign(n,0);
+            const bool ok=vkGetQueryPoolResults(cfg.device,s.nrec_q[i].pool,s.nrec_q[i].index,n,n*sizeof(uint64_t),nres.data(),sizeof(uint64_t),VK_QUERY_RESULT_64_BIT)==VK_SUCCESS;
+            if(!ok){nrec_q_unavail+=n;static unsigned told=0;if(told++<8)xbg_logf("【红】NVN nrec: %u occlusion queries of a secondary (pool %p from %u) are not available after their slot's fence: read as visible",n,(void*)s.nrec_q[i].pool,s.nrec_q[i].index);}
+            nrec_q_read+=n;
+            for(size_t k=i;k<j;k++){EpochState *es;if(s.nrec_q[k].epoch==last_e)es=last_es;else{if(last_es)last_es->advance_known();es=seek.at(s.nrec_q[k].epoch);last_e=s.nrec_q[k].epoch;last_es=es;}
+                if(!es)continue;const uint64_t a=s.nrec_q[k].abs;if(a>=es->base && a<es->size()){auto &q=es->q[a-es->base];q.value=ok?nres[k-i]:1;q.known=true;}}
+            i=j;}
+        if(last_es)last_es->advance_known();s.nrec_q.clear();}
     if(!s.occb_refs.empty()){occb::retire(s);for(auto &e:epochs)e.second.advance_known();}   // [ETERNAL occbatch] the counting-FS counters of this slot's counted draws (DM_GFX_OCC_BATCH)
     // [ETERNAL g1] DM_GFX_SAMPLES_TS: a report without a GPU timestamp (ts_mode 1) gets one spread evenly between its neighbours in the slot (the slot's begin, the GPU
     // timestamps recorded around it, the slot's end); a top-of-pipe one (ts_mode 2) never goes below an earlier report of the slot. Bottom-of-pipe values stay as read.

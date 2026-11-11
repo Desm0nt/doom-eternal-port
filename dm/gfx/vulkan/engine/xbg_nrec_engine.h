@@ -45,11 +45,19 @@ static const char *const fb_names[F_N] = { "global", "age", "gen", "shader", "sl
 //      State holds the GS; draw() publishes the recipe of the GS-less draw under a key WITH the GS (the drop is unconditional for that key: bypass mode, a culling
 //      GS, indexed, no fragment shader or mode >= 3), so a recipe found for a State with a GS means "this draw runs without it". Not with the record map
 //      (bypass modes 1-3) or DM_GFX_PREPASS_CULL. NVN PERF prepass counts the native ones too (not its prepass_vi list).
+//  4 = S6d: ResetCounter / ReportCounter(SAMPLES_PASSED) stay inside a run (id Tech 7's pre-pass is Reset, draw, Report per object: every run was one draw).
+//      Such a run owns its occlusion queries: the recorder begins one (PRECISE) at the first counted draw after the run's start / a reset / a report and ends it
+//      at the next reset / report / the run's end, from a query pool of its thread and generation (reset from the host: VK_EXT_host_query_reset, enabled with
+//      DM_GFX_NREC at boot); the primary's open query is ended before the secondary executes (nothing is inherited). The engine's counters stay the engine's:
+//      when the run executes, nvn-translate replays its events in order (reset: a new epoch; query: an entry of the epoch + of the slot's nrec_q, read at the
+//      slot's retire; report: a PendingReport of the epoch with a derived timestamp, as DM_GFX_SAMPLES_TS=0 gives every samples report), so reports, the report
+//      table and the render-enable predicate read them as before. A run the condition leaves out replays its resets / reports without queries (they read 0, as
+//      the old path's would). Not with gfx-no-occlusion / DM_GFX_OCC_TAIL (global: occ); a fence sync ends such a run. Timestamp reports and ReportValue: old path.
 std::atomic<int> ops_mask{0}; uint64_t ops_ctl = ~0ull; uint64_t v_unread = 0;
 inline bool op_on(int bit) { return (ops_mask.load(std::memory_order_relaxed) & bit) != 0; }
 std::atomic<uint64_t> r_handles{0}, r_ns{0}, r_draws{0}, r_native{0}, r_runs{0}, r_def[D_N] = {}, r_thread_ns[8] = {};
 uint64_t v_copied = 0, s_runs = 0, s_draws = 0, s_fb[F_N] = {}, s_fb_draws = 0, s_ns = 0, s_blocks = 0, v_checks = 0, v_bad = 0, v_bad_total = 0, pub_new = 0, pub_n = 0;
-uint64_t s_skip_runs = 0, s_skip_draws = 0, s_cond_runs = 0, v_runs = 0, s_global[17] = {};   // skip: runs the render-enable condition left out (the host's predicate); cond: runs executed under a condition; v_runs: verify runs compared; s_global: which global switch refused
+uint64_t s_skip_runs = 0, s_skip_draws = 0, s_cond_runs = 0, v_runs = 0, s_global[18] = {};   // skip: runs the render-enable condition left out (the host's predicate); cond: runs executed under a condition; v_runs: verify runs compared; s_global: which global switch refused
 bool init_done = false; PFN_vkCmdExecuteCommands p_exec = nullptr;   // not in the trampoline table (android/vk_tramp_names.h): from the device
 bool prereq(const char *&why) {
     if (!(&dm_vk_nested && dm_vk_nested > 0)) { why = "no VK_EXT_nested_command_buffer (DM_GFX_NREC>0 must be in the env at boot)"; return false; }
@@ -64,10 +72,10 @@ void init() { if (init_done) return; init_done = true; mode = int(std::clamp(ctl
     if (mode && !prereq(why_off)) { xbg_logf("NVN nrec DM_GFX_NREC=%d REFUSED: %s", mode, why_off); mode = 0; }
     else if (mode) xbg_logf("NVN nrec DM_GFX_NREC=%d (%s): draws recorded into secondary command buffers on the game's recording threads (needs DM_GFX_RECXL=1); live via DM_CTL", mode, mode == 2 ? "verify: the old path runs and compares" : "on");
     rec_mode.store(mode, std::memory_order_release); }
-void recipes_clear();
+void recipes_clear(); inline bool q_ok();
 // nvn-translate, every guest submit: the live sub-switch
 inline void ops_refresh() { const uint64_t g = ctl_gen.load(std::memory_order_acquire); if (g == ops_ctl) return; ops_ctl = g; const int m = int(ctl_num("DM_GFX_NREC_OPS", 0)) & 7;
-    if (m != ops_mask.load(std::memory_order_relaxed)) { xbg_logf("NVN nrec DM_GFX_NREC_OPS=%#x (1 pointer blocks of source-11 bindings, 2 pre-pass draws whose culling GS draw() drops, 4 occlusion queries inside the secondaries)", m); ops_mask.store(m, std::memory_order_release); recipes_clear(); } }
+    if (m != ops_mask.load(std::memory_order_relaxed)) { xbg_logf("NVN nrec DM_GFX_NREC_OPS=%#x (1 pointer blocks of source-11 bindings, 2 pre-pass draws whose culling GS draw() drops, 4 occlusion queries inside the secondaries)", m); if (m & 4) q_ok();   /* looked up here, before a recorder sees the bit */ ops_mask.store(m, std::memory_order_release); recipes_clear(); } }
 inline bool active() { if (!init_done) init(); if (mode > 0) ops_refresh(); return mode > 0; }
 const char *live(long long n) { init(); if (n && !prereq(why_off)) return why_off; mode = int(std::clamp(n, 0ll, 2ll)); rec_mode.store(mode, std::memory_order_release); return "applied (handles recorded from now)"; }
 
@@ -93,6 +101,12 @@ struct RKeyHash { size_t operator()(const RKey &k) const { const uint64_t *w = r
 struct RKeyEq { bool operator()(const RKey &a, const RKey &b) const { return !memcmp(&a, &b, sizeof a); } };
 void key_of(RKey &k, const State &s, int prim, int itype, const Shader *gs = nullptr) { memset(&k, 0, sizeof k); for (unsigned i = 0; i < 5; i++) k.sh[i] = s.shader[i]; if (gs) k.sh[3] = gs;   /* gs: the GS draw() dropped (the recorder's State has it) */ k.prim = prim; k.itype = itype;
     memcpy(k.rt, &s.rt, sizeof(p_set_rt)); const uint8_t *b = reinterpret_cast<const uint8_t*>(&s); memcpy(k.fixed, b + FIX0, sizeof k.fixed); memcpy(k.stencil, b + ST0, sizeof k.stencil); memcpy(k.tail, b + TL0, sizeof k.tail); }
+enum : uint8_t { Q_BEGIN, Q_RESET, Q_REPORT };
+struct QEv { uint8_t kind; uint32_t index, n; VkQueryPool pool; uint64_t addr; };   // Q_BEGIN: pool / index; Q_REPORT: addr, n = the run's draws since its last reset (verify)
+PFN_vkResetQueryPool p_qreset = nullptr; bool q_looked = false; constexpr uint32_t QN = 1024;
+inline bool q_ok() { if (!q_looked) { q_looked = true; if (&dm_vk_host_qreset && dm_vk_host_qreset > 0) { p_qreset = (PFN_vkResetQueryPool)vkGetDeviceProcAddr(cfg.device, "vkResetQueryPoolEXT"); if (!p_qreset) p_qreset = (PFN_vkResetQueryPool)vkGetDeviceProcAddr(cfg.device, "vkResetQueryPool"); }
+        xbg_logf("NVN nrec S6d: host query reset %s (DM_GFX_NREC_OPS 4 %s)", p_qreset ? "available" : "not available", p_qreset ? "may own occlusion queries in its secondaries" : "is ignored"); } return p_qreset != nullptr; }
+uint64_t q_n[3] = {}, q_skipped_reports = 0, v_qdraws = 0, v_q0 = 0, v_qchecks = 0, v_qbad = 0;
 enum SrcKind : uint8_t { S_UB, S_SB, S_SUPPORT, S_C1, S_DRV0, S_DRV2, S_NONE, S_BDA };
 struct Src { uint8_t kind, ns; uint16_t slot; uint32_t bytes, off, dsize; VkDescriptorType type; const Buffer *c1;
     uint32_t word, bslot; VkDeviceAddress oob; };   // S_BDA: the pointer's bank << 16 | word in the stage's uniform buffers, the binding's scratch slot and its address
@@ -172,13 +186,20 @@ struct PBlock { VkDeviceAddress a; VkBuffer buf; VkDeviceSize off; };
 struct PKey { VkDeviceAddress base; uint32_t limit, slot; bool operator==(const PKey &o) const { return base == o.base && limit == o.limit && slot == o.slot; } };
 struct PKeyHash { size_t operator()(const PKey &k) const { return size_t((k.base * 1099511628211ull) ^ (uint64_t(k.limit) << 20) ^ k.slot); } };
 struct Gen { uint64_t frame = UINT64_MAX; VkCommandPool pool = VK_NULL_HANDLE; std::vector<VkCommandBuffer> cbs; size_t used = 0; Ring desc, data;
-    std::unordered_map<PKey, PBlock, PKeyHash> pb; };   // pb: this generation's pointer blocks by contents (S_BDA)
+    std::unordered_map<PKey, PBlock, PKeyHash> pb;
+    std::vector<VkQueryPool> qp; uint32_t q_used = 0; };   // S6d: this generation's occlusion queries (QN a pool)
+// a query for the open run; reserve first (before the draw commits), take cannot fail then
+bool q_reserve(Gen &g) { if (g.q_used / QN < g.qp.size()) return true; VkQueryPoolCreateInfo q{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO}; q.queryType = VK_QUERY_TYPE_OCCLUSION; q.queryCount = QN; VkQueryPool p;
+    if (vkCreateQueryPool(cfg.device, &q, nullptr, &p) != VK_SUCCESS) return false; p_qreset(cfg.device, p, 0, QN); g.qp.push_back(p); return true; }
+inline void q_take(Gen &g, VkQueryPool &pool, uint32_t &index) { pool = g.qp[g.q_used / QN]; index = g.q_used % QN; ++g.q_used; }   // pb: this generation's pointer blocks by contents (S_BDA)
 struct TL { unsigned id = 0; Gen g[NG]; State rs; };
 std::atomic<unsigned> tl_ids{0};
 TL &tl() { thread_local TL *t = nullptr; if (!t) { t = new TL; t->id = tl_ids.fetch_add(1) & 7; if (dm_nrec_thread_place) dm_nrec_thread_place(); } return *t; }   // S7.2: DM_PIN_REC (vulkan_present.cpp)
 Gen &gen_for(TL &t, uint64_t frame) { Gen &g = t.g[frame % NG];
     if (g.frame != frame) {   // reused after NG frames: the GPU finished it long ago (a block older than 6 frames is never executed)
-        if (g.pool) vkResetCommandPool(cfg.device, g.pool, 0); g.used = 0; g.desc.cur = 0; g.desc.used = 0; g.data.cur = 0; g.data.used = 0; g.pb.clear(); g.frame = frame; }
+        if (g.pool) vkResetCommandPool(cfg.device, g.pool, 0); g.used = 0; g.desc.cur = 0; g.desc.used = 0; g.data.cur = 0; g.data.used = 0; g.pb.clear();
+        if (p_qreset) for (size_t i = 0; i * QN < g.q_used && i < g.qp.size(); i++) p_qreset(cfg.device, g.qp[i], 0, QN);   // every slot that ran them retired frames ago (their results were read at its retire)
+        g.q_used = 0; g.frame = frame; }
     if (!g.pool) { VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; pi.queueFamilyIndex = cfg.queue_family; if (vkCreateCommandPool(cfg.device, &pi, nullptr, &g.pool) != VK_SUCCESS) g.pool = VK_NULL_HANDLE; }
     return g; }
 VkCommandBuffer cb_take(Gen &g) { if (!g.pool) return VK_NULL_HANDLE;
@@ -199,7 +220,8 @@ struct Run {
     uint32_t restart_eff = 0; uint64_t pipes_gen = 0, recipes_gen = 0; std::vector<std::pair<uint64_t,uint64_t>> views; std::vector<VRec> vr; int state = 0;   // state at submit: 0 not seen, 1 committed, 2 old path, 3 left out by the render-enable condition, 4 verify (old path, compared)
     const Shader *crumb[8][3] = {}; uint32_t ncrumb = 0;   // distinct (vs, gs, ps) of its draws for DM_GFX_CRUMBS (the first 8)
     std::vector<std::pair<uint64_t,uint64_t>> reads;   // reads: guest ranges the run's draws read (uniform / storage / vertex / index / a pointer's footprint), for the uniform-update split
-    std::vector<PtrWords> pw; std::vector<PtrRef> ptr; uint32_t nbda = 0; };   // S_BDA: the distinct pointer words / pointers its draws used, checked at the submit; nbda: pointer-block elements
+    std::vector<PtrWords> pw; std::vector<PtrRef> ptr; uint32_t nbda = 0;
+    bool own_q = false; std::vector<QEv> ev; };   // S6d: the run owns its occlusion queries; its query begins / resets / reports in record order   // S_BDA: the distinct pointer words / pointers its draws used, checked at the submit; nbda: pointer-block elements
 struct Native { std::vector<Run> runs; std::vector<int32_t> at; std::vector<uint32_t> draw_ix;   /* draw_ix: the draw's index in its run (UINT32_MAX: a record of the run that is not a draw) */ uint64_t frame = 0; unsigned tid = 0; std::shared_ptr<const zc::Snap> snap; std::vector<std::shared_ptr<const Recipe>> keep; };
 // one recorder per thread, alive between rec_begin and rec_end of one handle
 struct Rec {
@@ -211,6 +233,7 @@ struct Rec {
     uint8_t rt[sizeof(p_set_rt)] = {};
     struct Drv { bool ok = false; VkDeviceAddress a = 0; VkBuffer buf = VK_NULL_HANDLE; VkDeviceSize off = 0; std::vector<uint8_t> src; } drv[6][2];   // the last driver block per (stage, bank) of this handle
     uint32_t def[D_N] = {}, draws = 0, native = 0, runs = 0;
+    bool q_open = false; VkQueryPool q_pool = VK_NULL_HANDLE; uint32_t q_index = 0, q_draws = 0;   // S6d: the query open in the open run's secondary; the run's draws since its last reset
     std::vector<std::pair<uint64_t,uint64_t>> upd;   // uniform updates recorded since the open run began: a pointer read from such bytes needs a new run (the submit check sees guest memory at the run's first record)
 };
 // a guest range inside one live memory pool (any thread: mtl_addr_range takes the pool mutex; the last pools are kept per thread until the pool set changes)
@@ -228,7 +251,8 @@ Rec *rec_begin(rxc::Block *b, const rxc::Shadow *sh) {
     r.g = &gen_for(*r.t, r.nat->frame); r.recipes_gen = recipes_gen.load(std::memory_order_acquire); return &r; }
 inline void st_write(Rec *r, uint32_t dst, uint32_t len, const uint8_t *src) { if (dst + uint64_t(len) <= sizeof(State)) memcpy(reinterpret_cast<uint8_t*>(&r->t->rs) + dst, src, len); }
 void close_run(Rec &r) {
-    if (r.open < 0) return; Run &run = r.nat->runs[size_t(r.open)]; vkEndCommandBuffer(run.cb); r.open = -1; r.cur_r = nullptr; }
+    if (r.open < 0) return; Run &run = r.nat->runs[size_t(r.open)]; if (r.q_open) { vkCmdEndQuery(run.cb, r.q_pool, r.q_index); r.q_open = false; }
+    vkEndCommandBuffer(run.cb); r.open = -1; r.cur_r = nullptr; }
 inline bool overlaps(const std::vector<std::pair<uint64_t,uint64_t>> &v, uint64_t a, uint64_t n) { for (auto &x : v) if (a < x.first + x.second && x.first < a + n) return true; return false; }
 // the State slices a draw reads, minus what the handle wrote itself (Shadow known): compared at the submit
 void add_slices(Rec &r, Run &run, const Recipe &rc) {
@@ -323,15 +347,17 @@ bool draw(Rec &r, uint32_t op_index, int prim, int first, int count, const p_dra
 #endif
         default: return no(D_SRC); }
         pay.push_back(e); }
+    const bool want_q = op_on(4) && q_ok();   // S6d: a run begun now owns its queries
+    if (s.count_samples && (want_q || (r.open >= 0 && r.nat->runs[size_t(r.open)].own_q)) && !q_reserve(*r.g)) return no(D_RING);   // whichever run takes the draw
     // ---- commit: from here the draw is native ----
     Gen &g = *r.g; const bool rt_same = r.open >= 0 && r.cur_pass == rc.pass && !memcmp(r.rt, &s.rt, sizeof(p_set_rt));
     if (r.open >= 0 && (!rt_same || cut)) close_run(r);
     if (r.open < 0) {
         VkCommandBuffer cb = cb_take(g); if (!cb) return no(D_RING);
-        VkCommandBufferInheritanceInfo inh{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO}; inh.renderPass = rc.pass; inh.subpass = 0; inh.occlusionQueryEnable = VK_TRUE; inh.queryFlags = VK_QUERY_CONTROL_PRECISE_BIT;
+        VkCommandBufferInheritanceInfo inh{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO}; inh.renderPass = rc.pass; inh.subpass = 0; inh.occlusionQueryEnable = want_q ? VK_FALSE : VK_TRUE; inh.queryFlags = want_q ? 0 : VK_QUERY_CONTROL_PRECISE_BIT;   // want_q: no query is open in the primary when it executes
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT | VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT; bi.pInheritanceInfo = &inh;
         if (vkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) return no(D_RING);
-        Run run; run.cb = cb; run.first_op = op_index; run.recipes_gen = r.recipes_gen; run.pipes_gen = rc.pipes_gen; for (unsigned i = 0; i < 6; i++) run.sh[i] = s.shader[i]; run.count_samples = s.count_samples;
+        Run run; run.cb = cb; run.own_q = want_q; r.q_open = false; r.q_draws = 0; run.first_op = op_index; run.recipes_gen = r.recipes_gen; run.pipes_gen = rc.pipes_gen; for (unsigned i = 0; i < 6; i++) run.sh[i] = s.shader[i]; run.count_samples = s.count_samples;
         add_slices(r, run, rc); r.nat->runs.push_back(std::move(run)); r.open = int(r.nat->runs.size() - 1); ++r.runs;
         r.cur_pipe = VK_NULL_HANDLE; r.dc_all = true; r.cur_pipe_dyn = false; r.have_vp = false; r.desc_chunk = UINT32_MAX; r.cur_layout = VK_NULL_HANDLE; r.vbn = 0; memset(r.vb, 0, sizeof r.vb); r.ib = VK_NULL_HANDLE; r.cur_pass = rc.pass; memcpy(r.rt, &s.rt, sizeof(p_set_rt)); r.upd.clear(); }
     Run &run = r.nat->runs[size_t(r.open)]; const VkCommandBuffer cb = run.cb;
@@ -352,6 +378,7 @@ bool draw(Rec &r, uint32_t op_index, int prim, int first, int count, const p_dra
         if (e.t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) gi.data.pUniformBuffer = e.a ? &ad : nullptr; else gi.data.pStorageBuffer = e.a ? &ad : nullptr;
         if (e.off + e.dsize <= rc.lay_size) descbuf::p_get(cfg.device, &gi, e.dsize, blk + e.off); }
     // encode
+    if (run.own_q) { ++r.q_draws; if (s.count_samples && !r.q_open) { q_take(g, r.q_pool, r.q_index); vkCmdBeginQuery(cb, r.q_pool, r.q_index, VK_QUERY_CONTROL_PRECISE_BIT); r.q_open = true; run.ev.push_back(QEv{ Q_BEGIN, r.q_index, 0, r.q_pool, 0 }); } }
     if (r.cur_pipe != rc.pipe) { vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, rc.pipe); r.cur_pipe = rc.pipe; }
     dyn_apply(cb, r.dc, r.dc_all || r.cur_pipe_dyn != rc.dyn, rc.vals, s, rc.dyn, rc.smask, rc.core); r.dc_all = false; r.cur_pipe_dyn = rc.dyn;
     if (!r.have_vp || memcmp(&r.vp, &vp, sizeof vp)) { vkCmdSetViewport(cb, 0, 1, &vp); r.vp = vp; }
@@ -379,6 +406,9 @@ bool draw(Rec &r, uint32_t op_index, int prim, int first, int count, const p_dra
     if (r.nat->at.size() <= op_index) { r.nat->at.resize(op_index + 1, -1); r.nat->draw_ix.resize(op_index + 1, UINT32_MAX); }
     r.nat->at[op_index] = r.open; r.nat->draw_ix[op_index] = run.draws - 1; ++r.native;
     return true; }
+// S6d: a reset / report record that stays in the open run (draw_ix: bit 31 + its event's index)
+inline void ev_mark(Rec &r, Run &run, uint32_t op_index) { if (r.nat->at.size() <= op_index) { r.nat->at.resize(op_index + 1, -1); r.nat->draw_ix.resize(op_index + 1, UINT32_MAX); }
+    r.nat->at[op_index] = r.open; r.nat->draw_ix[op_index] = 0x80000000u | uint32_t(run.ev.size() - 1); run.last_op = op_index; }
 // a kept record (not a state delta): op_index = its index in the block's ops
 void op(Rec *rp, uint32_t o, const uint8_t *p, uint32_t n, uint32_t op_index) {
     Rec &r = *rp; State &s = r.t->rs;
@@ -391,9 +421,18 @@ void op(Rec *rp, uint32_t o, const uint8_t *p, uint32_t n, uint32_t op_index) {
         if (!hit) { r.prog_ok = false; return; } r.prog_ok = true;
         for (unsigned i = 0; i < 6; i++) { Shader *x = v.sh[i]; if (x && (a.stages & (1u << nvn_stage[x->stage]))) s.shader[x->stage] = x; } return; }   // stays in the run (deterministic: the program's shaders)
     case OP_UPDATE_UB: { if (n >= 16 && r.open >= 0) { uint64_t a[2]; memcpy(a, p, 16); if (overlaps(r.nat->runs[size_t(r.open)].reads, a[0], a[1])) close_run(r); else r.upd.push_back({ a[0], a[1] }); } return; }   // memory, not State: ends the run only when a draw of it read the bytes
-    case OP_RESET_COUNTER: s.count_samples = true; close_run(r); return;
+    case OP_RESET_COUNTER: { uint64_t type = ~0ull; if (n >= 8) memcpy(&type, p, 8);
+        if (r.open >= 0 && type == NVN_COUNTER_TYPE_SAMPLES_PASSED && r.nat->runs[size_t(r.open)].own_q) { Run &run = r.nat->runs[size_t(r.open)];   // S6d: stays in the run
+            if (r.q_open) { vkCmdEndQuery(run.cb, r.q_pool, r.q_index); r.q_open = false; }
+            run.ev.push_back(QEv{ Q_RESET, 0, 0, VK_NULL_HANDLE, 0 }); r.q_draws = 0; s.count_samples = true; ev_mark(r, run, op_index); return; }
+        s.count_samples = true; close_run(r); return; }
+    case OP_REPORT_COUNTER: { uint64_t type = ~0ull, addr = 0, vv = 0; if (n >= 16) { memcpy(&type, p, 8); memcpy(&addr, p + 8, 8); } if (n >= 24) memcpy(&vv, p + 16, 8);
+        if (r.open >= 0 && type == NVN_COUNTER_TYPE_SAMPLES_PASSED && addr && !(vv >> 63) && r.nat->runs[size_t(r.open)].own_q) { Run &run = r.nat->runs[size_t(r.open)];
+            if (r.q_open) { vkCmdEndQuery(run.cb, r.q_pool, r.q_index); r.q_open = false; }   // the report sums the queries so far; the next counted draw begins a new one
+            run.ev.push_back(QEv{ Q_REPORT, 0, r.q_draws, VK_NULL_HANDLE, addr }); ev_mark(r, run, op_index); return; }
+        close_run(r); return; }
     case OP_X_RENDER_COND: close_run(r); return;
-    case OP_X_FENCE_SYNC: return;
+    case OP_X_FENCE_SYNC: if (r.open >= 0 && r.nat->runs[size_t(r.open)].own_q) close_run(r); return;   // S6d: the reports before a fence sync are booked before it
     case OP_COUNT_: if (n >= 4) memcpy(&s.patch_size, p, 4); return;
     case OP_X_DEPTH_CLAMP: if (n >= 4) { p_flag f; memcpy(&f, p, sizeof f); s.depth_clamp = f.on != 0; } return;
     case OP_X_RAST_DISCARD: if (n >= 4) { p_flag f; memcpy(&f, p, sizeof f); s.rast_discard = f.on != 0; } return;
@@ -415,11 +454,11 @@ void rec_end(Rec *rp, rxc::Block *b) {
 const VRec *vcur = nullptr;   // verify: the native encoding of the draw the old path is running
 // The switches under which draw() does more than translate (logs, probes, skips, other pipelines): such runs go to the old path. 0 = none; else 1 + the index
 // (NVN PERF nrec "global:" names it). DM_GFX_CRUMBS and the render-enable condition are served natively (run_crumbs; the condition at the run's first record).
-static const char *const global_names[16] = { "capture", "drawlog", "indlog", "taaprobe", "skipkeys", "gskip", "pendprog", "missprog", "vkrec", "occb", "fcache", "stagesets", "pstat", "dynverify", "passprof", "ppcull" };
+static const char *const global_names[17] = { "capture", "drawlog", "indlog", "taaprobe", "skipkeys", "gskip", "pendprog", "missprog", "vkrec", "occb", "fcache", "stagesets", "pstat", "dynverify", "passprof", "ppcull", "occ" };
 int globals_why(const Run &run) {
-    const bool c[16] = { capture.active, draw_log_fp != nullptr, indlog_left != 0, taafix::probe_on(), skipk::any, pipeguard::gskip_n != 0, pending_prog.on, missing_program,
-        vkrec::on, occb::on(), fcache::cur != nullptr, stagesets::ps(), pipe_stats, dynall::mode > 1, slots[slot_index].prof, run.gs_draws && ppcull::get() > 0 };
-    for (int i = 0; i < 16; i++) if (c[i]) return 1 + i;
+    const bool c[17] = { capture.active, draw_log_fp != nullptr, indlog_left != 0, taafix::probe_on(), skipk::any, pipeguard::gskip_n != 0, pending_prog.on, missing_program,
+        vkrec::on, occb::on(), fcache::cur != nullptr, stagesets::ps(), pipe_stats, dynall::mode > 1, slots[slot_index].prof, run.gs_draws && ppcull::get() > 0, run.own_q && (no_occlusion_queries || g1::tail) };
+    for (int i = 0; i < 17; i++) if (c[i]) return 1 + i;
     return 0; }
 // The render-enable condition in effect (condr; set by the OP_X_RENDER_COND record before the run: a condition record always ends a run), for a whole run:
 // 0 draw it, 1 the host leaves it out (DM_GFX_COND_RENDER 2 / 3: what condr::skip_draw decides for each of its draws), 2 GPU conditional rendering (mode 1): old path.
@@ -439,7 +478,7 @@ void open_pass_for(Run &run) {
 #endif
     Commands c(true); Pass p; create_pass(p, c);
     if (parts::mode > 0 && (!open_pass.cmd || open_pass.cmd != c.command || open_pass.pass != p.pass || open_pass.framebuffer != p.framebuffer) && part_due()) { end_open_pass(); part_cut(1); c.command = recording_slot().cmd; }
-    VkQueryPool occlusion{}; uint32_t occlusion_index = 0; bool counting = state.count_samples && !no_occlusion_queries && !ab_off("occ");
+    VkQueryPool occlusion{}; uint32_t occlusion_index = 0; bool counting = state.count_samples && !no_occlusion_queries && !ab_off("occ") && !run.own_q;   // own_q: the run counts by itself
     if (counting && g1::tail_gap) { counting = false; ++g1::tail_draws; ++g1::tail_gap_draws; }
     const bool new_run = counting && (!occlusion_batch_enabled || ab_off("query") || !open_occlusion.cmd || open_pass.cmd != c.command || open_pass.pass != p.pass || open_pass.framebuffer != p.framebuffer);
     if (new_run) occlusion_query(occlusion, occlusion_index);
@@ -452,10 +491,29 @@ void open_pass_for(Run &run) {
     if (lazy_pending) lazy_clear_begin(p, c.command);
     open_pass.draws += run.draws; if (run.depth_used) open_pass.depth_used = true; if (run.depth_written) open_pass.depth_written = true; if (run.color) open_pass.color_targets = true;
     if (new_run) { end_occlusion_query(); begin_occlusion_query(c.command, occlusion, occlusion_index); }
+    if (run.own_q) end_occlusion_query();   // S6d: its own queries may not nest in the primary's
     for (auto &v : run.reads) zc::stamp_view_addr(v.first, v.second);   // [zc31] a replay-time CPU write over these pages is now a hazard (a GPU write in order)
     p_exec(c.command, 1, &run.cb);
     bind_cache_reset();   // the primary's bound state is undefined after vkCmdExecuteCommands
     state.restart_eff = run.restart_eff; pipe_memo_valid = false; }
+// S6d: the engine's bookkeeping of a run's query events, in record order, in the slot the run executes in (executed = false: the condition left the run out, its
+// secondary never runs: resets and reports only)
+void q_replay(Run &run, bool executed) {
+    if (run.ev.empty()) return; Slot &sl = recording_slot();
+    for (const QEv &e : run.ev) switch (e.kind) {
+    case Q_BEGIN: if (executed) { auto &es = epochs[counter_epoch]; es.q.push_back({ &sl, e.pool, e.index, 0, false }); sl.nrec_q.push_back({ e.pool, e.index, counter_epoch, es.size() - 1 }); ++occlusion_queries_started; ++q_n[0]; } break;
+    case Q_RESET: state.samples_passed = 0; ++counter_epoch; state.count_samples = true; ++counter_ops[0]; g1::tail_gap = false; g1::tail_gap_draws = 0; apipe::samples_open = true; apipe::left_in_query = false; ++q_n[1]; break;
+    case Q_REPORT: { ++counter_ops[2]; samples_report_seen = true; apipe::samples_open = false;
+        PendingReport r{ e.addr, uint64_t(NVN_COUNTER_TYPE_SAMPLES_PASSED), counter_epoch, size_t(epochs[counter_epoch].size()), nullptr, VK_NULL_HANDLE, 0, 0, false };
+        if (apipe::left_in_query) { r.visible = true; apipe::left_in_query = false; }
+        g1::rep_epoch = counter_epoch; g1::tail_gap_draws = 0; r.slot = &sl; r.ts_mode = 1; ++g1::ts_derived;   // no GPU timestamp of its own: the retire spreads one (DM_GFX_SAMPLES_TS=0 semantics)
+        pending_reports.push_back(r); rep_box.add(r.addr, 16); reptab::pend_add(r.addr); ++samples_inpass_n; ++q_n[2]; if (!executed) ++q_skipped_reports; break; }
+    } }
+// verify: a reset / report record of a compared run, before the old path runs it
+void q_verify(Run &run, uint32_t ei, uint32_t op_index) { if (ei >= run.ev.size()) return; const QEv &e = run.ev[ei];
+    if (e.kind == Q_RESET) v_q0 = v_qdraws;
+    else if (e.kind == Q_REPORT) { ++v_qchecks; const uint64_t got = v_qdraws - v_q0;
+        if (got != e.n) { ++v_qbad; if (v_bad_total++ < 16) xbg_logf("【红】NVN nrec verify: samples report at record %u (%#llx): the recorder has %u draws since the reset / the run's start, the old path made %llu", op_index, (unsigned long long)e.addr, e.n, (unsigned long long)got); } } }
 // execute_pre, before a kept record: 1 = the record belongs to a native run (skipped here; the run executes at its last record); 0 = run it on the old path.
 // The checks at a run's first record are the same in verify mode (DM_GFX_NREC=2): only a run mode 1 would execute is compared with the old path, the others
 // count as the fallbacks / condition skips mode 1 would have, so a verify run predicts the native share and never reports a run that would not have executed.
@@ -482,16 +540,18 @@ int at_op(rxc::Block *b, uint32_t i) {
             if (!p.direct || p.chunk->backing->dev + (q.a - p.chunk->lo) != q.base || uint32_t(std::min<uint64_t>(p.limit / 4, 0xffffffffu)) != q.limit) return fb(F_BDA); }
 #endif
         const int cd = cond_decision(); if (cd == 2) return fb(F_COND);
-        if (ver) { run.state = cd == 1 ? 2 : 4; if (cd == 1) { ++s_skip_runs; s_skip_draws += run.draws; } else ++v_runs; }   // verify: the old path leaves those draws out itself (and counts them)
+        if (ver) { run.state = cd == 1 ? 2 : 4; if (cd == 1) { ++s_skip_runs; s_skip_draws += run.draws; } else { ++v_runs; v_q0 = v_qdraws; } }   // verify: the old path leaves those draws out itself (and counts them)
         else { run.state = cd == 1 ? 3 : 1;
             if (condr::kind) { cond_draws += run.draws; cond_draws_total += run.draws; if (cd == 1) { cond_skipped += run.draws; ++s_skip_runs; s_skip_draws += run.draws; } else ++s_cond_runs; } } }   // NVN PERF condrender, as skip_draw counts
-    if (run.state == 4) { if (nat->draw_ix[i] < run.vr.size()) vcur = &run.vr[nat->draw_ix[i]]; return 0; }
+    if (run.state == 4) { const uint32_t dx = nat->draw_ix[i]; if (dx != UINT32_MAX && (dx & 0x80000000u)) q_verify(run, dx & 0x7fffffffu, i); else if (dx < run.vr.size()) vcur = &run.vr[dx]; return 0; }
     if (run.state != 1 && run.state != 3) return 0;
+    if (i == run.last_op && run.state == 3) q_replay(run, false);
     if (i == run.last_op && run.state == 1) {
         const uint64_t t0 = timing_clock(); open_pass_for(run); run_crumbs(run);
 #ifdef DM_GAME_ETERNAL
         bda::direct += run.nbda;   // NVN PERF bda
 #endif
+        q_replay(run, true);
         if (run.gs_draws) { ppcull::draws += run.gs_draws; ppcull::indices += run.gs_idx; for (unsigned q = 0; q < 4; q++) ppcull::by_cull[q] += run.gs_cull[q]; }   // NVN PERF prepass
         stats.draws.fetch_add(run.draws, std::memory_order_relaxed); ++s_runs; s_draws += run.draws; s_ns += timing_clock() - t0;
         Slot &sl = recording_slot(); sl.retire.objects.push_back(b->nr);   // the secondary's pool generation, the snapshot's Backings and the recipes' pipelines outlive the GPU's use
@@ -501,7 +561,7 @@ int at_op(rxc::Block *b, uint32_t i) {
 bool is_zc_buffer(VkBuffer b) { const auto s = zc::take_snap(); if (!s) return false; for (auto &e : s->e) if (e.buffer == b) return true; return false; }
 void verify_draw(VkPipeline pipe, const VkViewport &vp, const VkRect2D &sc, const std::vector<std::pair<uint32_t,Buffer*>> &vbs, const Buffer *ib, VkIndexType it, const Descriptors &d,
                  uint32_t count, uint32_t inst, uint32_t first, uint32_t first_inst, int32_t base_vertex, bool indexed) {
-    const VRec *v = vcur; vcur = nullptr; if (!v) return; ++v_checks; const char *bad = nullptr; char detail[160] = "";
+    const VRec *v = vcur; vcur = nullptr; if (!v) return; ++v_checks; ++v_qdraws; const char *bad = nullptr; char detail[160] = "";
     if (pipe != v->pipe) bad = "pipeline";
     else if (const char *w = v->dyn ? dynall::vals_diff(dynall::cur, v->vals) : nullptr) { bad = "dynamic values"; snprintf(detail, sizeof detail, "%s", w); }
     else if (memcmp(&vp, &v->vp, sizeof vp)) bad = "viewport";
@@ -526,10 +586,10 @@ void report(double f) {
     char def[400]; int at = 0; for (unsigned i = 0; i < D_N; i++) { const double x = double(r_def[i].exchange(0)); if (x) at += snprintf(def + at, sizeof def - size_t(at), " %s=%.1f", def_names[i], x / f); } def[at] = 0;
     char th[200]; int tt = 0; for (unsigned i = 0; i < 8; i++) { const double x = double(r_thread_ns[i].exchange(0)); if (x) tt += snprintf(th + tt, sizeof th - size_t(tt), " t%u=%.2f", i, x / 1e6 / f); } th[tt] = 0;
     char fbs[300]; int fa = 0; for (unsigned i = 0; i < F_N; i++) if (s_fb[i]) fa += snprintf(fbs + fa, sizeof fbs - size_t(fa), " %s=%.1f", fb_names[i], s_fb[i] / f); fbs[fa] = 0;
-    char gl[300]; int ga = 0; gl[0] = 0; for (unsigned i = 1; i < 17; i++) if (s_global[i]) ga += snprintf(gl + ga, sizeof gl - size_t(ga), "%s%s=%.1f", ga ? " " : " global: ", global_names[i - 1], s_global[i] / f);
-    xbg_logf("NVN PERF nrec mode=%d per_frame rec handles=%.1f draws=%.1f native=%.1f runs=%.1f (%.1f draws/run) defer:%s | rec_ms=%.2f by_thread:%s | recipes=%zu new=%.1f pub_checks=%.1f | submit runs=%.1f draws=%.1f front_us/draw=%.2f cond runs=%.1f skipped runs=%.1f (draws %.1f) fallback runs:%s (draws %.1f)%s | verify runs=%.1f checks=%.1f bad=%.1f old_copied=%.1f blocks_unread=%.1f | ops=%#x ring_mb=%.1f",
-        mode, rh / f, rd / f, rn / f, rr / f, rr ? rn / rr : 0.0, def, rns / 1e6 / f, th, recipes.size(), pub_new / f, pub_n / f, s_runs / f, s_draws / f, s_draws ? double(s_ns) / 1e3 / double(s_draws) : 0.0, s_cond_runs / f, s_skip_runs / f, s_skip_draws / f, fbs, s_fb_draws / f, gl, v_runs / f, v_checks / f, v_bad / f, v_copied / f, v_unread / f, unsigned(ops_mask.load()), double(ring_chunks.load()) * double(RING_CHUNK) / 1048576.0);
-    s_runs = s_draws = s_ns = s_fb_draws = v_checks = v_bad = v_copied = pub_new = pub_n = s_skip_runs = s_skip_draws = s_cond_runs = v_runs = v_unread = 0; for (auto &x : s_fb) x = 0; for (auto &x : s_global) x = 0; }
+    char gl[300]; int ga = 0; gl[0] = 0; for (unsigned i = 1; i < 18; i++) if (s_global[i]) ga += snprintf(gl + ga, sizeof gl - size_t(ga), "%s%s=%.1f", ga ? " " : " global: ", global_names[i - 1], s_global[i] / f);
+    xbg_logf("NVN PERF nrec mode=%d per_frame rec handles=%.1f draws=%.1f native=%.1f runs=%.1f (%.1f draws/run) defer:%s | rec_ms=%.2f by_thread:%s | recipes=%zu new=%.1f pub_checks=%.1f | submit runs=%.1f draws=%.1f front_us/draw=%.2f cond runs=%.1f skipped runs=%.1f (draws %.1f) fallback runs:%s (draws %.1f)%s | verify runs=%.1f checks=%.1f bad=%.1f old_copied=%.1f blocks_unread=%.1f | q queries=%.1f resets=%.1f reports=%.1f (in skipped runs %.1f) read=%.1f unavail=%llu verify reports=%.1f bad=%.1f | ops=%#x ring_mb=%.1f",
+        mode, rh / f, rd / f, rn / f, rr / f, rr ? rn / rr : 0.0, def, rns / 1e6 / f, th, recipes.size(), pub_new / f, pub_n / f, s_runs / f, s_draws / f, s_draws ? double(s_ns) / 1e3 / double(s_draws) : 0.0, s_cond_runs / f, s_skip_runs / f, s_skip_draws / f, fbs, s_fb_draws / f, gl, v_runs / f, v_checks / f, v_bad / f, v_copied / f, v_unread / f, q_n[0] / f, q_n[1] / f, q_n[2] / f, q_skipped_reports / f, nrec_q_read / f, (unsigned long long)nrec_q_unavail, v_qchecks / f, v_qbad / f, unsigned(ops_mask.load()), double(ring_chunks.load()) * double(RING_CHUNK) / 1048576.0);
+    s_runs = s_draws = s_ns = s_fb_draws = v_checks = v_bad = v_copied = pub_new = pub_n = s_skip_runs = s_skip_draws = s_cond_runs = v_runs = v_unread = q_skipped_reports = v_qchecks = v_qbad = nrec_q_read = 0; for (auto &x : q_n) x = 0; for (auto &x : s_fb) x = 0; for (auto &x : s_global) x = 0; }
 } // namespace nrec
 void nrec_report(double f) { nrec::report(f); }
 void nrec_recipes_clear() { nrec::recipes_clear(); }
