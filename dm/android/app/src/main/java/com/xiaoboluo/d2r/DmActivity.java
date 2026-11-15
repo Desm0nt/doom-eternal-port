@@ -120,6 +120,10 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
             android.util.Log.i("dm", "[perf] GameManager game mode " + (gm != null ? gm.getGameMode() : -1) + " (0 unsupported, 1 standard, 2 performance, 3 battery, 4 custom)");
         } catch (Throwable t) { android.util.Log.i("dm", "[perf] GameManager unavailable: " + t); }
         getWindow().getAttributes().layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+        // [from DOOM 2016 issue #38 / D3 issue #23, KB APP-13] on API 30+ decorFitsSystemWindows defaults to true: the content is inset by the camera
+        // cutout even with LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS and a strip of the window background stays at the cutout side (Android 11-14).
+        if (android.os.Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(false);
+        getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.BLACK));
         view = new SurfaceView(this);
         view.getHolder().addCallback(this);
         gameFrame = new FrameLayout(this);
