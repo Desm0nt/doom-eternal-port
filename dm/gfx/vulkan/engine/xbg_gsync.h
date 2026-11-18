@@ -35,14 +35,24 @@
 //    passes GMEM) or profiled (Turnip measures both modes per pass). GMEM test: >= DM_GFX_PASS_GMEM_DRAWS draws (default 24), >=
 //    DM_GFX_PASS_GMEM_PIXELS pixels (default 921600 = 1280x720), a depth attachment (mode 1; mode 2 any), no draw in it that writes storage
 //    (vertex / geometry side effects would run per bin) and no depth-feedback read in it.
+//    [passgmem2, 19.11, from DOS2 NR-GMEM / KB PERF-X19 T8] An exact per-pass choice needs TU_DEBUG=gmem in dm/env, not the autotune: Turnip's
+//    use_sysmem_rendering (same order in our occ3 tree, tu_cmd_buffer.cc) tests rp.disable_gmem (our barrier) BEFORE TU_DEBUG(GMEM) and only then
+//    asks the autotune, and the autotune sends every pass with < 5 draws to sysmem ("Too few draws to tune") under every TU_AUTOTUNE_ALGO. The
+//    11.11 run (TU_DEBUG= empty, profiled, draws >= 24) therefore never put a few-draw full-screen pass into GMEM. For that rule:
+//    DM_GFX_PASS_GMEM=2, DM_GFX_PASS_GMEM_DRAWS=1, DM_GFX_PASS_GMEM_MAX_DRAWS=5 (0 = no upper bound, live), DM_GFX_PASS_GMEM_ATTS=3 (0 = any
+//    attachment count, live), DM_GFX_PASS_GMEM_PIXELS=600000. The helper passes that do not end through end_open_pass (end_sysmem) get the
+//    barrier too while the mode is > 0; they are created without the self-dependency (Turnip does not check it). Line NVN PERF pass-gmem counts
+//    the ended passes by draw count in every mode (also with the switch unset), so the rule can be sized before it is applied.
 #ifdef XBG_GSYNC_EARLY
 namespace gsync {
-int rp_deps=0,disp_runs=0,clear_outside=0,pass_gmem=0;bool gmem_dep=false,inited=false;unsigned gmem_draws=24;uint64_t gmem_pixels=921600;   // set by init() (boot), the live ones by ctl::apply
+int rp_deps=0,disp_runs=0,clear_outside=0,pass_gmem=0;bool gmem_dep=false,inited=false;unsigned gmem_draws=24,gmem_max_draws=0,gmem_atts=0;uint64_t gmem_pixels=921600;   // set by init() (boot), the live ones by ctl::apply
 bool post_pending=false,guest_seen=false;   // DM_GFX_DISPATCH_RUNS: a dispatch's closing full barrier not recorded yet; a guest OP_BARRIER since the last dispatch / full barrier
 uint64_t work=0,work_at_barrier=~0ull,tail_work=~0ull;   // work: recorded GPU operations (draws, non-draw Commands), never reset; tail_work: work right after the last dispatch
 // per window (NVN PERF gpu-sync)
 uint64_t fb_all=0,fb_merged=0,begins=0,restarts=0,restart_by[4]{},disp_n=0,disp_adjacent=0,disp_guest=0,disp_skipped=0,disp_flushed=0,
     clear_att_depth=0,out_ds=0,out_color=0,out_refused=0,gmem_left=0,gmem_sysmem=0,gmem_veto_n=0,lean_pre_n=0;
+// [passgmem2] NVN PERF pass-gmem: ended passes with >= gmem_pixels pixels by draw count (0, 1, 2-5, 6-23, 24+): passes, pixels, vetoed, attachments, with depth
+uint64_t gm_n[5]{},gm_px[5]{},gm_veto[5]{},gm_att[5]{},gm_depth[5]{},gm_small=0,gm_helper=0;
 VkFramebuffer last_fb{};unsigned last_op=0;uint32_t cur_w=0,cur_h=0;bool cur_veto=false;
 inline void init(){
     if(inited)return;inited=true;
@@ -50,9 +60,10 @@ inline void init(){
     disp_runs=int(ctl_num("DM_GFX_DISPATCH_RUNS",0));clear_outside=int(ctl_num("DM_GFX_CLEAR_OUTSIDE",0));
     gmem_dep=getenv("DM_GFX_PASS_GMEM")!=nullptr;pass_gmem=gmem_dep?int(ctl_num("DM_GFX_PASS_GMEM",0)):0;
     gmem_draws=unsigned(std::max(0ll,ctl_num("DM_GFX_PASS_GMEM_DRAWS",24)));gmem_pixels=uint64_t(std::max(0ll,ctl_num("DM_GFX_PASS_GMEM_PIXELS",921600)));
+    gmem_max_draws=unsigned(std::max(0ll,ctl_num("DM_GFX_PASS_GMEM_MAX_DRAWS",0)));gmem_atts=unsigned(std::max(0ll,ctl_num("DM_GFX_PASS_GMEM_ATTS",0)));
     xbg_logf("NVN gpu-sync: DM_GFX_RP_DEPS=%d (0x1 lean pass start, 0x2 no pass-end dependency) DM_GFX_DISPATCH_RUNS=%d DM_GFX_CLEAR_OUTSIDE=%d DM_GFX_PASS_GMEM=%d "
-             "(self-dependency %d; draws>=%u pixels>=%llu; TU_DEBUG=%s TU_AUTOTUNE_ALGO=%s)",rp_deps,disp_runs,clear_outside,pass_gmem,int(gmem_dep),gmem_draws,
-             (unsigned long long)gmem_pixels,getenv("TU_DEBUG")?getenv("TU_DEBUG"):"(unset)",getenv("TU_AUTOTUNE_ALGO")?getenv("TU_AUTOTUNE_ALGO"):"(unset)");
+             "(self-dependency %d; draws>=%u max_draws=%u atts<=%u (0 = no bound) pixels>=%llu; TU_DEBUG=%s TU_AUTOTUNE_ALGO=%s)",rp_deps,disp_runs,clear_outside,pass_gmem,int(gmem_dep),gmem_draws,
+             gmem_max_draws,gmem_atts,(unsigned long long)gmem_pixels,getenv("TU_DEBUG")?getenv("TU_DEBUG"):"(unset)",getenv("TU_AUTOTUNE_ALGO")?getenv("TU_AUTOTUNE_ALGO"):"(unset)");
 }
 // full_barrier: one with no recorded GPU work since the previous one costs nothing more on Turnip (flush bits are emitted at the next draw / blit / dispatch)
 inline void barrier_note(){++fb_all;if(work==work_at_barrier)++fb_merged;work_at_barrier=work;guest_seen=false;post_pending=false;}   // a full barrier also is the pending one
@@ -64,7 +75,8 @@ inline void on_begin(VkFramebuffer fb,uint32_t w,uint32_t h){
 }
 // Defined in the XBG_GSYNC_LATE part.
 uint32_t rp_deps_make(const VkSubpassDependency in[2],bool has_depth,VkSubpassDependency out[3]);
-void on_end(VkCommandBuffer cmd,VkFramebuffer fb,uint32_t draws,bool depth_attached);
+void on_end(VkCommandBuffer cmd,VkFramebuffer fb,uint32_t draws,bool depth_attached,uint32_t atts);
+void end_sysmem(VkCommandBuffer cmd);
 bool clear_outside_try();
 void report(double f);
 }
@@ -91,13 +103,21 @@ inline void lean_pre(const Pass &p,VkCommandBuffer cmd){
     if(!(rp_deps&1))return;
     for(Image *im:p.images)if(im->storage_write>barrier_seq){full_barrier(cmd);++lean_pre_n;return;}
 }
-void on_end(VkCommandBuffer cmd,VkFramebuffer fb,uint32_t draws,bool depth_attached){
+void on_end(VkCommandBuffer cmd,VkFramebuffer fb,uint32_t draws,bool depth_attached,uint32_t atts){
     last_fb=fb;last_op=cur_op;
+    const uint64_t px=uint64_t(cur_w)*cur_h;
+    if(px>=gmem_pixels){const unsigned k=draws==0?0:draws==1?1:draws<=5?2:draws<=23?3:4;++gm_n[k];gm_px[k]+=px;gm_att[k]+=atts;if(cur_veto)++gm_veto[k];if(depth_attached)++gm_depth[k];}
+    else ++gm_small;
     if(!gmem_dep || pass_gmem<=0)return;
-    const bool big=draws>=gmem_draws && uint64_t(cur_w)*cur_h>=gmem_pixels && (pass_gmem>=2 || depth_attached);
+    const bool big=draws>=gmem_draws && (!gmem_max_draws || draws<=gmem_max_draws) && (!gmem_atts || atts<=gmem_atts) && px>=gmem_pixels && (pass_gmem>=2 || depth_attached);
     if(cur_veto)++gmem_veto_n;
     if(big && !cur_veto){++gmem_left;return;}
     vkrec::CmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,0,0,nullptr,0,nullptr,0,nullptr);++gmem_sysmem;
+}
+// [passgmem2] A helper pass that does not end through end_open_pass: always sysmem while the per-pass choice is applied (with TU_DEBUG=gmem it would be GMEM)
+void end_sysmem(VkCommandBuffer cmd){
+    if(!gmem_dep || pass_gmem<=0)return;
+    vkrec::CmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,0,0,nullptr,0,nullptr,0,nullptr);++gm_helper;
 }
 // end_open_pass with lazy_pending: the clear-only pass outside a render pass (see DM_GFX_CLEAR_OUTSIDE); false = the former lazy_clear_flush
 bool clear_outside_try(){
@@ -145,8 +165,14 @@ void report(double f){
              fb_all/f,fb_merged/f,(fb_all-fb_merged)/f,begins/f,restarts/f,restart_by[0]/f,restart_by[1]/f,restart_by[2]/f,restart_by[3]/f,lean_pre_n/f,
              disp_n/f,disp_adjacent/f,disp_guest/f,disp_skipped/f,disp_flushed/f,clear_att_depth/f,out_ds/f,out_color/f,out_refused/f,gmem_left/f,gmem_sysmem/f,gmem_veto_n/f,
              rp_deps,disp_runs,clear_outside,pass_gmem);
+    {char b[640];int n=0;static const char *const nm[5]={"0","1","2-5","6-23","24+"};
+        for(int k=0;k<5;k++)n+=snprintf(b+n,sizeof b-size_t(n)," | %s: %.1f passes %.2f Mpx veto %.1f atts %.1f depth %.1f",nm[k],gm_n[k]/f,gm_px[k]/f/1e6,gm_veto[k]/f,gm_n[k]?double(gm_att[k])/gm_n[k]:0.0,gm_depth[k]/f);
+        xbg_logf("NVN PERF pass-gmem per_frame passes with >=%llu px by draws%s | smaller %.1f helper_sysmem %.1f | mode=%d self_dep=%d rule draws %u..%u atts<=%u (0 = no bound) left=%.1f sysmem=%.1f",
+                 (unsigned long long)gmem_pixels,b,gm_small/f,gm_helper/f,pass_gmem,int(gmem_dep),gmem_draws,gmem_max_draws,gmem_atts,gmem_left/f,gmem_sysmem/f);}
     fb_all=fb_merged=begins=restarts=disp_n=disp_adjacent=disp_guest=disp_skipped=disp_flushed=clear_att_depth=out_ds=out_color=out_refused=gmem_left=gmem_sysmem=gmem_veto_n=lean_pre_n=0;
     for(auto &r:restart_by)r=0;
+    for(int k=0;k<5;k++)gm_n[k]=gm_px[k]=gm_veto[k]=gm_att[k]=gm_depth[k]=0;
+    gm_small=gm_helper=0;
 }
 }
 #endif

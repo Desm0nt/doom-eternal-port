@@ -1817,7 +1817,7 @@ void begin_occlusion_query(VkCommandBuffer cmd,VkQueryPool pool,uint32_t index){
     need(!open_occlusion.cmd,"Nested occlusion query");
     vkrec::CmdBeginQuery(cmd,pool,index,VK_QUERY_CONTROL_PRECISE_BIT);open_occlusion={cmd,pool,index};++occlusion_queries_started;
 }
-void end_open_pass(int line){if(open_pass.cmd){if(lazy_pending){if(gsync::clear_outside_try()){open_pass=OpenPass{};return;}lazy_clear_flush();}++pass_end_lines[line];end_occlusion_query();gsync::on_end(open_pass.cmd,open_pass.framebuffer,open_pass.draws,open_pass.depth_attached);vkrec::CmdEndRenderPass(open_pass.cmd);drains::pass_end();if(open_pass.depth_attached && !open_pass.depth_used){++depth_idle_passes;pass_prof_depth_idle(open_pass.cmd);}pass_prof_end(open_pass.cmd,line);crumbs::mark(open_pass.cmd,crumbs::PASS);open_pass=OpenPass{};++pass_end_by[cur_op<64?cur_op:63];}}
+void end_open_pass(int line){if(open_pass.cmd){if(lazy_pending){if(gsync::clear_outside_try()){open_pass=OpenPass{};return;}lazy_clear_flush();}++pass_end_lines[line];end_occlusion_query();gsync::on_end(open_pass.cmd,open_pass.framebuffer,open_pass.draws,open_pass.depth_attached,uint32_t(open_pass.images.size()));vkrec::CmdEndRenderPass(open_pass.cmd);drains::pass_end();if(open_pass.depth_attached && !open_pass.depth_used){++depth_idle_passes;pass_prof_depth_idle(open_pass.cmd);}pass_prof_end(open_pass.cmd,line);crumbs::mark(open_pass.cmd,crumbs::PASS);open_pass=OpenPass{};++pass_end_by[cur_op<64?cur_op:63];}}
 void full_barrier(VkCommandBuffer cmd){gsync::barrier_note();storage_unbarriered=false;storage_dirty.clear();VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};b.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT;b.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;vkrec::CmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,1,&b,0,nullptr,0,nullptr);barrier_seq=write_seq;++barrier_by[cur_op<64?cur_op:63];}
 struct PerfCounts{size_t pipelines,layouts,samplers,passes,images,host_segments,host_bytes;};
 PerfCounts perf_counts();
@@ -11457,7 +11457,7 @@ void clear_attachment(const p_clear_color *color,const p_clear_ds *depth,int sca
         if(partial)masked.encode(c,p,r.rect,color?color->rgba:nullptr);
         else if(color)vkrec::CmdClearAttachments(c.command,1,&a,1,&r);
     }
-    vkrec::CmdEndRenderPass(c.command);pass_prof_end(c.command);crumbs::mark(c.command,crumbs::PASS);c.finish(); // transient pipeline/modules stay alive through this fence
+    gsync::end_sysmem(c.command);vkrec::CmdEndRenderPass(c.command);pass_prof_end(c.command);crumbs::mark(c.command,crumbs::PASS);c.finish(); // transient pipeline/modules stay alive through this fence
     if(capture.active){capture_pass(p,"post-clear");capture.active=false;}
 }
 void region_check(const Image &im,uint32_t level,uint32_t layer,const NVNcopyRegion &r){
@@ -11693,7 +11693,7 @@ void partial_clear_texture(Image &im,const p_clear_tex &request,uint32_t level,u
         begin_pass(p,c);
         if(partial)masked.encode(c,p,rect,&request.c);
         else{VkClearAttachment clear{};clear.aspectMask=im.aspects;if(color)memcpy(&clear.clearValue.color,&request.c,16);else clear.clearValue.depthStencil={im.aspects&VK_IMAGE_ASPECT_DEPTH_BIT?request.c.f[0]:0.0f,request.c.u[im.aspects&VK_IMAGE_ASPECT_DEPTH_BIT?1:0]};VkClearRect region{rect,0,1};vkrec::CmdClearAttachments(c.command,1,&clear,1,&region);}
-        vkrec::CmdEndRenderPass(c.command);pass_prof_end(c.command);crumbs::mark(c.command,crumbs::PASS);c.finish();
+        gsync::end_sysmem(c.command);vkrec::CmdEndRenderPass(c.command);pass_prof_end(c.command);crumbs::mark(c.command,crumbs::PASS);c.finish();
     }
     im.gpu_written=true,provenance_write(im,__LINE__);
 }
@@ -11729,7 +11729,7 @@ void clear_texture(const p_clear_tex &input){preflight_cpu_reads();
             VkImageView image_view=im.view(&view,true);VkFramebuffer fb;VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};fi.renderPass=pass;fi.attachmentCount=1;fi.pAttachments=&image_view;fi.width=w;fi.height=h;fi.layers=1;VK(vkCreateFramebuffer(cfg.device,&fi,nullptr,&fb));framebuffers.push_back(fb);
             VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};begin.renderPass=pass;begin.framebuffer=fb;begin.renderArea.extent={w,h};begin.clearValueCount=1;begin.pClearValues=&value;
             if(slots[slot_index].prof){Pass profile;profile.width=w;profile.height=h;profile.images.push_back(&im);pass_prof_begin(profile,c.command);}
-            vkrec::CmdBeginRenderPass(c.command,&begin,VK_SUBPASS_CONTENTS_INLINE);vkrec::CmdEndRenderPass(c.command);pass_prof_end(c.command);crumbs::mark(c.command,crumbs::PASS);
+            vkrec::CmdBeginRenderPass(c.command,&begin,VK_SUBPASS_CONTENTS_INLINE);gsync::end_sysmem(c.command);vkrec::CmdEndRenderPass(c.command);pass_prof_end(c.command);crumbs::mark(c.command,crumbs::PASS);
         }
         im.transition(c.command,VK_IMAGE_LAYOUT_GENERAL);c.finish();retire_handle([framebuffers,pass]{for(auto f:framebuffers)vkDestroyFramebuffer(cfg.device,f,nullptr);vkDestroyRenderPass(cfg.device,pass,nullptr);});
     }else{
@@ -12634,7 +12634,7 @@ const char *const keys[]={"DM_GFX_COND_RENDER","DM_GFX_MEMO_GEN","DM_GFX_MEMO_GE
     "DM_GFX_TEXSTREAM_REG_MIN_KB","DM_GFX_TEXSTREAM_SPARSE","DM_GFX_TEXSTREAM_SYNC_US","DM_GFX_TEXSTREAM_FRAME_N","DM_GFX_TEXSTREAM_FRAME_MB","DM_GFX_TEXSTREAM_FRAME_US",
     "DM_GFX_ZC_UBO_MIN","DM_GFX_ZC_RACE","DM_GFX_ZC_INDEX","DM_GFX_SKIP_KEYS","DM_GFX_SKIP_RANGE","DM_GFX_STAGE_SETS","DM_GFX_CRUMBS","DM_GFX_CRUMBS_STALL_MS","DM_NVN_AHEAD","DM_NVN_AHEAD_MS","DM_NVN_SYNC_XWAIT","DM_NVN_SYNC_XWAIT_MS","DM_NVN_WAIT_EVENT","DM_GFX_PASS_SPLIT","DM_GFX_PARTS_LRZ","DM_GFX_MT",
     "DM_GFX_SAMPLES_TS","DM_GFX_SAMPLES_TS_EVERY","DM_GFX_SAMPLES_TS_VERIFY","DM_GFX_OCC_TAIL","DM_GFX_PROBE_SCISSOR1","DM_GFX_DIAG",   // [ETERNAL g1]
-    "DM_GFX_DISPATCH_RUNS","DM_GFX_CLEAR_OUTSIDE","DM_GFX_PASS_GMEM","DM_GFX_PASS_GMEM_DRAWS","DM_GFX_PASS_GMEM_PIXELS","DM_GFX_OCC_COPY_WFI",   // [ETERNAL gpu] xbg_gsync.h
+    "DM_GFX_DISPATCH_RUNS","DM_GFX_CLEAR_OUTSIDE","DM_GFX_PASS_GMEM","DM_GFX_PASS_GMEM_DRAWS","DM_GFX_PASS_GMEM_PIXELS","DM_GFX_PASS_GMEM_MAX_DRAWS","DM_GFX_PASS_GMEM_ATTS","DM_GFX_OCC_COPY_WFI",   // [ETERNAL gpu] xbg_gsync.h
     "DM_GFX_PROBE_TRI1","DM_GFX_PROBE_KEEPSETS","DM_GFX_RP_DEPS",   // [ETERNAL drawcost]
     "DM_GFX_OCC_BATCH",   // [ETERNAL occbatch]
     "DM_GFX_RECXL","DM_GFX_RECXL_ELIM","DM_GFX_RECXL_VERIFY","DM_GFX_RECXL_MAX",   // [ETERNAL recxl]
@@ -12695,6 +12695,8 @@ void apply(){
         else if(!strcmp(k,"DM_GFX_PASS_GMEM")){gsync::init();if(!gsync::gmem_dep && n>0){note="REFUSED (render passes have no self-dependency: set DM_GFX_PASS_GMEM, e.g. =0, in the env file at boot)";last[i]=was;}else gsync::pass_gmem=int(n);}
         else if(!strcmp(k,"DM_GFX_PASS_GMEM_DRAWS")){gsync::init();gsync::gmem_draws=unsigned(std::max(0ll,n));}
         else if(!strcmp(k,"DM_GFX_PASS_GMEM_PIXELS")){gsync::init();gsync::gmem_pixels=uint64_t(std::max(0ll,n));}
+        else if(!strcmp(k,"DM_GFX_PASS_GMEM_MAX_DRAWS")){gsync::init();gsync::gmem_max_draws=unsigned(std::max(0ll,n));}
+        else if(!strcmp(k,"DM_GFX_PASS_GMEM_ATTS")){gsync::init();gsync::gmem_atts=unsigned(std::max(0ll,n));}
         else if(!strcmp(k,"DM_GFX_TEXSTREAM")){ts::on();const int old=ts::mode;ts::mode=int(n);
             if(n>0 && old<=0)ts::start();   // the worker (and the GPU de-swizzle) come with the first enable
             if(n<=0 && old>0){uint64_t forced=0;for(auto &e:images)if(e.second && e.second->ph_base){e.second->uploaded=false;++e.second->ph_gen;++forced;}ts::ph_forced+=forced;note=forced?"applied, placeholders re-upload in full at their next use":"applied";}}
