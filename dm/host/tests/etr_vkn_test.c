@@ -217,7 +217,7 @@ int main(void) {
         CHECK(child(boot_only, out, sizeof out) == 0);
         CHECK(strstr(out, k_modes[k].mode) != NULL);
         CHECK(count(out, "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91") == k_modes[k].red);
-        if (k_modes[k].v && !strcmp(k_modes[k].v, "1")) CHECK(strstr(out, "nothing is drawn") != NULL);   // [2.1 25.11] reachable
+        if (k_modes[k].v && !strcmp(k_modes[k].v, "1")) CHECK(strstr(out, "and draws them (package 2.3)") != NULL);   // [2.1 25.11] reachable; [2.3 26.11] drawn
         if (!k_modes[k].v || !*k_modes[k].v || !strcmp(k_modes[k].v, "0")) CHECK(!strstr(out, "[vkn]"));   // mode 0: not a single line
     }
     // mode 0: after_load silent

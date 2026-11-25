@@ -92,7 +92,7 @@ typedef struct mk_obj {
     int mapped;
     VkImageCreateInfo ici; VkImageViewCreateInfo vci; VkSamplerCreateInfo sci;
     uint32_t nb; VkDescriptorSetLayoutBinding b[64];              // set layout
-    uint32_t nset; VkDescriptorSetLayout set0;                    // pipeline layout
+    uint32_t nset; VkDescriptorSetLayout set0, setl[4];           // pipeline layout ([ETERNAL 2.3] setl: sets 0..3)
     mk_rp rp;
     VkRenderPass fb_pass; uint32_t fb_n, fb_w, fb_h, fb_layers; VkImageView fb_view[12];
     int compute; mk_gp gp; VkShaderModule cs_module; VkPipelineLayout cs_layout;
@@ -439,6 +439,7 @@ VkResult vkCreatePipelineLayout(VkDevice d, const VkPipelineLayoutCreateInfo *ci
     pthread_mutex_lock(&mk_mu);
     if (ci->setLayoutCount && !mk_find((uint64_t)(uintptr_t)ci->pSetLayouts[0], MK_DSL)) mk_err("pipeline layout of a dead set layout");
     mk_obj *o; const uint64_t h = mk_new(MK_PL, &o); o->nset = ci->setLayoutCount; o->set0 = ci->setLayoutCount ? ci->pSetLayouts[0] : VK_NULL_HANDLE;
+    for (uint32_t k = 0; k < ci->setLayoutCount && k < 4; k++) o->setl[k] = ci->pSetLayouts[k];   // [ETERNAL 2.3]
     pthread_mutex_unlock(&mk_mu);
     *out = (VkPipelineLayout)(uintptr_t)h; return VK_SUCCESS;
 }
@@ -763,7 +764,8 @@ void vkCmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p)
 void vkCmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout l, uint32_t first, uint32_t n, const VkDescriptorSet *sets, uint32_t ndyn, const uint32_t *dyn) {
     pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdBindDescriptorSets", MK_E_BIND_SETS);
     e->u[0] = (uint32_t)bp; e->a[0] = MK_H(l); e->u[1] = first; e->u[2] = n; e->a[1] = n ? MK_H(sets[0]) : 0;
-    if (n != 1 || first) mk_err("vkCmdBindDescriptorSets: sets %u..%u (the backend binds set 0 only)", first, first + n);
+    for (uint32_t k = 1; k < n && k < 3; k++) e->a[1 + k] = MK_H(sets[k]);   // [ETERNAL 2.3] sets first..first+n-1 (at most 3 at once, sets 0..3)
+    if (!n || n > 3 || first + n > 4) mk_err("vkCmdBindDescriptorSets: sets %u..%u (the mock models sets 0..3, 3 at once)", first, first + n);
     if (ndyn > 16) mk_err("vkCmdBindDescriptorSets: %u dynamic offsets", ndyn);
     e->n = ndyn > 16 ? 16 : ndyn; if (e->n) memcpy(e->dyn, dyn, sizeof *dyn * e->n);
     pthread_mutex_unlock(&mk_mu);
@@ -1103,7 +1105,8 @@ typedef struct mk_vstate {
     int in; mk_obj *rp, *fb; VkRect2D area; uint64_t att_img[12];
     uint32_t sub, contents; mk_obj *rp_real;   // [P10] the current subpass, VkSubpassContents, the pass object itself (rp: its view of this subpass)
     uint64_t gpipe, cpipe, gset, cset, glayout, clayout; uint32_t gndyn, cndyn, gdyn[16], cdyn[16];
-    uint64_t vb[8]; VkDeviceSize vboff[8]; uint64_t ib; VkDeviceSize iboff; uint32_t itype;
+    uint64_t gsetk[4], glayoutk[4]; uint32_t gndynk[4], gdynk[4][16];   // [ETERNAL 2.3] graphics sets 0..3 (gset / glayout / gdyn = set 0)
+    uint64_t vb[16]; VkDeviceSize vboff[16]; uint64_t ib; VkDeviceSize iboff; uint32_t itype;
     int vp, sc; VkRect2D scr; VkViewport vpv;
     int qon, condon;   // [stage 4: queries]
 } mk_vstate;
@@ -1123,16 +1126,20 @@ static void mk_v_whole(const mk_obj *im, const VkImageSubresourceRange *r) {
     if (r->aspectMask != mk_fmt_aspects(im->ici.format)) MK_V("barrier aspect %#x, the format %d has %#x", r->aspectMask, (int)im->ici.format, mk_fmt_aspects(im->ici.format));
 }
 // A bound set at a draw / dispatch: written fully, image layouts as the descriptors say, no attachment of the pass sampled, dynamic ranges.
-static void mk_v_set(mk_obj *cbo, const mk_vstate *st, uint64_t set, uint64_t pl_draw, uint64_t pl_bound, const uint32_t *dyn, uint32_t ndyn) {
-    mk_obj *pl = mk_any(pl_draw); mk_obj *sl = pl && pl->nset ? mk_any(MK_H(pl->set0)) : NULL;
+// [ETERNAL 2.3] k: the set number (its layout is the pipeline layout's set k; a set layout with an array of more than 16 descriptors - a
+// bindless heap - is only checked for being bound with a compatible layout)
+static void mk_v_setk(mk_obj *cbo, const mk_vstate *st, uint64_t set, uint64_t pl_draw, uint64_t pl_bound, const uint32_t *dyn, uint32_t ndyn, uint32_t k) {
+    mk_obj *pl = mk_any(pl_draw); mk_obj *sl = pl && pl->nset > k ? mk_any(MK_H(pl->setl[k])) : NULL;
     if (!sl || !sl->nb) return;   // nothing statically used
-    if (!set) { MK_V("no descriptor set bound for a pipeline layout with %u bindings", sl->nb); return; }
+    if (!set) { MK_V("no descriptor set %u bound for a pipeline layout with %u bindings there", k, sl->nb); return; }
     mk_obj *pb = mk_any(pl_bound);
-    if (!pb || pb->set0 != pl->set0) MK_V("set bound with pipeline layout %#llx, the pipeline's layout %#llx has another set layout", (unsigned long long)pl_bound, (unsigned long long)pl_draw);
+    int compat = pb && pb->nset > k; for (uint32_t j = 0; compat && j <= k; j++) compat = pb->setl[j] == pl->setl[j];
+    if (!compat) MK_V("set %u bound with pipeline layout %#llx, the pipeline's layout %#llx is not compatible for it", k, (unsigned long long)pl_bound, (unsigned long long)pl_draw);
     mk_obj *s = mk_find(set, MK_DSET);
     if (!s) { MK_V("descriptor set %#llx is not live (pool destroyed?)", (unsigned long long)set); return; }
     mk_use(cbo, set); mk_use(cbo, s->dpool);
-    if (MK_H(s->set_layout) != MK_H(pl->set0)) MK_V("set of layout %#llx used with a pipeline of set layout %#llx", (unsigned long long)MK_H(s->set_layout), (unsigned long long)MK_H(pl->set0));
+    if (MK_H(s->set_layout) != MK_H(pl->setl[k])) MK_V("set of layout %#llx used with a pipeline of set layout %#llx", (unsigned long long)MK_H(s->set_layout), (unsigned long long)MK_H(pl->setl[k]));
+    for (uint32_t i = 0; i < sl->nb; i++) if (sl->b[i].descriptorCount > 16) return;   // (an array of more than 16: a bindless heap, written as its owner likes)
     // bindings in binding order (dynamic offsets follow it)
     uint32_t order[64], n = sl->nb < 64 ? sl->nb : 64, kd = 0;
     for (uint32_t i = 0; i < n; i++) order[i] = i;
@@ -1174,6 +1181,7 @@ static void mk_v_set(mk_obj *cbo, const mk_vstate *st, uint64_t set, uint64_t pl
     }
     if (kd != ndyn) MK_V("%u dynamic offsets bound, the set layout has %u dynamic descriptors", ndyn, kd);
 }
+static void mk_v_set(mk_obj *cbo, const mk_vstate *st, uint64_t set, uint64_t pl_draw, uint64_t pl_bound, const uint32_t *dyn, uint32_t ndyn) { mk_v_setk(cbo, st, set, pl_draw, pl_bound, dyn, ndyn, 0); }
 
 // ---- [stage 5.1 A5] the depth content model (mk_depth_on; vkn_stage3_test's shadow-cache block). Every D16_UNORM image keeps its level-0 /
 // layer-0 texels on the CPU, and the validator's replay (GPU order) executes on them: whole-image depth clears, render-pass load ops
@@ -1490,7 +1498,7 @@ static void mk_replay_x(mk_obj *cbo, mk_obj *src, VkCommandBuffer cb, mk_vstate 
                 if (r->sub[st.sub].has_depth && r->sub[st.sub].depth.attachment == i) im->gpu_layout = r->sub[st.sub].depth.layout;
                 for (uint32_t c = 0; c < r->sub[st.sub].ninput; c++) if (r->sub[st.sub].input[c].attachment == i) im->gpu_layout = r->sub[st.sub].input[c].layout;
             }
-            st.gpipe = 0; st.gset = 0; memset(st.vb, 0, sizeof st.vb); st.ib = 0; st.vp = st.sc = 0;
+            st.gpipe = 0; st.gset = 0; memset(st.gsetk, 0, sizeof st.gsetk); memset(st.vb, 0, sizeof st.vb); st.ib = 0; st.vp = st.sc = 0;
             break;
         }
         case MK_E_EXECUTE: {
@@ -1503,7 +1511,7 @@ static void mk_replay_x(mk_obj *cbo, mk_obj *src, VkCommandBuffer cb, mk_vstate 
                 else if (so->inh_sub != st.sub) MK_V("secondary buffer inherits subpass %u, executed in subpass %u", so->inh_sub, st.sub);
             }
             { const mk_ev *keep = mk_v_ev; mk_replay_x(cbo, so, (VkCommandBuffer)(uintptr_t)e->a[0], &st); mk_v_ev = keep; }
-            st.gpipe = 0; st.gset = 0; memset(st.vb, 0, sizeof st.vb); st.ib = 0; st.vp = st.sc = 0;   // (nothing bound survives vkCmdExecuteCommands)
+            st.gpipe = 0; st.gset = 0; memset(st.gsetk, 0, sizeof st.gsetk); memset(st.vb, 0, sizeof st.vb); st.ib = 0; st.vp = st.sc = 0;   // (nothing bound survives vkCmdExecuteCommands)
             break;
         }
         case MK_E_BARRIER: {
@@ -1619,15 +1627,23 @@ static void mk_replay_x(mk_obj *cbo, mk_obj *src, VkCommandBuffer cb, mk_vstate 
             break;
         }
         case MK_E_BIND_SETS: {
-            mk_obj *s = mk_find(e->a[1], MK_DSET), *pl = mk_find(e->a[0], MK_PL);
-            if (!s || !pl) { MK_V("dead set / pipeline layout"); break; }
-            if (MK_H(pl->set0) != MK_H(s->set_layout)) MK_V("set of layout %#llx bound with a pipeline layout of set layout %#llx", (unsigned long long)MK_H(s->set_layout), (unsigned long long)MK_H(pl->set0));
-            if (e->u[0] == VK_PIPELINE_BIND_POINT_COMPUTE) { st.cset = e->a[1]; st.clayout = e->a[0]; st.cndyn = e->n; memcpy(st.cdyn, e->dyn, sizeof st.cdyn); }
-            else { st.gset = e->a[1]; st.glayout = e->a[0]; st.gndyn = e->n; memcpy(st.gdyn, e->dyn, sizeof st.gdyn); }
+            mk_obj *pl = mk_find(e->a[0], MK_PL);
+            if (!pl) { MK_V("dead set / pipeline layout"); break; }
+            for (uint32_t j = 0; j < e->u[2] && j < 3; j++) {   // [ETERNAL 2.3] sets first..first+n-1; the dynamic offsets belong to the last one (the users bind one dynamic set per call)
+                const uint32_t k = e->u[1] + j; mk_obj *s = mk_find(e->a[1 + j], MK_DSET);
+                if (!s || k >= 4) { MK_V("dead set / pipeline layout"); continue; }
+                if (pl->nset <= k || MK_H(pl->setl[k]) != MK_H(s->set_layout)) { MK_V("set of layout %#llx bound at %u with a pipeline layout of set layout %#llx there", (unsigned long long)MK_H(s->set_layout), k, (unsigned long long)(pl->nset > k ? MK_H(pl->setl[k]) : 0)); continue; }
+                const int last = j + 1 == e->u[2];
+                if (e->u[0] == VK_PIPELINE_BIND_POINT_COMPUTE) { if (!k) { st.cset = e->a[1 + j]; st.clayout = e->a[0]; st.cndyn = last ? e->n : 0; memcpy(st.cdyn, e->dyn, sizeof st.cdyn); } }
+                else {
+                    st.gsetk[k] = e->a[1 + j]; st.glayoutk[k] = e->a[0]; st.gndynk[k] = last ? e->n : 0; memcpy(st.gdynk[k], e->dyn, sizeof st.gdynk[k]);
+                    if (!k) { st.gset = st.gsetk[0]; st.glayout = st.glayoutk[0]; st.gndyn = st.gndynk[0]; memcpy(st.gdyn, st.gdynk[0], sizeof st.gdyn); }
+                }
+            }
             break;
         }
         case MK_E_BIND_VB:
-            for (uint32_t i = 0; i < e->u[1] && i < 4; i++) if (e->u[0] + i < 8) { st.vb[e->u[0] + i] = e->a[i]; st.vboff[e->u[0] + i] = e->off[i]; mk_use(cbo, e->a[i]); if (!mk_find(e->a[i], MK_BUFFER)) MK_V("dead vertex buffer"); }
+            for (uint32_t i = 0; i < e->u[1] && i < 4; i++) if (e->u[0] + i < 16) { st.vb[e->u[0] + i] = e->a[i]; st.vboff[e->u[0] + i] = e->off[i]; mk_use(cbo, e->a[i]); if (!mk_find(e->a[i], MK_BUFFER)) MK_V("dead vertex buffer"); }
             break;
         case MK_E_BIND_IB: st.ib = e->a[0]; st.iboff = e->off[0]; st.itype = e->u[0]; mk_use(cbo, e->a[0]); if (!mk_find(e->a[0], MK_BUFFER)) MK_V("dead index buffer"); break;
         case MK_E_VIEWPORT: if (e->u[0] || e->u[1] != 1 || !(e->vp.width > 0) || e->vp.height == 0) MK_V("viewport %g x %g", e->vp.width, e->vp.height); st.vp = 1; st.vpv = e->vp; break;
@@ -1644,13 +1660,14 @@ static void mk_replay_x(mk_obj *cbo, mk_obj *src, VkCommandBuffer cb, mk_vstate 
             if (dsc && !st.sc) MK_V("draw without a scissor");
             if (st.sc && (st.scr.offset.x < st.area.offset.x || st.scr.offset.y < st.area.offset.y || st.scr.offset.x + st.scr.extent.width > st.area.offset.x + st.area.extent.width ||
                           st.scr.offset.y + st.scr.extent.height > st.area.offset.y + st.area.extent.height)) MK_V("scissor %d,%d %ux%u outside the render area %ux%u", st.scr.offset.x, st.scr.offset.y, st.scr.extent.width, st.scr.extent.height, st.area.extent.width, st.area.extent.height);
-            for (uint32_t i = 0; i < p->gp.nbind; i++) { const uint32_t b = p->gp.bind[i].binding; if (b >= 8 || !st.vb[b]) MK_V("vertex binding %u not bound", b); }
+            for (uint32_t i = 0; i < p->gp.nbind; i++) { const uint32_t b = p->gp.bind[i].binding; if (b >= 16 || !st.vb[b]) MK_V("vertex binding %u not bound", b); }
             if (e->op == MK_E_DRAW_IDX) {
                 mk_obj *ib = st.ib ? mk_find(st.ib, MK_BUFFER) : NULL;
                 if (!ib) MK_V("indexed draw without an index buffer");
                 else { const uint64_t isz = st.itype == VK_INDEX_TYPE_UINT32 ? 4 : 2; if (st.iboff + ((uint64_t)e->u[2] + e->u[0]) * isz > ib->size) MK_V("indices beyond the index buffer"); }
             }
-            mk_v_set(cbo, &st, st.gset, MK_H(p->gp.layout), st.glayout, st.gdyn, st.gndyn);
+            { mk_obj *gpl = mk_any(MK_H(p->gp.layout)); const uint32_t nsk = gpl ? (gpl->nset < 4 ? gpl->nset : 4) : 1;   // [ETERNAL 2.3] every set of the layout
+              for (uint32_t k = 0; k < nsk; k++) mk_v_setk(cbo, &st, st.gsetk[k], MK_H(p->gp.layout), st.glayoutk[k], st.gdynk[k], st.gndynk[k], k); }
             break;
         }
         case MK_E_DISPATCH: {

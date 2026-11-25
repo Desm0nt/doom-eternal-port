@@ -1,0 +1,978 @@
+// [ETERNAL route B] Package 2.3 (docs/NATIVE_PLAN_2026-11-25.md 3.3, stage 2 table row 2.3; PC model docs/native/ETR-PC-FRAME.md 6): the
+// draws of our own driver, DM_VK_NATIVE=1 only. main = main.raw of update v983040.
+//
+// Where the draws are caught. The five engine draw wrappers (W_Draw_A 0x328abd4, W_Draw_B 0x328b0d0, W_Draw_C 0x328b4c0, W_DrawInd
+// 0x328b898, W_DrawInd2 0x328bb84; the census: 100 % of the draws) and their helpers (W_BindUBOs 0x328ae24, W_BindVB 0x328a46c, W_VB2
+// 0x328a014, W_UBOtab 0x328bd4c) stay the engine's own code: every NVN call they make (BindProgram, BindUniformBuffer(s),
+// BindVertexBuffers, UpdateUniformBuffer, DrawElements, DrawElementsIndirect) reaches a NATIVE entry of route B (hle_etr_vkn.c: the
+// function in the entry's implementation slot, on the host stack) that writes Vulkan at once into the context's open command buffer.
+// [2.3 26.11] Why the entries and not C twins of the nine wrappers (the plan's first idea): the wrappers' only GPU effects are these
+// calls (ETR-MAP-2 1, 5: verdict table), the twins would be 9 more disassembly copies (W_UBOtab alone makes 45 GetBufferAddress calls)
+// that cannot be checked before a phone run, and the price of the entry route is ~5 host-stack calls per draw instead of one. The state
+// of a draw still comes from the engine's cache, as the plan says (package 2.2: etr_vkn_state_draw reads the word, the targets and the
+// vertex layout from ctx+0x110..), and W_UBOtab's compute slots 1..8 reach package 2.5 by its own BindUniformBuffers (wave-1 tail (a):
+// nothing to hand over). Hooking the wrappers stays the stage-3 option behind a DM_VK_NATIVE_COST bit once the per-draw CPU is measured.
+//
+// One draw (DrawElements / DrawElementsIndirect):
+//   1. the program: the graphics program of the context (the last graphics BindProgram or W_VtxLayout's, etr_vkn_state_program) -> our
+//      program object, built on a worker when the game set its shaders (below); not built yet -> the draw waits (counted, at most 2 s);
+//   2. the bindings of every stage from package 2.5's per-context table (etr_vkn_ops_state: uniform / storage blocks, texture handles),
+//      resolved as the translator resolves them (xbg_game.cpp descriptors): blocks by address = pool buffer + offset, DYNAMIC offsets
+//      for the blocks the game binds by address (the plan keeps this difference from the PC's per-surface sets), textures by the handles
+//      in uniform words (sources 9 / 10) and by BindTexture (7), storage buffers by slot (3) and by uniform words (11, the 2.5 rules),
+//      the support block per viewport size (1), c1 (4), the driver block (5); the set is cached per context by content;
+//   3. the 16-byte block per draw (UpdateUniformBuffer into vertex block 8): NVN orders it with the GPU, so the bytes go into a ring of
+//      the context (a copy of the block with the update applied) and every binding of that address reads the copy (plan 3.3 p.4,
+//      stage 2; stage 3 makes it a push constant);
+//   4. the pass (etr_vkn_rec_inside_pass, package 2.4), the pipeline (etr_vkn_state_draw, package 2.2: key from the engine's cache, our
+//      modules and layout), the heap sets once per command buffer, the program set, vertex buffers = pool buffer + offset (binding 15:
+//      zeros for the inputs the layout lacks), the index buffer;
+//   5. visibility (package 2.6, etr_vkn_vis_draw_begin / _end: a weak no-op until it is merged), vkCmdDrawIndexed(Indirect).
+// Anything that cannot be written (no program, failed program, no pipeline, no pass, an address in no pool, no set) DROPS the draw,
+// counted by reason, a red line the first time each reason occurs; never a crash.
+//
+// Programs (nvnProgramSetShaders, an alongside wrapper; the third one after packages 1.5 / 2.5): a worker reads every stage's bundle
+// (<packs>/<key>.xgs), and makes OUR objects: the stage modules with our set layout (the translator's stage bindings are disjoint:
+// binding = n * 6 + stage, so all stages share one set) - set 0 / 1 = the texture / sampler heaps (vkn_heap, bound once per command
+// buffer: lower set numbers than the per-draw set, so binding the program set never disturbs them), set 2 = the program's bindings;
+// the bindless pool arrays (sources 12 / 13) move to the heap sets, binding 0 - and the graphics part of the translator's load chain
+// (hle_etr_vkn_spv.cpp etr_vkn_spv_graphics: lone-lane, early tests, quad derivatives, NaN min / max, constant folds), the set layout
+// (dynamic uniform / storage buffers up to the device's limits, the per-draw blocks first), the pipeline layout. The 3D pool array (9
+// fragment shaders) has no heap of its own yet: those programs fail (counted, red).
+//
+// The other entries this package answers (wave-1 tail (c): package 2.2's setters reach the game through them):
+//   SetScissor, SetViewport, SetDepthRange, SetStencilValueMask / Mask / Ref, SetPolygonOffsetClamp, SetLineWidth -> etr_vkn_state_*
+//   (dynamic state, emitted at the next draw; the scissor also to the clears, etr_vkn_rec_scissor); SetPrimitiveRestart -> the pipeline
+//   key; SetDepthBounds -> nothing (counted: no depth-bounds feature on the stock Adreno / Mali); Bind{Blend,ChannelMask,Color,
+//   DepthStencil,Polygon}State and BindVertex{Attrib,Stream}State -> nothing: the pipeline key reads the engine's word and vertex
+//   layout from its cache (2.2), every proc-table site of these is followed by RB_GL_State (ETR-MAP-2 3.1).
+// A command buffer that is not one of the 13 contexts' (no recorder) goes to today's HLE function, as package 2.1's entries do.
+//
+// Switches (read once at install): DM_VK_NATIVE_DRAW (1; 0 = this package off: the entries stay on the HLE, nothing is drawn),
+// DM_VK_NATIVE_COST (0x3f, hle_etr_vkn_draw.h: the "do not bind again" tricks; 0 = everything bound at every draw).
+#ifdef DM_GAME_ETERNAL
+#include "hle.h"
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include "../gfx/nvn/nvn_obj.h"
+#include "../gfx/vkn/vkn.h"
+#include "../gfx/vkn/vkn_heap.h"
+#include "../gfx/vkn/vkn_pool.h"
+#include "../gfx/vkn/vkn_pso.h"
+#include "hle_etr_vkn.h"
+#include "hle_etr_vkn_rec.h"
+#include "hle_etr_vkn_rec_ops.h"
+#include "hle_etr_vkn_state.h"
+#include "hle_etr_vkn_draw.h"
+
+#define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
+#define RLX memory_order_relaxed
+int xbg_shader_control_key(const void *control_0x880, char out_hex17[17]);   // gfx/vulkan/engine/xbg_shader_key.c (pure)
+const char *dm_vk_shader_directory(void) __attribute__((weak));               // android/vulkan_present.cpp
+size_t etr_vkn_spv_graphics(const uint32_t *w, size_t n, uint32_t stage, uint32_t *applied, uint32_t **out) __attribute__((weak));   // hle_etr_vkn_spv.cpp
+int etr_vkn_spv_report(char *b, size_t n) __attribute__((weak));
+VkImageView etr_vkn_comp_placeholder(void);   // hle_etr_vkn_comp.c: the 1x1 image (GENERAL) for bindings without a resource
+// ---- package 2.6's interface (dm/host/hle_etr_vkn_vis.h; work/wave2-brief.md). Weak no-ops until the merge. ----
+int etr_vkn_vis_draw_begin(etr_vkn_rec *r);
+void etr_vkn_vis_draw_end(etr_vkn_rec *r);
+__attribute__((weak)) int etr_vkn_vis_draw_begin(etr_vkn_rec *r) { (void)r; return 0; }
+__attribute__((weak)) void etr_vkn_vis_draw_end(etr_vkn_rec *r) { (void)r; }
+
+enum { CTX_N = 13, CTX_GLOBALS = 0x788ab20, C_NSTREAM = 0x378 };
+enum { S_SUPPORT = 1, S_UNIFORM = 2, S_STORAGE = 3, S_C1 = 4, S_DRIVER0 = 5, S_DRIVER2 = 6, S_TEXTURE = 7, S_IMAGE = 8, S_TEX_UBO = 9, S_IMG_UBO = 10,
+       S_SSBO_UBO = 11, S_TEX_POOL = 12, S_SAMP_POOL = 13, S_IMG_POOL = 14 };
+static const uint8_t k_ns[5] = {0, 3, 4, 2, 1};   // translator stage (VS, TCS, TES, GS, FS) -> NVN stage (xbg_game.cpp nvn_stage)
+static const VkShaderStageFlagBits k_vkst[5] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
+                                                VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
+typedef struct { uint32_t binding, type, count, bytes, source, slot, sampler_slot, flags; } xbind;   // xbg_game.h xbg_shader_binding
+typedef struct { uint32_t magic, version, stage, binding_count, input_count, c1_bytes, spirv_bytes, reserved; } xhdr;   // xbg_shader_header
+
+static int g_on, g_cost = 0x3f;
+static const uint8_t *g_base;
+int etr_vkn_draw_cost(void) { return g_cost; }
+
+// ---------------------------------------------------------------- counters
+enum { DR_NOREC, DR_NOPROG, DR_PENDING, DR_FAILED, DR_COUNT, DR_ITYPE, DR_INDEX, DR_INDIRECT, DR_SET, DR_PASS, DR_PIPE, DR_VIS, DR_N };
+static const char *const k_dr[DR_N] = {"no recorder", "no program", "program pending", "program failed", "empty", "byte indices", "index buffer in no pool",
+                                       "indirect buffer in no pool", "descriptor set", "no pass", "no pipeline", "not visible"};
+static _Atomic uint64_t c_draw, c_draw_ind, c_drop[DR_N], c_drop_told[DR_N], c_vb, c_vb_fail, c_ubu, c_ubu_big, c_ubu_fail, c_ubu_ovl_full, c_ovl_hits,
+    c_set_new, c_set_hit, c_set_gen, c_set_bind, c_set_fast, c_heap_bind, c_vb_bind, c_vb_zero, c_ib_bind, c_ph_tex, c_ph_samp, c_zero_ubo, c_zero_ssbo, c_unaligned,
+    c_ssbo_how[4], c_drv0, c_ubo_cut, c_wait, c_wait_ns, c_restart_index, c_depth_bounds, c_state_obj, c_vtx_state, c_dyn_calls, c_vp_default, c_sc_clamped,
+    c_ring_chunks, c_ring_fail, c_old_calls;
+static _Atomic uint64_t c_progs, c_queued, c_qlost, c_ready, c_notgfx, c_gfailed, c_gwhy[16], c_spv_rw, c_build_ns, c_pm_full;
+
+// ---------------------------------------------------------------- device facts
+static VkDeviceSize g_ubo_align = 256, g_ssbo_align = 256, g_ubo_range = 65536, g_ssbo_range = 1u << 27;
+static uint32_t g_dyn_ubo = 8, g_dyn_ssbo = 4;
+static uint64_t g_ssbo_cap = 256 * 1024;
+static pthread_once_t g_facts_once = PTHREAD_ONCE_INIT;
+static void dev_facts_once(void) {
+    const vkn_dev *d = vkn_device(); if (!d) return;
+    const VkPhysicalDeviceLimits *l = &d->props.limits;
+    g_ubo_align = l->minUniformBufferOffsetAlignment ? l->minUniformBufferOffsetAlignment : 256;
+    g_ssbo_align = l->minStorageBufferOffsetAlignment ? l->minStorageBufferOffsetAlignment : 256;
+    g_ubo_range = l->maxUniformBufferRange ? l->maxUniformBufferRange : 65536; if (g_ubo_range > 65536) g_ubo_range = 65536;
+    g_ssbo_range = l->maxStorageBufferRange ? l->maxStorageBufferRange : (1u << 27);
+    g_dyn_ubo = l->maxDescriptorSetUniformBuffersDynamic ? l->maxDescriptorSetUniformBuffersDynamic : 8;
+    g_dyn_ssbo = l->maxDescriptorSetStorageBuffersDynamic ? l->maxDescriptorSetStorageBuffersDynamic : 4;
+}
+static void dev_facts(void) { if (vkn_device()) pthread_once(&g_facts_once, dev_facts_once); }
+
+// ---------------------------------------------------------------- shared blocks: zeros, support blocks by viewport size
+static vkn_block g_zero; static int g_zero_ok; static pthread_mutex_t g_blk_mu = PTHREAD_MUTEX_INITIALIZER;
+enum { SUPPORT_BYTES = 1392, SUP_N = 32 };
+static struct { float w, h; vkn_block b; } g_sup[SUP_N]; static int g_nsup;
+static int zero_ready(void) {
+    if (__atomic_load_n(&g_zero_ok, __ATOMIC_ACQUIRE)) return 1;
+    pthread_mutex_lock(&g_blk_mu);
+    if (!g_zero_ok && !vkn_block_alloc(VKN_ARENA_STATIC, 65536, 256, &g_zero)) { memset(g_zero.cpu, 0, 65536); __atomic_store_n(&g_zero_ok, 1, __ATOMIC_RELEASE); }
+    pthread_mutex_unlock(&g_blk_mu);
+    return g_zero_ok;
+}
+static const vkn_block *support_of(float w, float h) {   // xbg_game.cpp support_block: one static block per viewport size
+    if (!(w > 0) || !(h > 0)) { w = 1280; h = 720; }
+    pthread_mutex_lock(&g_blk_mu);
+    const vkn_block *r = NULL;
+    for (int i = 0; i < g_nsup; i++) if (g_sup[i].w == w && g_sup[i].h == h) { r = &g_sup[i].b; break; }
+    if (!r) {
+        const int i = g_nsup < SUP_N ? g_nsup++ : (int)(((uint32_t)w * 31u + (uint32_t)h) % SUP_N);   // (a full table: replace one; its block lives on)
+        vkn_block nb;
+        if (!vkn_block_alloc(VKN_ARENA_STATIC, 1536, 256, &nb)) {
+            uint8_t *b = nb.cpu; memset(b, 0, 1536); const float inv[4] = {1 / w, 1 / h, 0, 0}, size[4] = {w, h, 0, 0}, one = 1;
+            memcpy(b + 144, inv, 16); memcpy(b + 160, size, 16); for (unsigned k = 0; k < 73; k++) memcpy(b + 192 + 16 * k, &one, 4);
+            g_sup[i].w = w; g_sup[i].h = h; g_sup[i].b = nb; r = &g_sup[i].b;
+        }
+    }
+    pthread_mutex_unlock(&g_blk_mu);
+    return r;
+}
+
+// ---------------------------------------------------------------- programs
+enum { NBG = 96 };
+enum { GP_QUEUED, GP_READY, GP_FAILED, GP_NOTGFX };
+enum { GW_NONE, GW_MISSING, GW_BADHDR, GW_SOURCE, GW_COUNT, GW_POOL3D, GW_POOLS, GW_SPV, GW_MODULE, GW_LAYOUT, GW_NODEV, GW_NOKEYS, GW_TOOMANY, GW_N };
+static const char *const k_gwhy[GW_N] = {"-", "no bundle", "bad bundle", "unsupported binding source", "binding array", "3D pool array (no 3D heap yet)",
+                                         "bindless heaps absent / too small", "SPIR-V", "module refused", "set / pipeline layout refused", "no device",
+                                         "program without stage keys", "too many bindings"};
+typedef struct gprog {
+    const void *prog; uint64_t key[6]; uint8_t nkeys;
+    _Atomic int state; uint8_t why; uint32_t bad_source; uint64_t bad_key;
+    uint16_t nb; uint8_t heaps, ndyn, stages;
+    xbind b[NBG]; uint8_t bst[NBG]; VkDescriptorType vt[NBG]; uint8_t dyn[NBG];
+    VkShaderModule mod[5]; uint16_t vs_inputs; uint32_t applied;
+    VkDescriptorSetLayout dsl; VkPipelineLayout pl;
+    vkn_block c1[5];
+    _Atomic uint64_t draws;
+} gprog;
+enum { PM_BITS = 14, PM_N = 1 << PM_BITS, Q_N = 4096 };
+static _Atomic uintptr_t g_pm_k[PM_N]; static gprog *_Atomic g_pm_v[PM_N];
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER, g_done_cv = PTHREAD_COND_INITIALIZER;
+static gprog *g_q[Q_N]; static uint32_t g_qh, g_qt; static int g_busy;
+static uint32_t ph(uintptr_t p) { return (uint32_t)(((uint64_t)p >> 4) * 0x9e3779b97f4a7c15ull >> (64 - PM_BITS)); }
+static void pm_put(const void *prog, gprog *e) {
+    const uintptr_t k = (uintptr_t)prog;
+    for (uint32_t i = ph(k), n = 0; n < PM_N; n++, i = (i + 1) & (PM_N - 1)) {
+        uintptr_t v = atomic_load_explicit(&g_pm_k[i], memory_order_acquire);
+        if (v == k) { atomic_store_explicit(&g_pm_v[i], e, memory_order_release); return; }
+        if (!v) {
+            if (atomic_compare_exchange_strong(&g_pm_k[i], &v, k) || v == k) { atomic_store_explicit(&g_pm_v[i], e, memory_order_release); return; }
+        }
+    }
+    atomic_fetch_add_explicit(&c_pm_full, 1, RLX);
+}
+static gprog *gprog_of(const void *prog) {
+    const uintptr_t k = (uintptr_t)prog;
+    if (!k) return NULL;
+    for (uint32_t i = ph(k), n = 0; n < PM_N; n++, i = (i + 1) & (PM_N - 1)) {
+        const uintptr_t v = atomic_load_explicit(&g_pm_k[i], memory_order_acquire);
+        if (!v) return NULL;
+        if (v == k) return atomic_load_explicit(&g_pm_v[i], memory_order_acquire);
+    }
+    return NULL;
+}
+static int gfail(gprog *g, int why) { g->why = (uint8_t)why; atomic_fetch_add_explicit(&c_gwhy[why], 1, RLX); return -1; }
+
+// The descriptor-set decorations of a module (see hle_etr_vkn_draw.h).
+int etr_vkn_draw_spv_sets(uint32_t *w, size_t n, const uint32_t *pool_bind, const uint32_t *pool_set, int npool, uint32_t other) {
+    if (n < 5 || w[0] != 0x07230203u) return -1;
+    const uint32_t bound = w[3]; if (bound > (1u << 22)) return -1;
+    int8_t *pool_of = malloc(bound); uint8_t *set0 = calloc(bound, 1);
+    if (!pool_of || !set0) { free(pool_of); free(set0); return -1; }
+    memset(pool_of, -1, bound);
+    for (size_t i = 5; i < n;) {   // pass 1: which ids sit at a pool binding, which are in set 0
+        const uint32_t wc = w[i] >> 16, op = w[i] & 0xffff;
+        if (!wc || i + wc > n) { free(pool_of); free(set0); return -1; }
+        if (op == 71 && wc == 4 && w[i + 1] < bound) {
+            if (w[i + 2] == 33) for (int k = 0; k < npool; k++) if (w[i + 3] == pool_bind[k]) pool_of[w[i + 1]] = (int8_t)k;
+            if (w[i + 2] == 34 && w[i + 3] == 0) set0[w[i + 1]] = 1;
+        }
+        i += wc;
+    }
+    int changed = 0;
+    for (size_t i = 5; i < n; i += w[i] >> 16) {   // pass 2
+        const uint32_t wc = w[i] >> 16, op = w[i] & 0xffff;
+        if (op != 71 || wc != 4 || w[i + 1] >= bound || !set0[w[i + 1]]) continue;
+        const int k = pool_of[w[i + 1]];
+        if (w[i + 2] == 34) { const uint32_t s = k >= 0 ? pool_set[k] : other; if (w[i + 3] != s) { w[i + 3] = s; changed++; } }
+        else if (w[i + 2] == 33 && k >= 0 && w[i + 3] != 0) { w[i + 3] = 0; changed++; }
+    }
+    free(pool_of); free(set0);
+    return changed;
+}
+static uint8_t *read_bundle(uint64_t key, size_t *len) {
+    const char *dir = dm_vk_shader_directory ? dm_vk_shader_directory() : NULL;
+    if (!dir) return NULL;
+    char path[1024]; snprintf(path, sizeof path, "%s/%016llx.xgs", dir, (unsigned long long)key);
+    FILE *f = fopen(path, "rb"); if (!f) return NULL;
+    fseek(f, 0, SEEK_END); const long n = ftell(f); rewind(f);
+    uint8_t *b = n >= 32 && n <= 16 * 1024 * 1024 ? malloc((size_t)n) : NULL;
+    if (b && fread(b, 1, (size_t)n, f) != (size_t)n) { free(b); b = NULL; }
+    fclose(f);
+    *len = (size_t)n;
+    return b;
+}
+static int is_dyn_ubo_src(uint32_t s) { return s == S_UNIFORM || s == S_DRIVER0; }
+static int is_dyn_ssbo_src(uint32_t s) { return s == S_UNIFORM || s == S_STORAGE || s == S_SSBO_UBO; }
+static int dyn_prio(const gprog *g, int i) {   // 0 first: the blocks the draws rebind (VS / FS slots 0, 1, 2, 8: the draw record, joints, 16 bytes)
+    const xbind *b = &g->b[i];
+    if (b->source == S_UNIFORM && (g->bst[i] == 0 || g->bst[i] == 4) && (b->slot <= 2 || b->slot == 8)) return 0;
+    return b->source == S_UNIFORM || b->source == S_STORAGE || b->source == S_SSBO_UBO ? 1 : 2;
+}
+static int gbuild(gprog *g) {
+    const vkn_dev *d = vkn_device();
+    if (!d) return gfail(g, GW_NODEV);
+    dev_facts();
+    if (!g->nkeys) return gfail(g, GW_NOKEYS);
+    uint32_t *words[5] = {0}; size_t nw[5] = {0}; uint32_t pbind[5][2], pset[5][2]; int npool[5] = {0}; int rc = 0;
+    for (int k = 0; k < g->nkeys && !rc; k++) {
+        size_t len = 0; uint8_t *bytes = read_bundle(g->key[k], &len);
+        if (!bytes) { g->bad_key = g->key[k]; rc = gfail(g, GW_MISSING); break; }
+        xhdr h; memcpy(&h, bytes, sizeof h);
+        const uint64_t off = sizeof h + (uint64_t)h.binding_count * 32 + (uint64_t)h.input_count * 4 + h.c1_bytes;
+        if (h.magic != 0x31534758 || h.version != 1 || h.binding_count > 256 || h.input_count > 16 || h.c1_bytes > 65536 || h.spirv_bytes % 4 || h.spirv_bytes < 20 ||
+            off + h.spirv_bytes != len) { free(bytes); g->bad_key = g->key[k]; rc = gfail(g, GW_BADHDR); break; }
+        if (h.stage == 5) { free(bytes); rc = g->nkeys == 1 ? 1 : (g->bad_key = g->key[k], gfail(g, GW_BADHDR)); break; }   // a compute program (package 2.5's)
+        const uint32_t st = h.stage;
+        if (st > 4 || (g->stages >> st & 1)) { free(bytes); g->bad_key = g->key[k]; rc = gfail(g, GW_BADHDR); break; }
+        g->stages |= (uint8_t)(1u << st);
+        for (uint32_t i = 0; i < h.binding_count && !rc; i++) {
+            xbind b; memcpy(&b, bytes + sizeof h + 32ull * i, 32);
+            if (b.source == S_TEX_POOL || b.source == S_SAMP_POOL) {
+                const unsigned dim = (b.flags >> 8) & 7, scalar = (b.flags >> 16) & 3;
+                if (b.source == S_TEX_POOL && (b.type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || !(b.flags >> 31) || (b.flags & (3u << 12)) || scalar)) { g->bad_source = b.source; rc = gfail(g, GW_SOURCE); break; }
+                if (b.source == S_TEX_POOL && dim == 2) { g->bad_key = g->key[k]; rc = gfail(g, GW_POOL3D); break; }
+                if (b.source == S_TEX_POOL && dim != 1) { g->bad_source = b.source; rc = gfail(g, GW_SOURCE); break; }
+                if (b.source == S_SAMP_POOL && b.type != VK_DESCRIPTOR_TYPE_SAMPLER) { g->bad_source = b.source; rc = gfail(g, GW_SOURCE); break; }
+                if (npool[st] >= 2) { g->bad_source = b.source; rc = gfail(g, GW_SOURCE); break; }
+                vkn_heap *hp = b.source == S_TEX_POOL ? (etr_vkn_tex_heap_any ? etr_vkn_tex_heap_any() : NULL) : (etr_vkn_samp_heap_any ? etr_vkn_samp_heap_any() : NULL);
+                if (!hp || b.count > vkn_heap_cap(hp)) { rc = gfail(g, GW_POOLS); break; }
+                pbind[st][npool[st]] = b.binding; pset[st][npool[st]] = b.source == S_TEX_POOL ? 0 : 1; npool[st]++;
+                continue;
+            }
+            switch (b.source) {
+                case S_SUPPORT: case S_UNIFORM: case S_STORAGE: case S_C1: case S_DRIVER0: case S_TEXTURE: case S_TEX_UBO: case S_IMG_UBO: case S_SSBO_UBO: break;
+                default: g->bad_source = b.source; rc = gfail(g, GW_SOURCE); continue;
+            }
+            if (b.count != 1) { rc = gfail(g, GW_COUNT); break; }
+            if (g->nb >= NBG) { rc = gfail(g, GW_TOOMANY); break; }
+            g->b[g->nb] = b; g->bst[g->nb] = (uint8_t)st; g->nb++;
+        }
+        if (!rc && st == 0)
+            for (uint32_t q = 0; q < h.input_count; q++) { uint32_t loc; memcpy(&loc, bytes + sizeof h + 32ull * h.binding_count + 4ull * q, 4); if (loc < 16) g->vs_inputs |= (uint16_t)(1u << loc); }
+        if (!rc && h.c1_bytes) {
+            const uint32_t room = (h.c1_bytes + 255) & ~255u;
+            if (vkn_block_alloc(VKN_ARENA_STATIC, room, 256, &g->c1[st])) rc = gfail(g, GW_MODULE);
+            else { memset(g->c1[st].cpu, 0, room); memcpy(g->c1[st].cpu, bytes + sizeof h + 32ull * h.binding_count + 4ull * h.input_count, h.c1_bytes); }
+        }
+        if (!rc) { nw[st] = h.spirv_bytes / 4; words[st] = malloc(h.spirv_bytes); if (words[st]) memcpy(words[st], bytes + off, h.spirv_bytes); else rc = gfail(g, GW_SPV); }
+        free(bytes);
+    }
+    if (!rc && !(g->stages & 1)) rc = gfail(g, GW_BADHDR);   // a graphics program has a vertex stage
+    vkn_heap *th = etr_vkn_tex_heap_any ? etr_vkn_tex_heap_any() : NULL, *sh = etr_vkn_samp_heap_any ? etr_vkn_samp_heap_any() : NULL;
+    g->heaps = th && sh;
+    for (int st = 0; st < 5 && !rc; st++) {
+        if (!words[st]) continue;
+        if (npool[st] && !g->heaps) { rc = gfail(g, GW_POOLS); break; }
+        if (etr_vkn_draw_spv_sets(words[st], nw[st], pbind[st], pset[st], npool[st], g->heaps ? 2 : 0) < 0) { rc = gfail(g, GW_SPV); break; }
+        if (etr_vkn_spv_graphics) {
+            uint32_t *o = NULL, a = 0; const size_t k = etr_vkn_spv_graphics(words[st], nw[st], (uint32_t)st, &a, &o);
+            if (k && o) { free(words[st]); words[st] = o; nw[st] = k; g->applied |= a; atomic_fetch_add_explicit(&c_spv_rw, 1, RLX); }
+        }
+        g->mod[st] = vkn_module_create(words[st], nw[st]);
+        if (!g->mod[st]) { rc = gfail(g, GW_MODULE); break; }
+    }
+    for (int st = 0; st < 5; st++) free(words[st]);
+    if (rc) return rc;
+    // the bindings in binding order (the dynamic offsets of a bind follow it)
+    for (int i = 1; i < g->nb; i++) {
+        const xbind t = g->b[i]; const uint8_t ts = g->bst[i]; int j = i - 1;
+        while (j >= 0 && g->b[j].binding > t.binding) { g->b[j + 1] = g->b[j]; g->bst[j + 1] = g->bst[j]; j--; }
+        g->b[j + 1] = t; g->bst[j + 1] = ts;
+    }
+    for (int i = 1; i < g->nb; i++) if (g->b[i].binding == g->b[i - 1].binding) return gfail(g, GW_BADHDR);
+    // dynamic descriptors up to the device's limits, the per-draw blocks first
+    uint32_t du = 0, ds = 0;
+    for (int pr = 0; pr < 3; pr++)
+        for (int i = 0; i < g->nb; i++) {
+            const xbind *b = &g->b[i];
+            if (g->dyn[i] || dyn_prio(g, i) != pr) continue;
+            if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && is_dyn_ubo_src(b->source) && du < g_dyn_ubo) { g->dyn[i] = 1; du++; }
+            else if (b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && is_dyn_ssbo_src(b->source) && ds < g_dyn_ssbo) { g->dyn[i] = 1; ds++; }
+        }
+    g->ndyn = (uint8_t)(du + ds);
+    VkDescriptorSetLayoutBinding lb[NBG];
+    for (int i = 0; i < g->nb; i++) {
+        VkDescriptorType t = (VkDescriptorType)g->b[i].type;
+        if (g->dyn[i]) t = t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+        g->vt[i] = t;
+        lb[i] = (VkDescriptorSetLayoutBinding){.binding = g->b[i].binding, .descriptorType = t, .descriptorCount = 1, .stageFlags = k_vkst[g->bst[i]]};
+    }
+    const VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = g->nb, .pBindings = lb};
+    if (vkCreateDescriptorSetLayout(d->dev, &li, NULL, &g->dsl)) return gfail(g, GW_LAYOUT);
+    VkDescriptorSetLayout sets[3] = {g->heaps ? vkn_heap_layout(th) : g->dsl, g->heaps ? vkn_heap_layout(sh) : VK_NULL_HANDLE, g->dsl};
+    const VkPipelineLayoutCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = g->heaps ? 3 : 1, .pSetLayouts = sets};
+    if (vkCreatePipelineLayout(d->dev, &pi, NULL, &g->pl)) return gfail(g, GW_LAYOUT);
+    return 0;
+}
+static void gwork(gprog *g) {
+    const uint64_t t0 = vkn_now_ns();
+    const int r = gbuild(g);
+    const int st = r > 0 ? GP_NOTGFX : r < 0 ? GP_FAILED : GP_READY;
+    if (st == GP_READY) atomic_fetch_add_explicit(&c_ready, 1, RLX);
+    else if (st == GP_NOTGFX) atomic_fetch_add_explicit(&c_notgfx, 1, RLX);
+    else {
+        const uint64_t n = atomic_fetch_add_explicit(&c_gfailed, 1, RLX);
+        if (n < 8) {
+            char src[24] = ""; if (g->why == GW_SOURCE) snprintf(src, sizeof src, " %u", g->bad_source);
+            LOG(RED "[vkn] draw: graphics program %p not usable: %s%s (bundle %016llx; its draws are dropped)", g->prog, k_gwhy[g->why], src, (unsigned long long)g->bad_key);
+        }
+    }
+    atomic_fetch_add_explicit(&c_build_ns, vkn_now_ns() - t0, RLX);
+    atomic_store_explicit(&g->state, st, memory_order_release);
+}
+static void *gworker(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_mu);
+        while (g_qt == g_qh) { g_busy = 0; pthread_cond_broadcast(&g_done_cv); pthread_cond_wait(&g_cv, &g_mu); }
+        gprog *g = g_q[g_qt++ % Q_N]; g_busy = 1;
+        pthread_mutex_unlock(&g_mu);
+        gwork(g);
+        pthread_mutex_lock(&g_mu); pthread_cond_broadcast(&g_done_cv); pthread_mutex_unlock(&g_mu);
+    }
+    return NULL;
+}
+void etr_vkn_draw_drain(void) {
+    pthread_mutex_lock(&g_mu);
+    while (g_qt != g_qh || g_busy) pthread_cond_wait(&g_done_cv, &g_mu);
+    pthread_mutex_unlock(&g_mu);
+}
+static int gwait(const gprog *g) {   // a draw before its program is built waits for it (counted)
+    int s = atomic_load_explicit(&g->state, memory_order_acquire);
+    if (s != GP_QUEUED) return s;
+    const uint64_t t0 = vkn_now_ns(); atomic_fetch_add_explicit(&c_wait, 1, RLX);
+    pthread_mutex_lock(&g_mu);
+    while ((s = atomic_load_explicit(&g->state, memory_order_acquire)) == GP_QUEUED) {
+        struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_sec += 2;
+        if (pthread_cond_timedwait(&g_done_cv, &g_mu, &ts)) break;
+    }
+    pthread_mutex_unlock(&g_mu);
+    atomic_fetch_add_explicit(&c_wait_ns, vkn_now_ns() - t0, RLX);
+    return s;
+}
+typedef uint8_t (*fn_pset)(void *, int, const NVNshaderData *);
+static fn_pset o_pset;
+static uint8_t w_pset(void *p, int n, const NVNshaderData *sd) {
+    const uint8_t ok = o_pset ? o_pset(p, n, sd) : 0;
+    if (!ok || !p || !sd || n <= 0) return ok;
+    atomic_fetch_add_explicit(&c_progs, 1, RLX);
+    gprog *g = calloc(1, sizeof *g);
+    if (!g) { pm_put(p, NULL); return ok; }
+    g->prog = p; atomic_store_explicit(&g->state, GP_QUEUED, RLX);
+    for (int i = 0; i < n && i < 6; i++) {
+        char hex[17];
+        if (sd[i].control && !xbg_shader_control_key(sd[i].control, hex)) g->key[g->nkeys++] = strtoull(hex, NULL, 16);
+    }
+    pthread_mutex_lock(&g_mu);
+    if (g_qh - g_qt < Q_N) { g_q[g_qh++ % Q_N] = g; atomic_fetch_add_explicit(&c_queued, 1, RLX); pthread_cond_signal(&g_cv); }
+    else { atomic_store_explicit(&g->state, GP_FAILED, RLX); atomic_fetch_add_explicit(&c_qlost, 1, RLX); }
+    pthread_mutex_unlock(&g_mu);
+    pm_put(p, g);   // (a program set again: the new object replaces the old one, which stays alive - a pipeline may still name its layout)
+    return ok;
+}
+
+// ---------------------------------------------------------------- per context
+enum { OV_N = 16, RING_BYTES = 1u << 20, SC_BITS = 12, SC_N = 1 << SC_BITS, DP_MAX = 64, DP_SETS = 256, NDYN = 48, NVB = 16 };
+typedef struct { uint64_t k1, k2; VkDescriptorSet set; } scache;
+typedef struct { uint64_t addr, size; VkBuffer buf; uint64_t off; uint8_t *cpu; } ovl;
+typedef struct { VkDescriptorType t; VkBuffer buf; uint64_t off, range; VkImageView view; VkSampler samp; VkImageLayout layout; uint32_t dyn; uint8_t dynamic; uint64_t gen; } rdesc;
+typedef struct dctx {
+    VkCommandBuffer cb;                                 // the recording this state belongs to
+    etr_vkn_range vb[NVB]; uint8_t restart;             // BindVertexBuffers, SetPrimitiveRestart
+    ovl ov[OV_N]; uint32_t nov, ov_next; uint64_t ov_gen;   // UpdateUniformBuffer copies of this recording
+    vkn_block ring; uint64_t ring_used;                 // per-draw bytes (16-byte blocks, driver blocks, copies)
+    // bound in cb
+    VkPipelineLayout set_pl; VkDescriptorSet set; uint32_t ndyn, dyn[NDYN]; int heaps;
+    VkBuffer vbb[NVB]; uint64_t vbo[NVB]; uint32_t vbm; int null_vb; VkBuffer ibb; uint64_t ibo; int ibt;
+    // the fast path: the last draw's inputs
+    const gprog *f_g; uint64_t f_gen, f_ovg; float f_w, f_h; int f_ok; VkDescriptorSet f_set; uint32_t f_ndyn, f_dyn[NDYN];
+    // driver blocks (source 5) of this recording, by NVN stage
+    vkn_block drv[5]; uint64_t drv_gen[5];
+    // the set cache
+    scache *sc; uint32_t nsc; VkDescriptorPool dp[DP_MAX]; uint32_t ndp;
+} dctx;
+static dctx g_dc[CTX_N];
+static const uint8_t *ctx_ptr(int i) { return g_base ? (const uint8_t *)(uintptr_t)__atomic_load_n((const uint64_t *)(g_base + CTX_GLOBALS + 8 * i), __ATOMIC_ACQUIRE) : NULL; }
+static void dc_new_recording(dctx *c, VkCommandBuffer cb) {
+    c->cb = cb; memset(c->vb, 0, sizeof c->vb); c->restart = 0; c->nov = 0; c->ov_next = 0; c->ov_gen++;
+    c->set_pl = VK_NULL_HANDLE; c->set = VK_NULL_HANDLE; c->ndyn = 0; c->heaps = 0; c->vbm = 0; c->null_vb = 0; c->ibb = VK_NULL_HANDLE; c->f_ok = 0;
+    memset(c->drv_gen, 0, sizeof c->drv_gen);
+}
+// the recorder, its context index and our state of the current recording; NULL = not a context buffer (the HLE's)
+static dctx *dc_of(void *nvn_cb, etr_vkn_rec **rp, int *ip, VkCommandBuffer *cbp) {
+    etr_vkn_rec *r = etr_vkn_rec_cur(nvn_cb); if (!r) return NULL;
+    const int i = etr_vkn_rec_ctx_index(r); if (i < 0 || i >= CTX_N) return NULL;
+    const VkCommandBuffer cb = etr_vkn_rec_cb(r); if (!cb) return NULL;
+    dctx *c = &g_dc[i];
+    if (c->cb != cb) dc_new_recording(c, cb);
+    if (rp) *rp = r;
+    if (ip) *ip = i;
+    if (cbp) *cbp = cb;
+    return c;
+}
+// per-draw bytes from the context's ring: 1 MB chunks, a full chunk retired (freed 3 frames later: whatever the GPU still reads lives)
+static int ring_alloc(dctx *c, uint64_t n, uint64_t align, VkBuffer *buf, uint64_t *off, uint8_t **cpu) {
+    if (!align) align = 16;
+    uint64_t at = (c->ring_used + align - 1) & ~(align - 1);
+    if (!c->ring.size || at + n > c->ring.size) {
+        if (n > RING_BYTES / 4) { atomic_fetch_add_explicit(&c_ring_fail, 1, RLX); return -1; }
+        if (c->ring.size) vkn_retire_block(&c->ring);
+        memset(&c->ring, 0, sizeof c->ring);
+        if (vkn_block_alloc(VKN_ARENA_RING, RING_BYTES, 256, &c->ring)) { memset(&c->ring, 0, sizeof c->ring); atomic_fetch_add_explicit(&c_ring_fail, 1, RLX); return -1; }
+        atomic_fetch_add_explicit(&c_ring_chunks, 1, RLX);
+        c->ring_used = 0; at = 0;
+    }
+    *buf = c->ring.buf; *off = c->ring.off + at; *cpu = (uint8_t *)c->ring.cpu + at;
+    c->ring_used = at + n;
+    return 0;
+}
+
+// ---------------------------------------------------------------- descriptors of a draw
+typedef struct { rdesc d[NBG]; uint32_t nd; int reason; } resolved;
+static int ubo_word(const etr_vkn_ops_ctx *st, int ns, uint32_t bank_word, uint32_t *out) {   // xbg_game.cpp ubo_word
+    const uint32_t bank = bank_word >> 16, word = bank_word & 0xffff;
+    if (bank < 3 || bank - 3 >= ETR_OPS_SLOTS || !st) return 0;
+    const etr_vkn_range *r = &st->ub[ns][bank - 3];
+    if (!r->addr || (uint64_t)word * 4 + 4 > r->size) return 0;
+    const void *p = (const void *)(uintptr_t)(r->addr + (uint64_t)word * 4);
+    if (!vkn_pool_find(p, 4)) return 0;
+    memcpy(out, p, 4);
+    return 1;
+}
+static uint64_t lighting_bytes(const etr_vkn_ops_ctx *st, int ns, const xbind *b, uint64_t a, uint64_t pool_end) {   // bindless::lighting_list_bytes
+    uint32_t peer = b->slot ^ 2u, coarse = 0;
+    switch (b->slot) {
+        case 0x502a8: case 0x502aa: case 0x502e4: case 0x502e6: break;
+        case 0x5029e: peer = 0x502a0; coarse = 1024; break; case 0x502a0: peer = 0x5029e; coarse = 1024; break;
+        case 0x50244: peer = 0x50246; coarse = 2048; break; case 0x50246: peer = 0x50244; coarse = 2048; break;
+        case 0x50316: peer = 0x50318; coarse = 2048; break; case 0x50318: peer = 0x50316; coarse = 2048; break;
+        default: return 0;
+    }
+    uint32_t lo = 0, hi = 0;
+    if (!ubo_word(st, ns, peer, &lo) || !ubo_word(st, ns, peer + 1, &hi) || ((uint64_t)hi << 32 | lo) != a) return 0;
+    uint64_t bytes = 0;
+    if (coarse) { uint32_t cells = 0; if (!ubo_word(st, ns, 0x5039f, &cells)) return 0; bytes = (uint64_t)cells * 7u * coarse * 4u; }
+    else { uint32_t s = 0, dd = 0; if (!ubo_word(st, ns, 0x5039a, &s) || !ubo_word(st, ns, 0x5039e, &dd)) return 0; bytes = ((uint64_t)s + dd) * 64u * 4u; }
+    return bytes && bytes <= g_ssbo_range && a < pool_end && bytes <= pool_end - a ? bytes : 0;
+}
+static void blk_desc(rdesc *d, VkBuffer b, uint64_t off, uint64_t range, int dynamic) {
+    d->buf = b; d->range = range; d->dynamic = (uint8_t)dynamic;
+    if (dynamic) { d->off = 0; d->dyn = (uint32_t)off; } else { d->off = off; d->dyn = 0; }
+}
+static void zero_desc(rdesc *d, uint64_t range, int dynamic) { blk_desc(d, g_zero.buf, g_zero.off, range, dynamic); }
+// a range of game memory -> descriptor; an overlay (a 16-byte block of this recording) wins; an address Vulkan cannot bind where it
+// lies (offset not a multiple of the alignment) gets a copy of its bytes now (counted: a GPU write to it in this frame would be missed)
+static int buf_desc(dctx *c, rdesc *d, uint64_t addr, uint64_t n, int storage, int dynamic) {
+    if (!storage) for (uint32_t k = 0; k < c->nov; k++)
+        if (c->ov[k].addr == addr) { atomic_fetch_add_explicit(&c_ovl_hits, 1, RLX); blk_desc(d, c->ov[k].buf, c->ov[k].off, n < c->ov[k].size ? n : c->ov[k].size, dynamic); return 0; }
+    VkBuffer b = VK_NULL_HANDLE; uint64_t off = 0;
+    vkn_pool *p = vkn_pool_find((const void *)(uintptr_t)addr, n);
+    if (!p || p->wrapped || vkn_pool_resolve((const void *)(uintptr_t)addr, n, &b, &off)) return -1;
+    const uint64_t al = storage ? g_ssbo_align : g_ubo_align;
+    if (off % al) {
+        uint8_t *cpu; VkBuffer rb; uint64_t ro;
+        if (ring_alloc(c, (n + 15) & ~15ull, al > 256 ? al : 256, &rb, &ro, &cpu)) return -1;
+        memcpy(cpu, (const void *)(uintptr_t)addr, n);
+        b = rb; off = ro; atomic_fetch_add_explicit(&c_unaligned, 1, RLX);
+    }
+    if (dynamic && off > 0xffffffffull) return -1;
+    blk_desc(d, b, off, n, dynamic);
+    return 0;
+}
+static int resolve(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, float vw, float vh, resolved *rs) {
+    rs->nd = 0;
+    VkSampler defs = VK_NULL_HANDLE;
+    for (int i = 0; i < g->nb; i++) {
+        const xbind *b = &g->b[i]; const int ns = k_ns[g->bst[i]], dyn = g->dyn[i];
+        rdesc *d = &rs->d[rs->nd++]; memset(d, 0, sizeof *d); d->t = g->vt[i];
+        switch (b->source) {
+        case S_SUPPORT: { const vkn_block *s = support_of(vw, vh); if (!s) return -1; blk_desc(d, s->buf, s->off, SUPPORT_BYTES, 0); break; }
+        case S_C1: {
+            const vkn_block *k = &g->c1[g->bst[i]];
+            if (k->size) blk_desc(d, k->buf, k->off, k->size < g_ubo_range ? k->size : g_ubo_range, 0); else zero_desc(d, 256, 0);
+            break;
+        }
+        case S_DRIVER0: {   // fill_driver bank 0: the stage's storage table (VS 0x110, FS 0x510; compute is package 2.5's)
+            atomic_fetch_add_explicit(&c_drv0, 1, RLX);
+            const unsigned base = ns == 0 ? 0x110 : ns == 1 ? 0x510 : 0;
+            if (!base) { zero_desc(d, 4096, dyn); break; }
+            const uint64_t gen = st ? st->gen : 0;
+            if (!c->drv[ns].size || c->drv_gen[ns] != gen + 1) {
+                VkBuffer rb; uint64_t ro; uint8_t *p;
+                if (ring_alloc(c, 4096, 256, &rb, &ro, &p)) return -1;
+                memset(p, 0, 4096);
+                for (unsigned r = 0; st && r < 16; r++) { const uint32_t sn = (uint32_t)st->sb[ns][r].size; memcpy(p + base + 16 * r, &st->sb[ns][r].addr, 8); memcpy(p + base + 16 * r + 8, &sn, 4); }
+                c->drv[ns] = (vkn_block){.buf = rb, .off = ro, .size = 4096, .cpu = p}; c->drv_gen[ns] = gen + 1;
+            }
+            blk_desc(d, c->drv[ns].buf, c->drv[ns].off, 4096, dyn);
+            break;
+        }
+        case S_UNIFORM: case S_STORAGE: {
+            if (b->slot >= ETR_OPS_SLOTS) return -1;
+            const etr_vkn_range r = st ? (b->source == S_UNIFORM ? st->ub[ns][b->slot] : st->sb[ns][b->slot]) : (etr_vkn_range){0, 0};
+            const int storage = b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            if (!r.addr || !r.size) {
+                atomic_fetch_add_explicit(storage ? &c_zero_ssbo : &c_zero_ubo, 1, RLX);
+                zero_desc(d, storage ? 256 : (b->bytes && b->bytes < 65536 ? (b->bytes + 15) & ~15u : 65536), dyn);
+                break;
+            }
+            uint64_t n = r.size;
+            if (!storage) { const uint64_t cap = b->bytes ? b->bytes : 65536; if (n > cap) n = cap; n = (n + 15) & ~15ull; if (n > g_ubo_range) { n = g_ubo_range; atomic_fetch_add_explicit(&c_ubo_cut, 1, RLX); } }
+            else if (n > g_ssbo_range) n = g_ssbo_range;
+            int over = 0; for (uint32_t k = 0; !storage && k < c->nov; k++) over |= c->ov[k].addr == r.addr;
+            if (!over) {
+                vkn_pool *p = vkn_pool_find((const void *)(uintptr_t)r.addr, 1);
+                if (p && r.addr + n > (uint64_t)(uintptr_t)p->cpu + p->size) n = (uint64_t)(uintptr_t)p->cpu + p->size - r.addr;   // (rounding past the pool end)
+            }
+            if (buf_desc(c, d, r.addr, n, storage, dyn)) return -1;
+            break;
+        }
+        case S_SSBO_UBO: {   // bindless::ubo_storage (package 2.5's rules, for the stage's own blocks)
+            uint32_t lo = 0, hi = 0, sz = 0; uint64_t a = 0;
+            if (ubo_word(st, ns, b->slot, &lo) && ubo_word(st, ns, b->slot + 1, &hi)) a = lo | (uint64_t)hi << 32;
+            vkn_pool *p = a ? vkn_pool_find((const void *)(uintptr_t)a, 1) : NULL;
+            if (!p || p->wrapped) { atomic_fetch_add_explicit(&c_ssbo_how[0], 1, RLX); atomic_fetch_add_explicit(&c_zero_ssbo, 1, RLX); zero_desc(d, 256, dyn); break; }
+            const uint64_t pend = (uint64_t)(uintptr_t)p->cpu + p->size;
+            const int has = ubo_word(st, ns, b->slot + 2, &sz);
+            uint64_t n = lighting_bytes(st, ns, b, a, pend);
+            if (n) atomic_fetch_add_explicit(&c_ssbo_how[1], 1, RLX);
+            else if (has && sz && sz <= g_ssbo_range && a + sz <= pend) { n = sz; atomic_fetch_add_explicit(&c_ssbo_how[2], 1, RLX); }
+            else { n = pend - a; if (n > g_ssbo_range) n = g_ssbo_range; if (n > g_ssbo_cap) n = g_ssbo_cap; atomic_fetch_add_explicit(&c_ssbo_how[3], 1, RLX); }
+            if (buf_desc(c, d, a, n, 1, dyn)) return -1;
+            break;
+        }
+        case S_TEX_UBO: case S_IMG_UBO: case S_TEXTURE: {
+            uint32_t t = 0, s = 0; int ok = 1;
+            if (b->source == S_TEXTURE) { const uint64_t h = st && b->slot < ETR_OPS_TEX ? st->tex[ns][b->slot] : 0; t = (uint32_t)h; ok = h != 0; }
+            else {   // bindless::ubo_handle_peek
+                const unsigned type = (b->flags >> 20) & 7; ok = ubo_word(st, ns, b->slot, &t);
+                switch (type) { case 0: break; case 1: ok = ok && ubo_word(st, ns, b->sampler_slot, &s); t |= s; break; case 2: ok = ok && ubo_word(st, ns, b->sampler_slot, &s); t |= s << 20; break;
+                                case 3: t |= b->sampler_slot << 20; break; default: ok = 0; }
+            }
+            if (!ok) t = 0;
+            const int img = b->source == S_IMG_UBO;
+            VkImageView v = VK_NULL_HANDLE; VkImageUsageFlags u = 0; uint64_t gen = 0; vkn_img *im = NULL;
+            if (ok && etr_vkn_tex_id_view && !etr_vkn_tex_id_view(t & 0xfffff, &v, &u, &gen, &im)) v = VK_NULL_HANDLE;
+            if (v && img && !(u & VK_IMAGE_USAGE_STORAGE_BIT)) v = VK_NULL_HANDLE;
+            if (v && im && vkn_rp_use(im)) v = VK_NULL_HANDLE;   // into its resting layout in the frame prologue (no memory: the placeholder)
+            const VkImageView ph = v ? VK_NULL_HANDLE : etr_vkn_comp_placeholder();
+            if (!v) { atomic_fetch_add_explicit(&c_ph_tex, 1, RLX); v = ph; gen = 0; if (!v) return -1; }
+            d->view = v; d->gen = gen;
+            d->layout = v == ph || img || (u & VK_IMAGE_USAGE_STORAGE_BIT) ? VK_IMAGE_LAYOUT_GENERAL : im ? vkn_rp_rest(im) : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            if (!img) {
+                VkSampler smp = ok && etr_vkn_samp_id ? etr_vkn_samp_id(t >> 20) : VK_NULL_HANDLE;
+                if (!smp) { if (!defs) defs = vkn_sampler_default(); smp = defs; atomic_fetch_add_explicit(&c_ph_samp, 1, RLX); }
+                d->samp = smp;
+            }
+            break;
+        }
+        default: return -1;
+        }
+    }
+    return 0;
+}
+// ---- the set cache (per context, by content; no vkResetDescriptorPool: a full cache or pool list starts a new generation) ----
+static void pool_destroy(void *p) { const vkn_dev *d = vkn_device(); if (d) vkDestroyDescriptorPool(d->dev, (VkDescriptorPool)(uintptr_t)p, NULL); }
+static void new_generation(dctx *c) {
+    for (uint32_t i = 0; i < c->ndp; i++) vkn_retire(pool_destroy, (void *)(uintptr_t)c->dp[i]);
+    c->ndp = 0; if (c->sc) memset(c->sc, 0, sizeof *c->sc * SC_N); c->nsc = 0;
+    c->set = VK_NULL_HANDLE; c->f_ok = 0;
+    atomic_fetch_add_explicit(&c_set_gen, 1, RLX);
+}
+static VkDescriptorPool pool_new(void) {
+    const vkn_dev *d = vkn_device(); if (!d) return VK_NULL_HANDLE;
+    const VkDescriptorPoolSize ps[7] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, DP_SETS * 6}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, DP_SETS * 12},
+                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, DP_SETS * 6}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, DP_SETS * 6},
+                                        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, DP_SETS * 16}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, DP_SETS * 2},
+                                        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, DP_SETS * 2}};
+    const VkDescriptorPoolCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = DP_SETS, .poolSizeCount = 7, .pPoolSizes = ps};
+    VkDescriptorPool p = VK_NULL_HANDLE;
+    return vkCreateDescriptorPool(d->dev, &ci, NULL, &p) ? VK_NULL_HANDLE : p;
+}
+static VkDescriptorSet set_alloc(dctx *c, VkDescriptorSetLayout l) {
+    const vkn_dev *d = vkn_device(); if (!d) return VK_NULL_HANDLE;
+    for (int tries = 0; tries < 2; tries++) {
+        if (c->ndp) {
+            VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = c->dp[c->ndp - 1], .descriptorSetCount = 1, .pSetLayouts = &l};
+            VkDescriptorSet s = VK_NULL_HANDLE;
+            if (!vkAllocateDescriptorSets(d->dev, &ai, &s) && s) return s;
+        }
+        if (c->ndp >= DP_MAX) new_generation(c);
+        const VkDescriptorPool p = pool_new(); if (!p) return VK_NULL_HANDLE;
+        c->dp[c->ndp++] = p;
+    }
+    return VK_NULL_HANDLE;
+}
+static void key_of(const gprog *g, const resolved *rs, uint64_t *k1, uint64_t *k2) {
+    uint64_t a = 1469598103934665603ull ^ (uint64_t)(uintptr_t)g, b = 0x9e3779b97f4a7c15ull + (uint64_t)(uintptr_t)g->dsl;
+    for (uint32_t i = 0; i < rs->nd; i++) {
+        const rdesc *d = &rs->d[i];
+        const uint64_t v[6] = {(uint64_t)d->t ^ (uint64_t)d->layout << 32, (uint64_t)(uintptr_t)d->buf, d->off, d->range, (uint64_t)(uintptr_t)d->view ^ (uint64_t)(uintptr_t)d->samp << 1, d->gen};
+        for (int j = 0; j < 6; j++) { a = (a ^ v[j]) * 1099511628211ull; b = (b ^ (v[j] + 0x632be59bd9b4e019ull)) * 0xff51afd7ed558ccdull; b ^= b >> 29; }
+    }
+    *k1 = a | 1; *k2 = b;
+}
+static VkDescriptorSet set_write(VkDescriptorSet s, const gprog *g, const resolved *rs) {
+    VkWriteDescriptorSet w[NBG]; VkDescriptorBufferInfo bi[NBG]; VkDescriptorImageInfo ii[NBG];
+    for (uint32_t j = 0; j < rs->nd; j++) {
+        const rdesc *d = &rs->d[j];
+        VkWriteDescriptorSet *x = &w[j]; memset(x, 0, sizeof *x);
+        x->sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; x->dstSet = s; x->dstBinding = g->b[j].binding; x->descriptorCount = 1; x->descriptorType = d->t;
+        if (d->view) { ii[j] = (VkDescriptorImageInfo){d->samp, d->view, d->layout}; x->pImageInfo = &ii[j]; }
+        else { bi[j] = (VkDescriptorBufferInfo){d->buf, d->off, d->range}; x->pBufferInfo = &bi[j]; }
+    }
+    vkUpdateDescriptorSets(vkn_device()->dev, rs->nd, w, 0, NULL);
+    return s;
+}
+static VkDescriptorSet set_for(dctx *c, const gprog *g, const resolved *rs) {
+    if (!(g_cost & ETR_COST_SETCACHE)) {   // (a bisect: a new set for every resolved draw, freed with its pool generation)
+        const VkDescriptorSet s = set_alloc(c, g->dsl); if (!s) return VK_NULL_HANDLE;
+        atomic_fetch_add_explicit(&c_set_new, 1, RLX);
+        return set_write(s, g, rs);
+    }
+    if (!c->sc) { c->sc = calloc(SC_N, sizeof *c->sc); if (!c->sc) return VK_NULL_HANDLE; }
+    uint64_t k1, k2; key_of(g, rs, &k1, &k2);
+    uint32_t i = (uint32_t)(k1 >> (64 - SC_BITS)), n = 0;
+    for (; n < SC_N && c->sc[i].k1; n++, i = (i + 1) & (SC_N - 1)) if (c->sc[i].k1 == k1 && c->sc[i].k2 == k2) { atomic_fetch_add_explicit(&c_set_hit, 1, RLX); return c->sc[i].set; }
+    if (c->nsc >= SC_N * 3 / 4) { new_generation(c); i = (uint32_t)(k1 >> (64 - SC_BITS)); }
+    const VkDescriptorSet s = set_alloc(c, g->dsl); if (!s) return VK_NULL_HANDLE;
+    set_write(s, g, rs);
+    for (; c->sc[i].k1; i = (i + 1) & (SC_N - 1)) {}
+    c->sc[i] = (scache){k1, k2, s}; c->nsc++;
+    atomic_fetch_add_explicit(&c_set_new, 1, RLX);
+    return s;
+}
+
+// ---------------------------------------------------------------- the draw
+static void drop(int why) {
+    atomic_fetch_add_explicit(&c_drop[why], 1, RLX);
+    if (!atomic_fetch_add_explicit(&c_drop_told[why], 1, RLX)) LOG(RED "[vkn] draw: a draw was dropped (%s) - the first of its kind; counted in the draw census", k_dr[why]);
+}
+typedef void (*fn_draw)(NVNcommandBuffer *, NVNdrawPrimitive, NVNindexType, int, NVNbufferAddress);
+typedef void (*fn_drawi)(NVNcommandBuffer *, NVNdrawPrimitive, NVNindexType, NVNbufferAddress, NVNbufferAddress);
+static void draw(NVNcommandBuffer *nc, int prim, int itype, int count, uint64_t ib, uint64_t ind) {
+    etr_vkn_rec *r; int i; VkCommandBuffer cb;
+    dctx *c = dc_of(nc, &r, &i, &cb);
+    if (!c) {   // a command buffer of no context: today's HLE function
+        atomic_fetch_add_explicit(&c_old_calls, 1, RLX);
+        if (ind) { fn_drawi o = (fn_drawi)etr_vkn_old("nvnCommandBufferDrawElementsIndirect"); if (o) o(nc, (NVNdrawPrimitive)prim, (NVNindexType)itype, ib, ind); }
+        else { fn_draw o = (fn_draw)etr_vkn_old("nvnCommandBufferDrawElements"); if (o) o(nc, (NVNdrawPrimitive)prim, (NVNindexType)itype, count, ib); }
+        return;
+    }
+    const uint8_t *ctx = ctx_ptr(i);
+    if (!ctx) { drop(DR_NOREC); return; }
+    if (!ind && count <= 0) { drop(DR_COUNT); return; }
+    if (itype != NVN_INDEX_TYPE_UNSIGNED_SHORT && itype != NVN_INDEX_TYPE_UNSIGNED_INT) { drop(DR_ITYPE); return; }
+    const uint64_t isz = itype == NVN_INDEX_TYPE_UNSIGNED_INT ? 4 : 2;
+    // 1. the program
+    const gprog *g = gprog_of(etr_vkn_state_program(i));
+    if (!g) { drop(DR_NOPROG); return; }
+    const int gs = gwait(g);
+    if (gs != GP_READY) { drop(gs == GP_QUEUED ? DR_PENDING : DR_FAILED); return; }
+    if (!zero_ready()) { drop(DR_SET); return; }
+    // 2. buffers
+    VkBuffer ibuf, abuf = VK_NULL_HANDLE; uint64_t ioff, aoff = 0;
+    if (vkn_pool_resolve((const void *)(uintptr_t)ib, ind ? isz : (uint64_t)count * isz, &ibuf, &ioff) || ioff % isz) { drop(DR_INDEX); return; }
+    if (ind && (vkn_pool_resolve((const void *)(uintptr_t)ind, 20, &abuf, &aoff) || (aoff & 3))) { drop(DR_INDIRECT); return; }
+    // 3. the descriptors (no command recorded yet)
+    const etr_vkn_ops_ctx *st0 = etr_vkn_ops_state(i);
+    const etr_vkn_ops_ctx *st = st0 && st0->cb == cb ? st0 : NULL;   // (a table of an earlier recording is not this one's: nothing bound yet)
+    float vp[4]; int32_t sc[4]; const int ever = etr_vkn_state_dyn_get(i, vp, sc);
+    VkDescriptorSet set = VK_NULL_HANDLE; uint32_t ndyn = 0, dyn[NDYN];
+    const uint64_t gen = st ? st->gen : 0;
+    if ((g_cost & ETR_COST_FAST) && c->f_ok && c->f_g == g && c->f_gen == gen && c->f_ovg == c->ov_gen && c->f_w == vp[2] && c->f_h == vp[3] && c->f_set) {
+        set = c->f_set; ndyn = c->f_ndyn; memcpy(dyn, c->f_dyn, sizeof *dyn * ndyn); atomic_fetch_add_explicit(&c_set_fast, 1, RLX);
+    } else {
+        static __thread resolved rs;
+        if (resolve(c, g, st, vp[2], vp[3], &rs) || !(set = set_for(c, g, &rs))) { c->f_ok = 0; drop(DR_SET); return; }
+        for (uint32_t k = 0; k < rs.nd && ndyn < NDYN; k++) if (rs.d[k].dynamic) dyn[ndyn++] = rs.d[k].dyn;
+        c->f_g = g; c->f_gen = gen; c->f_ovg = c->ov_gen; c->f_w = vp[2]; c->f_h = vp[3]; c->f_ok = 1; c->f_set = set; c->f_ndyn = ndyn; memcpy(c->f_dyn, dyn, sizeof *dyn * ndyn);
+    }
+    // 4. the pass, the pipeline (and the dynamic state), the binds
+    if (etr_vkn_rec_inside_pass(r)) { drop(DR_PASS); return; }
+    const vkn_rp_info *pi = etr_vkn_rec_pass(r);
+    if (!pi) { drop(DR_PASS); return; }
+    if (!(ever & 1) || !(vp[2] > 0) || vp[3] == 0) { etr_vkn_state_viewport(i, 0, 0, (float)pi->w, (float)pi->h); atomic_fetch_add_explicit(&c_vp_default, 1, RLX); }
+    if (!(ever & 2)) { etr_vkn_state_scissor(i, 0, 0, (int)pi->w, (int)pi->h); atomic_fetch_add_explicit(&c_vp_default, 1, RLX); }   // never set in this context: the whole target
+    else if (sc[2] < 0 || sc[3] < 0 || sc[0] < 0 || sc[1] < 0 || (uint32_t)sc[0] + (uint32_t)sc[2] > pi->w || (uint32_t)sc[1] + (uint32_t)sc[3] > pi->h) {   // (inside the render area)
+        int32_t x = sc[0] < 0 ? 0 : sc[0], y = sc[1] < 0 ? 0 : sc[1];
+        if ((uint32_t)x > pi->w) x = (int32_t)pi->w;
+        if ((uint32_t)y > pi->h) y = (int32_t)pi->h;
+        int32_t w = sc[2] < 0 ? 0 : sc[2], h = sc[3] < 0 ? 0 : sc[3];
+        if ((uint32_t)(x + w) > pi->w) w = (int32_t)pi->w - x;
+        if ((uint32_t)(y + h) > pi->h) h = (int32_t)pi->h - y;
+        etr_vkn_state_scissor(i, x, y, w, h); atomic_fetch_add_explicit(&c_sc_clamped, 1, RLX);
+    }
+    const etr_vkn_state_bind bnd = {.layout = g->pl, .pass = pi->rp, .subpass = 0, .pass_compat = 0, .restart = (uint8_t)(c->restart && (prim == NVN_DRAW_PRIMITIVE_TRIANGLE_STRIP || prim == NVN_DRAW_PRIMITIVE_LINE_STRIP)),
+                                    .mod = g->mod, .vs_inputs = g->vs_inputs, .prog_id = (uint64_t)(uintptr_t)g};
+    if (!etr_vkn_state_draw(ctx, i, cb, prim, &bnd)) { drop(DR_PIPE); return; }
+    if (g->heaps && (!c->heaps || !(g_cost & ETR_COST_HEAP))) {
+        vkn_heap *th = etr_vkn_tex_heap_any(), *sh = etr_vkn_samp_heap_any();
+        const VkDescriptorSet hs[2] = {vkn_heap_set(th), vkn_heap_set(sh)};
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g->pl, 0, 2, hs, 0, NULL); c->heaps = 1;
+        atomic_fetch_add_explicit(&c_heap_bind, 1, RLX);
+    }
+    const uint32_t si = g->heaps ? 2 : 0;
+    if (!g->heaps) c->heaps = 0;   // (a one-set layout's set 0 disturbs the heaps)
+    if (!(g_cost & ETR_COST_SET) || c->set != set || c->set_pl != g->pl || c->ndyn != ndyn || memcmp(c->dyn, dyn, sizeof *dyn * ndyn)) {
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g->pl, si, 1, &set, ndyn, dyn);
+        c->set = set; c->set_pl = g->pl; c->ndyn = ndyn; memcpy(c->dyn, dyn, sizeof *dyn * ndyn);
+        atomic_fetch_add_explicit(&c_set_bind, 1, RLX);
+    }
+    // vertex streams: every stream of the engine's layout (the pipeline's bindings 0..n-1), binding 15 = zeros
+    int32_t ns = *(const int32_t *)(ctx + C_NSTREAM); if (ns < 0) ns = 0; if (ns > NVB - 1) ns = NVB - 1;
+    for (int s = 0; s < ns; s++) {
+        VkBuffer vb = g_zero.buf; uint64_t vo = g_zero.off;
+        const etr_vkn_range *v = &c->vb[s];
+        if (!v->addr || vkn_pool_resolve((const void *)(uintptr_t)v->addr, v->size ? v->size : 1, &vb, &vo)) { vb = g_zero.buf; vo = g_zero.off; atomic_fetch_add_explicit(&c_vb_zero, 1, RLX); }
+        if (!(g_cost & ETR_COST_VB) || !(c->vbm >> s & 1) || c->vbb[s] != vb || c->vbo[s] != vo) {
+            vkCmdBindVertexBuffers(cb, (uint32_t)s, 1, &vb, &vo); c->vbb[s] = vb; c->vbo[s] = vo; c->vbm |= 1u << s;
+            atomic_fetch_add_explicit(&c_vb_bind, 1, RLX);
+        }
+    }
+    if (!c->null_vb || !(g_cost & ETR_COST_VB)) { const VkDeviceSize zo = g_zero.off; vkCmdBindVertexBuffers(cb, VKN_PSO_NULL_BINDING, 1, &g_zero.buf, &zo); c->null_vb = 1; }
+    const int it = isz == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
+    if (!(g_cost & ETR_COST_IB) || c->ibb != ibuf || c->ibo != ioff || c->ibt != it) {
+        vkCmdBindIndexBuffer(cb, ibuf, ioff, (VkIndexType)it); c->ibb = ibuf; c->ibo = ioff; c->ibt = it;
+        atomic_fetch_add_explicit(&c_ib_bind, 1, RLX);
+    }
+    // 5. visibility, the draw
+    if (etr_vkn_vis_draw_begin(r)) { atomic_fetch_add_explicit(&c_drop[DR_VIS], 1, RLX); return; }
+    if (ind) { vkCmdDrawIndexedIndirect(cb, abuf, aoff, 1, 20); atomic_fetch_add_explicit(&c_draw_ind, 1, RLX); }
+    else vkCmdDrawIndexed(cb, (uint32_t)count, 1, 0, 0, 0);
+    etr_vkn_vis_draw_end(r);
+    atomic_fetch_add_explicit(&c_draw, 1, RLX); atomic_fetch_add_explicit((_Atomic uint64_t *)&((gprog *)g)->draws, 1, RLX);
+}
+static void n_draw_elements(NVNcommandBuffer *c, NVNdrawPrimitive pr, NVNindexType it, int n, NVNbufferAddress ib) { draw(c, (int)pr, (int)it, n, ib, 0); }
+static void n_draw_elements_ind(NVNcommandBuffer *c, NVNdrawPrimitive pr, NVNindexType it, NVNbufferAddress ib, NVNbufferAddress ind) {
+    if (!ind) { atomic_fetch_add_explicit(&c_drop[DR_INDIRECT], 1, RLX); return; }
+    draw(c, (int)pr, (int)it, 0, ib, ind);
+}
+
+// ---------------------------------------------------------------- the other entries
+#define OLD(T, name) ((T)etr_vkn_old(name))
+#define NOREC(T, name, ...) do { atomic_fetch_add_explicit(&c_old_calls, 1, RLX); T o_ = OLD(T, name); if (o_) o_(__VA_ARGS__); } while (0)
+typedef void (*fn_vbs)(NVNcommandBuffer *, int, int, const NVNbufferRange *);
+static void n_bind_vbufs(NVNcommandBuffer *nc, int first, int n, const NVNbufferRange *rg) {
+    dctx *c = dc_of(nc, NULL, NULL, NULL);
+    if (!c) { NOREC(fn_vbs, "nvnCommandBufferBindVertexBuffers", nc, first, n, rg); return; }
+    atomic_fetch_add_explicit(&c_vb, 1, RLX);
+    if (first < 0 || n < 0 || first + n > NVB || (n && !rg)) { atomic_fetch_add_explicit(&c_vb_fail, 1, RLX); return; }
+    for (int k = 0; k < n; k++) c->vb[first + k] = (etr_vkn_range){rg[k].address, rg[k].size};
+}
+typedef void (*fn_ubu)(NVNcommandBuffer *, NVNbufferAddress, size_t, ptrdiff_t, size_t, const void *);
+// The block at buf (bufsz bytes as bound) with [off, off + n) replaced, in GPU order: a copy in the ring that every later binding of
+// buf in this recording reads (the copy starts from the previous copy of buf, or from the game's bytes).
+static void n_update_ubo(NVNcommandBuffer *nc, NVNbufferAddress buf, size_t bufsz, ptrdiff_t off, size_t n, const void *data) {
+    dctx *c = dc_of(nc, NULL, NULL, NULL);
+    if (!c) { NOREC(fn_ubu, "nvnCommandBufferUpdateUniformBuffer", nc, buf, bufsz, off, n, data); return; }
+    atomic_fetch_add_explicit(&c_ubu, 1, RLX);
+    if (!buf || off < 0 || (uint64_t)off + n > bufsz || (n && !data)) { atomic_fetch_add_explicit(&c_ubu_fail, 1, RLX); return; }
+    uint64_t size = bufsz;
+    if (size > 4096) { size = (uint64_t)off + n > 4096 ? ((uint64_t)off + n + 255) & ~255ull : 4096; atomic_fetch_add_explicit(&c_ubu_big, 1, RLX); }   // (the copy covers what the update touches)
+    size = (size + 15) & ~15ull;
+    uint32_t k = 0; while (k < c->nov && c->ov[k].addr != buf) k++;
+    const uint8_t *src = NULL; uint64_t have = 0; int fresh = 0;
+    if (k < c->nov) { src = c->ov[k].cpu; have = c->ov[k].size; }
+    else {
+        fresh = c->nov < OV_N;
+        if (c->nov < OV_N) k = c->nov++;
+        else { k = c->ov_next++ % OV_N; atomic_fetch_add_explicit(&c_ubu_ovl_full, 1, RLX); }
+        vkn_pool *p = vkn_pool_find((const void *)(uintptr_t)buf, 1);
+        if (p) { src = (const uint8_t *)(uintptr_t)buf; have = (uint64_t)(uintptr_t)p->cpu + p->size - buf; }
+    }
+    VkBuffer rb; uint64_t ro; uint8_t *cpu;
+    if (ring_alloc(c, size, g_ubo_align > 256 ? g_ubo_align : 256, &rb, &ro, &cpu)) { atomic_fetch_add_explicit(&c_ubu_fail, 1, RLX); if (fresh) c->nov--; return; }
+    const uint64_t keep = have < size ? have : size;
+    if (src && keep) memcpy(cpu, src, keep);
+    if (keep < size) memset(cpu + keep, 0, size - keep);
+    memcpy(cpu + off, data, n);
+    c->ov[k] = (ovl){buf, size, rb, ro, cpu};
+    c->ov_gen++;
+}
+// ---- package 2.2's setters (dynamic state) ----
+typedef void (*fn_4i)(NVNcommandBuffer *, int, int, int, int); typedef void (*fn_2f)(NVNcommandBuffer *, float, float); typedef void (*fn_fi)(NVNcommandBuffer *, NVNface, int);
+typedef void (*fn_3f)(NVNcommandBuffer *, float, float, float); typedef void (*fn_1f)(NVNcommandBuffer *, float); typedef void (*fn_ui2)(NVNcommandBuffer *, uint32_t, int);
+typedef void (*fn_ub2f)(NVNcommandBuffer *, uint32_t, float, float); typedef void (*fn_ptr)(NVNcommandBuffer *, const void *); typedef void (*fn_ip)(NVNcommandBuffer *, int, const void *);
+static int ctx_of_cb(NVNcommandBuffer *nc, etr_vkn_rec **rp) {
+    etr_vkn_rec *r = etr_vkn_rec_cur(nc); if (!r) return -1;
+    if (rp) *rp = r;
+    atomic_fetch_add_explicit(&c_dyn_calls, 1, RLX);
+    return etr_vkn_rec_ctx_index(r);
+}
+static void n_scissor(NVNcommandBuffer *c, int x, int y, int w, int h) {
+    etr_vkn_rec *r = NULL; const int i = ctx_of_cb(c, &r);
+    if (i < 0) { NOREC(fn_4i, "nvnCommandBufferSetScissor", c, x, y, w, h); return; }
+    etr_vkn_state_scissor(i, x, y, w, h); etr_vkn_rec_scissor(r, x, y, w, h);
+}
+static void n_viewport(NVNcommandBuffer *c, int x, int y, int w, int h) {
+    const int i = ctx_of_cb(c, NULL);
+    if (i < 0) { NOREC(fn_4i, "nvnCommandBufferSetViewport", c, x, y, w, h); return; }
+    etr_vkn_state_viewport(i, (float)x, (float)y, (float)w, (float)h);
+}
+static void n_depth_range(NVNcommandBuffer *c, float n, float f) {
+    const int i = ctx_of_cb(c, NULL);
+    if (i < 0) { NOREC(fn_2f, "nvnCommandBufferSetDepthRange", c, n, f); return; }
+    etr_vkn_state_depth_range(i, n, f);
+}
+static void n_stencil_vmask(NVNcommandBuffer *c, NVNface f, int m) { const int i = ctx_of_cb(c, NULL); if (i < 0) { NOREC(fn_fi, "nvnCommandBufferSetStencilValueMask", c, f, m); return; } etr_vkn_state_stencil(i, 0, (int)f, (uint32_t)m); }
+static void n_stencil_mask(NVNcommandBuffer *c, NVNface f, int m) { const int i = ctx_of_cb(c, NULL); if (i < 0) { NOREC(fn_fi, "nvnCommandBufferSetStencilMask", c, f, m); return; } etr_vkn_state_stencil(i, 1, (int)f, (uint32_t)m); }
+static void n_stencil_ref(NVNcommandBuffer *c, NVNface f, int v) { const int i = ctx_of_cb(c, NULL); if (i < 0) { NOREC(fn_fi, "nvnCommandBufferSetStencilRef", c, f, v); return; } etr_vkn_state_stencil(i, 2, (int)f, (uint32_t)v); }
+static void n_poly_offset(NVNcommandBuffer *c, float factor, float units, float clamp) {
+    const int i = ctx_of_cb(c, NULL);
+    if (i < 0) { NOREC(fn_3f, "nvnCommandBufferSetPolygonOffsetClamp", c, factor, units, clamp); return; }
+    const vkn_dev *d = vkn_device();
+    if (clamp != 0.0f && !(d && d->feat.depthBiasClamp)) clamp = 0.0f;   // (depthBiasClamp is not on every device)
+    etr_vkn_state_depth_bias(i, factor, units, clamp);
+}
+static void n_line_width(NVNcommandBuffer *c, float w) {
+    const int i = ctx_of_cb(c, NULL);
+    if (i < 0) { NOREC(fn_1f, "nvnCommandBufferSetLineWidth", c, w); return; }
+    etr_vkn_state_line_width(i, 1.0f);   // (wideLines is not on every device; the engine sets 1)
+}
+static void n_prim_restart(NVNcommandBuffer *nc, uint32_t en, int index) {
+    dctx *c = dc_of(nc, NULL, NULL, NULL);
+    if (!c) { NOREC(fn_ui2, "nvnCommandBufferSetPrimitiveRestart", nc, en, index); return; }
+    c->restart = (uint8_t)((en & 0xff) != 0);
+    if (c->restart && (uint32_t)index != 0xffffu && (uint32_t)index != 0xffffffffu) atomic_fetch_add_explicit(&c_restart_index, 1, RLX);   // Vulkan's index is fixed
+}
+static void n_depth_bounds(NVNcommandBuffer *c, uint32_t en, float lo, float hi) {
+    if (ctx_of_cb(c, NULL) < 0) { NOREC(fn_ub2f, "nvnCommandBufferSetDepthBounds", c, en, lo, hi); return; }
+    if (en & 0xff) atomic_fetch_add_explicit(&c_depth_bounds, 1, RLX);
+}
+// state objects and vertex layout: the pipeline key reads the engine's cache (package 2.2)
+static void n_state_obj(NVNcommandBuffer *c, const void *s) { (void)s; if (etr_vkn_rec_cur(c)) { atomic_fetch_add_explicit(&c_state_obj, 1, RLX); return; } atomic_fetch_add_explicit(&c_old_calls, 1, RLX); }
+static void n_vtx_state(NVNcommandBuffer *c, int n, const void *s) { (void)n; (void)s; if (etr_vkn_rec_cur(c)) { atomic_fetch_add_explicit(&c_vtx_state, 1, RLX); return; } atomic_fetch_add_explicit(&c_old_calls, 1, RLX); }
+// (the HLE functions of the state binds of a buffer outside the contexts: called through their own names)
+#define STATE_OBJ_FN(fn, name) static void fn(NVNcommandBuffer *c, const void *s) { if (etr_vkn_rec_cur(c)) { atomic_fetch_add_explicit(&c_state_obj, 1, RLX); return; } NOREC(fn_ptr, name, c, s); }
+STATE_OBJ_FN(n_bind_blend, "nvnCommandBufferBindBlendState")
+STATE_OBJ_FN(n_bind_chmask, "nvnCommandBufferBindChannelMaskState")
+STATE_OBJ_FN(n_bind_color, "nvnCommandBufferBindColorState")
+STATE_OBJ_FN(n_bind_ds, "nvnCommandBufferBindDepthStencilState")
+STATE_OBJ_FN(n_bind_poly, "nvnCommandBufferBindPolygonState")
+#define VTX_STATE_FN(fn, name) static void fn(NVNcommandBuffer *c, int n, const void *s) { if (etr_vkn_rec_cur(c)) { atomic_fetch_add_explicit(&c_vtx_state, 1, RLX); return; } NOREC(fn_ip, name, c, n, s); }
+VTX_STATE_FN(n_bind_vattr, "nvnCommandBufferBindVertexAttribState")
+VTX_STATE_FN(n_bind_vstream, "nvnCommandBufferBindVertexStreamState")
+static const struct { const char *name; void *fn; } k_nat[] = {
+    {"nvnCommandBufferDrawElements", (void *)n_draw_elements}, {"nvnCommandBufferDrawElementsIndirect", (void *)n_draw_elements_ind},
+    {"nvnCommandBufferBindVertexBuffers", (void *)n_bind_vbufs}, {"nvnCommandBufferUpdateUniformBuffer", (void *)n_update_ubo},
+    {"nvnCommandBufferSetScissor", (void *)n_scissor}, {"nvnCommandBufferSetViewport", (void *)n_viewport}, {"nvnCommandBufferSetDepthRange", (void *)n_depth_range},
+    {"nvnCommandBufferSetStencilValueMask", (void *)n_stencil_vmask}, {"nvnCommandBufferSetStencilMask", (void *)n_stencil_mask},
+    {"nvnCommandBufferSetStencilRef", (void *)n_stencil_ref}, {"nvnCommandBufferSetPolygonOffsetClamp", (void *)n_poly_offset},
+    {"nvnCommandBufferSetLineWidth", (void *)n_line_width}, {"nvnCommandBufferSetPrimitiveRestart", (void *)n_prim_restart},
+    {"nvnCommandBufferSetDepthBounds", (void *)n_depth_bounds},
+    {"nvnCommandBufferBindBlendState", (void *)n_bind_blend}, {"nvnCommandBufferBindChannelMaskState", (void *)n_bind_chmask},
+    {"nvnCommandBufferBindColorState", (void *)n_bind_color}, {"nvnCommandBufferBindDepthStencilState", (void *)n_bind_ds},
+    {"nvnCommandBufferBindPolygonState", (void *)n_bind_poly}, {"nvnCommandBufferBindVertexAttribState", (void *)n_bind_vattr},
+    {"nvnCommandBufferBindVertexStreamState", (void *)n_bind_vstream},
+};
+enum { NNAT = sizeof k_nat / sizeof k_nat[0] };
+void *etr_vkn_draw_native_fn(const char *name) { for (int k = 0; k < NNAT; k++) if (!strcmp(k_nat[k].name, name)) return k_nat[k].fn; return NULL; }
+static void unused_fns(void) { (void)n_state_obj; (void)n_vtx_state; }
+
+// ---------------------------------------------------------------- census / install
+uint64_t etr_vkn_draw_stat(const char *n) {
+    static const struct { const char *n; _Atomic uint64_t *c; } t[] = {
+        {"draws", &c_draw}, {"draws_ind", &c_draw_ind}, {"vb", &c_vb}, {"ubu", &c_ubu}, {"ubu_fail", &c_ubu_fail}, {"ubu_big", &c_ubu_big}, {"ovl_hits", &c_ovl_hits},
+        {"set_new", &c_set_new}, {"set_hit", &c_set_hit}, {"set_bind", &c_set_bind}, {"set_fast", &c_set_fast}, {"heap_bind", &c_heap_bind}, {"vb_bind", &c_vb_bind},
+        {"vb_zero", &c_vb_zero}, {"ib_bind", &c_ib_bind}, {"ph_tex", &c_ph_tex}, {"ph_samp", &c_ph_samp}, {"zero_ubo", &c_zero_ubo}, {"zero_ssbo", &c_zero_ssbo},
+        {"unaligned", &c_unaligned}, {"drv0", &c_drv0}, {"wait", &c_wait}, {"depth_bounds", &c_depth_bounds}, {"state_obj", &c_state_obj}, {"vtx_state", &c_vtx_state},
+        {"dyn_calls", &c_dyn_calls}, {"vp_default", &c_vp_default}, {"sc_clamped", &c_sc_clamped}, {"old_calls", &c_old_calls}, {"progs", &c_progs}, {"ready", &c_ready},
+        {"notgfx", &c_notgfx}, {"gfailed", &c_gfailed}, {"spv_rw", &c_spv_rw}, {"ring_chunks", &c_ring_chunks}, {"restart_index", &c_restart_index},
+        {"drop_noprog", &c_drop[DR_NOPROG]}, {"drop_failed", &c_drop[DR_FAILED]}, {"drop_pending", &c_drop[DR_PENDING]}, {"drop_index", &c_drop[DR_INDEX]},
+        {"drop_indirect", &c_drop[DR_INDIRECT]}, {"drop_set", &c_drop[DR_SET]}, {"drop_pass", &c_drop[DR_PASS]}, {"drop_pipe", &c_drop[DR_PIPE]}, {"drop_vis", &c_drop[DR_VIS]},
+        {"drop_itype", &c_drop[DR_ITYPE]}, {"drop_count", &c_drop[DR_COUNT]}, {"gw_pool3d", &c_gwhy[GW_POOL3D]}, {"gw_missing", &c_gwhy[GW_MISSING]}, {"gw_source", &c_gwhy[GW_SOURCE]}};
+    for (unsigned i = 0; i < sizeof t / sizeof *t; i++) if (!strcmp(t[i].n, n)) return atomic_load(t[i].c);
+    return 0;
+}
+void etr_vkn_draw_census(void) {
+    if (!g_on) return;
+    static uint64_t last_d, last_k, last_drop;
+    uint64_t dropped = 0; for (int k = 0; k < DR_N; k++) if (k != DR_VIS) dropped += atomic_load(&c_drop[k]);
+    const uint64_t d = atomic_load(&c_draw), k = atomic_load(&c_progs) + atomic_load(&c_ready) * 3 + atomic_load(&c_gfailed) * 5;
+    if (d == last_d && k == last_k && dropped == last_drop) return;
+    char b[700]; int o = 0;
+    for (int r = 0; r < DR_N; r++) { const uint64_t v = atomic_load(&c_drop[r]); if (v) o += snprintf(b + o, sizeof b - (size_t)o, "%s%s %llu", o ? ", " : "", k_dr[r], (unsigned long long)v); }
+    LOG("%s[vkn] draw/10s: %llu draws recorded since start (+%llu; indirect %llu), dropped %llu (%s); sets: new %llu, reused %llu, fast %llu, binds %llu, generations %llu; "
+        "heap binds %llu; vertex buffer binds %llu (zeros %llu), index binds %llu; 16-byte blocks %llu (copies read %llu, big %llu, failed %llu, table full %llu); "
+        "placeholders: texture %llu, sampler %llu; zero UBO %llu, zero SSBO %llu; unaligned copies %llu; SSBO from UBO: none %llu, lighting %llu, word+2 %llu, pool rest %llu; "
+        "driver blocks %llu; UBO cut %llu; ring chunks %llu (failed %llu); waits for a program %llu (%.1f ms); viewport defaulted %llu, scissor clamped %llu; "
+        "state-object binds %llu, vertex-state binds %llu, setters %llu, depth bounds on %llu, restart index other %llu; calls of buffers outside the contexts %llu",
+        dropped != last_drop ? RED : "", (unsigned long long)d, (unsigned long long)(d - last_d), (unsigned long long)atomic_load(&c_draw_ind), (unsigned long long)dropped, o ? b : "none",
+        (unsigned long long)atomic_load(&c_set_new), (unsigned long long)atomic_load(&c_set_hit), (unsigned long long)atomic_load(&c_set_fast), (unsigned long long)atomic_load(&c_set_bind),
+        (unsigned long long)atomic_load(&c_set_gen), (unsigned long long)atomic_load(&c_heap_bind), (unsigned long long)atomic_load(&c_vb_bind), (unsigned long long)atomic_load(&c_vb_zero),
+        (unsigned long long)atomic_load(&c_ib_bind), (unsigned long long)atomic_load(&c_ubu), (unsigned long long)atomic_load(&c_ovl_hits), (unsigned long long)atomic_load(&c_ubu_big),
+        (unsigned long long)atomic_load(&c_ubu_fail), (unsigned long long)atomic_load(&c_ubu_ovl_full), (unsigned long long)atomic_load(&c_ph_tex), (unsigned long long)atomic_load(&c_ph_samp),
+        (unsigned long long)atomic_load(&c_zero_ubo), (unsigned long long)atomic_load(&c_zero_ssbo), (unsigned long long)atomic_load(&c_unaligned), (unsigned long long)atomic_load(&c_ssbo_how[0]),
+        (unsigned long long)atomic_load(&c_ssbo_how[1]), (unsigned long long)atomic_load(&c_ssbo_how[2]), (unsigned long long)atomic_load(&c_ssbo_how[3]), (unsigned long long)atomic_load(&c_drv0),
+        (unsigned long long)atomic_load(&c_ubo_cut), (unsigned long long)atomic_load(&c_ring_chunks), (unsigned long long)atomic_load(&c_ring_fail), (unsigned long long)atomic_load(&c_wait),
+        atomic_load(&c_wait_ns) / 1e6, (unsigned long long)atomic_load(&c_vp_default), (unsigned long long)atomic_load(&c_sc_clamped), (unsigned long long)atomic_load(&c_state_obj),
+        (unsigned long long)atomic_load(&c_vtx_state), (unsigned long long)atomic_load(&c_dyn_calls), (unsigned long long)atomic_load(&c_depth_bounds), (unsigned long long)atomic_load(&c_restart_index),
+        (unsigned long long)atomic_load(&c_old_calls));
+    char sp[400] = "the SPIR-V door absent";
+    if (etr_vkn_spv_report) etr_vkn_spv_report(sp, sizeof sp);
+    uint64_t fl = 0; for (int w = 1; w < GW_N; w++) fl += atomic_load(&c_gwhy[w]);
+    LOG("[vkn] draw programs: set %llu, queued %llu (lost %llu): graphics ready %llu, compute (not ours) %llu, failed %llu (missing %llu, bad %llu, source %llu, array %llu, 3D pool %llu, "
+        "heaps %llu, SPIR-V %llu, module %llu, layout %llu, no keys %llu, too many %llu); rewritten modules %llu; build %.0f ms; program map full %llu; dynamic limits %u / %u; rewrites: %s",
+        (unsigned long long)atomic_load(&c_progs), (unsigned long long)atomic_load(&c_queued), (unsigned long long)atomic_load(&c_qlost), (unsigned long long)atomic_load(&c_ready),
+        (unsigned long long)atomic_load(&c_notgfx), (unsigned long long)fl, (unsigned long long)atomic_load(&c_gwhy[GW_MISSING]), (unsigned long long)atomic_load(&c_gwhy[GW_BADHDR]),
+        (unsigned long long)atomic_load(&c_gwhy[GW_SOURCE]), (unsigned long long)atomic_load(&c_gwhy[GW_COUNT]), (unsigned long long)atomic_load(&c_gwhy[GW_POOL3D]),
+        (unsigned long long)atomic_load(&c_gwhy[GW_POOLS]), (unsigned long long)atomic_load(&c_gwhy[GW_SPV]), (unsigned long long)atomic_load(&c_gwhy[GW_MODULE]),
+        (unsigned long long)atomic_load(&c_gwhy[GW_LAYOUT]), (unsigned long long)atomic_load(&c_gwhy[GW_NOKEYS]), (unsigned long long)atomic_load(&c_gwhy[GW_TOOMANY]),
+        (unsigned long long)atomic_load(&c_spv_rw), atomic_load(&c_build_ns) / 1e6, (unsigned long long)atomic_load(&c_pm_full), g_dyn_ubo, g_dyn_ssbo, sp);
+    last_d = d; last_k = k; last_drop = dropped;
+}
+static int env_int(const char *n, int d) { const char *e = getenv(n); return e && *e ? (int)strtol(e, NULL, 0) : d; }
+void etr_vkn_draw_install(const void *main_base, uint64_t main_size) {
+    (void)main_size; (void)unused_fns;
+    if (g_on || etr_vkn_mode() != VKN_NATIVE) return;
+    g_base = main_base;
+    if (env_int("DM_VK_NATIVE_DRAW", 1) == 0) { LOG(RED "[vkn] draw: DM_VK_NATIVE_DRAW=0: package 2.3 off - nothing is drawn (the draw entries stay on the HLE)"); return; }
+    g_cost = env_int("DM_VK_NATIVE_COST", 0x3f) & 0x3f;
+    { const char *e = getenv("DM_GFX_UBO_SSBO_CAP"); if (e && *e) { const uint64_t v = strtoull(e, NULL, 0); if (v) g_ssbo_cap = v; } }
+    int bad = 0;
+    for (int k = 0; k < NNAT; k++) bad |= etr_vkn_native(k_nat[k].name, k_nat[k].fn) != 0;
+    if (etr_vkn_alongside("nvnProgramSetShaders", (void *)w_pset, (void **)&o_pset)) { LOG(RED "[vkn] draw: the nvnProgramSetShaders wrapper could not be registered: no graphics programs (every draw dropped)"); bad = 1; }
+    pthread_t t;
+    if (pthread_create(&t, NULL, gworker, NULL)) { LOG(RED "[vkn] draw: no worker thread"); bad = 1; } else pthread_detach(t);
+    g_on = 1;
+    LOG("%s[vkn] draw (package 2.3): %d native entries (DrawElements / DrawElementsIndirect, BindVertexBuffers, UpdateUniformBuffer, the dynamic-state setters, the state binds); "
+        "graphics programs from the packs (our set layout: heaps at sets 0 / 1, the program at set 2); DM_VK_NATIVE_COST=%#x", bad ? RED : "", NNAT, g_cost);
+}
+#endif

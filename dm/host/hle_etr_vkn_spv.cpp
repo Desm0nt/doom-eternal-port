@@ -1,26 +1,194 @@
-// [ETERNAL route B] Package 2.5: the SPIR-V rewrites a compute module of the packs needs before our driver makes it a pipeline
-// (hle_etr_vkn_rec_ops.h etr_vkn_spv_compute; hle_etr_vkn_comp.c calls it on its worker thread). Today: the 32-lane-warp rewrite of the
-// translator's loader (xbg_game.cpp warp_rewrite: DM_GFX_WARP32, which the Android app sets to 1, and subgroups wider than 32 lanes -
-// Adreno's 64 / 128: the warp-aggregated appends of the clutter / grass / fluid / PPR compute shaders otherwise lose lanes 32..63).
-// The rest of the translator's chain (ldc fold, forward temps, NaN min / max: optimisations and precision of the old loader) is not
-// here: the shared load chain of the vkn path (plan 3.7, package 3.2 / the pipelines of 2.2) takes it over for every stage.
+// [ETERNAL route B] The SPIR-V rewrites a module of the packs needs before our driver makes it part of a pipeline (hle_etr_vkn_rec_ops.h
+// etr_vkn_spv_compute: package 2.5, hle_etr_vkn_comp.c's worker; etr_vkn_spv_graphics: package 2.3, hle_etr_vkn_draw.c's worker).
+// The pure rewrites are the translator's (gfx/vulkan/engine/xbg_spirv_*.cpp, linked as they are); the order, the gates and the switches
+// are those of its loader (xbg_game.cpp make_shader / xbg_game_initialize), decided here once from the same environment, marker files
+// (in the parent of the shader directory) and device facts:
+//   compute   the 32-lane-warp rewrite (DM_GFX_WARP32, which the Android app sets to 1) where subgroups are wider than 32 lanes;
+//   graphics  [2.3 26.11] lone-lane (subgroup idioms of 32-lane warps on a wider subgroup, a stage / operation the device lacks, every
+//             geometry shader with subgroup operations: DM_GFX_LONE_WIDE, DM_GFX_GSCULL_FIX & 1) -> early fragment tests for fragment
+//             shaders with stores (DM_GFX_EARLY_Z, default 1) -> position invariance (DM_GFX_INVARIANT, default 0) -> quad shuffles to
+//             fine derivatives (DM_GFX_QUAD_DERIVATIVES) -> the exact tidy-ups: NaN min / max / clamp like Maxwell (DM_GFX_NAN_MINMAX,
+//             DM_GFX_NAN_SAT), constant-buffer component fold (DM_GFX_LDC_FOLD), forwarded temporaries (DM_GFX_FORWARD_TEMPS), LDC row
+//             canonical form (DM_GFX_LDC_CANON, default 1), Trunc dropped before float -> int (DM_GFX_F2I_NOTRUNC, default 1).
+//             Adreno 740-799 keep the quad and warp32 rewrites off unless a marker file turns them on (xbg_adreno_policy.h, #141).
+//             Not here: the bindless / stage-set moves (the draw's set layout is ours: hle_etr_vkn_draw.c moves the decorations itself),
+//             the GS-cull test relaxations (DM_GFX_GSCULL_FIX bits 2..16: diagnostics), BDA (off), point-size stripping (a variant).
 #ifdef DM_GAME_ETERNAL
+#include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_map>
 #include <vector>
+#include <vulkan/vulkan.h>
+#include "../gfx/vulkan/engine/xbg_adreno_policy.h"
+#include "../gfx/vulkan/engine/xbg_spirv_ldc.h"
+#include "../gfx/vulkan/engine/xbg_spirv_lone.h"
+#include "../gfx/vulkan/engine/xbg_spirv_peep.h"
+#include "../gfx/vulkan/engine/xbg_spirv_quad.h"
+#include "../gfx/vulkan/engine/xbg_spirv_temps.h"
 #include "../gfx/vulkan/engine/xbg_spirv_warp.h"
+
+#include "../gfx/vkn/vkn.h"
+extern "C" const char *dm_vk_shader_directory(void) __attribute__((weak));
+
+namespace {
+struct cfg_t {
+    bool warp32 = false, quad = false, ldc_fold = false, fwd = false, nan = false, nan_sat = true, canon = true, f2i = true, early_z = true, invariant = false,
+         lone_wide = true;
+    int gscull = 0x61; uint32_t sg_size = 32, sg_stages = 0, sg_ops = 0; bool ready = false;
+};
+cfg_t g_cfg; std::mutex g_mu; std::atomic<bool> g_ready{false};
+bool marker(const std::string &base, const char *name, int *c) {
+    if (base.empty()) return false;
+    FILE *q = fopen((base + name).c_str(), "rb"); if (!q) return false;
+    *c = fgetc(q); fclose(q); return true;
+}
+void init() {
+    cfg_t c;
+    std::string base; if (dm_vk_shader_directory && dm_vk_shader_directory()) { base = dm_vk_shader_directory(); const size_t cut = base.find_last_of('/'); base = cut == std::string::npos ? std::string() : base.substr(0, cut); }
+    const vkn_dev *d = vkn_device();
+    bool fault = false;
+    if (d) {
+        fault = xbg_adreno_rewrites_fault(d->props.vendorID, d->props.deviceName);
+        VkPhysicalDeviceSubgroupProperties sg; memset(&sg, 0, sizeof sg); sg.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+        VkPhysicalDeviceProperties2 p2; memset(&p2, 0, sizeof p2); p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2; p2.pNext = &sg;
+        vkGetPhysicalDeviceProperties2(d->phys, &p2);
+        c.sg_size = sg.subgroupSize ? sg.subgroupSize : 32; c.sg_stages = sg.supportedStages; c.sg_ops = sg.supportedOperations;
+    }
+    int m = 0; bool have;
+    have = marker(base, "/gfx-quad-derivatives", &m); c.quad = xbg_adreno_rewrite_option(have, m, getenv("DM_GFX_QUAD_DERIVATIVES"), fault);
+    have = marker(base, "/gfx-warp32", &m); c.warp32 = xbg_adreno_rewrite_option(have, m, getenv("DM_GFX_WARP32"), fault);
+    auto off = [&](const char *mk, const char *env) { int k = 0; if (marker(base, mk, &k)) return k != '0'; const char *e = getenv(env); return e ? atoi(e) != 0 : false; };
+    auto on = [&](const char *mk, const char *env) { int k = 0; if (marker(base, mk, &k)) return k != '0'; const char *e = getenv(env); return e ? atoi(e) != 0 : true; };
+    c.ldc_fold = off("/gfx-ldc-fold", "DM_GFX_LDC_FOLD"); c.fwd = off("/gfx-forward-temps", "DM_GFX_FORWARD_TEMPS"); c.nan = off("/gfx-nan-minmax", "DM_GFX_NAN_MINMAX");
+    c.canon = on("/gfx-ldc-canon", "DM_GFX_LDC_CANON"); c.f2i = on("/gfx-f2i-notrunc", "DM_GFX_F2I_NOTRUNC");
+    { const char *e = getenv("DM_GFX_NAN_SAT"); c.nan_sat = e ? atoi(e) != 0 : true; }
+    { const char *e = getenv("DM_GFX_EARLY_Z"); c.early_z = e ? atoi(e) != 0 : true; }
+    { const char *e = getenv("DM_GFX_INVARIANT"); c.invariant = e ? atoi(e) != 0 : false; }
+    { const char *e = getenv("DM_GFX_LONE_WIDE"); c.lone_wide = !(e && *e == '0'); }
+    { const char *e = getenv("DM_GFX_GSCULL_FIX"); c.gscull = e ? int(strtol(e, nullptr, 0)) : 0x61; }
+    c.ready = d != nullptr;
+    g_cfg = c;
+}
+// decided once the device exists (before: the environment's defaults, decided again at the next call)
+const cfg_t &cfg() {
+    if (g_ready.load(std::memory_order_acquire)) return g_cfg;
+    std::lock_guard<std::mutex> l(g_mu);
+    if (!g_ready.load(std::memory_order_relaxed)) { init(); if (g_cfg.ready) g_ready.store(true, std::memory_order_release); }
+    return g_cfg;
+}
+
+// xbg_game.cpp nan_minmax_swap: GLSL.std.450 FMin / FMax / FClamp -> NMin / NMax / NClamp (FClamp(x, 0, 1) kept with nan_sat)
+size_t nan_swap(std::vector<uint32_t> &w, bool sat) {
+    uint32_t glsl = 0; size_t k = 0; std::unordered_map<uint32_t, uint32_t> fconst;
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t op = w[i] & 0xffffu, n = w[i] >> 16; if (!n || i + n > w.size()) break;
+        if (sat && op == 43 && n == 4) fconst[w[i + 2]] = w[i + 3];
+        if (op == 11 && n >= 5 && !memcmp(&w[i + 2], "GLSL.std.450", 13)) glsl = w[i + 1];
+        else if (op == 12 && n >= 5 && glsl && w[i + 3] == glsl) {
+            uint32_t &e = w[i + 4];
+            if (e == 43 && sat && n >= 8) { auto lo = fconst.find(w[i + 6]), hi = fconst.find(w[i + 7]); if (lo != fconst.end() && hi != fconst.end() && lo->second == 0u && hi->second == 0x3f800000u) { i += n; continue; } }
+            if (e == 37) { e = 79; ++k; } else if (e == 40) { e = 80; ++k; } else if (e == 43) { e = 81; ++k; }
+        }
+        i += n;
+    }
+    return k;
+}
+// xbg_game.cpp early_tests_rewrite: EarlyFragmentTests for a fragment shader with stores, no discard / demote / FragDepth
+bool early_tests(std::vector<uint32_t> &w) {
+    bool effects = false, blocked = false, has_mode = false; uint32_t entry = 0; size_t insert = 0;
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t n = w[i] >> 16, op = w[i] & 65535; if (!n || i + n > w.size()) return false;
+        if (op == 15 && n >= 3 && !entry) { entry = w[i + 2]; insert = i + n; }
+        else if (op == 16 && n >= 3) { insert = i + n; if (w[i + 2] == 9) has_mode = true; if (w[i + 2] == 12 || w[i + 2] == 14 || w[i + 2] == 15) blocked = true; }
+        else if (op == 71 && n >= 4 && w[i + 2] == 11 && w[i + 3] == 22) blocked = true;
+        else if (op == 252 || op == 4416 || op == 5380) blocked = true;
+        else if (op == 99 || (op >= 227 && op <= 242)) effects = true;
+        i += n;
+    }
+    if (!entry || !insert || has_mode || blocked || !effects) return false;
+    const uint32_t ins[3] = {(3u << 16) | 16u, entry, 9u}; w.insert(w.begin() + ptrdiff_t(insert), ins, ins + 3);
+    return true;
+}
+// xbg_game.cpp invariant_rewrite: Invariant on Position, NoContraction on float arithmetic (vertex pipeline)
+bool invariant(std::vector<uint32_t> &w) {
+    std::vector<uint32_t> add; size_t insert = 0;
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t n = w[i] >> 16, op = w[i] & 65535; if (!n || i + n > w.size()) return false;
+        if (op == 71 || op == 72) {
+            insert = i + n;
+            if (op == 71 && n >= 4 && w[i + 2] == 11 && w[i + 3] == 0) { add.push_back((3u << 16) | 71u); add.push_back(w[i + 1]); add.push_back(18u); }
+            if (op == 72 && n >= 5 && w[i + 3] == 11 && w[i + 4] == 0) { add.push_back((4u << 16) | 72u); add.push_back(w[i + 1]); add.push_back(w[i + 2]); add.push_back(18u); }
+        } else if (op == 127 || op == 129 || op == 131 || op == 133 || op == 136 || op == 141 || op == 142 || op == 143 || op == 144 || op == 145 || op == 146 || op == 148) {
+            if (n >= 3) { add.push_back((3u << 16) | 71u); add.push_back(w[i + 2]); add.push_back(42u); }
+        } else if (op == 12 && n >= 5 && w[i + 4] == 50) { add.push_back((3u << 16) | 71u); add.push_back(w[i + 2]); add.push_back(42u); }
+        i += n;
+    }
+    if (!insert || add.empty()) return false;
+    w.insert(w.begin() + ptrdiff_t(insert), add.begin(), add.end());
+    return true;
+}
+// xbg_game.cpp lone_rewrite's gate for a graphics stage (translator numbering 0 VS .. 4 FS = the VkShaderStageFlags bit)
+bool lone_needed(const std::vector<uint32_t> &w, uint32_t stage, const cfg_t &c) {
+    bool ops = false; uint32_t groups = 0;
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t n = w[i] >> 16, op = w[i] & 65535; if (!n || i + n > w.size()) return false;
+        if (op >= 333 && op <= 366) ops = true;
+        if (op == 17 && n >= 2 && w[i + 1] >= 61 && w[i + 1] <= 66) groups |= 1u << (w[i + 1] - 61);
+        i += n;
+    }
+    if (!ops && !groups) return false;
+    const bool gs_warp = stage == 3 && (c.gscull & 1), wide = c.lone_wide && c.sg_size > 32;
+    return gs_warp || wide || !(c.sg_stages & (1u << stage)) || (c.sg_ops & groups) != groups;
+}
+uint32_t *give(const std::vector<uint32_t> &v) {
+    uint32_t *p = static_cast<uint32_t *>(malloc(v.size() * 4)); if (p) memcpy(p, v.data(), v.size() * 4); return p;
+}
+}   // namespace
 
 extern "C" size_t etr_vkn_spv_compute(const uint32_t *w, size_t n, uint32_t subgroup_size, uint32_t **out) {
     *out = nullptr;
-    static const bool warp32 = [] { const char *e = getenv("DM_GFX_WARP32"); return e && *e == '1'; }();
+    const bool warp32 = cfg().warp32;   // [2.3] the translator's policy (marker, Adreno 740-799 off, DM_GFX_WARP32)
     if (!warp32 || subgroup_size <= 32 || !w || n < 5) return 0;
     std::vector<uint32_t> o;
     if (!xbg_spirv_warp32(w, n, subgroup_size, o) || o.empty()) return 0;
-    uint32_t *p = static_cast<uint32_t *>(malloc(o.size() * 4));
+    uint32_t *p = give(o);
     if (!p) return 0;
-    memcpy(p, o.data(), o.size() * 4);
     *out = p;
     return o.size();
+}
+
+// [2.3 26.11] applied: bits 1 lone-lane, 2 early tests, 4 invariant, 8 quad, 16 NaN, 32 ldc fold, 64 forwarded temps, 128 ldc canon,
+// 256 f2i. 0 = unchanged (*out NULL), n = *out (malloc'ed) holds the n rewritten words.
+extern "C" size_t etr_vkn_spv_graphics(const uint32_t *w, size_t n, uint32_t stage, uint32_t *applied, uint32_t **out) {
+    *out = nullptr; if (applied) *applied = 0;
+    if (!w || n < 5 || stage > 4) return 0;
+    const cfg_t &c = cfg();
+    std::vector<uint32_t> words(w, w + n), o; uint32_t a = 0;
+    if (lone_needed(words, stage, c)) { o.clear(); if (xbg_spirv_lone_lane(words.data(), words.size(), o)) { words.swap(o); a |= 1; } }
+    if (stage == 4 && c.early_z && early_tests(words)) a |= 2;
+    if (stage <= 3 && c.invariant && invariant(words)) a |= 4;
+    if (stage == 4 && c.quad) { o.clear(); if (xbg_spirv_quad_derivatives(words.data(), words.size(), o)) { words.swap(o); a |= 8; } }
+    if (c.nan && nan_swap(words, c.nan_sat)) a |= 16;
+    if (c.ldc_fold) { o.clear(); if (xbg_spirv_ldc_fold(words.data(), words.size(), o)) { words.swap(o); a |= 32; } }
+    if (c.fwd) { o.clear(); if (xbg_spirv_forward_temps(words.data(), words.size(), o)) { words.swap(o); a |= 64; } }
+    if (c.canon) { o.clear(); size_t m = 0; if (xbg_spirv_ldc_canon(words.data(), words.size(), o, &m)) { words.swap(o); a |= 128; } }
+    if (c.f2i) { o.clear(); if (xbg_spirv_f2i_notrunc(words.data(), words.size(), o)) { words.swap(o); a |= 256; } }
+    if (applied) *applied = a;
+    if (!a) return 0;
+    uint32_t *p = give(words); if (!p) return 0;
+    *out = p;
+    return words.size();
+}
+// One line for the draw census: the switches as decided.
+extern "C" int etr_vkn_spv_report(char *b, size_t n) {
+    const cfg_t &c = cfg();
+    return snprintf(b, n, "lone-wide %d (subgroup %u, stages %#x, ops %#x), early-z %d, invariant %d, quad %d, warp32 %d, NaN %d (sat %d), ldc fold %d, forward temps %d, ldc canon %d, f2i %d",
+                    int(c.lone_wide), c.sg_size, c.sg_stages, c.sg_ops, int(c.early_z), int(c.invariant), int(c.quad), int(c.warp32), int(c.nan), int(c.nan_sat), int(c.ldc_fold), int(c.fwd),
+                    int(c.canon), int(c.f2i));
 }
 #endif

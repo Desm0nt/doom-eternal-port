@@ -38,10 +38,39 @@
 #include "hle_etr_vkn_state.h"
 #include "hle_etr_vkn_tex.h"
 #include "hle_etr_vkn_rec.h"   // [2.1] packages 2.1 / 2.4 (DM_VK_NATIVE=1)
+#include "hle_etr_vkn_draw.h"  // [2.3] package 2.3 (DM_VK_NATIVE=1)
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 static int g_mode;   // written once by etr_vkn_boot, before any other thread exists
 int etr_vkn_mode(void) { return g_mode; }
+
+// [2.7 26.11] The old layers off at DM_VK_NATIVE=1 (plan 3.10: the decision before every reader of a switch - the DOS2 lesson). At =1
+// the translator translates nothing (no submit reaches it), but some of its parts start on their own at its initialisation and work
+// for nothing: the warm-up threads build the OLD path's pipelines from their list and prebuild its shaders, the ahead-of-time shader
+// threads prepare the old path's modules for every program the game creates (xbg_game.cpp warm::start, xbg_game_program_hint), and
+// the shader-reuse copies keep their SPIR-V. These switches are forced here, in etr_vkn_boot - host_preload's first call, after the
+// front end's defaults (jni_android.c nativeStart: its setenv(.., 0) defaults and the env file come first) and before flags_init,
+// the Vulkan device and xbg_game_initialize. Switches that shape the Vulkan device (descriptor indexing, bindless heap, conditional
+// rendering, BDA, descriptor buffer) are NOT touched: our heaps and package 2.6 need the device as the presenter makes it.
+// DM_VK_NATIVE_OLD_OFF=0 keeps every switch as it is (a bisect).
+static const struct { const char *name, *value, *what; } k_old_off[] = {
+    {"DM_GFX_NO_WARM", "1", "warm-up builds of the old path's pipelines"}, {"DM_GFX_WARM_SHADERS", "0", "warm-up prebuilt shaders"},
+    {"DM_GFX_WARM_COMPUTE", "0", "warm-up compute pipelines"}, {"DM_GFX_WARM_ALL_CS", "0", "every compute pipeline ahead"},
+    {"DM_GFX_PREP_SHADERS", "0", "ahead-of-time shaders of every program"}, {"DM_GFX_SHADER_REUSE", "0", "the warm-up's kept SPIR-V"},
+    {"DM_GFX_NREC", "0", "NREC (frozen behind =0)"},
+};
+int etr_vkn_old_layers_off(char *log, size_t n);
+int etr_vkn_old_layers_off(char *log, size_t n) {
+    int changed = 0, o = 0;
+    if (log && n) log[0] = 0;
+    for (unsigned k = 0; k < sizeof k_old_off / sizeof *k_old_off; k++) {
+        const char *e = getenv(k_old_off[k].name);
+        if (e && !strcmp(e, k_old_off[k].value)) continue;
+        if (log && o < (int)n - 80) o += snprintf(log + o, n - (size_t)o, "%s%s=%s (was %s)", o ? ", " : "", k_old_off[k].name, k_old_off[k].value, e ? e : "unset");
+        setenv(k_old_off[k].name, k_old_off[k].value, 1); changed++;
+    }
+    return changed;
+}
 
 void etr_vkn_boot(void) {
     static int done; if (done) return; done = 1;
@@ -50,7 +79,12 @@ void etr_vkn_boot(void) {
     vkn_set_mode(g_mode);
     if (why) LOG(RED "[vkn] DM_VK_NATIVE=%s refused: %s; running DM_VK_NATIVE=0 (the old path)", e, why);
     else if (g_mode == VKN_ALONGSIDE) LOG("[vkn] DM_VK_NATIVE=2: route B alongside the old path (the old path draws; our driver only sets up and counts)");
-    else if (g_mode == VKN_NATIVE) LOG("[vkn] DM_VK_NATIVE=1: our driver records, submits and presents the frames on the game's threads (stage 2: until package 2.3 lands nothing is drawn - the frames are black); the old path translates nothing");   // [2.1 25.11]
+    else if (g_mode == VKN_NATIVE) {
+        LOG("[vkn] DM_VK_NATIVE=1: our driver records, submits and presents the frames on the game's threads and draws them (package 2.3); the old path translates nothing");   // [2.1 25.11] [2.3 26.11]
+        const char *oo = getenv("DM_VK_NATIVE_OLD_OFF");
+        if (oo && !strcmp(oo, "0")) LOG("[vkn] DM_VK_NATIVE_OLD_OFF=0: the old path's own threads keep their switches (warm-up, ahead-of-time shaders)");
+        else { char b[700]; const int n = etr_vkn_old_layers_off(b, sizeof b); LOG("[vkn] old layers off (2.7): %d switch%s forced%s%s", n, n == 1 ? "" : "es", n ? ": " : " (all were off already)", n ? b : ""); }   // [2.7 26.11]
+    }
 }
 
 // ---- the entry table ----
@@ -159,7 +193,7 @@ static void *census_thread(void *arg) {
         etr_vkn_pool_census();   // [1.3] a line when the pools changed (DM_VK_NATIVE_POOL != 0)
         etr_vkn_cmd_census();   // package 1.4: contexts, entries, threads, compute -> context, draws (every 10 s)
         etr_vkn_tex_census(); etr_vkn_create_census();   // package 1.5: textures, heap, signals, TEXSIG; samplers, modules, GPU waits
-        if (g_mode == VKN_NATIVE) { etr_vkn_frame_census(); etr_vkn_pass_census(); }   // [2.1 / 2.4]
+        if (g_mode == VKN_NATIVE) { etr_vkn_frame_census(); etr_vkn_pass_census(); etr_vkn_draw_census(); }   // [2.1 / 2.4] [2.3]
         etr_vkn_state_census();   // [2.2] pipelines: draws, binds, passes, keys; PIPECHECK=2: the old path's pipeline, the hooks' C twins
         const uint32_t used = atomic_load(&g_used_resolved), unused = atomic_load(&g_unused_resolved);
         if (used + unused == last) continue;   // the loader resolves everything once at device init: a line when the picture changes
@@ -194,6 +228,7 @@ void etr_vkn_after_load(void) {
     etr_vkn_tex_install(m->base, m->size, m->text_end); etr_vkn_create_install(m->base, m->size, m->text_end);   // package 1.5 (hle_etr_vkn_tex.c / _create.c); [2.1] mode 1 too
     if (g_mode == VKN_NATIVE) { etr_vkn_frame_install(m->base, m->size); etr_vkn_pass_install(); }   // [2.1 / 2.4] the native entries (hle_etr_vkn_frame.c / _pass.c)
     etr_vkn_state_install(m->base, m->size, m->text_end);   // [2.2] hle_etr_vkn_state.c: DM_VK_NATIVE_PIPECHECK / _STATE, the six state wrappers
+    if (g_mode == VKN_NATIVE) etr_vkn_draw_install(m->base, m->size);   // [2.3] hle_etr_vkn_draw.c: the draws, vertex buffers, 16-byte blocks, setters
     LOG("[vkn] entry table: %d entries main calls (%d call sites in %d functions), %d names its loader resolves; native functions registered: none yet (package 1.2: skeleton)",
         N_ENT, ETR_VKN_SITES, ETR_VKN_FUNCS, ETR_VKN_RESOLVED);
     pthread_t t;

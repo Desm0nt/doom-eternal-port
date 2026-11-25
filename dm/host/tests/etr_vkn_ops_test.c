@@ -396,13 +396,13 @@ static void test_native(void) {
     NAT("nvnCommandBufferDispatchCompute", f_disp)(c2, 1, 1, 1);
     CHECK_EQ(count_ops(cb2, MK_E_DISPATCH), 1); CHECK_EQ(etr_vkn_comp_stat("zero_ubo"), z0 + 1); CHECK_EQ(etr_vkn_comp_stat("ssbo_none"), 1);
     CHECK(etr_vkn_ops_state(2)->ub[5][0].addr == A(0x1000) && etr_vkn_ops_state(8)->ub[5][0].addr == 0);
-    // the bindless program: the heap sets at 1 and 2 (the shared mock binds set 0 only: one complaint expected)
-    //  (on a scratch recording of context 8 that is never submitted: the mock's validator models set 0 only)
+    // the bindless program: the heap sets at 1 and 2 ([2.3 26.11] the shared mock models sets 0..3 now: no complaint)
+    //  (on a scratch recording of context 8 that is never submitted)
     const int e0 = mk_errors;
     const VkCommandBuffer keep = g_rec[1].cb; g_rec[1].cb = new_cb(); const VkCommandBuffer scratch = g_rec[1].cb;
     NAT("nvnCommandBufferBindProgram", f_prog)(c2, g_prog[1], NVN_SHADER_STAGE_COMPUTE_BIT);
     NAT("nvnCommandBufferDispatchCompute", f_disp)(c2, 1, 1, 1);
-    CHECK_EQ(count_ops(scratch, MK_E_DISPATCH), 1); CHECK_EQ(count_ops(scratch, MK_E_BIND_SETS), 2); CHECK_EQ(mk_errors, e0 + 1); mk_errors = e0;
+    CHECK_EQ(count_ops(scratch, MK_E_DISPATCH), 1); CHECK_EQ(count_ops(scratch, MK_E_BIND_SETS), 2); CHECK_EQ(mk_errors, e0); mk_errors = e0;
     const mk_ev *hb = last_op(scratch, MK_E_BIND_SETS); CHECK(hb && hb->u[1] == 1 && hb->u[2] == 2 && hb->a[1] == MK_H(vkn_heap_set(g_th)));
     g_rec[1].cb = keep;
     // the end of the frame: the host barrier, then the journal must be legal
