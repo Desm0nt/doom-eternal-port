@@ -1,0 +1,1752 @@
+// [DOS2] VK-NATIVE stage 2 host test: the mock of everything dm/gfx/vkn/*.c reaches outside itself (included ONCE, by
+// vkn_stage2_test.c). See that file's header for the build line.
+//   - the Vulkan entry points the five vkn files call: fake non-null handles from one registry (kind, live, the create info copied),
+//     counters of creates / destroys per kind, double / foreign destroys counted as mock errors; vkMapMemory hands out calloc'ed
+//     memory of host-visible types; memory requirements echo the buffer size; format properties configurable (BC sampled or not,
+//     3-component formats, D24 attachments, 3-component vertex formats); command buffers record barriers, buffer -> image copies
+//     (with a pointer to the staged bytes) and image copies into logs the test reads; vkQueueSubmit checks the queue lock;
+//   - the front end's doors: dm_vk_handles (a device can be switched off), dm_present_queue_lock / unlock (depth counted);
+//   - the shader loader mode 1 uses (vkn_shlib.h, the backend's shader library: vkn_shlib_on = 1, vkn_shlib_shader = synthetic bundles
+//     registered by the test with an optional gate that holds the worker inside the call, the alpha / retype variant getters logged
+//     with their thread) and the pure helpers (xbg_game_internal.h / xbg_vulkan.h): xbg_shader_program_key (the key is the first 16
+//     characters of the control section; '!' = no key), xbg_support_defaults.
+// Stage 3 additions (used by vkn_stage3_test.c; stage 2 does not turn them on):
+//   - one ordered command log of every vkCmd* call, command buffer begin / end, submit and the presenter's doors (mk_ev: call + the key
+//     arguments, the queue-lock depth at the call), with the command buffer of each entry;
+//   - fences signal at the submit (default) or, with mk_fence_hold, stay pending until a wait (the GPU finishes, in queue order, when
+//     somebody waits; mk_fence_stuck: a wait times out); a command buffer is "in flight" while its submission's fence is pending, and
+//     destroying an object a pending submission uses, or resetting / re-beginning a pending buffer, is a mock error;
+//   - descriptor pools / sets with their writes, query pools with timestamps, failure injection for begin / end / submit / set allocation;
+//   - mk_validate_on: a validator replays each command buffer's log at its submit, in submission order (= GPU order): per-image layout
+//     tracking (every image starts UNDEFINED), render pass begin / end pairing, commands legal inside / outside a pass, attachment and
+//     descriptor layouts, feedback (an image sampled while it is an attachment of the pass), pipeline / pass compatibility, set /
+//     pipeline layout match, dynamic offset count and range, bound vertex / index buffers, viewport / scissor inside the render area;
+//   - [stage 5.1 A5] mk_depth_on: a depth CONTENT model of D16 images executed by that replay (clears, load ops, clear rectangles,
+//     copies, image -> buffer copies, draws with a content-derived z and rectangle: see "the depth content model" below).
+//   - [stage 5.5] mk_jr_on: a canonical journal of every submission (the recording thread's test, vkn_stage3_test.c test_rt): one hash
+//     per submitted command buffer over its commands in order, with the vertex / index buffer binds replaced by the BYTES each draw
+//     reads (hashed when the draw is recorded: where an arena block lies and how the draw-cost folds split offsets between bind and draw
+//     may differ between the modes, what the GPU reads may not); timestamps left out; the log restarts after a submission when nothing
+//     records (long runs).
+#ifndef VKN_MOCK_VK_H
+#define VKN_MOCK_VK_H
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <vulkan/vulkan.h>
+#include "../xbg_game.h"
+
+// ---------------------------------------------------------------- registry
+enum { MK_BUFFER, MK_MEMORY, MK_IMAGE, MK_VIEW, MK_SAMPLER, MK_DSL, MK_PL, MK_RP, MK_FB, MK_PIPE, MK_PCACHE, MK_POOL, MK_CB, MK_FENCE,
+       MK_DPOOL, MK_DSET, MK_QPOOL, MK_SMOD, MK_KINDS };
+static const char *const mk_kind_name[MK_KINDS] = {"buffer", "memory", "image", "view", "sampler", "set layout", "pipeline layout", "render pass",
+                                                   "framebuffer", "pipeline", "pipeline cache", "command pool", "command buffer", "fence",
+                                                   "descriptor pool", "descriptor set", "query pool", "shader module"};
+#define MK_U __attribute__((unused))
+typedef struct mk_dw {   // one written descriptor (stage 3)
+    uint32_t binding, elem; VkDescriptorType type;
+    VkImageView view; VkSampler smp; VkImageLayout layout;
+    VkBuffer buf; VkDeviceSize off, range;
+} mk_dw;
+enum { MK_DW_MAX = 128 };
+enum { MK_MAX_OBJ = 1 << 16 };
+#define MK_BASE 0x7a0000000ull
+#define MK_STEP 0x10ull
+
+typedef struct mk_rp {   // a render pass create info, deep
+    uint32_t natt; VkAttachmentDescription att[12];
+    uint32_t ncolor; VkAttachmentReference color[8]; int has_depth; VkAttachmentReference depth;   // the subpass a validator looks at (subpass 0 of the object)
+    // [P10] every subpass (a one-subpass pass: sub[0] = the fields above)
+    uint32_t nsub; struct { uint32_t ncolor; VkAttachmentReference color[8]; int has_depth; VkAttachmentReference depth; uint32_t ninput; VkAttachmentReference input[16]; } sub[6];
+    uint32_t ndep; VkSubpassDependency dep[4];
+} mk_rp;
+typedef struct mk_gp {   // a graphics pipeline create info, deep
+    uint32_t nst; VkShaderStageFlagBits stage[2]; VkShaderModule module[2]; char entry[2][8];
+    uint32_t nbind; VkVertexInputBindingDescription bind[8]; uint32_t nattr; VkVertexInputAttributeDescription attr[32];
+    VkPrimitiveTopology topo; VkBool32 restart;
+    uint32_t nvp, nsc;
+    VkPipelineRasterizationStateCreateInfo rs; VkSampleCountFlagBits samples;
+    int has_ds; VkPipelineDepthStencilStateCreateInfo ds;
+    uint32_t natt; VkPipelineColorBlendAttachmentState att[8];
+    uint32_t ndyn; VkDynamicState dyn[8];
+    VkPipelineLayout layout; VkRenderPass pass; uint32_t subpass; VkPipelineCache cache;
+} mk_gp;
+typedef struct mk_obj {
+    int kind, live;
+    uint64_t kser;                             // [rt P6] the object's number among the objects of its kind (the journal names objects by it)
+    uint64_t size; uint32_t mem_type, usage;   // buffer: size, usage; memory: size, type
+    void *cpu;                                 // memory: host backing (host-visible types); buffer: the bound memory's backing
+    uint64_t bound;                            // buffer / image: memory handle bound
+    int mapped;
+    VkImageCreateInfo ici; VkImageViewCreateInfo vci; VkSamplerCreateInfo sci;
+    uint32_t nb; VkDescriptorSetLayoutBinding b[64];              // set layout
+    uint32_t nset; VkDescriptorSetLayout set0;                    // pipeline layout
+    mk_rp rp;
+    VkRenderPass fb_pass; uint32_t fb_n, fb_w, fb_h, fb_layers; VkImageView fb_view[12];
+    int compute; mk_gp gp; VkShaderModule cs_module; VkPipelineLayout cs_layout;
+    int cb_state; uint32_t pool_family;                           // command buffer: 0 initial, 1 recording, 2 executable
+    int signaled;                                                 // fence
+    // stage 3
+    VkImageLayout gpu_layout;                                     // image: layout as the GPU executes the submissions (validator)
+    uint64_t ev_first; int began;                                 // command buffer: log sequence number of its last begin
+    uint64_t inh_rp; uint32_t inh_sub, inh_flags; int inh;        // [P10 fix 3] command buffer: the begin's flags and inheritance (render pass, subpass)
+    uint64_t pend_seq;                                            // command buffer / fence: submission sequence while in flight (0 = not)
+    uint64_t *uses; uint32_t nuses, capuses;                      // command buffer: objects its last submitted recording uses
+    uint32_t max_sets, nsets;                                     // descriptor pool
+    VkDescriptorSetLayout set_layout; uint64_t dpool; mk_dw *dw; uint32_t ndw;   // descriptor set
+    uint64_t qv[64];                                              // query pool: values
+    // [stage 4: queries] occlusion pools: samples and state per query (0 undefined, 1 reset, 2 active, 3 available)
+    int qocclusion; uint32_t *qocc; uint8_t *qst;
+    uint16_t *dpx;                                                // [stage 5.1 A5] D16 image: the depth model's texels (mk_depth_on)
+} mk_obj;
+
+static pthread_mutex_t mk_mu = PTHREAD_MUTEX_INITIALIZER;
+static mk_obj *mk_obj_tab[MK_MAX_OBJ]; static uint32_t mk_nobj;
+static uint64_t mk_created[MK_KINDS], mk_destroyed[MK_KINDS];
+static int mk_errors;
+static void mk_err(const char *fmt, ...) {
+    va_list ap; va_start(ap, fmt); printf("MOCK ERROR: "); vprintf(fmt, ap); printf("\n"); va_end(ap);
+    __atomic_add_fetch(&mk_errors, 1, __ATOMIC_RELAXED);
+}
+static uint64_t mk_new(int kind, mk_obj **out) {   // under mk_mu
+    if (mk_nobj >= MK_MAX_OBJ) { mk_err("registry full"); *out = NULL; return 0; }
+    mk_obj *o = (mk_obj *)calloc(1, sizeof *o);
+    o->kind = kind; o->live = 1; o->kser = mk_created[kind];
+    mk_obj_tab[mk_nobj] = o; mk_created[kind]++;
+    *out = o;
+    return MK_BASE + MK_STEP * mk_nobj++;
+}
+static mk_obj *mk_find(uint64_t h, int kind) {   // under mk_mu; NULL for a handle that is not a live object of this kind
+    if (h < MK_BASE || (h - MK_BASE) % MK_STEP) return NULL;
+    const uint64_t i = (h - MK_BASE) / MK_STEP;
+    if (i >= mk_nobj) return NULL;
+    mk_obj *o = mk_obj_tab[i];
+    return o->kind == kind && o->live ? o : NULL;
+}
+static mk_obj *mk_any(uint64_t h) {   // under mk_mu; dead ones too
+    if (h < MK_BASE || (h - MK_BASE) % MK_STEP) return NULL;
+    const uint64_t i = (h - MK_BASE) / MK_STEP;
+    return i < mk_nobj ? mk_obj_tab[i] : NULL;
+}
+// ---------------------------------------------------------------- stage 3: the command log
+enum { MK_E_BEGIN_CB = 1, MK_E_END_CB, MK_E_SUBMIT, MK_E_PRESENT, MK_E_PRESENT_WAIT, MK_E_BARRIER, MK_E_COPY_BUF_IMG, MK_E_COPY_IMG, MK_E_BLIT_IMG,
+       MK_E_CLEAR_COLOR_IMG, MK_E_CLEAR_DS_IMG, MK_E_BEGIN_RP, MK_E_END_RP, MK_E_CLEAR_ATT, MK_E_BIND_PIPE, MK_E_BIND_SETS, MK_E_BIND_VB,
+       MK_E_BIND_IB, MK_E_VIEWPORT, MK_E_SCISSOR, MK_E_DRAW, MK_E_DRAW_IDX, MK_E_DISPATCH, MK_E_RESET_QP, MK_E_TIMESTAMP, MK_E_WAIT,
+       MK_E_BEGIN_Q, MK_E_END_Q, MK_E_COPY_Q, MK_E_BEGIN_COND, MK_E_END_COND,   // [stage 4: queries]
+       MK_E_COPY_BUF, MK_E_PUSH,                                                 // [stage 4: GPU BC route] buffer copies, push constants
+       MK_E_COPY_IMG_BUF,                                                        // [stage 5.1 A5] image -> buffer copies (logged with mk_depth_on only)
+       MK_E_NEXT_SUBPASS, MK_E_EXECUTE,                                          // [P10] a[0] of EXECUTE: one secondary buffer (an entry each)
+       MK_E_N };
+static const char *const mk_ev_name[MK_E_N] MK_U = {"?", "begin", "end", "submit", "present", "present-wait", "barrier", "copy-buf-img", "copy-img",
+    "blit", "clear-color-img", "clear-ds-img", "begin-rp", "end-rp", "clear-att", "bind-pipe", "bind-sets", "bind-vb", "bind-ib", "viewport",
+    "scissor", "draw", "draw-idx", "dispatch", "reset-qp", "timestamp", "fence-wait",
+    "begin-query", "end-query", "copy-query", "begin-cond", "end-cond",   // [stage 4: queries]
+    "copy-buf", "push",                                                  // [stage 4: GPU BC route]
+    "copy-img-buf",                                                      // [stage 5.1 A5]
+    "next-subpass", "execute"};                                          // [P10]
+typedef struct mk_ev {
+    int op; VkCommandBuffer cb; uint64_t seq;
+    uint64_t a[4];                 // handles (image / buffer / pipeline / set / pass / framebuffer / fence), by op
+    uint32_t u[8];                 // small integers, by op
+    int qlock;                     // queue-lock depth at the call
+    VkImageLayout l0, l1;          // barrier old / new; copy / blit source / destination; clear-image layout
+    VkImageSubresourceRange r;     // barrier / clear-image range
+    VkRect2D rect; VkViewport vp;  // render area / scissor; viewport
+    uint32_t n;                    // count of the arrays below in use
+    VkClearValue cv[12];           // begin-rp clear values; clear-image value (cv[0])
+    VkClearAttachment ca[4]; VkClearRect cr[2];
+    uint32_t dyn[16];              // bind-sets dynamic offsets
+    VkDeviceSize off[4];           // bind-vb offsets, bind-ib offset
+    VkImageCopy ic[4]; VkImageBlit ib[4]; VkFilter filter;
+    uint64_t jh;                   // [stage 5.5] draws with mk_jr_on: the hash of the bytes the draw reads (indices, vertex streams)
+} mk_ev;
+static int mk_jr_on;   // [stage 5.5]
+static int mk_jr_recording(void);
+static uint64_t mk_jr_draw(VkCommandBuffer cb, const mk_ev *e, int indexed);
+enum { MK_EVS = 1 << 15 };   // ([P10 merge] the main process never restarts its log: test_p10 + the frame / fsr / shadow blocks together passed 16384)
+static mk_ev *mk_evs; static uint64_t mk_seq, mk_ev_base;   // entries [mk_ev_base, mk_seq) are in mk_evs[seq - mk_ev_base]
+static int mk_validate_on, mk_val_errors, mk_fence_hold, mk_fence_stuck;
+static uint64_t mk_sub_seq;                                    // submissions so far
+static int mk_fail_begin, mk_fail_end, mk_fail_submit, mk_fail_dset, mk_fail_cpool;   // the next N calls fail
+static uint64_t mk_ts_clock;
+static mk_ev *mk_log(VkCommandBuffer cb, int op) {   // under mk_mu; never NULL
+    static mk_ev spare;
+    if (!mk_evs) mk_evs = (mk_ev *)calloc(MK_EVS, sizeof *mk_evs);
+    if (mk_seq - mk_ev_base >= MK_EVS) { mk_err("command log full (%llu entries)", (unsigned long long)(mk_seq - mk_ev_base)); memset(&spare, 0, sizeof spare); return &spare; }
+    mk_ev *e = &mk_evs[mk_seq - mk_ev_base]; memset(e, 0, sizeof *e);
+    e->op = op; e->cb = cb; e->seq = mk_seq++; e->qlock = -1;
+    return e;
+}
+static mk_ev *mk_ev_at(uint64_t seq) { return seq >= mk_ev_base && seq < mk_seq ? &mk_evs[seq - mk_ev_base] : NULL; }
+static int mk_inflight_uses(uint64_t h);
+static void mk_del(uint64_t h, int kind) {
+    if (!h) return;   // destroying VK_NULL_HANDLE is legal
+    pthread_mutex_lock(&mk_mu);
+    mk_obj *o = mk_find(h, kind);
+    if (o && kind != MK_MEMORY && kind != MK_CB && kind != MK_FENCE && kind != MK_POOL && mk_inflight_uses(h))
+        mk_err("destroy of %s %#llx while a pending submission uses it", mk_kind_name[kind], (unsigned long long)h);
+    if (!o) mk_err("destroy of %s %#llx that is not a live %s", mk_kind_name[kind], (unsigned long long)h, mk_kind_name[kind]);
+    else {
+        o->live = 0; mk_destroyed[kind]++; if (kind == MK_MEMORY) { free(o->cpu); o->cpu = NULL; }
+        if (kind == MK_IMAGE) { free(o->dpx); o->dpx = NULL; }   // [stage 5.1 A5]
+        if (kind == MK_DPOOL)   // its sets die with it
+            for (uint32_t i = 0; i < mk_nobj; i++) { mk_obj *s = mk_obj_tab[i]; if (s->kind == MK_DSET && s->live && s->dpool == h) { s->live = 0; mk_destroyed[MK_DSET]++; } }
+    }
+    pthread_mutex_unlock(&mk_mu);
+}
+// public helpers for the test
+static mk_obj *mk_obj_of(uint64_t h) { pthread_mutex_lock(&mk_mu); mk_obj *o = mk_any(h); pthread_mutex_unlock(&mk_mu); return o; }
+static MK_U int mk_is_live(uint64_t h, int kind) { pthread_mutex_lock(&mk_mu); const int r = mk_find(h, kind) != NULL; pthread_mutex_unlock(&mk_mu); return r; }
+static uint64_t mk_live(int kind) { return mk_created[kind] - mk_destroyed[kind]; }
+static MK_U uint64_t mk_last(int kind) {   // the newest object of a kind (0 = none)
+    pthread_mutex_lock(&mk_mu); uint64_t h = 0;
+    for (uint32_t i = mk_nobj; i-- > 0;) if (mk_obj_tab[i]->kind == kind) { h = MK_BASE + MK_STEP * i; break; }
+    pthread_mutex_unlock(&mk_mu); return h;
+}
+// The live views of an image, in creation order (up to n).
+static MK_U uint32_t mk_views_of(VkImage img, VkImageView *out, uint32_t n) {
+    uint32_t k = 0; pthread_mutex_lock(&mk_mu);
+    for (uint32_t i = 0; i < mk_nobj; i++) { mk_obj *o = mk_obj_tab[i]; if (o->kind == MK_VIEW && o->live && o->vci.image == img && k < n) out[k++] = (VkImageView)(uintptr_t)(MK_BASE + MK_STEP * i); }
+    pthread_mutex_unlock(&mk_mu); return k;
+}
+
+// ---------------------------------------------------------------- configuration
+static int mk_dev_on = 1;               // dm_vk_handles reports a device
+static int mk_bc = 1;                   // BC formats sampled (optimal tiling)
+static int mk_astc = 7;                 // stage 4: ASTC 4x4 / 5x5 / 6x6 (bits 0 / 1 / 2) sampled with linear filtering (other ASTC: never)
+static int mk_rgb3 = 0;                 // 3-component 8 / 16 / 32-bit formats sampled
+static int mk_d24 = 1;                  // X8_D24 / D24S8 usable as depth attachments
+static int mk_vtx3 = 1;                 // 3-component 8 / 16-bit vertex formats
+static uint32_t mk_dyn_limit = 8;       // maxDescriptorSetUniformBuffersDynamic
+static int mk_blit = 0;                 // stage 3: colour / depth formats report BLIT_SRC / BLIT_DST (optimal tiling)
+static int mk_qlock_depth, mk_qlocks, mk_submits;
+#define MK_BAD_MODULE ((VkShaderModule)(uintptr_t)0xbad0000ull)
+
+static int mk_fmt_bc(VkFormat f) { return f >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && f <= VK_FORMAT_BC7_SRGB_BLOCK; }
+static int mk_fmt_astc(VkFormat f) { return f >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && f <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK; }
+static int mk_astc_bit(VkFormat f) {   // the mk_astc bit of an ASTC format, -1 = a block size the mock never samples
+    if (f == VK_FORMAT_ASTC_4x4_UNORM_BLOCK || f == VK_FORMAT_ASTC_4x4_SRGB_BLOCK) return 0;
+    if (f == VK_FORMAT_ASTC_5x5_UNORM_BLOCK || f == VK_FORMAT_ASTC_5x5_SRGB_BLOCK) return 1;
+    if (f == VK_FORMAT_ASTC_6x6_UNORM_BLOCK || f == VK_FORMAT_ASTC_6x6_SRGB_BLOCK) return 2;
+    return -1;
+}
+static int mk_fmt_rgb3(VkFormat f) {
+    return (f >= VK_FORMAT_R8G8B8_UNORM && f <= VK_FORMAT_B8G8R8_SRGB) || (f >= VK_FORMAT_R16G16B16_UNORM && f <= VK_FORMAT_R16G16B16_SFLOAT) ||
+           (f >= VK_FORMAT_R32G32B32_UINT && f <= VK_FORMAT_R32G32B32_SFLOAT);
+}
+static int mk_fmt_rgb3_small(VkFormat f) { return (f >= VK_FORMAT_R8G8B8_UNORM && f <= VK_FORMAT_B8G8R8_SRGB) || (f >= VK_FORMAT_R16G16B16_UNORM && f <= VK_FORMAT_R16G16B16_SFLOAT); }
+static int mk_fmt_depth(VkFormat f) { return f >= VK_FORMAT_D16_UNORM && f <= VK_FORMAT_D32_SFLOAT_S8_UINT; }
+static int mk_fmt_int(VkFormat f) {
+    static const VkFormat k[] = {VK_FORMAT_R8_UINT, VK_FORMAT_R8_SINT, VK_FORMAT_R8G8_UINT, VK_FORMAT_R8G8_SINT, VK_FORMAT_R8G8B8A8_UINT, VK_FORMAT_R8G8B8A8_SINT,
+        VK_FORMAT_R16_UINT, VK_FORMAT_R16_SINT, VK_FORMAT_R16G16_UINT, VK_FORMAT_R16G16_SINT, VK_FORMAT_R16G16B16A16_UINT, VK_FORMAT_R16G16B16A16_SINT,
+        VK_FORMAT_R32_UINT, VK_FORMAT_R32_SINT, VK_FORMAT_R32G32_UINT, VK_FORMAT_R32G32_SINT, VK_FORMAT_R32G32B32A32_UINT, VK_FORMAT_R32G32B32A32_SINT,
+        VK_FORMAT_A2B10G10R10_UINT_PACK32};
+    for (unsigned i = 0; i < sizeof k / sizeof *k; i++) if (k[i] == f) return 1;
+    return 0;
+}
+
+// ---------------------------------------------------------------- front end doors
+int dm_vk_handles(VkInstance *i, VkPhysicalDevice *p, VkDevice *d, VkQueue *q, uint32_t *f) {
+    if (!mk_dev_on) return 0;
+    *i = (VkInstance)(uintptr_t)0x1110; *p = (VkPhysicalDevice)(uintptr_t)0x2220; *d = (VkDevice)(uintptr_t)0x3330; *q = (VkQueue)(uintptr_t)0x4440; *f = 2;
+    return 1;
+}
+#define MK_DEV ((VkDevice)(uintptr_t)0x3330)
+#define MK_PHYS ((VkPhysicalDevice)(uintptr_t)0x2220)
+#define MK_QUEUE ((VkQueue)(uintptr_t)0x4440)
+void dm_present_queue_lock(void) { pthread_mutex_lock(&mk_mu); mk_qlock_depth++; mk_qlocks++; pthread_mutex_unlock(&mk_mu); }
+void dm_present_queue_unlock(void) {
+    pthread_mutex_lock(&mk_mu); if (mk_qlock_depth <= 0) mk_err("queue unlock without lock"); else mk_qlock_depth--; pthread_mutex_unlock(&mk_mu);
+}
+
+// ---------------------------------------------------------------- physical device
+static void mk_dev_check(VkDevice d, const char *fn) { if (d != MK_DEV) mk_err("%s on device %p", fn, (void *)d); }
+void vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice p, VkPhysicalDeviceMemoryProperties *m) {
+    if (p != MK_PHYS) mk_err("memory properties of %p", (void *)p);
+    memset(m, 0, sizeof *m);
+    m->memoryTypeCount = 3;
+    m->memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    m->memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    m->memoryTypes[2].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    m->memoryHeapCount = 1; m->memoryHeaps[0].size = 8ull << 30; m->memoryHeaps[0].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+}
+void vkGetPhysicalDeviceProperties(VkPhysicalDevice p, VkPhysicalDeviceProperties *o) {
+    (void)p; memset(o, 0, sizeof *o);
+    o->apiVersion = VK_API_VERSION_1_1; o->vendorID = 0x5143; o->driverVersion = 1; strcpy(o->deviceName, "mock GPU");
+    o->limits.maxSamplerAnisotropy = 16.0f; o->limits.maxDescriptorSetUniformBuffersDynamic = mk_dyn_limit; o->limits.minUniformBufferOffsetAlignment = 64; o->limits.maxPerStageDescriptorInputAttachments = 8; o->limits.maxDescriptorSetInputAttachments = 8;   /* [P10] */
+}
+// [stage 5 A0] vkn_prof.c: 4 queue families (the tests' device uses family 2), each graphics + compute with 64 valid timestamp bits
+static uint32_t mk_ts_bits = 64;
+void vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice p, uint32_t *n, VkQueueFamilyProperties *o) {
+    (void)p; if (!o) { *n = 4; return; }
+    if (*n > 4) *n = 4;
+    for (uint32_t i = 0; i < *n; i++) { memset(&o[i], 0, sizeof o[i]); o[i].queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT; o[i].queueCount = 1; o[i].timestampValidBits = mk_ts_bits; }
+}
+void vkGetPhysicalDeviceFeatures(VkPhysicalDevice p, VkPhysicalDeviceFeatures *f) {
+    (void)p; memset(f, 0, sizeof *f);
+    f->samplerAnisotropy = VK_TRUE; f->independentBlend = VK_TRUE; /* [VK-DRV] as every real device here */ f->depthBiasClamp = VK_TRUE; f->fillModeNonSolid = VK_TRUE; f->textureCompressionASTC_LDR = VK_TRUE;
+}
+void vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice p, VkFormat f, VkFormatProperties *o) {
+    if (p != MK_PHYS) mk_err("format properties of %p", (void *)p);
+    memset(o, 0, sizeof *o);
+    const VkFormatFeatureFlags xfer = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    VkFormatFeatureFlags v;
+    if (mk_fmt_depth(f)) {
+        v = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | xfer;
+        if (!mk_d24 && (f == VK_FORMAT_X8_D24_UNORM_PACK32 || f == VK_FORMAT_D24_UNORM_S8_UINT)) v = 0;
+    } else if (mk_fmt_bc(f)) v = mk_bc ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | xfer : 0;
+    else if (mk_fmt_astc(f)) { const int b = mk_astc_bit(f); v = b >= 0 && (mk_astc >> b & 1) ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | xfer : 0; }
+    else if (mk_fmt_rgb3(f)) v = mk_rgb3 ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | xfer : 0;
+    else {
+        v = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | xfer;
+        if (!mk_fmt_int(f)) v |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
+    }
+    if (mk_blit && v) v |= VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+    o->optimalTilingFeatures = v;
+    o->bufferFeatures = (mk_fmt_rgb3_small(f) && !mk_vtx3) ? 0 : VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
+}
+
+// ---------------------------------------------------------------- memory, buffers, images
+VkResult vkCreateBuffer(VkDevice d, const VkBufferCreateInfo *ci, const VkAllocationCallbacks *a, VkBuffer *out) {
+    (void)a; mk_dev_check(d, "vkCreateBuffer");
+    if (ci->sType != VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO || !ci->size) mk_err("vkCreateBuffer: bad create info");
+    pthread_mutex_lock(&mk_mu); mk_obj *o; const uint64_t h = mk_new(MK_BUFFER, &o); o->size = ci->size; o->usage = ci->usage; pthread_mutex_unlock(&mk_mu);
+    *out = (VkBuffer)(uintptr_t)h; return VK_SUCCESS;
+}
+void vkDestroyBuffer(VkDevice d, VkBuffer b, const VkAllocationCallbacks *a) { (void)a; mk_dev_check(d, "vkDestroyBuffer"); mk_del((uint64_t)(uintptr_t)b, MK_BUFFER); }
+void vkGetBufferMemoryRequirements(VkDevice d, VkBuffer b, VkMemoryRequirements *r) {
+    (void)d; pthread_mutex_lock(&mk_mu); mk_obj *o = mk_find((uint64_t)(uintptr_t)b, MK_BUFFER);
+    if (!o) mk_err("buffer requirements of a dead buffer");
+    r->size = o ? (o->size + 255) & ~255ull : 256; r->alignment = 256; r->memoryTypeBits = 0x7;
+    pthread_mutex_unlock(&mk_mu);
+}
+void vkGetImageMemoryRequirements(VkDevice d, VkImage img, VkMemoryRequirements *r) {
+    (void)d; pthread_mutex_lock(&mk_mu); mk_obj *o = mk_find((uint64_t)(uintptr_t)img, MK_IMAGE);
+    if (!o) mk_err("image requirements of a dead image");
+    const uint64_t px = o ? (uint64_t)o->ici.extent.width * o->ici.extent.height * o->ici.extent.depth * o->ici.arrayLayers * o->ici.samples : 1;
+    r->size = (px * 16 * 2 + 4095) & ~4095ull; r->alignment = 4096; r->memoryTypeBits = 0x7;
+    pthread_mutex_unlock(&mk_mu);
+}
+VkResult vkAllocateMemory(VkDevice d, const VkMemoryAllocateInfo *ai, const VkAllocationCallbacks *a, VkDeviceMemory *out) {
+    (void)a; mk_dev_check(d, "vkAllocateMemory");
+    if (ai->memoryTypeIndex >= 3 || !ai->allocationSize) mk_err("vkAllocateMemory: type %u size %llu", ai->memoryTypeIndex, (unsigned long long)ai->allocationSize);
+    pthread_mutex_lock(&mk_mu); mk_obj *o; const uint64_t h = mk_new(MK_MEMORY, &o); o->size = ai->allocationSize; o->mem_type = ai->memoryTypeIndex;
+    if (ai->memoryTypeIndex == 1 || ai->memoryTypeIndex == 2) o->cpu = calloc(1, (size_t)ai->allocationSize);
+    pthread_mutex_unlock(&mk_mu);
+    *out = (VkDeviceMemory)(uintptr_t)h; return VK_SUCCESS;
+}
+void vkFreeMemory(VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks *a) { (void)a; mk_dev_check(d, "vkFreeMemory"); mk_del((uint64_t)(uintptr_t)m, MK_MEMORY); }
+VkResult vkBindBufferMemory(VkDevice d, VkBuffer b, VkDeviceMemory m, VkDeviceSize off) {
+    (void)d; pthread_mutex_lock(&mk_mu);
+    mk_obj *ob = mk_find((uint64_t)(uintptr_t)b, MK_BUFFER), *om = mk_find((uint64_t)(uintptr_t)m, MK_MEMORY);
+    if (!ob || !om || off || ob->bound) mk_err("vkBindBufferMemory: bad arguments");
+    else { ob->bound = (uint64_t)(uintptr_t)m; ob->cpu = om->cpu; if (om->size < ob->size) mk_err("memory smaller than the buffer"); }
+    pthread_mutex_unlock(&mk_mu); return VK_SUCCESS;
+}
+VkResult vkBindImageMemory(VkDevice d, VkImage img, VkDeviceMemory m, VkDeviceSize off) {
+    (void)d; pthread_mutex_lock(&mk_mu);
+    mk_obj *oi = mk_find((uint64_t)(uintptr_t)img, MK_IMAGE), *om = mk_find((uint64_t)(uintptr_t)m, MK_MEMORY);
+    if (!oi || !om || off || oi->bound) mk_err("vkBindImageMemory: bad arguments"); else oi->bound = (uint64_t)(uintptr_t)m;
+    pthread_mutex_unlock(&mk_mu); return VK_SUCCESS;
+}
+VkResult vkMapMemory(VkDevice d, VkDeviceMemory m, VkDeviceSize off, VkDeviceSize size, VkMemoryMapFlags fl, void **pp) {
+    (void)d; (void)fl; pthread_mutex_lock(&mk_mu); mk_obj *om = mk_find((uint64_t)(uintptr_t)m, MK_MEMORY); VkResult r = VK_SUCCESS;
+    if (!om || !om->cpu || om->mapped || (size != VK_WHOLE_SIZE && off + size > om->size)) { mk_err("vkMapMemory: bad arguments"); r = VK_ERROR_MEMORY_MAP_FAILED; *pp = NULL; }
+    else { om->mapped = 1; *pp = (uint8_t *)om->cpu + off; }
+    pthread_mutex_unlock(&mk_mu); return r;
+}
+VkResult vkCreateImage(VkDevice d, const VkImageCreateInfo *ci, const VkAllocationCallbacks *a, VkImage *out) {
+    (void)a; mk_dev_check(d, "vkCreateImage");
+    if (ci->sType != VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO || !ci->extent.width || !ci->extent.height || !ci->extent.depth || !ci->mipLevels || !ci->arrayLayers || ci->format == VK_FORMAT_UNDEFINED)
+        mk_err("vkCreateImage: bad create info");
+    if ((ci->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) && (ci->extent.width != ci->extent.height || ci->arrayLayers % 6)) mk_err("vkCreateImage: cube flag on a non-cube shape");
+    pthread_mutex_lock(&mk_mu); mk_obj *o; const uint64_t h = mk_new(MK_IMAGE, &o); o->ici = *ci; o->ici.pNext = NULL; o->ici.pQueueFamilyIndices = NULL; pthread_mutex_unlock(&mk_mu);
+    *out = (VkImage)(uintptr_t)h; return VK_SUCCESS;
+}
+void vkDestroyImage(VkDevice d, VkImage img, const VkAllocationCallbacks *a) { (void)a; mk_dev_check(d, "vkDestroyImage"); mk_del((uint64_t)(uintptr_t)img, MK_IMAGE); }
+VkResult vkCreateImageView(VkDevice d, const VkImageViewCreateInfo *ci, const VkAllocationCallbacks *a, VkImageView *out) {
+    (void)a; mk_dev_check(d, "vkCreateImageView");
+    pthread_mutex_lock(&mk_mu);
+    mk_obj *oi = mk_find((uint64_t)(uintptr_t)ci->image, MK_IMAGE);
+    if (!oi) mk_err("vkCreateImageView of a dead image");
+    else {
+        const VkImageSubresourceRange *r = &ci->subresourceRange;
+        if (!r->levelCount || !r->layerCount || r->baseMipLevel + r->levelCount > oi->ici.mipLevels || r->baseArrayLayer + r->layerCount > oi->ici.arrayLayers)
+            mk_err("vkCreateImageView: range outside the image (levels %u+%u of %u, layers %u+%u of %u)", r->baseMipLevel, r->levelCount, oi->ici.mipLevels,
+                   r->baseArrayLayer, r->layerCount, oi->ici.arrayLayers);
+        if ((ci->viewType == VK_IMAGE_VIEW_TYPE_CUBE || ci->viewType == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) && !(oi->ici.flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT)) mk_err("cube view of a non-cube image");
+        if (!oi->bound) mk_err("view of an image without memory");
+    }
+    mk_obj *o; const uint64_t h = mk_new(MK_VIEW, &o); o->vci = *ci; o->vci.pNext = NULL;
+    pthread_mutex_unlock(&mk_mu);
+    *out = (VkImageView)(uintptr_t)h; return VK_SUCCESS;
+}
+void vkDestroyImageView(VkDevice d, VkImageView v, const VkAllocationCallbacks *a) { (void)a; mk_dev_check(d, "vkDestroyImageView"); mk_del((uint64_t)(uintptr_t)v, MK_VIEW); }
+VkResult vkCreateSampler(VkDevice d, const VkSamplerCreateInfo *ci, const VkAllocationCallbacks *a, VkSampler *out) {
+    (void)a; mk_dev_check(d, "vkCreateSampler");
+    pthread_mutex_lock(&mk_mu); mk_obj *o; const uint64_t h = mk_new(MK_SAMPLER, &o); o->sci = *ci; o->sci.pNext = NULL; pthread_mutex_unlock(&mk_mu);
+    *out = (VkSampler)(uintptr_t)h; return VK_SUCCESS;
+}
+void vkDestroySampler(VkDevice d, VkSampler s, const VkAllocationCallbacks *a) { (void)a; mk_dev_check(d, "vkDestroySampler"); mk_del((uint64_t)(uintptr_t)s, MK_SAMPLER); }
+
+// ---------------------------------------------------------------- layouts, passes, framebuffers, pipelines
+VkResult vkCreateDescriptorSetLayout(VkDevice d, const VkDescriptorSetLayoutCreateInfo *ci, const VkAllocationCallbacks *a, VkDescriptorSetLayout *out) {
+    (void)a; mk_dev_check(d, "vkCreateDescriptorSetLayout");
+    pthread_mutex_lock(&mk_mu); mk_obj *o; const uint64_t h = mk_new(MK_DSL, &o);
+    o->nb = ci->bindingCount > 64 ? 64 : ci->bindingCount; if (o->nb) memcpy(o->b, ci->pBindings, sizeof *o->b * o->nb);
+    for (uint32_t i = 0; i < ci->bindingCount; i++) for (uint32_t j = 0; j < i; j++) if (ci->pBindings[i].binding == ci->pBindings[j].binding) mk_err("set layout: binding %u twice", ci->pBindings[i].binding);
+    pthread_mutex_unlock(&mk_mu);
+    *out = (VkDescriptorSetLayout)(uintptr_t)h; return VK_SUCCESS;
+}
+void vkDestroyDescriptorSetLayout(VkDevice d, VkDescriptorSetLayout l, const VkAllocationCallbacks *a) { (void)a; (void)d; mk_del((uint64_t)(uintptr_t)l, MK_DSL); }
+VkResult vkCreatePipelineLayout(VkDevice d, const VkPipelineLayoutCreateInfo *ci, const VkAllocationCallbacks *a, VkPipelineLayout *out) {
+    (void)a; mk_dev_check(d, "vkCreatePipelineLayout");
+    pthread_mutex_lock(&mk_mu);
+    if (ci->setLayoutCount && !mk_find((uint64_t)(uintptr_t)ci->pSetLayouts[0], MK_DSL)) mk_err("pipeline layout of a dead set layout");
+    mk_obj *o; const uint64_t h = mk_new(MK_PL, &o); o->nset = ci->setLayoutCount; o->set0 = ci->setLayoutCount ? ci->pSetLayouts[0] : VK_NULL_HANDLE;
+    pthread_mutex_unlock(&mk_mu);
+    *out = (VkPipelineLayout)(uintptr_t)h; return VK_SUCCESS;
+}
+void vkDestroyPipelineLayout(VkDevice d, VkPipelineLayout l, const VkAllocationCallbacks *a) { (void)a; (void)d; mk_del((uint64_t)(uintptr_t)l, MK_PL); }
+VkResult vkCreateRenderPass(VkDevice d, const VkRenderPassCreateInfo *ci, const VkAllocationCallbacks *a, VkRenderPass *out) {
+    (void)a; mk_dev_check(d, "vkCreateRenderPass");
+    if (ci->subpassCount < 1 || ci->subpassCount > 6 || ci->attachmentCount > 12) mk_err("render pass: %u subpasses, %u attachments", ci->subpassCount, ci->attachmentCount);
+    pthread_mutex_lock(&mk_mu); mk_obj *o; const uint64_t h = mk_new(MK_RP, &o); mk_rp *r = &o->rp;
+    r->natt = ci->attachmentCount; if (r->natt) memcpy(r->att, ci->pAttachments, sizeof *r->att * r->natt);
+    const VkSubpassDescription *s = ci->pSubpasses;
+    r->ncolor = s->colorAttachmentCount; if (r->ncolor) memcpy(r->color, s->pColorAttachments, sizeof *r->color * r->ncolor);
+    r->has_depth = s->pDepthStencilAttachment != NULL; if (r->has_depth) r->depth = *s->pDepthStencilAttachment;
+    r->nsub = ci->subpassCount > 6 ? 6 : ci->subpassCount;
+    for (uint32_t k = 0; k < r->nsub; k++) {   // [P10]
+        const VkSubpassDescription *q = &ci->pSubpasses[k];
+        r->sub[k].ncolor = q->colorAttachmentCount > 8 ? 8 : q->colorAttachmentCount; if (r->sub[k].ncolor) memcpy(r->sub[k].color, q->pColorAttachments, sizeof *r->color * r->sub[k].ncolor);
+        r->sub[k].has_depth = q->pDepthStencilAttachment != NULL; if (r->sub[k].has_depth) r->sub[k].depth = *q->pDepthStencilAttachment;
+        r->sub[k].ninput = q->inputAttachmentCount > 16 ? 16 : q->inputAttachmentCount; if (r->sub[k].ninput) memcpy(r->sub[k].input, q->pInputAttachments, sizeof *r->color * r->sub[k].ninput);
+        for (uint32_t i = 0; i < r->sub[k].ninput; i++) {
+            const VkAttachmentReference *x = &r->sub[k].input[i]; if (x->attachment == VK_ATTACHMENT_UNUSED) continue;
+            if (x->attachment >= r->natt) { mk_err("render pass: input reference out of range"); continue; }
+            for (uint32_t c = 0; c < r->sub[k].ncolor; c++) if (r->sub[k].color[c].attachment == x->attachment) mk_err("render pass: subpass %u reads attachment %u as input and writes it as colour", k, x->attachment);
+            if (r->sub[k].has_depth && r->sub[k].depth.attachment == x->attachment) mk_err("render pass: subpass %u reads its own depth attachment as input", k);
+            int before = 0; for (uint32_t j = 0; j < k; j++) { for (uint32_t c = 0; c < r->sub[j].ncolor; c++) before |= r->sub[j].color[c].attachment == x->attachment; before |= r->sub[j].has_depth && r->sub[j].depth.attachment == x->attachment; }
+            if (!before && r->att[x->attachment].loadOp != VK_ATTACHMENT_LOAD_OP_LOAD) mk_err("render pass: subpass %u reads attachment %u that nothing wrote or loaded", k, x->attachment);
+        }
+        // preserved: an attachment used before k and after k must be used or preserved in k
+        for (uint32_t a = 0; a < r->natt && k > 0; a++) {
+            int used = 0, pres = 0; for (uint32_t c = 0; c < r->sub[k].ncolor; c++) used |= r->sub[k].color[c].attachment == a;
+            used |= r->sub[k].has_depth && r->sub[k].depth.attachment == a; for (uint32_t i = 0; i < r->sub[k].ninput; i++) used |= r->sub[k].input[i].attachment == a;
+            for (uint32_t i = 0; i < q->preserveAttachmentCount; i++) pres |= q->pPreserveAttachments[i] == a;
+            if (used && pres) mk_err("render pass: subpass %u uses and preserves attachment %u", k, a);
+            int before = 0; for (uint32_t j = 0; j < k; j++) { for (uint32_t c = 0; c < r->sub[j].ncolor; c++) before |= r->sub[j].color[c].attachment == a; before |= r->sub[j].has_depth && r->sub[j].depth.attachment == a; for (uint32_t i = 0; i < r->sub[j].ninput; i++) before |= r->sub[j].input[i].attachment == a; }
+            if (before && !used && !pres) mk_err("render pass: attachment %u is neither used nor preserved in subpass %u", a, k);
+        }
+    }
+    r->ndep = ci->dependencyCount > 4 ? 4 : ci->dependencyCount; if (r->ndep) memcpy(r->dep, ci->pDependencies, sizeof *r->dep * r->ndep);
+    for (uint32_t i = 0; i < r->ncolor; i++) if (r->color[i].attachment != VK_ATTACHMENT_UNUSED && r->color[i].attachment >= r->natt) mk_err("render pass: colour reference out of range");
+    pthread_mutex_unlock(&mk_mu);
+    *out = (VkRenderPass)(uintptr_t)h; return VK_SUCCESS;
+}
+VkResult vkCreateFramebuffer(VkDevice d, const VkFramebufferCreateInfo *ci, const VkAllocationCallbacks *a, VkFramebuffer *out) {
+    (void)a; mk_dev_check(d, "vkCreateFramebuffer");
+    pthread_mutex_lock(&mk_mu);
+    mk_obj *rp = mk_find((uint64_t)(uintptr_t)ci->renderPass, MK_RP);
+    if (!rp) mk_err("framebuffer of a dead render pass");
+    else if (rp->rp.natt != ci->attachmentCount) mk_err("framebuffer: %u views for a pass of %u attachments", ci->attachmentCount, rp->rp.natt);
+    for (uint32_t i = 0; i < ci->attachmentCount; i++) if (!mk_find((uint64_t)(uintptr_t)ci->pAttachments[i], MK_VIEW)) mk_err("framebuffer: view %u is not a live view", i);
+    mk_obj *o; const uint64_t h = mk_new(MK_FB, &o);
+    o->fb_pass = ci->renderPass; o->fb_n = ci->attachmentCount > 12 ? 12 : ci->attachmentCount; o->fb_w = ci->width; o->fb_h = ci->height; o->fb_layers = ci->layers;
+    if (o->fb_n) memcpy(o->fb_view, ci->pAttachments, sizeof *o->fb_view * o->fb_n);
+    pthread_mutex_unlock(&mk_mu);
+    *out = (VkFramebuffer)(uintptr_t)h; return VK_SUCCESS;
+}
+void vkDestroyFramebuffer(VkDevice d, VkFramebuffer f, const VkAllocationCallbacks *a) { (void)a; (void)d; mk_del((uint64_t)(uintptr_t)f, MK_FB); }
+VkResult vkCreatePipelineCache(VkDevice d, const VkPipelineCacheCreateInfo *ci, const VkAllocationCallbacks *a, VkPipelineCache *out) {
+    (void)a; (void)ci; mk_dev_check(d, "vkCreatePipelineCache");
+    pthread_mutex_lock(&mk_mu); mk_obj *o; const uint64_t h = mk_new(MK_PCACHE, &o); pthread_mutex_unlock(&mk_mu);
+    *out = (VkPipelineCache)(uintptr_t)h; return VK_SUCCESS;
+}
+static int mk_pipe_fail_calls;
+VkResult vkCreateGraphicsPipelines(VkDevice d, VkPipelineCache cache, uint32_t n, const VkGraphicsPipelineCreateInfo *ci, const VkAllocationCallbacks *a, VkPipeline *out) {
+    (void)a; mk_dev_check(d, "vkCreateGraphicsPipelines");
+    if (n != 1) mk_err("vkCreateGraphicsPipelines: %u at once", n);
+    for (uint32_t i = 0; i < ci->stageCount; i++) if (ci->pStages[i].module == MK_BAD_MODULE) { mk_pipe_fail_calls++; *out = VK_NULL_HANDLE; return VK_ERROR_INITIALIZATION_FAILED; }
+    pthread_mutex_lock(&mk_mu);
+    if (!mk_find((uint64_t)(uintptr_t)ci->layout, MK_PL)) mk_err("graphics pipeline with a dead layout");
+    if (!mk_find((uint64_t)(uintptr_t)ci->renderPass, MK_RP)) mk_err("graphics pipeline with a dead render pass");
+    mk_obj *o; const uint64_t h = mk_new(MK_PIPE, &o); mk_gp *g = &o->gp;
+    g->nst = ci->stageCount > 2 ? 2 : ci->stageCount;
+    for (uint32_t i = 0; i < g->nst; i++) { g->stage[i] = ci->pStages[i].stage; g->module[i] = ci->pStages[i].module; strncpy(g->entry[i], ci->pStages[i].pName, 7); }
+    const VkPipelineVertexInputStateCreateInfo *vi = ci->pVertexInputState;
+    g->nbind = vi->vertexBindingDescriptionCount; if (g->nbind > 8) { mk_err("too many vertex bindings"); g->nbind = 8; }
+    g->nattr = vi->vertexAttributeDescriptionCount; if (g->nattr > 32) { mk_err("too many vertex attributes"); g->nattr = 32; }
+    if (g->nbind) memcpy(g->bind, vi->pVertexBindingDescriptions, sizeof *g->bind * g->nbind);
+    if (g->nattr) memcpy(g->attr, vi->pVertexAttributeDescriptions, sizeof *g->attr * g->nattr);
+    g->topo = ci->pInputAssemblyState->topology; g->restart = ci->pInputAssemblyState->primitiveRestartEnable;
+    g->nvp = ci->pViewportState->viewportCount; g->nsc = ci->pViewportState->scissorCount;
+    g->rs = *ci->pRasterizationState; g->samples = ci->pMultisampleState->rasterizationSamples;
+    g->has_ds = ci->pDepthStencilState != NULL; if (g->has_ds) g->ds = *ci->pDepthStencilState;
+    g->natt = ci->pColorBlendState->attachmentCount; if (g->natt) memcpy(g->att, ci->pColorBlendState->pAttachments, sizeof *g->att * g->natt);
+    g->ndyn = ci->pDynamicState ? ci->pDynamicState->dynamicStateCount : 0; if (g->ndyn) memcpy(g->dyn, ci->pDynamicState->pDynamicStates, sizeof *g->dyn * g->ndyn);
+    g->layout = ci->layout; g->pass = ci->renderPass; g->subpass = ci->subpass; g->cache = cache;
+    pthread_mutex_unlock(&mk_mu);
+    *out = (VkPipeline)(uintptr_t)h; return VK_SUCCESS;
+}
+VkResult vkCreateComputePipelines(VkDevice d, VkPipelineCache cache, uint32_t n, const VkComputePipelineCreateInfo *ci, const VkAllocationCallbacks *a, VkPipeline *out) {
+    (void)a; (void)cache; mk_dev_check(d, "vkCreateComputePipelines");
+    if (n != 1 || ci->stage.stage != VK_SHADER_STAGE_COMPUTE_BIT) mk_err("vkCreateComputePipelines: bad arguments");
+    if (ci->stage.module == MK_BAD_MODULE) { *out = VK_NULL_HANDLE; return VK_ERROR_INITIALIZATION_FAILED; }
+    pthread_mutex_lock(&mk_mu); mk_obj *o; const uint64_t h = mk_new(MK_PIPE, &o); o->compute = 1; o->cs_module = ci->stage.module; o->cs_layout = ci->layout; pthread_mutex_unlock(&mk_mu);
+    *out = (VkPipeline)(uintptr_t)h; return VK_SUCCESS;
+}
+void vkDestroyPipeline(VkDevice d, VkPipeline p, const VkAllocationCallbacks *a) { (void)a; (void)d; mk_del((uint64_t)(uintptr_t)p, MK_PIPE); }
+
+// ---------------------------------------------------------------- command buffers, the queue
+VkResult vkCreateCommandPool(VkDevice d, const VkCommandPoolCreateInfo *ci, const VkAllocationCallbacks *a, VkCommandPool *out) {
+    (void)a; mk_dev_check(d, "vkCreateCommandPool");
+    if (mk_fail_cpool > 0) { mk_fail_cpool--; *out = VK_NULL_HANDLE; return VK_ERROR_OUT_OF_DEVICE_MEMORY; }
+    if (ci->queueFamilyIndex != 2) mk_err("command pool of family %u", ci->queueFamilyIndex);
+    pthread_mutex_lock(&mk_mu); mk_obj *o; const uint64_t h = mk_new(MK_POOL, &o); o->pool_family = ci->queueFamilyIndex; pthread_mutex_unlock(&mk_mu);
+    *out = (VkCommandPool)(uintptr_t)h; return VK_SUCCESS;
+}
+void vkDestroyCommandPool(VkDevice d, VkCommandPool p, const VkAllocationCallbacks *a) { (void)a; (void)d; mk_del((uint64_t)(uintptr_t)p, MK_POOL); }
+VkResult vkAllocateCommandBuffers(VkDevice d, const VkCommandBufferAllocateInfo *ai, VkCommandBuffer *out) {
+    mk_dev_check(d, "vkAllocateCommandBuffers");
+    pthread_mutex_lock(&mk_mu);
+    if (!mk_find((uint64_t)(uintptr_t)ai->commandPool, MK_POOL)) mk_err("command buffer of a dead pool");
+    for (uint32_t i = 0; i < ai->commandBufferCount; i++) { mk_obj *o; out[i] = (VkCommandBuffer)(uintptr_t)mk_new(MK_CB, &o); }
+    pthread_mutex_unlock(&mk_mu); return VK_SUCCESS;
+}
+static mk_obj *mk_cb(VkCommandBuffer cb, const char *fn, int want) {   // under mk_mu
+    mk_obj *o = mk_find((uint64_t)(uintptr_t)cb, MK_CB);
+    if (!o) mk_err("%s on %p: not a live command buffer", fn, (void *)cb);
+    else if (want >= 0 && o->cb_state != want) mk_err("%s on a command buffer in state %d (want %d)", fn, o->cb_state, want);
+    return o;
+}
+VkResult vkResetCommandBuffer(VkCommandBuffer cb, VkCommandBufferResetFlags f) {
+    (void)f; pthread_mutex_lock(&mk_mu); mk_obj *o = mk_cb(cb, "vkResetCommandBuffer", -1);
+    if (o && o->pend_seq) mk_err("vkResetCommandBuffer of a command buffer still in flight");
+    if (o) o->cb_state = 0;
+    pthread_mutex_unlock(&mk_mu); return VK_SUCCESS;
+}
+VkResult vkBeginCommandBuffer(VkCommandBuffer cb, const VkCommandBufferBeginInfo *bi) {
+    (void)bi; pthread_mutex_lock(&mk_mu);
+    if (mk_fail_begin > 0) { mk_fail_begin--; pthread_mutex_unlock(&mk_mu); return VK_ERROR_OUT_OF_DEVICE_MEMORY; }
+    mk_obj *o = mk_cb(cb, "vkBeginCommandBuffer", 0);
+    if (o && o->pend_seq) mk_err("vkBeginCommandBuffer of a command buffer still in flight");
+    if (o) { o->cb_state = 1; o->ev_first = mk_log(cb, MK_E_BEGIN_CB)->seq; o->began = 1;
+        o->inh_flags = bi ? bi->flags : 0; o->inh = bi && bi->pInheritanceInfo; o->inh_rp = o->inh ? (uint64_t)(uintptr_t)bi->pInheritanceInfo->renderPass : 0; o->inh_sub = o->inh ? bi->pInheritanceInfo->subpass : 0; }
+    pthread_mutex_unlock(&mk_mu); return VK_SUCCESS;
+}
+VkResult vkEndCommandBuffer(VkCommandBuffer cb) {
+    pthread_mutex_lock(&mk_mu);
+    if (mk_fail_end > 0) { mk_fail_end--; pthread_mutex_unlock(&mk_mu); return VK_ERROR_OUT_OF_DEVICE_MEMORY; }
+    mk_obj *o = mk_cb(cb, "vkEndCommandBuffer", 1); if (o) o->cb_state = 2;
+    mk_log(cb, MK_E_END_CB);
+    pthread_mutex_unlock(&mk_mu); return VK_SUCCESS;
+}
+VkResult vkCreateFence(VkDevice d, const VkFenceCreateInfo *ci, const VkAllocationCallbacks *a, VkFence *out) {
+    (void)a; mk_dev_check(d, "vkCreateFence");
+    pthread_mutex_lock(&mk_mu); mk_obj *o; const uint64_t h = mk_new(MK_FENCE, &o); o->signaled = (ci->flags & VK_FENCE_CREATE_SIGNALED_BIT) != 0; pthread_mutex_unlock(&mk_mu);
+    *out = (VkFence)(uintptr_t)h; return VK_SUCCESS;
+}
+VkResult vkResetFences(VkDevice d, uint32_t n, const VkFence *f) {
+    (void)d; pthread_mutex_lock(&mk_mu);
+    for (uint32_t i = 0; i < n; i++) { mk_obj *o = mk_find((uint64_t)(uintptr_t)f[i], MK_FENCE); if (!o) mk_err("reset of a dead fence"); else o->signaled = 0; }
+    pthread_mutex_unlock(&mk_mu); return VK_SUCCESS;
+}
+// The GPU finishes every submission up to sequence s (queue order): their fences signal, their command buffers leave flight. Under mk_mu.
+static void mk_gpu_done_upto(uint64_t s) {
+    for (uint32_t i = 0; i < mk_nobj; i++) {
+        mk_obj *o = mk_obj_tab[i];
+        if ((o->kind == MK_FENCE || o->kind == MK_CB) && o->pend_seq && o->pend_seq <= s) { o->pend_seq = 0; if (o->kind == MK_FENCE) o->signaled = 1; }
+    }
+}
+static uint64_t mk_fence_waits;   // waits that found the fence pending (mk_fence_hold)
+VkResult vkWaitForFences(VkDevice d, uint32_t n, const VkFence *f, VkBool32 all, uint64_t timeout) {
+    (void)d; (void)all; (void)timeout; VkResult r = VK_SUCCESS; pthread_mutex_lock(&mk_mu);
+    for (uint32_t i = 0; i < n; i++) {
+        mk_obj *o = mk_find((uint64_t)(uintptr_t)f[i], MK_FENCE);
+        if (o && !o->signaled && o->pend_seq) {   // in flight (mk_fence_hold): the GPU finishes it now, unless it is stuck
+            mk_ev *e = mk_log(VK_NULL_HANDLE, MK_E_WAIT); e->a[0] = (uint64_t)(uintptr_t)f[i];
+            if (mk_fence_stuck) { r = VK_TIMEOUT; continue; }
+            mk_fence_waits++; mk_gpu_done_upto(o->pend_seq);
+        }
+        if (!o || !o->signaled) { mk_err("wait on a fence that is never signalled"); r = VK_TIMEOUT; }
+    }
+    pthread_mutex_unlock(&mk_mu); return r;
+}
+VkResult vkGetFenceStatus(VkDevice d, VkFence f) {
+    (void)d; pthread_mutex_lock(&mk_mu); mk_obj *o = mk_find((uint64_t)(uintptr_t)f, MK_FENCE); VkResult r = VK_ERROR_DEVICE_LOST;
+    if (!o) mk_err("vkGetFenceStatus of a dead fence"); else r = o->signaled ? VK_SUCCESS : VK_NOT_READY;
+    pthread_mutex_unlock(&mk_mu); return r;
+}
+void vkDestroyFence(VkDevice d, VkFence f, const VkAllocationCallbacks *a) {
+    (void)a; (void)d; pthread_mutex_lock(&mk_mu); mk_obj *o = mk_find((uint64_t)(uintptr_t)f, MK_FENCE);
+    if (o && o->pend_seq) mk_err("vkDestroyFence of a fence still in flight");
+    pthread_mutex_unlock(&mk_mu);
+    mk_del((uint64_t)(uintptr_t)f, MK_FENCE);
+}
+static void mk_replay(mk_obj *cbo, VkCommandBuffer cb); static mk_obj mk_subview;
+static void mk_jr_submit(mk_obj *cbo, VkCommandBuffer cb, const mk_ev *sub);   // [stage 5.5]
+static VkCommandBuffer mk_last_submitted;
+VkResult vkQueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFence fence) {
+    pthread_mutex_lock(&mk_mu);
+    if (mk_fail_submit > 0) { mk_fail_submit--; pthread_mutex_unlock(&mk_mu); return VK_ERROR_DEVICE_LOST; }
+    if (q != MK_QUEUE) mk_err("submit to queue %p", (void *)q);
+    if (mk_qlock_depth != 1) mk_err("vkQueueSubmit outside the queue lock (depth %d)", mk_qlock_depth);
+    const uint64_t s = ++mk_sub_seq;
+    for (uint32_t i = 0; i < n; i++) for (uint32_t j = 0; j < si[i].commandBufferCount; j++) {
+        const VkCommandBuffer cb = si[i].pCommandBuffers[j];
+        mk_obj *o = mk_cb(cb, "vkQueueSubmit", 2); mk_last_submitted = cb;
+        mk_ev *e = mk_log(cb, MK_E_SUBMIT); e->a[0] = (uint64_t)(uintptr_t)fence; e->qlock = mk_qlock_depth; e->u[0] = (uint32_t)s;
+        if (o) { mk_replay(o, cb); if (mk_fence_hold) o->pend_seq = s; }
+        if (o && mk_jr_on) mk_jr_submit(o, cb, e);   // [stage 5.5]
+    }
+    if (mk_jr_on && !mk_jr_recording()) mk_ev_base = mk_seq;   // [stage 5.5] nothing records: the log starts again
+    if (fence) {
+        mk_obj *o = mk_find((uint64_t)(uintptr_t)fence, MK_FENCE);
+        if (!o || o->signaled || o->pend_seq) mk_err("submit with a dead, signalled or pending fence");
+        else if (mk_fence_hold) o->pend_seq = s; else o->signaled = 1;
+    }
+    mk_submits++;
+    pthread_mutex_unlock(&mk_mu); return VK_SUCCESS;
+}
+
+// recorded commands
+typedef struct { VkImage img; VkImageLayout from, to; VkImageSubresourceRange r; } mk_bar_t;
+typedef struct { VkCommandBuffer cb; VkBuffer buf; VkImage img; VkImageLayout layout; VkBufferImageCopy c; const uint8_t *src; } mk_copy_t;
+typedef struct { VkImage src, dst; VkImageLayout sl, dl; uint32_t n; VkImageCopy c[16]; } mk_icopy_t;
+enum { MK_LOG = 512 };
+static mk_bar_t mk_bar[MK_LOG]; static uint32_t mk_nbar;
+static mk_copy_t mk_copy[MK_LOG]; static uint32_t mk_ncopy;
+static mk_icopy_t mk_icopy[64]; static uint32_t mk_nicopy;
+static MK_U void mk_log_reset(void) { pthread_mutex_lock(&mk_mu); mk_nbar = mk_ncopy = mk_nicopy = 0; pthread_mutex_unlock(&mk_mu); }
+void vkCmdPipelineBarrier(VkCommandBuffer cb, VkPipelineStageFlags s, VkPipelineStageFlags dst, VkDependencyFlags df, uint32_t nm, const VkMemoryBarrier *m,
+                          uint32_t nb, const VkBufferMemoryBarrier *b, uint32_t ni, const VkImageMemoryBarrier *im) {
+    (void)s; (void)dst; (void)df; (void)nm; (void)m; (void)nb; (void)b;
+    pthread_mutex_lock(&mk_mu); mk_cb(cb, "vkCmdPipelineBarrier", 1);
+    for (uint32_t i = 0; i < ni; i++) {
+        mk_obj *o = mk_find((uint64_t)(uintptr_t)im[i].image, MK_IMAGE);
+        if (!o) mk_err("barrier on a dead image");
+        else if (im[i].subresourceRange.levelCount > o->ici.mipLevels || im[i].subresourceRange.layerCount > o->ici.arrayLayers) mk_err("barrier range outside the image");
+        if (mk_nbar < MK_LOG) mk_bar[mk_nbar++] = (mk_bar_t){im[i].image, im[i].oldLayout, im[i].newLayout, im[i].subresourceRange};
+        mk_ev *e = mk_log(cb, MK_E_BARRIER); e->a[0] = (uint64_t)(uintptr_t)im[i].image; e->l0 = im[i].oldLayout; e->l1 = im[i].newLayout; e->r = im[i].subresourceRange;
+        e->u[0] = s; e->u[1] = dst; e->u[2] = im[i].srcAccessMask; e->u[3] = im[i].dstAccessMask;
+    }
+    if (!ni) { mk_ev *e = mk_log(cb, MK_E_BARRIER); e->u[0] = s; e->u[1] = dst; e->u[2] = nm ? m[0].srcAccessMask : 0; e->u[3] = nm ? m[0].dstAccessMask : 0; }   // a memory / buffer barrier only (a[0] = 0); [stage 4: queries] + dst stage, access
+    pthread_mutex_unlock(&mk_mu);
+}
+void vkCmdCopyBufferToImage(VkCommandBuffer cb, VkBuffer buf, VkImage img, VkImageLayout l, uint32_t n, const VkBufferImageCopy *c) {
+    pthread_mutex_lock(&mk_mu); mk_cb(cb, "vkCmdCopyBufferToImage", 1);
+    mk_obj *ob = mk_find((uint64_t)(uintptr_t)buf, MK_BUFFER), *oi = mk_find((uint64_t)(uintptr_t)img, MK_IMAGE);
+    if (!ob || !oi) mk_err("vkCmdCopyBufferToImage: dead buffer or image");
+    if (l != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) mk_err("vkCmdCopyBufferToImage: layout %d", (int)l);
+    for (uint32_t i = 0; i < n; i++) {
+        if (c[i].bufferOffset % 4) mk_err("copy: bufferOffset %llu not a multiple of 4", (unsigned long long)c[i].bufferOffset);
+        if (oi && (c[i].imageSubresource.mipLevel >= oi->ici.mipLevels || c[i].imageSubresource.baseArrayLayer + c[i].imageSubresource.layerCount > oi->ici.arrayLayers)) mk_err("copy outside the image");
+        if (mk_ncopy < MK_LOG) mk_copy[mk_ncopy++] = (mk_copy_t){cb, buf, img, l, c[i], ob && ob->cpu ? (const uint8_t *)ob->cpu + c[i].bufferOffset : NULL};
+    }
+    mk_ev *e = mk_log(cb, MK_E_COPY_BUF_IMG); e->a[0] = (uint64_t)(uintptr_t)img; e->a[1] = (uint64_t)(uintptr_t)buf; e->l1 = l; e->n = n;
+    pthread_mutex_unlock(&mk_mu);
+}
+void vkCmdCopyImage(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl, uint32_t n, const VkImageCopy *c) {
+    pthread_mutex_lock(&mk_mu); mk_cb(cb, "vkCmdCopyImage", 1);
+    if (!mk_find((uint64_t)(uintptr_t)src, MK_IMAGE) || !mk_find((uint64_t)(uintptr_t)dst, MK_IMAGE)) mk_err("vkCmdCopyImage: dead image");
+    if (mk_nicopy < 64) { mk_icopy_t *e = &mk_icopy[mk_nicopy++]; e->src = src; e->dst = dst; e->sl = sl; e->dl = dl; e->n = n > 16 ? 16 : n; memcpy(e->c, c, sizeof *c * e->n); }
+    mk_ev *e = mk_log(cb, MK_E_COPY_IMG); e->a[0] = (uint64_t)(uintptr_t)src; e->a[1] = (uint64_t)(uintptr_t)dst; e->l0 = sl; e->l1 = dl;
+    e->n = n; memcpy(e->ic, c, sizeof *c * (n > 4 ? 4 : n));
+    pthread_mutex_unlock(&mk_mu);
+}
+// A command buffer of the test's own, recording (for vkn_upload_run).
+static MK_U VkCommandBuffer mk_test_cb(void) {
+    pthread_mutex_lock(&mk_mu); mk_obj *o; const uint64_t h = mk_new(MK_CB, &o); o->cb_state = 1; pthread_mutex_unlock(&mk_mu);
+    return (VkCommandBuffer)(uintptr_t)h;
+}
+
+// ---------------------------------------------------------------- stage 3: frame commands, descriptor sets, query pools
+static mk_ev *mk_cmd(VkCommandBuffer cb, const char *fn, int op) {   // under mk_mu: a recording command buffer's new log entry
+    mk_cb(cb, fn, 1); return mk_log(cb, op);
+}
+#define MK_H(x) ((uint64_t)(uintptr_t)(x))
+void vkCmdBeginRenderPass(VkCommandBuffer cb, const VkRenderPassBeginInfo *bi, VkSubpassContents c) {
+    pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdBeginRenderPass", MK_E_BEGIN_RP);
+    e->a[0] = MK_H(bi->renderPass); e->a[1] = MK_H(bi->framebuffer); e->rect = bi->renderArea; e->u[0] = (uint32_t)c; e->u[1] = bi->clearValueCount;
+    e->n = bi->clearValueCount > 12 ? 12 : bi->clearValueCount; if (e->n) memcpy(e->cv, bi->pClearValues, sizeof *e->cv * e->n);
+    pthread_mutex_unlock(&mk_mu);
+}
+void vkCmdEndRenderPass(VkCommandBuffer cb) { pthread_mutex_lock(&mk_mu); mk_cmd(cb, "vkCmdEndRenderPass", MK_E_END_RP); pthread_mutex_unlock(&mk_mu); }
+// [P10]
+static uint64_t mk_next_subpasses, mk_executes;
+void vkCmdNextSubpass(VkCommandBuffer cb, VkSubpassContents c) { pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdNextSubpass", MK_E_NEXT_SUBPASS); e->u[0] = (uint32_t)c; mk_next_subpasses++; pthread_mutex_unlock(&mk_mu); }
+void vkCmdExecuteCommands(VkCommandBuffer cb, uint32_t n, const VkCommandBuffer *list) {
+    pthread_mutex_lock(&mk_mu);
+    for (uint32_t i = 0; i < n; i++) {
+        mk_obj *o = mk_find((uint64_t)(uintptr_t)list[i], MK_CB);
+        if (!o || o->cb_state != 2) mk_err("vkCmdExecuteCommands of a buffer that is not live and ended");
+        mk_ev *e = mk_cmd(cb, "vkCmdExecuteCommands", MK_E_EXECUTE); e->a[0] = (uint64_t)(uintptr_t)list[i]; mk_executes++;
+    }
+    pthread_mutex_unlock(&mk_mu);
+}
+void vkCmdClearAttachments(VkCommandBuffer cb, uint32_t n, const VkClearAttachment *ca, uint32_t nr, const VkClearRect *cr) {
+    pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdClearAttachments", MK_E_CLEAR_ATT);
+    e->n = n > 4 ? 4 : n; memcpy(e->ca, ca, sizeof *ca * e->n); e->u[0] = nr; memcpy(e->cr, cr, sizeof *cr * (nr > 2 ? 2 : nr));
+    if (!n || !nr) mk_err("vkCmdClearAttachments with %u attachments / %u rects", n, nr);
+    pthread_mutex_unlock(&mk_mu);
+}
+void vkCmdClearColorImage(VkCommandBuffer cb, VkImage img, VkImageLayout l, const VkClearColorValue *v, uint32_t nr, const VkImageSubresourceRange *r) {
+    pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdClearColorImage", MK_E_CLEAR_COLOR_IMG);
+    e->a[0] = MK_H(img); e->l1 = l; e->cv[0].color = *v; e->r = r[0]; e->u[0] = nr; e->n = 1;
+    pthread_mutex_unlock(&mk_mu);
+}
+void vkCmdClearDepthStencilImage(VkCommandBuffer cb, VkImage img, VkImageLayout l, const VkClearDepthStencilValue *v, uint32_t nr, const VkImageSubresourceRange *r) {
+    pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdClearDepthStencilImage", MK_E_CLEAR_DS_IMG);
+    e->a[0] = MK_H(img); e->l1 = l; e->cv[0].depthStencil = *v; e->r = r[0]; e->u[0] = nr; e->n = 1;
+    pthread_mutex_unlock(&mk_mu);
+}
+// (the warm-up's cache file, vkn_warm.c: no data in the mock)
+VkResult vkGetPipelineCacheData(VkDevice d, VkPipelineCache c, size_t *n, void *data) { (void)d; (void)c; (void)data; if (n) *n = 0; return VK_SUCCESS; }
+// (the DM_VK_NATIVE_DUMP debug aid of vkn_pass.c, which the tests never switch on, and the shadow cache's verify read-back) [stage 5.1 A5]
+// logged only while the depth model is on (mk_depth_on): its replay writes the D16 texels of the region into the buffer's memory
+static int mk_depth_on;
+void vkCmdCopyImageToBuffer(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkBuffer dst, uint32_t n, const VkBufferImageCopy *r) {
+    if (!mk_depth_on) { (void)cb; (void)src; (void)sl; (void)dst; (void)n; (void)r; return; }
+    pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdCopyImageToBuffer", MK_E_COPY_IMG_BUF);
+    e->a[0] = MK_H(src); e->a[1] = MK_H(dst); e->l0 = sl; e->n = n;
+    if (n) { e->off[0] = r[0].bufferOffset; e->rect.offset.x = r[0].imageOffset.x; e->rect.offset.y = r[0].imageOffset.y; e->rect.extent.width = r[0].imageExtent.width; e->rect.extent.height = r[0].imageExtent.height;
+             e->u[0] = r[0].bufferRowLength; e->u[1] = r[0].imageSubresource.aspectMask; e->u[2] = r[0].imageSubresource.mipLevel; }
+    if (n != 1) mk_err("vkCmdCopyImageToBuffer: %u regions (the depth model copies one)", n);
+    pthread_mutex_unlock(&mk_mu);
+}
+void vkCmdBlitImage(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl, uint32_t n, const VkImageBlit *b, VkFilter f) {
+    pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdBlitImage", MK_E_BLIT_IMG);
+    e->a[0] = MK_H(src); e->a[1] = MK_H(dst); e->l0 = sl; e->l1 = dl; e->n = n; memcpy(e->ib, b, sizeof *b * (n > 4 ? 4 : n)); e->filter = f;
+    pthread_mutex_unlock(&mk_mu);
+}
+void vkCmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p) {
+    pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdBindPipeline", MK_E_BIND_PIPE); e->u[0] = (uint32_t)bp; e->a[0] = MK_H(p); pthread_mutex_unlock(&mk_mu);
+}
+void vkCmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout l, uint32_t first, uint32_t n, const VkDescriptorSet *sets, uint32_t ndyn, const uint32_t *dyn) {
+    pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdBindDescriptorSets", MK_E_BIND_SETS);
+    e->u[0] = (uint32_t)bp; e->a[0] = MK_H(l); e->u[1] = first; e->u[2] = n; e->a[1] = n ? MK_H(sets[0]) : 0;
+    if (n != 1 || first) mk_err("vkCmdBindDescriptorSets: sets %u..%u (the backend binds set 0 only)", first, first + n);
+    if (ndyn > 16) mk_err("vkCmdBindDescriptorSets: %u dynamic offsets", ndyn);
+    e->n = ndyn > 16 ? 16 : ndyn; if (e->n) memcpy(e->dyn, dyn, sizeof *dyn * e->n);
+    pthread_mutex_unlock(&mk_mu);
+}
+void vkCmdBindVertexBuffers(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkBuffer *b, const VkDeviceSize *off) {
+    pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdBindVertexBuffers", MK_E_BIND_VB);
+    e->u[0] = first; e->u[1] = n; if (n > 4) mk_err("vkCmdBindVertexBuffers: %u at once", n);
+    for (uint32_t i = 0; i < n && i < 4; i++) { e->a[i] = MK_H(b[i]); e->off[i] = off[i]; }
+    pthread_mutex_unlock(&mk_mu);
+}
+void vkCmdBindIndexBuffer(VkCommandBuffer cb, VkBuffer b, VkDeviceSize off, VkIndexType t) {
+    pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdBindIndexBuffer", MK_E_BIND_IB); e->a[0] = MK_H(b); e->off[0] = off; e->u[0] = (uint32_t)t; pthread_mutex_unlock(&mk_mu);
+}
+void vkCmdSetViewport(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkViewport *v) {
+    pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdSetViewport", MK_E_VIEWPORT); e->u[0] = first; e->u[1] = n; e->vp = v[0]; pthread_mutex_unlock(&mk_mu);
+}
+void vkCmdSetScissor(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkRect2D *r) {
+    pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdSetScissor", MK_E_SCISSOR); e->u[0] = first; e->u[1] = n; e->rect = r[0]; pthread_mutex_unlock(&mk_mu);
+}
+// [stage 4: queries] occlusion queries and VK_EXT_conditional_rendering, executed at record time like the timestamps: a draw adds
+// mk_draw_samples to the active query unless the active predicate (read when the conditional block began) discards it; e->u[7] = 1
+// marks a draw the predicate discarded. mk_cond_ext: vkGetDeviceProcAddr hands out the two entry points.
+static uint32_t mk_draw_samples = 1; static int mk_cond_ext;
+static mk_obj *mk_q_pool; static uint32_t mk_q_idx; static int mk_q_on;
+static int mk_cond_on, mk_cond_pass; static uint64_t mk_cond_draws, mk_cond_discarded;
+static void mk_q_draw(mk_ev *e) {   // under mk_mu
+    if (mk_cond_on) { mk_cond_draws++; if (!mk_cond_pass) { e->u[7] = 1; mk_cond_discarded++; return; } }
+    if (mk_q_on && mk_q_pool) mk_q_pool->qocc[mk_q_idx] += mk_draw_samples;
+}
+void vkCmdBeginQuery(VkCommandBuffer cb, VkQueryPool p, uint32_t q, VkQueryControlFlags fl) {
+    pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdBeginQuery", MK_E_BEGIN_Q); e->a[0] = MK_H(p); e->u[0] = q; e->u[1] = fl;
+    mk_obj *o = mk_find(MK_H(p), MK_QPOOL);
+    if (!o || !o->qocclusion || q >= o->size) mk_err("vkCmdBeginQuery: bad pool / query %u", q);
+    else if (mk_q_on) mk_err("vkCmdBeginQuery: query %u begun while query %u is active", q, mk_q_idx);
+    else if (o->qst[q] != 1) mk_err("vkCmdBeginQuery: query %u not reset (state %u)", q, o->qst[q]);
+    else { o->qst[q] = 2; o->qocc[q] = 0; mk_q_pool = o; mk_q_idx = q; mk_q_on = 1; }
+    pthread_mutex_unlock(&mk_mu);
+}
+void vkCmdEndQuery(VkCommandBuffer cb, VkQueryPool p, uint32_t q) {
+    pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdEndQuery", MK_E_END_Q); e->a[0] = MK_H(p); e->u[0] = q;
+    mk_obj *o = mk_find(MK_H(p), MK_QPOOL);
+    if (!o || !mk_q_on || mk_q_pool != o || mk_q_idx != q) mk_err("vkCmdEndQuery: query %u is not the active one", q);
+    else { o->qst[q] = 3; mk_q_on = 0; e->u[1] = o->qocc[q]; }
+    pthread_mutex_unlock(&mk_mu);
+}
+void vkCmdCopyQueryPoolResults(VkCommandBuffer cb, VkQueryPool p, uint32_t first, uint32_t n, VkBuffer dst, VkDeviceSize off, VkDeviceSize stride, VkQueryResultFlags fl) {
+    pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdCopyQueryPoolResults", MK_E_COPY_Q); e->a[0] = MK_H(p); e->a[1] = MK_H(dst); e->u[0] = first; e->u[1] = n;
+    e->u[2] = (uint32_t)stride; e->u[3] = fl; e->off[0] = off;
+    mk_obj *o = mk_find(MK_H(p), MK_QPOOL), *b = mk_find(MK_H(dst), MK_BUFFER);
+    if (!o || !o->qocclusion || first + n > o->size || !b || (fl & VK_QUERY_RESULT_64_BIT) || stride != 4 || off + 4ull * n > b->size) mk_err("vkCmdCopyQueryPoolResults: bad arguments");
+    else for (uint32_t i = 0; i < n; i++) {
+        if (o->qst[first + i] != 3) { mk_err("vkCmdCopyQueryPoolResults: query %u is not available (state %u)%s", first + i, o->qst[first + i], (fl & VK_QUERY_RESULT_WAIT_BIT) ? ": the GPU would wait forever" : ""); continue; }
+        if (b->cpu) memcpy((uint8_t *)b->cpu + off + 4ull * i, &o->qocc[first + i], 4);
+    }
+    pthread_mutex_unlock(&mk_mu);
+}
+static void VKAPI_CALL mk_begin_cond(VkCommandBuffer cb, const VkConditionalRenderingBeginInfoEXT *bi) {
+    pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdBeginConditionalRenderingEXT", MK_E_BEGIN_COND); e->a[0] = MK_H(bi->buffer); e->off[0] = bi->offset; e->u[0] = bi->flags;
+    mk_obj *b = mk_find(MK_H(bi->buffer), MK_BUFFER); uint32_t v = 1;
+    if (!b || !(b->usage & VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT) || bi->offset % 4 || bi->offset + 4 > b->size) mk_err("vkCmdBeginConditionalRenderingEXT: bad buffer / offset");
+    else if (b->cpu) memcpy(&v, (const uint8_t *)b->cpu + bi->offset, 4);
+    if (mk_cond_on) mk_err("vkCmdBeginConditionalRenderingEXT: already active");
+    mk_cond_on = 1; mk_cond_pass = (v != 0) != ((bi->flags & VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT) != 0); e->u[1] = v;
+    pthread_mutex_unlock(&mk_mu);
+}
+static void VKAPI_CALL mk_end_cond(VkCommandBuffer cb) {
+    pthread_mutex_lock(&mk_mu); mk_cmd(cb, "vkCmdEndConditionalRenderingEXT", MK_E_END_COND);
+    if (!mk_cond_on) mk_err("vkCmdEndConditionalRenderingEXT: not active");
+    mk_cond_on = 0; pthread_mutex_unlock(&mk_mu);
+}
+PFN_vkVoidFunction vkGetDeviceProcAddr(VkDevice d, const char *name) {
+    mk_dev_check(d, "vkGetDeviceProcAddr");
+    if (mk_cond_ext && !strcmp(name, "vkCmdBeginConditionalRenderingEXT")) return (PFN_vkVoidFunction)mk_begin_cond;
+    if (mk_cond_ext && !strcmp(name, "vkCmdEndConditionalRenderingEXT")) return (PFN_vkVoidFunction)mk_end_cond;
+    return NULL;
+}
+// [/stage 4: queries]
+void vkCmdDraw(VkCommandBuffer cb, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) {
+    pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdDraw", MK_E_DRAW); e->u[0] = vc; e->u[1] = ic; e->u[2] = fv; e->u[3] = fi; mk_q_draw(e);
+    if (mk_jr_on) e->jh = mk_jr_draw(cb, e, 0);   // [stage 5.5]
+    pthread_mutex_unlock(&mk_mu);
+}
+void vkCmdDrawIndexed(VkCommandBuffer cb, uint32_t ic, uint32_t inst, uint32_t fi, int32_t vo, uint32_t finst) {
+    pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdDrawIndexed", MK_E_DRAW_IDX);
+    e->u[0] = ic; e->u[1] = inst; e->u[2] = fi; e->u[3] = (uint32_t)vo; e->u[4] = finst; mk_q_draw(e);
+    if (mk_jr_on) e->jh = mk_jr_draw(cb, e, 1);   // [stage 5.5]
+    pthread_mutex_unlock(&mk_mu);
+}
+void vkCmdDispatch(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z) {
+    pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdDispatch", MK_E_DISPATCH); e->u[0] = x; e->u[1] = y; e->u[2] = z; pthread_mutex_unlock(&mk_mu);
+}
+// [stage 4: GPU BC route] buffer copies (a[0] source, a[1] destination, off[0..2] source offset / destination offset / size; the source
+// bytes stay readable through mk_buf_cpu while the source block lives), push constants (u[0..3] the first four words, u[4] offset, u[5] size)
+void vkCmdCopyBuffer(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, uint32_t n, const VkBufferCopy *r) {
+    pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdCopyBuffer", MK_E_COPY_BUF);
+    mk_obj *os = mk_find(MK_H(src), MK_BUFFER), *od = mk_find(MK_H(dst), MK_BUFFER);
+    if (!os || !od) mk_err("vkCmdCopyBuffer: dead buffer");
+    if (n != 1) mk_err("vkCmdCopyBuffer: %u regions (the backend copies one)", n);
+    if (os && r[0].srcOffset + r[0].size > os->size) mk_err("vkCmdCopyBuffer: source range outside the buffer");
+    if (od && r[0].dstOffset + r[0].size > od->size) mk_err("vkCmdCopyBuffer: destination range outside the buffer");
+    e->a[0] = MK_H(src); e->a[1] = MK_H(dst); e->off[0] = r[0].srcOffset; e->off[1] = r[0].dstOffset; e->off[2] = r[0].size; e->n = n;
+    pthread_mutex_unlock(&mk_mu);
+}
+void vkCmdPushConstants(VkCommandBuffer cb, VkPipelineLayout l, VkShaderStageFlags st, uint32_t off, uint32_t size, const void *v) {
+    pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdPushConstants", MK_E_PUSH);
+    if (!mk_find(MK_H(l), MK_PL)) mk_err("vkCmdPushConstants: dead pipeline layout");
+    (void)st; e->a[0] = MK_H(l); e->u[4] = off; e->u[5] = size; memcpy(e->u, v, size < 16 ? size : 16);
+    pthread_mutex_unlock(&mk_mu);
+}
+static MK_U const uint8_t *mk_buf_cpu(VkBuffer b) { pthread_mutex_lock(&mk_mu); mk_obj *o = mk_find(MK_H(b), MK_BUFFER); pthread_mutex_unlock(&mk_mu); return o ? (const uint8_t *)o->cpu : NULL; }
+static int mk_img_props_fail;   // vkGetPhysicalDeviceImageFormatProperties reports VK_ERROR_FORMAT_NOT_SUPPORTED
+VkResult vkGetPhysicalDeviceImageFormatProperties(VkPhysicalDevice p, VkFormat f, VkImageType t, VkImageTiling tl, VkImageUsageFlags u, VkImageCreateFlags fl,
+                                                  VkImageFormatProperties *o) {
+    (void)f; (void)t; (void)tl; (void)u; (void)fl; if (p != MK_PHYS) mk_err("image format properties of %p", (void *)p);
+    memset(o, 0, sizeof *o);
+    if (mk_img_props_fail) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    o->maxExtent = (VkExtent3D){16384, 16384, 1}; o->maxMipLevels = 15; o->maxArrayLayers = 2048; o->sampleCounts = VK_SAMPLE_COUNT_1_BIT; o->maxResourceSize = 1ull << 32;
+    return VK_SUCCESS;
+}
+void vkUnmapMemory(VkDevice d, VkDeviceMemory m) {
+    (void)d; pthread_mutex_lock(&mk_mu); mk_obj *om = mk_find(MK_H(m), MK_MEMORY);
+    if (!om || !om->mapped) mk_err("vkUnmapMemory: memory not mapped"); else om->mapped = 0;
+    pthread_mutex_unlock(&mk_mu);
+}
+VkResult vkCreateShaderModule(VkDevice d, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a, VkShaderModule *out) {
+    (void)a; mk_dev_check(d, "vkCreateShaderModule");
+    if (!ci->codeSize || ci->codeSize % 4 || !ci->pCode || ci->pCode[0] != 0x07230203u) mk_err("vkCreateShaderModule: not SPIR-V (%zu bytes)", ci->codeSize);
+    pthread_mutex_lock(&mk_mu); mk_obj *o; const uint64_t h = mk_new(MK_SMOD, &o); o->size = ci->codeSize; pthread_mutex_unlock(&mk_mu);
+    *out = (VkShaderModule)(uintptr_t)h; return VK_SUCCESS;
+}
+void vkDestroyShaderModule(VkDevice d, VkShaderModule m, const VkAllocationCallbacks *a) { (void)a; (void)d; mk_del(MK_H(m), MK_SMOD); }
+VkResult vkCreateQueryPool(VkDevice d, const VkQueryPoolCreateInfo *ci, const VkAllocationCallbacks *a, VkQueryPool *out) {
+    (void)a; mk_dev_check(d, "vkCreateQueryPool");
+    const int occ = ci->queryType == VK_QUERY_TYPE_OCCLUSION;   // [stage 4: queries]
+    if ((ci->queryType != VK_QUERY_TYPE_TIMESTAMP || ci->queryCount > 64) && !(occ && ci->queryCount <= 4096)) mk_err("vkCreateQueryPool: type %d count %u", (int)ci->queryType, ci->queryCount);
+    pthread_mutex_lock(&mk_mu); mk_obj *o; const uint64_t h = mk_new(MK_QPOOL, &o); o->size = ci->queryCount;
+    if (occ) { o->qocclusion = 1; o->qocc = (uint32_t *)calloc(ci->queryCount, 4); o->qst = (uint8_t *)calloc(ci->queryCount, 1); }
+    pthread_mutex_unlock(&mk_mu);
+    *out = (VkQueryPool)(uintptr_t)h; return VK_SUCCESS;
+}
+void vkDestroyQueryPool(VkDevice d, VkQueryPool p, const VkAllocationCallbacks *a) { (void)a; (void)d; mk_del(MK_H(p), MK_QPOOL); }
+void vkCmdResetQueryPool(VkCommandBuffer cb, VkQueryPool p, uint32_t first, uint32_t n) {
+    pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdResetQueryPool", MK_E_RESET_QP); e->a[0] = MK_H(p); e->u[0] = first; e->u[1] = n;
+    mk_obj *o = mk_find(MK_H(p), MK_QPOOL);
+    if (!o || first + n > o->size) mk_err("vkCmdResetQueryPool: bad pool / range");
+    else if (o->qocclusion) {   // [stage 4: queries]
+        for (uint32_t i = 0; i < n; i++) { if (o->qst[first + i] == 2) mk_err("vkCmdResetQueryPool: query %u is active", first + i); o->qocc[first + i] = 0; o->qst[first + i] = 1; }
+    } else for (uint32_t i = 0; i < n; i++) o->qv[first + i] = 0;
+    pthread_mutex_unlock(&mk_mu);
+}
+void vkCmdWriteTimestamp(VkCommandBuffer cb, VkPipelineStageFlagBits st, VkQueryPool p, uint32_t q) {
+    pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdWriteTimestamp", MK_E_TIMESTAMP); e->a[0] = MK_H(p); e->u[0] = q; e->u[1] = (uint32_t)st;
+    mk_obj *o = mk_find(MK_H(p), MK_QPOOL);
+    if (!o || q >= o->size) mk_err("vkCmdWriteTimestamp: bad pool / query"); else { o->qv[q] = (mk_ts_clock += 1000); e->a[1] = o->qv[q]; }   // (written at record time: the mock GPU runs as recorded)
+    pthread_mutex_unlock(&mk_mu);
+}
+VkResult vkGetQueryPoolResults(VkDevice d, VkQueryPool p, uint32_t first, uint32_t n, size_t sz, void *data, VkDeviceSize stride, VkQueryResultFlags fl) {
+    (void)d; pthread_mutex_lock(&mk_mu); mk_obj *o = mk_find(MK_H(p), MK_QPOOL); VkResult r = VK_SUCCESS;
+    if (!o || first + n > o->size || !(fl & VK_QUERY_RESULT_64_BIT) || stride < 8 || sz < stride * (n - 1) + 8) { mk_err("vkGetQueryPoolResults: bad arguments"); r = VK_ERROR_DEVICE_LOST; }
+    else for (uint32_t i = 0; i < n; i++) { const uint64_t v = o->qv[first + i]; memcpy((uint8_t *)data + stride * i, &v, 8); if (!v) r = VK_NOT_READY; }
+    pthread_mutex_unlock(&mk_mu); return r;
+}
+VkResult vkCreateDescriptorPool(VkDevice d, const VkDescriptorPoolCreateInfo *ci, const VkAllocationCallbacks *a, VkDescriptorPool *out) {
+    (void)a; mk_dev_check(d, "vkCreateDescriptorPool");
+    if (!ci->maxSets || !ci->poolSizeCount) mk_err("vkCreateDescriptorPool: %u sets, %u sizes", ci->maxSets, ci->poolSizeCount);
+    pthread_mutex_lock(&mk_mu); mk_obj *o; const uint64_t h = mk_new(MK_DPOOL, &o); o->max_sets = ci->maxSets; pthread_mutex_unlock(&mk_mu);
+    *out = (VkDescriptorPool)(uintptr_t)h; return VK_SUCCESS;
+}
+void vkDestroyDescriptorPool(VkDevice d, VkDescriptorPool p, const VkAllocationCallbacks *a) { (void)a; mk_dev_check(d, "vkDestroyDescriptorPool"); mk_del(MK_H(p), MK_DPOOL); }
+VkResult vkAllocateDescriptorSets(VkDevice d, const VkDescriptorSetAllocateInfo *ai, VkDescriptorSet *out) {
+    mk_dev_check(d, "vkAllocateDescriptorSets"); pthread_mutex_lock(&mk_mu); VkResult r = VK_SUCCESS;
+    mk_obj *p = mk_find(MK_H(ai->descriptorPool), MK_DPOOL);
+    if (!p) { mk_err("vkAllocateDescriptorSets from a dead pool"); r = VK_ERROR_OUT_OF_POOL_MEMORY; }
+    else if (mk_fail_dset > 0) { mk_fail_dset--; r = VK_ERROR_OUT_OF_POOL_MEMORY; }
+    else if (p->nsets + ai->descriptorSetCount > p->max_sets) r = VK_ERROR_OUT_OF_POOL_MEMORY;
+    else for (uint32_t i = 0; i < ai->descriptorSetCount; i++) {
+        if (!mk_find(MK_H(ai->pSetLayouts[i]), MK_DSL)) mk_err("vkAllocateDescriptorSets with a dead set layout");
+        mk_obj *o; out[i] = (VkDescriptorSet)(uintptr_t)mk_new(MK_DSET, &o); o->set_layout = ai->pSetLayouts[i]; o->dpool = MK_H(ai->descriptorPool);
+        o->dw = (mk_dw *)calloc(MK_DW_MAX, sizeof *o->dw); p->nsets++;
+    }
+    pthread_mutex_unlock(&mk_mu); return r;
+}
+static int mk_is_img_desc(VkDescriptorType t) { return t == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || t == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || t == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || t == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT; }
+static int mk_is_buf_desc(VkDescriptorType t) { return t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC || t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC; }
+static int mk_is_dyn_desc(VkDescriptorType t) { return t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC || t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC; }
+static uint64_t mk_desc_writes, mk_input_reads;   // [P10] input-attachment descriptors seen by the validator at draws
+void vkUpdateDescriptorSets(VkDevice d, uint32_t n, const VkWriteDescriptorSet *w, uint32_t nc, const VkCopyDescriptorSet *c) {
+    (void)c; mk_dev_check(d, "vkUpdateDescriptorSets"); pthread_mutex_lock(&mk_mu);
+    if (nc) mk_err("vkUpdateDescriptorSets: copies are not modelled");
+    for (uint32_t i = 0; i < n; i++) {
+        mk_obj *s = mk_find(MK_H(w[i].dstSet), MK_DSET);
+        if (!s) { mk_err("descriptor write to a dead set"); continue; }
+        mk_obj *l = mk_any(MK_H(s->set_layout)); const VkDescriptorSetLayoutBinding *lb = NULL;
+        for (uint32_t k = 0; l && k < l->nb; k++) if (l->b[k].binding == w[i].dstBinding) lb = &l->b[k];
+        if (!lb) { mk_err("descriptor write to binding %u the set layout lacks", w[i].dstBinding); continue; }
+        if (lb->descriptorType != w[i].descriptorType) mk_err("descriptor write of type %d to binding %u of type %d", (int)w[i].descriptorType, w[i].dstBinding, (int)lb->descriptorType);
+        if (w[i].dstArrayElement + w[i].descriptorCount > lb->descriptorCount) mk_err("descriptor write beyond binding %u's count", w[i].dstBinding);
+        for (uint32_t k = 0; k < w[i].descriptorCount; k++) {
+            mk_dw x; memset(&x, 0, sizeof x); x.binding = w[i].dstBinding; x.elem = w[i].dstArrayElement + k; x.type = w[i].descriptorType;
+            if (mk_is_img_desc(x.type)) {
+                const VkDescriptorImageInfo *ii = &w[i].pImageInfo[k]; x.view = ii->imageView; x.smp = ii->sampler; x.layout = ii->imageLayout;
+                if (!mk_find(MK_H(x.view), MK_VIEW)) mk_err("descriptor write (binding %u): view %#llx is not live", x.binding, (unsigned long long)MK_H(x.view));
+                if (x.type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && !mk_find(MK_H(x.smp), MK_SAMPLER)) mk_err("descriptor write (binding %u): sampler is not live", x.binding);
+            } else if (mk_is_buf_desc(x.type)) {
+                const VkDescriptorBufferInfo *bi = &w[i].pBufferInfo[k]; x.buf = bi->buffer; x.off = bi->offset; x.range = bi->range;
+                mk_obj *b = mk_find(MK_H(x.buf), MK_BUFFER);
+                if (!b) mk_err("descriptor write (binding %u): buffer is not live", x.binding);
+                else if (!x.range || (x.range != VK_WHOLE_SIZE && x.off + x.range > b->size)) mk_err("descriptor write (binding %u): range %llu at %llu of a %llu-byte buffer", x.binding, (unsigned long long)x.range, (unsigned long long)x.off, (unsigned long long)b->size);
+                if (x.off % 64) mk_err("descriptor write (binding %u): offset %llu not aligned to 64", x.binding, (unsigned long long)x.off);
+                if ((x.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || x.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) && x.range > 65536) mk_err("uniform range %llu > 64 KiB", (unsigned long long)x.range);
+            }
+            uint32_t j = 0; while (j < s->ndw && (s->dw[j].binding != x.binding || s->dw[j].elem != x.elem)) j++;
+            if (j >= MK_DW_MAX) { mk_err("too many descriptors in one set"); break; }
+            s->dw[j] = x; if (j == s->ndw) s->ndw++;
+            mk_desc_writes++;
+        }
+    }
+    pthread_mutex_unlock(&mk_mu);
+}
+static MK_U const mk_dw *mk_set_dw(VkDescriptorSet set, uint32_t binding, uint32_t elem) {   // the test reads a set's descriptor
+    mk_obj *s = mk_obj_of(MK_H(set)); if (!s || s->kind != MK_DSET) return NULL;
+    for (uint32_t j = 0; j < s->ndw; j++) if (s->dw[j].binding == binding && s->dw[j].elem == elem) return &s->dw[j];
+    return NULL;
+}
+
+// ---- objects in flight
+static int mk_inflight_uses(uint64_t h) {   // under mk_mu
+    for (uint32_t i = 0; i < mk_nobj; i++) {
+        mk_obj *o = mk_obj_tab[i];
+        if (o->kind == MK_CB && o->pend_seq) for (uint32_t k = 0; k < o->nuses; k++) if (o->uses[k] == h) return 1;
+    }
+    return 0;
+}
+static void mk_use(mk_obj *cbo, uint64_t h) {
+    if (!h) return;
+    for (uint32_t k = 0; k < cbo->nuses; k++) if (cbo->uses[k] == h) return;
+    if (cbo->nuses == cbo->capuses) { cbo->capuses = cbo->capuses ? 2 * cbo->capuses : 64; cbo->uses = (uint64_t *)realloc(cbo->uses, sizeof *cbo->uses * cbo->capuses); }
+    cbo->uses[cbo->nuses++] = h;
+}
+static MK_U void mk_gpu_finish_all(void) { pthread_mutex_lock(&mk_mu); mk_gpu_done_upto(~0ull); pthread_mutex_unlock(&mk_mu); }
+
+// ---- the validator: replays one command buffer's recording at its submit (GPU order), under mk_mu
+static VkImageAspectFlags mk_fmt_aspects(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_D16_UNORM: case VK_FORMAT_X8_D24_UNORM_PACK32: case VK_FORMAT_D32_SFLOAT: return VK_IMAGE_ASPECT_DEPTH_BIT;
+    case VK_FORMAT_S8_UINT: return VK_IMAGE_ASPECT_STENCIL_BIT;
+    case VK_FORMAT_D16_UNORM_S8_UINT: case VK_FORMAT_D24_UNORM_S8_UINT: case VK_FORMAT_D32_SFLOAT_S8_UINT: return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    default: return VK_IMAGE_ASPECT_COLOR_BIT;
+    }
+}
+static int mk_rp_compat(const mk_rp *a, const mk_rp *b) {   // (Vulkan: equal but for load / store ops and layouts; [P10] every subpass)
+    if (a->natt != b->natt || a->nsub != b->nsub) return 0;
+    for (uint32_t i = 0; i < a->natt; i++) if (a->att[i].format != b->att[i].format || a->att[i].samples != b->att[i].samples) return 0;
+    for (uint32_t k = 0; k < a->nsub; k++) {
+        if (a->sub[k].ncolor != b->sub[k].ncolor || a->sub[k].has_depth != b->sub[k].has_depth || a->sub[k].ninput != b->sub[k].ninput) return 0;
+        for (uint32_t i = 0; i < a->sub[k].ncolor; i++) if (a->sub[k].color[i].attachment != b->sub[k].color[i].attachment) return 0;
+        for (uint32_t i = 0; i < a->sub[k].ninput; i++) if (a->sub[k].input[i].attachment != b->sub[k].input[i].attachment) return 0;
+        if (a->sub[k].has_depth && a->sub[k].depth.attachment != b->sub[k].depth.attachment) return 0;
+    }
+    return 1;
+}
+static uint32_t mk_mipdim(uint32_t s, uint32_t l) { s >>= l; return s ? s : 1; }
+static uint64_t mk_view_image(uint64_t v) { mk_obj *o = mk_any(v); return o && o->kind == MK_VIEW ? MK_H(o->vci.image) : 0; }
+
+typedef struct mk_vstate {
+    int in; mk_obj *rp, *fb; VkRect2D area; uint64_t att_img[12];
+    uint32_t sub, contents; mk_obj *rp_real;   // [P10] the current subpass, VkSubpassContents, the pass object itself (rp: its view of this subpass)
+    uint64_t gpipe, cpipe, gset, cset, glayout, clayout; uint32_t gndyn, cndyn, gdyn[16], cdyn[16];
+    uint64_t vb[8]; VkDeviceSize vboff[8]; uint64_t ib; VkDeviceSize iboff; uint32_t itype;
+    int vp, sc; VkRect2D scr; VkViewport vpv;
+    int qon, condon;   // [stage 4: queries]
+} mk_vstate;
+static VkCommandBuffer mk_v_cb; static const mk_ev *mk_v_ev;
+#define MK_V(...) do { if (mk_validate_on) { mk_val_errors++; printf("VALIDATION (cb %#llx, #%llu %s): ", (unsigned long long)MK_H(mk_v_cb), (unsigned long long)mk_v_ev->seq, mk_ev_name[mk_v_ev->op]); \
+    printf(__VA_ARGS__); printf("\n"); } } while (0)
+
+static mk_obj *mk_v_img(mk_obj *cbo, uint64_t img) {
+    mk_obj *o = mk_find(img, MK_IMAGE);
+    if (!o) MK_V("image %#llx is not live", (unsigned long long)img); else mk_use(cbo, img);
+    return o;
+}
+static void mk_v_whole(const mk_obj *im, const VkImageSubresourceRange *r) {
+    const uint32_t lc = r->levelCount == VK_REMAINING_MIP_LEVELS ? im->ici.mipLevels - r->baseMipLevel : r->levelCount;
+    const uint32_t ac = r->layerCount == VK_REMAINING_ARRAY_LAYERS ? im->ici.arrayLayers - r->baseArrayLayer : r->layerCount;
+    if (r->baseMipLevel || r->baseArrayLayer || lc != im->ici.mipLevels || ac != im->ici.arrayLayers) MK_V("barrier of part of an image (levels %u+%u of %u, layers %u+%u of %u): layouts are tracked per image", r->baseMipLevel, lc, im->ici.mipLevels, r->baseArrayLayer, ac, im->ici.arrayLayers);
+    if (r->aspectMask != mk_fmt_aspects(im->ici.format)) MK_V("barrier aspect %#x, the format %d has %#x", r->aspectMask, (int)im->ici.format, mk_fmt_aspects(im->ici.format));
+}
+// A bound set at a draw / dispatch: written fully, image layouts as the descriptors say, no attachment of the pass sampled, dynamic ranges.
+static void mk_v_set(mk_obj *cbo, const mk_vstate *st, uint64_t set, uint64_t pl_draw, uint64_t pl_bound, const uint32_t *dyn, uint32_t ndyn) {
+    mk_obj *pl = mk_any(pl_draw); mk_obj *sl = pl && pl->nset ? mk_any(MK_H(pl->set0)) : NULL;
+    if (!sl || !sl->nb) return;   // nothing statically used
+    if (!set) { MK_V("no descriptor set bound for a pipeline layout with %u bindings", sl->nb); return; }
+    mk_obj *pb = mk_any(pl_bound);
+    if (!pb || pb->set0 != pl->set0) MK_V("set bound with pipeline layout %#llx, the pipeline's layout %#llx has another set layout", (unsigned long long)pl_bound, (unsigned long long)pl_draw);
+    mk_obj *s = mk_find(set, MK_DSET);
+    if (!s) { MK_V("descriptor set %#llx is not live (pool destroyed?)", (unsigned long long)set); return; }
+    mk_use(cbo, set); mk_use(cbo, s->dpool);
+    if (MK_H(s->set_layout) != MK_H(pl->set0)) MK_V("set of layout %#llx used with a pipeline of set layout %#llx", (unsigned long long)MK_H(s->set_layout), (unsigned long long)MK_H(pl->set0));
+    // bindings in binding order (dynamic offsets follow it)
+    uint32_t order[64], n = sl->nb < 64 ? sl->nb : 64, kd = 0;
+    for (uint32_t i = 0; i < n; i++) order[i] = i;
+    for (uint32_t i = 1; i < n; i++) for (uint32_t j = i; j > 0 && sl->b[order[j]].binding < sl->b[order[j - 1]].binding; j--) { const uint32_t t = order[j]; order[j] = order[j - 1]; order[j - 1] = t; }
+    for (uint32_t i = 0; i < n; i++) {
+        const VkDescriptorSetLayoutBinding *lb = &sl->b[order[i]];
+        for (uint32_t k = 0; k < lb->descriptorCount; k++) {
+            const mk_dw *w = NULL;
+            for (uint32_t j = 0; j < s->ndw; j++) if (s->dw[j].binding == lb->binding && s->dw[j].elem == k) w = &s->dw[j];
+            if (!w) { MK_V("binding %u element %u of the set was never written", lb->binding, k); if (mk_is_dyn_desc(lb->descriptorType)) kd++; continue; }
+            if (mk_is_img_desc(w->type)) {
+                if (!mk_find(MK_H(w->view), MK_VIEW)) { MK_V("binding %u: view is dead", lb->binding); continue; }
+                mk_use(cbo, MK_H(w->view)); mk_use(cbo, MK_H(w->smp));
+                const uint64_t img = mk_view_image(MK_H(w->view)); mk_obj *im = mk_v_img(cbo, img); if (!im) continue;
+                const VkImageLayout want = w->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                if (w->type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {   // [P10] an input of the current subpass, in the layout its reference says
+                    int ok = 0; mk_input_reads++;
+                    if (st->in && st->rp_real) { const mk_rp *r = &st->rp_real->rp;
+                        for (uint32_t x = 0; x < r->sub[st->sub].ninput; x++) { const VkAttachmentReference *ar = &r->sub[st->sub].input[x]; if (ar->attachment < 12 && st->att_img[ar->attachment] == img && ar->layout == w->layout) ok = 1; } }
+                    if (!ok) MK_V("binding %u: input attachment descriptor of image %#llx (layout %d) is not an input of subpass %u", lb->binding, (unsigned long long)img, (int)w->layout, st->sub);
+                    if (im->gpu_layout != w->layout) MK_V("binding %u: input image %#llx is in layout %d, the descriptor says %d", lb->binding, (unsigned long long)img, (int)im->gpu_layout, (int)w->layout);
+                    continue;
+                }
+                if (w->layout != want && !(w->layout == VK_IMAGE_LAYOUT_GENERAL)) MK_V("binding %u: descriptor layout %d", lb->binding, (int)w->layout);
+                if (im->gpu_layout != w->layout) MK_V("binding %u: image %#llx is in layout %d, the descriptor says %d", lb->binding, (unsigned long long)img, (int)im->gpu_layout, (int)w->layout);
+                if (st->in) for (int a = 0; a < 12; a++) if (st->att_img[a] == img) MK_V("binding %u: image %#llx is sampled while it is an attachment of the render pass (feedback loop)", lb->binding, (unsigned long long)img);
+            } else if (mk_is_buf_desc(w->type)) {
+                mk_obj *b = mk_find(MK_H(w->buf), MK_BUFFER); if (!b) { MK_V("binding %u: buffer is dead", lb->binding); continue; }
+                mk_use(cbo, MK_H(w->buf));
+                uint64_t d = 0;
+                if (mk_is_dyn_desc(w->type)) {
+                    if (kd < ndyn) d = dyn[kd];
+                    kd++;
+                    if (d % 64) MK_V("binding %u: dynamic offset %llu not aligned", lb->binding, (unsigned long long)d);
+                }
+                if (w->off + d + w->range > b->size) MK_V("binding %u: offset %llu + dynamic %llu + range %llu beyond the %llu-byte buffer", lb->binding, (unsigned long long)w->off, (unsigned long long)d, (unsigned long long)w->range, (unsigned long long)b->size);
+            }
+        }
+    }
+    if (kd != ndyn) MK_V("%u dynamic offsets bound, the set layout has %u dynamic descriptors", ndyn, kd);
+}
+
+// ---- [stage 5.1 A5] the depth content model (mk_depth_on; vkn_stage3_test's shadow-cache block). Every D16_UNORM image keeps its level-0 /
+// layer-0 texels on the CPU, and the validator's replay (GPU order) executes on them: whole-image depth clears, render-pass load ops
+// (CLEAR: the value, DONT_CARE: garbage 0x5a5a), vkCmdClearAttachments rectangles, image copies, image -> buffer copies (into the buffer's
+// memory) and DRAWS. A draw with a depth test writes one constant z over one rectangle, both derived from a hash of what its fragments
+// depend on - by CONTENT, never by handle (two runs of the same scenario that create other objects in between give equal draws equal z):
+// the first 16 bytes the draw fetches from each vertex binding (bound offset + vertexOffset / firstVertex x stride), the first 8 index
+// bytes (bound offset + firstIndex x size), the index / vertex count, instances, the first 16 bytes of every buffer descriptor of the
+// bound set (dynamic offsets applied), the viewport and the scissor. The rectangle lies inside the viewport, cut by scissor, render area
+// and image; the depth compare op / write enable of the pipeline apply per texel (rasterizer discard, a predicate that discarded the draw:
+// nothing). So min(clear, z of every LESS draw) is order-free exactly as the shadow cache assumes, and GREATER / ALWAYS draws are not.
+static uint64_t mk_depth_draws;
+static uint16_t *mk_dpx(mk_obj *im) {
+    if (!mk_depth_on || !im || im->ici.format != VK_FORMAT_D16_UNORM) return NULL;
+    if (!im->dpx) {
+        const size_t n = (size_t)im->ici.extent.width * im->ici.extent.height;
+        im->dpx = (uint16_t *)malloc(n * 2); if (!im->dpx) return NULL;
+        for (size_t i = 0; i < n; i++) im->dpx[i] = 0x5a5a;   // undefined content
+    }
+    return im->dpx;
+}
+static uint16_t mk_q16(float d) { if (!(d > 0.0f)) return 0; if (d >= 1.0f) return 0xffff; return (uint16_t)(d * 65535.0f + 0.5f); }
+static void mk_dfill(mk_obj *im, int32_t x, int32_t y, int64_t w, int64_t h, uint16_t v) {
+    uint16_t *p = mk_dpx(im); if (!p) return;
+    const int64_t W = im->ici.extent.width, Hh = im->ici.extent.height;
+    int64_t x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y, x1 = (int64_t)x + w, y1 = (int64_t)y + h;
+    if (x1 > W) x1 = W;
+    if (y1 > Hh) y1 = Hh;
+    for (int64_t j = y0; j < y1; j++) for (int64_t i = x0; i < x1; i++) p[j * W + i] = v;
+}
+static uint64_t mk_hmix(uint64_t h, uint64_t v) { h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2); h ^= h >> 31; h *= 0xBF58476D1CE4E5B9ull; h ^= h >> 29; return h; }
+static uint64_t mk_hbytes(uint64_t h, uint64_t buf, uint64_t off, uint32_t n) {   // n bytes of a buffer's memory (zeros past its end / without memory)
+    mk_obj *b = mk_any(buf); uint8_t t[16] = {0};
+    if (n > 16) n = 16;
+    if (b && b->kind == MK_BUFFER && b->cpu) for (uint32_t i = 0; i < n && off + i < b->size; i++) t[i] = ((const uint8_t *)b->cpu)[off + i];
+    uint64_t a, c; memcpy(&a, t, 8); memcpy(&c, t + 8, 8);
+    return mk_hmix(mk_hmix(h, a), c);
+}
+static int mk_dcmp(VkCompareOp op, uint16_t z, uint16_t d) {
+    switch (op) {
+    case VK_COMPARE_OP_NEVER: return 0;
+    case VK_COMPARE_OP_LESS: return z < d;
+    case VK_COMPARE_OP_EQUAL: return z == d;
+    case VK_COMPARE_OP_LESS_OR_EQUAL: return z <= d;
+    case VK_COMPARE_OP_GREATER: return z > d;
+    case VK_COMPARE_OP_NOT_EQUAL: return z != d;
+    case VK_COMPARE_OP_GREATER_OR_EQUAL: return z >= d;
+    default: return 1;
+    }
+}
+// ---- [VK-SHADOWS-MOVING] a GEOMETRIC model for two kinds of draws (mk_geo_on; vkn_stage3_test's "moving" block): the hash model above
+// puts a draw's rectangle anywhere in its viewport, which says nothing about a scrolled layer. With mk_geo_on:
+//   - a draw whose vertex module is mk_geo_vs is a flat box: its vertices (float3 at offset 0 of binding 0, through the index buffer)
+//     go through World (the first 4 rows of the buffer descriptor at binding mk_geo_bw: x y z coefficients + translation each) and
+//     ViewProjection (4 rows at byte 128 of the descriptor at binding mk_geo_bp), then the viewport transform; it writes ONE z (the
+//     smallest clip z of its vertices) over the pixel rectangle [round(min), round(max)) of its vertices, cut by scissor / render area /
+//     image, with the pipeline's depth test. The test's numbers are whole pixels and binary fractions: exact in floats.
+//   - the scroll piece (vkn_shs.c: a 3-vertex non-indexed draw whose set has a 48-byte uniform block at binding 0 and a D16 image at
+//     binding 1): for every pixel of viewport and scissor it reads the layer texel at tile origin + (pixel - tile origin + offset) mod
+//     tile size, discards the clear value, and writes texel + par.x with the depth test - the fragment shader's text.
+static int mk_geo_on; static VkShaderModule mk_geo_vs; static uint32_t mk_geo_bw, mk_geo_bp; static uint64_t mk_geo_boxes, mk_geo_layers;
+static const uint8_t *mk_dbuf(const mk_vstate *st, mk_obj *p, uint32_t binding, uint64_t *avail, VkImageView *view) {
+    mk_obj *pl = mk_any(MK_H(p->gp.layout)); mk_obj *sl = pl && pl->nset ? mk_any(MK_H(pl->set0)) : NULL; mk_obj *s = st->gset ? mk_any(st->gset) : NULL;
+    if (!sl || !s || s->kind != MK_DSET) return NULL;
+    uint32_t order[64], n = sl->nb < 64 ? sl->nb : 64, kd = 0;
+    for (uint32_t i = 0; i < n; i++) order[i] = i;
+    for (uint32_t i = 1; i < n; i++) for (uint32_t j = i; j > 0 && sl->b[order[j]].binding < sl->b[order[j - 1]].binding; j--) { const uint32_t t = order[j]; order[j] = order[j - 1]; order[j - 1] = t; }
+    for (uint32_t i = 0; i < n; i++) {
+        const VkDescriptorSetLayoutBinding *lb = &sl->b[order[i]];
+        const mk_dw *w = NULL; for (uint32_t j = 0; j < s->ndw; j++) if (s->dw[j].binding == lb->binding && s->dw[j].elem == 0) w = &s->dw[j];
+        if (mk_is_buf_desc(lb->descriptorType)) {
+            uint64_t d = 0; if (mk_is_dyn_desc(lb->descriptorType)) { if (kd < st->gndyn) d = st->gdyn[kd]; kd++; }
+            if (lb->binding != binding) continue;
+            mk_obj *b = w ? mk_any(MK_H(w->buf)) : NULL;
+            if (!b || b->kind != MK_BUFFER || !b->cpu || w->off + d >= b->size) return NULL;
+            *avail = b->size - (w->off + d);
+            return (const uint8_t *)b->cpu + w->off + d;
+        } else if (lb->binding == binding) { if (w && view) *view = w->view; return NULL; }
+    }
+    return NULL;
+}
+// 1 = the draw was one of the two kinds (handled here); 0 = the hash model
+static int mk_dgeo(const mk_vstate *st, const mk_ev *e, mk_obj *im, uint16_t *px, mk_obj *p) {
+    if (!mk_geo_on) return 0;
+    const int idx = e->op == MK_E_DRAW_IDX;
+    const double vpx = st->vpv.x, vpy = st->vpv.y, vpw = st->vpv.width, vph = st->vpv.height;
+    int64_t cx0 = st->area.offset.x, cy0 = st->area.offset.y, cx1 = (int64_t)st->area.offset.x + st->area.extent.width, cy1 = (int64_t)st->area.offset.y + st->area.extent.height;
+    if (st->sc) {
+        if (cx0 < st->scr.offset.x) cx0 = st->scr.offset.x;
+        if (cy0 < st->scr.offset.y) cy0 = st->scr.offset.y;
+        if (cx1 > (int64_t)st->scr.offset.x + st->scr.extent.width) cx1 = (int64_t)st->scr.offset.x + st->scr.extent.width;
+        if (cy1 > (int64_t)st->scr.offset.y + st->scr.extent.height) cy1 = (int64_t)st->scr.offset.y + st->scr.extent.height;
+    }
+    if (cx0 < 0) cx0 = 0;
+    if (cy0 < 0) cy0 = 0;
+    if (cx1 > (int64_t)im->ici.extent.width) cx1 = im->ici.extent.width;
+    if (cy1 > (int64_t)im->ici.extent.height) cy1 = im->ici.extent.height;
+    const int64_t W = im->ici.extent.width; const VkCompareOp op = p->gp.ds.depthCompareOp; const int wr = p->gp.ds.depthWriteEnable != 0;
+    if (!idx && e->u[0] == 3) {   // the scroll piece?
+        uint64_t av = 0; VkImageView view = VK_NULL_HANDLE;
+        const uint8_t *u = mk_dbuf(st, p, 0, &av, NULL); (void)mk_dbuf(st, p, 1, &av, &view);
+        mk_obj *lim = view ? mk_find(mk_view_image(MK_H(view)), MK_IMAGE) : NULL; const uint16_t *lp = lim ? mk_dpx(lim) : NULL;
+        if (!u || !lp || lim == im) return 0;
+        int32_t iv[8]; float fv[4]; memcpy(iv, u, 32); memcpy(fv, u + 32, 16);
+        const int64_t vx0 = (int64_t)vpx, vy0 = (int64_t)(vph < 0 ? vpy + vph : vpy), vx1 = vx0 + (int64_t)vpw, vy1 = vy0 + (int64_t)(vph < 0 ? -vph : vph);
+        const int64_t LW = lim->ici.extent.width, LH = lim->ici.extent.height;
+        for (int64_t j = cy0 > vy0 ? cy0 : vy0; j < (cy1 < vy1 ? cy1 : vy1); j++) for (int64_t i = cx0 > vx0 ? cx0 : vx0; i < (cx1 < vx1 ? cx1 : vx1); i++) {
+            int64_t qx = i - iv[0] + iv[4], qy = j - iv[1] + iv[5];
+            if (qx >= iv[2]) qx -= iv[2];
+            if (qy >= iv[3]) qy -= iv[3];
+            const int64_t lx = iv[0] + qx, ly = iv[1] + qy;
+            if (lx < 0 || ly < 0 || lx >= LW || ly >= LH) { mk_err("scroll piece: layer texel (%lld, %lld) outside the layer", (long long)lx, (long long)ly); continue; }
+            const float d = (float)lp[ly * LW + lx] / 65535.0f;
+            if (d >= fv[1]) continue;
+            const uint16_t z = mk_q16(d + fv[0]); uint16_t *t = &px[j * W + i];
+            if (mk_dcmp(op, z, *t) && wr) *t = z;
+        }
+        mk_geo_layers++; mk_depth_draws++;
+        return 1;
+    }
+    if (!mk_geo_vs || p->gp.module[0] != mk_geo_vs) return 0;
+    uint64_t aw = 0, ap = 0;
+    const uint8_t *wb = mk_dbuf(st, p, mk_geo_bw, &aw, NULL), *pb = mk_dbuf(st, p, mk_geo_bp, &ap, NULL);
+    if (!wb || !pb || aw < 64 || ap < 192) { mk_err("geometric draw: World / per-view block missing"); return 1; }
+    float wm[16], vm[16]; memcpy(wm, wb, 64); memcpy(vm, pb + 128, 64);
+    uint32_t stride = 0; for (uint32_t i = 0; i < p->gp.nbind; i++) if (p->gp.bind[i].binding == 0) stride = p->gp.bind[i].stride;
+    mk_obj *vbo = mk_any(st->vb[0]), *ibo = idx ? mk_any(st->ib) : NULL;
+    const uint32_t cnt = e->u[0]; const int64_t vo = idx ? (int32_t)e->u[3] : (int64_t)e->u[2];
+    if (!stride || !vbo || !vbo->cpu || (idx && (!ibo || !ibo->cpu)) || !cnt || cnt > 64) { mk_err("geometric draw: buffers"); return 1; }
+    double x0 = 1e30, y0 = 1e30, x1 = -1e30, y1 = -1e30, zmin = 1e30;
+    for (uint32_t k = 0; k < cnt; k++) {
+        int64_t v;
+        if (idx) {
+            const uint64_t isz = st->itype == VK_INDEX_TYPE_UINT32 ? 4 : 2, at = st->iboff + ((uint64_t)e->u[2] + k) * isz;
+            if (at + isz > ibo->size) { mk_err("geometric draw: index past the buffer"); return 1; }
+            if (isz == 2) { uint16_t q; memcpy(&q, (const uint8_t *)ibo->cpu + at, 2); v = q; } else { uint32_t q; memcpy(&q, (const uint8_t *)ibo->cpu + at, 4); v = q; }
+        } else v = k;
+        const int64_t at = (int64_t)st->vboff[0] + (v + vo) * (int64_t)stride;
+        if (at < 0 || (uint64_t)at + 12 > vbo->size) { mk_err("geometric draw: vertex past the buffer"); return 1; }
+        float pt[3]; memcpy(pt, (const uint8_t *)vbo->cpu + at, 12);
+        float wp[4], cl[4];
+        for (int r = 0; r < 4; r++) wp[r] = pt[0] * wm[4 * r] + pt[1] * wm[4 * r + 1] + pt[2] * wm[4 * r + 2] + wm[4 * r + 3];
+        for (int r = 0; r < 4; r++) cl[r] = wp[0] * vm[4 * r] + wp[1] * vm[4 * r + 1] + wp[2] * vm[4 * r + 2] + wp[3] * vm[4 * r + 3];
+        const double xf = 0.5 * vpw * (double)cl[0] + (vpx + 0.5 * vpw), yf = 0.5 * vph * (double)cl[1] + (vpy + 0.5 * vph);
+        if (xf < x0) x0 = xf;
+        if (xf > x1) x1 = xf;
+        if (yf < y0) y0 = yf;
+        if (yf > y1) y1 = yf;
+        if (cl[2] < zmin) zmin = cl[2];
+    }
+    const int64_t rx0 = (int64_t)floor(x0 + 0.5), ry0 = (int64_t)floor(y0 + 0.5), rx1 = (int64_t)floor(x1 + 0.5), ry1 = (int64_t)floor(y1 + 0.5);
+    const uint16_t z = mk_q16((float)zmin);
+    for (int64_t j = ry0 > cy0 ? ry0 : cy0; j < (ry1 < cy1 ? ry1 : cy1); j++) for (int64_t i = rx0 > cx0 ? rx0 : cx0; i < (rx1 < cx1 ? rx1 : cx1); i++) { uint16_t *t = &px[j * W + i]; if (mk_dcmp(op, z, *t) && wr) *t = z; }
+    mk_geo_boxes++; mk_depth_draws++;
+    return 1;
+}
+// The z and rectangle of a draw (identity hash above). 0 = the draw writes nothing.
+static int mk_dmodel_draw(const mk_vstate *st, const mk_ev *e) {
+    if (!mk_depth_on || !st->in || !st->rp || !st->rp->rp.has_depth || e->u[7]) return 0;
+    const uint32_t da = st->rp->rp.depth.attachment; if (da >= 9) return 0;
+    mk_obj *im = st->att_img[da] ? mk_find(st->att_img[da], MK_IMAGE) : NULL; uint16_t *px = mk_dpx(im);
+    mk_obj *p = st->gpipe ? mk_find(st->gpipe, MK_PIPE) : NULL;
+    if (!px || !p || p->compute || p->gp.rs.rasterizerDiscardEnable || !p->gp.has_ds || !p->gp.ds.depthTestEnable) return 0;
+    if (mk_dgeo(st, e, im, px, p)) return 1;   // [VK-SHADOWS-MOVING] the geometric model (mk_geo_on)
+    const int idx = e->op == MK_E_DRAW_IDX;
+    uint64_t h = mk_hmix(0xD3, (uint64_t)e->u[0] | (uint64_t)e->u[1] << 32);
+    const int64_t vo = idx ? (int32_t)e->u[3] : (int64_t)e->u[2];
+    if (idx) { const uint64_t isz = st->itype == VK_INDEX_TYPE_UINT32 ? 4 : 2; h = mk_hbytes(h, st->ib, st->iboff + (uint64_t)e->u[2] * isz, 8); }
+    for (uint32_t i = 0; i < p->gp.nbind; i++) {
+        const VkVertexInputBindingDescription *b = &p->gp.bind[i]; if (b->binding >= 8) continue;
+        const int64_t a = (int64_t)st->vboff[b->binding] + (b->inputRate == VK_VERTEX_INPUT_RATE_VERTEX ? vo * (int64_t)b->stride : 0);
+        h = mk_hbytes(mk_hmix(h, b->binding), st->vb[b->binding], a < 0 ? 0 : (uint64_t)a, 16);
+    }
+    {   // the buffer descriptors of the bound set (binding order, dynamic offsets in that order)
+        mk_obj *pl = mk_any(MK_H(p->gp.layout)); mk_obj *sl = pl && pl->nset ? mk_any(MK_H(pl->set0)) : NULL; mk_obj *s = st->gset ? mk_any(st->gset) : NULL;
+        if (sl && s && s->kind == MK_DSET) {
+            uint32_t order[64], n = sl->nb < 64 ? sl->nb : 64, kd = 0;
+            for (uint32_t i = 0; i < n; i++) order[i] = i;
+            for (uint32_t i = 1; i < n; i++) for (uint32_t j = i; j > 0 && sl->b[order[j]].binding < sl->b[order[j - 1]].binding; j--) { const uint32_t t = order[j]; order[j] = order[j - 1]; order[j - 1] = t; }
+            for (uint32_t i = 0; i < n; i++) {
+                const VkDescriptorSetLayoutBinding *lb = &sl->b[order[i]];
+                if (!mk_is_buf_desc(lb->descriptorType)) continue;
+                const mk_dw *w = NULL; for (uint32_t j = 0; j < s->ndw; j++) if (s->dw[j].binding == lb->binding && s->dw[j].elem == 0) w = &s->dw[j];
+                uint64_t d = 0; if (mk_is_dyn_desc(lb->descriptorType)) { if (kd < st->gndyn) d = st->gdyn[kd]; kd++; }
+                if (w) h = mk_hbytes(mk_hmix(h, lb->binding), MK_H(w->buf), w->off + d, 16);
+            }
+        }
+    }
+    uint32_t vb[4]; memcpy(&vb[0], &st->vpv.x, 4); memcpy(&vb[1], &st->vpv.y, 4); memcpy(&vb[2], &st->vpv.width, 4); memcpy(&vb[3], &st->vpv.height, 4);
+    h = mk_hmix(mk_hmix(h, (uint64_t)vb[0] | (uint64_t)vb[1] << 32), (uint64_t)vb[2] | (uint64_t)vb[3] << 32);
+    h = mk_hmix(mk_hmix(h, (uint64_t)(uint32_t)st->scr.offset.x | (uint64_t)(uint32_t)st->scr.offset.y << 32), (uint64_t)st->scr.extent.width | (uint64_t)st->scr.extent.height << 32);
+    const uint16_t z = (uint16_t)(0x0800 + h % 0xF000);
+    // the rectangle: inside the viewport (its height may be negative: the backend's y flip)
+    const int64_t vx = (int64_t)st->vpv.x, vh = (int64_t)(st->vpv.height < 0 ? -st->vpv.height : st->vpv.height), vw = (int64_t)st->vpv.width;
+    const int64_t vy = (int64_t)(st->vpv.height < 0 ? st->vpv.y + st->vpv.height : st->vpv.y);
+    if (vw <= 0 || vh <= 0) return 0;
+    const int64_t rw = vw / 4 + (int64_t)((h >> 8) % (uint64_t)(vw / 2 + 1)), rh = vh / 4 + (int64_t)((h >> 20) % (uint64_t)(vh / 2 + 1));
+    int64_t x0 = vx + (int64_t)((h >> 32) % (uint64_t)(vw - rw + 1)), y0 = vy + (int64_t)((h >> 44) % (uint64_t)(vh - rh + 1)), x1 = x0 + rw, y1 = y0 + rh;
+    if (st->sc) { if (x0 < st->scr.offset.x) x0 = st->scr.offset.x; if (y0 < st->scr.offset.y) y0 = st->scr.offset.y;
+                  if (x1 > (int64_t)st->scr.offset.x + st->scr.extent.width) x1 = (int64_t)st->scr.offset.x + st->scr.extent.width;
+                  if (y1 > (int64_t)st->scr.offset.y + st->scr.extent.height) y1 = (int64_t)st->scr.offset.y + st->scr.extent.height; }
+    if (x0 < st->area.offset.x) x0 = st->area.offset.x;
+    if (y0 < st->area.offset.y) y0 = st->area.offset.y;
+    if (x1 > (int64_t)st->area.offset.x + st->area.extent.width) x1 = (int64_t)st->area.offset.x + st->area.extent.width;
+    if (y1 > (int64_t)st->area.offset.y + st->area.extent.height) y1 = (int64_t)st->area.offset.y + st->area.extent.height;
+    if (x1 > (int64_t)im->ici.extent.width) x1 = im->ici.extent.width;
+    if (y1 > (int64_t)im->ici.extent.height) y1 = im->ici.extent.height;
+    const int64_t W = im->ici.extent.width; const VkCompareOp op = p->gp.ds.depthCompareOp; const int wr = p->gp.ds.depthWriteEnable != 0;
+    for (int64_t j = y0 < 0 ? 0 : y0; j < y1; j++) for (int64_t i = x0 < 0 ? 0 : x0; i < x1; i++) { uint16_t *d = &px[j * W + i]; if (mk_dcmp(op, z, *d) && wr) *d = z; }
+    mk_depth_draws++;
+    return 1;
+}
+// One replayed command on the model (called by mk_replay after its own checks of the command, with the state before / after as noted).
+static void mk_dmodel(const mk_vstate *st, const mk_ev *e) {
+    if (!mk_depth_on) return;
+    switch (e->op) {
+    case MK_E_CLEAR_DS_IMG: {   // the whole image (its only level / layer)
+        mk_obj *im = mk_find(e->a[0], MK_IMAGE);
+        if (im && (e->r.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT)) mk_dfill(im, 0, 0, im->ici.extent.width, im->ici.extent.height, mk_q16(e->cv[0].depthStencil.depth));
+        break;
+    }
+    case MK_E_BEGIN_RP: {       // (st: the pass just begun) load ops of the depth attachment over the render area
+        if (!st->rp || !st->rp->rp.has_depth) break;
+        const uint32_t da = st->rp->rp.depth.attachment; if (da >= 9) break;
+        mk_obj *im = st->att_img[da] ? mk_find(st->att_img[da], MK_IMAGE) : NULL; if (!im) break;
+        const VkAttachmentLoadOp lo = st->rp->rp.att[da].loadOp;
+        if (lo == VK_ATTACHMENT_LOAD_OP_CLEAR) mk_dfill(im, e->rect.offset.x, e->rect.offset.y, e->rect.extent.width, e->rect.extent.height, mk_q16(da < e->n ? e->cv[da].depthStencil.depth : 0.0f));
+        else if (lo == VK_ATTACHMENT_LOAD_OP_DONT_CARE) mk_dfill(im, e->rect.offset.x, e->rect.offset.y, e->rect.extent.width, e->rect.extent.height, 0x5a5a);
+        break;
+    }
+    case MK_E_CLEAR_ATT: {
+        if (!st->rp || !st->rp->rp.has_depth) break;
+        const uint32_t da = st->rp->rp.depth.attachment; if (da >= 9) break;
+        mk_obj *im = st->att_img[da] ? mk_find(st->att_img[da], MK_IMAGE) : NULL; if (!im) break;
+        for (uint32_t i = 0; i < e->n; i++) if (e->ca[i].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT)
+            for (uint32_t r = 0; r < e->u[0] && r < 2; r++) mk_dfill(im, e->cr[r].rect.offset.x, e->cr[r].rect.offset.y, e->cr[r].rect.extent.width, e->cr[r].rect.extent.height, mk_q16(e->ca[i].clearValue.depthStencil.depth));
+        break;
+    }
+    case MK_E_COPY_IMG: {
+        mk_obj *s = mk_find(e->a[0], MK_IMAGE), *d = mk_find(e->a[1], MK_IMAGE); uint16_t *sp = mk_dpx(s), *dp = mk_dpx(d);
+        if (!sp || !dp) break;
+        for (uint32_t k = 0; k < e->n && k < 4; k++) {
+            const VkImageCopy *c = &e->ic[k];
+            if (c->srcSubresource.mipLevel || c->dstSubresource.mipLevel) continue;
+            for (uint32_t j = 0; j < c->extent.height; j++) for (uint32_t i = 0; i < c->extent.width; i++) {
+                const int64_t sx = c->srcOffset.x + i, sy = c->srcOffset.y + j, dx = c->dstOffset.x + i, dy = c->dstOffset.y + j;
+                if (sx < s->ici.extent.width && sy < s->ici.extent.height && dx < d->ici.extent.width && dy < d->ici.extent.height)
+                    dp[dy * d->ici.extent.width + dx] = sp[sy * s->ici.extent.width + sx];
+            }
+        }
+        break;
+    }
+    case MK_E_COPY_IMG_BUF: {
+        mk_obj *s = mk_find(e->a[0], MK_IMAGE), *b = mk_find(e->a[1], MK_BUFFER); uint16_t *sp = mk_dpx(s);
+        if (!sp || !b || !b->cpu || e->u[2]) break;
+        const uint32_t w = e->rect.extent.width, hh = e->rect.extent.height, row = e->u[0] ? e->u[0] : w;
+        for (uint32_t j = 0; j < hh; j++) for (uint32_t i = 0; i < w; i++) {
+            const uint64_t at = e->off[0] + ((uint64_t)j * row + i) * 2; const int64_t x = e->rect.offset.x + i, y = e->rect.offset.y + j;
+            if (at + 2 <= b->size && x < s->ici.extent.width && y < s->ici.extent.height) memcpy((uint8_t *)b->cpu + at, &sp[y * s->ici.extent.width + x], 2);
+        }
+        break;
+    }
+    case MK_E_DRAW: case MK_E_DRAW_IDX: mk_dmodel_draw(st, e); break;
+    default: break;
+    }
+}
+// The test's view of an image's model texels (NULL = not a D16 image / model off).
+static MK_U const uint16_t *mk_depth_px(VkImage img, uint32_t *w, uint32_t *h) {
+    pthread_mutex_lock(&mk_mu); mk_obj *o = mk_find(MK_H(img), MK_IMAGE); const uint16_t *p = mk_dpx(o);
+    if (w) *w = o ? o->ici.extent.width : 0;
+    if (h) *h = o ? o->ici.extent.height : 0;
+    pthread_mutex_unlock(&mk_mu); return p;
+}
+
+static void mk_replay_x(mk_obj *cbo, mk_obj *src, VkCommandBuffer cb, mk_vstate *stp);
+static void mk_replay(mk_obj *cbo, VkCommandBuffer cb) { cbo->nuses = 0; mk_replay_x(cbo, cbo, cb, NULL); }
+// cbo: the submitted buffer (owner of the uses); src / cb: the buffer whose log is replayed (a secondary one inside vkCmdExecuteCommands:
+// stp = the caller's state - the pass, the subpass and the attachments are inherited, nothing bound is)
+static void mk_replay_x(mk_obj *cbo, mk_obj *src, VkCommandBuffer cb, mk_vstate *stp) {
+    const VkCommandBuffer cb_up = mk_v_cb; mk_v_cb = cb;
+    static const mk_ev nil = {0}; mk_v_ev = &nil;
+    if (!src->began || src->ev_first < mk_ev_base) { MK_V("the log of this recording was reset before its submit"); mk_v_cb = cb_up; return; }
+    mk_vstate st; memset(&st, 0, sizeof st);
+    if (stp) { st.in = stp->in; st.rp = stp->rp; st.fb = stp->fb; st.area = stp->area; memcpy(st.att_img, stp->att_img, sizeof st.att_img); st.sub = stp->sub; st.rp_real = stp->rp_real; st.contents = 0; }
+    for (uint64_t seq = src->ev_first + 1; seq < mk_seq; seq++) {
+        const mk_ev *e = mk_ev_at(seq);
+        if (e->cb != cb) continue;
+        mk_v_ev = e;
+        if (e->op == MK_E_END_CB) { if (st.in && !stp) MK_V("command buffer ended inside a render pass"); if (st.qon || st.condon) MK_V("command buffer ended with a query / conditional block active"); break; }
+        if (e->op == MK_E_SUBMIT || e->op == MK_E_BEGIN_CB) { MK_V("recording without its end"); break; }
+        const int outside = e->op == MK_E_BARRIER || e->op == MK_E_COPY_BUF_IMG || e->op == MK_E_COPY_IMG || e->op == MK_E_BLIT_IMG || e->op == MK_E_CLEAR_COLOR_IMG ||
+                            e->op == MK_E_CLEAR_DS_IMG || e->op == MK_E_DISPATCH || e->op == MK_E_RESET_QP || e->op == MK_E_BEGIN_RP || e->op == MK_E_COPY_Q ||
+                            e->op == MK_E_COPY_IMG_BUF;   // [stage 5.1 A5]
+        if (outside && st.in) MK_V("not allowed inside a render pass");
+        const int inside = e->op == MK_E_END_RP || e->op == MK_E_CLEAR_ATT || e->op == MK_E_DRAW || e->op == MK_E_DRAW_IDX ||
+                           e->op == MK_E_BEGIN_Q || e->op == MK_E_END_Q || e->op == MK_E_BEGIN_COND || e->op == MK_E_END_COND ||   // [stage 4: queries] (the port's rule)
+                           e->op == MK_E_NEXT_SUBPASS || e->op == MK_E_EXECUTE;   // [P10]
+        if (inside && !st.in) MK_V("allowed only inside a render pass");
+        if (stp && (e->op == MK_E_BEGIN_RP || e->op == MK_E_END_RP || e->op == MK_E_NEXT_SUBPASS || e->op == MK_E_EXECUTE)) MK_V("not allowed in a secondary command buffer");
+        if (!stp && st.in && st.contents == 1 && e->op != MK_E_EXECUTE && e->op != MK_E_NEXT_SUBPASS && e->op != MK_E_END_RP && e->op != MK_E_TIMESTAMP) MK_V("inline command in a subpass whose contents are secondary command buffers");
+        if (!stp && st.in && st.contents == 0 && e->op == MK_E_EXECUTE) MK_V("vkCmdExecuteCommands in a subpass with inline contents");
+        switch (e->op) {
+        case MK_E_NEXT_SUBPASS: {   // [P10] the next subpass: its view of the pass, the layouts of what it references
+            if (!st.rp_real) break;
+            const mk_rp *r = &st.rp_real->rp;
+            if (st.qon || st.condon) MK_V("subpass ended with a query / conditional block active");
+            if (st.sub + 1 >= r->nsub) { MK_V("vkCmdNextSubpass beyond the pass's %u subpasses", r->nsub); break; }
+            st.sub++; st.contents = e->u[0];
+            mk_subview = *st.rp_real; mk_subview.rp.ncolor = r->sub[st.sub].ncolor; memcpy(mk_subview.rp.color, r->sub[st.sub].color, sizeof mk_subview.rp.color);
+            mk_subview.rp.has_depth = r->sub[st.sub].has_depth; mk_subview.rp.depth = r->sub[st.sub].depth; st.rp = &mk_subview;
+            for (uint32_t i = 0; i < r->natt && i < 12; i++) {
+                mk_obj *im = st.att_img[i] ? mk_find(st.att_img[i], MK_IMAGE) : NULL; if (!im) continue;
+                for (uint32_t c = 0; c < r->sub[st.sub].ncolor; c++) if (r->sub[st.sub].color[c].attachment == i) im->gpu_layout = r->sub[st.sub].color[c].layout;
+                if (r->sub[st.sub].has_depth && r->sub[st.sub].depth.attachment == i) im->gpu_layout = r->sub[st.sub].depth.layout;
+                for (uint32_t c = 0; c < r->sub[st.sub].ninput; c++) if (r->sub[st.sub].input[c].attachment == i) im->gpu_layout = r->sub[st.sub].input[c].layout;
+            }
+            st.gpipe = 0; st.gset = 0; memset(st.vb, 0, sizeof st.vb); st.ib = 0; st.vp = st.sc = 0;
+            break;
+        }
+        case MK_E_EXECUTE: {
+            mk_obj *so = mk_find(e->a[0], MK_CB);
+            if (!so) { MK_V("executed secondary buffer is dead"); break; }
+            {   // [P10 fix 3] what a driver takes from the begin of a secondary buffer (Turnip reads its subpass from the inheritance, not the caller)
+                mk_obj *irp = so->inh_rp ? mk_any(so->inh_rp) : NULL;
+                if (!(so->inh_flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) || !so->inh) MK_V("secondary buffer executed in a render pass without RENDER_PASS_CONTINUE / inheritance");
+                else if (!irp || irp->kind != MK_RP || !st.rp_real || !mk_rp_compat(&irp->rp, &st.rp_real->rp)) MK_V("secondary buffer inherits a render pass incompatible with the open one");
+                else if (so->inh_sub != st.sub) MK_V("secondary buffer inherits subpass %u, executed in subpass %u", so->inh_sub, st.sub);
+            }
+            { const mk_ev *keep = mk_v_ev; mk_replay_x(cbo, so, (VkCommandBuffer)(uintptr_t)e->a[0], &st); mk_v_ev = keep; }
+            st.gpipe = 0; st.gset = 0; memset(st.vb, 0, sizeof st.vb); st.ib = 0; st.vp = st.sc = 0;   // (nothing bound survives vkCmdExecuteCommands)
+            break;
+        }
+        case MK_E_BARRIER: {
+            if (!e->a[0]) break;
+            mk_obj *im = mk_v_img(cbo, e->a[0]); if (!im) break;
+            mk_v_whole(im, &e->r);
+            if (e->l0 != VK_IMAGE_LAYOUT_UNDEFINED && e->l0 != im->gpu_layout) MK_V("old layout %d, the image %#llx is in %d", (int)e->l0, (unsigned long long)e->a[0], (int)im->gpu_layout);
+            if (e->l1 == VK_IMAGE_LAYOUT_UNDEFINED || e->l1 == VK_IMAGE_LAYOUT_PREINITIALIZED) MK_V("new layout %d", (int)e->l1);
+            im->gpu_layout = e->l1;
+            break;
+        }
+        case MK_E_COPY_BUF_IMG: {
+            mk_obj *im = mk_v_img(cbo, e->a[0]); mk_use(cbo, e->a[1]);
+            if (im && (im->gpu_layout != e->l1 || (e->l1 != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL && e->l1 != VK_IMAGE_LAYOUT_GENERAL))) MK_V("destination layout %d, the image is in %d", (int)e->l1, (int)im->gpu_layout);
+            break;
+        }
+        case MK_E_COPY_IMG: case MK_E_BLIT_IMG: {
+            mk_obj *s = mk_v_img(cbo, e->a[0]), *d = mk_v_img(cbo, e->a[1]); if (!s || !d) break;
+            if (s->gpu_layout != e->l0 || (e->l0 != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && e->l0 != VK_IMAGE_LAYOUT_GENERAL)) MK_V("source layout %d, the image is in %d", (int)e->l0, (int)s->gpu_layout);
+            if (d->gpu_layout != e->l1 || (e->l1 != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL && e->l1 != VK_IMAGE_LAYOUT_GENERAL)) MK_V("destination layout %d, the image is in %d", (int)e->l1, (int)d->gpu_layout);
+            if (s == d) MK_V("copy of an image onto itself");
+            for (uint32_t i = 0; i < e->n && i < 4; i++) {
+                const VkImageSubresourceLayers *ss = e->op == MK_E_COPY_IMG ? &e->ic[i].srcSubresource : &e->ib[i].srcSubresource, *ds = e->op == MK_E_COPY_IMG ? &e->ic[i].dstSubresource : &e->ib[i].dstSubresource;
+                if (ss->mipLevel >= s->ici.mipLevels || ss->baseArrayLayer + ss->layerCount > s->ici.arrayLayers || ds->mipLevel >= d->ici.mipLevels || ds->baseArrayLayer + ds->layerCount > d->ici.arrayLayers)
+                    MK_V("region %u outside an image (src level %u layers %u+%u, dst level %u layers %u+%u)", i, ss->mipLevel, ss->baseArrayLayer, ss->layerCount, ds->mipLevel, ds->baseArrayLayer, ds->layerCount);
+                if (ss->aspectMask != mk_fmt_aspects(s->ici.format) || ds->aspectMask != mk_fmt_aspects(d->ici.format)) MK_V("region %u aspects %#x / %#x", i, ss->aspectMask, ds->aspectMask);
+                if (e->op == MK_E_COPY_IMG) {
+                    const VkImageCopy *c = &e->ic[i];
+                    if (c->srcOffset.x + c->extent.width > mk_mipdim(s->ici.extent.width, ss->mipLevel) || c->srcOffset.y + c->extent.height > mk_mipdim(s->ici.extent.height, ss->mipLevel) ||
+                        c->dstOffset.x + c->extent.width > mk_mipdim(d->ici.extent.width, ds->mipLevel) || c->dstOffset.y + c->extent.height > mk_mipdim(d->ici.extent.height, ds->mipLevel) ||
+                        c->srcOffset.z + c->extent.depth > mk_mipdim(s->ici.extent.depth, ss->mipLevel) || c->dstOffset.z + c->extent.depth > mk_mipdim(d->ici.extent.depth, ds->mipLevel))
+                        MK_V("copy region %u (%ux%ux%u) outside a level", i, c->extent.width, c->extent.height, c->extent.depth);
+                    if (ss->layerCount != ds->layerCount) MK_V("copy region %u: %u source layers, %u destination layers", i, ss->layerCount, ds->layerCount);
+                } else {
+                    const VkImageBlit *b = &e->ib[i];
+                    if ((uint32_t)b->srcOffsets[1].x > mk_mipdim(s->ici.extent.width, ss->mipLevel) || (uint32_t)b->srcOffsets[1].y > mk_mipdim(s->ici.extent.height, ss->mipLevel) ||
+                        (uint32_t)b->dstOffsets[1].x > mk_mipdim(d->ici.extent.width, ds->mipLevel) || (uint32_t)b->dstOffsets[1].y > mk_mipdim(d->ici.extent.height, ds->mipLevel))
+                        MK_V("blit region %u outside a level", i);
+                    if (mk_fmt_aspects(s->ici.format) != VK_IMAGE_ASPECT_COLOR_BIT && e->filter != VK_FILTER_NEAREST) MK_V("depth blit with a linear filter");
+                }
+            }
+            break;
+        }
+        case MK_E_CLEAR_COLOR_IMG: case MK_E_CLEAR_DS_IMG: {
+            mk_obj *im = mk_v_img(cbo, e->a[0]); if (!im) break;
+            if (im->gpu_layout != e->l1 || (e->l1 != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL && e->l1 != VK_IMAGE_LAYOUT_GENERAL)) MK_V("layout %d, the image is in %d", (int)e->l1, (int)im->gpu_layout);
+            const VkImageAspectFlags fa = mk_fmt_aspects(im->ici.format);
+            if (e->op == MK_E_CLEAR_COLOR_IMG ? fa != VK_IMAGE_ASPECT_COLOR_BIT || e->r.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT : (fa & VK_IMAGE_ASPECT_COLOR_BIT) || !e->r.aspectMask || (e->r.aspectMask & ~fa))
+                MK_V("aspect %#x of a format with %#x", e->r.aspectMask, fa);
+            if (e->r.baseMipLevel + e->r.levelCount > im->ici.mipLevels || e->r.baseArrayLayer + e->r.layerCount > im->ici.arrayLayers) MK_V("range outside the image");
+            break;
+        }
+        case MK_E_BEGIN_RP: {
+            mk_obj *rp = mk_find(e->a[0], MK_RP), *fb = mk_find(e->a[1], MK_FB);
+            if (!rp || !fb) { MK_V("dead render pass / framebuffer"); break; }
+            mk_use(cbo, e->a[0]); mk_use(cbo, e->a[1]);
+            mk_obj *fbrp = mk_any(MK_H(fb->fb_pass));
+            if (!fbrp || !mk_rp_compat(&fbrp->rp, &rp->rp)) MK_V("framebuffer of an incompatible render pass");
+            if (fb->fb_n != rp->rp.natt) MK_V("framebuffer with %u views, pass with %u attachments", fb->fb_n, rp->rp.natt);
+            if (e->rect.offset.x < 0 || e->rect.offset.y < 0 || e->rect.offset.x + e->rect.extent.width > fb->fb_w || e->rect.offset.y + e->rect.extent.height > fb->fb_h || !e->rect.extent.width || !e->rect.extent.height)
+                MK_V("render area %d,%d %ux%u outside the %ux%u framebuffer", e->rect.offset.x, e->rect.offset.y, e->rect.extent.width, e->rect.extent.height, fb->fb_w, fb->fb_h);
+            st.in = 1; st.rp = rp; st.fb = fb; st.area = e->rect; memset(st.att_img, 0, sizeof st.att_img); st.sub = 0; st.rp_real = rp; st.contents = e->u[0];   // [P10]
+            for (uint32_t i = 0; i < rp->rp.natt && i < fb->fb_n; i++) {
+                const VkAttachmentDescription *ad = &rp->rp.att[i];
+                mk_obj *v = mk_find(MK_H(fb->fb_view[i]), MK_VIEW); if (!v) { MK_V("attachment %u: dead view", i); continue; }
+                mk_use(cbo, MK_H(fb->fb_view[i]));
+                mk_obj *im = mk_v_img(cbo, MK_H(v->vci.image)); if (!im) continue;
+                st.att_img[i] = MK_H(v->vci.image);
+                if (v->vci.format != ad->format) MK_V("attachment %u: view format %d, pass format %d", i, (int)v->vci.format, (int)ad->format);
+                if (v->vci.subresourceRange.levelCount != 1 || v->vci.subresourceRange.layerCount != 1) MK_V("attachment %u: view of %u levels / %u layers", i, v->vci.subresourceRange.levelCount, v->vci.subresourceRange.layerCount);
+                const uint32_t lv = v->vci.subresourceRange.baseMipLevel;
+                if (mk_mipdim(im->ici.extent.width, lv) < fb->fb_w || mk_mipdim(im->ici.extent.height, lv) < fb->fb_h) MK_V("attachment %u: level %u smaller than the framebuffer", i, lv);
+                if (ad->initialLayout != VK_IMAGE_LAYOUT_UNDEFINED && ad->initialLayout != im->gpu_layout) MK_V("attachment %u: initial layout %d, the image %#llx is in %d", i, (int)ad->initialLayout, (unsigned long long)MK_H(v->vci.image), (int)im->gpu_layout);
+                if ((ad->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR || ad->stencilLoadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) && e->u[1] <= i) MK_V("attachment %u is cleared, only %u clear values", i, e->u[1]);
+                VkImageLayout in_layout = ad->finalLayout;
+                for (uint32_t c = 0; c < rp->rp.ncolor; c++) if (rp->rp.color[c].attachment == i) in_layout = rp->rp.color[c].layout;
+                if (rp->rp.has_depth && rp->rp.depth.attachment == i) in_layout = rp->rp.depth.layout;
+                im->gpu_layout = in_layout;
+            }
+            break;
+        }
+        case MK_E_BEGIN_Q: if (st.qon) MK_V("query begun while one is active"); st.qon = 1; break;   // [stage 4: queries]
+        case MK_E_END_Q: if (!st.qon) MK_V("query ended without one active"); st.qon = 0; break;
+        case MK_E_BEGIN_COND: if (st.condon) MK_V("conditional block nested"); st.condon = 1; break;
+        case MK_E_END_COND: if (!st.condon) MK_V("conditional block ended without one active"); st.condon = 0; break;
+        case MK_E_END_RP:
+            if (st.qon) MK_V("render pass ended with an active query");
+            if (st.condon) MK_V("render pass ended inside a conditional block");
+            if (st.rp_real && st.sub + 1 != st.rp_real->rp.nsub) MK_V("render pass ended in subpass %u of %u", st.sub, st.rp_real->rp.nsub);   // [P10]
+            if (st.rp && st.fb) for (uint32_t i = 0; i < st.rp->rp.natt && i < 12; i++) { mk_obj *im = st.att_img[i] ? mk_find(st.att_img[i], MK_IMAGE) : NULL; if (im) im->gpu_layout = st.rp->rp.att[i].finalLayout; }
+            st.in = 0; st.rp = st.fb = NULL; st.rp_real = NULL; st.sub = 0; st.contents = 0; memset(st.att_img, 0, sizeof st.att_img);
+            break;
+        case MK_E_CLEAR_ATT:
+            if (!st.rp) break;
+            for (uint32_t i = 0; i < e->n; i++) {
+                const VkClearAttachment *ca = &e->ca[i];
+                if (ca->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) {
+                    if (ca->aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || ca->colorAttachment >= st.rp->rp.ncolor || st.rp->rp.color[ca->colorAttachment].attachment == VK_ATTACHMENT_UNUSED) MK_V("colour attachment %u is not in the subpass", ca->colorAttachment);
+                } else if (!st.rp->rp.has_depth || (ca->aspectMask & ~mk_fmt_aspects(st.rp->rp.att[st.rp->rp.depth.attachment].format))) MK_V("depth / stencil clear (aspect %#x) without such an attachment", ca->aspectMask);
+            }
+            for (uint32_t i = 0; i < e->u[0] && i < 2; i++) {
+                const VkClearRect *r = &e->cr[i];
+                if (r->rect.offset.x < st.area.offset.x || r->rect.offset.y < st.area.offset.y || r->rect.offset.x + r->rect.extent.width > st.area.offset.x + st.area.extent.width ||
+                    r->rect.offset.y + r->rect.extent.height > st.area.offset.y + st.area.extent.height || !r->rect.extent.width || !r->rect.extent.height) MK_V("clear rect outside the render area");
+                if (r->baseArrayLayer != 0 || r->layerCount != 1) MK_V("clear rect layers %u+%u of a 1-layer framebuffer", r->baseArrayLayer, r->layerCount);
+            }
+            break;
+        case MK_E_BIND_PIPE: {
+            mk_obj *p = mk_find(e->a[0], MK_PIPE); if (!p) { MK_V("dead pipeline"); break; }
+            mk_use(cbo, e->a[0]);
+            if ((e->u[0] == VK_PIPELINE_BIND_POINT_COMPUTE) != (p->compute != 0)) MK_V("pipeline bound at the wrong bind point");
+            if (e->u[0] == VK_PIPELINE_BIND_POINT_COMPUTE) st.cpipe = e->a[0]; else st.gpipe = e->a[0];
+            break;
+        }
+        case MK_E_BIND_SETS: {
+            mk_obj *s = mk_find(e->a[1], MK_DSET), *pl = mk_find(e->a[0], MK_PL);
+            if (!s || !pl) { MK_V("dead set / pipeline layout"); break; }
+            if (MK_H(pl->set0) != MK_H(s->set_layout)) MK_V("set of layout %#llx bound with a pipeline layout of set layout %#llx", (unsigned long long)MK_H(s->set_layout), (unsigned long long)MK_H(pl->set0));
+            if (e->u[0] == VK_PIPELINE_BIND_POINT_COMPUTE) { st.cset = e->a[1]; st.clayout = e->a[0]; st.cndyn = e->n; memcpy(st.cdyn, e->dyn, sizeof st.cdyn); }
+            else { st.gset = e->a[1]; st.glayout = e->a[0]; st.gndyn = e->n; memcpy(st.gdyn, e->dyn, sizeof st.gdyn); }
+            break;
+        }
+        case MK_E_BIND_VB:
+            for (uint32_t i = 0; i < e->u[1] && i < 4; i++) if (e->u[0] + i < 8) { st.vb[e->u[0] + i] = e->a[i]; st.vboff[e->u[0] + i] = e->off[i]; mk_use(cbo, e->a[i]); if (!mk_find(e->a[i], MK_BUFFER)) MK_V("dead vertex buffer"); }
+            break;
+        case MK_E_BIND_IB: st.ib = e->a[0]; st.iboff = e->off[0]; st.itype = e->u[0]; mk_use(cbo, e->a[0]); if (!mk_find(e->a[0], MK_BUFFER)) MK_V("dead index buffer"); break;
+        case MK_E_VIEWPORT: if (e->u[0] || e->u[1] != 1 || !(e->vp.width > 0) || e->vp.height == 0) MK_V("viewport %g x %g", e->vp.width, e->vp.height); st.vp = 1; st.vpv = e->vp; break;
+        case MK_E_SCISSOR: if (e->u[0] || e->u[1] != 1 || e->rect.offset.x < 0 || e->rect.offset.y < 0) MK_V("scissor %d,%d", e->rect.offset.x, e->rect.offset.y); st.sc = 1; st.scr = e->rect; break;
+        case MK_E_DRAW: case MK_E_DRAW_IDX: {
+            if (!st.in || !st.rp) break;
+            mk_obj *p = st.gpipe ? mk_find(st.gpipe, MK_PIPE) : NULL;
+            if (!p || p->compute) { MK_V("draw without a graphics pipeline"); break; }
+            mk_obj *prp = mk_any(MK_H(p->gp.pass));
+            if (!prp || !mk_rp_compat(&prp->rp, &st.rp->rp)) MK_V("pipeline built for a render pass incompatible with the open one");
+            if (p->gp.subpass != st.sub) MK_V("pipeline of subpass %u drawn in subpass %u", p->gp.subpass, st.sub);   // [P10]
+            int dvp = 0, dsc = 0; for (uint32_t i = 0; i < p->gp.ndyn; i++) { dvp |= p->gp.dyn[i] == VK_DYNAMIC_STATE_VIEWPORT; dsc |= p->gp.dyn[i] == VK_DYNAMIC_STATE_SCISSOR; }
+            if (dvp && !st.vp) MK_V("draw without a viewport");
+            if (dsc && !st.sc) MK_V("draw without a scissor");
+            if (st.sc && (st.scr.offset.x < st.area.offset.x || st.scr.offset.y < st.area.offset.y || st.scr.offset.x + st.scr.extent.width > st.area.offset.x + st.area.extent.width ||
+                          st.scr.offset.y + st.scr.extent.height > st.area.offset.y + st.area.extent.height)) MK_V("scissor %d,%d %ux%u outside the render area %ux%u", st.scr.offset.x, st.scr.offset.y, st.scr.extent.width, st.scr.extent.height, st.area.extent.width, st.area.extent.height);
+            for (uint32_t i = 0; i < p->gp.nbind; i++) { const uint32_t b = p->gp.bind[i].binding; if (b >= 8 || !st.vb[b]) MK_V("vertex binding %u not bound", b); }
+            if (e->op == MK_E_DRAW_IDX) {
+                mk_obj *ib = st.ib ? mk_find(st.ib, MK_BUFFER) : NULL;
+                if (!ib) MK_V("indexed draw without an index buffer");
+                else { const uint64_t isz = st.itype == VK_INDEX_TYPE_UINT32 ? 4 : 2; if (st.iboff + ((uint64_t)e->u[2] + e->u[0]) * isz > ib->size) MK_V("indices beyond the index buffer"); }
+            }
+            mk_v_set(cbo, &st, st.gset, MK_H(p->gp.layout), st.glayout, st.gdyn, st.gndyn);
+            break;
+        }
+        case MK_E_DISPATCH: {
+            mk_obj *p = st.cpipe ? mk_find(st.cpipe, MK_PIPE) : NULL;
+            if (!p || !p->compute) { MK_V("dispatch without a compute pipeline"); break; }
+            mk_v_set(cbo, &st, st.cset, MK_H(p->cs_layout), st.clayout, st.cdyn, st.cndyn);
+            break;
+        }
+        case MK_E_COPY_IMG_BUF: {   // [stage 5.1 A5]
+            mk_obj *im = mk_v_img(cbo, e->a[0]); mk_use(cbo, e->a[1]);
+            if (im && (im->gpu_layout != e->l0 || (e->l0 != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && e->l0 != VK_IMAGE_LAYOUT_GENERAL))) MK_V("source layout %d, the image is in %d", (int)e->l0, (int)im->gpu_layout);
+            if (!mk_find(e->a[1], MK_BUFFER)) MK_V("dead destination buffer");
+            break;
+        }
+        default: break;
+        }
+        mk_dmodel(&st, e);   // [stage 5.1 A5] the depth content model (mk_depth_on only)
+    }
+    if (stp) { stp->qon = st.qon; stp->condon = st.condon; }
+    mk_v_cb = cb_up;
+}
+
+// ---------------------------------------------------------------- the shader loader of mode 1 (vkn_shlib.h; it took over the translator's doors)
+typedef struct mk_bundle { char key[17]; xbg_vkn_stage st; } mk_bundle;
+static mk_bundle mk_bundles[64]; static int mk_nbundles;   // (the whole stage-3 suite with test_rt's extensions adds more than 32)
+static int mk_xbg_down;                         // vkn_shlib_shader returns -1 (the library not initialised)
+static pthread_t mk_main_thread;
+static int mk_xbg_calls, mk_xbg_off_main, mk_key_calls, mk_alpha_calls, mk_retype_calls, mk_variant_off_main;
+static uint32_t mk_alpha_func; static float mk_alpha_ref; static uint64_t mk_retype_code; static void *mk_variant_xs;
+// gate: while mk_gate_on, vkn_shlib_shader for the key mk_gate_key blocks (the worker stays inside the call)
+static pthread_mutex_t mk_gate_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t mk_gate_cv = PTHREAD_COND_INITIALIZER;
+static int mk_gate_on, mk_gate_inside; static char mk_gate_key[17];
+
+static MK_U xbg_vkn_stage *mk_bundle_add(const char *key, uint32_t stage) {
+    if (mk_nbundles >= (int)(sizeof mk_bundles / sizeof mk_bundles[0])) { fprintf(stderr, "mk_bundle_add: the bundle table is full\n"); abort(); }
+    mk_bundle *b = &mk_bundles[mk_nbundles++]; memset(b, 0, sizeof *b);
+    memcpy(b->key, key, 16); b->key[16] = 0;
+    b->st.stage = stage; b->st.shader = (void *)(uintptr_t)(0x5a000 + 0x100 * mk_nbundles);
+    b->st.module = (VkShaderModule)(uintptr_t)(0x6a0000ull + 0x100 * mk_nbundles);
+    return &b->st;
+}
+static MK_U void mk_bind(xbg_vkn_stage *s, uint32_t orig, uint32_t type, uint32_t source, uint32_t slot, uint32_t bytes) {
+    xbg_shader_binding *b = &s->bindings[s->binding_count++]; memset(b, 0, sizeof *b);
+    b->binding = orig * 6 + s->stage; b->type = type; b->count = 1; b->bytes = bytes; b->source = source; b->slot = slot; b->sampler_slot = 0xffffffffu;
+}
+int xbg_shader_program_key(const void *control, const void *code, char out_hex17[17]) {
+    (void)code; __atomic_add_fetch(&mk_key_calls, 1, __ATOMIC_RELAXED);
+    const char *c = (const char *)control;
+    if (c[0] == '!') return -1;
+    memcpy(out_hex17, c, 16); out_hex17[16] = 0;
+    return 0;
+}
+int vkn_shlib_on(void) { return 1; }
+int vkn_shlib_shader(const char *key, const void *control, const void *code, xbg_vkn_stage *out) {
+    (void)control; (void)code;
+    __atomic_add_fetch(&mk_xbg_calls, 1, __ATOMIC_RELAXED);
+    if (pthread_equal(pthread_self(), mk_main_thread)) __atomic_add_fetch(&mk_xbg_off_main, 0, __ATOMIC_RELAXED); else __atomic_add_fetch(&mk_xbg_off_main, 1, __ATOMIC_RELAXED);
+    pthread_mutex_lock(&mk_gate_mu);
+    if (mk_gate_on && !strcmp(key, mk_gate_key)) { mk_gate_inside = 1; pthread_cond_broadcast(&mk_gate_cv); while (mk_gate_on) pthread_cond_wait(&mk_gate_cv, &mk_gate_mu); mk_gate_inside = 0; }
+    pthread_mutex_unlock(&mk_gate_mu);
+    if (mk_xbg_down) return -1;
+    for (int i = 0; i < mk_nbundles; i++) if (!strcmp(mk_bundles[i].key, key)) { *out = mk_bundles[i].st; return 0; }
+    return 1;
+}
+VkShaderModule vkn_shlib_alpha_module(void *shader, uint32_t func, float ref) {
+    mk_alpha_calls++; mk_alpha_func = func; mk_alpha_ref = ref; mk_variant_xs = shader;
+    if (!pthread_equal(pthread_self(), mk_main_thread)) mk_variant_off_main++;
+    return (VkShaderModule)(uintptr_t)(0x7a00000ull + func);
+}
+VkShaderModule vkn_shlib_retype_module(void *shader, uint64_t code) {
+    mk_retype_calls++; mk_retype_code = code; mk_variant_xs = shader;
+    if (!pthread_equal(pthread_self(), mk_main_thread)) mk_variant_off_main++;
+    return (VkShaderModule)(uintptr_t)(0x7b00000ull + (code & 0xffff));
+}
+// [P10 fix 2] the render-scale floats sb._m5[i] at byte 192 + 16 i (std140 float array: stride 16), as xbg_vulkan.cpp writes them (the
+// mock wrote them in a row before, which hid the stride bug of the tile pass's check); mk_support_m5_1: the value of _m5[1] (a test sets
+// it to something else than 1 to see the tile pass refuse)
+static float mk_support_m5_1 = 1.0f;
+void xbg_support_defaults(void *bytes1392, float width, float height) {   // the layout of vkn_shader.h's comment (xbg_vulkan.cpp)
+    float *f = (float *)bytes1392; memset(bytes1392, 0, 1392);
+    f[144 / 4] = 1.0f / width; f[148 / 4] = 1.0f / height; f[160 / 4] = width; f[164 / 4] = height;
+    for (int i = 0; i < 73; i++) f[192 / 4 + 4 * i] = i == 1 ? mk_support_m5_1 : 1.0f;
+}
+// ---------------------------------------------------------------- [stage 5.5] the canonical journal (mk_jr_on; test_rt)
+typedef struct mk_jr_rec { uint64_t h; uint32_t nev, ndraw; } mk_jr_rec;
+static mk_jr_rec *mk_jr; static uint32_t mk_jr_n, mk_jr_cap;
+// [rt P6] a value that is a handle of this mock as (kind, number among its kind): a run that makes fewer objects of one kind (descriptor
+// sets reused) names the objects of the other kinds the same
+static uint64_t mk_jr_hnd(uint64_t v) {
+    if (v < MK_BASE || (v - MK_BASE) % MK_STEP) return v;
+    const uint64_t i = (v - MK_BASE) / MK_STEP;
+    if (i >= mk_nobj) return v;
+    const mk_obj *o = mk_obj_tab[i];
+    return 0xC0DE000000000000ull | (uint64_t)o->kind << 40 | o->kser;
+}
+static uint64_t mk_jr_mix(uint64_t h, uint64_t v) { h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2); return h * 0xff51afd7ed558ccdull; }
+static uint64_t mk_jr_bytes(uint64_t h, const void *p, uint64_t n) { const uint8_t *b = (const uint8_t *)p; for (uint64_t i = 0; i < n; i++) h = (h ^ b[i]) * 1099511628211ull; return h; }
+// The last event of op in cb's recording before `to` (BIND_VB: the one that set `binding`); NULL = none.
+static const mk_ev *mk_jr_last(VkCommandBuffer cb, uint64_t from, uint64_t to, int op, int binding, int bp) {
+    for (uint64_t s = to; s-- > from && s >= mk_ev_base;) {
+        const mk_ev *e = mk_ev_at(s);
+        if (!e || e->cb != cb || e->op != op) continue;
+        if (op == MK_E_BIND_VB && !((uint32_t)binding >= e->u[0] && (uint32_t)binding < e->u[0] + e->u[1])) continue;
+        if (op == MK_E_BIND_PIPE && (int)e->u[0] != bp) continue;
+        return e;
+    }
+    return NULL;
+}
+static uint64_t mk_jr_buf(uint64_t h, uint64_t buf, uint64_t off, uint64_t len) {   // the bytes of a buffer range (clamped), under mk_mu
+    mk_obj *o = mk_any(buf);
+    if (!o || o->kind != MK_BUFFER || !o->cpu) return mk_jr_mix(h, 0xdead);
+    if (off > o->size) return mk_jr_mix(h, 0xbeef);
+    if (len > o->size - off) len = o->size - off;
+    return mk_jr_bytes(mk_jr_mix(h, len), (const uint8_t *)o->cpu + off, len);
+}
+static uint64_t mk_jr_draw(VkCommandBuffer cb, const mk_ev *e, int indexed) {
+    mk_obj *co = mk_any(MK_H(cb));
+    if (!co) return 0;
+    const uint64_t from = co->ev_first, to = e->seq;
+    const mk_ev *bp = mk_jr_last(cb, from, to, MK_E_BIND_PIPE, 0, (int)VK_PIPELINE_BIND_POINT_GRAPHICS);
+    mk_obj *po = bp ? mk_any(bp->a[0]) : NULL;
+    uint64_t h = 0x5a5a;
+    int64_t vmin = 0, vmax = -1;
+    const uint32_t inst = e->u[1], finst = indexed ? e->u[4] : e->u[3];
+    if (indexed) {
+        const mk_ev *ib = mk_jr_last(cb, from, to, MK_E_BIND_IB, 0, 0);
+        if (!ib) return 0xbad1;
+        const uint32_t isz = ib->u[0] == (uint32_t)VK_INDEX_TYPE_UINT32 ? 4 : 2;
+        mk_obj *bo = mk_any(ib->a[0]);
+        const uint64_t at = ib->off[0] + (uint64_t)e->u[2] * isz, n = (uint64_t)e->u[0] * isz;
+        if (!bo || !bo->cpu || at + n > bo->size) return 0xbad2;
+        const uint8_t *ix = (const uint8_t *)bo->cpu + at;
+        h = mk_jr_bytes(h, ix, n);
+        int64_t mn = INT64_MAX, mx = -1;
+        for (uint32_t i = 0; i < e->u[0]; i++) { uint32_t v = 0; memcpy(&v, ix + (uint64_t)i * isz, isz); if ((int64_t)v < mn) mn = v; if ((int64_t)v > mx) mx = v; }
+        if (mx >= 0) { vmin = (int32_t)e->u[3] + mn; vmax = (int32_t)e->u[3] + mx; }
+    } else if (e->u[0]) { vmin = e->u[2]; vmax = (int64_t)e->u[2] + e->u[0] - 1; }
+    if (po && po->kind == MK_PIPE && !po->compute)
+        for (uint32_t i = 0; i < po->gp.nbind; i++) {
+            const VkVertexInputBindingDescription *b = &po->gp.bind[i];
+            const mk_ev *vb = mk_jr_last(cb, from, to, MK_E_BIND_VB, (int)b->binding, 0);
+            h = mk_jr_mix(h, b->binding);
+            if (!vb) { h = mk_jr_mix(h, 0xbad3); continue; }
+            const uint32_t k = b->binding - vb->u[0];
+            const uint64_t buf = vb->a[k], off = vb->off[k];
+            if (!b->stride) { h = mk_jr_buf(h, buf, off, 16); continue; }
+            if (b->inputRate == VK_VERTEX_INPUT_RATE_INSTANCE) { h = mk_jr_buf(h, buf, off + (uint64_t)finst * b->stride, (uint64_t)inst * b->stride); continue; }
+            if (vmax < vmin || vmin < 0) { h = mk_jr_mix(h, 0x7e57); continue; }
+            h = mk_jr_buf(h, buf, off + (uint64_t)vmin * b->stride, (uint64_t)(vmax - vmin + 1) * b->stride);
+        }
+    return h;
+}
+static int mk_jr_recording(void) {   // under mk_mu: a command buffer that began since the log's start is still recording
+    for (uint32_t i = 0; i < mk_nobj; i++) { const mk_obj *o = mk_obj_tab[i]; if (o->kind == MK_CB && o->live && o->cb_state == 1 && o->ev_first >= mk_ev_base) return 1; }
+    return 0;
+}
+static void mk_jr_submit(mk_obj *cbo, VkCommandBuffer cb, const mk_ev *sub) {   // under mk_mu
+    uint64_t h = 0x6a09e667f3bcc908ull; uint32_t nev = 0, nd = 0;
+    for (uint64_t s = cbo->ev_first; s <= sub->seq; s++) {
+        const mk_ev *e = mk_ev_at(s);
+        if (!e || e->cb != cb) continue;
+        const int op = e->op;
+        if (op == MK_E_TIMESTAMP || op == MK_E_RESET_QP || op == MK_E_BIND_VB || op == MK_E_BIND_IB) continue;
+        nev++; h = mk_jr_mix(h, (uint64_t)op);
+        if (op == MK_E_DRAW || op == MK_E_DRAW_IDX) {   // counts, first instance, the predicate's verdict, the bytes read
+            nd++; h = mk_jr_mix(h, e->u[0]); h = mk_jr_mix(h, e->u[1]); h = mk_jr_mix(h, op == MK_E_DRAW_IDX ? e->u[4] : e->u[3]); h = mk_jr_mix(h, e->u[7]); h = mk_jr_mix(h, e->jh);
+            continue;
+        }
+        if (op == MK_E_SUBMIT) { h = mk_jr_mix(h, mk_jr_hnd(e->a[0])); continue; }
+        if (op == MK_E_BIND_SETS) {   // [rt P6] the set by what it holds (descriptors in binding order, a dynamic offset added to its descriptor's),
+                                      // not by its handle: a set reused / made fresh with the same content, or an offset moved between the
+                                      // descriptor and the dynamic offset, reads the same
+            mk_obj *so = mk_any(e->a[1]);   // (under mk_mu)
+            h = mk_jr_mix(h, e->u[0]); h = mk_jr_mix(h, mk_jr_hnd(e->a[0])); h = mk_jr_mix(h, e->u[1]); h = mk_jr_mix(h, e->u[2]);
+            if (!so || so->kind != MK_DSET) { h = mk_jr_mix(h, e->a[1]); for (uint32_t k = 0; k < e->n; k++) h = mk_jr_mix(h, e->dyn[k]); continue; }
+            uint8_t used[256]; memset(used, 0, sizeof used); uint32_t kd = 0;
+            for (uint32_t c = 0; c < so->ndw && c < 256; c++) {
+                uint32_t best = ~0u;
+                for (uint32_t j = 0; j < so->ndw && j < 256; j++) if (!used[j] && (best == ~0u || so->dw[j].binding < so->dw[best].binding ||
+                    (so->dw[j].binding == so->dw[best].binding && so->dw[j].elem < so->dw[best].elem))) best = j;
+                if (best == ~0u) break;
+                used[best] = 1; const mk_dw *x = &so->dw[best];
+                h = mk_jr_mix(h, (uint64_t)x->binding << 32 | x->elem); h = mk_jr_mix(h, (uint64_t)x->type);
+                if (mk_is_buf_desc(x->type)) {
+                    uint64_t off = x->off;
+                    if (x->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC || x->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) off += kd < e->n ? e->dyn[kd++] : 0;
+                    h = mk_jr_mix(h, mk_jr_hnd(MK_H(x->buf))); h = mk_jr_mix(h, off); h = mk_jr_mix(h, x->range);
+                } else { h = mk_jr_mix(h, mk_jr_hnd(MK_H(x->view))); h = mk_jr_mix(h, mk_jr_hnd(MK_H(x->smp))); h = mk_jr_mix(h, (uint64_t)x->layout); }
+            }
+            continue;
+        }
+        for (int i = 0; i < 4; i++) h = mk_jr_mix(h, mk_jr_hnd(e->a[i]));
+        for (int i = 0; i < 8; i++) h = mk_jr_mix(h, e->u[i]);
+        h = mk_jr_mix(h, (uint64_t)e->l0 << 32 | (uint32_t)e->l1);
+        h = mk_jr_bytes(h, &e->r, sizeof e->r); h = mk_jr_bytes(h, &e->rect, sizeof e->rect); h = mk_jr_bytes(h, &e->vp, sizeof e->vp);
+        h = mk_jr_mix(h, e->n); h = mk_jr_bytes(h, e->cv, sizeof e->cv); h = mk_jr_bytes(h, e->ca, sizeof e->ca); h = mk_jr_bytes(h, e->cr, sizeof e->cr);
+        h = mk_jr_bytes(h, e->dyn, sizeof e->dyn); h = mk_jr_bytes(h, e->off, sizeof e->off); h = mk_jr_bytes(h, e->ic, sizeof e->ic);
+        h = mk_jr_bytes(h, e->ib, sizeof e->ib); h = mk_jr_mix(h, (uint64_t)e->filter);
+    }
+    if (mk_jr_n == mk_jr_cap) { mk_jr_cap = mk_jr_cap ? 2 * mk_jr_cap : 1024; mk_jr = (mk_jr_rec *)realloc(mk_jr, mk_jr_cap * sizeof *mk_jr); }
+    if (mk_jr) { mk_jr[mk_jr_n].h = h; mk_jr[mk_jr_n].nev = nev; mk_jr[mk_jr_n].ndraw = nd; mk_jr_n++; }
+}
+#endif
