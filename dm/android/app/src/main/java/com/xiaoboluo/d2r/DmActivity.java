@@ -50,7 +50,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Locale;
 
-public class DmActivity extends Activity implements SurfaceHolder.Callback, DisplayManager.DisplayListener, InputManager.InputDeviceListener, FrontMenu.Host, FrontMenu.Owner {
+public class DmActivity extends Activity implements SurfaceHolder.Callback, DisplayManager.DisplayListener, InputManager.InputDeviceListener, FrontMenu.Host, FrontMenu.Owner, GearHost {
     static final boolean ETERNAL = "eternal".equals(BuildConfig.DM_GAME);   // [ETERNAL] DOOM Eternal: the DOOM front end, own data folder
     static final boolean DOOM = "doom".equals(BuildConfig.DM_GAME) || ETERNAL;
     static final String DATA_DIR = ETERNAL ? "DOOM Eternal Mobile" : "DOOM Mobile";   // [DOOM] Download/<DATA_DIR>/{romfs,dm,drivers}
@@ -107,6 +107,7 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
             finish(); return;
         }
         current = new WeakReference<>(this);
+        drivers = new VkDrivers(this);   // [front] the shared gear's driver choice, crash guard and driver manager (GearHost.drivers)
         displays = getSystemService(DisplayManager.class);
         if (displays != null) displays.registerDisplayListener(this, null);
         inputs = getSystemService(InputManager.class);
@@ -140,7 +141,7 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
     @Override public FrontMenu frontMenu() { return front; }
     @Override public boolean ready() { return started; }
     @Override public void hold(boolean on) { if (!libraryLoaded) return; try { nativeHold(on); } catch (UnsatisfiedLinkError e) { android.util.Log.e("dm", "nativeHold missing: the game is not paused (" + e.getMessage() + ")"); } }
-    @Override public void gameSettings() { showDoomSettings(); }
+    @Override public void gameSettings() { new GearSettings(this).show(); }   // [front] the shared gear dialog (EternalGear's rows)
     @Override public FrontMenu.Saves saves() { if (saves == null) saves = SaveTransfer.forGame(this, DATA_DIR); return saves; }
     @Override public void quit() {
         android.util.Log.i("dm", "[java] quit from the pause menu");
@@ -161,12 +162,7 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
         try { if (libraryLoaded && started) return nativeOpmode() != 0; } catch (UnsatisfiedLinkError e) { /* the library has no nativeOpmode */ }
         return doomPrefs().getInt("front_opmode", 1) != 0;
     }
-    @Override public boolean setDocked(boolean on) {
-        try { nativeSetOpmode(on ? 1 : 0); } catch (UnsatisfiedLinkError e) { android.util.Log.e("dm", "nativeSetOpmode missing: " + e.getMessage()); return false; }
-        doomPrefs().edit().putInt("front_opmode", on ? 1 : 0).apply();
-        android.util.Log.i("dm", "[java] Switch mode -> " + (on ? "docked" : "handheld"));
-        return true;
-    }
+    @Override public boolean setDocked(boolean on) { return GearPages.setOpmode(this, on, DmActivity::nativeSetOpmode); }   // the gear's Switch mode row too
 
     private void immersiveBars() {
         WindowInsetsController c = getWindow().getInsetsController();
@@ -294,213 +290,34 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
     }
 
 
-    // [DOOM] Graphics options (gear button on the on-screen pad). Kept in SharedPreferences and handed to the native host as
-    // environment variables before the library loads (hle_args.c turns them into the game's +set arguments, vulkan_present.cpp
-    // reads the sharpening), so a change applies at the next start of the game.
-    static final float[] RES_FRACTIONS = {1.0f, 0.85f, 0.75f, 0.67f};
-    static final String[] RES_LABELS = {"100% (720p)", "85% (612p)", "75% (540p)", "67% (480p)"};
-    static final String[] SHARPEN_STOPS = {"", "1.0", "0.5", "0.2"};
-    static final String[] SHARPEN_LABELS = {"Выкл", "Слабая", "Средняя", "Сильная"};
-    static final float[] AA_STRENGTHS = {0f, 0.5f, 1.0f, 1.5f, 2.0f};
-    static final String[] AA_LABELS = {"Как на Switch", "0.5", "1", "1.5", "2"};
-    static final String[] LANG_CODES = {"", "ru", "en-US"};
-    static final String[] LANG_LABELS = {"Как в системе", "Русский", "English"};
-    static final float[] LOOK_GAINS = {0.6f, 0.8f, 1.0f, 1.3f, 1.7f};
-    static final String[] LOOK_LABELS = {"0.6", "0.8", "1.0", "1.3", "1.7"};
-    static final float[] DEADZONES = {0f, 0.08f, 0.15f, 0.25f};
-    static final String[] DEADZONE_LABELS = {"Нет", "Малая", "Средняя", "Большая"};
-    static final String[] GEAR_LABELS = {"Обычная", "Полупрозрачная"};   // DoomPadView.GEAR_* (settings/gear button look, as DOOM 2016's gear dialog)
-    static final int[] DRS_FPS = {30, 45, 60};   // [ETERNAL ui2] DRS target (DM_DOOM_DRS_FPS, as DOOM 2016's r6 option)
-    static final int DRS_FPS_DEFAULT = 45;   // hle_eternal_ui.c default too
-    static int nearest(float[] v, float x) { int b = 0; for (int i = 1; i < v.length; i++) if (Math.abs(v[i] - x) < Math.abs(v[b] - x)) b = i; return b; }
-
+    // ---- [front] GearHost: the shared gear dialog (frontend-common GearSettings / GearPages / VkDrivers / DriverManager, docs/FRONTEND_UNIFIED.md
+    // "Gear", frontend-common/migration/eternal.md); Eternal's own rows (dynamic resolution, aim assist, TU_DM_OPT) and the order are EternalGear.java.
+    // Prefs as before the move: "doom_graphics" (res, sharpen, drs, drs_fps, driver, lang, aa, rumble, front_opmode) and the pad's "doom_controls".
+    private VkDrivers drivers;   // made in onCreate: the start's driver choice, the crash guard, the gear's list and the driver manager
+    private final float[] gearStats = new float[4];
     private SharedPreferences doomPrefs() { return getSharedPreferences("doom_graphics", MODE_PRIVATE); }
-
-    private void applyDoomSettings() {
-        SharedPreferences p = doomPrefs();
-        try {
-            if (p.getInt("front_opmode", 1) == 0) Os.setenv("DM_OPMODE", "0", true);   // [front] the pause menu's handheld pick (docked = the default, unset)
-            if (p.getBoolean("drs", false)) Os.setenv("DM_DOOM_DRS", "1", true); else Os.unsetenv("DM_DOOM_DRS");
-            Os.setenv("DM_DOOM_DRS_FPS", String.valueOf(p.getInt("drs_fps", DRS_FPS_DEFAULT)), true);   // [ETERNAL ui2] used while the DRS is on
-            int res = p.getInt("res", 0);
-            if (res > 0 && res < RES_FRACTIONS.length) Os.setenv("DM_DOOM_RES", String.valueOf(RES_FRACTIONS[res]), true); else Os.unsetenv("DM_DOOM_RES");
-            int sh = p.getInt("sharpen", 0);
-            if (sh > 0 && sh < SHARPEN_STOPS.length) Os.setenv("DM_GFX_SHARPEN", SHARPEN_STOPS[sh], true); else Os.unsetenv("DM_GFX_SHARPEN");
-            // Vulkan driver (vk_driver.c): adrenotools packages under <data>/drivers/<name>/ (meta.json + the library) are copied to
-            // private storage (a driver must be loaded from there); the package chosen in the dialog sets DM_VK_DRIVER, which dm/env
-            // can also set (DM_VK_DRIVER=<name>). The hooks adrenotools loads live in nativeLibraryDir.
-            Os.setenv("DM_NATIVE_LIB_DIR", getApplicationInfo().nativeLibraryDir, true);
-            File drivers = new File(getFilesDir(), "drivers");
-            Os.setenv("DM_DRIVERS_DIR", drivers.getAbsolutePath(), true);
-            importAssetDrivers(drivers);
-            importDrivers(new File(Environment.getExternalStorageDirectory(), "Download/" + DATA_DIR + "/drivers"), drivers);
-            // [ETERNAL drv] our Turnip's patch 0001 options (TU_DM_OPT): the ones verified on the device; dm/env (TU_DM_OPT=...) overrides
-            Os.setenv("TU_DM_OPT", DEFAULT_TU_DM_OPT, false);
-            // Game language (DOOM takes it from the system like on the Switch: hle_oe.c GetDesiredLanguage reads DM_LANG; jni sets
-            // DM_LANG from the phone locale only when it is unset). "" = follow the phone.
-            // Aim assist strength (hle_hid.c DM_AA_STRENGTH: the game's single-player assist scaled; 0 = the game's weak MP-method assist)
-            Os.setenv("DM_AA_STRENGTH", String.valueOf(p.getFloat("aa", 1.0f)), true);
-            // Rumble (haptics_android.c): off by default since 28.10 (owner: it only drains the battery); DM_RUMBLE=0 hides the vibration devices.
-            Os.setenv("DM_RUMBLE", p.getBoolean("rumble", false) ? "1" : "0", true);
-            String lang = p.getString("lang", "");
-            if (!lang.isEmpty()) Os.setenv("DM_LANG", lang, true);
-            String drv = chosenDriver(p);
-            if (!drv.isEmpty()) Os.setenv("DM_VK_DRIVER", drv, true); else Os.unsetenv("DM_VK_DRIVER");
-        } catch (ErrnoException e) { android.util.Log.e("dm", "doom settings: " + e); }
-    }
-
-    // Driver packages in private storage (imported at launch from Download/<DATA_DIR>/drivers), sorted by folder name.
-    private String[] driverPackages() {
-        File[] dirs = new File(getFilesDir(), "drivers").listFiles(); java.util.ArrayList<String> out = new java.util.ArrayList<>();
-        if (dirs != null) for (File d : dirs) { File[] fs = d.isDirectory() ? d.listFiles() : null; if (fs == null) continue;
-            for (File f : fs) if (f.getName().endsWith(".so")) { out.add(d.getName()); break; } }
-        java.util.Collections.sort(out); return out.toArray(new String[0]);
-    }
-    // "<meta.json name> (<folder>)", or just the folder name when there is no readable meta.json.
-    private String driverLabel(String name) {
-        File m = new File(new File(new File(getFilesDir(), "drivers"), name), "meta.json");
-        try (java.io.FileInputStream in = new java.io.FileInputStream(m)) {
-            byte[] b = new byte[(int) Math.min(m.length(), 65536)]; int n = in.read(b);
-            String t = new org.json.JSONObject(new String(b, 0, Math.max(n, 0), "UTF-8")).optString("name", "");
-            if (!t.isEmpty()) return t + " (" + name + ")";
-        } catch (Exception e) { /* no or unreadable meta.json */ }
-        return name;
-    }
-
-    // [ETERNAL drv] The driver package bundled in the APK (assets/drivers/<name>/, -PdmDriverAssets) is the default until the player picks
-    // one in the dialog ("" there = the system driver). vk_driver.c falls back to the system driver where it does not load (no Adreno).
-    static final String DEFAULT_DRIVER = "turnip27-occ3", DEFAULT_TU_DM_OPT = "occ,ccu,lrz";
-    private String chosenDriver(SharedPreferences p) {
-        if (p.contains("driver")) return p.getString("driver", "");
-        return new File(new File(new File(getFilesDir(), "drivers"), DEFAULT_DRIVER), "libvulkan_freedreno.so").isFile() ? DEFAULT_DRIVER : "";
-    }
-    // Copy the APK's driver packages (assets/drivers/<name>/) into <dst>/<name>/ once per APK install (stamp = lastUpdateTime).
-    private void importAssetDrivers(File dst) {
-        android.content.res.AssetManager am = getAssets(); long stamp;
-        try { stamp = getPackageManager().getPackageInfo(getPackageName(), 0).lastUpdateTime; } catch (Exception e) { return; }
-        String[] names; try { names = am.list("drivers"); } catch (java.io.IOException e) { return; }
-        if (names == null) return;
-        for (String name : names) {
-            String[] files; try { files = am.list("drivers/" + name); } catch (java.io.IOException e) { continue; }
-            if (files == null || files.length == 0) continue;
-            File out = new File(dst, name), st = new File(out, ".apk-stamp"); out.mkdirs();
-            if (st.length() > 0) try (java.io.FileInputStream in = new java.io.FileInputStream(st)) {
-                byte[] b = new byte[32]; int n = in.read(b); if (n > 0 && new String(b, 0, n).trim().equals(String.valueOf(stamp))) continue;
-            } catch (java.io.IOException e) { /* copy again */ }
-            boolean ok = true;
-            for (String f : files) try (java.io.InputStream in = am.open("drivers/" + name + "/" + f); java.io.OutputStream os = new java.io.FileOutputStream(new File(out, f))) {
-                byte[] buf = new byte[1 << 16]; int n; while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
-            } catch (java.io.IOException e) { ok = false; android.util.Log.e("dm", "bundled driver " + name + ": " + e); }
-            if (ok) try (java.io.FileOutputStream os = new java.io.FileOutputStream(st)) { os.write(String.valueOf(stamp).getBytes()); android.util.Log.i("dm", "bundled driver " + name + " installed"); } catch (java.io.IOException e) { /* next launch copies again */ }
-        }
-    }
-
-    // Copy every driver package <src>/<name>/{meta.json, library} into <dst>/<name>/ when missing or of another size.
-    private static void importDrivers(File src, File dst) {
-        File[] dirs = src.listFiles(); if (dirs == null) return;
-        for (File d : dirs) {
-            File[] files = d.isDirectory() ? d.listFiles() : null; if (files == null) continue;
-            File out = new File(dst, d.getName()); out.mkdirs();
-            for (File f : files) {
-                File o = new File(out, f.getName());
-                if (o.length() == f.length()) continue;
-                try (java.io.InputStream in = new java.io.FileInputStream(f); java.io.OutputStream os = new java.io.FileOutputStream(o)) {
-                    byte[] buf = new byte[1 << 16]; int n; while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
-                    android.util.Log.i("dm", "driver package " + d.getName() + ": " + f.getName() + " copied");
-                } catch (java.io.IOException e) { android.util.Log.e("dm", "driver package " + d.getName() + ": " + e); }
-            }
-        }
-    }
-
-    void showDoomSettings() {
-        runOnUiThread(() -> {
-            SharedPreferences p = doomPrefs();
-            LinearLayout box = new LinearLayout(this); box.setOrientation(LinearLayout.VERTICAL); box.setPadding(48, 24, 48, 0);
-            // [ETERNAL ui2] dynamic resolution: switched live (nativeSetDrs), its target fps shown while ticked (nativeSetDrsFps), both kept for the next start
-            int drsNow = -1; try { if (libraryLoaded) drsNow = nativeGetDrs(); } catch (Throwable t) { android.util.Log.e("dm", "nativeGetDrs: " + t); }
-            CheckBox drs = new CheckBox(this); drs.setText("Динамическое разрешение (снижает 3D при нагрузке, сразу)"); drs.setChecked(drsNow >= 0 ? drsNow == 1 : p.getBoolean("drs", false)); box.addView(drs);
-            TextView drsFpsL = new TextView(this); drsFpsL.setText("Цель динамического разрешения, кадров/с:"); drsFpsL.setPadding(0, 12, 0, 0); box.addView(drsFpsL);
-            RadioGroup drsFps = new RadioGroup(this); drsFps.setOrientation(RadioGroup.HORIZONTAL);
-            for (int i = 0; i < DRS_FPS.length; i++) { RadioButton r = new RadioButton(this); r.setText(String.valueOf(DRS_FPS[i])); r.setId(9500 + i); drsFps.addView(r); }
-            { int at = DRS_FPS.length - 1; for (int i = 0; i < DRS_FPS.length; i++) if (DRS_FPS[i] == p.getInt("drs_fps", DRS_FPS_DEFAULT)) at = i; drsFps.check(9500 + at); }
-            box.addView(drsFps);
-            Runnable drsFpsShow = () -> { int v = drs.isChecked() ? android.view.View.VISIBLE : android.view.View.GONE; drsFpsL.setVisibility(v); drsFps.setVisibility(v); };
-            drsFpsShow.run(); drs.setOnCheckedChangeListener((b, c) -> drsFpsShow.run());
-            // Vulkan driver: the system one, or any adrenotools package found under Download/<DATA_DIR>/drivers/<name>/ (one folder
-            // per package, e.g. Turnip builds for different Adreno generations), labelled with the name from its meta.json.
-            TextView drvL = new TextView(this); drvL.setText("Драйвер Vulkan (со следующего запуска):"); drvL.setPadding(0, 24, 0, 0); box.addView(drvL);
-            RadioGroup drvG = new RadioGroup(this); drvG.setOrientation(RadioGroup.VERTICAL);
-            final String[] drvNames = driverPackages();
-            { RadioButton r = new RadioButton(this); r.setText("Системный (драйвер производителя)"); r.setId(7000); drvG.addView(r); }
-            for (int i = 0; i < drvNames.length; i++) { RadioButton r = new RadioButton(this); r.setText(driverLabel(drvNames[i])); r.setId(7001 + i); drvG.addView(r); }
-            { String cur = chosenDriver(p); int di = -1; for (int i = 0; i < drvNames.length; i++) if (drvNames[i].equals(cur)) di = i; drvG.check(7000 + di + 1); }
-            box.addView(drvG);
-            TextView langL = new TextView(this); langL.setText("Язык игры (тексты и озвучка, со следующего запуска):"); langL.setPadding(0, 24, 0, 0); box.addView(langL);
-            RadioGroup langG = new RadioGroup(this); langG.setOrientation(RadioGroup.HORIZONTAL);
-            for (int i = 0; i < LANG_CODES.length; i++) { RadioButton r = new RadioButton(this); r.setText(LANG_LABELS[i]); r.setId(5000 + i); langG.addView(r); }
-            { String cur = p.getString("lang", ""); int li = 0; for (int i = 0; i < LANG_CODES.length; i++) if (LANG_CODES[i].equals(cur)) li = i; langG.check(5000 + li); }
-            box.addView(langG);
-            TextView aaL = new TextView(this); aaL.setText("Помощь в прицеливании (со следующего запуска):"); aaL.setPadding(0, 24, 0, 0); box.addView(aaL);
-            RadioGroup aaG = new RadioGroup(this); aaG.setOrientation(RadioGroup.HORIZONTAL);
-            for (int i = 0; i < AA_STRENGTHS.length; i++) { RadioButton r = new RadioButton(this); r.setText(AA_LABELS[i]); r.setId(6000 + i); aaG.addView(r); }
-            aaG.check(6000 + nearest(AA_STRENGTHS, p.getFloat("aa", 1.0f))); box.addView(aaG);
-            CheckBox rumble = new CheckBox(this); rumble.setText("Вибрация (со следующего запуска)"); rumble.setChecked(p.getBoolean("rumble", false)); box.addView(rumble);
-            CheckBox fps = new CheckBox(this); fps.setText("Счётчик FPS и времени кадра");
-            fps.setChecked(getSharedPreferences("doom_controls", MODE_PRIVATE).getBoolean("fps", true)); box.addView(fps);
-            TextView rl = new TextView(this); rl.setText("Разрешение 3D (интерфейс остаётся 720p):"); rl.setPadding(0, 24, 0, 0); box.addView(rl);
-            RadioGroup res = new RadioGroup(this);
-            for (int i = 0; i < RES_LABELS.length; i++) { RadioButton r = new RadioButton(this); r.setText(RES_LABELS[i]); r.setId(1000 + i); res.addView(r); }
-            res.check(1000 + p.getInt("res", 0)); box.addView(res);
-            TextView sl = new TextView(this); sl.setText("Резкость (FSR RCAS):"); sl.setPadding(0, 24, 0, 0); box.addView(sl);
-            RadioGroup sh = new RadioGroup(this); sh.setOrientation(RadioGroup.HORIZONTAL);
-            for (int i = 0; i < SHARPEN_LABELS.length; i++) { RadioButton r = new RadioButton(this); r.setText(SHARPEN_LABELS[i]); r.setId(2000 + i); sh.addView(r); }
-            sh.check(2000 + p.getInt("sharpen", 0)); box.addView(sh);
-            TextView note = new TextView(this); note.setText("Графика применится при следующем запуске игры, управление — сразу."); note.setPadding(0, 24, 0, 0);
-            SharedPreferences cp = getSharedPreferences("doom_controls", MODE_PRIVATE);
-            TextView ll = new TextView(this); ll.setText("Чувствительность обзора (свайп и кнопка огня):"); ll.setPadding(0, 24, 0, 0); box.addView(ll);
-            RadioGroup look = new RadioGroup(this); look.setOrientation(RadioGroup.HORIZONTAL);
-            for (int i = 0; i < LOOK_GAINS.length; i++) { RadioButton r = new RadioButton(this); r.setText(LOOK_LABELS[i]); r.setId(3000 + i); look.addView(r); }
-            look.check(3000 + nearest(LOOK_GAINS, cp.getFloat("look", 1.0f))); box.addView(look);
-            TextView dl = new TextView(this); dl.setText("Стик движения: компенсация мёртвой зоны игры:"); dl.setPadding(0, 24, 0, 0); box.addView(dl);
-            RadioGroup dz = new RadioGroup(this); dz.setOrientation(RadioGroup.HORIZONTAL);
-            for (int i = 0; i < DEADZONES.length; i++) { RadioButton r = new RadioButton(this); r.setText(DEADZONE_LABELS[i]); r.setId(4000 + i); dz.addView(r); }
-            dz.check(4000 + nearest(DEADZONES, cp.getFloat("move_dz", 0f))); box.addView(dz);
-            // Settings button (gear, DoomPadView.GEAR_*): normal / faded, with the faded opacity slider below (as DOOM 2016's gear dialog).
-            TextView gl = new TextView(this); gl.setText("Кнопка настроек (шестерня):"); gl.setPadding(0, 24, 0, 0); box.addView(gl);
-            RadioGroup gearG = new RadioGroup(this); gearG.setOrientation(RadioGroup.HORIZONTAL);
-            for (int i = 0; i < GEAR_LABELS.length; i++) { RadioButton r = new RadioButton(this); r.setText(GEAR_LABELS[i]); r.setId(9000 + i); gearG.addView(r); }
-            gearG.check(9000 + (cp.getInt("gear_mode", DoomPadView.GEAR_NORMAL) == DoomPadView.GEAR_NORMAL ? 0 : 1)); box.addView(gearG);
-            TextView gearNote = new TextView(this); gearNote.setText("Полупрозрачная: едва видна, работает как раньше; насколько видна — задаёт ползунок ниже."); box.addView(gearNote);
-            // Faded opacity, 1..100 % of the usual alpha; saved and shown on the pad while sliding (the pad is visible behind the dialog).
-            final int alphaWas = Math.max(1, Math.min(100, cp.getInt("gear_alpha", DoomPadView.GEAR_ALPHA_DEFAULT)));
-            final TextView alphaT = new TextView(this); alphaT.setText("Видимость полупрозрачной кнопки: " + alphaWas + "%"); box.addView(alphaT);
-            android.widget.SeekBar alphaS = new android.widget.SeekBar(this); alphaS.setMax(99); alphaS.setProgress(alphaWas - 1); box.addView(alphaS);
-            alphaS.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
-                public void onProgressChanged(android.widget.SeekBar sb, int v, boolean user) {
-                    alphaT.setText("Видимость полупрозрачной кнопки: " + (v + 1) + "%"); cp.edit().putInt("gear_alpha", v + 1).apply();
-                    if (doomPad != null) doomPad.reloadSettings();
-                }
-                public void onStartTrackingTouch(android.widget.SeekBar sb) {}
-                public void onStopTrackingTouch(android.widget.SeekBar sb) {}
-            });
-            box.addView(note);
-            android.widget.ScrollView scroll = new android.widget.ScrollView(this); scroll.addView(box);
-            new AlertDialog.Builder(this).setTitle("Графика").setView(scroll)
-                .setPositiveButton("Сохранить", (d, w) -> {
-                    p.edit().putBoolean("drs", drs.isChecked()).putString("driver", drvG.getCheckedRadioButtonId() > 7000 && drvG.getCheckedRadioButtonId() - 7001 < drvNames.length ? drvNames[drvG.getCheckedRadioButtonId() - 7001] : "").putBoolean("rumble", rumble.isChecked()).putFloat("aa", AA_STRENGTHS[Math.min(Math.max(0, aaG.getCheckedRadioButtonId() - 6000), AA_STRENGTHS.length - 1)]).putString("lang", LANG_CODES[Math.min(Math.max(0, langG.getCheckedRadioButtonId() - 5000), LANG_CODES.length - 1)])
-                        .putInt("res", Math.max(0, res.getCheckedRadioButtonId() - 1000)).putInt("sharpen", Math.max(0, sh.getCheckedRadioButtonId() - 2000)).apply();
-                    int li = Math.max(0, look.getCheckedRadioButtonId() - 3000), di = Math.max(0, dz.getCheckedRadioButtonId() - 4000);
-                    int gearPick = Math.max(0, Math.min(GEAR_LABELS.length - 1, gearG.getCheckedRadioButtonId() - 9000));
-                    getSharedPreferences("doom_controls", MODE_PRIVATE).edit().putBoolean("fps", fps.isChecked()).putFloat("look", LOOK_GAINS[Math.min(li, LOOK_GAINS.length - 1)])
-                        .putFloat("move_dz", DEADZONES[Math.min(di, DEADZONES.length - 1)]).putInt("gear_mode", gearPick).apply();
-                    if (doomPad != null) doomPad.reloadSettings();
-                    int fpsPick = DRS_FPS[Math.min(Math.max(0, drsFps.getCheckedRadioButtonId() - 9500), DRS_FPS.length - 1)];
-                    p.edit().putInt("drs_fps", fpsPick).apply();
-                    if (libraryLoaded && started) try { nativeSetDrsFps(fpsPick); nativeSetDrs(drs.isChecked()); android.util.Log.i("dm", "[java] DRS " + (drs.isChecked() ? "on, target " + fpsPick + " fps" : "off")); }
-                        catch (Throwable t) { android.util.Log.e("dm", "nativeSetDrs: " + t); }
-                })
-                .setNegativeButton("Отмена", null).show();
-        });
+    @Override public android.app.Activity activity() { return this; }
+    @Override public String dataDirName() { return FRONT_DATA_DIR; }   // Download/DOOM Eternal Mobile: drivers/ imported from there (as before)
+    @Override public SharedPreferences gamePrefs() { return doomPrefs(); }
+    @Override public FrontMenu.Pad pad() { return doomPad; }
+    @Override public FrontMenu front() { return front; }
+    @Override public boolean libraryLoaded() { return libraryLoaded; }
+    @Override public boolean started() { return started; }
+    @Override public void crumb(String line) { android.util.Log.i("dm", "[java] " + line); }   // Eternal has no nativeLog: logcat
+    @Override public VkDrivers drivers() { return drivers; }
+    @Override public java.util.List<GearSettings.Section> gearSections(GearSettings g) { return EternalGear.sections(this, g); }
+    @Override public float[] frameStats() { try { nativeFrameStats(gearStats); } catch (Throwable t) { gearStats[0] = 0; } return gearStats; }
+    // [ETERNAL drv] our patched Turnip (bundled turnip27-occ3) stays the default (owner rule); without its package the shared rule per GPU
+    @Override public String defaultDriver(VkDrivers d) { return EternalGear.defaultDriver(d); }
+    // no automatic background downloads from DOOM 2016's drivers/manifest.json (Eternal never had them; the APK bundles occ3); the manager's
+    // "Download…" (driverSourcesUrl, the player's own choice) stays
+    @Override public String driverManifestUrl() { return null; }
+    @Override public boolean driverMultiPick() { return true; }   // "Install from file" takes several zips: onActivityResult hands the Intent
+    // driverStatus(): default null - Eternal's vk_driver.c is the older one without dm_vk_driver_status (no nativeDriverStatus): the driver row
+    // then has no "In use now: ..." line and the crash guard clears on the first presented frame (frameStats) instead
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request == DriverManager.REQ_ZIP) DriverManager.picked(this, result == RESULT_OK ? data : null);   // the driver manager's "Install from file": one zip or several
     }
 
     private void startHost() {
@@ -515,7 +332,7 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
             File ext = getExternalFilesDir(null), internal = new File(getFilesDir(), "dm");
             File runtime = new File(internal, "out/main.patched.bin").canRead() || ext == null ? internal : new File(ext, "dm");
             try { Os.setenv("DM_DERIVED", new File(runtime, "derived.tsv").getAbsolutePath(), true); } catch (ErrnoException e) { showStartError(getString(R.string.dmAndroidStorage)); return; }
-            if (DOOM) { applyPendingImport(); applyDoomSettings(); }   // [front] a requested save import first
+            if (DOOM) { applyPendingImport(); GearSettings.applyEnv(this); }   // [front] a requested save import first; then every gear section's environment (EternalGear)
             try { System.loadLibrary("dm"); libraryLoaded = true; }
             catch (UnsatisfiedLinkError error) { showStartError(getString(R.string.dmAndroidLibrary)); return; }
             nativeContext(getApplicationContext());
@@ -574,6 +391,7 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
             showStartError(resource == 0 ? getString(R.string.dmAndroidStartFailed, result) : getString(resource)); return;
         }
         started = true;
+        if (DOOM) drivers.gameStarted(view);   // [front] VkDrivers: the notice from this launch's driver check (a dialog), then the crash guard watch
         if (touchOverlay != null) touchOverlay.setInputEnabled(true);
         nativeFocus(3);
     }
