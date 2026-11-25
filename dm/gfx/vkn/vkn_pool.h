@@ -50,11 +50,14 @@ typedef struct vkn_pool_cfg {
                          // VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf
     int placed;          // [pool fix 2] the device enabled VK_EXT_map_memory_placed with memoryUnmapReserve (vkn_pool_create_placed); init probes that
                          // a placed mapping covers exactly the allocation's pages (else placed creation stays off, logged)
+    int cond_render;     // [2.6] the device enabled VK_EXT_conditional_rendering: pool buffers get CONDITIONAL_RENDERING usage (the engine's
+                         // conditions read a counter report in pool memory: package 2.6 begins conditional rendering on the pool buffer)
 } vkn_pool_cfg;
 // After vkn_device() exists, once (install time). 0 = at least one use has a type; one log line per use.
 int vkn_pool_init(const vkn_pool_cfg *cfg);
 int vkn_pool_use_type(int use);       // memory type index of the use, -1 = off
 int vkn_pool_use_coherent(int use);   // 1 = no flush needed
+int vkn_pool_cond_usage(void);         // [2.6] pool buffers carry VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT (cfg.cond_render)
 
 // A pool. Public fields are fixed after create; the owner hands `cpu` to its game.
 typedef struct vkn_pool {

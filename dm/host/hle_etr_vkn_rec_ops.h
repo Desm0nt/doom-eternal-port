@@ -66,18 +66,8 @@ void etr_vkn_ops_ubo_set(int ctx, int stage, int first, int n, const etr_vkn_ran
 // follows the current viewport for graphics; compute bundles take it at this size (default 1280 x 720).
 void etr_vkn_ops_support_size(float w, float h);
 
-// [2.6] Visibility. ResetCounter / ReportCounter / ReportValue / SetRenderEnable(Conditional) stay on the old HLE (packages 2.6 / 2.8 own
-// them, as package 2.1 settled the split). With DM_VK_NATIVE_OPS_VIS=1 (a bisect, default 0) this package answers them with scheme "б"
-// (plan 4, the PC engine's own way): ResetCounter nothing, ReportCounter(SAMPLES_PASSED) writes "visible" (DM_VK_NATIVE_QVIS samples,
-// default 1 << 20) at record time, ReportValue {value, timestamp 0}, SetRenderEnable(Conditional) draw always; 2.6 can start from it and
-// set its own functions here (NULL = keep scheme "б").
-typedef struct etr_vkn_vis_ops {
-    void (*reset)(etr_vkn_rec *r, int type);
-    void (*report)(etr_vkn_rec *r, int type, uint64_t addr);
-    void (*enable)(etr_vkn_rec *r, int on);
-    void (*cond)(etr_vkn_rec *r, int mode, uint64_t addr);
-} etr_vkn_vis_ops;
-void etr_vkn_ops_set_vis(const etr_vkn_vis_ops *v);
+// [2.6 26.11] Visibility (ResetCounter / ReportCounter / ReportValue / SetRenderEnable(Conditional)) is package 2.6's: hle_etr_vkn_vis.h.
+// The scheme-"б" stub that lived here (DM_VK_NATIVE_OPS_VIS=1, DM_VK_NATIVE_QVIS) moved there; the switch names still work.
 
 // ---- the entry table of this package (host tests; the census) ----
 // owner of each of the 58 command-buffer entries (+ nvnQueueSubmitCommands) of hle_etr_vkn_sites.h: "2.5" = a native function here;

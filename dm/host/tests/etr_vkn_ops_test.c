@@ -9,8 +9,8 @@
 //   native    DM_VK_NATIVE=1: barrier / dispatch / indirect / fill / copy end the open pass and record legal commands; a dispatch: pipeline,
 //             set with the dynamic offsets of its UBO and SSBO, texture + image from uniform words, sampler, support, c1; the set reused
 //             for the same bindings, a new one for others; an unaligned SSBO address through a shadow copy in and out; a program without a
-//             bundle / a failed bundle dropped; a second context and a new recording keep their own tables; reports / timestamps written;
-//             (DM_VK_NATIVE_OPS_VIS=1) reports / timestamps written; WaitSync a full barrier; ZCull nothing; the end-of-frame
+//             bundle / a failed bundle dropped; a second context and a new recording keep their own tables; [2.6 26.11] the visibility /
+//             timestamp entries are package 2.6's (etr_vkn_vis_test.c), not registered here even with DM_VK_NATIVE_OPS_VIS=1; WaitSync a full barrier; ZCull nothing; the end-of-frame
 //             host barrier; sync2 through a fake vkCmdPipelineBarrier2; the GPU-written-memory self-test detects a GPU that does not write;
 //   bar2      DM_VK_NATIVE_BARRIER=2: a full barrier before each dispatch; DM_VK_NATIVE_BARRIER=3: every game barrier full;
 //   verify    DM_VK_NATIVE=2: alongside wrappers, today's HLE functions run, the contexts from the engine's globals, resolution counted.
@@ -285,7 +285,7 @@ static void test_native(void) {
     etr_vkn_ops_install(NULL, 0);
     CHECK_EQ(etr_vkn_ops_barrier_level(), 1);
     int nat = 0; for (int i = 0; i < g_nreg; i++) nat += g_reg[i].fn != NULL;
-    CHECK_EQ(nat, 13 + 5);   // + the visibility / timestamp entries (DM_VK_NATIVE_OPS_VIS=1) CHECK(find("nvnProgramSetShaders") && find("nvnProgramSetShaders")->wrap);
+    CHECK_EQ(nat, 13); CHECK(!find("nvnCommandBufferReportCounter"));   // [2.6 26.11] the visibility / timestamp entries: package 2.6 (DM_VK_NATIVE_OPS_VIS=1 is read there) CHECK(find("nvnProgramSetShaders") && find("nvnProgramSetShaders")->wrap);
     // programs: SetShaders queues the bundles; the worker builds the compute ones
     for (int i = 0; i < 6; i++) set_shaders(i, 1);
     uint8_t gfx[112]; { reg *r = find("nvnProgramSetShaders"); NVNshaderData sd[2]; memset(sd, 0, sizeof sd); sd[0].control = g_ctrl[0]; sd[1].control = g_ctrl[1]; ((fn_pset)r->wrap)(gfx, 2, sd); }
@@ -373,17 +373,10 @@ static void test_native(void) {
     begin_pass(&g_rec[0]);
     NAT("nvnCommandBufferCopyBufferToBuffer", f_copy)(c, A(0x3000), A(0x5000), 0x40, 0);
     CHECK(!g_rec[0].in_pass); cp = last_op(cb, MK_E_COPY_BUF); CHECK(cp && cp->off[0] == g_pool->buf_off + 0x3000 && cp->off[1] == g_pool->buf_off + 0x5000 && cp->off[2] == 0x40);
-    // reports: scheme "б" visibility value, the timestamp report value with time 0, nothing recorded
+    // [2.6 26.11] reports / conditions: package 2.6 (etr_vkn_vis_test.c); ZCull: nothing recorded
     const int ev0 = (int)(mk_seq - g_since);
-    memset(g_mem + 0x4000, 0xee, 64);
-    NAT("nvnCommandBufferResetCounter", f_reset)(c, NVN_COUNTER_TYPE_SAMPLES_PASSED);
-    NAT("nvnCommandBufferReportCounter", f_rep)(c, NVN_COUNTER_TYPE_SAMPLES_PASSED, A(0x4000));
-    NAT("nvnCommandBufferReportValue", f_val)(c, 0x10, A(0x4010));
-    NAT("nvnCommandBufferSetRenderEnableConditional", f_cond)(c, 1, A(0x4000)); NAT("nvnCommandBufferSetRenderEnable", f_en)(c, 1);
     NAT("nvnCommandBufferSaveZCullData", f_z)(c, A(0x6000), 64); NAT("nvnCommandBufferRestoreZCullData", f_z)(c, A(0x6000), 64);
     CHECK_EQ((int)(mk_seq - g_since), ev0);
-    const uint64_t *rq = (const uint64_t *)(g_mem + 0x4000); CHECK(rq[0] == (1u << 20) && rq[1] == 0 && rq[2] == 0x10 && rq[3] == 0);
-    NAT("nvnCommandBufferReportCounter", f_rep)(c, NVN_COUNTER_TYPE_SAMPLES_PASSED, 0x10); CHECK_EQ(etr_vkn_ops_stat("ReportCounter.fails"), 1);
     // WaitSync: a full barrier outside the pass
     begin_pass(&g_rec[0]);
     NAT("nvnCommandBufferWaitSync", f_ws)(c, NULL);

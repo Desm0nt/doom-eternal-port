@@ -15,9 +15,9 @@
 //   DispatchCompute(Indirect) (149) hle_etr_vkn_comp.c: pipeline + set + vkCmdDispatch(Indirect); the pass ended first;
 //                                   DM_VK_NATIVE_BARRIER=2 puts a full barrier before each one
 //   ClearBuffer (1)                 vkCmdFillBuffer outside a pass;  CopyBufferToBuffer (3): vkCmdCopyBuffer outside a pass
-//   ResetCounter / ReportCounter / SetRenderEnable(Conditional) / ReportValue (46)   the old HLE (packages 2.6 / 2.8); DM_VK_NATIVE_OPS_VIS=1:
-//                                   scheme "б" here (ReportCounter "visible" and ReportValue {value, time 0} written at record time,
-//                                   conditions draw always; rec_ops.h)
+//   ResetCounter / ReportCounter / SetRenderEnable(Conditional) / ReportValue (48)   [2.6 26.11] package 2.6 (hle_etr_vkn_vis.c; the old
+//                                   DM_VK_NATIVE_OPS_VIS=1 / DM_VK_NATIVE_QVIS stub of this file moved there and maps onto its switches);
+//                                   a dispatch under an engine condition asks it first (etr_vkn_vis_dispatch_begin / _end)
 //   WaitEvent (1)                   package 2.1 (END_FRAME's GPU-side wait: its submit is gated on the EventSignal)
 //   WaitSync (1, view pass 0x32d6a30: its own FenceSync in the same buffer)   a full barrier
 //   SaveZCullData / RestoreZCullData (9)      nothing (no ZCull RAM in Vulkan; counted)
@@ -56,7 +56,7 @@ __attribute__((weak)) int vkn_rp_use(vkn_img *im) { return im && im->bound ? 0 :
 #endif
 
 // ---------------------------------------------------------------- switches, state
-static int g_on, g_mode, g_bar = 1, g_check, g_vis_on; static uint64_t g_qvis = 1u << 20;
+static int g_on, g_mode, g_bar = 1, g_check;
 static const uint8_t *g_base;
 int etr_vkn_ops_barrier_level(void) { return g_on ? g_bar : 0; }
 enum { E_BARRIER, E_PROG, E_UBOS, E_UBO, E_SSBO, E_TEX, E_DISP, E_DISPI, E_CLRBUF, E_COPY, E_RESET, E_REPORT, E_VALUE, E_ENABLE, E_COND, E_WAITEV, E_WAITSYNC,
@@ -86,8 +86,9 @@ void etr_vkn_ops_ubo_set(int ctx, int stage, int first, int n, const etr_vkn_ran
     for (int i = 0; i < n; i++) s->ub[stage][first + i] = r[i];
     s->gen++;
 }
-static etr_vkn_vis_ops g_vis;
-void etr_vkn_ops_set_vis(const etr_vkn_vis_ops *v) { if (v) g_vis = *v; else memset(&g_vis, 0, sizeof g_vis); }
+// [2.6] package 2.6's condition around a dispatch (hle_etr_vkn_vis.h); weak: host tests without it
+int etr_vkn_vis_dispatch_begin(etr_vkn_rec *r) __attribute__((weak));
+void etr_vkn_vis_dispatch_end(etr_vkn_rec *r) __attribute__((weak));
 
 // The context of a game command buffer at mode 2 (no recorder): the 13 context objects hold their two NVNcommandBuffers at +0x738 /
 // +0x868; their pointers are main+0x788ab20 + 8 * i (ETR-MAP-3 2.1 / 2.4).
@@ -222,7 +223,9 @@ static void dispatch(NVNcommandBuffer *c, int k, uint32_t x, uint32_t y, uint32_
     if (k == E_DISP && (!x || !y || !z)) { atomic_fetch_add_explicit(&c_disp_zero, 1, RLX); return; }   // (an empty dispatch records nothing on NVN either)
     etr_vkn_rec_outside_pass(r);
     if (g_bar == 2) { const vkn_dep d = vkn_dep_full(); vkn_cmd_dep(cb, &d); atomic_fetch_add_explicit(&c_bar_full_disp, 1, RLX); }
+    if (etr_vkn_vis_dispatch_begin && etr_vkn_vis_dispatch_begin(r)) return;   // [2.6] rendering disabled by the engine (SetRenderEnable(false))
     if (etr_vkn_comp_dispatch(cb, ci, s, etr_vkn_comp_of(s->cs_prog), x, y, z, ib, ioff)) atomic_fetch_add_explicit(&c_fail[k], 1, RLX);
+    if (etr_vkn_vis_dispatch_end) etr_vkn_vis_dispatch_end(r);
 }
 static void n_dispatch(NVNcommandBuffer *c, int x, int y, int z) {
     if (x < 0 || y < 0 || z < 0) { atomic_fetch_add_explicit(&c_call[E_DISP], 1, RLX); atomic_fetch_add_explicit(&c_fail[E_DISP], 1, RLX); return; }
@@ -246,35 +249,6 @@ static void n_copy_b2b(NVNcommandBuffer *c, NVNbufferAddress src, NVNbufferAddre
     etr_vkn_rec_outside_pass(r);
     const VkBufferCopy bc = {so, dof, n};
     vkCmdCopyBuffer(cb, sb, db, 1, &bc);
-}
-
-// ---------------------------------------------------------------- reports, visibility (scheme "б" until 2.6), timestamps
-static int write_report(uint64_t addr, uint64_t value, uint64_t ts) {
-    if (!addr || (addr & 7) || !vkn_pool_find((const void *)(uintptr_t)addr, 16)) { atomic_fetch_add_explicit(&c_unmapped, 1, RLX); return -1; }
-    volatile uint64_t *p = (volatile uint64_t *)(uintptr_t)addr;
-    p[0] = value; p[1] = ts;
-    return 0;
-}
-static void n_reset_counter(NVNcommandBuffer *c, NVNcounterType t) {
-    etr_vkn_rec *r = rec_of(c, E_RESET); if (!r) return;
-    if (g_vis.reset) g_vis.reset(r, (int)t);
-}
-static void n_report_counter(NVNcommandBuffer *c, NVNcounterType t, NVNbufferAddress a) {
-    etr_vkn_rec *r = rec_of(c, E_REPORT); if (!r) return;
-    if (g_vis.report) { g_vis.report(r, (int)t, a); return; }
-    if (write_report(a, t == NVN_COUNTER_TYPE_SAMPLES_PASSED ? g_qvis : 0, 0)) atomic_fetch_add_explicit(&c_fail[E_REPORT], 1, RLX);
-}
-static void n_report_value(NVNcommandBuffer *c, uint32_t v, NVNbufferAddress a) {
-    etr_vkn_rec *r = rec_of(c, E_VALUE); if (!r) return;
-    if (write_report(a, v, 0)) atomic_fetch_add_explicit(&c_fail[E_VALUE], 1, RLX);
-}
-static void n_render_enable(NVNcommandBuffer *c, uint32_t en) {
-    etr_vkn_rec *r = rec_of(c, E_ENABLE); if (!r) return;
-    if (g_vis.enable) g_vis.enable(r, (int)en);
-}
-static void n_render_enable_cond(NVNcommandBuffer *c, NVNconditionalRenderMode m, NVNbufferAddress a) {
-    etr_vkn_rec *r = rec_of(c, E_COND); if (!r) return;
-    if (g_vis.cond) g_vis.cond(r, (int)m, a);
 }
 
 // ---------------------------------------------------------------- syncs
@@ -352,17 +326,8 @@ static void v_copy_b2b(NVNcommandBuffer *c, NVNbufferAddress src, NVNbufferAddre
     VCALL(E_COPY); VkBuffer b; uint64_t off;
     if (n && (resolve(src, n, &b, &off) || resolve(dst, n, &b, &off))) atomic_fetch_add_explicit(&c_fail[E_COPY], 1, RLX);
 }
-static void v_report_counter(NVNcommandBuffer *c, NVNcounterType t, NVNbufferAddress a) {
-    if (o_[E_REPORT]) ((void (*)(NVNcommandBuffer *, NVNcounterType, NVNbufferAddress))o_[E_REPORT])(c, t, a);
-    VCALL(E_REPORT); if (!a || (a & 7) || !vkn_pool_find((const void *)(uintptr_t)a, 16)) atomic_fetch_add_explicit(&c_fail[E_REPORT], 1, RLX);
-}
-static void v_report_value(NVNcommandBuffer *c, uint32_t v, NVNbufferAddress a) {
-    if (o_[E_VALUE]) ((void (*)(NVNcommandBuffer *, uint32_t, NVNbufferAddress))o_[E_VALUE])(c, v, a);
-    VCALL(E_VALUE); if (!a || (a & 7) || !vkn_pool_find((const void *)(uintptr_t)a, 16)) atomic_fetch_add_explicit(&c_fail[E_VALUE], 1, RLX);
-}
-
 // ---------------------------------------------------------------- the entry tables
-typedef struct { const char *name; void *fn, *vfn; int k, vis; } opdef;   // vis: the visibility / timestamp entries (DM_VK_NATIVE_OPS_VIS=1 only)
+typedef struct { const char *name; void *fn, *vfn; int k, vis; } opdef;   // vis: unused since 2.6 took the visibility entries
 static const opdef k_ops[] = {
     {"nvnCommandBufferBarrier", (void *)n_barrier, (void *)v_barrier, E_BARRIER, 0},
     {"nvnCommandBufferBindProgram", (void *)n_bind_program, (void *)v_bind_program, E_PROG, 0},
@@ -374,13 +339,8 @@ static const opdef k_ops[] = {
     {"nvnCommandBufferCopyBufferToBuffer", (void *)n_copy_b2b, (void *)v_copy_b2b, E_COPY, 0},
     {"nvnCommandBufferDispatchCompute", (void *)n_dispatch, (void *)v_dispatch, E_DISP, 0},
     {"nvnCommandBufferDispatchComputeIndirect", (void *)n_dispatch_ind, (void *)v_dispatch_ind, E_DISPI, 0},
-    {"nvnCommandBufferReportCounter", (void *)n_report_counter, (void *)v_report_counter, E_REPORT, 1},
-    {"nvnCommandBufferReportValue", (void *)n_report_value, (void *)v_report_value, E_VALUE, 1},
-    {"nvnCommandBufferResetCounter", (void *)n_reset_counter, NULL, E_RESET, 1},
     {"nvnCommandBufferRestoreZCullData", (void *)n_restore_zcull, NULL, E_RESTZ, 0},
     {"nvnCommandBufferSaveZCullData", (void *)n_save_zcull, NULL, E_SAVEZ, 0},
-    {"nvnCommandBufferSetRenderEnable", (void *)n_render_enable, NULL, E_ENABLE, 1},
-    {"nvnCommandBufferSetRenderEnableConditional", (void *)n_render_enable_cond, NULL, E_COND, 1},
     {"nvnCommandBufferWaitSync", (void *)n_wait_sync, NULL, E_WAITSYNC, 0},
 };
 enum { NOPS = sizeof k_ops / sizeof k_ops[0] };
@@ -415,9 +375,9 @@ static const struct { const char *name, *owner, *why; } k_owner[] = {
     {"nvnCommandBufferFenceSync", "2.1", "a sync signalled by this point of the GPU stream = the frame's submit fence (ETR-MAP-3 3.2)"},
     {"nvnCommandBufferInitialize", "2.1", "the 26 context command buffers -> the 13 recorders"},
     {"nvnCommandBufferIsRecording", "2.1", "the recorder's own state"},
-    {"nvnCommandBufferReportCounter", "2.6", "queries: the old HLE until 2.6 (a scheme-б native here behind DM_VK_NATIVE_OPS_VIS=1)"},
-    {"nvnCommandBufferReportValue", "2.8", "timestamps: the old HLE until 2.8 (value + time 0 here behind DM_VK_NATIVE_OPS_VIS=1)"},
-    {"nvnCommandBufferResetCounter", "2.6", "queries: the old HLE until 2.6"},
+    {"nvnCommandBufferReportCounter", "2.6", "hle_etr_vkn_vis.c: occlusion queries (schemes а / в) or nothing (б); CPU-read and view counters real"},
+    {"nvnCommandBufferReportValue", "2.6", "hle_etr_vkn_vis.c: {value, GPU time} - vkCmdWriteTimestamp converted to NVN ticks"},
+    {"nvnCommandBufferResetCounter", "2.6", "hle_etr_vkn_vis.c: opens the counter bracket"},
     {"nvnCommandBufferRestoreZCullData", "2.5", NULL},
     {"nvnCommandBufferSaveZCullData", "2.5", NULL},
     {"nvnCommandBufferSetDepthBounds", "2.3", "native (hle_etr_vkn_draw.c): nothing, counted (no depth-bounds feature on every GPU)"},
@@ -427,8 +387,8 @@ static const struct { const char *name, *owner, *why; } k_owner[] = {
     {"nvnCommandBufferSetMemoryCallbackData", "2.1", "as SetMemoryCallback"},
     {"nvnCommandBufferSetPolygonOffsetClamp", "2.3", "native (hle_etr_vkn_draw.c): 2.2's setter, dynamic depth bias"},
     {"nvnCommandBufferSetPrimitiveRestart", "2.3", "native (hle_etr_vkn_draw.c): the pipeline key (restart on a strip)"},
-    {"nvnCommandBufferSetRenderEnable", "2.6", "conditional rendering: the old HLE until 2.6 (draw always here behind DM_VK_NATIVE_OPS_VIS=1)"},
-    {"nvnCommandBufferSetRenderEnableConditional", "2.6", "as SetRenderEnable"},
+    {"nvnCommandBufferSetRenderEnable", "2.6", "hle_etr_vkn_vis.c: false = draws / dispatches skipped"},
+    {"nvnCommandBufferSetRenderEnableConditional", "2.6", "hle_etr_vkn_vis.c: conditional rendering on the report (а), on pred[slot] (в), none (б)"},
     {"nvnCommandBufferSetRenderTargets", "2.4", "the targets of the lazily begun pass"},
     {"nvnCommandBufferSetSamplerPool", "2.1", "W_BeginRec: the heap set is bound once per command buffer"},
     {"nvnCommandBufferSetScissor", "2.3", "native (hle_etr_vkn_draw.c): 2.2's setter + the clears' scissor (2.4)"},
@@ -475,8 +435,6 @@ void etr_vkn_ops_install(const void *main_base, uint64_t main_size) {
     g_bar = env_int("DM_VK_NATIVE_BARRIER", 1);
     if (g_bar < 1 || g_bar > 3) { LOG(RED "[vkn] DM_VK_NATIVE_BARRIER=%d: not 1 / 2 / 3, using 1 (the game's barriers)", g_bar); g_bar = 1; }
     g_check = env_int("DM_VK_NATIVE_OPSCHECK", 0);
-    g_vis_on = env_int("DM_VK_NATIVE_OPS_VIS", 0) == 1;
-    { const char *e = getenv("DM_VK_NATIVE_QVIS"); if (e && *e) g_qvis = strtoull(e, NULL, 0); }
     if (env_int("DM_VK_NATIVE_OPS", 1) == 0) { LOG("[vkn] ops: DM_VK_NATIVE_OPS=0: package 2.5 off (compute, barriers and the other recording entries stay on the old HLE)"); return; }
     if (g_mode == VKN_ALONGSIDE && !g_check) {   // (a diagnostic: off by default, the old path untouched; the GPU-memory self-test still runs)
         g_on = 1;
@@ -485,15 +443,14 @@ void etr_vkn_ops_install(const void *main_base, uint64_t main_size) {
     }
     int n = 0, bad = 0;
     for (int i = 0; i < NOPS; i++) {
-        if (k_ops[i].vis && !g_vis_on) continue;
         if (g_mode == VKN_NATIVE) { bad |= etr_vkn_native(k_ops[i].name, k_ops[i].fn); n++; }
         else if (g_check && k_ops[i].vfn) { bad |= etr_vkn_alongside(k_ops[i].name, k_ops[i].vfn, &o_[k_ops[i].k]); n++; }
     }
     const int comp = etr_vkn_comp_install(g_mode);
     g_on = 1;
-    LOG("%s[vkn] ops (package 2.5): %d entries %s; compute programs %s; DM_VK_NATIVE_BARRIER=%d; visibility / timestamp entries %s (scheme-б value %llu)",
+    LOG("%s[vkn] ops (package 2.5): %d entries %s; compute programs %s; DM_VK_NATIVE_BARRIER=%d; visibility / timestamp entries: package 2.6",
         bad || comp ? RED : "", n, g_mode == VKN_NATIVE ? "native" : g_check ? "verified alongside (DM_VK_NATIVE_OPSCHECK=1)" : "untouched (DM_VK_NATIVE_OPSCHECK=0)",
-        comp ? "NOT installed" : "on", g_bar, g_vis_on ? "ours (DM_VK_NATIVE_OPS_VIS=1)" : "on the old HLE", (unsigned long long)g_qvis);
+        comp ? "NOT installed" : "on", g_bar);
 }
 void etr_vkn_ops_census(void) {
     if (!g_on) return;

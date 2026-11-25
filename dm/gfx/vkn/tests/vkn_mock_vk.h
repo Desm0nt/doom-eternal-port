@@ -301,13 +301,14 @@ void vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice p, VkPhysicalDeviceMem
     for (uint32_t i = 0; i < mk_mem_n; i++) m->memoryTypes[i].propertyFlags = mk_mem_fl[i];
     m->memoryHeapCount = 1; m->memoryHeaps[0].size = 8ull << 30; m->memoryHeaps[0].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
 }
-static float mk_ts_period MK_U;   // [2.8] limits.timestampPeriod (0 = none, as before: a test that reads GPU times sets it)
+static float mk_ts_period MK_U; static uint32_t mk_api_version MK_U; static int mk_feat_vis MK_U;   // [2.8] timestampPeriod; [ETERNAL 2.6] (0 = as before)
 void vkGetPhysicalDeviceProperties(VkPhysicalDevice p, VkPhysicalDeviceProperties *o) {
     (void)p; memset(o, 0, sizeof *o);
     o->apiVersion = VK_API_VERSION_1_1; o->vendorID = 0x5143; o->driverVersion = 1; strcpy(o->deviceName, "mock GPU");
     o->limits.timestampPeriod = mk_ts_period;   /* [2.8] */
     o->limits.maxSamplerAnisotropy = 16.0f; o->limits.maxDescriptorSetUniformBuffersDynamic = mk_dyn_limit; o->limits.minUniformBufferOffsetAlignment = 64; o->limits.maxPerStageDescriptorInputAttachments = 8; o->limits.maxDescriptorSetInputAttachments = 8;   /* [P10] */
     o->limits.maxPerStageDescriptorSampledImages = o->limits.maxDescriptorSetSampledImages = mk_sampled_limit;   /* [ETERNAL 1.5] */
+    o->limits.timestampPeriod = mk_ts_period; if (mk_api_version) o->apiVersion = mk_api_version;   /* [ETERNAL 2.6] */
 }
 // [stage 5 A0] vkn_prof.c: 4 queue families (the tests' device uses family 2), each graphics + compute with 64 valid timestamp bits
 static uint32_t mk_ts_bits = 64;
@@ -318,6 +319,7 @@ void vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice p, uint32_t *n, V
 }
 void vkGetPhysicalDeviceFeatures(VkPhysicalDevice p, VkPhysicalDeviceFeatures *f) {
     (void)p; memset(f, 0, sizeof *f);
+    if (mk_feat_vis) { f->occlusionQueryPrecise = VK_TRUE; f->fragmentStoresAndAtomics = VK_TRUE; }   /* [ETERNAL 2.6] */
     f->samplerAnisotropy = VK_TRUE; f->independentBlend = VK_TRUE; /* [VK-DRV] as every real device here */ f->depthBiasClamp = VK_TRUE; f->fillModeNonSolid = VK_TRUE; f->textureCompressionASTC_LDR = VK_TRUE;
 }
 void vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice p, VkFormat f, VkFormatProperties *o) {
@@ -828,10 +830,14 @@ void vkCmdCopyQueryPoolResults(VkCommandBuffer cb, VkQueryPool p, uint32_t first
     pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdCopyQueryPoolResults", MK_E_COPY_Q); e->a[0] = MK_H(p); e->a[1] = MK_H(dst); e->u[0] = first; e->u[1] = n;
     e->u[2] = (uint32_t)stride; e->u[3] = fl; e->off[0] = off;
     mk_obj *o = mk_find(MK_H(p), MK_QPOOL), *b = mk_find(MK_H(dst), MK_BUFFER);
-    if (!o || !o->qocclusion || first + n > o->size || !b || (fl & VK_QUERY_RESULT_64_BIT) || stride != 4 || off + 4ull * n > b->size) mk_err("vkCmdCopyQueryPoolResults: bad arguments");
+    // [ETERNAL 2.6] 64-bit results (dstOffset / stride multiples of 8) and timestamp pools as well (VUIDs 00822 / 00823 / 00824)
+    const uint64_t rs = (fl & VK_QUERY_RESULT_64_BIT) ? 8 : 4;
+    if (!o || first + n > o->size || !b || (off % rs) || (n > 1 && (stride < rs || stride % rs)) || off + stride * (n - 1) + rs > b->size) mk_err("vkCmdCopyQueryPoolResults: bad arguments");
     else for (uint32_t i = 0; i < n; i++) {
+        if (!o->qocclusion) { const uint64_t v = o->qv[first + i]; if (!v) { mk_err("vkCmdCopyQueryPoolResults: timestamp %u never written", first + i); continue; } if (b->cpu) memcpy((uint8_t *)b->cpu + off + stride * i, &v, (size_t)rs); continue; }
         if (o->qst[first + i] != 3) { mk_err("vkCmdCopyQueryPoolResults: query %u is not available (state %u)%s", first + i, o->qst[first + i], (fl & VK_QUERY_RESULT_WAIT_BIT) ? ": the GPU would wait forever" : ""); continue; }
-        if (b->cpu) memcpy((uint8_t *)b->cpu + off + 4ull * i, &o->qocc[first + i], 4);
+        const uint64_t v = o->qocc[first + i];
+        if (b->cpu) memcpy((uint8_t *)b->cpu + off + stride * i, &v, (size_t)rs);
     }
     pthread_mutex_unlock(&mk_mu);
 }
@@ -1157,7 +1163,7 @@ typedef struct mk_vstate {
     uint64_t gsetk[4], glayoutk[4]; uint32_t gndynk[4], gdynk[4][16];   // [ETERNAL 2.3] graphics sets 0..3 (gset / glayout / gdyn = set 0)
     uint64_t vb[16]; VkDeviceSize vboff[16]; uint64_t ib; VkDeviceSize iboff; uint32_t itype;
     int vp, sc; VkRect2D scr; VkViewport vpv;
-    int qon, condon;   // [stage 4: queries]
+    int qon, condon, cond_in;   // [stage 4: queries]; [ETERNAL 2.6] cond_in: the block began inside a pass
 } mk_vstate;
 static VkCommandBuffer mk_v_cb; static const mk_ev *mk_v_ev;
 #define MK_V(...) do { if (mk_validate_on) { mk_val_errors++; printf("VALIDATION (cb %#llx, #%llu %s): ", (unsigned long long)MK_H(mk_v_cb), (unsigned long long)mk_v_ev->seq, mk_ev_name[mk_v_ev->op]); \
@@ -1526,7 +1532,7 @@ static void mk_replay_x(mk_obj *cbo, mk_obj *src, VkCommandBuffer cb, mk_vstate 
                             e->op == MK_E_COPY_IMG_BUF;   // [stage 5.1 A5]
         if (outside && st.in) MK_V("not allowed inside a render pass");
         const int inside = e->op == MK_E_END_RP || e->op == MK_E_CLEAR_ATT || e->op == MK_E_DRAW || e->op == MK_E_DRAW_IDX ||
-                           e->op == MK_E_BEGIN_Q || e->op == MK_E_END_Q || e->op == MK_E_BEGIN_COND || e->op == MK_E_END_COND ||   // [stage 4: queries] (the port's rule)
+                           e->op == MK_E_BEGIN_Q || e->op == MK_E_END_Q ||   // [stage 4: queries] (the port's rule; [ETERNAL 2.6] conditional blocks may be outside: checked below)
                            e->op == MK_E_NEXT_SUBPASS || e->op == MK_E_EXECUTE;   // [P10]
         if (inside && !st.in) MK_V("allowed only inside a render pass");
         if (stp && (e->op == MK_E_BEGIN_RP || e->op == MK_E_END_RP || e->op == MK_E_NEXT_SUBPASS || e->op == MK_E_EXECUTE)) MK_V("not allowed in a secondary command buffer");
@@ -1644,11 +1650,12 @@ static void mk_replay_x(mk_obj *cbo, mk_obj *src, VkCommandBuffer cb, mk_vstate 
         }
         case MK_E_BEGIN_Q: if (st.qon) MK_V("query begun while one is active"); st.qon = 1; break;   // [stage 4: queries]
         case MK_E_END_Q: if (!st.qon) MK_V("query ended without one active"); st.qon = 0; break;
-        case MK_E_BEGIN_COND: if (st.condon) MK_V("conditional block nested"); st.condon = 1; break;
-        case MK_E_END_COND: if (!st.condon) MK_V("conditional block ended without one active"); st.condon = 0; break;
+        case MK_E_BEGIN_COND: if (st.condon) MK_V("conditional block nested"); st.condon = 1; st.cond_in = st.in; break;
+        // [ETERNAL 2.6] Vulkan allows a block outside a pass too (dispatches): it must end in the state it began in (VUID 01986 / 01987)
+        case MK_E_END_COND: if (!st.condon) MK_V("conditional block ended without one active"); if (st.condon && st.cond_in != st.in) MK_V("conditional block ended in another pass state than it began"); st.condon = 0; break;
         case MK_E_END_RP:
             if (st.qon) MK_V("render pass ended with an active query");
-            if (st.condon) MK_V("render pass ended inside a conditional block");
+            if (st.condon && st.cond_in) MK_V("render pass ended inside a conditional block");
             if (st.rp_real && st.sub + 1 != st.rp_real->rp.nsub) MK_V("render pass ended in subpass %u of %u", st.sub, st.rp_real->rp.nsub);   // [P10]
             if (st.rp && st.fb) for (uint32_t i = 0; i < st.rp->rp.natt && i < 12; i++) { mk_obj *im = st.att_img[i] ? mk_find(st.att_img[i], MK_IMAGE) : NULL; if (im) im->gpu_layout = st.rp->rp.att[i].finalLayout; }
             st.in = 0; st.rp = st.fb = NULL; st.rp_real = NULL; st.sub = 0; st.contents = 0; memset(st.att_img, 0, sizeof st.att_img);

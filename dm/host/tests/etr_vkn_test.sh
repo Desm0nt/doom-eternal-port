@@ -20,6 +20,7 @@ D="-std=gnu11 -D_GNU_SOURCE -DDM_GAME_DOOM=1 -DDM_GAME_ETERNAL=1 -DDM_VKN_CORE=1
 COMMON="$COMMON dm/host/hle_etr_vkn_rec_ops.c dm/host/hle_etr_vkn_comp.c dm/gfx/vkn/vkn_sync.c"   # [2.5] hle_etr_vkn.c calls package 2.5
 COMMON="$COMMON dm/host/hle_etr_vkn_prof.c dm/gfx/vkn/vkn_mprof.c dm/gfx/vkn/vkn_mprof_dump.c dm/gfx/vkn/vkn_pool_st.c"   # [2.8 / 2.10 / 2.11] the profiler, the dump, the second-buffer pool test
 COMMON="$COMMON dm/host/hle_etr_vkn_draw.c"   # [2.3] hle_etr_vkn.c calls package 2.3
+COMMON="$COMMON dm/host/hle_etr_vkn_vis.c dm/gfx/vkn/vkn_vis.c"   # [2.6] hle_etr_vkn.c calls package 2.6
 rc=0
 for t in etr_vkn_test etr_vkn_pool_test etr_vkn_tex_test etr_vkn_frame_test etr_vkn_state_test etr_vkn_prof_test etr_vkn_draw_test; do   # [2.8] etr_vkn_prof_test, [2.3] etr_vkn_draw_test
 for v in plain asan tsan; do
@@ -44,6 +45,19 @@ for v in plain asan tsan; do
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; grep -E "^(native|barrier|verify)" $B/out_${t}_$v.txt | tr '
 ' ';'; echo
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|failed|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
+done
+# [2.6] etr_vkn_vis_test.c: package 2.6 (hle_etr_vkn_vis.c, vkn_vis.c) on the mock's journal + validator; it stubs the recorder, the pass
+# layer's hook and the entry table itself, so it links its own file list. Plain, ASan and TSan.
+VIS="dm/host/hle_etr_vkn_vis.c dm/gfx/vkn/vkn_vis.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_pool.c dm/gfx/vkn/vkn_heap.c"
+t=etr_vkn_vis_test
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $VIS -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; grep -E "^(scheme|no ext|OPS|class|mode 2)" $B/out_${t}_$v.txt | tr '
+' ';'; echo
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|mock error|validat|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
 done
 echo "etr_vkn_test rc $rc"
 exit $rc

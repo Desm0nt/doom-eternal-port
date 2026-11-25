@@ -169,8 +169,11 @@ static VkRect2D clear_rect(const vkn_rp_rec *r, int *full) {
     *full = a.offset.x == 0 && a.offset.y == 0 && a.extent.width == w && a.extent.height == h;
     return a;
 }
+static void (*g_end_hook)(uint32_t ctx);   // [2.6] vkn_rp_set_end_hook
+void vkn_rp_set_end_hook(void (*fn)(uint32_t ctx)) { g_end_hook = fn; }
 static void end_pass(vkn_rp_rec *r) {
     if (!r->open) return;
+    if (g_end_hook) g_end_hook(r->ctx);
     vkCmdEndRenderPass(r->cb);
     vkn_mprof_pass_end(r->ctx, r->cb);   // [2.8]
     r->open = 0; r->closed_set = r->open_set; r->log_i = -1;
