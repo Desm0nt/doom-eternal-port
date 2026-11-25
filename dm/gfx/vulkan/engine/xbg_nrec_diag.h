@@ -123,7 +123,7 @@ void cen_report(double f) {
 // its index size (Vulkan: vkCmdBindIndexBuffer offset a multiple of the index type size); 2 = also vertex buffers at 2-byte offsets (Vulkan requires each
 // attribute address to be a multiple of its component size: 4-byte components at a 2-byte base read misaligned on the GPU: A/B with the picture, stop on garbage).
 int al_mode = -1;
-inline int al_on() { if (al_mode < 0) { al_mode = int(std::clamp(ctl_num("DM_GFX_ZC_ALIGN", 0), 0ll, 2ll)); if (al_mode) xbg_logf("NVN DM_GFX_ZC_ALIGN=%d (zero-copy index buffers at their index size%s; live via DM_CTL)", al_mode, al_mode >= 2 ? ", vertex buffers at 2 bytes" : ""); } return al_mode; }
+inline int al_on() { if (al_mode < 0) { al_mode = int(std::clamp(ctl_num("DM_GFX_ZC_ALIGN", 1), 0ll, 2ll));   /* [f17 25.11] default 1 (exact, not slower; owner rule 22.11) */ if (al_mode) xbg_logf("NVN DM_GFX_ZC_ALIGN=%d (zero-copy index buffers at their index size%s; live via DM_CTL)", al_mode, al_mode >= 2 ? ", vertex buffers at 2 bytes" : ""); } return al_mode; }
 inline VkDeviceSize ib_align(int itype) { return al_on() >= 1 && itype >= 1 && itype <= 2 ? VkDeviceSize(1u << itype) : 4; }
 inline VkDeviceSize vb_align() { return al_on() >= 2 ? 2 : 4; }
 
@@ -133,7 +133,7 @@ inline VkDeviceSize vb_align() { return al_on() >= 2 ? 2 : 4; }
 // binding). Today: one call per changed binding (~2 per draw, NVN PERF drawcost vb_draws / calls); Turnip writes the whole VB draw state on every call.
 // vb_filled: gap bindings filled per frame (in the NVN PERF nrec-census line's neighbour, nrec-vb).
 int vb_mode = -1; uint64_t vb_filled = 0;
-inline bool vb_one() { if (vb_mode < 0) { vb_mode = int(ctl_num("DM_GFX_VB_ONECALL", 0) != 0); if (vb_mode) xbg_logf("NVN DM_GFX_VB_ONECALL=1 (changed vertex buffers in one bind call; live via DM_CTL)"); } return vb_mode > 0; }
+inline bool vb_one() { if (vb_mode < 0) { vb_mode = int(ctl_num("DM_GFX_VB_ONECALL", 1) != 0);   /* [f17 25.11] default 1 (exact, not slower; owner rule 22.11) */ if (vb_mode) xbg_logf("NVN DM_GFX_VB_ONECALL=1 (changed vertex buffers in one bind call; live via DM_CTL)"); } return vb_mode > 0; }
 
 // ---- DM_CTL / report ----
 const char *live(const char *k, long long n) {

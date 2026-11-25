@@ -64,7 +64,7 @@ uint32_t dsize(VkDescriptorType t){const bool rb=cfg.enabled_core.robustBufferAc
 inline VkDescriptorType plain(VkDescriptorType t){return t==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC?VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:t==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC?VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:t;}
 bool on(){if(mode>=0)return mode>0;static std::mutex om;std::lock_guard<std::mutex> g(om);if(mode>=0)return mode>0;   // warm threads may ask first (make_layout)
     auto num=[](const char *n,long long d){const char *e=getenv(n);return e && *e?strtoll(e,nullptr,0):d;};
-    const int want=int(num("DM_GFX_DESC_BUF",0));memo=num("DM_GFX_DESC_BUF_MEMO",0)!=0;cache_on=num("DM_GFX_DESC_BUF_CACHE",1)!=0;verify_every=int(std::max(1ll,num("DM_GFX_DESC_BUF_VERIFY_EVERY",1)));
+    const int want=int(num("DM_GFX_DESC_BUF",0));memo=num("DM_GFX_DESC_BUF_MEMO",1)!=0;   /* [f17 25.11] default 1: fast17 ABA at the heavy spot 15.7 -> 19.9 -> 15.7 fps, thread 61 -> 48 ms, GPU 47.4 -> 38.9 */cache_on=num("DM_GFX_DESC_BUF_CACHE",1)!=0;verify_every=int(std::max(1ll,num("DM_GFX_DESC_BUF_VERIFY_EVERY",1)));
     heapbind=num("DM_GFX_DESC_BUF_HEAPBIND",1)!=0;heap_pb=num("DM_GFX_DESC_BUF_HEAP_PB",1)!=0;mem_want=num("DM_GFX_DESC_BUF_MEM",0)!=0?1:0;   // [ETERNAL descfix]
     ring_bytes=uint32_t(std::clamp(num("DM_GFX_DESC_BUF_RING_KB",4096),256ll,65536ll))<<10;int m=0;
     auto refuse=[&](const char *w){why_off=w;m=0;};
