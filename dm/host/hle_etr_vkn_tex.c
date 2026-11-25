@@ -52,6 +52,7 @@
 #include "../gfx/nvn/nvn_obj.h"
 #include "../gfx/vkn/vkn.h"
 #include "../gfx/vkn/vkn_heap.h"
+#include "../gfx/vkn/vkn_rpass.h"   // [2.4] resting layouts
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_pool.h"
 #include "hle_etr_vkn_stack.h"
@@ -164,6 +165,12 @@ static trec *tr_put(const void *o) {   // under g_tmu; NULL = full
     return &g_tr[i];
 }
 static int tr_find(const void *o);
+// [2.4] our image of an NVN texture (NULL = none / unknown); the record keeps it until nvnTextureFinalize (then destruction after the grace)
+vkn_img *etr_vkn_tex_img(const void *tex) {
+    if (!tex || !g_tr) return NULL;
+    pthread_mutex_lock(&g_tmu); const int i = tr_find(tex); vkn_img *im = i >= 0 ? g_tr[i].img : NULL; pthread_mutex_unlock(&g_tmu);
+    return im;
+}
 static void live_set(trec *r) {   // under g_tmu: r's span into g_live (new or updated)
     if (r->li < g_nlive && g_live[r->li].obj == r->obj) { g_live[r->li].lo = (uintptr_t)r->lo; g_live[r->li].hi = (uintptr_t)r->lo + r->size; return; }
     if (g_nlive == g_caplive) { tspan *n = realloc(g_live, sizeof *n * (g_caplive * 2 + 1024)); if (!n) { r->li = ~0u; return; } g_live = n; g_caplive = g_caplive * 2 + 1024; }
@@ -437,7 +444,7 @@ static void w_treg(const void *tp, int id, const void *t, const void *v) {
             p->serial[id] = ns; p->obj[id] = t;
             if ((uint32_t)id + 1 > p->hi) p->hi = (uint32_t)id + 1;
         }
-        if (p->h && vkn_heap_put_view(p->h, (uint32_t)id, view)) atomic_fetch_add_explicit(&c_reg_out, 1, RLX);
+        if (p->h && vkn_heap_put_view_layout(p->h, (uint32_t)id, view, have && r.img ? vkn_rp_rest(r.img) : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)) atomic_fetch_add_explicit(&c_reg_out, 1, RLX);   // [2.4] the image's resting layout
     } else atomic_fetch_add_explicit(&c_reg_nopool, 1, RLX);
     const int log = kind == 2 && g_reuse_logged < 24 ? ++g_reuse_logged : 0;
     pthread_mutex_unlock(&g_reg_mu);
@@ -757,6 +764,7 @@ void etr_vkn_tex_install(uint8_t *base, uint64_t size, uint64_t text_end) {
     if (!d) { LOG(RED "[vkn] tex: no Vulkan device yet: textures off"); g_level = g_sig = 0; return; }
     uint64_t heap = 0; for (uint32_t i = 0; i < d->mem.memoryHeapCount; i++) if ((d->mem.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && d->mem.memoryHeaps[i].size > heap) heap = d->mem.memoryHeaps[i].size;
     uint64_t cap = heap / 32; if (cap > (256ull << 20)) cap = 256ull << 20;
+    if (etr_vkn_mode() == VKN_NATIVE) cap = heap / 2;   // [2.1] DM_VK_NATIVE=1: our images are THE images (the old path translates nothing)
     const int mb = env_int("DM_VK_NATIVE_TEXMEM_MB", -1); if (mb >= 0) cap = (uint64_t)mb << 20;
     g_heap_max = (uint32_t)env_int("DM_VK_NATIVE_HEAP_MAX", 65536);
     vkn_heap_cfg cfg = {.mem_cap = g_level ? cap : 0, .chunk_mb = 32, .uab = &dm_vk_descriptor_indexing && dm_vk_descriptor_indexing > 0, .max_samplers = 0, .placeholder_clear = 1};

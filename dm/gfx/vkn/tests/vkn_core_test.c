@@ -38,7 +38,7 @@ static void test_mode(void) {
     // vkn_set_mode: only 1 and 2 stick
     vkn_set_mode(VKN_ALONGSIDE); CHECK_EQ(vkn_mode(), VKN_ALONGSIDE); vkn_set_mode(7); CHECK_EQ(vkn_mode(), VKN_OFF); vkn_set_mode(VKN_NATIVE); CHECK_EQ(vkn_mode(), VKN_NATIVE);
     vkn_set_mode(VKN_OFF); CHECK_EQ(vkn_mode(), VKN_OFF);
-    // DM_VK_NATIVE as the boot reads it (hle_etr_vkn_mode.h): unset / empty / 0 = off; 2 = alongside; 1 = refused (not reachable yet) -> off;
+    // DM_VK_NATIVE as the boot reads it (hle_etr_vkn_mode.h): unset / empty / 0 = off; 2 = alongside; 1 = our driver ([2.1 25.11]);
     // anything else = off with a reason
     const char *why = NULL;
     CHECK_EQ(etr_vkn_parse_mode(NULL, &why), VKN_OFF); CHECK(why == NULL);
@@ -46,7 +46,7 @@ static void test_mode(void) {
     CHECK_EQ(etr_vkn_parse_mode("0", &why), VKN_OFF); CHECK(why == NULL);
     CHECK_EQ(etr_vkn_parse_mode("2", &why), VKN_ALONGSIDE); CHECK(why == NULL);
     CHECK_EQ(etr_vkn_parse_mode(" 2", &why), VKN_OFF); CHECK(why != NULL);
-    CHECK_EQ(etr_vkn_parse_mode("1", &why), VKN_OFF); CHECK(why != NULL && strstr(why, "not reachable"));
+    CHECK_EQ(etr_vkn_parse_mode("1", &why), VKN_NATIVE); CHECK(why == NULL);   // [2.1 25.11] reachable
     CHECK_EQ(etr_vkn_parse_mode("3", &why), VKN_OFF); CHECK(why != NULL);
     CHECK_EQ(etr_vkn_parse_mode("2x", &why), VKN_OFF); CHECK(why != NULL);
     CHECK_EQ(etr_vkn_parse_mode("on", &why), VKN_OFF); CHECK(why != NULL);

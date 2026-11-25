@@ -211,13 +211,13 @@ int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     static char out[1 << 20];
     struct { const char *v; const char *mode; int red; } k_modes[] = {{NULL, "MODE 0 0", 0}, {"0", "MODE 0 0", 0}, {"", "MODE 0 0", 0}, {"2", "MODE 2 2", 0},
-                                                                        {"1", "MODE 0 0", 1}, {"3", "MODE 0 0", 1}, {"yes", "MODE 0 0", 1}};
+                                                                        {"1", "MODE 1 1", 0}, {"3", "MODE 0 0", 1}, {"yes", "MODE 0 0", 1}};
     for (unsigned k = 0; k < sizeof k_modes / sizeof k_modes[0]; k++) {
         if (k_modes[k].v) setenv("DM_VK_NATIVE", k_modes[k].v, 1); else unsetenv("DM_VK_NATIVE");
         CHECK(child(boot_only, out, sizeof out) == 0);
         CHECK(strstr(out, k_modes[k].mode) != NULL);
         CHECK(count(out, "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91") == k_modes[k].red);
-        if (k_modes[k].v && !strcmp(k_modes[k].v, "1")) CHECK(strstr(out, "not reachable yet") != NULL);
+        if (k_modes[k].v && !strcmp(k_modes[k].v, "1")) CHECK(strstr(out, "nothing is drawn") != NULL);   // [2.1 25.11] reachable
         if (!k_modes[k].v || !*k_modes[k].v || !strcmp(k_modes[k].v, "0")) CHECK(!strstr(out, "[vkn]"));   // mode 0: not a single line
     }
     // mode 0: after_load silent

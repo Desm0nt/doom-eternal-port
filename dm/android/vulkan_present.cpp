@@ -656,6 +656,9 @@ extern "C" PFN_vkVoidFunction dm_vk_instance_proc(const char *name){return insta
 // self-test of package 1.3 at boot). The lock is render_mutex, the present's; the translator's submits (xbg_game.cpp) do not take it, so
 // at DM_VK_NATIVE=2 route B submits only before the game runs. Nothing calls these at DM_VK_NATIVE=0.
 extern "C" const char *dm_vk_shader_directory(void){return shader_path.empty()?nullptr:shader_path.c_str();}   // [ETERNAL route B 1.5] the packs' directory (host/hle_etr_vkn_create.c)
+// [ETERNAL route B 2.1] the presenter for DM_VK_NATIVE=1 (dm/gfx/vkn/vkn_mtf.c): the translator's callback, same contract (source in TRANSFER_SRC_OPTIMAL,
+// its work on the queue; synchronous; takes the queue lock itself)
+extern "C" int dm_vk_present_image(VkImage image,VkFormat format,uint32_t width,uint32_t height,const int32_t crop[4],int32_t interval){return present(nullptr,nullptr,image,format,width,height,crop,interval);}
 extern "C" int dm_vk_handles(VkInstance *i,VkPhysicalDevice *p,VkDevice *d,VkQueue *q,uint32_t *f){if(!device)return 0;*i=instance;*p=physical;*d=device;*q=queue;*f=family;return 1;}
 extern "C" void dm_present_queue_lock(void){render_mutex.lock();}
 extern "C" void dm_present_queue_unlock(void){render_mutex.unlock();}

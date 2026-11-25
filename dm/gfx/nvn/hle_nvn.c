@@ -2036,6 +2036,9 @@ static uint64_t present_period(const win_t *o) {
     int itv = g_display_mode ? 1 : o->interval > 0 ? o->interval : 1; double hz = g_hz_auto ? present_auto_hz(mtl_display_refresh()) : g_hz;
     return hz > 0 ? (uint64_t)(itv * 1e9 / hz) : 0;
 }
+// [ETERNAL route B 2.1] DM_VK_NATIVE=1 presents without nvnQueuePresentTexture of the HLE (host/hle_etr_vkn_frame.c): the frame boundary
+// (frame counter, per-frame dumps; the host command segments are reclaimed by it) still moves on
+void dm_nvn_frame_mark(void) { dump_frame(); }
 int (*g_nvn_loadscreen_up)(void);   // 宿主登记：读取画面此刻是否开着（diag.c 订阅界面消息时填；图形单测里为空 = 不设闸） | host registration: whether the loading screen is up right now (filled in when diag.c subscribes to UI messages; null in graphics unit tests = no gate)
 NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     (void)q; win_t *o = (win_t *)w; o->presents++;

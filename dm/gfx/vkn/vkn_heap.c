@@ -170,6 +170,7 @@ VkImageView vkn_img_view(vkn_img *im, const vkn_view_desc *v) {
     if (!k.layers || k.base_layer + k.layers > im->d.layers) k.layers = im->d.layers - k.base_layer;
     if (k.format == VK_FORMAT_UNDEFINED) k.format = im->d.format;
     k.aspect = aspect_of(k.format, k.aspect);
+    if (k.att) { const int z = vkn_fmt_is_depth(k.format); k.att = 1; k.aspect = !z ? VK_IMAGE_ASPECT_COLOR_BIT : z == 3 ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : k.aspect; }   // [2.4] attachment: every aspect
     if ((k.type == VK_IMAGE_VIEW_TYPE_CUBE || k.type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) && (!(im->d.flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) || k.layers % 6))
         k.type = k.layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
     if (k.type == VK_IMAGE_VIEW_TYPE_CUBE && k.layers != 6) k.type = VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
@@ -350,9 +351,9 @@ void vkn_heap_destroy(vkn_heap *h) {
 uint32_t vkn_heap_cap(const vkn_heap *h) { return h ? h->cap : 0; }
 VkDescriptorSetLayout vkn_heap_layout(const vkn_heap *h) { return h ? h->layout : VK_NULL_HANDLE; }
 VkDescriptorSet vkn_heap_set(const vkn_heap *h) { return h ? h->set : VK_NULL_HANDLE; }
-static int heap_put(vkn_heap *h, uint32_t idx, VkImageView v, VkSampler s) {
+static int heap_put(vkn_heap *h, uint32_t idx, VkImageView v, VkSampler s, VkImageLayout l) {
     if (!h || idx >= h->cap) { atomic_fetch_add(&a_hout, 1); return -1; }
-    VkDescriptorImageInfo ii = {s ? s : g_samp_default, v ? v : g_ph_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo ii = {s ? s : g_samp_default, v ? v : g_ph_view, v ? l : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkWriteDescriptorSet w; memset(&w, 0, sizeof w);
     w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w.dstSet = h->set; w.dstBinding = 0; w.dstArrayElement = idx; w.descriptorCount = 1;
     w.descriptorType = heap_type(h->kind); w.pImageInfo = &ii;
@@ -360,8 +361,9 @@ static int heap_put(vkn_heap *h, uint32_t idx, VkImageView v, VkSampler s) {
     atomic_fetch_add(&a_hwrites, 1);
     return 0;
 }
-int vkn_heap_put_view(vkn_heap *h, uint32_t idx, VkImageView v) { return h && h->kind == VKN_HEAP_TEX ? heap_put(h, idx, v, VK_NULL_HANDLE) : -1; }
-int vkn_heap_put_sampler(vkn_heap *h, uint32_t idx, VkSampler s) { return h && h->kind == VKN_HEAP_SAMP ? heap_put(h, idx, VK_NULL_HANDLE, s) : -1; }
+int vkn_heap_put_view(vkn_heap *h, uint32_t idx, VkImageView v) { return h && h->kind == VKN_HEAP_TEX ? heap_put(h, idx, v, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) : -1; }
+int vkn_heap_put_view_layout(vkn_heap *h, uint32_t idx, VkImageView v, VkImageLayout l) { return h && h->kind == VKN_HEAP_TEX ? heap_put(h, idx, v, VK_NULL_HANDLE, l) : -1; }   // [2.4]
+int vkn_heap_put_sampler(vkn_heap *h, uint32_t idx, VkSampler s) { return h && h->kind == VKN_HEAP_SAMP ? heap_put(h, idx, VK_NULL_HANDLE, s, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) : -1; }
 
 // ---------------------------------------------------------------- shader modules
 VkShaderModule vkn_module_create(const uint32_t *words, size_t n) {

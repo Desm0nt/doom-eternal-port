@@ -4,7 +4,7 @@
 #define DM_HLE_ETR_VKN_H
 #include <stdint.h>
 
-// DM_VK_NATIVE as decided at boot (hle_etr_vkn_mode.h): 0 old path, 2 alongside. 1 (our driver only) is refused until stage 2.
+// DM_VK_NATIVE as decided at boot (hle_etr_vkn_mode.h): 0 old path, 2 alongside, 1 our driver only ([2.1 25.11]).
 int etr_vkn_mode(void);
 // main.c host_preload, first thing (before flags_init and any other reader of switches; the DOS2 lesson of plan 3.10). Reads
 // DM_VK_NATIVE once.
@@ -19,6 +19,7 @@ void etr_vkn_nvn_resolved(unsigned i, const char *name, void **impl, int impleme
 // Registration of a native implementation of a used entry (install time, before the game's loader resolves names; mode 1 puts it into
 // the entry's implementation slot, mode 2 only counts it). 0 = ok, -1 = not one of the 180 used entries.
 int etr_vkn_native(const char *name, void *fn);
+void *etr_vkn_old(const char *name);   // [2.1] the entry's implementation before route B (the HLE function; NULL = none)
 // [package 1.3] An alongside wrapper of a used entry (install time, before the game's loader resolves names; modes 2 and 1): when the
 // entry resolves, *old gets the implementation the slot holds (today's HLE function) and fn takes its place; fn calls *old and adds
 // route B's bookkeeping (pools: hle_etr_vkn_pool.c). 0 = ok, -1 = not one of the 180 used entries or one wrapped already.

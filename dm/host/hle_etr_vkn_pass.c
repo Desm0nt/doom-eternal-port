@@ -1,0 +1,143 @@
+// [ETERNAL route B] Package 2.4 (docs/NATIVE_PLAN_2026-11-25.md 3.8; ETR-MAP-2 7, ETR-MAP-3 7): the engine's targets and clears on our own
+// driver, DM_VK_NATIVE=1 only. The game side of dm/gfx/vkn/vkn_rpass.c (the rules are written there: resting layouts, lazy begin,
+// clears folded into load ops, zero-fill at the first use).
+//   nvnCommandBufferSetRenderTargets  W_SetRT 0x3288d9c (116 sites) calls it with ctx+0x198 / +0x1d8 / +0x298 / +0x2a0: the textures ->
+//                                      our images (hle_etr_vkn_tex.c), the 16-byte NVNtextureView -> level / layer; vkn_rp_targets.
+//   nvnCommandBufferClearColor        44 sites (target 0 or a variable, mask 0xf): vkn_rp_clear_color.
+//   nvnCommandBufferClearDepthStencil 11 sites ((depth, depth mask, stencil, stencil mask) = (0,1,0xff), (1,0,0), (0,0,0xff), (1,1,0xff)).
+// A buffer without a recorder (not a context buffer) keeps the HLE function.
+// Switch DM_VK_NATIVE_PASSLOG (diagnostics, default 0): 1 = a census line every 10 s (pass begins a frame against the target of
+// package 4.2, clears folded / as commands / clear-only passes, reopens of the same targets inside a context, neighbouring contexts that
+// end and begin on the same targets, begins by context); k >= 2 = that, plus the whole list of passes of one frame every k seconds.
+#ifdef DM_GAME_ETERNAL
+#include "hle.h"
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include "../gfx/nvn/nvn_obj.h"
+#include "../gfx/vkn/vkn.h"
+#include "../gfx/vkn/vkn_rpass.h"
+#include "hle_etr_vkn.h"
+#include "hle_etr_vkn_rec.h"
+#include "hle_etr_vkn_tex.h"
+
+#define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
+enum { CTX_N = 13, PASS_TARGET = 15 };
+static const char *const k_ctx_name[CTX_N] = {"MAIN", "VIEW_MAIN", "MVP_CULLING", "STREAMING", "CLUSTER_SETUP_SHADOWS", "DEPTH_OCCLUSION",
+                                              "CLUSTER_SETUP_TILES", "OPAQUE", "GPU_PARTICLE_SIMULATE", "LIGHTATLAS_FOG_DEFERRED", "EMISSIVE_BLEND",
+                                              "POST_PROCESS_GUI", "END_FRAME"};
+static int g_log, g_on;
+static _Atomic uint64_t c_rt_other, c_rt_noimg, c_clear_other, c_cross_same, c_frames;
+int etr_vkn_pass_log_level(void) { return g_log; }
+
+// the guest's 16-byte NVNtextureView (hle_nvn.c view16_t, DM_GAME_ETERNAL; the same as hle_etr_vkn_tex.c etr_view16)
+typedef struct { uint8_t flags, base_level, nlevels, target; uint16_t min_layer, nlayers, format; uint8_t swz[4], pad[2]; } etr_view16;
+_Static_assert(sizeof(etr_view16) == 16, "packed NVNtextureView");
+static vkn_rp_att att_of(const void *tex, const void *view) {
+    vkn_rp_att a = {NULL, 0, 0};
+    if (!tex) return a;
+    a.img = etr_vkn_tex_img(tex);
+    if (!a.img) { atomic_fetch_add_explicit(&c_rt_noimg, 1, memory_order_relaxed); return a; }
+    if (view) { const etr_view16 *v = view; if (v->flags & 1) a.level = v->base_level; if (v->flags & 2) a.layer = v->min_layer; }
+    if (a.level >= a.img->d.levels) a.level = a.img->d.levels - 1;
+    if (a.layer >= a.img->d.layers) a.layer = a.img->d.layers - 1;   // (a 3D target's slice is not a layer: level 0 slice 0 for now)
+    return a;
+}
+
+// ---- the recorder interface (hle_etr_vkn_rec.h) ----
+void etr_vkn_rec_outside_pass(etr_vkn_rec *r) { if (r) vkn_rp_outside(etr_vkn_rec_rp(r)); }
+int etr_vkn_rec_inside_pass(etr_vkn_rec *r) { return r ? vkn_rp_inside(etr_vkn_rec_rp(r), NULL) : -1; }
+const vkn_rp_info *etr_vkn_rec_pass(etr_vkn_rec *r) { return vkn_rp_open_info(etr_vkn_rec_rp(r)); }
+void etr_vkn_rec_scissor(etr_vkn_rec *r, int32_t x, int32_t y, int32_t w, int32_t h) {
+    vkn_rp_rec *p = etr_vkn_rec_rp(r); if (!p) return;
+    if (w < 0 || h < 0) vkn_rp_scissor_reset(p); else vkn_rp_scissor(p, x, y, w, h);
+}
+void etr_vkn_rec_targets(etr_vkn_rec *r, uint32_t n, const vkn_rp_att *color, const vkn_rp_att *depth) { vkn_rp_targets(etr_vkn_rec_rp(r), n, color, depth); }
+
+// ---- the native entries ----
+typedef void (*fn_setrt)(NVNcommandBuffer *, int, const NVNtexture *const *, const NVNtextureView *const *, const NVNtexture *, const NVNtextureView *);
+typedef void (*fn_clearc)(NVNcommandBuffer *, int, const float *, int);
+typedef void (*fn_cleards)(NVNcommandBuffer *, float, uint32_t, int, int);
+static void n_setrt(NVNcommandBuffer *c, int n, const NVNtexture *const *ct, const NVNtextureView *const *cv, const NVNtexture *dt, const NVNtextureView *dv) {
+    etr_vkn_rec *r = etr_vkn_rec_cur(c);
+    if (!r) { atomic_fetch_add_explicit(&c_rt_other, 1, memory_order_relaxed); fn_setrt o = (fn_setrt)etr_vkn_old("nvnCommandBufferSetRenderTargets"); if (o) o(c, n, ct, cv, dt, dv); return; }
+    if (n < 0) n = 0;
+    if (n > VKN_RP_COLORS) n = VKN_RP_COLORS;
+    vkn_rp_att col[VKN_RP_COLORS], dep;
+    for (int i = 0; i < n; i++) col[i] = att_of(ct ? ct[i] : NULL, cv ? cv[i] : NULL);
+    dep = att_of(dt, dv);
+    vkn_rp_targets(etr_vkn_rec_rp(r), (uint32_t)n, col, &dep);
+}
+static void n_clearc(NVNcommandBuffer *c, int idx, const float *rgba, int mask) {
+    etr_vkn_rec *r = etr_vkn_rec_cur(c);
+    if (!r) { atomic_fetch_add_explicit(&c_clear_other, 1, memory_order_relaxed); fn_clearc o = (fn_clearc)etr_vkn_old("nvnCommandBufferClearColor"); if (o) o(c, idx, rgba, mask); return; }
+    VkClearColorValue v; memset(&v, 0, sizeof v); if (rgba) memcpy(v.float32, rgba, 16);
+    vkn_rp_clear_color(etr_vkn_rec_rp(r), idx < 0 ? ~0u : (uint32_t)idx, &v, (uint32_t)mask);
+}
+static void n_cleards(NVNcommandBuffer *c, float depth, uint32_t dmask, int stencil, int smask) {
+    etr_vkn_rec *r = etr_vkn_rec_cur(c);
+    if (!r) { atomic_fetch_add_explicit(&c_clear_other, 1, memory_order_relaxed); fn_cleards o = (fn_cleards)etr_vkn_old("nvnCommandBufferClearDepthStencil"); if (o) o(c, depth, dmask, stencil, smask); return; }
+    vkn_rp_clear_ds(etr_vkn_rec_rp(r), (dmask & 0xff) != 0, depth, (smask & 0xff) != 0, (uint32_t)stencil);
+}
+
+int etr_vkn_pass_install(void) {
+    if (g_on) return 0;
+    const char *e = getenv("DM_VK_NATIVE_PASSLOG");
+    g_log = e && *e ? atoi(e) : 0; if (g_log < 0) g_log = 0;
+    int bad = etr_vkn_native("nvnCommandBufferSetRenderTargets", (void *)n_setrt) | etr_vkn_native("nvnCommandBufferClearColor", (void *)n_clearc) |
+              etr_vkn_native("nvnCommandBufferClearDepthStencil", (void *)n_cleards);
+    g_on = 1;
+    LOG("%s[vkn] passes (package 2.4): SetRenderTargets / ClearColor / ClearDepthStencil native; render pass objects, resting layouts, lazy begin, "
+        "clears folded into load ops; DM_VK_NATIVE_PASSLOG=%d%s", bad ? RED : "", g_log, g_log >= 2 ? " (+ the passes of one frame every k s)" : g_log ? " (census)" : " (off)");
+    return bad ? -1 : 0;
+}
+
+// ---- frame end (every present): neighbouring contexts on the same targets; the PASSLOG=k frame dump ----
+static uint64_t g_next_dump_ns; static int g_armed;
+void etr_vkn_pass_frame_end(uint64_t frame) {
+    if (!g_on) return;
+    atomic_store(&c_frames, frame);
+    if (!g_log) return;
+    uint64_t prev = 0; uint32_t same = 0;
+    for (int i = 0; i < CTX_N; i++) {
+        vkn_rp_rec *p = etr_vkn_rec_rp(etr_vkn_rec_of(i)); if (!p) continue;
+        const uint64_t f = vkn_rp_first_set(p), l = vkn_rp_last_set(p);
+        if (!f) continue;   // no pass in this context: the neighbour is the next one with passes
+        if (prev && prev == f) same++;
+        prev = l;
+    }
+    atomic_fetch_add(&c_cross_same, same);
+    if (g_log < 2) return;
+    const uint64_t now = vkn_now_ns();
+    if (g_armed) {
+        vkn_rp_log lg[256]; const uint32_t n = vkn_rp_log_take(lg, 256);
+        g_armed = 0; g_next_dump_ns = now + (uint64_t)g_log * 1000000000ull;
+        LOG("[vkn] PASSLOG frame %llu: %u pass begins (target of package 4.2: <= %d; the PC build: 34)", (unsigned long long)frame, n, PASS_TARGET);
+        for (uint32_t i = 0; i < n && i < 256; i++)
+            LOG("[vkn] PASSLOG   #%u %s: %u colour (first fmt %d) + depth fmt %d, %ux%u, LOAD mask %#x, CLEAR mask %#x (bit 8 = depth), %s%u", i, lg[i].ctx < CTX_N ? k_ctx_name[lg[i].ctx] : "?",
+                lg[i].ncolor, (int)lg[i].color0, (int)lg[i].depth, lg[i].w, lg[i].h, lg[i].loads, lg[i].clears, lg[i].draws == UINT32_MAX ? "clear-only" : "draws ", lg[i].draws == UINT32_MAX ? 0 : lg[i].draws);
+    } else if (now >= g_next_dump_ns) { vkn_rp_log_arm(256); g_armed = 1; }
+}
+void etr_vkn_pass_census(void) {
+    if (!g_on || !g_log) return;
+    static vkn_rp_stats p; static uint64_t pf, pcross;
+    vkn_rp_stats s; vkn_rp_stats_get(&s);
+    const uint64_t f = atomic_load(&c_frames), df = f - pf, cross = atomic_load(&c_cross_same);
+    if (!df) return;
+    const double n = (double)df;
+    char ctxs[600]; int k = 0;
+    for (int i = 0; i < CTX_N && k < (int)sizeof ctxs - 40; i++) k += snprintf(ctxs + k, sizeof ctxs - (size_t)k, "%s%s %.1f", i ? ", " : "", k_ctx_name[i], (s.begins_ctx[i] - p.begins_ctx[i]) / n);
+    LOG("[vkn] passes/10s: %.1f begins a frame (package 4.2 target <= %d, PC 34, old path 73.6), %.1f draws inside; target sets %.1f; reopens of the same targets "
+        "in a context %.1f; neighbouring contexts on the same targets %.1f; clears: folded %.1f, in a pass %.1f, image clears %.1f, clear-only passes %.1f, lost %.1f, "
+        "flushed by an outside call %.1f; images entered rest %llu (zero-filled %llu); refused: no targets %llu, no view %llu, no memory %llu, size %llu, "
+        "render pass %llu, framebuffer %llu; render passes %llu, framebuffers made %.1f; SetRenderTargets of no recorder %llu (textures without our image %llu); "
+        "begins by context: %s", (s.begins - p.begins) / n, PASS_TARGET, (s.draws_inside - p.draws_inside) / n, (s.sets - p.sets) / n, (s.reopen_same - p.reopen_same) / n,
+        (cross - pcross) / n, (s.clears_folded - p.clears_folded) / n, (s.clears_att - p.clears_att) / n, (s.clears_img - p.clears_img) / n,
+        (s.clear_only_passes - p.clear_only_passes) / n, (s.clears_lost - p.clears_lost) / n, (s.clears_flushed_outside - p.clears_flushed_outside) / n,
+        (unsigned long long)s.inits, (unsigned long long)s.zero_fills, (unsigned long long)(s.no_targets - p.no_targets), (unsigned long long)(s.no_view - p.no_view),
+        (unsigned long long)(s.no_memory - p.no_memory), (unsigned long long)(s.size_mismatch - p.size_mismatch), (unsigned long long)(s.rp_fail - p.rp_fail),
+        (unsigned long long)(s.fb_fail - p.fb_fail), (unsigned long long)s.rp_made, (s.fb_made - p.fb_made) / n, (unsigned long long)atomic_load(&c_rt_other),
+        (unsigned long long)atomic_load(&c_rt_noimg), ctxs);
+    p = s; pf = f; pcross = cross;
+}
+#endif
