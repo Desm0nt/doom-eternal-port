@@ -22,6 +22,9 @@ if(DM_GAME STREQUAL "doom" OR DM_GAME STREQUAL "eternal")
   add_compile_definitions(DM_GAME_DOOM=1)
   if(DM_GAME STREQUAL "eternal")
     add_compile_definitions(DM_GAME_ETERNAL=1)
+    # [route B] the shared native Vulkan core dm/gfx/vkn (from DOS2): its live modules build here (the rest stays DOS2-only until a package
+    # lifts it); DM_VK_NATIVE (dm/host/hle_etr_vkn.c, default 0) decides at run time whether any of it runs.
+    add_compile_definitions(DM_VKN_CORE=1)
   endif()
   # Empty stand-in gen dir (no game content); only needed so the include path / prefix map stay valid.
   if(NOT DM_GEN_DIR)
@@ -78,7 +81,7 @@ if(NOT parse_result EQUAL 0)
 endif()
 include(${CMAKE_CURRENT_BINARY_DIR}/host_sources.cmake)
 file(GLOB HLE_SRCS CONFIGURE_DEPENDS ${HOST}/hle_*.c)
-file(GLOB GFX_SRCS CONFIGURE_DEPENDS ${DM}/gfx/*.c ${DM}/gfx/nvn/*.c ${DM}/gfx/tex/*.c)
+file(GLOB GFX_SRCS CONFIGURE_DEPENDS ${DM}/gfx/*.c ${DM}/gfx/nvn/*.c ${DM}/gfx/tex/*.c ${DM}/gfx/vkn/*.c)
 if(DM_GAME_DOOM)
   # [DOOM] Lean core: explicit allowlist instead of the Makefile list (diag.c, dm_*.c game features, ios touch-game bridge are D2R-only).
   set(HOST_SRCS

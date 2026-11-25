@@ -204,6 +204,17 @@ static const struct { const char *name; void *fn; } k_et_nvn[] = {
     {"nvnCommandBufferOverrideSubtileSize", (void *)et_CommandBufferOverrideSubtileSize}, {"nvnDeviceSetAutomaticCheckpointsMask", (void *)et_DeviceSetAutomaticCheckpointsMask},
 };
 #endif
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL route B] (host/hle_etr_vkn.c) the pointer that holds entry i's implementation under the wrappers nvn_lookup puts on the
+// slots (big stack, then trace / prof): where route B's native function for the entry goes.
+#include "../../host/hle_etr_vkn.h"
+static void **nvn_impl_slot(unsigned i) {
+    void **p = &nvn_slot[i].fn;
+    if (*p == (void *)nvn_bigstack_entry) p = &nvn_real_big[i];
+    if (*p == (void *)nvn_trace_entry || *p == (void *)nvn_prof_entry) p = &nvn_real[i];
+    return p;
+}
+#endif
 static void *nvn_lookup(const char *name) {
     nvn_init_slots();
 #ifdef DM_GAME_ETERNAL
@@ -222,7 +233,12 @@ static void *nvn_lookup(const char *name) {
     nvn_count_start();
 #endif
     for (unsigned i = 0; i < NVN_NFUNC; i++)
-        if (!strcmp(nvn_names[i], name)) return nvn_thunk[i];
+        if (!strcmp(nvn_names[i], name)) {
+#ifdef DM_GAME_ETERNAL
+            if (etr_vkn_mode()) { void **p = nvn_impl_slot(i); etr_vkn_nvn_resolved(i, name, p, *p != (void *)nvn_unimpl_entry); }   // route B (DM_VK_NATIVE != 0 only)
+#endif
+            return nvn_thunk[i];
+        }
 #ifdef DM_GAME_ETERNAL
     for (unsigned i = 0; name && i < sizeof k_et_nvn / sizeof k_et_nvn[0]; i++) if (!strcmp(k_et_nvn[i].name, name)) return k_et_nvn[i].fn;
 #endif

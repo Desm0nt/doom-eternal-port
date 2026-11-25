@@ -1,4 +1,6 @@
 // [DOS2] VK-NATIVE stage 2 host test: the mock of everything dm/gfx/vkn/*.c reaches outside itself (included ONCE, by
+// [ETERNAL] Copied from dos2-port wt-vk (branch dos2-vk, 65843fe3) dm/gfx/vulkan/engine/tests/vkn_mock_vk.h; changes: the include path of
+// xbg_game.h and the shader-loader section behind VKN_MOCK_SHLIB (DOS2-only types). dm/gfx/vkn/tests/vkn_sync_dos2.sh shows the diff.
 // vkn_stage2_test.c). See that file's header for the build line.
 //   - the Vulkan entry points the five vkn files call: fake non-null handles from one registry (kind, live, the create info copied),
 //     counters of creates / destroys per kind, double / foreign destroys counted as mock errors; vkMapMemory hands out calloc'ed
@@ -37,7 +39,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <vulkan/vulkan.h>
-#include "../xbg_game.h"
+#ifdef VKN_MOCK_SHLIB   // [ETERNAL] the shader loader door of DOS2 mode 1 (its types are in DOS2's xbg_game.h); Eternal's tests leave it out
+#include "../../vulkan/engine/xbg_game.h"
+#endif
 
 // ---------------------------------------------------------------- registry
 enum { MK_BUFFER, MK_MEMORY, MK_IMAGE, MK_VIEW, MK_SAMPLER, MK_DSL, MK_PL, MK_RP, MK_FB, MK_PIPE, MK_PCACHE, MK_POOL, MK_CB, MK_FENCE,
@@ -1569,6 +1573,7 @@ static void mk_replay_x(mk_obj *cbo, mk_obj *src, VkCommandBuffer cb, mk_vstate 
     mk_v_cb = cb_up;
 }
 
+#ifdef VKN_MOCK_SHLIB
 // ---------------------------------------------------------------- the shader loader of mode 1 (vkn_shlib.h; it took over the translator's doors)
 typedef struct mk_bundle { char key[17]; xbg_vkn_stage st; } mk_bundle;
 static mk_bundle mk_bundles[64]; static int mk_nbundles;   // (the whole stage-3 suite with test_rt's extensions adds more than 32)
@@ -1630,6 +1635,7 @@ void xbg_support_defaults(void *bytes1392, float width, float height) {   // the
     f[144 / 4] = 1.0f / width; f[148 / 4] = 1.0f / height; f[160 / 4] = width; f[164 / 4] = height;
     for (int i = 0; i < 73; i++) f[192 / 4 + 4 * i] = i == 1 ? mk_support_m5_1 : 1.0f;
 }
+#endif   // VKN_MOCK_SHLIB
 // ---------------------------------------------------------------- [stage 5.5] the canonical journal (mk_jr_on; test_rt)
 typedef struct mk_jr_rec { uint64_t h; uint32_t nev, ndraw; } mk_jr_rec;
 static mk_jr_rec *mk_jr; static uint32_t mk_jr_n, mk_jr_cap;

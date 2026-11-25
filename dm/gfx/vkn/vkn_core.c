@@ -1,6 +1,6 @@
 // [DOS2] VK-NATIVE core (vkn.h): mode, device, arenas, frames / deferred destruction, upload queue, one-shot command buffers.
 // No game addresses, no NVN. Thread safety: one mutex per part (arenas, retire list, upload queue, one-shot command buffer).
-#ifdef DM_GAME_DOS2
+#if defined(DM_GAME_DOS2) || defined(DM_VKN_CORE)   // [ETERNAL] DM_VKN_CORE: a port that builds the shared core (dm/android/CMakeLists.txt)
 #include "vkn.h"
 #include <pthread.h>
 #include <stdarg.h>
@@ -167,7 +167,7 @@ void vkn_retire(void (*fn)(void *ctx), void *ctx) {
     vkn_ret *r = (vkn_ret *)malloc(sizeof *r); if (!r) return;   // no memory: the object leaks (never freed early)
     r->fn = fn; r->ctx = ctx; r->next = NULL;
     pthread_mutex_lock(&g_ret_mu);
-    r->frame = g_frame;
+    r->frame = __atomic_load_n(&g_frame, __ATOMIC_RELAXED);   // [ETERNAL] atomic: vkn_frame_end adds outside the lock (TSan, vkn_core_test test_threads)
     if (g_ret_tail) g_ret_tail->next = r; else g_ret_head = r;
     g_ret_tail = r;
     pthread_mutex_unlock(&g_ret_mu);
@@ -176,7 +176,7 @@ static void retire_run(int all) {
     for (;;) {
         pthread_mutex_lock(&g_ret_mu);
         vkn_ret *r = g_ret_head;
-        if (r && (all || r->frame + VKN_RETIRE_DELAY <= g_frame)) { g_ret_head = r->next; if (!g_ret_head) g_ret_tail = NULL; } else r = NULL;
+        if (r && (all || r->frame + VKN_RETIRE_DELAY <= __atomic_load_n(&g_frame, __ATOMIC_RELAXED))) { g_ret_head = r->next; if (!g_ret_head) g_ret_tail = NULL; } else r = NULL;
         pthread_mutex_unlock(&g_ret_mu);
         if (!r) return;
         r->fn(r->ctx); free(r);

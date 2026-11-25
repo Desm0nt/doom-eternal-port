@@ -138,6 +138,9 @@ static unsigned g_race_n, g_race_want;
 static void *keyrace_thread(void *unused);
 static void host_preload(int argc, char **argv) {
     g_t0_ns = proc_start_mono_ns();
+#ifdef DM_GAME_ETERNAL
+    { void etr_vkn_boot(void); etr_vkn_boot(); }   // [route B] DM_VK_NATIVE, read before every other switch (hle_etr_vkn.c)
+#endif
     flags_init();
     dm_prof_mark("⓪ 进程创建 → 宿主 main（dyld）");
     if (argc < 2) die("usage: dmhost <dir> [mod...] [-- 游戏参数...]");
@@ -167,6 +170,7 @@ static void host_preload(int argc, char **argv) {
     load_modules(argv[1], names, n);
 #ifdef DM_GAME_ETERNAL
     { void eternal_runtime_patches(void); eternal_runtime_patches(); }
+    { void etr_vkn_after_load(void); etr_vkn_after_load(); }   // [route B] mode 2: nvnPrivate0 check, host-stack self-test, census (hle_etr_vkn.c)
 #endif
     uint64_t ta = now_ns();
 #ifndef DM_GAME_DOOM   // [DOOM] D2R-only: probes / tick hash (diag.c), target ranking (hle_target.c)

@@ -1,0 +1,158 @@
+// [ETERNAL route B] Our own driver in place of NVN: the skeleton (docs/NATIVE_PLAN_2026-11-25.md, package 1.2). main = main.raw of update
+// v983040. This file (and its later parts hle_etr_vkn_*.c) is the ONLY place of route B that knows game addresses; dm/gfx/vkn (the
+// shared core, from DOS2) gets plain arguments.
+//   DM_VK_NATIVE=0 / unset  nothing: no hook, no thread, no allocation, no log line; hle_nvn.c's lookups see one branch (etr_vkn_mode).
+//   DM_VK_NATIVE=2          alongside: the old path draws; route B logs what the game resolves and checks its traps (below); the
+//                           packages 1.3 - 1.5 hang their objects here (pools, recording objects of the 13 contexts, resources).
+//   DM_VK_NATIVE=1          our driver only: refused with a red line until stage 2 (runs as 0).
+// The mode is read once, first thing in host_preload (etr_vkn_boot), before every other reader of switches (DOS2 lesson, plan 3.10).
+//
+// The entry table (plan 2.1 / 3.4). The game fills its own NVN pointer table through GetProcAddress (loader 0x32b6d30, 525 names;
+// main calls 180 of them from 2018 sites in 203 functions; package 1.1, work/re-native/etr_site_verdicts.tsv). Our HLE NVN answers every name with its counting thunk (nvn_thunks.S) whose slot points
+// at the HLE function (hle_nvn.c nvn_lookup). Route B does not change the thunk the game stores: each used entry has a row here
+// (hle_etr_vkn_entries.h, generated from that table with the sites per verdict: proc-table / wrapper hook / resource hook / not needed) with a native-function slot, empty = served by today's HLE function. When the
+// game resolves a used entry, hle_nvn.c hands over the pointer that holds its implementation (under the big-stack / trace wrappers):
+// mode 1 will put the native function there (so it runs on the host stack like any NVN entry), mode 2 leaves it and logs the entry.
+// The 345 resolved but never called entries stay on the HLE (or its red unimplemented stub) and are only counted.
+//
+// nvnPrivate0 (plan 2.1, docs/native/ETR-MAP-2.md): main imports it (GOT main+0x65cc050, GLOB_DAT); 10 wrapper functions 0x3289658..0x328bd4c
+// read it 15 times: they load it and test the 32-bit word it points to (ldr w8, [x8]; cbz): non-zero = they write Switch GPU methods straight into the
+// command memory instead of calling the NVN slots. That path must stay dead: mode 2 checks it at boot and every 10 s.
+#ifdef DM_GAME_ETERNAL
+#include "hle.h"
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "../gfx/vkn/vkn.h"
+#include "hle_etr_vkn.h"
+#include "hle_etr_vkn_mode.h"
+#include "hle_etr_vkn_stack.h"
+
+#define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
+static int g_mode;   // written once by etr_vkn_boot, before any other thread exists
+int etr_vkn_mode(void) { return g_mode; }
+
+void etr_vkn_boot(void) {
+    static int done; if (done) return; done = 1;
+    const char *e = getenv("DM_VK_NATIVE"), *why = NULL;
+    g_mode = etr_vkn_parse_mode(e, &why);
+    vkn_set_mode(g_mode);
+    if (why) LOG(RED "[vkn] DM_VK_NATIVE=%s refused: %s; running DM_VK_NATIVE=0 (the old path)", e, why);
+    else if (g_mode) LOG("[vkn] DM_VK_NATIVE=%d: route B alongside the old path (the old path draws; our driver only sets up and counts)", g_mode);
+}
+
+// ---- the entry table ----
+enum { G_OBJ, G_CMDMEM, G_REC, G_QUEUE, G_POOL, G_CREATE, G_DEVICE, G_N };
+static const char *const k_group[G_N] = {"state objects", "command memory", "recording", "queue / window / sync", "pools", "resources", "device"};
+typedef struct { const char *name; uint32_t game_slot, sites; uint16_t proc, wrap, res, none; uint8_t group; } etr_entry_def;
+static const etr_entry_def k_ent[] = {
+#define ETR_VKN_ENTRY(n, slot, s, p, w, r, x, g) {#n, slot, s, p, w, r, x, G_##g},
+#include "hle_etr_vkn_entries.h"
+#undef ETR_VKN_ENTRY
+};
+enum { N_ENT = sizeof k_ent / sizeof k_ent[0] };
+_Static_assert(N_ENT == ETR_VKN_USED, "entry table");
+typedef struct { void *native, *old; void **impl; int nvn; _Atomic uint32_t resolved; uint8_t implemented; } etr_entry;
+static etr_entry g_ent[N_ENT];
+static _Atomic uint32_t g_unused_resolved, g_used_resolved, g_lookups;
+
+static int ent_find(const char *name) {   // k_ent is sorted by name (the generator sorts)
+    int lo = 0, hi = N_ENT;
+    while (lo < hi) { const int mid = (lo + hi) / 2, c = strcmp(k_ent[mid].name, name); if (!c) return mid; if (c < 0) lo = mid + 1; else hi = mid; }
+    return -1;
+}
+int etr_vkn_native(const char *name, void *fn) {
+    const int k = ent_find(name);
+    if (k < 0) { LOG(RED "[vkn] native function for %s: not one of the %d entries main calls (ignored)", name, N_ENT); return -1; }
+    g_ent[k].native = fn;
+    return 0;
+}
+void etr_vkn_nvn_resolved(unsigned i, const char *name, void **impl, int implemented) {
+    atomic_fetch_add(&g_lookups, 1);
+    const int k = ent_find(name);
+    if (k < 0) { atomic_fetch_add(&g_unused_resolved, 1); return; }
+    etr_entry *e = &g_ent[k];
+    if (atomic_fetch_add(&e->resolved, 1)) return;   // first resolution only
+    e->nvn = (int)i; e->impl = impl; e->old = impl ? *impl : NULL; e->implemented = (uint8_t)!!implemented;
+    const uint32_t n = atomic_fetch_add(&g_used_resolved, 1) + 1;
+    if (g_mode == VKN_NATIVE && e->native && impl) *impl = e->native;   // (mode 1: refused at boot until stage 2)
+    const etr_entry_def *d = &k_ent[k];
+    LOG("%s[vkn] NVN entry %u/%d %s: game slot main+%#x, HLE #%u, %u call sites (proc-table %u, wrapper hook %u, resource hook %u, not needed %u), %s: %s", implemented ? "" : RED, n, N_ENT, name,
+        d->game_slot, i, d->sites, d->proc, d->wrap, d->res, d->none, k_group[d->group],
+        g_mode == VKN_NATIVE && e->native ? "native" : implemented ? (e->native ? "old path (HLE; native registered, mode 2)" : "old path (HLE)")
+                                                                   : "UNIMPLEMENTED in the HLE (red stub)");
+}
+
+// ---- nvnPrivate0 ----
+static module_t *main_mod(void) { for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) return &g_mod[i]; return NULL; }
+enum { NP0_GOT = 0x65cc050 };
+static int g_np0_ok;            // the relocation at the GOT slot is nvnPrivate0's (this build)
+static const uint32_t *g_np0;   // where the GOT slot points
+static void np0_init(module_t *m) {
+    uint64_t rela = 0, relasz = 0;
+    for (const Elf64_Dyn *d = m->dyn; d && d->d_tag; d++) { if (d->d_tag == DT_RELA) rela = d->d_un.d_ptr; else if (d->d_tag == DT_RELASZ) relasz = d->d_un.d_val; }
+    const Elf64_Rela *r = (const Elf64_Rela *)(m->base + rela);
+    const char *sym = NULL; unsigned type = 0;
+    for (uint64_t k = 0; rela && k < relasz / sizeof *r; k++)
+        if (r[k].r_offset == NP0_GOT) { type = ELF64_R_TYPE(r[k].r_info); sym = m->strtab + m->symtab[ELF64_R_SYM(r[k].r_info)].st_name; break; }
+    if (!sym || strcmp(sym, "nvnPrivate0") || type != R_AARCH64_GLOB_DAT) {
+        LOG(RED "[vkn] nvnPrivate0: main+%#x holds %s (relocation type %u), not the GLOB_DAT of nvnPrivate0: another build, check skipped", NP0_GOT,
+            sym ? sym : "no relocation", type);
+        return;
+    }
+    g_np0_ok = 1;
+    g_np0 = (const uint32_t *)(uintptr_t)*(const uint64_t *)(m->base + NP0_GOT);
+    module_t *o = g_np0 ? module_of(g_np0) : NULL;
+    if (!g_np0) LOG(RED "[vkn] nvnPrivate0: the import is unresolved (GOT main+%#x = 0): the 10 wrappers would fault on their test", NP0_GOT);
+    else LOG("[vkn] nvnPrivate0: GOT main+%#x -> %s+%#llx", NP0_GOT, o ? o->name : "host", (unsigned long long)(o ? (uint64_t)((const uint8_t *)g_np0 - o->base) : (uint64_t)(uintptr_t)g_np0));
+}
+// 0 = dead as it must be; logs a red line when the wrappers would take the direct path (every time: it must never happen)
+static int np0_check(const char *when) {
+    if (!g_np0_ok || !g_np0) return 0;
+    const uint32_t v = __atomic_load_n(g_np0, __ATOMIC_RELAXED);
+    if (v) { LOG(RED "[vkn] nvnPrivate0 = %#x (%s): the engine's wrappers now write Switch GPU methods straight into NVN command memory, past our driver", v, when); return -1; }
+    return 0;
+}
+
+// ---- the 10 s census (mode 2) ----
+static void *census_thread(void *arg) {
+    (void)arg;
+    uint32_t last = ~0u;
+    for (;;) {
+        sleep(10);
+        np0_check("census");
+        const uint32_t used = atomic_load(&g_used_resolved), unused = atomic_load(&g_unused_resolved);
+        if (used + unused == last) continue;   // the loader resolves everything once at device init: a line when the picture changes
+        last = used + unused;
+        unsigned impl = 0, native = 0, miss = 0, by_group[G_N] = {0};
+        for (int k = 0; k < N_ENT; k++) {
+            if (!atomic_load(&g_ent[k].resolved)) { miss++; continue; }
+            impl += g_ent[k].implemented; native += g_ent[k].native != NULL; by_group[k_ent[k].group]++;
+        }
+        uint64_t hs[3]; etr_vkn_stack_stats(hs);
+        LOG("[vkn] entries: %u of %d used resolved (native %u, old path %u, of them unimplemented %u; never resolved %u); unused resolved %u; "
+            "by group: objects %u, command memory %u, recording %u, queue %u, pools %u, resources %u, device %u; nvnPrivate0 %s; host-stack calls %llu / %llu / %llu",
+            used, N_ENT, g_mode == VKN_NATIVE ? native : 0, g_mode == VKN_NATIVE ? used - native : used, used - impl, miss, unused,
+            by_group[G_OBJ], by_group[G_CMDMEM], by_group[G_REC], by_group[G_QUEUE], by_group[G_POOL], by_group[G_CREATE], by_group[G_DEVICE],
+            !g_np0_ok ? "unchecked" : g_np0 && *g_np0 ? "SET" : "0", (unsigned long long)hs[0], (unsigned long long)hs[1], (unsigned long long)hs[2]);
+    }
+    return NULL;
+}
+
+void etr_vkn_after_load(void) {
+    if (!g_mode) return;
+    module_t *m = main_mod();
+    if (!m || !m->base) { LOG(RED "[vkn] no main module: route B checks skipped"); return; }
+    for (int k = 1; k < N_ENT; k++)   // ent_find bisects: the generator writes the rows sorted
+        if (strcmp(k_ent[k - 1].name, k_ent[k].name) >= 0) { LOG(RED "[vkn] entry table not sorted at %s: regenerate hle_etr_vkn_entries.h", k_ent[k].name); break; }
+    np0_init(m);
+    if (!np0_check("boot") && g_np0_ok) LOG("[vkn] nvnPrivate0 = 0 at boot: the wrappers call the NVN slots (the only path our driver sees)");
+    etr_vkn_stack_selftest();
+    LOG("[vkn] entry table: %d entries main calls (%d call sites in %d functions), %d names its loader resolves; native functions registered: none yet (package 1.2: skeleton)",
+        N_ENT, ETR_VKN_SITES, ETR_VKN_FUNCS, ETR_VKN_RESOLVED);
+    pthread_t t;
+    if (!pthread_create(&t, NULL, census_thread, NULL)) pthread_detach(t);
+}
+#endif

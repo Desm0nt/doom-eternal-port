@@ -1,5 +1,5 @@
 // [DOS2] VK-NATIVE stage 4: changed rows of CPU-written textures (vkn_mirror.h). Plain C, no game addresses, no Vulkan.
-#ifdef DM_GAME_DOS2
+#if defined(DM_GAME_DOS2) || defined(DM_VKN_CORE)   // [ETERNAL] DM_VKN_CORE: a port that builds the shared core (dm/android/CMakeLists.txt)
 #include "vkn_mirror.h"
 #include <pthread.h>
 #include <stdlib.h>

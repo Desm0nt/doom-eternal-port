@@ -1,7 +1,7 @@
 // [DOS2] VK-NATIVE stage 4: reader of the setup ASTC texture pack (vkn_astc.h has the format and the key). The translator's reader
 // (xbg_game.cpp astccache::open_setup_pack / lookup / upload, xbg_astc_cache.h) lives in C++ inside the translator; this is the same
 // logic in C over the same file, without the translator's lazy encoder (out of scope here: a texture the pack lacks is decoded).
-#ifdef DM_GAME_DOS2
+#if defined(DM_GAME_DOS2) || defined(DM_VKN_CORE)   // [ETERNAL] DM_VKN_CORE: a port that builds the shared core (dm/android/CMakeLists.txt)
 #include "vkn_astc.h"
 #include "vkn.h"
 #include <errno.h>

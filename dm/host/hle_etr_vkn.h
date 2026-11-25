@@ -1,0 +1,22 @@
+// [ETERNAL route B] Our own driver in place of NVN (docs/NATIVE_PLAN_2026-11-25.md): the interface of hle_etr_vkn*.c to the rest of the
+// host. These files are the ONLY place of route B that knows game addresses (main of update v983040); dm/gfx/vkn gets plain arguments.
+#ifndef DM_HLE_ETR_VKN_H
+#define DM_HLE_ETR_VKN_H
+#include <stdint.h>
+
+// DM_VK_NATIVE as decided at boot (hle_etr_vkn_mode.h): 0 old path, 2 alongside. 1 (our driver only) is refused until stage 2.
+int etr_vkn_mode(void);
+// main.c host_preload, first thing (before flags_init and any other reader of switches; the DOS2 lesson of plan 3.10). Reads
+// DM_VK_NATIVE once.
+void etr_vkn_boot(void);
+// main.c host_preload, right after load_modules / eternal_runtime_patches (relocated, no guest code ran yet). Mode 0: returns at once.
+// Mode 2: the nvnPrivate0 check, the host-stack self-test, the parts' registration, the 10 s census thread.
+void etr_vkn_after_load(void);
+// gfx/nvn/hle_nvn.c nvn_lookup, ONLY when etr_vkn_mode() != 0: the game resolved NVN entry `name` (= nvn_names[i]); *impl is the
+// pointer that holds its implementation under the NVN wrappers (big stack / trace / prof), implemented = not the red stub. Where a
+// native function of route B will go (mode 1); mode 2 leaves it and logs the entry once.
+void etr_vkn_nvn_resolved(unsigned i, const char *name, void **impl, int implemented);
+// Registration of a native implementation of a used entry (install time, before the game's loader resolves names; mode 1 puts it into
+// the entry's implementation slot, mode 2 only counts it). 0 = ok, -1 = not one of the 180 used entries.
+int etr_vkn_native(const char *name, void *fn);
+#endif
