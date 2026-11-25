@@ -576,14 +576,19 @@ static void judge_pending(uint64_t now) {   // under g_tmu
         if (k < SITES) g_us[k].n++;
         if (g_unc_logged < 16) {
             g_unc_logged++;
-            LOG(RED "[vkn] texsig: UNCOVERED write: texture #%llu (format %#x, %ux%ux%u, %u levels, %.1f KB at %p, pool type %d): no engine signal within %u ms of the write; writer pc %s+%#llx lr %s+%#llx",
-                (unsigned long long)r->serial, r->d.format, r->d.width, r->d.height, r->d.depth, r->d.levels, r->size / 1024.0, (void *)r->lo, r->ptype, g_cover_ms,
-                r->pend_pc ? (pc ? "main" : "other") : "host", (unsigned long long)(pc ? pc : r->pend_pc), r->pend_lr ? (lr ? "main" : "other") : "-", (unsigned long long)(lr ? lr : r->pend_lr));
+            char wp[64], wl[64];
+            if (!r->pend_pc) snprintf(wp, sizeof wp, "host (no fault: an HLE write)"); else snprintf(wp, sizeof wp, "%s+%#llx", pc ? "main" : "other", (unsigned long long)(pc ? pc : r->pend_pc));
+            if (!r->pend_lr) snprintf(wl, sizeof wl, "-"); else snprintf(wl, sizeof wl, "%s+%#llx", lr ? "main" : "other", (unsigned long long)(lr ? lr : r->pend_lr));
+            LOG(RED "[vkn] texsig: UNCOVERED write: texture #%llu (format %#x, %ux%ux%u, %u levels, %.1f KB at %p, pool type %d): no engine signal within %u ms of the write; writer pc %s lr %s",
+                (unsigned long long)r->serial, r->d.format, r->d.width, r->d.height, r->d.depth, r->d.levels, r->size / 1024.0, (void *)r->lo, r->ptype, g_cover_ms, wp, wl);
         }
         r->pend_ns = 0;
     }
 }
-void etr_vkn_texsig_tick(void) {
+static void texsig_tick_locked(void);
+static pthread_mutex_t g_tick_mu = PTHREAD_MUTEX_INITIALIZER;   // one pass at a time (the thread; tests call it too)
+void etr_vkn_texsig_tick(void) { pthread_mutex_lock(&g_tick_mu); texsig_tick_locked(); pthread_mutex_unlock(&g_tick_mu); }
+static void texsig_tick_locked(void) {
     // range signals first (they are older than the events read below or as old)
     rsig batch[512]; uint32_t nb;
     for (;;) {

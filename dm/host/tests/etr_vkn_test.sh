@@ -2,6 +2,7 @@
 # [ETERNAL route B] Host test of dm/host/hle_etr_vkn.c (+ _stack.c, _cmd.c with the core's vkn_mt.c, vkn_core.c for the mode word): WSL gcc,
 # plain, ASan + UBSan and TSan (the owner check across two threads). Vulkan is not linked (no device here: dm_vk_handles is absent).
 # [1.3] + etr_vkn_pool_test.c: hle_etr_vkn_pool.c on a fake main image with the mock Vulkan (dm/gfx/vkn/tests/vkn_mock_vk.h), plain and ASan.
+# [1.5] + etr_vkn_tex_test.c: hle_etr_vkn_tex.c / _create.c the same way (textures, heaps, signals, TEXSIG, reuse, samplers, modules, waits).
 # Run from Git Bash:  MSYS_NO_PATHCONV=1 wsl bash <port root>/dm/host/tests/etr_vkn_test.sh
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
@@ -11,13 +12,15 @@ B=${B:-$HOME/etr-vkn-test}; mkdir -p $B/inc
 [ -d $B/inc/vulkan ] || cp -r $NDK/vulkan $NDK/vk_video $B/inc/
 rm -rf $B/src; mkdir -p $B/src/dm/gfx $B/src/dm/android/compat
 cp -r "$WT/dm/host" $B/src/dm/; cp -r "$WT/dm/gfx/vkn" $B/src/dm/gfx/; cp -r "$WT/dm/android/compat/include" $B/src/dm/android/compat/
+mkdir -p $B/src/dm/gfx/nvn $B/src/dm/gfx/vulkan/engine; cp -r "$WT/dm/gfx/nvn/include" "$WT"/dm/gfx/nvn/nvn_obj.h "$WT"/dm/gfx/nvn/nvn_tex.h "$WT"/dm/gfx/nvn/nvn_tex.c $B/src/dm/gfx/nvn/   # [1.5]
+cp "$WT"/dm/gfx/vulkan/engine/xbg_shader_key.c $B/src/dm/gfx/vulkan/engine/
 cd $B/src
-COMMON="dm/host/hle_etr_vkn.c dm/host/hle_etr_vkn_stack.c dm/host/hle_etr_vkn_cmd.c dm/host/hle_etr_vkn_pool.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_mt.c dm/gfx/vkn/vkn_pool.c"
-D="-std=gnu11 -D_GNU_SOURCE -DDM_GAME_DOOM=1 -DDM_GAME_ETERNAL=1 -DDM_VKN_CORE=1 -g -O1 -Wall -Wextra -Wno-unused-parameter -I$B/inc -Idm/android/compat/include -Idm/host"
+COMMON="dm/host/hle_etr_vkn.c dm/host/hle_etr_vkn_stack.c dm/host/hle_etr_vkn_cmd.c dm/host/hle_etr_vkn_pool.c dm/host/hle_etr_vkn_tex.c dm/host/hle_etr_vkn_create.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_mt.c dm/gfx/vkn/vkn_pool.c dm/gfx/vkn/vkn_heap.c dm/gfx/nvn/nvn_tex.c dm/gfx/vulkan/engine/xbg_shader_key.c"
+D="-std=gnu11 -D_GNU_SOURCE -DDM_GAME_DOOM=1 -DDM_GAME_ETERNAL=1 -DDM_VKN_CORE=1 -g -O1 -Wall -Wextra -Wno-unused-parameter -I$B/inc -Idm/android/compat/include -Idm/host -Idm/gfx/nvn/include"
 rc=0
-for t in etr_vkn_test etr_vkn_pool_test; do
+for t in etr_vkn_test etr_vkn_pool_test etr_vkn_tex_test; do
 for v in plain asan tsan; do
-    [ $t = etr_vkn_pool_test ] && [ $v = tsan ] && continue
+    [ $t != etr_vkn_test ] && [ $v = tsan ] && continue
     f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
     if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $COMMON -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
     grep -i warning $B/build_${t}_$v.txt | head -10
