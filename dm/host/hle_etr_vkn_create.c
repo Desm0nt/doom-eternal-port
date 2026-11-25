@@ -130,7 +130,7 @@ static void w_sreg(const void *sp, int id, const void *s) {
 // ---------------------------------------------------------------- shader modules
 static _Atomic uint64_t c_prog, c_stages, c_keys, c_key_bad, c_mod_missing, c_mod_badhdr, c_mod_over, c_mod_fail, c_mod_ok, c_mod_bytes_read, c_queue_lost, c_mod_ns;
 enum { SK_BITS = 15, SK_N = 1 << SK_BITS, SQ_N = 4096 };
-typedef struct { uint64_t key; VkShaderModule m; uint32_t words; uint8_t stage, state; } skey;   // state 0 queued, 1 module, 2 read only (cap), 3 missing, 4 bad
+typedef struct { uint64_t key; VkShaderModule m; uint32_t words; uint8_t stage, state; uint16_t inputs; } skey;   // state 0 queued, 1 module, 2 read only (cap), 3 missing, 4 bad; inputs: [2.2] input locations (vertex stage)
 static skey *g_sk; static uint32_t g_nsk; static pthread_mutex_t g_sk_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_sk_cv = PTHREAD_COND_INITIALIZER;
 static uint64_t g_q[SQ_N]; static uint32_t g_qh, g_qt; static uint64_t g_mod_cap = 64ull << 20, g_mod_kept; static int g_missing_logged;
 static uint32_t kh(uint64_t k) { return (uint32_t)((k * 0x9e3779b97f4a7c15ull) >> (64 - SK_BITS)); }
@@ -143,16 +143,54 @@ static skey *sk_find(uint64_t k, int add) {   // under g_sk_mu
 }
 typedef uint8_t (*fn_pset)(void *, int, const NVNshaderData *);
 static fn_pset o_pset;
+// [2.2] the stage keys of every NVNprogram (hle_etr_vkn_state.c: PIPECHECK compares them with the old path's shaders; at =1 the
+// pipeline build takes the modules of these keys). Open addressing by the program address; a program set again is overwritten.
+enum { PK_BITS = 14, PK_N = 1 << PK_BITS };
+typedef struct { const void *prog; uint64_t key[6]; uint8_t n; } pkey;
+static pkey *g_pk; static uint32_t g_npk; static _Atomic uint64_t c_pk_full;
+static uint32_t ph(const void *p) { return (uint32_t)(((uint64_t)(uintptr_t)p >> 3) * 0x9e3779b97f4a7c15ull >> (64 - PK_BITS)); }
+static pkey *pk_find(const void *p, int add) {   // under g_sk_mu
+    for (uint32_t i = ph(p), n = 0; g_pk && n < PK_N; n++, i = (i + 1) & (PK_N - 1)) {
+        if (g_pk[i].prog == p) return &g_pk[i];
+        if (!g_pk[i].prog) { if (!add || g_npk >= PK_N * 3 / 4) return NULL; g_pk[i].prog = p; g_npk++; return &g_pk[i]; }
+    }
+    return NULL;
+}
+int etr_vkn_create_program_info(const void *prog, uint64_t keys[6], VkShaderModule mods[5], uint16_t *vs_inputs) {
+    int n = -1, ready = 1;
+    if (mods) memset(mods, 0, 5 * sizeof *mods);
+    if (vs_inputs) *vs_inputs = 0;
+    pthread_mutex_lock(&g_sk_mu);
+    const pkey *e = g_pk ? pk_find(prog, 0) : NULL;
+    if (e) {
+        n = e->n;
+        for (int i = 0; i < 6; i++) keys[i] = i < e->n ? e->key[i] : 0;
+        for (int i = 0; i < e->n; i++) {
+            const skey *k = sk_find(e->key[i] | 1, 0);
+            if (!k || k->state != 1) { ready = 0; continue; }
+            if (k->stage < 5 && mods) mods[k->stage] = k->m;
+            if (k->stage == 0 && vs_inputs) *vs_inputs = k->inputs;
+        }
+    }
+    pthread_mutex_unlock(&g_sk_mu);
+    return n < 0 ? -1 : ready ? n : -2;   // -1 unknown program, -2 a module is not made (yet / missing / cap)
+}
 static uint8_t w_pset(void *p, int n, const NVNshaderData *sd) {
     const uint8_t ok = o_pset ? o_pset(p, n, sd) : 0;
     if (!ok || !sd || !g_sk) return ok;
     atomic_fetch_add_explicit(&c_prog, 1, RLX);
+    pthread_mutex_lock(&g_sk_mu); { pkey *pe = pk_find(p, 1); if (pe) pe->n = 0; } pthread_mutex_unlock(&g_sk_mu);   // [2.2] set again: new keys
     for (int i = 0; i < n && i < 6; i++) {
         if (!sd[i].control) continue;
         atomic_fetch_add_explicit(&c_stages, 1, RLX);
         char hex[17]; if (xbg_shader_control_key(sd[i].control, hex)) { atomic_fetch_add_explicit(&c_key_bad, 1, RLX); continue; }
         const uint64_t k = strtoull(hex, NULL, 16) | 1;   // (|1: never 0, the empty slot; the file name is the hex itself)
         pthread_mutex_lock(&g_sk_mu);
+        {   // [2.2] the program's keys (the key itself, without the |1)
+            pkey *pe = pk_find(p, 1);
+            if (pe) { if (pe->n < 6) pe->key[pe->n++] = strtoull(hex, NULL, 16); }
+            else atomic_fetch_add_explicit(&c_pk_full, 1, RLX);
+        }
         skey *e = sk_find(k, 1);
         if (e && !e->stage && !e->state && !e->m) {   // new: queue it
             e->stage = 0xff;
@@ -166,7 +204,7 @@ static uint8_t w_pset(void *p, int n, const NVNshaderData *sd) {
 typedef struct { uint32_t magic, version, stage, binding_count, input_count, c1_bytes, spirv_bytes, reserved; } etr_xgs_header;   // xbg_game.h xbg_shader_header
 static void bundle_module(uint64_t key) {
     const char *dir = dm_vk_shader_directory ? dm_vk_shader_directory() : NULL;
-    int state = 3; VkShaderModule m = VK_NULL_HANDLE; uint32_t words = 0, stage = 0;
+    int state = 3; VkShaderModule m = VK_NULL_HANDLE; uint32_t words = 0, stage = 0; uint16_t inputs = 0;
     char path[1024];
     if (dir) {
         snprintf(path, sizeof path, "%s/%016llx.xgs", dir, (unsigned long long)key);
@@ -182,6 +220,9 @@ static void bundle_module(uint64_t key) {
                 if (h.magic == 0x31534758 && h.version == 1 && h.stage < 6 && h.binding_count <= 256 && h.input_count <= 16 && h.c1_bytes <= 65536 && h.spirv_bytes % 4 == 0 && h.spirv_bytes >= 20 &&
                     off + h.spirv_bytes == (uint64_t)len) {
                     words = h.spirv_bytes / 4; stage = h.stage;
+                    for (uint32_t q = 0; q < h.input_count; q++) {   // [2.2] the input locations (u32 each, after the bindings)
+                        uint32_t loc; memcpy(&loc, b + sizeof h + (uint64_t)h.binding_count * 32 + 4ull * q, 4); if (loc < 16) inputs |= (uint16_t)(1u << loc);
+                    }
                     pthread_mutex_lock(&g_sk_mu); const int room = g_mod_kept + h.spirv_bytes <= g_mod_cap; if (room) g_mod_kept += h.spirv_bytes; pthread_mutex_unlock(&g_sk_mu);
                     if (!room) state = 2;
                     else {
@@ -199,7 +240,7 @@ static void bundle_module(uint64_t key) {
     else if (state == 3) { atomic_fetch_add_explicit(&c_mod_missing, 1, RLX); if (g_missing_logged++ < 8) LOG("[vkn] create: no bundle %016llx.xgs%s (the translator skips its draws too)", (unsigned long long)key, dir ? "" : " (no pack directory)"); }
     pthread_mutex_lock(&g_sk_mu);
     skey *e = sk_find(key | 1, 0);
-    if (e) { e->m = m; e->words = words; e->stage = (uint8_t)stage; e->state = (uint8_t)state; } else if (m) vkn_module_destroy(m);
+    if (e) { e->m = m; e->words = words; e->stage = (uint8_t)stage; e->state = (uint8_t)state; e->inputs = inputs; } else if (m) vkn_module_destroy(m);
     pthread_mutex_unlock(&g_sk_mu);
 }
 static void *module_thread(void *arg) {
@@ -269,7 +310,7 @@ void etr_vkn_create_install(uint8_t *base, uint64_t size, uint64_t text_end) {
     if (g_on || !etr_vkn_tex_level()) return;   // (DM_VK_NATIVE_TEX=0 / no vkn_heap: nothing of this)
     g_base = base; (void)g_base;
     const int mb = env_int("DM_VK_NATIVE_MODULE_MB", 64); g_mod_cap = mb > 0 ? (uint64_t)mb << 20 : 0;
-    g_sk = calloc(SK_N, sizeof *g_sk);
+    g_sk = calloc(SK_N, sizeof *g_sk); g_pk = calloc(PK_N, sizeof *g_pk);   // [2.2] g_pk: the programs' keys
     int bad = etr_vkn_alongside("nvnSamplerInitialize", (void *)w_sinit, (void **)&o_sinit) | etr_vkn_alongside("nvnSamplerPoolInitialize", (void *)w_spinit, (void **)&o_spinit) |
               etr_vkn_alongside("nvnSamplerPoolRegisterSampler", (void *)w_sreg, (void **)&o_sreg) | etr_vkn_alongside("nvnSyncWait", (void *)w_swait, (void **)&o_swait);
     if (g_sk) bad |= etr_vkn_alongside("nvnProgramSetShaders", (void *)w_pset, (void **)&o_pset);

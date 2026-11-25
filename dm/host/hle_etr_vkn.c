@@ -34,6 +34,7 @@
 #include "hle_etr_vkn_mode.h"
 #include "hle_etr_vkn_pool.h"
 #include "hle_etr_vkn_stack.h"
+#include "hle_etr_vkn_state.h"
 #include "hle_etr_vkn_tex.h"
 #include "hle_etr_vkn_rec.h"   // [2.1] packages 2.1 / 2.4 (DM_VK_NATIVE=1)
 
@@ -157,6 +158,7 @@ static void *census_thread(void *arg) {
         etr_vkn_cmd_census();   // package 1.4: contexts, entries, threads, compute -> context, draws (every 10 s)
         etr_vkn_tex_census(); etr_vkn_create_census();   // package 1.5: textures, heap, signals, TEXSIG; samplers, modules, GPU waits
         if (g_mode == VKN_NATIVE) { etr_vkn_frame_census(); etr_vkn_pass_census(); }   // [2.1 / 2.4]
+        etr_vkn_state_census();   // [2.2] pipelines: draws, binds, passes, keys; PIPECHECK=2: the old path's pipeline, the hooks' C twins
         const uint32_t used = atomic_load(&g_used_resolved), unused = atomic_load(&g_unused_resolved);
         if (used + unused == last) continue;   // the loader resolves everything once at device init: a line when the picture changes
         last = used + unused;
@@ -188,6 +190,7 @@ void etr_vkn_after_load(void) {
     etr_vkn_cmd_install(m->base, m->size);   // package 1.4 (hle_etr_vkn_cmd.c), before the game resolves NVN names; [2.1] mode 1 too (vkn_mt: the recorder pools; the counter is routed at mode 2 only)
     etr_vkn_tex_install(m->base, m->size, m->text_end); etr_vkn_create_install(m->base, m->size, m->text_end);   // package 1.5 (hle_etr_vkn_tex.c / _create.c); [2.1] mode 1 too
     if (g_mode == VKN_NATIVE) { etr_vkn_frame_install(m->base, m->size); etr_vkn_pass_install(); }   // [2.1 / 2.4] the native entries (hle_etr_vkn_frame.c / _pass.c)
+    etr_vkn_state_install(m->base, m->size, m->text_end);   // [2.2] hle_etr_vkn_state.c: DM_VK_NATIVE_PIPECHECK / _STATE, the six state wrappers
     LOG("[vkn] entry table: %d entries main calls (%d call sites in %d functions), %d names its loader resolves; native functions registered: none yet (package 1.2: skeleton)",
         N_ENT, ETR_VKN_SITES, ETR_VKN_FUNCS, ETR_VKN_RESOLVED);
     pthread_t t;

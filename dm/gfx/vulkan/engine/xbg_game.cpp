@@ -23,6 +23,8 @@ extern "C" int xbg_completion_wait_selftest(char *report,size_t bytes);
 #include "xbg_draw_timing.h"
 #include "xbg_provenance.h"
 #include "xbg_pipeline_key.h"
+#include "xbg_pipecheck.h"   // [ETERNAL route B 2.2] DM_VK_NATIVE_PIPECHECK=2: route B's comparer is set from dm/host/hle_etr_vkn_state.c (null otherwise)
+void (*xbg_pipecheck_fn)(const xbg_pipecheck_old *o)=nullptr;uint64_t xbg_pipecheck_tag=0;
 #include "xbg_vulkan.h"
 #include "xbg_depth.h"
 #include "xbg_sampler.h"
@@ -10850,6 +10852,7 @@ void report(double f){if(mode<=0 && !recycled && !checks)return;
     recycled=0;for(auto &x:kept)x=0;}
 }
 void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instances=1,uint32_t first_instance=0,const GpuIndirect *gi=nullptr){
+    const uint64_t pc_tag=xbg_pipecheck_tag;xbg_pipecheck_tag=0;   // [ETERNAL route B 2.2] DM_VK_NATIVE_PIPECHECK=2: this draw's tag (0 = none)
     ppcull::cur=false;   // [ETERNAL gpucost] NVN PERF prepass_cmds: set below when this draw is a GS-dropped depth-only one
     std::optional<XbgCpuTiming::Scope> pre_scope;if(perf_scopes)pre_scope.emplace(timing_now(),XbgCpuTiming::DrawPre);   // [ETERNAL cpu] DM_GFX_PERF_SCOPES: until CPU_SCOPE(Draw) below (skipped draws end here too)
     if(pending_prog.on){if(!pending_ready() && apipe::state_ok(nullptr)){++apipe::shader_skipped;if(state.count_samples && apipe::samples_open){apipe::left_in_query=true;++apipe::left_in_query_n;}return;}resolve_pending_prog();}   // [ETERNAL async] DM_GFX_ASYNC_PIPE 0x2: its shader still loading
@@ -11100,6 +11103,7 @@ Pass p;create_pass(p,c);DRAW_MARK(2);
     // [ETERNAL occbatch] DM_GFX_OCC_BATCH: a counted draw is counted by its pipeline's counting-FS variant instead of a query run (verify: both)
     const occb::Var *ob_var=counting && apipe::samples_open && occb::on()?occb::want(pipeline.pipeline,pipeline.transient,p,d,active_colors):nullptr;uint64_t ob_qabs=0;
     if(ob_var){if(occb::verify())end_occlusion_query();else counting=false;}   // verify: a query run of its own
+    if(xbg_pipecheck_fn){xbg_pipecheck_old o{};o.tag=pc_tag;o.pipe=uint64_t(uintptr_t(pipeline.pipeline));o.pipe_var=ob_var?uint64_t(uintptr_t(ob_var->pipe)):0;o.pass=uint64_t(uintptr_t(p.pass));o.layout=uint64_t(uintptr_t(d.pipeline_layout));o.prim=prim;o.rt_n=state.rt.n;for(int i=0;i<8 && i<state.rt.n;i++)o.rt_fmt[i]=state.rt.color[i]?uint32_t(state.rt.color[i]->d.format):0u;o.depth_fmt=state.rt.depth?uint32_t(state.rt.depth->d.format):0u;for(unsigned i=0;i<5;i++)o.key[i]=shader_k64(state.shader[i]);o.blend_en=state.color.blend_en;o.mask=state.mask.mask;for(int i=0;i<8;i++)memcpy(&o.blend[i],&state.blend[i],8);memcpy(&o.ds,&state.ds,8);memcpy(&o.poly,&state.poly,4);o.a2c=state.ms.a2c;o.stencil_ref=state.stencil_ref[0];o.stencil_cmp=state.stencil_compare[0];o.stencil_wr=state.stencil_write[0];memcpy(o.bias,state.bias,12);memcpy(o.attrib,state.attrib,64);for(int i=0;i<16;i++){o.stride[i]=state.stream[i].stride;o.divisor[i]=state.stream[i].divisor;}xbg_pipecheck_fn(&o);}   // [ETERNAL route B 2.2] DM_VK_NATIVE_PIPECHECK=2 (xbg_pipecheck.h): what this draw's pipeline was built from
     const bool new_run=counting && (!occlusion_batch_enabled || ab_off("query") || !open_occlusion.cmd || open_pass.cmd!=c.command || open_pass.pass!=p.pass || open_pass.framebuffer!=p.framebuffer);
     if(new_run){need(cfg.enabled_core.occlusionQueryPrecise,"Precise samples-passed query disabled");occlusion_query(occlusion,occlusion_index);ob_qabs=epochs[counter_epoch].size()-1;}   // a new pool ends the pass first
     if(open_pass.cmd!=c.command || open_pass.pass!=p.pass || open_pass.framebuffer!=p.framebuffer){end_open_pass();
@@ -12235,7 +12239,7 @@ void execute_op(const uint32_t op,const uint8_t *p,const size_t n,unsigned depth
         case OP_X_DEPTH_CLAMP:state.depth_clamp=payload<p_flag>(p,n).on!=0;FC_MARK(&state.depth_clamp,4);break;
         case OP_X_RAST_DISCARD:state.rast_discard=payload<p_flag>(p,n).on!=0;FC_MARK(&state.rast_discard,4);break;
         case OP_X_RENDER_COND:condr::set(payload<p_render_cond>(p,n));break;
-        case OP_X_FENCE_SYNC:break;   // fenced by the submit (hle_nvn.c nvnQueueSubmitCommands); nothing to replay
+        case OP_X_FENCE_SYNC:if(n>=16){uint64_t sy,tg;memcpy(&sy,p,8);memcpy(&tg,p+8,8);if(!sy)xbg_pipecheck_tag=tg;}break;   // fenced by the submit (hle_nvn.c nvnQueueSubmitCommands); nothing to replay. [route B 2.2] a NULL sync = route B's PIPECHECK tag of the next draw
         case OP_X_CLEAR_BUF:{auto a=payload<p_clear_buf>(p,n);need(a.addr && !(a.addr&3) && a.size<=256ull*1024*1024,"Invalid buffer clear");uint64_t bytes=a.size&~uint64_t(3);if(!bytes)break;
             // Ordered like the CPU path of COPY_B2B: earlier GPU results in the range are resolved first, then the CPU fill is the new content
             if(zc::replay_write(a.addr,bytes,nullptr,a.value,2))break;   // [ETERNAL zc31] DM_GFX_ZC_STICKY=2: a hazard clear is a vkCmdFillBuffer in order
