@@ -4,6 +4,8 @@
 //   DM_VK_NATIVE=0 / unset  nothing: no hook, no thread, no allocation, no log line; hle_nvn.c's lookups see one branch (etr_vkn_mode).
 //   DM_VK_NATIVE=2          alongside: the old path draws; route B logs what the game resolves and checks its traps (below); the
 //                           packages 1.3 - 1.5 hang their objects here (pools, recording objects of the 13 contexts, resources).
+//                           Package 1.4 (hle_etr_vkn_cmd.c): the command-buffer entries go through a counter (by entry, context,
+//                           thread, engine function); DM_VK_NATIVE_MTCHECK=1 adds the owner check of the 13 contexts.
 //   DM_VK_NATIVE=1          our driver only: refused with a red line until stage 2 (runs as 0).
 // The mode is read once, first thing in host_preload (etr_vkn_boot), before every other reader of switches (DOS2 lesson, plan 3.10).
 //
@@ -78,6 +80,7 @@ void etr_vkn_nvn_resolved(unsigned i, const char *name, void **impl, int impleme
     e->nvn = (int)i; e->impl = impl; e->old = impl ? *impl : NULL; e->implemented = (uint8_t)!!implemented;
     const uint32_t n = atomic_fetch_add(&g_used_resolved, 1) + 1;
     if (g_mode == VKN_NATIVE && e->native && impl) *impl = e->native;   // (mode 1: refused at boot until stage 2)
+    if (g_mode == VKN_ALONGSIDE) etr_vkn_cmd_route(i, name);           // package 1.4: the counter in front of the command-buffer entries
     const etr_entry_def *d = &k_ent[k];
     LOG("%s[vkn] NVN entry %u/%d %s: game slot main+%#x, HLE #%u, %u call sites (proc-table %u, wrapper hook %u, resource hook %u, not needed %u), %s: %s", implemented ? "" : RED, n, N_ENT, name,
         d->game_slot, i, d->sites, d->proc, d->wrap, d->res, d->none, k_group[d->group],
@@ -123,6 +126,7 @@ static void *census_thread(void *arg) {
     for (;;) {
         sleep(10);
         np0_check("census");
+        etr_vkn_cmd_census();   // package 1.4: contexts, entries, threads, compute -> context, draws (every 10 s)
         const uint32_t used = atomic_load(&g_used_resolved), unused = atomic_load(&g_unused_resolved);
         if (used + unused == last) continue;   // the loader resolves everything once at device init: a line when the picture changes
         last = used + unused;
@@ -150,6 +154,7 @@ void etr_vkn_after_load(void) {
     np0_init(m);
     if (!np0_check("boot") && g_np0_ok) LOG("[vkn] nvnPrivate0 = 0 at boot: the wrappers call the NVN slots (the only path our driver sees)");
     etr_vkn_stack_selftest();
+    if (g_mode == VKN_ALONGSIDE) etr_vkn_cmd_install(m->base, m->size);   // package 1.4 (hle_etr_vkn_cmd.c), before the game resolves NVN names
     LOG("[vkn] entry table: %d entries main calls (%d call sites in %d functions), %d names its loader resolves; native functions registered: none yet (package 1.2: skeleton)",
         N_ENT, ETR_VKN_SITES, ETR_VKN_FUNCS, ETR_VKN_RESOLVED);
     pthread_t t;
