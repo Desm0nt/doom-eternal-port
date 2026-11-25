@@ -20,6 +20,8 @@ void etr_vkn_pool_census(void);
 vkn_pool *etr_vkn_pool_by_id(uint32_t id);
 vkn_pool *etr_vkn_pool_of(const void *nvn_pool);
 vkn_vpool *etr_vkn_vpool_of(const void *nvn_pool);
+// [1.5] The engine's pool type (0-7) of a pool by its NVNmemoryPool object; 8 = a virtual pool the creator did not number; -1 = unknown.
+int etr_vkn_pool_type_of(const void *nvn_pool);
 
 // The hooks themselves (also the host test's doors). create: what 0x338cefc(size, align, type) returns; storage_free: the engine's
 // allocator free of a pool's storage (x1) at the two sites of 0x33957b0.

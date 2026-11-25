@@ -114,6 +114,7 @@ static void rec_del(const void *o) {   // under g_rec_mu
 static int rec_get(const void *o, prec *out) { pthread_mutex_lock(&g_rec_mu); const int i = rec_find(o); if (i >= 0) *out = g_rec[i]; pthread_mutex_unlock(&g_rec_mu); return i >= 0; }
 vkn_pool *etr_vkn_pool_of(const void *o) { prec r; return o && rec_get(o, &r) ? r.vp : NULL; }
 vkn_vpool *etr_vkn_vpool_of(const void *o) { prec r; return o && rec_get(o, &r) ? r.vv : NULL; }
+int etr_vkn_pool_type_of(const void *o) { prec r; if (!o || !rec_get(o, &r)) return -1; return r.type >= 0 ? r.type : (r.flags & NVN_POOL_VIRTUAL) ? 8 : -1; }   // [1.5]
 vkn_pool *etr_vkn_pool_by_id(uint32_t id) {
     if (id >= IDS) return NULL;
     pthread_mutex_lock(&g_rec_mu); const void *o = g_id_obj[id]; const int i = o ? rec_find(o) : -1; vkn_pool *p = i >= 0 ? g_rec[i].vp : NULL; pthread_mutex_unlock(&g_rec_mu);

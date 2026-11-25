@@ -463,6 +463,7 @@ void wait_resize(){std::unique_lock<std::mutex> lock(window_mutex);window_cv.wai
 // [DOOM] Optional sharpening of the game's frame at present: RCAS, the sharpening pass of AMD FSR 1 (shaders/rcas.comp, offline
 // compiled). DM_GFX_SHARPEN=<stops> turns it on (0 = strongest, 0.2 typical, 1 mild); used with DM_DOOM_RES (the game renders
 // 3D at a fraction and upscales it itself). Only for 8-bit UNORM RGBA/BGRA frames; anything else is presented unsharpened.
+extern "C" { int dm_vk_mirror_clamp=0; }   // [ETERNAL route B 1.5] VK_KHR_sampler_mirror_clamp_to_edge enabled on the device (read by host/hle_etr_vkn_create.c)
 extern "C" { int dm_vk_format_list=0; }   // VK_KHR_image_format_list enabled on the device (read by the Vulkan engine)
 extern "C" { int dm_vk_descriptor_indexing=0; }   // [ETERNAL] VK_EXT_descriptor_indexing enabled: partially bound + sampled-image update-after-bind (bindless pools)
 extern "C" { int dm_vk_cond_render=0; }
@@ -652,6 +653,7 @@ extern "C" PFN_vkVoidFunction dm_vk_instance_proc(const char *name){return insta
 // front end (1 = it exists; made before dm_main) and the queue lock around the core's own submits (its one-shot command buffers: the pool
 // self-test of package 1.3 at boot). The lock is render_mutex, the present's; the translator's submits (xbg_game.cpp) do not take it, so
 // at DM_VK_NATIVE=2 route B submits only before the game runs. Nothing calls these at DM_VK_NATIVE=0.
+extern "C" const char *dm_vk_shader_directory(void){return shader_path.empty()?nullptr:shader_path.c_str();}   // [ETERNAL route B 1.5] the packs' directory (host/hle_etr_vkn_create.c)
 extern "C" int dm_vk_handles(VkInstance *i,VkPhysicalDevice *p,VkDevice *d,VkQueue *q,uint32_t *f){if(!device)return 0;*i=instance;*p=physical;*d=device;*q=queue;*f=family;return 1;}
 extern "C" void dm_present_queue_lock(void){render_mutex.lock();}
 extern "C" void dm_present_queue_unlock(void){render_mutex.unlock();}
@@ -738,7 +740,7 @@ extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t byte
      for(size_t at=0;at<all.size();at+=900)__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","Device extensions [%zu]: %s",at/900,all.substr(at,900).c_str());
      VkPhysicalDeviceExternalMemoryHostPropertiesEXT host{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};VkPhysicalDeviceProperties2 pr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};pr.pNext=&host;vkGetPhysicalDeviceProperties2(physical,&pr);
      __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","Device %s api=%u.%u.%u driver=%#x minImportedHostPointerAlignment=%llu",pr.properties.deviceName,VK_VERSION_MAJOR(pr.properties.apiVersion),VK_VERSION_MINOR(pr.properties.apiVersion),VK_VERSION_PATCH(pr.properties.apiVersion),pr.properties.driverVersion,(unsigned long long)host.minImportedHostPointerAlignment);}
-    std::vector<const char*> dext={VK_KHR_SWAPCHAIN_EXTENSION_NAME};if(mirror)dext.push_back(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME);
+    std::vector<const char*> dext={VK_KHR_SWAPCHAIN_EXTENSION_NAME};if(mirror){dext.push_back(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME);dm_vk_mirror_clamp=1;}
     // NVN min/max reduction samplers (depth pyramids): extension only (the instance is Vulkan 1.1); without it reductions sample as average.
     if(minmax)dext.push_back(VK_EXT_SAMPLER_FILTER_MINMAX_EXTENSION_NAME);
     // [DOOM] GPU-driven culling writes DrawElementsIndirect arguments and counts on the GPU; replayed as vkCmdDraw*IndirectCount.

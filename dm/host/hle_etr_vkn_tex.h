@@ -1,0 +1,36 @@
+// [ETERNAL route B] Textures alongside the old path (hle_etr_vkn_tex.c; plan 3.6, package 1.5) and the other resources
+// (hle_etr_vkn_create.c: samplers, shader modules, the GPU-wait census). The shared pieces: dm/gfx/vkn/vkn_heap.h.
+#ifndef DM_HLE_ETR_VKN_TEX_H
+#define DM_HLE_ETR_VKN_TEX_H
+#include <stddef.h>
+#include <stdint.h>
+#include "../gfx/vkn/vkn_heap.h"
+
+// DM_VK_NATIVE_TEX as decided at install: 0 off, 1 on (default at DM_VK_NATIVE=2). DM_VK_NATIVE_TEXSIG: 0 off (default), 2 verify.
+int etr_vkn_tex_level(void);
+int etr_vkn_texsig_level(void);
+// hle_etr_vkn.c etr_vkn_after_load (mode 2), after the pools: switches, vkn_heap, the five engine hooks, the NVN alongside wrappers,
+// the TEXSIG thread. Nothing is patched unless every site holds the expected words.
+void etr_vkn_tex_install(uint8_t *main_base, uint64_t main_size, uint64_t text_end);
+void etr_vkn_tex_census(void);   // every 10 s (a line when something changed)
+// hle_etr_vkn_create.c
+void etr_vkn_create_install(uint8_t *main_base, uint64_t main_size, uint64_t text_end);
+void etr_vkn_create_census(void);
+
+// Shared by the two files: the guest return address of the NVN call being served (main offset; 0 = unknown), the engine function
+// frame of this thread (hook index + 1, 0 = none) and its caller.
+uint64_t etr_vkn_nvn_ra(void);
+int etr_vkn_tex_frame(uint64_t *caller);
+const char *etr_vkn_tex_hook_name(int k);   // k = frame value - 1
+
+// ---- host-test doors ----
+enum { ETR_TEXH_CREATE, ETR_TEXH_UPLOAD, ETR_TEXH_UPLOAD2, ETR_TEXH_STREAM, ETR_TEXH_FLUSHONLY, ETR_TEXH_N };
+typedef struct { uint64_t x0, x1; } etr_r2;
+typedef etr_r2 (*etr_texh_fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+etr_texh_fn etr_vkn_tex_hook(int k);                       // the hook of engine function k (what the patched site reaches)
+void etr_vkn_tex_set_original(int k, etr_texh_fn orig);    // the original (the trampoline on aarch64)
+void etr_vkn_tex_set_test_ra(uint64_t ra);                 // not aarch64: what etr_vkn_nvn_ra reports on this thread
+void etr_vkn_texsig_tick(void);                            // one pass of the TEXSIG thread (tests call it; the thread every 100 ms)
+void etr_vkn_texsig_set_window_ms(uint32_t cover_ms, uint32_t judge_ms);
+void etr_vkn_texsig_fault_tap(const void *addr, const void *uc);   // the nvn_dirty fault tap (signal-safe)
+#endif

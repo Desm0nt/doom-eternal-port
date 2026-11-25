@@ -182,6 +182,9 @@ static int unprotect_fault(range_t *r, uintptr_t p) {
     if (ok) nvn_dirty_event_publish((void *)(r->base + (lo << g_shift)), (hi - lo) << g_shift);   // [ETERNAL] bindless-events
     return ok;
 }
+// [ETERNAL route B 1.5] DM_VK_NATIVE_TEXSIG=2 (host/hle_etr_vkn_tex.c) taps the faults it opens: the writer's pc / lr per write event.
+// NULL otherwise (DM_VK_NATIVE=0: never set); called in the signal handler, after the event is published.
+void (*nvn_dirty_fault_tap)(const void *addr, const void *uc);
 static int on_fault(void *addr, int is_write, void *uc) {
     (void)uc;
     // A tracked page is never less than readable, so its faults are writes: is_write is not needed (and is always 0 where
@@ -191,7 +194,9 @@ static int on_fault(void *addr, int is_write, void *uc) {
     if (!r) return 0;
     uintptr_t p = ((uintptr_t)addr - r->base) >> g_shift;
     uint8_t st = PG_PROT;
-    if (atomic_compare_exchange_strong(&r->state[p], &st, PG_BUSY)) { if (!unprotect_fault(r, p)) return 0; atomic_fetch_add(&g_faults, 1); return 1; }   // [ETERNAL] still read-only: not handled
+    if (atomic_compare_exchange_strong(&r->state[p], &st, PG_BUSY)) { if (!unprotect_fault(r, p)) return 0; atomic_fetch_add(&g_faults, 1);
+        void (*tap)(const void *, const void *) = __atomic_load_n(&nvn_dirty_fault_tap, __ATOMIC_RELAXED); if (tap) tap(addr, uc);   // [ETERNAL route B 1.5]
+        return 1; }   // [ETERNAL] still read-only: not handled
     if (st == PG_BUSY) return busy_wait(r, p);   // 别的线程正在改这页的保护：等它改完重执行（改成了只读就再缺页一次、走上面那一支） | Another thread is changing this page's protection: wait for it to finish and re-execute (if it became read-only, it faults once more and takes the branch above)
     return atomic_load(&r->gen[p]) != 0;   // 刚被别的线程解掉（本次缺页发生在解之前）：重执行；从未保护过的页不是我们的 | Just unprotected by another thread (this fault happened before the unprotect): re-execute; pages that were never protected are not ours
 }
