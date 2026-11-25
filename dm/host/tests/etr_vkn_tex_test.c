@@ -206,6 +206,15 @@ static void run_on(void) {
     etr_vkn_tex_set_test_ra(0x7777); ((int (*)(const void *, uint64_t))i_swait)(NULL, 0); ((int (*)(const void *, uint64_t))i_swait)(NULL, 0);
     CHECK(g_sw == 2);
     etr_vkn_tex_census(); etr_vkn_create_census();
+    // many textures, every other one finalized (the dense span list's swap-remove): the address index still finds the right ones
+    static uint8_t many[200][0x80] __attribute__((aligned(16)));
+    for (int i = 0; i < 200; i++) { tex_t m = texd(1, 0x25, 8, 8, 1, 1, g_store + 0x200000 + (uint64_t)i * 0x1000, 0x1000, 100 + (uint64_t)i); CHECK(tinit(many[i], &m)); }
+    for (int i = 0; i < 200; i += 2) tfini(many[i]);
+    write_fault(g_store + 0x200000 + 0x1000 * 151, 0x1000, 0x8888);   // #251 lives: uncovered, writer main+0x8888
+    write_fault(g_store + 0x200000 + 0x1000 * 150, 0x1000, 0);        // #250 finalized: no texture
+    etr_vkn_texsig_tick(); usleep(80000); etr_vkn_texsig_tick();
+    etr_vkn_tex_census();
+    for (int i = 1; i < 200; i += 2) tfini(many[i]);
     // finalize everything: images go
     for (int k = 1; k < 6; k++) tfini(obj[k]);
     vkn_heap_set_grace_ms(0); vkn_heap_collect(1);
@@ -262,14 +271,16 @@ int main(void) {
     HAS("EventSignal 1 (StreamUpload 1 | no texture 0)");
     HAS("into texture storage 1 (starting in level 0 0, 1 0, 2 1, 3+ 0), into no texture 1");
     HAS("TexUpload 1 (no signal 0); TexUpload2 2 (no signal 2: main+0x2222 2/2); StreamUpload 1 (no signal 0)");
-    HAS("texsig: page-watch events 4 (lost 1), in texture storage 3 (virtual-pool textures 0), in no texture 1; textures written 3: writes covered by a signal already there 1 / arriving later 1, UNCOVERED 1 (1 textures); by site: main+0x6666");
+    HAS("texsig: page-watch events 4 (lost 1), in texture storage 3 (virtual-pool textures 0), in no texture 1; textures written 3: writes covered by a signal already there 1 / arriving later 1, UNCOVERED 1 (1 textures; not judged, list full 0); by site: main+0x6666");
     HAS(RED "[vkn] texsig: UNCOVERED write: texture #15 (format 0x25, 256x256x1, 1 levels, 256.0 KB");
     HAS("writer pc main+0x6666");
     HAS("[vkn] samplers: made 3 (Vulkan samplers 3, refused 0; mirror-clamp substituted 0, non-standard border 1, min/max reduction ignored 0, anisotropic 3); sampler heap 16 entries, highest number 41, registrations 3 (unknown object 0, out of the heap 1");
     HAS("shader keys 2 (queue lost 0): modules 1 (live 1");
     HAS("missing bundle 1, bad bundle 0");
     HAS("[vkn] GPU waits (nvnSyncWait) by call site: main+0x7777 2 calls");
-    CHECK(count(out, RED) == 4);   // the uncovered write, the summary line (red while uncovered writes exist), FlushTexels unimplemented, nvnPrivate0 (fake main)
+    HAS("page-watch events 6 (lost 1), in texture storage 4 (virtual-pool textures 0), in no texture 2; textures written 4");
+    HAS(RED "[vkn] texsig: UNCOVERED write: texture #251 (format 0x25, 8x8x1"); HAS("main+0x6666 (lr -) 1, main+0x8888 (lr -) 1");
+    CHECK(count(out, RED) == 6);   // 2 uncovered writes, 2 summary lines (red while uncovered writes exist), FlushTexels unimplemented, nvnPrivate0 (fake main)
     HAS(RED "[vkn] NVN entry 6/180 nvnTextureFlushTexels"); HAS(RED "[vkn] nvnPrivate0: main+0x65cc050 holds no relocation");
     CHECK(run(run_off, "run_off", out, sizeof out) == 0); HAS("DM_VK_NATIVE_TEX=0: route B textures off");
     CHECK(run(run_build, "run_build", out, sizeof out) == 0); HAS("(StreamUpload) = d105c3ff a9117bfd d503201f a9126ffc: not the expected build, nothing patched, textures off");

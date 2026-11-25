@@ -146,10 +146,13 @@ static VkFormat substitute(VkFormat f, int *cls) {
 typedef struct trec {
     const void *obj; uint64_t serial; uint8_t *lo; uint64_t size; const void *pool; vkn_img *img;
     nvn_texdesc d; VkFormat vf; int8_t ptype; uint8_t sub, mutable_fmt, written;
-    uint64_t sig_ns, pend_ns, pend_pc, pend_lr; uint32_t unc, writes, sigs;
+    uint64_t sig_ns, pend_ns, pend_pc, pend_lr; uint32_t unc, writes, sigs, li;   // li: index in g_live
 } trec;
 enum { TR_BITS = 17, TR_N = 1 << TR_BITS };
 static trec *g_tr; static uint32_t g_ntr; static _Atomic uint64_t g_tr_gen;
+// the live storage spans, dense (the address index is a sorted copy: no walk over the hash table)
+typedef struct { uintptr_t lo, hi; const void *obj; } tspan;
+static tspan *g_live; static uint32_t g_nlive, g_caplive;
 static pthread_mutex_t g_tmu = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t th(const void *o) { return (uint32_t)(((uint64_t)(uintptr_t)o >> 4) * 0x9e3779b97f4a7c15ull >> (64 - TR_BITS)); }
 static int tr_find(const void *o) { for (uint32_t i = th(o), k = 0; k < TR_N; k++, i = (i + 1) & (TR_N - 1)) { if (!g_tr[i].obj) return -1; if (g_tr[i].obj == o) return (int)i; } return -1; }
@@ -160,8 +163,20 @@ static trec *tr_put(const void *o) {   // under g_tmu; NULL = full
     memset(&g_tr[i], 0, sizeof g_tr[i]); g_tr[i].obj = o; g_tr[i].ptype = -1; g_ntr++;
     return &g_tr[i];
 }
+static int tr_find(const void *o);
+static void live_set(trec *r) {   // under g_tmu: r's span into g_live (new or updated)
+    if (r->li < g_nlive && g_live[r->li].obj == r->obj) { g_live[r->li].lo = (uintptr_t)r->lo; g_live[r->li].hi = (uintptr_t)r->lo + r->size; return; }
+    if (g_nlive == g_caplive) { tspan *n = realloc(g_live, sizeof *n * (g_caplive * 2 + 1024)); if (!n) { r->li = ~0u; return; } g_live = n; g_caplive = g_caplive * 2 + 1024; }
+    r->li = g_nlive; g_live[g_nlive].lo = (uintptr_t)r->lo; g_live[g_nlive].hi = (uintptr_t)r->lo + r->size; g_live[g_nlive].obj = r->obj; g_nlive++;
+}
+static void live_del(uint32_t li, const void *o) {   // under g_tmu: swap-remove
+    if (li >= g_nlive || g_live[li].obj != o) return;
+    g_live[li] = g_live[--g_nlive];
+    if (li < g_nlive) { const int j = tr_find(g_live[li].obj); if (j >= 0) g_tr[j].li = li; }
+}
 static void tr_del(const void *o) {   // under g_tmu
     int i = tr_find(o); if (i < 0) return;
+    live_del(g_tr[i].li, o);
     g_tr[i].obj = NULL; g_ntr--;
     for (uint32_t j = ((uint32_t)i + 1) & (TR_N - 1); g_tr[j].obj; j = (j + 1) & (TR_N - 1)) {
         const uint32_t h = th(g_tr[j].obj);
@@ -319,10 +334,11 @@ static uint8_t w_tinit(void *t, const void *b) {
     if (g_level) image_for(&tmp, x);
     vkn_img *old = NULL;
     pthread_mutex_lock(&g_tmu);
+    const int existed = tr_find(t) >= 0;
     trec *r = tr_put(t);
     if (r) {
-        if (r->serial) { old = r->img; atomic_fetch_add_explicit(&c_reinit, 1, RLX); }   // initialised again without Finalize
-        tmp.obj = t; *r = tmp;
+        if (existed) { old = r->img; atomic_fetch_add_explicit(&c_reinit, 1, RLX); }   // initialised again without Finalize
+        const uint32_t li = existed ? r->li : ~0u; tmp.obj = t; *r = tmp; r->li = li; live_set(r);
     }
     atomic_fetch_add(&g_tr_gen, 1);
     pthread_mutex_unlock(&g_tmu);
@@ -467,15 +483,14 @@ static uint8_t w_mapv(void *pool, int n, const void *rqv) {
 static void w_evsig(void *e, int mode, uint32_t v) { if (o_evsig) o_evsig(e, mode, v); sig_count(SIG_EVENT, 1); }
 
 // ---------------------------------------------------------------- the tex thread: range signals, TEXSIG
-typedef struct { uintptr_t lo, hi; const void *obj; } tspan;
 static tspan *g_ix; static uint32_t g_nix, g_capix; static uint64_t g_ix_gen = ~0ull;
 static int span_cmp(const void *a, const void *b) { const tspan *x = a, *y = b; return x->lo < y->lo ? -1 : x->lo > y->lo; }
 static void ix_build(void) {   // under g_tmu
     const uint64_t gen = atomic_load(&g_tr_gen);
     if (gen == g_ix_gen) return;
-    if (g_capix < g_ntr + 1) { tspan *n = realloc(g_ix, sizeof *n * (g_ntr + 1024)); if (!n) return; g_ix = n; g_capix = g_ntr + 1024; }
+    if (g_capix < g_nlive + 1) { tspan *n = realloc(g_ix, sizeof *n * (g_nlive + 1024)); if (!n) return; g_ix = n; g_capix = g_nlive + 1024; }
     g_nix = 0;
-    for (uint32_t i = 0; i < TR_N && g_nix < g_capix; i++) if (g_tr[i].obj && g_tr[i].lo && g_tr[i].size) { g_ix[g_nix].lo = (uintptr_t)g_tr[i].lo; g_ix[g_nix].hi = (uintptr_t)g_tr[i].lo + g_tr[i].size; g_ix[g_nix].obj = g_tr[i].obj; g_nix++; }
+    for (uint32_t i = 0; i < g_nlive; i++) if (g_live[i].lo && g_live[i].hi > g_live[i].lo) g_ix[g_nix++] = g_live[i];
     qsort(g_ix, g_nix, sizeof *g_ix, span_cmp);
     g_ix_gen = gen;
 }
@@ -553,6 +568,8 @@ typedef struct { uint64_t pc, lr, n, tex; } usite;
 static usite g_us[SITES]; static uint32_t g_nus; static uint64_t c_us_lost; static int g_unc_logged;
 static uint64_t mainoff(uintptr_t a) { const uintptr_t b = (uintptr_t)g_base; return a >= b && a < b + g_text_end ? (uint64_t)(a - b) : 0; }
 typedef struct { uint64_t now; const tap_ent *tap; } ev_ctx;
+enum { PEND_N = 8192 };
+static const void *g_pend[PEND_N]; static uint32_t g_npend; static _Atomic uint64_t c_pend_lost;   // textures with a write waiting for its signal
 static void on_event(trec *r, uintptr_t at, void *ctxv) {
     (void)at; const ev_ctx *c = ctxv;
     atomic_fetch_add_explicit(&c_ev_tex, 1, RLX);
@@ -560,15 +577,22 @@ static void on_event(trec *r, uintptr_t at, void *ctxv) {
     r->writes++;
     const uint64_t cover = (uint64_t)g_cover_ms * 1000000ull;
     if (r->sig_ns && r->sig_ns + cover >= c->now) { atomic_fetch_add_explicit(&c_cov, 1, RLX); return; }   // a signal just before
-    if (!r->pend_ns) { r->pend_ns = c->now; r->pend_pc = c->tap ? c->tap->pc : 0; r->pend_lr = c->tap ? c->tap->lr : 0; }
+    if (!r->pend_ns) {
+        if (g_npend >= PEND_N) { atomic_fetch_add_explicit(&c_pend_lost, 1, RLX); return; }
+        g_pend[g_npend++] = r->obj;
+        r->pend_ns = c->now; r->pend_pc = c->tap ? c->tap->pc : 0; r->pend_lr = c->tap ? c->tap->lr : 0;
+    }
 }
 static void judge_pending(uint64_t now) {   // under g_tmu
     const uint64_t cover = (uint64_t)g_cover_ms * 1000000ull, judge = (uint64_t)g_judge_ms * 1000000ull;
-    for (uint32_t i = 0; i < TR_N; i++) {
+    uint32_t keep = 0;
+    for (uint32_t q = 0; q < g_npend; q++) {
+        const int i = tr_find(g_pend[q]);
+        if (i < 0) continue;   // finalized meanwhile
         trec *r = &g_tr[i];
-        if (!r->obj || !r->pend_ns) continue;
+        if (!r->pend_ns) continue;
         if (r->sig_ns + cover >= r->pend_ns) { atomic_fetch_add_explicit(&c_cov_late, 1, RLX); r->pend_ns = 0; continue; }   // a signal after the write
-        if (now - r->pend_ns < judge) continue;
+        if (now - r->pend_ns < judge) { g_pend[keep++] = g_pend[q]; continue; }
         atomic_fetch_add_explicit(&c_unc, 1, RLX); if (!r->unc) atomic_fetch_add_explicit(&c_unc_tex, 1, RLX); r->unc++;
         const uint64_t pc = mainoff(r->pend_pc), lr = mainoff(r->pend_lr);
         uint32_t k = 0; while (k < g_nus && g_us[k].pc != pc) k++;
@@ -584,6 +608,7 @@ static void judge_pending(uint64_t now) {   // under g_tmu
         }
         r->pend_ns = 0;
     }
+    g_npend = keep;
 }
 static void texsig_tick_locked(void);
 static pthread_mutex_t g_tick_mu = PTHREAD_MUTEX_INITIALIZER;   // one pass at a time (the thread; tests call it too)
@@ -641,9 +666,10 @@ void etr_vkn_tex_census(void) {
     last = key;
     uint32_t heaps = 0, hi = 0, hcap = 0; pthread_mutex_lock(&g_reg_mu); for (int i = 0; i < TPOOLS; i++) if (g_tp[i].tp) { heaps++; if (g_tp[i].hi > hi) hi = g_tp[i].hi; hcap += vkn_heap_cap(g_tp[i].h); } pthread_mutex_unlock(&g_reg_mu);
     pthread_mutex_lock(&g_tmu); const uint32_t live = g_ntr; pthread_mutex_unlock(&g_tmu);
+    long rss_kb = -1; { FILE *f = fopen("/proc/self/status", "r"); char ln[128]; while (f && fgets(ln, sizeof ln, f)) if (!strncmp(ln, "VmRSS:", 6)) { rss_kb = strtol(ln + 6, NULL, 10); break; } if (f) fclose(f); }
     LOG("[vkn] textures: live %u (made %llu, finalized %llu, initialised again %llu, table full %llu); images %llu (bound %llu = %.1f MB of the %.0f MB cap in %llu chunks %.0f MB + %llu own %.1f MB; lazy %llu = %.1f MB: over the cap %llu, no memory %llu); "
         "ALL images would cost %.1f MB; none: buffer textures %llu, format unknown / unsupported %llu, refused %llu; substitutes BC %llu ASTC %llu RGB %llu depth %llu usage %llu; targets %llu, storage %llu; "
-        "storage pool types 0:%llu 1:%llu 2:%llu 3:%llu 4:%llu 5:%llu 6:%llu 7:%llu virtual:%llu unknown:%llu",
+        "storage pool types 0:%llu 1:%llu 2:%llu 3:%llu 4:%llu 5:%llu 6:%llu 7:%llu virtual:%llu unknown:%llu; process RSS %.0f MB (route B's tables %.1f MB)",
         live, (unsigned long long)atomic_load(&c_made), (unsigned long long)atomic_load(&c_fin), (unsigned long long)atomic_load(&c_reinit), (unsigned long long)atomic_load(&c_full),
         (unsigned long long)s.imgs_live, (unsigned long long)s.bound_live, s.bound_bytes / 1048576.0, s.mem_cap / 1048576.0, (unsigned long long)s.chunks, s.chunk_bytes / 1048576.0,
         (unsigned long long)s.dedicated, s.dedicated_bytes / 1048576.0, (unsigned long long)s.lazy_live, s.lazy_bytes / 1048576.0, (unsigned long long)s.lazy_cap, (unsigned long long)s.lazy_nomem,
@@ -652,7 +678,8 @@ void etr_vkn_tex_census(void) {
         (unsigned long long)atomic_load(&c_sub[SUB_USAGE]), (unsigned long long)atomic_load(&c_rt), (unsigned long long)atomic_load(&c_storage),
         (unsigned long long)atomic_load(&c_ptype[0]), (unsigned long long)atomic_load(&c_ptype[1]), (unsigned long long)atomic_load(&c_ptype[2]), (unsigned long long)atomic_load(&c_ptype[3]),
         (unsigned long long)atomic_load(&c_ptype[4]), (unsigned long long)atomic_load(&c_ptype[5]), (unsigned long long)atomic_load(&c_ptype[6]), (unsigned long long)atomic_load(&c_ptype[7]),
-        (unsigned long long)atomic_load(&c_ptype[8]), (unsigned long long)atomic_load(&c_ptype[9]));
+        (unsigned long long)atomic_load(&c_ptype[8]), (unsigned long long)atomic_load(&c_ptype[9]), rss_kb / 1024.0,
+        (TR_N * sizeof(trec) + (uint64_t)(g_caplive + g_capix) * sizeof(tspan)) / 1048576.0);
     LOG("[vkn] tex heap: %u texture pools, %u entries, highest number %u; views live %llu (made %llu, refused %llu, 16-per-image limit %llu); registrations %llu: new number %llu, same texture again %llu, "
         "REUSED after finalize %llu / while the old one lived %llu; entry = placeholder: lazy image %llu, no view %llu, unknown texture %llu; out of the heap %llu, no pool %llu",
         heaps, hcap, hi, (unsigned long long)s.views_live, (unsigned long long)s.views_made, (unsigned long long)s.views_refused, (unsigned long long)s.views_full,
@@ -685,14 +712,17 @@ void etr_vkn_tex_census(void) {
     if (g_sig >= 2) {
         o = 0;
         pthread_mutex_lock(&g_tmu);
-        for (uint32_t k = 0; k < g_nus && k < 8; k++) o += snprintf(b + o, sizeof b - (size_t)o, "%s%s+%#llx (lr main+%#llx) %llu", k ? ", " : "", g_us[k].pc ? "main" : "host/other",
-                                                                     (unsigned long long)g_us[k].pc, (unsigned long long)g_us[k].lr, (unsigned long long)g_us[k].n);
+        for (uint32_t k = 0; k < g_nus && k < 8; k++) {
+            char l[40]; if (g_us[k].lr) snprintf(l, sizeof l, "main+%#llx", (unsigned long long)g_us[k].lr); else snprintf(l, sizeof l, "-");
+            if (g_us[k].pc) o += snprintf(b + o, sizeof b - (size_t)o, "%smain+%#llx (lr %s) %llu", k ? ", " : "", (unsigned long long)g_us[k].pc, l, (unsigned long long)g_us[k].n);
+            else o += snprintf(b + o, sizeof b - (size_t)o, "%shost or another module (lr %s) %llu", k ? ", " : "", l, (unsigned long long)g_us[k].n);
+        }
         pthread_mutex_unlock(&g_tmu);
         if (!o) snprintf(b, sizeof b, "none");
         LOG("%s[vkn] texsig: page-watch events %llu (lost %llu), in texture storage %llu (virtual-pool textures %llu), in no texture %llu; textures written %llu: writes covered by a signal already there %llu / arriving later %llu, "
-            "UNCOVERED %llu (%llu textures); by site: %s%s", atomic_load(&c_unc) ? RED : "", (unsigned long long)atomic_load(&c_ev), (unsigned long long)atomic_load(&c_ev_lost),
+            "UNCOVERED %llu (%llu textures; not judged, list full %llu); by site: %s%s", atomic_load(&c_unc) ? RED : "", (unsigned long long)atomic_load(&c_ev), (unsigned long long)atomic_load(&c_ev_lost),
             (unsigned long long)atomic_load(&c_ev_tex), (unsigned long long)atomic_load(&c_ev_virt), (unsigned long long)atomic_load(&c_ev_notex), (unsigned long long)atomic_load(&c_written),
-            (unsigned long long)atomic_load(&c_cov), (unsigned long long)atomic_load(&c_cov_late), (unsigned long long)atomic_load(&c_unc), (unsigned long long)atomic_load(&c_unc_tex), b,
+            (unsigned long long)atomic_load(&c_cov), (unsigned long long)atomic_load(&c_cov_late), (unsigned long long)atomic_load(&c_unc), (unsigned long long)atomic_load(&c_unc_tex), (unsigned long long)atomic_load(&c_pend_lost), b,
             c_us_lost ? " (more sites not listed)" : "");
     }
 }
