@@ -67,6 +67,7 @@ int vkn_rp_inside(vkn_rp_rec *r, vkn_rp_info *info);
 // Outside any pass: ends an open pass and runs remembered clears (compute, copies, barriers, image clears follow).
 void vkn_rp_outside(vkn_rp_rec *r);
 int vkn_rp_is_open(const vkn_rp_rec *r);
+const vkn_rp_info *vkn_rp_open_info(const vkn_rp_rec *r);   // the open pass, NULL = none
 // The set this recording opened its first / last pass on (0 = none): the frame census counts neighbouring contexts whose passes
 // could be one (package 4.2).
 uint64_t vkn_rp_first_set(const vkn_rp_rec *r);

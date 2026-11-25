@@ -141,6 +141,7 @@ vkn_rp_rec *vkn_rp_rec_new(uint32_t ctx) { vkn_rp_rec *r = calloc(1, sizeof *r);
 uint64_t vkn_rp_first_set(const vkn_rp_rec *r) { return r ? r->first_set : 0; }
 uint64_t vkn_rp_last_set(const vkn_rp_rec *r) { return r ? r->last_set : 0; }
 int vkn_rp_is_open(const vkn_rp_rec *r) { return r && r->open; }
+const vkn_rp_info *vkn_rp_open_info(const vkn_rp_rec *r) { return r && r->open ? &r->info : NULL; }
 
 static uint32_t mipd(uint32_t s, uint32_t l) { s >>= l; return s ? s : 1; }
 static int att_dims(const vkn_rp_att *a, uint32_t *w, uint32_t *h) { if (!a->img) return 0; *w = mipd(a->img->d.w, a->level); *h = mipd(a->img->d.h, a->level); return 1; }

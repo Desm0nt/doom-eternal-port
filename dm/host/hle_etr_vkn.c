@@ -35,6 +35,7 @@
 #include "hle_etr_vkn_pool.h"
 #include "hle_etr_vkn_stack.h"
 #include "hle_etr_vkn_tex.h"
+#include "hle_etr_vkn_rec.h"   // [2.1] packages 2.1 / 2.4 (DM_VK_NATIVE=1)
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 static int g_mode;   // written once by etr_vkn_boot, before any other thread exists
@@ -46,7 +47,8 @@ void etr_vkn_boot(void) {
     g_mode = etr_vkn_parse_mode(e, &why);
     vkn_set_mode(g_mode);
     if (why) LOG(RED "[vkn] DM_VK_NATIVE=%s refused: %s; running DM_VK_NATIVE=0 (the old path)", e, why);
-    else if (g_mode) LOG("[vkn] DM_VK_NATIVE=%d: route B alongside the old path (the old path draws; our driver only sets up and counts)", g_mode);
+    else if (g_mode == VKN_ALONGSIDE) LOG("[vkn] DM_VK_NATIVE=2: route B alongside the old path (the old path draws; our driver only sets up and counts)");
+    else if (g_mode == VKN_NATIVE) LOG("[vkn] DM_VK_NATIVE=1: our driver records, submits and presents the frames on the game's threads (stage 2: until package 2.3 lands nothing is drawn - the frames are black); the old path translates nothing");   // [2.1 25.11]
 }
 
 // ---- the entry table ----
@@ -76,6 +78,12 @@ int etr_vkn_native(const char *name, void *fn) {
     g_ent[k].native = fn;
     return 0;
 }
+// [2.1] the implementation the entry's slot held before route B (today's HLE function; NULL = not resolved / unimplemented): natives
+// that keep part of the old behaviour call it
+void *etr_vkn_old(const char *name) {
+    const int k = ent_find(name);
+    return k >= 0 && atomic_load(&g_ent[k].resolved) && g_ent[k].implemented ? g_ent[k].old : NULL;
+}
 int etr_vkn_alongside(const char *name, void *fn, void **old) {
     const int k = ent_find(name);
     if (k < 0 || !fn || !old || g_ent[k].nalong >= ALONG_MAX) { LOG(RED "[vkn] alongside wrapper for %s refused (%s)", name, k < 0 ? "not a used entry" : "too many wrappers or no function"); return -1; }
@@ -93,8 +101,10 @@ void etr_vkn_nvn_resolved(unsigned i, const char *name, void **impl, int impleme
     const uint32_t n = atomic_fetch_add(&g_used_resolved, 1) + 1;
     // [1.3] the wrapper calls today's implementation (modes 2 and 1); [1.5] several chain in registration order (the last one runs first).
     // An entry the HLE does not implement holds the red stub, which needs the thunk's x16: a C wrapper cannot call it, so it gets NULL.
-    for (unsigned j = 0; impl && j < e->nalong; j++) { *e->along_old[j] = implemented || j ? *impl : NULL; *impl = e->along[j]; }
-    if (g_mode == VKN_NATIVE && e->native && impl) *impl = e->native;   // (mode 1: refused at boot until stage 2)
+    // [2.1] mode 1: the native function is the innermost (it replaces the HLE function), alongside wrappers wrap it
+    const int nat = g_mode == VKN_NATIVE && e->native && impl;
+    if (nat) *impl = e->native;
+    for (unsigned j = 0; impl && j < e->nalong; j++) { *e->along_old[j] = implemented || nat || j ? *impl : NULL; *impl = e->along[j]; }
     if (g_mode == VKN_ALONGSIDE) etr_vkn_cmd_route(i, name);           // package 1.4: the counter in front of the command-buffer entries
     const etr_entry_def *d = &k_ent[k];
     LOG("%s[vkn] NVN entry %u/%d %s: game slot main+%#x, HLE #%u, %u call sites (proc-table %u, wrapper hook %u, resource hook %u, not needed %u), %s: %s", implemented ? "" : RED, n, N_ENT, name,
@@ -146,6 +156,7 @@ static void *census_thread(void *arg) {
         etr_vkn_pool_census();   // [1.3] a line when the pools changed (DM_VK_NATIVE_POOL != 0)
         etr_vkn_cmd_census();   // package 1.4: contexts, entries, threads, compute -> context, draws (every 10 s)
         etr_vkn_tex_census(); etr_vkn_create_census();   // package 1.5: textures, heap, signals, TEXSIG; samplers, modules, GPU waits
+        if (g_mode == VKN_NATIVE) { etr_vkn_frame_census(); etr_vkn_pass_census(); }   // [2.1 / 2.4]
         const uint32_t used = atomic_load(&g_used_resolved), unused = atomic_load(&g_unused_resolved);
         if (used + unused == last) continue;   // the loader resolves everything once at device init: a line when the picture changes
         last = used + unused;
@@ -174,8 +185,9 @@ void etr_vkn_after_load(void) {
     if (!np0_check("boot") && g_np0_ok) LOG("[vkn] nvnPrivate0 = 0 at boot: the wrappers call the NVN slots (the only path our driver sees)");
     etr_vkn_stack_selftest();
     etr_vkn_pool_install(m->base, m->size, m->text_end);   // [1.3] DM_VK_NATIVE_POOL (hle_etr_vkn_pool.c): before the game's NVN loader resolves names
-    if (g_mode == VKN_ALONGSIDE) etr_vkn_cmd_install(m->base, m->size);   // package 1.4 (hle_etr_vkn_cmd.c), before the game resolves NVN names
-    if (g_mode == VKN_ALONGSIDE) { etr_vkn_tex_install(m->base, m->size, m->text_end); etr_vkn_create_install(m->base, m->size, m->text_end); }   // package 1.5 (hle_etr_vkn_tex.c / _create.c)
+    etr_vkn_cmd_install(m->base, m->size);   // package 1.4 (hle_etr_vkn_cmd.c), before the game resolves NVN names; [2.1] mode 1 too (vkn_mt: the recorder pools; the counter is routed at mode 2 only)
+    etr_vkn_tex_install(m->base, m->size, m->text_end); etr_vkn_create_install(m->base, m->size, m->text_end);   // package 1.5 (hle_etr_vkn_tex.c / _create.c); [2.1] mode 1 too
+    if (g_mode == VKN_NATIVE) { etr_vkn_frame_install(m->base, m->size); etr_vkn_pass_install(); }   // [2.1 / 2.4] the native entries (hle_etr_vkn_frame.c / _pass.c)
     LOG("[vkn] entry table: %d entries main calls (%d call sites in %d functions), %d names its loader resolves; native functions registered: none yet (package 1.2: skeleton)",
         N_ENT, ETR_VKN_SITES, ETR_VKN_FUNCS, ETR_VKN_RESOLVED);
     pthread_t t;

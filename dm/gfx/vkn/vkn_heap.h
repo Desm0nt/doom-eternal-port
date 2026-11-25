@@ -86,6 +86,8 @@ VkDescriptorSetLayout vkn_heap_layout(const vkn_heap *h);
 VkDescriptorSet vkn_heap_set(const vkn_heap *h);
 // Entry idx: a view (VK_NULL_HANDLE = the placeholder) / a sampler (VK_NULL_HANDLE = the default). 0 = written, -1 = idx out of the heap.
 int vkn_heap_put_view(vkn_heap *h, uint32_t idx, VkImageView v);
+// [2.4] the same with the layout the image rests in (vkn_rpass.h vkn_rp_rest: GENERAL for storage images); put_view = SHADER_READ_ONLY_OPTIMAL
+int vkn_heap_put_view_layout(vkn_heap *h, uint32_t idx, VkImageView v, VkImageLayout layout);
 int vkn_heap_put_sampler(vkn_heap *h, uint32_t idx, VkSampler s);
 
 // ---- shader modules ----

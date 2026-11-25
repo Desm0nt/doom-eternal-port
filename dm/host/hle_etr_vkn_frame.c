@@ -1,0 +1,286 @@
+// [ETERNAL route B] Package 2.1 (docs/NATIVE_PLAN_2026-11-25.md 2.2, 3.2, 3.10; docs/native/ETR-MAP-3.md 3): the frame and the submit of
+// our own driver, DM_VK_NATIVE=1 only. main = main.raw of update v983040. The game side of dm/gfx/vkn/vkn_mtf.c (frame list, serials,
+// gates, prologue, present) and the owner of the recorder interface (hle_etr_vkn_rec.h).
+//
+// The engine's frame (ETR-MAP-3 3.1) and what each NVN entry does here (native entries: hle_etr_vkn.c puts them in place of the HLE
+// function under the big-stack / trace wrappers, so they run on the host stack like any NVN entry):
+//   nvnCommandBufferBeginRecording   W_BeginRec 0x3289658 / the frame start 0x33015e0 for the 13 contexts: the HLE function still runs
+//                                     (its command-memory bookkeeping stays consistent, the HLE entries we do not serve yet record into
+//                                     it harmlessly - nothing translates them), then vkn_mtf_begin(context, ring slot) -> the recorder.
+//                                     The context comes from the buffer's address: the NVNcommandBuffer lives inside the context
+//                                     (ctx+0x738 slot 0, ctx+0x868 slot 1), the 13 context pointers are the globals main+0x788ab20 + 8*i.
+//   nvnCommandBufferEndRecording     W_EndSubmit 0x328cd04: vkn_rpass closes, vkEndCommandBuffer; the HLE's handle is returned (and
+//                                     remembered: the submit names the buffer by it).
+//   nvnQueueSubmitCommands           W_EndSubmit, one handle a call, 13 in array order: vkn_mtf_queue (DM_VK_NATIVE_SUBMIT=1: into the
+//                                     frame list; 0: vkQueueSubmit now). A handle of no context (a buffer outside the 13) goes to the
+//                                     HLE's submit (the old path executes it; counted).
+//   nvnQueueFenceSync                slot syncs after every submit, the frame sync after the 13 (0x32982c0): the sync = the newest
+//                                     serial queued (sync_t.fenced = 2 marks ours, .fence = the serial).
+//   nvnCommandBufferFenceSync        (the query rings 0x3302870.., 0x32d6a30): the sync = the serial of this recording's buffer, set
+//                                     when it is queued (pending until then).
+//   nvnQueueFlush                    0x32982dc: vkn_mtf_flush - the ONE vkQueueSubmit of the frame list.
+//   nvnSyncWait                      W_RingWait 0x328891c (slot), 0x3299054 (the frame two back), 0x33029d0 (queries), ...: ours -> the
+//                                     serial's fence (a serial not yet submitted is flushed first: no wait can hang on the list);
+//                                     never fenced -> signalled (the HLE's DOOM rule); fenced by the HLE -> the HLE function.
+//   nvnQueueWaitSync                 the acquire sync on the GPU: our syncs are earlier submits of the one queue: nothing to wait for.
+//   nvnCommandBufferWaitEvent        0x3297c34 (END_FRAME, before the 13 submits; the CPU job 0x33a7490 signals after them): a GATE
+//                                     of the recording (vkn_mtf_gate): it is not submitted before the event holds the value.
+//   nvnEventSignal                   (alongside wrapper: the HLE function first) vkn_mtf_poke: a gated buffer whose event opened goes.
+//   nvnWindowAcquireTexture          the next window texture (round robin, as the HLE); its sync = the serial of its last present.
+//   nvnQueuePresentTexture           0x32937f0: our image of the window texture (hle_etr_vkn_tex.c) is presented (vkn_mtf_present ->
+//                                     dm_vk_present_image, android/vulkan_present.cpp, the old path's presenter: pacing, swapchain);
+//                                     an image no pass wrote is zero-filled first (black). The HLE's frame counter moves on
+//                                     (dm_nvn_frame_mark: its host command segments are reclaimed by frame).
+// ReportValue / ReportCounter / the other recording entries stay on the HLE until their packages (2.3 / 2.5 / 2.6) take them: they
+// record into the HLE buffer, which nothing translates at DM_VK_NATIVE=1 (the CPU sees zeros where the GPU would write).
+//
+// Switches (read once at install):
+//   DM_VK_NATIVE_SUBMIT   1 (default) one vkQueueSubmit of the frame list at the engine's QueueFlush; 0 = one per buffer, as the game
+//   DM_VK_NATIVE_GATE_MS  50: a closed event gate somebody needs (a wait, the present, the next flush) is forced open after this (red)
+#ifdef DM_GAME_ETERNAL
+#include "hle.h"
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include "../gfx/nvn/nvn_obj.h"
+#include "../gfx/vkn/vkn.h"
+#include "../gfx/vkn/vkn_mt.h"
+#include "../gfx/vkn/vkn_mtf.h"
+#include "../gfx/vkn/vkn_rpass.h"
+#include "hle_etr_vkn.h"
+#include "hle_etr_vkn_rec.h"
+#include "hle_etr_vkn_tex.h"
+
+#define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
+#define RLX memory_order_relaxed
+enum { CTX_N = 13, CTX_GLOBALS = 0x788ab20, CB_SLOT0 = 0x738, CB_SLOT1 = 0x868, SYNC_OURS = 2, FS_MAX = 16 };
+static const uint64_t SERIAL_PENDING = 0x7fffffffffffffffull;
+// the HLE's frame boundary (gfx/nvn/hle_nvn.c: frame counter, per-frame dumps, host command segments reclaimed by frame); weak: tests
+extern void dm_nvn_frame_mark(void) __attribute__((weak));
+
+struct etr_vkn_rec {
+    int ctx; uint32_t slot; int rec;    // rec: recording natively (between our begin and end)
+    VkCommandBuffer cb; vkn_rp_rec *rp;
+    NVNcommandHandle handle;            // the HLE handle of the last ended recording (the submit names it)
+    sync_t *fs[FS_MAX]; uint32_t nfs;   // CommandBufferFenceSync of this recording: fenced with its serial at the queue
+};
+static etr_vkn_rec g_rec[CTX_N];
+static int g_on, g_submit = 1, g_gate_ms = 50;
+static const uint8_t *g_base; static uint64_t g_size;
+static uint64_t g_cbaddr[CTX_N][2]; static _Atomic int g_found;
+static pthread_mutex_t g_scan_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_pres_serial[4];
+static _Atomic uint64_t c_begin_other, c_submit_other, c_fs_other, c_wait_hle, c_wait_never, c_present_noimg, c_presents, c_acquires, c_begin_fail, c_fs_full, c_gate_other;
+static _Atomic uint64_t g_frames;
+
+int etr_vkn_frame_submit_level(void) { return g_submit; }
+
+// ---- the recorder of a command buffer ----
+static void ctx_scan(void) {
+    if (atomic_load_explicit(&g_found, memory_order_acquire) == CTX_N || !g_base) return;
+    pthread_mutex_lock(&g_scan_mu);
+    int n = 0;
+    for (int i = 0; i < CTX_N; i++) {
+        if (!g_cbaddr[i][0]) {
+            const uint64_t p = __atomic_load_n((const uint64_t *)(g_base + CTX_GLOBALS + 8 * i), __ATOMIC_ACQUIRE);
+            if (p) { __atomic_store_n(&g_cbaddr[i][1], p + CB_SLOT1, __ATOMIC_RELAXED); __atomic_store_n(&g_cbaddr[i][0], p + CB_SLOT0, __ATOMIC_RELEASE); }
+        }
+        n += g_cbaddr[i][0] != 0;
+    }
+    atomic_store_explicit(&g_found, n, memory_order_release);
+    pthread_mutex_unlock(&g_scan_mu);
+}
+// context << 1 | slot, -1 = not a context buffer
+static int ctx_of(const void *cb, int may_scan) {
+    const uint64_t a = (uint64_t)(uintptr_t)cb;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < CTX_N; i++) {
+            const uint64_t s0 = __atomic_load_n(&g_cbaddr[i][0], __ATOMIC_ACQUIRE);
+            if (a == s0 && s0) return i << 1;
+            if (s0 && a == __atomic_load_n(&g_cbaddr[i][1], __ATOMIC_RELAXED)) return i << 1 | 1;
+        }
+        if (!may_scan || pass) break;
+        ctx_scan();
+    }
+    return -1;
+}
+etr_vkn_rec *etr_vkn_rec_cur(void *nvn_cmdbuf) {
+    if (!g_on) return NULL;
+    const int v = ctx_of(nvn_cmdbuf, 0);
+    if (v < 0) return NULL;
+    etr_vkn_rec *r = &g_rec[v >> 1];
+    return r->rec && r->slot == (uint32_t)(v & 1) ? r : NULL;
+}
+etr_vkn_rec *etr_vkn_rec_of(int i) { return g_on && i >= 0 && i < CTX_N ? &g_rec[i] : NULL; }
+VkCommandBuffer etr_vkn_rec_cb(etr_vkn_rec *r) { return r && r->rec ? r->cb : VK_NULL_HANDLE; }
+int etr_vkn_rec_ctx_index(etr_vkn_rec *r) { return r ? r->ctx : -1; }
+vkn_rp_rec *etr_vkn_rec_rp(etr_vkn_rec *r) { return r ? r->rp : NULL; }
+struct vkn_img *etr_vkn_rec_texture(const void *nvn_texture) { return etr_vkn_tex_img(nvn_texture); }
+
+// ---- the native entries ----
+typedef void (*fn_begin)(NVNcommandBuffer *);
+typedef NVNcommandHandle (*fn_end)(NVNcommandBuffer *);
+typedef void (*fn_submit)(NVNqueue *, int, const NVNcommandHandle *);
+typedef void (*fn_cbfence)(NVNcommandBuffer *, NVNsync *, NVNsyncCondition, int);
+typedef NVNsyncWaitResult (*fn_wait)(const NVNsync *, uint64_t);
+typedef void (*fn_waitev)(NVNcommandBuffer *, const NVNevent *, NVNeventWaitMode, uint32_t);
+typedef void (*fn_signal)(NVNevent *, NVNeventSignalMode, uint32_t);
+#define OLD(T, name) ((T)etr_vkn_old(name))
+
+static void n_begin(NVNcommandBuffer *c) {
+    fn_begin o = OLD(fn_begin, "nvnCommandBufferBeginRecording"); if (o) o(c);
+    const int v = ctx_of(c, 1);
+    if (v < 0) { atomic_fetch_add_explicit(&c_begin_other, 1, RLX); return; }
+    etr_vkn_rec *r = &g_rec[v >> 1];
+    const uint32_t slot = (uint32_t)(v & 1);
+    if (r->rec) { vkn_rp_rec_close(r->rp); vkn_mtf_end((uint32_t)r->ctx); r->rec = 0; }   // begun twice (counted by vkn_mtf)
+    const VkCommandBuffer cb = vkn_mtf_begin((uint32_t)r->ctx, slot);
+    r->slot = slot; r->nfs = 0;
+    if (!cb) { atomic_fetch_add_explicit(&c_begin_fail, 1, RLX); return; }
+    r->cb = cb; vkn_rp_rec_begin(r->rp, cb, slot); r->rec = 1;
+}
+static NVNcommandHandle n_end(NVNcommandBuffer *c) {
+    fn_end o = OLD(fn_end, "nvnCommandBufferEndRecording");
+    const NVNcommandHandle h = o ? o(c) : (NVNcommandHandle)(uintptr_t)c;
+    const int v = ctx_of(c, 0);
+    if (v < 0) return h;
+    etr_vkn_rec *r = &g_rec[v >> 1];
+    if (r->rec && r->slot == (uint32_t)(v & 1)) {
+        vkn_rp_rec_close(r->rp);
+        r->rec = 0;
+        if (vkn_mtf_end((uint32_t)r->ctx) == 0) __atomic_store_n(&r->handle, h, __ATOMIC_RELEASE);
+    }
+    return h;
+}
+static void n_submit(NVNqueue *q, int n, const NVNcommandHandle *h) {
+    NVNcommandHandle other[32]; int no = 0;
+    for (int i = 0; i < n; i++) {
+        int k = -1;
+        for (int c = 0; c < CTX_N && h[i]; c++) if (__atomic_load_n(&g_rec[c].handle, __ATOMIC_ACQUIRE) == h[i]) { k = c; break; }
+        if (k < 0) { if (no < 32) other[no++] = h[i]; continue; }
+        etr_vkn_rec *r = &g_rec[k];
+        __atomic_store_n(&r->handle, 0, __ATOMIC_RELEASE);
+        const uint64_t s = vkn_mtf_queue((uint32_t)k);
+        for (uint32_t j = 0; j < r->nfs; j++) { r->fs[j]->fence = s ? s : 0; r->fs[j]->fenced = SYNC_OURS; }
+        r->nfs = 0;
+    }
+    if (no) {   // a buffer of no context: the old path executes it
+        atomic_fetch_add_explicit(&c_submit_other, (uint64_t)no, RLX);
+        fn_submit o = OLD(fn_submit, "nvnQueueSubmitCommands"); if (o) o(q, no, other);
+    }
+}
+static void n_qfence(NVNqueue *q, NVNsync *s, NVNsyncCondition cond, int flags) {
+    (void)q; (void)cond; (void)flags;
+    sync_t *o = (sync_t *)s; o->fence = vkn_mtf_queued(); o->fenced = SYNC_OURS;
+}
+static void n_cbfence(NVNcommandBuffer *c, NVNsync *s, NVNsyncCondition cond, int flags) {
+    etr_vkn_rec *r = etr_vkn_rec_cur(c);
+    if (!r) { atomic_fetch_add_explicit(&c_fs_other, 1, RLX); fn_cbfence o = OLD(fn_cbfence, "nvnCommandBufferFenceSync"); if (o) o(c, s, cond, flags); return; }
+    sync_t *o = (sync_t *)s; o->fence = SERIAL_PENDING; o->fenced = SYNC_OURS;   // not done until this buffer is queued and finished
+    if (r->nfs < FS_MAX) r->fs[r->nfs++] = o;
+    else { atomic_fetch_add_explicit(&c_fs_full, 1, RLX); o->fence = vkn_mtf_queued() + CTX_N; }   // (never: a recording fences a few)
+}
+static void n_qflush(NVNqueue *q) { (void)q; vkn_mtf_flush(); }
+static NVNsyncWaitResult n_wait(const NVNsync *s, uint64_t timeout) {
+    const sync_t *o = (const sync_t *)s;
+    if (o->fenced == SYNC_OURS) {
+        if (vkn_mtf_done(o->fence)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
+        if (o->fence == SERIAL_PENDING) return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;   // its buffer is not even queued yet
+        return vkn_mtf_wait(o->fence, timeout) ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
+    }
+    if (!o->fenced) { atomic_fetch_add_explicit(&c_wait_never, 1, RLX); return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED; }   // as the HLE (DOOM): threshold 0 is reached
+    atomic_fetch_add_explicit(&c_wait_hle, 1, RLX);
+    fn_wait w = OLD(fn_wait, "nvnSyncWait");
+    return w ? w(s, timeout) : NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
+}
+static NVNboolean n_qwaitsync(NVNqueue *q, const NVNsync *s) { (void)q; (void)s; return 1; }
+static void n_waitev(NVNcommandBuffer *c, const NVNevent *e, NVNeventWaitMode m, uint32_t v) {
+    etr_vkn_rec *r = etr_vkn_rec_cur(c);
+    if (!r || !e) { atomic_fetch_add_explicit(&c_gate_other, 1, RLX); fn_waitev o = OLD(fn_waitev, "nvnCommandBufferWaitEvent"); if (o) o(c, e, m, v); return; }
+    vkn_mtf_gate((uint32_t)r->ctx, ((const ev_t *)e)->val, m == NVN_EVENT_WAIT_MODE_GEQUAL_WRAP ? VKN_MTF_GATE_GEQUAL_WRAP : VKN_MTF_GATE_EQUAL, v);
+}
+static fn_signal o_signal;
+static void w_signal(NVNevent *e, NVNeventSignalMode m, uint32_t v) { if (o_signal) o_signal(e, m, v); vkn_mtf_poke(); }
+static NVNwindowAcquireTextureResult n_acquire(NVNwindow *w, NVNsync *s, int *idx) {
+    win_t *o = (win_t *)w;
+    *idx = o->ntex ? o->next++ % o->ntex : 0;
+    if (s) { sync_t *y = (sync_t *)s; y->fence = *idx >= 0 && *idx < 4 ? g_pres_serial[*idx] : vkn_mtf_queued(); y->fenced = SYNC_OURS; }
+    atomic_fetch_add_explicit(&c_acquires, 1, RLX);
+    return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS;
+}
+static void n_present(NVNqueue *q, NVNwindow *w, int idx) {
+    (void)q;
+    win_t *o = (win_t *)w; o->presents++;
+    vkn_img *im = idx >= 0 && idx < o->ntex && idx < 4 ? etr_vkn_tex_img(o->tex[idx]) : NULL;
+    uint64_t s = 0;
+    if (im && !vkn_rp_use(im)) {
+        const int32_t *crop = o->crop[2] > 0 && o->crop[3] > 0 ? o->crop : NULL;
+        s = vkn_mtf_present(im->img, im->d.format, im->d.w, im->d.h, im->d.levels, im->d.layers, vkn_rp_rest(im), crop, o->interval > 0 ? o->interval : 1);
+    } else {
+        const uint64_t n = atomic_fetch_add_explicit(&c_present_noimg, 1, RLX);
+        if (n < 8) LOG(RED "[vkn] frame: present of window texture %d: %s; the frame is not shown", idx, !im ? "no image of ours (DM_VK_NATIVE_TEX=0?)" : "the image has no memory");
+        vkn_mtf_flush();
+    }
+    if (idx >= 0 && idx < 4) g_pres_serial[idx] = s ? s : vkn_mtf_queued();
+    atomic_fetch_add_explicit(&c_presents, 1, RLX);
+    const uint64_t f = atomic_fetch_add(&g_frames, 1) + 1;
+    etr_vkn_pass_frame_end(f);
+    if (dm_nvn_frame_mark) dm_nvn_frame_mark();
+    if (f == 1 || f % 600 == 0) LOG("[vkn] frame: present #%llu (window texture %d, serial %llu)", (unsigned long long)f, idx, (unsigned long long)s);
+}
+
+// ---- install ----
+static int env_int(const char *n, int d) { const char *e = getenv(n); return e && *e ? atoi(e) : d; }
+int etr_vkn_frame_install(const void *main_base, uint64_t main_size) {
+    if (g_on) return 0;
+    if (!vkn_mt_on()) { LOG(RED "[vkn] frame: vkn_mt is not initialised (hle_etr_vkn_cmd.c install failed): no native frame; DM_VK_NATIVE=1 cannot run"); return -1; }
+    g_base = main_base; g_size = main_size;
+    if (!g_base || g_size < CTX_GLOBALS + 8 * CTX_N) { LOG(RED "[vkn] frame: main image too small: not this build"); return -1; }
+    const char *e = getenv("DM_VK_NATIVE_SUBMIT");
+    g_submit = !e || !*e ? 1 : !strcmp(e, "0") ? 0 : !strcmp(e, "1") ? 1 : -1;
+    if (g_submit < 0) { LOG(RED "[vkn] DM_VK_NATIVE_SUBMIT=%s: not 0 / 1, using 1", e); g_submit = 1; }
+    g_gate_ms = env_int("DM_VK_NATIVE_GATE_MS", 50); if (g_gate_ms <= 0) g_gate_ms = 50;
+    const vkn_mtf_cfg cfg = {.nctx = CTX_N, .submit = g_submit ? VKN_MTF_SUBMIT_ONE : VKN_MTF_SUBMIT_EACH, .gate_ms = (uint32_t)g_gate_ms};
+    if (vkn_mtf_init(&cfg)) return -1;
+    for (int i = 0; i < CTX_N; i++) { g_rec[i].ctx = i; g_rec[i].rp = vkn_rp_rec_new((uint32_t)i); if (!g_rec[i].rp) { LOG(RED "[vkn] frame: out of memory"); return -1; } }
+    static const struct { const char *n; void *f; } k_nat[] = {
+        {"nvnCommandBufferBeginRecording", (void *)n_begin}, {"nvnCommandBufferEndRecording", (void *)n_end}, {"nvnQueueSubmitCommands", (void *)n_submit},
+        {"nvnQueueFenceSync", (void *)n_qfence}, {"nvnCommandBufferFenceSync", (void *)n_cbfence}, {"nvnQueueFlush", (void *)n_qflush},
+        {"nvnSyncWait", (void *)n_wait}, {"nvnQueueWaitSync", (void *)n_qwaitsync}, {"nvnCommandBufferWaitEvent", (void *)n_waitev},
+        {"nvnWindowAcquireTexture", (void *)n_acquire}, {"nvnQueuePresentTexture", (void *)n_present}};
+    int bad = 0;
+    for (unsigned k = 0; k < sizeof k_nat / sizeof k_nat[0]; k++) bad |= etr_vkn_native(k_nat[k].n, k_nat[k].f) != 0;
+    bad |= etr_vkn_alongside("nvnEventSignal", (void *)w_signal, (void **)&o_signal) != 0;
+    g_on = 1;
+    LOG("%s[vkn] frame (package 2.1): %u native entries (begin / end / submit / fences / flush / waits / event wait / acquire / present) + EventSignal alongside; "
+        "DM_VK_NATIVE_SUBMIT=%d (%s), DM_VK_NATIVE_GATE_MS=%d", bad ? RED : "", (unsigned)(sizeof k_nat / sizeof k_nat[0]), g_submit,
+        g_submit ? "one vkQueueSubmit of the 13 context buffers at the engine's QueueFlush" : "one vkQueueSubmit per buffer, as the game", g_gate_ms);
+    return bad ? -1 : 0;
+}
+
+// ---- census (10 s) ----
+void etr_vkn_frame_census(void) {
+    if (!g_on) return;
+    static vkn_mtf_stats p; static uint64_t pf, pother, psub_other;
+    vkn_mtf_stats s; vkn_mtf_stats_get(&s);
+    const uint64_t f = atomic_load(&g_frames), df = f - pf;
+    const uint64_t other = atomic_load(&c_begin_other), so = atomic_load(&c_submit_other);
+    if (!df && s.begins == p.begins) return;
+    const double n = df ? (double)df : 1.0;
+    const int red = s.gate_forced != p.gate_forced || s.submit_fail != p.submit_fail || s.begin_fail != p.begin_fail || s.fence_timeouts != p.fence_timeouts || s.present_fail != p.present_fail;
+    LOG("%s[vkn] frame/10s: %llu frames; per frame: buffers %.1f, flushes %.2f, vkQueueSubmit %.2f (%.1f buffers each), early flushes %.2f, ring waits %.2f (%.2f ms), "
+        "waits %.1f (%.2f ms, timeouts %llu), gates %.2f (opened by the signal %llu, forced %llu), prologues %.2f (%.1f commands); presents %llu (failed %llu); "
+        "fails: begin %llu end %llu submit %llu fence %llu; list max %llu; buffers of no context: begun %llu, submitted to the old path %llu; waits on HLE syncs %llu, never fenced %llu",
+        red ? RED : "", (unsigned long long)df, (s.queued - p.queued) / n, (s.flushes - p.flushes) / n, (s.submits - p.submits) / n,
+        s.submits > p.submits ? (double)(s.submit_bufs - p.submit_bufs) / (double)(s.submits - p.submits) : 0.0, (s.early_flushes - p.early_flushes) / n,
+        (s.ring_waits - p.ring_waits) / n, (s.ring_wait_ns - p.ring_wait_ns) / n / 1e6, (s.waits - p.waits) / n, (s.wait_ns - p.wait_ns) / n / 1e6,
+        (unsigned long long)(s.wait_timeouts - p.wait_timeouts), (s.gates - p.gates) / n, (unsigned long long)(s.gate_opens_poke - p.gate_opens_poke),
+        (unsigned long long)(s.gate_forced - p.gate_forced), (s.prologues - p.prologues) / n, s.prologues > p.prologues ? (double)(s.prologue_cmds - p.prologue_cmds) / (double)(s.prologues - p.prologues) : 0.0,
+        (unsigned long long)(s.presents - p.presents), (unsigned long long)(s.present_fail - p.present_fail), (unsigned long long)(s.begin_fail - p.begin_fail),
+        (unsigned long long)(s.end_fail - p.end_fail), (unsigned long long)(s.submit_fail - p.submit_fail), (unsigned long long)(s.fence_timeouts - p.fence_timeouts),
+        (unsigned long long)s.max_list, (unsigned long long)(other - pother), (unsigned long long)(so - psub_other), (unsigned long long)atomic_load(&c_wait_hle),
+        (unsigned long long)atomic_load(&c_wait_never));
+    p = s; pf = f; pother = other; psub_other = so;
+}
+#endif
