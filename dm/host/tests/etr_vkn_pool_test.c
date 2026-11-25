@@ -328,6 +328,33 @@ static void run_placed_off(void) {   // DM_VK_NATIVE_POOL_PLACE=0: the old place
     destroy(id, 0); CHECK(g_foreign_frees == 0);
     CHECK(mk_errors == 0);
 }
+// [pool fix 2, bisect] DM_VK_NATIVE_POOL_LEND=0: our pool made, nothing lent (borrow 0); DM_VK_NATIVE_POOL_HOOKONLY=1: our path on the engine's storage
+static void run_nolend(void) {
+    setenv("DM_VK_NATIVE", "2", 1); unsetenv("DM_VK_NATIVE_POOL"); unsetenv("DM_VK_NATIVE_POOL_TYPES"); unsetenv("DM_VK_NATIVE_POOL_PLACE"); setenv("DM_VK_NATIVE_POOL_LEND", "0", 1);
+    dm_vk_map_placed = 0; mk_placed_ext = 0;
+    fake_main(1); boot();
+    const uint32_t id = etr_vkn_pool_create_hook(0x2000, 0, 2); vkn_pool *vp = etr_vkn_pool_by_id(id);
+    CHECK(vp && !vp->wrapped); if (!vp) return;
+    VkDeviceMemory mem; uint64_t mo; uint32_t mt; CHECK(vkn_pool_borrow(vp->cpu, 16, &mem, &mo, &mt) == 0);
+    destroy(id, 0); CHECK(g_foreign_frees == 0); vkn_pool_collect(1);
+    CHECK(mk_errors == 0);
+}
+static void run_hookonly(void) {
+    setenv("DM_VK_NATIVE", "2", 1); unsetenv("DM_VK_NATIVE_POOL"); unsetenv("DM_VK_NATIVE_POOL_TYPES"); unsetenv("DM_VK_NATIVE_POOL_LEND"); setenv("DM_VK_NATIVE_POOL_HOOKONLY", "1", 1);
+    dm_vk_map_placed = 0; mk_placed_ext = 0;
+    fake_main(1); boot();
+    const uint64_t mem0 = mk_live(MK_MEMORY); const int blk0 = g_nblk, ef0 = g_engine_frees;
+    const int32_t head0 = AT(int32_t, G_FREE_HEAD);
+    const uint32_t id = etr_vkn_pool_create_hook(0x3001, 0x1000, 2);
+    CHECK(id == (uint32_t)head0); CHECK(*(uint16_t *)(g_ents + (uint64_t)id * 16) == 0);
+    fpool *o = obj_of(id);
+    CHECK(o && o->size == 0x4000 && o->flags == 0x22); CHECK(etr_vkn_pool_by_id(id) == NULL); CHECK(g_nblk == blk0 + 2); CHECK(mk_live(MK_MEMORY) == mem0);
+    if (o) { o->mem[0] = 1; CHECK(vkn_pool_find(o->mem, 1) == NULL); }
+    destroy(id, 0);
+    CHECK(g_foreign_frees == 0); CHECK(g_engine_frees == ef0 + 2); CHECK(AT(int32_t, G_FREE_HEAD) == (int32_t)id);
+    etr_vkn_pool_census();
+    CHECK(mk_errors == 0);
+}
 static void run_wc(void) {   // =2 on such a set: nothing shared, nothing patched, the wrappers still in
     mali_types(); setenv("DM_VK_NATIVE", "2", 1); unsetenv("DM_VK_NATIVE_POOL"); unsetenv("DM_VK_NATIVE_POOL_TYPES"); unsetenv("DM_VK_NATIVE_POOL_SHARE");
     fake_main(1); boot();
@@ -415,6 +442,9 @@ int main(void) {
     CHECK(strstr(out, "at the engine's address 2 (live 0, given back 2, refused 0, room != size 0)") != NULL);
     CHECK(run(run_placed_off, "run_placed_off", out, sizeof out) == 0); CHECK(strstr(out, "DM_VK_NATIVE_POOL_PLACE=0: off: our memory mapped anywhere") != NULL);
     CHECK(strstr(out, "MISMATCH") == NULL);
+    CHECK(run(run_nolend, "run_nolend", out, sizeof out) == 0); CHECK(strstr(out, "BISECT DM_VK_NATIVE_POOL_LEND=0") != NULL);
+    CHECK(run(run_hookonly, "run_hookonly", out, sizeof out) == 0); CHECK(strstr(out, "DM_VK_NATIVE_POOL_HOOKONLY=1: our creator path on the engine's storage") != NULL);
+    CHECK(strstr(out, "bisect: hook-only 1, not lent 0") != NULL);
     CHECK(run(run_off, "run_off", out, sizeof out) == 0); CHECK(strstr(out, "DM_VK_NATIVE_POOL=0: route B pools off") != NULL);
     CHECK(run(run_junk, "run_junk", out, sizeof out) == 0); CHECK(strstr(out, RED "[vkn] DM_VK_NATIVE_POOL=yes") != NULL);
     CHECK(run(run_build, "run_build", out, sizeof out) == 0); CHECK(strstr(out, "not the expected build, nothing patched") != NULL);

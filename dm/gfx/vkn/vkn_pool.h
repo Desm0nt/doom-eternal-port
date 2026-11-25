@@ -90,6 +90,8 @@ void vkn_pool_flush(const vkn_pool *p, uint64_t off, uint64_t n);
 // pools, one reference taken (the memory outlives it), *mem / *mem_off (offset of cpu in mem) / *mtype set. 0 = not ours.
 int vkn_pool_borrow(const void *cpu, uint64_t n, VkDeviceMemory *mem, uint64_t *mem_off, uint32_t *mtype);
 void vkn_pool_unborrow(VkDeviceMemory mem);
+// [pool fix 2, bisect] lend = 0: vkn_pool_borrow answers 0 for every pool (the other renderer maps / copies the range as foreign memory). Default 1.
+void vkn_pool_set_lend(int on);
 int vkn_pool_count(void);   // live pools (wrapped included); cheap
 
 typedef struct vkn_pool_stats {

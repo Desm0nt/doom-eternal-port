@@ -60,6 +60,15 @@
 // [pool fix 2] At the first census (the game running, fault hooks in place) a dirty-tracker self-test runs once on our pool memory and on
 // anonymous memory: protect, then a direct write, a read-then-write, a libc memcpy, a first touch after the protect, an untouched block;
 // one line says which writes the tracker saw (the old path re-uploads textures only for pages it saw written).
+// [pool fix 2, bisect 26.11] fast21 (placed, self-test 63 / 63) still drew the squares, pixel-identical. Two switches, default off:
+//   DM_VK_NATIVE_POOL_LEND=0      the old path does not adopt our memory: vkn_pool_borrow answers 0, so its zero-copy imports an AHardwareBuffer,
+//                                 copies the pool's bytes and maps it over the range (MAP_FIXED, as for the engine's pools); our VkDeviceMemory
+//                                 stays orphaned under it (=2: nobody of ours draws from it); the storage free takes the range back as before
+//                                 (placed: reserve + private pages; else the memory is freed later, the address was ours). Verify: the chunk
+//                                 there is "foreign" by design (counted, no red line).
+//   DM_VK_NATIVE_POOL_HOOKONLY=1  the whole replacement path (free-list pop, builder through the game's slots, Initialize under t_creating,
+//                                 registry, record) on the engine allocator's storage (as 0x338cefc takes it): no Vulkan memory, nothing to
+//                                 borrow; the old path maps it as an engine pool, the storage free goes to the engine.
 // Other switches: DM_VK_NATIVE_POOL_CACHED (0 / 1: stream pools write-combined / cached, default by family, DM_GFX_SIM_GPU counts),
 // DM_VK_NATIVE_POOL_SELFTEST (2 CPU + GPU at boot, default; 1 CPU only; 0 none), DM_VK_NATIVE_POOL_TYPES (mask of pool types taken),
 // DM_VK_NATIVE_POOL_SHARE (=2 only: 0 default as above, 1 share every taken use whatever its memory).
@@ -106,6 +115,7 @@ int etr_vkn_pool_use_of_flags(uint32_t f) {
 
 static uint8_t *g_base; static int g_level, g_installed; static uint32_t g_types = 0xf;
 static int g_place;   // [pool fix 2] DM_VK_NATIVE_POOL_PLACE and the device / vkn_pool allow it
+static int g_lend = 1, g_hookonly;   // [pool fix 2, bisect] DM_VK_NATIVE_POOL_LEND, DM_VK_NATIVE_POOL_HOOKONLY
 static int g_use[8] = {-1, -1, -1, -1, -1, -1, -1, -1};   // use of each pool type (install)
 static uint32_t g_use_off, g_taken;                        // uses kept on the engine's memory at =2; the types the hook takes
 static uint32_t (*g_orig)(uint64_t, uint32_t, int32_t);
@@ -170,7 +180,8 @@ vkn_pool *etr_vkn_pool_by_id(uint32_t id) {
 // ---- counters ----
 static _Atomic uint64_t c_ours, c_orig, c_refused, c_storage_frees, c_engine_frees, c_unknown_phys, c_vmap_refused, c_vmap_reqs, c_flush_ours;
 static _Atomic uint64_t c_vchecks, c_vmis, c_adopted, c_copypath, c_by_type[8];
-static _Atomic uint64_t c_placed, c_place_refused, c_place_size;   // [pool fix 2] pools at the engine's address / placement refused (old placement) / room != size
+static _Atomic uint64_t c_placed, c_place_refused, c_place_size;
+static _Atomic uint64_t c_hookonly, c_not_lent;   // [pool fix 2, bisect] pools made on the engine's storage by the hook / verify: our pool under a foreign chunk (LEND=0)   // [pool fix 2] pools at the engine's address / placement refused (old placement) / room != size
 static void vmis(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void vmis(const char *fmt, ...) {
     const uint64_t n = atomic_fetch_add(&c_vmis, 1);
@@ -202,6 +213,29 @@ uint32_t etr_vkn_pool_create_hook(uint64_t size, uint32_t align, int32_t type) {
     *head = next; *(uint16_t *)ent = 0;   // as 0x338cf3c..0x338cf44
     const uint64_t sz = (size + 0xfff) & ~0xfffull;
     const char *why = NULL;
+    if (g_hookonly) {   // [pool fix 2, bisect] DM_VK_NATIVE_POOL_HOOKONLY=1: our path, the engine allocator's storage (0x338cf64..0x338cf88), then the object
+        void *st = eng_alloc(sz, (align + 0xfffu) & ~0xfffu, 0), *ob = st ? eng_alloc(0x100, 0x10, -1) : NULL;
+        if (!st || !ob) { if (st) eng_free(st); *(uint16_t *)ent = low; *(int32_t *)ent = next; *head = id; return original(size, align, type); }
+        uint8_t hb[128] __attribute__((aligned(16)));
+        const uint32_t hf = type_flags(type);
+        ((fn_b)SLOT(S_SETDEFAULTS))(hb);
+        ((fn_bp)SLOT(S_SETDEVICE))(hb, *(void **)(g_base + G_DEVICE));
+        ((fn_bi)SLOT(S_SETFLAGS))(hb, (int)hf);
+        ((fn_bps)SLOT(S_SETSTORAGE))(hb, st, (size_t)sz);
+        t_creating = ob;
+        const uint8_t hok = ((fn_init)SLOT(S_INIT))(ob, hb);
+        t_creating = NULL;
+        if (!hok) { eng_free(ob); eng_free(st); *(uint16_t *)ent = low; *(int32_t *)ent = next; *head = id; return original(size, align, type); }
+        *(void **)(g_base + G_REG + (uint64_t)(id & 0xffff) * 8) = ob;
+        pthread_mutex_lock(&g_rec_mu);
+        prec *hr = rec_put(ob);
+        if (hr) { hr->vp = NULL; hr->id = (uint32_t)id; hr->type = (int8_t)type; hr->ours = 0; hr->flags = hf; g_id_obj[id] = ob; }   // (ours 0: Finalize drops the record)
+        pthread_mutex_unlock(&g_rec_mu);
+        const uint64_t hn = atomic_fetch_add(&c_hookonly, 1);
+        if (hn < 16) LOG("[vkn] pool #%d type %d %.2f MB align %#x: DM_VK_NATIVE_POOL_HOOKONLY=1: our creator path on the engine's storage %p, caller main+%#llx", id, type,
+                         sz / 1048576.0, align, st, (unsigned long long)(etr_vkn_caller() - (uint64_t)(uintptr_t)g_base));
+        return (uint32_t)id;
+    }
     vkn_pool *vp = NULL;
     if (g_place) {   // [pool fix 2] at the engine's own storage address
         const char *pw = NULL;
@@ -251,6 +285,7 @@ uint32_t etr_vkn_pool_create_hook(uint64_t size, uint32_t align, int32_t type) {
             vmis("pool #%d: HLE address %#llx map %p size %#llx flags %#x, ours %p size %#llx flags %#x", id, (unsigned long long)a, m, (unsigned long long)sz2, f, (void *)vp->cpu, (unsigned long long)sz, flags);
         VkDeviceMemory zm = VK_NULL_HANDLE; const int z = xbg_zc_probe ? xbg_zc_probe(vp->cpu, 1, &zm) : -1;
         if (z == 1 && zm == vp->mem) atomic_fetch_add(&c_adopted, 1);
+        else if (z == 1 && !g_lend) atomic_fetch_add(&c_not_lent, 1);   // [bisect] DM_VK_NATIVE_POOL_LEND=0: the old path's own chunk there, by design
         else if (z == 1) vmis("pool #%d at %p: the translator's zero-copy chunk there is memory %#llx, not ours %#llx (mapped over our pool)", id, (void *)vp->cpu, (unsigned long long)(uintptr_t)zm, (unsigned long long)(uintptr_t)vp->mem);
         else atomic_fetch_add(&c_copypath, 1);
     }
@@ -409,6 +444,10 @@ void etr_vkn_pool_install(uint8_t *base, uint64_t size, uint64_t text_end) {
     if (cfg.cached > 1) cfg.cached = 1;
     if (vkn_pool_init(&cfg)) { LOG(RED "[vkn] pools: no usable memory type: pools off"); g_level = 0; return; }
     g_place = vkn_pool_placed_on();   // [pool fix 2]
+    g_lend = env_int("DM_VK_NATIVE_POOL_LEND", 1) > 0; vkn_pool_set_lend(g_lend);   // [pool fix 2, bisect]
+    g_hookonly = env_int("DM_VK_NATIVE_POOL_HOOKONLY", 0) > 0;
+    if (!g_lend || g_hookonly) LOG("[vkn] pools: BISECT %s%s", !g_lend ? "DM_VK_NATIVE_POOL_LEND=0: the old path does not adopt our memory (its own AHB chunks over our pools) " : "",
+                                   g_hookonly ? "DM_VK_NATIVE_POOL_HOOKONLY=1: our creator path on the engine allocator's storage (no Vulkan memory)" : "");
     LOG("[vkn] pools: DM_VK_NATIVE_POOL_PLACE=%d: %s", env_int("DM_VK_NATIVE_POOL_PLACE", 1),
         g_place ? "pools we take go at the address the engine's allocator gives them (the old path sees a POOL=0 run's addresses)" :
         !(&dm_vk_map_placed && dm_vk_map_placed > 0) ? "the device has no VK_EXT_map_memory_placed: our memory mapped anywhere (the old placement)" :
@@ -484,13 +523,14 @@ void etr_vkn_pool_census(void) {
     vkn_pool_collect(0);
     vkn_pool_stats s; vkn_pool_stats_get(&s);
     static uint64_t last;
-    const uint64_t key = s.created * 31 + s.freed * 7 + s.wrapped * 3 + s.vpages_mapped + s.vpages_unmapped + atomic_load(&c_vmis) * 1000003 + s.borrows + atomic_load(&c_refused) + s.unplaced * 131;
+    const uint64_t key = s.created * 31 + s.freed * 7 + s.wrapped * 3 + s.vpages_mapped + s.vpages_unmapped + atomic_load(&c_vmis) * 1000003 + s.borrows + atomic_load(&c_refused) + s.unplaced * 131 +
+                         atomic_load(&c_hookonly) * 17 + atomic_load(&c_not_lent) * 19;
     if (key == last) return;
     last = key;
     LOG("[vkn] pools: ours %llu live (%.0f MB: readback %llu, signalled %llu, stream %llu, device %llu; made %llu, refused %llu, freed %llu, pending %llu; allocations %llu), "
         "engine-own %llu (%.0f MB, original path %llu), translator borrows %llu live (adopted %llu, copy path %llu), storage frees ours %llu / engine %llu, "
         "virtual %llu (pages live %llu, mapped %llu, unmapped %llu, requests %llu, refused %llu, unknown physical %llu), flushes %llu of %llu signals; verify %llu checks, %llu mismatches; types taken %#x; "
-        "at the engine's address %llu (live %llu, given back %llu, refused %llu, room != size %llu)",
+        "at the engine's address %llu (live %llu, given back %llu, refused %llu, room != size %llu); bisect: hook-only %llu, not lent %llu",
         (unsigned long long)(s.live[0] + s.live[1] + s.live[2] + s.live[3]), (s.bytes[0] + s.bytes[1] + s.bytes[2] + s.bytes[3]) / 1048576.0,
         (unsigned long long)s.live[0], (unsigned long long)s.live[1], (unsigned long long)s.live[2], (unsigned long long)s.live[3], (unsigned long long)s.created,
         (unsigned long long)s.refused, (unsigned long long)s.freed, (unsigned long long)s.pending, (unsigned long long)s.allocs, (unsigned long long)s.wrapped, s.wrapped_bytes / 1048576.0,
@@ -499,6 +539,6 @@ void etr_vkn_pool_census(void) {
         (unsigned long long)s.vpages_mapped, (unsigned long long)s.vpages_unmapped, (unsigned long long)atomic_load(&c_vmap_reqs), (unsigned long long)s.vmap_refused,
         (unsigned long long)atomic_load(&c_unknown_phys), (unsigned long long)s.flushes, (unsigned long long)atomic_load(&c_flush_ours), (unsigned long long)atomic_load(&c_vchecks),
         (unsigned long long)atomic_load(&c_vmis), g_taken, (unsigned long long)atomic_load(&c_placed), (unsigned long long)s.placed_live, (unsigned long long)s.unplaced,
-        (unsigned long long)atomic_load(&c_place_refused), (unsigned long long)atomic_load(&c_place_size));
+        (unsigned long long)atomic_load(&c_place_refused), (unsigned long long)atomic_load(&c_place_size), (unsigned long long)atomic_load(&c_hookonly), (unsigned long long)atomic_load(&c_not_lent));
 }
 #endif

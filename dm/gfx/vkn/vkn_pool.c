@@ -449,8 +449,11 @@ void vkn_pool_flush(const vkn_pool *p, uint64_t off, uint64_t n) {
     vkFlushMappedMemoryRanges(d->dev, 1, &r);
     ADD(flushes, 1);
 }
+static int g_lend = 1;   // [pool fix 2, bisect] vkn_pool_set_lend
+void vkn_pool_set_lend(int on) { __atomic_store_n(&g_lend, on ? 1 : 0, __ATOMIC_RELAXED); }
 int vkn_pool_borrow(const void *cpu, uint64_t n, VkDeviceMemory *mem, uint64_t *mem_off, uint32_t *mtype) {
     if (!__atomic_load_n(&g_nlive, __ATOMIC_RELAXED)) return 0;   // (mode 0: nothing of ours exists)
+    if (!__atomic_load_n(&g_lend, __ATOMIC_RELAXED)) return 0;    // [pool fix 2, bisect] DM_VK_NATIVE_POOL_LEND=0
     pthread_mutex_lock(&g_mu);
     vkn_pool *p = find_in(__atomic_load_n(&g_snap, __ATOMIC_SEQ_CST), cpu, n);   // (under g_mu: nothing is freed meanwhile)
     const int ok = p && !p->wrapped && !p->released;
