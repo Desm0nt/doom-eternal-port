@@ -2613,6 +2613,12 @@ NVN(nvnCommandBufferFenceSync, void, NVNcommandBuffer *c, NVNsync *s, NVNsyncCon
     *REC(c, OP_X_FENCE_SYNC, sync_t *) = (sync_t *)s;
     ((sync_t *)s)->fenced = 1; ((sync_t *)s)->fence = x_fence() + 1; atomic_store(&g_fs_seen, 1);
 }
+// [ETERNAL route B 2.2] DM_VK_NATIVE_PIPECHECK=2 at DM_VK_NATIVE=2 (dm/host/hle_etr_vkn_state.c, gfx/vulkan/engine/xbg_pipecheck.h): a tag record
+// in front of the next draw - OP_X_FENCE_SYNC with a NULL sync (fs_scan and the replay skip it as a fence) and the tag. Called on the recording
+// thread, inside route B's note of that draw (before this file records the draw). Never called otherwise.
+void nvn_hle_pipecheck_tag(NVNcommandBuffer *c, uint64_t tag) {
+    uint8_t *q = rec(c, OP_X_FENCE_SYNC, 16); memcpy(q + 8, &tag, 8);   // q[0..7] = 0: no sync
+}
 static void fs_scan(const uint8_t *pc, uint64_t fence, int depth) {
     if (!pc || depth > 16) return;
     for (unsigned guard = 0; guard < 4000000; guard++) {

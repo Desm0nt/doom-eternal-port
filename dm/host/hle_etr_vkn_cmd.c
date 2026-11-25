@@ -32,6 +32,7 @@
 #include "../gfx/vkn/vkn_mt.h"
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_stack.h"
+#include "hle_etr_vkn_state.h"   // [2.2] the draw / program / begin notes (DM_VK_NATIVE_PIPECHECK)
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -70,7 +71,7 @@ enum { TAG_COMP = 0, TAG_DRAWW = NCOMP, TAG_DRAW_RAW = NCOMP + NDRAWW, TAG_COMP_
 static char g_tag_name[NTAG][48]; static const char *g_tag_ptr[NTAG];
 static char g_kind_name[NK][48]; static const char *g_kind_ptr[NK]; static uint8_t g_kind_fl[NK];
 static uint8_t g_site_tag[NSITE];   // tag of the site (0xff = none)
-static int K_INIT = -1, K_BEGIN = -1, K_END = -1, K_SUBMIT = -1, K_DISP = -1, K_DISPI = -1, K_DRAW = -1, K_DRAWI = -1;
+static int K_INIT = -1, K_BEGIN = -1, K_END = -1, K_SUBMIT = -1, K_DISP = -1, K_DISPI = -1, K_DRAW = -1, K_DRAWI = -1, K_BINDPROG = -1;
 
 // ---- the HLE NVN slots (gfx/nvn/hle_nvn.c; the thunk addresses them by i*16: the layout is fixed) ----
 typedef struct { _Atomic uint64_t cnt; void *fn; } etr_nvn_slot;
@@ -164,6 +165,11 @@ static inline void *cmd_note(uint64_t slot, uint64_t a0, uint64_t a1, uint64_t a
     vkn_mt_count(t->mt, k, ctx);
     if ((int)k == K_END && ctx < CTX_N) { vkn_mt_end(ctx); t->last_end1 = ctx + 1; }
     if ((int)k == K_SUBMIT && ctx < CTX_N) { vkn_mt_submit(ctx); t->last_end1 = 0; }
+    if (__builtin_expect(etr_vkn_state_watch, 0) && ctx < CTX_N) {   // [2.2] hle_etr_vkn_state.c: the pipeline of every draw (PIPECHECK)
+        if ((int)k == K_DRAW || (int)k == K_DRAWI) etr_vkn_state_note(ETR_ST_NOTE_DRAW, ctx, a0, a1);
+        else if ((int)k == K_BINDPROG && (a2 & 0x1f)) etr_vkn_state_note(ETR_ST_NOTE_PROG, ctx, a0, a1);   // (graphics stages; a compute bind keeps them)
+        else if ((int)k == K_BEGIN) etr_vkn_state_note(ETR_ST_NOTE_BEGIN, ctx, a0, a1);
+    }
     // the engine function: the return address against the site table
     const uint64_t off = ra - (uint64_t)(uintptr_t)g_base;
     if (ra < (uint64_t)(uintptr_t)g_base || off >= g_size) {
@@ -323,7 +329,7 @@ int etr_vkn_cmd_install(const void *main_base, uint64_t main_size) {
     }
     K_INIT = kind_of("nvnCommandBufferInitialize"); K_BEGIN = kind_of("nvnCommandBufferBeginRecording"); K_END = kind_of("nvnCommandBufferEndRecording");
     K_SUBMIT = kind_of("nvnQueueSubmitCommands"); K_DISP = kind_of("nvnCommandBufferDispatchCompute"); K_DISPI = kind_of("nvnCommandBufferDispatchComputeIndirect");
-    K_DRAW = kind_of("nvnCommandBufferDrawElements"); K_DRAWI = kind_of("nvnCommandBufferDrawElementsIndirect");
+    K_DRAW = kind_of("nvnCommandBufferDrawElements"); K_DRAWI = kind_of("nvnCommandBufferDrawElementsIndirect"); K_BINDPROG = kind_of("nvnCommandBufferBindProgram");   // [2.2]
     if (K_INIT < 0 || K_BEGIN < 0 || K_END < 0 || K_SUBMIT < 0 || K_DISP < 0 || K_DISPI < 0 || K_DRAW < 0 || K_DRAWI < 0) {
         LOG(RED "[vkn] cmd: the site table lacks a begin / end / submit / dispatch / draw entry: regenerate hle_etr_vkn_sites.h; not installed");
         return -1;

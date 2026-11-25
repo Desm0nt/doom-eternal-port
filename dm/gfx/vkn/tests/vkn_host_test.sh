@@ -23,9 +23,10 @@ D="-std=c11 -D_GNU_SOURCE -DDM_GAME_DOOM=1 -DDM_GAME_ETERNAL=1 -DDM_VKN_CORE=1 -
 rc=0
 SRC_MT="dm/gfx/vkn/tests/vkn_mt_test.c dm/gfx/vkn/vkn_mt.c dm/gfx/vkn/vkn_core.c"
 SRC_HEAP="dm/gfx/vkn/tests/vkn_heap_test.c dm/gfx/vkn/vkn_heap.c dm/gfx/vkn/vkn_core.c"   # [1.5]
+SRC_PSO="dm/gfx/vkn/tests/vkn_pso_test.c dm/gfx/vkn/vkn_pso.c dm/gfx/vkn/vkn_core.c"   # [2.2]
 run() {   # test, name, extra flags, environment
     local t=$1 n=$2 f=$3; shift 3
-    local s="$SRC"; [ $t = vkn_pool_test ] && s="$SRC_POOL"; [ $t = vkn_mt_test ] && s="$SRC_MT"; [ $t = vkn_heap_test ] && s="$SRC_HEAP"
+    local s="$SRC"; [ $t = vkn_pool_test ] && s="$SRC_POOL"; [ $t = vkn_mt_test ] && s="$SRC_MT"; [ $t = vkn_heap_test ] && s="$SRC_HEAP"; [ $t = vkn_pso_test ] && s="$SRC_PSO"
     if ! gcc $D $f -o $B/${t}_$n $s -lpthread -lm > $B/build_${t}_$n.txt 2>&1; then echo "$t [$n]: BUILD FAILED"; cat $B/build_${t}_$n.txt | head -30; rc=2; return; fi
     grep -i "warning" $B/build_${t}_$n.txt | head -10
     env "$@" $B/${t}_$n > $B/out_${t}_$n.txt 2>&1; local r=$?
@@ -33,7 +34,7 @@ run() {   # test, name, extra flags, environment
     [ $t = vkn_mt_test ] && grep -E "^(race|cost):" $B/out_${t}_$n.txt
     if [ $r -ne 0 ]; then rc=1; grep -E "^FAIL|ERROR|WARNING: ThreadSanitizer|runtime error|MOCK ERROR|mock error" $B/out_${t}_$n.txt | head -20; fi
 }
-for t in vkn_core_test vkn_pool_test vkn_mt_test vkn_heap_test; do
+for t in vkn_core_test vkn_pool_test vkn_mt_test vkn_heap_test vkn_pso_test; do
     run $t plain "-O1"
     run $t asan "-O1 -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined -DVKN_MT_NO_COST" ASAN_OPTIONS=detect_leaks=0
     run $t tsan "-O1 -fsanitize=thread -DVKN_MT_NO_COST" TSAN_OPTIONS=halt_on_error=1
