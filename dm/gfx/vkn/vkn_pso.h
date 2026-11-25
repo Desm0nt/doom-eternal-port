@@ -84,7 +84,9 @@ typedef struct vkn_pso_key {
     uint8_t prim;         // NVNdrawPrimitive
     uint16_t pass;        // the render pass compatibility id of the pass layer (0 = described by the formats alone)
     uint8_t restart;      // primitive restart on (the caller: SetPrimitiveRestart on and a strip topology; Vulkan 1.1 has it static)
-    uint8_t pad[5];
+    uint8_t variant;      // [хвосты 26.11] 0 = the draw's own stages; 1 = the "в" pre-pass flag writer (package 2.6): the caller's fragment
+                          // module and layout differ (hle_etr_vkn_draw.c) - another pipeline of the same draw state
+    uint8_t pad[4];
 } vkn_pso_key;            // 48 bytes, no padding holes (zero it, then fill)
 _Static_assert(sizeof(vkn_pso_key) == 48, "vkn_pso_key is hashed and compared as bytes");
 // The word part: masked, then normalised - no colour target: blend and write mask bits cleared; no depth target or depth test off:

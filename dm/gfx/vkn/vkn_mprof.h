@@ -34,11 +34,13 @@ extern "C" {
 #endif
 
 enum { VKN_MP_CTX = 16, VKN_MP_COLORS = 8 };
+#define VKN_MP_KEY_NOFS 0xffffffffffffffffull   // [хвосты 26.11] pass_key: the pass's first draw has no fragment stage (depth only)
 typedef struct vkn_mprof_cfg {
     int level;                          // 0..3
     uint32_t nctx;                      // contexts (<= VKN_MP_CTX)
     const char *const *ctx_names;       // nctx names (NULL: "ctx<i>")
-    uint64_t (*pass_key)(uint32_t ctx); // the fragment shader key of the pass being begun on ctx (its first draw's program; 0 = unknown)
+    uint64_t (*pass_key)(uint32_t ctx); // the fragment shader key of the pass being begun on ctx (its first draw's program; 0 = unknown,
+                                        // VKN_MP_KEY_NOFS = the program has no fragment stage: printed "none")
     uint32_t canary_steps;              // 0 = 4096 (the old path's DM_GFX_GPUBENCH_CANARY default)
     double canary_ref_us;               // 0 = 238 (the canary at 4096 steps on the Mi 14 Ultra at its top clock)
     uint32_t detail_s;                  // seconds between detailed frames (0 = 10 at level 1, 2 at levels 2 / 3)
@@ -94,6 +96,12 @@ static inline void vkn_mprof_draw_begin(uint32_t ctx) {
 }
 static inline void vkn_mprof_mark(uint32_t ctx, int part) { if (ctx < VKN_MP_CTX && __builtin_expect(vkn_mprof_h[ctx].don != 0, 0)) vkn_mprof_mark_slow(ctx, part); }
 static inline void vkn_mprof_draw_end(uint32_t ctx) { if (ctx < VKN_MP_CTX && __builtin_expect(vkn_mprof_h[ctx].don != 0, 0)) vkn_mprof_end_slow(ctx); }
+// [хвосты 26.11] A part of the COMING draw done in an entry before it (UpdateUniformBuffer -> VKN_MP_D_UBO16): t0 = vkn_mprof_pre_begin(ctx)
+// (non-zero only when the next vkn_mprof_draw_begin of ctx will sample), then vkn_mprof_pre_end(ctx, part, t0) adds the time to that part.
+uint64_t vkn_mprof_pre_slow(uint32_t ctx);
+void vkn_mprof_pre_end_slow(uint32_t ctx, int part, uint64_t t0);
+static inline uint64_t vkn_mprof_pre_begin(uint32_t ctx) { return ctx < VKN_MP_CTX && __builtin_expect(vkn_mprof_h[ctx].dleft == 1, 0) ? vkn_mprof_pre_slow(ctx) : 0; }
+static inline void vkn_mprof_pre_end(uint32_t ctx, int part, uint64_t t0) { if (__builtin_expect(t0 != 0, 0)) vkn_mprof_pre_end_slow(ctx, part, t0); }
 
 // ---- frames and lines ----
 void vkn_mprof_frame_end(uint64_t frame);   // the present of frame `frame` (1-based count of presents)
@@ -117,6 +125,7 @@ void vkn_mprof_pass_mb(const vkn_mprof_pass *p, double *load_mb, double *store_m
 typedef struct vkn_mprof_stats {
     uint64_t recs, passes, draws, dispatches, ts_recs, ts_unready, ts_bad, ts_lost, detail_frames, detail_segs, detail_over, canaries, canary_fail;
     uint64_t frames_gpu, dumps_written, dump_images;
+    uint64_t dsamples, dpart_n[VKN_MP_DPARTS];   // [хвосты 26.11] sampled draws, timed steps per part (all contexts, since start)
     double last_canary_us, best_canary_us, last_gpu_ms;
 } vkn_mprof_stats;
 void vkn_mprof_stats_get(vkn_mprof_stats *s);

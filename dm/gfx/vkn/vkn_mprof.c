@@ -425,6 +425,14 @@ void vkn_mprof_mark_slow(uint32_t ctx, int part) {
     atomic_fetch_add_explicit(&t_acc[thread_slot()][part], d, RLX);
 }
 void vkn_mprof_end_slow(uint32_t ctx) { vkn_mprof_mark_slow(ctx, VKN_MP_D_TAIL); vkn_mprof_h[ctx].don = 0; }
+uint64_t vkn_mprof_pre_slow(uint32_t ctx) { (void)ctx; return g.level >= 3 ? now() : 0; }   // [хвосты 26.11]
+void vkn_mprof_pre_end_slow(uint32_t ctx, int part, uint64_t t0) {
+    if (ctx >= VKN_MP_CTX) return;
+    if ((unsigned)part >= VKN_MP_DPARTS) part = VKN_MP_D_TAIL;
+    const uint64_t d = now() - t0;
+    atomic_fetch_add_explicit(&g_c[ctx].dacc[part], d, RLX); atomic_fetch_add_explicit(&g_c[ctx].dcnt[part], 1, RLX);
+    atomic_fetch_add_explicit(&t_acc[thread_slot()][part], d, RLX);
+}
 
 // ---- lines ----
 static const char *const k_dpart[VKN_MP_DPARTS] = {"state+pipeline", "set0", "heap set", "ubo16", "vb/ib", "visibility", "pass", "vkCmdDraw", "tail"};
@@ -432,7 +440,7 @@ static void kind_name(const kind *k, char *b, size_t n) {
     char f0[16], fd[16];
     if (k->kind == SEG_COMP) { snprintf(b, n, "%s compute cs=%016llx", g.names[k->ctx], (unsigned long long)k->key); return; }
     const char *a = vkn_mprof_fmt_name((VkFormat)k->fmt0, f0), *dd = vkn_mprof_fmt_name((VkFormat)k->dfmt, fd);
-    char fs[24]; if (k->key) snprintf(fs, sizeof fs, "%016llx", (unsigned long long)k->key); else snprintf(fs, sizeof fs, "?");
+    char fs[24]; if (k->key == VKN_MP_KEY_NOFS) snprintf(fs, sizeof fs, "none"); else if (k->key) snprintf(fs, sizeof fs, "%016llx", (unsigned long long)k->key); else snprintf(fs, sizeof fs, "?");
     if (k->ncolor > 1) snprintf(b, n, "%s pass fs=%s %s(+%u)%s%s %ux%u%s", g.names[k->ctx], fs, a, k->ncolor - 1, k->dfmt ? " +" : "", k->dfmt ? dd : "", k->w, k->h, k->samples > 1 ? " msaa" : "");
     else if (k->ncolor == 1 && k->fmt0) snprintf(b, n, "%s pass fs=%s %s%s%s %ux%u%s", g.names[k->ctx], fs, a, k->dfmt ? " +" : "", k->dfmt ? dd : "", k->w, k->h, k->samples > 1 ? " msaa" : "");
     else snprintf(b, n, "%s pass fs=%s depth-only %s %ux%u%s", g.names[k->ctx], fs, dd, k->w, k->h, k->samples > 1 ? " msaa" : "");
@@ -568,6 +576,7 @@ void vkn_mprof_stats_get(vkn_mprof_stats *s) {
     s->ts_unready = atomic_load(&c_unready); s->ts_bad = atomic_load(&c_bad); s->ts_lost = atomic_load(&c_lost); s->detail_frames = atomic_load(&c_detail);
     s->detail_segs = atomic_load(&c_segs); s->detail_over = atomic_load(&c_over); s->canaries = atomic_load(&c_canary); s->canary_fail = atomic_load(&c_canary_fail);
     s->frames_gpu = atomic_load(&c_frames_gpu);
+    for (uint32_t i = 0; g_c && i < VKN_MP_CTX; i++) { s->dsamples += atomic_load(&g_c[i].dsamples); for (int k = 0; k < VKN_MP_DPARTS; k++) s->dpart_n[k] += atomic_load(&g_c[i].dcnt[k]); }   // [хвосты 26.11]
     pthread_mutex_lock(&g.mu); s->last_canary_us = g.canary_last_us; s->best_canary_us = g.canary_best_us; s->last_gpu_ms = g.last_gpu_ms; pthread_mutex_unlock(&g.mu);
 }
 #endif

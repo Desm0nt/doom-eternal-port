@@ -149,6 +149,7 @@ typedef struct st_raw {   // the inputs of a draw's pipeline, as bytes (zeroed b
     uint32_t attr[16];
     uint64_t stream[9];
     uint64_t restart;
+    uint64_t variant;   // [хвосты 26.11] etr_vkn_state_bind.variant (0 in mode 2)
 } st_raw;
 typedef struct st_dyn { float vp[4], dr[2], bias[3], lw; int32_t sc[4]; uint32_t cmp[2], wr[2], ref[2]; uint32_t ever; } st_dyn;   // ever: [2.3] D_VP / D_SC once set
 enum { D_VP = 1, D_SC = 2, D_CMP = 4, D_WR = 8, D_REF = 16, D_BIAS = 32, D_LW = 64, D_ALL = 127 };
@@ -458,7 +459,7 @@ static void key_of(const st_raw *r, vkn_pso_key *k, uint16_t pass) {
     for (uint32_t i = 0; i < r->nrt; i++) k->fmt[i] = r->rt[i] ? (uint16_t)((const tex_t *)(uintptr_t)r->rt[i])->d.format : 0;
     k->depth_fmt = r->depth ? (uint16_t)((const tex_t *)(uintptr_t)r->depth)->d.format : 0;
     k->word = vkn_pso_key_word(r->word, r->nrt, vkn_pso_depth_aspects(k->depth_fmt));
-    k->prog = r->prog; k->prim = (uint8_t)r->prim; k->restart = (uint8_t)r->restart; k->pass = pass;
+    k->prog = r->prog; k->prim = (uint8_t)r->prim; k->restart = (uint8_t)r->restart; k->pass = pass; k->variant = (uint8_t)r->variant;
     vkn_pso_vtx v; memset(&v, 0, sizeof v);
     v.nattr = (uint8_t)r->nattr; v.nstream = (uint8_t)r->nstream;
     for (uint32_t i = 0; i < r->nattr; i++) { va_st a; memcpy(&a, &r->attr[i], 4); v.a[i].fmt = (uint16_t)a.fmt; v.a[i].stream = (uint8_t)a.stream; v.a[i].offset = a.offset; }
@@ -467,10 +468,11 @@ static void key_of(const st_raw *r, vkn_pso_key *k, uint16_t pass) {
 }
 // One draw of context idx (both modes): the raw inputs, the key on a change, the counters. 1 = the key differs from the last one
 // bound in this command buffer (a bind).
-static int st_draw_key(int idx, const uint8_t *c, uint64_t cb, uint32_t prim, uint64_t restart, uint16_t pass, uint64_t prog_id) {
+static int st_draw_key(int idx, const uint8_t *c, uint64_t cb, uint32_t prim, uint64_t restart, uint16_t pass, uint64_t prog_id, uint8_t variant) {
     st_ctx *s = &g_ctx[idx];
     st_raw r; raw_read(s, c, prim, restart, &r);
     if (prog_id) r.prog = prog_id;   // [2.3] the draw's program object (hle_etr_vkn_draw.c)
+    r.variant = variant;             // [хвосты 26.11] the "в" writer variant: its own key
     atomic_fetch_add_explicit(&s->draws, 1, RLX);
     if (s->prog && U64(0x130) && (uint64_t)(uintptr_t)s->prog != U64(0x130) + 0x2b88) atomic_fetch_add_explicit(&s->prog_other, 1, RLX);
     if (!s->raw_ok || memcmp(&r, &s->raw, sizeof r)) {
@@ -586,7 +588,7 @@ static uint64_t draw_on_stack(void *p) {
     const note_arg *a = p;
     const uint8_t *c = (const uint8_t *)(uintptr_t)g_ctxp[a->idx];
     if (!c) return 0;
-    const int bind = st_draw_key((int)a->idx, c, a->cb, a->prim, 0, 0, 0);
+    const int bind = st_draw_key((int)a->idx, c, a->cb, a->prim, 0, 0, 0, 0);
     if (g_pc >= 2 && g_ring) pc_record((int)a->idx, c, a->cb, bind);
     return 0;
 }
@@ -660,7 +662,7 @@ VkPipeline etr_vkn_state_draw(const void *ctx, int i, VkCommandBuffer cb, int pr
     if (i < 0 || i >= CTX_N || !ctx || !b) return VK_NULL_HANDLE;
     st_ctx *s = &g_ctx[i];
     if (s->bound_cb != cb) { s->bound_cb = cb; s->bound = VK_NULL_HANDLE; atomic_fetch_add_explicit(&s->cb_gen, 1, RLX); }
-    st_draw_key(i, ctx, (uint64_t)(uintptr_t)cb, (uint32_t)prim, b->restart, b->pass_compat, b->prog_id);
+    st_draw_key(i, ctx, (uint64_t)(uintptr_t)cb, (uint32_t)prim, b->restart, b->pass_compat, b->prog_id, b->variant);
     vkn_pso_src src; memset(&src, 0, sizeof src);
     src.layout = b->layout; src.pass = b->pass; src.subpass = b->subpass;
 #if ST_HAVE_RPASS

@@ -25,7 +25,7 @@ typedef struct etr_vkn_state_bind {
     uint32_t subpass;
     uint16_t pass_compat;          // its compatibility id (0 = the targets' formats are the identity)
     uint8_t restart;               // primitive restart on for this draw (SetPrimitiveRestart on and a strip)
-    uint8_t pad;
+    uint8_t variant;               // [хвосты 26.11] vkn_pso_key.variant: 1 = the "в" flag writer pipeline (mod / layout are the variant's)
     // [2.3 26.11] the draw's own modules (VS, TCS, TES, GS, FS: rewritten for its set layout, hle_etr_vkn_draw.c) and the vertex inputs
     // they read; NULL = the raw modules of hle_etr_vkn_create.c. prog_id (non-zero) names the program in the key instead of the
     // NVNprogram address (a program object set again / an address reused by a new program is another pipeline).

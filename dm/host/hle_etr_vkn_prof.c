@@ -36,7 +36,13 @@ const char *dm_vk_shader_directory(void) __attribute__((weak));   // android/vul
 
 int etr_vkn_prof_level(void) { return g_level; }
 // the pass being begun on ctx: its first draw's program (bound before the draw opened the pass) -> the fragment stage's key
+// [хвосты 26.11] first the draw that is opening the pass (package 2.3: the program it really draws with - BindProgram or W_VtxLayout's,
+// keys from its bundles; VKN_MP_KEY_NOFS for a vertex-only program); a pass begun outside a draw (a clear) falls back to 2.5's last
+// graphics BindProgram and the module table of hle_etr_vkn_create.c.
+uint64_t etr_vkn_draw_pass_key(int ctx) __attribute__((weak));   // hle_etr_vkn_draw.c
 static uint64_t pass_key(uint32_t ctx) {
+    const uint64_t k = etr_vkn_draw_pass_key ? etr_vkn_draw_pass_key((int)ctx) : 0;
+    if (k) return k;
     const etr_vkn_ops_ctx *s = etr_vkn_ops_state((int)ctx);
     return s && s->gfx_prog ? etr_vkn_create_stage_key(s->gfx_prog, FS_STAGE) : 0;
 }

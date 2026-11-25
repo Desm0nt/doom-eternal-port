@@ -27,7 +27,18 @@
 //   4. the pass (etr_vkn_rec_inside_pass, package 2.4), the pipeline (etr_vkn_state_draw, package 2.2: key from the engine's cache, our
 //      modules and layout), the heap sets once per command buffer, the program set, vertex buffers = pool buffer + offset (binding 15:
 //      zeros for the inputs the layout lacks), the index buffer;
-//   5. visibility (package 2.6, etr_vkn_vis_draw_begin / _end: a weak no-op until it is merged), vkCmdDrawIndexed(Indirect).
+//   5. visibility (package 2.6, etr_vkn_vis_draw_begin / _end), vkCmdDrawIndexed(Indirect).
+// [хвосты 26.11] Scheme "в" (DM_VK_NATIVE_VIS=2 / 3, plan 4.5): before the pipeline, etr_vkn_vis_writer_get asks whether this draw is a
+// counted pre-pass draw; if so and the program has no fragment stage of its own, the draw takes the VARIANT pipeline (key variant 1,
+// package 2.2): its own vertex stages + 2.6's flag fragment module, the layout = the program's sets + the writer's set at the next number
+// (set 3 with the heaps, 1 without), the writer's set bound there with its one dynamic offset; then etr_vkn_vis_writer_done(r, 1). A
+// program with its own fragment stage (alpha test) or a variant that cannot be built: writer_done(r, 0) = "unknown" = visible.
+// Byte indices (NVN_INDEX_TYPE_UNSIGNED_BYTE, direct draws): widened to 16 bits on the CPU into the context's ring at record time, as the
+// old path does (xbg_game.cpp "idx8"; Vulkan 1.1 has no 8-bit index type, VK_KHR_index_type_uint8 is not everywhere); the restart index
+// becomes 0xffff. An indirect draw of byte indices is still dropped (its count is the GPU's; counted).
+// The draw-part probes of package 2.8 (vkn_mprof_draw_begin / _mark / _end, 1 of 64 draws at DM_VK_NATIVE_PROF=3) sit in draw(); the
+// 16 bytes of UpdateUniformBuffer are timed for the draw that follows (vkn_mprof_pre_*). The pass a draw opens is named by the draw's
+// fragment key (etr_vkn_draw_pass_key -> hle_etr_vkn_prof.c).
 // Anything that cannot be written (no program, failed program, no pipeline, no pass, an address in no pool, no set) DROPS the draw,
 // counted by reason, a red line the first time each reason occurs; never a crash.
 //
@@ -37,8 +48,11 @@
 // buffer: lower set numbers than the per-draw set, so binding the program set never disturbs them), set 2 = the program's bindings;
 // the bindless pool arrays (sources 12 / 13) move to the heap sets, binding 0 - and the graphics part of the translator's load chain
 // (hle_etr_vkn_spv.cpp etr_vkn_spv_graphics: lone-lane, early tests, quad derivatives, NaN min / max, constant folds), the set layout
-// (dynamic uniform / storage buffers up to the device's limits, the per-draw blocks first), the pipeline layout. The 3D pool array (9
-// fragment shaders) has no heap of its own yet: those programs fail (counted, red).
+// (dynamic uniform / storage buffers up to the device's limits, the per-draw blocks first), the pipeline layout. [хвосты 26.11] The 3D
+// pool array (9 fragment shaders) goes to the SAME texture heap binding as the 2D one (set 0, binding 0): element i is pool entry i in both,
+// a 3D texture's heap entry holds its 3D view (hle_etr_vkn_tex.c view_of), and Vulkan allows two shader arrays of different image
+// dimensions on one SAMPLED_IMAGE binding (aliasing; each access must meet a descriptor of its own dimension - the engine indexes the 3D
+// array with 3D ids only). DM_VK_NATIVE_POOL3D=0: those programs fail as before (counted, red).
 //
 // The other entries this package answers (wave-1 tail (c): package 2.2's setters reach the game through them):
 //   SetScissor, SetViewport, SetDepthRange, SetStencilValueMask / Mask / Ref, SetPolygonOffsetClamp, SetLineWidth -> etr_vkn_state_*
@@ -49,7 +63,8 @@
 // A command buffer that is not one of the 13 contexts' (no recorder) goes to today's HLE function, as package 2.1's entries do.
 //
 // Switches (read once at install): DM_VK_NATIVE_DRAW (1; 0 = this package off: the entries stay on the HLE, nothing is drawn),
-// DM_VK_NATIVE_COST (0x3f, hle_etr_vkn_draw.h: the "do not bind again" tricks; 0 = everything bound at every draw).
+// DM_VK_NATIVE_COST (0x3f, hle_etr_vkn_draw.h: the "do not bind again" tricks; 0 = everything bound at every draw), [хвосты 26.11]
+// DM_VK_NATIVE_POOL3D (1; 0 = programs with a 3D pool array fail, as at 2.3).
 #ifdef DM_GAME_ETERNAL
 #include "hle.h"
 #include <pthread.h>
@@ -65,11 +80,13 @@
 #include "../gfx/vkn/vkn_heap.h"
 #include "../gfx/vkn/vkn_pool.h"
 #include "../gfx/vkn/vkn_pso.h"
+#include "../gfx/vkn/vkn_mprof.h"
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_rec.h"
 #include "hle_etr_vkn_rec_ops.h"
 #include "hle_etr_vkn_state.h"
 #include "hle_etr_vkn_draw.h"
+#include "hle_etr_vkn_vis.h"
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -78,11 +95,11 @@ const char *dm_vk_shader_directory(void) __attribute__((weak));               //
 size_t etr_vkn_spv_graphics(const uint32_t *w, size_t n, uint32_t stage, uint32_t *applied, uint32_t **out) __attribute__((weak));   // hle_etr_vkn_spv.cpp
 int etr_vkn_spv_report(char *b, size_t n) __attribute__((weak));
 VkImageView etr_vkn_comp_placeholder(void);   // hle_etr_vkn_comp.c: the 1x1 image (GENERAL) for bindings without a resource
-// ---- package 2.6's interface (dm/host/hle_etr_vkn_vis.h; work/wave2-brief.md). Weak no-ops until the merge. ----
-int etr_vkn_vis_draw_begin(etr_vkn_rec *r);
-void etr_vkn_vis_draw_end(etr_vkn_rec *r);
+// ---- package 2.6's interface (dm/host/hle_etr_vkn_vis.h; work/wave2-brief.md). Weak no-ops for a link without it. ----
 __attribute__((weak)) int etr_vkn_vis_draw_begin(etr_vkn_rec *r) { (void)r; return 0; }
 __attribute__((weak)) void etr_vkn_vis_draw_end(etr_vkn_rec *r) { (void)r; }
+__attribute__((weak)) int etr_vkn_vis_writer_get(etr_vkn_rec *r, uint32_t set_index, etr_vkn_vis_writer *w) { (void)r; (void)set_index; (void)w; return 0; }
+__attribute__((weak)) void etr_vkn_vis_writer_done(etr_vkn_rec *r, int written) { (void)r; (void)written; }
 
 enum { CTX_N = 13, CTX_GLOBALS = 0x788ab20, C_NSTREAM = 0x378 };
 enum { S_SUPPORT = 1, S_UNIFORM = 2, S_STORAGE = 3, S_C1 = 4, S_DRIVER0 = 5, S_DRIVER2 = 6, S_TEXTURE = 7, S_IMAGE = 8, S_TEX_UBO = 9, S_IMG_UBO = 10,
@@ -93,7 +110,7 @@ static const VkShaderStageFlagBits k_vkst[5] = {VK_SHADER_STAGE_VERTEX_BIT, VK_S
 typedef struct { uint32_t binding, type, count, bytes, source, slot, sampler_slot, flags; } xbind;   // xbg_game.h xbg_shader_binding
 typedef struct { uint32_t magic, version, stage, binding_count, input_count, c1_bytes, spirv_bytes, reserved; } xhdr;   // xbg_shader_header
 
-static int g_on, g_cost = 0x3f;
+static int g_on, g_cost = 0x3f, g_pool3d = 1;
 static const uint8_t *g_base;
 int etr_vkn_draw_cost(void) { return g_cost; }
 
@@ -105,6 +122,7 @@ static _Atomic uint64_t c_draw, c_draw_ind, c_drop[DR_N], c_drop_told[DR_N], c_v
     c_set_new, c_set_hit, c_set_gen, c_set_bind, c_set_fast, c_heap_bind, c_vb_bind, c_vb_zero, c_ib_bind, c_ph_tex, c_ph_samp, c_zero_ubo, c_zero_ssbo, c_unaligned,
     c_ssbo_how[4], c_drv0, c_ubo_cut, c_wait, c_wait_ns, c_restart_index, c_depth_bounds, c_state_obj, c_vtx_state, c_dyn_calls, c_vp_default, c_sc_clamped,
     c_ring_chunks, c_ring_fail, c_old_calls;
+static _Atomic uint64_t c_idx8, c_idx8_n, c_w_var, c_w_own, c_w_fail, c_pool3d;   // [хвосты 26.11]
 static _Atomic uint64_t c_progs, c_queued, c_qlost, c_ready, c_notgfx, c_gfailed, c_gwhy[16], c_spv_rw, c_build_ns, c_pm_full;
 
 // ---------------------------------------------------------------- device facts
@@ -167,6 +185,8 @@ typedef struct gprog {
     xbind b[NBG]; uint8_t bst[NBG]; VkDescriptorType vt[NBG]; uint8_t dyn[NBG];
     VkShaderModule mod[5]; uint16_t vs_inputs; uint32_t applied;
     VkDescriptorSetLayout dsl; VkPipelineLayout pl;
+    uint64_t skey[5]; VkDescriptorSetLayout hl[2]; uint8_t pool3d;   // [хвосты 26.11] the bundle key of each stage; the heap layouts of pl; a 3D pool
+    _Atomic uintptr_t pl_w;                                          // [хвосты 26.11] the "в" writer variant's layout (made at its first draw)
     vkn_block c1[5];
     _Atomic uint64_t draws;
 } gprog;
@@ -249,7 +269,7 @@ static int gbuild(gprog *g) {
     if (!d) return gfail(g, GW_NODEV);
     dev_facts();
     if (!g->nkeys) return gfail(g, GW_NOKEYS);
-    uint32_t *words[5] = {0}; size_t nw[5] = {0}; uint32_t pbind[5][2], pset[5][2]; int npool[5] = {0}; int rc = 0;
+    uint32_t *words[5] = {0}; size_t nw[5] = {0}; uint32_t pbind[5][3], pset[5][3]; int npool[5] = {0}; int rc = 0;
     for (int k = 0; k < g->nkeys && !rc; k++) {
         size_t len = 0; uint8_t *bytes = read_bundle(g->key[k], &len);
         if (!bytes) { g->bad_key = g->key[k]; rc = gfail(g, GW_MISSING); break; }
@@ -260,16 +280,17 @@ static int gbuild(gprog *g) {
         if (h.stage == 5) { free(bytes); rc = g->nkeys == 1 ? 1 : (g->bad_key = g->key[k], gfail(g, GW_BADHDR)); break; }   // a compute program (package 2.5's)
         const uint32_t st = h.stage;
         if (st > 4 || (g->stages >> st & 1)) { free(bytes); g->bad_key = g->key[k]; rc = gfail(g, GW_BADHDR); break; }
-        g->stages |= (uint8_t)(1u << st);
+        g->stages |= (uint8_t)(1u << st); g->skey[st] = g->key[k];
         for (uint32_t i = 0; i < h.binding_count && !rc; i++) {
             xbind b; memcpy(&b, bytes + sizeof h + 32ull * i, 32);
             if (b.source == S_TEX_POOL || b.source == S_SAMP_POOL) {
                 const unsigned dim = (b.flags >> 8) & 7, scalar = (b.flags >> 16) & 3;
                 if (b.source == S_TEX_POOL && (b.type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || !(b.flags >> 31) || (b.flags & (3u << 12)) || scalar)) { g->bad_source = b.source; rc = gfail(g, GW_SOURCE); break; }
-                if (b.source == S_TEX_POOL && dim == 2) { g->bad_key = g->key[k]; rc = gfail(g, GW_POOL3D); break; }
-                if (b.source == S_TEX_POOL && dim != 1) { g->bad_source = b.source; rc = gfail(g, GW_SOURCE); break; }
+                if (b.source == S_TEX_POOL && dim == 2 && !g_pool3d) { g->bad_key = g->key[k]; rc = gfail(g, GW_POOL3D); break; }
+                if (b.source == S_TEX_POOL && dim != 1 && dim != 2) { g->bad_source = b.source; rc = gfail(g, GW_SOURCE); break; }
                 if (b.source == S_SAMP_POOL && b.type != VK_DESCRIPTOR_TYPE_SAMPLER) { g->bad_source = b.source; rc = gfail(g, GW_SOURCE); break; }
-                if (npool[st] >= 2) { g->bad_source = b.source; rc = gfail(g, GW_SOURCE); break; }
+                if (npool[st] >= 3) { g->bad_source = b.source; rc = gfail(g, GW_SOURCE); break; }
+                if (b.source == S_TEX_POOL && dim == 2) g->pool3d = 1;   // [хвосты 26.11] aliased onto the 2D heap binding (the header)
                 vkn_heap *hp = b.source == S_TEX_POOL ? (etr_vkn_tex_heap_any ? etr_vkn_tex_heap_any() : NULL) : (etr_vkn_samp_heap_any ? etr_vkn_samp_heap_any() : NULL);
                 if (!hp || b.count > vkn_heap_cap(hp)) { rc = gfail(g, GW_POOLS); break; }
                 pbind[st][npool[st]] = b.binding; pset[st][npool[st]] = b.source == S_TEX_POOL ? 0 : 1; npool[st]++;
@@ -335,7 +356,8 @@ static int gbuild(gprog *g) {
     }
     const VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = g->nb, .pBindings = lb};
     if (vkCreateDescriptorSetLayout(d->dev, &li, NULL, &g->dsl)) return gfail(g, GW_LAYOUT);
-    VkDescriptorSetLayout sets[3] = {g->heaps ? vkn_heap_layout(th) : g->dsl, g->heaps ? vkn_heap_layout(sh) : VK_NULL_HANDLE, g->dsl};
+    if (g->heaps) { g->hl[0] = vkn_heap_layout(th); g->hl[1] = vkn_heap_layout(sh); }
+    VkDescriptorSetLayout sets[3] = {g->heaps ? g->hl[0] : g->dsl, g->heaps ? g->hl[1] : VK_NULL_HANDLE, g->dsl};
     const VkPipelineLayoutCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = g->heaps ? 3 : 1, .pSetLayouts = sets};
     if (vkCreatePipelineLayout(d->dev, &pi, NULL, &g->pl)) return gfail(g, GW_LAYOUT);
     return 0;
@@ -344,7 +366,7 @@ static void gwork(gprog *g) {
     const uint64_t t0 = vkn_now_ns();
     const int r = gbuild(g);
     const int st = r > 0 ? GP_NOTGFX : r < 0 ? GP_FAILED : GP_READY;
-    if (st == GP_READY) atomic_fetch_add_explicit(&c_ready, 1, RLX);
+    if (st == GP_READY) { atomic_fetch_add_explicit(&c_ready, 1, RLX); if (g->pool3d) atomic_fetch_add_explicit(&c_pool3d, 1, RLX); }
     else if (st == GP_NOTGFX) atomic_fetch_add_explicit(&c_notgfx, 1, RLX);
     else {
         const uint64_t n = atomic_fetch_add_explicit(&c_gfailed, 1, RLX);
@@ -414,7 +436,8 @@ typedef struct { uint64_t addr, size; VkBuffer buf; uint64_t off; uint8_t *cpu; 
 typedef struct { VkDescriptorType t; VkBuffer buf; uint64_t off, range; VkImageView view; VkSampler samp; VkImageLayout layout; uint32_t dyn; uint8_t dynamic; uint64_t gen; } rdesc;
 typedef struct dctx {
     VkCommandBuffer cb;                                 // the recording this state belongs to
-    etr_vkn_range vb[NVB]; uint8_t restart;             // BindVertexBuffers, SetPrimitiveRestart
+    etr_vkn_range vb[NVB]; uint8_t restart; uint32_t rindex;   // BindVertexBuffers, SetPrimitiveRestart (on, the engine's index)
+    const struct gprog *opening;                        // [хвосты 26.11] the program of the draw whose etr_vkn_rec_inside_pass runs (pass names)
     ovl ov[OV_N]; uint32_t nov, ov_next; uint64_t ov_gen;   // UpdateUniformBuffer copies of this recording
     vkn_block ring; uint64_t ring_used;                 // per-draw bytes (16-byte blocks, driver blocks, copies)
     // bound in cb
@@ -430,7 +453,7 @@ typedef struct dctx {
 static dctx g_dc[CTX_N];
 static const uint8_t *ctx_ptr(int i) { return g_base ? (const uint8_t *)(uintptr_t)__atomic_load_n((const uint64_t *)(g_base + CTX_GLOBALS + 8 * i), __ATOMIC_ACQUIRE) : NULL; }
 static void dc_new_recording(dctx *c, VkCommandBuffer cb) {
-    c->cb = cb; memset(c->vb, 0, sizeof c->vb); c->restart = 0; c->nov = 0; c->ov_next = 0; c->ov_gen++;
+    c->cb = cb; memset(c->vb, 0, sizeof c->vb); c->restart = 0; c->rindex = 0; c->opening = NULL; c->nov = 0; c->ov_next = 0; c->ov_gen++;
     c->set_pl = VK_NULL_HANDLE; c->set = VK_NULL_HANDLE; c->ndyn = 0; c->heaps = 0; c->vbm = 0; c->null_vb = 0; c->ibb = VK_NULL_HANDLE; c->f_ok = 0;
     memset(c->drv_gen, 0, sizeof c->drv_gen);
 }
@@ -686,19 +709,39 @@ static void drop(int why) {
 }
 typedef void (*fn_draw)(NVNcommandBuffer *, NVNdrawPrimitive, NVNindexType, int, NVNbufferAddress);
 typedef void (*fn_drawi)(NVNcommandBuffer *, NVNdrawPrimitive, NVNindexType, NVNbufferAddress, NVNbufferAddress);
-static void draw(NVNcommandBuffer *nc, int prim, int itype, int count, uint64_t ib, uint64_t ind) {
-    etr_vkn_rec *r; int i; VkCommandBuffer cb;
-    dctx *c = dc_of(nc, &r, &i, &cb);
-    if (!c) {   // a command buffer of no context: today's HLE function
-        atomic_fetch_add_explicit(&c_old_calls, 1, RLX);
-        if (ind) { fn_drawi o = (fn_drawi)etr_vkn_old("nvnCommandBufferDrawElementsIndirect"); if (o) o(nc, (NVNdrawPrimitive)prim, (NVNindexType)itype, ib, ind); }
-        else { fn_draw o = (fn_draw)etr_vkn_old("nvnCommandBufferDrawElements"); if (o) o(nc, (NVNdrawPrimitive)prim, (NVNindexType)itype, count, ib); }
-        return;
-    }
+static int is_strip(int prim) { return prim == NVN_DRAW_PRIMITIVE_TRIANGLE_STRIP || prim == NVN_DRAW_PRIMITIVE_LINE_STRIP; }
+// [хвосты 26.11] byte indices -> 16 bits in the ring (the bytes the engine wrote before recording, as the old path reads them)
+static int widen8(dctx *c, uint64_t ib, int count, int prim, VkBuffer *buf, uint64_t *off) {
+    const uint8_t *s = (const uint8_t *)(uintptr_t)ib;
+    if (!ib || !vkn_pool_find(s, (uint64_t)count)) return -1;
+    uint8_t *cpu;
+    if (ring_alloc(c, ((uint64_t)count * 2 + 15) & ~15ull, 16, buf, off, &cpu)) return -1;
+    uint16_t *d = (uint16_t *)(void *)cpu;
+    const int rs = c->restart && is_strip(prim); const uint8_t ri = (uint8_t)c->rindex;   // (the restart index's low byte -> Vulkan's 0xffff)
+    for (int k = 0; k < count; k++) d[k] = rs && s[k] == ri ? 0xffffu : s[k];
+    atomic_fetch_add_explicit(&c_idx8, 1, RLX); atomic_fetch_add_explicit(&c_idx8_n, (uint64_t)count, RLX);
+    return 0;
+}
+// [хвосты 26.11] the "в" writer variant's layout: the program's sets + the writer's set (made once a program, the first caller wins)
+static VkPipelineLayout writer_layout(gprog *g, VkDescriptorSetLayout wdsl) {
+    uintptr_t have = atomic_load_explicit(&g->pl_w, memory_order_acquire);
+    if (have) return (VkPipelineLayout)have;
+    const vkn_dev *d = vkn_device(); if (!d || !wdsl) return VK_NULL_HANDLE;
+    VkDescriptorSetLayout sets[4]; uint32_t n = 0;
+    if (g->heaps) { sets[n++] = g->hl[0]; sets[n++] = g->hl[1]; }
+    sets[n++] = g->dsl; sets[n++] = wdsl;
+    const VkPipelineLayoutCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = n, .pSetLayouts = sets};
+    VkPipelineLayout p = VK_NULL_HANDLE;
+    if (vkCreatePipelineLayout(d->dev, &pi, NULL, &p) || !p) return VK_NULL_HANDLE;
+    if (!atomic_compare_exchange_strong_explicit(&g->pl_w, &have, (uintptr_t)p, memory_order_acq_rel, memory_order_acquire)) { vkDestroyPipelineLayout(d->dev, p, NULL); p = (VkPipelineLayout)have; }
+    return p;
+}
+static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int prim, int itype, int count, uint64_t ib, uint64_t ind) {
     const uint8_t *ctx = ctx_ptr(i);
     if (!ctx) { drop(DR_NOREC); return; }
     if (!ind && count <= 0) { drop(DR_COUNT); return; }
-    if (itype != NVN_INDEX_TYPE_UNSIGNED_SHORT && itype != NVN_INDEX_TYPE_UNSIGNED_INT) { drop(DR_ITYPE); return; }
+    const int byte = itype == NVN_INDEX_TYPE_UNSIGNED_BYTE;
+    if (byte ? ind != 0 : itype != NVN_INDEX_TYPE_UNSIGNED_SHORT && itype != NVN_INDEX_TYPE_UNSIGNED_INT) { drop(DR_ITYPE); return; }   // (indirect + bytes: the GPU's count)
     const uint64_t isz = itype == NVN_INDEX_TYPE_UNSIGNED_INT ? 4 : 2;
     // 1. the program
     const gprog *g = gprog_of(etr_vkn_state_program(i));
@@ -706,10 +749,13 @@ static void draw(NVNcommandBuffer *nc, int prim, int itype, int count, uint64_t 
     const int gs = gwait(g);
     if (gs != GP_READY) { drop(gs == GP_QUEUED ? DR_PENDING : DR_FAILED); return; }
     if (!zero_ready()) { drop(DR_SET); return; }
+    vkn_mprof_mark((uint32_t)i, VKN_MP_D_STATE);
     // 2. buffers
     VkBuffer ibuf, abuf = VK_NULL_HANDLE; uint64_t ioff, aoff = 0;
-    if (vkn_pool_resolve((const void *)(uintptr_t)ib, ind ? isz : (uint64_t)count * isz, &ibuf, &ioff) || ioff % isz) { drop(DR_INDEX); return; }
+    if (byte) { if (widen8(c, ib, count, prim, &ibuf, &ioff)) { drop(DR_INDEX); return; } }
+    else if (vkn_pool_resolve((const void *)(uintptr_t)ib, ind ? isz : (uint64_t)count * isz, &ibuf, &ioff) || ioff % isz) { drop(DR_INDEX); return; }
     if (ind && (vkn_pool_resolve((const void *)(uintptr_t)ind, 20, &abuf, &aoff) || (aoff & 3))) { drop(DR_INDIRECT); return; }
+    vkn_mprof_mark((uint32_t)i, VKN_MP_D_VBIB);
     // 3. the descriptors (no command recorded yet)
     const etr_vkn_ops_ctx *st0 = etr_vkn_ops_state(i);
     const etr_vkn_ops_ctx *st = st0 && st0->cb == cb ? st0 : NULL;   // (a table of an earlier recording is not this one's: nothing bound yet)
@@ -724,10 +770,15 @@ static void draw(NVNcommandBuffer *nc, int prim, int itype, int count, uint64_t 
         for (uint32_t k = 0; k < rs.nd && ndyn < NDYN; k++) if (rs.d[k].dynamic) dyn[ndyn++] = rs.d[k].dyn;
         c->f_g = g; c->f_gen = gen; c->f_ovg = c->ov_gen; c->f_w = vp[2]; c->f_h = vp[3]; c->f_ok = 1; c->f_set = set; c->f_ndyn = ndyn; memcpy(c->f_dyn, dyn, sizeof *dyn * ndyn);
     }
+    vkn_mprof_mark((uint32_t)i, VKN_MP_D_SETS);
     // 4. the pass, the pipeline (and the dynamic state), the binds
-    if (etr_vkn_rec_inside_pass(r)) { drop(DR_PASS); return; }
+    c->opening = g;   // (a lazy begin names the pass by this draw's fragment key: etr_vkn_draw_pass_key)
+    const int no_pass = etr_vkn_rec_inside_pass(r);
+    c->opening = NULL;
+    if (no_pass) { drop(DR_PASS); return; }
     const vkn_rp_info *pi = etr_vkn_rec_pass(r);
     if (!pi) { drop(DR_PASS); return; }
+    vkn_mprof_mark((uint32_t)i, VKN_MP_D_PASS);
     if (!(ever & 1) || !(vp[2] > 0) || vp[3] == 0) { etr_vkn_state_viewport(i, 0, 0, (float)pi->w, (float)pi->h); atomic_fetch_add_explicit(&c_vp_default, 1, RLX); }
     if (!(ever & 2)) { etr_vkn_state_scissor(i, 0, 0, (int)pi->w, (int)pi->h); atomic_fetch_add_explicit(&c_vp_default, 1, RLX); }   // never set in this context: the whole target
     else if (sc[2] < 0 || sc[3] < 0 || sc[0] < 0 || sc[1] < 0 || (uint32_t)sc[0] + (uint32_t)sc[2] > pi->w || (uint32_t)sc[1] + (uint32_t)sc[3] > pi->h) {   // (inside the render area)
@@ -739,21 +790,44 @@ static void draw(NVNcommandBuffer *nc, int prim, int itype, int count, uint64_t 
         if ((uint32_t)(y + h) > pi->h) h = (int32_t)pi->h - y;
         etr_vkn_state_scissor(i, x, y, w, h); atomic_fetch_add_explicit(&c_sc_clamped, 1, RLX);
     }
-    const etr_vkn_state_bind bnd = {.layout = g->pl, .pass = pi->rp, .subpass = 0, .pass_compat = 0, .restart = (uint8_t)(c->restart && (prim == NVN_DRAW_PRIMITIVE_TRIANGLE_STRIP || prim == NVN_DRAW_PRIMITIVE_LINE_STRIP)),
-                                    .mod = g->mod, .vs_inputs = g->vs_inputs, .prog_id = (uint64_t)(uintptr_t)g};
-    if (!etr_vkn_state_draw(ctx, i, cb, prim, &bnd)) { drop(DR_PIPE); return; }
+    // "в" (package 2.6, plan 4.5): a counted pre-pass draw writes its bracket's flag through the variant pipeline (the header)
+    const uint32_t si = g->heaps ? 2 : 0;
+    etr_vkn_vis_writer w; VkPipelineLayout wpl = VK_NULL_HANDLE; int wv = 0;
+    if (etr_vkn_vis_writer_get(r, si + 1, &w)) {
+        if (g->mod[4]) { atomic_fetch_add_explicit(&c_w_own, 1, RLX); etr_vkn_vis_writer_done(r, 0); }   // its own fragment stage (alpha test): unknown = visible
+        else if (!(wpl = writer_layout((gprog *)g, w.dsl))) { atomic_fetch_add_explicit(&c_w_fail, 1, RLX); etr_vkn_vis_writer_done(r, 0); }
+        else wv = 1;
+    }
+    vkn_mprof_mark((uint32_t)i, VKN_MP_D_VIS);
+    etr_vkn_state_bind bnd = {.layout = g->pl, .pass = pi->rp, .subpass = 0, .pass_compat = 0, .restart = (uint8_t)(c->restart && is_strip(prim)),
+                              .mod = g->mod, .vs_inputs = g->vs_inputs, .prog_id = (uint64_t)(uintptr_t)g};
+    VkShaderModule wmod[5];
+    if (wv) { memcpy(wmod, g->mod, sizeof wmod); wmod[4] = w.fs; bnd.layout = wpl; bnd.mod = wmod; bnd.variant = 1; }
+    if (!etr_vkn_state_draw(ctx, i, cb, prim, &bnd)) {
+        if (!wv) { drop(DR_PIPE); return; }
+        wv = 0; atomic_fetch_add_explicit(&c_w_fail, 1, RLX); etr_vkn_vis_writer_done(r, 0);   // the variant cannot be built: the draw's own pipeline
+        bnd.layout = g->pl; bnd.mod = g->mod; bnd.variant = 0;
+        if (!etr_vkn_state_draw(ctx, i, cb, prim, &bnd)) { drop(DR_PIPE); return; }
+    }
+    vkn_mprof_mark((uint32_t)i, VKN_MP_D_STATE);
     if (g->heaps && (!c->heaps || !(g_cost & ETR_COST_HEAP))) {
         vkn_heap *th = etr_vkn_tex_heap_any(), *sh = etr_vkn_samp_heap_any();
         const VkDescriptorSet hs[2] = {vkn_heap_set(th), vkn_heap_set(sh)};
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g->pl, 0, 2, hs, 0, NULL); c->heaps = 1;
         atomic_fetch_add_explicit(&c_heap_bind, 1, RLX);
     }
-    const uint32_t si = g->heaps ? 2 : 0;
+    vkn_mprof_mark((uint32_t)i, VKN_MP_D_HEAP);
     if (!g->heaps) c->heaps = 0;   // (a one-set layout's set 0 disturbs the heaps)
     if (!(g_cost & ETR_COST_SET) || c->set != set || c->set_pl != g->pl || c->ndyn != ndyn || memcmp(c->dyn, dyn, sizeof *dyn * ndyn)) {
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g->pl, si, 1, &set, ndyn, dyn);
         c->set = set; c->set_pl = g->pl; c->ndyn = ndyn; memcpy(c->dyn, dyn, sizeof *dyn * ndyn);
         atomic_fetch_add_explicit(&c_set_bind, 1, RLX);
+    }
+    vkn_mprof_mark((uint32_t)i, VKN_MP_D_SETS);
+    if (wv) {   // the writer's set after the program's (sets 0..si bound with g->pl stay valid: pl_w has the same layouts up to si)
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, wpl, si + 1, 1, &w.set, 1, &w.dyn);
+        etr_vkn_vis_writer_done(r, 1); atomic_fetch_add_explicit(&c_w_var, 1, RLX);
+        vkn_mprof_mark((uint32_t)i, VKN_MP_D_VIS);
     }
     // vertex streams: every stream of the engine's layout (the pipeline's bindings 0..n-1), binding 15 = zeros
     int32_t ns = *(const int32_t *)(ctx + C_NSTREAM); if (ns < 0) ns = 0; if (ns > NVB - 1) ns = NVB - 1;
@@ -772,12 +846,35 @@ static void draw(NVNcommandBuffer *nc, int prim, int itype, int count, uint64_t 
         vkCmdBindIndexBuffer(cb, ibuf, ioff, (VkIndexType)it); c->ibb = ibuf; c->ibo = ioff; c->ibt = it;
         atomic_fetch_add_explicit(&c_ib_bind, 1, RLX);
     }
+    vkn_mprof_mark((uint32_t)i, VKN_MP_D_VBIB);
     // 5. visibility, the draw
     if (etr_vkn_vis_draw_begin(r)) { atomic_fetch_add_explicit(&c_drop[DR_VIS], 1, RLX); return; }
+    vkn_mprof_mark((uint32_t)i, VKN_MP_D_VIS);
     if (ind) { vkCmdDrawIndexedIndirect(cb, abuf, aoff, 1, 20); atomic_fetch_add_explicit(&c_draw_ind, 1, RLX); }
     else vkCmdDrawIndexed(cb, (uint32_t)count, 1, 0, 0, 0);
+    vkn_mprof_mark((uint32_t)i, VKN_MP_D_CMD);
     etr_vkn_vis_draw_end(r);
     atomic_fetch_add_explicit(&c_draw, 1, RLX); atomic_fetch_add_explicit((_Atomic uint64_t *)&((gprog *)g)->draws, 1, RLX);
+}
+static void draw(NVNcommandBuffer *nc, int prim, int itype, int count, uint64_t ib, uint64_t ind) {
+    etr_vkn_rec *r; int i; VkCommandBuffer cb;
+    dctx *c = dc_of(nc, &r, &i, &cb);
+    if (!c) {   // a command buffer of no context: today's HLE function
+        atomic_fetch_add_explicit(&c_old_calls, 1, RLX);
+        if (ind) { fn_drawi o = (fn_drawi)etr_vkn_old("nvnCommandBufferDrawElementsIndirect"); if (o) o(nc, (NVNdrawPrimitive)prim, (NVNindexType)itype, ib, ind); }
+        else { fn_draw o = (fn_draw)etr_vkn_old("nvnCommandBufferDrawElements"); if (o) o(nc, (NVNdrawPrimitive)prim, (NVNindexType)itype, count, ib); }
+        return;
+    }
+    vkn_mprof_draw_begin((uint32_t)i);   // [хвосты 26.11] package 2.8's draw parts (1 of 64 at DM_VK_NATIVE_PROF=3; a decrement otherwise)
+    draw_body(c, r, i, cb, prim, itype, count, ib, ind);
+    vkn_mprof_draw_end((uint32_t)i);
+}
+// [хвосты 26.11] the pass a draw of ctx is opening: its program's fragment key (VKN_MP_KEY_NOFS: vertex only); 0 = no draw is opening one
+uint64_t etr_vkn_draw_pass_key(int ctx) {
+    if (ctx < 0 || ctx >= CTX_N) return 0;
+    const gprog *g = g_dc[ctx].opening;
+    if (!g) return 0;
+    return g->stages >> 4 & 1 ? (g->skey[4] ? g->skey[4] : VKN_MP_KEY_NOFS) : VKN_MP_KEY_NOFS;
 }
 static void n_draw_elements(NVNcommandBuffer *c, NVNdrawPrimitive pr, NVNindexType it, int n, NVNbufferAddress ib) { draw(c, (int)pr, (int)it, n, ib, 0); }
 static void n_draw_elements_ind(NVNcommandBuffer *c, NVNdrawPrimitive pr, NVNindexType it, NVNbufferAddress ib, NVNbufferAddress ind) {
@@ -799,9 +896,15 @@ static void n_bind_vbufs(NVNcommandBuffer *nc, int first, int n, const NVNbuffer
 typedef void (*fn_ubu)(NVNcommandBuffer *, NVNbufferAddress, size_t, ptrdiff_t, size_t, const void *);
 // The block at buf (bufsz bytes as bound) with [off, off + n) replaced, in GPU order: a copy in the ring that every later binding of
 // buf in this recording reads (the copy starts from the previous copy of buf, or from the game's bytes).
+static void update_ubo(dctx *c, NVNbufferAddress buf, size_t bufsz, ptrdiff_t off, size_t n, const void *data);
 static void n_update_ubo(NVNcommandBuffer *nc, NVNbufferAddress buf, size_t bufsz, ptrdiff_t off, size_t n, const void *data) {
-    dctx *c = dc_of(nc, NULL, NULL, NULL);
+    int i = -1; dctx *c = dc_of(nc, NULL, &i, NULL);
     if (!c) { NOREC(fn_ubu, "nvnCommandBufferUpdateUniformBuffer", nc, buf, bufsz, off, n, data); return; }
+    const uint64_t t0 = vkn_mprof_pre_begin((uint32_t)i);   // [хвосты 26.11] the 16 bytes of the coming draw (when that draw is sampled)
+    update_ubo(c, buf, bufsz, off, n, data);
+    vkn_mprof_pre_end((uint32_t)i, VKN_MP_D_UBO16, t0);
+}
+static void update_ubo(dctx *c, NVNbufferAddress buf, size_t bufsz, ptrdiff_t off, size_t n, const void *data) {
     atomic_fetch_add_explicit(&c_ubu, 1, RLX);
     if (!buf || off < 0 || (uint64_t)off + n > bufsz || (n && !data)) { atomic_fetch_add_explicit(&c_ubu_fail, 1, RLX); return; }
     uint64_t size = bufsz;
@@ -869,7 +972,7 @@ static void n_line_width(NVNcommandBuffer *c, float w) {
 static void n_prim_restart(NVNcommandBuffer *nc, uint32_t en, int index) {
     dctx *c = dc_of(nc, NULL, NULL, NULL);
     if (!c) { NOREC(fn_ui2, "nvnCommandBufferSetPrimitiveRestart", nc, en, index); return; }
-    c->restart = (uint8_t)((en & 0xff) != 0);
+    c->restart = (uint8_t)((en & 0xff) != 0); c->rindex = (uint32_t)index;
     if (c->restart && (uint32_t)index != 0xffffu && (uint32_t)index != 0xffffffffu) atomic_fetch_add_explicit(&c_restart_index, 1, RLX);   // Vulkan's index is fixed
 }
 static void n_depth_bounds(NVNcommandBuffer *c, uint32_t en, float lo, float hi) {
@@ -917,7 +1020,8 @@ uint64_t etr_vkn_draw_stat(const char *n) {
         {"notgfx", &c_notgfx}, {"gfailed", &c_gfailed}, {"spv_rw", &c_spv_rw}, {"ring_chunks", &c_ring_chunks}, {"restart_index", &c_restart_index},
         {"drop_noprog", &c_drop[DR_NOPROG]}, {"drop_failed", &c_drop[DR_FAILED]}, {"drop_pending", &c_drop[DR_PENDING]}, {"drop_index", &c_drop[DR_INDEX]},
         {"drop_indirect", &c_drop[DR_INDIRECT]}, {"drop_set", &c_drop[DR_SET]}, {"drop_pass", &c_drop[DR_PASS]}, {"drop_pipe", &c_drop[DR_PIPE]}, {"drop_vis", &c_drop[DR_VIS]},
-        {"drop_itype", &c_drop[DR_ITYPE]}, {"drop_count", &c_drop[DR_COUNT]}, {"gw_pool3d", &c_gwhy[GW_POOL3D]}, {"gw_missing", &c_gwhy[GW_MISSING]}, {"gw_source", &c_gwhy[GW_SOURCE]}};
+        {"drop_itype", &c_drop[DR_ITYPE]}, {"drop_count", &c_drop[DR_COUNT]}, {"gw_pool3d", &c_gwhy[GW_POOL3D]}, {"gw_missing", &c_gwhy[GW_MISSING]}, {"gw_source", &c_gwhy[GW_SOURCE]},
+        {"idx8", &c_idx8}, {"idx8_n", &c_idx8_n}, {"w_var", &c_w_var}, {"w_own", &c_w_own}, {"w_fail", &c_w_fail}, {"pool3d", &c_pool3d}};   // [хвосты 26.11]
     for (unsigned i = 0; i < sizeof t / sizeof *t; i++) if (!strcmp(t[i].n, n)) return atomic_load(t[i].c);
     return 0;
 }
@@ -945,6 +1049,9 @@ void etr_vkn_draw_census(void) {
         atomic_load(&c_wait_ns) / 1e6, (unsigned long long)atomic_load(&c_vp_default), (unsigned long long)atomic_load(&c_sc_clamped), (unsigned long long)atomic_load(&c_state_obj),
         (unsigned long long)atomic_load(&c_vtx_state), (unsigned long long)atomic_load(&c_dyn_calls), (unsigned long long)atomic_load(&c_depth_bounds), (unsigned long long)atomic_load(&c_restart_index),
         (unsigned long long)atomic_load(&c_old_calls));
+    LOG("[vkn] draw extras: byte-index draws widened %llu (%llu indices); \"в\" writer: variant draws %llu, own fragment stage (unknown) %llu, variant failed %llu; "
+        "programs with a 3D pool array on the texture heap %llu (DM_VK_NATIVE_POOL3D=%d)", (unsigned long long)atomic_load(&c_idx8), (unsigned long long)atomic_load(&c_idx8_n),
+        (unsigned long long)atomic_load(&c_w_var), (unsigned long long)atomic_load(&c_w_own), (unsigned long long)atomic_load(&c_w_fail), (unsigned long long)atomic_load(&c_pool3d), g_pool3d);
     char sp[400] = "the SPIR-V door absent";
     if (etr_vkn_spv_report) etr_vkn_spv_report(sp, sizeof sp);
     uint64_t fl = 0; for (int w = 1; w < GW_N; w++) fl += atomic_load(&c_gwhy[w]);
@@ -965,6 +1072,7 @@ void etr_vkn_draw_install(const void *main_base, uint64_t main_size) {
     g_base = main_base;
     if (env_int("DM_VK_NATIVE_DRAW", 1) == 0) { LOG(RED "[vkn] draw: DM_VK_NATIVE_DRAW=0: package 2.3 off - nothing is drawn (the draw entries stay on the HLE)"); return; }
     g_cost = env_int("DM_VK_NATIVE_COST", 0x3f) & 0x3f;
+    g_pool3d = env_int("DM_VK_NATIVE_POOL3D", 1) != 0;   // [хвосты 26.11]
     { const char *e = getenv("DM_GFX_UBO_SSBO_CAP"); if (e && *e) { const uint64_t v = strtoull(e, NULL, 0); if (v) g_ssbo_cap = v; } }
     int bad = 0;
     for (int k = 0; k < NNAT; k++) bad |= etr_vkn_native(k_nat[k].name, k_nat[k].fn) != 0;
@@ -973,6 +1081,6 @@ void etr_vkn_draw_install(const void *main_base, uint64_t main_size) {
     if (pthread_create(&t, NULL, gworker, NULL)) { LOG(RED "[vkn] draw: no worker thread"); bad = 1; } else pthread_detach(t);
     g_on = 1;
     LOG("%s[vkn] draw (package 2.3): %d native entries (DrawElements / DrawElementsIndirect, BindVertexBuffers, UpdateUniformBuffer, the dynamic-state setters, the state binds); "
-        "graphics programs from the packs (our set layout: heaps at sets 0 / 1, the program at set 2); DM_VK_NATIVE_COST=%#x", bad ? RED : "", NNAT, g_cost);
+        "graphics programs from the packs (our set layout: heaps at sets 0 / 1, the program at set 2); DM_VK_NATIVE_COST=%#x, DM_VK_NATIVE_POOL3D=%d", bad ? RED : "", NNAT, g_cost, g_pool3d);
 }
 #endif

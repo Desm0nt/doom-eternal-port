@@ -25,6 +25,9 @@ int etr_vkn_draw_cost(void);
 // ---- host-test doors ----
 void *etr_vkn_draw_native_fn(const char *name);     // the native function of an entry (NULL = not this package's)
 uint64_t etr_vkn_draw_stat(const char *name);       // a counter by name (0 = unknown)
+// [хвосты 26.11] for the profiler (hle_etr_vkn_prof.c pass names): while a draw of context ctx opens its pass, the fragment key of the
+// draw's program (VKN_MP_KEY_NOFS = no fragment stage); 0 = no draw of ctx is opening a pass now
+uint64_t etr_vkn_draw_pass_key(int ctx);
 void etr_vkn_draw_drain(void);                      // wait until the program worker is idle
 // The graphics descriptor-set rewrite of a module (DescriptorSet / Binding decorations): every variable of set 0 whose Binding is one of
 // pool_bind[k] -> set pool_set[k], binding 0; every other variable of set 0 -> set `other`. Returns the decorations changed, -1 malformed.

@@ -9,11 +9,19 @@
 //             bindless pool arrays) and a depth-only VS program; OPAQUE draws 3 x DrawElements + DrawElementsIndirect, DEPTH_OCCLUSION 1;
 //             expected: graphics pipelines, the heap sets once per command buffer (sets 0 / 1), the program set at 2 with 3 dynamic
 //             offsets in binding order, a second equal draw binds nothing again (fast path), the 16-byte block of each draw in its own
-//             ring copy (the bytes the descriptor + offset name are the draw's), vertex buffer 0 + 15, the index buffer; a 3D pool program,
-//             a missing bundle, an index buffer in no pool and byte indices dropped (counted, one red line each); END_FRAME's host
+//             ring copy (the bytes the descriptor + offset name are the draw's), vertex buffer 0 + 15, the index buffer; [хвосты 26.11] a 3D
+//             pool program drawn (its pool array on the texture heap), byte indices widened into the ring; a missing bundle and an index
+//             buffer in no pool dropped (counted, one red line each); END_FRAME's host
 //             barrier (wave-1 tail b); the setters reach the dynamic state (scissor clamped into the target); the validator clean;
 //             a buffer of no context -> the HLE's function;
 //   cost0     DM_VK_NATIVE_COST=0: every draw binds its set, vertex and index buffers again;
+//   pool3d0   [хвосты 26.11] DM_VK_NATIVE_POOL3D=0: the 3D pool program fails as at 2.3 (counted, red);
+//   v         [хвосты 26.11] DM_VK_NATIVE_VIS=3 (scheme "в") + DM_VK_NATIVE_PROF=3: three pre-pass brackets of DEPTH_OCCLUSION - the first
+//             not flagged (the context's first guess), the second drawn with the VARIANT pipeline (the vertex stage + 2.6's flag fragment
+//             module, the layout with the writer's set at 3, that set bound with one dynamic offset: the validator checks the set
+//             compatibility), the third with a program of its own fragment stage (writer_done 0 = unknown); 2.6's counters agree (known 1,
+//             unknown 2); the draw-part probes sample 1 of 64 draws with the 16-byte update timed for its draw; a strip of byte indices
+//             with primitive restart: 0xff -> 0xffff in the ring;
 //   sets      etr_vkn_draw_spv_sets on a module: pool arrays -> sets 0 / 1 binding 0, the rest -> set 2, other sets untouched;
 //   oldoff    2.7: at =1 the old path's switches are forced before every reader and logged; DM_VK_NATIVE_OLD_OFF=0 keeps them; at =2 / =0
 //             nothing changes (the safe-mode rule: the old path stays the old path).
@@ -35,6 +43,10 @@
 #include "../hle_etr_vkn_rec_ops.h"
 #include "../hle_etr_vkn_state.h"
 #include "../hle_etr_vkn_draw.h"
+#include "../hle_etr_vkn_vis.h"
+#include "../hle_etr_vkn_prof.h"
+#include "../../gfx/vkn/vkn_vis.h"
+#include "../../gfx/vkn/vkn_mprof.h"
 #include "../../gfx/vkn/vkn_mtf.h"
 
 module_t g_mod[MAX_MOD]; int g_nmod;
@@ -53,6 +65,7 @@ int dm_vk_present_image(VkImage image, VkFormat format, uint32_t width, uint32_t
     (void)image; (void)format; (void)width; (void)height; (void)crop; (void)interval; return 0;
 }
 int etr_vkn_old_layers_off(char *log, size_t n);
+int dm_vk_cond_render;   // [хвосты 26.11] the front end's VK_EXT_conditional_rendering (run_v sets it)
 uint64_t etr_vkn_ops_stat(const char *n);
 int xbg_shader_control_key(const void *control_0x880, char out_hex17[17]);
 void vkGetPhysicalDeviceProperties2(VkPhysicalDevice p, VkPhysicalDeviceProperties2 *o) {   // (the mock lacks it: package 2.5's compute builds ask the subgroup size)
@@ -106,7 +119,8 @@ static void *i_begin = (void *)hle_begin, *i_end = (void *)hle_end, *i_submit = 
             *i_tinit = (void *)hle_tinit, *i_tfini = (void *)hle_tfini, *i_ftex, *i_pset = (void *)hle_pset, *i_tpinit = (void *)hle_pinit, *i_treg = (void *)hle_treg,
             *i_spinit = (void *)hle_pinit, *i_draw = (void *)hle_draw, *i_drawi = (void *)hle_nop, *i_vbs = (void *)hle_nop, *i_ubu = (void *)hle_nop,
             *i_prog = (void *)hle_nop, *i_ubos = (void *)hle_nop, *i_ubo = (void *)hle_nop, *i_sc = (void *)hle_nop, *i_vp = (void *)hle_nop, *i_sref = (void *)hle_nop,
-            *i_poff = (void *)hle_nop, *i_lw = (void *)hle_nop, *i_prst = (void *)hle_nop, *i_dbnd = (void *)hle_nop, *i_bpoly = (void *)hle_nop, *i_bar = (void *)hle_nop;
+            *i_poff = (void *)hle_nop, *i_lw = (void *)hle_nop, *i_prst = (void *)hle_nop, *i_dbnd = (void *)hle_nop, *i_bpoly = (void *)hle_nop, *i_bar = (void *)hle_nop,
+            *i_rst = (void *)hle_nop, *i_rep = (void *)hle_nop;   // [хвосты 26.11] package 2.6's counter entries
 static void resolve_all(void) {
     i_ftex = red_stub;
     struct { const char *n; void **p; int impl; } r[] = {
@@ -121,7 +135,7 @@ static void resolve_all(void) {
         {"nvnCommandBufferBindUniformBuffer", &i_ubo, 1}, {"nvnCommandBufferSetScissor", &i_sc, 1}, {"nvnCommandBufferSetViewport", &i_vp, 1},
         {"nvnCommandBufferSetStencilRef", &i_sref, 1}, {"nvnCommandBufferSetPolygonOffsetClamp", &i_poff, 1}, {"nvnCommandBufferSetLineWidth", &i_lw, 1},
         {"nvnCommandBufferSetPrimitiveRestart", &i_prst, 1}, {"nvnCommandBufferSetDepthBounds", &i_dbnd, 1}, {"nvnCommandBufferBindPolygonState", &i_bpoly, 1},
-        {"nvnCommandBufferBarrier", &i_bar, 1}};
+        {"nvnCommandBufferBarrier", &i_bar, 1}, {"nvnCommandBufferResetCounter", &i_rst, 1}, {"nvnCommandBufferReportCounter", &i_rep, 1}};
     for (unsigned k = 0; k < sizeof r / sizeof *r; k++) etr_vkn_nvn_resolved(200 + k, r[k].n, r[k].p, r[k].impl);
 }
 // the game's calls
@@ -140,6 +154,9 @@ static void bind_ubo(void *c, int st, int i, uint64_t a, size_t n) { ((void (*)(
 static void update_ubo(void *c, uint64_t a, size_t sz, ptrdiff_t off, size_t n, const void *d) { ((void (*)(NVNcommandBuffer *, NVNbufferAddress, size_t, ptrdiff_t, size_t, const void *))i_ubu)(c, a, sz, off, n, d); }
 static void bind_vbs(void *c, int first, int n, const NVNbufferRange *r) { ((void (*)(NVNcommandBuffer *, int, int, const NVNbufferRange *))i_vbs)(c, first, n, r); }
 static void draw_el(void *c, int it, int n, uint64_t ib) { ((void (*)(NVNcommandBuffer *, NVNdrawPrimitive, NVNindexType, int, NVNbufferAddress))i_draw)(c, NVN_DRAW_PRIMITIVE_TRIANGLES, (NVNindexType)it, n, ib); }
+static void draw_prim(void *c, int prim, int it, int n, uint64_t ib) { ((void (*)(NVNcommandBuffer *, NVNdrawPrimitive, NVNindexType, int, NVNbufferAddress))i_draw)(c, (NVNdrawPrimitive)prim, (NVNindexType)it, n, ib); }
+static void reset_c(void *c) { ((void (*)(NVNcommandBuffer *, NVNcounterType))i_rst)(c, NVN_COUNTER_TYPE_SAMPLES_PASSED); }
+static void report_c(void *c, uint64_t a) { ((void (*)(NVNcommandBuffer *, NVNcounterType, NVNbufferAddress))i_rep)(c, NVN_COUNTER_TYPE_SAMPLES_PASSED, a); }
 static void draw_ind(void *c, uint64_t ib, uint64_t ind) { ((void (*)(NVNcommandBuffer *, NVNdrawPrimitive, NVNindexType, NVNbufferAddress, NVNbufferAddress))i_drawi)(c, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_SHORT, ib, ind); }
 static void set4(void *fn, void *c, int x, int y, int w, int h) { ((void (*)(NVNcommandBuffer *, int, int, int, int))fn)(c, x, y, w, h); }
 
@@ -289,11 +306,11 @@ static void frame_draws(int slot) {
     draw_el(c7, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000));                                     // the same again: nothing bound again
     update_ubo(c7, A(0x1800), 16, 0, 16, d2); draw_el(c7, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000));   // another 16-byte block: the set reused, its offset another
     update_ubo(c7, A(0x1800), 16, 0, 16, d3); draw_ind(c7, A(0x3000), A(0x3100));
-    bind_prog(c7, g_prog[2]); draw_el(c7, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000));            // 3D pool: dropped
+    bind_prog(c7, g_prog[2]); draw_el(c7, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000));            // 3D pool: drawn ([хвосты 26.11]; POOL3D=0: dropped)
     bind_prog(c7, g_prog[3]); draw_el(c7, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000));            // no bundle: dropped
     bind_prog(c7, g_prog[0]);
     uint16_t stray[6] = {0}; draw_el(c7, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, (uint64_t)(uintptr_t)stray);   // indices in no pool: dropped
-    draw_el(c7, NVN_INDEX_TYPE_UNSIGNED_BYTE, 6, A(0x3000));                                         // byte indices: dropped
+    draw_el(c7, NVN_INDEX_TYPE_UNSIGNED_BYTE, 6, A(0x3000));                                         // byte indices: widened ([хвосты 26.11])
     // DEPTH_OCCLUSION: depth only, program B (no fragment stage)
     engine_cache(5, NULL, &g_tex[CTX_N], 0x4000);
     setrt(c5, NULL, &g_tex[CTX_N]);
@@ -310,18 +327,24 @@ static void run_draw(void) {
     CHECK(etr_vkn_draw_cost() == 0x3f);
     CHECK(i_draw != (void *)hle_draw && i_vbs != (void *)hle_nop && i_ubu != (void *)hle_nop && i_sc != (void *)hle_nop);   // natives in place
     CHECK(etr_vkn_draw_native_fn("nvnCommandBufferDrawElements") && !etr_vkn_draw_native_fn("nvnCommandBufferBarrier"));
-    CHECK_EQ(etr_vkn_draw_stat("ready"), 2); CHECK_EQ(etr_vkn_draw_stat("notgfx"), 1); CHECK_EQ(etr_vkn_draw_stat("gfailed"), 2);
-    CHECK_EQ(etr_vkn_draw_stat("gw_pool3d"), 1); CHECK_EQ(etr_vkn_draw_stat("gw_missing"), 1);
+    CHECK_EQ(etr_vkn_draw_stat("ready"), 3); CHECK_EQ(etr_vkn_draw_stat("notgfx"), 1); CHECK_EQ(etr_vkn_draw_stat("gfailed"), 1);   // [хвосты 26.11] C (3D pool) ready
+    CHECK_EQ(etr_vkn_draw_stat("gw_pool3d"), 0); CHECK_EQ(etr_vkn_draw_stat("pool3d"), 1); CHECK_EQ(etr_vkn_draw_stat("gw_missing"), 1);
     g_since = mk_seq;
     frame_draws(0);
     // OPAQUE
     VkCommandBuffer cb = g_cb7;
-    CHECK_EQ(count_ops(cb, MK_E_DRAW_IDX), 4); CHECK_EQ(g_ind_draws, 1);
-    CHECK_EQ(etr_vkn_draw_stat("draws"), 5); CHECK_EQ(etr_vkn_draw_stat("draws_ind"), 1);
-    CHECK_EQ(etr_vkn_draw_stat("drop_failed"), 2); CHECK_EQ(etr_vkn_draw_stat("drop_index"), 1); CHECK_EQ(etr_vkn_draw_stat("drop_itype"), 1);
+    CHECK_EQ(count_ops(cb, MK_E_DRAW_IDX), 6); CHECK_EQ(g_ind_draws, 1);   // 4 of A, the 3D pool program, the byte indices
+    CHECK_EQ(etr_vkn_draw_stat("draws"), 7); CHECK_EQ(etr_vkn_draw_stat("draws_ind"), 1);
+    CHECK_EQ(etr_vkn_draw_stat("drop_failed"), 1); CHECK_EQ(etr_vkn_draw_stat("drop_index"), 1); CHECK_EQ(etr_vkn_draw_stat("drop_itype"), 0);
+    CHECK_EQ(etr_vkn_draw_stat("idx8"), 1); CHECK_EQ(etr_vkn_draw_stat("idx8_n"), 6);
     mk_ev e;
     CHECK(nth_op(cb, MK_E_BIND_PIPE, 0, &e) && e.u[0] == VK_PIPELINE_BIND_POINT_GRAPHICS);
-    CHECK_EQ(count_ops(cb, MK_E_BIND_PIPE), 1);   // one program, one key: one bind
+    CHECK_EQ(count_ops(cb, MK_E_BIND_PIPE), 3);   // A (one key for its four draws), C, A again
+    { mk_ev p; CHECK(nth_op(cb, MK_E_BIND_PIPE, 1, &p)); mk_obj *o = mk_obj_of(p.a[0]); mk_obj *l = o ? mk_obj_of(MK_H(o->gp.layout)) : NULL;
+      CHECK(o && l && l->nset == 3); }   // the 3D pool program: the heap sets + its own (the 3D array aliases set 0)
+    { mk_ev ib; CHECK(nth_op(cb, MK_E_BIND_IB, 1, &ib) && ib.u[0] == VK_INDEX_TYPE_UINT16);   // the byte draw: a 16-bit copy in the ring
+      mk_obj *b = mk_obj_of(ib.a[0]); const uint16_t *x = b && b->cpu ? (const uint16_t *)((const uint8_t *)b->cpu + ib.off[0]) : NULL;
+      CHECK(x && x[0] == 0 && x[1] == 0 && x[2] == 1 && x[3] == 0 && x[4] == 2 && x[5] == 0); }   // (the bytes of the uint16 list 0, 1, 2 ...)
     int heaps = 0; { mk_ev h; for (int k = 0; sets_at(cb, 0, &h, k); k++) if (h.u[2] == 2 && h.n == 0) heaps++; } CHECK_EQ(heaps, 1);   // the heaps once
     mk_ev s0, s1, s2;
     CHECK(sets_at(cb, 2, &s0, 0) && sets_at(cb, 2, &s1, 1) && sets_at(cb, 2, &s2, 2));
@@ -332,12 +355,12 @@ static void run_draw(void) {
     { const uint8_t *p = desc_bytes(s0.a[1], 12, s0.dyn[2]); CHECK(p && *(const uint32_t *)p == 0x11111111u && ((const uint32_t *)p)[3] == 3);
       p = desc_bytes(s1.a[1], 12, s1.dyn[2]); CHECK(p && *(const uint32_t *)p == 0x22222222u);
       p = desc_bytes(s2.a[1], 12, s2.dyn[2]); CHECK(p && *(const uint32_t *)p == 0x33333333u); }
-    CHECK_EQ(count_ops(cb, MK_E_BIND_SETS), 1 + 3);   // heaps + 3 program-set binds for 4 draws (the second draw: nothing again)
+    CHECK_EQ(count_ops(cb, MK_E_BIND_SETS), 1 + 3 + 2);   // heaps + 3 program-set binds for 4 draws (the second draw: nothing again) + C + A again
     CHECK_EQ(etr_vkn_draw_stat("set_fast"), 1);
     { const mk_dw *t = mk_set_dw((VkDescriptorSet)(uintptr_t)s0.a[1], 10, 0); vkn_img *im = etr_vkn_tex_img(&g_tex[CTX_N + 1]);
       CHECK(t && im && t->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && t->smp != VK_NULL_HANDLE); }   // texture id 3 from the uniform word
     CHECK_EQ(count_ops(cb, MK_E_BIND_VB), 2);   // stream 0 + the zero binding 15, once
-    CHECK_EQ(count_ops(cb, MK_E_BIND_IB), 1);
+    CHECK_EQ(count_ops(cb, MK_E_BIND_IB), 2);
     CHECK(nth_op(cb, MK_E_BIND_IB, 0, &e) && e.u[0] == VK_INDEX_TYPE_UINT16 && e.off[0] == g_pool->buf_off + 0x3000);
     CHECK(nth_op(cb, MK_E_DRAW_IDX, 0, &e) && e.u[0] == 6);
     CHECK(nth_op(cb, MK_E_SCISSOR, 0, &e) && e.rect.offset.x == 8 && e.rect.offset.y == 4 && e.rect.extent.width == 56 && e.rect.extent.height == 28);
@@ -357,7 +380,7 @@ static void run_draw(void) {
     // a second frame: the same draws, the other ring slot: everything bound again in the new buffer, the sets found again
     const uint64_t hits = etr_vkn_draw_stat("set_hit");
     g_since = mk_seq; frame_draws(1);
-    CHECK_EQ(count_ops(g_cb7, MK_E_DRAW_IDX), 4); CHECK(etr_vkn_draw_stat("set_hit") > hits);
+    CHECK_EQ(count_ops(g_cb7, MK_E_DRAW_IDX), 6); CHECK(etr_vkn_draw_stat("set_hit") > hits);
     etr_vkn_draw_census();
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
     fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
@@ -367,12 +390,107 @@ static void run_cost0(void) {
     CHECK_EQ(etr_vkn_draw_cost(), 0);
     g_since = mk_seq; frame_draws(0);
     VkCommandBuffer cb = g_cb7;
-    CHECK_EQ(count_ops(cb, MK_E_DRAW_IDX), 4);
-    int ps = 0; { mk_ev h; for (int k = 0; sets_at(cb, 2, &h, k); k++) ps++; } CHECK_EQ(ps, 4);   // every draw its set
-    int hp = 0; { mk_ev h; for (int k = 0; sets_at(cb, 0, &h, k); k++) hp++; } CHECK_EQ(hp, 4);   // and the heaps
-    CHECK_EQ(count_ops(cb, MK_E_BIND_IB), 4); CHECK_EQ(count_ops(cb, MK_E_BIND_VB), 8);
+    CHECK_EQ(count_ops(cb, MK_E_DRAW_IDX), 6);
+    int ps = 0; { mk_ev h; for (int k = 0; sets_at(cb, 2, &h, k); k++) ps++; } CHECK_EQ(ps, 6);   // every draw its set
+    int hp = 0; { mk_ev h; for (int k = 0; sets_at(cb, 0, &h, k); k++) hp++; } CHECK_EQ(hp, 6);   // and the heaps
+    CHECK_EQ(count_ops(cb, MK_E_BIND_IB), 6); CHECK_EQ(count_ops(cb, MK_E_BIND_VB), 12);
     CHECK_EQ(etr_vkn_draw_stat("set_fast"), 0);
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+}
+static void run_pool3d0(void) {   // [хвосты 26.11] the 2.3 behaviour: a 3D pool program fails, its draws dropped
+    setenv("DM_VK_NATIVE_POOL3D", "0", 1);
+    setup(NULL);
+    CHECK_EQ(etr_vkn_draw_stat("ready"), 2); CHECK_EQ(etr_vkn_draw_stat("gw_pool3d"), 1); CHECK_EQ(etr_vkn_draw_stat("pool3d"), 0);
+    g_since = mk_seq; frame_draws(0);
+    CHECK_EQ(count_ops(g_cb7, MK_E_DRAW_IDX), 5); CHECK_EQ(etr_vkn_draw_stat("drop_failed"), 2);
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+}
+// ---- [хвосты 26.11] scheme "в": the flag writer variant; the draw-part probes; byte indices with restart ----
+enum { SURF = 0x80000 };
+static int gfx_binds(VkCommandBuffer cb) { int n = 0; mk_ev e; for (int k = 0; nth_op(cb, MK_E_BIND_PIPE, k, &e); k++) n += e.u[0] == VK_PIPELINE_BIND_POINT_GRAPHICS; return n; }   // (2.6's fold is a compute bind)   // the engine's surface report array (slot * 32) in pool memory
+static win_t g_win; static sync_t g_acq_sync; static int g_present;   // run_passkey: frames end with a present (the profiler counts frames by them)
+static void frame_v(int slot) {
+    for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][slot], UINT64_MAX); begin(cbuf(c, slot)); }
+    void *c7 = cbuf(7, slot), *c5 = cbuf(5, slot);
+    g_cb7 = etr_vkn_rec_cb(etr_vkn_rec_cur(c7)); g_cb5 = etr_vkn_rec_cb(etr_vkn_rec_cur(c5));
+    const NVNbufferRange v0 = {A(0x2000), 64 * 16};
+    // DEPTH_OCCLUSION, the pre-pass: two brackets of the depth-only program B, one of program A (its own fragment stage)
+    engine_cache(5, NULL, &g_tex[CTX_N], 0x4000); setrt(c5, NULL, &g_tex[CTX_N]);
+    bind_prog(c5, g_prog[1]);
+    const NVNbufferRange b1 = {A(0x1500), 256}; bind_ubos(c5, NVN_SHADER_STAGE_VERTEX, 1, 1, &b1);
+    bind_vbs(c5, 0, 1, &v0);
+    for (int s = 0; s < 2; s++) { reset_c(c5); draw_el(c5, NVN_INDEX_TYPE_UNSIGNED_INT, 3, A(0x3000)); report_c(c5, A(SURF) + 32 * s); }
+    bind_prog(c5, g_prog[0]);
+    reset_c(c5); draw_el(c5, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000)); report_c(c5, A(SURF) + 64);
+    // OPAQUE: 70 draws, each after its 16-byte update (the probes sample 1 of 64), then a byte-index strip with restart
+    engine_cache(7, &g_tex[7], &g_tex[CTX_N], 0x4000); setrt(c7, &g_tex[7], &g_tex[CTX_N]);
+    bind_prog(c7, g_prog[0]);
+    const NVNbufferRange vs[3] = {{A(0x1100), 256}, {A(0x1200), 256}, {A(0x1300), 256}}, fs[2] = {{A(0x1000), 256}, {A(0x1400), 256}};
+    bind_ubos(c7, NVN_SHADER_STAGE_VERTEX, 0, 3, vs); bind_ubos(c7, NVN_SHADER_STAGE_FRAGMENT, 0, 2, fs);
+    bind_ubo(c7, NVN_SHADER_STAGE_VERTEX, 8, A(0x1800), 16); bind_vbs(c7, 0, 1, &v0);
+    for (int k = 0; k < 70; k++) { const uint32_t d[4] = {(uint32_t)k, 1, 2, 3}; update_ubo(c7, A(0x1800), 16, 0, 16, d); draw_el(c7, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000)); }
+    ((void (*)(NVNcommandBuffer *, uint32_t, int))i_prst)(c7, 1, 0xff);
+    draw_prim(c7, NVN_DRAW_PRIMITIVE_TRIANGLE_STRIP, NVN_INDEX_TYPE_UNSIGNED_BYTE, 6, A(0x3200));
+    for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, slot))); qfence(&g_slot_sync[c][slot]); }
+    qfence(&g_frame_sync[slot]); flush();
+    if (g_present) {
+        int idx = -1; ((NVNwindowAcquireTextureResult (*)(NVNwindow *, NVNsync *, int *))i_acq)((NVNwindow *)&g_win, (NVNsync *)&g_acq_sync, &idx);
+        ((void (*)(NVNqueue *, NVNwindow *, int))i_pres)(NULL, (NVNwindow *)&g_win, idx);
+    }
+    swait(&g_frame_sync[slot], UINT64_MAX);
+    if (g_present) swait(&g_acq_sync, UINT64_MAX);
+}
+// [хвосты 26.11] the profiler names a pass by the fragment key of the draw that opens it (package 2.3's program): fs=? must not stay
+static void run_passkey(void) {
+    setenv("DM_VK_NATIVE_PROF", "3", 1); mk_ts_period = 1.0f;
+    setup(NULL);
+    static tex_t wt[2]; mktex(&wt[0], NVN_FORMAT_RGBA8, 64, 32, 400); mktex(&wt[1], NVN_FORMAT_RGBA8, 64, 32, 401);
+    g_win.ntex = 2; g_win.tex[0] = (NVNtexture *)&wt[0]; g_win.tex[1] = (NVNtexture *)&wt[1]; g_win.interval = 1; g_present = 1;
+    frame_v(0);
+    usleep(2100000);   // the first detailed frame comes 2 s after the install
+    for (int f = 1; f < 10; f++) frame_v(f & 1);
+    etr_vkn_prof_census();
+    char hex[17]; xbg_shader_control_key(g_ctrl[1], hex);
+    fprintf(stderr, "AKEY %s\n", hex);
+    CHECK(etr_vkn_draw_pass_key(7) == 0);   // (no draw is opening a pass now)
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+static void run_v(void) {
+    mk_feat_vis = 1; mk_cond_ext = 1; dm_vk_cond_render = 1;
+    setenv("DM_VK_NATIVE_VIS", "3", 1); setenv("DM_VK_NATIVE_PROF", "3", 1);
+    setup(NULL);
+    *(uint64_t *)(B + 0x76a2978) = A(SURF);
+    const uint8_t strip[6] = {0, 1, 0xff, 2, 3, 4}; memcpy(g_mem + 0x3200, strip, 6);
+    g_since = mk_seq; frame_v(0);
+    CHECK_EQ(etr_vkn_vis_scheme(), 3);
+    CHECK_EQ(etr_vkn_draw_stat("w_var"), 1); CHECK_EQ(etr_vkn_draw_stat("w_own"), 1); CHECK_EQ(etr_vkn_draw_stat("w_fail"), 0);
+    CHECK_EQ(etr_vkn_vis_stat("w_yes"), 2); CHECK_EQ(etr_vkn_vis_stat("w_done"), 2); CHECK_EQ(etr_vkn_vis_stat("w_no"), 0);
+    CHECK_EQ(etr_vkn_vis_stat("v_known"), 1); CHECK_EQ(etr_vkn_vis_stat("v_unknown"), 2);
+    // the pre-pass buffer: B, B's variant, A
+    CHECK_EQ(count_ops(g_cb5, MK_E_DRAW_IDX), 3); CHECK_EQ(gfx_binds(g_cb5), 3);
+    { mk_ev p0, p1; CHECK(nth_op(g_cb5, MK_E_BIND_PIPE, 0, &p0) && nth_op(g_cb5, MK_E_BIND_PIPE, 1, &p1));
+      mk_obj *o0 = mk_obj_of(p0.a[0]), *o1 = mk_obj_of(p1.a[0]); mk_obj *l1 = o1 ? mk_obj_of(MK_H(o1->gp.layout)) : NULL;
+      CHECK(o0 && o0->gp.nst == 1);   // B: vertex only
+      CHECK(o1 && o0 && o1->gp.nst == 2 && o1->gp.stage[1] == VK_SHADER_STAGE_FRAGMENT_BIT && o1->gp.module[1] == vkn_vis_v_module(3) && o1->gp.module[0] == o0->gp.module[0]);
+      CHECK(l1 && l1->nset == 4 && l1->setl[3] == vkn_vis_v_dsl()); }
+    { mk_ev w; CHECK(sets_at(g_cb5, 3, &w, 0)); CHECK_EQ(w.n, 1); CHECK(w.a[1] == MK_H(vkn_vis_v_set())); CHECK_EQ(w.dyn[0] % vkn_device()->props.limits.minUniformBufferOffsetAlignment, 0);
+      CHECK(!sets_at(g_cb5, 3, &w, 1)); }   // only the flagged draw
+    // the byte strip: 0xff -> 0xffff (restart), the pipeline with restart
+    { mk_ev ib; const int n = count_ops(g_cb7, MK_E_BIND_IB); CHECK(n >= 2 && nth_op(g_cb7, MK_E_BIND_IB, n - 1, &ib) && ib.u[0] == VK_INDEX_TYPE_UINT16);
+      mk_obj *b = mk_obj_of(ib.a[0]); const uint16_t *x = b && b->cpu ? (const uint16_t *)((const uint8_t *)b->cpu + ib.off[0]) : NULL;
+      CHECK(x && x[0] == 0 && x[1] == 1 && x[2] == 0xffff && x[3] == 2 && x[5] == 4);
+      mk_ev p; const int np = count_ops(g_cb7, MK_E_BIND_PIPE); CHECK(np >= 2 && nth_op(g_cb7, MK_E_BIND_PIPE, np - 1, &p));
+      mk_obj *o = mk_obj_of(p.a[0]); CHECK(o && o->gp.restart && o->gp.topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP); }
+    g_since = mk_seq; frame_v(1);
+    CHECK_EQ(etr_vkn_draw_stat("w_var"), 3);   // the context's guess now flags its first bracket too; the variant pipeline found again
+    CHECK_EQ(gfx_binds(g_cb5), 2);   // the variant (two brackets), A
+    // the probes: 142 OPAQUE draws -> 2 sampled (the 64th, the 128th), each with its 16-byte update timed
+    vkn_mprof_stats ms; vkn_mprof_stats_get(&ms);
+    CHECK_EQ(ms.dsamples, 2); CHECK_EQ(ms.dpart_n[VKN_MP_D_UBO16], 2); CHECK_EQ(ms.dpart_n[VKN_MP_D_CMD], 2); CHECK_EQ(ms.dpart_n[VKN_MP_D_TAIL], 2); CHECK(ms.dpart_n[VKN_MP_D_STATE] >= 4);
+    etr_vkn_prof_census(); etr_vkn_draw_census();
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
 }
 static void run_sets(void) {
     // ids 40 (binding 0, set 0), 41 (pool texture binding 16), 42 (pool sampler binding 22), 43 (set 5: left alone)
@@ -435,11 +553,18 @@ int main(void) {
     static char out[1 << 21];
     CHECK(run(run_draw, "run_draw", out, sizeof out) == 0);
     HAS("[vkn] draw (package 2.3): 21 native entries"); HAS("[vkn] old layers off (2.7):");
-    HAS("[vkn] draw/10s: 10 draws recorded since start"); HAS("[vkn] draw programs: set 5");
-    HAS(RED "[vkn] draw: graphics program"); HAS("3D pool array"); HAS(RED "[vkn] draw: a draw was dropped (program failed)");
-    HAS(RED "[vkn] draw: a draw was dropped (index buffer in no pool)"); HAS(RED "[vkn] draw: a draw was dropped (byte indices)");
+    HAS("[vkn] draw/10s: 14 draws recorded since start"); HAS("[vkn] draw programs: set 5");
+    HAS(RED "[vkn] draw: graphics program"); HAS(RED "[vkn] draw: a draw was dropped (program failed)");
+    HAS(RED "[vkn] draw: a draw was dropped (index buffer in no pool)"); CHECK(!strstr(out, "dropped (byte indices)"));
+    HAS("programs with a 3D pool array on the texture heap 1 (DM_VK_NATIVE_POOL3D=1)");
     CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     CHECK(run(run_cost0, "run_cost0", out, sizeof out) == 0); HAS("DM_VK_NATIVE_COST=0");
+    CHECK(run(run_pool3d0, "run_pool3d0", out, sizeof out) == 0); HAS("DM_VK_NATIVE_POOL3D=0"); HAS(RED "[vkn] draw: graphics program"); HAS("3D pool array");   // [хвосты 26.11]
+    CHECK(run(run_v, "run_v", out, sizeof out) == 0); HAS("scheme 3 = \"в\" (the pre-pass flag)");   // (the PERF / draw-part lines need presents: the stats above)
+    HAS("\"в\" writer: variant draws 3, own fragment stage (unknown) 2, variant failed 0"); HAS("byte-index draws widened 2 (12 indices)"); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+    CHECK(run(run_passkey, "run_passkey", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+    { const char *a = strstr(out, "AKEY "); char want[160] = "?"; if (a) snprintf(want, sizeof want, "OPAQUE pass fs=%.16s RGBA8 +D32FS8 64x32", a + 5); HAS(want); }
+    HAS("DEPTH_OCCLUSION pass fs=none depth-only D32FS8 64x32"); CHECK(!strstr(out, "pass fs=?"));
     CHECK(run(run_sets, "run_sets", out, sizeof out) == 0);
     CHECK(run(run_oldoff, "run_oldoff", out, sizeof out) == 0); HAS("[vkn] old layers off (2.7): 7 switches forced: DM_GFX_NO_WARM=1 (was unset), DM_GFX_WARM_SHADERS=0 (was 1)");
     CHECK(run(run_oldoff_bisect, "run_oldoff_bisect", out, sizeof out) == 0); HAS("DM_VK_NATIVE_OLD_OFF=0");
