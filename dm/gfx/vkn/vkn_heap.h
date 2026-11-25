@@ -49,12 +49,14 @@ typedef struct vkn_img_desc {
 typedef struct vkn_view_desc {
     VkImageViewType type; VkFormat format; uint32_t base_level, levels, base_layer, layers;
     VkComponentMapping swz; VkImageAspectFlags aspect;
+    uint32_t att;   // [2.4] 1 = an attachment view (vkn_rpass): every aspect of a depth / stencil format (a sampled view has one)
 } vkn_view_desc;
 typedef struct vkn_img vkn_img;
 struct vkn_img {
     VkImage img; vkn_img_desc d; uint64_t tag;     // the owner's key
     uint64_t need, align; uint32_t type_bits;      // memory requirements
     VkDeviceMemory mem; uint64_t mem_off; int32_t chunk; uint8_t bound, lazy_reason;
+    uint32_t rp_state;                             // [2.4] vkn_rpass (atomic): 0 = no frame used it yet (UNDEFINED), 1 = entered its resting layout
     // private
     struct vkn_view_ent *views; uint32_t nviews; uint64_t release_ns; vkn_img *next;
 };

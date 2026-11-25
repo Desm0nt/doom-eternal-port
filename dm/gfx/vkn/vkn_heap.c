@@ -170,6 +170,7 @@ VkImageView vkn_img_view(vkn_img *im, const vkn_view_desc *v) {
     if (!k.layers || k.base_layer + k.layers > im->d.layers) k.layers = im->d.layers - k.base_layer;
     if (k.format == VK_FORMAT_UNDEFINED) k.format = im->d.format;
     k.aspect = aspect_of(k.format, k.aspect);
+    if (k.att) { const int z = vkn_fmt_is_depth(k.format); k.att = 1; k.aspect = !z ? VK_IMAGE_ASPECT_COLOR_BIT : z == 3 ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : k.aspect; }   // [2.4] attachment: every aspect
     if ((k.type == VK_IMAGE_VIEW_TYPE_CUBE || k.type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) && (!(im->d.flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) || k.layers % 6))
         k.type = k.layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
     if (k.type == VK_IMAGE_VIEW_TYPE_CUBE && k.layers != 6) k.type = VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;

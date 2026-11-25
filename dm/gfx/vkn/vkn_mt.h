@@ -84,6 +84,7 @@ void vkn_mt_census(vkn_mt_snap *out, int log);
 int vkn_mt_vk_init(void);                 // 0 = ok (or done before); -1 = no device yet; -2 = a Vulkan call failed (logged)
 int vkn_mt_vk_ready(void);
 VkCommandBuffer vkn_mt_vk_cb(uint32_t ctx);   // the buffer of the context's current ring slot (VK_NULL_HANDLE before init)
+VkCommandBuffer vkn_mt_vk_cb_slot(uint32_t ctx, uint32_t slot);   // [2.1] the buffer of ring slot `slot` (vkn_mtf submits a listed one)
 // Reset + begin / end the current slot's buffer (stage 2 and the host test; mode 2 records nothing). The caller guarantees the GPU is done
 // with it (the engine's ring wait). 0 = ok.
 int vkn_mt_vk_begin(uint32_t ctx);

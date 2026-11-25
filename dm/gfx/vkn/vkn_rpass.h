@@ -1,0 +1,98 @@
+// [ETERNAL route B] vkn_rpass: render passes of the multi-context recording (docs/NATIVE_PLAN_2026-11-25.md 3.8, package 2.4). Shared
+// core (dm/gfx/vkn rules): no game addresses, no NVN; dm/host/hle_etr_vkn_pass.c resolves the engine's targets to vkn_img + level /
+// layer and calls in here. One vkn_rp_rec per engine context; a rec is used only by the thread that writes its context.
+//
+// The rules:
+//   - RESTING LAYOUTS. Contexts are recorded at the same time on different threads and executed later in array order, so no recorder can
+//     know the layout another context leaves an image in. Every image therefore has one resting layout (vkn_rp_rest: GENERAL for
+//     storage images, DEPTH_STENCIL_READ_ONLY_OPTIMAL for sampled depth, SHADER_READ_ONLY_OPTIMAL for sampled colour, else the
+//     attachment layout) and every command buffer leaves every image in it: a render pass has initial = final = rest (subpass:
+//     attachment-optimal), a copy / clear-image transitions rest -> TRANSFER -> rest around itself. An image enters rest once, in the
+//     frame prologue (vkn_mtf_prologue) at its first use: UNDEFINED -> rest, colour / depth attachments ZERO-FILLED on the way
+//     ("ни разу не писанная цель заливается нулями"); vkn_rp_use (packages 2.3 / 2.5 call it for what they sample / write).
+//   - LAZY BEGIN. vkn_rp_targets only remembers the set (ends an open pass of another set); the pass begins at the first
+//     vkn_rp_inside (the first draw) with the current set.
+//   - CLEARS FOLD. A clear while no pass is open is remembered; the pass that opens on that attachment begins with loadOp CLEAR (no pass
+//     of its own: the PC build opens 9 clear-only passes of 34). A clear while the pass is open: vkCmdClearAttachments. A remembered clear
+//     that no pass takes (the set changes, vkn_rp_outside, the recording closes) runs as vkCmdClearColorImage /
+//     vkCmdClearDepthStencilImage outside a pass; a partial one (the engine's scissor smaller than the target) as a pass of its own with
+//     vkCmdClearAttachments (counted "clear-only pass").
+//   - Load / store: LOAD unless CLEAR (the content is always defined: zero-filled or written); STORE always. Discards are package 4.2.
+//   - Dependencies of every pass: the external ones cover earlier attachment / transfer / shader writes and reads of its attachments
+//     and make its writes visible to every later stage (the engine's own barriers do the rest, package 2.5).
+//   - Framebuffers are made per pass begin and live with the recording (destroyed when the same ring slot begins again: the GPU is done
+//     then); render passes are cached for good (key: formats, samples, load ops, resting layouts).
+//   - Dynamic rendering is not used: VK_KHR_dynamic_rendering is not in the device's extension set (android/vulkan_present.cpp) nor in
+//     the trampoline list (android/vk_tramp_names.h), and the stock Adreno 6xx / older Mali drivers lack it; render pass objects are
+//     what tile GPUs read their load / store plan from (package 4.2) anyway. vkn_rp_caps says so in the log.
+#ifndef DM_VKN_RPASS_H
+#define DM_VKN_RPASS_H
+#include <stdint.h>
+#include <vulkan/vulkan.h>
+#include "vkn_heap.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+enum { VKN_RP_COLORS = 8 };
+VkImageLayout vkn_rp_rest(const vkn_img *im);           // the image's resting layout (by usage and format)
+VkImageAspectFlags vkn_rp_aspects(VkFormat f);          // every aspect of the format
+// The image has entered its resting layout or will before anything queued after this call runs (the init is put into the prologue
+// once). 0 = ok; -1 = no memory bound / no device (the caller must not use it).
+int vkn_rp_use(vkn_img *im);
+
+typedef struct vkn_rp_att { vkn_img *img; uint32_t level, layer; } vkn_rp_att;   // img NULL = slot unbound
+typedef struct vkn_rp_info {
+    VkRenderPass rp; uint32_t ncolor;                   // the open pass (pipelines: any pass of the same formats is compatible)
+    VkFormat color[VKN_RP_COLORS]; VkFormat depth;      // VK_FORMAT_UNDEFINED = unbound slot / no depth
+    VkSampleCountFlagBits samples; uint32_t w, h;
+} vkn_rp_info;
+
+typedef struct vkn_rp_rec vkn_rp_rec;
+vkn_rp_rec *vkn_rp_rec_new(uint32_t ctx);
+// A recording of the rec's context began in cb on ring slot `slot` (the GPU finished that slot's last recording: its framebuffers go).
+void vkn_rp_rec_begin(vkn_rp_rec *r, VkCommandBuffer cb, uint32_t slot);
+void vkn_rp_rec_close(vkn_rp_rec *r);                   // before vkEndCommandBuffer: ends the pass, runs remembered clears
+// The engine's targets (SetRenderTargets): n colour slots (color[i].img NULL = unbound), depth (NULL / .img NULL = none).
+void vkn_rp_targets(vkn_rp_rec *r, uint32_t n, const vkn_rp_att *color, const vkn_rp_att *depth);
+void vkn_rp_scissor(vkn_rp_rec *r, int32_t x, int32_t y, int32_t w, int32_t h);   // the engine's scissor (clears respect it, as NVN's)
+void vkn_rp_scissor_reset(vkn_rp_rec *r);              // no scissor (whole target)
+// Clears of the current targets. Colour: slot idx, the value as the engine gave it (float bits), mask of R G B A (only 0xf folds;
+// another mask is counted and executed as a full clear). Depth / stencil: which aspects.
+void vkn_rp_clear_color(vkn_rp_rec *r, uint32_t idx, const VkClearColorValue *v, uint32_t mask);
+void vkn_rp_clear_ds(vkn_rp_rec *r, int depth_on, float depth, int stencil_on, uint32_t stencil);
+// The pass of the current targets is open (begun now if needed). 0 = open (*info filled when info != NULL); -1 = no targets / no
+// memory / failure (the draw must be dropped; counted).
+int vkn_rp_inside(vkn_rp_rec *r, vkn_rp_info *info);
+// Outside any pass: ends an open pass and runs remembered clears (compute, copies, barriers, image clears follow).
+void vkn_rp_outside(vkn_rp_rec *r);
+int vkn_rp_is_open(const vkn_rp_rec *r);
+// The set this recording opened its first / last pass on (0 = none): the frame census counts neighbouring contexts whose passes
+// could be one (package 4.2).
+uint64_t vkn_rp_first_set(const vkn_rp_rec *r);
+uint64_t vkn_rp_last_set(const vkn_rp_rec *r);
+
+// The NVN viewport in Vulkan (the old path's xbg_nvn_viewport: NDC +1 at the top row, negative height, maintenance1 / Vulkan 1.1).
+static inline VkViewport vkn_rp_viewport(float x, float y, float w, float h, float zn, float zf) {
+    VkViewport v = {x, y + h, w, -h, zn, zf}; return v;
+}
+
+void vkn_rp_caps(void);   // one log line: what the device offers and what is used (at the first recording with a device)
+
+typedef struct vkn_rp_stats {
+    uint64_t begins, ends, sets, reopen_same, clears_folded, clears_att, clears_img, clear_only_passes, clears_mask, clears_lost;
+    uint64_t inits, zero_fills, no_targets, no_view, no_memory, size_mismatch, rp_made, rp_fail, fb_made, fb_fail, draws_inside, outside_ends;
+    uint64_t clears_flushed_outside;
+    uint64_t begins_ctx[32];
+} vkn_rp_stats;
+void vkn_rp_stats_get(vkn_rp_stats *s);
+// The pass log (DM_VK_NATIVE_PASSLOG >= 2): every pass begun while armed, in begin order. vkn_rp_log_arm(n) records the next n
+// begins; vkn_rp_log_take copies what was recorded (and disarms).
+typedef struct vkn_rp_log { uint32_t ctx, ncolor, w, h, loads, clears, draws; VkFormat color0, depth; uint64_t set; } vkn_rp_log;
+void vkn_rp_log_arm(uint32_t n);
+uint32_t vkn_rp_log_take(vkn_rp_log *out, uint32_t cap);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

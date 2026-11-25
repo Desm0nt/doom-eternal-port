@@ -1,0 +1,346 @@
+// [ETERNAL route B] Host test of dm/gfx/vkn/vkn_mtf.c (package 2.1) and vkn_rpass.c (package 2.4) against the mock Vulkan of
+// tests/vkn_mock_vk.h with its validator on (every submitted buffer replayed in queue order: image layouts, pass begin / end pairing,
+// commands legal inside / outside a pass, render area) and fences held until somebody waits (mk_fence_hold: the GPU finishes in queue
+// order when waited for).
+//   one       DM_VK_NATIVE_SUBMIT=1: 13 contexts begun in array order, recorded on 5 threads, ended and queued in array order, slot /
+//             frame serials, ONE vkQueueSubmit per frame with the 13 buffers in array order; the engine's ring wait (a wait on the slot
+//             serial before the begin two frames later) leaves the frame core nothing to wait for (ring waits 0);
+//   each      DM_VK_NATIVE_SUBMIT=0: 13 submits a frame, each with its fence;
+//   early     a wait on a queued, not yet flushed serial flushes first (no hang), counted;
+//   ring      a begin on a slot whose last submit still runs waits for it (counted) - the engine forgot its ring wait;
+//   gate      the event wait of END_FRAME: the flush submits 0..11, the poke with the word unchanged nothing, the word set + poke the
+//             rest; a gate nobody opens is forced after gate_ms by a wait / by the present (red, counted);
+//   prologue  recorded from 5 threads at once while frames are submitted: always first in a submit;
+//   present   the image is TRANSFER_SRC when the presenter sees it, back in its resting layout after the next submit;
+//   passes    resting layouts (every image back in rest after every submit), zero-fill at the first use (in the prologue), lazy begin,
+//             clears folded into loadOp CLEAR, a clear inside an open pass = vkCmdClearAttachments, a clear no pass takes = an image
+//             clear, a partial (scissored) one = a clear-only pass, reopen of the same set counted, the pass log, framebuffers freed
+//             with their ring slot; passes on 13 contexts from 5 threads at once (TSan).
+// Ends with "vkn_mtf_test: N checks passed" (exit 0). Build + run: tests/vkn_host_test.sh.
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "vkn_mock_vk.h"
+#include "../vkn.h"
+#include "../vkn_mt.h"
+#include "../vkn_mtf.h"
+#include "../vkn_rpass.h"
+#include "../vkn_heap.h"
+
+static int g_checks, g_fails;
+#define CHECK(c) do { __atomic_add_fetch(&g_checks, 1, __ATOMIC_RELAXED); if (!(c)) { __atomic_add_fetch(&g_fails, 1, __ATOMIC_RELAXED); printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
+#define CHECK_EQ(a, b) do { const long long a_ = (long long)(a), b_ = (long long)(b); __atomic_add_fetch(&g_checks, 1, __ATOMIC_RELAXED); \
+    if (a_ != b_) { __atomic_add_fetch(&g_fails, 1, __ATOMIC_RELAXED); printf("FAIL %s:%d: %s == %s (%lld vs %lld)\n", __FILE__, __LINE__, #a, #b, a_, b_); } } while (0)
+
+enum { NCTX = 13, NTHR = 5 };
+static const char *const k_ctx[NCTX] = {"MAIN", "VIEW_MAIN", "MVP_CULLING", "STREAMING", "CLUSTER_SETUP_SHADOWS", "DEPTH_OCCLUSION", "CLUSTER_SETUP_TILES",
+                                         "OPAQUE", "GPU_PARTICLE_SIMULATE", "LIGHTATLAS_FOG_DEFERRED", "EMISSIVE_BLEND", "POST_PROCESS_GUI", "END_FRAME"};
+static const char *const k_kind[2] = {"BeginRecording", "EndRecording"};
+
+// ---- the presenter (android/vulkan_present.cpp in the game) ----
+static _Atomic int g_presents; static VkImageLayout g_pres_layout; static VkImage g_pres_img;
+int dm_vk_present_image(VkImage image, VkFormat format, uint32_t width, uint32_t height, const int32_t crop[4], int32_t interval) {
+    (void)format; (void)width; (void)height; (void)crop; (void)interval;
+    mk_obj *o = mk_obj_of((uint64_t)(uintptr_t)image);
+    pthread_mutex_lock(&mk_mu); g_pres_layout = o ? o->gpu_layout : VK_IMAGE_LAYOUT_UNDEFINED; pthread_mutex_unlock(&mk_mu);
+    g_pres_img = image; atomic_fetch_add(&g_presents, 1);
+    return 0;
+}
+static VkImageLayout layout_of(VkImage img) { mk_obj *o = mk_obj_of((uint64_t)(uintptr_t)img); pthread_mutex_lock(&mk_mu); const VkImageLayout l = o ? o->gpu_layout : VK_IMAGE_LAYOUT_MAX_ENUM; pthread_mutex_unlock(&mk_mu); return l; }
+
+static vkn_img *mkimg(VkFormat f, uint32_t w, uint32_t h, VkImageUsageFlags u) {
+    vkn_img_desc d; memset(&d, 0, sizeof d);
+    d.type = VK_IMAGE_TYPE_2D; d.format = f; d.w = w; d.h = h; d.d = 1; d.layers = 1; d.levels = 2; d.samples = VK_SAMPLE_COUNT_1_BIT; d.usage = u;
+    vkn_img *im = vkn_img_create(&d, (uint64_t)w * 7 + h, NULL);
+    if (im) vkn_img_bind(im);
+    return im;
+}
+enum { RT = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+       DS = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT };
+
+// ---- a frame of the engine ----
+static vkn_rp_rec *g_rec[NCTX];
+static vkn_img *g_col[NCTX], *g_dep, *g_win;
+static uint64_t g_slot_serial[NCTX][2];
+typedef struct { int frame, t; } job;
+static void record_ctx(int c, int frame) {
+    vkn_rp_rec *r = g_rec[c];
+    // each context: set its targets, clear, two "draws" (inside), a compute in between (outside), a second set
+    vkn_rp_att col = {g_col[c], 0, 0}, dep = {g_dep, 0, 0};
+    vkn_rp_targets(r, 1, &col, c % 2 ? &dep : NULL);
+    const VkClearColorValue cv = {{0.25f, 0.5f, 0.75f, 1.0f}};
+    vkn_rp_clear_color(r, 0, &cv, 0xf);
+    if (c % 2) vkn_rp_clear_ds(r, 1, 1.0f, 1, 0);
+    CHECK_EQ(vkn_rp_inside(r, NULL), 0);
+    CHECK_EQ(vkn_rp_inside(r, NULL), 0);
+    vkn_rp_outside(r);
+    CHECK_EQ(vkn_rp_inside(r, NULL), 0);   // the same set again (reopen counted)
+    if (c == NCTX - 2) { vkn_rp_att w = {g_win, 0, 0}; vkn_rp_targets(r, 1, &w, NULL); CHECK_EQ(vkn_rp_inside(r, NULL), 0); }   // POST_PROCESS_GUI draws the window
+    (void)frame;
+}
+static void *worker(void *a) {
+    const job *j = a;
+    for (int c = j->t; c < NCTX; c += NTHR) record_ctx(c, j->frame);
+    return NULL;
+}
+static void frame(int f, int threaded, uint64_t *frame_serial) {
+    const uint32_t slot = (uint32_t)f & 1;
+    for (int c = 0; c < NCTX; c++) {
+        // the engine's W_RingWait: the slot's sync before it begins the buffer again
+        if (g_slot_serial[c][slot]) CHECK(vkn_mtf_wait(g_slot_serial[c][slot], UINT64_MAX));
+        VkCommandBuffer cb = vkn_mtf_begin((uint32_t)c, slot);
+        CHECK(cb != VK_NULL_HANDLE);
+        vkn_rp_rec_begin(g_rec[c], cb, slot);
+    }
+    if (threaded) {
+        pthread_t t[NTHR]; job j[NTHR];
+        for (int i = 0; i < NTHR; i++) { j[i] = (job){f, i}; pthread_create(&t[i], NULL, worker, &j[i]); }
+        for (int i = 0; i < NTHR; i++) pthread_join(t[i], NULL);
+    } else for (int c = 0; c < NCTX; c++) record_ctx(c, f);
+    for (int c = 0; c < NCTX; c++) {   // W_EndSubmit in array order
+        vkn_rp_rec_close(g_rec[c]);
+        CHECK_EQ(vkn_mtf_end((uint32_t)c), 0);
+        const uint64_t s = vkn_mtf_queue((uint32_t)c);
+        CHECK(s > 0);
+        g_slot_serial[c][slot] = vkn_mtf_queued();   // QueueFenceSync(slot)
+        CHECK_EQ(g_slot_serial[c][slot], s);
+    }
+    *frame_serial = vkn_mtf_queued();   // QueueFenceSync(frame)
+    CHECK_EQ(vkn_mtf_flush(), 0);       // QueueFlush
+}
+static int in_order(void) {   // the newest submit carries the 13 context buffers in array order (after a prologue, if any)
+    VkCommandBuffer b[64]; const uint32_t n = vkn_mtf_last_submit(b, 64);
+    uint32_t k = n > NCTX ? n - NCTX : 0;
+    if (n < NCTX) return 0;
+    for (int c = 0; c < NCTX; c++) if (b[k + c] != vkn_mt_vk_cb_slot((uint32_t)c, vkn_mt_slot((uint32_t)c))) return 0;
+    return 1;
+}
+
+static void all_rest(const char *when) {
+    for (int c = 0; c < NCTX; c++) if (layout_of(g_col[c]->img) != vkn_rp_rest(g_col[c])) { printf("FAIL rest of colour %d after %s: %d\n", c, when, (int)layout_of(g_col[c]->img)); g_fails++; }
+    if (layout_of(g_dep->img) != vkn_rp_rest(g_dep)) { printf("FAIL rest of depth after %s: %d\n", when, (int)layout_of(g_dep->img)); g_fails++; }
+    g_checks++;
+}
+
+static void test_one(void) {
+    vkn_mtf_stats s0, s1; vkn_mtf_stats_get(&s0);
+    const int sub0 = mk_submits;
+    uint64_t fs[8];
+    for (int f = 0; f < 8; f++) {
+        frame(f, f >= 2, &fs[f]);
+        CHECK(in_order());
+        if (f >= 2) CHECK(vkn_mtf_wait(fs[f - 2], UINT64_MAX));   // 0x3299054: the frame two back
+    }
+    vkn_mtf_stats_get(&s1);
+    CHECK_EQ(mk_submits - sub0, 8);            // one vkQueueSubmit a frame
+    CHECK_EQ(s1.flushes - s0.flushes, 8);
+    CHECK_EQ(s1.queued - s0.queued, 8 * NCTX);
+    CHECK_EQ(s1.ring_waits - s0.ring_waits, 0);   // the engine's ring wait covered every begin
+    CHECK_EQ(s1.early_flushes - s0.early_flushes, 0);
+    CHECK(vkn_mtf_wait(fs[7], UINT64_MAX));
+    all_rest("8 frames");
+    vkn_rp_stats rs; vkn_rp_stats_get(&rs);
+    CHECK(rs.begins >= 8 * (NCTX * 2 + 1)); CHECK(rs.reopen_same >= 8 * NCTX); CHECK(rs.clears_folded >= 8 * NCTX);
+    CHECK_EQ(rs.no_targets, 0); CHECK_EQ(rs.no_view, 0);
+    CHECK(rs.zero_fills >= NCTX + 1);
+    vkn_mt_snap sn; vkn_mt_census(&sn, 0); CHECK_EQ(sn.order_errors, 0);
+}
+static void test_each(void) {
+    // a second core instance is not possible (one process, one queue): emulate submit 0 by the queue path itself
+    // (vkn_mtf_init is once; the mode is a run-time field for the test)
+    extern void vkn_mtf_test_set_submit(int);
+    vkn_mtf_test_set_submit(VKN_MTF_SUBMIT_EACH);
+    const int sub0 = mk_submits; uint64_t fs;
+    frame(8, 0, &fs);
+    CHECK_EQ(mk_submits - sub0, NCTX);
+    CHECK(vkn_mtf_wait(fs, UINT64_MAX));
+    vkn_mtf_test_set_submit(VKN_MTF_SUBMIT_ONE);
+    all_rest("submit 0");
+}
+static void test_early_ring(void) {
+    vkn_mtf_stats s0, s1; vkn_mtf_stats_get(&s0);
+    // early: queued, not flushed, waited on -> flushed first
+    const uint32_t slot = 1;   // (frame 9)
+    for (int c = 0; c < NCTX; c++) { if (g_slot_serial[c][slot]) vkn_mtf_wait(g_slot_serial[c][slot], UINT64_MAX); vkn_rp_rec_begin(g_rec[c], vkn_mtf_begin((uint32_t)c, slot), slot); }
+    for (int c = 0; c < NCTX; c++) { vkn_rp_rec_close(g_rec[c]); vkn_mtf_end((uint32_t)c); g_slot_serial[c][slot] = vkn_mtf_queue((uint32_t)c); }
+    const int sub0 = mk_submits;
+    CHECK(vkn_mtf_wait(g_slot_serial[3][slot], UINT64_MAX));
+    vkn_mtf_stats_get(&s1);
+    CHECK_EQ(s1.early_flushes - s0.early_flushes, 1); CHECK_EQ(mk_submits - sub0, 1);
+    CHECK_EQ(vkn_mtf_flush(), 0); CHECK_EQ(mk_submits - sub0, 1);   // nothing left to flush
+    CHECK(vkn_mtf_wait(g_slot_serial[12][slot], 0) || vkn_mtf_wait(g_slot_serial[12][slot], UINT64_MAX));
+    // ring: begin slot 0 of context 0 without the engine's wait while its last submit is in flight
+    vkn_mtf_stats_get(&s0);
+    for (int c = 0; c < NCTX; c++) { vkn_rp_rec_begin(g_rec[c], vkn_mtf_begin((uint32_t)c, 0), 0); }
+    for (int c = 0; c < NCTX; c++) { vkn_rp_rec_close(g_rec[c]); vkn_mtf_end((uint32_t)c); g_slot_serial[c][0] = vkn_mtf_queue((uint32_t)c); }
+    vkn_mtf_flush();
+    vkn_mtf_stats_get(&s1);
+    CHECK(s1.ring_waits - s0.ring_waits <= NCTX);   // waited where the slot was still in flight (never hangs)
+    for (int c = 0; c < NCTX; c++) { vkn_rp_rec_begin(g_rec[c], vkn_mtf_begin((uint32_t)c, 0), 0); }   // the same slot again, no wait by the engine
+    vkn_mtf_stats_get(&s0);
+    CHECK(s0.ring_waits - s1.ring_waits >= 1);
+    for (int c = 0; c < NCTX; c++) { vkn_rp_rec_close(g_rec[c]); vkn_mtf_end((uint32_t)c); g_slot_serial[c][0] = vkn_mtf_queue((uint32_t)c); }
+    vkn_mtf_flush(); CHECK(vkn_mtf_wait(vkn_mtf_queued(), UINT64_MAX));
+    all_rest("early / ring");
+}
+static void test_gate(void) {
+    static volatile uint32_t word = 5;
+    vkn_mtf_stats s0, s1; vkn_mtf_stats_get(&s0);
+    const uint32_t slot = 1;
+    for (int c = 0; c < NCTX; c++) { vkn_mtf_wait(g_slot_serial[c][slot], UINT64_MAX); vkn_rp_rec_begin(g_rec[c], vkn_mtf_begin((uint32_t)c, slot), slot); }
+    vkn_mtf_gate(NCTX - 1, &word, VKN_MTF_GATE_EQUAL, 6);   // END_FRAME: WaitEvent(event, EQUAL, ++n)
+    for (int c = 0; c < NCTX; c++) { vkn_rp_rec_close(g_rec[c]); vkn_mtf_end((uint32_t)c); g_slot_serial[c][slot] = vkn_mtf_queue((uint32_t)c); }
+    const int sub0 = mk_submits;
+    vkn_mtf_flush();
+    CHECK_EQ(mk_submits - sub0, 1);
+    VkCommandBuffer b[64]; uint32_t n = vkn_mtf_last_submit(b, 64);
+    CHECK(n >= NCTX - 1 && b[n - 1] == vkn_mt_vk_cb_slot(NCTX - 2, slot));   // 0..11
+    CHECK(vkn_mtf_wait(g_slot_serial[NCTX - 2][slot], UINT64_MAX));
+    CHECK(!vkn_mtf_wait(g_slot_serial[NCTX - 1][slot], 0));                   // END_FRAME not submitted
+    vkn_mtf_poke(); CHECK_EQ(mk_submits - sub0, 1);
+    word = 6; vkn_mtf_poke(); CHECK_EQ(mk_submits - sub0, 2);
+    n = vkn_mtf_last_submit(b, 64); CHECK(b[n - 1] == vkn_mt_vk_cb_slot(NCTX - 1, slot));
+    vkn_mtf_stats_get(&s1);
+    CHECK_EQ(s1.gate_opens_poke - s0.gate_opens_poke, 1); CHECK_EQ(s1.gate_forced - s0.gate_forced, 0);
+    CHECK(vkn_mtf_wait(g_slot_serial[NCTX - 1][slot], UINT64_MAX));
+    // never opened: a wait forces it after gate_ms
+    for (int c = 0; c < NCTX; c++) { vkn_rp_rec_begin(g_rec[c], vkn_mtf_begin((uint32_t)c, 0), 0); }
+    vkn_mtf_gate(NCTX - 1, &word, VKN_MTF_GATE_GEQUAL_WRAP, 100);
+    for (int c = 0; c < NCTX; c++) { vkn_rp_rec_close(g_rec[c]); vkn_mtf_end((uint32_t)c); g_slot_serial[c][0] = vkn_mtf_queue((uint32_t)c); }
+    vkn_mtf_flush();
+    const uint64_t t0 = vkn_now_ns();
+    CHECK(vkn_mtf_wait(g_slot_serial[NCTX - 1][0], UINT64_MAX));
+    CHECK(vkn_now_ns() - t0 >= 9000000ull);   // gate_ms = 10 in this test
+    vkn_mtf_stats_get(&s0); CHECK_EQ(s0.gate_forced - s1.gate_forced, 1);
+    // the present also forces a gated tail before it shows the frame
+    for (int c = 0; c < NCTX; c++) { vkn_rp_rec_begin(g_rec[c], vkn_mtf_begin((uint32_t)c, 1), 1); }
+    vkn_mtf_gate(NCTX - 1, &word, VKN_MTF_GATE_EQUAL, 77);
+    for (int c = 0; c < NCTX; c++) { vkn_rp_rec_close(g_rec[c]); vkn_mtf_end((uint32_t)c); g_slot_serial[c][1] = vkn_mtf_queue((uint32_t)c); }
+    vkn_mtf_flush();
+    const uint64_t ps = vkn_mtf_present(g_win->img, g_win->d.format, 64, 32, g_win->d.levels, g_win->d.layers, vkn_rp_rest(g_win), NULL, 1);
+    CHECK(ps > g_slot_serial[NCTX - 1][1]);
+    vkn_mtf_stats_get(&s1); CHECK_EQ(s1.gate_forced - s0.gate_forced, 1);
+    CHECK(vkn_mtf_wait(ps, UINT64_MAX));
+}
+static void test_present(void) {
+    const int p0 = atomic_load(&g_presents);
+    uint64_t fs; frame(20, 1, &fs);
+    const uint64_t ps = vkn_mtf_present(g_win->img, g_win->d.format, 64, 32, g_win->d.levels, g_win->d.layers, vkn_rp_rest(g_win), NULL, 1);
+    CHECK(ps > fs); CHECK_EQ(atomic_load(&g_presents) - p0, 1);
+    CHECK(g_pres_img == g_win->img); CHECK_EQ(g_pres_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    frame(21, 1, &fs);   // its prologue takes the window back to rest
+    CHECK(vkn_mtf_wait(fs, UINT64_MAX));
+    CHECK_EQ(layout_of(g_win->img), vkn_rp_rest(g_win));
+}
+static vkn_img *g_extra[NTHR * 8];
+static void *pro_thread(void *a) {
+    const int t = (int)(intptr_t)a;
+    for (int i = 0; i < 8; i++) { vkn_img *im = mkimg(VK_FORMAT_R16G16B16A16_SFLOAT, 16 + t, 8 + i, RT); g_extra[t * 8 + i] = im; CHECK_EQ(vkn_rp_use(im), 0); CHECK_EQ(vkn_rp_use(im), 0); usleep(200); }
+    return NULL;
+}
+static void test_prologue(void) {
+    pthread_t t[NTHR];
+    for (int i = 0; i < NTHR; i++) pthread_create(&t[i], NULL, pro_thread, (void *)(intptr_t)i);
+    uint64_t fs = 0;
+    for (int f = 0; f < 6; f++) { frame(30 + f, 1, &fs); CHECK(in_order()); vkn_mtf_wait(fs, UINT64_MAX); }
+    for (int i = 0; i < NTHR; i++) pthread_join(t[i], NULL);
+    frame(36, 0, &fs); vkn_mtf_wait(fs, UINT64_MAX);
+    for (int i = 0; i < NTHR * 8; i++) CHECK_EQ(layout_of(g_extra[i]->img), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+// the pass rules on one context, recorded and submitted alone
+static void test_rules(void) {
+    vkn_rp_stats a, b; vkn_rp_stats_get(&a);
+    vkn_img *x = mkimg(VK_FORMAT_R8G8B8A8_UNORM, 32, 32, RT), *y = mkimg(VK_FORMAT_R8G8B8A8_UNORM, 32, 32, RT), *z = mkimg(VK_FORMAT_D32_SFLOAT_S8_UINT, 32, 32, DS);
+    const uint32_t slot = 0;
+    vkn_mtf_wait(g_slot_serial[0][slot], UINT64_MAX);
+    VkCommandBuffer cb = vkn_mtf_begin(0, slot); vkn_rp_rec *r = g_rec[0]; vkn_rp_rec_begin(r, cb, slot);
+    vkn_rp_log_arm(16);
+    const VkClearColorValue red = {{1, 0, 0, 1}};
+    vkn_rp_att ax = {x, 0, 0}, ay = {y, 0, 0}, az = {z, 0, 0}, ax1 = {x, 1, 0};
+    // (1) clear folded: SetRT(x, z), clears, draw -> CLEAR load ops
+    vkn_rp_targets(r, 1, &ax, &az); vkn_rp_clear_color(r, 0, &red, 0xf); vkn_rp_clear_ds(r, 1, 0.0f, 1, 0x80);
+    vkn_rp_info info; CHECK_EQ(vkn_rp_inside(r, &info), 0);
+    CHECK(info.rp && info.ncolor == 1 && info.color[0] == VK_FORMAT_R8G8B8A8_UNORM && info.depth == VK_FORMAT_D32_SFLOAT_S8_UINT && info.w == 32 && info.h == 32);
+    { mk_obj *o = mk_obj_of((uint64_t)(uintptr_t)info.rp); CHECK(o && o->rp.natt == 2 && o->rp.att[0].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR && o->rp.att[1].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR &&
+        o->rp.att[1].stencilLoadOp == VK_ATTACHMENT_LOAD_OP_CLEAR && o->rp.att[0].initialLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && o->rp.att[0].finalLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+        o->rp.ndep == 2); }
+    // (2) a clear inside the open pass: vkCmdClearAttachments
+    vkn_rp_clear_color(r, 0, &red, 0xf);
+    // (3) a clear nobody draws after: an image clear
+    vkn_rp_targets(r, 1, &ay, NULL); vkn_rp_clear_color(r, 0, &red, 0xf);
+    vkn_rp_targets(r, 1, &ax1, NULL);   // level 1 of x
+    CHECK_EQ(vkn_rp_inside(r, &info), 0); CHECK(info.w == 16 && info.h == 16);
+    { mk_obj *o = mk_obj_of((uint64_t)(uintptr_t)info.rp); CHECK(o && o->rp.att[0].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD); }
+    // (4) a scissored clear nobody draws after: a clear-only pass
+    vkn_rp_targets(r, 1, &ay, NULL); vkn_rp_scissor(r, 4, 4, 8, 8); vkn_rp_clear_color(r, 0, &red, 0xf);
+    vkn_rp_outside(r);
+    // (5) a scissored clear folded: LOAD + vkCmdClearAttachments in the pass
+    vkn_rp_targets(r, 1, &ax, NULL); vkn_rp_clear_color(r, 0, &red, 0xf); CHECK_EQ(vkn_rp_inside(r, NULL), 0);
+    vkn_rp_scissor_reset(r);
+    // (6) no targets: refused
+    vkn_rp_targets(r, 0, NULL, NULL); CHECK_EQ(vkn_rp_inside(r, NULL), -1);
+    vkn_rp_log logs[16]; const uint32_t nl = vkn_rp_log_take(logs, 16);
+    vkn_rp_rec_close(r); vkn_mtf_end(0); g_slot_serial[0][slot] = vkn_mtf_queue(0); vkn_mtf_flush();
+    CHECK(vkn_mtf_wait(g_slot_serial[0][slot], UINT64_MAX));
+    vkn_rp_stats_get(&b);
+    CHECK_EQ(b.clears_folded - a.clears_folded, 3);   // colour + depth + stencil
+    CHECK_EQ(b.clears_att - a.clears_att, 3);          // (2), the clear-only pass's, (5)
+    CHECK_EQ(b.clears_img - a.clears_img, 1);          // (3)
+    CHECK_EQ(b.clear_only_passes - a.clear_only_passes, 1);
+    CHECK_EQ(b.no_targets - a.no_targets, 1);
+    CHECK_EQ(b.begins - a.begins, 4);
+    CHECK_EQ(nl, 4); CHECK(nl == 4 && logs[0].clears == 0x101 && logs[0].draws == 1 && logs[1].loads == 1 && logs[2].draws == UINT32_MAX && logs[3].draws == 1);
+    CHECK_EQ(layout_of(x->img), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL); CHECK_EQ(layout_of(y->img), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    CHECK_EQ(layout_of(z->img), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    // framebuffers live with the slot: gone when slot 0 begins again
+    const uint64_t fb0 = mk_live(MK_FB);
+    cb = vkn_mtf_begin(0, slot); vkn_rp_rec_begin(r, cb, slot);
+    CHECK(mk_live(MK_FB) < fb0);
+    vkn_rp_rec_close(r); vkn_mtf_end(0); g_slot_serial[0][slot] = vkn_mtf_queue(0); vkn_mtf_flush(); vkn_mtf_wait(g_slot_serial[0][slot], UINT64_MAX);
+    // resting layouts by usage
+    vkn_img *st = mkimg(VK_FORMAT_R32_UINT, 8, 8, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
+    CHECK_EQ(vkn_rp_rest(st), VK_IMAGE_LAYOUT_GENERAL); CHECK_EQ(vkn_rp_rest(x), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    const VkViewport v = vkn_rp_viewport(0, 0, 1280, 720, 0, 1); CHECK(v.y == 720 && v.height == -720);
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    vkn_set_mode(VKN_NATIVE);
+    mk_validate_on = 1; mk_fence_hold = 1;
+    const uint8_t fl[2] = {VKN_MT_K_SETUP, VKN_MT_K_SETUP};
+    const vkn_mt_cfg mc = {.nctx = NCTX, .ctx_name = k_ctx, .nkind = 2, .kind_name = k_kind, .kind_flags = fl};
+    CHECK_EQ(vkn_mt_init(&mc), 0);
+    const vkn_mtf_cfg fc = {.nctx = NCTX, .submit = VKN_MTF_SUBMIT_ONE, .gate_ms = 10};
+    CHECK_EQ(vkn_mtf_init(&fc), 0);
+    const vkn_heap_cfg hc = {.mem_cap = 256ull << 20, .chunk_mb = 32, .max_samplers = 8};
+    CHECK_EQ(vkn_heap_init(&hc), 0);
+    for (int c = 0; c < NCTX; c++) { g_rec[c] = vkn_rp_rec_new((uint32_t)c); g_col[c] = mkimg(VK_FORMAT_R8G8B8A8_UNORM, 64, 32, RT); CHECK(g_col[c] && g_col[c]->bound); }
+    g_dep = mkimg(VK_FORMAT_D32_SFLOAT_S8_UINT, 64, 32, DS); g_win = mkimg(VK_FORMAT_R8G8B8A8_UNORM, 64, 32, RT);
+    CHECK(g_dep && g_win);
+    test_one();
+    test_each();
+    test_early_ring();
+    test_gate();
+    test_present();
+    test_prologue();
+    test_rules();
+    vkn_mtf_stats s; vkn_mtf_stats_get(&s);
+    printf("stats: begins %llu queued %llu flushes %llu submits %llu early %llu ring waits %llu gates %llu forced %llu prologues %llu presents %llu fails %llu/%llu\n",
+           (unsigned long long)s.begins, (unsigned long long)s.queued, (unsigned long long)s.flushes, (unsigned long long)s.submits, (unsigned long long)s.early_flushes,
+           (unsigned long long)s.ring_waits, (unsigned long long)s.gates, (unsigned long long)s.gate_forced, (unsigned long long)s.prologues, (unsigned long long)s.presents,
+           (unsigned long long)s.submit_fail, (unsigned long long)s.begin_fail);
+    CHECK_EQ(s.submit_fail, 0); CHECK_EQ(s.begin_fail, 0); CHECK_EQ(s.fence_timeouts, 0);
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    vkn_mtf_fini();
+    if (g_fails) { printf("vkn_mtf_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
+    printf("vkn_mtf_test: %d checks passed\n", g_checks);
+    return 0;
+}

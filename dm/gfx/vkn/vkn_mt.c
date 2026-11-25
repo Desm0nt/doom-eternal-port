@@ -340,6 +340,10 @@ VkCommandBuffer vkn_mt_vk_cb(uint32_t ctx) {
     if (ctx >= g_cfg.nctx || !vkn_mt_vk_ready()) return VK_NULL_HANDLE;
     return g_ctx[ctx].cb[atomic_load_explicit(&g_ctx[ctx].slot, RLX) % VKN_MT_RING];
 }
+VkCommandBuffer vkn_mt_vk_cb_slot(uint32_t ctx, uint32_t slot) {   // [2.1]
+    if (ctx >= g_cfg.nctx || !vkn_mt_vk_ready()) return VK_NULL_HANDLE;
+    return g_ctx[ctx].cb[slot % VKN_MT_RING];
+}
 int vkn_mt_vk_begin(uint32_t ctx) {
     const VkCommandBuffer cb = vkn_mt_vk_cb(ctx); if (!cb) return -1;
     if (vkResetCommandBuffer(cb, 0) != VK_SUCCESS) return -2;
