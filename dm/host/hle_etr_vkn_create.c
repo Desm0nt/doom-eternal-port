@@ -183,6 +183,17 @@ int etr_vkn_create_program_info(const void *prog, uint64_t keys[6], VkShaderModu
     pthread_mutex_unlock(&g_sk_mu);
     return n < 0 ? -1 : ready ? n : -2;   // -1 unknown program, -2 a module is not made (yet / missing / cap)
 }
+// [2.10] the key of one stage of a program (the stage the module table recorded: 0 vertex .. 4 fragment; the profiler names a pass by its
+// fragment key, hle_etr_vkn_prof.c). 0 = unknown program / no such stage / its module not read yet.
+uint64_t etr_vkn_create_stage_key(const void *prog, int stage);
+uint64_t etr_vkn_create_stage_key(const void *prog, int stage) {
+    uint64_t r = 0;
+    pthread_mutex_lock(&g_sk_mu);
+    const pkey *e = g_pk ? pk_find(prog, 0) : NULL;
+    for (int i = 0; e && i < e->n && !r; i++) { const skey *k = sk_find(e->key[i] | 1, 0); if (k && k->stage == stage) r = e->key[i]; }
+    pthread_mutex_unlock(&g_sk_mu);
+    return r;
+}
 static uint8_t w_pset(void *p, int n, const NVNshaderData *sd) {
     const uint8_t ok = o_pset ? o_pset(p, n, sd) : 0;
     if (!ok || !sd || !g_sk) return ok;

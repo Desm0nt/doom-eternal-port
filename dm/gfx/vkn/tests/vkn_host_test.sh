@@ -18,12 +18,12 @@ cp -r "$WT/dm/gfx/vkn" $B/src/dm/gfx/
 cp "$WT"/dm/host/hle_etr_vkn_mode.h $B/src/dm/host/
 cd $B/src
 SRC="dm/gfx/vkn/tests/vkn_core_test.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_mirror.c dm/gfx/vkn/vkn_astc.c"
-SRC_POOL="dm/gfx/vkn/tests/vkn_pool_test.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_pool.c"
+SRC_POOL="dm/gfx/vkn/tests/vkn_pool_test.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_pool.c dm/gfx/vkn/vkn_pool_st.c"   # [2.11] vkn_pool_st.c
 D="-std=c11 -D_GNU_SOURCE -DDM_GAME_DOOM=1 -DDM_GAME_ETERNAL=1 -DDM_VKN_CORE=1 -g -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -I$B/inc"
 rc=0
 SRC_MT="dm/gfx/vkn/tests/vkn_mt_test.c dm/gfx/vkn/vkn_mt.c dm/gfx/vkn/vkn_core.c"
 SRC_HEAP="dm/gfx/vkn/tests/vkn_heap_test.c dm/gfx/vkn/vkn_heap.c dm/gfx/vkn/vkn_core.c"   # [1.5]
-SRC_MTF="dm/gfx/vkn/tests/vkn_mtf_test.c dm/gfx/vkn/vkn_mtf.c dm/gfx/vkn/vkn_rpass.c dm/gfx/vkn/vkn_mt.c dm/gfx/vkn/vkn_heap.c dm/gfx/vkn/vkn_core.c"   # [2.1 / 2.4]
+SRC_MTF="dm/gfx/vkn/tests/vkn_mtf_test.c dm/gfx/vkn/vkn_mtf.c dm/gfx/vkn/vkn_rpass.c dm/gfx/vkn/vkn_mt.c dm/gfx/vkn/vkn_heap.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_mprof.c dm/gfx/vkn/vkn_mprof_dump.c"   # [2.1 / 2.4]; [2.8] vkn_mprof*.c (vkn_rpass.c calls the profiler)
 SRC_PSO="dm/gfx/vkn/tests/vkn_pso_test.c dm/gfx/vkn/vkn_pso.c dm/gfx/vkn/vkn_core.c"   # [2.2]
 run() {   # test, name, extra flags, environment
     local t=$1 n=$2 f=$3; shift 3

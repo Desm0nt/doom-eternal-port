@@ -179,10 +179,15 @@ static int placed_probe(const vkn_dev *d, uint32_t type, char *why, size_t whyn)
     return 0;
 }
 int vkn_pool_placed_on(void) { return g_placed; }
+static uint32_t g_failed_types, g_alias_runs, g_alias_own_only;   // [2.11] the last init's self-test results
+uint32_t vkn_pool_failed_types(void) { return g_failed_types; }
+int vkn_pool_export_on(void) { return g_export; }
+void vkn_pool_alias_counts(uint32_t *runs, uint32_t *own_only) { if (runs) *runs = __atomic_load_n(&g_alias_runs, __ATOMIC_RELAXED); if (own_only) *own_only = __atomic_load_n(&g_alias_own_only, __ATOMIC_RELAXED); }
 int vkn_pool_selftest_type(uint32_t type, int gpu, uint32_t addr_bits, const char **why) {
     const vkn_dev *d = vkn_device(); const char *w = NULL;
     if (!d) { *why = "no device"; return -1; }
-    const uint64_t pg = page_size(), N = 128u << 10, T = 64u << 10;
+    // [2.11] gpu >= 2: + the second-buffer test (vkn_pool_st.c) on its own 64 KB at offset 128 KB of the same allocation
+    const uint64_t pg = page_size(), N = (gpu >= 2 ? 192u : 128u) << 10, T = 64u << 10, AT = 128u << 10;
     VkBuffer b = VK_NULL_HANDLE, rb = VK_NULL_HANDLE; VkDeviceMemory m = VK_NULL_HANDLE, rm = VK_NULL_HANDLE; void *cpu = NULL, *rcpu = NULL;
     const VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = buf_pnext(), .size = N, .usage = k_usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     if (vkCreateBuffer(d->dev, &bi, NULL, &b) != VK_SUCCESS) { b = VK_NULL_HANDLE; w = "buffer creation failed"; goto out; }
@@ -226,6 +231,13 @@ int vkn_pool_selftest_type(uint32_t type, int gpu, uint32_t addr_bits, const cha
             for (uint32_t i = T / 8; i < T / 4 && !w; i++) if (u[i] != (0xa5a5a5a5u ^ round)) { w = "the CPU read stale GPU writes"; break; }
         }
     }
+    if (gpu >= 2 && !w) {   // [2.11] CPU writes -> the GPU reads through a SECOND VkBuffer over this memory (copy, uniform, storage), 4 rounds
+        const char *aw = NULL; char note[160];
+        const int r = vkn_pool_alias_test(b, m, AT, (uint8_t *)cpu + AT, type, coherent, g_export, 4, note, sizeof note, &aw);
+        if (r < 0) w = aw;
+        __atomic_add_fetch(&g_alias_runs, 1, __ATOMIC_RELAXED); if (r > 0) __atomic_add_fetch(&g_alias_own_only, 1, __ATOMIC_RELAXED);
+        if (r > 0 && note[0]) vkn_logf("pool memory type %u: %s", type, note);
+    }
 out:
     destroy_mem(d, rb, rm);
     destroy_mem(d, b, m);
@@ -250,17 +262,18 @@ int vkn_pool_init(const vkn_pool_cfg *cfg) {
     const int cached = cfg->cached < 0 ? cfg->family == VKN_FAM_ADRENO : cfg->cached;
     vkn_logf("pool memory: family %s, stream %s (%s), self-test %s, mappings below %s; types (1 dev-local 2 host-visible 4 coherent 8 cached, * buffers)%s",
              vkn_policy_family_name(cfg->family), cached ? "cached" : "write-combined", cfg->cached < 0 ? "family default" : "DM_VK_NATIVE_POOL_CACHED",
-             cfg->selftest >= 2 ? "CPU + GPU" : cfg->selftest ? "CPU" : "off", cfg->addr_bits ? (cfg->addr_bits == 40 ? "2^40" : "the limit") : "anywhere", all);
+             cfg->selftest >= 3 ? "CPU + GPU + second buffer" : cfg->selftest >= 2 ? "CPU + GPU" : cfg->selftest ? "CPU" : "off", cfg->addr_bits ? (cfg->addr_bits == 40 ? "2^40" : "the limit") : "anywhere", all);
     uint32_t failed = 0; int any = 0, passed_type[32] = {0};
+    g_failed_types = 0; __atomic_store_n(&g_alias_runs, 0, __ATOMIC_RELAXED); __atomic_store_n(&g_alias_own_only, 0, __ATOMIC_RELAXED);   // [2.11]
     for (int use = 0; use < VKN_PU_N; use++) {
         int t = -1; const char *why = NULL;
         for (;;) {
             t = vkn_pool_pick_type(&d->mem, bits & ~failed, cfg->family, use, cfg->cached);
             if (t < 0) break;
             if (!cfg->selftest || passed_type[t]) break;
-            if (!vkn_pool_selftest_type((uint32_t)t, cfg->selftest >= 2, cfg->addr_bits, &why)) { passed_type[t] = 1; break; }
+            if (!vkn_pool_selftest_type((uint32_t)t, cfg->selftest >= 3 ? 2 : cfg->selftest >= 2, cfg->addr_bits, &why)) { passed_type[t] = 1; break; }
             vkn_logf(RED "pool memory type %d (flags %#x) failed its self-test: %s; next candidate", t, (unsigned)d->mem.memoryTypes[t].propertyFlags, why);
-            failed |= 1u << t;
+            failed |= 1u << t; g_failed_types = failed;
         }
         pthread_mutex_lock(&g_mu);
         g_type[use] = t; g_coh[use] = t >= 0 && (d->mem.memoryTypes[t].propertyFlags & HC);

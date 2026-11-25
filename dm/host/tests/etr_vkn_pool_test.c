@@ -26,6 +26,7 @@
 #include "../hle.h"
 #include "../hle_etr_vkn.h"
 #include "../hle_etr_vkn_pool.h"
+#include "../../gfx/vkn/vkn_pool.h"
 
 module_t g_mod[MAX_MOD]; int g_nmod;
 module_t *module_of(const void *p) {
@@ -318,6 +319,32 @@ static void run_placed(void) {
     etr_vkn_pool_census();
     CHECK(mk_errors == 0);
 }
+// [2.11] the second-buffer self-test and the memory-kind ladder at install (DM_VK_NATIVE_POOL_SELFTEST default 3; mk_alias_stale = the KB ADR-09
+// model): squares = stale through a second buffer on the driver's own memory only (export default: clean, no switch); exp_bad = stale on
+// exportable cached memory only (the default drops type 1, the ladder takes the driver's own memory: no type dropped; red lines); explicit = DM_VK_NATIVE_POOL_EXPORT=0 set
+// and squares: the kind is kept (an A/B), every host-visible type dropped, pools off.
+static void run_squares(void) {
+    setenv("DM_VK_NATIVE", "2", 1); unsetenv("DM_VK_NATIVE_POOL"); unsetenv("DM_VK_NATIVE_POOL_TYPES"); unsetenv("DM_VK_NATIVE_POOL_EXPORT"); unsetenv("DM_VK_NATIVE_POOL_SELFTEST");
+    dm_vk_pool_export = 1; mk_alias_stale = 2;
+    fake_main(1); boot();
+    CHECK(etr_vkn_pool_level() == 1); CHECK(vkn_pool_export_on() == 1 && vkn_pool_failed_types() == 0); CHECK(mk_cs_runs >= 4);
+    CHECK(mk_errors == 0);
+}
+static void run_exp_bad(void) {
+    setenv("DM_VK_NATIVE", "2", 1); unsetenv("DM_VK_NATIVE_POOL"); unsetenv("DM_VK_NATIVE_POOL_TYPES"); unsetenv("DM_VK_NATIVE_POOL_EXPORT"); unsetenv("DM_VK_NATIVE_POOL_SELFTEST");
+    dm_vk_pool_export = 1; mk_alias_stale = 4;
+    fake_main(1); boot();
+    CHECK(etr_vkn_pool_level() == 1); CHECK(vkn_pool_export_on() == 0 && vkn_pool_failed_types() == 0);
+    const uint32_t id = etr_vkn_pool_create_hook(0x2000, 0, 2); CHECK(etr_vkn_pool_by_id(id) != NULL); destroy(id, 0);
+    CHECK(mk_errors == 0);
+}
+static void run_explicit(void) {
+    setenv("DM_VK_NATIVE", "2", 1); unsetenv("DM_VK_NATIVE_POOL"); unsetenv("DM_VK_NATIVE_POOL_TYPES"); setenv("DM_VK_NATIVE_POOL_EXPORT", "0", 1); unsetenv("DM_VK_NATIVE_POOL_SELFTEST");
+    dm_vk_pool_export = 1; mk_alias_stale = 2;
+    fake_main(1); boot();
+    CHECK(etr_vkn_pool_level() == 0); CHECK(vkn_pool_export_on() == 0 && vkn_pool_failed_types() == 0x6);
+    mk_errors = 0;   // (the device-local type cannot be mapped: the mock's own complaint about the self-test's probe)
+}
 static void run_placed_off(void) {   // DM_VK_NATIVE_POOL_PLACE=0: the old placement (our memory anywhere, the engine allocates only the object)
     setenv("DM_VK_NATIVE", "2", 1); unsetenv("DM_VK_NATIVE_POOL"); unsetenv("DM_VK_NATIVE_POOL_TYPES"); setenv("DM_VK_NATIVE_POOL_PLACE", "0", 1); setenv("DM_VK_NATIVE_POOL_EXPORT", "0", 1);
     dm_vk_map_placed = 1; mk_placed_ext = 1; dm_vk_pool_export = 1;
@@ -443,6 +470,14 @@ int main(void) {
     CHECK(strstr(out, "DM_VK_NATIVE_POOL_EXPORT=1: pool memory allocated exportable as a dma-buf") != NULL);
     CHECK(run(run_placed_off, "run_placed_off", out, sizeof out) == 0); CHECK(strstr(out, "DM_VK_NATIVE_POOL_EXPORT=0: off: the driver's own memory") != NULL); CHECK(strstr(out, "DM_VK_NATIVE_POOL_PLACE=0: off: our memory mapped anywhere") != NULL);
     CHECK(strstr(out, "MISMATCH") == NULL);
+    CHECK(run(run_squares, "run_squares", out, sizeof out) == 0);   // [2.11]
+    CHECK(strstr(out, "[vkn] pools: self-test (DM_VK_NATIVE_POOL_SELFTEST=3: CPU writes, the GPU reads through a second VkBuffer over the same memory, KB ADR-09): family adreno, memory exportable (dma-buf); types dropped 0") != NULL);
+    CHECK(strstr(out, RED "[vkn] pools: self-test") == NULL && strstr(out, "the init runs again") == NULL);
+    CHECK(run(run_exp_bad, "run_exp_bad", out, sizeof out) == 0);
+    CHECK(strstr(out, RED "[vkn] pools: the self-test dropped types 0x2 with exportable memory: the init runs again with the driver's own memory") != NULL && strstr(out, "dropped types 0x2 with exportable memory") != NULL);
+    CHECK(strstr(out, "memory the driver's own - chosen: better than the default kind; types dropped 0") != NULL);
+    CHECK(run(run_explicit, "run_explicit", out, sizeof out) == 0);
+    CHECK(strstr(out, "(DM_VK_NATIVE_POOL_EXPORT set: kind kept); types dropped 0x6") != NULL && strstr(out, "no usable memory type: pools off") != NULL);
     CHECK(run(run_nolend, "run_nolend", out, sizeof out) == 0); CHECK(strstr(out, "BISECT DM_VK_NATIVE_POOL_LEND=0") != NULL);
     CHECK(run(run_hookonly, "run_hookonly", out, sizeof out) == 0); CHECK(strstr(out, "DM_VK_NATIVE_POOL_HOOKONLY=1: our creator path on the engine's storage") != NULL);
     CHECK(strstr(out, "bisect: hook-only 1, not lent 0") != NULL);

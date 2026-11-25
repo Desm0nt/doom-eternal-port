@@ -76,8 +76,18 @@
 // (android/vulkan_present.cpp, dm_vk_pool_export); 0 = KGSL's own memory (A/B). If the pool memory init refuses exportable memory, it runs again
 // without it (red line).
 // Other switches: DM_VK_NATIVE_POOL_CACHED (0 / 1: stream pools write-combined / cached, default by family, DM_GFX_SIM_GPU counts),
-// DM_VK_NATIVE_POOL_SELFTEST (2 CPU + GPU at boot, default; 1 CPU only; 0 none), DM_VK_NATIVE_POOL_TYPES (mask of pool types taken),
+// DM_VK_NATIVE_POOL_SELFTEST (3 default: 2 + the second-buffer test of KB ADR-09 below; 2 CPU + GPU copy / fill at boot; 1 CPU only; 0 none),
+// DM_VK_NATIVE_POOL_TYPES (mask of pool types taken),
 // DM_VK_NATIVE_POOL_SHARE (=2 only: 0 default as above, 1 share every taken use whatever its memory).
+// [2.11 26.11] Pool memory by GPU family and the second-buffer self-test (plan row 2.11). The default memory kind is the same rule on every
+// family: exportable dma-buf memory where the device enabled VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf (dm_vk_pool_export),
+// else the driver's own memory; the boot self-test decides per device. DM_VK_NATIVE_POOL_SELFTEST=3 (default) adds to the CPU / copy test
+// what the squares needed: the CPU writes through the pool mapping and the GPU reads through a SECOND VkBuffer over the same memory (a copy,
+// a uniform block, a storage buffer; 4 rounds with CPU rewrites; dm/gfx/vkn/vkn_pool_st.c). A type that fails is dropped (the next candidate
+// of its use is tested: "other memory type"); when any type failed and the device offers the other memory kind, the whole init runs again
+// with it (export <-> the driver's own) and the kind with more pool uses on (then fewer failed types) is kept - red lines say which.
+// DM_VK_NATIVE_POOL_FALLBACK=0, or DM_VK_NATIVE_POOL_EXPORT set explicitly (an A/B): no kind switch (the types are still dropped). One line
+// "pools: self-test" says the result.
 #ifdef DM_GAME_ETERNAL
 #include "hle.h"
 #include <errno.h>
@@ -427,6 +437,37 @@ static int patch(uint64_t off, const uint32_t *want, const uint32_t *repl, unsig
     return 0;
 }
 static int env_int(const char *name, int dflt) { const char *e = getenv(name); return e && *e ? (int)strtol(e, NULL, 0) : dflt; }
+// [2.11] the init's result as one number: pool uses with a memory type first, then fewer types dropped by the self-test
+static int pool_score(int inited) {
+    if (inited) return -1;
+    int uses = 0; for (int u = 0; u < VKN_PU_N; u++) uses += vkn_pool_use_type(u) >= 0;
+    return uses * 64 - __builtin_popcount(vkn_pool_failed_types());
+}
+static void pool_selftest_line(const vkn_pool_cfg *c, const char *how) {
+    uint32_t runs = 0, own = 0; vkn_pool_alias_counts(&runs, &own);
+    const uint32_t f = vkn_pool_failed_types();
+    char uses[160]; int o = 0; uses[0] = 0;
+    for (int u = 0; u < VKN_PU_N && o < (int)sizeof uses - 32; u++) o += snprintf(uses + o, sizeof uses - (size_t)o, "%s%s %d", u ? ", " : "", vkn_pool_use_name(u), vkn_pool_use_type(u));
+    LOG("%s[vkn] pools: self-test (DM_VK_NATIVE_POOL_SELFTEST=%d%s): family %s, memory %s%s; types dropped %#x; second-buffer tests %u (own buffer only %u); types by use: %s",
+        f ? RED : "", c->selftest, c->selftest >= 3 ? ": CPU writes, the GPU reads through a second VkBuffer over the same memory, KB ADR-09" : c->selftest >= 2 ? ": CPU + GPU copy / fill" : "",
+        vkn_policy_family_name(c->family), vkn_pool_export_on() ? "exportable (dma-buf)" : "the driver's own", how, f, runs, own, uses);
+}
+static void pool_kind_ladder(vkn_pool_cfg *cfg, int *inited) {
+    const int has_export = &dm_vk_pool_export && dm_vk_pool_export > 0;
+    if (cfg->selftest < 3 || (!*inited && !vkn_pool_failed_types())) { pool_selftest_line(cfg, ""); return; }
+    const char *xe = getenv("DM_VK_NATIVE_POOL_EXPORT"); const int explicit_kind = xe && *xe;   // an A/B of the kind is the owner's: not switched
+    if (!has_export || explicit_kind || env_int("DM_VK_NATIVE_POOL_FALLBACK", 1) <= 0) {
+        pool_selftest_line(cfg, !has_export ? " (no other memory kind on this device: no dma-buf export)" : explicit_kind ? " (DM_VK_NATIVE_POOL_EXPORT set: kind kept)" :
+                                " (DM_VK_NATIVE_POOL_FALLBACK=0: kind kept)"); return; }
+    const int was = cfg->export_dmabuf, s0 = pool_score(*inited);
+    pool_selftest_line(cfg, " - trying the other memory kind");
+    LOG(RED "[vkn] pools: the self-test dropped types %#x with %s memory: the init runs again with %s memory (KB ADR-09: the old path drew squares on KGSL's own memory)",
+        vkn_pool_failed_types(), was ? "exportable" : "the driver's own", was ? "the driver's own" : "exportable (dma-buf)");
+    cfg->export_dmabuf = !was; int r = vkn_pool_init(cfg); const int s1 = pool_score(r);
+    if (s1 > s0) { *inited = r; pool_selftest_line(cfg, " - chosen: better than the default kind"); return; }
+    cfg->export_dmabuf = was; *inited = vkn_pool_init(cfg);
+    pool_selftest_line(cfg, " - kept: the other kind was no better");
+}
 void etr_vkn_pool_install(uint8_t *base, uint64_t size, uint64_t text_end) {
     if (g_installed++) return;
     const char *e = getenv("DM_VK_NATIVE_POOL");
@@ -444,7 +485,7 @@ void etr_vkn_pool_install(uint8_t *base, uint64_t size, uint64_t text_end) {
     const vkn_dev *d = vkn_device();
     if (!d) { LOG(RED "[vkn] pools: no Vulkan device yet: pools off"); g_level = 0; return; }
     vkn_pool_cfg cfg = {.family = vkn_policy_family_from(d->props.vendorID, d->props.deviceName, getenv("DM_GFX_SIM_GPU")), .cached = env_int("DM_VK_NATIVE_POOL_CACHED", -1),
-                        .selftest = env_int("DM_VK_NATIVE_POOL_SELFTEST", 2), .addr_bits = 40, .max_allocs = 0,
+                        .selftest = env_int("DM_VK_NATIVE_POOL_SELFTEST", 3), .addr_bits = 40, .max_allocs = 0,   // [2.11] 3: + the second-buffer test
                         .device_address = (&dm_vk_bda && dm_vk_bda > 0) || (&dm_vk_desc_buf && dm_vk_desc_buf > 0),
                         .placed = (&dm_vk_map_placed && dm_vk_map_placed > 0) && env_int("DM_VK_NATIVE_POOL_PLACE", 1) > 0,
                         .export_dmabuf = (&dm_vk_pool_export && dm_vk_pool_export > 0) && env_int("DM_VK_NATIVE_POOL_EXPORT", 1) > 0};
@@ -454,6 +495,7 @@ void etr_vkn_pool_install(uint8_t *base, uint64_t size, uint64_t text_end) {
         LOG(RED "[vkn] pools: no memory type takes exportable (dma-buf) pool memory: KGSL's / the driver's own memory instead (the old path drew squares on it on Turnip, f20-f23)");
         cfg.export_dmabuf = 0; inited = vkn_pool_init(&cfg);
     }
+    pool_kind_ladder(&cfg, &inited);   // [2.11] a failed self-test: the other memory kind (export <-> the driver's own)
     if (inited) { LOG(RED "[vkn] pools: no usable memory type: pools off"); g_level = 0; return; }
     g_place = vkn_pool_placed_on();   // [pool fix 2]
     { const int lend = env_int("DM_VK_NATIVE_POOL_LEND", 1); g_lend = lend == 1; vkn_pool_set_lend(lend < 0 ? 0 : lend > 2 ? 2 : lend); }   // [pool fix 2, bisect]

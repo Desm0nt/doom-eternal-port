@@ -4224,11 +4224,15 @@ void debug_dump_frame(const tex_t *presented){
     if(indlog_left)INDLOG("NVN IND present=%llu serial=%llu",(unsigned long long)stats.presents.load(),presented?(unsigned long long)presented->serial:0ull);
 
     if(draw_log_fp){fprintf(draw_log_fp,"PRESENT serial=%llu\n",presented?(unsigned long long)presented->serial:0ull);fclose(draw_log_fp);draw_log_fp=nullptr;}
-    static uint64_t tick=0;if((++tick)%30)return;
+    // [ETERNAL route B 2.8] DM_VK_NATIVE_DUMP=N[,M..] (read once; unset = unchanged): present #N (1-based: this one is stats.presents + 1) dumps as if
+    // gfx-dump-now existed, into <..>/dump-old-<N>: the frame rule of route B's dump (dm/gfx/vkn/vkn_mprof_dump.c), so tools/etr_dump_compare.py pairs the two paths
+    static uint64_t env_at[4]={};static int env_n=-1;if(env_n<0){env_n=0;if(const char *e=getenv("DM_VK_NATIVE_DUMP"))for(const char *p=e;*p && env_n<4;){char *end=nullptr;const unsigned long long v=strtoull(p,&end,10);if(end==p)break;if(v)env_at[env_n++]=v;if(*end!=',')break;p=end+1;}}
+    uint64_t env_hit=0;for(int i=0;i<env_n;i++)if(env_at[i]==stats.presents.load()+1)env_hit=env_at[i];
+    static uint64_t tick=0;if((++tick)%30 && !env_hit)return;
     std::string dir=cfg.shader_directory;size_t cut=dir.find_last_of('/');if(cut!=std::string::npos)dir.resize(cut);
-    const std::string trigger=dir+"/gfx-dump-now";FILE *t=fopen(trigger.c_str(),"rb");if(!t)return;
-    std::set<uint64_t> wanted;{unsigned long long v;while(fscanf(t,"%llu",&v)==1)wanted.insert(v);}fclose(t);remove(trigger.c_str());   // optional serials: dump those (first 12 layers, mip 0) as well
-    const std::string out=dir+"/dump";mkdir(out.c_str(),0775);FILE *index=fopen((out+"/index.txt").c_str(),"wb");
+    const std::string trigger=dir+"/gfx-dump-now";FILE *t=env_hit?nullptr:fopen(trigger.c_str(),"rb");if(!t && !env_hit)return;
+    std::set<uint64_t> wanted;if(t){unsigned long long v;while(fscanf(t,"%llu",&v)==1)wanted.insert(v);fclose(t);remove(trigger.c_str());}   // optional serials: dump those (first 12 layers, mip 0) as well
+    const std::string out=dir+(env_hit?"/dump-old-"+std::to_string(env_hit):std::string("/dump"));mkdir(out.c_str(),0775);FILE *index=fopen((out+"/index.txt").c_str(),"wb");
     uint64_t total=0;unsigned n=0;
     for(auto &kv:images){Image &im=*kv.second;
         const bool is3d=im.source.d.target==2,present=presented && im.source.serial==presented->serial,asked=wanted.count(im.source.serial)!=0;

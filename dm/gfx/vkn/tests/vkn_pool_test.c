@@ -7,6 +7,8 @@
 //   flush    a non-coherent signalled type flushes atom-aligned ranges, a coherent one never calls Vulkan;
 //   vpool    the page map: map / resolve one piece / split / unmapped runs / unmap / bounds and alignment refusals / a dead physical
 //            pool (refused; stale when it dies mapped) / a 64 GB pool mapped at its end;
+//   alias    [2.11] the second-buffer self-test (vkn_pool_st.c): passes on the mock, fails on a GPU that reads stale data through a second buffer
+//            (the 1.3 copy test does not), the init drops those types; stale only on non-exportable memory: export passes (KB ADR-09).
 //   threads  creators + releasers + lock-free readers + page-map writers and readers at once (TSan build).
 //   placed   [pool fix 2] pools at the owner's address (VK_EXT_map_memory_placed): off without the extension / when the owner says no /
 //            when the probe finds a mapping longer than the allocation's pages; placement over the owner's pages (neighbours untouched),
@@ -446,6 +448,43 @@ static void test_bisect(void) {
     c.export_dmabuf = 0; CHECK_EQ(vkn_pool_init(&c), 0);
 }
 
+// ================================================================================================================ [2.11] second buffer
+// vkn_pool_st.c on the mock: its compute shader is run on the CPU by the mock (mk_cs_exec), mk_alias_stale models KB ADR-09 (the "GPU" reads
+// zeros through a second buffer over the memory; 2 = only on memory not allocated exportable).
+static void test_alias(void) {
+    default_mock_types();
+    mk_exec_xfer = 1; mk_gpu_stale = 0; mk_alias_stale = 0;
+    const char *why = NULL; const int runs0 = mk_cs_runs, s0 = mk_submits;
+    CHECK_EQ(vkn_pool_selftest_type(1, 2, 40, &why), 0);   // copy / fill + the second buffer: passes
+    CHECK(mk_cs_runs >= runs0 + 4 && mk_submits >= s0 + 2 + 4);   // 4 rounds, each one dispatch (+ the 2 copy / fill rounds)
+    // a GPU that misses CPU writes through a SECOND buffer only: the 1.3 test (own buffer) passes, the 2.11 test fails and names it
+    mk_alias_stale = 1;
+    CHECK_EQ(vkn_pool_selftest_type(1, 1, 40, &why), 0);
+    why = NULL; CHECK(vkn_pool_selftest_type(1, 2, 40, &why) != 0 && why && strstr(why, "SECOND"));
+    if (why) printf("  second-buffer failure as reported: %s\n", why);
+    mk_alias_stale = 3;   // copies through the second buffer fine, shader reads stale: the uniform / storage part names it
+    why = NULL; CHECK(vkn_pool_selftest_type(1, 2, 40, &why) != 0 && why && strstr(why, "uniform block read through the SECOND"));
+    mk_alias_stale = 1;
+    // the init: every host-visible type fails with selftest 3 -> those uses off, the failed types reported
+    vkn_pool_cfg c = cfg_of(VKN_FAM_ADRENO, 3);
+    CHECK(vkn_pool_init(&c) != 0);
+    CHECK_EQ(vkn_pool_failed_types(), 0x6);   // types 1 and 2 (host-visible) dropped
+    for (int u = 0; u < VKN_PU_N; u++) CHECK_EQ(vkn_pool_use_type(u), -1);
+    c.selftest = 2; CHECK_EQ(vkn_pool_init(&c), 0); CHECK_EQ(vkn_pool_failed_types(), 0);   // (the copy-only test cannot see it)
+    // the squares class: stale only on the driver's own memory; exportable memory passes
+    mk_alias_stale = 2; c.selftest = 3;
+    c.export_dmabuf = 0; CHECK(vkn_pool_init(&c) != 0); CHECK_EQ(vkn_pool_failed_types(), 0x6); CHECK_EQ(vkn_pool_export_on(), 0);
+    c.export_dmabuf = 1; CHECK_EQ(vkn_pool_init(&c), 0); CHECK_EQ(vkn_pool_failed_types(), 0); CHECK_EQ(vkn_pool_export_on(), 1);
+    uint32_t runs = 0, own = 0; vkn_pool_alias_counts(&runs, &own); CHECK(runs >= 2 && own == 0);
+    CHECK_EQ(vkn_pool_use_type(VKN_PU_STREAM), 1);
+    // Mali with the second-buffer test on a sound GPU: stream keeps its write-combined type 2
+    mk_alias_stale = 0; c.export_dmabuf = 0; c.family = VKN_FAM_MALI;
+    CHECK_EQ(vkn_pool_init(&c), 0); CHECK_EQ(vkn_pool_use_type(VKN_PU_STREAM), 2);
+    mk_gpu_stale = 0; mk_alias_stale = 0; c.family = VKN_FAM_ADRENO; c.selftest = 2; CHECK_EQ(vkn_pool_init(&c), 0);
+    // the spirv words the mock knows the shader by
+    size_t n = 0; const uint32_t *w = vkn_pool_st_spv(&n); CHECK(w && n > 100 && w[0] == 0x07230203u);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     vkn_set_mode(VKN_ALONGSIDE);
@@ -457,6 +496,7 @@ int main(void) {
     test_threads();
     test_placed();   // [pool fix 2]
     test_bisect();   // [pool fix 2, bisect]
+    test_alias();    // [2.11] the second-buffer self-test
     vkn_pool_collect(1);
     vkn_retire_all();
     CHECK_EQ(mk_errors, 0);
