@@ -7,6 +7,7 @@
 #include "vkn.h"
 #include "vkn_mtf.h"
 #include "vkn_mt.h"
+#include "vkn_mprof.h"   // [2.8] pass timestamps / MB / draws of the profiler
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -171,6 +172,7 @@ static VkRect2D clear_rect(const vkn_rp_rec *r, int *full) {
 static void end_pass(vkn_rp_rec *r) {
     if (!r->open) return;
     vkCmdEndRenderPass(r->cb);
+    vkn_mprof_pass_end(r->ctx, r->cb);   // [2.8]
     r->open = 0; r->closed_set = r->open_set; r->log_i = -1;
     ST(ends, 1);
 }
@@ -206,6 +208,17 @@ static void flush_pending(vkn_rp_rec *r) {
         ST(clears_img, 1);
     } else if (r->pend[DI] || r->pend_s) ST(clears_lost, 1);
     clear_pending(r);
+}
+// [2.8] the pass for vkn_mprof: attachments, formats, which load (LOAD) / clear (CLEAR); every attachment is stored (STORE)
+static void prof_pass(const vkn_rp_rec *r, const rp_key *k, uint32_t w, uint32_t h) {
+    vkn_mprof_pass p; memset(&p, 0, sizeof p);
+    p.ncolor = k->ncolor; p.w = w; p.h = h; p.samples = k->samples;
+    for (uint32_t i = 0; i < k->ncolor && i < VKN_MP_COLORS; i++) if (k->fmt[i]) { p.color[i] = (VkFormat)k->fmt[i]; p.img[i] = r->c[i].img; p.load_mask |= (uint32_t)!k->load[i] << i; p.clear_mask |= (uint32_t)k->load[i] << i; }
+    if (k->has_depth) {
+        p.depth = (VkFormat)k->fmt[DI]; p.img[VKN_MP_COLORS] = r->d.img; p.load_mask |= (uint32_t)!k->load[DI] << 8; p.clear_mask |= (uint32_t)k->load[DI] << 8;
+        if (vkn_fmt_is_depth(p.depth) & 2) { p.load_mask |= (uint32_t)!k->sload << 9; p.clear_mask |= (uint32_t)k->sload << 9; }
+    }
+    vkn_mprof_pass_begin(r->ctx, r->cb, &p);
 }
 // Opens the pass of the current set (remembered clears folded). 0 = open.
 static int begin_pass(vkn_rp_rec *r, int clear_only) {
@@ -254,6 +267,7 @@ static int begin_pass(vkn_rp_rec *r, int clear_only) {
     if (!d || vkCreateFramebuffer(d->dev, &fi, NULL, &fb) != VK_SUCCESS) { ST(fb_fail, 1); return -1; }
     r->fb[sl][r->nfb[sl]++] = fb; ST(fb_made, 1);
     const VkRenderPassBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = fb, .renderArea = {{0, 0}, {w, h}}, .clearValueCount = na, .pClearValues = cv};
+    if (vkn_mprof_on) prof_pass(r, &k, w, h);   // [2.8] right before the begin: its timestamp, targets, MB, the dump's list
     vkCmdBeginRenderPass(r->cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
     r->open = 1; r->area = bi.renderArea;
     uint32_t folded = 0, loads = 0, clears = 0;
@@ -360,6 +374,7 @@ void vkn_rp_clear_ds(vkn_rp_rec *r, int depth_on, float depth, int stencil_on, u
 int vkn_rp_inside(vkn_rp_rec *r, vkn_rp_info *info) {
     if (!r) return -1;
     if (!r->open && begin_pass(r, 0)) return -1;
+    vkn_mprof_draw(r->ctx);   // [2.8]
     ST(draws_inside, 1);
     if (r->log_i >= 0 && (uint32_t)r->log_i < LOG_MAX) g_log[r->log_i].draws++;
     if (info) *info = r->info;

@@ -1,0 +1,13 @@
+#version 450
+// [ETERNAL route B 2.11] vkn_pool_st.c: the GPU reads pool memory the CPU wrote, as a uniform block and as a storage buffer, through
+// whichever VkBuffer the set names (the pool's own or a second one over the same memory), and copies what it saw into o[].
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std140) uniform U { uvec4 u[1024]; };
+layout(set = 0, binding = 1, std430) readonly buffer S { uint s[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer O { uint o[]; };
+layout(push_constant) uniform P { uint nu; uint ns; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < nu) o[i] = u[i >> 2][i & 3u];
+    if (i < ns) o[nu + i] = s[i];
+}

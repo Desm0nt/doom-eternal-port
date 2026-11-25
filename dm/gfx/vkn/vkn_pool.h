@@ -20,7 +20,9 @@
 // Self-tests (vkn_pool_init): per chosen type a 128 KB allocation: mapping below the address limit (the game keeps GPU addresses in
 // 40 bits), mprotect RO / RW of the mapping (the dirty tracker protects pool pages; PVR-09: a driver mapping refused it), CPU
 // write / read; with selftest 2 also the GPU: CPU pattern -> vkCmdCopyBuffer -> readback, vkCmdFillBuffer -> CPU read, 2 rounds (stale
-// CPU lines or GPU caches fail it). A failing type is dropped and the next candidate of the use tried; a use with none is off (the
+// CPU lines or GPU caches fail it); [2.11] with selftest 3 also the second-buffer test (vkn_pool_st.c, KB ADR-09: a SECOND VkBuffer bound
+// over the same memory, the GPU reads what the CPU wrote through both buffers as a copy, a uniform block and a storage buffer, 4 rounds
+// with CPU rewrites in between). A failing type is dropped and the next candidate of the use tried; a use with none is off (the
 // owner then keeps the engine's own path for those pools).
 #ifndef DM_VKN_POOL_H
 #define DM_VKN_POOL_H
@@ -38,7 +40,7 @@ int vkn_pool_pick_type(const VkPhysicalDeviceMemoryProperties *mp, uint32_t bits
 typedef struct vkn_pool_cfg {
     int family;          // VKN_FAM_* (real device + DM_GFX_SIM_GPU: vkn_policy_family_from)
     int cached;          // -1 / 0 / 1 (above)
-    int selftest;        // 0 none, 1 CPU only, 2 CPU + GPU (one-shot submits: only while nobody else uses the queue)
+    int selftest;        // 0 none, 1 CPU only, 2 CPU + GPU (one-shot submits: only while nobody else uses the queue), 3 [2.11] 2 + second buffer
     uint32_t addr_bits;  // mappings must lie below 2^addr_bits (0 = no limit)
     uint32_t max_allocs; // allocations route B may hold (0 = half of maxMemoryAllocationCount)
     int device_address;  // the device enabled bufferDeviceAddress (another renderer may take device addresses of buffers over pool
@@ -122,7 +124,17 @@ int vkn_vpool_map(vkn_vpool *v, uint64_t voff, const vkn_pool *phys, uint64_t po
 int vkn_vpool_resolve(const vkn_vpool *v, uint64_t voff, uint64_t n, vkn_pool **phys, uint64_t *poff, uint64_t *contig);
 
 // ---- the GPU self-test of one memory type (vkn_pool_init runs it; tests call it directly). 0 = passed, else *why. ----
+// gpu: 0 CPU only, 1 + the copy / fill through the allocation's own buffer, 2 [2.11] + vkn_pool_alias_test.
 int vkn_pool_selftest_type(uint32_t type, int gpu, uint32_t addr_bits, const char **why);
+// [2.11] vkn_pool_st.c: the second-buffer test of one allocation. own = a buffer bound at 0 of mem that covers [at, at + 64 KB), cpu = the
+// mapping of byte `at`, exportable = mem was allocated as a dma-buf export (the second buffer then declares the handle type). 0 = passed
+// through both buffers, 1 = passed but the second buffer could not be bound here (own buffer only; *note says why), -1 = failed (*why).
+int vkn_pool_alias_test(VkBuffer own, VkDeviceMemory mem, uint64_t at, uint8_t *cpu, uint32_t type, int coherent, int exportable, uint32_t rounds,
+                        char *note, size_t note_n, const char **why);
+const uint32_t *vkn_pool_st_spv(size_t *words);   // its compute shader (vkn_pool_st.comp; the host tests' mock runs it on the CPU)
+uint32_t vkn_pool_failed_types(void);             // memory types the last vkn_pool_init dropped after a failed self-test (bit per type)
+int vkn_pool_export_on(void);                      // the last init allocated exportable (dma-buf) memory
+void vkn_pool_alias_counts(uint32_t *runs, uint32_t *own_only);   // second-buffer tests the last init ran / of them through the own buffer only
 
 #ifdef __cplusplus
 }

@@ -106,7 +106,9 @@ typedef struct mk_obj {
     uint64_t *uses; uint32_t nuses, capuses;                      // command buffer: objects its last submitted recording uses
     uint32_t max_sets, nsets;                                     // descriptor pool
     VkDescriptorSetLayout set_layout; uint64_t dpool; mk_dw *dw; uint32_t ndw;   // descriptor set
-    uint64_t qv[64];                                              // query pool: values
+    uint64_t *qv;                                                 // query pool: values ([2.8] calloc'ed, queryCount of them: route B's profiler pool holds thousands)
+    uint64_t code_hash;                                           // [2.11] shader module: FNV-1a of its words (mk_cs_exec knows some modules by it)
+    uint32_t nbind, bind_idx; uint64_t bind_off; int exportable;  // [2.11] memory: buffers bound so far, allocated exportable; buffer: its order among them, offset
     // [stage 4: queries] occlusion pools: samples and state per query (0 undefined, 1 reset, 2 active, 3 available)
     int qocclusion; uint32_t *qocc; uint8_t *qst;
     uint16_t *dpx;                                                // [stage 5.1 A5] D16 image: the depth model's texels (mk_depth_on)
@@ -205,6 +207,7 @@ static void mk_del(uint64_t h, int kind) {
     else {
         o->live = 0; mk_destroyed[kind]++; if (kind == MK_MEMORY) { if (o->mmap_len) munmap(o->cpu, (size_t)o->mmap_len); else free(o->cpu); o->cpu = NULL; }
         if (kind == MK_IMAGE) { free(o->dpx); o->dpx = NULL; }   // [stage 5.1 A5]
+        if (kind == MK_QPOOL) { free(o->qv); o->qv = NULL; free(o->qocc); o->qocc = NULL; free(o->qst); o->qst = NULL; }   // [2.8]
         if (kind == MK_DPOOL)   // its sets die with it
             for (uint32_t i = 0; i < mk_nobj; i++) { mk_obj *s = mk_obj_tab[i]; if (s->kind == MK_DSET && s->live && s->dpool == h) { s->live = 0; mk_destroyed[MK_DSET]++; } }
     }
@@ -284,6 +287,12 @@ static VkMemoryPropertyFlags mk_mem_fl[8] = {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT};
 static int mk_exec_xfer MK_U, mk_gpu_stale MK_U, mk_flushes MK_U, mk_invalidates MK_U, mk_fail_alloc MK_U;   // mk_fail_alloc: the next N vkAllocateMemory fail
+// [2.11] the KB ADR-09 model (squares on Turnip / KGSL): with mk_alias_stale the "GPU" reads zeros through a buffer that is not the first one
+// bound to its memory (a second VkBuffer over the same VkDeviceMemory: what the old path's zero-copy adopted), copies and shader reads alike;
+// 1 = always, 2 = only on memory not allocated exportable (KGSL's own memory; a dma-buf export reads fine), 3 = shader reads only (copies fine),
+// 4 = only on exportable memory of a host-cached type (the other direction of the kind fallback, one type of two).
+// mk_cs_runs counts emulated dispatches.
+static int mk_alias_stale MK_U, mk_cs_runs MK_U;
 static uint32_t mk_mem_bits(void) { return (1u << mk_mem_n) - 1; }
 void vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice p, VkPhysicalDeviceMemoryProperties *m) {
     if (p != MK_PHYS) mk_err("memory properties of %p", (void *)p);
@@ -292,9 +301,11 @@ void vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice p, VkPhysicalDeviceMem
     for (uint32_t i = 0; i < mk_mem_n; i++) m->memoryTypes[i].propertyFlags = mk_mem_fl[i];
     m->memoryHeapCount = 1; m->memoryHeaps[0].size = 8ull << 30; m->memoryHeaps[0].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
 }
+static float mk_ts_period MK_U;   // [2.8] limits.timestampPeriod (0 = none, as before: a test that reads GPU times sets it)
 void vkGetPhysicalDeviceProperties(VkPhysicalDevice p, VkPhysicalDeviceProperties *o) {
     (void)p; memset(o, 0, sizeof *o);
     o->apiVersion = VK_API_VERSION_1_1; o->vendorID = 0x5143; o->driverVersion = 1; strcpy(o->deviceName, "mock GPU");
+    o->limits.timestampPeriod = mk_ts_period;   /* [2.8] */
     o->limits.maxSamplerAnisotropy = 16.0f; o->limits.maxDescriptorSetUniformBuffersDynamic = mk_dyn_limit; o->limits.minUniformBufferOffsetAlignment = 64; o->limits.maxPerStageDescriptorInputAttachments = 8; o->limits.maxDescriptorSetInputAttachments = 8;   /* [P10] */
     o->limits.maxPerStageDescriptorSampledImages = o->limits.maxDescriptorSetSampledImages = mk_sampled_limit;   /* [ETERNAL 1.5] */
 }
@@ -355,6 +366,7 @@ VkResult vkAllocateMemory(VkDevice d, const VkMemoryAllocateInfo *ai, const VkAl
     if (mk_fail_alloc > 0) { mk_fail_alloc--; return VK_ERROR_OUT_OF_DEVICE_MEMORY; }   // [ETERNAL pool]
     if (ai->memoryTypeIndex >= mk_mem_n || !ai->allocationSize) mk_err("vkAllocateMemory: type %u size %llu", ai->memoryTypeIndex, (unsigned long long)ai->allocationSize);
     pthread_mutex_lock(&mk_mu); mk_obj *o; const uint64_t h = mk_new(MK_MEMORY, &o); o->size = ai->allocationSize; o->mem_type = ai->memoryTypeIndex;
+    for (const VkBaseInStructure *x = (const VkBaseInStructure *)ai->pNext; x; x = x->pNext) if (x->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO) o->exportable = 1;   // [2.11]
     if (ai->memoryTypeIndex < mk_mem_n && (mk_mem_fl[ai->memoryTypeIndex] & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {   // [ETERNAL pool] page aligned, zeroed
         const size_t len = (size_t)((ai->allocationSize + 4095) & ~4095ull);
 #ifdef MAP_32BIT   // below 2 GB on x86-64: route B pools must lie below 2^40 (the sanitizers keep the low 2 GB for the application)
@@ -372,8 +384,9 @@ void vkFreeMemory(VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks *a) 
 VkResult vkBindBufferMemory(VkDevice d, VkBuffer b, VkDeviceMemory m, VkDeviceSize off) {
     (void)d; pthread_mutex_lock(&mk_mu);
     mk_obj *ob = mk_find((uint64_t)(uintptr_t)b, MK_BUFFER), *om = mk_find((uint64_t)(uintptr_t)m, MK_MEMORY);
-    if (!ob || !om || off || ob->bound) mk_err("vkBindBufferMemory: bad arguments");
-    else { ob->bound = (uint64_t)(uintptr_t)m; ob->cpu = om->cpu; if (om->size < ob->size) mk_err("memory smaller than the buffer"); }
+    // [2.11] an offset is fine when 256-aligned (the requirement the mock reports) and the buffer fits: a second buffer over the same memory
+    if (!ob || !om || (off & 255) || ob->bound) mk_err("vkBindBufferMemory: bad arguments");
+    else { ob->bound = (uint64_t)(uintptr_t)m; ob->cpu = om->cpu ? (uint8_t *)om->cpu + off : NULL; ob->bind_off = off; ob->bind_idx = om->nbind++; if (om->size < off + ob->size) mk_err("memory smaller than the buffer"); }
     pthread_mutex_unlock(&mk_mu); return VK_SUCCESS;
 }
 VkResult vkBindImageMemory(VkDevice d, VkImage img, VkDeviceMemory m, VkDeviceSize off) {
@@ -928,13 +941,47 @@ VkResult vkFlushMappedMemoryRanges(VkDevice d, uint32_t n, const VkMappedMemoryR
 VkResult vkInvalidateMappedMemoryRanges(VkDevice d, uint32_t n, const VkMappedMemoryRange *r) {
     (void)r; mk_dev_check(d, "vkInvalidateMappedMemoryRanges"); pthread_mutex_lock(&mk_mu); mk_invalidates += (int)n; pthread_mutex_unlock(&mk_mu); return VK_SUCCESS;
 }
+// [2.11] a buffer the mk_alias_stale model reads as zeros (under mk_mu)
+static int mk_alias_reads_stale(const mk_obj *b) {
+    if (!mk_alias_stale || !b || !b->bind_idx) return 0;
+    const mk_obj *m = mk_find(b->bound, MK_MEMORY);
+    const int ex = m && m->exportable;
+    return mk_alias_stale == 2 ? !ex : mk_alias_stale == 4 ? ex && m->mem_type < mk_mem_n && (mk_mem_fl[m->mem_type] & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) : 1;
+}
+// [2.11] compute dispatches the mock can run: the pool self-test shader of dm/gfx/vkn/vkn_pool_st.c (its words from vkn_pool_st_spv, weak:
+// absent = not linked): o[i] = u[i] for i < nu (the uniform block, binding 0), o[nu + i] = s[i] for i < ns (the storage buffer, binding 1).
+const uint32_t *vkn_pool_st_spv(size_t *words) __attribute__((weak));
+static const mk_dw *mk_dw_of(const mk_obj *set, uint32_t binding) { for (uint32_t i = 0; set && i < set->ndw; i++) if (set->dw[i].binding == binding && !set->dw[i].elem) return &set->dw[i]; return NULL; }
+static void mk_cs_exec(uint64_t pipe, uint64_t set, const uint32_t pc[4], const uint32_t grid[3]) {   // under mk_mu
+    const mk_obj *p = mk_find(pipe, MK_PIPE), *ds = mk_find(set, MK_DSET);
+    const mk_obj *m = p && p->compute ? mk_find(MK_H(p->cs_module), MK_SMOD) : NULL;
+    if (!m || !ds || !vkn_pool_st_spv) return;
+    size_t n = 0; const uint32_t *w = vkn_pool_st_spv(&n); uint64_t x = 1469598103934665603ull;
+    for (size_t i = 0; i < n; i++) x = (x ^ w[i]) * 1099511628211ull;
+    if (x != m->code_hash) return;
+    const mk_dw *du = mk_dw_of(ds, 0), *dsb = mk_dw_of(ds, 1), *dout = mk_dw_of(ds, 2);
+    const mk_obj *bu = du ? mk_find(MK_H(du->buf), MK_BUFFER) : NULL, *bs = dsb ? mk_find(MK_H(dsb->buf), MK_BUFFER) : NULL, *bo = dout ? mk_find(MK_H(dout->buf), MK_BUFFER) : NULL;
+    if (!bu || !bs || !bo || !bu->cpu || !bs->cpu || !bo->cpu) { mk_err("pool self-test dispatch: a binding without host memory"); return; }
+    const uint32_t nu = pc[0], ns = pc[1], inv = grid[0] * grid[1] * grid[2] * 64;
+    if ((uint64_t)nu * 4 > du->range || (uint64_t)ns * 4 > dsb->range || ((uint64_t)nu + ns) * 4 > dout->range) { mk_err("pool self-test dispatch: ranges too small"); return; }
+    const uint32_t *u = (const uint32_t *)((const uint8_t *)bu->cpu + du->off), *sb = (const uint32_t *)((const uint8_t *)bs->cpu + dsb->off);
+    uint32_t *o = (uint32_t *)((uint8_t *)bo->cpu + dout->off);
+    const int su = mk_gpu_stale || mk_alias_reads_stale(bu), ss = mk_gpu_stale || mk_alias_reads_stale(bs);
+    for (uint32_t i = 0; i < inv; i++) { if (i < nu) o[i] = su ? 0 : u[i]; if (i < ns) o[nu + i] = ss ? 0 : sb[i]; }
+    mk_cs_runs++;
+}
 static void mk_xfer_exec(const mk_obj *cbo, VkCommandBuffer cb) {   // under mk_mu, at the submit
+    uint64_t cpipe = 0, cset = 0; uint32_t pc[4] = {0, 0, 0, 0};   // [2.11] the compute state of the replay
     for (uint64_t q = cbo->ev_first; q < mk_seq; q++) {
         const mk_ev *e = mk_ev_at(q); if (!e || e->cb != cb) continue;
+        if (e->op == MK_E_BIND_PIPE && e->u[0] == VK_PIPELINE_BIND_POINT_COMPUTE) cpipe = e->a[0];
+        else if (e->op == MK_E_BIND_SETS && e->u[0] == VK_PIPELINE_BIND_POINT_COMPUTE) cset = e->a[1];
+        else if (e->op == MK_E_PUSH && !e->u[4]) memcpy(pc, e->u, sizeof pc);
+        else if (e->op == MK_E_DISPATCH) mk_cs_exec(cpipe, cset, pc, e->u);
         if (e->op == MK_E_COPY_BUF) {
             mk_obj *s = mk_find(e->a[0], MK_BUFFER), *t = mk_find(e->a[1], MK_BUFFER);
             if (!s || !t || !s->cpu || !t->cpu) continue;
-            if (mk_gpu_stale) memset((uint8_t *)t->cpu + e->off[1], 0, (size_t)e->off[2]);
+            if (mk_gpu_stale || (mk_alias_stale != 3 && mk_alias_reads_stale(s))) memset((uint8_t *)t->cpu + e->off[1], 0, (size_t)e->off[2]);
             else memmove((uint8_t *)t->cpu + e->off[1], (const uint8_t *)s->cpu + e->off[0], (size_t)e->off[2]);
         } else if (e->op == MK_E_FILL_BUF) {
             mk_obj *t = mk_find(e->a[0], MK_BUFFER);
@@ -962,15 +1009,17 @@ void vkUnmapMemory(VkDevice d, VkDeviceMemory m) {
 VkResult vkCreateShaderModule(VkDevice d, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a, VkShaderModule *out) {
     (void)a; mk_dev_check(d, "vkCreateShaderModule");
     if (!ci->codeSize || ci->codeSize % 4 || !ci->pCode || ci->pCode[0] != 0x07230203u) mk_err("vkCreateShaderModule: not SPIR-V (%zu bytes)", ci->codeSize);
-    pthread_mutex_lock(&mk_mu); mk_obj *o; const uint64_t h = mk_new(MK_SMOD, &o); o->size = ci->codeSize; pthread_mutex_unlock(&mk_mu);
+    pthread_mutex_lock(&mk_mu); mk_obj *o; const uint64_t h = mk_new(MK_SMOD, &o); o->size = ci->codeSize;
+    { uint64_t x = 1469598103934665603ull; for (size_t i = 0; ci->pCode && i < ci->codeSize / 4; i++) x = (x ^ ci->pCode[i]) * 1099511628211ull; o->code_hash = x; }   // [2.11]
+    pthread_mutex_unlock(&mk_mu);
     *out = (VkShaderModule)(uintptr_t)h; return VK_SUCCESS;
 }
 void vkDestroyShaderModule(VkDevice d, VkShaderModule m, const VkAllocationCallbacks *a) { (void)a; (void)d; mk_del(MK_H(m), MK_SMOD); }
 VkResult vkCreateQueryPool(VkDevice d, const VkQueryPoolCreateInfo *ci, const VkAllocationCallbacks *a, VkQueryPool *out) {
     (void)a; mk_dev_check(d, "vkCreateQueryPool");
     const int occ = ci->queryType == VK_QUERY_TYPE_OCCLUSION;   // [stage 4: queries]
-    if ((ci->queryType != VK_QUERY_TYPE_TIMESTAMP || ci->queryCount > 64) && !(occ && ci->queryCount <= 4096)) mk_err("vkCreateQueryPool: type %d count %u", (int)ci->queryType, ci->queryCount);
-    pthread_mutex_lock(&mk_mu); mk_obj *o; const uint64_t h = mk_new(MK_QPOOL, &o); o->size = ci->queryCount;
+    if ((ci->queryType != VK_QUERY_TYPE_TIMESTAMP || ci->queryCount > 65536 || !ci->queryCount) && !(occ && ci->queryCount <= 4096)) mk_err("vkCreateQueryPool: type %d count %u", (int)ci->queryType, ci->queryCount);
+    pthread_mutex_lock(&mk_mu); mk_obj *o; const uint64_t h = mk_new(MK_QPOOL, &o); o->size = ci->queryCount; o->qv = (uint64_t *)calloc(ci->queryCount ? ci->queryCount : 1, 8);   // [2.8]
     if (occ) { o->qocclusion = 1; o->qocc = (uint32_t *)calloc(ci->queryCount, 4); o->qst = (uint8_t *)calloc(ci->queryCount, 1); }
     pthread_mutex_unlock(&mk_mu);
     *out = (VkQueryPool)(uintptr_t)h; return VK_SUCCESS;

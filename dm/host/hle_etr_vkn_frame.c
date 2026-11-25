@@ -48,7 +48,9 @@
 #include "../gfx/vkn/vkn_mt.h"
 #include "../gfx/vkn/vkn_mtf.h"
 #include "../gfx/vkn/vkn_rpass.h"
+#include "../gfx/vkn/vkn_mprof.h"   // [2.8] the profiler's recording hooks
 #include "hle_etr_vkn.h"
+#include "hle_etr_vkn_prof.h"
 #include "hle_etr_vkn_rec.h"
 #include "hle_etr_vkn_tex.h"
 
@@ -134,11 +136,12 @@ static void n_begin(NVNcommandBuffer *c) {
     if (v < 0) { atomic_fetch_add_explicit(&c_begin_other, 1, RLX); return; }
     etr_vkn_rec *r = &g_rec[v >> 1];
     const uint32_t slot = (uint32_t)(v & 1);
-    if (r->rec) { vkn_rp_rec_close(r->rp); vkn_mtf_end((uint32_t)r->ctx); r->rec = 0; }   // begun twice (counted by vkn_mtf)
+    if (r->rec) { vkn_rp_rec_close(r->rp); vkn_mprof_rec_close((uint32_t)r->ctx, r->cb); vkn_mtf_end((uint32_t)r->ctx); r->rec = 0; }   // begun twice (counted by vkn_mtf)
     const VkCommandBuffer cb = vkn_mtf_begin((uint32_t)r->ctx, slot);
     r->slot = slot; r->nfs = 0;
     if (!cb) { atomic_fetch_add_explicit(&c_begin_fail, 1, RLX); return; }
     r->cb = cb; vkn_rp_rec_begin(r->rp, cb, slot); r->rec = 1;
+    vkn_mprof_rec_begin((uint32_t)r->ctx, slot, cb, atomic_load_explicit(&g_frames, RLX));   // [2.8]
 }
 static NVNcommandHandle n_end(NVNcommandBuffer *c) {
     fn_end o = OLD(fn_end, "nvnCommandBufferEndRecording");
@@ -148,6 +151,7 @@ static NVNcommandHandle n_end(NVNcommandBuffer *c) {
     etr_vkn_rec *r = &g_rec[v >> 1];
     if (r->rec && r->slot == (uint32_t)(v & 1)) {
         vkn_rp_rec_close(r->rp);
+        vkn_mprof_rec_close((uint32_t)r->ctx, r->cb);   // [2.8] (no pass open: its bottom stamp, the canary)
         r->rec = 0;
         if (vkn_mtf_end((uint32_t)r->ctx) == 0) __atomic_store_n(&r->handle, h, __ATOMIC_RELEASE);
     }
@@ -226,6 +230,7 @@ static void n_present(NVNqueue *q, NVNwindow *w, int idx) {
     atomic_fetch_add_explicit(&c_presents, 1, RLX);
     const uint64_t f = atomic_fetch_add(&g_frames, 1) + 1;
     etr_vkn_pass_frame_end(f);
+    etr_vkn_prof_present(f, im);   // [2.8] frame counters, the dump's frame rule
     if (dm_nvn_frame_mark) dm_nvn_frame_mark();
     if (f == 1 || f % 600 == 0) LOG("[vkn] frame: present #%llu (window texture %d, serial %llu)", (unsigned long long)f, idx, (unsigned long long)s);
 }

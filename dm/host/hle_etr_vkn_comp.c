@@ -43,6 +43,7 @@
 #include "../gfx/vkn/vkn_heap.h"
 #include "../gfx/vkn/vkn_pool.h"
 #include "../gfx/vkn/vkn_sync.h"
+#include "../gfx/vkn/vkn_mprof.h"   // [2.8]
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_rec_ops.h"
 
@@ -647,6 +648,7 @@ int etr_vkn_comp_dispatch(VkCommandBuffer cb, int ctx, const etr_vkn_ops_ctx *st
         const VkDescriptorSet hs[2] = {vkn_heap_set(th), vkn_heap_set(sh)};
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, e->pl, 1, 2, hs, 0, NULL); c->heaps = 1;
     }
+    vkn_mprof_dispatch((uint32_t)ctx, cb, e->key);   // [2.8] compute groups of the profiler
     if (ibuf) { vkCmdDispatchIndirect(cb, ibuf, ioff); atomic_fetch_add_explicit(&c_disp_ind, 1, RLX); }
     else vkCmdDispatch(cb, x, y, z);
     atomic_fetch_add_explicit(&c_disp, 1, RLX); atomic_fetch_add_explicit((_Atomic uint64_t *)&e->dispatches, 1, RLX);
