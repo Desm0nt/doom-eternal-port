@@ -1,0 +1,484 @@
+// [ETERNAL route B] vkn_vis (vkn_vis.h): occlusion queries, timestamps, conditional rendering, the pre-pass flag - package 2.6. No game
+// addresses, no NVN. The rules are in the header.
+#if defined(DM_GAME_DOS2) || defined(DM_VKN_CORE)
+#include "vkn_vis.h"
+#include "vkn.h"
+#include "vkn_mt.h"
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
+#define RLX __ATOMIC_RELAXED
+#include "vkn_vis_ts_comp.inc"
+#include "vkn_vis_fold_comp.inc"
+#include "vkn_vis_flag_frag.inc"
+
+enum { NREG = VKN_MT_CTX_MAX * VKN_MT_RING, WRITER_MODS = 8 };
+static vkn_vis_stats g_st;
+#define ST(f, v) __atomic_add_fetch(&g_st.f, (v), RLX)
+void vkn_vis_stats_get(vkn_vis_stats *s) { memcpy(s, &g_st, sizeof *s); }
+
+// ---------------------------------------------------------------- device, buffers
+typedef struct { VkBuffer b; VkDeviceMemory m; void *cpu; uint64_t size; } vbuf;
+static struct {
+    pthread_mutex_t mu; int inited; vkn_vis_caps caps; uint32_t ts_k;
+    PFN_vkCmdBeginConditionalRenderingEXT cbegin; PFN_vkCmdEndConditionalRenderingEXT cend;
+    // compute: the timestamp conversion and the fold, one set each over whole buffers (push constants carry the offsets)
+    int comp_tried, comp_ok; VkDescriptorPool dp; VkDescriptorSetLayout ts_dsl, fold_dsl, w_dsl; VkPipelineLayout ts_pl, fold_pl;
+    VkPipeline ts_pipe, fold_pipe; VkDescriptorSet ts_set, fold_set, w_set; VkShaderModule ts_mod, fold_mod;
+    vbuf raw, out, list, cnt, flag, pred, stats, stamp;
+    int v_tried, v_ok, compare; _Atomic uint32_t stamp_next;
+    struct { uint32_t set; VkShaderModule m; } wmod[WRITER_MODS]; uint32_t nwmod;
+} g = {.mu = PTHREAD_MUTEX_INITIALIZER};
+static int comp_ready_locked(void);
+
+uint32_t vkn_vis_ts_k(float period_ns) {
+    const double k = (double)period_ns * 0.6144 * 65536.0;
+    return k < 1.0 ? 1u : k > 4294967295.0 ? 0xffffffffu : (uint32_t)(k + 0.5);
+}
+uint64_t vkn_vis_ts_convert(uint64_t raw, uint32_t k, uint32_t valid_bits) {
+    if (valid_bits && valid_bits < 64) raw &= (1ull << valid_bits) - 1;
+    const uint32_t lo = (uint32_t)raw, hi = (uint32_t)(raw >> 32);
+    const uint64_t p0 = (uint64_t)lo * k, p1 = (uint64_t)hi * k;
+    const uint32_t p0l = (uint32_t)p0, p0h = (uint32_t)(p0 >> 32), p1l = (uint32_t)p1, p1h = (uint32_t)(p1 >> 32);
+    const uint64_t s = (uint64_t)p0h + p1l; const uint32_t w1 = (uint32_t)s, w2 = p1h + (uint32_t)(s >> 32);
+    return (uint64_t)((p0l >> 16) | (w1 << 16)) | (uint64_t)((w1 >> 16) | (w2 << 16)) << 32;   // (the shader's 32-bit pieces)
+}
+
+int vkn_vis_init(int want_cond) {
+    const vkn_dev *d = vkn_device();
+    if (!d) return -1;
+    pthread_mutex_lock(&g.mu);
+    if (!g.inited) {
+        vkn_vis_caps c; memset(&c, 0, sizeof c);
+        uint32_t n = 0; vkGetPhysicalDeviceQueueFamilyProperties(d->phys, &n, NULL);
+        VkQueueFamilyProperties qf[16]; if (n > 16) n = 16;
+        vkGetPhysicalDeviceQueueFamilyProperties(d->phys, &n, qf);
+        c.ts_bits = d->family < n ? qf[d->family].timestampValidBits : 0;
+        c.ts_period = d->props.limits.timestampPeriod;
+        if (c.ts_period <= 0.f) c.ts_bits = 0;
+        c.precise = d->feat.occlusionQueryPrecise != 0;
+        c.frag_stores = d->feat.fragmentStoresAndAtomics != 0;
+        c.ssbo_align = (uint32_t)d->props.limits.minStorageBufferOffsetAlignment; if (c.ssbo_align < 16) c.ssbo_align = 16;
+        c.ubo_align = (uint32_t)d->props.limits.minUniformBufferOffsetAlignment; if (c.ubo_align < 16) c.ubo_align = 16;
+        if (want_cond) {
+            g.cbegin = (PFN_vkCmdBeginConditionalRenderingEXT)vkGetDeviceProcAddr(d->dev, "vkCmdBeginConditionalRenderingEXT");
+            g.cend = (PFN_vkCmdEndConditionalRenderingEXT)vkGetDeviceProcAddr(d->dev, "vkCmdEndConditionalRenderingEXT");
+            c.cond = g.cbegin && g.cend;
+        }
+        g.caps = c; g.ts_k = vkn_vis_ts_k(c.ts_period); g.inited = 1;
+        if (c.ts_bits) comp_ready_locked();
+    }
+    pthread_mutex_unlock(&g.mu);
+    return 0;
+}
+const vkn_vis_caps *vkn_vis_caps_get(void) { return g.inited ? &g.caps : NULL; }
+
+static int mkbuf(vbuf *o, uint64_t size, VkBufferUsageFlags usage) {
+    const vkn_dev *d = vkn_device(); if (!d) return -1;
+    memset(o, 0, sizeof *o);
+    const VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .usage = usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+    if (vkCreateBuffer(d->dev, &bi, NULL, &o->b)) return -1;
+    VkMemoryRequirements r; vkGetBufferMemoryRequirements(d->dev, o->b, &r);
+    const int t = vkn_mem_type(r.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    const VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = r.size, .memoryTypeIndex = (uint32_t)t};
+    if (t < 0 || vkAllocateMemory(d->dev, &ai, NULL, &o->m) || vkBindBufferMemory(d->dev, o->b, o->m, 0) || vkMapMemory(d->dev, o->m, 0, VK_WHOLE_SIZE, 0, &o->cpu) || !o->cpu) {
+        if (o->m) vkFreeMemory(d->dev, o->m, NULL);
+        vkDestroyBuffer(d->dev, o->b, NULL); memset(o, 0, sizeof *o); return -1;
+    }
+    memset(o->cpu, 0, (size_t)size); o->size = size;
+    return 0;
+}
+static VkShaderModule mkmod(const uint32_t *w, size_t n) {
+    const vkn_dev *d = vkn_device(); VkShaderModule m = VK_NULL_HANDLE;
+    const VkShaderModuleCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = n * 4, .pCode = w};
+    return d && !vkCreateShaderModule(d->dev, &ci, NULL, &m) ? m : VK_NULL_HANDLE;
+}
+static VkDescriptorSetLayout mkdsl(uint32_t n, const VkDescriptorType *t, VkShaderStageFlags st) {
+    const vkn_dev *d = vkn_device(); VkDescriptorSetLayoutBinding b[8]; VkDescriptorSetLayout l = VK_NULL_HANDLE;
+    for (uint32_t i = 0; i < n; i++) b[i] = (VkDescriptorSetLayoutBinding){i, t[i], 1, st, NULL};
+    const VkDescriptorSetLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = n, .pBindings = b};
+    return d && !vkCreateDescriptorSetLayout(d->dev, &ci, NULL, &l) ? l : VK_NULL_HANDLE;
+}
+static VkPipelineLayout mkpl(VkDescriptorSetLayout dsl, uint32_t push) {
+    const vkn_dev *d = vkn_device(); VkPipelineLayout l = VK_NULL_HANDLE;
+    const VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, push};
+    const VkPipelineLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pr};
+    return d && dsl && !vkCreatePipelineLayout(d->dev, &ci, NULL, &l) ? l : VK_NULL_HANDLE;
+}
+static VkPipeline mkcomp(VkShaderModule m, VkPipelineLayout pl) {
+    const vkn_dev *d = vkn_device(); VkPipeline p = VK_NULL_HANDLE;
+    VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = pl};
+    ci.stage = (VkPipelineShaderStageCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main"};
+    return d && m && pl && !vkCreateComputePipelines(d->dev, VK_NULL_HANDLE, 1, &ci, NULL, &p) ? p : VK_NULL_HANDLE;
+}
+static VkDescriptorSet mkset(VkDescriptorSetLayout l) {
+    const vkn_dev *d = vkn_device(); VkDescriptorSet s = VK_NULL_HANDLE;
+    const VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = g.dp, .descriptorSetCount = 1, .pSetLayouts = &l};
+    return d && l && g.dp && !vkAllocateDescriptorSets(d->dev, &ai, &s) ? s : VK_NULL_HANDLE;
+}
+static void wset(VkDescriptorSet s, uint32_t binding, VkDescriptorType t, const vbuf *b, uint64_t range) {
+    const vkn_dev *d = vkn_device(); if (!d || !s) return;
+    const VkDescriptorBufferInfo bi = {b->b, 0, range ? range : b->size};
+    const VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s, .dstBinding = binding, .descriptorCount = 1, .descriptorType = t, .pBufferInfo = &bi};
+    vkUpdateDescriptorSets(d->dev, 1, &w, 0, NULL);
+}
+enum { REG_TS = VKN_VIS_TS_MAX, REG_LIST = VKN_VIS_LIST_MAX };
+// The compute passes (both schemes need the timestamp conversion; the fold only "в"): made once, under g.mu.
+static int comp_ready_locked(void) {
+    if (g.comp_tried) return g.comp_ok;
+    g.comp_tried = 1;
+    const vkn_dev *d = vkn_device(); if (!d) return 0;
+    const VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 2}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 2}};
+    const VkDescriptorPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 4, .poolSizeCount = 3, .pPoolSizes = ps};
+    if (vkCreateDescriptorPool(d->dev, &pci, NULL, &g.dp)) { vkn_logf(RED "vis: descriptor pool refused: timestamps / the fold are off"); return 0; }
+    const VkDescriptorType sb2[2] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
+    g.ts_dsl = mkdsl(2, sb2, VK_SHADER_STAGE_COMPUTE_BIT); g.ts_pl = mkpl(g.ts_dsl, 20);
+    g.ts_mod = mkmod(k_vis_ts_spv, sizeof k_vis_ts_spv / 4); g.ts_pipe = mkcomp(g.ts_mod, g.ts_pl);
+    if (!g.ts_pipe || mkbuf(&g.raw, (uint64_t)NREG * REG_TS * 8, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT) ||
+        mkbuf(&g.out, (uint64_t)NREG * REG_TS * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT) || !(g.ts_set = mkset(g.ts_dsl))) {
+        vkn_logf(RED "vis: the timestamp conversion pass could not be made: ReportValue times stay 0"); return 0;
+    }
+    wset(g.ts_set, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &g.raw, 0); wset(g.ts_set, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &g.out, 0);
+    g.comp_ok = 1;
+    return 1;
+}
+
+// ---------------------------------------------------------------- scheme "в" globals
+static int v_ready_locked(void) {
+    if (g.v_tried) return g.v_ok;
+    g.v_tried = 1;
+    if (!comp_ready_locked() || !g.caps.cond || !g.caps.frag_stores) return 0;
+    const VkDescriptorType t5[5] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
+    const VkDescriptorType tw[2] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC};
+    g.fold_dsl = mkdsl(5, t5, VK_SHADER_STAGE_COMPUTE_BIT); g.fold_pl = mkpl(g.fold_dsl, 16);
+    g.fold_mod = mkmod(k_vis_fold_spv, sizeof k_vis_fold_spv / 4); g.fold_pipe = mkcomp(g.fold_mod, g.fold_pl);
+    g.w_dsl = mkdsl(2, tw, VK_SHADER_STAGE_FRAGMENT_BIT);
+    const VkBufferUsageFlags sb = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (!g.fold_pipe || !g.w_dsl || mkbuf(&g.list, (uint64_t)NREG * REG_LIST * 16, sb) || mkbuf(&g.cnt, (uint64_t)NREG * REG_LIST * 4, sb) ||
+        mkbuf(&g.flag, (uint64_t)VKN_VIS_RING * 4, sb) || mkbuf(&g.pred, (uint64_t)VKN_VIS_SLOTS * 4, sb | VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT) ||
+        mkbuf(&g.stats, 64, sb) || mkbuf(&g.stamp, (uint64_t)VKN_VIS_RING * g.caps.ubo_align, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) ||
+        !(g.fold_set = mkset(g.fold_dsl)) || !(g.w_set = mkset(g.w_dsl))) {
+        vkn_logf(RED "vis: scheme \"в\" objects could not be made: \"в\" is off"); return 0;
+    }
+    for (uint32_t i = 0; i < VKN_VIS_SLOTS; i++) ((uint32_t *)g.pred.cpu)[i] = 1;   // never folded = visible
+    wset(g.fold_set, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &g.list, 0); wset(g.fold_set, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &g.flag, 0);
+    wset(g.fold_set, 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &g.pred, 0); wset(g.fold_set, 3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &g.cnt, 0);
+    wset(g.fold_set, 4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &g.stats, 0);
+    wset(g.w_set, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &g.flag, 0); wset(g.w_set, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, &g.stamp, 16);
+    atomic_store(&g.stamp_next, 1);
+    g.v_ok = 1;
+    return 1;
+}
+int vkn_vis_v_ready(void) { pthread_mutex_lock(&g.mu); const int r = g.inited ? v_ready_locked() : 0; pthread_mutex_unlock(&g.mu); return r ? 0 : -1; }
+VkBuffer vkn_vis_pred_buffer(void) { return g.v_ok ? g.pred.b : VK_NULL_HANDLE; }
+VkDescriptorSetLayout vkn_vis_v_dsl(void) { return g.v_ok ? g.w_dsl : VK_NULL_HANDLE; }
+VkDescriptorSet vkn_vis_v_set(void) { return g.v_ok ? g.w_set : VK_NULL_HANDLE; }
+void vkn_vis_v_set_compare(int on) { g.compare = on; }
+uint32_t vkn_vis_v_stamp(uint32_t *ubo_dyn) {
+    uint32_t s = atomic_fetch_add(&g.stamp_next, 1); if (!s) s = atomic_fetch_add(&g.stamp_next, 1);   // (never 0: flags start at 0)
+    const uint32_t i = s & (VKN_VIS_RING - 1);
+    if (g.v_ok) __atomic_store_n((uint32_t *)((uint8_t *)g.stamp.cpu + (uint64_t)i * g.caps.ubo_align), s, __ATOMIC_RELEASE);
+    if (ubo_dyn) *ubo_dyn = i * g.caps.ubo_align;
+    return s;
+}
+VkShaderModule vkn_vis_v_module(uint32_t set_index) {
+    if (!g.v_ok) return VK_NULL_HANDLE;
+    pthread_mutex_lock(&g.mu);
+    VkShaderModule m = VK_NULL_HANDLE;
+    for (uint32_t i = 0; i < g.nwmod; i++) if (g.wmod[i].set == set_index) m = g.wmod[i].m;
+    if (!m && g.nwmod < WRITER_MODS) {
+        enum { NW = sizeof k_vis_flag_spv / 4 };
+        uint32_t w[NW]; memcpy(w, k_vis_flag_spv, sizeof w);
+        for (uint32_t i = 5; i + 3 < NW;) {   // OpDecorate %v DescriptorSet n  ->  n = set_index
+            const uint32_t op = w[i] & 0xffff, wc = w[i] >> 16; if (!wc) break;
+            if (op == 71 && wc == 4 && w[i + 2] == 34) w[i + 3] = set_index;
+            i += wc;
+        }
+        m = mkmod(w, NW);
+        if (m) { g.wmod[g.nwmod].set = set_index; g.wmod[g.nwmod].m = m; g.nwmod++; }
+    }
+    pthread_mutex_unlock(&g.mu);
+    return m;
+}
+int vkn_vis_v_cmp(vkn_vis_cmp *o) {
+    if (!g.v_ok || !o) return -1;
+    const volatile uint32_t *s = g.stats.cpu;
+    o->both_vis = s[0]; o->both_hidden = s[1]; o->flag_only = s[2]; o->violations = s[3]; o->unknown = s[4];
+    for (int i = 0; i < 8; i++) o->first_bad[i] = s[5 + i];
+    return 0;
+}
+void vkn_vis_fold_model(const uint32_t *slot, const uint32_t *stamp, const uint32_t *known, const uint32_t *cnt, const uint32_t *measured, uint32_t n,
+                        const uint32_t *flag, uint32_t ring_mask, uint32_t *pred, vkn_vis_cmp *st) {
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t s = slot[i] % VKN_VIS_SLOTS, vis = !known[i] ? 1u : flag[stamp[i] & ring_mask] == stamp[i] ? 1u : 0u;
+        pred[s] = vis;
+        if (!st || !cnt || (measured && !measured[i])) continue;
+        const int c = cnt[i] != 0;
+        if (!known[i]) st->unknown++;
+        else if (c && vis) st->both_vis++;
+        else if (!c && !vis) st->both_hidden++;
+        else if (!c) st->flag_only++;
+        else { if (st->violations < 8) st->first_bad[st->violations] = s; st->violations++; }
+    }
+}
+
+// ---------------------------------------------------------------- the recorder
+enum { P_DEAD, P_OCC, P_WORDS, P_TS };
+typedef struct { uint8_t kind; int32_t q; VkBuffer buf; uint64_t off; uint32_t lo, hi; } vpend;
+enum { TGT_BITS = 14, TGT_N = 1 << TGT_BITS };
+struct vkn_vis_rec {
+    uint32_t ctx, slot, reg; VkCommandBuffer cb;
+    VkQueryPool occ[VKN_MT_RING][VKN_VIS_OCC_CHUNKS]; uint32_t nocc[VKN_MT_RING], occ_reset[VKN_MT_RING], occ_need[VKN_MT_RING];
+    VkQueryPool ts[VKN_MT_RING]; uint32_t ts_reset[VKN_MT_RING], ts_need[VKN_MT_RING];
+    uint32_t qn, tsn, ts_done;          // queries / timestamps begun this recording; timestamps already flushed
+    int qa; int32_t qidx;               // active occlusion query
+    int cond, cond_inpass; VkBuffer cbuf; uint64_t coff; uint32_t cflags;
+    vpend *p; uint32_t np;
+    uint32_t lused, ldone; int lcmp;    // "в" list entries of this recording (lused written, ldone folded); a compared entry this flush
+    int32_t *lq;                        // the query of each list entry (-1 = none)
+    uint32_t *tgt; uint32_t tgen;       // target -> pending index + 1 (generation in the high bits): a later result wins
+};
+vkn_vis_rec *vkn_vis_rec_new(uint32_t ctx) {
+    vkn_vis_rec *v = calloc(1, sizeof *v);
+    if (!v) return NULL;
+    v->ctx = ctx; v->p = calloc(VKN_VIS_PEND_MAX, sizeof *v->p); v->lq = calloc(REG_LIST, sizeof *v->lq); v->tgt = calloc(TGT_N, 8);
+    if (!v->p || !v->lq || !v->tgt) { free(v->p); free(v->lq); free(v->tgt); free(v); return NULL; }
+    return v;
+}
+VkCommandBuffer vkn_vis_rec_cb(const vkn_vis_rec *v) { return v ? v->cb : VK_NULL_HANDLE; }
+static VkQueryPool mkqp(VkQueryType t, uint32_t n) {
+    const vkn_dev *d = vkn_device(); VkQueryPool p = VK_NULL_HANDLE;
+    const VkQueryPoolCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = t, .queryCount = n};
+    return d && !vkCreateQueryPool(d->dev, &ci, NULL, &p) ? p : VK_NULL_HANDLE;
+}
+static uint32_t round_up(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
+void vkn_vis_rec_begin(vkn_vis_rec *v, VkCommandBuffer cb, uint32_t slot) {
+    if (!v) return;
+    const uint32_t s = slot % VKN_MT_RING;
+    v->cb = cb; v->slot = s; v->reg = (v->ctx % VKN_MT_CTX_MAX) * VKN_MT_RING + s;
+    v->qn = v->tsn = v->ts_done = 0; v->qa = 0; v->cond = 0; v->np = 0; v->lused = v->ldone = 0; v->lcmp = 0; v->tgen++;
+    if (!(v->tgen & 0x3ffff)) { memset(v->tgt, 0, TGT_N * 8); v->tgen = 1; }
+    if (!cb || !g.inited) return;
+    // occlusion: as many queries reset as the slot needed last time (+ a margin), the chunks made on demand
+    uint32_t want = v->occ_need[s] ? round_up(v->occ_need[s] + v->occ_need[s] / 4 + 32, 64) : 0;
+    if (want > VKN_VIS_OCC_CHUNK * VKN_VIS_OCC_CHUNKS) want = VKN_VIS_OCC_CHUNK * VKN_VIS_OCC_CHUNKS;
+    while (v->nocc[s] * VKN_VIS_OCC_CHUNK < want) {
+        const VkQueryPool p = mkqp(VK_QUERY_TYPE_OCCLUSION, VKN_VIS_OCC_CHUNK);
+        if (!p) { want = v->nocc[s] * VKN_VIS_OCC_CHUNK; break; }
+        v->occ[s][v->nocc[s]++] = p; ST(q_grown, 1);
+    }
+    for (uint32_t i = 0, left = want; left; i++) { const uint32_t n = left < VKN_VIS_OCC_CHUNK ? left : VKN_VIS_OCC_CHUNK; vkCmdResetQueryPool(cb, v->occ[s][i], 0, n); left -= n; ST(resets, 1); }
+    v->occ_reset[s] = want;
+    // timestamps: one pool of VKN_VIS_TS_MAX per slot
+    uint32_t tw = v->ts_need[s] ? round_up(v->ts_need[s] + 4, 8) : 0; if (tw > VKN_VIS_TS_MAX) tw = VKN_VIS_TS_MAX;
+    if (tw && !v->ts[s] && g.caps.ts_bits) v->ts[s] = mkqp(VK_QUERY_TYPE_TIMESTAMP, VKN_VIS_TS_MAX);
+    if (!v->ts[s]) tw = 0;
+    if (tw) { vkCmdResetQueryPool(cb, v->ts[s], 0, tw); ST(resets, 1); }
+    v->ts_reset[s] = tw;
+}
+int vkn_vis_q_active(const vkn_vis_rec *v) { return v && v->qa; }
+int vkn_vis_q_begin(vkn_vis_rec *v) {
+    if (!v || !v->cb || v->qa) return -1;
+    const uint32_t s = v->slot;
+    if (v->qn >= v->occ_reset[s]) {   // no reset query left: the slot grows at its next begin
+        if (v->qn + 1 > v->occ_need[s]) v->occ_need[s] = v->qn + 1;
+        v->qn++; ST(q_noroom, 1); return -1;
+    }
+    const uint32_t q = v->qn++;
+    if (v->qn > v->occ_need[s]) v->occ_need[s] = v->qn;
+    vkCmdBeginQuery(v->cb, v->occ[s][q / VKN_VIS_OCC_CHUNK], q % VKN_VIS_OCC_CHUNK, g.caps.precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+    v->qa = 1; v->qidx = (int32_t)q; ST(q_begun, 1);
+    return (int)q;
+}
+int vkn_vis_q_end(vkn_vis_rec *v) {
+    if (!v || !v->qa) return -1;
+    const uint32_t q = (uint32_t)v->qidx;
+    vkCmdEndQuery(v->cb, v->occ[v->slot][q / VKN_VIS_OCC_CHUNK], q % VKN_VIS_OCC_CHUNK);
+    v->qa = 0;
+    return (int)q;
+}
+void vkn_vis_cond_end(vkn_vis_rec *v) {
+    if (!v || !v->cond) return;
+    if (g.cend) g.cend(v->cb);
+    v->cond = 0;
+}
+void vkn_vis_pass_end(vkn_vis_rec *v) {
+    if (!v || !v->cb) return;
+    if (v->qa) { vkn_vis_q_end(v); ST(pass_end_q, 1); }
+    if (v->cond && v->cond_inpass) { vkn_vis_cond_end(v); ST(pass_end_cond, 1); }
+}
+int vkn_vis_cond_open(const vkn_vis_rec *v) { return v && v->cond; }
+int vkn_vis_cond_begin(vkn_vis_rec *v, VkBuffer buf, uint64_t off, int inverted, int in_pass) {
+    if (!v || !v->cb) return -1;
+    if (!g.caps.cond || !buf || (off & 3)) { ST(cond_noext, 1); return -1; }
+    const uint32_t fl = inverted ? VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT : 0;
+    if (v->cond && v->cbuf == buf && v->coff == off && v->cflags == fl && v->cond_inpass == !!in_pass) { ST(cond_kept, 1); return 0; }
+    vkn_vis_cond_end(v);
+    const VkConditionalRenderingBeginInfoEXT bi = {.sType = VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT, .buffer = buf, .offset = off, .flags = fl};
+    g.cbegin(v->cb, &bi);
+    v->cond = 1; v->cond_inpass = !!in_pass; v->cbuf = buf; v->coff = off; v->cflags = fl; ST(cond_begins, 1);
+    return 0;
+}
+
+// ---- pending results ----
+static uint32_t tgt_hash(VkBuffer b, uint64_t off) { return (uint32_t)((((uint64_t)(uintptr_t)b * 0x9e3779b97f4a7c15ull) ^ (off >> 3) * 0xc2b2ae3d27d4eb4full) >> (64 - TGT_BITS)); }
+static void tgt_note(vkn_vis_rec *v, uint32_t idx) {   // a later result for the same 8 bytes kills the earlier one (two writes of one flush are unordered)
+    const vpend *e = &v->p[idx];
+    for (uint32_t h = tgt_hash(e->buf, e->off), k = 0; k < 64; k++, h = (h + 1) & (TGT_N - 1)) {
+        uint32_t *t = &v->tgt[h * 2];
+        if (t[0] != v->tgen) { t[0] = v->tgen; t[1] = idx + 1; return; }
+        vpend *o = &v->p[t[1] - 1];
+        if (o->buf == e->buf && o->off == e->off) { o->kind = P_DEAD; t[1] = idx + 1; return; }
+    }
+}
+static vpend *pend_add(vkn_vis_rec *v, int kind, VkBuffer buf, uint64_t off) {
+    if (!v || !v->cb || !buf) return NULL;
+    if (v->np >= VKN_VIS_PEND_MAX) { ST(pend_full, 1); return NULL; }   // (no flush here: we may be inside a pass)
+    vpend *e = &v->p[v->np]; memset(e, 0, sizeof *e); e->kind = (uint8_t)kind; e->buf = buf; e->off = off; e->q = -1;
+    tgt_note(v, v->np++);
+    return e;
+}
+void vkn_vis_put_occ(vkn_vis_rec *v, int q, VkBuffer dst, uint64_t off) { vpend *e = q >= 0 ? pend_add(v, P_OCC, dst, off) : NULL; if (e) e->q = q; }
+void vkn_vis_put_words(vkn_vis_rec *v, VkBuffer dst, uint64_t off, uint32_t lo, uint32_t hi) { vpend *e = pend_add(v, P_WORDS, dst, off); if (e) { e->lo = lo; e->hi = hi; } }
+int vkn_vis_put_ts(vkn_vis_rec *v, VkBuffer dst, uint64_t off, uint64_t value) {
+    if (!v || !v->cb || !dst) return -1;
+    const uint32_t s = v->slot;
+    if (v->tsn >= v->ts_reset[s] || !g.comp_ok) {   // no reset timestamp left (or no conversion pass): grows at the next begin
+        if (v->tsn + 1 > v->ts_need[s]) v->ts_need[s] = v->tsn + 1;
+        v->tsn++; ST(ts_noroom, 1); return -1;
+    }
+    const uint32_t q = v->tsn++;
+    if (v->tsn > v->ts_need[s]) v->ts_need[s] = v->tsn;
+    vkCmdWriteTimestamp(v->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, v->ts[s], q);
+    uint32_t *o = (uint32_t *)((uint8_t *)g.out.cpu + ((uint64_t)v->reg * REG_TS + q) * 16);
+    o[0] = (uint32_t)value; o[1] = (uint32_t)(value >> 32); o[2] = o[3] = 0;
+    vpend *e = pend_add(v, P_TS, dst, off); if (e) e->q = (int32_t)q;
+    ST(ts, 1);
+    return 0;
+}
+uint32_t vkn_vis_pending(const vkn_vis_rec *v) { return v ? v->np + (v->lused - v->ldone) : 0; }
+int vkn_vis_pending_at(const vkn_vis_rec *v, VkBuffer dst, uint64_t off) {
+    if (!v) return 0;
+    for (uint32_t i = v->np; i-- > 0;) { const vpend *e = &v->p[i]; if (e->kind != P_DEAD && e->buf == dst && off < e->off + 8 && e->off < off + 8) return 1; }
+    return 0;
+}
+int vkn_vis_v_list(vkn_vis_rec *v, uint32_t slot, uint32_t stamp, int known, int q) {
+    if (!v || !v->cb || !g.v_ok) return -1;
+    if (v->lused >= REG_LIST) { ST(list_full, 1); return -1; }
+    const uint32_t i = v->lused++;
+    uint32_t *e = (uint32_t *)((uint8_t *)g.list.cpu + ((uint64_t)v->reg * REG_LIST + i) * 16);
+    e[0] = slot % VKN_VIS_SLOTS; e[1] = stamp; e[2] = known ? 1u : 0u; e[3] = q >= 0;
+    v->lq[i] = q;
+    return 0;
+}
+
+static void mem_dep(VkCommandBuffer cb, VkPipelineStageFlags ss, VkPipelineStageFlags ds, VkAccessFlags sa, VkAccessFlags da) {
+    const VkMemoryBarrier m = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = sa, .dstAccessMask = da};
+    vkCmdPipelineBarrier(cb, ss, ds, 0, 1, &m, 0, NULL, 0, NULL);
+    ST(flush_barriers, 1);
+}
+int vkn_vis_flush(vkn_vis_rec *v) {
+    if (!v || !v->cb) return 0;
+    const uint32_t tw = v->tsn < v->ts_reset[v->slot] ? v->tsn : v->ts_reset[v->slot], nts = tw > v->ts_done ? tw - v->ts_done : 0;
+    const uint32_t nl = v->lused - v->ldone;
+    int live = 0; for (uint32_t i = 0; i < v->np && !live; i++) live = v->p[i].kind != P_DEAD;
+    if (!live && !nl) { v->np = 0; return 0; }
+    const VkCommandBuffer cb = v->cb; const uint32_t s = v->slot;
+    ST(flushes, 1);
+    mem_dep(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
+            VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    // 1. occlusion results and known words, in record order (runs of consecutive queries at a constant stride: one copy)
+    for (uint32_t i = 0; i < v->np;) {
+        vpend *e = &v->p[i];
+        if (e->kind == P_OCC) {
+            uint32_t n = 1; uint64_t stride = 8;
+            const uint32_t chunk = (uint32_t)e->q / VKN_VIS_OCC_CHUNK;
+            if (i + 1 < v->np && v->p[i + 1].kind == P_OCC && v->p[i + 1].buf == e->buf && v->p[i + 1].q == e->q + 1 && v->p[i + 1].off > e->off &&
+                !((v->p[i + 1].off - e->off) & 7) && (uint32_t)(e->q + 1) / VKN_VIS_OCC_CHUNK == chunk) {
+                stride = v->p[i + 1].off - e->off;
+                while (i + n < v->np) {
+                    const vpend *f = &v->p[i + n];
+                    if (f->kind != P_OCC || f->buf != e->buf || f->q != e->q + (int32_t)n || f->off != e->off + stride * n || (uint32_t)f->q / VKN_VIS_OCC_CHUNK != chunk) break;
+                    n++;
+                }
+            }
+            vkCmdCopyQueryPoolResults(cb, v->occ[s][chunk], (uint32_t)e->q % VKN_VIS_OCC_CHUNK, n, e->buf, e->off, stride, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            ST(copies, n); ST(copy_runs, 1);
+            i += n; continue;
+        }
+        if (e->kind == P_WORDS) {
+            if (e->lo == e->hi) vkCmdFillBuffer(cb, e->buf, e->off, 8, e->lo);
+            else { vkCmdFillBuffer(cb, e->buf, e->off, 4, e->lo); vkCmdFillBuffer(cb, e->buf, e->off + 4, 4, e->hi); }
+            ST(fills, 1);
+        }
+        i++;
+    }
+    // 2. timestamps -> raw; "в" comparison counts -> cnt
+    if (nts) vkCmdCopyQueryPoolResults(cb, v->ts[s], v->ts_done, nts, g.raw.b, ((uint64_t)v->reg * REG_TS + v->ts_done) * 8, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+    int cmp = 0;
+    for (uint32_t i = v->ldone; i < v->lused; i++) {
+        if (v->lq[i] < 0) continue;
+        uint32_t n = 1; const uint32_t chunk = (uint32_t)v->lq[i] / VKN_VIS_OCC_CHUNK;
+        while (i + n < v->lused && v->lq[i + n] == v->lq[i] + (int32_t)n && (uint32_t)v->lq[i + n] / VKN_VIS_OCC_CHUNK == chunk) n++;
+        vkCmdCopyQueryPoolResults(cb, v->occ[s][chunk], (uint32_t)v->lq[i] % VKN_VIS_OCC_CHUNK, n, g.cnt.b, ((uint64_t)v->reg * REG_LIST + i) * 4, 4, VK_QUERY_RESULT_WAIT_BIT);
+        ST(copies, n); ST(copy_runs, 1); cmp = 1;
+        i += n - 1;
+    }
+    int comp = 0;
+    if (nts || nl) {
+        mem_dep(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        if (nts) {
+            const uint32_t pc[5] = {v->reg * REG_TS + v->ts_done, nts, g.ts_k, g.caps.ts_bits >= 32 ? 0xffffffffu : (1u << g.caps.ts_bits) - 1,
+                                    g.caps.ts_bits >= 64 ? 0xffffffffu : g.caps.ts_bits > 32 ? (1u << (g.caps.ts_bits - 32)) - 1 : 0};
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.ts_pipe);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.ts_pl, 0, 1, &g.ts_set, 0, NULL);
+            vkCmdPushConstants(cb, g.ts_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
+            vkCmdDispatch(cb, (nts + 63) / 64, 1, 1); ST(ts_dispatches, 1);
+        }
+        if (nl) {
+            const uint32_t pc[4] = {v->reg * REG_LIST + v->ldone, nl, VKN_VIS_RING - 1, (uint32_t)(cmp && g.compare)};
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.fold_pipe);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.fold_pl, 0, 1, &g.fold_set, 0, NULL);
+            vkCmdPushConstants(cb, g.fold_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
+            vkCmdDispatch(cb, (nl + 63) / 64, 1, 1); ST(folds, 1); ST(fold_entries, nl);
+        }
+        comp = 1;
+    }
+    // 3. converted timestamps -> their reports (16 bytes each)
+    if (nts) {
+        mem_dep(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        for (uint32_t i = 0; i < v->np; i++) {
+            const vpend *e = &v->p[i];
+            if (e->kind != P_TS || (uint32_t)e->q < v->ts_done || (uint32_t)e->q >= v->ts_done + nts) continue;
+            const VkBufferCopy bc = {((uint64_t)v->reg * REG_TS + (uint32_t)e->q) * 16, e->off, 16};
+            vkCmdCopyBuffer(cb, g.out.b, e->buf, 1, &bc);
+        }
+    }
+    mem_dep(cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+            VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_HOST_READ_BIT);
+    v->ts_done += nts; v->ldone = v->lused; v->np = 0; v->tgen++;
+    return comp;
+}
+void vkn_vis_rec_end(vkn_vis_rec *v) {
+    if (!v || !v->cb) return;
+    if (v->qa) vkn_vis_q_end(v);   // (the pass layer ended it already: a query never outlives its pass)
+    vkn_vis_cond_end(v);
+    vkn_vis_flush(v);
+    v->cb = VK_NULL_HANDLE;
+}
+
+void *vkn_vis_test_buf(const char *n) {
+    const struct { const char *n; vbuf *b; } t[] = {{"raw", &g.raw}, {"out", &g.out}, {"list", &g.list}, {"cnt", &g.cnt}, {"flag", &g.flag}, {"pred", &g.pred}, {"stats", &g.stats}, {"stamp", &g.stamp}};
+    for (unsigned i = 0; i < sizeof t / sizeof *t; i++) if (!strcmp(t[i].n, n)) return t[i].b->cpu;
+    return NULL;
+}
+void vkn_vis_reset_all(void) {
+    pthread_mutex_lock(&g.mu);
+    memset((char *)&g + sizeof g.mu, 0, sizeof g - sizeof g.mu);   // (mu is the first member)
+    pthread_mutex_unlock(&g.mu);
+    memset(&g_st, 0, sizeof g_st);
+}
+#endif

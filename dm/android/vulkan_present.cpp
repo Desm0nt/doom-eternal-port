@@ -916,6 +916,15 @@ extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t byte
             if(ext && !listed)dext.push_back(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
             on.synchronization2=VK_TRUE;on.pNext=draw.pNext;draw.pNext=&on;dm_vk_sync2=1;}
         __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","VK_KHR_synchronization2 (route B barriers): listed=%d core1.3=%d feature=%u -> %s",int(ext),int(core13),unsigned(have.synchronization2),dm_vk_sync2?"enabled":"off (Vulkan 1.0 barriers)");}}
+    // [ETERNAL route B 2.6] VK_EXT_conditional_rendering for our own driver's visibility (host/hle_etr_vkn_vis.c schemes "а" / "в": the engine's
+    // SetRenderEnableConditional), only at DM_VK_NATIVE=1 and when the driver has it (stock Adreno 6xx / older Mali / PowerVR may not: then
+    // scheme "б"); DM_VK_NATIVE_VIS=0 leaves the device as before
+    {const char *nv=getenv("DM_VK_NATIVE"),*vv=getenv("DM_VK_NATIVE_VIS");if(nv && nv[0]=='1' && !nv[1] && !(vv && vv[0]=='0' && !vv[1]) && !dm_vk_cond_render){
+        bool has=false;for(auto &x:available)if(!strcmp(x.extensionName,VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME))has=true;
+        static VkPhysicalDeviceConditionalRenderingFeaturesEXT have{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT},on{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT};
+        if(has){VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};f2.pNext=&have;vkGetPhysicalDeviceFeatures2(physical,&f2);}
+        if(has && have.conditionalRendering){dext.push_back(VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME);on.conditionalRendering=VK_TRUE;on.pNext=draw.pNext;draw.pNext=&on;dm_vk_cond_render=1;}
+        __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","VK_EXT_conditional_rendering (route B visibility): listed=%d feature=%u -> %s",int(has),unsigned(have.conditionalRendering),dm_vk_cond_render?"enabled":"off (scheme \"б\")");}}
 #endif
     xbg_device_fault_enable(physical,available,dext,&draw.pNext);__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN device fault: %s",dm_vk_device_fault_why);   // [device-fault] FN-64: VK_EXT_device_fault when the driver has it (DM_GFX_DEVICE_FAULT=0: off)
     pc_note("device-fault",dm_vk_device_fault,"%s; FN-64",dm_vk_device_fault_why);   // [pc]

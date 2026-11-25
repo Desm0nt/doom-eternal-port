@@ -1,0 +1,19 @@
+#version 450
+// [ETERNAL route B 2.6] vkn_vis.c: device timestamps -> NVN ticks (ns x 0.6144, the old path's xbg_game.cpp write_report) for the
+// ReportValue reports {value, time}. raw = the query results (64-bit, copied with WAIT); o[i].xy = the value (the CPU wrote it at record
+// time), o[i].zw = the time: (raw & valid) x k / 65536, k = timestampPeriod x 0.6144 x 65536 (32-bit pieces only: no shaderInt64).
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer Raw { uvec2 raw[]; };
+layout(set = 0, binding = 1, std430) buffer Out { uvec4 o[]; };
+layout(push_constant) uniform P { uint first; uint n; uint k; uint mask_lo; uint mask_hi; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= n) return;
+    uvec2 t = raw[first + i] & uvec2(mask_lo, mask_hi);
+    uint p0h, p0l, p1h, p1l, c;
+    umulExtended(t.x, k, p0h, p0l);
+    umulExtended(t.y, k, p1h, p1l);
+    uint w1 = uaddCarry(p0h, p1l, c);
+    uint w2 = p1h + c;
+    o[first + i].zw = uvec2((p0l >> 16) | (w1 << 16), (w1 >> 16) | (w2 << 16));
+}

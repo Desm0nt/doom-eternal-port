@@ -62,7 +62,7 @@ int vkn_pool_pick_type(const VkPhysicalDeviceMemoryProperties *mp, uint32_t bits
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_type[VKN_PU_N] = {-1, -1, -1, -1}, g_coh[VKN_PU_N], g_inited;
 static uint64_t g_addr_limit, g_atom = 64, g_page = 4096;
-static uint32_t g_max_allocs = 2048, g_allocs, g_bits, g_grace_ms = VKN_POOL_GRACE_MS; static int g_devaddr;
+static uint32_t g_max_allocs = 2048, g_allocs, g_bits, g_grace_ms = VKN_POOL_GRACE_MS; static int g_devaddr, g_cond;   // g_cond: [2.6] cfg.cond_render
 // [pool fix 2] placed mappings (VK_EXT_map_memory_placed; the NDK headers predate it: its numbers are spelled out here)
 #define VKN_ST_MEMORY_MAP_PLACED_INFO_EXT ((VkStructureType)1000272002)
 enum { VKN_MEMORY_MAP_PLACED_BIT_EXT = 0x1, VKN_MEMORY_UNMAP_RESERVE_BIT_EXT = 0x1 };
@@ -232,6 +232,7 @@ out:
     *why = w;
     return w ? -1 : 0;
 }
+int vkn_pool_cond_usage(void) { return g_cond; }
 int vkn_pool_init(const vkn_pool_cfg *cfg) {
     const vkn_dev *d = vkn_device();
     if (!d) { vkn_logf(RED "pool: no Vulkan device: route B pools off (the engine's own memory stays)"); return -1; }
@@ -239,6 +240,7 @@ int vkn_pool_init(const vkn_pool_cfg *cfg) {
     g_page = page_size(); g_atom = d->props.limits.nonCoherentAtomSize ? d->props.limits.nonCoherentAtomSize : 64;
     g_addr_limit = cfg->addr_bits && cfg->addr_bits < 64 ? 1ull << cfg->addr_bits : 0;
     g_devaddr = cfg->device_address;
+    g_cond = cfg->cond_render;
     g_max_allocs = cfg->max_allocs ? cfg->max_allocs : (d->props.limits.maxMemoryAllocationCount ? d->props.limits.maxMemoryAllocationCount / 2 : 2048);
     pthread_mutex_unlock(&g_mu);
     VkBuffer probe; uint32_t bits = 0;
@@ -303,7 +305,7 @@ vkn_pool *vkn_pool_create(uint64_t size, uint64_t align, int use, uint64_t tag, 
     VkBuffer b = VK_NULL_HANDLE; VkDeviceMemory m = VK_NULL_HANDLE; void *cpu = NULL; uint64_t alloc = sz, shift = 0;
     for (int attempt = 0; attempt < 2 && !w; attempt++) {
         const VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = alloc, .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .pNext = buf_pnext(),
-                                       .usage = k_usage | (g_devaddr ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0)};
+                                       .usage = k_usage | (g_devaddr ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0) | (g_cond ? VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT : 0)};
         if (!p) { w = "no memory"; break; }
         if (vkCreateBuffer(d->dev, &bi, NULL, &b) != VK_SUCCESS) { b = VK_NULL_HANDLE; w = "buffer creation failed"; break; }
         VkMemoryRequirements mr; vkGetBufferMemoryRequirements(d->dev, b, &mr);
@@ -345,7 +347,7 @@ vkn_pool *vkn_pool_create_placed(uint64_t size, uint64_t align, int use, uint64_
     vkn_pool *p = (vkn_pool *)calloc(1, sizeof *p);
     VkBuffer b = VK_NULL_HANDLE; VkDeviceMemory m = VK_NULL_HANDLE; void *at = NULL; uint64_t room = 0; int touched = 0;
     const VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = sz, .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .pNext = buf_pnext(),
-                                   .usage = k_usage | (g_devaddr ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0)};
+                                   .usage = k_usage | (g_devaddr ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0) | (g_cond ? VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT : 0)};
     VkMemoryRequirements mr = {0};
     if (!p) w = "no memory";
     else if (vkCreateBuffer(d->dev, &bi, NULL, &b) != VK_SUCCESS) { b = VK_NULL_HANDLE; w = "buffer creation failed"; }

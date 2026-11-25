@@ -1,0 +1,478 @@
+// [ETERNAL route B] Host test of package 2.6 (dm/host/hle_etr_vkn_vis.c + dm/gfx/vkn/vkn_vis.c), x86 Linux (WSL gcc), on the mock Vulkan
+// (dm/gfx/vkn/tests/vkn_mock_vk.h) with its COMMAND JOURNAL and its validator (mk_validate_on: every submitted buffer replayed - queries
+// only inside a pass and never across its end, conditional blocks ended in the state they began, copies / fills / dispatches outside a
+// pass, compute pipeline and set layouts matching). The mock runs queries as recorded (a draw adds mk_draw_samples to the active query,
+// a conditional block reads its predicate when it begins and discards the draws of a false one) and executes the copies / fills of a
+// submitted buffer on the CPU copies (mk_exec_xfer). The two compute shaders and the "в" writer fragment shader do not run in the mock:
+// the test plays them with the C models of vkn_vis.h (vkn_vis_ts_convert, vkn_vis_fold_model) between the recording and the submit.
+//   pure      the NVN tick conversion (Adreno 52.083 ns = x32 exactly, Mali 1 ns, valid bits); the fold model; THE MODEL "the flag covers
+//             every non-zero counter": random brackets, random samples per draw, the writer on every draw -> 0 violations and pred ==
+//             (counter != 0); unknown brackets -> visible; a broken writer (a visible draw without its flag) -> counted violations;
+//   a         DM_VK_NATIVE_VIS=1: first recording of a slot without reset queries ("visible" written, the slot grows), the second one with
+//             real queries: surface counts / zero / no-draw zero / CPU-read count land in pool memory; a bracket split by a pass end ->
+//             "visible"; the shading context's conditions on those addresses (drawn / discarded by the mock's predicate), RenderEnable(0)
+//             skips, RenderEnable(1) ends the block; the view pass (report + condition in ONE recording: flushed first); a dispatch under a
+//             condition (a block outside the pass) and one under RenderEnable(0) (skipped); ReportValue {value, GPU time in NVN ticks};
+//             validator errors 0;
+//   b         DM_VK_NATIVE_VIS=0: no surface queries after the first guess, no conditional blocks, every draw made; CPU-read counters real;
+//   v         DM_VK_NATIVE_VIS=2: the writer contract (module with the set number patched, set, dynamic offset), list entries, cnt copies,
+//             the fold dispatch, pred conditions; playing the GPU: pred == the counts of "а", the comparison counters, 0 violations;
+//   noext     VIS=1 on a device without conditional rendering -> scheme "б"; OPS_VIS=1 (package 2.5's old bisect) -> "б", CPU writes
+//             "visible", timestamps {value, 0}; the GPU-class defaults (Turnip -> "а", stock Qualcomm -> "б" + no CPU-read queries);
+//   check     DM_VK_NATIVE=2 + DM_VK_NATIVE_VISCHECK=1: counting wrappers around the old functions.
+// Build + run: dm/host/tests/etr_vkn_test.sh.
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <math.h>
+#include "../../gfx/vkn/tests/vkn_mock_vk.h"
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "../hle.h"
+#include "../../gfx/nvn/nvn_obj.h"
+#include "../../gfx/vkn/vkn_pool.h"
+#include "../../gfx/vkn/vkn_mt.h"
+#include "../../gfx/vkn/vkn_vis.h"
+#include "../hle_etr_vkn.h"
+#include "../hle_etr_vkn_vis.h"
+
+static int g_checks, g_fails;
+#define CHECK(c) do { g_checks++; if (!(c)) { g_fails++; fprintf(stdout, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
+#define CHECK_EQ(a, b) do { g_checks++; const long long _a = (long long)(a), _b = (long long)(b); if (_a != _b) { g_fails++; fprintf(stdout, "FAIL %s:%d: %s = %lld, want %lld\n", __FILE__, __LINE__, #a, _a, _b); } } while (0)
+
+// ---------------------------------------------------------------- mock additions / the front end
+static uint32_t g_driver_id;
+void vkGetPhysicalDeviceProperties2(VkPhysicalDevice p, VkPhysicalDeviceProperties2 *o) {
+    vkGetPhysicalDeviceProperties(p, &o->properties);
+    for (VkBaseOutStructure *s = (VkBaseOutStructure *)o->pNext; s; s = s->pNext)
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES) ((VkPhysicalDeviceDriverProperties *)s)->driverID = (VkDriverId)g_driver_id;
+}
+int dm_vk_cond_render = 1;
+static int g_comp_reset;
+void etr_vkn_comp_new_recording(int ctx) { (void)ctx; g_comp_reset++; }
+
+// ---------------------------------------------------------------- the neighbours
+static int g_mode_t = 1;
+int etr_vkn_mode(void) { return g_mode_t; }
+typedef struct { const char *name; void *fn, *wrap; void **old; } reg;
+static reg g_reg[32]; static int g_nreg;
+int etr_vkn_native(const char *name, void *fn) { g_reg[g_nreg++] = (reg){name, fn, NULL, NULL}; return 0; }
+int etr_vkn_alongside(const char *name, void *fn, void **old) { g_reg[g_nreg++] = (reg){name, NULL, fn, old}; return 0; }
+static reg *find(const char *name) { for (int i = 0; i < g_nreg; i++) if (!strcmp(g_reg[i].name, name)) return &g_reg[i]; return NULL; }
+static int g_old_calls;
+static void old_report(void *c, int t, uint64_t a) { (void)c; (void)t; (void)a; g_old_calls++; }
+static void old_cond(void *c, int m, uint64_t a) { (void)c; (void)m; (void)a; g_old_calls++; }
+void *etr_vkn_old(const char *name) { return !strcmp(name, "nvnCommandBufferReportCounter") ? (void *)old_report : NULL; }
+// the pass layer (vkn_rpass.c): the hook package 2.6 sets, called before every vkCmdEndRenderPass
+static void (*g_hook)(uint32_t);
+void vkn_rp_set_end_hook(void (*fn)(uint32_t ctx)) { g_hook = fn; }
+// the recorder (package 2.1): 13 contexts, a mock render pass the draws open and the outside calls end
+struct etr_vkn_rec { VkCommandBuffer cb; int ctx, in_pass; };
+static struct etr_vkn_rec g_rec[13]; static uint8_t g_nvncb[13][64];
+static VkRenderPass g_rp; static VkFramebuffer g_fb; static VkCommandPool g_cpool; static VkPipeline g_gp;
+etr_vkn_rec *etr_vkn_rec_cur(void *c) { for (int i = 0; i < 13; i++) if (c == g_nvncb[i]) return g_rec[i].cb ? &g_rec[i] : NULL; return NULL; }
+VkCommandBuffer etr_vkn_rec_cb(etr_vkn_rec *r) { return r->cb; }
+int etr_vkn_rec_ctx_index(etr_vkn_rec *r) { return r->ctx; }
+void etr_vkn_rec_outside_pass(etr_vkn_rec *r) { if (r->in_pass) { if (g_hook) g_hook((uint32_t)r->ctx); vkCmdEndRenderPass(r->cb); r->in_pass = 0; } }
+int etr_vkn_rec_inside_pass(etr_vkn_rec *r) {
+    if (!r->in_pass) {
+        const VkRenderPassBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = g_rp, .framebuffer = g_fb, .renderArea = {{0, 0}, {64, 64}}};
+        vkCmdBeginRenderPass(r->cb, &bi, VK_SUBPASS_CONTENTS_INLINE); r->in_pass = 1;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- device, pool, fake main
+static vkn_pool *g_pool; static uint8_t *g_mem, *g_main;
+enum { MAIN_SZ = 0x7700000, SURF = 0x10000, OTHER = 0xa0000, VIEW = 0xa0100, TSA = 0xb0000, TSB = 0xb0010 };   // (surfaces: SURF .. SURF + 16384 * 32)
+#define A(off) ((uint64_t)(uintptr_t)(g_mem + (off)))
+static void setup(int feat, int cond_ext) {
+    mk_feat_vis = feat; mk_cond_ext = cond_ext; dm_vk_cond_render = cond_ext; mk_ts_period = 52.083333f; mk_exec_xfer = 1;
+    const vkn_pool_cfg pc = {.family = 0, .cached = -1, .selftest = 0, .cond_render = cond_ext};
+    CHECK_EQ(vkn_pool_init(&pc), 0);
+    const char *why = NULL;
+    g_pool = vkn_pool_create(1 << 20, 4096, VKN_PU_READBACK, 1, &why); CHECK(g_pool != NULL); g_mem = g_pool->cpu;
+    CHECK_EQ(vkn_pool_cond_usage(), cond_ext);
+    g_main = mmap(NULL, MAIN_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); CHECK(g_main != MAP_FAILED);
+    *(uint64_t *)(g_main + 0x76a2978) = A(SURF);   // the engine's surface report array (slot * 32)
+    const vkn_dev *d = vkn_device();
+    const VkSubpassDescription sp = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS};
+    const VkRenderPassCreateInfo rc = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .subpassCount = 1, .pSubpasses = &sp};
+    vkCreateRenderPass(d->dev, &rc, NULL, &g_rp);
+    const VkFramebufferCreateInfo fc = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = g_rp, .width = 64, .height = 64, .layers = 1};
+    vkCreateFramebuffer(d->dev, &fc, NULL, &g_fb);
+    const VkCommandPoolCreateInfo cp = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = d->family};
+    vkCreateCommandPool(d->dev, &cp, NULL, &g_cpool);
+    // the draws' pipeline (package 2.2's; here an empty one for the test pass)
+    VkPipelineLayout pl; const VkPipelineLayoutCreateInfo pli = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO}; vkCreatePipelineLayout(d->dev, &pli, NULL, &pl);
+    const VkPipelineVertexInputStateCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    const VkPipelineInputAssemblyStateCreateInfo ia = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+    const VkViewport vp0 = {0, 0, 64, 64, 0, 1}; const VkRect2D sc0 = {{0, 0}, {64, 64}};
+    const VkPipelineViewportStateCreateInfo vps = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .pViewports = &vp0, .scissorCount = 1, .pScissors = &sc0};
+    const VkPipelineRasterizationStateCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .lineWidth = 1};
+    const VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+    const VkPipelineColorBlendStateCreateInfo cbs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    const VkGraphicsPipelineCreateInfo gci = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pVertexInputState = &vi, .pInputAssemblyState = &ia, .pViewportState = &vps,
+                                              .pRasterizationState = &rs, .pMultisampleState = &ms, .pColorBlendState = &cbs, .layout = pl, .renderPass = g_rp};
+    vkCreateGraphicsPipelines(d->dev, VK_NULL_HANDLE, 1, &gci, NULL, &g_gp);
+    mk_validate_on = 1;
+}
+static VkCommandBuffer new_cb(void) {
+    VkCommandBuffer cb; const VkCommandBufferAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_cpool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    vkAllocateCommandBuffers(vkn_device()->dev, &ai, &cb);
+    const VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    vkBeginCommandBuffer(cb, &bi);
+    return cb;
+}
+static uint64_t g_since;
+static etr_vkn_rec *rec_begin(int ctx, uint32_t slot) {   // what package 2.1's n_begin does
+    etr_vkn_rec *r = &g_rec[ctx]; r->ctx = ctx; r->cb = new_cb(); r->in_pass = 0; g_since = mk_seq;
+    vkCmdBindPipeline(r->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_gp);
+    etr_vkn_vis_rec_begin(r, r->cb, slot);
+    return r;
+}
+static void rec_end_submit(etr_vkn_rec *r, void (*gpu)(void)) {   // n_end: the pass closes (hook), 2.6 flushes, vkEndCommandBuffer; the GPU runs it
+    etr_vkn_rec_outside_pass(r);
+    etr_vkn_vis_rec_end(r);
+    vkEndCommandBuffer(r->cb);
+    if (gpu) gpu();   // (the compute shaders / the writer, played by the test before the transfers execute at the submit)
+    const VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &r->cb};
+    vkn_queue_lock(); vkQueueSubmit(vkn_device()->queue, 1, &si, VK_NULL_HANDLE); vkn_queue_unlock();
+    r->cb = VK_NULL_HANDLE;
+}
+static int count_ops(VkCommandBuffer cb, int op) { int n = 0; for (uint64_t s = g_since; s < mk_seq; s++) { const mk_ev *e = mk_ev_at(s); if (e && e->cb == cb && e->op == op) n++; } return n; }
+static const mk_ev *last_op(VkCommandBuffer cb, int op) { const mk_ev *l = NULL; for (uint64_t s = g_since; s < mk_seq; s++) { const mk_ev *e = mk_ev_at(s); if (e && e->cb == cb && e->op == op) l = e; } return l; }
+
+// ---------------------------------------------------------------- the game's calls
+typedef void (*f_reset)(void *, int); typedef void (*f_rep)(void *, int, uint64_t); typedef void (*f_val)(void *, uint32_t, uint64_t);
+typedef void (*f_en)(void *, uint32_t); typedef void (*f_cond)(void *, int, uint64_t);
+#define NAT(name, T) ((T)find(name)->fn)
+static void reset(int ctx) { NAT("nvnCommandBufferResetCounter", f_reset)(g_nvncb[ctx], NVN_COUNTER_TYPE_SAMPLES_PASSED); }
+static void report(int ctx, uint64_t a) { NAT("nvnCommandBufferReportCounter", f_rep)(g_nvncb[ctx], NVN_COUNTER_TYPE_SAMPLES_PASSED, a); }
+static void value(int ctx, uint32_t v, uint64_t a) { NAT("nvnCommandBufferReportValue", f_val)(g_nvncb[ctx], v, a); }
+static void enable(int ctx, uint32_t on) { NAT("nvnCommandBufferSetRenderEnable", f_en)(g_nvncb[ctx], on); }
+static void cond(int ctx, int mode, uint64_t a) { NAT("nvnCommandBufferSetRenderEnableConditional", f_cond)(g_nvncb[ctx], mode, a); }
+// a draw as package 2.3 writes it: the pass, the visibility call, the draw (samples = what the mock's query adds), the end
+static int draw(etr_vkn_rec *r, uint32_t samples) {
+    etr_vkn_rec_inside_pass(r);
+    if (etr_vkn_vis_draw_begin(r)) return 0;
+    mk_draw_samples = samples; vkCmdDraw(r->cb, 3, 1, 0, 0);
+    etr_vkn_vis_draw_end(r);
+    return 1;
+}
+static int drawn_last(VkCommandBuffer cb) { const mk_ev *e = last_op(cb, MK_E_DRAW); return e && !e->u[7]; }   // the mock's predicate kept it
+static uint64_t u64(uint32_t off) { uint64_t v; memcpy(&v, g_mem + off, 8); return v; }
+static void install(void) { etr_vkn_vis_install(g_main, MAIN_SZ); }
+
+// ================================================================================================================ pure
+static void test_pure(void) {
+    CHECK_EQ(vkn_vis_ts_k(52.083333f), 32u << 16);   // Adreno 19.2 MHz -> NVN 614.4 MHz: x32
+    const uint32_t km = vkn_vis_ts_k(1.0f);          // Mali: 1 ns ticks
+    uint64_t x = 0x9e3779b97f4a7c15ull;
+    for (int i = 0; i < 2000; i++) {
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        const uint64_t raw = x >> (i % 24);
+        const unsigned __int128 ref = (unsigned __int128)raw * km >> 16;
+        CHECK(vkn_vis_ts_convert(raw, km, 64) == (uint64_t)ref);
+        CHECK(vkn_vis_ts_convert(raw, 32u << 16, 64) == raw * 32);
+        CHECK(vkn_vis_ts_convert(raw, 32u << 16, 36) == (raw & ((1ull << 36) - 1)) * 32);
+    }
+    // the fold model: known / unknown, a stale stamp in the flag
+    uint32_t flag[VKN_VIS_RING]; memset(flag, 0, sizeof flag);
+    static uint32_t pred[VKN_VIS_SLOTS]; for (int i = 0; i < VKN_VIS_SLOTS; i++) pred[i] = 7;
+    flag[5] = 5; flag[6] = 6 + VKN_VIS_RING;   // stamp 6's entry holds a newer bracket's stamp: 6 itself wrote nothing
+    const uint32_t sl[4] = {10, 11, 12, 13}, st[4] = {5, 6, 9, 9}, kn[4] = {1, 1, 0, 1}, cn[4] = {3, 0, 0, 2};
+    vkn_vis_cmp m; memset(&m, 0, sizeof m);
+    vkn_vis_fold_model(sl, st, kn, cn, NULL, 4, flag, VKN_VIS_RING - 1, pred, &m);
+    CHECK(pred[10] == 1 && pred[11] == 0 && pred[12] == 1 && pred[13] == 0 && pred[14] == 7);
+    CHECK(m.both_vis == 1 && m.both_hidden == 1 && m.unknown == 1 && m.violations == 1 && m.first_bad[0] == 13);
+    // THE MODEL: the flag covers every non-zero counter. Brackets of random draws, each draw passing samples or not; the writer runs on
+    // every draw of a known bracket (its fragment shader writes the stamp for each passing fragment: the same fragments the query counts)
+    for (int broken = 0; broken < 2; broken++) {
+        memset(flag, 0, sizeof flag); memset(&m, 0, sizeof m);
+        enum { NB = 6000 };
+        static uint32_t bs[NB], bt[NB], bk[NB], bc[NB];
+        uint32_t stamp = 1, bad_expected = 0;
+        for (int b = 0; b < NB; b++) {
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            bs[b] = (uint32_t)(x % VKN_VIS_SLOTS); bt[b] = stamp++; bk[b] = (x >> 20) % 10 != 0; bc[b] = 0;
+            const int nd = (int)((x >> 24) % 4);   // 0..3 draws
+            for (int d = 0; d < nd; d++) {
+                const uint32_t samples = ((x >> (30 + d * 3)) & 7) < 3 ? (uint32_t)((x >> (40 + d)) & 63) + 1 : 0;
+                bc[b] += samples;
+                const int writes = bk[b] && !(broken && d == 0);   // broken: the first draw of a bracket lost its writer
+                if (samples && writes) flag[bt[b] & (VKN_VIS_RING - 1)] = bt[b];
+            }
+            if (broken && bk[b] && bc[b] && flag[bt[b] & (VKN_VIS_RING - 1)] != bt[b]) bad_expected++;
+        }
+        vkn_vis_fold_model(bs, bt, bk, bc, NULL, NB, flag, VKN_VIS_RING - 1, pred, &m);
+        if (!broken) {
+            CHECK_EQ(m.violations, 0);
+            // every listed slot: pred covers the counter of its last bracket; known brackets exactly
+            static int last[VKN_VIS_SLOTS]; for (int i = 0; i < VKN_VIS_SLOTS; i++) last[i] = -1;
+            for (int b = 0; b < NB; b++) last[bs[b]] = b;
+            int cover = 1, exact = 1;
+            for (int i = 0; i < VKN_VIS_SLOTS; i++) { const int b = last[i]; if (b < 0) continue; if (bc[b] && !pred[i]) cover = 0; if (bk[b] && pred[i] != (bc[b] != 0)) exact = 0; }
+            CHECK(cover); CHECK(exact);
+            CHECK(m.both_vis > 0 && m.both_hidden > 0 && m.unknown > 0 && m.flag_only == 0);
+        } else { CHECK(m.violations > 0); CHECK_EQ(m.violations, bad_expected); }
+    }
+}
+
+// ================================================================================================================ "а"
+static void ts_gpu(void) {   // the conversion pass: raw (copied at record time by the mock) -> out.zw, for every region
+    uint64_t *raw = vkn_vis_test_buf("raw"); uint32_t *out = vkn_vis_test_buf("out");
+    if (!raw || !out) return;
+    for (uint32_t i = 0; i < VKN_MT_CTX_MAX * VKN_MT_RING * VKN_VIS_TS_MAX; i++) {
+        if (!raw[i]) continue;
+        const uint64_t t = vkn_vis_ts_convert(raw[i], vkn_vis_ts_k(52.083333f), 64); out[i * 4 + 2] = (uint32_t)t; out[i * 4 + 3] = (uint32_t)(t >> 32);
+    }
+}
+static void test_a(void) {
+    setenv("DM_VK_NATIVE_VIS", "1", 1);
+    setup(1, 1); install();
+    CHECK(find("nvnCommandBufferReportCounter") && find("nvnCommandBufferResetCounter") && find("nvnCommandBufferReportValue") && find("nvnCommandBufferSetRenderEnable") &&
+          find("nvnCommandBufferSetRenderEnableConditional"));
+    CHECK(g_hook != NULL);
+    // frame 1 on slot 0 of the pre-pass context (5): no query reset yet -> "visible" written, the slot grows; no timestamp yet -> {value, 0}
+    etr_vkn_rec *r = rec_begin(5, 0);
+    CHECK_EQ(etr_vkn_vis_scheme(), 1);
+    value(5, 0x10, A(TSA));
+    reset(5); draw(r, 4); report(5, A(SURF + 7 * 32));
+    reset(5); draw(r, 4); report(5, A(SURF + 8 * 32));
+    CHECK_EQ(count_ops(r->cb, MK_E_BEGIN_Q), 0);
+    rec_end_submit(r, ts_gpu);
+    CHECK_EQ(u64(SURF + 7 * 32), 1u << 20); CHECK_EQ(u64(SURF + 8 * 32), 1u << 20);
+    CHECK_EQ(u64(TSA), 0x10); CHECK_EQ(u64(TSA + 8), 0);
+    CHECK_EQ(etr_vkn_vis_stat("noroom"), 2);
+    // frame 3 on slot 0: real queries and timestamps
+    memset(g_mem + SURF, 0xee, 32 * 16); memset(g_mem + OTHER, 0xee, 64); memset(g_mem + TSA, 0xee, 32);
+    for (int i = 0; i < 16; i++) memset(g_mem + SURF + i * 32 + 16, 0, 16);   // (the second word of the pair: the engine keeps it 0)
+    r = rec_begin(5, 0);
+    CHECK(count_ops(r->cb, MK_E_RESET_QP) >= 2);   // occlusion + timestamps, before anything else
+    value(5, 0x10, A(TSA));
+    reset(5); draw(r, 4); draw(r, 3); report(5, A(SURF + 7 * 32));    // 7 samples
+    reset(5); draw(r, 0); report(5, A(SURF + 8 * 32));                 // drawn, nothing passed
+    reset(5); report(5, A(SURF + 9 * 32));                             // no draw: 0 (a fill)
+    reset(5); draw(r, 2); etr_vkn_rec_outside_pass(r); draw(r, 2); report(5, A(SURF + 10 * 32));   // split by a pass end: "visible"
+    reset(5); draw(r, 5); report(5, A(SURF + 11 * 32));                // the last surface: 5
+    reset(5); draw(r, 9); report(5, A(OTHER));                         // a CPU-read counter (guessed a surface: in "а" measured all the same)
+    reset(5); draw(r, 9); report(5, A(OTHER + 16));                    // the next one is measured
+    value(5, 0, A(TSB));
+    CHECK_EQ(count_ops(r->cb, MK_E_BEGIN_Q), 7);
+    CHECK_EQ(etr_vkn_vis_stat("miss_other"), 1);
+    rec_end_submit(r, ts_gpu);
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    CHECK_EQ(u64(SURF + 7 * 32), 7); CHECK_EQ(u64(SURF + 8 * 32), 0); CHECK_EQ(u64(SURF + 9 * 32), 0); CHECK_EQ(u64(SURF + 10 * 32), 1u << 20);
+    CHECK_EQ(u64(SURF + 11 * 32), 5); CHECK_EQ(u64(OTHER), 9); CHECK_EQ(u64(OTHER + 16), 9);
+    CHECK_EQ(u64(TSA), 0x10); CHECK_EQ(u64(TSB), 0);
+    CHECK(u64(TSA + 8) != 0 && u64(TSB + 8) > u64(TSA + 8) && (u64(TSB + 8) - u64(TSA + 8)) % 32 == 0);   // NVN ticks (x32 of the mock's 1000-tick steps)
+    CHECK_EQ(etr_vkn_vis_stat("split"), 1); CHECK_EQ(etr_vkn_vis_stat("zero"), 1); CHECK_EQ(etr_vkn_vis_stat("q_put"), 5);
+    // the journal of the flush: copies outside a pass, the conversion pass between two barriers, a host barrier last
+    {
+        uint64_t ts_copy = 0; for (uint64_t s = g_since; s < mk_seq; s++) { const mk_ev *e = mk_ev_at(s); if (e && e->op == MK_E_COPY_Q && e->u[2] == 8 && e->u[3] == (VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) && e->u[1] == 2) ts_copy = s; }
+        CHECK(ts_copy != 0);
+        int pushed_k = 0; for (uint64_t s = g_since; s < mk_seq; s++) { const mk_ev *e = mk_ev_at(s); if (e && e->op == MK_E_PUSH && e->u[2] == (32u << 16)) pushed_k = 1; }
+        CHECK(pushed_k);
+        const mk_ev *hb = NULL; for (uint64_t s = g_since; s < mk_seq; s++) { const mk_ev *e = mk_ev_at(s); if (e && e->op == MK_E_BARRIER && (e->u[1] & VK_PIPELINE_STAGE_HOST_BIT)) hb = e; }
+        CHECK(hb && (hb->u[3] & VK_ACCESS_HOST_READ_BIT));
+    }
+    // the shading context (7): conditions on those reports; the mock's predicate keeps / discards
+    r = rec_begin(7, 0);
+    cond(7, 1, A(SURF + 7 * 32)); CHECK(draw(r, 1) && drawn_last(r->cb)); draw(r, 1); CHECK(drawn_last(r->cb));
+    CHECK_EQ(count_ops(r->cb, MK_E_BEGIN_COND), 1);   // one block for both draws under the same condition
+    cond(7, 1, A(SURF + 8 * 32)); draw(r, 1); CHECK(!drawn_last(r->cb));
+    cond(7, 1, A(SURF + 9 * 32)); draw(r, 1); CHECK(!drawn_last(r->cb));
+    cond(7, 0, A(SURF + 9 * 32)); draw(r, 1); CHECK(drawn_last(r->cb));   // RENDER_IF_EQUAL: inverted
+    cond(7, 1, A(SURF + 10 * 32)); draw(r, 1); CHECK(drawn_last(r->cb));
+    enable(7, 1); draw(r, 1); CHECK(drawn_last(r->cb));
+    CHECK_EQ(count_ops(r->cb, MK_E_END_COND), count_ops(r->cb, MK_E_BEGIN_COND));
+    enable(7, 0); { const int n = count_ops(r->cb, MK_E_DRAW); CHECK_EQ(draw(r, 1), 0); CHECK_EQ(count_ops(r->cb, MK_E_DRAW), n); }
+    // a dispatch under the engine's condition: a block outside the pass around it; under RenderEnable(0): skipped
+    etr_vkn_rec_outside_pass(r); CHECK_EQ(etr_vkn_vis_dispatch_begin(r), 1);
+    enable(7, 1); cond(7, 1, A(SURF + 7 * 32));
+    etr_vkn_rec_outside_pass(r); CHECK_EQ(etr_vkn_vis_dispatch_begin(r), 0); etr_vkn_vis_dispatch_end(r);   // (the dispatch itself: package 2.5)
+    CHECK_EQ(etr_vkn_vis_stat("disp_cond"), 1);
+    // a condition still open when the pass ends (draw, then the pass closes): the hook ends the block first
+    draw(r, 1);
+    rec_end_submit(r, NULL);
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    // the view pass: Reset -> draws -> Report -> WaitSync (outside) -> condition on the same address in ONE recording: flushed first
+    r = rec_begin(1, 0);
+    reset(1); draw(r, 1); report(1, A(VIEW)); rec_end_submit(r, NULL);   // (a first recording of the slot grows its pools)
+    r = rec_begin(1, 0); memset(g_mem + VIEW, 0, 32);
+    reset(1); draw(r, 6); report(1, A(VIEW));
+    const int comp0 = g_comp_reset;
+    cond(1, 1, A(VIEW));
+    CHECK_EQ(etr_vkn_vis_stat("cond_flush"), 1); CHECK(!r->in_pass);
+    CHECK_EQ(u64(VIEW), 6);   // (the mock copies query results at record time)
+    CHECK(draw(r, 1) && drawn_last(r->cb));
+    CHECK(g_comp_reset >= comp0);
+    rec_end_submit(r, NULL);
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    // a non-zero second word of the pair: drawn (counted)
+    r = rec_begin(7, 1); { const uint64_t one = 1; memcpy(g_mem + SURF + 8 * 32 + 16, &one, 8); }
+    cond(7, 1, A(SURF + 8 * 32)); CHECK(draw(r, 1) && drawn_last(r->cb)); CHECK_EQ(etr_vkn_vis_stat("cond_pair"), 1);
+    rec_end_submit(r, NULL);
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    vkn_vis_stats st; vkn_vis_stats_get(&st); CHECK(st.pass_end_cond >= 1);   // (the split query was ended by the hook before the core's own check)
+    etr_vkn_vis_census();
+}
+
+// ================================================================================================================ "б"
+static void test_b(void) {
+    setenv("DM_VK_NATIVE_VIS", "0", 1);
+    setup(1, 1); install();
+    for (int f = 0; f < 2; f++) {
+        etr_vkn_rec *r = rec_begin(5, 0);
+        for (int s = 0; s < 6; s++) { reset(5); draw(r, 3); report(5, A(SURF + (uint32_t)s * 32)); }
+        if (f) CHECK_EQ(count_ops(r->cb, MK_E_BEGIN_Q), 0);   // (frame 0: the first guess "other" measured one, with no reset query: none)
+        rec_end_submit(r, NULL);
+    }
+    CHECK_EQ(etr_vkn_vis_stat("surf_b"), 12);
+    etr_vkn_rec *r = rec_begin(7, 0);
+    for (int s = 0; s < 6; s++) { cond(7, 1, A(SURF + (uint32_t)s * 32)); CHECK(draw(r, 1) && drawn_last(r->cb)); }
+    CHECK_EQ(count_ops(r->cb, MK_E_BEGIN_COND), 0);
+    // CPU-read counters: real (a run of them: the first is guessed a surface)
+    for (int f = 0; f < 2; f++) { reset(7); draw(r, 4); report(7, A(OTHER)); reset(7); draw(r, 4); report(7, A(OTHER + 8)); }
+    rec_end_submit(r, NULL);
+    r = rec_begin(7, 0);
+    reset(7); draw(r, 4); report(7, A(OTHER)); reset(7); draw(r, 5); report(7, A(OTHER + 8));
+    rec_end_submit(r, NULL);
+    CHECK_EQ(u64(OTHER + 8), 5);
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    CHECK_EQ(etr_vkn_vis_scheme(), 0);
+}
+
+// ================================================================================================================ "в" (compared)
+static uint32_t g_vstamp[64], g_vvis[64]; static int g_nv;
+static void v_gpu(void) {   // the writer (flags of the brackets whose draws passed samples), then the fold of region (5, 0)
+    uint32_t *flag = vkn_vis_test_buf("flag"), *list = vkn_vis_test_buf("list"), *cnt = vkn_vis_test_buf("cnt"), *pred = vkn_vis_test_buf("pred"), *stats = vkn_vis_test_buf("stats");
+    if (!flag || !list || !cnt || !pred || !stats) return;
+    for (int i = 0; i < g_nv; i++) if (g_vvis[i]) flag[g_vstamp[i] & (VKN_VIS_RING - 1)] = g_vstamp[i];
+    const uint32_t base = (5 * VKN_MT_RING + 0) * VKN_VIS_LIST_MAX;
+    uint32_t sl[64], st[64], kn[64], cn[64], ms[64]; int n = 0;
+    for (; n < 64 && list[(base + n) * 4 + 1]; n++) { sl[n] = list[(base + n) * 4]; st[n] = list[(base + n) * 4 + 1]; kn[n] = list[(base + n) * 4 + 2]; ms[n] = list[(base + n) * 4 + 3]; cn[n] = cnt[base + n]; }
+    vkn_vis_cmp m; memset(&m, 0, sizeof m);
+    vkn_vis_fold_model(sl, st, kn, cn, ms, (uint32_t)n, flag, VKN_VIS_RING - 1, pred, &m);
+    stats[0] += m.both_vis; stats[1] += m.both_hidden; stats[2] += m.flag_only; stats[3] += m.violations; stats[4] += m.unknown;
+}
+// a pre-pass draw as package 2.3 writes it under "в": the writer first (the variant pipeline), then the draw
+static void vdraw(etr_vkn_rec *r, uint32_t samples, int *asked) {
+    etr_vkn_vis_writer w; memset(&w, 0, sizeof w);
+    if (etr_vkn_vis_writer_get(r, 3, &w)) {
+        CHECK(w.fs && w.dsl && w.set);
+        etr_vkn_vis_writer_done(r, 1);
+        if (!*asked) { memcpy(&g_vstamp[g_nv], (uint8_t *)vkn_vis_test_buf("stamp") + w.dyn, 4); *asked = 1; }
+    }
+    draw(r, samples);
+}
+static void test_v(void) {
+    setenv("DM_VK_NATIVE_VIS", "2", 1);
+    setup(1, 1); install();
+    static const uint32_t samples[6] = {1, 3, 0, 2, 0, 1}; static const int nd[6] = {1, 2, 1, 1, 0, 3};
+    for (int f = 0; f < 2; f++) {   // frame 0 grows the slot's query pool (and its first bracket is guessed "other"); frame 1 is the real one
+        etr_vkn_rec *r = rec_begin(5, 0);
+        CHECK_EQ(etr_vkn_vis_scheme(), 2);
+        g_nv = 0;
+        for (int b = 0; b < 6; b++) {
+            reset(5); g_vstamp[g_nv] = 0; int asked = 0;
+            for (int d = 0; d < nd[b]; d++) vdraw(r, samples[b], &asked);
+            g_vvis[g_nv++] = samples[b] != 0 && nd[b];
+            report(5, A(SURF + (uint32_t)b * 32));
+        }
+        CHECK(count_ops(r->cb, MK_E_DISPATCH) == 0);   // (the fold runs at the end of the recording)
+        memset((uint8_t *)vkn_vis_test_buf("list") + ((5 * VKN_MT_RING) * VKN_VIS_LIST_MAX + 6) * 16, 0, 16);   // (end marker for the test's fold)
+        rec_end_submit(r, f ? v_gpu : NULL);
+    }
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    CHECK_EQ(etr_vkn_vis_stat("v_known"), 11); CHECK_EQ(etr_vkn_vis_stat("w_no"), 0);
+    vkn_vis_stats s; vkn_vis_stats_get(&s); CHECK(s.folds == 2 && s.fold_entries == 12);
+    const uint32_t *pred = vkn_vis_test_buf("pred");
+    CHECK(pred[0] == 1 && pred[1] == 1 && pred[2] == 0 && pred[3] == 1 && pred[4] == 0 && pred[5] == 1 && pred[6] == 1);
+    vkn_vis_cmp m; CHECK_EQ(vkn_vis_v_cmp(&m), 0); CHECK_EQ(m.violations, 0); CHECK_EQ(m.both_vis, 4); CHECK_EQ(m.both_hidden, 1);   // (the no-draw bracket: no query, not compared)
+    // the shading context reads pred[slot]
+    etr_vkn_rec *r = rec_begin(7, 0);
+    cond(7, 1, A(SURF + 1 * 32)); CHECK(draw(r, 1) && drawn_last(r->cb));
+    cond(7, 1, A(SURF + 2 * 32)); draw(r, 1); CHECK(!drawn_last(r->cb));
+    const mk_ev *bc = last_op(r->cb, MK_E_BEGIN_COND); CHECK(bc && bc->a[0] == (uint64_t)(uintptr_t)vkn_vis_pred_buffer() && bc->off[0] == 8);
+    rec_end_submit(r, NULL);
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    // the writer module: the DescriptorSet decoration patched to the asked set (one module per set number)
+    CHECK(vkn_vis_v_module(3) == vkn_vis_v_module(3) && vkn_vis_v_module(2) != vkn_vis_v_module(3));
+    etr_vkn_vis_census();
+}
+
+// ================================================================================================================ no extension, old bisect, GPU-class defaults
+static void test_noext(void) {
+    setenv("DM_VK_NATIVE_VIS", "1", 1);
+    setup(1, 0); install();
+    etr_vkn_rec *r = rec_begin(7, 0);
+    CHECK_EQ(etr_vkn_vis_scheme(), 0);
+    cond(7, 1, A(SURF)); CHECK(draw(r, 1) && drawn_last(r->cb)); CHECK_EQ(count_ops(r->cb, MK_E_BEGIN_COND), 0);
+    rec_end_submit(r, NULL);
+    CHECK_EQ(mk_val_errors, 0);
+}
+static void test_opsvis(void) {
+    unsetenv("DM_VK_NATIVE_VIS"); setenv("DM_VK_NATIVE_OPS_VIS", "1", 1); setenv("DM_VK_NATIVE_QVIS", "77", 1);
+    setup(1, 1); install();
+    etr_vkn_rec *r = rec_begin(5, 0);
+    CHECK_EQ(etr_vkn_vis_scheme(), 0); CHECK_EQ(etr_vkn_vis_stat("cpuq"), 0); CHECK_EQ(etr_vkn_vis_stat("tsmode"), 0);
+    memset(g_mem + OTHER, 0, 32);
+    reset(5); draw(r, 1); report(5, A(OTHER)); CHECK_EQ(u64(OTHER), 77);   // written at record time, as package 2.5's stub did
+    value(5, 0x10, A(TSA));
+    CHECK_EQ(count_ops(r->cb, MK_E_BEGIN_Q) + count_ops(r->cb, MK_E_TIMESTAMP), 0);
+    rec_end_submit(r, NULL);
+    CHECK_EQ(u64(TSA), 0x10); CHECK_EQ(u64(TSA + 8), 0);
+    // a buffer of no context: the old function
+    const int o = g_old_calls; NAT("nvnCommandBufferReportCounter", f_rep)((void *)&g_old_calls, 1, A(OTHER)); CHECK_EQ(g_old_calls, o + 1);
+}
+static void test_class(uint32_t driver, int want_scheme, int want_cpuq) {
+    unsetenv("DM_VK_NATIVE_VIS");
+    mk_api_version = VK_API_VERSION_1_2; g_driver_id = driver;
+    setup(1, 1); install();
+    etr_vkn_rec *r = rec_begin(5, 0);
+    CHECK_EQ(etr_vkn_vis_scheme(), want_scheme); CHECK_EQ(etr_vkn_vis_stat("cpuq"), want_cpuq);
+    rec_end_submit(r, NULL);
+}
+static void t_turnip(void) { test_class(18, 1, 1); }
+static void t_stock(void) { test_class(8, 0, 0); }
+static void t_unknown(void) { test_class(0, 0, 1); }
+
+// ================================================================================================================ mode 2 counting
+static void test_check(void) {
+    g_mode_t = 2; setenv("DM_VK_NATIVE_VISCHECK", "1", 1);
+    setup(0, 1); install();
+    reg *rp = find("nvnCommandBufferReportCounter"), *rc = find("nvnCommandBufferSetRenderEnableConditional");
+    CHECK(rp && rp->wrap && rc && rc->wrap && !find("nvnCommandBufferResetCounter"));
+    if (!rp || !rc) return;
+    *rp->old = (void *)old_report; *rc->old = (void *)old_cond;
+    ((f_rep)rp->wrap)(g_nvncb[0], 1, A(SURF + 3 * 32)); ((f_rep)rp->wrap)(g_nvncb[0], 1, A(OTHER));
+    ((f_cond)rc->wrap)(g_nvncb[0], 1, A(SURF + 3 * 32));
+    CHECK_EQ(g_old_calls, 3);
+    etr_vkn_vis_census();
+}
+
+static int run_child(void (*fn)(void), const char *name) {
+    fflush(stdout); fflush(stderr);
+    const pid_t p = fork();
+    if (!p) { g_checks = g_fails = 0; fn(); printf("%s: %d checks, %d failed\n", name, g_checks, g_fails); fflush(stdout); _exit(g_fails ? 1 : 0); }
+    int st = 0; waitpid(p, &st, 0);
+    return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : 1;
+}
+int main(void) {
+    test_pure();
+    int bad = 0;
+    bad += run_child(test_a, "scheme a");
+    bad += run_child(test_b, "scheme b");
+    bad += run_child(test_v, "scheme v (compared)");
+    bad += run_child(test_noext, "no extension");
+    bad += run_child(test_opsvis, "OPS_VIS bisect");
+    bad += run_child(t_turnip, "class turnip");
+    bad += run_child(t_stock, "class stock qualcomm");
+    bad += run_child(t_unknown, "class unknown driver");
+    bad += run_child(test_check, "mode 2 counting");
+    printf("etr_vkn_vis_test: pure %d checks, %d failed; children failed %d -> %s\n", g_checks, g_fails, bad, g_fails || bad ? "FAILED" : "ok");
+    return g_fails || bad ? 1 : 0;
+}

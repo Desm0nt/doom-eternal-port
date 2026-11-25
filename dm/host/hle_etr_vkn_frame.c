@@ -31,8 +31,8 @@
 //                                     dm_vk_present_image, android/vulkan_present.cpp, the old path's presenter: pacing, swapchain);
 //                                     an image no pass wrote is zero-filled first (black). The HLE's frame counter moves on
 //                                     (dm_nvn_frame_mark: its host command segments are reclaimed by frame).
-// ReportValue / ReportCounter / the other recording entries stay on the HLE until their packages (2.3 / 2.5 / 2.6) take them: they
-// record into the HLE buffer, which nothing translates at DM_VK_NATIVE=1 (the CPU sees zeros where the GPU would write).
+// [2.6 26.11] ReportValue / ReportCounter / ResetCounter / SetRenderEnable(Conditional) are package 2.6's (hle_etr_vkn_vis.c): the
+// begin / end of every recording calls it (query pools reset, results written before vkEndCommandBuffer).
 //
 // Switches (read once at install):
 //   DM_VK_NATIVE_SUBMIT   1 (default) one vkQueueSubmit of the frame list at the engine's QueueFlush; 0 = one per buffer, as the game
@@ -58,6 +58,9 @@ enum { CTX_N = 13, CTX_GLOBALS = 0x788ab20, CB_SLOT0 = 0x738, CB_SLOT1 = 0x868, 
 static const uint64_t SERIAL_PENDING = 0x7fffffffffffffffull;
 // the HLE's frame boundary (gfx/nvn/hle_nvn.c: frame counter, per-frame dumps, host command segments reclaimed by frame); weak: tests
 extern void dm_nvn_frame_mark(void) __attribute__((weak));
+// [2.6] package 2.6 (hle_etr_vkn_vis.c, hle_etr_vkn_vis.h); weak: host tests without it
+void etr_vkn_vis_rec_begin(etr_vkn_rec *r, VkCommandBuffer cb, uint32_t slot) __attribute__((weak));
+void etr_vkn_vis_rec_end(etr_vkn_rec *r) __attribute__((weak));
 
 struct etr_vkn_rec {
     int ctx; uint32_t slot; int rec;    // rec: recording natively (between our begin and end)
@@ -134,11 +137,12 @@ static void n_begin(NVNcommandBuffer *c) {
     if (v < 0) { atomic_fetch_add_explicit(&c_begin_other, 1, RLX); return; }
     etr_vkn_rec *r = &g_rec[v >> 1];
     const uint32_t slot = (uint32_t)(v & 1);
-    if (r->rec) { vkn_rp_rec_close(r->rp); vkn_mtf_end((uint32_t)r->ctx); r->rec = 0; }   // begun twice (counted by vkn_mtf)
+    if (r->rec) { vkn_rp_rec_close(r->rp); if (etr_vkn_vis_rec_end) etr_vkn_vis_rec_end(r); vkn_mtf_end((uint32_t)r->ctx); r->rec = 0; }   // begun twice (counted by vkn_mtf)
     const VkCommandBuffer cb = vkn_mtf_begin((uint32_t)r->ctx, slot);
     r->slot = slot; r->nfs = 0;
     if (!cb) { atomic_fetch_add_explicit(&c_begin_fail, 1, RLX); return; }
     r->cb = cb; vkn_rp_rec_begin(r->rp, cb, slot); r->rec = 1;
+    if (etr_vkn_vis_rec_begin) etr_vkn_vis_rec_begin(r, cb, slot);   // [2.6] the slot's query pools reset (nothing recorded before)
 }
 static NVNcommandHandle n_end(NVNcommandBuffer *c) {
     fn_end o = OLD(fn_end, "nvnCommandBufferEndRecording");
@@ -148,6 +152,7 @@ static NVNcommandHandle n_end(NVNcommandBuffer *c) {
     etr_vkn_rec *r = &g_rec[v >> 1];
     if (r->rec && r->slot == (uint32_t)(v & 1)) {
         vkn_rp_rec_close(r->rp);
+        if (etr_vkn_vis_rec_end) etr_vkn_vis_rec_end(r);   // [2.6] query / timestamp results into their reports (outside the pass, before vkEndCommandBuffer)
         r->rec = 0;
         if (vkn_mtf_end((uint32_t)r->ctx) == 0) __atomic_store_n(&r->handle, h, __ATOMIC_RELEASE);
     }
