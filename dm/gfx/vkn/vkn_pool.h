@@ -43,6 +43,9 @@ typedef struct vkn_pool_cfg {
     uint32_t max_allocs; // allocations route B may hold (0 = half of maxMemoryAllocationCount)
     int device_address;  // the device enabled bufferDeviceAddress (another renderer may take device addresses of buffers over pool
                          // memory): allocations get VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, the pool buffers SHADER_DEVICE_ADDRESS usage
+    int export_dmabuf;   // [pool fix 2, bisect] allocate pool memory exportable as a dma-buf (Turnip on KGSL: a dma-heap buffer imported into KGSL,
+                         // the kind of memory an AHardwareBuffer import is) instead of KGSL's own GPU memory; needs the device's
+                         // VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf
     int placed;          // [pool fix 2] the device enabled VK_EXT_map_memory_placed with memoryUnmapReserve (vkn_pool_create_placed); init probes that
                          // a placed mapping covers exactly the allocation's pages (else placed creation stays off, logged)
 } vkn_pool_cfg;
@@ -91,7 +94,9 @@ void vkn_pool_flush(const vkn_pool *p, uint64_t off, uint64_t n);
 int vkn_pool_borrow(const void *cpu, uint64_t n, VkDeviceMemory *mem, uint64_t *mem_off, uint32_t *mtype);
 void vkn_pool_unborrow(VkDeviceMemory mem);
 // [pool fix 2, bisect] lend = 0: vkn_pool_borrow answers 0 for every pool (the other renderer maps / copies the range as foreign memory). Default 1.
-void vkn_pool_set_lend(int on);
+void vkn_pool_set_lend(int on);   // 2: not lent AND the other renderer must not map the range (vkn_pool_zc_skip)
+// [pool fix 2, bisect] lend 2: 1 = [cpu, cpu+n) lies in one of our pools and the other renderer keeps it off its zero-copy (copies on the CPU)
+int vkn_pool_zc_skip(const void *cpu, uint64_t n);
 int vkn_pool_count(void);   // live pools (wrapped included); cheap
 
 typedef struct vkn_pool_stats {

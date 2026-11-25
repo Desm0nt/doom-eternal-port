@@ -429,6 +429,23 @@ static void test_placed(void) {
     c.placed = 0; CHECK_EQ(vkn_pool_init(&c), 0);
 }
 
+// [pool fix 2, bisect] exportable memory (the mock ignores the chain: the pools still work) and lend 2 (vkn_pool_zc_skip)
+static void test_bisect(void) {
+    const char *why = NULL; vkn_pool_cfg c = cfg_of(VKN_FAM_ADRENO, 1); c.export_dmabuf = 1;
+    CHECK_EQ(vkn_pool_init(&c), 0);
+    vkn_pool *p = vkn_pool_create(8192, 0, VKN_PU_STREAM, 21, &why); CHECK(p != NULL); if (!p) return;
+    static uint8_t host[4096] __attribute__((aligned(4096))); vkn_pool *w = vkn_pool_wrap(host, sizeof host, 22);
+    VkDeviceMemory mem; uint64_t mo; uint32_t mt;
+    CHECK_EQ(vkn_pool_zc_skip(p->cpu, 16), 0); CHECK_EQ(vkn_pool_borrow(p->cpu, 16, &mem, &mo, &mt), 1); vkn_pool_unborrow(mem);   // lend 1: lent, not skipped
+    vkn_pool_set_lend(2);
+    CHECK_EQ(vkn_pool_zc_skip(p->cpu, 16), 1); CHECK_EQ(vkn_pool_zc_skip(p->cpu + 8190, 16), 0); CHECK_EQ(vkn_pool_zc_skip(host, 16), 0);
+    CHECK_EQ(vkn_pool_borrow(p->cpu, 16, &mem, &mo, &mt), 0);
+    vkn_pool_set_lend(0); CHECK_EQ(vkn_pool_zc_skip(p->cpu, 16), 0); CHECK_EQ(vkn_pool_borrow(p->cpu, 16, &mem, &mo, &mt), 0);
+    vkn_pool_set_lend(1);
+    vkn_pool_release(p); vkn_pool_release(w); vkn_pool_collect(1);
+    c.export_dmabuf = 0; CHECK_EQ(vkn_pool_init(&c), 0);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     vkn_set_mode(VKN_ALONGSIDE);
@@ -439,6 +456,7 @@ int main(void) {
     test_vpool();
     test_threads();
     test_placed();   // [pool fix 2]
+    test_bisect();   // [pool fix 2, bisect]
     vkn_pool_collect(1);
     vkn_retire_all();
     CHECK_EQ(mk_errors, 0);

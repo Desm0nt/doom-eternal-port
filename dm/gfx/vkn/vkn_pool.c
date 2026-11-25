@@ -68,6 +68,16 @@ static uint32_t g_max_allocs = 2048, g_allocs, g_bits, g_grace_ms = VKN_POOL_GRA
 enum { VKN_MEMORY_MAP_PLACED_BIT_EXT = 0x1, VKN_MEMORY_UNMAP_RESERVE_BIT_EXT = 0x1 };
 typedef struct { VkStructureType sType; const void *pNext; void *pPlacedAddress; } vkn_map_placed_info;
 static PFN_vkMapMemory2KHR g_map2; static PFN_vkUnmapMemory2KHR g_unmap2; static int g_placed;
+// [pool fix 2, bisect] DM_VK_NATIVE_POOL_EXPORT: pool memory exportable as a dma-buf (buffers declare the handle type, as the spec asks)
+static int g_export;
+static const VkExternalMemoryBufferCreateInfo g_xbuf = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+static const void *buf_pnext(void) { return g_export ? &g_xbuf : NULL; }
+typedef struct { VkExportMemoryAllocateInfo ex; VkMemoryAllocateFlagsInfo fl; } mem_chain;
+static const void *mem_pnext(mem_chain *c, int devaddr) {
+    c->fl = (VkMemoryAllocateFlagsInfo){.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+    c->ex = (VkExportMemoryAllocateInfo){.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, .pNext = devaddr ? &c->fl : NULL, .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+    return g_export ? (const void *)&c->ex : devaddr ? (const void *)&c->fl : NULL;
+}
 static vkn_pool *g_slot[SLOTS]; static uint16_t g_gen[SLOTS]; static uint32_t g_cursor = 1;
 static vkn_pool **g_live; static uint32_t g_nlive, g_caplive;
 static vkn_pool *g_pending;
@@ -150,10 +160,10 @@ static int placed_probe(const vkn_dev *d, uint32_t type, char *why, size_t whyn)
     const uint64_t pg = g_page, slack = 4u << 20;
     for (unsigned k = 0; k < sizeof sizes / sizeof sizes[0]; k++) {
         VkBuffer b = VK_NULL_HANDLE; VkDeviceMemory m = VK_NULL_HANDLE; const char *w = NULL; uint64_t room = 0, len = 0; int mapped = 0;
-        const VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = sizes[k], .usage = k_usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+        const VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = buf_pnext(), .size = sizes[k], .usage = k_usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
         if (vkCreateBuffer(d->dev, &bi, NULL, &b) != VK_SUCCESS) { b = VK_NULL_HANDLE; w = "buffer"; }
         VkMemoryRequirements mr = {0}; if (!w) vkGetBufferMemoryRequirements(d->dev, b, &mr);
-        const VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = type};
+        mem_chain mc; const VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = mem_pnext(&mc, 0), .allocationSize = mr.size, .memoryTypeIndex = type};
         if (!w && vkAllocateMemory(d->dev, &ai, NULL, &m) != VK_SUCCESS) { m = VK_NULL_HANDLE; w = "allocation"; }
         room = up(mr.size, pg);
         uint8_t *r = w ? (uint8_t *)MAP_FAILED : (uint8_t *)mmap(NULL, room + slack, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -174,11 +184,11 @@ int vkn_pool_selftest_type(uint32_t type, int gpu, uint32_t addr_bits, const cha
     if (!d) { *why = "no device"; return -1; }
     const uint64_t pg = page_size(), N = 128u << 10, T = 64u << 10;
     VkBuffer b = VK_NULL_HANDLE, rb = VK_NULL_HANDLE; VkDeviceMemory m = VK_NULL_HANDLE, rm = VK_NULL_HANDLE; void *cpu = NULL, *rcpu = NULL;
-    const VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = N, .usage = k_usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+    const VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = buf_pnext(), .size = N, .usage = k_usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     if (vkCreateBuffer(d->dev, &bi, NULL, &b) != VK_SUCCESS) { b = VK_NULL_HANDLE; w = "buffer creation failed"; goto out; }
     VkMemoryRequirements mr; vkGetBufferMemoryRequirements(d->dev, b, &mr);
     if (!(mr.memoryTypeBits >> type & 1)) { w = "type not allowed for buffers"; goto out; }
-    const VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = type};
+    mem_chain mc; const VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = mem_pnext(&mc, 0), .allocationSize = mr.size, .memoryTypeIndex = type};
     if (vkAllocateMemory(d->dev, &ai, NULL, &m) != VK_SUCCESS) { m = VK_NULL_HANDLE; w = "allocation failed"; goto out; }
     if (vkBindBufferMemory(d->dev, b, m, 0) != VK_SUCCESS) { w = "bind failed"; goto out; }
     if (vkMapMemory(d->dev, m, 0, VK_WHOLE_SIZE, 0, &cpu) != VK_SUCCESS || !cpu) { cpu = NULL; w = "map failed"; goto out; }
@@ -232,7 +242,8 @@ int vkn_pool_init(const vkn_pool_cfg *cfg) {
     g_max_allocs = cfg->max_allocs ? cfg->max_allocs : (d->props.limits.maxMemoryAllocationCount ? d->props.limits.maxMemoryAllocationCount / 2 : 2048);
     pthread_mutex_unlock(&g_mu);
     VkBuffer probe; uint32_t bits = 0;
-    const VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 65536, .usage = k_usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+    g_export = cfg->export_dmabuf;   // [pool fix 2, bisect] (before the self-tests: they allocate as the pools will)
+    const VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = buf_pnext(), .size = 65536, .usage = k_usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     if (vkCreateBuffer(d->dev, &bi, NULL, &probe) == VK_SUCCESS) { VkMemoryRequirements mr; vkGetBufferMemoryRequirements(d->dev, probe, &mr); bits = mr.memoryTypeBits; vkDestroyBuffer(d->dev, probe, NULL); }
     char all[256] = {0}; size_t o = 0;
     for (uint32_t t = 0; t < d->mem.memoryTypeCount && o + 24 < sizeof all; t++) o += (size_t)snprintf(all + o, sizeof all - o, " %u:%#x%s", t, (unsigned)d->mem.memoryTypes[t].propertyFlags, bits >> t & 1 ? "*" : "");
@@ -291,14 +302,13 @@ vkn_pool *vkn_pool_create(uint64_t size, uint64_t align, int use, uint64_t tag, 
     vkn_pool *p = (vkn_pool *)calloc(1, sizeof *p);
     VkBuffer b = VK_NULL_HANDLE; VkDeviceMemory m = VK_NULL_HANDLE; void *cpu = NULL; uint64_t alloc = sz, shift = 0;
     for (int attempt = 0; attempt < 2 && !w; attempt++) {
-        const VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = alloc, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        const VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = alloc, .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .pNext = buf_pnext(),
                                        .usage = k_usage | (g_devaddr ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0)};
         if (!p) { w = "no memory"; break; }
         if (vkCreateBuffer(d->dev, &bi, NULL, &b) != VK_SUCCESS) { b = VK_NULL_HANDLE; w = "buffer creation failed"; break; }
         VkMemoryRequirements mr; vkGetBufferMemoryRequirements(d->dev, b, &mr);
         if (!(mr.memoryTypeBits >> t & 1)) { w = "memory type not allowed for this buffer"; break; }
-        const VkMemoryAllocateFlagsInfo fi = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
-        const VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = g_devaddr ? &fi : NULL, .allocationSize = mr.size, .memoryTypeIndex = t};
+        mem_chain mc; const VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = mem_pnext(&mc, g_devaddr), .allocationSize = mr.size, .memoryTypeIndex = t};
         if (vkAllocateMemory(d->dev, &ai, NULL, &m) != VK_SUCCESS) { m = VK_NULL_HANDLE; w = "allocation failed (out of device memory?)"; break; }
         if (vkBindBufferMemory(d->dev, b, m, 0) != VK_SUCCESS) { w = "bind failed"; break; }
         if (vkMapMemory(d->dev, m, 0, VK_WHOLE_SIZE, 0, &cpu) != VK_SUCCESS || !cpu) { cpu = NULL; w = "map failed"; break; }
@@ -334,7 +344,7 @@ vkn_pool *vkn_pool_create_placed(uint64_t size, uint64_t align, int use, uint64_
     if (full) { pthread_mutex_lock(&g_mu); g_st.refused++; g_st.place_refused++; pthread_mutex_unlock(&g_mu); *why = "allocation count limit"; return NULL; }
     vkn_pool *p = (vkn_pool *)calloc(1, sizeof *p);
     VkBuffer b = VK_NULL_HANDLE; VkDeviceMemory m = VK_NULL_HANDLE; void *at = NULL; uint64_t room = 0; int touched = 0;
-    const VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = sz, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    const VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = sz, .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .pNext = buf_pnext(),
                                    .usage = k_usage | (g_devaddr ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0)};
     VkMemoryRequirements mr = {0};
     if (!p) w = "no memory";
@@ -342,8 +352,7 @@ vkn_pool *vkn_pool_create_placed(uint64_t size, uint64_t align, int use, uint64_
     if (!w) { vkGetBufferMemoryRequirements(d->dev, b, &mr); if (!(mr.memoryTypeBits >> t & 1)) w = "memory type not allowed for this buffer"; }
     if (!w) { room = up(mr.size, pg); at = take(ctx, room, align); if (!at) w = "the owner gave no address"; else if ((uintptr_t)at & (pg - 1)) w = "the owner's address is not page aligned"; }
     if (!w && g_addr_limit && (uint64_t)(uintptr_t)at + room > g_addr_limit) w = "the owner's address is above the address limit (2^40)";
-    const VkMemoryAllocateFlagsInfo fi = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
-    const VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = g_devaddr ? &fi : NULL, .allocationSize = mr.size, .memoryTypeIndex = t};
+    mem_chain mc; const VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = mem_pnext(&mc, g_devaddr), .allocationSize = mr.size, .memoryTypeIndex = t};
     if (!w && vkAllocateMemory(d->dev, &ai, NULL, &m) != VK_SUCCESS) { m = VK_NULL_HANDLE; w = "allocation failed (out of device memory?)"; }
     if (!w && vkBindBufferMemory(d->dev, b, m, 0) != VK_SUCCESS) w = "bind failed";
     if (!w) { touched = 1; if (map_placed(d, m, at)) w = "placed map failed"; }   // a failed MAP_FIXED may have dropped the owner's pages too
@@ -449,11 +458,16 @@ void vkn_pool_flush(const vkn_pool *p, uint64_t off, uint64_t n) {
     vkFlushMappedMemoryRanges(d->dev, 1, &r);
     ADD(flushes, 1);
 }
-static int g_lend = 1;   // [pool fix 2, bisect] vkn_pool_set_lend
-void vkn_pool_set_lend(int on) { __atomic_store_n(&g_lend, on ? 1 : 0, __ATOMIC_RELAXED); }
+static int g_lend = 1;   // [pool fix 2, bisect] vkn_pool_set_lend: 1 lend, 0 not lent, 2 not lent and kept off the other renderer's zero-copy
+void vkn_pool_set_lend(int on) { __atomic_store_n(&g_lend, on < 0 ? 0 : on > 2 ? 2 : on, __ATOMIC_RELAXED); }
+int vkn_pool_zc_skip(const void *cpu, uint64_t n) {
+    if (__atomic_load_n(&g_lend, __ATOMIC_RELAXED) != 2 || !__atomic_load_n(&g_nlive, __ATOMIC_RELAXED)) return 0;
+    rd_enter(); const vkn_pool *p = find_in(__atomic_load_n(&g_snap, __ATOMIC_SEQ_CST), cpu, n); const int r = p && !p->wrapped; rd_exit();
+    return r;
+}
 int vkn_pool_borrow(const void *cpu, uint64_t n, VkDeviceMemory *mem, uint64_t *mem_off, uint32_t *mtype) {
     if (!__atomic_load_n(&g_nlive, __ATOMIC_RELAXED)) return 0;   // (mode 0: nothing of ours exists)
-    if (!__atomic_load_n(&g_lend, __ATOMIC_RELAXED)) return 0;    // [pool fix 2, bisect] DM_VK_NATIVE_POOL_LEND=0
+    if (__atomic_load_n(&g_lend, __ATOMIC_RELAXED) != 1) return 0;   // [pool fix 2, bisect] DM_VK_NATIVE_POOL_LEND=0 / 2
     pthread_mutex_lock(&g_mu);
     vkn_pool *p = find_in(__atomic_load_n(&g_snap, __ATOMIC_SEQ_CST), cpu, n);   // (under g_mu: nothing is freed meanwhile)
     const int ok = p && !p->wrapped && !p->released;

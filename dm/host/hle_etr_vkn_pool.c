@@ -190,7 +190,7 @@ static void vmis(const char *fmt, ...) {
     LOG(RED "[vkn] pool verify MISMATCH: %s", b);
 }
 int xbg_zc_probe(const void *p, size_t n, VkDeviceMemory *mem) __attribute__((weak));
-extern int dm_vk_bda __attribute__((weak)), dm_vk_desc_buf __attribute__((weak)), dm_vk_map_placed __attribute__((weak));   // [pool fix 2] dm_vk_map_placed: VK_EXT_map_memory_placed on the device   // android/vulkan_present.cpp: bufferDeviceAddress enabled on the device   // xbg_game.cpp: 1 = a zero-copy chunk holds p (its memory), 0 none, -1 off
+extern int dm_vk_bda __attribute__((weak)), dm_vk_desc_buf __attribute__((weak)), dm_vk_map_placed __attribute__((weak)), dm_vk_pool_export __attribute__((weak));   // [bisect] dm_vk_pool_export: dma-buf export extensions on the device for DM_VK_NATIVE_POOL_EXPORT   // [pool fix 2] dm_vk_map_placed: VK_EXT_map_memory_placed on the device   // android/vulkan_present.cpp: bufferDeviceAddress enabled on the device   // xbg_game.cpp: 1 = a zero-copy chunk holds p (its memory), 0 none, -1 off
 
 // ---- the creator ----
 static __thread const void *t_creating;
@@ -440,13 +440,18 @@ void etr_vkn_pool_install(uint8_t *base, uint64_t size, uint64_t text_end) {
     vkn_pool_cfg cfg = {.family = vkn_policy_family_from(d->props.vendorID, d->props.deviceName, getenv("DM_GFX_SIM_GPU")), .cached = env_int("DM_VK_NATIVE_POOL_CACHED", -1),
                         .selftest = env_int("DM_VK_NATIVE_POOL_SELFTEST", 2), .addr_bits = 40, .max_allocs = 0,
                         .device_address = (&dm_vk_bda && dm_vk_bda > 0) || (&dm_vk_desc_buf && dm_vk_desc_buf > 0),
-                        .placed = (&dm_vk_map_placed && dm_vk_map_placed > 0) && env_int("DM_VK_NATIVE_POOL_PLACE", 1) > 0};
+                        .placed = (&dm_vk_map_placed && dm_vk_map_placed > 0) && env_int("DM_VK_NATIVE_POOL_PLACE", 1) > 0,
+                        .export_dmabuf = (&dm_vk_pool_export && dm_vk_pool_export > 0) && env_int("DM_VK_NATIVE_POOL_EXPORT", 0) > 0};
     if (cfg.cached > 1) cfg.cached = 1;
     if (vkn_pool_init(&cfg)) { LOG(RED "[vkn] pools: no usable memory type: pools off"); g_level = 0; return; }
     g_place = vkn_pool_placed_on();   // [pool fix 2]
-    g_lend = env_int("DM_VK_NATIVE_POOL_LEND", 1) > 0; vkn_pool_set_lend(g_lend);   // [pool fix 2, bisect]
+    { const int lend = env_int("DM_VK_NATIVE_POOL_LEND", 1); g_lend = lend == 1; vkn_pool_set_lend(lend < 0 ? 0 : lend > 2 ? 2 : lend); }   // [pool fix 2, bisect]
+    if (env_int("DM_VK_NATIVE_POOL_EXPORT", 0) > 0)
+        LOG("%s[vkn] pools: BISECT DM_VK_NATIVE_POOL_EXPORT=1: %s", cfg.export_dmabuf ? "" : RED, cfg.export_dmabuf ? "pool memory allocated exportable as a dma-buf (on KGSL a dma-heap buffer imported, the kind of memory an AHB import is)" :
+            "the device has no dma-buf export extensions: KGSL's own memory as before");
     g_hookonly = env_int("DM_VK_NATIVE_POOL_HOOKONLY", 0) > 0;
-    if (!g_lend || g_hookonly) LOG("[vkn] pools: BISECT %s%s", !g_lend ? "DM_VK_NATIVE_POOL_LEND=0: the old path does not adopt our memory (its own AHB chunks over our pools) " : "",
+    if (!g_lend || g_hookonly) LOG("[vkn] pools: BISECT %s%s", !g_lend ? (env_int("DM_VK_NATIVE_POOL_LEND", 1) == 2 ? "DM_VK_NATIVE_POOL_LEND=2: our pools kept off the old path's zero-copy (it copies them on the CPU; the GPU never reads our memory) " :
+                                   "DM_VK_NATIVE_POOL_LEND=0: the old path does not adopt our memory (its own AHB chunks over our pools) ") : "",
                                    g_hookonly ? "DM_VK_NATIVE_POOL_HOOKONLY=1: our creator path on the engine allocator's storage (no Vulkan memory)" : "");
     LOG("[vkn] pools: DM_VK_NATIVE_POOL_PLACE=%d: %s", env_int("DM_VK_NATIVE_POOL_PLACE", 1),
         g_place ? "pools we take go at the address the engine's allocator gives them (the old path sees a POOL=0 run's addresses)" :

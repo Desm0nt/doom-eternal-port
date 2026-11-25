@@ -3057,6 +3057,7 @@ void report(double f){if(mode<=0)return;
 // [ETERNAL route B] DM_VK_NATIVE_POOL (dm/host/hle_etr_vkn_pool.c, dm/gfx/vkn/vkn_pool.c; weak: absent = never ours): 1 = [p, p+n) is route B's Vulkan pool
 // memory, mapped where the game sees it (one reference taken, *mem / *mem_off / *mtype set); unborrow gives a reference back.
 extern "C" int vkn_pool_borrow(const void *p,uint64_t n,VkDeviceMemory *mem,uint64_t *mem_off,uint32_t *mtype) __attribute__((weak));
+extern "C" int vkn_pool_zc_skip(const void *p,uint64_t n) __attribute__((weak));   // [ETERNAL route B, bisect] DM_VK_NATIVE_POOL_LEND=2: route B's pool stays off zero-copy
 extern "C" void vkn_pool_unborrow(VkDeviceMemory mem) __attribute__((weak));
 namespace zc {
 constexpr size_t CHUNK=64u<<20;
@@ -3301,6 +3302,7 @@ void map_pool(const void *owner,void *p,size_t n){
     static const size_t min_pool=[]{const char *e=getenv("DM_GFX_ZC_MIN_KB");const size_t kb=e?strtoull(e,nullptr,0):1024;xbg_logf("NVN DM_GFX_ZC_MIN_KB=%zu (smallest zero-copy pool)",kb);return std::max<size_t>(kb,4)<<10;}();
     // [ETERNAL route B] route B's memory: adopted chunk by chunk (same size rule), never imported / remapped (a chunk that cannot be bound stays on the copy path)
     VkDeviceMemory vm=VK_NULL_HANDLE;uint64_t vo=0;uint32_t vt=0;const bool ours=vkn_pool_borrow && vkn_pool_borrow(p,n,&vm,&vo,&vt);if(ours)vkn_pool_unborrow(vm);
+    if(!ours && vkn_pool_zc_skip && vkn_pool_zc_skip(p,n)){static unsigned told=0;if(told++<4)xbg_logf("NVN zero-copy: route B pool %p+%zu kept off zero-copy (DM_VK_NATIVE_POOL_LEND=2): copy path",p,n);return;}
     if(!(uintptr_t(p)&4095) && n>=min_pool && !(n&4095))for(size_t at=0;at<n;at+=CHUNK){if(!(ours?adopt_chunk(owner,uintptr_t(p),n,gen,static_cast<uint8_t*>(p)+at,std::min(CHUNK,n-at)):map_chunk(owner,uintptr_t(p),n,gen,static_cast<uint8_t*>(p)+at,std::min(CHUNK,n-at))))break;changed=true;}
     if(changed)zc_mapping_changed(uint64_t(uintptr_t(p)),n);
     if(sample(++lifecycle_events)){xbg_logf("NVN ZC_MAP owner=%p generation=%llu range=%p+%zu",owner,(unsigned long long)gen,p,n);lifecycle_stats();}
