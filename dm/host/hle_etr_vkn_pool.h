@@ -29,4 +29,7 @@ uint32_t etr_vkn_pool_create_hook(uint64_t size, uint32_t align, int32_t type);
 void etr_vkn_pool_storage_free_hook(void *x0_unused, void *storage);
 // Host tests: the original 0x338cefc (the trampoline on aarch64).
 void etr_vkn_pool_set_original(uint32_t (*orig)(uint64_t size, uint32_t align, int32_t type));
+// [pool fix 25.11] The use (VKN_PU_*) of a pool type with these NVN pool flags; -1 = the engine keeps it (virtual, physical, shader
+// code). 0x12 readback, 0x24 / 0x14 signalled, 0x22 / 0xa2 stream (textures and render targets live in 0xa2), CPU_NO_ACCESS device.
+int etr_vkn_pool_use_of_flags(uint32_t nvn_flags);
 #endif
