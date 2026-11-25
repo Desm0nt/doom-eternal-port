@@ -23,4 +23,18 @@ int etr_vkn_native(const char *name, void *fn);
 // entry resolves, *old gets the implementation the slot holds (today's HLE function) and fn takes its place; fn calls *old and adds
 // route B's bookkeeping (pools: hle_etr_vkn_pool.c). 0 = ok, -1 = not one of the 180 used entries or one wrapped already.
 int etr_vkn_alongside(const char *name, void *fn, void **old);
+
+// ---- package 1.4: recording from the 13 contexts, idle (hle_etr_vkn_cmd.c; mode 2 only) ----
+// etr_vkn_after_load: the counters, the site table, vkn_mt (DM_VK_NATIVE_MTCHECK read here). 0 = installed.
+int etr_vkn_cmd_install(const void *main_base, uint64_t main_size);
+// etr_vkn_nvn_resolved (first resolution of a used entry): puts the counter in front of a command-buffer entry's slot. 1 = routed.
+int etr_vkn_cmd_route(unsigned i, const char *name);
+// The 10 s census thread: vkn_mt's lines + draws / compute / unknown-site lines; makes the recorder pools once a device exists.
+void etr_vkn_cmd_census(void);
+// The C halves of the entries (aarch64: called by etr_vkn_cmd_entry / _chk with x16 = the NVN slot, x0-x2, x30; host tests directly):
+// return the implementation the slot held before.
+typedef struct { void *fn; uint64_t tok; } etr_vkn_cmd_go;
+void *etr_vkn_cmd_count(uint64_t slot, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t ra);
+etr_vkn_cmd_go etr_vkn_cmd_enter(uint64_t slot, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t ra);
+void etr_vkn_cmd_leave(uint64_t tok);
 #endif

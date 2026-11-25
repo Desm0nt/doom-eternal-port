@@ -1,7 +1,8 @@
 #!/bin/bash
 # [ETERNAL route B] Host tests of the shared native Vulkan core (dm/gfx/vkn) as this port builds it (DM_VKN_CORE): vkn_core_test.c three
 # times - plain (-O1 -g), ASan + UBSan, TSan (the 5-thread arena / retire / upload part); vkn_pool_test.c (package 1.3: pools, memory
-# types, self-tests, page map, 10 threads) the same three times. WSL gcc, as DOS2 builds its vkn tests (Windows
+# types, self-tests, page map, 10 threads) and vkn_mt_test.c (package 1.4: recording from 13 contexts on 5 threads, the owner check, the
+# lock-free table, the recorder pools) the same three times. WSL gcc, as DOS2 builds its vkn tests (Windows
 # clang has no pthread.h); the NDK's Vulkan headers only. The tree is copied into the Linux file system first (gcc's #pragma once is
 # not reliable on /mnt drives).
 # Run from Git Bash:  MSYS_NO_PATHCONV=1 wsl bash <port root>/dm/gfx/vkn/tests/vkn_host_test.sh
@@ -20,19 +21,21 @@ SRC="dm/gfx/vkn/tests/vkn_core_test.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_mirro
 SRC_POOL="dm/gfx/vkn/tests/vkn_pool_test.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_pool.c"
 D="-std=c11 -D_GNU_SOURCE -DDM_GAME_DOOM=1 -DDM_GAME_ETERNAL=1 -DDM_VKN_CORE=1 -g -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -I$B/inc"
 rc=0
+SRC_MT="dm/gfx/vkn/tests/vkn_mt_test.c dm/gfx/vkn/vkn_mt.c dm/gfx/vkn/vkn_core.c"
 run() {   # test, name, extra flags, environment
     local t=$1 n=$2 f=$3; shift 3
-    local s="$SRC"; [ $t = vkn_pool_test ] && s="$SRC_POOL"
+    local s="$SRC"; [ $t = vkn_pool_test ] && s="$SRC_POOL"; [ $t = vkn_mt_test ] && s="$SRC_MT"
     if ! gcc $D $f -o $B/${t}_$n $s -lpthread -lm > $B/build_${t}_$n.txt 2>&1; then echo "$t [$n]: BUILD FAILED"; cat $B/build_${t}_$n.txt | head -30; rc=2; return; fi
     grep -i "warning" $B/build_${t}_$n.txt | head -10
     env "$@" $B/${t}_$n > $B/out_${t}_$n.txt 2>&1; local r=$?
     echo "$t [$n]: $(grep "$t:" $B/out_${t}_$n.txt | tail -1) (exit $r)"
-    if [ $r -ne 0 ]; then rc=1; grep -E "^FAIL|ERROR|WARNING: ThreadSanitizer|runtime error|MOCK ERROR" $B/out_${t}_$n.txt | head -20; fi
+    [ $t = vkn_mt_test ] && grep -E "^(race|cost):" $B/out_${t}_$n.txt
+    if [ $r -ne 0 ]; then rc=1; grep -E "^FAIL|ERROR|WARNING: ThreadSanitizer|runtime error|MOCK ERROR|mock error" $B/out_${t}_$n.txt | head -20; fi
 }
-for t in vkn_core_test vkn_pool_test; do
+for t in vkn_core_test vkn_pool_test vkn_mt_test; do
     run $t plain "-O1"
-    run $t asan "-O1 -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined" ASAN_OPTIONS=detect_leaks=0
-    run $t tsan "-O1 -fsanitize=thread" TSAN_OPTIONS=halt_on_error=1
+    run $t asan "-O1 -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined -DVKN_MT_NO_COST" ASAN_OPTIONS=detect_leaks=0
+    run $t tsan "-O1 -fsanitize=thread -DVKN_MT_NO_COST" TSAN_OPTIONS=halt_on_error=1
 done
 echo "vkn_host_test rc $rc"
 exit $rc
