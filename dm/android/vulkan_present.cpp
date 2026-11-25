@@ -477,6 +477,7 @@ extern "C" { int dm_vk_host_qreset=0; }   // [ETERNAL nrec6] S6d: hostQueryReset
 extern "C" { int dm_vk_nested=0; }   // [ETERNAL nrec6] S6: VK_EXT_nested_command_buffer enabled (only with DM_GFX_NREC>0 at boot): render passes take inline commands and nrec's secondaries together   // [ETERNAL nrec] S1: VK_EXT_extended_dynamic_state 1/2/3 + VK_EXT_vertex_input_dynamic_state enabled (only with DM_GFX_PIPE_SHADERS>0; the engine's namespace dynall)
 extern "C" { int dm_vk_pool_export=0; }   // [ETERNAL route B, pool fix 2] DM_VK_NATIVE_POOL_EXPORT (default 1 with route B pools; 0 = the old memory): VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf for route B's exportable pool memory
 extern "C" { int dm_vk_dmabuf=0; }   // [ETERNAL zcfix] VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf enabled (only when DM_GFX_ZC_EXPORT=1; the engine's zc::xport)
+extern "C" { int dm_vk_sync2=0; }   // [ETERNAL route B 2.5] VK_KHR_synchronization2 enabled (only at DM_VK_NATIVE=1; read by host/hle_etr_vkn_rec_ops.c: barriers through vkCmdPipelineBarrier2)
 namespace rcas {
 const uint32_t code[]={
 #include "shaders/rcas.spv.inc"
@@ -900,6 +901,21 @@ extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t byte
      __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","Descriptor indexing ext=%d core=%d partiallyBound=%u sampledImageUpdateAfterBind=%u runtimeArray=%u nonUniformSampled=%u dynamicIndexing=%u unusedWhilePending=%u(on %d) -> %s",
         int(di_ext),int(di_core),unsigned(di.descriptorBindingPartiallyBound),unsigned(di.descriptorBindingSampledImageUpdateAfterBind),unsigned(di.runtimeDescriptorArray),unsigned(di.shaderSampledImageArrayNonUniformIndexing),
         unsigned(features.features.shaderSampledImageArrayDynamicIndexing),unsigned(di.descriptorBindingUpdateUnusedWhilePending),dm_vk_unused_pending,ok?"enabled":"off (bindless shaders are skipped)");}
+#endif
+#ifdef DM_GAME_ETERNAL
+    // [ETERNAL route B 2.5] synchronization2 for our own driver's barriers, only at DM_VK_NATIVE=1 (DM_VK_NATIVE=0 / 2 create the device as before);
+    // absent on a driver (stock Adreno / Mali of older Android): the barriers take the Vulkan 1.0 form (dm/gfx/vkn/vkn_sync.c)
+    {const char *nv=getenv("DM_VK_NATIVE");if(nv && nv[0]=='1' && !nv[1]){
+        uint32_t api=0;{VkPhysicalDeviceProperties pp;vkGetPhysicalDeviceProperties(physical,&pp);api=pp.apiVersion;}
+        bool ext=false;for(auto &x:available)if(!strcmp(x.extensionName,VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME))ext=true;
+        static VkPhysicalDeviceSynchronization2Features have{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES},on{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES};
+        const bool core13=api>=VK_API_VERSION_1_3;
+        if(ext || core13){VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};f2.pNext=&have;vkGetPhysicalDeviceFeatures2(physical,&f2);}
+        if((ext || core13) && have.synchronization2){
+            bool listed=false;for(auto *n:dext)if(!strcmp(n,VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME))listed=true;
+            if(ext && !listed)dext.push_back(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+            on.synchronization2=VK_TRUE;on.pNext=draw.pNext;draw.pNext=&on;dm_vk_sync2=1;}
+        __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","VK_KHR_synchronization2 (route B barriers): listed=%d core1.3=%d feature=%u -> %s",int(ext),int(core13),unsigned(have.synchronization2),dm_vk_sync2?"enabled":"off (Vulkan 1.0 barriers)");}}
 #endif
     xbg_device_fault_enable(physical,available,dext,&draw.pNext);__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN device fault: %s",dm_vk_device_fault_why);   // [device-fault] FN-64: VK_EXT_device_fault when the driver has it (DM_GFX_DEVICE_FAULT=0: off)
     pc_note("device-fault",dm_vk_device_fault,"%s; FN-64",dm_vk_device_fault_why);   // [pc]

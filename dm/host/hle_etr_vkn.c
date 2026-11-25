@@ -33,6 +33,7 @@
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_mode.h"
 #include "hle_etr_vkn_pool.h"
+#include "hle_etr_vkn_rec_ops.h"
 #include "hle_etr_vkn_stack.h"
 #include "hle_etr_vkn_state.h"
 #include "hle_etr_vkn_tex.h"
@@ -154,6 +155,7 @@ static void *census_thread(void *arg) {
     for (;;) {
         sleep(10);
         np0_check("census");
+        etr_vkn_ops_census();   // package 2.5: compute, barriers, the other recording entries; the GPU-written-memory self-test once
         etr_vkn_pool_census();   // [1.3] a line when the pools changed (DM_VK_NATIVE_POOL != 0)
         etr_vkn_cmd_census();   // package 1.4: contexts, entries, threads, compute -> context, draws (every 10 s)
         etr_vkn_tex_census(); etr_vkn_create_census();   // package 1.5: textures, heap, signals, TEXSIG; samplers, modules, GPU waits
@@ -186,6 +188,7 @@ void etr_vkn_after_load(void) {
     np0_init(m);
     if (!np0_check("boot") && g_np0_ok) LOG("[vkn] nvnPrivate0 = 0 at boot: the wrappers call the NVN slots (the only path our driver sees)");
     etr_vkn_stack_selftest();
+    etr_vkn_ops_install(m->base, m->size);   // package 2.5 (hle_etr_vkn_rec_ops.c): modes 1 and 2, before the game resolves NVN names
     etr_vkn_pool_install(m->base, m->size, m->text_end);   // [1.3] DM_VK_NATIVE_POOL (hle_etr_vkn_pool.c): before the game's NVN loader resolves names
     etr_vkn_cmd_install(m->base, m->size);   // package 1.4 (hle_etr_vkn_cmd.c), before the game resolves NVN names; [2.1] mode 1 too (vkn_mt: the recorder pools; the counter is routed at mode 2 only)
     etr_vkn_tex_install(m->base, m->size, m->text_end); etr_vkn_create_install(m->base, m->size, m->text_end);   // package 1.5 (hle_etr_vkn_tex.c / _create.c); [2.1] mode 1 too
