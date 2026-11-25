@@ -1,0 +1,32 @@
+// [ETERNAL route B] Package 2.3 (docs/NATIVE_PLAN_2026-11-25.md 3.3, stage 2 table row 2.3): the draws of our own driver
+// (hle_etr_vkn_draw.c), DM_VK_NATIVE=1 only. The interface to hle_etr_vkn.c (install, census) and the host-test doors.
+#ifndef DM_HLE_ETR_VKN_DRAW_H
+#define DM_HLE_ETR_VKN_DRAW_H
+#include <stdint.h>
+#include <vulkan/vulkan.h>
+
+// hle_etr_vkn.c etr_vkn_after_load, DM_VK_NATIVE=1, after the state install (2.2) and before the game resolves NVN names: the switches,
+// the native entries (draws, vertex buffers, the 16-byte block, the dynamic-state setters, the state-object binds), the program worker.
+void etr_vkn_draw_install(const void *main_base, uint64_t main_size);
+void etr_vkn_draw_census(void);   // the 10 s census thread
+
+// DM_VK_NATIVE_COST (default 0x3f, every trick on; 0 = every bind recorded again at every draw, for bisecting):
+enum {
+    ETR_COST_SET = 1,      // the program's descriptor set (and its dynamic offsets) is not bound again when it equals the bound one
+    ETR_COST_VB = 2,       // a vertex buffer binding equal to the bound one is not bound again
+    ETR_COST_IB = 4,       // the same for the index buffer
+    ETR_COST_FAST = 8,     // a draw whose bindings did not change since the last draw (same program, binding table generation, 16-byte
+                           // blocks, viewport size) takes the last draw's set and offsets without resolving them again
+    ETR_COST_HEAP = 16,    // the texture / sampler heap sets are bound once per command buffer (else before every draw)
+    ETR_COST_SETCACHE = 32 // descriptor sets are cached per context by content (else a new set for every resolved draw)
+};
+int etr_vkn_draw_cost(void);
+
+// ---- host-test doors ----
+void *etr_vkn_draw_native_fn(const char *name);     // the native function of an entry (NULL = not this package's)
+uint64_t etr_vkn_draw_stat(const char *name);       // a counter by name (0 = unknown)
+void etr_vkn_draw_drain(void);                      // wait until the program worker is idle
+// The graphics descriptor-set rewrite of a module (DescriptorSet / Binding decorations): every variable of set 0 whose Binding is one of
+// pool_bind[k] -> set pool_set[k], binding 0; every other variable of set 0 -> set `other`. Returns the decorations changed, -1 malformed.
+int etr_vkn_draw_spv_sets(uint32_t *w, size_t n, const uint32_t *pool_bind, const uint32_t *pool_set, int npool, uint32_t other);
+#endif

@@ -53,6 +53,7 @@
 #include "hle_etr_vkn_prof.h"
 #include "hle_etr_vkn_rec.h"
 #include "hle_etr_vkn_tex.h"
+#include "hle_etr_vkn_rec_ops.h"   // [2.3] etr_vkn_ops_end_of_frame (package 2.5)
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -150,6 +151,9 @@ static NVNcommandHandle n_end(NVNcommandBuffer *c) {
     if (v < 0) return h;
     etr_vkn_rec *r = &g_rec[v >> 1];
     if (r->rec && r->slot == (uint32_t)(v & 1)) {
+        // [2.3 26.11, wave-1 tail (b)] END_FRAME is the last buffer of the frame's submit (array order): every GPU write of the frame ->
+        // host reads (query results, particle counters, readback pools: plan 3.9), before its vkEndCommandBuffer
+        if (r->ctx == CTX_N - 1) etr_vkn_ops_end_of_frame(r);
         vkn_rp_rec_close(r->rp);
         vkn_mprof_rec_close((uint32_t)r->ctx, r->cb);   // [2.8] (no pass open: its bottom stamp, the canary)
         r->rec = 0;

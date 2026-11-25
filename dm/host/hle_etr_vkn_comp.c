@@ -174,7 +174,13 @@ static int blocks_ready(void) {
     pthread_mutex_unlock(&g_blk_mu);
     return ok;
 }
-static void placeholder(void) {   // a 1x1 RGBA8 image, sampled + storage, cleared and moved to GENERAL once (worker thread, one-shot submit)
+static void placeholder_make(void);
+static pthread_once_t g_ph_once = PTHREAD_ONCE_INIT;
+static void placeholder(void) { if (vkn_device()) pthread_once(&g_ph_once, placeholder_make); }   // [2.3] once, from any thread (the draw worker too)
+// [2.3 26.11] the placeholder view for the draws of package 2.3 (hle_etr_vkn_draw.c): made at the first call. VK_NULL_HANDLE = refused.
+VkImageView etr_vkn_comp_placeholder(void);
+VkImageView etr_vkn_comp_placeholder(void) { placeholder(); return __atomic_load_n(&g_ph_state, __ATOMIC_ACQUIRE) == 1 ? g_ph_view : VK_NULL_HANDLE; }
+static void placeholder_make(void) {   // a 1x1 RGBA8 image, sampled + storage, cleared and moved to GENERAL once (one-shot submit)
     if (g_ph_state) return;
     const vkn_img_desc d = {.type = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM, .w = 1, .h = 1, .d = 1, .layers = 1, .levels = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
                             .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
@@ -193,7 +199,7 @@ static void placeholder(void) {   // a 1x1 RGBA8 image, sampled + storage, clear
     b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT; b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
     if (vkn_once_end(cb)) { g_ph_state = 2; LOG(RED "[vkn] comp: placeholder clear submit failed"); return; }
-    g_ph_img = im; g_ph_view = view; g_ph_state = 1;
+    g_ph_img = im; g_ph_view = view; __atomic_store_n(&g_ph_state, 1, __ATOMIC_RELEASE);
 }
 
 // ---------------------------------------------------------------- SPIR-V: the pool arrays to the heap sets
@@ -640,6 +646,7 @@ int etr_vkn_comp_dispatch(VkCommandBuffer cb, int ctx, const etr_vkn_ops_ctx *st
     uint32_t dyn[NB], nd = 0;
     for (uint32_t i = 0; i < rs.nd; i++) if (rs.d[i].dynamic) dyn[nd++] = rs.d[i].dyn;   // (binding order = the set layout's dynamic order: bindings ascend in the bundles)
     if (c->set != set || c->pl != e->pl || c->ndyn != nd || memcmp(c->dyn, dyn, sizeof *dyn * nd)) {
+        if (c->pl != e->pl) c->heaps = 0;   // [2.3 26.11] set 0 bound with another layout disturbs sets 1 / 2 (Vulkan's compatibility rule): the heaps again
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, e->pl, 0, 1, &set, nd, dyn);
         c->set = set; c->pl = e->pl; c->ndyn = nd; memcpy(c->dyn, dyn, sizeof *dyn * nd); atomic_fetch_add_explicit(&c_set_bind, 1, RLX);
     }

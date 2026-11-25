@@ -272,7 +272,7 @@ JNIEXPORT jint JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeStart(JNIEnv *env
     // Shader loads take the SPIR-V the warm-up threads already rewrote (the engine's gfx-shader-reuse; a marker file still wins):
     // word for word what rewriting on the spot gives, it saves about 100 ms of rewrite CPU per camp entry (menus, entering the
     // camp, frames where a new monster or spell appears); the cost is the kept shaders a session does not load, about 6-13 MB.
-    setenv("DM_GFX_SHADER_REUSE", "1", 0);
+    setenv("DM_GFX_SHADER_REUSE", "1", 0);   // [ETERNAL route B 2.7] at DM_VK_NATIVE=1 hle_etr_vkn.c etr_vkn_boot forces this and the warm-up switches off (after these defaults, before every reader)
     // 顶点与索引的跨帧副本缺省开（引擎的 gfx-vcache；靠 nvn_dirty.c 的写保护脏页跟踪，标记文件仍优先）：营地 CPU 少约 0.7 ms。
     // Cross-frame vertex and index copies on by default (the engine's gfx-vcache, through nvn_dirty.c's write-protect
     // tracking; a marker file still wins): about 0.7 ms less CPU per camp frame on the Redmi K50 Ultra.

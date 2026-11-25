@@ -38,7 +38,8 @@
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
-extern int dm_vk_sync2 __attribute__((weak));   // android/vulkan_present.cpp: synchronization2 enabled on the device (DM_VK_NATIVE=1 only)
+extern int dm_vk_sync2 __attribute__((weak));
+void etr_vkn_state_set_program(int ctx_index, const void *nvn_program) __attribute__((weak));   // [2.3] hle_etr_vkn_state.c (the draws' program)   // android/vulkan_present.cpp: synchronization2 enabled on the device (DM_VK_NATIVE=1 only)
 
 // ---- the recorder of package 2.1 until it is in the tree (hle_etr_vkn_rec_ops.h) ----
 #ifndef ETR_VKN_REC_IFACE
@@ -182,7 +183,7 @@ static void n_bind_program(NVNcommandBuffer *c, const NVNprogram *p, int stages)
     etr_vkn_rec *r = rec_of(c, E_PROG); if (!r) return;
     int ci; etr_vkn_ops_ctx *s = state_of(r, &ci, NULL); if (!s) return;
     if (stages & NVN_SHADER_STAGE_COMPUTE_BIT) { s->cs_prog = p; if (stages & ~NVN_SHADER_STAGE_COMPUTE_BIT) atomic_fetch_add_explicit(&c_prog_both, 1, RLX); }
-    if (stages & ~NVN_SHADER_STAGE_COMPUTE_BIT) { s->gfx_prog = p; s->gfx_stages = stages; }
+    if (stages & ~NVN_SHADER_STAGE_COMPUTE_BIT) { s->gfx_prog = p; s->gfx_stages = stages; if (etr_vkn_state_set_program) etr_vkn_state_set_program(ci, p); }   // [2.3] W_Draw_A / W_DrawInd2 bind theirs here
     s->gen++;
 }
 static void n_bind_ubos(NVNcommandBuffer *c, NVNshaderStage st, int first, int n, const NVNbufferRange *rg) {
@@ -389,27 +390,27 @@ static const struct { const char *name, *owner, *why; } k_owner[] = {
     {"nvnCommandBufferAddControlMemory", "2.1", "as AddCommandMemory"},
     {"nvnCommandBufferBarrier", "2.5", NULL},
     {"nvnCommandBufferBeginRecording", "2.1", "W_BeginRec 0x3289658: vkBeginCommandBuffer"},
-    {"nvnCommandBufferBindBlendState", "2.2", "state objects -> the pipeline key"},
-    {"nvnCommandBufferBindChannelMaskState", "2.2", "state objects -> the pipeline key"},
-    {"nvnCommandBufferBindColorState", "2.2", "state objects -> the pipeline key"},
-    {"nvnCommandBufferBindDepthStencilState", "2.2", "state objects -> the pipeline key"},
-    {"nvnCommandBufferBindPolygonState", "2.2", "state objects -> the pipeline key (7 proc-table sites too)"},
+    {"nvnCommandBufferBindBlendState", "2.3", "native nothing (hle_etr_vkn_draw.c): the pipeline key reads the engine's word (2.2)"},
+    {"nvnCommandBufferBindChannelMaskState", "2.3", "native nothing (hle_etr_vkn_draw.c): the pipeline key reads the engine's word (2.2)"},
+    {"nvnCommandBufferBindColorState", "2.3", "native nothing (hle_etr_vkn_draw.c): the pipeline key reads the engine's word (2.2)"},
+    {"nvnCommandBufferBindDepthStencilState", "2.3", "native nothing (hle_etr_vkn_draw.c): the pipeline key reads the engine's word (2.2)"},
+    {"nvnCommandBufferBindPolygonState", "2.3", "native nothing (hle_etr_vkn_draw.c): the pipeline key reads the engine's word (2.2; the 7 proc-table sites are followed by RB_GL_State)"},
     {"nvnCommandBufferBindProgram", "2.5", NULL},
     {"nvnCommandBufferBindStorageBuffer", "2.5", NULL},
     {"nvnCommandBufferBindTexture", "2.5", NULL},
     {"nvnCommandBufferBindUniformBuffer", "2.5", NULL},
     {"nvnCommandBufferBindUniformBuffers", "2.5", NULL},
-    {"nvnCommandBufferBindVertexAttribState", "2.2", "vertex layout -> the pipeline key (0x328a7fc)"},
-    {"nvnCommandBufferBindVertexBuffers", "2.3", "draw wrappers: vertex buffers of the draw"},
-    {"nvnCommandBufferBindVertexStreamState", "2.2", "vertex layout -> the pipeline key"},
+    {"nvnCommandBufferBindVertexAttribState", "2.3", "native nothing (hle_etr_vkn_draw.c): the vertex layout of the key comes from the engine's cache (2.2)"},
+    {"nvnCommandBufferBindVertexBuffers", "2.3", "native (hle_etr_vkn_draw.c): the draw's vertex buffers = pool buffer + offset"},
+    {"nvnCommandBufferBindVertexStreamState", "2.3", "native nothing (hle_etr_vkn_draw.c): the vertex layout of the key comes from the engine's cache (2.2)"},
     {"nvnCommandBufferClearBuffer", "2.5", NULL},
     {"nvnCommandBufferClearColor", "2.4", "clears of the current targets: load-op clears / vkCmdClearAttachments"},
     {"nvnCommandBufferClearDepthStencil", "2.4", "as ClearColor"},
     {"nvnCommandBufferCopyBufferToBuffer", "2.5", NULL},
     {"nvnCommandBufferDispatchCompute", "2.5", NULL},
     {"nvnCommandBufferDispatchComputeIndirect", "2.5", NULL},
-    {"nvnCommandBufferDrawElements", "2.3", "the five draw wrappers"},
-    {"nvnCommandBufferDrawElementsIndirect", "2.3", "the five draw wrappers"},
+    {"nvnCommandBufferDrawElements", "2.3", "native (hle_etr_vkn_draw.c): the five draw wrappers' draws, vkCmdDrawIndexed"},
+    {"nvnCommandBufferDrawElementsIndirect", "2.3", "native (hle_etr_vkn_draw.c): vkCmdDrawIndexedIndirect"},
     {"nvnCommandBufferEndRecording", "2.1", "W_EndSubmit 0x328cd04: vkEndCommandBuffer, the frame list"},
     {"nvnCommandBufferFenceSync", "2.1", "a sync signalled by this point of the GPU stream = the frame's submit fence (ETR-MAP-3 3.2)"},
     {"nvnCommandBufferInitialize", "2.1", "the 26 context command buffers -> the 13 recorders"},
@@ -419,27 +420,27 @@ static const struct { const char *name, *owner, *why; } k_owner[] = {
     {"nvnCommandBufferResetCounter", "2.6", "queries: the old HLE until 2.6"},
     {"nvnCommandBufferRestoreZCullData", "2.5", NULL},
     {"nvnCommandBufferSaveZCullData", "2.5", NULL},
-    {"nvnCommandBufferSetDepthBounds", "2.2", "fixed state: dynamic state of the pipeline"},
-    {"nvnCommandBufferSetDepthRange", "2.2", "fixed state: the viewport's depth range"},
-    {"nvnCommandBufferSetLineWidth", "2.2", "fixed state: dynamic line width"},
+    {"nvnCommandBufferSetDepthBounds", "2.3", "native (hle_etr_vkn_draw.c): nothing, counted (no depth-bounds feature on every GPU)"},
+    {"nvnCommandBufferSetDepthRange", "2.3", "native (hle_etr_vkn_draw.c): 2.2's setter, the viewport's depth range"},
+    {"nvnCommandBufferSetLineWidth", "2.3", "native (hle_etr_vkn_draw.c): 2.2's setter, width 1"},
     {"nvnCommandBufferSetMemoryCallback", "2.1", "command-memory callback: never called by our recorder"},
     {"nvnCommandBufferSetMemoryCallbackData", "2.1", "as SetMemoryCallback"},
-    {"nvnCommandBufferSetPolygonOffsetClamp", "2.2", "depth bias (0x3289eb8): dynamic state"},
-    {"nvnCommandBufferSetPrimitiveRestart", "2.2", "fixed state -> the pipeline key"},
+    {"nvnCommandBufferSetPolygonOffsetClamp", "2.3", "native (hle_etr_vkn_draw.c): 2.2's setter, dynamic depth bias"},
+    {"nvnCommandBufferSetPrimitiveRestart", "2.3", "native (hle_etr_vkn_draw.c): the pipeline key (restart on a strip)"},
     {"nvnCommandBufferSetRenderEnable", "2.6", "conditional rendering: the old HLE until 2.6 (draw always here behind DM_VK_NATIVE_OPS_VIS=1)"},
     {"nvnCommandBufferSetRenderEnableConditional", "2.6", "as SetRenderEnable"},
     {"nvnCommandBufferSetRenderTargets", "2.4", "the targets of the lazily begun pass"},
     {"nvnCommandBufferSetSamplerPool", "2.1", "W_BeginRec: the heap set is bound once per command buffer"},
-    {"nvnCommandBufferSetScissor", "2.2", "dynamic scissor (85 proc-table sites outside the wrappers)"},
+    {"nvnCommandBufferSetScissor", "2.3", "native (hle_etr_vkn_draw.c): 2.2's setter + the clears' scissor (2.4)"},
     {"nvnCommandBufferSetShaderScratchMemory", "2.1", "W_BeginRec: Vulkan has no scratch memory to give"},
-    {"nvnCommandBufferSetStencilMask", "2.2", "dynamic stencil state"},
-    {"nvnCommandBufferSetStencilRef", "2.2", "dynamic stencil state"},
-    {"nvnCommandBufferSetStencilValueMask", "2.2", "dynamic stencil state"},
+    {"nvnCommandBufferSetStencilMask", "2.3", "native (hle_etr_vkn_draw.c): 2.2's setter, dynamic stencil write mask"},
+    {"nvnCommandBufferSetStencilRef", "2.3", "native (hle_etr_vkn_draw.c): 2.2's setter, dynamic stencil reference"},
+    {"nvnCommandBufferSetStencilValueMask", "2.3", "native (hle_etr_vkn_draw.c): 2.2's setter, dynamic stencil compare mask"},
     {"nvnCommandBufferSetTexturePool", "2.1", "W_BeginRec: the heap set"},
     {"nvnCommandBufferSetTiledCacheAction", "2.4", "tiled cache: the pass module's tile policy"},
     {"nvnCommandBufferSetTiledCacheTileSize", "2.4", "as SetTiledCacheAction"},
-    {"nvnCommandBufferSetViewport", "2.2", "dynamic viewport (78 proc-table sites outside the wrappers), flipped as the translator does (2.4)"},
-    {"nvnCommandBufferUpdateUniformBuffer", "2.3", "the draw wrappers' 16-byte block (ring / push constants)"},
+    {"nvnCommandBufferSetViewport", "2.3", "native (hle_etr_vkn_draw.c): 2.2's setter, flipped as the translator does (2.4)"},
+    {"nvnCommandBufferUpdateUniformBuffer", "2.3", "native (hle_etr_vkn_draw.c): the 16-byte block per draw, a ring copy in GPU order"},
     {"nvnCommandBufferWaitEvent", "2.1", "the GPU-side wait of END_FRAME 0x3297c34: package 2.1 gates END_FRAME's submit on the EventSignal"},
     {"nvnCommandBufferWaitSync", "2.5", NULL},
     {"nvnQueueSubmitCommands", "2.1", "W_EndSubmit: no submit per buffer, one per frame"},

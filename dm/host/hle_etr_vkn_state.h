@@ -26,6 +26,10 @@ typedef struct etr_vkn_state_bind {
     uint16_t pass_compat;          // its compatibility id (0 = the targets' formats are the identity)
     uint8_t restart;               // primitive restart on for this draw (SetPrimitiveRestart on and a strip)
     uint8_t pad;
+    // [2.3 26.11] the draw's own modules (VS, TCS, TES, GS, FS: rewritten for its set layout, hle_etr_vkn_draw.c) and the vertex inputs
+    // they read; NULL = the raw modules of hle_etr_vkn_create.c. prog_id (non-zero) names the program in the key instead of the
+    // NVNprogram address (a program object set again / an address reused by a new program is another pipeline).
+    const VkShaderModule *mod; uint16_t vs_inputs; uint64_t prog_id;
 } etr_vkn_state_bind;
 // The pipeline of the next draw of context ctx (engine context pointer, its index) with NVN primitive prim: the key from the engine's
 // cache (a per-context copy of the last inputs: an unchanged draw costs one compare), the shared table, a build on a miss (modules of
@@ -41,6 +45,10 @@ void etr_vkn_state_stencil(int ctx_index, int which, int face, uint32_t v);   //
 void etr_vkn_state_depth_bias(int ctx_index, float factor, float units, float clamp);
 void etr_vkn_state_line_width(int ctx_index, float w);
 void etr_vkn_state_flush(int ctx_index, VkCommandBuffer cb);
+// [2.3 26.11] what the draws read: the context's graphics program (the last of BindProgram / W_VtxLayout; NULL = none) and its current
+// viewport / scissor (NVN values); the return value has bit 0 set once a viewport, bit 1 once a scissor was set in the context.
+const void *etr_vkn_state_program(int ctx_index);
+int etr_vkn_state_dyn_get(int ctx_index, float vp[4], int32_t sc[4]);
 // The current targets of a context as the engine's cache holds them (W_SetRT wrote it): for the pass layer. 0 = ok.
 typedef struct etr_vkn_state_rt {
     int n; const void *color[8], *cview[8], *depth, *dview;   // NVNtexture / NVNtextureView (guest objects)
