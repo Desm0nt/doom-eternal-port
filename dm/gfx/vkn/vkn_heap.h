@@ -1,0 +1,107 @@
+// [ETERNAL route B] Resources of our own driver (docs/NATIVE_PLAN_2026-11-25.md 3.6 / 3.7, package 1.5): images and their views,
+// samplers, the bindless heap (one descriptor set of sampled images, one of samplers), shader modules. Shared core: no game addresses,
+// no NVN, no translator; dm/host/hle_etr_vkn_tex.c / _create.c are the game side and pass plain Vulkan descriptions.
+//
+// Memory. At DM_VK_NATIVE=2 every image here is EXTRA memory (the old path keeps its own copy of each texture), so image memory is
+// capped: an image is created at once (a VkImage costs no memory), its memory is bound only while the bound total stays under the cap
+// (cfg.mem_cap; 0 = never bind). An unbound image is "lazy": it has no views and its heap entries point at the placeholder; what it
+// would cost (vkGetImageMemoryRequirements) is counted, so the census tells what route B's textures need in total. Memory comes in
+// chunks of cfg.chunk_mb (one VkDeviceMemory each, first-fit inside; drivers allow ~4096 allocations, Eternal has tens of thousands of
+// textures); an image bigger than a chunk gets its own allocation. Only optimal-tiling images live in the chunks (no granularity issue).
+// Destruction is deferred: a released image / view goes after VKN_HEAP_GRACE_MS (mode 2 records no frames; stage 2 moves this onto
+// vkn_retire, the frame-based delay).
+// Heap. One set per engine pool (texture pools hold sampled images, sampler pools samplers), every entry valid from the start (the
+// placeholder 1x1 image / the default sampler): no partially-bound feature needed. Update-after-bind flags only when the device enabled
+// descriptor indexing (cfg.uab). Capacity = min(wanted, device limit, max); creation failing halves it (down to 1024).
+// Thread safe: one lock for images + memory, one per heap, one for the sampler cache.
+#ifndef DM_VKN_HEAP_H
+#define DM_VKN_HEAP_H
+#include "vkn.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct vkn_heap_cfg {
+    uint64_t mem_cap;        // bytes of image memory route B may bind (0 = none: every image lazy)
+    uint32_t chunk_mb;       // chunk size (0 = 32)
+    int uab;                 // descriptor indexing enabled on the device: update-after-bind sets
+    uint32_t max_samplers;   // VkSamplers route B may hold (0 = min(maxSamplerAllocationCount / 2, 2000))
+    int placeholder_clear;   // 1 = clear the placeholder and move it to SHADER_READ_ONLY_OPTIMAL with a one-shot submit (needs the queue)
+} vkn_heap_cfg;
+// After vkn_device() exists, once. 0 = ok (one log line).
+int vkn_heap_init(const vkn_heap_cfg *cfg);
+void vkn_heap_shutdown(void);   // host tests: everything now
+enum { VKN_HEAP_GRACE_MS = 2000 };
+void vkn_heap_set_grace_ms(uint32_t ms);   // host tests
+
+// ---- format helpers ----
+// The device can make an optimal-tiling image of this format / type / usage / flags (vkGetPhysicalDeviceImageFormatProperties).
+int vkn_fmt_image_ok(VkFormat f, VkImageType type, VkImageUsageFlags usage, VkImageCreateFlags flags);
+VkFormatFeatureFlags vkn_fmt_features(VkFormat f);   // optimalTilingFeatures (cached)
+int vkn_fmt_is_depth(VkFormat f);                    // 1 depth, 2 stencil only, 3 depth + stencil, 0 colour
+int vkn_fmt_is_compressed(VkFormat f);
+
+// ---- images ----
+typedef struct vkn_img_desc {
+    VkImageType type; VkFormat format; uint32_t w, h, d, layers, levels;
+    VkSampleCountFlagBits samples; VkImageCreateFlags flags; VkImageUsageFlags usage;
+} vkn_img_desc;
+typedef struct vkn_view_desc {
+    VkImageViewType type; VkFormat format; uint32_t base_level, levels, base_layer, layers;
+    VkComponentMapping swz; VkImageAspectFlags aspect;
+} vkn_view_desc;
+typedef struct vkn_img vkn_img;
+struct vkn_img {
+    VkImage img; vkn_img_desc d; uint64_t tag;     // the owner's key
+    uint64_t need, align; uint32_t type_bits;      // memory requirements
+    VkDeviceMemory mem; uint64_t mem_off; int32_t chunk; uint8_t bound, lazy_reason;
+    // private
+    struct vkn_view_ent *views; uint32_t nviews; uint64_t release_ns; vkn_img *next;
+};
+enum { VKN_LAZY_NONE, VKN_LAZY_CAP, VKN_LAZY_NOMEM, VKN_LAZY_OFF };
+// The image (no memory yet). NULL = refused (*why; nothing left behind).
+vkn_img *vkn_img_create(const vkn_img_desc *d, uint64_t tag, const char **why);
+// Binds memory under the cap. 1 = bound (now or before), 0 = lazy (img->lazy_reason says why).
+int vkn_img_bind(vkn_img *im);
+// The view (cached on the image; at most VKN_IMG_VIEWS different ones). VK_NULL_HANDLE = unbound image or refused.
+enum { VKN_IMG_VIEWS = 16 };
+VkImageView vkn_img_view(vkn_img *im, const vkn_view_desc *v);
+void vkn_img_release(vkn_img *im);   // deferred (grace) destruction of the image, its views and its memory range
+void vkn_heap_collect(int force);    // frees what is due (force: everything released)
+
+// ---- samplers (deduplicated: the engine makes many equal ones; drivers cap samplers at ~4000) ----
+// VK_NULL_HANDLE = refused (over the cap: the placeholder sampler is the caller's fallback).
+VkSampler vkn_sampler_get(const VkSamplerCreateInfo *ci);
+VkSampler vkn_sampler_default(void);
+
+// ---- the bindless heap ----
+enum { VKN_HEAP_TEX, VKN_HEAP_SAMP };
+typedef struct vkn_heap vkn_heap;
+vkn_heap *vkn_heap_create(int kind, uint32_t want, uint32_t max, const char **why);
+void vkn_heap_destroy(vkn_heap *h);
+uint32_t vkn_heap_cap(const vkn_heap *h);
+VkDescriptorSetLayout vkn_heap_layout(const vkn_heap *h);
+VkDescriptorSet vkn_heap_set(const vkn_heap *h);
+// Entry idx: a view (VK_NULL_HANDLE = the placeholder) / a sampler (VK_NULL_HANDLE = the default). 0 = written, -1 = idx out of the heap.
+int vkn_heap_put_view(vkn_heap *h, uint32_t idx, VkImageView v);
+int vkn_heap_put_sampler(vkn_heap *h, uint32_t idx, VkSampler s);
+
+// ---- shader modules ----
+VkShaderModule vkn_module_create(const uint32_t *words, size_t n);   // counted; VK_NULL_HANDLE = refused
+void vkn_module_destroy(VkShaderModule m);
+
+typedef struct vkn_heap_stats {
+    uint64_t imgs_live, imgs_made, imgs_refused, imgs_released, imgs_freed, imgs_pending;
+    uint64_t bound_live, bound_bytes, lazy_live, lazy_bytes, need_bytes, lazy_cap, lazy_nomem;   // need = every live image's requirement
+    uint64_t chunks, chunk_bytes, dedicated, dedicated_bytes, mem_cap;
+    uint64_t views_live, views_made, views_refused, views_full;
+    uint64_t samplers, sampler_gets, sampler_refused;
+    uint64_t heaps, heap_writes, heap_out;
+    uint64_t modules_live, modules_made, modules_refused, module_bytes;
+} vkn_heap_stats;
+void vkn_heap_stats_get(vkn_heap_stats *s);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

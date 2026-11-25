@@ -233,6 +233,7 @@ static int mk_rgb3 = 0;                 // 3-component 8 / 16 / 32-bit formats s
 static int mk_d24 = 1;                  // X8_D24 / D24S8 usable as depth attachments
 static int mk_vtx3 = 1;                 // 3-component 8 / 16-bit vertex formats
 static uint32_t mk_dyn_limit = 8;       // maxDescriptorSetUniformBuffersDynamic
+static uint32_t mk_sampled_limit MK_U;   // [ETERNAL 1.5] maxPerStageDescriptorSampledImages / maxDescriptorSetSampledImages (0 = not reported)
 static int mk_blit = 0;                 // stage 3: colour / depth formats report BLIT_SRC / BLIT_DST (optimal tiling)
 static int mk_qlock_depth, mk_qlocks, mk_submits;
 #define MK_BAD_MODULE ((VkShaderModule)(uintptr_t)0xbad0000ull)
@@ -294,6 +295,7 @@ void vkGetPhysicalDeviceProperties(VkPhysicalDevice p, VkPhysicalDevicePropertie
     (void)p; memset(o, 0, sizeof *o);
     o->apiVersion = VK_API_VERSION_1_1; o->vendorID = 0x5143; o->driverVersion = 1; strcpy(o->deviceName, "mock GPU");
     o->limits.maxSamplerAnisotropy = 16.0f; o->limits.maxDescriptorSetUniformBuffersDynamic = mk_dyn_limit; o->limits.minUniformBufferOffsetAlignment = 64; o->limits.maxPerStageDescriptorInputAttachments = 8; o->limits.maxDescriptorSetInputAttachments = 8;   /* [P10] */
+    o->limits.maxPerStageDescriptorSampledImages = o->limits.maxDescriptorSetSampledImages = mk_sampled_limit;   /* [ETERNAL 1.5] */
 }
 // [stage 5 A0] vkn_prof.c: 4 queue families (the tests' device uses family 2), each graphics + compute with 64 valid timestamp bits
 static uint32_t mk_ts_bits = 64;
@@ -376,7 +378,9 @@ VkResult vkBindBufferMemory(VkDevice d, VkBuffer b, VkDeviceMemory m, VkDeviceSi
 VkResult vkBindImageMemory(VkDevice d, VkImage img, VkDeviceMemory m, VkDeviceSize off) {
     (void)d; pthread_mutex_lock(&mk_mu);
     mk_obj *oi = mk_find((uint64_t)(uintptr_t)img, MK_IMAGE), *om = mk_find((uint64_t)(uintptr_t)m, MK_MEMORY);
-    if (!oi || !om || off || oi->bound) mk_err("vkBindImageMemory: bad arguments"); else oi->bound = (uint64_t)(uintptr_t)m;
+    // [ETERNAL 1.5] sub-allocation: an offset is fine when aligned to the requirement (4096) and the image fits (vkn_heap's chunks)
+    const uint64_t need = oi ? ((uint64_t)oi->ici.extent.width * oi->ici.extent.height * oi->ici.extent.depth * oi->ici.arrayLayers * oi->ici.samples * 16 * 2 + 4095) & ~4095ull : 0;
+    if (!oi || !om || (off % 4096) || off + need > om->size || oi->bound) mk_err("vkBindImageMemory: bad arguments"); else oi->bound = (uint64_t)(uintptr_t)m;
     pthread_mutex_unlock(&mk_mu); return VK_SUCCESS;
 }
 VkResult vkMapMemory(VkDevice d, VkDeviceMemory m, VkDeviceSize off, VkDeviceSize size, VkMemoryMapFlags fl, void **pp) {

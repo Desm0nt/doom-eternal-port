@@ -57,7 +57,8 @@ static const etr_entry_def k_ent[] = {
 };
 enum { N_ENT = sizeof k_ent / sizeof k_ent[0] };
 _Static_assert(N_ENT == ETR_VKN_USED, "entry table");
-typedef struct { void *native, *old, *along, **along_old; void **impl; int nvn; _Atomic uint32_t resolved; uint8_t implemented; } etr_entry;   // along: package 1.3
+enum { ALONG_MAX = 3 };   // [1.5] several alongside wrappers per entry (pools 1.3 and textures 1.5 both wrap MapVirtual / FlushMappedRange)
+typedef struct { void *native, *old, *along[ALONG_MAX], **along_old[ALONG_MAX]; void **impl; int nvn; _Atomic uint32_t resolved; uint8_t implemented, nalong; } etr_entry;   // along: package 1.3
 static etr_entry g_ent[N_ENT];
 static _Atomic uint32_t g_unused_resolved, g_used_resolved, g_lookups;
 
@@ -74,8 +75,9 @@ int etr_vkn_native(const char *name, void *fn) {
 }
 int etr_vkn_alongside(const char *name, void *fn, void **old) {
     const int k = ent_find(name);
-    if (k < 0 || !fn || !old || g_ent[k].along) { LOG(RED "[vkn] alongside wrapper for %s refused (%s)", name, k < 0 ? "not a used entry" : "wrapped already or no function"); return -1; }
-    g_ent[k].along = fn; g_ent[k].along_old = old;
+    if (k < 0 || !fn || !old || g_ent[k].nalong >= ALONG_MAX) { LOG(RED "[vkn] alongside wrapper for %s refused (%s)", name, k < 0 ? "not a used entry" : "too many wrappers or no function"); return -1; }
+    for (unsigned j = 0; j < g_ent[k].nalong; j++) if (g_ent[k].along[j] == fn) { LOG(RED "[vkn] alongside wrapper for %s refused (registered already)", name); return -1; }
+    g_ent[k].along[g_ent[k].nalong] = fn; g_ent[k].along_old[g_ent[k].nalong] = old; g_ent[k].nalong++;
     return 0;
 }
 void etr_vkn_nvn_resolved(unsigned i, const char *name, void **impl, int implemented) {
@@ -86,7 +88,9 @@ void etr_vkn_nvn_resolved(unsigned i, const char *name, void **impl, int impleme
     if (atomic_fetch_add(&e->resolved, 1)) return;   // first resolution only
     e->nvn = (int)i; e->impl = impl; e->old = impl ? *impl : NULL; e->implemented = (uint8_t)!!implemented;
     const uint32_t n = atomic_fetch_add(&g_used_resolved, 1) + 1;
-    if (e->along && impl) { *e->along_old = *impl; *impl = e->along; }   // [1.3] the wrapper calls today's implementation (modes 2 and 1)
+    // [1.3] the wrapper calls today's implementation (modes 2 and 1); [1.5] several chain in registration order (the last one runs first).
+    // An entry the HLE does not implement holds the red stub, which needs the thunk's x16: a C wrapper cannot call it, so it gets NULL.
+    for (unsigned j = 0; impl && j < e->nalong; j++) { *e->along_old[j] = implemented || j ? *impl : NULL; *impl = e->along[j]; }
     if (g_mode == VKN_NATIVE && e->native && impl) *impl = e->native;   // (mode 1: refused at boot until stage 2)
     if (g_mode == VKN_ALONGSIDE) etr_vkn_cmd_route(i, name);           // package 1.4: the counter in front of the command-buffer entries
     const etr_entry_def *d = &k_ent[k];
@@ -94,7 +98,8 @@ void etr_vkn_nvn_resolved(unsigned i, const char *name, void **impl, int impleme
         d->game_slot, i, d->sites, d->proc, d->wrap, d->res, d->none, k_group[d->group],
         g_mode == VKN_NATIVE && e->native ? "native" : implemented ? (e->native ? "old path (HLE; native registered, mode 2)" : "old path (HLE)")
                                                                    : "UNIMPLEMENTED in the HLE (red stub)");
-    if (e->along && impl) LOG("[vkn] NVN entry %s: route B's alongside wrapper installed (today's function runs inside it)", name);   // [1.3]
+    if (e->nalong && impl) LOG("[vkn] NVN entry %s: route B's alongside wrapper%s installed (%u; %s)", name, e->nalong > 1 ? "s" : "", e->nalong,
+                               implemented ? "today's function runs inside" : "no HLE function: the red stub is not called");   // [1.3]
 }
 
 // ---- nvnPrivate0 ----

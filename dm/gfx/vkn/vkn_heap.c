@@ -1,0 +1,420 @@
+// [ETERNAL route B] Resources of our own driver: images, views, samplers, the bindless heap, shader modules (vkn_heap.h; package 1.5).
+#ifdef DM_VKN_CORE
+#include "vkn_heap.h"
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
+static vkn_heap_cfg g_cfg; static int g_init; static uint32_t g_grace_ms = VKN_HEAP_GRACE_MS;
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;   // images, memory, views, the release list
+static vkn_heap_stats g_st;                                // under g_mu (samplers / modules / heaps: atomics below)
+static _Atomic uint64_t a_samp_gets, a_samp_ref, a_heaps, a_hwrites, a_hout, a_mod_live, a_mod_made, a_mod_ref, a_mod_bytes;
+void vkn_heap_set_grace_ms(uint32_t ms) { g_grace_ms = ms; }
+static VkDevice dev(void) { const vkn_dev *d = vkn_device(); return d ? d->dev : VK_NULL_HANDLE; }
+
+// ---------------------------------------------------------------- formats
+static struct { VkFormat f; VkFormatFeatureFlags v; } g_fmt[256]; static uint32_t g_nfmt; static pthread_mutex_t g_fmt_mu = PTHREAD_MUTEX_INITIALIZER;
+VkFormatFeatureFlags vkn_fmt_features(VkFormat f) {
+    const vkn_dev *d = vkn_device(); if (!d) return 0;
+    pthread_mutex_lock(&g_fmt_mu);
+    for (uint32_t i = 0; i < g_nfmt; i++) if (g_fmt[i].f == f) { const VkFormatFeatureFlags v = g_fmt[i].v; pthread_mutex_unlock(&g_fmt_mu); return v; }
+    VkFormatProperties p; memset(&p, 0, sizeof p); vkGetPhysicalDeviceFormatProperties(d->phys, f, &p);
+    if (g_nfmt < 256) { g_fmt[g_nfmt].f = f; g_fmt[g_nfmt].v = p.optimalTilingFeatures; g_nfmt++; }
+    pthread_mutex_unlock(&g_fmt_mu);
+    return p.optimalTilingFeatures;
+}
+int vkn_fmt_image_ok(VkFormat f, VkImageType type, VkImageUsageFlags usage, VkImageCreateFlags flags) {
+    const vkn_dev *d = vkn_device(); if (!d || f == VK_FORMAT_UNDEFINED) return 0;
+    const VkFormatFeatureFlags v = vkn_fmt_features(f);
+    if ((usage & VK_IMAGE_USAGE_SAMPLED_BIT) && !(v & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) return 0;
+    if ((usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && !(v & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) return 0;
+    if ((usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) && !(v & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) return 0;
+    if ((usage & VK_IMAGE_USAGE_STORAGE_BIT) && !(v & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) return 0;
+    VkImageFormatProperties ip; memset(&ip, 0, sizeof ip);
+    return vkGetPhysicalDeviceImageFormatProperties(d->phys, f, type, VK_IMAGE_TILING_OPTIMAL, usage, flags, &ip) == VK_SUCCESS;
+}
+int vkn_fmt_is_depth(VkFormat f) {
+    switch (f) {
+        case VK_FORMAT_D16_UNORM: case VK_FORMAT_X8_D24_UNORM_PACK32: case VK_FORMAT_D32_SFLOAT: return 1;
+        case VK_FORMAT_S8_UINT: return 2;
+        case VK_FORMAT_D16_UNORM_S8_UINT: case VK_FORMAT_D24_UNORM_S8_UINT: case VK_FORMAT_D32_SFLOAT_S8_UINT: return 3;
+        default: return 0;
+    }
+}
+int vkn_fmt_is_compressed(VkFormat f) {
+    return (f >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && f <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK);   // BC, ETC2, EAC, ASTC LDR (contiguous enum range)
+}
+
+// ---------------------------------------------------------------- image memory: chunks with first-fit free ranges
+typedef struct { uint64_t off, size; } frange;
+typedef struct chunk { VkDeviceMemory mem; uint64_t size, used; uint32_t mtype; frange *fr; uint32_t nfr, capfr; uint8_t dedicated, live; } chunk;
+static chunk *g_ch; static uint32_t g_nch, g_capch;
+static int fr_take(chunk *c, uint64_t need, uint64_t align, uint64_t *off) {
+    for (uint32_t i = 0; i < c->nfr; i++) {
+        const uint64_t a = (c->fr[i].off + align - 1) & ~(align - 1), end = c->fr[i].off + c->fr[i].size;
+        if (a + need > end) continue;
+        const frange r = c->fr[i];
+        // [r.off, a) stays free, [a + need, end) stays free
+        if (a > r.off && a + need < end) {   // split in two
+            if (c->nfr == c->capfr) { frange *n = realloc(c->fr, sizeof *n * (c->capfr * 2 + 4)); if (!n) return -1; c->fr = n; c->capfr = c->capfr * 2 + 4; }
+            memmove(&c->fr[i + 2], &c->fr[i + 1], sizeof *c->fr * (c->nfr - i - 1)); c->nfr++;
+            c->fr[i].size = a - r.off; c->fr[i + 1].off = a + need; c->fr[i + 1].size = end - a - need;
+        } else if (a > r.off) c->fr[i].size = a - r.off;
+        else if (a + need < end) { c->fr[i].off = a + need; c->fr[i].size = end - a - need; }
+        else { memmove(&c->fr[i], &c->fr[i + 1], sizeof *c->fr * (c->nfr - i - 1)); c->nfr--; }
+        *off = a; c->used += need; return 0;
+    }
+    return -1;
+}
+static void fr_give(chunk *c, uint64_t off, uint64_t size) {   // sorted insert + merge with both neighbours
+    uint32_t i = 0; while (i < c->nfr && c->fr[i].off < off) i++;
+    const int left = i > 0 && c->fr[i - 1].off + c->fr[i - 1].size == off, right = i < c->nfr && off + size == c->fr[i].off;
+    if (left && right) { c->fr[i - 1].size += size + c->fr[i].size; memmove(&c->fr[i], &c->fr[i + 1], sizeof *c->fr * (c->nfr - i - 1)); c->nfr--; }
+    else if (left) c->fr[i - 1].size += size;
+    else if (right) { c->fr[i].off = off; c->fr[i].size += size; }
+    else {
+        if (c->nfr == c->capfr) { frange *n = realloc(c->fr, sizeof *n * (c->capfr * 2 + 4)); if (!n) return; c->fr = n; c->capfr = c->capfr * 2 + 4; }   // (leaks the range on OOM)
+        memmove(&c->fr[i + 1], &c->fr[i], sizeof *c->fr * (c->nfr - i)); c->fr[i].off = off; c->fr[i].size = size; c->nfr++;
+    }
+    c->used -= size;
+}
+static int chunk_new(uint32_t mtype, uint64_t size, int dedicated) {   // under g_mu; index or -1
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, size, mtype};
+    VkDeviceMemory m = VK_NULL_HANDLE;
+    if (vkAllocateMemory(dev(), &ai, NULL, &m) != VK_SUCCESS) return -1;
+    uint32_t i = 0; while (i < g_nch && g_ch[i].live) i++;
+    if (i == g_capch) { chunk *n = realloc(g_ch, sizeof *n * (g_capch * 2 + 8)); if (!n) { vkFreeMemory(dev(), m, NULL); return -1; } memset(n + g_capch, 0, sizeof *n * (g_capch + 8)); g_ch = n; g_capch = g_capch * 2 + 8; }
+    if (i == g_nch) g_nch++;
+    chunk *c = &g_ch[i]; free(c->fr); memset(c, 0, sizeof *c);
+    c->mem = m; c->size = size; c->mtype = mtype; c->dedicated = (uint8_t)dedicated; c->live = 1;
+    if (!dedicated) { c->fr = malloc(sizeof *c->fr * 4); c->capfr = 4; c->nfr = 1; c->fr[0].off = 0; c->fr[0].size = size; }
+    if (dedicated) { g_st.dedicated++; g_st.dedicated_bytes += size; } else { g_st.chunks++; g_st.chunk_bytes += size; }
+    return (int)i;
+}
+static void chunk_free(uint32_t i) {   // under g_mu
+    chunk *c = &g_ch[i];
+    vkFreeMemory(dev(), c->mem, NULL);
+    if (c->dedicated) { g_st.dedicated--; g_st.dedicated_bytes -= c->size; } else { g_st.chunks--; g_st.chunk_bytes -= c->size; }
+    free(c->fr); memset(c, 0, sizeof *c);
+}
+
+// ---------------------------------------------------------------- images and views
+typedef struct vkn_view_ent { vkn_view_desc d; VkImageView v; struct vkn_view_ent *next; } vkn_view_ent;
+static vkn_img *g_rel;   // released, waiting out the grace
+vkn_img *vkn_img_create(const vkn_img_desc *d, uint64_t tag, const char **why) {
+    if (why) *why = NULL;
+    if (!g_init || !dev()) { if (why) *why = "no device"; return NULL; }
+    VkImageCreateInfo ci; memset(&ci, 0, sizeof ci);
+    ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO; ci.flags = d->flags; ci.imageType = d->type; ci.format = d->format;
+    ci.extent.width = d->w ? d->w : 1; ci.extent.height = d->h ? d->h : 1; ci.extent.depth = d->d ? d->d : 1;
+    ci.mipLevels = d->levels ? d->levels : 1; ci.arrayLayers = d->layers ? d->layers : 1; ci.samples = d->samples ? d->samples : VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL; ci.usage = d->usage; ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE; ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImage img = VK_NULL_HANDLE;
+    if (vkCreateImage(dev(), &ci, NULL, &img) != VK_SUCCESS) { pthread_mutex_lock(&g_mu); g_st.imgs_refused++; pthread_mutex_unlock(&g_mu); if (why) *why = "vkCreateImage failed"; return NULL; }
+    vkn_img *im = calloc(1, sizeof *im);
+    if (!im) { vkDestroyImage(dev(), img, NULL); if (why) *why = "no host memory"; return NULL; }
+    im->img = img; im->d = *d; im->d.w = ci.extent.width; im->d.h = ci.extent.height; im->d.d = ci.extent.depth; im->d.levels = ci.mipLevels; im->d.layers = ci.arrayLayers; im->d.samples = ci.samples;
+    im->tag = tag; im->chunk = -1; im->lazy_reason = VKN_LAZY_OFF;
+    VkMemoryRequirements r; memset(&r, 0, sizeof r); vkGetImageMemoryRequirements(dev(), img, &r);
+    im->need = r.size; im->align = r.alignment ? r.alignment : 1; im->type_bits = r.memoryTypeBits;
+    pthread_mutex_lock(&g_mu);
+    g_st.imgs_live++; g_st.imgs_made++; g_st.need_bytes += im->need; g_st.lazy_live++; g_st.lazy_bytes += im->need;
+    pthread_mutex_unlock(&g_mu);
+    return im;
+}
+int vkn_img_bind(vkn_img *im) {
+    if (!im) return 0;
+    pthread_mutex_lock(&g_mu);
+    if (im->bound) { pthread_mutex_unlock(&g_mu); return 1; }
+    const uint64_t used = g_st.bound_bytes;
+    if (!g_cfg.mem_cap || used + im->need > g_cfg.mem_cap) {
+        if (im->lazy_reason != VKN_LAZY_CAP) g_st.lazy_cap++;
+        im->lazy_reason = VKN_LAZY_CAP; pthread_mutex_unlock(&g_mu); return 0;
+    }
+    const int mt = vkn_mem_type(im->type_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+    const uint64_t csz = (uint64_t)(g_cfg.chunk_mb ? g_cfg.chunk_mb : 32) << 20;
+    int ci = -1; uint64_t off = 0;
+    if (mt >= 0 && im->need > csz / 2) { ci = chunk_new((uint32_t)mt, im->need, 1); off = 0; }
+    else if (mt >= 0) {
+        for (uint32_t i = 0; i < g_nch && ci < 0; i++) if (g_ch[i].live && !g_ch[i].dedicated && g_ch[i].mtype == (uint32_t)mt && !fr_take(&g_ch[i], im->need, im->align, &off)) ci = (int)i;
+        if (ci < 0) { const int n = chunk_new((uint32_t)mt, csz, 0); if (n >= 0 && !fr_take(&g_ch[n], im->need, im->align, &off)) ci = n; }
+    }
+    if (ci < 0 || vkBindImageMemory(dev(), im->img, g_ch[ci].mem, off) != VK_SUCCESS) {
+        if (ci >= 0) { if (g_ch[ci].dedicated) chunk_free((uint32_t)ci); else fr_give(&g_ch[ci], off, im->need); }
+        if (im->lazy_reason != VKN_LAZY_NOMEM) g_st.lazy_nomem++;
+        im->lazy_reason = VKN_LAZY_NOMEM; pthread_mutex_unlock(&g_mu); return 0;
+    }
+    im->mem = g_ch[ci].mem; im->mem_off = off; im->chunk = ci; im->bound = 1; im->lazy_reason = VKN_LAZY_NONE;
+    g_st.bound_live++; g_st.bound_bytes += im->need; g_st.lazy_live--; g_st.lazy_bytes -= im->need;
+    pthread_mutex_unlock(&g_mu);
+    return 1;
+}
+static VkImageAspectFlags aspect_of(VkFormat f, VkImageAspectFlags want) {
+    const int z = vkn_fmt_is_depth(f);
+    if (!z) return VK_IMAGE_ASPECT_COLOR_BIT;
+    VkImageAspectFlags all = (z & 1 ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (z & 2 ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+    if (z == 2) all = VK_IMAGE_ASPECT_STENCIL_BIT;
+    const VkImageAspectFlags a = want & all;
+    return a ? (a == all && z == 3 ? VK_IMAGE_ASPECT_DEPTH_BIT : a) : (z == 2 ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT);   // a sampled view has one aspect
+}
+VkImageView vkn_img_view(vkn_img *im, const vkn_view_desc *v) {
+    if (!im || !v) return VK_NULL_HANDLE;
+    pthread_mutex_lock(&g_mu);
+    if (!im->bound) { pthread_mutex_unlock(&g_mu); return VK_NULL_HANDLE; }
+    vkn_view_desc k = *v;
+    if (k.base_level >= im->d.levels) k.base_level = im->d.levels - 1;
+    if (!k.levels || k.base_level + k.levels > im->d.levels) k.levels = im->d.levels - k.base_level;
+    if (k.base_layer >= im->d.layers) k.base_layer = im->d.layers - 1;
+    if (!k.layers || k.base_layer + k.layers > im->d.layers) k.layers = im->d.layers - k.base_layer;
+    if (k.format == VK_FORMAT_UNDEFINED) k.format = im->d.format;
+    k.aspect = aspect_of(k.format, k.aspect);
+    if ((k.type == VK_IMAGE_VIEW_TYPE_CUBE || k.type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) && (!(im->d.flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) || k.layers % 6))
+        k.type = k.layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+    if (k.type == VK_IMAGE_VIEW_TYPE_CUBE && k.layers != 6) k.type = VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+    if ((k.type == VK_IMAGE_VIEW_TYPE_2D || k.type == VK_IMAGE_VIEW_TYPE_1D) && k.layers > 1) k.layers = 1;
+    for (vkn_view_ent *e = im->views; e; e = e->next) if (!memcmp(&e->d, &k, sizeof k)) { const VkImageView r = e->v; pthread_mutex_unlock(&g_mu); return r; }
+    if (im->nviews >= VKN_IMG_VIEWS) { g_st.views_full++; pthread_mutex_unlock(&g_mu); return VK_NULL_HANDLE; }
+    VkImageViewCreateInfo ci; memset(&ci, 0, sizeof ci);
+    ci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO; ci.image = im->img; ci.viewType = k.type; ci.format = k.format; ci.components = k.swz;
+    ci.subresourceRange.aspectMask = k.aspect; ci.subresourceRange.baseMipLevel = k.base_level; ci.subresourceRange.levelCount = k.levels;
+    ci.subresourceRange.baseArrayLayer = k.base_layer; ci.subresourceRange.layerCount = k.layers;
+    VkImageView view = VK_NULL_HANDLE; vkn_view_ent *e = NULL;
+    if (vkCreateImageView(dev(), &ci, NULL, &view) != VK_SUCCESS || !(e = calloc(1, sizeof *e))) {
+        if (view) vkDestroyImageView(dev(), view, NULL);
+        g_st.views_refused++; pthread_mutex_unlock(&g_mu); return VK_NULL_HANDLE;
+    }
+    e->d = k; e->v = view; e->next = im->views; im->views = e; im->nviews++;
+    g_st.views_live++; g_st.views_made++;
+    pthread_mutex_unlock(&g_mu);
+    return view;
+}
+static void img_destroy(vkn_img *im) {   // under g_mu
+    for (vkn_view_ent *e = im->views, *n; e; e = n) { n = e->next; vkDestroyImageView(dev(), e->v, NULL); free(e); g_st.views_live--; }
+    vkDestroyImage(dev(), im->img, NULL);
+    if (im->bound) {
+        chunk *c = &g_ch[im->chunk];
+        if (c->dedicated) chunk_free((uint32_t)im->chunk); else fr_give(c, im->mem_off, im->need);
+    }
+    g_st.imgs_freed++; g_st.imgs_pending--;
+    free(im);
+}
+void vkn_img_release(vkn_img *im) {
+    if (!im) return;
+    pthread_mutex_lock(&g_mu);
+    im->release_ns = vkn_now_ns(); im->next = g_rel; g_rel = im;
+    g_st.imgs_live--; g_st.imgs_released++; g_st.imgs_pending++; g_st.need_bytes -= im->need;
+    if (im->bound) { g_st.bound_live--; g_st.bound_bytes -= im->need; } else { g_st.lazy_live--; g_st.lazy_bytes -= im->need; }
+    pthread_mutex_unlock(&g_mu);
+}
+void vkn_heap_collect(int force) {
+    const uint64_t now = vkn_now_ns(), grace = (uint64_t)g_grace_ms * 1000000ull;
+    pthread_mutex_lock(&g_mu);
+    for (vkn_img **pp = &g_rel; *pp;) {
+        vkn_img *im = *pp;
+        if (force || now - im->release_ns >= grace) { *pp = im->next; img_destroy(im); } else pp = &im->next;
+    }
+    // empty chunks beyond the first of their type go back
+    for (uint32_t i = 0; i < g_nch; i++) {
+        if (!g_ch[i].live || g_ch[i].dedicated || g_ch[i].used) continue;
+        int other = 0; for (uint32_t j = 0; j < g_nch; j++) if (j != i && g_ch[j].live && !g_ch[j].dedicated && g_ch[j].mtype == g_ch[i].mtype) other = 1;
+        if (other || force) chunk_free(i);
+    }
+    pthread_mutex_unlock(&g_mu);
+}
+
+// ---------------------------------------------------------------- samplers
+typedef struct { VkSamplerCreateInfo k; VkSampler s; } samp_ent;
+static samp_ent *g_samp; static uint32_t g_nsamp, g_capsamp, g_maxsamp; static pthread_mutex_t g_samp_mu = PTHREAD_MUTEX_INITIALIZER;
+static VkSampler g_samp_default;
+static void samp_key(const VkSamplerCreateInfo *ci, VkSamplerCreateInfo *k) { *k = *ci; k->pNext = NULL; k->sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO; }
+VkSampler vkn_sampler_get(const VkSamplerCreateInfo *ci) {
+    if (!g_init || !ci) return VK_NULL_HANDLE;
+    atomic_fetch_add(&a_samp_gets, 1);
+    VkSamplerCreateInfo k; samp_key(ci, &k);
+    pthread_mutex_lock(&g_samp_mu);
+    for (uint32_t i = 0; i < g_nsamp; i++) if (!memcmp(&g_samp[i].k, &k, sizeof k)) { const VkSampler s = g_samp[i].s; pthread_mutex_unlock(&g_samp_mu); return s; }
+    VkSampler s = VK_NULL_HANDLE;
+    if (g_nsamp >= g_maxsamp || vkCreateSampler(dev(), &k, NULL, &s) != VK_SUCCESS) { pthread_mutex_unlock(&g_samp_mu); atomic_fetch_add(&a_samp_ref, 1); return VK_NULL_HANDLE; }
+    if (g_nsamp == g_capsamp) { samp_ent *n = realloc(g_samp, sizeof *n * (g_capsamp * 2 + 16)); if (!n) { vkDestroySampler(dev(), s, NULL); pthread_mutex_unlock(&g_samp_mu); return VK_NULL_HANDLE; } g_samp = n; g_capsamp = g_capsamp * 2 + 16; }
+    g_samp[g_nsamp].k = k; g_samp[g_nsamp].s = s; g_nsamp++;
+    pthread_mutex_unlock(&g_samp_mu);
+    return s;
+}
+VkSampler vkn_sampler_default(void) { return g_samp_default; }
+
+// ---------------------------------------------------------------- the placeholder image
+static VkImage g_ph_img; static VkDeviceMemory g_ph_mem; static VkImageView g_ph_view;
+static int placeholder_make(void) {
+    VkImageCreateInfo ci; memset(&ci, 0, sizeof ci);
+    ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO; ci.imageType = VK_IMAGE_TYPE_2D; ci.format = VK_FORMAT_R8G8B8A8_UNORM; ci.extent.width = ci.extent.height = ci.extent.depth = 1;
+    ci.mipLevels = 1; ci.arrayLayers = 1; ci.samples = VK_SAMPLE_COUNT_1_BIT; ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT; ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vkCreateImage(dev(), &ci, NULL, &g_ph_img) != VK_SUCCESS) return -1;
+    uint64_t bytes = 0;
+    if (vkn_image_mem(g_ph_img, &g_ph_mem, &bytes)) return -1;
+    VkImageViewCreateInfo vi; memset(&vi, 0, sizeof vi);
+    vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO; vi.image = g_ph_img; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = ci.format;
+    vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; vi.subresourceRange.levelCount = 1; vi.subresourceRange.layerCount = 1;
+    if (vkCreateImageView(dev(), &vi, NULL, &g_ph_view) != VK_SUCCESS) return -1;
+    if (g_cfg.placeholder_clear) {   // zero, then SHADER_READ_ONLY (the layout the heap's entries are written with)
+        VkCommandBuffer cb = vkn_once_begin();
+        if (cb) {
+            VkImageMemoryBarrier b; memset(&b, 0, sizeof b);
+            b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER; b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.image = g_ph_img;
+            b.subresourceRange = vi.subresourceRange; b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+            VkClearColorValue z; memset(&z, 0, sizeof z);
+            vkCmdClearColorImage(cb, g_ph_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &z, 1, &vi.subresourceRange);
+            b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL; b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+            if (vkn_once_end(cb)) vkn_logf(RED "heap: the placeholder's clear did not complete (its contents are undefined)");
+        }
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- the heap
+struct vkn_heap { int kind; uint32_t cap; VkDescriptorSetLayout layout; VkDescriptorPool pool; VkDescriptorSet set; pthread_mutex_t mu; };
+static VkDescriptorType heap_type(int kind) { return kind == VKN_HEAP_TEX ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLER; }
+static int heap_fill(vkn_heap *h, uint32_t first, uint32_t n) {   // placeholder / default sampler into [first, first+n); under h->mu
+    enum { B = 1024 };
+    VkDescriptorImageInfo ii[B];
+    for (uint32_t done = 0; done < n;) {
+        const uint32_t k = n - done < B ? n - done : B;
+        for (uint32_t i = 0; i < k; i++) { ii[i].sampler = g_samp_default; ii[i].imageView = g_ph_view; ii[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL; }
+        VkWriteDescriptorSet w; memset(&w, 0, sizeof w);
+        w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w.dstSet = h->set; w.dstBinding = 0; w.dstArrayElement = first + done; w.descriptorCount = k;
+        w.descriptorType = heap_type(h->kind); w.pImageInfo = ii;
+        vkUpdateDescriptorSets(dev(), 1, &w, 0, NULL);
+        done += k;
+    }
+    return 0;
+}
+static int heap_try(vkn_heap *h, uint32_t cap) {
+    VkDescriptorSetLayoutBinding b; memset(&b, 0, sizeof b);
+    b.binding = 0; b.descriptorType = heap_type(h->kind); b.descriptorCount = cap; b.stageFlags = VK_SHADER_STAGE_ALL;
+    VkDescriptorBindingFlagsEXT bf = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT_EXT | VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT_EXT;
+    VkDescriptorSetLayoutBindingFlagsCreateInfoEXT fi; memset(&fi, 0, sizeof fi);
+    fi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO_EXT; fi.bindingCount = 1; fi.pBindingFlags = &bf;
+    VkDescriptorSetLayoutCreateInfo li; memset(&li, 0, sizeof li);
+    li.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO; li.bindingCount = 1; li.pBindings = &b;
+    if (g_cfg.uab) { li.pNext = &fi; li.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT_EXT; }
+    if (vkCreateDescriptorSetLayout(dev(), &li, NULL, &h->layout) != VK_SUCCESS) { h->layout = VK_NULL_HANDLE; return -1; }
+    VkDescriptorPoolSize ps = {b.descriptorType, cap};
+    VkDescriptorPoolCreateInfo pi; memset(&pi, 0, sizeof pi);
+    pi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO; pi.maxSets = 1; pi.poolSizeCount = 1; pi.pPoolSizes = &ps;
+    if (g_cfg.uab) pi.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT_EXT;
+    VkDescriptorSetAllocateInfo ai; memset(&ai, 0, sizeof ai);
+    ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO; ai.descriptorSetCount = 1; ai.pSetLayouts = &h->layout;
+    if (vkCreateDescriptorPool(dev(), &pi, NULL, &h->pool) != VK_SUCCESS) { h->pool = VK_NULL_HANDLE; goto fail; }
+    ai.descriptorPool = h->pool;
+    if (vkAllocateDescriptorSets(dev(), &ai, &h->set) != VK_SUCCESS) goto fail;
+    h->cap = cap;
+    return 0;
+fail:
+    if (h->pool) vkDestroyDescriptorPool(dev(), h->pool, NULL);
+    vkDestroyDescriptorSetLayout(dev(), h->layout, NULL);
+    h->pool = VK_NULL_HANDLE; h->layout = VK_NULL_HANDLE; h->set = VK_NULL_HANDLE;
+    return -1;
+}
+vkn_heap *vkn_heap_create(int kind, uint32_t want, uint32_t max, const char **why) {
+    if (why) *why = NULL;
+    if (!g_init || !dev() || !want) { if (why) *why = !want ? "no entries" : "no device"; return NULL; }
+    const vkn_dev *d = vkn_device();
+    uint32_t lim = kind == VKN_HEAP_TEX ? d->props.limits.maxPerStageDescriptorSampledImages : d->props.limits.maxPerStageDescriptorSamplers;
+    const uint32_t lim2 = kind == VKN_HEAP_TEX ? d->props.limits.maxDescriptorSetSampledImages : d->props.limits.maxDescriptorSetSamplers;
+    if (lim2 && (!lim || lim2 < lim)) lim = lim2;
+    if (g_cfg.uab) lim = 0;   // the update-after-bind limits are higher (Properties2, not queried): creation tells
+    uint32_t cap = want;
+    if (max && cap > max) cap = max;
+    if (lim && cap > lim) cap = lim;
+    vkn_heap *h = calloc(1, sizeof *h);
+    if (!h) { if (why) *why = "no host memory"; return NULL; }
+    h->kind = kind; pthread_mutex_init(&h->mu, NULL);
+    while (heap_try(h, cap)) {
+        if (cap <= 1024) { pthread_mutex_destroy(&h->mu); free(h); if (why) *why = "descriptor set creation failed"; return NULL; }
+        cap /= 2;
+    }
+    pthread_mutex_lock(&h->mu); heap_fill(h, 0, h->cap); pthread_mutex_unlock(&h->mu);
+    atomic_fetch_add(&a_heaps, 1);
+    vkn_logf("heap: %s heap of %u entries (wanted %u, cap %u, device limit %u%s)", kind == VKN_HEAP_TEX ? "texture" : "sampler", h->cap, want, max, lim, g_cfg.uab ? ", update-after-bind" : "");
+    return h;
+}
+void vkn_heap_destroy(vkn_heap *h) {
+    if (!h) return;
+    vkDestroyDescriptorPool(dev(), h->pool, NULL); vkDestroyDescriptorSetLayout(dev(), h->layout, NULL);
+    pthread_mutex_destroy(&h->mu); free(h); atomic_fetch_sub(&a_heaps, 1);
+}
+uint32_t vkn_heap_cap(const vkn_heap *h) { return h ? h->cap : 0; }
+VkDescriptorSetLayout vkn_heap_layout(const vkn_heap *h) { return h ? h->layout : VK_NULL_HANDLE; }
+VkDescriptorSet vkn_heap_set(const vkn_heap *h) { return h ? h->set : VK_NULL_HANDLE; }
+static int heap_put(vkn_heap *h, uint32_t idx, VkImageView v, VkSampler s) {
+    if (!h || idx >= h->cap) { atomic_fetch_add(&a_hout, 1); return -1; }
+    VkDescriptorImageInfo ii = {s ? s : g_samp_default, v ? v : g_ph_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet w; memset(&w, 0, sizeof w);
+    w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w.dstSet = h->set; w.dstBinding = 0; w.dstArrayElement = idx; w.descriptorCount = 1;
+    w.descriptorType = heap_type(h->kind); w.pImageInfo = &ii;
+    pthread_mutex_lock(&h->mu); vkUpdateDescriptorSets(dev(), 1, &w, 0, NULL); pthread_mutex_unlock(&h->mu);
+    atomic_fetch_add(&a_hwrites, 1);
+    return 0;
+}
+int vkn_heap_put_view(vkn_heap *h, uint32_t idx, VkImageView v) { return h && h->kind == VKN_HEAP_TEX ? heap_put(h, idx, v, VK_NULL_HANDLE) : -1; }
+int vkn_heap_put_sampler(vkn_heap *h, uint32_t idx, VkSampler s) { return h && h->kind == VKN_HEAP_SAMP ? heap_put(h, idx, VK_NULL_HANDLE, s) : -1; }
+
+// ---------------------------------------------------------------- shader modules
+VkShaderModule vkn_module_create(const uint32_t *words, size_t n) {
+    if (!g_init || !words || n < 5 || words[0] != 0x07230203u) { atomic_fetch_add(&a_mod_ref, 1); return VK_NULL_HANDLE; }
+    VkShaderModuleCreateInfo ci; memset(&ci, 0, sizeof ci);
+    ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO; ci.codeSize = n * 4; ci.pCode = words;
+    VkShaderModule m = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(dev(), &ci, NULL, &m) != VK_SUCCESS) { atomic_fetch_add(&a_mod_ref, 1); return VK_NULL_HANDLE; }
+    atomic_fetch_add(&a_mod_live, 1); atomic_fetch_add(&a_mod_made, 1); atomic_fetch_add(&a_mod_bytes, n * 4);
+    return m;
+}
+void vkn_module_destroy(VkShaderModule m) { if (m) { vkDestroyShaderModule(dev(), m, NULL); atomic_fetch_sub(&a_mod_live, 1); } }
+
+// ---------------------------------------------------------------- init / stats
+int vkn_heap_init(const vkn_heap_cfg *cfg) {
+    if (g_init) return 0;
+    const vkn_dev *d = vkn_device();
+    if (!d || !cfg) { vkn_logf(RED "heap: no Vulkan device: route B resources off"); return -1; }
+    g_cfg = *cfg; if (!g_cfg.chunk_mb) g_cfg.chunk_mb = 32;
+    g_maxsamp = g_cfg.max_samplers;
+    if (!g_maxsamp) { g_maxsamp = d->props.limits.maxSamplerAllocationCount / 2; if (!g_maxsamp || g_maxsamp > 2000) g_maxsamp = 2000; }
+    g_init = 1;
+    VkSamplerCreateInfo si; memset(&si, 0, sizeof si);
+    si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO; si.magFilter = si.minFilter = VK_FILTER_NEAREST; si.maxLod = VK_LOD_CLAMP_NONE;
+    g_samp_default = vkn_sampler_get(&si);
+    if (!g_samp_default || placeholder_make()) { vkn_logf(RED "heap: no placeholder image / default sampler: route B resources off"); vkn_heap_shutdown(); return -1; }
+    g_st.mem_cap = g_cfg.mem_cap;
+    vkn_logf("heap: image memory cap %.0f MB in %u MB chunks, samplers up to %u, %s", g_cfg.mem_cap / 1048576.0, g_cfg.chunk_mb, g_maxsamp,
+             g_cfg.uab ? "update-after-bind heaps" : "plain heaps (no descriptor indexing)");
+    return 0;
+}
+void vkn_heap_shutdown(void) {
+    if (!g_init) return;
+    vkn_heap_collect(1);
+    if (g_ph_view) vkDestroyImageView(dev(), g_ph_view, NULL);
+    if (g_ph_img) vkDestroyImage(dev(), g_ph_img, NULL);
+    if (g_ph_mem) vkFreeMemory(dev(), g_ph_mem, NULL);
+    g_ph_view = VK_NULL_HANDLE; g_ph_img = VK_NULL_HANDLE; g_ph_mem = VK_NULL_HANDLE;
+    pthread_mutex_lock(&g_samp_mu);
+    for (uint32_t i = 0; i < g_nsamp; i++) vkDestroySampler(dev(), g_samp[i].s, NULL);
+    free(g_samp); g_samp = NULL; g_nsamp = g_capsamp = 0; g_samp_default = VK_NULL_HANDLE;
+    pthread_mutex_unlock(&g_samp_mu);
+    pthread_mutex_lock(&g_mu);
+    for (uint32_t i = 0; i < g_nch; i++) if (g_ch[i].live) chunk_free(i);
+    free(g_ch); g_ch = NULL; g_nch = g_capch = 0;
+    pthread_mutex_unlock(&g_mu);
+    g_nfmt = 0; g_init = 0;
+}
+void vkn_heap_stats_get(vkn_heap_stats *s) {
+    pthread_mutex_lock(&g_mu); *s = g_st; pthread_mutex_unlock(&g_mu);
+    pthread_mutex_lock(&g_samp_mu); s->samplers = g_nsamp; pthread_mutex_unlock(&g_samp_mu);
+    s->sampler_gets = atomic_load(&a_samp_gets); s->sampler_refused = atomic_load(&a_samp_ref);
+    s->heaps = atomic_load(&a_heaps); s->heap_writes = atomic_load(&a_hwrites); s->heap_out = atomic_load(&a_hout);
+    s->modules_live = atomic_load(&a_mod_live); s->modules_made = atomic_load(&a_mod_made); s->modules_refused = atomic_load(&a_mod_ref); s->module_bytes = atomic_load(&a_mod_bytes);
+}
+#endif
