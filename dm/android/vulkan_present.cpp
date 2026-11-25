@@ -471,6 +471,7 @@ extern "C" { int dm_vk_push_desc=0,dm_vk_push_max=0; }   // [P5] VK_KHR_push_des
 extern "C" { int dm_vk_unused_pending=0; }   // [ETERNAL nx2a] descriptorBindingUpdateUnusedWhilePending enabled (only with DM_GFX_PARTS: the bindless mirror is written while earlier parts of its slot run)   // [ETERNAL gpu-sync] VK_EXT_conditional_rendering enabled (only when DM_GFX_COND_RENDER=1; read by the Vulkan engine)
 extern "C" { int dm_vk_bda=0; }   // [ETERNAL] bufferDeviceAddress enabled (VK_KHR_buffer_device_address / core 1.2; only when DM_GFX_BDA=1; read by the Vulkan engine's namespace bda)
 extern "C" { int dm_vk_desc_buf=0; }   // [ETERNAL descbuf] S4: VK_EXT_descriptor_buffer enabled (only with DM_GFX_DESC_BUF>0; 2 = bufferDeviceAddress enabled for it, not by DM_GFX_BDA; the engine's namespace descbuf)
+extern "C" { int dm_vk_map_placed=0; }   // [ETERNAL route B pool fix 2] VK_EXT_map_memory_placed + memoryUnmapReserve enabled (DM_VK_NATIVE != 0 and DM_VK_NATIVE_POOL != 0, DM_VK_NATIVE_POOL_PLACE != 0): route B maps its pool memory at the address the engine's own allocator gave the pool (dm/gfx/vkn/vkn_pool.c vkn_pool_create_placed)
 extern "C" { int dm_vk_dynall=0; }
 extern "C" { int dm_vk_host_qreset=0; }   // [ETERNAL nrec6] S6d: hostQueryReset enabled (with DM_GFX_NREC>0 at boot): nrec's recording threads reset their own occlusion query pools
 extern "C" { int dm_vk_nested=0; }   // [ETERNAL nrec6] S6: VK_EXT_nested_command_buffer enabled (only with DM_GFX_NREC>0 at boot): render passes take inline commands and nrec's secondaries together   // [ETERNAL nrec] S1: VK_EXT_extended_dynamic_state 1/2/3 + VK_EXT_vertex_input_dynamic_state enabled (only with DM_GFX_PIPE_SHADERS>0; the engine's namespace dynall)
@@ -787,6 +788,21 @@ extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t byte
         __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","VK_EXT_descriptor_buffer (DM_GFX_DESC_BUF=%s): listed=%d feature=%u imageLayoutIgnored=%u push=%u bufferDeviceAddress=%u (ext %d, by DM_GFX_BDA %d) sync2 listed=%d api=%u.%u -> %s",
             db,int(has),unsigned(fdb.descriptorBuffer),unsigned(fdb.descriptorBufferImageLayoutIgnored),unsigned(fdb.descriptorBufferPushDescriptors),unsigned(fba.bufferDeviceAddress),int(bda_ext),dm_vk_bda,int(sync2),VK_VERSION_MAJOR(dev_api),VK_VERSION_MINOR(dev_api),dm_vk_desc_buf?"enabled":"off (descriptor sets as before)");
     }
+    // [ETERNAL route B pool fix 2] VK_EXT_map_memory_placed (+ VK_KHR_map_memory2): route B maps the Vulkan memory of a pool it takes at the address the
+    // engine's own allocator gave that pool (as the old path's zero-copy maps its AHardwareBuffer over the guest storage), so the game, the HLE and the
+    // translator see the very addresses of a run without route B. Only when route B pools can run (DM_VK_NATIVE != 0, DM_VK_NATIVE_POOL != 0) and
+    // DM_VK_NATIVE_POOL_PLACE != 0 (default 1); else the device as before. The NDK headers (275) predate the extension: its structures are declared here.
+    struct DmMapPlacedFeatures{VkStructureType sType;void *pNext;VkBool32 memoryMapPlaced,memoryMapRangePlaced,memoryUnmapReserve;};
+    DmMapPlacedFeatures placed_on{VkStructureType(1000272000),nullptr,VK_FALSE,VK_FALSE,VK_FALSE};
+    {const char *n=getenv("DM_VK_NATIVE"),*np=getenv("DM_VK_NATIVE_POOL"),*pp=getenv("DM_VK_NATIVE_POOL_PLACE");
+     const bool route_b=n && *n && strcmp(n,"0"),pools=!(np && !strcmp(np,"0")),want=route_b && pools && !(pp && atoi(pp)==0);
+     bool has=false,mm2=false;for(auto &x:available){if(!strcmp(x.extensionName,"VK_EXT_map_memory_placed"))has=true;if(!strcmp(x.extensionName,VK_KHR_MAP_MEMORY_2_EXTENSION_NAME))mm2=true;}
+     DmMapPlacedFeatures have{VkStructureType(1000272000),nullptr,VK_FALSE,VK_FALSE,VK_FALSE};
+     if(want && has && mm2){VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};f2.pNext=&have;vkGetPhysicalDeviceFeatures2(physical,&f2);}
+     if(want && has && mm2 && have.memoryMapPlaced && have.memoryUnmapReserve){dext.push_back(VK_KHR_MAP_MEMORY_2_EXTENSION_NAME);dext.push_back("VK_EXT_map_memory_placed");
+         placed_on.memoryMapPlaced=VK_TRUE;placed_on.memoryUnmapReserve=VK_TRUE;placed_on.pNext=draw.pNext;draw.pNext=&placed_on;dm_vk_map_placed=1;}
+     if(route_b)__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","VK_EXT_map_memory_placed (route B pools at the engine's addresses, DM_VK_NATIVE_POOL_PLACE=%s): wanted=%d listed=%d map_memory2=%d placed=%u unmapReserve=%u -> %s",
+         pp?pp:"(1)",int(want),int(has),int(mm2),unsigned(have.memoryMapPlaced),unsigned(have.memoryUnmapReserve),dm_vk_map_placed?"enabled":"off (route B pools mapped anywhere, as before)");}
 #endif
     // Diagnostic (marker gfx-pipe-stats): the driver's per-pipeline statistics (VK_KHR_pipeline_executable_properties).
     VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pef{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};

@@ -63,6 +63,11 @@ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_type[VKN_PU_N] = {-1, -1, -1, -1}, g_coh[VKN_PU_N], g_inited;
 static uint64_t g_addr_limit, g_atom = 64, g_page = 4096;
 static uint32_t g_max_allocs = 2048, g_allocs, g_bits, g_grace_ms = VKN_POOL_GRACE_MS; static int g_devaddr;
+// [pool fix 2] placed mappings (VK_EXT_map_memory_placed; the NDK headers predate it: its numbers are spelled out here)
+#define VKN_ST_MEMORY_MAP_PLACED_INFO_EXT ((VkStructureType)1000272002)
+enum { VKN_MEMORY_MAP_PLACED_BIT_EXT = 0x1, VKN_MEMORY_UNMAP_RESERVE_BIT_EXT = 0x1 };
+typedef struct { VkStructureType sType; const void *pNext; void *pPlacedAddress; } vkn_map_placed_info;
+static PFN_vkMapMemory2KHR g_map2; static PFN_vkUnmapMemory2KHR g_unmap2; static int g_placed;
 static vkn_pool *g_slot[SLOTS]; static uint16_t g_gen[SLOTS]; static uint32_t g_cursor = 1;
 static vkn_pool **g_live; static uint32_t g_nlive, g_caplive;
 static vkn_pool *g_pending;
@@ -113,6 +118,57 @@ static int live_add(vkn_pool *p) {   // under g_mu
 
 // ---- init: a type per use, self-tested ----
 static void destroy_mem(const vkn_dev *d, VkBuffer b, VkDeviceMemory m) { if (b) vkDestroyBuffer(d->dev, b, NULL); if (m) vkFreeMemory(d->dev, m, NULL); }
+// [pool fix 2] map m at `at` (MAP_FIXED over whatever is there); 0 = ok
+static int map_placed(const vkn_dev *d, VkDeviceMemory m, void *at) {
+    const vkn_map_placed_info pi = {.sType = VKN_ST_MEMORY_MAP_PLACED_INFO_EXT, .pPlacedAddress = at};
+    const VkMemoryMapInfoKHR mi = {.sType = VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR, .pNext = &pi, .flags = VKN_MEMORY_MAP_PLACED_BIT_EXT, .memory = m, .offset = 0, .size = VK_WHOLE_SIZE};
+    void *cpu = NULL;
+    return g_map2 && g_map2(d->dev, &mi, &cpu) == VK_SUCCESS && cpu == at ? 0 : -1;
+}
+// [pool fix 2] take a placed mapping away: the driver leaves a PROT_NONE reservation over it (no gap another mmap could take), then the
+// owner's pages come back as private anonymous read / write zero pages (what an allocator's fresh pages are). 0 = ok.
+static int unplace(const vkn_dev *d, VkDeviceMemory m, void *at, uint64_t room) {
+    const VkMemoryUnmapInfoKHR ui = {.sType = VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR, .flags = VKN_MEMORY_UNMAP_RESERVE_BIT_EXT, .memory = m};
+    const int r1 = g_unmap2 && m ? (int)g_unmap2(d->dev, &ui) : 0;
+    const int r2 = mmap(at, room, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == at ? 0 : -1;
+    if (r1 || r2) vkn_logf(RED "pool: taking the placed mapping %p+%#llx away: unmap %d, private pages back %s", at, (unsigned long long)room, r1, r2 ? "FAILED" : "ok");
+    return r1 || r2 ? -1 : 0;
+}
+// [pool fix 2] the length of the mapping that starts at `at` (/proc/self/maps; 0 = none)
+static uint64_t vma_len(const void *at) {
+    FILE *f = fopen("/proc/self/maps", "r"); if (!f) return 0;
+    char line[512]; uint64_t len = 0; unsigned long lo, hi;
+    while (fgets(line, sizeof line, f)) if (sscanf(line, "%lx-%lx", &lo, &hi) == 2 && lo == (unsigned long)(uintptr_t)at) { len = hi - lo; break; }
+    fclose(f);
+    return len;
+}
+// [pool fix 2] does a placed mapping of memory type `type` cover exactly the allocation's pages? (The driver maps its own allocation size,
+// which a kernel may round up: the mapping would then run over the owner's neighbouring memory.) A few sizes, each placed into a
+// reservation of its own and measured in /proc/self/maps.
+static int placed_probe(const vkn_dev *d, uint32_t type, char *why, size_t whyn) {
+    static const uint64_t sizes[] = {4096, 20480, 65536, 69632, 1u << 20, (1u << 20) + 4096, (3u << 20) + 4096};
+    const uint64_t pg = g_page, slack = 4u << 20;
+    for (unsigned k = 0; k < sizeof sizes / sizeof sizes[0]; k++) {
+        VkBuffer b = VK_NULL_HANDLE; VkDeviceMemory m = VK_NULL_HANDLE; const char *w = NULL; uint64_t room = 0, len = 0; int mapped = 0;
+        const VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = sizes[k], .usage = k_usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+        if (vkCreateBuffer(d->dev, &bi, NULL, &b) != VK_SUCCESS) { b = VK_NULL_HANDLE; w = "buffer"; }
+        VkMemoryRequirements mr = {0}; if (!w) vkGetBufferMemoryRequirements(d->dev, b, &mr);
+        const VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = type};
+        if (!w && vkAllocateMemory(d->dev, &ai, NULL, &m) != VK_SUCCESS) { m = VK_NULL_HANDLE; w = "allocation"; }
+        room = up(mr.size, pg);
+        uint8_t *r = w ? (uint8_t *)MAP_FAILED : (uint8_t *)mmap(NULL, room + slack, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (!w && r == MAP_FAILED) w = "reservation";
+        if (!w) { if (map_placed(d, m, r)) w = "placed map"; else mapped = 1; }
+        if (!w) { len = vma_len(r); if (len != room) w = "mapping length"; }
+        if (mapped) { const VkMemoryUnmapInfoKHR ui = {.sType = VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR, .flags = VKN_MEMORY_UNMAP_RESERVE_BIT_EXT, .memory = m}; g_unmap2(d->dev, &ui); }
+        if (r != MAP_FAILED) munmap(r, room + slack);
+        destroy_mem(d, b, m);
+        if (w) { snprintf(why, whyn, "probe: %s (buffer %llu bytes: allocation %llu, pages %llu, mapping %llu)", w, (unsigned long long)sizes[k], (unsigned long long)mr.size,
+                          (unsigned long long)room, (unsigned long long)len); return -1; }
+    }
+    return 0;
+}
+int vkn_pool_placed_on(void) { return g_placed; }
 int vkn_pool_selftest_type(uint32_t type, int gpu, uint32_t addr_bits, const char **why) {
     const vkn_dev *d = vkn_device(); const char *w = NULL;
     if (!d) { *why = "no device"; return -1; }
@@ -203,6 +259,17 @@ int vkn_pool_init(const vkn_pool_cfg *cfg) {
         else vkn_logf("pool memory for %s pools: type %d flags %#x (%s, %s)", vkn_pool_use_name(use), t, (unsigned)d->mem.memoryTypes[t].propertyFlags,
                       d->mem.memoryTypes[t].propertyFlags & CA ? "cached" : "write-combined", g_coh[use] ? "coherent" : "flushed on the engine's signal");
     }
+    // [pool fix 2] placed mappings: the entry points of VK_KHR_map_memory2, then the probe per memory type in use
+    g_placed = 0;
+    if (cfg->placed && any) {
+        g_map2 = (PFN_vkMapMemory2KHR)vkGetDeviceProcAddr(d->dev, "vkMapMemory2KHR"); g_unmap2 = (PFN_vkUnmapMemory2KHR)vkGetDeviceProcAddr(d->dev, "vkUnmapMemory2KHR");
+        char why[192] = "no vkMapMemory2KHR / vkUnmapMemory2KHR"; int ok = g_map2 && g_unmap2;
+        uint32_t probed = 0;
+        for (int use = 0; ok && use < VKN_PU_N; use++) { const int t = g_type[use]; if (t < 0 || (probed >> t & 1)) continue; probed |= 1u << t; if (placed_probe(d, (uint32_t)t, why, sizeof why)) ok = 0; }
+        g_placed = ok;
+        if (ok) vkn_logf("pool memory: placed mappings on (types %#x probed: a mapping covers exactly the allocation's pages): pools can go where their owner's allocator put them", probed);
+        else vkn_logf(RED "pool memory: placed mappings OFF: %s; pools are mapped anywhere (as before)", why);
+    }
     pthread_mutex_lock(&g_mu); g_bits = bits; g_inited = 1; pthread_mutex_unlock(&g_mu);
     return any ? 0 : -1;
 }
@@ -254,6 +321,47 @@ vkn_pool *vkn_pool_create(uint64_t size, uint64_t align, int use, uint64_t tag, 
     pthread_mutex_unlock(&g_mu);
     return p;
 }
+vkn_pool *vkn_pool_create_placed(uint64_t size, uint64_t align, int use, uint64_t tag, vkn_pool_take_fn take, vkn_pool_give_fn give, void *ctx, const char **why) {
+    const vkn_dev *d = vkn_device(); const char *w = NULL; *why = NULL;
+    if (!d) { *why = "no device"; return NULL; }
+    if (!g_placed || !take || !give) { *why = "placed mappings off"; return NULL; }
+    if (use < 0 || use >= VKN_PU_N || g_type[use] < 0) { *why = "no memory type for this use"; return NULL; }
+    if (!size) { *why = "size 0"; return NULL; }
+    const uint64_t pg = g_page, sz = up(size, pg); const uint32_t t = (uint32_t)g_type[use];
+    pthread_mutex_lock(&g_mu);
+    const int full = g_allocs >= g_max_allocs; if (!full) g_allocs++;
+    pthread_mutex_unlock(&g_mu);
+    if (full) { pthread_mutex_lock(&g_mu); g_st.refused++; g_st.place_refused++; pthread_mutex_unlock(&g_mu); *why = "allocation count limit"; return NULL; }
+    vkn_pool *p = (vkn_pool *)calloc(1, sizeof *p);
+    VkBuffer b = VK_NULL_HANDLE; VkDeviceMemory m = VK_NULL_HANDLE; void *at = NULL; uint64_t room = 0; int touched = 0;
+    const VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = sz, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                                   .usage = k_usage | (g_devaddr ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0)};
+    VkMemoryRequirements mr = {0};
+    if (!p) w = "no memory";
+    else if (vkCreateBuffer(d->dev, &bi, NULL, &b) != VK_SUCCESS) { b = VK_NULL_HANDLE; w = "buffer creation failed"; }
+    if (!w) { vkGetBufferMemoryRequirements(d->dev, b, &mr); if (!(mr.memoryTypeBits >> t & 1)) w = "memory type not allowed for this buffer"; }
+    if (!w) { room = up(mr.size, pg); at = take(ctx, room, align); if (!at) w = "the owner gave no address"; else if ((uintptr_t)at & (pg - 1)) w = "the owner's address is not page aligned"; }
+    if (!w && g_addr_limit && (uint64_t)(uintptr_t)at + room > g_addr_limit) w = "the owner's address is above the address limit (2^40)";
+    const VkMemoryAllocateFlagsInfo fi = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+    const VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = g_devaddr ? &fi : NULL, .allocationSize = mr.size, .memoryTypeIndex = t};
+    if (!w && vkAllocateMemory(d->dev, &ai, NULL, &m) != VK_SUCCESS) { m = VK_NULL_HANDLE; w = "allocation failed (out of device memory?)"; }
+    if (!w && vkBindBufferMemory(d->dev, b, m, 0) != VK_SUCCESS) w = "bind failed";
+    if (!w) { touched = 1; if (map_placed(d, m, at)) w = "placed map failed"; }   // a failed MAP_FIXED may have dropped the owner's pages too
+    if (w) {
+        if (touched) unplace(d, m, at, room);
+        destroy_mem(d, b, m); free(p);
+        if (at) give(ctx, at);   // the owner's room goes back whatever went wrong
+        pthread_mutex_lock(&g_mu); g_allocs--; g_st.refused++; g_st.place_refused++; pthread_mutex_unlock(&g_mu);
+        *why = w; return NULL;
+    }
+    p->cpu = (uint8_t *)at; p->size = sz; p->buf = b; p->buf_off = 0; p->mem = m; p->mem_off = 0; p->mtype = t;
+    p->use = (uint8_t)use; p->coherent = (uint8_t)g_coh[use]; p->tag = tag; p->alloc = mr.size; p->map_base = at; p->placed = 1; p->room = room;
+    pthread_mutex_lock(&g_mu);
+    if (live_add(p)) { g_allocs--; g_st.refused++; g_st.place_refused++; pthread_mutex_unlock(&g_mu); unplace(d, m, at, room); destroy_mem(d, b, m); free(p); give(ctx, at); *why = "pool table full"; return NULL; }
+    g_st.created++; g_st.live[use]++; g_st.bytes[use] += sz; g_st.placed++; g_st.placed_live++;
+    pthread_mutex_unlock(&g_mu);
+    return p;
+}
 vkn_pool *vkn_pool_wrap(void *cpu, uint64_t size, uint64_t tag) {
     if (!cpu || !size) return NULL;
     vkn_pool *p = (vkn_pool *)calloc(1, sizeof *p); if (!p) return NULL;
@@ -274,6 +382,8 @@ void vkn_pool_release(vkn_pool *p) {
     publish();
     p->released = 1; p->release_ns = vkn_now_ns(); p->next = g_pending; g_pending = p;
     g_st.released++;
+    // [pool fix 2] a placed pool's mapping goes now (its owner hands the address back right after this call), the memory after the grace
+    if (p->placed == 1) { const vkn_dev *d = vkn_device(); if (d) unplace(d, p->mem, p->cpu, p->room); p->placed = 2; g_st.unplaced++; g_st.placed_live--; }
     if (p->wrapped) { g_st.wrapped--; g_st.wrapped_bytes -= p->size; } else { g_st.live[p->use]--; g_st.bytes[p->use] -= p->size; }
     pthread_mutex_unlock(&g_mu);
     vkn_pool_collect(0);
@@ -366,6 +476,7 @@ void vkn_pool_stats_get(vkn_pool_stats *s) {
     memcpy(s->live, g_st.live, sizeof s->live); memcpy(s->bytes, g_st.bytes, sizeof s->bytes);
     s->wrapped = g_st.wrapped; s->wrapped_bytes = g_st.wrapped_bytes; s->created = g_st.created; s->refused = g_st.refused; s->released = g_st.released;
     s->freed = g_st.freed; s->borrows = g_st.borrows; s->unborrows = g_st.unborrows; s->borrowed_live = g_st.borrowed_live; s->allocs = g_allocs;
+    s->placed = g_st.placed; s->placed_live = g_st.placed_live; s->unplaced = g_st.unplaced; s->place_refused = g_st.place_refused;   // [pool fix 2]
     for (vkn_pool *p = g_pending; p; p = p->next) s->pending++;
     pthread_mutex_unlock(&g_mu);
 #define LD(f) s->f = __atomic_load_n(&g_st.f, __ATOMIC_RELAXED)   // the lock-free ones

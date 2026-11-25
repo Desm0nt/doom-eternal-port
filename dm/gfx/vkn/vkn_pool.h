@@ -43,6 +43,8 @@ typedef struct vkn_pool_cfg {
     uint32_t max_allocs; // allocations route B may hold (0 = half of maxMemoryAllocationCount)
     int device_address;  // the device enabled bufferDeviceAddress (another renderer may take device addresses of buffers over pool
                          // memory): allocations get VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, the pool buffers SHADER_DEVICE_ADDRESS usage
+    int placed;          // [pool fix 2] the device enabled VK_EXT_map_memory_placed with memoryUnmapReserve (vkn_pool_create_placed); init probes that
+                         // a placed mapping covers exactly the allocation's pages (else placed creation stays off, logged)
 } vkn_pool_cfg;
 // After vkn_device() exists, once (install time). 0 = at least one use has a type; one log line per use.
 int vkn_pool_init(const vkn_pool_cfg *cfg);
@@ -55,13 +57,22 @@ typedef struct vkn_pool {
     VkBuffer buf; uint64_t buf_off;        // GPU address of byte k = (buf, buf_off + k); VK_NULL_HANDLE for a wrapped pool
     VkDeviceMemory mem; uint64_t mem_off;  // byte k lies at mem_off + k of mem
     uint32_t mtype, slot;                  // memory type; table slot (index | generation << 16, never 0)
-    uint8_t use, coherent, wrapped;
+    uint8_t use, coherent, wrapped, placed;   // placed: 1 mapped at the owner's address (vkn_pool_create_placed), 2 that mapping taken away (released)
     uint64_t tag;                          // the owner's key (engine pool number)
     // private
-    uint64_t alloc, release_ns; void *map_base; int refs, released; struct vkn_pool *next;
+    uint64_t alloc, release_ns, room; void *map_base; int refs, released; struct vkn_pool *next;   // room: placed bytes under cpu
 } vkn_pool;
 // size / align rounded up to the host page (align then to a power of two). NULL = refused (*why says why; no Vulkan object left).
 vkn_pool *vkn_pool_create(uint64_t size, uint64_t align, int use, uint64_t tag, const char **why);
+// [pool fix 2] The same, mapped at an address the OWNER chooses (VK_EXT_map_memory_placed): take(ctx, bytes, align) returns page-aligned room of
+// `bytes` (the allocation's pages, page-rounded) where the mapping goes (MAP_FIXED over it), give(ctx, at) gets it back when creation fails.
+// p->placed = 1, p->room = bytes. Releasing such a pool (vkn_pool_release) takes the mapping away at once (the pages under `at` become private
+// anonymous read / write zero pages again, race-free through VK_MEMORY_UNMAP_RESERVE_BIT_EXT) while the memory itself goes after the grace, so
+// the owner may hand `at` back to whoever gave it right after the release. NULL = refused (*why; nothing taken is kept, give() was called).
+typedef void *(*vkn_pool_take_fn)(void *ctx, uint64_t bytes, uint64_t align);
+typedef void (*vkn_pool_give_fn)(void *ctx, void *at);
+vkn_pool *vkn_pool_create_placed(uint64_t size, uint64_t align, int use, uint64_t tag, vkn_pool_take_fn take, vkn_pool_give_fn give, void *ctx, const char **why);
+int vkn_pool_placed_on(void);   // init found placed mappings usable
 // Foreign host memory (the engine's own storage) registered for lookups and as a page-map target; no GPU buffer.
 vkn_pool *vkn_pool_wrap(void *cpu, uint64_t size, uint64_t tag);
 // The owner is done: lookups miss at once; the memory goes once VKN_POOL_GRACE_MS passed and no borrower holds it (vkn_pool_collect).
@@ -85,6 +96,7 @@ typedef struct vkn_pool_stats {
     uint64_t live[VKN_PU_N], bytes[VKN_PU_N], wrapped, wrapped_bytes;
     uint64_t created, refused, released, freed, pending, borrows, unborrows, borrowed_live;
     uint64_t flush_calls, flushes, allocs;
+    uint64_t placed, placed_live, unplaced, place_refused;   // [pool fix 2] placed pools made / live / mappings taken away at release / placed creations refused
     uint64_t vpools, vmap_calls, vpages_mapped, vpages_unmapped, vpages_live, vmap_refused, vresolve_one, vresolve_split, vresolve_unmapped, vresolve_stale;
 } vkn_pool_stats;
 void vkn_pool_stats_get(vkn_pool_stats *s);

@@ -8,6 +8,11 @@
 //   vpool    the page map: map / resolve one piece / split / unmapped runs / unmap / bounds and alignment refusals / a dead physical
 //            pool (refused; stale when it dies mapped) / a 64 GB pool mapped at its end;
 //   threads  creators + releasers + lock-free readers + page-map writers and readers at once (TSan build).
+//   placed   [pool fix 2] pools at the owner's address (VK_EXT_map_memory_placed): off without the extension / when the owner says no /
+//            when the probe finds a mapping longer than the allocation's pages; placement over the owner's pages (neighbours untouched),
+//            lookups / borrow there, release takes the mapping away at once (private zero pages back) and frees the memory after the grace
+//            without touching the owner's pages; refusals (no address, unaligned address, allocation failure, address limit) give the
+//            address back and leave the owner's bytes as they were.
 // Ends with "vkn_pool_test: N checks passed" (exit 0). Build + run: tests/vkn_host_test.sh.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -357,6 +362,73 @@ static void test_threads(void) {
     vkn_pool_stats st; vkn_pool_stats_get(&st); CHECK_EQ(st.borrowed_live, 0); CHECK_EQ(st.pending, 0);
 }
 
+// ================================================================================================================ placed (pool fix 2)
+static uint8_t *g_arena; static int g_takes, g_gives; static uint64_t g_take_bytes, g_take_align; static uintptr_t g_take_at;
+static void *t_take(void *ctx, uint64_t bytes, uint64_t align) { (void)ctx; g_takes++; g_take_bytes = bytes; g_take_align = align; return (void *)g_take_at; }
+static void t_give(void *ctx, void *at) { (void)ctx; g_gives++; CHECK(at == (void *)g_take_at); }
+static void test_placed(void) {
+    const char *why = NULL; vkn_pool_cfg c = cfg_of(VKN_FAM_ADRENO, 0); vkn_pool_stats st;
+    vkn_pool_set_grace_ms(0);
+    // the device has no extension (no entry points): off, a reason, nothing taken
+    c.placed = 1; CHECK_EQ(vkn_pool_init(&c), 0); CHECK_EQ(vkn_pool_placed_on(), 0);
+    CHECK(vkn_pool_create_placed(8192, 4096, VKN_PU_STREAM, 1, t_take, t_give, NULL, &why) == NULL && why && strstr(why, "off")); CHECK_EQ(g_takes, 0);
+    // a "driver" mapping more than the allocation's pages: the probe refuses (nothing left behind)
+    const uint64_t mem0 = mk_live(MK_MEMORY), buf0 = mk_live(MK_BUFFER);
+    mk_placed_ext = 1; mk_placed_extra = 65536; CHECK_EQ(vkn_pool_init(&c), 0); CHECK_EQ(vkn_pool_placed_on(), 0);
+    CHECK_EQ(mk_live(MK_MEMORY), mem0); CHECK_EQ(mk_live(MK_BUFFER), buf0);
+    mk_placed_extra = 0; c.placed = 0; CHECK_EQ(vkn_pool_init(&c), 0); CHECK_EQ(vkn_pool_placed_on(), 0);   // the owner says no
+    c.placed = 1; CHECK_EQ(vkn_pool_init(&c), 0); CHECK_EQ(vkn_pool_placed_on(), 1);
+    CHECK_EQ(mk_live(MK_MEMORY), mem0); CHECK_EQ(mk_live(MK_BUFFER), buf0); CHECK(mk_placed_maps >= 7); CHECK_EQ(mk_placed_unmaps, mk_placed_maps);
+    // the owner's memory: 64 pages with a pattern; the pool goes 3 pages in
+#ifdef MAP_32BIT   // below 2^40 (the limit the pools keep), as the mock's memory
+    g_arena = (uint8_t *)mmap(NULL, 64 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+#else
+    g_arena = (uint8_t *)mmap(NULL, 64 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#endif
+    CHECK(g_arena != MAP_FAILED); if (g_arena == MAP_FAILED) return;
+    memset(g_arena, 0x5a, 64 * 4096); g_take_at = (uintptr_t)g_arena + 3 * 4096;
+    vkn_pool *p = vkn_pool_create_placed(10000, 4096, VKN_PU_STREAM, 11, t_take, t_give, NULL, &why);
+    CHECK(p && !why); if (!p) { printf("placed: refused: %s\n", why ? why : "-"); return; }
+    CHECK(p->cpu == g_arena + 3 * 4096); CHECK_EQ(p->size, 12288); CHECK_EQ(p->placed, 1); CHECK_EQ(p->room, 12288); CHECK_EQ(g_take_bytes, 12288); CHECK_EQ(g_take_align, 4096);
+    CHECK_EQ(p->tag, 11); CHECK(p->buf && p->mem && !p->wrapped); CHECK_EQ(p->mem_off, 0); CHECK_EQ(p->buf_off, 0); CHECK_EQ(g_gives, 0);
+    CHECK_EQ(p->cpu[0], 0); CHECK_EQ(p->cpu[12287], 0);                     // our (zeroed) memory under the owner's address
+    CHECK_EQ(g_arena[3 * 4096 - 1], 0x5a); CHECK_EQ(g_arena[6 * 4096], 0x5a);   // neighbours untouched
+    p->cpu[5] = 7; p->cpu[12287] = 8;
+    CHECK(vkn_pool_find(p->cpu + 100, 1) == p); CHECK(vkn_pool_find(p->cpu, 12288) == p); CHECK(vkn_pool_find(p->cpu + 12288, 1) == NULL);
+    VkBuffer b; uint64_t off; CHECK_EQ(vkn_pool_resolve(p->cpu + 64, 64, &b, &off), 0); CHECK(b == p->buf); CHECK_EQ(off, 64);
+    VkDeviceMemory mem; uint64_t mo; uint32_t mt; CHECK_EQ(vkn_pool_borrow(p->cpu + 4096, 16, &mem, &mo, &mt), 1); CHECK(mem == p->mem); CHECK_EQ(mo, 4096); vkn_pool_unborrow(mem);
+    vkn_pool_stats_get(&st); CHECK_EQ(st.placed_live, 1); CHECK_EQ(st.placed, 1);
+    // release: the mapping goes at once (private zero pages back under the address), the memory after the grace, the owner's pages untouched
+    vkn_pool_set_grace_ms(60000);
+    uint8_t *pc = p->cpu; vkn_pool_release(p);
+    CHECK(vkn_pool_find(pc, 1) == NULL); CHECK_EQ(pc[5], 0); CHECK_EQ(pc[12287], 0); pc[5] = 9; CHECK_EQ(pc[5], 9);
+    CHECK_EQ(g_arena[3 * 4096 - 1], 0x5a); CHECK_EQ(g_arena[6 * 4096], 0x5a);
+    vkn_pool_collect(0); CHECK_EQ(mk_live(MK_MEMORY), mem0 + 1);
+    vkn_pool_collect(1); CHECK_EQ(mk_live(MK_MEMORY), mem0); CHECK_EQ(mk_live(MK_BUFFER), buf0);
+    CHECK_EQ(pc[5], 9); CHECK_EQ(g_arena[6 * 4096], 0x5a);                  // freeing the memory left the owner's pages alone
+    vkn_pool_stats_get(&st); CHECK_EQ(st.placed_live, 0); CHECK_EQ(st.unplaced, 1);
+    vkn_pool_set_grace_ms(0);
+    // a 64 KB alignment is passed to the owner; a released pool's address can carry the next pool
+    vkn_pool *q = vkn_pool_create_placed(65536, 65536, VKN_PU_READBACK, 12, t_take, t_give, NULL, &why);
+    CHECK(q && q->cpu == pc && q->room == 65536); CHECK_EQ(g_take_align, 65536); CHECK_EQ(q->cpu[5], 0);
+    if (q) { vkn_pool_release(q); vkn_pool_collect(0); }
+    // refusals give the address back and leave the owner's bytes alone
+    memset(g_arena, 0x5a, 64 * 4096); const int gives0 = g_gives;
+    g_take_at = 0; CHECK(vkn_pool_create_placed(8192, 4096, VKN_PU_STREAM, 13, t_take, t_give, NULL, &why) == NULL && strstr(why, "no address")); CHECK_EQ(g_gives, gives0);
+    g_take_at = (uintptr_t)g_arena + 100; CHECK(vkn_pool_create_placed(8192, 4096, VKN_PU_STREAM, 13, t_take, t_give, NULL, &why) == NULL && strstr(why, "not page aligned")); CHECK_EQ(g_gives, gives0 + 1);
+    g_take_at = (uintptr_t)g_arena + 8 * 4096; mk_fail_alloc = 1;
+    CHECK(vkn_pool_create_placed(8192, 4096, VKN_PU_STREAM, 13, t_take, t_give, NULL, &why) == NULL && strstr(why, "allocation failed")); CHECK_EQ(g_gives, gives0 + 2);
+    CHECK_EQ(g_arena[8 * 4096], 0x5a); CHECK_EQ(g_arena[9 * 4096 + 4095], 0x5a);
+    c.addr_bits = 16; CHECK_EQ(vkn_pool_init(&c), 0); CHECK_EQ(vkn_pool_placed_on(), 1);
+    CHECK(vkn_pool_create_placed(8192, 4096, VKN_PU_STREAM, 13, t_take, t_give, NULL, &why) == NULL && strstr(why, "address limit")); CHECK_EQ(g_gives, gives0 + 3);
+    CHECK_EQ(g_arena[8 * 4096], 0x5a);
+    c.addr_bits = 40; CHECK_EQ(vkn_pool_init(&c), 0);
+    CHECK_EQ(mk_live(MK_MEMORY), mem0); CHECK_EQ(mk_live(MK_BUFFER), buf0); CHECK_EQ(vkn_pool_count(), 0);
+    vkn_pool_stats_get(&st); CHECK(st.place_refused >= 4);
+    munmap(g_arena, 64 * 4096); mk_placed_ext = 0;
+    c.placed = 0; CHECK_EQ(vkn_pool_init(&c), 0);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     vkn_set_mode(VKN_ALONGSIDE);
@@ -366,6 +438,7 @@ int main(void) {
     test_flush();
     test_vpool();
     test_threads();
+    test_placed();   // [pool fix 2]
     vkn_pool_collect(1);
     vkn_retire_all();
     CHECK_EQ(mk_errors, 0);

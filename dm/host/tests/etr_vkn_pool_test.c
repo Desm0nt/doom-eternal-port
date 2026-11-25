@@ -54,16 +54,25 @@ static uint8_t *B;
 // ---- the engine's allocator: aligned blocks, every free checked against what it handed out ----
 enum { MAXBLK = 1 << 14 };
 static void *g_blk[MAXBLK]; static int g_nblk, g_foreign_frees, g_engine_frees;
+// [pool fix 2] run_placed: the storage (tag 0xbb, w5 0) comes from a low bump arena (below 2^40, as the guest alias region), like the game's
+static uint8_t *g_low; static uint64_t g_low_used; static int g_low_on; enum { LOW_BYTES = 64 << 20 };
 static void *fake_alloc(void *self, uint64_t size, uint32_t tag, uint32_t z, uint32_t align, int32_t w5) {
     (void)self; (void)tag; (void)z; (void)w5;
-    void *p = aligned_alloc(align < 16 ? 16 : align, (size + 4095) & ~4095ull);
+    void *p;
+    if (g_low_on && w5 == 0 && tag == 0xbb) {
+        const uint64_t al = align < 4096 ? 4096 : align, at = (g_low_used + al - 1) & ~(al - 1), n = (size + 4095) & ~4095ull;
+        p = at + n <= LOW_BYTES ? g_low + at : NULL; if (p) { g_low_used = at + n; memset(p, 0x5a, (size_t)n); }   // the engine's pages: not zero
+        if (p) for (int i = 0; i < MAXBLK; i++) if (!g_blk[i]) { g_blk[i] = p; g_nblk++; break; }
+        return p;
+    }
+    p = aligned_alloc(align < 16 ? 16 : align, (size + 4095) & ~4095ull);
     if (p) { memset(p, 0, (size + 4095) & ~4095ull); for (int i = 0; i < MAXBLK; i++) if (!g_blk[i]) { g_blk[i] = p; g_nblk++; break; } }
     return p;
 }
 static void fake_free(void *self, void *p, uint32_t w2) {
     (void)self; (void)w2;
     if (!p) return;
-    for (int i = 0; i < MAXBLK; i++) if (g_blk[i] == p) { g_blk[i] = NULL; g_nblk--; g_engine_frees++; free(p); return; }
+    for (int i = 0; i < MAXBLK; i++) if (g_blk[i] == p) { g_blk[i] = NULL; g_nblk--; g_engine_frees++; if (!(g_low && (uint8_t *)p >= g_low && (uint8_t *)p < g_low + LOW_BYTES)) free(p); return; }
     g_foreign_frees++;   // the engine freeing a pointer it never allocated: the bug the hook prevents
 }
 static void *g_vtbl[16]; static void *g_alloc_obj[2];
@@ -267,6 +276,58 @@ static void mali_types(void) {   // a set without a cached + coherent type (Mali
     mk_mem_fl[2] = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
     setenv("DM_GFX_SIM_GPU", "mali", 1);
 }
+// [pool fix 2] DM_VK_NATIVE_POOL_PLACE (default 1) on a device with VK_EXT_map_memory_placed (the mock's): a pool we take sits at the address the
+// engine's allocator gave its storage; the storage free takes our mapping away and hands the address to the engine's free; =0 the old placement
+int dm_vk_map_placed;
+static void run_placed(void) {
+    setenv("DM_VK_NATIVE", "2", 1); unsetenv("DM_VK_NATIVE_POOL"); unsetenv("DM_VK_NATIVE_POOL_TYPES"); unsetenv("DM_VK_NATIVE_POOL_PLACE");
+    dm_vk_map_placed = 1; mk_placed_ext = 1;
+#ifdef MAP_32BIT
+    g_low = mmap(NULL, LOW_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+#else
+    g_low = mmap(NULL, LOW_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#endif
+    CHECK(g_low != MAP_FAILED); if (g_low == MAP_FAILED) return;
+    g_low_on = 1;
+    fake_main(1); boot();
+    CHECK(etr_vkn_pool_level() == 1);
+    const int blk0 = g_nblk, ef0 = g_engine_frees;
+    const uint32_t id = etr_vkn_pool_create_hook(0x100001, 0x1000, 2);
+    fpool *o = obj_of(id); vkn_pool *vp = etr_vkn_pool_by_id(id);
+    CHECK(o && vp && vp->placed == 1 && !vp->wrapped); if (!o || !vp) return;
+    CHECK(o->mem == vp->cpu && o->size == 0x101000 && o->flags == 0x22);
+    CHECK(vp->cpu >= g_low && vp->cpu < g_low + LOW_BYTES);   // the engine's storage address (its low arena)
+    CHECK(g_nblk == blk0 + 2);                                                     // the engine allocated the storage AND the object, as 0x338cefc
+    CHECK(o->mem[0] == 0 && o->mem[0x100fff] == 0);                                // our memory, not the engine's 0x5a pages
+    CHECK(vp->cpu + 0x101000 == g_low + g_low_used);                                // the storage block ends where the pool does
+    o->mem[1] = 3; CHECK(vkn_pool_find(o->mem + 0x1000, 16) == vp);
+    VkDeviceMemory mem; uint64_t mo; uint32_t mt; CHECK(vkn_pool_borrow(o->mem + 0x2000, 64, &mem, &mo, &mt) == 1 && mo == 0x2000); vkn_pool_unborrow(mem);
+    // a second one right after it
+    const uint32_t id2 = etr_vkn_pool_create_hook(0x3000, 0, 2); vkn_pool *vp2 = etr_vkn_pool_by_id(id2);
+    CHECK(vp2 && vp2->placed == 1 && vp2->cpu == vp->cpu + 0x101000);
+    // destroy: Finalize, the object, then the storage free: our mapping goes (zero private pages back), the engine frees its own storage
+    uint8_t *st = o->mem;
+    destroy(id, 0);
+    CHECK(g_foreign_frees == 0); CHECK(g_engine_frees == ef0 + 2);                // the object and the storage, both the engine's
+    CHECK(etr_vkn_pool_by_id(id) == NULL && vkn_pool_find(st, 1) == NULL);
+    CHECK(st[1] == 0); st[1] = 7; CHECK(st[1] == 7);                               // writable private pages, not ours any more
+    CHECK(vp2->cpu[0] == 0);                                                       // the neighbour still ours
+    destroy(id2, 0); CHECK(g_engine_frees == ef0 + 4);
+    vkn_pool_collect(1);
+    CHECK(st[1] == 7);                                                             // freeing our memory did not touch the engine's pages
+    etr_vkn_pool_census();
+    CHECK(mk_errors == 0);
+}
+static void run_placed_off(void) {   // DM_VK_NATIVE_POOL_PLACE=0: the old placement (our memory anywhere, the engine allocates only the object)
+    setenv("DM_VK_NATIVE", "2", 1); unsetenv("DM_VK_NATIVE_POOL"); unsetenv("DM_VK_NATIVE_POOL_TYPES"); setenv("DM_VK_NATIVE_POOL_PLACE", "0", 1);
+    dm_vk_map_placed = 1; mk_placed_ext = 1;
+    fake_main(1); boot();
+    const int blk0 = g_nblk;
+    const uint32_t id = etr_vkn_pool_create_hook(0x2000, 0, 2); vkn_pool *vp = etr_vkn_pool_by_id(id);
+    CHECK(vp && vp->placed == 0 && !vp->wrapped); CHECK(g_nblk == blk0 + 1);
+    destroy(id, 0); CHECK(g_foreign_frees == 0);
+    CHECK(mk_errors == 0);
+}
 static void run_wc(void) {   // =2 on such a set: nothing shared, nothing patched, the wrappers still in
     mali_types(); setenv("DM_VK_NATIVE", "2", 1); unsetenv("DM_VK_NATIVE_POOL"); unsetenv("DM_VK_NATIVE_POOL_TYPES"); unsetenv("DM_VK_NATIVE_POOL_SHARE");
     fake_main(1); boot();
@@ -348,6 +409,12 @@ int main(void) {
     CHECK(strstr(out, "types taken 0") != NULL);
     CHECK(run(run_wc_share, "run_wc_share", out, sizeof out) == 0);
     CHECK(count(out, "DM_VK_NATIVE_POOL_SHARE=1") >= 3 && strstr(out, "types 0x7 in Vulkan memory") != NULL);
+    CHECK(run(run_placed, "run_placed", out, sizeof out) == 0);   // [pool fix 2]
+    CHECK(strstr(out, "DM_VK_NATIVE_POOL_PLACE=1: pools we take go at the address the engine's allocator gives them") != NULL);
+    CHECK(strstr(out, "placed mappings on") != NULL); CHECK(strstr(out, "at the engine's address") != NULL);
+    CHECK(strstr(out, "at the engine's address 2 (live 0, given back 2, refused 0, room != size 0)") != NULL);
+    CHECK(run(run_placed_off, "run_placed_off", out, sizeof out) == 0); CHECK(strstr(out, "DM_VK_NATIVE_POOL_PLACE=0: off: our memory mapped anywhere") != NULL);
+    CHECK(strstr(out, "MISMATCH") == NULL);
     CHECK(run(run_off, "run_off", out, sizeof out) == 0); CHECK(strstr(out, "DM_VK_NATIVE_POOL=0: route B pools off") != NULL);
     CHECK(run(run_junk, "run_junk", out, sizeof out) == 0); CHECK(strstr(out, RED "[vkn] DM_VK_NATIVE_POOL=yes") != NULL);
     CHECK(run(run_build, "run_build", out, sizeof out) == 0); CHECK(strstr(out, "not the expected build, nothing patched") != NULL);

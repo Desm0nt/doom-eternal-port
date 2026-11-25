@@ -111,6 +111,7 @@ typedef struct mk_obj {
     int qocclusion; uint32_t *qocc; uint8_t *qst;
     uint16_t *dpx;                                                // [stage 5.1 A5] D16 image: the depth model's texels (mk_depth_on)
     uint64_t mmap_len;                                            // [ETERNAL pool] memory: cpu is an mmap of this length
+    int placed;                                                   // [pool fix 2] memory: cpu was moved to a placed address (vkMapMemory2KHR)
 } mk_obj;
 
 static pthread_mutex_t mk_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -833,8 +834,45 @@ static void VKAPI_CALL mk_end_cond(VkCommandBuffer cb) {
     if (!mk_cond_on) mk_err("vkCmdEndConditionalRenderingEXT: not active");
     mk_cond_on = 0; pthread_mutex_unlock(&mk_mu);
 }
+// [pool fix 2] VK_KHR_map_memory2 + VK_EXT_map_memory_placed (mk_placed_ext = 1: vkGetDeviceProcAddr hands both out). A placed map moves the
+// memory's host backing to the address (mremap: MAP_FIXED semantics, whatever was there is gone; the bound buffers follow); mk_placed_extra =
+// bytes the "driver" maps beyond the page-rounded size (a kernel rounding allocations up: the pool's probe must refuse). Unmap with
+// VK_MEMORY_UNMAP_RESERVE_BIT_EXT moves the backing away and leaves PROT_NONE behind; vkFreeMemory of a placed mapping unmaps it there
+// (Turnip: munmap(bo->map)).
+static int mk_placed_ext MK_U; static uint64_t mk_placed_extra MK_U, mk_placed_maps MK_U, mk_placed_unmaps MK_U;
+static void mk_rebind_cpu(uint64_t m, void *cpu) { for (uint32_t i = 0; i < mk_nobj; i++) { mk_obj *b = mk_obj_tab[i]; if (b->kind == MK_BUFFER && b->live && b->bound == m) b->cpu = cpu; } }
+static VkResult VKAPI_CALL mk_map2(VkDevice d, const VkMemoryMapInfoKHR *mi, void **pp) {
+    (void)d; pthread_mutex_lock(&mk_mu); const uint64_t h = (uint64_t)(uintptr_t)mi->memory; mk_obj *om = mk_find(h, MK_MEMORY); VkResult r = VK_SUCCESS; *pp = NULL;
+    void *at = NULL; typedef struct { VkStructureType t; const void *n; void *a; } placed_info;
+    for (const VkBaseInStructure *s = (const VkBaseInStructure *)mi->pNext; s; s = s->pNext) if ((int)s->sType == 1000272002) at = ((const placed_info *)s)->a;
+    if (!om || !om->cpu || om->mapped || !om->mmap_len) { mk_err("vkMapMemory2KHR: bad arguments"); r = VK_ERROR_MEMORY_MAP_FAILED; }
+    else if (!(mi->flags & 1)) { om->mapped = 1; *pp = (uint8_t *)om->cpu + mi->offset; }
+    else if (!at || mi->offset || mi->size != VK_WHOLE_SIZE || ((uintptr_t)at & 4095)) { mk_err("vkMapMemory2KHR: bad placed map"); r = VK_ERROR_MEMORY_MAP_FAILED; }
+    else {
+        if (mk_placed_extra) { void *g = mremap(om->cpu, (size_t)om->mmap_len, (size_t)(om->mmap_len + mk_placed_extra), MREMAP_MAYMOVE);
+                               if (g == MAP_FAILED) r = VK_ERROR_MEMORY_MAP_FAILED; else { om->cpu = g; om->mmap_len += mk_placed_extra; mk_rebind_cpu(h, g); } }
+        void *p = r ? MAP_FAILED : mremap(om->cpu, (size_t)om->mmap_len, (size_t)om->mmap_len, MREMAP_MAYMOVE | MREMAP_FIXED, at);
+        if (p != at) { mk_err("vkMapMemory2KHR: placed mremap failed"); r = VK_ERROR_MEMORY_MAP_FAILED; }
+        else { om->cpu = at; om->mapped = 1; om->placed = 1; mk_rebind_cpu(h, at); mk_placed_maps++; *pp = at; }
+    }
+    pthread_mutex_unlock(&mk_mu); return r;
+}
+static VkResult VKAPI_CALL mk_unmap2(VkDevice d, const VkMemoryUnmapInfoKHR *ui) {
+    (void)d; pthread_mutex_lock(&mk_mu); const uint64_t h = (uint64_t)(uintptr_t)ui->memory; mk_obj *om = mk_find(h, MK_MEMORY); VkResult r = VK_SUCCESS;
+    if (!om || !om->mapped) { mk_err("vkUnmapMemory2KHR: not mapped"); r = VK_ERROR_MEMORY_MAP_FAILED; }
+    else if (om->placed) {
+        void *dst = mmap(NULL, (size_t)om->mmap_len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void *p = dst == MAP_FAILED ? MAP_FAILED : mremap(om->cpu, (size_t)om->mmap_len, (size_t)om->mmap_len, MREMAP_MAYMOVE | MREMAP_FIXED, dst);
+        if (p != dst) { mk_err("vkUnmapMemory2KHR: mremap failed"); r = VK_ERROR_MEMORY_MAP_FAILED; }
+        else { if (ui->flags & 1) mmap(om->cpu, (size_t)om->mmap_len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+               mk_rebind_cpu(h, dst); om->cpu = dst; om->placed = 0; om->mapped = 0; mk_placed_unmaps++; }
+    } else om->mapped = 0;
+    pthread_mutex_unlock(&mk_mu); return r;
+}
 PFN_vkVoidFunction vkGetDeviceProcAddr(VkDevice d, const char *name) {
     mk_dev_check(d, "vkGetDeviceProcAddr");
+    if (mk_placed_ext && !strcmp(name, "vkMapMemory2KHR")) return (PFN_vkVoidFunction)mk_map2;     // [pool fix 2]
+    if (mk_placed_ext && !strcmp(name, "vkUnmapMemory2KHR")) return (PFN_vkVoidFunction)mk_unmap2;
     if (mk_cond_ext && !strcmp(name, "vkCmdBeginConditionalRenderingEXT")) return (PFN_vkVoidFunction)mk_begin_cond;
     if (mk_cond_ext && !strcmp(name, "vkCmdEndConditionalRenderingEXT")) return (PFN_vkVoidFunction)mk_end_cond;
     return NULL;
