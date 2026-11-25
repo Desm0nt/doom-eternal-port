@@ -15,7 +15,7 @@ cp -r "$WT/dm/host" $B/src/dm/; cp -r "$WT/dm/gfx/vkn" $B/src/dm/gfx/; cp -r "$W
 mkdir -p $B/src/dm/gfx/nvn $B/src/dm/gfx/vulkan/engine; cp -r "$WT/dm/gfx/nvn/include" "$WT"/dm/gfx/nvn/nvn_obj.h "$WT"/dm/gfx/nvn/nvn_tex.h "$WT"/dm/gfx/nvn/nvn_tex.c $B/src/dm/gfx/nvn/   # [1.5]
 cp "$WT"/dm/gfx/vulkan/engine/xbg_shader_key.c $B/src/dm/gfx/vulkan/engine/
 cd $B/src
-COMMON="dm/host/hle_etr_vkn.c dm/host/hle_etr_vkn_stack.c dm/host/hle_etr_vkn_cmd.c dm/host/hle_etr_vkn_pool.c dm/host/hle_etr_vkn_tex.c dm/host/hle_etr_vkn_create.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_mt.c dm/gfx/vkn/vkn_pool.c dm/gfx/vkn/vkn_heap.c dm/gfx/nvn/nvn_tex.c dm/gfx/vulkan/engine/xbg_shader_key.c"
+COMMON="dm/host/hle_etr_vkn.c dm/host/hle_etr_vkn_stack.c dm/host/hle_etr_vkn_cmd.c dm/host/hle_etr_vkn_pool.c dm/host/hle_etr_vkn_tex.c dm/host/hle_etr_vkn_create.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_mt.c dm/gfx/vkn/vkn_pool.c dm/gfx/vkn/vkn_heap.c dm/gfx/nvn/nvn_tex.c dm/gfx/vulkan/engine/xbg_shader_key.c dm/host/hle_etr_vkn_rec_ops.c dm/host/hle_etr_vkn_comp.c dm/gfx/vkn/vkn_sync.c"   # [2.5] + rec_ops / comp / sync
 D="-std=gnu11 -D_GNU_SOURCE -DDM_GAME_DOOM=1 -DDM_GAME_ETERNAL=1 -DDM_VKN_CORE=1 -g -O1 -Wall -Wextra -Wno-unused-parameter -I$B/inc -Idm/android/compat/include -Idm/host -Idm/gfx/nvn/include"
 rc=0
 for t in etr_vkn_test etr_vkn_pool_test etr_vkn_tex_test; do
@@ -28,6 +28,19 @@ for v in plain asan tsan; do
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"
     [ $r -ne 0 ] && { rc=1; grep -E "^FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -20; }
 done
+done
+# [2.5] etr_vkn_ops_test.c: package 2.5 (hle_etr_vkn_rec_ops.c, _comp.c, vkn_sync.c) on the mock's command journal + validator; it stubs the
+# entry table of hle_etr_vkn.c and the recorder of package 2.1 itself, so it links its own file list. Plain, ASan and TSan.
+OPS="dm/host/hle_etr_vkn_rec_ops.c dm/host/hle_etr_vkn_comp.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_sync.c dm/gfx/vkn/vkn_pool.c dm/gfx/vkn/vkn_heap.c dm/gfx/vulkan/engine/xbg_shader_key.c"
+t=etr_vkn_ops_test
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $OPS -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; grep -E "^(native|barrier|verify)" $B/out_${t}_$v.txt | tr '
+' ';'; echo
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|failed|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
 done
 echo "etr_vkn_test rc $rc"
 exit $rc

@@ -405,6 +405,32 @@ static int view_in(const void *g, view_t *w) {
     memcpy(w->swz, p->swz, 4);
     return 1;
 }
+// [2.5 25.11] per-id views of the FIRST texture pool for the compute bindings of package 2.5 (hle_etr_vkn_comp.c sources 9 / 10, the
+// bindless arrays 12 / 14 through the heap): the view written to the heap entry, the image's usage, and a registration count (a set cache key).
+enum { IDV_N = 65536 };
+typedef struct { _Atomic(VkImageView) view; _Atomic(vkn_img *) img; _Atomic(const void *) obj; _Atomic uint64_t serial; _Atomic uint32_t usage; _Atomic uint64_t gen; } idview;
+static idview *g_idv; static _Atomic uint64_t g_idv_gen;
+static void idv_note(const void *tp, int id, VkImageView view, vkn_img *img, const void *obj, uint64_t serial) {
+    if (!tp || tp != g_tp[0].tp || id < 0 || id >= IDV_N) return;
+    const VkImageUsageFlags usage = img ? img->d.usage : 0;
+    if (!g_idv && !(g_idv = calloc(IDV_N, sizeof *g_idv))) return;
+    atomic_store_explicit(&g_idv[id].view, view, memory_order_relaxed); atomic_store_explicit(&g_idv[id].img, img, memory_order_relaxed); atomic_store_explicit(&g_idv[id].obj, obj, memory_order_relaxed);
+    atomic_store_explicit(&g_idv[id].serial, serial, memory_order_relaxed); atomic_store_explicit(&g_idv[id].usage, usage, memory_order_relaxed);
+    atomic_store_explicit(&g_idv[id].gen, atomic_fetch_add(&g_idv_gen, 1) + 1, memory_order_release);
+}
+int etr_vkn_tex_id_view(uint32_t id, VkImageView *view, VkImageUsageFlags *usage, uint64_t *gen, vkn_img **img);
+int etr_vkn_tex_id_view(uint32_t id, VkImageView *view, VkImageUsageFlags *usage, uint64_t *gen, vkn_img **img) {
+    if (!g_idv || id >= IDV_N) return 0;
+    const uint64_t g = atomic_load_explicit(&g_idv[id].gen, memory_order_acquire); if (!g) return 0;
+    *view = atomic_load_explicit(&g_idv[id].view, memory_order_relaxed); *usage = atomic_load_explicit(&g_idv[id].usage, memory_order_relaxed); *gen = g; *img = atomic_load_explicit(&g_idv[id].img, memory_order_relaxed);
+    // the texture must still be the one registered (a finalized one's image and views go after the grace): its record, this image
+    const void *o = atomic_load_explicit(&g_idv[id].obj, memory_order_relaxed); const uint64_t sr = atomic_load_explicit(&g_idv[id].serial, memory_order_relaxed);
+    pthread_mutex_lock(&g_tmu); const int i = o ? tr_find(o) : -1; const int alive = i >= 0 && g_tr[i].img == *img && g_tr[i].serial == sr; pthread_mutex_unlock(&g_tmu);
+    if (!alive) { *img = NULL; *view = VK_NULL_HANDLE; return 0; }
+    return *view != VK_NULL_HANDLE;
+}
+void *etr_vkn_tex_heap_any(void);
+void *etr_vkn_tex_heap_any(void) { pthread_mutex_lock(&g_reg_mu); void *h = g_tp[0].h; pthread_mutex_unlock(&g_reg_mu); return h; }
 static void w_treg(const void *tp, int id, const void *t, const void *v) {
     if (o_treg) o_treg(tp, id, t, v);
     atomic_fetch_add_explicit(&c_reg, 1, RLX);
@@ -441,6 +467,7 @@ static void w_treg(const void *tp, int id, const void *t, const void *v) {
     } else atomic_fetch_add_explicit(&c_reg_nopool, 1, RLX);
     const int log = kind == 2 && g_reuse_logged < 24 ? ++g_reuse_logged : 0;
     pthread_mutex_unlock(&g_reg_mu);
+    idv_note(tp, id, view, have ? r.img : NULL, t, have ? r.serial : 0);   // [2.5]
     if (kind == 0) atomic_fetch_add_explicit(&c_reg_new, 1, RLX);
     else if (kind == 1) atomic_fetch_add_explicit(&c_reg_same, 1, RLX);
     else if (kind == 2) {

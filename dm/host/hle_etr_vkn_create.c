@@ -115,6 +115,13 @@ static uint8_t w_spinit(void *sp, const void *mp, ptrdiff_t off, int n) {
     LOG("%s[vkn] create: sampler pool %p of %d entries -> our heap of %u%s%s", h && k < SPOOLS ? "" : RED, sp, n, vkn_heap_cap(h), h ? "" : ": ", h ? "" : why);
     return ok;
 }
+// [2.5 25.11] per-id samplers of the FIRST sampler pool (hle_etr_vkn_comp.c source 9) and its heap (source 13)
+enum { IDS_N = 4096 };
+static _Atomic(VkSampler) g_ids[IDS_N];
+VkSampler etr_vkn_samp_id(uint32_t id);
+VkSampler etr_vkn_samp_id(uint32_t id) { return id < IDS_N ? atomic_load_explicit(&g_ids[id], memory_order_acquire) : VK_NULL_HANDLE; }
+void *etr_vkn_samp_heap_any(void);
+void *etr_vkn_samp_heap_any(void) { pthread_mutex_lock(&g_sp_mu); void *h = g_sp[0].h; pthread_mutex_unlock(&g_sp_mu); return h; }
 static void w_sreg(const void *sp, int id, const void *s) {
     if (o_sreg) o_sreg(sp, id, s);
     atomic_fetch_add_explicit(&c_sreg, 1, RLX);
@@ -123,6 +130,7 @@ static void w_sreg(const void *sp, int id, const void *s) {
     pthread_mutex_lock(&g_sp_mu);
     int k = 0; while (k < SPOOLS && g_sp[k].sp != sp) k++;
     if (k < SPOOLS) { if (id >= 0 && (uint32_t)id + 1 > g_sp[k].hi) g_sp[k].hi = (uint32_t)id + 1; if (id < 0 || vkn_heap_put_sampler(g_sp[k].h, (uint32_t)id, vs)) atomic_fetch_add_explicit(&c_sreg_out, 1, RLX); }
+    if (k == 0 && id >= 0 && id < IDS_N) atomic_store_explicit(&g_ids[id], vs, memory_order_release);   // [2.5]
     else atomic_fetch_add_explicit(&c_sreg_nopool, 1, RLX);
     pthread_mutex_unlock(&g_sp_mu);
 }
