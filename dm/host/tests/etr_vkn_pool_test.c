@@ -10,6 +10,10 @@
 //            storage on; a refused allocation goes back to the original with the same pool number; 300 pools made and destroyed;
 //   verify   DM_VK_NATIVE_POOL=2: no mismatch on an honest HLE; an HLE whose MapVirtual does not copy, a storage freed before Finalize -> red;
 //   mask     DM_VK_NATIVE_POOL_TYPES=0x3: type 2 goes to the original;
+//   [pool fix 25.11] uses: the use of every type by its NVN flags (type 3 0xa2 = stream); tex: =2 + POOL_TYPES=0xf, type 3 ours in
+//            the old zero-copy's kind of memory (host-visible, coherent, cached); wc: =2 on a set without such a type (Mali class):
+//            nothing taken, nothing patched, the wrappers in; wc_share: the same with DM_VK_NATIVE_POOL_SHARE=1: taken (A/B).
+//            (on = =2 default: types 0-2 ours, type 3 the original.)
 //   off      DM_VK_NATIVE_POOL=0 / junk: nothing patched or wrapped; another build's words: nothing patched.
 // Build + run: dm/host/tests/etr_vkn_test.sh (with etr_vkn_test.c).
 #ifndef _GNU_SOURCE
@@ -166,7 +170,8 @@ static void run_on(void) {
     CHECK(g_nblk == 1);   // the engine allocated only the pool object, not the storage
     // the other GPU types ours too; 4 / 5 / 6 the original (wrapped); 7 virtual
     uint32_t t0 = etr_vkn_pool_create_hook(0x1000, 0, 0), t1 = etr_vkn_pool_create_hook(0x40000, 0, 1), t3 = etr_vkn_pool_create_hook(0x100000, 0, 3);
-    CHECK(etr_vkn_pool_by_id(t0) && !etr_vkn_pool_by_id(t0)->wrapped && ((fpool *)obj_of(t1))->flags == 0x24 && !etr_vkn_pool_by_id(t3)->wrapped);
+    CHECK(etr_vkn_pool_by_id(t0) && !etr_vkn_pool_by_id(t0)->wrapped && ((fpool *)obj_of(t1))->flags == 0x24);
+    CHECK(etr_vkn_pool_by_id(t3) && etr_vkn_pool_by_id(t3)->wrapped && ((fpool *)obj_of(t3))->flags == 0xa2);   // [pool fix] =2: type 3 keeps the engine's memory
     uint32_t t4 = etr_vkn_pool_create_hook(0x5000, 0, 4), t5 = etr_vkn_pool_create_hook(0x2000, 0, 5), t6 = etr_vkn_pool_create_hook(0x40000, 0, 6), t6b = etr_vkn_pool_create_hook(0x40000, 0, 6);
     CHECK(etr_vkn_pool_by_id(t4) && etr_vkn_pool_by_id(t4)->wrapped && ((fpool *)obj_of(t4))->size == 0x6000);
     CHECK(etr_vkn_pool_by_id(t5)->wrapped && etr_vkn_pool_by_id(t6)->wrapped && etr_vkn_pool_by_id(t6)->cpu == ((fpool *)obj_of(t6))->mem);
@@ -205,14 +210,14 @@ static void run_on(void) {
     vkn_pool_collect(1);   // (released pools wait out their grace: none left behind before counting)
     const uint64_t mem0 = mk_live(MK_MEMORY);
     uint32_t ids[300];
-    for (int i = 0; i < 300; i++) { ids[i] = etr_vkn_pool_create_hook(0x1000u * (1 + (unsigned)(i % 7)), 0, i % 4); CHECK(etr_vkn_pool_by_id(ids[i]) && !etr_vkn_pool_by_id(ids[i])->wrapped); }
+    for (int i = 0; i < 300; i++) { ids[i] = etr_vkn_pool_create_hook(0x1000u * (1 + (unsigned)(i % 7)), 0, i % 3); CHECK(etr_vkn_pool_by_id(ids[i]) && !etr_vkn_pool_by_id(ids[i])->wrapped); }
     CHECK(mk_live(MK_MEMORY) == mem0 + 300);
     for (int i = 299; i >= 0; i--) destroy(ids[i], 0);
     vkn_pool_collect(1);
     CHECK(mk_live(MK_MEMORY) == mem0); CHECK(g_foreign_frees == 0);
     destroy(t0, 0); destroy(t1, 0); destroy(t3, 0); destroy(t5, 0); destroy(t6, 0); destroy(t6b, 0);
     vkn_pool_collect(1);
-    CHECK(vkn_pool_count() == 0); CHECK(mk_live(MK_MEMORY) == mem0 - 3);   // t0, t1, t3 were ours
+    CHECK(vkn_pool_count() == 0); CHECK(mk_live(MK_MEMORY) == mem0 - 2);   // t0, t1 were ours (t3: the engine's at =2)
     etr_vkn_pool_census();
     CHECK(mk_errors == 0);
 }
@@ -235,6 +240,53 @@ static void run_mask(void) {
     setenv("DM_VK_NATIVE", "2", 1); setenv("DM_VK_NATIVE_POOL_TYPES", "0x3", 1); unsetenv("DM_VK_NATIVE_POOL"); fake_main(1); boot();
     const uint32_t a = etr_vkn_pool_create_hook(0x2000, 0, 2), b = etr_vkn_pool_create_hook(0x2000, 0, 1);
     CHECK(etr_vkn_pool_by_id(a)->wrapped && !etr_vkn_pool_by_id(b)->wrapped);
+}
+// [pool fix 25.11] f19 (DM_VK_NATIVE=2 + POOL=2: the 3D scene in squares): type 3 (0xa2, textures and render targets) had the GPU-only
+// "device" use = write-combined memory (Turnip type 0 flags 0x7; here mock type 2, HV|HC|DL), the one pool memory of =2 that was not
+// what the old path's zero-copy imports (host-visible + coherent + cached). The use now comes from the NVN flags, and at =2 a use whose
+// memory is not that keeps the engine's memory (DM_VK_NATIVE_POOL_SHARE=1 overrides); type 3 is taken at =2 only with POOL_TYPES=0xf.
+static const VkMemoryPropertyFlags k_zc = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+static void run_uses(void) {   // pure: the use of every type of the game's table
+    static const int want[8] = {VKN_PU_READBACK, VKN_PU_SIGNALLED, VKN_PU_STREAM, VKN_PU_STREAM, -1, VKN_PU_SIGNALLED, -1, -1};
+    for (int t = 0; t < 8; t++) CHECK(etr_vkn_pool_use_of_flags(k_flags[t]) == want[t]);
+    CHECK(etr_vkn_pool_use_of_flags(0x21) == VKN_PU_DEVICE);   // CPU_NO_ACCESS | GPU_CACHED: GPU-only data
+}
+static void run_tex(void) {   // =2 with DM_VK_NATIVE_POOL_TYPES=0xf: type 3 ours, in the memory the old zero-copy has
+    setenv("DM_VK_NATIVE", "2", 1); setenv("DM_VK_NATIVE_POOL_TYPES", "0xf", 1); unsetenv("DM_VK_NATIVE_POOL"); fake_main(1); boot();
+    const uint32_t a = etr_vkn_pool_create_hook(0x300000, 0x200, 3), b = etr_vkn_pool_create_hook(0x10000, 0, 2);
+    vkn_pool *pa = etr_vkn_pool_by_id(a), *pb = etr_vkn_pool_by_id(b);
+    CHECK(pa && !pa->wrapped && pa->use == VKN_PU_STREAM && ((fpool *)obj_of(a))->flags == 0xa2);
+    CHECK(pa && pb && pa->mtype == pb->mtype);                   // the same memory as type 2
+    CHECK(pa && (mk_mem_fl[pa->mtype] & k_zc) == k_zc);          // the old code: device use -> mock type 2 (no HOST_CACHED): fails here
+    destroy(a, 0); destroy(b, 0); vkn_pool_collect(1);
+    CHECK(mk_errors == 0);
+}
+static void mali_types(void) {   // a set without a cached + coherent type (Mali / PowerVR class): 0 DL, 1 HV|HC|DL (WC), 2 HV|CA (not coherent)
+    mk_mem_n = 3; mk_mem_fl[0] = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    mk_mem_fl[1] = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    mk_mem_fl[2] = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    setenv("DM_GFX_SIM_GPU", "mali", 1);
+}
+static void run_wc(void) {   // =2 on such a set: nothing shared, nothing patched, the wrappers still in
+    mali_types(); setenv("DM_VK_NATIVE", "2", 1); unsetenv("DM_VK_NATIVE_POOL"); unsetenv("DM_VK_NATIVE_POOL_TYPES"); unsetenv("DM_VK_NATIVE_POOL_SHARE");
+    fake_main(1); boot();
+    CHECK(etr_vkn_pool_level() == 1);
+    CHECK(!memcmp(B + A_CREATE, k_create_orig, 16) && !memcmp(B + A_FREE1, k_free1_orig, 28) && !memcmp(B + A_FREE2, k_free2_orig, 32));
+    CHECK(i_init != (void *)hle_init && i_mapv != (void *)hle_mapv);   // records and the page map still follow the engine's pools
+    const uint32_t a = fake_orig(0x2000, 0, 2);                         // the engine's own creator (nothing patched)
+    CHECK(etr_vkn_pool_by_id(a) == NULL && etr_vkn_pool_of(obj_of(a)) && etr_vkn_pool_of(obj_of(a))->wrapped);
+    etr_vkn_pool_census();
+    CHECK(mk_errors == 0);
+}
+static void run_wc_share(void) {   // the same with DM_VK_NATIVE_POOL_SHARE=1: shared anyway (the 1.3 behaviour, A/B)
+    mali_types(); setenv("DM_VK_NATIVE", "2", 1); unsetenv("DM_VK_NATIVE_POOL"); unsetenv("DM_VK_NATIVE_POOL_TYPES"); setenv("DM_VK_NATIVE_POOL_SHARE", "1", 1);
+    fake_main(1); boot();
+    CHECK(!memcmp(B + A_CREATE, (const uint32_t[]){0x58000050, 0xd61f0200}, 8));
+    const uint32_t a = etr_vkn_pool_create_hook(0x2000, 0, 2), b = etr_vkn_pool_create_hook(0x2000, 0, 0);
+    CHECK(etr_vkn_pool_by_id(a) && !etr_vkn_pool_by_id(a)->wrapped && etr_vkn_pool_by_id(b) && !etr_vkn_pool_by_id(b)->wrapped);
+    CHECK(etr_vkn_pool_by_id(a) && (mk_mem_fl[etr_vkn_pool_by_id(a)->mtype] & k_zc) != k_zc);
+    destroy(a, 0); destroy(b, 0);
+    CHECK(mk_errors == 0);
 }
 static void run_off(void) {
     setenv("DM_VK_NATIVE", "2", 1); setenv("DM_VK_NATIVE_POOL", "0", 1); fake_main(1); boot();
@@ -270,7 +322,9 @@ int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     static char out[1 << 20];
     CHECK(run(run_on, "run_on", out, sizeof out) == 0);
-    CHECK(strstr(out, "[vkn] pools: DM_VK_NATIVE_POOL=1: types 0xf in Vulkan memory") != NULL);
+    CHECK(strstr(out, "[vkn] pools: DM_VK_NATIVE_POOL=1: types 0x7 in Vulkan memory") != NULL);
+    CHECK(strstr(out, "2 (0x22) stream, 3 (0xa2 compressible) stream; taken 0x7 of mask 0x7; type 3 (textures, render targets) keeps the engine's memory") != NULL);
+    CHECK(strstr(out, "keep the engine's memory at DM_VK_NATIVE=2: our memory type") == NULL);   // every use cached + coherent here
     CHECK(strstr(out, "pool memory for stream pools: type 1 flags 0xe (cached, coherent)") != NULL);
     CHECK(strstr(out, "[vkn] pool #0 type 2 (stream) 1.00 MB") != NULL);
     CHECK(strstr(out, "MISMATCH") == NULL);
@@ -285,6 +339,15 @@ int main(void) {
     CHECK(strstr(out, "verify 6 checks, 2 mismatches") != NULL || (strstr(out, "2 mismatches") != NULL));
     CHECK(strstr(out, "flushes 0 of 1 signals") != NULL);
     CHECK(run(run_mask, "run_mask", out, sizeof out) == 0); CHECK(strstr(out, "types 0x3 in Vulkan memory") != NULL);
+    CHECK(run(run_uses, "run_uses", out, sizeof out) == 0);
+    CHECK(run(run_tex, "run_tex", out, sizeof out) == 0); CHECK(strstr(out, "types 0xf in Vulkan memory") != NULL);
+    CHECK(strstr(out, "type 3 (stream) 3.00 MB") != NULL);
+    CHECK(run(run_wc, "run_wc", out, sizeof out) == 0);
+    CHECK(count(out, "keep the engine's memory at DM_VK_NATIVE=2: our memory type") == 3);   // readback, signalled, stream
+    CHECK(strstr(out, "no pool type taken: the creator and the storage frees stay unpatched") != NULL);
+    CHECK(strstr(out, "types taken 0") != NULL);
+    CHECK(run(run_wc_share, "run_wc_share", out, sizeof out) == 0);
+    CHECK(count(out, "DM_VK_NATIVE_POOL_SHARE=1") >= 3 && strstr(out, "types 0x7 in Vulkan memory") != NULL);
     CHECK(run(run_off, "run_off", out, sizeof out) == 0); CHECK(strstr(out, "DM_VK_NATIVE_POOL=0: route B pools off") != NULL);
     CHECK(run(run_junk, "run_junk", out, sizeof out) == 0); CHECK(strstr(out, RED "[vkn] DM_VK_NATIVE_POOL=yes") != NULL);
     CHECK(run(run_build, "run_build", out, sizeof out) == 0); CHECK(strstr(out, "not the expected build, nothing patched") != NULL);

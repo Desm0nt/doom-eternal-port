@@ -149,6 +149,11 @@ static void cmd_run(void) {
     call("nvnCommandBufferDispatchCompute", cb_of(9, 0), 1, site("nvnCommandBufferDispatchCompute", 0x335a970, 0));
     call("nvnCommandBufferDispatchCompute", cb_of(9, 0), 1, site("nvnCommandBufferDispatchCompute", 0x335a970, 0));
     call("nvnCommandBufferDispatchComputeIndirect", cb_of(8, 0), 1, site("nvnCommandBufferDispatchComputeIndirect", 0x3380350, 0));
+    // [vkn-poolfix] f19: tail calls of pass functions the job runner 0x2d1ad28 runs (x30 = main+0x2d1ad7c): known sites now, flag 3
+    CHECK(site("nvnCommandBufferDispatchCompute", 0x3266bc0, 3) == (uint64_t)(uintptr_t)g_mod[0].base + 0x2d1ad7c);
+    CHECK(site("nvnCommandBufferBarrier", 0, 3) == (uint64_t)(uintptr_t)g_mod[0].base + 0x2d1ad7c);
+    call("nvnCommandBufferDispatchCompute", cb_of(11, 0), 1, (uint64_t)(uintptr_t)g_mod[0].base + 0x2d1ad7c);
+    call("nvnCommandBufferBarrier", cb_of(11, 0), 0x31, (uint64_t)(uintptr_t)g_mod[0].base + 0x2d1ad7c);
     // draws on OPAQUE: two from a wrapper's blr, one tail call of W_Draw 0x328abd4 (return address in its caller), one from an unknown site
     call("nvnCommandBufferDrawElements", cb_of(7, 0), 4, site("nvnCommandBufferDrawElements", 0x328b0d0, 0));
     call("nvnCommandBufferDrawElements", cb_of(7, 0), 4, site("nvnCommandBufferDrawElements", 0x328b0d0, 0));
@@ -249,7 +254,9 @@ int main(void) {
     CHECK(strstr(out, ", 27 not on a context;") != NULL);
     CHECK(strstr(out, "[vkn] cmd draws/10s: 3 through the engine's draw wrappers (main+0x328abd4 1, main+0x328b0d0 2, main+0x328b4c0 0, main+0x328b898 0, "
                       "main+0x328bb84 0), 1 not through one (75.00 % through the wrappers)") != NULL);
-    CHECK(strstr(out, "compute/10s (function -> context dispatches): main+0x335a970 -> LIGHTATLAS_FOG_DEFERRED 2; main+0x3380350 -> GPU_PARTICLE_SIMULATE 1") != NULL);
+    CHECK(strstr(out, "compute/10s (function -> context dispatches): main+0x3266bc0 -> POST_PROCESS_GUI 1; main+0x335a970 -> LIGHTATLAS_FOG_DEFERRED 2; "
+                      "main+0x3380350 -> GPU_PARTICLE_SIMULATE 1") != NULL);
+    CHECK(strstr(out, "from main+0x2d1ad7c") == NULL);   // [vkn-poolfix] the job runner's return address is a site
     CHECK(count(out, "nvnCommandBufferBarrier called from main+0x100: not a site of the verdict table") == 1);
     CHECK(count(out, "nvnCommandBufferDrawElements called from main+0x200: not a site") == 1);
     CHECK(count(out, "command-buffer calls from outside main so far (the first: nvnCommandBufferBarrier") == 1);

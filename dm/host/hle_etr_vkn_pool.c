@@ -6,11 +6,18 @@
 // 4 KB pages; none for type 7, +0x400 for type 4), fills an NVN builder (SetDefaults / SetDevice [G_76af1c8] / SetFlags (table
 // 0x7964540[type]) / SetStorage), allocates the 0x100-byte NVNmemoryPool from the same allocator, nvnMemoryPoolInitialize, and stores
 // the object at G_78e4518 + id * 8. Calling it and replacing the storage would allocate the storage twice (Р7), so the hook REPLACES
-// the function for the types route B takes (DM_VK_NATIVE_POOL_TYPES, default 0xf = types 0-3):
+// the function for the types route B takes (DM_VK_NATIVE_POOL_TYPES; default 0xf = types 0-3, 0x7 at DM_VK_NATIVE=2, see below):
 //   the same free-list pop, storage = the mapping of our Vulkan memory (dm/gfx/vkn/vkn_pool.c: one VkDeviceMemory + one VkBuffer a
-//   pool, the memory type by the pool type's use: 0 readback, 1 signalled, 2 stream, 3 device), the same builder calls through the
-//   game's own NVN slots, the same object allocation and registry store. Every other type, and a pool our memory refuses (no type,
-//   allocation limit, mapping above 2^40, ...), goes to the original (a trampoline over the relocated prologue).
+//   pool, the memory type by the use the pool type's NVN flags give (use_of_flags): type 0 (0x12) readback, 1 (0x24) signalled,
+//   2 (0x22) and 3 (0xa2) stream), the same builder calls through the game's own NVN slots, the same object allocation and registry
+//   store. Every other type, and a pool our memory refuses (no type, allocation limit, mapping above 2^40, ...), goes to the original
+//   (a trampoline over the relocated prologue).
+//   [pool fix 25.11] Type 3 (CPU_UNCACHED | GPU_CACHED | COMPRESSIBLE) is where the engine keeps textures and render targets
+//   (idNVNMemoryAllocator "GPU_C_CPU_UC_COMPRESSIBLE": 118 of the 252 pools of the f19 run, ETR-MAP-1 4.2 named only the queue and
+//   ZCull buffers), CPU-written like type 2. 1.3 gave it GPU-only "device" memory (write-combined, not host-cached on Turnip: type 0
+//   flags 0x7), the only pool memory of =2 that was not what the old path's zero-copy imports its chunks as (host-visible, coherent,
+//   cached: type 1 0xf, PERF-E12). The f19 run (=2 + POOL=2: the 3D scene as scattered squares) read textures from it at 24.6 ms a
+//   frame (3.2 at POOL=0).
 // The storage is freed by 0x33957b0 (two sites, after nvnMemoryPoolMap + nvnMemoryPoolFinalize + the object's free): both storage
 // frees are re-pointed at a hook that releases OUR memory (deferred: vkn_pool_release) and passes everything else to the engine's
 // allocator - the engine must never free a pointer it did not allocate.
@@ -26,13 +33,20 @@
 // over our VkDeviceMemory per 64 MB chunk, no AHardwareBuffer import, no copy, no MAP_FIXED over the range); its copy path, the dirty
 // tracker (mprotect of pool pages: self-tested) and the HLE read the same pointer. Physical / virtual pools (types 6 / 7) stay the
 // HLE's (memfd / AHB aliases): our page map only follows their mappings at this stage.
+// [pool fix 25.11] What =2 shares with the old path (it draws there, so its memory must stay what it was built and tested on):
+//   - a use whose memory type is not host-visible + coherent + cached (the old zero-copy's memory) keeps the engine's memory for its
+//     pool types (logged at boot; every use on Mali / PowerVR, none on Adreno); DM_VK_NATIVE_POOL_SHARE=1 shares it anyway (A/B);
+//   - type 3 (textures, render targets) keeps the engine's memory by default (DM_VK_NATIVE_POOL_TYPES 0x7 at =2): texture storage
+//     belongs to package 1.5 and stage 2; DM_VK_NATIVE_POOL_TYPES=0xf shares it with the corrected memory type (A/B);
+//   - nothing left to take: the creator and the storage frees are not patched (the alongside wrappers and the page map still run).
 // Verify (DM_VK_NATIVE_POOL=2): per pool of ours the HLE's GetBufferAddress / Map / GetSize / GetFlags against our pointer, size and
 // the type's flags; the translator's zero-copy chunk at the pool (xbg_zc_probe): our memory = adopted, none = its copy path, another
 // memory = a MISMATCH (something mapped over our pool); the storage free comes after Finalize and at the pool's start; per
 // MapVirtual request our page map against the request and the HLE's virtual host range against the physical pages (first 64 bytes of
 // up to 4 pages, right after the mapping; unmapped pages read zero). Every mismatch is a red line (the first 16) and counted.
 // Other switches: DM_VK_NATIVE_POOL_CACHED (0 / 1: stream pools write-combined / cached, default by family, DM_GFX_SIM_GPU counts),
-// DM_VK_NATIVE_POOL_SELFTEST (2 CPU + GPU at boot, default; 1 CPU only; 0 none), DM_VK_NATIVE_POOL_TYPES (mask of pool types taken).
+// DM_VK_NATIVE_POOL_SELFTEST (2 CPU + GPU at boot, default; 1 CPU only; 0 none), DM_VK_NATIVE_POOL_TYPES (mask of pool types taken),
+// DM_VK_NATIVE_POOL_SHARE (=2 only: 0 default as above, 1 share every taken use whatever its memory).
 #ifdef DM_GAME_ETERNAL
 #include "hle.h"
 #include <errno.h>
@@ -64,9 +78,19 @@ enum {
 static const uint32_t k_create_orig[4] = {0xd10203ff, 0xa9047bfd, 0x910103fd, 0xa9055ff8};   // sub sp,#0x80; stp x29,x30,[sp,#0x40]; add x29,sp,#0x40; stp x24,x23,[sp,#0x50]
 static const uint32_t k_free1_orig[7] = {0xd00269c8, 0xf942e100, 0xf9400008, 0xf9402508, 0xf9400be1, 0x52800202, 0xd63f0100};   // adrp x8; ldr x0,[x8,#0x5c0]; ldr x8,[x0]; ldr x8,[x8,#0x48]; ldr x1,[sp,#0x10]; mov w2,#0x10; blr x8
 static const uint32_t k_free2_orig[8] = {0xf942e300, 0xaa1503e1, 0x52800202, 0xf9400008, 0xf9402508, 0x92407e74, 0xd360be73, 0xd63f0100};   // ldr x0,[x24,#0x5c0]; mov x1,x21; mov w2,#0x10; ldr x8,[x0]; ldr x8,[x8,#0x48]; and x20,x19,#0xffffffff; ubfx x19,x19,#32,#16; blr x8
-static const int k_use_of_type[8] = {VKN_PU_READBACK, VKN_PU_SIGNALLED, VKN_PU_STREAM, VKN_PU_DEVICE, -1, -1, -1, -1};
+// [pool fix 25.11] the use of a pool type, from its NVN flags (the table 0x7964540: 0x12 0x24 0x22 0xa2 0x62 0x14 0x10c 0x221)
+enum { F_CPU_NO_ACCESS = 0x1, F_CPU_CACHED = 0x4, F_GPU_UNCACHED = 0x10, F_SHADER_CODE = 0x40, F_COMPRESSIBLE = 0x80 };
+int etr_vkn_pool_use_of_flags(uint32_t f) {
+    if (f & (NVN_POOL_VIRTUAL | NVN_POOL_PHYSICAL | F_SHADER_CODE)) return -1;   // page map / shader code: the engine's (types 4, 6, 7)
+    if (f & F_CPU_NO_ACCESS) return VKN_PU_DEVICE;                                // GPU-only data
+    if (f & F_CPU_CACHED) return VKN_PU_SIGNALLED;                                // 0x24, 0x14: the engine flushes what it writes
+    if (f & F_GPU_UNCACHED) return VKN_PU_READBACK;                               // 0x12: reports, events, time queries
+    return VKN_PU_STREAM;                                                         // 0x22, 0xa2: the CPU writes, no signal (textures too)
+}
 
 static uint8_t *g_base; static int g_level, g_installed; static uint32_t g_types = 0xf;
+static int g_use[8] = {-1, -1, -1, -1, -1, -1, -1, -1};   // use of each pool type (install)
+static uint32_t g_use_off, g_taken;                        // uses kept on the engine's memory at =2; the types the hook takes
 static uint32_t (*g_orig)(uint64_t, uint32_t, int32_t);
 int etr_vkn_pool_level(void) { return g_level; }
 void etr_vkn_pool_set_original(uint32_t (*orig)(uint64_t, uint32_t, int32_t)) { g_orig = orig; }
@@ -145,7 +169,7 @@ static uint32_t original(uint64_t size, uint32_t align, int32_t type) {   // the
     return r;
 }
 uint32_t etr_vkn_pool_create_hook(uint64_t size, uint32_t align, int32_t type) {
-    const int use = type >= 0 && type < 8 && (g_types >> type & 1) ? k_use_of_type[type] : -1;
+    const int use = type >= 0 && type < 8 && (g_taken >> type & 1) ? g_use[type] : -1;   // g_taken: the mask, the use, the =2 rule (install)
     int32_t *head = (int32_t *)(g_base + G_FREE_HEAD);
     const int32_t id = *head;
     if (use < 0 || vkn_pool_use_type(use) < 0 || id < 0 || id >= IDS) return original(size, align, type);   // not ours, or the original's own odd paths (an empty list = its fatal)
@@ -297,7 +321,7 @@ void etr_vkn_pool_install(uint8_t *base, uint64_t size, uint64_t text_end) {
     g_level = !e || !*e ? 1 : !strcmp(e, "0") ? 0 : !strcmp(e, "1") ? 1 : !strcmp(e, "2") ? 2 : -1;
     if (g_level < 0) { LOG(RED "[vkn] DM_VK_NATIVE_POOL=%s: not 0 / 1 / 2: pools off", e); g_level = 0; return; }
     if (!g_level) { LOG("[vkn] DM_VK_NATIVE_POOL=0: route B pools off (the engine's memory and today's zero-copy as at DM_VK_NATIVE=0)"); return; }
-    g_base = base; g_types = (uint32_t)env_int("DM_VK_NATIVE_POOL_TYPES", 0xf) & 0xf;
+    g_base = base;
     const uint64_t need = G_ALLOC + 8;
     if (!base || size < need || text_end < A_FREE2 + 32) { LOG(RED "[vkn] pools: main image too small (%#llx bytes): not this build, pools off", (unsigned long long)size); g_level = 0; return; }
     if (memcmp(base + A_CREATE, k_create_orig, sizeof k_create_orig) || memcmp(base + A_FREE1, k_free1_orig, sizeof k_free1_orig) || memcmp(base + A_FREE2, k_free2_orig, sizeof k_free2_orig)) {
@@ -312,25 +336,58 @@ void etr_vkn_pool_install(uint8_t *base, uint64_t size, uint64_t text_end) {
                         .device_address = (&dm_vk_bda && dm_vk_bda > 0) || (&dm_vk_desc_buf && dm_vk_desc_buf > 0)};
     if (cfg.cached > 1) cfg.cached = 1;
     if (vkn_pool_init(&cfg)) { LOG(RED "[vkn] pools: no usable memory type: pools off"); g_level = 0; return; }
-    void *s_create = etr_vkn_stack_stub((void *)etr_vkn_pool_create_hook), *s_free = etr_vkn_stack_stub((void *)etr_vkn_pool_storage_free_hook);
-    if (!s_create || !s_free) { LOG(RED "[vkn] pools: no host-stack stubs: pools off"); g_level = 0; return; }
-    // the original: its 4 prologue words (position independent) + a jump to main+0x338cf0c
-    uint32_t *t = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (t == MAP_FAILED) { LOG(RED "[vkn] pools: no page for the trampoline: pools off"); g_level = 0; return; }
-    const uint64_t cont = (uint64_t)(uintptr_t)(base + A_CREATE + 16);
-    memcpy(t, k_create_orig, 16); t[4] = 0x58000050; t[5] = 0xd61f0200; t[6] = (uint32_t)cont; t[7] = (uint32_t)(cont >> 32);   // ldr x16, #8; br x16; .quad
-    if (mprotect(t, 4096, PROT_READ | PROT_EXEC)) { LOG(RED "[vkn] pools: trampoline mprotect errno %d: pools off", errno); g_level = 0; return; }
-    __builtin___clear_cache((char *)t, (char *)(t + 8));
+    // [pool fix 25.11] the types the hook takes: the mask (0x7 at =2: type 3 = textures and render targets stays the engine's), the use by
+    // NVN flags, and at =2 only uses whose memory is what the old path's zero-copy has (it draws there): host-visible, coherent, cached
+    const int along = etr_vkn_mode() == VKN_ALONGSIDE, share_all = along && env_int("DM_VK_NATIVE_POOL_SHARE", 0) > 0;
+    g_types = (uint32_t)env_int("DM_VK_NATIVE_POOL_TYPES", along ? 0x7 : 0xf) & 0xf;
+    const VkMemoryPropertyFlags zc_mem = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    char map[192]; int mo = 0;
+    for (int ty = 0; ty < 8; ty++) {
+        const uint32_t f = type_flags(ty); g_use[ty] = etr_vkn_pool_use_of_flags(f);
+        if (ty < 4 && mo >= 0 && mo < (int)sizeof map) mo += snprintf(map + mo, sizeof map - (size_t)mo, "%s%d (%#x%s) %s", ty ? ", " : "", ty, f, f & F_COMPRESSIBLE ? " compressible" : "",
+                                                                     g_use[ty] < 0 ? "engine's" : vkn_pool_use_name(g_use[ty]));
+    }
+    for (int u = 0; along && u < VKN_PU_N; u++) {
+        const int t = vkn_pool_use_type(u); uint32_t tys = 0;
+        for (int ty = 0; ty < 8; ty++) if (g_use[ty] == u && (g_types >> ty & 1)) tys |= 1u << ty;
+        if (t < 0 || !tys || (d->mem.memoryTypes[t].propertyFlags & zc_mem) == zc_mem) continue;
+        if (share_all) { LOG("[vkn] pools: %s pools (types %#x) shared with the old path although our memory type %d (flags %#x) is not its zero-copy memory (host-visible, coherent, cached): DM_VK_NATIVE_POOL_SHARE=1",
+                             vkn_pool_use_name(u), tys, t, (unsigned)d->mem.memoryTypes[t].propertyFlags); continue; }
+        g_use_off |= 1u << u;
+        LOG("[vkn] pools: %s pools (types %#x) keep the engine's memory at DM_VK_NATIVE=2: our memory type %d (flags %#x) is not the old path's zero-copy memory (host-visible, coherent, cached); DM_VK_NATIVE_POOL_SHARE=1 shares them",
+            vkn_pool_use_name(u), tys, t, (unsigned)d->mem.memoryTypes[t].propertyFlags);
+    }
+    g_taken = 0;
+    for (int ty = 0; ty < 8; ty++) if ((g_types >> ty & 1) && g_use[ty] >= 0 && !(g_use_off >> g_use[ty] & 1) && vkn_pool_use_type(g_use[ty]) >= 0) g_taken |= 1u << ty;
+    LOG("[vkn] pools: types by their NVN flags: %s; taken %#x of mask %#x%s", map, g_taken, g_types,
+        along && !(g_types & 8) && g_use[3] >= 0 ? "; type 3 (textures, render targets) keeps the engine's memory at DM_VK_NATIVE=2 (DM_VK_NATIVE_POOL_TYPES=0xf takes it)" : "");
+    void *s_create = NULL, *s_free = NULL;
+    if (g_taken) {
+        s_create = etr_vkn_stack_stub((void *)etr_vkn_pool_create_hook); s_free = etr_vkn_stack_stub((void *)etr_vkn_pool_storage_free_hook);
+        if (!s_create || !s_free) { LOG(RED "[vkn] pools: no host-stack stubs: pools off"); g_level = 0; return; }
+        // the original: its 4 prologue words (position independent) + a jump to main+0x338cf0c
+        uint32_t *t = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (t == MAP_FAILED) { LOG(RED "[vkn] pools: no page for the trampoline: pools off"); g_level = 0; return; }
+        const uint64_t cont = (uint64_t)(uintptr_t)(base + A_CREATE + 16);
+        memcpy(t, k_create_orig, 16); t[4] = 0x58000050; t[5] = 0xd61f0200; t[6] = (uint32_t)cont; t[7] = (uint32_t)(cont >> 32);   // ldr x16, #8; br x16; .quad
+        if (mprotect(t, 4096, PROT_READ | PROT_EXEC)) { LOG(RED "[vkn] pools: trampoline mprotect errno %d: pools off", errno); g_level = 0; return; }
+        __builtin___clear_cache((char *)t, (char *)(t + 8));
 #if defined(__aarch64__) && defined(__ELF__)
-    if (!g_orig) g_orig = (uint32_t (*)(uint64_t, uint32_t, int32_t))(void *)t;
+        if (!g_orig) g_orig = (uint32_t (*)(uint64_t, uint32_t, int32_t))(void *)t;
 #endif
+    }
     // the alongside wrappers (resolved later by the game's NVN loader)
     int bad = etr_vkn_alongside("nvnMemoryPoolInitialize", (void *)w_init, (void **)&g_old_init) | etr_vkn_alongside("nvnMemoryPoolFinalize", (void *)w_fini, (void **)&g_old_fini) |
               etr_vkn_alongside("nvnMemoryPoolMapVirtual", (void *)w_mapv, (void **)&g_old_mapv);
     int flush_wrap = g_level >= 2;
-    for (int u = 0; u < VKN_PU_N; u++) for (int ty = 0; ty < 8; ty++) if ((g_types >> ty & 1) && k_use_of_type[ty] == u && vkn_pool_use_type(u) >= 0 && !vkn_pool_use_coherent(u)) flush_wrap = 1;
+    for (int ty = 0; ty < 8; ty++) if ((g_taken >> ty & 1) && !vkn_pool_use_coherent(g_use[ty])) flush_wrap = 1;
     if (flush_wrap) bad |= etr_vkn_alongside("nvnMemoryPoolFlushMappedRange", (void *)w_flush, (void **)&g_old_flush);
     if (bad) { LOG(RED "[vkn] pools: an NVN entry wrapper could not be registered: pools off"); g_level = 0; return; }
+    if (!g_taken) {   // nothing to replace: the engine allocates every pool; the wrappers keep the records and the page map
+        LOG("[vkn] pools: DM_VK_NATIVE_POOL=%d%s: no pool type taken: the creator and the storage frees stay unpatched (the engine's memory for every pool); page map and census only",
+            g_level, g_level >= 2 ? " (verify)" : "");
+        return;
+    }
     // the sites: the creator's entry, the two storage frees
     const uint64_t sc = (uint64_t)(uintptr_t)s_create, sf = (uint64_t)(uintptr_t)s_free;
     const uint32_t create_w[4] = {0x58000050, 0xd61f0200, (uint32_t)sc, (uint32_t)(sc >> 32)};   // ldr x16, #8; br x16; .quad stub
@@ -340,7 +397,7 @@ void etr_vkn_pool_install(uint8_t *base, uint64_t size, uint64_t text_end) {
         LOG(RED "[vkn] pools: patching failed half way: STOPPING (the game would free our memory with its allocator)"); die("[vkn] pool hook install failed");
     }
     LOG("[vkn] pools: DM_VK_NATIVE_POOL=%d%s: types %#x in Vulkan memory (hook main+%#x, storage frees main+%#x / main+%#x), FlushMappedRange %s; the old path binds our memory in place",
-        g_level, g_level >= 2 ? " (verify)" : "", g_types, A_CREATE, A_FREE1, A_FREE2, flush_wrap ? "wrapped" : "not needed (coherent)");
+        g_level, g_level >= 2 ? " (verify)" : "", g_taken, A_CREATE, A_FREE1, A_FREE2, flush_wrap ? "wrapped" : "not needed (coherent)");
 }
 
 // ---- the census ----
@@ -354,7 +411,7 @@ void etr_vkn_pool_census(void) {
     last = key;
     LOG("[vkn] pools: ours %llu live (%.0f MB: readback %llu, signalled %llu, stream %llu, device %llu; made %llu, refused %llu, freed %llu, pending %llu; allocations %llu), "
         "engine-own %llu (%.0f MB, original path %llu), translator borrows %llu live (adopted %llu, copy path %llu), storage frees ours %llu / engine %llu, "
-        "virtual %llu (pages live %llu, mapped %llu, unmapped %llu, requests %llu, refused %llu, unknown physical %llu), flushes %llu of %llu signals; verify %llu checks, %llu mismatches",
+        "virtual %llu (pages live %llu, mapped %llu, unmapped %llu, requests %llu, refused %llu, unknown physical %llu), flushes %llu of %llu signals; verify %llu checks, %llu mismatches; types taken %#x",
         (unsigned long long)(s.live[0] + s.live[1] + s.live[2] + s.live[3]), (s.bytes[0] + s.bytes[1] + s.bytes[2] + s.bytes[3]) / 1048576.0,
         (unsigned long long)s.live[0], (unsigned long long)s.live[1], (unsigned long long)s.live[2], (unsigned long long)s.live[3], (unsigned long long)s.created,
         (unsigned long long)s.refused, (unsigned long long)s.freed, (unsigned long long)s.pending, (unsigned long long)s.allocs, (unsigned long long)s.wrapped, s.wrapped_bytes / 1048576.0,
@@ -362,6 +419,6 @@ void etr_vkn_pool_census(void) {
         (unsigned long long)atomic_load(&c_storage_frees), (unsigned long long)atomic_load(&c_engine_frees), (unsigned long long)s.vpools, (unsigned long long)s.vpages_live,
         (unsigned long long)s.vpages_mapped, (unsigned long long)s.vpages_unmapped, (unsigned long long)atomic_load(&c_vmap_reqs), (unsigned long long)s.vmap_refused,
         (unsigned long long)atomic_load(&c_unknown_phys), (unsigned long long)s.flushes, (unsigned long long)atomic_load(&c_flush_ours), (unsigned long long)atomic_load(&c_vchecks),
-        (unsigned long long)atomic_load(&c_vmis));
+        (unsigned long long)atomic_load(&c_vmis), g_taken);
 }
 #endif
