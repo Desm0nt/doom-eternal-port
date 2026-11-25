@@ -475,7 +475,7 @@ extern "C" { int dm_vk_map_placed=0; }   // [ETERNAL route B pool fix 2] VK_EXT_
 extern "C" { int dm_vk_dynall=0; }
 extern "C" { int dm_vk_host_qreset=0; }   // [ETERNAL nrec6] S6d: hostQueryReset enabled (with DM_GFX_NREC>0 at boot): nrec's recording threads reset their own occlusion query pools
 extern "C" { int dm_vk_nested=0; }   // [ETERNAL nrec6] S6: VK_EXT_nested_command_buffer enabled (only with DM_GFX_NREC>0 at boot): render passes take inline commands and nrec's secondaries together   // [ETERNAL nrec] S1: VK_EXT_extended_dynamic_state 1/2/3 + VK_EXT_vertex_input_dynamic_state enabled (only with DM_GFX_PIPE_SHADERS>0; the engine's namespace dynall)
-extern "C" { int dm_vk_pool_export=0; }   // [ETERNAL route B, bisect] DM_VK_NATIVE_POOL_EXPORT=1 (with route B pools): VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf for route B's exportable pool memory
+extern "C" { int dm_vk_pool_export=0; }   // [ETERNAL route B, pool fix 2] DM_VK_NATIVE_POOL_EXPORT (default 1 with route B pools; 0 = the old memory): VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf for route B's exportable pool memory
 extern "C" { int dm_vk_dmabuf=0; }   // [ETERNAL zcfix] VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf enabled (only when DM_GFX_ZC_EXPORT=1; the engine's zc::xport)
 namespace rcas {
 const uint32_t code[]={
@@ -761,9 +761,9 @@ extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t byte
      for(auto &x:available){if(!strcmp(x.extensionName,VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME))fd_ext=true;if(!strcmp(x.extensionName,VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME))dmabuf=true;}
      if(want && fd_ext && dmabuf){dext.push_back(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);dext.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);dm_vk_dmabuf=1;}
      {const char *n=getenv("DM_VK_NATIVE"),*pe=getenv("DM_VK_NATIVE_POOL_EXPORT"),*np=getenv("DM_VK_NATIVE_POOL");   // [ETERNAL route B, bisect]
-      if(n && *n && strcmp(n,"0") && !(np && !strcmp(np,"0")) && pe && atoi(pe)>0){
+      if(n && *n && strcmp(n,"0") && !(np && !strcmp(np,"0")) && !(pe && *pe && atoi(pe)<=0)){   // [pool fix 2] default on (fast23: KGSL's own memory drew the squares)
           if(fd_ext && dmabuf){if(!dm_vk_dmabuf){dext.push_back(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);dext.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);}dm_vk_pool_export=1;}
-          __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","DM_VK_NATIVE_POOL_EXPORT=1: VK_KHR_external_memory_fd listed=%d VK_EXT_external_memory_dma_buf listed=%d -> %s",int(fd_ext),int(dmabuf),dm_vk_pool_export?"enabled for route B pools":"not available");}}
+          __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","DM_VK_NATIVE_POOL_EXPORT=%s: VK_KHR_external_memory_fd listed=%d VK_EXT_external_memory_dma_buf listed=%d -> %s",pe && *pe?pe:"(1)",int(fd_ext),int(dmabuf),dm_vk_pool_export?"enabled for route B pools":"not available");}}
      if(want)__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","DM_GFX_ZC_EXPORT=1: VK_KHR_external_memory_fd listed=%d VK_EXT_external_memory_dma_buf listed=%d -> %s",int(fd_ext),int(dmabuf),dm_vk_dmabuf?"enabled":"not available, AHB imports as before");}
 #ifdef DM_GAME_ETERNAL
     // [ETERNAL] DM_GFX_BDA=1: bufferDeviceAddress (VK_KHR_buffer_device_address, core in 1.2) for the engine's UBO-addressed storage buffers

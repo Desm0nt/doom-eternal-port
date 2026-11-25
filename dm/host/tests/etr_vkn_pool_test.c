@@ -278,10 +278,10 @@ static void mali_types(void) {   // a set without a cached + coherent type (Mali
 }
 // [pool fix 2] DM_VK_NATIVE_POOL_PLACE (default 1) on a device with VK_EXT_map_memory_placed (the mock's): a pool we take sits at the address the
 // engine's allocator gave its storage; the storage free takes our mapping away and hands the address to the engine's free; =0 the old placement
-int dm_vk_map_placed;
+int dm_vk_map_placed, dm_vk_pool_export;   // [pool fix 2] the device flags vulkan_present.cpp sets
 static void run_placed(void) {
     setenv("DM_VK_NATIVE", "2", 1); unsetenv("DM_VK_NATIVE_POOL"); unsetenv("DM_VK_NATIVE_POOL_TYPES"); unsetenv("DM_VK_NATIVE_POOL_PLACE");
-    dm_vk_map_placed = 1; mk_placed_ext = 1;
+    dm_vk_map_placed = 1; mk_placed_ext = 1; dm_vk_pool_export = 1; unsetenv("DM_VK_NATIVE_POOL_EXPORT");   // export: default on
 #ifdef MAP_32BIT
     g_low = mmap(NULL, LOW_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
 #else
@@ -319,8 +319,8 @@ static void run_placed(void) {
     CHECK(mk_errors == 0);
 }
 static void run_placed_off(void) {   // DM_VK_NATIVE_POOL_PLACE=0: the old placement (our memory anywhere, the engine allocates only the object)
-    setenv("DM_VK_NATIVE", "2", 1); unsetenv("DM_VK_NATIVE_POOL"); unsetenv("DM_VK_NATIVE_POOL_TYPES"); setenv("DM_VK_NATIVE_POOL_PLACE", "0", 1);
-    dm_vk_map_placed = 1; mk_placed_ext = 1;
+    setenv("DM_VK_NATIVE", "2", 1); unsetenv("DM_VK_NATIVE_POOL"); unsetenv("DM_VK_NATIVE_POOL_TYPES"); setenv("DM_VK_NATIVE_POOL_PLACE", "0", 1); setenv("DM_VK_NATIVE_POOL_EXPORT", "0", 1);
+    dm_vk_map_placed = 1; mk_placed_ext = 1; dm_vk_pool_export = 1;
     fake_main(1); boot();
     const int blk0 = g_nblk;
     const uint32_t id = etr_vkn_pool_create_hook(0x2000, 0, 2); vkn_pool *vp = etr_vkn_pool_by_id(id);
@@ -440,7 +440,8 @@ int main(void) {
     CHECK(strstr(out, "DM_VK_NATIVE_POOL_PLACE=1: pools we take go at the address the engine's allocator gives them") != NULL);
     CHECK(strstr(out, "placed mappings on") != NULL); CHECK(strstr(out, "at the engine's address") != NULL);
     CHECK(strstr(out, "at the engine's address 2 (live 0, given back 2, refused 0, room != size 0)") != NULL);
-    CHECK(run(run_placed_off, "run_placed_off", out, sizeof out) == 0); CHECK(strstr(out, "DM_VK_NATIVE_POOL_PLACE=0: off: our memory mapped anywhere") != NULL);
+    CHECK(strstr(out, "DM_VK_NATIVE_POOL_EXPORT=1: pool memory allocated exportable as a dma-buf") != NULL);
+    CHECK(run(run_placed_off, "run_placed_off", out, sizeof out) == 0); CHECK(strstr(out, "DM_VK_NATIVE_POOL_EXPORT=0: off: the driver's own memory") != NULL); CHECK(strstr(out, "DM_VK_NATIVE_POOL_PLACE=0: off: our memory mapped anywhere") != NULL);
     CHECK(strstr(out, "MISMATCH") == NULL);
     CHECK(run(run_nolend, "run_nolend", out, sizeof out) == 0); CHECK(strstr(out, "BISECT DM_VK_NATIVE_POOL_LEND=0") != NULL);
     CHECK(run(run_hookonly, "run_hookonly", out, sizeof out) == 0); CHECK(strstr(out, "DM_VK_NATIVE_POOL_HOOKONLY=1: our creator path on the engine's storage") != NULL);

@@ -69,6 +69,12 @@
 //   DM_VK_NATIVE_POOL_HOOKONLY=1  the whole replacement path (free-list pop, builder through the game's slots, Initialize under t_creating,
 //                                 registry, record) on the engine allocator's storage (as 0x338cefc takes it): no Vulkan memory, nothing to
 //                                 borrow; the old path maps it as an engine pool, the storage free goes to the engine.
+// [pool fix 2, cause 26.11] fast23: DM_VK_NATIVE_POOL_EXPORT=1 drew the menu clean (adopted 95, placed), the default squares: the old path cannot use
+// KGSL's own GPU memory (Turnip IOCTL_KGSL_GPUMEM_ALLOC_ID, IOCOHERENT | WRITEBACK or WRITECOMBINE) as its zero-copy memory, while the same pools
+// allocated exportable as a dma-buf (Turnip: a dma-heap buffer, IOCTL_KGSL_GPUOBJ_IMPORT, the kind of memory its own AHardwareBuffer imports are)
+// work. DM_VK_NATIVE_POOL_EXPORT is therefore on by default where the device has VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf
+// (android/vulkan_present.cpp, dm_vk_pool_export); 0 = KGSL's own memory (A/B). If the pool memory init refuses exportable memory, it runs again
+// without it (red line).
 // Other switches: DM_VK_NATIVE_POOL_CACHED (0 / 1: stream pools write-combined / cached, default by family, DM_GFX_SIM_GPU counts),
 // DM_VK_NATIVE_POOL_SELFTEST (2 CPU + GPU at boot, default; 1 CPU only; 0 none), DM_VK_NATIVE_POOL_TYPES (mask of pool types taken),
 // DM_VK_NATIVE_POOL_SHARE (=2 only: 0 default as above, 1 share every taken use whatever its memory).
@@ -441,14 +447,19 @@ void etr_vkn_pool_install(uint8_t *base, uint64_t size, uint64_t text_end) {
                         .selftest = env_int("DM_VK_NATIVE_POOL_SELFTEST", 2), .addr_bits = 40, .max_allocs = 0,
                         .device_address = (&dm_vk_bda && dm_vk_bda > 0) || (&dm_vk_desc_buf && dm_vk_desc_buf > 0),
                         .placed = (&dm_vk_map_placed && dm_vk_map_placed > 0) && env_int("DM_VK_NATIVE_POOL_PLACE", 1) > 0,
-                        .export_dmabuf = (&dm_vk_pool_export && dm_vk_pool_export > 0) && env_int("DM_VK_NATIVE_POOL_EXPORT", 0) > 0};
+                        .export_dmabuf = (&dm_vk_pool_export && dm_vk_pool_export > 0) && env_int("DM_VK_NATIVE_POOL_EXPORT", 1) > 0};
     if (cfg.cached > 1) cfg.cached = 1;
-    if (vkn_pool_init(&cfg)) { LOG(RED "[vkn] pools: no usable memory type: pools off"); g_level = 0; return; }
+    int inited = vkn_pool_init(&cfg);
+    if (inited && cfg.export_dmabuf) {   // [pool fix 2] exportable memory refused by every type: the old memory, said in red
+        LOG(RED "[vkn] pools: no memory type takes exportable (dma-buf) pool memory: KGSL's / the driver's own memory instead (the old path drew squares on it on Turnip, f20-f23)");
+        cfg.export_dmabuf = 0; inited = vkn_pool_init(&cfg);
+    }
+    if (inited) { LOG(RED "[vkn] pools: no usable memory type: pools off"); g_level = 0; return; }
     g_place = vkn_pool_placed_on();   // [pool fix 2]
     { const int lend = env_int("DM_VK_NATIVE_POOL_LEND", 1); g_lend = lend == 1; vkn_pool_set_lend(lend < 0 ? 0 : lend > 2 ? 2 : lend); }   // [pool fix 2, bisect]
-    if (env_int("DM_VK_NATIVE_POOL_EXPORT", 0) > 0)
-        LOG("%s[vkn] pools: BISECT DM_VK_NATIVE_POOL_EXPORT=1: %s", cfg.export_dmabuf ? "" : RED, cfg.export_dmabuf ? "pool memory allocated exportable as a dma-buf (on KGSL a dma-heap buffer imported, the kind of memory an AHB import is)" :
-            "the device has no dma-buf export extensions: KGSL's own memory as before");
+    LOG("%s[vkn] pools: DM_VK_NATIVE_POOL_EXPORT=%d: %s", cfg.export_dmabuf || env_int("DM_VK_NATIVE_POOL_EXPORT", 1) <= 0 ? "" : RED, env_int("DM_VK_NATIVE_POOL_EXPORT", 1),
+        cfg.export_dmabuf ? "pool memory allocated exportable as a dma-buf (on KGSL a dma-heap buffer imported, the kind of memory an AHB import is)" :
+        env_int("DM_VK_NATIVE_POOL_EXPORT", 1) <= 0 ? "off: the driver's own memory (the squares of f20-f23 on Turnip)" : "not available on this device: the driver's own memory");
     g_hookonly = env_int("DM_VK_NATIVE_POOL_HOOKONLY", 0) > 0;
     if (!g_lend || g_hookonly) LOG("[vkn] pools: BISECT %s%s", !g_lend ? (env_int("DM_VK_NATIVE_POOL_LEND", 1) == 2 ? "DM_VK_NATIVE_POOL_LEND=2: our pools kept off the old path's zero-copy (it copies them on the CPU; the GPU never reads our memory) " :
                                    "DM_VK_NATIVE_POOL_LEND=0: the old path does not adopt our memory (its own AHB chunks over our pools) ") : "",
