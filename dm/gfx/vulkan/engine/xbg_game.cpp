@@ -3054,6 +3054,10 @@ void report(double f){if(mode<=0)return;
         mode,cool,cool_misses/f,recovered/f,hazard_writes/f,(unsigned long long)hazard_perm,gw[0]/f,gw[1]/f,gw[2]/f,gw_bytes/1048576.0/f,gw_in_pass/f,gw_refused[0]/f,gw_refused[1]/f,gw_refused[2]/f,gw_refused[3]/f,gw_refused[4]/f,overlay_hits/f,overlay_stale/f);
     cool_misses=recovered=hazard_writes=gw_bytes=gw_in_pass=overlay_hits=overlay_stale=0;memset(gw,0,sizeof gw);memset(gw_refused,0,sizeof gw_refused);}
 }
+// [ETERNAL route B] DM_VK_NATIVE_POOL (dm/host/hle_etr_vkn_pool.c, dm/gfx/vkn/vkn_pool.c; weak: absent = never ours): 1 = [p, p+n) is route B's Vulkan pool
+// memory, mapped where the game sees it (one reference taken, *mem / *mem_off / *mtype set); unborrow gives a reference back.
+extern "C" int vkn_pool_borrow(const void *p,uint64_t n,VkDeviceMemory *mem,uint64_t *mem_off,uint32_t *mtype) __attribute__((weak));
+extern "C" void vkn_pool_unborrow(VkDeviceMemory mem) __attribute__((weak));
 namespace zc {
 constexpr size_t CHUNK=64u<<20;
 // Lifecycle callbacks and all view users hold the engine mutex; the lock order is engine -> mu.
@@ -3067,8 +3071,9 @@ struct Backing {
     uint32_t mtype=~0u;std::vector<std::shared_ptr<Backing>> refs;
     bool dedicated=true;   // [ETERNAL] imported with VkMemoryDedicatedAllocateInfo (buffer): no image may be bound to it (zcl, DM_GFX_ZC_LINEAR_TEX=2 overrides)
     bool exported=false;   // [ETERNAL zcfix] zc::xport: exported dma-buf memory (no AHB, not dedicated): an image may be bound to it (zcl)
+    bool borrowed=false;VkDeviceSize mem_off=0;   // [ETERNAL route B] adopt_chunk: route B's pool memory, the chunk at mem_off of it (route B frees it; we give the reference back)
     Backing(){++backing_alive;}
-    ~Backing(){if(buffer){bda::forget(buffer);vkDestroyBuffer(device,buffer,nullptr);}if(memory)vkFreeMemory(device,memory,nullptr);if(ahb)AHardwareBuffer_release(ahb);--backing_alive;}
+    ~Backing(){if(buffer){bda::forget(buffer);vkDestroyBuffer(device,buffer,nullptr);}if(memory){if(!borrowed)vkFreeMemory(device,memory,nullptr);else if(vkn_pool_unborrow)vkn_pool_unborrow(memory);}if(ahb)AHardwareBuffer_release(ahb);--backing_alive;}
 };
 // [ETERNAL] DM_GFX_ZC_VIRTUAL: kind 0 a pool chunk, 1 a physical pool's chunk (its dma-buf also backs the virtual pools' aliases), 2 a virtual pool (sparse
 // buffer over its whole host range). sticky: bit 0 = a replay-time CPU write (zc::mark), bit 1 (kind 2) = mapped, but not bound on the GPU (zcv);
@@ -3267,6 +3272,25 @@ bool map_chunk(const void *owner,uintptr_t pool_lo,size_t pool_n,uint64_t gen,ui
     table[i]=std::move(next);++table_ver;if(i<e)++reuses;else count.store(i+1,std::memory_order_release);++active;high_water=std::max(high_water,active);mapped_bytes+=n;
     return true;
 }
+// [ETERNAL route B] DM_VK_NATIVE_POOL: a chunk of a pool whose storage IS route B's Vulkan memory (dm/gfx/vkn/vkn_pool.c, mapped at the game's pointer) binds that
+// memory where it is: a VkBuffer over route B's VkDeviceMemory at the chunk's offset (borrowed: route B frees the memory after the last chunk lets go). No
+// AHardwareBuffer, no copy and no MAP_FIXED: other pages under the pointer would leave route B's own buffer reading memory the game no longer writes.
+uint64_t adopted=0,adopt_failed=0;
+bool adopt_chunk(const void *owner,uintptr_t pool_lo,size_t pool_n,uint64_t gen,uint8_t *lo,size_t n){
+    int i=0,e=count.load();for(;i<e && table[i].n;i++){}if(i>=TABLE){++capacity_fallbacks;if(sample(capacity_fallbacks))lifecycle_stats();return false;}
+    VkDeviceMemory mem=VK_NULL_HANDLE;uint64_t mo=0;uint32_t mt=0;if(!vkn_pool_borrow(lo,n,&mem,&mo,&mt))return false;
+    Chunk next;next.sticky.assign((n+4095)/4096,0);next.backing=std::make_shared<Backing>();Backing &b=*next.backing;
+    b.memory=mem;b.mem_off=mo;b.mtype=mt;b.borrowed=true;b.dedicated=false;   // from here on the Backing gives the reference back when it goes
+    VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bc.size=n;bc.usage=bda::usage();
+    VkBuffer created=VK_NULL_HANDLE;if(vkCreateBuffer(cfg.device,&bc,nullptr,&created)){++adopt_failed;return false;}b.buffer=created;
+    VkMemoryRequirements r;vkGetBufferMemoryRequirements(cfg.device,b.buffer,&r);
+    if(!(r.memoryTypeBits>>mt&1) || (r.alignment>1 && mo%r.alignment) || vkBindBufferMemory(cfg.device,b.buffer,mem,mo)){
+        if(adopt_failed++<4)xbg_logf("【红】NVN zero-copy: route B pool chunk %p+%zu (type %u offset %#llx) cannot be bound: copy path for it",(void*)lo,n,mt,(unsigned long long)mo);return false;}
+    if(bda::on())b.dev=bda::address(b.buffer);
+    next.lo=uintptr_t(lo);next.n=n;next.owner=owner;next.pool_lo=pool_lo;next.pool_n=pool_n;next.generation=gen;next.kind=0;
+    table[i]=std::move(next);++table_ver;if(i<e)++reuses;else count.store(i+1,std::memory_order_release);++active;high_water=std::max(high_water,active);mapped_bytes+=n;++adopted;
+    return true;
+}
 // a whole guest pool, called synchronously from nvnMemoryPoolInitialize (before the game uses it as GPU memory)
 void map_pool(const void *owner,void *p,size_t n){
     if(!on() || !owner || !p || n>UINTPTR_MAX-uintptr_t(p))return;
@@ -3275,7 +3299,9 @@ void map_pool(const void *owner,void *p,size_t n){
     // [ETERNAL] DM_GFX_ZC_MIN_KB (default 1024): smallest pool mapped zero-copy. In the level ~180 uniform blocks a frame (6 MB) came from pools under
     // 1 MiB and were copied (NVN PERF snap-miss "uniform ... nochunk: small"); 64 maps those as AHB chunks too.
     static const size_t min_pool=[]{const char *e=getenv("DM_GFX_ZC_MIN_KB");const size_t kb=e?strtoull(e,nullptr,0):1024;xbg_logf("NVN DM_GFX_ZC_MIN_KB=%zu (smallest zero-copy pool)",kb);return std::max<size_t>(kb,4)<<10;}();
-    if(!(uintptr_t(p)&4095) && n>=min_pool && !(n&4095))for(size_t at=0;at<n;at+=CHUNK){if(!map_chunk(owner,uintptr_t(p),n,gen,static_cast<uint8_t*>(p)+at,std::min(CHUNK,n-at)))break;changed=true;}
+    // [ETERNAL route B] route B's memory: adopted chunk by chunk (same size rule), never imported / remapped (a chunk that cannot be bound stays on the copy path)
+    VkDeviceMemory vm=VK_NULL_HANDLE;uint64_t vo=0;uint32_t vt=0;const bool ours=vkn_pool_borrow && vkn_pool_borrow(p,n,&vm,&vo,&vt);if(ours)vkn_pool_unborrow(vm);
+    if(!(uintptr_t(p)&4095) && n>=min_pool && !(n&4095))for(size_t at=0;at<n;at+=CHUNK){if(!(ours?adopt_chunk(owner,uintptr_t(p),n,gen,static_cast<uint8_t*>(p)+at,std::min(CHUNK,n-at)):map_chunk(owner,uintptr_t(p),n,gen,static_cast<uint8_t*>(p)+at,std::min(CHUNK,n-at))))break;changed=true;}
     if(changed)zc_mapping_changed(uint64_t(uintptr_t(p)),n);
     if(sample(++lifecycle_events)){xbg_logf("NVN ZC_MAP owner=%p generation=%llu range=%p+%zu",owner,(unsigned long long)gen,p,n);lifecycle_stats();}
 }
@@ -5062,7 +5088,7 @@ std::shared_ptr<Image> make(const tex_t *t){
     if(!(r.memoryTypeBits>>c->backing->mtype&1))return drop(R_MEMTYPE);
     if(r.alignment>1 && off%r.alignment)return drop(R_ALIGN);
     if(off+r.size>c->n)return drop(R_ROOM);
-    if(vkBindImageMemory(cfg.device,image,c->backing->memory,off)!=VK_SUCCESS)return drop(R_BIND);
+    if(vkBindImageMemory(cfg.device,image,c->backing->memory,off+c->backing->mem_off)!=VK_SUCCESS)return drop(R_BIND);   // [ETERNAL route B] mem_off: an adopted chunk
     auto p=std::make_shared<Image>();p->source=*t;p->provenance_epoch=provenance.epoch(t->off>=0 && uint64_t(t->off)<=addr?addr-uint64_t(t->off):0);
     p->width=t->d.width;p->height=t->d.height;p->depth=1;p->levels=1;p->layers=1;p->aspects=VK_IMAGE_ASPECT_COLOR_BIT;p->samples=VK_SAMPLE_COUNT_1_BIT;p->fmt=fmt;p->bpp=uint32_t(bpb);p->usage=ci.usage;
     p->image=image;p->create=ci;p->create.pNext=nullptr;p->layout=ci.initialLayout;p->uploaded=true;p->zcl=true;p->zcl_gen=c->generation;p->zcl_hold=c->backing;p->mem_bytes=0;
@@ -12894,6 +12920,9 @@ extern "C" void xbg_legacy_read_texels(const tex_t *t,unsigned level,unsigned la
 
 // ---- public entry points (queued in order on the graphics thread) ----
 extern "C" void xbg_zc_pool_map(const void *owner,void *p,size_t n){std::lock_guard<std::recursive_mutex> lock(mutex);if(initialized){zc::map_pool(owner,p,n);zc::publish();}   /* [ETERNAL nrec] DM_GFX_ZC_VIEWFAST: the new chunk visible to recording threads */else{static int told=0;if(!told++)xbg_logf("NVN zero-copy: pool %p+%#zx before the engine is initialized, not mapped",p,n);}}
+// [ETERNAL route B] DM_VK_NATIVE_POOL=2 (verify, hle_etr_vkn_pool.c): the zero-copy chunk holding p - 1 (*mem = its memory), 0 none (copy path), -1 zero-copy off / not yet
+extern "C" int xbg_zc_probe(const void *p,size_t n,VkDeviceMemory *mem){std::lock_guard<std::recursive_mutex> lock(mutex);if(!initialized || !zc::on())return -1;
+    zc::Chunk *c=zc::find(uint64_t(uintptr_t(p)),n?n:1);if(!c || !c->backing)return 0;if(mem)*mem=c->backing->memory;return 1;}
 extern "C" void xbg_zc_pool_unmap(const void *owner,void *p,size_t n){std::lock_guard<std::recursive_mutex> lock(mutex);if(mt::busy())mt::drain(mt::D_MAP);   /* [ETERNAL S5] DM_GFX_MT */if(initialized){zc::unmap_pool(owner,p,n);zc::publish();}}   // [ETERNAL nrec] DM_GFX_ZC_VIEWFAST
 // [ETERNAL] DM_GFX_ZC_VIRTUAL (namespace zcv), for hle_nvn.c (which has weak empty definitions for builds without this engine). enabled: whether mapping ops are
 // wanted (decided at the first pool the engine sees); phys_map: a physical pool's zero-copy chunks and their dma-buf fds (0: keep the memfd path); vpool_map:

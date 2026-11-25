@@ -1,0 +1,111 @@
+// [ETERNAL route B] Memory pools of our own driver (docs/NATIVE_PLAN_2026-11-25.md 3.5, package 1.3): the pool memory is Vulkan
+// memory we allocate and map; the game gets the mapping as the pool's storage, so the GPU reads what the CPU writes without any copy,
+// page tracking or signal (the engine signals writes only for some pool kinds, docs/native/ETR-MAP-1.md 4.3). One VkBuffer per pool:
+// the GPU address of pool byte k is (buf, buf_off + k), arithmetic, no lookup. Virtual pools get a page map of their own ("virtual
+// page -> physical pool + offset", the Switch GPU MMU), lock-free to read.
+// Shared core: no game addresses, no NVN, no translator (dm/host/hle_etr_vkn_pool.c is the game side and passes plain arguments).
+//
+// Memory type per use and GPU family (vkn_pool_pick_type; KB gpu-mali.md MALI-15 / gpu-powervr.md PVR-09 / PVR-10,
+// gpu-adreno-stock-vs-turnip.md): the CPU always writes through the mapping, so every type is HOST_VISIBLE; a use the engine never
+// signals must be HOST_COHERENT.
+//   READBACK   GPU writes, CPU reads (reports, time queries, events): coherent required; cached first (CPU reads).
+//   SIGNALLED  CPU-cached memory whose writer signals its writes (NVN FlushMappedRange): cached first, coherent preferred; a
+//              non-coherent cached type gets vkFlushMappedMemoryRanges on the signal (vkn_pool_flush).
+//   STREAM     CPU writes with no signal, GPU reads (vertex / index / constant buffers, descriptor pools): coherent. Cached on Adreno
+//              (IO-coherent: the GPU snoops the CPU caches; the type today's zero-copy imports, 0xf on Turnip), write-combined
+//              (coherent, not cached) on Mali / PowerVR / Xclipse / others: there a cached coherent type is absent or snooping costs
+//              (Skia / Dawn / ANGLE stream into coherent uncached; IMG: "no host cached coherent types"). DM_VK_NATIVE_POOL_CACHED
+//              (0 / 1) overrides the family.
+//   DEVICE     GPU data the CPU hardly touches (queue memory, ZCull): device local + host visible, coherent, write-combined.
+// Self-tests (vkn_pool_init): per chosen type a 128 KB allocation: mapping below the address limit (the game keeps GPU addresses in
+// 40 bits), mprotect RO / RW of the mapping (the dirty tracker protects pool pages; PVR-09: a driver mapping refused it), CPU
+// write / read; with selftest 2 also the GPU: CPU pattern -> vkCmdCopyBuffer -> readback, vkCmdFillBuffer -> CPU read, 2 rounds (stale
+// CPU lines or GPU caches fail it). A failing type is dropped and the next candidate of the use tried; a use with none is off (the
+// owner then keeps the engine's own path for those pools).
+#ifndef DM_VKN_POOL_H
+#define DM_VKN_POOL_H
+#include "vkn.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+enum { VKN_PU_READBACK, VKN_PU_SIGNALLED, VKN_PU_STREAM, VKN_PU_DEVICE, VKN_PU_N };
+const char *vkn_pool_use_name(int use);
+// The memory type for a use (pure): bits = the types allowed (buffer requirements); family = VKN_FAM_* (vkn_policy.h);
+// cached = -1 the family's default for STREAM, 0 write-combined, 1 cached. -1 = no type fits.
+int vkn_pool_pick_type(const VkPhysicalDeviceMemoryProperties *mp, uint32_t bits, int family, int use, int cached);
+
+typedef struct vkn_pool_cfg {
+    int family;          // VKN_FAM_* (real device + DM_GFX_SIM_GPU: vkn_policy_family_from)
+    int cached;          // -1 / 0 / 1 (above)
+    int selftest;        // 0 none, 1 CPU only, 2 CPU + GPU (one-shot submits: only while nobody else uses the queue)
+    uint32_t addr_bits;  // mappings must lie below 2^addr_bits (0 = no limit)
+    uint32_t max_allocs; // allocations route B may hold (0 = half of maxMemoryAllocationCount)
+    int device_address;  // the device enabled bufferDeviceAddress (another renderer may take device addresses of buffers over pool
+                         // memory): allocations get VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, the pool buffers SHADER_DEVICE_ADDRESS usage
+} vkn_pool_cfg;
+// After vkn_device() exists, once (install time). 0 = at least one use has a type; one log line per use.
+int vkn_pool_init(const vkn_pool_cfg *cfg);
+int vkn_pool_use_type(int use);       // memory type index of the use, -1 = off
+int vkn_pool_use_coherent(int use);   // 1 = no flush needed
+
+// A pool. Public fields are fixed after create; the owner hands `cpu` to its game.
+typedef struct vkn_pool {
+    uint8_t *cpu; uint64_t size;           // the pool's bytes
+    VkBuffer buf; uint64_t buf_off;        // GPU address of byte k = (buf, buf_off + k); VK_NULL_HANDLE for a wrapped pool
+    VkDeviceMemory mem; uint64_t mem_off;  // byte k lies at mem_off + k of mem
+    uint32_t mtype, slot;                  // memory type; table slot (index | generation << 16, never 0)
+    uint8_t use, coherent, wrapped;
+    uint64_t tag;                          // the owner's key (engine pool number)
+    // private
+    uint64_t alloc, release_ns; void *map_base; int refs, released; struct vkn_pool *next;
+} vkn_pool;
+// size / align rounded up to the host page (align then to a power of two). NULL = refused (*why says why; no Vulkan object left).
+vkn_pool *vkn_pool_create(uint64_t size, uint64_t align, int use, uint64_t tag, const char **why);
+// Foreign host memory (the engine's own storage) registered for lookups and as a page-map target; no GPU buffer.
+vkn_pool *vkn_pool_wrap(void *cpu, uint64_t size, uint64_t tag);
+// The owner is done: lookups miss at once; the memory goes once VKN_POOL_GRACE_MS passed and no borrower holds it (vkn_pool_collect).
+void vkn_pool_release(vkn_pool *p);
+enum { VKN_POOL_GRACE_MS = 2000 };
+void vkn_pool_set_grace_ms(uint32_t ms);              // host tests (default VKN_POOL_GRACE_MS)
+void vkn_pool_collect(int force);                      // frees what is due (force: everything released, borrowers or not)
+vkn_pool *vkn_pool_find(const void *cpu, uint64_t n);  // the live pool holding [cpu, cpu+n), lock-free; NULL = none
+vkn_pool *vkn_pool_by_slot(uint32_t slot);             // live only
+// [cpu, cpu+n) -> (buffer, offset): 0 = ok, -1 = not one live non-wrapped pool
+int vkn_pool_resolve(const void *cpu, uint64_t n, VkBuffer *buf, uint64_t *off);
+// The writer signalled [off, off+n): vkFlushMappedMemoryRanges on a non-coherent type (atom-aligned), counted either way.
+void vkn_pool_flush(const vkn_pool *p, uint64_t off, uint64_t n);
+// Another renderer binds the same memory (mode 2: the translator's zero-copy chunks): 1 = [cpu, cpu+n) is in one of our non-wrapped
+// pools, one reference taken (the memory outlives it), *mem / *mem_off (offset of cpu in mem) / *mtype set. 0 = not ours.
+int vkn_pool_borrow(const void *cpu, uint64_t n, VkDeviceMemory *mem, uint64_t *mem_off, uint32_t *mtype);
+void vkn_pool_unborrow(VkDeviceMemory mem);
+int vkn_pool_count(void);   // live pools (wrapped included); cheap
+
+typedef struct vkn_pool_stats {
+    uint64_t live[VKN_PU_N], bytes[VKN_PU_N], wrapped, wrapped_bytes;
+    uint64_t created, refused, released, freed, pending, borrows, unborrows, borrowed_live;
+    uint64_t flush_calls, flushes, allocs;
+    uint64_t vpools, vmap_calls, vpages_mapped, vpages_unmapped, vpages_live, vmap_refused, vresolve_one, vresolve_split, vresolve_unmapped, vresolve_stale;
+} vkn_pool_stats;
+void vkn_pool_stats_get(vkn_pool_stats *s);
+
+// ---- virtual pools: the page map (4 KB pages; voff / poff / n page aligned) ----
+typedef struct vkn_vpool vkn_vpool;
+vkn_vpool *vkn_vpool_create(uint64_t size, uint64_t tag);
+void vkn_vpool_destroy(vkn_vpool *v);     // the caller made sure nobody resolves through it any more
+uint64_t vkn_vpool_size(const vkn_vpool *v);
+uint64_t vkn_vpool_tag(const vkn_vpool *v);
+// Maps [voff, voff+n) onto [poff, poff+n) of phys (wrapped or not); phys NULL unmaps. 0 = ok, -1 = refused (alignment, bounds, dead
+// pool: nothing changed).
+int vkn_vpool_map(vkn_vpool *v, uint64_t voff, const vkn_pool *phys, uint64_t poff, uint64_t n);
+// The piece at voff (n >= 1, voff + n within the pool): 1 = mapped, *phys / *poff = where voff lies, *contig = bytes from voff that are
+// one piece of that pool (<= n); 0 = unmapped (or its pool died: counted as stale), *contig = bytes from voff unmapped; -1 = bounds.
+int vkn_vpool_resolve(const vkn_vpool *v, uint64_t voff, uint64_t n, vkn_pool **phys, uint64_t *poff, uint64_t *contig);
+
+// ---- the GPU self-test of one memory type (vkn_pool_init runs it; tests call it directly). 0 = passed, else *why. ----
+int vkn_pool_selftest_type(uint32_t type, int gpu, uint32_t addr_bits, const char **why);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

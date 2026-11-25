@@ -1,0 +1,448 @@
+// [ETERNAL route B] Memory pools and the page map of virtual pools (vkn_pool.h; plan 3.5, package 1.3). No game addresses.
+// Thread safety: one mutex (g_mu) for creation, release, borrowing and collection; lookups (vkn_pool_find / _resolve / _by_slot) and
+// the page map are lock-free: a sorted snapshot of the live pools (published by a seq_cst exchange), a slot table, atomic 64-bit page
+// entries. Reclamation: every lookup counts itself in g_readers while it reads a snapshot or a pool record; a released pool and a
+// replaced snapshot are freed once VKN_POOL_GRACE_MS passed (callers keep a returned pointer that long at most) AND no lookup is in
+// flight at the moment collect looks (a lookup that started later sees the new snapshot / the cleared slot).
+#if defined(DM_GAME_DOS2) || defined(DM_VKN_CORE)
+#include "vkn_pool.h"
+#include "vkn_policy.h"
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
+enum { SLOTS = 1 << 16, VP_LEAF = 512 };
+#define HV VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+#define HC VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+#define CA VK_MEMORY_PROPERTY_HOST_CACHED_BIT
+#define DL VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+static const VkBufferUsageFlags k_usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
+    VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+
+const char *vkn_pool_use_name(int use) {
+    static const char *const n[VKN_PU_N] = {"readback", "signalled", "stream", "device"};
+    return use >= 0 && use < VKN_PU_N ? n[use] : "?";
+}
+
+// ---- the memory type of a use ----
+static int pick(const VkPhysicalDeviceMemoryProperties *mp, uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid) {
+    avoid |= VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT | VK_MEMORY_PROPERTY_PROTECTED_BIT;
+    for (uint32_t i = 0; i < mp->memoryTypeCount && i < 32; i++) {
+        const VkMemoryPropertyFlags f = mp->memoryTypes[i].propertyFlags;
+        if ((bits >> i & 1) && (f & want) == want && !(f & avoid)) return (int)i;
+    }
+    return -1;
+}
+int vkn_pool_pick_type(const VkPhysicalDeviceMemoryProperties *mp, uint32_t bits, int family, int use, int cached) {
+    typedef struct { VkMemoryPropertyFlags want, avoid; } cand;
+    static const cand readback[] = {{HV | HC | CA, 0}, {HV | HC, 0}};
+    static const cand signalled[] = {{HV | CA | HC, 0}, {HV | CA, 0}, {HV | HC, 0}};
+    static const cand stream_cached[] = {{DL | HV | HC | CA, 0}, {HV | HC | CA, 0}, {DL | HV | HC, 0}, {HV | HC, 0}};
+    static const cand stream_wc[] = {{DL | HV | HC, CA}, {HV | HC, CA}, {DL | HV | HC, 0}, {HV | HC, 0}};
+    static const cand device[] = {{DL | HV | HC, CA}, {DL | HV | HC, 0}, {HV | HC, 0}};
+    const cand *c; int n;
+    switch (use) {
+    case VKN_PU_READBACK: c = readback; n = 2; break;
+    case VKN_PU_SIGNALLED: c = signalled; n = 3; break;
+    case VKN_PU_STREAM: if (cached < 0 ? family == VKN_FAM_ADRENO : cached) { c = stream_cached; n = 4; } else { c = stream_wc; n = 4; } break;
+    case VKN_PU_DEVICE: c = device; n = 3; break;
+    default: return -1;
+    }
+    if (!mp) return -1;
+    for (int i = 0; i < n; i++) { const int t = pick(mp, bits, c[i].want, c[i].avoid); if (t >= 0) return t; }
+    return -1;
+}
+
+// ---- state ----
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_type[VKN_PU_N] = {-1, -1, -1, -1}, g_coh[VKN_PU_N], g_inited;
+static uint64_t g_addr_limit, g_atom = 64, g_page = 4096;
+static uint32_t g_max_allocs = 2048, g_allocs, g_bits, g_grace_ms = VKN_POOL_GRACE_MS; static int g_devaddr;
+static vkn_pool *g_slot[SLOTS]; static uint16_t g_gen[SLOTS]; static uint32_t g_cursor = 1;
+static vkn_pool **g_live; static uint32_t g_nlive, g_caplive;
+static vkn_pool *g_pending;
+typedef struct snap_ent { uintptr_t lo, hi; vkn_pool *p; } snap_ent;
+typedef struct snap { uint32_t n; uint64_t dead_ns; struct snap *next; snap_ent e[]; } snap;
+static snap *g_snap, *g_old_snaps; static uint32_t g_readers;
+static inline void rd_enter(void) { __atomic_add_fetch(&g_readers, 1, __ATOMIC_SEQ_CST); }
+static inline void rd_exit(void) { __atomic_sub_fetch(&g_readers, 1, __ATOMIC_RELEASE); }
+static vkn_pool_stats g_st;   // counters under g_mu; the lock-free ones with __atomic
+
+#define ADD(f, v) __atomic_add_fetch(&g_st.f, (v), __ATOMIC_RELAXED)
+static uint64_t page_size(void) { const long p = sysconf(_SC_PAGESIZE); return p > 0 ? (uint64_t)p : 4096; }
+static uint64_t up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
+static uint64_t pow2_up(uint64_t v) { uint64_t p = 1; while (p < v) p <<= 1; return p; }
+
+static int cmp_ent(const void *a, const void *b) { const snap_ent *x = a, *y = b; return x->lo < y->lo ? -1 : x->lo > y->lo; }
+static void publish(void) {   // under g_mu
+    snap *s = (snap *)malloc(sizeof *s + sizeof(snap_ent) * (g_nlive ? g_nlive : 1));
+    if (!s) { vkn_logf(RED "pool: no memory for the lookup snapshot (lookups see the previous one)"); return; }
+    s->n = g_nlive; s->dead_ns = 0; s->next = NULL;
+    for (uint32_t i = 0; i < g_nlive; i++) s->e[i] = (snap_ent){(uintptr_t)g_live[i]->cpu, (uintptr_t)g_live[i]->cpu + g_live[i]->size, g_live[i]};
+    qsort(s->e, s->n, sizeof *s->e, cmp_ent);
+    snap *old = __atomic_exchange_n(&g_snap, s, __ATOMIC_SEQ_CST);
+    if (old) { old->dead_ns = vkn_now_ns(); old->next = g_old_snaps; g_old_snaps = old; }
+}
+static int slot_take(vkn_pool *p) {   // under g_mu
+    for (uint32_t k = 0; k < SLOTS - 1; k++) {
+        const uint32_t i = g_cursor; g_cursor = g_cursor + 1 < SLOTS ? g_cursor + 1 : 1;
+        if (g_slot[i]) continue;
+        if (!++g_gen[i]) g_gen[i] = 1;
+        p->slot = i | (uint32_t)g_gen[i] << 16;
+        __atomic_store_n(&g_slot[i], p, __ATOMIC_SEQ_CST);
+        return 0;
+    }
+    return -1;
+}
+static int live_add(vkn_pool *p) {   // under g_mu
+    if (g_nlive == g_caplive) {
+        const uint32_t c = g_caplive ? g_caplive * 2 : 256; vkn_pool **n = (vkn_pool **)realloc(g_live, sizeof *n * c);
+        if (!n) return -1;
+        g_live = n; g_caplive = c;
+    }
+    if (slot_take(p)) return -1;
+    g_live[g_nlive] = p; __atomic_store_n(&g_nlive, g_nlive + 1, __ATOMIC_RELAXED);   // (read lock-free by vkn_pool_count / _borrow)
+    publish();
+    return 0;
+}
+
+// ---- init: a type per use, self-tested ----
+static void destroy_mem(const vkn_dev *d, VkBuffer b, VkDeviceMemory m) { if (b) vkDestroyBuffer(d->dev, b, NULL); if (m) vkFreeMemory(d->dev, m, NULL); }
+int vkn_pool_selftest_type(uint32_t type, int gpu, uint32_t addr_bits, const char **why) {
+    const vkn_dev *d = vkn_device(); const char *w = NULL;
+    if (!d) { *why = "no device"; return -1; }
+    const uint64_t pg = page_size(), N = 128u << 10, T = 64u << 10;
+    VkBuffer b = VK_NULL_HANDLE, rb = VK_NULL_HANDLE; VkDeviceMemory m = VK_NULL_HANDLE, rm = VK_NULL_HANDLE; void *cpu = NULL, *rcpu = NULL;
+    const VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = N, .usage = k_usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+    if (vkCreateBuffer(d->dev, &bi, NULL, &b) != VK_SUCCESS) { b = VK_NULL_HANDLE; w = "buffer creation failed"; goto out; }
+    VkMemoryRequirements mr; vkGetBufferMemoryRequirements(d->dev, b, &mr);
+    if (!(mr.memoryTypeBits >> type & 1)) { w = "type not allowed for buffers"; goto out; }
+    const VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = type};
+    if (vkAllocateMemory(d->dev, &ai, NULL, &m) != VK_SUCCESS) { m = VK_NULL_HANDLE; w = "allocation failed"; goto out; }
+    if (vkBindBufferMemory(d->dev, b, m, 0) != VK_SUCCESS) { w = "bind failed"; goto out; }
+    if (vkMapMemory(d->dev, m, 0, VK_WHOLE_SIZE, 0, &cpu) != VK_SUCCESS || !cpu) { cpu = NULL; w = "map failed"; goto out; }
+    if (addr_bits && addr_bits < 64 && (uint64_t)(uintptr_t)cpu + N > (1ull << addr_bits)) { w = "mapping above the address limit"; goto out; }
+    uint8_t *p = (uint8_t *)up((uint64_t)(uintptr_t)cpu, pg); const uint64_t at = (uint64_t)(uintptr_t)p - (uint64_t)(uintptr_t)cpu;
+    if (at + T > N) { w = "mapping too unaligned"; goto out; }
+    if (mprotect(p, T, PROT_READ) || mprotect(p, T, PROT_READ | PROT_WRITE)) { w = "mprotect of the mapping refused (the dirty tracker needs it)"; goto out; }
+    const int coherent = !!(d->mem.memoryTypes[type].propertyFlags & HC);
+    uint32_t *u = (uint32_t *)p;
+    for (uint32_t i = 0; i < T / 4; i++) u[i] = i * 2654435761u;
+    for (uint32_t i = 0; i < T / 4; i++) if (u[i] != i * 2654435761u) { w = "CPU read-back differs"; goto out; }
+    if (gpu) {
+        // the read-back buffer: its own small coherent allocation (not the core's staging arena: no 16 MB chunk left behind)
+        const VkBufferCreateInfo ri = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = T / 2, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+        if (vkCreateBuffer(d->dev, &ri, NULL, &rb) != VK_SUCCESS) { rb = VK_NULL_HANDLE; w = "no read-back buffer"; goto out; }
+        VkMemoryRequirements rr; vkGetBufferMemoryRequirements(d->dev, rb, &rr);
+        const int rt = vkn_mem_type(rr.memoryTypeBits, HV | HC, CA);
+        const VkMemoryAllocateInfo rai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = rr.size, .memoryTypeIndex = (uint32_t)(rt < 0 ? 0 : rt)};
+        if (rt < 0 || vkAllocateMemory(d->dev, &rai, NULL, &rm) != VK_SUCCESS) { rm = VK_NULL_HANDLE; w = "no read-back memory"; goto out; }
+        if (vkBindBufferMemory(d->dev, rb, rm, 0) != VK_SUCCESS || vkMapMemory(d->dev, rm, 0, VK_WHOLE_SIZE, 0, &rcpu) != VK_SUCCESS || !rcpu) { w = "read-back map failed"; goto out; }
+        for (uint32_t round = 0; round < 2 && !w; round++) {
+            for (uint32_t i = 0; i < T / 8; i++) u[i] = (i ^ round * 0x9e3779b9u) * 2246822519u + round;
+            const VkMappedMemoryRange r = {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = m, .offset = 0, .size = VK_WHOLE_SIZE};
+            if (!coherent) vkFlushMappedMemoryRanges(d->dev, 1, &r);
+            VkCommandBuffer cb = vkn_once_begin(); if (!cb) { w = "no command buffer"; break; }
+            const VkBufferCopy c = {.srcOffset = at, .dstOffset = 0, .size = T / 2};
+            vkCmdCopyBuffer(cb, b, rb, 1, &c);
+            vkCmdFillBuffer(cb, b, at + T / 2, T / 2, 0xa5a5a5a5u ^ round);
+            const VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+            if (vkn_once_end(cb)) { w = "submit or wait failed"; break; }
+            if (!coherent) vkInvalidateMappedMemoryRanges(d->dev, 1, &r);
+            const uint32_t *g = (const uint32_t *)rcpu;
+            for (uint32_t i = 0; i < T / 8; i++) if (g[i] != (i ^ round * 0x9e3779b9u) * 2246822519u + round) { w = "the GPU read stale CPU writes"; break; }
+            for (uint32_t i = T / 8; i < T / 4 && !w; i++) if (u[i] != (0xa5a5a5a5u ^ round)) { w = "the CPU read stale GPU writes"; break; }
+        }
+    }
+out:
+    destroy_mem(d, rb, rm);
+    destroy_mem(d, b, m);
+    *why = w;
+    return w ? -1 : 0;
+}
+int vkn_pool_init(const vkn_pool_cfg *cfg) {
+    const vkn_dev *d = vkn_device();
+    if (!d) { vkn_logf(RED "pool: no Vulkan device: route B pools off (the engine's own memory stays)"); return -1; }
+    pthread_mutex_lock(&g_mu);
+    g_page = page_size(); g_atom = d->props.limits.nonCoherentAtomSize ? d->props.limits.nonCoherentAtomSize : 64;
+    g_addr_limit = cfg->addr_bits && cfg->addr_bits < 64 ? 1ull << cfg->addr_bits : 0;
+    g_devaddr = cfg->device_address;
+    g_max_allocs = cfg->max_allocs ? cfg->max_allocs : (d->props.limits.maxMemoryAllocationCount ? d->props.limits.maxMemoryAllocationCount / 2 : 2048);
+    pthread_mutex_unlock(&g_mu);
+    VkBuffer probe; uint32_t bits = 0;
+    const VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 65536, .usage = k_usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+    if (vkCreateBuffer(d->dev, &bi, NULL, &probe) == VK_SUCCESS) { VkMemoryRequirements mr; vkGetBufferMemoryRequirements(d->dev, probe, &mr); bits = mr.memoryTypeBits; vkDestroyBuffer(d->dev, probe, NULL); }
+    char all[256] = {0}; size_t o = 0;
+    for (uint32_t t = 0; t < d->mem.memoryTypeCount && o + 24 < sizeof all; t++) o += (size_t)snprintf(all + o, sizeof all - o, " %u:%#x%s", t, (unsigned)d->mem.memoryTypes[t].propertyFlags, bits >> t & 1 ? "*" : "");
+    const int cached = cfg->cached < 0 ? cfg->family == VKN_FAM_ADRENO : cfg->cached;
+    vkn_logf("pool memory: family %s, stream %s (%s), self-test %s, mappings below %s; types (1 dev-local 2 host-visible 4 coherent 8 cached, * buffers)%s",
+             vkn_policy_family_name(cfg->family), cached ? "cached" : "write-combined", cfg->cached < 0 ? "family default" : "DM_VK_NATIVE_POOL_CACHED",
+             cfg->selftest >= 2 ? "CPU + GPU" : cfg->selftest ? "CPU" : "off", cfg->addr_bits ? (cfg->addr_bits == 40 ? "2^40" : "the limit") : "anywhere", all);
+    uint32_t failed = 0; int any = 0, passed_type[32] = {0};
+    for (int use = 0; use < VKN_PU_N; use++) {
+        int t = -1; const char *why = NULL;
+        for (;;) {
+            t = vkn_pool_pick_type(&d->mem, bits & ~failed, cfg->family, use, cfg->cached);
+            if (t < 0) break;
+            if (!cfg->selftest || passed_type[t]) break;
+            if (!vkn_pool_selftest_type((uint32_t)t, cfg->selftest >= 2, cfg->addr_bits, &why)) { passed_type[t] = 1; break; }
+            vkn_logf(RED "pool memory type %d (flags %#x) failed its self-test: %s; next candidate", t, (unsigned)d->mem.memoryTypes[t].propertyFlags, why);
+            failed |= 1u << t;
+        }
+        pthread_mutex_lock(&g_mu);
+        g_type[use] = t; g_coh[use] = t >= 0 && (d->mem.memoryTypes[t].propertyFlags & HC);
+        pthread_mutex_unlock(&g_mu);
+        any |= t >= 0;
+        if (t < 0) vkn_logf(RED "pool memory for %s pools: no usable type: those pools keep the engine's own memory", vkn_pool_use_name(use));
+        else vkn_logf("pool memory for %s pools: type %d flags %#x (%s, %s)", vkn_pool_use_name(use), t, (unsigned)d->mem.memoryTypes[t].propertyFlags,
+                      d->mem.memoryTypes[t].propertyFlags & CA ? "cached" : "write-combined", g_coh[use] ? "coherent" : "flushed on the engine's signal");
+    }
+    pthread_mutex_lock(&g_mu); g_bits = bits; g_inited = 1; pthread_mutex_unlock(&g_mu);
+    return any ? 0 : -1;
+}
+int vkn_pool_use_type(int use) { return use >= 0 && use < VKN_PU_N ? g_type[use] : -1; }
+int vkn_pool_use_coherent(int use) { return use >= 0 && use < VKN_PU_N ? g_coh[use] : 0; }
+
+// ---- pools ----
+vkn_pool *vkn_pool_create(uint64_t size, uint64_t align, int use, uint64_t tag, const char **why) {
+    const vkn_dev *d = vkn_device(); const char *w = NULL; *why = NULL;
+    if (!d) { *why = "no device"; return NULL; }
+    if (use < 0 || use >= VKN_PU_N || g_type[use] < 0) { *why = "no memory type for this use"; return NULL; }
+    if (!size) { *why = "size 0"; return NULL; }
+    const uint64_t pg = g_page, sz = up(size, pg), al = pow2_up(align > pg ? up(align, pg) : pg);
+    const uint32_t t = (uint32_t)g_type[use];
+    pthread_mutex_lock(&g_mu);
+    const int full = g_allocs >= g_max_allocs; if (!full) g_allocs++;
+    pthread_mutex_unlock(&g_mu);
+    if (full) { pthread_mutex_lock(&g_mu); g_st.refused++; pthread_mutex_unlock(&g_mu); *why = "allocation count limit"; return NULL; }
+    vkn_pool *p = (vkn_pool *)calloc(1, sizeof *p);
+    VkBuffer b = VK_NULL_HANDLE; VkDeviceMemory m = VK_NULL_HANDLE; void *cpu = NULL; uint64_t alloc = sz, shift = 0;
+    for (int attempt = 0; attempt < 2 && !w; attempt++) {
+        const VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = alloc, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                                       .usage = k_usage | (g_devaddr ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0)};
+        if (!p) { w = "no memory"; break; }
+        if (vkCreateBuffer(d->dev, &bi, NULL, &b) != VK_SUCCESS) { b = VK_NULL_HANDLE; w = "buffer creation failed"; break; }
+        VkMemoryRequirements mr; vkGetBufferMemoryRequirements(d->dev, b, &mr);
+        if (!(mr.memoryTypeBits >> t & 1)) { w = "memory type not allowed for this buffer"; break; }
+        const VkMemoryAllocateFlagsInfo fi = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+        const VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = g_devaddr ? &fi : NULL, .allocationSize = mr.size, .memoryTypeIndex = t};
+        if (vkAllocateMemory(d->dev, &ai, NULL, &m) != VK_SUCCESS) { m = VK_NULL_HANDLE; w = "allocation failed (out of device memory?)"; break; }
+        if (vkBindBufferMemory(d->dev, b, m, 0) != VK_SUCCESS) { w = "bind failed"; break; }
+        if (vkMapMemory(d->dev, m, 0, VK_WHOLE_SIZE, 0, &cpu) != VK_SUCCESS || !cpu) { cpu = NULL; w = "map failed"; break; }
+        const uint64_t c = (uint64_t)(uintptr_t)cpu;
+        if (!(c & (al - 1))) break;
+        if (attempt) { shift = up(c, al) - c; break; }   // second try: alloc = sz + al, take the aligned part
+        destroy_mem(d, b, m); b = VK_NULL_HANDLE; m = VK_NULL_HANDLE; cpu = NULL; alloc = sz + al;
+    }
+    if (!w && g_addr_limit && (uint64_t)(uintptr_t)cpu + alloc > g_addr_limit) w = "mapping above the address limit (2^40)";
+    if (w) {
+        destroy_mem(d, b, m); free(p);
+        pthread_mutex_lock(&g_mu); g_allocs--; g_st.refused++; pthread_mutex_unlock(&g_mu);
+        *why = w; return NULL;
+    }
+    p->cpu = (uint8_t *)cpu + shift; p->size = sz; p->buf = b; p->buf_off = shift; p->mem = m; p->mem_off = shift; p->mtype = t;
+    p->use = (uint8_t)use; p->coherent = (uint8_t)g_coh[use]; p->tag = tag; p->alloc = alloc; p->map_base = cpu;
+    pthread_mutex_lock(&g_mu);
+    if (live_add(p)) { g_allocs--; g_st.refused++; pthread_mutex_unlock(&g_mu); destroy_mem(d, b, m); free(p); *why = "pool table full"; return NULL; }
+    g_st.created++; g_st.live[use]++; g_st.bytes[use] += sz;
+    pthread_mutex_unlock(&g_mu);
+    return p;
+}
+vkn_pool *vkn_pool_wrap(void *cpu, uint64_t size, uint64_t tag) {
+    if (!cpu || !size) return NULL;
+    vkn_pool *p = (vkn_pool *)calloc(1, sizeof *p); if (!p) return NULL;
+    p->cpu = (uint8_t *)cpu; p->size = size; p->wrapped = 1; p->coherent = 1; p->tag = tag; p->use = VKN_PU_N;
+    pthread_mutex_lock(&g_mu);
+    if (live_add(p)) { pthread_mutex_unlock(&g_mu); free(p); return NULL; }
+    g_st.wrapped++; g_st.wrapped_bytes += size;
+    pthread_mutex_unlock(&g_mu);
+    return p;
+}
+void vkn_pool_release(vkn_pool *p) {
+    if (!p) return;
+    pthread_mutex_lock(&g_mu);
+    uint32_t i = 0; while (i < g_nlive && g_live[i] != p) i++;
+    if (i == g_nlive || p->released) { pthread_mutex_unlock(&g_mu); vkn_logf(RED "pool release of %p: not a live pool (ignored)", (void *)p); return; }
+    g_live[i] = g_live[g_nlive - 1]; __atomic_store_n(&g_nlive, g_nlive - 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_slot[p->slot & 0xffff], NULL, __ATOMIC_SEQ_CST);
+    publish();
+    p->released = 1; p->release_ns = vkn_now_ns(); p->next = g_pending; g_pending = p;
+    g_st.released++;
+    if (p->wrapped) { g_st.wrapped--; g_st.wrapped_bytes -= p->size; } else { g_st.live[p->use]--; g_st.bytes[p->use] -= p->size; }
+    pthread_mutex_unlock(&g_mu);
+    vkn_pool_collect(0);
+}
+void vkn_pool_collect(int force) {
+    const vkn_dev *d = vkn_device();
+    const uint64_t now = vkn_now_ns(), grace = (uint64_t)__atomic_load_n(&g_grace_ms, __ATOMIC_RELAXED) * 1000000ull;
+    pthread_mutex_lock(&g_mu);
+    const int quiet = force || !__atomic_load_n(&g_readers, __ATOMIC_SEQ_CST);   // no lookup in flight: nothing old is read now
+    if (!quiet) { pthread_mutex_unlock(&g_mu); return; }
+    for (vkn_pool **pp = &g_pending; *pp;) {
+        vkn_pool *p = *pp;
+        if (!force && (now - p->release_ns < grace || p->refs > 0)) { pp = &p->next; continue; }
+        *pp = p->next;
+        if (!p->wrapped) { if (d) destroy_mem(d, p->buf, p->mem); g_allocs--; }
+        if (p->refs > 0) vkn_logf(RED "pool %p freed with %d borrower(s) still holding it (forced)", (void *)p, p->refs);
+        g_st.freed++; free(p);
+    }
+    for (snap **ps = &g_old_snaps; *ps;) {
+        snap *s = *ps;
+        if (!force && now - s->dead_ns < grace) { ps = &s->next; continue; }
+        *ps = s->next; free(s);
+    }
+    pthread_mutex_unlock(&g_mu);
+}
+void vkn_pool_set_grace_ms(uint32_t ms) { __atomic_store_n(&g_grace_ms, ms, __ATOMIC_RELAXED); }
+int vkn_pool_count(void) { return (int)__atomic_load_n(&g_nlive, __ATOMIC_RELAXED); }
+static vkn_pool *find_in(const snap *s, const void *cpu, uint64_t n) {
+    if (!s || !s->n) return NULL;
+    const uintptr_t a = (uintptr_t)cpu;
+    uint32_t lo = 0, hi = s->n;   // the last entry with lo <= a
+    while (lo < hi) { const uint32_t mid = (lo + hi) / 2; if (s->e[mid].lo <= a) lo = mid + 1; else hi = mid; }
+    if (!lo) return NULL;
+    const snap_ent *e = &s->e[lo - 1];
+    return a < e->hi && n <= e->hi - a ? e->p : NULL;
+}
+vkn_pool *vkn_pool_find(const void *cpu, uint64_t n) {
+    rd_enter(); vkn_pool *p = find_in(__atomic_load_n(&g_snap, __ATOMIC_SEQ_CST), cpu, n); rd_exit();
+    return p;
+}
+vkn_pool *vkn_pool_by_slot(uint32_t slot) {
+    rd_enter();
+    vkn_pool *p = __atomic_load_n(&g_slot[slot & 0xffff], __ATOMIC_SEQ_CST);
+    if (p && p->slot != slot) p = NULL;
+    rd_exit();
+    return p;
+}
+int vkn_pool_resolve(const void *cpu, uint64_t n, VkBuffer *buf, uint64_t *off) {
+    rd_enter();
+    const vkn_pool *p = find_in(__atomic_load_n(&g_snap, __ATOMIC_SEQ_CST), cpu, n);
+    const int ok = p && !p->wrapped;
+    if (ok) { *buf = p->buf; *off = p->buf_off + (uint64_t)((const uint8_t *)cpu - p->cpu); }
+    rd_exit();
+    return ok ? 0 : -1;
+}
+void vkn_pool_flush(const vkn_pool *p, uint64_t off, uint64_t n) {
+    ADD(flush_calls, 1);
+    if (!p || p->coherent || p->wrapped || !n || off >= p->size) return;
+    const vkn_dev *d = vkn_device(); if (!d) return;
+    if (n > p->size - off) n = p->size - off;
+    const uint64_t a = (p->mem_off + off) & ~(g_atom - 1), e = up(p->mem_off + off + n, g_atom);
+    const VkMappedMemoryRange r = {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = p->mem, .offset = a, .size = e >= p->alloc ? VK_WHOLE_SIZE : e - a};
+    vkFlushMappedMemoryRanges(d->dev, 1, &r);
+    ADD(flushes, 1);
+}
+int vkn_pool_borrow(const void *cpu, uint64_t n, VkDeviceMemory *mem, uint64_t *mem_off, uint32_t *mtype) {
+    if (!__atomic_load_n(&g_nlive, __ATOMIC_RELAXED)) return 0;   // (mode 0: nothing of ours exists)
+    pthread_mutex_lock(&g_mu);
+    vkn_pool *p = find_in(__atomic_load_n(&g_snap, __ATOMIC_SEQ_CST), cpu, n);   // (under g_mu: nothing is freed meanwhile)
+    const int ok = p && !p->wrapped && !p->released;
+    if (ok) { p->refs++; g_st.borrows++; g_st.borrowed_live++; *mem = p->mem; *mem_off = p->mem_off + (uint64_t)((const uint8_t *)cpu - p->cpu); *mtype = p->mtype; }
+    pthread_mutex_unlock(&g_mu);
+    return ok;
+}
+void vkn_pool_unborrow(VkDeviceMemory mem) {
+    if (!mem) return;
+    pthread_mutex_lock(&g_mu);
+    vkn_pool *hit = NULL;
+    for (uint32_t i = 0; i < g_nlive && !hit; i++) if (!g_live[i]->wrapped && g_live[i]->mem == mem) hit = g_live[i];
+    for (vkn_pool *p = g_pending; p && !hit; p = p->next) if (!p->wrapped && p->mem == mem) hit = p;
+    if (hit && hit->refs > 0) { hit->refs--; g_st.unborrows++; g_st.borrowed_live--; }
+    const int due = hit && hit->released;   // (read under g_mu: once unlocked another collect may free it)
+    pthread_mutex_unlock(&g_mu);
+    if (!hit) vkn_logf(RED "pool unborrow of memory %#llx: not one of our pools", (unsigned long long)(uintptr_t)mem);
+    else if (due) vkn_pool_collect(0);
+}
+void vkn_pool_stats_get(vkn_pool_stats *s) {
+    memset(s, 0, sizeof *s);
+    pthread_mutex_lock(&g_mu);   // the counters kept under g_mu
+    memcpy(s->live, g_st.live, sizeof s->live); memcpy(s->bytes, g_st.bytes, sizeof s->bytes);
+    s->wrapped = g_st.wrapped; s->wrapped_bytes = g_st.wrapped_bytes; s->created = g_st.created; s->refused = g_st.refused; s->released = g_st.released;
+    s->freed = g_st.freed; s->borrows = g_st.borrows; s->unborrows = g_st.unborrows; s->borrowed_live = g_st.borrowed_live; s->allocs = g_allocs;
+    for (vkn_pool *p = g_pending; p; p = p->next) s->pending++;
+    pthread_mutex_unlock(&g_mu);
+#define LD(f) s->f = __atomic_load_n(&g_st.f, __ATOMIC_RELAXED)   // the lock-free ones
+    LD(flush_calls); LD(flushes); LD(vpools); LD(vmap_calls); LD(vpages_mapped); LD(vpages_unmapped); LD(vpages_live); LD(vmap_refused);
+    LD(vresolve_one); LD(vresolve_split); LD(vresolve_unmapped); LD(vresolve_stale);
+#undef LD
+}
+
+// ---- virtual pools: a two-level page table of atomic entries, 0 = unmapped, else (pool slot << 32) | physical page ----
+struct vkn_vpool { uint64_t size, npages, nleaf, tag; uint64_t **leaf; uint64_t live; };
+vkn_vpool *vkn_vpool_create(uint64_t size, uint64_t tag) {
+    if (!size) return NULL;
+    vkn_vpool *v = (vkn_vpool *)calloc(1, sizeof *v); if (!v) return NULL;
+    v->size = size; v->npages = (size + 4095) >> 12; v->nleaf = (v->npages + VP_LEAF - 1) / VP_LEAF; v->tag = tag;
+    v->leaf = (uint64_t **)calloc((size_t)v->nleaf, sizeof *v->leaf);
+    if (!v->leaf) { free(v); return NULL; }
+    ADD(vpools, 1);
+    return v;
+}
+void vkn_vpool_destroy(vkn_vpool *v) {
+    if (!v) return;
+    __atomic_sub_fetch(&g_st.vpages_live, __atomic_load_n(&v->live, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+    for (uint64_t l = 0; l < v->nleaf; l++) free(v->leaf[l]);
+    free(v->leaf); free(v);
+    __atomic_sub_fetch(&g_st.vpools, 1, __ATOMIC_RELAXED);
+}
+uint64_t vkn_vpool_size(const vkn_vpool *v) { return v ? v->size : 0; }
+uint64_t vkn_vpool_tag(const vkn_vpool *v) { return v ? v->tag : 0; }
+static uint64_t *leaf_of(vkn_vpool *v, uint64_t l, int make) {
+    uint64_t *f = __atomic_load_n(&v->leaf[l], __ATOMIC_ACQUIRE);
+    if (f || !make) return f;
+    uint64_t *n = (uint64_t *)calloc(VP_LEAF, sizeof *n); if (!n) return NULL;
+    uint64_t *exp = NULL;
+    if (__atomic_compare_exchange_n(&v->leaf[l], &exp, n, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return n;
+    free(n); return exp;
+}
+int vkn_vpool_map(vkn_vpool *v, uint64_t voff, const vkn_pool *phys, uint64_t poff, uint64_t n) {
+    ADD(vmap_calls, 1);
+    if (!v || !n || ((voff | n) & 4095) || voff > v->size || n > v->size - voff || (phys && ((poff & 4095) || poff > phys->size || n > phys->size - poff)) ||
+        (phys && vkn_pool_by_slot(phys->slot) != phys)) { ADD(vmap_refused, 1); return -1; }
+    const uint64_t p0 = voff >> 12, np = n >> 12;
+    for (uint64_t k = 0; k < np; k++) if (!leaf_of(v, (p0 + k) / VP_LEAF, phys != NULL) && phys) { ADD(vmap_refused, 1); return -1; }   // (no memory: refused before any change)
+    int64_t dlive = 0;
+    for (uint64_t k = 0; k < np; k++) {
+        uint64_t *f = leaf_of(v, (p0 + k) / VP_LEAF, 0);
+        if (!f) continue;   // unmapping a never-mapped leaf: nothing there
+        const uint64_t e = phys ? (uint64_t)phys->slot << 32 | ((poff >> 12) + k) : 0;
+        const uint64_t old = __atomic_exchange_n(&f[(p0 + k) % VP_LEAF], e, __ATOMIC_ACQ_REL);
+        dlive += (e != 0) - (old != 0);
+    }
+    if (dlive) { __atomic_add_fetch(&v->live, (uint64_t)dlive, __ATOMIC_RELAXED); __atomic_add_fetch(&g_st.vpages_live, (uint64_t)dlive, __ATOMIC_RELAXED); }
+    if (phys) ADD(vpages_mapped, np); else ADD(vpages_unmapped, np);
+    return 0;
+}
+static uint64_t entry_at(const vkn_vpool *v, uint64_t pg) {
+    const uint64_t *f = __atomic_load_n(&v->leaf[pg / VP_LEAF], __ATOMIC_ACQUIRE);
+    return f ? __atomic_load_n(&f[pg % VP_LEAF], __ATOMIC_ACQUIRE) : 0;
+}
+int vkn_vpool_resolve(const vkn_vpool *v, uint64_t voff, uint64_t n, vkn_pool **phys, uint64_t *poff, uint64_t *contig) {
+    if (!v || !n || voff >= v->size || n > v->size - voff) return -1;   // (the pool records it reads: vkn_pool_by_slot's reader sections)
+    const uint64_t pg0 = voff >> 12, in = voff & 4095, last = (voff + n - 1) >> 12;
+    const uint64_t e0 = entry_at(v, pg0);
+    vkn_pool *p = e0 ? vkn_pool_by_slot((uint32_t)(e0 >> 32)) : NULL;
+    if (!p) {   // unmapped (or stale): the run of pages like it
+        if (e0) ADD(vresolve_stale, 1);
+        uint64_t pg = pg0 + 1;
+        while (pg <= last) { const uint64_t e = entry_at(v, pg); if (e && vkn_pool_by_slot((uint32_t)(e >> 32))) break; pg++; }
+        const uint64_t run = (pg << 12) - voff;
+        *phys = NULL; *poff = 0; *contig = run < n ? run : n;
+        ADD(vresolve_unmapped, 1);
+        return 0;
+    }
+    uint64_t pg = pg0 + 1;
+    while (pg <= last && entry_at(v, pg) == e0 + (pg - pg0)) pg++;
+    const uint64_t run = (pg << 12) - voff;
+    *phys = p; *poff = ((e0 & 0xffffffffull) << 12) + in; *contig = run < n ? run : n;
+    if (*contig == n) ADD(vresolve_one, 1); else ADD(vresolve_split, 1);
+    return 1;
+}
+#endif

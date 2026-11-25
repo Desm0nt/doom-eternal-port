@@ -28,6 +28,7 @@
 #include "../gfx/vkn/vkn.h"
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_mode.h"
+#include "hle_etr_vkn_pool.h"
 #include "hle_etr_vkn_stack.h"
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
@@ -54,7 +55,7 @@ static const etr_entry_def k_ent[] = {
 };
 enum { N_ENT = sizeof k_ent / sizeof k_ent[0] };
 _Static_assert(N_ENT == ETR_VKN_USED, "entry table");
-typedef struct { void *native, *old; void **impl; int nvn; _Atomic uint32_t resolved; uint8_t implemented; } etr_entry;
+typedef struct { void *native, *old, *along, **along_old; void **impl; int nvn; _Atomic uint32_t resolved; uint8_t implemented; } etr_entry;   // along: package 1.3
 static etr_entry g_ent[N_ENT];
 static _Atomic uint32_t g_unused_resolved, g_used_resolved, g_lookups;
 
@@ -69,6 +70,12 @@ int etr_vkn_native(const char *name, void *fn) {
     g_ent[k].native = fn;
     return 0;
 }
+int etr_vkn_alongside(const char *name, void *fn, void **old) {
+    const int k = ent_find(name);
+    if (k < 0 || !fn || !old || g_ent[k].along) { LOG(RED "[vkn] alongside wrapper for %s refused (%s)", name, k < 0 ? "not a used entry" : "wrapped already or no function"); return -1; }
+    g_ent[k].along = fn; g_ent[k].along_old = old;
+    return 0;
+}
 void etr_vkn_nvn_resolved(unsigned i, const char *name, void **impl, int implemented) {
     atomic_fetch_add(&g_lookups, 1);
     const int k = ent_find(name);
@@ -77,12 +84,14 @@ void etr_vkn_nvn_resolved(unsigned i, const char *name, void **impl, int impleme
     if (atomic_fetch_add(&e->resolved, 1)) return;   // first resolution only
     e->nvn = (int)i; e->impl = impl; e->old = impl ? *impl : NULL; e->implemented = (uint8_t)!!implemented;
     const uint32_t n = atomic_fetch_add(&g_used_resolved, 1) + 1;
+    if (e->along && impl) { *e->along_old = *impl; *impl = e->along; }   // [1.3] the wrapper calls today's implementation (modes 2 and 1)
     if (g_mode == VKN_NATIVE && e->native && impl) *impl = e->native;   // (mode 1: refused at boot until stage 2)
     const etr_entry_def *d = &k_ent[k];
     LOG("%s[vkn] NVN entry %u/%d %s: game slot main+%#x, HLE #%u, %u call sites (proc-table %u, wrapper hook %u, resource hook %u, not needed %u), %s: %s", implemented ? "" : RED, n, N_ENT, name,
         d->game_slot, i, d->sites, d->proc, d->wrap, d->res, d->none, k_group[d->group],
         g_mode == VKN_NATIVE && e->native ? "native" : implemented ? (e->native ? "old path (HLE; native registered, mode 2)" : "old path (HLE)")
                                                                    : "UNIMPLEMENTED in the HLE (red stub)");
+    if (e->along && impl) LOG("[vkn] NVN entry %s: route B's alongside wrapper installed (today's function runs inside it)", name);   // [1.3]
 }
 
 // ---- nvnPrivate0 ----
@@ -123,6 +132,7 @@ static void *census_thread(void *arg) {
     for (;;) {
         sleep(10);
         np0_check("census");
+        etr_vkn_pool_census();   // [1.3] a line when the pools changed (DM_VK_NATIVE_POOL != 0)
         const uint32_t used = atomic_load(&g_used_resolved), unused = atomic_load(&g_unused_resolved);
         if (used + unused == last) continue;   // the loader resolves everything once at device init: a line when the picture changes
         last = used + unused;
@@ -150,6 +160,7 @@ void etr_vkn_after_load(void) {
     np0_init(m);
     if (!np0_check("boot") && g_np0_ok) LOG("[vkn] nvnPrivate0 = 0 at boot: the wrappers call the NVN slots (the only path our driver sees)");
     etr_vkn_stack_selftest();
+    etr_vkn_pool_install(m->base, m->size, m->text_end);   // [1.3] DM_VK_NATIVE_POOL (hle_etr_vkn_pool.c): before the game's NVN loader resolves names
     LOG("[vkn] entry table: %d entries main calls (%d call sites in %d functions), %d names its loader resolves; native functions registered: none yet (package 1.2: skeleton)",
         N_ENT, ETR_VKN_SITES, ETR_VKN_FUNCS, ETR_VKN_RESOLVED);
     pthread_t t;

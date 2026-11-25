@@ -648,6 +648,13 @@ int present(void*,void*,VkImage source,VkFormat source_format,uint32_t width,uin
 }
 // [ETERNAL zcfix] instance-level entry points for the engine (it links only the loader stub's device-level names): vkGetPhysicalDevice*2 queries
 extern "C" PFN_vkVoidFunction dm_vk_instance_proc(const char *name){return instance?vkGetInstanceProcAddr(instance,name):nullptr;}
+// [ETERNAL route B] the doors of the shared native core (dm/gfx/vkn/vkn_core.c, weak there; as DOS2's front end has them): the device of this
+// front end (1 = it exists; made before dm_main) and the queue lock around the core's own submits (its one-shot command buffers: the pool
+// self-test of package 1.3 at boot). The lock is render_mutex, the present's; the translator's submits (xbg_game.cpp) do not take it, so
+// at DM_VK_NATIVE=2 route B submits only before the game runs. Nothing calls these at DM_VK_NATIVE=0.
+extern "C" int dm_vk_handles(VkInstance *i,VkPhysicalDevice *p,VkDevice *d,VkQueue *q,uint32_t *f){if(!device)return 0;*i=instance;*p=physical;*d=device;*q=queue;*f=family;return 1;}
+extern "C" void dm_present_queue_lock(void){render_mutex.lock();}
+extern "C" void dm_present_queue_unlock(void){render_mutex.unlock();}
 // [ETERNAL][cpu-pin] Called by hle_nvn.c (weak-linked there): x_thread once at its start (registers the translator), x_submit at every submit (the re-pin).
 extern "C" void dm_pin_translator_start(void){
     std::call_once(pin_cfg_once,[]{

@@ -30,8 +30,13 @@
 //     reads (hashed when the draw is recorded: where an arena block lies and how the draw-cost folds split offsets between bind and draw
 //     may differ between the modes, what the GPU reads may not); timestamps left out; the log restarts after a submission when nothing
 //     records (long runs).
+// [ETERNAL pool] package 1.3 (vkn_pool_test.c): memory types configurable (mk_mem_n / mk_mem_fl, default the three of DOS2), host-visible
+// memory page aligned (mmap: pools are mprotected by the dirty tracker), vkFlushMappedMemoryRanges / vkInvalidateMappedMemoryRanges
+// counted, vkCmdFillBuffer logged, and with mk_exec_xfer the transfers of a submitted command buffer executed on the CPU copies of the
+// buffers (buffer copies, fills) - mk_gpu_stale makes the "GPU" read zeros instead (a type the GPU does not see coherently).
 #ifndef VKN_MOCK_VK_H
 #define VKN_MOCK_VK_H
+#include <sys/mman.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -105,6 +110,7 @@ typedef struct mk_obj {
     // [stage 4: queries] occlusion pools: samples and state per query (0 undefined, 1 reset, 2 active, 3 available)
     int qocclusion; uint32_t *qocc; uint8_t *qst;
     uint16_t *dpx;                                                // [stage 5.1 A5] D16 image: the depth model's texels (mk_depth_on)
+    uint64_t mmap_len;                                            // [ETERNAL pool] memory: cpu is an mmap of this length
 } mk_obj;
 
 static pthread_mutex_t mk_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -143,6 +149,7 @@ enum { MK_E_BEGIN_CB = 1, MK_E_END_CB, MK_E_SUBMIT, MK_E_PRESENT, MK_E_PRESENT_W
        MK_E_COPY_BUF, MK_E_PUSH,                                                 // [stage 4: GPU BC route] buffer copies, push constants
        MK_E_COPY_IMG_BUF,                                                        // [stage 5.1 A5] image -> buffer copies (logged with mk_depth_on only)
        MK_E_NEXT_SUBPASS, MK_E_EXECUTE,                                          // [P10] a[0] of EXECUTE: one secondary buffer (an entry each)
+       MK_E_FILL_BUF,                                                            // [ETERNAL pool] a[0] buffer, off[0] offset, off[1] size, u[0] word
        MK_E_N };
 static const char *const mk_ev_name[MK_E_N] MK_U = {"?", "begin", "end", "submit", "present", "present-wait", "barrier", "copy-buf-img", "copy-img",
     "blit", "clear-color-img", "clear-ds-img", "begin-rp", "end-rp", "clear-att", "bind-pipe", "bind-sets", "bind-vb", "bind-ib", "viewport",
@@ -150,7 +157,8 @@ static const char *const mk_ev_name[MK_E_N] MK_U = {"?", "begin", "end", "submit
     "begin-query", "end-query", "copy-query", "begin-cond", "end-cond",   // [stage 4: queries]
     "copy-buf", "push",                                                  // [stage 4: GPU BC route]
     "copy-img-buf",                                                      // [stage 5.1 A5]
-    "next-subpass", "execute"};                                          // [P10]
+    "next-subpass", "execute",                                           // [P10]
+    "fill-buf"};                                                         // [ETERNAL pool]
 typedef struct mk_ev {
     int op; VkCommandBuffer cb; uint64_t seq;
     uint64_t a[4];                 // handles (image / buffer / pipeline / set / pass / framebuffer / fence), by op
@@ -194,7 +202,7 @@ static void mk_del(uint64_t h, int kind) {
         mk_err("destroy of %s %#llx while a pending submission uses it", mk_kind_name[kind], (unsigned long long)h);
     if (!o) mk_err("destroy of %s %#llx that is not a live %s", mk_kind_name[kind], (unsigned long long)h, mk_kind_name[kind]);
     else {
-        o->live = 0; mk_destroyed[kind]++; if (kind == MK_MEMORY) { free(o->cpu); o->cpu = NULL; }
+        o->live = 0; mk_destroyed[kind]++; if (kind == MK_MEMORY) { if (o->mmap_len) munmap(o->cpu, (size_t)o->mmap_len); else free(o->cpu); o->cpu = NULL; }
         if (kind == MK_IMAGE) { free(o->dpx); o->dpx = NULL; }   // [stage 5.1 A5]
         if (kind == MK_DPOOL)   // its sets die with it
             for (uint32_t i = 0; i < mk_nobj; i++) { mk_obj *s = mk_obj_tab[i]; if (s->kind == MK_DSET && s->live && s->dpool == h) { s->live = 0; mk_destroyed[MK_DSET]++; } }
@@ -268,13 +276,18 @@ void dm_present_queue_unlock(void) {
 
 // ---------------------------------------------------------------- physical device
 static void mk_dev_check(VkDevice d, const char *fn) { if (d != MK_DEV) mk_err("%s on device %p", fn, (void *)d); }
+// [ETERNAL pool] the memory types the device reports (index = type); the host-visible ones get CPU memory
+static uint32_t mk_mem_n = 3;
+static VkMemoryPropertyFlags mk_mem_fl[8] = {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT};
+static int mk_exec_xfer MK_U, mk_gpu_stale MK_U, mk_flushes MK_U, mk_invalidates MK_U, mk_fail_alloc MK_U;   // mk_fail_alloc: the next N vkAllocateMemory fail
+static uint32_t mk_mem_bits(void) { return (1u << mk_mem_n) - 1; }
 void vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice p, VkPhysicalDeviceMemoryProperties *m) {
     if (p != MK_PHYS) mk_err("memory properties of %p", (void *)p);
     memset(m, 0, sizeof *m);
-    m->memoryTypeCount = 3;
-    m->memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-    m->memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-    m->memoryTypes[2].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    m->memoryTypeCount = mk_mem_n;   // [ETERNAL pool] configurable (default: the three types of DOS2's mock)
+    for (uint32_t i = 0; i < mk_mem_n; i++) m->memoryTypes[i].propertyFlags = mk_mem_fl[i];
     m->memoryHeapCount = 1; m->memoryHeaps[0].size = 8ull << 30; m->memoryHeaps[0].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
 }
 void vkGetPhysicalDeviceProperties(VkPhysicalDevice p, VkPhysicalDeviceProperties *o) {
@@ -324,21 +337,31 @@ void vkDestroyBuffer(VkDevice d, VkBuffer b, const VkAllocationCallbacks *a) { (
 void vkGetBufferMemoryRequirements(VkDevice d, VkBuffer b, VkMemoryRequirements *r) {
     (void)d; pthread_mutex_lock(&mk_mu); mk_obj *o = mk_find((uint64_t)(uintptr_t)b, MK_BUFFER);
     if (!o) mk_err("buffer requirements of a dead buffer");
-    r->size = o ? (o->size + 255) & ~255ull : 256; r->alignment = 256; r->memoryTypeBits = 0x7;
+    r->size = o ? (o->size + 255) & ~255ull : 256; r->alignment = 256; r->memoryTypeBits = mk_mem_bits();
     pthread_mutex_unlock(&mk_mu);
 }
 void vkGetImageMemoryRequirements(VkDevice d, VkImage img, VkMemoryRequirements *r) {
     (void)d; pthread_mutex_lock(&mk_mu); mk_obj *o = mk_find((uint64_t)(uintptr_t)img, MK_IMAGE);
     if (!o) mk_err("image requirements of a dead image");
     const uint64_t px = o ? (uint64_t)o->ici.extent.width * o->ici.extent.height * o->ici.extent.depth * o->ici.arrayLayers * o->ici.samples : 1;
-    r->size = (px * 16 * 2 + 4095) & ~4095ull; r->alignment = 4096; r->memoryTypeBits = 0x7;
+    r->size = (px * 16 * 2 + 4095) & ~4095ull; r->alignment = 4096; r->memoryTypeBits = mk_mem_bits();
     pthread_mutex_unlock(&mk_mu);
 }
 VkResult vkAllocateMemory(VkDevice d, const VkMemoryAllocateInfo *ai, const VkAllocationCallbacks *a, VkDeviceMemory *out) {
     (void)a; mk_dev_check(d, "vkAllocateMemory");
-    if (ai->memoryTypeIndex >= 3 || !ai->allocationSize) mk_err("vkAllocateMemory: type %u size %llu", ai->memoryTypeIndex, (unsigned long long)ai->allocationSize);
+    if (mk_fail_alloc > 0) { mk_fail_alloc--; return VK_ERROR_OUT_OF_DEVICE_MEMORY; }   // [ETERNAL pool]
+    if (ai->memoryTypeIndex >= mk_mem_n || !ai->allocationSize) mk_err("vkAllocateMemory: type %u size %llu", ai->memoryTypeIndex, (unsigned long long)ai->allocationSize);
     pthread_mutex_lock(&mk_mu); mk_obj *o; const uint64_t h = mk_new(MK_MEMORY, &o); o->size = ai->allocationSize; o->mem_type = ai->memoryTypeIndex;
-    if (ai->memoryTypeIndex == 1 || ai->memoryTypeIndex == 2) o->cpu = calloc(1, (size_t)ai->allocationSize);
+    if (ai->memoryTypeIndex < mk_mem_n && (mk_mem_fl[ai->memoryTypeIndex] & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {   // [ETERNAL pool] page aligned, zeroed
+        const size_t len = (size_t)((ai->allocationSize + 4095) & ~4095ull);
+#ifdef MAP_32BIT   // below 2 GB on x86-64: route B pools must lie below 2^40 (the sanitizers keep the low 2 GB for the application)
+        void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+        if (p == MAP_FAILED) p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#else
+        void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#endif
+        if (p != MAP_FAILED) { o->cpu = p; o->mmap_len = len; }
+    }
     pthread_mutex_unlock(&mk_mu);
     *out = (VkDeviceMemory)(uintptr_t)h; return VK_SUCCESS;
 }
@@ -594,6 +617,7 @@ void vkDestroyFence(VkDevice d, VkFence f, const VkAllocationCallbacks *a) {
 }
 static void mk_replay(mk_obj *cbo, VkCommandBuffer cb); static mk_obj mk_subview;
 static void mk_jr_submit(mk_obj *cbo, VkCommandBuffer cb, const mk_ev *sub);   // [stage 5.5]
+static void mk_xfer_exec(const mk_obj *cbo, VkCommandBuffer cb);   // [ETERNAL pool]
 static VkCommandBuffer mk_last_submitted;
 VkResult vkQueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFence fence) {
     pthread_mutex_lock(&mk_mu);
@@ -605,7 +629,7 @@ VkResult vkQueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFence fe
         const VkCommandBuffer cb = si[i].pCommandBuffers[j];
         mk_obj *o = mk_cb(cb, "vkQueueSubmit", 2); mk_last_submitted = cb;
         mk_ev *e = mk_log(cb, MK_E_SUBMIT); e->a[0] = (uint64_t)(uintptr_t)fence; e->qlock = mk_qlock_depth; e->u[0] = (uint32_t)s;
-        if (o) { mk_replay(o, cb); if (mk_fence_hold) o->pend_seq = s; }
+        if (o) { mk_replay(o, cb); if (mk_fence_hold) o->pend_seq = s; if (mk_exec_xfer) mk_xfer_exec(o, cb); }
         if (o && mk_jr_on) mk_jr_submit(o, cb, e);   // [stage 5.5]
     }
     if (mk_jr_on && !mk_jr_recording()) mk_ev_base = mk_seq;   // [stage 5.5] nothing records: the log starts again
@@ -843,6 +867,40 @@ void vkCmdPushConstants(VkCommandBuffer cb, VkPipelineLayout l, VkShaderStageFla
     if (!mk_find(MK_H(l), MK_PL)) mk_err("vkCmdPushConstants: dead pipeline layout");
     (void)st; e->a[0] = MK_H(l); e->u[4] = off; e->u[5] = size; memcpy(e->u, v, size < 16 ? size : 16);
     pthread_mutex_unlock(&mk_mu);
+}
+// [ETERNAL pool] vkCmdFillBuffer (logged), the flush / invalidate counters, the transfer execution of mk_exec_xfer
+void vkCmdFillBuffer(VkCommandBuffer cb, VkBuffer dst, VkDeviceSize off, VkDeviceSize size, uint32_t data) {
+    pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdFillBuffer", MK_E_FILL_BUF);
+    mk_obj *od = mk_find(MK_H(dst), MK_BUFFER);
+    if (!od) mk_err("vkCmdFillBuffer: dead buffer");
+    else if ((off & 3) || (size != VK_WHOLE_SIZE && ((size & 3) || off + size > od->size))) mk_err("vkCmdFillBuffer: bad range");
+    e->a[0] = MK_H(dst); e->off[0] = off; e->off[1] = size == VK_WHOLE_SIZE && od ? od->size - off : size; e->u[0] = data;
+    pthread_mutex_unlock(&mk_mu);
+}
+VkResult vkFlushMappedMemoryRanges(VkDevice d, uint32_t n, const VkMappedMemoryRange *r) {
+    mk_dev_check(d, "vkFlushMappedMemoryRanges"); pthread_mutex_lock(&mk_mu);
+    for (uint32_t i = 0; i < n; i++) { mk_obj *o = mk_find(MK_H(r[i].memory), MK_MEMORY); if (!o || !o->mapped) mk_err("flush of memory that is not mapped");
+        else if (r[i].size != VK_WHOLE_SIZE && r[i].offset + r[i].size > o->size) mk_err("flush range outside the memory"); }
+    mk_flushes += (int)n; pthread_mutex_unlock(&mk_mu); return VK_SUCCESS;
+}
+VkResult vkInvalidateMappedMemoryRanges(VkDevice d, uint32_t n, const VkMappedMemoryRange *r) {
+    (void)r; mk_dev_check(d, "vkInvalidateMappedMemoryRanges"); pthread_mutex_lock(&mk_mu); mk_invalidates += (int)n; pthread_mutex_unlock(&mk_mu); return VK_SUCCESS;
+}
+static void mk_xfer_exec(const mk_obj *cbo, VkCommandBuffer cb) {   // under mk_mu, at the submit
+    for (uint64_t q = cbo->ev_first; q < mk_seq; q++) {
+        const mk_ev *e = mk_ev_at(q); if (!e || e->cb != cb) continue;
+        if (e->op == MK_E_COPY_BUF) {
+            mk_obj *s = mk_find(e->a[0], MK_BUFFER), *t = mk_find(e->a[1], MK_BUFFER);
+            if (!s || !t || !s->cpu || !t->cpu) continue;
+            if (mk_gpu_stale) memset((uint8_t *)t->cpu + e->off[1], 0, (size_t)e->off[2]);
+            else memmove((uint8_t *)t->cpu + e->off[1], (const uint8_t *)s->cpu + e->off[0], (size_t)e->off[2]);
+        } else if (e->op == MK_E_FILL_BUF) {
+            mk_obj *t = mk_find(e->a[0], MK_BUFFER);
+            if (!t || !t->cpu || mk_gpu_stale) continue;
+            uint32_t *w = (uint32_t *)((uint8_t *)t->cpu + e->off[0]);
+            for (uint64_t i = 0; i < e->off[1] / 4; i++) w[i] = e->u[0];
+        }
+    }
 }
 static MK_U const uint8_t *mk_buf_cpu(VkBuffer b) { pthread_mutex_lock(&mk_mu); mk_obj *o = mk_find(MK_H(b), MK_BUFFER); pthread_mutex_unlock(&mk_mu); return o ? (const uint8_t *)o->cpu : NULL; }
 static int mk_img_props_fail;   // vkGetPhysicalDeviceImageFormatProperties reports VK_ERROR_FORMAT_NOT_SUPPORTED
