@@ -235,8 +235,8 @@ int main(void) {
     HAS("[vkn] mtf: native frame ready: 13 contexts"); HAS("[vkn] rpass: render pass objects");
     HAS("[vkn] frame/10s: 6 frames"); HAS("[vkn] passes/10s:"); HAS("[vkn] PASSLOG frame"); HAS("POST_PROCESS_GUI: 1 colour");
     CHECK(strstr(out, "VAL 0 MK 0") != NULL);
-    if (count(out, RED) != 2) printf("%s\n", out);
-    CHECK(count(out, RED) == 2);   // nvnPrivate0 (fake main), FlushTexels unimplemented
+    if (count(out, RED) != 3) printf("%s\n", out);
+    CHECK(count(out, RED) == 3);   // nvnPrivate0 (fake main), FlushTexels unimplemented, [2.2] state: the fake main has no RB_GL_State (nothing patched)
     CHECK(run(run_each, "run_each", out, sizeof out) == 0); HAS("DM_VK_NATIVE_SUBMIT=0 (one vkQueueSubmit per buffer, as the game)");
     CHECK(run(run_forced, "run_forced", out, sizeof out) == 0); HAS(RED "[vkn] mtf: the event wait of context 12");
     if (g_fails) { printf("etr_vkn_frame_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
