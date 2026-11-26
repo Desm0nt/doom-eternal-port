@@ -118,6 +118,8 @@
 #include "../gfx/vkn/vkn_policy.h"
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_pool.h"
+#include "hle_etr_vkn_ghost.h"   // [fast33] the ghost's storage watch (weak)
+int etr_vkn_ghost_pool(int ev, const void *lo, uint64_t size) __attribute__((weak));
 #include "hle_etr_vkn_stack.h"
 #include "../gfx/vkn/vkn_tcnt.h"   // [3.14] per-thread counters
 
@@ -305,6 +307,7 @@ uint32_t etr_vkn_pool_create_hook(uint64_t size, uint32_t align, int32_t type) {
     prec *r = rec_put(obj);
     if (r) { r->vp = vp; r->id = (uint32_t)id; r->type = (int8_t)type; r->ours = 1; r->flags = flags; g_id_obj[id] = obj; }
     pthread_mutex_unlock(&g_rec_mu);
+    if (etr_vkn_ghost_pool && vp) etr_vkn_ghost_pool(ETR_GW_POOL_INIT, vp->cpu, vp->size);   // [fast33]
     if (!r) LOG(RED "[vkn] pool record table full: pool #%d is ours but not findable by object (its storage free still is)", id);
     const uint64_t n = atomic_fetch_add(&c_ours, 1); atomic_fetch_add(&c_by_type[type], 1);
     if (n < 16) LOG("[vkn] pool #%d type %d (%s) %.2f MB align %#x: our memory %p (Vulkan type %u, %s, %s), caller main+%#llx", id, type, vkn_pool_use_name(use),
@@ -622,6 +625,7 @@ static uint8_t w_init(void *pool, const void *b) {
     prec *r = rec_put(pool);
     if (r) { r->vp = vp; r->vv = vv; r->flags = (uint32_t)flags; r->ours = 0; }
     pthread_mutex_unlock(&g_rec_mu);
+    if (etr_vkn_ghost_pool && vp) etr_vkn_ghost_pool(ETR_GW_POOL_INIT, vp->cpu, vp->size);   // [fast33]
     if (!r) { if (vp) vkn_pool_release(vp); if (vv) vkn_vpool_destroy(vv); }
     return ok;
 }
@@ -630,6 +634,7 @@ static void w_fini(void *pool) {
     pthread_mutex_lock(&g_rec_mu);
     const int i = rec_find(pool); have = i >= 0; if (have) { r = g_rec[i]; if (r.ours) g_rec[i].finalized = 1; else rec_del(pool); }
     pthread_mutex_unlock(&g_rec_mu);
+    if (have && r.vp && etr_vkn_ghost_pool) etr_vkn_ghost_pool(ETR_GW_POOL_FINI, r.vp->cpu, r.vp->size);   // [fast33] (before the release)
     g_old_fini(pool);
     if (have && !r.ours) { if (r.vp) vkn_pool_release(r.vp); if (r.vv) { vr_del(r.vv); vgrave_put(r.vv); } }   // [2.13] the page map goes after a grace (draws resolve through it)
 }

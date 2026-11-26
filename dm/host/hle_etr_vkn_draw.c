@@ -116,6 +116,11 @@
 #include "hle_etr_vkn_pc16.h"    // [3.7] the 16 bytes per draw as push constants (the SPIR-V rewrite)
 #include "hle_etr_vkn_tricull.h" // [3.15 26.11] the pre-pass without the culling geometry stage
 #include "hle_etr_vkn_warm.h"    // [3.3] the warm-up: a program is ready, the doors its replay builds through (end of this file)
+#include "hle_etr_vkn_ghost.h"   // [fast33] the ghost's storage watch (weak)
+int etr_vkn_ghost_mem(int ev, int ctx, uint64_t addr, uint64_t n) __attribute__((weak));
+int etr_vkn_ghost_img(vkn_img *im, int ctx, int kind) __attribute__((weak));
+void etr_vkn_ghost_install(int want) __attribute__((weak));
+void etr_vkn_ghost_watch_id(uint32_t id, const char *why) __attribute__((weak));
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -884,6 +889,7 @@ static int ov_desc(dctx *c, rdesc *d, ovl *o, uint64_t n, int dynamic) {
 }
 static int buf_desc(dctx *c, rdesc *d, uint64_t addr, uint64_t n, int storage, int dynamic, int skip_pc, rinfo *ri) {
     ovl *skipped = NULL;
+    if (storage && etr_vkn_ghost_mem) etr_vkn_ghost_mem(ETR_GW_SSBO_DRAW, t_draw_ctx, addr, n);   // [fast33]
     if (!storage) for (uint32_t k = 0; k < c->nov; k++)
         if (c->ov[k].addr == addr) {
             if (skip_pc && c->ov[k].pc_only) { skipped = &c->ov[k]; break; }
@@ -1026,7 +1032,8 @@ static int resolve_one(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, float
             if (!v) return -1;
         }
         if (img && im && etr_vkn_fault_mark_written) etr_vkn_fault_mark_written(im);   // [С4/1 fast28] its storage no longer holds its texels
-        if (img && im) { vkn_img_stamp_by(im, t_draw_ctx, VKN_WK_STORAGE_DRAW); ri->tex = 1; }   // [pic29] written now (as far as we know)
+        if (img && im) { vkn_img_stamp_by(im, t_draw_ctx, VKN_WK_STORAGE_DRAW); ri->tex = 1;   // [pic29] written now (as far as we know)
+            if ((__atomic_load_n(&im->alias, __ATOMIC_RELAXED) & ETR_GW_BIT) && etr_vkn_ghost_img) etr_vkn_ghost_img(im, t_draw_ctx, VKN_WK_STORAGE_DRAW); }   // [fast33]
         else if (im && etr_vkn_stale_sampled) { etr_vkn_stale_sampled(im, t & 0xfffff, t_draw_ctx, 0); ri->tex = 2; }   // [pic29] sampled long after its last write?
         ri->im = im; ri->t = t & 0xfffff;
         d->view = v; d->gen = gen;
@@ -1084,7 +1091,8 @@ static int desc_same(const rdesc *a, const rdesc *b) {   // the set's content (d
 static void replay(dctx *c, const rinfo *ri) {   // a reused binding: its counters and image side effects as resolve_one would have done them
     for (int j = 0; j < 3 && ri->k[j]; j++) kadd(c, ri->k[j] - 1, 1);
     if (ri->sink && etr_vkn_fault_note) etr_vkn_fault_note(ETR_FN_SINK_DRAW, 1);
-    if (ri->tex == 1 && ri->im) { if (etr_vkn_fault_mark_written) etr_vkn_fault_mark_written(ri->im); vkn_img_stamp_by(ri->im, t_draw_ctx, VKN_WK_STORAGE_DRAW); }
+    if (ri->tex == 1 && ri->im) { if (etr_vkn_fault_mark_written) etr_vkn_fault_mark_written(ri->im); vkn_img_stamp_by(ri->im, t_draw_ctx, VKN_WK_STORAGE_DRAW);
+        if ((__atomic_load_n(&ri->im->alias, __ATOMIC_RELAXED) & ETR_GW_BIT) && etr_vkn_ghost_img) etr_vkn_ghost_img(ri->im, t_draw_ctx, VKN_WK_STORAGE_DRAW); }   // [fast33] (memo replay)
     else if (ri->tex == 2 && ri->im && etr_vkn_stale_sampled) etr_vkn_stale_sampled(ri->im, ri->t, t_draw_ctx, 0);
 }
 static memo *memo_get(dctx *c, const gprog *g) {
@@ -1462,6 +1470,12 @@ static void draw_dump(dctx *c, etr_vkn_rec *r, int i, const gprog *g, const etr_
         if (ok && etr_vkn_tex_id_view) etr_vkn_tex_id_view(t & 0xfffff, &v, &u, &gen, &im);
         DA("; tex binding %u (stage %d, source %u, bank word %#x): handle %#x%s (game memory %#x) -> id %u image #%llx %ux%u fmt %d", x->binding, ns, x->source, x->slot, t,
            fo ? " FROM AN UPDATE" : "", m, t & 0xfffff, (unsigned long long)(im ? im->tag : 0), im ? im->d.w : 0, im ? im->d.h : 0, im ? (int)im->d.format : 0);
+        if (im) {   // [fast33] its last writer, and the ghost watch takes its storage
+            const uint32_t lw = __atomic_load_n(&im->last_write, __ATOMIC_RELAXED);
+            if (lw) DA(" (last written %u frames ago, ctx %d kind %u)", vkn_img_frame() + 1 - lw, (int)__atomic_load_n(&im->wctx, __ATOMIC_RELAXED) - 1, (unsigned)__atomic_load_n(&im->wkind, __ATOMIC_RELAXED));
+            else DA(" (never written)");
+            if (ok && etr_vkn_ghost_watch_id) etr_vkn_ghost_watch_id(t & 0xfffff, i >= 0 && i < CTX_N ? kc[i] : "?");
+        }
     }
     for (int ns = 0; ns < 2 && st; ns++) {   // UBO slot 0 of VS / FS
         const etr_vkn_range ur = st->ub[ns][0];
@@ -1765,6 +1779,7 @@ static void n_update_ubo(NVNcommandBuffer *nc, NVNbufferAddress buf, size_t bufs
     int i = -1; dctx *c = dc_of(nc, NULL, &i, NULL);
     if (!c) { NOREC(fn_ubu, "nvnCommandBufferUpdateUniformBuffer", nc, buf, bufsz, off, n, data); return; }
     const uint64_t t0 = vkn_mprof_pre_begin((uint32_t)i);   // [хвосты 26.11] the 16 bytes of the coming draw (when that draw is sampled)
+    if (etr_vkn_ghost_mem && off >= 0) etr_vkn_ghost_mem(ETR_GW_UBO, i, buf + (uint64_t)off, n);   // [fast33] (the old path writes these bytes into game memory and drops the images over them)
     update_ubo(c, buf, bufsz, off, n, data);
     vkn_mprof_pre_end((uint32_t)i, VKN_MP_D_UBO16, t0);
 }
@@ -2021,6 +2036,7 @@ void etr_vkn_draw_install(const void *main_base, uint64_t main_size) {
     { const char *e = getenv("DM_VK_NATIVE_DRAWDUMP"); const char *lst = e && *e ? e : "efbce3f544bfe505,075e875d58d544ba";   // [fast32] (the ghost's two programs; 0 = off)
       g_dd_n = 0;
       if (strcmp(lst, "0")) for (const char *q = lst; *q && g_dd_n < DD_KEYS;) { char *end; const unsigned long long v = strtoull(q, &end, 16); if (end == q) break; g_dd_key[g_dd_n++] = v; q = *end ? end + 1 : end; }
+      if (etr_vkn_ghost_install) etr_vkn_ghost_install(g_dd_n > 0);   // [fast33] DM_VK_NATIVE_GHOSTWATCH (default: on while DRAWDUMP lists keys)
       LOG("[vkn] draw [fast32]: DM_VK_NATIVE_UBOWORD=%d (UBO words read at record time see this recording's UpdateUniformBuffer bytes first); DM_VK_NATIVE_DRAWDUMP: %d program key(s), 3 draws each every 10 s", g_uboword, g_dd_n); }
     { const char *e = getenv("DM_GFX_UBO_SSBO_CAP"); if (e && *e) { const uint64_t v = strtoull(e, NULL, 0); if (v) g_ssbo_cap = v; } }
     int bad = 0;

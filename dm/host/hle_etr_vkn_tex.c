@@ -67,6 +67,9 @@
 #include "hle_etr_vkn_texfill.h"   // [2.12] the fill of our images at DM_VK_NATIVE=1
 #include "hle_etr_vkn_view.h"      // [С4/1 fast28] heap views: 3D for a 3D image, RGBX alpha; the registered view of an id
 #include "hle_etr_vkn_fault.h"     // [С4/1 fast28] DM_VK_NATIVE_FAULTCHECK bit 1: a finalized texture leaves the heap
+#include "hle_etr_vkn_ghost.h"     // [fast33] the ghost's storage watch (weak)
+int etr_vkn_ghost_reg(uint32_t id, const void *obj, uint64_t serial, const vkn_img *img) __attribute__((weak));
+void etr_vkn_ghost_census(void) __attribute__((weak));
 #include "hle_etr_vkn_alias.h"     // [С4/1 fast30] textures over the same storage
 #include "../gfx/vkn/vkn_tcnt.h"      // [3.14] per-thread counters (the id-view cache)
 
@@ -632,6 +635,18 @@ int etr_vkn_tex_id_view_desc(uint32_t id, VkImageView *view, VkImageUsageFlags *
     int have = 0; const int r = id_view(id, view, usage, gen, img, reg, &have);
     return r && have ? 2 : r;
 }
+// [fast33 27.11] The texture registered at id (the ghost watch): its object, serial, storage, description, image. 0 = none / finalized.
+int etr_vkn_tex_id_storage(uint32_t id, etr_gw_tex *t);
+int etr_vkn_tex_id_storage(uint32_t id, etr_gw_tex *t) {
+    if (!g_idv || id >= IDV_N || !t || !g_tr) return 0;
+    const void *o = atomic_load_explicit(&g_idv[id].obj, memory_order_acquire); const uint64_t sr = atomic_load_explicit(&g_idv[id].serial, memory_order_relaxed);
+    int ok = 0;
+    pthread_mutex_lock(&g_tmu);
+    const int i = o ? tr_find(o) : -1;
+    if (i >= 0 && g_tr[i].serial == sr) { t->obj = o; t->serial = sr; t->lo = g_tr[i].lo; t->size = g_tr[i].size; t->d = g_tr[i].d; t->img = g_tr[i].img; ok = 1; }
+    pthread_mutex_unlock(&g_tmu);
+    return ok;
+}
 // [3.14 26.11] The answers of id_view per thread, without g_tmu (С5: every texture of every draw took the global lock): an answer holds while
 // the id's registration (g_idv[id].gen) and the texture records (g_tr_gen: every Initialize / Finalize) are those it was made under. Only
 // answers with a view are kept, and with the description only when it was there (a registration still writing it is asked again).
@@ -710,6 +725,7 @@ static void w_treg(const void *tp, int id, const void *t, const void *v) {
     const int log = kind == 2 && g_reuse_logged < 24 ? ++g_reuse_logged : 0;
     pthread_mutex_unlock(&g_reg_mu);
     idv_note(tp, id, view, have ? r.img : NULL, t, have ? r.serial : 0);   // [2.5]
+    if (etr_vkn_ghost_reg) etr_vkn_ghost_reg((uint32_t)id, t, have ? r.serial : 0, have ? r.img : NULL);   // [fast33] a watched id registered again
     if (have) {   // [2.12] in a heap: every draw may sample it (the never-filled census)
         int pi = -1; pthread_mutex_lock(&g_reg_mu); for (int k = 0; k < TPOOLS; k++) if (g_tp[k].tp == tp) pi = k; pthread_mutex_unlock(&g_reg_mu);
         pthread_mutex_lock(&g_tmu); const int j = tr_find(t);
@@ -1053,6 +1069,7 @@ void etr_vkn_tex_census(void) {
             (unsigned long long)u, (unsigned long long)ml, (unsigned long long)rl);
     }
     etr_vkn_alias_census();   // [С4/1 fast30]
+    if (etr_vkn_ghost_census) etr_vkn_ghost_census();   // [fast33]
     vkn_heap_collect(0);
     vkn_heap_stats s; vkn_heap_stats_get(&s);
     static uint64_t last; const uint64_t key = atomic_load(&c_made) * 31 + atomic_load(&c_fin) * 7 + atomic_load(&c_reg) * 3 + sum6(c_sig, SIG_N) + s.views_made + atomic_load(&c_ev) + atomic_load(&c_unc);

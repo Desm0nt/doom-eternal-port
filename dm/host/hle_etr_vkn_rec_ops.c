@@ -35,6 +35,8 @@
 #include "../gfx/vkn/vkn_sync.h"
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_rec_ops.h"
+#include "hle_etr_vkn_ghost.h"   // [fast33] the ghost's storage watch (weak)
+int etr_vkn_ghost_mem(int ev, int ctx, uint64_t addr, uint64_t n) __attribute__((weak));
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -232,6 +234,7 @@ static void n_bind_ssbo(NVNcommandBuffer *c, NVNshaderStage st, int i, NVNbuffer
     int ci; etr_vkn_ops_ctx *s = state_of(r, &ci, NULL);
     if (!s || (unsigned)st >= ETR_OPS_STAGES || i < 0 || i >= ETR_OPS_SLOTS) { atomic_fetch_add_explicit(&c_fail[E_SSBO], 1, RLX); return; }
     s->sb[st][i] = (etr_vkn_range){a, n}; s->gen++;
+    if (etr_vkn_ghost_mem && a && n) etr_vkn_ghost_mem(ETR_GW_SSBO_BIND, ci, a, n);   // [fast33]
 }
 static void n_bind_tex(NVNcommandBuffer *c, NVNshaderStage st, int i, NVNtextureHandle h) {
     etr_vkn_rec *r = rec_of(c, E_TEX); if (!r) return;
@@ -268,6 +271,7 @@ static void n_clear_buffer(NVNcommandBuffer *c, NVNbufferAddress a, size_t n, ui
     if ((n & 3) || pieces(a, n, pc, 16, &np)) { atomic_fetch_add_explicit(&c_fail[E_CLRBUF], 1, RLX); return; }
     for (int k = 0; k < np; k++) if ((pc[k].off & 3) || (pc[k].len & 3)) { atomic_fetch_add_explicit(&c_fail[E_CLRBUF], 1, RLX); return; }
     etr_vkn_rec_outside_pass(r);
+    if (etr_vkn_ghost_mem) etr_vkn_ghost_mem(ETR_GW_CLEARBUF, ci, a, n);   // [fast33]
     for (int k = 0; k < np; k++) vkCmdFillBuffer(cb, pc[k].b, pc[k].off, pc[k].len, v);
     if (np > 1) atomic_fetch_add_explicit(&c_split, 1, RLX);
 }
@@ -279,6 +283,7 @@ static void n_copy_b2b(NVNcommandBuffer *c, NVNbufferAddress src, NVNbufferAddre
     piece ps[16], pd[16]; int ns = 0, nd = 0;   // [2.13] both sides piece by piece (a virtual pool's range lies on several physical pools)
     if (pieces(src, n, ps, 16, &ns) || pieces(dst, n, pd, 16, &nd)) { atomic_fetch_add_explicit(&c_fail[E_COPY], 1, RLX); atomic_fetch_add_explicit(&c_copy_nobuf, 1, RLX); return; }
     etr_vkn_rec_outside_pass(r);
+    if (etr_vkn_ghost_mem) etr_vkn_ghost_mem(ETR_GW_COPY, ci, dst, n);   // [fast33]
     int i = 0, j = 0; uint64_t at = 0, regions = 0;
     while (at < n && i < ns && j < nd) {
         const uint64_t si = at - ps[i].at, di = at - pd[j].at, k1 = ps[i].len - si, k2 = pd[j].len - di, k = k1 < k2 ? k1 : k2;
