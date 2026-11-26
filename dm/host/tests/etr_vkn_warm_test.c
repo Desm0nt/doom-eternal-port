@@ -183,6 +183,27 @@ static const char *pipes_of(const char *out, const char *tag) {
     static char b[4096]; char t[64]; snprintf(t, sizeof t, "PIPES %s ", tag); const char *p = strstr(out, t);
     if (!p) return "?";
     p += strlen(t); const char *e = strchr(p, '\n'); size_t n = e ? (size_t)(e - p) : strlen(p); if (n >= sizeof b) n = sizeof b - 1; memcpy(b, p, n); b[n] = 0; return b; }
+// [3.15 26.11] the pre-pass programs whose culling geometry stage left the pipelines (TRICULL=1, fwd_direct in the image): the warm-up
+// lists their in-frame builds and pre-builds them at the next launch with the same key and the same modules - no geometry stage
+static void run_gs_first(void) {
+    gs_setup(1, NULL); etr_vkn_warm_drain();
+    CHECK_EQ(etr_vkn_tricull_stat("drop"), 2);
+    g_since = mk_seq; gs_frame(0); g_since = mk_seq; gs_frame(1);
+    etr_vkn_warm_drain();
+    const etr_vkn_warm_stats s = W();
+    CHECK(s.frame_builds >= 2); CHECK_EQ(s.appended, (uint32_t)s.frame_builds);
+    end_launch("gs_first");
+}
+static void run_gs_second(void) {
+    gs_setup(1, NULL); etr_vkn_warm_drain();
+    etr_vkn_warm_stats s = W();
+    CHECK(s.loaded >= 2); CHECK_EQ(s.warm_builds, s.loaded); CHECK_EQ(s.warm_fail, 0);
+    g_since = mk_seq; gs_frame(0);
+    etr_vkn_warm_drain(); s = W();
+    CHECK_EQ(s.frame_builds, 0);                      // the draws found the warm-up's pipelines: the same keys
+    gs_pipes(0, VK_SHADER_STAGE_FRAGMENT_BIT);        // and those have no geometry stage
+    end_launch("gs_second");
+}
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     static char out[1 << 21]; char first[4096], v1[4096];
@@ -213,6 +234,13 @@ int main(void) {
     CHECK(run(run_v2, "run_v2", out, sizeof out) == 0); HAS("VAL 0 MK 0");
     CHECK(!strcmp(v1, pipes_of(out, "v2")));
     if (strcmp(v1, pipes_of(out, "v2"))) printf("  v1: %s\n  v2: %s\n", v1, pipes_of(out, "v2"));
+    // [3.15 26.11] the culling-GS pre-pass: a directory of its own
+    { char g1[4096]; wipe();
+      CHECK(run(run_gs_first, "run_gs_first", out, sizeof out) == 0); HAS("VAL 0 MK 0"); snprintf(g1, sizeof g1, "%s", pipes_of(out, "gs_first"));
+      CHECK(run(run_gs_second, "run_gs_second", out, sizeof out) == 0); HAS("VAL 0 MK 0"); HAS("are dead - nobody reads them");
+      CHECK(!strcmp(g1, pipes_of(out, "gs_second")));
+      if (strcmp(g1, pipes_of(out, "gs_second"))) printf("  gs_first: %s\n  gs_second: %s\n", g1, pipes_of(out, "gs_second"));
+      printf("culling-GS pre-pass pipelines %s\n", g1); }
     printf("first launch pipelines %s\n", first);
     wipe(); rmdir(g_wdir);
     if (g_fails) { printf("etr_vkn_warm_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }

@@ -114,6 +114,7 @@
 #include "hle_etr_vkn_stack.h"   // [2.13] etr_vkn_caller (the first red line of a drop names the game's call site)
 #include "hle_etr_vkn_sort.h"    // [3.6 / 3.8 26.11] the sort of order-free draws, the pass census
 #include "hle_etr_vkn_pc16.h"    // [3.7] the 16 bytes per draw as push constants (the SPIR-V rewrite)
+#include "hle_etr_vkn_tricull.h" // [3.15 26.11] the pre-pass without the culling geometry stage
 #include "hle_etr_vkn_warm.h"    // [3.3] the warm-up: a program is ready, the doors its replay builds through (end of this file)
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
@@ -150,6 +151,13 @@ __attribute__((weak)) int etr_vkn_sort_class(uint64_t w, uint32_t nrt, int wr, i
 __attribute__((weak)) int etr_vkn_sort_take(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p) { (void)ctx; (void)cb; (void)p; return 0; }
 __attribute__((weak)) void etr_vkn_sort_flush(int ctx) { (void)ctx; }
 __attribute__((weak)) void etr_vkn_sort_note(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int taken) { (void)ctx; (void)cb; (void)p; (void)taken; }
+// [3.15 26.11] hle_etr_vkn_tricull.c (weak: a link without it keeps every stage, as fast32)
+__attribute__((weak)) int etr_vkn_tricull_program(const uint32_t *const words[5], const size_t nw[5], uint64_t gs_key) { (void)words; (void)nw; (void)gs_key; return 0; }
+__attribute__((weak)) int etr_vkn_tricull_use_gs(int ctx, uint64_t serial) { (void)ctx; (void)serial; return 0; }
+__attribute__((weak)) void etr_vkn_tricull_note_draw(int dropped, uint32_t count, int indirect) { (void)dropped; (void)count; (void)indirect; }
+__attribute__((weak)) void etr_vkn_tricull_census(void) {}
+__attribute__((weak)) int etr_vkn_tricull_mode(void) { return 0; }
+__attribute__((weak)) void etr_vkn_tricull_note_bindings(int n) { (void)n; }
 
 enum { CTX_N = 13, CTX_GLOBALS = 0x788ab20, C_NSTREAM = 0x378 };
 enum { S_SUPPORT = 1, S_UNIFORM = 2, S_STORAGE = 3, S_C1 = 4, S_DRIVER0 = 5, S_DRIVER2 = 6, S_TEXTURE = 7, S_IMAGE = 8, S_TEX_UBO = 9, S_IMG_UBO = 10,
@@ -278,6 +286,7 @@ typedef struct gprog {
                                                                      //  pc_why: a stage's refusal (ETR_PC16_W_N: no device room); chains moved, selects
     vkn_block c1[5];
     _Atomic uint64_t draws;
+    VkShaderModule gs_mod;   // [3.15 26.11] the geometry stage left out of the pipelines (mod[3] NULL; kept for the A/B of DM_VK_NATIVE_TRICULL=2)
     uint32_t spv_words;                                              // [3.3 26.11] the SPIR-V words of its modules (the warm-up builds small ones first)
 } gprog;
 enum { PM_BITS = 14, PM_N = 1 << PM_BITS, Q_N = 4096 };
@@ -529,6 +538,18 @@ static int gbuild(gprog *g) {
         g->mod[st] = vkn_module_create(words[st], nw[st]); g->spv_words += (uint32_t)nw[st];   // [3.3]
         if (!g->mod[st]) { rc = gfail(g, GW_MODULE); break; }
     }
+    if (!rc && g->mod[3]) {   // [3.15 26.11] a pass-through culling geometry stage whose records nobody reads: out of the pipelines
+        const uint32_t *cw[5]; for (int st = 0; st < 5; st++) cw[st] = words[st];
+        if (etr_vkn_tricull_program(cw, nw, g->skey[3]) == ETR_TC_DROP) {
+            g->gs_mod = g->mod[3]; g->mod[3] = VK_NULL_HANDLE;
+            // at =1 the stage never comes back: its bindings (the records s0, the compacted indices s1, its blocks) leave the set layout too -
+            // nothing to resolve for them at each pre-pass draw; =2 keeps them for its frames with the stage
+            if (etr_vkn_tricull_mode() == 1) {
+                int o = 0; for (int k = 0; k < g->nb; k++) if (g->bst[k] != 3) { g->b[o] = g->b[k]; g->bst[o] = g->bst[k]; o++; }
+                etr_vkn_tricull_note_bindings(g->nb - o); g->nb = (uint16_t)o;
+            }
+        }
+    }
     for (int st = 0; st < 5; st++) free(words[st]);
     if (rc) return rc;
     pc16_drop_bindings(g);   // [3.7]
@@ -571,6 +592,7 @@ static int gbuild(gprog *g) {
 // the c1 blocks, the bindings and the stage facts are filled), so the next build starts from nothing
 static void greset(gprog *g) {
     for (int st = 0; st < 5; st++) { if (g->c1[st].cpu) vkn_block_free(&g->c1[st]); memset(&g->c1[st], 0, sizeof g->c1[st]); if (g->mod[st]) { vkn_module_destroy(g->mod[st]); g->mod[st] = VK_NULL_HANDLE; } }
+    if (g->gs_mod) { vkn_module_destroy(g->gs_mod); g->gs_mod = VK_NULL_HANDLE; }   // [3.15]
     g->nb = 0; g->heaps = g->ndyn = g->stages = g->pool3d = g->fitted = 0; g->vs_inputs = 0; g->applied = 0; g->why = 0; g->bad_source = 0; g->bad_key = 0;
     g->pc_st = g->pc_left = g->pc_would = g->ring16 = 0; memset(g->pc_why, 0, sizeof g->pc_why); g->pc_moved = g->pc_sel = 0;   // [3.7]
     memset(g->dyn, 0, sizeof g->dyn); memset(g->skey, 0, sizeof g->skey);
@@ -1570,8 +1592,13 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     vkn_mprof_mark((uint32_t)i, VKN_MP_D_VIS);
     etr_vkn_state_bind bnd = {.layout = g->pl, .pass = pi->rp, .subpass = 0, .pass_compat = 0, .restart = (uint8_t)(c->restart && is_strip(prim)),
                               .mod = g->mod, .vs_inputs = g->vs_inputs, .prog_id = (uint64_t)(uintptr_t)g};
+    // [3.15 26.11] a program whose geometry stage left the pipelines: DM_VK_NATIVE_TRICULL=2 draws the recordings of every other frame with it
+    // again (its own pipeline key: variant bit ETR_TC_VARIANT_GS), counted either way
+    VkShaderModule gmod[5]; const int gsback = g->gs_mod && etr_vkn_tricull_use_gs(i, etr_vkn_rec_serial(r));
+    if (gsback) { memcpy(gmod, g->mod, sizeof gmod); gmod[3] = g->gs_mod; bnd.mod = gmod; bnd.variant = ETR_TC_VARIANT_GS; }
+    if (g->gs_mod || g->mod[3]) etr_vkn_tricull_note_draw(g->gs_mod && !gsback, ind ? 0 : (uint32_t)count, ind != 0);
     VkShaderModule wmod[5];
-    if (wv) { memcpy(wmod, g->mod, sizeof wmod); wmod[4] = w.fs; bnd.layout = wpl; bnd.mod = wmod; bnd.variant = w.variant ? w.variant : 1; }   // [3.5 26.11] 1 + the writer's kind
+    if (wv) { memcpy(wmod, bnd.mod, sizeof wmod); wmod[4] = w.fs; bnd.layout = wpl; bnd.mod = wmod; bnd.variant = (uint8_t)((w.variant ? w.variant : 1) | (gsback ? ETR_TC_VARIANT_GS : 0)); }   // [3.5 26.11] 1 + the writer's kind
     // [3.8 26.11] an order-free draw (hle_etr_vkn_sort.h) with nothing for the visibility layer to record goes into the context's list,
     // with everything it binds by value - [3.7] its 32 bytes of push constants too (read now: a later update must not reach it), pushed by
     // etr_vkn_draw_emit with the layout the draw path would push them with (the writer's for a variant: the same range, layouts compatible).
@@ -1890,6 +1917,7 @@ uint64_t etr_vkn_draw_stat(const char *n) {
     return 0;
 }
 void etr_vkn_draw_census(void) {
+    etr_vkn_tricull_census();   // [3.15 26.11]
     if (!g_on) return;
     kfold();   // [3.14]
     static uint64_t last_d, last_k, last_drop;
