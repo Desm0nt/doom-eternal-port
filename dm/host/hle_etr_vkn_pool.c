@@ -224,6 +224,7 @@ static void vmis(const char *fmt, ...) {
 }
 int xbg_zc_probe(const void *p, size_t n, VkDeviceMemory *mem) __attribute__((weak));
 extern int dm_vk_cond_render __attribute__((weak));   // [2.6] android/vulkan_present.cpp: VK_EXT_conditional_rendering enabled
+extern int dm_vk_bda_vkn __attribute__((weak));   // [3.15б] android/vulkan_present.cpp: bufferDeviceAddress enabled for route B's compute cull
 extern int dm_vk_bda __attribute__((weak)), dm_vk_desc_buf __attribute__((weak)), dm_vk_map_placed __attribute__((weak)), dm_vk_pool_export __attribute__((weak));   // [bisect] dm_vk_pool_export: dma-buf export extensions on the device for DM_VK_NATIVE_POOL_EXPORT   // [pool fix 2] dm_vk_map_placed: VK_EXT_map_memory_placed on the device   // android/vulkan_present.cpp: bufferDeviceAddress enabled on the device   // xbg_game.cpp: 1 = a zero-copy chunk holds p (its memory), 0 none, -1 off
 
 // ---- the creator ----
@@ -790,7 +791,7 @@ void etr_vkn_pool_install(uint8_t *base, uint64_t size, uint64_t text_end) {
     if (!d) { LOG(RED "[vkn] pools: no Vulkan device yet: pools off"); g_level = 0; return; }
     vkn_pool_cfg cfg = {.family = vkn_policy_family_from(d->props.vendorID, d->props.deviceName, getenv("DM_GFX_SIM_GPU")), .cached = env_int("DM_VK_NATIVE_POOL_CACHED", -1),
                         .selftest = env_int("DM_VK_NATIVE_POOL_SELFTEST", 3), .addr_bits = 40, .max_allocs = 0,   // [2.11] 3: + the second-buffer test
-                        .device_address = (&dm_vk_bda && dm_vk_bda > 0) || (&dm_vk_desc_buf && dm_vk_desc_buf > 0),
+                        .device_address = (&dm_vk_bda && dm_vk_bda > 0) || (&dm_vk_desc_buf && dm_vk_desc_buf > 0) || (&dm_vk_bda_vkn && dm_vk_bda_vkn > 0),   // [3.15б] the compute cull
                         .placed = (&dm_vk_map_placed && dm_vk_map_placed > 0) && env_int("DM_VK_NATIVE_POOL_PLACE", 1) > 0,
                         .export_dmabuf = (&dm_vk_pool_export && dm_vk_pool_export > 0) && env_int("DM_VK_NATIVE_POOL_EXPORT", 1) > 0,
                         .cond_render = &dm_vk_cond_render && dm_vk_cond_render > 0};   // [2.6]

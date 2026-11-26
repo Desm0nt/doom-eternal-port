@@ -56,6 +56,7 @@
 #include "../../gfx/vkn/vkn_mprof.h"
 #include "../../gfx/vkn/vkn_mtf.h"
 #include "../hle_etr_vkn_sort.h"   // [3.6 / 3.8 26.11]
+#include "../hle_etr_vkn_ncull.h"  // [3.15б 27.11]
 
 module_t g_mod[MAX_MOD]; int g_nmod;
 module_t *module_of(const void *p) {
@@ -172,13 +173,27 @@ static void set4(void *fn, void *c, int x, int y, int w, int h) { ((void (*)(NVN
 static void bind_cs(void *c, const void *p) { ((void (*)(NVNcommandBuffer *, const NVNprogram *, int))i_prog)(c, p, NVN_SHADER_STAGE_COMPUTE_BIT); }
 static void dispatch(void *c, int x, int y, int z) { ((void (*)(NVNcommandBuffer *, int, int, int))i_disp)(c, x, y, z); }
 
-static int g_fwd;   // [3.15 26.11] fake_main writes the fwd_direct words at RB_DrawModelSurfaces' six sites
+static int g_fwd;   // [3.15 26.11] fake_main writes the fwd_direct words at RB_DrawModelSurfaces' six sites; [3.15б] 2 = the original bl RB_DrawElementsIndirect_A (records read)
+// [3.15б 27.11] the compute cull's doors as the draw layer calls them (the module itself: etr_vkn_ncull_test.cpp): what each note carries
+static int g_nc_writer, g_nc_notes, g_nc_flush[ETR_NC_W_N]; static etr_vkn_ncull_in g_nc_in[8]; static float g_nc_rows[8][8];
+static const uint16_t k_nc_rows[2][2] = {{0, 0}, {255, 0}};
+int etr_vkn_ncull_writer(void) { return g_nc_writer; }
+int etr_vkn_ncull_vs_kind(uint64_t k) { (void)k; return g_nc_writer ? 1 : 0; }
+int etr_vkn_ncull_vs_rows(int kind, const uint16_t (**rows)[2]) { if (rows) *rows = kind == 1 ? k_nc_rows : NULL; return kind == 1 ? 2 : 0; }
+void etr_vkn_ncull_note(int ctx, VkCommandBuffer cb, uint64_t serial, const etr_vkn_ncull_in *in) {
+    (void)ctx; (void)cb; (void)serial;
+    if (g_nc_notes < 8) { g_nc_in[g_nc_notes] = *in; if (in->rows && in->nrows <= 2) memcpy(g_nc_rows[g_nc_notes], in->rows, in->nrows * 16); g_nc_in[g_nc_notes].rows = NULL; }
+    g_nc_notes++;
+}
+int etr_vkn_ncull_pending(int ctx) { (void)ctx; int f = 0; for (int i = 0; i < ETR_NC_W_N; i++) f += g_nc_flush[i]; return g_nc_notes > f; }
+void etr_vkn_ncull_flush(int ctx, VkCommandBuffer cb, int why) { (void)ctx; (void)cb; if (why >= 0 && why < ETR_NC_W_N) g_nc_flush[why] = g_nc_notes; }
 static void fake_main(void) {
     B = mmap(NULL, IMG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     module_t *m = &g_mod[g_nmod++]; memset(m, 0, sizeof *m); strcpy(m->name, "main"); m->base = B; m->size = IMG; m->text_end = TEXT_END;
     for (int k = 0; k < 5; k++) memcpy(B + k_at[k], k_words[k], 16);
     if (g_fwd) { static const uint32_t site[6] = {0x334d394, 0x334d7f4, 0x334db28, 0x334ddf8, 0x334e0f4, 0x334e5b8};   // [3.15] bl RB_DrawElements_B
-        for (int k = 0; k < 6; k++) { const uint32_t w = 0x94000000u | (uint32_t)(((int64_t)0x328b0d0 - (int64_t)site[k]) / 4 & 0x03ffffff); memcpy(B + site[k], &w, 4); } }
+        const int64_t to = g_fwd == 2 ? 0x328b898 : 0x328b0d0;   // [3.15б] 2: RB_DrawElementsIndirect_A (the game's own sites, fwd_direct not applied)
+        for (int k = 0; k < 6; k++) { const uint32_t w = 0x94000000u | (uint32_t)((to - (int64_t)site[k]) / 4 & 0x03ffffff); memcpy(B + site[k], &w, 4); } }
     for (int i = 0; i < CTX_N; i++) { g_ctx[i] = calloc(1, 0x998); *(uint64_t *)(B + CTX_GLOBALS + 8 * i) = (uint64_t)(uintptr_t)g_ctx[i]; }
     mk_validate_on = 1; mk_fence_hold = 1;
 }
@@ -1099,6 +1114,41 @@ static void run_gskeep(void) {   // no fwd_direct in the image: the records are 
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
     fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
 }
+// [3.15б 27.11] the records are read (no fwd_direct) but our compute cull writes them: the stage leaves the pipelines, every pre-pass draw
+// is noted with the GS word its uniform slot 1 holds (an update of this recording first), the index list, the vertex stream, the VS rows;
+// an indirect draw of the context flushes the pending packets first (reason "indirect"); without the writer the stage stays (run_gskeep)
+static void run_gsncull(void) {
+    g_nc_writer = 1;
+    gs_setup(2, NULL);
+    CHECK_EQ(etr_vkn_tricull_stat("drop"), 2); CHECK_EQ(etr_vkn_tricull_stat("k_records"), 0);
+    for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][0], UINT64_MAX); begin(cbuf(c, 0)); }
+    void *c5 = cbuf(5, 0); g_cb5 = etr_vkn_rec_cb(etr_vkn_rec_cur(c5));
+    engine_cache(5, NULL, &g_tex[CTX_N], 0x4000); setrt(c5, NULL, &g_tex[CTX_N]);
+    const NVNbufferRange v0 = {A(0x2000), 64 * 16}; bind_vbs(c5, 0, 1, &v0);
+    const uint32_t mem_word[2] = {0, 0x4009};   // the GS block in memory: slot 9, back-face test
+    memcpy((void *)(uintptr_t)A(0x5000), mem_word, 8);
+    const float vrow[4] = {1.5f, 2.5f, 3.5f, 4.5f}; memcpy((void *)(uintptr_t)A(0x5400), vrow, 16);
+    bind_ubo(c5, NVN_SHADER_STAGE_GEOMETRY, 1, A(0x5000), 256); bind_ubo(c5, NVN_SHADER_STAGE_VERTEX, 0, A(0x5400), 256);
+    g_since = mk_seq;
+    bind_prog(c5, g_progG[0]); draw_el(c5, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000));
+    const uint32_t upd[4] = {0, 0xc00b, 0, 0}; update_ubo(c5, A(0x5000), 256, 0, 16, upd);   // the GPU-ordered 16 bytes: slot 11, mirrored view
+    bind_prog(c5, g_progG[1]); draw_el(c5, NVN_INDEX_TYPE_UNSIGNED_SHORT, 3, A(0x3000));
+    const uint32_t rec[5] = {0, 1, 0, 0, 0}; memcpy((void *)(uintptr_t)A(0x6000), rec, 20);
+    bind_prog(c5, g_progG[0]); draw_ind(c5, A(0x3000), A(0x6000));
+    for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, 0))); qfence(&g_slot_sync[c][0]); }
+    qfence(&g_frame_sync[0]); flush(); swait(&g_frame_sync[0], UINT64_MAX);
+    CHECK_EQ(g_nc_notes, 2);
+    CHECK_EQ(g_nc_in[0].word, 0x4009); CHECK_EQ(g_nc_in[1].word, 0xc00b);
+    CHECK_EQ(g_nc_in[0].count, 6); CHECK_EQ(g_nc_in[1].count, 3); CHECK_EQ(g_nc_in[0].isz, 2); CHECK_EQ(g_nc_in[0].ib, A(0x3000));
+    CHECK_EQ(g_nc_in[0].vb.addr, A(0x2000)); CHECK_EQ(g_nc_in[0].vb.size, 64 * 16); CHECK_EQ(g_nc_in[0].nrows, 2);
+    CHECK(g_nc_rows[0][0] == 1.5f && g_nc_rows[0][3] == 4.5f);
+    CHECK_EQ(g_nc_flush[ETR_NC_W_INDIRECT], 2);   // the indirect draw found both packets pending
+    CHECK_EQ(count_ops(g_cb5, MK_E_DRAW_IDX), 3);   // (the mock counts the indirect one as an indexed draw too)
+    gs_pipes(0, VK_SHADER_STAGE_FRAGMENT_BIT);
+    etr_vkn_draw_census();
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d NC %d\n", mk_val_errors, mk_errors, g_nc_notes);
+}
 static void run_gs0(void) {   // DM_VK_NATIVE_TRICULL=0: as fast32
     gs_setup(1, "0");
     CHECK_EQ(etr_vkn_tricull_stat("k_mode"), 2);
@@ -1152,6 +1202,8 @@ int main(void) {
     HAS("[vkn] tricull [3.15]: DM_VK_NATIVE_TRICULL=1 = the pass-through geometry stage left out"); HAS("are dead - nobody reads them");
     HAS("programs with a geometry stage: dropped 2, kept 0"); HAS("since start without 4 (indirect 0), with 0");
     CHECK(run(run_gskeep, "run_gskeep", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("unknown (another build): the geometry stage stays");
+    CHECK(run(run_gsncull, "run_gsncull", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0 NC 2") != NULL);   // [3.15б 27.11]
+    HAS("READ: the geometry stage stays unless the compute cull writes them"); HAS("programs with a geometry stage: dropped 2, kept 0");
     CHECK(run(run_gs0, "run_gs0", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("DM_VK_NATIVE_TRICULL=0 = every stage in the pipeline (fast32)");
     CHECK(run(run_uboword, "run_uboword", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);   // [fast32]
     HAS("[vkn] draw [fast32]: DM_VK_NATIVE_UBOWORD=1"); HAS("DM_VK_NATIVE_DRAWDUMP: 1 program key(s)");

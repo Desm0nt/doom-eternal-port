@@ -34,7 +34,7 @@ enum {
     ETR_TC_NO_GS = 0,       // no geometry stage
     ETR_TC_DROP,            // the geometry stage leaves the pipeline
     ETR_TC_K_MODE,          // DM_VK_NATIVE_TRICULL=0
-    ETR_TC_K_RECORDS,       // the records may be read (fwd_direct not applied / another caller of RB_DrawElementsIndirect_A)
+    ETR_TC_K_RECORDS,       // the records are read (fwd_direct not applied / another caller of RB_DrawElementsIndirect_A) and [3.15б] no compute cull writes them
     ETR_TC_K_SHAPE,         // not triangles in, a 3-vertex strip out, one invocation
     ETR_TC_K_EMIT,          // an emission that is not vertex 0, 1, 2 of the input, unchanged (or a path without one)
     ETR_TC_K_OUTPUT,        // an output the pass-through cannot carry (another builtin, a location without an input of the same type)
@@ -66,6 +66,9 @@ int etr_vkn_tricull_records_dead(const uint8_t *base, uint64_t text_end, int *ot
 enum { ETR_TC_VARIANT_GS = 0x10 };   // vkn_pso_key.variant bit of a mode-2 draw that takes its geometry stage back (another pipeline)
 void etr_vkn_tricull_install(const void *main_base, uint64_t text_end);   // hle_etr_vkn.c after the draw install (=1): the switch, the records check
 int etr_vkn_tricull_mode(void);                                            // the mode in effect (0 / 1 / 2)
+// [3.15б 27.11] the records check of the loaded image (1 dead: fwd_direct; 0 read; -1 unknown). With the records read, a culling geometry
+// stage still leaves the pipelines when our compute cull writes them (hle_etr_vkn_ncull.h etr_vkn_ncull_writer); else it stays.
+int etr_vkn_tricull_records(void);
 // A program's verdict from its stages' FINAL SPIR-V (after every rewrite; NULL / 0 = no stage), counted once per program; gs_key = the
 // geometry bundle key (named in the first red line of each reason).
 int etr_vkn_tricull_program(const uint32_t *const words[5], const size_t nw[5], uint64_t gs_key);

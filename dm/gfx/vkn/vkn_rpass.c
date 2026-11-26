@@ -266,6 +266,8 @@ static void pe_done(vkn_rp_rec *r) {   // the pass instance ended for good: what
     if (__builtin_popcount(e->grow_bits & 0xffff) >= 2) { e->backoff = 64; e->grow_bits = 0; }
     r->pe_i = -1;
 }
+static void (*g_after_hook)(VkCommandBuffer, uint32_t);   // [3.15б 27.11] vkn_rp_set_after_hook
+void vkn_rp_set_after_hook(void (*fn)(VkCommandBuffer cb, uint32_t ctx)) { g_after_hook = fn; }
 static void end_pass(vkn_rp_rec *r, int why) {
     if (!r->open) return;
     if (g_flush_hook) g_flush_hook(r->ctx);   // [3.8 26.11] deferred draws first (before the end hook ends queries / conditional blocks)
@@ -276,6 +278,7 @@ static void end_pass(vkn_rp_rec *r, int why) {
     r->open = 0; r->closed_set = r->open_set; r->log_i = -1;
     ST(ends, 1); ST(ends_why[why], 1); r->last_why = (uint32_t)why;
     if (why != VKN_RP_WHY_GROW) pe_done(r);   // [4.2] (a grow continues the same instance)
+    if (g_after_hook) g_after_hook(r->cb, r->ctx);   // [3.15б 27.11] the pre-pass packets' compute cull
     if (g_written_hook) {   // [С4/1 fast30] the targets of the pass that just ended (the set is still the pass's: vkn_rp_targets ends first)
         vkn_img *w[NA]; uint32_t nw = 0;
         for (uint32_t i = 0; i < r->n; i++) if (r->c[i].img) w[nw++] = r->c[i].img;

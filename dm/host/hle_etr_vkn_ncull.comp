@@ -1,0 +1,191 @@
+#version 450
+// [ETERNAL route B 3.15б] DM_VK_NATIVE_CULL: our compute replacement of the engine's triangle-culling geometry shader for the SHADING
+// pass (hle_etr_vkn_ncull.h; plan 4.7 "[3.15б 27.11]"; the GS: docs/CSCULL_2026-11-06.md 1). Port of the old path's xbg_cscull.comp
+// (branch cscull, host-checked against the pack's own VS + GS pair) without 64-bit integers: every device address is a uvec2
+// (GL_EXT_buffer_reference_uvec2), so the kernel needs bufferDeviceAddress but not shaderInt64 (some stock Adreno / Mali drivers lack it).
+// The Packet / push layout is the old kernel's byte for byte (uint64 = uvec2 little-endian), so tools/cscull_host runs this SPIR-V too.
+//
+// One workgroup = up to 64 triangles of one packet (a pre-pass draw whose culling GS left the pipeline). Per triangle: its three indices,
+// the position attribute fetched + decoded, the pre-pass vertex shader (hle_etr_vkn_ncull_vs.glsl: its SPIR-V decompiled to scalar GLSL),
+// the GS's tests bit for bit (frustum out-codes, back face under the word's 0x4000 / 0x8000, "no pixel centre covered"), then the visible
+// triangles' 16-bit vertex indices appended to the packet's compacted list (s1 from record.firstIndex) and their number added to the
+// DrawElementsIndirect record (s0 + slot * 20, word 0) - what the GS did per warp, so the engine's own RB_DrawElementsIndirect_A draws work.
+//   regenerate: python -I dm/host/tools/ncull_build_spv.py  (glslc --target-env=vulkan1.1 -O, NDK r29 shader-tools; spirv-val) -> _comp.inc
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RV4 { vec4 v; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RU32 { uint v; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer WU32 { uint v; };
+
+// etr_vkn_ncull_packet (hle_etr_vkn_ncull.h), 72 bytes
+struct Packet {
+    uvec2 idx;            // device address of the packet's first index
+    uvec2 vtx;            // device address of vertex 0's position attribute (binding base + attribute offset)
+    uvec2 consts;         // the packet's constant block: the uniform rows its VS reads (vec4 each, order = the generated vs_rows table)
+    uvec2 rec;            // the packet's DrawElementsIndirect record (s0 + slot * 20)
+    uvec2 s1;             // base of the compacted index storage (u16 units, record.firstIndex on top)
+    uvec2 verify;         // 0, or where the per-triangle visibility bits of this packet go (DM_VK_NATIVE_CULL=2)
+    uint tri_count;       // triangles
+    uint flags;           // bits 0-1 index type (0 u8, 1 u16, 2 u32), 4-7 VS kind (0 = identity: no tests), 8-15 position format code
+    uint stride;          // bits 0-7 vertex stride in bytes; 8-31 vertices the bound range holds (0 = not checked): a vertex past it is kept untested
+    int base_vertex;
+    uint cull_word;       // the GS's word: slot | 0x4000 back-face test | 0x8000 winding sign
+    uint s1_slots;        // 16-bit slots of s1 the kernel may write (a run that would end past it is not stored)
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer PacketRef { Packet p; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer WgRef { uvec2 v; };   // workgroup -> (packet, first triangle)
+
+layout(push_constant) uniform PC {
+    uvec2 packets;        // Packet[]
+    uvec2 wgmap;          // uvec2[]
+    uvec2 stats;          // uint[5]: triangles in, kept, culled by frustum / back face / small (atomic adds); 0 = off
+    uint tests;           // bit 1 frustum, 2 back face, 4 small triangle; 0 = identity for every packet
+    uint pad;
+} pc;
+
+uvec2 A(uvec2 a, uint o) { const uint lo = a.x + o; return uvec2(lo, a.y + (lo < a.x ? 1u : 0u)); }
+bool nz(uvec2 a) { return (a.x | a.y) != 0u; }
+uvec2 g_consts;
+vec4 K(int k) { return RV4(A(g_consts, uint(k) * 16u)).v; }
+#include "hle_etr_vkn_ncull_vs.glsl"
+
+uint ld(uvec2 a) { return RU32(a).v; }
+// an index of 1 / 2 / 4 bytes at any alignment its size allows
+uint index_at(uvec2 base, uint i, uint itype) {
+    const uvec2 a = A(base, i << itype);
+    const uint w = ld(uvec2(a.x & ~3u, a.y));
+    const uint sh = (a.x & 3u) * 8u;
+    return itype == 2u ? w : itype == 1u ? (w >> sh) & 0xffffu : (w >> sh) & 0xffu;
+}
+float snorm(int v, float m) { return max(float(v) / m, -1.0); }
+// The position attribute as the vertex stage would see it (missing components 0, 0, 1). Codes: etr_vkn_ncull_fmt_code.
+vec4 fetch(uvec2 a, uint fmt) {
+    uint w0 = ld(a);
+    if (fmt == 1u) return vec4(uintBitsToFloat(w0), uintBitsToFloat(ld(A(a, 4u))), uintBitsToFloat(ld(A(a, 8u))), 1.0);                          // R32G32B32_SFLOAT
+    if (fmt == 2u) return vec4(uintBitsToFloat(w0), uintBitsToFloat(ld(A(a, 4u))), uintBitsToFloat(ld(A(a, 8u))), uintBitsToFloat(ld(A(a, 12u))));   // R32G32B32A32_SFLOAT
+    if (fmt == 3u) return vec4(uintBitsToFloat(w0), uintBitsToFloat(ld(A(a, 4u))), 0.0, 1.0);                                                  // R32G32_SFLOAT
+    if (fmt == 10u) return unpackUnorm4x8(w0);                                                                                               // R8G8B8A8_UNORM
+    if (fmt == 11u) return unpackSnorm4x8(w0);                                                                                               // R8G8B8A8_SNORM
+    if (fmt == 12u) return vec4(float(w0 & 1023u), float((w0 >> 10) & 1023u), float((w0 >> 20) & 1023u), 0.0) / 1023.0 + vec4(0.0, 0.0, 0.0, float(w0 >> 30) / 3.0);   // A2B10G10R10_UNORM
+    uint w1 = ld(A(a, 4u));
+    if (fmt == 4u) return vec4(unpackHalf2x16(w0), unpackHalf2x16(w1));                                                                      // R16G16B16A16_SFLOAT
+    if (fmt == 5u) return vec4(snorm(int(w0 << 16) >> 16, 32767.0), snorm(int(w0) >> 16, 32767.0), snorm(int(w1 << 16) >> 16, 32767.0), snorm(int(w1) >> 16, 32767.0));   // R16G16B16A16_SNORM
+    if (fmt == 6u) return vec4(float(w0 & 0xffffu), float(w0 >> 16), float(w1 & 0xffffu), float(w1 >> 16)) / 65535.0;                        // R16G16B16A16_UNORM
+    if (fmt == 7u) return vec4(unpackHalf2x16(w0), unpackHalf2x16(w1).x, 1.0);                                                               // R16G16B16_SFLOAT
+    if (fmt == 8u) return vec4(snorm(int(w0 << 16) >> 16, 32767.0), snorm(int(w0) >> 16, 32767.0), snorm(int(w1 << 16) >> 16, 32767.0), 1.0);   // R16G16B16_SNORM
+    if (fmt == 9u) return vec4(unpackHalf2x16(w0), 0.0, 1.0);                                                                                // R16G16_SFLOAT
+    return vec4(0.0, 0.0, 0.0, 1.0);
+}
+
+shared uint sh_total;          // indices this workgroup appends
+shared uint sh_gbase;          // record word 0 before this workgroup's add
+shared uint sh_sgbase[64];     // per subgroup: its first slot in the workgroup's run
+shared uint sh_idx[192];       // the run, one 16-bit index per word
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uvec2 wg = WgRef(A(pc.wgmap, gl_WorkGroupID.x * 8u)).v;
+    const Packet p = PacketRef(A(pc.packets, wg.x * 72u)).p;
+    const uint tri = wg.y + tid;
+    const bool live = tri < p.tri_count;
+    const uint itype = p.flags & 3u, kind = (p.flags >> 4) & 15u, fmt = (p.flags >> 8) & 255u;
+    const uint stride = p.stride & 255u, nvtx = p.stride >> 8;
+    uint u0 = 0u, u1 = 0u, u2 = 0u;
+    bool vis = false, c_frustum = false, c_back = false, c_small = false;
+    if (live) {
+        const int v0 = int(index_at(p.idx, tri * 3u, itype)) + p.base_vertex;
+        const int v1 = int(index_at(p.idx, tri * 3u + 1u, itype)) + p.base_vertex;
+        const int v2 = int(index_at(p.idx, tri * 3u + 2u, itype)) + p.base_vertex;
+        u0 = uint(v0) & 0xffffu; u1 = uint(v1) & 0xffffu; u2 = uint(v2) & 0xffffu;   // what the GS stores: loc0.x >> 16 = gl_VertexIndex & 0xffff
+        vis = true;
+        const bool inside = nvtx == 0u || (uint(v0) < nvtx && uint(v1) < nvtx && uint(v2) < nvtx);   // (never read past the bound range)
+        if (kind != 0u && pc.tests != 0u && inside) {
+            g_consts = p.consts;
+            vec4 pos, o0, o1;
+            vs_run(int(kind), fetch(A(p.vtx, uint(v0) * stride), fmt), v0, pos, o0, o1);
+            const int oc0 = floatBitsToInt(o0.x); precise float x0 = o1.x, y0 = o1.y;
+            vs_run(int(kind), fetch(A(p.vtx, uint(v1) * stride), fmt), v1, pos, o0, o1);
+            const int oc1 = floatBitsToInt(o0.x); precise float x1 = o1.x, y1 = o1.y;
+            vs_run(int(kind), fetch(A(p.vtx, uint(v2) * stride), fmt), v2, pos, o0, o1);
+            const int oc2 = floatBitsToInt(o0.x); precise float x2 = o1.x, y2 = o1.y;
+            // the GS's tests, in its order (docs/CSCULL_2026-11-06.md section 1)
+            if ((oc0 & oc1 & oc2 & 127) != 0) {                        // all three vertices outside one frustum plane
+                if ((pc.tests & 1u) != 0u) { vis = false; c_frustum = true; }
+            } else if (((oc0 | oc1 | oc2) & 64) == 0) {                // no vertex behind the eye: the screen positions are valid
+                bool back = false;
+                if ((p.cull_word & 0x4000u) != 0u && (pc.tests & 2u) != 0u) {
+                    precise float sgn = (p.cull_word & 0x8000u) != 0u ? 1.0 : -1.0;
+                    precise float m = (y1 - y0) * (x2 - x0);
+                    precise float area = fma(x1 - x0, y2 - y0, -m);
+                    precise float signed_area = area * sgn;
+                    back = signed_area <= 0.0;
+                }
+                if (back) { vis = false; c_back = true; }
+                else if ((pc.tests & 4u) != 0u) {
+                    precise float ymax = max(y0, max(y1, y2)), ymin = min(y0, min(y1, y2));
+                    precise float xmax = max(x0, max(x1, x2)), xmin = min(x0, min(x1, x2));
+                    precise float ya = ymax + 0.500999987, yb = ymin + 0.499000013, xa = xmax + 0.500999987, xb = xmin + 0.499000013;
+                    precise float fya = floor(ya), fyb = floor(yb), fxa = floor(xa), fxb = floor(xb);
+                    const bool none = (fxb == fxa) || (fyb == fya);                    // no pixel centre column or row inside the box
+                    // the GS keeps the triangle when any of the four bounds is an exact integer (x != floor(x) || isnan(x) for all four)
+                    const bool guard = (xb != fxb || isnan(xb)) && (xa != fxa || isnan(xa)) && (yb != fyb || isnan(yb)) && (ya != fya || isnan(ya));
+                    if (none && guard) { vis = false; c_small = true; }
+                }
+            }
+        }
+    }
+    // compaction: subgroup ballots -> the workgroup's run -> one atomic add on the record
+    const uvec4 bal = subgroupBallot(vis);
+    const uint n = subgroupBallotBitCount(bal);
+    const uint before = subgroupBallotExclusiveBitCount(bal);
+    const uint n_in = subgroupBallotBitCount(subgroupBallot(live));   // ballots are taken here, where every invocation takes part
+    const uint n_fr = subgroupBallotBitCount(subgroupBallot(c_frustum)), n_bk = subgroupBallotBitCount(subgroupBallot(c_back)), n_sm = subgroupBallotBitCount(subgroupBallot(c_small));
+    if (tid == 0u) sh_total = 0u;
+    barrier();
+    if (subgroupElect()) {
+        sh_sgbase[gl_SubgroupID] = atomicAdd(sh_total, 3u * n);
+        if (nz(pc.stats)) {
+            atomicAdd(WU32(pc.stats).v, n_in);
+            atomicAdd(WU32(A(pc.stats, 4u)).v, n);
+            if (n_fr != 0u) atomicAdd(WU32(A(pc.stats, 8u)).v, n_fr);
+            if (n_bk != 0u) atomicAdd(WU32(A(pc.stats, 12u)).v, n_bk);
+            if (n_sm != 0u) atomicAdd(WU32(A(pc.stats, 16u)).v, n_sm);
+        }
+    }
+    barrier();
+    const uint total = sh_total;
+    if (tid == 0u) sh_gbase = total != 0u ? atomicAdd(WU32(p.rec).v, total) : 0u;   // record word 0 = indexCount
+    const uint slot = sh_sgbase[gl_SubgroupID] + 3u * before;
+    if (vis) {
+        sh_idx[slot] = u0; sh_idx[slot + 1u] = u1; sh_idx[slot + 2u] = u2;
+        if (nz(p.verify)) atomicOr(WU32(A(p.verify, (tri >> 5) * 4u)).v, 1u << (tri & 31u));
+    }
+    barrier();
+    if (total != 0u) {
+        const uint first = ld(A(p.rec, 8u));                      // record word 2 = firstIndex (the game's)
+        const uint run = first + sh_gbase;                         // the run's first 16-bit slot in s1
+        const uint wlast = (run + total - 1u) >> 1;
+        const bool fits = run <= p.s1_slots && total <= p.s1_slots - run;
+        for (uint k = (run >> 1) + tid; fits && k <= wlast; k += 64u) {    // whole words by plain stores, the two boundary halves by CAS (the neighbour run owns the other half)
+            const uint lo = 2u * k - run, hi = lo + 1u;            // unsigned wrap marks a half before the run
+            const bool lo_in = lo < total, hi_in = hi < total;
+            const uint val = (lo_in ? sh_idx[lo] : 0u) | (hi_in ? sh_idx[hi] << 16 : 0u);
+            const uvec2 a = A(p.s1, k * 4u);
+            if (lo_in && hi_in) WU32(a).v = val;
+            else {
+                const uint keep = lo_in ? 0xffff0000u : 0x0000ffffu;
+                uint old = WU32(a).v;
+                for (int tries = 0; tries < 256; tries++) {
+                    const uint got = atomicCompSwap(WU32(a).v, old, (old & keep) | val);
+                    if (got == old) break;
+                    old = got;
+                }
+            }
+        }
+    }
+}

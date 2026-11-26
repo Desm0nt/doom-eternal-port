@@ -447,6 +447,15 @@ static const gp_word_t gp_fwd_direct[] = {   // per site: str x8,[sp,#0x10] / st
 static const gp_patch_t gp_patches[] = {
     {"fwd_direct", gp_fwd_direct, sizeof gp_fwd_direct / sizeof gp_fwd_direct[0], "RB_DrawModelSurfaces: culled packets drawn with RB_DrawElements_B (full index list) under the conditional, not RB_DrawElementsIndirect_A"},
 };
+// [3.15б 27.11] Route B's compute cull writes the records the six sites read (dm/host/hle_etr_vkn_ncull.h): at DM_VK_NATIVE=1 with
+// DM_VK_NATIVE_CULL != 0 fwd_direct is not applied even when DM_GAME_PATCH names it (every dm/env of the fast runs does); the game's own
+// RB_DrawElementsIndirect_A draws the culled lists. DM_VK_NATIVE_CULL=0 = fast33: the patch as DM_GAME_PATCH says.
+int etr_vkn_ncull_loader_skip(const char *dm_vk_native, const char *dm_vk_native_cull) __attribute__((weak));
+static int gp_route_b_cull(void) {
+    const char *n = getenv("DM_VK_NATIVE"), *c = getenv("DM_VK_NATIVE_CULL");
+    if (etr_vkn_ncull_loader_skip) return etr_vkn_ncull_loader_skip(n, c);
+    return 0;   // (a link without route B: as before)
+}
 static int gp_wanted(const char *list, const char *name) {
     if (!list) return 0;
     if (!strcmp(list, "all") || !strcmp(list, "1")) return 1;
@@ -465,6 +474,11 @@ static void apply_game_patches(module_t *m) {
     for (unsigned i = 0; i < sizeof gp_patches / sizeof gp_patches[0]; i++) {
         const gp_patch_t *g = &gp_patches[i];
         if (!gp_wanted(list, g->name)) continue;
+        if (!strcmp(g->name, "fwd_direct") && gp_route_b_cull()) {   // [3.15б 27.11]
+            LOG("[gamepatch] fwd_direct: NOT applied - DM_VK_NATIVE=1 with the compute cull (DM_VK_NATIVE_CULL=%s): the shading pass draws the game's "
+                "indirect records, which route B's kernel writes (DM_VK_NATIVE_CULL=0 applies it)", getenv("DM_VK_NATIVE_CULL") ? getenv("DM_VK_NATIVE_CULL") : "1, default");
+            continue;
+        }
         unsigned bad = 0;
         for (unsigned k = 0; k < g->n; k++) {
             uint32_t cur; if (g->w[k].off + 4 > m->text_end) { bad++; continue; }
