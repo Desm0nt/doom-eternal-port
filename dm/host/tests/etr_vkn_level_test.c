@@ -198,10 +198,10 @@ static void test_rpass(void) {
     const VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     VkCommandBuffer cb = vkn_mtf_begin(0, 0); CHECK(cb != VK_NULL_HANDLE); (void)bi;
     vkn_rp_rec_begin(r, cb, 0);
-    vkn_rp_att a = {rt, 0, 0}; vkn_rp_targets(r, 1, &a, NULL);
+    vkn_rp_att a = {rt, 0, 0, 0}; vkn_rp_targets(r, 1, &a, NULL);
     CHECK_EQ(vkn_rp_inside(r, NULL), 0); CHECK(rt->gpu_written);
     vkn_rp_outside(r);
-    vkn_rp_att a3 = {g_vol, 0, 0}; vkn_rp_targets(r, 1, &a3, NULL);
+    vkn_rp_att a3 = {g_vol, 0, 0, 0}; vkn_rp_targets(r, 1, &a3, NULL);
     CHECK_EQ(vkn_rp_inside(r, NULL), -1);   // a 3D target: refused, no invalid view
     vkn_rp_rec_close(r);
     CHECK_EQ(vkn_mtf_end(0), 0); CHECK(vkn_mtf_queue(0) > 0); CHECK_EQ(vkn_mtf_flush(), 0);
@@ -265,7 +265,7 @@ static void test_stale(void) {
     etr_vkn_stale_frame(10);
     VkCommandBuffer cb = vkn_mtf_begin(0, 0); CHECK(cb != VK_NULL_HANDLE);
     vkn_rp_rec_begin(r, cb, 0);
-    vkn_rp_att a = {rt, 0, 0}; vkn_rp_targets(r, 1, &a, NULL);
+    vkn_rp_att a = {rt, 0, 0, 0}; vkn_rp_targets(r, 1, &a, NULL);
     CHECK_EQ(vkn_rp_inside(r, NULL), 0);
     vkn_rp_outside(r);
     CHECK_EQ(rt->last_write, 11u);   // frame 10 + 1

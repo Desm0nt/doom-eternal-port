@@ -2,7 +2,7 @@
 //   init      placeholder (cleared with a one-shot submit) + default sampler; formats (features, image-format query, depth / compressed);
 //   images    create (no memory), bind under the cap (chunks shared, offsets aligned, a big one dedicated), over the cap = lazy with
 //             the reason, cap 0 = every image lazy, a failed allocation = lazy (no memory), release + grace, every object gone after;
-//   views     cached per key, ranges clamped, cube on a non-cube image demoted, the 16-view limit, none on a lazy image;
+//   views     cached per key, ranges clamped, cube on a non-cube image demoted, the VKN_IMG_VIEWS limit, none on a lazy image;
 //   samplers  deduplicated, the cap (refused -> NULL), the default;
 //   heap      capacity = min(wanted, max, device limit), placeholder everywhere at creation, writes, out of range, update-after-bind flags;
 //   modules   SPIR-V accepted, junk refused, counters;
@@ -81,8 +81,8 @@ static void test_images(void) {
     vkn_view_desc v3 = v; v3.base_level = 2; v3.levels = 100;   // clamped to 5 levels
     VkImageView v4 = vkn_img_view(a, &v3); CHECK(v4 && v4 != v1);
     vkn_view_desc vc = vd(VK_IMAGE_VIEW_TYPE_CUBE); CHECK(vkn_img_view(a, &vc) != VK_NULL_HANDLE);   // demoted to 2D (mock: no error)
-    for (int i = 0; i < 20; i++) { vkn_view_desc x = v; x.swz.r = (VkComponentSwizzle)(i % 7); x.base_level = (uint32_t)(i / 7); vkn_img_view(b, &x); }
-    vkn_heap_stats_get(&s); CHECK_EQ(s.views_full, 4); CHECK(b->nviews == 16);
+    for (int i = 0; i < VKN_IMG_VIEWS + 4; i++) { vkn_view_desc x = v; x.swz.r = (VkComponentSwizzle)(i % 7); x.base_level = (uint32_t)(i / 7); vkn_img_view(b, &x); }   // [С4/1 fast30] the limit is VKN_IMG_VIEWS (32)
+    vkn_heap_stats_get(&s); CHECK_EQ(s.views_full, 4); CHECK(b->nviews == VKN_IMG_VIEWS);
     // release: gone after the grace
     vkn_heap_set_grace_ms(0);
     vkn_img_release(a); vkn_img_release(b); vkn_img_release(big); vkn_img_release(huge); vkn_img_release(over); vkn_img_release(f); vkn_img_release(g);

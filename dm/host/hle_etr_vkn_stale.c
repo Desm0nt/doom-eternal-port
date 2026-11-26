@@ -15,6 +15,10 @@
 #include <string.h>
 #include "../gfx/vkn/vkn.h"
 #include "hle_etr_vkn_stale.h"
+int etr_vkn_alias_note(const vkn_img *im, char *buf, size_t n) __attribute__((weak));
+int etr_vkn_vis_ctx_cond(int ctx, int *slot) __attribute__((weak));   // [С4/1 fast30] hle_etr_vkn_vis.c: the condition in force on the context
+static __thread uint64_t t_key;   // [С4/1 fast30] the fragment (else vertex) key of the draw being resolved (hle_etr_vkn_draw.c)
+void etr_vkn_stale_draw_key(uint64_t key) { t_key = key; }   // [С4/1 fast30] hle_etr_vkn_alias.c: what else lives over its storage
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -23,7 +27,8 @@ static const char *const k_ctx[CTX_N] = {"MAIN", "VIEW_MAIN", "MVP_CULLING", "ST
                                          "OPAQUE", "GPU_PARTICLE_SIMULATE", "LIGHTATLAS_FOG_DEFERRED", "EMISSIVE_BLEND", "POST_PROCESS_GUI", "END_FRAME"};
 static int g_on = -1;
 static uint32_t g_frames = 120;
-typedef struct { _Atomic(const vkn_img *) im; _Atomic uint32_t id, ctxs, age; _Atomic uint64_t draws, disp, tag; VkFormat fmt; uint32_t w, h, levels, layers; } ent;
+typedef struct { _Atomic(const vkn_img *) im; _Atomic uint32_t id, ctxs, age; _Atomic uint64_t draws, disp, tag; VkFormat fmt; uint32_t w, h, levels, layers;
+                 _Atomic uint64_t cdraws, ndraws, key; _Atomic int32_t cslot; } ent;   // [С4/1 fast30] draws under an applied condition / render disabled, the last key, slot
 static ent g_t[ST_N];
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint64_t c_draws, c_disp, c_full, c_checked;
@@ -57,6 +62,12 @@ int etr_vkn_stale_sampled(const vkn_img *im, uint32_t id, int ctx, int compute) 
             ent *e = &g_t[i];
             atomic_fetch_add_explicit(compute ? &e->disp : &e->draws, 1, RLX); atomic_fetch_or_explicit(&e->ctxs, cbit, RLX);
             atomic_store_explicit(&e->age, age, RLX); atomic_store_explicit(&e->id, id, RLX);
+            if (!compute) {   // [С4/1 fast30] is this draw gated by visibility (on the Switch it may never reach the screen)?
+                int slot = -1; const int cd = etr_vkn_vis_ctx_cond ? etr_vkn_vis_ctx_cond(ctx, &slot) : 0;
+                if (cd == 2 || cd == 3) { atomic_fetch_add_explicit(&e->cdraws, 1, RLX); atomic_store_explicit(&e->cslot, slot, RLX); }
+                else if (cd == 1) atomic_fetch_add_explicit(&e->ndraws, 1, RLX);
+                if (t_key) atomic_store_explicit(&e->key, t_key, RLX);
+            }
             return 1;
         }
         if (pass) break;
@@ -77,8 +88,8 @@ void etr_vkn_stale_census(void) {
     const uint64_t d = atomic_load(&c_draws), s = atomic_load(&c_disp);
     if (d + s == last) return;
     last = d + s;
-    char b[2400]; int k = 0, red = 0;
-    for (int i = 0; i < ST_N && k < (int)sizeof b - 200; i++) {
+    char b[7200]; int k = 0, red = 0;
+    for (int i = 0; i < ST_N && k < (int)sizeof b - 520; i++) {
         const ent *e = &g_t[i]; if (!atomic_load(&e->im)) break;
         const uint32_t cm = atomic_load(&e->ctxs);
         if (cm & ((1u << CTX_GUI) | (1u << CTX_END))) red = 1;
@@ -86,6 +97,9 @@ void etr_vkn_stale_census(void) {
                       (unsigned long long)atomic_load(&e->tag), atomic_load(&e->id), e->w, e->h, (int)e->fmt, e->levels, e->layers, atomic_load(&e->age),
                       (unsigned long long)atomic_load(&e->draws), (unsigned long long)atomic_load(&e->disp));
         for (int c = 0; c < CTX_N; c++) if (cm & (1u << c)) k += snprintf(b + k, sizeof b - (size_t)k, " %s", k_ctx[c]);
+        k += snprintf(b + k, sizeof b - (size_t)k, ", under a condition %llu (slot %d), render disabled %llu, key %016llx", (unsigned long long)atomic_load(&e->cdraws),
+                      (int)atomic_load(&e->cslot), (unsigned long long)atomic_load(&e->ndraws), (unsigned long long)atomic_load(&e->key));   // [С4/1 fast30]
+        if (etr_vkn_alias_note) k += etr_vkn_alias_note(atomic_load(&e->im), b + k, 300);   // [С4/1 fast30] the textures over the same storage, when they were written
     }
     LOG("%s[vkn] stale [pic29] (DM_VK_NATIVE_STALE=1, > %u frames): sampled render targets / storage images not written since: draws %llu, dispatches %llu "
         "(of %llu texture bindings checked; table full %llu)%s", red ? RED : "", g_frames, (unsigned long long)d, (unsigned long long)s,
@@ -93,7 +107,8 @@ void etr_vkn_stale_census(void) {
 }
 void etr_vkn_stale_test_reset(int on, uint32_t frames) {
     g_on = on; g_frames = frames ? frames : 120;
-    for (int i = 0; i < ST_N; i++) { atomic_store(&g_t[i].im, NULL); atomic_store(&g_t[i].ctxs, 0); atomic_store(&g_t[i].draws, 0); atomic_store(&g_t[i].disp, 0); }
+    for (int i = 0; i < ST_N; i++) { atomic_store(&g_t[i].im, NULL); atomic_store(&g_t[i].ctxs, 0); atomic_store(&g_t[i].draws, 0); atomic_store(&g_t[i].disp, 0);
+                                     atomic_store(&g_t[i].cdraws, 0); atomic_store(&g_t[i].ndraws, 0); atomic_store(&g_t[i].key, 0); atomic_store(&g_t[i].cslot, -1); }
     atomic_store(&c_draws, 0); atomic_store(&c_disp, 0); atomic_store(&c_full, 0); atomic_store(&c_checked, 0);
 }
 uint64_t etr_vkn_stale_stat(const char *n) {

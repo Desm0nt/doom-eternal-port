@@ -34,9 +34,9 @@ int etr_vkn_pass_log_level(void) { return g_log; }
 typedef struct { uint8_t flags, base_level, nlevels, target; uint16_t min_layer, nlayers, format; uint8_t swz[4], pad[2]; } etr_view16;
 _Static_assert(sizeof(etr_view16) == 16, "packed NVNtextureView");
 static vkn_rp_att att_of(const void *tex, const void *view) {
-    vkn_rp_att a = {NULL, 0, 0};
+    vkn_rp_att a = {NULL, 0, 0, VK_FORMAT_UNDEFINED};
     if (!tex) return a;
-    a.img = etr_vkn_tex_img(tex);
+    a.img = etr_vkn_tex_img_fmt(tex, &a.fmt);   // [С4/1 fast30] an alias of another format renders in its own
     if (!a.img) { atomic_fetch_add_explicit(&c_rt_noimg, 1, memory_order_relaxed); return a; }
     if (view) { const etr_view16 *v = view; if (v->flags & 1) a.level = v->base_level; if (v->flags & 2) a.layer = v->min_layer; }
     if (a.level >= a.img->d.levels) a.level = a.img->d.levels - 1;

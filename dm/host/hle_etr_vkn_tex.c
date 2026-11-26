@@ -67,6 +67,7 @@
 #include "hle_etr_vkn_texfill.h"   // [2.12] the fill of our images at DM_VK_NATIVE=1
 #include "hle_etr_vkn_view.h"      // [С4/1 fast28] heap views: 3D for a 3D image, RGBX alpha; the registered view of an id
 #include "hle_etr_vkn_fault.h"     // [С4/1 fast28] DM_VK_NATIVE_FAULTCHECK bit 1: a finalized texture leaves the heap
+#include "hle_etr_vkn_alias.h"     // [С4/1 fast30] textures over the same storage
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -161,6 +162,7 @@ typedef struct trec {
     uint64_t sig_ns, pend_ns, pend_pc, pend_lr; uint32_t unc, writes, sigs, li;   // li: index in g_live
     uint64_t reg_ns; uint32_t fills; uint8_t in_heap, used_draw;   // [2.12] first registration, subresources filled, in a heap / fetched by a draw
     uint8_t fb;                   // [2.12b] the census fallback tried it (once a texture)
+    uint8_t al;                   // [С4/1 fast30] its image is another texture's over the same storage (hle_etr_vkn_alias.c); vf = its own format
     uint32_t ids[4]; uint8_t idp[4], nids, ids_over;   // [С4/1 fast28] the (pool, id) entries it was registered at (FAULTCHECK bit 1); over 4: a scan at finalize
 } trec;
 enum { TR_BITS = 17, TR_N = 1 << TR_BITS };
@@ -183,6 +185,15 @@ static int tr_find(const void *o);
 vkn_img *etr_vkn_tex_img(const void *tex) {
     if (!tex || !g_tr) return NULL;
     pthread_mutex_lock(&g_tmu); const int i = tr_find(tex); vkn_img *im = i >= 0 ? g_tr[i].img : NULL; pthread_mutex_unlock(&g_tmu);
+    return im;
+}
+// [С4/1 fast30] the same + the format the texture renders in when its image is another texture's of another format (0 = the image's)
+vkn_img *etr_vkn_tex_img_fmt(const void *tex, VkFormat *fmt) {
+    *fmt = VK_FORMAT_UNDEFINED;
+    if (!tex || !g_tr) return NULL;
+    pthread_mutex_lock(&g_tmu); const int i = tr_find(tex); vkn_img *im = i >= 0 ? g_tr[i].img : NULL;
+    if (im && g_tr[i].al && g_tr[i].vf != im->d.format) *fmt = g_tr[i].vf;
+    pthread_mutex_unlock(&g_tmu);
     return im;
 }
 // [2.12] the fill's view of a record (a copy under the lock; 0 = not a texture we know)
@@ -414,9 +425,11 @@ typedef void (*fn_frange)(const void *, ptrdiff_t, size_t); typedef uint8_t (*fn
 static fn_tinit o_tinit; static fn_tfini o_tfini; static fn_tpinit o_tpinit; static fn_treg o_treg; static fn_wtex o_wtex; static fn_ftex o_ftex;
 static fn_frange o_frange; static fn_mapv o_mapv; static fn_evsig o_evsig;
 
-static void image_for(trec *r, const tex_t *t) {   // under no lock of ours (vkn_heap locks itself); fills r->img / vf / sub
+// [С4/1 fast30] the image a texture needs (1) or none (0: a buffer texture, a format we cannot make; counted); image_make makes it,
+// unless the alias module hands out the live image of a texture over the same storage (hle_etr_vkn_alias.c)
+static int image_desc(const tex_t *t, vkn_img_desc *out, VkFormat *vf, int *subp) {
     const nvn_texdesc *d = &t->d;
-    if (d->target == 10) { atomic_fetch_add_explicit(&c_buffer_tex, 1, RLX); return; }   // buffer textures: no image
+    if (d->target == 10) { atomic_fetch_add_explicit(&c_buffer_tex, 1, RLX); return 0; }   // buffer textures: no image
     vkn_img_desc id; memset(&id, 0, sizeof id);
     uint32_t w = d->width ? d->width : 1, h = d->height ? d->height : 1, z = d->depth ? d->depth : 1, layers = 1;
     VkImageType type = VK_IMAGE_TYPE_2D; VkImageCreateFlags fl = 0;
@@ -431,7 +444,7 @@ static void image_for(trec *r, const tex_t *t) {   // under no lock of ours (vkn
     }
     if ((fl & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) && (w != h || layers % 6)) fl &= ~VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     VkFormat f = nvn_vk_format(d->format);
-    if (f == VK_FORMAT_UNDEFINED) { atomic_fetch_add_explicit(&c_unsup, 1, RLX); return; }
+    if (f == VK_FORMAT_UNDEFINED) { atomic_fetch_add_explicit(&c_unsup, 1, RLX); return 0; }
     const int depth = vkn_fmt_is_depth(f) != 0;
     VkImageUsageFlags u = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     // NVN has no render-target flag: COMPRESSIBLE marks the targets, IMAGE the storage images (stage 2 checks these against the RT binds)
@@ -444,21 +457,25 @@ static void image_for(trec *r, const tex_t *t) {   // under no lock of ours (vkn
         if (s != VK_FORMAT_UNDEFINED && vkn_fmt_image_ok(s, type, u, fl)) { f = s; sub = cls; }
         else if (vkn_fmt_image_ok(f, type, base, fl)) { u = base; sub = SUB_USAGE; }
         else if (s != VK_FORMAT_UNDEFINED && vkn_fmt_image_ok(s, type, base, fl)) { f = s; u = base; sub = cls; }
-        else { atomic_fetch_add_explicit(&c_unsup, 1, RLX); return; }
+        else { atomic_fetch_add_explicit(&c_unsup, 1, RLX); return 0; }
     }
     if (u & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) atomic_fetch_add_explicit(&c_rt, 1, RLX);
     if (u & VK_IMAGE_USAGE_STORAGE_BIT) atomic_fetch_add_explicit(&c_storage, 1, RLX);
+    atomic_fetch_add_explicit(&c_sub[sub], 1, RLX);
     const int mut = !vkn_fmt_is_compressed(f) && !depth;
     if (mut) fl |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     id.type = type; id.format = f; id.w = w; id.h = h; id.d = z; id.layers = layers; id.levels = d->levels ? (uint32_t)d->levels : 1;
     id.samples = d->samples == 2 ? VK_SAMPLE_COUNT_2_BIT : d->samples == 4 ? VK_SAMPLE_COUNT_4_BIT : d->samples == 8 ? VK_SAMPLE_COUNT_8_BIT : VK_SAMPLE_COUNT_1_BIT;
     id.flags = fl; id.usage = u;
+    (void)mut; *out = id; *vf = f; *subp = sub;
+    return 1;
+}
+static void image_make(trec *r, const tex_t *t, const vkn_img_desc *id, VkFormat f, int sub) {   // under no lock of ours (vkn_heap locks itself)
     const char *why = NULL;
-    vkn_img *im = vkn_img_create(&id, t->serial, &why);
+    vkn_img *im = vkn_img_create(id, t->serial, &why);
     if (!im) { atomic_fetch_add_explicit(&c_noimg, 1, RLX); return; }
     vkn_img_bind(im);   // lazy beyond the cap (counted by vkn_heap)
-    r->img = im; r->vf = f; r->sub = (uint8_t)sub; r->mutable_fmt = (uint8_t)mut;
-    atomic_fetch_add_explicit(&c_sub[sub], 1, RLX);
+    r->img = im; r->vf = f; r->sub = (uint8_t)sub; r->mutable_fmt = (uint8_t)!!(id->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT);
 }
 static uint8_t w_tinit(void *t, const void *b) {
     const uint8_t ok = o_tinit ? o_tinit(t, b) : 0;
@@ -468,32 +485,40 @@ static uint8_t w_tinit(void *t, const void *b) {
     tmp.serial = x->serial; tmp.lo = x->mem; tmp.size = x->L.size; tmp.pool = x->pool; tmp.d = x->d;
     const int pt = etr_vkn_pool_type_of(x->pool); tmp.ptype = (int8_t)pt;
     atomic_fetch_add_explicit(&c_ptype[pt >= 0 && pt <= 8 ? pt : 9], 1, RLX);
-    if (g_level) image_for(&tmp, x);
-    vkn_img *old = NULL;
+    if (g_level) {   // [С4/1 fast30] our image, or the live one of a texture over the same storage (hle_etr_vkn_alias.c: census + DM_VK_NATIVE_ALIAS)
+        etr_al_tex at; memset(&at, 0, sizeof at);
+        at.obj = t; at.serial = x->serial; at.lo = x->mem; at.size = x->L.size; at.d = x->d;
+        int sub = SUB_NONE; VkFormat vf = VK_FORMAT_UNDEFINED;
+        at.has_id = (uint8_t)image_desc(x, &at.id, &vf, &sub); at.vf = vf; at.sub = (uint8_t)sub;
+        VkFormat af = VK_FORMAT_UNDEFINED; vkn_img *sh = etr_vkn_alias_share(&at, &af);
+        if (sh) { tmp.img = sh; tmp.vf = af; tmp.sub = (uint8_t)sub; tmp.mutable_fmt = (uint8_t)!!(sh->d.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT); tmp.al = 1; }
+        else { if (at.has_id) image_make(&tmp, x, &at.id, vf, sub); etr_vkn_alias_own(&at, tmp.img); }
+    }
+    vkn_img *old = NULL; uint64_t old_serial = 0; const uint8_t *old_lo = NULL;
     pthread_mutex_lock(&g_tmu);
     const int existed = tr_find(t) >= 0;
     trec *r = tr_put(t);
     if (r) {
-        if (existed) { old = r->img; atomic_fetch_add_explicit(&c_reinit, 1, RLX); }   // initialised again without Finalize
+        if (existed) { old = r->img; old_serial = r->serial; old_lo = r->lo; atomic_fetch_add_explicit(&c_reinit, 1, RLX); }   // initialised again without Finalize
         const uint32_t li = existed ? r->li : ~0u; tmp.obj = t; *r = tmp; r->li = li; live_set(r);
     }
     atomic_fetch_add(&g_tr_gen, 1);
     pthread_mutex_unlock(&g_tmu);
-    if (!r) { atomic_fetch_add_explicit(&c_full, 1, RLX); vkn_img_release(tmp.img); }
-    if (old) vkn_img_release(old);
+    if (!r) { atomic_fetch_add_explicit(&c_full, 1, RLX); if (etr_vkn_alias_drop(t, tmp.serial, tmp.lo, tmp.img)) vkn_img_release(tmp.img); }
+    if (existed && etr_vkn_alias_drop(t, old_serial, old_lo, old)) vkn_img_release(old);   // [С4/1 fast30] (an image shared with others stays)
     atomic_fetch_add_explicit(&c_made, 1, RLX);
     return ok;
 }
 static void fin_heap(const void *t, uint64_t serial, const uint32_t *ids, const uint8_t *idp, int nids, int over);
 static void w_tfini(void *t) {
-    vkn_img *im = NULL; int had = 0; uint32_t ids[4]; uint8_t idp[4]; int nids = 0, over = 0; uint64_t serial = 0;
+    vkn_img *im = NULL; int had = 0; uint32_t ids[4]; uint8_t idp[4]; int nids = 0, over = 0; uint64_t serial = 0; const uint8_t *lo = NULL;
     pthread_mutex_lock(&g_tmu);
     const int i = tr_find(t);
-    if (i >= 0) { im = g_tr[i].img; had = 1; serial = g_tr[i].serial; nids = g_tr[i].nids; over = g_tr[i].ids_over; memcpy(ids, g_tr[i].ids, sizeof ids); memcpy(idp, g_tr[i].idp, sizeof idp); tr_del(t); atomic_fetch_add(&g_tr_gen, 1); }
+    if (i >= 0) { im = g_tr[i].img; had = 1; lo = g_tr[i].lo; serial = g_tr[i].serial; nids = g_tr[i].nids; over = g_tr[i].ids_over; memcpy(ids, g_tr[i].ids, sizeof ids); memcpy(idp, g_tr[i].idp, sizeof idp); tr_del(t); atomic_fetch_add(&g_tr_gen, 1); }
     pthread_mutex_unlock(&g_tmu);
     if (had && (nids || over) && (etr_vkn_faultcheck() & ETR_FC_FINALIZE)) fin_heap(t, serial, ids, idp, nids, over);   // [С4/1 fast28]
     if (had) atomic_fetch_add_explicit(&c_fin, 1, RLX);
-    vkn_img_release(im);
+    if (had && etr_vkn_alias_drop(t, serial, lo, im)) vkn_img_release(im);   // [С4/1 fast30] an image other textures over the same storage hold stays
     if (o_tfini) o_tfini(t);
 }
 // [С4/1 fast28] FAULTCHECK bit 1: the heap entries still naming a finalized texture go to the placeholder (its views and memory go after the
@@ -999,6 +1024,7 @@ void etr_vkn_tex_census(void) {
             (unsigned long long)fb, (unsigned long long)atomic_load(&c_tf_fb_sub), (unsigned long long)atomic_load(&c_tf_fb_empty),
             (unsigned long long)u, (unsigned long long)ml, (unsigned long long)rl);
     }
+    etr_vkn_alias_census();   // [С4/1 fast30]
     vkn_heap_collect(0);
     vkn_heap_stats s; vkn_heap_stats_get(&s);
     static uint64_t last; const uint64_t key = atomic_load(&c_made) * 31 + atomic_load(&c_fin) * 7 + atomic_load(&c_reg) * 3 + sum6(c_sig, SIG_N) + s.views_made + atomic_load(&c_ev) + atomic_load(&c_unc);
@@ -1020,7 +1046,7 @@ void etr_vkn_tex_census(void) {
         (unsigned long long)atomic_load(&c_ptype[4]), (unsigned long long)atomic_load(&c_ptype[5]), (unsigned long long)atomic_load(&c_ptype[6]), (unsigned long long)atomic_load(&c_ptype[7]),
         (unsigned long long)atomic_load(&c_ptype[8]), (unsigned long long)atomic_load(&c_ptype[9]), rss_kb / 1024.0,
         (TR_N * sizeof(trec) + (uint64_t)(g_caplive + g_capix) * sizeof(tspan)) / 1048576.0);
-    LOG("[vkn] tex heap: %u texture pools, %u entries, highest number %u; views live %llu (made %llu, refused %llu, 16-per-image limit %llu); registrations %llu: new number %llu, same texture again %llu, "
+    LOG("[vkn] tex heap: %u texture pools, %u entries, highest number %u; views live %llu (made %llu, refused %llu, per-image limit %llu); registrations %llu: new number %llu, same texture again %llu, "
         "REUSED after finalize %llu / while the old one lived %llu; entry = placeholder: lazy image %llu, no view %llu, unknown texture %llu; out of the heap %llu, no pool %llu",
         heaps, hcap, hi, (unsigned long long)s.views_live, (unsigned long long)s.views_made, (unsigned long long)s.views_refused, (unsigned long long)s.views_full,
         (unsigned long long)atomic_load(&c_reg), (unsigned long long)atomic_load(&c_reg_new), (unsigned long long)atomic_load(&c_reg_same), (unsigned long long)atomic_load(&c_reuse_freed),
@@ -1105,6 +1131,7 @@ void etr_vkn_tex_install(uint8_t *base, uint64_t size, uint64_t text_end) {
     vkn_heap_cfg cfg = {.mem_cap = g_level ? cap : 0, .chunk_mb = 32, .uab = &dm_vk_descriptor_indexing && dm_vk_descriptor_indexing > 0, .max_samplers = 0, .placeholder_clear = 1};
     if (vkn_heap_init(&cfg)) { g_level = g_sig = 0; return; }
     if (g_level) etr_vkn_texfill_install();   // [2.12] (DM_VK_NATIVE=1 only; before the wrappers below decide on GetViewOffset)
+    if (g_level) etr_vkn_alias_install(etr_vkn_mode() == VKN_NATIVE);   // [С4/1 fast30] DM_VK_NATIVE_ALIAS (1 at =1, census only at =2)
     g_tr = calloc(TR_N, sizeof *g_tr);
     if (!g_tr) { LOG(RED "[vkn] tex: no memory for the texture table: textures off"); g_level = g_sig = 0; return; }
     // the alongside wrappers (resolved later by the game's NVN loader)

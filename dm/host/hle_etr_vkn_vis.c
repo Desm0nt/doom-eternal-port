@@ -143,6 +143,7 @@ typedef struct {
     int draws, wrote, wask;                 // draws of the bracket, of them with the writer; the writer was asked for the coming draw
     uint32_t stamp, sdyn;                   // "в": the bracket's stamp and its ring entry
     int cu; VkBuffer cbuf; uint64_t coff; int cinv;   // the condition in force: always / never / on (cbuf, coff)
+    int cslot, creq;                        // [С4/1 fast30] its surface slot (-1 = not a surface address): the stale census names it
     int disp_cond;                          // a block begun around a dispatch
 } vctx;
 static vctx g_c[CTX_N];
@@ -188,7 +189,7 @@ void etr_vkn_vis_rec_begin(etr_vkn_rec *r, VkCommandBuffer cb, uint32_t slot) {
     vctx *c = &g_c[i];
     if (!c->v) { pthread_mutex_lock(&g_cmu); if (!c->v) c->v = vkn_vis_rec_new((uint32_t)i); pthread_mutex_unlock(&g_cmu); if (!c->v) return; }
     vkn_vis_rec_begin(c->v, cb, slot);
-    c->br = BR_NONE; c->segs = 0; c->q = -1; c->split = 0; c->use_q = c->use_w = 0; c->draws = c->wrote = c->wask = 0; c->cu = CU_ALWAYS; c->disp_cond = 0;
+    c->br = BR_NONE; c->segs = 0; c->q = -1; c->split = 0; c->use_q = c->use_w = 0; c->draws = c->wrote = c->wask = 0; c->cu = CU_ALWAYS; c->disp_cond = 0; c->creq = 0; c->cslot = -1;
 }
 static void flush_now(vctx *c, int ctx) {
     if (vkn_vis_flush(c->v)) { CNT(C_FLUSH_COMP); if (etr_vkn_comp_new_recording) etr_vkn_comp_new_recording(ctx); }
@@ -269,7 +270,7 @@ static void n_value(NVNcommandBuffer *cb, uint32_t v, NVNbufferAddress a) {
     if (!c) { CNT(C_NOREC); fn_value o = OLD(fn_value, "nvnCommandBufferReportValue"); if (o) o(cb, v, a); return; }
     report_ts(c, a, v);
 }
-static void cond_off(vctx *c) { c->cu = CU_ALWAYS; if (vkn_vis_cond_open(c->v)) vkn_vis_cond_end(c->v); }
+static void cond_off(vctx *c) { c->cu = CU_ALWAYS; c->creq = 0; if (vkn_vis_cond_open(c->v)) vkn_vis_cond_end(c->v); }
 static void n_enable(NVNcommandBuffer *cb, uint32_t en) {
     CNT(C_ENABLE);
     etr_vkn_rec *r = etr_vkn_rec_cur(cb); vctx *c = r ? cx(r) : NULL;
@@ -284,6 +285,7 @@ static void n_cond(NVNcommandBuffer *cb, NVNconditionalRenderMode m, NVNbufferAd
     cond_off(c);
     if (m != NVN_CONDITIONAL_RENDER_MODE_RENDER_IF_EQUAL && m != NVN_CONDITIONAL_RENDER_MODE_RENDER_IF_NOT_EQUAL) { CNT(C_COND_MODE); return; }
     const int slot = surf_slot(a), inv = m == NVN_CONDITIONAL_RENDER_MODE_RENDER_IF_EQUAL;
+    c->cslot = slot; c->creq = 1;
     if (slot >= 0 && g_scheme == 0) { CNT(C_COND_ALWAYS); return; }
     if (!g_cond) { CNT(C_COND_NOEXT); return; }
     if (slot >= 0 && g_scheme >= 2) { c->cu = CU_COND; c->cbuf = vkn_vis_pred_buffer(); c->coff = (uint64_t)slot * 4; c->cinv = inv; CNT(C_COND_V); return; }
@@ -300,6 +302,17 @@ static void n_cond(NVNcommandBuffer *cb, NVNconditionalRenderMode m, NVNbufferAd
     c->cu = CU_COND; c->cbuf = b; c->coff = off; c->cinv = inv; CNT(C_COND_A);
 }
 
+// [С4/1 fast30] the condition in force on context ctx for the draw being resolved: 0 none, 1 render disabled, 2 a condition our scheme
+// applies (*slot = its surface slot, -1 = another address), 3 a condition we do not apply ("б" surface / no extension / not a pool)
+int etr_vkn_vis_ctx_cond(int ctx, int *slot);
+int etr_vkn_vis_ctx_cond(int ctx, int *slot) {
+    *slot = -1;
+    if (ctx < 0 || ctx >= CTX_N || !g_c[ctx].v) return 0;
+    const vctx *c = &g_c[ctx];
+    if (c->cu == CU_NEVER) return 1;
+    *slot = c->cslot;
+    return c->cu == CU_COND ? 2 : c->creq ? 3 : 0;
+}
 // ---------------------------------------------------------------- package 2.3 / 2.5 interface
 int etr_vkn_vis_draw_begin(etr_vkn_rec *r) {
     vctx *c = cx(r); if (!c) return 0;
