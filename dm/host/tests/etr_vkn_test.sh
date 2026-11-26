@@ -74,6 +74,7 @@ for v in plain asan tsan; do
     ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^  (rate60|slow|eco30|period|unpaced)" $B/out_${t}_$v.txt
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
+done
 # [С4/1 fast28 26.11] etr_vkn_level_test.c: hle_etr_vkn_view.c / _fault.c, the device-lost latch of vkn_mtf.c, vkn_rpass.c's 3D-target refusal;
 # it stubs hle_etr_vkn_tex.c's accessor itself, so it links its own file list. Plain, ASan and TSan.
 LVL="dm/host/hle_etr_vkn_view.c dm/host/hle_etr_vkn_fault.c dm/gfx/vkn/vkn_mtf.c dm/gfx/vkn/vkn_mt.c dm/gfx/vkn/vkn_rpass.c dm/gfx/vkn/vkn_heap.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_mprof.c dm/gfx/vkn/vkn_mprof_dump.c"
