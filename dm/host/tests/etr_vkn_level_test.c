@@ -287,6 +287,13 @@ static void test_stale(void) {
     vkn_rp_outside(r);   // no pass took it: an image clear
     CHECK_EQ(rt->last_write, 201u);
     CHECK_EQ(etr_vkn_stale_sampled(rt, 7, 11, 0), 0);
+    // [fast31] who wrote it: the pass of context 11 (the remembered clear above ran as an image clear of context 11)
+    CHECK_EQ(rt->wctx, 12); CHECK_EQ(rt->wkind, VKN_WK_CLEAR);
+    // [fast31] carried stale content: a target a stale read drew into, sampled within 4 frames, is counted; later not
+    vkn_img *car = mkimg(VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, 32, 32, 1, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0);
+    car->taint = vkn_img_frame() + 1; etr_vkn_stale_sampled(car, 9, 7, 0); CHECK_EQ(etr_vkn_stale_stat("carried"), 1); CHECK_EQ(etr_vkn_stale_stat("carried_imgs"), 1);
+    etr_vkn_stale_frame(vkn_img_frame() + 10); etr_vkn_stale_sampled(car, 9, 7, 0); CHECK_EQ(etr_vkn_stale_stat("carried"), 1);
+    etr_vkn_stale_census();
     // a storage bind stamps (vkn_img_stamp, as the draw / compute resolve do)
     etr_vkn_stale_frame(500); vkn_img_stamp(tex); CHECK_EQ(tex->last_write, 501u);
     // off: nothing counted

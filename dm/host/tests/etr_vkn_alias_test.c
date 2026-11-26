@@ -29,7 +29,7 @@ int dm_vk_present_image(VkImage image, VkFormat format, uint32_t width, uint32_t
     (void)image; (void)format; (void)width; (void)height; (void)crop; (void)interval; return 0;
 }
 
-static uint8_t g_store[1 << 20] __attribute__((aligned(4096)));
+static uint8_t g_store[8 << 20] __attribute__((aligned(4096)));
 static uint8_t g_obj[32][0x80];
 static uint64_t g_ser = 100;
 // a texture as hle_etr_vkn_tex.c describes it: NVN format code nf -> VkFormat vf; NVN flags; the usage image_desc gives them
@@ -147,7 +147,7 @@ static void test_kept(void) {
     CHECK_EQ(copies_in_log(is->img, it->img), 1); CHECK_EQ(etr_vkn_alias_stat("copies"), 2);
     // the stale census's note: the sampled image names the render target and when it was written
     char note[400]; etr_vkn_alias_note(is, note, sizeof note); printf("note: %s\n", note);
-    CHECK(strstr(note, "storage also #") != NULL); CHECK(strstr(note, "same start + flags only, nvn fmt 0x25 64x64, written 0 frames ago") != NULL);
+    CHECK(strstr(note, "[last written by MAIN clear]") != NULL); CHECK(strstr(note, "[storage partners 5, written 1; #107 (same start + flags only, nvn fmt 0x25 flags 0x8 64x64x1, at +0, written 0 frames ago by MAIN alias copy)") != NULL);   // [fast31] the written partner first
     char small[40]; etr_vkn_alias_note(is, small, sizeof small); CHECK(strlen(small) <= 39);   // never past the buffer
     vkn_rp_rec_close(r);
     CHECK_EQ(vkn_mtf_end(0), 0); CHECK(vkn_mtf_queue(0) > 0); CHECK_EQ(vkn_mtf_flush(), 0); vkn_mtf_wait(vkn_mtf_queued(), UINT64_MAX);
@@ -167,6 +167,16 @@ static void test_off(void) {
     CHECK(ia && ib && ia != ib); CHECK_EQ(etr_vkn_alias_stat("kept_off"), 1); CHECK_EQ(etr_vkn_alias_stat("cls0"), 1); CHECK_EQ(etr_vkn_alias_stat("pairs"), 0);
     etr_vkn_alias_census();
     fin(&a, ia, 1); fin(&b, ib, 1);
+    // [fast31] the resolution ladder at one start: 1272x716 has the rows of 1280x720 (80 GOBs, block height 16): a sub-rectangle in memory;
+    // 1264x711 (79 GOBs) does not
+    etr_al_tex l0 = tx(14, 0x60000, 0x3c0000, 0x3f, VK_FORMAT_B10G11R11_UFLOAT_PACK32, 1280, 720, NVN_TEXTURE_FLAGS_COMPRESSIBLE);
+    etr_al_tex l1 = tx(15, 0x60000, 0x3c0000, 0x3f, VK_FORMAT_B10G11R11_UFLOAT_PACK32, 1272, 716, NVN_TEXTURE_FLAGS_COMPRESSIBLE);
+    etr_al_tex l2 = tx(16, 0x60000, 0x3b4000, 0x3f, VK_FORMAT_B10G11R11_UFLOAT_PACK32, 1264, 711, NVN_TEXTURE_FLAGS_COMPRESSIBLE);
+    vkn_img *j0 = create(&l0, &f), *j1 = create(&l1, &f), *j2 = create(&l2, &f);
+    CHECK(j0 && j1 && j2 && j0 != j1 && j1 != j2); CHECK_EQ(etr_vkn_alias_stat("subrect"), 1); CHECK_EQ(etr_vkn_alias_stat("cls3"), 2);
+    char note[600]; etr_vkn_alias_note(j0, note, sizeof note); printf("ladder note: %s\n", note);
+    CHECK(strstr(note, "1272x716x1, at +0, written never") != NULL && strstr(note, "same rows (sub-rectangle)") != NULL && strstr(note, "other rows") != NULL);
+    fin(&l0, j0, 1); fin(&l1, j1, 1); fin(&l2, j2, 1);
 }
 
 static void run(void (*fn)(void), const char *name) { const int c0 = g_checks, f0 = g_fails; fn(); printf("%s: %d checks, %d failed\n", name, g_checks - c0, g_fails - f0); }

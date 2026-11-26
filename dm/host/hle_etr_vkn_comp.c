@@ -664,7 +664,7 @@ static int resolve(const etr_comp *e, const etr_vkn_ops_ctx *st, resolved *rs, i
                 if (!v && !verify) return ETR_CD_SET;
             }
             if (img && im && !verify && etr_vkn_fault_mark_written) etr_vkn_fault_mark_written(im);   // [С4/1 fast28] its storage no longer holds its texels
-            if (img && im && !verify) vkn_img_stamp(im);   // [pic29] written now
+            if (img && im && !verify) vkn_img_stamp_by(im, t_comp_ctx, VKN_WK_STORAGE_DISPATCH);   // [pic29] written now
             else if (im && !verify && etr_vkn_stale_sampled) etr_vkn_stale_sampled(im, t & 0xfffff, t_comp_ctx, 1);   // [pic29] sampled long after its last write?
             d->view = v; d->gen = gen;
             // the layout rule of our images (plan 3.8): an image that can be a storage image stays in GENERAL, the others are sampled read-only
