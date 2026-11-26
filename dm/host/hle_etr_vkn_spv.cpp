@@ -40,6 +40,7 @@
 #include "hle_etr_vkn_sh.h"   // [3.13] our exact patches after the chain
 
 #include "../gfx/vkn/vkn.h"
+#include "hle_etr_vkn_policy.h"   // [4.1 27.11] the family policy table (defaults of the route B switches)
 extern "C" const char *dm_vk_shader_directory(void) __attribute__((weak));
 
 namespace {
@@ -83,7 +84,8 @@ void init() {
     const vkn_dev *d = vkn_device();
     bool fault = false;
     if (d) {
-        fault = xbg_adreno_rewrites_fault(d->props.vendorID, d->props.deviceName);
+        // [4.1 27.11] the rewrites' fault rule of the REAL driver class (vkn_policy_rewrite_fault; the old name rule when the policy is not linked)
+        fault = etr_vkn_pol_info && etr_vkn_pol_info()->resolved ? etr_vkn_pol_info()->rewrite_fault != 0 : xbg_adreno_rewrites_fault(d->props.vendorID, d->props.deviceName);
         VkPhysicalDeviceSubgroupProperties sg; memset(&sg, 0, sizeof sg); sg.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
         VkPhysicalDeviceProperties2 p2; memset(&p2, 0, sizeof p2); p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2; p2.pNext = &sg;
         vkGetPhysicalDeviceProperties2(d->phys, &p2);
@@ -111,10 +113,13 @@ void init() {
     { const char *e = getenv("DM_VK_NATIVE_CSREWRITE"); c.cs = e && *e ? atoi(e) : 1; }
     { const char *e = getenv("DM_GFX_LIGHTING_WARP32"); c.lighting_warp32 = e && *e == '1'; }
     { const char *e = getenv("DM_GFX_WARP32_KEYS"); c.warp32_keys = e ? e : ""; }
-    { const char *e = getenv("DM_VK_NATIVE_WIDEBALLOT"); c.wide = e && *e ? atoi(e) : 1; }
+    c.wide = etr_vkn_pol_int(VKN_RB_WIDEBALLOT, "DM_VK_NATIVE_WIDEBALLOT", 1);   // [4.1] the table's default
     { const char *e = getenv("DM_VK_NATIVE_WGWARP"); c.wgwarp = !(e && *e == '0'); }
-    { const char *e = getenv("DM_VK_NATIVE_WARP32_LIST"); c.w32list = !e || !*e ? 0 : (*e == 'a' || *e == 'A') ? 1 : atoi(e); }   // [3.13]
-    { const char *e = getenv("DM_VK_NATIVE_SH"); c.sh = e && *e ? atoi(e) : 1; }
+    { const char *e = getenv("DM_VK_NATIVE_WARP32_LIST"); c.w32list = !e || !*e ? etr_vkn_pol_defv(VKN_RB_WARP32_LIST, 0) : (*e == 'a' || *e == 'A') ? 1 : atoi(e);   // [3.13]
+      // [4.1 27.11] warp32 is exact only at a width that is a multiple of 32: off where the (model) subgroup is narrower (Mali 16), even when set
+      const uint32_t sw = etr_vkn_pol_subgroup ? etr_vkn_pol_subgroup() : 0; if (c.w32list && sw && sw < 32) c.w32list = 0;
+      etr_vkn_pol_notev(VKN_RB_WARP32_LIST, c.w32list, e && *e); }
+    c.sh = etr_vkn_pol_int(VKN_RB_SH, "DM_VK_NATIVE_SH", 1);   // [4.1] the table's default
     { const char *e = getenv("DM_VK_NATIVE_SH_MASK"); if (e && *e) { c.sh_mask = uint32_t(strtoul(e, nullptr, 0)) & ETR_SH_ALL; c.sh_mask_set = true; } }
     { const char *e = getenv("DM_VK_NATIVE_SH_SKIP"); c.sh_skip = e ? e : ""; }
     c.ready = d != nullptr;

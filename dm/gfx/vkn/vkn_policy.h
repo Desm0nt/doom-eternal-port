@@ -176,6 +176,143 @@ static inline int vkn_policy_sim_nofillmode(const char *sim) {
 }
 // ==== [/VK-DRV]
 
+// ==== [ETR 4.1 27.11] route B: the DRIVER classes and the one policy table (docs/NATIVE_PLAN_2026-11-25.md §5, §8 row 4.1).
+// The class is decided by driverID (VkPhysicalDeviceDriverProperties, Vulkan 1.2), never by the GPU name: LDPlayer (goldfish) answers
+// "Adreno (TM) 750", vendor 0x5143, api 1.3 - the old path's name rules fire there (KB ADR-04); here a driverID that is neither Qualcomm's
+// (8) nor Turnip's (18) is "unknown". Only a driver that cannot report one (api < 1.2, driverID 0) falls back to the vendor. The name is
+// read for the generation INSIDE a class only (Adreno 6xx / 7xx / 8xx, Mali Valhall / 5th gen). DM_GFX_SIM_GPU=mali|powervr|stock|xclipse
+// (also turnip, and the old profile tokens family-mali / pvr / family-powervr / family-xclipse) makes the path decide as that class on any
+// device: every driverID rule of route B sees the class's driverID (hle_etr_vkn_vis.c; vkn_drv.c / vkn_pass.c are DOS2-only builds), the
+// table below picks the class column,// and the runtime (dm/host/hle_etr_vkn_policy.c) hides the features the class lacks. Facts that are the real device's (the rewrites'
+// subgroup width, a driver's own bugs) are not emulated.
+enum { VKN_CLS_UNKNOWN = 0, VKN_CLS_TURNIP = 1, VKN_CLS_QCOM = 2, VKN_CLS_MALI = 3, VKN_CLS_POWERVR = 4, VKN_CLS_XCLIPSE = 5, VKN_CLS_N = 6 };
+enum { VKN_DRVID_ARM_PROPRIETARY = 9, VKN_DRVID_SAMSUNG_PROPRIETARY = 21, VKN_DRVID_IMAGINATION_MESA = 25 };   // = VkDriverId
+static inline const char *vkn_policy_class_name(int c) {
+    switch (c) { case VKN_CLS_TURNIP: return "turnip"; case VKN_CLS_QCOM: return "stock-qualcomm"; case VKN_CLS_MALI: return "mali";
+                 case VKN_CLS_POWERVR: return "powervr"; case VKN_CLS_XCLIPSE: return "xclipse"; default: return "unknown"; }
+}
+// Class of a real driver. *why (non-NULL): a fixed reason.
+static inline int vkn_policy_class_of(uint32_t vendor, uint32_t api, uint32_t driver_id, const char **why) {
+    const char *w = "unknown driverID (an emulator / translation layer: LDPlayer answers Adreno 750 over the host's driver)"; int c = VKN_CLS_UNKNOWN;
+    switch (driver_id) {
+    case VKN_DRVID_MESA_TURNIP: c = VKN_CLS_TURNIP; w = "driverID 18 (Mesa Turnip)"; break;
+    case VKN_DRVID_QUALCOMM_PROPRIETARY: c = VKN_CLS_QCOM; w = "driverID 8 (Qualcomm's own driver)"; break;
+    case VKN_DRVID_ARM_PROPRIETARY: c = VKN_CLS_MALI; w = "driverID 9 (Arm's own driver)"; break;
+    case VKN_DRVID_MESA_PANVK: c = VKN_CLS_MALI; w = "driverID 20 (Mesa PanVK)"; break;
+    case VKN_DRVID_IMAGINATION_PROPRIETARY: c = VKN_CLS_POWERVR; w = "driverID 7 (Imagination's own driver)"; break;
+    case VKN_DRVID_IMAGINATION_MESA: c = VKN_CLS_POWERVR; w = "driverID 25 (Mesa PowerVR)"; break;
+    case VKN_DRVID_SAMSUNG_PROPRIETARY: c = VKN_CLS_XCLIPSE; w = "driverID 21 (Samsung's own driver)"; break;
+    case VKN_DRVID_MESA_RADV: if (vendor == 0x144D) { c = VKN_CLS_XCLIPSE; w = "driverID 3 (RADV) on Samsung Xclipse"; } break;
+    case 0:
+        if (api < (1u << 22 | 2u << 12)) {   // VK_MAKE_VERSION(1, 2, 0) (this header has no vulkan.h)   // a Vulkan 1.1 driver reports no driverID: the vendor's own driver is the only one shipped
+            if (vendor == 0x5143) { c = VKN_CLS_QCOM; w = "Vulkan 1.1 driver of vendor 0x5143 (no driverID: Qualcomm's own)"; }
+            else if (vendor == 0x13B5) { c = VKN_CLS_MALI; w = "Vulkan 1.1 driver of vendor 0x13B5 (no driverID: Arm's own)"; }
+            else if (vendor == 0x1010) { c = VKN_CLS_POWERVR; w = "Vulkan 1.1 driver of vendor 0x1010 (no driverID: Imagination's own)"; }
+            else if (vendor == 0x144D) { c = VKN_CLS_XCLIPSE; w = "Vulkan 1.1 driver of vendor 0x144D (no driverID: Samsung's own)"; }
+            else w = "Vulkan 1.1 driver of an unknown vendor (no driverID)";
+        } else w = "driverID 0 on a Vulkan 1.2+ driver";
+        break;
+    default: break;
+    }
+    if (why) *why = w;
+    return c;
+}
+// DM_GFX_SIM_GPU -> the class it models, -1 = none. The family precedence of vkn_policy_family_from (mali, then powervr, then xclipse),
+// then stock / qcom, then turnip.
+static inline int vkn_policy_sim_class(const char *sim) {
+    if (!sim || !*sim) return -1;
+    if (vkn_policy_sim_token(sim, "mali") || vkn_policy_sim_token(sim, "family-mali")) return VKN_CLS_MALI;
+    if (vkn_policy_sim_token(sim, "powervr") || vkn_policy_sim_token(sim, "pvr") || vkn_policy_sim_token(sim, "family-powervr")) return VKN_CLS_POWERVR;
+    if (vkn_policy_sim_token(sim, "xclipse") || vkn_policy_sim_token(sim, "family-xclipse")) return VKN_CLS_XCLIPSE;
+    if (vkn_policy_sim_token(sim, "stock") || vkn_policy_sim_token(sim, "qcom")) return VKN_CLS_QCOM;
+    if (vkn_policy_sim_token(sim, "turnip")) return VKN_CLS_TURNIP;
+    return -1;
+}
+static inline uint32_t vkn_policy_class_driver(int c) {   // the driverID a modelled class reports to the driverID rules
+    return c == VKN_CLS_TURNIP ? VKN_DRVID_MESA_TURNIP : c == VKN_CLS_QCOM ? VKN_DRVID_QUALCOMM_PROPRIETARY : c == VKN_CLS_MALI ? VKN_DRVID_ARM_PROPRIETARY :
+           c == VKN_CLS_POWERVR ? VKN_DRVID_IMAGINATION_PROPRIETARY : c == VKN_CLS_XCLIPSE ? VKN_DRVID_SAMSUNG_PROPRIETARY : 0u;
+}
+static inline int vkn_policy_class_family(int c, uint32_t vendor) {   // VKN_FAM_* of a class (unknown: Maleoon by vendor, else "other")
+    return c == VKN_CLS_TURNIP || c == VKN_CLS_QCOM ? VKN_FAM_ADRENO : c == VKN_CLS_MALI ? VKN_FAM_MALI : c == VKN_CLS_POWERVR ? VKN_FAM_POWERVR :
+           c == VKN_CLS_XCLIPSE ? VKN_FAM_XCLIPSE : vendor == 0x19E5 ? VKN_FAM_MALEOON : VKN_FAM_OTHER;
+}
+// What the backend acts on: the modelled class (DM_GFX_SIM_GPU) over the real one, its family and driverID (the real driverID without
+// a model). Any out pointer may be NULL.
+static inline int vkn_policy_effective(uint32_t vendor, uint32_t api, uint32_t driver_id, const char *sim, int *family, uint32_t *drv) {
+    const int real = vkn_policy_class_of(vendor, api, driver_id, NULL), m = vkn_policy_sim_class(sim), c = m >= 0 ? m : real;
+    if (family) *family = vkn_policy_class_family(c, vendor);
+    if (drv) *drv = m >= 0 ? vkn_policy_class_driver(m) : driver_id;
+    return c;
+}
+// Generation inside a class (from the name; 0 = not recognised): Adreno -> the 3-digit model (xbg_adreno_model's rule), Mali -> the
+// G number (57, 78, 710, 720, 925 ...).
+static inline int vkn_policy_name_model(const char *name, const char *tag) {
+    const char *at = name ? strstr(name, tag) : NULL; if (!at) return 0;
+    at += strlen(tag); while (*at && (*at < '0' || *at > '9')) at++;
+    int m = 0, n = 0; while (*at >= '0' && *at <= '9' && n < 4) { m = m * 10 + (*at - '0'); at++; n++; }
+    return n >= 2 ? m : 0;
+}
+static inline int vkn_policy_adreno_model(const char *name) { const int m = vkn_policy_name_model(name, "Adreno"); return m >= 100 && m <= 999 ? m : 0; }
+static inline int vkn_policy_mali_gen(const char *name) {   // 4 = Valhall (G57 ... G715), 5 = 5th gen (G620 / G720 / G625 / G725 / G9xx), 0 = ?
+    const int m = vkn_policy_name_model(name, "Mali-G");
+    return !m ? 0 : (m == 620 || m == 720 || m == 625 || m == 725 || m >= 900) ? 5 : 4;
+}
+// The stock driver's fault of the two translator rewrites (quad derivatives / warp32, KB ADR-04: #141 driver 0x802a403f, Adreno 740-799):
+// the real device's fact, by Qualcomm's own driver and the model number. Turnip and an unknown driver with an Adreno name keep the old
+// rule's answer (off on 740-799: Turnip untested with them on route B, LDPlayer no Adreno at all) - changing that needs a phone A/B.
+static inline int vkn_policy_rewrite_fault(int real_cls, uint32_t vendor, const char *name) {
+    const int m = vkn_policy_adreno_model(name);
+    if (real_cls == VKN_CLS_QCOM || real_cls == VKN_CLS_TURNIP || (real_cls == VKN_CLS_UNKNOWN && vendor == 0x5143)) return m >= 740 && m < 800;
+    return 0;
+}
+
+// The table: one row per route B switch, one default per class (columns: unknown, turnip, stock-qualcomm, mali, powervr, xclipse).
+// -1 = "auto" (the module decides by itself). A set environment value always wins (the reader validates it); readers take the default
+// through hle_etr_vkn_policy.c (etr_vkn_pol_env / etr_vkn_pol_def), which notes value and source for the census.
+enum { VKN_RB_VIS, VKN_RB_VIS_CPUQ, VKN_RB_PLAN, VKN_RB_TRICULL, VKN_RB_WIDEBALLOT, VKN_RB_SH, VKN_RB_WARP32_LIST, VKN_RB_POOL_EXPORT,
+       VKN_RB_NONVN_KIND, VKN_RB_WARM_JOBS, VKN_RB_PC16, VKN_RB_DRAWFAST, VKN_RB_GPU_FLOOR, VKN_RB_N };
+typedef struct vkn_rb_row { const char *name; int8_t def[VKN_CLS_N]; const char *why; } vkn_rb_row;
+static inline const vkn_rb_row *vkn_policy_rb_row(int id) {
+    static const vkn_rb_row t[VKN_RB_N] = {
+        {"DM_VK_NATIVE_VIS", {0, 3, 0, 0, 0, 1}, "turnip \"в\" (3.5), xclipse \"а\", the rest \"б\" (plan 4.6); no conditional rendering -> \"б\", no fragment stores -> \"а\""},
+        {"DM_VK_NATIVE_VIS_CPUQ", {1, 1, 0, 1, 0, 1}, "stock Qualcomm crashes in vkCmdBeginQuery (KB ADR-08; real queries again when VIS is set to 1 / 2), PowerVR without queries (plan 4.6)"},
+        {"DM_VK_NATIVE_PLAN", {1, 1, 1, 1, 1, 1}, "exact on every class (4.2)"},
+        {"DM_VK_NATIVE_TRICULL", {1, 1, 1, 1, 1, 1}, "exact (3.15); where geometryShader is missing (Mali) the only way the pre-pass builds"},
+        {"DM_VK_NATIVE_WIDEBALLOT", {1, 1, 1, 1, 1, 1}, "exact at any subgroup width (the rewrite reads the device's width)"},
+        {"DM_VK_NATIVE_SH", {1, 1, 1, 1, 1, 1}, "exact patches (3.13)"},
+        {"DM_VK_NATIVE_WARP32_LIST", {0, 0, 0, 0, 0, 0}, "list A by hand only (3.13); forced off where the (model) subgroup is below 32 (Mali 16)"},
+        {"DM_VK_NATIVE_POOL_EXPORT", {1, 1, 1, 1, 1, 1}, "the front end enables dma-buf export where listed (every Mali log has it), else the old memory"},
+        {"DM_VK_NATIVE_NONVN_KIND", {0, 0, 0, 0, 0, 0}, "auto: export where its boot test passes, else AHardwareBuffer (stock / Mali without export)"},
+        {"DM_VK_NATIVE_WARM_JOBS", {2, 2, 2, 2, 2, 2}, "warm-up helpers (3.3): by cores, not by driver; builds serialised on PowerVR by DM_GFX_PIPE_SERIAL"},
+        {"DM_VK_NATIVE_PC16", {1, 1, 1, 1, 1, 1}, "exact (3.7)"},
+        {"DM_VK_NATIVE_DRAWFAST", {1, 1, 1, 1, 1, 1}, "exact (3.14)"},
+        {"DM_GPU_FLOOR", {-1, -1, -1, -1, -1, -1}, "auto: acts only on Qualcomm by itself (kgsl / VK_QCOM_queue_perf_hint), nothing elsewhere"},
+    };
+    return id >= 0 && id < VKN_RB_N ? &t[id] : NULL;
+}
+static inline int vkn_policy_rb_def(int id, int cls) { const vkn_rb_row *r = vkn_policy_rb_row(id); return r && cls >= 0 && cls < VKN_CLS_N ? r->def[cls] : 0; }
+static inline int vkn_policy_rb_same(int id) {   // 1 = one default for every class (a reader before the device needs no class)
+    const vkn_rb_row *r = vkn_policy_rb_row(id); if (!r) return 1;
+    for (int c = 1; c < VKN_CLS_N; c++) if (r->def[c] != r->def[0]) return 0;
+    return 1;
+}
+// What the model of a class lacks (applied by hle_etr_vkn_policy.c to the backend's view of the device, mode 1 only). Bits:
+enum { VKN_MODEL_NOBC = 1, VKN_MODEL_NOCOND = 2, VKN_MODEL_NOTS = 4, VKN_MODEL_NOANISO = 8, VKN_MODEL_NOGATHER_EXT = 16, VKN_MODEL_NODEPTHBOUNDS = 32,
+       VKN_MODEL_NOPRECISE = 64, VKN_MODEL_NOFILLMODE = 128, VKN_MODEL_TEXEL64K = 256 };
+static inline uint32_t vkn_policy_model_hides(int c) {
+    switch (c) {
+    case VKN_CLS_MALI: return VKN_MODEL_NOBC | VKN_MODEL_NOCOND | VKN_MODEL_NOFILLMODE;   // KB MALI-02; conditional rendering: "may not" (plan §3.10 / 2.6)
+    case VKN_CLS_POWERVR: return VKN_MODEL_NOBC | VKN_MODEL_NOCOND | VKN_MODEL_NOTS | VKN_MODEL_NOANISO | VKN_MODEL_NOGATHER_EXT | VKN_MODEL_NODEPTHBOUNDS |
+                                 VKN_MODEL_NOPRECISE | VKN_MODEL_NOFILLMODE | VKN_MODEL_TEXEL64K;   // KB gpu-powervr.md facts (BXM-8-256)
+    case VKN_CLS_XCLIPSE: return VKN_MODEL_NOBC;   // KB XCL: the stock driver (21) bc=0
+    default: return 0;                             // stock Qualcomm: the same hardware as Turnip's
+    }
+}
+static inline uint32_t vkn_policy_model_subgroup(int c) {   // the subgroup width the class runs (decisions only; 0 = the device's)
+    return c == VKN_CLS_MALI ? 16u : c == VKN_CLS_POWERVR ? 128u : c == VKN_CLS_XCLIPSE ? 64u : c == VKN_CLS_QCOM ? 64u : 0u;
+}
+// ==== [/ETR 4.1]
+
 #ifdef __cplusplus
 }
 #endif

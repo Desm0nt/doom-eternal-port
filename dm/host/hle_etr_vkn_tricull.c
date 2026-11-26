@@ -11,6 +11,7 @@
 // on a value, an emission split across blocks, a path returning without its triangle) is refused - the stage then stays.
 #ifdef DM_GAME_ETERNAL
 #include "hle.h"
+#include "hle_etr_vkn_policy.h"   // [4.1 27.11] the family policy table (defaults of the route B switches)
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -465,7 +466,7 @@ uint64_t etr_vkn_frame_presents(void) __attribute__((weak));
 void etr_vkn_tricull_install(const void *main_base, uint64_t text_end) {
     if (g_inst) return;
     g_inst = 1;
-    g_mode = env_int("DM_VK_NATIVE_TRICULL", 1); if (g_mode < 0 || g_mode > 2) g_mode = 1;
+    g_mode = etr_vkn_pol_int(VKN_RB_TRICULL, "DM_VK_NATIVE_TRICULL", 1);   // [4.1] the table's default if (g_mode < 0 || g_mode > 2) g_mode = 1;
     g_dead = etr_vkn_tricull_records_dead((const uint8_t *)main_base, text_end, &g_others);
     g_ab = 0;
     if (g_mode == 2) {

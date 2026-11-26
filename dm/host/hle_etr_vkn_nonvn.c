@@ -36,6 +36,7 @@
 // not a native function of route B (name lookups of the game's loader, nvnDeviceGetProcAddress, counted apart), each named red.
 #ifdef DM_GAME_ETERNAL
 #include "hle.h"
+#include "hle_etr_vkn_policy.h"   // [4.1 27.11] the family policy table (defaults of the route B switches)
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -442,7 +443,7 @@ int etr_vkn_nonvn_install(void) {
         // the kind: exportable Vulkan memory where the device has the dma-buf extensions and its boot test passes (KB ADR-09), else an
         // AHardwareBuffer (the old path's own kind, mandatory on Android Vulkan: stock Qualcomm / Mali without dma-buf export), else memfd.
         // DM_VK_NATIVE_NONVN_KIND: 0 auto (default), 1 export only, 2 AHardwareBuffer only.
-        const int want = env_int("DM_VK_NATIVE_NONVN_KIND", 0); char ewhy[160] = "", awhy[160] = "";
+        const int want = etr_vkn_pol_int(VKN_RB_NONVN_KIND, "DM_VK_NATIVE_NONVN_KIND", 0);   /* [4.1] */ char ewhy[160] = "", awhy[160] = "";
         const uint64_t arena = (uint64_t)env_int("DM_VK_NATIVE_NONVN_ARENA_MB", 128) << 20; const int join = env_int("DM_VK_NATIVE_NONVN_JOIN", 1) != 0;
         int kind = 0;
         if (!&dm_nvn_phys_map_hook || !&dm_nvn_phys_unmap_hook) snprintf(ewhy, sizeof ewhy, "no hook in gfx/nvn/hle_nvn.c");

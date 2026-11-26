@@ -316,5 +316,19 @@ for v in plain asan tsan; do
         [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
     else echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; fi
 done
+# [4.1 27.11] etr_vkn_policy_test.c: the family policy (vkn_policy.h's class rule + table, hle_etr_vkn_policy.c's hook, model, notes) on the
+# mock device with vkn_core.c; and the visibility test again with the policy linked (-DETR_VKN_POL41: the class cases + the models)
+for t in etr_vkn_policy_test etr_vkn_vis_pol; do
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if [ $t = etr_vkn_policy_test ]; then src="dm/host/tests/etr_vkn_policy_test.c dm/host/hle_etr_vkn_policy.c dm/gfx/vkn/vkn_core.c"; x=""
+    else src="dm/host/tests/etr_vkn_vis_test.c $VIS dm/host/hle_etr_vkn_policy.c"; x="-DETR_VKN_POL41"; fi
+    if ! gcc $D $f $x -no-pie -o $B/${t}_$v $src -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|mock error|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
+done
+done
 echo "etr_vkn_test rc $rc"
 exit $rc

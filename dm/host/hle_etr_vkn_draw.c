@@ -87,6 +87,7 @@
 //   view cache and per-thread pool readers off (the counters stay per context).
 #ifdef DM_GAME_ETERNAL
 #include "hle.h"
+#include "hle_etr_vkn_policy.h"   // [4.1 27.11] the family policy table (defaults of the route B switches)
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stddef.h>
@@ -2140,8 +2141,8 @@ void etr_vkn_draw_install(const void *main_base, uint64_t main_size) {
     g_cost = env_int("DM_VK_NATIVE_COST", 0x3f) & 0x3f;
     g_pool3d = env_int("DM_VK_NATIVE_POOL3D", 1) != 0;   // [хвосты 26.11]
     g_poolfit = env_int("DM_VK_NATIVE_POOLFIT", 1) != 0;  // [2.13]
-    g_pc16 = env_int("DM_VK_NATIVE_PC16", 1); if (g_pc16 < 0 || g_pc16 > 2) g_pc16 = 1;   // [3.7]
-    g_fast = env_int("DM_VK_NATIVE_DRAWFAST", 1); if (g_fast < 0 || g_fast > 2) g_fast = 1;   // [3.14]
+    g_pc16 = etr_vkn_pol_int(VKN_RB_PC16, "DM_VK_NATIVE_PC16", 1);   /* [4.1] */ if (g_pc16 < 0 || g_pc16 > 2) g_pc16 = 1;   // [3.7]
+    g_fast = etr_vkn_pol_int(VKN_RB_DRAWFAST, "DM_VK_NATIVE_DRAWFAST", 1);   /* [4.1] */ if (g_fast < 0 || g_fast > 2) g_fast = 1;   // [3.14]
     g_memo_texid = env_int("DM_VK_NATIVE_MEMO_TEXID", 1) != 0 && etr_vkn_tex_id_gen && etr_vkn_tex_rec_gen;   // [3.14б]
     if (etr_vkn_tex_idc_on) etr_vkn_tex_idc_on(g_fast != 0);
     vkn_pool_set_rd_local(g_fast != 0); etr_vkn_lk_set_verify(g_fast == 2);
