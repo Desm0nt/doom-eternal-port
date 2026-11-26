@@ -3,7 +3,8 @@
 // The pure rewrites are the translator's (gfx/vulkan/engine/xbg_spirv_*.cpp, linked as they are); the order, the gates and the switches
 // are those of its loader (xbg_game.cpp make_shader / xbg_game_initialize), decided here once from the same environment, marker files
 // (in the parent of the shader directory) and device facts:
-//   compute   the 32-lane-warp rewrite (DM_GFX_WARP32, which the Android app sets to 1) where subgroups are wider than 32 lanes;
+//   compute   [pic29 26.11] the old path's chain (compute_chain below: lone-lane for 32-lane warp idioms on a wider subgroup, the
+//             lighting / keys opt-in of the exact 32-lane rewrite, DM_GFX_WARP32, the tidy-ups); fast29 had only DM_GFX_WARP32 here;
 //   graphics  [2.3 26.11] lone-lane (subgroup idioms of 32-lane warps on a wider subgroup, a stage / operation the device lacks, every
 //             geometry shader with subgroup operations: DM_GFX_LONE_WIDE, DM_GFX_GSCULL_FIX & 1) -> early fragment tests for fragment
 //             shaders with stores (DM_GFX_EARLY_Z, default 1) -> position invariance (DM_GFX_INVARIANT, default 0) -> quad shuffles to
@@ -40,6 +41,9 @@ struct cfg_t {
     bool warp32 = false, quad = false, ldc_fold = false, fwd = false, nan = false, nan_sat = true, canon = true, f2i = true, early_z = true, invariant = false,
          lone_wide = true;
     int gscull = 0x61; uint32_t sg_size = 32, sg_stages = 0, sg_ops = 0; bool ready = false;
+    // [pic29 26.11] the compute chain of the old path (DM_VK_NATIVE_CSREWRITE: 1 = as the translator, 0 = only warp32 as fast29);
+    // DM_GFX_LIGHTING_WARP32=1 / DM_GFX_WARP32_KEYS: the exact 32-lane rewrite for the light resolve 035b70bc3c9a5591 / the listed keys
+    int cs = 1; bool lighting_warp32 = false; std::string warp32_keys;
 };
 cfg_t g_cfg; std::mutex g_mu; std::atomic<bool> g_ready{false};
 bool marker(const std::string &base, const char *name, int *c) {
@@ -71,6 +75,9 @@ void init() {
     { const char *e = getenv("DM_GFX_INVARIANT"); c.invariant = e ? atoi(e) != 0 : false; }
     { const char *e = getenv("DM_GFX_LONE_WIDE"); c.lone_wide = !(e && *e == '0'); }
     { const char *e = getenv("DM_GFX_GSCULL_FIX"); c.gscull = e ? int(strtol(e, nullptr, 0)) : 0x61; }
+    { const char *e = getenv("DM_VK_NATIVE_CSREWRITE"); c.cs = e && *e ? atoi(e) : 1; }
+    { const char *e = getenv("DM_GFX_LIGHTING_WARP32"); c.lighting_warp32 = e && *e == '1'; }
+    { const char *e = getenv("DM_GFX_WARP32_KEYS"); c.warp32_keys = e ? e : ""; }
     c.ready = d != nullptr;
     g_cfg = c;
 }
@@ -148,7 +155,81 @@ bool lone_needed(const std::vector<uint32_t> &w, uint32_t stage, const cfg_t &c)
 uint32_t *give(const std::vector<uint32_t> &v) {
     uint32_t *p = static_cast<uint32_t *>(malloc(v.size() * 4)); if (p) memcpy(p, v.data(), v.size() * 4); return p;
 }
+// the subgroup use of a module: any GroupNonUniform* instruction, the GroupNonUniform* capabilities (bits of VkSubgroupFeatureFlags)
+void subgroup_use(const std::vector<uint32_t> &w, bool *ops, uint32_t *groups) {
+    *ops = false; *groups = 0;
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t n = w[i] >> 16, op = w[i] & 65535; if (!n || i + n > w.size()) return;
+        if (op >= 333 && op <= 366) *ops = true;
+        if (op == 17 && n >= 2 && w[i + 1] >= 61 && w[i + 1] <= 66) *groups |= 1u << (w[i + 1] - 61);
+        i += n;
+    }
+}
+// the tidy-ups of every stage (xbg_game.cpp tidy_rewrite, after the warp rewrites): bits 16 NaN, 32 ldc fold, 64 forwarded temps, 128 ldc
+// canon, 256 f2i
+uint32_t tidy(std::vector<uint32_t> &words, const cfg_t &c) {
+    std::vector<uint32_t> o; uint32_t a = 0;
+    if (c.nan && nan_swap(words, c.nan_sat)) a |= 16;
+    if (c.ldc_fold) { o.clear(); if (xbg_spirv_ldc_fold(words.data(), words.size(), o)) { words.swap(o); a |= 32; } }
+    if (c.fwd) { o.clear(); if (xbg_spirv_forward_temps(words.data(), words.size(), o)) { words.swap(o); a |= 64; } }
+    if (c.canon) { o.clear(); size_t m = 0; if (xbg_spirv_ldc_canon(words.data(), words.size(), o, &m)) { words.swap(o); a |= 128; } }
+    if (c.f2i) { o.clear(); if (xbg_spirv_f2i_notrunc(words.data(), words.size(), o)) { words.swap(o); a |= 256; } }
+    return a;
+}
+// [pic29 26.11] The compute chain of the old path's module loader (xbg_game.cpp load_shader for stage 5: lone_rewrite -> warp_rewrite ->
+// tidy_rewrite), on our compute modules. fast29 ran only warp32 here, which the Adreno 740-799 policy turns off: every compute module with
+// Maxwell 32-lane warp idioms (ballot word 0, lane = SubgroupLocalInvocationId; Eternal has 62: the light grid / cluster / decal binning
+// lists, warp-aggregated appends) ran raw on Turnip's 128-lane subgroups, lanes 32+ lost their ballot bits and list entries. The old path
+// gives them the lone-lane form (DM_GFX_LONE_WIDE, default on) and, with DM_GFX_LIGHTING_WARP32=1 (the owner's env), the exact warp32
+// form to the light resolve 035b70bc3c9a5591 (and to DM_GFX_WARP32_KEYS). Bits: 1 lone-lane, 2 warp32 (DM_GFX_WARP32), 4 warp32 by the
+// lighting / keys opt-in, then the tidy bits.
+uint32_t compute_chain(std::vector<uint32_t> &words, const cfg_t &c, uint64_t key, uint32_t sg) {
+    uint32_t a = 0; std::vector<uint32_t> o;
+    if (words.size() < 5) return 0;
+    if (c.cs == 0) {   // fast29: the warp32 rewrite alone
+        if (c.warp32 && sg > 32 && xbg_spirv_warp32(words.data(), words.size(), sg, o) && !o.empty()) { words.swap(o); a |= 2; }
+        return a;
+    }
+    bool ops = false; uint32_t groups = 0; subgroup_use(words, &ops, &groups);
+    const bool native_ok = (c.sg_stages & VK_SHADER_STAGE_COMPUTE_BIT) && (c.sg_ops & groups) == groups;
+    bool done = false;
+    if (ops || groups) {
+        char hex[17]; snprintf(hex, sizeof hex, "%016llx", (unsigned long long)key);
+        const bool key_opt = !c.warp32_keys.empty() && (c.warp32_keys == "all" || c.warp32_keys.find(hex) != std::string::npos);
+        if ((c.lighting_warp32 || key_opt) && !c.warp32 && sg > 32 && (key_opt || key == 0x035b70bc3c9a5591ull) && native_ok) {
+            o.clear();
+            if (xbg_spirv_warp32(words.data(), words.size(), sg, o) && !o.empty()) { words.swap(o); a |= 4; done = true; }
+        }
+        if (!done) {
+            const bool wide = c.lone_wide && sg > 32 && !c.warp32;
+            if (wide || !native_ok) { o.clear(); if (xbg_spirv_lone_lane(words.data(), words.size(), o) && !o.empty()) { words.swap(o); a |= 1; } }
+        }
+    }
+    if (!(a & 4) && c.warp32 && sg > 32) { o.clear(); if (xbg_spirv_warp32(words.data(), words.size(), sg, o) && !o.empty()) { words.swap(o); a |= 2; } }
+    return a | tidy(words, c);
+}
 }   // namespace
+
+// [pic29 26.11] the compute chain above; applied = its bits (0 = unchanged, *out NULL), n = *out (malloc'ed) holds the n rewritten words
+extern "C" size_t etr_vkn_spv_compute_key(const uint32_t *w, size_t n, uint32_t subgroup_size, uint64_t key, uint32_t *applied, uint32_t **out) {
+    *out = nullptr; if (applied) *applied = 0;
+    if (!w || n < 5) return 0;
+    std::vector<uint32_t> words(w, w + n);
+    const uint32_t a = compute_chain(words, cfg(), key, subgroup_size);
+    if (applied) *applied = a;
+    if (!a) return 0;
+    uint32_t *p = give(words); if (!p) return 0;
+    *out = p;
+    return words.size();
+}
+extern "C" int etr_vkn_spv_cs_mode(void) { return cfg().cs; }
+// host tests: the decided switches and device facts without a device (dm/host/tests/etr_vkn_spv_test.cpp)
+extern "C" void etr_vkn_spv_test_cfg(uint32_t sg_size, uint32_t sg_stages, uint32_t sg_ops, int warp32, int lone_wide, int lighting_warp32, const char *keys, int cs, int tidy_on) {
+    std::lock_guard<std::mutex> l(g_mu);
+    cfg_t c; c.sg_size = sg_size; c.sg_stages = sg_stages; c.sg_ops = sg_ops; c.warp32 = warp32 != 0; c.lone_wide = lone_wide != 0; c.lighting_warp32 = lighting_warp32 != 0;
+    c.warp32_keys = keys ? keys : ""; c.cs = cs; c.nan = c.ldc_fold = c.fwd = tidy_on != 0; c.canon = c.f2i = tidy_on != 0; c.ready = true;
+    g_cfg = c; g_ready.store(true, std::memory_order_release);
+}
 
 extern "C" size_t etr_vkn_spv_compute(const uint32_t *w, size_t n, uint32_t subgroup_size, uint32_t **out) {
     *out = nullptr;

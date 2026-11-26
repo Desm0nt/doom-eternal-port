@@ -63,6 +63,8 @@ int etr_vkn_view_level(void) __attribute__((weak));
 int etr_vkn_zero_sink(void) __attribute__((weak));
 void etr_vkn_fault_note(int what, uint64_t n) __attribute__((weak));
 void etr_vkn_fault_mark_written(vkn_img *im) __attribute__((weak));
+int etr_vkn_stale_sampled(const vkn_img *im, uint32_t id, int ctx, int compute) __attribute__((weak));   // [pic29] hle_etr_vkn_stale.c
+static __thread int t_comp_ctx = -1;   // [pic29] the context whose dispatch resolve() runs
 void etr_vkn_fault_dispatch(int ctx, uint64_t rid, uint64_t key, int indirect, uint32_t x, uint32_t y, uint32_t z) __attribute__((weak));
 
 enum { S_SUPPORT = 1, S_UNIFORM = 2, S_STORAGE = 3, S_C1 = 4, S_DRIVER0 = 5, S_DRIVER2 = 6, S_TEXTURE = 7, S_IMAGE = 8, S_TEX_UBO = 9, S_IMG_UBO = 10,
@@ -90,6 +92,9 @@ static _Atomic uintptr_t g_pm_k[PM_N]; static etr_comp *_Atomic g_pm_v[PM_N]; st
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER, g_done_cv = PTHREAD_COND_INITIALIZER;
 static etr_comp *g_q[Q_N]; static uint32_t g_qh, g_qt; static int g_busy, g_on, g_mode;
 static _Atomic uint64_t c_progs, c_queued, c_qlost, c_notcs, c_ready, c_failed[W_N], c_wait, c_wait_ns, c_built_ns, c_pool_moved, c_spv_rw;
+enum { CS_RW_N = 9 };   // [pic29] modules by rewrite bit (etr_vkn_spv_compute_key's applied)
+static _Atomic uint64_t c_cs_rw[CS_RW_N];
+uint64_t etr_vkn_comp_rw_stat(int bit) { return bit >= 0 && bit < CS_RW_N ? atomic_load(&c_cs_rw[bit]) : atomic_load(&c_spv_rw); }
 static _Atomic uint64_t c_fit, c_fit_progs, c_parked, c_unparked;   // [2.13] pool arrays fitted to the heap (and programs) / parked for the heaps, built again
 static int g_poolfit = 1;   // [2.13] DM_VK_NATIVE_POOLFIT
 static _Atomic uint64_t c_disp, c_disp_ind, c_disp_fail[ETR_CD_N], c_set_new, c_set_hit, c_set_gen, c_shadow, c_ph_tex, c_ph_img, c_ph_samp, c_zero_ubo, c_zero_ssbo,
@@ -317,7 +322,11 @@ static int build(etr_comp *e, uint8_t *bytes, size_t len) {
         if (m < 0) { free(w); return fail(e, W_SPV); }
         atomic_fetch_add_explicit(&c_pool_moved, (uint64_t)m, RLX);
     }
-    if (etr_vkn_spv_compute) {
+    if (etr_vkn_spv_compute_key) {   // [pic29 26.11] the old path's compute chain (lone-lane on 128-lane subgroups was missing: tile / light lists)
+        uint32_t *o = NULL, a = 0; const size_t k = etr_vkn_spv_compute_key(w, nw, g_subgroup, e->key, &a, &o);
+        if (k && o) { free(w); w = o; nw = k; atomic_fetch_add_explicit(&c_spv_rw, 1, RLX); }
+        for (int b = 0; b < CS_RW_N; b++) if (a & (1u << b)) atomic_fetch_add_explicit(&c_cs_rw[b], 1, RLX);
+    } else if (etr_vkn_spv_compute) {
         uint32_t *o = NULL; const size_t k = etr_vkn_spv_compute(w, nw, g_subgroup, &o);
         if (k && o) { free(w); w = o; nw = k; atomic_fetch_add_explicit(&c_spv_rw, 1, RLX); }
     }
@@ -638,6 +647,8 @@ static int resolve(const etr_comp *e, const etr_vkn_ops_ctx *st, resolved *rs, i
                 if (!v && !verify) return ETR_CD_SET;
             }
             if (img && im && !verify && etr_vkn_fault_mark_written) etr_vkn_fault_mark_written(im);   // [С4/1 fast28] its storage no longer holds its texels
+            if (img && im && !verify) vkn_img_stamp(im);   // [pic29] written now
+            else if (im && !verify && etr_vkn_stale_sampled) etr_vkn_stale_sampled(im, t & 0xfffff, t_comp_ctx, 1);   // [pic29] sampled long after its last write?
             d->view = v; d->gen = gen;
             // the layout rule of our images (plan 3.8): an image that can be a storage image stays in GENERAL, the others are sampled read-only
             d->layout = v == g_ph_view || is_null || img || (u & VK_IMAGE_USAGE_STORAGE_BIT) ? VK_IMAGE_LAYOUT_GENERAL : im ? vkn_rp_rest(im) : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -715,6 +726,7 @@ int etr_vkn_comp_dispatch(VkCommandBuffer cb, int ctx, const etr_vkn_ops_ctx *st
         etr_vkn_comp_new_recording(ctx); c->cb = cb; c->rid = rid;
     }
     static __thread resolved rs;
+    t_comp_ctx = ctx;   // [pic29]
     r = resolve(e, st, &rs, 0);
     const VkDescriptorSet set = r ? VK_NULL_HANDLE : set_for(c, e, &rs);
     if (!r && !set) r = ETR_CD_SET;
@@ -860,6 +872,15 @@ void etr_vkn_comp_census(void) {
         (unsigned long long)atomic_load(&c_failed[W_NODEV]), (unsigned long long)atomic_load(&c_fit), (unsigned long long)atomic_load(&c_fit_progs), g_poolfit,
         (unsigned long long)atomic_load(&c_parked), (unsigned long long)atomic_load(&c_unparked), (unsigned long long)atomic_load(&c_pool_moved), (unsigned long long)atomic_load(&c_spv_rw), atomic_load(&c_built_ns) / 1e6,
         (unsigned long long)atomic_load(&c_wait), atomic_load(&c_wait_ns) / 1e6, (unsigned long long)atomic_load(&c_pm_full), g_subgroup, g_dyn_ubo, g_dyn_ssbo);
+    {   // [pic29 26.11] the old path's compute chain on our modules: lone-lane > 0 expected on a 64 / 128-lane subgroup (fast29: 0 = raw warp idioms)
+        const int cs = etr_vkn_spv_cs_mode ? etr_vkn_spv_cs_mode() : -1;
+        const uint64_t lone = atomic_load(&c_cs_rw[0]), w32 = atomic_load(&c_cs_rw[1]), opt = atomic_load(&c_cs_rw[2]);
+        LOG("%s[vkn] comp rewrites [pic29] (DM_VK_NATIVE_CSREWRITE=%d): modules rewritten %llu of %llu; lone-lane %llu, warp32 %llu, warp32 by DM_GFX_LIGHTING_WARP32 / "
+            "DM_GFX_WARP32_KEYS %llu; NaN min/max %llu, ldc fold %llu, forward temps %llu, ldc canon %llu, f2i %llu; subgroup %u",
+            cs == 1 && g_subgroup > 32 && !lone && !w32 && !opt && atomic_load(&c_ready) ? RED : "", cs, (unsigned long long)atomic_load(&c_spv_rw), (unsigned long long)atomic_load(&c_ready),
+            (unsigned long long)lone, (unsigned long long)w32, (unsigned long long)opt, (unsigned long long)atomic_load(&c_cs_rw[4]), (unsigned long long)atomic_load(&c_cs_rw[5]),
+            (unsigned long long)atomic_load(&c_cs_rw[6]), (unsigned long long)atomic_load(&c_cs_rw[7]), (unsigned long long)atomic_load(&c_cs_rw[8]), g_subgroup);
+    }
     uint64_t df = 0, vf = 0; for (int i = 1; i < ETR_CD_N; i++) { df += atomic_load(&c_disp_fail[i]); vf += atomic_load(&c_verify_fail[i]); }
     LOG("%s[vkn] comp dispatches: recorded %llu (indirect %llu), dropped %llu (no program %llu, pending %llu, failed program %llu, UBO %llu, SSBO %llu, set %llu); verified (mode 2) %llu, would drop %llu "
         "(no program %llu, pending %llu, failed %llu, UBO %llu, SSBO %llu, set %llu); sets new %llu / reused %llu, generations %llu, set binds %llu, pipeline binds %llu; shadows %llu; "

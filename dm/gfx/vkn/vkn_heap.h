@@ -58,6 +58,7 @@ struct vkn_img {
     VkDeviceMemory mem; uint64_t mem_off; int32_t chunk; uint8_t bound, lazy_reason;
     uint32_t rp_state;                             // [2.4] vkn_rpass (atomic): 0 = no frame used it yet (UNDEFINED), [2.12] 1 = being put into the prologue, 2 = its init recorded there
     uint8_t gpu_written;                           // [С4/1 fast28] (atomic) a render target / storage image of a recording: its storage no longer holds its texels
+    uint32_t last_write;                           // [pic29] (atomic) frame + 1 of the last pass / clear / storage bind that wrote it (vkn_rp_stamp); 0 = never
     // private
     struct vkn_view_ent *views; uint32_t nviews; uint64_t release_ns; vkn_img *next;
 };
@@ -70,6 +71,16 @@ int vkn_img_bind(vkn_img *im);
 enum { VKN_IMG_VIEWS = 16 };
 VkImageView vkn_img_view(vkn_img *im, const vkn_view_desc *v);
 void vkn_img_release(vkn_img *im);   // deferred (grace) destruction of the image, its views and its memory range
+// [pic29 26.11] Write stamps: the frame number (set at every present by the game side) goes into last_write (+1) of every image a pass
+// begins on, a remembered clear clears, or a storage bind may write (vkn_img_stamp). A sampled image that was written once and not for
+// many frames since is a candidate for stale content on screen (dm/host/hle_etr_vkn_stale.c).
+void vkn_img_frame_set(uint32_t frame);
+uint32_t vkn_img_frame(void);
+static inline void vkn_img_stamp(vkn_img *im) {
+    if (!im) return;
+    const uint32_t f = vkn_img_frame() + 1;
+    if (__atomic_load_n(&im->last_write, __ATOMIC_RELAXED) != f) __atomic_store_n(&im->last_write, f, __ATOMIC_RELAXED);
+}
 void vkn_heap_collect(int force);    // frees what is due (force: everything released)
 
 // ---- samplers (deduplicated: the engine makes many equal ones; drivers cap samplers at ~4000) ----

@@ -103,6 +103,10 @@ int etr_vkn_comp_selftest(void);
 // the SPIR-V rewrites a compute module of the packs needs before it is ours (hle_etr_vkn_spv.cpp; weak: absent = none). 0 = unchanged,
 // n > 0 = *out (malloc'ed) holds the n rewritten words.
 size_t etr_vkn_spv_compute(const uint32_t *w, size_t n, uint32_t subgroup_size, uint32_t **out) __attribute__((weak));
+// [pic29 26.11] the old path's whole compute chain (lone-lane / warp32 opt-ins / tidy-ups; DM_VK_NATIVE_CSREWRITE, default 1); applied = bits
+// 1 lone-lane, 2 warp32, 4 warp32 by DM_GFX_LIGHTING_WARP32 / DM_GFX_WARP32_KEYS, 16 NaN, 32 ldc fold, 64 forwarded temps, 128 ldc canon, 256 f2i
+size_t etr_vkn_spv_compute_key(const uint32_t *w, size_t n, uint32_t subgroup_size, uint64_t key, uint32_t *applied, uint32_t **out) __attribute__((weak));
+int etr_vkn_spv_cs_mode(void) __attribute__((weak));
 // [1.5 accessors] the texture-pool and sampler-pool registrations (hle_etr_vkn_tex.c / _create.c; weak: absent = placeholders)
 struct vkn_img;
 int etr_vkn_tex_id_view(uint32_t id, VkImageView *view, VkImageUsageFlags *usage, uint64_t *gen, struct vkn_img **img) __attribute__((weak));

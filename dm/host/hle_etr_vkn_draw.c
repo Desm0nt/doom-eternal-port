@@ -108,6 +108,8 @@ void etr_vkn_need_of(uint32_t flags, int storage, uint32_t declared, etr_vkn_nee
 int etr_vkn_zero_sink(void) __attribute__((weak));
 void etr_vkn_fault_note(int what, uint64_t n) __attribute__((weak));
 void etr_vkn_fault_mark_written(vkn_img *im) __attribute__((weak));
+int etr_vkn_stale_sampled(const vkn_img *im, uint32_t id, int ctx, int compute) __attribute__((weak));   // [pic29] hle_etr_vkn_stale.c
+static __thread int t_draw_ctx = -1;   // [pic29] the context whose draw resolve() runs
 void etr_vkn_fault_draw(int ctx, uint64_t rid, uint64_t key, int indirect, uint32_t count) __attribute__((weak));
 // ---- package 2.6's interface (dm/host/hle_etr_vkn_vis.h; work/wave2-brief.md). Weak no-ops for a link without it. ----
 __attribute__((weak)) int etr_vkn_vis_draw_begin(etr_vkn_rec *r) { (void)r; return 0; }
@@ -759,6 +761,8 @@ static int resolve(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, float vw,
                 if (!v) return -1;
             }
             if (img && im && etr_vkn_fault_mark_written) etr_vkn_fault_mark_written(im);   // [С4/1 fast28] its storage no longer holds its texels
+            if (img && im) vkn_img_stamp(im);   // [pic29] written now (as far as we know)
+            else if (im && etr_vkn_stale_sampled) etr_vkn_stale_sampled(im, t & 0xfffff, t_draw_ctx, 0);   // [pic29] sampled long after its last write?
             d->view = v; d->gen = gen;
             d->layout = v == ph || is_null || img || (u & VK_IMAGE_USAGE_STORAGE_BIT) ? VK_IMAGE_LAYOUT_GENERAL : im ? vkn_rp_rest(im) : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             if (!img) {
@@ -942,6 +946,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
         set = c->f_set; ndyn = c->f_ndyn; memcpy(dyn, c->f_dyn, sizeof *dyn * ndyn); atomic_fetch_add_explicit(&c_set_fast, 1, RLX);
     } else {
         static __thread resolved rs;
+        t_draw_ctx = i;   // [pic29]
         if (resolve(c, g, st, vp[2], vp[3], &rs) || !(set = set_for(c, g, &rs))) { c->f_ok = 0; drop(DR_SET); return; }
         for (uint32_t k = 0; k < rs.nd && ndyn < NDYN; k++) if (rs.d[k].dynamic) dyn[ndyn++] = rs.d[k].dyn;
         c->f_g = g; c->f_gen = gen; c->f_ovg = c->ov_gen; c->f_w = vp[2]; c->f_h = vp[3]; c->f_ok = 1; c->f_set = set; c->f_ndyn = ndyn; memcpy(c->f_dyn, dyn, sizeof *dyn * ndyn);

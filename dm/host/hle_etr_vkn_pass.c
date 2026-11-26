@@ -96,6 +96,7 @@ int etr_vkn_pass_install(void) {
 static uint64_t g_next_dump_ns; static int g_armed;
 void etr_vkn_pass_frame_end(uint64_t frame) {
     if (!g_on) return;
+    vkn_img_frame_set((uint32_t)frame);   // [pic29] the frame of the write stamps (hle_etr_vkn_stale.c)
     atomic_store(&c_frames, frame);
     if (!g_log) return;
     uint64_t prev = 0; uint32_t same = 0;

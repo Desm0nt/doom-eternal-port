@@ -40,6 +40,7 @@
 #include "hle_etr_vkn_vis.h"   // [2.6]
 #include "hle_etr_vkn_view.h"    // [С4/1 fast28]
 #include "hle_etr_vkn_fault.h"   // [С4/1 fast28]
+#include "hle_etr_vkn_stale.h"   // [pic29]
 #include "hle_etr_vkn_rec.h"   // [2.1] packages 2.1 / 2.4 (DM_VK_NATIVE=1)
 #include "hle_etr_vkn_prof.h"  // [2.8] packages 2.8 / 2.10 (DM_VK_NATIVE=1)
 #include "hle_etr_vkn_draw.h"  // [2.3] package 2.3 (DM_VK_NATIVE=1)
@@ -202,6 +203,7 @@ static void *census_thread(void *arg) {
         if (g_mode == VKN_NATIVE) etr_vkn_prof_census();   // [2.8] the PERF line, GPU by context / pass, top 20
         etr_vkn_state_census();   // [2.2] pipelines: draws, binds, passes, keys; PIPECHECK=2: the old path's pipeline, the hooks' C twins
         if (g_mode == VKN_NATIVE) { etr_vkn_view_census(); etr_vkn_fault_census(); }   // [С4/1 fast28] storage views / shapes; submit results, faults
+        if (g_mode == VKN_NATIVE) etr_vkn_stale_census();   // [pic29] sampled targets not written for long (the lobby ghost)
         const uint32_t used = atomic_load(&g_used_resolved), unused = atomic_load(&g_unused_resolved);
         if (used + unused == last) continue;   // the loader resolves everything once at device init: a line when the picture changes
         last = used + unused;
@@ -237,6 +239,7 @@ void etr_vkn_after_load(void) {
     if (g_mode == VKN_NATIVE) { etr_vkn_frame_install(m->base, m->size); etr_vkn_pass_install(); }   // [2.1 / 2.4] the native entries (hle_etr_vkn_frame.c / _pass.c)
     if (g_mode == VKN_NATIVE) etr_vkn_prof_install();   // [2.8] DM_VK_NATIVE_PROF / _DUMP (hle_etr_vkn_prof.c)
     if (g_mode == VKN_NATIVE) { etr_vkn_view_install(); etr_vkn_fault_install(); }   // [С4/1 fast28] DM_VK_NATIVE_VIEWFIX; FAULTCHECK / ZEROSINK, the first-failure report
+    if (g_mode == VKN_NATIVE) etr_vkn_stale_on();   // [pic29] DM_VK_NATIVE_STALE (hle_etr_vkn_stale.c)
     etr_vkn_state_install(m->base, m->size, m->text_end);   // [2.2] hle_etr_vkn_state.c: DM_VK_NATIVE_PIPECHECK / _STATE, the six state wrappers
     if (g_mode == VKN_NATIVE) etr_vkn_draw_install(m->base, m->size);   // [2.3] hle_etr_vkn_draw.c: the draws, vertex buffers, 16-byte blocks, setters
     LOG("[vkn] entry table: %d entries main calls (%d call sites in %d functions), %d names its loader resolves; native functions registered: none yet (package 1.2: skeleton)",

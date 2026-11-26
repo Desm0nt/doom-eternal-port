@@ -103,6 +103,9 @@ static void chunk_free(uint32_t i) {   // under g_mu
 // ---------------------------------------------------------------- images and views
 typedef struct vkn_view_ent { vkn_view_desc d; VkImageView v; struct vkn_view_ent *next; } vkn_view_ent;
 static vkn_img *g_rel;   // released, waiting out the grace
+static uint32_t g_img_frame;   // [pic29] the write stamps' frame (vkn_heap.h vkn_img_stamp)
+void vkn_img_frame_set(uint32_t frame) { __atomic_store_n(&g_img_frame, frame, __ATOMIC_RELAXED); }
+uint32_t vkn_img_frame(void) { return __atomic_load_n(&g_img_frame, __ATOMIC_RELAXED); }
 vkn_img *vkn_img_create(const vkn_img_desc *d, uint64_t tag, const char **why) {
     if (why) *why = NULL;
     if (!g_init || !dev()) { if (why) *why = "no device"; return NULL; }

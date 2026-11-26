@@ -29,6 +29,7 @@
 #include "../../gfx/vkn/vkn_rpass.h"
 #include "../hle_etr_vkn_view.h"
 #include "../hle_etr_vkn_fault.h"
+#include "../hle_etr_vkn_stale.h"   // [pic29]
 
 static int g_checks, g_fails;
 #define CHECK(c) do { g_checks++; if (!(c)) { g_fails++; printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -252,6 +253,59 @@ static void test_lost(void) {
 }
 
 static void run(void (*fn)(void), const char *name) { const int c0 = g_checks, f0 = g_fails; fn(); printf("%s: %d checks, %d failed\n", name, g_checks - c0, g_fails - f0); }
+// ================================================================================================================ [pic29] stale sampled images
+// The lobby ghost hunt: a render target written by a pass in frame 10 and sampled in frame 200 by POST_PROCESS_GUI is listed (red);
+// written again (a pass, a remembered clear) - no longer stale; an image never GPU-written (a filled texture) never counts.
+static void test_stale(void) {
+    etr_vkn_stale_test_reset(1, 120);
+    vkn_img *rt = mkimg(VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, 64, 32, 1, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0);
+    vkn_img *tex = mkimg(VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, 16, 16, 1, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0);
+    CHECK(rt && tex);
+    vkn_rp_rec *r = vkn_rp_rec_new(11);
+    etr_vkn_stale_frame(10);
+    VkCommandBuffer cb = vkn_mtf_begin(0, 0); CHECK(cb != VK_NULL_HANDLE);
+    vkn_rp_rec_begin(r, cb, 0);
+    vkn_rp_att a = {rt, 0, 0}; vkn_rp_targets(r, 1, &a, NULL);
+    CHECK_EQ(vkn_rp_inside(r, NULL), 0);
+    vkn_rp_outside(r);
+    CHECK_EQ(rt->last_write, 11u);   // frame 10 + 1
+    CHECK_EQ(tex->last_write, 0u);
+    etr_vkn_stale_frame(100);
+    CHECK_EQ(etr_vkn_stale_sampled(rt, 7, 11, 0), 0);    // 90 frames: not yet
+    CHECK_EQ(etr_vkn_stale_sampled(tex, 8, 11, 0), 0);   // never GPU-written
+    etr_vkn_stale_frame(200);
+    CHECK_EQ(etr_vkn_stale_sampled(rt, 7, 11, 0), 1);
+    CHECK_EQ(etr_vkn_stale_sampled(rt, 7, 12, 1), 1);
+    CHECK_EQ(etr_vkn_stale_sampled(tex, 8, 11, 0), 0);
+    CHECK_EQ(etr_vkn_stale_stat("draws"), 1); CHECK_EQ(etr_vkn_stale_stat("disp"), 1); CHECK_EQ(etr_vkn_stale_stat("images"), 1);
+    CHECK_EQ(etr_vkn_stale_stat("ctxs0"), (1 << 11) | (1 << 12));
+    etr_vkn_stale_census();
+    // a remembered clear (no draw) writes it again: not stale
+    vkn_rp_targets(r, 0, NULL, NULL);
+    vkn_rp_targets(r, 1, &a, NULL);
+    const VkClearColorValue z = {{0, 0, 0, 0}}; vkn_rp_clear_color(r, 0, &z, 0xf);
+    vkn_rp_outside(r);   // no pass took it: an image clear
+    CHECK_EQ(rt->last_write, 201u);
+    CHECK_EQ(etr_vkn_stale_sampled(rt, 7, 11, 0), 0);
+    // a storage bind stamps (vkn_img_stamp, as the draw / compute resolve do)
+    etr_vkn_stale_frame(500); vkn_img_stamp(tex); CHECK_EQ(tex->last_write, 501u);
+    // off: nothing counted
+    etr_vkn_stale_test_reset(0, 120);
+    etr_vkn_stale_frame(2000);
+    CHECK_EQ(etr_vkn_stale_sampled(rt, 7, 11, 0), 0); CHECK_EQ(etr_vkn_stale_stat("draws"), 0);
+    // a full table: counted, not listed
+    etr_vkn_stale_test_reset(1, 1);
+    vkn_img *many[20];
+    for (int i = 0; i < 20; i++) { many[i] = mkimg(VK_IMAGE_TYPE_2D, VK_FORMAT_R8_UNORM, 4, 4, 1, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, 0);
+        many[i]->gpu_written = 1; many[i]->last_write = 1; CHECK_EQ(etr_vkn_stale_sampled(many[i], (uint32_t)i, 9, 1), 1); }
+    CHECK_EQ(etr_vkn_stale_stat("images"), 16); CHECK_EQ(etr_vkn_stale_stat("full"), 4); CHECK_EQ(etr_vkn_stale_stat("disp"), 20);
+    etr_vkn_stale_census();
+    vkn_rp_rec_close(r);
+    CHECK_EQ(vkn_mtf_end(0), 0); CHECK_EQ(vkn_mtf_flush(), 0);
+    vkn_mtf_wait(vkn_mtf_queued(), UINT64_MAX);
+    etr_vkn_stale_test_reset(0, 120);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     vkn_set_mode(VKN_NATIVE);
@@ -268,6 +322,7 @@ int main(void) {
     run(test_bind, "bind");
     run(test_rpass, "rpass");
     run(test_lost, "lost");
+    run(test_stale, "stale");   // [pic29]
     if (g_fails) { printf("etr_vkn_level_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
     printf("etr_vkn_level_test: %d checks passed\n", g_checks);
     return 0;
