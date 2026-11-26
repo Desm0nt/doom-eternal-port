@@ -391,6 +391,7 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
             showStartError(resource == 0 ? getString(R.string.dmAndroidStartFailed, result) : getString(resource)); return;
         }
         started = true;
+        PaceVote.install(this, resumed);        // [pace-vote] the window's display mode follows the frame cap (eco 30 -> 60 Hz; uncapped DM_VK_NATIVE=1 / 60: no request)
         if (DOOM) drivers.gameStarted(view);   // [front] VkDrivers: the notice from this launch's driver check (a dialog), then the crash guard watch
         if (touchOverlay != null) touchOverlay.setInputEnabled(true);
         nativeFocus(3);

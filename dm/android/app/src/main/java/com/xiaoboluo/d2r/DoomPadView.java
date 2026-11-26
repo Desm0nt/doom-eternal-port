@@ -137,7 +137,7 @@ public class DoomPadView extends View implements FrontMenu.Pad, PadSurface.Paint
     private PadSurface surface;
     // The pad's surface, to add to the game's frame right under this view (above the game's SurfaceView); the same one on every call.
     PadSurface attachSurface() {
-        if (surface == null) { surface = new PadSurface(getContext(), this); surface.setVisibility(getVisibility()); setWillNotDraw(true); }
+        if (surface == null) { surface = new PadSurface(getContext(), this); surface.setVisibility(getVisibility()); setWillNotDraw(true); fpsView.sync(); }
         return surface;
     }
     // Back to drawing on the window (UI thread): the surface is taken out of its parent and its thread ends.
@@ -146,12 +146,15 @@ public class DoomPadView extends View implements FrontMenu.Pad, PadSurface.Paint
         synchronized (lock) { s = surface; surface = null; }
         if (s == null) return;
         if (s.getParent() instanceof android.view.ViewGroup) ((android.view.ViewGroup) s.getParent()).removeView(s);
-        setWillNotDraw(false); invalidate();
+        setWillNotDraw(false); invalidate(); fpsView.sync();
         android.util.Log.i("dm", "[java] pad drawn on the window again (HWUI)");
     }
     boolean drawsOnSurface() { return surface != null; }
     private void redraw() { PadSurface s = surface; if (s != null) s.request(); else invalidate(); }
-    @Override public void setVisibility(int v) { super.setVisibility(v); PadSurface s = surface; if (s != null) s.setVisibility(v); }
+    @Override public void setVisibility(int v) { super.setVisibility(v); PadSurface s = surface; if (s != null) s.setVisibility(v); fpsShown(); }
+    // [front] the frame counter's own view (FpsOverlay) goes into the parent with the pad and leaves with it
+    @Override protected void onAttachedToWindow() { super.onAttachedToWindow(); fpsView.sync(); }
+    @Override protected void onDetachedFromWindow() { super.onDetachedFromWindow(); fpsView.sync(); }
 
     // defaultPreset: PRESET_GAME (DOOM, Eternal, XC2) or PRESET_SWITCH (XC3); defaultSkin: PadSkin.CLASSIC or a pack; wheelKeyDefault: the weapon
     // wheel key without a saved "wheel_key" (0 = no wheel: the two shorter constructors; DOOM 2016: KeyEvent.KEYCODE_E); mapKeyDefault: the map key
@@ -171,6 +174,7 @@ public class DoomPadView extends View implements FrontMenu.Pad, PadSurface.Paint
         skin = new PadSkin(c);
         line.setStyle(Paint.Style.STROKE); line.setStrokeWidth(2 * dp);
         text.setTextAlign(Paint.Align.CENTER); text.setTextSize(15 * dp);
+        fpsView = new FpsOverlay(this, DmActivity::nativeFrameStats, this::legacyFps, this::drawsOnSurface);
         reloadSettings();
     }
     String defaultSkin() { return defSkin; }
@@ -271,9 +275,16 @@ public class DoomPadView extends View implements FrontMenu.Pad, PadSurface.Paint
     // A real controller is connected (DmActivity.updatePadVisibility): only the settings button stays; everything held is released.
     private boolean controllerMode;
     private int gearMode = GEAR_NORMAL, gearAlpha = GEAR_ALPHA_DEFAULT;
-    // Frame counter (gear dialog): fps, mean / max frame time and GPU time of the last 0.5 s, redrawn twice a second.
-    private boolean showFps; private final float[] fstats = new float[4];
-    private final Runnable fpsTick = new Runnable() { public void run() { if (!showFps) return; synchronized (lock) { try { DmActivity.nativeFrameStats(fstats); } catch (UnsatisfiedLinkError e) { fstats[0] = 0; } } redraw(); postDelayed(this, 500); } };
+    // Frame counter (gear dialog "fps"): fps, mean / max frame time and GPU time of the last 0.5 s, twice a second, and the throttle dot ("fps_dot").
+    // [front] Drawn by FpsOverlay in a small view of its own (PNH-C04: the pad is no longer drawn again twice a second for it). The pad draws the
+    // counter itself (drawFps, the old way) only when FpsOverlay hands it the numbers: DM_FPS_VIEW=0, or a parent that is not a FrameLayout.
+    private boolean showFps, legacyFps; private final float[] fstats = new float[4];
+    private final FpsOverlay fpsView;
+    private void legacyFps(float[] s) {   // UI thread (FpsOverlay.Legacy): the numbers for drawFps, null = the overlay draws them again
+        synchronized (lock) { legacyFps = s != null; if (s != null) System.arraycopy(s, 0, fstats, 0, 4); }
+        redraw();
+    }
+    private void fpsShown() { fpsView.shown(getVisibility() == VISIBLE && !edit); }
     // The top-left rounded screen corner and the cutout inset (Android 12+, from WindowInsets), so the FPS counter starts where the top of
     // its glyphs clears the corner arc (Poco F8 Ultra: a bigger radius than the Mi 14 Ultra cut off the start of the line; diablo3-port #1,
     // D3PadView 5941060). Android 10 / 11: 18 dp, as before (also the minimum).
@@ -293,7 +304,7 @@ public class DoomPadView extends View implements FrontMenu.Pad, PadSurface.Paint
         float dy = cornerCy - y; return dy >= cornerR ? cornerCx : cornerCx - (float) Math.sqrt(cornerR * cornerR - dy * dy);
     }
     private void drawFps(Canvas c) {
-        if (!showFps || fstats[0] <= 0) return;
+        if (!showFps || !legacyFps || fstats[0] <= 0) return;
         String t = String.format(Locale.ROOT, "%.0f fps  %.1f ms (max %.0f)%s", fstats[0], fstats[1], fstats[2],
             fstats[3] >= 0 ? String.format(Locale.ROOT, "  GPU %.1f", fstats[3]) : "");
         // top left corner, clear of the rounded screen corner (cornerLeft; at least 18 dp)
@@ -317,7 +328,7 @@ public class DoomPadView extends View implements FrontMenu.Pad, PadSurface.Paint
     @Override public void reloadSettings() { synchronized (lock) { reloadSettingsLocked(); } redraw(); }
     private void reloadSettingsLocked() {
         SharedPreferences p = prefs();
-        deadzone = p.getFloat("move_dz", 0f); showFps = p.getBoolean("fps", true); removeCallbacks(fpsTick); if (showFps) postDelayed(fpsTick, 500); lookGain = p.getFloat("look", 1.0f);
+        deadzone = p.getFloat("move_dz", 0f); showFps = p.getBoolean("fps", true); fpsView.set(showFps, p.getBoolean(FpsOverlay.PREF_DOT, true)); lookGain = p.getFloat("look", 1.0f);
         wheelKey = p.getInt("wheel_key", wheelDefault);
         mapKey = p.getInt("map_key", mapDefault); if (mapKey == 0) mapOn = false;
         floatOn = floatOffered && p.getBoolean("float_stick", floatDefault);
@@ -533,6 +544,7 @@ public class DoomPadView extends View implements FrontMenu.Pad, PadSurface.Paint
                 if (wheelKey != 0 && c.key == wheelKey && wheelLook.pointer < 0) lookStart(wheelLook, id, x, y); }
             else if (c == null && floatOn && (ms = moveCtl()) != null && ms.pointer < 0 && visible(ms) && inFloatZone(ms, x, y)) grabFloat(ms, id, x, y);   // [issue #40]
             else if (lookOn && look.pointer < 0) lookStart(look, id, x, y);   // any other free spot turns the view
+            if (c == null && !holds(id)) fpsView.pressDown(id, x, y);   // [front] a long press on the counter: the throttle dot's explanation
             break;
         }
         case MotionEvent.ACTION_MOVE:
@@ -549,7 +561,7 @@ public class DoomPadView extends View implements FrontMenu.Pad, PadSurface.Paint
                     lookMove(l, px, py);
                 }
             }
-            flushLook();
+            flushLook(); fpsView.pressMove(e);
             break;
         case MotionEvent.ACTION_UP: case MotionEvent.ACTION_POINTER_UP: case MotionEvent.ACTION_CANCEL: {
             boolean all = a == MotionEvent.ACTION_CANCEL || a == MotionEvent.ACTION_UP;
@@ -561,11 +573,13 @@ public class DoomPadView extends View implements FrontMenu.Pad, PadSurface.Paint
             if (id == look.pointer || all) look.pointer = -1;
             if (id == fireLook.pointer || all) fireLook.pointer = -1;
             if (id == wheelLook.pointer || all) wheelLook.pointer = -1;
+            fpsView.pressUp(id, all);
             break;
         }
         }
         if (!controllerMode) { updateWheel(); sendKeys(); axes(); }
     }
+    private boolean holds(int id) { for (Ctl c : ctls) if (c.pointer == id) return true; return false; }   // a control (or the floating stick) has this finger
     private void menuDrag(Ctl c, float x, float y) {
         if (!menuMoved && Math.hypot(x - menuX0, y - menuY0) < DRAG_SLOP * getHeight()) return;
         menuMoved = true; c.px = Math.max(0, Math.min(1, (x + menuGX) / getWidth())); c.py = Math.max(0, Math.min(1, (y + menuGY) / getHeight()));
@@ -584,7 +598,7 @@ public class DoomPadView extends View implements FrontMenu.Pad, PadSurface.Paint
         edSnapshot();
         android.util.Log.i("dm", "[java] layout editor open (" + preset + ")");
         }
-        redraw();
+        fpsShown(); redraw();
     }
     @Override public boolean editing() { return edit; }
     @Override public void endEdit(boolean save) {
@@ -593,7 +607,7 @@ public class DoomPadView extends View implements FrontMenu.Pad, PadSurface.Paint
         if (save) savePlaces(); else for (int i = 0; i < ctls.size() && i < edSaved.length; i++) { Ctl c = ctls.get(i); c.px = edSaved[i][0]; c.py = edSaved[i][1]; c.ps = edSaved[i][2]; c.hidden = edSaved[i][3] != 0; c.custom = edLabels[i]; }
         edit = false; edSel = null;
         }
-        redraw();
+        fpsShown(); redraw();
         android.util.Log.i("dm", "[java] layout editor " + (save ? "saved" : "cancelled"));
         Runnable d = editDone; editDone = null; if (d != null) d.run();
     }
@@ -749,7 +763,8 @@ public class DoomPadView extends View implements FrontMenu.Pad, PadSurface.Paint
         s = s * 31 + Float.floatToIntBits(opacity); s = s * 31 + Float.floatToIntBits(sizeK); s = s * 31 + gearAlpha;
         s = s * 31 + skinPack.hashCode(); s = s * 31 + preset.hashCode();
         s = s * 31 + (edSel == null ? -1 : ctls.indexOf(edSel)); s = s * 31 + edBtnDown;
-        if (showFps && !edit) for (float f : fstats) s = s * 31 + Float.floatToIntBits(f);
+        if (showFps && legacyFps && !edit) for (float f : fstats) s = s * 31 + Float.floatToIntBits(f);
+        s = s * 31 + (legacyFps ? 1 : 0);
         for (Ctl k : ctls) {
             s = s * 31 + (k.pointer >= 0 ? 1 : 0); s = s * 31 + k.dirBits;
             s = s * 31 + Float.floatToIntBits(k.kx); s = s * 31 + Float.floatToIntBits(k.ky);
