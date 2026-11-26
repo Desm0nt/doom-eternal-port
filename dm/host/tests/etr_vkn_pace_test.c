@@ -5,6 +5,8 @@
 //   eco30      period 33.3 ms (eco 30 fps): ~30 a second
 //   blocks     the acquire returns no earlier than the texture's avail (its slot + one period), never later than needed
 //   period     a period change (60 -> 30, the adaptive tier / eco) takes effect at the next present
+//   default    [owner 26.11: no frame cap] DM_VK_NATIVE_PACE unset = 0 (uncapped): no sleeps, no period, no adaptive tier, the presenter's
+//              period stays 0; statistics fed (the paced runs above set DM_VK_NATIVE_PACE=1)
 //   unpaced    DM_VK_NATIVE_PACE=0: no sleeps, presents as fast as the recording (1 ms a frame: 1000 a second); statistics still fed
 //   clamp      a slot further than DM_VK_NATIVE_PACE_MAX_MS ahead: the wait is clamped (red, counted)
 //   feed       the statistics: the presenter's period (dm_present_period_set), dm_nvn_present_feed per present, the presented pair of the
@@ -81,7 +83,7 @@ static void setup(const char *pace) {
 }
 
 static void run_rate60(void) {
-    setup(NULL);
+    setup("1");
     CHECK(etr_vkn_pace_level() == 1);
     const uint64_t works[3] = {1 * MS, 5 * MS, 12 * MS};
     for (int k = 0; k < 3; k++) {
@@ -96,7 +98,7 @@ static void run_rate60(void) {
     etr_vkn_pace_census();
 }
 static void run_slow(void) {
-    setup(NULL);
+    setup("1");
     rate(25 * MS, 5);
     etr_vkn_pace_stats s0; etr_vkn_pace_stats_get(&s0);
     const unsigned n = rate(25 * MS, 0);
@@ -106,7 +108,7 @@ static void run_slow(void) {
     CHECK(s.misses - s0.misses >= 39 && s.sleeps == s0.sleeps);   // late every frame, never waits
 }
 static void run_eco30(void) {
-    setup(NULL);
+    setup("1");
     g_per = 33333333ull;
     const unsigned n1 = rate(2 * MS, 10), n2 = rate(20 * MS, 5);
     printf("eco30: %u / %u presents a second (recording 2 / 20 ms)\n", n1, n2);
@@ -114,7 +116,7 @@ static void run_eco30(void) {
     CHECK(g_pp > 0.0333 && g_pp < 0.0334);
 }
 static void run_blocks(void) {
-    setup(NULL);
+    setup("1");
     for (int i = 0; i < 6; i++) frame(1 * MS);
     // the texture of the next acquire was presented 3 frames ago: avail = its slot + one period, in the future at this speed
     const int idx = g_win.next % g_win.ntex; const uint64_t at = g_win.avail[idx];
@@ -126,7 +128,7 @@ static void run_blocks(void) {
     CHECK(g_feed_slot >= at);
 }
 static void run_period(void) {
-    setup(NULL);
+    setup("1");
     rate(2 * MS, 10);
     g_per = 33333333ull;   // eco on (dm_fps_setting) / the adaptive tier stepped down
     const unsigned n = rate(2 * MS, 3);
@@ -135,6 +137,18 @@ static void run_period(void) {
     g_per = 16666667ull;
     const unsigned m = rate(2 * MS, 3);
     CHECK(m >= 59 && m <= 61);
+}
+static void run_default(void) {
+    setup(NULL);   // [owner 26.11] the default is uncapped
+    CHECK(etr_vkn_pace_level() == 0);
+    g_pp = -1; g_ticks = 0;
+    const unsigned n = rate(13 * MS, 3), m = rate(40 * MS, 3);
+    printf("default (uncapped) work 13 / 40 ms: %u / %u presents a second\n", n, m);
+    CHECK(n >= 76 && n <= 78 && m == 25);   // as fast as the work: 1000 / 13 and 1000 / 40
+    etr_vkn_pace_stats s; etr_vkn_pace_stats_get(&s);
+    CHECK(s.sleeps == 0 && s.paced == 0 && s.misses == 0 && s.feeds == s.presents);
+    CHECK(g_ticks == 0 && g_pp == -1 && g_feed_period == 0);   // no period asked (no adaptive tier), the presenter's period untouched
+    etr_vkn_pace_census();
 }
 static void run_unpaced(void) {
     setup("0");
@@ -147,7 +161,7 @@ static void run_unpaced(void) {
     CHECK(g_feed_period == 0);
 }
 static void run_clamp(void) {
-    setup(NULL);
+    setup("1");
     setenv("DM_VK_NATIVE_PACE_MAX_MS", "250", 1); etr_vkn_pace_install();
     frame(1 * MS);
     const int idx = g_win.next % g_win.ntex;
@@ -158,7 +172,7 @@ static void run_clamp(void) {
     etr_vkn_pace_stats s; etr_vkn_pace_stats_get(&s); CHECK(s.clamps == 1);
 }
 static void run_feed(void) {
-    setup(NULL);
+    setup("1");
     for (int i = 0; i < 9; i++) frame(2 * MS);
     CHECK(g_feeds == 9 && g_feed_have == 0);   // the presenter has 9: the pair of the present 8 back needs 10
     frame(2 * MS);
@@ -188,7 +202,7 @@ static int run(void (*fn)(void), const char *name, char *buf, size_t n) {
     const char *c = strstr(buf, "\nCHECKS "); if (c) g_checks += atoi(c + 8);
     if (r || getenv("ETR_TEST_VERBOSE")) printf("---- %s exited %d; its log:\n%s\n----\n", name, r, buf);
     else { for (const char *l = buf; *l; ) { const char *e = strchr(l, '\n'); const size_t len = e ? (size_t)(e - l) : strlen(l);
-               if (!strncmp(l, "rate60", 6) || !strncmp(l, "slow", 4) || !strncmp(l, "eco30", 5) || !strncmp(l, "period", 6) || !strncmp(l, "unpaced", 7)) printf("  %.*s\n", (int)len, l);
+               if (!strncmp(l, "rate60", 6) || !strncmp(l, "slow", 4) || !strncmp(l, "eco30", 5) || !strncmp(l, "period", 6) || !strncmp(l, "unpaced", 7) || !strncmp(l, "default", 7)) printf("  %.*s\n", (int)len, l);
                l += len + (e ? 1 : 0); } }
     if (r) g_fails++;
     return r;
@@ -204,7 +218,8 @@ int main(void) {
     run(run_eco30, "eco30", out, sizeof out);
     run(run_blocks, "blocks", out, sizeof out);
     run(run_period, "period", out, sizeof out);
-    run(run_unpaced, "unpaced", out, sizeof out); HAS("DM_VK_NATIVE_PACE=0 (unpaced");
+    run(run_default, "default", out, sizeof out); HAS("DM_VK_NATIVE_PACE=0 (uncapped (the default"); HAS("period 0.00 ms");
+    run(run_unpaced, "unpaced", out, sizeof out); HAS("DM_VK_NATIVE_PACE=0 (uncapped");
     run(run_clamp, "clamp", out, sizeof out); HAS(RED "[vkn] pace: window texture");
     run(run_feed, "feed", out, sizeof out); HAS("presented intervals: display 1, CPU 1");
     if (g_fails) { printf("etr_vkn_pace_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }

@@ -67,6 +67,7 @@
 #include "hle_etr_vkn_tex.h"
 #include "hle_etr_vkn_rec_ops.h"   // [2.3] etr_vkn_ops_end_of_frame (package 2.5)
 #include "hle_etr_vkn_pace.h"      // [pace 26.11] the window's pacing (acquire / present) and the present's statistics
+#include "hle_etr_vkn_tick.h"      // [owner 26.11: no frame cap] the game speed census (the engine's adaptive tick)
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -284,7 +285,7 @@ static void w_signal(NVNevent *e, NVNeventSignalMode m, uint32_t v) { if (o_sign
 static NVNwindowAcquireTextureResult n_acquire(NVNwindow *w, NVNsync *s, int *idx) {
     win_t *o = (win_t *)w;
     *idx = o->ntex ? o->next++ % o->ntex : 0;
-    etr_vkn_pace_acquire(o, *idx);   // [pace 26.11] the HLE's vsync: blocks (sleeps) until this texture's display slot + one period
+    etr_vkn_pace_acquire(o, *idx);   // [pace 26.11] the HLE's vsync: blocks (sleeps) until this texture's display slot + one period (DM_VK_NATIVE_PACE=1 only; default uncapped, owner 26.11)
     if (s) { sync_t *y = (sync_t *)s; y->fence = *idx >= 0 && *idx < 4 ? g_pres_serial[*idx] : vkn_mtf_queued(); y->fenced = SYNC_OURS; }
     atomic_fetch_add_explicit(&c_acquires, 1, RLX);
     return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS;
@@ -309,6 +310,7 @@ static void n_present(NVNqueue *q, NVNwindow *w, int idx) {
     etr_vkn_pass_frame_end(f);
     etr_vkn_prof_present(f, im);   // [2.8] frame counters, the dump's frame rule
     etr_vkn_pace_feed(o, slot, s != 0);   // [pace 26.11] the on-screen counter, perf.txt, dm_perf_present (the HLE's present fed them; before the frame mark)
+    etr_vkn_tick_present();   // [owner 26.11] the game speed census: one step per render frame
     if (dm_nvn_frame_mark) dm_nvn_frame_mark();
     if (f == 1 || f % 600 == 0) LOG("[vkn] frame: present #%llu (window texture %d, serial %llu)", (unsigned long long)f, idx, (unsigned long long)s);
 }
@@ -329,6 +331,7 @@ int etr_vkn_frame_install(const void *main_base, uint64_t main_size) {
     const vkn_mtf_cfg cfg = {.nctx = CTX_N, .submit = g_submit ? VKN_MTF_SUBMIT_ONE : VKN_MTF_SUBMIT_EACH, .gate_ms = (uint32_t)g_gate_ms, .present_rest = g_prest};
     if (vkn_mtf_init(&cfg)) return -1;
     etr_vkn_pace_install();   // [pace 26.11] DM_VK_NATIVE_PACE
+    etr_vkn_tick_install(main_base, main_size);   // [owner 26.11] the game speed census (refused on another build: the frame goes on)
     for (int i = 0; i < CTX_N; i++) { g_rec[i].ctx = i; g_rec[i].rp = vkn_rp_rec_new((uint32_t)i); if (!g_rec[i].rp) { LOG(RED "[vkn] frame: out of memory"); return -1; } }
     static const struct { const char *n; void *f; } k_nat[] = {
         {"nvnCommandBufferBeginRecording", (void *)n_begin}, {"nvnCommandBufferEndRecording", (void *)n_end}, {"nvnQueueSubmitCommands", (void *)n_submit},
@@ -385,5 +388,6 @@ void etr_vkn_frame_census(void) {
         (unsigned long long)atomic_load(&c_mark_early), (unsigned long long)atomic_load(&c_mark_polls), (unsigned long long)s.waits_by_mark);
     p = s; pf = f; pother = other; psub_other = so;
     etr_vkn_pace_census();   // [pace 26.11]
+    etr_vkn_tick_census();   // [owner 26.11]
 }
 #endif

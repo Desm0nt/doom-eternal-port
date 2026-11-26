@@ -268,6 +268,7 @@ static void frame_paced(int f, int acq_first) {
     if (f >= 1) CHECK(swait(&g_frame_sync[(f - 1) & 1], UINT64_MAX) != NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
 }
 static void run_paced(void) {
+    setenv("DM_VK_NATIVE_PACE", "1", 1);   // [owner 26.11] the default is uncapped now: the paced mode is asked for
     setup(NULL);
     static const etr_vkn_pace_ops ops = {rc_now, rc_wait, rc_period};
     etr_vkn_pace_test_ops(&ops);
@@ -369,6 +370,7 @@ int main(void) {
     CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     if (count(out, RED) != 3) printf("%s\n", out);
     CHECK(count(out, RED) == 3);   // nvnPrivate0 (fake main), FlushTexels unimplemented, [2.2] state: the fake main has no RB_GL_State (nothing patched)
+    HAS("[vkn] tick: game speed by real time: com_adaptiveTickMinHz 15 / MaxHz 1000"); HAS("the adaptive tick's code differs");   // [owner 26.11] the fake main: census refused (plain line)
     CHECK(run(run_each, "run_each", out, sizeof out) == 0); HAS("DM_VK_NATIVE_SUBMIT=0 (one vkQueueSubmit per buffer, as the game)");
     CHECK(run(run_forced, "run_forced", out, sizeof out) == 0); HAS(RED "[vkn] mtf: the event wait of context 12"); HAS("(needed by the present)");
     CHECK(run(run_rest, "run_rest", out, sizeof out) == 0); HAS("DM_VK_NATIVE_PRESENT_REST=1 (the presenter takes the image from its resting layout");   // [2.13]
