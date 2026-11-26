@@ -37,6 +37,8 @@
 #ifndef VKN_MOCK_VK_H
 #define VKN_MOCK_VK_H
 #include <sys/mman.h>
+#include <sys/syscall.h>   // [3.4] memfd_create (mk_fd_ext)
+#include <unistd.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -115,6 +117,7 @@ typedef struct mk_obj {
     uint16_t *dpx;                                                // [stage 5.1 A5] D16 image: the depth model's texels (mk_depth_on)
     uint64_t mmap_len;                                            // [ETERNAL pool] memory: cpu is an mmap of this length
     int placed;                                                   // [pool fix 2] memory: cpu was moved to a placed address (vkMapMemory2KHR)
+    int xfd1;                                                     // [3.4] memory: exportable with mk_fd_ext: cpu maps this memfd (fd + 1; 0 = none)
     uint8_t *ipx; uint64_t ipx_n;                                 // [ETERNAL 2.12] image: its texels (mk_img_on), layer-major, levels inside, tight block rows
 } mk_obj;
 
@@ -211,7 +214,7 @@ static void mk_del(uint64_t h, int kind) {
         mk_err("destroy of %s %#llx while a pending submission uses it", mk_kind_name[kind], (unsigned long long)h);
     if (!o) mk_err("destroy of %s %#llx that is not a live %s", mk_kind_name[kind], (unsigned long long)h, mk_kind_name[kind]);
     else {
-        o->live = 0; mk_destroyed[kind]++; if (kind == MK_MEMORY) { if (o->mmap_len) munmap(o->cpu, (size_t)o->mmap_len); else free(o->cpu); o->cpu = NULL; }
+        o->live = 0; mk_destroyed[kind]++; if (kind == MK_MEMORY) { if (o->mmap_len) munmap(o->cpu, (size_t)o->mmap_len); else free(o->cpu); o->cpu = NULL; if (o->xfd1) close(o->xfd1 - 1); o->xfd1 = 0; }
         if (kind == MK_IMAGE) { free(o->dpx); o->dpx = NULL; free(o->ipx); o->ipx = NULL; }   // [stage 5.1 A5]; [ETERNAL 2.12] ipx
         if (kind == MK_QPOOL) { free(o->qv); o->qv = NULL; free(o->qocc); o->qocc = NULL; free(o->qst); o->qst = NULL; }   // [2.8]
         if (kind == MK_DPOOL)   // its sets die with it
@@ -373,13 +376,22 @@ void vkGetImageMemoryRequirements(VkDevice d, VkImage img, VkMemoryRequirements 
     r->size = (px * 16 * 2 + 4095) & ~4095ull; r->alignment = 4096; r->memoryTypeBits = mk_mem_bits();
     pthread_mutex_unlock(&mk_mu);
 }
+// [3.4] VK_KHR_external_memory_fd export (mk_fd_ext = 1: vkGetDeviceProcAddr hands out vkGetMemoryFdKHR): exportable host-visible memory
+// is a memfd mapped MAP_SHARED (the "dma-buf"); vkGetMemoryFdKHR gives a dup of it, so a CPU mapping of that fd elsewhere sees what the
+// mock GPU reads and writes (buffers bound to the memory read / write its cpu mapping). mk_fd_fail: the next N vkGetMemoryFdKHR fail.
+static int mk_fd_ext MK_U, mk_fd_fail MK_U; static uint64_t mk_fd_exports MK_U, mk_fd_gets MK_U;
 VkResult vkAllocateMemory(VkDevice d, const VkMemoryAllocateInfo *ai, const VkAllocationCallbacks *a, VkDeviceMemory *out) {
     (void)a; mk_dev_check(d, "vkAllocateMemory");
     if (mk_fail_alloc > 0) { mk_fail_alloc--; return VK_ERROR_OUT_OF_DEVICE_MEMORY; }   // [ETERNAL pool]
     if (ai->memoryTypeIndex >= mk_mem_n || !ai->allocationSize) mk_err("vkAllocateMemory: type %u size %llu", ai->memoryTypeIndex, (unsigned long long)ai->allocationSize);
     pthread_mutex_lock(&mk_mu); mk_obj *o; const uint64_t h = mk_new(MK_MEMORY, &o); o->size = ai->allocationSize; o->mem_type = ai->memoryTypeIndex;
     for (const VkBaseInStructure *x = (const VkBaseInStructure *)ai->pNext; x; x = x->pNext) if (x->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO) o->exportable = 1;   // [2.11]
-    if (ai->memoryTypeIndex < mk_mem_n && (mk_mem_fl[ai->memoryTypeIndex] & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {   // [ETERNAL pool] page aligned, zeroed
+    if (ai->memoryTypeIndex < mk_mem_n && (mk_mem_fl[ai->memoryTypeIndex] & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && o->exportable && mk_fd_ext) {   // [3.4] a dma-buf export: a memfd
+        const size_t len = (size_t)((ai->allocationSize + 4095) & ~4095ull);
+        const int fd = (int)syscall(SYS_memfd_create, "mk-dmabuf", 0);
+        void *p = fd >= 0 && !ftruncate(fd, (off_t)len) ? mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+        if (p != MAP_FAILED) { o->cpu = p; o->mmap_len = len; o->xfd1 = fd + 1; mk_fd_exports++; } else if (fd >= 0) close(fd);
+    } else if (ai->memoryTypeIndex < mk_mem_n && (mk_mem_fl[ai->memoryTypeIndex] & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {   // [ETERNAL pool] page aligned, zeroed
         const size_t len = (size_t)((ai->allocationSize + 4095) & ~4095ull);
 #ifdef MAP_32BIT   // below 2 GB on x86-64: route B pools must lie below 2^40 (the sanitizers keep the low 2 GB for the application)
         void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
@@ -961,8 +973,16 @@ static VkResult VKAPI_CALL mk_unmap2(VkDevice d, const VkMemoryUnmapInfoKHR *ui)
     } else om->mapped = 0;
     pthread_mutex_unlock(&mk_mu); return r;
 }
+static VkResult VKAPI_CALL mk_get_fd(VkDevice d, const VkMemoryGetFdInfoKHR *gi, int *fd) {   // [3.4]
+    (void)d; pthread_mutex_lock(&mk_mu); mk_obj *om = mk_find((uint64_t)(uintptr_t)gi->memory, MK_MEMORY); VkResult r = VK_SUCCESS; *fd = -1;
+    if (mk_fd_fail > 0) { mk_fd_fail--; r = VK_ERROR_TOO_MANY_OBJECTS; }
+    else if (!om || !om->xfd1 || gi->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) { mk_err("vkGetMemoryFdKHR: not an exported memory"); r = VK_ERROR_INVALID_EXTERNAL_HANDLE; }
+    else { *fd = dup(om->xfd1 - 1); mk_fd_gets++; }
+    pthread_mutex_unlock(&mk_mu); return r;
+}
 PFN_vkVoidFunction vkGetDeviceProcAddr(VkDevice d, const char *name) {
     mk_dev_check(d, "vkGetDeviceProcAddr");
+    if (mk_fd_ext && !strcmp(name, "vkGetMemoryFdKHR")) return (PFN_vkVoidFunction)mk_get_fd;   // [3.4]
     if (mk_placed_ext && !strcmp(name, "vkMapMemory2KHR")) return (PFN_vkVoidFunction)mk_map2;     // [pool fix 2]
     if (mk_placed_ext && !strcmp(name, "vkUnmapMemory2KHR")) return (PFN_vkVoidFunction)mk_unmap2;
     if (mk_cond_ext && !strcmp(name, "vkCmdBeginConditionalRenderingEXT")) return (PFN_vkVoidFunction)mk_begin_cond;

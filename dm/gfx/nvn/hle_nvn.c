@@ -1433,7 +1433,13 @@ static void *x_thread(void *a) {
     }
     return NULL;
 }
+// [ETERNAL route B 3.4] DM_VK_NATIVE=1 + DM_VK_NATIVE_NONVN bit 8 (host/hle_etr_vkn_nonvn.c, set in route B's boot): the translation thread is
+// never started; a job that still reaches the queue runs in place on the caller (as DM_NVN_SYNC=1) and is counted (dm_nvn_x_jobs_inline).
+// dm_nvn_x_started: 1 once the thread exists (route B's census line "translator thread not started" reads it).
+int dm_nvn_x_nothread, dm_nvn_x_started;
+_Atomic uint64_t dm_nvn_x_jobs_inline;
 static void x_start(void) {
+    if (dm_nvn_x_nothread) { g_x_sync = 1; LOG("【红】[nvn] DM_VK_NATIVE_NONVN: a job reached the translator's queue: the translation thread is NOT started, the job runs in place (route B counts it)"); return; }
     const char *e = getenv("DM_NVN_SYNC"); g_x_sync = e && atoi(e);
     if (g_x_sync) { LOG("[nvn] DM_NVN_SYNC=1：翻译在提交线程上同步做（对照档）"); return; }
     pthread_attr_t at; pthread_attr_init(&at);
@@ -1441,7 +1447,7 @@ static void x_start(void) {
     pthread_attr_set_qos_class_np(&at, QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
     pthread_attr_setstacksize(&at, 8 << 20);
-    pthread_t t; if (pthread_create(&g_x_thr, &at, x_thread, NULL)) { LOG("【红】翻译线程起不来，改为同步翻译"); g_x_sync = 1; } else LOG("[nvn] 翻译线程已起：提交 / 出图在翻译线程上按序执行（队列 %d 项）", XQ);
+    pthread_t t; if (pthread_create(&g_x_thr, &at, x_thread, NULL)) { LOG("【红】翻译线程起不来，改为同步翻译"); g_x_sync = 1; } else { dm_nvn_x_started = 1; LOG("[nvn] 翻译线程已起：提交 / 出图在翻译线程上按序执行（队列 %d 项）", XQ); }
     pthread_attr_destroy(&at);
 }
 static uint64_t x_push(xjob *j) {   // 返回任务号 | Returns the job number
@@ -1456,6 +1462,7 @@ static uint64_t x_push(xjob *j) {   // 返回任务号 | Returns the job number
     XTRACE_COUNT("dm-x-enqueue-job", job); XTRACE_COUNT("dm-x-enqueue-kind", j->kind);
     XTRACE_COUNT("dm-x-enqueue-sub", j->sub); XTRACE_COUNT("dm-x-enqueue-frame", j->frame);
     if (g_x_sync) {   // 当场执行：单线程提交时与旧路径同序 | Run in place: with single-thread submission the order is the same as the old path
+        if (dm_nvn_x_nothread) atomic_fetch_add(&dm_nvn_x_jobs_inline, 1);   // [ETERNAL route B 3.4]
         pthread_mutex_unlock(&g_xmu); x_run(j, job); pthread_mutex_lock(&g_xmu);
         g_xq_done = job; XTRACE_COUNT("dm-x-done-job", job); pthread_cond_broadcast(&g_xcv);
     } else { g_xq[job % XQ] = *j; pthread_cond_broadcast(&g_xcv); }
@@ -2741,7 +2748,7 @@ enum { VPT_LEAF = 512 };                               // a page-table leaf cove
 #define VP_MAX_HOST (64ull << 30)                      // host range reserved per virtual pool at most (address space only)
 typedef struct { const uint8_t *phys; uint64_t gen; uint32_t alias; } vpte;   // alias: the host page is the physical page (else a copy)
 struct vpool { pool_t *pool; uint8_t *base; uint64_t len, size, nleaf, top; vpte **pt; };   // len: host range; size: the pool's
-struct pshare { const pool_t *pool; uint8_t *mem; uint64_t size; int fd; uint64_t *rev; int dmabuf; };   // a physical pool on a memfd; rev: see rev_set (bindless-events); [ETERNAL route B 2.13] dmabuf: fd is an AHB chunk's dma-buf
+struct pshare { const pool_t *pool; uint8_t *mem; uint64_t size; int fd; uint64_t *rev; int dmabuf; uint64_t fo; };   // [ETERNAL route B 3.4] fo: mem lies at fd offset fo (a slice of route B's arena)   // a physical pool on a memfd; rev: see rev_set (bindless-events); [ETERNAL route B 2.13] dmabuf: fd is an AHB chunk's dma-buf
 static void rev_clear(const uint8_t *phys, uint64_t vp);   // [ETERNAL] bindless-events reverse map, below
 static struct vpool **g_vp; static int g_nvp, g_cvp;   // under g_vp_mu
 static struct pshare *g_ps; static int g_nps, g_cps;
@@ -2768,6 +2775,12 @@ static uint8_t *vpool_host(const pool_t *o, int64_t off, uint64_t n) {   // host
 // (mtl_pool_add / _del), the pool-flags registry and its sparse buffer (xbg_zcv_vpool_map; MapVirtual's xbg_zcv_ops). The physical
 // pools' AHardwareBuffer chunks (xbg_zcv_phys_map) stay: route B imports their dma-bufs (hle_etr_vkn_pool.c phys_import, 2.13).
 int dm_nvn_sparse_notr;
+// [ETERNAL route B 3.4] DM_VK_NATIVE=1 + DM_VK_NATIVE_NONVN bit 1 (host/hle_etr_vkn_nonvn.c, set once at route B's install, before any pool
+// exists; never at DM_VK_NATIVE=0 / 2): a physical pool's pages go on route B's own exportable memory (phys_map: fds[0] = its dma-buf for the
+// whole pool, *fd_off = where the pool's pages start in it (a slice of an arena), returns 1; 0 = refused -> memfd), and its Finalize tells
+// route B (phys_unmap).
+int (*dm_nvn_phys_map_hook)(const void *owner, void *p, size_t n, int *fd, uint64_t *fd_off);
+void (*dm_nvn_phys_unmap_hook)(const void *owner);
 // op 0: a virtual pool's host range (1 = made); 1: a physical pool's shared pages; 2: virtual finalize; 3: physical finalize.
 int nvn_sparse_pool(void *pool, int op);
 int nvn_sparse_pool(void *pool, int op) {
@@ -2831,19 +2844,23 @@ static void phys_share(pool_t *o) {
     // [ETERNAL] DM_GFX_ZC_VIRTUAL: the pool's pages become AHardwareBuffer (dma-buf) chunks the GPU imports, mapped at the pool's address (contents carried
     // over by the engine); the aliases below then map those dma-bufs, one shared entry per chunk, so a virtual pool's sparse buffer binds the very pages its
     // host range shows. No chunks (off, or a chunk failed): the memfd below, as before.
-    { int fds[64]; size_t cb = 0; const int nc = xbg_zcv_phys_map(o, o->mem, o->size, fds, 64, &cb);
+    // [ETERNAL route B 3.4] DM_VK_NATIVE=1 + DM_VK_NATIVE_NONVN bit 1 (host/hle_etr_vkn_nonvn.c): route B's own exportable memory instead of the
+    // translator's chunks (one dma-buf for the whole pool; 0 = refused: the memfd below, never the translator)
+    { int fds[64]; size_t cb = 0; uint64_t fo = 0; const int nc = dm_nvn_phys_map_hook ? dm_nvn_phys_map_hook(o, o->mem, o->size, &fds[0], &fo) : xbg_zcv_phys_map(o, o->mem, o->size, fds, 64, &cb);
+      if (dm_nvn_phys_map_hook && nc > 0) cb = o->size;   // (one slice: the whole pool)
       if (nc > 0) {
           { extern void dm_alias_mark_shared(const void *p, size_t n); dm_alias_mark_shared(o->mem, o->size); }   // UnmapPhysicalMemory keeps it shared
           pthread_mutex_lock(&g_vp_mu);
           for (int i = 0; i < nc; i++) {
               const uint64_t at = (uint64_t)i * cb, n = o->size - at < cb ? o->size - at : cb;
               if (g_nps == g_cps && !(g_ps = realloc(g_ps, (size_t)(g_cps = g_cps ? 2 * g_cps : 64) * sizeof *g_ps))) die("physical pool table allocation failed");
-              g_ps[g_nps++] = (struct pshare){o, o->mem + at, n, fds[i], calloc((size_t)(n >> 12), sizeof(uint64_t)), 1};
+              g_ps[g_nps++] = (struct pshare){o, o->mem + at, n, fds[i], calloc((size_t)(n >> 12), sizeof(uint64_t)), 1, fo};
           }
           const int nps = g_nps;
           pthread_mutex_unlock(&g_vp_mu);
           static _Atomic unsigned told; if (atomic_fetch_add(&told, 1) < 16)
-              LOG("[nvn] physical pool %p (%#llx bytes, flags %#x) at %p: on %d AHardwareBuffer chunk(s), virtual pools alias them and bind them on the GPU (%d shared)", (void *)o, (unsigned long long)o->size, o->flags, (void *)o->mem, nc, nps);
+              LOG("[nvn] physical pool %p (%#llx bytes, flags %#x) at %p: on %d %s chunk(s), virtual pools alias them and bind them on the GPU (%d shared)", (void *)o, (unsigned long long)o->size, o->flags, (void *)o->mem, nc,
+                  dm_nvn_phys_map_hook ? "dma-buf (route B's own memory, 3.4)" : "AHardwareBuffer", nps);
           return;
       } }
     int fd = (int)syscall(__NR_memfd_create, "nvn-physical-pool", MFD_CLOEXEC);
@@ -2870,13 +2887,14 @@ int nvn_phys_pool_dmabuf(const void *pool, const void *mem, uint64_t size);
 int nvn_phys_pool_dmabuf(const void *pool, const void *mem, uint64_t size) {
     int fd = -1, n = 0;
     pthread_mutex_lock(&g_vp_mu);
-    for (int i = 0; i < g_nps; i++) if ((const void *)g_ps[i].pool == pool) { n++; if (g_ps[i].dmabuf && g_ps[i].mem == (const uint8_t *)mem && g_ps[i].size == size) fd = g_ps[i].fd; }
+    for (int i = 0; i < g_nps; i++) if ((const void *)g_ps[i].pool == pool) { n++; if (g_ps[i].dmabuf && !g_ps[i].fo && g_ps[i].mem == (const uint8_t *)mem && g_ps[i].size == size) fd = g_ps[i].fd; }   // [3.4] (not a slice at an offset of an arena)
     if (n != 1) fd = -1;
     const int d = fd >= 0 ? dup(fd) : -1;
     pthread_mutex_unlock(&g_vp_mu);
     return d;
 }
 static void phys_unshare(const pool_t *o) {   // the guest keeps the storage (still the shared pages, same bytes); only the fd goes
+    if (dm_nvn_phys_unmap_hook) dm_nvn_phys_unmap_hook(o);   // [ETERNAL route B 3.4] its memory (route B releases what nobody took)
     pthread_mutex_lock(&g_vp_mu);
     int found = 0;
     // [ETERNAL] DM_GFX_ZC_VIRTUAL: a pool on AHardwareBuffer chunks has one entry per chunk (the memfd path: one)
@@ -2922,11 +2940,11 @@ void dm_nvn_alias_remapped(const void *p, size_t n, int apply) {
             apply ? "" : " (dry run)", p, n, (unsigned long long)pages, (unsigned long long)stale, wt, c, (unsigned long long)atomic_load(&tot_pages), (unsigned long long)atomic_load(&tot_stale), (unsigned long long)atomic_load(&tot_wt));
 }
 static int ps_run(const uint8_t *a, uint64_t n, int *fd, uint64_t *off, uint64_t *run) {   // [ETERNAL] the shared entry holding a: *run = the part of n inside it. Caller holds g_vp_mu
-    for (int i = 0; i < g_nps; i++) if (a >= g_ps[i].mem && (uint64_t)(a - g_ps[i].mem) < g_ps[i].size) { *fd = g_ps[i].fd; *off = (uint64_t)(a - g_ps[i].mem); *run = n < g_ps[i].size - *off ? n : g_ps[i].size - *off; return 1; }
+    for (int i = 0; i < g_nps; i++) if (a >= g_ps[i].mem && (uint64_t)(a - g_ps[i].mem) < g_ps[i].size) { const uint64_t rel = (uint64_t)(a - g_ps[i].mem); *fd = g_ps[i].fd; *off = g_ps[i].fo + rel; *run = n < g_ps[i].size - rel ? n : g_ps[i].size - rel; return 1; }
     return 0;
 }
 static int ps_find(const uint8_t *a, uint64_t n, int *fd, uint64_t *off) {   // caller holds g_vp_mu
-    for (int i = 0; i < g_nps; i++) if (a >= g_ps[i].mem && (uint64_t)(a - g_ps[i].mem) <= g_ps[i].size && n <= g_ps[i].size - (uint64_t)(a - g_ps[i].mem)) { *fd = g_ps[i].fd; *off = (uint64_t)(a - g_ps[i].mem); return 1; }
+    for (int i = 0; i < g_nps; i++) if (a >= g_ps[i].mem && (uint64_t)(a - g_ps[i].mem) <= g_ps[i].size && n <= g_ps[i].size - (uint64_t)(a - g_ps[i].mem)) { *fd = g_ps[i].fd; *off = g_ps[i].fo + (uint64_t)(a - g_ps[i].mem); return 1; }
     return 0;
 }
 // Page table of a virtual pool (see above). Caller holds g_vp_mu
@@ -3042,6 +3060,10 @@ NVN(nvnMemoryPoolMapVirtual, NVNboolean, NVNmemoryPool *p, int n, const NVNmappi
             (unsigned long long)c + 1, (unsigned long long)atomic_load(&g_vp_reqs), atomic_load(&g_vp_aliased) / 1048576.0, atomic_load(&g_vp_copied) / 1048576.0, atomic_load(&g_vp_unmapped) / 1048576.0);
     return (NVNboolean)ok;
 }
+// [ETERNAL route B 3.4] route B's nvnMemoryPoolMapVirtual (host/hle_etr_vkn_nonvn.c) runs this host-memory code through this door: with
+// dm_nvn_sparse_notr set (3.1) it calls nothing of the translator (no sparse buffer ops).
+NVNboolean nvn_sparse_mapv(NVNmemoryPool *p, int n, const NVNmappingRequest *rq);
+NVNboolean nvn_sparse_mapv(NVNmemoryPool *p, int n, const NVNmappingRequest *rq) { return h_nvnMemoryPoolMapVirtual(p, n, rq); }
 // Engine queries (xbg_game.cpp, by host address): whether an address is in a virtual pool's host range, the mapping generation, whether
 // [a, a+n) may have changed since gen / the dirty stamp (a mapping newer than gen, or a physical page behind it written after stamp),
 // write protection of the physical pages behind it (before reading it), and the copy of the pages that are not aliased.

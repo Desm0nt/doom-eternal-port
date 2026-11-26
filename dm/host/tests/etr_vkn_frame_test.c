@@ -165,6 +165,7 @@ static void frame(int f, int gate) {
 static void setup(const char *submit_mode) {
     setenv("DM_VK_NATIVE", "1", 1); setenv("DM_VK_NATIVE_POOL", "0", 1); setenv("DM_VK_NATIVE_TEXMEM_MB", "64", 1); setenv("DM_VK_NATIVE_PASSLOG", "2", 1);
     setenv("DM_VK_NATIVE_CREATE", "0", 1);   // [3.1] this test's fake HLE makes textures from a tex_t, not a builder: package 3.1 has etr_vkn_make_test
+    if (!getenv("ETR_TEST_NONVN")) setenv("DM_VK_NATIVE_NONVN", "0", 1);   // [3.4] the 2.1 checks count the fake HLE's Begin / End / submit; run_nonvn: 3.4 on
     setenv("DM_VK_NATIVE_GATE_MS", "20", 1);
     if (submit_mode) setenv("DM_VK_NATIVE_SUBMIT", submit_mode, 1); else unsetenv("DM_VK_NATIVE_SUBMIT");
     fake_main();
@@ -297,6 +298,19 @@ static void marks_frame(sync_t *fs0, sync_t *fs7, int f) {   // fs0 fenced at th
     for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, slot))); qfence(&g_slot_sync[c][slot]); }
     qfence(&g_frame_sync[slot]); flush();
 }
+// [3.4] DM_VK_NATIVE_NONVN on (the default at =1): Begin / End are our command-memory bookkeeping (the fake HLE's never called), a buffer
+// outside the 13 goes to our counted no-op, not the HLE's submit
+uint64_t etr_vkn_nonvn_fallbacks(const char *name);
+static void run_nonvn(void) {
+    setenv("ETR_TEST_NONVN", "1", 1); unsetenv("DM_VK_NATIVE_NONVN"); setenv("DM_VK_NATIVE_PRESENT_REST", "0", 1);
+    setup(NULL);
+    for (int f = 0; f < 3; f++) frame(f, f >= 2);
+    CHECK(h_begin == 0 && h_end == 0 && h_submits == 0 && g_presented == 3);
+    uint8_t other[0x100] = {0};
+    begin(other); CHECK(etr_vkn_rec_cur(other) == NULL); submit(end(other)); CHECK(h_submits == 0 && etr_vkn_nonvn_fallbacks("nvnQueueSubmitCommands") == 1);
+    CHECK(mk_val_errors == 0); CHECK(mk_errors == 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
 static void run_marks(void) {
     setup(NULL);
     frame(0, 0); frame(1, 0);
@@ -376,6 +390,7 @@ int main(void) {
     CHECK(run(run_forced, "run_forced", out, sizeof out) == 0); HAS(RED "[vkn] mtf: the event wait of context 12"); HAS("(needed by the present)");
     CHECK(run(run_rest, "run_rest", out, sizeof out) == 0); HAS("DM_VK_NATIVE_PRESENT_REST=1 (the presenter takes the image from its resting layout");   // [2.13]
     HAS("vkQueueSubmit a frame by cause: QueueFlush 1.00, event signal (gated tail) 0.67"); HAS("presents from the resting layout 6"); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+    CHECK(run(run_nonvn, "run_nonvn", out, sizeof out) == 0); HAS("[vkn] no-NVN path (3.4): DM_VK_NATIVE_NONVN=0x1f"); CHECK(strstr(out, "VAL 0 MK 0") != NULL);   // [3.4]
     CHECK(run(run_marks, "run_marks", out, sizeof out) == 0); HAS("DM_VK_NATIVE_FENCEMARK=1 (CommandBufferFenceSync signals where it stands");
     HAS("set at the fence 3, at the end of the buffer (fenced in a pass) 3"); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     CHECK(run(run_marks0, "run_marks0", out, sizeof out) == 0); HAS("DM_VK_NATIVE_FENCEMARK=0 (at the end of its submit)");

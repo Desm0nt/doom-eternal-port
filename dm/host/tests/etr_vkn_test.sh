@@ -31,6 +31,7 @@ COMMON="$COMMON dm/host/hle_etr_vkn_tick.c"   # [owner 26.11] the game speed cen
 COMMON="$COMMON dm/host/hle_etr_vkn_alias.c"   # [С4/1 fast30] textures over the same storage (hle_etr_vkn_tex.c calls it)
 COMMON="$COMMON dm/host/hle_etr_vkn_pc16.c"   # [3.7] the block-8 rewrite of the draws' programs
 COMMON="$COMMON dm/host/hle_etr_vkn_make.c dm/host/hle_etr_vkn_shlib.c"   # [3.1] creation by our functions (hle_etr_vkn.c installs it at =1); [3.2] the shader library
+COMMON="$COMMON dm/host/hle_etr_vkn_nonvn.c"   # [3.4] the path without NVN (hle_etr_vkn.c boots / installs it at =1)
 rc=0
 for t in etr_vkn_test etr_vkn_pool_test etr_vkn_tex_test etr_vkn_frame_test etr_vkn_state_test etr_vkn_prof_test etr_vkn_draw_test etr_vkn_texfill_test; do   # [2.8] etr_vkn_prof_test, [2.3] etr_vkn_draw_test, [2.12] etr_vkn_texfill_test
 for v in plain asan tsan; do
@@ -152,6 +153,23 @@ for v in plain asan tsan; do
         echo "$c [$v $a]: $(tail -1 $B/out_${c}_$v$a.txt) (exit $r)"
         [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${c}_$v$a.txt | head -30; }
     done
+done
+# [3.4 26.11] etr_vkn_nonvn_test.c: hle_etr_vkn_nonvn.c against the REAL HLE (hle_nvn.c, as the make test) and the REAL pool core on the mock
+# Vulkan (its dma-buf export = a memfd): the 58 entries byte for byte, command memory, fallbacks, physical pools on neighbouring arena slices
+# aliased by a virtual pool and joined by our page map, the boot tests; runs "off" (DM_VK_NATIVE_NONVN=0) and "junk". Plain, ASan, TSan.
+t=etr_vkn_nonvn_test
+NV="dm/host/hle_etr_vkn_nonvn.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_pool.c dm/gfx/vkn/vkn_pool_st.c"
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    [ -f $B/hle_nvn_$v.o ] || gcc $D $f -w -c dm/gfx/nvn/hle_nvn.c -o $B/hle_nvn_$v.o > $B/build_hle_nvn_$v.txt 2>&1
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $NV $B/hle_nvn_$v.o -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | grep -v vkn_mock_vk.h | head -10
+    for a in "" off junk; do
+        ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v $a > $B/out_${t}_$v$a.txt 2>&1; r=$?
+        echo "$t [$v $a]: $(tail -1 $B/out_${t}_$v$a.txt) (exit $r)"
+        [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer|difference|mock error" $B/out_${t}_$v$a.txt | head -30; }
+    done
+    [ $v = plain ] && grep -E "^(install|entries|cmdmem|fallbacks|phys|selftests)" $B/out_${t}_plain.txt
 done
 # [pic29 26.11] etr_vkn_spv_test.cpp: the compute chain of hle_etr_vkn_spv.cpp (lone-lane / warp32 opt-ins / tidy-ups as the old path's loader)
 # with the translator's SPIR-V rewriters as they are. g++; plain, ASan + UBSan, TSan.
