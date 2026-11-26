@@ -21,6 +21,11 @@ enum { NA = VKN_RP_COLORS + 1, DI = VKN_RP_COLORS, RP_MAX = 512, FB_MAX = 128, L
 
 static vkn_rp_stats g_st;
 #define ST(f, v) __atomic_add_fetch(&g_st.f, (v), RLX)
+static int g_plan;   // [4.2 27.11] DM_VK_NATIVE_PLAN as the game side set it (vkn_rp_plan_set); 0 = package 2.4
+void vkn_rp_plan_set(int mode) { g_plan = mode < 0 || mode > VKN_RP_PLAN_VERIFY ? VKN_RP_PLAN_OFF : mode; }
+int vkn_rp_plan(void) { return g_plan; }
+const char *const vkn_rp_why_name[VKN_RP_WHY_N] = {"set change", "end of recording", "barrier", "dispatch", "copy / fill", "query / condition",
+                                                   "wait", "other outside call", "area grow", "clear-only"};
 
 // ---- formats, layouts ----
 VkImageAspectFlags vkn_rp_aspects(VkFormat f) {
@@ -145,8 +150,15 @@ struct vkn_rp_rec {
     int open; vkn_rp_info info; uint64_t open_set, closed_set; VkRect2D area; int32_t log_i;
     VkFramebuffer fb[VKN_MT_RING][FB_MAX]; uint32_t nfb[VKN_MT_RING];
     uint64_t first_set, last_set;
+    // [4.2 27.11] the plan: the history of every pass of this context (one writer: the context's thread), the open pass's entry, what
+    // its draws / clears touched, the narrowed area (or, =2, the predicted one), why the last pass ended
+    struct plan_ent { uint64_t key; uint32_t used; uint16_t nh, hi, backoff, grew; uint32_t grow_bits; VkRect2D h[4]; } pe[64];
+    int32_t pe_i; uint32_t clock; VkRect2D drawn; int drawn_any, narrowed, would_ok, clear_only; VkRect2D would; uint32_t last_why;
+    struct { uint64_t set; uint32_t n; } ord[64]; uint32_t nord;
+    const VkRect2D *q_rect;   // the first draw's rectangle while vkn_rp_inside_rect begins the pass
+    uint64_t would_bytes;     // =2: the model bytes the predicted area would have saved (taken back at a would-grow)
 };
-vkn_rp_rec *vkn_rp_rec_new(uint32_t ctx) { vkn_rp_rec *r = calloc(1, sizeof *r); if (r) { r->ctx = ctx; r->log_i = -1; } return r; }
+vkn_rp_rec *vkn_rp_rec_new(uint32_t ctx) { vkn_rp_rec *r = calloc(1, sizeof *r); if (r) { r->ctx = ctx; r->log_i = -1; r->pe_i = -1; } return r; }
 uint64_t vkn_rp_first_set(const vkn_rp_rec *r) { return r ? r->first_set : 0; }
 uint64_t vkn_rp_last_set(const vkn_rp_rec *r) { return r ? r->last_set : 0; }
 vkn_img *vkn_rp_target0(const vkn_rp_rec *r) {   // [fast31]
@@ -193,14 +205,77 @@ static void (*g_flush_hook)(uint32_t ctx);   // [3.8 26.11] vkn_rp_set_flush_hoo
 void vkn_rp_set_flush_hook(void (*fn)(uint32_t ctx)) { g_flush_hook = fn; }
 static void (*g_written_hook)(VkCommandBuffer, uint32_t, vkn_img *const *, uint32_t);   // [С4/1 fast30] vkn_rp_set_written_hook
 void vkn_rp_set_written_hook(void (*fn)(VkCommandBuffer cb, uint32_t ctx, vkn_img *const *imgs, uint32_t n)) { g_written_hook = fn; }
-static void end_pass(vkn_rp_rec *r) {
+// ---- [4.2 27.11] rectangles and the plan's history ----
+static int rc_empty(const VkRect2D *a) { return !a->extent.width || !a->extent.height; }
+static int rc_inside(const VkRect2D *in, const VkRect2D *out) {   // in lies inside out (an empty in: anywhere)
+    return rc_empty(in) || (in->offset.x >= out->offset.x && in->offset.y >= out->offset.y &&
+                            (int64_t)in->offset.x + in->extent.width <= (int64_t)out->offset.x + out->extent.width &&
+                            (int64_t)in->offset.y + in->extent.height <= (int64_t)out->offset.y + out->extent.height);
+}
+static void rc_union(VkRect2D *acc, int *any, const VkRect2D *a) {
+    if (rc_empty(a)) return;
+    if (!*any) { *acc = *a; *any = 1; return; }
+    const int64_t x0 = acc->offset.x < a->offset.x ? acc->offset.x : a->offset.x, y0 = acc->offset.y < a->offset.y ? acc->offset.y : a->offset.y;
+    const int64_t ax1 = (int64_t)acc->offset.x + acc->extent.width, bx1 = (int64_t)a->offset.x + a->extent.width;
+    const int64_t ay1 = (int64_t)acc->offset.y + acc->extent.height, by1 = (int64_t)a->offset.y + a->extent.height;
+    acc->offset.x = (int32_t)x0; acc->offset.y = (int32_t)y0;
+    acc->extent.width = (uint32_t)((ax1 > bx1 ? ax1 : bx1) - x0); acc->extent.height = (uint32_t)((ay1 > by1 ? ay1 : by1) - y0);
+}
+// clamped into [0, w) x [0, h), the edges out to the 32-texel grid (tile GPUs bin in 16 / 32 texel tiles)
+static VkRect2D rc_fit(const VkRect2D *a, uint32_t w, uint32_t h, int align) {
+    int64_t x0 = a->offset.x, y0 = a->offset.y, x1 = x0 + a->extent.width, y1 = y0 + a->extent.height;
+    if (align) { x0 &= ~31ll; y0 &= ~31ll; x1 = (x1 + 31) & ~31ll; y1 = (y1 + 31) & ~31ll; }
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (int64_t)w) x1 = w;
+    if (y1 > (int64_t)h) y1 = h;
+    if (x1 < x0) x1 = x0;
+    if (y1 < y0) y1 = y0;
+    const VkRect2D o = {{(int32_t)x0, (int32_t)y0}, {(uint32_t)(x1 - x0), (uint32_t)(y1 - y0)}};
+    return o;
+}
+// The entry of the pass the recording begins now: the set + which time this recording begins it (0, 1, ...).
+static int32_t pe_find(vkn_rp_rec *r, uint64_t set) {
+    uint32_t n = 0, k;
+    for (k = 0; k < r->nord && r->ord[k].set != set; k++) {}
+    if (k < r->nord) n = ++r->ord[k].n;
+    else if (r->nord < 64) { r->ord[r->nord].set = set; r->ord[r->nord].n = 0; r->nord++; }
+    else return -1;
+    const uint64_t key = (set ^ ((uint64_t)n + 1) * 0x9e3779b97f4a7c15ull) | 1;
+    int32_t old = 0;
+    for (int32_t i = 0; i < 64; i++) {
+        if (r->pe[i].key == key) { r->pe[i].used = ++r->clock; return i; }
+        if (r->pe[i].used < r->pe[old].used) old = i;
+    }
+    struct plan_ent *e = &r->pe[old]; memset(e, 0, sizeof *e); e->key = key; e->used = ++r->clock;   // a new pass: the oldest goes
+    return old;
+}
+// What the entry predicts: the union of its last 4 instances. 0 = nothing to predict (new, backing off, or something touched all).
+static int pe_predict(struct plan_ent *e, VkRect2D *out) {
+    if (e->backoff) { e->backoff--; ST(plan_backoff, 1); return 0; }
+    if (!e->nh) return 0;
+    int any = 0; VkRect2D u = {{0, 0}, {0, 0}};
+    for (uint32_t i = 0; i < e->nh; i++) rc_union(&u, &any, &e->h[i]);
+    *out = u; return any;
+}
+static void pe_done(vkn_rp_rec *r) {   // the pass instance ended for good: what it touched into the history
+    if (r->pe_i < 0) return;
+    struct plan_ent *e = &r->pe[r->pe_i];
+    e->h[e->hi] = r->drawn_any ? r->drawn : (VkRect2D){{0, 0}, {0, 0}}; e->hi = (uint16_t)((e->hi + 1) & 3); if (e->nh < 4) e->nh++;
+    e->grow_bits = e->grow_bits << 1 | e->grew; e->grew = 0;
+    if (__builtin_popcount(e->grow_bits & 0xffff) >= 2) { e->backoff = 64; e->grow_bits = 0; }
+    r->pe_i = -1;
+}
+static void end_pass(vkn_rp_rec *r, int why) {
     if (!r->open) return;
     if (g_flush_hook) g_flush_hook(r->ctx);   // [3.8 26.11] deferred draws first (before the end hook ends queries / conditional blocks)
     if (g_end_hook) g_end_hook(r->ctx);
     vkCmdEndRenderPass(r->cb);
     vkn_mprof_pass_end(r->ctx, r->cb);   // [2.8]
+    if (r->log_i >= 0 && (uint32_t)r->log_i < LOG_MAX) g_log[r->log_i].why = (uint32_t)why;   // [4.2]
     r->open = 0; r->closed_set = r->open_set; r->log_i = -1;
-    ST(ends, 1);
+    ST(ends, 1); ST(ends_why[why], 1); r->last_why = (uint32_t)why;
+    if (why != VKN_RP_WHY_GROW) pe_done(r);   // [4.2] (a grow continues the same instance)
     if (g_written_hook) {   // [С4/1 fast30] the targets of the pass that just ended (the set is still the pass's: vkn_rp_targets ends first)
         vkn_img *w[NA]; uint32_t nw = 0;
         for (uint32_t i = 0; i < r->n; i++) if (r->c[i].img) w[nw++] = r->c[i].img;
@@ -210,14 +285,15 @@ static void end_pass(vkn_rp_rec *r) {
 }
 static int any_pending(const vkn_rp_rec *r) { for (int i = 0; i < NA; i++) if (r->pend[i]) return 1; return r->pend_s; }
 static void clear_pending(vkn_rp_rec *r) { memset(r->pend, 0, sizeof r->pend); r->pend_s = 0; }
-static int begin_pass(vkn_rp_rec *r, int clear_only);
+static int begin_pass(vkn_rp_rec *r, int clear_only, int grow);
+static int touch(vkn_rp_rec *r, const VkRect2D *rect);   // [4.2]
 // Remembered clears that no pass took: image clears (a partial one: a clear-only pass).
 static void flush_pending(vkn_rp_rec *r) {
     if (!any_pending(r) || !r->cb) { clear_pending(r); return; }
     int partial = 0;
     for (int i = 0; i < NA; i++) if (r->pend[i] && !r->pfull[i]) partial = 1;
     if (r->pend_s && !r->psfull) partial = 1;
-    if (partial) { if (!begin_pass(r, 1)) { end_pass(r); ST(clear_only_passes, 1); } else { ST(clears_lost, 1); clear_pending(r); } return; }
+    if (partial) { if (!begin_pass(r, 1, 0)) { end_pass(r, VKN_RP_WHY_CLEARONLY); ST(clear_only_passes, 1); } else { ST(clears_lost, 1); clear_pending(r); } return; }
     for (uint32_t i = 0; i < r->n; i++) {
         if (!r->pend[i]) continue;
         vkn_img *im = r->c[i].img;
@@ -255,7 +331,7 @@ static void prof_pass(const vkn_rp_rec *r, const rp_key *k, uint32_t w, uint32_t
     vkn_mprof_pass_begin(r->ctx, r->cb, &p);
 }
 // Opens the pass of the current set (remembered clears folded). 0 = open.
-static int begin_pass(vkn_rp_rec *r, int clear_only) {
+static int begin_pass(vkn_rp_rec *r, int clear_only, int grow) {
     if (!r->cb) return -1;
     if (!r->n && !r->has_d) { ST(no_targets, 1); return -1; }
     uint32_t w, h;
@@ -304,7 +380,44 @@ static int begin_pass(vkn_rp_rec *r, int clear_only) {
     VkFramebuffer fb = VK_NULL_HANDLE;
     if (!d || vkCreateFramebuffer(d->dev, &fi, NULL, &fb) != VK_SUCCESS) { ST(fb_fail, 1); return -1; }
     r->fb[sl][r->nfb[sl]++] = fb; ST(fb_made, 1);
-    const VkRenderPassBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = fb, .renderArea = {{0, 0}, {w, h}}, .clearValueCount = na, .pClearValues = cv};
+    // [4.2 27.11] the render area: the whole target, or (the plan) what the passes of this key touched lately + what this begin
+    // already knows it touches (the first draw, the partial clears it runs now); never narrowed under a folded full clear
+    VkRect2D area = {{0, 0}, {w, h}};
+    r->narrowed = 0; r->would_ok = 0; r->clear_only = clear_only;
+    if (!grow) { r->drawn_any = 0; r->pe_i = -1; }
+    if (g_plan) {
+        int anyclear = k.sload;
+        for (int j = 0; j < NA; j++) if (k.fmt[j] && k.load[j]) anyclear = 1;
+        VkRect2D pred = {{0, 0}, {0, 0}}; int ok = 0;
+        if (!grow && !clear_only) { r->pe_i = pe_find(r, r->set); if (r->pe_i >= 0) ok = pe_predict(&r->pe[r->pe_i], &pred); }
+        if (clear_only) ok = 1;   // exactly its clears (below)
+        if (ok && !grow) {
+            if (r->q_rect) rc_union(&pred, &ok, r->q_rect); else if (!clear_only) ok = 0;   // (the first draw touches the whole target)
+            for (uint32_t i = 0; i < r->n; i++) if (r->pend[i] && !r->pfull[i] && r->c[i].img) rc_union(&pred, &ok, &r->prect[i]);
+            if (r->has_d && r->d.img && r->pend[DI] && !r->pfull[DI]) rc_union(&pred, &ok, &r->prect[DI]);
+            if (r->has_d && r->d.img && r->pend_s && !r->psfull) rc_union(&pred, &ok, &r->psrect);
+        }
+        if (ok && !anyclear && !rc_empty(&pred)) {
+            const VkRect2D fit = rc_fit(&pred, w, h, 1);
+            if (!rc_empty(&fit) && (uint64_t)fit.extent.width * fit.extent.height * 4 <= (uint64_t)w * h * 3) {
+                if (g_plan == VKN_RP_PLAN_VERIFY) { r->would = fit; r->would_ok = 1; ST(plan_would, 1); }
+                else { area = fit; r->narrowed = 1; ST(plan_narrowed, 1); if (clear_only) ST(plan_clear_only_narrowed, 1); }
+            }
+        }
+    }
+    {   // the tile-traffic model (as vkn_mprof_pass_mb: every attachment stored, LOAD ones loaded; the stencil plane of a LOAD stencil alone 1 byte)
+        uint64_t ld = 0, sto = 0, px = (uint64_t)area.extent.width * area.extent.height * k.samples, fpx = (uint64_t)w * h * k.samples;
+        for (int j = 0; j < NA; j++) {
+            if (!k.fmt[j]) continue;
+            const uint64_t b = vkn_mprof_fmt_bytes((VkFormat)k.fmt[j]);
+            sto += b;
+            if (!k.load[j]) ld += b; else if (j == DI && !k.sload && (vkn_fmt_is_depth((VkFormat)k.fmt[j]) & 2)) ld += 1;
+        }
+        ST(model_load, ld * px); ST(model_store, sto * px); ST(model_full_load, ld * fpx); ST(model_full_store, sto * fpx);
+        r->would_bytes = r->would_ok ? (ld + sto) * (fpx - (uint64_t)r->would.extent.width * r->would.extent.height * k.samples) : 0;
+        if (r->would_bytes) ST(model_would_saved, r->would_bytes);
+    }
+    const VkRenderPassBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = fb, .renderArea = area, .clearValueCount = na, .pClearValues = cv};
     if (vkn_mprof_on) prof_pass(r, &k, w, h);   // [2.8] right before the begin: its timestamp, targets, MB, the dump's list
     vkCmdBeginRenderPass(r->cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
     r->open = 1; r->area = bi.renderArea;
@@ -327,14 +440,14 @@ static int begin_pass(vkn_rp_rec *r, int clear_only) {
     r->info = info; r->open_set = r->set;
     if (!r->first_set) r->first_set = r->set;
     r->last_set = r->set;
-    if (r->closed_set == r->set) ST(reopen_same, 1);
+    if (r->closed_set == r->set && !grow) { ST(reopen_same, 1); ST(reopen_why[r->last_why < VKN_RP_WHY_N ? r->last_why : VKN_RP_WHY_OTHER], 1); }   // [4.2] by why
     ST(begins, 1); ST(begins_ctx[r->ctx & 31], 1);
     const uint32_t arm = atomic_load_explicit(&g_log_arm, memory_order_relaxed);
     r->log_i = -1;
     if (arm) {
         const uint32_t li = atomic_fetch_add(&g_log_n, 1);
         if (li < arm && li < LOG_MAX) {
-            g_log[li] = (vkn_rp_log){r->ctx, r->n, w, h, loads, clears, 0, info.color[0], info.depth, r->set};
+            g_log[li] = (vkn_rp_log){r->ctx, r->n, w, h, loads, clears, 0, info.color[0], info.depth, r->set, area, clear_only ? VKN_RP_WHY_CLEARONLY : VKN_RP_WHY_N, (uint32_t)grow};
             if (clear_only) g_log[li].draws = UINT32_MAX; else r->log_i = (int32_t)li;
         }
     }
@@ -349,11 +462,12 @@ void vkn_rp_rec_begin(vkn_rp_rec *r, VkCommandBuffer cb, uint32_t slot) {
     r->nfb[sl] = 0;
     r->cb = cb; r->slot = slot; r->open = 0; r->n = 0; r->has_d = 0; r->set = 0; r->closed_set = 0; r->first_set = r->last_set = 0;
     clear_pending(r); r->has_sc = 0; r->log_i = -1;
+    r->nord = 0; r->pe_i = -1; r->narrowed = r->would_ok = 0; r->drawn_any = 0; r->last_why = VKN_RP_WHY_SET;   // [4.2] (the history stays)
     static _Atomic int caps; if (!atomic_exchange(&caps, 1)) vkn_rp_caps();
 }
 void vkn_rp_rec_close(vkn_rp_rec *r) {
     if (!r || !r->cb) return;
-    end_pass(r);
+    end_pass(r, VKN_RP_WHY_CLOSE);
     flush_pending(r);
     r->cb = VK_NULL_HANDLE;
 }
@@ -368,7 +482,7 @@ void vkn_rp_targets(vkn_rp_rec *r, uint32_t n, const vkn_rp_att *color, const vk
     if (n > VKN_RP_COLORS) n = VKN_RP_COLORS;
     const uint64_t h = set_hash(n, color, depth);
     if (h == r->set) return;
-    end_pass(r);
+    end_pass(r, VKN_RP_WHY_SET);
     flush_pending(r);
     r->n = n; memset(r->c, 0, sizeof r->c);
     if (n) memcpy(r->c, color, sizeof *color * n);
@@ -385,6 +499,7 @@ void vkn_rp_clear_color(vkn_rp_rec *r, uint32_t idx, const VkClearColorValue *v,
     int full; const VkRect2D rect = clear_rect(r, &full);
     if (r->open) {
         if (!rect.extent.width || !rect.extent.height) return;
+        if (g_plan && touch(r, &rect)) { ST(clears_lost, 1); return; }   // [4.2] (a narrowed area grows first)
         const VkClearAttachment ca = {VK_IMAGE_ASPECT_COLOR_BIT, idx, {.color = *v}}; const VkClearRect cr = {rect, 0, 1};
         if (g_flush_hook) g_flush_hook(r->ctx);   // [3.8 26.11] (draws before the clear stay before it)
         vkCmdClearAttachments(r->cb, 1, &ca, 1, &cr); ST(clears_att, 1);
@@ -404,6 +519,7 @@ void vkn_rp_clear_ds(vkn_rp_rec *r, int depth_on, float depth, int stencil_on, u
         if (!rect.extent.width || !rect.extent.height) return;
         VkClearAttachment ca = {(depth_on ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (stencil_on ? VK_IMAGE_ASPECT_STENCIL_BIT : 0), 0, {.depthStencil = {depth, stencil & 0xff}}};
         const VkClearRect cr = {rect, 0, 1};
+        if (g_plan && touch(r, &rect)) { ST(clears_lost, 1); return; }   // [4.2]
         if (g_flush_hook) g_flush_hook(r->ctx);   // [3.8 26.11]
         vkCmdClearAttachments(r->cb, 1, &ca, 1, &cr); ST(clears_att, 1);
         return;
@@ -411,20 +527,39 @@ void vkn_rp_clear_ds(vkn_rp_rec *r, int depth_on, float depth, int stencil_on, u
     if (depth_on) { r->pend[DI] = 1; r->pv[DI].depthStencil.depth = depth; r->prect[DI] = rect; r->pfull[DI] = (uint8_t)full; }
     if (stencil_on) { r->pend_s = 1; r->pstencil = stencil & 0xff; r->psrect = rect; r->psfull = (uint8_t)full; }
 }
-int vkn_rp_inside(vkn_rp_rec *r, vkn_rp_info *info) {
+// [4.2 27.11] The open pass is going to touch rect (NULL = the whole target): a narrowed area that does not hold it grows (the pass ends
+// and reopens on the whole target, LOAD: what the first part stored is in memory, outside its area nothing was touched); what was
+// touched goes into the history. 0 = open, -1 = the reopen failed.
+static int touch(vkn_rp_rec *r, const VkRect2D *rect) {
+    const VkRect2D full = {{0, 0}, {r->info.w, r->info.h}};
+    const VkRect2D c = rect ? rc_fit(rect, r->info.w, r->info.h, 0) : full;
+    if (r->narrowed && !rc_inside(&c, &r->area)) {
+        if (r->pe_i >= 0) r->pe[r->pe_i].grew = 1;
+        end_pass(r, VKN_RP_WHY_GROW); ST(plan_grows, 1);
+        if (begin_pass(r, 0, 1)) return -1;
+    }
+    if (r->would_ok && !rc_inside(&c, &r->would)) { r->would_ok = 0; ST(plan_would_grow, 1); __atomic_sub_fetch(&g_st.model_would_saved, r->would_bytes, RLX); }
+    rc_union(&r->drawn, &r->drawn_any, &c);
+    return 0;
+}
+int vkn_rp_inside_rect(vkn_rp_rec *r, vkn_rp_info *info, const VkRect2D *rect) {
     if (!r) return -1;
-    if (!r->open && begin_pass(r, 0)) return -1;
+    if (!r->open) { r->q_rect = rect; const int bad = begin_pass(r, 0, 0); r->q_rect = NULL; if (bad) return -1; }
+    if (g_plan && touch(r, rect)) return -1;
     vkn_mprof_draw(r->ctx);   // [2.8]
     ST(draws_inside, 1);
     if (r->log_i >= 0 && (uint32_t)r->log_i < LOG_MAX) g_log[r->log_i].draws++;
     if (info) *info = r->info;
     return 0;
 }
-void vkn_rp_outside(vkn_rp_rec *r) {
+int vkn_rp_inside(vkn_rp_rec *r, vkn_rp_info *info) { return vkn_rp_inside_rect(r, info, NULL); }
+void vkn_rp_outside_why(vkn_rp_rec *r, int why) {
     if (!r || !r->cb) return;
-    if (r->open) { end_pass(r); ST(outside_ends, 1); }
+    if (why < 0 || why >= VKN_RP_WHY_N) why = VKN_RP_WHY_OTHER;
+    if (r->open) { end_pass(r, why); ST(outside_ends, 1); }
     if (any_pending(r)) { ST(clears_flushed_outside, 1); flush_pending(r); }
 }
+void vkn_rp_outside(vkn_rp_rec *r) { vkn_rp_outside_why(r, VKN_RP_WHY_OTHER); }
 
 void vkn_rp_caps(void) {
     const vkn_dev *d = vkn_device();

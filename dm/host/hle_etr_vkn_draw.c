@@ -1560,7 +1560,32 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     vkn_mprof_mark((uint32_t)i, VKN_MP_D_SETS);
     // 4. the pass, the pipeline (and the dynamic state), the binds
     c->opening = g;   // (a lazy begin names the pass by this draw's fragment key: etr_vkn_draw_pass_key)
-    const int no_pass = etr_vkn_rec_inside_pass(r);
+    // [4.2 27.11] what this draw can touch (the pass plan's render area is proven by it, vkn_rpass.h): its scissor (the scissor the
+    // draw is emitted with: inside the target, so inside the area too); DM_VK_NATIVE_PLAN_VP=1 also cuts it by the viewport for triangle
+    // topologies (a triangle is clipped to the viewport; points / lines / patches can reach past it), +1 texel - then the emitted scissor
+    // may exceed the render area (no Vulkan rule forbids it; the mock's validator flags it): off by default; neither set = the whole target
+    VkRect2D drect; const VkRect2D *dr = NULL;
+    if (vkn_rp_plan() && ((ever & 2) || ((ever & 1) && etr_vkn_pass_plan_vp()))) {
+        int64_t x0 = 0, y0 = 0, x1 = 1 << 16, y1 = 1 << 16; int have = 0;
+        if (ever & 2) { x0 = sc[0]; y0 = sc[1]; x1 = (int64_t)sc[0] + (sc[2] > 0 ? sc[2] : 0); y1 = (int64_t)sc[1] + (sc[3] > 0 ? sc[3] : 0); have = 1; }
+        if ((ever & 1) && etr_vkn_pass_plan_vp() && vp[2] > 0 && vp[3] > 0 && vp[2] < 65536.0f && vp[3] < 65536.0f && vp[0] > -65536.0f && vp[1] > -65536.0f && vp[0] < 65536.0f && vp[1] < 65536.0f &&
+            prim >= NVN_DRAW_PRIMITIVE_TRIANGLES && prim != NVN_DRAW_PRIMITIVE_LINES_ADJACENCY && prim != NVN_DRAW_PRIMITIVE_LINE_STRIP_ADJACENCY && prim != NVN_DRAW_PRIMITIVE_PATCHES) {
+            const int64_t vx0 = (int64_t)__builtin_floorf(vp[0]) - 1, vy0 = (int64_t)__builtin_floorf(vp[1]) - 1;
+            const int64_t vx1 = (int64_t)__builtin_ceilf(vp[0] + vp[2]) + 1, vy1 = (int64_t)__builtin_ceilf(vp[1] + vp[3]) + 1;
+            if (!have) { x0 = vx0; y0 = vy0; x1 = vx1; y1 = vy1; have = 1; }
+            else { if (vx0 > x0) x0 = vx0; if (vy0 > y0) y0 = vy0; if (vx1 < x1) x1 = vx1; if (vy1 < y1) y1 = vy1; }
+        }
+        if (have) {
+            if (x0 < 0) x0 = 0;
+            if (y0 < 0) y0 = 0;
+            if (x1 > 1 << 16) x1 = 1 << 16;
+            if (y1 > 1 << 16) y1 = 1 << 16;
+            if (x1 < x0) x1 = x0;
+            if (y1 < y0) y1 = y0;
+            drect.offset.x = (int32_t)x0; drect.offset.y = (int32_t)y0; drect.extent.width = (uint32_t)(x1 - x0); drect.extent.height = (uint32_t)(y1 - y0); dr = &drect;
+        }
+    }
+    const int no_pass = etr_vkn_rec_inside_pass_rect(r, dr);
     c->opening = NULL;
     if (no_pass) { drop(DR_PASS); return; }
     const vkn_rp_info *pi = etr_vkn_rec_pass(r);

@@ -80,6 +80,7 @@ uint64_t etr_vkn_frame_presents(void) __attribute__((weak));       // [3.5 26.11
 // indirect) - the VIS=2 check names a violating bracket by it; hle_etr_vkn_state.c: the pipeline word of the context's last draw
 void etr_vkn_draw_cur(int ctx, uint64_t *key, int *kind, uint32_t *count, int *indirect) __attribute__((weak));
 void etr_vkn_sort_flush(int ctx) __attribute__((weak));            // [3.8 26.11] hle_etr_vkn_sort.c: held draws go first (before anything recorded here)
+void etr_vkn_rec_outside_pass_why(etr_vkn_rec *r, int why) __attribute__((weak));   // [4.2 27.11] hle_etr_vkn_pass.c (a host test stubs the plain end only)
 
 // ---------------------------------------------------------------- switches, decision
 static int g_mode, g_inst, g_env_vis = -1, g_env_cpuq = -1, g_env_ts = -1, g_disp = 1, g_opsvis, g_check;
@@ -448,7 +449,7 @@ static void n_cond(NVNcommandBuffer *cb, NVNconditionalRenderMode m, NVNbufferAd
     // of +0. A non-zero +16 cannot be expressed with one predicate: draw (counted).
     if (*(const volatile uint64_t *)(uintptr_t)(a + 16)) { CNT(C_COND_PAIR); return; }
     if (vkn_vis_pending_at(c->v, b, off)) {   // reported in this very recording (the view pass): its result must land first
-        etr_vkn_rec_outside_pass(r);
+        if (etr_vkn_rec_outside_pass_why) etr_vkn_rec_outside_pass_why(r, VKN_RP_WHY_VIS); else etr_vkn_rec_outside_pass(r);   // [4.2] (the census names it)
         flush_now(c, etr_vkn_rec_ctx_index(r)); CNT(C_COND_FLUSH);
     }
     c->cu = CU_COND; c->cbuf = b; c->coff = off; c->cinv = inv; CNT(C_COND_A);

@@ -54,6 +54,8 @@ __attribute__((weak)) VkImageLayout vkn_rp_rest(const vkn_img *im) {
 }
 __attribute__((weak)) int vkn_rp_use(vkn_img *im) { return im && im->bound ? 0 : -1; }
 #endif
+// [4.2 27.11] (hle_etr_vkn_pass.c names the end for the census; without it: the plain end)
+__attribute__((weak)) void etr_vkn_rec_outside_pass_why(etr_vkn_rec *r, int why) { (void)why; etr_vkn_rec_outside_pass(r); }
 
 // ---------------------------------------------------------------- switches, state
 static int g_on, g_mode, g_bar = 1, g_check;
@@ -202,7 +204,7 @@ static void n_barrier(NVNcommandBuffer *c, int bits) {
     bh_note(bits);
     vkn_dep d;
     if (!etr_vkn_nvn_barrier_dep(bits, g_bar, &d)) { atomic_fetch_add_explicit(bits & 6 ? &c_bar_frag : &c_bar_none, 1, RLX); return; }
-    etr_vkn_rec_outside_pass(r);
+    etr_vkn_rec_outside_pass_why(r, VKN_RP_WHY_BARRIER);   // [4.2] (the census names the end)
     vkn_cmd_dep(cb, &d);
 }
 
@@ -248,7 +250,7 @@ static void dispatch(NVNcommandBuffer *c, int k, uint32_t x, uint32_t y, uint32_
     VkBuffer ib = VK_NULL_HANDLE; uint64_t ioff = 0;
     if (k == E_DISPI && (resolve(ind, 12, &ib, &ioff) || (ioff & 3))) { atomic_fetch_add_explicit(&c_unmapped, 1, RLX); atomic_fetch_add_explicit(&c_fail[k], 1, RLX); return; }
     if (k == E_DISP && (!x || !y || !z)) { atomic_fetch_add_explicit(&c_disp_zero, 1, RLX); return; }   // (an empty dispatch records nothing on NVN either)
-    etr_vkn_rec_outside_pass(r);
+    etr_vkn_rec_outside_pass_why(r, VKN_RP_WHY_DISPATCH);   // [4.2] (the census names the end)
     if (g_bar == 2) { const vkn_dep d = vkn_dep_full(); vkn_cmd_dep(cb, &d); atomic_fetch_add_explicit(&c_bar_full_disp, 1, RLX); }
     if (etr_vkn_vis_dispatch_begin && etr_vkn_vis_dispatch_begin(r)) return;   // [2.6] rendering disabled by the engine (SetRenderEnable(false))
     if (etr_vkn_comp_dispatch(cb, ci, s, etr_vkn_comp_of(s->cs_prog), x, y, z, ib, ioff)) atomic_fetch_add_explicit(&c_fail[k], 1, RLX);
@@ -267,7 +269,7 @@ static void n_clear_buffer(NVNcommandBuffer *c, NVNbufferAddress a, size_t n, ui
     piece pc[16]; int np = 0;   // [2.13] piece by piece (virtual pools)
     if ((n & 3) || pieces(a, n, pc, 16, &np)) { atomic_fetch_add_explicit(&c_fail[E_CLRBUF], 1, RLX); return; }
     for (int k = 0; k < np; k++) if ((pc[k].off & 3) || (pc[k].len & 3)) { atomic_fetch_add_explicit(&c_fail[E_CLRBUF], 1, RLX); return; }
-    etr_vkn_rec_outside_pass(r);
+    etr_vkn_rec_outside_pass_why(r, VKN_RP_WHY_COPY);   // [4.2] (the census names the end)
     for (int k = 0; k < np; k++) vkCmdFillBuffer(cb, pc[k].b, pc[k].off, pc[k].len, v);
     if (np > 1) atomic_fetch_add_explicit(&c_split, 1, RLX);
 }
@@ -278,7 +280,7 @@ static void n_copy_b2b(NVNcommandBuffer *c, NVNbufferAddress src, NVNbufferAddre
     if (!state_of(r, &ci, &cb) || !n) return;
     piece ps[16], pd[16]; int ns = 0, nd = 0;   // [2.13] both sides piece by piece (a virtual pool's range lies on several physical pools)
     if (pieces(src, n, ps, 16, &ns) || pieces(dst, n, pd, 16, &nd)) { atomic_fetch_add_explicit(&c_fail[E_COPY], 1, RLX); atomic_fetch_add_explicit(&c_copy_nobuf, 1, RLX); return; }
-    etr_vkn_rec_outside_pass(r);
+    etr_vkn_rec_outside_pass_why(r, VKN_RP_WHY_COPY);   // [4.2] (the census names the end)
     int i = 0, j = 0; uint64_t at = 0, regions = 0;
     while (at < n && i < ns && j < nd) {
         const uint64_t si = at - ps[i].at, di = at - pd[j].at, k1 = ps[i].len - si, k2 = pd[j].len - di, k = k1 < k2 ? k1 : k2;
@@ -295,7 +297,7 @@ void etr_vkn_ops_end_of_frame(etr_vkn_rec *r) {
     if (!g_on || !r) return;
     const VkCommandBuffer cb = etr_vkn_rec_cb(r); if (!cb) return;
     pthread_once(&g_dev_once, dev_init);
-    etr_vkn_rec_outside_pass(r);
+    etr_vkn_rec_outside_pass_why(r, VKN_RP_WHY_CLOSE);   // [4.2] (the census names the end)
     const vkn_dep d = vkn_dep_host(); vkn_cmd_dep(cb, &d);
     atomic_fetch_add_explicit(&c_eof, 1, RLX);
 }
@@ -303,7 +305,7 @@ static void n_wait_sync(NVNcommandBuffer *c, const NVNsync *s) {
     (void)s;
     etr_vkn_rec *r = rec_of(c, E_WAITSYNC); if (!r) return;
     int ci; VkCommandBuffer cb; if (!state_of(r, &ci, &cb)) return;
-    etr_vkn_rec_outside_pass(r);
+    etr_vkn_rec_outside_pass_why(r, VKN_RP_WHY_WAIT);   // [4.2] (the census names the end)
     const vkn_dep d = vkn_dep_full(); vkn_cmd_dep(cb, &d);
 }
 static void n_save_zcull(NVNcommandBuffer *c, NVNbufferAddress a, size_t n) { (void)c; (void)a; (void)n; atomic_fetch_add_explicit(&c_call[E_SAVEZ], 1, RLX); }

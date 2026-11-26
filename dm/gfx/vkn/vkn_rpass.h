@@ -17,7 +17,8 @@
 //     that no pass takes (the set changes, vkn_rp_outside, the recording closes) runs as vkCmdClearColorImage /
 //     vkCmdClearDepthStencilImage outside a pass; a partial one (the engine's scissor smaller than the target) as a pass of its own with
 //     vkCmdClearAttachments (counted "clear-only pass").
-//   - Load / store: LOAD unless CLEAR (the content is always defined: zero-filled or written); STORE always. Discards are package 4.2.
+//   - Load / store: LOAD unless CLEAR (the content is always defined: zero-filled or written); STORE always. Discards are package 4.2
+//     ([4.2 27.11]: not by prediction - see the plan block below; what 4.2 changes is the render area, exactly).
 //   - Dependencies of every pass: the external ones cover earlier attachment / transfer / shader writes and reads of its attachments
 //     and make its writes visible to every later stage (the engine's own barriers do the rest, package 2.5).
 //   - Framebuffers are made per pass begin and live with the recording (destroyed when the same ring slot begins again: the GPU is done
@@ -95,11 +96,39 @@ void vkn_rp_set_flush_hook(void (*fn)(uint32_t ctx));
 // the images that pass / clear wrote (the storage-aliasing copies of dm/host/hle_etr_vkn_alias.c record there). NULL = none.
 void vkn_rp_set_written_hook(void (*fn)(VkCommandBuffer cb, uint32_t ctx, vkn_img *const *imgs, uint32_t n));
 
+// ---- [4.2 27.11] the pass plan (DM_VK_NATIVE_PLAN; the game side sets it at install, the core's default is 0 = package 2.4 as it was) ----
+// The render area of a pass is the union of what its draws and clears can touch, not the whole target: a tile GPU loads and stores
+// only the area (Vulkan: the attachments outside the render area are left as they are), so a pass that draws into a few pages of a
+// 4096x2048 shadow atlas stops loading and storing all 16 MB of it twice. The area is PREDICTED from the same pass of the last
+// recordings (key: the target set + which time this recording begins it) and PROVEN at every draw / clear: a draw or clear that
+// reaches outside the area ends the pass and reopens it on the whole target (LOAD - what the first part stored is there), counted as
+// a grow; a key that grew twice in its last 16 begins keeps the whole target for its next 64. Exact on every GPU: nothing is
+// discarded, no load / store op changes; a pass with a folded full clear (loadOp CLEAR) always takes the whole target.
+//   0 = off (every pass on the whole target, byte for byte package 2.4);  1 = on (the default on every GPU class: on Turnip sysmem
+//   the area changes nothing but the bins / autotune input, on tile GPUs it is the load / store traffic);  2 = verify: the passes stay
+//   on the whole target (the picture = 0) while the prediction is checked against every draw (would-grow, would-save MB counted).
+// The draw's rectangle (vkn_rp_inside_rect, hle_etr_vkn_draw.c): the scissor it is emitted with (so the scissor lies inside the area);
+// DM_VK_NATIVE_PLAN_VP=1 (off) also cuts it by the viewport for triangle topologies (+1 texel). NULL = the whole target.
+enum { VKN_RP_PLAN_OFF = 0, VKN_RP_PLAN_ON = 1, VKN_RP_PLAN_VERIFY = 2 };
+void vkn_rp_plan_set(int mode);
+int vkn_rp_plan(void);
+int vkn_rp_inside_rect(vkn_rp_rec *r, vkn_rp_info *info, const VkRect2D *rect);   // = vkn_rp_inside, the draw touching rect only
+// Why a pass ended (the census names each end; a reopen of the same set is counted by why the previous pass ended).
+enum { VKN_RP_WHY_SET, VKN_RP_WHY_CLOSE, VKN_RP_WHY_BARRIER, VKN_RP_WHY_DISPATCH, VKN_RP_WHY_COPY, VKN_RP_WHY_VIS, VKN_RP_WHY_WAIT,
+       VKN_RP_WHY_OTHER, VKN_RP_WHY_GROW, VKN_RP_WHY_CLEARONLY, VKN_RP_WHY_N };
+extern const char *const vkn_rp_why_name[VKN_RP_WHY_N];
+void vkn_rp_outside_why(vkn_rp_rec *r, int why);   // = vkn_rp_outside, naming the outside call
+
 typedef struct vkn_rp_stats {
     uint64_t begins, ends, sets, reopen_same, clears_folded, clears_att, clears_img, clear_only_passes, clears_mask, clears_lost;
     uint64_t inits, zero_fills, no_targets, no_view, no_memory, size_mismatch, rp_made, rp_fail, fb_made, fb_fail, draws_inside, outside_ends;
     uint64_t clears_flushed_outside;
     uint64_t begins_ctx[32];
+    // [4.2 27.11] ends by why, reopens of the same set by why the previous pass ended; the plan; the tile-traffic model (bytes: texel
+    // bytes x the render area for every LOAD attachment and every STORE attachment, as vkn_mprof_pass_mb; full = on the whole target)
+    uint64_t ends_why[VKN_RP_WHY_N], reopen_why[VKN_RP_WHY_N];
+    uint64_t plan_narrowed, plan_grows, plan_backoff, plan_would, plan_would_grow, plan_clear_only_narrowed;
+    uint64_t model_load, model_store, model_full_load, model_full_store, model_would_saved;
 } vkn_rp_stats;
 void vkn_rp_stats_get(vkn_rp_stats *s);
 // [3.3 26.11] the warm-up (dm/host/hle_etr_vkn_warm.c): the formats / samples of a render pass this file made (rp, ncolor, color, depth,
@@ -109,7 +138,8 @@ int vkn_rp_desc(VkRenderPass rp, vkn_rp_info *out);
 VkRenderPass vkn_rp_compatible(const vkn_rp_info *in);
 // The pass log (DM_VK_NATIVE_PASSLOG >= 2): every pass begun while armed, in begin order. vkn_rp_log_arm(n) records the next n
 // begins; vkn_rp_log_take copies what was recorded (and disarms).
-typedef struct vkn_rp_log { uint32_t ctx, ncolor, w, h, loads, clears, draws; VkFormat color0, depth; uint64_t set; } vkn_rp_log;
+typedef struct vkn_rp_log { uint32_t ctx, ncolor, w, h, loads, clears, draws; VkFormat color0, depth; uint64_t set;
+                            VkRect2D area; uint32_t why, grow; } vkn_rp_log;   // [4.2] the render area, why it ended (VKN_RP_WHY_*), 1 = a grow reopen
 void vkn_rp_log_arm(uint32_t n);
 uint32_t vkn_rp_log_take(vkn_rp_log *out, uint32_t cap);
 
