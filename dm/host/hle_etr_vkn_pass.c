@@ -9,6 +9,9 @@
 // Switch DM_VK_NATIVE_PASSLOG (diagnostics, default 0): 1 = a census line every 10 s (pass begins a frame against the target of
 // package 4.2, clears folded / as commands / clear-only passes, reopens of the same targets inside a context, neighbouring contexts that
 // end and begin on the same targets, begins by context); k >= 2 = that, plus the whole list of passes of one frame every k seconds.
+// [4.2 27.11] Switch DM_VK_NATIVE_PLAN (vkn_rpass.h "the pass plan"): 1 default on every GPU class (exact: only the render area
+// changes, proven at every draw / clear), 0 = every pass on the whole target as package 2.4, 2 = verify (whole target, the prediction
+// checked against every draw). The census line names why passes end and why the same set reopens, and the tile-traffic model MB.
 #ifdef DM_GAME_ETERNAL
 #include "hle.h"
 #include <stdatomic.h>
@@ -26,7 +29,8 @@ enum { CTX_N = 13, PASS_TARGET = 15 };
 static const char *const k_ctx_name[CTX_N] = {"MAIN", "VIEW_MAIN", "MVP_CULLING", "STREAMING", "CLUSTER_SETUP_SHADOWS", "DEPTH_OCCLUSION",
                                               "CLUSTER_SETUP_TILES", "OPAQUE", "GPU_PARTICLE_SIMULATE", "LIGHTATLAS_FOG_DEFERRED", "EMISSIVE_BLEND",
                                               "POST_PROCESS_GUI", "END_FRAME"};
-static int g_log, g_on;
+static int g_log, g_on, g_plan_vp;
+int etr_vkn_pass_plan_vp(void) { return g_plan_vp; }   // [4.2] DM_VK_NATIVE_PLAN_VP
 static _Atomic uint64_t c_rt_other, c_rt_noimg, c_clear_other, c_cross_same, c_frames;
 int etr_vkn_pass_log_level(void) { return g_log; }
 
@@ -47,6 +51,8 @@ static vkn_rp_att att_of(const void *tex, const void *view) {
 // ---- the recorder interface (hle_etr_vkn_rec.h) ----
 void etr_vkn_rec_outside_pass(etr_vkn_rec *r) { if (r) vkn_rp_outside(etr_vkn_rec_rp(r)); }
 int etr_vkn_rec_inside_pass(etr_vkn_rec *r) { return r ? vkn_rp_inside(etr_vkn_rec_rp(r), NULL) : -1; }
+int etr_vkn_rec_inside_pass_rect(etr_vkn_rec *r, const VkRect2D *rect) { return r ? vkn_rp_inside_rect(etr_vkn_rec_rp(r), NULL, rect) : -1; }   // [4.2]
+void etr_vkn_rec_outside_pass_why(etr_vkn_rec *r, int why) { if (r) vkn_rp_outside_why(etr_vkn_rec_rp(r), why); }   // [4.2]
 const vkn_rp_info *etr_vkn_rec_pass(etr_vkn_rec *r) { return vkn_rp_open_info(etr_vkn_rec_rp(r)); }
 void etr_vkn_rec_scissor(etr_vkn_rec *r, int32_t x, int32_t y, int32_t w, int32_t h) {
     vkn_rp_rec *p = etr_vkn_rec_rp(r); if (!p) return;
@@ -84,11 +90,15 @@ int etr_vkn_pass_install(void) {
     if (g_on) return 0;
     const char *e = getenv("DM_VK_NATIVE_PASSLOG");
     g_log = e && *e ? atoi(e) : 0; if (g_log < 0) g_log = 0;
+    const char *pe = getenv("DM_VK_NATIVE_PLAN");   // [4.2 27.11] (1 on every GPU class: exact)
+    vkn_rp_plan_set(pe && *pe ? atoi(pe) : VKN_RP_PLAN_ON);
+    const char *pv = getenv("DM_VK_NATIVE_PLAN_VP"); g_plan_vp = pv && *pv ? atoi(pv) != 0 : 0;   // (0: the scissor alone bounds a draw)
     int bad = etr_vkn_native("nvnCommandBufferSetRenderTargets", (void *)n_setrt) | etr_vkn_native("nvnCommandBufferClearColor", (void *)n_clearc) |
               etr_vkn_native("nvnCommandBufferClearDepthStencil", (void *)n_cleards);
     g_on = 1;
     LOG("%s[vkn] passes (package 2.4): SetRenderTargets / ClearColor / ClearDepthStencil native; render pass objects, resting layouts, lazy begin, "
-        "clears folded into load ops; DM_VK_NATIVE_PASSLOG=%d%s", bad ? RED : "", g_log, g_log >= 2 ? " (+ the passes of one frame every k s)" : g_log ? " (census)" : " (off)");
+        "clears folded into load ops; DM_VK_NATIVE_PASSLOG=%d%s; [4.2] DM_VK_NATIVE_PLAN=%d (%s), _VP=%d", bad ? RED : "", g_log, g_log >= 2 ? " (+ the passes of one frame every k s)" : g_log ? " (census)" : " (off)",
+        vkn_rp_plan(), vkn_rp_plan() == VKN_RP_PLAN_ON ? "render area by what the draws touch, proven at every draw" : vkn_rp_plan() == VKN_RP_PLAN_VERIFY ? "verify: whole targets, the prediction checked" : "off: whole targets", g_plan_vp);
     return bad ? -1 : 0;
 }
 
@@ -115,8 +125,9 @@ void etr_vkn_pass_frame_end(uint64_t frame) {
         g_armed = 0; g_next_dump_ns = now + (uint64_t)g_log * 1000000000ull;
         LOG("[vkn] PASSLOG frame %llu: %u pass begins (target of package 4.2: <= %d; the PC build: 34)", (unsigned long long)frame, n, PASS_TARGET);
         for (uint32_t i = 0; i < n && i < 256; i++)
-            LOG("[vkn] PASSLOG   #%u %s: %u colour (first fmt %d) + depth fmt %d, %ux%u, LOAD mask %#x, CLEAR mask %#x (bit 8 = depth), %s%u", i, lg[i].ctx < CTX_N ? k_ctx_name[lg[i].ctx] : "?",
-                lg[i].ncolor, (int)lg[i].color0, (int)lg[i].depth, lg[i].w, lg[i].h, lg[i].loads, lg[i].clears, lg[i].draws == UINT32_MAX ? "clear-only" : "draws ", lg[i].draws == UINT32_MAX ? 0 : lg[i].draws);
+            LOG("[vkn] PASSLOG   #%u %s: %u colour (first fmt %d) + depth fmt %d, %ux%u, LOAD mask %#x, CLEAR mask %#x (bit 8 = depth), %s%u; area %d,%d %ux%u%s; ended by %s", i, lg[i].ctx < CTX_N ? k_ctx_name[lg[i].ctx] : "?",
+                lg[i].ncolor, (int)lg[i].color0, (int)lg[i].depth, lg[i].w, lg[i].h, lg[i].loads, lg[i].clears, lg[i].draws == UINT32_MAX ? "clear-only" : "draws ", lg[i].draws == UINT32_MAX ? 0 : lg[i].draws,
+                lg[i].area.offset.x, lg[i].area.offset.y, lg[i].area.extent.width, lg[i].area.extent.height, lg[i].grow ? " (grow reopen)" : "", lg[i].why < VKN_RP_WHY_N ? vkn_rp_why_name[lg[i].why] : "?");
     } else if (now >= g_next_dump_ns) { vkn_rp_log_arm(256); g_armed = 1; }
 }
 void etr_vkn_pass_census(void) {
@@ -139,6 +150,21 @@ void etr_vkn_pass_census(void) {
         (unsigned long long)(s.no_memory - p.no_memory), (unsigned long long)(s.size_mismatch - p.size_mismatch), (unsigned long long)(s.rp_fail - p.rp_fail),
         (unsigned long long)(s.fb_fail - p.fb_fail), (unsigned long long)s.rp_made, (s.fb_made - p.fb_made) / n, (unsigned long long)atomic_load(&c_rt_other),
         (unsigned long long)atomic_load(&c_rt_noimg), ctxs);
+    {   // [4.2 27.11] why passes end, why the same set reopens, the plan, the tile-traffic model (MB a frame)
+        char why[400], rew[400]; int a = 0, b = 0;
+        for (int i = 0; i < VKN_RP_WHY_N; i++) {
+            a += snprintf(why + a, sizeof why - (size_t)a, "%s%s %.1f", i ? ", " : "", vkn_rp_why_name[i], (s.ends_why[i] - p.ends_why[i]) / n);
+            b += snprintf(rew + b, sizeof rew - (size_t)b, "%s%s %.1f", i ? ", " : "", vkn_rp_why_name[i], (s.reopen_why[i] - p.reopen_why[i]) / n);
+        }
+        const double M = 1048576.0 * n;
+        LOG("[vkn] pass plan/10s [4.2]: DM_VK_NATIVE_PLAN=%d; ends by: %s; reopens of the same set after: %s; narrowed %.1f a frame (clear-only %.1f), grows %.1f, "
+            "backing off %.1f; =2: would narrow %.1f, would grow %.1f, would save %.1f MB; model MB a frame: load %.1f + store %.1f (on whole targets %.1f + %.1f, saved %.1f)",
+            vkn_rp_plan(), why, rew, (s.plan_narrowed - p.plan_narrowed) / n, (s.plan_clear_only_narrowed - p.plan_clear_only_narrowed) / n, (s.plan_grows - p.plan_grows) / n,
+            (s.plan_backoff - p.plan_backoff) / n, (s.plan_would - p.plan_would) / n, (s.plan_would_grow - p.plan_would_grow) / n, (double)(s.model_would_saved - p.model_would_saved) / M,
+            (double)(s.model_load - p.model_load) / M, (double)(s.model_store - p.model_store) / M, (double)(s.model_full_load - p.model_full_load) / M,
+            (double)(s.model_full_store - p.model_full_store) / M,
+            (double)((s.model_full_load - p.model_full_load) + (s.model_full_store - p.model_full_store) - (s.model_load - p.model_load) - (s.model_store - p.model_store)) / M);
+    }
     p = s; pf = f; pcross = cross;
 }
 #endif

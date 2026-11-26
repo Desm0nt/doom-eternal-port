@@ -21,6 +21,7 @@ typedef struct etr_vkn_rec etr_vkn_rec;
 etr_vkn_rec *etr_vkn_rec_cur(void *nvn_cmdbuf);
 VkCommandBuffer etr_vkn_rec_cb(etr_vkn_rec *r);
 void etr_vkn_rec_outside_pass(etr_vkn_rec *r);
+void etr_vkn_rec_outside_pass_why(etr_vkn_rec *r, int why);   // [4.2] the same, naming the outside call (VKN_RP_WHY_*: the census)
 int etr_vkn_rec_inside_pass(etr_vkn_rec *r);   // [2.4] 0 = the pass is open, -1 = drop
 int etr_vkn_rec_ctx_index(etr_vkn_rec *r);
 // [2.4] the resting layouts of package 2.4 (vkn_rpass.h; weak fallbacks in hle_etr_vkn_rec_ops.c with the same rule until it is merged):

@@ -27,6 +27,11 @@ void etr_vkn_rec_outside_pass(etr_vkn_rec *r);        // end an open render pass
 // [2.4 25.11] int instead of void (callers that ignore it compile unchanged): 0 = the pass of the current targets is open (begun now if
 // needed: lazy begin), -1 = the draw must be dropped.
 int  etr_vkn_rec_inside_pass(etr_vkn_rec *r);         // make sure the pass of the current targets is begun (lazy begin, 2.4)
+// [4.2 27.11] the same for a draw that touches only rect (framebuffer texels; NULL = the whole target): the pass plan's render area
+// (vkn_rpass.h) is proven by it; and the outside call naming why the pass ends (VKN_RP_WHY_*)
+int  etr_vkn_rec_inside_pass_rect(etr_vkn_rec *r, const VkRect2D *rect);
+void etr_vkn_rec_outside_pass_why(etr_vkn_rec *r, int why);
+int  etr_vkn_pass_plan_vp(void);   // DM_VK_NATIVE_PLAN_VP (0 default: a draw's rectangle is its scissor alone)
 int  etr_vkn_rec_ctx_index(etr_vkn_rec *r);           // 0..12, the game's context index
 
 // ---- additions of 2.1 / 2.4 (additive; B and C may ignore them) ----
