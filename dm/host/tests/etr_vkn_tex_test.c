@@ -23,6 +23,7 @@
 #include "../../gfx/nvn/nvn_obj.h"
 #include "../hle_etr_vkn.h"
 #include "../hle_etr_vkn_tex.h"
+#include "../hle_etr_vkn_fault.h"   // [С4/1 fast28]
 
 module_t g_mod[MAX_MOD]; int g_nmod;
 module_t *module_of(const void *p) {
@@ -154,7 +155,9 @@ static void run_on(void) {
     treg(tp, 0, obj[0], NULL); treg(tp, 1, obj[1], NULL); treg(tp, 2, obj[2], NULL); treg(tp, 4, obj[4], NULL);   // 4: lazy -> placeholder
     treg(tp, 1, obj[1], NULL);                                         // the same texture again
     treg(tp, 1, obj[5], NULL);                                         // number 1 reused while #12 lives
-    tfini(obj[0]); treg(tp, 0, obj[2], NULL);                          // number 0 reused after #11 was finalized
+    tfini(obj[0]);
+    CHECK(etr_vkn_fault_stat("fin_cleared") == 1);                     // [С4/1 fast28] FAULTCHECK bit 1: #11 left heap entry 0 (the placeholder there)
+    treg(tp, 0, obj[2], NULL);                                         // number 0 reused after #11 was finalized
     treg(tp, 150, obj[5], NULL);                                       // beyond the heap
     CHECK(g_treg == 8);
     vkn_heap_stats_get(&s); CHECK(s.imgs_live == 4); CHECK(s.views_live >= 3);

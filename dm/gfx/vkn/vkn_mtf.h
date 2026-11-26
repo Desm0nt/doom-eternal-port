@@ -96,7 +96,17 @@ typedef struct vkn_mtf_stats {
     uint64_t submits_by[VKN_MTF_C_N], gate_forced_by[VKN_MTF_C_N];   // [2.13]
     uint64_t marks, marks_full, marks_done, presents_rest;            // [2.13] marks recorded / refused (all used) / found done by vkn_mtf_mark_done; presents from rest
     uint64_t waits_by_mark;                                           // [2.13] waits that ended by the mark before the submit's fence
+    // [С4/1 fast28 26.11] submit results: failures by kind, the last failing VkResult, what the device-lost latch dropped
+    uint64_t submit_lost, submit_other, lost_submits_dropped, lost_presents_dropped; int32_t last_fail, lost;
 } vkn_mtf_stats;
+// [С4/1 fast28 26.11] The first failing vkQueueSubmit (or present) calls fn ONCE (under the queue state's mutex: fn must not call vkn_mtf;
+// it logs): the VkResult, the contexts whose buffers that submit carried (bit mask; 0 = a submit of no context: prologue / present),
+// what (0 submit, 1 present). lost_stop 1: after VK_ERROR_DEVICE_LOST nothing is submitted or presented any more (items count as done,
+// the present sleeps a frame) - no endless failing frames, one red line. Names: vkn_mtf_result_name.
+typedef void (*vkn_mtf_fail_fn)(int result, uint32_t ctx_mask, int what);
+void vkn_mtf_set_fail_hook(vkn_mtf_fail_fn fn, int lost_stop);
+int vkn_mtf_lost(void);
+const char *vkn_mtf_result_name(int r);
 void vkn_mtf_stats_get(vkn_mtf_stats *s);
 // Host tests: the order of the last submits (buffers per submit), and a way back to a fresh state.
 uint32_t vkn_mtf_last_submit(VkCommandBuffer *cbs, uint32_t cap);   // buffers of the newest vkQueueSubmit, prologue first

@@ -57,6 +57,7 @@ struct vkn_img {
     uint64_t need, align; uint32_t type_bits;      // memory requirements
     VkDeviceMemory mem; uint64_t mem_off; int32_t chunk; uint8_t bound, lazy_reason;
     uint32_t rp_state;                             // [2.4] vkn_rpass (atomic): 0 = no frame used it yet (UNDEFINED), [2.12] 1 = being put into the prologue, 2 = its init recorded there
+    uint8_t gpu_written;                           // [С4/1 fast28] (atomic) a render target / storage image of a recording: its storage no longer holds its texels
     // private
     struct vkn_view_ent *views; uint32_t nviews; uint64_t release_ns; vkn_img *next;
 };

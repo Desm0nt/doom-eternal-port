@@ -456,12 +456,15 @@ static int fill_one(const etr_tf_tex *t, int kind, unsigned level, unsigned laye
     return 1;
 }
 
+// [С4/1 fast28] hle_etr_vkn_fault.c: an image the GPU wrote is not refilled from its storage by a range signal / the census (weak: tests)
+int etr_vkn_fault_refill_refused(const vkn_img *im, int range_or_census) __attribute__((weak));
 int etr_vkn_texfill(const etr_tf_tex *t, int kind, unsigned level, unsigned layer0, unsigned nlayers) {
     if (g_level <= 0 || !t) return 0;
     etr_vkn_texfill_reap();
     vkn_img *im = t->img;
     if (!im || t->d.target == NVN_TEXTURE_TARGET_BUFFER) { atomic_fetch_add_explicit(&c_noimg, 1, RLX); return 0; }
     if (!im->bound) { atomic_fetch_add_explicit(&c_lazy, 1, RLX); return 0; }
+    if (etr_vkn_fault_refill_refused && etr_vkn_fault_refill_refused(im, kind == ETR_TF_RANGE || kind == ETR_TF_CENSUS)) return 0;   // [С4/1 fast28] FAULTCHECK bit 2
     if (t->d.samples > 1 || im->d.samples != VK_SAMPLE_COUNT_1_BIT) { atomic_fetch_add_explicit(&c_ms, 1, RLX); return 0; }
     if (t->sub == ETR_TF_SUB_ASTC || t->sub == ETR_TF_SUB_DEPTH || vkn_fmt_is_depth(t->vf) || !nvn_fmt_bpb(t->d.format, NULL, NULL) || !t->mem) { atomic_fetch_add_explicit(&c_fmt, 1, RLX); return 0; }
     if (level >= im->d.levels) { geom_skip(ETR_TF_GEOM_LEVEL, t, kind, level, layer0); return 0; }

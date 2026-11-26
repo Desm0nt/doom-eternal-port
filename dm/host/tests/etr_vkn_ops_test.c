@@ -29,6 +29,8 @@
 #include "../../gfx/vkn/vkn_sync.h"
 #include "../hle_etr_vkn.h"
 #include "../hle_etr_vkn_rec_ops.h"
+#include "../hle_etr_vkn_view.h"    // [С4/1 fast28]
+#include "../hle_etr_vkn_fault.h"
 
 static int g_checks, g_fails;
 #define CHECK(c) do { g_checks++; if (!(c)) { g_fails++; fprintf(stdout, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -105,6 +107,15 @@ int etr_vkn_tex_id_view(uint32_t id, VkImageView *v, VkImageUsageFlags *u, uint6
     return 0;
 }
 VkSampler etr_vkn_samp_id(uint32_t id) { return id == 2 ? g_smp : VK_NULL_HANDLE; }
+// [С4/1 fast28] hle_etr_vkn_tex.c's accessor with the registered description: id 5 = a 3D B10G11R11 volume (the froxels of fast28) under a
+// 2D registered view; the other ids as above (no description: the heap view). vkn_rpass's resting-layout door (not linked here): no-ops.
+static vkn_img *g_vol; static VkImageView g_vol_v; static vkn_view_desc g_vol_reg;
+int etr_vkn_tex_id_view_desc(uint32_t id, VkImageView *v, VkImageUsageFlags *u, uint64_t *gen, vkn_img **img, vkn_view_desc *reg) {
+    if (id == 5 && g_vol) { *v = g_vol_v; *u = g_vol->d.usage; *gen = 9; *img = g_vol; *reg = g_vol_reg; return 2; }
+    return etr_vkn_tex_id_view(id, v, u, gen, img);
+}
+int vkn_rp_use(vkn_img *im) { (void)im; return 0; }
+VkImageLayout vkn_rp_rest(const vkn_img *im) { (void)im; return VK_IMAGE_LAYOUT_GENERAL; }
 void *etr_vkn_tex_heap_any(void) { return g_th; }
 void *etr_vkn_samp_heap_any(void) { return g_sh; }
 static void make_images(void) {
@@ -148,7 +159,7 @@ static uint64_t write_bundle(const uint8_t *control, uint32_t stage, const xb *b
     fwrite(spv, 4, nw, f); fclose(f);
     return strtoull(key, NULL, 16);
 }
-static uint32_t g_spv[64]; static uint32_t g_nspv;
+static uint32_t g_spv[128]; static uint32_t g_nspv;   // [С4/1 fast28] 128: bundle 6 carries image types
 static void spv_with(const uint32_t (*dec)[2], int n) {   // header + OpDecorate %id Binding / DescriptorSet 0 for each (id, binding)
     g_nspv = 0; const uint32_t hdr[5] = {0x07230203u, 0x10000, 0, 200, 0}; memcpy(g_spv, hdr, sizeof hdr); g_nspv = 5;
     for (int i = 0; i < n; i++) {
@@ -156,8 +167,8 @@ static void spv_with(const uint32_t (*dec)[2], int n) {   // header + OpDecorate
         memcpy(g_spv + g_nspv, a, 16); g_nspv += 4; memcpy(g_spv + g_nspv, s, 16); g_nspv += 4;
     }
 }
-static uint8_t g_ctrl[6][0x880];
-static uint8_t g_prog[6][112] __attribute__((aligned(16)));
+static uint8_t g_ctrl[7][0x880];
+static uint8_t g_prog[7][112] __attribute__((aligned(16)));
 typedef uint8_t (*fn_pset)(void *, int, const NVNshaderData *);
 static int g_hle_pset;
 static uint8_t hle_pset(void *p, int n, const NVNshaderData *sd) { (void)p; (void)n; (void)sd; g_hle_pset++; return 1; }
@@ -165,13 +176,13 @@ static void set_shaders(int i, int n) {
     reg *r = find("nvnProgramSetShaders"); CHECK(r && r->wrap);
     if (!r || !r->wrap) return;
     *r->old = (void *)hle_pset;
-    NVNshaderData sd[2]; memset(sd, 0, sizeof sd); sd[0].control = g_ctrl[i]; sd[1].control = g_ctrl[(i + 1) % 6];
+    NVNshaderData sd[2]; memset(sd, 0, sizeof sd); sd[0].control = g_ctrl[i]; sd[1].control = g_ctrl[(i + 1) % 7];
     CHECK(((fn_pset)r->wrap)(g_prog[i], n, sd) == 1);
 }
 // bundle 0: the compute program of the dispatch test; 1: with the two bindless pool arrays; 2: a vertex shader alone; 3: an unsupported source;
 // 4: no bundle at all; 5: a driver-0 block
 static void bundles(void) {
-    for (int i = 0; i < 6; i++) memset(g_ctrl[i], 0x30 + i, sizeof g_ctrl[i]);
+    for (int i = 0; i < 7; i++) memset(g_ctrl[i], 0x30 + i, sizeof g_ctrl[i]);
     const xb b0[] = {
         {5, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, 1392, 1, ~0u, ~0u, 0},                          // support
         {11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, 0, 11, 3u << 16 | 4, ~0u, 0},                  // SSBO: words 4 / 5 of slot 0, size word 6
@@ -193,6 +204,14 @@ static void bundles(void) {
     write_bundle(g_ctrl[3], 5, b3, 1, 0, g_spv, g_nspv);
     const xb b5[] = {{143, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, 65536, 5, 0, ~0u, 0}};
     write_bundle(g_ctrl[5], 5, b5, 1, 0, g_spv, g_nspv);
+    // [С4/1 fast28] bundle 6: 4b251970f0dd0f51's shape - storage images of a 3D volume, R32ui declared (47) and formatless (35); an SSBO
+    const xb b6[] = {{11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, 0, 11, 3u << 16 | 24, ~0u, 0}, {35, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, 0, 10, 3u << 16 | 15, ~0u, 0x80000201u},
+                     {47, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, 0, 10, 3u << 16 | 14, ~0u, 0x80010200u}};
+    spv_with((const uint32_t[][2]){{60, 47}, {65, 35}, {41, 11}}, 3);
+    const uint32_t ty[] = {4u << 16 | 21, 61, 32, 0,  9u << 16 | 25, 62, 61, 2, 0, 0, 0, 2, 33,  9u << 16 | 25, 66, 61, 2, 0, 0, 0, 2, 0,
+                           4u << 16 | 32, 63, 0, 62,  4u << 16 | 32, 67, 0, 66,  4u << 16 | 59, 63, 60, 0,  4u << 16 | 59, 67, 65, 0};
+    memcpy(g_spv + g_nspv, ty, sizeof ty); g_nspv += sizeof ty / 4;
+    write_bundle(g_ctrl[6], 5, b6, 3, 0, g_spv, g_nspv);
 }
 
 // ---------------------------------------------------------------- the game's calls (through what the package registered)
@@ -288,11 +307,11 @@ static void test_native(void) {
     int nat = 0; for (int i = 0; i < g_nreg; i++) nat += g_reg[i].fn != NULL;
     CHECK_EQ(nat, 13); CHECK(!find("nvnCommandBufferReportCounter"));   // [2.6 26.11] the visibility / timestamp entries: package 2.6 (DM_VK_NATIVE_OPS_VIS=1 is read there) CHECK(find("nvnProgramSetShaders") && find("nvnProgramSetShaders")->wrap);
     // programs: SetShaders queues the bundles; the worker builds the compute ones
-    for (int i = 0; i < 6; i++) set_shaders(i, 1);
+    for (int i = 0; i < 7; i++) set_shaders(i, 1);
     uint8_t gfx[112]; { reg *r = find("nvnProgramSetShaders"); NVNshaderData sd[2]; memset(sd, 0, sizeof sd); sd[0].control = g_ctrl[0]; sd[1].control = g_ctrl[1]; ((fn_pset)r->wrap)(gfx, 2, sd); }
-    CHECK_EQ(g_hle_pset, 7);
+    CHECK_EQ(g_hle_pset, 8);
     etr_vkn_comp_drain();
-    CHECK_EQ(etr_vkn_comp_stat("ready"), 3);         // 0, 1 (pools moved), 5 (driver0)
+    CHECK_EQ(etr_vkn_comp_stat("ready"), 4);         // 0, 1 (pools moved), 5 (driver0), [С4/1 fast28] 6 (storage volume)
     CHECK_EQ(etr_vkn_comp_stat("notcs"), 1);         // the vertex shader alone
     CHECK_EQ(etr_vkn_comp_stat("bad_source"), 1);    // source 3
     CHECK_EQ(etr_vkn_comp_stat("bad_missing"), 1);   // bundle 4 is not on disk
@@ -390,6 +409,35 @@ static void test_native(void) {
     NAT("nvnCommandBufferDispatchCompute", f_disp)(c2, 1, 1, 1);
     CHECK_EQ(count_ops(cb2, MK_E_DISPATCH), 1); CHECK_EQ(etr_vkn_comp_stat("zero_ubo"), z0 + 1); CHECK_EQ(etr_vkn_comp_stat("ssbo_none"), 1);
     CHECK(etr_vkn_ops_state(2)->ub[5][0].addr == A(0x1000) && etr_vkn_ops_state(8)->ub[5][0].addr == 0);
+    {   // [С4/1 fast28] DM_VK_NATIVE_ZEROSINK: the SSBO without an address is NOT the zero block the zero UBO (binding 23) reads
+        const mk_ev *zb = last_op(cb2, MK_E_BIND_SETS);
+        const mk_dw *s11 = zb ? mk_set_dw((VkDescriptorSet)(uintptr_t)zb->a[1], 11, 0) : NULL, *u23 = zb ? mk_set_dw((VkDescriptorSet)(uintptr_t)zb->a[1], 23, 0) : NULL;
+        const uint64_t o11 = s11 ? s11->off + (zb->n > 0 ? zb->dyn[0] : 0) : 0, o23 = u23 ? u23->off + (zb->n > 1 ? zb->dyn[1] : 0) : 0;
+        CHECK(s11 && u23 && (s11->buf != u23->buf || o11 != o23)); CHECK_EQ(etr_vkn_fault_stat("sink_comp"), 1);
+    }
+    {   // [С4/1 fast28] storage images of a 3D volume (B10G11R11, registered with a 2D view): R32ui declared -> an R32_UINT 3D view; formatless -> its own format, 3D
+        vkn_img_desc vd; memset(&vd, 0, sizeof vd); vd.type = VK_IMAGE_TYPE_3D; vd.format = VK_FORMAT_B10G11R11_UFLOAT_PACK32; vd.w = 16; vd.h = 8; vd.d = 4; vd.layers = 1; vd.levels = 1;
+        vd.samples = VK_SAMPLE_COUNT_1_BIT; vd.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT; vd.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        g_vol = vkn_img_create(&vd, 77, NULL); CHECK(g_vol && vkn_img_bind(g_vol));
+        memset(&g_vol_reg, 0, sizeof g_vol_reg); g_vol_reg.type = VK_IMAGE_VIEW_TYPE_3D; g_vol_reg.format = vd.format; g_vol_reg.levels = 1; g_vol_reg.layers = 1; g_vol_reg.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+        g_vol_v = vkn_img_view(g_vol, &g_vol_reg); CHECK(g_vol_v != VK_NULL_HANDLE);
+        g_vol_reg.type = VK_IMAGE_VIEW_TYPE_2D;   // (what the engine registered: another target)
+        { const VkImageMemoryBarrier vb = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+              .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = g_vol->img, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+          vkCmdPipelineBarrier(cb2, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &vb); }
+        uint32_t *w = (uint32_t *)(g_mem + 0x1800); memset(w, 0, 0x100); w[14] = 5; w[15] = 5;
+        const NVNbufferRange ub2 = {A(0x1800), 0x100};
+        NAT("nvnCommandBufferBindUniformBuffers", f_ubos)(c2, 5, 0, 1, &ub2);
+        NAT("nvnCommandBufferBindProgram", f_prog)(c2, g_prog[6], NVN_SHADER_STAGE_COMPUTE_BIT);
+        NAT("nvnCommandBufferDispatchCompute", f_disp)(c2, 2, 2, 1);
+        CHECK_EQ(count_ops(cb2, MK_E_DISPATCH), 2);
+        const mk_ev *vb6 = last_op(cb2, MK_E_BIND_SETS);
+        const mk_dw *d47 = vb6 ? mk_set_dw((VkDescriptorSet)(uintptr_t)vb6->a[1], 47, 0) : NULL, *d35 = vb6 ? mk_set_dw((VkDescriptorSet)(uintptr_t)vb6->a[1], 35, 0) : NULL;
+        const mk_obj *v47 = d47 ? mk_obj_of(MK_H(d47->view)) : NULL, *v35 = d35 ? mk_obj_of(MK_H(d35->view)) : NULL;
+        CHECK(v47 && v47->vci.format == VK_FORMAT_R32_UINT && v47->vci.viewType == VK_IMAGE_VIEW_TYPE_3D && v47->vci.image == g_vol->img && d47->layout == VK_IMAGE_LAYOUT_GENERAL);
+        CHECK(v35 && v35->vci.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && v35->vci.viewType == VK_IMAGE_VIEW_TYPE_3D);
+        CHECK(g_vol->gpu_written); CHECK_EQ(etr_vkn_view_stat("exact"), 1); CHECK_EQ(etr_vkn_view_stat("force3d"), 2);
+    }
     // the bindless program: the heap sets at 1 and 2 ([2.3 26.11] the shared mock models sets 0..3 now: no complaint)
     //  (on a scratch recording of context 8 that is never submitted)
     const int e0 = mk_errors;

@@ -249,7 +249,9 @@ static int begin_pass(vkn_rp_rec *r, int clear_only) {
         const vkn_rp_att *a = dep ? &r->d : &r->c[i];
         if (!a->img) continue;
         vkn_img *im = a->img;
+        if (im->d.type == VK_IMAGE_TYPE_3D) { ST(no_view, 1); return -1; }   // [С4/1 fast28] a 2D view of a 3D image needs 2D_ARRAY_COMPATIBLE (ours have none): never an invalid view (the old path: fatal)
         if (vkn_rp_use(im)) return -1;
+        if (!__atomic_load_n(&im->gpu_written, __ATOMIC_RELAXED)) __atomic_store_n(&im->gpu_written, 1, __ATOMIC_RELAXED);   // [С4/1 fast28] a target: its storage no longer holds its texels
         uint32_t x, y; att_dims(a, &x, &y);
         if (x != w || y != h) ST(size_mismatch, 1);
         if (samples < 0) samples = im->d.samples; else if (samples != (int)im->d.samples) { ST(size_mismatch, 1); return -1; }
