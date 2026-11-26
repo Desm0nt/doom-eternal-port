@@ -172,10 +172,13 @@ static void set4(void *fn, void *c, int x, int y, int w, int h) { ((void (*)(NVN
 static void bind_cs(void *c, const void *p) { ((void (*)(NVNcommandBuffer *, const NVNprogram *, int))i_prog)(c, p, NVN_SHADER_STAGE_COMPUTE_BIT); }
 static void dispatch(void *c, int x, int y, int z) { ((void (*)(NVNcommandBuffer *, int, int, int))i_disp)(c, x, y, z); }
 
+static int g_fwd;   // [3.15 26.11] fake_main writes the fwd_direct words at RB_DrawModelSurfaces' six sites
 static void fake_main(void) {
     B = mmap(NULL, IMG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     module_t *m = &g_mod[g_nmod++]; memset(m, 0, sizeof *m); strcpy(m->name, "main"); m->base = B; m->size = IMG; m->text_end = TEXT_END;
     for (int k = 0; k < 5; k++) memcpy(B + k_at[k], k_words[k], 16);
+    if (g_fwd) { static const uint32_t site[6] = {0x334d394, 0x334d7f4, 0x334db28, 0x334ddf8, 0x334e0f4, 0x334e5b8};   // [3.15] bl RB_DrawElements_B
+        for (int k = 0; k < 6; k++) { const uint32_t w = 0x94000000u | (uint32_t)(((int64_t)0x328b0d0 - (int64_t)site[k]) / 4 & 0x03ffffff); memcpy(B + site[k], &w, 4); } }
     for (int i = 0; i < CTX_N; i++) { g_ctx[i] = calloc(1, 0x998); *(uint64_t *)(B + CTX_GLOBALS + 8 * i) = (uint64_t)(uintptr_t)g_ctx[i]; }
     mk_validate_on = 1; mk_fence_hold = 1;
 }
@@ -214,7 +217,7 @@ static void spv_with(const uint32_t (*dec)[2], int n) {   // header + OpDecorate
         memcpy(g_spv + g_nspv, a, 16); g_nspv += 4; memcpy(g_spv + g_nspv, s, 16); g_nspv += 4;
     }
 }
-enum { NCTRL = 9 };   // [3.7] 7 / 8: the push-constant program
+enum { NCTRL = 12 };   // [3.7] 7 / 8: the push-constant program; [3.15] 9 / 10 / 11: the culling-GS pre-pass
 static uint8_t g_ctrl[NCTRL][0x880];
 static uint8_t g_prog[5][0x2c10] __attribute__((aligned(16)));   // NVNprogram objects (A: VS+FS, B: VS only, C: 3D pool, D: no bundle, E: compute)
 static void bundles(void) {
@@ -995,6 +998,69 @@ static int run(void (*fn)(void), const char *name, char *buf, size_t n) {
     return r;
 }
 #define HAS(s) do { const int h_ = strstr(out, s) != NULL; CHECK(h_); if (!h_) printf("  missing: %s\n", s); } while (0)
+// ---- [3.15 26.11] the pre-pass without the culling geometry stage ----
+#include "etr_vkn_tricull_synth.inc"
+#include "../hle_etr_vkn_tricull.h"
+static uint8_t g_progG[2][0x2c10] __attribute__((aligned(16)));   // VS + GS (prezdraw), VS + GS + FS (prezdrawalpha)
+static void gs_setup(int fwd, const char *mode) {
+    g_fwd = fwd; if (mode) setenv("DM_VK_NATIVE_TRICULL", mode, 1); else unsetenv("DM_VK_NATIVE_TRICULL");
+    setup(NULL);
+    const uint32_t in0 = 0;
+    write_bundle(g_ctrl[9], 0, NULL, 0, 0, &in0, 1, k_vs_vert_O0, sizeof k_vs_vert_O0 / 4);
+    const xb gb[] = {{21, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, 65536, 2, 1, ~0u, 0}};   // its block (gp_c4, uniform slot 1)
+    write_bundle(g_ctrl[10], 3, gb, 1, 0, NULL, 0, k_gs_pass_geom_O0, sizeof k_gs_pass_geom_O0 / 4);
+    write_bundle(g_ctrl[11], 4, NULL, 0, 0, NULL, 0, k_fs_ok_frag_O0, sizeof k_fs_ok_frag_O0 / 4);
+    const uint8_t *a[2] = {g_ctrl[9], g_ctrl[10]}, *b[3] = {g_ctrl[9], g_ctrl[10], g_ctrl[11]};
+    set_shaders(g_progG[0], 2, a); set_shaders(g_progG[1], 3, b); etr_vkn_draw_drain();
+}
+static void gs_frame(int slot) {   // DEPTH_OCCLUSION: one draw of each program
+    for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][slot], UINT64_MAX); begin(cbuf(c, slot)); }
+    void *c5 = cbuf(5, slot); g_cb5 = etr_vkn_rec_cb(etr_vkn_rec_cur(c5));
+    engine_cache(5, NULL, &g_tex[CTX_N], 0x4000); setrt(c5, NULL, &g_tex[CTX_N]);
+    const NVNbufferRange v0 = {A(0x2000), 64 * 16}; bind_vbs(c5, 0, 1, &v0);
+    bind_prog(c5, g_progG[0]); draw_el(c5, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000));
+    bind_prog(c5, g_progG[1]); draw_el(c5, NVN_INDEX_TYPE_UNSIGNED_SHORT, 3, A(0x3000));
+    for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, slot))); qfence(&g_slot_sync[c][slot]); }
+    qfence(&g_frame_sync[slot]); flush(); swait(&g_frame_sync[slot], UINT64_MAX);
+}
+static void gs_pipes(VkShaderStageFlagBits want1, VkShaderStageFlagBits want2) {   // the stages of the two pre-pass pipelines bound (the mock keeps 2)
+    mk_ev p0, p1; CHECK(nth_op(g_cb5, MK_E_BIND_PIPE, 0, &p0) && nth_op(g_cb5, MK_E_BIND_PIPE, 1, &p1));
+    mk_obj *o0 = mk_obj_of(p0.a[0]), *o1 = mk_obj_of(p1.a[0]);
+    CHECK(o0 && o1);
+    if (!o0 || !o1) return;
+    CHECK_EQ(o0->gp.stage[0], VK_SHADER_STAGE_VERTEX_BIT); CHECK_EQ(o1->gp.stage[0], VK_SHADER_STAGE_VERTEX_BIT);
+    if (want1) { CHECK_EQ(o0->gp.nst, 2); CHECK_EQ(o0->gp.stage[1], want1); } else CHECK_EQ(o0->gp.nst, 1);
+    CHECK_EQ(o1->gp.nst, 2); CHECK_EQ(o1->gp.stage[1], want2);
+}
+static void run_gsdrop(void) {   // =1 (default) with fwd_direct: both programs lose the geometry stage (the alpha one keeps VS + FS)
+    gs_setup(1, NULL);
+    CHECK_EQ(etr_vkn_tricull_mode(), 1); CHECK_EQ(etr_vkn_tricull_stat("drop"), 2); CHECK_EQ(etr_vkn_tricull_stat("bindings"), 2);   // (the stage's block left the set layouts)
+    g_since = mk_seq; gs_frame(0);
+    CHECK_EQ(count_ops(g_cb5, MK_E_DRAW_IDX), 2);
+    gs_pipes(0, VK_SHADER_STAGE_FRAGMENT_BIT);
+    CHECK_EQ(etr_vkn_tricull_stat("draws_drop"), 2); CHECK_EQ(etr_vkn_tricull_stat("idx_drop"), 9); CHECK_EQ(etr_vkn_tricull_stat("draws_keep"), 0);
+    g_since = mk_seq; gs_frame(1); CHECK_EQ(count_ops(g_cb5, MK_E_DRAW_IDX), 2);
+    etr_vkn_draw_census();
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+static void run_gskeep(void) {   // no fwd_direct in the image: the records are read, the stage stays
+    gs_setup(0, NULL);
+    CHECK_EQ(etr_vkn_tricull_stat("drop"), 0); CHECK_EQ(etr_vkn_tricull_stat("k_records"), 2); CHECK_EQ(etr_vkn_tricull_stat("bindings"), 0);
+    g_since = mk_seq; gs_frame(0);
+    gs_pipes(VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_GEOMETRY_BIT);
+    CHECK_EQ(etr_vkn_tricull_stat("draws_keep"), 2);
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+static void run_gs0(void) {   // DM_VK_NATIVE_TRICULL=0: as fast32
+    gs_setup(1, "0");
+    CHECK_EQ(etr_vkn_tricull_stat("k_mode"), 2);
+    g_since = mk_seq; gs_frame(0);
+    gs_pipes(VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_GEOMETRY_BIT);
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     static char out[1 << 21];
@@ -1036,6 +1102,11 @@ int main(void) {
     CHECK(run(run_oldoff_mode0, "run_oldoff_mode0", out, sizeof out) == 0); CHECK(!strstr(out, "old layers off"));
     CHECK(run(run_sort, "run_sort", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);   // [3.6 / 3.8 26.11]
     HAS("[vkn] sort (packages 3.6 / 3.8): DM_VK_NATIVE_SORT=1 = exact draws sorted by pipeline"); HAS("[vkn] sort/10s [3.6 / 3.8] (SORT=1, PREMERGE=1)");
+    CHECK(run(run_gsdrop, "run_gsdrop", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);   // [3.15 26.11]
+    HAS("[vkn] tricull [3.15]: DM_VK_NATIVE_TRICULL=1 = the pass-through geometry stage left out"); HAS("are dead - nobody reads them");
+    HAS("programs with a geometry stage: dropped 2, kept 0"); HAS("since start without 4 (indirect 0), with 0");
+    CHECK(run(run_gskeep, "run_gskeep", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("unknown (another build): the geometry stage stays");
+    CHECK(run(run_gs0, "run_gs0", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("DM_VK_NATIVE_TRICULL=0 = every stage in the pipeline (fast32)");
     (void)count;
     if (g_fails) { printf("etr_vkn_draw_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
     printf("etr_vkn_draw_test: %d checks passed\n", g_checks);
