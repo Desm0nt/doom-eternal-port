@@ -19,6 +19,7 @@ static int g_argc = -1;
 static void add(const char *s) { if (g_argc < 127) g_argv[g_argc++] = strdup(s); }
 
 #ifdef DM_GAME_ETERNAL
+#include "hle_etr_vkn_tick.h"   // [ETERNAL route B, owner 26.11] etr_vkn_tick_range: the adaptive tick range at DM_VK_NATIVE=1 uncapped
 // [ETERNAL ui2] Which 3D scale the game renders at. Inputs: the gear menu's scale (DM_DOOM_RES, 0.67..0.85; unset = 100%), its DRS checkbox
 // (DM_DOOM_DRS=1), and the developer overrides in dm/env: DM_ETERNAL_RES=<0.25..1> (a fixed scale) and DM_ETERNAL_DRS=0/1.
 //   DRS: DM_ETERNAL_DRS when set, else the checkbox.
@@ -127,11 +128,13 @@ static void build(void) {
     // would run up to 2x fast (DOOM: 1.5-2x at 45-60 fps). MaxHz 60 + ImmediateMode (game frame = measured render frame time) keeps
     // real time up to our 60 fps cap; MinHz stays Eternal's 15 (below 15 fps the game slows down as on the Switch).
     // DM_ETERNAL_ADAPTIVE_TICK=0 keeps the game's values; DM_ETERNAL_TICK_MIN / DM_ETERNAL_TICK_MAX set the range.
+    // [ETERNAL route B, owner 26.11: no frame cap, game speed by real time] DM_VK_NATIVE=1 runs uncapped (DM_VK_NATIVE_PACE=0): MaxHz 1000,
+    // the PC build's value, so one game frame lasts as long as its render frame at any frame rate (MaxHz 60 ran the game 1.25-2x fast at
+    // 75-120 fps, fast28); hle_etr_vkn_tick.c etr_vkn_tick_range has the rule and the evidence. =0 / =2 keep 15..60 (clamp 240) exactly.
     { const char *adt = getenv("DM_ETERNAL_ADAPTIVE_TICK");
       if (!(adt && *adt == '0')) {
-          const char *mn = getenv("DM_ETERNAL_TICK_MIN"), *mx = getenv("DM_ETERNAL_TICK_MAX");
-          int lo = mn && *mn ? atoi(mn) : 15, hi = mx && *mx ? atoi(mx) : 60;
-          if (lo < 10) lo = 10; if (hi > 240) hi = 240; if (hi < lo) hi = lo;
+          int lo, hi; etr_vkn_tick_range(getenv("DM_VK_NATIVE"), getenv("DM_VK_NATIVE_PACE"), getenv("DM_VK_NATIVE_REALTIME"),
+                                         getenv("DM_ETERNAL_TICK_MIN"), getenv("DM_ETERNAL_TICK_MAX"), &lo, &hi);
           static char vl[16], vh[16]; snprintf(vl, sizeof vl, "%d", lo); snprintf(vh, sizeof vh, "%d", hi);
           add("+set"); add("com_fixedTic"); add("1"); add("+set"); add("com_adaptiveTick"); add("1");
           add("+set"); add("com_adaptiveTickImmediateMode"); add("1");

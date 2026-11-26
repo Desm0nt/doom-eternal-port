@@ -23,8 +23,10 @@
 //             has it for both, else the CPU time at vkQueuePresentKHR's return) and the GPU time of the newest completed frame
 //             (vkn_mprof_gpu_last: the overlay's GPU column).
 // Switches (read once at install):
-//   DM_VK_NATIVE_PACE         1 (default): paced as the HLE; 0 = unpaced (fast28: as fast as the swapchain takes frames, to measure GPU
-//                             headroom); the statistics are fed either way
+//   DM_VK_NATIVE_PACE         0 (default since the owner's decision 26.11: no frame cap, the game's speed by real time, hle_etr_vkn_tick.c):
+//                             uncapped - no acquire sleep, no period, no adaptive tier (dm_nvn_pace_period is never called); the on-screen
+//                             counter, perf.txt and dm_perf_present still get the presented intervals of our real presents.
+//                             1 = paced as the HLE (an experiment: the Switch window, 60 / the adaptive tier)
 //   DM_VK_NATIVE_PACE_MAX_MS  250: the longest acquire wait (a slot further ahead is a jump of the clock or the period: clamped, red)
 // Census (10 s, "[vkn] pace/10s"): presents (a second), paced sleeps (count, ms), the period, misses (presents later than their slot;
 // resyncs = a period or more late: the cadence restarts), clamps, the source of the presented intervals, the presenter's late count.
@@ -50,7 +52,7 @@ extern void dm_vk_presented_counts(uint64_t *count, uint64_t *disp) __attribute_
 extern uint64_t dm_present_late_count(void) __attribute__((weak));
 extern uint64_t vkn_mprof_gpu_last(double *ms) __attribute__((weak));
 
-static int g_level = 1, g_inst, g_have;
+static int g_level = 0, g_inst, g_have;   // [owner 26.11] default 0: uncapped
 static uint64_t g_max_ns = 250000000ull;
 static etr_vkn_pace_ops g_test;   // host tests
 static _Atomic uint64_t c_acq, c_sleeps, c_sleep_ns, c_clamps, c_pres, c_paced, c_miss, c_resync, c_feeds, c_iv_disp, c_iv_cpu, c_iv_none, c_gpu, g_period;
@@ -69,13 +71,13 @@ static uint64_t mono_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONI
 static int env_int(const char *n, int d) { const char *e = getenv(n); return e && *e ? atoi(e) : d; }
 int etr_vkn_pace_install(void) {
     const char *e = getenv("DM_VK_NATIVE_PACE");
-    g_level = !e || !*e ? 1 : !strcmp(e, "0") ? 0 : !strcmp(e, "1") ? 1 : -1;
-    if (g_level < 0) { LOG(RED "[vkn] DM_VK_NATIVE_PACE=%s: not 0 / 1, using 1", e); g_level = 1; }
+    g_level = !e || !*e ? 0 : !strcmp(e, "0") ? 0 : !strcmp(e, "1") ? 1 : -1;   // [owner 26.11: no frame cap] default 0
+    if (g_level < 0) { LOG(RED "[vkn] DM_VK_NATIVE_PACE=%s: not 0 / 1, using 0", e); g_level = 0; }
     const int mx = env_int("DM_VK_NATIVE_PACE_MAX_MS", 250); g_max_ns = (uint64_t)(mx > 0 ? mx : 250) * 1000000ull;
     g_have = have_ops(); g_inst = 1; g_census_t = mono_ns();
     LOG("[vkn] pace: DM_VK_NATIVE_PACE=%d (%s), DM_VK_NATIVE_PACE_MAX_MS=%llu; the HLE's window pacer %s; presented times %s; GPU column %s", g_level,
         g_level ? "the Switch window: a present gets its display slot, its texture is acquired again at slot + one period (the acquire sleeps)"
-                : "unpaced: frames as fast as the swapchain takes them (GPU headroom; game logic runs fast)",
+                : "uncapped (the default, owner 26.11): frames as fast as the work and the swapchain allow; no acquire sleep, no adaptive tier; the game's time follows real time by its adaptive tick (hle_etr_vkn_tick.c)",
         (unsigned long long)(g_max_ns / 1000000ull), g_have ? "linked (hle_nvn.c: period, adaptive tier, eco 30, detclock)" : "not linked: unpaced",
         dm_vk_presented_pair ? "from the presenter (display timing when DM_FRAME_PACING=1, else vkQueuePresentKHR's return)" : "none",
         vkn_mprof_gpu_last ? "the profiler's completed frames" : "none");
