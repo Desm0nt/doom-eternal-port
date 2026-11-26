@@ -14,6 +14,8 @@ rm -rf $B/src; mkdir -p $B/src/dm/gfx $B/src/dm/android/compat
 cp -r "$WT/dm/host" $B/src/dm/; cp -r "$WT/dm/gfx/vkn" $B/src/dm/gfx/; cp -r "$WT/dm/android/compat/include" $B/src/dm/android/compat/
 mkdir -p $B/src/dm/gfx/nvn $B/src/dm/gfx/vulkan/engine; cp -r "$WT/dm/gfx/nvn/include" "$WT"/dm/gfx/nvn/nvn_obj.h "$WT"/dm/gfx/nvn/nvn_tex.h "$WT"/dm/gfx/nvn/nvn_tex.c $B/src/dm/gfx/nvn/   # [1.5]
 cp "$WT"/dm/gfx/vulkan/engine/xbg_shader_key.c "$WT"/dm/gfx/vulkan/engine/xbg_pipecheck.h $B/src/dm/gfx/vulkan/engine/   # [2.2] xbg_pipecheck.h
+mkdir -p $B/src/dm/gfx/tex $B/src/dm/third_party; cp "$WT"/dm/gfx/tex/nvn_deswizzle.[ch] "$WT"/dm/gfx/tex/nvn_bcdec.[ch] $B/src/dm/gfx/tex/; cp -r "$WT/dm/third_party/bcdec" $B/src/dm/third_party/   # [2.12]
+cp "$WT"/dm/gfx/vulkan/engine/xbg_deswizzle_spv.h "$WT"/dm/gfx/vulkan/engine/xbg_deswizzle_math.h $B/src/dm/gfx/vulkan/engine/   # [2.12] the GPU de-swizzle shader
 cd $B/src
 COMMON="dm/host/hle_etr_vkn.c dm/host/hle_etr_vkn_stack.c dm/host/hle_etr_vkn_cmd.c dm/host/hle_etr_vkn_pool.c dm/host/hle_etr_vkn_tex.c dm/host/hle_etr_vkn_create.c dm/host/hle_etr_vkn_frame.c dm/host/hle_etr_vkn_pass.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_mt.c dm/gfx/vkn/vkn_mtf.c dm/gfx/vkn/vkn_rpass.c dm/gfx/vkn/vkn_pool.c dm/gfx/vkn/vkn_heap.c dm/gfx/nvn/nvn_tex.c dm/gfx/vulkan/engine/xbg_shader_key.c dm/host/hle_etr_vkn_state.c dm/gfx/vkn/vkn_pso.c"   # [2.2] _state.c, vkn_pso.c
 D="-std=gnu11 -D_GNU_SOURCE -DDM_GAME_DOOM=1 -DDM_GAME_ETERNAL=1 -DDM_VKN_CORE=1 -g -O1 -Wall -Wextra -Wno-unused-parameter -I$B/inc -Idm/android/compat/include -Idm/host -Idm/gfx/nvn/include"
@@ -21,10 +23,11 @@ COMMON="$COMMON dm/host/hle_etr_vkn_rec_ops.c dm/host/hle_etr_vkn_comp.c dm/gfx/
 COMMON="$COMMON dm/host/hle_etr_vkn_prof.c dm/gfx/vkn/vkn_mprof.c dm/gfx/vkn/vkn_mprof_dump.c dm/gfx/vkn/vkn_pool_st.c"   # [2.8 / 2.10 / 2.11] the profiler, the dump, the second-buffer pool test
 COMMON="$COMMON dm/host/hle_etr_vkn_draw.c"   # [2.3] hle_etr_vkn.c calls package 2.3
 COMMON="$COMMON dm/host/hle_etr_vkn_vis.c dm/gfx/vkn/vkn_vis.c"   # [2.6] hle_etr_vkn.c calls package 2.6
+COMMON="$COMMON dm/host/hle_etr_vkn_texfill.c dm/gfx/tex/nvn_deswizzle.c dm/gfx/tex/nvn_bcdec.c"   # [2.12] hle_etr_vkn_tex.c calls the fill
 rc=0
-for t in etr_vkn_test etr_vkn_pool_test etr_vkn_tex_test etr_vkn_frame_test etr_vkn_state_test etr_vkn_prof_test etr_vkn_draw_test; do   # [2.8] etr_vkn_prof_test, [2.3] etr_vkn_draw_test
+for t in etr_vkn_test etr_vkn_pool_test etr_vkn_tex_test etr_vkn_frame_test etr_vkn_state_test etr_vkn_prof_test etr_vkn_draw_test etr_vkn_texfill_test; do   # [2.8] etr_vkn_prof_test, [2.3] etr_vkn_draw_test, [2.12] etr_vkn_texfill_test
 for v in plain asan tsan; do
-    [ $t != etr_vkn_test ] && [ $t != etr_vkn_frame_test ] && [ $t != etr_vkn_prof_test ] && [ $t != etr_vkn_draw_test ] && [ $v = tsan ] && continue   # [2.1] the frame test records on 3 threads: TSan too; [2.8] the prof test too
+    [ $t != etr_vkn_test ] && [ $t != etr_vkn_frame_test ] && [ $t != etr_vkn_prof_test ] && [ $t != etr_vkn_draw_test ] && [ $t != etr_vkn_texfill_test ] && [ $v = tsan ] && continue   # [2.1] the frame test records on 3 threads: TSan too; [2.8] the prof test too
     f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
     if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $COMMON -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
     grep -i warning $B/build_${t}_$v.txt | head -10

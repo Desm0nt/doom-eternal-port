@@ -114,6 +114,7 @@ typedef struct mk_obj {
     uint16_t *dpx;                                                // [stage 5.1 A5] D16 image: the depth model's texels (mk_depth_on)
     uint64_t mmap_len;                                            // [ETERNAL pool] memory: cpu is an mmap of this length
     int placed;                                                   // [pool fix 2] memory: cpu was moved to a placed address (vkMapMemory2KHR)
+    uint8_t *ipx; uint64_t ipx_n;                                 // [ETERNAL 2.12] image: its texels (mk_img_on), layer-major, levels inside, tight block rows
 } mk_obj;
 
 static pthread_mutex_t mk_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -177,6 +178,8 @@ typedef struct mk_ev {
     VkDeviceSize off[4];           // bind-vb offsets, bind-ib offset
     VkImageCopy ic[4]; VkImageBlit ib[4]; VkFilter filter;
     uint64_t jh;                   // [stage 5.5] draws with mk_jr_on: the hash of the bytes the draw reads (indices, vertex streams)
+    VkBufferImageCopy bic[4];      // [ETERNAL 2.12] buffer <-> image copies: the first 4 regions (the image content model, mk_img_on)
+    uint32_t pcx[16];              // [ETERNAL 2.12] push constants: the first 64 bytes (mk_cs_user)
 } mk_ev;
 static int mk_jr_on;   // [stage 5.5]
 static int mk_jr_recording(void);
@@ -206,7 +209,7 @@ static void mk_del(uint64_t h, int kind) {
     if (!o) mk_err("destroy of %s %#llx that is not a live %s", mk_kind_name[kind], (unsigned long long)h, mk_kind_name[kind]);
     else {
         o->live = 0; mk_destroyed[kind]++; if (kind == MK_MEMORY) { if (o->mmap_len) munmap(o->cpu, (size_t)o->mmap_len); else free(o->cpu); o->cpu = NULL; }
-        if (kind == MK_IMAGE) { free(o->dpx); o->dpx = NULL; }   // [stage 5.1 A5]
+        if (kind == MK_IMAGE) { free(o->dpx); o->dpx = NULL; free(o->ipx); o->ipx = NULL; }   // [stage 5.1 A5]; [ETERNAL 2.12] ipx
         if (kind == MK_QPOOL) { free(o->qv); o->qv = NULL; free(o->qocc); o->qocc = NULL; free(o->qst); o->qst = NULL; }   // [2.8]
         if (kind == MK_DPOOL)   // its sets die with it
             for (uint32_t i = 0; i < mk_nobj; i++) { mk_obj *s = mk_obj_tab[i]; if (s->kind == MK_DSET && s->live && s->dpool == h) { s->live = 0; mk_destroyed[MK_DSET]++; } }
@@ -302,8 +305,10 @@ void vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice p, VkPhysicalDeviceMem
     m->memoryHeapCount = 1; m->memoryHeaps[0].size = 8ull << 30; m->memoryHeaps[0].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
 }
 static float mk_ts_period MK_U; static uint32_t mk_api_version MK_U; static int mk_feat_vis MK_U;   // [2.8] timestampPeriod; [ETERNAL 2.6] (0 = as before)
+static uint32_t mk_ssbo_range MK_U;   // [ETERNAL 2.12] limits.maxStorageBufferRange (0 = as before: the other tests' device)
 void vkGetPhysicalDeviceProperties(VkPhysicalDevice p, VkPhysicalDeviceProperties *o) {
     (void)p; memset(o, 0, sizeof *o);
+    o->limits.maxStorageBufferRange = mk_ssbo_range;
     o->apiVersion = VK_API_VERSION_1_1; o->vendorID = 0x5143; o->driverVersion = 1; strcpy(o->deviceName, "mock GPU");
     o->limits.timestampPeriod = mk_ts_period;   /* [2.8] */
     o->limits.maxSamplerAnisotropy = 16.0f; o->limits.maxDescriptorSetUniformBuffersDynamic = mk_dyn_limit; o->limits.minUniformBufferOffsetAlignment = 64; o->limits.maxPerStageDescriptorInputAttachments = 8; o->limits.maxDescriptorSetInputAttachments = 8;   /* [P10] */
@@ -691,13 +696,14 @@ void vkCmdCopyBufferToImage(VkCommandBuffer cb, VkBuffer buf, VkImage img, VkIma
     pthread_mutex_lock(&mk_mu); mk_cb(cb, "vkCmdCopyBufferToImage", 1);
     mk_obj *ob = mk_find((uint64_t)(uintptr_t)buf, MK_BUFFER), *oi = mk_find((uint64_t)(uintptr_t)img, MK_IMAGE);
     if (!ob || !oi) mk_err("vkCmdCopyBufferToImage: dead buffer or image");
-    if (l != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) mk_err("vkCmdCopyBufferToImage: layout %d", (int)l);
+    if (l != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL && l != VK_IMAGE_LAYOUT_GENERAL) mk_err("vkCmdCopyBufferToImage: layout %d", (int)l);   // [ETERNAL 2.12] GENERAL is legal
     for (uint32_t i = 0; i < n; i++) {
         if (c[i].bufferOffset % 4) mk_err("copy: bufferOffset %llu not a multiple of 4", (unsigned long long)c[i].bufferOffset);
         if (oi && (c[i].imageSubresource.mipLevel >= oi->ici.mipLevels || c[i].imageSubresource.baseArrayLayer + c[i].imageSubresource.layerCount > oi->ici.arrayLayers)) mk_err("copy outside the image");
         if (mk_ncopy < MK_LOG) mk_copy[mk_ncopy++] = (mk_copy_t){cb, buf, img, l, c[i], ob && ob->cpu ? (const uint8_t *)ob->cpu + c[i].bufferOffset : NULL};
     }
     mk_ev *e = mk_log(cb, MK_E_COPY_BUF_IMG); e->a[0] = (uint64_t)(uintptr_t)img; e->a[1] = (uint64_t)(uintptr_t)buf; e->l1 = l; e->n = n;
+    memcpy(e->bic, c, sizeof *c * (n > 4 ? 4 : n));   // [ETERNAL 2.12]
     pthread_mutex_unlock(&mk_mu);
 }
 void vkCmdCopyImage(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl, uint32_t n, const VkImageCopy *c) {
@@ -759,7 +765,15 @@ VkResult vkGetPipelineCacheData(VkDevice d, VkPipelineCache c, size_t *n, void *
 // (the DM_VK_NATIVE_DUMP debug aid of vkn_pass.c, which the tests never switch on, and the shadow cache's verify read-back) [stage 5.1 A5]
 // logged only while the depth model is on (mk_depth_on): its replay writes the D16 texels of the region into the buffer's memory
 static int mk_depth_on;
+static int mk_img_on MK_U;   // [ETERNAL 2.12] the image content model: buffer <-> image copies executed by mk_xfer_exec (with mk_exec_xfer)
 void vkCmdCopyImageToBuffer(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkBuffer dst, uint32_t n, const VkBufferImageCopy *r) {
+    if (mk_img_on && !mk_depth_on) {   // [ETERNAL 2.12]
+        pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdCopyImageToBuffer", MK_E_COPY_IMG_BUF);
+        e->a[0] = MK_H(src); e->a[1] = MK_H(dst); e->l0 = sl; e->n = n; e->u[2] = 0xffffffffu;   // (u[2] != 0: not the depth model's)
+        memcpy(e->bic, r, sizeof *r * (n > 4 ? 4 : n));
+        if (n > 4) mk_err("vkCmdCopyImageToBuffer: %u regions (the image model keeps 4)", n);
+        pthread_mutex_unlock(&mk_mu); return;
+    }
     if (!mk_depth_on) { (void)cb; (void)src; (void)sl; (void)dst; (void)n; (void)r; return; }
     pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdCopyImageToBuffer", MK_E_COPY_IMG_BUF);
     e->a[0] = MK_H(src); e->a[1] = MK_H(dst); e->l0 = sl; e->n = n;
@@ -929,6 +943,7 @@ void vkCmdPushConstants(VkCommandBuffer cb, VkPipelineLayout l, VkShaderStageFla
     pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdPushConstants", MK_E_PUSH);
     if (!mk_find(MK_H(l), MK_PL)) mk_err("vkCmdPushConstants: dead pipeline layout");
     (void)st; e->a[0] = MK_H(l); e->u[4] = off; e->u[5] = size; memcpy(e->u, v, size < 16 ? size : 16);
+    memcpy(e->pcx, v, size < sizeof e->pcx ? size : sizeof e->pcx);   // [ETERNAL 2.12]
     pthread_mutex_unlock(&mk_mu);
 }
 // [ETERNAL pool] vkCmdFillBuffer (logged), the flush / invalidate counters, the transfer execution of mk_exec_xfer
@@ -978,14 +993,80 @@ static void mk_cs_exec(uint64_t pipe, uint64_t set, const uint32_t pc[4], const 
     for (uint32_t i = 0; i < inv; i++) { if (i < nu) o[i] = su ? 0 : u[i]; if (i < ns) o[nu + i] = ss ? 0 : sb[i]; }
     mk_cs_runs++;
 }
+// [ETERNAL 2.12] the image content model (mk_img_on): texel block bytes / size of a colour format the tests use (0 = not modelled), the
+// byte offset of a subresource inside mk_obj.ipx (layer-major, levels inside; tight rows of blocks, slices after each other)
+static MK_U int mk_fmt_blk(VkFormat f, uint32_t *bw, uint32_t *bh) {
+    *bw = *bh = 1;
+    switch (f) {
+        case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_SNORM: case VK_FORMAT_R8_UINT: return 1;
+        case VK_FORMAT_R8G8_UNORM: case VK_FORMAT_R8G8_SNORM: case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R16_UNORM: return 2;
+        case VK_FORMAT_R8G8B8_UNORM: return 3;
+        case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_R8G8B8A8_SNORM: case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_R16G16_SFLOAT: return 4;
+        case VK_FORMAT_R16G16B16A16_SFLOAT: case VK_FORMAT_R16G16B16A16_UNORM: case VK_FORMAT_R32G32_SFLOAT: return 8;
+        case VK_FORMAT_R32G32B32A32_SFLOAT: case VK_FORMAT_R32G32B32A32_UINT: return 16;
+        case VK_FORMAT_BC1_RGB_UNORM_BLOCK: case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: case VK_FORMAT_BC4_UNORM_BLOCK: *bw = *bh = 4; return 8;
+        case VK_FORMAT_BC2_UNORM_BLOCK: case VK_FORMAT_BC3_UNORM_BLOCK: case VK_FORMAT_BC5_UNORM_BLOCK: case VK_FORMAT_BC7_UNORM_BLOCK: case VK_FORMAT_BC7_SRGB_BLOCK: case VK_FORMAT_ASTC_4x4_UNORM_BLOCK: *bw = *bh = 4; return 16;
+        default: return 0;
+    }
+}
+static MK_U uint64_t mk_img_sub(const mk_obj *im, uint32_t level, uint32_t layer, uint32_t *row, uint32_t *rows, uint32_t *slices) {
+    uint32_t bw, bh; const int bpb = mk_fmt_blk(im->ici.format, &bw, &bh); uint64_t off = 0;
+    for (uint32_t ly = 0; ly < im->ici.arrayLayers; ly++)
+        for (uint32_t lv = 0; lv < im->ici.mipLevels; lv++) {
+            const uint32_t w = im->ici.extent.width >> lv ? im->ici.extent.width >> lv : 1, h = im->ici.extent.height >> lv ? im->ici.extent.height >> lv : 1;
+            const uint32_t d = im->ici.imageType == VK_IMAGE_TYPE_3D ? (im->ici.extent.depth >> lv ? im->ici.extent.depth >> lv : 1) : 1;
+            const uint32_t r = (w + bw - 1) / bw * (uint32_t)bpb, n = (h + bh - 1) / bh;
+            if (ly == layer && lv == level) { if (row) *row = r; if (rows) *rows = n; if (slices) *slices = d; return off; }
+            off += (uint64_t)r * n * d;
+        }
+    if (row) *row = 0;
+    if (rows) *rows = 0;
+    if (slices) *slices = 0;
+    return off;   // (= the whole size for a level / layer out of range)
+}
+static void mk_img_copy(const mk_ev *e, int to_image) {   // under mk_mu, at the submit (mk_xfer_exec)
+    mk_obj *im = mk_find(e->a[0], MK_IMAGE), *b = mk_find(e->a[1], MK_BUFFER);
+    if (!im || !b || !b->cpu) return;
+    uint32_t bw, bh; const int bpb = mk_fmt_blk(im->ici.format, &bw, &bh);
+    if (!bpb) { mk_err("image model: format %d is not modelled", (int)im->ici.format); return; }
+    if (!im->ipx) { im->ipx_n = mk_img_sub(im, im->ici.mipLevels, 0, NULL, NULL, NULL); im->ipx = (uint8_t *)calloc(1, im->ipx_n ? im->ipx_n : 1); }
+    for (uint32_t i = 0; i < e->n && i < 4; i++) {
+        const VkBufferImageCopy *c = &e->bic[i];
+        for (uint32_t L = 0; L < c->imageSubresource.layerCount; L++) {
+            const uint32_t layer = c->imageSubresource.baseArrayLayer + L; uint32_t row, rows, sl;
+            const uint64_t so = mk_img_sub(im, c->imageSubresource.mipLevel, layer, &row, &rows, &sl);
+            if (!row) { mk_err("image model: copy outside the image"); continue; }
+            const uint32_t bx0 = (uint32_t)c->imageOffset.x / bw, by0 = (uint32_t)c->imageOffset.y / bh, nbx = (c->imageExtent.width + bw - 1) / bw, nby = (c->imageExtent.height + bh - 1) / bh;
+            const uint64_t brow = (uint64_t)(c->bufferRowLength ? (c->bufferRowLength + bw - 1) / bw : nbx) * (uint64_t)bpb;
+            const uint64_t bimg = brow * (c->bufferImageHeight ? (c->bufferImageHeight + bh - 1) / bh : nby);
+            for (uint32_t z = 0; z < c->imageExtent.depth; z++)
+                for (uint32_t y = 0; y < nby; y++) {
+                    const uint64_t bo = c->bufferOffset + (uint64_t)(L * c->imageExtent.depth + z) * bimg + y * brow;
+                    const uint64_t io = so + ((uint64_t)(c->imageOffset.z + z) * rows + by0 + y) * row + (uint64_t)bx0 * bpb, n = (uint64_t)nbx * bpb;
+                    if (bo + n > b->size || io + n > im->ipx_n || by0 + y >= rows || (uint32_t)c->imageOffset.z + z >= sl) { mk_err("image model: copy region outside the buffer / image"); continue; }
+                    if (to_image) memcpy(im->ipx + io, (uint8_t *)b->cpu + bo, n); else memcpy((uint8_t *)b->cpu + bo, im->ipx + io, n);
+                }
+        }
+    }
+}
+// [ETERNAL 2.12] a compute dispatch the TEST runs on the CPU: the shader module's FNV-1a hash, the bound set, the first 64 push bytes, the grid
+int mk_cs_user(uint64_t code_hash, const mk_obj *set, const uint32_t pc[16], const uint32_t grid[3]) __attribute__((weak));
 static void mk_xfer_exec(const mk_obj *cbo, VkCommandBuffer cb) {   // under mk_mu, at the submit
-    uint64_t cpipe = 0, cset = 0; uint32_t pc[4] = {0, 0, 0, 0};   // [2.11] the compute state of the replay
+    uint64_t cpipe = 0, cset = 0; uint32_t pc[4] = {0, 0, 0, 0}, pcx[16] = {0};   // [2.11] the compute state of the replay; [2.12] pcx
     for (uint64_t q = cbo->ev_first; q < mk_seq; q++) {
         const mk_ev *e = mk_ev_at(q); if (!e || e->cb != cb) continue;
         if (e->op == MK_E_BIND_PIPE && e->u[0] == VK_PIPELINE_BIND_POINT_COMPUTE) cpipe = e->a[0];
         else if (e->op == MK_E_BIND_SETS && e->u[0] == VK_PIPELINE_BIND_POINT_COMPUTE) cset = e->a[1];
-        else if (e->op == MK_E_PUSH && !e->u[4]) memcpy(pc, e->u, sizeof pc);
-        else if (e->op == MK_E_DISPATCH) mk_cs_exec(cpipe, cset, pc, e->u);
+        else if (e->op == MK_E_PUSH && !e->u[4]) { memcpy(pc, e->u, sizeof pc); memcpy(pcx, e->pcx, sizeof pcx); }
+        else if (e->op == MK_E_DISPATCH) {
+            mk_cs_exec(cpipe, cset, pc, e->u);
+            if (mk_cs_user) {   // [2.12]
+                const mk_obj *p = mk_find(cpipe, MK_PIPE), *m = p && p->compute ? mk_any(MK_H(p->cs_module)) : NULL, *ds = mk_find(cset, MK_DSET);   // (the module may be destroyed after the pipeline: legal)
+                if (m && ds) mk_cs_user(m->code_hash, ds, pcx, e->u);
+            }
+        }
+        if (mk_img_on && e->op == MK_E_COPY_BUF_IMG) mk_img_copy(e, 1);   // [2.12]
+        if (mk_img_on && !mk_depth_on && e->op == MK_E_COPY_IMG_BUF) mk_img_copy(e, 0);
         if (e->op == MK_E_COPY_BUF) {
             mk_obj *s = mk_find(e->a[0], MK_BUFFER), *t = mk_find(e->a[1], MK_BUFFER);
             if (!s || !t || !s->cpu || !t->cpu) continue;

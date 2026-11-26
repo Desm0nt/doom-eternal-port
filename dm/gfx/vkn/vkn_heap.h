@@ -56,7 +56,7 @@ struct vkn_img {
     VkImage img; vkn_img_desc d; uint64_t tag;     // the owner's key
     uint64_t need, align; uint32_t type_bits;      // memory requirements
     VkDeviceMemory mem; uint64_t mem_off; int32_t chunk; uint8_t bound, lazy_reason;
-    uint32_t rp_state;                             // [2.4] vkn_rpass (atomic): 0 = no frame used it yet (UNDEFINED), 1 = entered its resting layout
+    uint32_t rp_state;                             // [2.4] vkn_rpass (atomic): 0 = no frame used it yet (UNDEFINED), [2.12] 1 = being put into the prologue, 2 = its init recorded there
     // private
     struct vkn_view_ent *views; uint32_t nviews; uint64_t release_ns; vkn_img *next;
 };

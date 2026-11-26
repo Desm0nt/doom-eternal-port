@@ -9,6 +9,7 @@
 #include "vkn_mt.h"
 #include "vkn_mprof.h"   // [2.8] pass timestamps / MB / draws of the profiler
 #include <pthread.h>
+#include <sched.h>   // [2.12] sched_yield
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -61,13 +62,20 @@ static void init_rec(VkCommandBuffer cb, void *p) {
 }
 int vkn_rp_use(vkn_img *im) {
     if (!im || !im->bound) { ST(no_memory, 1); return -1; }
-    if (__atomic_load_n(&im->rp_state, __ATOMIC_ACQUIRE)) return 0;
+    if (__atomic_load_n(&im->rp_state, __ATOMIC_ACQUIRE) == 2) return 0;
     uint32_t z = 0;
-    if (!__atomic_compare_exchange_n(&im->rp_state, &z, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;   // another thread put it in the prologue
+    if (!__atomic_compare_exchange_n(&im->rp_state, &z, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        // [2.12 26.11] another thread is putting it into the prologue: wait until its init IS recorded (state 2), else what this caller
+        // records next (a texture fill's rest -> TRANSFER_DST, on a loader thread, vs a draw's first use on a render thread) could land in the
+        // prologue BEFORE the UNDEFINED -> rest init, which may then discard it. The window is one prologue record (microseconds).
+        for (int i = 0; i < 100000 && __atomic_load_n(&im->rp_state, __ATOMIC_ACQUIRE) == 1; i++) sched_yield();
+        return __atomic_load_n(&im->rp_state, __ATOMIC_ACQUIRE) == 2 ? 0 : -1;
+    }
     const VkImageUsageFlags u = im->d.usage;
     init_arg a = {im, vkn_rp_rest(im), (u & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) && (u & VK_IMAGE_USAGE_TRANSFER_DST_BIT) &&
                                        !vkn_fmt_is_compressed(im->d.format)};
     if (vkn_mtf_prologue(init_rec, &a)) { __atomic_store_n(&im->rp_state, 0, __ATOMIC_RELEASE); ST(no_memory, 1); return -1; }
+    __atomic_store_n(&im->rp_state, 2, __ATOMIC_RELEASE);   // [2.12] recorded
     ST(inits, 1); if (a.zero) ST(zero_fills, 1);
     return 0;
 }
