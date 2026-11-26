@@ -16,20 +16,21 @@ final class GearText {
         "gear_fps_limit", "gear_fps_note", "gear_fps_uneven", "gear_driver", "gear_driver_system", "gear_driver_system_short",
         "gear_driver_active", "gear_driver_active_fallback", "toast_driver_fallback", "toast_driver_crashed", "toast_driver_init_failed", "gear_lang",
         "gear_lang_system", "gear_aa", "gear_aa_switch", "gear_drs_target", "gear_aspect", "gear_aspect_auto",
-        "gear_aspect_note", "toast_wide_now", "toast_wide_next", "gear_rumble", "gear_fps_counter", "gear_res",
-        "gear_sharpen", "gear_upscale", "gear_upscaler", "gear_upscaler_fsr", "gear_upscaler_sgsr2", "gear_upscaler_sgsr2_low",
-        "gear_upscaler_note", "gear_off", "gear_low", "gear_medium", "gear_high", "gear_none",
-        "gear_small", "gear_medium_dz", "gear_large", "gear_look", "gear_deadzone", "gear_button",
-        "gear_button_normal", "gear_button_faded", "gear_button_note", "gear_button_alpha", "folder_no_picker", "upd_heading",
-        "upd_version_line", "upd_check_now", "upd_check_start", "upd_checking", "upd_title", "upd_message",
-        "upd_whats_new", "upd_open", "upd_close", "upd_latest", "upd_failed", "upd_err_offline",
-        "upd_err_limit", "gf_title", "gf_message", "gf_howto", "gf_note", "gf_guide",
-        "gf_line_ok", "gf_line_nostamp", "gf_line_old", "gf_line_none", "gear_safe_mode", "gear_safe_off",
-        "gear_safe_auto", "gear_safe_on", "gear_safe_note", "gear_safe_now", "safe_title", "safe_crash",
-        "safe_step_1", "safe_step_2", "safe_step_3", "safe_step_0", "safe_next", "safe_last",
-        "safe_gear", "safe_logs", "safe_relaunched", "safe_ok", "toast_safe_zc", "toast_safe_fence",
-        "toast_safe_pipe", "notif_safe_channel", "notif_safe_title", "notif_safe_text", "gear_mp_pads", "gear_mp_pads_off",
-        "gear_mp_pads_each", "gear_mp_pads_touch", "gear_mp_pads_note", "gear_mp_lan", "gear_mp_lan_note",
+        "gear_aspect_note", "toast_wide_now", "toast_wide_next", "gear_rumble", "gear_fps_counter", "gear_fps_dot",
+        "gear_fps_dot_note", "gear_res", "gear_sharpen", "gear_upscale", "gear_upscaler", "gear_upscaler_fsr",
+        "gear_upscaler_sgsr2", "gear_upscaler_sgsr2_low", "gear_upscaler_note", "gear_off", "gear_low", "gear_medium",
+        "gear_high", "gear_none", "gear_small", "gear_medium_dz", "gear_large", "gear_look",
+        "gear_deadzone", "gear_button", "gear_button_normal", "gear_button_faded", "gear_button_note", "gear_button_alpha",
+        "folder_no_picker", "upd_heading", "upd_version_line", "upd_check_now", "upd_check_start", "upd_checking",
+        "upd_title", "upd_message", "upd_whats_new", "upd_open", "upd_close", "upd_latest",
+        "upd_failed", "upd_err_offline", "upd_err_limit", "gf_title", "gf_message", "gf_howto",
+        "gf_note", "gf_guide", "gf_line_ok", "gf_line_nostamp", "gf_line_old", "gf_line_none",
+        "gear_safe_mode", "gear_safe_off", "gear_safe_auto", "gear_safe_on", "gear_safe_note", "gear_safe_now",
+        "safe_title", "safe_crash", "safe_step_1", "safe_step_2", "safe_step_3", "safe_step_0",
+        "safe_next", "safe_last", "safe_gear", "safe_logs", "safe_relaunched", "safe_ok",
+        "toast_safe_zc", "toast_safe_fence", "toast_safe_pipe", "notif_safe_channel", "notif_safe_title", "notif_safe_text",
+        "gear_mp_pads", "gear_mp_pads_off", "gear_mp_pads_each", "gear_mp_pads_touch", "gear_mp_pads_note", "gear_mp_lan",
+        "gear_mp_lan_note",
     };
     private static final String[][] T = {   // T[key][language], LANGS order
         {"Settings", "Настройки", "Налаштування", "Einstellungen", "Paramètres", "Ajustes", "Configurações", "Impostazioni", "Ustawienia", "Ayarlar", "设置", "設定", "설정"},   // gear_title
@@ -61,6 +62,8 @@ final class GearText {
         {"Aspect ratio: from the next launch", "Соотношение сторон: со следующего запуска", "Співвідношення сторін: з наступного запуску", "Seitenverhältnis: ab dem nächsten Start", "Format d'image : au prochain lancement", "Relación de aspecto: desde el próximo inicio", "Proporção da tela: a partir da próxima inicialização", "Proporzioni: dal prossimo avvio", "Proporcje obrazu: od następnego uruchomienia", "En boy oranı: sonraki açılıştan itibaren", "画面比例：下次启动生效", "アスペクト比：次回起動時から", "화면비: 다음 실행부터"},   // toast_wide_next
         {"Vibration", "Вибрация", "Вібрація", "Vibration", "Vibration", "Vibración", "Vibração", "Vibrazione", "Wibracje", "Titreşim", "振动", "振動", "진동"},   // gear_rumble
         {"FPS and frame time counter", "Счётчик FPS и времени кадра", "Лічильник FPS і часу кадру", "FPS- und Frametime-Anzeige", "Compteur d'IPS et de temps d'image", "Contador de FPS y tiempo de fotograma", "Contador de FPS e tempo de quadro", "Contatore FPS e tempo per fotogramma", "Licznik FPS i czasu klatki", "FPS ve kare süresi sayacı", "帧率和帧时间显示", "FPS とフレーム時間の表示", "FPS 및 프레임 시간 표시"},   // gear_fps_counter
+        {"Heat dot beside the counter", "Точка нагрева рядом со счётчиком", "Точка нагріву біля лічильника", "Hitzepunkt neben der Anzeige", "Point de chauffe à côté du compteur", "Punto de calor junto al contador", "Ponto de aquecimento ao lado do contador", "Punto di calore accanto al contatore", "Kropka nagrzania obok licznika", "Sayacın yanında ısınma noktası", "计数器旁的发热指示点", "カウンター横の発熱ドット", "카운터 옆 발열 표시 점"},   // gear_fps_dot
+        {"Green: full speed. Yellow: the phone is warming up. Red: it is hot and slows down. Long press the counter for details.", "Зелёная — полная скорость, жёлтая — телефон греется, красная — горячий и замедляется. Долгое нажатие на счётчик — подробности.", "Зелена — повна швидкість, жовта — телефон гріється, червона — гарячий і сповільнюється. Довге натискання на лічильник — подробиці.", "Grün: volle Leistung. Gelb: das Telefon wird warm. Rot: es ist heiß und drosselt. Lange auf die Anzeige drücken für Details.", "Vert : pleine vitesse. Jaune : le téléphone chauffe. Rouge : il est chaud et ralentit. Appui long sur le compteur pour les détails.", "Verde: velocidad máxima. Amarillo: el teléfono se calienta. Rojo: está caliente y va más lento. Mantén pulsado el contador para ver detalles.", "Verde: velocidade máxima. Amarelo: o telefone está a aquecer. Vermelho: está quente e fica mais lento. Toque longo no contador para detalhes.", "Verde: piena velocità. Giallo: il telefono si sta scaldando. Rosso: è caldo e rallenta. Pressione lunga sul contatore per i dettagli.", "Zielona — pełna prędkość, żółta — telefon się nagrzewa, czerwona — jest gorący i zwalnia. Przytrzymaj licznik, aby zobaczyć szczegóły.", "Yeşil: tam hız. Sarı: telefon ısınıyor. Kırmızı: sıcak ve yavaşlıyor. Ayrıntılar için sayaca uzun basın.", "绿色：全速运行。黄色：手机正在升温。红色：手机过热并降速。长按计数器查看详情。", "緑：フルスピード。黄：本体が温まってきた。赤：熱くなり速度が落ちている。カウンターを長押しで詳細。", "초록: 최고 속도. 노랑: 기기가 데워지는 중. 빨강: 뜨거워서 느려짐. 카운터를 길게 누르면 자세히 표시."},   // gear_fps_dot_note
         {"3D resolution (the interface stays at 720p)", "Разрешение 3D (интерфейс остаётся 720p)", "Роздільність 3D (інтерфейс лишається 720p)", "3D-Auflösung (die Oberfläche bleibt bei 720p)", "Résolution 3D (l'interface reste en 720p)", "Resolución 3D (la interfaz se queda en 720p)", "Resolução 3D (a interface continua em 720p)", "Risoluzione 3D (l'interfaccia resta a 720p)", "Rozdzielczość 3D (interfejs zostaje w 720p)", "3D çözünürlük (arayüz 720p kalır)", "3D 分辨率（界面保持 720p）", "3D 解像度（UI は 720p のまま）", "3D 해상도(인터페이스는 720p 유지)"},   // gear_res
         {"Sharpening (FSR RCAS)", "Резкость (FSR RCAS)", "Різкість (FSR RCAS)", "Schärfe (FSR RCAS)", "Netteté (FSR RCAS)", "Nitidez (FSR RCAS)", "Nitidez (FSR RCAS)", "Nitidezza (FSR RCAS)", "Wyostrzanie (FSR RCAS)", "Keskinlik (FSR RCAS)", "锐化（FSR RCAS）", "シャープネス（FSR RCAS）", "선명도(FSR RCAS)"},   // gear_sharpen
         {"Upscale to screen resolution (FSR): sharper edges, a bit more GPU load", "Масштабировать до разрешения экрана (FSR): чётче края, чуть больше нагрузка на GPU", "Масштабувати до роздільності екрана (FSR): чіткіші краї, трохи більше навантаження на GPU", "Auf Bildschirmauflösung hochskalieren (FSR): schärfere Kanten, etwas mehr GPU-Last", "Mise à l'échelle à la résolution de l'écran (FSR) : contours plus nets, un peu plus de charge GPU", "Escalar a la resolución de la pantalla (FSR): bordes más nítidos, algo más de carga de GPU", "Ampliar para a resolução da tela (FSR): bordas mais nítidas, um pouco mais de carga na GPU", "Scala alla risoluzione dello schermo (FSR): bordi più nitidi, un po' più di carico sulla GPU", "Skalowanie do rozdzielczości ekranu (FSR): ostrzejsze krawędzie, nieco większe obciążenie GPU", "Ekran çözünürlüğüne ölçekle (FSR): daha keskin kenarlar, biraz daha fazla GPU yükü", "放大到屏幕分辨率（FSR）：边缘更清晰，GPU 负载略增", "画面解像度にアップスケール（FSR）：輪郭がくっきり、GPU負荷はやや増加", "화면 해상도로 업스케일(FSR): 윤곽이 선명해지고 GPU 부하가 약간 늘어남"},   // gear_upscale

@@ -12,7 +12,20 @@
 // - Display rate: the vote vulkan_present.cpp makes at surface creation (marker gfx-frame-rate, default 120 Hz) is re-applied here whenever the
 //   window or the wanted rate changes, with ANativeWindow_setFrameRateWithChangeStrategy(ONLY_IF_SEAMLESS) where available (Android 12), so a
 //   thermal step never blanks the screen for a mode switch.
-// Switches (env file): DM_NO_ADPF=1 no hint session; DM_THERMAL_VOTE=0 keep the marker vote whatever the temperature.
+// - [pace-vote] (port-common/modules/pace-vote, KB PNH-C05 / PNH-C03; rules adapted from peanuts-native 85eeb7a (igawa6), GPL-3.0-or-later):
+//   - ADPF target = the period of the frame cap the player / the game chose (dm_pace_cap_hz, hle_nvn.c: 60 -> 16.67 ms, eco 30 -> 33.33), never
+//     shorter than one screen refresh (DM_ADPF_TARGET=game, default). The old rule min(present period, DM_ADPF_BUDGET_MS) let a game that
+//     the adaptive tier (DM_PACE_ADAPT) dropped to 30 aim at 33.3 ms: the clocks were held right under 30. DM_ADPF_TARGET=old: the old rule.
+//   - the window's frame-rate vote: 60 Hz for a cap of 30 (and 20 / 15 / 12 / 10: whole fractions of 60) where the display has a 60 Hz
+//     mode; every other cap (60, above, uncapped) keeps the marker (120), the owner's rule of 26.11 (pace_vote.h pv_vote_hz). Followed live
+//     (eco_fps), held at its highest for DM_VOTE_HOLD_MS (5000) before it goes down, re-applied every 5 s (a new surface votes the marker in
+//     vulkan_present.cpp). PaceVote.java asks the window for the display mode of that rate while the activity is in front. DM_VOTE_HZ=max:
+//     the marker vote, no mode request (old).
+//   - [ETERNAL] DM_VK_NATIVE=1 (route B) is uncapped (owner 26.11: no frame cap, no tier lowering): dm_pace_cap_hz is 0 there, so the vote
+//     stays the marker and the target the shortest present period, at most 16.67 ms (no period at =1: 16.67, as the old rule gave). Nothing
+//     here caps or paces a frame: only the hint's target and the display's rate vote.
+// Switches (env file): DM_NO_ADPF=1 no hint session; DM_THERMAL_VOTE=0 keep the marker vote whatever the temperature; [pace-vote] DM_ADPF_TARGET=game
+// (old), DM_VOTE_HZ=cap (max), DM_VOTE_HOLD_MS=5000.
 // [ETERNAL][cpu-pin] ADPF A/B variants, all off by default (the return code of every call is logged):
 //   DM_ADPF_ONLY_XLAT=1   the session holds only the nvn-translate tid (dm_pin_translator_tid) and the 300-present thread scan is skipped;
 //   DM_ADPF_POWER_EFF=0|1 APerformanceHint_setPreferPowerEfficiency(session, false|true) (Android 15, dlsym);
@@ -43,6 +56,8 @@
 // Copyright (c) 2026 seedds, MIT License.
 #include "../host/dm.h"
 #include "touch_android.h"
+#include "pace_vote.h"
+#include "../host/pc.h"   // [pc] report (pace-vote)
 #include <android/native_window.h>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -63,6 +78,10 @@ double dm_present_period(void);   // gfx/vulkan/nvn_vk.c: this present's pacing 
 __attribute__((weak)) int dm_pin_translator_tid(void);   // vulkan_present.cpp: tid of the nvn-translate thread (0 before its first submit)
 __attribute__((weak)) int dm_record_tid(void);   // vulkan_present.cpp: tid of the dm-record thread (0 unless DM_GFX_RECORD_THREAD=1 started it)
 __attribute__((weak)) double xbg_recent_gpu_ms(void);
+// [pace-vote] the frame cap the player / the game chose (Hz, 0 = uncapped; hle_nvn.c) and the screen's refresh (Hz, 0 = unknown; nvn_vk.c)
+__attribute__((weak)) double dm_pace_cap_hz(void);
+__attribute__((weak)) double mtl_display_refresh(void);
+__attribute__((weak)) void nvn_present_cap_set(int hz);   // a live gear limit (Eternal's gear has none: PaceVote.setCap is never called)
 
 // ---------------- ADPF ----------------
 typedef struct APerformanceHintManager APerformanceHintManager;
@@ -94,6 +113,8 @@ static struct {
     int (*max_gfx)(APerformanceHintManager *);
 } H2;
 static int g_adpf_only_xlat, g_adpf_power = 0, g_adpf_config, g_adpf_gfx, g_adpf_surface, g_adpf_auto, g_adpf_period_mode, g_adpf_max_threads = 6;
+static int g_adpf_game = 1;                // [pace-vote] DM_ADPF_TARGET=game (default): the cap's period; old = min(period, budget)
+static _Atomic int64_t g_period_min;       // [pace-vote] the shortest present period of this session (ns; 0 = none yet)
 static int64_t g_adpf_target_ns, g_adpf_budget_ns = 33333333, g_adpf_scan_ns = 5000000000LL, g_adpf_diag_ns = 10000000000LL;
 static AWorkDuration *g_wd;
 static ANativeWindow *g_hint_window;
@@ -137,18 +158,24 @@ static void adpf_cfg_read(void) {
         else if (atof(e) > 0.5 && atof(e) < 500) g_adpf_target_ns = (int64_t)(atof(e) * 1e6);
     }
     if ((e = getenv("DM_ADPF_BUDGET_MS")) && *e && atof(e) > 0.5 && atof(e) < 500) g_adpf_budget_ns = (int64_t)(atof(e) * 1e6);
+    if ((e = getenv("DM_ADPF_TARGET")) && *e) g_adpf_game = strcmp(e, "old") != 0 && strcmp(e, "0") != 0;
     if ((e = getenv("DM_ADPF_SCAN_MS")) && *e && atoi(e) >= 500) g_adpf_scan_ns = (int64_t)atoi(e) * 1000000;
     if ((e = getenv("DM_ADPF_DIAG_MS")) && *e) g_adpf_diag_ns = (int64_t)(atoi(e) > 0 ? atoi(e) : 0) * 1000000;
     if ((e = getenv("DM_ADPF_MAX_THREADS")) && *e) { int v = atoi(e); g_adpf_max_threads = v < 1 ? 1 : v > 8 ? 8 : v; }
-    LOG("[perf] ADPF switches: DM_ADPF_TARGET_MS=%s DM_ADPF_BUDGET_MS=%.2f DM_ADPF_POWER_EFF=%d DM_ADPF_SCAN_MS=%lld DM_ADPF_MAX_THREADS=%d DM_ADPF_DIAG_MS=%lld"
+    LOG("[perf] ADPF switches: DM_ADPF_TARGET=%s DM_ADPF_TARGET_MS=%s DM_ADPF_BUDGET_MS=%.2f DM_ADPF_POWER_EFF=%d DM_ADPF_SCAN_MS=%lld DM_ADPF_MAX_THREADS=%d DM_ADPF_DIAG_MS=%lld"
         " DM_ADPF_ONLY_XLAT=%d DM_ADPF_CONFIG=%d DM_ADPF_GRAPHICS=%d DM_ADPF_SURFACE=%d",
-        g_adpf_auto ? "auto" : g_adpf_period_mode ? "period" : g_adpf_target_ns ? "fixed" : "budget(default)", g_adpf_budget_ns / 1e6, g_adpf_power,
+        g_adpf_game ? dm_pace_cap_hz ? "game (cap period)" : "game (no cap hook: shortest period)" : "old (min(period, budget))",
+        g_adpf_auto ? "auto" : g_adpf_period_mode ? "period" : g_adpf_target_ns ? "fixed" : "unset", g_adpf_budget_ns / 1e6, g_adpf_power,
         (long long)(g_adpf_scan_ns / 1000000), g_adpf_max_threads, (long long)(g_adpf_diag_ns / 1000000), g_adpf_only_xlat, g_adpf_config, g_adpf_gfx, g_adpf_surface);
 }
-// The target the session gets for a present period p (ns): fixed / auto value, the period itself (old), or the period capped at the frame budget.
+// The target the session gets for a present period p (ns): fixed / auto value, the period itself, [pace-vote] the period of the game's
+// cap (DM_ADPF_TARGET=game, default; pace_vote.h pv_adpf_target_ns), or the period capped at the frame budget (DM_ADPF_TARGET=old).
+static double cap_hz_now(void) { return dm_pace_cap_hz ? dm_pace_cap_hz() : 0; }
+static double screen_hz_now(void) { return mtl_display_refresh ? mtl_display_refresh() : 0; }
 static int64_t adpf_target(int64_t p) {
     if (g_adpf_target_ns) return g_adpf_target_ns;
     if (g_adpf_period_mode) return p;
+    if (g_adpf_game) return pv_adpf_target_ns(cap_hz_now(), screen_hz_now(), atomic_load(&g_period_min));
     return p < g_adpf_budget_ns ? p : g_adpf_budget_ns;
 }
 static void hint_create(int64_t target) {
@@ -198,7 +225,9 @@ static void hint_init(int64_t period, ANativeWindow *w) {
     g_hint_window = w;
     hint_create(target);
     if (g_hint && H.wd_create && H.wd_start && H.wd_total && H.wd_cpu && H.wd_gpu && H.report2) g_wd = H.wd_create();
-    LOG("[perf] ADPF session %s (target %.2f ms, threads %d%s%s%s)", g_hint ? "open" : "refused", target / 1e6, g_hint_n,
+    LOG("[perf] ADPF session %s (target %.2f ms: %s, period %.2f, cap %.0f Hz, screen %.1f Hz, budget %.2f, threads %d%s%s%s)", g_hint ? "open" : "refused", target / 1e6,
+        g_adpf_target_ns ? "fixed" : g_adpf_period_mode ? "period" : g_adpf_game ? "cap period (DM_ADPF_TARGET=game)" : "min(period, budget)",
+        period / 1e6, cap_hz_now(), screen_hz_now(), g_adpf_budget_ns / 1e6, g_hint_n,
         H.set_threads ? ", threads join by load" : "", g_wd ? ", GPU time reported" : "", g_adpf_only_xlat ? ", translator only" : "");
 }
 // EPIPE from a report: the system dropped the session (binder death, HAL restart). Close it and open a new one 5 s later (at most 8 times).
@@ -363,22 +392,83 @@ void dm_aperf_start(void) {
 // ---------------- display rate vote ----------------
 static int32_t (*g_set_rate)(ANativeWindow *, float, int8_t);
 static int32_t (*g_set_rate2)(ANativeWindow *, float, int8_t, int8_t);   // Android 12: with a change strategy
-static float vote_for(float marker, double period) {
+// [pace-vote] the display's refresh rates at its current resolution (PaceVote.java hands them over twice a second, UI thread) and the vote
+// for its mode request (milli-Hz; -1 = DM_VOTE_HZ=max: no request)
+static float g_modes[16]; static _Atomic int g_nmodes; static _Atomic int g_pv_want_mhz;
+static int vote_cap_mode(void) {   // DM_VOTE_HZ=cap (default): the vote follows the frame cap; max (or 0): the marker as before
+    static _Atomic int v = -1; int r = atomic_load(&v); if (r >= 0) return r;
+    const char *e = getenv("DM_VOTE_HZ"); r = !(e && (!strcmp(e, "max") || !strcmp(e, "0")));
+    atomic_store(&v, r);
+    LOG("[perf] DM_VOTE_HZ=%s: %s", r ? "cap" : "max", r ? "the window votes 60 Hz for a cap of 30 / 20 / 15 (a 60 Hz mode), the marker for every other cap" : "the marker vote (old)");
+    return r;
+}
+static int64_t vote_hold_ns(void) {
+    static int64_t v = -1; if (v >= 0) return v;
+    const char *e = getenv("DM_VOTE_HOLD_MS"); v = e && *e && atoi(e) >= 0 ? (int64_t)atoi(e) * 1000000 : 5000000000LL;
+    return v;
+}
+static int modes_now(float *m) { int n = atomic_load(&g_nmodes); if (n > 16) n = 16; if (n > 0) memcpy(m, g_modes, (size_t)n * sizeof *m); return n; }
+static float vote_for(float marker, double period, double *cap_out) {
     if (marker <= 0) return 0;   // marker gfx-frame-rate = 0: no vote at all
     static int thermal_vote = -1; if (thermal_vote < 0) { const char *e = getenv("DM_THERMAL_VOTE"); thermal_vote = !(e && !atoi(e)); }
     static int hot; int s = atomic_load(&g_tstatus);
     if (s >= TH_SEVERE) hot = 1; else if (s >= 0 && s <= TH_MODERATE) hot = 0;
-    if (!thermal_vote || !hot) return marker;
-    double fps = period > 0 ? 1 / period : 60; if (fps < 1) fps = 60;
-    double v = fps; while (v < 59.5) v += fps;   // the lowest multiple of the game's rate that is at least 60 Hz
-    return v < marker ? (float)v : marker;
+    float base = marker;
+    if (vote_cap_mode()) {   // [pace-vote] the cap's display rate (pace_vote.h pv_vote_hz); a port without a cap hook: the present rate
+        double cap = dm_pace_cap_hz ? dm_pace_cap_hz() : period > 0 ? 1 / period : 0;
+        float m[16]; int n = modes_now(m);
+        base = pv_vote_hz(cap, m, n, marker); *cap_out = cap;
+    }
+    if (!thermal_vote || !hot) return base;
+    return pv_thermal_hz(base, period);   // the lowest multiple of the game's rate that is at least 60 Hz
 }
-static void vote(ANativeWindow *w, float hz) {
+static void vote(ANativeWindow *w, float hz, double cap, int log) {
     static int resolved; if (!resolved) { resolved = 1; void *lib = dlopen("libnativewindow.so", RTLD_NOW);
         if (lib) { g_set_rate = dlsym(lib, "ANativeWindow_setFrameRate"); g_set_rate2 = dlsym(lib, "ANativeWindow_setFrameRateWithChangeStrategy"); } }
     int r = g_set_rate2 ? g_set_rate2(w, hz, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT, 0 /* ONLY_IF_SEAMLESS */)
           : g_set_rate ? g_set_rate(w, hz, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT) : -1;
-    LOG("[perf] window frame-rate vote %.0f Hz%s (thermal %s)", (double)hz, r ? " refused" : "", th_name(atomic_load(&g_tstatus)));
+    if (!log) return;
+    if (cap < 0) { LOG("[perf] window frame-rate vote %.0f Hz%s (thermal %s)", (double)hz, r ? " refused" : "", th_name(atomic_load(&g_tstatus))); return; }
+    char ml[128] = ""; float m[16]; int n = modes_now(m); size_t o = 0;
+    for (int i = 0; i < n && o < sizeof ml; i++) o += (size_t)snprintf(ml + o, sizeof ml - o, "%s%.2f", i ? " " : "", (double)m[i]);
+    LOG("[perf] window frame-rate vote %.0f Hz%s (cap %.0f Hz, DM_VOTE_HZ=cap; modes %s; thermal %s)", (double)hz, r ? " refused" : "", cap,
+        n ? ml : "not known yet", th_name(atomic_load(&g_tstatus)));
+}
+// Per present: the vote for this window, sent again when the window or the rate changes, [pace-vote] and every 5 s in cap mode (a surface
+// made again votes the marker in vulkan_present.cpp create_surface, maybe on the same ANativeWindow pointer).
+static void pace_vote_tick(ANativeWindow *w, float marker, double period, int64_t t) {
+    static ANativeWindow *voted_w; static float voted; static int64_t voted_t; static pv_hold_t hold;
+    double cap = -1; const int capm = vote_cap_mode();
+    float want = vote_for(marker, period, &cap);
+    if (capm) want = pv_hold(&hold, want, t, vote_hold_ns());   // up at once, down after DM_VOTE_HOLD_MS at the lower rate
+    { const char *e = getenv("DM_ADPF_TARGET"); const int game = !(e && (!strcmp(e, "old") || !strcmp(e, "0")));
+      pc_note("pace-vote", capm || game, "vote %s, ADPF target %s, cap hook %s; PNH-C03 / PNH-C05", capm ? "DM_VOTE_HZ=cap" : "DM_VOTE_HZ=max",
+              game ? "game" : "old (DM_ADPF_TARGET=old)", dm_pace_cap_hz ? "yes" : "no (the present rate)"); }
+    atomic_store(&g_pv_want_mhz, capm ? (int)lroundf(want * 1000) : -1);
+    if (!w || want <= 0) return;
+    const int changed = w != voted_w || fabsf(want - voted) > 0.5f;
+    if (changed || (capm && t - voted_t >= 5000000000LL)) { vote(w, want, capm ? cap : -1, changed); voted_w = w; voted = want; voted_t = t; }
+}
+// [pace-vote] PaceVote.java: the modes in, the vote out (Hz; 0 = no request, < 0 = off: DM_VOTE_HZ=max); a line in boot.log; the gear's limit.
+JNIEXPORT jfloat JNICALL Java_com_xiaoboluo_d2r_PaceVote_nativeVote(JNIEnv *env, jclass cls, jfloatArray modes) {
+    (void)cls;
+    if (modes) {
+        jsize n = (*env)->GetArrayLength(env, modes); if (n > 16) n = 16;
+        float m[16]; if (n > 0) { (*env)->GetFloatArrayRegion(env, modes, 0, n, m); memcpy(g_modes, m, (size_t)n * sizeof *m); }
+        atomic_store(&g_nmodes, n > 0 ? (int)n : 0);
+    }
+    int v = atomic_load(&g_pv_want_mhz);
+    return v < 0 ? -1.0f : v / 1000.0f;
+}
+JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_PaceVote_nativeNote(JNIEnv *env, jclass cls, jstring s) {
+    (void)cls; const char *c = s ? (*env)->GetStringUTFChars(env, s, NULL) : NULL;
+    LOG("[perf] pace-vote (java): %s", c ? c : "?");
+    if (c) (*env)->ReleaseStringUTFChars(env, s, c);
+}
+JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_PaceVote_nativeSetCap(JNIEnv *env, jclass cls, jint hz) {
+    (void)env; (void)cls;
+    if (nvn_present_cap_set) nvn_present_cap_set((int)hz);
+    else LOG("[perf] pace-vote: frame rate limit %d from the gear: this tree has no live limit (next start)", (int)hz);
 }
 
 // ---------------- [ETERNAL][measure] cpufreq / kgsl sysfs readings ----------------
@@ -464,13 +554,14 @@ int dm_sysfs_window(char *out, size_t cap) {
 // ---------------- per present ----------------
 // Performance hints are skipped when DM_ADPF=0 or when the process runs under an ARM translation layer (LDPlayer /
 // emulators: libhoudini / libndk_translation bridge these platform calls and crash in them); real devices keep them.
+static int g_off_xlat;   // [pace-vote] the hints are off for a translation layer (the vote stays as vulkan_present.cpp made it there)
 static int perf_off(void) {
     static int off = -1;
     if (off >= 0) return off;
     const char *e = getenv("DM_ADPF"); off = e && !strcmp(e, "0");
     if (!off) {
         FILE *f = fopen("/proc/self/maps", "r"); char line[512];
-        if (f) { while (fgets(line, sizeof line, f)) if (strstr(line, "libhoudini") || strstr(line, "libndk_translation")) { off = 1; break; } fclose(f); }
+        if (f) { while (fgets(line, sizeof line, f)) if (strstr(line, "libhoudini") || strstr(line, "libndk_translation")) { off = 1; g_off_xlat = 1; break; } fclose(f); }
     }
     if (off) LOG("[perf] performance hints off (%s)", e && !strcmp(e, "0") ? "DM_ADPF=0" : "ARM translation layer detected");
     return off;
@@ -479,9 +570,15 @@ void dm_stall_present(void);   // [anrfix] stall_android.c: the frame stall watc
 void dm_aperf_present(ANativeWindow *w, float marker_vote) {
     dm_stall_present();
     sysfs_tick(perf_now());   // [ETERNAL][measure] once a second; before perf_off(): plain sysfs reads are safe under a translation layer
-    if (perf_off()) return;
     double period = dm_present_period();
-    int64_t p = period > 0 && period < 1 ? (int64_t)(period * 1e9) : 16666667, t = perf_now();
+    int64_t t = perf_now();
+    // [pace-vote] the shortest present period of the session (the ADPF target of a port without a cap hook) and the window's vote, also with
+    // the hints off by DM_ADPF=0 (the vote is the display's, not the hint session's)
+    if (period > 0.004 && period < 0.2) { int64_t pn = (int64_t)(period * 1e9), m = atomic_load(&g_period_min); if (!m || pn < m) atomic_store(&g_period_min, pn); }
+    const int off = perf_off();
+    if (!g_off_xlat) pace_vote_tick(w, marker_vote, period, t);
+    if (off) return;
+    int64_t p = period > 0 && period < 1 ? (int64_t)(period * 1e9) : 16666667;
     hint_init(p, w);
     p = adpf_target(p);   // [ETERNAL][adpf] the hint target: min(period, budget) by default (DM_ADPF_TARGET_MS: fixed / auto / period)
     static unsigned frames; static int64_t prev_t, next_scan;
@@ -528,7 +625,4 @@ void dm_aperf_present(ANativeWindow *w, float marker_vote) {
     }
     if (g_hint_mgr) adpf_diag(t, g_hint_target ? g_hint_target : p);
     prev_t = t;
-    static ANativeWindow *voted_w; static float voted;
-    float want = vote_for(marker_vote, period);
-    if (w && want > 0 && (w != voted_w || fabsf(want - voted) > 0.5f)) { vote(w, want); voted_w = w; voted = want; }
 }

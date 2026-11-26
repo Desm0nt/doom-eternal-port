@@ -22,6 +22,7 @@
 // Environment switches: DM_NVN_FRAMES=N prints the call table per frame for the first N frames (default 3); DM_NVN_TSV=path writes the per-frame call table and timing to a TSV (DM_NVN_TSV_CALLS=0 writes timing only); DM_SLOWFRAME=1 writes only the per-frame breakdown of dropped frames to the log; DM_NVN_LOG=1 logs object creation.
 #include "../../host/hle.h"
 #include "nvn_protos.h"
+#include "longframe_diag.h"   // [longframe-diag] PNH-C11: DM_LONGFRAME=1 names the busiest threads of a long frame (port-common/modules/longframe-diag)
 #include "nvn_pool_flags_registry.h"
 #include "nvn_count.h"
 #include "nvn_tex.h"
@@ -1976,6 +1977,19 @@ static double present_auto_hz(double screen_hz) {
 }
 static int g_hz = -1, g_display_mode, g_hz_auto;   // g_hz_auto：有窗口、没用 DM_PRESENT_HZ 钉住——帧率跟着窗口所在屏的刷新率取整除档（每帧重读，换屏即换） | g_hz_auto: has a window and not pinned by DM_PRESENT_HZ; the frame rate takes the evenly dividing tier of the refresh rate of the screen the window is on (re-read every frame, changes with the screen)
 void nvn_present_config(int hz, int display_mode) { g_hz = hz; g_display_mode = display_mode; g_hz_auto = 0; }
+// [pace-vote] The frame cap the player / the game chose (Hz; 0 = uncapped), not the tier the pacer runs at now (DM_PACE_ADAPT's adaptive tier
+// is not a cap: 60 here): the ADPF target's period and the window's vote (perf_android.c, port-common/modules/pace-vote). [ETERNAL] own
+// version (the module's reads DM_PRESENT_MAX_HZ, which Eternal does not have): DM_PRESENT_HZ pinned = that rate (0 = uncapped), eco 30, else 60;
+// DM_VK_NATIVE=1 unpaced (DM_VK_NATIVE_PACE=0, the default; owner 26.11: no frame cap) = 0, so =1 keeps the marker vote and a 16.67 ms target.
+int etr_vkn_pace_level(void) __attribute__((weak));
+double dm_pace_cap_hz(void) {
+    if (etr_vkn_mode() == 1 && !(etr_vkn_pace_level && etr_vkn_pace_level())) return 0;
+    if (g_hz >= 0 && !g_hz_auto) return g_hz;
+#ifdef __ANDROID__
+    if (mtl_fps_target() == 30) return 30;
+#endif
+    return 60;
+}
 double front_display_refresh(char *name, size_t n);
 static void present_cfg(const win_t *o) {
     if (g_hz >= 0) return;
@@ -2075,6 +2089,10 @@ static void presented_feed(uint64_t f, double a_, double b_) {
 // interval of the present 8 back (a_ / b_ as mtl_presented_time gives them). Call before dm_nvn_frame_mark (the frame number).
 void dm_nvn_present_feed(uint64_t slot, uint64_t period, int have, double a_, double b_, double gpu_ms) {
     const uint64_t f = g_frame;
+    // [longframe-diag] [ETERNAL route B] DM_VK_NATIVE=1 never runs the HLE present's @frame_ms row: the same hook on our presents (the interval
+    // between two feeds; period 0 = uncapped, judged against 60 fps as the header does)
+    { static uint64_t lf_prev; const uint64_t lf_now = now_ns(); if (dm_lfd_on() && lf_prev) dm_lfd_frame(f, lf_now - lf_prev, period); lf_prev = lf_now;
+      static int pcd; if (!pcd) { pcd = 1; void pc_note(const char *id, int applied, const char *fmt, ...); pc_note("longframe-diag", dm_lfd_on(), "%s (route B presents)", dm_lfd_why()); } }   // [pc]
     fstat_present();
     if (gpu_ms >= 0) { g_hr[g_hn++ % HRN] = gpu_ms; g_fs_gsum += gpu_ms; g_fs_gn++; }
     display_feed(f, slot, period);
@@ -2132,6 +2150,8 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         double fr = (t0 - prev_in) / 1e6, wk = (t0 - prev_out) / 1e6, nv = atomic_exchange(&g_nvn_ns, 0) / 1e6;
         tpush(0, fr); tpush(1, wk); tpush(2, nv); XTRACE_COUNT("dm-game-frame", f); XTRACE_COUNT("dm-frame-ms", (int64_t)fr);
         trow(f, "@frame_ms", fr); trow(f, "@work_ms", wk); trow(f, "@nvn_ms", nv);
+        if (dm_lfd_on()) dm_lfd_frame(f, t0 - prev_in, present_period(o));   // [longframe-diag] a frame >= DM_LONGFRAME_X (2) x the period: the sampler logs its top 3 threads
+        { static int pcd; if (!pcd) { pcd = 1; void pc_note(const char *id, int applied, const char *fmt, ...); pc_note("longframe-diag", dm_lfd_on(), "%s", dm_lfd_why()); } }   // [pc]
         // 慢帧归因（只在开 DM_NVN_TSV 时取）：本帧出图线程 CPU 时间（换线程记 −1）、进程全部线程 CPU、取图等待按帧累计、出图调用时刻（与 GPU / 上屏时刻同基：进程起点 ms）
         // Slow-frame attribution (taken only when DM_NVN_TSV is on): this frame's present-thread CPU time (−1 if the thread changed), CPU of all threads in the process, acquire wait accumulated per frame, present call time (same base as the GPU / on-screen present times: ms since process start)
         trow(f, "@wait_ms", g_acq_wait_ns / 1e6); trow(f, "@pq_wait_ms", g_pq_wait_ns / 1e6);
