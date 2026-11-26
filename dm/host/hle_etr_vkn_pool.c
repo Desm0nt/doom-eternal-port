@@ -104,6 +104,7 @@
 // "pools: self-test" says the result.
 #ifdef DM_GAME_ETERNAL
 #include "hle.h"
+#include "hle_etr_vkn_policy.h"   // [4.1 27.11] the family policy table (defaults of the route B switches)
 #include <errno.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -783,7 +784,8 @@ void etr_vkn_pool_install(uint8_t *base, uint64_t size, uint64_t text_end) {
     }
     const vkn_dev *d = vkn_device();
     if (!d) { LOG(RED "[vkn] pools: no Vulkan device yet: pools off"); g_level = 0; return; }
-    vkn_pool_cfg cfg = {.family = vkn_policy_family_from(d->props.vendorID, d->props.deviceName, getenv("DM_GFX_SIM_GPU")), .cached = env_int("DM_VK_NATIVE_POOL_CACHED", -1),
+    vkn_pool_cfg cfg = {.family = etr_vkn_pol_info && etr_vkn_pol_info()->resolved ? etr_vkn_pol_info()->family   /* [4.1] the driver class's family */
+                                  : vkn_policy_family_from(d->props.vendorID, d->props.deviceName, getenv("DM_GFX_SIM_GPU")), .cached = env_int("DM_VK_NATIVE_POOL_CACHED", -1),
                         .selftest = env_int("DM_VK_NATIVE_POOL_SELFTEST", 3), .addr_bits = 40, .max_allocs = 0,   // [2.11] 3: + the second-buffer test
                         .device_address = (&dm_vk_bda && dm_vk_bda > 0) || (&dm_vk_desc_buf && dm_vk_desc_buf > 0),
                         .placed = (&dm_vk_map_placed && dm_vk_map_placed > 0) && env_int("DM_VK_NATIVE_POOL_PLACE", 1) > 0,

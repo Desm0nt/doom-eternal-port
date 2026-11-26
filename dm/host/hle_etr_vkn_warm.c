@@ -45,6 +45,7 @@
 // the draw path's doors or Vulkan; the build hook runs on the building thread after vkn_pso published the entry (no vkn_pso lock held).
 #ifdef DM_GAME_ETERNAL
 #include "hle.h"
+#include "hle_etr_vkn_policy.h"   // [4.1 27.11] the family policy table (defaults of the route B switches)
 #include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -584,7 +585,7 @@ void etr_vkn_warm_install(void) {
     if (atomic_load(&g_inst) || etr_vkn_mode() != VKN_NATIVE) return;
     g_mode = env_int("DM_VK_NATIVE_WARM", 1); if (g_mode < 0 || g_mode > 2) g_mode = 1;
     g_seed_mode = env_int("DM_VK_NATIVE_SEED", 1); if (g_seed_mode < 0 || g_seed_mode > 2) g_seed_mode = 1;
-    g_jobs = env_int("DM_VK_NATIVE_WARM_JOBS", 2); if (g_jobs < 0) g_jobs = 0; if (g_jobs > JOBS_MAX) g_jobs = JOBS_MAX;
+    g_jobs = etr_vkn_pol_int(VKN_RB_WARM_JOBS, "DM_VK_NATIVE_WARM_JOBS", 2);   /* [4.1] */ if (g_jobs < 0) g_jobs = 0; if (g_jobs > JOBS_MAX) g_jobs = JOBS_MAX;
     g_replay = g_mode == 1 && g_jobs > 0;   // (JOBS=0: the safe-mode step after a device lost at load - cache + list, no pre-builds)
     if (!g_mode) {
         atomic_store(&g_inst, 1);

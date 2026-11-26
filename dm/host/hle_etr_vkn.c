@@ -217,6 +217,7 @@ static int np0_check(const char *when) {
 void etr_vkn_sort_install(void) __attribute__((weak));   // [3.6 / 3.8 26.11] hle_etr_vkn_sort.c
 void etr_vkn_tricull_install(const void *main_base, uint64_t text_end) __attribute__((weak));   // [3.15 26.11] hle_etr_vkn_tricull.c
 void etr_vkn_sort_census(void) __attribute__((weak));
+void etr_vkn_pol_census(void) __attribute__((weak));   // [4.1 27.11] hle_etr_vkn_policy.c: the class and every switch's value + source
 // ---- the 10 s census (mode 2) ----
 static void *census_thread(void *arg) {
     (void)arg;
@@ -225,6 +226,7 @@ static void *census_thread(void *arg) {
         sleep(10);
         np0_check("census");
         etr_vkn_ops_census();   // package 2.5: compute, barriers, the other recording entries; the GPU-written-memory self-test once
+        if (etr_vkn_pol_census) etr_vkn_pol_census();   // [4.1 27.11] the policy line (once, again when a reader noted a new value)
         etr_vkn_vis_census();   // [2.6] visibility: schemes, queries, conditions, timestamps, "в" against "а"
         etr_vkn_pool_census();   // [1.3] a line when the pools changed (DM_VK_NATIVE_POOL != 0)
         etr_vkn_cmd_census();   // package 1.4: contexts, entries, threads, compute -> context, draws (every 10 s)

@@ -14,6 +14,7 @@
 // checked against every draw). The census line names why passes end and why the same set reopens, and the tile-traffic model MB.
 #ifdef DM_GAME_ETERNAL
 #include "hle.h"
+#include "hle_etr_vkn_policy.h"   // [4.1 27.11] the family policy table (defaults of the route B switches)
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -91,7 +92,7 @@ int etr_vkn_pass_install(void) {
     const char *e = getenv("DM_VK_NATIVE_PASSLOG");
     g_log = e && *e ? atoi(e) : 0; if (g_log < 0) g_log = 0;
     const char *pe = getenv("DM_VK_NATIVE_PLAN");   // [4.2 27.11] (1 on every GPU class: exact)
-    vkn_rp_plan_set(pe && *pe ? atoi(pe) : VKN_RP_PLAN_ON);
+    { const int pv = pe && *pe ? atoi(pe) : etr_vkn_pol_defv(VKN_RB_PLAN, VKN_RP_PLAN_ON); vkn_rp_plan_set(pv); etr_vkn_pol_notev(VKN_RB_PLAN, pv, pe && *pe); }   // [4.1]
     const char *pv = getenv("DM_VK_NATIVE_PLAN_VP"); g_plan_vp = pv && *pv ? atoi(pv) != 0 : 0;   // (0: the scissor alone bounds a draw)
     int bad = etr_vkn_native("nvnCommandBufferSetRenderTargets", (void *)n_setrt) | etr_vkn_native("nvnCommandBufferClearColor", (void *)n_clearc) |
               etr_vkn_native("nvnCommandBufferClearDepthStencil", (void *)n_cleards);

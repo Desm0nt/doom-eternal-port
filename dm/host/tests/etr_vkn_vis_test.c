@@ -41,6 +41,10 @@
 #include "../../gfx/vkn/vkn_vis.h"
 #include "../hle_etr_vkn.h"
 #include "../hle_etr_vkn_vis.h"
+#ifdef ETR_VKN_POL41
+#include "../hle_etr_vkn_policy.h"   // [4.1 27.11]
+#pragma GCC diagnostic ignored "-Wunused-function"   // (this build runs the class cases only)
+#endif
 
 static int g_checks, g_fails;
 #define CHECK(c) do { g_checks++; if (!(c)) { g_fails++; fprintf(stdout, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -459,6 +463,24 @@ static void test_class(uint32_t driver, int want_scheme, int want_cpuq) {
 static void t_turnip(void) { test_class(18, 3, 1); }   // [3.5 26.11] Turnip: "в"
 static void t_stock(void) { test_class(8, 0, 0); }
 static void t_unknown(void) { test_class(0, 0, 1); }
+#ifdef ETR_VKN_POL41
+// [4.1 27.11] the class cases again with hle_etr_vkn_policy.c linked (the table decides), an emulator's driver, and the DM_GFX_SIM_GPU models
+// on a Turnip / stock device: the scheme, the CPU-read queries, the timestamps and conditional rendering the model allows
+static void t_ldplayer(void) { test_class(4, 0, 1); }   // vendor 0x5143 "Adreno"-like, driverID of the host's driver: unknown class, "б"
+static void test_sim(const char *sim, uint32_t driver, int want_scheme, int want_cpuq, int want_ts, int want_cond) {
+    setenv("DM_GFX_SIM_GPU", sim, 1);
+    test_class(driver, want_scheme, want_cpuq);
+    CHECK_EQ(etr_vkn_vis_stat("tsmode"), want_ts);
+    const vkn_vis_caps *c = vkn_vis_caps_get(); CHECK(c != NULL); if (c) CHECK_EQ(c->cond, want_cond);
+    CHECK_EQ(etr_vkn_pol_info()->resolved, 1); CHECK_EQ(etr_vkn_pol_info()->real_cls, driver == 8 ? VKN_CLS_QCOM : VKN_CLS_TURNIP);
+    etr_vkn_pol_census();
+}
+static void ts_stock(void) { test_sim("stock", 18, 0, 0, 1, 1); }
+static void ts_mali(void) { test_sim("mali", 18, 0, 1, 1, 0); }          // conditional rendering refused by the model -> "б"
+static void ts_powervr(void) { test_sim("powervr", 18, 0, 0, 0, 0); }    // + no queries read back, no timestamps
+static void ts_xclipse(void) { test_sim("xclipse", 18, 1, 1, 1, 1); }    // "а"
+static void ts_turnip(void) { test_sim("turnip", 8, 3, 1, 1, 1); }       // the Turnip model on a stock device: "в"
+#endif
 
 // ================================================================================================================ mode 2 counting
 static void test_check(void) {
@@ -617,6 +639,7 @@ static int run_child(void (*fn)(void), const char *name) {
     int st = 0; waitpid(p, &st, 0);
     return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : 1;
 }
+#ifndef ETR_VKN_POL41
 int main(void) {
     test_pure();
     int bad = 0;
@@ -639,3 +662,13 @@ int main(void) {
     printf("etr_vkn_vis_test: pure %d checks, %d failed; children failed %d -> %s\n", g_checks, g_fails, bad, g_fails || bad ? "FAILED" : "ok");
     return g_fails || bad ? 1 : 0;
 }
+#else
+int main(void) {
+    int bad = 0;
+    bad += run_child(t_turnip, "class turnip"); bad += run_child(t_stock, "class stock qualcomm"); bad += run_child(t_unknown, "class unknown driver");
+    bad += run_child(t_ldplayer, "class emulator driver"); bad += run_child(ts_stock, "model stock"); bad += run_child(ts_mali, "model mali");
+    bad += run_child(ts_powervr, "model powervr"); bad += run_child(ts_xclipse, "model xclipse"); bad += run_child(ts_turnip, "model turnip on stock");
+    printf("etr_vkn_vis_test (4.1 policy): children failed %d -> %s\n", bad, bad ? "FAILED" : "ok");
+    return bad ? 1 : 0;
+}
+#endif
