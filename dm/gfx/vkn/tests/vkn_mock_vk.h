@@ -108,6 +108,7 @@ typedef struct mk_obj {
     VkDescriptorSetLayout set_layout; uint64_t dpool; mk_dw *dw; uint32_t ndw;   // descriptor set
     uint64_t *qv;                                                 // query pool: values ([2.8] calloc'ed, queryCount of them: route B's profiler pool holds thousands)
     uint64_t code_hash;                                           // [2.11] shader module: FNV-1a of its words (mk_cs_exec knows some modules by it)
+    int pcvar; uint32_t npcr; VkPushConstantRange pcr[4];         // [ETERNAL 3.7] module: declares a PushConstant variable; pipeline layout: its ranges
     uint32_t nbind, bind_idx; uint64_t bind_off; int exportable;  // [2.11] memory: buffers bound so far, allocated exportable; buffer: its order among them, offset
     // [stage 4: queries] occlusion pools: samples and state per query (0 undefined, 1 reset, 2 active, 3 available)
     int qocclusion; uint32_t *qocc; uint8_t *qst;
@@ -317,6 +318,7 @@ void vkGetPhysicalDeviceProperties(VkPhysicalDevice p, VkPhysicalDevicePropertie
     o->limits.maxSamplerAnisotropy = 16.0f; o->limits.maxDescriptorSetUniformBuffersDynamic = mk_dyn_limit; o->limits.minUniformBufferOffsetAlignment = 64; o->limits.maxPerStageDescriptorInputAttachments = 8; o->limits.maxDescriptorSetInputAttachments = 8;   /* [P10] */
     o->limits.maxPerStageDescriptorSampledImages = o->limits.maxDescriptorSetSampledImages = mk_sampled_limit;   /* [ETERNAL 1.5] */
     o->limits.timestampPeriod = mk_ts_period; if (mk_api_version) o->apiVersion = mk_api_version;   /* [ETERNAL 2.6] */
+    o->limits.maxPushConstantsSize = 128;   /* [ETERNAL 3.7] the spec's minimum */
 }
 // [stage 5 A0] vkn_prof.c: 4 queue families (the tests' device uses family 2), each graphics + compute with 64 valid timestamp bits
 static uint32_t mk_ts_bits = 64;
@@ -463,6 +465,13 @@ VkResult vkCreatePipelineLayout(VkDevice d, const VkPipelineLayoutCreateInfo *ci
     if (ci->setLayoutCount && !mk_find((uint64_t)(uintptr_t)ci->pSetLayouts[0], MK_DSL)) mk_err("pipeline layout of a dead set layout");
     mk_obj *o; const uint64_t h = mk_new(MK_PL, &o); o->nset = ci->setLayoutCount; o->set0 = ci->setLayoutCount ? ci->pSetLayouts[0] : VK_NULL_HANDLE;
     for (uint32_t k = 0; k < ci->setLayoutCount && k < 4; k++) o->setl[k] = ci->pSetLayouts[k];   // [ETERNAL 2.3]
+    if (ci->pushConstantRangeCount > 4) mk_err("pipeline layout: %u push-constant ranges (the mock keeps 4)", ci->pushConstantRangeCount);   // [ETERNAL 3.7]
+    o->npcr = ci->pushConstantRangeCount < 4 ? ci->pushConstantRangeCount : 4;
+    for (uint32_t k = 0; k < o->npcr; k++) {
+        const VkPushConstantRange *r = &ci->pPushConstantRanges[k]; o->pcr[k] = *r;
+        if (!r->stageFlags || (r->offset & 3) || !r->size || (r->size & 3) || r->offset + r->size > 128) mk_err("pipeline layout: push-constant range %u bad (stages %#x, %u + %u)", k, r->stageFlags, r->offset, r->size);
+        for (uint32_t j = 0; j < k; j++) if (ci->pPushConstantRanges[j].stageFlags & r->stageFlags) mk_err("pipeline layout: two push-constant ranges share a stage");
+    }
     pthread_mutex_unlock(&mk_mu);
     *out = (VkPipelineLayout)(uintptr_t)h; return VK_SUCCESS;
 }
@@ -997,7 +1006,17 @@ void vkCmdCopyBuffer(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, uint32_t n,
 void vkCmdPushConstants(VkCommandBuffer cb, VkPipelineLayout l, VkShaderStageFlags st, uint32_t off, uint32_t size, const void *v) {
     pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdPushConstants", MK_E_PUSH);
     if (!mk_find(MK_H(l), MK_PL)) mk_err("vkCmdPushConstants: dead pipeline layout");
-    (void)st; e->a[0] = MK_H(l); e->u[4] = off; e->u[5] = size; memcpy(e->u, v, size < 16 ? size : 16);
+    { mk_obj *pl = mk_find(MK_H(l), MK_PL);   // [ETERNAL 3.7] the rules of vkCmdPushConstants: every byte x stage in a range of the layout, and every
+      if (pl) for (uint32_t b = off; b < off + size; b++) {   // range overlapping a byte has all its stages in stageFlags
+          VkShaderStageFlags have = 0;
+          for (uint32_t k = 0; k < pl->npcr; k++) if (b >= pl->pcr[k].offset && b < pl->pcr[k].offset + pl->pcr[k].size) {
+              have |= pl->pcr[k].stageFlags;
+              if ((pl->pcr[k].stageFlags & st) != pl->pcr[k].stageFlags) { mk_err("vkCmdPushConstants: byte %u lies in a range of stages %#x, stageFlags %#x lacks some", b, pl->pcr[k].stageFlags, st); b = off + size; break; }
+          }
+          if (b < off + size && (have & st) != st) { mk_err("vkCmdPushConstants: byte %u of stages %#x outside the layout's ranges (%#x)", b, st, have); break; }
+      }
+      if ((off & 3) || (size & 3) || !size) mk_err("vkCmdPushConstants: offset %u size %u not multiples of 4", off, size); }
+    e->u[6] = st; e->a[0] = MK_H(l); e->u[4] = off; e->u[5] = size; memcpy(e->u, v, size < 16 ? size : 16);
     memcpy(e->pcx, v, size < sizeof e->pcx ? size : sizeof e->pcx);   // [ETERNAL 2.12]
     pthread_mutex_unlock(&mk_mu);
 }
@@ -1117,7 +1136,7 @@ static void mk_xfer_exec(const mk_obj *cbo, VkCommandBuffer cb) {   // under mk_
         const mk_ev *e = mk_ev_at(q); if (!e || e->cb != cb) continue;
         if (e->op == MK_E_BIND_PIPE && e->u[0] == VK_PIPELINE_BIND_POINT_COMPUTE) cpipe = e->a[0];
         else if (e->op == MK_E_BIND_SETS && e->u[0] == VK_PIPELINE_BIND_POINT_COMPUTE) cset = e->a[1];
-        else if (e->op == MK_E_PUSH && !e->u[4]) { memcpy(pc, e->u, sizeof pc); memcpy(pcx, e->pcx, sizeof pcx); }
+        else if (e->op == MK_E_PUSH && !e->u[4] && (e->u[6] & VK_SHADER_STAGE_COMPUTE_BIT)) { memcpy(pc, e->u, sizeof pc); memcpy(pcx, e->pcx, sizeof pcx); }   // [ETERNAL 3.7] (a graphics push is not the dispatch's)
         else if (e->op == MK_E_DISPATCH) {
             mk_cs_exec(cpipe, cset, pc, e->u);
             if (mk_cs_user) {   // [2.12]
@@ -1160,6 +1179,7 @@ VkResult vkCreateShaderModule(VkDevice d, const VkShaderModuleCreateInfo *ci, co
     if (!ci->codeSize || ci->codeSize % 4 || !ci->pCode || ci->pCode[0] != 0x07230203u) mk_err("vkCreateShaderModule: not SPIR-V (%zu bytes)", ci->codeSize);
     pthread_mutex_lock(&mk_mu); mk_obj *o; const uint64_t h = mk_new(MK_SMOD, &o); o->size = ci->codeSize;
     { uint64_t x = 1469598103934665603ull; for (size_t i = 0; ci->pCode && i < ci->codeSize / 4; i++) x = (x ^ ci->pCode[i]) * 1099511628211ull; o->code_hash = x; }   // [2.11]
+    for (size_t i = 5; ci->pCode && i < ci->codeSize / 4;) { const uint32_t wc = ci->pCode[i] >> 16; if (!wc) break; if ((ci->pCode[i] & 0xffff) == 59 && wc >= 4 && i + 3 < ci->codeSize / 4 && ci->pCode[i + 3] == 9) o->pcvar = 1; i += wc; }   // [ETERNAL 3.7]
     pthread_mutex_unlock(&mk_mu);
     *out = (VkShaderModule)(uintptr_t)h; return VK_SUCCESS;
 }
@@ -1305,6 +1325,7 @@ typedef struct mk_vstate {
     uint64_t vb[16]; VkDeviceSize vboff[16]; uint64_t ib; VkDeviceSize iboff; uint32_t itype;
     int vp, sc; VkRect2D scr; VkViewport vpv;
     int qon, condon, cond_in;   // [stage 4: queries]; [ETERNAL 2.6] cond_in: the block began inside a pass
+    uint64_t gpush;             // [ETERNAL 3.7] the layout of the last vkCmdPushConstants with a graphics stage
 } mk_vstate;
 static VkCommandBuffer mk_v_cb; static const mk_ev *mk_v_ev;
 #define MK_V(...) do { if (mk_validate_on) { mk_val_errors++; printf("VALIDATION (cb %#llx, #%llu %s): ", (unsigned long long)MK_H(mk_v_cb), (unsigned long long)mk_v_ev->seq, mk_ev_name[mk_v_ev->op]); \
@@ -1330,6 +1351,7 @@ static void mk_v_setk(mk_obj *cbo, const mk_vstate *st, uint64_t set, uint64_t p
     if (!set) { MK_V("no descriptor set %u bound for a pipeline layout with %u bindings there", k, sl->nb); return; }
     mk_obj *pb = mk_any(pl_bound);
     int compat = pb && pb->nset > k; for (uint32_t j = 0; compat && j <= k; j++) compat = pb->setl[j] == pl->setl[j];
+    if (compat && (pb->npcr != pl->npcr || memcmp(pb->pcr, pl->pcr, sizeof pb->pcr[0] * pl->npcr))) compat = 0;   // [ETERNAL 3.7] the push ranges too
     if (!compat) MK_V("set %u bound with pipeline layout %#llx, the pipeline's layout %#llx is not compatible for it", k, (unsigned long long)pl_bound, (unsigned long long)pl_draw);
     mk_obj *s = mk_find(set, MK_DSET);
     if (!s) { MK_V("descriptor set %#llx is not live (pool destroyed?)", (unsigned long long)set); return; }
@@ -1843,6 +1865,7 @@ static void mk_replay_x(mk_obj *cbo, mk_obj *src, VkCommandBuffer cb, mk_vstate 
         case MK_E_BIND_VB:
             for (uint32_t i = 0; i < e->u[1] && i < 4; i++) if (e->u[0] + i < 16) { st.vb[e->u[0] + i] = e->a[i]; st.vboff[e->u[0] + i] = e->off[i]; mk_use(cbo, e->a[i]); if (!mk_find(e->a[i], MK_BUFFER)) MK_V("dead vertex buffer"); }
             break;
+        case MK_E_PUSH: if (e->u[6] & VK_SHADER_STAGE_ALL_GRAPHICS) st.gpush = e->a[0]; break;   // [ETERNAL 3.7]
         case MK_E_BIND_IB: st.ib = e->a[0]; st.iboff = e->off[0]; st.itype = e->u[0]; mk_use(cbo, e->a[0]); if (!mk_find(e->a[0], MK_BUFFER)) MK_V("dead index buffer"); break;
         case MK_E_VIEWPORT: if (e->u[0] || e->u[1] != 1 || !(e->vp.width > 0) || e->vp.height == 0) MK_V("viewport %g x %g", e->vp.width, e->vp.height); st.vp = 1; st.vpv = e->vp; break;
         case MK_E_SCISSOR: if (e->u[0] || e->u[1] != 1 || e->rect.offset.x < 0 || e->rect.offset.y < 0) MK_V("scissor %d,%d", e->rect.offset.x, e->rect.offset.y); st.sc = 1; st.scr = e->rect; break;
@@ -1863,6 +1886,13 @@ static void mk_replay_x(mk_obj *cbo, mk_obj *src, VkCommandBuffer cb, mk_vstate 
                 mk_obj *ib = st.ib ? mk_find(st.ib, MK_BUFFER) : NULL;
                 if (!ib) MK_V("indexed draw without an index buffer");
                 else { const uint64_t isz = st.itype == VK_INDEX_TYPE_UINT32 ? 4 : 2; if (st.iboff + ((uint64_t)e->u[2] + e->u[0]) * isz > ib->size) MK_V("indices beyond the index buffer"); }
+            }
+            for (uint32_t m = 0; m < p->gp.nst && m < 2; m++) {   // [ETERNAL 3.7] a stage declaring push constants: pushed with a layout of the same ranges
+                mk_obj *mo = mk_any(MK_H(p->gp.module[m])); if (!mo || !mo->pcvar) continue;
+                mk_obj *gl = mk_any(MK_H(p->gp.layout)), *pp = st.gpush ? mk_any(st.gpush) : NULL; int ok = gl && pp && pp->npcr == gl->npcr && !memcmp(pp->pcr, gl->pcr, sizeof gl->pcr[0] * gl->npcr);
+                int covered = 0; for (uint32_t k = 0; gl && k < gl->npcr; k++) covered |= (gl->pcr[k].stageFlags & p->gp.stage[m]) != 0;
+                if (!covered) MK_V("a stage with push constants (%#x) and no push range of its stage in the pipeline layout", (unsigned)p->gp.stage[m]);
+                else if (!ok) MK_V("draw of a stage with push constants: none pushed in this buffer with a layout of the same ranges");
             }
             { mk_obj *gpl = mk_any(MK_H(p->gp.layout)); const uint32_t nsk = gpl ? (gpl->nset < 4 ? gpl->nset : 4) : 1;   // [ETERNAL 2.3] every set of the layout
               for (uint32_t k = 0; k < nsk; k++) mk_v_setk(cbo, &st, st.gsetk[k], MK_H(p->gp.layout), st.glayoutk[k], st.gdynk[k], st.gndynk[k], k); }
