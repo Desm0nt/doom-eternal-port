@@ -1,0 +1,267 @@
+// [ETERNAL route B] Host test of package 4.6, the shadow cache (dm/host/hle_etr_vkn_shcache.c alone): XXH64 against its known values;
+// held draws and the decision through a journalling recorder (the draw path's emitter and the recorder's lazy begin are stubbed here):
+// a page kept when its draws are the same as last frame, drawn when one changed / is new / is unchecked / overlaps another, a barrier
+// keeps the draws held, a clear / a write outside the cache / another context's write (vkn_img.wseq) / our own other page over it
+// lose the reference, the GPU-write registry (a range written in the last frames is not checkable; the late check after a decision),
+// the byte budget, =2 (everything drawn, would-keep counted), the model of the atlas picture: per texel min / overwrite over the frames
+// with and without the cache must be equal. A census thread runs beside the recording thread (TSan). Build + run: etr_vkn_test.sh.
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "../hle_etr_vkn_shcache.h"
+
+static int g_checks, g_fails;
+#define CHECK(c) do { g_checks++; if (!(c)) { g_fails++; fprintf(stdout, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
+#define CHECK_EQ(a, b) do { g_checks++; const long long _a = (long long)(a), _b = (long long)(b); if (_a != _b) { g_fails++; fprintf(stdout, "FAIL %s:%d: %s = %lld, want %lld\n", __FILE__, __LINE__, #a, _a, _b); } } while (0)
+
+// ---- the neighbours: a recorder whose "GPU" draws into a model atlas (per texel: overwrite or min, by the packet's pipeline)
+enum { AW = 64, AH = 64 };
+static uint16_t g_atlas_px[AH][AW];
+static vkn_img g_atlas;
+static int g_target_is_atlas = 1, g_pass_open, g_begins, g_emits, g_ends;
+struct vkn_rp_rec { int x; } g_rp;
+vkn_rp_rec *etr_vkn_rec_rp(etr_vkn_rec *r) { (void)r; return &g_rp; }
+vkn_img *vkn_rp_target0(const vkn_rp_rec *r) { (void)r; return g_target_is_atlas ? &g_atlas : NULL; }
+int vkn_rp_is_target(const vkn_rp_rec *r, const vkn_img *im) { (void)r; return im == &g_atlas ? 2 : 0; }
+int etr_vkn_rec_inside_pass_rect(etr_vkn_rec *r, const VkRect2D *rect) { (void)r; (void)rect; if (!g_pass_open) { g_pass_open = 1; g_begins++; } return 0; }
+void etr_vkn_rec_outside_pass_why(etr_vkn_rec *r, int why) { (void)r; (void)why; g_pass_open = 0; }
+void etr_vkn_sort_flush(int ctx) { (void)ctx; }
+// a packet: pipe 1 = overwrite with depth `count` over the scissor, pipe 2 = min with depth `count`
+static void gpu_draw(const etr_vkn_pkt *p) {
+    const VkRect2D s = p->dv.sc;
+    for (uint32_t y = (uint32_t)s.offset.y; y < (uint32_t)s.offset.y + s.extent.height && y < AH; y++)
+        for (uint32_t x = (uint32_t)s.offset.x; x < (uint32_t)s.offset.x + s.extent.width && x < AW; x++) {
+            const uint16_t d = (uint16_t)p->count;
+            if ((uintptr_t)p->pipe == 1) g_atlas_px[y][x] = d; else if (d < g_atlas_px[y][x]) g_atlas_px[y][x] = d;
+        }
+}
+int etr_vkn_draw_emit(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int first, int first_index) { (void)ctx; (void)cb; (void)first; (void)first_index; g_emits++; gpu_draw(p); return 0; }
+void etr_vkn_draw_emit_end(int ctx) { (void)ctx; g_ends++; }
+
+// ---- a draw as the draw path hands it over
+static uint8_t g_mem[4][256];   // game memory the draws read (index = which block)
+typedef struct { int pipe, depth, x, y, w, h, block, bad; } dr;
+static void sig_of(const dr *d, etr_vkn_shc_h *h) {
+    etr_vkn_shc_h_begin(h);
+    etr_vkn_shc_h_u64(h, (uint64_t)d->pipe); etr_vkn_shc_h_u64(h, (uint64_t)d->depth);
+    etr_vkn_shc_h_u64(h, (uint64_t)d->x << 32 | (uint32_t)d->y); etr_vkn_shc_h_u64(h, (uint64_t)d->w << 32 | (uint32_t)d->h);
+    etr_vkn_shc_h_mem(h, g_mem[d->block], sizeof g_mem[d->block]);
+    if (d->bad) etr_vkn_shc_h_bad(h, d->bad);
+}
+static etr_vkn_rec *const R = (etr_vkn_rec *)(uintptr_t)0x1000;
+static const VkCommandBuffer CB = (VkCommandBuffer)(uintptr_t)0x2000;
+// one draw of the shadow context: 1 = held, else drawn at once (the draw path would record it: the model draws it)
+static int draw(const dr *d) {
+    etr_vkn_pkt p; memset(&p, 0, sizeof p);
+    p.pipe = (VkPipeline)(uintptr_t)d->pipe; p.count = (uint32_t)d->depth;
+    p.dv.sc = (VkRect2D){{d->x, d->y}, {(uint32_t)d->w, (uint32_t)d->h}};
+    vkn_img *a = etr_vkn_shc_atlas(ETR_SHC_CTX, R);
+    if (!a) { etr_vkn_shc_event(ETR_SHC_CTX, ETR_SHC_EV_DRAW); gpu_draw(&p); return 0; }
+    etr_vkn_shc_h h; sig_of(d, &h);
+    if (etr_vkn_shc_hold(ETR_SHC_CTX, R, CB, a, &p, &h, &p.dv.sc)) return 1;
+    gpu_draw(&p); return 0;
+}
+static uint32_t g_slot;
+static void frame_begin(void) { etr_vkn_shc_rec_begin(ETR_SHC_CTX, g_slot); g_slot ^= 1; }
+static void frame_close(uint64_t f) { etr_vkn_shc_event(ETR_SHC_CTX, ETR_SHC_EV_CLOSE); g_pass_open = 0; etr_vkn_shc_frame_end(f); }
+
+// the scene of one frame: page A (0,0 32x32): restore (overwrite 900) + caster (min d_a); page B (32,0 32x32): restore + caster (min d_b)
+static void scene(int d_a, int d_b, int barrier_between) {
+    const dr ra = {1, 900, 0, 0, 32, 32, 0, 0}, rb = {1, 900, 32, 0, 32, 32, 0, 0};
+    const dr ca = {2, d_a, 0, 0, 32, 32, 1, 0}, cb = {2, d_b, 32, 0, 32, 32, 2, 0};
+    draw(&ra); draw(&rb);
+    if (barrier_between) etr_vkn_shc_event(ETR_SHC_CTX, ETR_SHC_EV_BARRIER);
+    draw(&ca); draw(&cb);
+}
+static uint16_t g_ref_px[AH][AW];
+static void reference_scene(int d_a, int d_b) {   // the picture without any cache
+    for (int y = 0; y < 32; y++) for (int x = 0; x < 64; x++) g_ref_px[y][x] = 900;
+    for (int y = 0; y < 32; y++) for (int x = 0; x < 32; x++) { if (d_a < g_ref_px[y][x]) g_ref_px[y][x] = (uint16_t)d_a; if (d_b < g_ref_px[y][x + 32]) g_ref_px[y][x + 32] = (uint16_t)d_b; }
+}
+static int same_picture(void) { return !memcmp(g_atlas_px[0], g_ref_px[0], sizeof g_atlas_px[0] * 32); }
+
+static void test_xxh64(void) {
+    CHECK(etr_vkn_shc_xxh64("", 0, 0) == 0xEF46DB3751D8E999ull);
+    CHECK(etr_vkn_shc_xxh64("a", 1, 0) == 0xD24EC4F1A98C6E5Bull);
+    CHECK(etr_vkn_shc_xxh64("abc", 3, 0) == 0x44BC2CF5AD770999ull);
+    static const char m[] = "Nobody inspects the spammish repetition";
+    CHECK(etr_vkn_shc_xxh64(m, sizeof m - 1, 0) == 0xFBCEA83C8A378BF1ull);
+}
+
+static void reset(int mode) {
+    etr_vkn_shc_test_reset(mode, 4096);
+    memset(&g_atlas, 0, sizeof g_atlas);
+    g_atlas.d.format = VK_FORMAT_D16_UNORM; g_atlas.d.w = 4096; g_atlas.d.h = 2048; g_atlas.d.levels = 1; g_atlas.d.layers = 1; g_atlas.d.samples = VK_SAMPLE_COUNT_1_BIT;
+    memset(g_atlas_px, 0, sizeof g_atlas_px); memset(g_mem, 0, sizeof g_mem);
+    g_target_is_atlas = 1; g_pass_open = 0; g_begins = g_emits = g_ends = 0; g_slot = 0;
+}
+
+static void test_keep(void) {
+    reset(ETR_SHC_ON);
+    uint64_t f = 0;
+    // frame 1: no reference, everything drawn
+    frame_begin(); scene(100, 200, 0); frame_close(++f);
+    reference_scene(100, 200);
+    CHECK(same_picture()); CHECK_EQ(g_emits, 4); CHECK_EQ(etr_vkn_shc_stat("kept_pages"), 0);
+    CHECK_EQ(etr_vkn_shc_stat("held"), 4);
+    // frame 2: the same: both pages kept, nothing recorded, no pass begun
+    g_emits = 0; g_begins = 0;
+    frame_begin(); scene(100, 200, 0); frame_close(++f);
+    CHECK(same_picture()); CHECK_EQ(g_emits, 0); CHECK_EQ(g_begins, 0); CHECK_EQ(etr_vkn_shc_stat("kept_pages"), 2); CHECK_EQ(etr_vkn_shc_stat("nopass"), 1);
+    // frame 3: page B's caster moved: A kept, B drawn (restore + caster), the picture is the reference's
+    g_emits = 0; memcpy(g_mem[2], "moved", 5);
+    frame_begin(); scene(100, 150, 0); frame_close(++f);
+    reference_scene(100, 150);
+    CHECK(same_picture()); CHECK_EQ(g_emits, 2); CHECK_EQ(etr_vkn_shc_stat("kept_pages"), 3); CHECK_EQ(etr_vkn_shc_stat("diff"), 1);
+    // frame 4: the caster of B moves back far (depth bigger than before): the restore must win - B drawn again
+    g_emits = 0; memcpy(g_mem[2], "back!", 5);
+    frame_begin(); scene(100, 600, 0); frame_close(++f);
+    reference_scene(100, 600);
+    CHECK(same_picture()); CHECK_EQ(g_emits, 2);
+    // frame 5: the same as 4: both kept; a barrier between the restores and the casters keeps everything held
+    g_emits = 0;
+    frame_begin(); scene(100, 600, 1); frame_close(++f);
+    CHECK(same_picture()); CHECK_EQ(g_emits, 0); CHECK(etr_vkn_shc_stat("barrier") >= 1);
+    // frame 6: a compute between the restores and the casters: two sequences; this frame both drawn (sequence numbers changed)
+    g_emits = 0;
+    frame_begin();
+    { const dr ra = {1, 900, 0, 0, 32, 32, 0, 0}, rb = {1, 900, 32, 0, 32, 32, 0, 0}; draw(&ra); draw(&rb); }
+    etr_vkn_shc_event(ETR_SHC_CTX, ETR_SHC_EV_OUTSIDE);
+    { const dr ca = {2, 100, 0, 0, 32, 32, 1, 0}, cb = {2, 600, 32, 0, 32, 32, 2, 0}; draw(&ca); draw(&cb); }
+    frame_close(++f);
+    CHECK(same_picture());
+    // frame 7: the same split again: sequence 0 (the restores) - our sequence 1 wrote its pages after it: drawn; sequence 1 - kept?
+    // no: sequence 0 was drawn this frame over its pages, so sequence 1's reference is lost too. Exact either way: the picture
+    g_emits = 0;
+    frame_begin();
+    { const dr ra = {1, 900, 0, 0, 32, 32, 0, 0}, rb = {1, 900, 32, 0, 32, 32, 0, 0}; draw(&ra); draw(&rb); }
+    etr_vkn_shc_event(ETR_SHC_CTX, ETR_SHC_EV_OUTSIDE);
+    { const dr ca = {2, 100, 0, 0, 32, 32, 1, 0}, cb = {2, 600, 32, 0, 32, 32, 2, 0}; draw(&ca); draw(&cb); }
+    frame_close(++f);
+    CHECK(same_picture()); CHECK_EQ(g_emits, 4); CHECK(etr_vkn_shc_stat("ref_ours") >= 2);
+}
+
+static void test_lost(void) {
+    reset(ETR_SHC_ON);
+    uint64_t f = 0;
+    frame_begin(); scene(100, 200, 0); frame_close(++f);
+    reference_scene(100, 200);
+    // another context wrote the atlas (a pass of its own: the stamp counts it)
+    g_atlas.wseq++; for (int x = 0; x < 64; x++) g_atlas_px[5][x] = 7;
+    g_emits = 0; frame_begin(); scene(100, 200, 0); frame_close(++f);
+    CHECK(same_picture()); CHECK_EQ(g_emits, 4); CHECK_EQ(etr_vkn_shc_stat("ref_wseq"), 1);
+    // a depth clear in the shadow context: dirty, everything drawn next frame
+    etr_vkn_shc_clear(ETR_SHC_CTX, R, 1); for (int x = 0; x < 64; x++) g_atlas_px[3][x] = 0;
+    g_emits = 0; frame_begin(); scene(100, 200, 0); frame_close(++f);
+    CHECK(same_picture()); CHECK_EQ(g_emits, 4); CHECK(etr_vkn_shc_stat("ref_dirty") >= 1);
+    // a draw the cache cannot hold (indirect) into the atlas: drawn at once, dirty
+    g_emits = 0; frame_begin(); scene(100, 200, 0);
+    etr_vkn_shc_dirty(ETR_SHC_CTX, ETR_SHC_B_INDIRECT); { etr_vkn_pkt p; memset(&p, 0, sizeof p); p.pipe = (VkPipeline)(uintptr_t)2; p.count = 50; p.dv.sc = (VkRect2D){{0, 0}, {8, 8}}; gpu_draw(&p); }
+    frame_close(++f);
+    CHECK_EQ(g_emits, 0);   // (this frame's held draws were the same as last frame's: kept before the indirect draw)
+    reference_scene(100, 200); for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) g_ref_px[y][x] = 50;
+    CHECK(same_picture());
+    g_emits = 0; frame_begin(); scene(100, 200, 0); frame_close(++f);
+    reference_scene(100, 200);
+    CHECK(same_picture()); CHECK_EQ(g_emits, 4);   // (the indirect draw's texels: restored by drawing A again)
+    // an unchecked draw (heap textures): its page is always drawn; the other page is kept
+    g_emits = 0; frame_begin(); scene(100, 200, 0); frame_close(++f);
+    CHECK_EQ(g_emits, 0);
+    g_emits = 0; frame_begin();
+    { const dr ra = {1, 900, 0, 0, 32, 32, 0, ETR_SHC_B_HEAP}, rb = {1, 900, 32, 0, 32, 32, 0, 0}, ca = {2, 100, 0, 0, 32, 32, 1, 0}, cb = {2, 200, 32, 0, 32, 32, 2, 0};
+      draw(&ra); draw(&rb); draw(&ca); draw(&cb); }
+    frame_close(++f);
+    CHECK(same_picture()); CHECK_EQ(g_emits, 2); CHECK(etr_vkn_shc_stat("unchecked") >= 1);
+    // overlapping different rectangles: nothing kept
+    for (int k = 0; k < 2; k++) {
+        g_emits = 0; frame_begin();
+        { const dr a = {1, 900, 0, 0, 32, 32, 0, 0}, b = {2, 300, 16, 0, 32, 32, 1, 0}; draw(&a); draw(&b); }
+        frame_close(++f);
+    }
+    CHECK_EQ(g_emits, 2); CHECK(etr_vkn_shc_stat("overlap") >= 1);
+    // a target change between draws of the same atlas set: decided at once (no draws of another set are held)
+    g_target_is_atlas = 0; etr_vkn_shc_targets(ETR_SHC_CTX, 1, NULL); g_target_is_atlas = 1;
+    CHECK_EQ(etr_vkn_shc_held(ETR_SHC_CTX), 0);
+}
+
+static void test_registry(void) {
+    reset(ETR_SHC_ON);
+    uint64_t f = 0;
+    // block 1 is written by a compute shader each frame: page A is never checkable, B is kept
+    for (int k = 0; k < 3; k++) {
+        g_emits = 0; frame_begin();
+        etr_vkn_shc_gpu_wrote((uint64_t)(uintptr_t)g_mem[1] + 16, 32);
+        scene(100, 200, 0); frame_close(++f);
+    }
+    CHECK_EQ(g_emits, 2); CHECK(etr_vkn_shc_stat("b_gpuw") >= 3);
+    // the writer stops: after the window (3 frames) the page is checkable again, then kept
+    for (int k = 0; k < 6; k++) { g_emits = 0; frame_begin(); scene(100, 200, 0); frame_close(++f); }
+    CHECK_EQ(g_emits, 0);
+    // a late writer: kept this frame, then a write of its block appears in the same frame (another thread): counted, drawn next frame
+    g_emits = 0; frame_begin(); scene(100, 200, 0); etr_vkn_shc_event(ETR_SHC_CTX, ETR_SHC_EV_OUTSIDE);
+    CHECK_EQ(g_emits, 0);
+    etr_vkn_shc_gpu_wrote((uint64_t)(uintptr_t)g_mem[2], 8);
+    frame_close(++f);
+    frame_begin(); CHECK_EQ(etr_vkn_shc_stat("late"), 1);
+    scene(100, 200, 0); frame_close(++f);
+    CHECK(g_emits >= 2);
+    // the budget: blocks over it are not checkable
+    reset(ETR_SHC_ON); etr_vkn_shc_test_reset(ETR_SHC_ON, 0);
+    f = 0;
+    for (int k = 0; k < 2; k++) { g_emits = 0; frame_begin(); scene(100, 200, 0); frame_close(++f); }
+    CHECK_EQ(g_emits, 4); CHECK(etr_vkn_shc_stat("b_budget") >= 4);
+}
+
+static void test_verify(void) {
+    reset(ETR_SHC_VERIFY);
+    uint64_t f = 0;
+    for (int k = 0; k < 3; k++) { g_emits = 0; frame_begin(); scene(100, 200, 0); frame_close(++f); }
+    reference_scene(100, 200);
+    CHECK(same_picture()); CHECK_EQ(g_emits, 4); CHECK_EQ(etr_vkn_shc_stat("kept_pages"), 4);   // (2 frames x 2 pages would be kept; drawn)
+    CHECK(etr_vkn_shc_stat("v_skip") >= 1);   // (no device here: the copies are not made)
+}
+
+// a random walk: casters move or stand, blocks change, writes outside the cache, splits; the picture must match the reference
+static uint32_t rnd(uint32_t *s) { *s = *s * 1664525u + 1013904223u; return *s >> 8; }
+static void test_random(void) {   // (reset by main before the other threads start)
+    uint32_t s = 12345; uint64_t f = 0; int da = 100, db = 200; uint64_t kept0 = 0;
+    for (int k = 0; k < 400; k++) {
+        if (rnd(&s) % 3 == 0) { da = 50 + (int)(rnd(&s) % 800); memcpy(g_mem[1], &da, sizeof da); }
+        if (rnd(&s) % 4 == 0) { db = 50 + (int)(rnd(&s) % 800); memcpy(g_mem[2], &db, sizeof db); }
+        const int ev = (int)(rnd(&s) % 16);
+        frame_begin();
+        scene(da, db, ev == 1);
+        if (ev == 2) { g_atlas.wseq++; for (int x = 0; x < 64; x++) g_atlas_px[(int)(rnd(&s) % 32)][x] = 1; }   // a foreign write
+        frame_close(++f);
+        if (ev == 2) continue;   // (the picture differs from the scene now; the next frame must repair it)
+        reference_scene(da, db);
+        if (!same_picture()) { CHECK(!"picture differs"); break; }
+        kept0 = etr_vkn_shc_stat("kept_pages");
+    }
+    CHECK(kept0 > 50);
+}
+
+static atomic_int g_stop;
+static void *census(void *a) { (void)a; while (!atomic_load(&g_stop)) { etr_vkn_shc_census(); (void)etr_vkn_shc_stat("held"); } return NULL; }
+static void *writer(void *a) { (void)a; uint64_t n = 0; while (!atomic_load(&g_stop)) { etr_vkn_shc_gpu_wrote(0x10000000ull + (n++ % 512) * 4096, 64); usleep(20); } return NULL; }
+
+int main(void) {
+    test_xxh64();
+    test_keep();
+    test_lost();
+    test_registry();
+    test_verify();
+    reset(ETR_SHC_ON);
+    pthread_t t1, t2; atomic_store(&g_stop, 0);
+    pthread_create(&t1, NULL, census, NULL); pthread_create(&t2, NULL, writer, NULL);
+    test_random();
+    atomic_store(&g_stop, 1); pthread_join(t1, NULL); pthread_join(t2, NULL);
+    printf("etr_vkn_shcache_test: %d checks, %d failed\n", g_checks, g_fails);
+    return g_fails ? 1 : 0;
+}

@@ -116,6 +116,19 @@
 #include "hle_etr_vkn_pc16.h"    // [3.7] the 16 bytes per draw as push constants (the SPIR-V rewrite)
 #include "hle_etr_vkn_tricull.h" // [3.15 26.11] the pre-pass without the culling geometry stage
 #include "hle_etr_vkn_warm.h"    // [3.3] the warm-up: a program is ready, the doors its replay builds through (end of this file)
+#include "hle_etr_vkn_shcache.h" // [4.6 27.11] the shadow cache (weak: a link without it never holds a draw)
+#pragma weak etr_vkn_shc_mode
+#pragma weak etr_vkn_shc_atlas
+#pragma weak etr_vkn_shc_hold
+#pragma weak etr_vkn_shc_dirty
+#pragma weak etr_vkn_shc_gpu_wrote
+#pragma weak etr_vkn_shc_h_begin
+#pragma weak etr_vkn_shc_h_u64
+#pragma weak etr_vkn_shc_h_bytes
+#pragma weak etr_vkn_shc_h_mem
+#pragma weak etr_vkn_shc_h_tex
+#pragma weak etr_vkn_shc_h_bad
+int etr_vkn_vis_writer_would(etr_vkn_rec *r) __attribute__((weak));   // [4.6] hle_etr_vkn_vis.c
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -1055,10 +1068,11 @@ static int resolve_one(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, float
     }
     return 0;
 }
+static __thread vkn_img **t_shc_ims;   // [4.6 27.11] resolve: the image of every binding (the shadow cache's signature reads their write counters)
 static int resolve(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, float vw, float vh, resolved *rs) {
     rs->nd = 0;
     VkSampler defs = VK_NULL_HANDLE; rinfo ri;
-    for (int i = 0; i < g->nb; i++) { if (resolve_one(c, g, st, vw, vh, i, &rs->d[rs->nd], &ri, &defs)) return -1; rs->nd++; }
+    for (int i = 0; i < g->nb; i++) { if (resolve_one(c, g, st, vw, vh, i, &rs->d[rs->nd], &ri, &defs)) return -1; if (t_shc_ims) t_shc_ims[rs->nd] = ri.im; rs->nd++; }
     return 0;
 }
 // [3.14] the inputs of binding i (read without side effects): what its descriptor depends on besides the epochs. Class: 0 = the program and
@@ -1516,6 +1530,121 @@ void etr_vkn_draw_cur(int ctx, uint64_t *key, int *kind, uint32_t *count, int *i
 static void cur_set(int i, const gprog *g, int wv, int count, uint64_t ind) {
     g_cur[i].key = g->skey[4] ? g->skey[4] : g->skey[0]; g_cur[i].kind = wv ? 1 : g->mod[4] ? 2 : 0; g_cur[i].count = ind ? 0 : (uint32_t)count; g_cur[i].ind = ind != 0;
 }
+// ---------------------------------------------------------------- [4.6 27.11] the shadow cache (hle_etr_vkn_shcache.h: the rule, why exact)
+static int g_shc;   // DM_VK_NATIVE_SHCACHE in effect (read at install)
+// a draw with its own fragment stage writing storage: those ranges are GPU-written game memory (the cache never trusts them)
+static void shc_fs_writes(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st) {
+    for (int k = 0; k < g->nb; k++) {
+        const xbind *b = &g->b[k];
+        if (g->bst[k] != 4 || b->type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) continue;
+        const int ns = k_ns[4]; uint64_t a = 0, n = 0;
+        if (b->source == S_STORAGE && st && b->slot < ETR_OPS_SLOTS) { a = st->sb[ns][b->slot].addr; n = st->sb[ns][b->slot].size; }
+        else if (b->source == S_SSBO_UBO) (void)ssbo_range(c, st, ns, b, &a, &n);
+        if (a && n) etr_vkn_shc_gpu_wrote(a, n);
+    }
+}
+// the signature of a draw: every input the GPU reads (contents, not where our copies of them lie)
+static void shc_sig(dctx *c, const gprog *g, const resolved *rs, vkn_img *const *ims, const vkn_img *atlas, const etr_vkn_pkt *q, int prim, int itype, int count,
+                    uint64_t ib, uint64_t isz, int ns, etr_vkn_shc_h *h) {
+    etr_vkn_shc_h_begin(h);
+    etr_vkn_shc_h_u64(h, (uint64_t)(uintptr_t)g); etr_vkn_shc_h_u64(h, (uint64_t)(uintptr_t)q->pipe);
+    etr_vkn_shc_h_u64(h, (uint64_t)(uint32_t)prim << 32 | (uint32_t)itype); etr_vkn_shc_h_u64(h, (uint64_t)(uint32_t)count);
+    etr_vkn_shc_h_bytes(h, &q->dv, sizeof q->dv);
+    if (q->has_pc) etr_vkn_shc_h_bytes(h, q->pc, sizeof q->pc);
+    if (g->heaps) etr_vkn_shc_h_bad(h, ETR_SHC_B_HEAP);   // (a texture by heap index: which image and its content are not in the signature)
+    for (uint32_t k = 0; k < rs->nd && (int)k < g->nb; k++) {
+        const xbind *b = &g->b[k]; const rdesc *d = &rs->d[k];
+        etr_vkn_shc_h_u64(h, (uint64_t)b->source << 32 | (uint32_t)d->t);
+        switch (b->source) {
+        case S_SUPPORT: case S_C1: etr_vkn_shc_h_u64(h, (uint64_t)(uintptr_t)d->buf); etr_vkn_shc_h_u64(h, d->off); etr_vkn_shc_h_u64(h, d->range); break;   // (our constant blocks)
+        case S_UNIFORM: case S_STORAGE: case S_SSBO_UBO:
+            if (d->src) etr_vkn_shc_h_mem(h, d->src, d->range); else etr_vkn_shc_h_u64(h, 0x2e40);   // (no resource: zeros / the sink)
+            break;
+        case S_TEXTURE: case S_TEX_UBO:
+            if (ims && ims[k] == atlas) { etr_vkn_shc_h_bad(h, ETR_SHC_B_ATLAS); break; }
+            etr_vkn_shc_h_u64(h, (uint64_t)(uintptr_t)d->view); etr_vkn_shc_h_u64(h, (uint64_t)(uintptr_t)d->samp); etr_vkn_shc_h_u64(h, (uint64_t)d->layout); etr_vkn_shc_h_u64(h, d->gen);
+            etr_vkn_shc_h_tex(h, ims ? ims[k] : NULL);
+            break;
+        default: etr_vkn_shc_h_bad(h, ETR_SHC_B_TABLE);   // driver tables, storage images, pools: read through what the signature cannot see
+        }
+    }
+    for (int s = 0; s < ns; s++) {
+        if (c->vb[s].addr) etr_vkn_shc_h_mem(h, (const void *)(uintptr_t)c->vb[s].addr, c->vb[s].size ? c->vb[s].size : 1);
+        else etr_vkn_shc_h_u64(h, 0x0b00 + (uint64_t)s);
+    }
+    etr_vkn_shc_h_mem(h, (const void *)(uintptr_t)ib, (uint64_t)count * (itype == NVN_INDEX_TYPE_UNSIGNED_BYTE ? 1 : isz));
+}
+// A draw of CLUSTER_SETUP_SHADOWS into the atlas: 1 = held by the cache (nothing recorded now); 0 = the caller records it (the cache counted
+// it as a write outside itself when it cannot hold it)
+static int shc_try(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, const uint8_t *ctx, const gprog *g, const etr_vkn_ops_ctx *st, const resolved *rs,
+                   vkn_img *const *ims, vkn_img *atlas, int prim, int itype, int count, uint64_t ib, uint64_t isz, uint64_t ind, VkBuffer ibuf, uint64_t ioff,
+                   VkDescriptorSet set, uint32_t ndyn, const uint32_t *dyn, int ever, const float vp[4], const int32_t sc[4]) {
+    const int why = !rs ? ETR_SHC_B_NORES : ind ? ETR_SHC_B_INDIRECT
+                  : !etr_vkn_vis_draw_plain(r) || (etr_vkn_vis_writer_would && etr_vkn_vis_writer_would(r)) ? ETR_SHC_B_VIS
+                  : g->mod[4] && fs_storage(g) ? ETR_SHC_B_FSSTORE : g->gs_mod ? ETR_SHC_B_GS : ETR_SHC_B_OK;
+    int samples_atlas = 0; for (uint32_t k = 0; rs && k < rs->nd; k++) samples_atlas |= ims[k] == atlas;
+    // (a draw sampling the atlas must not move past a barrier with the atlas draws before it: never held)
+    if (why || samples_atlas) { etr_vkn_shc_dirty(i, why ? why : ETR_SHC_B_ATLAS); return 0; }
+    // the defaults the draw path would set once the pass is open (the pass is the atlas' level 0: its size)
+    const uint32_t W = atlas->d.w, H = atlas->d.h;
+    if (!(ever & 1) || !(vp[2] > 0) || vp[3] == 0) { etr_vkn_state_viewport(i, 0, 0, (float)W, (float)H); KA(c, c_vp_default, 1); }
+    if (!(ever & 2)) { etr_vkn_state_scissor(i, 0, 0, (int)W, (int)H); KA(c, c_vp_default, 1); }
+    else if (sc[2] < 0 || sc[3] < 0 || sc[0] < 0 || sc[1] < 0 || (uint32_t)sc[0] + (uint32_t)sc[2] > W || (uint32_t)sc[1] + (uint32_t)sc[3] > H) {
+        int32_t x = sc[0] < 0 ? 0 : sc[0], y = sc[1] < 0 ? 0 : sc[1];
+        if ((uint32_t)x > W) x = (int32_t)W;
+        if ((uint32_t)y > H) y = (int32_t)H;
+        int32_t w = sc[2] < 0 ? 0 : sc[2], h = sc[3] < 0 ? 0 : sc[3];
+        if ((uint32_t)(x + w) > W) w = (int32_t)W - x;
+        if ((uint32_t)(y + h) > H) h = (int32_t)H - y;
+        etr_vkn_state_scissor(i, x, y, w, h); KA(c, c_sc_clamped, 1);
+    }
+    vkn_rp_info inf; memset(&inf, 0, sizeof inf);
+    inf.ncolor = 0; inf.depth = atlas->d.format; inf.samples = VK_SAMPLE_COUNT_1_BIT; inf.w = W; inf.h = H;
+    const VkRenderPass rp = vkn_rp_compatible(&inf);
+    etr_vkn_state_bind bnd = {.layout = g->pl, .pass = rp, .subpass = 0, .pass_compat = 0, .restart = (uint8_t)(c->restart && is_strip(prim)),
+                              .mod = g->mod, .vs_inputs = g->vs_inputs, .prog_id = (uint64_t)(uintptr_t)g, .dry = 1};
+    const VkPipeline pipe = rp ? etr_vkn_state_draw(ctx, i, cb, prim, &bnd) : VK_NULL_HANDLE;
+    if (!pipe) { etr_vkn_shc_dirty(i, ETR_SHC_B_PIPE); return 0; }
+    static __thread etr_vkn_pkt pkt;
+    etr_vkn_pkt *q = &pkt;
+    memset(q, 0, offsetof(etr_vkn_pkt, dyn));
+    const uint32_t si = g->heaps ? 2 : 0;
+    q->pipe = pipe; q->pl = g->pl; q->wpl = VK_NULL_HANDLE; q->set = set; q->si = si; q->ndyn = ndyn; memcpy(q->dyn, dyn, sizeof *dyn * ndyn);
+    if (g->heaps) { q->hs[0] = vkn_heap_set(etr_vkn_tex_heap_any()); q->hs[1] = vkn_heap_set(etr_vkn_samp_heap_any()); }
+    q->wset = VK_NULL_HANDLE; q->wdyn = 0;
+    int32_t ns = *(const int32_t *)(ctx + C_NSTREAM); if (ns < 0) ns = 0; if (ns > NVB - 1) ns = NVB - 1;
+    q->nvb = (uint32_t)ns; for (int s = 0; s < ns; s++) vb_get(c, &c->vb[s], &q->vb[s], &q->vbo[s]);
+    q->nullb = g_zero.buf; q->nullo = g_zero.off;
+    q->ib = ibuf; q->ibo = ioff; q->itype = isz == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
+    q->count = (uint32_t)count; q->indirect = 0; q->ab = VK_NULL_HANDLE; q->abo = 0;
+    q->cls = 0; q->kind = g->mod[4] ? ETR_SORT_K_OWNFS : ETR_SORT_K_PLAIN;
+    etr_vkn_state_dyn_values(i, &q->dv);
+    q->has_pc = g->pc_st != 0;
+    if (q->has_pc) {
+        if (g->pc_st & 1) pc_bytes(c, st, 0, q->pc + ETR_PC16_VS_OFF); else memset(q->pc + ETR_PC16_VS_OFF, 0, 16);
+        if (g->pc_st & 16) pc_bytes(c, st, 1, q->pc + ETR_PC16_FS_OFF); else memset(q->pc + ETR_PC16_FS_OFF, 0, 16);
+    }
+    // the page: the scissor it is drawn with, inside the atlas
+    int64_t x0 = q->dv.sc.offset.x, y0 = q->dv.sc.offset.y, x1 = x0 + q->dv.sc.extent.width, y1 = y0 + q->dv.sc.extent.height;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > W) x1 = W;
+    if (y1 > H) y1 = H;
+    if (x1 < x0) x1 = x0;
+    if (y1 < y0) y1 = y0;
+    const VkRect2D rect = {{(int32_t)x0, (int32_t)y0}, {(uint32_t)(x1 - x0), (uint32_t)(y1 - y0)}};
+    etr_vkn_shc_h h; shc_sig(c, g, rs, ims, atlas, q, prim, itype, count, ib, isz, ns, &h);
+    if (!etr_vkn_shc_hold(i, r, cb, atlas, q, &h, &rect)) return 0;
+    // held: what the draw path does for a draw it hands over (as the sort's taken draws)
+    if (q->has_pc) { KA(c, c_pc_push, 1); KA(c, c_pc_draws, 1); }
+    if (g->ring16) KA(c, c_pc_ring_draws, 1);
+    cur_set(i, g, 0, count, 0);
+    if (etr_vkn_vis_draw_begin(r)) atomic_fetch_add_explicit(&c_drop[DR_VIS], 1, RLX);   // (plain: never skips, nothing recorded)
+    if (etr_vkn_fault_draw) etr_vkn_fault_draw(i, c->rid, g->skey[4] ? g->skey[4] : g->skey[0], 0, (uint32_t)count);
+    etr_vkn_vis_draw_end(r);
+    KA(c, c_draw, 1);
+    return 1;
+}
 static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int prim, int itype, int count, uint64_t ib, uint64_t ind) {
     const uint8_t *ctx = ctx_ptr(i);
     if (!ctx) { drop(DR_NOREC); return; }
@@ -1530,6 +1659,8 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     if (gs != GP_READY) { drop(gs == GP_QUEUED ? DR_PENDING : DR_FAILED); return; }
     if (!zero_ready()) { drop(DR_SET); return; }
     vkn_mprof_mark((uint32_t)i, VKN_MP_D_STATE);
+    vkn_img *const sha = g_shc && i == ETR_SHC_CTX ? etr_vkn_shc_atlas(i, r) : NULL;   // [4.6 27.11] a draw of the shadow cache (its inputs by the full resolve)
+    vkn_img *shims[NBG]; const resolved *shrs = NULL;
     // 2. buffers
     VkBuffer ibuf, abuf = VK_NULL_HANDLE; uint64_t ioff, aoff = 0;
     if (byte) { if (widen8(c, ib, count, prim, &ibuf, &ioff)) { drop(DR_INDEX); return; } }
@@ -1558,20 +1689,26 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     VkDescriptorSet set = VK_NULL_HANDLE; uint32_t ndyn = 0, dyn[NDYN];
     const uint64_t gen = st ? st->gen : 0;
     c->last_m = NULL;
-    if (g_fast && (g_cost & ETR_COST_FAST)) {   // [3.14] the set by content (memo), =2 checked against today's full resolve
+    if (!sha && g_fast && (g_cost & ETR_COST_FAST)) {   // [3.14] the set by content (memo), =2 checked against today's full resolve
         if (draw_set_fast(c, g, st, i, vp[2], vp[3], &set, &ndyn, dyn)) { drop(DR_SET); return; }
-    } else if ((g_cost & ETR_COST_FAST) && c->f_ok && c->f_g == g && c->f_gen == gen && c->f_ovg == c->ov_gen && c->f_w == vp[2] && c->f_h == vp[3] && c->f_set) {
+    } else if (!sha && (g_cost & ETR_COST_FAST) && c->f_ok && c->f_g == g && c->f_gen == gen && c->f_ovg == c->ov_gen && c->f_w == vp[2] && c->f_h == vp[3] && c->f_set) {
         set = c->f_set; ndyn = c->f_ndyn; memcpy(dyn, c->f_dyn, sizeof *dyn * ndyn); KA(c, c_set_fast, 1);
     } else {
         static __thread resolved rs;
         t_draw_ctx = i;   // [pic29]
         if (etr_vkn_stale_draw_key) etr_vkn_stale_draw_key(g->skey[4] ? g->skey[4] : g->skey[0]);   // [С4/1 fast30] the stale census names the draw
-        if (resolve(c, g, st, vp[2], vp[3], &rs) || !(set = set_for(c, g, &rs))) { c->f_ok = 0; drop(DR_SET); return; }
+        if (sha) { memset(shims, 0, sizeof shims); t_shc_ims = shims; }
+        const int rf = resolve(c, g, st, vp[2], vp[3], &rs);
+        t_shc_ims = NULL;
+        if (rf || !(set = set_for(c, g, &rs))) { c->f_ok = 0; drop(DR_SET); return; }
+        if (sha) shrs = &rs;
         if (g->pc_would) pc_verify(c, g, st, &rs);   // [3.7] =2
         for (uint32_t k = 0; k < rs.nd && ndyn < NDYN; k++) if (rs.d[k].dynamic) dyn[ndyn++] = rs.d[k].dyn;
         c->f_g = g; c->f_gen = gen; c->f_ovg = c->ov_gen; c->f_w = vp[2]; c->f_h = vp[3]; c->f_ok = 1; c->f_set = set; c->f_ndyn = ndyn; memcpy(c->f_dyn, dyn, sizeof *dyn * ndyn);
     }
     vkn_mprof_mark((uint32_t)i, VKN_MP_D_SETS);
+    if (g_shc && g->mod[4] && fs_storage(g)) shc_fs_writes(c, g, st);   // [4.6] the GPU-written ranges the shadow cache must not trust
+    if (sha && shc_try(c, r, i, cb, ctx, g, st, shrs, shims, sha, prim, itype, count, ib, isz, ind, ibuf, ioff, set, ndyn, dyn, ever, vp, sc)) return;   // [4.6] held
     // 4. the pass, the pipeline (and the dynamic state), the binds
     c->opening = g;   // (a lazy begin names the pass by this draw's fragment key: etr_vkn_draw_pass_key)
     // [4.2 27.11] what this draw can touch (the pass plan's render area is proven by it, vkn_rpass.h): its scissor (the scissor the
@@ -2056,6 +2193,7 @@ void etr_vkn_draw_install(const void *main_base, uint64_t main_size) {
     g_poolfit = env_int("DM_VK_NATIVE_POOLFIT", 1) != 0;  // [2.13]
     g_pc16 = env_int("DM_VK_NATIVE_PC16", 1); if (g_pc16 < 0 || g_pc16 > 2) g_pc16 = 1;   // [3.7]
     g_fast = env_int("DM_VK_NATIVE_DRAWFAST", 1); if (g_fast < 0 || g_fast > 2) g_fast = 1;   // [3.14]
+    g_shc = etr_vkn_shc_atlas && env_int("DM_VK_NATIVE_SHCACHE", 1) > 0;   // [4.6 27.11] (hle_etr_vkn_shcache.c installs after this file; it answers nothing before)
     g_memo_texid = env_int("DM_VK_NATIVE_MEMO_TEXID", 1) != 0 && etr_vkn_tex_id_gen && etr_vkn_tex_rec_gen;   // [3.14б]
     if (etr_vkn_tex_idc_on) etr_vkn_tex_idc_on(g_fast != 0);
     vkn_pool_set_rd_local(g_fast != 0); etr_vkn_lk_set_verify(g_fast == 2);

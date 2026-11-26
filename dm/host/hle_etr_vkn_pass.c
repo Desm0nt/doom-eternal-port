@@ -23,6 +23,12 @@
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_rec.h"
 #include "hle_etr_vkn_tex.h"
+#include "hle_etr_vkn_shcache.h"   // [4.6 27.11] the shadow cache hears what else is recorded (weak: a link without it)
+#pragma weak etr_vkn_shc_event
+#pragma weak etr_vkn_shc_targets
+#pragma weak etr_vkn_shc_clear
+#pragma weak etr_vkn_shc_frame_end
+#define SHC_EV(r, ev) do { if (etr_vkn_shc_event && (r)) etr_vkn_shc_event(etr_vkn_rec_ctx_index(r), (ev)); } while (0)
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 enum { CTX_N = 13, PASS_TARGET = 15 };
@@ -49,16 +55,21 @@ static vkn_rp_att att_of(const void *tex, const void *view) {
 }
 
 // ---- the recorder interface (hle_etr_vkn_rec.h) ----
-void etr_vkn_rec_outside_pass(etr_vkn_rec *r) { if (r) vkn_rp_outside(etr_vkn_rec_rp(r)); }
-int etr_vkn_rec_inside_pass(etr_vkn_rec *r) { return r ? vkn_rp_inside(etr_vkn_rec_rp(r), NULL) : -1; }
-int etr_vkn_rec_inside_pass_rect(etr_vkn_rec *r, const VkRect2D *rect) { return r ? vkn_rp_inside_rect(etr_vkn_rec_rp(r), NULL, rect) : -1; }   // [4.2]
-void etr_vkn_rec_outside_pass_why(etr_vkn_rec *r, int why) { if (r) vkn_rp_outside_why(etr_vkn_rec_rp(r), why); }   // [4.2]
+void etr_vkn_rec_outside_pass(etr_vkn_rec *r) { SHC_EV(r, ETR_SHC_EV_OUTSIDE); if (r) vkn_rp_outside(etr_vkn_rec_rp(r)); }
+int etr_vkn_rec_inside_pass(etr_vkn_rec *r) { SHC_EV(r, ETR_SHC_EV_DRAW); return r ? vkn_rp_inside(etr_vkn_rec_rp(r), NULL) : -1; }
+int etr_vkn_rec_inside_pass_rect(etr_vkn_rec *r, const VkRect2D *rect) { SHC_EV(r, ETR_SHC_EV_DRAW); return r ? vkn_rp_inside_rect(etr_vkn_rec_rp(r), NULL, rect) : -1; }   // [4.2]
+void etr_vkn_rec_outside_pass_why(etr_vkn_rec *r, int why) { SHC_EV(r, why == VKN_RP_WHY_BARRIER ? ETR_SHC_EV_BARRIER : ETR_SHC_EV_OUTSIDE); if (r) vkn_rp_outside_why(etr_vkn_rec_rp(r), why); }   // [4.2]; [4.6] a barrier keeps the shadow cache's draws held
 const vkn_rp_info *etr_vkn_rec_pass(etr_vkn_rec *r) { return vkn_rp_open_info(etr_vkn_rec_rp(r)); }
 void etr_vkn_rec_scissor(etr_vkn_rec *r, int32_t x, int32_t y, int32_t w, int32_t h) {
     vkn_rp_rec *p = etr_vkn_rec_rp(r); if (!p) return;
     if (w < 0 || h < 0) vkn_rp_scissor_reset(p); else vkn_rp_scissor(p, x, y, w, h);
 }
-void etr_vkn_rec_targets(etr_vkn_rec *r, uint32_t n, const vkn_rp_att *color, const vkn_rp_att *depth) { vkn_rp_targets(etr_vkn_rec_rp(r), n, color, depth); }
+static void shc_targets(etr_vkn_rec *r, uint32_t n, const vkn_rp_att *color, const vkn_rp_att *depth) {   // [4.6] before the set changes
+    if (!etr_vkn_shc_targets || !r) return;
+    uint32_t nc = 0; for (uint32_t i = 0; color && i < n; i++) nc += color[i].img != NULL;
+    etr_vkn_shc_targets(etr_vkn_rec_ctx_index(r), nc, depth ? depth->img : NULL);
+}
+void etr_vkn_rec_targets(etr_vkn_rec *r, uint32_t n, const vkn_rp_att *color, const vkn_rp_att *depth) { shc_targets(r, n, color, depth); vkn_rp_targets(etr_vkn_rec_rp(r), n, color, depth); }
 
 // ---- the native entries ----
 typedef void (*fn_setrt)(NVNcommandBuffer *, int, const NVNtexture *const *, const NVNtextureView *const *, const NVNtexture *, const NVNtextureView *);
@@ -72,17 +83,20 @@ static void n_setrt(NVNcommandBuffer *c, int n, const NVNtexture *const *ct, con
     vkn_rp_att col[VKN_RP_COLORS], dep;
     for (int i = 0; i < n; i++) col[i] = att_of(ct ? ct[i] : NULL, cv ? cv[i] : NULL);
     dep = att_of(dt, dv);
+    shc_targets(r, (uint32_t)n, col, &dep);   // [4.6]
     vkn_rp_targets(etr_vkn_rec_rp(r), (uint32_t)n, col, &dep);
 }
 static void n_clearc(NVNcommandBuffer *c, int idx, const float *rgba, int mask) {
     etr_vkn_rec *r = etr_vkn_rec_cur(c);
     if (!r) { atomic_fetch_add_explicit(&c_clear_other, 1, memory_order_relaxed); fn_clearc o = (fn_clearc)etr_vkn_old("nvnCommandBufferClearColor"); if (o) o(c, idx, rgba, mask); return; }
+    if (etr_vkn_shc_clear) etr_vkn_shc_clear(etr_vkn_rec_ctx_index(r), r, 0);   // [4.6]
     VkClearColorValue v; memset(&v, 0, sizeof v); if (rgba) memcpy(v.float32, rgba, 16);
     vkn_rp_clear_color(etr_vkn_rec_rp(r), idx < 0 ? ~0u : (uint32_t)idx, &v, (uint32_t)mask);
 }
 static void n_cleards(NVNcommandBuffer *c, float depth, uint32_t dmask, int stencil, int smask) {
     etr_vkn_rec *r = etr_vkn_rec_cur(c);
     if (!r) { atomic_fetch_add_explicit(&c_clear_other, 1, memory_order_relaxed); fn_cleards o = (fn_cleards)etr_vkn_old("nvnCommandBufferClearDepthStencil"); if (o) o(c, depth, dmask, stencil, smask); return; }
+    if (etr_vkn_shc_clear) etr_vkn_shc_clear(etr_vkn_rec_ctx_index(r), r, 1);   // [4.6]
     vkn_rp_clear_ds(etr_vkn_rec_rp(r), (dmask & 0xff) != 0, depth, (smask & 0xff) != 0, (uint32_t)stencil);
 }
 
@@ -107,6 +121,7 @@ static uint64_t g_next_dump_ns; static int g_armed;
 void etr_vkn_pass_frame_end(uint64_t frame) {
     if (!g_on) return;
     vkn_img_frame_set((uint32_t)frame);   // [pic29] the frame of the write stamps (hle_etr_vkn_stale.c)
+    if (etr_vkn_shc_frame_end) etr_vkn_shc_frame_end(frame);   // [4.6] the GPU-write registry's frame
     atomic_store(&c_frames, frame);
     if (!g_log) return;
     uint64_t prev = 0; uint32_t same = 0;

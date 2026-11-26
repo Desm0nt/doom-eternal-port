@@ -472,6 +472,7 @@ int etr_vkn_texfill(const etr_tf_tex *t, int kind, unsigned level, unsigned laye
     if (layer0 >= im->d.layers) { geom_skip(ETR_TF_GEOM_LAYER, t, kind, level, layer0); return 0; }
     if (!nlayers || layer0 + nlayers > im->d.layers) nlayers = im->d.layers - layer0;
     if (vkn_rp_use(im)) { atomic_fetch_add_explicit(&c_lazy, 1, RLX); return 0; }   // (puts it into its resting layout first, in the prologue)
+    vkn_img_wseq_bump(im);   // [4.6 27.11] new texels: what the shadow cache's signatures of the draws sampling it read
     int n = 0;
     for (unsigned l = layer0; l < layer0 + nlayers; l++) n += fill_one(t, kind, level, l);
     return n;

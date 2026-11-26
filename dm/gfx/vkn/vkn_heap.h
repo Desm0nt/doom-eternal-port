@@ -62,6 +62,8 @@ struct vkn_img {
     uint32_t shares; uint8_t alias;                // [С4/1 fast30] the OWNER's (game side, core never reads them): extra holders of this image, alias state bits
     uint32_t taint;                                // [fast31] (atomic) frame + 1 when a draw that sampled a STALE image drew into it (hle_etr_vkn_stale.c)
     uint8_t wctx, wkind;                           // [fast31] (atomic) who wrote it last: context + 1 (0 = unknown), VKN_WK_* (vkn_img_stamp_by)
+    uint32_t wseq; uint8_t wkeep1;                 // [4.6 27.11] (atomic) writes counted by vkn_img_stamp_by / _stamp / _wseq_bump, except the pass begins
+                                                   // of context wkeep1 - 1 (0 = none; hle_etr_vkn_shcache.c sets it on the shadow atlas and tracks those itself)
     // private
     struct vkn_view_ent *views; uint32_t nviews; uint64_t release_ns; vkn_img *next;
 };
@@ -90,12 +92,16 @@ static inline void vkn_img_stamp_by(vkn_img *im, int ctx, int kind) {
     const uint8_t c = (uint8_t)(ctx >= 0 && ctx < 255 ? ctx + 1 : 0), k = (uint8_t)kind;
     if (__atomic_load_n(&im->wctx, __ATOMIC_RELAXED) != c) __atomic_store_n(&im->wctx, c, __ATOMIC_RELAXED);
     if (__atomic_load_n(&im->wkind, __ATOMIC_RELAXED) != k) __atomic_store_n(&im->wkind, k, __ATOMIC_RELAXED);
+    if (!(kind == VKN_WK_PASS && ctx >= 0 && __atomic_load_n(&im->wkeep1, __ATOMIC_RELAXED) == (uint8_t)(ctx + 1))) __atomic_fetch_add(&im->wseq, 1, __ATOMIC_RELAXED);   // [4.6]
 }
 static inline void vkn_img_stamp(vkn_img *im) {
     if (!im) return;
     const uint32_t f = vkn_img_frame() + 1;
     if (__atomic_load_n(&im->last_write, __ATOMIC_RELAXED) != f) __atomic_store_n(&im->last_write, f, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&im->wseq, 1, __ATOMIC_RELAXED);   // [4.6]
 }
+// [4.6 27.11] a write the stamps do not see (texture uploads / refills: hle_etr_vkn_texfill.c): the write counter only
+static inline void vkn_img_wseq_bump(vkn_img *im) { if (im) __atomic_fetch_add(&im->wseq, 1, __ATOMIC_RELAXED); }
 void vkn_heap_collect(int force);    // frees what is due (force: everything released)
 
 // ---- samplers (deduplicated: the engine makes many equal ones; drivers cap samplers at ~4000) ----

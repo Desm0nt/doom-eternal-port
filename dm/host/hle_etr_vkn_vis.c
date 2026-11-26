@@ -217,7 +217,10 @@ static vctx *cx(etr_vkn_rec *r) {
     return &g_c[i];
 }
 // [3.8 26.11] an entry of this file may record into the pass (a query end, a conditional block end, a timestamp): the sort's held draws first
-static void sort_first(etr_vkn_rec *r) { if (etr_vkn_sort_flush) etr_vkn_sort_flush(etr_vkn_rec_ctx_index(r)); }
+void etr_vkn_shc_event(int ctx, int ev) __attribute__((weak));   // [4.6 27.11] hle_etr_vkn_shcache.c: the held shadow draws first too
+static void sort_first(etr_vkn_rec *r) { if (etr_vkn_shc_event) etr_vkn_shc_event(etr_vkn_rec_ctx_index(r), 6 /* ETR_SHC_EV_VIS */); if (etr_vkn_sort_flush) etr_vkn_sort_flush(etr_vkn_rec_ctx_index(r)); }
+// [4.6 27.11] 1 = a "РІ" writer could be asked for the coming draw (an open bracket that writes flags): the shadow cache does not hold it
+int etr_vkn_vis_writer_would(etr_vkn_rec *r);
 static uint64_t surf_base(void) { return g_base ? __atomic_load_n((const uint64_t *)(g_base + SURF_GLOBAL), __ATOMIC_RELAXED) : 0; }
 static int surf_slot(uint64_t a) {   // the slot of a surface report address, -1 = not one
     const uint64_t b = surf_base();
@@ -494,6 +497,7 @@ int etr_vkn_vis_draw_plain(etr_vkn_rec *r) {
     if (c->cu != CU_ALWAYS || vkn_vis_cond_open(c->v) || vkn_vis_q_active(c->v)) return 0;
     return !(c->br == BR_OPEN && c->use_q && !c->qfail);
 }
+int etr_vkn_vis_writer_would(etr_vkn_rec *r) { vctx *c = cx(r); return c && c->br == BR_OPEN && c->use_w; }
 int etr_vkn_vis_writer_get(etr_vkn_rec *r, uint32_t set_index, etr_vkn_vis_writer *w) {
     vctx *c = cx(r); if (!c || !w) return 0;
     CNT(C_W_ASK);

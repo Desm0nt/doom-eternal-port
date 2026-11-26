@@ -261,6 +261,7 @@ static void n_dispatch(NVNcommandBuffer *c, int x, int y, int z) {
     dispatch(c, E_DISP, (uint32_t)x, (uint32_t)y, (uint32_t)z, 0);
 }
 static void n_dispatch_ind(NVNcommandBuffer *c, NVNbufferAddress a) { dispatch(c, E_DISPI, 0, 0, 0, a); }
+void etr_vkn_shc_gpu_wrote(uint64_t addr, uint64_t n) __attribute__((weak));   // [4.6 27.11] hle_etr_vkn_shcache.c: game memory the GPU writes
 static void n_clear_buffer(NVNcommandBuffer *c, NVNbufferAddress a, size_t n, uint32_t v) {
     etr_vkn_rec *r = rec_of(c, E_CLRBUF); if (!r) return;
     int ci; VkCommandBuffer cb; VkBuffer b; uint64_t off;
@@ -271,6 +272,7 @@ static void n_clear_buffer(NVNcommandBuffer *c, NVNbufferAddress a, size_t n, ui
     for (int k = 0; k < np; k++) if ((pc[k].off & 3) || (pc[k].len & 3)) { atomic_fetch_add_explicit(&c_fail[E_CLRBUF], 1, RLX); return; }
     etr_vkn_rec_outside_pass_why(r, VKN_RP_WHY_COPY);   // [4.2] (the census names the end)
     for (int k = 0; k < np; k++) vkCmdFillBuffer(cb, pc[k].b, pc[k].off, pc[k].len, v);
+    if (etr_vkn_shc_gpu_wrote) etr_vkn_shc_gpu_wrote(a, n);   // [4.6]
     if (np > 1) atomic_fetch_add_explicit(&c_split, 1, RLX);
 }
 static void n_copy_b2b(NVNcommandBuffer *c, NVNbufferAddress src, NVNbufferAddress dst, size_t n, int flags) {
@@ -281,6 +283,7 @@ static void n_copy_b2b(NVNcommandBuffer *c, NVNbufferAddress src, NVNbufferAddre
     piece ps[16], pd[16]; int ns = 0, nd = 0;   // [2.13] both sides piece by piece (a virtual pool's range lies on several physical pools)
     if (pieces(src, n, ps, 16, &ns) || pieces(dst, n, pd, 16, &nd)) { atomic_fetch_add_explicit(&c_fail[E_COPY], 1, RLX); atomic_fetch_add_explicit(&c_copy_nobuf, 1, RLX); return; }
     etr_vkn_rec_outside_pass_why(r, VKN_RP_WHY_COPY);   // [4.2] (the census names the end)
+    if (etr_vkn_shc_gpu_wrote) etr_vkn_shc_gpu_wrote(dst, n);   // [4.6]
     int i = 0, j = 0; uint64_t at = 0, regions = 0;
     while (at < n && i < ns && j < nd) {
         const uint64_t si = at - ps[i].at, di = at - pd[j].at, k1 = ps[i].len - si, k2 = pd[j].len - di, k = k1 < k2 ? k1 : k2;

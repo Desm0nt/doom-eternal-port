@@ -583,8 +583,10 @@ static uint64_t lighting_bytes(const etr_vkn_ops_ctx *st, const xbind *b, uint64
     return bytes && bytes <= g_ssbo_range && a < pool_end && bytes <= pool_end - a ? bytes : 0;
 }
 // a buffer range of game memory -> descriptor (dynamic: offset in d->dyn); unaligned -> a shadow. 0 = ok
+void etr_vkn_shc_gpu_wrote(uint64_t addr, uint64_t n) __attribute__((weak));   // [4.6 27.11] hle_etr_vkn_shcache.c: game memory the GPU writes
 static int buf_desc(resolved *rs, rdesc *d, uint64_t addr, uint64_t n, int storage, int writes, int dynamic, int verify) {
     VkBuffer b = VK_NULL_HANDLE; uint64_t off = 0;
+    if (storage && writes && !verify && etr_vkn_shc_gpu_wrote) etr_vkn_shc_gpu_wrote(addr, n);   // [4.6] (every storage binding of a dispatch may be written)
     if (t_lk && etr_vkn_lk_resolve) { if (etr_vkn_lk_resolve(t_lk, (const void *)(uintptr_t)addr, n, &b, &off) < 0) return -1; }   // [3.14] cached
     else if (etr_vkn_pool_resolve_any) { if (etr_vkn_pool_resolve_any((const void *)(uintptr_t)addr, n, &b, &off) < 0) return -1; }   // [2.13] + virtual pools
     else { vkn_pool *p = vkn_pool_find((const void *)(uintptr_t)addr, n); if (!p || p->wrapped || vkn_pool_resolve((const void *)(uintptr_t)addr, n, &b, &off)) return -1; }

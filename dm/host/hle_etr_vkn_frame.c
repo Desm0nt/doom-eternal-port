@@ -77,6 +77,8 @@ static const uint64_t SERIAL_PENDING = 0x7fffffffffffffffull;
 extern void dm_nvn_frame_mark(void) __attribute__((weak));
 // [2.6] package 2.6 (hle_etr_vkn_vis.c, hle_etr_vkn_vis.h); weak: host tests without it
 void etr_vkn_vis_rec_begin(etr_vkn_rec *r, VkCommandBuffer cb, uint32_t slot) __attribute__((weak));
+void etr_vkn_shc_event(int ctx, int ev) __attribute__((weak));            // [4.6 27.11] hle_etr_vkn_shcache.c: held shadow draws go in before the close
+void etr_vkn_shc_rec_begin(int ctx, uint32_t slot) __attribute__((weak));
 void etr_vkn_vis_rec_end(etr_vkn_rec *r) __attribute__((weak));
 
 struct etr_vkn_rec {
@@ -195,12 +197,13 @@ static void n_begin(NVNcommandBuffer *c) {
     if (v < 0) { atomic_fetch_add_explicit(&c_begin_other, 1, RLX); return; }
     etr_vkn_rec *r = &g_rec[v >> 1];
     const uint32_t slot = (uint32_t)(v & 1);
-    if (r->rec) { vkn_rp_rec_close(r->rp); if (etr_vkn_vis_rec_end) etr_vkn_vis_rec_end(r); vkn_mprof_rec_close((uint32_t)r->ctx, r->cb); vkn_mtf_end((uint32_t)r->ctx); r->rec = 0; }   // begun twice (counted by vkn_mtf)
+    if (r->rec) { if (etr_vkn_shc_event) etr_vkn_shc_event(r->ctx, 5 /* ETR_SHC_EV_CLOSE */); vkn_rp_rec_close(r->rp); if (etr_vkn_vis_rec_end) etr_vkn_vis_rec_end(r); vkn_mprof_rec_close((uint32_t)r->ctx, r->cb); vkn_mtf_end((uint32_t)r->ctx); r->rec = 0; }   // begun twice (counted by vkn_mtf)
     const VkCommandBuffer cb = vkn_mtf_begin((uint32_t)r->ctx, slot);
     r->slot = slot; r->nfs = 0; r->npm = 0;
     if (!cb) { atomic_fetch_add_explicit(&c_begin_fail, 1, RLX); return; }
     r->serial = atomic_fetch_add_explicit(&g_rec_serial, 1, RLX) + 1;   // [С4/1 26.11] (before rec: readers see it with the recording)
     r->cb = cb; vkn_rp_rec_begin(r->rp, cb, slot); r->rec = 1;
+    if (etr_vkn_shc_rec_begin) etr_vkn_shc_rec_begin(r->ctx, slot);   // [4.6] the slot's GPU work is done: the verify copies, the late check
     vkn_mprof_rec_begin((uint32_t)r->ctx, slot, cb, atomic_load_explicit(&g_frames, RLX));   // [2.8]
     if (etr_vkn_vis_rec_begin) etr_vkn_vis_rec_begin(r, cb, slot);   // [2.6] the slot's query pools reset (nothing recorded before)
 }
@@ -214,6 +217,7 @@ static NVNcommandHandle n_end(NVNcommandBuffer *c) {
         // [2.3 26.11, wave-1 tail (b)] END_FRAME is the last buffer of the frame's submit (array order): every GPU write of the frame ->
         // host reads (query results, particle counters, readback pools: plan 3.9), before its vkEndCommandBuffer
         if (r->ctx == CTX_N - 1) etr_vkn_ops_end_of_frame(r);
+        if (etr_vkn_shc_event) etr_vkn_shc_event(r->ctx, 5 /* ETR_SHC_EV_CLOSE */);   // [4.6] (before the pass ends)
         vkn_rp_rec_close(r->rp);
         for (uint32_t j = 0; j < r->npm; j++) mark_sync(r, r->pm[j], 1);   // [2.13] the syncs fenced inside a pass: marked here, outside it
         r->npm = 0;
