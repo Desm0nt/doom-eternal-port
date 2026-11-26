@@ -1,0 +1,38 @@
+#version 450
+// [wide ballot 26.11] Fixture: the append of append.comp with the translator's shift clamp `x << (id & 31)` in the stored value (not warp
+// geometry: the rewrite must take it).
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) buffer C { uint count; } c;
+layout(std430, set = 0, binding = 1) buffer L { uint list[]; } l;
+int shfl_idx(int a, int b, int cl, out int valid) {   // Ryujinx HelperFunctionManager: SHFL.IDX
+    int maxl0 = cl & 31;
+    int seg = int(uint(cl) >> 8u) & 31;
+    int minl = int(gl_SubgroupInvocationID) & seg;
+    int nseg = ~seg;
+    int maxl = (maxl0 & nseg) | minl;
+    int nseg2 = ~seg;
+    int src = (b & nseg2) | minl;
+    bool ok = uint(src) <= uint(maxl);
+    valid = ok ? -1 : 0;
+    float r = subgroupShuffle(intBitsToFloat(a), uint(src));
+    return ok ? floatBitsToInt(r) : a;
+}
+void main() {
+    bool pred = (gl_GlobalInvocationID.x % 3u) != 0u;
+    uint act = subgroupBallot(true).x;
+    uint b = subgroupBallot(pred).x;
+    int leader = findMSB(act);
+    int lane = int(gl_SubgroupInvocationID);
+    int cnt = bitCount(b);
+    int base = 0;
+    if (leader == lane) base = int(atomicAdd(c.count, uint(cnt)));
+    int valid;
+    int b2 = shfl_idx(base, leader, 31, valid);
+    if (pred) {
+        uint lt = gl_SubgroupLtMask.x;
+        int pre = bitCount(lt & b);
+        uint sh = gl_LocalInvocationID.x & 31u; l.list[b2 + pre] = gl_GlobalInvocationID.x ^ (1u << sh);
+    }
+}

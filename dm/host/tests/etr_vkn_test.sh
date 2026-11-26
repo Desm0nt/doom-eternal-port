@@ -28,6 +28,9 @@ COMMON="$COMMON dm/gfx/vkn/vkn_astc.c"   # [2.12b] vkn_astc_sanitize (all-zero A
 COMMON="$COMMON dm/host/hle_etr_vkn_pace.c"   # [pace 26.11] the window pacing of n_acquire / n_present
 COMMON="$COMMON dm/host/hle_etr_vkn_view.c dm/host/hle_etr_vkn_fault.c dm/host/hle_etr_vkn_stale.c"   # [pic29] stale sampled images; [С4/1 fast28] storage views / shapes; faults, zero sink
 COMMON="$COMMON dm/host/hle_etr_vkn_tick.c"   # [owner 26.11] the game speed census of n_present
+COMMON="$COMMON dm/host/hle_etr_vkn_alias.c"   # [С4/1 fast30] textures over the same storage (hle_etr_vkn_tex.c calls it)
+COMMON="$COMMON dm/host/hle_etr_vkn_pc16.c"   # [3.7] the block-8 rewrite of the draws' programs
+COMMON="$COMMON dm/host/hle_etr_vkn_make.c dm/host/hle_etr_vkn_shlib.c"   # [3.1] creation by our functions (hle_etr_vkn.c installs it at =1); [3.2] the shader library
 COMMON="$COMMON dm/host/hle_etr_vkn_sort.c"   # [3.6 / 3.8 26.11] the sort of order-free draws, the pass census
 rc=0
 for t in etr_vkn_test etr_vkn_pool_test etr_vkn_tex_test etr_vkn_frame_test etr_vkn_state_test etr_vkn_prof_test etr_vkn_draw_test etr_vkn_texfill_test; do   # [2.8] etr_vkn_prof_test, [2.3] etr_vkn_draw_test, [2.12] etr_vkn_texfill_test
@@ -43,14 +46,14 @@ done
 done
 # [2.5] etr_vkn_ops_test.c: package 2.5 (hle_etr_vkn_rec_ops.c, _comp.c, vkn_sync.c) on the mock's command journal + validator; it stubs the
 # entry table of hle_etr_vkn.c and the recorder of package 2.1 itself, so it links its own file list. Plain, ASan and TSan.
-OPS="dm/host/hle_etr_vkn_view.c dm/host/hle_etr_vkn_fault.c dm/host/hle_etr_vkn_rec_ops.c dm/host/hle_etr_vkn_comp.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_sync.c dm/gfx/vkn/vkn_pool.c dm/gfx/vkn/vkn_heap.c dm/gfx/vulkan/engine/xbg_shader_key.c dm/gfx/vkn/vkn_pool_st.c dm/gfx/vkn/vkn_mprof.c dm/gfx/vkn/vkn_mprof_dump.c"   # [2.8 / 2.11]
+OPS="dm/host/hle_etr_vkn_shlib.c dm/host/hle_etr_vkn_view.c dm/host/hle_etr_vkn_fault.c dm/host/hle_etr_vkn_rec_ops.c dm/host/hle_etr_vkn_comp.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_sync.c dm/gfx/vkn/vkn_pool.c dm/gfx/vkn/vkn_heap.c dm/gfx/vulkan/engine/xbg_shader_key.c dm/gfx/vkn/vkn_pool_st.c dm/gfx/vkn/vkn_mprof.c dm/gfx/vkn/vkn_mprof_dump.c"   # [2.8 / 2.11]
 t=etr_vkn_ops_test
 for v in plain asan tsan; do
     f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
     if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $OPS -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
     grep -i warning $B/build_${t}_$v.txt | head -10
     ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
-    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; grep -E "^(native|barrier|verify)" $B/out_${t}_$v.txt | tr '
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; grep -E "^(native|barrier|verify|wide)" $B/out_${t}_$v.txt | tr '
 ' ';'; echo
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|failed|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
 done
@@ -77,6 +80,17 @@ for v in plain asan tsan; do
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^  (rate60|slow|eco30|period|unpaced)" $B/out_${t}_$v.txt
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
 done
+# [3.2 26.11] etr_vkn_shlib_unit_test.c: hle_etr_vkn_shlib.c alone (checks, cache, eviction, spv-override, off modes, 4 threads). The
+# comparison against the translator's loader over the whole pack is dm/host/tests/etr_vkn_shlib_test.sh (needs the pack; minutes).
+t=etr_vkn_shlib_unit_test
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_shlib.c -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "shlib \(3.2\): bundle requests" $B/out_${t}_$v.txt
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
+done
 # [owner 26.11: no frame cap] etr_vkn_tick_test.c: hle_etr_vkn_tick.c alone (the adaptive tick range, the game speed model and census on a
 # fake main image). Plain, ASan and TSan.
 t=etr_vkn_tick_test
@@ -101,10 +115,50 @@ for v in plain asan tsan; do
 ' ';'; echo
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|mock error|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
 done
+# [С4/1 fast30 26.11] etr_vkn_alias_test.c: hle_etr_vkn_alias.c (textures over the same storage: one image, copy links, the census) with
+# vkn_rpass's written hook and an alias's attachment format, on the mock's validator. Its own file list. Plain, ASan and TSan.
+ALS="dm/host/hle_etr_vkn_alias.c dm/gfx/nvn/nvn_tex.c dm/gfx/vkn/vkn_mtf.c dm/gfx/vkn/vkn_mt.c dm/gfx/vkn/vkn_rpass.c dm/gfx/vkn/vkn_heap.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_mprof.c dm/gfx/vkn/vkn_mprof_dump.c"
+t=etr_vkn_alias_test
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $ALS -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; grep -E "^(share|kept|off):" $B/out_${t}_$v.txt | tr '
+' ';'; echo
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|mock error|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
+done
+# [3.1 26.11] etr_vkn_make_test.c: hle_etr_vkn_make.c against the REAL HLE (gfx/nvn/hle_nvn.c linked in, its translator / page-watch calls
+# stubbed and counted): every creation entry byte for byte; runs of its own for DM_VK_NATIVE_CREATE=0 and a mask. Plain, ASan and TSan.
+cp "$WT"/dm/gfx/nvn/*.c "$WT"/dm/gfx/nvn/*.h "$WT"/dm/gfx/nvn/names.txt $B/src/dm/gfx/nvn/; cp "$WT"/dm/gfx/xtrace.h $B/src/dm/gfx/; cp "$WT"/dm/gfx/vulkan/engine/xbg_draw_plan.h $B/src/dm/gfx/vulkan/engine/
+{ echo "const char *nvn_names[523] = {"; tr -d '\015' < dm/gfx/nvn/names.txt | sed 's/.*/    "&",/'; echo "};"; echo "void *nvn_thunk[523];"; } > dm/host/tests/nvn_names_gen.inc
+t=etr_vkn_make_test
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if ! gcc $D $f -w -c dm/gfx/nvn/hle_nvn.c -o $B/hle_nvn_$v.o > $B/build_hle_nvn_$v.txt 2>&1; then echo "$t [$v]: hle_nvn.c BUILD FAILED"; head -20 $B/build_hle_nvn_$v.txt; rc=2; continue; fi
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_make.c dm/gfx/nvn/nvn_tex.c dm/gfx/tex/nvn_deswizzle.c $B/hle_nvn_$v.o -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    for a in "" off mask; do
+        ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v $a > $B/out_${t}_$v$a.txt 2>&1; r=$?
+        echo "$t [$v $a]: $(tail -1 $B/out_${t}_$v$a.txt) (exit $r)"
+        [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer|difference" $B/out_${t}_$v$a.txt | head -30; }
+    done
+    [ $v = plain ] && grep -E "^(install|pools|textures|WriteTexels|programs|buffers)" $B/out_${t}_plain.txt
+    # the chain at =1: the real entry table (hle_etr_vkn.c) -> an alongside wrapper -> our function (the HLE's not called); "off" = CREATE=0
+    c=etr_vkn_make_chain_test
+    if ! gcc $D $f -no-pie -o $B/${c}_$v dm/host/tests/$c.c dm/host/hle_etr_vkn.c dm/host/hle_etr_vkn_make.c dm/gfx/nvn/nvn_tex.c dm/gfx/tex/nvn_deswizzle.c $B/hle_nvn_$v.o -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${c}_$v.txt 2>&1; then echo "$c [$v]: BUILD FAILED"; head -40 $B/build_${c}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${c}_$v.txt | head -10
+    for a in "" off; do
+        ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${c}_$v $a > $B/out_${c}_$v$a.txt 2>&1; r=$?
+        echo "$c [$v $a]: $(tail -1 $B/out_${c}_$v$a.txt) (exit $r)"
+        [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${c}_$v$a.txt | head -30; }
+    done
+done
 # [pic29 26.11] etr_vkn_spv_test.cpp: the compute chain of hle_etr_vkn_spv.cpp (lone-lane / warp32 opt-ins / tidy-ups as the old path's loader)
 # with the translator's SPIR-V rewriters as they are. g++; plain, ASan + UBSan, TSan.
 cp "$WT"/dm/gfx/vulkan/engine/xbg_spirv_*.cpp "$WT"/dm/gfx/vulkan/engine/xbg_spirv_*.h "$WT"/dm/gfx/vulkan/engine/xbg_adreno_policy.h $B/src/dm/gfx/vulkan/engine/
 SPV="dm/host/hle_etr_vkn_spv.cpp dm/gfx/vulkan/engine/xbg_spirv_lone.cpp dm/gfx/vulkan/engine/xbg_spirv_warp.cpp dm/gfx/vulkan/engine/xbg_spirv_ldc.cpp dm/gfx/vulkan/engine/xbg_spirv_peep.cpp dm/gfx/vulkan/engine/xbg_spirv_quad.cpp dm/gfx/vulkan/engine/xbg_spirv_temps.cpp"
+SPV="$SPV dm/gfx/vulkan/engine/xbg_spirv_wide.cpp"   # [wide ballot 26.11]
 t=etr_vkn_spv_test
 for v in plain asan tsan; do
     f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
@@ -114,6 +168,43 @@ for v in plain asan tsan; do
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
 done
+# [wide ballot 26.11] etr_vkn_wide_test.cpp: the wide-ballot rewrite alone (CPU model at widths 8..128, the fixtures of tests/wide, and with
+# the extracted pack in work/wideballot/spv the 62 compute modules); the rewritten modules go through spirv-val when the Vulkan SDK's is there.
+t=etr_vkn_wide_test
+PACK="$WT/../work/wideballot/spv"; [ -d "$PACK" ] || PACK=""
+WOUT=$B/wide_out; rm -rf $WOUT; mkdir -p $WOUT
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if ! g++ -std=gnu++17 -D_GNU_SOURCE -g -O1 -Wall -Wextra -Wno-unused-parameter $f -no-pie -o $B/${t}_$v dm/host/tests/$t.cpp dm/gfx/vulkan/engine/xbg_spirv_wide.cpp -lpthread > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" ETR_WIDE_PACK="$PACK" WIDE_OUT=$WOUT $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^(model|fixtures|pack):" $B/out_${t}_$v.txt
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
+done
+VAL=${VULKAN_SDK_BIN:-/opt/VulkanSDK/1.4.363.1/Bin}/spirv-val.exe
+if [ -x $VAL ] && command -v wslpath > /dev/null; then
+    nv=0; nbad=0; for m in $WOUT/*.spv; do [ -f "$m" ] || continue; nv=$((nv + 1)); cp "$m" "$WT/../work/wide_val.spv" 2>/dev/null || continue
+        if ! $VAL --target-env vulkan1.1 "$(wslpath -w "$WT/../work/wide_val.spv")" > $B/val.txt 2>&1; then nbad=$((nbad + 1)); echo "spirv-val: $(basename $m) INVALID"; head -5 $B/val.txt; rc=1; fi; done
+    rm -f "$WT/../work/wide_val.spv"; echo "spirv-val (vulkan1.1): $nv rewritten modules, $nbad invalid"
+else echo "spirv-val: not found, skipped"; fi
+# [3.7] etr_vkn_pc16_test.c: the block-8 -> push-constant rewrite alone (hle_etr_vkn_pc16.c): synthetic modules + the whole pack when
+# PACK (default work/shaders-live65k) exists. Plain, ASan + UBSan. spirv-val over the whole pack: SPIRV_VAL / SPIRV_TMP / SPIRV_TMP_WIN (the test's header).
+t=etr_vkn_pc16_test
+for v in plain asan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_pc16.c > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    ASAN_OPTIONS=detect_leaks=0 $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^(synth|pack):" $B/out_${t}_$v.txt | tail -2
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR" $B/out_${t}_$v.txt | head -30; }
+done
+# [3.7] the same on the final form: the pack through the graphics chain of hle_etr_vkn_spv.cpp first (g++ link with the rewriters above)
+v=chain
+if gcc $D -DPC16_CHAIN -c -o $B/${t}_chain.o dm/host/tests/$t.c > $B/build_${t}_$v.txt 2>&1 && gcc $D -c -o $B/pc16_chain.o dm/host/hle_etr_vkn_pc16.c >> $B/build_${t}_$v.txt 2>&1 && g++ -std=gnu++17 -D_GNU_SOURCE -DDM_GAME_DOOM=1 -DDM_GAME_ETERNAL=1 -DDM_VKN_CORE=1 -g -O1 -Wno-unused-parameter -Wno-misleading-indentation -Wno-enum-compare -I$B/inc -Idm/android/compat/include -no-pie -o $B/${t}_$v $B/${t}_chain.o $B/pc16_chain.o $SPV -lpthread >> $B/build_${t}_$v.txt 2>&1; then
+    $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; grep -E "^pack:" $B/out_${t}_$v.txt | tail -1
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR" $B/out_${t}_$v.txt | head -30; }
+else echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; fi
 # [3.6 / 3.8 26.11] etr_vkn_sort_test.c: hle_etr_vkn_sort.c alone (the class of a draw, the replay order and its checks, lists through a
 # journalling emitter, the cuts, mode 2, the census; two recording threads + a census thread). Plain, ASan and TSan.
 t=etr_vkn_sort_test

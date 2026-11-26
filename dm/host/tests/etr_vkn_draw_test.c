@@ -23,6 +23,13 @@
 //             unknown 2); the draw-part probes sample 1 of 64 draws with the 16-byte update timed for its draw; a strip of byte indices
 //             with primitive restart: 0xff -> 0xffff in the ring;
 //   sets      etr_vkn_draw_spv_sets on a module: pool arrays -> sets 0 / 1 binding 0, the rest -> set 2, other sets untouched;
+//   pc16      [3.7] DM_VK_NATIVE_PC16=1 (default): a program of real modules (tests/etr_vkn_pc16_synth.inc: VS block 8 read at row 0 and
+//             at a dynamic row, FS block 8 only at row 0) - VS kept for its dynamic row, FS removed from the set layout; a draw before
+//             any update pushes the game's row 0, three updates + draws push each update's 16 bytes to both stages (one 32-byte push),
+//             the kept VS block names the game's memory itself (rows 1.. as they are; one set bind, the other draws take the fast path),
+//             no copy made; then program A (its modules cannot be rewritten) reads the same address: the copy made then (d3, then d4);
+//             the validator checks the push ranges / stages / compatibility; pc16_0 / pc16_2: =0 the ring as at 2.3 (rows 0 and 1 the
+//             same values through the copy), =2 the ring + the comparison (0 mismatches), no pushes;
 //   oldoff    2.7: at =1 the old path's switches are forced before every reader and logged; DM_VK_NATIVE_OLD_OFF=0 keeps them; at =2 / =0
 //             nothing changes (the safe-mode rule: the old path stays the old path).
 // Build + run: dm/host/tests/etr_vkn_test.sh.
@@ -207,7 +214,7 @@ static void spv_with(const uint32_t (*dec)[2], int n) {   // header + OpDecorate
         memcpy(g_spv + g_nspv, a, 16); g_nspv += 4; memcpy(g_spv + g_nspv, s, 16); g_nspv += 4;
     }
 }
-enum { NCTRL = 7 };
+enum { NCTRL = 9 };   // [3.7] 7 / 8: the push-constant program
 static uint8_t g_ctrl[NCTRL][0x880];
 static uint8_t g_prog[5][0x2c10] __attribute__((aligned(16)));   // NVNprogram objects (A: VS+FS, B: VS only, C: 3D pool, D: no bundle, E: compute)
 static void bundles(void) {
@@ -272,6 +279,7 @@ static void pools_init(void) {
 static void setup(const char *cost) {
     snprintf(g_dir, sizeof g_dir, "/tmp/etr_vkn_draw_test_%d", (int)getpid()); mkdir(g_dir, 0755);
     setenv("DM_VK_NATIVE", "1", 1); setenv("DM_VK_NATIVE_POOL", "0", 1); setenv("DM_VK_NATIVE_TEXMEM_MB", "64", 1); setenv("DM_VK_NATIVE_GATE_MS", "20", 1);
+    setenv("DM_VK_NATIVE_CREATE", "0", 1);   // [3.1] this test's fake HLE makes textures from a tex_t, not a builder: package 3.1 has etr_vkn_make_test
     if (cost) setenv("DM_VK_NATIVE_COST", cost, 1); else unsetenv("DM_VK_NATIVE_COST");
     fake_main(); bundles();
     etr_vkn_boot(); etr_vkn_after_load(); resolve_all();
@@ -668,6 +676,168 @@ static void run_v(void) {
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
     fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
 }
+// ---- [3.7] the 16 bytes per draw as push constants ----
+#include "etr_vkn_pc16_synth.inc"
+static uint8_t g_progP[0x2c10] __attribute__((aligned(16)));
+static uint32_t g_fs0[sizeof k_synth0 / 4];
+static void bundle_pc16(void) {
+    const uint32_t in0 = 0;
+    const xb vs[] = {{6, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, 65536, 2, 0, ~0u, 0}, {18, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, 65536, 2, 8, ~0u, 0}};
+    write_bundle(g_ctrl[7], 0, vs, 2, 0, &in0, 1, k_synth, sizeof k_synth / 4);
+    memcpy(g_fs0, k_synth0, sizeof g_fs0);   // the fragment numbering of the translator: 10 = slot 0, 22 = slot 8
+    for (size_t i = 5; i < sizeof g_fs0 / 4; i += g_fs0[i] >> 16) if ((g_fs0[i] & 0xffff) == 71 && g_fs0[i + 2] == 33) g_fs0[i + 3] = g_fs0[i + 3] == 6 ? 10 : 22;
+    const xb fs[] = {{10, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, 65536, 2, 0, ~0u, 0}, {22, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, 65536, 2, 8, ~0u, 0}};
+    write_bundle(g_ctrl[8], 4, fs, 2, 0, NULL, 0, g_fs0, sizeof g_fs0 / 4);
+}
+enum { PC_BUF = 0x4000, PC_SZ = 8192 };
+static const uint32_t k_pd[4][4] = {{0xa1, 1, 2, 3}, {0xa2, 4, 5, 6}, {0xa3, 7, 8, 9}, {0xa4, 10, 11, 12}};
+static uint32_t pat(uint32_t word) { return 0x51000000u + word; }   // the game's bytes of the big block (row r word c = word 4r + c)
+static void pc16_setup(const char *mode) {
+    setenv("DM_VK_NATIVE_PC16", mode, 1);
+    setup(NULL); bundle_pc16();
+    const uint8_t *p[2] = {g_ctrl[7], g_ctrl[8]}; set_shaders(g_progP, 2, p); etr_vkn_draw_drain();
+    for (uint32_t k = 0; k < PC_SZ / 4; k++) ((uint32_t *)(g_mem + PC_BUF))[k] = pat(k);
+}
+static void pc16_bind_p(void *c7) {
+    bind_prog(c7, g_progP);
+    const NVNbufferRange r0 = {A(0x1100), 256}, f0 = {A(0x1000), 256};
+    bind_ubos(c7, NVN_SHADER_STAGE_VERTEX, 0, 1, &r0); bind_ubos(c7, NVN_SHADER_STAGE_FRAGMENT, 0, 1, &f0);
+    bind_ubo(c7, NVN_SHADER_STAGE_VERTEX, 8, A(PC_BUF), PC_SZ); bind_ubo(c7, NVN_SHADER_STAGE_FRAGMENT, 8, A(PC_BUF), PC_SZ);   // (W_UBOtab: one buffer, both stages)
+}
+static void frame_pc16(int slot) {
+    for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][slot], UINT64_MAX); begin(cbuf(c, slot)); }
+    void *c7 = cbuf(7, slot); g_cb7 = etr_vkn_rec_cb(etr_vkn_rec_cur(c7));
+    engine_cache(7, &g_tex[7], &g_tex[CTX_N], 0x4000); setrt(c7, &g_tex[7], &g_tex[CTX_N]); set4(i_vp, c7, 0, 0, 64, 32); set4(i_sc, c7, 0, 0, 64, 32);
+    const NVNbufferRange v0 = {A(0x2000), 64 * 16}; bind_vbs(c7, 0, 1, &v0);
+    pc16_bind_p(c7);
+    draw_el(c7, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000));                                          // before any update: the game's row 0
+    for (int k = 0; k < 3; k++) { update_ubo(c7, A(PC_BUF), PC_SZ, 0, 16, k_pd[k]); draw_el(c7, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000)); }
+    // program A (modules the rewrite cannot read): its VS slot 8 at the same buffer reads the ring copy, made now
+    bind_prog(c7, g_prog[0]);
+    const NVNbufferRange vs[3] = {{A(0x1100), 256}, {A(0x1200), 256}, {A(0x1300), 256}}, fs[2] = {{A(0x1000), 256}, {A(0x1400), 256}};
+    bind_ubos(c7, NVN_SHADER_STAGE_VERTEX, 0, 3, vs); bind_ubos(c7, NVN_SHADER_STAGE_FRAGMENT, 0, 2, fs);
+    bind_ubo(c7, NVN_SHADER_STAGE_VERTEX, 8, A(PC_BUF), PC_SZ);
+    draw_el(c7, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000));
+    update_ubo(c7, A(PC_BUF), PC_SZ, 0, 16, k_pd[3]); draw_el(c7, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000));
+    pc16_bind_p(c7); draw_el(c7, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000));                         // P again: d4
+    for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, slot))); qfence(&g_slot_sync[c][slot]); }
+    qfence(&g_frame_sync[slot]); flush(); swait(&g_frame_sync[slot], UINT64_MAX);
+}
+// the program-set binds (set 2) of cb in order
+static int set_binds(VkCommandBuffer cb, mk_ev *out, int cap) { int n = 0; mk_ev e; for (int k = 0; n < cap && sets_at(cb, 2, &e, k); k++) out[n++] = e; return n; }
+static const uint8_t *bytes_at(const mk_ev *e, uint32_t binding) {   // the bytes `binding` names in the set of bind-sets entry e (its dynamic offset by binding order)
+    if (!mk_set_dw((VkDescriptorSet)(uintptr_t)e->a[1], binding, 0)) return NULL;
+    mk_obj *s = mk_obj_of(e->a[1]); mk_obj *l = s ? mk_obj_of(MK_H(s->set_layout)) : NULL; if (!l) return NULL;
+    uint32_t kd = 0;
+    for (uint32_t b = 0; b < 128; b++) for (uint32_t i = 0; i < l->nb; i++) if (l->b[i].binding == b) {
+        const int d = l->b[i].descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC || l->b[i].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+        if (b == binding) return desc_bytes(e->a[1], binding, d ? e->dyn[kd] : 0);
+        kd += (uint32_t)d;
+    }
+    return NULL;
+}
+static void run_pc16(void) {
+    pc16_setup("1");
+    CHECK_EQ(etr_vkn_draw_stat("pc_vs"), 1); CHECK_EQ(etr_vkn_draw_stat("pc_vs_left"), 1); CHECK_EQ(etr_vkn_draw_stat("pc_fs"), 1); CHECK_EQ(etr_vkn_draw_stat("pc_fs_left"), 0);
+    CHECK_EQ(etr_vkn_draw_stat("pc_moved"), 4); CHECK_EQ(etr_vkn_draw_stat("pc_sel"), 1);
+    g_since = mk_seq; frame_pc16(0);
+    const VkCommandBuffer cb = g_cb7;
+    CHECK_EQ(count_ops(cb, MK_E_DRAW_IDX), 7);
+    CHECK_EQ(count_ops(cb, MK_E_PUSH), 5);   // the five draws of P, none for A
+    const uint32_t want0[4] = {pat(0), pat(1), pat(2), pat(3)};
+    for (int k = 0; k < 5; k++) {
+        mk_ev e; CHECK(nth_op(cb, MK_E_PUSH, k, &e));
+        CHECK_EQ(e.u[4], 0); CHECK_EQ(e.u[5], 32); CHECK_EQ(e.u[6], VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
+        const uint32_t *w = k == 0 ? want0 : k == 4 ? k_pd[3] : k_pd[k - 1];
+        CHECK(!memcmp(e.pcx, w, 16) && !memcmp(e.pcx + 4, w, 16));   // VS bytes 0..15, FS 16..31: the same buffer
+    }
+    mk_ev sb[8]; const int nsb = set_binds(cb, sb, 8);
+    CHECK_EQ(nsb, 4);   // P once (its other draws: nothing changed), A twice (a copy each), P again
+    if (nsb == 4) {
+        CHECK(bytes_at(&sb[0], 18) == g_mem + PC_BUF);   // the kept VS block names the game's memory itself (rows 1.. as they are)
+        CHECK(mk_set_dw((VkDescriptorSet)(uintptr_t)sb[0].a[1], 22, 0) == NULL); CHECK(mk_set_dw((VkDescriptorSet)(uintptr_t)sb[0].a[1], 10, 0) != NULL);   // FS block 8 gone
+        const uint8_t *b = bytes_at(&sb[1], 12); CHECK(b && !memcmp(b, k_pd[2], 16) && ((const uint32_t *)b)[4] == pat(4));   // A: the copy of d3 + the game's row 1
+        b = bytes_at(&sb[2], 12); CHECK(b && !memcmp(b, k_pd[3], 16) && ((const uint32_t *)b)[5] == pat(5));
+        CHECK(bytes_at(&sb[3], 18) == g_mem + PC_BUF);
+    }
+    CHECK_EQ(etr_vkn_draw_stat("pc_lazy"), 4); CHECK_EQ(etr_vkn_draw_stat("pc_mat"), 2); CHECK_EQ(etr_vkn_draw_stat("pc_draws"), 5); CHECK_EQ(etr_vkn_draw_stat("pc_ring_draws"), 2);
+    CHECK(etr_vkn_draw_stat("set_fast") >= 2);
+    { mk_ev p; CHECK(nth_op(cb, MK_E_BIND_PIPE, 0, &p)); mk_obj *o = mk_obj_of(p.a[0]); mk_obj *l = o ? mk_obj_of(MK_H(o->gp.layout)) : NULL;
+      CHECK(l && l->npcr == 1 && l->pcr[0].size == 32 && l->pcr[0].offset == 0); }
+    etr_vkn_draw_census();
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+static void run_pc16_0(void) {   // =0: the 2.3 ring - the same values through the copy (row 0 = the update, row 1 = the game's)
+    pc16_setup("0");
+    CHECK_EQ(etr_vkn_draw_stat("pc_vs"), 0); CHECK_EQ(etr_vkn_draw_stat("pc_would"), 0);
+    g_since = mk_seq; frame_pc16(0);
+    const VkCommandBuffer cb = g_cb7;
+    CHECK_EQ(count_ops(cb, MK_E_DRAW_IDX), 7); CHECK_EQ(count_ops(cb, MK_E_PUSH), 0);
+    mk_ev sb[8]; const int nsb = set_binds(cb, sb, 8);
+    CHECK_EQ(nsb, 7);   // a new copy per update: every draw binds (P: the game's row 0, d1, d2, d3; A: d3, d4; P: d4)
+    const uint32_t *want[7] = {NULL, k_pd[0], k_pd[1], k_pd[2], k_pd[2], k_pd[3], k_pd[3]};
+    for (int k = 0; k < nsb && k < 7; k++) {
+        const uint32_t binding = k == 4 || k == 5 ? 12 : 18;
+        const uint8_t *b = bytes_at(&sb[k], binding); CHECK(b != NULL); if (!b) continue;
+        if (want[k]) CHECK(!memcmp(b, want[k], 16)); else CHECK(((const uint32_t *)b)[0] == pat(0));
+        CHECK(((const uint32_t *)b)[4] == pat(4));
+        if (binding == 18) { const uint8_t *f = bytes_at(&sb[k], 22); CHECK(f && !memcmp(f, b, 16)); }   // FS block 8 still bound: the same bytes
+    }
+    { mk_ev p; CHECK(nth_op(cb, MK_E_BIND_PIPE, 0, &p)); mk_obj *o = mk_obj_of(p.a[0]); mk_obj *l = o ? mk_obj_of(MK_H(o->gp.layout)) : NULL; CHECK(l && l->npcr == 0); }
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+// [3.6 / 3.8 + 3.7 26.11] a sorted depth-only pre-pass of pc16 programs: P (its blocks 8 as push constants) and B interleaved, each P draw
+// after its own 16-byte update; the sort replays P, P, P, B, B, B and every P draw must be preceded by a push of ITS bytes (taken at the
+// draw, not at the replay); the pushes go with a layout of the same range (the validator checks the compatibility).
+static int frame_pc16_sort(int slot) {
+    for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][slot], UINT64_MAX); begin(cbuf(c, slot)); }
+    void *c5 = cbuf(5, slot); g_cb5 = etr_vkn_rec_cb(etr_vkn_rec_cur(c5));
+    engine_cache(5, NULL, &g_tex[CTX_N], 0x2000); setrt(c5, NULL, &g_tex[CTX_N]); set4(i_vp, c5, 0, 0, 64, 32);
+    const NVNbufferRange v0 = {A(0x2000), 64 * 16}, b1 = {A(0x1500), 256}; bind_vbs(c5, 0, 1, &v0);
+    for (int k = 0; k < 3; k++) {
+        pc16_bind_p(c5); update_ubo(c5, A(PC_BUF), PC_SZ, 0, 16, k_pd[k]); draw_el(c5, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000) + 2 * (uint64_t)k);
+        bind_prog(c5, g_prog[1]); bind_ubos(c5, NVN_SHADER_STAGE_VERTEX, 1, 1, &b1); draw_el(c5, NVN_INDEX_TYPE_UNSIGNED_SHORT, 3, A(0x3000));
+    }
+    for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, slot))); qfence(&g_slot_sync[c][slot]); }
+    qfence(&g_frame_sync[slot]); flush(); swait(&g_frame_sync[slot], UINT64_MAX);
+    return 6;
+}
+static void run_pc16_sort(void) {
+    pc16_setup("1");
+    CHECK_EQ(etr_vkn_sort_mode(), 1);
+    g_since = mk_seq; frame_pc16_sort(0);
+    const VkCommandBuffer cb = g_cb5;
+    CHECK_EQ(count_ops(cb, MK_E_DRAW_IDX), 6); CHECK_EQ(gfx_binds(cb), 2); CHECK_EQ(etr_vkn_sort_stat("taken"), 6);
+    // walk the journal: each draw with the last push before it
+    int nd = 0, np = 0, ok = 1; uint32_t last[8] = {0}; int have = 0;
+    pthread_mutex_lock(&mk_mu);
+    for (uint64_t q = g_since; q < mk_seq; q++) {
+        const mk_ev *e = mk_ev_at(q); if (!e || e->cb != cb) continue;
+        if (e->op == MK_E_PUSH) { memcpy(last, e->pcx, 32); have = 1; np++; }
+        if (e->op == MK_E_DRAW_IDX) {
+            if (nd < 3) { if (!have || memcmp(last, k_pd[nd], 16) || memcmp(last + 4, k_pd[nd], 16) || e->u[0] != 6) ok = 0; }   // P, P, P: their own bytes
+            else if (e->u[0] != 3) ok = 0;                                                                                 // then B, B, B
+            nd++;
+        }
+    }
+    pthread_mutex_unlock(&mk_mu);
+    CHECK(ok); CHECK_EQ(nd, 6); CHECK_EQ(np, 3); CHECK_EQ(etr_vkn_draw_stat("pc_draws"), 3);
+    etr_vkn_sort_census();
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+static void run_pc16_2(void) {   // =2: the ring draws, the push values compared at every resolve
+    pc16_setup("2");
+    CHECK_EQ(etr_vkn_draw_stat("pc_vs"), 0); CHECK_EQ(etr_vkn_draw_stat("pc_would"), 2);
+    g_since = mk_seq; frame_pc16(0);
+    CHECK_EQ(count_ops(g_cb7, MK_E_DRAW_IDX), 7); CHECK_EQ(count_ops(g_cb7, MK_E_PUSH), 0);
+    CHECK(etr_vkn_draw_stat("pc_cmp") >= 8); CHECK_EQ(etr_vkn_draw_stat("pc_mis"), 0);
+    etr_vkn_draw_census();
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
 static void run_sets(void) {
     // ids 40 (binding 0, set 0), 41 (pool texture binding 16), 42 (pool sampler binding 22), 43 (set 5: left alone)
     uint32_t w[5 + 8 * 4] = {0x07230203u, 0x10000, 0, 100, 0}; size_t n = 5;
@@ -843,6 +1013,13 @@ int main(void) {
     { const char *a = strstr(out, "AKEY "); char want[160] = "?"; if (a) snprintf(want, sizeof want, "OPAQUE pass fs=%.16s RGBA8 +D32FS8 64x32", a + 5); HAS(want); }
     HAS("DEPTH_OCCLUSION pass fs=none depth-only D32FS8 64x32"); CHECK(!strstr(out, "pass fs=?"));
     CHECK(run(run_sets, "run_sets", out, sizeof out) == 0);
+    CHECK(run(run_pc16, "run_pc16", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);   // [3.7]
+    HAS("[vkn] pc16 [3.7] DM_VK_NATIVE_PC16=1: block-8 stages rewritten VS 1 (block kept for dynamic rows 1), FS 1 (0)"); HAS("draws by push constant 5 (pushes 5, 160 B)");
+    HAS("DM_VK_NATIVE_PC16=1");
+    CHECK(run(run_pc16_0, "run_pc16_0", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+    CHECK(run(run_pc16_sort, "run_pc16_sort", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);   // [3.6 / 3.8 + 3.7 26.11]
+    CHECK(run(run_pc16_2, "run_pc16_2", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("[=2] stages that would be rewritten 2, compared ");
+    CHECK(strstr(out, "mismatches 0") != NULL);
     CHECK(run(run_fit_pure, "run_fit_pure", out, sizeof out) == 0);   // [2.13]
     CHECK(run(run_fit, "run_fit", out, sizeof out) == 0); HAS("pool arrays fitted to the heap 1 in 1 programs (DM_VK_NATIVE_POOLFIT=1)"); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     CHECK(run(run_fit0, "run_fit0", out, sizeof out) == 0); HAS(RED "[vkn] draw: graphics program"); HAS("bindless heaps absent / too small (bundle ");

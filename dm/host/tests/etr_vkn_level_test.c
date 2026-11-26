@@ -198,10 +198,10 @@ static void test_rpass(void) {
     const VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     VkCommandBuffer cb = vkn_mtf_begin(0, 0); CHECK(cb != VK_NULL_HANDLE); (void)bi;
     vkn_rp_rec_begin(r, cb, 0);
-    vkn_rp_att a = {rt, 0, 0}; vkn_rp_targets(r, 1, &a, NULL);
+    vkn_rp_att a = {rt, 0, 0, 0}; vkn_rp_targets(r, 1, &a, NULL);
     CHECK_EQ(vkn_rp_inside(r, NULL), 0); CHECK(rt->gpu_written);
     vkn_rp_outside(r);
-    vkn_rp_att a3 = {g_vol, 0, 0}; vkn_rp_targets(r, 1, &a3, NULL);
+    vkn_rp_att a3 = {g_vol, 0, 0, 0}; vkn_rp_targets(r, 1, &a3, NULL);
     CHECK_EQ(vkn_rp_inside(r, NULL), -1);   // a 3D target: refused, no invalid view
     vkn_rp_rec_close(r);
     CHECK_EQ(vkn_mtf_end(0), 0); CHECK(vkn_mtf_queue(0) > 0); CHECK_EQ(vkn_mtf_flush(), 0);
@@ -265,7 +265,7 @@ static void test_stale(void) {
     etr_vkn_stale_frame(10);
     VkCommandBuffer cb = vkn_mtf_begin(0, 0); CHECK(cb != VK_NULL_HANDLE);
     vkn_rp_rec_begin(r, cb, 0);
-    vkn_rp_att a = {rt, 0, 0}; vkn_rp_targets(r, 1, &a, NULL);
+    vkn_rp_att a = {rt, 0, 0, 0}; vkn_rp_targets(r, 1, &a, NULL);
     CHECK_EQ(vkn_rp_inside(r, NULL), 0);
     vkn_rp_outside(r);
     CHECK_EQ(rt->last_write, 11u);   // frame 10 + 1
@@ -287,6 +287,13 @@ static void test_stale(void) {
     vkn_rp_outside(r);   // no pass took it: an image clear
     CHECK_EQ(rt->last_write, 201u);
     CHECK_EQ(etr_vkn_stale_sampled(rt, 7, 11, 0), 0);
+    // [fast31] who wrote it: the pass of context 11 (the remembered clear above ran as an image clear of context 11)
+    CHECK_EQ(rt->wctx, 12); CHECK_EQ(rt->wkind, VKN_WK_CLEAR);
+    // [fast31] carried stale content: a target a stale read drew into, sampled within 4 frames, is counted; later not
+    vkn_img *car = mkimg(VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, 32, 32, 1, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0);
+    car->taint = vkn_img_frame() + 1; etr_vkn_stale_sampled(car, 9, 7, 0); CHECK_EQ(etr_vkn_stale_stat("carried"), 1); CHECK_EQ(etr_vkn_stale_stat("carried_imgs"), 1);
+    etr_vkn_stale_frame(vkn_img_frame() + 10); etr_vkn_stale_sampled(car, 9, 7, 0); CHECK_EQ(etr_vkn_stale_stat("carried"), 1);
+    etr_vkn_stale_census();
     // a storage bind stamps (vkn_img_stamp, as the draw / compute resolve do)
     etr_vkn_stale_frame(500); vkn_img_stamp(tex); CHECK_EQ(tex->last_write, 501u);
     // off: nothing counted

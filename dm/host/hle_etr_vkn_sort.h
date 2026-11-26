@@ -32,7 +32,7 @@
 #include <vulkan/vulkan.h>
 #include "hle_etr_vkn_state.h"
 
-enum { ETR_SORT_NVB = 16, ETR_SORT_NDYN = 48, ETR_SORT_NULL_BINDING = 15 };
+enum { ETR_SORT_NVB = 16, ETR_SORT_NDYN = 48, ETR_SORT_NULL_BINDING = 15, ETR_SORT_PC = 32 };   // ETR_SORT_PC: package 3.7's bytes a draw
 enum { ETR_SORT_C_KEEP = 0, ETR_SORT_C_MIN = 1, ETR_SORT_C_MAX = 2, ETR_SORT_C_EQUAL = 3 };
 enum { ETR_SORT_K_PLAIN = 0, ETR_SORT_K_WRITER = 1, ETR_SORT_K_OWNFS = 2 };   // the census' draw kinds: no fragment stage / "в" writer / its own
 
@@ -47,6 +47,7 @@ typedef struct etr_vkn_pkt {
     VkBuffer ib; VkDeviceSize ibo; uint32_t itype;  // VkIndexType
     uint32_t count; uint8_t indirect, cls, kind, pad; VkBuffer ab; VkDeviceSize abo;
     etr_vkn_dynv dv;
+    uint8_t has_pc, pc[ETR_SORT_PC];                // [3.7] the draw's push constants (VS block 8 at 0, FS block 8 at 16), pushed before the draw
     uint32_t seq;                                   // arrival in its list
 } etr_vkn_pkt;
 
@@ -77,7 +78,7 @@ void etr_vkn_sort_order(const etr_vkn_pkt *p, uint32_t n, int mode, uint32_t *or
 // Mode-2 checks of an order: 0 = a permutation of 0..n-1 with one class; else the first failed rule (1 not a permutation, 2 mixed classes,
 // 3 a KEEP packet moved).
 int etr_vkn_sort_check(const etr_vkn_pkt *p, uint32_t n, const uint32_t *order);
-// Two packets equal but the index range (what an indirect multi-draw could merge). Pure.
+// Two packets equal but the index range (what an indirect multi-draw could merge; push constants included). Pure.
 int etr_vkn_sort_same_but_range(const etr_vkn_pkt *a, const etr_vkn_pkt *b);
 uint64_t etr_vkn_sort_stat(const char *name);
 void etr_vkn_sort_test_reset(int mode, int merge, int census);

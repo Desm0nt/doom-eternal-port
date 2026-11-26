@@ -99,6 +99,7 @@ int etr_vkn_sort_same_but_range(const etr_vkn_pkt *a, const etr_vkn_pkt *b) {
     if (a->pipe != b->pipe || a->pl != b->pl || a->wpl != b->wpl || a->set != b->set || a->si != b->si || a->ndyn != b->ndyn || a->wset != b->wset || a->wdyn != b->wdyn) return 0;
     if (a->hs[0] != b->hs[0] || a->hs[1] != b->hs[1] || a->ib != b->ib || a->itype != b->itype || a->indirect || b->indirect || a->nvb != b->nvb) return 0;
     if (memcmp(a->dyn, b->dyn, sizeof *a->dyn * a->ndyn) || memcmp(a->vb, b->vb, sizeof *a->vb * a->nvb) || memcmp(a->vbo, b->vbo, sizeof *a->vbo * a->nvb)) return 0;
+    if (a->has_pc != b->has_pc || (a->has_pc && memcmp(a->pc, b->pc, sizeof a->pc))) return 0;
     return !memcmp(&a->dv, &b->dv, sizeof a->dv);
 }
 static uint32_t isz(uint32_t itype) { return itype == VK_INDEX_TYPE_UINT32 ? 4 : 2; }
@@ -203,8 +204,8 @@ void etr_vkn_sort_note(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int ta
         if (q->ib != p->ib) CADD(c, N_CH_IB, 1);
         if (q->ibo != p->ibo) CADD(c, N_CH_IBO, 1);
         if (etr_vkn_sort_same_but_range(q, p)) CADD(c, N_SAME_RANGE, 1);
-        else {   // equal but the dynamic offsets (what package 3.7's push constants could leave equal)
-            etr_vkn_pkt a = *q; a.ndyn = p->ndyn; memcpy(a.dyn, p->dyn, sizeof *p->dyn * p->ndyn); a.wdyn = p->wdyn;
+        else {   // equal but the per-draw data (dynamic offsets, the bracket's stamp, the push constants): what a merge by draw index needs
+            etr_vkn_pkt a = *q; a.ndyn = p->ndyn; memcpy(a.dyn, p->dyn, sizeof *p->dyn * p->ndyn); a.wdyn = p->wdyn; a.has_pc = p->has_pc; memcpy(a.pc, p->pc, sizeof a.pc);
             if (etr_vkn_sort_same_but_range(&a, p)) CADD(c, N_SAME_DYN, 1);
         }
     }

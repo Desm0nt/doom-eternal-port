@@ -41,7 +41,9 @@ VkImageAspectFlags vkn_rp_aspects(VkFormat f);          // every aspect of the f
 // once). 0 = ok; -1 = no memory bound / no device (the caller must not use it).
 int vkn_rp_use(vkn_img *im);
 
-typedef struct vkn_rp_att { vkn_img *img; uint32_t level, layer; } vkn_rp_att;   // img NULL = slot unbound
+// img NULL = slot unbound. [С4/1 fast30] fmt: the format the attachment is rendered in (0 = the image's own): an engine texture sharing
+// another one's image over the same storage in another format of its size class (MUTABLE_FORMAT image; dm/host/hle_etr_vkn_alias.c)
+typedef struct vkn_rp_att { vkn_img *img; uint32_t level, layer; VkFormat fmt; } vkn_rp_att;
 typedef struct vkn_rp_info {
     VkRenderPass rp; uint32_t ncolor;                   // the open pass (pipelines: any pass of the same formats is compatible)
     VkFormat color[VKN_RP_COLORS]; VkFormat depth;      // VK_FORMAT_UNDEFINED = unbound slot / no depth
@@ -72,6 +74,8 @@ const vkn_rp_info *vkn_rp_open_info(const vkn_rp_rec *r);   // the open pass, NU
 // could be one (package 4.2).
 uint64_t vkn_rp_first_set(const vkn_rp_rec *r);
 uint64_t vkn_rp_last_set(const vkn_rp_rec *r);
+// [fast31] the current set's first bound target (colour, else depth); NULL = none (the stale census names what a stale read draws into)
+vkn_img *vkn_rp_target0(const vkn_rp_rec *r);
 
 // The NVN viewport in Vulkan (the old path's xbg_nvn_viewport: NDC +1 at the top row, negative height, maintenance1 / Vulkan 1.1).
 static inline VkViewport vkn_rp_viewport(float x, float y, float w, float h, float zn, float zf) {
@@ -85,6 +89,9 @@ void vkn_rp_set_end_hook(void (*fn)(uint32_t ctx));
 // [3.8 26.11] Called before anything vkn_rpass records into an open pass that must stay after the draws recorded so far (vkCmdClearAttachments,
 // vkCmdEndRenderPass - before the end hook): the sort (dm/host/hle_etr_vkn_sort.c) replays its deferred draws there. NULL = none.
 void vkn_rp_set_flush_hook(void (*fn)(uint32_t ctx));
+// [С4/1 fast30] Called right AFTER every vkCmdEndRenderPass and after every image clear that ran outside a pass, outside any pass, with
+// the images that pass / clear wrote (the storage-aliasing copies of dm/host/hle_etr_vkn_alias.c record there). NULL = none.
+void vkn_rp_set_written_hook(void (*fn)(VkCommandBuffer cb, uint32_t ctx, vkn_img *const *imgs, uint32_t n));
 
 typedef struct vkn_rp_stats {
     uint64_t begins, ends, sets, reopen_same, clears_folded, clears_att, clears_img, clear_only_passes, clears_mask, clears_lost;

@@ -1,0 +1,6 @@
+#version 450
+// [wide ballot 26.11] Fixture: a vote in a workgroup of 32 threads (one Switch warp).
+#extension GL_KHR_shader_subgroup_vote : require
+layout(local_size_x = 32) in;
+layout(std430, set = 0, binding = 1) buffer L { uint list[]; } l;
+void main() { bool p = (gl_GlobalInvocationID.x & 1u) != 0u; if (subgroupAll(p)) l.list[gl_GlobalInvocationID.x] = 1u; }

@@ -13,7 +13,11 @@
 //             timestamp entries are package 2.6's (etr_vkn_vis_test.c), not registered here even with DM_VK_NATIVE_OPS_VIS=1; WaitSync a full barrier; ZCull nothing; the end-of-frame
 //             host barrier; sync2 through a fake vkCmdPipelineBarrier2; the GPU-written-memory self-test detects a GPU that does not write;
 //   bar2      DM_VK_NATIVE_BARRIER=2: a full barrier before each dispatch; DM_VK_NATIVE_BARRIER=3: every game barrier full;
-//   verify    DM_VK_NATIVE=2: alongside wrappers, today's HLE functions run, the contexts from the engine's globals, resolution counted.
+//   verify    DM_VK_NATIVE=2: alongside wrappers, today's HLE functions run, the contexts from the engine's globals, resolution counted;
+//   wide      [wide ballot 26.11] DM_VK_NATIVE_WIDEBALLOT=2: a module the chain made wide gets its twin pipeline; a verified dispatch copies the
+//             storage buffer, runs the twin on the copy, the real dispatch, copies out, the compare shader, a host barrier - legal for the
+//             validator; three frames later equal / DIFFER counted (the result block poked); a dispatch with a storage image is not compared;
+//             the first 8 dispatches and every DM_VK_NATIVE_WIDEBALLOT_EVERY-th after.
 // Build + run: dm/host/tests/etr_vkn_test.sh (this test links the package's files and the core, not hle_etr_vkn.c).
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -60,6 +64,20 @@ static void VKAPI_CALL fake_barrier2(VkCommandBuffer cb, const VkDependencyInfo 
     e->u[0] = (uint32_t)m->srcStageMask; e->u[1] = (uint32_t)m->dstStageMask; e->u[2] = (uint32_t)m->srcAccessMask; e->u[3] = (uint32_t)m->dstAccessMask; e->u[7] = 2;
     pthread_mutex_unlock(&mk_mu);
 }
+
+// ---------------------------------------------------------------- [wide ballot 26.11] hle_etr_vkn_spv.cpp's doors (the package's weak symbols): off
+// unless the wide child turns them on (then the listed keys come back "wide", bit 8, and their twin is the same words)
+static int g_wide_t; static uint64_t g_wide_key[2];
+int etr_vkn_spv_wide_mode(void) { return g_wide_t; }
+size_t etr_vkn_spv_compute_key(const uint32_t *w, size_t n, uint32_t sg, uint64_t key, uint32_t *applied, uint32_t **out) {
+    (void)sg; *out = NULL; if (applied) *applied = 0;
+    if (!g_wide_t || (key != g_wide_key[0] && key != g_wide_key[1])) return 0;
+    uint32_t *p = malloc(n * 4); if (!p) return 0; memcpy(p, w, n * 4); *out = p; if (applied) *applied = 8; return n;
+}
+size_t etr_vkn_spv_compute_twin(const uint32_t *w, size_t n, uint32_t sg, uint64_t key, uint32_t **out) {
+    (void)sg; (void)key; *out = NULL; uint32_t *p = malloc(n * 4); if (!p) return 0; memcpy(p, w, n * 4); *out = p; return n;
+}
+void *etr_vkn_comp_wv_last(void);
 
 // ---------------------------------------------------------------- the neighbours
 static int g_mode_t = 1;
@@ -560,6 +578,63 @@ static void test_verify_off(void) {   // DM_VK_NATIVE=2 without DM_VK_NATIVE_OPS
     CHECK_EQ(g_nreg, 0); CHECK_EQ(etr_vkn_ops_barrier_level(), 1);
     CHECK_EQ(mk_errors, 0);
 }
+// ================================================================================================================ [wide ballot 26.11]
+static void test_wide(void) {
+    snprintf(g_dir, sizeof g_dir, "/tmp/etr_vkn_ops_wide_%d", (int)getpid()); mkdir(g_dir, 0755);
+    setenv("DM_VK_NATIVE_WIDEBALLOT_EVERY", "4", 1);
+    g_mode_t = 1; setup_device(1); bundles();
+    // bundle 7: support + an SSBO from uniform words + uniform slot 0 (a list writer without images)
+    static uint8_t ctrl7[0x880], prog7[112] __attribute__((aligned(16))); memset(ctrl7, 0x37, sizeof ctrl7);
+    const xb b7[] = {{5, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, 1392, 1, ~0u, ~0u, 0}, {11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, 0, 11, 3u << 16 | 4, ~0u, 0},
+                     {23, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, 65536, 2, 0, ~0u, 0}};
+    spv_with((const uint32_t[][2]){{40, 5}, {41, 11}, {42, 23}}, 3);
+    g_wide_key[0] = write_bundle(ctrl7, 5, b7, 3, 0, g_spv, g_nspv);
+    { char k0[17]; xbg_shader_control_key(g_ctrl[0], k0); g_wide_key[1] = strtoull(k0, NULL, 16); }   // bundle 0: has a storage image
+    g_wide_t = 2;
+    mk_validate_on = 1;
+    etr_vkn_ops_install(NULL, 0);
+    reg *r = find("nvnProgramSetShaders"); CHECK(r && r->wrap);
+    *r->old = (void *)hle_pset;
+    { NVNshaderData sd[1]; memset(sd, 0, sizeof sd); sd[0].control = ctrl7; ((fn_pset)r->wrap)(prog7, 1, sd); }
+    set_shaders(0, 1);
+    etr_vkn_comp_drain();
+    CHECK_EQ(etr_vkn_comp_stat("ready"), 2); CHECK_EQ(etr_vkn_comp_stat("wide"), 2); CHECK_EQ(etr_vkn_comp_stat("wv_twins"), 2); CHECK_EQ(etr_vkn_comp_stat("wv_twin_fail"), 0);
+    g_rec[0] = (struct etr_vkn_rec){new_cb(), 2, 0, 0, 0};
+    VkCommandBuffer cb = g_rec[0].cb; void *c = g_nvncb[0];
+    g_since = mk_seq;
+    images_to_layouts(cb);
+    ubo_words(0x1000, A(0x8000), 0x100);
+    const NVNbufferRange ub = {A(0x1000), 0x400};
+    NAT("nvnCommandBufferBindUniformBuffers", f_ubos)(c, 5, 0, 1, &ub);
+    NAT("nvnCommandBufferBindProgram", f_prog)(c, prog7, NVN_SHADER_STAGE_COMPUTE_BIT);
+    NAT("nvnCommandBufferDispatchCompute", f_disp)(c, 4, 1, 1);
+    CHECK_EQ(count_ops(cb, MK_E_DISPATCH), 3);    // the twin, the real one, the compare shader (one storage buffer)
+    CHECK_EQ(count_ops(cb, MK_E_COPY_BUF), 2);    // in (for the twin), out (the real result)
+    CHECK_EQ(count_ops(cb, MK_E_PUSH), 1);
+    CHECK(count_ops(cb, MK_E_BIND_PIPE) >= 3);
+    CHECK_EQ(etr_vkn_comp_stat("wv_disp"), 1);
+    const mk_ev *cp = last_op(cb, MK_E_COPY_BUF); CHECK(cp && cp->a[0] == MK_H(g_pool->buf) && cp->off[0] == g_pool->buf_off + 0x8000 && cp->off[2] == 0x100);   // the real SSBO, out
+    void *res1 = etr_vkn_comp_wv_last(); CHECK(res1 != NULL);
+    // the next dispatch binds everything again (the compare shader had another layout)
+    const int binds0 = count_ops(cb, MK_E_BIND_SETS);
+    NAT("nvnCommandBufferDispatchCompute", f_disp)(c, 1, 1, 1);
+    CHECK_EQ(count_ops(cb, MK_E_DISPATCH), 6); CHECK(count_ops(cb, MK_E_BIND_SETS) > binds0);
+    void *res2 = etr_vkn_comp_wv_last(); CHECK(res2 && res2 != res1);
+    if (res2) ((uint32_t *)res2)[0] = 0x1234;     // as if the twin's words differed
+    // the storage image of bundle 0: not compared (the twin would write the image too); the real dispatch alone
+    NAT("nvnCommandBufferBindProgram", f_prog)(c, g_prog[0], NVN_SHADER_STAGE_COMPUTE_BIT);
+    NAT("nvnCommandBufferDispatchCompute", f_disp)(c, 1, 1, 1);
+    CHECK_EQ(count_ops(cb, MK_E_DISPATCH), 7); CHECK_EQ(etr_vkn_comp_stat("wv_skip_img"), 1);
+    // sampling: dispatches 3..8 of bundle 7 compared (the first 8), then every 4th (DM_VK_NATIVE_WIDEBALLOT_EVERY=4)
+    NAT("nvnCommandBufferBindProgram", f_prog)(c, prog7, NVN_SHADER_STAGE_COMPUTE_BIT);
+    for (int i = 0; i < 10; i++) NAT("nvnCommandBufferDispatchCompute", f_disp)(c, 1, 1, 1);   // n = 2..11
+    CHECK_EQ(etr_vkn_comp_stat("wv_disp"), 2 + 6 + 1);   // n = 2..7 (first 8) and n = 8 (8 % 4 == 0); n = 9, 10, 11 not
+    submit(cb);
+    vkn_retire_all();
+    CHECK_EQ(etr_vkn_comp_stat("wv_ne"), 1); CHECK_EQ(etr_vkn_comp_stat("wv_eq"), 8);
+    etr_vkn_comp_census();
+    CHECK_EQ(mk_errors, 0);
+}
 static int run_child(void (*fn)(void), const char *name) {
     fflush(stdout); fflush(stderr);
     const pid_t p = fork();
@@ -578,6 +653,7 @@ int main(void) {
     bad += run_child(t_bar3, "barrier 3");
     bad += run_child(test_verify, "verify");
     bad += run_child(test_verify_off, "verify off");
+    bad += run_child(test_wide, "wide");   // [wide ballot 26.11]
     printf("etr_vkn_ops_test: pure %d checks, %d failed; children failed %d -> %s\n", g_checks, g_fails, bad, g_fails || bad ? "FAILED" : "ok");
     return g_fails || bad ? 1 : 0;
 }

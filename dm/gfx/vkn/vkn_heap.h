@@ -59,6 +59,9 @@ struct vkn_img {
     uint32_t rp_state;                             // [2.4] vkn_rpass (atomic): 0 = no frame used it yet (UNDEFINED), [2.12] 1 = being put into the prologue, 2 = its init recorded there
     uint8_t gpu_written;                           // [С4/1 fast28] (atomic) a render target / storage image of a recording: its storage no longer holds its texels
     uint32_t last_write;                           // [pic29] (atomic) frame + 1 of the last pass / clear / storage bind that wrote it (vkn_rp_stamp); 0 = never
+    uint32_t shares; uint8_t alias;                // [С4/1 fast30] the OWNER's (game side, core never reads them): extra holders of this image, alias state bits
+    uint32_t taint;                                // [fast31] (atomic) frame + 1 when a draw that sampled a STALE image drew into it (hle_etr_vkn_stale.c)
+    uint8_t wctx, wkind;                           // [fast31] (atomic) who wrote it last: context + 1 (0 = unknown), VKN_WK_* (vkn_img_stamp_by)
     // private
     struct vkn_view_ent *views; uint32_t nviews; uint64_t release_ns; vkn_img *next;
 };
@@ -68,7 +71,7 @@ vkn_img *vkn_img_create(const vkn_img_desc *d, uint64_t tag, const char **why);
 // Binds memory under the cap. 1 = bound (now or before), 0 = lazy (img->lazy_reason says why).
 int vkn_img_bind(vkn_img *im);
 // The view (cached on the image; at most VKN_IMG_VIEWS different ones). VK_NULL_HANDLE = unbound image or refused.
-enum { VKN_IMG_VIEWS = 16 };
+enum { VKN_IMG_VIEWS = 32 };   // [С4/1 fast30] 32 (was 16): images shared by several engine textures over one storage collect their views
 VkImageView vkn_img_view(vkn_img *im, const vkn_view_desc *v);
 void vkn_img_release(vkn_img *im);   // deferred (grace) destruction of the image, its views and its memory range
 // [pic29 26.11] Write stamps: the frame number (set at every present by the game side) goes into last_write (+1) of every image a pass
@@ -76,6 +79,16 @@ void vkn_img_release(vkn_img *im);   // deferred (grace) destruction of the imag
 // many frames since is a candidate for stale content on screen (dm/host/hle_etr_vkn_stale.c).
 void vkn_img_frame_set(uint32_t frame);
 uint32_t vkn_img_frame(void);
+// [fast31] the same + who: the context (0..31, -1 unknown) and the kind of write; the stale census names the last writer of a storage range
+enum { VKN_WK_NONE, VKN_WK_PASS, VKN_WK_CLEAR, VKN_WK_STORAGE_DRAW, VKN_WK_STORAGE_DISPATCH, VKN_WK_COPY, VKN_WK_N };
+static inline void vkn_img_stamp_by(vkn_img *im, int ctx, int kind) {
+    if (!im) return;
+    const uint32_t f = vkn_img_frame() + 1;
+    if (__atomic_load_n(&im->last_write, __ATOMIC_RELAXED) != f) __atomic_store_n(&im->last_write, f, __ATOMIC_RELAXED);
+    const uint8_t c = (uint8_t)(ctx >= 0 && ctx < 255 ? ctx + 1 : 0), k = (uint8_t)kind;
+    if (__atomic_load_n(&im->wctx, __ATOMIC_RELAXED) != c) __atomic_store_n(&im->wctx, c, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&im->wkind, __ATOMIC_RELAXED) != k) __atomic_store_n(&im->wkind, k, __ATOMIC_RELAXED);
+}
 static inline void vkn_img_stamp(vkn_img *im) {
     if (!im) return;
     const uint32_t f = vkn_img_frame() + 1;
