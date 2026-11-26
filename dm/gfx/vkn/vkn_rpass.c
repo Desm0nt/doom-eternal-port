@@ -179,6 +179,8 @@ static VkRect2D clear_rect(const vkn_rp_rec *r, int *full) {
 }
 static void (*g_end_hook)(uint32_t ctx);   // [2.6] vkn_rp_set_end_hook
 void vkn_rp_set_end_hook(void (*fn)(uint32_t ctx)) { g_end_hook = fn; }
+static void (*g_written_hook)(VkCommandBuffer, uint32_t, vkn_img *const *, uint32_t);   // [С4/1 fast30] vkn_rp_set_written_hook
+void vkn_rp_set_written_hook(void (*fn)(VkCommandBuffer cb, uint32_t ctx, vkn_img *const *imgs, uint32_t n)) { g_written_hook = fn; }
 static void end_pass(vkn_rp_rec *r) {
     if (!r->open) return;
     if (g_end_hook) g_end_hook(r->ctx);
@@ -186,6 +188,12 @@ static void end_pass(vkn_rp_rec *r) {
     vkn_mprof_pass_end(r->ctx, r->cb);   // [2.8]
     r->open = 0; r->closed_set = r->open_set; r->log_i = -1;
     ST(ends, 1);
+    if (g_written_hook) {   // [С4/1 fast30] the targets of the pass that just ended (the set is still the pass's: vkn_rp_targets ends first)
+        vkn_img *w[NA]; uint32_t nw = 0;
+        for (uint32_t i = 0; i < r->n; i++) if (r->c[i].img) w[nw++] = r->c[i].img;
+        if (r->has_d && r->d.img) w[nw++] = r->d.img;
+        if (nw) g_written_hook(r->cb, r->ctx, w, nw);
+    }
 }
 static int any_pending(const vkn_rp_rec *r) { for (int i = 0; i < NA; i++) if (r->pend[i]) return 1; return r->pend_s; }
 static void clear_pending(vkn_rp_rec *r) { memset(r->pend, 0, sizeof r->pend); r->pend_s = 0; }
@@ -207,6 +215,7 @@ static void flush_pending(vkn_rp_rec *r) {
         vkCmdClearColorImage(r->cb, im->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &r->pv[i].color, 1, &sr); vkn_img_stamp(im);   // [pic29]
         barrier(r->cb, im, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, rest, VK_ACCESS_TRANSFER_WRITE_BIT, ANY_READ | ANY_WRITE, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
         ST(clears_img, 1);
+        if (g_written_hook) g_written_hook(r->cb, r->ctx, &im, 1);   // [С4/1 fast30]
     }
     if ((r->pend[DI] || r->pend_s) && r->has_d && r->d.img && !vkn_rp_use(r->d.img)) {
         vkn_img *im = r->d.img; const VkImageAspectFlags all = vkn_rp_aspects(im->d.format), a = (r->pend[DI] ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (r->pend_s ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
@@ -217,6 +226,7 @@ static void flush_pending(vkn_rp_rec *r) {
         if (sr.aspectMask) { vkCmdClearDepthStencilImage(r->cb, im->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &sr); vkn_img_stamp(im); }   // [pic29]
         barrier(r->cb, im, all, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, rest, VK_ACCESS_TRANSFER_WRITE_BIT, ANY_READ | ANY_WRITE, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
         ST(clears_img, 1);
+        if (g_written_hook) g_written_hook(r->cb, r->ctx, &im, 1);   // [С4/1 fast30]
     } else if (r->pend[DI] || r->pend_s) ST(clears_lost, 1);
     clear_pending(r);
 }
@@ -256,17 +266,18 @@ static int begin_pass(vkn_rp_rec *r, int clear_only) {
         uint32_t x, y; att_dims(a, &x, &y);
         if (x != w || y != h) ST(size_mismatch, 1);
         if (samples < 0) samples = im->d.samples; else if (samples != (int)im->d.samples) { ST(size_mismatch, 1); return -1; }
-        const vkn_view_desc vd = {.type = VK_IMAGE_VIEW_TYPE_2D, .format = im->d.format, .base_level = a->level, .levels = 1, .base_layer = a->layer, .layers = 1, .att = 1};
+        const VkFormat af = a->fmt ? a->fmt : im->d.format;   // [С4/1 fast30] an alias's own format (a MUTABLE_FORMAT image of its size class)
+        const vkn_view_desc vd = {.type = VK_IMAGE_VIEW_TYPE_2D, .format = af, .base_level = a->level, .levels = 1, .base_layer = a->layer, .layers = 1, .att = 1};
         const VkImageView v = vkn_img_view(im, &vd);
         if (!v) { ST(no_view, 1); return -1; }
         const int j = dep ? DI : (int)i;
-        k.fmt[j] = (uint32_t)im->d.format; k.rest[j] = (uint32_t)vkn_rp_rest(im);
+        k.fmt[j] = (uint32_t)af; k.rest[j] = (uint32_t)vkn_rp_rest(im);
         if (r->pend[j] && r->pfull[j]) { k.load[j] = 1; cv[na] = r->pv[j]; }
         if (dep) {
             k.has_depth = 1;
             if (r->pend_s && r->psfull) { k.sload = 1; cv[na].depthStencil.stencil = r->pstencil; }
-            info.depth = im->d.format;
-        } else info.color[i] = im->d.format;
+            info.depth = af;
+        } else info.color[i] = af;
         views[na++] = v;
     }
     if (!na) { ST(no_targets, 1); return -1; }
@@ -335,7 +346,7 @@ void vkn_rp_rec_close(vkn_rp_rec *r) {
 }
 static uint64_t set_hash(uint32_t n, const vkn_rp_att *c, const vkn_rp_att *d) {
     uint64_t h = 1469598103934665603ull;
-    for (uint32_t i = 0; i < n; i++) { h = (h ^ (uint64_t)(uintptr_t)c[i].img) * 1099511628211ull; h = (h ^ (c[i].level | (uint64_t)c[i].layer << 16)) * 1099511628211ull; }
+    for (uint32_t i = 0; i < n; i++) { h = (h ^ (uint64_t)(uintptr_t)c[i].img) * 1099511628211ull; h = (h ^ (c[i].level | (uint64_t)c[i].layer << 16 | (uint64_t)c[i].fmt << 32)) * 1099511628211ull; }
     if (d && d->img) { h = (h ^ (uint64_t)(uintptr_t)d->img ^ 0xd) * 1099511628211ull; h = (h ^ (d->level | (uint64_t)d->layer << 16)) * 1099511628211ull; }
     h ^= n; return h ? h : 1;
 }

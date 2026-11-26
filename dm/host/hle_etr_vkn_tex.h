@@ -21,6 +21,7 @@ void etr_vkn_create_census(void);
 // frame of this thread (hook index + 1, 0 = none) and its caller.
 uint64_t etr_vkn_nvn_ra(void);
 vkn_img *etr_vkn_tex_img(const void *nvn_texture);   // [2.4] our image of an NVN texture (NULL = none)
+vkn_img *etr_vkn_tex_img_fmt(const void *nvn_texture, VkFormat *fmt);   // [С4/1 fast30] + the format it renders in (0 = the image's)
 int etr_vkn_tex_frame(uint64_t *caller);
 const char *etr_vkn_tex_hook_name(int k);   // k = frame value - 1
 

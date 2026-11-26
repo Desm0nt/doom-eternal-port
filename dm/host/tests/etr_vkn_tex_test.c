@@ -241,6 +241,27 @@ static void run_zero(void) {
     CHECK(nvn_dirty_fault_tap == NULL && etr_vkn_tex_level() == 0);
 }
 
+// [С4/1 fast30] DM_VK_NATIVE_ALIAS=1: two NVN textures of one description over the same storage -> ONE image (the lobby ghost's cure),
+// the first finalized: the image stays for the second; another shape over the same start: its own image; the census line
+static void run_alias(void) {
+    setenv("DM_VK_NATIVE", "2", 1); setenv("DM_VK_NATIVE_POOL", "0", 1); setenv("DM_VK_NATIVE_TEXMEM_MB", "64", 1); setenv("DM_VK_NATIVE_ALIAS", "1", 1);
+    unsetenv("DM_VK_NATIVE_TEX"); unsetenv("DM_VK_NATIVE_TEXSIG");
+    fake_main(1); etr_vkn_boot(); etr_vkn_after_load(); resolve_all();
+    static uint8_t ao[3][0x80] __attribute__((aligned(16)));
+    tex_t a = texd(1, 0x3f, 64, 64, 1, 1, g_store + 0x300000, 0x10000, 501), b = texd(1, 0x3f, 64, 64, 1, 1, g_store + 0x300000, 0x10000, 502),
+          c = texd(1, 0x3f, 32, 32, 1, 1, g_store + 0x300000, 0x10000, 503);
+    a.d.flags = b.d.flags = c.d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE;
+    CHECK(tinit(ao[0], &a) && tinit(ao[1], &b) && tinit(ao[2], &c));
+    vkn_heap_stats s; vkn_heap_stats_get(&s); CHECK(s.imgs_live == 2);
+    CHECK(etr_vkn_tex_img(ao[0]) && etr_vkn_tex_img(ao[0]) == etr_vkn_tex_img(ao[1]) && etr_vkn_tex_img(ao[2]) != etr_vkn_tex_img(ao[0]));
+    VkFormat f = VK_FORMAT_R8_UNORM; CHECK(etr_vkn_tex_img_fmt(ao[1], &f) == etr_vkn_tex_img(ao[0]) && f == VK_FORMAT_UNDEFINED);
+    etr_vkn_tex_census();
+    tfini(ao[0]); vkn_heap_set_grace_ms(0); vkn_heap_collect(1);
+    vkn_heap_stats_get(&s); CHECK(s.imgs_live == 2); CHECK(etr_vkn_tex_img(ao[1]) != NULL);
+    tfini(ao[1]); tfini(ao[2]); vkn_heap_collect(1);
+    vkn_heap_stats_get(&s); CHECK(s.imgs_live == 0 && s.imgs_pending == 0);
+    CHECK(mk_errors == 0);
+}
 static int child(void (*fn)(void), char *buf, size_t n) {
     int p[2]; if (pipe(p)) return -1;
     const pid_t pid = fork();
@@ -288,6 +309,10 @@ int main(void) {
     CHECK(run(run_off, "run_off", out, sizeof out) == 0); HAS("DM_VK_NATIVE_TEX=0: route B textures off");
     CHECK(run(run_build, "run_build", out, sizeof out) == 0); HAS("(StreamUpload) = d105c3ff a9117bfd d503201f a9126ffc: not the expected build, nothing patched, textures off");
     CHECK(run(run_zero, "run_zero", out, sizeof out) == 0); CHECK(strstr(out, "[vkn]") == NULL);
+    CHECK(run(run_alias, "run_alias", out, sizeof out) == 0);   // [С4/1 fast30]
+    HAS("[vkn] alias [С4/1 fast30]: DM_VK_NATIVE_ALIAS=1 (on;");
+    HAS("[vkn] alias [С4/1 fast30] (DM_VK_NATIVE_ALIAS=1): creations over live storage 2 of 3 (overlapping pairs 3); by best class, target-target / target-sampled / sampled-sampled: same start + same description 1/0/0, same start + flags only 0/0/0, same start + format of the same size class 0/0/0, same start + other shape 1/0/0");
+    HAS("ONE image shared: 1 (same description 1, flags only 0, other format 0; live now 1 textures");
     if (g_fails) { printf("etr_vkn_tex_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
     printf("etr_vkn_tex_test: %d checks passed\n", g_checks);
     return 0;

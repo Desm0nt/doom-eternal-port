@@ -41,7 +41,9 @@ VkImageAspectFlags vkn_rp_aspects(VkFormat f);          // every aspect of the f
 // once). 0 = ok; -1 = no memory bound / no device (the caller must not use it).
 int vkn_rp_use(vkn_img *im);
 
-typedef struct vkn_rp_att { vkn_img *img; uint32_t level, layer; } vkn_rp_att;   // img NULL = slot unbound
+// img NULL = slot unbound. [С4/1 fast30] fmt: the format the attachment is rendered in (0 = the image's own): an engine texture sharing
+// another one's image over the same storage in another format of its size class (MUTABLE_FORMAT image; dm/host/hle_etr_vkn_alias.c)
+typedef struct vkn_rp_att { vkn_img *img; uint32_t level, layer; VkFormat fmt; } vkn_rp_att;
 typedef struct vkn_rp_info {
     VkRenderPass rp; uint32_t ncolor;                   // the open pass (pipelines: any pass of the same formats is compatible)
     VkFormat color[VKN_RP_COLORS]; VkFormat depth;      // VK_FORMAT_UNDEFINED = unbound slot / no depth
@@ -82,6 +84,9 @@ void vkn_rp_caps(void);   // one log line: what the device offers and what is us
 // [2.6] Called right before every vkCmdEndRenderPass with the rec's context (an occlusion query or a conditional block begun inside the
 // pass must end there: vkn_vis.h). One hook (package 2.6 sets it at install); NULL = none.
 void vkn_rp_set_end_hook(void (*fn)(uint32_t ctx));
+// [С4/1 fast30] Called right AFTER every vkCmdEndRenderPass and after every image clear that ran outside a pass, outside any pass, with
+// the images that pass / clear wrote (the storage-aliasing copies of dm/host/hle_etr_vkn_alias.c record there). NULL = none.
+void vkn_rp_set_written_hook(void (*fn)(VkCommandBuffer cb, uint32_t ctx, vkn_img *const *imgs, uint32_t n));
 
 typedef struct vkn_rp_stats {
     uint64_t begins, ends, sets, reopen_same, clears_folded, clears_att, clears_img, clear_only_passes, clears_mask, clears_lost;

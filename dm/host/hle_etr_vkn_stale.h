@@ -11,6 +11,7 @@ void etr_vkn_stale_frame(uint64_t frame);         // every present (etr_vkn_pass
 // a texture binding of a draw (compute 0) / dispatch (1) in context ctx samples im (texture pool id): 1 = it is stale (counted)
 int etr_vkn_stale_sampled(const vkn_img *im, uint32_t id, int ctx, int compute);
 void etr_vkn_stale_census(void);
+void etr_vkn_stale_draw_key(uint64_t key);       // [С4/1 fast30] the draw being resolved on this thread (its fragment, else vertex key)
 void etr_vkn_stale_test_reset(int on, uint32_t frames);
 uint64_t etr_vkn_stale_stat(const char *name);
 #ifdef __cplusplus

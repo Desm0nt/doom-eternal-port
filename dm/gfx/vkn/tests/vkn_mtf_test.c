@@ -74,7 +74,7 @@ typedef struct { int frame, t; } job;
 static void record_ctx(int c, int frame) {
     vkn_rp_rec *r = g_rec[c];
     // each context: set its targets, clear, two "draws" (inside), a compute in between (outside), a second set
-    vkn_rp_att col = {g_col[c], 0, 0}, dep = {g_dep, 0, 0};
+    vkn_rp_att col = {g_col[c], 0, 0, 0}, dep = {g_dep, 0, 0, 0};
     vkn_rp_targets(r, 1, &col, c % 2 ? &dep : NULL);
     const VkClearColorValue cv = {{0.25f, 0.5f, 0.75f, 1.0f}};
     vkn_rp_clear_color(r, 0, &cv, 0xf);
@@ -83,7 +83,7 @@ static void record_ctx(int c, int frame) {
     CHECK_EQ(vkn_rp_inside(r, NULL), 0);
     vkn_rp_outside(r);
     CHECK_EQ(vkn_rp_inside(r, NULL), 0);   // the same set again (reopen counted)
-    if (c == NCTX - 2) { vkn_rp_att w = {g_win, 0, 0}; vkn_rp_targets(r, 1, &w, NULL); CHECK_EQ(vkn_rp_inside(r, NULL), 0); }   // POST_PROCESS_GUI draws the window
+    if (c == NCTX - 2) { vkn_rp_att w = {g_win, 0, 0, 0}; vkn_rp_targets(r, 1, &w, NULL); CHECK_EQ(vkn_rp_inside(r, NULL), 0); }   // POST_PROCESS_GUI draws the window
     (void)frame;
 }
 static void *worker(void *a) {
@@ -264,7 +264,7 @@ static void test_rules(void) {
     VkCommandBuffer cb = vkn_mtf_begin(0, slot); vkn_rp_rec *r = g_rec[0]; vkn_rp_rec_begin(r, cb, slot);
     vkn_rp_log_arm(16);
     const VkClearColorValue red = {{1, 0, 0, 1}};
-    vkn_rp_att ax = {x, 0, 0}, ay = {y, 0, 0}, az = {z, 0, 0}, ax1 = {x, 1, 0};
+    vkn_rp_att ax = {x, 0, 0, 0}, ay = {y, 0, 0, 0}, az = {z, 0, 0, 0}, ax1 = {x, 1, 0, 0};
     // (1) clear folded: SetRT(x, z), clears, draw -> CLEAR load ops
     vkn_rp_targets(r, 1, &ax, &az); vkn_rp_clear_color(r, 0, &red, 0xf); vkn_rp_clear_ds(r, 1, 0.0f, 1, 0x80);
     vkn_rp_info info; CHECK_EQ(vkn_rp_inside(r, &info), 0);
