@@ -12,7 +12,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>   // [3.4] the dma-buf of an AHardwareBuffer (recv_fd)
 #include <unistd.h>
+#ifdef __ANDROID__
+#include <android/hardware_buffer.h>   // [3.4] VKN_SHARED_AHB
+#include <vulkan/vulkan_android.h>
+#endif
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 enum { SLOTS = 1 << 16, VP_LEAF = 512 };
@@ -134,7 +139,7 @@ void vkn_pool_map_bump(void) { __atomic_add_fetch(&g_map_gen, 1, __ATOMIC_ACQ_RE
 uint64_t vkn_pool_map_gen(void) { return __atomic_load_n(&g_map_gen, __ATOMIC_ACQUIRE); }
 // [3.14 26.11] the page-map resolver's counters per thread (they were relaxed read-modify-writes of g_st, per lookup, from three threads)
 #include "vkn_tcnt.h"
-enum { TC_VR_ONE, TC_VR_SPLIT, TC_VR_UNMAPPED, TC_VR_STALE, TC_VR_RUNS };
+enum { TC_VR_ONE, TC_VR_SPLIT, TC_VR_UNMAPPED, TC_VR_STALE, TC_VR_RUNS, TC_VR_JOINED };
 static vkn_tc_reg g_tc = VKN_TC_REG_INIT; static __thread uint64_t *t_tc;
 #define TCA(id, v) vkn_tc_add(&g_tc, &t_tc, (id), (v))
 static vkn_pool_stats g_st;   // counters under g_mu; the lock-free ones with __atomic
@@ -486,6 +491,254 @@ vkn_pool *vkn_pool_import_fd(void *cpu, uint64_t size, int fd, uint64_t tag, con
     pthread_mutex_unlock(&g_mu);
     return p;
 }
+// [3.4] Our memory under the owner's storage (vkn_pool.h). What the old path's AHardwareBuffer chunks of physical pools did (xbg_game.cpp
+// zcv::map_phys / zc::map_chunk: a dma-buf mapped over the pool's address, contents carried over), with our own memory - and in ARENAS:
+// one memory object + one VkBuffer of g_sh_arena bytes holds several pools side by side (first fit, lowest offset first, so the pools the
+// sparse heap makes one after another lie next to each other), so a virtual range over two neighbouring physical pools is one run of one
+// buffer (vkn_vpool_resolve joins them, g_vjoin). Kinds: VKN_SHARED_EXPORT (Vulkan memory allocated exportable as a dma-buf,
+// vkGetMemoryFdKHR) or VKN_SHARED_AHB (an AHardwareBuffer BLOB, its dma-buf from the handle, imported dedicated: the old path's own kind,
+// Android only). An arena goes when its last slice is collected.
+typedef struct vkn_arena {
+    VkBuffer buf; VkDeviceMemory mem; int fd, kind, slices; uint32_t mtype; uint64_t size; void *ahb;
+    struct { uint64_t off, len; } hole[64]; int nhole; struct vkn_arena *next;
+} vkn_arena;
+static vkn_arena *g_arenas; static pthread_mutex_t g_ar_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_sh_kind = VKN_SHARED_EXPORT; static uint64_t g_sh_arena = 128ull << 20; static int g_vjoin = 1;
+static uint64_t g_ar_live, g_ar_bytes, g_ar_made, g_ar_freed;   // under g_ar_mu
+void vkn_pool_shared_config(int kind, uint64_t arena_bytes) { pthread_mutex_lock(&g_ar_mu); g_sh_kind = kind; g_sh_arena = arena_bytes; pthread_mutex_unlock(&g_ar_mu); }
+void vkn_vpool_set_join(int on) { __atomic_store_n(&g_vjoin, on ? 1 : 0, __ATOMIC_RELAXED); }
+void vkn_pool_arena_stats(uint64_t *live, uint64_t *bytes, uint64_t *made, uint64_t *freed) {
+    pthread_mutex_lock(&g_ar_mu); *live = g_ar_live; *bytes = g_ar_bytes; *made = g_ar_made; *freed = g_ar_freed; pthread_mutex_unlock(&g_ar_mu);
+}
+static int page_zero(const uint8_t *p, uint64_t n) { const uint64_t *q = (const uint64_t *)p; uint64_t acc = 0; for (uint64_t i = 0; i < n / 8; i++) acc |= q[i]; return !acc; }
+static void arena_destroy(const vkn_dev *d, vkn_arena *a) {
+    if (d) destroy_mem(d, a->buf, a->mem);
+    if (a->fd >= 0) close(a->fd);
+#ifdef __ANDROID__
+    if (a->ahb) AHardwareBuffer_release((AHardwareBuffer *)a->ahb);
+#endif
+    free(a);
+}
+#ifdef __ANDROID__
+static int recv_fd(int sock) {   // (xbg_game.cpp zc::recv_fd: the first fd of the AHardwareBuffer's native handle is its dma-buf)
+    char buf[512], ctrl[CMSG_SPACE(sizeof(int) * 8)]; struct iovec io = {buf, sizeof buf}; struct msghdr m; memset(&m, 0, sizeof m);
+    m.msg_iov = &io; m.msg_iovlen = 1; m.msg_control = ctrl; m.msg_controllen = sizeof ctrl;
+    if (recvmsg(sock, &m, 0) < 0) return -1;
+    int fd = -1;
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+        const int n = (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+        for (int i = 0; i < n; i++) { int f; memcpy(&f, CMSG_DATA(c) + i * sizeof(int), sizeof f); if (fd < 0) fd = f; else close(f); }
+    }
+    return fd;
+}
+#endif
+// a new arena of `size` bytes (page multiple) of the kind; NULL = refused (*why)
+static vkn_arena *arena_make(const vkn_dev *d, uint64_t size, int kind, const char **why) {
+    vkn_arena *a = (vkn_arena *)calloc(1, sizeof *a); const char *w = NULL; int t = -1;
+    if (!a) { *why = "no memory"; return NULL; }
+    a->fd = -1; a->kind = kind; a->size = size;
+    const VkBufferUsageFlags usage = k_usage | (g_devaddr ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0) | (g_cond ? VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT : 0);
+    if (kind == VKN_SHARED_EXPORT) {
+        PFN_vkGetMemoryFdKHR getfd = (PFN_vkGetMemoryFdKHR)vkGetDeviceProcAddr(d->dev, "vkGetMemoryFdKHR");
+        const VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &g_xbuf, .size = size, .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .usage = usage};
+        VkMemoryRequirements mr = {0};
+        if (!getfd) w = "no vkGetMemoryFdKHR (VK_KHR_external_memory_fd not enabled)";
+        else if (vkCreateBuffer(d->dev, &bi, NULL, &a->buf) != VK_SUCCESS) { a->buf = VK_NULL_HANDLE; w = "buffer creation failed"; }
+        if (!w) {   // coherent host-visible only: the owner's CPU writes through the dma-buf mapping with no flush (the engine signals none for these pages)
+            vkGetBufferMemoryRequirements(d->dev, a->buf, &mr);
+            const int st = g_type[VKN_PU_STREAM];
+            if (st >= 0 && (mr.memoryTypeBits >> st & 1) && (d->mem.memoryTypes[st].propertyFlags & (HV | HC)) == (HV | HC)) t = st;
+            if (t < 0) t = pick(&d->mem, mr.memoryTypeBits, HV | HC | CA, 0);
+            if (t < 0) t = pick(&d->mem, mr.memoryTypeBits, HV | HC, 0);
+            if (t < 0) w = "no coherent host-visible memory type for the buffer";
+        }
+        if (!w) {
+            VkMemoryAllocateFlagsInfo fl = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+            const VkExportMemoryAllocateInfo ex = {.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, .pNext = g_devaddr ? &fl : NULL, .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+            const VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &ex, .allocationSize = mr.size, .memoryTypeIndex = (uint32_t)t};
+            if (vkAllocateMemory(d->dev, &ai, NULL, &a->mem) != VK_SUCCESS) { a->mem = VK_NULL_HANDLE; w = "exportable allocation failed (out of memory, or no dma-buf export for this type)"; }
+        }
+        if (!w && vkBindBufferMemory(d->dev, a->buf, a->mem, 0) != VK_SUCCESS) w = "bind failed";
+        if (!w) { const VkMemoryGetFdInfoKHR gi = {.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, .memory = a->mem, .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+                  if (getfd(d->dev, &gi, &a->fd) != VK_SUCCESS || a->fd < 0) { a->fd = -1; w = "vkGetMemoryFdKHR gave no dma-buf"; } }
+    } else {
+#ifdef __ANDROID__
+        PFN_vkGetAndroidHardwareBufferPropertiesANDROID props = (PFN_vkGetAndroidHardwareBufferPropertiesANDROID)vkGetDeviceProcAddr(d->dev, "vkGetAndroidHardwareBufferPropertiesANDROID");
+        AHardwareBuffer_Desc ad; memset(&ad, 0, sizeof ad);
+        ad.width = (uint32_t)size; ad.height = 1; ad.layers = 1; ad.format = AHARDWAREBUFFER_FORMAT_BLOB;
+        ad.usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER;
+        AHardwareBuffer *ahb = NULL;
+        if (!props) w = "no vkGetAndroidHardwareBufferPropertiesANDROID";
+        else if (size > 0xffffffffull || AHardwareBuffer_allocate(&ad, &ahb) || !ahb) w = "AHardwareBuffer_allocate failed";
+        else a->ahb = ahb;
+        if (!w) { int sv[2] = {-1, -1}; if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) w = "socketpair failed";
+                  else { if (!AHardwareBuffer_sendHandleToUnixSocket(ahb, sv[0])) a->fd = recv_fd(sv[1]); close(sv[0]); close(sv[1]); if (a->fd < 0) w = "the AHardwareBuffer gave no dma-buf fd"; } }
+        VkAndroidHardwareBufferPropertiesANDROID ap = {.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID};
+        if (!w && props(d->dev, ahb, &ap) != VK_SUCCESS) w = "AHardwareBuffer properties failed";
+        const VkExternalMemoryBufferCreateInfo eb = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
+        const VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &eb, .size = size, .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .usage = usage};
+        if (!w && vkCreateBuffer(d->dev, &bi, NULL, &a->buf) != VK_SUCCESS) { a->buf = VK_NULL_HANDLE; w = "buffer creation failed"; }
+        if (!w) {   // the old path's choice for these CPU-cached pages: host cached + coherent first (zc ahb_import)
+            VkMemoryRequirements mr; vkGetBufferMemoryRequirements(d->dev, a->buf, &mr);
+            const uint32_t bits = ap.memoryTypeBits & mr.memoryTypeBits;
+            t = pick(&d->mem, bits, HV | HC | CA, 0); if (t < 0) t = pick(&d->mem, bits, HV | HC, 0);
+            if (t < 0) w = "no coherent host-visible memory type for the AHardwareBuffer import";
+        }
+        if (!w) {
+            const VkMemoryDedicatedAllocateInfo ded = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .buffer = a->buf};
+            const VkImportAndroidHardwareBufferInfoANDROID imp = {.sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID, .pNext = &ded, .buffer = ahb};
+            const VkMemoryAllocateFlagsInfo fl = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .pNext = &imp, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+            const VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = g_devaddr ? (const void *)&fl : (const void *)&imp, .allocationSize = ap.allocationSize, .memoryTypeIndex = (uint32_t)t};
+            if (vkAllocateMemory(d->dev, &ai, NULL, &a->mem) != VK_SUCCESS) { a->mem = VK_NULL_HANDLE; w = "the AHardwareBuffer import failed"; }
+        }
+        if (!w && vkBindBufferMemory(d->dev, a->buf, a->mem, 0) != VK_SUCCESS) w = "bind failed";
+#else
+        w = "AHardwareBuffer memory exists on Android only";
+#endif
+    }
+    if (w) { arena_destroy(d, a); *why = w; return NULL; }
+    a->mtype = (uint32_t)t; a->hole[0].off = 0; a->hole[0].len = size; a->nhole = 1;
+    return a;
+}
+static int arena_take(vkn_arena *a, uint64_t size, uint64_t *off) {   // first fit, lowest offset (holes kept sorted); under g_ar_mu
+    for (int i = 0; i < a->nhole; i++) if (a->hole[i].len >= size) {
+        *off = a->hole[i].off; a->hole[i].off += size; a->hole[i].len -= size;
+        if (!a->hole[i].len) { memmove(&a->hole[i], &a->hole[i + 1], (size_t)(a->nhole - i - 1) * sizeof a->hole[0]); a->nhole--; }
+        a->slices++; return 0;
+    }
+    return -1;
+}
+static void arena_give(vkn_arena *a, uint64_t off, uint64_t len) {   // under g_ar_mu; coalesces with its neighbours
+    int i = 0; while (i < a->nhole && a->hole[i].off < off) i++;
+    const int left = i > 0 && a->hole[i - 1].off + a->hole[i - 1].len == off, right = i < a->nhole && off + len == a->hole[i].off;
+    if (left && right) { a->hole[i - 1].len += len + a->hole[i].len; memmove(&a->hole[i], &a->hole[i + 1], (size_t)(a->nhole - i - 1) * sizeof a->hole[0]); a->nhole--; }
+    else if (left) a->hole[i - 1].len += len;
+    else if (right) { a->hole[i].off = off; a->hole[i].len += len; }
+    else if (a->nhole < 64) { memmove(&a->hole[i + 1], &a->hole[i], (size_t)(a->nhole - i) * sizeof a->hole[0]); a->hole[i].off = off; a->hole[i].len = len; a->nhole++; }
+    // (64 holes full: the slice is lost to this arena until it empties - never seen with 8 MB pools in 128 MB)
+    a->slices--;
+}
+static void arena_put(vkn_arena *a, uint64_t off, uint64_t len) {   // a collected slice
+    const vkn_dev *d = vkn_device(); vkn_arena *gone = NULL;
+    pthread_mutex_lock(&g_ar_mu);
+    arena_give(a, off, len);
+    if (!a->slices) { for (vkn_arena **pp = &g_arenas; *pp; pp = &(*pp)->next) if (*pp == a) { *pp = a->next; break; } g_ar_live--; g_ar_bytes -= a->size; g_ar_freed++; gone = a; }
+    pthread_mutex_unlock(&g_ar_mu);
+    if (gone) { arena_destroy(d, gone); pthread_mutex_lock(&g_mu); g_allocs--; pthread_mutex_unlock(&g_mu); }   // (lock order: g_ar_mu before g_mu, never both here)
+}
+// A released slice of an arena bigger than it: the owner's storage leaves the dma-buf for private pages with the same bytes (the slice will
+// hold another pool after the grace; the owner keeps its bytes, as the HLE's phys_unshare promises). The GPU reads the slice through the
+// buffer, not this mapping, until it is collected.
+static void shared_unshare(vkn_pool *p) {
+    const vkn_arena *a = (const vkn_arena *)p->arena;
+    if (!a || a->size <= p->size) return;   // a pool alone in its memory keeps the dma-buf pages (they live while mapped)
+    uint8_t *tmp = (uint8_t *)mmap(NULL, (size_t)p->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (tmp == (uint8_t *)MAP_FAILED) { vkn_logf(RED "pool: shared pool %p+%#llx: no memory to move its storage off the arena: the slice is kept", (void *)p->cpu, (unsigned long long)p->size); p->arena_keep = 1; return; }
+    const uint64_t pg = g_page ? g_page : 4096;
+    for (uint64_t o = 0; o < p->size; o += pg) if (!page_zero(p->cpu + o, pg)) memcpy(tmp + o, p->cpu + o, (size_t)pg);
+    if (mremap(tmp, (size_t)p->size, (size_t)p->size, MREMAP_MAYMOVE | MREMAP_FIXED, p->cpu) != (void *)p->cpu) {
+        vkn_logf(RED "pool: shared pool %p+%#llx: its storage could not leave the arena: the slice is kept", (void *)p->cpu, (unsigned long long)p->size); munmap(tmp, (size_t)p->size); p->arena_keep = 1; }
+}
+static vkn_pool *shared_create(void *cpu, uint64_t size, uint64_t tag, int kind, uint64_t arena_bytes, int *fd_out, uint64_t *off_out, int limit, const char **why) {
+    const vkn_dev *d = vkn_device(); const char *w = NULL; *why = NULL; if (fd_out) *fd_out = -1; if (off_out) *off_out = 0;
+    if (!d) { *why = "no device"; return NULL; }
+    const uint64_t pg = g_page ? g_page : page_size();
+    if (!cpu || !size || !fd_out || !off_out || (((uintptr_t)cpu | size) & (pg - 1))) { *why = "storage not page aligned"; return NULL; }
+    if (limit && g_addr_limit && (uint64_t)(uintptr_t)cpu + size > g_addr_limit) { *why = "storage above the address limit (2^40)"; return NULL; }   // (the boot test's own memory: no limit)
+    vkn_pool *p = (vkn_pool *)calloc(1, sizeof *p);
+    if (!p) { *why = "no memory"; return NULL; }
+    // a slice: of an arena of this kind with room, else of a new one (counts one Vulkan allocation)
+    vkn_arena *a = NULL; uint64_t off = 0; int fresh = 0;
+    pthread_mutex_lock(&g_ar_mu);
+    for (vkn_arena *x = g_arenas; x && !a; x = x->next) if (x->kind == kind && !arena_take(x, size, &off)) a = x;
+    if (!a) {
+        const uint64_t asz = arena_bytes > size ? (arena_bytes + pg - 1) & ~(pg - 1) : size;
+        pthread_mutex_lock(&g_mu); const int full = g_allocs >= g_max_allocs; if (!full) g_allocs++; pthread_mutex_unlock(&g_mu);
+        if (full) w = "allocation count limit";
+        else if (!(a = arena_make(d, asz, kind, &w))) { pthread_mutex_lock(&g_mu); g_allocs--; pthread_mutex_unlock(&g_mu); }
+        else { arena_take(a, size, &off); a->next = g_arenas; g_arenas = a; g_ar_live++; g_ar_bytes += asz; g_ar_made++; fresh = 1; }
+    }
+    pthread_mutex_unlock(&g_ar_mu);
+    uint8_t *tmp = NULL; int mapped = 0;
+    if (!w) { void *q = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, a->fd, (off_t)off); if (q == MAP_FAILED) w = "the dma-buf cannot be mapped by the CPU"; else tmp = (uint8_t *)q; }
+    if (!w) {
+        uint8_t *at = (uint8_t *)cpu;
+        for (uint64_t o = 0; o < size; o += pg) if (!page_zero(at + o, pg)) memcpy(tmp + o, at + o, (size_t)pg);   // pages never written stay as the memory came (zero)
+            else if (!fresh) memset(tmp + o, 0, (size_t)pg);   // (a reused slice of an arena held an earlier pool's bytes)
+        if (mmap(at, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, a->fd, (off_t)off) != (void *)at) {
+            // the old pages may be gone already: fresh private pages with the bytes back (they are in tmp)
+            if (mmap(at, (size_t)size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == (void *)at) memcpy(at, tmp, (size_t)size);
+            else vkn_logf(RED "pool: shared pool over %p+%#llx: its storage could not be restored after a failed MAP_FIXED", cpu, (unsigned long long)size);
+            w = "MAP_FIXED of the dma-buf over the storage failed";
+        }
+    }
+    (void)mapped;
+    if (tmp) munmap(tmp, (size_t)size);
+    const int fd = w ? -1 : dup(a->fd);
+    if (!w && fd < 0) { w = "dup of the dma-buf failed"; mapped = 1; }   // (the storage stays on the slice: the slice is never given out again)
+    if (w) {
+        if (a && !mapped) arena_put(a, off, size);
+        free(p);
+        pthread_mutex_lock(&g_mu); g_st.refused++; g_st.shared_refused++; pthread_mutex_unlock(&g_mu);
+        *why = w; return NULL;
+    }
+    p->cpu = (uint8_t *)cpu; p->size = size; p->buf = a->buf; p->buf_off = off; p->mem = a->mem; p->mem_off = off; p->mtype = a->mtype;
+    p->use = VKN_PU_STREAM; p->coherent = 1; p->tag = tag; p->alloc = size; p->shared = 1; p->arena = a;
+    pthread_mutex_lock(&g_mu);
+    if (live_add(p)) { g_st.refused++; g_st.shared_refused++; pthread_mutex_unlock(&g_mu); free(p); *why = "pool table full (the storage stays on the dma-buf slice: never given out again)"; *fd_out = fd; *off_out = off; return NULL; }
+    g_st.created++; g_st.shared++; g_st.shared_bytes += size; g_st.shared_made++;
+    pthread_mutex_unlock(&g_mu);
+    *fd_out = fd; *off_out = off;
+    return p;
+}
+vkn_pool *vkn_pool_create_shared(void *cpu, uint64_t size, uint64_t tag, int *fd, uint64_t *fd_off, const char **why) {
+    pthread_mutex_lock(&g_ar_mu); const int kind = g_sh_kind; const uint64_t ab = g_sh_arena; pthread_mutex_unlock(&g_ar_mu);
+    return shared_create(cpu, size, tag, kind, ab, fd, fd_off, 1, why);
+}
+int vkn_pool_shared_selftest(int kind, const char **why) {
+    const vkn_dev *d = vkn_device(); const char *w = NULL; *why = NULL;
+    if (!d) { *why = "no device"; return -1; }
+    enum { N = 128 << 10, T = 64 << 10 };
+    // two neighbouring slices of one arena of 2N (the second one is the test pool: a slice at an offset into the dma-buf)
+    uint8_t *own = (uint8_t *)mmap(NULL, 2 * N, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), *alias = NULL, *own2 = own + N;
+    if (own == (uint8_t *)MAP_FAILED) { *why = "no test memory"; return -1; }
+    uint32_t *u = (uint32_t *)own2;
+    for (uint32_t i = 0; i < N / 8; i++) u[i] = i * 2654435761u + 7;   // the first half has a pattern, the second stays zero
+    int fd = -1, fd0 = -1; uint64_t off = 0, off0 = 0; vkn_pool *p0 = NULL, *p = NULL;
+    p0 = shared_create(own, N, ~0ull, kind, 2 * N, &fd0, &off0, 0, &w);
+    if (p0) p = shared_create(own2, N, ~0ull, kind, 2 * N, &fd, &off, 0, &w);
+    if (!p) goto out;
+    if (p->buf != p0->buf || off != off0 + N) w = "the two slices are not neighbours in one arena";
+    for (uint32_t i = 0; i < N / 8 && !w; i++) if (u[i] != i * 2654435761u + 7) w = "the bytes under the storage did not survive the move onto the dma-buf";
+    for (uint32_t i = N / 8; i < N / 4 && !w; i++) if (u[i]) w = "a zero page came back not zero";
+    if (!w) { void *q = mmap(NULL, N, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)off); if (q == MAP_FAILED) w = "a second CPU mapping of the dma-buf at an offset failed (virtual pools alias it)"; else alias = (uint8_t *)q; }
+    if (!w) { u[5] ^= 0x5a5a5a5au; if (((volatile uint32_t *)alias)[5] != u[5]) w = "a write through the storage is not seen through the second mapping"; }
+    if (!w) {   // CPU -> GPU through a second buffer over the memory (KB ADR-09), 4 rounds
+        char note[160] = ""; const char *aw = NULL;
+        const int r = vkn_pool_alias_test(p->buf, p->mem, off, own2, p->mtype, 1, kind == VKN_SHARED_EXPORT, 4, note, sizeof note, &aw);
+        if (r < 0) w = aw ? aw : "the second-buffer test failed";
+        else if (r > 0 && note[0]) vkn_logf("pool: shared pool self-test: %s", note);
+    }
+    for (uint32_t round = 0; round < 2 && !w; round++) {   // GPU -> CPU: a fill through the arena's buffer, read through the storage and the alias
+        VkCommandBuffer cb = vkn_once_begin(); if (!cb) { w = "no command buffer"; break; }
+        vkCmdFillBuffer(cb, p->buf, off + T, T, 0xc3c3c3c3u ^ round);
+        const VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+        if (vkn_once_end(cb)) { w = "submit or wait failed"; break; }
+        const uint32_t *a = (const uint32_t *)(own2 + T), *b2 = (const uint32_t *)(alias + T);
+        for (uint32_t i = 0; i < T / 4 && !w; i++) if (a[i] != (0xc3c3c3c3u ^ round) || b2[i] != a[i]) w = "the CPU read stale GPU writes through the dma-buf mappings";
+    }
+out:
+    if (alias) munmap(alias, N);
+    if (p) vkn_pool_release(p);
+    if (p0) vkn_pool_release(p0);
+    if (p || p0) vkn_pool_collect(1);
+    if (fd >= 0) close(fd);
+    if (fd0 >= 0) close(fd0);
+    munmap(own, 2 * N);
+    *why = w;
+    return w ? -1 : 0;
+}
 vkn_pool *vkn_pool_wrap(void *cpu, uint64_t size, uint64_t tag) {
     if (!cpu || !size) return NULL;
     vkn_pool *p = (vkn_pool *)calloc(1, sizeof *p); if (!p) return NULL;
@@ -496,8 +749,10 @@ vkn_pool *vkn_pool_wrap(void *cpu, uint64_t size, uint64_t tag) {
     pthread_mutex_unlock(&g_mu);
     return p;
 }
+static void shared_unshare(vkn_pool *p);
 void vkn_pool_release(vkn_pool *p) {
     if (!p) return;
+    if (p->shared && p->arena && !p->released) shared_unshare(p);   // [3.4] (outside g_mu: a copy of the pool's bytes)
     pthread_mutex_lock(&g_mu);
     uint32_t i = 0; while (i < g_nlive && g_live[i] != p) i++;
     if (i == g_nlive || p->released) { pthread_mutex_unlock(&g_mu); vkn_logf(RED "pool release of %p: not a live pool (ignored)", (void *)p); return; }
@@ -508,7 +763,9 @@ void vkn_pool_release(vkn_pool *p) {
     g_st.released++;
     // [pool fix 2] a placed pool's mapping goes now (its owner hands the address back right after this call), the memory after the grace
     if (p->placed == 1) { const vkn_dev *d = vkn_device(); if (d) unplace(d, p->mem, p->cpu, p->room); p->placed = 2; g_st.unplaced++; g_st.placed_live--; }
-    if (p->wrapped) { g_st.wrapped--; g_st.wrapped_bytes -= p->size; } else if (p->imported) { g_st.imported--; g_st.imported_bytes -= p->size; } else { g_st.live[p->use]--; g_st.bytes[p->use] -= p->size; }   // [2.13]
+    if (p->wrapped) { g_st.wrapped--; g_st.wrapped_bytes -= p->size; } else if (p->imported) { g_st.imported--; g_st.imported_bytes -= p->size; }
+    else if (p->shared) { g_st.shared--; g_st.shared_bytes -= p->size; }   // [3.4] (its CPU mapping is the owner's: shared_unshare moved it off a bigger arena)
+    else { g_st.live[p->use]--; g_st.bytes[p->use] -= p->size; }   // [2.13]
     pthread_mutex_unlock(&g_mu);
     vkn_pool_collect(0);
 }
@@ -518,10 +775,12 @@ void vkn_pool_collect(int force) {
     pthread_mutex_lock(&g_mu);
     const int quiet = force || rd_quiet();   // no lookup in flight: nothing old is read now ([3.14] every thread's slot)
     if (!quiet) { pthread_mutex_unlock(&g_mu); return; }
+    vkn_pool *slices = NULL;   // [3.4] arena slices: given back after g_mu (lock order g_ar_mu -> g_mu)
     for (vkn_pool **pp = &g_pending; *pp;) {
         vkn_pool *p = *pp;
         if (!force && (now - p->release_ns < grace || p->refs > 0)) { pp = &p->next; continue; }
         *pp = p->next;
+        if (p->arena) { g_st.freed++; p->next = slices; slices = p; continue; }
         if (!p->wrapped) { if (d) destroy_mem(d, p->buf, p->mem); g_allocs--; }
         if (p->refs > 0) vkn_logf(RED "pool %p freed with %d borrower(s) still holding it (forced)", (void *)p, p->refs);
         g_st.freed++; free(p);
@@ -532,6 +791,7 @@ void vkn_pool_collect(int force) {
         *ps = s->next; free(s);
     }
     pthread_mutex_unlock(&g_mu);
+    while (slices) { vkn_pool *p = slices; slices = p->next; if (!p->arena_keep) arena_put((vkn_arena *)p->arena, p->buf_off, p->size); free(p); }   // [3.4]
 }
 void vkn_pool_set_grace_ms(uint32_t ms) { __atomic_store_n(&g_grace_ms, ms, __ATOMIC_RELAXED); }
 int vkn_pool_count(void) { return (int)__atomic_load_n(&g_nlive, __ATOMIC_RELAXED); }
@@ -610,12 +870,14 @@ void vkn_pool_stats_get(vkn_pool_stats *s) {
     s->freed = g_st.freed; s->borrows = g_st.borrows; s->unborrows = g_st.unborrows; s->borrowed_live = g_st.borrowed_live; s->allocs = g_allocs;
     s->placed = g_st.placed; s->placed_live = g_st.placed_live; s->unplaced = g_st.unplaced; s->place_refused = g_st.place_refused;   // [pool fix 2]
     s->imported = g_st.imported; s->imported_bytes = g_st.imported_bytes;   // [2.13]
+    s->shared = g_st.shared; s->shared_bytes = g_st.shared_bytes; s->shared_made = g_st.shared_made; s->shared_refused = g_st.shared_refused;   // [3.4]
     for (vkn_pool *p = g_pending; p; p = p->next) s->pending++;
     pthread_mutex_unlock(&g_mu);
 #define LD(f) s->f = __atomic_load_n(&g_st.f, __ATOMIC_RELAXED)   // the lock-free ones
     LD(flush_calls); LD(flushes); LD(vpools); LD(vmap_calls); LD(vpages_mapped); LD(vpages_unmapped); LD(vpages_live); LD(vmap_refused);
     s->vresolve_one = vkn_tc_sum(&g_tc, TC_VR_ONE); s->vresolve_split = vkn_tc_sum(&g_tc, TC_VR_SPLIT);   // [3.14] per thread
     s->vresolve_unmapped = vkn_tc_sum(&g_tc, TC_VR_UNMAPPED); s->vresolve_stale = vkn_tc_sum(&g_tc, TC_VR_STALE); s->vruns = vkn_tc_sum(&g_tc, TC_VR_RUNS);
+    s->vresolve_joined = vkn_tc_sum(&g_tc, TC_VR_JOINED);   // [3.4] (per thread: [3.14])
     s->map_gen = vkn_pool_map_gen();
 #undef LD
 }
@@ -686,8 +948,16 @@ int vkn_vpool_resolve(const vkn_vpool *v, uint64_t voff, uint64_t n, vkn_pool **
         TCA(TC_VR_UNMAPPED, 1);
         return 0;
     }
-    uint64_t pg = pg0 + 1;
-    while (pg <= last && entry_at(v, pg) == e0 + (pg - pg0)) pg++;
+    uint64_t pg = pg0 + 1, bpg = pg0, be = e0;
+    for (;;) {
+        while (pg <= last && entry_at(v, pg) == be + (pg - bpg)) pg++;
+        // [3.4] the next page lies in another pool: the same run when that pool is the next part of the same buffer (two neighbouring slices of one
+        // arena, vkn_pool_create_shared); *phys / *poff stay those of the first page (callers bind buf_off + poff, contig bytes of the one buffer)
+        if (pg > last || !__atomic_load_n(&g_vjoin, __ATOMIC_RELAXED) || !p->arena) break;
+        const uint64_t e = entry_at(v, pg); const vkn_pool *q = e ? vkn_pool_by_slot((uint32_t)(e >> 32)) : NULL;
+        if (!q || q->buf != p->buf || q->buf_off + ((e & 0xffffffffull) << 12) != p->buf_off + ((e0 & 0xffffffffull) << 12) + ((pg - pg0) << 12)) break;
+        bpg = pg; be = e; pg++; TCA(TC_VR_JOINED, 1);
+    }
     const uint64_t run = (pg << 12) - voff;
     *phys = p; *poff = ((e0 & 0xffffffffull) << 12) + in; *contig = run < n ? run : n;
     if (*contig == n) TCA(TC_VR_ONE, 1); else TCA(TC_VR_SPLIT, 1);
@@ -696,17 +966,27 @@ int vkn_vpool_resolve(const vkn_vpool *v, uint64_t voff, uint64_t n, vkn_pool **
 // [3.14 26.11] The whole run around voff that maps onto ONE physical piece: [*lo, *hi) of the virtual pool (page aligned, at most `back` bytes
 // before voff's page and `fwd` after it), voff's place in phys (*poff); *hi_exact = 1 when the run truly ends at *hi (the next page maps elsewhere
 // or the pool ends), 0 when the walk stopped at `fwd`. 1 = mapped, 0 = unmapped / its pool died, -1 = bounds. Counted apart (runs).
+// [3.14 x 3.4] page pg continues the run of pg0 (entry e0, pool p): the next page of the same pool, or - with the arena join (g_vjoin) - the
+// next part of the same buffer in a neighbouring slice of the arena (the rule of vkn_vpool_resolve)
+static int run_cont(const vkn_vpool *v, const vkn_pool *p, uint64_t e0, uint64_t pg0, uint64_t pg) {
+    const uint64_t e = entry_at(v, pg), m = 0xffffffffull; const int64_t d = (int64_t)pg - (int64_t)pg0;
+    if (!e) return 0;
+    if ((e >> 32) == (e0 >> 32)) return (int64_t)(e & m) == (int64_t)(e0 & m) + d;
+    if (!__atomic_load_n(&g_vjoin, __ATOMIC_RELAXED) || !p->arena) return 0;
+    const vkn_pool *q = vkn_pool_by_slot((uint32_t)(e >> 32));
+    return q && q->buf == p->buf && (int64_t)(q->buf_off + ((e & m) << 12)) == (int64_t)(p->buf_off + ((e0 & m) << 12)) + d * 4096;
+}
 int vkn_vpool_run(const vkn_vpool *v, uint64_t voff, uint64_t back, uint64_t fwd, vkn_pool **phys, uint64_t *poff, uint64_t *lo, uint64_t *hi, int *hi_exact) {
     if (!v || voff >= v->size) return -1;
     const uint64_t pg0 = voff >> 12, e0 = entry_at(v, pg0);
     vkn_pool *p = e0 ? vkn_pool_by_slot((uint32_t)(e0 >> 32)) : NULL;
     if (!p) return 0;
     TCA(TC_VR_RUNS, 1);
-    uint64_t a = pg0, bmax = back >> 12, fmax = fwd >> 12;
-    while (a > 0 && pg0 - a < bmax && (e0 & 0xffffffffull) >= pg0 - a + 1 && entry_at(v, a - 1) == e0 - (pg0 - (a - 1))) a--;
-    uint64_t b = pg0 + 1; const uint64_t np = v->npages;
-    while (b < np && b - pg0 - 1 < fmax && entry_at(v, b) == e0 + (b - pg0)) b++;
-    *hi_exact = b >= np || entry_at(v, b) != e0 + (b - pg0);
+    uint64_t a = pg0; const uint64_t bmax = back >> 12, fmax = fwd >> 12, np = v->npages;
+    while (a > 0 && pg0 - a < bmax && run_cont(v, p, e0, pg0, a - 1)) a--;
+    uint64_t b = pg0 + 1;
+    while (b < np && b - pg0 - 1 < fmax && run_cont(v, p, e0, pg0, b)) b++;
+    *hi_exact = b >= np || !run_cont(v, p, e0, pg0, b);
     uint64_t end = b << 12; if (end > v->size) end = v->size;
     *phys = p; *poff = ((e0 & 0xffffffffull) << 12) + (voff & 4095); *lo = a << 12; *hi = end;
     return 1;

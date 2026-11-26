@@ -345,9 +345,33 @@ void etr_vkn_pool_storage_free_hook(void *x0_unused, void *storage) {
 int nvn_phys_pool_dmabuf(const void *pool, const void *mem, uint64_t size) __attribute__((weak));   // gfx/nvn/hle_nvn.c
 static int g_virt = 1;   // DM_VK_NATIVE_POOL_VIRT (install: 1 at =1 with the dma-buf extensions, else 0)
 enum { VR_N = 64, VG_N = 64 };
-static struct { _Atomic uint64_t base; uint64_t len; vkn_vpool *_Atomic vv; } g_vr[VR_N];
+static struct { _Atomic uint64_t base; uint64_t len; vkn_vpool *_Atomic vv; _Atomic uint32_t *_Atomic stamp; uint64_t stamp_n; } g_vr[VR_N];   // [3.4] stamp: below
+// [3.4] "MapVirtual over pages a recording not yet submitted read" (expected 0): a draw / copy that resolves through a virtual range stamps its
+// 64 KB granules with (submits queued so far + 1) (vkn_mtf_queued); a MapVirtual whose pages carry a stamp above the submits queued now
+// remaps pages a recorded, not yet submitted command buffer bound (the Switch GPU would read the NEW mapping there, ours the old one).
+// Per granule, so a remap of a neighbouring page in the same 64 KB counts too (an upper bound). DM_VK_NATIVE_POOL_MAPCHECK=0: off.
+uint64_t vkn_mtf_queued(void) __attribute__((weak));
+static int g_mapchk = 1;
+static _Atomic uint64_t c_map_inflight, c_map_inflight_pages;
+static void vr_stamp(int i, uint64_t voff, uint64_t n) {
+    _Atomic uint32_t *s = atomic_load_explicit(&g_vr[i].stamp, memory_order_acquire);
+    if (!s || !vkn_mtf_queued || !n) return;
+    const uint32_t v = (uint32_t)vkn_mtf_queued() + 1; const uint64_t g1 = (voff + n - 1) >> 16;
+    for (uint64_t g = voff >> 16; g <= g1 && g < g_vr[i].stamp_n; g++) if (atomic_load_explicit(&s[g], memory_order_relaxed) != v) atomic_store_explicit(&s[g], v, memory_order_relaxed);
+}
+// MapVirtual of [voff, voff+n) of the virtual pool vv: granules a not-yet-submitted recording read
+static uint64_t vr_inflight(const vkn_vpool *vv, uint64_t voff, uint64_t n) {
+    if (!g_mapchk || !vkn_mtf_queued || !n) return 0;
+    for (int i = 0; i < VR_N; i++) if (atomic_load_explicit(&g_vr[i].vv, memory_order_acquire) == vv) {
+        _Atomic uint32_t *s = atomic_load_explicit(&g_vr[i].stamp, memory_order_acquire); if (!s) return 0;
+        const uint32_t q = (uint32_t)vkn_mtf_queued(); uint64_t hit = 0; const uint64_t g1 = (voff + n - 1) >> 16;
+        for (uint64_t g = voff >> 16; g <= g1 && g < g_vr[i].stamp_n; g++) { const uint32_t v = atomic_load_explicit(&s[g], memory_order_relaxed); if (v && (int32_t)(v - q) > 0) hit++; }
+        return hit;
+    }
+    return 0;
+}
 static _Atomic uint32_t g_nvr_live, g_nvr_made;
-static _Atomic uint64_t c_imp, c_imp_fail, c_imp_nofd;
+static _Atomic uint64_t c_imp, c_imp_fail, c_imp_nofd, c_imp_own;   // [3.4] c_imp_own: physical pools on route B's own memory (no import)
 // [3.14 26.11] the resolver's counters per thread (were relaxed read-modify-writes of one array, per lookup, from three recording threads), and
 // the per-context lookup caches' hits / misses / flushes (etr_vkn_lk)
 enum { TC_LK_HIT = ETR_RES_KINDS, TC_LK_MISS, TC_LK_FLUSH, TC_LK_SPLIT, TC_LK_VCMP, TC_LK_VMIS };
@@ -358,7 +382,12 @@ static void vr_add(uint64_t base, uint64_t len, vkn_vpool *vv) {
     if (!base || !len) return;
     for (int i = 0; i < VR_N; i++) {
         vkn_vpool *z = NULL;
-        if (atomic_compare_exchange_strong(&g_vr[i].vv, &z, vv)) { g_vr[i].len = len; atomic_store_explicit(&g_vr[i].base, base, memory_order_release); atomic_fetch_add(&g_nvr_live, 1); atomic_fetch_add(&g_nvr_made, 1); vkn_pool_map_bump(); return; }
+        if (atomic_compare_exchange_strong(&g_vr[i].vv, &z, vv)) {
+            g_vr[i].len = len;
+            const uint64_t gn = (len + 0xffff) >> 16;   // [3.4] the granule stamps: kept with the slot (a bigger range: a new array, the old one left to readers)
+            if (g_mapchk && gn > g_vr[i].stamp_n) { _Atomic uint32_t *s = (_Atomic uint32_t *)calloc((size_t)gn, sizeof *s); if (s) { atomic_store_explicit(&g_vr[i].stamp, NULL, memory_order_release); g_vr[i].stamp_n = gn; atomic_store_explicit(&g_vr[i].stamp, s, memory_order_release); } }
+            else if (g_vr[i].stamp) { _Atomic uint32_t *s = atomic_load(&g_vr[i].stamp); for (uint64_t g = 0; g < g_vr[i].stamp_n; g++) atomic_store_explicit(&s[g], 0, memory_order_relaxed); }
+            atomic_store_explicit(&g_vr[i].base, base, memory_order_release); atomic_fetch_add(&g_nvr_live, 1); atomic_fetch_add(&g_nvr_made, 1); vkn_pool_map_bump(); return; }   // [3.14] (the lookup caches)
     }
     LOG(RED "[vkn] pools: more than %d virtual pools: the range %#llx+%#llx is not resolvable for draws", VR_N, (unsigned long long)base, (unsigned long long)len);
 }
@@ -382,7 +411,9 @@ static void vgrave_put(vkn_vpool *vv) {   // a draw may still resolve through it
     pthread_mutex_unlock(&g_vg_mu);
 }
 extern int dm_vk_dmabuf __attribute__((weak));   // android/vulkan_present.cpp: the dma-buf extensions enabled for the old path's DM_GFX_ZC_EXPORT
+vkn_pool *etr_vkn_nonvn_phys_take(const void *pool, const void *cpu, uint64_t size) __attribute__((weak));   // [3.4] hle_etr_vkn_nonvn.c
 static vkn_pool *phys_import(const void *pool, void *cpu, uint64_t size) {
+    { vkn_pool *own = etr_vkn_nonvn_phys_take ? etr_vkn_nonvn_phys_take(pool, cpu, size) : NULL; if (own) { atomic_fetch_add(&c_imp_own, 1); return own; } }   // [3.4] our memory: no import
     if (!((&dm_vk_pool_export && dm_vk_pool_export) || (&dm_vk_dmabuf && dm_vk_dmabuf))) { atomic_fetch_add(&c_imp_nofd, 1); return NULL; }   // (no import without the extensions)
     const int fd = nvn_phys_pool_dmabuf ? nvn_phys_pool_dmabuf(pool, cpu, size) : -1;
     if (fd < 0) { atomic_fetch_add(&c_imp_nofd, 1); return NULL; }
@@ -393,13 +424,15 @@ static vkn_pool *phys_import(const void *pool, void *cpu, uint64_t size) {
     return p;
 }
 // the virtual range holding a: its page map and the offset; NULL = none
-static vkn_vpool *vr_of(uint64_t a, uint64_t *voff, uint64_t *room) {
+static vkn_vpool *vr_of_i(uint64_t a, uint64_t *voff, uint64_t *room, int *slot);
+static vkn_vpool *vr_of(uint64_t a, uint64_t *voff, uint64_t *room) { int s; return vr_of_i(a, voff, room, &s); }
+static vkn_vpool *vr_of_i(uint64_t a, uint64_t *voff, uint64_t *room, int *slot) {
     for (int i = 0; i < VR_N; i++) {
         const uint64_t b = atomic_load_explicit(&g_vr[i].base, memory_order_acquire);
         if (!b || a < b || a - b >= g_vr[i].len) continue;
         vkn_vpool *vv = atomic_load_explicit(&g_vr[i].vv, memory_order_acquire);
         if (!vv) continue;
-        *voff = a - b; *room = g_vr[i].len - (a - b);
+        *voff = a - b; *room = g_vr[i].len - (a - b); *slot = i;
         return vv;
     }
     return NULL;
@@ -414,13 +447,14 @@ int etr_vkn_pool_piece(const void *cpu, uint64_t n, VkBuffer *buf, uint64_t *off
         RES(ETR_RES_K_OURS, 1); return ETR_RES_OURS;
     }
     if (p) { RES(ETR_RES_K_WRAPPED, 1); return ETR_RES_WRAPPED; }
-    uint64_t voff = 0, room = 0; vkn_vpool *vv = g_virt ? vr_of(a, &voff, &room) : NULL;
+    uint64_t voff = 0, room = 0; int vslot = -1; vkn_vpool *vv = g_virt ? vr_of_i(a, &voff, &room, &vslot) : NULL;
     if (!vv) { RES(ETR_RES_K_NONE, 1); return ETR_RES_NONE; }
     if (n > room) n = room;
     vkn_pool *ph = NULL; uint64_t poff = 0, contig = 0;
     if (vkn_vpool_resolve(vv, voff, n, &ph, &poff, &contig) != 1 || !ph) { RES(ETR_RES_K_VUNMAPPED, 1); return ETR_RES_VUNMAPPED; }
     if (ph->wrapped || !ph->buf) { RES(ETR_RES_K_VPHYS, 1); return ETR_RES_VPHYS; }
     *buf = ph->buf; *off = ph->buf_off + poff; *len = contig < n ? contig : n;
+    if (g_mapchk) vr_stamp(vslot, voff, *len);   // [3.4]
     RES(ETR_RES_K_VIRT, 1); return ETR_RES_VIRT;
 }
 int etr_vkn_pool_resolve_any(const void *cpu, uint64_t n, VkBuffer *buf, uint64_t *off) {
@@ -456,8 +490,9 @@ static etr_vkn_lk_ent *lk_fill(etr_vkn_lk *c, uint64_t a) {   // (after lk_find:
         t.lo = (uint64_t)(uintptr_t)p->cpu; t.hi = t.lo + p->size; t.vend = t.hi; t.pool = 1; t.hi_exact = 1;
         if (p->wrapped || !p->buf) t.kind = ETR_RES_WRAPPED; else { t.kind = ETR_RES_OURS; t.buf = p->buf; t.boff = p->buf_off; }
     } else {
-        uint64_t voff = 0, room = 0; vkn_vpool *vv = g_virt ? vr_of(a, &voff, &room) : NULL;
+        uint64_t voff = 0, room = 0; int vslot = -1; vkn_vpool *vv = g_virt ? vr_of_i(a, &voff, &room, &vslot) : NULL;
         if (!vv) return NULL;
+        t.vslot = (int16_t)vslot; t.vbase = a - voff;   // [3.4] (the map check's granule stamps on a cached answer)
         vkn_pool *ph = NULL; uint64_t poff = 0, lo = 0, hi = 0; int exact = 0;
         if (vkn_vpool_run(vv, voff, LK_WALK, LK_WALK, &ph, &poff, &lo, &hi, &exact) != 1 || !ph || ph->wrapped || !ph->buf) return NULL;
         const uint64_t base = a - voff;
@@ -502,6 +537,7 @@ static int lk_piece_c(etr_vkn_lk *c, const void *cpu, uint64_t n, VkBuffer *buf,
     const uint64_t want = n > e->vend - a ? e->vend - a : n;   // (etr_vkn_pool_piece: n cut to the virtual range)
     if (avail < want && !e->hi_exact) { RES(TC_LK_SPLIT, 1); return etr_vkn_pool_piece(cpu, n, buf, off, len); }   // (the run may go on past what the entry saw)
     *buf = e->buf; *off = e->boff + (a - e->lo); *len = avail < want ? avail : want;
+    if (g_mapchk && e->vslot >= 0) vr_stamp(e->vslot, a - e->vbase, *len);   // [3.4] as etr_vkn_pool_piece
     RES(ETR_RES_K_VIRT, 1); return ETR_RES_VIRT;
 }
 int etr_vkn_lk_resolve(etr_vkn_lk *c, const void *cpu, uint64_t n, VkBuffer *buf, uint64_t *off) {
@@ -606,6 +642,10 @@ static uint8_t w_mapv(void *pool, int n, const void *rqv) {
     const uint8_t *vhost = g_level >= 2 ? (const uint8_t *)(uintptr_t)((fn_u64)SLOT(S_ADDR))(pool) : NULL;
     for (int k = 0; k < n; k++) {
         atomic_fetch_add(&c_vmap_reqs, 1);
+        if (g_mapchk && rq[k].voff >= 0 && rq[k].size) { const uint64_t h = vr_inflight(v.vv, (uint64_t)rq[k].voff, rq[k].size);   // [3.4]
+            if (h) { const uint64_t c = atomic_fetch_add(&c_map_inflight, 1); atomic_fetch_add(&c_map_inflight_pages, h);
+                     if (c < 4) LOG(RED "[vkn] MapVirtual: virtual pool %p voff %#llx+%#llx remaps %llu granule(s) of 64 KB that a recording not yet submitted read", pool,
+                                    (unsigned long long)rq[k].voff, (unsigned long long)rq[k].size, (unsigned long long)h); } }
         vkn_pool *pp = NULL; prec ph;
         if (rq[k].phys) { if (rec_get(rq[k].phys, &ph)) pp = ph.vp;
             if (!pp) { if (atomic_fetch_add(&c_unknown_phys, 1) < 4) LOG(RED "[vkn] MapVirtual: physical pool %p has no record: those pages stay unmapped in our page map", rq[k].phys); continue; } }
@@ -662,8 +702,10 @@ static int dirty_probe(uint8_t *r) {
     nvn_dirty_remove_range(r);
     return res;
 }
+extern int dm_nvn_dirty_off __attribute__((weak));   // [3.4] gfx/nvn/nvn_dirty.c (DM_VK_NATIVE_NONVN bit 16: page watching never starts)
 static void dirty_selftest(void) {
     static int done; if (done++) return;
+    if (&dm_nvn_dirty_off && dm_nvn_dirty_off) return;
     if (!nvn_dirty_add_range || !nvn_dirty_remove_range || !nvn_dirty_protect || !nvn_dirty_now || !nvn_dirty_since || (nvn_dirty_disabled && nvn_dirty_disabled())) return;
     const size_t N = 96 * 4096; const char *why = NULL; int ours = -1, anon = -1;
     vkn_pool *vp = vkn_pool_create(N, 4096, VKN_PU_STREAM, ~0ull, &why);   // tag: no engine number (never in the registry)
@@ -802,6 +844,7 @@ void etr_vkn_pool_install(uint8_t *base, uint64_t size, uint64_t text_end) {
     {   // [2.13] DM_VK_NATIVE_POOL_VIRT: virtual ranges + physical imports for our draws (=1 only; the import needs the dma-buf extensions)
         const char *e = getenv("DM_VK_NATIVE_POOL_VIRT");
         g_virt = e && *e ? atoi(e) != 0 : etr_vkn_mode() == VKN_NATIVE;   // (default: on at =1 only; =2 only when asked - the host tests)
+        const char *mc = getenv("DM_VK_NATIVE_POOL_MAPCHECK"); g_mapchk = !(mc && !strcmp(mc, "0"));   // [3.4]
         if (g_virt && !(&dm_vk_pool_export && dm_vk_pool_export)) LOG("[vkn] pools: DM_VK_NATIVE_POOL_VIRT=1 without the dma-buf extensions: virtual ranges resolve, physical pools stay without a buffer (draws copy or drop)");
     }
     // the alongside wrappers (resolved later by the game's NVN loader)
@@ -857,10 +900,12 @@ void etr_vkn_pool_census(void) {
     uint64_t rr[ETR_RES_KINDS]; for (int k = 0; k < ETR_RES_KINDS; k++) rr[k] = vkn_tc_sum(&g_tc, k);
     LOG("%s[vkn] pools [2.13]: engine memory for draws (DM_VK_NATIVE_POOL_VIRT=%d): virtual ranges %u (of %u made), physical pools imported %llu live %llu (%.0f MB; refused %llu, "
         "no dma-buf - memfd or several chunks - %llu); lookups since start: ours %llu, through a virtual pool %llu; not bindable: no pool %llu, engine-own pool %llu, "
-        "unmapped virtual page %llu, over two physical pieces %llu, physical pool without a buffer %llu",
+        "unmapped virtual page %llu, over two physical pieces %llu, physical pool without a buffer %llu; [3.4] physical pools on route B's own memory %llu, runs joined over "
+        "neighbouring arena slices %llu, MapVirtual over pages a recording not yet submitted read %llu (64 KB granules %llu; expected 0)",
         rr[ETR_RES_K_WRAPPED] + rr[ETR_RES_K_VUNMAPPED] + rr[ETR_RES_K_VSPLIT] + rr[ETR_RES_K_VPHYS] ? RED : "", g_virt, (unsigned)atomic_load(&g_nvr_live), (unsigned)atomic_load(&g_nvr_made),
         (unsigned long long)atomic_load(&c_imp), (unsigned long long)s.imported, s.imported_bytes / 1048576.0, (unsigned long long)atomic_load(&c_imp_fail),
         (unsigned long long)atomic_load(&c_imp_nofd), (unsigned long long)rr[ETR_RES_K_OURS], (unsigned long long)rr[ETR_RES_K_VIRT], (unsigned long long)rr[ETR_RES_K_NONE],
-        (unsigned long long)rr[ETR_RES_K_WRAPPED], (unsigned long long)rr[ETR_RES_K_VUNMAPPED], (unsigned long long)rr[ETR_RES_K_VSPLIT], (unsigned long long)rr[ETR_RES_K_VPHYS]);
+        (unsigned long long)rr[ETR_RES_K_WRAPPED], (unsigned long long)rr[ETR_RES_K_VUNMAPPED], (unsigned long long)rr[ETR_RES_K_VSPLIT], (unsigned long long)rr[ETR_RES_K_VPHYS],
+        (unsigned long long)atomic_load(&c_imp_own), (unsigned long long)s.vresolve_joined, (unsigned long long)atomic_load(&c_map_inflight), (unsigned long long)atomic_load(&c_map_inflight_pages));
 }
 #endif

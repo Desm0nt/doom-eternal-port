@@ -46,6 +46,13 @@
 #include "hle_etr_vkn_draw.h"  // [2.3] package 2.3 (DM_VK_NATIVE=1)
 #include "hle_etr_vkn_make.h"  // [3.1] package 3.1 (DM_VK_NATIVE=1)
 #include "hle_etr_vkn_shlib.h" // [3.2] package 3.2 (DM_VK_NATIVE=1)
+#include "hle_etr_vkn_warm.h"  // [3.3] package 3.3 (DM_VK_NATIVE=1)
+void etr_vkn_warm_install(void) __attribute__((weak));   // [3.3] (a link without hle_etr_vkn_warm.c: no warm-up)
+void etr_vkn_warm_census(void) __attribute__((weak));
+#include "hle_etr_vkn_nonvn.h" // [3.4] package 3.4 (DM_VK_NATIVE=1)
+#pragma weak etr_vkn_nonvn_boot   // [3.4] (weak: host tests that link this file without hle_etr_vkn_nonvn.c)
+#pragma weak etr_vkn_nonvn_install
+#pragma weak etr_vkn_nonvn_census
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 static int g_mode;   // written once by etr_vkn_boot, before any other thread exists
@@ -91,6 +98,7 @@ void etr_vkn_boot(void) {
         const char *oo = getenv("DM_VK_NATIVE_OLD_OFF");
         if (oo && !strcmp(oo, "0")) LOG("[vkn] DM_VK_NATIVE_OLD_OFF=0: the old path's own threads keep their switches (warm-up, ahead-of-time shaders)");
         else { char b[700]; const int n = etr_vkn_old_layers_off(b, sizeof b); LOG("[vkn] old layers off (2.7): %d switch%s forced%s%s", n, n == 1 ? "" : "es", n ? ": " : " (all were off already)", n ? b : ""); }   // [2.7 26.11]
+        if (etr_vkn_nonvn_boot) etr_vkn_nonvn_boot();   // [3.4] DM_VK_NATIVE_NONVN: before the device (the translator's initialise, its thread, page watching)
     }
 }
 
@@ -123,8 +131,22 @@ int etr_vkn_native(const char *name, void *fn) {
 }
 // [2.1] the implementation the entry's slot held before route B (today's HLE function; NULL = not resolved / unimplemented): natives
 // that keep part of the old behaviour call it
+static void *(*g_old_hook)(int k, const char *name);   // [3.4] hle_etr_vkn_nonvn.c: our replacements of the HLE's functions for the natives' fallbacks
+void etr_vkn_set_old_hook(void *(*fn)(int k, const char *name));
+void etr_vkn_set_old_hook(void *(*fn)(int k, const char *name)) { g_old_hook = fn; }
+// [3.4] the k-th used entry: name, HLE index (-1 = not resolved), whether its slot holds a native function (mode 1). 0 = ok, -1 = k out of range
+int etr_vkn_entry_count(void);
+int etr_vkn_entry_count(void) { return N_ENT; }
+int etr_vkn_entry_info(int k, const char **name, int *hle, int *native);
+int etr_vkn_entry_info(int k, const char **name, int *hle, int *native) {
+    if (k < 0 || k >= N_ENT) return -1;
+    *name = k_ent[k].name; const int r = atomic_load(&g_ent[k].resolved) != 0;
+    *hle = r ? g_ent[k].nvn : -1; *native = r && g_mode == VKN_NATIVE && g_ent[k].native && g_ent[k].impl;
+    return 0;
+}
 void *etr_vkn_old(const char *name) {
     const int k = ent_find(name);
+    if (g_old_hook) { void *r = g_old_hook(k, name); if (r) return r; }   // [3.4]
     return k >= 0 && atomic_load(&g_ent[k].resolved) && g_ent[k].implemented ? g_ent[k].old : NULL;
 }
 // [3.1] the HLE index (nvn_slot / nvn_names) of a resolved used entry, -1 = not resolved / not used (the census of hle_etr_vkn_make.c)
@@ -214,6 +236,8 @@ static void *census_thread(void *arg) {
         if (g_mode == VKN_NATIVE && etr_vkn_sort_census) etr_vkn_sort_census();   // [3.6 / 3.8 26.11] the sort, the pass census
         if (g_mode == VKN_NATIVE) etr_vkn_make_census();   // [3.1] created N of N by our functions
         if (g_mode == VKN_NATIVE) etr_vkn_shlib_census();   // [3.2] the shader library
+        if (g_mode == VKN_NATIVE && etr_vkn_warm_census) etr_vkn_warm_census();   // [3.3] the warm-up: builds in a frame / by the warm-up, cache, list
+        if (g_mode == VKN_NATIVE && etr_vkn_nonvn_census) etr_vkn_nonvn_census();   // [3.4] the path without NVN: what is left of the HLE / translator
         const uint32_t used = atomic_load(&g_used_resolved), unused = atomic_load(&g_unused_resolved);
         if (used + unused == last) continue;   // the loader resolves everything once at device init: a line when the picture changes
         last = used + unused;
@@ -254,8 +278,10 @@ void etr_vkn_after_load(void) {
     if (g_mode == VKN_NATIVE) etr_vkn_draw_install(m->base, m->size);   // [2.3] hle_etr_vkn_draw.c: the draws, vertex buffers, 16-byte blocks, setters
     if (g_mode == VKN_NATIVE && etr_vkn_sort_install) etr_vkn_sort_install();   // [3.6 / 3.8 26.11] hle_etr_vkn_sort.c: DM_VK_NATIVE_SORT / _PREMERGE / _PCEN (after the profiler)
     if (g_mode == VKN_NATIVE) etr_vkn_make_install();   // [3.1] hle_etr_vkn_make.c: creation by our functions (DM_VK_NATIVE_CREATE)
+    if (g_mode == VKN_NATIVE && etr_vkn_nonvn_install) etr_vkn_nonvn_install();   // [3.4] hle_etr_vkn_nonvn.c: the HLE's remaining entries, physical pools on our memory (after the pools' init)
     LOG("[vkn] entry table: %d entries main calls (%d call sites in %d functions), %d names its loader resolves; native functions registered: none yet (package 1.2: skeleton)",
         N_ENT, ETR_VKN_SITES, ETR_VKN_FUNCS, ETR_VKN_RESOLVED);
+    if (g_mode == VKN_NATIVE && etr_vkn_warm_install) etr_vkn_warm_install();   // [3.3] hle_etr_vkn_warm.c: DM_VK_NATIVE_WARM / _SEED (after the draws' install)
     pthread_t t;
     if (!pthread_create(&t, NULL, census_thread, NULL)) pthread_detach(t);
 }

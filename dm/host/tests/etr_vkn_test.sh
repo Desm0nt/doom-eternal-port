@@ -29,9 +29,11 @@ COMMON="$COMMON dm/host/hle_etr_vkn_pace.c"   # [pace 26.11] the window pacing o
 COMMON="$COMMON dm/host/hle_etr_vkn_view.c dm/host/hle_etr_vkn_fault.c dm/host/hle_etr_vkn_stale.c"   # [pic29] stale sampled images; [С4/1 fast28] storage views / shapes; faults, zero sink
 COMMON="$COMMON dm/host/hle_etr_vkn_tick.c"   # [owner 26.11] the game speed census of n_present
 COMMON="$COMMON dm/host/hle_etr_vkn_alias.c"   # [С4/1 fast30] textures over the same storage (hle_etr_vkn_tex.c calls it)
+COMMON="$COMMON dm/host/hle_etr_vkn_warm.c"   # [3.3] the warm-up (hle_etr_vkn.c installs it at =1; the draws' build hook)
 COMMON="$COMMON dm/host/hle_etr_vkn_pc16.c"   # [3.7] the block-8 rewrite of the draws' programs
 COMMON="$COMMON dm/host/hle_etr_vkn_make.c dm/host/hle_etr_vkn_shlib.c"   # [3.1] creation by our functions (hle_etr_vkn.c installs it at =1); [3.2] the shader library
 COMMON="$COMMON dm/host/hle_etr_vkn_sort.c"   # [3.6 / 3.8 26.11] the sort of order-free draws, the pass census
+COMMON="$COMMON dm/host/hle_etr_vkn_nonvn.c"   # [3.4] the path without NVN (hle_etr_vkn.c boots / installs it at =1)
 rc=0
 for t in etr_vkn_test etr_vkn_pool_test etr_vkn_tex_test etr_vkn_frame_test etr_vkn_state_test etr_vkn_prof_test etr_vkn_draw_test etr_vkn_texfill_test etr_vkn_drawfast_test; do   # [2.8] etr_vkn_prof_test, [2.3] etr_vkn_draw_test, [2.12] etr_vkn_texfill_test; [3.14] etr_vkn_drawfast_test (plain, ASan, TSan)
 for v in plain asan tsan; do
@@ -59,7 +61,7 @@ for v in plain asan tsan; do
 done
 # [2.6] etr_vkn_vis_test.c: package 2.6 (hle_etr_vkn_vis.c, vkn_vis.c) on the mock's journal + validator; it stubs the recorder, the pass
 # layer's hook and the entry table itself, so it links its own file list. Plain, ASan and TSan.
-VIS="dm/host/hle_etr_vkn_vis.c dm/gfx/vkn/vkn_vis.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_pool.c dm/gfx/vkn/vkn_heap.c"
+VIS="dm/host/hle_etr_vkn_vis.c dm/gfx/vkn/vkn_vis.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_pool.c dm/gfx/vkn/vkn_heap.c dm/gfx/vkn/vkn_pso.c"   # [3.5b 26.11] vkn_pso_decode (the VIS=2 check names a bracket)
 t=etr_vkn_vis_test
 for v in plain asan tsan; do
     f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
@@ -79,6 +81,17 @@ for v in plain asan tsan; do
     ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^  (rate60|slow|eco30|period|unpaced)" $B/out_${t}_$v.txt
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
+done
+# [3.3 26.11] etr_vkn_warm_test.c: the warm-up's first / second launch (and off, =2, driver update, seed, seed verify, torn list, "в") on
+# the draw test's whole stack (it includes etr_vkn_draw_test.c) with the mock's pipeline cache model. Plain, ASan and TSan.
+t=etr_vkn_warm_test
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $COMMON -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^first launch" $B/out_${t}_$v.txt
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|missing|runtime error|ERROR|ThreadSanitizer|first:|second:|v1:|v2:" $B/out_${t}_$v.txt | head -30; }
 done
 # [3.2 26.11] etr_vkn_shlib_unit_test.c: hle_etr_vkn_shlib.c alone (checks, cache, eviction, spv-override, off modes, 4 threads). The
 # comparison against the translator's loader over the whole pack is dm/host/tests/etr_vkn_shlib_test.sh (needs the pack; minutes).
@@ -154,11 +167,29 @@ for v in plain asan tsan; do
         [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${c}_$v$a.txt | head -30; }
     done
 done
+# [3.4 26.11] etr_vkn_nonvn_test.c: hle_etr_vkn_nonvn.c against the REAL HLE (hle_nvn.c, as the make test) and the REAL pool core on the mock
+# Vulkan (its dma-buf export = a memfd): the 58 entries byte for byte, command memory, fallbacks, physical pools on neighbouring arena slices
+# aliased by a virtual pool and joined by our page map, the boot tests; runs "off" (DM_VK_NATIVE_NONVN=0) and "junk". Plain, ASan, TSan.
+t=etr_vkn_nonvn_test
+NV="dm/host/hle_etr_vkn_nonvn.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_pool.c dm/gfx/vkn/vkn_pool_st.c"
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    [ -f $B/hle_nvn_$v.o ] || gcc $D $f -w -c dm/gfx/nvn/hle_nvn.c -o $B/hle_nvn_$v.o > $B/build_hle_nvn_$v.txt 2>&1
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $NV $B/hle_nvn_$v.o -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | grep -v vkn_mock_vk.h | head -10
+    for a in "" off junk; do
+        ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v $a > $B/out_${t}_$v$a.txt 2>&1; r=$?
+        echo "$t [$v $a]: $(tail -1 $B/out_${t}_$v$a.txt) (exit $r)"
+        [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer|difference|mock error" $B/out_${t}_$v$a.txt | head -30; }
+    done
+    [ $v = plain ] && grep -E "^(install|entries|cmdmem|fallbacks|phys|selftests)" $B/out_${t}_plain.txt
+done
 # [pic29 26.11] etr_vkn_spv_test.cpp: the compute chain of hle_etr_vkn_spv.cpp (lone-lane / warp32 opt-ins / tidy-ups as the old path's loader)
 # with the translator's SPIR-V rewriters as they are. g++; plain, ASan + UBSan, TSan.
 cp "$WT"/dm/gfx/vulkan/engine/xbg_spirv_*.cpp "$WT"/dm/gfx/vulkan/engine/xbg_spirv_*.h "$WT"/dm/gfx/vulkan/engine/xbg_adreno_policy.h $B/src/dm/gfx/vulkan/engine/
 SPV="dm/host/hle_etr_vkn_spv.cpp dm/gfx/vulkan/engine/xbg_spirv_lone.cpp dm/gfx/vulkan/engine/xbg_spirv_warp.cpp dm/gfx/vulkan/engine/xbg_spirv_ldc.cpp dm/gfx/vulkan/engine/xbg_spirv_peep.cpp dm/gfx/vulkan/engine/xbg_spirv_quad.cpp dm/gfx/vulkan/engine/xbg_spirv_temps.cpp"
 SPV="$SPV dm/gfx/vulkan/engine/xbg_spirv_wide.cpp"   # [wide ballot 26.11]
+SPV="$SPV dm/host/hle_etr_vkn_sh_spv.cpp"   # [3.13] our exact patches after the chain
 t=etr_vkn_spv_test
 for v in plain asan tsan; do
     f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
@@ -187,6 +218,26 @@ if [ -x $VAL ] && command -v wslpath > /dev/null; then
         if ! $VAL --target-env vulkan1.1 "$(wslpath -w "$WT/../work/wide_val.spv")" > $B/val.txt 2>&1; then nbad=$((nbad + 1)); echo "spirv-val: $(basename $m) INVALID"; head -5 $B/val.txt; rc=1; fi; done
     rm -f "$WT/../work/wide_val.spv"; echo "spirv-val (vulkan1.1): $nv rewritten modules, $nbad invalid"
 else echo "spirv-val: not found, skipped"; fi
+# [3.13 26.11] etr_vkn_sh_test.cpp: our exact patches over translated compute modules (hle_etr_vkn_sh_spv.cpp): the CPU model of the
+# identities, fixtures in the translator's shape (tests/sh, raw / warp32 / lone-lane / wide), with the extracted pack work/s3h/w32/all the
+# 62 subgroup compute modules in four forms; every rewritten module through spirv-val. Plain, ASan + UBSan, TSan.
+t=etr_vkn_sh_test
+SPACK="$WT/../work/s3h/w32/all"; [ -d "$SPACK" ] || SPACK=""
+SOUT=$B/sh_out; rm -rf $SOUT; mkdir -p $SOUT
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if ! g++ -std=gnu++17 -D_GNU_SOURCE -g -O1 -Wall -Wextra -Wno-unused-parameter -Wno-enum-compare $f -no-pie -o $B/${t}_$v dm/host/tests/$t.cpp dm/host/hle_etr_vkn_sh_spv.cpp dm/gfx/vulkan/engine/xbg_spirv_warp.cpp dm/gfx/vulkan/engine/xbg_spirv_lone.cpp dm/gfx/vulkan/engine/xbg_spirv_wide.cpp -lpthread > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | grep -v xbg_spirv_lone | head -10
+    pk="$SPACK"; [ $v != plain ] && pk=""   # (the pack once: plain)
+    ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" ETR_SH_PACK="$pk" SH_OUT=$SOUT $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^(model|pack)" $B/out_${t}_$v.txt
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
+done
+if [ -x $VAL ] && command -v wslpath > /dev/null; then
+    nv=0; nbad=0; for m in $SOUT/*.spv; do [ -f "$m" ] || continue; nv=$((nv + 1)); cp "$m" "$WT/../work/sh_val.spv" 2>/dev/null || continue
+        if ! $VAL --target-env vulkan1.1 "$(wslpath -w "$WT/../work/sh_val.spv")" > $B/val.txt 2>&1; then nbad=$((nbad + 1)); echo "spirv-val: $(basename $m) INVALID"; head -5 $B/val.txt; rc=1; fi; done
+    rm -f "$WT/../work/sh_val.spv"; echo "spirv-val (vulkan1.1, 3.13): $nv patched modules, $nbad invalid"
+else echo "spirv-val (3.13): not found, skipped"; fi
 # [3.7] etr_vkn_pc16_test.c: the block-8 -> push-constant rewrite alone (hle_etr_vkn_pc16.c): synthetic modules + the whole pack when
 # PACK (default work/shaders-live65k) exists. Plain, ASan + UBSan. spirv-val over the whole pack: SPIRV_VAL / SPIRV_TMP / SPIRV_TMP_WIN (the test's header).
 t=etr_vkn_pc16_test

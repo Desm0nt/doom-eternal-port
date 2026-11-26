@@ -53,6 +53,7 @@ uint8_t *nvn_vpool_host(const void *pool, int64_t off, uint64_t n) __attribute__
 int nvn_phys_pool_dmabuf(const void *pool, const void *mem, uint64_t size) __attribute__((weak));   // gfx/nvn/hle_nvn.c (2.13)
 void xbg_zc_pool_unmap(const void *owner, void *p, size_t n) __attribute__((weak));   // the translator (only without ETR_MK_SPARSE, see pinit)
 extern int dm_nvn_sparse_notr __attribute__((weak));                                  // gfx/nvn/hle_nvn.c (3.1)
+int etr_vkn_nonvn_mask(void) __attribute__((weak));                                    // hle_etr_vkn_nonvn.c (3.4)
 void dm_guest_write_prepare(void *addr, size_t len) __attribute__((weak));            // host/crash.c: write-protected guest pages, writable first
 static uint64_t new_serial(void) {
     if (nvn_new_serial) return nvn_new_serial();
@@ -325,7 +326,7 @@ static NVNboolean f_pinit(NVNmemoryPool *p, const NVNmemoryPoolBuilder *b) {
     } else if (o->mem && (o->flags & NVN_MEMORY_POOL_FLAGS_PHYSICAL)) {   // its pages on shared memory (hle_nvn.c phys_share)
         if (nvn_sparse_pool) nvn_sparse_pool(o, 1);
         atomic_fetch_add_explicit(&c_pinit_phys, 1, RLX);
-        if (nvn_phys_pool_dmabuf) { const int fd = nvn_phys_pool_dmabuf(o, o->mem, o->size); if (fd >= 0) { close(fd); atomic_fetch_add_explicit(&c_pinit_phys_ahb, 1, RLX); } }
+        if (nvn_phys_pool_dmabuf && !(etr_vkn_nonvn_mask && (etr_vkn_nonvn_mask() & 1))) { const int fd = nvn_phys_pool_dmabuf(o, o->mem, o->size); if (fd >= 0) { close(fd); atomic_fetch_add_explicit(&c_pinit_phys_ahb, 1, RLX); } }   // [3.4] (with NONVN bit 1 they are ours: the 3.4 census counts them)
     }
     if (!o->mem && !(o->flags & 0x200) && atomic_fetch_add(&c_pool_nostore, 1) < 8) LOG(RED "[vkn] create (3.1): MemoryPoolInitialize: not a virtual pool, no storage (flags %#x size %#llx)", o->flags, (unsigned long long)o->size);
     return 1;

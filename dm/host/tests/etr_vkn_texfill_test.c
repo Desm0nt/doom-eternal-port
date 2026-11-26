@@ -227,6 +227,7 @@ static void upload2(const void *t, const uint8_t *rows, uint32_t row_bytes) { et
 static void setup(void) {
     setenv("DM_VK_NATIVE", "1", 1); setenv("DM_VK_NATIVE_POOL", "0", 1); unsetenv("DM_VK_NATIVE_TEXMEM_MB");
     setenv("DM_VK_NATIVE_CREATE", "0", 1);   // [3.1] this test's fake HLE makes textures from a tex_t, not a builder: package 3.1 has etr_vkn_make_test
+    setenv("DM_VK_NATIVE_NONVN", "0", 1);   // [3.4] this test's fake HLE answers the fallbacks (a buffer outside the 13 etc.): package 3.4 has etr_vkn_nonvn_test
     fake_main();
     etr_vkn_boot(); etr_vkn_after_load(); resolve_all();
     etr_vkn_tex_set_original(ETR_TEXH_UPLOAD, o_upload); etr_vkn_tex_set_original(ETR_TEXH_UPLOAD2, o_upload2);

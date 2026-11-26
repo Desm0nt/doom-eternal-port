@@ -1198,4 +1198,18 @@ thread:
         g_level, g_sig, k_hook_name[0], k_hook_name[1], k_hook_name[2], k_hook_name[3], k_hook_name[4], k_hook_at[0], k_hook_at[1], k_hook_at[2], k_hook_at[3], k_hook_at[4],
         cfg.mem_cap / 1048576.0, heap / 1048576.0, g_heap_max);
 }
+// [3.3 26.11] the warm-up (hle_etr_vkn_warm.c): the VkFormat a 2D render target of NVN format nvn renders in on this device - image_desc's
+// choice for a colour target (COMPRESSIBLE, no IMAGE flag) or a depth / stencil one, kept in step with it; VK_FORMAT_UNDEFINED = no
+// attachment of that format here. The replay builds its render passes from it; a pass of other formats is not listed.
+VkFormat etr_vkn_tex_target_format(int nvn) {
+    VkFormat f = nvn_vk_format(nvn);
+    if (f == VK_FORMAT_UNDEFINED) return f;
+    const int depth = vkn_fmt_is_depth(f) != 0;
+    const VkImageUsageFlags att = depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    const VkImageUsageFlags u = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | att;
+    if (vkn_fmt_image_ok(f, VK_IMAGE_TYPE_2D, u, 0)) return f;
+    int cls; const VkFormat s = substitute(f, &cls);
+    if (s != VK_FORMAT_UNDEFINED && vkn_fmt_image_ok(s, VK_IMAGE_TYPE_2D, u, 0)) return s;
+    return VK_FORMAT_UNDEFINED;   // (image_desc drops a colour attachment usage then, or makes no image: no target of this format)
+}
 #endif

@@ -102,6 +102,11 @@ typedef struct vkn_rp_stats {
     uint64_t begins_ctx[32];
 } vkn_rp_stats;
 void vkn_rp_stats_get(vkn_rp_stats *s);
+// [3.3 26.11] the warm-up (dm/host/hle_etr_vkn_warm.c): the formats / samples of a render pass this file made (rp, ncolor, color, depth,
+// samples; 0 = ok, -1 = not one of its passes), and a pass compatible with such a description (an existing pass of the same formats per
+// slot and samples, else a new one with LOAD ops; VK_NULL_HANDLE = no device / no attachment / the cache full)
+int vkn_rp_desc(VkRenderPass rp, vkn_rp_info *out);
+VkRenderPass vkn_rp_compatible(const vkn_rp_info *in);
 // The pass log (DM_VK_NATIVE_PASSLOG >= 2): every pass begun while armed, in begin order. vkn_rp_log_arm(n) records the next n
 // begins; vkn_rp_log_take copies what was recorded (and disarms).
 typedef struct vkn_rp_log { uint32_t ctx, ncolor, w, h, loads, clears, draws; VkFormat color0, depth; uint64_t set; } vkn_rp_log;

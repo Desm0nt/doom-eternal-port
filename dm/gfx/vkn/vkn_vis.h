@@ -107,13 +107,17 @@ VkShaderModule vkn_vis_v_module_kind(uint32_t set_index, int kind);  // cached p
 // occlusion query of the same draws (DM_VK_NATIVE_VIS=2: copied next to the entry and compared). 0 = listed, -1 = list full (the slot
 // keeps its predicate; counted).
 int vkn_vis_v_list(vkn_vis_rec *v, uint32_t slot, uint32_t stamp, int known, int q);
+// [3.5b 26.11] Entries listed in this recording (the last one = listed - 1), and marking an unfolded entry superseded (a later bracket of
+// the same slot decides pred[slot]: the fold's threads have no order, the Switch's last report wins). 0 = marked.
+uint32_t vkn_vis_v_listed(const vkn_vis_rec *v);
+int vkn_vis_v_supersede(vkn_vis_rec *v, uint32_t entry);
 // The comparison counters (DM_VK_NATIVE_VIS=2), host-visible, accumulated since start: both visible, both hidden, flag-only visible,
 // VIOLATIONS (query > 0 and the flag hidden), unknown, the first 8 violating slots.
 typedef struct vkn_vis_cmp { uint32_t both_vis, both_hidden, flag_only, violations, unknown, first_bad[8]; } vkn_vis_cmp;
 int vkn_vis_v_cmp(vkn_vis_cmp *out);   // 0 = read
 void vkn_vis_v_set_compare(int on);
 // The fold of a list in C (the shader's rule, for the host test): pred[slot] for each entry, the comparison counters.
-// cnt / measured NULL = nothing compared; measured[i] = 0: entry i had no query (not compared).
+// cnt / measured NULL = nothing compared; measured[i] bit 0 = entry i had a query (compared), bit 1 = superseded (pred not written).
 void vkn_vis_fold_model(const uint32_t *slot, const uint32_t *stamp, const uint32_t *known, const uint32_t *cnt, const uint32_t *measured, uint32_t n,
                         const uint32_t *flag, uint32_t ring_mask, uint32_t *pred, vkn_vis_cmp *st);
 

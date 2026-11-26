@@ -70,6 +70,9 @@ typedef struct vkn_pool {
     // private
     uint64_t alloc, release_ns, room; void *map_base; int refs, released; struct vkn_pool *next;   // room: placed bytes under cpu
     uint8_t imported;                      // [2.13] vkn_pool_import_fd: the owner's memory, bindable (not ours to map)
+    uint8_t shared;                        // [3.4] vkn_pool_create_shared: our memory under the owner's storage (a slice of an arena)
+    uint8_t arena_keep;                    // [3.4] the storage could not leave the arena at release: the slice is never given out again
+    void *arena;                           // [3.4] the arena the slice is of (buf / mem are the arena's; buf_off = mem_off = the slice)
 } vkn_pool;
 // size / align rounded up to the host page (align then to a power of two). NULL = refused (*why says why; no Vulkan object left).
 vkn_pool *vkn_pool_create(uint64_t size, uint64_t align, int use, uint64_t tag, const char **why);
@@ -88,6 +91,27 @@ vkn_pool *vkn_pool_wrap(void *cpu, uint64_t size, uint64_t tag);
 // imported (VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf), a VkBuffer over it; lookups resolve to it like to our pools. The fd
 // is consumed (closed on failure). NULL = refused (*why).
 vkn_pool *vkn_pool_import_fd(void *cpu, uint64_t size, int fd, uint64_t tag, const char **why);
+// [3.4] Our memory UNDER the owner's storage [cpu, cpu+size) (page aligned), as a slice of an ARENA: one memory object + one VkBuffer of
+// the configured arena size (vkn_pool_shared_config; first fit, lowest offset first, so pools made one after another are neighbours and a
+// range over two of them is one run of one buffer: vkn_vpool_resolve joins them). Kinds: VKN_SHARED_EXPORT = Vulkan memory allocated
+// exportable as a dma-buf (VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf; KB ADR-09), VKN_SHARED_AHB = an AHardwareBuffer
+// BLOB imported (the old path's own kind; Android only). Coherent host-visible types only. The slice of the arena's dma-buf is mapped
+// MAP_SHARED | MAP_FIXED over the storage with the bytes that were there carried over (pages not all zero), so the owner keeps its address,
+// its CPU sees the very pages the GPU binds, and it may alias them elsewhere: *fd = a dup of the arena's dma-buf (the caller owns it), *fd_off
+// = the slice's offset in it. Released: the storage moves to private pages with the same bytes when the arena is bigger than the slice (the
+// slice holds another pool after the grace), else stays on the dma-buf; the arena goes with its last slice. NULL = refused (*why): the
+// storage keeps its bytes (if the MAP_FIXED itself failed, on fresh private pages).
+enum { VKN_SHARED_EXPORT = 1, VKN_SHARED_AHB = 2 };
+vkn_pool *vkn_pool_create_shared(void *cpu, uint64_t size, uint64_t tag, int *fd, uint64_t *fd_off, const char **why);
+void vkn_pool_shared_config(int kind, uint64_t arena_bytes);   // the kind of new arenas, their size (<= a pool's size: one arena per pool); default export, 128 MB
+// [3.4] The boot test of a kind (only while nobody else uses the queue): two neighbouring 128 KB slices of one arena over anonymous memory
+// with a pattern; they must be neighbours in one buffer; the pattern must survive the move; a second CPU mapping of the dma-buf at the
+// slice's offset (the alias a virtual pool makes) sees the storage's writes; the CPU writes and the GPU reads through a SECOND buffer
+// (vkn_pool_alias_test: copy, uniform, storage, 4 rounds); the GPU fills through the arena's buffer and the CPU reads it through the storage
+// and the alias. 0 = passed, -1 = failed (*why).
+int vkn_pool_shared_selftest(int kind, const char **why);
+void vkn_pool_arena_stats(uint64_t *live, uint64_t *bytes, uint64_t *made, uint64_t *freed);
+void vkn_vpool_set_join(int on);   // [3.4] vkn_vpool_resolve joins neighbouring slices of one arena into one run (default 1)
 // The owner is done: lookups miss at once; the memory goes once VKN_POOL_GRACE_MS passed and no borrower holds it (vkn_pool_collect).
 void vkn_pool_release(vkn_pool *p);
 enum { VKN_POOL_GRACE_MS = 2000 };
@@ -111,11 +135,13 @@ int vkn_pool_count(void);   // live pools (wrapped included); cheap
 
 typedef struct vkn_pool_stats {
     uint64_t live[VKN_PU_N], bytes[VKN_PU_N], wrapped, wrapped_bytes, imported, imported_bytes;   // [2.13] imported: vkn_pool_import_fd, live
+    uint64_t shared, shared_bytes, shared_made, shared_refused;                                    // [3.4] vkn_pool_create_shared: live, made, refused
     uint64_t created, refused, released, freed, pending, borrows, unborrows, borrowed_live;
     uint64_t flush_calls, flushes, allocs;
     uint64_t placed, placed_live, unplaced, place_refused;   // [pool fix 2] placed pools made / live / mappings taken away at release / placed creations refused
     uint64_t vpools, vmap_calls, vpages_mapped, vpages_unmapped, vpages_live, vmap_refused, vresolve_one, vresolve_split, vresolve_unmapped, vresolve_stale;
     uint64_t vruns, map_gen;   // [3.14] vkn_vpool_run calls; the lookup map's generation now
+    uint64_t vresolve_joined;   // [3.4] runs that went on into the neighbouring slice of the same arena
 } vkn_pool_stats;
 void vkn_pool_stats_get(vkn_pool_stats *s);
 
@@ -131,7 +157,7 @@ int vkn_vpool_map(vkn_vpool *v, uint64_t voff, const vkn_pool *phys, uint64_t po
 // The piece at voff (n >= 1, voff + n within the pool): 1 = mapped, *phys / *poff = where voff lies, *contig = bytes from voff that are
 // one piece of that pool (<= n); 0 = unmapped (or its pool died: counted as stale), *contig = bytes from voff unmapped; -1 = bounds.
 int vkn_vpool_resolve(const vkn_vpool *v, uint64_t voff, uint64_t n, vkn_pool **phys, uint64_t *poff, uint64_t *contig);
-// [3.14 26.11] The run of pages around voff that maps onto one physical piece (a lookup cache entry): [*lo, *hi) of the pool, at most `back`
+// [3.14 26.11] The run of pages around voff that maps onto one physical piece - one buffer, the arena join of vkn_vpool_resolve included - (a lookup cache entry): [*lo, *hi) of the pool, at most `back`
 // bytes before voff's page and `fwd` after it; *poff = where voff lies in *phys; *hi_exact = the run really ends at *hi. 1 = mapped, 0 =
 // unmapped (or its pool died), -1 = bounds.
 int vkn_vpool_run(const vkn_vpool *v, uint64_t voff, uint64_t back, uint64_t fwd, vkn_pool **phys, uint64_t *poff, uint64_t *lo, uint64_t *hi, int *hi_exact);

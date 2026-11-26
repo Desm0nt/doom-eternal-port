@@ -37,6 +37,7 @@
 #include "../gfx/vulkan/engine/xbg_spirv_temps.h"
 #include "../gfx/vulkan/engine/xbg_spirv_warp.h"
 #include "../gfx/vulkan/engine/xbg_spirv_wide.h"
+#include "hle_etr_vkn_sh.h"   // [3.13] our exact patches after the chain
 
 #include "../gfx/vkn/vkn.h"
 extern "C" const char *dm_vk_shader_directory(void) __attribute__((weak));
@@ -52,8 +53,25 @@ struct cfg_t {
     // [wide ballot 26.11] DM_VK_NATIVE_WIDEBALLOT (0 off, 1 on, 2 on + the lone-lane twin for the GPU comparison), DM_VK_NATIVE_WGWARP (1);
     // the device's smallest subgroup (VkPhysicalDeviceSubgroupSizeControlProperties on Vulkan 1.3, else subgroupSize) and vendor
     int wide = 1; bool wgwarp = true; uint32_t sg_min = 0, vendor = 0;
+    // [3.13 26.11] DM_VK_NATIVE_WARP32_LIST (0 off; 1 / a = the exact warp32 rewrite for list A, the 26 modules lone-lane breaks; 2 = the
+    // same + the lone-lane twin for the GPU comparison of hle_etr_vkn_comp.c); DM_VK_NATIVE_SH (0 off; 1 our exact patches of
+    // hle_etr_vkn_sh.h after the chain; 2 = the same + the unpatched twin for the GPU comparison), DM_VK_NATIVE_SH_MASK (ETR_SH_* bits, 7),
+    // DM_VK_NATIVE_SH_SKIP (keys left unpatched, "all" none: a per-module choice). Mask by default XOR | UNI (3): both are cheaper on
+    // Turnip by tu_stats on every module they touch; ATOM (4) off: it adds 15..70 instructions a site for less atomic contention, which
+    // only a phone A/B can price (DM_VK_NATIVE_SH_MASK=7 against 3; the two modules where tu_stats shows fewer instructions only stopped
+    // being unrolled - Loops 1 -> 2 - not a proof)
+    int w32list = 0, sh = 1; uint32_t sh_mask = ETR_SH_XOR | ETR_SH_UNI; bool sh_mask_set = false; std::string sh_skip;
 };
 cfg_t g_cfg; std::mutex g_mu; std::atomic<bool> g_ready{false};
+// [3.13 26.11] list A of the wide-ballot inventory (plan 7а): the 26 compute modules lone-lane breaks (neighbour exchange xor 1 / 8 of the
+// compute post-process, rain, water volume, outlines; the per-warp counters of tilerasterresolve*bins64; masks as data) - the exact warp32
+// rewrite proven on the PC (20 / 20); under it every exchange of these is the SHFL.BFLY helper, which ETR_SH_XOR turns into one shfl.
+const char *const k_list_a = "121a68b4aa878577,1f7b733f0f189ecb,20c47bd0b277d3e7,336483f235c1167e,383d6cffc1d93003,46a14cad9161d9a5,53b651a18d5e03e3,"
+                             "729ddfaaf941cedd,7763f377752a4102,7b74502d1aeae5cd,81e12ee063e37644,97c5c7be3a67948b,b1014bb3ab129adf,b9002060a46369c6,"
+                             "cc089a7df4e584f4,e6043c564798606d,f2229f0aa426f8f4,f7baf479abecf8c7,fcf1847fdfa23fcc,068b148298fa2236,42741938105df942,"
+                             "b190c6bf3fb119a4,d2bd21b92d49e2f9,da36ebc21902b9fb,0513ab9aeab0bad0,ae48d13c9716debb";
+// [3.13] the census of our patches (modules of the primary chain only; the twins are not counted)
+std::atomic<uint64_t> g_sh_mods{0}, g_sh_xor{0}, g_sh_uni{0}, g_sh_dyn{0}, g_sh_atom{0}, g_sh_left{0}, g_sh_skipped{0}, g_w32_list{0};
 bool marker(const std::string &base, const char *name, int *c) {
     if (base.empty()) return false;
     FILE *q = fopen((base + name).c_str(), "rb"); if (!q) return false;
@@ -95,6 +113,10 @@ void init() {
     { const char *e = getenv("DM_GFX_WARP32_KEYS"); c.warp32_keys = e ? e : ""; }
     { const char *e = getenv("DM_VK_NATIVE_WIDEBALLOT"); c.wide = e && *e ? atoi(e) : 1; }
     { const char *e = getenv("DM_VK_NATIVE_WGWARP"); c.wgwarp = !(e && *e == '0'); }
+    { const char *e = getenv("DM_VK_NATIVE_WARP32_LIST"); c.w32list = !e || !*e ? 0 : (*e == 'a' || *e == 'A') ? 1 : atoi(e); }   // [3.13]
+    { const char *e = getenv("DM_VK_NATIVE_SH"); c.sh = e && *e ? atoi(e) : 1; }
+    { const char *e = getenv("DM_VK_NATIVE_SH_MASK"); if (e && *e) { c.sh_mask = uint32_t(strtoul(e, nullptr, 0)) & ETR_SH_ALL; c.sh_mask_set = true; } }
+    { const char *e = getenv("DM_VK_NATIVE_SH_SKIP"); c.sh_skip = e ? e : ""; }
     c.ready = d != nullptr;
     g_cfg = c;
 }
@@ -217,14 +239,15 @@ uint32_t compute_chain(std::vector<uint32_t> &words, const cfg_t &c, uint64_t ke
     bool done = false;
     if (ops || groups) {
         char hex[17]; snprintf(hex, sizeof hex, "%016llx", (unsigned long long)key);
-        const bool key_opt = !c.warp32_keys.empty() && (c.warp32_keys == "all" || c.warp32_keys.find(hex) != std::string::npos);
+        const bool by_list = c.w32list && strstr(k_list_a, hex) != nullptr;   // [3.13] DM_VK_NATIVE_WARP32_LIST
+        const bool key_opt = by_list || (!c.warp32_keys.empty() && (c.warp32_keys == "all" || c.warp32_keys.find(hex) != std::string::npos));
         if (c.wide && sg != 32 && native_ok && !c.warp32) {   // [wide ballot 26.11] first: exact on any width and the cheapest (also before KEYS=all)
             o.clear(); xbg_spirv_wide_stats ws;
             if (xbg_spirv_wide_ballot(words.data(), words.size(), o, &ws) && !o.empty()) { words.swap(o); a |= 8; done = true; }
         }
         if (!done && (c.lighting_warp32 || key_opt) && !c.warp32 && sg > 32 && (key_opt || key == 0x035b70bc3c9a5591ull) && native_ok) {
             o.clear();
-            if (xbg_spirv_warp32(words.data(), words.size(), sg, o) && !o.empty()) { words.swap(o); a |= 4; done = true; }
+            if (xbg_spirv_warp32(words.data(), words.size(), sg, o) && !o.empty()) { words.swap(o); a |= 4 | (by_list ? 2048u : 0u); done = true; }
         }
         if (!done && c.wgwarp && c.wide && sg > 32 && native_ok && !c.warp32 && c.vendor == 0x5143) {   // [wide ballot 26.11] workgroup = warp = subgroup
             const uint32_t wg = xbg_spirv_workgroup_threads(words.data(), words.size());
@@ -239,6 +262,18 @@ uint32_t compute_chain(std::vector<uint32_t> &words, const cfg_t &c, uint64_t ke
     if (!(a & 4) && c.warp32 && sg > 32) { o.clear(); if (xbg_spirv_warp32(words.data(), words.size(), sg, o) && !o.empty()) { words.swap(o); a |= 2; } }
     return a | tidy(words, c);
 }
+// [3.13 26.11] our exact patches (hle_etr_vkn_sh_spv.cpp) after the chain: DM_VK_NATIVE_SH >= 1, the mask, not a skipped key, the
+// device's subgroup operations. true = changed.
+bool apply_sh(std::vector<uint32_t> &words, const cfg_t &c, uint64_t key, etr_vkn_sh_stats *s) {
+    memset(s, 0, sizeof *s);
+    if (c.sh <= 0 || !c.sh_mask || c.sh_skip == "all" || words.size() < 5) return false;
+    if (!c.sh_skip.empty()) { char hex[17]; snprintf(hex, sizeof hex, "%016llx", (unsigned long long)key); if (c.sh_skip.find(hex) != std::string::npos) { g_sh_skipped.fetch_add(1, std::memory_order_relaxed); return false; } }
+    const uint32_t mask = c.sh_mask;
+    uint32_t *o = nullptr; const size_t k = etr_vkn_sh_rewrite(words.data(), words.size(), mask, c.sg_ops, s, &o);
+    if (!k || !o) { free(o); return false; }
+    words.assign(o, o + k); free(o);
+    return true;
+}
 }   // namespace
 
 // [pic29 26.11] the compute chain above; applied = its bits (0 = unchanged, *out NULL), n = *out (malloc'ed) holds the n rewritten words
@@ -246,7 +281,15 @@ extern "C" size_t etr_vkn_spv_compute_key(const uint32_t *w, size_t n, uint32_t 
     *out = nullptr; if (applied) *applied = 0;
     if (!w || n < 5) return 0;
     std::vector<uint32_t> words(w, w + n);
-    const uint32_t a = compute_chain(words, cfg(), key, subgroup_size);
+    const cfg_t &c = cfg();
+    uint32_t a = compute_chain(words, c, key, subgroup_size);
+    if (a & 2048) g_w32_list.fetch_add(1, std::memory_order_relaxed);
+    etr_vkn_sh_stats s; memset(&s, 0, sizeof s);
+    if (apply_sh(words, c, key, &s)) a |= 1024;
+    if (s.xor_fold || s.uni_fold || s.uni_dyn || s.atom_agg) g_sh_mods.fetch_add(1, std::memory_order_relaxed);
+    g_sh_xor.fetch_add(s.xor_fold, std::memory_order_relaxed); g_sh_uni.fetch_add(s.uni_fold, std::memory_order_relaxed);
+    g_sh_dyn.fetch_add(s.uni_dyn, std::memory_order_relaxed); g_sh_atom.fetch_add(s.atom_agg, std::memory_order_relaxed);
+    g_sh_left.fetch_add(s.shfl_left, std::memory_order_relaxed);
     if (applied) *applied = a;
     if (!a) return 0;
     uint32_t *p = give(words); if (!p) return 0;
@@ -254,19 +297,51 @@ extern "C" size_t etr_vkn_spv_compute_key(const uint32_t *w, size_t n, uint32_t 
     return words.size();
 }
 extern "C" int etr_vkn_spv_cs_mode(void) { return cfg().cs; }
+// [3.13 26.11] which twin a module gets for the GPU comparison of hle_etr_vkn_comp.c (by the bits of etr_vkn_spv_compute_key): 2 = warp32 by
+// list A against lone-lane (DM_VK_NATIVE_WARP32_LIST=2), 3 = our patches against the unpatched chain (DM_VK_NATIVE_SH=2), 1 = the wide
+// ballot against lone-lane (DM_VK_NATIVE_WIDEBALLOT=2); 0 = none. One twin a module, in this order.
+extern "C" int etr_vkn_spv_twin_kind(uint32_t applied) {
+    const cfg_t &c = cfg();
+    if (c.w32list == 2 && (applied & 2048)) return 2;
+    if (c.sh == 2 && (applied & 1024)) return 3;
+    if (c.cs && c.wide == 2 && (applied & 8)) return 1;
+    return 0;
+}
+extern "C" int etr_vkn_spv_verify_any(void) { const cfg_t &c = cfg(); return c.w32list == 2 || c.sh == 2 || (c.cs && c.wide == 2); }
+extern "C" size_t etr_vkn_spv_compute_twin_kind(const uint32_t *w, size_t n, uint32_t subgroup_size, uint64_t key, int kind, uint32_t **out) {
+    *out = nullptr;
+    if (!w || n < 5 || kind < 1 || kind > 3) return 0;
+    cfg_t c = cfg();
+    if (kind == 1) { c.wide = 0; c.wgwarp = false; }
+    if (kind == 2) c.w32list = 0;   // the same module as today (lone-lane), our patches on it as on the real one
+    std::vector<uint32_t> words(w, w + n);
+    uint32_t a = compute_chain(words, c, key, subgroup_size);
+    etr_vkn_sh_stats s;
+    if (kind != 3 && apply_sh(words, c, key, &s)) a |= 1024;   // kind 3: the chain without our patches
+    if (!a) return 0;
+    uint32_t *p = give(words); if (!p) return 0;
+    *out = p;
+    return words.size();
+}
+extern "C" int etr_vkn_spv_sh_mode(void) { return cfg().sh; }
+extern "C" int etr_vkn_spv_w32list_mode(void) { return cfg().w32list; }
+extern "C" int etr_vkn_spv_sh_report(char *b, size_t n) {
+    const cfg_t &c = cfg();
+    return snprintf(b, n, "DM_VK_NATIVE_SH=%d (mask %#x%s%s): compute modules patched %llu - exchanges as one shfl (SHFL.BFLY -> ShuffleXor) %llu, "
+                    "uniform-lane shuffles as an OR %llu + with the run-time test %llu, atomics aggregated on the subgroup %llu; shuffles left %llu; "
+                    "DM_VK_NATIVE_WARP32_LIST=%d: modules on warp32 by list A %llu",
+                    c.sh, c.sh_mask, c.sh_skip.empty() ? "" : ", skip ", c.sh_skip.c_str(), (unsigned long long)g_sh_mods.load(), (unsigned long long)g_sh_xor.load(),
+                    (unsigned long long)g_sh_uni.load(), (unsigned long long)g_sh_dyn.load(), (unsigned long long)g_sh_atom.load(), (unsigned long long)g_sh_left.load(),
+                    c.w32list, (unsigned long long)g_w32_list.load());
+}
+extern "C" size_t etr_vkn_spv_compute_twin_kind(const uint32_t *w, size_t n, uint32_t subgroup_size, uint64_t key, int kind, uint32_t **out);
 // [wide ballot 26.11] DM_VK_NATIVE_WIDEBALLOT as decided (0 / 1 / 2) and the twin of a module the chain made wide: the same chain with the wide
 // rewrite and the workgroup = warp rule off (today's lone-lane form), for the GPU comparison of DM_VK_NATIVE_WIDEBALLOT=2. 0 = no twin.
 extern "C" int etr_vkn_spv_wide_mode(void) { const cfg_t &c = cfg(); return c.cs ? c.wide : 0; }
 extern "C" size_t etr_vkn_spv_compute_twin(const uint32_t *w, size_t n, uint32_t subgroup_size, uint64_t key, uint32_t **out) {
     *out = nullptr;
     if (!w || n < 5) return 0;
-    cfg_t c = cfg(); c.wide = 0; c.wgwarp = false;
-    std::vector<uint32_t> words(w, w + n);
-    const uint32_t a = compute_chain(words, c, key, subgroup_size);
-    if (!a) return 0;
-    uint32_t *p = give(words); if (!p) return 0;
-    *out = p;
-    return words.size();
+    return etr_vkn_spv_compute_twin_kind(w, n, subgroup_size, key, 1, out);   // [3.13] (our patches on the twin as on the real module)
 }
 // host tests: the decided switches and device facts without a device (dm/host/tests/etr_vkn_spv_test.cpp)
 extern "C" void etr_vkn_spv_test_cfg(uint32_t sg_size, uint32_t sg_stages, uint32_t sg_ops, int warp32, int lone_wide, int lighting_warp32, const char *keys, int cs, int tidy_on) {
@@ -274,7 +349,13 @@ extern "C" void etr_vkn_spv_test_cfg(uint32_t sg_size, uint32_t sg_stages, uint3
     cfg_t c; c.sg_size = sg_size; c.sg_stages = sg_stages; c.sg_ops = sg_ops; c.warp32 = warp32 != 0; c.lone_wide = lone_wide != 0; c.lighting_warp32 = lighting_warp32 != 0;
     c.warp32_keys = keys ? keys : ""; c.cs = cs; c.nan = c.ldc_fold = c.fwd = tidy_on != 0; c.canon = c.f2i = tidy_on != 0; c.ready = true;
     c.wide = 0; c.wgwarp = false; c.sg_min = sg_size;   // (the pic29 tests: the chain as pic29; etr_vkn_spv_test_wide turns the wide parts on)
+    c.sh = 0; c.w32list = 0;   // [3.13] (etr_vkn_spv_test_sh turns them on)
     g_cfg = c; g_ready.store(true, std::memory_order_release);
+}
+// [3.13 26.11] host tests: DM_VK_NATIVE_SH / _SH_MASK / _SH_SKIP / DM_VK_NATIVE_WARP32_LIST on top of etr_vkn_spv_test_cfg
+extern "C" void etr_vkn_spv_test_sh(int sh, uint32_t mask, const char *skip, int w32list) {
+    std::lock_guard<std::mutex> l(g_mu);
+    g_cfg.sh = sh; g_cfg.sh_mask = mask; g_cfg.sh_mask_set = true; g_cfg.sh_skip = skip ? skip : ""; g_cfg.w32list = w32list;
 }
 // [wide ballot 26.11] host tests: DM_VK_NATIVE_WIDEBALLOT / DM_VK_NATIVE_WGWARP, the smallest subgroup and the vendor on top of etr_vkn_spv_test_cfg
 extern "C" void etr_vkn_spv_test_wide(int wide, int wgwarp, uint32_t sg_min, uint32_t vendor) {

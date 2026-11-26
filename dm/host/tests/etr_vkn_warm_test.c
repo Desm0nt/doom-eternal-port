@@ -1,0 +1,221 @@
+// [ETERNAL route B 3.3] Host test of the warm-up (dm/host/hle_etr_vkn_warm.c): the host model of a FIRST and a SECOND launch on the
+// whole route-B draw stack of etr_vkn_draw_test.c (included below: its fake main image, bundles, frames, the mock Vulkan with its
+// journal + validator and now its pipeline cache model). Every launch is a child process (fork), the files live in one directory
+// (DM_VK_NATIVE_WARM_DIR) the parent made:
+//   first     an empty directory: every pipeline built by a draw (in a frame), all listed, the list + cache files written;
+//   second    the same frames: the warm-up built every pipeline at load from the list, the driver cache loaded from its file (every one
+//             of those builds a cache hit), 0 builds in frames, the validator clean (pipeline / pass compatibility of the warm passes),
+//             the set of pipelines (content: modules by code, states, pass formats) equal to the first launch's;
+//   v1 / v2   the same with scheme "в" (the writer variant pipeline: the writer's fragment module + the program's writer layout);
+//   off       DM_VK_NATIVE_WARM=0: the 3.2 behaviour (builds in frames, no cache data, no files touched);
+//   mode2     DM_VK_NATIVE_WARM=2: cache + list, no pre-builds (builds in frames, all of them driver cache hits);
+//   driver    another pipelineCacheUUID (a driver update): the cache file is not loaded, the list still pre-builds (cache misses);
+//   seed      no list / cache, the seed file (the list made portable by the test the way dm/android/tools/etr_vkn_seed.py does): seed
+//             records pre-built, 0 in frames, nothing of the seed written into the device's list; seed2 (=2): nothing built at load,
+//             every in-frame build "the seed had it";
+//   torn      the list with a torn tail + a damaged record: the good ones kept, the bad counted, the file rewritten.
+// Build + run: dm/host/tests/etr_vkn_test.sh.
+#define main etr_vkn_draw_test_main
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#include "etr_vkn_draw_test.c"
+#pragma GCC diagnostic pop
+#undef main
+#include "../hle_etr_vkn_warm.h"
+#include "../../gfx/vkn/vkn_pso.h"
+
+static char g_wdir[256];
+static void pipes_print(const char *tag) {   // the content hashes of the live graphics pipelines, sorted
+    uint64_t h[256]; int n = 0;
+    pthread_mutex_lock(&mk_mu);
+    for (uint32_t i = 0; i < mk_nobj && n < 256; i++) { const mk_obj *o = mk_obj_tab[i]; if (o && o->live && o->kind == MK_PIPE && !o->compute) h[n++] = o->gp.pc_hash; }
+    pthread_mutex_unlock(&mk_mu);
+    for (int i = 1; i < n; i++) { const uint64_t t = h[i]; int j = i - 1; while (j >= 0 && h[j] > t) { h[j + 1] = h[j]; j--; } h[j + 1] = t; }
+    fprintf(stderr, "PIPES %s %d:", tag, n);
+    for (int i = 0; i < n; i++) fprintf(stderr, " %016llx", (unsigned long long)h[i]);
+    fprintf(stderr, "\n");
+}
+static long fsize(const char *name) { char p[400]; snprintf(p, sizeof p, "%s/%s", g_wdir, name); struct stat st; return stat(p, &st) ? -1 : (long)st.st_size; }
+static etr_vkn_warm_stats W(void) { etr_vkn_warm_stats s; etr_vkn_warm_stats_get(&s); return s; }
+static void frames(void) { g_since = mk_seq; frame_draws(0); g_since = mk_seq; frame_draws(1); }
+static void end_launch(const char *tag) {
+    etr_vkn_warm_drain(); etr_vkn_warm_save(); etr_vkn_warm_census();
+    pipes_print(tag);
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+static void run_first(void) {
+    setup(NULL); etr_vkn_warm_drain();
+    CHECK_EQ(W().warm_builds, 0); CHECK_EQ(W().cache_state, 2);
+    frames();
+    etr_vkn_warm_drain();
+    const etr_vkn_warm_stats s = W();
+    CHECK(s.frame_builds >= 3); CHECK_EQ(s.frame_fail, 0); CHECK_EQ(s.warm_builds, 0);
+    CHECK_EQ(s.appended, (uint32_t)s.frame_builds); CHECK_EQ(s.listed, (uint32_t)s.frame_builds);
+    for (int i = 0; i < ETR_WARM_NL_N; i++) CHECK_EQ(s.not_listable[i], 0);
+    CHECK_EQ(mk_pc_hits, 0); CHECK_EQ((uint64_t)mk_pc_misses, s.frame_builds);
+    CHECK(s.inflight_peak >= 1);
+    end_launch("first");
+    CHECK_EQ(fsize("etr-vkn-pipeline-list.bin"), 48 + 384 * (long)s.frame_builds);
+    CHECK_EQ(fsize("etr-vkn-pipeline-cache.bin"), 32 + 8 * (long)(mk_pc_misses));
+    fprintf(stderr, "FIRST_BUILDS %llu\n", (unsigned long long)s.frame_builds);
+}
+static void run_second(void) {
+    setup(NULL); etr_vkn_warm_drain();
+    etr_vkn_warm_stats s = W();
+    const uint64_t n = s.loaded;
+    CHECK(n >= 3); CHECK_EQ(s.bad, 0); CHECK_EQ(s.cache_state, 1);
+    CHECK_EQ(s.warm_builds, n); CHECK_EQ(s.warm_fail, 0); CHECK_EQ(s.replayed, (uint32_t)n); CHECK_EQ(s.frame_builds, 0);
+    CHECK_EQ((uint64_t)mk_pc_hits, n); CHECK_EQ(mk_pc_misses, 0); CHECK_EQ((uint64_t)mk_pc_loaded, n);   // the driver cache: every pre-build a hit
+    frames();
+    etr_vkn_warm_drain(); s = W();
+    CHECK_EQ(s.frame_builds, 0);   // the goal: nothing built inside a frame
+    CHECK_EQ(s.appended, 0); CHECK_EQ(s.warm_builds, n);
+    { vkn_pso_stats ps; vkn_pso_stats_get(&ps); CHECK_EQ(ps.builds, n); }
+    CHECK_EQ(count_ops(g_cb7, MK_E_DRAW_IDX), 6);   // (the second frame's buffer: drawn as in the first launch)
+    end_launch("second");
+}
+static void loading_frame(int slot) {   // every context recorded empty and submitted
+    for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][slot], UINT64_MAX); begin(cbuf(c, slot)); }
+    for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, slot))); qfence(&g_slot_sync[c][slot]); }
+    qfence(&g_frame_sync[slot]); flush(); swait(&g_frame_sync[slot], UINT64_MAX);
+}
+static void run_v1(void) {
+    mk_feat_vis = 1; mk_cond_ext = 1; dm_vk_cond_render = 1;
+    setenv("DM_VK_NATIVE_VIS", "3", 1);
+    setup(NULL); *(uint64_t *)(B + 0x76a2978) = A(SURF);
+    const uint8_t strip[6] = {0, 1, 0xff, 2, 3, 4}; memcpy(g_mem + 0x3200, strip, 6);
+    g_since = mk_seq; frame_v(0); g_since = mk_seq; frame_v(1);
+    CHECK(etr_vkn_draw_stat("w_var") >= 1);
+    etr_vkn_warm_drain();
+    const etr_vkn_warm_stats s = W();
+    CHECK(s.frame_builds >= 4); CHECK_EQ(s.appended, (uint32_t)s.frame_builds);
+    end_launch("v1");
+}
+static void run_v2(void) {
+    mk_feat_vis = 1; mk_cond_ext = 1; dm_vk_cond_render = 1;
+    setenv("DM_VK_NATIVE_VIS", "3", 1);
+    setup(NULL); *(uint64_t *)(B + 0x76a2978) = A(SURF);
+    const uint8_t strip[6] = {0, 1, 0xff, 2, 3, 4}; memcpy(g_mem + 0x3200, strip, 6);
+    etr_vkn_warm_drain();
+    etr_vkn_warm_stats s = W();
+    // the writer's module and set layout exist once scheme "в" is decided (2.6: at the first recording): until then its variants wait
+    CHECK(s.loaded >= 4); CHECK_EQ(s.warm_builds + s.deferred, s.loaded); CHECK(s.deferred >= 1); CHECK_EQ(s.refused[ETR_WARM_R_WRITER], 0);
+    loading_frame(0);   // (the first recording decides the scheme and makes the writer - the game's loading screens record frames)
+    { struct timespec ts = {0, 600000000}; nanosleep(&ts, NULL); } etr_vkn_warm_drain(); s = W();
+    CHECK_EQ(s.deferred, 0); CHECK_EQ(s.warm_builds, s.loaded); CHECK_EQ(s.frame_builds, 0);
+    g_since = mk_seq; frame_v(0); g_since = mk_seq; frame_v(1);
+    CHECK(etr_vkn_draw_stat("w_var") >= 1);
+    etr_vkn_warm_drain(); s = W();
+    CHECK_EQ(s.frame_builds, 0);   // the writer variant too
+    end_launch("v2");
+}
+static void run_off(void) {
+    setenv("DM_VK_NATIVE_WARM", "0", 1);
+    const long l0 = fsize("etr-vkn-pipeline-list.bin"), c0 = fsize("etr-vkn-pipeline-cache.bin");
+    setup(NULL); frames(); etr_vkn_warm_drain();
+    const etr_vkn_warm_stats s = W();
+    CHECK_EQ(s.frame_builds, 0);   // (off: the hook is not installed, nothing counted)
+    vkn_pso_stats ps; vkn_pso_stats_get(&ps); CHECK(ps.builds >= 3);
+    CHECK_EQ(mk_pc_loaded, 0); CHECK_EQ(mk_pc_hits, 0);
+    CHECK(etr_vkn_warm_cache() == VK_NULL_HANDLE);
+    end_launch("off");
+    CHECK_EQ(fsize("etr-vkn-pipeline-list.bin"), l0); CHECK_EQ(fsize("etr-vkn-pipeline-cache.bin"), c0);   // untouched
+}
+static void run_mode2(void) {
+    setenv("DM_VK_NATIVE_WARM", "2", 1);
+    setup(NULL); etr_vkn_warm_drain();
+    CHECK_EQ(W().warm_builds, 0); CHECK(W().loaded >= 3);
+    frames(); etr_vkn_warm_drain();
+    const etr_vkn_warm_stats s = W();
+    CHECK_EQ(s.frame_builds, s.loaded); CHECK_EQ((uint64_t)mk_pc_hits, s.frame_builds); CHECK_EQ(mk_pc_misses, 0);
+    CHECK_EQ(s.frame_fast, s.frame_builds);   // (the mock builds in no time: "fast" = a cache hit by its time)
+    CHECK_EQ(s.appended, 0);
+    end_launch("mode2");
+}
+static void run_driver(void) {
+    mk_uuid0 = 7;   // another driver: the cache file's header differs
+    setup(NULL); etr_vkn_warm_drain();
+    const etr_vkn_warm_stats s = W();
+    CHECK_EQ(s.cache_state, 2); CHECK_EQ(mk_pc_loaded, 0); CHECK(s.loaded >= 3);
+    CHECK_EQ(s.warm_builds, s.loaded); CHECK_EQ((uint64_t)mk_pc_misses, s.loaded);
+    frames(); etr_vkn_warm_drain();
+    CHECK_EQ(W().frame_builds, 0);
+    end_launch("driver");
+}
+static void run_seed(void) {
+    setup(NULL); etr_vkn_warm_drain();
+    etr_vkn_warm_stats s = W();
+    CHECK_EQ(s.loaded, 0); CHECK(s.seed_loaded >= 3); CHECK_EQ(s.warm_builds, s.seed_loaded); CHECK_EQ(s.cache_state, 2);
+    frames(); etr_vkn_warm_drain(); s = W();
+    CHECK_EQ(s.frame_builds, 0); CHECK_EQ(s.appended, 0);
+    end_launch("seed");
+    CHECK_EQ(fsize("etr-vkn-pipeline-list.bin"), 48);   // (the seed's records are not the device's)
+}
+static void run_seed2(void) {
+    setenv("DM_VK_NATIVE_SEED", "2", 1);
+    setup(NULL); etr_vkn_warm_drain();
+    CHECK_EQ(W().warm_builds, 0); CHECK(W().seed_loaded >= 3);
+    frames(); etr_vkn_warm_drain();
+    const etr_vkn_warm_stats s = W();
+    CHECK(s.frame_builds >= 3); CHECK_EQ(s.seed_had, s.frame_builds); CHECK_EQ(s.seed_differ, 0); CHECK_EQ(s.seed_unknown, 0);
+    end_launch("seed2");
+}
+static void run_torn(void) {
+    setup(NULL); etr_vkn_warm_drain();
+    const etr_vkn_warm_stats s = W();
+    CHECK_EQ(s.bad, 1); CHECK(s.loaded >= 2); CHECK_EQ(s.warm_builds, s.loaded);
+    end_launch("torn");
+    CHECK_EQ(fsize("etr-vkn-pipeline-list.bin"), 48 + 384 * (long)s.loaded);   // rewritten: the good records only
+}
+
+static void wipe(void) { char c[600]; snprintf(c, sizeof c, "rm -f %s/etr-vkn-*", g_wdir); if (system(c)) {} }
+static int copy_file(const char *from, const char *to, const char *magic) {   // (a seed = the list's records under the seed header, no device)
+    char a[400], b[400]; snprintf(a, sizeof a, "%s/%s", g_wdir, from); snprintf(b, sizeof b, "%s/%s", g_wdir, to);
+    FILE *f = fopen(a, "rb"); if (!f) return -1;
+    static uint8_t buf[1 << 22]; const size_t n = fread(buf, 1, sizeof buf, f); fclose(f);
+    if (n < 48) return -1;
+    if (magic) { memcpy(buf, magic, 8); memset(buf + 16, 0, 32); }   // vendor / device / driver / nrec / uuid zero
+    f = fopen(b, "wb"); if (!f) return -1;
+    fwrite(buf, 1, n, f); fclose(f); return 0;
+}
+static const char *pipes_of(const char *out, const char *tag) {
+    static char b[4096]; char t[64]; snprintf(t, sizeof t, "PIPES %s ", tag); const char *p = strstr(out, t);
+    if (!p) return "?";
+    p += strlen(t); const char *e = strchr(p, '\n'); size_t n = e ? (size_t)(e - p) : strlen(p); if (n >= sizeof b) n = sizeof b - 1; memcpy(b, p, n); b[n] = 0; return b; }
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    static char out[1 << 21]; char first[4096], v1[4096];
+    snprintf(g_wdir, sizeof g_wdir, "/tmp/etr_vkn_warm_test_%d", (int)getpid()); mkdir(g_wdir, 0755);
+    setenv("DM_VK_NATIVE_WARM_DIR", g_wdir, 1);
+    CHECK(run(run_first, "run_first", out, sizeof out) == 0); HAS("[vkn] warm (3.3): DM_VK_NATIVE_WARM=1"); HAS("VAL 0 MK 0");
+    snprintf(first, sizeof first, "%s", pipes_of(out, "first"));
+    CHECK(run(run_second, "run_second", out, sizeof out) == 0); HAS("VAL 0 MK 0"); HAS("in frames: pipeline builds 0 (+0)");
+    CHECK(!strcmp(first, pipes_of(out, "second")));   // exactness: the same pipelines (content) as the first launch built in its frames
+    if (strcmp(first, pipes_of(out, "second"))) printf("  first:  %s\n  second: %s\n", first, pipes_of(out, "second"));
+    CHECK(run(run_mode2, "run_mode2", out, sizeof out) == 0); HAS("no pre-builds");
+    CHECK(run(run_driver, "run_driver", out, sizeof out) == 0); HAS("is of another device or driver: not loaded");
+    CHECK(run(run_off, "run_off", out, sizeof out) == 0); HAS("DM_VK_NATIVE_WARM=0: off");
+    // torn: a damaged record + a torn tail
+    { char p[400]; snprintf(p, sizeof p, "%s/etr-vkn-pipeline-list.bin", g_wdir); FILE *f = fopen(p, "r+b");
+      CHECK(f != NULL); if (f) { fseek(f, 48 + 10, SEEK_SET); fputc(0x5a, f); fseek(f, 0, SEEK_END); fputs("torn", f); fclose(f); } }
+    CHECK(run(run_torn, "run_torn", out, sizeof out) == 0); HAS("a torn tail cut");
+    // the seed: the first launch's list made portable, no list, no cache
+    wipe(); CHECK(run(run_first, "run_first (again)", out, sizeof out) == 0);
+    CHECK(copy_file("etr-vkn-pipeline-list.bin", "etr-vkn-seed.bin", "ETRVKNSD") == 0);
+    { char c[600]; snprintf(c, sizeof c, "rm -f %s/etr-vkn-pipeline-*", g_wdir); if (system(c)) {} }
+    CHECK(run(run_seed2, "run_seed2", out, sizeof out) == 0); HAS("for the comparison only (DM_VK_NATIVE_SEED=2)");
+    { char c[600]; snprintf(c, sizeof c, "rm -f %s/etr-vkn-pipeline-*", g_wdir); if (system(c)) {} }
+    CHECK(run(run_seed, "run_seed", out, sizeof out) == 0); HAS("seed "); HAS("VAL 0 MK 0");
+    // "в": a directory of its own
+    wipe();
+    CHECK(run(run_v1, "run_v1", out, sizeof out) == 0); HAS("VAL 0 MK 0"); snprintf(v1, sizeof v1, "%s", pipes_of(out, "v1"));
+    CHECK(run(run_v2, "run_v2", out, sizeof out) == 0); HAS("VAL 0 MK 0");
+    CHECK(!strcmp(v1, pipes_of(out, "v2")));
+    if (strcmp(v1, pipes_of(out, "v2"))) printf("  v1: %s\n  v2: %s\n", v1, pipes_of(out, "v2"));
+    printf("first launch pipelines %s\n", first);
+    wipe(); rmdir(g_wdir);
+    if (g_fails) { printf("etr_vkn_warm_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
+    printf("etr_vkn_warm_test: %d checks passed\n", g_checks);
+    return 0;
+}

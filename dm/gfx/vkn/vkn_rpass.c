@@ -433,4 +433,40 @@ void vkn_rp_caps(void) {
              d && d->props.apiVersion >= VK_MAKE_VERSION(1, 3, 0) ? " - this device reports Vulkan 1.3 (dynamic rendering in core)" : "");
 }
 void vkn_rp_stats_get(vkn_rp_stats *s) { memcpy(s, &g_st, sizeof *s); }
+
+// ---- [3.3 26.11] the warm-up (dm/host/hle_etr_vkn_warm.c): what a pass of the cache is, and a pass of the same formats ----
+int vkn_rp_desc(VkRenderPass rp, vkn_rp_info *o) {
+    memset(o, 0, sizeof *o);
+    if (!rp) return -1;
+    int rc = -1;
+    pthread_mutex_lock(&g_rp_mu);
+    for (uint32_t i = 0; i < g_nrp && rc; i++) {
+        if (g_rp[i].rp != rp) continue;
+        const rp_key *k = &g_rp[i].k;
+        o->rp = rp; o->ncolor = k->ncolor; o->samples = (VkSampleCountFlagBits)k->samples;
+        for (uint32_t c = 0; c < k->ncolor && c < VKN_RP_COLORS; c++) o->color[c] = (VkFormat)k->fmt[c];
+        o->depth = k->has_depth ? (VkFormat)k->fmt[DI] : VK_FORMAT_UNDEFINED;
+        rc = 0;
+    }
+    pthread_mutex_unlock(&g_rp_mu);
+    return rc;
+}
+// Pipelines need a compatible pass only (same formats / samples per slot; load ops and layouts do not count): an existing pass of the
+// same formats, else one made by rp_get (LOAD, the attachment layouts) - the same dependencies as every pass of this file.
+VkRenderPass vkn_rp_compatible(const vkn_rp_info *in) {
+    if (!in || in->ncolor > VKN_RP_COLORS) return VK_NULL_HANDLE;
+    rp_key k; memset(&k, 0, sizeof k);
+    k.ncolor = (uint8_t)in->ncolor; k.samples = (uint8_t)(in->samples ? in->samples : VK_SAMPLE_COUNT_1_BIT);
+    for (uint32_t c = 0; c < in->ncolor; c++) if (in->color[c]) { k.fmt[c] = (uint32_t)in->color[c]; k.rest[c] = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL; }
+    if (in->depth) { k.has_depth = 1; k.fmt[DI] = (uint32_t)in->depth; k.rest[DI] = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL; }
+    if (!k.ncolor && !k.has_depth) return VK_NULL_HANDLE;
+    pthread_mutex_lock(&g_rp_mu);
+    for (uint32_t i = 0; i < g_nrp; i++) {
+        const rp_key *e = &g_rp[i].k;
+        if (e->ncolor != k.ncolor || e->has_depth != k.has_depth || e->samples != k.samples || memcmp(e->fmt, k.fmt, sizeof k.fmt)) continue;
+        const VkRenderPass r = g_rp[i].rp; pthread_mutex_unlock(&g_rp_mu); return r;
+    }
+    pthread_mutex_unlock(&g_rp_mu);
+    return rp_get(&k);
+}
 #endif

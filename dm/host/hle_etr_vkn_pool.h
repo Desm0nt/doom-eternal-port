@@ -48,7 +48,7 @@ int etr_vkn_pool_describe(const void *cpu, char *buf, size_t n);
 // cannot answer (no pool, unmapped pages, a run whose end it did not see). The cache empties itself when vkn_pool_map_gen() moved (any pool
 // made / released, page map changed, virtual range added / removed). c = NULL: the uncached function.
 enum { ETR_LK_N = 8 };
-typedef struct { uint64_t lo, hi, vend, boff; VkBuffer buf; int8_t kind, pool, hi_exact; } etr_vkn_lk_ent;   // kind ETR_RES_OURS / _WRAPPED / _VIRT
+typedef struct { uint64_t lo, hi, vend, boff, vbase; VkBuffer buf; int8_t kind, pool, hi_exact; int16_t vslot; } etr_vkn_lk_ent;   // kind ETR_RES_OURS / _WRAPPED / _VIRT; vslot / vbase: a virtual run's range (the map check stamps)
 typedef struct etr_vkn_lk { uint64_t gen; uint32_t n, next; etr_vkn_lk_ent e[ETR_LK_N]; } etr_vkn_lk;
 int etr_vkn_lk_piece(etr_vkn_lk *c, const void *cpu, uint64_t n, VkBuffer *buf, uint64_t *off, uint64_t *len);   // = etr_vkn_pool_piece
 int etr_vkn_lk_resolve(etr_vkn_lk *c, const void *cpu, uint64_t n, VkBuffer *buf, uint64_t *off);              // = etr_vkn_pool_resolve_any

@@ -231,10 +231,16 @@ int nvn_dirty_disabled(void) {
     }
     return v;
 }
+// [ETERNAL route B 3.4] DM_VK_NATIVE=1 + DM_VK_NATIVE_NONVN bit 16 (host/hle_etr_vkn_nonvn.c, set in route B's boot before any pool exists):
+// page watching never starts - no fault hook, no range: a request is refused and counted (route B's census names it). dm_nvn_dirty_started:
+// 1 once the tracker installed its fault hook (whoever asked first).
+int dm_nvn_dirty_off, dm_nvn_dirty_started;
+_Atomic uint64_t dm_nvn_dirty_refused;
 void nvn_dirty_add_range(const void *mem, size_t size) {
+    if (dm_nvn_dirty_off) { atomic_fetch_add(&dm_nvn_dirty_refused, 1); return; }
     if (nvn_dirty_disabled()) return;
     static int inited;
-    if (!inited) { inited = 1; { const char *e = getenv("DM_DIRTY_MP_FAIL"); g_mp_fail_every = e ? (unsigned)atoi(e) : 0; e = getenv("DM_DIRTY_BLOCK"); if (e && atoi(e) > 0 && !(atoi(e) & (atoi(e) - 1))) g_blk = (uintptr_t)atoi(e); if (g_mp_fail_every) LOG("[nvn] DM_DIRTY_MP_FAIL=%u: every %u-th dirty-tracker mprotect fails (fault injection)", g_mp_fail_every, g_mp_fail_every); }
+    if (!inited) { inited = 1; dm_nvn_dirty_started = 1; { const char *e = getenv("DM_DIRTY_MP_FAIL"); g_mp_fail_every = e ? (unsigned)atoi(e) : 0; e = getenv("DM_DIRTY_BLOCK"); if (e && atoi(e) > 0 && !(atoi(e) & (atoi(e) - 1))) g_blk = (uintptr_t)atoi(e); if (g_mp_fail_every) LOG("[nvn] DM_DIRTY_MP_FAIL=%u: every %u-th dirty-tracker mprotect fails (fault injection)", g_mp_fail_every, g_mp_fail_every); }
         g_pg = (uintptr_t)getpagesize(); g_shift = __builtin_ctzl(g_pg); mach_timebase_info(&g_tb); dm_fault_hook_register(on_fault); dm_guest_write_prep_register(prep_write); }
     atomic_fetch_add(&g_adds_total, 1);
     pthread_mutex_lock(&g_slot_mu);

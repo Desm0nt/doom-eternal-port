@@ -114,6 +114,7 @@
 #include "hle_etr_vkn_stack.h"   // [2.13] etr_vkn_caller (the first red line of a drop names the game's call site)
 #include "hle_etr_vkn_sort.h"    // [3.6 / 3.8 26.11] the sort of order-free draws, the pass census
 #include "hle_etr_vkn_pc16.h"    // [3.7] the 16 bytes per draw as push constants (the SPIR-V rewrite)
+#include "hle_etr_vkn_warm.h"    // [3.3] the warm-up: a program is ready, the doors its replay builds through (end of this file)
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -189,8 +190,8 @@ static _Atomic uint64_t c_pc_vs, c_pc_fs, c_pc_vs_left, c_pc_fs_left, c_pc_moved
 void etr_vkn_state_new_recording(int ctx_index) __attribute__((weak));   // hle_etr_vkn_state.c (2.2's bound pipeline / dynamic state)
 static _Atomic uint64_t c_ib_virt, c_ib_copy, c_ib_copy_b, c_vb_virt, c_vb_copy, c_vb_copy_b, c_vb_cut, c_ubo_virt, c_ubo_copy, c_ind_virt, c_drop_res[8];
 // [3.14 26.11] the counters a draw bumps (see the header): per context, folded into these totals by kfold (etr_vkn_draw_stat, the census)
-static _Atomic uint64_t c_mm_set, c_mm_hit, c_mm_res, c_mm_vol, c_mm_new, c_mm_look, c_mm_fresh, c_v_cmp, c_v_mis, c_v_bind, c_sup_miss, c_fb_col, c_fb_dep, c_fb_draws;
-#define HOTC(X) X(c_draw) X(c_draw_ind) X(c_vb) X(c_vb_fail) X(c_ubu) X(c_ubu_big) X(c_ubu_fail) X(c_ubu_ovl_full) X(c_ovl_hits) X(c_set_new) X(c_set_hit) X(c_set_bind) X(c_set_fast) X(c_heap_bind) X(c_vb_bind) X(c_vb_zero) X(c_ib_bind) X(c_ph_tex) X(c_ph_samp) X(c_zero_ubo) X(c_zero_ssbo) X(c_unaligned) X(c_drv0) X(c_ubo_cut) X(c_vp_default) X(c_sc_clamped) X(c_ring_chunks) X(c_ring_fail) X(c_ib_virt) X(c_ib_copy) X(c_ib_copy_b) X(c_vb_virt) X(c_vb_copy) X(c_vb_copy_b) X(c_vb_cut) X(c_ubo_virt) X(c_ubo_copy) X(c_ind_virt) X(c_pc_draws) X(c_pc_ring_draws) X(c_pc_push) X(c_pc_lazy) X(c_pc_lazy_b) X(c_pc_mat) X(c_pc_mat_b) X(c_pc_zero) X(c_pc_none) X(c_w_var) X(c_w_own) X(c_w_fail) X(c_idx8) X(c_idx8_n) X(c_mm_set) X(c_mm_hit) X(c_mm_res) X(c_mm_vol) X(c_mm_new) X(c_mm_look) X(c_mm_fresh) X(c_v_cmp) X(c_v_mis) X(c_v_bind) X(c_sup_miss) X(c_fb_col) X(c_fb_dep) X(c_fb_draws) X(c_ssbo_how0) X(c_ssbo_how1) X(c_ssbo_how2) X(c_ssbo_how3)
+static _Atomic uint64_t c_mm_set, c_mm_hit, c_mm_res, c_mm_vol, c_mm_new, c_mm_look, c_mm_fresh, c_v_cmp, c_v_mis, c_v_bind, c_sup_miss, c_fb_col, c_fb_dep, c_fb_draws, c_uw_mem, c_uw_ov, c_uw_ov_diff;   // (+ [fast32] the UBO word reads)
+#define HOTC(X) X(c_draw) X(c_draw_ind) X(c_vb) X(c_vb_fail) X(c_ubu) X(c_ubu_big) X(c_ubu_fail) X(c_ubu_ovl_full) X(c_ovl_hits) X(c_set_new) X(c_set_hit) X(c_set_bind) X(c_set_fast) X(c_heap_bind) X(c_vb_bind) X(c_vb_zero) X(c_ib_bind) X(c_ph_tex) X(c_ph_samp) X(c_zero_ubo) X(c_zero_ssbo) X(c_unaligned) X(c_drv0) X(c_ubo_cut) X(c_vp_default) X(c_sc_clamped) X(c_ring_chunks) X(c_ring_fail) X(c_ib_virt) X(c_ib_copy) X(c_ib_copy_b) X(c_vb_virt) X(c_vb_copy) X(c_vb_copy_b) X(c_vb_cut) X(c_ubo_virt) X(c_ubo_copy) X(c_ind_virt) X(c_pc_draws) X(c_pc_ring_draws) X(c_pc_push) X(c_pc_lazy) X(c_pc_lazy_b) X(c_pc_mat) X(c_pc_mat_b) X(c_pc_zero) X(c_pc_none) X(c_w_var) X(c_w_own) X(c_w_fail) X(c_idx8) X(c_idx8_n) X(c_mm_set) X(c_mm_hit) X(c_mm_res) X(c_mm_vol) X(c_mm_new) X(c_mm_look) X(c_mm_fresh) X(c_v_cmp) X(c_v_mis) X(c_v_bind) X(c_sup_miss) X(c_fb_col) X(c_fb_dep) X(c_fb_draws) X(c_uw_mem) X(c_uw_ov) X(c_uw_ov_diff) X(c_ssbo_how0) X(c_ssbo_how1) X(c_ssbo_how2) X(c_ssbo_how3)
 #define KID(n) K_##n,
 enum { HOTC(KID) K_N };
 #define c_ssbo_how0 c_ssbo_how[0]
@@ -277,6 +278,7 @@ typedef struct gprog {
                                                                      //  pc_why: a stage's refusal (ETR_PC16_W_N: no device room); chains moved, selects
     vkn_block c1[5];
     _Atomic uint64_t draws;
+    uint32_t spv_words;                                              // [3.3 26.11] the SPIR-V words of its modules (the warm-up builds small ones first)
 } gprog;
 enum { PM_BITS = 14, PM_N = 1 << PM_BITS, Q_N = 4096 };
 static _Atomic uintptr_t g_pm_k[PM_N]; static gprog *_Atomic g_pm_v[PM_N];
@@ -524,7 +526,7 @@ static int gbuild(gprog *g) {
             if (k && o) { free(words[st]); words[st] = o; nw[st] = k; g->applied |= a; atomic_fetch_add_explicit(&c_spv_rw, 1, RLX); }
         }
         pc16_stage(g, st, &words[st], &nw[st]);   // [3.7] block 8 -> push constants (after the chain: its final form)
-        g->mod[st] = vkn_module_create(words[st], nw[st]);
+        g->mod[st] = vkn_module_create(words[st], nw[st]); g->spv_words += (uint32_t)nw[st];   // [3.3]
         if (!g->mod[st]) { rc = gfail(g, GW_MODULE); break; }
     }
     for (int st = 0; st < 5; st++) free(words[st]);
@@ -572,8 +574,10 @@ static void greset(gprog *g) {
     g->nb = 0; g->heaps = g->ndyn = g->stages = g->pool3d = g->fitted = 0; g->vs_inputs = 0; g->applied = 0; g->why = 0; g->bad_source = 0; g->bad_key = 0;
     g->pc_st = g->pc_left = g->pc_would = g->ring16 = 0; memset(g->pc_why, 0, sizeof g->pc_why); g->pc_moved = g->pc_sel = 0;   // [3.7]
     memset(g->dyn, 0, sizeof g->dyn); memset(g->skey, 0, sizeof g->skey);
+    g->spv_words = 0;   // [3.3]
 }
 static int heaps_exist(void) { return etr_vkn_tex_heap_any && etr_vkn_samp_heap_any && etr_vkn_tex_heap_any() && etr_vkn_samp_heap_any(); }
+void etr_vkn_warm_prog_ready(const void *gprog) __attribute__((weak));   // [3.3 26.11] hle_etr_vkn_warm.c (a link without it: no warm-up)
 static void gwork(gprog *g) {
     const uint64_t t0 = vkn_now_ns();
     const int r = gbuild(g);
@@ -594,6 +598,7 @@ static void gwork(gprog *g) {
         }
     }
     atomic_fetch_add_explicit(&c_build_ns, vkn_now_ns() - t0, RLX);
+    if (st == GP_READY && etr_vkn_warm_prog_ready) etr_vkn_warm_prog_ready(g);   // [3.3 26.11] before the publish: no draw builds a pipeline of it earlier
     atomic_store_explicit(&g->state, st, memory_order_release);
 }
 static void *gworker(void *arg) {
@@ -757,20 +762,51 @@ static int ring_alloc(dctx *c, uint64_t n, uint64_t align, VkBuffer *buf, uint64
 
 // ---------------------------------------------------------------- descriptors of a draw
 typedef struct { rdesc d[NBG]; uint32_t nd; int reason; } resolved;
-static int ubo_word(dctx *c, const etr_vkn_ops_ctx *st, int ns, uint32_t bank_word, uint32_t *out) {   // xbg_game.cpp ubo_word
+// [fast32 26.11] UpdateUniformBuffer runs in GPU order on NVN and route B never writes its bytes into the game's memory (they live in the
+// context's overlays: the 16-byte push block / a ring copy). A CPU read of a UBO word at record time (a bindless texture handle, an SSBO
+// address in a UBO) must see an update recorded earlier in this recording, as the old path's ubo_word does (xbg_game.cpp: zcst::overlay_read
+// "a GPU-ordered UpdateUniformBuffer of the word has not run yet: its staged bytes"). DM_VK_NATIVE_UBOWORD: 1 (default) overlays first,
+// 0 = the game's memory only (fast32). [3.14] the context is passed in (was a thread-local); the memory word's check goes through the
+// window "pool of the last word" / the context's lookup cache; the read counters are per context.
+static int g_uboword = 1;
+static _Atomic uint64_t c_ov_inner; static _Atomic int g_ov_inner_told; static __thread int t_uw_quiet;   // (the dump reads without counting)
+static int ov_word(const dctx *c, uint64_t a, uint32_t *out) {   // the newest update of this recording covering the 4 bytes at a: 1 = found
+    if (!c) return 0;
+    for (uint32_t k = 0; k < c->nov; k++) {
+        const ovl *o = &c->ov[k];
+        if (a < o->addr) continue;
+        if (o->cpu && a + 4 <= o->addr + o->size) { memcpy(out, o->cpu + (a - o->addr), 4); return 1; }
+        if (!o->cpu && o->pc_only && a + 4 <= o->addr + 16) { memcpy(out, o->pc + (a - o->addr), 4); return 1; }
+    }
+    return 0;
+}
+static int ubo_word_ex(dctx *c, const etr_vkn_ops_ctx *st, int ns, uint32_t bank_word, uint32_t *out, int *from_ov, uint32_t *mem_word) {
     const uint32_t bank = bank_word >> 16, word = bank_word & 0xffff;
+    if (from_ov) *from_ov = 0;
     if (bank < 3 || bank - 3 >= ETR_OPS_SLOTS || !st) return 0;
     const etr_vkn_range *r = &st->ub[ns][bank - 3];
     if (!r->addr || (uint64_t)word * 4 + 4 > r->size) return 0;
-    const void *p = (const void *)(uintptr_t)(r->addr + (uint64_t)word * 4);
-    const uint64_t a = (uint64_t)(uintptr_t)p;
-    if (g_fast && c->w_gen && c->w_gen == c->mg_now && a - c->w_lo < c->w_hi - c->w_lo && c->w_hi - a >= 4) { memcpy(out, p, 4); return 1; }   // [3.14] (the pool of the last word)
-    uint64_t lo, hi; int wr;
-    if (!etr_vkn_lk_pool(LK(c), p, 4, &lo, &hi, &wr)) return 0;   // [3.14] (= vkn_pool_find(p, 4))
-    if (g_fast) { c->w_lo = lo; c->w_hi = hi; c->w_gen = c->mg_now; }
-    memcpy(out, p, 4);
+    const uint64_t a = r->addr + (uint64_t)word * 4;
+    const void *p = (const void *)(uintptr_t)a;
+    int mem;
+    if (g_fast && c->w_gen && c->w_gen == c->mg_now && a - c->w_lo < c->w_hi - c->w_lo && c->w_hi - a >= 4) mem = 1;   // [3.14] (the pool of the last word)
+    else {
+        uint64_t lo, hi; int wr;
+        mem = etr_vkn_lk_pool(LK(c), p, 4, &lo, &hi, &wr);   // [3.14] (= vkn_pool_find(p, 4))
+        if (mem && g_fast) { c->w_lo = lo; c->w_hi = hi; c->w_gen = c->mg_now; }
+    }
+    uint32_t m = 0; if (mem) memcpy(&m, p, 4);
+    if (mem_word) *mem_word = m;
+    if (g_uboword && ov_word(c, a, out)) {
+        if (from_ov) *from_ov = 1;
+        if (!t_uw_quiet) { KA(c, c_uw_ov, 1); if (mem && m != *out) KA(c, c_uw_ov_diff, 1); }
+        return 1;
+    }
+    if (!mem) return 0;
+    *out = m; if (!t_uw_quiet) KA(c, c_uw_mem, 1);
     return 1;
 }
+static int ubo_word(dctx *c, const etr_vkn_ops_ctx *st, int ns, uint32_t bank_word, uint32_t *out) { return ubo_word_ex(c, st, ns, bank_word, out, NULL, NULL); }   // xbg_game.cpp ubo_word
 static uint64_t lighting_bytes(dctx *c, const etr_vkn_ops_ctx *st, int ns, const xbind *b, uint64_t a, uint64_t pool_end) {   // bindless::lighting_list_bytes
     uint32_t peer = b->slot ^ 2u, coarse = 0;
     switch (b->slot) {
@@ -930,6 +966,12 @@ static int resolve_one(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, float
         else if (n > g_ssbo_range) n = g_ssbo_range;
         const int skip = g->pcb[i];   // [3.7] row 0 comes from the push constants: the game's memory for the other rows
         int over = 0; for (uint32_t k = 0; !storage && k < c->nov; k++) over |= c->ov[k].addr == r.addr && !(skip && c->ov[k].pc_only);
+        for (uint32_t k = 0; !storage && k < c->nov; k++)   // [fast32] an update INSIDE the bound block (not at its start): the GPU reads the game's memory, which never gets it
+            if (c->ov[k].addr > r.addr && c->ov[k].addr < r.addr + n) {
+                atomic_fetch_add_explicit(&c_ov_inner, 1, RLX); ri->vol = 1;
+                if (atomic_fetch_add(&g_ov_inner_told, 1) < 4) LOG(RED "[vkn] ubo [fast32]: an UpdateUniformBuffer at +%#llx inside the bound block %#llx+%#llx (stage %d slot %u, key %016llx): its bytes are not in what the GPU reads",
+                    (unsigned long long)(c->ov[k].addr - r.addr), (unsigned long long)r.addr, (unsigned long long)n, ns, b->slot, (unsigned long long)(g->skey[4] ? g->skey[4] : g->skey[0]));
+            }
         if (!over) {
             uint64_t plo = 0, phi = 0; int pw = 0;
             if (etr_vkn_lk_pool(LK(c), (const void *)(uintptr_t)r.addr, 1, &plo, &phi, &pw) && r.addr + n > phi) n = phi - r.addr;   // (rounding past the pool end)
@@ -997,7 +1039,10 @@ static int bin_of(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, float vw, 
         const etr_vkn_range r = st ? (b->source == S_UNIFORM ? st->ub[ns][b->slot] : st->sb[ns][b->slot]) : (etr_vkn_range){0, 0};
         in->a = r.addr; in->b = r.size;
         if (b->type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && r.addr)
-            for (uint32_t k = 0; k < c->nov; k++) if (c->ov[k].addr == r.addr && !(g->pcb[i] && c->ov[k].pc_only)) { in->c = c->ov_gen + 1; break; }   // (an overlay copy: valid while ov_gen stays)
+            for (uint32_t k = 0; k < c->nov; k++) {
+                if (c->ov[k].addr == r.addr && !(g->pcb[i] && c->ov[k].pc_only)) in->c = c->ov_gen + 1;   // (an overlay copy: valid while ov_gen stays)
+                else if (c->ov[k].addr > r.addr && c->ov[k].addr < r.addr + r.size) return 3;   // ([fast32] an update inside the block: its census runs every draw)
+            }
         return 1;
     }
     case S_SSBO_UBO: { uint64_t a = 0, n = 0; const int how = ssbo_range(c, st, ns, b, &a, &n); in->a = a; in->b = n << 2 | (uint64_t)how; return 1; }
@@ -1290,7 +1335,10 @@ static int draw_set_fast(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int
             const int can = cls == 0 ? !fresh : cls == 1 ? okb : cls == 2 ? okt : 0;
             if (can && !m->ri[k].vol && m->in[k].a == in.a && m->in[k].b == in.b && m->in[k].c == in.c) { rs.d[k] = m->d[k]; replay(c, &m->ri[k]); continue; }
             rdesc nd; rinfo ri;
-            if (resolve_one(c, g, st, vw, vh, k, &nd, &ri, &defs)) { m->ok = 0; c->last_m = NULL; return -1; }
+            t_uw_quiet = 1;   // ([fast32] the word reads of this binding were counted by bin_of)
+            const int bad = resolve_one(c, g, st, vw, vh, k, &nd, &ri, &defs);
+            t_uw_quiet = 0;
+            if (bad) { m->ok = 0; c->last_m = NULL; return -1; }
             if (!changed && !desc_same(&nd, &m->d[k])) changed = 1;
             rs.d[k] = nd; m->d[k] = nd; m->in[k] = in; m->ri[k] = ri; nres++;
             if (ri.vol) KA(c, c_mm_vol, 1);
@@ -1351,6 +1399,86 @@ static void fb_census(dctx *c, etr_vkn_rec *r, const gprog *g, const memo *m, in
                 (unsigned long long)(g->skey[4] ? g->skey[4] : g->skey[0]), m->ri[k].t, m->ri[k].tex == 1 ? "storage" : "sampled", t == 1 ? "colour" : "depth");
     }
     if (any) KA(c, c_fb_draws, 1);
+}
+// [fast32 26.11] DM_VK_NATIVE_DRAWDUMP: the draws of the listed programs (fragment, else vertex bundle keys, comma separated; default at =1
+// the two of the fast32 ghost: viewcolornormal efbce3f544bfe505 in MAIN and the END_FRAME composite drawviewcolorupsample 075e875d58d544ba;
+// 0 = off) are written out in full, the first 3 of each key every 10 s: context, target, viewport / scissor, the state word (blend),
+// count, every texture binding (handle from the game's memory and from this recording's updates, id, our image), the first 24 words of
+// UBO slot 0 of both stages (game memory; a*b = an update of this recording holds b), block 8 (16 bytes), the first indices and the start of
+// vertex stream 0. One run of each path at the same place shows which input differs (the old path: DM_GFX_DRAWDUMP, xbg_game.cpp).
+enum { DD_KEYS = 8 };
+static uint64_t g_dd_key[DD_KEYS]; static int g_dd_n; static _Atomic uint64_t g_dd_next[DD_KEYS]; static _Atomic int g_dd_left[DD_KEYS];
+static int dd_slot(const gprog *g) {
+    const uint64_t k = g->skey[4] ? g->skey[4] : g->skey[0];
+    for (int j = 0; j < g_dd_n; j++) if (g_dd_key[j] == k) return j;
+    return -1;
+}
+static int dd_take(int j) {   // a dump allowed now (3 per window of 10 s)
+    const uint64_t now = vkn_now_ns(); uint64_t nx = atomic_load_explicit(&g_dd_next[j], RLX);
+    if (now >= nx && atomic_compare_exchange_strong(&g_dd_next[j], &nx, now + 10000000000ull)) atomic_store(&g_dd_left[j], 3);
+    return atomic_fetch_sub(&g_dd_left[j], 1) > 0;
+}
+static void draw_dump(dctx *c, etr_vkn_rec *r, int i, const gprog *g, const etr_vkn_ops_ctx *st, const vkn_rp_info *pi, int count, uint64_t ib, uint64_t ind, int isz) {
+    static const char *const kc[CTX_N] = {"MAIN", "VIEW_MAIN", "MVP_CULLING", "STREAMING", "CLUSTER_SETUP_SHADOWS", "DEPTH_OCCLUSION", "CLUSTER_SETUP_TILES", "OPAQUE",
+                                          "GPU_PARTICLE_SIMULATE", "LIGHTATLAS_FOG_DEFERRED", "EMISSIVE_BLEND", "POST_PROCESS_GUI", "END_FRAME"};
+    char b[3600]; int k = 0;
+#define DA(...) do { const int w_ = snprintf(b + k, sizeof b - (size_t)k, __VA_ARGS__); if (w_ > 0) k += w_; if (k > (int)sizeof b - 1) k = (int)sizeof b - 1; } while (0)
+    float vp[4]; int32_t sc[4]; const int ever = etr_vkn_state_dyn_get(i, vp, sc);
+    const vkn_pso_key *pk = etr_vkn_state_key(i);
+    const vkn_img *t0 = vkn_rp_target0(etr_vkn_rec_rp(r));
+    DA("[vkn] drawdump [fast32] fs %016llx vs %016llx ctx %s: target #%llx %ux%u fmt %d (pass %ux%u, %u colour); viewport %.1f %.1f %.1f %.1f, scissor %d %d %d %d (set %d); "
+       "state word %016llx (of the previous draw of this context) nrt %u; %s %d (index size %d)", (unsigned long long)g->skey[4], (unsigned long long)g->skey[0], i >= 0 && i < CTX_N ? kc[i] : "?",
+       (unsigned long long)(t0 ? t0->tag : 0), t0 ? t0->d.w : 0, t0 ? t0->d.h : 0, t0 ? (int)t0->d.format : 0, pi ? pi->w : 0, pi ? pi->h : 0, pi ? pi->ncolor : 0,
+       (double)vp[0], (double)vp[1], (double)vp[2], (double)vp[3], sc[0], sc[1], sc[2], sc[3], ever, (unsigned long long)(pk ? pk->word : 0), pk ? (unsigned)pk->nrt : 0, ind ? "indirect" : "count", count, isz);
+    for (int q = 0; q < g->nb; q++) {   // the textures
+        const xbind *x = &g->b[q]; const int ns = k_ns[g->bst[q]];
+        if (x->source != S_TEX_UBO && x->source != S_IMG_UBO && x->source != S_TEXTURE) continue;
+        uint32_t t = 0, m = 0; int fo = 0, ok;
+        if (x->source == S_TEXTURE) { t = st && x->slot < ETR_OPS_TEX ? (uint32_t)st->tex[ns][x->slot] : 0; m = t; ok = t != 0; }
+        else { t_uw_quiet = 1; ok = ubo_word_ex(c, st, ns, x->slot, &t, &fo, &m); t_uw_quiet = 0; }
+        VkImageView v = VK_NULL_HANDLE; VkImageUsageFlags u = 0; uint64_t gen = 0; vkn_img *im = NULL;
+        if (ok && etr_vkn_tex_id_view) etr_vkn_tex_id_view(t & 0xfffff, &v, &u, &gen, &im);
+        DA("; tex binding %u (stage %d, source %u, bank word %#x): handle %#x%s (game memory %#x) -> id %u image #%llx %ux%u fmt %d", x->binding, ns, x->source, x->slot, t,
+           fo ? " FROM AN UPDATE" : "", m, t & 0xfffff, (unsigned long long)(im ? im->tag : 0), im ? im->d.w : 0, im ? im->d.h : 0, im ? (int)im->d.format : 0);
+    }
+    for (int ns = 0; ns < 2 && st; ns++) {   // UBO slot 0 of VS / FS
+        const etr_vkn_range ur = st->ub[ns][0];
+        DA("; %s slot 0 %#llx+%#llx:", ns ? "FS" : "VS", (unsigned long long)ur.addr, (unsigned long long)ur.size);
+        for (uint32_t w = 0; w < 24 && ur.addr && (uint64_t)w * 4 + 4 <= ur.size; w++) {
+            const uint64_t a = ur.addr + 4ull * w; uint32_t mv = 0, ov = 0; const int mem = vkn_pool_find((const void *)(uintptr_t)a, 4) != NULL;
+            if (mem) memcpy(&mv, (const void *)(uintptr_t)a, 4);
+            const int has = ov_word(c, a, &ov);
+            if (has && (!mem || ov != mv)) DA(" %08x*%08x", mv, ov); else DA(" %08x", mv);
+        }
+        uint8_t pcb[16]; pc_bytes(c, st, ns, pcb);
+        DA("; %s block 8:", ns ? "FS" : "VS"); for (int w = 0; w < 4; w++) { uint32_t x; memcpy(&x, pcb + 4 * w, 4); DA(" %08x", x); }
+    }
+    if (!ind && ib && count > 0 && isz > 0) {   // the first indices, the start of stream 0
+        DA("; indices");
+        for (int q = 0; q < count && q < 6; q++) {
+            const uint64_t a = ib + (uint64_t)q * (uint64_t)isz; uint32_t v = 0;
+            if (vkn_pool_find((const void *)(uintptr_t)a, (uint64_t)isz) || etr_vkn_pool_known((const void *)(uintptr_t)a, (uint64_t)isz)) memcpy(&v, (const void *)(uintptr_t)a, (size_t)isz);
+            DA(" %u", v);
+        }
+    }
+    if (c->vb[0].addr && c->vb[0].size >= 64 && (vkn_pool_find((const void *)(uintptr_t)c->vb[0].addr, 64) || etr_vkn_pool_known((const void *)(uintptr_t)c->vb[0].addr, 64))) {
+        float f[16]; memcpy(f, (const void *)(uintptr_t)c->vb[0].addr, 64);
+        DA("; stream 0 %#llx+%#llx starts", (unsigned long long)c->vb[0].addr, (unsigned long long)c->vb[0].size);
+        for (int q = 0; q < 16; q++) DA(" %g", (double)f[q]);
+    }
+#undef DA
+    LOG("%s", b);
+}
+// [3.5b 26.11] the draw being written on each context (hle_etr_vkn_vis.c names a VIS=2 violation by it): set right before
+// etr_vkn_vis_draw_begin, read on the same thread
+static struct { uint64_t key; int kind, ind; uint32_t count; } g_cur[CTX_N];
+void etr_vkn_draw_cur(int ctx, uint64_t *key, int *kind, uint32_t *count, int *indirect);
+void etr_vkn_draw_cur(int ctx, uint64_t *key, int *kind, uint32_t *count, int *indirect) {
+    if (ctx < 0 || ctx >= CTX_N) return;
+    *key = g_cur[ctx].key; *kind = g_cur[ctx].kind; *count = g_cur[ctx].count; *indirect = g_cur[ctx].ind;
+}
+static void cur_set(int i, const gprog *g, int wv, int count, uint64_t ind) {
+    g_cur[i].key = g->skey[4] ? g->skey[4] : g->skey[0]; g_cur[i].kind = wv ? 1 : g->mod[4] ? 2 : 0; g_cur[i].count = ind ? 0 : (uint32_t)count; g_cur[i].ind = ind != 0;
 }
 static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int prim, int itype, int count, uint64_t ib, uint64_t ind) {
     const uint8_t *ctx = ctx_ptr(i);
@@ -1428,6 +1556,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
         if ((uint32_t)(y + h) > pi->h) h = (int32_t)pi->h - y;
         etr_vkn_state_scissor(i, x, y, w, h); KA(c, c_sc_clamped, 1);
     }
+    if (g_dd_n) { const int dj = dd_slot(g); if (dj >= 0 && dd_take(dj)) draw_dump(c, r, i, g, st, pi, count, ib, ind, (int)isz); }   // [fast32] DM_VK_NATIVE_DRAWDUMP
     // "в" (package 2.6, plan 4.5): a counted pre-pass draw writes its bracket's flag through the variant pipeline (the header)
     const uint32_t si = g->heaps ? 2 : 0;
     etr_vkn_vis_writer w; VkPipelineLayout wpl = VK_NULL_HANDLE; int wv = 0;
@@ -1474,6 +1603,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
                 if (q->has_pc) { KA(c, c_pc_push, 1); KA(c, c_pc_draws, 1); }
                 if (g->ring16) KA(c, c_pc_ring_draws, 1);
                 if (wv) { etr_vkn_vis_writer_done(r, 1); KA(c, c_w_var, 1); }
+                cur_set(i, g, wv, count, ind);
                 if (etr_vkn_vis_draw_begin(r)) atomic_fetch_add_explicit(&c_drop[DR_VIS], 1, RLX);   // (plain: never skips, nothing recorded)
                 if (ind) KA(c, c_draw_ind, 1);
                 if (etr_vkn_fault_draw) etr_vkn_fault_draw(i, c->rid, g->skey[4] ? g->skey[4] : g->skey[0], ind != 0, (uint32_t)count);
@@ -1539,6 +1669,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     }
     vkn_mprof_mark((uint32_t)i, VKN_MP_D_VBIB);
     // 5. visibility, the draw
+    cur_set(i, g, wv, count, ind);   // [3.5b 26.11]
     if (etr_vkn_vis_draw_begin(r)) { atomic_fetch_add_explicit(&c_drop[DR_VIS], 1, RLX); return; }
     vkn_mprof_mark((uint32_t)i, VKN_MP_D_VIS);
     if (ind) { vkCmdDrawIndexedIndirect(cb, abuf, aoff, 1, 20); KA(c, c_draw_ind, 1); }
@@ -1734,6 +1865,7 @@ static void unused_fns(void) { (void)n_state_obj; (void)n_vtx_state; }
 uint64_t etr_vkn_draw_stat(const char *n) {
     kfold();   // [3.14]
     static const struct { const char *n; _Atomic uint64_t *c; } t[] = {
+        {"uw_mem", &c_uw_mem}, {"uw_ov", &c_uw_ov}, {"uw_ov_diff", &c_uw_ov_diff}, {"ov_inner", &c_ov_inner},   // [fast32]
         {"draws", &c_draw}, {"draws_ind", &c_draw_ind}, {"vb", &c_vb}, {"ubu", &c_ubu}, {"ubu_fail", &c_ubu_fail}, {"ubu_big", &c_ubu_big}, {"ovl_hits", &c_ovl_hits},
         {"set_new", &c_set_new}, {"set_hit", &c_set_hit}, {"set_bind", &c_set_bind}, {"set_fast", &c_set_fast}, {"heap_bind", &c_heap_bind}, {"vb_bind", &c_vb_bind},
         {"vb_zero", &c_vb_zero}, {"ib_bind", &c_ib_bind}, {"ph_tex", &c_ph_tex}, {"ph_samp", &c_ph_samp}, {"zero_ubo", &c_zero_ubo}, {"zero_ssbo", &c_zero_ssbo},
@@ -1764,6 +1896,8 @@ void etr_vkn_draw_census(void) {
     uint64_t dropped = 0; for (int k = 0; k < DR_N; k++) if (k != DR_VIS) dropped += atomic_load(&c_drop[k]);
     const uint64_t d = atomic_load(&c_draw), k = atomic_load(&c_progs) + atomic_load(&c_ready) * 3 + atomic_load(&c_gfailed) * 5;
     if (d == last_d && k == last_k && dropped == last_drop) return;
+    LOG("%s[vkn] ubo words [fast32] (DM_VK_NATIVE_UBOWORD=%d): read at record time from the game's memory %llu, from this recording's UpdateUniformBuffer %llu (differing from memory %llu); updates inside a bound block (not at its start) %llu",
+        atomic_load(&c_ov_inner) ? RED : "", g_uboword, (unsigned long long)atomic_load(&c_uw_mem), (unsigned long long)atomic_load(&c_uw_ov), (unsigned long long)atomic_load(&c_uw_ov_diff), (unsigned long long)atomic_load(&c_ov_inner));
     char b[700]; int o = 0;
     for (int r = 0; r < DR_N; r++) { const uint64_t v = atomic_load(&c_drop[r]); if (v) o += snprintf(b + o, sizeof b - (size_t)o, "%s%s %llu", o ? ", " : "", k_dr[r], (unsigned long long)v); }
     LOG("%s[vkn] draw/10s: %llu draws recorded since start (+%llu; indirect %llu), dropped %llu (%s); sets: new %llu, reused %llu, fast %llu, binds %llu, generations %llu; "
@@ -1855,6 +1989,11 @@ void etr_vkn_draw_install(const void *main_base, uint64_t main_size) {
     g_fast = env_int("DM_VK_NATIVE_DRAWFAST", 1); if (g_fast < 0 || g_fast > 2) g_fast = 1;   // [3.14]
     if (etr_vkn_tex_idc_on) etr_vkn_tex_idc_on(g_fast != 0);
     vkn_pool_set_rd_local(g_fast != 0); etr_vkn_lk_set_verify(g_fast == 2);
+    g_uboword = env_int("DM_VK_NATIVE_UBOWORD", 1) != 0;   // [fast32]
+    { const char *e = getenv("DM_VK_NATIVE_DRAWDUMP"); const char *lst = e && *e ? e : "efbce3f544bfe505,075e875d58d544ba";   // [fast32] (the ghost's two programs; 0 = off)
+      g_dd_n = 0;
+      if (strcmp(lst, "0")) for (const char *q = lst; *q && g_dd_n < DD_KEYS;) { char *end; const unsigned long long v = strtoull(q, &end, 16); if (end == q) break; g_dd_key[g_dd_n++] = v; q = *end ? end + 1 : end; }
+      LOG("[vkn] draw [fast32]: DM_VK_NATIVE_UBOWORD=%d (UBO words read at record time see this recording's UpdateUniformBuffer bytes first); DM_VK_NATIVE_DRAWDUMP: %d program key(s), 3 draws each every 10 s", g_uboword, g_dd_n); }
     { const char *e = getenv("DM_GFX_UBO_SSBO_CAP"); if (e && *e) { const uint64_t v = strtoull(e, NULL, 0); if (v) g_ssbo_cap = v; } }
     int bad = 0;
     for (int k = 0; k < NNAT; k++) bad |= etr_vkn_native(k_nat[k].name, k_nat[k].fn) != 0;
@@ -1866,4 +2005,15 @@ void etr_vkn_draw_install(const void *main_base, uint64_t main_size) {
         "graphics programs from the packs (our set layout: heaps at sets 0 / 1, the program at set 2); DM_VK_NATIVE_COST=%#x, DM_VK_NATIVE_POOL3D=%d, DM_VK_NATIVE_POOLFIT=%d, "
         "DM_VK_NATIVE_PC16=%d, DM_VK_NATIVE_DRAWFAST=%d", bad ? RED : "", NNAT, g_cost, g_pool3d, g_poolfit, g_pc16, g_fast);
 }
+// [3.3 26.11] the warm-up's doors (hle_etr_vkn_warm.h): a program etr_vkn_warm_prog_ready named (its gbuild is complete; the replay
+// builds with the same modules / layouts a draw of it hands to etr_vkn_state_draw), and its "в" writer layout (writer_layout above)
+int etr_vkn_draw_prog_parts(const void *gp, etr_vkn_draw_parts *o) {
+    const gprog *g = (const gprog *)gp;
+    memset(o, 0, sizeof *o);
+    if (!g || !g->pl || !g->mod[0]) return -1;
+    memcpy(o->skey, g->skey, sizeof o->skey); o->stages = g->stages; o->heaps = g->heaps; o->vs_inputs = g->vs_inputs;
+    memcpy(o->mod, g->mod, sizeof o->mod); o->layout = g->pl; o->spv_words = g->spv_words;
+    return 0;
+}
+VkPipelineLayout etr_vkn_draw_writer_layout(const void *gp, VkDescriptorSetLayout wdsl) { return gp ? writer_layout((gprog *)(uintptr_t)gp, wdsl) : VK_NULL_HANDLE; }
 #endif
