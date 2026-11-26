@@ -33,9 +33,9 @@ COMMON="$COMMON dm/host/hle_etr_vkn_pc16.c"   # [3.7] the block-8 rewrite of the
 COMMON="$COMMON dm/host/hle_etr_vkn_make.c dm/host/hle_etr_vkn_shlib.c"   # [3.1] creation by our functions (hle_etr_vkn.c installs it at =1); [3.2] the shader library
 COMMON="$COMMON dm/host/hle_etr_vkn_sort.c"   # [3.6 / 3.8 26.11] the sort of order-free draws, the pass census
 rc=0
-for t in etr_vkn_test etr_vkn_pool_test etr_vkn_tex_test etr_vkn_frame_test etr_vkn_state_test etr_vkn_prof_test etr_vkn_draw_test etr_vkn_texfill_test; do   # [2.8] etr_vkn_prof_test, [2.3] etr_vkn_draw_test, [2.12] etr_vkn_texfill_test
+for t in etr_vkn_test etr_vkn_pool_test etr_vkn_tex_test etr_vkn_frame_test etr_vkn_state_test etr_vkn_prof_test etr_vkn_draw_test etr_vkn_texfill_test etr_vkn_drawfast_test; do   # [2.8] etr_vkn_prof_test, [2.3] etr_vkn_draw_test, [2.12] etr_vkn_texfill_test; [3.14] etr_vkn_drawfast_test (plain, ASan, TSan)
 for v in plain asan tsan; do
-    [ $t != etr_vkn_test ] && [ $t != etr_vkn_frame_test ] && [ $t != etr_vkn_prof_test ] && [ $t != etr_vkn_draw_test ] && [ $t != etr_vkn_texfill_test ] && [ $v = tsan ] && continue   # [2.1] the frame test records on 3 threads: TSan too; [2.8] the prof test too
+    [ $t != etr_vkn_test ] && [ $t != etr_vkn_frame_test ] && [ $t != etr_vkn_prof_test ] && [ $t != etr_vkn_draw_test ] && [ $t != etr_vkn_texfill_test ] && [ $t != etr_vkn_drawfast_test ] && [ $v = tsan ] && continue   # [2.1] the frame test records on 3 threads: TSan too; [2.8] the prof test too
     f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
     if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $COMMON -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
     grep -i warning $B/build_${t}_$v.txt | head -10

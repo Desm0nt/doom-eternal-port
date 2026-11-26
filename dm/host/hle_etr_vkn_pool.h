@@ -42,4 +42,21 @@ int etr_vkn_pool_resolve_any(const void *cpu, uint64_t n, VkBuffer *buf, uint64_
 int etr_vkn_pool_piece(const void *cpu, uint64_t n, VkBuffer *buf, uint64_t *off, uint64_t *len);
 int etr_vkn_pool_known(const void *cpu, uint64_t n);
 int etr_vkn_pool_describe(const void *cpu, char *buf, size_t n);
+// [3.14 26.11] The last runs of engine memory a context resolved: one cache per draw / compute context, used by its recording thread only
+// (no lock, no atomic read-modify-write; С5: the uncached lookup was 1.3 us of a draw's index buffer alone). Each entry is a whole pool or a
+// run of virtual pages onto one physical piece; the answers are those of the uncached functions above, which also take what the cache
+// cannot answer (no pool, unmapped pages, a run whose end it did not see). The cache empties itself when vkn_pool_map_gen() moved (any pool
+// made / released, page map changed, virtual range added / removed). c = NULL: the uncached function.
+enum { ETR_LK_N = 8 };
+typedef struct { uint64_t lo, hi, vend, boff; VkBuffer buf; int8_t kind, pool, hi_exact; } etr_vkn_lk_ent;   // kind ETR_RES_OURS / _WRAPPED / _VIRT
+typedef struct etr_vkn_lk { uint64_t gen; uint32_t n, next; etr_vkn_lk_ent e[ETR_LK_N]; } etr_vkn_lk;
+int etr_vkn_lk_piece(etr_vkn_lk *c, const void *cpu, uint64_t n, VkBuffer *buf, uint64_t *off, uint64_t *len);   // = etr_vkn_pool_piece
+int etr_vkn_lk_resolve(etr_vkn_lk *c, const void *cpu, uint64_t n, VkBuffer *buf, uint64_t *off);              // = etr_vkn_pool_resolve_any
+int etr_vkn_lk_known(etr_vkn_lk *c, const void *cpu, uint64_t n);                                              // = etr_vkn_pool_known
+// = vkn_pool_find(cpu, n): 1 = a pool (ours, imported, engine-own) holds [cpu, cpu + n): its range and whether it lacks a buffer; 0 = none
+int etr_vkn_lk_pool(etr_vkn_lk *c, const void *cpu, uint64_t n, uint64_t *lo, uint64_t *hi, int *wrapped);
+void etr_vkn_lk_reset(etr_vkn_lk *c);
+// since start, all caches; vcmp / vmis: =2 (etr_vkn_lk_set_verify) answers compared with the uncached lookup / that differed (the uncached one is used)
+void etr_vkn_lk_stats(uint64_t *hits, uint64_t *misses, uint64_t *flushes, uint64_t *splits, uint64_t *vcmp, uint64_t *vmis);
+void etr_vkn_lk_set_verify(int on);
 #endif

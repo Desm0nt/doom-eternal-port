@@ -49,6 +49,7 @@
 #include "hle_etr_vkn_shlib.h"   // [3.2]
 #include "hle_etr_vkn_view.h"    // [С4/1 fast28] storage views by the SPIR-V declaration, shapes
 #include "hle_etr_vkn_fault.h"   // [С4/1 fast28] crumbs, the zero sink, GPU-written marks
+#include "hle_etr_vkn_pool.h"    // [3.14] etr_vkn_lk (the lookup cache of a context)
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -56,6 +57,18 @@ int xbg_shader_control_key(const void *control_0x880, char out_hex17[17]);   // 
 const char *dm_vk_shader_directory(void) __attribute__((weak));               // android/vulkan_present.cpp
 int etr_vkn_spv_fit_array(uint32_t **w, size_t *n, uint32_t binding, uint32_t cap) __attribute__((weak));   // [2.13] hle_etr_vkn_draw.c
 int etr_vkn_pool_resolve_any(const void *cpu, uint64_t n, VkBuffer *buf, uint64_t *off) __attribute__((weak));   // [2.13] hle_etr_vkn_pool.c
+// [3.14 26.11] the dispatch's address lookups through its context's cache (hle_etr_vkn_pool.h etr_vkn_lk; weak: the package's own test links
+// without the pools -> uncached); DM_VK_NATIVE_DRAWFAST=0 (read at install): uncached as before. t_lk: the cache of the dispatch being resolved.
+int etr_vkn_lk_resolve(etr_vkn_lk *c, const void *cpu, uint64_t n, VkBuffer *buf, uint64_t *off) __attribute__((weak));
+int etr_vkn_lk_pool(etr_vkn_lk *c, const void *cpu, uint64_t n, uint64_t *lo, uint64_t *hi, int *wrapped) __attribute__((weak));
+static __thread etr_vkn_lk *t_lk; static int g_cfast = 1;
+static int pool_of(const void *p, uint64_t n, uint64_t *lo, uint64_t *hi, int *wrapped) {   // = vkn_pool_find(p, n): its range, no buffer
+    if (t_lk && etr_vkn_lk_pool) return etr_vkn_lk_pool(t_lk, p, n, lo, hi, wrapped);
+    const vkn_pool *q = vkn_pool_find(p, n);
+    if (!q) return 0;
+    *lo = (uint64_t)(uintptr_t)q->cpu; *hi = *lo + q->size; *wrapped = q->wrapped;
+    return 1;
+}
 // [С4/1 fast28] hle_etr_vkn_view.c / _fault.c (weak: the package's own test links without them -> the fast28 behaviour)
 int etr_vkn_view_bind(uint32_t id, const etr_vkn_need *n, VkImageView *v, VkImageUsageFlags *u, uint64_t *gen, vkn_img **img, int *is_null) __attribute__((weak));
 VkImageView etr_vkn_view_null(const etr_vkn_need *n) __attribute__((weak));
@@ -487,6 +500,7 @@ typedef struct {
     VkCommandBuffer cb; uint64_t rid; VkPipeline pipe; VkPipelineLayout pl; VkDescriptorSet set; uint32_t dyn[NB], ndyn; int heaps;
     VkCommandBuffer pipe_cb; uint64_t pipe_rid;
     scache *sc; uint32_t nsc; VkDescriptorPool dp[DP_MAX]; uint32_t ndp;
+    etr_vkn_lk lk;   // [3.14] (one writer: the context's recording thread)
 } cctx;
 static cctx g_cc[ETR_OPS_CTX];
 static _Atomic uint64_t c_rec_reuse, c_stale, c_nopipe;   // [С4/1] reused buffer seen by the serial; guard: stale cache rebound; no pipeline: dropped
@@ -535,7 +549,8 @@ static int ubo_word(const etr_vkn_ops_ctx *st, uint32_t bank_word, uint32_t *out
     const etr_vkn_range *r = &st->ub[5][bank - 3];
     if (!r->addr || (uint64_t)word * 4 + 4 > r->size) return 0;
     const void *p = (const void *)(uintptr_t)(r->addr + (uint64_t)word * 4);
-    if (!vkn_pool_find(p, 4)) return 0;   // the word only: a block may be bound with more than its pool holds
+    uint64_t plo, phi; int pw;
+    if (!pool_of(p, 4, &plo, &phi, &pw)) return 0;   // the word only: a block may be bound with more than its pool holds
     memcpy(out, p, 4);
     return 1;
 }
@@ -558,7 +573,8 @@ static uint64_t lighting_bytes(const etr_vkn_ops_ctx *st, const xbind *b, uint64
 // a buffer range of game memory -> descriptor (dynamic: offset in d->dyn); unaligned -> a shadow. 0 = ok
 static int buf_desc(resolved *rs, rdesc *d, uint64_t addr, uint64_t n, int storage, int writes, int dynamic, int verify) {
     VkBuffer b = VK_NULL_HANDLE; uint64_t off = 0;
-    if (etr_vkn_pool_resolve_any) { if (etr_vkn_pool_resolve_any((const void *)(uintptr_t)addr, n, &b, &off) < 0) return -1; }   // [2.13] + virtual pools
+    if (t_lk && etr_vkn_lk_resolve) { if (etr_vkn_lk_resolve(t_lk, (const void *)(uintptr_t)addr, n, &b, &off) < 0) return -1; }   // [3.14] cached
+    else if (etr_vkn_pool_resolve_any) { if (etr_vkn_pool_resolve_any((const void *)(uintptr_t)addr, n, &b, &off) < 0) return -1; }   // [2.13] + virtual pools
     else { vkn_pool *p = vkn_pool_find((const void *)(uintptr_t)addr, n); if (!p || p->wrapped || vkn_pool_resolve((const void *)(uintptr_t)addr, n, &b, &off)) return -1; }
     const uint64_t al = storage ? g_ssbo_align : g_ubo_align;
     d->buf = b; d->range = n; d->dynamic = dynamic;
@@ -621,8 +637,8 @@ static int resolve(const etr_comp *e, const etr_vkn_ops_ctx *st, resolved *rs, i
             }
             uint64_t n = r.size;
             if (!storage) { const uint64_t cap = b->bytes ? b->bytes : 65536; if (n > cap) n = cap; n = (n + 15) & ~15ull; if (n > g_ubo_range) { n = g_ubo_range; atomic_fetch_add_explicit(&c_ubo_cut, 1, RLX); } }
-            vkn_pool *p = vkn_pool_find((const void *)(uintptr_t)r.addr, 1);
-            if (p && r.addr + n > (uint64_t)(uintptr_t)p->cpu + p->size) n = (uint64_t)(uintptr_t)p->cpu + p->size - r.addr;   // (rounding past the pool end)
+            uint64_t plo = 0, phi = 0; int pw = 0;
+            if (pool_of((const void *)(uintptr_t)r.addr, 1, &plo, &phi, &pw) && r.addr + n > phi) n = phi - r.addr;   // (rounding past the pool end)
             if (buf_desc(rs, d, r.addr, n, storage, 1, e->dyn[i], verify)) return ETR_CD_UBO;
             break;
         }
@@ -630,14 +646,13 @@ static int resolve(const etr_comp *e, const etr_vkn_ops_ctx *st, resolved *rs, i
             uint32_t lo = 0, hi = 0, sz = 0;
             uint64_t a = 0;
             if (ubo_word(st, b->slot, &lo) && ubo_word(st, b->slot + 1, &hi)) a = lo | (uint64_t)hi << 32;
-            vkn_pool *p = a ? vkn_pool_find((const void *)(uintptr_t)a, 1) : NULL;
-            if (!p || p->wrapped) {   // no address / in no pool of ours: a zero buffer, as the translator's
+            uint64_t plo = 0, pend = 0; int pw = 1;
+            if (!a || !pool_of((const void *)(uintptr_t)a, 1, &plo, &pend, &pw) || pw) {   // no address / in no pool of ours: a zero buffer, as the translator's
                 atomic_fetch_add_explicit(&c_ssbo_how[0], 1, RLX);
                 zero_storage(rs, d, verify); if (e->dyn[i]) { d->dynamic = 1; d->dyn = (uint32_t)d->off; d->off = 0; }   // [С4/1 fast28]
                 atomic_fetch_add_explicit(&c_zero_ssbo, 1, RLX);
                 break;
             }
-            const uint64_t pend = (uint64_t)(uintptr_t)p->cpu + p->size;
             const int has = ubo_word(st, b->slot + 2, &sz);
             uint64_t n = lighting_bytes(st, b, a, pend);
             if (n) atomic_fetch_add_explicit(&c_ssbo_how[1], 1, RLX);
@@ -889,7 +904,9 @@ int etr_vkn_comp_dispatch(VkCommandBuffer cb, int ctx, const etr_vkn_ops_ctx *st
     }
     static __thread resolved rs;
     t_comp_ctx = ctx;   // [pic29]
+    t_lk = g_cfast ? &c->lk : NULL;   // [3.14]
     r = resolve(e, st, &rs, 0);
+    t_lk = NULL;
     const VkDescriptorSet set = r ? VK_NULL_HANDLE : set_for(c, e, &rs);
     if (!r && !set) r = ETR_CD_SET;
     if (r) {
@@ -1094,6 +1111,7 @@ int etr_vkn_comp_install(int mode) {
     if (g_on) return 0;
     g_mode = mode;
     { const char *f = getenv("DM_VK_NATIVE_POOLFIT"); g_poolfit = !(f && *f && atoi(f) == 0); }   // [2.13]
+    { const char *f = getenv("DM_VK_NATIVE_DRAWFAST"); g_cfast = !(f && *f && atoi(f) == 0); }   // [3.14] the lookup cache of the dispatches
     { const char *f = getenv("DM_VK_NATIVE_WIDEBALLOT_EVERY"); if (f && *f) g_wv_every = atoi(f); }   // [wide ballot 26.11]
     const char *e = getenv("DM_GFX_UBO_SSBO_CAP"); if (e && *e) { const uint64_t v = strtoull(e, NULL, 0); if (v) g_ssbo_cap = v; }
     if (etr_vkn_alongside("nvnProgramSetShaders", (void *)w_pset, (void **)&o_pset)) { LOG(RED "[vkn] comp: the nvnProgramSetShaders wrapper could not be registered: no compute programs"); return -1; }

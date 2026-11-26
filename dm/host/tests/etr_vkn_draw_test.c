@@ -373,7 +373,7 @@ static void run_draw(void) {
       p = desc_bytes(s1.a[1], 12, s1.dyn[2]); CHECK(p && *(const uint32_t *)p == 0x22222222u);
       p = desc_bytes(s2.a[1], 12, s2.dyn[2]); CHECK(p && *(const uint32_t *)p == 0x33333333u); }
     CHECK_EQ(count_ops(cb, MK_E_BIND_SETS), 1 + 3 + 2);   // heaps + 3 program-set binds for 4 draws (the second draw: nothing again) + C + A again
-    CHECK_EQ(etr_vkn_draw_stat("set_fast"), 1);
+    CHECK_EQ(etr_vkn_draw_stat("set_fast"), etr_vkn_drawfast() ? 2 : 1);   // [3.14] the memo also gives the byte draw (A again, inputs as at its 4th draw)
     { const mk_dw *t = mk_set_dw((VkDescriptorSet)(uintptr_t)s0.a[1], 10, 0); vkn_img *im = etr_vkn_tex_img(&g_tex[CTX_N + 1]);
       CHECK(t && im && t->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && t->smp != VK_NULL_HANDLE); }   // texture id 3 from the uniform word
     CHECK_EQ(count_ops(cb, MK_E_BIND_VB), 2);   // stream 0 + the zero binding 15, once

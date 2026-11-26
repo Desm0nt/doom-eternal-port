@@ -21,6 +21,7 @@ enum {
     ETR_COST_SETCACHE = 32 // descriptor sets are cached per context by content (else a new set for every resolved draw)
 };
 int etr_vkn_draw_cost(void);
+int etr_vkn_drawfast(void);   // [3.14 26.11] DM_VK_NATIVE_DRAWFAST as installed: 1 the set by content + lookup caches (default), 0 as before, 2 verify
 
 // ---- host-test doors ----
 void *etr_vkn_draw_native_fn(const char *name);     // the native function of an entry (NULL = not this package's)

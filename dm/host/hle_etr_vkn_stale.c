@@ -15,6 +15,7 @@
 #include <string.h>
 #include "../gfx/vkn/vkn.h"
 #include "hle_etr_vkn_stale.h"
+#include "../gfx/vkn/vkn_tcnt.h"   // [3.14] the per-sampled-texture check count per thread
 int etr_vkn_alias_note(const vkn_img *im, char *buf, size_t n) __attribute__((weak));
 int etr_vkn_vis_ctx_cond(int ctx, int *slot) __attribute__((weak));   // [С4/1 fast30] hle_etr_vkn_vis.c: the condition in force on the context
 struct etr_vkn_rec; struct etr_vkn_rec *etr_vkn_rec_of(int i) __attribute__((weak)); struct vkn_rp_rec *etr_vkn_rec_rp(struct etr_vkn_rec *r) __attribute__((weak));
@@ -34,7 +35,8 @@ typedef struct { _Atomic(const vkn_img *) im; _Atomic uint32_t id, ctxs, age; _A
                  _Atomic uint64_t dst_tag, dst_desc; } ent;   // [fast31] the first target of the reading draw's pass: tag, w | h << 16 | format << 32   // [С4/1 fast30] draws under an applied condition / render disabled, the last key, slot
 static ent g_t[ST_N];
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
-static _Atomic uint64_t c_draws, c_disp, c_full, c_checked;
+static _Atomic uint64_t c_draws, c_disp, c_full;
+static vkn_tc_reg g_tc = VKN_TC_REG_INIT; static __thread uint64_t *t_tc; static _Atomic uint64_t g_checked_base;   // [3.14] checks: one per sampled texture of every draw (was a shared read-modify-write)
 
 int etr_vkn_stale_on(void) {
     if (g_on < 0) {
@@ -76,7 +78,7 @@ static void carried(const vkn_img *im, int ctx, int compute, uint32_t now) {
 }
 int etr_vkn_stale_sampled(const vkn_img *im, uint32_t id, int ctx, int compute) {
     if (!im || g_on <= 0) return 0;
-    atomic_fetch_add_explicit(&c_checked, 1, RLX);
+    vkn_tc_add(&g_tc, &t_tc, 0, 1);
     { const uint32_t tn = __atomic_load_n(&im->taint, __ATOMIC_RELAXED);   // [fast31] made from a stale image in the last 4 frames?
       if (tn) { const uint32_t nw = vkn_img_frame() + 1; if (nw - tn <= 4) carried(im, ctx, compute, nw); } }
     if (!__atomic_load_n(&im->gpu_written, __ATOMIC_RELAXED)) return 0;
@@ -137,7 +139,7 @@ void etr_vkn_stale_census(void) {
     }
     LOG("%s[vkn] stale [pic29] (DM_VK_NATIVE_STALE=1, > %u frames): sampled render targets / storage images not written since: draws %llu, dispatches %llu "
         "(of %llu texture bindings checked; table full %llu)%s", red ? RED : "", g_frames, (unsigned long long)d, (unsigned long long)s,
-        (unsigned long long)atomic_load(&c_checked), (unsigned long long)atomic_load(&c_full), k ? b : "");
+        (unsigned long long)(vkn_tc_sum(&g_tc, 0) - atomic_load(&g_checked_base)), (unsigned long long)atomic_load(&c_full), k ? b : "");
     // [fast31] one line per image (logcat cuts lines near 4 KB): what its reading draw draws into, its own last writer, every texture over its
     // storage with the written ones first (who wrote them, when)
     for (int i = 0; i < ST_N; i++) {
@@ -167,7 +169,7 @@ void etr_vkn_stale_test_reset(int on, uint32_t frames) {
                                      atomic_store(&g_t[i].dst_tag, 0); atomic_store(&g_t[i].dst_desc, 0); }
     for (int i = 0; i < CT_N; i++) { atomic_store(&g_ct[i].im, NULL); atomic_store(&g_ct[i].ctxs, 0); atomic_store(&g_ct[i].draws, 0); atomic_store(&g_ct[i].disp, 0); atomic_store(&g_ct[i].cdraws, 0); atomic_store(&g_ct[i].ndraws, 0); }
     atomic_store(&c_carried, 0); atomic_store(&c_ct_full, 0);
-    atomic_store(&c_draws, 0); atomic_store(&c_disp, 0); atomic_store(&c_full, 0); atomic_store(&c_checked, 0);
+    atomic_store(&c_draws, 0); atomic_store(&c_disp, 0); atomic_store(&c_full, 0); atomic_store(&g_checked_base, vkn_tc_sum(&g_tc, 0));
 }
 uint64_t etr_vkn_stale_stat(const char *n) {
     if (!strcmp(n, "draws")) return atomic_load(&c_draws);

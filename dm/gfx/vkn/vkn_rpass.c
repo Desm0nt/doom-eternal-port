@@ -154,6 +154,11 @@ vkn_img *vkn_rp_target0(const vkn_rp_rec *r) {   // [fast31]
     for (uint32_t i = 0; i < r->n; i++) if (r->c[i].img) return r->c[i].img;
     return r->has_d ? r->d.img : NULL;
 }
+int vkn_rp_is_target(const vkn_rp_rec *r, const vkn_img *im) {   // [3.14]
+    if (!r || !im) return 0;
+    for (uint32_t i = 0; i < r->n; i++) if (r->c[i].img == im) return 1;
+    return r->has_d && r->d.img == im ? 2 : 0;
+}
 int vkn_rp_is_open(const vkn_rp_rec *r) { return r && r->open; }
 const vkn_rp_info *vkn_rp_open_info(const vkn_rp_rec *r) { return r && r->open ? &r->info : NULL; }
 

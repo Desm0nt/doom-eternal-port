@@ -119,6 +119,7 @@
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_pool.h"
 #include "hle_etr_vkn_stack.h"
+#include "../gfx/vkn/vkn_tcnt.h"   // [3.14] per-thread counters
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 enum {
@@ -346,18 +347,24 @@ static int g_virt = 1;   // DM_VK_NATIVE_POOL_VIRT (install: 1 at =1 with the dm
 enum { VR_N = 64, VG_N = 64 };
 static struct { _Atomic uint64_t base; uint64_t len; vkn_vpool *_Atomic vv; } g_vr[VR_N];
 static _Atomic uint32_t g_nvr_live, g_nvr_made;
-static _Atomic uint64_t c_imp, c_imp_fail, c_imp_nofd, c_res[ETR_RES_KINDS];
+static _Atomic uint64_t c_imp, c_imp_fail, c_imp_nofd;
+// [3.14 26.11] the resolver's counters per thread (were relaxed read-modify-writes of one array, per lookup, from three recording threads), and
+// the per-context lookup caches' hits / misses / flushes (etr_vkn_lk)
+enum { TC_LK_HIT = ETR_RES_KINDS, TC_LK_MISS, TC_LK_FLUSH, TC_LK_SPLIT, TC_LK_VCMP, TC_LK_VMIS };
+static int g_lk_verify;   // DM_VK_NATIVE_DRAWFAST=2 (etr_vkn_lk_set_verify): every cached answer compared with the uncached one
+static vkn_tc_reg g_tc = VKN_TC_REG_INIT; static __thread uint64_t *t_tc;
+#define RES(k, v) vkn_tc_add(&g_tc, &t_tc, (k), (uint64_t)(v))
 static void vr_add(uint64_t base, uint64_t len, vkn_vpool *vv) {
     if (!base || !len) return;
     for (int i = 0; i < VR_N; i++) {
         vkn_vpool *z = NULL;
-        if (atomic_compare_exchange_strong(&g_vr[i].vv, &z, vv)) { g_vr[i].len = len; atomic_store_explicit(&g_vr[i].base, base, memory_order_release); atomic_fetch_add(&g_nvr_live, 1); atomic_fetch_add(&g_nvr_made, 1); return; }
+        if (atomic_compare_exchange_strong(&g_vr[i].vv, &z, vv)) { g_vr[i].len = len; atomic_store_explicit(&g_vr[i].base, base, memory_order_release); atomic_fetch_add(&g_nvr_live, 1); atomic_fetch_add(&g_nvr_made, 1); vkn_pool_map_bump(); return; }
     }
     LOG(RED "[vkn] pools: more than %d virtual pools: the range %#llx+%#llx is not resolvable for draws", VR_N, (unsigned long long)base, (unsigned long long)len);
 }
 static void vr_del(vkn_vpool *vv) {
     for (int i = 0; i < VR_N; i++) if (atomic_load_explicit(&g_vr[i].vv, memory_order_acquire) == vv) {
-        atomic_store_explicit(&g_vr[i].base, 0, memory_order_release); atomic_store_explicit(&g_vr[i].vv, NULL, memory_order_release); atomic_fetch_sub(&g_nvr_live, 1); return; }
+        atomic_store_explicit(&g_vr[i].base, 0, memory_order_release); atomic_store_explicit(&g_vr[i].vv, NULL, memory_order_release); atomic_fetch_sub(&g_nvr_live, 1); vkn_pool_map_bump(); return; }
 }
 static struct { vkn_vpool *vv; uint64_t ns; } g_vg[VG_N]; static pthread_mutex_t g_vg_mu = PTHREAD_MUTEX_INITIALIZER;
 static void vgrave_collect(int force) {
@@ -399,28 +406,28 @@ static vkn_vpool *vr_of(uint64_t a, uint64_t *voff, uint64_t *room) {
 }
 int etr_vkn_pool_piece(const void *cpu, uint64_t n, VkBuffer *buf, uint64_t *off, uint64_t *len) {
     const uint64_t a = (uint64_t)(uintptr_t)cpu;
-    if (!a || !n) { atomic_fetch_add_explicit(&c_res[ETR_RES_K_NONE], 1, memory_order_relaxed); return ETR_RES_NONE; }
+    if (!a || !n) { RES(ETR_RES_K_NONE, 1); return ETR_RES_NONE; }
     const vkn_pool *p = vkn_pool_find(cpu, 1);
     if (p && !p->wrapped) {
         const uint64_t at = a - (uint64_t)(uintptr_t)p->cpu, l = p->size - at < n ? p->size - at : n;
         *buf = p->buf; *off = p->buf_off + at; *len = l;
-        atomic_fetch_add_explicit(&c_res[ETR_RES_K_OURS], 1, memory_order_relaxed); return ETR_RES_OURS;
+        RES(ETR_RES_K_OURS, 1); return ETR_RES_OURS;
     }
-    if (p) { atomic_fetch_add_explicit(&c_res[ETR_RES_K_WRAPPED], 1, memory_order_relaxed); return ETR_RES_WRAPPED; }
+    if (p) { RES(ETR_RES_K_WRAPPED, 1); return ETR_RES_WRAPPED; }
     uint64_t voff = 0, room = 0; vkn_vpool *vv = g_virt ? vr_of(a, &voff, &room) : NULL;
-    if (!vv) { atomic_fetch_add_explicit(&c_res[ETR_RES_K_NONE], 1, memory_order_relaxed); return ETR_RES_NONE; }
+    if (!vv) { RES(ETR_RES_K_NONE, 1); return ETR_RES_NONE; }
     if (n > room) n = room;
     vkn_pool *ph = NULL; uint64_t poff = 0, contig = 0;
-    if (vkn_vpool_resolve(vv, voff, n, &ph, &poff, &contig) != 1 || !ph) { atomic_fetch_add_explicit(&c_res[ETR_RES_K_VUNMAPPED], 1, memory_order_relaxed); return ETR_RES_VUNMAPPED; }
-    if (ph->wrapped || !ph->buf) { atomic_fetch_add_explicit(&c_res[ETR_RES_K_VPHYS], 1, memory_order_relaxed); return ETR_RES_VPHYS; }
+    if (vkn_vpool_resolve(vv, voff, n, &ph, &poff, &contig) != 1 || !ph) { RES(ETR_RES_K_VUNMAPPED, 1); return ETR_RES_VUNMAPPED; }
+    if (ph->wrapped || !ph->buf) { RES(ETR_RES_K_VPHYS, 1); return ETR_RES_VPHYS; }
     *buf = ph->buf; *off = ph->buf_off + poff; *len = contig < n ? contig : n;
-    atomic_fetch_add_explicit(&c_res[ETR_RES_K_VIRT], 1, memory_order_relaxed); return ETR_RES_VIRT;
+    RES(ETR_RES_K_VIRT, 1); return ETR_RES_VIRT;
 }
 int etr_vkn_pool_resolve_any(const void *cpu, uint64_t n, VkBuffer *buf, uint64_t *off) {
     uint64_t len = 0;
     const int r = etr_vkn_pool_piece(cpu, n, buf, off, &len);
     if (r < 0) return r;
-    if (len < n) { atomic_fetch_add_explicit(&c_res[r == ETR_RES_VIRT ? ETR_RES_K_VIRT : ETR_RES_K_OURS], (uint64_t)-1, memory_order_relaxed); atomic_fetch_add_explicit(&c_res[ETR_RES_K_VSPLIT], 1, memory_order_relaxed); return ETR_RES_VSPLIT; }
+    if (len < n) { RES(r == ETR_RES_VIRT ? ETR_RES_K_VIRT : ETR_RES_K_OURS, (uint64_t)-1); RES(ETR_RES_K_VSPLIT, 1); return ETR_RES_VSPLIT; }
     return r;
 }
 int etr_vkn_pool_known(const void *cpu, uint64_t n) {
@@ -429,6 +436,122 @@ int etr_vkn_pool_known(const void *cpu, uint64_t n) {
     const vkn_pool *p = vkn_pool_find(cpu, n);
     if (p) return 1;
     return vr_of(a, &voff, &room) && n <= room;
+}
+// ---- [3.14 26.11] the per-context lookup cache (hle_etr_vkn_pool.h etr_vkn_lk) ----
+// An entry is a run of engine memory that resolves one way: a whole pool (ours / imported with its buffer, or engine-own without one) or a run
+// of virtual pages onto one physical piece (vkn_vpool_run: up to 1 MB either side of the address that filled it). It answers only what the
+// slow lookup would answer the same way; anything else (no pool, an unmapped page, a piece the entry cannot see the end of) goes to the slow
+// lookup, uncached. Valid while vkn_pool_map_gen() is the generation it was made under (every map change bumps it: the cache empties).
+enum { LK_WALK = 1u << 20 };
+static etr_vkn_lk_ent *lk_find(etr_vkn_lk *c, uint64_t a) {
+    const uint64_t g = vkn_pool_map_gen();
+    if (c->gen != g) { if (c->n) RES(TC_LK_FLUSH, 1); c->gen = g; c->n = 0; c->next = 0; return NULL; }
+    for (uint32_t i = 0; i < c->n; i++) { etr_vkn_lk_ent *e = &c->e[i]; if (a - e->lo < e->hi - e->lo) return e; }
+    return NULL;
+}
+static etr_vkn_lk_ent *lk_fill(etr_vkn_lk *c, uint64_t a) {   // (after lk_find: c->gen is the generation read before this lookup)
+    etr_vkn_lk_ent t; memset(&t, 0, sizeof t);
+    const vkn_pool *p = vkn_pool_find((const void *)(uintptr_t)a, 1);
+    if (p) {
+        t.lo = (uint64_t)(uintptr_t)p->cpu; t.hi = t.lo + p->size; t.vend = t.hi; t.pool = 1; t.hi_exact = 1;
+        if (p->wrapped || !p->buf) t.kind = ETR_RES_WRAPPED; else { t.kind = ETR_RES_OURS; t.buf = p->buf; t.boff = p->buf_off; }
+    } else {
+        uint64_t voff = 0, room = 0; vkn_vpool *vv = g_virt ? vr_of(a, &voff, &room) : NULL;
+        if (!vv) return NULL;
+        vkn_pool *ph = NULL; uint64_t poff = 0, lo = 0, hi = 0; int exact = 0;
+        if (vkn_vpool_run(vv, voff, LK_WALK, LK_WALK, &ph, &poff, &lo, &hi, &exact) != 1 || !ph || ph->wrapped || !ph->buf) return NULL;
+        const uint64_t base = a - voff;
+        t.lo = base + lo; t.hi = base + hi; t.vend = a + room; t.kind = ETR_RES_VIRT; t.buf = ph->buf; t.boff = ph->buf_off + poff - (a - t.lo); t.hi_exact = (int8_t)exact;
+    }
+    if (t.hi <= t.lo) return NULL;
+    etr_vkn_lk_ent *e = &c->e[c->n < ETR_LK_N ? c->n++ : c->next++ % ETR_LK_N];
+    *e = t;
+    return e;
+}
+static etr_vkn_lk_ent *lk_get(etr_vkn_lk *c, uint64_t a) {
+    etr_vkn_lk_ent *e = lk_find(c, a);
+    if (e) { RES(TC_LK_HIT, 1); return e; }
+    RES(TC_LK_MISS, 1);
+    return lk_fill(c, a);
+}
+void etr_vkn_lk_reset(etr_vkn_lk *c) { if (c) { c->gen = 0; c->n = 0; c->next = 0; } }
+void etr_vkn_lk_set_verify(int on) { __atomic_store_n(&g_lk_verify, on, __ATOMIC_RELAXED); }
+static _Atomic uint32_t g_lk_told;
+static int lk_mis(const char *what, uint64_t a, uint64_t n, int got, int want) {
+    RES(TC_LK_VMIS, 1);
+    if (atomic_fetch_add(&g_lk_told, 1) < 4) LOG(RED "[vkn] lookup cache [3.14] verify: %s of %#llx+%#llx: the cache says %d, the lookup %d (counted)", what, (unsigned long long)a, (unsigned long long)n, got, want);
+    return want;
+}
+static int lk_piece_c(etr_vkn_lk *c, const void *cpu, uint64_t n, VkBuffer *buf, uint64_t *off, uint64_t *len);
+int etr_vkn_lk_piece(etr_vkn_lk *c, const void *cpu, uint64_t n, VkBuffer *buf, uint64_t *off, uint64_t *len) {
+    const int r = lk_piece_c(c, cpu, n, buf, off, len);
+    if (!c || !__atomic_load_n(&g_lk_verify, __ATOMIC_RELAXED)) return r;
+    VkBuffer b2 = VK_NULL_HANDLE; uint64_t o2 = 0, l2 = 0;
+    const int r2 = etr_vkn_pool_piece(cpu, n, &b2, &o2, &l2);
+    RES(TC_LK_VCMP, 1);
+    if (r != r2 || (r2 >= 0 && (*buf != b2 || *off != o2 || *len != l2))) { *buf = b2; *off = o2; *len = l2; return lk_mis("piece", (uint64_t)(uintptr_t)cpu, n, r, r2); }
+    return r;
+}
+static int lk_piece_c(etr_vkn_lk *c, const void *cpu, uint64_t n, VkBuffer *buf, uint64_t *off, uint64_t *len) {
+    const uint64_t a = (uint64_t)(uintptr_t)cpu;
+    etr_vkn_lk_ent *e = c && a && n ? lk_get(c, a) : NULL;
+    if (!e) return etr_vkn_pool_piece(cpu, n, buf, off, len);
+    if (e->kind == ETR_RES_WRAPPED) { RES(ETR_RES_K_WRAPPED, 1); return ETR_RES_WRAPPED; }
+    const uint64_t avail = e->hi - a;
+    if (e->kind == ETR_RES_OURS) { *buf = e->buf; *off = e->boff + (a - e->lo); *len = avail < n ? avail : n; RES(ETR_RES_K_OURS, 1); return ETR_RES_OURS; }
+    const uint64_t want = n > e->vend - a ? e->vend - a : n;   // (etr_vkn_pool_piece: n cut to the virtual range)
+    if (avail < want && !e->hi_exact) { RES(TC_LK_SPLIT, 1); return etr_vkn_pool_piece(cpu, n, buf, off, len); }   // (the run may go on past what the entry saw)
+    *buf = e->buf; *off = e->boff + (a - e->lo); *len = avail < want ? avail : want;
+    RES(ETR_RES_K_VIRT, 1); return ETR_RES_VIRT;
+}
+int etr_vkn_lk_resolve(etr_vkn_lk *c, const void *cpu, uint64_t n, VkBuffer *buf, uint64_t *off) {
+    if (!c) return etr_vkn_pool_resolve_any(cpu, n, buf, off);
+    uint64_t len = 0;
+    const int r = etr_vkn_lk_piece(c, cpu, n, buf, off, &len);
+    if (r < 0) return r;
+    if (len < n) { RES(r == ETR_RES_VIRT ? ETR_RES_K_VIRT : ETR_RES_K_OURS, (uint64_t)-1); RES(ETR_RES_K_VSPLIT, 1); return ETR_RES_VSPLIT; }
+    return r;
+}
+static int lk_known_c(etr_vkn_lk *c, const void *cpu, uint64_t n) {
+    const uint64_t a = (uint64_t)(uintptr_t)cpu;
+    etr_vkn_lk_ent *e = c && a && n ? lk_get(c, a) : NULL;
+    if (!e) return etr_vkn_pool_known(cpu, n);
+    if (e->pool) return n <= e->hi - a;   // (pools do not overlap: a pool holding a but not n bytes = no pool holds them, and a is no virtual address)
+    return n <= e->vend - a;
+}
+int etr_vkn_lk_known(etr_vkn_lk *c, const void *cpu, uint64_t n) {
+    const int r = lk_known_c(c, cpu, n);
+    if (!c || !__atomic_load_n(&g_lk_verify, __ATOMIC_RELAXED)) return r;
+    const int r2 = etr_vkn_pool_known(cpu, n);
+    RES(TC_LK_VCMP, 1);
+    return r != r2 ? lk_mis("known", (uint64_t)(uintptr_t)cpu, n, r, r2) : r;
+}
+static int lk_pool_c(etr_vkn_lk *c, const void *cpu, uint64_t n, uint64_t *lo, uint64_t *hi, int *wrapped);
+int etr_vkn_lk_pool(etr_vkn_lk *c, const void *cpu, uint64_t n, uint64_t *lo, uint64_t *hi, int *wrapped) {
+    const int r = lk_pool_c(c, cpu, n, lo, hi, wrapped);
+    if (!c || !__atomic_load_n(&g_lk_verify, __ATOMIC_RELAXED)) return r;
+    const vkn_pool *p = vkn_pool_find(cpu, n);
+    RES(TC_LK_VCMP, 1);
+    const uint64_t l2 = p ? (uint64_t)(uintptr_t)p->cpu : 0, h2 = p ? l2 + p->size : 0; const int w2 = p ? p->wrapped || !p->buf : 0;
+    if (r != (p != NULL) || (p && (*lo != l2 || *hi != h2 || *wrapped != w2))) { if (p) { *lo = l2; *hi = h2; *wrapped = w2; } return lk_mis("pool", (uint64_t)(uintptr_t)cpu, n, r, p != NULL); }
+    return r;
+}
+static int lk_pool_c(etr_vkn_lk *c, const void *cpu, uint64_t n, uint64_t *lo, uint64_t *hi, int *wrapped) {
+    const uint64_t a = (uint64_t)(uintptr_t)cpu;
+    etr_vkn_lk_ent *e = c && a && n ? lk_get(c, a) : NULL;
+    if (!e) {
+        const vkn_pool *p = vkn_pool_find(cpu, n);
+        if (!p) return 0;
+        *lo = (uint64_t)(uintptr_t)p->cpu; *hi = *lo + p->size; *wrapped = p->wrapped || !p->buf;
+        return 1;
+    }
+    if (!e->pool || n > e->hi - a) return 0;
+    *lo = e->lo; *hi = e->hi; *wrapped = e->kind == ETR_RES_WRAPPED;
+    return 1;
+}
+void etr_vkn_lk_stats(uint64_t *hits, uint64_t *misses, uint64_t *flushes, uint64_t *splits, uint64_t *vcmp, uint64_t *vmis) {
+    *hits = vkn_tc_sum(&g_tc, TC_LK_HIT); *misses = vkn_tc_sum(&g_tc, TC_LK_MISS); *flushes = vkn_tc_sum(&g_tc, TC_LK_FLUSH); *splits = vkn_tc_sum(&g_tc, TC_LK_SPLIT);
+    *vcmp = vkn_tc_sum(&g_tc, TC_LK_VCMP); *vmis = vkn_tc_sum(&g_tc, TC_LK_VMIS);
 }
 int etr_vkn_pool_describe(const void *cpu, char *b, size_t bn) {
     const uint64_t a = (uint64_t)(uintptr_t)cpu; uint64_t voff = 0, room = 0;
@@ -713,7 +836,7 @@ void etr_vkn_pool_census(void) {
     vkn_pool_stats s; vkn_pool_stats_get(&s);
     static uint64_t last;
     vgrave_collect(0);   // [2.13]
-    uint64_t rsum = 0; for (int k = 0; k < ETR_RES_KINDS; k++) rsum += atomic_load(&c_res[k]) * (uint64_t)(k + 3);
+    uint64_t rsum = 0; for (int k = 0; k < ETR_RES_KINDS; k++) rsum += vkn_tc_sum(&g_tc, k) * (uint64_t)(k + 3);
     const uint64_t key = rsum + atomic_load(&c_imp) * 7919 + atomic_load(&c_imp_fail) * 104729 + s.created * 31 + s.freed * 7 + s.wrapped * 3 + s.vpages_mapped + s.vpages_unmapped + atomic_load(&c_vmis) * 1000003 + s.borrows + atomic_load(&c_refused) + s.unplaced * 131 +
                          atomic_load(&c_hookonly) * 17 + atomic_load(&c_not_lent) * 19;
     if (key == last) return;
@@ -731,7 +854,7 @@ void etr_vkn_pool_census(void) {
         (unsigned long long)atomic_load(&c_unknown_phys), (unsigned long long)s.flushes, (unsigned long long)atomic_load(&c_flush_ours), (unsigned long long)atomic_load(&c_vchecks),
         (unsigned long long)atomic_load(&c_vmis), g_taken, (unsigned long long)atomic_load(&c_placed), (unsigned long long)s.placed_live, (unsigned long long)s.unplaced,
         (unsigned long long)atomic_load(&c_place_refused), (unsigned long long)atomic_load(&c_place_size), (unsigned long long)atomic_load(&c_hookonly), (unsigned long long)atomic_load(&c_not_lent));
-    uint64_t rr[ETR_RES_KINDS]; for (int k = 0; k < ETR_RES_KINDS; k++) rr[k] = atomic_load(&c_res[k]);
+    uint64_t rr[ETR_RES_KINDS]; for (int k = 0; k < ETR_RES_KINDS; k++) rr[k] = vkn_tc_sum(&g_tc, k);
     LOG("%s[vkn] pools [2.13]: engine memory for draws (DM_VK_NATIVE_POOL_VIRT=%d): virtual ranges %u (of %u made), physical pools imported %llu live %llu (%.0f MB; refused %llu, "
         "no dma-buf - memfd or several chunks - %llu); lookups since start: ours %llu, through a virtual pool %llu; not bindable: no pool %llu, engine-own pool %llu, "
         "unmapped virtual page %llu, over two physical pieces %llu, physical pool without a buffer %llu",

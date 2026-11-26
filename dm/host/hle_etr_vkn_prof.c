@@ -53,7 +53,8 @@ int etr_vkn_prof_install(void) {
     g_level = !e || !*e ? 0 : atoi(e);
     if (g_level < 0 || g_level > 3) { LOG(RED "[vkn] DM_VK_NATIVE_PROF=%s: not 0..3, using 0", e); g_level = 0; }
     const vkn_mprof_cfg cfg = {.level = g_level, .nctx = CTX_N, .ctx_names = k_ctx_name, .pass_key = pass_key,
-                               .canary_steps = (uint32_t)env_int("DM_GFX_GPUBENCH_CANARY", 4096), .canary_ref_us = 238.0, .detail_s = (uint32_t)env_int("DM_VK_NATIVE_PROF_DETAIL_S", 0)};
+                               .canary_steps = (uint32_t)env_int("DM_GFX_GPUBENCH_CANARY", 4096), .canary_ref_us = 238.0, .detail_s = (uint32_t)env_int("DM_VK_NATIVE_PROF_DETAIL_S", 0),
+                               .stamps0 = env_int("DM_VK_NATIVE_GPUTIME", 1) != 0};   // [3.14] the frame's GPU time at PROF=0 too (ADPF)
     if (vkn_mprof_init(&cfg)) return -1;
     // DM_VK_NATIVE_DUMP=N[,M,...]
     const char *dmp = getenv("DM_VK_NATIVE_DUMP");
@@ -70,6 +71,15 @@ int etr_vkn_prof_install(void) {
     LOG("[vkn] prof (packages 2.8 / 2.10): DM_VK_NATIVE_PROF=%d%s; passes named by the fragment-stage key of their first draw's program and their targets", g_level,
         g_level ? "" : " (frame counters only: the PERF line; =1 GPU by context / pass, =3 + draw parts and top 20)");
     return 0;
+}
+// [3.14 26.11] The GPU time ADPF reports with each frame (dm/android/perf_android.c, weak): route B's last measured frame (vkn_mprof_gpu_last:
+// the top .. bottom stamps of its recordings, at PROF=0 too while DM_VK_NATIVE_GPUTIME=1); -1 = none (not route B, nothing measured yet). The
+// peanuts comparison found "with GPU time 0" in the ADPF line at =1: the old source (the translator's xbg_recent_gpu_ms) does not run there.
+double dm_vk_native_gpu_ms(void);
+double dm_vk_native_gpu_ms(void) {
+    if (!g_on) return -1.0;
+    double ms = -1.0;
+    return vkn_mprof_gpu_last(&ms) && ms > 0 ? ms : -1.0;
 }
 void etr_vkn_prof_present(uint64_t frame, const struct vkn_img *presented) {
     if (!g_on) return;

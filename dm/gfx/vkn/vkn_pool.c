@@ -1,7 +1,7 @@
 // [ETERNAL route B] Memory pools and the page map of virtual pools (vkn_pool.h; plan 3.5, package 1.3). No game addresses.
 // Thread safety: one mutex (g_mu) for creation, release, borrowing and collection; lookups (vkn_pool_find / _resolve / _by_slot) and
 // the page map are lock-free: a sorted snapshot of the live pools (published by a seq_cst exchange), a slot table, atomic 64-bit page
-// entries. Reclamation: every lookup counts itself in g_readers while it reads a snapshot or a pool record; a released pool and a
+// entries. Reclamation: every lookup counts itself in g_readers ([3.14] in its thread's slot) while it reads a snapshot or a pool record; a released pool and a
 // replaced snapshot are freed once VKN_POOL_GRACE_MS passed (callers keep a returned pointer that long at most) AND no lookup is in
 // flight at the moment collect looks (a lookup that started later sees the new snapshot / the cleared slot).
 #if defined(DM_GAME_DOS2) || defined(DM_VKN_CORE)
@@ -84,8 +84,59 @@ static vkn_pool *g_pending;
 typedef struct snap_ent { uintptr_t lo, hi; vkn_pool *p; } snap_ent;
 typedef struct snap { uint32_t n; uint64_t dead_ns; struct snap *next; snap_ent e[]; } snap;
 static snap *g_snap, *g_old_snaps; static uint32_t g_readers;
-static inline void rd_enter(void) { __atomic_add_fetch(&g_readers, 1, __ATOMIC_SEQ_CST); }
-static inline void rd_exit(void) { __atomic_sub_fetch(&g_readers, 1, __ATOMIC_RELEASE); }
+// [3.14 26.11] the reader count per thread (С5: the shared g_readers was 2 of the 6-7 atomic operations on lines three recording threads
+// share, per lookup): a thread's own slot on its own cache line, set by a seq_cst store and cleared by a release store (one writer: no
+// read-modify-write); collect reads every slot seq_cst after its snapshot exchange (the Dekker pair of publish / rd_enter: a lookup whose slot
+// collect saw empty loads the newer snapshot). A slot goes back to the free list when its thread ends; more threads than slots share the
+// old global count. DM_VK_NATIVE_POOL_RD=0 (vkn_pool_set_rd_local): every lookup on the global count, as before.
+enum { RD_SLOTS = 128 };
+static struct { uint32_t n, used; uint8_t pad[56]; } g_rd[RD_SLOTS] __attribute__((aligned(64)));
+static uint32_t g_rd_hi;   // slots ever handed out (collect scans [0, g_rd_hi))
+static int g_rd_local = 1;
+static pthread_key_t g_rd_key; static pthread_once_t g_rd_once = PTHREAD_ONCE_INIT;
+static __thread int t_rd = -1;   // this thread's slot; -2 = none (the global count)
+static void rd_free(void *p) { const int i = (int)(intptr_t)p - 1; if (i >= 0 && i < RD_SLOTS) __atomic_store_n(&g_rd[i].used, 0, __ATOMIC_RELEASE); }
+static void rd_key_make(void) { if (pthread_key_create(&g_rd_key, rd_free)) g_rd_local = 0; }
+static int rd_take(void) {
+    pthread_once(&g_rd_once, rd_key_make);
+    if (!__atomic_load_n(&g_rd_local, __ATOMIC_RELAXED)) return -2;
+    for (int i = 0; i < RD_SLOTS; i++) {
+        uint32_t z = 0;
+        if (__atomic_load_n(&g_rd[i].used, __ATOMIC_RELAXED) || !__atomic_compare_exchange_n(&g_rd[i].used, &z, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
+        uint32_t hi = __atomic_load_n(&g_rd_hi, __ATOMIC_RELAXED);
+        while (hi < (uint32_t)i + 1 && !__atomic_compare_exchange_n(&g_rd_hi, &hi, (uint32_t)i + 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {}
+        if (pthread_setspecific(g_rd_key, (void *)(intptr_t)(i + 1))) { __atomic_store_n(&g_rd[i].used, 0, __ATOMIC_RELEASE); return -2; }
+        return i;
+    }
+    return -2;
+}
+static inline void rd_enter(void) {
+    if (__builtin_expect(t_rd == -1, 0)) t_rd = rd_take();
+    if (t_rd >= 0) { uint32_t *n = &g_rd[t_rd].n; __atomic_store_n(n, __atomic_load_n(n, __ATOMIC_RELAXED) + 1, __ATOMIC_SEQ_CST); }
+    else __atomic_add_fetch(&g_readers, 1, __ATOMIC_SEQ_CST);
+}
+static inline void rd_exit(void) {
+    if (t_rd >= 0) { uint32_t *n = &g_rd[t_rd].n; __atomic_store_n(n, __atomic_load_n(n, __ATOMIC_RELAXED) - 1, __ATOMIC_RELEASE); }
+    else __atomic_sub_fetch(&g_readers, 1, __ATOMIC_RELEASE);
+}
+static int rd_quiet(void) {   // no lookup in flight anywhere (seq_cst loads: after the caller's snapshot exchange)
+    if (__atomic_load_n(&g_readers, __ATOMIC_SEQ_CST)) return 0;
+    const uint32_t hi = __atomic_load_n(&g_rd_hi, __ATOMIC_SEQ_CST);
+    for (uint32_t i = 0; i < hi && i < RD_SLOTS; i++) if (__atomic_load_n(&g_rd[i].n, __ATOMIC_SEQ_CST)) return 0;
+    return 1;
+}
+void vkn_pool_set_rd_local(int on) { __atomic_store_n(&g_rd_local, on ? 1 : 0, __ATOMIC_RELAXED); }
+// [3.14 26.11] the generation of the lookup map: bumped by every change a cached lookup could miss (a snapshot published = a pool made /
+// released; a page-map change; a virtual pool destroyed; the owner's own range table: vkn_pool_map_bump). A cache of "this range resolves
+// to (buffer, offset)" is valid while the generation is the one it was filled under (dm/host/hle_etr_vkn_pool.c etr_vkn_lk).
+static uint64_t g_map_gen = 1;
+void vkn_pool_map_bump(void) { __atomic_add_fetch(&g_map_gen, 1, __ATOMIC_ACQ_REL); }
+uint64_t vkn_pool_map_gen(void) { return __atomic_load_n(&g_map_gen, __ATOMIC_ACQUIRE); }
+// [3.14 26.11] the page-map resolver's counters per thread (they were relaxed read-modify-writes of g_st, per lookup, from three threads)
+#include "vkn_tcnt.h"
+enum { TC_VR_ONE, TC_VR_SPLIT, TC_VR_UNMAPPED, TC_VR_STALE, TC_VR_RUNS };
+static vkn_tc_reg g_tc = VKN_TC_REG_INIT; static __thread uint64_t *t_tc;
+#define TCA(id, v) vkn_tc_add(&g_tc, &t_tc, (id), (v))
 static vkn_pool_stats g_st;   // counters under g_mu; the lock-free ones with __atomic
 
 #define ADD(f, v) __atomic_add_fetch(&g_st.f, (v), __ATOMIC_RELAXED)
@@ -101,6 +152,7 @@ static void publish(void) {   // under g_mu
     for (uint32_t i = 0; i < g_nlive; i++) s->e[i] = (snap_ent){(uintptr_t)g_live[i]->cpu, (uintptr_t)g_live[i]->cpu + g_live[i]->size, g_live[i]};
     qsort(s->e, s->n, sizeof *s->e, cmp_ent);
     snap *old = __atomic_exchange_n(&g_snap, s, __ATOMIC_SEQ_CST);
+    vkn_pool_map_bump();   // [3.14]
     if (old) { old->dead_ns = vkn_now_ns(); old->next = g_old_snaps; g_old_snaps = old; }
 }
 static int slot_take(vkn_pool *p) {   // under g_mu
@@ -464,7 +516,7 @@ void vkn_pool_collect(int force) {
     const vkn_dev *d = vkn_device();
     const uint64_t now = vkn_now_ns(), grace = (uint64_t)__atomic_load_n(&g_grace_ms, __ATOMIC_RELAXED) * 1000000ull;
     pthread_mutex_lock(&g_mu);
-    const int quiet = force || !__atomic_load_n(&g_readers, __ATOMIC_SEQ_CST);   // no lookup in flight: nothing old is read now
+    const int quiet = force || rd_quiet();   // no lookup in flight: nothing old is read now ([3.14] every thread's slot)
     if (!quiet) { pthread_mutex_unlock(&g_mu); return; }
     for (vkn_pool **pp = &g_pending; *pp;) {
         vkn_pool *p = *pp;
@@ -562,7 +614,9 @@ void vkn_pool_stats_get(vkn_pool_stats *s) {
     pthread_mutex_unlock(&g_mu);
 #define LD(f) s->f = __atomic_load_n(&g_st.f, __ATOMIC_RELAXED)   // the lock-free ones
     LD(flush_calls); LD(flushes); LD(vpools); LD(vmap_calls); LD(vpages_mapped); LD(vpages_unmapped); LD(vpages_live); LD(vmap_refused);
-    LD(vresolve_one); LD(vresolve_split); LD(vresolve_unmapped); LD(vresolve_stale);
+    s->vresolve_one = vkn_tc_sum(&g_tc, TC_VR_ONE); s->vresolve_split = vkn_tc_sum(&g_tc, TC_VR_SPLIT);   // [3.14] per thread
+    s->vresolve_unmapped = vkn_tc_sum(&g_tc, TC_VR_UNMAPPED); s->vresolve_stale = vkn_tc_sum(&g_tc, TC_VR_STALE); s->vruns = vkn_tc_sum(&g_tc, TC_VR_RUNS);
+    s->map_gen = vkn_pool_map_gen();
 #undef LD
 }
 
@@ -583,6 +637,7 @@ void vkn_vpool_destroy(vkn_vpool *v) {
     for (uint64_t l = 0; l < v->nleaf; l++) free(v->leaf[l]);
     free(v->leaf); free(v);
     __atomic_sub_fetch(&g_st.vpools, 1, __ATOMIC_RELAXED);
+    vkn_pool_map_bump();   // [3.14]
 }
 uint64_t vkn_vpool_size(const vkn_vpool *v) { return v ? v->size : 0; }
 uint64_t vkn_vpool_tag(const vkn_vpool *v) { return v ? v->tag : 0; }
@@ -610,6 +665,7 @@ int vkn_vpool_map(vkn_vpool *v, uint64_t voff, const vkn_pool *phys, uint64_t po
     }
     if (dlive) { __atomic_add_fetch(&v->live, (uint64_t)dlive, __ATOMIC_RELAXED); __atomic_add_fetch(&g_st.vpages_live, (uint64_t)dlive, __ATOMIC_RELAXED); }
     if (phys) ADD(vpages_mapped, np); else ADD(vpages_unmapped, np);
+    vkn_pool_map_bump();   // [3.14] (after the entries: a cache filled before reads the old map under the old generation)
     return 0;
 }
 static uint64_t entry_at(const vkn_vpool *v, uint64_t pg) {
@@ -622,19 +678,37 @@ int vkn_vpool_resolve(const vkn_vpool *v, uint64_t voff, uint64_t n, vkn_pool **
     const uint64_t e0 = entry_at(v, pg0);
     vkn_pool *p = e0 ? vkn_pool_by_slot((uint32_t)(e0 >> 32)) : NULL;
     if (!p) {   // unmapped (or stale): the run of pages like it
-        if (e0) ADD(vresolve_stale, 1);
+        if (e0) TCA(TC_VR_STALE, 1);
         uint64_t pg = pg0 + 1;
         while (pg <= last) { const uint64_t e = entry_at(v, pg); if (e && vkn_pool_by_slot((uint32_t)(e >> 32))) break; pg++; }
         const uint64_t run = (pg << 12) - voff;
         *phys = NULL; *poff = 0; *contig = run < n ? run : n;
-        ADD(vresolve_unmapped, 1);
+        TCA(TC_VR_UNMAPPED, 1);
         return 0;
     }
     uint64_t pg = pg0 + 1;
     while (pg <= last && entry_at(v, pg) == e0 + (pg - pg0)) pg++;
     const uint64_t run = (pg << 12) - voff;
     *phys = p; *poff = ((e0 & 0xffffffffull) << 12) + in; *contig = run < n ? run : n;
-    if (*contig == n) ADD(vresolve_one, 1); else ADD(vresolve_split, 1);
+    if (*contig == n) TCA(TC_VR_ONE, 1); else TCA(TC_VR_SPLIT, 1);
+    return 1;
+}
+// [3.14 26.11] The whole run around voff that maps onto ONE physical piece: [*lo, *hi) of the virtual pool (page aligned, at most `back` bytes
+// before voff's page and `fwd` after it), voff's place in phys (*poff); *hi_exact = 1 when the run truly ends at *hi (the next page maps elsewhere
+// or the pool ends), 0 when the walk stopped at `fwd`. 1 = mapped, 0 = unmapped / its pool died, -1 = bounds. Counted apart (runs).
+int vkn_vpool_run(const vkn_vpool *v, uint64_t voff, uint64_t back, uint64_t fwd, vkn_pool **phys, uint64_t *poff, uint64_t *lo, uint64_t *hi, int *hi_exact) {
+    if (!v || voff >= v->size) return -1;
+    const uint64_t pg0 = voff >> 12, e0 = entry_at(v, pg0);
+    vkn_pool *p = e0 ? vkn_pool_by_slot((uint32_t)(e0 >> 32)) : NULL;
+    if (!p) return 0;
+    TCA(TC_VR_RUNS, 1);
+    uint64_t a = pg0, bmax = back >> 12, fmax = fwd >> 12;
+    while (a > 0 && pg0 - a < bmax && (e0 & 0xffffffffull) >= pg0 - a + 1 && entry_at(v, a - 1) == e0 - (pg0 - (a - 1))) a--;
+    uint64_t b = pg0 + 1; const uint64_t np = v->npages;
+    while (b < np && b - pg0 - 1 < fmax && entry_at(v, b) == e0 + (b - pg0)) b++;
+    *hi_exact = b >= np || entry_at(v, b) != e0 + (b - pg0);
+    uint64_t end = b << 12; if (end > v->size) end = v->size;
+    *phys = p; *poff = ((e0 & 0xffffffffull) << 12) + (voff & 4095); *lo = a << 12; *hi = end;
     return 1;
 }
 #endif

@@ -7,7 +7,8 @@
 //             (PERF v=1, by context, gpu by pass, top 20, draw by part from the probes); no validator error, no red line of ours;
 //   dump      (in prof3) DM_VK_NATIVE_DUMP=3: the colour targets of present #3 read back through the prologue and written in the old path's
 //             format (<serial>_n0_v<fmt>_<w>x<h>x1[_present].raw + index.txt) once the submit that carried the copies is done;
-//   prof0     the default: no query pool, no timestamp, the PERF line with gpu_ms=-1.
+//   prof0     DM_VK_NATIVE_GPUTIME=0: no query pool, no timestamp, the PERF line with gpu_ms=-1; [3.14] prof0_stamps: the default PROF=0 with
+//             the top / bottom stamps of every recording - the PERF line's gpu_ms and dm_vk_native_gpu_ms (ADPF) measured, no detail / canary.
 // Build + run: dm/host/tests/etr_vkn_test.sh.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -215,8 +216,21 @@ static void run_prof3(void) {
     CHECK(mk_val_errors == 0); CHECK(mk_errors == 0);
     fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
 }
+double dm_vk_native_gpu_ms(void);   // [3.14] hle_etr_vkn_prof.c
+static void run_prof0_stamps(void) {   // [3.14 26.11] the default PROF=0: the top / bottom stamps of every recording (the frame's GPU time for ADPF)
+    unsetenv("DM_VK_NATIVE_PROF"); unsetenv("DM_VK_NATIVE_DUMP"); unsetenv("DM_VK_NATIVE_GPUTIME"); mk_ts_period = 1.0f;   // (the mock's 1 ns ticks)
+    setup(NULL);
+    CHECK(dm_vk_native_gpu_ms() < 0);   // (nothing measured yet)
+    for (int f = 0; f < 6; f++) frame(f, 0);
+    CHECK(etr_vkn_prof_level() == 0);
+    etr_vkn_prof_census();   // (a frame enters the window when its ring entry comes round or the census sees it complete)
+    vkn_mprof_stats s; vkn_mprof_stats_get(&s); CHECK(s.recs == 6 * CTX_N && s.ts_recs > 0 && s.detail_frames == 0 && s.canaries == 0 && s.frames_gpu > 0);
+    fprintf(stderr, "GPUMS %.3f frames %llu ts %llu\n", dm_vk_native_gpu_ms(), (unsigned long long)s.frames_gpu, (unsigned long long)s.ts_recs);
+    CHECK(dm_vk_native_gpu_ms() > 0);
+    CHECK(mk_val_errors == 0 && mk_errors == 0);
+}
 static void run_prof0(void) {
-    unsetenv("DM_VK_NATIVE_PROF"); unsetenv("DM_VK_NATIVE_DUMP");
+    unsetenv("DM_VK_NATIVE_PROF"); unsetenv("DM_VK_NATIVE_DUMP"); setenv("DM_VK_NATIVE_GPUTIME", "0", 1);   // [3.14] =0: no stamps, as before
     setup(NULL);
     const uint64_t qp0 = mk_created[MK_QPOOL];
     for (int f = 0; f < 4; f++) frame(f, 0);
@@ -261,6 +275,9 @@ int main(void) {
     CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     if (count(out, RED) != 3) printf("%s\n", out);
     CHECK(count(out, RED) == 3);   // the frame test's three (nvnPrivate0 of the fake main, FlushTexels, the 2.2 state on the fake main): none of ours
+    CHECK(run(run_prof0_stamps, "run_prof0_stamps", out, sizeof out) == 0);   // [3.14]
+    HAS("[vkn] mprof: DM_VK_NATIVE_PROF=0: frame counters (the 10 s PERF line) + [3.14] the top / bottom stamps"); HAS("[vkn] PERF v=1 path=native level=0 frames=6");
+    CHECK(strstr(out, " gpu_ms=-1.00 ") == NULL && strstr(out, "gpu by pass") == NULL && strstr(out, "by context/10s") == NULL);
     CHECK(run(run_prof0, "run_prof0", out, sizeof out) == 0);
     HAS("[vkn] mprof: DM_VK_NATIVE_PROF=0: frame counters only"); HAS("[vkn] PERF v=1 path=native level=0 frames=4"); HAS(" gpu_ms=-1.00 ");
     CHECK(strstr(out, "gpu by pass") == NULL && strstr(out, "by context/10s") == NULL);

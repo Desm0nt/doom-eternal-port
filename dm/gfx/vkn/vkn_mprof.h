@@ -44,6 +44,8 @@ typedef struct vkn_mprof_cfg {
     uint32_t canary_steps;              // 0 = 4096 (the old path's DM_GFX_GPUBENCH_CANARY default)
     double canary_ref_us;               // 0 = 238 (the canary at 4096 steps on the Mi 14 Ultra at its top clock)
     uint32_t detail_s;                  // seconds between detailed frames (0 = 10 at level 1, 2 at levels 2 / 3)
+    int stamps0;                        // [3.14 26.11] level 0 too: the top / bottom stamps of every recording (26 a frame; the frame's GPU time for
+                                        // ADPF and the PERF line's gpu_ms; no canary, no detailed frame). 0 = level 0 without timestamps (as before)
 } vkn_mprof_cfg;
 int vkn_mprof_init(const vkn_mprof_cfg *cfg);   // install time; one log line. 0 = ok
 int vkn_mprof_level(void);

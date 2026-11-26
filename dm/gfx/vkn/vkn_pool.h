@@ -115,6 +115,7 @@ typedef struct vkn_pool_stats {
     uint64_t flush_calls, flushes, allocs;
     uint64_t placed, placed_live, unplaced, place_refused;   // [pool fix 2] placed pools made / live / mappings taken away at release / placed creations refused
     uint64_t vpools, vmap_calls, vpages_mapped, vpages_unmapped, vpages_live, vmap_refused, vresolve_one, vresolve_split, vresolve_unmapped, vresolve_stale;
+    uint64_t vruns, map_gen;   // [3.14] vkn_vpool_run calls; the lookup map's generation now
 } vkn_pool_stats;
 void vkn_pool_stats_get(vkn_pool_stats *s);
 
@@ -130,6 +131,16 @@ int vkn_vpool_map(vkn_vpool *v, uint64_t voff, const vkn_pool *phys, uint64_t po
 // The piece at voff (n >= 1, voff + n within the pool): 1 = mapped, *phys / *poff = where voff lies, *contig = bytes from voff that are
 // one piece of that pool (<= n); 0 = unmapped (or its pool died: counted as stale), *contig = bytes from voff unmapped; -1 = bounds.
 int vkn_vpool_resolve(const vkn_vpool *v, uint64_t voff, uint64_t n, vkn_pool **phys, uint64_t *poff, uint64_t *contig);
+// [3.14 26.11] The run of pages around voff that maps onto one physical piece (a lookup cache entry): [*lo, *hi) of the pool, at most `back`
+// bytes before voff's page and `fwd` after it; *poff = where voff lies in *phys; *hi_exact = the run really ends at *hi. 1 = mapped, 0 =
+// unmapped (or its pool died), -1 = bounds.
+int vkn_vpool_run(const vkn_vpool *v, uint64_t voff, uint64_t back, uint64_t fwd, vkn_pool **phys, uint64_t *poff, uint64_t *lo, uint64_t *hi, int *hi_exact);
+// [3.14 26.11] The lookup map's generation: bumped by every pool made / released (a snapshot published), page-map change, virtual pool
+// destroyed, and by an owner whose own range table changed (vkn_pool_map_bump). A cached lookup is valid while it is the one it was made under.
+uint64_t vkn_pool_map_gen(void);
+void vkn_pool_map_bump(void);
+// [3.14 26.11] 1 (default): every lookup thread counts itself in its own slot (no shared read-modify-write); 0 = the one global count (bisect)
+void vkn_pool_set_rd_local(int on);
 
 // ---- the GPU self-test of one memory type (vkn_pool_init runs it; tests call it directly). 0 = passed, else *why. ----
 // gpu: 0 CPU only, 1 + the copy / fill through the allocation's own buffer, 2 [2.11] + vkn_pool_alias_test.

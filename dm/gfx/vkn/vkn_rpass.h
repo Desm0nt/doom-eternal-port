@@ -76,6 +76,8 @@ uint64_t vkn_rp_first_set(const vkn_rp_rec *r);
 uint64_t vkn_rp_last_set(const vkn_rp_rec *r);
 // [fast31] the current set's first bound target (colour, else depth); NULL = none (the stale census names what a stale read draws into)
 vkn_img *vkn_rp_target0(const vkn_rp_rec *r);
+// [3.14 26.11] im is a bound target of the current set: 1 a colour target, 2 the depth target, 0 neither (the feedback-loop census of the draws)
+int vkn_rp_is_target(const vkn_rp_rec *r, const vkn_img *im);
 
 // The NVN viewport in Vulkan (the old path's xbg_nvn_viewport: NDC +1 at the top row, negative height, maintenance1 / Vulkan 1.1).
 static inline VkViewport vkn_rp_viewport(float x, float y, float w, float h, float zn, float zf) {

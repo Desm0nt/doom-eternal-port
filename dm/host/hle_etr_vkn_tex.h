@@ -24,6 +24,12 @@ vkn_img *etr_vkn_tex_img(const void *nvn_texture);   // [2.4] our image of an NV
 vkn_img *etr_vkn_tex_img_fmt(const void *nvn_texture, VkFormat *fmt);   // [С4/1 fast30] + the format it renders in (0 = the image's)
 int etr_vkn_tex_frame(uint64_t *caller);
 const char *etr_vkn_tex_hook_name(int k);   // k = frame value - 1
+// [3.14 26.11] The texture epoch: moves with every texture Initialize / Finalize and every registration in the first texture pool (the id ->
+// view table the draws and dispatches read). A draw's cached texture bindings hold while it is the one they were made under. And the
+// per-thread cache of the id -> view answers (on by default; off = every answer under the record lock, as before): hits / misses since start.
+uint64_t etr_vkn_tex_epoch(void);
+void etr_vkn_tex_idc_on(int on);
+void etr_vkn_tex_idc_stats(uint64_t *hit, uint64_t *miss, uint64_t *lock_waits);
 
 // ---- host-test doors ----
 enum { ETR_TEXH_CREATE, ETR_TEXH_UPLOAD, ETR_TEXH_UPLOAD2, ETR_TEXH_STREAM, ETR_TEXH_FLUSHONLY, ETR_TEXH_N };

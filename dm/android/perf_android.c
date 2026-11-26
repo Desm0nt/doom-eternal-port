@@ -63,6 +63,7 @@ double dm_present_period(void);   // gfx/vulkan/nvn_vk.c: this present's pacing 
 __attribute__((weak)) int dm_pin_translator_tid(void);   // vulkan_present.cpp: tid of the nvn-translate thread (0 before its first submit)
 __attribute__((weak)) int dm_record_tid(void);   // vulkan_present.cpp: tid of the dm-record thread (0 unless DM_GFX_RECORD_THREAD=1 started it)
 __attribute__((weak)) double xbg_recent_gpu_ms(void);
+__attribute__((weak)) double dm_vk_native_gpu_ms(void);   // [ETERNAL 3.14] route B's last frame on the GPU (host/hle_etr_vkn_prof.c); < 0 = none
 
 // ---------------- ADPF ----------------
 typedef struct APerformanceHintManager APerformanceHintManager;
@@ -500,7 +501,8 @@ void dm_aperf_present(ANativeWindow *w, float marker_vote) {
         // frames (the level at 2-4 fps) are reported: they are exactly the frames the governor should see.
         const int held = iv <= 0 || iv >= 1000000000 || (iv >= 250000000 && work < iv / 4);
         if (work > 0 && !held) {
-            double gms = xbg_recent_gpu_ms ? xbg_recent_gpu_ms() : -1; int rc;
+            double gms = dm_vk_native_gpu_ms ? dm_vk_native_gpu_ms() : -1; int rc;   // [ETERNAL 3.14] DM_VK_NATIVE=1: our profiler's frame (the translator's is not running)
+            if (!(gms > 0)) gms = xbg_recent_gpu_ms ? xbg_recent_gpu_ms() : -1;
             if (g_wd && gms > 0) {
                 int64_t g = (int64_t)(gms * 1e6);
                 H.wd_start(g_wd, prev_t); H.wd_total(g_wd, work > g ? work : g); H.wd_cpu(g_wd, work); H.wd_gpu(g_wd, g);

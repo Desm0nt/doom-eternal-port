@@ -68,6 +68,7 @@
 #include "hle_etr_vkn_view.h"      // [С4/1 fast28] heap views: 3D for a 3D image, RGBX alpha; the registered view of an id
 #include "hle_etr_vkn_fault.h"     // [С4/1 fast28] DM_VK_NATIVE_FAULTCHECK bit 1: a finalized texture leaves the heap
 #include "hle_etr_vkn_alias.h"     // [С4/1 fast30] textures over the same storage
+#include "../gfx/vkn/vkn_tcnt.h"      // [3.14] per-thread counters (the id-view cache)
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -631,16 +632,43 @@ int etr_vkn_tex_id_view_desc(uint32_t id, VkImageView *view, VkImageUsageFlags *
     int have = 0; const int r = id_view(id, view, usage, gen, img, reg, &have);
     return r && have ? 2 : r;
 }
+// [3.14 26.11] The answers of id_view per thread, without g_tmu (С5: every texture of every draw took the global lock): an answer holds while
+// the id's registration (g_idv[id].gen) and the texture records (g_tr_gen: every Initialize / Finalize) are those it was made under. Only
+// answers with a view are kept, and with the description only when it was there (a registration still writing it is asked again).
+// Counters (per thread): [0] answers from the cache, [1] asked under the lock, [2] of those, waits for the lock (it was held).
+// DM_VK_NATIVE_DRAWFAST=0: off (every call locks, as before).
+enum { IDC_N = 1024 };
+typedef struct { uint32_t id; uint8_t have_reg; uint64_t g, trg; VkImageView v; VkImageUsageFlags u; vkn_img *img; vkn_view_desc reg; } idc_ent;
+static __thread idc_ent *t_idc; static int g_idc_on = 1;
+static vkn_tc_reg g_idc_tc = VKN_TC_REG_INIT; static __thread uint64_t *t_idc_tc;   // [0] hits, [1] misses (per thread: vkn_tcnt.h)
+void etr_vkn_tex_idc_on(int on) { __atomic_store_n(&g_idc_on, on, __ATOMIC_RELAXED); }
+void etr_vkn_tex_idc_stats(uint64_t *hit, uint64_t *miss, uint64_t *waits) { *hit = vkn_tc_sum(&g_idc_tc, 0); *miss = vkn_tc_sum(&g_idc_tc, 1); *waits = vkn_tc_sum(&g_idc_tc, 2); }
+uint64_t etr_vkn_tex_epoch(void) { return atomic_load_explicit(&g_tr_gen, memory_order_acquire) + atomic_load_explicit(&g_idv_gen, memory_order_acquire); }
 static int id_view(uint32_t id, VkImageView *view, VkImageUsageFlags *usage, uint64_t *gen, vkn_img **img, vkn_view_desc *reg, int *have_reg) {
     if (!g_idv || id >= IDV_N) return 0;
     const uint64_t g = atomic_load_explicit(&g_idv[id].gen, memory_order_acquire); if (!g) return 0;
+    const uint64_t trg = atomic_load_explicit(&g_tr_gen, memory_order_acquire);   // [3.14] (before the record is read: a later change moves it)
+    idc_ent *ce = NULL;
+    if (__atomic_load_n(&g_idc_on, __ATOMIC_RELAXED) && (t_idc || (t_idc = calloc(IDC_N, sizeof *t_idc)))) {
+        ce = &t_idc[id % IDC_N];
+        if (ce->v && ce->id == id && ce->g == g && ce->trg == trg && (!reg || ce->have_reg)) {
+            *view = ce->v; *usage = ce->u; *gen = g; *img = ce->img; if (reg) { *reg = ce->reg; *have_reg = 1; }
+            vkn_tc_add(&g_idc_tc, &t_idc_tc, 0, 1);
+            return 1;
+        }
+        vkn_tc_add(&g_idc_tc, &t_idc_tc, 1, 1);
+    }
     *view = atomic_load_explicit(&g_idv[id].view, memory_order_relaxed); *usage = atomic_load_explicit(&g_idv[id].usage, memory_order_relaxed); *gen = g; *img = atomic_load_explicit(&g_idv[id].img, memory_order_relaxed);
     // the texture must still be the one registered (a finalized one's image and views go after the grace): its record, this image
     const void *o = atomic_load_explicit(&g_idv[id].obj, memory_order_relaxed); const uint64_t sr = atomic_load_explicit(&g_idv[id].serial, memory_order_relaxed);
-    pthread_mutex_lock(&g_tmu); const int i = o ? tr_find(o) : -1; const int alive = i >= 0 && g_tr[i].img == *img && g_tr[i].serial == sr; if (alive) g_tr[i].used_draw = 1;   // [2.12] used_draw
+    if (pthread_mutex_trylock(&g_tmu)) { vkn_tc_add(&g_idc_tc, &t_idc_tc, 2, 1); pthread_mutex_lock(&g_tmu); }   // [3.14] (a wait on the record lock: counted)
+    const int i = o ? tr_find(o) : -1; const int alive = i >= 0 && g_tr[i].img == *img && g_tr[i].serial == sr; if (alive) g_tr[i].used_draw = 1;   // [2.12] used_draw
     if (alive && reg && g_idvd && g_idvd[id].v == *view && *view) { *reg = g_idvd[id].d; *have_reg = 1; }   // [С4/1 fast28]
     pthread_mutex_unlock(&g_tmu);
     if (!alive) { *img = NULL; *view = VK_NULL_HANDLE; return 0; }
+    if (ce && *view && (!reg || *have_reg)) {   // [3.14]
+        ce->id = id; ce->g = g; ce->trg = trg; ce->v = *view; ce->u = *usage; ce->img = *img; ce->have_reg = (uint8_t)(reg && *have_reg); if (reg) ce->reg = *reg;
+    }
     return *view != VK_NULL_HANDLE;
 }
 void *etr_vkn_tex_heap_any(void);

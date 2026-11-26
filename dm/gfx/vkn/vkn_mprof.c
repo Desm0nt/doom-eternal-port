@@ -53,7 +53,7 @@ typedef struct epoch {
 typedef struct fent { uint64_t tag, top, bot, busy, canary; uint32_t n, cls; } fent;   // [3.5 26.11] cls: the classes (vkn_mprof_rec_tag) of its recordings, a bit each
 
 static struct {
-    int level; uint32_t nctx; char names[VKN_MP_CTX][32]; uint64_t (*pass_key)(uint32_t);
+    int level, stamps0; uint32_t nctx; char names[VKN_MP_CTX][32]; uint64_t (*pass_key)(uint32_t);
     int ts_tried, ts_ok; VkDevice dev; VkQueryPool qp; double period_ns; uint64_t mask;
     uint64_t detail_ns; _Atomic uint64_t next_detail_ns, epoch;
     pthread_mutex_t mu;
@@ -131,7 +131,7 @@ void vkn_mprof_pass_mb(const vkn_mprof_pass *p, double *load_mb, double *store_m
 int vkn_mprof_init(const vkn_mprof_cfg *cfg) {
     if (!cfg || !cfg->nctx || cfg->nctx > VKN_MP_CTX) { vkn_logf(RED "mprof: %u contexts: not 1..%d, no measurement", cfg ? cfg->nctx : 0, VKN_MP_CTX); return -1; }
     if (!g_c) { g_c = calloc(VKN_MP_CTX, sizeof *g_c); if (!g_c) { vkn_logf(RED "mprof: out of memory"); return -1; } }
-    g.level = cfg->level < 0 ? 0 : cfg->level > 3 ? 3 : cfg->level; g.nctx = cfg->nctx; g.pass_key = cfg->pass_key;
+    g.level = cfg->level < 0 ? 0 : cfg->level > 3 ? 3 : cfg->level; g.nctx = cfg->nctx; g.pass_key = cfg->pass_key; g.stamps0 = cfg->stamps0 != 0;
     for (uint32_t i = 0; i < g.nctx; i++) snprintf(g.names[i], sizeof g.names[i], "%s", cfg->ctx_names && cfg->ctx_names[i] ? cfg->ctx_names[i] : "ctx");
     if (!cfg->ctx_names) for (uint32_t i = 0; i < g.nctx; i++) snprintf(g.names[i], sizeof g.names[i], "ctx%u", i);
     g.steps = cfg->canary_steps ? cfg->canary_steps : 4096;
@@ -148,6 +148,8 @@ int vkn_mprof_init(const vkn_mprof_cfg *cfg) {
                  "the old path's canary (%u steps, ref %.0f us = its top clock) every 10 s%s; up to %d segments a recording",
                  g.level, (unsigned long long)(g.detail_ns / 1000000000ull), g.steps, g.ref_us,
                  g.level >= 3 ? "; draw parts on 1 of 64 draws (the timer read subtracted), top 20 by ms since start" : "", MAXSEG);
+    else if (g.stamps0) vkn_logf("mprof: DM_VK_NATIVE_PROF=0: frame counters (the 10 s PERF line) + [3.14] the top / bottom stamps of every recording (the frame's GPU time: "
+                                 "gpu_ms, ADPF); no canary, no detailed frame");
     else vkn_logf("mprof: DM_VK_NATIVE_PROF=0: frame counters only (the 10 s PERF line); no timestamps");
     if (g.level >= 3) vkn_logf("mprof: timer read %.0f ns", g.timer_ns);
     return 0;
@@ -316,8 +318,16 @@ void vkn_mprof_rec_begin_(uint32_t ctx, uint32_t slot, VkCommandBuffer cb, uint6
     c->rec = 1; c->cb = cb; c->slot = slot; c->frame = frame; c->t0 = now();
     c->passes = c->disp = 0; c->pass_open = c->in_group = c->canary = 0; c->detail = 0; c->ts = 0;
     c->draws0 = vkn_mprof_h[ctx].draws;
-    if (g.level < 1 || !ts_ready()) return;
+    if ((g.level < 1 && !g.stamps0) || !ts_ready()) return;
     harvest(ctx, slot);
+    if (g.level < 1) {   // [3.14] level 0 with stamps: the two of the recording, nothing else
+        slotrec *s0 = &c->sl[slot];
+        s0->nseg = s0->over = 0; s0->detail = 0; s0->canary = 0; s0->frame = frame; s0->epoch = 0; s0->tag = 0;
+        vkCmdResetQueryPool(cb, g.qp, qbase(ctx, slot), 4);
+        stamp(c, cb, ctx, 0);
+        c->ts = 1;
+        return;
+    }
     // a detailed frame: the first context to begin after the interval starts a new epoch; every context's first recording after it is detailed
     uint64_t nd = atomic_load_explicit(&g.next_detail_ns, RLX); const uint64_t t = c->t0;
     if (t >= nd && atomic_compare_exchange_strong(&g.next_detail_ns, &nd, t + g.detail_ns)) { atomic_fetch_add(&g.epoch, 1); atomic_store_explicit(&g.canary_want, 1, RLX); atomic_fetch_add_explicit(&c_detail, 1, RLX); }
