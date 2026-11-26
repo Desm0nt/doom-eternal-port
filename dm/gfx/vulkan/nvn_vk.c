@@ -33,9 +33,31 @@ static uint64_t g_cnt_report[32],g_cnt_reset[32];
 int xbg_evguard_fault(void *addr,int is_write,void *uc);   // xbg_game.cpp: diagnostic marker gfx-event-guard
 static int vk_wtrack_fault(void *addr,int is_write,void *uc){(void)is_write;(void)uc;return xbg_wtrack_fault(addr);}
 static uint64_t vk_now_ns(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return (uint64_t)t.tv_sec*1000000000ull+t.tv_nsec;}
+// [ETERNAL route B 3.4] DM_VK_NATIVE=1 + DM_VK_NATIVE_NONVN bit 4 (host/hle_etr_vkn_nonvn.c sets dm_vk_nonvn_noinit in route B's boot, before
+// the presenter makes the device): the device is the presenter's (as always) and route B takes it through dm_vk_handles; the translator is NOT
+// initialised - no xbg_game_initialize (its threads, warm-up, texture streaming, controls, sparse probe), no write-tracking / event-guard fault
+// hooks, no sampler setters. The adapter then runs as the null backend (DM_VK_NULL's rules: CPU side effects of a submit applied, fences
+// retire at once), and every door below that would reach the translator counts its calls (dm_vk_xlat_calls: route B's census names each
+// one red). Nothing changes at DM_VK_NATIVE=0 / 2 (the flag is never set there).
+int dm_vk_nonvn_noinit;
+static int g_nonvn;
+enum{XC_POOL_ADD,XC_POOL_DEL,XC_EVENT_READ,XC_SUB,XC_SUB_DIRECT,XC_FENCE,XC_WAIT,XC_FINISH,XC_REG_TEX,XC_REG_SAMP,XC_PROG_REL,XC_TEX_REL,XC_READ_TEXELS,XC_PRESENT,XC_FRAME,XC_STATS,XC_RECORD,XC_N};
+static const char *const k_xc[XC_N]={"mtl_pool_add","mtl_pool_del","mtl_event_read","submit (mtl_sub_begin / commit)","submit side effects (copies, events, counters)","mtl_last_fence",
+    "mtl_wait","mtl_finish / mtl_drain","mtl_reg_tex","mtl_reg_samp","mtl_prog_release","mtl_tex_release","mtl_read_texels","mtl_present","mtl_set_frame","statistics read by the HLE frame log (zeros, nothing of the translator runs)","xbg_record_command"};
+static _Atomic uint64_t g_xc[XC_N];
+static void xc_note(int k){if(!atomic_fetch_add(&g_xc[k],1)&&k!=XC_STATS)VLOG("\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91" "DM_VK_NATIVE_NONVN: %s reached the translator's door (not initialised: a counted no-op)",k_xc[k]);}
+#define XC(k) do{if(g_nonvn)xc_note(XC_##k);}while(0)
+// The calls into the translator's doors since start: total; out gets "name N, ..." of the non-zero ones (NULL / 0: none)
+uint64_t dm_vk_xlat_calls(char *out,size_t n);
+uint64_t dm_vk_xlat_calls(char *out,size_t n){uint64_t t=0;size_t o=0;if(out&&n)out[0]=0;for(int k=0;k<XC_N;k++){const uint64_t c=atomic_load(&g_xc[k]);if(k!=XC_STATS)t+=c;if(c&&out&&o+64<n)o+=(size_t)snprintf(out+o,n-o,"%s%s %llu",o?", ":"",k_xc[k],(unsigned long long)c);}return t;}   // (statistics reads are answered with zeros: listed, not counted as calls)
+int dm_vk_xlat_off(void);
+int dm_vk_xlat_off(void){return g_nonvn;}
 int dm_vk_initialize(const dm_vk_config *config,char *error,size_t bytes){
     if(!config||config->size!=sizeof(*config)||!config->game.present){if(error&&bytes)snprintf(error,bytes,"Invalid Android Vulkan config/present callback");return -1;}
     if(g_ready){if(error&&bytes)snprintf(error,bytes,"Vulkan adapter already initialized");return -1;}
+    if(dm_vk_nonvn_noinit){g_config=*config;g_ready=g_null=g_nonvn=1;
+        VLOG("DM_VK_NATIVE=1, DM_VK_NATIVE_NONVN: the translator is NOT initialised (xbg_game_initialize not called: no translator threads, warm-up, texture streaming, sparse probe; no write-tracking / event-guard fault hooks; no sampler setters); route B takes the presenter's device; a call that still reaches the translator's doors is a counted no-op");
+        return 0;}
     int r=xbg_game_initialize(&config->game,error,bytes);if(r)return r;
     // 写跟踪的存储快照（xbg_game.cpp wtrack，gfx-wtrack 开启）：缺页与宿主写客体内存都走 crash.c 的钩子，引擎不另装信号处理
     // Write-tracked storage snapshots (xbg_game.cpp wtrack, opt-in gfx-wtrack): faults and host writes into guest memory go through crash.c's hooks; the engine installs no handler of its own
@@ -83,8 +105,8 @@ static void pool_ev_note(unsigned long long gen,uint64_t lo,uint64_t hi){pool_ev
 int mtl_pool_events(unsigned long long since,uint64_t *lo,uint64_t *hi,int cap,unsigned long long *now){pthread_mutex_lock(&g_pool_mu);unsigned long long g=atomic_load(&g_pool_gen);*now=g;int n=-1;
     if(since<=g&&g-since<=1024&&g-since<=(unsigned long long)cap){n=0;for(unsigned long long i=since+1;i<=g;i++){const pool_ev *e=&g_pool_ev[i&1023];if(e->gen!=i){n=-1;break;}lo[n]=e->lo;hi[n]=e->hi;n++;}}
     pthread_mutex_unlock(&g_pool_mu);return n;}
-void mtl_pool_add(const void *mem,uint64_t size){mtl_init();if(!mem||!size||size>UINTPTR_MAX-(uintptr_t)mem)die("Invalid GPU pool");pthread_mutex_lock(&g_pool_mu);if(g_npool==4096)die("Too many GPU pools");g_pools[g_npool++]=(pool_range){(uintptr_t)mem,size};pool_ev_note(atomic_fetch_add(&g_pool_gen,1)+1,(uintptr_t)mem,(uintptr_t)mem+size);pthread_mutex_unlock(&g_pool_mu);if(!g_null)xbg_legacy_pool_add((void*)mem,size);}
-void mtl_pool_del(const void *mem){if(!g_null)xbg_legacy_pool_del((void*)mem);pthread_mutex_lock(&g_pool_mu);uint64_t dsz=1;for(int i=0;i<g_npool;i++)if(g_pools[i].lo==(uintptr_t)mem){dsz=g_pools[i].size;g_pools[i]=g_pools[--g_npool];break;}pool_ev_note(atomic_fetch_add(&g_pool_gen,1)+1,(uintptr_t)mem,(uintptr_t)mem+dsz);pthread_mutex_unlock(&g_pool_mu);}
+void mtl_pool_add(const void *mem,uint64_t size){mtl_init();XC(POOL_ADD);if(!mem||!size||size>UINTPTR_MAX-(uintptr_t)mem)die("Invalid GPU pool");pthread_mutex_lock(&g_pool_mu);if(g_npool==4096)die("Too many GPU pools");g_pools[g_npool++]=(pool_range){(uintptr_t)mem,size};pool_ev_note(atomic_fetch_add(&g_pool_gen,1)+1,(uintptr_t)mem,(uintptr_t)mem+size);pthread_mutex_unlock(&g_pool_mu);if(!g_null)xbg_legacy_pool_add((void*)mem,size);}
+void mtl_pool_del(const void *mem){XC(POOL_DEL);if(!g_null)xbg_legacy_pool_del((void*)mem);pthread_mutex_lock(&g_pool_mu);uint64_t dsz=1;for(int i=0;i<g_npool;i++)if(g_pools[i].lo==(uintptr_t)mem){dsz=g_pools[i].size;g_pools[i]=g_pools[--g_npool];break;}pool_ev_note(atomic_fetch_add(&g_pool_gen,1)+1,(uintptr_t)mem,(uintptr_t)mem+dsz);pthread_mutex_unlock(&g_pool_mu);}
 // [ETERNAL] DM_GFX_FAST_LOOKUPS: the live pools as one snapshot (lo,size pairs) with the generation it belongs to, taken under the lock
 // (mtl_pool_gen is bumped under it too), so the engine can answer "is this range in a live pool" from a sorted copy instead of a mutex +
 // linear scan per query. Returns the pool count, or -1 when cap is too small.
@@ -98,28 +120,28 @@ void mtl_addr_near(uint64_t addr,uint64_t *lo,uint64_t *size){*lo=0;*size=0;pthr
 int mtl_addr_range(uint64_t addr,uint64_t len,uint64_t *lo,uint64_t *hi){int ok=0;pthread_mutex_lock(&g_pool_mu);for(int i=0;i<g_npool;i++){pool_range p=g_pools[i];if(addr>=p.lo&&addr-p.lo<=p.size&&len<=p.size-(addr-p.lo)){*lo=p.lo;*hi=p.lo+p.size;ok=1;break;}}pthread_mutex_unlock(&g_pool_mu);return ok;}
 int mtl_addr(uint64_t addr,uint64_t len,void **buf,uint64_t *off){int ok=0;*buf=NULL;*off=0;pthread_mutex_lock(&g_pool_mu);for(int i=0;i<g_npool;i++){pool_range p=g_pools[i];if(addr>=p.lo&&addr-p.lo<=p.size&&len<=p.size-(addr-p.lo)){*buf=(void*)p.lo;*off=addr-p.lo;ok=1;break;}}pthread_mutex_unlock(&g_pool_mu);return ok;}
 static void append_handle(uint64_t h){if(!g_in_sub)die("NVN command outside submit");if(g_nhandles==g_cap){g_cap=g_cap?g_cap*2:64;g_handles=realloc(g_handles,g_cap*sizeof(*g_handles));if(!g_handles)die("Submit allocation");}g_handles[g_nhandles++]=h;}
-static void direct(uint32_t op,const void *payload,size_t bytes){size_t total=(8+bytes+7)&~(size_t)7;direct_record *r=calloc(1,sizeof(*r)+total+8);if(!r)die("Direct record allocation");r->size=total+8;r->next=g_direct;g_direct=r;op_hdr h={op,(uint32_t)total},end={OP_END,8};memcpy(r->data,&h,8);memcpy(r->data+8,payload,bytes);memcpy(r->data+total,&end,8);if(!g_null)xbg_legacy_pool_add(r->data,r->size);append_handle((uintptr_t)r->data);}
-void mtl_sub_begin(void){mtl_init();if(g_in_sub)die("NVN submit reentry");g_in_sub=1;g_nhandles=0;}
+static void direct(uint32_t op,const void *payload,size_t bytes){XC(SUB_DIRECT);size_t total=(8+bytes+7)&~(size_t)7;direct_record *r=calloc(1,sizeof(*r)+total+8);if(!r)die("Direct record allocation");r->size=total+8;r->next=g_direct;g_direct=r;op_hdr h={op,(uint32_t)total},end={OP_END,8};memcpy(r->data,&h,8);memcpy(r->data+8,payload,bytes);memcpy(r->data+total,&end,8);if(!g_null)xbg_legacy_pool_add(r->data,r->size);append_handle((uintptr_t)r->data);}
+void mtl_sub_begin(void){mtl_init();XC(SUB);if(g_in_sub)die("NVN submit reentry");g_in_sub=1;g_nhandles=0;}
 void mtl_exec(const uint8_t *p){append_handle((uintptr_t)p);}
 void mtl_exec_rest(const uint64_t *h,int n){(void)h;(void)n;}
 void mtl_sub_index(const uint64_t *h,int n){(void)h;(void)n;}
 void mtl_sub_copy(uint64_t src,uint64_t dst,uint64_t n){uint64_t p[]={src,dst,n};direct(OP_COPY_B2B,p,sizeof(p));}
 // nvnEventGetValue 之前：延后发布的事件先落到内存（xbg_game.cpp gfx-defer-events） | before nvnEventGetValue: a deferred event is published first (xbg_game.cpp gfx-defer-events)
-void mtl_event_read(const volatile uint32_t *val){if(!g_null)xbg_game_event_read((const void*)val);}
+void mtl_event_read(const volatile uint32_t *val){XC(EVENT_READ);if(!g_null)xbg_game_event_read((const void*)val);}
 void mtl_sub_event(volatile uint32_t *val,uint32_t mode,uint32_t v){struct{uint64_t a;uint32_t m,v;}p={(uintptr_t)val,mode,v};direct(OP_SIGNAL_EVENT,&p,sizeof(p));}
 void mtl_sub_counter(uint64_t addr,uint32_t type){uint64_t p[]={type,addr};direct(OP_REPORT_COUNTER,p,sizeof(p));g_cnt_report[type&31]++;}
 uint64_t mtl_sub_commit(void){if(!g_in_sub)die("NVN commit without begin");uint64_t f;if(g_null){for(size_t i=0;i<g_nhandles;i++)null_exec((const uint8_t*)(uintptr_t)g_handles[i],0);f=++g_null_fence;}else{xbg_submit((int)g_nhandles,g_handles);f=xbg_legacy_last_fence();}while(g_direct){direct_record *r=g_direct;g_direct=r->next;if(!g_null)xbg_legacy_pool_del(r->data);free(r);}g_in_sub=0;g_nhandles=0;return f;}
-uint64_t mtl_last_fence(void){return g_null?g_null_fence:xbg_legacy_last_fence();}
-int mtl_wait(uint64_t fence,uint64_t timeout){return g_null?1:xbg_legacy_wait(fence,timeout);}
-void mtl_finish(void){if(!g_null)xbg_legacy_finish();}
-void mtl_drain(void){if(!g_null)xbg_legacy_finish();}
-void mtl_reg_tex(int id,const tex_t *t,const view_t *v){if(g_null)return;xbg_legacy_register_texture(id,t,v);}
-void mtl_reg_samp(int id,const samp_par *s){if(g_null)return;xbg_legacy_register_sampler(id,s);}
+uint64_t mtl_last_fence(void){XC(FENCE);return g_null?g_null_fence:xbg_legacy_last_fence();}
+int mtl_wait(uint64_t fence,uint64_t timeout){XC(WAIT);return g_null?1:xbg_legacy_wait(fence,timeout);}
+void mtl_finish(void){XC(FINISH);if(!g_null)xbg_legacy_finish();}
+void mtl_drain(void){XC(FINISH);if(!g_null)xbg_legacy_finish();}
+void mtl_reg_tex(int id,const tex_t *t,const view_t *v){XC(REG_TEX);if(g_null)return;xbg_legacy_register_texture(id,t,v);}
+void mtl_reg_samp(int id,const samp_par *s){XC(REG_SAMP);if(g_null)return;xbg_legacy_register_sampler(id,s);}
 void mtl_set_tex_pool_n(int n){(void)n;}
-void mtl_prog_release(prog_t *p){if(g_null)return;xbg_legacy_prog_release(p);}
-void mtl_tex_release(tex_t *t){if(g_null)return;xbg_legacy_tex_release(t);}
+void mtl_prog_release(prog_t *p){XC(PROG_REL);if(g_null)return;xbg_legacy_prog_release(p);}
+void mtl_tex_release(tex_t *t){XC(TEX_REL);if(g_null)return;xbg_legacy_tex_release(t);}
 void mtl_xv_window_tex(uint64_t serial){(void)serial;}
-void mtl_read_texels(const tex_t *t,unsigned level,unsigned layer,const NVNcopyRegion *r,uint8_t *dst,size_t row,size_t img){if(g_null)return;xbg_legacy_read_texels(t,level,layer,r,dst,row,img);}
+void mtl_read_texels(const tex_t *t,unsigned level,unsigned layer,const NVNcopyRegion *r,uint8_t *dst,size_t row,size_t img){XC(READ_TEXELS);if(g_null)return;xbg_legacy_read_texels(t,level,layer,r,dst,row,img);}
 // 上屏时刻：Vulkan 没有 Metal 的 presentedTime 回调，用出图排队完成时的 CPU 时刻（单调钟，秒）代替；稳态下相邻两次之差就是帧间隔。
 // HLE 的掉帧统计与动态 3D 比例（hle_oe.c，与 iOS 同规则）靠它；原先恒为 0（无读数），安卓上动态比例从不判。
 // Present times: Vulkan has no presentedTime callback like Metal, so the CPU time (monotonic clock, seconds) when the present was queued stands in;
@@ -131,7 +153,7 @@ double dm_present_period(void){return g_present_period;}
 // [ETERNAL route B pace 26.11] DM_VK_NATIVE=1 presents without mtl_present (host/hle_etr_vkn_pace.c sets the period of each paced present:
 // the platform present's desired display time, DM_FRAME_PACING, and the ADPF target read it)
 void dm_present_period_set(double period){g_present_period=period;}
-uint64_t mtl_present(const tex_t *t,double period,const int crop[4]){if(g_null){(void)t;(void)crop;g_present_period=period;return ++g_present_n;}g_present_period=period;win_t window={0};window.interval=period>0?1:0;if(crop)memcpy(window.crop,crop,sizeof(window.crop));xbg_present_texture(&window,t);uint64_t n=++g_present_n;
+uint64_t mtl_present(const tex_t *t,double period,const int crop[4]){XC(PRESENT);if(g_null){(void)t;(void)crop;g_present_period=period;return ++g_present_n;}g_present_period=period;win_t window={0};window.interval=period>0?1:0;if(crop)memcpy(window.crop,crop,sizeof(window.crop));xbg_present_texture(&window,t);uint64_t n=++g_present_n;
     struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);g_present_at[n%1024]=(double)ts.tv_sec+ts.tv_nsec*1e-9;return n;}
 void mtl_present_wait(uint64_t ticket){if(ticket>g_present_n)die("Unknown present ticket");}
 void mtl_present_flush(void){mtl_drain();}
@@ -147,38 +169,38 @@ int mtl_fps_target(void){return dm_fps_setting()==30?30:60;}
 int mtl_link_active(void){return 0;}
 int mtl_link_wait_tick(uint64_t timeout){(void)timeout;return 0;}
 int mtl_warm_wait(int timeout){(void)timeout;return 0;}
-void xbg_record_command(cmd_t *c,const void *record,uint32_t bytes){if(!c||!c->recording||bytes<8||(bytes&7))die("Invalid cloned record");for(int tries=0;!c->cur||c->cur+bytes+24>c->end;tries++){if(!c->cb||tries==2)die("Command memory exhausted");xbg_invoke_command_callback(c,bytes+24);}memcpy(c->cur,record,bytes);c->cur+=bytes;}
+void xbg_record_command(cmd_t *c,const void *record,uint32_t bytes){XC(RECORD);if(!c||!c->recording||bytes<8||(bytes&7))die("Invalid cloned record");for(int tries=0;!c->cur||c->cur+bytes+24>c->end;tries++){if(!c->cb||tries==2)die("Command memory exhausted");xbg_invoke_command_callback(c,bytes+24);}memcpy(c->cur,record,bytes);c->cur+=bytes;}
 // ---------- 计时与统计（无图形时全 0） ----------
 // ---------- Timing and statistics (all 0 without graphics) ----------
 static _Atomic uint64_t g_cur_frame;
-void mtl_set_frame(uint64_t f) { atomic_store(&g_cur_frame, f); if (!g_null) xbg_game_set_frame(f); }
+void mtl_set_frame(uint64_t f) { XC(FRAME); atomic_store(&g_cur_frame, f); if (!g_null) xbg_game_set_frame(f); }
 void mtl_ub_present(double iv) { (void)iv; }
 // 长帧日志（hle_nvn.c）的 GPU、新建管线、着色器载入与贴图上传几项取自引擎的读数（xbg_game_frame_counters）；GPU 时刻跨度没有读数。
 // The long-frame log's (hle_nvn.c) GPU, new-pipeline, shader-load and texture-upload items come from the engine's readings
 // (xbg_game_frame_counters); there is no reading for GPU time spans.
-double mtl_gpu_ms(uint64_t f) { return xbg_game_gpu_ms(f); }
+double mtl_gpu_ms(uint64_t f) { if (g_nonvn) { XC(STATS); return -1; } return xbg_game_gpu_ms(f); }
 int mtl_gpu_span(uint64_t f, uint64_t *t0, uint64_t *t1) { (void)f; *t0 = *t1 = 0; return 0; }
-void mtl_stats(uint64_t *passes, uint64_t *draws) { *passes = 0; xbg_game_stats s; xbg_game_get_stats(&s); *draws = s.draws; }
+void mtl_stats(uint64_t *passes, uint64_t *draws) { *passes = 0; if (g_nonvn) { XC(STATS); *draws = 0; return; } xbg_game_stats s; xbg_game_get_stats(&s); *draws = s.draws; }
 void mtl_args_stats(uint64_t *enc, uint64_t *reuse) { *enc = *reuse = 0; }
 void mtl_use_stats(uint64_t *call, uint64_t *skip) { *call = *skip = 0; }
 uint64_t mtl_ds_omit(void) { return 0; }
 void mtl_bw(uint64_t *load, uint64_t *store, uint64_t *full) { *load = *store = *full = 0; }
 uint64_t mtl_udc_saved_bytes(void) { return 0; }
 uint64_t mtl_drawable_ns_take(void) { return 0; }
-void mtl_pkg_stats(uint64_t *uploads, uint64_t *reuploads) { xbg_frame_counters c; xbg_game_frame_counters(&c); *uploads = c.uploads; *reuploads = c.reuploads; }
+void mtl_pkg_stats(uint64_t *uploads, uint64_t *reuploads) { if (g_nonvn) { XC(STATS); *uploads = *reuploads = 0; return; } xbg_frame_counters c; xbg_game_frame_counters(&c); *uploads = c.uploads; *reuploads = c.reuploads; }
 uint64_t mtl_pkg_miss(void) { return 0; }
-uint64_t mtl_upload_ns_take(void) { static _Atomic uint64_t taken; xbg_frame_counters c; xbg_game_frame_counters(&c); return c.upload_ns - atomic_exchange(&taken, c.upload_ns); }
+uint64_t mtl_upload_ns_take(void) { static _Atomic uint64_t taken; if (g_nonvn) { XC(STATS); return 0; } xbg_frame_counters c; xbg_game_frame_counters(&c); return c.upload_ns - atomic_exchange(&taken, c.upload_ns); }
 uint64_t mtl_upload_gpu_ns_take(void) { return 0; }
-uint64_t mtl_upload_bytes(void) { xbg_frame_counters c; xbg_game_frame_counters(&c); return c.upload_bytes; }
-void mtl_create_stats(uint64_t *lib, uint64_t *pso) { xbg_frame_counters c; xbg_game_frame_counters(&c); *lib = c.shader_loads; *pso = c.pipelines; }
-void mtl_create_ns(uint64_t *lib_ns, uint64_t *pso_ns) { xbg_frame_counters c; xbg_game_frame_counters(&c); *lib_ns = c.shader_load_ns; *pso_ns = c.pipeline_ns; }
+uint64_t mtl_upload_bytes(void) { if (g_nonvn) { XC(STATS); return 0; } xbg_frame_counters c; xbg_game_frame_counters(&c); return c.upload_bytes; }
+void mtl_create_stats(uint64_t *lib, uint64_t *pso) { if (g_nonvn) { XC(STATS); *lib = *pso = 0; return; } xbg_frame_counters c; xbg_game_frame_counters(&c); *lib = c.shader_loads; *pso = c.pipelines; }
+void mtl_create_ns(uint64_t *lib_ns, uint64_t *pso_ns) { if (g_nonvn) { XC(STATS); *lib_ns = *pso_ns = 0; return; } xbg_frame_counters c; xbg_game_frame_counters(&c); *lib_ns = c.shader_load_ns; *pso_ns = c.pipeline_ns; }
 void mtl_alloc_stats(uint64_t *waits, uint64_t *grown, int *n) { *waits = *grown = 0; *n = 0; }
 void mtl_counter_stats(uint64_t rep[32], uint64_t rst[32]) { memcpy(rep, g_cnt_report, sizeof g_cnt_report); memcpy(rst, g_cnt_reset, sizeof g_cnt_reset); }
 void mtl_mem_stat(unsigned long long frame, unsigned long long rss_mb, int heap_ok, unsigned long long heap_mb, unsigned long long heap_free_mb, unsigned long long heap_maxblk_kb) {
     (void)frame; (void)rss_mb; (void)heap_ok; (void)heap_mb; (void)heap_free_mb; (void)heap_maxblk_kb;
 }
 void mtl_res_snapshot(mtl_res_count *out) { memset(out, 0, sizeof *out); out->pools = (uint32_t)g_npool; }
-void mtl_res_counts(uint32_t tick, const char *why) { xbg_game_stats s; xbg_game_get_stats(&s); VLOG("资源 拍 %u（%s）：内存池 %d，绘制 %llu，派发 %llu", tick, why, g_npool, (unsigned long long)s.draws, (unsigned long long)s.dispatches); }
+void mtl_res_counts(uint32_t tick, const char *why) { if (g_nonvn) { XC(STATS); return; } xbg_game_stats s; xbg_game_get_stats(&s); VLOG("资源 拍 %u（%s）：内存池 %d，绘制 %llu，派发 %llu", tick, why, g_npool, (unsigned long long)s.draws, (unsigned long long)s.dispatches); }
 void mtl_ui_ghost(int on, float px, float py, const float grid[4], float cx, float cy) { (void)on; (void)px; (void)py; (void)grid; (void)cx; (void)cy; }
 int mtl_ui_ghost_rect(float r[4]) { (void)r; return 0; }
 int dm_nvn_ruler_truth(void) { return 0; }
