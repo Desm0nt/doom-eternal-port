@@ -73,6 +73,8 @@ int vkn_img_bind(vkn_img *im);
 // The view (cached on the image; at most VKN_IMG_VIEWS different ones). VK_NULL_HANDLE = unbound image or refused.
 enum { VKN_IMG_VIEWS = 32 };   // [С4/1 fast30] 32 (was 16): images shared by several engine textures over one storage collect their views
 VkImageView vkn_img_view(vkn_img *im, const vkn_view_desc *v);
+// [3.13] the description of a view this image made (vkn_img_view); 0 = not one of its views
+int vkn_img_view_desc(vkn_img *im, VkImageView v, vkn_view_desc *out);
 void vkn_img_release(vkn_img *im);   // deferred (grace) destruction of the image, its views and its memory range
 // [pic29 26.11] Write stamps: the frame number (set at every present by the game side) goes into last_write (+1) of every image a pass
 // begins on, a remembered clear clears, or a storage bind may write (vkn_img_stamp). A sampled image that was written once and not for

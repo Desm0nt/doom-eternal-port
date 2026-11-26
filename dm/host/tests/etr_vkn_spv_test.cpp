@@ -22,6 +22,12 @@ extern "C" void etr_vkn_spv_test_wide(int wide, int wgwarp, uint32_t sg_min, uin
 extern "C" size_t etr_vkn_spv_compute_twin(const uint32_t *w, size_t n, uint32_t subgroup_size, uint64_t key, uint32_t **out);
 extern "C" int etr_vkn_spv_wide_mode(void);
 #include "wide/fixtures.inc"
+#include "sh/fixtures.inc"   // [3.13]
+extern "C" void etr_vkn_spv_test_sh(int sh, uint32_t mask, const char *skip, int w32list);
+extern "C" int etr_vkn_spv_twin_kind(uint32_t applied);
+extern "C" size_t etr_vkn_spv_compute_twin_kind(const uint32_t *w, size_t n, uint32_t subgroup_size, uint64_t key, int kind, uint32_t **out);
+extern "C" int etr_vkn_spv_sh_report(char *b, size_t n);
+static uint32_t count_op(const uint32_t *w, size_t n, uint32_t opc) { uint32_t k = 0; for (size_t i = 5; i < n;) { const uint32_t c = w[i] >> 16; if (!c) break; if ((w[i] & 0xffff) == opc) k++; i += c; } return k; }
 // the doors of hle_etr_vkn_spv.cpp's init (not reached: the test decides the switches itself)
 extern "C" const vkn_dev *vkn_device(void) { return nullptr; }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(VkPhysicalDevice, VkPhysicalDeviceProperties2 *) {}
@@ -191,6 +197,43 @@ int main() {
         auto job = [&](int t) { for (int i = 0; i < 100; i++) { uint32_t *o = nullptr, a = 0; etr_vkn_spv_compute_key(ap.data(), ap.size(), 128, OTHER, &a, &o); if (a != 8u) bad[t]++; free(o); } };
         std::thread t0(job, 0), t1(job, 1); t0.join(); t1.join();
         CHECK(bad[0] == 0 && bad[1] == 0);
+    }
+    {   // [3.13 26.11] DM_VK_NATIVE_WARP32_LIST and DM_VK_NATIVE_SH in the chain (the SHFL.BFLY fixture of tests/sh: a warp-aggregated OR)
+        const Module bf(k_sh_bfly, k_sh_bfly + sizeof k_sh_bfly / 4);
+        const uint64_t LA = 0x20c47bd0b277d3e7ull;   // in list A
+        auto key_run = [&](uint64_t key, uint32_t *a, uint32_t *sx, uint32_t *sh, uint32_t *el) {
+            uint32_t *o = nullptr; *a = 0; const size_t k = etr_vkn_spv_compute_key(bf.data(), bf.size(), 128, key, a, &o);
+            const uint32_t *w = o ? o : bf.data(); const size_t n = o ? k : bf.size();
+            *sx = count_op(w, n, 346); *sh = count_op(w, n, 345); *el = count_op(w, n, 333); free(o);
+        };
+        uint32_t a, sx, sh, el;
+        etr_vkn_spv_test_cfg(128, ALL_ST, ALL_OPS, 0, 1, 0, "", 1, 0); etr_vkn_spv_test_wide(1, 1, 64, 0x5143);
+        etr_vkn_spv_test_sh(1, 3, "", 1);
+        key_run(LA, &a, &sx, &sh, &el);   // list A: warp32 (bit 4 + 2048), the BFLY helper as one ShuffleXor (bit 1024)
+        CHECK((a & 4) && (a & 2048) && (a & 1024)); CHECK(!(a & 1)); CHECK(sx == 1); CHECK(sh == 0); CHECK(el == 0);
+        key_run(OTHER, &a, &sx, &sh, &el);   // not in the list: lone-lane, nothing for XOR / UNI; ATOM off in mask 3
+        CHECK(a & 1); CHECK(!(a & 2048)); CHECK(!(a & 1024)); CHECK(sx == 0 && sh == 0);
+        etr_vkn_spv_test_sh(1, 7, "", 1);
+        key_run(OTHER, &a, &sx, &sh, &el); CHECK((a & 1) && (a & 1024)); CHECK(el == 2);   // mask 7: the two per-lane ORs aggregated
+        etr_vkn_spv_test_sh(1, 3, "", 0);
+        key_run(LA, &a, &sx, &sh, &el); CHECK((a & 1) && !(a & 4) && !(a & 2048));        // list off: lone-lane as today
+        etr_vkn_spv_test_sh(0, 3, "", 1);
+        key_run(LA, &a, &sx, &sh, &el); CHECK((a & 4) && !(a & 1024)); CHECK(sh == 1 && sx == 0);   // SH=0: warp32's shuffle (a loop on Turnip)
+        etr_vkn_spv_test_sh(1, 3, "20c47bd0b277d3e7", 1);
+        key_run(LA, &a, &sx, &sh, &el); CHECK(!(a & 1024)); CHECK(sh == 1);              // the per-module choice: skipped
+        // the twins: list A at =2 -> the lone-lane twin (kind 2); SH=2 -> the unpatched twin (kind 3); none otherwise
+        etr_vkn_spv_test_sh(1, 3, "", 2);
+        key_run(LA, &a, &sx, &sh, &el); CHECK(etr_vkn_spv_twin_kind(a) == 2);
+        { uint32_t *t = nullptr; const size_t k = etr_vkn_spv_compute_twin_kind(bf.data(), bf.size(), 128, LA, 2, &t); CHECK(k && t);
+          if (t) { CHECK(count_op(t, k, 345) == 0 && count_op(t, k, 346) == 0); free(t); } }
+        etr_vkn_spv_test_sh(2, 3, "", 1);
+        key_run(LA, &a, &sx, &sh, &el); CHECK(etr_vkn_spv_twin_kind(a) == 3);
+        { uint32_t *t = nullptr; const size_t k = etr_vkn_spv_compute_twin_kind(bf.data(), bf.size(), 128, LA, 3, &t); CHECK(k && t);
+          if (t) { CHECK(count_op(t, k, 345) == 1 && count_op(t, k, 346) == 0); free(t); } }   // the warp32 module as it was
+        etr_vkn_spv_test_sh(1, 3, "", 1);
+        key_run(LA, &a, &sx, &sh, &el); CHECK(etr_vkn_spv_twin_kind(a) == 0);
+        char rep[600]; CHECK(etr_vkn_spv_sh_report(rep, sizeof rep) > 0); CHECK(strstr(rep, "DM_VK_NATIVE_WARP32_LIST=1") != nullptr);
+        etr_vkn_spv_test_sh(0, 3, "", 0);
     }
     printf("etr_vkn_spv_test: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;

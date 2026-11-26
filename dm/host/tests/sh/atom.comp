@@ -1,0 +1,23 @@
+#version 450
+// [ETERNAL route B, 3.13] Fixture of etr_vkn_sh_test.cpp: atomics with unused results (OR with a dynamic word, ADD on a constant word, MAX
+// in a loop body, OR on shared memory) next to one whose result is used (an append: stays), and a short-circuit after an atomic in the same
+// block (glslang writes an OpPhi whose parent is that block: the split must give it the new tail as its parent).
+#extension GL_KHR_shader_subgroup_basic : require
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) buffer W { uint cnt; uint mx; uint word[]; } w;
+layout(std430, set = 0, binding = 1) buffer L { uint n; uint list[]; } l;
+shared uint sh[4];
+void main() {
+    uint gi = gl_GlobalInvocationID.x, li = gl_LocalInvocationIndex;
+    if (li < 4u) sh[li] = 0u;
+    barrier();
+    atomicOr(w.word[gi >> 6u], 1u << (gi & 31u));
+    bool t = (gi > 7u) && ((gi & 3u) == 1u);
+    if (t) atomicAdd(w.cnt, 1u);
+    for (uint i = 0u; i < (gi & 7u); i++) atomicMax(w.mx, gi * 3u + i);
+    atomicOr(sh[li & 3u], li);
+    uint at = atomicAdd(l.n, 1u);
+    l.list[at] = gi;
+    barrier();
+    if (li < 4u) atomicXor(w.word[256u + li], sh[li]);
+}
