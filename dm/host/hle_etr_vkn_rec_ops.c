@@ -66,6 +66,7 @@ static const char *const k_ename[E_N] = {"Barrier", "BindProgram", "BindUniformB
                                          "SetRenderEnableConditional", "WaitEvent", "WaitSync", "SaveZCullData", "RestoreZCullData"};
 static _Atomic uint64_t c_call[E_N], c_norec[E_N], c_fail[E_N];
 static _Atomic uint64_t c_bar_none, c_bar_frag, c_bar_full_disp, c_disp_zero, c_unmapped, c_eof, c_prog_both;
+static _Atomic uint64_t c_split, c_copy_nobuf, c_copy_overlap;   // [2.13] copies / fills over several pieces; copies with a side without a buffer; overlapping regions
 enum { BH = 32 };
 static _Atomic uint32_t g_bh_bits[BH]; static _Atomic uint64_t g_bh_n[BH], c_bh_lost;   // barrier histogram: bits value -> calls
 static void bh_note(int bits) {
@@ -135,9 +136,25 @@ static etr_vkn_ops_ctx *state_of(etr_vkn_rec *r, int *ci, VkCommandBuffer *cbp) 
     *ci = i; if (cbp) *cbp = cb;
     return s;
 }
+int etr_vkn_pool_resolve_any(const void *cpu, uint64_t n, VkBuffer *buf, uint64_t *off) __attribute__((weak));               // [2.13] hle_etr_vkn_pool.c
+int etr_vkn_pool_piece(const void *cpu, uint64_t n, VkBuffer *buf, uint64_t *off, uint64_t *len) __attribute__((weak));
 static int resolve(uint64_t addr, uint64_t n, VkBuffer *b, uint64_t *off) {
+    if (etr_vkn_pool_resolve_any) return etr_vkn_pool_resolve_any((const void *)(uintptr_t)addr, n ? n : 1, b, off) < 0 ? -1 : 0;   // [2.13] + virtual pools
     vkn_pool *p = vkn_pool_find((const void *)(uintptr_t)addr, n ? n : 1);
     return p && !p->wrapped && !vkn_pool_resolve((const void *)(uintptr_t)addr, n ? n : 1, b, off) ? 0 : -1;
+}
+// [2.13] [addr, addr+n) piece by piece (a virtual pool's range lies on several physical pools): up to max pieces; 0 = all of it, -1 = a part has no buffer
+typedef struct { VkBuffer b; uint64_t off, at, len; } piece;
+static int pieces(uint64_t addr, uint64_t n, piece *pc, int max, int *np) {
+    *np = 0;
+    if (!etr_vkn_pool_piece) { if (resolve(addr, n, &pc[0].b, &pc[0].off)) return -1; pc[0].at = 0; pc[0].len = n; *np = 1; return 0; }
+    for (uint64_t at = 0; at < n;) {
+        if (*np >= max) return -1;
+        piece *q = &pc[*np]; uint64_t len = 0;
+        if (etr_vkn_pool_piece((const void *)(uintptr_t)(addr + at), n - at, &q->b, &q->off, &len) < 0 || !len) return -1;
+        q->at = at; q->len = len; (*np)++; at += len;
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------- barriers
@@ -236,19 +253,31 @@ static void n_clear_buffer(NVNcommandBuffer *c, NVNbufferAddress a, size_t n, ui
     etr_vkn_rec *r = rec_of(c, E_CLRBUF); if (!r) return;
     int ci; VkCommandBuffer cb; VkBuffer b; uint64_t off;
     if (!state_of(r, &ci, &cb) || !n) return;
-    if ((n & 3) || resolve(a, n, &b, &off) || (off & 3)) { atomic_fetch_add_explicit(&c_fail[E_CLRBUF], 1, RLX); return; }
+    (void)b; (void)off;
+    piece pc[16]; int np = 0;   // [2.13] piece by piece (virtual pools)
+    if ((n & 3) || pieces(a, n, pc, 16, &np)) { atomic_fetch_add_explicit(&c_fail[E_CLRBUF], 1, RLX); return; }
+    for (int k = 0; k < np; k++) if ((pc[k].off & 3) || (pc[k].len & 3)) { atomic_fetch_add_explicit(&c_fail[E_CLRBUF], 1, RLX); return; }
     etr_vkn_rec_outside_pass(r);
-    vkCmdFillBuffer(cb, b, off, n, v);
+    for (int k = 0; k < np; k++) vkCmdFillBuffer(cb, pc[k].b, pc[k].off, pc[k].len, v);
+    if (np > 1) atomic_fetch_add_explicit(&c_split, 1, RLX);
 }
 static void n_copy_b2b(NVNcommandBuffer *c, NVNbufferAddress src, NVNbufferAddress dst, size_t n, int flags) {
     (void)flags;
     etr_vkn_rec *r = rec_of(c, E_COPY); if (!r) return;
-    int ci; VkCommandBuffer cb; VkBuffer sb, db; uint64_t so, dof;
+    int ci; VkCommandBuffer cb;
     if (!state_of(r, &ci, &cb) || !n) return;
-    if (resolve(src, n, &sb, &so) || resolve(dst, n, &db, &dof)) { atomic_fetch_add_explicit(&c_fail[E_COPY], 1, RLX); return; }
+    piece ps[16], pd[16]; int ns = 0, nd = 0;   // [2.13] both sides piece by piece (a virtual pool's range lies on several physical pools)
+    if (pieces(src, n, ps, 16, &ns) || pieces(dst, n, pd, 16, &nd)) { atomic_fetch_add_explicit(&c_fail[E_COPY], 1, RLX); atomic_fetch_add_explicit(&c_copy_nobuf, 1, RLX); return; }
     etr_vkn_rec_outside_pass(r);
-    const VkBufferCopy bc = {so, dof, n};
-    vkCmdCopyBuffer(cb, sb, db, 1, &bc);
+    int i = 0, j = 0; uint64_t at = 0, regions = 0;
+    while (at < n && i < ns && j < nd) {
+        const uint64_t si = at - ps[i].at, di = at - pd[j].at, k1 = ps[i].len - si, k2 = pd[j].len - di, k = k1 < k2 ? k1 : k2;
+        if (ps[i].b == pd[j].b && ps[i].off + si < pd[j].off + di + k && pd[j].off + di < ps[i].off + si + k) { atomic_fetch_add_explicit(&c_copy_overlap, 1, RLX); }   // (vkCmdCopyBuffer: no overlap; counted)
+        const VkBufferCopy bc = {ps[i].off + si, pd[j].off + di, k};
+        vkCmdCopyBuffer(cb, ps[i].b, pd[j].b, 1, &bc); regions++;
+        at += k; if (k == k1) i++; if (k == k2) j++;
+    }
+    if (regions > 1) atomic_fetch_add_explicit(&c_split, 1, RLX);
 }
 
 // ---------------------------------------------------------------- syncs
@@ -477,6 +506,8 @@ void etr_vkn_ops_census(void) {
             o ? b : "none", atomic_load(&c_bh_lost) ? " (more values not kept)" : "", (unsigned long long)s.deps, (unsigned long long)s.deps2, (unsigned long long)s.deps1,
             (unsigned long long)atomic_load(&c_bar_none), (unsigned long long)atomic_load(&c_bar_frag), (unsigned long long)atomic_load(&c_bar_full_disp), (unsigned long long)atomic_load(&c_disp_zero),
             (unsigned long long)atomic_load(&c_unmapped), (unsigned long long)atomic_load(&c_eof), (unsigned long long)atomic_load(&c_prog_both));
+        LOG("[vkn] ops copies [2.13]: CopyBufferToBuffer / ClearBuffer over several pieces (virtual pools) %llu; copies dropped for a side without a buffer %llu (see the pools [2.13] line); "
+            "overlapping regions %llu", (unsigned long long)atomic_load(&c_split), (unsigned long long)atomic_load(&c_copy_nobuf), (unsigned long long)atomic_load(&c_copy_overlap));
     }
     etr_vkn_comp_census();
 }

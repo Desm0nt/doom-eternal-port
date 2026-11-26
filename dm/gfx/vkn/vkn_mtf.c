@@ -17,6 +17,8 @@
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 // The presenter (android/vulkan_present.cpp; weak: host tests define their own, other front ends have none -> no present).
 extern int dm_vk_present_image(VkImage image, VkFormat format, uint32_t width, uint32_t height, const int32_t crop[4], int32_t interval) __attribute__((weak));
+// [2.13] the same presenter taking the image in its resting layout (its command buffer moves it to TRANSFER_SRC and back): no submit of ours
+extern int dm_vk_present_image_rest(VkImage image, VkFormat format, uint32_t width, uint32_t height, VkImageLayout rest, const int32_t crop[4], int32_t interval) __attribute__((weak));
 // The safe-mode ladder (gfx/vulkan/engine/xbg_safe_mode.inc; weak): a lost device / a fence that never signals, once per process.
 extern int xbg_safe_mode_record(const char *why) __attribute__((weak));
 
@@ -24,7 +26,8 @@ enum { SUBS = 64, LIST = 96, PRO_RING = 8, PRES_RING = 4, LAST_MAX = 64 };
 enum { FENCE_CAP_NS = 5000000000ull };
 enum { B_IDLE, B_REC, B_ENDED, B_LISTED, B_SUBMITTED };
 
-typedef struct { uint64_t serial; uint8_t state, gated; const volatile uint32_t *gw; int gmode; uint32_t gval; } mtf_buf;
+typedef struct { uint64_t serial; uint8_t state, gated; const volatile uint32_t *gw; int gmode; uint32_t gval;
+                 VkEvent ev[VKN_MTF_MARKS]; uint32_t nmark, gen; } mtf_buf;   // [2.13] the fence marks of this buffer; gen: its begins (atomic)
 typedef struct { uint32_t slot; int open; mtf_buf b[VKN_MT_RING]; } mtf_ctx;
 typedef struct { VkFence fence; uint64_t last; uint8_t busy, freeme; uint32_t waiters; } mtf_sub;
 typedef struct { uint32_t ctx, slot; uint64_t serial; uint64_t blocked_ns; } mtf_item;
@@ -42,6 +45,9 @@ static struct {
     uint64_t present_serial[4]; uint32_t npresents;   // the frame end: the serials of the last presents
     VkCommandBuffer last[LAST_MAX]; uint32_t nlast;
     vkn_mtf_stats st; uint32_t red_gate, red_fence, red_fail;
+    int cause;   // [2.13] VKN_MTF_C_* of the pump / submit in progress (under mu)
+    // [2.13] the event entry points through vkGetDeviceProcAddr (libdm.so's Vulkan trampolines list only what the old path links); NULL = no marks
+    PFN_vkCreateEvent ev_create; PFN_vkDestroyEvent ev_destroy; PFN_vkResetEvent ev_reset; PFN_vkGetEventStatus ev_status; PFN_vkCmdSetEvent ev_cmd_set;
 } g = {.mu = PTHREAD_MUTEX_INITIALIZER};
 
 #define ST(f, v) __atomic_add_fetch(&g.st.f, (v), __ATOMIC_RELAXED)
@@ -82,6 +88,10 @@ static int vk_init_locked(void) {
         return -1;
     }
     g.vk = 1;
+    g.ev_create = (PFN_vkCreateEvent)vkGetDeviceProcAddr(g.dev, "vkCreateEvent"); g.ev_destroy = (PFN_vkDestroyEvent)vkGetDeviceProcAddr(g.dev, "vkDestroyEvent");   // [2.13]
+    g.ev_reset = (PFN_vkResetEvent)vkGetDeviceProcAddr(g.dev, "vkResetEvent"); g.ev_status = (PFN_vkGetEventStatus)vkGetDeviceProcAddr(g.dev, "vkGetEventStatus");
+    g.ev_cmd_set = (PFN_vkCmdSetEvent)vkGetDeviceProcAddr(g.dev, "vkCmdSetEvent");
+    if (!g.ev_create || !g.ev_destroy || !g.ev_reset || !g.ev_status || !g.ev_cmd_set) { g.ev_create = NULL; vkn_logf(RED "mtf: no VkEvent entry points: fence marks off (a CommandBufferFenceSync is done with its submit)"); }
     vkn_logf("mtf: native frame ready: %u contexts x %d ring buffers, %s, %d fences, prologue ring %d, gate cap %u ms, presenter %s", g.cfg.nctx, VKN_MT_RING,
              g.cfg.submit == VKN_MTF_SUBMIT_ONE ? "one vkQueueSubmit of the frame list at the engine's QueueFlush (DM_VK_NATIVE_SUBMIT=1)" : "one vkQueueSubmit per queued buffer (DM_VK_NATIVE_SUBMIT=0, as the game)",
              SUBS, PRO_RING, g.cfg.gate_ms, dm_vk_present_image ? "dm_vk_present_image" : "none (frames are not shown)");
@@ -173,7 +183,7 @@ static int submit_locked(VkCommandBuffer *bufs, uint32_t n, uint64_t last) {
     s->busy = 1; s->last = last; s->waiters = 0; s->freeme = 0;
     if (pro >= 0) g.pro_serial[pro] = last;
     if (last > g.submitted) g.submitted = last;
-    ST(submits, 1); ST(submit_bufs, n);
+    ST(submits, 1); ST(submit_bufs, n); ST(submits_by[g.cause < VKN_MTF_C_N ? g.cause : VKN_MTF_C_QUEUE], 1);
     g.nlast = k < LAST_MAX ? k : LAST_MAX; memcpy(g.last, all, sizeof all[0] * g.nlast);
     return 0;
 }
@@ -193,9 +203,11 @@ static void pump_locked(int force, int force_late, int by_poke) {
             if (!it->blocked_ns) { it->blocked_ns = now; ST(gated_flushes, 1); }
             const int late = now - it->blocked_ns >= (uint64_t)g.cfg.gate_ms * 1000000ull;
             if (!force && !(force_late && late)) break;
-            ST(gate_forced, 1);
-            if (g.red_gate++ < 16) vkn_logf(RED "mtf: the event wait of context %u (word %#x, want %s %#x) still closed after %.1f ms: submitted anyway", it->ctx,
-                                            __atomic_load_n(b->gw, __ATOMIC_RELAXED), b->gmode == VKN_MTF_GATE_GEQUAL_WRAP ? ">=" : "==", b->gval, (now - it->blocked_ns) / 1e6);
+            ST(gate_forced, 1); ST(gate_forced_by[g.cause < VKN_MTF_C_N ? g.cause : VKN_MTF_C_QUEUE], 1);
+            static const char *const by[VKN_MTF_C_N] = {"the next QueueFlush", "an event signal", "the present", "the present", "a wait", "a begin", "the list", "the end"};
+            if (g.red_gate++ < 16) vkn_logf(RED "mtf: the event wait of context %u (word %#x, want %s %#x) still closed after %.1f ms: submitted anyway (needed by %s)", it->ctx,
+                                            __atomic_load_n(b->gw, __ATOMIC_RELAXED), b->gmode == VKN_MTF_GATE_GEQUAL_WRAP ? ">=" : "==", b->gval, (now - it->blocked_ns) / 1e6,
+                                            by[g.cause < VKN_MTF_C_N ? g.cause : VKN_MTF_C_QUEUE]);
         } else if (b->gated && it->blocked_ns && by_poke) ST(gate_opens_poke, 1);
         n++;
     }
@@ -220,7 +232,7 @@ VkCommandBuffer vkn_mtf_begin(uint32_t ctx, uint32_t slot) {
     if (vk_init_locked()) { pthread_mutex_unlock(&g.mu); ST(begin_fail, 1); return VK_NULL_HANDLE; }
     mtf_ctx *c = &g.c[ctx]; mtf_buf *b = &c->b[slot];
     if (c->open) { mtf_buf *o = &c->b[c->slot]; if (o->state == B_REC) { vkEndCommandBuffer(vkn_mt_vk_cb_slot(ctx, c->slot)); o->state = B_IDLE; } c->open = 0; }   // begun twice: the old one is dropped
-    if (b->state == B_LISTED) { if (b->serial > g.flush_upto) g.flush_upto = b->serial; pump_locked(1, 1, 0); ST(early_flushes, 1); }
+    if (b->state == B_LISTED) { if (b->serial > g.flush_upto) g.flush_upto = b->serial; g.cause = VKN_MTF_C_BEGIN; pump_locked(1, 1, 0); ST(early_flushes, 1); }
     const uint64_t s = b->serial;
     pthread_mutex_unlock(&g.mu);
     if (s > done_get()) { const uint64_t t0 = vkn_now_ns(); vkn_mtf_wait(s, UINT64_MAX); ST(ring_waits, 1); ST(ring_wait_ns, vkn_now_ns() - t0); }
@@ -228,6 +240,11 @@ VkCommandBuffer vkn_mtf_begin(uint32_t ctx, uint32_t slot) {
     if (vkn_mt_vk_begin(ctx) != 0) { ST(begin_fail, 1); return VK_NULL_HANDLE; }
     pthread_mutex_lock(&g.mu);   // (the buffer's state is read by the submitting thread's pump)
     c->slot = slot; c->open = 1; b->state = B_REC; b->gated = 0; b->gw = NULL;
+    // [2.13] its fence marks: the last submission of this buffer finished (waited for above), so its events are free; gen first (a waiter
+    // that still sees the old gen and then a reset event just polls once more)
+    __atomic_add_fetch(&b->gen, 1, __ATOMIC_ACQ_REL);
+    for (uint32_t k = 0; k < b->nmark && k < VKN_MTF_MARKS; k++) if (b->ev[k] && g.ev_reset) g.ev_reset(g.dev, b->ev[k]);
+    b->nmark = 0;
     pthread_mutex_unlock(&g.mu);
     return vkn_mt_vk_cb(ctx);
 }
@@ -259,14 +276,14 @@ uint64_t vkn_mtf_queue(uint32_t ctx) {
     pthread_mutex_lock(&g.mu);
     mtf_ctx *c = &g.c[ctx]; uint32_t slot = c->slot; mtf_buf *b = &c->b[slot];
     if (b->state != B_ENDED) { pthread_mutex_unlock(&g.mu); ST(queue_none, 1); return 0; }
-    if (g.nlist == LIST) { g.flush_upto = g.qserial; pump_locked(1, 1, 0); }   // (never in a sane frame: 13 a frame)
+    if (g.nlist == LIST) { g.flush_upto = g.qserial; g.cause = VKN_MTF_C_QUEUE; pump_locked(1, 1, 0); }   // (never in a sane frame: 13 a frame)
     const uint64_t s = ++g.qserial;
     b->serial = s; b->state = B_LISTED;
     g.list[g.nlist++] = (mtf_item){ctx, slot, s, 0};
     if (g.nlist > g.st.max_list) g.st.max_list = g.nlist;
     ST(queued, 1);
     vkn_mt_submit(ctx);   // the array-order check of vkn_mt
-    if (g.cfg.submit == VKN_MTF_SUBMIT_EACH) { g.flush_upto = s; pump_locked(0, 1, 0); }
+    if (g.cfg.submit == VKN_MTF_SUBMIT_EACH) { g.flush_upto = s; g.cause = VKN_MTF_C_QUEUE; pump_locked(0, 1, 0); }
     pthread_mutex_unlock(&g.mu);
     return s;
 }
@@ -277,14 +294,14 @@ int vkn_mtf_flush(void) {
     ST(flushes, 1);
     // an earlier frame's gated tail goes first (in order): forced when it blocked too long
     g.flush_upto = g.qserial;
-    pump_locked(0, 1, 0);
+    g.cause = VKN_MTF_C_FLUSH; pump_locked(0, 1, 0);
     pthread_mutex_unlock(&g.mu);
     return 0;
 }
 void vkn_mtf_poke(void) {
     if (!g.on) return;
     pthread_mutex_lock(&g.mu);
-    if (g.nlist && g.list[0].serial <= g.flush_upto) pump_locked(0, 0, 1);
+    if (g.nlist && g.list[0].serial <= g.flush_upto) { g.cause = VKN_MTF_C_POKE; pump_locked(0, 0, 1); }
     pthread_mutex_unlock(&g.mu);
 }
 int vkn_mtf_done(uint64_t serial) {
@@ -293,9 +310,15 @@ int vkn_mtf_done(uint64_t serial) {
     pthread_mutex_lock(&g.mu); reap_locked(); pthread_mutex_unlock(&g.mu);
     return serial <= done_get();
 }
-int vkn_mtf_wait(uint64_t serial, uint64_t timeout_ns) {
+// [2.13] mark != 0: also done once the fence mark mark - 1 is set (vkn_mtf_mark_done): the gate sleeps check it, the fence wait goes in slices
+static int wait_impl(uint64_t serial, uint64_t timeout_ns, uint64_t mark);
+int vkn_mtf_wait(uint64_t serial, uint64_t timeout_ns) { return wait_impl(serial, timeout_ns, 0); }
+int vkn_mtf_wait_mark(uint64_t serial, uint64_t timeout_ns, uint64_t token) { return wait_impl(serial, timeout_ns, token + 1); }
+enum { MARK_SLICE_NS = 250000 };
+static int wait_impl(uint64_t serial, uint64_t timeout_ns, uint64_t mark) {
     if (serial <= done_get()) return 1;
     if (!g.on || !g.vk) return 0;
+    if (mark && vkn_mtf_mark_done(mark - 1)) return 1;
     const uint64_t t0 = vkn_now_ns();
     ST(waits, 1);
     pthread_mutex_lock(&g.mu);
@@ -303,12 +326,13 @@ int vkn_mtf_wait(uint64_t serial, uint64_t timeout_ns) {
         if (!timeout_ns) { pthread_mutex_unlock(&g.mu); return 0; }
         // queued but not submitted (the engine fenced and waits before its QueueFlush), or behind a closed gate: submit now
         if (serial > g.flush_upto) { g.flush_upto = g.qserial; ST(early_flushes, 1); }   // (all queued: what the QueueFlush would submit)
-        pump_locked(0, 1, 0);
+        g.cause = VKN_MTF_C_WAIT; pump_locked(0, 1, 0);
         while (serial > g.submitted && g.nlist) {   // a closed gate: wait for its poke up to gate_ms, then force it
             pthread_mutex_unlock(&g.mu);
             struct timespec d = {0, 200000}; nanosleep(&d, NULL);
             pthread_mutex_lock(&g.mu);
-            pump_locked(0, 1, 0);
+            g.cause = VKN_MTF_C_WAIT; pump_locked(0, 1, 0);
+            if (mark && vkn_mtf_mark_done(mark - 1)) { pthread_mutex_unlock(&g.mu); ST(wait_ns, vkn_now_ns() - t0); ST(waits_by_mark, 1); return 1; }   // [2.13]
             if (timeout_ns != UINT64_MAX && vkn_now_ns() - t0 >= timeout_ns) break;
         }
         if (serial > g.submitted) { pthread_mutex_unlock(&g.mu); ST(wait_ns, vkn_now_ns() - t0); return serial <= done_get(); }
@@ -323,13 +347,23 @@ int vkn_mtf_wait(uint64_t serial, uint64_t timeout_ns) {
         const uint64_t spent = vkn_now_ns() - t0;
         uint64_t left = timeout_ns == UINT64_MAX ? FENCE_CAP_NS : spent >= timeout_ns ? 0 : timeout_ns - spent;
         if (left > FENCE_CAP_NS) left = FENCE_CAP_NS;
-        w->waiters++; const VkFence f = w->fence;
-        pthread_mutex_unlock(&g.mu);
-        const VkResult r = vkWaitForFences(g.dev, 1, &f, VK_TRUE, left);
-        pthread_mutex_lock(&g.mu);
-        w->waiters--;
-        if (r == VK_SUCCESS) { done_set(w->last); if (w->freeme && !w->waiters) sub_free(w); continue; }
-        if (left == FENCE_CAP_NS || r != VK_TIMEOUT) {   // the device is lost / hung: never wait on this one again
+        // [2.13] a marked wait goes in slices (the mark is checked between them); without a limit it counts as hung once FENCE_CAP_NS passed in all
+        const int hung_now = mark && timeout_ns == UINT64_MAX && spent >= FENCE_CAP_NS;
+        const uint64_t slice = mark && left > MARK_SLICE_NS ? MARK_SLICE_NS : left;
+        VkResult r = VK_TIMEOUT;
+        if (!hung_now) {
+            w->waiters++; const VkFence f = w->fence;
+            pthread_mutex_unlock(&g.mu);
+            r = vkWaitForFences(g.dev, 1, &f, VK_TRUE, slice);
+            pthread_mutex_lock(&g.mu);
+            w->waiters--;
+            if (r == VK_SUCCESS) { done_set(w->last); if (w->freeme && !w->waiters) sub_free(w); continue; }
+            if (r == VK_TIMEOUT && slice < left) {   // a slice: the mark, then the next slice
+                if (vkn_mtf_mark_done(mark - 1)) { ok = 1; ST(waits_by_mark, 1); break; }
+                continue;
+            }
+        }
+        if (hung_now || (left == FENCE_CAP_NS && !mark) || r != VK_TIMEOUT) {   // the device is lost / hung: never wait on this one again
             ST(fence_timeouts, 1); safe_count("vkWaitForFences", r);
             if (g.red_fence++ < 16) vkn_logf(RED "mtf: a submit (items up to %llu) not finished by the GPU (VkResult %d after %.1f s): counted as done", (unsigned long long)w->last, (int)r, (vkn_now_ns() - t0) / 1e9);
             done_set(w->last); w->freeme = 1; if (!w->waiters) sub_free(w);
@@ -341,6 +375,36 @@ int vkn_mtf_wait(uint64_t serial, uint64_t timeout_ns) {
     pthread_mutex_unlock(&g.mu);
     ST(wait_ns, vkn_now_ns() - t0);
     return ok;
+}
+
+// ---- [2.13] fence marks ----
+int vkn_mtf_mark(uint32_t ctx, uint64_t *token) {
+    if (!g.on || !g.vk || !g.ev_create || ctx >= g.cfg.nctx || !g.c[ctx].open || !token) return -1;
+    mtf_ctx *c = &g.c[ctx]; const uint32_t slot = c->slot; mtf_buf *b = &c->b[slot];
+    pthread_mutex_lock(&g.mu);
+    int rc = -1;
+    if (b->nmark >= VKN_MTF_MARKS) ST(marks_full, 1);
+    else {
+        const uint32_t k = b->nmark;
+        if (!b->ev[k]) { const VkEventCreateInfo ei = {.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO}; if (g.ev_create(g.dev, &ei, NULL, &b->ev[k]) != VK_SUCCESS) b->ev[k] = VK_NULL_HANDLE; }
+        if (b->ev[k]) {
+            g.ev_cmd_set(vkn_mt_vk_cb_slot(ctx, slot), b->ev[k], VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+            b->nmark = k + 1; ST(marks, 1);
+            *token = (uint64_t)__atomic_load_n(&b->gen, __ATOMIC_ACQUIRE) << 16 | (uint64_t)ctx << 8 | (uint64_t)slot << 4 | k;
+            rc = 0;
+        }
+    }
+    pthread_mutex_unlock(&g.mu);
+    return rc;
+}
+int vkn_mtf_mark_done(uint64_t t) {
+    const uint32_t ctx = (uint32_t)(t >> 8) & 0xff, slot = (uint32_t)(t >> 4) & 0xf, k = (uint32_t)t & 0xf, gen = (uint32_t)(t >> 16);
+    if (!g.on || !g.vk || ctx >= g.cfg.nctx || slot >= VKN_MT_RING || k >= VKN_MTF_MARKS) return 0;
+    mtf_buf *b = &g.c[ctx].b[slot];
+    if (__atomic_load_n(&b->gen, __ATOMIC_ACQUIRE) != gen) { ST(marks_done, 1); return 1; }   // begun again since: that use finished
+    const VkEvent ev = b->ev[k];
+    if (ev && g.ev_status && g.ev_status(g.dev, ev) == VK_EVENT_SET) { ST(marks_done, 1); return 1; }
+    return 0;
 }
 
 // ---- present ----
@@ -365,12 +429,27 @@ uint64_t vkn_mtf_present(VkImage img, VkFormat fmt, uint32_t w, uint32_t h, uint
     if (vk_init_locked()) { pthread_mutex_unlock(&g.mu); ST(present_fail, 1); return 0; }
     // everything queued before the present is submitted first (a gated tail: waited for up to gate_ms, then forced)
     g.flush_upto = g.qserial;
-    pump_locked(0, 1, 0);
+    g.cause = VKN_MTF_C_PRESENT; pump_locked(0, 1, 0);
     while (g.nlist && g.list[0].serial <= g.flush_upto) {
         pthread_mutex_unlock(&g.mu);
         struct timespec d = {0, 200000}; nanosleep(&d, NULL);
         pthread_mutex_lock(&g.mu);
-        pump_locked(vkn_now_ns() - t0 > 4ull * g.cfg.gate_ms * 1000000ull, 1, 0);
+        g.cause = VKN_MTF_C_PRESENT; pump_locked(vkn_now_ns() - t0 > 4ull * g.cfg.gate_ms * 1000000ull, 1, 0);
+    }
+    if (g.cfg.present_rest && dm_vk_present_image_rest) {   // [2.13] the presenter's own command buffer moves the image (no submit of ours, no prologue entry)
+        uint64_t s = g.flush_upto > g.qserial ? g.qserial : g.flush_upto;   // (every item up to it is submitted: the acquire sync of this image)
+        if (g.pro_open) { s = ++g.qserial; if (s > g.flush_upto) g.flush_upto = s; g.cause = VKN_MTF_C_PRESENT_OWN; submit_locked(NULL, 0, s); }   // (images entering rest since the last submit)
+        pthread_mutex_unlock(&g.mu);
+        const int r = dm_vk_present_image_rest(img, fmt, w, h, rest, crop, interval);
+        if (r) { ST(present_fail, 1); if (g.red_fail++ < 16) vkn_logf(RED "mtf: the presenter refused the frame (%d)", r); }
+        else { ST(presents, 1); ST(presents_rest, 1); }
+        pthread_mutex_lock(&g.mu);
+        g.present_serial[g.npresents % 4] = s; g.npresents++;
+        const uint64_t two_back = g.npresents >= 3 ? g.present_serial[(g.npresents - 3) % 4] : 0;
+        pthread_mutex_unlock(&g.mu);
+        if (two_back && vkn_mtf_done(two_back)) vkn_frame_end();
+        (void)levels; (void)layers;
+        return s;
     }
     // the transition into TRANSFER_SRC: a buffer of the present ring (free once its last submit finished)
     const uint32_t k = g.pres_cur++ % PRES_RING;
@@ -386,6 +465,7 @@ uint64_t vkn_mtf_present(VkImage img, VkFormat fmt, uint32_t w, uint32_t h, uint
         if (vkEndCommandBuffer(g.pres[k]) == VK_SUCCESS) {
             s = ++g.qserial;
             if (s > g.flush_upto) g.flush_upto = s;
+            g.cause = VKN_MTF_C_PRESENT_OWN;
             if (submit_locked(&g.pres[k], 1, s)) s = 0;
             else g.pres_serial[k] = s;
         }
@@ -414,8 +494,10 @@ uint32_t vkn_mtf_last_submit(VkCommandBuffer *cbs, uint32_t cap) {
 void vkn_mtf_fini(void) {
     if (!g.on) return;
     pthread_mutex_lock(&g.mu);
-    g.flush_upto = g.qserial; pump_locked(1, 1, 0);
+    g.flush_upto = g.qserial; g.cause = VKN_MTF_C_FINI; pump_locked(1, 1, 0);
     if (g.pro_open) { submit_locked(NULL, 0, ++g.qserial); }
+    for (uint32_t c = 0; c < VKN_MT_CTX_MAX; c++) for (int sl = 0; sl < VKN_MT_RING; sl++) for (int k = 0; k < VKN_MTF_MARKS; k++)   // [2.13]
+        if (g.c[c].b[sl].ev[k]) { if (g.vk && g.ev_destroy) g.ev_destroy(g.dev, g.c[c].b[sl].ev[k], NULL); g.c[c].b[sl].ev[k] = VK_NULL_HANDLE; }
     if (g.vk) {
         for (int i = 0; i < SUBS; i++) if (g.sub[i].busy) vkWaitForFences(g.dev, 1, &g.sub[i].fence, VK_TRUE, FENCE_CAP_NS);
         for (int i = 0; i < SUBS; i++) vkDestroyFence(g.dev, g.sub[i].fence, NULL);

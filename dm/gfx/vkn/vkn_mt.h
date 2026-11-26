@@ -46,6 +46,9 @@ int vkn_mt_init(const vkn_mt_cfg *cfg);   // 0 = ok; -1 = bad configuration (log
 int vkn_mt_on(void);                      // 1 after a successful vkn_mt_init
 int vkn_mt_check(void);                   // cfg.check
 uint32_t vkn_mt_nctx(void);
+// [2.13] the port's note when no call reaches the counters (DM_VK_NATIVE=1: native entries): the census then says "calls not counted (note)"
+// instead of zeros and leaves out the per-context / per-entry lists. NULL = none (default). The string must live as long as the census.
+void vkn_mt_set_calls_note(const char *note);
 
 // ---- the hot path (any thread) ----
 typedef struct vkn_mt_thr vkn_mt_thr;

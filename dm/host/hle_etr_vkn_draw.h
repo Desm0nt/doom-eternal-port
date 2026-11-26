@@ -32,4 +32,7 @@ void etr_vkn_draw_drain(void);                      // wait until the program wo
 // The graphics descriptor-set rewrite of a module (DescriptorSet / Binding decorations): every variable of set 0 whose Binding is one of
 // pool_bind[k] -> set pool_set[k], binding 0; every other variable of set 0 -> set `other`. Returns the decorations changed, -1 malformed.
 int etr_vkn_draw_spv_sets(uint32_t *w, size_t n, const uint32_t *pool_bind, const uint32_t *pool_set, int npool, uint32_t other);
+// [2.13] The pool array of set 0 / `binding` declared longer than `cap` gets length `cap` (new array + pointer types; *w / *n replaced):
+// 1 rewritten, 0 nothing to do (fits, runtime array, no such variable), -1 not rewritable. Also used by package 2.5 (hle_etr_vkn_comp.c).
+int etr_vkn_spv_fit_array(uint32_t **w, size_t *n, uint32_t binding, uint32_t cap);
 #endif

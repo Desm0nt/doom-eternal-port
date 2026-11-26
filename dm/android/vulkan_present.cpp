@@ -537,6 +537,9 @@ bool record(VkCommandBuffer cmd,unsigned f,VkImage source,VkFormat format,uint32
     return true;
 }
 }
+// [ETERNAL route B 2.13] the layout the source rests in when it is not TRANSFER_SRC_OPTIMAL (dm_vk_present_image_rest, this thread only): the
+// command buffer below moves it to TRANSFER_SRC and back, so the caller needs no submit of its own for the present (С4/1: 3 submits a frame)
+static thread_local VkImageLayout present_src_rest=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 int present(void*,void*,VkImage source,VkFormat source_format,uint32_t width,uint32_t height,const int32_t crop[4],int32_t){
     std::lock_guard<std::mutex> render_lock(render_mutex);
     pin_update();
@@ -589,6 +592,10 @@ int present(void*,void*,VkImage source,VkFormat source_format,uint32_t width,uin
     bool stamp=present_timing && overlap;if(stamp && !present_queries){VkQueryPoolCreateInfo q{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};q.queryType=VK_QUERY_TYPE_TIMESTAMP;q.queryCount=4;if(vkCreateQueryPool(device,&q,nullptr,&present_queries))stamp=false;
         VkPhysicalDeviceProperties pp;vkGetPhysicalDeviceProperties(physical,&pp);present_tick_ns=pp.limits.timestampPeriod;}
     if(stamp){vkCmdResetQueryPool(cmd,present_queries,f*2,2);vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,present_queries,f*2);}
+    const VkImageLayout src_rest=present_src_rest;   // [2.13] the source from its resting layout (everything before on the queue wrote it)
+    if(src_rest!=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL){VkImageMemoryBarrier sb{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};sb.srcQueueFamilyIndex=sb.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;sb.image=source;
+        sb.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};sb.oldLayout=src_rest;sb.newLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;sb.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT;sb.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,0,nullptr,0,nullptr,1,&sb);}
     VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;barrier.image=images[index];barrier.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};barrier.oldLayout=VK_IMAGE_LAYOUT_UNDEFINED;barrier.newLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;barrier.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
     // 换布局须在获取信号量的等待阶段（下面提交的 TRANSFER）之后：源阶段写 TOP_OF_PIPE 时，换布局不等信号量，可能在呈现引擎
     // 读完这张图之前就发生（验证层同步检查：SYNC-HAZARD-WRITE-AFTER-READ）。
@@ -614,6 +621,9 @@ int present(void*,void*,VkImage source,VkFormat source_format,uint32_t width,uin
     VkMemoryBarrier source_read{VK_STRUCTURE_TYPE_MEMORY_BARRIER};source_read.srcAccessMask=VK_ACCESS_TRANSFER_READ_BIT;source_read.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
     vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,1,&source_read,0,nullptr,0,nullptr);
     barrier.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;barrier.newLayout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=0;vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,0,0,nullptr,0,nullptr,1,&barrier);
+    if(src_rest!=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL){VkImageMemoryBarrier sb{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};sb.srcQueueFamilyIndex=sb.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;sb.image=source;   // [2.13] back to rest
+        sb.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};sb.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;sb.newLayout=src_rest;sb.srcAccessMask=0;sb.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,0,nullptr,0,nullptr,1,&sb);}
     if(stamp){vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,present_queries,f*2+1);present_stamped[f]=true;}
     if((r=vkEndCommandBuffer(cmd)))return r;VkPipelineStageFlags stage=VK_PIPELINE_STAGE_TRANSFER_BIT;VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.waitSemaphoreCount=1;submit.pWaitSemaphores=&acq;submit.pWaitDstStageMask=&stage;submit.commandBufferCount=1;submit.pCommandBuffers=&cmd;submit.signalSemaphoreCount=1;submit.pSignalSemaphores=&finished[index];
     if((r=vkQueueSubmit(queue,1,&submit,done)))return r;in_flight[f]=true;
@@ -660,6 +670,10 @@ extern "C" const char *dm_vk_shader_directory(void){return shader_path.empty()?n
 // [ETERNAL route B 2.1] the presenter for DM_VK_NATIVE=1 (dm/gfx/vkn/vkn_mtf.c): the translator's callback, same contract (source in TRANSFER_SRC_OPTIMAL,
 // its work on the queue; synchronous; takes the queue lock itself)
 extern "C" int dm_vk_present_image(VkImage image,VkFormat format,uint32_t width,uint32_t height,const int32_t crop[4],int32_t interval){return present(nullptr,nullptr,image,format,width,height,crop,interval);}
+// [ETERNAL route B 2.13] the same with the source resting in `rest` (DM_VK_NATIVE_PRESENT_REST, dm/gfx/vkn/vkn_mtf.c): the present's command buffer moves it
+// to TRANSFER_SRC and back, its first barrier waits for everything submitted before (ALL_COMMANDS)
+extern "C" int dm_vk_present_image_rest(VkImage image,VkFormat format,uint32_t width,uint32_t height,VkImageLayout rest,const int32_t crop[4],int32_t interval){
+    present_src_rest=rest;const int r=present(nullptr,nullptr,image,format,width,height,crop,interval);present_src_rest=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;return r;}
 extern "C" int dm_vk_handles(VkInstance *i,VkPhysicalDevice *p,VkDevice *d,VkQueue *q,uint32_t *f){if(!device)return 0;*i=instance;*p=physical;*d=device;*q=queue;*f=family;return 1;}
 extern "C" void dm_present_queue_lock(void){render_mutex.lock();}
 extern "C" void dm_present_queue_unlock(void){render_mutex.unlock();}

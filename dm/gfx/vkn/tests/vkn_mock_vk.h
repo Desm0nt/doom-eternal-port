@@ -50,10 +50,10 @@
 
 // ---------------------------------------------------------------- registry
 enum { MK_BUFFER, MK_MEMORY, MK_IMAGE, MK_VIEW, MK_SAMPLER, MK_DSL, MK_PL, MK_RP, MK_FB, MK_PIPE, MK_PCACHE, MK_POOL, MK_CB, MK_FENCE,
-       MK_DPOOL, MK_DSET, MK_QPOOL, MK_SMOD, MK_KINDS };
+       MK_DPOOL, MK_DSET, MK_QPOOL, MK_SMOD, MK_EVENT, MK_KINDS };   // [ETERNAL 2.13] MK_EVENT
 static const char *const mk_kind_name[MK_KINDS] = {"buffer", "memory", "image", "view", "sampler", "set layout", "pipeline layout", "render pass",
                                                    "framebuffer", "pipeline", "pipeline cache", "command pool", "command buffer", "fence",
-                                                   "descriptor pool", "descriptor set", "query pool", "shader module"};
+                                                   "descriptor pool", "descriptor set", "query pool", "shader module", "event"};
 #define MK_U __attribute__((unused))
 typedef struct mk_dw {   // one written descriptor (stage 3)
     uint32_t binding, elem; VkDescriptorType type;
@@ -153,6 +153,7 @@ enum { MK_E_BEGIN_CB = 1, MK_E_END_CB, MK_E_SUBMIT, MK_E_PRESENT, MK_E_PRESENT_W
        MK_E_COPY_IMG_BUF,                                                        // [stage 5.1 A5] image -> buffer copies (logged with mk_depth_on only)
        MK_E_NEXT_SUBPASS, MK_E_EXECUTE,                                          // [P10] a[0] of EXECUTE: one secondary buffer (an entry each)
        MK_E_FILL_BUF,                                                            // [ETERNAL pool] a[0] buffer, off[0] offset, off[1] size, u[0] word
+       MK_E_SET_EVENT,                                                           // [ETERNAL 2.13] a[0] event, u[0] stage mask
        MK_E_N };
 static const char *const mk_ev_name[MK_E_N] MK_U = {"?", "begin", "end", "submit", "present", "present-wait", "barrier", "copy-buf-img", "copy-img",
     "blit", "clear-color-img", "clear-ds-img", "begin-rp", "end-rp", "clear-att", "bind-pipe", "bind-sets", "bind-vb", "bind-ib", "viewport",
@@ -161,7 +162,8 @@ static const char *const mk_ev_name[MK_E_N] MK_U = {"?", "begin", "end", "submit
     "copy-buf", "push",                                                  // [stage 4: GPU BC route]
     "copy-img-buf",                                                      // [stage 5.1 A5]
     "next-subpass", "execute",                                           // [P10]
-    "fill-buf"};                                                         // [ETERNAL pool]
+    "fill-buf",                                                          // [ETERNAL pool]
+    "set-event"};                                                        // [ETERNAL 2.13]
 typedef struct mk_ev {
     int op; VkCommandBuffer cb; uint64_t seq;
     uint64_t a[4];                 // handles (image / buffer / pipeline / set / pass / framebuffer / fence), by op
@@ -640,6 +642,9 @@ static void mk_replay(mk_obj *cbo, VkCommandBuffer cb); static mk_obj mk_subview
 static void mk_jr_submit(mk_obj *cbo, VkCommandBuffer cb, const mk_ev *sub);   // [stage 5.5]
 static void mk_xfer_exec(const mk_obj *cbo, VkCommandBuffer cb);   // [ETERNAL pool]
 static VkCommandBuffer mk_last_submitted;
+static void mk_events_exec(const mk_obj *cbo, VkCommandBuffer cb);   // [ETERNAL 2.13] below vkCmdSetEvent
+static int mk_no_events MK_U;   // [ETERNAL 2.13] 1: vkGetDeviceProcAddr hands out no event entry points
+static int mk_event_hold MK_U; static uint64_t mk_events_set MK_U;
 VkResult vkQueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFence fence) {
     pthread_mutex_lock(&mk_mu);
     if (mk_fail_submit > 0) { mk_fail_submit--; pthread_mutex_unlock(&mk_mu); return VK_ERROR_DEVICE_LOST; }
@@ -650,7 +655,7 @@ VkResult vkQueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFence fe
         const VkCommandBuffer cb = si[i].pCommandBuffers[j];
         mk_obj *o = mk_cb(cb, "vkQueueSubmit", 2); mk_last_submitted = cb;
         mk_ev *e = mk_log(cb, MK_E_SUBMIT); e->a[0] = (uint64_t)(uintptr_t)fence; e->qlock = mk_qlock_depth; e->u[0] = (uint32_t)s;
-        if (o) { mk_replay(o, cb); if (mk_fence_hold) o->pend_seq = s; if (mk_exec_xfer) mk_xfer_exec(o, cb); }
+        if (o) { mk_replay(o, cb); if (mk_fence_hold) o->pend_seq = s; if (mk_exec_xfer) mk_xfer_exec(o, cb); mk_events_exec(o, cb); }
         if (o && mk_jr_on) mk_jr_submit(o, cb, e);   // [stage 5.5]
     }
     if (mk_jr_on && !mk_jr_recording()) mk_ev_base = mk_seq;   // [stage 5.5] nothing records: the log starts again
@@ -719,6 +724,48 @@ static mk_ev *mk_cmd(VkCommandBuffer cb, const char *fn, int op) {   // under mk
     mk_cb(cb, fn, 1); return mk_log(cb, op);
 }
 #define MK_H(x) ((uint64_t)(uintptr_t)(x))
+// [ETERNAL 2.13] events (vkCmdSetEvent): a submitted buffer's events are set at once (the GPU passed them: mk_fence_hold keeps the fence pending,
+// the model of "the point passed, the submit not finished"); mk_event_hold = 1: never set by the GPU (the fallback to the fence). The host
+// may set / reset / read them; a reset of an event a buffer in flight sets is an error (VUID-vkResetEvent-event-03821 / -03822).
+static void mk_events_exec(const mk_obj *cbo, VkCommandBuffer cb) {   // under mk_mu
+    for (uint64_t seq = cbo->ev_first + 1; seq < mk_seq; seq++) {
+        const mk_ev *e = mk_ev_at(seq);
+        if (!e || e->cb != cb) continue;
+        if (e->op == MK_E_END_CB) break;
+        if (e->op != MK_E_SET_EVENT) continue;
+        mk_obj *ev = mk_find(e->a[0], MK_EVENT);
+        if (!ev) { mk_err("submit of a vkCmdSetEvent of a dead event"); continue; }
+        ev->pend_seq = mk_sub_seq;
+        if (!mk_event_hold) { ev->signaled = 1; mk_events_set++; }
+    }
+}
+VkResult vkCreateEvent(VkDevice d, const VkEventCreateInfo *ci, const VkAllocationCallbacks *a, VkEvent *out) {
+    (void)a; (void)ci; mk_dev_check(d, "vkCreateEvent");
+    pthread_mutex_lock(&mk_mu); mk_obj *o; const uint64_t h = mk_new(MK_EVENT, &o); pthread_mutex_unlock(&mk_mu);
+    *out = (VkEvent)(uintptr_t)h; return VK_SUCCESS;
+}
+void vkDestroyEvent(VkDevice d, VkEvent e, const VkAllocationCallbacks *a) { (void)a; (void)d; if (e) mk_del(MK_H(e), MK_EVENT); }
+VkResult vkGetEventStatus(VkDevice d, VkEvent e) {
+    (void)d; pthread_mutex_lock(&mk_mu); mk_obj *o = mk_find(MK_H(e), MK_EVENT); VkResult r = VK_ERROR_DEVICE_LOST;
+    if (!o) mk_err("vkGetEventStatus of a dead event"); else r = o->signaled ? VK_EVENT_SET : VK_EVENT_RESET;
+    pthread_mutex_unlock(&mk_mu); return r;
+}
+VkResult vkSetEvent(VkDevice d, VkEvent e) { (void)d; pthread_mutex_lock(&mk_mu); mk_obj *o = mk_find(MK_H(e), MK_EVENT); if (o) o->signaled = 1; else mk_err("vkSetEvent of a dead event"); pthread_mutex_unlock(&mk_mu); return VK_SUCCESS; }
+VkResult vkResetEvent(VkDevice d, VkEvent e) {
+    (void)d; pthread_mutex_lock(&mk_mu); mk_obj *o = mk_find(MK_H(e), MK_EVENT);
+    if (!o) mk_err("vkResetEvent of a dead event");
+    else {
+        for (uint32_t i = 0; i < mk_nobj; i++) { const mk_obj *c = mk_obj_tab[i]; if (c->kind == MK_CB && c->live && c->pend_seq && c->pend_seq >= o->pend_seq && o->pend_seq) { mk_err("vkResetEvent of an event a command buffer in flight sets"); break; } }
+        o->signaled = 0;
+    }
+    pthread_mutex_unlock(&mk_mu); return VK_SUCCESS;
+}
+void vkCmdSetEvent(VkCommandBuffer cb, VkEvent ev, VkPipelineStageFlags st) {
+    pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdSetEvent", MK_E_SET_EVENT); e->a[0] = MK_H(ev); e->u[0] = st;
+    if (!mk_find(MK_H(ev), MK_EVENT)) mk_err("vkCmdSetEvent of a dead event");
+    if (st & VK_PIPELINE_STAGE_HOST_BIT) mk_err("vkCmdSetEvent with the HOST stage");
+    pthread_mutex_unlock(&mk_mu);
+}
 void vkCmdBeginRenderPass(VkCommandBuffer cb, const VkRenderPassBeginInfo *bi, VkSubpassContents c) {
     pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdBeginRenderPass", MK_E_BEGIN_RP);
     e->a[0] = MK_H(bi->renderPass); e->a[1] = MK_H(bi->framebuffer); e->rect = bi->renderArea; e->u[0] = (uint32_t)c; e->u[1] = bi->clearValueCount;
@@ -896,6 +943,13 @@ PFN_vkVoidFunction vkGetDeviceProcAddr(VkDevice d, const char *name) {
     if (mk_placed_ext && !strcmp(name, "vkUnmapMemory2KHR")) return (PFN_vkVoidFunction)mk_unmap2;
     if (mk_cond_ext && !strcmp(name, "vkCmdBeginConditionalRenderingEXT")) return (PFN_vkVoidFunction)mk_begin_cond;
     if (mk_cond_ext && !strcmp(name, "vkCmdEndConditionalRenderingEXT")) return (PFN_vkVoidFunction)mk_end_cond;
+    if (!mk_no_events) {   // [ETERNAL 2.13] the event entry points (core 1.0; route B fetches them here, libdm.so's trampolines lack them)
+        if (!strcmp(name, "vkCreateEvent")) return (PFN_vkVoidFunction)vkCreateEvent;
+        if (!strcmp(name, "vkDestroyEvent")) return (PFN_vkVoidFunction)vkDestroyEvent;
+        if (!strcmp(name, "vkResetEvent")) return (PFN_vkVoidFunction)vkResetEvent;
+        if (!strcmp(name, "vkGetEventStatus")) return (PFN_vkVoidFunction)vkGetEventStatus;
+        if (!strcmp(name, "vkCmdSetEvent")) return (PFN_vkVoidFunction)vkCmdSetEvent;
+    }
     return NULL;
 }
 // [/stage 4: queries]
@@ -1529,7 +1583,8 @@ static void mk_replay_x(mk_obj *cbo, mk_obj *src, VkCommandBuffer cb, mk_vstate 
         if (e->op == MK_E_SUBMIT || e->op == MK_E_BEGIN_CB) { MK_V("recording without its end"); break; }
         const int outside = e->op == MK_E_BARRIER || e->op == MK_E_COPY_BUF_IMG || e->op == MK_E_COPY_IMG || e->op == MK_E_BLIT_IMG || e->op == MK_E_CLEAR_COLOR_IMG ||
                             e->op == MK_E_CLEAR_DS_IMG || e->op == MK_E_DISPATCH || e->op == MK_E_RESET_QP || e->op == MK_E_BEGIN_RP || e->op == MK_E_COPY_Q ||
-                            e->op == MK_E_COPY_IMG_BUF;   // [stage 5.1 A5]
+                            e->op == MK_E_COPY_IMG_BUF ||   // [stage 5.1 A5]
+                            e->op == MK_E_SET_EVENT;        // [ETERNAL 2.13]
         if (outside && st.in) MK_V("not allowed inside a render pass");
         const int inside = e->op == MK_E_END_RP || e->op == MK_E_CLEAR_ATT || e->op == MK_E_DRAW || e->op == MK_E_DRAW_IDX ||
                            e->op == MK_E_BEGIN_Q || e->op == MK_E_END_Q ||   // [stage 4: queries] (the port's rule; [ETERNAL 2.6] conditional blocks may be outside: checked below)

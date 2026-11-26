@@ -35,6 +35,8 @@ struct vkn_mt_thr {
 };
 
 static vkn_mt_cfg g_cfg; static int g_on;
+static const char *g_calls_note;   // [2.13] vkn_mt_set_calls_note
+void vkn_mt_set_calls_note(const char *note) { g_calls_note = note; }
 static uint32_t g_nc1;   // nctx + 1
 static vkn_mt_ctx g_ctx[VKN_MT_CTX_MAX];
 static vkn_mt_thr *_Atomic g_thr[VKN_MT_THREADS + 1];   // [VKN_MT_THREADS] = the shared overflow record
@@ -250,14 +252,18 @@ void vkn_mt_census(vkn_mt_snap *o, int log) {
     o->kind = s_kind; o->ctx = s_ctx; o->tag = s_tag; o->tag_total = s_tagt;
     if (log) {
         const double sec = o->dt_ns ? o->dt_ns / 1e9 : 1, fr = o->frames ? (double)o->frames : 1;
-        vkn_logf("mt/10s: frames %llu (%.1f/s); calls %llu (%.0f/frame) on %u contexts, %llu not on a context; begins %llu, ends %llu, submits %llu; "
+        char calls[200];   // [2.13] the port says when nothing feeds the call counters (DM_VK_NATIVE=1: the entries are native, not routed through the census)
+        if (g_calls_note && !o->calls) snprintf(calls, sizeof calls, "calls not counted (%s)", g_calls_note);
+        else snprintf(calls, sizeof calls, "calls %llu (%.0f/frame) on %u contexts, %llu not on a context", (unsigned long long)o->calls, o->calls / fr, nc, (unsigned long long)o->noctx);
+        vkn_logf("mt/10s: frames %llu (%.1f/s); %s; begins %llu, ends %llu, submits %llu; "
                  "submits out of array order %llu, begin while recording %llu, end without begin %llu, same ring slot twice %llu, recording calls outside begin..end %llu; "
                  "threads writing %llu (of %llu known); hand-offs %llu (%.1f/frame); owner check %s: two writers at once %llu (since start %llu)",
-                 (unsigned long long)o->frames, o->frames / sec, (unsigned long long)o->calls, o->calls / fr, nc, (unsigned long long)o->noctx,
+                 (unsigned long long)o->frames, o->frames / sec, calls,
                  (unsigned long long)o->begins, (unsigned long long)o->ends, (unsigned long long)o->submits, (unsigned long long)o->order_errors,
                  (unsigned long long)o->double_begins, (unsigned long long)o->end_without_begin, (unsigned long long)o->slot_repeats, (unsigned long long)o->outside,
                  (unsigned long long)o->threads_active, (unsigned long long)o->threads_known, (unsigned long long)o->handoffs, o->handoffs / fr,
                  g_cfg.check ? "on" : "off (DM_VK_NATIVE_MTCHECK=1 turns it on)", (unsigned long long)o->collisions, (unsigned long long)o->collisions_total);
+        if (g_calls_note && !o->calls) goto lists_done;   // [2.13] (all zero: the lists say nothing)
         lb_t l = {.head = "mt contexts/10s (calls / threads / hand-offs): "};
         for (uint32_t c = 0; c < nc; c++) {
             unsigned th = 0; for (uint32_t i = 0; i <= VKN_MT_THREADS; i++) th += s_thr_ctx[(size_t)i * g_nc1 + c] != 0;
@@ -300,6 +306,7 @@ void vkn_mt_census(vkn_mt_snap *o, int log) {
             lb_flush(&l);
         }
         free(srt);
+    lists_done:;
     }
     free(kc);
     pthread_mutex_unlock(&g_census_mu);

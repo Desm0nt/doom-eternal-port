@@ -51,18 +51,20 @@
 #define RLX memory_order_relaxed
 int xbg_shader_control_key(const void *control_0x880, char out_hex17[17]);   // gfx/vulkan/engine/xbg_shader_key.c (pure)
 const char *dm_vk_shader_directory(void) __attribute__((weak));               // android/vulkan_present.cpp
+int etr_vkn_spv_fit_array(uint32_t **w, size_t *n, uint32_t binding, uint32_t cap) __attribute__((weak));   // [2.13] hle_etr_vkn_draw.c
+int etr_vkn_pool_resolve_any(const void *cpu, uint64_t n, VkBuffer *buf, uint64_t *off) __attribute__((weak));   // [2.13] hle_etr_vkn_pool.c
 
 enum { S_SUPPORT = 1, S_UNIFORM = 2, S_STORAGE = 3, S_C1 = 4, S_DRIVER0 = 5, S_DRIVER2 = 6, S_TEXTURE = 7, S_IMAGE = 8, S_TEX_UBO = 9, S_IMG_UBO = 10,
        S_SSBO_UBO = 11, S_TEX_POOL = 12, S_SAMP_POOL = 13, S_IMG_POOL = 14 };
 typedef struct { uint32_t binding, type, count, bytes, source, slot, sampler_slot, flags; } xbind;   // xbg_game.h xbg_shader_binding
 typedef struct { uint32_t magic, version, stage, binding_count, input_count, c1_bytes, spirv_bytes, reserved; } xhdr;   // xbg_shader_header
 enum { NB = 64, SUPPORT_BYTES = 1392 };
-enum { ST_QUEUED, ST_READY, ST_FAILED, ST_NOTCS };
-enum { W_NONE, W_MISSING, W_BADHDR, W_SOURCE, W_COUNT, W_POOLS, W_SPV, W_MODULE, W_LAYOUT, W_PIPE, W_NODEV, W_N };
+enum { ST_QUEUED, ST_READY, ST_FAILED, ST_NOTCS, ST_PARKED };   // [2.13] ST_PARKED: built before the bindless heaps, built again at its first dispatch after
+enum { W_NONE, W_MISSING, W_BADHDR, W_SOURCE, W_COUNT, W_POOLS, W_SPV, W_MODULE, W_LAYOUT, W_PIPE, W_NODEV, W_NOHEAP, W_N };
 static const char *const k_why[W_N] = {"-", "no bundle", "bad bundle", "unsupported binding source", "binding array", "bindless pools absent / too small",
-                                       "SPIR-V", "module refused", "set / pipeline layout refused", "pipeline refused", "no device"};
+                                       "SPIR-V", "module refused", "set / pipeline layout refused", "pipeline refused", "no device", "bindless heaps not made yet (parked)"};
 typedef struct etr_comp {
-    uint64_t key; _Atomic int state; uint8_t why, pools, nb, ndyn_u, ndyn_s; uint32_t bad_source;
+    uint64_t key; _Atomic int state; uint8_t why, pools, nb, ndyn_u, ndyn_s, fitted; uint32_t bad_source;   // [2.13] fitted: a pool array got the heap's length
     xbind b[NB]; VkDescriptorType vt[NB]; uint8_t dyn[NB];
     VkShaderModule mod; VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe;
     vkn_block c1; uint32_t c1_bytes; uint8_t *c1_src;
@@ -76,6 +78,8 @@ static _Atomic uintptr_t g_pm_k[PM_N]; static etr_comp *_Atomic g_pm_v[PM_N]; st
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER, g_done_cv = PTHREAD_COND_INITIALIZER;
 static etr_comp *g_q[Q_N]; static uint32_t g_qh, g_qt; static int g_busy, g_on, g_mode;
 static _Atomic uint64_t c_progs, c_queued, c_qlost, c_notcs, c_ready, c_failed[W_N], c_wait, c_wait_ns, c_built_ns, c_pool_moved, c_spv_rw;
+static _Atomic uint64_t c_fit, c_fit_progs, c_parked, c_unparked;   // [2.13] pool arrays fitted to the heap (and programs) / parked for the heaps, built again
+static int g_poolfit = 1;   // [2.13] DM_VK_NATIVE_POOLFIT
 static _Atomic uint64_t c_disp, c_disp_ind, c_disp_fail[ETR_CD_N], c_set_new, c_set_hit, c_set_gen, c_shadow, c_ph_tex, c_ph_img, c_ph_samp, c_zero_ubo, c_zero_ssbo,
                         c_ssbo_how[4], c_drv0, c_verify, c_verify_fail[ETR_CD_N], c_ubo_cut, c_pipe_bind, c_set_bind;
 static char g_bad_logged[8][17]; static int g_nbad_logged;
@@ -251,7 +255,7 @@ static int build(etr_comp *e, uint8_t *bytes, size_t len) {
         e->b[j + 1] = t;
     }
     for (int i = 1; i < e->nb; i++) if (e->b[i].binding == e->b[i - 1].binding) return fail(e, W_BADHDR);
-    uint32_t from[2], to[2]; int npool = 0, need_tex = 0, need_samp = 0;
+    uint32_t from[2], to[2], fit_b[NB], fit_c[NB]; int npool = 0, need_tex = 0, need_samp = 0, nfit = 0;
     for (int i = 0; i < e->nb; i++) {
         const xbind *b = &e->b[i];
         switch (b->source) {
@@ -265,9 +269,12 @@ static int build(etr_comp *e, uint8_t *bytes, size_t len) {
     vkn_heap *th = NULL, *sh = NULL;
     if (npool) {
         th = etr_vkn_tex_heap_any ? (vkn_heap *)etr_vkn_tex_heap_any() : NULL; sh = etr_vkn_samp_heap_any ? (vkn_heap *)etr_vkn_samp_heap_any() : NULL;
-        if (!th || !sh) return fail(e, W_POOLS);
+        if (!th || !sh) return fail(e, W_NOHEAP);   // [2.13] parked (work), built again once the heaps exist
         for (int i = 0; i < e->nb; i++)
-            if ((e->b[i].source == S_TEX_POOL && e->b[i].count > vkn_heap_cap(th)) || (e->b[i].source == S_SAMP_POOL && e->b[i].count > vkn_heap_cap(sh))) return fail(e, W_POOLS);
+            if ((e->b[i].source == S_TEX_POOL && e->b[i].count > vkn_heap_cap(th)) || (e->b[i].source == S_SAMP_POOL && e->b[i].count > vkn_heap_cap(sh))) {
+                if (!g_poolfit) return fail(e, W_POOLS);
+                fit_b[nfit] = e->b[i].binding; fit_c[nfit] = vkn_heap_cap(e->b[i].source == S_TEX_POOL ? th : sh); nfit++;   // [2.13] (npool <= 2)
+            }
         e->pools = 1;
     }
     (void)need_tex; (void)need_samp;
@@ -283,6 +290,12 @@ static int build(etr_comp *e, uint8_t *bytes, size_t len) {
     size_t nw = h.spirv_bytes / 4;
     uint32_t *w = malloc(h.spirv_bytes); if (!w) return fail(e, W_SPV);
     memcpy(w, bytes + off, h.spirv_bytes);
+    for (int q = 0; q < nfit; q++) {   // [2.13] the pool arrays the pack declares longer than our heap (65536 / 4096), before the set move
+        const int f = etr_vkn_spv_fit_array ? etr_vkn_spv_fit_array(&w, &nw, fit_b[q], fit_c[q]) : -1;
+        if (f < 0) { free(w); return fail(e, W_POOLS); }
+        if (f) atomic_fetch_add_explicit(&c_fit, 1, RLX);
+    }
+    if (nfit) e->fitted = 1;
     if (npool) {
         const int m = spv_move(w, nw, from, to, npool);
         if (m < 0) { free(w); return fail(e, W_SPV); }
@@ -333,16 +346,21 @@ static void work(etr_comp *e) {
             uint8_t *b = len >= 32 && len <= 16 * 1024 * 1024 ? malloc((size_t)len) : NULL;
             if (b && fread(b, 1, (size_t)len, f) == (size_t)len && !build(e, b, (size_t)len)) st = ST_READY;
             else if (!b) fail(e, W_BADHDR);
+            else if (e->why == W_NOHEAP) {   // [2.13] what build filled goes, the next build starts from nothing
+                if (e->c1.cpu) vkn_block_free(&e->c1);
+                memset(&e->c1, 0, sizeof e->c1); e->c1_bytes = 0; e->nb = 0; e->pools = e->ndyn_u = e->ndyn_s = e->fitted = 0; memset(e->dyn, 0, sizeof e->dyn);
+                st = ST_PARKED; atomic_fetch_add_explicit(&c_parked, 1, RLX);
+            }
             free(b);
         }
         fclose(f);
     }
-    if (st == ST_READY) atomic_fetch_add_explicit(&c_ready, 1, RLX);
+    if (st == ST_READY) { atomic_fetch_add_explicit(&c_ready, 1, RLX); if (e->fitted) atomic_fetch_add_explicit(&c_fit_progs, 1, RLX); }
     else if (st == ST_FAILED && g_nbad_logged < 8) {
         pthread_mutex_lock(&g_mu);
         if (g_nbad_logged < 8) { snprintf(g_bad_logged[g_nbad_logged++], 17, "%016llx", (unsigned long long)e->key);
-            LOG(RED "[vkn] comp: compute bundle %016llx not usable: %s%s%u (its dispatches are dropped)", (unsigned long long)e->key, k_why[e->why],
-                e->why == W_SOURCE ? " " : "", e->why == W_SOURCE ? e->bad_source : 0); }
+            char src[16] = ""; if (e->why == W_SOURCE) snprintf(src, sizeof src, " %u", e->bad_source);   // [2.13] (was "%s%s%u": "too small0")
+            LOG(RED "[vkn] comp: compute bundle %016llx not usable: %s%s (its dispatches are dropped)", (unsigned long long)e->key, k_why[e->why], src); }
         pthread_mutex_unlock(&g_mu);
     }
     atomic_fetch_add_explicit(&c_built_ns, vkn_now_ns() - t0, RLX);
@@ -366,9 +384,22 @@ void etr_vkn_comp_drain(void) {
     pthread_mutex_unlock(&g_mu);
 }
 // mode 1: a dispatch whose program is still being built waits for it (counted)
-static int wait_ready(const etr_comp *c) {
+static int heaps_exist(void) { return etr_vkn_tex_heap_any && etr_vkn_samp_heap_any && etr_vkn_tex_heap_any() && etr_vkn_samp_heap_any(); }
+static int wait_ready(const etr_comp *cc) {
+    etr_comp *c = (etr_comp *)(uintptr_t)cc;
     int s = atomic_load_explicit(&c->state, memory_order_acquire);
-    if (s != ST_QUEUED || g_mode != VKN_NATIVE) return s;
+    if (s == ST_PARKED && g_mode == VKN_NATIVE) {   // [2.13] the heaps came after its build: queued again (one caller wins)
+        if (!heaps_exist()) return ST_QUEUED;
+        int want = ST_PARKED;
+        if (atomic_compare_exchange_strong_explicit(&c->state, &want, ST_QUEUED, memory_order_acq_rel, memory_order_acquire)) {
+            pthread_mutex_lock(&g_mu);
+            if (g_qh - g_qt < Q_N) { g_q[g_qh++ % Q_N] = c; atomic_fetch_add_explicit(&c_unparked, 1, RLX); pthread_cond_signal(&g_cv); }
+            else { atomic_store_explicit(&c->state, ST_FAILED, RLX); atomic_fetch_add_explicit(&c_qlost, 1, RLX); }
+            pthread_mutex_unlock(&g_mu);
+        }
+        s = atomic_load_explicit(&c->state, memory_order_acquire);
+    }
+    if (s != ST_QUEUED || g_mode != VKN_NATIVE) return s == ST_PARKED ? ST_QUEUED : s;
     const uint64_t t0 = vkn_now_ns(); atomic_fetch_add_explicit(&c_wait, 1, RLX);
     pthread_mutex_lock(&g_mu);
     while ((s = atomic_load_explicit(&c->state, memory_order_acquire)) == ST_QUEUED) {
@@ -478,8 +509,8 @@ static uint64_t lighting_bytes(const etr_vkn_ops_ctx *st, const xbind *b, uint64
 // a buffer range of game memory -> descriptor (dynamic: offset in d->dyn); unaligned -> a shadow. 0 = ok
 static int buf_desc(resolved *rs, rdesc *d, uint64_t addr, uint64_t n, int storage, int writes, int dynamic, int verify) {
     VkBuffer b = VK_NULL_HANDLE; uint64_t off = 0;
-    vkn_pool *p = vkn_pool_find((const void *)(uintptr_t)addr, n);
-    if (!p || p->wrapped || vkn_pool_resolve((const void *)(uintptr_t)addr, n, &b, &off)) return -1;
+    if (etr_vkn_pool_resolve_any) { if (etr_vkn_pool_resolve_any((const void *)(uintptr_t)addr, n, &b, &off) < 0) return -1; }   // [2.13] + virtual pools
+    else { vkn_pool *p = vkn_pool_find((const void *)(uintptr_t)addr, n); if (!p || p->wrapped || vkn_pool_resolve((const void *)(uintptr_t)addr, n, &b, &off)) return -1; }
     const uint64_t al = storage ? g_ssbo_align : g_ubo_align;
     d->buf = b; d->range = n; d->dynamic = dynamic;
     if (off % al) {   // Vulkan cannot bind it where it lies: an aligned copy around the dispatch
@@ -677,7 +708,7 @@ int etr_vkn_comp_verify(int ctx, const etr_vkn_ops_ctx *st, const etr_comp *e) {
     atomic_fetch_add_explicit(&c_verify, 1, RLX);
     int r = ETR_CD_OK;
     if (!e) r = ETR_CD_NOPROG;
-    else { const int s = atomic_load_explicit(&e->state, memory_order_acquire); r = s == ST_READY ? ETR_CD_OK : s == ST_QUEUED ? ETR_CD_PENDING : ETR_CD_FAILED; }
+    else { const int s = atomic_load_explicit(&e->state, memory_order_acquire); r = s == ST_READY ? ETR_CD_OK : s == ST_QUEUED || s == ST_PARKED ? ETR_CD_PENDING : ETR_CD_FAILED; }
     if (!r) { static __thread resolved rs; r = resolve(e, st, &rs, 1); }
     if (r) atomic_fetch_add_explicit(&c_verify_fail[r], 1, RLX);
     return r;
@@ -760,15 +791,17 @@ void etr_vkn_comp_census(void) {
     const uint64_t k = atomic_load(&c_progs) + atomic_load(&c_ready) * 3 + atomic_load(&c_disp) * 5 + atomic_load(&c_verify) * 7;
     if (k == last) return;
     last = k;
-    uint64_t fl = 0; for (int i = 1; i < W_N; i++) fl += atomic_load(&c_failed[i]);
+    uint64_t fl = 0; for (int i = 1; i < W_N; i++) if (i != W_NOHEAP) fl += atomic_load(&c_failed[i]);   // [2.13] (parked programs are not failed)
     LOG("[vkn] comp programs: one-stage programs %llu, bundles queued %llu (lost %llu): compute ready %llu, not compute %llu, failed %llu (missing %llu, bad %llu, source %llu, "
-        "pools %llu, SPIR-V %llu, module %llu, layout %llu, pipeline %llu, no device %llu); pool arrays moved %llu, warp rewrites %llu; build %.0f ms; waits at a dispatch %llu (%.1f ms); "
+        "pools %llu, SPIR-V %llu, module %llu, layout %llu, pipeline %llu, no device %llu); [2.13] pool arrays fitted to the heap %llu in %llu programs (DM_VK_NATIVE_POOLFIT=%d), "
+        "parked before the heaps %llu (built again %llu); pool arrays moved %llu, warp rewrites %llu; build %.0f ms; waits at a dispatch %llu (%.1f ms); "
         "program map full %llu; subgroup %u, dynamic limits %u / %u",
         (unsigned long long)atomic_load(&c_progs), (unsigned long long)atomic_load(&c_queued), (unsigned long long)atomic_load(&c_qlost), (unsigned long long)atomic_load(&c_ready),
         (unsigned long long)atomic_load(&c_notcs), (unsigned long long)fl, (unsigned long long)atomic_load(&c_failed[W_MISSING]), (unsigned long long)atomic_load(&c_failed[W_BADHDR]),
         (unsigned long long)atomic_load(&c_failed[W_SOURCE]) + atomic_load(&c_failed[W_COUNT]), (unsigned long long)atomic_load(&c_failed[W_POOLS]), (unsigned long long)atomic_load(&c_failed[W_SPV]),
         (unsigned long long)atomic_load(&c_failed[W_MODULE]), (unsigned long long)atomic_load(&c_failed[W_LAYOUT]), (unsigned long long)atomic_load(&c_failed[W_PIPE]),
-        (unsigned long long)atomic_load(&c_failed[W_NODEV]), (unsigned long long)atomic_load(&c_pool_moved), (unsigned long long)atomic_load(&c_spv_rw), atomic_load(&c_built_ns) / 1e6,
+        (unsigned long long)atomic_load(&c_failed[W_NODEV]), (unsigned long long)atomic_load(&c_fit), (unsigned long long)atomic_load(&c_fit_progs), g_poolfit,
+        (unsigned long long)atomic_load(&c_parked), (unsigned long long)atomic_load(&c_unparked), (unsigned long long)atomic_load(&c_pool_moved), (unsigned long long)atomic_load(&c_spv_rw), atomic_load(&c_built_ns) / 1e6,
         (unsigned long long)atomic_load(&c_wait), atomic_load(&c_wait_ns) / 1e6, (unsigned long long)atomic_load(&c_pm_full), g_subgroup, g_dyn_ubo, g_dyn_ssbo);
     uint64_t df = 0, vf = 0; for (int i = 1; i < ETR_CD_N; i++) { df += atomic_load(&c_disp_fail[i]); vf += atomic_load(&c_verify_fail[i]); }
     LOG("%s[vkn] comp dispatches: recorded %llu (indirect %llu), dropped %llu (no program %llu, pending %llu, failed program %llu, UBO %llu, SSBO %llu, set %llu); verified (mode 2) %llu, would drop %llu "
@@ -795,13 +828,15 @@ uint64_t etr_vkn_comp_stat(const char *n) {
         {"drv0", &c_drv0}, {"verify", &c_verify}, {"pipe_bind", &c_pipe_bind}, {"set_bind", &c_set_bind},
         {"fail_noprog", &c_disp_fail[ETR_CD_NOPROG]}, {"fail_failed", &c_disp_fail[ETR_CD_FAILED]}, {"fail_ubo", &c_disp_fail[ETR_CD_UBO]}, {"fail_ssbo", &c_disp_fail[ETR_CD_SSBO]},
         {"fail_set", &c_disp_fail[ETR_CD_SET]}, {"vfail_noprog", &c_verify_fail[ETR_CD_NOPROG]}, {"vfail_failed", &c_verify_fail[ETR_CD_FAILED]},
-        {"bad_source", &c_failed[W_SOURCE]}, {"bad_pools", &c_failed[W_POOLS]}, {"bad_missing", &c_failed[W_MISSING]}};
+        {"bad_source", &c_failed[W_SOURCE]}, {"bad_pools", &c_failed[W_POOLS]}, {"bad_missing", &c_failed[W_MISSING]},
+        {"fit", &c_fit}, {"fit_progs", &c_fit_progs}, {"parked", &c_parked}, {"unparked", &c_unparked}};   // [2.13]
     for (unsigned i = 0; i < sizeof t / sizeof *t; i++) if (!strcmp(t[i].n, n)) return atomic_load(t[i].c);
     return 0;
 }
 int etr_vkn_comp_install(int mode) {
     if (g_on) return 0;
     g_mode = mode;
+    { const char *f = getenv("DM_VK_NATIVE_POOLFIT"); g_poolfit = !(f && *f && atoi(f) == 0); }   // [2.13]
     const char *e = getenv("DM_GFX_UBO_SSBO_CAP"); if (e && *e) { const uint64_t v = strtoull(e, NULL, 0); if (v) g_ssbo_cap = v; }
     if (etr_vkn_alongside("nvnProgramSetShaders", (void *)w_pset, (void **)&o_pset)) { LOG(RED "[vkn] comp: the nvnProgramSetShaders wrapper could not be registered: no compute programs"); return -1; }
     pthread_t t;

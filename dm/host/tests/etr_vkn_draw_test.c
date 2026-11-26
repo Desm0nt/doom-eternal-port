@@ -258,6 +258,12 @@ static uint8_t *g_mem; static vkn_pool *g_pool;
 #define A(o) ((uint64_t)(uintptr_t)(g_mem + (o)))
 static sync_t g_slot_sync[CTX_N][2], g_frame_sync[2];
 static uint8_t g_tpool[64], g_spool[64];
+static int g_pools_late;   // [2.13] run_park: the programs are set before the texture / sampler pools exist
+static void pools_init(void) {
+    CHECK(((uint8_t (*)(void *, const void *, ptrdiff_t, int))i_tpinit)(g_tpool, NULL, 0, 100) == 1);
+    CHECK(((uint8_t (*)(void *, const void *, ptrdiff_t, int))i_spinit)(g_spool, NULL, 0, 100) == 1);
+    ((void (*)(const void *, int, const void *, const void *))i_treg)(g_tpool, 3, &g_tex[CTX_N + 1], NULL);   // texture id 3
+}
 static void setup(const char *cost) {
     snprintf(g_dir, sizeof g_dir, "/tmp/etr_vkn_draw_test_%d", (int)getpid()); mkdir(g_dir, 0755);
     setenv("DM_VK_NATIVE", "1", 1); setenv("DM_VK_NATIVE_POOL", "0", 1); setenv("DM_VK_NATIVE_TEXMEM_MB", "64", 1); setenv("DM_VK_NATIVE_GATE_MS", "20", 1);
@@ -270,9 +276,7 @@ static void setup(const char *cost) {
     const char *why = NULL; g_pool = vkn_pool_create(1 << 20, 4096, VKN_PU_STREAM, 1, &why); CHECK(g_pool != NULL); g_mem = g_pool->cpu;
     for (int c = 0; c < CTX_N; c++) mktex(&g_tex[c], NVN_FORMAT_RGBA8, 64, 32, 100 + c);
     mktex(&g_tex[CTX_N], NVN_FORMAT_DEPTH32F_STENCIL8, 64, 32, 200); mktex(&g_tex[CTX_N + 1], NVN_FORMAT_RGBA8, 16, 16, 300);
-    CHECK(((uint8_t (*)(void *, const void *, ptrdiff_t, int))i_tpinit)(g_tpool, NULL, 0, 100) == 1);
-    CHECK(((uint8_t (*)(void *, const void *, ptrdiff_t, int))i_spinit)(g_spool, NULL, 0, 100) == 1);
-    ((void (*)(const void *, int, const void *, const void *))i_treg)(g_tpool, 3, &g_tex[CTX_N + 1], NULL);   // texture id 3
+    if (!g_pools_late) pools_init();
     const uint8_t *a[2] = {g_ctrl[0], g_ctrl[1]}, *b[1] = {g_ctrl[2]}, *c3[2] = {g_ctrl[0], g_ctrl[3]}, *d[2] = {g_ctrl[0], g_ctrl[4]}, *e[1] = {g_ctrl[5]};
     set_shaders(g_prog[0], 2, a); set_shaders(g_prog[1], 1, b); set_shaders(g_prog[2], 2, c3); set_shaders(g_prog[3], 2, d); set_shaders(g_prog[4], 1, e);
     etr_vkn_draw_drain(); etr_vkn_comp_drain();
@@ -407,6 +411,117 @@ static void run_pool3d0(void) {   // [хвосты 26.11] the 2.3 behaviour: a 3
 }
 // ---- [хвосты 26.11] scheme "в": the flag writer variant; the draw-part probes; byte indices with restart ----
 enum { SURF = 0x80000 };
+// ---- [2.13] the pool arrays of the packs (65536) against our heaps; programs built before the heaps; engine memory without a buffer ----
+static uint32_t g_fspv[128]; static uint32_t g_nfspv;
+static void fs_fit_spv(void) {   // a fragment module with real types: tex pool %60 (binding 16, 64 long), sampler pool %61 (binding 22, 65536 long)
+    const uint32_t w[] = {0x07230203u, 0x10000, 0, 200, 0,
+        4u << 16 | 71, 60, 33, 16, 4u << 16 | 71, 60, 34, 0, 4u << 16 | 71, 61, 33, 22, 4u << 16 | 71, 61, 34, 0,
+        4u << 16 | 21, 70, 32, 0, 4u << 16 | 43, 70, 71, 64, 4u << 16 | 43, 70, 72, 65536, 2u << 16 | 26, 73, 4u << 16 | 28, 74, 73, 72, 4u << 16 | 32, 75, 0, 74,
+        3u << 16 | 22, 76, 32, 9u << 16 | 25, 77, 76, 1, 0, 0, 0, 1, 0, 4u << 16 | 28, 78, 77, 71, 4u << 16 | 32, 79, 0, 78,
+        4u << 16 | 59, 79, 60, 0, 4u << 16 | 59, 75, 61, 0};
+    memcpy(g_fspv, w, sizeof w); g_nfspv = sizeof w / 4;
+}
+static uint8_t g_progF[0x2c10] __attribute__((aligned(16)));
+static void bundle_fit(void) {
+    fs_fit_spv();
+    const xb fs[] = {{4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, 256, 2, 0, ~0u, 0}, {16, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 64, 0, 12, 0, ~0u, 0x80000100u},
+                     {22, VK_DESCRIPTOR_TYPE_SAMPLER, 65536, 0, 13, 0, ~0u, 0}};
+    write_bundle(g_ctrl[6], 4, fs, 3, 0, NULL, 0, g_fspv, g_nfspv);
+}
+static void run_fit_pure(void) {   // etr_vkn_spv_fit_array on its own
+    fs_fit_spv();
+    uint32_t *w = malloc(g_nfspv * 4); memcpy(w, g_fspv, g_nfspv * 4); size_t n = g_nfspv;
+    CHECK_EQ(etr_vkn_spv_fit_array(&w, &n, 16, 100), 0);                                                   // 64 <= 100: nothing
+    CHECK_EQ(etr_vkn_spv_fit_array(&w, &n, 22, 4096), 1); CHECK(n == g_nfspv + 12); CHECK_EQ(w[3], 203);   // 65536 -> 4096: 3 new ids
+    int seen_c = 0, seen_a = 0, seen_p = 0, var_t = 0;
+    for (size_t i = 5; i < n; i += w[i] >> 16) {
+        const uint32_t op = w[i] & 0xffff;
+        if (op == 43 && w[i + 2] == 200 && w[i + 3] == 4096 && w[i + 1] == 70) seen_c = 1;
+        if (op == 28 && w[i + 1] == 201 && w[i + 2] == 73 && w[i + 3] == 200) seen_a = 1;
+        if (op == 32 && w[i + 1] == 202 && w[i + 2] == 0 && w[i + 3] == 201) seen_p = 1;
+        if (op == 59 && w[i + 2] == 61) var_t = (int)w[i + 1];
+    }
+    CHECK(seen_c && seen_a && seen_p); CHECK_EQ(var_t, 202);
+    CHECK_EQ(etr_vkn_spv_fit_array(&w, &n, 22, 4096), 0);   // fits now
+    CHECK_EQ(etr_vkn_spv_fit_array(&w, &n, 99, 4096), 0);   // no such variable
+    free(w);
+    // a spec-constant length: not rewritable
+    uint32_t sp[128]; memcpy(sp, g_fspv, g_nfspv * 4); for (uint32_t i = 5; i < g_nfspv; i += sp[i] >> 16) if ((sp[i] & 0xffff) == 43 && sp[i + 2] == 72) sp[i] = (sp[i] & 0xffff0000u) | 50;
+    uint32_t *w2 = malloc(g_nfspv * 4); memcpy(w2, sp, g_nfspv * 4); size_t n2 = g_nfspv;
+    CHECK_EQ(etr_vkn_spv_fit_array(&w2, &n2, 22, 4096), -1); free(w2);
+}
+static void run_fit(void) {   // the pack's 65536-long sampler array against our heap of 100: fitted, drawn
+    setup(NULL); bundle_fit();
+    const uint8_t *f[2] = {g_ctrl[0], g_ctrl[6]}; set_shaders(g_progF, 2, f); etr_vkn_draw_drain();
+    CHECK_EQ(etr_vkn_draw_stat("ready"), 4); CHECK_EQ(etr_vkn_draw_stat("fit"), 1); CHECK_EQ(etr_vkn_draw_stat("fit_progs"), 1); CHECK_EQ(etr_vkn_draw_stat("gw_pools"), 0);
+    g_since = mk_seq; frame_draws(0);
+    const int before = count_ops(g_cb7, MK_E_DRAW_IDX);
+    for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][1], UINT64_MAX); begin(cbuf(c, 1)); }
+    void *c7 = cbuf(7, 1); engine_cache(7, &g_tex[7], &g_tex[CTX_N], 0x4000); setrt(c7, &g_tex[7], &g_tex[CTX_N]); set4(i_vp, c7, 0, 0, 64, 32);
+    bind_prog(c7, g_progF); const NVNbufferRange fs[1] = {{A(0x1000), 256}}, vs[3] = {{A(0x1100), 256}, {A(0x1200), 256}, {A(0x1300), 256}};
+    bind_ubos(c7, NVN_SHADER_STAGE_FRAGMENT, 0, 1, fs); bind_ubos(c7, NVN_SHADER_STAGE_VERTEX, 0, 3, vs); bind_ubo(c7, NVN_SHADER_STAGE_VERTEX, 8, A(0x1800), 16);
+    const NVNbufferRange v0 = {A(0x2000), 64 * 16}; bind_vbs(c7, 0, 1, &v0);
+    const VkCommandBuffer cb = etr_vkn_rec_cb(etr_vkn_rec_cur(c7)); g_since = mk_seq;
+    draw_el(c7, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000));
+    CHECK_EQ(count_ops(cb, MK_E_DRAW_IDX), 1); (void)before;
+    for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, 1))); qfence(&g_slot_sync[c][1]); }
+    qfence(&g_frame_sync[1]); flush(); swait(&g_frame_sync[1], UINT64_MAX);
+    etr_vkn_draw_census();
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+static void run_fit0(void) {   // DM_VK_NATIVE_POOLFIT=0: the 2.3 behaviour (С4/1): the program fails on the heap's size
+    setenv("DM_VK_NATIVE_POOLFIT", "0", 1);
+    setup(NULL); bundle_fit();
+    const uint8_t *f[2] = {g_ctrl[0], g_ctrl[6]}; set_shaders(g_progF, 2, f); etr_vkn_draw_drain();
+    CHECK_EQ(etr_vkn_draw_stat("ready"), 3); CHECK_EQ(etr_vkn_draw_stat("gfailed"), 2); CHECK_EQ(etr_vkn_draw_stat("gw_pools"), 1); CHECK_EQ(etr_vkn_draw_stat("fit"), 0);
+}
+static void run_park(void) {   // programs set before the pools' Initialize: parked, built again at their first draw once the heaps exist
+    g_pools_late = 1;
+    setup(NULL);
+    CHECK_EQ(etr_vkn_draw_stat("parked"), 2); CHECK_EQ(etr_vkn_draw_stat("ready"), 1); CHECK_EQ(etr_vkn_draw_stat("gfailed"), 1);   // A and C parked, B ready (no pool array), D missing
+    CHECK_EQ(etr_vkn_draw_stat("gw_pools"), 0);
+    // a draw of a parked program while the heaps are still absent: dropped as pending, not failed
+    for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][1], UINT64_MAX); begin(cbuf(c, 1)); }
+    void *c7 = cbuf(7, 1); engine_cache(7, &g_tex[7], &g_tex[CTX_N], 0x4000); setrt(c7, &g_tex[7], &g_tex[CTX_N]); bind_prog(c7, g_prog[0]);
+    draw_el(c7, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000));
+    CHECK_EQ(etr_vkn_draw_stat("drop_pending"), 1); CHECK_EQ(etr_vkn_draw_stat("drop_failed"), 0);
+    for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, 1))); qfence(&g_slot_sync[c][1]); }
+    qfence(&g_frame_sync[1]); flush(); swait(&g_frame_sync[1], UINT64_MAX);
+    pools_init();
+    g_since = mk_seq; frame_draws(0);
+    CHECK_EQ(etr_vkn_draw_stat("unparked"), 2); CHECK_EQ(etr_vkn_draw_stat("ready"), 3);
+    CHECK_EQ(count_ops(g_cb7, MK_E_DRAW_IDX), 6);   // as run_draw: 4 of A, C, the byte draw
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+static void run_copyfb(void) {   // indices / vertices in engine memory without a buffer (a wrapped pool): copied into the ring, drawn
+    setup(NULL);
+    uint8_t *eng = aligned_alloc(4096, 1 << 16); memset(eng, 0, 1 << 16);
+    vkn_pool *wp = vkn_pool_wrap(eng, 1 << 16, ~0ull); CHECK(wp && wp->wrapped);
+    for (int k = 0; k < 6; k++) ((uint16_t *)(eng + 0x100))[k] = (uint16_t)(5 - k);
+    for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][0], UINT64_MAX); begin(cbuf(c, 0)); }
+    void *c7 = cbuf(7, 0); engine_cache(7, &g_tex[7], &g_tex[CTX_N], 0x4000); setrt(c7, &g_tex[7], &g_tex[CTX_N]); set4(i_vp, c7, 0, 0, 64, 32);
+    bind_prog(c7, g_prog[0]);
+    const NVNbufferRange vs[3] = {{A(0x1100), 256}, {A(0x1200), 256}, {A(0x1300), 256}}, fs[2] = {{A(0x1000), 256}, {A(0x1400), 256}};
+    bind_ubos(c7, NVN_SHADER_STAGE_VERTEX, 0, 3, vs); bind_ubos(c7, NVN_SHADER_STAGE_FRAGMENT, 0, 2, fs);
+    const NVNbufferRange v0 = {(uint64_t)(uintptr_t)(eng + 0x1000), 64 * 16}; bind_vbs(c7, 0, 1, &v0);   // vertices there too
+    const VkCommandBuffer cb = etr_vkn_rec_cb(etr_vkn_rec_cur(c7)); g_since = mk_seq;
+    draw_el(c7, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, (uint64_t)(uintptr_t)(eng + 0x100));
+    CHECK_EQ(count_ops(cb, MK_E_DRAW_IDX), 1); CHECK_EQ(etr_vkn_draw_stat("ib_copy"), 1); CHECK_EQ(etr_vkn_draw_stat("vb_copy"), 1); CHECK_EQ(etr_vkn_draw_stat("drop_index"), 0);
+    { mk_ev ib; CHECK(nth_op(cb, MK_E_BIND_IB, 0, &ib)); mk_obj *b = mk_obj_of(ib.a[0]); const uint16_t *x = b && b->cpu ? (const uint16_t *)((const uint8_t *)b->cpu + ib.off[0]) : NULL;
+      CHECK(x && x[0] == 5 && x[5] == 0); }   // the copy holds the engine's indices
+    uint16_t stray[6] = {0}; draw_el(c7, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, (uint64_t)(uintptr_t)stray);   // in no pool at all: still dropped
+    CHECK_EQ(etr_vkn_draw_stat("drop_index"), 1); CHECK_EQ(etr_vkn_draw_stat("drop_res_none"), 1);
+    draw_ind(c7, (uint64_t)(uintptr_t)(eng + 0x100), A(0x3100));   // indirect from engine memory: its count is the GPU's, not copied
+    CHECK_EQ(etr_vkn_draw_stat("drop_index"), 2); CHECK_EQ(etr_vkn_draw_stat("drop_res_wrapped"), 1);
+    for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, 0))); qfence(&g_slot_sync[c][0]); }
+    qfence(&g_frame_sync[0]); flush(); swait(&g_frame_sync[0], UINT64_MAX);
+    etr_vkn_draw_census();
+    vkn_pool_release(wp);
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
 static int gfx_binds(VkCommandBuffer cb) { int n = 0; mk_ev e; for (int k = 0; nth_op(cb, MK_E_BIND_PIPE, k, &e); k++) n += e.u[0] == VK_PIPELINE_BIND_POINT_GRAPHICS; return n; }   // (2.6's fold is a compute bind)   // the engine's surface report array (slot * 32) in pool memory
 static win_t g_win; static sync_t g_acq_sync; static int g_present;   // run_passkey: frames end with a present (the profiler counts frames by them)
 static void frame_v(int slot) {
@@ -566,6 +681,12 @@ int main(void) {
     { const char *a = strstr(out, "AKEY "); char want[160] = "?"; if (a) snprintf(want, sizeof want, "OPAQUE pass fs=%.16s RGBA8 +D32FS8 64x32", a + 5); HAS(want); }
     HAS("DEPTH_OCCLUSION pass fs=none depth-only D32FS8 64x32"); CHECK(!strstr(out, "pass fs=?"));
     CHECK(run(run_sets, "run_sets", out, sizeof out) == 0);
+    CHECK(run(run_fit_pure, "run_fit_pure", out, sizeof out) == 0);   // [2.13]
+    CHECK(run(run_fit, "run_fit", out, sizeof out) == 0); HAS("pool arrays fitted to the heap 1 in 1 programs (DM_VK_NATIVE_POOLFIT=1)"); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+    CHECK(run(run_fit0, "run_fit0", out, sizeof out) == 0); HAS(RED "[vkn] draw: graphics program"); HAS("bindless heaps absent / too small (bundle ");
+    CHECK(run(run_park, "run_park", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+    CHECK(run(run_copyfb, "run_copyfb", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+    HAS("copied into the ring: index 1"); HAS("(lookup: no pool), game call site main+"); HAS("engine-own pool");
     CHECK(run(run_oldoff, "run_oldoff", out, sizeof out) == 0); HAS("[vkn] old layers off (2.7): 7 switches forced: DM_GFX_NO_WARM=1 (was unset), DM_GFX_WARM_SHADERS=0 (was 1)");
     CHECK(run(run_oldoff_bisect, "run_oldoff_bisect", out, sizeof out) == 0); HAS("DM_VK_NATIVE_OLD_OFF=0");
     CHECK(run(run_oldoff_mode2, "run_oldoff_mode2", out, sizeof out) == 0); CHECK(!strstr(out, "old layers off"));

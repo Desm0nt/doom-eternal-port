@@ -727,9 +727,10 @@ void etr_vkn_state_census(void) {
         if (d && g_pc >= 2 && o < (int)sizeof b - 60) o += snprintf(b + o, sizeof b - (size_t)o, ", old path %llu binds (%.1f %%)", (unsigned long long)ob, 100.0 * (double)ob / (double)d);
     }
     vkn_pso_stats ps; vkn_pso_stats_get(&ps);
-    LOG("[vkn] state/10s: %llu draws, %llu passes, our pipeline binds %llu (%.1f %% of draws)%s%.1f%s; distinct keys %u, vertex layouts %u%s; by context: %s",
-        (unsigned long long)D, (unsigned long long)P, (unsigned long long)B, D ? 100.0 * (double)B / (double)D : 0.0, g_pc >= 2 ? ", old path's " : "",
-        g_pc >= 2 ? (D ? 100.0 * (double)O / (double)D : 0.0) : 0.0, g_pc >= 2 ? " %" : "", ps.entries, ps.vtx_ids, ps.table_full ? " (TABLE FULL)" : "", o ? b : "no draws");
+    char oldp[48] = "";   // [2.13] (was "%s%.1f%s": a stray "0.0" when PIPECHECK < 2)
+    if (g_pc >= 2) snprintf(oldp, sizeof oldp, ", old path's %.1f %%", D ? 100.0 * (double)O / (double)D : 0.0);
+    LOG("[vkn] state/10s: %llu draws, %llu passes, our pipeline binds %llu (%.1f %% of draws)%s; distinct keys %u, vertex layouts %u%s; by context: %s",
+        (unsigned long long)D, (unsigned long long)P, (unsigned long long)B, D ? 100.0 * (double)B / (double)D : 0.0, oldp, ps.entries, ps.vtx_ids, ps.table_full ? " (TABLE FULL)" : "", o ? b : "no draws");
     if (g_pc < 2) return;
     const uint64_t cmp = atomic_load(&c_pc_cmp), bad = atomic_load(&c_pc_bad);
     o = 0;

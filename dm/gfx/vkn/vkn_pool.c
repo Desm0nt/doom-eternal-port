@@ -386,6 +386,54 @@ vkn_pool *vkn_pool_create_placed(uint64_t size, uint64_t align, int use, uint64_
     pthread_mutex_unlock(&g_mu);
     return p;
 }
+// [2.13] Foreign memory the GPU can bind: a dma-buf fd (the engine's physical pool on the old path's AHardwareBuffer chunk, hle_nvn.c
+// phys_share) imported as VkDeviceMemory + a VkBuffer over it; the CPU keeps the owner's pointer (nothing mapped by us). The fd is ours after
+// the call (closed on failure; on success the import owns it). The memory type: the buffer's types that the fd allows, host-visible coherent
+// cached first (the old path's choice for these pages, xbg_game.cpp zc ahb_import), then coherent, then any.
+vkn_pool *vkn_pool_import_fd(void *cpu, uint64_t size, int fd, uint64_t tag, const char **why) {
+    const vkn_dev *d = vkn_device(); const char *w = NULL; *why = NULL;
+    if (!d) { if (fd >= 0) close(fd); *why = "no device"; return NULL; }
+    if (!cpu || !size || fd < 0) { if (fd >= 0) close(fd); *why = "bad arguments"; return NULL; }
+    pthread_mutex_lock(&g_mu);
+    const int full = g_allocs >= g_max_allocs; if (!full) g_allocs++;
+    pthread_mutex_unlock(&g_mu);
+    if (full) { close(fd); *why = "allocation count limit"; return NULL; }
+    vkn_pool *p = (vkn_pool *)calloc(1, sizeof *p);
+    VkBuffer b = VK_NULL_HANDLE; VkDeviceMemory m = VK_NULL_HANDLE; int t = -1;
+    const VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &g_xbuf, .size = size, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                                   .usage = k_usage | (g_devaddr ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0) | (g_cond ? VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT : 0)};
+    VkMemoryRequirements mr = {0};
+    if (!p) w = "no memory";
+    else if (vkCreateBuffer(d->dev, &bi, NULL, &b) != VK_SUCCESS) { b = VK_NULL_HANDLE; w = "buffer creation failed"; }
+    if (!w) {
+        vkGetBufferMemoryRequirements(d->dev, b, &mr);
+        uint32_t bits = mr.memoryTypeBits;
+        PFN_vkGetMemoryFdPropertiesKHR fp = (PFN_vkGetMemoryFdPropertiesKHR)vkGetDeviceProcAddr(d->dev, "vkGetMemoryFdPropertiesKHR");
+        if (fp) { VkMemoryFdPropertiesKHR fq = {.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR}; if (fp(d->dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &fq) == VK_SUCCESS && (bits & fq.memoryTypeBits)) bits &= fq.memoryTypeBits; }
+        t = pick(&d->mem, bits, HV | HC | CA, 0); if (t < 0) t = pick(&d->mem, bits, HV | HC, 0); if (t < 0) t = pick(&d->mem, bits, 0, 0);
+        if (t < 0) w = "no memory type for the import";
+    }
+    if (!w) {
+        VkImportMemoryFdInfoKHR im = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, .fd = fd};
+        VkMemoryAllocateFlagsInfo fl = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .pNext = &im, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+        const VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = g_devaddr ? (const void *)&fl : (const void *)&im, .allocationSize = mr.size, .memoryTypeIndex = (uint32_t)t};
+        if (vkAllocateMemory(d->dev, &ai, NULL, &m) != VK_SUCCESS) { m = VK_NULL_HANDLE; w = "the import failed"; }
+        else fd = -1;   // (the import owns it)
+    }
+    if (!w && vkBindBufferMemory(d->dev, b, m, 0) != VK_SUCCESS) w = "bind failed";
+    if (w) {
+        destroy_mem(d, b, m); free(p); if (fd >= 0) close(fd);
+        pthread_mutex_lock(&g_mu); g_allocs--; g_st.refused++; pthread_mutex_unlock(&g_mu);
+        *why = w; return NULL;
+    }
+    p->cpu = (uint8_t *)cpu; p->size = size; p->buf = b; p->buf_off = 0; p->mem = m; p->mem_off = 0; p->mtype = (uint32_t)t;
+    p->use = VKN_PU_STREAM; p->coherent = (d->mem.memoryTypes[t].propertyFlags & HC) != 0; p->tag = tag; p->alloc = mr.size; p->imported = 1;
+    pthread_mutex_lock(&g_mu);
+    if (live_add(p)) { g_allocs--; g_st.refused++; pthread_mutex_unlock(&g_mu); destroy_mem(d, b, m); free(p); *why = "pool table full"; return NULL; }
+    g_st.created++; g_st.imported++; g_st.imported_bytes += size;
+    pthread_mutex_unlock(&g_mu);
+    return p;
+}
 vkn_pool *vkn_pool_wrap(void *cpu, uint64_t size, uint64_t tag) {
     if (!cpu || !size) return NULL;
     vkn_pool *p = (vkn_pool *)calloc(1, sizeof *p); if (!p) return NULL;
@@ -408,7 +456,7 @@ void vkn_pool_release(vkn_pool *p) {
     g_st.released++;
     // [pool fix 2] a placed pool's mapping goes now (its owner hands the address back right after this call), the memory after the grace
     if (p->placed == 1) { const vkn_dev *d = vkn_device(); if (d) unplace(d, p->mem, p->cpu, p->room); p->placed = 2; g_st.unplaced++; g_st.placed_live--; }
-    if (p->wrapped) { g_st.wrapped--; g_st.wrapped_bytes -= p->size; } else { g_st.live[p->use]--; g_st.bytes[p->use] -= p->size; }
+    if (p->wrapped) { g_st.wrapped--; g_st.wrapped_bytes -= p->size; } else if (p->imported) { g_st.imported--; g_st.imported_bytes -= p->size; } else { g_st.live[p->use]--; g_st.bytes[p->use] -= p->size; }   // [2.13]
     pthread_mutex_unlock(&g_mu);
     vkn_pool_collect(0);
 }
@@ -509,6 +557,7 @@ void vkn_pool_stats_get(vkn_pool_stats *s) {
     s->wrapped = g_st.wrapped; s->wrapped_bytes = g_st.wrapped_bytes; s->created = g_st.created; s->refused = g_st.refused; s->released = g_st.released;
     s->freed = g_st.freed; s->borrows = g_st.borrows; s->unborrows = g_st.unborrows; s->borrowed_live = g_st.borrowed_live; s->allocs = g_allocs;
     s->placed = g_st.placed; s->placed_live = g_st.placed_live; s->unplaced = g_st.unplaced; s->place_refused = g_st.place_refused;   // [pool fix 2]
+    s->imported = g_st.imported; s->imported_bytes = g_st.imported_bytes;   // [2.13]
     for (vkn_pool *p = g_pending; p; p = p->next) s->pending++;
     pthread_mutex_unlock(&g_mu);
 #define LD(f) s->f = __atomic_load_n(&g_st.f, __ATOMIC_RELAXED)   // the lock-free ones

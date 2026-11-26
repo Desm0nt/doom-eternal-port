@@ -34,9 +34,19 @@
 // [2.6 26.11] ReportValue / ReportCounter / ResetCounter / SetRenderEnable(Conditional) are package 2.6's (hle_etr_vkn_vis.c): the
 // begin / end of every recording calls it (query pools reset, results written before vkEndCommandBuffer).
 //
+// [2.13 26.11] Fence marks (С4/1: the StreamUpload job 0x33a717c waited 190 ms a second at main+0x33a7318). The engine fences the staging slot
+// of its stream uploads with a CommandBufferFenceSync at the START of the frame (0x329b06c, context MAIN: "the GPU has finished the previous
+// frame", the slot's copies were in its END_FRAME); 2.1 made such a sync done only when the whole vkQueueSubmit carrying MAIN finished - the
+// first 12 contexts of the frame - so the job waited a whole frame of GPU work longer than on Switch. Now a CommandBufferFenceSync of our
+// recording sets a VkEvent at its place (vkn_mtf_mark; outside a render pass: a sync fenced inside one is marked at the end of the buffer,
+// after the pass closes) and nvnSyncWait polls it (the submit fence stays the upper bound). The present (DM_VK_NATIVE_PRESENT_REST): the
+// presenter takes the window image in its resting layout (dm_vk_present_image_rest, android/vulkan_present.cpp), so the present has no
+// vkQueueSubmit of ours (С4/1: 3 a frame = the head at QueueFlush + the gated END_FRAME at the event signal + this one).
 // Switches (read once at install):
 //   DM_VK_NATIVE_SUBMIT   1 (default) one vkQueueSubmit of the frame list at the engine's QueueFlush; 0 = one per buffer, as the game
 //   DM_VK_NATIVE_GATE_MS  50: a closed event gate somebody needs (a wait, the present, the next flush) is forced open after this (red)
+//   DM_VK_NATIVE_FENCEMARK [2.13] 1 (default): CommandBufferFenceSync signals where it is recorded (a VkEvent); 0 = at the end of its submit (2.1)
+//   DM_VK_NATIVE_PRESENT_REST [2.13] 1 (default): present from the resting layout, no submit of ours; 0 = the transition submit + prologue (2.1)
 #ifdef DM_GAME_ETERNAL
 #include "hle.h"
 #include <pthread.h>
@@ -70,15 +80,49 @@ struct etr_vkn_rec {
     VkCommandBuffer cb; vkn_rp_rec *rp;
     NVNcommandHandle handle;            // the HLE handle of the last ended recording (the submit names it)
     sync_t *fs[FS_MAX]; uint32_t nfs;   // CommandBufferFenceSync of this recording: fenced with its serial at the queue
+    sync_t *pm[FS_MAX]; uint32_t npm;   // [2.13] the ones fenced inside a render pass: marked at the end of the buffer
 };
 static etr_vkn_rec g_rec[CTX_N];
-static int g_on, g_submit = 1, g_gate_ms = 50;
+static int g_on, g_submit = 1, g_gate_ms = 50, g_fmark = 1, g_prest = 1;   // [2.13] g_fmark: DM_VK_NATIVE_FENCEMARK, g_prest: DM_VK_NATIVE_PRESENT_REST
 static const uint8_t *g_base; static uint64_t g_size;
 static uint64_t g_cbaddr[CTX_N][2]; static _Atomic int g_found;
 static pthread_mutex_t g_scan_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_pres_serial[4];
 static _Atomic uint64_t c_begin_other, c_submit_other, c_fs_other, c_wait_hle, c_wait_never, c_present_noimg, c_presents, c_acquires, c_begin_fail, c_fs_full, c_gate_other;
 static _Atomic uint64_t g_frames;
+static _Atomic uint64_t c_mark_now, c_mark_late, c_mark_none, c_mark_early, c_mark_polls, c_mark_lost;   // [2.13]
+
+// ---- [2.13] the fence marks of syncs: sync -> token (open addressing, the engine has a few dozen syncs a frame); a QueueFenceSync or a mark-less
+// CommandBufferFenceSync of the same sync clears its entry ----
+enum { SM_BITS = 10, SM_N = 1 << SM_BITS };
+static struct { _Atomic uintptr_t s; _Atomic uint64_t t; } g_sm[SM_N];
+static uint32_t sm_h(uintptr_t p) { return (uint32_t)(((uint64_t)p >> 4) * 0x9e3779b97f4a7c15ull >> (64 - SM_BITS)); }
+static void sm_put(const void *sy, uint64_t tok) {   // tok 0 = clear
+    const uintptr_t k = (uintptr_t)sy;
+    for (uint32_t i = sm_h(k), n = 0; n < SM_N; n++, i = (i + 1) & (SM_N - 1)) {
+        uintptr_t v = atomic_load_explicit(&g_sm[i].s, memory_order_acquire);
+        if (v == k) { atomic_store_explicit(&g_sm[i].t, tok, memory_order_release); return; }
+        if (!v) {
+            if (!tok) return;
+            if (atomic_compare_exchange_strong(&g_sm[i].s, &v, k) || v == k) { atomic_store_explicit(&g_sm[i].t, tok, memory_order_release); return; }
+        }
+    }
+    if (tok) atomic_fetch_add_explicit(&c_mark_lost, 1, RLX);
+}
+static uint64_t sm_get(const void *sy) {
+    const uintptr_t k = (uintptr_t)sy;
+    for (uint32_t i = sm_h(k), n = 0; n < SM_N; n++, i = (i + 1) & (SM_N - 1)) {
+        const uintptr_t v = atomic_load_explicit(&g_sm[i].s, memory_order_acquire);
+        if (!v) return 0;
+        if (v == k) return atomic_load_explicit(&g_sm[i].t, memory_order_acquire);
+    }
+    return 0;
+}
+static void mark_sync(etr_vkn_rec *r, sync_t *o, int late) {   // a VkEvent at this point of r's buffer (outside a pass) for sync o
+    uint64_t tok = 0;
+    if (vkn_mtf_mark((uint32_t)r->ctx, &tok) == 0) { sm_put(o, tok + 1); atomic_fetch_add_explicit(late ? &c_mark_late : &c_mark_now, 1, RLX); }   // (+1: a token may be 0)
+    else { sm_put(o, 0); atomic_fetch_add_explicit(&c_mark_none, 1, RLX); }
+}
 
 int etr_vkn_frame_submit_level(void) { return g_submit; }
 
@@ -142,7 +186,7 @@ static void n_begin(NVNcommandBuffer *c) {
     const uint32_t slot = (uint32_t)(v & 1);
     if (r->rec) { vkn_rp_rec_close(r->rp); if (etr_vkn_vis_rec_end) etr_vkn_vis_rec_end(r); vkn_mprof_rec_close((uint32_t)r->ctx, r->cb); vkn_mtf_end((uint32_t)r->ctx); r->rec = 0; }   // begun twice (counted by vkn_mtf)
     const VkCommandBuffer cb = vkn_mtf_begin((uint32_t)r->ctx, slot);
-    r->slot = slot; r->nfs = 0;
+    r->slot = slot; r->nfs = 0; r->npm = 0;
     if (!cb) { atomic_fetch_add_explicit(&c_begin_fail, 1, RLX); return; }
     r->cb = cb; vkn_rp_rec_begin(r->rp, cb, slot); r->rec = 1;
     vkn_mprof_rec_begin((uint32_t)r->ctx, slot, cb, atomic_load_explicit(&g_frames, RLX));   // [2.8]
@@ -159,6 +203,8 @@ static NVNcommandHandle n_end(NVNcommandBuffer *c) {
         // host reads (query results, particle counters, readback pools: plan 3.9), before its vkEndCommandBuffer
         if (r->ctx == CTX_N - 1) etr_vkn_ops_end_of_frame(r);
         vkn_rp_rec_close(r->rp);
+        for (uint32_t j = 0; j < r->npm; j++) mark_sync(r, r->pm[j], 1);   // [2.13] the syncs fenced inside a pass: marked here, outside it
+        r->npm = 0;
         if (etr_vkn_vis_rec_end) etr_vkn_vis_rec_end(r);   // [2.6] query / timestamp results into their reports (outside the pass, before vkEndCommandBuffer)
         vkn_mprof_rec_close((uint32_t)r->ctx, r->cb);   // [2.8] (no pass open: its bottom stamp, the canary)
         r->rec = 0;
@@ -186,6 +232,7 @@ static void n_submit(NVNqueue *q, int n, const NVNcommandHandle *h) {
 static void n_qfence(NVNqueue *q, NVNsync *s, NVNsyncCondition cond, int flags) {
     (void)q; (void)cond; (void)flags;
     sync_t *o = (sync_t *)s; o->fence = vkn_mtf_queued(); o->fenced = SYNC_OURS;
+    if (g_fmark) sm_put(o, 0);   // [2.13] (a queue fence: the submit's fence, no mark)
 }
 static void n_cbfence(NVNcommandBuffer *c, NVNsync *s, NVNsyncCondition cond, int flags) {
     etr_vkn_rec *r = etr_vkn_rec_cur(c);
@@ -193,6 +240,10 @@ static void n_cbfence(NVNcommandBuffer *c, NVNsync *s, NVNsyncCondition cond, in
     sync_t *o = (sync_t *)s; o->fence = SERIAL_PENDING; o->fenced = SYNC_OURS;   // not done until this buffer is queued and finished
     if (r->nfs < FS_MAX) r->fs[r->nfs++] = o;
     else { atomic_fetch_add_explicit(&c_fs_full, 1, RLX); o->fence = vkn_mtf_queued() + CTX_N; }   // (never: a recording fences a few)
+    if (g_fmark) {   // [2.13] signalled where it stands in the buffer (Switch), not at the end of the submit
+        if (!vkn_rp_is_open(r->rp)) mark_sync(r, o, 0);
+        else { sm_put(o, 0); if (r->npm < FS_MAX) r->pm[r->npm++] = o; else atomic_fetch_add_explicit(&c_mark_none, 1, RLX); }
+    }
 }
 static void n_qflush(NVNqueue *q) { (void)q; vkn_mtf_flush(); }
 static NVNsyncWaitResult n_wait(const NVNsync *s, uint64_t timeout) {
@@ -200,6 +251,12 @@ static NVNsyncWaitResult n_wait(const NVNsync *s, uint64_t timeout) {
     if (o->fenced == SYNC_OURS) {
         if (vkn_mtf_done(o->fence)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
         if (o->fence == SERIAL_PENDING) return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;   // its buffer is not even queued yet
+        const uint64_t tok = g_fmark ? sm_get(o) : 0;
+        if (tok) {   // [2.13] the GPU may have passed the fence's place long before its submit ends: the mark, the submit's fence bounds it
+            if (vkn_mtf_mark_done(tok - 1)) { atomic_fetch_add_explicit(&c_mark_early, 1, RLX); return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED; }
+            atomic_fetch_add_explicit(&c_mark_polls, 1, RLX);
+            return vkn_mtf_wait_mark(o->fence, timeout, tok - 1) ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
+        }
         return vkn_mtf_wait(o->fence, timeout) ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
     }
     if (!o->fenced) { atomic_fetch_add_explicit(&c_wait_never, 1, RLX); return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED; }   // as the HLE (DOOM): threshold 0 is reached
@@ -255,7 +312,8 @@ int etr_vkn_frame_install(const void *main_base, uint64_t main_size) {
     g_submit = !e || !*e ? 1 : !strcmp(e, "0") ? 0 : !strcmp(e, "1") ? 1 : -1;
     if (g_submit < 0) { LOG(RED "[vkn] DM_VK_NATIVE_SUBMIT=%s: not 0 / 1, using 1", e); g_submit = 1; }
     g_gate_ms = env_int("DM_VK_NATIVE_GATE_MS", 50); if (g_gate_ms <= 0) g_gate_ms = 50;
-    const vkn_mtf_cfg cfg = {.nctx = CTX_N, .submit = g_submit ? VKN_MTF_SUBMIT_ONE : VKN_MTF_SUBMIT_EACH, .gate_ms = (uint32_t)g_gate_ms};
+    g_fmark = env_int("DM_VK_NATIVE_FENCEMARK", 1) != 0; g_prest = env_int("DM_VK_NATIVE_PRESENT_REST", 1) != 0;   // [2.13]
+    const vkn_mtf_cfg cfg = {.nctx = CTX_N, .submit = g_submit ? VKN_MTF_SUBMIT_ONE : VKN_MTF_SUBMIT_EACH, .gate_ms = (uint32_t)g_gate_ms, .present_rest = g_prest};
     if (vkn_mtf_init(&cfg)) return -1;
     for (int i = 0; i < CTX_N; i++) { g_rec[i].ctx = i; g_rec[i].rp = vkn_rp_rec_new((uint32_t)i); if (!g_rec[i].rp) { LOG(RED "[vkn] frame: out of memory"); return -1; } }
     static const struct { const char *n; void *f; } k_nat[] = {
@@ -268,8 +326,10 @@ int etr_vkn_frame_install(const void *main_base, uint64_t main_size) {
     bad |= etr_vkn_alongside("nvnEventSignal", (void *)w_signal, (void **)&o_signal) != 0;
     g_on = 1;
     LOG("%s[vkn] frame (package 2.1): %u native entries (begin / end / submit / fences / flush / waits / event wait / acquire / present) + EventSignal alongside; "
-        "DM_VK_NATIVE_SUBMIT=%d (%s), DM_VK_NATIVE_GATE_MS=%d", bad ? RED : "", (unsigned)(sizeof k_nat / sizeof k_nat[0]), g_submit,
-        g_submit ? "one vkQueueSubmit of the 13 context buffers at the engine's QueueFlush" : "one vkQueueSubmit per buffer, as the game", g_gate_ms);
+        "DM_VK_NATIVE_SUBMIT=%d (%s), DM_VK_NATIVE_GATE_MS=%d; [2.13] DM_VK_NATIVE_FENCEMARK=%d (%s), DM_VK_NATIVE_PRESENT_REST=%d (%s)", bad ? RED : "", (unsigned)(sizeof k_nat / sizeof k_nat[0]), g_submit,
+        g_submit ? "one vkQueueSubmit of the 13 context buffers at the engine's QueueFlush" : "one vkQueueSubmit per buffer, as the game", g_gate_ms,
+        g_fmark, g_fmark ? "CommandBufferFenceSync signals where it stands in the buffer: a VkEvent" : "at the end of its submit", g_prest,
+        g_prest ? "the presenter takes the image from its resting layout, no submit of ours" : "a transition submit a present");
     return bad ? -1 : 0;
 }
 
@@ -295,6 +355,18 @@ void etr_vkn_frame_census(void) {
         (unsigned long long)(s.end_fail - p.end_fail), (unsigned long long)(s.submit_fail - p.submit_fail), (unsigned long long)(s.fence_timeouts - p.fence_timeouts),
         (unsigned long long)s.max_list, (unsigned long long)(other - pother), (unsigned long long)(so - psub_other), (unsigned long long)atomic_load(&c_wait_hle),
         (unsigned long long)atomic_load(&c_wait_never));
+    // [2.13] why each vkQueueSubmit happened (per frame), who forced gates, the fence marks
+    static const char *const cn[VKN_MTF_C_N] = {"QueueFlush", "event signal (gated tail)", "present (pump)", "present (own)", "wait before the flush", "begin of a listed buffer", "list full / submit 0", "end"};
+    char b[600]; int o = 0;
+    for (int c = 0; c < VKN_MTF_C_N; c++) { const uint64_t v = s.submits_by[c] - p.submits_by[c]; if (v) o += snprintf(b + o, sizeof b - (size_t)o, "%s%s %.2f", o ? ", " : "", cn[c], v / n); }
+    char gfb[300]; int go = 0;
+    for (int c = 0; c < VKN_MTF_C_N; c++) { const uint64_t v = s.gate_forced_by[c] - p.gate_forced_by[c]; if (v) go += snprintf(gfb + go, sizeof gfb - (size_t)go, "%s%s %llu", go ? ", " : "", cn[c], (unsigned long long)v); }
+    LOG("[vkn] frame submits/10s [2.13]: vkQueueSubmit a frame by cause: %s; gates forced by: %s; presents from the resting layout %llu (DM_VK_NATIVE_PRESENT_REST=%d); "
+        "fence marks (DM_VK_NATIVE_FENCEMARK=%d) since start: set at the fence %llu, at the end of the buffer (fenced in a pass) %llu, none (all used / no device) %llu (marks full %llu), "
+        "table lost %llu; waits: the mark already set %llu, marked waits %llu (ended by the mark %llu)",
+        o ? b : "none", go ? gfb : "none", (unsigned long long)(s.presents_rest - p.presents_rest), g_prest, g_fmark, (unsigned long long)atomic_load(&c_mark_now),
+        (unsigned long long)atomic_load(&c_mark_late), (unsigned long long)atomic_load(&c_mark_none), (unsigned long long)s.marks_full, (unsigned long long)atomic_load(&c_mark_lost),
+        (unsigned long long)atomic_load(&c_mark_early), (unsigned long long)atomic_load(&c_mark_polls), (unsigned long long)s.waits_by_mark);
     p = s; pf = f; pother = other; psub_other = so;
 }
 #endif

@@ -397,8 +397,17 @@ void etr_vkn_cmd_census(void) {
         else if (r == -2) g_vk_state = 2;
         else { LOG("[vkn] cmd: no Vulkan device for the recorder pools yet (dm_vk_handles absent or not up): the 13 recorder objects count without them"); g_vk_state = 3; }
     } else if (g_vk_state == 3 && vkn_device() && !vkn_mt_vk_init()) g_vk_state = 1;
+    // [2.13] DM_VK_NATIVE=1: no entry is routed through the counter (the native functions sit in the slots): the call lines would print zeros
+    // although tens of thousands of draws are recorded (С4/1) - they say so instead, and the draw / compute lines go (counts: draw/10s, comp)
+    const int idle_off = !g_routed && etr_vkn_mode() == VKN_NATIVE;
+    if (idle_off) vkn_mt_set_calls_note("DM_VK_NATIVE=1: the entries are native, package 1.4's counter is not in front of them; draws in draw/10s, dispatches in comp dispatches");
     vkn_mt_snap s;
     vkn_mt_census(&s, 1);
+    if (idle_off) {
+        static int told;
+        if (!told++) LOG("[vkn] cmd draws/10s, cmd compute/10s: not counted at DM_VK_NATIVE=1 (package 1.4's idle census needs the routed entries of DM_VK_NATIVE=2); the draws: draw/10s, the dispatches: comp dispatches");
+        return;
+    }
     // draws: through the wrappers / not
     uint64_t dw[NDRAWW], dw_all = 0, raw = 0;
     const uint32_t c1 = CTX_N + 1;

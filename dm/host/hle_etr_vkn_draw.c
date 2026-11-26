@@ -87,6 +87,8 @@
 #include "hle_etr_vkn_state.h"
 #include "hle_etr_vkn_draw.h"
 #include "hle_etr_vkn_vis.h"
+#include "hle_etr_vkn_pool.h"    // [2.13] engine memory for draws (virtual pools, imported physical pools)
+#include "hle_etr_vkn_stack.h"   // [2.13] etr_vkn_caller (the first red line of a drop names the game's call site)
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -110,7 +112,7 @@ static const VkShaderStageFlagBits k_vkst[5] = {VK_SHADER_STAGE_VERTEX_BIT, VK_S
 typedef struct { uint32_t binding, type, count, bytes, source, slot, sampler_slot, flags; } xbind;   // xbg_game.h xbg_shader_binding
 typedef struct { uint32_t magic, version, stage, binding_count, input_count, c1_bytes, spirv_bytes, reserved; } xhdr;   // xbg_shader_header
 
-static int g_on, g_cost = 0x3f, g_pool3d = 1;
+static int g_on, g_cost = 0x3f, g_pool3d = 1, g_poolfit = 1;   // [2.13] g_poolfit: DM_VK_NATIVE_POOLFIT
 static const uint8_t *g_base;
 int etr_vkn_draw_cost(void) { return g_cost; }
 
@@ -124,6 +126,8 @@ static _Atomic uint64_t c_draw, c_draw_ind, c_drop[DR_N], c_drop_told[DR_N], c_v
     c_ring_chunks, c_ring_fail, c_old_calls;
 static _Atomic uint64_t c_idx8, c_idx8_n, c_w_var, c_w_own, c_w_fail, c_pool3d;   // [хвосты 26.11]
 static _Atomic uint64_t c_progs, c_queued, c_qlost, c_ready, c_notgfx, c_gfailed, c_gwhy[16], c_spv_rw, c_build_ns, c_pm_full;
+static _Atomic uint64_t c_fit, c_fit_progs, c_parked, c_unparked;
+static _Atomic uint64_t c_ib_virt, c_ib_copy, c_ib_copy_b, c_vb_virt, c_vb_copy, c_vb_copy_b, c_vb_cut, c_ubo_virt, c_ubo_copy, c_ind_virt, c_drop_res[8];   // [2.13] buffers through a virtual pool / copied; drops by lookup result   // [2.13] pool arrays fitted to the heap / programs with one; programs parked for the heaps / built again
 
 // ---------------------------------------------------------------- device facts
 static VkDeviceSize g_ubo_align = 256, g_ssbo_align = 256, g_ubo_range = 65536, g_ssbo_range = 1u << 27;
@@ -173,11 +177,11 @@ static const vkn_block *support_of(float w, float h) {   // xbg_game.cpp support
 
 // ---------------------------------------------------------------- programs
 enum { NBG = 96 };
-enum { GP_QUEUED, GP_READY, GP_FAILED, GP_NOTGFX };
-enum { GW_NONE, GW_MISSING, GW_BADHDR, GW_SOURCE, GW_COUNT, GW_POOL3D, GW_POOLS, GW_SPV, GW_MODULE, GW_LAYOUT, GW_NODEV, GW_NOKEYS, GW_TOOMANY, GW_N };
+enum { GP_QUEUED, GP_READY, GP_FAILED, GP_NOTGFX, GP_PARKED };   // [2.13] GP_PARKED: built before the bindless heaps existed, built again at its first draw after
+enum { GW_NONE, GW_MISSING, GW_BADHDR, GW_SOURCE, GW_COUNT, GW_POOL3D, GW_POOLS, GW_SPV, GW_MODULE, GW_LAYOUT, GW_NODEV, GW_NOKEYS, GW_TOOMANY, GW_NOHEAP, GW_N };
 static const char *const k_gwhy[GW_N] = {"-", "no bundle", "bad bundle", "unsupported binding source", "binding array", "3D pool array (no 3D heap yet)",
                                          "bindless heaps absent / too small", "SPIR-V", "module refused", "set / pipeline layout refused", "no device",
-                                         "program without stage keys", "too many bindings"};
+                                         "program without stage keys", "too many bindings", "bindless heaps not made yet (parked)"};
 typedef struct gprog {
     const void *prog; uint64_t key[6]; uint8_t nkeys;
     _Atomic int state; uint8_t why; uint32_t bad_source; uint64_t bad_key;
@@ -185,7 +189,7 @@ typedef struct gprog {
     xbind b[NBG]; uint8_t bst[NBG]; VkDescriptorType vt[NBG]; uint8_t dyn[NBG];
     VkShaderModule mod[5]; uint16_t vs_inputs; uint32_t applied;
     VkDescriptorSetLayout dsl; VkPipelineLayout pl;
-    uint64_t skey[5]; VkDescriptorSetLayout hl[2]; uint8_t pool3d;   // [хвосты 26.11] the bundle key of each stage; the heap layouts of pl; a 3D pool
+    uint64_t skey[5]; VkDescriptorSetLayout hl[2]; uint8_t pool3d, fitted;   // [2.13] fitted: a pool array got the heap's length   // [хвосты 26.11] the bundle key of each stage; the heap layouts of pl; a 3D pool
     _Atomic uintptr_t pl_w;                                          // [хвосты 26.11] the "в" writer variant's layout (made at its first draw)
     vkn_block c1[5];
     _Atomic uint64_t draws;
@@ -245,6 +249,56 @@ int etr_vkn_draw_spv_sets(uint32_t *w, size_t n, const uint32_t *pool_bind, cons
     free(pool_of); free(set0);
     return changed;
 }
+// [2.13 26.11] A pool array the bundle declares longer than our heap (the packs are built with every pool array 65536 long, the engine's
+// sampler pool has 4096 entries: 1191 graphics + 20 compute bundles, С4/1) gets the heap's length: the variable of set 0 / `binding` gets a
+// new array type (same element, length `cap`) and a pointer to it, three new instructions right after its old pointer type; nothing else
+// changes (OpAccessChain results point to the element). The engine never indexes past its pool: an NVN sampler id has 12 bits (4096), a
+// texture id indexes the texture pool the engine sized. 1 = rewritten (*w / *n replaced), 0 = nothing to do (length <= cap, a runtime
+// array, no such variable), -1 = the chain cannot be rewritten (spec constant length, malformed): the caller fails the program as before.
+int etr_vkn_spv_fit_array(uint32_t **wp, size_t *np, uint32_t binding, uint32_t cap) {
+    uint32_t *w = *wp; const size_t n = *np;
+    if (n < 5 || w[0] != 0x07230203u || !cap) return -1;
+    const uint32_t bound = w[3];
+    for (size_t i = 5; i < n;) { const uint32_t wc = w[i] >> 16; if (!wc || i + wc > n) return -1; i += wc; }   // well formed: every loop below may step
+    uint32_t var = 0;
+    for (size_t i = 5; i < n && !var; i += w[i] >> 16) {   // the variable: Binding = binding and DescriptorSet 0 (both decorations on one id)
+        if ((w[i] & 0xffff) != 71 || (w[i] >> 16) != 4 || w[i + 2] != 33 || w[i + 3] != binding) continue;
+        const uint32_t id = w[i + 1];
+        for (size_t j = 5; j < n; j += w[j] >> 16) if ((w[j] & 0xffff) == 71 && (w[j] >> 16) == 4 && w[j + 1] == id && w[j + 2] == 34 && w[j + 3] == 0) { var = id; break; }
+    }
+    if (!var) return 0;
+    size_t at_var = 0, at_ptr = 0; uint32_t ptr = 0, arr = 0, elem = 0, len = 0, sc = 0;
+    for (size_t i = 5; i < n; i += w[i] >> 16) if ((w[i] & 0xffff) == 59 && (w[i] >> 16) >= 4 && w[i + 2] == var) { at_var = i; ptr = w[i + 1]; break; }
+    if (!at_var) return 0;
+    for (size_t i = 5; i < n; i += w[i] >> 16) if ((w[i] & 0xffff) == 32 && (w[i] >> 16) == 4 && w[i + 1] == ptr) { at_ptr = i; sc = w[i + 2]; arr = w[i + 3]; break; }
+    if (!at_ptr || at_ptr > at_var) return -1;
+    int is_arr = 0; size_t at_len = 0;
+    for (size_t i = 5; i < n; i += w[i] >> 16) {
+        const uint32_t op = w[i] & 0xffff;
+        if (op == 29 && w[i + 1] == arr) return 0;   // OpTypeRuntimeArray: no length to fit
+        if (op == 28 && (w[i] >> 16) == 4 && w[i + 1] == arr) { is_arr = 1; elem = w[i + 2]; len = w[i + 3]; }
+    }
+    if (!is_arr) return 0;
+    for (size_t i = 5; i < n; i += w[i] >> 16) if ((w[i] & 0xffff) == 43 && w[i + 2] == len) { at_len = i; break; }
+    if (!at_len || (w[at_len] >> 16) < 4 || (w[at_len] >> 16) > 5) return -1;   // a spec constant / no constant: not rewritable
+    const uint32_t lwc = w[at_len] >> 16;
+    const uint64_t have = lwc == 5 ? ((uint64_t)w[at_len + 4] << 32 | w[at_len + 3]) : w[at_len + 3];
+    if (have <= cap) return 0;
+    if (bound > 0x3fffff - 3) return -1;
+    const size_t add = lwc + 4 + 4, k = at_ptr + 4;
+    uint32_t *o = malloc((n + add) * 4);
+    if (!o) return -1;
+    memcpy(o, w, k * 4);
+    size_t m = k;
+    o[m++] = lwc << 16 | 43; o[m++] = w[at_len + 1]; o[m++] = bound; o[m++] = cap; if (lwc == 5) o[m++] = 0;   // OpConstant %len_type %bound cap
+    o[m++] = 4u << 16 | 28; o[m++] = bound + 1; o[m++] = elem; o[m++] = bound;                                    // OpTypeArray %bound+1 %elem %bound
+    o[m++] = 4u << 16 | 32; o[m++] = bound + 2; o[m++] = sc; o[m++] = bound + 1;                                  // OpTypePointer %bound+2 sc %bound+1
+    memcpy(o + m, w + k, (n - k) * 4);
+    o[3] = bound + 3;
+    o[at_var + add + 1] = bound + 2;   // (the variable lies after the old pointer: shifted by `add`)
+    free(w); *wp = o; *np = n + add;
+    return 1;
+}
 static uint8_t *read_bundle(uint64_t key, size_t *len) {
     const char *dir = dm_vk_shader_directory ? dm_vk_shader_directory() : NULL;
     if (!dir) return NULL;
@@ -269,7 +323,7 @@ static int gbuild(gprog *g) {
     if (!d) return gfail(g, GW_NODEV);
     dev_facts();
     if (!g->nkeys) return gfail(g, GW_NOKEYS);
-    uint32_t *words[5] = {0}; size_t nw[5] = {0}; uint32_t pbind[5][3], pset[5][3]; int npool[5] = {0}; int rc = 0;
+    uint32_t *words[5] = {0}; size_t nw[5] = {0}; uint32_t pbind[5][3], pset[5][3], fitb[5][3], fitc[5][3]; int npool[5] = {0}, nfit[5] = {0}; int rc = 0;
     for (int k = 0; k < g->nkeys && !rc; k++) {
         size_t len = 0; uint8_t *bytes = read_bundle(g->key[k], &len);
         if (!bytes) { g->bad_key = g->key[k]; rc = gfail(g, GW_MISSING); break; }
@@ -292,7 +346,11 @@ static int gbuild(gprog *g) {
                 if (npool[st] >= 3) { g->bad_source = b.source; rc = gfail(g, GW_SOURCE); break; }
                 if (b.source == S_TEX_POOL && dim == 2) g->pool3d = 1;   // [хвосты 26.11] aliased onto the 2D heap binding (the header)
                 vkn_heap *hp = b.source == S_TEX_POOL ? (etr_vkn_tex_heap_any ? etr_vkn_tex_heap_any() : NULL) : (etr_vkn_samp_heap_any ? etr_vkn_samp_heap_any() : NULL);
-                if (!hp || b.count > vkn_heap_cap(hp)) { rc = gfail(g, GW_POOLS); break; }
+                if (!hp) { rc = gfail(g, GW_NOHEAP); break; }   // [2.13] built before the pool's Initialize: parked (gwork), built again later
+                if (b.count > vkn_heap_cap(hp)) {   // [2.13] the pack's 65536 against our heap (the sampler pool: 4096): the array gets the heap's length
+                    if (!g_poolfit) { g->bad_key = g->key[k]; rc = gfail(g, GW_POOLS); break; }
+                    fitb[st][nfit[st]] = b.binding; fitc[st][nfit[st]] = vkn_heap_cap(hp); nfit[st]++;
+                }
                 pbind[st][npool[st]] = b.binding; pset[st][npool[st]] = b.source == S_TEX_POOL ? 0 : 1; npool[st]++;
                 continue;
             }
@@ -312,6 +370,12 @@ static int gbuild(gprog *g) {
             else { memset(g->c1[st].cpu, 0, room); memcpy(g->c1[st].cpu, bytes + sizeof h + 32ull * h.binding_count + 4ull * h.input_count, h.c1_bytes); }
         }
         if (!rc) { nw[st] = h.spirv_bytes / 4; words[st] = malloc(h.spirv_bytes); if (words[st]) memcpy(words[st], bytes + off, h.spirv_bytes); else rc = gfail(g, GW_SPV); }
+        for (int q = 0; !rc && q < nfit[st]; q++) {   // [2.13] before the set rewrite: the decorations are still the bundle's (set 0, its binding)
+            const int f = etr_vkn_spv_fit_array(&words[st], &nw[st], fitb[st][q], fitc[st][q]);
+            if (f < 0) { g->bad_key = g->key[k]; rc = gfail(g, GW_POOLS); }
+            else if (f) atomic_fetch_add_explicit(&c_fit, 1, RLX);
+        }
+        if (!rc && nfit[st]) g->fitted = 1;
         free(bytes);
     }
     if (!rc && !(g->stages & 1)) rc = gfail(g, GW_BADHDR);   // a graphics program has a vertex stage
@@ -319,7 +383,7 @@ static int gbuild(gprog *g) {
     g->heaps = th && sh;
     for (int st = 0; st < 5 && !rc; st++) {
         if (!words[st]) continue;
-        if (npool[st] && !g->heaps) { rc = gfail(g, GW_POOLS); break; }
+        if (npool[st] && !g->heaps) { rc = gfail(g, GW_NOHEAP); break; }   // [2.13] (one heap made, the other not yet: parked as well)
         if (etr_vkn_draw_spv_sets(words[st], nw[st], pbind[st], pset[st], npool[st], g->heaps ? 2 : 0) < 0) { rc = gfail(g, GW_SPV); break; }
         if (etr_vkn_spv_graphics) {
             uint32_t *o = NULL, a = 0; const size_t k = etr_vkn_spv_graphics(words[st], nw[st], (uint32_t)st, &a, &o);
@@ -362,11 +426,25 @@ static int gbuild(gprog *g) {
     if (vkCreatePipelineLayout(d->dev, &pi, NULL, &g->pl)) return gfail(g, GW_LAYOUT);
     return 0;
 }
+// [2.13] what a build left in a program it gave up on for want of the heaps (gbuild stops in the bundle loop or before the modules: only
+// the c1 blocks, the bindings and the stage facts are filled), so the next build starts from nothing
+static void greset(gprog *g) {
+    for (int st = 0; st < 5; st++) { if (g->c1[st].cpu) vkn_block_free(&g->c1[st]); memset(&g->c1[st], 0, sizeof g->c1[st]); if (g->mod[st]) { vkn_module_destroy(g->mod[st]); g->mod[st] = VK_NULL_HANDLE; } }
+    g->nb = 0; g->heaps = g->ndyn = g->stages = g->pool3d = g->fitted = 0; g->vs_inputs = 0; g->applied = 0; g->why = 0; g->bad_source = 0; g->bad_key = 0;
+    memset(g->dyn, 0, sizeof g->dyn); memset(g->skey, 0, sizeof g->skey);
+}
+static int heaps_exist(void) { return etr_vkn_tex_heap_any && etr_vkn_samp_heap_any && etr_vkn_tex_heap_any() && etr_vkn_samp_heap_any(); }
 static void gwork(gprog *g) {
     const uint64_t t0 = vkn_now_ns();
     const int r = gbuild(g);
+    if (r < 0 && g->why == GW_NOHEAP) {   // [2.13] parked: gwait queues it again once both heaps exist (the program is not failed for good)
+        greset(g); atomic_fetch_add_explicit(&c_parked, 1, RLX);
+        atomic_fetch_add_explicit(&c_build_ns, vkn_now_ns() - t0, RLX);
+        atomic_store_explicit(&g->state, GP_PARKED, memory_order_release);
+        return;
+    }
     const int st = r > 0 ? GP_NOTGFX : r < 0 ? GP_FAILED : GP_READY;
-    if (st == GP_READY) { atomic_fetch_add_explicit(&c_ready, 1, RLX); if (g->pool3d) atomic_fetch_add_explicit(&c_pool3d, 1, RLX); }
+    if (st == GP_READY) { atomic_fetch_add_explicit(&c_ready, 1, RLX); if (g->pool3d) atomic_fetch_add_explicit(&c_pool3d, 1, RLX); if (g->fitted) atomic_fetch_add_explicit(&c_fit_progs, 1, RLX); }
     else if (st == GP_NOTGFX) atomic_fetch_add_explicit(&c_notgfx, 1, RLX);
     else {
         const uint64_t n = atomic_fetch_add_explicit(&c_gfailed, 1, RLX);
@@ -395,8 +473,20 @@ void etr_vkn_draw_drain(void) {
     while (g_qt != g_qh || g_busy) pthread_cond_wait(&g_done_cv, &g_mu);
     pthread_mutex_unlock(&g_mu);
 }
-static int gwait(const gprog *g) {   // a draw before its program is built waits for it (counted)
+static int gwait(const gprog *gc) {   // a draw before its program is built waits for it (counted)
+    gprog *g = (gprog *)(uintptr_t)gc;
     int s = atomic_load_explicit(&g->state, memory_order_acquire);
+    if (s == GP_PARKED) {   // [2.13] the heaps came after its build: queued again (one caller wins), then waited for like any queued program
+        if (!heaps_exist()) return GP_QUEUED;   // (still none: the draw is dropped as "program pending")
+        int want = GP_PARKED;
+        if (atomic_compare_exchange_strong_explicit(&g->state, &want, GP_QUEUED, memory_order_acq_rel, memory_order_acquire)) {
+            pthread_mutex_lock(&g_mu);
+            if (g_qh - g_qt < Q_N) { g_q[g_qh++ % Q_N] = g; atomic_fetch_add_explicit(&c_unparked, 1, RLX); pthread_cond_signal(&g_cv); }
+            else { atomic_store_explicit(&g->state, GP_FAILED, RLX); atomic_fetch_add_explicit(&c_qlost, 1, RLX); }
+            pthread_mutex_unlock(&g_mu);
+        }
+        s = atomic_load_explicit(&g->state, memory_order_acquire);
+    }
     if (s != GP_QUEUED) return s;
     const uint64_t t0 = vkn_now_ns(); atomic_fetch_add_explicit(&c_wait, 1, RLX);
     pthread_mutex_lock(&g_mu);
@@ -525,8 +615,16 @@ static int buf_desc(dctx *c, rdesc *d, uint64_t addr, uint64_t n, int storage, i
     if (!storage) for (uint32_t k = 0; k < c->nov; k++)
         if (c->ov[k].addr == addr) { atomic_fetch_add_explicit(&c_ovl_hits, 1, RLX); blk_desc(d, c->ov[k].buf, c->ov[k].off, n < c->ov[k].size ? n : c->ov[k].size, dynamic); return 0; }
     VkBuffer b = VK_NULL_HANDLE; uint64_t off = 0;
-    vkn_pool *p = vkn_pool_find((const void *)(uintptr_t)addr, n);
-    if (!p || p->wrapped || vkn_pool_resolve((const void *)(uintptr_t)addr, n, &b, &off)) return -1;
+    const int rr = etr_vkn_pool_resolve_any((const void *)(uintptr_t)addr, n, &b, &off);   // [2.13] our pools, virtual pools through their physical pages
+    if (rr == ETR_RES_VIRT) atomic_fetch_add_explicit(&c_ubo_virt, 1, RLX);
+    if (rr < 0) {   // [2.13] a uniform block in engine memory without a buffer: its bytes into the ring now (a storage block may be GPU-written: not copied)
+        uint8_t *cpu; VkBuffer rb; uint64_t ro;
+        if (storage || n > 65536 || !etr_vkn_pool_known((const void *)(uintptr_t)addr, n) || ring_alloc(c, (n + 15) & ~15ull, g_ubo_align > 256 ? g_ubo_align : 256, &rb, &ro, &cpu)) return -1;
+        memcpy(cpu, (const void *)(uintptr_t)addr, n); atomic_fetch_add_explicit(&c_ubo_copy, 1, RLX);
+        if (dynamic && ro > 0xffffffffull) return -1;
+        blk_desc(d, rb, ro, n, dynamic);
+        return 0;
+    }
     const uint64_t al = storage ? g_ssbo_align : g_ubo_align;
     if (off % al) {
         uint8_t *cpu; VkBuffer rb; uint64_t ro;
@@ -707,6 +805,24 @@ static void drop(int why) {
     atomic_fetch_add_explicit(&c_drop[why], 1, RLX);
     if (!atomic_fetch_add_explicit(&c_drop_told[why], 1, RLX)) LOG(RED "[vkn] draw: a draw was dropped (%s) - the first of its kind; counted in the draw census", k_dr[why]);
 }
+// [2.13] a buffer the draw cannot bind: counted by the lookup's reason; the first 4 of each drop reason name the memory and the game's call site
+static void drop_buf(int why, uint64_t addr, uint64_t n, int res) {
+    atomic_fetch_add_explicit(&c_drop[why], 1, RLX);
+    if (res < 0 && -res < 8) atomic_fetch_add_explicit(&c_drop_res[-res], 1, RLX);
+    if (atomic_fetch_add_explicit(&c_drop_told[why], 1, RLX) < 4) {
+        char d[200]; etr_vkn_pool_describe((const void *)(uintptr_t)addr, d, sizeof d);
+        static const char *const rn[8] = {"-", "no pool", "engine-own pool without a buffer", "unmapped virtual page", "over two physical pieces", "physical pool without a buffer", "misaligned", "?"};
+        LOG(RED "[vkn] draw: a draw was dropped (%s): %#llx+%#llx: %s (lookup: %s), game call site main+%#llx; counted in the draw census", k_dr[why], (unsigned long long)addr,
+            (unsigned long long)n, d, res < 0 && -res < 8 ? rn[-res] : "misaligned", (unsigned long long)(etr_vkn_caller() - (uint64_t)(uintptr_t)g_base));
+    }
+}
+// [2.13] engine bytes into the context's ring (indices / vertices of memory without a buffer); 0 = copied
+static int ring_copy(dctx *c, uint64_t addr, uint64_t n, uint64_t align, VkBuffer *buf, uint64_t *off) {
+    uint8_t *cpu;
+    if (!addr || !n || n > RING_BYTES / 4 || !etr_vkn_pool_known((const void *)(uintptr_t)addr, n) || ring_alloc(c, (n + 15) & ~15ull, align, buf, off, &cpu)) return -1;
+    memcpy(cpu, (const void *)(uintptr_t)addr, n);
+    return 0;
+}
 typedef void (*fn_draw)(NVNcommandBuffer *, NVNdrawPrimitive, NVNindexType, int, NVNbufferAddress);
 typedef void (*fn_drawi)(NVNcommandBuffer *, NVNdrawPrimitive, NVNindexType, NVNbufferAddress, NVNbufferAddress);
 static int is_strip(int prim) { return prim == NVN_DRAW_PRIMITIVE_TRIANGLE_STRIP || prim == NVN_DRAW_PRIMITIVE_LINE_STRIP; }
@@ -753,8 +869,23 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     // 2. buffers
     VkBuffer ibuf, abuf = VK_NULL_HANDLE; uint64_t ioff, aoff = 0;
     if (byte) { if (widen8(c, ib, count, prim, &ibuf, &ioff)) { drop(DR_INDEX); return; } }
-    else if (vkn_pool_resolve((const void *)(uintptr_t)ib, ind ? isz : (uint64_t)count * isz, &ibuf, &ioff) || ioff % isz) { drop(DR_INDEX); return; }
-    if (ind && (vkn_pool_resolve((const void *)(uintptr_t)ind, 20, &abuf, &aoff) || (aoff & 3))) { drop(DR_INDIRECT); return; }
+    else {   // [2.13] our pools, then virtual pools (their imported physical pages), then a copy of the indices (direct draws: the count is known)
+        const uint64_t ibn = ind ? isz : (uint64_t)count * isz;
+        const uint64_t want = ind ? (1u << 20) : ibn;   // (indirect: the GPU's count - a virtual piece must hold 1 MB from the start, else not risked)
+        uint64_t ilen = 0; int rr = etr_vkn_pool_piece((const void *)(uintptr_t)ib, want, &ibuf, &ioff, &ilen);
+        if (rr >= 0 && (ilen < ibn || (ind && rr == ETR_RES_VIRT && ilen < want))) rr = ETR_RES_VSPLIT;
+        if (rr >= 0 && ioff % isz) rr = -6;
+        if (rr == ETR_RES_VIRT) atomic_fetch_add_explicit(&c_ib_virt, 1, RLX);
+        if (rr < 0) {
+            if (ind || ring_copy(c, ib, ibn, isz < 16 ? 16 : isz, &ibuf, &ioff)) { drop_buf(DR_INDEX, ib, ibn, rr); return; }
+            atomic_fetch_add_explicit(&c_ib_copy, 1, RLX); atomic_fetch_add_explicit(&c_ib_copy_b, ibn, RLX);
+        }
+    }
+    if (ind) {   // (GPU-written arguments are never copied)
+        const int ra = etr_vkn_pool_resolve_any((const void *)(uintptr_t)ind, 20, &abuf, &aoff);
+        if (ra < 0 || (aoff & 3)) { drop_buf(DR_INDIRECT, ind, 20, ra < 0 ? ra : -6); return; }
+        if (ra == ETR_RES_VIRT) atomic_fetch_add_explicit(&c_ind_virt, 1, RLX);
+    }
     vkn_mprof_mark((uint32_t)i, VKN_MP_D_VBIB);
     // 3. the descriptors (no command recorded yet)
     const etr_vkn_ops_ctx *st0 = etr_vkn_ops_state(i);
@@ -834,7 +965,18 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     for (int s = 0; s < ns; s++) {
         VkBuffer vb = g_zero.buf; uint64_t vo = g_zero.off;
         const etr_vkn_range *v = &c->vb[s];
-        if (!v->addr || vkn_pool_resolve((const void *)(uintptr_t)v->addr, v->size ? v->size : 1, &vb, &vo)) { vb = g_zero.buf; vo = g_zero.off; atomic_fetch_add_explicit(&c_vb_zero, 1, RLX); }
+        const uint64_t vn = v->size ? v->size : 1;   // [2.13] our pools, virtual pools, a copy of the bound range (<= 256 KB), else zeros
+        const int rv = v->addr ? etr_vkn_pool_resolve_any((const void *)(uintptr_t)v->addr, vn, &vb, &vo) : ETR_RES_NONE;
+        if (rv == ETR_RES_VIRT) atomic_fetch_add_explicit(&c_vb_virt, 1, RLX);
+        if (rv == ETR_RES_VSPLIT && vn > (64u << 10)) {   // a big bound range over two physical pieces: its first piece when it holds 64 KB (the draw reads from the start; counted)
+            uint64_t vl = 0;
+            if (etr_vkn_pool_piece((const void *)(uintptr_t)v->addr, vn, &vb, &vo, &vl) >= 0 && vl >= (64u << 10)) { atomic_fetch_add_explicit(&c_vb_cut, 1, RLX); goto vb_bound; }
+        }
+        if (rv < 0) {
+            if (v->addr && !ring_copy(c, v->addr, vn, 16, &vb, &vo)) { atomic_fetch_add_explicit(&c_vb_copy, 1, RLX); atomic_fetch_add_explicit(&c_vb_copy_b, vn, RLX); }
+            else { vb = g_zero.buf; vo = g_zero.off; atomic_fetch_add_explicit(&c_vb_zero, 1, RLX); }
+        }
+    vb_bound:
         if (!(g_cost & ETR_COST_VB) || !(c->vbm >> s & 1) || c->vbb[s] != vb || c->vbo[s] != vo) {
             vkCmdBindVertexBuffers(cb, (uint32_t)s, 1, &vb, &vo); c->vbb[s] = vb; c->vbo[s] = vo; c->vbm |= 1u << s;
             atomic_fetch_add_explicit(&c_vb_bind, 1, RLX);
@@ -1021,6 +1163,9 @@ uint64_t etr_vkn_draw_stat(const char *n) {
         {"drop_noprog", &c_drop[DR_NOPROG]}, {"drop_failed", &c_drop[DR_FAILED]}, {"drop_pending", &c_drop[DR_PENDING]}, {"drop_index", &c_drop[DR_INDEX]},
         {"drop_indirect", &c_drop[DR_INDIRECT]}, {"drop_set", &c_drop[DR_SET]}, {"drop_pass", &c_drop[DR_PASS]}, {"drop_pipe", &c_drop[DR_PIPE]}, {"drop_vis", &c_drop[DR_VIS]},
         {"drop_itype", &c_drop[DR_ITYPE]}, {"drop_count", &c_drop[DR_COUNT]}, {"gw_pool3d", &c_gwhy[GW_POOL3D]}, {"gw_missing", &c_gwhy[GW_MISSING]}, {"gw_source", &c_gwhy[GW_SOURCE]},
+        {"ib_virt", &c_ib_virt}, {"ib_copy", &c_ib_copy}, {"vb_virt", &c_vb_virt}, {"vb_copy", &c_vb_copy}, {"ubo_virt", &c_ubo_virt}, {"ubo_copy", &c_ubo_copy}, {"ind_virt", &c_ind_virt},
+        {"drop_res_none", &c_drop_res[1]}, {"drop_res_wrapped", &c_drop_res[2]}, {"drop_res_split", &c_drop_res[4]}, {"drop_res_vphys", &c_drop_res[5]},
+        {"fit", &c_fit}, {"fit_progs", &c_fit_progs}, {"parked", &c_parked}, {"unparked", &c_unparked}, {"gw_pools", &c_gwhy[GW_POOLS]}, {"gw_noheap", &c_gwhy[GW_NOHEAP]},   // [2.13]
         {"idx8", &c_idx8}, {"idx8_n", &c_idx8_n}, {"w_var", &c_w_var}, {"w_own", &c_w_own}, {"w_fail", &c_w_fail}, {"pool3d", &c_pool3d}};   // [хвосты 26.11]
     for (unsigned i = 0; i < sizeof t / sizeof *t; i++) if (!strcmp(t[i].n, n)) return atomic_load(t[i].c);
     return 0;
@@ -1049,19 +1194,27 @@ void etr_vkn_draw_census(void) {
         atomic_load(&c_wait_ns) / 1e6, (unsigned long long)atomic_load(&c_vp_default), (unsigned long long)atomic_load(&c_sc_clamped), (unsigned long long)atomic_load(&c_state_obj),
         (unsigned long long)atomic_load(&c_vtx_state), (unsigned long long)atomic_load(&c_dyn_calls), (unsigned long long)atomic_load(&c_depth_bounds), (unsigned long long)atomic_load(&c_restart_index),
         (unsigned long long)atomic_load(&c_old_calls));
+    LOG("[vkn] draw buffers [2.13]: through a virtual pool: index %llu, vertex %llu, indirect %llu, uniform %llu; copied into the ring: index %llu (%.1f MB), vertex %llu (%.1f MB), "
+        "uniform %llu; vertex ranges cut to their first physical piece %llu, vertex streams of zeros %llu; dropped by lookup: no pool %llu, engine-own pool %llu, unmapped virtual page %llu, over two physical pieces %llu, physical pool without a buffer %llu, misaligned %llu",
+        (unsigned long long)atomic_load(&c_ib_virt), (unsigned long long)atomic_load(&c_vb_virt), (unsigned long long)atomic_load(&c_ind_virt), (unsigned long long)atomic_load(&c_ubo_virt),
+        (unsigned long long)atomic_load(&c_ib_copy), atomic_load(&c_ib_copy_b) / 1048576.0, (unsigned long long)atomic_load(&c_vb_copy), atomic_load(&c_vb_copy_b) / 1048576.0,
+        (unsigned long long)atomic_load(&c_ubo_copy), (unsigned long long)atomic_load(&c_vb_cut), (unsigned long long)atomic_load(&c_vb_zero), (unsigned long long)atomic_load(&c_drop_res[1]), (unsigned long long)atomic_load(&c_drop_res[2]), (unsigned long long)atomic_load(&c_drop_res[3]),
+        (unsigned long long)atomic_load(&c_drop_res[4]), (unsigned long long)atomic_load(&c_drop_res[5]), (unsigned long long)atomic_load(&c_drop_res[6]));
     LOG("[vkn] draw extras: byte-index draws widened %llu (%llu indices); \"в\" writer: variant draws %llu, own fragment stage (unknown) %llu, variant failed %llu; "
         "programs with a 3D pool array on the texture heap %llu (DM_VK_NATIVE_POOL3D=%d)", (unsigned long long)atomic_load(&c_idx8), (unsigned long long)atomic_load(&c_idx8_n),
         (unsigned long long)atomic_load(&c_w_var), (unsigned long long)atomic_load(&c_w_own), (unsigned long long)atomic_load(&c_w_fail), (unsigned long long)atomic_load(&c_pool3d), g_pool3d);
     char sp[400] = "the SPIR-V door absent";
     if (etr_vkn_spv_report) etr_vkn_spv_report(sp, sizeof sp);
-    uint64_t fl = 0; for (int w = 1; w < GW_N; w++) fl += atomic_load(&c_gwhy[w]);
+    uint64_t fl = 0; for (int w = 1; w < GW_N; w++) if (w != GW_NOHEAP) fl += atomic_load(&c_gwhy[w]);   // [2.13] (parked programs are not failed)
     LOG("[vkn] draw programs: set %llu, queued %llu (lost %llu): graphics ready %llu, compute (not ours) %llu, failed %llu (missing %llu, bad %llu, source %llu, array %llu, 3D pool %llu, "
-        "heaps %llu, SPIR-V %llu, module %llu, layout %llu, no keys %llu, too many %llu); rewritten modules %llu; build %.0f ms; program map full %llu; dynamic limits %u / %u; rewrites: %s",
+        "heaps %llu, SPIR-V %llu, module %llu, layout %llu, no keys %llu, too many %llu); [2.13] pool arrays fitted to the heap %llu in %llu programs (DM_VK_NATIVE_POOLFIT=%d), "
+        "parked before the heaps %llu (built again %llu); rewritten modules %llu; build %.0f ms; program map full %llu; dynamic limits %u / %u; rewrites: %s",
         (unsigned long long)atomic_load(&c_progs), (unsigned long long)atomic_load(&c_queued), (unsigned long long)atomic_load(&c_qlost), (unsigned long long)atomic_load(&c_ready),
         (unsigned long long)atomic_load(&c_notgfx), (unsigned long long)fl, (unsigned long long)atomic_load(&c_gwhy[GW_MISSING]), (unsigned long long)atomic_load(&c_gwhy[GW_BADHDR]),
         (unsigned long long)atomic_load(&c_gwhy[GW_SOURCE]), (unsigned long long)atomic_load(&c_gwhy[GW_COUNT]), (unsigned long long)atomic_load(&c_gwhy[GW_POOL3D]),
         (unsigned long long)atomic_load(&c_gwhy[GW_POOLS]), (unsigned long long)atomic_load(&c_gwhy[GW_SPV]), (unsigned long long)atomic_load(&c_gwhy[GW_MODULE]),
         (unsigned long long)atomic_load(&c_gwhy[GW_LAYOUT]), (unsigned long long)atomic_load(&c_gwhy[GW_NOKEYS]), (unsigned long long)atomic_load(&c_gwhy[GW_TOOMANY]),
+        (unsigned long long)atomic_load(&c_fit), (unsigned long long)atomic_load(&c_fit_progs), g_poolfit, (unsigned long long)atomic_load(&c_parked), (unsigned long long)atomic_load(&c_unparked),
         (unsigned long long)atomic_load(&c_spv_rw), atomic_load(&c_build_ns) / 1e6, (unsigned long long)atomic_load(&c_pm_full), g_dyn_ubo, g_dyn_ssbo, sp);
     last_d = d; last_k = k; last_drop = dropped;
 }
@@ -1073,6 +1226,7 @@ void etr_vkn_draw_install(const void *main_base, uint64_t main_size) {
     if (env_int("DM_VK_NATIVE_DRAW", 1) == 0) { LOG(RED "[vkn] draw: DM_VK_NATIVE_DRAW=0: package 2.3 off - nothing is drawn (the draw entries stay on the HLE)"); return; }
     g_cost = env_int("DM_VK_NATIVE_COST", 0x3f) & 0x3f;
     g_pool3d = env_int("DM_VK_NATIVE_POOL3D", 1) != 0;   // [хвосты 26.11]
+    g_poolfit = env_int("DM_VK_NATIVE_POOLFIT", 1) != 0;  // [2.13]
     { const char *e = getenv("DM_GFX_UBO_SSBO_CAP"); if (e && *e) { const uint64_t v = strtoull(e, NULL, 0); if (v) g_ssbo_cap = v; } }
     int bad = 0;
     for (int k = 0; k < NNAT; k++) bad |= etr_vkn_native(k_nat[k].name, k_nat[k].fn) != 0;
@@ -1081,6 +1235,6 @@ void etr_vkn_draw_install(const void *main_base, uint64_t main_size) {
     if (pthread_create(&t, NULL, gworker, NULL)) { LOG(RED "[vkn] draw: no worker thread"); bad = 1; } else pthread_detach(t);
     g_on = 1;
     LOG("%s[vkn] draw (package 2.3): %d native entries (DrawElements / DrawElementsIndirect, BindVertexBuffers, UpdateUniformBuffer, the dynamic-state setters, the state binds); "
-        "graphics programs from the packs (our set layout: heaps at sets 0 / 1, the program at set 2); DM_VK_NATIVE_COST=%#x, DM_VK_NATIVE_POOL3D=%d", bad ? RED : "", NNAT, g_cost, g_pool3d);
+        "graphics programs from the packs (our set layout: heaps at sets 0 / 1, the program at set 2); DM_VK_NATIVE_COST=%#x, DM_VK_NATIVE_POOL3D=%d, DM_VK_NATIVE_POOLFIT=%d", bad ? RED : "", NNAT, g_cost, g_pool3d, g_poolfit);
 }
 #endif
