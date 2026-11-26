@@ -46,6 +46,7 @@
 #include "../gfx/vkn/vkn_mprof.h"   // [2.8]
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_rec_ops.h"
+#include "hle_etr_vkn_shlib.h"   // [3.2]
 #include "hle_etr_vkn_view.h"    // [С4/1 fast28] storage views by the SPIR-V declaration, shapes
 #include "hle_etr_vkn_fault.h"   // [С4/1 fast28] crumbs, the zero sink, GPU-written marks
 
@@ -375,19 +376,18 @@ static int build(etr_comp *e, uint8_t *bytes, size_t len) {
 }
 static void work(etr_comp *e) {
     const uint64_t t0 = vkn_now_ns();
-    const char *dir = dm_vk_shader_directory ? dm_vk_shader_directory() : NULL;
-    int st = ST_FAILED; char path[1024];
-    snprintf(path, sizeof path, "%s/%016llx.xgs", dir ? dir : ".", (unsigned long long)e->key);
-    FILE *f = dir ? fopen(path, "rb") : NULL;
-    if (!f) fail(e, W_MISSING);
+    int st = ST_FAILED; size_t blen = 0;
+    uint8_t *bb = etr_vkn_shlib_bundle(e->key, &blen);   // [3.2] the shader library (hle_etr_vkn_shlib.c; off: the file as before)
+    if (!bb && !blen) fail(e, W_MISSING);
     else {
         xhdr h; memset(&h, 0, sizeof h);
-        if (fread(&h, 1, sizeof h, f) != sizeof h || h.magic != 0x31534758) fail(e, W_BADHDR);
-        else if (h.stage != 5) { st = ST_NOTCS; atomic_fetch_add_explicit(&c_notcs, 1, RLX); }
+        if (bb && blen >= sizeof h) memcpy(&h, bb, sizeof h);
+        if (!bb || blen < sizeof h || h.magic != 0x31534758) { free(bb); fail(e, W_BADHDR); }
+        else if (h.stage != 5) { free(bb); st = ST_NOTCS; atomic_fetch_add_explicit(&c_notcs, 1, RLX); }
         else {
-            fseek(f, 0, SEEK_END); const long len = ftell(f); rewind(f);
-            uint8_t *b = len >= 32 && len <= 16 * 1024 * 1024 ? malloc((size_t)len) : NULL;
-            if (b && fread(b, 1, (size_t)len, f) == (size_t)len && !build(e, b, (size_t)len)) st = ST_READY;
+            const long len = (long)blen;
+            uint8_t *b = bb;
+            if (b && !build(e, b, (size_t)len)) st = ST_READY;
             else if (!b) fail(e, W_BADHDR);
             else if (e->why == W_NOHEAP) {   // [2.13] what build filled goes, the next build starts from nothing
                 if (e->c1.cpu) vkn_block_free(&e->c1);
@@ -396,7 +396,6 @@ static void work(etr_comp *e) {
             }
             free(b);
         }
-        fclose(f);
     }
     if (st == ST_READY) { atomic_fetch_add_explicit(&c_ready, 1, RLX); if (e->fitted) atomic_fetch_add_explicit(&c_fit_progs, 1, RLX); }
     else if (st == ST_FAILED && g_nbad_logged < 8) {

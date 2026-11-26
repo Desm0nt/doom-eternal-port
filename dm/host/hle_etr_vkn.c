@@ -44,6 +44,8 @@
 #include "hle_etr_vkn_rec.h"   // [2.1] packages 2.1 / 2.4 (DM_VK_NATIVE=1)
 #include "hle_etr_vkn_prof.h"  // [2.8] packages 2.8 / 2.10 (DM_VK_NATIVE=1)
 #include "hle_etr_vkn_draw.h"  // [2.3] package 2.3 (DM_VK_NATIVE=1)
+#include "hle_etr_vkn_make.h"  // [3.1] package 3.1 (DM_VK_NATIVE=1)
+#include "hle_etr_vkn_shlib.h" // [3.2] package 3.2 (DM_VK_NATIVE=1)
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 static int g_mode;   // written once by etr_vkn_boot, before any other thread exists
@@ -125,6 +127,9 @@ void *etr_vkn_old(const char *name) {
     const int k = ent_find(name);
     return k >= 0 && atomic_load(&g_ent[k].resolved) && g_ent[k].implemented ? g_ent[k].old : NULL;
 }
+// [3.1] the HLE index (nvn_slot / nvn_names) of a resolved used entry, -1 = not resolved / not used (the census of hle_etr_vkn_make.c)
+int etr_vkn_entry_hle(const char *name);
+int etr_vkn_entry_hle(const char *name) { const int k = ent_find(name); return k >= 0 && atomic_load(&g_ent[k].resolved) ? g_ent[k].nvn : -1; }
 int etr_vkn_alongside(const char *name, void *fn, void **old) {
     const int k = ent_find(name);
     if (k < 0 || !fn || !old || g_ent[k].nalong >= ALONG_MAX) { LOG(RED "[vkn] alongside wrapper for %s refused (%s)", name, k < 0 ? "not a used entry" : "too many wrappers or no function"); return -1; }
@@ -204,6 +209,8 @@ static void *census_thread(void *arg) {
         etr_vkn_state_census();   // [2.2] pipelines: draws, binds, passes, keys; PIPECHECK=2: the old path's pipeline, the hooks' C twins
         if (g_mode == VKN_NATIVE) { etr_vkn_view_census(); etr_vkn_fault_census(); }   // [С4/1 fast28] storage views / shapes; submit results, faults
         if (g_mode == VKN_NATIVE) etr_vkn_stale_census();   // [pic29] sampled targets not written for long (the lobby ghost)
+        if (g_mode == VKN_NATIVE) etr_vkn_make_census();   // [3.1] created N of N by our functions
+        if (g_mode == VKN_NATIVE) etr_vkn_shlib_census();   // [3.2] the shader library
         const uint32_t used = atomic_load(&g_used_resolved), unused = atomic_load(&g_unused_resolved);
         if (used + unused == last) continue;   // the loader resolves everything once at device init: a line when the picture changes
         last = used + unused;
@@ -242,6 +249,7 @@ void etr_vkn_after_load(void) {
     if (g_mode == VKN_NATIVE) etr_vkn_stale_on();   // [pic29] DM_VK_NATIVE_STALE (hle_etr_vkn_stale.c)
     etr_vkn_state_install(m->base, m->size, m->text_end);   // [2.2] hle_etr_vkn_state.c: DM_VK_NATIVE_PIPECHECK / _STATE, the six state wrappers
     if (g_mode == VKN_NATIVE) etr_vkn_draw_install(m->base, m->size);   // [2.3] hle_etr_vkn_draw.c: the draws, vertex buffers, 16-byte blocks, setters
+    if (g_mode == VKN_NATIVE) etr_vkn_make_install();   // [3.1] hle_etr_vkn_make.c: creation by our functions (DM_VK_NATIVE_CREATE)
     LOG("[vkn] entry table: %d entries main calls (%d call sites in %d functions), %d names its loader resolves; native functions registered: none yet (package 1.2: skeleton)",
         N_ENT, ETR_VKN_SITES, ETR_VKN_FUNCS, ETR_VKN_RESOLVED);
     pthread_t t;

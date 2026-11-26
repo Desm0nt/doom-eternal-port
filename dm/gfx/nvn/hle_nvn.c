@@ -2762,6 +2762,20 @@ static uint8_t *vpool_host(const pool_t *o, int64_t off, uint64_t n) {   // host
     if (!v || off < 0 || (uint64_t)off > v->len || n > v->len - (uint64_t)off) return NULL;
     return v->base + off;
 }
+// [ETERNAL route B 3.1] DM_VK_NATIVE=1 + DM_VK_NATIVE_CREATE (host/hle_etr_vkn_make.c): route B answers nvnMemoryPoolInitialize / Finalize
+// itself and keeps only the HOST memory of the sparse pools here (nvn_sparse_pool). dm_nvn_sparse_notr = 1 (set once at route B's
+// install, before any pool exists; never at DM_VK_NATIVE=0) leaves the translator's part of the virtual pools out: its pool list
+// (mtl_pool_add / _del), the pool-flags registry and its sparse buffer (xbg_zcv_vpool_map; MapVirtual's xbg_zcv_ops). The physical
+// pools' AHardwareBuffer chunks (xbg_zcv_phys_map) stay: route B imports their dma-bufs (hle_etr_vkn_pool.c phys_import, 2.13).
+int dm_nvn_sparse_notr;
+// op 0: a virtual pool's host range (1 = made); 1: a physical pool's shared pages; 2: virtual finalize; 3: physical finalize.
+int nvn_sparse_pool(void *pool, int op);
+int nvn_sparse_pool(void *pool, int op) {
+    pool_t *o = (pool_t *)pool;
+    switch (op) { case 0: vpool_init(o); return o->vp != NULL; case 1: phys_share(o); return 1; case 2: vpool_fini(o); return 1; case 3: phys_unshare(o); return 1; default: return -1; }
+}
+uint8_t *nvn_vpool_host(const void *pool, int64_t off, uint64_t n);
+uint8_t *nvn_vpool_host(const void *pool, int64_t off, uint64_t n) { return vpool_host((const pool_t *)pool, off, n); }
 static void vpool_init(pool_t *o) {
     uint64_t pg = host_pg(), len = o->size < VP_MAX_HOST ? o->size : VP_MAX_HOST;
     len = (len + pg - 1) & ~(pg - 1);
@@ -2777,10 +2791,12 @@ static void vpool_init(pool_t *o) {
     g_vp[g_nvp++] = v; o->vp = v; o->mem = a;
     int nvp = g_nvp;
     pthread_mutex_unlock(&g_vp_mu);
+    if (!dm_nvn_sparse_notr) {   // [ETERNAL route B 3.1] the translator's part (see dm_nvn_sparse_notr)
     mtl_pool_add(a, len);
     // CPU_NO_ACCESS is dropped: the range aliases physical pools the CPU reads, so GPU results written here must reach memory
     pool_flags_add(o, a, len, (int)(o->flags & ~(uint32_t)NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS));
     xbg_zcv_vpool_map(o, a, len, o->size);   // [ETERNAL] DM_GFX_ZC_VIRTUAL: its sparse buffer (nothing when off); Finalize's xbg_zc_pool_unmap drops it
+    }
     static _Atomic unsigned told; if (atomic_fetch_add(&told, 1) < 16 || len < o->size)
         LOG("%s virtual pool %p (%#llx bytes, flags %#x): host range %p+%#llx, zero until mapped (%d virtual pools)", len < o->size ? "【红】" : "[nvn]",
             (void *)o, (unsigned long long)o->size, o->flags, a, (unsigned long long)len, nvp);
@@ -2792,7 +2808,7 @@ static void vpool_fini(pool_t *o) {
     o->vp = NULL;
     pthread_mutex_unlock(&g_vp_mu);
     if (!v) return;
-    mtl_pool_del(v->base);
+    if (!dm_nvn_sparse_notr) mtl_pool_del(v->base);   // [ETERNAL route B 3.1]
     // Commands already recorded may still read the range on the render thread: drop the aliases and private pages (fresh zero
     // pages over it) but keep the address range reserved instead of unmapping it under them
     if (mmap(v->base, v->len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) != v->base)
@@ -3014,7 +3030,7 @@ NVN(nvnMemoryPoolMapVirtual, NVNboolean, NVNmemoryPool *p, int n, const NVNmappi
     if (!o->vp) { static int once; if (!once++) LOG("【红】MemoryPoolMapVirtual pool %p (flags %#x) has no host range: accepted, not backed", (void *)p, o->flags); return 1; }
     int ok = 1;
     // [ETERNAL] DM_GFX_ZC_VIRTUAL: what each request did goes to the engine's sparse buffer, under g_vp_mu so concurrent calls arrive in mapping order
-    uint64_t opbuf[32][4]; int nops = 0; const int zcv = xbg_zcv_enabled();
+    uint64_t opbuf[32][4]; int nops = 0; const int zcv = !dm_nvn_sparse_notr && xbg_zcv_enabled();   // [ETERNAL route B 3.1] no sparse buffer at notr
     pthread_mutex_lock(&g_vp_mu);
     for (int i = 0; i < n && ok; i++) {
         ok = vpool_map((struct vpool *)o->vp, &r[i], zcv ? opbuf : NULL, &nops);
