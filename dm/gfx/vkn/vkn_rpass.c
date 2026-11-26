@@ -149,6 +149,11 @@ struct vkn_rp_rec {
 vkn_rp_rec *vkn_rp_rec_new(uint32_t ctx) { vkn_rp_rec *r = calloc(1, sizeof *r); if (r) { r->ctx = ctx; r->log_i = -1; } return r; }
 uint64_t vkn_rp_first_set(const vkn_rp_rec *r) { return r ? r->first_set : 0; }
 uint64_t vkn_rp_last_set(const vkn_rp_rec *r) { return r ? r->last_set : 0; }
+vkn_img *vkn_rp_target0(const vkn_rp_rec *r) {   // [fast31]
+    if (!r) return NULL;
+    for (uint32_t i = 0; i < r->n; i++) if (r->c[i].img) return r->c[i].img;
+    return r->has_d ? r->d.img : NULL;
+}
 int vkn_rp_is_open(const vkn_rp_rec *r) { return r && r->open; }
 const vkn_rp_info *vkn_rp_open_info(const vkn_rp_rec *r) { return r && r->open ? &r->info : NULL; }
 
@@ -212,7 +217,7 @@ static void flush_pending(vkn_rp_rec *r) {
         const VkImageLayout rest = vkn_rp_rest(im);
         barrier(r->cb, im, VK_IMAGE_ASPECT_COLOR_BIT, rest, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, ANY_WRITE, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
         const VkImageSubresourceRange sr = {VK_IMAGE_ASPECT_COLOR_BIT, r->c[i].level, 1, r->c[i].layer, 1};
-        vkCmdClearColorImage(r->cb, im->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &r->pv[i].color, 1, &sr); vkn_img_stamp(im);   // [pic29]
+        vkCmdClearColorImage(r->cb, im->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &r->pv[i].color, 1, &sr); vkn_img_stamp_by(im, (int)r->ctx, VKN_WK_CLEAR);   // [pic29] [fast31] by whom
         barrier(r->cb, im, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, rest, VK_ACCESS_TRANSFER_WRITE_BIT, ANY_READ | ANY_WRITE, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
         ST(clears_img, 1);
         if (g_written_hook) g_written_hook(r->cb, r->ctx, &im, 1);   // [С4/1 fast30]
@@ -223,7 +228,7 @@ static void flush_pending(vkn_rp_rec *r) {
         barrier(r->cb, im, all, rest, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, ANY_WRITE, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
         const VkClearDepthStencilValue v = {r->pv[DI].depthStencil.depth, r->pstencil};
         const VkImageSubresourceRange sr = {a & all, r->d.level, 1, r->d.layer, 1};
-        if (sr.aspectMask) { vkCmdClearDepthStencilImage(r->cb, im->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &sr); vkn_img_stamp(im); }   // [pic29]
+        if (sr.aspectMask) { vkCmdClearDepthStencilImage(r->cb, im->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &sr); vkn_img_stamp_by(im, (int)r->ctx, VKN_WK_CLEAR); }   // [pic29]
         barrier(r->cb, im, all, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, rest, VK_ACCESS_TRANSFER_WRITE_BIT, ANY_READ | ANY_WRITE, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
         ST(clears_img, 1);
         if (g_written_hook) g_written_hook(r->cb, r->ctx, &im, 1);   // [С4/1 fast30]
@@ -262,7 +267,7 @@ static int begin_pass(vkn_rp_rec *r, int clear_only) {
         if (im->d.type == VK_IMAGE_TYPE_3D) { ST(no_view, 1); return -1; }   // [С4/1 fast28] a 2D view of a 3D image needs 2D_ARRAY_COMPATIBLE (ours have none): never an invalid view (the old path: fatal)
         if (vkn_rp_use(im)) return -1;
         if (!__atomic_load_n(&im->gpu_written, __ATOMIC_RELAXED)) __atomic_store_n(&im->gpu_written, 1, __ATOMIC_RELAXED);   // [С4/1 fast28] a target: its storage no longer holds its texels
-        vkn_img_stamp(im);   // [pic29] written by this pass (its draws / its load op)
+        vkn_img_stamp_by(im, (int)r->ctx, VKN_WK_PASS);   // [pic29] written by this pass (its draws / its load op); [fast31] by this context
         uint32_t x, y; att_dims(a, &x, &y);
         if (x != w || y != h) ST(size_mismatch, 1);
         if (samples < 0) samples = im->d.samples; else if (samples != (int)im->d.samples) { ST(size_mismatch, 1); return -1; }

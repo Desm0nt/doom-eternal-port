@@ -17,6 +17,8 @@
 #include "hle_etr_vkn_stale.h"
 int etr_vkn_alias_note(const vkn_img *im, char *buf, size_t n) __attribute__((weak));
 int etr_vkn_vis_ctx_cond(int ctx, int *slot) __attribute__((weak));   // [С4/1 fast30] hle_etr_vkn_vis.c: the condition in force on the context
+struct etr_vkn_rec; struct etr_vkn_rec *etr_vkn_rec_of(int i) __attribute__((weak)); struct vkn_rp_rec *etr_vkn_rec_rp(struct etr_vkn_rec *r) __attribute__((weak));
+struct vkn_img *vkn_rp_target0(const struct vkn_rp_rec *r) __attribute__((weak));   // [fast31] what the stale read draws into
 static __thread uint64_t t_key;   // [С4/1 fast30] the fragment (else vertex) key of the draw being resolved (hle_etr_vkn_draw.c)
 void etr_vkn_stale_draw_key(uint64_t key) { t_key = key; }   // [С4/1 fast30] hle_etr_vkn_alias.c: what else lives over its storage
 
@@ -28,7 +30,8 @@ static const char *const k_ctx[CTX_N] = {"MAIN", "VIEW_MAIN", "MVP_CULLING", "ST
 static int g_on = -1;
 static uint32_t g_frames = 120;
 typedef struct { _Atomic(const vkn_img *) im; _Atomic uint32_t id, ctxs, age; _Atomic uint64_t draws, disp, tag; VkFormat fmt; uint32_t w, h, levels, layers;
-                 _Atomic uint64_t cdraws, ndraws, key; _Atomic int32_t cslot; } ent;   // [С4/1 fast30] draws under an applied condition / render disabled, the last key, slot
+                 _Atomic uint64_t cdraws, ndraws, key; _Atomic int32_t cslot;
+                 _Atomic uint64_t dst_tag, dst_desc; } ent;   // [fast31] the first target of the reading draw's pass: tag, w | h << 16 | format << 32   // [С4/1 fast30] draws under an applied condition / render disabled, the last key, slot
 static ent g_t[ST_N];
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint64_t c_draws, c_disp, c_full, c_checked;
@@ -44,9 +47,38 @@ int etr_vkn_stale_on(void) {
     return g_on;
 }
 void etr_vkn_stale_frame(uint64_t frame) { vkn_img_frame_set((uint32_t)frame); }
+// [fast31] CARRIED stale content: a draw that samples a stale image marks its pass's first target (vkn_img.taint = frame + 1); a binding of
+// such a target within 4 frames is a read of the stale content one step later (the lobby frame copied into another target, then shown):
+// counted per target, with the reading contexts, whether the reading draws are under a visibility condition, their key and their target.
+enum { CT_N = 8 };
+typedef struct { _Atomic(const vkn_img *) im; _Atomic uint64_t tag, src, draws, disp, cdraws, ndraws, key, dst_tag; _Atomic uint32_t ctxs; _Atomic int32_t cslot; uint32_t w, h; int fmt; } cent;
+static cent g_ct[CT_N]; static _Atomic uint64_t c_carried, c_ct_full;
+static void carried(const vkn_img *im, int ctx, int compute, uint32_t now) {
+    atomic_fetch_add_explicit(&c_carried, 1, RLX);
+    cent *e = NULL;
+    for (int i = 0; i < CT_N && !e; i++) if (atomic_load_explicit(&g_ct[i].im, memory_order_acquire) == im) e = &g_ct[i];
+    if (!e) {
+        pthread_mutex_lock(&g_mu);
+        for (int i = 0; i < CT_N && !e; i++) { const vkn_img *p = atomic_load_explicit(&g_ct[i].im, memory_order_relaxed); if (p == im) e = &g_ct[i];
+            else if (!p) { e = &g_ct[i]; e->w = im->d.w; e->h = im->d.h; e->fmt = (int)im->d.format; atomic_store_explicit(&e->tag, im->tag, RLX); atomic_store_explicit(&e->im, im, memory_order_release); } }
+        pthread_mutex_unlock(&g_mu);
+        if (!e) { atomic_fetch_add_explicit(&c_ct_full, 1, RLX); return; }
+    }
+    (void)now;
+    atomic_fetch_add_explicit(compute ? &e->disp : &e->draws, 1, RLX);
+    if (ctx >= 0 && ctx < CTX_N) atomic_fetch_or_explicit(&e->ctxs, 1u << ctx, RLX);
+    if (!compute) {
+        int slot = -1; const int cd = etr_vkn_vis_ctx_cond ? etr_vkn_vis_ctx_cond(ctx, &slot) : 0;
+        if (cd == 2 || cd == 3) { atomic_fetch_add_explicit(&e->cdraws, 1, RLX); atomic_store_explicit(&e->cslot, slot, RLX); } else if (cd == 1) atomic_fetch_add_explicit(&e->ndraws, 1, RLX);
+        if (t_key) atomic_store_explicit(&e->key, t_key, RLX);
+        if (etr_vkn_rec_of && etr_vkn_rec_rp && vkn_rp_target0) { struct etr_vkn_rec *rr = etr_vkn_rec_of(ctx); const vkn_img *d = rr ? vkn_rp_target0(etr_vkn_rec_rp(rr)) : NULL; if (d) atomic_store_explicit(&e->dst_tag, d->tag, RLX); }
+    }
+}
 int etr_vkn_stale_sampled(const vkn_img *im, uint32_t id, int ctx, int compute) {
     if (!im || g_on <= 0) return 0;
     atomic_fetch_add_explicit(&c_checked, 1, RLX);
+    { const uint32_t tn = __atomic_load_n(&im->taint, __ATOMIC_RELAXED);   // [fast31] made from a stale image in the last 4 frames?
+      if (tn) { const uint32_t nw = vkn_img_frame() + 1; if (nw - tn <= 4) carried(im, ctx, compute, nw); } }
     if (!__atomic_load_n(&im->gpu_written, __ATOMIC_RELAXED)) return 0;
     const uint32_t lw = __atomic_load_n(&im->last_write, __ATOMIC_RELAXED);
     if (!lw) return 0;
@@ -67,6 +99,11 @@ int etr_vkn_stale_sampled(const vkn_img *im, uint32_t id, int ctx, int compute) 
                 if (cd == 2 || cd == 3) { atomic_fetch_add_explicit(&e->cdraws, 1, RLX); atomic_store_explicit(&e->cslot, slot, RLX); }
                 else if (cd == 1) atomic_fetch_add_explicit(&e->ndraws, 1, RLX);
                 if (t_key) atomic_store_explicit(&e->key, t_key, RLX);
+                if (etr_vkn_rec_of && etr_vkn_rec_rp && vkn_rp_target0) {   // [fast31] where the read goes; that target now carries the stale content
+                    struct etr_vkn_rec *rr = etr_vkn_rec_of(ctx); vkn_img *d = rr ? vkn_rp_target0(etr_vkn_rec_rp(rr)) : NULL;
+                    if (d && d != im) __atomic_store_n(&d->taint, now, __ATOMIC_RELAXED);
+                    if (d) { atomic_store_explicit(&e->dst_tag, d->tag, RLX); atomic_store_explicit(&e->dst_desc, (uint64_t)(d->d.w & 0xffff) | (uint64_t)(d->d.h & 0xffff) << 16 | (uint64_t)(uint32_t)d->d.format << 32, RLX); }
+                }
             }
             return 1;
         }
@@ -88,8 +125,8 @@ void etr_vkn_stale_census(void) {
     const uint64_t d = atomic_load(&c_draws), s = atomic_load(&c_disp);
     if (d + s == last) return;
     last = d + s;
-    char b[7200]; int k = 0, red = 0;
-    for (int i = 0; i < ST_N && k < (int)sizeof b - 520; i++) {
+    char b[3000]; int k = 0, red = 0;
+    for (int i = 0; i < ST_N && k < (int)sizeof b - 300; i++) {
         const ent *e = &g_t[i]; if (!atomic_load(&e->im)) break;
         const uint32_t cm = atomic_load(&e->ctxs);
         if (cm & ((1u << CTX_GUI) | (1u << CTX_END))) red = 1;
@@ -97,18 +134,39 @@ void etr_vkn_stale_census(void) {
                       (unsigned long long)atomic_load(&e->tag), atomic_load(&e->id), e->w, e->h, (int)e->fmt, e->levels, e->layers, atomic_load(&e->age),
                       (unsigned long long)atomic_load(&e->draws), (unsigned long long)atomic_load(&e->disp));
         for (int c = 0; c < CTX_N; c++) if (cm & (1u << c)) k += snprintf(b + k, sizeof b - (size_t)k, " %s", k_ctx[c]);
-        k += snprintf(b + k, sizeof b - (size_t)k, ", under a condition %llu (slot %d), render disabled %llu, key %016llx", (unsigned long long)atomic_load(&e->cdraws),
-                      (int)atomic_load(&e->cslot), (unsigned long long)atomic_load(&e->ndraws), (unsigned long long)atomic_load(&e->key));   // [С4/1 fast30]
-        if (etr_vkn_alias_note) k += etr_vkn_alias_note(atomic_load(&e->im), b + k, 300);   // [С4/1 fast30] the textures over the same storage, when they were written
     }
     LOG("%s[vkn] stale [pic29] (DM_VK_NATIVE_STALE=1, > %u frames): sampled render targets / storage images not written since: draws %llu, dispatches %llu "
         "(of %llu texture bindings checked; table full %llu)%s", red ? RED : "", g_frames, (unsigned long long)d, (unsigned long long)s,
         (unsigned long long)atomic_load(&c_checked), (unsigned long long)atomic_load(&c_full), k ? b : "");
+    // [fast31] one line per image (logcat cuts lines near 4 KB): what its reading draw draws into, its own last writer, every texture over its
+    // storage with the written ones first (who wrote them, when)
+    for (int i = 0; i < ST_N; i++) {
+        const ent *e = &g_t[i]; if (!atomic_load(&e->im)) break;
+        char dl[1400]; int q = 0;
+        q += snprintf(dl + q, sizeof dl - (size_t)q, " draws under a condition %llu (slot %d), render disabled %llu, key %016llx;", (unsigned long long)atomic_load(&e->cdraws),
+                      (int)atomic_load(&e->cslot), (unsigned long long)atomic_load(&e->ndraws), (unsigned long long)atomic_load(&e->key));   // [С4/1 fast30]
+        const uint64_t dt = atomic_load(&e->dst_tag), dd = atomic_load(&e->dst_desc);
+        if (dd) q += snprintf(dl + q, sizeof dl - (size_t)q, " read by a draw into #%llx %ux%u fmt %u;", (unsigned long long)dt, (unsigned)(dd & 0xffff), (unsigned)(dd >> 16 & 0xffff), (unsigned)(dd >> 32));
+        if (etr_vkn_alias_note && q < (int)sizeof dl - 2) q += etr_vkn_alias_note(atomic_load(&e->im), dl + q, sizeof dl - (size_t)q);
+        LOG("[vkn] stale [fast31]   #%llx (id %u %ux%u fmt %d):%s", (unsigned long long)atomic_load(&e->tag), atomic_load(&e->id), e->w, e->h, (int)e->fmt, q ? dl : " -");
+    }
+    for (int i = 0; i < CT_N; i++) {   // [fast31] where the stale content went next
+        const cent *e = &g_ct[i]; if (!atomic_load(&e->im)) break;
+        char ctxs[200]; int q = 0; const uint32_t cm = atomic_load(&e->ctxs); ctxs[0] = 0;
+        for (int c = 0; c < CTX_N; c++) if (cm & (1u << c)) q += snprintf(ctxs + q, sizeof ctxs - (size_t)q, " %s", k_ctx[c]);
+        LOG("%s[vkn] stale [fast31]   carried: #%llx %ux%u fmt %d, drawn from a stale image, then read by%s: draws %llu (under a condition %llu, slot %d; render disabled %llu), "
+            "dispatches %llu, key %016llx, into #%llx", (cm & ((1u << CTX_GUI) | (1u << CTX_END))) ? RED : "", (unsigned long long)atomic_load(&e->tag), e->w, e->h, e->fmt,
+            q ? ctxs : " ?", (unsigned long long)atomic_load(&e->draws), (unsigned long long)atomic_load(&e->cdraws), (int)atomic_load(&e->cslot),
+            (unsigned long long)atomic_load(&e->ndraws), (unsigned long long)atomic_load(&e->disp), (unsigned long long)atomic_load(&e->key), (unsigned long long)atomic_load(&e->dst_tag));
+    }
 }
 void etr_vkn_stale_test_reset(int on, uint32_t frames) {
     g_on = on; g_frames = frames ? frames : 120;
     for (int i = 0; i < ST_N; i++) { atomic_store(&g_t[i].im, NULL); atomic_store(&g_t[i].ctxs, 0); atomic_store(&g_t[i].draws, 0); atomic_store(&g_t[i].disp, 0);
-                                     atomic_store(&g_t[i].cdraws, 0); atomic_store(&g_t[i].ndraws, 0); atomic_store(&g_t[i].key, 0); atomic_store(&g_t[i].cslot, -1); }
+                                     atomic_store(&g_t[i].cdraws, 0); atomic_store(&g_t[i].ndraws, 0); atomic_store(&g_t[i].key, 0); atomic_store(&g_t[i].cslot, -1);
+                                     atomic_store(&g_t[i].dst_tag, 0); atomic_store(&g_t[i].dst_desc, 0); }
+    for (int i = 0; i < CT_N; i++) { atomic_store(&g_ct[i].im, NULL); atomic_store(&g_ct[i].ctxs, 0); atomic_store(&g_ct[i].draws, 0); atomic_store(&g_ct[i].disp, 0); atomic_store(&g_ct[i].cdraws, 0); atomic_store(&g_ct[i].ndraws, 0); }
+    atomic_store(&c_carried, 0); atomic_store(&c_ct_full, 0);
     atomic_store(&c_draws, 0); atomic_store(&c_disp, 0); atomic_store(&c_full, 0); atomic_store(&c_checked, 0);
 }
 uint64_t etr_vkn_stale_stat(const char *n) {
@@ -117,6 +175,8 @@ uint64_t etr_vkn_stale_stat(const char *n) {
     if (!strcmp(n, "full")) return atomic_load(&c_full);
     if (!strcmp(n, "images")) { uint64_t k = 0; while (k < ST_N && atomic_load(&g_t[k].im)) k++; return k; }
     if (!strcmp(n, "ctxs0")) return atomic_load(&g_t[0].ctxs);
+    if (!strcmp(n, "carried")) return atomic_load(&c_carried);   // [fast31]
+    if (!strcmp(n, "carried_imgs")) { uint64_t k = 0; while (k < CT_N && atomic_load(&g_ct[k].im)) k++; return k; }
     return 0;
 }
 #endif

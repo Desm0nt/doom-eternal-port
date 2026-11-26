@@ -55,7 +55,7 @@ static apair g_pr[PAIRS]; static uint32_t g_npr;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_level = -1;
 static _Atomic uint64_t c_seen, c_over, c_pairs_seen, c_cls[CL_N][3], c_share[3], c_keep[KP_N], c_noidx, c_links, c_links_lost, c_copies, c_copy_bytes,
-    c_copy_skip, c_copy_dc, c_shared_live, c_saved;
+    c_copy_skip, c_copy_dc, c_shared_live, c_saved, c_subrect;
 
 int etr_vkn_alias_level(void) { return g_level > 0; }
 void etr_vkn_alias_install(int native) {
@@ -77,7 +77,7 @@ void etr_vkn_alias_test_reset(int level) {
     for (int i = 0; i < 3; i++) atomic_store(&c_share[i], 0);
     for (int i = 0; i < KP_N; i++) atomic_store(&c_keep[i], 0);
     atomic_store(&c_noidx, 0); atomic_store(&c_links, 0); atomic_store(&c_links_lost, 0); atomic_store(&c_copies, 0); atomic_store(&c_copy_bytes, 0);
-    atomic_store(&c_copy_skip, 0); atomic_store(&c_copy_dc, 0); atomic_store(&c_shared_live, 0); atomic_store(&c_saved, 0);
+    atomic_store(&c_subrect, 0); atomic_store(&c_copy_skip, 0); atomic_store(&c_copy_dc, 0); atomic_store(&c_shared_live, 0); atomic_store(&c_saved, 0);
 }
 
 // ---------------------------------------------------------------- the index (under g_mu)
@@ -115,6 +115,18 @@ static int cls_of(const aent *e, const etr_al_tex *t) {
 }
 static int same_vk_shape(const vkn_img_desc *o, const vkn_img_desc *n) {
     return o->type == n->type && o->w == n->w && o->h == n->h && o->d == n->d && o->layers == n->layers && o->levels == n->levels && o->samples == n->samples;
+}
+// [fast31] two 2D one-level textures of one format and sample count whose block-linear rows coincide (the same GOB pitch = bytes of a row
+// rounded up to 64, the same block height): the smaller one is exactly the top-left sub-rectangle of the bigger in memory (Tegra X1 GOB
+// addressing; work: 1280x720 R11G11B10 and 1272x716 coincide, 1264x711 does not: pitch 79 GOBs against 80). Labels only (the census).
+static int sub_rect(const nvn_texdesc *a, const nvn_texdesc *b) {
+    if (a->format != b->format || a->target != b->target || (a->target != 1 && a->target != 5) || a->samples != b->samples || (a->levels > 1) || (b->levels > 1)
+        || ((a->flags ^ b->flags) & NVN_TEXTURE_FLAGS_LINEAR) || (a->flags & NVN_TEXTURE_FLAGS_LINEAR)) return 0;
+    int bw = 1, bh = 1; const int bpb = nvn_fmt_bpb(a->format, &bw, &bh); if (!bpb || bw < 1) return 0;
+    const uint32_t pa = ((a->width + (uint32_t)bw - 1) / (uint32_t)bw * (uint32_t)bpb + 63) / 64, pb = ((b->width + (uint32_t)bw - 1) / (uint32_t)bw * (uint32_t)bpb + 63) / 64;
+    if (pa != pb) return 0;
+    nvn_texlayout la, lb; nvn_tex_layout(a, &la); nvn_tex_layout(b, &lb);
+    return la.tileH == lb.tileH;
 }
 static VkFormatFeatureFlags feats_for(VkImageUsageFlags u) {
     VkFormatFeatureFlags f = 0;
@@ -164,6 +176,7 @@ vkn_img *etr_vkn_alias_share(const etr_al_tex *t, VkFormat *fmt) {
     if (bi >= 0) {
         atomic_fetch_add_explicit(&c_over, 1, RLX); atomic_fetch_add_explicit(&c_pairs_seen, pairs, RLX);
         atomic_fetch_add_explicit(&c_cls[best][tw + g_ix[bi].w], 1, RLX);
+        if (best == CL_SHAPE && sub_rect(&g_ix[bi].d, &t->d)) atomic_fetch_add_explicit(&c_subrect, 1, RLX);   // [fast31]
         if (best <= CL_FORMAT && t->has_id) {
             // the best partner for an image: any same-start entry whose image t can be (the newest first)
             int why = g_level > 0 ? KP_N : KP_OFF, pick = -1;
@@ -234,6 +247,7 @@ static VkImageMemoryBarrier bar(vkn_img *im, VkImageLayout from, VkImageLayout t
                                   .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = im->img,
                                   .subresourceRange = {vkn_rp_aspects(im->d.format), 0, im->d.levels, 0, im->d.layers}};
 }
+static __thread uint32_t t_copy_ctx;   // [fast31] the context whose pass / clear the written hook serves
 static void copy_img(VkCommandBuffer cb, vkn_img *a, vkn_img *b) {
     const VkImageLayout ra = vkn_rp_rest(a), rb = vkn_rp_rest(b);
     VkImageMemoryBarrier pre[2] = {bar(a, ra, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ANY_WRITE, VK_ACCESS_TRANSFER_READ_BIT),
@@ -251,11 +265,11 @@ static void copy_img(VkCommandBuffer cb, vkn_img *a, vkn_img *b) {
                                     bar(b, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, rb, VK_ACCESS_TRANSFER_WRITE_BIT, ANY_READ | ANY_WRITE)};
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 2, post);
     if (!__atomic_load_n(&b->gpu_written, __ATOMIC_RELAXED)) __atomic_store_n(&b->gpu_written, 1, __ATOMIC_RELAXED);
-    vkn_img_stamp(b);
+    vkn_img_stamp_by(b, (int)t_copy_ctx, VKN_WK_COPY);
     atomic_fetch_add_explicit(&c_copies, 1, RLX); atomic_fetch_add_explicit(&c_copy_bytes, bytes, RLX);   // (texels: the line says MB at 4 bytes)
 }
 void etr_vkn_alias_written(VkCommandBuffer cb, uint32_t ctx, vkn_img *const *imgs, uint32_t n) {
-    (void)ctx;
+    t_copy_ctx = ctx;
     if (!cb || g_level <= 0) return;
     for (uint32_t i = 0; i < n; i++) {
         vkn_img *a = imgs[i];
@@ -274,30 +288,53 @@ void etr_vkn_alias_written(VkCommandBuffer cb, uint32_t ctx, vkn_img *const *img
 }
 
 // ---------------------------------------------------------------- the stale census's partner note, the census
+// [fast31] Every live texture over (or inside, or crossing) the storage of im, the WRITTEN ones first (newest write first, with the context
+// and the kind of the write: pass / clear / storage by a draw or a dispatch / alias copy), then the never-written ones; and im's own last
+// writer. This names the object the game writes that memory through, whatever its shape or format.
+static const char *const k_ctxn[13] = {"MAIN", "VIEW_MAIN", "MVP_CULLING", "STREAMING", "CLUSTER_SETUP_SHADOWS", "DEPTH_OCCLUSION", "CLUSTER_SETUP_TILES",
+                                       "OPAQUE", "GPU_PARTICLE_SIMULATE", "LIGHTATLAS_FOG_DEFERRED", "EMISSIVE_BLEND", "POST_PROCESS_GUI", "END_FRAME"};
+static const char *const k_wk[VKN_WK_N] = {"?", "pass", "clear", "storage (draw)", "storage (dispatch)", "alias copy"};
+static const char *ctxn(uint8_t c) { return c && c <= 13 ? k_ctxn[c - 1] : c ? "ctx?" : "?"; }
+enum { NOTE_SCAN = 512 };
 int etr_vkn_alias_note(const vkn_img *im, char *buf, size_t n) {
     if (!im || !buf || n < 2) return 0;
     buf[0] = 0; int k = 0;
+#define APP(...) do { const int w_ = snprintf(buf + k, n - (size_t)k, __VA_ARGS__); if (w_ > 0) k += w_; if (k > (int)n - 1) k = (int)n - 1; } while (0)
+    const uint32_t now = vkn_img_frame() + 1;
+    { const uint32_t lw = __atomic_load_n(&im->last_write, __ATOMIC_RELAXED);
+      if (lw) APP(" [last written by %s %s]", ctxn(__atomic_load_n(&im->wctx, __ATOMIC_RELAXED)), k_wk[__atomic_load_n(&im->wkind, __ATOMIC_RELAXED) % VKN_WK_N]); }
     pthread_mutex_lock(&g_mu);
     int me = -1, shared = 0;
     for (uint32_t i = 0; i < g_n; i++) if (g_ix[i].img == im) { if (me < 0) me = (int)i; shared++; }
     if (me >= 0) {
-        const aent *m = &g_ix[me]; const uint32_t now = vkn_img_frame() + 1; int shown = 0, more = 0;
-#define APP(...) do { const int w_ = snprintf(buf + k, n - (size_t)k, __VA_ARGS__); if (w_ > 0) k += w_; if (k > (int)n - 1) k = (int)n - 1; } while (0)
+        const aent *m = &g_ix[me];
         if (shared > 1) APP(" [image of %d textures]", shared);
+        // the partners (other images), newest write first
+        uint32_t idx[NOTE_SCAN], lws[NOTE_SCAN]; int np = 0, total = 0, written = 0;
         FOR_OVERLAP(m->lo, m->hi, i) {
             if (g_ix[i].img == im) continue;
-            if (shown >= NOTE_PARTNERS) { more++; continue; }
-            const aent *o = &g_ix[i]; etr_al_tex tt; memset(&tt, 0, sizeof tt); tt.lo = (const uint8_t *)m->lo; tt.size = m->hi - m->lo; tt.d = m->d;
-            const uint32_t lw = o->img ? __atomic_load_n(&o->img->last_write, __ATOMIC_RELAXED) : 0;
-            char age[32]; if (lw) snprintf(age, sizeof age, "%u frames ago", now - lw); else snprintf(age, sizeof age, "never");
-            APP("%s storage also #%llu (%s, nvn fmt %#x %ux%u, written %s)", shown ? ";" : " [", (unsigned long long)o->serial, k_cls[cls_of(o, &tt)], o->d.format,
-                o->d.width, o->d.height, age);
-            shown++;
+            total++;
+            const uint32_t lw = g_ix[i].img ? __atomic_load_n(&g_ix[i].img->last_write, __ATOMIC_RELAXED) : 0;
+            if (lw) written++;
+            if (np < NOTE_SCAN) { int j = np++; while (j > 0 && lws[j - 1] < lw) { idx[j] = idx[j - 1]; lws[j] = lws[j - 1]; j--; } idx[j] = i; lws[j] = lw; }
         }
-        if (shown) APP("%s]", more ? "; more" : "");
-#undef APP
+        if (total) {
+            APP(" [storage partners %d, written %d", total, written);
+            for (int j = 0; j < np && j < NOTE_PARTNERS + 1; j++) {
+                const aent *o = &g_ix[idx[j]]; etr_al_tex tt; memset(&tt, 0, sizeof tt); tt.lo = (const uint8_t *)o->lo; tt.size = o->hi - o->lo; tt.d = o->d;   // (the partner's class against im: "inside" = the partner lies inside im's storage)
+                char age[96];
+                if (lws[j]) snprintf(age, sizeof age, "%u frames ago by %s %s", now - lws[j], ctxn(__atomic_load_n(&o->img->wctx, __ATOMIC_RELAXED)),
+                                     k_wk[__atomic_load_n(&o->img->wkind, __ATOMIC_RELAXED) % VKN_WK_N]);
+                else snprintf(age, sizeof age, "never");
+                    APP("; #%llu (%s%s, nvn fmt %#x flags %#x %ux%ux%u, at %+lld, written %s)", (unsigned long long)o->serial, k_cls[cls_of(m, &tt)],
+                    cls_of(m, &tt) == CL_SHAPE ? (sub_rect(&o->d, &m->d) ? ", same rows (sub-rectangle)" : ", other rows") : "", o->d.format, o->d.flags,
+                    o->d.width, o->d.height, o->d.depth, (long long)((int64_t)o->lo - (int64_t)m->lo), age);
+            }
+            APP("%s]", np > NOTE_PARTNERS + 1 ? "; more" : "");
+        }
     }
     pthread_mutex_unlock(&g_mu);
+#undef APP
     return k;
 }
 uint64_t etr_vkn_alias_stat(const char *s) {
@@ -312,6 +349,7 @@ uint64_t etr_vkn_alias_stat(const char *s) {
     if (!strcmp(s, "copies")) return atomic_load(&c_copies);
     if (!strcmp(s, "copy_skip")) return atomic_load(&c_copy_skip);
     if (!strcmp(s, "dc")) return atomic_load(&c_copy_dc);
+    if (!strcmp(s, "subrect")) return atomic_load(&c_subrect);
     if (!strcmp(s, "shared_live")) return atomic_load(&c_shared_live);
     if (!strcmp(s, "entries")) { pthread_mutex_lock(&g_mu); const uint64_t v = g_n; pthread_mutex_unlock(&g_mu); return v; }
     if (!strcmp(s, "pairs")) { pthread_mutex_lock(&g_mu); const uint64_t v = g_npr; pthread_mutex_unlock(&g_mu); return v; }
@@ -334,10 +372,10 @@ void etr_vkn_alias_census(void) {
     pthread_mutex_lock(&g_mu); const uint32_t ents = g_n, prs = g_npr; pthread_mutex_unlock(&g_mu);
     const uint64_t over = atomic_load(&c_over), sh = atomic_load(&c_share[0]) + atomic_load(&c_share[1]) + atomic_load(&c_share[2]);
     LOG("[vkn] alias [С4/1 fast30] (DM_VK_NATIVE_ALIAS=%d): creations over live storage %llu of %llu (overlapping pairs %llu); by best class, target-target / "
-        "target-sampled / sampled-sampled: %s; ONE image shared: %llu (same description %llu, flags only %llu, other format %llu; live now %llu textures, "
+        "target-sampled / sampled-sampled: %s (other shape with the same block rows = a sub-rectangle in memory: %llu); ONE image shared: %llu (same description %llu, flags only %llu, other format %llu; live now %llu textures, "
         "%.1f MB not allocated); own image kept: %s; copy links made %llu (live pairs %u, lost %llu), copies %llu (%.1f MB at 4 bytes a texel), skipped %llu, "
         "depth<->colour not copied %llu; storage-image writes not followed; memory-aliased 0 (not used); index %u entries (lost %llu)",
-        g_level > 0, (unsigned long long)over, (unsigned long long)atomic_load(&c_seen), (unsigned long long)atomic_load(&c_pairs_seen), b, (unsigned long long)sh,
+        g_level > 0, (unsigned long long)over, (unsigned long long)atomic_load(&c_seen), (unsigned long long)atomic_load(&c_pairs_seen), b, (unsigned long long)atomic_load(&c_subrect), (unsigned long long)sh,
         (unsigned long long)atomic_load(&c_share[0]), (unsigned long long)atomic_load(&c_share[1]), (unsigned long long)atomic_load(&c_share[2]),
         (unsigned long long)atomic_load(&c_shared_live), atomic_load(&c_saved) / 1048576.0, kb, (unsigned long long)atomic_load(&c_links), prs,
         (unsigned long long)atomic_load(&c_links_lost), (unsigned long long)atomic_load(&c_copies), atomic_load(&c_copy_bytes) * 4.0 / 1048576.0,

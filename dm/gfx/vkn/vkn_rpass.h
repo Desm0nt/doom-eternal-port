@@ -74,6 +74,8 @@ const vkn_rp_info *vkn_rp_open_info(const vkn_rp_rec *r);   // the open pass, NU
 // could be one (package 4.2).
 uint64_t vkn_rp_first_set(const vkn_rp_rec *r);
 uint64_t vkn_rp_last_set(const vkn_rp_rec *r);
+// [fast31] the current set's first bound target (colour, else depth); NULL = none (the stale census names what a stale read draws into)
+vkn_img *vkn_rp_target0(const vkn_rp_rec *r);
 
 // The NVN viewport in Vulkan (the old path's xbg_nvn_viewport: NDC +1 at the top row, negative height, maintenance1 / Vulkan 1.1).
 static inline VkViewport vkn_rp_viewport(float x, float y, float w, float h, float zn, float zf) {

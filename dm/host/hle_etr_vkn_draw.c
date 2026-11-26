@@ -762,7 +762,7 @@ static int resolve(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, float vw,
                 if (!v) return -1;
             }
             if (img && im && etr_vkn_fault_mark_written) etr_vkn_fault_mark_written(im);   // [С4/1 fast28] its storage no longer holds its texels
-            if (img && im) vkn_img_stamp(im);   // [pic29] written now (as far as we know)
+            if (img && im) vkn_img_stamp_by(im, t_draw_ctx, VKN_WK_STORAGE_DRAW);   // [pic29] written now (as far as we know)
             else if (im && etr_vkn_stale_sampled) etr_vkn_stale_sampled(im, t & 0xfffff, t_draw_ctx, 0);   // [pic29] sampled long after its last write?
             d->view = v; d->gen = gen;
             d->layout = v == ph || is_null || img || (u & VK_IMAGE_USAGE_STORAGE_BIT) ? VK_IMAGE_LAYOUT_GENERAL : im ? vkn_rp_rest(im) : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
