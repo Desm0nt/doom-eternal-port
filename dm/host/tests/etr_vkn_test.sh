@@ -8,7 +8,7 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd)
 WT=${WT:-$(cd "$here/../../.." && pwd)}
 NDK=${ANDROID_NDK_HOME:-/opt/android-ndk-r29}/toolchains/llvm/prebuilt/windows-x86_64/sysroot/usr/include
-B=${B:-$WT/../work/hosttest-etr}   # owner 26.11: nothing on C: (the WSL home lives on C:); mkdir -p $B/inc
+B=${B:-$WT/../work/hosttest-etr}; mkdir -p $B/inc   # owner 26.11: nothing on C: (the WSL home lives on C:)
 [ -d $B/inc/vulkan ] || cp -r $NDK/vulkan $NDK/vk_video $B/inc/
 rm -rf $B/src; mkdir -p $B/src/dm/gfx $B/src/dm/android/compat
 cp -r "$WT/dm/host" $B/src/dm/; cp -r "$WT/dm/gfx/vkn" $B/src/dm/gfx/; cp -r "$WT/dm/android/compat/include" $B/src/dm/android/compat/
