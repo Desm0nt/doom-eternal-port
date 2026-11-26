@@ -6,8 +6,10 @@
 // a counter not reported keeps its last report). compare != 0 (DM_VK_NATIVE_VIS=2): cnt[i] = the occlusion query of the same draws
 // (scheme "а"), counted into st: 0 both visible, 1 both hidden, 2 flag visible / query 0 (drawn for nothing), 3 VIOLATION (query > 0,
 // flag hidden), 4 unknown, 5..12 the first violating slots.
+// [3.5b 26.11] measured bit 1 = superseded: a later bracket of the same slot in this recording decides pred[slot] (the Switch: the last
+// report of a counter is what the condition reads); the entry is still compared.
 layout(local_size_x = 64) in;
-struct E { uint slot; uint stamp; uint known; uint measured; };   // measured: cnt[i] holds the bracket's query
+struct E { uint slot; uint stamp; uint known; uint measured; };   // measured bit 0: cnt[i] holds the bracket's query
 layout(set = 0, binding = 0, std430) readonly buffer L { E e[]; };
 layout(set = 0, binding = 1, std430) readonly buffer F { uint flag[]; };
 layout(set = 0, binding = 2, std430) buffer Pd { uint pred[]; };
@@ -19,8 +21,8 @@ void main() {
     if (i >= n) return;
     E x = e[first + i];
     uint vis = x.known == 0u ? 1u : (flag[x.stamp & ring_mask] == x.stamp ? 1u : 0u);
-    pred[x.slot] = vis;
-    if (compare == 0u || x.measured == 0u) return;
+    if ((x.measured & 2u) == 0u) pred[x.slot] = vis;
+    if (compare == 0u || (x.measured & 1u) == 0u) return;
     bool c = cnt[first + i] != 0u;
     if (x.known == 0u) atomicAdd(st[4], 1u);
     else if (c && vis != 0u) atomicAdd(st[0], 1u);
