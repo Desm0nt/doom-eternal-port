@@ -10855,6 +10855,38 @@ void report(double f){if(mode<=0 && !recycled && !checks)return;
         mode,recycled/f,kept[0]/f,kept[1]/f,kept[2]/f,desc_all.size(),desc_free.size(),(unsigned long long)checks,(unsigned long long)bad);
     recycled=0;for(auto &x:kept)x=0;}
 }
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL route B fast32 26.11] DM_GFX_DRAWDUMP=key[,key...] (hex fragment, else vertex bundle keys; default off): the old path's twin of route
+// B's DM_VK_NATIVE_DRAWDUMP (dm/host/hle_etr_vkn_draw.c). The first 3 draws of each listed program every 10 s: the target, viewport /
+// scissor, colour / blend / channel-mask state and blend constants, the first 24 words of UBO slot 0 of VS / FS (bindless::ubo_word: the
+// staged UpdateUniformBuffer bytes first), block 8, the first indices. One run of each path at the same place shows which input differs.
+// Logging only: no draw changes.
+namespace drawdump{
+int n=-1;uint64_t key[8];std::chrono::steady_clock::time_point next[8];int left[8];
+void init(){if(n>=0)return;n=0;const char *e=getenv("DM_GFX_DRAWDUMP");if(!e || !*e || !strcmp(e,"0"))return;
+    for(const char *q=e;*q && n<8;){char *end;const unsigned long long v=strtoull(q,&end,16);if(end==q)break;key[n]=v;left[n]=0;next[n]=std::chrono::steady_clock::now();n++;q=*end?end+1:end;}
+    xbg_logf("NVN DM_GFX_DRAWDUMP: %d program key(s), 3 draws each every 10 s",n);}
+void maybe(int first,int count,const p_draw_idx *ix){
+    if(n<0)init();if(!n)return;
+    const uint64_t k=state.shader[4]?shader_k64(state.shader[4]):shader_k64(state.shader[0]);int j=-1;for(int q=0;q<n;q++)if(key[q]==k)j=q;if(j<0)return;
+    const auto now=std::chrono::steady_clock::now();if(now>=next[j]){next[j]=now+std::chrono::seconds(10);left[j]=3;}if(left[j]--<=0)return;
+    std::string s;char t[512];const tex_t *c0=state.rt.n>0?state.rt.color[0]:nullptr;
+    snprintf(t,sizeof t,"NVN drawdump [fast32] fs %016llx vs %016llx: rt0 serial %llu nvn fmt %#x %ux%u (n %d); viewport %.1f %.1f %.1f %.1f, scissor %d %d %u %u; colour state blend_en %#x logic %u alpha_func %u; "
+        "blend0 target %u src %u dst %u srcA %u dstA %u eq %u/%u; channel mask %#x; blend constants %g %g %g %g; count %d first %d%s",(unsigned long long)shader_k64(state.shader[4]),(unsigned long long)shader_k64(state.shader[0]),
+        c0?(unsigned long long)c0->serial:0ull,c0?unsigned(c0->d.format):0u,c0?c0->d.width:0u,c0?c0->d.height:0u,state.rt.n,state.viewport.x,state.viewport.y,state.viewport.width,state.viewport.height,
+        state.scissor.offset.x,state.scissor.offset.y,state.scissor.extent.width,state.scissor.extent.height,unsigned(state.color.blend_en),unsigned(state.color.logic_op),unsigned(state.color.alpha_func),
+        unsigned(state.blend[0].target),unsigned(state.blend[0].src_rgb),unsigned(state.blend[0].dst_rgb),unsigned(state.blend[0].src_a),unsigned(state.blend[0].dst_a),unsigned(state.blend[0].eq_rgb),unsigned(state.blend[0].eq_a),
+        state.mask.mask,state.blend_color[0],state.blend_color[1],state.blend_color[2],state.blend_color[3],count,first,ix?" indexed":"");
+    s+=t;
+    for(unsigned ns=0;ns<2;ns++){const NVNbufferRange &u=state.ub[ns][0];snprintf(t,sizeof t,"; %s slot 0 %#llx+%#llx:",ns?"FS":"VS",(unsigned long long)u.address,(unsigned long long)u.size);s+=t;
+        for(uint32_t w=0;w<24 && u.address && uint64_t(w)*4+4<=u.size;w++){uint32_t v=0;if(!bindless::ubo_word(ns,(3u<<16)|w,v)){s+=" ?";continue;}snprintf(t,sizeof t," %08x",v);s+=t;}
+        snprintf(t,sizeof t,"; %s block 8:",ns?"FS":"VS");s+=t;for(uint32_t w=0;w<4;w++){uint32_t v=0;if(!bindless::ubo_word(ns,(11u<<16)|w,v)){s+=" ?";continue;}snprintf(t,sizeof t," %08x",v);s+=t;}}
+    if(ix && ix->ibuf && count>0){s+="; indices";const unsigned isz=ix->itype==NVN_INDEX_TYPE_UNSIGNED_INT?4:ix->itype==NVN_INDEX_TYPE_UNSIGNED_BYTE?1:2;
+        for(int q=0;q<count && q<6;q++){uint32_t v=0;const uint64_t a=ix->ibuf+uint64_t(q)*isz;if(bindless::guest_ok(a,isz))memcpy(&v,reinterpret_cast<const void*>(uintptr_t(a)),isz);snprintf(t,sizeof t," %u",v);s+=t;}}
+    xbg_logf("%s",s.c_str());
+}
+}
+#endif
 void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instances=1,uint32_t first_instance=0,const GpuIndirect *gi=nullptr){
     const uint64_t pc_tag=xbg_pipecheck_tag;xbg_pipecheck_tag=0;   // [ETERNAL route B 2.2] DM_VK_NATIVE_PIPECHECK=2: this draw's tag (0 = none)
     ppcull::cur=false;   // [ETERNAL gpucost] NVN PERF prepass_cmds: set below when this draw is a GS-dropped depth-only one
@@ -10869,6 +10901,9 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
     if([]{CPU_SCOPE2(Cond);return condr::skip_draw();}()){if(nrecdiag::cen_mode>0)++nrecdiag::cen_skipped;return;}   // [ETERNAL gpu-sync] NVN render-enable condition (DM_GFX_COND_RENDER)
     if(skipk::any){bool hit=false;for(unsigned i=0;i<5 && !hit;i++)hit=state.shader[i] && skipk::hit(shader_k64(state.shader[i]),i);if(hit){++skipk::draws;return;}}   // [ETERNAL nx2b] DM_GFX_SKIP_KEYS
     if(crumbs::active)crumbs::note_draw(shader_k64(state.shader[0]),shader_k64(state.shader[3]),shader_k64(state.shader[4]));   // [ETERNAL nx2b] DM_GFX_CRUMBS
+#ifdef DM_GAME_ETERNAL
+    if(drawdump::n)drawdump::maybe(first,count,indexed);   // [ETERNAL route B fast32] DM_GFX_DRAWDUMP (logging only; n starts at -1: read once)
+#endif
     DRAW_MARK(0);GsPassthru gs_passthru;preflight_cpu_reads();
     if(taafix::probe_on())taafix::probe();
     if(indlog_left && (indlog_mask&1) && (state.shader[3] || state.rt.n>=4)){const NVNbufferRange &u=state.ub[2][1],&s0=state.sb[2][0],&s1=state.sb[2][1];
