@@ -9,6 +9,8 @@
 //   WriteTexels / FlushTexels (after the HLE function), the GetViewOffset marks of TexUpload / TexUpload2 / StreamUpload (filled when the
 //   function returns: mark()), TexFlushOnly's own return (flushonly_fill), FlushMappedRange over texture storage (the tex thread's range pass);
 //   the census adds the textures a draw may sample that no fill reached (never_filled).
+// [2.12b 26.11] TexFlushOnly's request = {written pointer, ..., +0x18 bytes}, not a level (flushonly_fill: the magenta of С4/1 fast27); the
+//   census fills what no signal reached from storage (DM_VK_NATIVE_TEXFILL_FALLBACK, default 1); fills of one texture are ordered (fmu_of).
 //   DM_VK_NATIVE_HEAP_MAX  entries of a texture / sampler heap at most (default 65536; the device limit and the pool size also cap it)
 //
 // The engine functions (ETR-MAP-1 6, verdict table: route_b = resource hook, module hle_etr_vkn_tex.c), hooked as OBSERVERS: the patched
@@ -156,6 +158,7 @@ typedef struct trec {
     nvn_texdesc d; VkFormat vf; int8_t ptype; uint8_t sub, mutable_fmt, written;
     uint64_t sig_ns, pend_ns, pend_pc, pend_lr; uint32_t unc, writes, sigs, li;   // li: index in g_live
     uint64_t reg_ns; uint32_t fills; uint8_t in_heap, used_draw;   // [2.12] first registration, subresources filled, in a heap / fetched by a draw
+    uint8_t fb;                   // [2.12b] the census fallback tried it (once a texture)
 } trec;
 enum { TR_BITS = 17, TR_N = 1 << TR_BITS };
 static trec *g_tr; static uint32_t g_ntr; static _Atomic uint64_t g_tr_gen;
@@ -193,12 +196,27 @@ static void tf_done(const etr_tf_tex *t, int n) {   // the record of this very t
     pthread_mutex_lock(&g_tmu); const int i = tr_find(t->obj); if (i >= 0 && g_tr[i].serial == t->serial) g_tr[i].fills += (uint32_t)n; pthread_mutex_unlock(&g_tmu);
 }
 static _Atomic uint64_t c_tf_noview_out, c_tf_fo_queued, c_tf_marks_lost, c_tf_unknown;
+// [2.12b 26.11] the fill order of ONE texture: every fill (an object signal, a mark, TexFlushOnly, the range pass, the census fallback) takes
+// the stripe of its object around "copy the record, snapshot + record, count", so the census fallback never queues an older snapshot after
+// a newer signal fill of the same texture (the prologue runs fills in the order they were recorded). Lock order: stripe -> g_tmu (short),
+// stripe -> the frame queue's lock (vkn_mtf_prologue); nothing takes a stripe while holding either.
+enum { FSTRIPES = 64 };
+static pthread_mutex_t g_fmu[FSTRIPES] = {[0 ... FSTRIPES - 1] = PTHREAD_MUTEX_INITIALIZER};
+static pthread_mutex_t *fmu_of(const void *o) { return &g_fmu[(uint32_t)(((uint64_t)(uintptr_t)o >> 4) * 0x9e3779b97f4a7c15ull >> 58)]; }
+// every level, every layer of t (a LINEAR texture: its one subresource)
+static int tf_whole(const etr_tf_tex *t, int kind) {
+    const unsigned lv = (t->d.flags & NVN_TEXTURE_FLAGS_LINEAR) ? 1 : t->d.levels ? (unsigned)t->d.levels : 1;
+    int n = 0;
+    for (unsigned l = 0; l < lv; l++) n += etr_vkn_texfill(t, kind, l, 0, 0);
+    return n;
+}
 // fill (level, layers) of the texture object `tex` (nlayers 0 = from layer0 to the last)
 static int tf_fill(const void *tex, int kind, unsigned level, unsigned layer0, unsigned nlayers) {
-    etr_tf_tex t;
-    if (!tf_get(tex, &t)) { atomic_fetch_add_explicit(&c_tf_unknown, 1, memory_order_relaxed); return 0; }
-    const int n = etr_vkn_texfill(&t, kind, level, layer0, nlayers);
-    tf_done(&t, n);
+    pthread_mutex_t *m = fmu_of(tex); pthread_mutex_lock(m);
+    etr_tf_tex t; int n = 0;
+    if (!tf_get(tex, &t)) atomic_fetch_add_explicit(&c_tf_unknown, 1, memory_order_relaxed);
+    else { n = etr_vkn_texfill(&t, kind, level, layer0, nlayers); tf_done(&t, n); }
+    pthread_mutex_unlock(m);
     return n;
 }
 static void live_set(trec *r) {   // under g_tmu: r's span into g_live (new or updated)
@@ -289,19 +307,50 @@ static void mark(const void *t, unsigned level, unsigned layer, unsigned n) {
     const int d = t_depth < 8 ? t_depth : 8;
     t_mk[t_nmk++] = (tmark){t, (uint16_t)level, (uint16_t)layer, (uint16_t)n, (uint8_t)t_depth, t_fr[d - 1].k};
 }
-// TexFlushOnly (0x33c9ba4, called through a pointer from 0x33ab1ac / 0x33abce4): FlushTexels of texels the CPU wrote through a level pointer.
-// x0 = the engine's streamed image: [x0+0x61] bit 1 = direct storage (else the request goes to the engine's upload queue 0x33c99b4, which ends
-// in TexUpload / TexUpload2); [x0+0x78] = its NVN record, whose word 0 is the NVNtexture; x1 = the request: level [x1+0x18] (the original reads
-// these same words). The FlushTexels it makes (layer 0, a rectangle from the origin) is again for pool type 1 only: the return is the signal.
-// The whole level is filled, all layers (a superset of the rectangle: the storage holds the rest as it is).
+// TexFlushOnly (0x33c9ba4, slot +0x10 of the streamed image's vtable 0x65b21f8, called from the two stream decoders 0x33ab0c0 / 0x33abbf0 at
+// 0x33ab1a8 / 0x33abce0 when a texture's stream is complete): x0 = the engine's streamed image: [x0+0x61] bit 1 = direct storage (else the
+// request goes to the engine's upload queue 0x33c99b4, which ends in TexUpload / TexUpload2); [x0+0x78] = its NVN record, word 0 = the
+// NVNtexture. The FlushTexels it makes is for pool type 1 only ([rec+0x1a] bits 11-12): the return is the signal.
+// [2.12b 26.11] THE REQUEST (x1) IS NOT A LEVEL: both decoders build it on their stack as {+0 the destination pointer = slot +8 of the same
+// vtable (0x33c9b9c: `ldr x0, [x0, #0x40]`, the image's direct storage pointer), +8 the decoder's argument, +0x10..0x17 zero, +0x18 u32 the
+// BYTES the decoder wrote there (0x33ab198: [job+0x20] = the expected output it compares the produced count with; 0x33abcd0: [job+0x10] =
+// the sum of the memcpy'd chunks), +0x1c..0x2b zero}. TexFlushOnly itself reads +0x18 as a level (an engine bug that only a type-1 pool would
+// show). Round 1 filled "level = the byte count": every one of the 5338 calls of С4/1 fast27 was refused (geometry, level >= levels) and the
+// 109 streamed ASTC textures of virtual pools stayed all-zero = MAGENTA. Now: the written range [ptr, ptr + bytes) inside the texture's
+// storage -> the subresources it overlaps (etr_vkn_texfill_range); a pointer outside the storage or bytes < 16 -> the whole texture.
+static _Atomic uint64_t c_tf_fo_range, c_tf_fo_whole, c_tf_fo_outside, c_tf_fo_subres; static _Atomic int g_fo_red;
 static void flushonly_fill(uint64_t a0, uint64_t a1) {
     const uint8_t *o = (const uint8_t *)(uintptr_t)a0, *rq = (const uint8_t *)(uintptr_t)a1;
     if (!o || !rq) return;
     if (!(o[0x61] & 2)) { atomic_fetch_add_explicit(&c_tf_fo_queued, 1, RLX); return; }
     const uint8_t *w; memcpy(&w, o + 0x78, sizeof w);
     const void *tex = NULL; if (w) memcpy(&tex, w, sizeof tex);
-    uint32_t level; memcpy(&level, rq + 0x18, sizeof level);
-    if (tex) tf_fill(tex, ETR_TF_FLUSHONLY, level, 0, 0);
+    if (!tex) return;
+    const uint8_t *ptr; memcpy(&ptr, rq, sizeof ptr);
+    uint32_t bytes; memcpy(&bytes, rq + 0x18, sizeof bytes);
+    pthread_mutex_t *m = fmu_of(tex); pthread_mutex_lock(m);
+    etr_tf_tex t; int n = 0;
+    if (!tf_get(tex, &t)) atomic_fetch_add_explicit(&c_tf_unknown, 1, RLX);
+    else {
+        const int inside = ptr && t.mem && ptr >= t.mem && ptr < t.mem + t.size;
+        if (inside && bytes >= 16) {
+            const uint64_t off = (uint64_t)(ptr - t.mem), len = bytes < t.size - off ? bytes : t.size - off;
+            n = etr_vkn_texfill_range(&t, ETR_TF_FLUSHONLY, off, len);
+            atomic_fetch_add_explicit(&c_tf_fo_range, 1, RLX);
+        } else {
+            n = tf_whole(&t, ETR_TF_FLUSHONLY);
+            atomic_fetch_add_explicit(&c_tf_fo_whole, 1, RLX);
+            if (!inside) {
+                atomic_fetch_add_explicit(&c_tf_fo_outside, 1, RLX);
+                if (atomic_fetch_add(&g_fo_red, 1) < 8)
+                    LOG(RED "[vkn] texfill: TexFlushOnly of texture #%llu (format %#x %ux%u, %u levels, pool type %d): the written pointer %p (+%u bytes) is not in its storage %p+%#llx: the whole texture filled",
+                        (unsigned long long)t.serial, t.d.format, t.d.width, t.d.height, t.d.levels, t.ptype, (const void *)ptr, bytes, (const void *)t.mem, (unsigned long long)t.size);
+            }
+        }
+        tf_done(&t, n);
+        atomic_fetch_add_explicit(&c_tf_fo_subres, (uint64_t)n, RLX);
+    }
+    pthread_mutex_unlock(m);
 }
 
 // ---------------------------------------------------------------- range signals (FlushMappedRange / MapVirtual): queued for the tex thread
@@ -777,8 +826,9 @@ static void texsig_tick_locked(void) {
         }
         pthread_mutex_unlock(&g_tmu);
         for (uint32_t i = 0; i < rc.nq; i++) {   // [2.12] FlushMappedRange over texture storage: the subresources it covers
-            etr_tf_tex t; if (!tf_get(q[i].obj, &t)) continue;
-            tf_done(&t, etr_vkn_texfill_range(&t, ETR_TF_RANGE, q[i].off, q[i].n));
+            pthread_mutex_t *m = fmu_of(q[i].obj); pthread_mutex_lock(m);   // [2.12b]
+            etr_tf_tex t; if (tf_get(q[i].obj, &t)) tf_done(&t, etr_vkn_texfill_range(&t, ETR_TF_RANGE, q[i].off, q[i].n));
+            pthread_mutex_unlock(m);
         }
     }
     if (g_sig < 2 || !nvn_dirty_event_read) return;
@@ -811,14 +861,24 @@ static void *tex_thread(void *arg) { (void)arg; for (;;) { usleep(100000); etr_v
 static uint64_t sum6(_Atomic uint64_t *a, int n) { uint64_t s = 0; for (int i = 0; i < n; i++) s += atomic_load(&a[i]); return s; }
 // [2.12] the textures a draw may sample (in a heap, or fetched by a draw / dispatch as a per-number view) whose image no fill ever reached:
 // not GPU-written (no attachment / storage usage), registered at least 2 s ago. Count + the first 16.
+// [2.12b 26.11] + the census fallback (DM_VK_NATIVE_TEXFILL_FALLBACK=1, default): each of them (at most FB_N a census) is filled whole from
+// its storage now (ETR_TF_CENSUS; all-zero ASTC blocks -> transparent black, DM_VK_NATIVE_TEXFILL_ASTC0), so a signal we do not hook yet
+// leaves the storage's state or a neutral block, never magenta. The census line still counts and names them (the missing signal is a bug).
+enum { FB_N = 256 };
+typedef struct { const void *obj; uint64_t serial; } fbcand;
+static fbcand g_fb[FB_N]; static uint32_t g_nfb;   // (the census runs on one thread at a time: g_census_mu)
+static pthread_mutex_t g_census_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic uint64_t c_tf_fb_tex, c_tf_fb_sub, c_tf_fb_empty; static int g_fb_red;
 static uint64_t never_filled(char *b, size_t cap) {
     uint64_t n = 0; int o = 0, shown = 0; b[0] = 0;
     const uint64_t now = vkn_now_ns();
+    g_nfb = 0;
     pthread_mutex_lock(&g_tmu);
     for (uint32_t i = 0; i < TR_N && g_tr; i++) {
         const trec *r = &g_tr[i];
         if (!r->obj || !r->img || r->fills || !(r->in_heap || r->used_draw) || !r->reg_ns || now - r->reg_ns < 2000000000ull) continue;
         if (r->img->d.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT)) continue;
+        if (g_nfb < FB_N && !r->fb) g_fb[g_nfb++] = (fbcand){r->obj, r->serial};
         n++;
         if (shown < 16 && o < (int)cap - 120) {
             o += snprintf(b + o, cap - (size_t)o, "%s#%llu fmt %#x %ux%ux%u lv %u %s pool type %d%s%s", shown ? ", " : "", (unsigned long long)r->serial, r->d.format, r->d.width, r->d.height,
@@ -829,14 +889,50 @@ static uint64_t never_filled(char *b, size_t cap) {
     pthread_mutex_unlock(&g_tmu);
     return n;
 }
+// [2.12b] the census fallback over the candidates never_filled collected (still never filled, same texture: checked under its stripe)
+static void fallback_fill(void) {
+    if (!etr_vkn_texfill_fallback()) return;
+    for (uint32_t k = 0; k < g_nfb; k++) {
+        pthread_mutex_t *m = fmu_of(g_fb[k].obj); pthread_mutex_lock(m);
+        etr_tf_tex t; int still = 0;
+        pthread_mutex_lock(&g_tmu);
+        const int i = tr_find(g_fb[k].obj);
+        still = i >= 0 && g_tr[i].serial == g_fb[k].serial && !g_tr[i].fills && !g_tr[i].fb;
+        if (still) g_tr[i].fb = 1;
+        pthread_mutex_unlock(&g_tmu);
+        if (still && tf_get(g_fb[k].obj, &t) && t.serial == g_fb[k].serial) {
+            const int n = tf_whole(&t, ETR_TF_CENSUS);
+            tf_done(&t, n);
+            atomic_fetch_add_explicit(&c_tf_fb_tex, 1, RLX); atomic_fetch_add_explicit(&c_tf_fb_sub, (uint64_t)n, RLX);
+            if (!n) atomic_fetch_add_explicit(&c_tf_fb_empty, 1, RLX);
+            if (g_fb_red < 16) {
+                g_fb_red++;
+                LOG(RED "[vkn] texfill: census fallback: texture #%llu (format %#x %ux%ux%u, %u levels, %s, pool type %d, storage %p+%#llx) sampled but no fill signal reached it: filled from its storage, %d subresources",
+                    (unsigned long long)t.serial, t.d.format, t.d.width, t.d.height, t.d.depth, t.d.levels, (t.d.flags & NVN_TEXTURE_FLAGS_LINEAR) ? "LINEAR" : "block-linear",
+                    t.ptype, (const void *)t.mem, (unsigned long long)t.size, n);
+            }
+        }
+        pthread_mutex_unlock(m);
+    }
+    g_nfb = 0;
+}
 void etr_vkn_tex_census(void) {
     if (!g_installed) return;
     if (etr_vkn_texfill_level() > 0) {   // [2.12] every 10 s
-        static char nb[2400]; const uint64_t nf = never_filled(nb, sizeof nb);
+        static char nb[2400];
+        pthread_mutex_lock(&g_census_mu);
+        const uint64_t nf = never_filled(nb, sizeof nb);
         etr_vkn_texfill_census(nf, nb);
+        fallback_fill();   // [2.12b] (after the line: the line names what no signal reached)
+        pthread_mutex_unlock(&g_census_mu);
         const uint64_t a = atomic_load(&c_tf_noview_out), q = atomic_load(&c_tf_fo_queued), u = atomic_load(&c_tf_unknown), ml = atomic_load(&c_tf_marks_lost), rl = atomic_load(&c_tf_rfill_lost);
+        const uint64_t fo_out = atomic_load(&c_tf_fo_outside), fb = atomic_load(&c_tf_fb_tex);
         LOG("%s[vkn] texfill signals: GetViewOffset outside the upload functions (a level pointer handed out) %llu, TexFlushOnly to the engine's upload queue %llu, "
-            "signals on textures we do not know %llu; marks lost %llu, range fills lost %llu", ml || rl ? RED : "", (unsigned long long)a, (unsigned long long)q,
+            "TexFlushOnly fills: by the written range %llu, whole texture %llu (pointer outside the storage %llu), subresources %llu; "
+            "census fallback: textures %llu (subresources %llu, nothing fillable %llu); signals on textures we do not know %llu; marks lost %llu, range fills lost %llu",
+            ml || rl || fo_out || fb ? RED : "", (unsigned long long)a, (unsigned long long)q,
+            (unsigned long long)atomic_load(&c_tf_fo_range), (unsigned long long)atomic_load(&c_tf_fo_whole), (unsigned long long)fo_out, (unsigned long long)atomic_load(&c_tf_fo_subres),
+            (unsigned long long)fb, (unsigned long long)atomic_load(&c_tf_fb_sub), (unsigned long long)atomic_load(&c_tf_fb_empty),
             (unsigned long long)u, (unsigned long long)ml, (unsigned long long)rl);
     }
     vkn_heap_collect(0);

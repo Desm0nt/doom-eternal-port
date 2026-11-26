@@ -45,6 +45,14 @@
 //   DM_VK_NATIVE_TEXFILL_SRC        0 (default) snapshot; 1 our pool's VkBuffer where the storage lies in one
 //   DM_VK_NATIVE_TEXFILL_SCRATCH_MB 32: each of the two device scratch buffers of the GPU route (a level above it goes to the CPU)
 //   DM_VK_NATIVE_TEXFILL_STAGE_MB   512: staging held by unfinished fills above this is counted "over the cap" (a red line once)
+//   DM_VK_NATIVE_TEXFILL_ASTC0      [2.12b] 1 (default): every all-zero 16-byte piece of an ASTC snapshot -> the void extent of transparent
+//                                   black (vkn_astc_sanitize; an all-zero ASTC block decodes to the error colour = the magenta of С4/1
+//                                   fast27); ASTC never takes the pool-buffer source then; 0 = the bytes as they are
+//   DM_VK_NATIVE_TEXFILL_FALLBACK   [2.12b] 1 (default): the 10 s census fills every sampled texture no signal reached (hle_etr_vkn_tex.c
+//                                   never_filled) whole from its storage, once a texture (red line, counted); 0 = only report it
+// [2.12b 26.11] Phone run С4/1 fast27 (lobby): magenta on the floor / armour / portal = 109 streamed ASTC textures of virtual pools that
+// were never filled: every one of the 5338 TexFlushOnly signals was refused as "geometry" because hle_etr_vkn_tex.c read its request's
+// +0x18 as a level - it is the BYTES the stream decoder wrote (flushonly_fill there). The geometry skips are now counted by site.
 #ifdef DM_GAME_ETERNAL
 #include "hle.h"
 #include <pthread.h>
@@ -57,6 +65,7 @@
 #include "../gfx/vkn/vkn_mtf.h"
 #include "../gfx/vkn/vkn_rpass.h"
 #include "../gfx/vkn/vkn_pool.h"
+#include "../gfx/vkn/vkn_astc.h"   // [2.12b] vkn_astc_sanitize
 #include "../gfx/tex/nvn_bcdec.h"
 #include "../gfx/tex/nvn_deswizzle.h"
 #include "../gfx/vulkan/engine/xbg_deswizzle_spv.h"
@@ -66,17 +75,34 @@
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
-static const char *const k_kind[ETR_TF_KINDS] = {"WriteTexels", "FlushTexels", "TexUpload", "TexUpload2", "StreamUpload", "TexFlushOnly", "FlushMappedRange", "other"};
+static const char *const k_kind[ETR_TF_KINDS] = {"WriteTexels", "FlushTexels", "TexUpload", "TexUpload2", "StreamUpload", "TexFlushOnly", "FlushMappedRange", "other", "census fallback"};
+static const char *const k_geom[ETR_TF_GEOM_N] = {"level", "layer", "LINEAR sub", "LINEAR span", "BL shape", "beyond storage", "CPU"};
 const char *etr_vkn_texfill_kind_name(int k) { return k >= 0 && k < ETR_TF_KINDS ? k_kind[k] : "?"; }
 
-static int g_level, g_gpu_on = 1, g_src_pool, g_red_cap;
+static int g_level, g_gpu_on = 1, g_src_pool, g_red_cap, g_astc0 = 1, g_fallback = 1;   // [2.12b] g_astc0 / g_fallback: DM_VK_NATIVE_TEXFILL_ASTC0 / _FALLBACK
 static uint64_t g_scratch_want = 32ull << 20, g_stage_cap = 512ull << 20;
 static _Atomic int g_verify_left;
 int etr_vkn_texfill_level(void) { return g_level; }
+int etr_vkn_texfill_fallback(void) { return g_level > 0 && g_fallback; }
 
 // ---------------------------------------------------------------- counters
 static _Atomic uint64_t c_fill[ETR_TF_KINDS], c_subres, c_bytes, c_gpu, c_gpu_bytes, c_cpu, c_cpu_bytes, c_linear, c_decoded, c_expanded, c_src_pool;
 static _Atomic uint64_t c_noimg, c_lazy, c_fmt, c_ms, c_geom, c_mem, c_rec, c_vok, c_vbad, c_over;
+static _Atomic uint64_t c_geomk[ETR_TF_GEOM_N], c_astc_fills, c_astc_zero, c_astc_empty;   // [2.12b]
+static _Atomic int g_geom_red;
+// [2.12b] a "geometry" skip, by site; the first 8 are red lines naming the texture, the signal and the subresource asked for
+static void geom_skip(int site, const etr_tf_tex *t, int kind, unsigned level, unsigned layer) {
+    atomic_fetch_add_explicit(&c_geom, 1, RLX); atomic_fetch_add_explicit(&c_geomk[site], 1, RLX);
+    if (atomic_fetch_add(&g_geom_red, 1) < 8)
+        LOG(RED "[vkn] texfill: skipped (geometry, %s): texture #%llu format %#x %ux%ux%u, %u levels, target %d, %s, storage %.1f KB, pool type %d; asked by %s for level %u layer %u",
+            k_geom[site], (unsigned long long)t->serial, t->d.format, t->d.width, t->d.height, t->d.depth, t->d.levels, t->d.target,
+            (t->d.flags & NVN_TEXTURE_FLAGS_LINEAR) ? "LINEAR" : "block-linear", t->size / 1024.0, t->ptype, etr_vkn_texfill_kind_name(kind), level, layer);
+}
+// [2.12b] our image holds the engine's ASTC blocks as they are (no substitute): an all-zero block there decodes to the error colour
+static int astc_native(const etr_tf_tex *t) {
+    return (t->sub == ETR_TF_SUB_NONE || t->sub == ETR_TF_SUB_USAGE) && t->vf >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && t->vf <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK;
+}
+unsigned etr_vkn_texfill_astc0(uint8_t *b, uint64_t n) { return b && n >= 16 ? vkn_astc_sanitize(b, n) : 0; }
 static _Atomic uint64_t g_stage_live, g_stage_peak;
 static _Atomic int g_red_lines;
 
@@ -247,7 +273,7 @@ static void alpha_one(VkFormat f, uint8_t *a, unsigned cb) {
 // The subresource as our image's bytes, tight rows (row = ceil(w / bw) * ibpb), slices after each other: from the storage, by the route
 // rules of the CPU (de-swizzle or LINEAR rows, then BC decode / RGB expansion). 0 = ok.
 typedef struct { uint32_t w, h, d, nbw, nbh, nbpb, ibw, ibh, ibpb, th, td; int linear; uint64_t stride, base, span; } tf_geo;
-static int cpu_bytes(const etr_tf_tex *t, const tf_geo *g, unsigned level, unsigned layer, uint8_t *out) {
+static int cpu_bytes(const etr_tf_tex *t, const tf_geo *g, unsigned level, unsigned layer, uint8_t *out, unsigned *zero) {   // zero: ASTC blocks replaced
     const uint32_t nrow = blkd(g->w, g->nbw) * g->nbpb, nrows = blkd(g->h, g->nbh);
     const uint64_t raw_n = (uint64_t)nrow * nrows * g->d;
     const int conv = t->sub == ETR_TF_SUB_BC || t->sub == ETR_TF_SUB_RGB;
@@ -265,6 +291,10 @@ static int cpu_bytes(const etr_tf_tex *t, const tf_geo *g, unsigned level, unsig
         for (uint64_t i = 0; i < texels; i++) { memcpy(out + i * g->ibpb, raw + i * g->nbpb, g->nbpb); memcpy(out + i * g->ibpb + g->nbpb, one, cb); }
     }
     if (conv) free(raw);
+    if (!rc && g_astc0 && astc_native(t)) {   // [2.12b]
+        const unsigned z = etr_vkn_texfill_astc0(out, (uint64_t)blkd(g->w, g->nbw) * blkd(g->h, g->nbh) * g->d * g->nbpb);
+        if (zero) *zero = z;
+    }
     return rc;
 }
 
@@ -333,17 +363,17 @@ static int fill_one(const etr_tf_tex *t, int kind, unsigned level, unsigned laye
     g.linear = (t->d.flags & NVN_TEXTURE_FLAGS_LINEAR) != 0;
     const uint32_t nrow = blkd(g.w, g.nbw) * g.nbpb, nrows = blkd(g.h, g.nbh);
     if (g.linear) {
-        if (level || layer || g.d != 1) { atomic_fetch_add_explicit(&c_geom, 1, RLX); return 0; }   // (as the old path: one level, one layer)
+        if (level || layer || g.d != 1) { geom_skip(ETR_TF_GEOM_LINSUB, t, kind, level, layer); return 0; }   // (as the old path: one level, one layer)
         const uint32_t al = (t->d.flags & 0x40) ? 128 : 32;
         g.stride = t->d.stride ? t->d.stride : ((uint64_t)nrow + al - 1) / al * al;
         g.base = 0; g.span = g.stride * (nrows - 1) + nrow;
-        if (g.stride < nrow || g.span > t->size) { atomic_fetch_add_explicit(&c_geom, 1, RLX); return 0; }
+        if (g.stride < nrow || g.span > t->size) { geom_skip(ETR_TF_GEOM_LINSPAN, t, kind, level, layer); return 0; }
     } else {
         uint32_t rb, rows, slices, bpb; uint64_t base; unsigned th, td;
-        if (nvn_deswizzle_geom(&t->d, level, layer, &rb, &rows, &slices, &base, &th, &td, &bpb) || rb != nrow || rows != nrows || slices != g.d) { atomic_fetch_add_explicit(&c_geom, 1, RLX); return 0; }
+        if (nvn_deswizzle_geom(&t->d, level, layer, &rb, &rows, &slices, &base, &th, &td, &bpb) || rb != nrow || rows != nrows || slices != g.d) { geom_skip(ETR_TF_GEOM_BL, t, kind, level, layer); return 0; }
         const uint64_t lo = nvn_tex_level_offset(&t->d, level), hi = nvn_tex_level_offset(&t->d, level + 1);
         g.base = base; g.span = hi > lo ? hi - lo : 0;
-        if (g.base >= t->size || !g.span) { atomic_fetch_add_explicit(&c_geom, 1, RLX); return 0; }
+        if (g.base >= t->size || !g.span) { geom_skip(ETR_TF_GEOM_BEYOND, t, kind, level, layer); return 0; }
         if (g.base + g.span > t->size) g.span = t->size - g.base;   // (bytes beyond the storage read as zero)
         g.th = th; g.td = td;
     }
@@ -351,7 +381,9 @@ static int fill_one(const etr_tf_tex *t, int kind, unsigned level, unsigned laye
     const int plain = t->sub == ETR_TF_SUB_NONE || t->sub == ETR_TF_SUB_USAGE;
     // the source in one of our pools (DM_VK_NATIVE_TEXFILL_SRC=1)
     VkBuffer pbuf = VK_NULL_HANDLE; uint64_t poff = 0;
-    if (g_src_pool && plain && t->ptype >= 0 && t->ptype <= 3) {
+    const int astc = astc_native(t) && g_astc0;   // [2.12b] ASTC: always a snapshot (its all-zero blocks are replaced there)
+    unsigned zero = 0;
+    if (g_src_pool && plain && !astc && t->ptype >= 0 && t->ptype <= 3) {
         vkn_pool *p = etr_vkn_pool_of(t->pool);
         if (p && p->buf && t->mem >= p->cpu && t->mem + t->size <= p->cpu + p->size) { pbuf = p->buf; poff = p->buf_off + (uint64_t)(t->mem - p->cpu) + g.base; }
     }
@@ -366,9 +398,13 @@ static int fill_one(const etr_tf_tex *t, int kind, unsigned level, unsigned laye
     if (gpu_fit && gpu_ready() && g.span <= G.cap && img_n <= G.cap) {
         j.route = R_GPU;
         if (pbuf) { j.src = pbuf; j.src_off = poff; atomic_fetch_add_explicit(&c_src_pool, 1, RLX); }
-        else { if (stage_alloc(g.span, 16, &sb, &sat)) return 0; memcpy((uint8_t *)sb.cpu + sat, t->mem + g.base, g.span); j.src = sb.buf; j.src_off = sb.off + sat; }
+        else {
+            if (stage_alloc(g.span, 16, &sb, &sat)) return 0;
+            memcpy((uint8_t *)sb.cpu + sat, t->mem + g.base, g.span); j.src = sb.buf; j.src_off = sb.off + sat;
+            if (astc) zero = etr_vkn_texfill_astc0((uint8_t *)sb.cpu + sat, g.span);   // (block-linear moves whole 16-byte pieces: a block stays a block)
+        }
         j.src_n = g.span;   // (the shader reads 16-byte pieces below src_end; a clamped tail piece reads as zero)
-        if (!j.src_n) { stage_free(&sb); atomic_fetch_add_explicit(&c_geom, 1, RLX); return 0; }
+        if (!j.src_n) { stage_free(&sb); geom_skip(ETR_TF_GEOM_BEYOND, t, kind, level, layer); return 0; }
         const uint32_t segs = (nrow + 15) / 16;
         j.push = (tf_push){0, (uint32_t)j.src_n, nrow, nrows, g.th, g.td, 0, nrow, segs, segs * nrows * g.d, !(nrow & 15), 0};
         j.reg.bufferOffset = 0;
@@ -376,13 +412,17 @@ static int fill_one(const etr_tf_tex *t, int kind, unsigned level, unsigned laye
     } else if (g.linear && plain && !(g.stride % g.nbpb)) {
         j.route = R_LIN;
         if (pbuf && !(poff % talign)) { j.cbuf = pbuf; j.reg.bufferOffset = poff; atomic_fetch_add_explicit(&c_src_pool, 1, RLX); }
-        else { if (stage_alloc(g.span, talign, &sb, &sat)) return 0; memcpy((uint8_t *)sb.cpu + sat, t->mem + g.base, g.span); j.cbuf = sb.buf; j.reg.bufferOffset = sb.off + sat; }
+        else {
+            if (stage_alloc(g.span, talign, &sb, &sat)) return 0;
+            memcpy((uint8_t *)sb.cpu + sat, t->mem + g.base, g.span); j.cbuf = sb.buf; j.reg.bufferOffset = sb.off + sat;
+            if (astc) zero = etr_vkn_texfill_astc0((uint8_t *)sb.cpu + sat, g.span);
+        }
         j.reg.bufferRowLength = (uint32_t)(g.stride / g.nbpb * g.nbw);
         atomic_fetch_add_explicit(&c_linear, 1, RLX);
     } else {
         j.route = R_CPU;
         if (stage_alloc(img_n, talign, &sb, &sat)) return 0;
-        if (cpu_bytes(t, &g, level, layer, (uint8_t *)sb.cpu + sat)) { stage_free(&sb); atomic_fetch_add_explicit(&c_geom, 1, RLX); return 0; }
+        if (cpu_bytes(t, &g, level, layer, (uint8_t *)sb.cpu + sat, &zero)) { stage_free(&sb); geom_skip(ETR_TF_GEOM_CPU, t, kind, level, layer); return 0; }
         j.cbuf = sb.buf; j.reg.bufferOffset = sb.off + sat;
         atomic_fetch_add_explicit(&c_cpu, 1, RLX); atomic_fetch_add_explicit(&c_cpu_bytes, img_n, RLX);
         if (t->sub == ETR_TF_SUB_BC) atomic_fetch_add_explicit(&c_decoded, 1, RLX); else if (t->sub == ETR_TF_SUB_RGB) atomic_fetch_add_explicit(&c_expanded, 1, RLX);
@@ -392,7 +432,7 @@ static int fill_one(const etr_tf_tex *t, int kind, unsigned level, unsigned laye
     if (g_level == 2 && atomic_fetch_sub(&g_verify_left, 1) > 0) {
         v = calloc(1, sizeof *v);
         if (v) v->ref = malloc(img_n ? img_n : 1);
-        if (!v || !v->ref || stage_alloc(img_n, talign, &v->rb, &v->rb_at) || cpu_bytes(t, &g, level, layer, v->ref)) {
+        if (!v || !v->ref || stage_alloc(img_n, talign, &v->rb, &v->rb_at) || cpu_bytes(t, &g, level, layer, v->ref, NULL)) {
             if (v) { stage_free(&v->rb); free(v->ref); free(v); }
             v = NULL;
         } else {
@@ -408,6 +448,11 @@ static int fill_one(const etr_tf_tex *t, int kind, unsigned level, unsigned laye
     if (sb.size || v) pend_push(serial, sb.size ? &sb : NULL, v);
     atomic_fetch_add_explicit(&c_fill[kind >= 0 && kind < ETR_TF_KINDS ? kind : ETR_TF_OTHER], 1, RLX);
     atomic_fetch_add_explicit(&c_subres, 1, RLX); atomic_fetch_add_explicit(&c_bytes, img_n, RLX);
+    if (astc_native(t)) {   // (zero over every 16-byte piece of what was scanned = the engine never wrote this subresource's storage)
+        atomic_fetch_add_explicit(&c_astc_fills, 1, RLX);
+        if (zero) atomic_fetch_add_explicit(&c_astc_zero, zero, RLX);
+        if (astc && zero && zero == (j.route == R_CPU ? img_n : g.span) / 16) atomic_fetch_add_explicit(&c_astc_empty, 1, RLX);
+    }
     return 1;
 }
 
@@ -419,9 +464,9 @@ int etr_vkn_texfill(const etr_tf_tex *t, int kind, unsigned level, unsigned laye
     if (!im->bound) { atomic_fetch_add_explicit(&c_lazy, 1, RLX); return 0; }
     if (t->d.samples > 1 || im->d.samples != VK_SAMPLE_COUNT_1_BIT) { atomic_fetch_add_explicit(&c_ms, 1, RLX); return 0; }
     if (t->sub == ETR_TF_SUB_ASTC || t->sub == ETR_TF_SUB_DEPTH || vkn_fmt_is_depth(t->vf) || !nvn_fmt_bpb(t->d.format, NULL, NULL) || !t->mem) { atomic_fetch_add_explicit(&c_fmt, 1, RLX); return 0; }
-    if (level >= im->d.levels) { atomic_fetch_add_explicit(&c_geom, 1, RLX); return 0; }
+    if (level >= im->d.levels) { geom_skip(ETR_TF_GEOM_LEVEL, t, kind, level, layer0); return 0; }
     if (im->d.type == VK_IMAGE_TYPE_3D) { layer0 = 0; nlayers = 1; }
-    if (layer0 >= im->d.layers) { atomic_fetch_add_explicit(&c_geom, 1, RLX); return 0; }
+    if (layer0 >= im->d.layers) { geom_skip(ETR_TF_GEOM_LAYER, t, kind, level, layer0); return 0; }
     if (!nlayers || layer0 + nlayers > im->d.layers) nlayers = im->d.layers - layer0;
     if (vkn_rp_use(im)) { atomic_fetch_add_explicit(&c_lazy, 1, RLX); return 0; }   // (puts it into its resting layout first, in the prologue)
     int n = 0;
@@ -454,10 +499,12 @@ void etr_vkn_texfill_install(void) {
     int mb = env_int("DM_VK_NATIVE_TEXFILL_SCRATCH_MB", 32); if (mb < 1) mb = 1; if (mb > 1024) mb = 1024; g_scratch_want = (uint64_t)mb << 20;
     mb = env_int("DM_VK_NATIVE_TEXFILL_STAGE_MB", 512); if (mb < 16) mb = 16; g_stage_cap = (uint64_t)mb << 20;
     atomic_store(&g_verify_left, g_level == 2 ? env_int("DM_VK_NATIVE_TEXFILL_VERIFY_N", 64) : 0);
-    LOG("[vkn] texfill (package 2.12): DM_VK_NATIVE_TEXFILL=%d (%s), GPU de-swizzle %s (DM_VK_NATIVE_TEXFILL_GPU), source %s (DM_VK_NATIVE_TEXFILL_SRC), scratch %d MB, staging cap %.0f MB%s",
+    g_astc0 = env_int("DM_VK_NATIVE_TEXFILL_ASTC0", 1) != 0; g_fallback = env_int("DM_VK_NATIVE_TEXFILL_FALLBACK", 1) != 0;   // [2.12b]
+    LOG("[vkn] texfill (package 2.12): DM_VK_NATIVE_TEXFILL=%d (%s), GPU de-swizzle %s (DM_VK_NATIVE_TEXFILL_GPU), source %s (DM_VK_NATIVE_TEXFILL_SRC), scratch %d MB, staging cap %.0f MB%s; "
+        "all-zero ASTC blocks %s (DM_VK_NATIVE_TEXFILL_ASTC0), census fallback %s (DM_VK_NATIVE_TEXFILL_FALLBACK)",
         g_level, !g_level ? "off: the images stay empty, as fast26" : g_level == 2 ? "fill + verify" : "fill", g_gpu_on ? "on" : "off",
         g_src_pool ? "our pool's buffer where the storage lies in one" : "a snapshot of the storage", (int)(g_scratch_want >> 20), g_stage_cap / 1048576.0,
-        g_level == 2 ? ", verify read-backs" : "");
+        g_level == 2 ? ", verify read-backs" : "", g_astc0 ? "-> transparent black" : "kept", g_fallback ? "fills never-filled sampled textures from storage" : "off");
 }
 void etr_vkn_texfill_stats(etr_tf_stats *s) {
     memset(s, 0, sizeof *s);
@@ -469,6 +516,8 @@ void etr_vkn_texfill_stats(etr_tf_stats *s) {
     s->skip_geom = atomic_load(&c_geom); s->skip_mem = atomic_load(&c_mem); s->skip_rec = atomic_load(&c_rec);
     s->verify_ok = atomic_load(&c_vok); s->verify_bad = atomic_load(&c_vbad); s->staging_live = atomic_load(&g_stage_live); s->staging_peak = atomic_load(&g_stage_peak);
     s->over_cap = atomic_load(&c_over);
+    for (int k = 0; k < ETR_TF_GEOM_N; k++) s->geom[k] = atomic_load(&c_geomk[k]);
+    s->astc_fills = atomic_load(&c_astc_fills); s->astc_zero = atomic_load(&c_astc_zero); s->astc_empty = atomic_load(&c_astc_empty);
     pthread_mutex_lock(&g_pmu); for (uint32_t i = g_phead; i < g_ptail; i++) if (g_pend[i % g_pcap].v) s->verify_pending++; pthread_mutex_unlock(&g_pmu);
 }
 void etr_vkn_texfill_census(uint64_t never, const char *never_list) {
@@ -478,15 +527,19 @@ void etr_vkn_texfill_census(uint64_t never, const char *never_list) {
     char b[512]; int o = 0;
     for (int k = 0; k < ETR_TF_KINDS; k++) if (s.fills[k]) o += snprintf(b + o, sizeof b - (size_t)o, "%s%s %llu", o ? ", " : "", k_kind[k], (unsigned long long)s.fills[k]);
     if (!o) snprintf(b, sizeof b, "none");
-    const int red = never || s.verify_bad || s.skip_rec || s.skip_mem;
+    char gb[256]; int go = 0; gb[0] = 0;   // [2.12b] geometry skips by site
+    for (int k = 0; k < ETR_TF_GEOM_N; k++) if (s.geom[k]) go += snprintf(gb + go, sizeof gb - (size_t)go, "%s%s %llu", go ? ", " : " (", k_geom[k], (unsigned long long)s.geom[k]);
+    if (go) snprintf(gb + go, sizeof gb - (size_t)go, ")");
+    const int red = never || s.verify_bad || s.skip_rec || s.skip_mem || s.skip_geom;
     LOG("%s[vkn] texfill: subresources filled %llu (%.1f MB) by signal: %s; routes: GPU de-swizzle %llu (%.1f MB), CPU %llu (%.1f MB; BC decoded %llu, RGB expanded %llu), "
-        "LINEAR %llu; source = our pool's buffer %llu; skipped: no image %llu, lazy image %llu, format %llu, multisample %llu, geometry %llu, staging memory %llu, "
-        "recording %llu; staging held %.1f MB (peak %.1f MB, over the cap %llu)%s; NEVER filled but sampled: %llu%s%s",
+        "LINEAR %llu; source = our pool's buffer %llu; ASTC subresources %llu (storage all zero %llu), all-zero 16-byte pieces replaced %llu (GOB padding included); skipped: no image %llu, lazy image %llu, format %llu, multisample %llu, "
+        "geometry %llu%s, staging memory %llu, recording %llu; staging held %.1f MB (peak %.1f MB, over the cap %llu); NEVER filled but sampled: %llu%s%s",
         red ? RED : "", (unsigned long long)s.subres, s.bytes / 1048576.0, b, (unsigned long long)s.gpu, s.gpu_bytes / 1048576.0, (unsigned long long)s.cpu,
         s.cpu_bytes / 1048576.0, (unsigned long long)s.decoded, (unsigned long long)s.expanded, (unsigned long long)s.linear, (unsigned long long)s.src_pool,
-        (unsigned long long)s.skip_noimg, (unsigned long long)s.skip_lazy, (unsigned long long)s.skip_fmt, (unsigned long long)s.skip_ms, (unsigned long long)s.skip_geom,
+        (unsigned long long)s.astc_fills, (unsigned long long)s.astc_empty, (unsigned long long)s.astc_zero,
+        (unsigned long long)s.skip_noimg, (unsigned long long)s.skip_lazy, (unsigned long long)s.skip_fmt, (unsigned long long)s.skip_ms, (unsigned long long)s.skip_geom, gb,
         (unsigned long long)s.skip_mem, (unsigned long long)s.skip_rec, s.staging_live / 1048576.0, s.staging_peak / 1048576.0, (unsigned long long)s.over_cap,
-        g_level == 2 ? "" : "", (unsigned long long)never, never && never_list && *never_list ? ": " : "", never && never_list ? never_list : "");
+        (unsigned long long)never, never && never_list && *never_list ? ": " : "", never && never_list ? never_list : "");
     if (g_level == 2)
         LOG("%s[vkn] texfill verify: read back %llu, equal %llu, MISMATCH %llu, still on the GPU %llu", s.verify_bad ? RED : "", (unsigned long long)(s.verify_ok + s.verify_bad),
             (unsigned long long)s.verify_ok, (unsigned long long)s.verify_bad, (unsigned long long)s.verify_pending);

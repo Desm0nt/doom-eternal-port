@@ -24,7 +24,9 @@ typedef struct etr_tf_tex {
 } etr_tf_tex;
 
 // The signal a fill comes from (the census counts by it).
-enum { ETR_TF_WRITE, ETR_TF_FLUSH, ETR_TF_UPLOAD, ETR_TF_UPLOAD2, ETR_TF_STREAM, ETR_TF_FLUSHONLY, ETR_TF_RANGE, ETR_TF_OTHER, ETR_TF_KINDS };
+// [2.12b 26.11] ETR_TF_CENSUS: the census fallback (hle_etr_vkn_tex.c never_filled: a sampled texture no signal reached is filled whole
+// from its storage, DM_VK_NATIVE_TEXFILL_FALLBACK).
+enum { ETR_TF_WRITE, ETR_TF_FLUSH, ETR_TF_UPLOAD, ETR_TF_UPLOAD2, ETR_TF_STREAM, ETR_TF_FLUSHONLY, ETR_TF_RANGE, ETR_TF_OTHER, ETR_TF_CENSUS, ETR_TF_KINDS };
 const char *etr_vkn_texfill_kind_name(int kind);
 
 // DM_VK_NATIVE_TEXFILL as decided at install: 0 off, 1 fill (default at DM_VK_NATIVE=1), 2 fill + verify. 0 before the install / at =0 / =2.
@@ -43,13 +45,26 @@ void etr_vkn_texfill_reap(void);
 // hle_etr_vkn_tex.c (count + first textures), printed red when nonzero.
 void etr_vkn_texfill_census(uint64_t never, const char *never_list);
 
+// [2.12b 26.11] the sites of a "geometry" skip: level / layer outside the image, a LINEAR texture asked for level > 0 / layer > 0 / a 3D
+// level, a LINEAR stride or span outside the storage, block-linear geometry not matching the image, the level starting beyond the
+// storage, the CPU route's de-swizzle refusing it. (Phone run С4/1 fast27: all 5338 were LEVEL, from TexFlushOnly - see hle_etr_vkn_tex.c.)
+enum { ETR_TF_GEOM_LEVEL, ETR_TF_GEOM_LAYER, ETR_TF_GEOM_LINSUB, ETR_TF_GEOM_LINSPAN, ETR_TF_GEOM_BL, ETR_TF_GEOM_BEYOND, ETR_TF_GEOM_CPU, ETR_TF_GEOM_N };
 typedef struct etr_tf_stats {
     uint64_t fills[ETR_TF_KINDS], subres, bytes;            // subresources queued by signal; total; bytes copied into images
     uint64_t gpu, gpu_bytes, cpu, cpu_bytes, linear, decoded, expanded, src_pool;   // routes: GPU / CPU deswizzle, LINEAR copy, BC decode, RGB expand; source = pool buffer
     uint64_t skip_noimg, skip_lazy, skip_fmt, skip_ms, skip_geom, skip_mem, skip_rec;   // no image, lazy, format (depth, ASTC substitute, unknown), multisample, geometry, staging memory, recording
+    uint64_t geom[ETR_TF_GEOM_N];                           // [2.12b] skip_geom by site (ETR_TF_GEOM_*)
+    uint64_t astc_fills, astc_zero, astc_empty;             // [2.12b] ASTC subresources filled; all-zero 16-byte pieces replaced (DM_VK_NATIVE_TEXFILL_ASTC0,
+                                                            // GOB padding included); subresources whose storage was all zero
     uint64_t verify_ok, verify_bad, verify_pending, staging_live, staging_peak, over_cap;
 } etr_tf_stats;
 void etr_vkn_texfill_stats(etr_tf_stats *s);
+// [2.12b] DM_VK_NATIVE_TEXFILL_FALLBACK as decided at install: 1 (default) the census fills every never-filled sampled texture whole from
+// its storage (hle_etr_vkn_tex.c never_filled), 0 = only report it.
+int etr_vkn_texfill_fallback(void);
+// [2.12b] every all-zero 16-byte ASTC block in b -> the void extent of transparent black (vkn_astc_sanitize; KB "Mali black squares": an
+// all-zero ASTC block decodes to the error colour, magenta). Returns the blocks replaced.
+unsigned etr_vkn_texfill_astc0(uint8_t *b, uint64_t n);
 // Host tests: forget the Vulkan objects (after vkn_mtf_fini / before the device goes).
 void etr_vkn_texfill_reset(void);
 #endif
