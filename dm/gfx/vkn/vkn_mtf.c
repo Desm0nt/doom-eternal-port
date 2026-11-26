@@ -48,11 +48,34 @@ static struct {
     int cause;   // [2.13] VKN_MTF_C_* of the pump / submit in progress (under mu)
     // [2.13] the event entry points through vkGetDeviceProcAddr (libdm.so's Vulkan trampolines list only what the old path links); NULL = no marks
     PFN_vkCreateEvent ev_create; PFN_vkDestroyEvent ev_destroy; PFN_vkResetEvent ev_reset; PFN_vkGetEventStatus ev_status; PFN_vkCmdSetEvent ev_cmd_set;
+    // [С4/1 fast28 26.11] the failure hook, the device-lost latch, the contexts of the submit in progress (under mu)
+    vkn_mtf_fail_fn fail_fn; int lost_stop, failed_once; _Atomic int lost; uint32_t cur_mask;
 } g = {.mu = PTHREAD_MUTEX_INITIALIZER};
-
 #define ST(f, v) __atomic_add_fetch(&g.st.f, (v), __ATOMIC_RELAXED)
 static uint64_t done_get(void) { return atomic_load_explicit(&g.done, memory_order_acquire); }
 static void done_set(uint64_t s) { uint64_t d = done_get(); while (s > d && !atomic_compare_exchange_weak_explicit(&g.done, &d, s, memory_order_acq_rel, memory_order_acquire)) {} }
+const char *vkn_mtf_result_name(int r) {
+    switch (r) {
+        case VK_SUCCESS: return "VK_SUCCESS"; case VK_TIMEOUT: return "VK_TIMEOUT"; case VK_NOT_READY: return "VK_NOT_READY";
+        case VK_ERROR_OUT_OF_HOST_MEMORY: return "VK_ERROR_OUT_OF_HOST_MEMORY"; case VK_ERROR_OUT_OF_DEVICE_MEMORY: return "VK_ERROR_OUT_OF_DEVICE_MEMORY";
+        case VK_ERROR_INITIALIZATION_FAILED: return "VK_ERROR_INITIALIZATION_FAILED"; case VK_ERROR_DEVICE_LOST: return "VK_ERROR_DEVICE_LOST";
+        case VK_ERROR_SURFACE_LOST_KHR: return "VK_ERROR_SURFACE_LOST_KHR"; case VK_ERROR_OUT_OF_DATE_KHR: return "VK_ERROR_OUT_OF_DATE_KHR"; case VK_SUBOPTIMAL_KHR: return "VK_SUBOPTIMAL_KHR";
+        default: return "VkResult";
+    }
+}
+void vkn_mtf_set_fail_hook(vkn_mtf_fail_fn fn, int lost_stop) { pthread_mutex_lock(&g.mu); g.fail_fn = fn; g.lost_stop = lost_stop; pthread_mutex_unlock(&g.mu); }
+int vkn_mtf_lost(void) { return atomic_load_explicit(&g.lost, memory_order_acquire); }
+// a failing submit / present (under mu): counted by kind; the first one calls the hook; DEVICE_LOST latches when asked
+static void fail_note(VkResult r, int what) {
+    if (r == VK_ERROR_DEVICE_LOST) ST(submit_lost, what == 0); else ST(submit_other, what == 0);
+    g.st.last_fail = (int32_t)r;
+    if (!g.failed_once) { g.failed_once = 1; if (g.fail_fn) g.fail_fn((int)r, g.cur_mask, what); }
+    if (r == VK_ERROR_DEVICE_LOST && g.lost_stop && !atomic_load(&g.lost)) {
+        atomic_store_explicit(&g.lost, 1, memory_order_release); g.st.lost = 1;
+        vkn_logf(RED "mtf: GPU LOST (VK_ERROR_DEVICE_LOST): nothing is submitted or presented from now on (DM_VK_NATIVE_FAULTCHECK bit 4); the game must be restarted");
+    }
+}
+
 
 int vkn_mtf_on(void) { return g.on; }
 int vkn_mtf_submit_mode(void) { return g.cfg.submit; }
@@ -169,6 +192,7 @@ static int submit_locked(VkCommandBuffer *bufs, uint32_t n, uint64_t last) {
     }
     for (uint32_t i = 0; i < n && k < LIST + 2; i++) all[k++] = bufs[i];
     if (!k) return 0;
+    if (atomic_load_explicit(&g.lost, memory_order_acquire)) { ST(lost_submits_dropped, 1); done_set(last); if (pro >= 0) g.pro_serial[pro] = 0; return -1; }   // [С4/1 fast28] the device is gone
     mtf_sub *s = sub_take_locked();
     if (!s) { ST(submit_fail, 1); if (g.red_fail++ < 16) vkn_logf(RED "mtf: no free fence for a submit: %u buffers lost", k); done_set(last); return -1; }
     if (vkResetFences(g.dev, 1, &s->fence) != VK_SUCCESS) { ST(submit_fail, 1); done_set(last); return -1; }
@@ -176,7 +200,8 @@ static int submit_locked(VkCommandBuffer *bufs, uint32_t n, uint64_t last) {
     vkn_queue_lock(); const VkResult r = vkQueueSubmit(g.queue, 1, &si, s->fence); vkn_queue_unlock();
     if (r != VK_SUCCESS) {
         ST(submit_fail, 1); safe_count("vkQueueSubmit", r);
-        if (g.red_fail++ < 16) vkn_logf(RED "mtf: vkQueueSubmit of %u buffers failed (VkResult %d): their work is lost, waits on them return", k, (int)r);
+        if (g.red_fail++ < 16) vkn_logf(RED "mtf: vkQueueSubmit of %u buffers (contexts %#x) failed (%s, VkResult %d): their work is lost, waits on them return", k, g.cur_mask, vkn_mtf_result_name((int)r), (int)r);
+        fail_note(r, 0);   // [С4/1 fast28] the first failure's report (the hook), the device-lost latch
         done_set(last); if (pro >= 0) g.pro_serial[pro] = 0;
         return -1;
     }
@@ -212,14 +237,14 @@ static void pump_locked(int force, int force_late, int by_poke) {
         n++;
     }
     if (!n) return;
-    VkCommandBuffer bufs[LIST];
+    VkCommandBuffer bufs[LIST]; uint32_t mask = 0;
     for (uint32_t i = 0; i < n; i++) {
         mtf_buf *b = &g.c[g.list[i].ctx].b[g.list[i].slot];
         bufs[i] = vkn_mt_vk_cb_slot(g.list[i].ctx, g.list[i].slot);
-        b->state = B_SUBMITTED;
+        b->state = B_SUBMITTED; mask |= g.list[i].ctx < 32 ? 1u << g.list[i].ctx : 0;
     }
     const uint64_t last = g.list[n - 1].serial;
-    submit_locked(bufs, n, last);
+    g.cur_mask = mask; submit_locked(bufs, n, last); g.cur_mask = 0;   // [С4/1 fast28] (the contexts a failing submit carried)
     memmove(g.list, g.list + n, sizeof g.list[0] * (g.nlist - n)); g.nlist -= n;
 }
 
@@ -436,12 +461,18 @@ uint64_t vkn_mtf_present(VkImage img, VkFormat fmt, uint32_t w, uint32_t h, uint
         pthread_mutex_lock(&g.mu);
         g.cause = VKN_MTF_C_PRESENT; pump_locked(vkn_now_ns() - t0 > 4ull * g.cfg.gate_ms * 1000000ull, 1, 0);
     }
+    if (atomic_load_explicit(&g.lost, memory_order_acquire)) {   // [С4/1 fast28] no present on a lost device: a frame's sleep instead (the game runs on, nothing shown)
+        ST(lost_presents_dropped, 1); pthread_mutex_unlock(&g.mu);
+        struct timespec d = {0, 16000000}; nanosleep(&d, NULL);
+        return 0;
+    }
     if (g.cfg.present_rest && dm_vk_present_image_rest) {   // [2.13] the presenter's own command buffer moves the image (no submit of ours, no prologue entry)
         uint64_t s = g.flush_upto > g.qserial ? g.qserial : g.flush_upto;   // (every item up to it is submitted: the acquire sync of this image)
         if (g.pro_open) { s = ++g.qserial; if (s > g.flush_upto) g.flush_upto = s; g.cause = VKN_MTF_C_PRESENT_OWN; submit_locked(NULL, 0, s); }   // (images entering rest since the last submit)
         pthread_mutex_unlock(&g.mu);
         const int r = dm_vk_present_image_rest(img, fmt, w, h, rest, crop, interval);
-        if (r) { ST(present_fail, 1); if (g.red_fail++ < 16) vkn_logf(RED "mtf: the presenter refused the frame (%d)", r); }
+        if (r) { ST(present_fail, 1); if (g.red_fail++ < 16) vkn_logf(RED "mtf: the presenter refused the frame (%s, %d)", vkn_mtf_result_name(r), r);
+                 pthread_mutex_lock(&g.mu); fail_note((VkResult)r, 1); pthread_mutex_unlock(&g.mu); }
         else { ST(presents, 1); ST(presents_rest, 1); }
         pthread_mutex_lock(&g.mu);
         g.present_serial[g.npresents % 4] = s; g.npresents++;
@@ -476,7 +507,8 @@ uint64_t vkn_mtf_present(VkImage img, VkFormat fmt, uint32_t w, uint32_t h, uint
     if (dm_vk_present_image) r = dm_vk_present_image(img, fmt, w, h, crop, interval);   // synchronous; keeps TRANSFER_SRC; takes the queue lock itself
     pres_back pb = {img, rest, levels, layers};
     vkn_mtf_prologue(pro_back, &pb);
-    if (r) { ST(present_fail, 1); if (g.red_fail++ < 16) vkn_logf(RED "mtf: the presenter refused the frame (%d)", r); }
+    if (r) { ST(present_fail, 1); if (g.red_fail++ < 16) vkn_logf(RED "mtf: the presenter refused the frame (%s, %d)", vkn_mtf_result_name(r), r);
+             pthread_mutex_lock(&g.mu); fail_note((VkResult)r, 1); pthread_mutex_unlock(&g.mu); }
     else ST(presents, 1);
     // the frame end of the core (vkn_frame_end: deferred destruction) once the present two before finished
     pthread_mutex_lock(&g.mu);

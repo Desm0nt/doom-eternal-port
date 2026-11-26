@@ -88,6 +88,8 @@
 #include "hle_etr_vkn_draw.h"
 #include "hle_etr_vkn_vis.h"
 #include "hle_etr_vkn_pool.h"    // [2.13] engine memory for draws (virtual pools, imported physical pools)
+#include "hle_etr_vkn_view.h"    // [С4/1 fast28] storage views by the SPIR-V declaration, shapes
+#include "hle_etr_vkn_fault.h"   // [С4/1 fast28] crumbs, the zero sink, GPU-written marks
 #include "hle_etr_vkn_stack.h"   // [2.13] etr_vkn_caller (the first red line of a drop names the game's call site)
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
@@ -97,6 +99,16 @@ const char *dm_vk_shader_directory(void) __attribute__((weak));               //
 size_t etr_vkn_spv_graphics(const uint32_t *w, size_t n, uint32_t stage, uint32_t *applied, uint32_t **out) __attribute__((weak));   // hle_etr_vkn_spv.cpp
 int etr_vkn_spv_report(char *b, size_t n) __attribute__((weak));
 VkImageView etr_vkn_comp_placeholder(void);   // hle_etr_vkn_comp.c: the 1x1 image (GENERAL) for bindings without a resource
+// [С4/1 fast28] hle_etr_vkn_view.c / _fault.c (weak: a link without them keeps the fast28 behaviour)
+int etr_vkn_view_bind(uint32_t id, const etr_vkn_need *n, VkImageView *v, VkImageUsageFlags *u, uint64_t *gen, vkn_img **img, int *is_null) __attribute__((weak));
+VkImageView etr_vkn_view_null(const etr_vkn_need *n) __attribute__((weak));
+int etr_vkn_view_spv_formats(const uint32_t *w, size_t n, uint32_t *bind, uint8_t *fmt, int cap) __attribute__((weak));
+int etr_vkn_view_level(void) __attribute__((weak));
+void etr_vkn_need_of(uint32_t flags, int storage, uint32_t declared, etr_vkn_need *n) __attribute__((weak));
+int etr_vkn_zero_sink(void) __attribute__((weak));
+void etr_vkn_fault_note(int what, uint64_t n) __attribute__((weak));
+void etr_vkn_fault_mark_written(vkn_img *im) __attribute__((weak));
+void etr_vkn_fault_draw(int ctx, uint64_t rid, uint64_t key, int indirect, uint32_t count) __attribute__((weak));
 // ---- package 2.6's interface (dm/host/hle_etr_vkn_vis.h; work/wave2-brief.md). Weak no-ops for a link without it. ----
 __attribute__((weak)) int etr_vkn_vis_draw_begin(etr_vkn_rec *r) { (void)r; return 0; }
 __attribute__((weak)) void etr_vkn_vis_draw_end(etr_vkn_rec *r) { (void)r; }
@@ -189,6 +201,7 @@ typedef struct gprog {
     _Atomic int state; uint8_t why; uint32_t bad_source; uint64_t bad_key;
     uint16_t nb; uint8_t heaps, ndyn, stages;
     xbind b[NBG]; uint8_t bst[NBG]; VkDescriptorType vt[NBG]; uint8_t dyn[NBG];
+    uint8_t ifmt[NBG];   // [С4/1 fast28] the SPIR-V ImageFormat a storage image binding declares (0 Unknown), in binding order
     VkShaderModule mod[5]; uint16_t vs_inputs; uint32_t applied;
     VkDescriptorSetLayout dsl; VkPipelineLayout pl;
     uint64_t skey[5]; VkDescriptorSetLayout hl[2]; uint8_t pool3d, fitted;   // [2.13] fitted: a pool array got the heap's length   // [хвосты 26.11] the bundle key of each stage; the heap layouts of pl; a 3D pool
@@ -326,6 +339,7 @@ static int gbuild(gprog *g) {
     dev_facts();
     if (!g->nkeys) return gfail(g, GW_NOKEYS);
     uint32_t *words[5] = {0}; size_t nw[5] = {0}; uint32_t pbind[5][3], pset[5][3], fitb[5][3], fitc[5][3]; int npool[5] = {0}, nfit[5] = {0}; int rc = 0;
+    uint32_t rfb[NBG]; uint8_t rff[NBG]; int nrf = 0;   // [С4/1 fast28] declared storage formats of every stage (bindings are disjoint across stages)
     for (int k = 0; k < g->nkeys && !rc; k++) {
         size_t len = 0; uint8_t *bytes = read_bundle(g->key[k], &len);
         if (!bytes) { g->bad_key = g->key[k]; rc = gfail(g, GW_MISSING); break; }
@@ -372,6 +386,7 @@ static int gbuild(gprog *g) {
             else { memset(g->c1[st].cpu, 0, room); memcpy(g->c1[st].cpu, bytes + sizeof h + 32ull * h.binding_count + 4ull * h.input_count, h.c1_bytes); }
         }
         if (!rc) { nw[st] = h.spirv_bytes / 4; words[st] = malloc(h.spirv_bytes); if (words[st]) memcpy(words[st], bytes + off, h.spirv_bytes); else rc = gfail(g, GW_SPV); }
+        if (!rc && etr_vkn_view_spv_formats && nrf < NBG) nrf += etr_vkn_view_spv_formats(words[st], nw[st], rfb + nrf, rff + nrf, NBG - nrf);   // [С4/1 fast28] (set 0, before the set rewrite)
         for (int q = 0; !rc && q < nfit[st]; q++) {   // [2.13] before the set rewrite: the decorations are still the bundle's (set 0, its binding)
             const int f = etr_vkn_spv_fit_array(&words[st], &nw[st], fitb[st][q], fitc[st][q]);
             if (f < 0) { g->bad_key = g->key[k]; rc = gfail(g, GW_POOLS); }
@@ -403,6 +418,7 @@ static int gbuild(gprog *g) {
         g->b[j + 1] = t; g->bst[j + 1] = ts;
     }
     for (int i = 1; i < g->nb; i++) if (g->b[i].binding == g->b[i - 1].binding) return gfail(g, GW_BADHDR);
+    for (int i = 0; i < g->nb; i++) { g->ifmt[i] = 0; for (int k = 0; k < nrf; k++) if (g->b[i].source == S_IMG_UBO && rfb[k] == g->b[i].binding) g->ifmt[i] = rff[k]; }   // [С4/1 fast28]
     // dynamic descriptors up to the device's limits, the per-draw blocks first
     uint32_t du = 0, ds = 0;
     for (int pr = 0; pr < 3; pr++)
@@ -540,6 +556,8 @@ typedef struct dctx {
     const gprog *f_g; uint64_t f_gen, f_ovg; float f_w, f_h; int f_ok; VkDescriptorSet f_set; uint32_t f_ndyn, f_dyn[NDYN];
     // driver blocks (source 5) of this recording, by NVN stage
     vkn_block drv[5]; uint64_t drv_gen[5];
+    // [С4/1 fast28] the zeroed block of this recording for storage blocks without a resource (DM_VK_NATIVE_ZEROSINK)
+    VkBuffer sink_buf; uint64_t sink_off; int sink_ok;
     // the set cache
     scache *sc; uint32_t nsc; VkDescriptorPool dp[DP_MAX]; uint32_t ndp;
 } dctx;
@@ -549,6 +567,7 @@ static void dc_new_recording(dctx *c, VkCommandBuffer cb) {
     c->cb = cb; memset(c->vb, 0, sizeof c->vb); c->restart = 0; c->rindex = 0; c->opening = NULL; c->nov = 0; c->ov_next = 0; c->ov_gen++;
     c->set_pl = VK_NULL_HANDLE; c->set = VK_NULL_HANDLE; c->ndyn = 0; c->heaps = 0; c->vbm = 0; c->null_vb = 0; c->ibb = VK_NULL_HANDLE; c->f_ok = 0;
     memset(c->drv_gen, 0, sizeof c->drv_gen);
+    c->sink_ok = 0;   // [С4/1 fast28]
 }
 // the recorder, its context index and our state of the current recording; NULL = not a context buffer (the HLE's)
 static dctx *dc_of(void *nvn_cb, etr_vkn_rec **rp, int *ip, VkCommandBuffer *cbp) {
@@ -617,6 +636,15 @@ static void blk_desc(rdesc *d, VkBuffer b, uint64_t off, uint64_t range, int dyn
     if (dynamic) { d->off = 0; d->dyn = (uint32_t)off; } else { d->off = off; d->dyn = 0; }
 }
 static void zero_desc(rdesc *d, uint64_t range, int dynamic) { blk_desc(d, g_zero.buf, g_zero.off, range, dynamic); }
+// [С4/1 fast28] a storage block without a resource: the recording's zeroed 256 bytes (DM_VK_NATIVE_ZEROSINK), never the shared zero block that
+// zero uniform blocks and the zero vertex stream read (a writer scribbled on it: the old path gives a writer its own buffer, ubo_storage)
+static void sink_desc(dctx *c, rdesc *d, int dynamic) {
+    if (etr_vkn_zero_sink && etr_vkn_zero_sink()) {
+        if (!c->sink_ok) { uint8_t *cpu; if (!ring_alloc(c, 256, g_ssbo_align > 256 ? g_ssbo_align : 256, &c->sink_buf, &c->sink_off, &cpu)) { memset(cpu, 0, 256); c->sink_ok = 1; } }
+        if (c->sink_ok && (!dynamic || c->sink_off <= 0xffffffffull)) { blk_desc(d, c->sink_buf, c->sink_off, 256, dynamic); if (etr_vkn_fault_note) etr_vkn_fault_note(ETR_FN_SINK_DRAW, 1); return; }
+    }
+    zero_desc(d, 256, dynamic);
+}
 // a range of game memory -> descriptor; an overlay (a 16-byte block of this recording) wins; an address Vulkan cannot bind where it
 // lies (offset not a multiple of the alignment) gets a copy of its bytes now (counted: a GPU write to it in this frame would be missed)
 static int buf_desc(dctx *c, rdesc *d, uint64_t addr, uint64_t n, int storage, int dynamic) {
@@ -678,7 +706,8 @@ static int resolve(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, float vw,
             const int storage = b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             if (!r.addr || !r.size) {
                 atomic_fetch_add_explicit(storage ? &c_zero_ssbo : &c_zero_ubo, 1, RLX);
-                zero_desc(d, storage ? 256 : (b->bytes && b->bytes < 65536 ? (b->bytes + 15) & ~15u : 65536), dyn);
+                if (storage) sink_desc(c, d, dyn);   // [С4/1 fast28]
+                else zero_desc(d, b->bytes && b->bytes < 65536 ? (b->bytes + 15) & ~15u : 65536, dyn);
                 break;
             }
             uint64_t n = r.size;
@@ -696,7 +725,7 @@ static int resolve(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, float vw,
             uint32_t lo = 0, hi = 0, sz = 0; uint64_t a = 0;
             if (ubo_word(st, ns, b->slot, &lo) && ubo_word(st, ns, b->slot + 1, &hi)) a = lo | (uint64_t)hi << 32;
             vkn_pool *p = a ? vkn_pool_find((const void *)(uintptr_t)a, 1) : NULL;
-            if (!p || p->wrapped) { atomic_fetch_add_explicit(&c_ssbo_how[0], 1, RLX); atomic_fetch_add_explicit(&c_zero_ssbo, 1, RLX); zero_desc(d, 256, dyn); break; }
+            if (!p || p->wrapped) { atomic_fetch_add_explicit(&c_ssbo_how[0], 1, RLX); atomic_fetch_add_explicit(&c_zero_ssbo, 1, RLX); sink_desc(c, d, dyn); break; }   // [С4/1 fast28]
             const uint64_t pend = (uint64_t)(uintptr_t)p->cpu + p->size;
             const int has = ubo_word(st, ns, b->slot + 2, &sz);
             uint64_t n = lighting_bytes(st, ns, b, a, pend);
@@ -716,14 +745,22 @@ static int resolve(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, float vw,
             }
             if (!ok) t = 0;
             const int img = b->source == S_IMG_UBO;
-            VkImageView v = VK_NULL_HANDLE; VkImageUsageFlags u = 0; uint64_t gen = 0; vkn_img *im = NULL;
-            if (ok && etr_vkn_tex_id_view && !etr_vkn_tex_id_view(t & 0xfffff, &v, &u, &gen, &im)) v = VK_NULL_HANDLE;
+            VkImageView v = VK_NULL_HANDLE; VkImageUsageFlags u = 0; uint64_t gen = 0; vkn_img *im = NULL; int is_null = 0;
+            etr_vkn_need nd; memset(&nd, 0, sizeof nd); if (etr_vkn_need_of) etr_vkn_need_of(b->flags, img, g->ifmt[i], &nd);   // [С4/1 fast28] the view this binding needs
+            if (ok && etr_vkn_view_bind && etr_vkn_need_of) { if (!etr_vkn_view_bind(t & 0xfffff, &nd, &v, &u, &gen, &im, &is_null)) v = VK_NULL_HANDLE; }
+            else if (ok && etr_vkn_tex_id_view && !etr_vkn_tex_id_view(t & 0xfffff, &v, &u, &gen, &im)) v = VK_NULL_HANDLE;
             if (v && img && !(u & VK_IMAGE_USAGE_STORAGE_BIT)) v = VK_NULL_HANDLE;
             if (v && im && vkn_rp_use(im)) v = VK_NULL_HANDLE;   // into its resting layout in the frame prologue (no memory: the placeholder)
-            const VkImageView ph = v ? VK_NULL_HANDLE : etr_vkn_comp_placeholder();
-            if (!v) { atomic_fetch_add_explicit(&c_ph_tex, 1, RLX); v = ph; gen = 0; if (!v) return -1; }
+            VkImageView ph = VK_NULL_HANDLE;
+            if (!v) {
+                atomic_fetch_add_explicit(&c_ph_tex, 1, RLX); gen = 0;
+                if (etr_vkn_view_null && etr_vkn_view_level && etr_vkn_view_level() && nd.has_dim) { v = etr_vkn_view_null(&nd); is_null = v != VK_NULL_HANDLE; }   // [С4/1 fast28] of the shader's shape
+                if (!v) { ph = etr_vkn_comp_placeholder(); v = ph; }
+                if (!v) return -1;
+            }
+            if (img && im && etr_vkn_fault_mark_written) etr_vkn_fault_mark_written(im);   // [С4/1 fast28] its storage no longer holds its texels
             d->view = v; d->gen = gen;
-            d->layout = v == ph || img || (u & VK_IMAGE_USAGE_STORAGE_BIT) ? VK_IMAGE_LAYOUT_GENERAL : im ? vkn_rp_rest(im) : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            d->layout = v == ph || is_null || img || (u & VK_IMAGE_USAGE_STORAGE_BIT) ? VK_IMAGE_LAYOUT_GENERAL : im ? vkn_rp_rest(im) : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             if (!img) {
                 VkSampler smp = ok && etr_vkn_samp_id ? etr_vkn_samp_id(t >> 20) : VK_NULL_HANDLE;
                 if (!smp) { if (!defs) defs = vkn_sampler_default(); smp = defs; atomic_fetch_add_explicit(&c_ph_samp, 1, RLX); }
@@ -1002,6 +1039,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     vkn_mprof_mark((uint32_t)i, VKN_MP_D_VIS);
     if (ind) { vkCmdDrawIndexedIndirect(cb, abuf, aoff, 1, 20); atomic_fetch_add_explicit(&c_draw_ind, 1, RLX); }
     else vkCmdDrawIndexed(cb, (uint32_t)count, 1, 0, 0, 0);
+    if (etr_vkn_fault_draw) etr_vkn_fault_draw(i, c->rid, g->skey[4] ? g->skey[4] : g->skey[0], ind != 0, (uint32_t)count);   // [С4/1 fast28] the crumbs of a fault report
     vkn_mprof_mark((uint32_t)i, VKN_MP_D_CMD);
     etr_vkn_vis_draw_end(r);
     atomic_fetch_add_explicit(&c_draw, 1, RLX); atomic_fetch_add_explicit((_Atomic uint64_t *)&((gprog *)g)->draws, 1, RLX);

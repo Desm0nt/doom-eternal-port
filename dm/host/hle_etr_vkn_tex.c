@@ -65,6 +65,8 @@
 #include "hle_etr_vkn_stack.h"
 #include "hle_etr_vkn_tex.h"
 #include "hle_etr_vkn_texfill.h"   // [2.12] the fill of our images at DM_VK_NATIVE=1
+#include "hle_etr_vkn_view.h"      // [С4/1 fast28] heap views: 3D for a 3D image, RGBX alpha; the registered view of an id
+#include "hle_etr_vkn_fault.h"     // [С4/1 fast28] DM_VK_NATIVE_FAULTCHECK bit 1: a finalized texture leaves the heap
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -159,6 +161,7 @@ typedef struct trec {
     uint64_t sig_ns, pend_ns, pend_pc, pend_lr; uint32_t unc, writes, sigs, li;   // li: index in g_live
     uint64_t reg_ns; uint32_t fills; uint8_t in_heap, used_draw;   // [2.12] first registration, subresources filled, in a heap / fetched by a draw
     uint8_t fb;                   // [2.12b] the census fallback tried it (once a texture)
+    uint32_t ids[4]; uint8_t idp[4], nids, ids_over;   // [С4/1 fast28] the (pool, id) entries it was registered at (FAULTCHECK bit 1); over 4: a scan at finalize
 } trec;
 enum { TR_BITS = 17, TR_N = 1 << TR_BITS };
 static trec *g_tr; static uint32_t g_ntr; static _Atomic uint64_t g_tr_gen;
@@ -481,15 +484,36 @@ static uint8_t w_tinit(void *t, const void *b) {
     atomic_fetch_add_explicit(&c_made, 1, RLX);
     return ok;
 }
+static void fin_heap(const void *t, uint64_t serial, const uint32_t *ids, const uint8_t *idp, int nids, int over);
 static void w_tfini(void *t) {
-    vkn_img *im = NULL; int had = 0;
+    vkn_img *im = NULL; int had = 0; uint32_t ids[4]; uint8_t idp[4]; int nids = 0, over = 0; uint64_t serial = 0;
     pthread_mutex_lock(&g_tmu);
     const int i = tr_find(t);
-    if (i >= 0) { im = g_tr[i].img; had = 1; tr_del(t); atomic_fetch_add(&g_tr_gen, 1); }
+    if (i >= 0) { im = g_tr[i].img; had = 1; serial = g_tr[i].serial; nids = g_tr[i].nids; over = g_tr[i].ids_over; memcpy(ids, g_tr[i].ids, sizeof ids); memcpy(idp, g_tr[i].idp, sizeof idp); tr_del(t); atomic_fetch_add(&g_tr_gen, 1); }
     pthread_mutex_unlock(&g_tmu);
+    if (had && (nids || over) && (etr_vkn_faultcheck() & ETR_FC_FINALIZE)) fin_heap(t, serial, ids, idp, nids, over);   // [С4/1 fast28]
     if (had) atomic_fetch_add_explicit(&c_fin, 1, RLX);
     vkn_img_release(im);
     if (o_tfini) o_tfini(t);
+}
+// [С4/1 fast28] FAULTCHECK bit 1: the heap entries still naming a finalized texture go to the placeholder (its views and memory go after the
+// grace; a descriptor naming freed memory is a GPU fault when anything samples it). Only entries this very texture (object + serial) holds.
+static void fin_heap(const void *t, uint64_t serial, const uint32_t *ids, const uint8_t *idp, int nids, int over) {
+    uint64_t cleared = 0;
+    pthread_mutex_lock(&g_reg_mu);
+    for (int k = 0; k < nids; k++) {
+        tpool *p = idp[k] < TPOOLS ? &g_tp[idp[k]] : NULL; const uint32_t id = ids[k];
+        if (!p || id >= p->cap || p->obj[id] != t || p->serial[id] != serial) continue;
+        if (p->h) vkn_heap_put_view(p->h, id, VK_NULL_HANDLE);   // (obj / serial stay: the number census tells "reused after finalize")
+        cleared++;
+    }
+    if (over) {   // registered at more than 4 places: every entry of every pool (rare)
+        for (int k = 0; k < TPOOLS; k++) { tpool *p = &g_tp[k];
+            for (uint32_t id = 0; id < p->hi && id < p->cap; id++) if (p->obj[id] == t && p->serial[id] == serial) { if (p->h) vkn_heap_put_view(p->h, id, VK_NULL_HANDLE); cleared++; } }
+        etr_vkn_fault_note(ETR_FN_FIN_SCANS, 1);
+    }
+    pthread_mutex_unlock(&g_reg_mu);
+    if (cleared) etr_vkn_fault_note(ETR_FN_FIN_CLEARED, cleared);
 }
 static uint8_t w_tpinit(void *tp, const void *mp, ptrdiff_t off, int n) {
     const uint8_t ok = o_tpinit ? o_tpinit(tp, mp, off, n) : 0;
@@ -526,6 +550,24 @@ static void view_of(const trec *r, const tex_t *t, const view_t *v, vkn_view_des
     if (any) { o->swz.r = s[0] < 6 ? sw[s[0]] : VK_COMPONENT_SWIZZLE_IDENTITY; o->swz.g = s[1] < 6 ? sw[s[1]] : VK_COMPONENT_SWIZZLE_IDENTITY;
                o->swz.b = s[2] < 6 ? sw[s[2]] : VK_COMPONENT_SWIZZLE_IDENTITY; o->swz.a = s[3] < 6 ? sw[s[3]] : VK_COMPONENT_SWIZZLE_IDENTITY; }
     o->aspect = (v && v->set_dsmode && v->dsmode) || (t && t->stencil) ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+    // [С4/1 fast28] a view type the image can have (xbg_game.cpp view(): a 3D texture is viewed 3D whatever the registered view names - our
+    // images have no 2D_ARRAY_COMPATIBLE: a 2D view of a 3D image is invalid; dim_check); RGBX formats 0x37 / 0x6d sample alpha as one
+    const int lv = etr_vkn_view_level();
+    if ((lv & ETR_VF_SHAPE) && r->img) {
+        const VkImageType it = r->img->d.type;
+        if (it == VK_IMAGE_TYPE_3D && o->type != VK_IMAGE_VIEW_TYPE_3D) { o->type = VK_IMAGE_VIEW_TYPE_3D; o->base_layer = 0; o->layers = 1; etr_vkn_view_note_heap(1, 0); }
+        else if (it == VK_IMAGE_TYPE_2D && (o->type == VK_IMAGE_VIEW_TYPE_3D || o->type == VK_IMAGE_VIEW_TYPE_1D || o->type == VK_IMAGE_VIEW_TYPE_1D_ARRAY))
+            o->type = r->img->d.layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+        else if (it == VK_IMAGE_TYPE_1D && o->type != VK_IMAGE_VIEW_TYPE_1D && o->type != VK_IMAGE_VIEW_TYPE_1D_ARRAY) o->type = r->img->d.layers > 1 ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D;
+    }
+    const int code = v && v->set_format ? v->format : r->d.format;
+    if ((lv & ETR_VF_RGBX) && (code == 0x37 || code == 0x6d)) {   // the format's own mapping with alpha one, the NVN swizzle composed over it
+        uint8_t q[4] = {2, 3, 4, 1};
+        if (any) for (int k = 0; k < 4; k++) q[k] = s[k] == 5 ? 1 : s[k];
+        o->swz.r = q[0] < 6 ? sw[q[0]] : VK_COMPONENT_SWIZZLE_IDENTITY; o->swz.g = q[1] < 6 ? sw[q[1]] : VK_COMPONENT_SWIZZLE_IDENTITY;
+        o->swz.b = q[2] < 6 ? sw[q[2]] : VK_COMPONENT_SWIZZLE_IDENTITY; o->swz.a = q[3] < 6 ? sw[q[3]] : VK_COMPONENT_SWIZZLE_IDENTITY;
+        etr_vkn_view_note_heap(0, 1);
+    }
 }
 // the guest's 16-byte NVNtextureView (hle_nvn.c view16_t, DM_GAME_ETERNAL) -> view_t
 typedef struct { uint8_t flags, base_level, nlevels, target; uint16_t min_layer, nlayers, format; uint8_t swz[4], pad[2]; } etr_view16;
@@ -544,6 +586,9 @@ static int view_in(const void *g, view_t *w) {
 enum { IDV_N = 65536 };
 typedef struct { _Atomic(VkImageView) view; _Atomic(vkn_img *) img; _Atomic(const void *) obj; _Atomic uint64_t serial; _Atomic uint32_t usage; _Atomic uint64_t gen; } idview;
 static idview *g_idv; static _Atomic uint64_t g_idv_gen;
+// [С4/1 fast28] the description each id's heap view was made from (pool 0; under g_tmu): a binding derives the view it needs from it
+typedef struct { vkn_view_desc d; VkImageView v; } idvdesc;
+static idvdesc *g_idvd;
 static void idv_note(const void *tp, int id, VkImageView view, vkn_img *img, const void *obj, uint64_t serial) {
     if (!tp || tp != g_tp[0].tp || id < 0 || id >= IDV_N) return;
     const VkImageUsageFlags usage = img ? img->d.usage : 0;
@@ -553,13 +598,23 @@ static void idv_note(const void *tp, int id, VkImageView view, vkn_img *img, con
     atomic_store_explicit(&g_idv[id].gen, atomic_fetch_add(&g_idv_gen, 1) + 1, memory_order_release);
 }
 int etr_vkn_tex_id_view(uint32_t id, VkImageView *view, VkImageUsageFlags *usage, uint64_t *gen, vkn_img **img);
-int etr_vkn_tex_id_view(uint32_t id, VkImageView *view, VkImageUsageFlags *usage, uint64_t *gen, vkn_img **img) {
+static int id_view(uint32_t id, VkImageView *view, VkImageUsageFlags *usage, uint64_t *gen, vkn_img **img, vkn_view_desc *reg, int *have_reg);
+int etr_vkn_tex_id_view(uint32_t id, VkImageView *view, VkImageUsageFlags *usage, uint64_t *gen, vkn_img **img) { return id_view(id, view, usage, gen, img, NULL, NULL); }
+// [С4/1 fast28] the same + the registered description: 2 = view and description, 1 = view only, 0 = none (hle_etr_vkn_view.c)
+int etr_vkn_tex_id_view_desc(uint32_t id, VkImageView *view, VkImageUsageFlags *usage, uint64_t *gen, vkn_img **img, vkn_view_desc *reg);
+int etr_vkn_tex_id_view_desc(uint32_t id, VkImageView *view, VkImageUsageFlags *usage, uint64_t *gen, vkn_img **img, vkn_view_desc *reg) {
+    int have = 0; const int r = id_view(id, view, usage, gen, img, reg, &have);
+    return r && have ? 2 : r;
+}
+static int id_view(uint32_t id, VkImageView *view, VkImageUsageFlags *usage, uint64_t *gen, vkn_img **img, vkn_view_desc *reg, int *have_reg) {
     if (!g_idv || id >= IDV_N) return 0;
     const uint64_t g = atomic_load_explicit(&g_idv[id].gen, memory_order_acquire); if (!g) return 0;
     *view = atomic_load_explicit(&g_idv[id].view, memory_order_relaxed); *usage = atomic_load_explicit(&g_idv[id].usage, memory_order_relaxed); *gen = g; *img = atomic_load_explicit(&g_idv[id].img, memory_order_relaxed);
     // the texture must still be the one registered (a finalized one's image and views go after the grace): its record, this image
     const void *o = atomic_load_explicit(&g_idv[id].obj, memory_order_relaxed); const uint64_t sr = atomic_load_explicit(&g_idv[id].serial, memory_order_relaxed);
-    pthread_mutex_lock(&g_tmu); const int i = o ? tr_find(o) : -1; const int alive = i >= 0 && g_tr[i].img == *img && g_tr[i].serial == sr; if (alive) g_tr[i].used_draw = 1; pthread_mutex_unlock(&g_tmu);   // [2.12] used_draw
+    pthread_mutex_lock(&g_tmu); const int i = o ? tr_find(o) : -1; const int alive = i >= 0 && g_tr[i].img == *img && g_tr[i].serial == sr; if (alive) g_tr[i].used_draw = 1;   // [2.12] used_draw
+    if (alive && reg && g_idvd && g_idvd[id].v == *view && *view) { *reg = g_idvd[id].d; *have_reg = 1; }   // [С4/1 fast28]
+    pthread_mutex_unlock(&g_tmu);
     if (!alive) { *img = NULL; *view = VK_NULL_HANDLE; return 0; }
     return *view != VK_NULL_HANDLE;
 }
@@ -573,9 +628,9 @@ static void w_treg(const void *tp, int id, const void *t, const void *v) {
     trec r; int have = 0; memset(&r, 0, sizeof r);
     pthread_mutex_lock(&g_tmu); const int i = t ? tr_find(t) : -1; if (i >= 0) { r = g_tr[i]; have = 1; } pthread_mutex_unlock(&g_tmu);
     if (!have) atomic_fetch_add_explicit(&c_reg_unknown, 1, RLX);
-    VkImageView view = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE; vkn_view_desc vd; memset(&vd, 0, sizeof vd);
     if (have && r.img) {
-        view_t vw; vkn_view_desc vd; view_of(&r, (const tex_t *)t, view_in(v, &vw) ? &vw : NULL, &vd);
+        view_t vw; view_of(&r, (const tex_t *)t, view_in(v, &vw) ? &vw : NULL, &vd);
         view = vkn_img_view(r.img, &vd);
         if (!view) atomic_fetch_add_explicit(r.img->bound ? &c_reg_noview : &c_reg_lazy, 1, RLX);
     } else if (have) atomic_fetch_add_explicit(&c_reg_noview, 1, RLX);
@@ -603,7 +658,16 @@ static void w_treg(const void *tp, int id, const void *t, const void *v) {
     pthread_mutex_unlock(&g_reg_mu);
     idv_note(tp, id, view, have ? r.img : NULL, t, have ? r.serial : 0);   // [2.5]
     if (have) {   // [2.12] in a heap: every draw may sample it (the never-filled census)
-        pthread_mutex_lock(&g_tmu); const int j = tr_find(t); if (j >= 0 && g_tr[j].serial == r.serial) { g_tr[j].in_heap = 1; if (!g_tr[j].reg_ns) g_tr[j].reg_ns = vkn_now_ns(); } pthread_mutex_unlock(&g_tmu);
+        int pi = -1; pthread_mutex_lock(&g_reg_mu); for (int k = 0; k < TPOOLS; k++) if (g_tp[k].tp == tp) pi = k; pthread_mutex_unlock(&g_reg_mu);
+        pthread_mutex_lock(&g_tmu); const int j = tr_find(t);
+        if (j >= 0 && g_tr[j].serial == r.serial) {
+            g_tr[j].in_heap = 1; if (!g_tr[j].reg_ns) g_tr[j].reg_ns = vkn_now_ns();
+            trec *q = &g_tr[j]; int dup = 0;   // [С4/1 fast28] where it sits (FAULTCHECK bit 1)
+            for (int k = 0; k < q->nids && !dup; k++) dup = q->ids[k] == (uint32_t)id && q->idp[k] == (uint8_t)pi;
+            if (!dup && pi >= 0) { if (q->nids < 4) { q->ids[q->nids] = (uint32_t)id; q->idp[q->nids] = (uint8_t)pi; q->nids++; } else q->ids_over = 1; }
+        }
+        if (pi == 0 && id < IDV_N && (g_idvd || (g_idvd = calloc(IDV_N, sizeof *g_idvd)))) { g_idvd[id].d = vd; g_idvd[id].v = view; }   // [С4/1 fast28]
+        pthread_mutex_unlock(&g_tmu);
     }
     if (kind == 0) atomic_fetch_add_explicit(&c_reg_new, 1, RLX);
     else if (kind == 1) atomic_fetch_add_explicit(&c_reg_same, 1, RLX);
