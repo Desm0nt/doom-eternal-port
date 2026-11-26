@@ -94,6 +94,9 @@ void vkn_rp_set_flush_hook(void (*fn)(uint32_t ctx));
 // [С4/1 fast30] Called right AFTER every vkCmdEndRenderPass and after every image clear that ran outside a pass, outside any pass, with
 // the images that pass / clear wrote (the storage-aliasing copies of dm/host/hle_etr_vkn_alias.c record there). NULL = none.
 void vkn_rp_set_written_hook(void (*fn)(VkCommandBuffer cb, uint32_t ctx, vkn_img *const *imgs, uint32_t n));
+// [3.15б 27.11] Called right AFTER every vkCmdEndRenderPass (before the written hook), outside any pass: the compute cull of the shading
+// pass dispatches the pre-pass packets of the pass that just ended (dm/host/hle_etr_vkn_ncull.c). NULL = none.
+void vkn_rp_set_after_hook(void (*fn)(VkCommandBuffer cb, uint32_t ctx));
 
 typedef struct vkn_rp_stats {
     uint64_t begins, ends, sets, reopen_same, clears_folded, clears_att, clears_img, clear_only_passes, clears_mask, clears_lost;

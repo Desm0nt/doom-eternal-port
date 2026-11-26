@@ -1,0 +1,114 @@
+// [ETERNAL route B] Package 3.15б (docs/NATIVE_PLAN_2026-11-25.md 4.7 "[3.15б 27.11]", stage 3 row 3.15б): our compute triangle culling
+// for the SHADING pass, DM_VK_NATIVE=1 only (hle_etr_vkn_ncull.c, kernel hle_etr_vkn_ncull.comp).
+//
+// What the Switch does (plan 4.4 "[3.15 26.11]", CSCULL_2026-11-06.md 1, RE of 27.11 in 4.7): r_initGPUTriangleCulling 1 = the pre-pass
+// draws each culled surface through a geometry shader that emits EVERY triangle to the depth pre-pass and appends the visible ones (frustum
+// out-codes, back face under the word's 0x4000 / 0x8000 = single-sided material / mirrored view, "no pixel centre covered") as 16-bit
+// indices to the compacted list s1 (from record.firstIndex) while adding their number to the surface's DrawElementsIndirect record
+// (s0 + slot * 20, word 0; the CPU wrote {0, 1, firstIndex} at 0x331f420). The shading pass (RB_DrawModelSurfaces, six sites) then draws
+// RB_DrawElementsIndirect_A from those records. Our game patch fwd_direct made the shading pass draw the full lists directly, and 3.15
+// dropped the geometry stage, whose records nobody read any more.
+//
+// This package brings the Switch's culling back without the geometry stage: every pre-pass draw of a program whose (proven pass-through)
+// culling GS left the pipelines is noted here (its index list, position attribute, the uniform rows its vertex shader reads - gathered at
+// draw time - the GS word, the record and s1), and the context's batch is culled by ONE compute dispatch right after the render pass that
+// holds the pre-pass draws ends (vkn_rpass's after-end hook; also before any indirect draw of the context while packets are pending, and at
+// the end of the recording). The kernel writes the game's own records and s1 through buffer device addresses, so the engine's own indirect
+// shading path draws the culled lists. fwd_direct is therefore NOT applied at DM_VK_NATIVE=1 with DM_VK_NATIVE_CULL != 0 (loader.c asks
+// etr_vkn_ncull_loader_skip), and 3.15's tricull drops the geometry stage because the records have a writer (etr_vkn_ncull_writer).
+// If the kernel cannot run on this device (no bufferDeviceAddress, no subgroup ballot in compute, the pipeline fails) the writer is absent:
+// the geometry stage stays in the pre-pass pipelines (3.15's "records read" verdict) and the Switch's own GS writes the records - exact,
+// slower (counted, a red line).
+//
+// DM_VK_NATIVE_CULL (read once): 1 (default) the compute cull; 2 = 1 + verify: 1 packet in DM_VK_NATIVE_CULL_EVERY (16) also gets the
+// kernel's per-triangle visibility bits; when the recording's GPU work is done (the slot's next recording) the CPU reference
+// (hle_etr_vkn_ncull_ref.cpp: the same decompiled vertex shader + the GS's tests) re-evaluates the packet from the bytes captured at draw
+// time; mismatches away from a rounding threshold and "a culled triangle that covers a pixel centre" (a reference rasteriser on the
+// reference vertex shader's clip-space positions, the screen of the packet's resolution, top-left rule) are counted, the first ones red;
+// the kernel counters (in / kept / culled by test) are on. 0 = fast33: fwd_direct as DM_GAME_PATCH says, no kernel.
+// DM_VK_NATIVE_CULL_STATS=1: the kernel counters at =1 too (off by default: five atomics per subgroup on one memory word).
+// Census every 10 s: "[vkn] ncull/10s [3.15б]".
+#ifndef DM_HLE_ETR_VKN_NCULL_H
+#define DM_HLE_ETR_VKN_NCULL_H
+#include <stddef.h>
+#include <stdint.h>
+#include <vulkan/vulkan.h>
+
+// = hle_etr_vkn_ncull.comp's Packet (72 bytes; the old path's cscull::Packet byte for byte: tools/cscull_host runs the kernel)
+typedef struct etr_vkn_ncull_packet {
+    uint64_t idx, vtx, consts, rec, s1, verify;   // device addresses (consts: an offset into the batch's rows until the flush)
+    uint32_t tri_count, flags, stride;            // flags: bits 0-1 index type (0 u8, 1 u16, 2 u32), 4-7 VS kind, 8-15 position format
+    int32_t base_vertex;                          // stride: bits 0-7 bytes, 8-31 vertices of the bound range (0 = unchecked)
+    uint32_t cull_word, s1_slots;
+} etr_vkn_ncull_packet;
+typedef struct { uint64_t packets, wgmap, stats; uint32_t tests, pad; } etr_vkn_ncull_push;   // = the kernel's push constants (32 bytes)
+enum { ETR_NC_WG = 64 };                     // triangles per workgroup
+enum { ETR_NC_T_VISIBLE = 0, ETR_NC_T_FRUSTUM = 1, ETR_NC_T_BACK = 2, ETR_NC_T_SMALL = 3 };
+// position format codes (Packet.flags bits 8-15; 0 = unsupported: an identity packet)
+enum { ETR_NC_F_NONE = 0, ETR_NC_F_RGB32F, ETR_NC_F_RGBA32F, ETR_NC_F_RG32F, ETR_NC_F_RGBA16F, ETR_NC_F_RGBA16_SNORM, ETR_NC_F_RGBA16_UNORM,
+       ETR_NC_F_RGB16F, ETR_NC_F_RGB16_SNORM, ETR_NC_F_RG16F, ETR_NC_F_RGBA8_UNORM, ETR_NC_F_RGBA8_SNORM, ETR_NC_F_A2B10G10R10_UNORM };
+// identity reasons (the packet's triangles all appended, untested) and lost-packet reasons (nothing written: the shading pass loses it)
+enum { ETR_NC_I_VS, ETR_NC_I_FMT, ETR_NC_I_INST, ETR_NC_I_VTX, ETR_NC_I_N };
+enum { ETR_NC_L_REC, ETR_NC_L_S1, ETR_NC_L_IDX, ETR_NC_L_ROOM, ETR_NC_L_N };
+enum { ETR_NC_W_PASS, ETR_NC_W_INDIRECT, ETR_NC_W_END, ETR_NC_W_N };   // why a batch was dispatched
+
+// ---- pure (host-tested) ----
+uint32_t etr_vkn_ncull_fmt_code(VkFormat f);
+uint32_t etr_vkn_ncull_fmt_bytes(uint32_t code);
+// The culling GS families of the pack (CSCULL 5.1): 44 keep the word in their uniform slot 1 (c4[0].y), the 39 with the Hi-Z probe in slot 0
+// (c3[0].y). in: the GS stage's uniform-buffer binding slots (n of them). Returns the word's uniform slot (0 / 1).
+int etr_vkn_ncull_word_slot(const uint32_t *uniform_slots, int n);
+// The loader's question (loader.c apply_game_patches): 1 = do not apply fwd_direct (DM_VK_NATIVE=1 and DM_VK_NATIVE_CULL not 0).
+int etr_vkn_ncull_loader_skip(const char *dm_vk_native, const char *dm_vk_native_cull);
+// The GS's tests on the vertex shader's outputs (out-codes oc[k] = loc0.x as int, screen xy[2k], xy[2k+1] = loc1.xy): ETR_NC_T_*.
+int etr_vkn_ncull_tests(const int oc[3], const float xy[6], uint32_t word, uint32_t tests);
+// Within rounding of a threshold (a sliver, or a small-triangle bound on an integer): two implementations may decide differently.
+int etr_vkn_ncull_near(const float xy[6]);
+// Pixel centres (x + 0.5, y + 0.5) of a w x h screen a triangle covers (screen coordinates; edge functions in double, top-left rule;
+// cull: 0 none, 1 = drop when the signed area (as the GS computes it, times sgn) <= 0, sgn +1 / -1). The reference rasteriser of the tests
+// and of the verify mode.
+uint32_t etr_vkn_ncull_covers(const float xy[6], int w, int h, int cull, float sgn);
+// The CPU model of one workgroup's compaction, the kernel's arithmetic: `vis` bits of n triangles (u16 vertex indices ix[3 n]) appended to
+// the record words rec[0..4] (word 0 += 3 * visible, firstIndex = rec[2]) and the 16-bit list s1 (s1_slots halves): the run starts at
+// rec[2] + the old word 0. Returns the indices appended (0: a run past s1 is counted but not stored, as the kernel).
+uint32_t etr_vkn_ncull_model_append(uint32_t rec[5], uint16_t *s1, uint32_t s1_slots, const uint16_t *ix, const uint8_t *vis, uint32_t n);
+// A packet from resolved device addresses. s1_run_dev = the device address of s1 + (first & ~1) * 2 with run_len bytes contiguous from
+// there (first = record word 2 as the CPU sees it); s1_bytes = the bound s1 size. Returns 0, or -1 when the run cannot be written.
+int etr_vkn_ncull_packet_s1(etr_vkn_ncull_packet *p, uint64_t s1_run_dev, uint64_t run_len, uint32_t first, uint64_t s1_bytes);
+uint32_t etr_vkn_ncull_stride_word(uint32_t stride, uint64_t vb_bytes, uint32_t attr_offset, uint32_t fmt_bytes);   // 0 = unusable
+
+// ---- the CPU reference (hle_etr_vkn_ncull_ref.cpp: the generated vertex shader as C++) ----
+typedef struct { int oc[3]; float xy[6]; float pos[3][4]; } etr_vkn_ncull_dbg;
+int etr_vkn_ncull_vs_kind(uint64_t vs_key);                              // 1-based kind of a decompiled pre-pass VS, 0 = none (identity)
+int etr_vkn_ncull_vs_rows(int kind, const uint16_t (**rows)[2]);         // its {NVN vertex uniform slot (255 = c1), row} table; rows
+int etr_vkn_ncull_vs_kinds(void);
+void etr_vkn_ncull_ref_fetch(const uint8_t *a, uint32_t fmt, float out[4]);   // a: >= 8 readable bytes (16 for RGBA32F)
+// One triangle through the kernel's path (consts = the gathered rows): ETR_NC_T_*; d (optional) = the VS outputs.
+int etr_vkn_ncull_ref_classify(int kind, const float *consts, const float a[3][4], const int v[3], uint32_t word, uint32_t tests, etr_vkn_ncull_dbg *d);
+
+// ---- the engine (hle_etr_vkn_draw.c, vkn_rpass's hook, the census) ----
+typedef struct { uint64_t addr, size; } etr_vkn_ncull_range;
+typedef struct etr_vkn_ncull_in {
+    uint64_t vs_key;                     // the program's vertex bundle
+    uint32_t word;                       // the GS word as this draw's GS would read it (0 = the GS appends nothing)
+    etr_vkn_ncull_range s0, s1;          // the GS's storage slots 0 (records) / 1 (compacted lists) as bound
+    uint64_t ib; uint32_t isz, count;    // the index list (guest address), 2 / 4 bytes an index, indices
+    uint32_t nvn_fmt, attr_offset, stride, divisor;   // position attribute (location 0) and its stream
+    etr_vkn_ncull_range vb;              // the stream's bound range
+    const float *rows; uint32_t nrows;   // the VS's uniform rows (etr_vkn_ncull_vs_rows order), read now
+    uint32_t screen_w, screen_h;         // verify: the pass's size
+    float vp[4];                         // verify: the draw's viewport (x, y, w, h)
+} etr_vkn_ncull_in;
+int etr_vkn_ncull_mode(void);            // 0 / 1 / 2 (after install)
+void etr_vkn_ncull_install(void);        // hle_etr_vkn.c with the draw install (=1): the switch; the kernel is made at the first writer() call
+// 3.15's tricull asks while building a program: 1 = our kernel writes the records (the culling GS may leave the pipelines although
+// fwd_direct is not applied). Makes the kernel on the first call (needs the device); 0 forever when it cannot run.
+int etr_vkn_ncull_writer(void);
+// A pre-pass draw of context ctx (recording serial, its command buffer) whose culling GS left the pipeline, recorded now.
+void etr_vkn_ncull_note(int ctx, VkCommandBuffer cb, uint64_t serial, const etr_vkn_ncull_in *in);
+int etr_vkn_ncull_pending(int ctx);                         // packets wait for a dispatch
+void etr_vkn_ncull_flush(int ctx, VkCommandBuffer cb, int why);   // outside a render pass: the dispatch of the batch
+void etr_vkn_ncull_census(void);
+uint64_t etr_vkn_ncull_stat(const char *name);
+void etr_vkn_ncull_test_reset(int mode, int writer);        // host tests
+#endif

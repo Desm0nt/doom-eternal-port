@@ -193,6 +193,8 @@ static void (*g_flush_hook)(uint32_t ctx);   // [3.8 26.11] vkn_rp_set_flush_hoo
 void vkn_rp_set_flush_hook(void (*fn)(uint32_t ctx)) { g_flush_hook = fn; }
 static void (*g_written_hook)(VkCommandBuffer, uint32_t, vkn_img *const *, uint32_t);   // [С4/1 fast30] vkn_rp_set_written_hook
 void vkn_rp_set_written_hook(void (*fn)(VkCommandBuffer cb, uint32_t ctx, vkn_img *const *imgs, uint32_t n)) { g_written_hook = fn; }
+static void (*g_after_hook)(VkCommandBuffer, uint32_t);   // [3.15б 27.11] vkn_rp_set_after_hook
+void vkn_rp_set_after_hook(void (*fn)(VkCommandBuffer cb, uint32_t ctx)) { g_after_hook = fn; }
 static void end_pass(vkn_rp_rec *r) {
     if (!r->open) return;
     if (g_flush_hook) g_flush_hook(r->ctx);   // [3.8 26.11] deferred draws first (before the end hook ends queries / conditional blocks)
@@ -201,6 +203,7 @@ static void end_pass(vkn_rp_rec *r) {
     vkn_mprof_pass_end(r->ctx, r->cb);   // [2.8]
     r->open = 0; r->closed_set = r->open_set; r->log_i = -1;
     ST(ends, 1);
+    if (g_after_hook) g_after_hook(r->cb, r->ctx);   // [3.15б 27.11] the pre-pass packets' compute cull
     if (g_written_hook) {   // [С4/1 fast30] the targets of the pass that just ended (the set is still the pass's: vkn_rp_targets ends first)
         vkn_img *w[NA]; uint32_t nw = 0;
         for (uint32_t i = 0; i < r->n; i++) if (r->c[i].img) w[nw++] = r->c[i].img;

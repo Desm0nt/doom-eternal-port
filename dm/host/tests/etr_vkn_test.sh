@@ -290,5 +290,18 @@ for v in plain asan; do
         [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR" $B/out_${t}_$v.txt | head -30; }
     else echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; fi
 done
+# [3.15б 27.11] etr_vkn_ncull_test.cpp: hle_etr_vkn_ncull.c + _ncull_ref.cpp on a fake device whose device addresses are host pointers (every
+# vkCmdDispatch runs the kernel on the CPU): the pure parts, the kernel's SPIR-V layout, the engine path from the note to the records the
+# shading pass consumes against an independent reference + rasteriser, the identity / lost / copy paths, mode 2's verify. Plain, ASan, TSan.
+t=etr_vkn_ncull_test
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if gcc $D $f -c -o $B/ncull_$v.o dm/host/hle_etr_vkn_ncull.c > $B/build_${t}_$v.txt 2>&1 && g++ -std=gnu++17 -D_GNU_SOURCE -DDM_GAME_DOOM=1 -DDM_GAME_ETERNAL=1 -DDM_VKN_CORE=1 -g -O1 -Wall -Wno-unused-parameter -I$B/inc -Idm/android/compat/include -Idm/host $f -no-pie -o $B/${t}_$v dm/host/tests/$t.cpp dm/host/hle_etr_vkn_ncull_ref.cpp $B/ncull_$v.o -lpthread >> $B/build_${t}_$v.txt 2>&1; then
+        grep -i warning $B/build_${t}_$v.txt | head -10
+        ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1" ETR_NC_PACK="$TCPACK" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+        echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^(engine|verify|paths|layout)" $B/out_${t}_$v.txt
+        [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
+    else echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; fi
+done
 echo "etr_vkn_test rc $rc"
 exit $rc
