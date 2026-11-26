@@ -658,6 +658,15 @@ void etr_vkn_state_flush(int i, VkCommandBuffer cb) {
 }
 uint64_t etr_vkn_state_ctx_no_pipe(int i) { return i >= 0 && i < CTX_N ? atomic_load(&g_ctx[i].no_pipe) : 0; }
 void etr_vkn_state_set_program(int i, const void *prog) { if (i >= 0 && i < CTX_N) g_ctx[i].prog = prog; }
+// [С4/1 26.11] crash27: a new recording on the same VkCommandBuffer (the ring of 2; package 2.3 sees it by the recording serial): what
+// was bound in the old recording is gone - the pipeline, the dynamic state, the pass identity. The program (BindProgram of this recording,
+// before its first draw) and the dynamic values stay: they are re-emitted.
+void etr_vkn_state_new_recording(int i) {
+    if (i < 0 || i >= CTX_N) return;
+    st_ctx *s = &g_ctx[i];
+    s->bound = VK_NULL_HANDLE; s->bound_cb = VK_NULL_HANDLE; s->dyn_cb = VK_NULL_HANDLE; s->cb = 0; s->bound_ok = 0; s->rt_ok = 0;
+    atomic_fetch_add_explicit(&s->cb_gen, 1, RLX);
+}
 VkPipeline etr_vkn_state_draw(const void *ctx, int i, VkCommandBuffer cb, int prim, const etr_vkn_state_bind *b) {
     if (i < 0 || i >= CTX_N || !ctx || !b) return VK_NULL_HANDLE;
     st_ctx *s = &g_ctx[i];

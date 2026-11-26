@@ -120,7 +120,8 @@ static void *i_begin = (void *)hle_begin, *i_end = (void *)hle_end, *i_submit = 
             *i_spinit = (void *)hle_pinit, *i_draw = (void *)hle_draw, *i_drawi = (void *)hle_nop, *i_vbs = (void *)hle_nop, *i_ubu = (void *)hle_nop,
             *i_prog = (void *)hle_nop, *i_ubos = (void *)hle_nop, *i_ubo = (void *)hle_nop, *i_sc = (void *)hle_nop, *i_vp = (void *)hle_nop, *i_sref = (void *)hle_nop,
             *i_poff = (void *)hle_nop, *i_lw = (void *)hle_nop, *i_prst = (void *)hle_nop, *i_dbnd = (void *)hle_nop, *i_bpoly = (void *)hle_nop, *i_bar = (void *)hle_nop,
-            *i_rst = (void *)hle_nop, *i_rep = (void *)hle_nop;   // [хвосты 26.11] package 2.6's counter entries
+            *i_rst = (void *)hle_nop, *i_rep = (void *)hle_nop,   // [хвосты 26.11] package 2.6's counter entries
+            *i_disp = (void *)hle_nop;   // [С4/1 26.11] package 2.5's dispatch (run_reuse)
 static void resolve_all(void) {
     i_ftex = red_stub;
     struct { const char *n; void **p; int impl; } r[] = {
@@ -135,7 +136,8 @@ static void resolve_all(void) {
         {"nvnCommandBufferBindUniformBuffer", &i_ubo, 1}, {"nvnCommandBufferSetScissor", &i_sc, 1}, {"nvnCommandBufferSetViewport", &i_vp, 1},
         {"nvnCommandBufferSetStencilRef", &i_sref, 1}, {"nvnCommandBufferSetPolygonOffsetClamp", &i_poff, 1}, {"nvnCommandBufferSetLineWidth", &i_lw, 1},
         {"nvnCommandBufferSetPrimitiveRestart", &i_prst, 1}, {"nvnCommandBufferSetDepthBounds", &i_dbnd, 1}, {"nvnCommandBufferBindPolygonState", &i_bpoly, 1},
-        {"nvnCommandBufferBarrier", &i_bar, 1}, {"nvnCommandBufferResetCounter", &i_rst, 1}, {"nvnCommandBufferReportCounter", &i_rep, 1}};
+        {"nvnCommandBufferBarrier", &i_bar, 1}, {"nvnCommandBufferResetCounter", &i_rst, 1}, {"nvnCommandBufferReportCounter", &i_rep, 1},
+        {"nvnCommandBufferDispatchCompute", &i_disp, 1}};
     for (unsigned k = 0; k < sizeof r / sizeof *r; k++) etr_vkn_nvn_resolved(200 + k, r[k].n, r[k].p, r[k].impl);
 }
 // the game's calls
@@ -159,6 +161,8 @@ static void reset_c(void *c) { ((void (*)(NVNcommandBuffer *, NVNcounterType))i_
 static void report_c(void *c, uint64_t a) { ((void (*)(NVNcommandBuffer *, NVNcounterType, NVNbufferAddress))i_rep)(c, NVN_COUNTER_TYPE_SAMPLES_PASSED, a); }
 static void draw_ind(void *c, uint64_t ib, uint64_t ind) { ((void (*)(NVNcommandBuffer *, NVNdrawPrimitive, NVNindexType, NVNbufferAddress, NVNbufferAddress))i_drawi)(c, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_SHORT, ib, ind); }
 static void set4(void *fn, void *c, int x, int y, int w, int h) { ((void (*)(NVNcommandBuffer *, int, int, int, int))fn)(c, x, y, w, h); }
+static void bind_cs(void *c, const void *p) { ((void (*)(NVNcommandBuffer *, const NVNprogram *, int))i_prog)(c, p, NVN_SHADER_STAGE_COMPUTE_BIT); }
+static void dispatch(void *c, int x, int y, int z) { ((void (*)(NVNcommandBuffer *, int, int, int))i_disp)(c, x, y, z); }
 
 static void fake_main(void) {
     B = mmap(NULL, IMG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -408,6 +412,62 @@ static void run_pool3d0(void) {   // [хвосты 26.11] the 2.3 behaviour: a 3
     g_since = mk_seq; frame_draws(0);
     CHECK_EQ(count_ops(g_cb7, MK_E_DRAW_IDX), 5); CHECK_EQ(etr_vkn_draw_stat("drop_failed"), 2);
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+}
+// ---- [С4/1 26.11] crash27: the engine's ring of 2 hands a context the SAME VkCommandBuffer every other recording. A context that records
+// work, then an odd number of recordings without any of our calls (the menus: no dispatches for 20 s), then work again on the same handle:
+// the caches keyed by the VkCommandBuffer saw "the same recording" and skipped vkCmdBindPipeline -> vkCmdDispatch with no compute
+// pipeline (Turnip tu_dispatch: shader NULL, read at +0x28, SIGSEGV). Here: the validator must see a pipeline before each dispatch / draw.
+uint64_t etr_vkn_comp_stat(const char *n);
+static void frame_reuse(int slot, int work) {   // work: 1 = a draw in context 7 + a dispatch in context 3, 2 = the dispatch only
+    for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][slot], UINT64_MAX); begin(cbuf(c, slot)); }
+    void *c7 = cbuf(7, slot), *c3 = cbuf(3, slot);
+    g_cb7 = etr_vkn_rec_cb(etr_vkn_rec_cur(c7)); g_cb5 = etr_vkn_rec_cb(etr_vkn_rec_cur(c3));
+    if (work == 2) { bind_cs(c3, g_prog[4]); dispatch(c3, 2, 1, 1); }
+    if (work == 1) {
+        engine_cache(7, &g_tex[7], &g_tex[CTX_N], 0x4000); setrt(c7, &g_tex[7], &g_tex[CTX_N]); set4(i_vp, c7, 0, 0, 64, 32); set4(i_sc, c7, 0, 0, 64, 32);
+        bind_prog(c7, g_prog[0]);
+        const NVNbufferRange vs[3] = {{A(0x1100), 256}, {A(0x1200), 256}, {A(0x1300), 256}}, fs[2] = {{A(0x1000), 256}, {A(0x1400), 256}};
+        bind_ubos(c7, NVN_SHADER_STAGE_VERTEX, 0, 3, vs); bind_ubos(c7, NVN_SHADER_STAGE_FRAGMENT, 0, 2, fs);
+        bind_ubo(c7, NVN_SHADER_STAGE_VERTEX, 8, A(0x1800), 16);
+        const NVNbufferRange v0 = {A(0x2000), 64 * 16}; bind_vbs(c7, 0, 1, &v0);
+        draw_el(c7, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000));
+        bind_cs(c3, g_prog[4]); dispatch(c3, 2, 1, 1);
+    }
+    for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, slot))); qfence(&g_slot_sync[c][slot]); }
+    qfence(&g_frame_sync[slot]); flush();
+    swait(&g_frame_sync[slot], UINT64_MAX);
+}
+static int pipe_binds(VkCommandBuffer cb, int point) { int n = 0; mk_ev e; for (int k = 0; nth_op(cb, MK_E_BIND_PIPE, k, &e); k++) n += (int)e.u[0] == point; return n; }
+static void run_reuse(void) {
+    setup(NULL);
+    CHECK(etr_vkn_comp_of(g_prog[4]) != NULL);
+    g_since = mk_seq; frame_reuse(0, 1);
+    const VkCommandBuffer cb7 = g_cb7, cb3 = g_cb5;
+    CHECK_EQ(count_ops(cb3, MK_E_DISPATCH), 1); CHECK_EQ(pipe_binds(cb3, VK_PIPELINE_BIND_POINT_COMPUTE), 1);
+    CHECK_EQ(count_ops(cb7, MK_E_DRAW_IDX), 1); CHECK_EQ(pipe_binds(cb7, VK_PIPELINE_BIND_POINT_GRAPHICS), 1);
+    frame_reuse(1, 0);                                   // the menus: the contexts record nothing of ours
+    g_since = mk_seq; frame_reuse(0, 1);                 // work again, on the same two handles
+    CHECK(g_cb7 == cb7 && g_cb5 == cb3);
+    CHECK_EQ(count_ops(cb3, MK_E_DISPATCH), 1); CHECK_EQ(pipe_binds(cb3, VK_PIPELINE_BIND_POINT_COMPUTE), 1);   // bound again in the new recording
+    CHECK_EQ(count_ops(cb7, MK_E_DRAW_IDX), 1); CHECK_EQ(pipe_binds(cb7, VK_PIPELINE_BIND_POINT_GRAPHICS), 1);
+    CHECK(etr_vkn_ops_stat("rec_reuse") >= 1); CHECK(etr_vkn_draw_stat("rec_reuse") >= 1);   // the reused handle seen (counted; the ops table resets comp's cache too)
+    CHECK_EQ(etr_vkn_comp_stat("nopipe"), 0); CHECK_EQ(etr_vkn_comp_stat("stale"), 0);
+    etr_vkn_ops_census(); etr_vkn_draw_census();
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+static void run_reuse0(void) {   // DM_VK_NATIVE_RECID=0: the old keying (cb alone); the compute guard sees the stale pipeline and binds again
+    setenv("DM_VK_NATIVE_RECID", "0", 1);
+    setup(NULL);
+    g_since = mk_seq; frame_reuse(0, 2); const VkCommandBuffer cb3 = g_cb5;
+    frame_reuse(1, 0);
+    g_since = mk_seq; frame_reuse(0, 2);
+    CHECK(g_cb5 == cb3);
+    CHECK_EQ(count_ops(cb3, MK_E_DISPATCH), 1); CHECK_EQ(pipe_binds(cb3, VK_PIPELINE_BIND_POINT_COMPUTE), 1);
+    CHECK_EQ(etr_vkn_ops_stat("rec_reuse"), 0); CHECK_EQ(etr_vkn_comp_stat("stale"), 1); CHECK_EQ(etr_vkn_comp_stat("nopipe"), 0);
+    etr_vkn_ops_census();
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
 }
 // ---- [хвосты 26.11] scheme "в": the flag writer variant; the draw-part probes; byte indices with restart ----
 enum { SURF = 0x80000 };
@@ -687,6 +747,10 @@ int main(void) {
     CHECK(run(run_park, "run_park", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     CHECK(run(run_copyfb, "run_copyfb", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     HAS("copied into the ring: index 1"); HAS("(lookup: no pool), game call site main+"); HAS("engine-own pool");
+    CHECK(run(run_reuse, "run_reuse", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);   // [С4/1 26.11] crash27
+    HAS("DM_VK_NATIVE_RECID=1 (a recording = command buffer + its serial"); HAS("binding tables reset on a reused command buffer (a new recording by its serial, DM_VK_NATIVE_RECID=1) 2");
+    CHECK(run(run_reuse0, "run_reuse0", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+    HAS("DM_VK_NATIVE_RECID=0 (a recording = its command buffer only"); HAS(RED "[vkn] comp: context 3: the cache said pipeline bound, but not in this recording");
     CHECK(run(run_oldoff, "run_oldoff", out, sizeof out) == 0); HAS("[vkn] old layers off (2.7): 7 switches forced: DM_GFX_NO_WARM=1 (was unset), DM_GFX_WARM_SHADERS=0 (was 1)");
     CHECK(run(run_oldoff_bisect, "run_oldoff_bisect", out, sizeof out) == 0); HAS("DM_VK_NATIVE_OLD_OFF=0");
     CHECK(run(run_oldoff_mode2, "run_oldoff_mode2", out, sizeof out) == 0); CHECK(!strstr(out, "old layers off"));

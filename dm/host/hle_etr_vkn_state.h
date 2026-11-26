@@ -37,6 +37,7 @@ typedef struct etr_vkn_state_bind {
 // VK_NULL_HANDLE = no pipeline (modules not made yet / build failed): the caller skips the draw (counted here).
 VkPipeline etr_vkn_state_draw(const void *ctx, int ctx_index, VkCommandBuffer cb, int prim, const etr_vkn_state_bind *b);
 void etr_vkn_state_set_program(int ctx_index, const void *nvn_program);   // nvnCommandBufferBindProgram (graphics stages)
+void etr_vkn_state_new_recording(int ctx_index);   // [С4/1 26.11] a new recording on the same VkCommandBuffer: bound pipeline / dynamic state gone
 // Dynamic state of a context (NVN values; emitted at the next draw, all of it again in a new command buffer).
 void etr_vkn_state_viewport(int ctx_index, float x, float y, float w, float h);
 void etr_vkn_state_scissor(int ctx_index, int x, int y, int w, int h);

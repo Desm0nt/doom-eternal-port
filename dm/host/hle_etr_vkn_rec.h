@@ -39,6 +39,13 @@ void etr_vkn_rec_scissor(etr_vkn_rec *r, int32_t x, int32_t y, int32_t w, int32_
 void etr_vkn_rec_targets(etr_vkn_rec *r, uint32_t n, const vkn_rp_att *color, const vkn_rp_att *depth);
 // Our image of an NVN texture (hle_etr_vkn_tex.c; NULL = none).
 struct vkn_img *etr_vkn_rec_texture(const void *nvn_texture);
+// [С4/1 26.11] The number of the current recording (unique per BeginRecording of any context, never 0 while recording; 0 = none).
+// The engine's ring of 2 hands a context the SAME VkCommandBuffer every other recording: a cache of "what is bound in this recording"
+// keyed by the VkCommandBuffer alone survives a reset of that buffer when the recordings between touched nothing of ours (the menus) and
+// skips vkCmdBindPipeline (crash27: vkCmdDispatch with no compute pipeline, Turnip tu_dispatch NULL+0x28). Such caches key on
+// (VkCommandBuffer, serial). DM_VK_NATIVE_RECID=0 (etr_vkn_rec_serial_keyed() == 0): the old keying, for a bisect only.
+uint64_t etr_vkn_rec_serial(etr_vkn_rec *r);
+int etr_vkn_rec_serial_keyed(void);
 
 // ---- inside route B (hle_etr_vkn.c, _frame.c, _pass.c) ----
 vkn_rp_rec *etr_vkn_rec_rp(etr_vkn_rec *r);

@@ -127,6 +127,8 @@ static _Atomic uint64_t c_draw, c_draw_ind, c_drop[DR_N], c_drop_told[DR_N], c_v
 static _Atomic uint64_t c_idx8, c_idx8_n, c_w_var, c_w_own, c_w_fail, c_pool3d;   // [хвосты 26.11]
 static _Atomic uint64_t c_progs, c_queued, c_qlost, c_ready, c_notgfx, c_gfailed, c_gwhy[16], c_spv_rw, c_build_ns, c_pm_full;
 static _Atomic uint64_t c_fit, c_fit_progs, c_parked, c_unparked;
+static _Atomic uint64_t c_rec_reuse;   // [С4/1 26.11] a new recording on the command buffer of the state's recording (reset by the serial)
+void etr_vkn_state_new_recording(int ctx_index) __attribute__((weak));   // hle_etr_vkn_state.c (2.2's bound pipeline / dynamic state)
 static _Atomic uint64_t c_ib_virt, c_ib_copy, c_ib_copy_b, c_vb_virt, c_vb_copy, c_vb_copy_b, c_vb_cut, c_ubo_virt, c_ubo_copy, c_ind_virt, c_drop_res[8];   // [2.13] buffers through a virtual pool / copied; drops by lookup result   // [2.13] pool arrays fitted to the heap / programs with one; programs parked for the heaps / built again
 
 // ---------------------------------------------------------------- device facts
@@ -526,6 +528,7 @@ typedef struct { uint64_t addr, size; VkBuffer buf; uint64_t off; uint8_t *cpu; 
 typedef struct { VkDescriptorType t; VkBuffer buf; uint64_t off, range; VkImageView view; VkSampler samp; VkImageLayout layout; uint32_t dyn; uint8_t dynamic; uint64_t gen; } rdesc;
 typedef struct dctx {
     VkCommandBuffer cb;                                 // the recording this state belongs to
+    uint64_t rid;                                       // [С4/1 26.11] + its serial (the ring of 2 gives cb back every other recording)
     etr_vkn_range vb[NVB]; uint8_t restart; uint32_t rindex;   // BindVertexBuffers, SetPrimitiveRestart (on, the engine's index)
     const struct gprog *opening;                        // [хвосты 26.11] the program of the draw whose etr_vkn_rec_inside_pass runs (pass names)
     ovl ov[OV_N]; uint32_t nov, ov_next; uint64_t ov_gen;   // UpdateUniformBuffer copies of this recording
@@ -553,7 +556,12 @@ static dctx *dc_of(void *nvn_cb, etr_vkn_rec **rp, int *ip, VkCommandBuffer *cbp
     const int i = etr_vkn_rec_ctx_index(r); if (i < 0 || i >= CTX_N) return NULL;
     const VkCommandBuffer cb = etr_vkn_rec_cb(r); if (!cb) return NULL;
     dctx *c = &g_dc[i];
-    if (c->cb != cb) dc_new_recording(c, cb);
+    const uint64_t rid = etr_vkn_ops_rec_serial(r);
+    if (c->cb != cb || (c->rid != rid && etr_vkn_ops_rec_keyed())) {   // [С4/1 26.11] crash27: a new recording, also on the same VkCommandBuffer
+        if (c->cb == cb) atomic_fetch_add_explicit(&c_rec_reuse, 1, RLX);
+        dc_new_recording(c, cb); c->rid = rid;
+        if (etr_vkn_state_new_recording) etr_vkn_state_new_recording(i);   // 2.2's bound pipeline / dynamic state of the old recording
+    }
     if (rp) *rp = r;
     if (ip) *ip = i;
     if (cbp) *cbp = cb;
@@ -889,7 +897,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     vkn_mprof_mark((uint32_t)i, VKN_MP_D_VBIB);
     // 3. the descriptors (no command recorded yet)
     const etr_vkn_ops_ctx *st0 = etr_vkn_ops_state(i);
-    const etr_vkn_ops_ctx *st = st0 && st0->cb == cb ? st0 : NULL;   // (a table of an earlier recording is not this one's: nothing bound yet)
+    const etr_vkn_ops_ctx *st = st0 && st0->cb == cb && (st0->rid == c->rid || !etr_vkn_ops_rec_keyed()) ? st0 : NULL;   // (a table of an earlier recording is not this one's: nothing bound yet; [С4/1] by the serial too)
     float vp[4]; int32_t sc[4]; const int ever = etr_vkn_state_dyn_get(i, vp, sc);
     VkDescriptorSet set = VK_NULL_HANDLE; uint32_t ndyn = 0, dyn[NDYN];
     const uint64_t gen = st ? st->gen : 0;
@@ -1166,7 +1174,8 @@ uint64_t etr_vkn_draw_stat(const char *n) {
         {"ib_virt", &c_ib_virt}, {"ib_copy", &c_ib_copy}, {"vb_virt", &c_vb_virt}, {"vb_copy", &c_vb_copy}, {"ubo_virt", &c_ubo_virt}, {"ubo_copy", &c_ubo_copy}, {"ind_virt", &c_ind_virt},
         {"drop_res_none", &c_drop_res[1]}, {"drop_res_wrapped", &c_drop_res[2]}, {"drop_res_split", &c_drop_res[4]}, {"drop_res_vphys", &c_drop_res[5]},
         {"fit", &c_fit}, {"fit_progs", &c_fit_progs}, {"parked", &c_parked}, {"unparked", &c_unparked}, {"gw_pools", &c_gwhy[GW_POOLS]}, {"gw_noheap", &c_gwhy[GW_NOHEAP]},   // [2.13]
-        {"idx8", &c_idx8}, {"idx8_n", &c_idx8_n}, {"w_var", &c_w_var}, {"w_own", &c_w_own}, {"w_fail", &c_w_fail}, {"pool3d", &c_pool3d}};   // [хвосты 26.11]
+        {"idx8", &c_idx8}, {"idx8_n", &c_idx8_n}, {"w_var", &c_w_var}, {"w_own", &c_w_own}, {"w_fail", &c_w_fail}, {"pool3d", &c_pool3d},   // [хвосты 26.11]
+        {"rec_reuse", &c_rec_reuse}};   // [С4/1 26.11]
     for (unsigned i = 0; i < sizeof t / sizeof *t; i++) if (!strcmp(t[i].n, n)) return atomic_load(t[i].c);
     return 0;
 }
@@ -1201,8 +1210,10 @@ void etr_vkn_draw_census(void) {
         (unsigned long long)atomic_load(&c_ubo_copy), (unsigned long long)atomic_load(&c_vb_cut), (unsigned long long)atomic_load(&c_vb_zero), (unsigned long long)atomic_load(&c_drop_res[1]), (unsigned long long)atomic_load(&c_drop_res[2]), (unsigned long long)atomic_load(&c_drop_res[3]),
         (unsigned long long)atomic_load(&c_drop_res[4]), (unsigned long long)atomic_load(&c_drop_res[5]), (unsigned long long)atomic_load(&c_drop_res[6]));
     LOG("[vkn] draw extras: byte-index draws widened %llu (%llu indices); \"в\" writer: variant draws %llu, own fragment stage (unknown) %llu, variant failed %llu; "
-        "programs with a 3D pool array on the texture heap %llu (DM_VK_NATIVE_POOL3D=%d)", (unsigned long long)atomic_load(&c_idx8), (unsigned long long)atomic_load(&c_idx8_n),
-        (unsigned long long)atomic_load(&c_w_var), (unsigned long long)atomic_load(&c_w_own), (unsigned long long)atomic_load(&c_w_fail), (unsigned long long)atomic_load(&c_pool3d), g_pool3d);
+        "programs with a 3D pool array on the texture heap %llu (DM_VK_NATIVE_POOL3D=%d); [С4/1] new recordings on a reused command buffer %llu (DM_VK_NATIVE_RECID=%d)",
+        (unsigned long long)atomic_load(&c_idx8), (unsigned long long)atomic_load(&c_idx8_n),
+        (unsigned long long)atomic_load(&c_w_var), (unsigned long long)atomic_load(&c_w_own), (unsigned long long)atomic_load(&c_w_fail), (unsigned long long)atomic_load(&c_pool3d), g_pool3d,
+        (unsigned long long)atomic_load(&c_rec_reuse), etr_vkn_ops_rec_keyed());
     char sp[400] = "the SPIR-V door absent";
     if (etr_vkn_spv_report) etr_vkn_spv_report(sp, sizeof sp);
     uint64_t fl = 0; for (int w = 1; w < GW_N; w++) if (w != GW_NOHEAP) fl += atomic_load(&c_gwhy[w]);   // [2.13] (parked programs are not failed)

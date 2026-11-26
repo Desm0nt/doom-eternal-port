@@ -59,7 +59,13 @@ typedef struct etr_vkn_ops_ctx {
     const void *cs_prog;                         // the last compute program
     VkCommandBuffer cb;                          // the recording the bindings belong to
     uint64_t gen;                                // bumped on every binding change (2.3's caches)
+    uint64_t rid;                                // [С4/1 26.11] its serial (etr_vkn_ops_rec_serial; 0 = unknown): cb + rid = the recording
 } etr_vkn_ops_ctx;
+// [С4/1 26.11] crash27: the recording's serial of package 2.1 (hle_etr_vkn_rec.h etr_vkn_rec_serial; 0 without it) and whether the
+// per-recording caches key on it (DM_VK_NATIVE_RECID, default 1). Caches of what is bound in a recording (this package's g_ctx / comp
+// state, 2.3's draw state, 2.2's bound pipeline) are "the same recording" only when both the VkCommandBuffer and this serial match.
+uint64_t etr_vkn_ops_rec_serial(etr_vkn_rec *r);
+int etr_vkn_ops_rec_keyed(void);
 const etr_vkn_ops_ctx *etr_vkn_ops_state(int ctx);
 void etr_vkn_ops_ubo_set(int ctx, int stage, int first, int n, const etr_vkn_range *r);
 // [2.3 / 2.2] The support block of the translated shaders (1392 bytes: 1 / viewport size, viewport size, 73 render scales of 1.0)

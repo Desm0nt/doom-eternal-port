@@ -70,7 +70,7 @@ static reg *find(const char *name) { for (int i = 0; i < g_nreg; i++) if (!strcm
 static char g_dir[256];
 const char *dm_vk_shader_directory(void) { return g_dir; }
 // recorder (package 2.1's interface)
-struct etr_vkn_rec { VkCommandBuffer cb; int ctx, in_pass, outs; };
+struct etr_vkn_rec { VkCommandBuffer cb; int ctx, in_pass, outs; uint64_t serial; };   // [С4/1] serial: etr_vkn_rec_serial
 static struct etr_vkn_rec g_rec[2]; static uint8_t g_nvncb[2][64];
 static VkRenderPass g_rp; static VkFramebuffer g_fb; static VkCommandPool g_cpool;
 etr_vkn_rec *etr_vkn_rec_cur(void *c) { for (int i = 0; i < 2; i++) if (c == g_nvncb[i]) return g_rec[i].cb ? &g_rec[i] : NULL; return NULL; }
@@ -78,6 +78,7 @@ VkCommandBuffer etr_vkn_rec_cb(etr_vkn_rec *r) { return r->cb; }
 void etr_vkn_rec_outside_pass(etr_vkn_rec *r) { if (r->in_pass) { vkCmdEndRenderPass(r->cb); r->in_pass = 0; } r->outs++; }
 int etr_vkn_rec_inside_pass(etr_vkn_rec *r) { (void)r; return -1; }
 int etr_vkn_rec_ctx_index(etr_vkn_rec *r) { return r->ctx; }
+uint64_t etr_vkn_rec_serial(etr_vkn_rec *r) { return r->serial; }   // [С4/1 26.11] (0 = unknown: the command buffer alone, as before)
 static void begin_pass(etr_vkn_rec *r) {
     const VkRenderPassBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = g_rp, .framebuffer = g_fb, .renderArea = {{0, 0}, {64, 64}}};
     vkCmdBeginRenderPass(r->cb, &bi, VK_SUBPASS_CONTENTS_INLINE); r->in_pass = 1;
@@ -298,7 +299,7 @@ static void test_native(void) {
     CHECK_EQ(etr_vkn_comp_stat("moved"), 2);
     CHECK(etr_vkn_comp_of(g_prog[0]) && etr_vkn_comp_of(g_prog[2]) && !etr_vkn_comp_of(gfx));
     // context 2 records, a render pass open
-    g_rec[0] = (struct etr_vkn_rec){new_cb(), 2, 0, 0}; g_rec[1] = (struct etr_vkn_rec){new_cb(), 8, 0, 0};
+    g_rec[0] = (struct etr_vkn_rec){new_cb(), 2, 0, 0, 0}; g_rec[1] = (struct etr_vkn_rec){new_cb(), 8, 0, 0, 0};
     VkCommandBuffer cb = g_rec[0].cb; void *c = g_nvncb[0];
     g_since = mk_seq;
     images_to_layouts(cb);
@@ -411,6 +412,14 @@ static void test_native(void) {
     CHECK(etr_vkn_ops_state(2)->ub[5][0].addr == 0 && etr_vkn_ops_state(2)->cb == cb);
     CHECK_EQ(count_ops(cb, MK_E_BIND_PIPE), 1); CHECK_EQ(count_ops(cb, MK_E_DISPATCH), 1);
     submit(cb); CHECK_EQ(mk_val_errors, ve0);
+    // [С4/1 26.11] crash27: the SAME VkCommandBuffer recorded again (the engine's ring of 2), a new serial: the table and the pipeline again
+    { const VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; vkResetCommandBuffer(cb, 0); vkBeginCommandBuffer(cb, &bi); }
+    g_rec[0].serial++; g_since = mk_seq; images_to_layouts(cb);
+    NAT("nvnCommandBufferBindProgram", f_prog)(c, g_prog[0], NVN_SHADER_STAGE_COMPUTE_BIT);
+    NAT("nvnCommandBufferDispatchCompute", f_disp)(c, 1, 1, 1);
+    CHECK_EQ(count_ops(cb, MK_E_BIND_PIPE), 1); CHECK_EQ(count_ops(cb, MK_E_BIND_SETS), 1); CHECK_EQ(count_ops(cb, MK_E_DISPATCH), 1);
+    CHECK_EQ(etr_vkn_ops_stat("rec_reuse"), 1); CHECK(etr_vkn_ops_state(2)->rid == g_rec[0].serial);
+    submit(cb); CHECK_EQ(mk_val_errors, ve0);
     // no recorder (another command buffer): nothing, counted
     uint8_t other[64]; NAT("nvnCommandBufferBarrier", f_bar)(other, 0x31); CHECK_EQ(etr_vkn_ops_stat("Barrier.norec"), 1);
     // the census lines
@@ -443,7 +452,7 @@ static void test_bar(int level) {
     etr_vkn_ops_install(NULL, 0); CHECK_EQ(etr_vkn_ops_barrier_level(), level);
     { int nat = 0; for (int i = 0; i < g_nreg; i++) nat += g_reg[i].fn != NULL; CHECK_EQ(nat, 13); CHECK(!find("nvnCommandBufferReportCounter") && !find("nvnCommandBufferWaitEvent")); }   // visibility on the old HLE by default
     set_shaders(0, 1); etr_vkn_comp_drain();
-    g_rec[0] = (struct etr_vkn_rec){new_cb(), 0, 0, 0}; VkCommandBuffer cb = g_rec[0].cb; void *c = g_nvncb[0]; g_since = mk_seq;
+    g_rec[0] = (struct etr_vkn_rec){new_cb(), 0, 0, 0, 0}; VkCommandBuffer cb = g_rec[0].cb; void *c = g_nvncb[0]; g_since = mk_seq;
     images_to_layouts(cb);
     ubo_words(0x1000, A(0x8000), 0x100); const NVNbufferRange ub = {A(0x1000), 0x400};
     NAT("nvnCommandBufferBindProgram", f_prog)(c, g_prog[0], NVN_SHADER_STAGE_COMPUTE_BIT); NAT("nvnCommandBufferBindUniformBuffers", f_ubos)(c, 5, 0, 1, &ub);

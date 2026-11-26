@@ -122,17 +122,27 @@ static void dev_init(void) {
     vkn_sync_init(b2, d && d->feat.geometryShader, d && d->feat.tessellationShader);
     LOG("[vkn] ops: barriers through %s (DM_VK_NATIVE_BARRIER=%d)", b2 ? "vkCmdPipelineBarrier2 (synchronization2 enabled)" : "vkCmdPipelineBarrier (Vulkan 1.0 form)", g_bar);
 }
+// [С4/1 26.11] the recording's serial (package 2.1; weak: host tests with a stub recorder have none -> 0, the command buffer alone)
+uint64_t etr_vkn_rec_serial(etr_vkn_rec *r) __attribute__((weak));
+int etr_vkn_rec_serial_keyed(void) __attribute__((weak));
+uint64_t etr_vkn_ops_rec_serial(etr_vkn_rec *r) { return etr_vkn_rec_serial ? etr_vkn_rec_serial(r) : 0; }
+int etr_vkn_ops_rec_keyed(void) { return etr_vkn_rec_serial_keyed ? etr_vkn_rec_serial_keyed() : 1; }
+static _Atomic uint64_t c_rec_reuse;   // [С4/1] a recording on the command buffer of the table's recording (the ring gave it back): reset by the serial
 static etr_vkn_ops_ctx *state_of(etr_vkn_rec *r, int *ci, VkCommandBuffer *cbp) {
     pthread_once(&g_dev_once, dev_init);
     const int i = etr_vkn_rec_ctx_index(r);
     if (i < 0 || i >= ETR_OPS_CTX) return NULL;
     const VkCommandBuffer cb = etr_vkn_rec_cb(r);
+    const uint64_t rid = etr_vkn_ops_rec_serial(r);
     etr_vkn_ops_ctx *s = &g_ctx[i];
-    if (s->cb != cb) {
+    const int reused = s->cb == cb && s->rid != rid && etr_vkn_ops_rec_keyed();   // (crash27: the same VkCommandBuffer, a new recording)
+    if (s->cb != cb || reused) {
+        if (reused) atomic_fetch_add_explicit(&c_rec_reuse, 1, RLX);
         const uint64_t gen = s->gen + 1;
-        memset(s, 0, sizeof *s); s->cb = cb; s->gen = gen;
+        memset(s, 0, sizeof *s); s->cb = cb; s->gen = gen; s->rid = rid;
         etr_vkn_comp_new_recording(i);
     }
+    s->rid = rid;   // (DM_VK_NATIVE_RECID=0: not a key, still the compute guard's truth)
     *ci = i; if (cbp) *cbp = cb;
     return s;
 }
@@ -450,7 +460,7 @@ uint64_t etr_vkn_ops_stat(const char *n) {
         if (!strncmp(n, k_ename[k], l) && n[l] == '.') return !strcmp(n + l, ".calls") ? atomic_load(&c_call[k]) : !strcmp(n + l, ".fails") ? atomic_load(&c_fail[k]) : atomic_load(&c_norec[k]);
     }
     static const struct { const char *n; _Atomic uint64_t *c; } t[] = {{"bar_none", &c_bar_none}, {"bar_frag", &c_bar_frag}, {"bar_full_disp", &c_bar_full_disp}, {"disp_zero", &c_disp_zero},
-        {"unmapped", &c_unmapped}, {"eof", &c_eof}};
+        {"unmapped", &c_unmapped}, {"eof", &c_eof}, {"rec_reuse", &c_rec_reuse}};
     for (unsigned i = 0; i < sizeof t / sizeof *t; i++) if (!strcmp(t[i].n, n)) return atomic_load(t[i].c);
     return 0;
 }
@@ -502,10 +512,12 @@ void etr_vkn_ops_census(void) {
         for (int i = 0; i < BH && o < (int)sizeof b - 40; i++) { const uint32_t v = atomic_load(&g_bh_bits[i]); if (v) o += snprintf(b + o, sizeof b - (size_t)o, "%s%#x %llu", o ? ", " : "", v & 0x7fffffffu, (unsigned long long)atomic_load(&g_bh_n[i])); }
         vkn_sync_stats s; vkn_sync_stats_get(&s);
         LOG("[vkn] ops barriers by NVN bits: %s%s; recorded %llu (sync2 %llu, 1.0 form %llu), nothing to record %llu, fragment order only %llu, full before a dispatch %llu; "
-            "empty dispatches %llu; unmapped addresses %llu; end-of-frame host barriers %llu; program bound for compute and graphics at once %llu",
+            "empty dispatches %llu; unmapped addresses %llu; end-of-frame host barriers %llu; program bound for compute and graphics at once %llu; "
+            "[С4/1] binding tables reset on a reused command buffer (a new recording by its serial, DM_VK_NATIVE_RECID=%d) %llu",
             o ? b : "none", atomic_load(&c_bh_lost) ? " (more values not kept)" : "", (unsigned long long)s.deps, (unsigned long long)s.deps2, (unsigned long long)s.deps1,
             (unsigned long long)atomic_load(&c_bar_none), (unsigned long long)atomic_load(&c_bar_frag), (unsigned long long)atomic_load(&c_bar_full_disp), (unsigned long long)atomic_load(&c_disp_zero),
-            (unsigned long long)atomic_load(&c_unmapped), (unsigned long long)atomic_load(&c_eof), (unsigned long long)atomic_load(&c_prog_both));
+            (unsigned long long)atomic_load(&c_unmapped), (unsigned long long)atomic_load(&c_eof), (unsigned long long)atomic_load(&c_prog_both), etr_vkn_ops_rec_keyed(),
+            (unsigned long long)atomic_load(&c_rec_reuse));
         LOG("[vkn] ops copies [2.13]: CopyBufferToBuffer / ClearBuffer over several pieces (virtual pools) %llu; copies dropped for a side without a buffer %llu (see the pools [2.13] line); "
             "overlapping regions %llu", (unsigned long long)atomic_load(&c_split), (unsigned long long)atomic_load(&c_copy_nobuf), (unsigned long long)atomic_load(&c_copy_overlap));
     }

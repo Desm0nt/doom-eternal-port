@@ -81,7 +81,10 @@ struct etr_vkn_rec {
     NVNcommandHandle handle;            // the HLE handle of the last ended recording (the submit names it)
     sync_t *fs[FS_MAX]; uint32_t nfs;   // CommandBufferFenceSync of this recording: fenced with its serial at the queue
     sync_t *pm[FS_MAX]; uint32_t npm;   // [2.13] the ones fenced inside a render pass: marked at the end of the buffer
+    uint64_t serial;                    // [С4/1 26.11] this recording's number (etr_vkn_rec_serial): the ring of 2 gives cb back every other one
 };
+static _Atomic uint64_t g_rec_serial;   // [С4/1] numbers of the recordings of all contexts (the first is 1)
+static int g_recid = 1;                 // [С4/1] DM_VK_NATIVE_RECID: 1 = the caches of "what is bound in this recording" key on the serial too
 static etr_vkn_rec g_rec[CTX_N];
 static int g_on, g_submit = 1, g_gate_ms = 50, g_fmark = 1, g_prest = 1;   // [2.13] g_fmark: DM_VK_NATIVE_FENCEMARK, g_prest: DM_VK_NATIVE_PRESENT_REST
 static const uint8_t *g_base; static uint64_t g_size;
@@ -164,6 +167,8 @@ etr_vkn_rec *etr_vkn_rec_cur(void *nvn_cmdbuf) {
 }
 etr_vkn_rec *etr_vkn_rec_of(int i) { return g_on && i >= 0 && i < CTX_N ? &g_rec[i] : NULL; }
 VkCommandBuffer etr_vkn_rec_cb(etr_vkn_rec *r) { return r && r->rec ? r->cb : VK_NULL_HANDLE; }
+uint64_t etr_vkn_rec_serial(etr_vkn_rec *r) { return r && r->rec ? r->serial : 0; }   // [С4/1 26.11]
+int etr_vkn_rec_serial_keyed(void) { return g_recid; }
 int etr_vkn_rec_ctx_index(etr_vkn_rec *r) { return r ? r->ctx : -1; }
 vkn_rp_rec *etr_vkn_rec_rp(etr_vkn_rec *r) { return r ? r->rp : NULL; }
 struct vkn_img *etr_vkn_rec_texture(const void *nvn_texture) { return etr_vkn_tex_img(nvn_texture); }
@@ -188,6 +193,7 @@ static void n_begin(NVNcommandBuffer *c) {
     const VkCommandBuffer cb = vkn_mtf_begin((uint32_t)r->ctx, slot);
     r->slot = slot; r->nfs = 0; r->npm = 0;
     if (!cb) { atomic_fetch_add_explicit(&c_begin_fail, 1, RLX); return; }
+    r->serial = atomic_fetch_add_explicit(&g_rec_serial, 1, RLX) + 1;   // [С4/1 26.11] (before rec: readers see it with the recording)
     r->cb = cb; vkn_rp_rec_begin(r->rp, cb, slot); r->rec = 1;
     vkn_mprof_rec_begin((uint32_t)r->ctx, slot, cb, atomic_load_explicit(&g_frames, RLX));   // [2.8]
     if (etr_vkn_vis_rec_begin) etr_vkn_vis_rec_begin(r, cb, slot);   // [2.6] the slot's query pools reset (nothing recorded before)
@@ -313,6 +319,7 @@ int etr_vkn_frame_install(const void *main_base, uint64_t main_size) {
     if (g_submit < 0) { LOG(RED "[vkn] DM_VK_NATIVE_SUBMIT=%s: not 0 / 1, using 1", e); g_submit = 1; }
     g_gate_ms = env_int("DM_VK_NATIVE_GATE_MS", 50); if (g_gate_ms <= 0) g_gate_ms = 50;
     g_fmark = env_int("DM_VK_NATIVE_FENCEMARK", 1) != 0; g_prest = env_int("DM_VK_NATIVE_PRESENT_REST", 1) != 0;   // [2.13]
+    g_recid = env_int("DM_VK_NATIVE_RECID", 1) != 0;   // [С4/1 26.11]
     const vkn_mtf_cfg cfg = {.nctx = CTX_N, .submit = g_submit ? VKN_MTF_SUBMIT_ONE : VKN_MTF_SUBMIT_EACH, .gate_ms = (uint32_t)g_gate_ms, .present_rest = g_prest};
     if (vkn_mtf_init(&cfg)) return -1;
     for (int i = 0; i < CTX_N; i++) { g_rec[i].ctx = i; g_rec[i].rp = vkn_rp_rec_new((uint32_t)i); if (!g_rec[i].rp) { LOG(RED "[vkn] frame: out of memory"); return -1; } }
@@ -326,10 +333,12 @@ int etr_vkn_frame_install(const void *main_base, uint64_t main_size) {
     bad |= etr_vkn_alongside("nvnEventSignal", (void *)w_signal, (void **)&o_signal) != 0;
     g_on = 1;
     LOG("%s[vkn] frame (package 2.1): %u native entries (begin / end / submit / fences / flush / waits / event wait / acquire / present) + EventSignal alongside; "
-        "DM_VK_NATIVE_SUBMIT=%d (%s), DM_VK_NATIVE_GATE_MS=%d; [2.13] DM_VK_NATIVE_FENCEMARK=%d (%s), DM_VK_NATIVE_PRESENT_REST=%d (%s)", bad ? RED : "", (unsigned)(sizeof k_nat / sizeof k_nat[0]), g_submit,
+        "DM_VK_NATIVE_SUBMIT=%d (%s), DM_VK_NATIVE_GATE_MS=%d; [2.13] DM_VK_NATIVE_FENCEMARK=%d (%s), DM_VK_NATIVE_PRESENT_REST=%d (%s); "
+        "[С4/1] DM_VK_NATIVE_RECID=%d (%s)", bad ? RED : "", (unsigned)(sizeof k_nat / sizeof k_nat[0]), g_submit,
         g_submit ? "one vkQueueSubmit of the 13 context buffers at the engine's QueueFlush" : "one vkQueueSubmit per buffer, as the game", g_gate_ms,
         g_fmark, g_fmark ? "CommandBufferFenceSync signals where it stands in the buffer: a VkEvent" : "at the end of its submit", g_prest,
-        g_prest ? "the presenter takes the image from its resting layout, no submit of ours" : "a transition submit a present");
+        g_prest ? "the presenter takes the image from its resting layout, no submit of ours" : "a transition submit a present",
+        g_recid, g_recid ? "a recording = command buffer + its serial: bindings bound again in every recording" : "a recording = its command buffer only (the 26.11 crash; the compute guard rebinds)");
     return bad ? -1 : 0;
 }
 

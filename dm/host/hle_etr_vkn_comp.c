@@ -436,14 +436,21 @@ static uint8_t w_pset(void *p, int n, const NVNshaderData *sd) {
 // ---------------------------------------------------------------- the per-context dispatch state
 typedef struct { uint64_t k1, k2; VkDescriptorSet set; } scache;
 enum { SC_BITS = 12, SC_N = 1 << SC_BITS, DP_MAX = 48, DP_SETS = 256 };
+// [С4/1 26.11] crash27: "the same recording" = the same VkCommandBuffer AND the same recording serial (rid). The engine's ring of 2 gives a
+// context the same VkCommandBuffer every other recording; after an odd number of recordings without a dispatch (the menus) the cache
+// keyed by cb alone still said "pipeline P / set S bound" in a buffer that had been reset: no vkCmdBindPipeline, vkCmdDispatch with no
+// compute pipeline -> Turnip tu_dispatch reads shader->variant of a NULL shader (SIGSEGV addr 0x28). pipe_cb / pipe_rid: where our
+// pipeline was really bound - the guard rebinds everything when the cache claims a pipeline this recording never got.
 typedef struct {
-    VkCommandBuffer cb; VkPipeline pipe; VkPipelineLayout pl; VkDescriptorSet set; uint32_t dyn[NB], ndyn; int heaps;
+    VkCommandBuffer cb; uint64_t rid; VkPipeline pipe; VkPipelineLayout pl; VkDescriptorSet set; uint32_t dyn[NB], ndyn; int heaps;
+    VkCommandBuffer pipe_cb; uint64_t pipe_rid;
     scache *sc; uint32_t nsc; VkDescriptorPool dp[DP_MAX]; uint32_t ndp;
 } cctx;
 static cctx g_cc[ETR_OPS_CTX];
+static _Atomic uint64_t c_rec_reuse, c_stale, c_nopipe;   // [С4/1] reused buffer seen by the serial; guard: stale cache rebound; no pipeline: dropped
 void etr_vkn_comp_new_recording(int ctx) {
     if (ctx < 0 || ctx >= ETR_OPS_CTX) return;
-    cctx *c = &g_cc[ctx]; c->cb = VK_NULL_HANDLE; c->pipe = VK_NULL_HANDLE; c->pl = VK_NULL_HANDLE; c->set = VK_NULL_HANDLE; c->ndyn = 0; c->heaps = 0;
+    cctx *c = &g_cc[ctx]; c->cb = VK_NULL_HANDLE; c->rid = 0; c->pipe = VK_NULL_HANDLE; c->pl = VK_NULL_HANDLE; c->set = VK_NULL_HANDLE; c->ndyn = 0; c->heaps = 0;
 }
 static void pool_destroy(void *p) { const vkn_dev *d = vkn_device(); if (d) vkDestroyDescriptorPool(d->dev, (VkDescriptorPool)(uintptr_t)p, NULL); }
 static void new_generation(cctx *c) {
@@ -659,7 +666,21 @@ int etr_vkn_comp_dispatch(VkCommandBuffer cb, int ctx, const etr_vkn_ops_ctx *st
     else { const int s = wait_ready(e); r = s == ST_READY ? ETR_CD_OK : s == ST_QUEUED ? ETR_CD_PENDING : ETR_CD_FAILED; }
     if (r || !cb || ctx < 0 || ctx >= ETR_OPS_CTX) { atomic_fetch_add_explicit(&c_disp_fail[r ? r : ETR_CD_SET], 1, RLX); return r ? r : ETR_CD_SET; }
     cctx *c = &g_cc[ctx];
-    if (c->cb != cb) { etr_vkn_comp_new_recording(ctx); c->cb = cb; }
+    const uint64_t rid = st ? st->rid : 0;
+    if (c->cb != cb || (etr_vkn_ops_rec_keyed() && c->rid != rid)) {   // [С4/1 26.11] a new recording, also on the same VkCommandBuffer
+        if (c->cb == cb) atomic_fetch_add_explicit(&c_rec_reuse, 1, RLX);
+        etr_vkn_comp_new_recording(ctx); c->cb = cb; c->rid = rid;
+    }
+    if (!e->pipe || !e->pl) {   // [С4/1] never a dispatch without a pipeline of ours (the driver dereferences the bound shader)
+        if (!atomic_fetch_add_explicit(&c_nopipe, 1, RLX)) LOG(RED "[vkn] comp: a dispatch of bundle %016llx without a pipeline / layout: dropped (counted in the comp dispatches line)", (unsigned long long)e->key);
+        atomic_fetch_add_explicit(&c_disp_fail[ETR_CD_SET], 1, RLX); return ETR_CD_SET;
+    }
+    if (c->pipe && (c->pipe_cb != cb || c->pipe_rid != rid)) {   // [С4/1] the guard: the cache names a pipeline this recording never bound
+        if (!atomic_fetch_add_explicit(&c_stale, 1, RLX))
+            LOG(RED "[vkn] comp: context %d: the cache said pipeline bound, but not in this recording (command buffer reused by the ring, DM_VK_NATIVE_RECID=%d): "
+                "pipeline / sets bound again (crash27 guard; counted in the comp dispatches line)", ctx, etr_vkn_ops_rec_keyed());
+        etr_vkn_comp_new_recording(ctx); c->cb = cb; c->rid = rid;
+    }
     static __thread resolved rs;
     r = resolve(e, st, &rs, 0);
     const VkDescriptorSet set = r ? VK_NULL_HANDLE : set_for(c, e, &rs);
@@ -673,7 +694,7 @@ int etr_vkn_comp_dispatch(VkCommandBuffer cb, int ctx, const etr_vkn_ops_ctx *st
         for (uint32_t i = 0; i < rs.nsh; i++) { const VkBufferCopy bc = {rs.sh[i].soff, rs.sh[i].blk.off, rs.sh[i].n}; vkCmdCopyBuffer(cb, rs.sh[i].src, rs.sh[i].blk.buf, 1, &bc); }
         shadow_dep(cb, 0);
     }
-    if (c->pipe != e->pipe) { vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, e->pipe); c->pipe = e->pipe; atomic_fetch_add_explicit(&c_pipe_bind, 1, RLX); }
+    if (c->pipe != e->pipe) { vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, e->pipe); c->pipe = e->pipe; c->pipe_cb = cb; c->pipe_rid = rid; atomic_fetch_add_explicit(&c_pipe_bind, 1, RLX); }
     uint32_t dyn[NB], nd = 0;
     for (uint32_t i = 0; i < rs.nd; i++) if (rs.d[i].dynamic) dyn[nd++] = rs.d[i].dyn;   // (binding order = the set layout's dynamic order: bindings ascend in the bundles)
     if (c->set != set || c->pl != e->pl || c->ndyn != nd || memcmp(c->dyn, dyn, sizeof *dyn * nd)) {
@@ -806,8 +827,9 @@ void etr_vkn_comp_census(void) {
     uint64_t df = 0, vf = 0; for (int i = 1; i < ETR_CD_N; i++) { df += atomic_load(&c_disp_fail[i]); vf += atomic_load(&c_verify_fail[i]); }
     LOG("%s[vkn] comp dispatches: recorded %llu (indirect %llu), dropped %llu (no program %llu, pending %llu, failed program %llu, UBO %llu, SSBO %llu, set %llu); verified (mode 2) %llu, would drop %llu "
         "(no program %llu, pending %llu, failed %llu, UBO %llu, SSBO %llu, set %llu); sets new %llu / reused %llu, generations %llu, set binds %llu, pipeline binds %llu; shadows %llu; "
-        "placeholders: texture %llu, image %llu, sampler %llu; zero UBO %llu, zero SSBO %llu; SSBO from UBO: none %llu, lighting ABI %llu, word+2 %llu, pool rest %llu; driver0 blocks %llu; UBO cut to the limit %llu",
-        df || vf ? RED : "", (unsigned long long)atomic_load(&c_disp), (unsigned long long)atomic_load(&c_disp_ind), (unsigned long long)df,
+        "placeholders: texture %llu, image %llu, sampler %llu; zero UBO %llu, zero SSBO %llu; SSBO from UBO: none %llu, lighting ABI %llu, word+2 %llu, pool rest %llu; driver0 blocks %llu; UBO cut to the limit %llu; "
+        "[С4/1] new recordings on a reused command buffer %llu (DM_VK_NATIVE_RECID=%d), guard: stale pipeline rebound %llu, no pipeline dropped %llu",
+        df || vf || atomic_load(&c_stale) || atomic_load(&c_nopipe) ? RED : "", (unsigned long long)atomic_load(&c_disp), (unsigned long long)atomic_load(&c_disp_ind), (unsigned long long)df,
         (unsigned long long)atomic_load(&c_disp_fail[ETR_CD_NOPROG]), (unsigned long long)atomic_load(&c_disp_fail[ETR_CD_PENDING]), (unsigned long long)atomic_load(&c_disp_fail[ETR_CD_FAILED]),
         (unsigned long long)atomic_load(&c_disp_fail[ETR_CD_UBO]), (unsigned long long)atomic_load(&c_disp_fail[ETR_CD_SSBO]), (unsigned long long)atomic_load(&c_disp_fail[ETR_CD_SET]),
         (unsigned long long)atomic_load(&c_verify), (unsigned long long)vf, (unsigned long long)atomic_load(&c_verify_fail[ETR_CD_NOPROG]),
@@ -816,7 +838,8 @@ void etr_vkn_comp_census(void) {
         (unsigned long long)atomic_load(&c_set_hit), (unsigned long long)atomic_load(&c_set_gen), (unsigned long long)atomic_load(&c_set_bind), (unsigned long long)atomic_load(&c_pipe_bind),
         (unsigned long long)atomic_load(&c_shadow), (unsigned long long)atomic_load(&c_ph_tex), (unsigned long long)atomic_load(&c_ph_img), (unsigned long long)atomic_load(&c_ph_samp),
         (unsigned long long)atomic_load(&c_zero_ubo), (unsigned long long)atomic_load(&c_zero_ssbo), (unsigned long long)atomic_load(&c_ssbo_how[0]), (unsigned long long)atomic_load(&c_ssbo_how[1]),
-        (unsigned long long)atomic_load(&c_ssbo_how[2]), (unsigned long long)atomic_load(&c_ssbo_how[3]), (unsigned long long)atomic_load(&c_drv0), (unsigned long long)atomic_load(&c_ubo_cut));
+        (unsigned long long)atomic_load(&c_ssbo_how[2]), (unsigned long long)atomic_load(&c_ssbo_how[3]), (unsigned long long)atomic_load(&c_drv0), (unsigned long long)atomic_load(&c_ubo_cut),
+        (unsigned long long)atomic_load(&c_rec_reuse), etr_vkn_ops_rec_keyed(), (unsigned long long)atomic_load(&c_stale), (unsigned long long)atomic_load(&c_nopipe));
 }
 // host tests: a counter by name (0 = unknown name)
 uint64_t etr_vkn_comp_stat(const char *n);
@@ -829,7 +852,8 @@ uint64_t etr_vkn_comp_stat(const char *n) {
         {"fail_noprog", &c_disp_fail[ETR_CD_NOPROG]}, {"fail_failed", &c_disp_fail[ETR_CD_FAILED]}, {"fail_ubo", &c_disp_fail[ETR_CD_UBO]}, {"fail_ssbo", &c_disp_fail[ETR_CD_SSBO]},
         {"fail_set", &c_disp_fail[ETR_CD_SET]}, {"vfail_noprog", &c_verify_fail[ETR_CD_NOPROG]}, {"vfail_failed", &c_verify_fail[ETR_CD_FAILED]},
         {"bad_source", &c_failed[W_SOURCE]}, {"bad_pools", &c_failed[W_POOLS]}, {"bad_missing", &c_failed[W_MISSING]},
-        {"fit", &c_fit}, {"fit_progs", &c_fit_progs}, {"parked", &c_parked}, {"unparked", &c_unparked}};   // [2.13]
+        {"fit", &c_fit}, {"fit_progs", &c_fit_progs}, {"parked", &c_parked}, {"unparked", &c_unparked},   // [2.13]
+        {"rec_reuse", &c_rec_reuse}, {"stale", &c_stale}, {"nopipe", &c_nopipe}};   // [С4/1 26.11]
     for (unsigned i = 0; i < sizeof t / sizeof *t; i++) if (!strcmp(t[i].n, n)) return atomic_load(t[i].c);
     return 0;
 }
