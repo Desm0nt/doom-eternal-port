@@ -23,7 +23,10 @@
 //      the support block per viewport size (1), c1 (4), the driver block (5); the set is cached per context by content;
 //   3. the 16-byte block per draw (UpdateUniformBuffer into vertex block 8): NVN orders it with the GPU, so the bytes go into a ring of
 //      the context (a copy of the block with the update applied) and every binding of that address reads the copy (plan 3.3 p.4,
-//      stage 2; stage 3 makes it a push constant);
+//      stage 2; stage 3 makes it a push constant); [3.7 26.11] DM_VK_NATIVE_PC16=1 (default): the programs' block 8 is rewritten to
+//      push constants at load (hle_etr_vkn_pc16.c: row 0 from them, other rows from the block = the game's memory itself), the draw
+//      pushes 32 bytes (VS 0..15, FS 16..31) and the update keeps its 16 bytes without a copy - a copy is made only for a reader the
+//      rewrite left (lazily, at its draw); every graphics layout carries the same range; =2 draws the ring and compares; 0 = the ring;
 //   4. the pass (etr_vkn_rec_inside_pass, package 2.4), the pipeline (etr_vkn_state_draw, package 2.2: key from the engine's cache, our
 //      modules and layout), the heap sets once per command buffer, the program set, vertex buffers = pool buffer + offset (binding 15:
 //      zeros for the inputs the layout lacks), the index buffer;
@@ -91,6 +94,7 @@
 #include "hle_etr_vkn_view.h"    // [С4/1 fast28] storage views by the SPIR-V declaration, shapes
 #include "hle_etr_vkn_fault.h"   // [С4/1 fast28] crumbs, the zero sink, GPU-written marks
 #include "hle_etr_vkn_stack.h"   // [2.13] etr_vkn_caller (the first red line of a drop names the game's call site)
+#include "hle_etr_vkn_pc16.h"    // [3.7] the 16 bytes per draw as push constants (the SPIR-V rewrite)
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -128,6 +132,7 @@ typedef struct { uint32_t binding, type, count, bytes, source, slot, sampler_slo
 typedef struct { uint32_t magic, version, stage, binding_count, input_count, c1_bytes, spirv_bytes, reserved; } xhdr;   // xbg_shader_header
 
 static int g_on, g_cost = 0x3f, g_pool3d = 1, g_poolfit = 1;   // [2.13] g_poolfit: DM_VK_NATIVE_POOLFIT
+static int g_pc16 = 1, g_pc_ok = 1;   // [3.7] DM_VK_NATIVE_PC16 (1 push constants, 2 verify, 0 ring); g_pc_ok: maxPushConstantsSize >= 32
 static const uint8_t *g_base;
 int etr_vkn_draw_cost(void) { return g_cost; }
 
@@ -143,6 +148,11 @@ static _Atomic uint64_t c_idx8, c_idx8_n, c_w_var, c_w_own, c_w_fail, c_pool3d; 
 static _Atomic uint64_t c_progs, c_queued, c_qlost, c_ready, c_notgfx, c_gfailed, c_gwhy[16], c_spv_rw, c_build_ns, c_pm_full;
 static _Atomic uint64_t c_fit, c_fit_progs, c_parked, c_unparked;
 static _Atomic uint64_t c_rec_reuse;   // [С4/1 26.11] a new recording on the command buffer of the state's recording (reset by the serial)
+// [3.7] programs: stages rewritten (VS / FS; block kept for dynamic rows), chains moved, selects, refusals by reason, stages that would be
+// rewritten (=2), no device room; draws: by push constant / with a ring reader of block 8, pushes; updates kept without a copy (+ the
+// bytes today's ring would have copied), copies made later for a reader of the block, push bytes from zeros / outside the pools; =2 compares
+static _Atomic uint64_t c_pc_vs, c_pc_fs, c_pc_vs_left, c_pc_fs_left, c_pc_moved, c_pc_sel, c_pc_why[ETR_PC16_W_N], c_pc_would, c_pc_nodev,
+    c_pc_draws, c_pc_ring_draws, c_pc_push, c_pc_lazy, c_pc_lazy_b, c_pc_mat, c_pc_mat_b, c_pc_zero, c_pc_none, c_pc_cmp, c_pc_mis;
 void etr_vkn_state_new_recording(int ctx_index) __attribute__((weak));   // hle_etr_vkn_state.c (2.2's bound pipeline / dynamic state)
 static _Atomic uint64_t c_ib_virt, c_ib_copy, c_ib_copy_b, c_vb_virt, c_vb_copy, c_vb_copy_b, c_vb_cut, c_ubo_virt, c_ubo_copy, c_ind_virt, c_drop_res[8];   // [2.13] buffers through a virtual pool / copied; drops by lookup result   // [2.13] pool arrays fitted to the heap / programs with one; programs parked for the heaps / built again
 
@@ -160,6 +170,7 @@ static void dev_facts_once(void) {
     g_ssbo_range = l->maxStorageBufferRange ? l->maxStorageBufferRange : (1u << 27);
     g_dyn_ubo = l->maxDescriptorSetUniformBuffersDynamic ? l->maxDescriptorSetUniformBuffersDynamic : 8;
     g_dyn_ssbo = l->maxDescriptorSetStorageBuffersDynamic ? l->maxDescriptorSetStorageBuffersDynamic : 4;
+    g_pc_ok = l->maxPushConstantsSize >= ETR_PC16_BYTES;   // [3.7] (128 is the spec's minimum: always, but checked)
 }
 static void dev_facts(void) { if (vkn_device()) pthread_once(&g_facts_once, dev_facts_once); }
 
@@ -209,6 +220,10 @@ typedef struct gprog {
     VkDescriptorSetLayout dsl; VkPipelineLayout pl;
     uint64_t skey[5]; VkDescriptorSetLayout hl[2]; uint8_t pool3d, fitted;   // [2.13] fitted: a pool array got the heap's length   // [хвосты 26.11] the bundle key of each stage; the heap layouts of pl; a 3D pool
     _Atomic uintptr_t pl_w;                                          // [хвосты 26.11] the "в" writer variant's layout (made at its first draw)
+    uint8_t pc_st, pc_left, pc_would, ring16;                        // [3.7] stages (bit = translator stage) whose block 8 is push constants / whose
+    uint8_t pcb[NBG], pc_why[5]; uint32_t pc_moved, pc_sel;          //  block stays for dynamic rows / that would be (=2); a ring reader of block 8 left;
+                                                                     //  pcb: a block-8 binding the push constants carry row 0 of (no overlay copy);
+                                                                     //  pc_why: a stage's refusal (ETR_PC16_W_N: no device room); chains moved, selects
     vkn_block c1[5];
     _Atomic uint64_t draws;
 } gprog;
@@ -336,6 +351,65 @@ static int dyn_prio(const gprog *g, int i) {   // 0 first: the blocks the draws 
     if (b->source == S_UNIFORM && (g->bst[i] == 0 || g->bst[i] == 4) && (b->slot <= 2 || b->slot == 8)) return 0;
     return b->source == S_UNIFORM || b->source == S_STORAGE || b->source == S_SSBO_UBO ? 1 : 2;
 }
+// [3.7] the push-constant range of every graphics layout at =1 (programs without a rewritten stage too: binding a pipeline whose layout's
+// ranges differ would disturb the heap sets bound once per command buffer - Vulkan's layout compatibility includes the ranges)
+static const VkPushConstantRange k_pc_range = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, ETR_PC16_BYTES};
+static int pc16_on(void) { return g_pc16 == 1 && g_pc_ok; }
+// [3.7] the block-8 binding of stage st (translator numbering) among the program's bindings; -1 = the stage does not read block 8
+static int b8_of(const gprog *g, int st) {
+    for (int i = 0; i < g->nb; i++) if (g->bst[i] == st && g->b[i].source == S_UNIFORM && g->b[i].slot == 8 && g->b[i].type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) return i;
+    return -1;
+}
+// [3.7] the stage's module after the graphics chain: block 8 -> push constants (VS bytes 0..15, FS 16..31; hle_etr_vkn_pc16.c). =2: the
+// rewrite runs on a copy and is thrown away (counted: the draws stay on the ring and compare). A refusal keeps the block (the ring).
+static void pc16_stage(gprog *g, int st, uint32_t **w, size_t *n) {
+    const int i = g_pc16 ? b8_of(g, st) : -1;
+    if (i < 0) return;
+    if (st != 0 && st != 4) { g->pc_why[st] = ETR_PC16_W_STAGE; return; }
+    if (!g_pc_ok) { g->pc_why[st] = ETR_PC16_W_N; return; }   // (no device room: counted apart)
+    etr_vkn_pc16_res r;
+    uint32_t *cp = NULL; size_t cn = *n;
+    if (g_pc16 == 2 && !(cp = malloc(*n * 4))) return;
+    if (cp) memcpy(cp, *w, *n * 4);
+    const int rc = etr_vkn_pc16_rewrite(cp ? &cp : w, cp ? &cn : n, g->b[i].binding, st ? ETR_PC16_FS_OFF : ETR_PC16_VS_OFF, &r);
+    free(cp);
+    if (rc < 0) { g->pc_why[st] = (uint8_t)r.why; return; }
+    if (!rc) return;
+    if (g_pc16 == 2) { g->pc_would |= (uint8_t)(1u << st); return; }
+    g->pc_st |= (uint8_t)(1u << st); if (r.ubo_left) g->pc_left |= (uint8_t)(1u << st);
+    g->pc_moved += r.moved; g->pc_sel += r.selects;
+}
+// [3.7] a ready program's rewrite in the census (once a program: a parked build is not counted twice)
+static void pc16_account(const gprog *g) {
+    for (int st = 0; st < 5; st++) {
+        if (g->pc_st >> st & 1) { atomic_fetch_add_explicit(st ? &c_pc_fs : &c_pc_vs, 1, RLX); if (g->pc_left >> st & 1) atomic_fetch_add_explicit(st ? &c_pc_fs_left : &c_pc_vs_left, 1, RLX); }
+        if (g->pc_would >> st & 1) atomic_fetch_add_explicit(&c_pc_would, 1, RLX);
+        if (g->pc_why[st] == ETR_PC16_W_N) atomic_fetch_add_explicit(&c_pc_nodev, 1, RLX);
+        else if (g->pc_why[st]) {
+            const uint64_t k = atomic_fetch_add_explicit(&c_pc_why[g->pc_why[st]], 1, RLX);
+            if (k < 2) LOG(RED "[vkn] pc16: block 8 of stage %d (bundle %016llx) stays a uniform block: %s (its draws copy the 16 bytes into the ring; counted)", st, (unsigned long long)g->skey[st], etr_vkn_pc16_why(g->pc_why[st]));
+        }
+    }
+    atomic_fetch_add_explicit(&c_pc_moved, g->pc_moved, RLX); atomic_fetch_add_explicit(&c_pc_sel, g->pc_sel, RLX);
+}
+// [3.7] the bindings after the rewrites: a block 8 no stage reads any more leaves the set layout (before the sort)
+static void pc16_drop_bindings(gprog *g) {
+    int o = 0;
+    for (int i = 0; i < g->nb; i++) {
+        const int st = g->bst[i];
+        if (g->b[i].source == S_UNIFORM && g->b[i].slot == 8 && (g->pc_st >> st & 1) && !(g->pc_left >> st & 1)) continue;
+        g->b[o] = g->b[i]; g->bst[o] = g->bst[i]; o++;
+    }
+    g->nb = (uint16_t)o;
+}
+// [3.7] (after the sort) the kept blocks of rewritten stages read the game's memory itself; any other block-8 reader is a ring reader
+static void pc16_mark_bindings(gprog *g) {
+    memset(g->pcb, 0, sizeof g->pcb); g->ring16 = 0;
+    for (int i = 0; i < g->nb; i++) {
+        if (g->b[i].source != S_UNIFORM || g->b[i].slot != 8) continue;
+        if (g->pc_st >> g->bst[i] & 1) g->pcb[i] = 1; else g->ring16 = 1;
+    }
+}
 static int gbuild(gprog *g) {
     const vkn_dev *d = vkn_device();
     if (!d) return gfail(g, GW_NODEV);
@@ -409,11 +483,13 @@ static int gbuild(gprog *g) {
             uint32_t *o = NULL, a = 0; const size_t k = etr_vkn_spv_graphics(words[st], nw[st], (uint32_t)st, &a, &o);
             if (k && o) { free(words[st]); words[st] = o; nw[st] = k; g->applied |= a; atomic_fetch_add_explicit(&c_spv_rw, 1, RLX); }
         }
+        pc16_stage(g, st, &words[st], &nw[st]);   // [3.7] block 8 -> push constants (after the chain: its final form)
         g->mod[st] = vkn_module_create(words[st], nw[st]);
         if (!g->mod[st]) { rc = gfail(g, GW_MODULE); break; }
     }
     for (int st = 0; st < 5; st++) free(words[st]);
     if (rc) return rc;
+    pc16_drop_bindings(g);   // [3.7]
     // the bindings in binding order (the dynamic offsets of a bind follow it)
     for (int i = 1; i < g->nb; i++) {
         const xbind t = g->b[i]; const uint8_t ts = g->bst[i]; int j = i - 1;
@@ -421,6 +497,7 @@ static int gbuild(gprog *g) {
         g->b[j + 1] = t; g->bst[j + 1] = ts;
     }
     for (int i = 1; i < g->nb; i++) if (g->b[i].binding == g->b[i - 1].binding) return gfail(g, GW_BADHDR);
+    pc16_mark_bindings(g);   // [3.7]
     for (int i = 0; i < g->nb; i++) { g->ifmt[i] = 0; for (int k = 0; k < nrf; k++) if (g->b[i].source == S_IMG_UBO && rfb[k] == g->b[i].binding) g->ifmt[i] = rff[k]; }   // [С4/1 fast28]
     // dynamic descriptors up to the device's limits, the per-draw blocks first
     uint32_t du = 0, ds = 0;
@@ -443,7 +520,8 @@ static int gbuild(gprog *g) {
     if (vkCreateDescriptorSetLayout(d->dev, &li, NULL, &g->dsl)) return gfail(g, GW_LAYOUT);
     if (g->heaps) { g->hl[0] = vkn_heap_layout(th); g->hl[1] = vkn_heap_layout(sh); }
     VkDescriptorSetLayout sets[3] = {g->heaps ? g->hl[0] : g->dsl, g->heaps ? g->hl[1] : VK_NULL_HANDLE, g->dsl};
-    const VkPipelineLayoutCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = g->heaps ? 3 : 1, .pSetLayouts = sets};
+    VkPipelineLayoutCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = g->heaps ? 3 : 1, .pSetLayouts = sets};
+    if (pc16_on()) { pi.pushConstantRangeCount = 1; pi.pPushConstantRanges = &k_pc_range; }   // [3.7] every graphics layout the same range (compatible)
     if (vkCreatePipelineLayout(d->dev, &pi, NULL, &g->pl)) return gfail(g, GW_LAYOUT);
     return 0;
 }
@@ -452,6 +530,7 @@ static int gbuild(gprog *g) {
 static void greset(gprog *g) {
     for (int st = 0; st < 5; st++) { if (g->c1[st].cpu) vkn_block_free(&g->c1[st]); memset(&g->c1[st], 0, sizeof g->c1[st]); if (g->mod[st]) { vkn_module_destroy(g->mod[st]); g->mod[st] = VK_NULL_HANDLE; } }
     g->nb = 0; g->heaps = g->ndyn = g->stages = g->pool3d = g->fitted = 0; g->vs_inputs = 0; g->applied = 0; g->why = 0; g->bad_source = 0; g->bad_key = 0;
+    g->pc_st = g->pc_left = g->pc_would = g->ring16 = 0; memset(g->pc_why, 0, sizeof g->pc_why); g->pc_moved = g->pc_sel = 0;   // [3.7]
     memset(g->dyn, 0, sizeof g->dyn); memset(g->skey, 0, sizeof g->skey);
 }
 static int heaps_exist(void) { return etr_vkn_tex_heap_any && etr_vkn_samp_heap_any && etr_vkn_tex_heap_any() && etr_vkn_samp_heap_any(); }
@@ -465,7 +544,7 @@ static void gwork(gprog *g) {
         return;
     }
     const int st = r > 0 ? GP_NOTGFX : r < 0 ? GP_FAILED : GP_READY;
-    if (st == GP_READY) { atomic_fetch_add_explicit(&c_ready, 1, RLX); if (g->pool3d) atomic_fetch_add_explicit(&c_pool3d, 1, RLX); if (g->fitted) atomic_fetch_add_explicit(&c_fit_progs, 1, RLX); }
+    if (st == GP_READY) { atomic_fetch_add_explicit(&c_ready, 1, RLX); if (g->pool3d) atomic_fetch_add_explicit(&c_pool3d, 1, RLX); if (g->fitted) atomic_fetch_add_explicit(&c_fit_progs, 1, RLX); pc16_account(g); }
     else if (st == GP_NOTGFX) atomic_fetch_add_explicit(&c_notgfx, 1, RLX);
     else {
         const uint64_t n = atomic_fetch_add_explicit(&c_gfailed, 1, RLX);
@@ -543,8 +622,11 @@ static uint8_t w_pset(void *p, int n, const NVNshaderData *sd) {
 // ---------------------------------------------------------------- per context
 enum { OV_N = 16, RING_BYTES = 1u << 20, SC_BITS = 12, SC_N = 1 << SC_BITS, DP_MAX = 64, DP_SETS = 256, NDYN = 48, NVB = 16 };
 typedef struct { uint64_t k1, k2; VkDescriptorSet set; } scache;
-typedef struct { uint64_t addr, size; VkBuffer buf; uint64_t off; uint8_t *cpu; } ovl;
-typedef struct { VkDescriptorType t; VkBuffer buf; uint64_t off, range; VkImageView view; VkSampler samp; VkImageLayout layout; uint32_t dyn; uint8_t dynamic; uint64_t gen; } rdesc;
+// [3.7] pc_only: every update of addr in this recording was (offset 0, 16 bytes) = pc; at =1 the copy (cpu, buf, off) is made only when
+// a reader of the block needs it (cpu NULL = not made; the next such update drops it), the push constants read pc
+typedef struct { uint64_t addr, size; VkBuffer buf; uint64_t off; uint8_t *cpu; uint8_t pc[16]; uint8_t pc_only; } ovl;
+typedef struct { VkDescriptorType t; VkBuffer buf; uint64_t off, range; VkImageView view; VkSampler samp; VkImageLayout layout; uint32_t dyn; uint8_t dynamic; uint64_t gen;
+                 const uint8_t *src; } rdesc;   // [3.7] src: the CPU bytes a buffer descriptor names (=2 compares)
 typedef struct dctx {
     VkCommandBuffer cb;                                 // the recording this state belongs to
     uint64_t rid;                                       // [С4/1 26.11] + its serial (the ring of 2 gives cb back every other recording)
@@ -650,29 +732,54 @@ static void sink_desc(dctx *c, rdesc *d, int dynamic) {
 }
 // a range of game memory -> descriptor; an overlay (a 16-byte block of this recording) wins; an address Vulkan cannot bind where it
 // lies (offset not a multiple of the alignment) gets a copy of its bytes now (counted: a GPU write to it in this frame would be missed)
-static int buf_desc(dctx *c, rdesc *d, uint64_t addr, uint64_t n, int storage, int dynamic) {
+// [3.7] the copy of a block kept as 16 bytes only (=1): the game's bytes now + the 16 bytes at offset 0, as update_ubo would have made it
+static int ov_materialize(dctx *c, ovl *o) {
+    VkBuffer rb; uint64_t ro; uint8_t *cpu;
+    if (ring_alloc(c, o->size, g_ubo_align > 256 ? g_ubo_align : 256, &rb, &ro, &cpu)) return -1;
+    vkn_pool *p = vkn_pool_find((const void *)(uintptr_t)o->addr, 1);
+    const uint64_t have = p ? (uint64_t)(uintptr_t)p->cpu + p->size - o->addr : 0, keep = have < o->size ? have : o->size;
+    if (keep) memcpy(cpu, (const void *)(uintptr_t)o->addr, keep);
+    if (keep < o->size) memset(cpu + keep, 0, o->size - keep);
+    memcpy(cpu, o->pc, 16);
+    o->buf = rb; o->off = ro; o->cpu = cpu;
+    atomic_fetch_add_explicit(&c_pc_mat, 1, RLX); atomic_fetch_add_explicit(&c_pc_mat_b, o->size, RLX);
+    return 0;
+}
+// skip_pc [3.7]: the push constants carry row 0 of this binding - a block whose only updates were (0, 16) binds the game's memory itself
+static int ov_desc(dctx *c, rdesc *d, ovl *o, uint64_t n, int dynamic) {
+    if (!o->cpu && ov_materialize(c, o)) return -1;   // [3.7]
+    atomic_fetch_add_explicit(&c_ovl_hits, 1, RLX); blk_desc(d, o->buf, o->off, n < o->size ? n : o->size, dynamic); d->src = o->cpu;
+    return 0;
+}
+static int buf_desc(dctx *c, rdesc *d, uint64_t addr, uint64_t n, int storage, int dynamic, int skip_pc) {
+    ovl *skipped = NULL;
     if (!storage) for (uint32_t k = 0; k < c->nov; k++)
-        if (c->ov[k].addr == addr) { atomic_fetch_add_explicit(&c_ovl_hits, 1, RLX); blk_desc(d, c->ov[k].buf, c->ov[k].off, n < c->ov[k].size ? n : c->ov[k].size, dynamic); return 0; }
+        if (c->ov[k].addr == addr) {
+            if (skip_pc && c->ov[k].pc_only) { skipped = &c->ov[k]; break; }
+            return ov_desc(c, d, &c->ov[k], n, dynamic);
+        }
     VkBuffer b = VK_NULL_HANDLE; uint64_t off = 0;
     const int rr = etr_vkn_pool_resolve_any((const void *)(uintptr_t)addr, n, &b, &off);   // [2.13] our pools, virtual pools through their physical pages
     if (rr == ETR_RES_VIRT) atomic_fetch_add_explicit(&c_ubo_virt, 1, RLX);
+    if (rr < 0 && skipped) return ov_desc(c, d, skipped, n, dynamic);   // [3.7] memory without a buffer: today's 4 KB copy, not one of n bytes
     if (rr < 0) {   // [2.13] a uniform block in engine memory without a buffer: its bytes into the ring now (a storage block may be GPU-written: not copied)
         uint8_t *cpu; VkBuffer rb; uint64_t ro;
         if (storage || n > 65536 || !etr_vkn_pool_known((const void *)(uintptr_t)addr, n) || ring_alloc(c, (n + 15) & ~15ull, g_ubo_align > 256 ? g_ubo_align : 256, &rb, &ro, &cpu)) return -1;
         memcpy(cpu, (const void *)(uintptr_t)addr, n); atomic_fetch_add_explicit(&c_ubo_copy, 1, RLX);
         if (dynamic && ro > 0xffffffffull) return -1;
-        blk_desc(d, rb, ro, n, dynamic);
+        blk_desc(d, rb, ro, n, dynamic); d->src = cpu;
         return 0;
     }
     const uint64_t al = storage ? g_ssbo_align : g_ubo_align;
+    const uint8_t *src = (const uint8_t *)(uintptr_t)addr;
     if (off % al) {
         uint8_t *cpu; VkBuffer rb; uint64_t ro;
         if (ring_alloc(c, (n + 15) & ~15ull, al > 256 ? al : 256, &rb, &ro, &cpu)) return -1;
         memcpy(cpu, (const void *)(uintptr_t)addr, n);
-        b = rb; off = ro; atomic_fetch_add_explicit(&c_unaligned, 1, RLX);
+        b = rb; off = ro; src = cpu; atomic_fetch_add_explicit(&c_unaligned, 1, RLX);
     }
     if (dynamic && off > 0xffffffffull) return -1;
-    blk_desc(d, b, off, n, dynamic);
+    blk_desc(d, b, off, n, dynamic); d->src = src;
     return 0;
 }
 static int resolve(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, float vw, float vh, resolved *rs) {
@@ -716,12 +823,13 @@ static int resolve(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, float vw,
             uint64_t n = r.size;
             if (!storage) { const uint64_t cap = b->bytes ? b->bytes : 65536; if (n > cap) n = cap; n = (n + 15) & ~15ull; if (n > g_ubo_range) { n = g_ubo_range; atomic_fetch_add_explicit(&c_ubo_cut, 1, RLX); } }
             else if (n > g_ssbo_range) n = g_ssbo_range;
-            int over = 0; for (uint32_t k = 0; !storage && k < c->nov; k++) over |= c->ov[k].addr == r.addr;
+            const int skip = g->pcb[i];   // [3.7] row 0 comes from the push constants: the game's memory for the other rows
+            int over = 0; for (uint32_t k = 0; !storage && k < c->nov; k++) over |= c->ov[k].addr == r.addr && !(skip && c->ov[k].pc_only);
             if (!over) {
                 vkn_pool *p = vkn_pool_find((const void *)(uintptr_t)r.addr, 1);
                 if (p && r.addr + n > (uint64_t)(uintptr_t)p->cpu + p->size) n = (uint64_t)(uintptr_t)p->cpu + p->size - r.addr;   // (rounding past the pool end)
             }
-            if (buf_desc(c, d, r.addr, n, storage, dyn)) return -1;
+            if (buf_desc(c, d, r.addr, n, storage, dyn, skip)) return -1;
             break;
         }
         case S_SSBO_UBO: {   // bindless::ubo_storage (package 2.5's rules, for the stage's own blocks)
@@ -735,7 +843,7 @@ static int resolve(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, float vw,
             if (n) atomic_fetch_add_explicit(&c_ssbo_how[1], 1, RLX);
             else if (has && sz && sz <= g_ssbo_range && a + sz <= pend) { n = sz; atomic_fetch_add_explicit(&c_ssbo_how[2], 1, RLX); }
             else { n = pend - a; if (n > g_ssbo_range) n = g_ssbo_range; if (n > g_ssbo_cap) n = g_ssbo_cap; atomic_fetch_add_explicit(&c_ssbo_how[3], 1, RLX); }
-            if (buf_desc(c, d, a, n, 1, dyn)) return -1;
+            if (buf_desc(c, d, a, n, 1, dyn, 0)) return -1;
             break;
         }
         case S_TEX_UBO: case S_IMG_UBO: case S_TEXTURE: {
@@ -896,11 +1004,45 @@ static VkPipelineLayout writer_layout(gprog *g, VkDescriptorSetLayout wdsl) {
     VkDescriptorSetLayout sets[4]; uint32_t n = 0;
     if (g->heaps) { sets[n++] = g->hl[0]; sets[n++] = g->hl[1]; }
     sets[n++] = g->dsl; sets[n++] = wdsl;
-    const VkPipelineLayoutCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = n, .pSetLayouts = sets};
+    VkPipelineLayoutCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = n, .pSetLayouts = sets};
+    if (pc16_on()) { pi.pushConstantRangeCount = 1; pi.pPushConstantRanges = &k_pc_range; }   // [3.7] (the same ranges as g->pl: the sets 0..si stay valid)
     VkPipelineLayout p = VK_NULL_HANDLE;
     if (vkCreatePipelineLayout(d->dev, &pi, NULL, &p) || !p) return VK_NULL_HANDLE;
     if (!atomic_compare_exchange_strong_explicit(&g->pl_w, &have, (uintptr_t)p, memory_order_acq_rel, memory_order_acquire)) { vkDestroyPipelineLayout(d->dev, p, NULL); p = (VkPipelineLayout)have; }
     return p;
+}
+// [3.7] the 16 bytes block 8 of NVN stage ns shows the shader now: the recording's last (0, 16) update of the address its slot 8 binds
+// (or row 0 of the copy of another form), else the game's memory there, else zeros (nothing bound: what zero_desc gives)
+static void pc_bytes(dctx *c, const etr_vkn_ops_ctx *st, int ns, uint8_t out[16]) {
+    memset(out, 0, 16);
+    const etr_vkn_range r = st ? st->ub[ns][8] : (etr_vkn_range){0, 0};
+    if (!r.addr || !r.size) { atomic_fetch_add_explicit(&c_pc_zero, 1, RLX); return; }
+    for (uint32_t k = 0; k < c->nov; k++)
+        if (c->ov[k].addr == r.addr) {
+            if (c->ov[k].pc_only) memcpy(out, c->ov[k].pc, 16);
+            else if (c->ov[k].cpu) memcpy(out, c->ov[k].cpu, c->ov[k].size < 16 ? c->ov[k].size : 16);
+            return;
+        }
+    const void *p = (const void *)(uintptr_t)r.addr;
+    if (vkn_pool_find(p, 16) || etr_vkn_pool_known(p, 16)) memcpy(out, p, 16);
+    else atomic_fetch_add_explicit(&c_pc_none, 1, RLX);
+}
+// [3.7] =2: the bytes the ring path's descriptor of each would-be stage names against what the push constants would carry
+static void pc_verify(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, const resolved *rs) {
+    for (int k = 0; k < g->nb && (uint32_t)k < rs->nd; k++) {
+        const int s = g->bst[k];
+        if (!(g->pc_would >> s & 1) || g->b[k].source != S_UNIFORM || g->b[k].slot != 8) continue;
+        uint8_t want[16]; pc_bytes(c, st, k_ns[s], want);
+        const uint8_t *have = rs->d[k].src;
+        atomic_fetch_add_explicit(&c_pc_cmp, 1, RLX);
+        if (have && !memcmp(have, want, 16)) continue;
+        const uint64_t m = atomic_fetch_add_explicit(&c_pc_mis, 1, RLX);
+        if (m < 4) {
+            uint32_t a[4] = {0}, b[4]; memcpy(b, want, 16); if (have) memcpy(a, have, 16);
+            LOG(RED "[vkn] pc16 verify: stage %d of bundle %016llx: the ring path reads %08x %08x %08x %08x%s, the push constants would carry %08x %08x %08x %08x",
+                s, (unsigned long long)g->skey[s], a[0], a[1], a[2], a[3], have ? "" : " (no CPU bytes)", b[0], b[1], b[2], b[3]);
+        }
+    }
 }
 static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int prim, int itype, int count, uint64_t ib, uint64_t ind) {
     const uint8_t *ctx = ctx_ptr(i);
@@ -950,6 +1092,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
         t_draw_ctx = i;   // [pic29]
         if (etr_vkn_stale_draw_key) etr_vkn_stale_draw_key(g->skey[4] ? g->skey[4] : g->skey[0]);   // [С4/1 fast30] the stale census names the draw
         if (resolve(c, g, st, vp[2], vp[3], &rs) || !(set = set_for(c, g, &rs))) { c->f_ok = 0; drop(DR_SET); return; }
+        if (g->pc_would) pc_verify(c, g, st, &rs);   // [3.7] =2
         for (uint32_t k = 0; k < rs.nd && ndyn < NDYN; k++) if (rs.d[k].dynamic) dyn[ndyn++] = rs.d[k].dyn;
         c->f_g = g; c->f_gen = gen; c->f_ovg = c->ov_gen; c->f_w = vp[2]; c->f_h = vp[3]; c->f_ok = 1; c->f_set = set; c->f_ndyn = ndyn; memcpy(c->f_dyn, dyn, sizeof *dyn * ndyn);
     }
@@ -1012,6 +1155,15 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
         etr_vkn_vis_writer_done(r, 1); atomic_fetch_add_explicit(&c_w_var, 1, RLX);
         vkn_mprof_mark((uint32_t)i, VKN_MP_D_VIS);
     }
+    // [3.7] the 16 bytes: one push of both stages' blocks every draw (after the pipeline: a compute push between draws cannot leave stale values)
+    if (g->pc_st) {
+        uint8_t pcd[ETR_PC16_BYTES];
+        if (g->pc_st & 1) pc_bytes(c, st, 0, pcd + ETR_PC16_VS_OFF); else memset(pcd + ETR_PC16_VS_OFF, 0, 16);
+        if (g->pc_st & 16) pc_bytes(c, st, 1, pcd + ETR_PC16_FS_OFF); else memset(pcd + ETR_PC16_FS_OFF, 0, 16);
+        vkCmdPushConstants(cb, bnd.layout, k_pc_range.stageFlags, 0, ETR_PC16_BYTES, pcd);
+        atomic_fetch_add_explicit(&c_pc_push, 1, RLX); atomic_fetch_add_explicit(&c_pc_draws, 1, RLX);
+    }
+    if (g->ring16) atomic_fetch_add_explicit(&c_pc_ring_draws, 1, RLX);
     // vertex streams: every stream of the engine's layout (the pipeline's bindings 0..n-1), binding 15 = zeros
     int32_t ns = *(const int32_t *)(ctx + C_NSTREAM); if (ns < 0) ns = 0; if (ns > NVB - 1) ns = NVB - 1;
     for (int s = 0; s < ns; s++) {
@@ -1106,7 +1258,21 @@ static void update_ubo(dctx *c, NVNbufferAddress buf, size_t bufsz, ptrdiff_t of
     if (size > 4096) { size = (uint64_t)off + n > 4096 ? ((uint64_t)off + n + 255) & ~255ull : 4096; atomic_fetch_add_explicit(&c_ubu_big, 1, RLX); }   // (the copy covers what the update touches)
     size = (size + 15) & ~15ull;
     uint32_t k = 0; while (k < c->nov && c->ov[k].addr != buf) k++;
+    const int is16 = off == 0 && n == 16;   // [3.7] the engine's only form (the 8 call sites: offset 0, 16 bytes)
+    if (g_pc16 == 1 && is16 && (k == c->nov || c->ov[k].pc_only)) {   // [3.7] =1: the 16 bytes kept; a copy only when a reader of the block needs it
+        if (k == c->nov) {
+            if (c->nov < OV_N) k = c->nov++;
+            else { k = c->ov_next++ % OV_N; atomic_fetch_add_explicit(&c_ubu_ovl_full, 1, RLX); }
+            c->ov[k] = (ovl){.addr = buf, .size = size, .pc_only = 1};
+            c->ov_gen++;   // (a set resolved before read the game's bytes of buf)
+        } else if (c->ov[k].cpu) { c->ov[k].cpu = NULL; c->ov_gen++; }   // (the copy made for a reader is stale now)
+        memcpy(c->ov[k].pc, data, 16);
+        atomic_fetch_add_explicit(&c_pc_lazy, 1, RLX); atomic_fetch_add_explicit(&c_pc_lazy_b, size, RLX);
+        return;
+    }
+    if (k < c->nov && !c->ov[k].cpu && ov_materialize(c, &c->ov[k])) { atomic_fetch_add_explicit(&c_ubu_fail, 1, RLX); return; }   // [3.7] (another form after (0, 16) ones)
     const uint8_t *src = NULL; uint64_t have = 0; int fresh = 0;
+    const int was16 = k < c->nov ? c->ov[k].pc_only : 1;   // [3.7] =2: the push value is followed on the eager path too
     if (k < c->nov) { src = c->ov[k].cpu; have = c->ov[k].size; }
     else {
         fresh = c->nov < OV_N;
@@ -1121,7 +1287,8 @@ static void update_ubo(dctx *c, NVNbufferAddress buf, size_t bufsz, ptrdiff_t of
     if (src && keep) memcpy(cpu, src, keep);
     if (keep < size) memset(cpu + keep, 0, size - keep);
     memcpy(cpu + off, data, n);
-    c->ov[k] = (ovl){buf, size, rb, ro, cpu};
+    c->ov[k] = (ovl){.addr = buf, .size = size, .buf = rb, .off = ro, .cpu = cpu};
+    if (g_pc16 == 2 && is16 && was16) { memcpy(c->ov[k].pc, data, 16); c->ov[k].pc_only = 1; }   // [3.7] =2: what the push constants would carry
     c->ov_gen++;
 }
 // ---- package 2.2's setters (dynamic state) ----
@@ -1220,7 +1387,11 @@ uint64_t etr_vkn_draw_stat(const char *n) {
         {"drop_res_none", &c_drop_res[1]}, {"drop_res_wrapped", &c_drop_res[2]}, {"drop_res_split", &c_drop_res[4]}, {"drop_res_vphys", &c_drop_res[5]},
         {"fit", &c_fit}, {"fit_progs", &c_fit_progs}, {"parked", &c_parked}, {"unparked", &c_unparked}, {"gw_pools", &c_gwhy[GW_POOLS]}, {"gw_noheap", &c_gwhy[GW_NOHEAP]},   // [2.13]
         {"idx8", &c_idx8}, {"idx8_n", &c_idx8_n}, {"w_var", &c_w_var}, {"w_own", &c_w_own}, {"w_fail", &c_w_fail}, {"pool3d", &c_pool3d},   // [хвосты 26.11]
-        {"rec_reuse", &c_rec_reuse}};   // [С4/1 26.11]
+        {"rec_reuse", &c_rec_reuse},   // [С4/1 26.11]
+        {"pc_vs", &c_pc_vs}, {"pc_fs", &c_pc_fs}, {"pc_vs_left", &c_pc_vs_left}, {"pc_fs_left", &c_pc_fs_left}, {"pc_moved", &c_pc_moved}, {"pc_sel", &c_pc_sel},   // [3.7]
+        {"pc_would", &c_pc_would}, {"pc_nodev", &c_pc_nodev}, {"pc_draws", &c_pc_draws}, {"pc_ring_draws", &c_pc_ring_draws}, {"pc_push", &c_pc_push},
+        {"pc_lazy", &c_pc_lazy}, {"pc_lazy_b", &c_pc_lazy_b}, {"pc_mat", &c_pc_mat}, {"pc_mat_b", &c_pc_mat_b}, {"pc_zero", &c_pc_zero}, {"pc_none", &c_pc_none},
+        {"pc_cmp", &c_pc_cmp}, {"pc_mis", &c_pc_mis}, {"pc_refused_stage", &c_pc_why[ETR_PC16_W_STAGE]}};
     for (unsigned i = 0; i < sizeof t / sizeof *t; i++) if (!strcmp(t[i].n, n)) return atomic_load(t[i].c);
     return 0;
 }
@@ -1259,6 +1430,22 @@ void etr_vkn_draw_census(void) {
         (unsigned long long)atomic_load(&c_idx8), (unsigned long long)atomic_load(&c_idx8_n),
         (unsigned long long)atomic_load(&c_w_var), (unsigned long long)atomic_load(&c_w_own), (unsigned long long)atomic_load(&c_w_fail), (unsigned long long)atomic_load(&c_pool3d), g_pool3d,
         (unsigned long long)atomic_load(&c_rec_reuse), etr_vkn_ops_rec_keyed());
+    {   // [3.7] the next phone run reads this line: draws by push constant against the ring, the bytes the ring did not copy
+        char wy[300]; int q = 0; uint64_t refused = 0; wy[0] = 0;
+        for (int w = 1; w < ETR_PC16_W_N; w++) { const uint64_t v = atomic_load(&c_pc_why[w]); refused += v; if (v) q += snprintf(wy + q, sizeof wy - (size_t)q, "%s%s %llu", q ? ", " : "", etr_vkn_pc16_why(w), (unsigned long long)v); }
+        const uint64_t lb = atomic_load(&c_pc_lazy_b), mb = atomic_load(&c_pc_mat_b);
+        LOG("%s[vkn] pc16 [3.7] DM_VK_NATIVE_PC16=%d: block-8 stages rewritten VS %llu (block kept for dynamic rows %llu), FS %llu (%llu); chains moved %llu, selects %llu; "
+            "stages refused %llu (%s), no device room %llu; draws by push constant %llu (pushes %llu, %llu B), draws with a ring reader of block 8 %llu; "
+            "16-byte updates kept without a copy %llu (%.1f MB the ring did not copy), copies made later for a reader %llu (%.1f MB); push bytes of nothing bound %llu, "
+            "outside the pools %llu; [=2] stages that would be rewritten %llu, compared %llu, mismatches %llu",
+            refused || atomic_load(&c_pc_mis) ? RED : "", g_pc16, (unsigned long long)atomic_load(&c_pc_vs), (unsigned long long)atomic_load(&c_pc_vs_left),
+            (unsigned long long)atomic_load(&c_pc_fs), (unsigned long long)atomic_load(&c_pc_fs_left), (unsigned long long)atomic_load(&c_pc_moved), (unsigned long long)atomic_load(&c_pc_sel),
+            (unsigned long long)refused, q ? wy : "none", (unsigned long long)atomic_load(&c_pc_nodev), (unsigned long long)atomic_load(&c_pc_draws),
+            (unsigned long long)atomic_load(&c_pc_push), (unsigned long long)atomic_load(&c_pc_push) * ETR_PC16_BYTES, (unsigned long long)atomic_load(&c_pc_ring_draws),
+            (unsigned long long)atomic_load(&c_pc_lazy), (lb > mb ? lb - mb : 0) / 1048576.0, (unsigned long long)atomic_load(&c_pc_mat), mb / 1048576.0,
+            (unsigned long long)atomic_load(&c_pc_zero), (unsigned long long)atomic_load(&c_pc_none), (unsigned long long)atomic_load(&c_pc_would),
+            (unsigned long long)atomic_load(&c_pc_cmp), (unsigned long long)atomic_load(&c_pc_mis));
+    }
     char sp[400] = "the SPIR-V door absent";
     if (etr_vkn_spv_report) etr_vkn_spv_report(sp, sizeof sp);
     uint64_t fl = 0; for (int w = 1; w < GW_N; w++) if (w != GW_NOHEAP) fl += atomic_load(&c_gwhy[w]);   // [2.13] (parked programs are not failed)
@@ -1283,6 +1470,7 @@ void etr_vkn_draw_install(const void *main_base, uint64_t main_size) {
     g_cost = env_int("DM_VK_NATIVE_COST", 0x3f) & 0x3f;
     g_pool3d = env_int("DM_VK_NATIVE_POOL3D", 1) != 0;   // [хвосты 26.11]
     g_poolfit = env_int("DM_VK_NATIVE_POOLFIT", 1) != 0;  // [2.13]
+    g_pc16 = env_int("DM_VK_NATIVE_PC16", 1); if (g_pc16 < 0 || g_pc16 > 2) g_pc16 = 1;   // [3.7]
     { const char *e = getenv("DM_GFX_UBO_SSBO_CAP"); if (e && *e) { const uint64_t v = strtoull(e, NULL, 0); if (v) g_ssbo_cap = v; } }
     int bad = 0;
     for (int k = 0; k < NNAT; k++) bad |= etr_vkn_native(k_nat[k].name, k_nat[k].fn) != 0;
@@ -1291,6 +1479,7 @@ void etr_vkn_draw_install(const void *main_base, uint64_t main_size) {
     if (pthread_create(&t, NULL, gworker, NULL)) { LOG(RED "[vkn] draw: no worker thread"); bad = 1; } else pthread_detach(t);
     g_on = 1;
     LOG("%s[vkn] draw (package 2.3): %d native entries (DrawElements / DrawElementsIndirect, BindVertexBuffers, UpdateUniformBuffer, the dynamic-state setters, the state binds); "
-        "graphics programs from the packs (our set layout: heaps at sets 0 / 1, the program at set 2); DM_VK_NATIVE_COST=%#x, DM_VK_NATIVE_POOL3D=%d, DM_VK_NATIVE_POOLFIT=%d", bad ? RED : "", NNAT, g_cost, g_pool3d, g_poolfit);
+        "graphics programs from the packs (our set layout: heaps at sets 0 / 1, the program at set 2); DM_VK_NATIVE_COST=%#x, DM_VK_NATIVE_POOL3D=%d, DM_VK_NATIVE_POOLFIT=%d, "
+        "DM_VK_NATIVE_PC16=%d", bad ? RED : "", NNAT, g_cost, g_pool3d, g_poolfit, g_pc16);
 }
 #endif

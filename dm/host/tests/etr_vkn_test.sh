@@ -29,6 +29,7 @@ COMMON="$COMMON dm/host/hle_etr_vkn_pace.c"   # [pace 26.11] the window pacing o
 COMMON="$COMMON dm/host/hle_etr_vkn_view.c dm/host/hle_etr_vkn_fault.c dm/host/hle_etr_vkn_stale.c"   # [pic29] stale sampled images; [С4/1 fast28] storage views / shapes; faults, zero sink
 COMMON="$COMMON dm/host/hle_etr_vkn_tick.c"   # [owner 26.11] the game speed census of n_present
 COMMON="$COMMON dm/host/hle_etr_vkn_alias.c"   # [С4/1 fast30] textures over the same storage (hle_etr_vkn_tex.c calls it)
+COMMON="$COMMON dm/host/hle_etr_vkn_pc16.c"   # [3.7] the block-8 rewrite of the draws' programs
 rc=0
 for t in etr_vkn_test etr_vkn_pool_test etr_vkn_tex_test etr_vkn_frame_test etr_vkn_state_test etr_vkn_prof_test etr_vkn_draw_test etr_vkn_texfill_test; do   # [2.8] etr_vkn_prof_test, [2.3] etr_vkn_draw_test, [2.12] etr_vkn_texfill_test
 for v in plain asan tsan; do
@@ -147,5 +148,23 @@ if [ -x $VAL ] && command -v wslpath > /dev/null; then
         if ! $VAL --target-env vulkan1.1 "$(wslpath -w "$WT/../work/wide_val.spv")" > $B/val.txt 2>&1; then nbad=$((nbad + 1)); echo "spirv-val: $(basename $m) INVALID"; head -5 $B/val.txt; rc=1; fi; done
     rm -f "$WT/../work/wide_val.spv"; echo "spirv-val (vulkan1.1): $nv rewritten modules, $nbad invalid"
 else echo "spirv-val: not found, skipped"; fi
+# [3.7] etr_vkn_pc16_test.c: the block-8 -> push-constant rewrite alone (hle_etr_vkn_pc16.c): synthetic modules + the whole pack when
+# PACK (default work/shaders-live65k) exists. Plain, ASan + UBSan. spirv-val over the whole pack: SPIRV_VAL / SPIRV_TMP / SPIRV_TMP_WIN (the test's header).
+t=etr_vkn_pc16_test
+for v in plain asan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_pc16.c > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    ASAN_OPTIONS=detect_leaks=0 $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^(synth|pack):" $B/out_${t}_$v.txt | tail -2
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR" $B/out_${t}_$v.txt | head -30; }
+done
+# [3.7] the same on the final form: the pack through the graphics chain of hle_etr_vkn_spv.cpp first (g++ link with the rewriters above)
+v=chain
+if gcc $D -DPC16_CHAIN -c -o $B/${t}_chain.o dm/host/tests/$t.c > $B/build_${t}_$v.txt 2>&1 && gcc $D -c -o $B/pc16_chain.o dm/host/hle_etr_vkn_pc16.c >> $B/build_${t}_$v.txt 2>&1 && g++ -std=gnu++17 -D_GNU_SOURCE -DDM_GAME_DOOM=1 -DDM_GAME_ETERNAL=1 -DDM_VKN_CORE=1 -g -O1 -Wno-unused-parameter -Wno-misleading-indentation -Wno-enum-compare -I$B/inc -Idm/android/compat/include -no-pie -o $B/${t}_$v $B/${t}_chain.o $B/pc16_chain.o $SPV -lpthread >> $B/build_${t}_$v.txt 2>&1; then
+    $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; grep -E "^pack:" $B/out_${t}_$v.txt | tail -1
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR" $B/out_${t}_$v.txt | head -30; }
+else echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; fi
 echo "etr_vkn_test rc $rc"
 exit $rc
