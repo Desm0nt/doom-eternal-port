@@ -11,6 +11,7 @@
 // on a value, an emission split across blocks, a path returning without its triangle) is refused - the stage then stays.
 #ifdef DM_GAME_ETERNAL
 #include "hle.h"
+#include "hle_etr_vkn_policy.h"   // [4.1 27.11] the family policy table (defaults of the route B switches)
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -453,7 +454,7 @@ int etr_vkn_tricull_records_dead(const uint8_t *base, uint64_t text_end, int *ot
 static int g_mode = 1, g_dead = -1, g_others, g_inst, g_ab;
 static _Atomic uint64_t c_bind, c_prog[ETR_TC_N], c_told[ETR_TC_N], c_dr_drop, c_dr_keep, c_ix_drop, c_ix_keep, c_ind_drop, c_ab_rec[2];
 static _Atomic uint64_t w_dr_drop, w_dr_keep, w_ix_drop, w_ix_keep, w_frames0;
-static const char *const k_why[ETR_TC_N] = {"no geometry stage", "dropped", "DM_VK_NATIVE_TRICULL=0", "the records may be read (no fwd_direct)",
+static const char *const k_why[ETR_TC_N] = {"no geometry stage", "dropped", "DM_VK_NATIVE_TRICULL=0", "the records are read (no fwd_direct) and no compute cull writes them",
                                             "not a triangle pass-through shape", "emission not proven unchanged", "an output not carried",
                                             "vertex stage writes clip / cull distances", "fragment stage interface", "malformed SPIR-V"};
 static const char *const k_tags[VKN_MP_TAGS] = {"", "", "", "", "", "", "GS dropped", "GS kept"};
@@ -465,7 +466,7 @@ uint64_t etr_vkn_frame_presents(void) __attribute__((weak));
 void etr_vkn_tricull_install(const void *main_base, uint64_t text_end) {
     if (g_inst) return;
     g_inst = 1;
-    g_mode = env_int("DM_VK_NATIVE_TRICULL", 1); if (g_mode < 0 || g_mode > 2) g_mode = 1;
+    g_mode = etr_vkn_pol_int(VKN_RB_TRICULL, "DM_VK_NATIVE_TRICULL", 1);   // [4.1] the table's default if (g_mode < 0 || g_mode > 2) g_mode = 1;
     g_dead = etr_vkn_tricull_records_dead((const uint8_t *)main_base, text_end, &g_others);
     g_ab = 0;
     if (g_mode == 2) {
@@ -475,16 +476,18 @@ void etr_vkn_tricull_install(const void *main_base, uint64_t text_end) {
     LOG("%s[vkn] tricull [3.15]: DM_VK_NATIVE_TRICULL=%d = %s; the DrawElementsIndirect records of the culling geometry shader are %s (RB_DrawModelSurfaces' six sites%s, "
         "other callers of RB_DrawElementsIndirect_A %d)", "", g_mode,
         g_mode == 0 ? "every stage in the pipeline (fast32)" : g_mode == 2 ? "A/B by frame: GS dropped (class 6) / kept (class 7)" : "the pass-through geometry stage left out",
-        g_dead == 1 ? "dead - nobody reads them" : g_dead == 0 ? "READ: the geometry stage stays" : "unknown (another build): the geometry stage stays",
+        g_dead == 1 ? "dead - nobody reads them" : g_dead == 0 ? "READ: the geometry stage stays unless the compute cull writes them ([vkn] ncull [3.15б] line)" : "unknown (another build): the geometry stage stays",
         g_dead == 1 ? " call RB_DrawElements_B: fwd_direct" : g_dead == 0 ? " call RB_DrawElementsIndirect_A" : "", g_others);
 }
 int etr_vkn_tricull_mode(void) { return g_mode; }
+int etr_vkn_tricull_records(void) { return g_dead; }   // [3.15б 27.11] hle_etr_vkn_ncull.c: our compute cull writes the records only when they are read
+int etr_vkn_ncull_writer(void) __attribute__((weak));   // [3.15б 27.11] hle_etr_vkn_ncull.c: 1 = our kernel writes the records the shading pass reads
 
 int etr_vkn_tricull_program(const uint32_t *const words[5], const size_t nw[5], uint64_t gs_key) {
     int v; const char *why = "";
     if (!words[3]) v = ETR_TC_NO_GS;
     else if (!g_mode) v = ETR_TC_K_MODE;
-    else if (g_dead != 1) v = ETR_TC_K_RECORDS;
+    else if (g_dead != 1 && !(g_dead == 0 && etr_vkn_ncull_writer && etr_vkn_ncull_writer())) v = ETR_TC_K_RECORDS;   // [3.15б] read, but written by our kernel: the stage may go
     else {
         uint32_t gl = 0; v = etr_vkn_tricull_gs_passthrough(words[3], nw[3], &gl, &why);
         if (v == ETR_TC_DROP) {

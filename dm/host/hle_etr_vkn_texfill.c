@@ -72,6 +72,8 @@
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_pool.h"
 #include "hle_etr_vkn_texfill.h"
+#include "hle_etr_vkn_ghost.h"   // [fast33] the ghost's storage watch (weak)
+int etr_vkn_ghost_tex(int ev, const etr_gw_tex *t, int detail) __attribute__((weak));
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -460,6 +462,7 @@ static int fill_one(const etr_tf_tex *t, int kind, unsigned level, unsigned laye
 int etr_vkn_fault_refill_refused(const vkn_img *im, int range_or_census) __attribute__((weak));
 int etr_vkn_texfill(const etr_tf_tex *t, int kind, unsigned level, unsigned layer0, unsigned nlayers) {
     if (g_level <= 0 || !t) return 0;
+    if (etr_vkn_ghost_tex) { const etr_gw_tex g = {t->obj, t->serial, t->mem, t->size, t->d, t->img}; etr_vkn_ghost_tex(ETR_GW_FILL, &g, kind); }   // [fast33] (filled or not)
     etr_vkn_texfill_reap();
     vkn_img *im = t->img;
     if (!im || t->d.target == NVN_TEXTURE_TARGET_BUFFER) { atomic_fetch_add_explicit(&c_noimg, 1, RLX); return 0; }

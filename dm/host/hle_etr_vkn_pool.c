@@ -104,6 +104,7 @@
 // "pools: self-test" says the result.
 #ifdef DM_GAME_ETERNAL
 #include "hle.h"
+#include "hle_etr_vkn_policy.h"   // [4.1 27.11] the family policy table (defaults of the route B switches)
 #include <errno.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -118,6 +119,8 @@
 #include "../gfx/vkn/vkn_policy.h"
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_pool.h"
+#include "hle_etr_vkn_ghost.h"   // [fast33] the ghost's storage watch (weak)
+int etr_vkn_ghost_pool(int ev, const void *lo, uint64_t size) __attribute__((weak));
 #include "hle_etr_vkn_stack.h"
 #include "../gfx/vkn/vkn_tcnt.h"   // [3.14] per-thread counters
 
@@ -222,6 +225,7 @@ static void vmis(const char *fmt, ...) {
 }
 int xbg_zc_probe(const void *p, size_t n, VkDeviceMemory *mem) __attribute__((weak));
 extern int dm_vk_cond_render __attribute__((weak));   // [2.6] android/vulkan_present.cpp: VK_EXT_conditional_rendering enabled
+extern int dm_vk_bda_vkn __attribute__((weak));   // [3.15б] android/vulkan_present.cpp: bufferDeviceAddress enabled for route B's compute cull
 extern int dm_vk_bda __attribute__((weak)), dm_vk_desc_buf __attribute__((weak)), dm_vk_map_placed __attribute__((weak)), dm_vk_pool_export __attribute__((weak));   // [bisect] dm_vk_pool_export: dma-buf export extensions on the device for DM_VK_NATIVE_POOL_EXPORT   // [pool fix 2] dm_vk_map_placed: VK_EXT_map_memory_placed on the device   // android/vulkan_present.cpp: bufferDeviceAddress enabled on the device   // xbg_game.cpp: 1 = a zero-copy chunk holds p (its memory), 0 none, -1 off
 
 // ---- the creator ----
@@ -305,6 +309,7 @@ uint32_t etr_vkn_pool_create_hook(uint64_t size, uint32_t align, int32_t type) {
     prec *r = rec_put(obj);
     if (r) { r->vp = vp; r->id = (uint32_t)id; r->type = (int8_t)type; r->ours = 1; r->flags = flags; g_id_obj[id] = obj; }
     pthread_mutex_unlock(&g_rec_mu);
+    if (etr_vkn_ghost_pool && vp) etr_vkn_ghost_pool(ETR_GW_POOL_INIT, vp->cpu, vp->size);   // [fast33]
     if (!r) LOG(RED "[vkn] pool record table full: pool #%d is ours but not findable by object (its storage free still is)", id);
     const uint64_t n = atomic_fetch_add(&c_ours, 1); atomic_fetch_add(&c_by_type[type], 1);
     if (n < 16) LOG("[vkn] pool #%d type %d (%s) %.2f MB align %#x: our memory %p (Vulkan type %u, %s, %s), caller main+%#llx", id, type, vkn_pool_use_name(use),
@@ -631,6 +636,7 @@ static uint8_t w_init(void *pool, const void *b) {
     prec *r = rec_put(pool);
     if (r) { r->vp = vp; r->vv = vv; r->flags = (uint32_t)flags; r->ours = 0; }
     pthread_mutex_unlock(&g_rec_mu);
+    if (etr_vkn_ghost_pool && vp) etr_vkn_ghost_pool(ETR_GW_POOL_INIT, vp->cpu, vp->size);   // [fast33]
     if (!r) { if (vp) vkn_pool_release(vp); if (vv) vkn_vpool_destroy(vv); }
     return ok;
 }
@@ -639,6 +645,7 @@ static void w_fini(void *pool) {
     pthread_mutex_lock(&g_rec_mu);
     const int i = rec_find(pool); have = i >= 0; if (have) { r = g_rec[i]; if (r.ours) g_rec[i].finalized = 1; else rec_del(pool); }
     pthread_mutex_unlock(&g_rec_mu);
+    if (have && r.vp && etr_vkn_ghost_pool) etr_vkn_ghost_pool(ETR_GW_POOL_FINI, r.vp->cpu, r.vp->size);   // [fast33] (before the release)
     g_old_fini(pool);
     if (have && !r.ours) { if (r.vp) vkn_pool_release(r.vp); if (r.vv) { vr_del(r.vv); vgrave_put(r.vv); } }   // [2.13] the page map goes after a grace (draws resolve through it)
 }
@@ -783,9 +790,10 @@ void etr_vkn_pool_install(uint8_t *base, uint64_t size, uint64_t text_end) {
     }
     const vkn_dev *d = vkn_device();
     if (!d) { LOG(RED "[vkn] pools: no Vulkan device yet: pools off"); g_level = 0; return; }
-    vkn_pool_cfg cfg = {.family = vkn_policy_family_from(d->props.vendorID, d->props.deviceName, getenv("DM_GFX_SIM_GPU")), .cached = env_int("DM_VK_NATIVE_POOL_CACHED", -1),
+    vkn_pool_cfg cfg = {.family = etr_vkn_pol_info && etr_vkn_pol_info()->resolved ? etr_vkn_pol_info()->family   /* [4.1] the driver class's family */
+                                  : vkn_policy_family_from(d->props.vendorID, d->props.deviceName, getenv("DM_GFX_SIM_GPU")), .cached = env_int("DM_VK_NATIVE_POOL_CACHED", -1),
                         .selftest = env_int("DM_VK_NATIVE_POOL_SELFTEST", 3), .addr_bits = 40, .max_allocs = 0,   // [2.11] 3: + the second-buffer test
-                        .device_address = (&dm_vk_bda && dm_vk_bda > 0) || (&dm_vk_desc_buf && dm_vk_desc_buf > 0),
+                        .device_address = (&dm_vk_bda && dm_vk_bda > 0) || (&dm_vk_desc_buf && dm_vk_desc_buf > 0) || (&dm_vk_bda_vkn && dm_vk_bda_vkn > 0),   // [3.15б] the compute cull
                         .placed = (&dm_vk_map_placed && dm_vk_map_placed > 0) && env_int("DM_VK_NATIVE_POOL_PLACE", 1) > 0,
                         .export_dmabuf = (&dm_vk_pool_export && dm_vk_pool_export > 0) && env_int("DM_VK_NATIVE_POOL_EXPORT", 1) > 0,
                         .cond_render = &dm_vk_cond_render && dm_vk_cond_render > 0};   // [2.6]

@@ -11,6 +11,7 @@
 #include "../gfx/vkn/vkn.h"
 #include "../gfx/vkn/vkn_rpass.h"
 #include "hle_etr_vkn_shcache.h"
+#include "hle_etr_vkn_policy.h"   // [4.1] the family table (VKN_RB_SHCACHE: 1 on every class)
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -446,7 +447,7 @@ void etr_vkn_shc_rec_begin(int ctx, uint32_t slot) {
 // ---------------------------------------------------------------- install, census, tests
 static int env_int(const char *n, int d) { const char *e = getenv(n); return e && *e ? (int)strtol(e, NULL, 0) : d; }
 void etr_vkn_shc_install(void) {
-    g_mode = env_int("DM_VK_NATIVE_SHCACHE", ETR_SHC_ON); if (g_mode < 0 || g_mode > 2) g_mode = ETR_SHC_ON;
+    g_mode = etr_vkn_pol_int(VKN_RB_SHCACHE, "DM_VK_NATIVE_SHCACHE", ETR_SHC_ON); if (g_mode < 0 || g_mode > 2) g_mode = ETR_SHC_ON;   // [4.1] the table's default
     const int kb = env_int("DM_VK_NATIVE_SHCACHE_KB", 4096); g_budget = (uint64_t)(kb > 0 ? kb : 0) << 10;
     const int vn = env_int("DM_VK_NATIVE_SHCACHE_VN", 32); g_vn = vn > 0 ? (uint32_t)vn : 1;
     LOG("[vkn] shadow cache [4.6]: DM_VK_NATIVE_SHCACHE=%d (%s), _KB=%d, _VN=%u; CLUSTER_SETUP_SHADOWS draws into a depth-only atlas held while only atlas draws / "

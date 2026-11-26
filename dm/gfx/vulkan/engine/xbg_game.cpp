@@ -4019,6 +4019,8 @@ struct Image {
         VkImageView result;VK(vkCreateImageView(cfg.device,&vi,nullptr,&result));views[key]=result;if(capture_details_enabled())capture_components[result]=vi.components;return result;
     }
 };
+// [ETERNAL route B fast33 27.11] DM_GFX_GHOSTWATCH hooks (namespace ghostw, defined before drawdump; log only)
+namespace ghostw{extern int nw;void img(const Image &im,const char *what,unsigned site);void mem(uint64_t a,uint64_t n,unsigned site);void made(const tex_t &t,const Image &im,bool alias);void released(uint64_t serial);void pool(uintptr_t p,bool add,size_t n);}
 void capture_view_info(const Image &im,VkImageView view,const view_t *requested,const char *label){
     if(!capture_details_enabled()){capture_log("VIEW label=%s view=%p available=0 reason=startup-details-disabled",label,(void*)view);return;}
     auto components=im.capture_components.find(view);
@@ -4139,13 +4141,15 @@ void prepare_attachment(Image &im,VkCommandBuffer cmd){
     bool in_open=open_pass.cmd && std::find(open_pass.images.begin(),open_pass.images.end(),&im)!=open_pass.images.end();
     if(im.layout!=VK_IMAGE_LAYOUT_GENERAL && !in_open){end_open_pass();im.transition(cmd,VK_IMAGE_LAYOUT_GENERAL);}
     im.prior_write=im.last_write;im.last_write=++write_seq;
+    if(ghostw::nw)ghostw::img(im,"pass attachment",__LINE__);   // [ETERNAL route B fast33] DM_GFX_GHOSTWATCH
 }
 void provenance_image(const char *event,const tex_t *t,const Image &im,const view_t *v=nullptr){
     if(!provenance_file || !provenance.window(stats.presents.load()))return;
     provenance_log("IMAGE event=%s requested=%llu source=%llu image=%p mem=%p pool=%p off=%lld bytes=%llu createEpoch=%llu currentEpoch=%llu writer=%llu writeSite=%u writerPhase=declared-or-complete-range-unspecified uploaded=%u gpu=%u fmt=%d target=%d extent=%dx%dx%d levels=%d samples=%d flags=%x stride=%d pkg=%d viewFmt=%d mip=%d/%d layer=%d/%d",
     event,(unsigned long long)t->serial,(unsigned long long)im.source.serial,(void*)im.image,t->mem,(void*)(t->mem && t->off>=0 && uint64_t(t->off)<=uint64_t(t->mem)?uint64_t(t->mem)-uint64_t(t->off):0),(long long)t->off,(unsigned long long)t->L.size,(unsigned long long)im.provenance_epoch,(unsigned long long)provenance.epoch((t->mem && t->off>=0 && uint64_t(t->off)<=uint64_t(t->mem)?uint64_t(t->mem)-uint64_t(t->off):0)),(unsigned long long)im.provenance_writer,im.provenance_write_site,im.uploaded,im.gpu_written,t->d.format,t->d.target,t->d.width,t->d.height,t->d.depth,t->d.levels,t->d.samples,t->d.flags,t->d.stride,t->d.pkg_block_h,v&&v->set_format?v->format:t->d.format,v&&v->set_levels?v->base_level:0,v&&v->set_levels?v->nlevels:int(im.levels),v&&v->set_layers?v->min_layer:0,v&&v->set_layers?v->nlayers:int(im.layers));
 }
-void provenance_write(Image &im,unsigned site){im.provenance_writer=++provenance.sequence;im.provenance_write_site=site;provenance_image("WRITE",&im.source,im);}
+void provenance_write(Image &im,unsigned site){im.provenance_writer=++provenance.sequence;im.provenance_write_site=site;provenance_image("WRITE",&im.source,im);
+    if(ghostw::nw)ghostw::img(im,"write (upload / copy / clear / CPU-write invalidation)",site);}   // [ETERNAL route B fast33] DM_GFX_GHOSTWATCH
 
 // Invoked only after a completed game draw/clear fence. Read the real Vulkan
 // subresources and restore their original layout before guest execution resumes.
@@ -4496,7 +4500,8 @@ static uint64_t hash_bytes(const void *memory,size_t n){const uint8_t *p=static_
     for(;i+32<=n;i+=32){for(unsigned k=0;k<4;k++){uint64_t w;memcpy(&w,p+i+8*k,8);h[k]=(h[k]^w)*0x100000001b3ull;h[k]^=h[k]>>29;}}
     uint64_t hash=h[0]^(h[1]*3)^(h[2]*5)^(h[3]*7)^n;for(;i<n;i++){hash^=p[i];hash*=1099511628211ull;}return hash;}
 uint64_t hash_memory(const void *memory,size_t n){CPU_SCOPE(Hash);hash_site_bytes[hash_site&3]+=n;++hash_site_calls[hash_site&3];hash_site=0;return hash_bytes(memory,n);}
-void invalidate_cpu_range(uint64_t address,uint64_t bytes){CPU_SCOPE(CpuWrite);dm_hostwrite_log(address,bytes,1);   // [ETERNAL] host-write ring (hle_svc.c)
+void invalidate_cpu_range(uint64_t address,uint64_t bytes,unsigned site=__builtin_LINE()){CPU_SCOPE(CpuWrite);dm_hostwrite_log(address,bytes,1);   // [ETERNAL] host-write ring (hle_svc.c)
+    if(ghostw::nw)ghostw::mem(address,bytes,site);   // [ETERNAL route B fast33] DM_GFX_GHOSTWATCH: the caller's line
     need(address+bytes>=address,"CPU write range overflow");cpu_access(address,bytes,4);snapshot_invalidate(address,bytes);
     gpudesw::cpu_write(address,bytes);   // [ETERNAL] prologue de-swizzles that would read these bytes from the guest pool later copy the old bytes first
     for_images_overlapping(address,bytes,[&](Image &im){if(draw_detail)draw_timing.image();uint64_t begin=uintptr_t(im.source.mem),end=begin+im.source.L.size;
@@ -5513,13 +5518,14 @@ Image &get_image_slow(const tex_t *t,bool upload){CPU_SCOPE(Image);
         // GPU contents. Serial-only caches would incorrectly re-upload stale CPU
         // bytes when the new object aliases an already-rendered attachment.
         Image *alias=nullptr;for_images_overlapping(uint64_t(uintptr_t(t->mem)),1,[&](Image &c){if(!alias && c.source.mem==t->mem && !memcmp(&c.source.d,&t->d,sizeof(t->d)))alias=&c;});
-        if(alias){auto candidate=image_owner(alias);if(candidate!=images.end()){it=images.emplace(t->serial,candidate->second).first;image_index_alias();++memo_check_gen;++memo_bump[3];note_created(t->serial);provenance_image("ALIAS",t,*it->second);}}
+        if(alias){auto candidate=image_owner(alias);if(candidate!=images.end()){it=images.emplace(t->serial,candidate->second).first;image_index_alias();++memo_check_gen;++memo_bump[3];note_created(t->serial);provenance_image("ALIAS",t,*it->second);if(ghostw::nw)ghostw::made(*t,*it->second,true);}}
     }
     if(it==images.end() && t->mem && ts::sampled_ctx && ts::adopt_now(t->serial))it=images.find(t->serial);   // [ETERNAL async] the worker has it ready: land it now instead of making it again
     if(it==images.end()){
         const uint64_t c0=timing_clock();   // [ETERNAL] texstream: synchronous creation counts against this frame's allowance
         auto p=zcl::make(t);if(!p)p=image_make(t);image_account(*p);   // [ETERNAL] zcl: a LINEAR texture sampled in its zero-copy chunk, else image_make (the former inline creation)
         it=images.emplace(t->serial,std::move(p)).first;image_index_add(t->serial,it->second.get());++memo_check_gen;++memo_bump[4];note_created(t->serial);provenance_image("CREATE",t,*it->second);
+        if(ghostw::nw)ghostw::made(*t,*it->second,false);   // [ETERNAL route B fast33] DM_GFX_GHOSTWATCH
         if(t->mem && (probes::on()&3))probe_created(*t,*it->second);   // [ETERNAL nx2b] DM_GFX_PROBES
         ts::sync_ns+=timing_clock()-c0;++hud::made;hud::made_ns+=timing_clock()-c0;   // [ETERNAL async] asyncx
     }
@@ -8296,6 +8302,7 @@ bool live_at(uint64_t a,uint64_t size,uint64_t serial){
 // [p, hi) can change: a texture is governed by the pool with the greatest base <= its address; beyond `end` (the next base) nothing changes, and
 // beyond every extent involved (the new / old pool, the previous pool) it is dead before and after. Both states are evaluated for those.
 void pool_change(uintptr_t p,bool add,size_t n){
+    if(ghostw::nw){size_t sz=n;if(!add && !sz){auto f=pools.find(p);if(f!=pools.end())sz=f->second;}ghostw::pool(p,add,sz);}   // [ETERNAL route B fast33] DM_GFX_GHOSTWATCH
     if(add)++lvx::n_add;else ++lvx::n_del;
     if(!add){size_t sz=n;if(!sz){auto f=pools.find(p);if(f!=pools.end())sz=f->second;}ts::pool_forget(p,sz);}   // [ETERNAL] texstream: nothing of the pool (POOLS_DEL passes no size: the table's) stays queued, a worker read of it finishes first
     if(!lvx::on()){if(add){pools[p]=n;++lvx::n_add_hit;}else{pools.erase(p);++lvx::n_del_hit;}++live_gen;return;}
@@ -8313,6 +8320,7 @@ void pool_change(uintptr_t p,bool add,size_t n){
 }
 // A texture release: the serial joins `released`; live_gen moves only when a registration names that serial.
 void tex_released(uint64_t serial){
+    if(ghostw::nw)ghostw::released(serial);   // [ETERNAL route B fast33] DM_GFX_GHOSTWATCH
     ++lvx::n_rel;const bool first=released.insert(serial).second;ts::forget_serial(serial);   // [ETERNAL] texstream: a queued conversion of it is dropped
     if(!lvx::on()){++live_gen;++lvx::n_rel_hit;return;}
     if(first && lvx::serials.count(serial)){++live_gen;++lvx::n_rel_hit;lvx::push(&serial,1);}
@@ -9396,7 +9404,7 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){struct InDesc
                     if(DESC_ABANDON(out))return;   // [ETERNAL] get_image (read preflight) submitted: commands.command is stale
                     prepare_read(im,commands.command,ti.storage?1:-1);
                     // Same as descriptors_build's storage-image bind: written now and again after the draw (mark_storage_images).
-                    if(ti.storage){storage_images_bound.push_back(&im);im.gpu_written=true;im.storage_write=++write_seq;cpu_visible_mark(im,*ti.first);++memo_simg_hits;}}
+                    if(ti.storage){storage_images_bound.push_back(&im);im.gpu_written=true;im.storage_write=++write_seq;cpu_visible_mark(im,*ti.first);++memo_simg_hits;if(ghostw::nw)ghostw::img(im,"storage image",__LINE__);}}
                 DF_PH(6);
                 if(clone){   // [P5] VCLONE: the set the rebuild would write = the entry's payload with the current dynamic buffers (the checks above passed), stored where the rebuild would go
                     if(store_key==&key2)make_key2();
@@ -9853,7 +9861,7 @@ uint32_t memo_lookup(Descriptors &out,Commands &commands,const std::vector<uint6
         if(same){for(auto &ti:m.images){Image &im=[&]()->Image&{ts::SampledCtx sc(!ti.storage);return get_image(ti.first,true);}();
                 if(DESC_ABANDON(out))return 0;
                 prepare_read(im,commands.command,ti.storage?1:-1);
-                if(ti.storage){storage_images_bound.push_back(&im);im.gpu_written=true;im.storage_write=++write_seq;cpu_visible_mark(im,*ti.first);++memo_simg_hits;}}
+                if(ti.storage){storage_images_bound.push_back(&im);im.gpu_written=true;im.storage_write=++write_seq;cpu_visible_mark(im,*ti.first);++memo_simg_hits;if(ghostw::nw)ghostw::img(im,"storage image",__LINE__);}}
             out.sets[s]=m.set;out.set_offs[s]=offsets;++hits[st];if(m.persistent)++xmemo_hits;continue;}
         ++stale[st];++desc_memo_why[3];if(cause>=0)++desc_stale[cause];
         if(m.persistent){auto pin=memo_pinned[slot_index].find(m.set);if(pin!=memo_pinned[slot_index].end() && --pin->second.refs==0){slots[slot_index].used_sets[pin->second.layout].push_back(m.set);memo_pinned[slot_index].erase(pin);}}
@@ -9919,7 +9927,7 @@ void clear_render_pass_cache(){for(auto &tw:lazy_twins)if(tw.second)vkDestroyRen
 bool create_pass(Pass &p,Commands &c,int clear_color=-1,bool clear_depth=false,bool soft=false){CPU_SCOPE(Pass);
     const bool plain_draw=c.draw && clear_color<0 && !clear_depth && !soft && !provenance_file && !capture.active && !ab_off("passfast");
     if(plain_draw && last_pass.valid && open_pass.cmd==c.command && open_pass.pass==last_pass.pass.pass && open_pass.framebuffer==last_pass.pass.framebuffer && !memcmp(&state.rt,&last_pass.rt,sizeof state.rt)){
-        p=last_pass.pass;for(auto *im:p.images){im->prior_write=im->last_write;im->last_write=++write_seq;im->gpu_written=true;}++pass_fast_hits;return true;}
+        p=last_pass.pass;for(auto *im:p.images){im->prior_write=im->last_write;im->last_write=++write_seq;im->gpu_written=true;if(ghostw::nw)ghostw::img(*im,"pass (repeated)",__LINE__);}++pass_fast_hits;return true;}
     // 仅显式设置DM_VK_TRACE_ATTACHMENTS=1时输出成功诊断；首次调用读取，错误始终记录。
     // Read once: opt in with DM_VK_TRACE_ATTACHMENTS=1; errors are always logged.
     static const bool trace_attachments=[](){const char *v=std::getenv("DM_VK_TRACE_ATTACHMENTS");return v && std::strcmp(v,"1")==0;}();
@@ -10855,6 +10863,106 @@ void report(double f){if(mode<=0 && !recycled && !checks)return;
         mode,recycled/f,kept[0]/f,kept[1]/f,kept[2]/f,desc_all.size(),desc_free.size(),(unsigned long long)checks,(unsigned long long)bad);
     recycled=0;for(auto &x:kept)x=0;}
 }
+// [ETERNAL route B fast33 27.11] DM_GFX_GHOSTWATCH (1 / 0; default: on while DM_GFX_DRAWDUMP lists keys; log only): the old path's twin of route B's
+// DM_VK_NATIVE_GHOSTWATCH (dm/host/hle_etr_vkn_ghost.c). fast33 run 5: the ghost's two draws read the same handles, constants and blend
+// state on both paths, so the difference is what #38 / #270 / #2c1 hold. The textures a dumped draw samples (UBO slot-0 words that name a
+// registered id) are resolved as this path sees them (registration serial, live(), the image found by serial - its owner serial when it
+// is an alias -, gpu_written / uploaded, the age of its last pass / storage / upload write in write_seq steps, every image over its
+// storage, newest write first) and their storage ranges are watched from then on: an image over a range written (pass attachment, repeated
+// pass, storage image, every provenance_write site: uploads, copies, clears, CPU-write invalidation), a CPU-side write range over it
+// (invalidate_cpu_range: buffer copies, fills, write-backs; the caller's line: this path drops a GPU-written image's content and uploads the
+// guest bytes again after such a write), an image made / aliased over it, a release of a watched serial, a pool added / deleted under it.
+// Each (event, serial / address, line) is logged the first time and counted; a summary every 10 s with the drawdump window.
+#ifdef DM_GAME_ETERNAL
+namespace ghostw{
+int nw=0;
+namespace{
+int lvl=-1;struct W{uint64_t lo,hi,serial;uint32_t id;char why[24];};W w[8];
+struct E{int kind;uint64_t who;unsigned site;uint64_t count,p0,p1;};std::vector<E> ev;uint64_t total=0,dropped=0,told=0;std::recursive_mutex mu;
+const char *const kname[7]={"image over it written","CPU-side write over it (invalidate_cpu_range)","image made over it","image aliased over it (shared)","watched serial released","pool added under it","pool deleted under it"};
+uint64_t presents(){return stats.presents.load(std::memory_order_relaxed);}
+int hit(uint64_t lo,uint64_t hi){for(int i=0;i<nw;i++)if(lo<w[i].hi && w[i].lo<hi)return i;return -1;}
+void note(int kind,uint64_t who,unsigned site,int wi,const char *text){
+    std::lock_guard<std::recursive_mutex> g(mu);++total;const uint64_t p=presents();
+    for(auto &e:ev)if(e.kind==kind && e.who==who && e.site==site){++e.count;e.p1=p;return;}
+    if(ev.size()>=160){++dropped;return;}
+    ev.push_back({kind,who,site,1,p,p});
+    if(told++<64)xbg_logf("NVN ghostwatch [fast33] new event (present %llu): %s, watch %d (%s, id %u, serial %llu): %s",(unsigned long long)p,kname[kind],wi,wi>=0?w[wi].why:"?",
+        wi>=0?w[wi].id:0u,wi>=0?(unsigned long long)w[wi].serial:0ull,text);
+}
+uint64_t age(uint64_t v){return v?write_seq-v:0;}
+}
+int level(){
+    if(lvl<0){const char *e=getenv("DM_GFX_GHOSTWATCH");if(e && *e)lvl=atoi(e)!=0;else{const char *d=getenv("DM_GFX_DRAWDUMP");lvl=d && *d && strcmp(d,"0")?1:0;}
+        xbg_logf("NVN DM_GFX_GHOSTWATCH=%d (%s)",lvl,lvl?"the storage of the textures the dumped draws sample is watched; log only":"off");}
+    return lvl;
+}
+void img(const Image &im,const char *what,unsigned site){
+    const uint64_t lo=uint64_t(uintptr_t(im.source.mem));if(!lo)return;const int i=hit(lo,lo+std::max<uint64_t>(im.source.L.size,1));if(i<0)return;
+    char t[320];snprintf(t,sizeof t,"image serial %llu nvn fmt %#x %ux%u (%s, line %u) at %+lld from the watched start, %#llx bytes; gpu_written %d uploaded %d",(unsigned long long)im.source.serial,
+        unsigned(im.source.d.format),im.width,im.height,what,site,(long long)(int64_t(lo)-int64_t(w[i].lo)),(unsigned long long)im.source.L.size,int(im.gpu_written),int(im.uploaded));
+    note(0,im.source.serial,site,i,t);
+}
+void mem(uint64_t a,uint64_t n,unsigned site){
+    const int i=hit(a,a+std::max<uint64_t>(n,1));if(i<0)return;
+    unsigned imgs=0,gpu=0;for_images_overlapping(a,std::max<uint64_t>(n,1),[&](Image &o){++imgs;if(o.gpu_written)++gpu;});
+    const bool all=a<=w[i].lo && a+n>=w[i].hi;
+    char t[360];snprintf(t,sizeof t,"guest range %#llx+%#llx (%+lld from the watched start, %s of its %#llx bytes) from line %u; images over the range now %u, GPU-written %u (their content goes: uploaded again from the guest bytes)",
+        (unsigned long long)a,(unsigned long long)n,(long long)(int64_t(a)-int64_t(w[i].lo)),all?"ALL":"part",(unsigned long long)(w[i].hi-w[i].lo),site,imgs,gpu);
+    note(1,a,site,i,t);
+}
+void made(const tex_t &tx,const Image &im,bool alias){
+    const uint64_t lo=uint64_t(uintptr_t(tx.mem));if(!lo)return;const int i=hit(lo,lo+std::max<uint64_t>(tx.L.size,1));if(i<0)return;
+    char t[320];snprintf(t,sizeof t,"texture serial %llu nvn fmt %#x flags %#x %ux%ux%u levels %u at %+lld, %#llx bytes -> image of serial %llu%s",(unsigned long long)tx.serial,unsigned(tx.d.format),unsigned(tx.d.flags),
+        tx.d.width,tx.d.height,tx.d.depth,tx.d.levels,(long long)(int64_t(lo)-int64_t(w[i].lo)),(unsigned long long)tx.L.size,(unsigned long long)im.source.serial,alias?" (an existing image: same storage + same description)":"");
+    note(alias?3:2,tx.serial,0,i,t);
+}
+void released(uint64_t serial){
+    for(int i=0;i<nw;i++)if(w[i].serial==serial){char t[96];snprintf(t,sizeof t,"serial %llu (its id now reads the zero texture)",(unsigned long long)serial);note(4,serial,0,i,t);}
+}
+void pool(uintptr_t p,bool add,size_t n){
+    const int i=hit(uint64_t(p),uint64_t(p)+std::max<uint64_t>(n,1));if(i<0)return;
+    char t[160];snprintf(t,sizeof t,"pool %#llx+%#llx (the watched storage at %+lld in it)",(unsigned long long)p,(unsigned long long)n,(long long)(int64_t(w[i].lo)-int64_t(p)));
+    note(add?5:6,uint64_t(p),0,i,t);
+}
+// A texture id a dumped draw samples: how this path resolves it, then its storage is watched (up to 8 ranges).
+void watch(uint32_t id,const RegisteredTexture &rec,const char *why){
+    if(level()<=0)return;
+    const tex_t &tx=rec.texture;const uint64_t lo=uint64_t(uintptr_t(tx.mem)),hi=lo+std::max<uint64_t>(tx.L.size,1);
+    std::string s;char t[512];
+    snprintf(t,sizeof t,"NVN ghostwatch [fast33] id %u (%s): registration serial %llu nvn fmt %#x flags %#x %ux%u levels %u swz %d:%#x storage %p+%#llx, live %d",id,why,(unsigned long long)tx.serial,unsigned(tx.d.format),
+        unsigned(tx.d.flags),tx.d.width,tx.d.height,tx.d.levels,int(tx.set_swz),unsigned(tx.swz),(const void*)tx.mem,(unsigned long long)tx.L.size,int(tx.mem && bindless::live(tx)));s+=t;
+    if(Image *im=find_image(tx.serial)){
+        snprintf(t,sizeof t,"; image: serial %llu%s %ux%u, gpu_written %d uploaded %d zcl %d, last pass write %llu ago, storage write %llu ago, upload %llu ago (write_seq %llu)",(unsigned long long)im->source.serial,
+            im->source.serial!=tx.serial?" (ALIAS: another texture's image)":"",im->width,im->height,int(im->gpu_written),int(im->uploaded),int(bool(im->zcl)),(unsigned long long)age(im->last_write),
+            (unsigned long long)age(im->storage_write),(unsigned long long)age(im->upload_seq),(unsigned long long)write_seq);s+=t;
+    }else s+="; image: NONE (the id reads the zero texture / a placeholder)";
+    if(lo){std::vector<const Image*> o;for_images_overlapping(lo,hi-lo,[&](Image &x){if(x.source.serial!=tx.serial)o.push_back(&x);});
+        std::sort(o.begin(),o.end(),[](const Image *a,const Image *b){return std::max({a->last_write,a->storage_write,a->upload_seq})>std::max({b->last_write,b->storage_write,b->upload_seq});});
+        snprintf(t,sizeof t,"; other images over its storage %zu",o.size());s+=t;
+        for(size_t k=0;k<o.size() && k<6;k++){const Image &x=*o[k];snprintf(t,sizeof t,"; serial %llu fmt %#x %ux%u at %+lld gpu_written %d, pass %llu / storage %llu / upload %llu ago",(unsigned long long)x.source.serial,
+            unsigned(x.source.d.format),x.width,x.height,(long long)(int64_t(uintptr_t(x.source.mem))-int64_t(lo)),int(x.gpu_written),(unsigned long long)age(x.last_write),(unsigned long long)age(x.storage_write),(unsigned long long)age(x.upload_seq));s+=t;}}
+    xbg_logf("%s",s.c_str());
+    if(!lo)return;
+    std::lock_guard<std::recursive_mutex> g(mu);
+    for(int i=0;i<nw;i++)if(w[i].lo==lo && w[i].hi==hi)return;
+    if(nw>=8)return;
+    w[nw]=W{lo,hi,tx.serial,id,{}};snprintf(w[nw].why,sizeof w[nw].why,"%s",why);++nw;
+    xbg_logf("NVN ghostwatch [fast33] watch %d: id %u serial %llu storage %p+%#llx (%s)",nw-1,id,(unsigned long long)tx.serial,(const void*)tx.mem,(unsigned long long)(hi-lo),why);
+}
+void summary(){
+    if(!nw)return;
+    std::lock_guard<std::recursive_mutex> g(mu);
+    std::string s;char t[300];
+    snprintf(t,sizeof t,"NVN ghostwatch [fast33] summary (present %llu): %d watch(es), %llu events (%zu kinds, dropped %llu)",(unsigned long long)presents(),nw,(unsigned long long)total,ev.size(),(unsigned long long)dropped);s+=t;
+    for(const auto &e:ev){snprintf(t,sizeof t,"; %s %#llx line %u x%llu (presents %llu..%llu)",kname[e.kind],(unsigned long long)e.who,e.site,(unsigned long long)e.count,(unsigned long long)e.p0,(unsigned long long)e.p1);s+=t;
+        if(s.size()>1600){xbg_logf("%s",s.c_str());s="NVN ghostwatch [fast33] summary (more)";}}
+    xbg_logf("%s",s.c_str());
+}
+}
+#else
+namespace ghostw{int nw=0;void img(const Image &,const char *,unsigned){}void mem(uint64_t,uint64_t,unsigned){}void made(const tex_t &,const Image &,bool){}void released(uint64_t){}void pool(uintptr_t,bool,size_t){}}
+#endif
 #ifdef DM_GAME_ETERNAL
 // [ETERNAL route B fast32 26.11] DM_GFX_DRAWDUMP=key[,key...] (hex fragment, else vertex bundle keys; default off): the old path's twin of route
 // B's DM_VK_NATIVE_DRAWDUMP (dm/host/hle_etr_vkn_draw.c). The first 3 draws of each listed program every 10 s: the target, viewport /
@@ -10869,7 +10977,7 @@ void init(){if(n>=0)return;n=0;const char *e=getenv("DM_GFX_DRAWDUMP");if(!e || 
 void maybe(int first,int count,const p_draw_idx *ix){
     if(n<0)init();if(!n)return;
     const uint64_t k=state.shader[4]?shader_k64(state.shader[4]):shader_k64(state.shader[0]);int j=-1;for(int q=0;q<n;q++)if(key[q]==k)j=q;if(j<0)return;
-    const auto now=std::chrono::steady_clock::now();if(now>=next[j]){next[j]=now+std::chrono::seconds(10);left[j]=3;}if(left[j]--<=0)return;
+    const auto now=std::chrono::steady_clock::now();if(now>=next[j]){next[j]=now+std::chrono::seconds(10);left[j]=3;if(j==0)ghostw::summary();}if(left[j]--<=0)return;   // [fast33] the ghost watch summary
     std::string s;char t[512];const tex_t *c0=state.rt.n>0?state.rt.color[0]:nullptr;
     snprintf(t,sizeof t,"NVN drawdump [fast32] fs %016llx vs %016llx: rt0 serial %llu nvn fmt %#x %ux%u (n %d); viewport %.1f %.1f %.1f %.1f, scissor %d %d %u %u; colour state blend_en %#x logic %u alpha_func %u; "
         "blend0 target %u src %u dst %u srcA %u dstA %u eq %u/%u; channel mask %#x; blend constants %g %g %g %g; count %d first %d%s",(unsigned long long)shader_k64(state.shader[4]),(unsigned long long)shader_k64(state.shader[0]),
@@ -10884,6 +10992,11 @@ void maybe(int first,int count,const p_draw_idx *ix){
     if(ix && ix->ibuf && count>0){s+="; indices";const unsigned isz=ix->itype==NVN_INDEX_TYPE_UNSIGNED_INT?4:ix->itype==NVN_INDEX_TYPE_UNSIGNED_BYTE?1:2;
         for(int q=0;q<count && q<6;q++){uint32_t v=0;const uint64_t a=ix->ibuf+uint64_t(q)*isz;if(bindless::guest_ok(a,isz))memcpy(&v,reinterpret_cast<const void*>(uintptr_t(a)),isz);snprintf(t,sizeof t," %u",v);s+=t;}}
     xbg_logf("%s",s.c_str());
+    // [ETERNAL route B fast33] DM_GFX_GHOSTWATCH: the ids among the UBO slot-0 words (a registered texture), resolved and watched
+    if(ghostw::level()>0 && texture_pool_cache){uint32_t seen[16];int nseen=0;char kw[24];snprintf(kw,sizeof kw,"key %016llx",(unsigned long long)key[j]);
+        for(unsigned st=0;st<2;st++){const NVNbufferRange &u=state.ub[st][0];for(uint32_t w=0;w<24 && u.address && uint64_t(w)*4+4<=u.size;w++){uint32_t v=0;if(!bindless::ubo_word(st,(3u<<16)|w,v))continue;
+            const uint32_t id=v&0xfffff;if(!id || int(id)>=state.texture_pool.n)continue;bool dup=false;for(int q=0;q<nseen;q++)dup|=seen[q]==id;if(dup || nseen>=16)continue;
+            auto it=texture_pool_cache->find(int(id));if(it==texture_pool_cache->end())continue;seen[nseen++]=id;ghostw::watch(id,it->second,kw);}}}
 }
 }
 #endif

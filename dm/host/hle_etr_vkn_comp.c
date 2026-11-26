@@ -50,6 +50,9 @@
 #include "hle_etr_vkn_view.h"    // [С4/1 fast28] storage views by the SPIR-V declaration, shapes
 #include "hle_etr_vkn_fault.h"   // [С4/1 fast28] crumbs, the zero sink, GPU-written marks
 #include "hle_etr_vkn_pool.h"    // [3.14] etr_vkn_lk (the lookup cache of a context)
+#include "hle_etr_vkn_ghost.h"   // [fast33] the ghost's storage watch (weak)
+int etr_vkn_ghost_mem(int ev, int ctx, uint64_t addr, uint64_t n) __attribute__((weak));
+int etr_vkn_ghost_img(vkn_img *im, int ctx, int kind) __attribute__((weak));
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -587,6 +590,7 @@ void etr_vkn_shc_gpu_wrote(uint64_t addr, uint64_t n) __attribute__((weak));   /
 static int buf_desc(resolved *rs, rdesc *d, uint64_t addr, uint64_t n, int storage, int writes, int dynamic, int verify) {
     VkBuffer b = VK_NULL_HANDLE; uint64_t off = 0;
     if (storage && writes && !verify && etr_vkn_shc_gpu_wrote) etr_vkn_shc_gpu_wrote(addr, n);   // [4.6] (every storage binding of a dispatch may be written)
+    if (storage && !verify && etr_vkn_ghost_mem) etr_vkn_ghost_mem(ETR_GW_SSBO_DISP, t_comp_ctx, addr, n);   // [fast33]
     if (t_lk && etr_vkn_lk_resolve) { if (etr_vkn_lk_resolve(t_lk, (const void *)(uintptr_t)addr, n, &b, &off) < 0) return -1; }   // [3.14] cached
     else if (etr_vkn_pool_resolve_any) { if (etr_vkn_pool_resolve_any((const void *)(uintptr_t)addr, n, &b, &off) < 0) return -1; }   // [2.13] + virtual pools
     else { vkn_pool *p = vkn_pool_find((const void *)(uintptr_t)addr, n); if (!p || p->wrapped || vkn_pool_resolve((const void *)(uintptr_t)addr, n, &b, &off)) return -1; }
@@ -693,7 +697,8 @@ static int resolve(const etr_comp *e, const etr_vkn_ops_ctx *st, resolved *rs, i
                 if (!v && !verify) return ETR_CD_SET;
             }
             if (img && im && !verify && etr_vkn_fault_mark_written) etr_vkn_fault_mark_written(im);   // [С4/1 fast28] its storage no longer holds its texels
-            if (img && im && !verify) vkn_img_stamp_by(im, t_comp_ctx, VKN_WK_STORAGE_DISPATCH);   // [pic29] written now
+            if (img && im && !verify) { vkn_img_stamp_by(im, t_comp_ctx, VKN_WK_STORAGE_DISPATCH);   // [pic29] written now
+                if ((__atomic_load_n(&im->alias, __ATOMIC_RELAXED) & ETR_GW_BIT) && etr_vkn_ghost_img) etr_vkn_ghost_img(im, t_comp_ctx, VKN_WK_STORAGE_DISPATCH); }   // [fast33]
             else if (im && !verify && etr_vkn_stale_sampled) etr_vkn_stale_sampled(im, t & 0xfffff, t_comp_ctx, 1);   // [pic29] sampled long after its last write?
             d->view = v; d->gen = gen; d->im = img && !is_null && v != g_ph_view ? im : NULL;   // [3.13]
             // the layout rule of our images (plan 3.8): an image that can be a storage image stays in GENERAL, the others are sampled read-only

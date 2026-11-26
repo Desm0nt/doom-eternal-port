@@ -36,6 +36,9 @@
 #include "../gfx/vkn/vkn.h"
 #include "../gfx/vkn/vkn_rpass.h"
 #include "hle_etr_vkn_alias.h"
+#include "hle_etr_vkn_ghost.h"   // [fast33] the ghost's storage watch (weak: other test lists do not link it)
+int etr_vkn_ghost_tex(int ev, const etr_gw_tex *t, int detail) __attribute__((weak));
+int etr_vkn_ghost_img(vkn_img *im, int ctx, int kind) __attribute__((weak));
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -199,6 +202,7 @@ vkn_img *etr_vkn_alias_share(const etr_al_tex *t, VkFormat *fmt) {
         }
     }
     pthread_mutex_unlock(&g_mu);
+    if (got && etr_vkn_ghost_tex) { const etr_gw_tex g = {t->obj, t->serial, t->lo, t->size, t->d, got}; etr_vkn_ghost_tex(ETR_GW_TEX_INIT, &g, 0); }   // [fast33]
     return got;
 }
 static void link_pair(vkn_img *a, vkn_img *b) {   // under g_mu
@@ -221,10 +225,13 @@ void etr_vkn_alias_own(const etr_al_tex *t, vkn_img *img) {
         }
     if (!ix_insert(&n)) atomic_fetch_add_explicit(&c_noidx, 1, RLX);
     pthread_mutex_unlock(&g_mu);
+    if (etr_vkn_ghost_tex) { const etr_gw_tex g = {t->obj, t->serial, t->lo, t->size, t->d, img}; etr_vkn_ghost_tex(ETR_GW_TEX_INIT, &g, 0); }   // [fast33]
 }
 int etr_vkn_alias_drop(const void *obj, uint64_t serial, const void *lo, vkn_img *img) {
     pthread_mutex_lock(&g_mu);
     const int i = g_ix ? ix_find(obj, serial, (uintptr_t)lo, lo != NULL) : -1;
+    etr_gw_tex gw; int gwh = 0;   // [fast33] the ghost watch hears of it after the unlock
+    if (i >= 0 && etr_vkn_ghost_tex) { gw = (etr_gw_tex){obj, serial, (const uint8_t *)g_ix[i].lo, g_ix[i].hi - g_ix[i].lo, g_ix[i].d, img}; gwh = 1; }
     if (i >= 0) {
         if (g_ix[i].shared) { atomic_fetch_sub_explicit(&c_shared_live, 1, RLX); atomic_fetch_sub_explicit(&c_saved, g_ix[i].saved, RLX); }
         memmove(g_ix + i, g_ix + i + 1, sizeof *g_ix * (g_n - (uint32_t)i - 1)); g_n--;
@@ -236,6 +243,7 @@ int etr_vkn_alias_drop(const void *obj, uint64_t serial, const void *lo, vkn_img
         g_npr = k;
     }
     pthread_mutex_unlock(&g_mu);
+    if (gwh) etr_vkn_ghost_tex(ETR_GW_TEX_FINI, &gw, 0);
     return last;
 }
 
@@ -270,6 +278,8 @@ static void copy_img(VkCommandBuffer cb, vkn_img *a, vkn_img *b) {
 }
 void etr_vkn_alias_written(VkCommandBuffer cb, uint32_t ctx, vkn_img *const *imgs, uint32_t n) {
     t_copy_ctx = ctx;
+    if (etr_vkn_ghost_img) for (uint32_t i = 0; i < n; i++)   // [fast33] a pass / clear wrote an image over the ghost's watched storage
+        if (imgs[i] && (__atomic_load_n(&imgs[i]->alias, __ATOMIC_RELAXED) & ETR_GW_BIT)) etr_vkn_ghost_img(imgs[i], (int)ctx, __atomic_load_n(&imgs[i]->wkind, __ATOMIC_RELAXED));
     if (!cb || g_level <= 0) return;
     for (uint32_t i = 0; i < n; i++) {
         vkn_img *a = imgs[i];
@@ -336,6 +346,29 @@ int etr_vkn_alias_note(const vkn_img *im, char *buf, size_t n) {
     pthread_mutex_unlock(&g_mu);
 #undef APP
     return k;
+}
+// [fast33] The ghost watch: every live texture over [lo, lo + size) - its image gets `bit` (vkn_img.alias), and buf lists them (serial, class,
+// description, offset, image, last write). Returns how many.
+int etr_vkn_alias_mark(const void *lo_, uint64_t size, uint8_t bit, char *buf, size_t n) {
+    if (!lo_ || !size || !buf || n < 2) return 0;
+    buf[0] = 0; int k = 0, cnt = 0;
+    const uintptr_t lo = (uintptr_t)lo_, hi = lo + size; const uint32_t now = vkn_img_frame() + 1;
+    pthread_mutex_lock(&g_mu);
+    if (g_ix) FOR_OVERLAP(lo, hi, i) {
+        const aent *o = &g_ix[i]; cnt++;
+        if (o->img) __atomic_or_fetch(&o->img->alias, bit, __ATOMIC_RELAXED);
+        if (k < (int)n - 200) {
+            const uint32_t lw = o->img ? __atomic_load_n(&o->img->last_write, __ATOMIC_RELAXED) : 0;
+            char age[40]; if (lw) snprintf(age, sizeof age, "%u frames ago", now - lw); else snprintf(age, sizeof age, "never");
+            const int w_ = snprintf(buf + k, n - (size_t)k, " #%llx (nvn fmt %#x flags %#x %ux%ux%u, %+lld, %#llx bytes, image #%llx%s, written %s)", (unsigned long long)o->serial,
+                                    o->d.format, o->d.flags, o->d.width, o->d.height, o->d.depth, (long long)((int64_t)o->lo - (int64_t)lo), (unsigned long long)(o->hi - o->lo),
+                                    (unsigned long long)(o->img ? o->img->tag : 0), o->shared ? " shared" : "", age);
+            if (w_ > 0) k += w_;
+            if (k > (int)n - 1) k = (int)n - 1;
+        }
+    }
+    pthread_mutex_unlock(&g_mu);
+    return cnt;
 }
 uint64_t etr_vkn_alias_stat(const char *s) {
     if (!strcmp(s, "seen")) return atomic_load(&c_seen);

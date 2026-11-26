@@ -51,6 +51,7 @@
 // entries next to the old path). The old bisect DM_VK_NATIVE_OPS_VIS=1 of package 2.5 maps to VIS=0, CPUQ=0, TS=0 (its "б" stub).
 #ifdef DM_GAME_ETERNAL
 #include "hle.h"
+#include "hle_etr_vkn_policy.h"   // [4.1 27.11] the family policy table (defaults of the route B switches)
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -120,6 +121,8 @@ static int env_int(const char *n, int d) { const char *e = getenv(n); return e &
 // The GPU class: the vendor rule of vkn_policy.h (DM_GFX_SIM_GPU included) and the driverID (Vulkan 1.2 VkPhysicalDeviceDriverProperties;
 // 0 = unknown: neither Turnip nor the stock driver is assumed).
 static void gpu_class(int *family, uint32_t *driver_id) {
+    // [4.1 27.11] the driver class of hle_etr_vkn_policy.c (driverID, never the name; DM_GFX_SIM_GPU's class and its driverID)
+    if (etr_vkn_pol_info && etr_vkn_pol_info()->resolved) { *family = etr_vkn_pol_info()->family; *driver_id = etr_vkn_pol_info()->driver; return; }
     const vkn_dev *d = vkn_device();
     *family = d ? vkn_policy_family_from(d->props.vendorID, d->props.deviceName, getenv("DM_GFX_SIM_GPU")) : VKN_FAM_OTHER; *driver_id = 0;
     if (d && d->props.apiVersion >= VK_MAKE_VERSION(1, 2, 0)) {
@@ -132,7 +135,7 @@ static void gpu_class(int *family, uint32_t *driver_id) {
 enum { DRV_QCOM = 8, DRV_TURNIP = 18 };
 static void decide_locked(void) {
     if (atomic_load(&g_decided) || !vkn_device()) return;
-    vkn_vis_init(&dm_vk_cond_render && dm_vk_cond_render > 0);
+    vkn_vis_init(&dm_vk_cond_render && dm_vk_cond_render > 0 && !etr_vkn_pol_lacksv(VKN_MODEL_NOCOND));   // [4.1] the model of a class without it
     const vkn_vis_caps *c = vkn_vis_caps_get();
     int fam; uint32_t drv; gpu_class(&fam, &drv);
     g_cond = c && c->cond;
@@ -140,8 +143,10 @@ static void decide_locked(void) {
     if (s < 0) {
         // [3.5 26.11] Turnip: "в" (the pre-pass flag; C5 fast30 its best run); Xclipse: "а"; the rest "б" (plan 4.6)
         const int tu = fam == VKN_FAM_ADRENO && drv == DRV_TURNIP;
-        s = g_opsvis ? 0 : tu && g_cond ? 3 : fam == VKN_FAM_XCLIPSE && g_cond ? 1 : 0;
-        g_why = g_opsvis ? "DM_VK_NATIVE_OPS_VIS=1 (package 2.5's bisect)" : s == 3 ? "Turnip with conditional rendering (package 3.5)" : s ? "Xclipse with conditional rendering" : "GPU class default (plan 4.6)";
+        // [4.1 27.11] the class column of the policy table (vkn_policy.h VKN_RB_VIS: turnip 3, xclipse 1, the rest 0); no conditional rendering -> 0
+        const int pd = etr_vkn_pol_defv(VKN_RB_VIS, tu ? 3 : fam == VKN_FAM_XCLIPSE ? 1 : 0);
+        s = g_opsvis ? 0 : g_cond ? pd : 0;
+        g_why = g_opsvis ? "DM_VK_NATIVE_OPS_VIS=1 (package 2.5's bisect)" : s == 3 ? "Turnip with conditional rendering (package 3.5)" : s ? "Xclipse with conditional rendering" : pd ? "no conditional rendering" : "GPU class default (plan 4.6)";
     } else g_why = "DM_VK_NATIVE_VIS";
     if (s >= 1 && !g_cond) { LOG(RED "[vkn] vis: DM_VK_NATIVE_VIS=%d needs VK_EXT_conditional_rendering - not enabled on this device: scheme \"б\" instead", s); s = 0; g_why = "no conditional rendering"; }
     if (s >= 2 && vkn_vis_v_ready() < 0) {
@@ -149,6 +154,7 @@ static void decide_locked(void) {
         s = 1; g_why = "no fragment stores";
     }
     g_scheme = s;
+    etr_vkn_pol_notev(VKN_RB_VIS, s, g_env_vis >= 0);   // [4.1]
     // [3.5 26.11] the writer kind and the A/B list (only meaningful with "в")
     g_wkind = g_env_w;
     if (s >= 2 && !vkn_vis_v_kind_ok(g_wkind)) { LOG(RED "[vkn] vis: writer kind %d (DM_VK_NATIVE_VIS_W) not available on this device (ballot in the fragment stage %d): kind 0", g_wkind, c ? c->frag_ballot : 0); g_wkind = VKN_VIS_W_STORE; }
@@ -161,9 +167,11 @@ static void decide_locked(void) {
         }
         if (g_ab_n) vkn_mprof_tag_names(k_cl_name);
     } else if (g_ab) LOG(RED "[vkn] vis: DM_VK_NATIVE_VIS_AB=%#x needs scheme \"в\" (in effect %d): no A/B", g_ab, s);
-    g_cpuq = g_env_cpuq >= 0 ? g_env_cpuq != 0 : g_opsvis ? 0 : drv == DRV_QCOM ? (g_env_vis == 1 || g_env_vis == 2) : 1;
+    // [4.1 27.11] the table (VKN_RB_VIS_CPUQ: stock Qualcomm 0, PowerVR 0, the rest 1); where 0, real queries again when VIS is set to 1 / 2
+    g_cpuq = g_env_cpuq >= 0 ? g_env_cpuq != 0 : g_opsvis ? 0 : etr_vkn_pol_defv(VKN_RB_VIS_CPUQ, drv != DRV_QCOM) ? 1 : (g_env_vis == 1 || g_env_vis == 2);
+    etr_vkn_pol_notev(VKN_RB_VIS_CPUQ, g_cpuq, g_env_cpuq >= 0);
     g_ts = g_env_ts >= 0 ? g_env_ts != 0 : !g_opsvis;
-    if (g_ts && (!c || !c->ts_bits)) g_ts = 0;
+    if (g_ts && (!c || !c->ts_bits || etr_vkn_pol_lacksv(VKN_MODEL_NOTS))) g_ts = 0;   // [4.1] the PowerVR model: no timestamps
     vkn_vis_v_set_compare(s == 2);
     static const char *const k_sn[4] = {"\"б\" (draw what Umbra gave)", "\"а\" (queries + conditional rendering, the Switch scheme)", "\"в\" compared against \"а\"", "\"в\" (the pre-pass flag)"};
     LOG("[vkn] vis (package 2.6): scheme %d = %s [%s; GPU family %s, driver %u]; CPU-read / view counters: %s; timestamps: %s (valid bits %u, %.3f ns a tick); "

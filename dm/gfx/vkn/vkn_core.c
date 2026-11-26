@@ -13,6 +13,7 @@
 extern int dm_vk_handles(VkInstance *i, VkPhysicalDevice *p, VkDevice *d, VkQueue *q, uint32_t *f) __attribute__((weak));
 extern void dm_present_queue_lock(void) __attribute__((weak));
 extern void dm_present_queue_unlock(void) __attribute__((weak));
+extern void vkn_dev_model_hook(struct vkn_dev *d) __attribute__((weak));   // [ETR 4.1 27.11] host/hle_etr_vkn_policy.c: the class + DM_GFX_SIM_GPU model, decided in the first fill
 
 static int g_mode;
 int vkn_mode(void) { return g_mode; }
@@ -34,6 +35,7 @@ const vkn_dev *vkn_device(void) {
         vkGetPhysicalDeviceMemoryProperties(g_dev.phys, &g_dev.mem);
         vkGetPhysicalDeviceProperties(g_dev.phys, &g_dev.props);
         vkGetPhysicalDeviceFeatures(g_dev.phys, &g_dev.feat);
+        if (vkn_dev_model_hook) vkn_dev_model_hook(&g_dev);   // [ETR 4.1 27.11] before anyone sees the device (mode 0: returns at once)
         __atomic_store_n(&g_dev_ok, 1, __ATOMIC_RELEASE);
         vkn_logf("device '%s' (vendor %#x, driver %#x), %u memory types, queue family %u", g_dev.props.deviceName, g_dev.props.vendorID, g_dev.props.driverVersion, g_dev.mem.memoryTypeCount, g_dev.family);
     }

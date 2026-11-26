@@ -477,6 +477,7 @@ extern "C" { int dm_vk_descriptor_indexing=0; }   // [ETERNAL] VK_EXT_descriptor
 extern "C" { int dm_vk_cond_render=0; }
 extern "C" { int dm_vk_push_desc=0,dm_vk_push_max=0; }   // [P5] VK_KHR_push_descriptor enabled (only with DM_GFX_PUSH_DESC>0) and its maxPushDescriptors (read by the Vulkan engine's namespace pushd)
 extern "C" { int dm_vk_unused_pending=0; }   // [ETERNAL nx2a] descriptorBindingUpdateUnusedWhilePending enabled (only with DM_GFX_PARTS: the bindless mirror is written while earlier parts of its slot run)   // [ETERNAL gpu-sync] VK_EXT_conditional_rendering enabled (only when DM_GFX_COND_RENDER=1; read by the Vulkan engine)
+extern "C" { int dm_vk_bda_vkn=0; }   // [ETERNAL route B 3.15б] bufferDeviceAddress enabled for route B's compute cull (DM_VK_NATIVE=1, DM_VK_NATIVE_CULL != 0; host/hle_etr_vkn_ncull.c, the pools' SHADER_DEVICE_ADDRESS usage)
 extern "C" { int dm_vk_bda=0; }   // [ETERNAL] bufferDeviceAddress enabled (VK_KHR_buffer_device_address / core 1.2; only when DM_GFX_BDA=1; read by the Vulkan engine's namespace bda)
 extern "C" { int dm_vk_desc_buf=0; }   // [ETERNAL descbuf] S4: VK_EXT_descriptor_buffer enabled (only with DM_GFX_DESC_BUF>0; 2 = bufferDeviceAddress enabled for it, not by DM_GFX_BDA; the engine's namespace descbuf)
 extern "C" { int dm_vk_map_placed=0; }   // [ETERNAL route B pool fix 2] VK_EXT_map_memory_placed + memoryUnmapReserve enabled (DM_VK_NATIVE != 0 and DM_VK_NATIVE_POOL != 0, DM_VK_NATIVE_POOL_PLACE != 0): route B maps its pool memory at the address the engine's own allocator gave the pool (dm/gfx/vkn/vkn_pool.c vkn_pool_create_placed)
@@ -807,12 +808,14 @@ extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t byte
     // [ETERNAL] DM_GFX_BDA=1: bufferDeviceAddress (VK_KHR_buffer_device_address, core in 1.2) for the engine's UBO-addressed storage buffers
     // as physical pointers into the zero-copy guest memory (xbg_game.cpp namespace bda, xbg_spirv_bda.cpp). Off unless asked for.
     VkPhysicalDeviceBufferDeviceAddressFeaturesKHR bda_on{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_KHR};
-    {const char *e=getenv("DM_GFX_BDA");const bool want=e && atoi(e)!=0;
+    {const char *e=getenv("DM_GFX_BDA");const bool want_old=e && atoi(e)!=0;
+     const char *nv=getenv("DM_VK_NATIVE"),*nc=getenv("DM_VK_NATIVE_CULL");const bool want_vkn=nv && !strcmp(nv,"1") && !(nc && *nc && atoi(nc)==0);   // [3.15б] route B's compute cull
+     const bool want=want_old || want_vkn;
      bool has=false;for(auto &x:available)if(!strcmp(x.extensionName,VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME))has=true;
      uint32_t dev_api=0;{VkPhysicalDeviceProperties pp;vkGetPhysicalDeviceProperties(physical,&pp);dev_api=pp.apiVersion;}
      const bool core=dev_api>=VK_API_VERSION_1_2;VkPhysicalDeviceBufferDeviceAddressFeaturesKHR have{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_KHR};
      if(want && (has || core)){VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};f2.pNext=&have;vkGetPhysicalDeviceFeatures2(physical,&f2);}
-     if(want && (has || core) && have.bufferDeviceAddress){if(has)dext.push_back(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);bda_on.bufferDeviceAddress=VK_TRUE;bda_on.pNext=draw.pNext;draw.pNext=&bda_on;dm_vk_bda=1;}
+     if(want && (has || core) && have.bufferDeviceAddress){if(has)dext.push_back(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);bda_on.bufferDeviceAddress=VK_TRUE;bda_on.pNext=draw.pNext;draw.pNext=&bda_on;dm_vk_bda=want_old?1:0;dm_vk_bda_vkn=want_vkn?1:0;}
      __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","VK_KHR_buffer_device_address: wanted=%d listed=%d core=%d feature=%u captureReplay=%u shaderInt64=%u -> %s",int(want),int(has),int(core),unsigned(have.bufferDeviceAddress),unsigned(have.bufferDeviceAddressCaptureReplay),unsigned(features.features.shaderInt64),dm_vk_bda?"enabled":"off");}
     // [ETERNAL descbuf] DM_GFX_DESC_BUF>0 (NVN_NATIVE_DRIVER_PLAN S4, xbg_descbuf.h): VK_EXT_descriptor_buffer (+ its dependencies: bufferDeviceAddress, VK_KHR_synchronization2 listed) for the
     // graphics set 0 ring and the bindless heap (set 1) as descriptor buffers. Off unless asked for: the device as before. dm_vk_desc_buf=2: bufferDeviceAddress was enabled here (not by DM_GFX_BDA).
@@ -825,9 +828,9 @@ extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t byte
         const bool core12=dev_api>=VK_API_VERSION_1_2,ok=has && fdb.descriptorBuffer && fba.bufferDeviceAddress && (bda_ext || core12) && (sync2 || dev_api>=VK_API_VERSION_1_3);
         if(ok){dext.push_back(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
             bool listed_sync2=false;for(auto *n:dext)if(!strcmp(n,VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME))listed_sync2=true;if(sync2 && !listed_sync2)dext.push_back(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);   // a dependency of the extension (its feature stays off)
-            if(!dm_vk_bda){bool listed_bda=false;for(auto *n:dext)if(!strcmp(n,VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME))listed_bda=true;if(bda_ext && !listed_bda)dext.push_back(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+            if(!dm_vk_bda && !dm_vk_bda_vkn){bool listed_bda=false;   // ([3.15б] already chained when route B's cull enabled it)for(auto *n:dext)if(!strcmp(n,VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME))listed_bda=true;if(bda_ext && !listed_bda)dext.push_back(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
                 bda_on.bufferDeviceAddress=VK_TRUE;bda_on.pNext=draw.pNext;draw.pNext=&bda_on;}
-            dbuf_on.descriptorBuffer=VK_TRUE;dbuf_on.pNext=draw.pNext;draw.pNext=&dbuf_on;dm_vk_desc_buf=dm_vk_bda?1:2;}
+            dbuf_on.descriptorBuffer=VK_TRUE;dbuf_on.pNext=draw.pNext;draw.pNext=&dbuf_on;dm_vk_desc_buf=(dm_vk_bda || dm_vk_bda_vkn)?1:2;}
         __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","VK_EXT_descriptor_buffer (DM_GFX_DESC_BUF=%s): listed=%d feature=%u imageLayoutIgnored=%u push=%u bufferDeviceAddress=%u (ext %d, by DM_GFX_BDA %d) sync2 listed=%d api=%u.%u -> %s",
             db,int(has),unsigned(fdb.descriptorBuffer),unsigned(fdb.descriptorBufferImageLayoutIgnored),unsigned(fdb.descriptorBufferPushDescriptors),unsigned(fba.bufferDeviceAddress),int(bda_ext),dm_vk_bda,int(sync2),VK_VERSION_MAJOR(dev_api),VK_VERSION_MINOR(dev_api),dm_vk_desc_buf?"enabled":"off (descriptor sets as before)");
     }
