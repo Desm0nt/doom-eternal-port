@@ -244,6 +244,8 @@ static ent *_Atomic g_tab; static uint32_t g_fill;
 static pthread_mutex_t g_tab_mu = PTHREAD_MUTEX_INITIALIZER, g_wait_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_wait_cv = PTHREAD_COND_INITIALIZER;
 static VkPipelineCache g_cache; static pthread_mutex_t g_cache_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic uint64_t c_inflight, c_inflight_peak;   // [3.3 26.11]
+uint32_t vkn_pso_inflight(uint32_t *peak) { if (peak) *peak = (uint32_t)atomic_load(&c_inflight_peak); return (uint32_t)atomic_load(&c_inflight); }
 static _Atomic uint64_t c_lookups, c_hits, c_builds, c_waits, c_build_ns, c_build_max, c_full, c_fix, c_pipes, c_failed;
 
 static ent *tab(void) {
@@ -278,11 +280,22 @@ static ent *insert(ent *t, const vkn_pso_key *k, uint64_t h, int *fresh) {
     pthread_mutex_unlock(&g_tab_mu);
     return e;
 }
+static vkn_pso_cache_load_fn g_cache_loader; static _Atomic(vkn_pso_build_fn) g_build_hook;   // [3.3 26.11] the warm-up (vkn_pso.h)
+void vkn_pso_set_cache_loader(vkn_pso_cache_load_fn fn) { pthread_mutex_lock(&g_cache_mu); g_cache_loader = fn; pthread_mutex_unlock(&g_cache_mu); }
+void vkn_pso_set_build_hook(vkn_pso_build_fn fn) { atomic_store(&g_build_hook, fn); }
 static VkPipelineCache cache(VkDevice dev) {
     pthread_mutex_lock(&g_cache_mu);
     if (!g_cache) {
-        const VkPipelineCacheCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+        VkPipelineCacheCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+        void *data = NULL; const size_t n = g_cache_loader ? g_cache_loader(&data) : 0;   // [3.3 26.11] the file's bytes (checked by the loader)
+        if (n && data) { ci.initialDataSize = n; ci.pInitialData = data; }
         if (vkCreatePipelineCache(dev, &ci, NULL, &g_cache) != VK_SUCCESS) g_cache = VK_NULL_HANDLE;
+        if (!g_cache && ci.initialDataSize) {   // the driver refused the bytes: an empty cache (the loader is told)
+            ci.initialDataSize = 0; ci.pInitialData = NULL;
+            if (vkCreatePipelineCache(dev, &ci, NULL, &g_cache) != VK_SUCCESS) g_cache = VK_NULL_HANDLE;
+            if (g_cache_loader) g_cache_loader(NULL);
+        }
+        free(data);
     }
     const VkPipelineCache c = g_cache;
     pthread_mutex_unlock(&g_cache_mu);
@@ -294,9 +307,13 @@ static VkPipeline build(const vkn_pso_key *k, const vkn_pso_src *src, uint64_t *
     vkn_pso_ci ci;
     if (vkn_pso_fill_ci(k, src, d->feat.fillModeNonSolid, &ci)) return VK_NULL_HANDLE;
     if (ci.fixups) atomic_fetch_add(&c_fix, 1);
+    const VkPipelineCache pc = cache(d->dev);
     const uint64_t t0 = vkn_now_ns();
     VkPipeline p = VK_NULL_HANDLE;
-    if (vkCreateGraphicsPipelines(d->dev, cache(d->dev), 1, &ci.gp, NULL, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
+    const uint64_t fl = atomic_fetch_add(&c_inflight, 1) + 1;   // [3.3 26.11] builds at the same time (the peak: Turnip lost a device with 4)
+    for (uint64_t m = atomic_load(&c_inflight_peak); fl > m && !atomic_compare_exchange_weak(&c_inflight_peak, &m, fl);) {}
+    if (vkCreateGraphicsPipelines(d->dev, pc, 1, &ci.gp, NULL, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
+    atomic_fetch_sub(&c_inflight, 1);
     const uint64_t dt = vkn_now_ns() - t0;
     if (ns) *ns = dt;
     atomic_fetch_add(&c_build_ns, dt);
@@ -319,7 +336,8 @@ VkPipeline vkn_pso_get(const vkn_pso_key *k, const vkn_pso_src *src, int *built,
     if (!e && !(e = insert(t, k, h, NULL))) return VK_NULL_HANDLE;
     int st = E_NEW;
     if (atomic_compare_exchange_strong_explicit(&e->state, &st, E_BUILDING, memory_order_acq_rel, memory_order_acquire)) {
-        const VkPipeline p = build(k, src, ns);
+        uint64_t bns = 0; const VkPipeline p = build(k, src, &bns);   // [3.3 26.11] (the build hook gets the time too)
+        if (ns) *ns = bns;
         atomic_store_explicit(&e->pipe, (uint64_t)(uintptr_t)p, memory_order_relaxed);
         pthread_mutex_lock(&g_wait_mu);
         atomic_store_explicit(&e->state, p ? E_READY : E_FAILED, memory_order_release);
@@ -328,6 +346,8 @@ VkPipeline vkn_pso_get(const vkn_pso_key *k, const vkn_pso_src *src, int *built,
         atomic_fetch_add(&c_builds, 1);
         atomic_fetch_add(p ? &c_pipes : &c_failed, 1);
         if (built) *built = 1;
+        const vkn_pso_build_fn hook = atomic_load(&g_build_hook);   // [3.3 26.11] after the publish (the waiters run on)
+        if (hook) hook(k, src, p, bns);
         return p;
     }
     if (st == E_BUILDING) {   // another thread builds this key: wait for it (never built twice)
@@ -339,6 +359,12 @@ VkPipeline vkn_pso_get(const vkn_pso_key *k, const vkn_pso_src *src, int *built,
     return st == E_READY ? (VkPipeline)(uintptr_t)atomic_load_explicit(&e->pipe, memory_order_relaxed) : VK_NULL_HANDLE;
 }
 
+VkPipelineCache vkn_pso_cache(void) { const vkn_dev *d = vkn_device(); return d ? cache(d->dev) : VK_NULL_HANDLE; }   // [3.3 26.11]
+int vkn_pso_ready(const vkn_pso_key *k) {   // [3.3 26.11]
+    ent *t = tab(); if (!t) return 0;
+    const ent *e = find(t, k, vkn_pso_key_hash(k));
+    return e && atomic_load_explicit(&e->state, memory_order_acquire) == E_READY;
+}
 int vkn_pso_touch(const vkn_pso_key *k) {
     ent *t = tab();
     if (!t) return -1;

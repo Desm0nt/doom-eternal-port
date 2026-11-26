@@ -29,6 +29,7 @@ COMMON="$COMMON dm/host/hle_etr_vkn_pace.c"   # [pace 26.11] the window pacing o
 COMMON="$COMMON dm/host/hle_etr_vkn_view.c dm/host/hle_etr_vkn_fault.c dm/host/hle_etr_vkn_stale.c"   # [pic29] stale sampled images; [С4/1 fast28] storage views / shapes; faults, zero sink
 COMMON="$COMMON dm/host/hle_etr_vkn_tick.c"   # [owner 26.11] the game speed census of n_present
 COMMON="$COMMON dm/host/hle_etr_vkn_alias.c"   # [С4/1 fast30] textures over the same storage (hle_etr_vkn_tex.c calls it)
+COMMON="$COMMON dm/host/hle_etr_vkn_warm.c"   # [3.3] the warm-up (hle_etr_vkn.c installs it at =1; the draws' build hook)
 COMMON="$COMMON dm/host/hle_etr_vkn_pc16.c"   # [3.7] the block-8 rewrite of the draws' programs
 COMMON="$COMMON dm/host/hle_etr_vkn_make.c dm/host/hle_etr_vkn_shlib.c"   # [3.1] creation by our functions (hle_etr_vkn.c installs it at =1); [3.2] the shader library
 rc=0
@@ -78,6 +79,17 @@ for v in plain asan tsan; do
     ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^  (rate60|slow|eco30|period|unpaced)" $B/out_${t}_$v.txt
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
+done
+# [3.3 26.11] etr_vkn_warm_test.c: the warm-up's first / second launch (and off, =2, driver update, seed, seed verify, torn list, "в") on
+# the draw test's whole stack (it includes etr_vkn_draw_test.c) with the mock's pipeline cache model. Plain, ASan and TSan.
+t=etr_vkn_warm_test
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $COMMON -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^first launch" $B/out_${t}_$v.txt
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|missing|runtime error|ERROR|ThreadSanitizer|first:|second:|v1:|v2:" $B/out_${t}_$v.txt | head -30; }
 done
 # [3.2 26.11] etr_vkn_shlib_unit_test.c: hle_etr_vkn_shlib.c alone (checks, cache, eviction, spv-override, off modes, 4 threads). The
 # comparison against the translator's loader over the whole pack is dm/host/tests/etr_vkn_shlib_test.sh (needs the pack; minutes).

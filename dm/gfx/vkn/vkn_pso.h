@@ -135,6 +135,20 @@ typedef struct vkn_pso_stats {
 void vkn_pso_stats_get(vkn_pso_stats *s);
 void vkn_pso_reset(void);    // host tests: forget everything (no pipeline is destroyed: tests use the mock)
 
+// ---- [3.3 26.11] the warm-up (dm/host/hle_etr_vkn_warm.c) ----
+// The build hook: called after every build of vkn_pso_get (on the thread that built it, after the entry is published: waiters already
+// run on), with the key, the caller's objects, the result (VK_NULL_HANDLE = the build failed) and the build time. NULL = none.
+typedef void (*vkn_pso_build_fn)(const vkn_pso_key *k, const vkn_pso_src *src, VkPipeline p, uint64_t ns);
+void vkn_pso_set_build_hook(vkn_pso_build_fn fn);
+// The driver cache's first bytes: the loader runs once, when the cache is made (on the first thread that needs it, under the cache
+// mutex), and returns the bytes it checked (malloc'ed, freed here) and their size; 0 = none. If the driver refuses them, an empty cache
+// is made and the loader is called again with data == NULL (to count it). Set it before the first build.
+typedef size_t (*vkn_pso_cache_load_fn)(void **data);
+void vkn_pso_set_cache_loader(vkn_pso_cache_load_fn fn);
+VkPipelineCache vkn_pso_cache(void);          // the one VkPipelineCache (made now if needed; VK_NULL_HANDLE = no device): the save, compute builds
+int vkn_pso_ready(const vkn_pso_key *k);      // 1 = key k has a built pipeline (no insert, no wait)
+uint32_t vkn_pso_inflight(uint32_t *peak);    // graphics builds running now (vkCreateGraphicsPipelines); *peak = the most at once so far
+
 #ifdef __cplusplus
 }
 #endif

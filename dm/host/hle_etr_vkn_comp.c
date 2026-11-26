@@ -263,6 +263,7 @@ static int spv_move(uint32_t *w, size_t n, const uint32_t *from, const uint32_t 
 static int is_dyn_ubo(const xbind *b) { return b->source == S_UNIFORM && b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; }
 static int is_dyn_ssbo(const xbind *b) { return (b->source == S_UNIFORM || b->source == S_SSBO_UBO) && b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; }
 static int fail(etr_comp *e, int why) { e->why = (uint8_t)why; atomic_fetch_add_explicit(&c_failed[why], 1, RLX); return -1; }
+VkPipelineCache etr_vkn_warm_cache(void) __attribute__((weak));   // [3.3 26.11] hle_etr_vkn_warm.c: the driver cache kept in its file (NULL = none)
 static int build(etr_comp *e, uint8_t *bytes, size_t len) {
     const vkn_dev *d = vkn_device();
     if (!d) return fail(e, W_NODEV);
@@ -365,7 +366,7 @@ static int build(etr_comp *e, uint8_t *bytes, size_t len) {
     if (vkCreatePipelineLayout(d->dev, &pi, NULL, &e->pl)) return fail(e, W_LAYOUT);
     VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = e->pl};
     ci.stage = (VkPipelineShaderStageCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = e->mod, .pName = "main"};
-    if (vkCreateComputePipelines(d->dev, VK_NULL_HANDLE, 1, &ci, NULL, &e->pipe) || !e->pipe) return fail(e, W_PIPE);
+    if (vkCreateComputePipelines(d->dev, etr_vkn_warm_cache ? etr_vkn_warm_cache() : VK_NULL_HANDLE, 1, &ci, NULL, &e->pipe) || !e->pipe) return fail(e, W_PIPE);   // [3.3 26.11]
     if (e->mod2) {   // [wide ballot 26.11] the twin: its failure only costs the comparison
         ci.stage.module = e->mod2;
         if (vkCreateComputePipelines(d->dev, VK_NULL_HANDLE, 1, &ci, NULL, &e->pipe2) || !e->pipe2) { e->pipe2 = VK_NULL_HANDLE; atomic_fetch_add_explicit(&c_wv_twin_fail, 1, RLX); }
