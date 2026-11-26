@@ -118,10 +118,11 @@ static void submit(VkCommandBuffer cb) {
 }
 // package 1.5's accessors: texture id 3 sampled, id 4 storage, sampler id 2
 static VkImage g_img[2]; static VkImageView g_view[2]; static VkSampler g_smp; static vkn_heap *g_th, *g_sh;
+static vkn_img *g_img4;   // [3.13] the wide child: id 4 as a vkn_img of ours (the verify's scratch twin copies it)
 int etr_vkn_tex_id_view(uint32_t id, VkImageView *v, VkImageUsageFlags *u, uint64_t *gen, vkn_img **img) {
     *img = NULL;   // (no vkn_img: the test's images are plain mock images in their layouts already)
     if (id == 3) { *v = g_view[0]; *u = VK_IMAGE_USAGE_SAMPLED_BIT; *gen = 7; return 1; }
-    if (id == 4) { *v = g_view[1]; *u = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT; *gen = 8; return 1; }
+    if (id == 4) { *v = g_view[1]; *u = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT; *gen = 8; *img = g_img4; return 1; }
     return 0;
 }
 VkSampler etr_vkn_samp_id(uint32_t id) { return id == 2 ? g_smp : VK_NULL_HANDLE; }
@@ -599,6 +600,13 @@ static void test_wide(void) {
     set_shaders(0, 1);
     etr_vkn_comp_drain();
     CHECK_EQ(etr_vkn_comp_stat("ready"), 2); CHECK_EQ(etr_vkn_comp_stat("wide"), 2); CHECK_EQ(etr_vkn_comp_stat("wv_twins"), 2); CHECK_EQ(etr_vkn_comp_stat("wv_twin_fail"), 0);
+    {   // [3.13] image id 4 = a vkn_img (RGBA8 16x16, storage): the storage image of bundle 0 gets compared
+        vkn_img_desc vd; memset(&vd, 0, sizeof vd); vd.type = VK_IMAGE_TYPE_2D; vd.format = VK_FORMAT_R8G8B8A8_UNORM; vd.w = 16; vd.h = 16; vd.d = 1; vd.layers = 1; vd.levels = 1;
+        vd.samples = VK_SAMPLE_COUNT_1_BIT; vd.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+        g_img4 = vkn_img_create(&vd, 44, NULL); CHECK(g_img4 && vkn_img_bind(g_img4));
+        vkn_view_desc v4; memset(&v4, 0, sizeof v4); v4.type = VK_IMAGE_VIEW_TYPE_2D; v4.format = vd.format; v4.levels = 1; v4.layers = 1; v4.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+        if (g_img4) { g_view[1] = vkn_img_view(g_img4, &v4); g_img[1] = g_img4->img; } CHECK(g_view[1] != VK_NULL_HANDLE);
+    }
     g_rec[0] = (struct etr_vkn_rec){new_cb(), 2, 0, 0, 0};
     VkCommandBuffer cb = g_rec[0].cb; void *c = g_nvncb[0];
     g_since = mk_seq;
@@ -621,17 +629,20 @@ static void test_wide(void) {
     CHECK_EQ(count_ops(cb, MK_E_DISPATCH), 6); CHECK(count_ops(cb, MK_E_BIND_SETS) > binds0);
     void *res2 = etr_vkn_comp_wv_last(); CHECK(res2 && res2 != res1);
     if (res2) ((uint32_t *)res2)[0] = 0x1234;     // as if the twin's words differed
-    // the storage image of bundle 0: not compared (the twin would write the image too); the real dispatch alone
+    // [3.13] the storage image of bundle 0: compared now - the twin on a scratch image of the same shape (image -> image copy before it),
+    // both ranges into blocks after the real dispatch (image -> buffer x 2), the compare shader once a buffer / image
+    const int ci0 = count_ops(cb, MK_E_COPY_IMG);   // (image -> buffer copies are logged by the mock only with mk_depth_on)
     NAT("nvnCommandBufferBindProgram", f_prog)(c, g_prog[0], NVN_SHADER_STAGE_COMPUTE_BIT);
     NAT("nvnCommandBufferDispatchCompute", f_disp)(c, 1, 1, 1);
-    CHECK_EQ(count_ops(cb, MK_E_DISPATCH), 7); CHECK_EQ(etr_vkn_comp_stat("wv_skip_img"), 1);
+    CHECK_EQ(count_ops(cb, MK_E_DISPATCH), 10); CHECK_EQ(etr_vkn_comp_stat("wv_skip_img"), 0);   // twin, real, compare x 2 (the SSBO, the image) CHECK_EQ(etr_vkn_comp_stat("wv_img"), 1);
+    CHECK_EQ(count_ops(cb, MK_E_COPY_IMG) - ci0, 1);
     // sampling: dispatches 3..8 of bundle 7 compared (the first 8), then every 4th (DM_VK_NATIVE_WIDEBALLOT_EVERY=4)
     NAT("nvnCommandBufferBindProgram", f_prog)(c, prog7, NVN_SHADER_STAGE_COMPUTE_BIT);
     for (int i = 0; i < 10; i++) NAT("nvnCommandBufferDispatchCompute", f_disp)(c, 1, 1, 1);   // n = 2..11
-    CHECK_EQ(etr_vkn_comp_stat("wv_disp"), 2 + 6 + 1);   // n = 2..7 (first 8) and n = 8 (8 % 4 == 0); n = 9, 10, 11 not
+    CHECK_EQ(etr_vkn_comp_stat("wv_disp"), 2 + 1 + 6 + 1);   // [3.13] + the image one; n = 2..7 (first 8) and n = 8 (8 % 4 == 0); n = 9, 10, 11 not
     submit(cb);
     vkn_retire_all();
-    CHECK_EQ(etr_vkn_comp_stat("wv_ne"), 1); CHECK_EQ(etr_vkn_comp_stat("wv_eq"), 8);
+    CHECK_EQ(etr_vkn_comp_stat("wv_ne"), 1); CHECK_EQ(etr_vkn_comp_stat("wv_eq"), 9);   // [3.13] the image one equal (the mock copies nothing: both blocks zero)
     etr_vkn_comp_census();
     CHECK_EQ(mk_errors, 0);
 }

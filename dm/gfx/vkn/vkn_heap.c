@@ -162,6 +162,13 @@ static VkImageAspectFlags aspect_of(VkFormat f, VkImageAspectFlags want) {
     const VkImageAspectFlags a = want & all;
     return a ? (a == all && z == 3 ? VK_IMAGE_ASPECT_DEPTH_BIT : a) : (z == 2 ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT);   // a sampled view has one aspect
 }
+int vkn_img_view_desc(vkn_img *im, VkImageView v, vkn_view_desc *out) {   // [3.13]
+    if (!im || !v || !out) return 0;
+    pthread_mutex_lock(&g_mu);
+    int r = 0; for (vkn_view_ent *e = im->views; e; e = e->next) if (e->v == v) { *out = e->d; r = 1; break; }
+    pthread_mutex_unlock(&g_mu);
+    return r;
+}
 VkImageView vkn_img_view(vkn_img *im, const vkn_view_desc *v) {
     if (!im || !v) return VK_NULL_HANDLE;
     pthread_mutex_lock(&g_mu);

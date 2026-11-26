@@ -283,6 +283,7 @@ static void setup(const char *cost) {
     snprintf(g_dir, sizeof g_dir, "/tmp/etr_vkn_draw_test_%d", (int)getpid()); mkdir(g_dir, 0755);
     setenv("DM_VK_NATIVE", "1", 1); setenv("DM_VK_NATIVE_POOL", "0", 1); setenv("DM_VK_NATIVE_TEXMEM_MB", "64", 1); setenv("DM_VK_NATIVE_GATE_MS", "20", 1);
     setenv("DM_VK_NATIVE_CREATE", "0", 1);   // [3.1] this test's fake HLE makes textures from a tex_t, not a builder: package 3.1 has etr_vkn_make_test
+    setenv("DM_VK_NATIVE_NONVN", "0", 1);   // [3.4] this test's fake HLE answers the fallbacks (a buffer outside the 13 etc.): package 3.4 has etr_vkn_nonvn_test
     if (cost) setenv("DM_VK_NATIVE_COST", cost, 1); else unsetenv("DM_VK_NATIVE_COST");
     fake_main(); bundles();
     etr_vkn_boot(); etr_vkn_after_load(); resolve_all();
@@ -991,6 +992,51 @@ static int child(void (*fn)(void), char *buf, size_t n) {
     int st = 0; waitpid(pid, &st, 0);
     return WIFEXITED(st) ? WEXITSTATUS(st) : 99;
 }
+// [fast32 26.11] a bindless texture handle in a uniform word that an UpdateUniformBuffer of this recording rewrote: the draw must take the
+// update's handle (NVN runs the update in GPU order; route B never writes it into the game's memory), as the old path's ubo_word does.
+// The game's memory says texture id 3, the update says id 5; DM_VK_NATIVE_UBOWORD=0: id 3 (fast32). The draw dump names the program.
+static void uboword_frame(void) {
+    ((void (*)(const void *, int, const void *, const void *))i_treg)(g_tpool, 5, &g_tex[CTX_N + 2], NULL);   // texture id 5 (the update's)
+    swait(&g_slot_sync[7][0], UINT64_MAX); begin(cbuf(7, 0));
+    void *c7 = cbuf(7, 0); g_cb7 = etr_vkn_rec_cb(etr_vkn_rec_cur(c7));
+    engine_cache(7, &g_tex[7], &g_tex[CTX_N], 0x4000); setrt(c7, &g_tex[7], &g_tex[CTX_N]); set4(i_vp, c7, 0, 0, 64, 32);
+    bind_prog(c7, g_prog[0]);
+    const NVNbufferRange vs[1] = {{A(0x1100), 256}}, fs[1] = {{A(0x1000), 256}};
+    bind_ubos(c7, NVN_SHADER_STAGE_VERTEX, 0, 1, vs); bind_ubos(c7, NVN_SHADER_STAGE_FRAGMENT, 0, 1, fs);
+    bind_ubo(c7, NVN_SHADER_STAGE_VERTEX, 8, A(0x1800), 16);
+    const NVNbufferRange v0 = {A(0x2000), 64 * 16}; bind_vbs(c7, 0, 1, &v0);
+    const uint32_t h5[4] = {5, 0, 0, 0}; update_ubo(c7, A(0x1000), 256, 0, 16, h5);   // the handle word rewritten in the command stream
+    draw_el(c7, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000));
+    submit(end(c7)); qfence(&g_slot_sync[7][0]); flush(); swait(&g_slot_sync[7][0], UINT64_MAX);
+}
+static void uboword_check(int want_id) {
+    mk_ev s0; CHECK(sets_at(g_cb7, 2, &s0, 0));
+    const mk_dw *t = mk_set_dw((VkDescriptorSet)(uintptr_t)s0.a[1], 10, 0);
+    vkn_img *want = etr_vkn_tex_img(&g_tex[want_id == 5 ? CTX_N + 2 : CTX_N + 1]), *other = etr_vkn_tex_img(&g_tex[want_id == 5 ? CTX_N + 1 : CTX_N + 2]);
+    const mk_obj *v = t ? mk_obj_of(MK_H(t->view)) : NULL;
+    CHECK(v && want && other && v->vci.image == want->img && v->vci.image != other->img);
+}
+static void run_uboword(void) {
+    char key[17];   // (the key of A's fragment control bytes as bundles() fills them)
+    for (int i = 0; i < NCTRL; i++) memset(g_ctrl[i], 0x40 + i, sizeof g_ctrl[i]);
+    xbg_shader_control_key(g_ctrl[1], key); setenv("DM_VK_NATIVE_DRAWDUMP", key, 1); fprintf(stderr, "DUMPKEY %s\n", key);
+    setup(NULL); mktex(&g_tex[CTX_N + 2], NVN_FORMAT_RGBA8, 8, 8, 301);
+    g_since = mk_seq; uboword_frame();
+    CHECK_EQ(etr_vkn_draw_stat("uw_ov"), 2); CHECK_EQ(etr_vkn_draw_stat("uw_ov_diff"), 1);   // (the handle word and the sampler word, both in the update; the handle differs)
+    uboword_check(5);
+    etr_vkn_draw_census();
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+static void run_uboword0(void) {
+    setenv("DM_VK_NATIVE_UBOWORD", "0", 1); setenv("DM_VK_NATIVE_DRAWDUMP", "0", 1);
+    setup(NULL); mktex(&g_tex[CTX_N + 2], NVN_FORMAT_RGBA8, 8, 8, 301);
+    g_since = mk_seq; uboword_frame();
+    CHECK_EQ(etr_vkn_draw_stat("uw_ov"), 0); CHECK(etr_vkn_draw_stat("uw_mem") >= 1);
+    uboword_check(3);
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
 static int run(void (*fn)(void), const char *name, char *buf, size_t n) {
     const int r = child(fn, buf, n);
     const char *c = strstr(buf, "\nCHECKS "); if (c) g_checks += atoi(c + 8);
@@ -1107,6 +1153,13 @@ int main(void) {
     HAS("programs with a geometry stage: dropped 2, kept 0"); HAS("since start without 4 (indirect 0), with 0");
     CHECK(run(run_gskeep, "run_gskeep", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("unknown (another build): the geometry stage stays");
     CHECK(run(run_gs0, "run_gs0", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("DM_VK_NATIVE_TRICULL=0 = every stage in the pipeline (fast32)");
+    CHECK(run(run_uboword, "run_uboword", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);   // [fast32]
+    HAS("[vkn] draw [fast32]: DM_VK_NATIVE_UBOWORD=1"); HAS("DM_VK_NATIVE_DRAWDUMP: 1 program key(s)");
+    { const char *k = strstr(out, "DUMPKEY "); char want[64] = "?"; if (k) snprintf(want, sizeof want, "[vkn] drawdump [fast32] fs %.16s", k + 8); HAS(want); }
+    HAS("handle 0x5 FROM AN UPDATE (game memory 0x3) -> id 5 image #12d"); HAS("FS slot 0 "); HAS(" 00000003*00000005");
+    HAS("[vkn] ubo words [fast32] (DM_VK_NATIVE_UBOWORD=1): read at record time from the game's memory ");
+    CHECK(run(run_uboword0, "run_uboword0", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+    HAS("DM_VK_NATIVE_UBOWORD=0"); CHECK(!strstr(out, "[vkn] drawdump"));
     (void)count;
     if (g_fails) { printf("etr_vkn_draw_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
     printf("etr_vkn_draw_test: %d checks passed\n", g_checks);

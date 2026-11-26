@@ -65,6 +65,10 @@
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_rec.h"
 #include "hle_etr_vkn_vis.h"
+#include "hle_etr_vkn_state.h"   // [3.5b 26.11] the pipeline word of the bracket's draw
+#include "../gfx/vkn/vkn_pso.h"
+#include "../gfx/vkn/vkn_mt.h"
+#pragma weak etr_vkn_state_key   // [3.5b 26.11] (a host test may link this file without hle_etr_vkn_state.c)
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -72,6 +76,9 @@ enum { CTX_N = 13, SURF_GLOBAL = 0x76a2978, SURF_REC = 32 };
 extern int dm_vk_cond_render __attribute__((weak));   // android/vulkan_present.cpp: VK_EXT_conditional_rendering enabled
 void etr_vkn_comp_new_recording(int ctx) __attribute__((weak));   // hle_etr_vkn_comp.c: our compute pass took the compute bindings
 uint64_t etr_vkn_frame_presents(void) __attribute__((weak));       // [3.5 26.11] hle_etr_vkn_frame.c: presents so far (the A/B class)
+// [3.5b 26.11] hle_etr_vkn_draw.c: the draw being written on ctx (its program's key, kind 0 none / 1 writer / 2 own fragment stage, count,
+// indirect) - the VIS=2 check names a violating bracket by it; hle_etr_vkn_state.c: the pipeline word of the context's last draw
+void etr_vkn_draw_cur(int ctx, uint64_t *key, int *kind, uint32_t *count, int *indirect) __attribute__((weak));
 void etr_vkn_sort_flush(int ctx) __attribute__((weak));            // [3.8 26.11] hle_etr_vkn_sort.c: held draws go first (before anything recorded here)
 
 // ---------------------------------------------------------------- switches, decision
@@ -91,15 +98,17 @@ int etr_vkn_vis_scheme(void) { return atomic_load_explicit(&g_decided, memory_or
 enum { C_RESET, C_REPORT, C_VALUE, C_ENABLE, C_COND, C_NOREC, C_SURF, C_OTHER, C_SURF_B, C_Q_PUT, C_ZERO, C_SPLIT, C_NORESET, C_NOROOM, C_UNMAPPED, C_CPUW,
        C_MISS_SURF, C_MISS_OTHER, C_TS, C_TS_FAIL, C_V_LIST, C_V_KNOWN, C_V_UNKNOWN, C_V_FULL, C_W_ASK, C_W_YES, C_W_DONE, C_W_NO, C_DRAWS, C_DRAW_SKIP,
        C_DRAW_COND, C_COND_A, C_COND_V, C_COND_ALWAYS, C_COND_NOEXT, C_COND_PAIR, C_COND_NOPOOL, C_COND_MODE, C_COND_FLUSH, C_DISP, C_DISP_SKIP,
-       C_DISP_COND, C_FLUSH_COMP, C_TYPE_OTHER, C_NOQ, C_W_SMALL, C_W_KIND0, C_W_KIND1, C_W_KIND2, C_AB_B, C_COND_AB, C_N };
+       C_DISP_COND, C_FLUSH_COMP, C_TYPE_OTHER, C_NOQ, C_W_SMALL, C_W_KIND0, C_W_KIND1, C_W_KIND2, C_AB_B, C_COND_AB, C_V_DUP, C_V_DUP_LATE, C_N };
 static const char *const k_cname[C_N] = {"reset", "report", "value", "enable", "cond", "norec", "surf", "other", "surf_b", "q_put", "zero", "split",
     "noreset", "noroom", "unmapped", "cpuw", "miss_surf", "miss_other", "ts", "ts_fail", "v_list", "v_known", "v_unknown", "v_full", "w_ask",
     "w_yes", "w_done", "w_no", "draws", "draw_skip", "draw_cond", "cond_a", "cond_v", "cond_always", "cond_noext", "cond_pair", "cond_nopool",
-    "cond_mode", "cond_flush", "disp", "disp_skip", "disp_cond", "flush_comp", "type_other", "noq", "w_small", "w_kind0", "w_kind1", "w_kind2", "ab_b", "cond_ab"};
+    "cond_mode", "cond_flush", "disp", "disp_skip", "disp_cond", "flush_comp", "type_other", "noq", "w_small", "w_kind0", "w_kind1", "w_kind2", "ab_b", "cond_ab", "v_dup", "v_dup_late"};
 static _Atomic uint64_t c_[C_N];
 #define CNT(k) atomic_fetch_add_explicit(&c_[k], 1, RLX)
+static uint64_t vc_stat(const char *n);   // [3.5b 26.11] the VIS=2 check's counters ("vc_checked", "vc_viol", ...)
 uint64_t etr_vkn_vis_stat(const char *n) {
     for (int k = 0; k < C_N; k++) if (!strcmp(n, k_cname[k])) return atomic_load(&c_[k]);
+    if (!strncmp(n, "vc_", 3)) return vc_stat(n + 3);
     if (!strcmp(n, "scheme")) return (uint64_t)(int64_t)etr_vkn_vis_scheme();
     if (!strcmp(n, "cpuq")) return (uint64_t)g_cpuq;
     if (!strcmp(n, "tsmode")) return (uint64_t)g_ts;
@@ -180,7 +189,25 @@ typedef struct {
     int cslot, creq;                        // [С4/1 fast30] its surface slot (-1 = not a surface address): the stale census names it
     int disp_cond;                          // a block begun around a dispatch
     int cls, wkind, wsmall;                 // [3.5 26.11] this recording's A/B class (CL_*; 0 = none), its writer kind; the coming draw is small
+    // [3.5b 26.11] the bracket as the VIS=2 check names it: its first draw (program key, count, pipeline word), the kinds of its draws
+    // (bit per kind), pass ends inside it; the recording's serial (the duplicate-slot table), the ring slot
+    uint64_t bkey, bword; uint32_t bcount, bkinds, bends, bind; uint32_t gen, rslot;
 } vctx;
+// [3.5b 26.11] a slot listed twice in one recording: the later entry decides pred (vkn_vis_v_supersede); per context, by slot, lazily
+typedef struct { uint32_t gen, ent; } vseen;
+static vseen *g_seen[CTX_N];
+// [3.5b 26.11] VIS=2: what each list entry of a (context, ring slot) was, read back when the slot comes round again (its GPU work done)
+typedef struct { uint64_t key, word; uint32_t slot, count, kinds, ends, draws, ind, frame, prev_q; } vinfo;
+static vinfo *g_inf[CTX_N][VKN_MT_RING]; static uint32_t g_ninf[CTX_N][VKN_MT_RING];
+enum { VC_CHECKED, VC_VIOL, VC_GPUVIS, VC_VIOL_W, VC_VIOL_MULTI, VC_VIOL_ENDS, VC_VIOL_IND, VC_VIOL_PREVVIS, VC_VIOL_SAMEPREV, VC_VIOL_SMALL, VC_VIOL_FIRST,
+       VC_VIOL_LEQ, VC_VIOL_GEQ, VC_VIOL_ALW, VC_VIOL_EQ, VC_VIOL_NOWRITE, VC_VIOL_BIAS, VC_VIOL_NOTEST, VC_N };
+static _Atomic uint64_t g_vc[VC_N]; static _Atomic uint32_t g_vlog;
+static uint64_t vc_stat(const char *n) {
+    static const char *const k[VC_N] = {"checked", "viol", "gpuvis", "viol_w", "viol_multi", "viol_ends", "viol_ind", "viol_prevvis", "viol_sameprev", "viol_small",
+                                        "viol_first", "viol_leq", "viol_geq", "viol_alw", "viol_eq", "viol_nowrite", "viol_bias", "viol_notest"};
+    for (int i = 0; i < VC_N; i++) if (!strcmp(n, k[i])) return atomic_load(&g_vc[i]);
+    return 0;
+}
 static vctx g_c[CTX_N];
 static pthread_mutex_t g_cmu = PTHREAD_MUTEX_INITIALIZER;
 static vctx *cx(etr_vkn_rec *r) {
@@ -216,8 +243,57 @@ static void gpu_words(vctx *c, uint64_t a, uint32_t lo, uint32_t hi) {
 static void pass_end_hook(uint32_t ctx) {   // vkn_rpass, before vkCmdEndRenderPass of this context
     if (ctx >= CTX_N || !g_c[ctx].v || !vkn_vis_rec_cb(g_c[ctx].v)) return;
     vctx *c = &g_c[ctx];
+    if (c->br == BR_OPEN) c->bends++;   // [3.5b 26.11]
     if (vkn_vis_q_active(c->v)) { vkn_vis_q_end(c->v); if (c->br == BR_OPEN) c->split = 1; }   // the next draw of the bracket begins another
     vkn_vis_pass_end(c->v);
+}
+// [3.5b 26.11] VIS=2: the entries the slot's previous recording listed, now that its GPU work is done (vkn_mtf_begin waited for it): the
+// query count (cnt) against the flag, on the CPU, with what each bracket was - a violation (count > 0, flag not set) is named: context,
+// surface slot, count, the bracket's first draw (program key, kind, indices, depth state), its draws / kinds, pass ends inside, and the
+// entry before it in the list (a count leaking from the previous bracket into this query looks like: previous visible, this count small).
+static void check_slot(int ctx, uint32_t rs) {
+    const vinfo *inf = g_inf[ctx][rs]; const uint32_t n = g_ninf[ctx][rs];
+    const uint32_t *list = vkn_vis_test_buf("list"), *cnt = vkn_vis_test_buf("cnt"), *flag = vkn_vis_test_buf("flag");
+    if (!inf || !n || !list || !cnt || !flag) return;
+    const uint64_t base = ((uint64_t)ctx * VKN_MT_RING + rs) * VKN_VIS_LIST_MAX;
+    int prev = -1;
+    for (uint32_t k = 0; k < n && k < VKN_VIS_LIST_MAX; k++) {
+        const uint32_t *e = list + (base + k) * 4;
+        if (!(e[3] & 1u) || !e[2]) { if (e[3] & 1u) prev = (int)k; continue; }
+        const uint32_t q = cnt[base + k], vis = flag[e[1] & (VKN_VIS_RING - 1)] == e[1];
+        atomic_fetch_add_explicit(&g_vc[VC_CHECKED], 1, RLX);
+        if (vis) atomic_fetch_add_explicit(&g_vc[VC_GPUVIS], 1, RLX);
+        if (q && !vis) {
+            const vinfo *x = &inf[k];
+            vkn_pso_nvn d; vkn_pso_decode(x->word, &d);
+            const int pv = prev >= 0 && cnt[base + (uint32_t)prev] != 0;
+            atomic_fetch_add_explicit(&g_vc[VC_VIOL], 1, RLX);
+            if (x->kinds & 2) atomic_fetch_add_explicit(&g_vc[VC_VIOL_W], 1, RLX);
+            if (x->draws > 1) atomic_fetch_add_explicit(&g_vc[VC_VIOL_MULTI], 1, RLX);
+            if (x->ends) atomic_fetch_add_explicit(&g_vc[VC_VIOL_ENDS], 1, RLX);
+            if (x->ind) atomic_fetch_add_explicit(&g_vc[VC_VIOL_IND], 1, RLX);
+            if (pv) atomic_fetch_add_explicit(&g_vc[VC_VIOL_PREVVIS], 1, RLX);
+            if (prev >= 0 && inf[prev].slot == x->slot) atomic_fetch_add_explicit(&g_vc[VC_VIOL_SAMEPREV], 1, RLX);
+            if (q <= 16) atomic_fetch_add_explicit(&g_vc[VC_VIOL_SMALL], 1, RLX);
+            if (prev < 0) atomic_fetch_add_explicit(&g_vc[VC_VIOL_FIRST], 1, RLX);
+            if (!d.depth_test) atomic_fetch_add_explicit(&g_vc[VC_VIOL_NOTEST], 1, RLX);
+            else {
+                const int f = d.depth_func;
+                atomic_fetch_add_explicit(&g_vc[f == 4 ? VC_VIOL_LEQ : f == 7 ? VC_VIOL_GEQ : f == 8 ? VC_VIOL_ALW : VC_VIOL_EQ], 1, RLX);
+                if (!d.depth_write) atomic_fetch_add_explicit(&g_vc[VC_VIOL_NOWRITE], 1, RLX);
+            }
+            if (d.poly_offset) atomic_fetch_add_explicit(&g_vc[VC_VIOL_BIAS], 1, RLX);
+            if (atomic_fetch_add_explicit(&g_vlog, 1, RLX) < 12)
+                LOG(RED "[vkn] vis VIS=2 violation [3.5b]: context %d, surface slot %u, query %u samples, flag not set (stamp %u, entry %u of %u); its first draw: program "
+                    "%016llx, %s, %u indices%s, depth test %d write %d func %d bias %d stencil %d; draws %u, kinds %#x (1 none, 2 writer, 4 own fragment stage), pass ends "
+                    "inside %u; the entry before it: %s slot %u query %u flag %s; frame %u",
+                    ctx, x->slot, q, e[1], k, n, (unsigned long long)x->key, x->kinds & 2 ? "writer variant" : x->kinds & 4 ? "own fragment stage" : "no fragment stage", x->count,
+                    x->ind ? " (indirect)" : "", d.depth_test, d.depth_write, d.depth_func, d.poly_offset, d.stencil_test, x->draws, x->kinds, x->ends, prev >= 0 ? "measured," : "none,",
+                    prev >= 0 ? inf[prev].slot : 0, prev >= 0 ? cnt[base + (uint32_t)prev] : 0,
+                    prev >= 0 ? (flag[list[(base + (uint32_t)prev) * 4 + 1] & (VKN_VIS_RING - 1)] == list[(base + (uint32_t)prev) * 4 + 1] ? "set" : "not set") : "-", x->frame);
+        }
+        prev = (int)k;
+    }
 }
 void etr_vkn_vis_rec_begin(etr_vkn_rec *r, VkCommandBuffer cb, uint32_t slot) {
     if (!g_inst || g_mode != VKN_NATIVE) return;
@@ -225,7 +301,9 @@ void etr_vkn_vis_rec_begin(etr_vkn_rec *r, VkCommandBuffer cb, uint32_t slot) {
     decide();
     vctx *c = &g_c[i];
     if (!c->v) { pthread_mutex_lock(&g_cmu); if (!c->v) c->v = vkn_vis_rec_new((uint32_t)i); pthread_mutex_unlock(&g_cmu); if (!c->v) return; }
+    if (g_scheme == 2 && slot < VKN_MT_RING) check_slot(i, slot);   // [3.5b 26.11] before the list of this slot is written again
     vkn_vis_rec_begin(c->v, cb, slot);
+    c->gen++; c->rslot = slot < VKN_MT_RING ? slot : 0; if (g_scheme == 2 && slot < VKN_MT_RING) g_ninf[i][slot] = 0;
     c->br = BR_NONE; c->segs = 0; c->q = -1; c->split = 0; c->use_q = c->use_w = 0; c->draws = c->wrote = c->wask = 0; c->cu = CU_ALWAYS; c->disp_cond = 0; c->creq = 0; c->cslot = -1;
     // [3.5 26.11] the A/B class of this recording: the frame (presents so far) modulo the classes; the profiler gets it as a tag
     c->cls = CL_NONE; c->wkind = g_wkind; c->wsmall = 0;
@@ -261,11 +339,32 @@ static void n_reset(NVNcommandBuffer *cb, NVNcounterType t) {
     if (t != NVN_COUNTER_TYPE_SAMPLES_PASSED) { CNT(C_TYPE_OTHER); return; }
     if (vkn_vis_q_active(c->v)) vkn_vis_q_end(c->v);   // (counted samples before a reset are thrown away, as NVN zeroes the counter)
     c->br = BR_OPEN; c->segs = 0; c->q = -1; c->split = 0; c->qfail = 0; c->draws = c->wrote = c->wask = 0;
+    c->bkey = c->bword = 0; c->bcount = c->bkinds = c->bends = c->bind = 0;   // [3.5b 26.11]
     // the guess of the bracket's kind (its address comes at the Report): the context's last bracket
     const int surf = c->last_surf;
     c->use_q = surf ? g_scheme == 1 || g_scheme == 2 : g_cpuq;
     c->use_w = surf && g_scheme >= 2 && c->cls != CL_B && c->cls != CL_B_NOSORT;   // [3.5 26.11] (classes "б" of the A/B: no writer)
     if (c->use_w) c->stamp = vkn_vis_v_stamp(&c->sdyn);
+}
+// [3.5b 26.11] a list entry was written: a slot listed before in this recording is superseded (the later bracket decides pred, as the
+// Switch's last report of a counter decides its condition); VIS=2 keeps what the bracket was for check_slot
+static void list_note(vctx *c, uint32_t slot) {
+    const int ci = (int)(c - g_c); if (ci < 0 || ci >= CTX_N) return;
+    const uint32_t ent = vkn_vis_v_listed(c->v) - 1; slot %= VKN_VIS_SLOTS;
+    if (!g_seen[ci]) g_seen[ci] = calloc(VKN_VIS_SLOTS, sizeof *g_seen[ci]);
+    vseen *sv = g_seen[ci] ? &g_seen[ci][slot] : NULL;
+    if (sv) {
+        if (sv->gen == c->gen) { CNT(C_V_DUP); if (vkn_vis_v_supersede(c->v, sv->ent)) CNT(C_V_DUP_LATE); }
+        sv->gen = c->gen; sv->ent = ent;
+    }
+    if (g_scheme != 2 || c->rslot >= VKN_MT_RING || ent >= VKN_VIS_LIST_MAX) return;
+    vinfo **t = &g_inf[ci][c->rslot];
+    if (!*t) *t = calloc(VKN_VIS_LIST_MAX, sizeof **t);
+    if (!*t) return;
+    vinfo *x = &(*t)[ent];
+    x->slot = slot; x->key = c->bkey; x->word = c->bword; x->count = c->bcount; x->kinds = c->bkinds; x->ends = c->bends; x->draws = (uint32_t)c->draws; x->ind = c->bind;
+    x->frame = etr_vkn_frame_presents ? (uint32_t)etr_vkn_frame_presents() : 0;
+    g_ninf[ci][c->rslot] = ent + 1;
 }
 static void report_ts(vctx *c, uint64_t a, uint64_t value) {
     VkBuffer b; uint64_t off;
@@ -293,11 +392,13 @@ static void n_report(NVNcommandBuffer *cb, NVNcounterType t, NVNbufferAddress a)
     if (surf && g_scheme == 0) { CNT(C_SURF_B); return; }   // "б": nobody reads it (the conditions are not applied)
     if (surf && g_scheme >= 2) {   // "в": the fold decides pred[slot]
         const int known = open && c->use_w && c->wrote == c->draws;   // (no draw: known, nothing passed -> hidden, as "а" gives 0)
+        int listed = 0;
         if (open && c->use_w) {
-            if (!vkn_vis_v_list(c->v, (uint32_t)slot, c->stamp, known, g_scheme == 2 && single ? c->q : -1)) { CNT(C_V_LIST); CNT(known ? C_V_KNOWN : C_V_UNKNOWN); }
+            if (!vkn_vis_v_list(c->v, (uint32_t)slot, c->stamp, known, g_scheme == 2 && single ? c->q : -1)) { CNT(C_V_LIST); CNT(known ? C_V_KNOWN : C_V_UNKNOWN); listed = 1; }
             else CNT(C_V_FULL);
-        } else if (!vkn_vis_v_list(c->v, (uint32_t)slot, 0, 0, -1)) { CNT(C_V_LIST); CNT(c->cls == CL_B || c->cls == CL_B_NOSORT ? C_AB_B : C_V_UNKNOWN); }   // not flagged (a wrong guess / A/B "б"): visible
+        } else if (!vkn_vis_v_list(c->v, (uint32_t)slot, 0, 0, -1)) { CNT(C_V_LIST); CNT(c->cls == CL_B || c->cls == CL_B_NOSORT ? C_AB_B : C_V_UNKNOWN); listed = 1; }   // not flagged (a wrong guess / A/B "б"): visible
         else CNT(C_V_FULL);
+        if (listed) list_note(c, (uint32_t)slot);
         return;
     }
     // "а" surfaces, views and CPU-read counters: the count of the bracket's query at the address (64 bits), or a value we know
@@ -373,6 +474,12 @@ int etr_vkn_vis_draw_begin(etr_vkn_rec *r) {
     else if (vkn_vis_cond_open(c->v)) vkn_vis_cond_end(c->v);
     if (c->br == BR_OPEN) {
         c->draws++;
+        if (g_scheme >= 2 && etr_vkn_draw_cur) {   // [3.5b 26.11]
+            uint64_t key = 0; int kind = 0, ind = 0; uint32_t n = 0; const int ci = etr_vkn_rec_ctx_index(r);
+            etr_vkn_draw_cur(ci, &key, &kind, &n, &ind);
+            if (c->draws == 1) { c->bkey = key; c->bcount = n; c->bind = (uint32_t)ind; const vkn_pso_key *pk = etr_vkn_state_key ? etr_vkn_state_key(ci) : NULL; c->bword = pk ? pk->word : 0; }
+            c->bkinds |= 1u << (kind & 3);
+        }
         if (c->wask) c->wask = 0; else if (c->use_w) CNT(C_W_NO);   // a draw of a flagged bracket nobody asked the writer for
         if (c->use_q && !vkn_vis_q_active(c->v) && !c->qfail) { const int q = vkn_vis_q_begin(c->v); if (q >= 0) { c->segs++; c->q = q; } else c->qfail = 1; }
     }
@@ -520,6 +627,22 @@ void etr_vkn_vis_census(void) {
         LOG("[vkn] vis \"в\" writer [3.5]: kind %d (DM_VK_NATIVE_VIS_W), given by kind store / check / one %llu / %llu / %llu; small draws without it %llu (DM_VK_NATIVE_VIS_WMIN=%d); "
             "A/B (DM_VK_NATIVE_VIS_AB=%#x, %d classes): \"б\" brackets listed visible %llu, conditions not applied %llu",
             g_wkind, V(C_W_KIND0), V(C_W_KIND1), V(C_W_KIND2), V(C_W_SMALL), g_wmin, g_ab, g_ab_n, V(C_AB_B), V(C_COND_AB));
+        if (g_scheme == 2) {   // [3.5b 26.11]
+            uint64_t v[VC_N]; for (int k = 0; k < VC_N; k++) v[k] = atomic_load(&g_vc[k]);
+            LOG("%s[vkn] vis VIS=2 check on the CPU [3.5b] (each list entry when its ring slot comes round): checked %llu (flag set %llu), VIOLATIONS %llu; of them: with the "
+                "writer %llu, several draws %llu, a pass end inside %llu, indirect %llu, the entry before visible %llu (a count leaking from it would look so), the entry before "
+                "of the same slot %llu, count <= 16 %llu, first in its list %llu; depth func LEQUAL %llu / GEQUAL %llu / ALWAYS %llu / other %llu, no depth write %llu, no depth "
+                "test %llu, depth bias %llu; slots listed twice in one recording %llu (the later decides; too late to mark %llu)",
+                v[VC_VIOL] ? RED : "", (unsigned long long)v[VC_CHECKED], (unsigned long long)v[VC_GPUVIS], (unsigned long long)v[VC_VIOL], (unsigned long long)v[VC_VIOL_W],
+                (unsigned long long)v[VC_VIOL_MULTI], (unsigned long long)v[VC_VIOL_ENDS], (unsigned long long)v[VC_VIOL_IND], (unsigned long long)v[VC_VIOL_PREVVIS],
+                (unsigned long long)v[VC_VIOL_SAMEPREV], (unsigned long long)v[VC_VIOL_SMALL], (unsigned long long)v[VC_VIOL_FIRST], (unsigned long long)v[VC_VIOL_LEQ],
+                (unsigned long long)v[VC_VIOL_GEQ], (unsigned long long)v[VC_VIOL_ALW], (unsigned long long)v[VC_VIOL_EQ], (unsigned long long)v[VC_VIOL_NOWRITE],
+                (unsigned long long)v[VC_VIOL_NOTEST], (unsigned long long)v[VC_VIOL_BIAS], V(C_V_DUP), V(C_V_DUP_LATE));
+            const char *tu = getenv("TU_DM_OPT");
+            if (v[VC_VIOL] && tu && (strstr(tu, "occ") || !strcmp(tu, "all")))
+                LOG(RED "[vkn] vis VIS=2: TU_DM_OPT=%s has \"occ\" (the patched Turnip ends occlusion queries without a WFI each): the \"а\" counts may carry samples of the "
+                    "previous bracket; repeat with TU_DM_OPT without occ before reading the violations as errors of \"в\"", tu);
+        }
         if (have && g_scheme == 2)
             LOG("%s[vkn] vis \"в\" against \"а\" (GPU counters since start): both visible %u, both hidden %u, drawn by \"в\" for nothing %u, VIOLATIONS %u (query > 0, flag hidden; "
                 "first slots %u %u %u %u), unknown %u", m.violations ? RED : "", m.both_vis, m.both_hidden, m.flag_only, m.violations, m.first_bad[0], m.first_bad[1],
@@ -529,6 +652,9 @@ void etr_vkn_vis_census(void) {
 }
 void etr_vkn_vis_test_reset(void) {
     atomic_store(&g_decided, 0); g_scheme = -1; g_ab_n = 0;
+    for (int k = 0; k < VC_N; k++) atomic_store(&g_vc[k], 0);
+    atomic_store(&g_vlog, 0);
+    for (int i = 0; i < CTX_N; i++) for (int s = 0; s < VKN_MT_RING; s++) g_ninf[i][s] = 0;
     for (int i = 0; i < CTX_N; i++) { vkn_vis_rec *v = g_c[i].v; memset(&g_c[i], 0, sizeof g_c[i]); g_c[i].v = v; if (v) vkn_vis_rec_begin(v, VK_NULL_HANDLE, 0); }
     for (int k = 0; k < C_N; k++) atomic_store(&c_[k], 0);
 }

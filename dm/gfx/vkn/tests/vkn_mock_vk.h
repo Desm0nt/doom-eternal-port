@@ -37,6 +37,8 @@
 #ifndef VKN_MOCK_VK_H
 #define VKN_MOCK_VK_H
 #include <sys/mman.h>
+#include <sys/syscall.h>   // [3.4] memfd_create (mk_fd_ext)
+#include <unistd.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -82,6 +84,7 @@ typedef struct mk_gp {   // a graphics pipeline create info, deep
     uint32_t natt; VkPipelineColorBlendAttachmentState att[8];
     uint32_t ndyn; VkDynamicState dyn[8];
     VkPipelineLayout layout; VkRenderPass pass; uint32_t subpass; VkPipelineCache cache;
+    uint64_t pc_hash;   // [ETERNAL 3.3] the pipeline's content as a driver would see it (modules by code, pass formats; no handles)
 } mk_gp;
 typedef struct mk_obj {
     int kind, live;
@@ -115,6 +118,7 @@ typedef struct mk_obj {
     uint16_t *dpx;                                                // [stage 5.1 A5] D16 image: the depth model's texels (mk_depth_on)
     uint64_t mmap_len;                                            // [ETERNAL pool] memory: cpu is an mmap of this length
     int placed;                                                   // [pool fix 2] memory: cpu was moved to a placed address (vkMapMemory2KHR)
+    int xfd1;                                                     // [3.4] memory: exportable with mk_fd_ext: cpu maps this memfd (fd + 1; 0 = none)
     uint8_t *ipx; uint64_t ipx_n;                                 // [ETERNAL 2.12] image: its texels (mk_img_on), layer-major, levels inside, tight block rows
 } mk_obj;
 
@@ -211,7 +215,7 @@ static void mk_del(uint64_t h, int kind) {
         mk_err("destroy of %s %#llx while a pending submission uses it", mk_kind_name[kind], (unsigned long long)h);
     if (!o) mk_err("destroy of %s %#llx that is not a live %s", mk_kind_name[kind], (unsigned long long)h, mk_kind_name[kind]);
     else {
-        o->live = 0; mk_destroyed[kind]++; if (kind == MK_MEMORY) { if (o->mmap_len) munmap(o->cpu, (size_t)o->mmap_len); else free(o->cpu); o->cpu = NULL; }
+        o->live = 0; mk_destroyed[kind]++; if (kind == MK_MEMORY) { if (o->mmap_len) munmap(o->cpu, (size_t)o->mmap_len); else free(o->cpu); o->cpu = NULL; if (o->xfd1) close(o->xfd1 - 1); o->xfd1 = 0; }
         if (kind == MK_IMAGE) { free(o->dpx); o->dpx = NULL; free(o->ipx); o->ipx = NULL; }   // [stage 5.1 A5]; [ETERNAL 2.12] ipx
         if (kind == MK_QPOOL) { free(o->qv); o->qv = NULL; free(o->qocc); o->qocc = NULL; free(o->qst); o->qst = NULL; }   // [2.8]
         if (kind == MK_DPOOL)   // its sets die with it
@@ -310,10 +314,12 @@ void vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice p, VkPhysicalDeviceMem
 }
 static float mk_ts_period MK_U; static uint32_t mk_api_version MK_U; static int mk_feat_vis MK_U;   // [2.8] timestampPeriod; [ETERNAL 2.6] (0 = as before)
 static uint32_t mk_ssbo_range MK_U;   // [ETERNAL 2.12] limits.maxStorageBufferRange (0 = as before: the other tests' device)
+static uint8_t mk_uuid0 MK_U;   // [ETERNAL 3.3] the first byte of pipelineCacheUUID (the pipeline cache model below)
 void vkGetPhysicalDeviceProperties(VkPhysicalDevice p, VkPhysicalDeviceProperties *o) {
     (void)p; memset(o, 0, sizeof *o);
     o->limits.maxStorageBufferRange = mk_ssbo_range;
     o->apiVersion = VK_API_VERSION_1_1; o->vendorID = 0x5143; o->driverVersion = 1; strcpy(o->deviceName, "mock GPU");
+    o->pipelineCacheUUID[0] = mk_uuid0;   /* [ETERNAL 3.3] */
     o->limits.timestampPeriod = mk_ts_period;   /* [2.8] */
     o->limits.maxSamplerAnisotropy = 16.0f; o->limits.maxDescriptorSetUniformBuffersDynamic = mk_dyn_limit; o->limits.minUniformBufferOffsetAlignment = 64; o->limits.maxPerStageDescriptorInputAttachments = 8; o->limits.maxDescriptorSetInputAttachments = 8;   /* [P10] */
     o->limits.maxPerStageDescriptorSampledImages = o->limits.maxDescriptorSetSampledImages = mk_sampled_limit;   /* [ETERNAL 1.5] */
@@ -373,13 +379,22 @@ void vkGetImageMemoryRequirements(VkDevice d, VkImage img, VkMemoryRequirements 
     r->size = (px * 16 * 2 + 4095) & ~4095ull; r->alignment = 4096; r->memoryTypeBits = mk_mem_bits();
     pthread_mutex_unlock(&mk_mu);
 }
+// [3.4] VK_KHR_external_memory_fd export (mk_fd_ext = 1: vkGetDeviceProcAddr hands out vkGetMemoryFdKHR): exportable host-visible memory
+// is a memfd mapped MAP_SHARED (the "dma-buf"); vkGetMemoryFdKHR gives a dup of it, so a CPU mapping of that fd elsewhere sees what the
+// mock GPU reads and writes (buffers bound to the memory read / write its cpu mapping). mk_fd_fail: the next N vkGetMemoryFdKHR fail.
+static int mk_fd_ext MK_U, mk_fd_fail MK_U; static uint64_t mk_fd_exports MK_U, mk_fd_gets MK_U;
 VkResult vkAllocateMemory(VkDevice d, const VkMemoryAllocateInfo *ai, const VkAllocationCallbacks *a, VkDeviceMemory *out) {
     (void)a; mk_dev_check(d, "vkAllocateMemory");
     if (mk_fail_alloc > 0) { mk_fail_alloc--; return VK_ERROR_OUT_OF_DEVICE_MEMORY; }   // [ETERNAL pool]
     if (ai->memoryTypeIndex >= mk_mem_n || !ai->allocationSize) mk_err("vkAllocateMemory: type %u size %llu", ai->memoryTypeIndex, (unsigned long long)ai->allocationSize);
     pthread_mutex_lock(&mk_mu); mk_obj *o; const uint64_t h = mk_new(MK_MEMORY, &o); o->size = ai->allocationSize; o->mem_type = ai->memoryTypeIndex;
     for (const VkBaseInStructure *x = (const VkBaseInStructure *)ai->pNext; x; x = x->pNext) if (x->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO) o->exportable = 1;   // [2.11]
-    if (ai->memoryTypeIndex < mk_mem_n && (mk_mem_fl[ai->memoryTypeIndex] & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {   // [ETERNAL pool] page aligned, zeroed
+    if (ai->memoryTypeIndex < mk_mem_n && (mk_mem_fl[ai->memoryTypeIndex] & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && o->exportable && mk_fd_ext) {   // [3.4] a dma-buf export: a memfd
+        const size_t len = (size_t)((ai->allocationSize + 4095) & ~4095ull);
+        const int fd = (int)syscall(SYS_memfd_create, "mk-dmabuf", 0);
+        void *p = fd >= 0 && !ftruncate(fd, (off_t)len) ? mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+        if (p != MAP_FAILED) { o->cpu = p; o->mmap_len = len; o->xfd1 = fd + 1; mk_fd_exports++; } else if (fd >= 0) close(fd);
+    } else if (ai->memoryTypeIndex < mk_mem_n && (mk_mem_fl[ai->memoryTypeIndex] & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {   // [ETERNAL pool] page aligned, zeroed
         const size_t len = (size_t)((ai->allocationSize + 4095) & ~4095ull);
 #ifdef MAP_32BIT   // below 2 GB on x86-64: route B pools must lie below 2^40 (the sanitizers keep the low 2 GB for the application)
         void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
@@ -527,9 +542,31 @@ VkResult vkCreateFramebuffer(VkDevice d, const VkFramebufferCreateInfo *ci, cons
     *out = (VkFramebuffer)(uintptr_t)h; return VK_SUCCESS;
 }
 void vkDestroyFramebuffer(VkDevice d, VkFramebuffer f, const VkAllocationCallbacks *a) { (void)a; (void)d; mk_del((uint64_t)(uintptr_t)f, MK_FB); }
+// [ETERNAL 3.3] a pipeline cache model: a cache holds the content hashes (mk_gp.pc_hash) of the pipelines built through it; its data is
+// the Vulkan header (32 bytes: length, version one, vendor, device, pipelineCacheUUID) + the hashes; data with another header (or torn)
+// gives an empty cache, as drivers do (mk_pc_bad_data counts it). mk_pc_hits / mk_pc_misses: graphics builds through a cache that had /
+// lacked the pipeline. mk_uuid0: the first byte of the device's pipelineCacheUUID (a "driver update").
+enum { MK_PC_MAX = 8 };
+static struct { uint64_t h; uint64_t *v; uint32_t n, cap; } mk_pc[MK_PC_MAX]; static uint32_t mk_npc;
+static int mk_pc_hits MK_U, mk_pc_misses MK_U, mk_pc_bad_data MK_U, mk_pc_loaded MK_U;
+static int mk_pc_of(uint64_t h) { for (uint32_t i = 0; i < mk_npc; i++) if (mk_pc[i].h == h) return (int)i; return -1; }   // under mk_mu
+static int mk_pc_add(int c, uint64_t v) {   // under mk_mu: 1 = it was there
+    for (uint32_t i = 0; i < mk_pc[c].n; i++) if (mk_pc[c].v[i] == v) return 1;
+    if (mk_pc[c].n == mk_pc[c].cap) { mk_pc[c].cap = mk_pc[c].cap ? mk_pc[c].cap * 2 : 64; mk_pc[c].v = (uint64_t *)realloc(mk_pc[c].v, 8 * mk_pc[c].cap); }
+    mk_pc[c].v[mk_pc[c].n++] = v; return 0;
+}
 VkResult vkCreatePipelineCache(VkDevice d, const VkPipelineCacheCreateInfo *ci, const VkAllocationCallbacks *a, VkPipelineCache *out) {
-    (void)a; (void)ci; mk_dev_check(d, "vkCreatePipelineCache");
-    pthread_mutex_lock(&mk_mu); mk_obj *o; const uint64_t h = mk_new(MK_PCACHE, &o); pthread_mutex_unlock(&mk_mu);
+    (void)a; mk_dev_check(d, "vkCreatePipelineCache");
+    pthread_mutex_lock(&mk_mu); mk_obj *o; const uint64_t h = mk_new(MK_PCACHE, &o);
+    if (mk_npc < MK_PC_MAX) {
+        const int c = (int)mk_npc++; memset(&mk_pc[c], 0, sizeof mk_pc[c]); mk_pc[c].h = h;
+        if (ci && ci->initialDataSize) {
+            const uint8_t *b = (const uint8_t *)ci->pInitialData; uint32_t hd[4] = {0, 0, 0, 0}; if (ci->initialDataSize >= 32) memcpy(hd, b, 16);
+            if (ci->initialDataSize < 32 || hd[0] != 32 || hd[1] != VK_PIPELINE_CACHE_HEADER_VERSION_ONE || hd[2] != 0x5143 || hd[3] != 0 || b[16] != mk_uuid0 || (ci->initialDataSize - 32) % 8) mk_pc_bad_data++;
+            else for (size_t i = 32; i + 8 <= ci->initialDataSize; i += 8) { uint64_t v; memcpy(&v, b + i, 8); mk_pc_add(c, v); mk_pc_loaded++; }
+        }
+    }
+    pthread_mutex_unlock(&mk_mu);
     *out = (VkPipelineCache)(uintptr_t)h; return VK_SUCCESS;
 }
 static int mk_pipe_fail_calls;
@@ -555,6 +592,24 @@ VkResult vkCreateGraphicsPipelines(VkDevice d, VkPipelineCache cache, uint32_t n
     g->natt = ci->pColorBlendState->attachmentCount; if (g->natt) memcpy(g->att, ci->pColorBlendState->pAttachments, sizeof *g->att * g->natt);
     g->ndyn = ci->pDynamicState ? ci->pDynamicState->dynamicStateCount : 0; if (g->ndyn) memcpy(g->dyn, ci->pDynamicState->pDynamicStates, sizeof *g->dyn * g->ndyn);
     g->layout = ci->layout; g->pass = ci->renderPass; g->subpass = ci->subpass; g->cache = cache;
+    {   // [ETERNAL 3.3] the content hash; a build through a cache: hit / miss
+        uint64_t x = 1469598103934665603ull;
+#define MK_FOLD(p, n) do { const uint8_t *q_ = (const uint8_t *)(p); for (size_t i_ = 0; i_ < (size_t)(n); i_++) x = (x ^ q_[i_]) * 1099511628211ull; } while (0)
+        MK_FOLD(&g->nst, 4);
+        for (uint32_t i = 0; i < ci->stageCount; i++) { const mk_obj *m = mk_find((uint64_t)(uintptr_t)ci->pStages[i].module, MK_SMOD); const uint64_t c = m ? m->code_hash : 0; MK_FOLD(&ci->pStages[i].stage, 4); MK_FOLD(&c, 8); }
+        MK_FOLD(&g->nbind, 4); MK_FOLD(g->bind, sizeof *g->bind * g->nbind); MK_FOLD(&g->nattr, 4); MK_FOLD(g->attr, sizeof *g->attr * g->nattr);
+        MK_FOLD(&g->topo, 4); MK_FOLD(&g->restart, 4); MK_FOLD(&g->rs.polygonMode, 4); MK_FOLD(&g->rs.cullMode, 4); MK_FOLD(&g->rs.frontFace, 4); MK_FOLD(&g->rs.depthBiasEnable, 4);
+        MK_FOLD(&g->samples, 4); MK_FOLD(&g->has_ds, 4);
+        if (g->has_ds) { MK_FOLD(&g->ds.depthTestEnable, 4); MK_FOLD(&g->ds.depthWriteEnable, 4); MK_FOLD(&g->ds.depthCompareOp, 4); MK_FOLD(&g->ds.stencilTestEnable, 4); MK_FOLD(&g->ds.front, sizeof g->ds.front); MK_FOLD(&g->ds.back, sizeof g->ds.back); }
+        MK_FOLD(&g->natt, 4); MK_FOLD(g->att, sizeof *g->att * g->natt); MK_FOLD(&g->ndyn, 4); MK_FOLD(g->dyn, sizeof *g->dyn * g->ndyn); MK_FOLD(&g->subpass, 4);
+        const mk_obj *rp = mk_find((uint64_t)(uintptr_t)ci->renderPass, MK_RP);
+        if (rp) { MK_FOLD(&rp->rp.natt, 4); for (uint32_t i = 0; i < rp->rp.natt; i++) { MK_FOLD(&rp->rp.att[i].format, 4); MK_FOLD(&rp->rp.att[i].samples, 4); }
+                  MK_FOLD(&rp->rp.ncolor, 4); for (uint32_t i = 0; i < rp->rp.ncolor; i++) { const int un = rp->rp.color[i].attachment == VK_ATTACHMENT_UNUSED; MK_FOLD(&un, 4); } MK_FOLD(&rp->rp.has_depth, 4); }
+#undef MK_FOLD
+        g->pc_hash = x;
+        const int c = cache ? mk_pc_of((uint64_t)(uintptr_t)cache) : -1;
+        if (c >= 0) { if (mk_pc_add(c, x)) mk_pc_hits++; else mk_pc_misses++; }
+    }
     pthread_mutex_unlock(&mk_mu);
     *out = (VkPipeline)(uintptr_t)h; return VK_SUCCESS;
 }
@@ -818,7 +873,18 @@ void vkCmdClearDepthStencilImage(VkCommandBuffer cb, VkImage img, VkImageLayout 
     pthread_mutex_unlock(&mk_mu);
 }
 // (the warm-up's cache file, vkn_warm.c: no data in the mock)
-VkResult vkGetPipelineCacheData(VkDevice d, VkPipelineCache c, size_t *n, void *data) { (void)d; (void)c; (void)data; if (n) *n = 0; return VK_SUCCESS; }
+VkResult vkGetPipelineCacheData(VkDevice d, VkPipelineCache c, size_t *n, void *data) {   // [ETERNAL 3.3] the model above
+    (void)d; pthread_mutex_lock(&mk_mu);
+    const int i = mk_pc_of((uint64_t)(uintptr_t)c);
+    const size_t need = i < 0 ? 0 : 32 + 8 * (size_t)mk_pc[i].n; VkResult r = VK_SUCCESS;
+    if (!data) { if (n) *n = need; }
+    else if (i >= 0 && n) {
+        if (*n < need) r = VK_INCOMPLETE;
+        else { uint8_t *b = (uint8_t *)data; const uint32_t hd[4] = {32, VK_PIPELINE_CACHE_HEADER_VERSION_ONE, 0x5143, 0}; memcpy(b, hd, 16); memset(b + 16, 0, 16); b[16] = mk_uuid0;
+               memcpy(b + 32, mk_pc[i].v, 8 * (size_t)mk_pc[i].n); *n = need; }
+    } else if (n) *n = 0;
+    pthread_mutex_unlock(&mk_mu); return r;
+}
 // (the DM_VK_NATIVE_DUMP debug aid of vkn_pass.c, which the tests never switch on, and the shadow cache's verify read-back) [stage 5.1 A5]
 // logged only while the depth model is on (mk_depth_on): its replay writes the D16 texels of the region into the buffer's memory
 static int mk_depth_on;
@@ -961,8 +1027,16 @@ static VkResult VKAPI_CALL mk_unmap2(VkDevice d, const VkMemoryUnmapInfoKHR *ui)
     } else om->mapped = 0;
     pthread_mutex_unlock(&mk_mu); return r;
 }
+static VkResult VKAPI_CALL mk_get_fd(VkDevice d, const VkMemoryGetFdInfoKHR *gi, int *fd) {   // [3.4]
+    (void)d; pthread_mutex_lock(&mk_mu); mk_obj *om = mk_find((uint64_t)(uintptr_t)gi->memory, MK_MEMORY); VkResult r = VK_SUCCESS; *fd = -1;
+    if (mk_fd_fail > 0) { mk_fd_fail--; r = VK_ERROR_TOO_MANY_OBJECTS; }
+    else if (!om || !om->xfd1 || gi->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) { mk_err("vkGetMemoryFdKHR: not an exported memory"); r = VK_ERROR_INVALID_EXTERNAL_HANDLE; }
+    else { *fd = dup(om->xfd1 - 1); mk_fd_gets++; }
+    pthread_mutex_unlock(&mk_mu); return r;
+}
 PFN_vkVoidFunction vkGetDeviceProcAddr(VkDevice d, const char *name) {
     mk_dev_check(d, "vkGetDeviceProcAddr");
+    if (mk_fd_ext && !strcmp(name, "vkGetMemoryFdKHR")) return (PFN_vkVoidFunction)mk_get_fd;   // [3.4]
     if (mk_placed_ext && !strcmp(name, "vkMapMemory2KHR")) return (PFN_vkVoidFunction)mk_map2;     // [pool fix 2]
     if (mk_placed_ext && !strcmp(name, "vkUnmapMemory2KHR")) return (PFN_vkVoidFunction)mk_unmap2;
     if (mk_cond_ext && !strcmp(name, "vkCmdBeginConditionalRenderingEXT")) return (PFN_vkVoidFunction)mk_begin_cond;
