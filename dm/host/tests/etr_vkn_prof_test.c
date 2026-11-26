@@ -124,6 +124,7 @@ static void record(int c, int f) {
     void *cb = cbuf(c, f & 1);
     etr_vkn_rec *r = etr_vkn_rec_cur(cb);
     CHECK(r != NULL && etr_vkn_rec_ctx_index(r) == c && etr_vkn_rec_cb(r) != VK_NULL_HANDLE);
+    vkn_mprof_rec_tag((uint32_t)c, 1 + (uint32_t)(f & 1));   // [3.5 26.11] the A/B classes: even / odd frames (a no-op without timestamps)
     const tex_t *col[1] = {&g_tex[c]};
     setrt(cb, 1, col, c == 5 || c == 7 ? &g_tex[CTX_N] : NULL);   // DEPTH_OCCLUSION / OPAQUE with depth
     clearc(cb, 0.5f); if (c == 5) cleards(cb);
@@ -184,6 +185,7 @@ static void run_prof3(void) {
     setenv("DM_VK_NATIVE_DUMP", "3", 1); setenv("DM_VK_NATIVE_DUMP_DIR", g_dir, 1);
     setup(NULL);
     CHECK(etr_vkn_prof_level() == 3 && vkn_mprof_level() == 3);
+    { static const char *const k_tn[VKN_MP_TAGS] = {"", "even", "odd"}; vkn_mprof_tag_names(k_tn); }   // [3.5 26.11]
     frame(0, 0);
     usleep(2100000);   // the first detailed frame comes 2 s after the install
     for (int f = 1; f < 7; f++) frame(f, f >= 2);
@@ -251,6 +253,7 @@ int main(void) {
     HAS("[vkn] gpu by pass:  1."); HAS("pass fs=? RGBA8 64x32"); HAS("DEPTH_OCCLUSION pass fs=? RGBA8 +D32FS8 64x32"); HAS("compute cs=00000000c0ffee05");
     HAS("x2, draws 71, dispatches 0, MB load 0.01 store 0.02");   // the 64 x 32 RGBA8 target: cleared at the first begin (nothing loaded), loaded at the second; 8 KB stored each
     HAS("[vkn] gpu by pass: by context (ms, segments): MAIN");
+    HAS("[vkn] gpu by class/10s (frames alternated by the port"); HAS("1 \"even\": frames "); HAS(" | 2 \"odd\": frames "); HAS(" | mixed frames 0");   // [3.5 26.11]
     HAS("[vkn] top 20 by ms (plan 7a step 3; 1 detailed frames since start"); HAS("[vkn] top 20 by ms:  1.");
     HAS("[vkn] draw by part (1 of 64 draws,"); HAS("state+pipeline "); HAS("by thread (extrapolated ms a frame): tid ");
     HAS("[vkn] dump: DM_VK_NATIVE_DUMP: the colour targets of presents #3"); HAS("[vkn] dump: frame 3: 14 colour targets"); HAS("/dump-vkn-3 (tools/dump2png.py");

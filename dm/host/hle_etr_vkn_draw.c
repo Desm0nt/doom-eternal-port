@@ -91,6 +91,7 @@
 #include "hle_etr_vkn_view.h"    // [С4/1 fast28] storage views by the SPIR-V declaration, shapes
 #include "hle_etr_vkn_fault.h"   // [С4/1 fast28] crumbs, the zero sink, GPU-written marks
 #include "hle_etr_vkn_stack.h"   // [2.13] etr_vkn_caller (the first red line of a drop names the game's call site)
+#include "hle_etr_vkn_sort.h"    // [3.6 / 3.8 26.11] the sort of order-free draws, the pass census
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -116,6 +117,15 @@ __attribute__((weak)) int etr_vkn_vis_draw_begin(etr_vkn_rec *r) { (void)r; retu
 __attribute__((weak)) void etr_vkn_vis_draw_end(etr_vkn_rec *r) { (void)r; }
 __attribute__((weak)) int etr_vkn_vis_writer_get(etr_vkn_rec *r, uint32_t set_index, etr_vkn_vis_writer *w) { (void)r; (void)set_index; (void)w; return 0; }
 __attribute__((weak)) void etr_vkn_vis_writer_done(etr_vkn_rec *r, int written) { (void)r; (void)written; }
+__attribute__((weak)) void etr_vkn_vis_draw_size(etr_vkn_rec *r, int count, int indirect) { (void)r; (void)count; (void)indirect; }   // [3.5 26.11]
+__attribute__((weak)) int etr_vkn_vis_draw_plain(etr_vkn_rec *r) { (void)r; return 1; }   // [3.8 26.11] (no visibility layer: nothing recorded)
+// [3.6 / 3.8 26.11] hle_etr_vkn_sort.c (weak no-ops for a link without it: nothing is ever taken)
+__attribute__((weak)) int etr_vkn_sort_mode(void) { return 0; }
+__attribute__((weak)) int etr_vkn_sort_census_on(void) { return 0; }
+__attribute__((weak)) int etr_vkn_sort_class(uint64_t w, uint32_t nrt, int wr, int fs, int m) { (void)w; (void)nrt; (void)wr; (void)fs; (void)m; return 0; }
+__attribute__((weak)) int etr_vkn_sort_take(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p) { (void)ctx; (void)cb; (void)p; return 0; }
+__attribute__((weak)) void etr_vkn_sort_flush(int ctx) { (void)ctx; }
+__attribute__((weak)) void etr_vkn_sort_note(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int taken) { (void)ctx; (void)cb; (void)p; (void)taken; }
 
 enum { CTX_N = 13, CTX_GLOBALS = 0x788ab20, C_NSTREAM = 0x378 };
 enum { S_SUPPORT = 1, S_UNIFORM = 2, S_STORAGE = 3, S_C1 = 4, S_DRIVER0 = 5, S_DRIVER2 = 6, S_TEXTURE = 7, S_IMAGE = 8, S_TEX_UBO = 9, S_IMG_UBO = 10,
@@ -901,6 +911,70 @@ static VkPipelineLayout writer_layout(gprog *g, VkDescriptorSetLayout wdsl) {
     if (!atomic_compare_exchange_strong_explicit(&g->pl_w, &have, (uintptr_t)p, memory_order_acq_rel, memory_order_acquire)) { vkDestroyPipelineLayout(d->dev, p, NULL); p = (VkPipelineLayout)have; }
     return p;
 }
+// [3.8 26.11] the sort's replay (hle_etr_vkn_sort.c): one held draw recorded through the same bound-state caches as draw_body's own binds
+// (the pipeline through 2.2's cache, the dynamic state of the packet - all of it for the first packet of a replay -, the heap sets, the
+// program's set, the writer's set, the streams, the index buffer: at offset 0 with firstIndex when first_index). Bit 0 of the result: a
+// pipeline bind; bit 1: an index bind.
+int etr_vkn_draw_emit(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int first, int first_index);
+void etr_vkn_draw_emit_end(int ctx);
+static __thread etr_vkn_dynv t_emit_dv; static __thread VkCommandBuffer t_emit_cb;
+int etr_vkn_draw_emit(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int first, int first_index) {
+    if (ctx < 0 || ctx >= CTX_N || !cb || !p) return 0;
+    dctx *c = &g_dc[ctx]; int out = 0;
+    if (c->cb != cb) return 0;   // (another recording: nothing of it can be bound here)
+    if (etr_vkn_state_bind_pipe(ctx, cb, p->pipe)) out |= 1;
+    if (first) etr_vkn_state_dyn_first(ctx, cb, &p->dv); else etr_vkn_state_dyn_emit(cb, &p->dv, &t_emit_dv);
+    t_emit_dv = p->dv; t_emit_cb = cb;
+    if (p->hs[0] && (!c->heaps || !(g_cost & ETR_COST_HEAP))) {
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pl, 0, 2, p->hs, 0, NULL); c->heaps = 1;
+        atomic_fetch_add_explicit(&c_heap_bind, 1, RLX);
+    }
+    if (!p->hs[0]) c->heaps = 0;
+    if (!(g_cost & ETR_COST_SET) || c->set != p->set || c->set_pl != p->pl || c->ndyn != p->ndyn || memcmp(c->dyn, p->dyn, sizeof *p->dyn * p->ndyn)) {
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pl, p->si, 1, &p->set, p->ndyn, p->dyn);
+        c->set = p->set; c->set_pl = p->pl; c->ndyn = p->ndyn; memcpy(c->dyn, p->dyn, sizeof *p->dyn * p->ndyn);
+        atomic_fetch_add_explicit(&c_set_bind, 1, RLX);
+    }
+    if (p->wpl && p->wset) vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->wpl, p->si + 1, 1, &p->wset, 1, &p->wdyn);
+    for (uint32_t s = 0; s < p->nvb && s < NVB; s++)
+        if (!(g_cost & ETR_COST_VB) || !(c->vbm >> s & 1) || c->vbb[s] != p->vb[s] || c->vbo[s] != p->vbo[s]) {
+            vkCmdBindVertexBuffers(cb, s, 1, &p->vb[s], &p->vbo[s]); c->vbb[s] = p->vb[s]; c->vbo[s] = p->vbo[s]; c->vbm |= 1u << s;
+            atomic_fetch_add_explicit(&c_vb_bind, 1, RLX);
+        }
+    if (!c->null_vb || !(g_cost & ETR_COST_VB)) { vkCmdBindVertexBuffers(cb, VKN_PSO_NULL_BINDING, 1, &p->nullb, &p->nullo); c->null_vb = 1; }
+    const uint64_t sz = p->itype == VK_INDEX_TYPE_UINT32 ? 4 : 2, io = first_index ? 0 : p->ibo;
+    if (!(g_cost & ETR_COST_IB) || c->ibb != p->ib || c->ibo != io || c->ibt != (int)p->itype) {
+        vkCmdBindIndexBuffer(cb, p->ib, io, (VkIndexType)p->itype); c->ibb = p->ib; c->ibo = io; c->ibt = (int)p->itype; out |= 2;
+        atomic_fetch_add_explicit(&c_ib_bind, 1, RLX);
+    }
+    if (p->indirect) vkCmdDrawIndexedIndirect(cb, p->ab, p->abo, 1, 20);
+    else vkCmdDrawIndexed(cb, p->count, 1, first_index ? (uint32_t)(p->ibo / sz) : 0, 0, 0);
+    return out;
+}
+void etr_vkn_draw_emit_end(int ctx) { if (t_emit_cb) etr_vkn_state_dyn_left(ctx, t_emit_cb, &t_emit_dv); t_emit_cb = VK_NULL_HANDLE; }
+_Static_assert((int)ETR_SORT_NVB == (int)NVB && (int)ETR_SORT_NDYN == (int)NDYN && (int)ETR_SORT_NULL_BINDING == (int)VKN_PSO_NULL_BINDING, "the sort's packet holds what a draw binds");
+// [3.8 26.11] the program's fragment stage has storage bindings (it may write memory: its draws keep their place)
+static int fs_storage(const gprog *g) {
+    for (int k = 0; k < g->nb; k++) if (g->bst[k] == 4 && (g->b[k].source == S_STORAGE || g->b[k].source == S_IMAGE)) return 1;
+    return 0;
+}
+// a vertex stream's buffer: our pools, virtual pools, a copy of the bound range (<= 256 KB), else zeros (counted) - [3.8 26.11] out of the
+// bind loop of draw_body, so that a draw the sort takes resolves its streams the same way
+static void vb_get(dctx *c, const etr_vkn_range *v, VkBuffer *vbp, uint64_t *vop) {
+    VkBuffer vb = g_zero.buf; uint64_t vo = g_zero.off;
+    const uint64_t vn = v->size ? v->size : 1;   // [2.13] our pools, virtual pools, a copy of the bound range (<= 256 KB), else zeros
+    const int rv = v->addr ? etr_vkn_pool_resolve_any((const void *)(uintptr_t)v->addr, vn, &vb, &vo) : ETR_RES_NONE;
+    if (rv == ETR_RES_VIRT) atomic_fetch_add_explicit(&c_vb_virt, 1, RLX);
+    if (rv == ETR_RES_VSPLIT && vn > (64u << 10)) {   // a big bound range over two physical pieces: its first piece when it holds 64 KB (the draw reads from the start; counted)
+        uint64_t vl = 0;
+        if (etr_vkn_pool_piece((const void *)(uintptr_t)v->addr, vn, &vb, &vo, &vl) >= 0 && vl >= (64u << 10)) { atomic_fetch_add_explicit(&c_vb_cut, 1, RLX); *vbp = vb; *vop = vo; return; }
+    }
+    if (rv < 0) {
+        if (v->addr && !ring_copy(c, v->addr, vn, 16, &vb, &vo)) { atomic_fetch_add_explicit(&c_vb_copy, 1, RLX); atomic_fetch_add_explicit(&c_vb_copy_b, vn, RLX); }
+        else { vb = g_zero.buf; vo = g_zero.off; atomic_fetch_add_explicit(&c_vb_zero, 1, RLX); }
+    }
+    *vbp = vb; *vop = vo;
+}
 static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int prim, int itype, int count, uint64_t ib, uint64_t ind) {
     const uint8_t *ctx = ctx_ptr(i);
     if (!ctx) { drop(DR_NOREC); return; }
@@ -974,6 +1048,8 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     // "в" (package 2.6, plan 4.5): a counted pre-pass draw writes its bracket's flag through the variant pipeline (the header)
     const uint32_t si = g->heaps ? 2 : 0;
     etr_vkn_vis_writer w; VkPipelineLayout wpl = VK_NULL_HANDLE; int wv = 0;
+    memset(&w, 0, sizeof w);
+    etr_vkn_vis_draw_size(r, count, ind != 0);   // [3.5 26.11] DM_VK_NATIVE_VIS_WMIN
     if (etr_vkn_vis_writer_get(r, si + 1, &w)) {
         if (g->mod[4]) { atomic_fetch_add_explicit(&c_w_own, 1, RLX); etr_vkn_vis_writer_done(r, 0); }   // its own fragment stage (alpha test): unknown = visible
         else if (!(wpl = writer_layout((gprog *)g, w.dsl))) { atomic_fetch_add_explicit(&c_w_fail, 1, RLX); etr_vkn_vis_writer_done(r, 0); }
@@ -983,12 +1059,49 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     etr_vkn_state_bind bnd = {.layout = g->pl, .pass = pi->rp, .subpass = 0, .pass_compat = 0, .restart = (uint8_t)(c->restart && is_strip(prim)),
                               .mod = g->mod, .vs_inputs = g->vs_inputs, .prog_id = (uint64_t)(uintptr_t)g};
     VkShaderModule wmod[5];
-    if (wv) { memcpy(wmod, g->mod, sizeof wmod); wmod[4] = w.fs; bnd.layout = wpl; bnd.mod = wmod; bnd.variant = 1; }
-    if (!etr_vkn_state_draw(ctx, i, cb, prim, &bnd)) {
+    if (wv) { memcpy(wmod, g->mod, sizeof wmod); wmod[4] = w.fs; bnd.layout = wpl; bnd.mod = wmod; bnd.variant = w.variant ? w.variant : 1; }   // [3.5 26.11] 1 + the writer's kind
+    // [3.8 26.11] an order-free draw (hle_etr_vkn_sort.h) with nothing for the visibility layer to record goes into the context's list.
+    // MERGE NOTE (package 3.7, branch vkn-pc16): its per-draw vkCmdPushConstants must travel in the packet (32 bytes + the layout's stage
+    // flags, pushed by etr_vkn_draw_emit after the pipeline) - until then a program with push constants (g->pc_st) must not be taken.
+    const int sm = etr_vkn_sort_mode(), scen = etr_vkn_sort_census_on();
+    if (sm && etr_vkn_vis_draw_plain(r)) {
+        bnd.dry = 1; const VkPipeline dp = etr_vkn_state_draw(ctx, i, cb, prim, &bnd); bnd.dry = 0;
+        const vkn_pso_key *pk = dp ? etr_vkn_state_key(i) : NULL;
+        const int scls = pk ? etr_vkn_sort_class(pk->word, pk->nrt, wv, g->mod[4] && fs_storage(g), sm) : ETR_SORT_C_KEEP;
+        if (scls != ETR_SORT_C_KEEP) {
+            static __thread etr_vkn_pkt pkt;
+            etr_vkn_pkt *q = &pkt;
+            memset(q, 0, offsetof(etr_vkn_pkt, dyn));
+            q->pipe = dp; q->pl = g->pl; q->wpl = wv ? wpl : VK_NULL_HANDLE; q->set = set; q->si = si; q->ndyn = ndyn; memcpy(q->dyn, dyn, sizeof *dyn * ndyn);
+            if (g->heaps) { q->hs[0] = vkn_heap_set(etr_vkn_tex_heap_any()); q->hs[1] = vkn_heap_set(etr_vkn_samp_heap_any()); }
+            q->wset = wv ? w.set : VK_NULL_HANDLE; q->wdyn = wv ? w.dyn : 0;
+            int32_t ns = *(const int32_t *)(ctx + C_NSTREAM); if (ns < 0) ns = 0; if (ns > NVB - 1) ns = NVB - 1;
+            q->nvb = (uint32_t)ns; for (int s = 0; s < ns; s++) vb_get(c, &c->vb[s], &q->vb[s], &q->vbo[s]);
+            q->nullb = g_zero.buf; q->nullo = g_zero.off;
+            q->ib = ibuf; q->ibo = ioff; q->itype = isz == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
+            q->count = ind ? 0 : (uint32_t)count; q->indirect = ind != 0; q->ab = abuf; q->abo = aoff;
+            q->cls = (uint8_t)scls; q->kind = wv ? ETR_SORT_K_WRITER : g->mod[4] ? ETR_SORT_K_OWNFS : ETR_SORT_K_PLAIN;
+            etr_vkn_state_dyn_values(i, &q->dv);
+            if (etr_vkn_sort_take(i, cb, q)) {
+                if (wv) { etr_vkn_vis_writer_done(r, 1); atomic_fetch_add_explicit(&c_w_var, 1, RLX); }
+                if (etr_vkn_vis_draw_begin(r)) atomic_fetch_add_explicit(&c_drop[DR_VIS], 1, RLX);   // (plain: never skips, nothing recorded)
+                if (ind) atomic_fetch_add_explicit(&c_draw_ind, 1, RLX);
+                if (etr_vkn_fault_draw) etr_vkn_fault_draw(i, c->rid, g->skey[4] ? g->skey[4] : g->skey[0], ind != 0, (uint32_t)count);
+                vkn_mprof_mark((uint32_t)i, VKN_MP_D_CMD);
+                etr_vkn_vis_draw_end(r);
+                if (scen) etr_vkn_sort_note(i, cb, q, 1);
+                atomic_fetch_add_explicit(&c_draw, 1, RLX); atomic_fetch_add_explicit((_Atomic uint64_t *)&((gprog *)g)->draws, 1, RLX);
+                return;
+            }
+        }
+    }
+    etr_vkn_sort_flush(i);   // [3.8 26.11] the held draws keep their place before this one
+    VkPipeline bound_pipe;
+    if (!(bound_pipe = etr_vkn_state_draw(ctx, i, cb, prim, &bnd))) {
         if (!wv) { drop(DR_PIPE); return; }
         wv = 0; atomic_fetch_add_explicit(&c_w_fail, 1, RLX); etr_vkn_vis_writer_done(r, 0);   // the variant cannot be built: the draw's own pipeline
         bnd.layout = g->pl; bnd.mod = g->mod; bnd.variant = 0;
-        if (!etr_vkn_state_draw(ctx, i, cb, prim, &bnd)) { drop(DR_PIPE); return; }
+        if (!(bound_pipe = etr_vkn_state_draw(ctx, i, cb, prim, &bnd))) { drop(DR_PIPE); return; }
     }
     vkn_mprof_mark((uint32_t)i, VKN_MP_D_STATE);
     if (g->heaps && (!c->heaps || !(g_cost & ETR_COST_HEAP))) {
@@ -1013,20 +1126,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     // vertex streams: every stream of the engine's layout (the pipeline's bindings 0..n-1), binding 15 = zeros
     int32_t ns = *(const int32_t *)(ctx + C_NSTREAM); if (ns < 0) ns = 0; if (ns > NVB - 1) ns = NVB - 1;
     for (int s = 0; s < ns; s++) {
-        VkBuffer vb = g_zero.buf; uint64_t vo = g_zero.off;
-        const etr_vkn_range *v = &c->vb[s];
-        const uint64_t vn = v->size ? v->size : 1;   // [2.13] our pools, virtual pools, a copy of the bound range (<= 256 KB), else zeros
-        const int rv = v->addr ? etr_vkn_pool_resolve_any((const void *)(uintptr_t)v->addr, vn, &vb, &vo) : ETR_RES_NONE;
-        if (rv == ETR_RES_VIRT) atomic_fetch_add_explicit(&c_vb_virt, 1, RLX);
-        if (rv == ETR_RES_VSPLIT && vn > (64u << 10)) {   // a big bound range over two physical pieces: its first piece when it holds 64 KB (the draw reads from the start; counted)
-            uint64_t vl = 0;
-            if (etr_vkn_pool_piece((const void *)(uintptr_t)v->addr, vn, &vb, &vo, &vl) >= 0 && vl >= (64u << 10)) { atomic_fetch_add_explicit(&c_vb_cut, 1, RLX); goto vb_bound; }
-        }
-        if (rv < 0) {
-            if (v->addr && !ring_copy(c, v->addr, vn, 16, &vb, &vo)) { atomic_fetch_add_explicit(&c_vb_copy, 1, RLX); atomic_fetch_add_explicit(&c_vb_copy_b, vn, RLX); }
-            else { vb = g_zero.buf; vo = g_zero.off; atomic_fetch_add_explicit(&c_vb_zero, 1, RLX); }
-        }
-    vb_bound:
+        VkBuffer vb; uint64_t vo; vb_get(c, &c->vb[s], &vb, &vo);   // [3.8 26.11] (the resolution moved into vb_get)
         if (!(g_cost & ETR_COST_VB) || !(c->vbm >> s & 1) || c->vbb[s] != vb || c->vbo[s] != vo) {
             vkCmdBindVertexBuffers(cb, (uint32_t)s, 1, &vb, &vo); c->vbb[s] = vb; c->vbo[s] = vo; c->vbm |= 1u << s;
             atomic_fetch_add_explicit(&c_vb_bind, 1, RLX);
@@ -1047,6 +1147,19 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     if (etr_vkn_fault_draw) etr_vkn_fault_draw(i, c->rid, g->skey[4] ? g->skey[4] : g->skey[0], ind != 0, (uint32_t)count);   // [С4/1 fast28] the crumbs of a fault report
     vkn_mprof_mark((uint32_t)i, VKN_MP_D_CMD);
     etr_vkn_vis_draw_end(r);
+    if (scen) {   // [3.6 26.11] the pass census: what this draw bound (the bound-state cache holds it now)
+        static __thread etr_vkn_pkt pn;
+        etr_vkn_pkt *q = &pn; memset(q, 0, offsetof(etr_vkn_pkt, dyn));
+        const vkn_pso_key *pk = etr_vkn_state_key(i);
+        q->pipe = bound_pipe; q->pl = g->pl; q->wpl = wv ? wpl : VK_NULL_HANDLE; q->set = set; q->si = si; q->ndyn = ndyn; memcpy(q->dyn, dyn, sizeof *dyn * ndyn);
+        q->wset = wv ? w.set : VK_NULL_HANDLE; q->wdyn = wv ? w.dyn : 0;
+        q->nvb = (uint32_t)ns; memcpy(q->vb, c->vbb, sizeof *q->vb * (size_t)ns); memcpy(q->vbo, c->vbo, sizeof *q->vbo * (size_t)ns);
+        q->ib = ibuf; q->ibo = ioff; q->itype = (uint32_t)it; q->count = ind ? 0 : (uint32_t)count; q->indirect = ind != 0;
+        q->kind = wv ? ETR_SORT_K_WRITER : g->mod[4] ? ETR_SORT_K_OWNFS : ETR_SORT_K_PLAIN;
+        q->cls = pk ? (uint8_t)etr_vkn_sort_class(pk->word, pk->nrt, wv, g->mod[4] && fs_storage(g), 1) : 0;   // (mode 1: the exact class, whatever SORT is)
+        etr_vkn_state_dyn_values(i, &q->dv);
+        etr_vkn_sort_note(i, cb, q, 0);
+    }
     atomic_fetch_add_explicit(&c_draw, 1, RLX); atomic_fetch_add_explicit((_Atomic uint64_t *)&((gprog *)g)->draws, 1, RLX);
 }
 static void draw(NVNcommandBuffer *nc, int prim, int itype, int count, uint64_t ib, uint64_t ind) {

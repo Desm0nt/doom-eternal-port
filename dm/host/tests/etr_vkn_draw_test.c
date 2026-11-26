@@ -48,6 +48,7 @@
 #include "../../gfx/vkn/vkn_vis.h"
 #include "../../gfx/vkn/vkn_mprof.h"
 #include "../../gfx/vkn/vkn_mtf.h"
+#include "../hle_etr_vkn_sort.h"   // [3.6 / 3.8 26.11]
 
 module_t g_mod[MAX_MOD]; int g_nmod;
 module_t *module_of(const void *p) {
@@ -706,6 +707,107 @@ static void run_oldoff_mode0(void) {
     CHECK(etr_vkn_mode() == 0 && !strcmp(getenv("DM_GFX_WARM_SHADERS"), "1") && !getenv("DM_GFX_NO_WARM"));
 }
 
+// ---- [3.6 / 3.8 26.11] the sort (hle_etr_vkn_sort.c) on the draw path, under the mock's DEPTH MODEL (mk_depth_on: every draw writes a
+// rectangle of a depth hashed from what it reads - its indices at the bound offset + firstIndex, its streams, its set's buffers, the
+// viewport - through the pipeline's compare op): a depth-only GEQUAL pass of programs A (own fragment stage, no storage) and B (vertex
+// only) interleaved, with an ALWAYS draw (keeps its place) and a depth clear inside the pass in the middle. The same frame recorded with
+// SORT=0 (base) and SORT=1 / PREMERGE=1 must leave the SAME depth texels; the sorted one binds fewer pipelines and indices.
+static tex_t g_d16;
+static int frame_sort(int slot, int extras) {
+    for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][slot], UINT64_MAX); begin(cbuf(c, slot)); }
+    void *c5 = cbuf(5, slot);
+    g_cb5 = etr_vkn_rec_cb(etr_vkn_rec_cur(c5));
+    const NVNbufferRange v0 = {A(0x2000), 64 * 16};
+    engine_cache(5, NULL, &g_d16, 0x2000); setrt(c5, NULL, &g_d16);   // 0x2000: depth test + write, GEQUAL (the engine's reverse Z)
+    set4(i_vp, c5, 0, 0, 64, 32);
+    bind_vbs(c5, 0, 1, &v0);
+    const NVNbufferRange vs[3] = {{A(0x1100), 256}, {A(0x1200), 256}, {A(0x1300), 256}}, fs[2] = {{A(0x1000), 256}, {A(0x1400), 256}}, b1 = {A(0x1500), 256};
+    int draws = 0;
+    for (int k = 0; k < 16; k++) {
+        if (extras && k == 7) {   // a draw whose result depends on its place (ALWAYS): the held ones go first, it keeps its place
+            engine_cache(5, NULL, &g_d16, 0x4000); bind_prog(c5, g_prog[1]); bind_ubos(c5, NVN_SHADER_STAGE_VERTEX, 1, 1, &b1);
+            draw_el(c5, NVN_INDEX_TYPE_UNSIGNED_SHORT, 3, A(0x3002)); draws++;
+            engine_cache(5, NULL, &g_d16, 0x2000);
+        }
+        if (extras && k == 11) ((void (*)(NVNcommandBuffer *, float, uint32_t, int, int))i_clds)(c5, 0.25f, 0xff, 0, 0);   // a clear inside the pass
+        if (k & 1) { bind_prog(c5, g_prog[1]); bind_ubos(c5, NVN_SHADER_STAGE_VERTEX, 1, 1, &b1); }
+        else {
+            bind_prog(c5, g_prog[0]); bind_ubos(c5, NVN_SHADER_STAGE_VERTEX, 0, 3, vs); bind_ubos(c5, NVN_SHADER_STAGE_FRAGMENT, 0, 2, fs);
+            bind_ubo(c5, NVN_SHADER_STAGE_VERTEX, 8, A(0x1800), 16);
+            const uint32_t d[4] = {(uint32_t)k * 77u, 1, 2, 3}; update_ubo(c5, A(0x1800), 16, 0, 16, d);
+        }
+        draw_el(c5, NVN_INDEX_TYPE_UNSIGNED_SHORT, 3, A(0x3000) + 2 * (uint64_t)(k % 5)); draws++;   // (other indices: another rectangle)
+    }
+    for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, slot))); qfence(&g_slot_sync[c][slot]); }
+    qfence(&g_frame_sync[slot]); flush();
+    swait(&g_frame_sync[slot], UINT64_MAX);
+    return draws;
+}
+static int depth_copy(uint16_t *out, size_t n) {
+    vkn_img *im = etr_vkn_tex_img(&g_d16); uint32_t w = 0, h = 0;
+    const uint16_t *px = im ? mk_depth_px(im->img, &w, &h) : NULL;
+    if (!px || (size_t)w * h != n) return -1;
+    memcpy(out, px, n * 2);
+    return 0;
+}
+static void depth_reset(void) {   // (the next frame LOADs the previous content: start each recorded frame from the same texels)
+    vkn_img *im = etr_vkn_tex_img(&g_d16); uint32_t w = 0, h = 0;
+    uint16_t *px = im ? (uint16_t *)mk_depth_px(im->img, &w, &h) : NULL;
+    if (px) for (size_t i = 0; i < (size_t)w * h; i++) px[i] = 0;
+}
+static void run_sort(void) {
+    setenv("DM_VK_NATIVE_PCEN", "1", 1);
+    mk_depth_on = 1;
+    setup(NULL);
+    mktex(&g_d16, NVN_FORMAT_DEPTH16, 64, 32, 500);
+    for (int k = 0; k < 16; k++) ((uint16_t *)(g_mem + 0x3000))[k] = (uint16_t)(k * 7 % 13);
+    static uint16_t base[64 * 32], sorted[64 * 32];
+    for (int extras = 0; extras < 2; extras++) {
+        // the base: SORT=0 (draws recorded at once)
+        etr_vkn_sort_test_reset(0, 1, 1);
+        frame_sort(0, extras); depth_reset();   // (the first frame enters the image: prologue, zero fill)
+        g_since = mk_seq; const int nd = frame_sort(1, extras);
+        CHECK_EQ(count_ops(g_cb5, MK_E_DRAW_IDX), nd); const int pb0 = gfx_binds(g_cb5), ib0 = count_ops(g_cb5, MK_E_BIND_IB);
+        CHECK_EQ(depth_copy(base, 64 * 32), 0);
+        int nonzero = 0; for (int i = 0; i < 64 * 32; i++) nonzero += base[i] != 0;
+        CHECK(nonzero > 200);   // (the model drew)
+        // sorted: SORT=1, PREMERGE=1, from the same texels
+        depth_reset();
+        etr_vkn_sort_test_reset(1, 1, 1);
+        g_since = mk_seq; CHECK_EQ(frame_sort(0, extras), nd);
+        CHECK_EQ(count_ops(g_cb5, MK_E_DRAW_IDX), nd);
+        const int pb1 = gfx_binds(g_cb5), ib1 = count_ops(g_cb5, MK_E_BIND_IB);
+        CHECK_EQ(depth_copy(sorted, 64 * 32), 0);
+        int diff = 0; for (int i = 0; i < 64 * 32; i++) diff += base[i] != sorted[i];
+        CHECK_EQ(diff, 0);   // THE CHECK: bit for bit the base depth
+        if (extras) { CHECK(pb1 < pb0); CHECK_EQ(etr_vkn_sort_stat("lists"), 3); }   // (cut by the ALWAYS draw and by the clear)
+        else { CHECK_EQ(pb1, 2); CHECK(pb0 >= 15); CHECK_EQ(etr_vkn_sort_stat("lists"), 1); CHECK_EQ(ib1, 1); CHECK(ib0 >= 15); }
+        CHECK(ib1 < ib0);
+        CHECK_EQ(etr_vkn_sort_stat("taken"), 16); CHECK_EQ(etr_vkn_sort_stat("check_bad"), 0); CHECK(etr_vkn_sort_stat("moved") > 0);
+        CHECK_EQ(etr_vkn_sort_stat("firstidx"), 16);
+        { mk_ev e; int fi = 0; for (int k = 0; nth_op(g_cb5, MK_E_DRAW_IDX, k, &e); k++) fi += e.u[2] != 0; CHECK(fi > 0); }   // (firstIndex carries the offsets)
+        // the journal mode: the base order replayed, the sort checked
+        depth_reset();
+        etr_vkn_sort_test_reset(2, 2, 1);
+        g_since = mk_seq; frame_sort(1, extras);
+        CHECK_EQ(gfx_binds(g_cb5), pb0); CHECK_EQ(count_ops(g_cb5, MK_E_BIND_IB), ib0);
+        CHECK(etr_vkn_sort_stat("checks") >= 1); CHECK_EQ(etr_vkn_sort_stat("check_bad"), 0); CHECK_EQ(etr_vkn_sort_stat("firstidx"), 0);
+        CHECK_EQ(depth_copy(sorted, 64 * 32), 0);
+        diff = 0; for (int i = 0; i < 64 * 32; i++) diff += base[i] != sorted[i];
+        CHECK_EQ(diff, 0);
+        depth_reset();
+    }
+    // the census of the pre-pass context: 16 draws a frame, kinds, order-free share, distinct pipelines a recording
+    etr_vkn_sort_test_reset(1, 1, 1);
+    g_since = mk_seq; frame_sort(0, 0);
+    etr_vkn_sort_cen(5, "close");
+    CHECK_EQ(etr_vkn_sort_cen(5, "draws"), 16); CHECK_EQ(etr_vkn_sort_cen(5, "ownfs"), 8); CHECK_EQ(etr_vkn_sort_cen(5, "plain"), 8);
+    CHECK_EQ(etr_vkn_sort_cen(5, "c_max"), 16); CHECK_EQ(etr_vkn_sort_cen(5, "taken"), 16); CHECK_EQ(etr_vkn_sort_cen(5, "indices"), 48);
+    CHECK_EQ(etr_vkn_sort_cen(5, "ch_pipe"), 15); CHECK_EQ(etr_vkn_sort_cen(5, "recs"), 1); CHECK_EQ(etr_vkn_sort_cen(5, "distinct"), 2);
+    etr_vkn_sort_census(); etr_vkn_draw_census();
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d DEPTH DRAWS %llu\n", mk_val_errors, mk_errors, (unsigned long long)mk_depth_draws);
+}
 static int child(void (*fn)(void), char *buf, size_t n) {
     int p[2]; if (pipe(p)) return -1;
     const pid_t pid = fork();
@@ -755,6 +857,8 @@ int main(void) {
     CHECK(run(run_oldoff_bisect, "run_oldoff_bisect", out, sizeof out) == 0); HAS("DM_VK_NATIVE_OLD_OFF=0");
     CHECK(run(run_oldoff_mode2, "run_oldoff_mode2", out, sizeof out) == 0); CHECK(!strstr(out, "old layers off"));
     CHECK(run(run_oldoff_mode0, "run_oldoff_mode0", out, sizeof out) == 0); CHECK(!strstr(out, "old layers off"));
+    CHECK(run(run_sort, "run_sort", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);   // [3.6 / 3.8 26.11]
+    HAS("[vkn] sort (packages 3.6 / 3.8): DM_VK_NATIVE_SORT=1 = exact draws sorted by pipeline"); HAS("[vkn] sort/10s [3.6 / 3.8] (SORT=1, PREMERGE=1)");
     (void)count;
     if (g_fails) { printf("etr_vkn_draw_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
     printf("etr_vkn_draw_test: %d checks passed\n", g_checks);

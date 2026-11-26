@@ -34,6 +34,7 @@ typedef struct vkn_vis_caps {
     float ts_period;          // ns per device tick
     int frag_stores;          // fragmentStoresAndAtomics (the "в" writer fragment shader)
     uint32_t ssbo_align, ubo_align;   // minStorageBufferOffsetAlignment / minUniformBufferOffsetAlignment
+    int frag_ballot;          // [3.5 26.11] Vulkan 1.1 subgroup ballot in the fragment stage (writer kind VKN_VIS_W_ONE)
 } vkn_vis_caps;
 // Reads the device (host tests: a mock device). 0 = ok. cond_begin / cond_end: the entry points (NULL = vkGetDeviceProcAddr).
 int vkn_vis_init(int want_cond);
@@ -95,6 +96,13 @@ uint32_t vkn_vis_v_stamp(uint32_t *ubo_dyn);
 VkDescriptorSetLayout vkn_vis_v_dsl(void);
 VkDescriptorSet vkn_vis_v_set(void);
 VkShaderModule vkn_vis_v_module(uint32_t set_index);
+// [3.5 26.11] Writer kinds (DM_VK_NATIVE_VIS_W, the A/B classes of DM_VK_NATIVE_VIS_AB): the same set layout, set and stamp; the module
+// differs. STORE = every fragment stores (vkn_vis_flag.frag, 2.6); CHECK = a fragment stores only when the flag does not hold the stamp
+// yet (vkn_vis_flag_chk.frag: reads first, a stale read only stores again); ONE = the lowest non-helper lane of each subgroup stores
+// (vkn_vis_flag_one.frag, SPIR-V 1.3: needs caps.frag_ballot). All three set the flag iff a sample of the bracket passed the early tests.
+enum { VKN_VIS_W_STORE = 0, VKN_VIS_W_CHECK = 1, VKN_VIS_W_ONE = 2, VKN_VIS_W_KINDS = 3 };
+int vkn_vis_v_kind_ok(int kind);                                     // 1 = this kind can be made on the device
+VkShaderModule vkn_vis_v_module_kind(uint32_t set_index, int kind);  // cached per (set, kind); VK_NULL_HANDLE = not available
 // The bracket of a slot ended: list it for the fold of this recording. known = every draw of the bracket had the writer. q >= 0: the
 // occlusion query of the same draws (DM_VK_NATIVE_VIS=2: copied next to the entry and compared). 0 = listed, -1 = list full (the slot
 // keeps its predicate; counted).

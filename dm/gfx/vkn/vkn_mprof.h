@@ -33,7 +33,7 @@
 extern "C" {
 #endif
 
-enum { VKN_MP_CTX = 16, VKN_MP_COLORS = 8 };
+enum { VKN_MP_CTX = 16, VKN_MP_COLORS = 8, VKN_MP_TAGS = 8 };
 #define VKN_MP_KEY_NOFS 0xffffffffffffffffull   // [хвосты 26.11] pass_key: the pass's first draw has no fragment stage (depth only)
 typedef struct vkn_mprof_cfg {
     int level;                          // 0..3
@@ -66,6 +66,12 @@ void vkn_mprof_pass_end_(uint32_t ctx, VkCommandBuffer cb);   // right after vkC
 // Right before vkCmdDispatch(Indirect) on ctx (outside any pass): the compute program's key.
 void vkn_mprof_dispatch_(uint32_t ctx, VkCommandBuffer cb, uint64_t key);
 static inline void vkn_mprof_rec_begin(uint32_t ctx, uint32_t slot, VkCommandBuffer cb, uint64_t frame) { if (vkn_mprof_on) vkn_mprof_rec_begin_(ctx, slot, cb, frame); }
+// [3.5 26.11] A/B inside one run: the port alternates frames between classes (1..VKN_MP_TAGS-1; 0 = none) and tags each recording after
+// vkn_mprof_rec_begin; at level >= 1 the 10 s line "gpu by class/10s" gives, per class, the GPU busy time of the frames whose recordings
+// were all of that class and every context's GPU time a recording (same run, same temperature). Names: once, any thread.
+void vkn_mprof_rec_tag_(uint32_t ctx, uint32_t tag);
+static inline void vkn_mprof_rec_tag(uint32_t ctx, uint32_t tag) { if (vkn_mprof_on) vkn_mprof_rec_tag_(ctx, tag); }
+void vkn_mprof_tag_names(const char *const names[VKN_MP_TAGS]);
 static inline void vkn_mprof_rec_close(uint32_t ctx, VkCommandBuffer cb) { if (vkn_mprof_on) vkn_mprof_rec_close_(ctx, cb); }
 static inline void vkn_mprof_pass_begin(uint32_t ctx, VkCommandBuffer cb, const vkn_mprof_pass *p) { if (vkn_mprof_on) vkn_mprof_pass_begin_(ctx, cb, p); }
 static inline void vkn_mprof_pass_end(uint32_t ctx, VkCommandBuffer cb) { if (vkn_mprof_on) vkn_mprof_pass_end_(ctx, cb); }

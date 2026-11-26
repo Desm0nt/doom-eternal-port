@@ -179,8 +179,11 @@ static VkRect2D clear_rect(const vkn_rp_rec *r, int *full) {
 }
 static void (*g_end_hook)(uint32_t ctx);   // [2.6] vkn_rp_set_end_hook
 void vkn_rp_set_end_hook(void (*fn)(uint32_t ctx)) { g_end_hook = fn; }
+static void (*g_flush_hook)(uint32_t ctx);   // [3.8 26.11] vkn_rp_set_flush_hook
+void vkn_rp_set_flush_hook(void (*fn)(uint32_t ctx)) { g_flush_hook = fn; }
 static void end_pass(vkn_rp_rec *r) {
     if (!r->open) return;
+    if (g_flush_hook) g_flush_hook(r->ctx);   // [3.8 26.11] deferred draws first (before the end hook ends queries / conditional blocks)
     if (g_end_hook) g_end_hook(r->ctx);
     vkCmdEndRenderPass(r->cb);
     vkn_mprof_pass_end(r->ctx, r->cb);   // [2.8]
@@ -362,6 +365,7 @@ void vkn_rp_clear_color(vkn_rp_rec *r, uint32_t idx, const VkClearColorValue *v,
     if (r->open) {
         if (!rect.extent.width || !rect.extent.height) return;
         const VkClearAttachment ca = {VK_IMAGE_ASPECT_COLOR_BIT, idx, {.color = *v}}; const VkClearRect cr = {rect, 0, 1};
+        if (g_flush_hook) g_flush_hook(r->ctx);   // [3.8 26.11] (draws before the clear stay before it)
         vkCmdClearAttachments(r->cb, 1, &ca, 1, &cr); ST(clears_att, 1);
         return;
     }
@@ -379,6 +383,7 @@ void vkn_rp_clear_ds(vkn_rp_rec *r, int depth_on, float depth, int stencil_on, u
         if (!rect.extent.width || !rect.extent.height) return;
         VkClearAttachment ca = {(depth_on ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (stencil_on ? VK_IMAGE_ASPECT_STENCIL_BIT : 0), 0, {.depthStencil = {depth, stencil & 0xff}}};
         const VkClearRect cr = {rect, 0, 1};
+        if (g_flush_hook) g_flush_hook(r->ctx);   // [3.8 26.11]
         vkCmdClearAttachments(r->cb, 1, &ca, 1, &cr); ST(clears_att, 1);
         return;
     }

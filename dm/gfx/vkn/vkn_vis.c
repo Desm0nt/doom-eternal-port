@@ -14,8 +14,11 @@
 #include "vkn_vis_ts_comp.inc"
 #include "vkn_vis_fold_comp.inc"
 #include "vkn_vis_flag_frag.inc"
+#include "vkn_vis_flag_chk_frag.inc"   // [3.5 26.11] writer kinds CHECK / ONE
+#include "vkn_vis_flag_one_frag.inc"
+#pragma weak vkGetPhysicalDeviceProperties2   // [3.5 26.11] (Vulkan 1.1; a host test's mock may lack it)
 
-enum { NREG = VKN_MT_CTX_MAX * VKN_MT_RING, WRITER_MODS = 8 };
+enum { NREG = VKN_MT_CTX_MAX * VKN_MT_RING, WRITER_MODS = 24 };
 static vkn_vis_stats g_st;
 #define ST(f, v) __atomic_add_fetch(&g_st.f, (v), RLX)
 void vkn_vis_stats_get(vkn_vis_stats *s) { memcpy(s, &g_st, sizeof *s); }
@@ -30,7 +33,7 @@ static struct {
     VkPipeline ts_pipe, fold_pipe; VkDescriptorSet ts_set, fold_set, w_set; VkShaderModule ts_mod, fold_mod;
     vbuf raw, out, list, cnt, flag, pred, stats, stamp;
     int v_tried, v_ok, compare; _Atomic uint32_t stamp_next;
-    struct { uint32_t set; VkShaderModule m; } wmod[WRITER_MODS]; uint32_t nwmod;
+    struct { uint32_t set; int kind; VkShaderModule m; } wmod[WRITER_MODS]; uint32_t nwmod;
 } g = {.mu = PTHREAD_MUTEX_INITIALIZER};
 static int comp_ready_locked(void);
 
@@ -63,6 +66,13 @@ int vkn_vis_init(int want_cond) {
         c.frag_stores = d->feat.fragmentStoresAndAtomics != 0;
         c.ssbo_align = (uint32_t)d->props.limits.minStorageBufferOffsetAlignment; if (c.ssbo_align < 16) c.ssbo_align = 16;
         c.ubo_align = (uint32_t)d->props.limits.minUniformBufferOffsetAlignment; if (c.ubo_align < 16) c.ubo_align = 16;
+        if (d->props.apiVersion >= VK_MAKE_VERSION(1, 1, 0) && vkGetPhysicalDeviceProperties2) {   // [3.5 26.11] the ONE writer
+            VkPhysicalDeviceSubgroupProperties sp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+            VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &sp};
+            vkGetPhysicalDeviceProperties2(d->phys, &p2);
+            c.frag_ballot = (sp.supportedStages & VK_SHADER_STAGE_FRAGMENT_BIT) && (sp.supportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT) &&
+                            (sp.supportedOperations & VK_SUBGROUP_FEATURE_BASIC_BIT) && sp.subgroupSize >= 1;
+        }
         if (want_cond) {
             g.cbegin = (PFN_vkCmdBeginConditionalRenderingEXT)vkGetDeviceProcAddr(d->dev, "vkCmdBeginConditionalRenderingEXT");
             g.cend = (PFN_vkCmdEndConditionalRenderingEXT)vkGetDeviceProcAddr(d->dev, "vkCmdEndConditionalRenderingEXT");
@@ -184,25 +194,30 @@ uint32_t vkn_vis_v_stamp(uint32_t *ubo_dyn) {
     if (ubo_dyn) *ubo_dyn = i * g.caps.ubo_align;
     return s;
 }
-VkShaderModule vkn_vis_v_module(uint32_t set_index) {
-    if (!g.v_ok) return VK_NULL_HANDLE;
+int vkn_vis_v_kind_ok(int kind) { return g.v_ok && kind >= 0 && kind < VKN_VIS_W_KINDS && (kind != VKN_VIS_W_ONE || g.caps.frag_ballot); }
+VkShaderModule vkn_vis_v_module_kind(uint32_t set_index, int kind) {
+    if (!vkn_vis_v_kind_ok(kind)) return VK_NULL_HANDLE;
+    static const struct { const uint32_t *w; uint32_t n; } k_src[VKN_VIS_W_KINDS] = {
+        {k_vis_flag_spv, sizeof k_vis_flag_spv / 4}, {k_vis_flag_chk_spv, sizeof k_vis_flag_chk_spv / 4}, {k_vis_flag_one_spv, sizeof k_vis_flag_one_spv / 4}};
+    enum { NWMAX = 512 };
     pthread_mutex_lock(&g.mu);
     VkShaderModule m = VK_NULL_HANDLE;
-    for (uint32_t i = 0; i < g.nwmod; i++) if (g.wmod[i].set == set_index) m = g.wmod[i].m;
-    if (!m && g.nwmod < WRITER_MODS) {
-        enum { NW = sizeof k_vis_flag_spv / 4 };
-        uint32_t w[NW]; memcpy(w, k_vis_flag_spv, sizeof w);
-        for (uint32_t i = 5; i + 3 < NW;) {   // OpDecorate %v DescriptorSet n  ->  n = set_index
+    for (uint32_t i = 0; i < g.nwmod; i++) if (g.wmod[i].set == set_index && g.wmod[i].kind == kind) m = g.wmod[i].m;
+    if (!m && g.nwmod < WRITER_MODS && k_src[kind].n <= NWMAX) {
+        const uint32_t nw = k_src[kind].n;
+        uint32_t w[NWMAX]; memcpy(w, k_src[kind].w, nw * 4);
+        for (uint32_t i = 5; i + 3 < nw;) {   // OpDecorate %v DescriptorSet n  ->  n = set_index
             const uint32_t op = w[i] & 0xffff, wc = w[i] >> 16; if (!wc) break;
             if (op == 71 && wc == 4 && w[i + 2] == 34) w[i + 3] = set_index;
             i += wc;
         }
-        m = mkmod(w, NW);
-        if (m) { g.wmod[g.nwmod].set = set_index; g.wmod[g.nwmod].m = m; g.nwmod++; }
+        m = mkmod(w, nw);
+        if (m) { g.wmod[g.nwmod].set = set_index; g.wmod[g.nwmod].kind = kind; g.wmod[g.nwmod].m = m; g.nwmod++; }
     }
     pthread_mutex_unlock(&g.mu);
     return m;
 }
+VkShaderModule vkn_vis_v_module(uint32_t set_index) { return vkn_vis_v_module_kind(set_index, VKN_VIS_W_STORE); }
 int vkn_vis_v_cmp(vkn_vis_cmp *o) {
     if (!g.v_ok || !o) return -1;
     const volatile uint32_t *s = g.stats.cpu;

@@ -30,6 +30,7 @@ typedef struct etr_vkn_state_bind {
     // they read; NULL = the raw modules of hle_etr_vkn_create.c. prog_id (non-zero) names the program in the key instead of the
     // NVNprogram address (a program object set again / an address reused by a new program is another pipeline).
     const VkShaderModule *mod; uint16_t vs_inputs; uint64_t prog_id;
+    uint8_t dry;                   // [3.8 26.11] 1 = only find / build the pipeline: no bind, no dynamic-state flush (the sort records it later)
 } etr_vkn_state_bind;
 // The pipeline of the next draw of context ctx (engine context pointer, its index) with NVN primitive prim: the key from the engine's
 // cache (a per-context copy of the last inputs: an unchanged draw costs one compare), the shared table, a build on a miss (modules of
@@ -46,6 +47,17 @@ void etr_vkn_state_stencil(int ctx_index, int which, int face, uint32_t v);   //
 void etr_vkn_state_depth_bias(int ctx_index, float factor, float units, float clamp);
 void etr_vkn_state_line_width(int ctx_index, float w);
 void etr_vkn_state_flush(int ctx_index, VkCommandBuffer cb);
+// [3.8 26.11] The sort (hle_etr_vkn_sort.c, its replay in hle_etr_vkn_draw.c): the dynamic state a flush would leave in the command buffer
+// now (all of it, as Vulkan values); its recording (prev NULL = everything, else only what differs); binding a pipeline through the context's
+// bound-pipeline cache (1 = bound); the replay's first packet against what cb holds, and what the replay leaves for the next flush.
+typedef struct etr_vkn_dynv { VkViewport vp; VkRect2D sc; uint32_t cmp[2], wr[2], ref[2]; float bias[3], lw; } etr_vkn_dynv;   // bias: constant, clamp, slope
+void etr_vkn_state_dyn_values(int ctx_index, etr_vkn_dynv *out);
+void etr_vkn_state_dyn_emit(VkCommandBuffer cb, const etr_vkn_dynv *v, const etr_vkn_dynv *prev);
+int etr_vkn_state_bind_pipe(int ctx_index, VkCommandBuffer cb, VkPipeline p);
+// the first packet of a replay: records only what cb does not hold already (the context's current values that are not dirty); after
+// the replay: what it left in cb (the next flush records only the groups that differ from the context's values)
+void etr_vkn_state_dyn_first(int ctx_index, VkCommandBuffer cb, const etr_vkn_dynv *v);
+void etr_vkn_state_dyn_left(int ctx_index, VkCommandBuffer cb, const etr_vkn_dynv *left);
 // [2.3 26.11] what the draws read: the context's graphics program (the last of BindProgram / W_VtxLayout; NULL = none) and its current
 // viewport / scissor (NVN values); the return value has bit 0 set once a viewport, bit 1 once a scissor was set in the context.
 const void *etr_vkn_state_program(int ctx_index);
@@ -82,5 +94,8 @@ typedef struct etr_vkn_state_stats {
 void etr_vkn_state_stats_get(etr_vkn_state_stats *s);
 void etr_vkn_state_test_native(int on);   // the C twins and the native draw path without DM_VK_NATIVE=1 (refused at boot until stage 2)
 uint64_t etr_vkn_state_ctx_no_pipe(int ctx_index);
+// [3.6 26.11] the pipeline key of the context's last etr_vkn_state_draw (the pre-pass census / the sort read the depth state from its word)
+struct vkn_pso_key;
+const struct vkn_pso_key *etr_vkn_state_key(int ctx_index);
 void etr_vkn_state_test_dyn(void *ref, void *cmp, void *wr, void *bias, void *lw);   // the dynamic-state entries (vkGetDeviceProcAddr on a device)
 #endif

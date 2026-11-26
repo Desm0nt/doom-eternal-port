@@ -31,7 +31,7 @@ int vkn_mprof_on;
 vkn_mprof_hot vkn_mprof_h[VKN_MP_CTX] __attribute__((aligned(64)));
 
 typedef struct seg { uint8_t kind, ncolor, samples, pad; uint32_t fmt0, dfmt, w, h, d0, draws, disp; uint64_t key; float load_mb, store_mb; } seg;
-typedef struct slotrec { int pending, detail, canary; uint64_t frame, epoch; uint32_t nseg, over; seg s[MAXSEG]; } slotrec;
+typedef struct slotrec { int pending, detail, canary; uint64_t frame, epoch; uint32_t nseg, over, tag; seg s[MAXSEG]; } slotrec;   // [3.5 26.11] tag: vkn_mprof_rec_tag
 typedef struct ctxst {
     VkCommandBuffer cb; uint32_t slot; int rec, ts, detail, pass_open, in_group, canary;
     uint64_t frame, epoch, last_epoch, t0;
@@ -50,7 +50,7 @@ typedef struct epoch {
     double ctx_ms[VKN_MP_CTX], seg_ms, load_mb, store_mb; uint32_t ctx_seg[VKN_MP_CTX];
     kind k[KMAX];
 } epoch;
-typedef struct fent { uint64_t tag, top, bot, busy, canary; uint32_t n; } fent;
+typedef struct fent { uint64_t tag, top, bot, busy, canary; uint32_t n, cls; } fent;   // [3.5 26.11] cls: the classes (vkn_mprof_rec_tag) of its recordings, a bit each
 
 static struct {
     int level; uint32_t nctx; char names[VKN_MP_CTX][32]; uint64_t (*pass_key)(uint32_t);
@@ -64,6 +64,9 @@ static struct {
     // frames, windows (under mu)
     fent fr[FR];
     uint64_t w_frames, w_span, w_busy, w_ctx_ticks[VKN_MP_CTX], w_ctx_n[VKN_MP_CTX];
+    // [3.5 26.11] by class (vkn_mprof_rec_tag): recordings of each context, frames whose recordings were all of one class, mixed frames
+    uint64_t w_tag_ticks[VKN_MP_TAGS][VKN_MP_CTX], w_tag_n[VKN_MP_TAGS][VKN_MP_CTX], w_tag_fr[VKN_MP_TAGS], w_tag_busy[VKN_MP_TAGS], w_tag_mixed;
+    char tag_names[VKN_MP_TAGS][24];
     double last_gpu_ms;
     epoch *ep;
     kind *cum; uint32_t ncum; uint64_t cum_epochs;
@@ -236,6 +239,11 @@ static void frame_add_locked(fent *e) {
     if (!e->n) return;
     const uint64_t span = (e->bot - e->top) & g.mask;
     g.w_frames++; g.w_span += span > e->canary ? span - e->canary : span; g.w_busy += e->busy;
+    if (e->cls > 1) {   // [3.5 26.11] (bit 0 = class 0 = untagged: a frame of untagged recordings only is no class)
+        const uint32_t m = e->cls & ~1u;
+        if (m & (m - 1)) g.w_tag_mixed++;
+        else { const int k = __builtin_ctz(m); if (k < VKN_MP_TAGS) { g.w_tag_fr[k]++; g.w_tag_busy[k] += e->busy; } }
+    }
     g.last_gpu_ms = (double)e->busy * g.period_ns / 1e6;
     atomic_fetch_add_explicit(&c_frames_gpu, 1, RLX);
 }
@@ -255,11 +263,12 @@ static void harvest(uint32_t ctx, uint32_t slot) {
     atomic_fetch_add_explicit(&c_ts_recs, 1, RLX);
     pthread_mutex_lock(&g.mu);
     g.w_ctx_ticks[ctx] += (t[1] - t[0]) & g.mask; g.w_ctx_n[ctx]++;
+    if (sl->tag && sl->tag < VKN_MP_TAGS) { g.w_tag_ticks[sl->tag][ctx] += (t[1] - t[0]) & g.mask; g.w_tag_n[sl->tag][ctx]++; }   // [3.5 26.11]
     fent *f = &g.fr[sl->frame % FR];
     if (f->tag != sl->frame || !f->n) { frame_add_locked(f); memset(f, 0, sizeof *f); f->tag = sl->frame; f->top = t[0]; f->bot = t[1]; }
     if (((t[0] - f->top) & g.mask) > (g.mask >> 1)) f->top = t[0];   // earlier (wrap-safe compare)
     if (((f->bot - t[1]) & g.mask) > (g.mask >> 1)) f->bot = t[1];
-    f->busy += (t[1] - t[0]) & g.mask; f->n++;
+    f->busy += (t[1] - t[0]) & g.mask; f->n++; f->cls |= 1u << (sl->tag < VKN_MP_TAGS ? sl->tag : 0);
     if (sl->canary) {
         if (canary_ok) {
             const double us = (double)((cn[1] - cn[0]) & g.mask) * g.period_ns / 1000.0;
@@ -315,10 +324,22 @@ void vkn_mprof_rec_begin_(uint32_t ctx, uint32_t slot, VkCommandBuffer cb, uint6
     const uint64_t ep = atomic_load(&g.epoch);
     if (ep && ep != c->last_epoch) { c->detail = 1; c->last_epoch = ep; c->epoch = ep; }
     slotrec *sl = &c->sl[slot];
-    sl->nseg = sl->over = 0; sl->detail = c->detail; sl->canary = 0; sl->frame = frame; sl->epoch = c->epoch;
+    sl->nseg = sl->over = 0; sl->detail = c->detail; sl->canary = 0; sl->frame = frame; sl->epoch = c->epoch; sl->tag = 0;
     vkCmdResetQueryPool(cb, g.qp, qbase(ctx, slot), c->detail ? QPR : 4);
     stamp(c, cb, ctx, 0);
     c->ts = 1;
+}
+// [3.5 26.11] the class of the open recording of ctx (vkn_mprof.h); a recording without timestamps keeps nothing
+void vkn_mprof_rec_tag_(uint32_t ctx, uint32_t tag) {
+    if (ctx >= g.nctx || tag >= VKN_MP_TAGS) return;
+    ctxst *c = &g_c[ctx];
+    if (!c->rec || !c->ts) return;
+    c->sl[c->slot].tag = tag;
+}
+void vkn_mprof_tag_names(const char *const names[VKN_MP_TAGS]) {
+    pthread_mutex_lock(&g.mu);
+    for (int k = 0; k < VKN_MP_TAGS; k++) snprintf(g.tag_names[k], sizeof g.tag_names[k], "%s", names && names[k] ? names[k] : "");
+    pthread_mutex_unlock(&g.mu);
 }
 static seg *seg_open(ctxst *c, VkCommandBuffer cb, uint32_t ctx, int kind) {
     slotrec *sl = &c->sl[c->slot];
@@ -524,6 +545,26 @@ void vkn_mprof_census(void) {
     const double rel = can > 0 && g.canary_best_us > 0 ? g.canary_best_us / can : 0.0, norm = gpu_ms > 0 && can > 0 ? gpu_ms * g.ref_us / can : -1.0;
     double ctx_ms[VKN_MP_CTX];
     for (uint32_t i = 0; i < g.nctx; i++) ctx_ms[i] = g.w_ctx_n[i] ? (double)g.w_ctx_ticks[i] * g.period_ns / 1e6 / (double)g.w_ctx_n[i] : -1.0;
+    char cls_line[1400]; cls_line[0] = 0;   // [3.5 26.11] the window by class
+    if (g.level >= 1) {
+        int o = 0, any = 0;
+        for (int k = 1; k < VKN_MP_TAGS; k++) {
+            uint64_t n = 0; for (uint32_t i = 0; i < g.nctx; i++) n += g.w_tag_n[k][i];
+            if (!n) continue;
+            any = 1;
+            const double fms = g.w_tag_fr[k] ? (double)g.w_tag_busy[k] * g.period_ns / 1e6 / (double)g.w_tag_fr[k] : -1.0;
+            o += snprintf(cls_line + o, sizeof cls_line - (size_t)o, "%s%u \"%s\": frames %llu, frame gpu %.2f ms;", o ? " | " : "", k, g.tag_names[k][0] ? g.tag_names[k] : "?",
+                          (unsigned long long)g.w_tag_fr[k], fms);
+            for (uint32_t i = 0; i < g.nctx && o < (int)sizeof cls_line - 48; i++) {
+                if (!g.w_tag_n[k][i]) continue;
+                const double ms = (double)g.w_tag_ticks[k][i] * g.period_ns / 1e6 / (double)g.w_tag_n[k][i];
+                if (ms >= 0.2) o += snprintf(cls_line + o, sizeof cls_line - (size_t)o, " %s %.2f", g.names[i], ms);
+            }
+        }
+        if (any) snprintf(cls_line + o, sizeof cls_line - (size_t)o, " | mixed frames %llu", (unsigned long long)g.w_tag_mixed);
+        else cls_line[0] = 0;
+    }
+    memset(g.w_tag_ticks, 0, sizeof g.w_tag_ticks); memset(g.w_tag_n, 0, sizeof g.w_tag_n); memset(g.w_tag_fr, 0, sizeof g.w_tag_fr); memset(g.w_tag_busy, 0, sizeof g.w_tag_busy); g.w_tag_mixed = 0;
     g.w_frames = g.w_span = g.w_busy = 0; memset(g.w_ctx_ticks, 0, sizeof g.w_ctx_ticks); memset(g.w_ctx_n, 0, sizeof g.w_ctx_n); g.w_canary_us = 0; g.w_canary_n = 0;
     // a detailed frame that completed (every context that recorded in this window reported, or half a second passed)
     if (g.ep && g.ep->id && g.ep->nrep && !g.ep->printed && (g.ep->nrep >= active || t - g.ep->start_ns > 500000000ull)) ep_print_locked(g.ep, "window");
@@ -539,6 +580,7 @@ void vkn_mprof_census(void) {
         char b[1000]; int o = 0; b[0] = 0;
         for (uint32_t i = 0; i < g.nctx && o < (int)sizeof b - 56; i++) o += snprintf(b + o, sizeof b - (size_t)o, "%s%s gpu %.2f cpu %.2f", i ? ", " : "", g.names[i], ctx_ms[i], cpu_ms[i]);
         vkn_logf("by context/10s (ms a frame; gpu = top .. bottom of its buffer, cpu = its recording on the engine thread): %s", b);
+        if (cls_line[0]) vkn_logf("gpu by class/10s (frames alternated by the port, vkn_mprof_rec_tag; frame gpu = busy of frames all of one class, then ms a recording of each context >= 0.2): %s", cls_line);
     }
     if (g.level >= 3) {   // draw parts
         uint64_t samp = 0; double part[VKN_MP_DPARTS] = {0};

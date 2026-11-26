@@ -33,6 +33,18 @@
 // be of the same kind as the context's last one (brackets come in long runs); a wrong guess is safe either way (a surface measured
 // for nothing, or a non-surface without a query: "visible" written, counted).
 //
+// [3.5 26.11] Defaults (plan 4.6, row 3.5, C5 fast30): Turnip with conditional rendering and fragment stores - "в" (C5: 21.6 fps against
+// "а" 18.25 and "б" 20.1); Xclipse with the extension - "а"; the stock Qualcomm driver, Mali, PowerVR, unknown - "б". The writer and the
+// A/B inside one run (plan 4.7 В2 on the game itself): DM_VK_NATIVE_VIS_W = the writer kind (0 every fragment stores, 1 stores only
+// when the flag lacks the stamp, 2 one store per subgroup - needs ballot in the fragment stage; vkn_vis.h VKN_VIS_W_*), default 0;
+// DM_VK_NATIVE_VIS_WMIN = N: direct pre-pass draws of fewer than N indices get no writer (their brackets "unknown" = visible), default 0;
+// DM_VK_NATIVE_VIS_AB = a mask of classes the frames rotate through (presents count modulo the classes; scheme "в" only, diagnostic,
+// default 0): bit 1 "в" with writer 0, bit 2 "в" writer 1, bit 3 "в" writer 2, bit 4 "б" (no writer, no surface conditions: the
+// shading draws everything; its brackets listed "unknown" so pred = visible), bit 5 "б" with the sort of package 3.8 off (its effect on
+// the pre-pass alone). Each recording is tagged with its class for the
+// profiler (vkn_mprof_rec_tag; DM_VK_NATIVE_PROF >= 1: the line "gpu by class/10s"). A pre-pass and a shading recording of one engine
+// frame may fall into different classes when a present lands between their begins: harmless either way (an unflagged pre-pass lists
+// its slots visible; a shading pass of "б" draws all).
 // Switches (read once at install; the GPU-class defaults at the first recording): DM_VK_NATIVE_VIS (above), DM_VK_NATIVE_VIS_CPUQ,
 // DM_VK_NATIVE_VIS_TS, DM_VK_NATIVE_VIS_DISP (1: conditions also hold compute dispatches - the view pass's 0x33551f0; 0: dispatches always
 // run), DM_VK_NATIVE_QVIS (the "visible" sample count, 1 << 20), DM_VK_NATIVE_VISCHECK (mode 2, diagnostic: count / classify the
@@ -49,6 +61,7 @@
 #include "../gfx/vkn/vkn_policy.h"
 #include "../gfx/vkn/vkn_rpass.h"
 #include "../gfx/vkn/vkn_vis.h"
+#include "../gfx/vkn/vkn_mprof.h"   // [3.5 26.11] the A/B class tags
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_rec.h"
 #include "hle_etr_vkn_vis.h"
@@ -58,9 +71,15 @@
 enum { CTX_N = 13, SURF_GLOBAL = 0x76a2978, SURF_REC = 32 };
 extern int dm_vk_cond_render __attribute__((weak));   // android/vulkan_present.cpp: VK_EXT_conditional_rendering enabled
 void etr_vkn_comp_new_recording(int ctx) __attribute__((weak));   // hle_etr_vkn_comp.c: our compute pass took the compute bindings
+uint64_t etr_vkn_frame_presents(void) __attribute__((weak));       // [3.5 26.11] hle_etr_vkn_frame.c: presents so far (the A/B class)
+void etr_vkn_sort_flush(int ctx) __attribute__((weak));            // [3.8 26.11] hle_etr_vkn_sort.c: held draws go first (before anything recorded here)
 
 // ---------------------------------------------------------------- switches, decision
 static int g_mode, g_inst, g_env_vis = -1, g_env_cpuq = -1, g_env_ts = -1, g_disp = 1, g_opsvis, g_check;
+// [3.5 26.11] the writer kind, the small-draw threshold, the A/B classes (DM_VK_NATIVE_VIS_W / _WMIN / _AB; the header)
+enum { CL_NONE, CL_V_STORE, CL_V_CHECK, CL_V_ONE, CL_B, CL_B_NOSORT, CL_N };
+static const char *const k_cl_name[VKN_MP_TAGS] = {"", "в store", "в check", "в one", "б", "б unsorted"};
+static int g_env_w, g_wkind, g_wmin, g_ab, g_ab_list[CL_N], g_ab_n;
 static uint64_t g_qvis = 1u << 20;
 static const uint8_t *g_base; static uint64_t g_size;
 static pthread_mutex_t g_dmu = PTHREAD_MUTEX_INITIALIZER;
@@ -72,11 +91,11 @@ int etr_vkn_vis_scheme(void) { return atomic_load_explicit(&g_decided, memory_or
 enum { C_RESET, C_REPORT, C_VALUE, C_ENABLE, C_COND, C_NOREC, C_SURF, C_OTHER, C_SURF_B, C_Q_PUT, C_ZERO, C_SPLIT, C_NORESET, C_NOROOM, C_UNMAPPED, C_CPUW,
        C_MISS_SURF, C_MISS_OTHER, C_TS, C_TS_FAIL, C_V_LIST, C_V_KNOWN, C_V_UNKNOWN, C_V_FULL, C_W_ASK, C_W_YES, C_W_DONE, C_W_NO, C_DRAWS, C_DRAW_SKIP,
        C_DRAW_COND, C_COND_A, C_COND_V, C_COND_ALWAYS, C_COND_NOEXT, C_COND_PAIR, C_COND_NOPOOL, C_COND_MODE, C_COND_FLUSH, C_DISP, C_DISP_SKIP,
-       C_DISP_COND, C_FLUSH_COMP, C_TYPE_OTHER, C_NOQ, C_N };
+       C_DISP_COND, C_FLUSH_COMP, C_TYPE_OTHER, C_NOQ, C_W_SMALL, C_W_KIND0, C_W_KIND1, C_W_KIND2, C_AB_B, C_COND_AB, C_N };
 static const char *const k_cname[C_N] = {"reset", "report", "value", "enable", "cond", "norec", "surf", "other", "surf_b", "q_put", "zero", "split",
     "noreset", "noroom", "unmapped", "cpuw", "miss_surf", "miss_other", "ts", "ts_fail", "v_list", "v_known", "v_unknown", "v_full", "w_ask",
     "w_yes", "w_done", "w_no", "draws", "draw_skip", "draw_cond", "cond_a", "cond_v", "cond_always", "cond_noext", "cond_pair", "cond_nopool",
-    "cond_mode", "cond_flush", "disp", "disp_skip", "disp_cond", "flush_comp", "type_other", "noq"};
+    "cond_mode", "cond_flush", "disp", "disp_skip", "disp_cond", "flush_comp", "type_other", "noq", "w_small", "w_kind0", "w_kind1", "w_kind2", "ab_b", "cond_ab"};
 static _Atomic uint64_t c_[C_N];
 #define CNT(k) atomic_fetch_add_explicit(&c_[k], 1, RLX)
 uint64_t etr_vkn_vis_stat(const char *n) {
@@ -109,8 +128,10 @@ static void decide_locked(void) {
     g_cond = c && c->cond;
     int s = g_env_vis;
     if (s < 0) {
-        s = g_opsvis ? 0 : ((fam == VKN_FAM_ADRENO && drv == DRV_TURNIP) || fam == VKN_FAM_XCLIPSE) && g_cond ? 1 : 0;
-        g_why = g_opsvis ? "DM_VK_NATIVE_OPS_VIS=1 (package 2.5's bisect)" : s ? "Turnip / Xclipse with conditional rendering" : "GPU class default (plan 4.6)";
+        // [3.5 26.11] Turnip: "в" (the pre-pass flag; C5 fast30 its best run); Xclipse: "а"; the rest "б" (plan 4.6)
+        const int tu = fam == VKN_FAM_ADRENO && drv == DRV_TURNIP;
+        s = g_opsvis ? 0 : tu && g_cond ? 3 : fam == VKN_FAM_XCLIPSE && g_cond ? 1 : 0;
+        g_why = g_opsvis ? "DM_VK_NATIVE_OPS_VIS=1 (package 2.5's bisect)" : s == 3 ? "Turnip with conditional rendering (package 3.5)" : s ? "Xclipse with conditional rendering" : "GPU class default (plan 4.6)";
     } else g_why = "DM_VK_NATIVE_VIS";
     if (s >= 1 && !g_cond) { LOG(RED "[vkn] vis: DM_VK_NATIVE_VIS=%d needs VK_EXT_conditional_rendering - not enabled on this device: scheme \"б\" instead", s); s = 0; g_why = "no conditional rendering"; }
     if (s >= 2 && vkn_vis_v_ready() < 0) {
@@ -118,16 +139,29 @@ static void decide_locked(void) {
         s = 1; g_why = "no fragment stores";
     }
     g_scheme = s;
+    // [3.5 26.11] the writer kind and the A/B list (only meaningful with "в")
+    g_wkind = g_env_w;
+    if (s >= 2 && !vkn_vis_v_kind_ok(g_wkind)) { LOG(RED "[vkn] vis: writer kind %d (DM_VK_NATIVE_VIS_W) not available on this device (ballot in the fragment stage %d): kind 0", g_wkind, c ? c->frag_ballot : 0); g_wkind = VKN_VIS_W_STORE; }
+    g_ab_n = 0;
+    if (g_ab && s >= 2) {
+        for (int k = 1; k < CL_N; k++) {
+            if (!(g_ab >> k & 1)) continue;
+            if (k >= CL_V_STORE && k <= CL_V_ONE && !vkn_vis_v_kind_ok(k - CL_V_STORE)) { LOG(RED "[vkn] vis: A/B class %d (%s) not available on this device: left out", k, k_cl_name[k]); continue; }
+            g_ab_list[g_ab_n++] = k;
+        }
+        if (g_ab_n) vkn_mprof_tag_names(k_cl_name);
+    } else if (g_ab) LOG(RED "[vkn] vis: DM_VK_NATIVE_VIS_AB=%#x needs scheme \"в\" (in effect %d): no A/B", g_ab, s);
     g_cpuq = g_env_cpuq >= 0 ? g_env_cpuq != 0 : g_opsvis ? 0 : drv == DRV_QCOM ? (g_env_vis == 1 || g_env_vis == 2) : 1;
     g_ts = g_env_ts >= 0 ? g_env_ts != 0 : !g_opsvis;
     if (g_ts && (!c || !c->ts_bits)) g_ts = 0;
     vkn_vis_v_set_compare(s == 2);
     static const char *const k_sn[4] = {"\"б\" (draw what Umbra gave)", "\"а\" (queries + conditional rendering, the Switch scheme)", "\"в\" compared against \"а\"", "\"в\" (the pre-pass flag)"};
     LOG("[vkn] vis (package 2.6): scheme %d = %s [%s; GPU family %s, driver %u]; CPU-read / view counters: %s; timestamps: %s (valid bits %u, %.3f ns a tick); "
-        "conditional rendering %s; precise queries %d; conditions on dispatches %d; \"visible\" = %llu samples",
+        "conditional rendering %s; precise queries %d; conditions on dispatches %d; \"visible\" = %llu samples; [3.5] writer kind %d (ballot in the fragment stage %d), "
+        "small draws without a writer below %d indices, A/B classes %d (mask %#x)",
         s, k_sn[s], g_why, vkn_policy_family_name(fam), drv, g_cpuq ? "real queries" : "\"visible\" written at record time (DM_VK_NATIVE_VIS_CPUQ=0)",
         g_ts ? "real, converted to NVN ticks" : "value + time 0", c ? c->ts_bits : 0, c ? (double)c->ts_period : 0.0, g_cond ? "on" : "off", c ? c->precise : 0, g_disp,
-        (unsigned long long)g_qvis);
+        (unsigned long long)g_qvis, g_wkind, c ? c->frag_ballot : 0, g_wmin, g_ab_n, g_ab);
     atomic_store_explicit(&g_decided, 1, memory_order_release);
 }
 static void decide(void) { if (atomic_load_explicit(&g_decided, memory_order_acquire)) return; pthread_mutex_lock(&g_dmu); decide_locked(); pthread_mutex_unlock(&g_dmu); }
@@ -144,6 +178,7 @@ typedef struct {
     uint32_t stamp, sdyn;                   // "в": the bracket's stamp and its ring entry
     int cu; VkBuffer cbuf; uint64_t coff; int cinv;   // the condition in force: always / never / on (cbuf, coff)
     int disp_cond;                          // a block begun around a dispatch
+    int cls, wkind, wsmall;                 // [3.5 26.11] this recording's A/B class (CL_*; 0 = none), its writer kind; the coming draw is small
 } vctx;
 static vctx g_c[CTX_N];
 static pthread_mutex_t g_cmu = PTHREAD_MUTEX_INITIALIZER;
@@ -152,6 +187,8 @@ static vctx *cx(etr_vkn_rec *r) {
     if (i < 0 || i >= CTX_N || !g_c[i].v || !vkn_vis_rec_cb(g_c[i].v)) return NULL;
     return &g_c[i];
 }
+// [3.8 26.11] an entry of this file may record into the pass (a query end, a conditional block end, a timestamp): the sort's held draws first
+static void sort_first(etr_vkn_rec *r) { if (etr_vkn_sort_flush) etr_vkn_sort_flush(etr_vkn_rec_ctx_index(r)); }
 static uint64_t surf_base(void) { return g_base ? __atomic_load_n((const uint64_t *)(g_base + SURF_GLOBAL), __ATOMIC_RELAXED) : 0; }
 static int surf_slot(uint64_t a) {   // the slot of a surface report address, -1 = not one
     const uint64_t b = surf_base();
@@ -189,6 +226,14 @@ void etr_vkn_vis_rec_begin(etr_vkn_rec *r, VkCommandBuffer cb, uint32_t slot) {
     if (!c->v) { pthread_mutex_lock(&g_cmu); if (!c->v) c->v = vkn_vis_rec_new((uint32_t)i); pthread_mutex_unlock(&g_cmu); if (!c->v) return; }
     vkn_vis_rec_begin(c->v, cb, slot);
     c->br = BR_NONE; c->segs = 0; c->q = -1; c->split = 0; c->use_q = c->use_w = 0; c->draws = c->wrote = c->wask = 0; c->cu = CU_ALWAYS; c->disp_cond = 0;
+    // [3.5 26.11] the A/B class of this recording: the frame (presents so far) modulo the classes; the profiler gets it as a tag
+    c->cls = CL_NONE; c->wkind = g_wkind; c->wsmall = 0;
+    if (g_ab_n) {
+        const uint64_t p = etr_vkn_frame_presents ? etr_vkn_frame_presents() : 0;
+        c->cls = g_ab_list[p % (uint64_t)g_ab_n];
+        if (c->cls >= CL_V_STORE && c->cls <= CL_V_ONE) c->wkind = c->cls - CL_V_STORE;
+        vkn_mprof_rec_tag((uint32_t)i, (uint32_t)c->cls);
+    }
 }
 static void flush_now(vctx *c, int ctx) {
     if (vkn_vis_flush(c->v)) { CNT(C_FLUSH_COMP); if (etr_vkn_comp_new_recording) etr_vkn_comp_new_recording(ctx); }
@@ -211,13 +256,14 @@ static void n_reset(NVNcommandBuffer *cb, NVNcounterType t) {
     CNT(C_RESET);
     etr_vkn_rec *r = etr_vkn_rec_cur(cb); vctx *c = r ? cx(r) : NULL;
     if (!c) { CNT(C_NOREC); fn_reset o = OLD(fn_reset, "nvnCommandBufferResetCounter"); if (o) o(cb, t); return; }
+    if (vkn_vis_q_active(c->v)) sort_first(r);   // [3.8 26.11] (a query end goes after the held draws; nothing else is recorded here)
     if (t != NVN_COUNTER_TYPE_SAMPLES_PASSED) { CNT(C_TYPE_OTHER); return; }
     if (vkn_vis_q_active(c->v)) vkn_vis_q_end(c->v);   // (counted samples before a reset are thrown away, as NVN zeroes the counter)
     c->br = BR_OPEN; c->segs = 0; c->q = -1; c->split = 0; c->qfail = 0; c->draws = c->wrote = c->wask = 0;
     // the guess of the bracket's kind (its address comes at the Report): the context's last bracket
     const int surf = c->last_surf;
     c->use_q = surf ? g_scheme == 1 || g_scheme == 2 : g_cpuq;
-    c->use_w = surf && g_scheme >= 2;
+    c->use_w = surf && g_scheme >= 2 && c->cls != CL_B && c->cls != CL_B_NOSORT;   // [3.5 26.11] (classes "б" of the A/B: no writer)
     if (c->use_w) c->stamp = vkn_vis_v_stamp(&c->sdyn);
 }
 static void report_ts(vctx *c, uint64_t a, uint64_t value) {
@@ -232,6 +278,7 @@ static void n_report(NVNcommandBuffer *cb, NVNcounterType t, NVNbufferAddress a)
     CNT(C_REPORT);
     etr_vkn_rec *r = etr_vkn_rec_cur(cb); vctx *c = r ? cx(r) : NULL;
     if (!c) { CNT(C_NOREC); fn_report o = OLD(fn_report, "nvnCommandBufferReportCounter"); if (o) o(cb, t, a); return; }
+    if (t == NVN_COUNTER_TYPE_TIMESTAMP || t == NVN_COUNTER_TYPE_TIMESTAMP_TOP || vkn_vis_q_active(c->v)) sort_first(r);   // [3.8 26.11] a stamp / a query end
     if (t == NVN_COUNTER_TYPE_TIMESTAMP || t == NVN_COUNTER_TYPE_TIMESTAMP_TOP) { report_ts(c, a, 0); return; }
     if (t != NVN_COUNTER_TYPE_SAMPLES_PASSED) { CNT(C_TYPE_OTHER); gpu_words(c, a, 0, 0); return; }
     const int slot = surf_slot(a), surf = slot >= 0, open = c->br == BR_OPEN;
@@ -248,7 +295,7 @@ static void n_report(NVNcommandBuffer *cb, NVNcounterType t, NVNbufferAddress a)
         if (open && c->use_w) {
             if (!vkn_vis_v_list(c->v, (uint32_t)slot, c->stamp, known, g_scheme == 2 && single ? c->q : -1)) { CNT(C_V_LIST); CNT(known ? C_V_KNOWN : C_V_UNKNOWN); }
             else CNT(C_V_FULL);
-        } else if (!vkn_vis_v_list(c->v, (uint32_t)slot, 0, 0, -1)) { CNT(C_V_LIST); CNT(C_V_UNKNOWN); }   // not flagged (a wrong guess): visible
+        } else if (!vkn_vis_v_list(c->v, (uint32_t)slot, 0, 0, -1)) { CNT(C_V_LIST); CNT(c->cls == CL_B || c->cls == CL_B_NOSORT ? C_AB_B : C_V_UNKNOWN); }   // not flagged (a wrong guess / A/B "б"): visible
         else CNT(C_V_FULL);
         return;
     }
@@ -267,6 +314,7 @@ static void n_value(NVNcommandBuffer *cb, uint32_t v, NVNbufferAddress a) {
     CNT(C_VALUE);
     etr_vkn_rec *r = etr_vkn_rec_cur(cb); vctx *c = r ? cx(r) : NULL;
     if (!c) { CNT(C_NOREC); fn_value o = OLD(fn_value, "nvnCommandBufferReportValue"); if (o) o(cb, v, a); return; }
+    sort_first(r);
     report_ts(c, a, v);
 }
 static void cond_off(vctx *c) { c->cu = CU_ALWAYS; if (vkn_vis_cond_open(c->v)) vkn_vis_cond_end(c->v); }
@@ -274,6 +322,7 @@ static void n_enable(NVNcommandBuffer *cb, uint32_t en) {
     CNT(C_ENABLE);
     etr_vkn_rec *r = etr_vkn_rec_cur(cb); vctx *c = r ? cx(r) : NULL;
     if (!c) { CNT(C_NOREC); fn_enable o = OLD(fn_enable, "nvnCommandBufferSetRenderEnable"); if (o) o(cb, en); return; }
+    if (vkn_vis_cond_open(c->v)) sort_first(r);   // [3.8 26.11] (a conditional block end)
     cond_off(c);
     if (!(en & 0xff)) c->cu = CU_NEVER;   // (NVNboolean: the low byte)
 }
@@ -281,11 +330,13 @@ static void n_cond(NVNcommandBuffer *cb, NVNconditionalRenderMode m, NVNbufferAd
     CNT(C_COND);
     etr_vkn_rec *r = etr_vkn_rec_cur(cb); vctx *c = r ? cx(r) : NULL;
     if (!c) { CNT(C_NOREC); fn_cond o = OLD(fn_cond, "nvnCommandBufferSetRenderEnableConditional"); if (o) o(cb, m, a); return; }
+    if (vkn_vis_cond_open(c->v)) sort_first(r);   // [3.8 26.11]
     cond_off(c);
     if (m != NVN_CONDITIONAL_RENDER_MODE_RENDER_IF_EQUAL && m != NVN_CONDITIONAL_RENDER_MODE_RENDER_IF_NOT_EQUAL) { CNT(C_COND_MODE); return; }
     const int slot = surf_slot(a), inv = m == NVN_CONDITIONAL_RENDER_MODE_RENDER_IF_EQUAL;
     if (slot >= 0 && g_scheme == 0) { CNT(C_COND_ALWAYS); return; }
     if (!g_cond) { CNT(C_COND_NOEXT); return; }
+    if (slot >= 0 && g_scheme >= 2 && (c->cls == CL_B || c->cls == CL_B_NOSORT)) { CNT(C_COND_AB); return; }   // [3.5 26.11] A/B "б": the shading draws everything
     if (slot >= 0 && g_scheme >= 2) { c->cu = CU_COND; c->cbuf = vkn_vis_pred_buffer(); c->coff = (uint64_t)slot * 4; c->cinv = inv; CNT(C_COND_V); return; }
     if (slot < 0 && !g_cpuq) { CNT(C_COND_ALWAYS); return; }   // (its report was written "visible")
     VkBuffer b; uint64_t off;
@@ -315,14 +366,31 @@ int etr_vkn_vis_draw_begin(etr_vkn_rec *r) {
     return 0;
 }
 void etr_vkn_vis_draw_end(etr_vkn_rec *r) { (void)r; }
+// [3.8 26.11] etr_vkn_vis_draw_begin would record nothing for the coming draw: no condition in force, no conditional block open, no query
+// active or to begin (the sort may then hold the draw and record it later in the same pass; the bracket's counters move at draw_begin)
+int etr_vkn_vis_draw_plain(etr_vkn_rec *r) {
+    vctx *c = cx(r); if (!c) return 1;
+    if (c->cu != CU_ALWAYS || vkn_vis_cond_open(c->v) || vkn_vis_q_active(c->v)) return 0;
+    return !(c->br == BR_OPEN && c->use_q && !c->qfail);
+}
 int etr_vkn_vis_writer_get(etr_vkn_rec *r, uint32_t set_index, etr_vkn_vis_writer *w) {
     vctx *c = cx(r); if (!c || !w) return 0;
     CNT(C_W_ASK);
     if (c->br != BR_OPEN || !c->use_w) return 0;
-    w->fs = vkn_vis_v_module(set_index); w->dsl = vkn_vis_v_dsl(); w->set = vkn_vis_v_set(); w->dyn = c->sdyn;
+    if (c->wsmall) { c->wsmall = 0; c->wask = 1; CNT(C_W_SMALL); return 0; }   // [3.5 26.11] DM_VK_NATIVE_VIS_WMIN: no writer, the bracket stays unknown
+    int k = c->wkind;
+    w->fs = vkn_vis_v_module_kind(set_index, k);
+    if (!w->fs && k != VKN_VIS_W_STORE) { k = VKN_VIS_W_STORE; w->fs = vkn_vis_v_module_kind(set_index, k); }
+    w->dsl = vkn_vis_v_dsl(); w->set = vkn_vis_v_set(); w->dyn = c->sdyn; w->variant = (uint8_t)(1 + k);
     if (!w->fs || !w->dsl || !w->set) return 0;
-    c->wask = 1; CNT(C_W_YES);
+    c->wask = 1; CNT(C_W_YES); CNT(C_W_KIND0 + k);
     return 1;
+}
+// [3.8 26.11] the A/B class "б unsorted" of the context's recording: the sort leaves its draws in place (DM_VK_NATIVE_VIS_AB bit 5)
+int etr_vkn_vis_sort_off(int ctx) { return ctx >= 0 && ctx < CTX_N && g_c[ctx].v && g_c[ctx].cls == CL_B_NOSORT; }
+void etr_vkn_vis_draw_size(etr_vkn_rec *r, int count, int indirect) {   // [3.5 26.11]
+    vctx *c = cx(r); if (!c) return;
+    c->wsmall = g_wmin > 0 && !indirect && count < g_wmin && c->br == BR_OPEN && c->use_w;
 }
 void etr_vkn_vis_writer_done(etr_vkn_rec *r, int written) {
     vctx *c = cx(r); if (!c || c->br != BR_OPEN) return;
@@ -379,6 +447,9 @@ void etr_vkn_vis_install(const void *main_base, uint64_t main_size) {
     g_opsvis = env_int("DM_VK_NATIVE_OPS_VIS", 0) == 1;
     { const char *q = getenv("DM_VK_NATIVE_QVIS"); if (q && *q) g_qvis = strtoull(q, NULL, 0); if (!g_qvis) g_qvis = 1; }
     g_check = env_int("DM_VK_NATIVE_VISCHECK", 0);
+    g_env_w = env_int("DM_VK_NATIVE_VIS_W", 0); if (g_env_w < 0 || g_env_w >= VKN_VIS_W_KINDS) g_env_w = 0;   // [3.5 26.11]
+    g_wmin = env_int("DM_VK_NATIVE_VIS_WMIN", 0); if (g_wmin < 0) g_wmin = 0;
+    g_ab = env_int("DM_VK_NATIVE_VIS_AB", 0) & (((1 << CL_N) - 1) & ~1);
     int bad = 0, n = 0;
     if (g_mode == VKN_NATIVE) {
         for (unsigned i = 0; i < sizeof k_nat / sizeof *k_nat; i++) { bad |= etr_vkn_native(k_nat[i].name, k_nat[i].fn) != 0; n++; }
@@ -433,6 +504,9 @@ void etr_vkn_vis_census(void) {
             "given %llu, done %llu, draws without it %llu%s",
             have && m.violations ? RED : "", V(C_V_LIST), V(C_V_KNOWN), V(C_V_UNKNOWN), V(C_V_FULL), (unsigned long long)s.folds, (unsigned long long)s.fold_entries, V(C_W_ASK),
             V(C_W_YES), V(C_W_DONE), V(C_W_NO), "");
+        LOG("[vkn] vis \"в\" writer [3.5]: kind %d (DM_VK_NATIVE_VIS_W), given by kind store / check / one %llu / %llu / %llu; small draws without it %llu (DM_VK_NATIVE_VIS_WMIN=%d); "
+            "A/B (DM_VK_NATIVE_VIS_AB=%#x, %d classes): \"б\" brackets listed visible %llu, conditions not applied %llu",
+            g_wkind, V(C_W_KIND0), V(C_W_KIND1), V(C_W_KIND2), V(C_W_SMALL), g_wmin, g_ab, g_ab_n, V(C_AB_B), V(C_COND_AB));
         if (have && g_scheme == 2)
             LOG("%s[vkn] vis \"в\" against \"а\" (GPU counters since start): both visible %u, both hidden %u, drawn by \"в\" for nothing %u, VIOLATIONS %u (query > 0, flag hidden; "
                 "first slots %u %u %u %u), unknown %u", m.violations ? RED : "", m.both_vis, m.both_hidden, m.flag_only, m.violations, m.first_bad[0], m.first_bad[1],
@@ -441,7 +515,7 @@ void etr_vkn_vis_census(void) {
 #undef V
 }
 void etr_vkn_vis_test_reset(void) {
-    atomic_store(&g_decided, 0); g_scheme = -1;
+    atomic_store(&g_decided, 0); g_scheme = -1; g_ab_n = 0;
     for (int i = 0; i < CTX_N; i++) { vkn_vis_rec *v = g_c[i].v; memset(&g_c[i], 0, sizeof g_c[i]); g_c[i].v = v; if (v) vkn_vis_rec_begin(v, VK_NULL_HANDLE, 0); }
     for (int k = 0; k < C_N; k++) atomic_store(&c_[k], 0);
 }

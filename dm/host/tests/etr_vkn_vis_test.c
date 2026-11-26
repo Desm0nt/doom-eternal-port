@@ -20,6 +20,11 @@
 //   noext     VIS=1 on a device without conditional rendering -> scheme "б"; OPS_VIS=1 (package 2.5's old bisect) -> "б", CPU writes
 //             "visible", timestamps {value, 0}; the GPU-class defaults (Turnip -> "а", stock Qualcomm -> "б" + no CPU-read queries);
 //   check     DM_VK_NATIVE=2 + DM_VK_NATIVE_VISCHECK=1: counting wrappers around the old functions.
+//   [3.5 26.11] w   the writer kinds (DM_VK_NATIVE_VIS_W=1: the CHECK module, variant byte 2; =2 without ballot in the fragment stage: kind 0;
+//             with it: the ONE module, variant 3), DM_VK_NATIVE_VIS_WMIN (a small direct draw: no writer, its bracket unknown = visible; an
+//             indirect one keeps it), etr_vkn_vis_draw_plain (a pre-pass bracket of "в": plain; a shading condition: not);
+//   ab        DM_VK_NATIVE_VIS_AB=0x12: frames alternate "в" (writer, conditions on pred) and "б" (no writer, brackets listed visible,
+//             conditions not applied), the recordings tagged for the profiler; the GPU-class default on Turnip is now "в".
 // Build + run: dm/host/tests/etr_vkn_test.sh.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -42,12 +47,25 @@ static int g_checks, g_fails;
 #define CHECK_EQ(a, b) do { g_checks++; const long long _a = (long long)(a), _b = (long long)(b); if (_a != _b) { g_fails++; fprintf(stdout, "FAIL %s:%d: %s = %lld, want %lld\n", __FILE__, __LINE__, #a, _a, _b); } } while (0)
 
 // ---------------------------------------------------------------- mock additions / the front end
-static uint32_t g_driver_id;
+static uint32_t g_driver_id; static int g_ballot;   // [3.5 26.11] g_ballot: subgroup ballot in the fragment stage
 void vkGetPhysicalDeviceProperties2(VkPhysicalDevice p, VkPhysicalDeviceProperties2 *o) {
     vkGetPhysicalDeviceProperties(p, &o->properties);
-    for (VkBaseOutStructure *s = (VkBaseOutStructure *)o->pNext; s; s = s->pNext)
+    for (VkBaseOutStructure *s = (VkBaseOutStructure *)o->pNext; s; s = s->pNext) {
         if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES) ((VkPhysicalDeviceDriverProperties *)s)->driverID = (VkDriverId)g_driver_id;
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES && g_ballot) {
+            VkPhysicalDeviceSubgroupProperties *sp = (VkPhysicalDeviceSubgroupProperties *)s;
+            sp->subgroupSize = 64; sp->supportedStages = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT; sp->supportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT;
+        }
+    }
 }
+// [3.5 26.11] the profiler's class tags and the frame counter (hle_etr_vkn_frame.c / vkn_mprof.c are not linked here)
+int vkn_mprof_on = 1;
+static uint32_t g_tag[13];
+void vkn_mprof_rec_tag_(uint32_t ctx, uint32_t tag) { if (ctx < 13) g_tag[ctx] = tag; }
+static int g_tag_names;
+void vkn_mprof_tag_names(const char *const names[8]) { g_tag_names += names && names[1] && names[4]; }
+static uint64_t g_presents;
+uint64_t etr_vkn_frame_presents(void) { return g_presents; }
 int dm_vk_cond_render = 1;
 static int g_comp_reset;
 void etr_vkn_comp_new_recording(int ctx) { (void)ctx; g_comp_reset++; }
@@ -436,7 +454,7 @@ static void test_class(uint32_t driver, int want_scheme, int want_cpuq) {
     CHECK_EQ(etr_vkn_vis_scheme(), want_scheme); CHECK_EQ(etr_vkn_vis_stat("cpuq"), want_cpuq);
     rec_end_submit(r, NULL);
 }
-static void t_turnip(void) { test_class(18, 1, 1); }
+static void t_turnip(void) { test_class(18, 3, 1); }   // [3.5 26.11] Turnip: "в"
 static void t_stock(void) { test_class(8, 0, 0); }
 static void t_unknown(void) { test_class(0, 0, 1); }
 
@@ -452,6 +470,107 @@ static void test_check(void) {
     ((f_cond)rc->wrap)(g_nvncb[0], 1, A(SURF + 3 * 32));
     CHECK_EQ(g_old_calls, 3);
     etr_vkn_vis_census();
+}
+
+// ================================================================================================================ [3.5 26.11] writer kinds, WMIN, plain
+static int wdraw(etr_vkn_rec *r, int count, int indirect, etr_vkn_vis_writer *w) {   // package 2.3's order: size, writer, done, draw
+    memset(w, 0, sizeof *w);
+    etr_vkn_vis_draw_size(r, count, indirect);
+    const int got = etr_vkn_vis_writer_get(r, 3, w);
+    if (got) { etr_vkn_vis_writer_done(r, 1); CHECK(etr_vkn_vis_draw_plain(r)); }   // (a flagged "в" bracket: nothing for the visibility layer to record)
+    draw(r, 1);
+    return got;
+}
+static void test_w(void) {
+    setenv("DM_VK_NATIVE_VIS", "3", 1); setenv("DM_VK_NATIVE_VIS_W", "1", 1); setenv("DM_VK_NATIVE_VIS_WMIN", "100", 1);
+    setup(1, 1); install();
+    etr_vkn_rec *r = rec_begin(5, 0);
+    CHECK_EQ(etr_vkn_vis_scheme(), 3);
+    etr_vkn_vis_writer w;
+    reset(5); wdraw(r, 300, 0, &w); report(5, A(SURF));   // (the context's first bracket is guessed "other": no writer)
+    reset(5); CHECK(wdraw(r, 300, 0, &w)); report(5, A(SURF + 32));
+    CHECK(w.variant == 2 && w.fs == vkn_vis_v_module_kind(3, VKN_VIS_W_CHECK) && w.fs != vkn_vis_v_module(3) && w.set == vkn_vis_v_set());
+    reset(5); CHECK(etr_vkn_vis_draw_plain(r)); CHECK(!wdraw(r, 50, 0, &w)); report(5, A(SURF + 64));    // small: no writer (a surface bracket: plain all the same)
+    reset(5); CHECK(wdraw(r, 50, 1, &w)); report(5, A(SURF + 96));     // indirect: the GPU's count, kept
+    CHECK_EQ(etr_vkn_vis_stat("w_small"), 1); CHECK_EQ(etr_vkn_vis_stat("w_kind1"), 2); CHECK_EQ(etr_vkn_vis_stat("w_no"), 0);
+    CHECK_EQ(etr_vkn_vis_stat("v_known"), 2); CHECK(etr_vkn_vis_stat("v_unknown") >= 1);
+    rec_end_submit(r, NULL);
+    CHECK(!vkn_vis_v_kind_ok(VKN_VIS_W_ONE) && vkn_vis_v_module_kind(3, VKN_VIS_W_ONE) == VK_NULL_HANDLE);   // no ballot on this mock device
+    // the shading context: a condition in force -> not plain; RenderEnable(1) -> plain again
+    etr_vkn_rec *s = rec_begin(7, 0);
+    cond(7, 1, A(SURF + 32)); CHECK(!etr_vkn_vis_draw_plain(s)); draw(s, 1); CHECK(!etr_vkn_vis_draw_plain(s));
+    enable(7, 1); CHECK(etr_vkn_vis_draw_plain(s));
+    rec_end_submit(s, NULL);
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    etr_vkn_vis_census();
+}
+static void test_w_one(void) {   // kind 2 with ballot: the ONE module, variant 3; without it (test_w2) the decision falls back to kind 0
+    setenv("DM_VK_NATIVE_VIS", "3", 1); setenv("DM_VK_NATIVE_VIS_W", "2", 1);
+    mk_api_version = VK_API_VERSION_1_2; g_ballot = 1;
+    setup(1, 1); install();
+    etr_vkn_rec *r = rec_begin(5, 0); etr_vkn_vis_writer w;
+    reset(5); wdraw(r, 300, 0, &w); report(5, A(SURF));
+    reset(5); CHECK(wdraw(r, 300, 0, &w)); report(5, A(SURF + 32));
+    CHECK(vkn_vis_v_kind_ok(VKN_VIS_W_ONE)); CHECK(w.variant == 3 && w.fs == vkn_vis_v_module_kind(3, VKN_VIS_W_ONE)); CHECK_EQ(etr_vkn_vis_stat("w_kind2"), 1);
+    rec_end_submit(r, NULL);
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+}
+static void test_w2(void) {
+    setenv("DM_VK_NATIVE_VIS", "3", 1); setenv("DM_VK_NATIVE_VIS_W", "2", 1);
+    setup(1, 1); install();
+    etr_vkn_rec *r = rec_begin(5, 0); etr_vkn_vis_writer w;
+    reset(5); wdraw(r, 300, 0, &w); report(5, A(SURF));
+    reset(5); CHECK(wdraw(r, 300, 0, &w)); report(5, A(SURF + 32));
+    CHECK(w.variant == 1 && w.fs == vkn_vis_v_module(3)); CHECK_EQ(etr_vkn_vis_stat("w_kind0"), 1);
+    rec_end_submit(r, NULL);
+}
+// ================================================================================================================ [3.5 26.11] A/B inside one run
+static void test_ab(void) {
+    setenv("DM_VK_NATIVE_VIS", "3", 1); setenv("DM_VK_NATIVE_VIS_AB", "0x12", 1);
+    setup(1, 1); install();
+    etr_vkn_vis_writer w;
+    for (int f = 0; f < 4; f++) {
+        g_presents = (uint64_t)f;   // even: class 1 ("в", writer 0), odd: class 4 ("б")
+        etr_vkn_rec *r = rec_begin(5, 0);
+        CHECK_EQ(g_tag[5], f & 1 ? 4u : 1u);
+        reset(5); wdraw(r, 300, 0, &w); report(5, A(SURF));
+        reset(5); const int got = wdraw(r, 300, 0, &w); report(5, A(SURF + 32));
+        CHECK_EQ(got, !(f & 1));
+        rec_end_submit(r, NULL);
+        etr_vkn_rec *s = rec_begin(7, 0);
+        CHECK_EQ(g_tag[7], f & 1 ? 4u : 1u);
+        const int before = count_ops(s->cb, MK_E_BEGIN_COND);
+        cond(7, 1, A(SURF + 32));
+        CHECK_EQ(etr_vkn_vis_draw_plain(s), f & 1);   // "б": the condition is not applied
+        draw(s, 1);
+        CHECK_EQ(count_ops(s->cb, MK_E_BEGIN_COND) - before, f & 1 ? 0 : 1);
+        enable(7, 1);
+        rec_end_submit(s, NULL);
+    }
+    CHECK_EQ(g_tag_names, 1);
+    CHECK(etr_vkn_vis_stat("ab_b") >= 2); CHECK_EQ(etr_vkn_vis_stat("cond_ab"), 2); CHECK_EQ(etr_vkn_vis_stat("cond_v"), 2);
+    // "б" frames list their brackets visible: pred of slot 1 is 1 after an odd frame (the fold is played by no one here: the list says so)
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    etr_vkn_vis_census();
+}
+static void test_ab5(void) {   // [3.8 26.11] classes 4 "б" and 5 "б unsorted": the sort is told which recordings to leave in place
+    setenv("DM_VK_NATIVE_VIS", "3", 1); setenv("DM_VK_NATIVE_VIS_AB", "0x30", 1);
+    setup(1, 1); install();
+    for (int f = 0; f < 2; f++) {
+        g_presents = (uint64_t)f;
+        etr_vkn_rec *r = rec_begin(5, 0);
+        CHECK_EQ(g_tag[5], f ? 5u : 4u); CHECK_EQ(etr_vkn_vis_sort_off(5), f);
+        etr_vkn_vis_writer w; reset(5); CHECK(!wdraw(r, 300, 0, &w)); report(5, A(SURF));
+        rec_end_submit(r, NULL);
+    }
+    CHECK_EQ(etr_vkn_vis_sort_off(99), 0);
+}
+static void test_ab_a(void) {   // A/B needs "в": with "а" in effect the classes are off (a red line), nothing tagged
+    setenv("DM_VK_NATIVE_VIS", "1", 1); setenv("DM_VK_NATIVE_VIS_AB", "0x12", 1);
+    setup(1, 1); install();
+    g_tag[5] = 99; etr_vkn_rec *r = rec_begin(5, 0);
+    CHECK_EQ(etr_vkn_vis_scheme(), 1); CHECK_EQ(g_tag[5], 99);
+    rec_end_submit(r, NULL);
 }
 
 static int run_child(void (*fn)(void), const char *name) {
@@ -473,6 +592,12 @@ int main(void) {
     bad += run_child(t_stock, "class stock qualcomm");
     bad += run_child(t_unknown, "class unknown driver");
     bad += run_child(test_check, "mode 2 counting");
+    bad += run_child(test_w, "writer kinds, WMIN, plain");
+    bad += run_child(test_w_one, "writer kind 2 with ballot");
+    bad += run_child(test_w2, "writer kind 2 without ballot");
+    bad += run_child(test_ab, "A/B classes");
+    bad += run_child(test_ab_a, "A/B under scheme a");
+    bad += run_child(test_ab5, "A/B classes b / b unsorted");
     printf("etr_vkn_vis_test: pure %d checks, %d failed; children failed %d -> %s\n", g_checks, g_fails, bad, g_fails || bad ? "FAILED" : "ok");
     return g_fails || bad ? 1 : 0;
 }

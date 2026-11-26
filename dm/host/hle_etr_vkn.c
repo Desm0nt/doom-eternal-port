@@ -187,6 +187,8 @@ static int np0_check(const char *when) {
     return 0;
 }
 
+void etr_vkn_sort_install(void) __attribute__((weak));   // [3.6 / 3.8 26.11] hle_etr_vkn_sort.c
+void etr_vkn_sort_census(void) __attribute__((weak));
 // ---- the 10 s census (mode 2) ----
 static void *census_thread(void *arg) {
     (void)arg;
@@ -204,6 +206,7 @@ static void *census_thread(void *arg) {
         etr_vkn_state_census();   // [2.2] pipelines: draws, binds, passes, keys; PIPECHECK=2: the old path's pipeline, the hooks' C twins
         if (g_mode == VKN_NATIVE) { etr_vkn_view_census(); etr_vkn_fault_census(); }   // [С4/1 fast28] storage views / shapes; submit results, faults
         if (g_mode == VKN_NATIVE) etr_vkn_stale_census();   // [pic29] sampled targets not written for long (the lobby ghost)
+        if (g_mode == VKN_NATIVE && etr_vkn_sort_census) etr_vkn_sort_census();   // [3.6 / 3.8 26.11] the sort, the pass census
         const uint32_t used = atomic_load(&g_used_resolved), unused = atomic_load(&g_unused_resolved);
         if (used + unused == last) continue;   // the loader resolves everything once at device init: a line when the picture changes
         last = used + unused;
@@ -242,6 +245,7 @@ void etr_vkn_after_load(void) {
     if (g_mode == VKN_NATIVE) etr_vkn_stale_on();   // [pic29] DM_VK_NATIVE_STALE (hle_etr_vkn_stale.c)
     etr_vkn_state_install(m->base, m->size, m->text_end);   // [2.2] hle_etr_vkn_state.c: DM_VK_NATIVE_PIPECHECK / _STATE, the six state wrappers
     if (g_mode == VKN_NATIVE) etr_vkn_draw_install(m->base, m->size);   // [2.3] hle_etr_vkn_draw.c: the draws, vertex buffers, 16-byte blocks, setters
+    if (g_mode == VKN_NATIVE && etr_vkn_sort_install) etr_vkn_sort_install();   // [3.6 / 3.8 26.11] hle_etr_vkn_sort.c: DM_VK_NATIVE_SORT / _PREMERGE / _PCEN (after the profiler)
     LOG("[vkn] entry table: %d entries main calls (%d call sites in %d functions), %d names its loader resolves; native functions registered: none yet (package 1.2: skeleton)",
         N_ENT, ETR_VKN_SITES, ETR_VKN_FUNCS, ETR_VKN_RESOLVED);
     pthread_t t;

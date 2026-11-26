@@ -22,9 +22,18 @@ void etr_vkn_vis_draw_end(etr_vkn_rec *r);     // matching end (nothing to undo 
 // w->dyn; then etr_vkn_vis_writer_done(r, 1). A draw with its own fragment shader (alpha-tested) or a variant that cannot be built:
 // etr_vkn_vis_writer_done(r, 0) - the slot then stays "unknown" = visible (never hidden). Not calling it at all = every slot unknown:
 // "в" draws what "б" draws.
-typedef struct etr_vkn_vis_writer { VkShaderModule fs; VkDescriptorSetLayout dsl; VkDescriptorSet set; uint32_t dyn; } etr_vkn_vis_writer;
+// [3.5 26.11] variant: the pipeline key's variant byte for this writer (1 + its kind: vkn_vis.h VKN_VIS_W_*; another module = another
+// pipeline of the same draw state).
+typedef struct etr_vkn_vis_writer { VkShaderModule fs; VkDescriptorSetLayout dsl; VkDescriptorSet set; uint32_t dyn; uint8_t variant; } etr_vkn_vis_writer;
 int  etr_vkn_vis_writer_get(etr_vkn_rec *r, uint32_t set_index, etr_vkn_vis_writer *w);
 void etr_vkn_vis_writer_done(etr_vkn_rec *r, int written);
+// [3.5 26.11] Before etr_vkn_vis_writer_get: the size of the coming draw (indices; indirect = 1: the GPU's count). DM_VK_NATIVE_VIS_WMIN=N:
+// a direct draw of fewer than N indices gets no writer (its bracket stays "unknown" = visible; counted "small").
+void etr_vkn_vis_draw_size(etr_vkn_rec *r, int count, int indirect);
+// [3.8 26.11] 1 = etr_vkn_vis_draw_begin would record nothing for the coming draw (no condition, no block, no query): the sort
+// (hle_etr_vkn_sort.c) may hold it. Every entry of this file that records into the pass replays the sort's held draws first.
+int  etr_vkn_vis_draw_plain(etr_vkn_rec *r);
+int  etr_vkn_vis_sort_off(int ctx);   // [3.8 26.11] 1 = the recording's A/B class leaves its draws unsorted ("б unsorted")
 
 // ---- package 2.5 (dispatches; hle_etr_vkn_rec_ops.c): a compute dispatch under an engine condition (the view pass 0x33551f0) ----
 // After etr_vkn_rec_outside_pass, before the dispatch: 1 = skip (rendering disabled); else 0, a conditional block may be open around it

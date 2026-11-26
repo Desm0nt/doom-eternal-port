@@ -82,6 +82,9 @@ void vkn_rp_caps(void);   // one log line: what the device offers and what is us
 // [2.6] Called right before every vkCmdEndRenderPass with the rec's context (an occlusion query or a conditional block begun inside the
 // pass must end there: vkn_vis.h). One hook (package 2.6 sets it at install); NULL = none.
 void vkn_rp_set_end_hook(void (*fn)(uint32_t ctx));
+// [3.8 26.11] Called before anything vkn_rpass records into an open pass that must stay after the draws recorded so far (vkCmdClearAttachments,
+// vkCmdEndRenderPass - before the end hook): the sort (dm/host/hle_etr_vkn_sort.c) replays its deferred draws there. NULL = none.
+void vkn_rp_set_flush_hook(void (*fn)(uint32_t ctx));
 
 typedef struct vkn_rp_stats {
     uint64_t begins, ends, sets, reopen_same, clears_folded, clears_att, clears_img, clear_only_passes, clears_mask, clears_lost;

@@ -657,6 +657,7 @@ void etr_vkn_state_flush(int i, VkCommandBuffer cb) {
     s->dirty = 0;
 }
 uint64_t etr_vkn_state_ctx_no_pipe(int i) { return i >= 0 && i < CTX_N ? atomic_load(&g_ctx[i].no_pipe) : 0; }
+const vkn_pso_key *etr_vkn_state_key(int i) { return i >= 0 && i < CTX_N ? &g_ctx[i].key : NULL; }   // [3.6 26.11] the key of the context's last draw
 void etr_vkn_state_set_program(int i, const void *prog) { if (i >= 0 && i < CTX_N) g_ctx[i].prog = prog; }
 // [С4/1 26.11] crash27: a new recording on the same VkCommandBuffer (the ring of 2; package 2.3 sees it by the recording serial): what
 // was bound in the old recording is gone - the pipeline, the dynamic state, the pass identity. The program (BindProgram of this recording,
@@ -693,9 +694,85 @@ VkPipeline etr_vkn_state_draw(const void *ctx, int i, VkCommandBuffer cb, int pr
         if (built) { atomic_fetch_add_explicit(&c_builds_draw, 1, RLX); atomic_fetch_add_explicit(&c_build_ns_draw, ns, RLX); }
     }
     if (!p) { atomic_fetch_add_explicit(&s->no_pipe, 1, RLX); return VK_NULL_HANDLE; }
+    if (b->dry) return p;   // [3.8 26.11] the sort: the pipeline only, nothing recorded (etr_vkn_state_dyn_values / _dyn_emit at the replay)
     if (p != s->bound) { vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p); s->bound = p; }
     etr_vkn_state_flush(i, cb);
     return p;
+}
+// [3.8 26.11] the dynamic state the next flush would leave in the command buffer (all of it, dirty or not), as Vulkan values
+void etr_vkn_state_dyn_values(int i, etr_vkn_dynv *o) {
+    memset(o, 0, sizeof *o);
+    if (i < 0 || i >= CTX_N) return;
+    const st_dyn *d = &g_ctx[i].dyn;
+    o->vp = st_viewport_vk(d->vp[0], d->vp[1], d->vp[2], d->vp[3], d->dr[0], d->dr[1]);
+    o->sc = (VkRect2D){{d->sc[0] < 0 ? 0 : d->sc[0], d->sc[1] < 0 ? 0 : d->sc[1]}, {d->sc[2] < 0 ? 0u : (uint32_t)d->sc[2], d->sc[3] < 0 ? 0u : (uint32_t)d->sc[3]}};
+    for (int f = 0; f < 2; f++) { o->cmp[f] = d->cmp[f]; o->wr[f] = d->wr[f]; o->ref[f] = d->ref[f]; }
+    o->bias[0] = d->bias[1]; o->bias[1] = d->bias[2]; o->bias[2] = d->bias[0];   // (constant, clamp, slope: vkCmdSetDepthBias order)
+    o->lw = d->lw;
+}
+// [3.8 26.11] records v (prev NULL: all of it; else what differs from prev) as etr_vkn_state_flush records it
+void etr_vkn_state_dyn_emit(VkCommandBuffer cb, const etr_vkn_dynv *v, const etr_vkn_dynv *prev) {
+    if (!cb || !v) return;
+    dyn_fns();
+    if (!prev || memcmp(&v->vp, &prev->vp, sizeof v->vp)) vkCmdSetViewport(cb, 0, 1, &v->vp);
+    if (!prev || memcmp(&v->sc, &prev->sc, sizeof v->sc)) vkCmdSetScissor(cb, 0, 1, &v->sc);
+    for (int f = 0; f < 2; f++) {
+        const VkStencilFaceFlags face = f ? VK_STENCIL_FACE_BACK_BIT : VK_STENCIL_FACE_FRONT_BIT;
+        if ((!prev || prev->cmp[f] != v->cmp[f]) && p_cmp) p_cmp(cb, face, v->cmp[f]);
+        if ((!prev || prev->wr[f] != v->wr[f]) && p_wr) p_wr(cb, face, v->wr[f]);
+        if ((!prev || prev->ref[f] != v->ref[f]) && p_ref) p_ref(cb, face, v->ref[f]);
+    }
+    if ((!prev || memcmp(v->bias, prev->bias, sizeof v->bias)) && p_bias) p_bias(cb, v->bias[0], v->bias[1], v->bias[2]);
+    if ((!prev || prev->lw != v->lw) && p_lw) p_lw(cb, v->lw);
+}
+// [3.8 26.11] the sort's replay: bind p into cb unless it is the bound one (1 = bound now); after the replay every dynamic state is dirty
+// (the replay left the values of its last draw: the next flush records all of them again)
+int etr_vkn_state_bind_pipe(int i, VkCommandBuffer cb, VkPipeline p) {
+    if (i < 0 || i >= CTX_N || !cb || !p) return 0;
+    st_ctx *s = &g_ctx[i];
+    if (s->bound_cb != cb) { s->bound_cb = cb; s->bound = VK_NULL_HANDLE; atomic_fetch_add_explicit(&s->cb_gen, 1, RLX); }
+    if (p == s->bound) return 0;
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p); s->bound = p;
+    return 1;
+}
+// [3.8 26.11] the groups of etr_vkn_dynv that differ (D_* bits)
+static uint32_t dynv_diff(const etr_vkn_dynv *a, const etr_vkn_dynv *b) {
+    uint32_t m = 0;
+    if (memcmp(&a->vp, &b->vp, sizeof a->vp)) m |= D_VP;
+    if (memcmp(&a->sc, &b->sc, sizeof a->sc)) m |= D_SC;
+    if (memcmp(a->cmp, b->cmp, sizeof a->cmp)) m |= D_CMP;
+    if (memcmp(a->wr, b->wr, sizeof a->wr)) m |= D_WR;
+    if (memcmp(a->ref, b->ref, sizeof a->ref)) m |= D_REF;
+    if (memcmp(a->bias, b->bias, sizeof a->bias)) m |= D_BIAS;
+    if (a->lw != b->lw) m |= D_LW;
+    return m;
+}
+// [3.8 26.11] the first packet of a replay: what cb holds is the context's current value of every group that is not dirty (when cb is
+// the buffer the state last flushed into); only the rest is recorded
+void etr_vkn_state_dyn_first(int i, VkCommandBuffer cb, const etr_vkn_dynv *v) {
+    if (i < 0 || i >= CTX_N || !cb || !v) return;
+    st_ctx *s = &g_ctx[i];
+    if (s->dyn_cb != cb) { etr_vkn_state_dyn_emit(cb, v, NULL); return; }
+    etr_vkn_dynv cur; etr_vkn_state_dyn_values(i, &cur);
+    const uint32_t need = s->dirty | dynv_diff(v, &cur);
+    if (!need) return;
+    if (need == D_ALL) { etr_vkn_state_dyn_emit(cb, v, NULL); return; }
+    etr_vkn_dynv base = *v;   // (a copy of v with the groups to record made different)
+    if (need & D_VP) base.vp.width = v->vp.width + 1.0f;
+    if (need & D_SC) base.sc.extent.width = v->sc.extent.width + 1;
+    if (need & D_CMP) { base.cmp[0] = ~v->cmp[0]; base.cmp[1] = ~v->cmp[1]; }
+    if (need & D_WR) { base.wr[0] = ~v->wr[0]; base.wr[1] = ~v->wr[1]; }
+    if (need & D_REF) { base.ref[0] = ~v->ref[0]; base.ref[1] = ~v->ref[1]; }
+    if (need & D_BIAS) base.bias[0] = v->bias[0] + 1.0f;
+    if (need & D_LW) base.lw = v->lw + 1.0f;
+    etr_vkn_state_dyn_emit(cb, v, &base);
+}
+// [3.8 26.11] after a replay into cb that left `left`: the next flush records the groups whose current value differs (the rest is in cb)
+void etr_vkn_state_dyn_left(int i, VkCommandBuffer cb, const etr_vkn_dynv *left) {
+    if (i < 0 || i >= CTX_N || !cb || !left) return;
+    st_ctx *s = &g_ctx[i];
+    etr_vkn_dynv cur; etr_vkn_state_dyn_values(i, &cur);
+    s->dyn_cb = cb; s->dirty = dynv_diff(left, &cur);
 }
 int etr_vkn_state_targets(const void *ctx, etr_vkn_state_rt *o) {
     const uint8_t *c = ctx; if (!c || !o) return -1;

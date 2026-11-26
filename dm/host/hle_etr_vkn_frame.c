@@ -97,6 +97,8 @@ static pthread_mutex_t g_scan_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_pres_serial[4];
 static _Atomic uint64_t c_begin_other, c_submit_other, c_fs_other, c_wait_hle, c_wait_never, c_present_noimg, c_presents, c_acquires, c_begin_fail, c_fs_full, c_gate_other;
 static _Atomic uint64_t g_frames;
+uint64_t etr_vkn_frame_presents(void);   // [3.5 26.11] presents so far (hle_etr_vkn_vis.c: the frame class of DM_VK_NATIVE_VIS_AB)
+uint64_t etr_vkn_frame_presents(void) { return atomic_load_explicit(&g_frames, memory_order_relaxed); }
 static _Atomic uint64_t c_mark_now, c_mark_late, c_mark_none, c_mark_early, c_mark_polls, c_mark_lost;   // [2.13]
 
 // ---- [2.13] the fence marks of syncs: sync -> token (open addressing, the engine has a few dozen syncs a frame); a QueueFenceSync or a mark-less
