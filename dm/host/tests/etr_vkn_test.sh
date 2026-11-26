@@ -178,7 +178,7 @@ for v in plain asan tsan; do
     [ -f $B/hle_nvn_$v.o ] || gcc $D $f -w -c dm/gfx/nvn/hle_nvn.c -o $B/hle_nvn_$v.o > $B/build_hle_nvn_$v.txt 2>&1
     if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $NV $B/hle_nvn_$v.o -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
     grep -i warning $B/build_${t}_$v.txt | grep -v vkn_mock_vk.h | head -10
-    for a in "" off junk; do
+    for a in "" off junk late; do
         ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v $a > $B/out_${t}_$v$a.txt 2>&1; r=$?
         echo "$t [$v $a]: $(tail -1 $B/out_${t}_$v$a.txt) (exit $r)"
         [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer|difference|mock error" $B/out_${t}_$v$a.txt | head -30; }

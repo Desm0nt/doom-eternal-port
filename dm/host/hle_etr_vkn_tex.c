@@ -644,6 +644,9 @@ static vkn_tc_reg g_idc_tc = VKN_TC_REG_INIT; static __thread uint64_t *t_idc_tc
 void etr_vkn_tex_idc_on(int on) { __atomic_store_n(&g_idc_on, on, __ATOMIC_RELAXED); }
 void etr_vkn_tex_idc_stats(uint64_t *hit, uint64_t *miss, uint64_t *waits) { *hit = vkn_tc_sum(&g_idc_tc, 0); *miss = vkn_tc_sum(&g_idc_tc, 1); *waits = vkn_tc_sum(&g_idc_tc, 2); }
 uint64_t etr_vkn_tex_epoch(void) { return atomic_load_explicit(&g_tr_gen, memory_order_acquire) + atomic_load_explicit(&g_idv_gen, memory_order_acquire); }
+// [3.14б 27.11] the two parts of the epoch apart: the registration of ONE id (what id_view's answer for it holds by) and the texture records
+uint64_t etr_vkn_tex_id_gen(uint32_t id) { return g_idv && id < IDV_N ? atomic_load_explicit(&g_idv[id].gen, memory_order_acquire) : 0; }
+uint64_t etr_vkn_tex_rec_gen(void) { return atomic_load_explicit(&g_tr_gen, memory_order_acquire); }
 static int id_view(uint32_t id, VkImageView *view, VkImageUsageFlags *usage, uint64_t *gen, vkn_img **img, vkn_view_desc *reg, int *have_reg) {
     if (!g_idv || id >= IDV_N) return 0;
     const uint64_t g = atomic_load_explicit(&g_idv[id].gen, memory_order_acquire); if (!g) return 0;

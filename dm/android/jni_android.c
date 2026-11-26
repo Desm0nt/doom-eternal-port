@@ -126,6 +126,12 @@ static void *host_thread(void *arg) {
     // Initialize graphics on the host thread; shaders stay external, and failure stops startup.
     char shaders[1200], error[512] = {0};
     snprintf(shaders, sizeof shaders, "%s/shaders", g_runtime);
+#ifdef DM_GAME_ETERNAL
+    // [ETERNAL route B 3.4б 27.11] DM_VK_NATIVE and its switches before the device: the presenter's init below runs dm_vk_initialize
+    // (xbg_game_initialize unless route B's boot set DM_VK_NATIVE_NONVN bit 4) BEFORE dm_main -> host_preload -> etr_vkn_boot, so at =1 the
+    // translator was still initialised on the phone (С11) and the 2.7 switches came after it. etr_vkn_boot runs once (host_preload's call is then a no-op).
+    { void etr_vkn_boot(void); etr_vkn_boot(); }
+#endif
     int graphics_rc = dm_android_vk_initialize(shaders, error, sizeof error);
     if (graphics_rc) { LOG("boot: Vulkan initialization failed %d: %s", graphics_rc, error); front_android_boot_failed(-6); return NULL; }
     char *argv[] = {"dmhost", out, "main", "sdk", NULL};

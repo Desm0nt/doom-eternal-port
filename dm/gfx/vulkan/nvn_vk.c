@@ -52,6 +52,9 @@ uint64_t dm_vk_xlat_calls(char *out,size_t n);
 uint64_t dm_vk_xlat_calls(char *out,size_t n){uint64_t t=0;size_t o=0;if(out&&n)out[0]=0;for(int k=0;k<XC_N;k++){const uint64_t c=atomic_load(&g_xc[k]);if(k!=XC_STATS)t+=c;if(c&&out&&o+64<n)o+=(size_t)snprintf(out+o,n-o,"%s%s %llu",o?", ":"",k_xc[k],(unsigned long long)c);}return t;}   // (statistics reads are answered with zeros: listed, not counted as calls)
 int dm_vk_xlat_off(void);
 int dm_vk_xlat_off(void){return g_nonvn;}
+// [3.4б 27.11] 1 = xbg_game_initialize ran (succeeded) through dm_vk_initialize: route B's census reads the translator's state itself, and its boot
+// names it red when this was already set before the boot (the host thread's order: С11 had the presenter's init in front of etr_vkn_boot)
+int dm_vk_xlat_inited;
 int dm_vk_initialize(const dm_vk_config *config,char *error,size_t bytes){
     if(!config||config->size!=sizeof(*config)||!config->game.present){if(error&&bytes)snprintf(error,bytes,"Invalid Android Vulkan config/present callback");return -1;}
     if(g_ready){if(error&&bytes)snprintf(error,bytes,"Vulkan adapter already initialized");return -1;}
@@ -59,6 +62,7 @@ int dm_vk_initialize(const dm_vk_config *config,char *error,size_t bytes){
         VLOG("DM_VK_NATIVE=1, DM_VK_NATIVE_NONVN: the translator is NOT initialised (xbg_game_initialize not called: no translator threads, warm-up, texture streaming, sparse probe; no write-tracking / event-guard fault hooks; no sampler setters); route B takes the presenter's device; a call that still reaches the translator's doors is a counted no-op");
         return 0;}
     int r=xbg_game_initialize(&config->game,error,bytes);if(r)return r;
+    dm_vk_xlat_inited=1;   // [3.4б]
     // 写跟踪的存储快照（xbg_game.cpp wtrack，gfx-wtrack 开启）：缺页与宿主写客体内存都走 crash.c 的钩子，引擎不另装信号处理
     // Write-tracked storage snapshots (xbg_game.cpp wtrack, opt-in gfx-wtrack): faults and host writes into guest memory go through crash.c's hooks; the engine installs no handler of its own
     static int hooked;if(!hooked){hooked=1;xbg_wtrack_use_host_hooks();dm_fault_hook_register(vk_wtrack_fault);dm_guest_write_prep_register(xbg_wtrack_prepare);dm_fault_hook_register(xbg_evguard_fault);}

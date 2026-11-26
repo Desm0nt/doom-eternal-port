@@ -135,11 +135,13 @@ void vkn_pool_set_rd_local(int on) { __atomic_store_n(&g_rd_local, on ? 1 : 0, _
 // released; a page-map change; a virtual pool destroyed; the owner's own range table: vkn_pool_map_bump). A cache of "this range resolves
 // to (buffer, offset)" is valid while the generation is the one it was filled under (dm/host/hle_etr_vkn_pool.c etr_vkn_lk).
 static uint64_t g_map_gen = 1;
+// [3.14б 27.11] pools gone (a slot cleared): the virtual pools' run tables (vkn_vpool_run_full) hold while it stays
+static uint64_t g_pool_dead;
 void vkn_pool_map_bump(void) { __atomic_add_fetch(&g_map_gen, 1, __ATOMIC_ACQ_REL); }
 uint64_t vkn_pool_map_gen(void) { return __atomic_load_n(&g_map_gen, __ATOMIC_ACQUIRE); }
 // [3.14 26.11] the page-map resolver's counters per thread (they were relaxed read-modify-writes of g_st, per lookup, from three threads)
 #include "vkn_tcnt.h"
-enum { TC_VR_ONE, TC_VR_SPLIT, TC_VR_UNMAPPED, TC_VR_STALE, TC_VR_RUNS, TC_VR_JOINED };
+enum { TC_VR_ONE, TC_VR_SPLIT, TC_VR_UNMAPPED, TC_VR_STALE, TC_VR_RUNS, TC_VR_JOINED, TC_VR_TAB, TC_VR_TAB_BUSY, TC_VR_TAB_BUILD };   // [3.14б] the run tables: answers, lookups that walked, builds
 static vkn_tc_reg g_tc = VKN_TC_REG_INIT; static __thread uint64_t *t_tc;
 #define TCA(id, v) vkn_tc_add(&g_tc, &t_tc, (id), (v))
 static vkn_pool_stats g_st;   // counters under g_mu; the lock-free ones with __atomic
@@ -758,6 +760,7 @@ void vkn_pool_release(vkn_pool *p) {
     if (i == g_nlive || p->released) { pthread_mutex_unlock(&g_mu); vkn_logf(RED "pool release of %p: not a live pool (ignored)", (void *)p); return; }
     g_live[i] = g_live[g_nlive - 1]; __atomic_store_n(&g_nlive, g_nlive - 1, __ATOMIC_RELAXED);
     __atomic_store_n(&g_slot[p->slot & 0xffff], NULL, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&g_pool_dead, 1, __ATOMIC_ACQ_REL);   // [3.14б] (after the slot: a run table built under the new count sees it gone)
     publish();
     p->released = 1; p->release_ns = vkn_now_ns(); p->next = g_pending; g_pending = p;
     g_st.released++;
@@ -878,25 +881,32 @@ void vkn_pool_stats_get(vkn_pool_stats *s) {
     s->vresolve_one = vkn_tc_sum(&g_tc, TC_VR_ONE); s->vresolve_split = vkn_tc_sum(&g_tc, TC_VR_SPLIT);   // [3.14] per thread
     s->vresolve_unmapped = vkn_tc_sum(&g_tc, TC_VR_UNMAPPED); s->vresolve_stale = vkn_tc_sum(&g_tc, TC_VR_STALE); s->vruns = vkn_tc_sum(&g_tc, TC_VR_RUNS);
     s->vresolve_joined = vkn_tc_sum(&g_tc, TC_VR_JOINED);   // [3.4] (per thread: [3.14])
+    s->vtab_answers = vkn_tc_sum(&g_tc, TC_VR_TAB); s->vtab_busy = vkn_tc_sum(&g_tc, TC_VR_TAB_BUSY); s->vtab_builds = vkn_tc_sum(&g_tc, TC_VR_TAB_BUILD);   // [3.14б]
     s->map_gen = vkn_pool_map_gen();
 #undef LD
 }
 
 // ---- virtual pools: a two-level page table of atomic entries, 0 = unmapped, else (pool slot << 32) | physical page ----
-struct vkn_vpool { uint64_t size, npages, nleaf, tag; uint64_t **leaf; uint64_t live; };
+struct vrtab;
+// [3.14б] mapver: bumped by every vkn_vpool_map after its entries; tab: the run table of the (mapver, g_pool_dead, join) it was built under
+// (vkn_vpool_run_full); old: tables replaced while a reader may still hold them (freed when no lookup is in flight, or with the pool)
+struct vkn_vpool { uint64_t size, npages, nleaf, tag; uint64_t **leaf; uint64_t live; uint64_t mapver; struct vrtab *tab, *old; pthread_mutex_t tmu; uint64_t builds, runs; };
 vkn_vpool *vkn_vpool_create(uint64_t size, uint64_t tag) {
     if (!size) return NULL;
     vkn_vpool *v = (vkn_vpool *)calloc(1, sizeof *v); if (!v) return NULL;
     v->size = size; v->npages = (size + 4095) >> 12; v->nleaf = (v->npages + VP_LEAF - 1) / VP_LEAF; v->tag = tag;
     v->leaf = (uint64_t **)calloc((size_t)v->nleaf, sizeof *v->leaf);
     if (!v->leaf) { free(v); return NULL; }
+    pthread_mutex_init(&v->tmu, NULL);   // [3.14б]
     ADD(vpools, 1);
     return v;
 }
+static void vtab_free_all(vkn_vpool *v);
 void vkn_vpool_destroy(vkn_vpool *v) {
     if (!v) return;
     __atomic_sub_fetch(&g_st.vpages_live, __atomic_load_n(&v->live, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
     for (uint64_t l = 0; l < v->nleaf; l++) free(v->leaf[l]);
+    vtab_free_all(v);   // [3.14б]
     free(v->leaf); free(v);
     __atomic_sub_fetch(&g_st.vpools, 1, __ATOMIC_RELAXED);
     vkn_pool_map_bump();   // [3.14]
@@ -927,6 +937,7 @@ int vkn_vpool_map(vkn_vpool *v, uint64_t voff, const vkn_pool *phys, uint64_t po
     }
     if (dlive) { __atomic_add_fetch(&v->live, (uint64_t)dlive, __ATOMIC_RELAXED); __atomic_add_fetch(&g_st.vpages_live, (uint64_t)dlive, __ATOMIC_RELAXED); }
     if (phys) ADD(vpages_mapped, np); else ADD(vpages_unmapped, np);
+    __atomic_add_fetch(&v->mapver, 1, __ATOMIC_ACQ_REL);   // [3.14б] (after the entries: a run table built under the new version reads them)
     vkn_pool_map_bump();   // [3.14] (after the entries: a cache filled before reads the old map under the old generation)
     return 0;
 }
@@ -990,5 +1001,72 @@ int vkn_vpool_run(const vkn_vpool *v, uint64_t voff, uint64_t back, uint64_t fwd
     uint64_t end = b << 12; if (end > v->size) end = v->size;
     *phys = p; *poff = ((e0 & 0xffffffffull) << 12) + (voff & 4095); *lo = a << 12; *hi = end;
     return 1;
+}
+// [3.14б 27.11] The run table of a virtual pool: every run of pages that maps onto ONE physical piece (the rule of vkn_vpool_run / run_cont:
+// the next page of the same pool, or with the arena join the next part of the same buffer), sorted, whole - built once per (page-map version,
+// pools gone, join switch) by the first lookup that needs it, then a binary search. С11: the draw threads' lookup caches missed ~0.84 times a
+// draw on vertex / index ranges spread over 620 MB of virtual pools, and every miss walked up to 512 pages (vkn_vpool_run, 1 MB either way)
+// for a run of at most 2 MB - most of "vb/ib" 1.93 us. A table run is exact at both ends, so a cache entry made from it covers the whole run
+// (MBs; an arena of 128 MB when joined) and the next draws hit it.
+typedef struct { uint64_t pg_lo, pg_hi, e0; vkn_pool *p; } vrun;   // [pg_lo, pg_hi) pages, e0 = the entry of pg_lo, p = its pool (live at the build)
+typedef struct vrtab { uint64_t ver, dead; int join; uint32_t n; struct vrtab *next; vrun r[]; } vrtab;
+static void vtab_free_list(vrtab *t) { while (t) { vrtab *n = t->next; free(t); t = n; } }
+static void vtab_free_all(vkn_vpool *v) { vtab_free_list(v->tab); vtab_free_list(v->old); v->tab = v->old = NULL; pthread_mutex_destroy(&v->tmu); }
+static vrtab *vtab_build(vkn_vpool *v, uint64_t ver, uint64_t dead, int join) {   // (under v->tmu; the tags were read BEFORE the walk)
+    uint32_t cap = 64, n = 0;
+    vrtab *t = (vrtab *)malloc(sizeof *t + sizeof(vrun) * cap); if (!t) return NULL;
+    uint64_t pg = 0; const uint64_t np = v->npages;
+    while (pg < np) {
+        if (!__atomic_load_n(&v->leaf[pg / VP_LEAF], __ATOMIC_ACQUIRE)) { pg = (pg / VP_LEAF + 1) * VP_LEAF; continue; }   // (a leaf never mapped)
+        const uint64_t e0 = entry_at(v, pg);
+        vkn_pool *p = e0 ? vkn_pool_by_slot((uint32_t)(e0 >> 32)) : NULL;
+        if (!p) { pg++; continue; }   // (unmapped, or its pool is gone: no run - vkn_vpool_run answers 0 there)
+        uint64_t b = pg + 1;
+        while (b < np && run_cont(v, p, e0, pg, b)) b++;
+        if (n == cap) { vrtab *g = (vrtab *)realloc(t, sizeof *t + sizeof(vrun) * cap * 2); if (!g) { free(t); return NULL; } t = g; cap *= 2; }
+        t->r[n++] = (vrun){pg, b, e0, p};
+        pg = b;
+    }
+    t->ver = ver; t->dead = dead; t->join = join; t->n = n; t->next = NULL;
+    v->builds++; v->runs = n; TCA(TC_VR_TAB_BUILD, 1);
+    return t;
+}
+int vkn_vpool_run_full(vkn_vpool *v, uint64_t voff, vkn_pool **phys, uint64_t *poff, uint64_t *lo, uint64_t *hi) {
+    if (!v || voff >= v->size) return -1;
+    const uint64_t pg = voff >> 12;
+    for (int pass = 0; pass < 2; pass++) {
+        const uint64_t ver = __atomic_load_n(&v->mapver, __ATOMIC_ACQUIRE), dead = __atomic_load_n(&g_pool_dead, __ATOMIC_ACQUIRE);
+        const int join = __atomic_load_n(&g_vjoin, __ATOMIC_RELAXED);
+        rd_enter();
+        const vrtab *t = __atomic_load_n(&v->tab, __ATOMIC_SEQ_CST);
+        if (t && t->ver == ver && t->dead == dead && t->join == join) {
+            uint32_t a = 0, z = t->n;   // the last run with pg_lo <= pg
+            while (a < z) { const uint32_t m = (a + z) / 2; if (t->r[m].pg_lo <= pg) a = m + 1; else z = m; }
+            int r = 0;
+            if (a && pg < t->r[a - 1].pg_hi) {
+                const vrun *x = &t->r[a - 1];
+                *phys = x->p; *poff = ((x->e0 & 0xffffffffull) << 12) + (voff - (x->pg_lo << 12));   // (voff's place from the run's first page, along the one buffer)
+                *lo = x->pg_lo << 12; *hi = x->pg_hi << 12 < v->size ? x->pg_hi << 12 : v->size; r = 1;
+            }
+            rd_exit();
+            TCA(TC_VR_TAB, 1);
+            return r;
+        }
+        rd_exit();
+        if (pass || pthread_mutex_trylock(&v->tmu)) break;   // (another thread is building it: this lookup walks)
+        const uint64_t ver2 = __atomic_load_n(&v->mapver, __ATOMIC_ACQUIRE), dead2 = __atomic_load_n(&g_pool_dead, __ATOMIC_ACQUIRE);
+        vrtab *cur = v->tab;
+        if (!cur || cur->ver != ver2 || cur->dead != dead2 || cur->join != join) {
+            vrtab *nt = vtab_build(v, ver2, dead2, join);
+            if (nt) {
+                vrtab *old = __atomic_exchange_n(&v->tab, nt, __ATOMIC_SEQ_CST);
+                if (old) { old->next = v->old; v->old = old; }
+                if (v->old && rd_quiet()) { vtab_free_list(v->old); v->old = NULL; }   // (no lookup in flight: nobody holds a replaced table)
+            }
+        }
+        pthread_mutex_unlock(&v->tmu);
+    }
+    TCA(TC_VR_TAB_BUSY, 1);
+    return -2;
 }
 #endif

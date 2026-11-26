@@ -352,6 +352,7 @@ static struct { _Atomic uint64_t base; uint64_t len; vkn_vpool *_Atomic vv; _Ato
 // Per granule, so a remap of a neighbouring page in the same 64 KB counts too (an upper bound). DM_VK_NATIVE_POOL_MAPCHECK=0: off.
 uint64_t vkn_mtf_queued(void) __attribute__((weak));
 static int g_mapchk = 1;
+static int g_lkrun = 1;   // [3.14б 27.11] DM_VK_NATIVE_LKRUN: a lookup-cache miss on a virtual page takes the whole run from the pool's run table (0 = the 1 MB walk)
 static _Atomic uint64_t c_map_inflight, c_map_inflight_pages;
 static void vr_stamp(int i, uint64_t voff, uint64_t n) {
     _Atomic uint32_t *s = atomic_load_explicit(&g_vr[i].stamp, memory_order_acquire);
@@ -394,6 +395,12 @@ static void vr_add(uint64_t base, uint64_t len, vkn_vpool *vv) {
 static void vr_del(vkn_vpool *vv) {
     for (int i = 0; i < VR_N; i++) if (atomic_load_explicit(&g_vr[i].vv, memory_order_acquire) == vv) {
         atomic_store_explicit(&g_vr[i].base, 0, memory_order_release); atomic_store_explicit(&g_vr[i].vv, NULL, memory_order_release); atomic_fetch_sub(&g_nvr_live, 1); vkn_pool_map_bump(); return; }
+}
+// [3.14б 27.11] host tests / the lookup micro-benchmark: a virtual range without the HLE's pool objects (len 0: removed); turns the virtual
+// lookups on as DM_VK_NATIVE_POOL_VIRT=1 does
+void etr_vkn_pool_test_vrange(uint64_t base, uint64_t len, vkn_vpool *vv);
+void etr_vkn_pool_test_vrange(uint64_t base, uint64_t len, vkn_vpool *vv) {
+    if (len) { const char *lr = getenv("DM_VK_NATIVE_LKRUN"); g_lkrun = !(lr && !strcmp(lr, "0")); g_virt = 1; vr_add(base, len, vv); } else vr_del(vv);   // (the switch as install reads it)
 }
 static struct { vkn_vpool *vv; uint64_t ns; } g_vg[VG_N]; static pthread_mutex_t g_vg_mu = PTHREAD_MUTEX_INITIALIZER;
 static void vgrave_collect(int force) {
@@ -493,8 +500,10 @@ static etr_vkn_lk_ent *lk_fill(etr_vkn_lk *c, uint64_t a) {   // (after lk_find:
         uint64_t voff = 0, room = 0; int vslot = -1; vkn_vpool *vv = g_virt ? vr_of_i(a, &voff, &room, &vslot) : NULL;
         if (!vv) return NULL;
         t.vslot = (int16_t)vslot; t.vbase = a - voff;   // [3.4] (the map check's granule stamps on a cached answer)
-        vkn_pool *ph = NULL; uint64_t poff = 0, lo = 0, hi = 0; int exact = 0;
-        if (vkn_vpool_run(vv, voff, LK_WALK, LK_WALK, &ph, &poff, &lo, &hi, &exact) != 1 || !ph || ph->wrapped || !ph->buf) return NULL;
+        vkn_pool *ph = NULL; uint64_t poff = 0, lo = 0, hi = 0; int exact = 1;
+        int rr = __atomic_load_n(&g_lkrun, __ATOMIC_RELAXED) ? vkn_vpool_run_full(vv, voff, &ph, &poff, &lo, &hi) : -2;   // [3.14б] the whole run, exact ends
+        if (rr == -2) rr = vkn_vpool_run(vv, voff, LK_WALK, LK_WALK, &ph, &poff, &lo, &hi, &exact);   // (no table now / switch off: the walk)
+        if (rr != 1 || !ph || ph->wrapped || !ph->buf) return NULL;
         const uint64_t base = a - voff;
         t.lo = base + lo; t.hi = base + hi; t.vend = a + room; t.kind = ETR_RES_VIRT; t.buf = ph->buf; t.boff = ph->buf_off + poff - (a - t.lo); t.hi_exact = (int8_t)exact;
     }
@@ -845,6 +854,7 @@ void etr_vkn_pool_install(uint8_t *base, uint64_t size, uint64_t text_end) {
         const char *e = getenv("DM_VK_NATIVE_POOL_VIRT");
         g_virt = e && *e ? atoi(e) != 0 : etr_vkn_mode() == VKN_NATIVE;   // (default: on at =1 only; =2 only when asked - the host tests)
         const char *mc = getenv("DM_VK_NATIVE_POOL_MAPCHECK"); g_mapchk = !(mc && !strcmp(mc, "0"));   // [3.4]
+        const char *lr = getenv("DM_VK_NATIVE_LKRUN"); g_lkrun = !(lr && !strcmp(lr, "0"));   // [3.14б]
         if (g_virt && !(&dm_vk_pool_export && dm_vk_pool_export)) LOG("[vkn] pools: DM_VK_NATIVE_POOL_VIRT=1 without the dma-buf extensions: virtual ranges resolve, physical pools stay without a buffer (draws copy or drop)");
     }
     // the alongside wrappers (resolved later by the game's NVN loader)

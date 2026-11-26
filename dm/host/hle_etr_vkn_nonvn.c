@@ -56,6 +56,7 @@
 extern int dm_vk_nonvn_noinit __attribute__((weak));                                       // gfx/vulkan/nvn_vk.c
 uint64_t dm_vk_xlat_calls(char *out, size_t n) __attribute__((weak));                      // gfx/vulkan/nvn_vk.c
 int dm_vk_xlat_off(void) __attribute__((weak));                                            // gfx/vulkan/nvn_vk.c
+extern int dm_vk_xlat_inited __attribute__((weak));                                        // [3.4б] gfx/vulkan/nvn_vk.c: xbg_game_initialize ran
 extern int dm_nvn_x_nothread __attribute__((weak)), dm_nvn_x_started __attribute__((weak));   // gfx/nvn/hle_nvn.c x_start
 extern _Atomic uint64_t dm_nvn_x_jobs_inline __attribute__((weak));
 extern int dm_nvn_dirty_off __attribute__((weak)), dm_nvn_dirty_started __attribute__((weak));   // gfx/nvn/nvn_dirty.c
@@ -81,6 +82,8 @@ int etr_vkn_nonvn_boot(void) {
     if (e && *e && (*end || v < 0 || v > ETR_NV_ALL)) { LOG(RED "[vkn] DM_VK_NATIVE_NONVN=%s: not a mask of 0..%#x: using %#x (all steps)", e, ETR_NV_ALL, ETR_NV_ALL); v = ETR_NV_ALL; }
     g_mask = (int)v;
     if ((g_mask & ETR_NV_NOINIT) && &dm_vk_nonvn_noinit) dm_vk_nonvn_noinit = 1;
+    if ((g_mask & ETR_NV_NOINIT) && &dm_vk_xlat_inited && dm_vk_xlat_inited)   // [3.4б 27.11] (С11: the presenter's init ran before this boot)
+        LOG(RED "[vkn] no-NVN path (3.4): DM_VK_NATIVE_NONVN bit 4 comes too late: the translator was initialised before route B's boot (xbg_game_initialize ran: the host thread's order)");
     if ((g_mask & ETR_NV_NOTHREAD) && &dm_nvn_x_nothread) dm_nvn_x_nothread = 1;
     if ((g_mask & ETR_NV_NODIRTY) && &dm_nvn_dirty_off) dm_nvn_dirty_off = 1;
     LOG("[vkn] no-NVN path (3.4): DM_VK_NATIVE_NONVN=%#x: physical pools on our memory %s, the HLE's remaining entries ours %s, translator initialised %s, "
@@ -493,16 +496,17 @@ void etr_vkn_nonvn_census(void) {
     vkn_pool_stats ps; vkn_pool_stats_get(&ps);
     uint64_t ours = 0; for (int k = 0; k < K_N; k++) ours += atomic_load(&g_ctr[k].n);
     sig += fb * 7 + xc * 11 + jobs * 13 + drefused * 17 + (uint64_t)started * 19 + (uint64_t)dstart * 23 + ps.shared_made * 29 + ps.shared_refused * 31 + atomic_load(&c_ph_budget) * 37 +
-           atomic_load(&c_ph_refused) * 41 + ps.shared * 43 + (uint64_t)native_n * 47;
+           atomic_load(&c_ph_refused) * 41 + ps.shared * 43 + (uint64_t)native_n * 47 + (uint64_t)(&dm_vk_xlat_inited ? dm_vk_xlat_inited : 0) * 53;
     if (sig == last_sig && lines) return;
     last_sig = sig; lines++;
-    const int red = hle_calls || fb || xc || started || jobs || dstart || (noinit == 0 && (g_mask & ETR_NV_NOINIT));
+    const int inited = &dm_vk_xlat_inited ? dm_vk_xlat_inited : 0;   // [3.4б 27.11] the translator's own state (xbg_game_initialize ran), not only the adapter's flag
+    const int red = hle_calls || fb || xc || started || jobs || dstart || inited || (noinit == 0 && (g_mask & ETR_NV_NOINIT));
     LOG("%s[vkn] no-NVN path (3.4, DM_VK_NATIVE_NONVN=%#x): HLE NVN calls since start %llu%s%s%s; fallbacks of our natives %llu%s%s%s; translator thread %s%s; translator %s "
         "(calls into its doors since start %llu%s%s%s); page watching %s (requests refused %llu); physical pools on our memory %llu live (%.0f MB, peak %.0f MB; made %llu, "
         "refused %llu, past the budget %llu, reserve %llu, taken by the draws' resolver %llu, finalized %llu); our entries %d native slots, %llu calls of the 58 (MapVirtual %llu, "
         "SetTexturePool %llu, host command segments %llu); loader name lookups %llu",
         red ? RED : "", g_mask, (unsigned long long)hle_calls, hn ? " (" : "", hl, hn ? ")" : "", (unsigned long long)fb, fo ? " (" : "", fl, fo ? ")" : "",
-        started ? "STARTED" : "not started", jobs ? " (jobs run in place)" : "", noinit ? "not initialised" : "INITIALISED", (unsigned long long)xc, xc ? ": " : "", xl, "",
+        started ? "STARTED" : "not started", jobs ? " (jobs run in place)" : "", inited ? "INITIALISED (xbg_game_initialize ran)" : noinit ? "not initialised" : "INITIALISED", (unsigned long long)xc, xc ? ": " : "", xl, "",
         dstart ? "STARTED" : "not started", (unsigned long long)drefused, (unsigned long long)ps.shared, ps.shared_bytes / 1048576.0, atomic_load(&c_ph_peak_bytes) / 1048576.0,
         (unsigned long long)ps.shared_made, (unsigned long long)ps.shared_refused, (unsigned long long)atomic_load(&c_ph_budget), (unsigned long long)atomic_load(&c_ph_reserve),
         (unsigned long long)atomic_load(&c_ph_taken), (unsigned long long)atomic_load(&c_ph_freed), native_n, (unsigned long long)ours,

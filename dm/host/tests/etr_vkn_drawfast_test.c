@@ -10,9 +10,12 @@
 //   memo      an engine-like program M (support, per-draw record at a new address every draw, a storage block from uniform words, four
 //             textures + a sampler from uniform words, the bindless pools): the set reused across draws (only dynamic offsets move); a texture
 //             registered again at its id, a texture word changed in memory, the storage size word changed, a pool made / released (the lookup
-//             map's generation), a new recording: each seen by the next draw (its set names the new view / range);
+//             map's generation), a new recording: each seen by the next draw (its set names the new view / range); [3.14б] an id no binding reads
+//             registered: the textures are not resolved again (DM_VK_NATIVE_MEMO_TEXID=0: they are);
 //   stress    3 recording threads (contexts 5 / 6 / 7, program M, 400 draws a frame, 6 frames) while a 4th thread registers textures at
 //             other ids and makes / releases pools all the time: at DRAWFAST=2 no mismatch (TSan build included);
+//   lkbench   [3.14б] the lookup micro-benchmark of С11's layout (81 physical pools / 620 MB on arenas, 4 virtual ranges, 4000 meshes): ns a
+//             draw and lookups / misses a draw for DM_VK_NATIVE_LKRUN=0 (the 1 MB walk) and 1 (the run tables); =2: 0 mismatches with the map changed;
 //   bench     the host micro-benchmark: one context, 1500 draws a frame (four materials of program M in runs of 3), 60 frames, DRAWFAST=0 against 1: ns a draw on the
 //             recording thread and the draw parts of DM_VK_NATIVE_PROF=3 (the mock's vkCmd* costs are inside "vb/ib", "vkCmdDraw" etc.).
 // Build + run: dm/host/tests/etr_vkn_test.sh.
@@ -23,6 +26,8 @@
 #include "../hle_etr_vkn_tex.h"
 #include <stdatomic.h>
 #include <time.h>
+#include <sys/mman.h>
+#include <unistd.h>
 int etr_vkn_drawfast(void);   // hle_etr_vkn_draw.c
 
 // ---- the canonical journal of everything recorded so far (single-threaded scenarios: the log order is the recording order) ----
@@ -110,9 +115,11 @@ static void m_draw(void *cx, uint32_t rec) {   // the engine's way: the program 
     bind_ubos(cx, NVN_SHADER_STAGE_VERTEX, 0, 3, vs); bind_ubos(cx, NVN_SHADER_STAGE_FRAGMENT, 0, 1, fs);
     draw_el(cx, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000));
 }
+static uint64_t g_fs_base;   // [3.14б] bench2: the fragment blocks in a second pool (0 = g_mem + M_FS0)
 static void m_draw_mat(void *cx, uint32_t rec, int mat) {   // the bench: one of four materials (program objects + their texture words)
     bind_prog(cx, mat ? g_progMx[mat - 1] : g_progM);
-    const NVNbufferRange vs[3] = {{A(M_REC + 256 * (uint64_t)rec), 256}, {A(M_VS1), 256}, {A(0x1300), 256}}, fs[1] = {{A(M_FS0 + 0x100 * (uint64_t)mat), 256}};
+    const uint64_t fb = g_fs_base ? g_fs_base : A(M_FS0);
+    const NVNbufferRange vs[3] = {{A(M_REC + 256 * (uint64_t)rec), 256}, {A(M_VS1), 256}, {A(0x1300), 256}}, fs[1] = {{fb + 0x100 * (uint64_t)mat, 256}};
     bind_ubos(cx, NVN_SHADER_STAGE_VERTEX, 0, 3, vs); bind_ubos(cx, NVN_SHADER_STAGE_FRAGMENT, 0, 1, fs);
     draw_el(cx, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000));
 }
@@ -159,8 +166,11 @@ static void run_memo(void) {
     g_since = mk_seq; frame_begin(1);
     void *d7 = cbuf(7, 1); cb = etr_vkn_rec_cb(etr_vkn_rec_cur(d7));
     m_begin(d7, 7, &g_tex[7], &g_tex[CTX_N]); m_draw(d7, 7); m_draw(d7, 8);
+    const uint64_t r0 = etr_vkn_draw_stat("mm_res");
+    treg(41, &g_mt[1]); m_draw(d7, 9);                   // [3.14б] an id no binding reads registered: only the draw record is resolved again
+    if (fast == 1) CHECK_EQ(etr_vkn_draw_stat("mm_res") - r0, getenv("DM_VK_NATIVE_MEMO_TEXID") ? 5 : 1);   // (=0: the epoch moved - the four textures too)
     frame_end(1);
-    CHECK_EQ(count_ops(cb, MK_E_DRAW_IDX), 2);
+    CHECK_EQ(count_ops(cb, MK_E_DRAW_IDX), 3);
     if (fast == 1) CHECK(etr_vkn_draw_stat("mm_fresh") >= 2);
     if (fast == 2) { CHECK(etr_vkn_draw_stat("v_cmp") >= 8); CHECK_EQ(etr_vkn_draw_stat("v_mis"), 0); }
     etr_vkn_draw_census();
@@ -225,6 +235,10 @@ static void run_bench(void) {
     setenv("DM_VK_NATIVE_PROF", "3", 1); mk_ts_period = 1.0f;
     mk_validate_on = 0;   // (no replay at submit; the log starts again after each frame, below)
     setup(NULL); prep_m();
+    if (getenv("ETR_BENCH_FS2")) {   // [3.14б] bench2: the material blocks (texture words) in another pool than the vertex blocks (storage words): the words alternate pools
+        const char *why = NULL; vkn_pool *p2 = vkn_pool_create(1 << 16, 4096, VKN_PU_STREAM, 88, &why); CHECK(p2 != NULL);
+        if (p2) { memcpy(p2->cpu, g_mem + M_FS0, 0x400); g_fs_base = (uint64_t)(uintptr_t)p2->cpu; }
+    }
     double t = 0; uint64_t n = 0;
     for (int f = 0; f < 60; f++) {
         const int slot = f & 1;
@@ -238,8 +252,92 @@ static void run_bench(void) {
         vkn_mprof_frame_end((uint64_t)f + 1);
     }
     etr_vkn_prof_census();
-    fprintf(stderr, "BENCH DRAWFAST=%d: %.0f ns a draw (the whole entry sequence of a draw: bind program, 2 x bind blocks, draw; mock Vulkan)\n", etr_vkn_drawfast(), t / (double)n * 1e9);
+    fprintf(stderr, "BENCH%s DRAWFAST=%d: %.0f ns a draw (the whole entry sequence of a draw: bind program, 2 x bind blocks, draw; mock Vulkan)\n", g_fs_base ? "2 (words from two pools)" : "", etr_vkn_drawfast(), t / (double)n * 1e9);
     etr_vkn_draw_census();
+}
+
+// ================================================================ lkbench [3.14б 27.11]
+// The lookup micro-benchmark of С11's layout: 81 physical pools (620 MB) on arenas of 128 MB of our memory (vkn_pool_create_shared, the 3.4
+// path), 4 virtual ranges whose pages map them with 95 requests (some pools in two pieces, gaps between some), 4000 meshes (two vertex streams
+// + indices in one mapped region each) spread over all of it; a draw names one mesh (the previous one again 1 time in 4, else any) and asks
+// the context's lookup cache for its two streams and its indices as the draw does (etr_vkn_lk_resolve / etr_vkn_lk_piece). 20 frames of
+// 8400 draws. DM_VK_NATIVE_LKRUN=0: a miss walks 1 MB either way (as before); 1: the run tables. At DRAWFAST=2 (verify) every cached answer
+// is compared with the uncached lookup, and the map is changed in between (a region remapped, a pool released): 0 mismatches.
+void etr_vkn_pool_test_vrange(uint64_t base, uint64_t len, vkn_vpool *vv);   // hle_etr_vkn_pool.c (tests)
+typedef struct { uint64_t a0, n0, a1, n1, ib, nib; } lk_mesh;
+static uint64_t lk_rng = 0x9e3779b97f4a7c15ull;
+static uint64_t lk_rand(void) { lk_rng ^= lk_rng << 13; lk_rng ^= lk_rng >> 7; lk_rng ^= lk_rng << 17; return lk_rng; }
+static void run_lkbench(void) {
+    setup(NULL);
+    mk_validate_on = 0; mk_fd_ext = 1;
+    vkn_pool_shared_config(VKN_SHARED_EXPORT, 128ull << 20);
+    enum { NPH = 81, NV = 4, NMESH = 4000, DRAWS = 8400, FRAMES = 20 };
+    static const uint32_t mb[8] = {8, 8, 8, 8, 4, 12, 6, 8};
+    static vkn_pool *ph[NPH]; static uint64_t phsz[NPH];
+    uint64_t total = 0; int made = 0;
+    for (int k = 0; k < NPH; k++) {
+        phsz[k] = (uint64_t)mb[k % 8] << 20;
+        void *st = mmap(NULL, (size_t)phsz[k], PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); CHECK(st != MAP_FAILED);
+        int fd = -1; uint64_t fo = 0; const char *why = NULL;
+        ph[k] = st != MAP_FAILED ? vkn_pool_create_shared(st, phsz[k], 5000 + (uint64_t)k, &fd, &fo, &why) : NULL;
+        if (fd >= 0) close(fd);
+        if (ph[k]) { made++; total += phsz[k]; } else if (k < 2) fprintf(stderr, "lkbench: shared pool refused: %s\n", why ? why : "?");
+    }
+    CHECK_EQ(made, NPH);
+    // the virtual ranges: pool k goes to range k % 4, one after another; every 3rd pool after a 1 MB gap, every 6th in two requests
+    static vkn_vpool *vv[NV]; static uint8_t *vb[NV]; static uint64_t vsz[NV], vat[NV];
+    typedef struct { int v; uint64_t voff, n; } lk_reg; static lk_reg reg[2 * NPH]; int nreg = 0, reqs = 0;
+    for (int k = 0; k < NPH; k++) vsz[k % NV] += phsz[k] + (k % 3 == 0 ? 1u << 20 : 0);
+    for (int v = 0; v < NV; v++) {
+        vsz[v] += 1u << 20;
+        vb[v] = mmap(NULL, (size_t)vsz[v], PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); CHECK(vb[v] != MAP_FAILED);
+        vv[v] = vkn_vpool_create(vsz[v], 7000 + (uint64_t)v); CHECK(vv[v] != NULL);
+        etr_vkn_pool_test_vrange((uint64_t)(uintptr_t)vb[v], vsz[v], vv[v]);
+    }
+    for (int k = 0; k < NPH; k++) {
+        const int v = k % NV; if (!ph[k]) continue;
+        if (k % 3 == 0) vat[v] += 1u << 20;
+        if (k % 6 == 0) { const uint64_t h = phsz[k] / 2; CHECK(!vkn_vpool_map(vv[v], vat[v], ph[k], 0, h) && !vkn_vpool_map(vv[v], vat[v] + h, ph[k], h, phsz[k] - h)); reqs += 2; }
+        else { CHECK(!vkn_vpool_map(vv[v], vat[v], ph[k], 0, phsz[k])); reqs++; }
+        reg[nreg++] = (lk_reg){v, vat[v], phsz[k]}; vat[v] += phsz[k];
+    }
+    static lk_mesh me[NMESH];
+    for (int m = 0; m < NMESH; m++) {   // a mesh inside one region: stream 0, stream 1, indices one after another
+        const lk_reg *r = &reg[lk_rand() % (uint64_t)nreg];
+        const uint64_t n0 = 16384 + (lk_rand() % 80) * 1024, n1 = 8192 + (lk_rand() % 40) * 1024, ni = 4096 + (lk_rand() % 28) * 1024, all = n0 + n1 + ni;
+        const uint64_t at = r->voff + ((lk_rand() % (r->n - all)) & ~255ull), base = (uint64_t)(uintptr_t)vb[r->v];
+        me[m] = (lk_mesh){base + at, n0, base + at + n0, n1, base + at + n0 + n1, ni};
+    }
+    const int verify = etr_vkn_drawfast() == 2;
+    if (verify) etr_vkn_lk_set_verify(1);
+    static etr_vkn_lk lk; etr_vkn_lk_reset(&lk);
+    uint64_t h0, m0, f0, s0, c0, x0; etr_vkn_lk_stats(&h0, &m0, &f0, &s0, &c0, &x0);
+    double t = 0; uint64_t nd = 0, bad = 0; int cur = 0;
+    for (int f = 0; f < FRAMES; f++) {
+        if (verify && f == 7) { const lk_reg *r = &reg[3]; CHECK(!vkn_vpool_map(vv[r->v], r->voff, ph[3], 0, r->n / 2)); CHECK(!vkn_vpool_map(vv[r->v], r->voff + r->n / 2, NULL, 0, r->n - r->n / 2)); }   // half unmapped
+        if (verify && f == 11) { vkn_pool_release(ph[5]); ph[5] = NULL; }   // a physical pool gone: its pages resolve to nothing
+        const double t0 = now_s();
+        for (int d = 0; d < DRAWS; d++) {
+            if (lk_rand() % 4) cur = (int)(lk_rand() % NMESH);
+            const lk_mesh *x = &me[cur]; VkBuffer b; uint64_t o, l;
+            if (etr_vkn_lk_resolve(&lk, (const void *)(uintptr_t)x->a0, x->n0, &b, &o) < 0) bad++;
+            if (etr_vkn_lk_resolve(&lk, (const void *)(uintptr_t)x->a1, x->n1, &b, &o) < 0) bad++;
+            if (etr_vkn_lk_piece(&lk, (const void *)(uintptr_t)x->ib, x->nib, &b, &o, &l) < 0) bad++;
+        }
+        if (f >= 2) { t += now_s() - t0; nd += DRAWS; }
+    }
+    uint64_t h1, m1, f1, s1, c1, x1; etr_vkn_lk_stats(&h1, &m1, &f1, &s1, &c1, &x1);
+    vkn_pool_stats ps; vkn_pool_stats_get(&ps);
+    const double dr = (double)FRAMES * DRAWS;
+    fprintf(stderr, "LKBENCH LKRUN=%s DRAWFAST=%d: %.0f ns a draw (2 streams + indices, %d physical pools %.0f MB on arenas, %d virtual ranges, %d map requests, %d meshes); "
+            "lookups %.2f a draw: hits %.2f misses %.3f, flushes %llu, past the cache %llu; walked runs %llu; run tables built %llu, answers %llu, walks while building %llu; "
+            "unresolved %llu; [=2] compared %llu, mismatches %llu\n",
+            getenv("DM_VK_NATIVE_LKRUN") ? getenv("DM_VK_NATIVE_LKRUN") : "1", etr_vkn_drawfast(), nd ? t / (double)nd * 1e9 : 0.0, made, total / 1048576.0, NV, reqs, NMESH,
+            (double)(h1 - h0 + m1 - m0) / dr, (double)(h1 - h0) / dr, (double)(m1 - m0) / dr, (unsigned long long)(f1 - f0), (unsigned long long)(s1 - s0), (unsigned long long)ps.vruns,
+            (unsigned long long)ps.vtab_builds, (unsigned long long)ps.vtab_answers, (unsigned long long)ps.vtab_busy, (unsigned long long)bad, (unsigned long long)(c1 - c0), (unsigned long long)(x1 - x0));
+    if (verify) { CHECK(c1 - c0 > 0); CHECK_EQ(x1 - x0, 0); }
+    else CHECK_EQ(bad, 0);
+    (void)vsz;   // (the child ends here: the pools and ranges go with it)
 }
 
 // ================================================================ the scenarios, wrapped
@@ -290,8 +388,17 @@ int main(void) {
 #else
     const int bench = !getenv("ETR_NO_BENCH");
 #endif
-    if (bench && (!only || !strcmp(only, "bench"))) for (int f = 0; f <= 1; f++) {
-        setenv("DM_VK_NATIVE_DRAWFAST", f ? "1" : "0", 1);
+    if (!only || !strcmp(only, "lkbench")) {   // [3.14б] the lookup micro-benchmark: verify (=2, with map changes) in every build, the timings in the plain one
+        for (int f = bench ? 0 : 2; f <= 2; f++) {
+            setenv("DM_VK_NATIVE_DRAWFAST", f == 2 ? "2" : "1", 1); setenv("DM_VK_NATIVE_LKRUN", f == 0 ? "0" : "1", 1);
+            CHECK(run(run_lkbench, "run_lkbench", out, sizeof out) == 0);
+            const char *b = strstr(out, "LKBENCH "); char l[900] = "?"; if (b) { snprintf(l, sizeof l, "%.890s", b); char *e = strchr(l, '\n'); if (e) *e = 0; }
+            printf("%s\n", l);
+        }
+        unsetenv("DM_VK_NATIVE_LKRUN");
+    }
+    if (bench && (!only || !strcmp(only, "bench"))) for (int f = 0; f <= 3; f++) {   // [3.14б] 2, 3: bench2 (the words from two pools)
+        setenv("DM_VK_NATIVE_DRAWFAST", f & 1 ? "1" : "0", 1); if (f >= 2) setenv("ETR_BENCH_FS2", "1", 1); else unsetenv("ETR_BENCH_FS2");
         CHECK(run(run_bench, "run_bench", out, sizeof out) == 0);
         const char *b = strstr(out, "BENCH "); const char *p = strstr(out, "draw by part");
         char l1[200] = "?", l2[600] = "?";

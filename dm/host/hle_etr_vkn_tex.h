@@ -28,6 +28,9 @@ const char *etr_vkn_tex_hook_name(int k);   // k = frame value - 1
 // view table the draws and dispatches read). A draw's cached texture bindings hold while it is the one they were made under. And the
 // per-thread cache of the id -> view answers (on by default; off = every answer under the record lock, as before): hits / misses since start.
 uint64_t etr_vkn_tex_epoch(void);
+// [3.14б 27.11] its parts: the registration count of one id of the first pool (0 = never registered) and the texture records' (Initialize / Finalize)
+uint64_t etr_vkn_tex_id_gen(uint32_t id);
+uint64_t etr_vkn_tex_rec_gen(void);
 void etr_vkn_tex_idc_on(int on);
 void etr_vkn_tex_idc_stats(uint64_t *hit, uint64_t *miss, uint64_t *lock_waits);
 

@@ -294,6 +294,50 @@ static void test_vpool(void) {
     vkn_pool_release(a); vkn_pool_release(w); vkn_pool_collect(0);
 }
 
+// [3.14б 27.11] the run tables (vkn_vpool_run_full) against the walk without limit (vkn_vpool_run): every page of a map with runs of one pool,
+// pool changes, a page not the next, a gap, a wrapped pool; then after a remap and after a pool died (the table built again, the same answers)
+static void vrt_compare(vkn_vpool *v, uint64_t npg, int *bad) {
+    for (uint64_t pg = 0; pg < npg; pg++) {
+        vkn_pool *p1 = NULL, *p2 = NULL; uint64_t o1 = 0, o2 = 0, l1 = 0, h1 = 0, l2 = 0, h2 = 0; int ex = 0;
+        const uint64_t voff = (pg << 12) + (pg * 40) % 4096;
+        const int r1 = vkn_vpool_run_full(v, voff, &p1, &o1, &l1, &h1), r2 = vkn_vpool_run(v, voff, 1ull << 40, 1ull << 40, &p2, &o2, &l2, &h2, &ex);
+        int ok = r1 == r2;
+        if (ok && r1 == 1) ok = l1 == l2 && h1 == h2 && ex && p1->buf == p2->buf && p1->buf_off + o1 == p2->buf_off + o2;   // (the same byte of the same buffer)
+        if (!ok && (*bad)++ < 4) printf("  run table at page %llu: %d [%llx %llx) vs walk %d [%llx %llx)\n", (unsigned long long)pg, r1, (unsigned long long)l1, (unsigned long long)h1, r2, (unsigned long long)l2, (unsigned long long)h2);
+    }
+}
+static void test_vpool_runs(void) {
+    const char *why; vkn_pool *a = vkn_pool_create(1 << 20, 0, VKN_PU_STREAM, 11, &why), *b = vkn_pool_create(1 << 20, 0, VKN_PU_STREAM, 12, &why);
+    static uint8_t host[1 << 16] __attribute__((aligned(4096)));
+    vkn_pool *w = vkn_pool_wrap(host, sizeof host, 13);
+    CHECK(a && b && w); if (!a || !b || !w) return;
+    vkn_vpool *v = vkn_vpool_create(16ull << 20, 0x66); CHECK(v != NULL); if (!v) return;
+    CHECK_EQ(vkn_vpool_map(v, 0, a, 0, 64 * 4096), 0);                  // a run of 64 pages
+    CHECK_EQ(vkn_vpool_map(v, 64 * 4096, b, 4096, 8 * 4096), 0);         // another pool right after
+    CHECK_EQ(vkn_vpool_map(v, 72 * 4096, b, 20 * 4096, 4 * 4096), 0);    // the same pool, not the next page
+    CHECK_EQ(vkn_vpool_map(v, 80 * 4096, a, 100 * 4096, 30 * 4096), 0);  // after a gap of 4 pages
+    CHECK_EQ(vkn_vpool_map(v, 110 * 4096, w, 0, 16 * 4096), 0);          // a wrapped pool
+    CHECK_EQ(vkn_vpool_map(v, (2ull << 20) - 4096, a, 200 * 4096, 2 * 4096), 0);   // over a leaf boundary (512 pages)
+    vkn_pool_stats s0; vkn_pool_stats_get(&s0);
+    int bad = 0; vrt_compare(v, 1024, &bad);
+    vkn_pool *p = NULL; uint64_t po, lo, hi;
+    CHECK_EQ(vkn_vpool_run_full(v, 10 * 4096 + 5, &p, &po, &lo, &hi), 1); CHECK(p == a && po == 10 * 4096 + 5 && lo == 0 && hi == 64 * 4096);
+    CHECK_EQ(vkn_vpool_run_full(v, 76 * 4096, &p, &po, &lo, &hi), 0);   // the gap
+    CHECK_EQ(vkn_vpool_run_full(v, 16ull << 20, &p, &po, &lo, &hi), -1);
+    vkn_pool_stats s1; vkn_pool_stats_get(&s1); CHECK_EQ(s1.vtab_builds - s0.vtab_builds, 1);   // one table for all of them
+    CHECK_EQ(vkn_vpool_map(v, 20 * 4096, NULL, 0, 2 * 4096), 0);         // a remap: built again
+    vrt_compare(v, 1024, &bad);
+    vkn_pool_set_grace_ms(60000); vkn_pool_release(b);                   // a pool gone: its pages are no run any more
+    vrt_compare(v, 1024, &bad);
+    CHECK_EQ(vkn_vpool_run_full(v, 66 * 4096, &p, &po, &lo, &hi), 0);
+    vkn_vpool_set_join(0); vrt_compare(v, 1024, &bad); vkn_vpool_set_join(1);
+    vkn_pool_stats_get(&s1); CHECK_EQ(s1.vtab_builds - s0.vtab_builds, 4);
+    CHECK_EQ(bad, 0);
+    vkn_vpool_destroy(v); vkn_pool_collect(1); vkn_pool_set_grace_ms(0);
+    vkn_pool_release(a); vkn_pool_release(w); vkn_pool_collect(0);
+    printf("vpool runs [3.14б]: the run table answers every page as the walk without limit does (remap, pool gone, join off included), %llu tables\n", (unsigned long long)(s1.vtab_builds - s0.vtab_builds));
+}
+
 // ================================================================================================================ threads
 static vkn_pool *volatile g_shared[16];
 static int g_stop;
@@ -493,6 +537,7 @@ int main(void) {
     test_pools();
     test_flush();
     test_vpool();
+    test_vpool_runs();   // [3.14б]
     test_threads();
     test_placed();   // [pool fix 2]
     test_bisect();   // [pool fix 2, bisect]

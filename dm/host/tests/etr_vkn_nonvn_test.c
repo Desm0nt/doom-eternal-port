@@ -16,7 +16,8 @@
 //             resolves to ONE run (joined; join off: two); the physical pool's buffer bytes = the storage's; Finalize: the storage leaves
 //             the arena with its bytes, the slice comes back, the next pool gets it with ITS bytes (zero where it had none);
 //   selftest  vkn_pool_shared_selftest: export passes on the mock; without vkGetMemoryFdKHR it fails cleanly; AHardwareBuffer: Android only;
-//   census    the line runs (fake thunk counts: an HLE call -> red), no crash.
+//   census    the line runs (fake thunk counts: an HLE call -> red), no crash; [3.4б] "late": xbg_game_initialize ran before the boot -> the
+//             boot says bit 4 came too late, the census "translator INITIALISED (xbg_game_initialize ran)", red.
 // Build + run: dm/host/tests/etr_vkn_test.sh.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -42,6 +43,7 @@ static int g_xv; void mtl_xv_window_tex(uint64_t serial) { (void)serial; g_xv++;
 
 // ---------------------------------------------------------------- the shared files' flags (nvn_vk.c / nvn_dirty.c are not linked here)
 int dm_vk_nonvn_noinit, dm_nvn_dirty_off, dm_nvn_dirty_started; _Atomic uint64_t dm_nvn_dirty_refused;
+int dm_vk_xlat_inited;   // [3.4б] nvn_vk.c: xbg_game_initialize ran (mode "late": before route B's boot, as С11's host thread had it)
 int dm_vk_pool_export = 1;
 extern int dm_nvn_window_origin, dm_nvn_depth_mode, dm_nvn_queue_origin, dm_nvn_x_nothread;   // gfx/nvn/hle_nvn.c
 extern int (*dm_nvn_phys_map_hook)(const void *, void *, size_t, int *, uint64_t *);
@@ -299,6 +301,16 @@ int main(int argc, char **argv) {
         CHECK(etr_vkn_nonvn_old(1, "nvnQueueSubmitCommands") == NULL);
         etr_vkn_nonvn_census();
         printf("etr_vkn_nonvn_test off: %d checks, %d failed\n", g_checks, g_fails); return g_fails ? 1 : 0;
+    }
+    if (!strcmp(mode, "late")) {   // [3.4б 27.11] the translator initialised before the boot: the boot and the census say so, red
+        static char lb[16384]; FILE *old = stderr; FILE *m = fmemopen(lb, sizeof lb - 1, "w"); CHECK(m != NULL); if (m) stderr = m;
+        unsetenv("DM_VK_NATIVE_NONVN"); dm_vk_xlat_inited = 1;
+        CHECK(etr_vkn_nonvn_boot() == ETR_NV_ALL && dm_vk_nonvn_noinit == 1);
+        etr_vkn_nonvn_census();
+        if (m) { fflush(m); fclose(m); stderr = old; }
+        CHECK(strstr(lb, "comes too late: the translator was initialised before route B's boot") != NULL);
+        CHECK(strstr(lb, "translator INITIALISED (xbg_game_initialize ran)") != NULL);
+        printf("etr_vkn_nonvn_test late: %d checks, %d failed\n", g_checks, g_fails); return g_fails ? 1 : 0;
     }
     if (!strcmp(mode, "junk")) {
         setenv("DM_VK_NATIVE_NONVN", "0x99zz", 1);

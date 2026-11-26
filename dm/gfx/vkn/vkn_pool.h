@@ -142,6 +142,7 @@ typedef struct vkn_pool_stats {
     uint64_t vpools, vmap_calls, vpages_mapped, vpages_unmapped, vpages_live, vmap_refused, vresolve_one, vresolve_split, vresolve_unmapped, vresolve_stale;
     uint64_t vruns, map_gen;   // [3.14] vkn_vpool_run calls; the lookup map's generation now
     uint64_t vresolve_joined;   // [3.4] runs that went on into the neighbouring slice of the same arena
+    uint64_t vtab_answers, vtab_busy, vtab_builds;   // [3.14б] vkn_vpool_run_full: answers from the run tables, lookups that walked (a table being built), tables built
 } vkn_pool_stats;
 void vkn_pool_stats_get(vkn_pool_stats *s);
 
@@ -161,6 +162,11 @@ int vkn_vpool_resolve(const vkn_vpool *v, uint64_t voff, uint64_t n, vkn_pool **
 // bytes before voff's page and `fwd` after it; *poff = where voff lies in *phys; *hi_exact = the run really ends at *hi. 1 = mapped, 0 =
 // unmapped (or its pool died), -1 = bounds.
 int vkn_vpool_run(const vkn_vpool *v, uint64_t voff, uint64_t back, uint64_t fwd, vkn_pool **phys, uint64_t *poff, uint64_t *lo, uint64_t *hi, int *hi_exact);
+// [3.14б 27.11] The same run WHOLE (exact at both ends, no walk limit) from the pool's run table (built once per page-map version / pools gone /
+// join switch by the first lookup that needs it, then a binary search). *phys = the pool of the run's FIRST page, *poff = voff's place counted
+// from that page along the one buffer (buf_off + poff names the same byte vkn_vpool_resolve gives). 1 = mapped, 0 = unmapped / its pool
+// died, -1 = bounds, -2 = no table now (another thread is building it: walk with vkn_vpool_run). Lock-free readers (the pool's reader sections).
+int vkn_vpool_run_full(vkn_vpool *v, uint64_t voff, vkn_pool **phys, uint64_t *poff, uint64_t *lo, uint64_t *hi);
 // [3.14 26.11] The lookup map's generation: bumped by every pool made / released (a snapshot published), page-map change, virtual pool
 // destroyed, and by an owner whose own range table changed (vkn_pool_map_bump). A cached lookup is valid while it is the one it was made under.
 uint64_t vkn_pool_map_gen(void);

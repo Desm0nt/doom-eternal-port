@@ -172,6 +172,10 @@ static int g_on, g_cost = 0x3f, g_pool3d = 1, g_poolfit = 1;   // [2.13] g_poolf
 static int g_fast = 1;   // [3.14] DM_VK_NATIVE_DRAWFAST
 int etr_vkn_drawfast(void) { return g_fast; }
 uint64_t etr_vkn_tex_epoch(void) __attribute__((weak));                                      // [3.14] hle_etr_vkn_tex.c
+uint64_t etr_vkn_tex_id_gen(uint32_t id) __attribute__((weak)); uint64_t etr_vkn_tex_rec_gen(void) __attribute__((weak));   // [3.14б]
+// [3.14б 27.11] DM_VK_NATIVE_MEMO_TEXID (1): a memo's texture binding holds while ITS id's registration and the texture records stay (С11: the
+// whole epoch moved with every registration of any id - ~65 a frame - and every draw resolved its textures again); 0 = the epoch (3.14)
+static int g_memo_texid = 1;
 void etr_vkn_tex_idc_on(int on) __attribute__((weak));
 void etr_vkn_tex_idc_stats(uint64_t *hit, uint64_t *miss, uint64_t *lock_waits) __attribute__((weak));
 static int g_pc16 = 1, g_pc_ok = 1;   // [3.7] DM_VK_NATIVE_PC16 (1 push constants, 2 verify, 0 ring); g_pc_ok: maxPushConstantsSize >= 32
@@ -726,7 +730,9 @@ typedef struct dctx {
     etr_vkn_lk lk;
     float sup_w, sup_h; vkn_block sup_b; int sup_ok;
     struct memo *last_m;                  // [3.14] the memo of this draw's program set (the feedback census reads its images); NULL = none
-    uint64_t mg_now, w_lo, w_hi, w_gen;   // [3.14] the map generation of this draw; the pool range the last uniform word was read from (ubo_word)
+    uint64_t mg_now, w_gen;   // [3.14] the map generation of this draw; the generation of the word windows below
+    uint64_t w_lo[4], w_hi[4]; uint32_t w_n, w_next;   // [3.14б 27.11] the pool ranges the last uniform words were read from (ubo_word; С11: one window thrashed between
+                                                       // the blocks of the two stages in different pools - ~9 lookups a draw)
     uint64_t k[K_N] __attribute__((aligned(64)));   // the per-draw counters of this context (one writer)
 } dctx;
 static dctx g_dc[CTX_N];
@@ -811,11 +817,18 @@ static int ubo_word_ex(dctx *c, const etr_vkn_ops_ctx *st, int ns, uint32_t bank
     const uint64_t a = r->addr + (uint64_t)word * 4;
     const void *p = (const void *)(uintptr_t)a;
     int mem;
-    if (g_fast && c->w_gen && c->w_gen == c->mg_now && a - c->w_lo < c->w_hi - c->w_lo && c->w_hi - a >= 4) mem = 1;   // [3.14] (the pool of the last word)
+    int win = 0;
+    if (g_fast && c->w_gen && c->w_gen == c->mg_now)   // [3.14] (the pools of the last words; [3.14б] four of them)
+        for (uint32_t k = 0; k < c->w_n; k++) if (a - c->w_lo[k] < c->w_hi[k] - c->w_lo[k] && c->w_hi[k] - a >= 4) { win = 1; break; }
+    if (win) mem = 1;
     else {
         uint64_t lo, hi; int wr;
         mem = etr_vkn_lk_pool(LK(c), p, 4, &lo, &hi, &wr);   // [3.14] (= vkn_pool_find(p, 4))
-        if (mem && g_fast) { c->w_lo = lo; c->w_hi = hi; c->w_gen = c->mg_now; }
+        if (mem && g_fast) {
+            if (c->w_gen != c->mg_now) { c->w_n = 0; c->w_next = 0; c->w_gen = c->mg_now; }
+            const uint32_t k = c->w_n < 4 ? c->w_n++ : c->w_next++ % 4;
+            c->w_lo[k] = lo; c->w_hi[k] = hi;
+        }
     }
     uint32_t m = 0; if (mem) memcpy(&m, p, 4);
     if (mem_word) *mem_word = m;
@@ -1072,6 +1085,7 @@ static int bin_of(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, float vw, 
         int ok = 1; const uint32_t t = tex_handle(c, st, ns, b, &ok);
         in->a = (uint64_t)t | (uint64_t)ok << 32;
         if (b->source != S_IMG_UBO && ok && etr_vkn_samp_id) in->b = (uint64_t)(uintptr_t)etr_vkn_samp_id(t >> 20);   // (a sampler registered again at the id)
+        if (g_memo_texid && ok) in->c = etr_vkn_tex_id_gen(t & 0xfffff);   // [3.14б] (this id registered again)
         return 2;
     }
     default: return 3;
@@ -1345,7 +1359,7 @@ static int draw_set_fast(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int
     if (!m) {   // (no memory for a memo: today's way)
         if (resolve(c, g, st, vw, vh, &rs) || !(set = set_for(c, g, &rs))) return -1;
     } else {
-        const uint64_t mg = vkn_pool_map_gen(), tg = etr_vkn_tex_epoch ? etr_vkn_tex_epoch() : 0;
+        const uint64_t mg = vkn_pool_map_gen(), tg = g_memo_texid ? etr_vkn_tex_rec_gen() : etr_vkn_tex_epoch ? etr_vkn_tex_epoch() : 0;   // [3.14б] (records only: the id's own count is an input)
         c->mg_now = mg;   // (ubo_word's one-range window holds for this generation)
         const int fresh = !m->ok || m->rec != c->mm_rec;
         const int okb = !fresh && m->mgen == mg, okt = !fresh && m->tgen == tg;
@@ -1977,17 +1991,19 @@ void etr_vkn_draw_census(void) {
         if (etr_vkn_tex_idc_stats) etr_vkn_tex_idc_stats(&th, &tm, &tw);
         const double nd = d ? (double)d : 1.0;
         const uint64_t mh = atomic_load(&c_mm_hit), mr = atomic_load(&c_mm_res), vm = atomic_load(&c_v_mis);
+        vkn_pool_stats vps; vkn_pool_stats_get(&vps);   // [3.14б]
         LOG("%s[vkn] drawfast [3.14] DM_VK_NATIVE_DRAWFAST=%d: draws %llu; program sets from the memo %llu (nothing resolved %llu), looked up %llu, memos made %llu (fresh %llu); "
             "bindings reused %llu, resolved %llu (never reusable %llu) = %.1f / %.1f a draw; lookups through the context caches: hits %llu, misses %llu (%.2f a draw), emptied %llu, "
             "runs past the cache %llu; texture views: from the thread cache %llu, under the lock %llu (lock waits %llu); support blocks looked up %llu; "
             "[=2] sets compared %llu, mismatches %llu, lookups compared %llu, mismatches %llu; feedback loops (a draw reads a target of its own pass): draws %llu, "
-            "colour %llu, depth %llu",
+            "colour %llu, depth %llu; [3.14б] virtual run tables: answers %llu, walks while one was built %llu, built %llu; texture bindings kept by %s",
             vm || lv ? RED : "", g_fast, (unsigned long long)d, (unsigned long long)atomic_load(&c_mm_set), (unsigned long long)atomic_load(&c_set_fast),
             (unsigned long long)atomic_load(&c_mm_look), (unsigned long long)atomic_load(&c_mm_new), (unsigned long long)atomic_load(&c_mm_fresh), (unsigned long long)mh,
             (unsigned long long)mr, (unsigned long long)atomic_load(&c_mm_vol), mh / nd, mr / nd, (unsigned long long)lh, (unsigned long long)lm, (lh + lm) / nd,
             (unsigned long long)lf, (unsigned long long)ls, (unsigned long long)th, (unsigned long long)tm, (unsigned long long)tw, (unsigned long long)atomic_load(&c_sup_miss),
             (unsigned long long)atomic_load(&c_v_cmp), (unsigned long long)vm, (unsigned long long)lc, (unsigned long long)lv, (unsigned long long)atomic_load(&c_fb_draws),
-            (unsigned long long)atomic_load(&c_fb_col), (unsigned long long)atomic_load(&c_fb_dep));
+            (unsigned long long)atomic_load(&c_fb_col), (unsigned long long)atomic_load(&c_fb_dep), (unsigned long long)vps.vtab_answers, (unsigned long long)vps.vtab_busy,
+            (unsigned long long)vps.vtab_builds, g_memo_texid ? "their id (DM_VK_NATIVE_MEMO_TEXID=1)" : "the texture epoch (DM_VK_NATIVE_MEMO_TEXID=0)");
     }
     char sp[400] = "the SPIR-V door absent";
     if (etr_vkn_spv_report) etr_vkn_spv_report(sp, sizeof sp);
@@ -2015,6 +2031,7 @@ void etr_vkn_draw_install(const void *main_base, uint64_t main_size) {
     g_poolfit = env_int("DM_VK_NATIVE_POOLFIT", 1) != 0;  // [2.13]
     g_pc16 = env_int("DM_VK_NATIVE_PC16", 1); if (g_pc16 < 0 || g_pc16 > 2) g_pc16 = 1;   // [3.7]
     g_fast = env_int("DM_VK_NATIVE_DRAWFAST", 1); if (g_fast < 0 || g_fast > 2) g_fast = 1;   // [3.14]
+    g_memo_texid = env_int("DM_VK_NATIVE_MEMO_TEXID", 1) != 0 && etr_vkn_tex_id_gen && etr_vkn_tex_rec_gen;   // [3.14б]
     if (etr_vkn_tex_idc_on) etr_vkn_tex_idc_on(g_fast != 0);
     vkn_pool_set_rd_local(g_fast != 0); etr_vkn_lk_set_verify(g_fast == 2);
     g_uboword = env_int("DM_VK_NATIVE_UBOWORD", 1) != 0;   // [fast32]
