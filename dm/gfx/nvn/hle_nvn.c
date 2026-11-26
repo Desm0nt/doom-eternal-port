@@ -2712,7 +2712,7 @@ enum { VPT_LEAF = 512 };                               // a page-table leaf cove
 #define VP_MAX_HOST (64ull << 30)                      // host range reserved per virtual pool at most (address space only)
 typedef struct { const uint8_t *phys; uint64_t gen; uint32_t alias; } vpte;   // alias: the host page is the physical page (else a copy)
 struct vpool { pool_t *pool; uint8_t *base; uint64_t len, size, nleaf, top; vpte **pt; };   // len: host range; size: the pool's
-struct pshare { const pool_t *pool; uint8_t *mem; uint64_t size; int fd; uint64_t *rev; };   // a physical pool on a memfd; rev: see rev_set (bindless-events)
+struct pshare { const pool_t *pool; uint8_t *mem; uint64_t size; int fd; uint64_t *rev; int dmabuf; };   // a physical pool on a memfd; rev: see rev_set (bindless-events); [ETERNAL route B 2.13] dmabuf: fd is an AHB chunk's dma-buf
 static void rev_clear(const uint8_t *phys, uint64_t vp);   // [ETERNAL] bindless-events reverse map, below
 static struct vpool **g_vp; static int g_nvp, g_cvp;   // under g_vp_mu
 static struct pshare *g_ps; static int g_nps, g_cps;
@@ -2793,7 +2793,7 @@ static void phys_share(pool_t *o) {
           for (int i = 0; i < nc; i++) {
               const uint64_t at = (uint64_t)i * cb, n = o->size - at < cb ? o->size - at : cb;
               if (g_nps == g_cps && !(g_ps = realloc(g_ps, (size_t)(g_cps = g_cps ? 2 * g_cps : 64) * sizeof *g_ps))) die("physical pool table allocation failed");
-              g_ps[g_nps++] = (struct pshare){o, o->mem + at, n, fds[i], calloc((size_t)(n >> 12), sizeof(uint64_t))};
+              g_ps[g_nps++] = (struct pshare){o, o->mem + at, n, fds[i], calloc((size_t)(n >> 12), sizeof(uint64_t)), 1};
           }
           const int nps = g_nps;
           pthread_mutex_unlock(&g_vp_mu);
@@ -2818,6 +2818,18 @@ static void phys_share(pool_t *o) {
     pthread_mutex_unlock(&g_vp_mu);
     static _Atomic unsigned told; if (atomic_fetch_add(&told, 1) < 16)
         LOG("[nvn] physical pool %p (%#llx bytes, flags %#x) at %p: on a memfd (%#llx bytes carried over), virtual pools alias its pages (%d shared)", (void *)o, (unsigned long long)o->size, o->flags, (void *)o->mem, (unsigned long long)copied, nps);
+}
+// [ETERNAL route B 2.13] the dma-buf of a physical pool that lies on ONE AHardwareBuffer chunk (DM_GFX_ZC_VIRTUAL): a dup the caller owns, so our own
+// driver (dm/host/hle_etr_vkn_pool.c, DM_VK_NATIVE=1) imports the very pages its virtual pools' host ranges alias. -1 = none (memfd, several chunks).
+int nvn_phys_pool_dmabuf(const void *pool, const void *mem, uint64_t size);
+int nvn_phys_pool_dmabuf(const void *pool, const void *mem, uint64_t size) {
+    int fd = -1, n = 0;
+    pthread_mutex_lock(&g_vp_mu);
+    for (int i = 0; i < g_nps; i++) if ((const void *)g_ps[i].pool == pool) { n++; if (g_ps[i].dmabuf && g_ps[i].mem == (const uint8_t *)mem && g_ps[i].size == size) fd = g_ps[i].fd; }
+    if (n != 1) fd = -1;
+    const int d = fd >= 0 ? dup(fd) : -1;
+    pthread_mutex_unlock(&g_vp_mu);
+    return d;
 }
 static void phys_unshare(const pool_t *o) {   // the guest keeps the storage (still the shared pages, same bytes); only the fd goes
     pthread_mutex_lock(&g_vp_mu);

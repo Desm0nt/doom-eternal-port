@@ -22,6 +22,7 @@
 #include <math.h>
 #include "../../gfx/vkn/tests/vkn_mock_vk.h"
 #include <sys/wait.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include "../hle.h"
 #include "../hle_etr_vkn.h"
@@ -403,6 +404,62 @@ static void run_wc_share(void) {   // the same with DM_VK_NATIVE_POOL_SHARE=1: s
     destroy(a, 0); destroy(b, 0);
     CHECK(mk_errors == 0);
 }
+// ---- [2.13] engine memory for our draws: virtual ranges through the page map, physical pools on a dma-buf imported (С4/1: 2.88 M draws
+// dropped for "index buffer in no pool", every CopyBufferToBuffer dropped) ----
+static int g_dmabuf_on = 1, g_dmabuf_calls;
+int nvn_phys_pool_dmabuf(const void *pool, const void *mem, uint64_t size) {   // hle_nvn.c: the HLE's AHardwareBuffer chunk of a physical pool
+    (void)pool; (void)mem; (void)size; g_dmabuf_calls++;
+    return g_dmabuf_on ? open("/dev/null", O_RDONLY) : -1;   // (the mock imports any fd)
+}
+static void run_virt(void) {
+    setenv("DM_VK_NATIVE", "2", 1); unsetenv("DM_VK_NATIVE_POOL"); setenv("DM_VK_NATIVE_POOL_VIRT", "1", 1); dm_vk_pool_export = 1;
+    fake_main(1); boot();
+    CHECK(etr_vkn_pool_level() == 1);
+    // two physical pools on a dma-buf (imported), one on a memfd (wrapped), a virtual pool over them, a type-4 engine pool
+    const uint32_t p1 = etr_vkn_pool_create_hook(0x40000, 0, 6), p2 = etr_vkn_pool_create_hook(0x40000, 0, 6);
+    g_dmabuf_on = 0; const uint32_t p3 = etr_vkn_pool_create_hook(0x40000, 0, 6); g_dmabuf_on = 1;
+    const uint32_t t4 = etr_vkn_pool_create_hook(0x5000, 0, 4), t7 = etr_vkn_pool_create_hook(0x400000, 0x10000, 7);
+    vkn_pool *i1 = etr_vkn_pool_by_id(p1), *i2 = etr_vkn_pool_by_id(p2), *w3 = etr_vkn_pool_by_id(p3);
+    CHECK(i1 && !i1->wrapped && i1->imported && i1->buf); CHECK(i2 && i2->imported); CHECK(w3 && w3->wrapped && !w3->buf);
+    CHECK(g_dmabuf_calls == 3);
+    fpool *vo = obj_of(t7); CHECK(vo && vo->vhost);
+    freq rq[3] = {{obj_of(p1), 0x10000, 0, 0x8000, 0, 0}, {obj_of(p2), 0, 0x8000, 0x8000, 0, 0}, {obj_of(p3), 0, 0x20000, 0x4000, 0, 0}};
+    CHECK(t_mapv(vo, 3, rq) == 1);
+    VkBuffer b = VK_NULL_HANDLE; uint64_t off = 0, len = 0;
+    // inside the first physical piece: its buffer at its offset
+    CHECK(etr_vkn_pool_resolve_any(vo->vhost + 0x1000, 0x100, &b, &off) == ETR_RES_VIRT && b == i1->buf && off == i1->buf_off + 0x11000);
+    // over two pieces: not one buffer; piece by piece it is
+    CHECK(etr_vkn_pool_resolve_any(vo->vhost + 0x7f00, 0x200, &b, &off) == ETR_RES_VSPLIT);
+    CHECK(etr_vkn_pool_piece(vo->vhost + 0x7f00, 0x200, &b, &off, &len) == ETR_RES_VIRT && b == i1->buf && len == 0x100);
+    CHECK(etr_vkn_pool_piece(vo->vhost + 0x8000, 0x100, &b, &off, &len) == ETR_RES_VIRT && b == i2->buf && off == i2->buf_off && len == 0x100);
+    // an unmapped page, a page of the memfd pool, an engine-own pool, nowhere
+    CHECK(etr_vkn_pool_resolve_any(vo->vhost + 0x100000, 16, &b, &off) == ETR_RES_VUNMAPPED);
+    CHECK(etr_vkn_pool_resolve_any(vo->vhost + 0x20000, 16, &b, &off) == ETR_RES_VPHYS);
+    fpool *o4 = obj_of(t4); CHECK(etr_vkn_pool_resolve_any(o4->mem + 16, 16, &b, &off) == ETR_RES_WRAPPED);
+    uint8_t stray[64]; CHECK(etr_vkn_pool_resolve_any(stray, 16, &b, &off) == ETR_RES_NONE);
+    // the physical pool's own address resolves too (its buffer); the CPU may read every one of these
+    fpool *o1 = obj_of(p1); CHECK(etr_vkn_pool_resolve_any(o1->mem + 0x100, 64, &b, &off) == ETR_RES_OURS && b == i1->buf);
+    CHECK(etr_vkn_pool_known(vo->vhost + 0x100000, 16) && etr_vkn_pool_known(o4->mem, 16) && !etr_vkn_pool_known(stray, 16));
+    char d[200]; etr_vkn_pool_describe(vo->vhost + 0x20000, d, sizeof d); CHECK(strstr(d, "virtual pool") && strstr(d, "no buffer"));
+    // the virtual pool goes: its range resolves no more (the page map itself after a grace)
+    uint8_t *const vh = vo->vhost;
+    destroy(t7, 0);
+    CHECK(etr_vkn_pool_resolve_any(vh + 0x1000, 16, &b, &off) == ETR_RES_NONE);
+    etr_vkn_pool_census();
+    destroy(p1, 0); destroy(p2, 0); destroy(p3, 0); destroy(t4, 0);
+    vkn_pool_collect(1);
+    CHECK(vkn_pool_count() == 0);
+    CHECK(mk_errors == 0);
+}
+static void run_virt_default2(void) {   // =2 without the switch: no virtual ranges, no imports (the old path draws there)
+    setenv("DM_VK_NATIVE", "2", 1); unsetenv("DM_VK_NATIVE_POOL"); unsetenv("DM_VK_NATIVE_POOL_VIRT"); dm_vk_pool_export = 1;
+    fake_main(1); boot();
+    const uint32_t p1 = etr_vkn_pool_create_hook(0x40000, 0, 6), t7 = etr_vkn_pool_create_hook(0x400000, 0x10000, 7);
+    CHECK(etr_vkn_pool_by_id(p1) && etr_vkn_pool_by_id(p1)->wrapped && g_dmabuf_calls == 0);
+    fpool *vo = obj_of(t7); freq rq = {obj_of(p1), 0, 0, 0x8000, 0, 0}; CHECK(t_mapv(vo, 1, &rq) == 1);
+    VkBuffer b; uint64_t off; CHECK(etr_vkn_pool_resolve_any(vo->vhost, 16, &b, &off) == ETR_RES_NONE);
+    CHECK(mk_errors == 0);
+}
 static void run_off(void) {
     setenv("DM_VK_NATIVE", "2", 1); setenv("DM_VK_NATIVE_POOL", "0", 1); fake_main(1); boot();
     CHECK(etr_vkn_pool_level() == 0); CHECK(!memcmp(B + A_CREATE, k_create_orig, 16) && !memcmp(B + A_FREE1, k_free1_orig, 28));
@@ -436,6 +493,10 @@ static int count(const char *s, const char *what) { int c = 0; for (const char *
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     static char out[1 << 20];
+    CHECK(run(run_virt, "run_virt", out, sizeof out) == 0);   // [2.13]
+    CHECK(strstr(out, "physical pools imported 2 live 2") != NULL); CHECK(strstr(out, "its dma-buf imported, our buffer over the same pages") != NULL);
+    CHECK(strstr(out, "unmapped virtual page 1, over two physical pieces 1, physical pool without a buffer 1") != NULL);
+    CHECK(run(run_virt_default2, "run_virt_default2", out, sizeof out) == 0);
     CHECK(run(run_on, "run_on", out, sizeof out) == 0);
     CHECK(strstr(out, "[vkn] pools: DM_VK_NATIVE_POOL=1: types 0x7 in Vulkan memory") != NULL);
     CHECK(strstr(out, "2 (0x22) stream, 3 (0xa2 compressible) stream; taken 0x7 of mask 0x7; type 3 (textures, render targets) keeps the engine's memory") != NULL);

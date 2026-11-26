@@ -69,6 +69,7 @@ typedef struct vkn_pool {
     uint64_t tag;                          // the owner's key (engine pool number)
     // private
     uint64_t alloc, release_ns, room; void *map_base; int refs, released; struct vkn_pool *next;   // room: placed bytes under cpu
+    uint8_t imported;                      // [2.13] vkn_pool_import_fd: the owner's memory, bindable (not ours to map)
 } vkn_pool;
 // size / align rounded up to the host page (align then to a power of two). NULL = refused (*why says why; no Vulkan object left).
 vkn_pool *vkn_pool_create(uint64_t size, uint64_t align, int use, uint64_t tag, const char **why);
@@ -83,6 +84,10 @@ vkn_pool *vkn_pool_create_placed(uint64_t size, uint64_t align, int use, uint64_
 int vkn_pool_placed_on(void);   // init found placed mappings usable
 // Foreign host memory (the engine's own storage) registered for lookups and as a page-map target; no GPU buffer.
 vkn_pool *vkn_pool_wrap(void *cpu, uint64_t size, uint64_t tag);
+// [2.13] Foreign memory the GPU can bind: `fd` is a dma-buf of exactly the pages under [cpu, cpu+size) (the owner keeps its CPU mapping):
+// imported (VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf), a VkBuffer over it; lookups resolve to it like to our pools. The fd
+// is consumed (closed on failure). NULL = refused (*why).
+vkn_pool *vkn_pool_import_fd(void *cpu, uint64_t size, int fd, uint64_t tag, const char **why);
 // The owner is done: lookups miss at once; the memory goes once VKN_POOL_GRACE_MS passed and no borrower holds it (vkn_pool_collect).
 void vkn_pool_release(vkn_pool *p);
 enum { VKN_POOL_GRACE_MS = 2000 };
@@ -105,7 +110,7 @@ int vkn_pool_zc_skip(const void *cpu, uint64_t n);
 int vkn_pool_count(void);   // live pools (wrapped included); cheap
 
 typedef struct vkn_pool_stats {
-    uint64_t live[VKN_PU_N], bytes[VKN_PU_N], wrapped, wrapped_bytes;
+    uint64_t live[VKN_PU_N], bytes[VKN_PU_N], wrapped, wrapped_bytes, imported, imported_bytes;   // [2.13] imported: vkn_pool_import_fd, live
     uint64_t created, refused, released, freed, pending, borrows, unborrows, borrowed_live;
     uint64_t flush_calls, flushes, allocs;
     uint64_t placed, placed_live, unplaced, place_refused;   // [pool fix 2] placed pools made / live / mappings taken away at release / placed creations refused

@@ -45,6 +45,13 @@ int dm_vk_present_image(VkImage image, VkFormat format, uint32_t width, uint32_t
     mk_obj *o = mk_obj_of((uint64_t)(uintptr_t)image); pthread_mutex_lock(&mk_mu); g_pres_layout = o ? o->gpu_layout : VK_IMAGE_LAYOUT_UNDEFINED; pthread_mutex_unlock(&mk_mu);
     g_presented++; return 0;
 }
+// [2.13] the presenter from the resting layout (vulkan_present.cpp): the layout the image is in when the presenter's buffer starts
+static int g_presented_rest; static VkImageLayout g_rest_seen;
+int dm_vk_present_image_rest(VkImage image, VkFormat format, uint32_t width, uint32_t height, VkImageLayout rest, const int32_t crop[4], int32_t interval) {
+    (void)format; (void)width; (void)height; (void)crop; (void)interval;
+    mk_obj *o = mk_obj_of((uint64_t)(uintptr_t)image); pthread_mutex_lock(&mk_mu); g_rest_seen = o ? o->gpu_layout : VK_IMAGE_LAYOUT_UNDEFINED; pthread_mutex_unlock(&mk_mu);
+    g_pres_layout = rest; g_presented_rest++; return 0;
+}
 
 static int g_checks, g_fails;
 #define CHECK(c) do { __atomic_add_fetch(&g_checks, 1, __ATOMIC_RELAXED); if (!(c)) { __atomic_add_fetch(&g_fails, 1, __ATOMIC_RELAXED); fprintf(stdout, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -162,6 +169,7 @@ static void setup(const char *submit_mode) {
     g_win.ntex = 2; g_win.tex[0] = (NVNtexture *)&g_tex[CTX_N + 1]; g_win.tex[1] = (NVNtexture *)&g_tex[CTX_N + 2]; g_win.interval = 1;
 }
 static void run_one(void) {
+    setenv("DM_VK_NATIVE_PRESENT_REST", "0", 1);   // [2.13] the 2.1 present (its own transition submit): the checks below
     setup(NULL);
     CHECK(etr_vkn_mode() == 1 && etr_vkn_frame_submit_level() == 1 && etr_vkn_pass_log_level() == 2);
     CHECK(i_begin != (void *)hle_begin && i_submit != (void *)hle_submit && i_evsig != (void *)hle_evsig);   // natives / alongside in place
@@ -190,11 +198,13 @@ static void run_one(void) {
     fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
 }
 static void run_each(void) {
+    setenv("DM_VK_NATIVE_PRESENT_REST", "0", 1);
     setup("0");
     for (int f = 0; f < 3; f++) { frame(f, 0); CHECK(g_submits_last == CTX_N + 1); }
     CHECK(h_submits == 0 && mk_val_errors == 0 && mk_errors == 0);
 }
 static void run_forced(void) {   // the signal never comes: the present forces the gate after DM_VK_NATIVE_GATE_MS (red)
+    setenv("DM_VK_NATIVE_PRESENT_REST", "0", 1);
     setup(NULL);
     frame(0, 0);
     const int slot = 1;
@@ -208,6 +218,77 @@ static void run_forced(void) {   // the signal never comes: the present forces t
     CHECK(mk_val_errors == 0 && mk_errors == 0);
 }
 
+// ---- [2.13] the present from the resting layout: no submit of ours; С4/1 had 3 a frame (head, gated tail, present) ----
+static void run_rest(void) {
+    setup(NULL);
+    for (int f = 0; f < 6; f++) {
+        frame(f, f >= 2);
+        CHECK(g_submits_last == (f >= 2 ? 2 : 1));   // the frame list (split at the gate only), nothing for the present
+    }
+    CHECK(g_presented == 0 && g_presented_rest == 6);
+    CHECK(g_pres_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && g_rest_seen == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);   // handed over in its resting layout
+    vkn_mtf_stats s; vkn_mtf_stats_get(&s);
+    CHECK(s.presents == 6 && s.presents_rest == 6 && s.submits_by[VKN_MTF_C_PRESENT_OWN] == 0 && s.submits_by[VKN_MTF_C_FLUSH] == 6 && s.submits_by[VKN_MTF_C_POKE] == 4);
+    CHECK(swait(&g_acq_sync, UINT64_MAX) != NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);   // the acquire sync: the serial of the frame's last item
+    etr_vkn_frame_census();
+    CHECK(mk_val_errors == 0 && mk_errors == 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+// ---- [2.13] fence marks: a CommandBufferFenceSync is done where it stands in the buffer, before the submit's fence ----
+static void marks_frame(sync_t *fs0, sync_t *fs7, int f) {   // fs0 fenced at the start of MAIN (outside a pass, as 0x329b06c), fs7 inside OPAQUE's pass
+    const int slot = f & 1;
+    for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][slot], UINT64_MAX); begin(cbuf(c, slot)); }
+    cbfence(cbuf(0, slot), fs0);
+    for (int c = 0; c < CTX_N; c++) record(c, f);
+    void *c7 = cbuf(7, slot); CHECK(etr_vkn_rec_inside_pass(etr_vkn_rec_cur(c7)) == 0); cbfence(c7, fs7);
+    for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, slot))); qfence(&g_slot_sync[c][slot]); }
+    qfence(&g_frame_sync[slot]); flush();
+}
+static void run_marks(void) {
+    setup(NULL);
+    frame(0, 0); frame(1, 0);
+    swait(&g_frame_sync[1], UINT64_MAX);
+    sync_t fs0 = {0}, fs7 = {0};
+    marks_frame(&fs0, &fs7, 2);
+    CHECK(fs0.fenced == 2 && fs0.fence > 0 && fs0.fence < (1ull << 62));
+    const uint64_t w0 = mk_fence_waits;
+    CHECK(!vkn_mtf_done(fs0.fence));                                   // the submit's fence is still pending (mk_fence_hold)
+    CHECK(swait(&fs0, 0) == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED);    // but the GPU passed the mark: done at once
+    CHECK(swait(&fs7, 0) == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED);    // the one fenced in a pass: marked at the buffer's end
+    CHECK(mk_fence_waits == w0);                                       // no fence was waited for
+    vkn_mtf_stats s; vkn_mtf_stats_get(&s); CHECK(s.marks == 2 && s.marks_full == 0);
+    // the GPU has not reached the marks yet (mk_event_hold) and the fence never signals (mk_fence_stuck): not done
+    mk_event_hold = 1;
+    sync_t a0 = {0}, a7 = {0};
+    marks_frame(&a0, &a7, 3);
+    mk_fence_stuck = 1;
+    CHECK(swait(&a0, 0) == NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED && swait(&a7, 1000000) == NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
+    mk_fence_stuck = 0; mk_event_hold = 0;
+    CHECK(swait(&a0, UINT64_MAX) == NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED);   // the fence bounds it
+    // the buffer begun again: its events are reset (the mock refuses a reset of an event in flight)
+    swait(&g_frame_sync[1], UINT64_MAX);
+    sync_t b0 = {0}, b7 = {0};
+    marks_frame(&b0, &b7, 4);
+    CHECK(swait(&b0, 0) == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED);
+    CHECK(swait(&fs0, 0) == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED);   // an old use of a buffer begun again: done
+    // a queue fence of the same sync clears its mark
+    qfence(&fs0); CHECK(fs0.fence == vkn_mtf_queued());
+    etr_vkn_frame_census();
+    CHECK(mk_val_errors == 0 && mk_errors == 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+static void run_marks0(void) {   // DM_VK_NATIVE_FENCEMARK=0: the 2.1 rule (done with the whole submit): the wait waits for the fence
+    setenv("DM_VK_NATIVE_FENCEMARK", "0", 1);
+    setup(NULL);
+    frame(0, 0); frame(1, 0); swait(&g_frame_sync[1], UINT64_MAX);
+    sync_t fs0 = {0}, fs7 = {0};
+    marks_frame(&fs0, &fs7, 2);
+    const uint64_t w0 = mk_fence_waits;
+    CHECK(swait(&fs0, UINT64_MAX) == NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED);
+    CHECK(mk_fence_waits == w0 + 1);
+    vkn_mtf_stats s; vkn_mtf_stats_get(&s); CHECK(s.marks == 0);
+    CHECK(mk_val_errors == 0 && mk_errors == 0);
+}
 static int child(void (*fn)(void), char *buf, size_t n) {
     int p[2]; if (pipe(p)) return -1;
     const pid_t pid = fork();
@@ -238,7 +319,12 @@ int main(void) {
     if (count(out, RED) != 3) printf("%s\n", out);
     CHECK(count(out, RED) == 3);   // nvnPrivate0 (fake main), FlushTexels unimplemented, [2.2] state: the fake main has no RB_GL_State (nothing patched)
     CHECK(run(run_each, "run_each", out, sizeof out) == 0); HAS("DM_VK_NATIVE_SUBMIT=0 (one vkQueueSubmit per buffer, as the game)");
-    CHECK(run(run_forced, "run_forced", out, sizeof out) == 0); HAS(RED "[vkn] mtf: the event wait of context 12");
+    CHECK(run(run_forced, "run_forced", out, sizeof out) == 0); HAS(RED "[vkn] mtf: the event wait of context 12"); HAS("(needed by the present)");
+    CHECK(run(run_rest, "run_rest", out, sizeof out) == 0); HAS("DM_VK_NATIVE_PRESENT_REST=1 (the presenter takes the image from its resting layout");   // [2.13]
+    HAS("vkQueueSubmit a frame by cause: QueueFlush 1.00, event signal (gated tail) 0.67"); HAS("presents from the resting layout 6"); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+    CHECK(run(run_marks, "run_marks", out, sizeof out) == 0); HAS("DM_VK_NATIVE_FENCEMARK=1 (CommandBufferFenceSync signals where it stands");
+    HAS("set at the fence 3, at the end of the buffer (fenced in a pass) 3"); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+    CHECK(run(run_marks0, "run_marks0", out, sizeof out) == 0); HAS("DM_VK_NATIVE_FENCEMARK=0 (at the end of its submit)");
     if (g_fails) { printf("etr_vkn_frame_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
     printf("etr_vkn_frame_test: %d checks passed\n", g_checks);
     return 0;

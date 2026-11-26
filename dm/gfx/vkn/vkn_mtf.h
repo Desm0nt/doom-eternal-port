@@ -38,6 +38,8 @@ typedef struct vkn_mtf_cfg {
     uint32_t nctx;        // contexts (vkn_mt_init's nctx)
     int submit;           // VKN_MTF_SUBMIT_ONE / _EACH
     uint32_t gate_ms;     // a gate needed by someone is forced open after this (0 = 50)
+    int present_rest;     // [2.13] 1 = the presenter takes the image in its resting layout (dm_vk_present_image_rest: its own barriers),
+                          // no transition submit of ours and no prologue entry back; 0 = the 2.1 way (falls back to it when the presenter lacks the entry)
 } vkn_mtf_cfg;
 // After vkn_mt_init. Vulkan objects are made at the first begin with a device. 0 = ok.
 int vkn_mtf_init(const vkn_mtf_cfg *cfg);
@@ -73,10 +75,27 @@ int vkn_mtf_prologue(vkn_mtf_pro_fn fn, void *arg);
 // Returns the item serial covering the present's own submission (the acquire sync of this image; 0 = failed / no presenter).
 uint64_t vkn_mtf_present(VkImage img, VkFormat fmt, uint32_t w, uint32_t h, uint32_t levels, uint32_t layers, VkImageLayout rest, const int32_t crop[4], int interval);
 
+// [2.13] Why a vkQueueSubmit happened (vkn_mtf_stats.submits_by / gate_forced_by): the engine's QueueFlush, the event signal that opened a
+// gate (the gated tail of the frame), a present (its pump of what was queued / its own transition buffer), a wait on a serial not
+// submitted yet, a begin of a buffer still listed, a full list / submit mode 0, the end of the tests.
+enum { VKN_MTF_C_FLUSH, VKN_MTF_C_POKE, VKN_MTF_C_PRESENT, VKN_MTF_C_PRESENT_OWN, VKN_MTF_C_WAIT, VKN_MTF_C_BEGIN, VKN_MTF_C_QUEUE, VKN_MTF_C_FINI, VKN_MTF_C_N };
+// [2.13] Fence marks: a VkEvent set by the GPU at a point of a recording (vkCmdSetEvent, ALL_COMMANDS: every command before it, in this and
+// earlier submissions, has finished), so a sync fenced in the middle of a buffer (NVN CommandBufferFenceSync) is "done" when the GPU passed
+// that point, not when the whole vkQueueSubmit carrying it finished. Up to VKN_MTF_MARKS a recording; the events are reset when their buffer is
+// begun again (after its last submission finished). Outside a render pass only (the caller ends / defers). vkn_mtf_mark: 0 = recorded,
+// *token set; -1 = none (no open buffer, all used, no device). vkn_mtf_mark_done: 1 = the GPU passed it (or the buffer was begun again since).
+enum { VKN_MTF_MARKS = 4 };
+int vkn_mtf_mark(uint32_t ctx, uint64_t *token);
+int vkn_mtf_mark_done(uint64_t token);
+// vkn_mtf_wait that is also done once the mark `token` is set (the gate sleeps check it, the fence wait goes in 0.25 ms slices); counted as one wait.
+int vkn_mtf_wait_mark(uint64_t serial, uint64_t timeout_ns, uint64_t token);
 typedef struct vkn_mtf_stats {
     uint64_t begins, ends, queued, flushes, submits, submit_bufs, early_flushes, ring_waits, ring_wait_ns, waits, wait_ns, wait_timeouts;
     uint64_t gates, gated_flushes, gate_opens_poke, gate_forced, prologues, prologue_cmds, presents, present_fail, begin_fail, submit_fail;
     uint64_t end_fail, queue_none, fence_timeouts, max_list;
+    uint64_t submits_by[VKN_MTF_C_N], gate_forced_by[VKN_MTF_C_N];   // [2.13]
+    uint64_t marks, marks_full, marks_done, presents_rest;            // [2.13] marks recorded / refused (all used) / found done by vkn_mtf_mark_done; presents from rest
+    uint64_t waits_by_mark;                                           // [2.13] waits that ended by the mark before the submit's fence
 } vkn_mtf_stats;
 void vkn_mtf_stats_get(vkn_mtf_stats *s);
 // Host tests: the order of the last submits (buffers per submit), and a way back to a fresh state.

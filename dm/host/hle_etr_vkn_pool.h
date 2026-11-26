@@ -32,4 +32,14 @@ void etr_vkn_pool_set_original(uint32_t (*orig)(uint64_t size, uint32_t align, i
 // [pool fix 25.11] The use (VKN_PU_*) of a pool type with these NVN pool flags; -1 = the engine keeps it (virtual, physical, shader
 // code). 0x12 readback, 0x24 / 0x14 signalled, 0x22 / 0xa2 stream (textures and render targets live in 0xa2), CPU_NO_ACCESS device.
 int etr_vkn_pool_use_of_flags(uint32_t nvn_flags);
+// [2.13] Engine memory for our draws (hle_etr_vkn_pool.c header): [cpu, cpu+n) -> (buffer, offset). Results: ETR_RES_OURS / _VIRT (bindable),
+// else the reason it is not (< 0). etr_vkn_pool_piece also gives the contiguous bytes at cpu (*len <= n: copies / fills go piece by piece);
+// etr_vkn_pool_resolve_any wants all n in one piece (_VSPLIT when not). etr_vkn_pool_known: 1 = engine memory the CPU may read (a pool of any
+// kind, a virtual range): the copy fallback of the draws. etr_vkn_pool_describe: one phrase for a red line. All lock-free, any thread.
+enum { ETR_RES_OURS = 0, ETR_RES_VIRT = 1, ETR_RES_NONE = -1, ETR_RES_WRAPPED = -2, ETR_RES_VUNMAPPED = -3, ETR_RES_VSPLIT = -4, ETR_RES_VPHYS = -5 };
+enum { ETR_RES_K_OURS, ETR_RES_K_VIRT, ETR_RES_K_NONE, ETR_RES_K_WRAPPED, ETR_RES_K_VUNMAPPED, ETR_RES_K_VSPLIT, ETR_RES_K_VPHYS, ETR_RES_KINDS };
+int etr_vkn_pool_resolve_any(const void *cpu, uint64_t n, VkBuffer *buf, uint64_t *off);
+int etr_vkn_pool_piece(const void *cpu, uint64_t n, VkBuffer *buf, uint64_t *off, uint64_t *len);
+int etr_vkn_pool_known(const void *cpu, uint64_t n);
+int etr_vkn_pool_describe(const void *cpu, char *buf, size_t n);
 #endif
