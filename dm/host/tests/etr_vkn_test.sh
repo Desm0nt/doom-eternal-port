@@ -49,7 +49,7 @@ for v in plain asan tsan; do
     if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $OPS -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
     grep -i warning $B/build_${t}_$v.txt | head -10
     ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
-    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; grep -E "^(native|barrier|verify)" $B/out_${t}_$v.txt | tr '
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; grep -E "^(native|barrier|verify|wide)" $B/out_${t}_$v.txt | tr '
 ' ';'; echo
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|failed|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
 done
@@ -104,6 +104,7 @@ done
 # with the translator's SPIR-V rewriters as they are. g++; plain, ASan + UBSan, TSan.
 cp "$WT"/dm/gfx/vulkan/engine/xbg_spirv_*.cpp "$WT"/dm/gfx/vulkan/engine/xbg_spirv_*.h "$WT"/dm/gfx/vulkan/engine/xbg_adreno_policy.h $B/src/dm/gfx/vulkan/engine/
 SPV="dm/host/hle_etr_vkn_spv.cpp dm/gfx/vulkan/engine/xbg_spirv_lone.cpp dm/gfx/vulkan/engine/xbg_spirv_warp.cpp dm/gfx/vulkan/engine/xbg_spirv_ldc.cpp dm/gfx/vulkan/engine/xbg_spirv_peep.cpp dm/gfx/vulkan/engine/xbg_spirv_quad.cpp dm/gfx/vulkan/engine/xbg_spirv_temps.cpp"
+SPV="$SPV dm/gfx/vulkan/engine/xbg_spirv_wide.cpp"   # [wide ballot 26.11]
 t=etr_vkn_spv_test
 for v in plain asan tsan; do
     f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
@@ -113,5 +114,24 @@ for v in plain asan tsan; do
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
 done
+# [wide ballot 26.11] etr_vkn_wide_test.cpp: the wide-ballot rewrite alone (CPU model at widths 8..128, the fixtures of tests/wide, and with
+# the extracted pack in work/wideballot/spv the 62 compute modules); the rewritten modules go through spirv-val when the Vulkan SDK's is there.
+t=etr_vkn_wide_test
+PACK="$WT/../work/wideballot/spv"; [ -d "$PACK" ] || PACK=""
+WOUT=$B/wide_out; rm -rf $WOUT; mkdir -p $WOUT
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if ! g++ -std=gnu++17 -D_GNU_SOURCE -g -O1 -Wall -Wextra -Wno-unused-parameter $f -no-pie -o $B/${t}_$v dm/host/tests/$t.cpp dm/gfx/vulkan/engine/xbg_spirv_wide.cpp -lpthread > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" ETR_WIDE_PACK="$PACK" WIDE_OUT=$WOUT $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^(model|fixtures|pack):" $B/out_${t}_$v.txt
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
+done
+VAL=${VULKAN_SDK_BIN:-/opt/VulkanSDK/1.4.363.1/Bin}/spirv-val.exe
+if [ -x $VAL ] && command -v wslpath > /dev/null; then
+    nv=0; nbad=0; for m in $WOUT/*.spv; do [ -f "$m" ] || continue; nv=$((nv + 1)); cp "$m" "$WT/../work/wide_val.spv" 2>/dev/null || continue
+        if ! $VAL --target-env vulkan1.1 "$(wslpath -w "$WT/../work/wide_val.spv")" > $B/val.txt 2>&1; then nbad=$((nbad + 1)); echo "spirv-val: $(basename $m) INVALID"; head -5 $B/val.txt; rc=1; fi; done
+    rm -f "$WT/../work/wide_val.spv"; echo "spirv-val (vulkan1.1): $nv rewritten modules, $nbad invalid"
+else echo "spirv-val: not found, skipped"; fi
 echo "etr_vkn_test rc $rc"
 exit $rc

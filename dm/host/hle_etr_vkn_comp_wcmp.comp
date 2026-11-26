@@ -1,0 +1,19 @@
+#version 450
+// [ETERNAL route B, wide ballot 26.11] DM_VK_NATIVE_WIDEBALLOT=2: one storage buffer of a dispatch after the wide module (a) and after its
+// lone-lane twin on a copy (b), compared as multisets of words: order-free sums of two mixes, xor, and (for the log) the positions that differ.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer A { uint a[]; };
+layout(set = 0, binding = 1, std430) readonly buffer B { uint b[]; };
+layout(set = 0, binding = 2, std430) buffer R { uint r[]; };   // 0/1 sum mix1 a/b, 2/3 sum mix2 a/b, 4/5 xor a/b, 6 positions differing
+layout(push_constant) uniform P { uint words; uint slot; };
+uint mix1(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x; }
+uint mix2(uint x) { x = (x ^ 61u) ^ (x >> 16); x *= 9u; x ^= x >> 4; x *= 0x27d4eb2du; x ^= x >> 15; return x + 0x9e3779b9u; }
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= words) return;
+    uint x = a[i], y = b[i], o = slot * 8u;
+    atomicAdd(r[o + 0u], mix1(x)); atomicAdd(r[o + 1u], mix1(y));
+    atomicAdd(r[o + 2u], mix2(x)); atomicAdd(r[o + 3u], mix2(y));
+    atomicXor(r[o + 4u], x); atomicXor(r[o + 5u], y);
+    if (x != y) atomicAdd(r[o + 6u], 1u);
+}

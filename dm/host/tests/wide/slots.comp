@@ -1,0 +1,15 @@
+#version 450
+// [wide ballot 26.11] Fixture: per-warp slots in shared memory (thread id >> 5) - the rewrite must refuse it.
+#extension GL_KHR_shader_subgroup_ballot : require
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 1) buffer L { uint list[]; } l;
+shared uint s[2];
+void main() {
+    bool pred = (gl_GlobalInvocationID.x % 3u) != 0u;
+    uint b = subgroupBallot(pred).x;
+    uint act = subgroupBallot(true).x;
+    bool first = (gl_SubgroupLtMask.x & act) == 0u;
+    if (first) s[gl_LocalInvocationID.x >> 5u] = uint(bitCount(b));
+    barrier();
+    l.list[gl_WorkGroupID.x * 2u + (gl_LocalInvocationID.x >> 5u)] = s[gl_LocalInvocationID.x >> 5u];
+}

@@ -17,6 +17,11 @@ extern "C" size_t etr_vkn_spv_compute_key(const uint32_t *w, size_t n, uint32_t 
 extern "C" size_t etr_vkn_spv_compute(const uint32_t *w, size_t n, uint32_t subgroup_size, uint32_t **out);
 extern "C" void etr_vkn_spv_test_cfg(uint32_t sg_size, uint32_t sg_stages, uint32_t sg_ops, int warp32, int lone_wide, int lighting_warp32, const char *keys, int cs, int tidy_on);
 extern "C" int etr_vkn_spv_cs_mode(void);
+// [wide ballot 26.11]
+extern "C" void etr_vkn_spv_test_wide(int wide, int wgwarp, uint32_t sg_min, uint32_t vendor);
+extern "C" size_t etr_vkn_spv_compute_twin(const uint32_t *w, size_t n, uint32_t subgroup_size, uint64_t key, uint32_t **out);
+extern "C" int etr_vkn_spv_wide_mode(void);
+#include "wide/fixtures.inc"
 // the doors of hle_etr_vkn_spv.cpp's init (not reached: the test decides the switches itself)
 extern "C" const vkn_dev *vkn_device(void) { return nullptr; }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(VkPhysicalDevice, VkPhysicalDeviceProperties2 *) {}
@@ -135,6 +140,55 @@ int main() {
     {
         int bad[2] = {0, 0};
         auto job = [&](int t) { for (int i = 0; i < 200; i++) { uint32_t *o = nullptr, a = 0; etr_vkn_spv_compute_key(wm.data(), wm.size(), 128, (i & 1) ? LIGHT : OTHER, &a, &o); if (a != ((i & 1) ? 4u : 1u)) bad[t]++; free(o); } };
+        std::thread t0(job, 0), t1(job, 1); t0.join(); t1.join();
+        CHECK(bad[0] == 0 && bad[1] == 0);
+    }
+    // 10. [wide ballot 26.11] DM_VK_NATIVE_WIDEBALLOT / DM_VK_NATIVE_WGWARP on the fixtures of dm/host/tests/wide (the translator's shape)
+    {
+        const Module ap(k_fix_append, k_fix_append + sizeof k_fix_append / 4), vt(k_fix_vote, k_fix_vote + sizeof k_fix_vote / 4),
+                     v32(k_fix_vote32, k_fix_vote32 + sizeof k_fix_vote32 / 4), sl(k_fix_slots, k_fix_slots + sizeof k_fix_slots / 4);
+        etr_vkn_spv_test_cfg(128, ALL_ST, ALL_OPS, 0, 1, 0, "", 1, 0);
+        CHECK(run(ap, 128, OTHER) == 1);                       // as pic29 (the test default): lone-lane
+        CHECK(etr_vkn_spv_wide_mode() == 0);
+        etr_vkn_spv_test_wide(1, 1, 64, 0x5143);               // Turnip on Adreno 750: 128 reported, 64 the smallest
+        CHECK(etr_vkn_spv_wide_mode() == 1);
+        CHECK(run(ap, 128, OTHER, &sgu) == 8); CHECK(sgu);      // wide: the subgroup operations stay
+        CHECK(run(ap, 64, OTHER) == 8);                        // the stock driver's 64
+        CHECK(run(ap, 16, OTHER) == 8);                        // Mali's 16: exact there too
+        CHECK(run(ap, 32, OTHER) == 0);                        // 32: the raw module is already exact
+        CHECK(run(sl, 128, OTHER) == 1);                       // per-warp slots: not wide, lone-lane as today
+        CHECK(run(vt, 128, OTHER) == 1);                       // a vote: lone-lane
+        CHECK(run(vt, 16, OTHER) == 1);                        // [wide ballot] a 16-lane subgroup: lone-lane, not raw (a Maxwell warp spans two)
+        CHECK(run(v32, 128, OTHER, &sgu) == 512); CHECK(sgu);   // a workgroup of 32: one subgroup holds it whole, kept raw
+        CHECK(run(v32, 128, LIGHT) == 512);
+        etr_vkn_spv_test_wide(1, 1, 16, 0x5143);               // ... not where a subgroup may be narrower than the workgroup
+        CHECK(run(v32, 128, OTHER) == 1);
+        etr_vkn_spv_test_wide(1, 1, 64, 0x13b5);               // ... nor on another vendor (the "one workgroup per wave" fact is Adreno's)
+        CHECK(run(v32, 128, OTHER) == 1);
+        etr_vkn_spv_test_wide(1, 0, 64, 0x5143);               // DM_VK_NATIVE_WGWARP=0
+        CHECK(run(v32, 128, OTHER) == 1);
+        etr_vkn_spv_test_cfg(128, ALL_ST, ALL_OPS, 0, 1, 1, "", 1, 0); etr_vkn_spv_test_wide(1, 1, 64, 0x5143);
+        CHECK(run(v32, 128, LIGHT) == 4);                      // DM_GFX_LIGHTING_WARP32=1 on its key: the exact warp32 form first (as pic29)
+        CHECK(run(v32, 128, OTHER) == 512);                    // other keys of 32 threads: kept raw
+        CHECK(run(ap, 128, LIGHT) == 8);                       // a wide-able module goes wide even under the opt-in (exact, cheaper)
+        etr_vkn_spv_test_cfg(128, ALL_ST, ALL_OPS, 0, 1, 0, "all", 1, 0); etr_vkn_spv_test_wide(1, 1, 64, 0x5143);
+        CHECK(run(ap, 128, OTHER) == 8); CHECK(run(sl, 128, OTHER) == 4); CHECK(run(v32, 128, OTHER) == 4);   // DM_GFX_WARP32_KEYS=all: warp32 for the rest
+        etr_vkn_spv_test_cfg(128, ALL_ST, ALL_OPS, 1, 1, 0, "", 1, 0); etr_vkn_spv_test_wide(1, 1, 64, 0x5143);
+        CHECK(run(ap, 128, OTHER) == 2);                       // DM_GFX_WARP32=1 wins (the module goes to warp32, as the old path)
+        etr_vkn_spv_test_cfg(128, ALL_ST & ~CS, ALL_OPS, 0, 1, 0, "", 1, 0); etr_vkn_spv_test_wide(1, 1, 64, 0x5143);
+        CHECK(run(ap, 128, OTHER) == 1);                       // compute without subgroup operations: lone-lane
+        etr_vkn_spv_test_cfg(128, ALL_ST, ALL_OPS, 0, 1, 0, "", 0, 0); etr_vkn_spv_test_wide(1, 1, 64, 0x5143);
+        CHECK(run(ap, 128, OTHER) == 0); CHECK(etr_vkn_spv_wide_mode() == 0);   // DM_VK_NATIVE_CSREWRITE=0: fast29, nothing of this
+        // =2: the twin is today's lone-lane form of the same module
+        etr_vkn_spv_test_cfg(128, ALL_ST, ALL_OPS, 0, 1, 0, "", 1, 0); etr_vkn_spv_test_wide(2, 1, 64, 0x5143);
+        CHECK(etr_vkn_spv_wide_mode() == 2); CHECK(run(ap, 128, OTHER) == 8);
+        { uint32_t *t = nullptr; const size_t k = etr_vkn_spv_compute_twin(ap.data(), ap.size(), 128, OTHER, &t); CHECK(k > 0 && t);
+          bool ops = true, caps = true; if (t) scan(t, k, &ops, &caps); CHECK(!ops); free(t); }
+        { uint32_t *t = nullptr; CHECK(etr_vkn_spv_compute_twin(pm.data(), pm.size(), 128, OTHER, &t) == 0 && !t); }
+        // two threads, wide
+        etr_vkn_spv_test_wide(1, 1, 64, 0x5143);
+        int bad[2] = {0, 0};
+        auto job = [&](int t) { for (int i = 0; i < 100; i++) { uint32_t *o = nullptr, a = 0; etr_vkn_spv_compute_key(ap.data(), ap.size(), 128, OTHER, &a, &o); if (a != 8u) bad[t]++; free(o); } };
         std::thread t0(job, 0), t1(job, 1); t0.join(); t1.join();
         CHECK(bad[0] == 0 && bad[1] == 0);
     }

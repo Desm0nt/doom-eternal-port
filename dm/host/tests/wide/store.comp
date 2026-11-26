@@ -1,0 +1,11 @@
+#version 450
+// [wide ballot 26.11] Fixture: the leader stores the warp's count to memory (a per-warp value) - the rewrite must refuse it.
+#extension GL_KHR_shader_subgroup_ballot : require
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 1) buffer L { uint list[]; } l;
+void main() {
+    bool pred = (gl_GlobalInvocationID.x % 3u) != 0u;
+    uint b = subgroupBallot(pred).x;
+    uint act = subgroupBallot(true).x;
+    if ((gl_SubgroupLtMask.x & act) == 0u) l.list[gl_GlobalInvocationID.x] = uint(bitCount(b));
+}

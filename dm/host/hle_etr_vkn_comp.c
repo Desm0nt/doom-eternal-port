@@ -65,6 +65,9 @@ void etr_vkn_fault_note(int what, uint64_t n) __attribute__((weak));
 void etr_vkn_fault_mark_written(vkn_img *im) __attribute__((weak));
 int etr_vkn_stale_sampled(const vkn_img *im, uint32_t id, int ctx, int compute) __attribute__((weak));   // [pic29] hle_etr_vkn_stale.c
 static __thread int t_comp_ctx = -1;   // [pic29] the context whose dispatch resolve() runs
+// [wide ballot 26.11] hle_etr_vkn_spv.cpp (weak: the package's own test links without it)
+size_t etr_vkn_spv_compute_twin(const uint32_t *w, size_t n, uint32_t subgroup_size, uint64_t key, uint32_t **out) __attribute__((weak));
+int etr_vkn_spv_wide_mode(void) __attribute__((weak));
 void etr_vkn_fault_dispatch(int ctx, uint64_t rid, uint64_t key, int indirect, uint32_t x, uint32_t y, uint32_t z) __attribute__((weak));
 
 enum { S_SUPPORT = 1, S_UNIFORM = 2, S_STORAGE = 3, S_C1 = 4, S_DRIVER0 = 5, S_DRIVER2 = 6, S_TEXTURE = 7, S_IMAGE = 8, S_TEX_UBO = 9, S_IMG_UBO = 10,
@@ -83,6 +86,7 @@ typedef struct etr_comp {
     VkShaderModule mod; VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe;
     vkn_block c1; uint32_t c1_bytes; uint8_t *c1_src;
     _Atomic uint64_t dispatches;
+    VkShaderModule mod2; VkPipeline pipe2; _Atomic uint64_t wv_n;   // [wide ballot 26.11] DM_VK_NATIVE_WIDEBALLOT=2: the lone-lane twin, verified dispatches
 } etr_comp;
 
 // ---------------------------------------------------------------- tables (lock-free reads)
@@ -92,9 +96,10 @@ static _Atomic uintptr_t g_pm_k[PM_N]; static etr_comp *_Atomic g_pm_v[PM_N]; st
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER, g_done_cv = PTHREAD_COND_INITIALIZER;
 static etr_comp *g_q[Q_N]; static uint32_t g_qh, g_qt; static int g_busy, g_on, g_mode;
 static _Atomic uint64_t c_progs, c_queued, c_qlost, c_notcs, c_ready, c_failed[W_N], c_wait, c_wait_ns, c_built_ns, c_pool_moved, c_spv_rw;
-enum { CS_RW_N = 9 };   // [pic29] modules by rewrite bit (etr_vkn_spv_compute_key's applied)
+enum { CS_RW_N = 10 };   // [pic29] modules by rewrite bit (etr_vkn_spv_compute_key's applied); [wide ballot 26.11] bit 3 wide, bit 9 workgroup = warp
 static _Atomic uint64_t c_cs_rw[CS_RW_N];
 uint64_t etr_vkn_comp_rw_stat(int bit) { return bit >= 0 && bit < CS_RW_N ? atomic_load(&c_cs_rw[bit]) : atomic_load(&c_spv_rw); }
+static _Atomic uint64_t c_wv_twins, c_wv_twin_fail;   // [wide ballot 26.11] twins built / refused (DM_VK_NATIVE_WIDEBALLOT=2)
 static _Atomic uint64_t c_fit, c_fit_progs, c_parked, c_unparked;   // [2.13] pool arrays fitted to the heap (and programs) / parked for the heaps, built again
 static int g_poolfit = 1;   // [2.13] DM_VK_NATIVE_POOLFIT
 static _Atomic uint64_t c_disp, c_disp_ind, c_disp_fail[ETR_CD_N], c_set_new, c_set_hit, c_set_gen, c_shadow, c_ph_tex, c_ph_img, c_ph_samp, c_zero_ubo, c_zero_ssbo,
@@ -323,9 +328,17 @@ static int build(etr_comp *e, uint8_t *bytes, size_t len) {
         atomic_fetch_add_explicit(&c_pool_moved, (uint64_t)m, RLX);
     }
     if (etr_vkn_spv_compute_key) {   // [pic29 26.11] the old path's compute chain (lone-lane on 128-lane subgroups was missing: tile / light lists)
+        const int verify_wide = etr_vkn_spv_wide_mode && etr_vkn_spv_compute_twin && etr_vkn_spv_wide_mode() == 2;   // [wide ballot 26.11]
+        uint32_t *orig = verify_wide ? malloc(nw * 4) : NULL; if (orig) memcpy(orig, w, nw * 4);
         uint32_t *o = NULL, a = 0; const size_t k = etr_vkn_spv_compute_key(w, nw, g_subgroup, e->key, &a, &o);
         if (k && o) { free(w); w = o; nw = k; atomic_fetch_add_explicit(&c_spv_rw, 1, RLX); }
         for (int b = 0; b < CS_RW_N; b++) if (a & (1u << b)) atomic_fetch_add_explicit(&c_cs_rw[b], 1, RLX);
+        if (orig && (a & 8)) {   // [wide ballot 26.11] the wide module's lone-lane twin for the GPU comparison (pipeline below, same layout)
+            uint32_t *t = NULL; const size_t tk = etr_vkn_spv_compute_twin(orig, h.spirv_bytes / 4, g_subgroup, e->key, &t);
+            if (tk && t) { e->mod2 = vkn_module_create(t, tk); free(t); }
+            if (!e->mod2) atomic_fetch_add_explicit(&c_wv_twin_fail, 1, RLX);
+        }
+        free(orig);
     } else if (etr_vkn_spv_compute) {
         uint32_t *o = NULL; const size_t k = etr_vkn_spv_compute(w, nw, g_subgroup, &o);
         if (k && o) { free(w); w = o; nw = k; atomic_fetch_add_explicit(&c_spv_rw, 1, RLX); }
@@ -352,6 +365,11 @@ static int build(etr_comp *e, uint8_t *bytes, size_t len) {
     VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = e->pl};
     ci.stage = (VkPipelineShaderStageCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = e->mod, .pName = "main"};
     if (vkCreateComputePipelines(d->dev, VK_NULL_HANDLE, 1, &ci, NULL, &e->pipe) || !e->pipe) return fail(e, W_PIPE);
+    if (e->mod2) {   // [wide ballot 26.11] the twin: its failure only costs the comparison
+        ci.stage.module = e->mod2;
+        if (vkCreateComputePipelines(d->dev, VK_NULL_HANDLE, 1, &ci, NULL, &e->pipe2) || !e->pipe2) { e->pipe2 = VK_NULL_HANDLE; atomic_fetch_add_explicit(&c_wv_twin_fail, 1, RLX); }
+        else atomic_fetch_add_explicit(&c_wv_twins, 1, RLX);
+    }
     for (int i = 0; i < e->nb; i++) if (e->b[i].source == S_TEX_UBO || e->b[i].source == S_IMG_UBO) { placeholder(); break; }
     return 0;
 }
@@ -673,13 +691,7 @@ static void key_of(const etr_comp *e, const resolved *rs, uint64_t *k1, uint64_t
     }
     *k1 = a | 1; *k2 = b;
 }
-static VkDescriptorSet set_for(cctx *c, const etr_comp *e, const resolved *rs) {
-    if (!c->sc) { c->sc = calloc(SC_N, sizeof *c->sc); if (!c->sc) return VK_NULL_HANDLE; }
-    uint64_t k1, k2; key_of(e, rs, &k1, &k2);
-    uint32_t i = (uint32_t)(k1 >> (64 - SC_BITS)), n = 0;
-    for (; n < SC_N && c->sc[i].k1; n++, i = (i + 1) & (SC_N - 1)) if (c->sc[i].k1 == k1 && c->sc[i].k2 == k2) { atomic_fetch_add_explicit(&c_set_hit, 1, RLX); return c->sc[i].set; }
-    if (c->nsc >= SC_N * 3 / 4) { new_generation(c); i = (uint32_t)(k1 >> (64 - SC_BITS)); }
-    const VkDescriptorSet s = set_alloc(c, e->dsl); if (!s) return VK_NULL_HANDLE;
+static void set_write(const etr_comp *e, const resolved *rs, VkDescriptorSet s) {   // [wide ballot 26.11] (was inside set_for)
     VkWriteDescriptorSet w[NB]; VkDescriptorBufferInfo bi[NB]; VkDescriptorImageInfo ii[NB]; uint32_t nw = 0;
     for (uint32_t j = 0, bj = 0; j < rs->nd; j++) {
         while (bj < e->nb && (e->b[bj].source == S_TEX_POOL || e->b[bj].source == S_SAMP_POOL)) bj++;
@@ -691,10 +703,161 @@ static VkDescriptorSet set_for(cctx *c, const etr_comp *e, const resolved *rs) {
         nw++;
     }
     vkUpdateDescriptorSets(vkn_device()->dev, nw, w, 0, NULL);
+}
+static VkDescriptorSet set_for(cctx *c, const etr_comp *e, const resolved *rs) {
+    if (!c->sc) { c->sc = calloc(SC_N, sizeof *c->sc); if (!c->sc) return VK_NULL_HANDLE; }
+    uint64_t k1, k2; key_of(e, rs, &k1, &k2);
+    uint32_t i = (uint32_t)(k1 >> (64 - SC_BITS)), n = 0;
+    for (; n < SC_N && c->sc[i].k1; n++, i = (i + 1) & (SC_N - 1)) if (c->sc[i].k1 == k1 && c->sc[i].k2 == k2) { atomic_fetch_add_explicit(&c_set_hit, 1, RLX); return c->sc[i].set; }
+    if (c->nsc >= SC_N * 3 / 4) { new_generation(c); i = (uint32_t)(k1 >> (64 - SC_BITS)); }
+    const VkDescriptorSet s = set_alloc(c, e->dsl); if (!s) return VK_NULL_HANDLE;
+    set_write(e, rs, s);
     for (; c->sc[i].k1; i = (i + 1) & (SC_N - 1)) {}
     c->sc[i] = (scache){k1, k2, s}; c->nsc++;
     atomic_fetch_add_explicit(&c_set_new, 1, RLX);
     return s;
+}
+
+// ---------------------------------------------------------------- [wide ballot 26.11] DM_VK_NATIVE_WIDEBALLOT=2: the wide module against its twin
+// A module the chain made wide (hle_etr_vkn_spv.cpp bit 8) also gets its lone-lane twin (today's exact form, same layout). On the first 8
+// dispatches of the module and then on every DM_VK_NATIVE_WIDEBALLOT_EVERY-th (64), before the real dispatch: every storage buffer the
+// dispatch binds is copied (after a full barrier), the twin runs with those copies in its set; then the wide module runs on the real buffers
+// (the game goes on with the wide result), they are copied out, and a small compare shader (hle_etr_vkn_comp_wcmp.comp) sums two mixes and the
+// xor of every word of both versions, order-free: the lists may legally hold their entries in another order, the multiset of words must be
+// the same. Three frames later (vkn_retire) the CPU reads the sums: equal / DIFFER (red line naming the bundle, the buffer and its size).
+// Not compared (counted): a dispatch with a storage image (the twin would write it too), more than 8 storage buffers or one over 4 MB, two
+// overlapping ranges of one buffer (copies would break the aliasing), an unaligned binding (a shadow), no ring memory.
+static const uint32_t k_wcmp_spv[] = {
+#include "hle_etr_vkn_comp_wcmp.inc"
+};
+enum { WV_MAXB = 8, WV_MAXW = 1u << 20 };
+typedef struct { uint64_t key; uint32_t n; uint32_t words[WV_MAXB]; vkn_block cp[WV_MAXB], real[WV_MAXB], res; VkBuffer src[WV_MAXB]; uint64_t soff[WV_MAXB]; } wv_job;
+static pthread_once_t g_wv_once = PTHREAD_ONCE_INIT;
+static VkShaderModule g_wv_mod; static VkDescriptorSetLayout g_wv_dsl; static VkPipelineLayout g_wv_pl; static VkPipeline g_wv_pipe;
+static int g_wv_every = 64;
+static _Atomic uint64_t c_wv_disp, c_wv_eq, c_wv_ne, c_wv_pos, c_wv_skip[6];   // skips: 0 image, 1 too many / big, 2 aliased, 3 shadow, 4 memory, 5 no compare pipeline
+static const char *const k_wv_skip[6] = {"storage image", "too many / too big", "aliased ranges", "shadow", "ring memory", "no compare pipeline"};
+static void wv_make(void) {
+    const vkn_dev *d = vkn_device(); if (!d) return;
+    const VkShaderModuleCreateInfo mi = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof k_wcmp_spv, .pCode = k_wcmp_spv};
+    VkDescriptorSetLayoutBinding lb[3]; for (uint32_t i = 0; i < 3; i++) lb[i] = (VkDescriptorSetLayoutBinding){i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL};
+    const VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 3, .pBindings = lb};
+    const VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 8};
+    if (vkCreateShaderModule(d->dev, &mi, NULL, &g_wv_mod) || vkCreateDescriptorSetLayout(d->dev, &li, NULL, &g_wv_dsl)) return;
+    const VkPipelineLayoutCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &g_wv_dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pr};
+    if (vkCreatePipelineLayout(d->dev, &pi, NULL, &g_wv_pl)) return;
+    VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = g_wv_pl};
+    ci.stage = (VkPipelineShaderStageCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = g_wv_mod, .pName = "main"};
+    if (vkCreateComputePipelines(d->dev, VK_NULL_HANDLE, 1, &ci, NULL, &g_wv_pipe)) g_wv_pipe = VK_NULL_HANDLE;
+}
+static void wv_free(wv_job *j) {
+    for (uint32_t i = 0; i < j->n; i++) { if (j->cp[i].buf) vkn_block_free(&j->cp[i]); if (j->real[i].buf) vkn_block_free(&j->real[i]); }
+    if (j->res.buf) vkn_block_free(&j->res);
+    free(j);
+}
+static _Atomic uint32_t g_wv_logged;
+static void wv_read(void *p) {   // three frames later: the GPU is done with the recording
+    wv_job *j = p; const volatile uint32_t *r = (const volatile uint32_t *)j->res.cpu; int bad = -1; uint64_t pos = 0;
+    for (uint32_t i = 0; i < j->n; i++) {
+        const volatile uint32_t *q = r + i * 8;
+        pos += q[6];
+        if ((q[0] != q[1] || q[2] != q[3] || q[4] != q[5]) && bad < 0) bad = (int)i;
+    }
+    atomic_fetch_add_explicit(&c_wv_pos, pos, RLX);
+    if (bad < 0) atomic_fetch_add_explicit(&c_wv_eq, 1, RLX);
+    else {
+        atomic_fetch_add_explicit(&c_wv_ne, 1, RLX);
+        if (atomic_fetch_add_explicit(&g_wv_logged, 1, RLX) < 16)
+            LOG(RED "[vkn] wide ballot verify (DM_VK_NATIVE_WIDEBALLOT=2): bundle %016llx: storage buffer %d of %u (%u words) holds OTHER words after the wide module "
+                "than after its lone-lane twin (multiset sums %08x / %08x, %08x / %08x, xor %08x / %08x; %u positions differ) - the wide rewrite is not exact for it: "
+                "DM_VK_NATIVE_WIDEBALLOT=0 to run without it", (unsigned long long)j->key, bad, j->n, j->words[bad], r[bad * 8 + 0], r[bad * 8 + 1], r[bad * 8 + 2], r[bad * 8 + 3],
+                r[bad * 8 + 4], r[bad * 8 + 5], r[bad * 8 + 6]);
+    }
+    wv_free(j);
+}
+static int wv_due(etr_comp *e) {
+    const uint64_t n = atomic_fetch_add_explicit(&e->wv_n, 1, RLX);
+    return n < 8 || (g_wv_every > 0 && n % (uint64_t)g_wv_every == 0);
+}
+static wv_job *wv_twin(VkCommandBuffer cb, cctx *c, etr_comp *e, const resolved *rs, VkDescriptorSet set, const uint32_t *dyn, uint32_t nd,
+                       uint32_t x, uint32_t y, uint32_t z, VkBuffer ibuf, uint64_t ioff) {
+    if (!wv_due(e)) return NULL;
+    pthread_once(&g_wv_once, wv_make);
+    int skip = -1; uint32_t sb[WV_MAXB], nsb = 0;
+    if (!g_wv_pipe) skip = 5;
+    else if (rs->nsh) skip = 3;
+    for (uint32_t i = 0; i < rs->nd && skip < 0; i++) {
+        const rdesc *d = &rs->d[i];
+        if (d->t == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) skip = 0;
+        else if (d->t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || d->t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
+            if (nsb >= WV_MAXB || d->range / 4 > WV_MAXW || d->range < 4) { skip = 1; break; }
+            sb[nsb++] = i;
+        }
+    }
+    for (uint32_t a = 0; a < nsb && skip < 0; a++) for (uint32_t b = a + 1; b < nsb && skip < 0; b++) {
+        const rdesc *p = &rs->d[sb[a]], *q = &rs->d[sb[b]];
+        const uint64_t po = p->dynamic ? p->dyn : p->off, qo = q->dynamic ? q->dyn : q->off;
+        if (p->buf == q->buf && po < qo + q->range && qo < po + p->range) skip = 2;
+    }
+    wv_job *j = skip < 0 ? calloc(1, sizeof *j) : NULL;
+    if (skip < 0 && !j) skip = 4;
+    if (j) {
+        j->key = e->key;
+        if (vkn_block_alloc(VKN_ARENA_RING, WV_MAXB * 8 * 4, 256, &j->res)) skip = 4;
+        else memset(j->res.cpu, 0, WV_MAXB * 8 * 4);
+        for (uint32_t i = 0; i < nsb && skip < 0; i++) {
+            const rdesc *d = &rs->d[sb[i]]; const uint64_t n = (d->range + 15) & ~15ull;
+            j->words[i] = (uint32_t)(d->range / 4); j->src[i] = d->buf; j->soff[i] = d->dynamic ? d->dyn : d->off;
+            if (vkn_block_alloc(VKN_ARENA_RING, n, (uint32_t)(g_ssbo_align > 256 ? g_ssbo_align : 256), &j->cp[i]) ||
+                vkn_block_alloc(VKN_ARENA_RING, n, (uint32_t)(g_ssbo_align > 256 ? g_ssbo_align : 256), &j->real[i])) { j->n = i + 1; skip = 4; break; }
+            j->n = i + 1;
+        }
+        if (skip >= 0) { wv_free(j); j = NULL; }
+    }
+    if (skip >= 0) { atomic_fetch_add_explicit(&c_wv_skip[skip], 1, RLX); return NULL; }
+    VkDescriptorSet s2 = set_alloc(c, e->dsl);
+    if (!s2) { atomic_fetch_add_explicit(&c_wv_skip[4], 1, RLX); wv_free(j); return NULL; }
+    // the copies (after everything before: the game's barrier names the compute stage, not ours)
+    const vkn_dep in = {VKN_S2_ALL_COMMANDS, VKN_S2_TRANSFER, VKN_A2_MEMORY_WRITE, VKN_A2_TRANSFER_READ | VKN_A2_TRANSFER_WRITE, 0}; vkn_cmd_dep(cb, &in);
+    for (uint32_t i = 0; i < j->n; i++) { const VkBufferCopy bc = {j->soff[i], j->cp[i].off, (uint64_t)j->words[i] * 4}; vkCmdCopyBuffer(cb, j->src[i], j->cp[i].buf, 1, &bc); }
+    const vkn_dep to_cs = {VKN_S2_TRANSFER, VKN_S2_COMPUTE, VKN_A2_TRANSFER_WRITE, VKN_A2_SHADER_READ | VKN_A2_SHADER_WRITE, 0}; vkn_cmd_dep(cb, &to_cs);
+    static __thread resolved r2;
+    memcpy(&r2, rs, sizeof r2);
+    for (uint32_t i = 0; i < j->n; i++) { rdesc *d = &r2.d[sb[i]]; d->buf = j->cp[i].buf; if (d->dynamic) { d->off = 0; d->dyn = (uint32_t)j->cp[i].off; } else d->off = j->cp[i].off; }
+    set_write(e, &r2, s2);
+    uint32_t dyn2[NB], nd2 = 0; for (uint32_t i = 0; i < r2.nd; i++) if (r2.d[i].dynamic) dyn2[nd2++] = r2.d[i].dyn;
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, e->pipe2);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, e->pl, 0, 1, &s2, nd2, dyn2);
+    if (ibuf) vkCmdDispatchIndirect(cb, ibuf, ioff); else vkCmdDispatch(cb, x, y, z);
+    const vkn_dep cs_cs = {VKN_S2_COMPUTE, VKN_S2_COMPUTE, VKN_A2_SHADER_READ | VKN_A2_SHADER_WRITE, VKN_A2_SHADER_READ | VKN_A2_SHADER_WRITE, 0}; vkn_cmd_dep(cb, &cs_cs);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, e->pipe);   // back to what the dispatch had bound (the heaps sets stay: same layout)
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, e->pl, 0, 1, &set, nd, dyn);
+    (void)c;
+    return j;
+}
+static void *g_wv_last;   // host tests: the result block of the last comparison (etr_vkn_comp_wv_last)
+void *etr_vkn_comp_wv_last(void);
+void *etr_vkn_comp_wv_last(void) { return g_wv_last; }
+static void wv_compare(VkCommandBuffer cb, cctx *c, wv_job *j) {
+    const vkn_dep out = {VKN_S2_COMPUTE, VKN_S2_TRANSFER, VKN_A2_SHADER_WRITE, VKN_A2_TRANSFER_READ, 0}; vkn_cmd_dep(cb, &out);
+    for (uint32_t i = 0; i < j->n; i++) { const VkBufferCopy bc = {j->soff[i], j->real[i].off, (uint64_t)j->words[i] * 4}; vkCmdCopyBuffer(cb, j->src[i], j->real[i].buf, 1, &bc); }
+    const vkn_dep to_cs = {VKN_S2_TRANSFER, VKN_S2_COMPUTE, VKN_A2_TRANSFER_WRITE, VKN_A2_SHADER_READ, 0}; vkn_cmd_dep(cb, &to_cs);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_wv_pipe);
+    for (uint32_t i = 0; i < j->n; i++) {
+        const VkDescriptorSet s = set_alloc(c, g_wv_dsl); if (!s) continue;
+        const VkDescriptorBufferInfo bi[3] = {{j->real[i].buf, j->real[i].off, (uint64_t)j->words[i] * 4}, {j->cp[i].buf, j->cp[i].off, (uint64_t)j->words[i] * 4}, {j->res.buf, j->res.off, WV_MAXB * 8 * 4}};
+        VkWriteDescriptorSet w[3]; memset(w, 0, sizeof w);
+        for (uint32_t k = 0; k < 3; k++) { w[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[k].dstSet = s; w[k].dstBinding = k; w[k].descriptorCount = 1; w[k].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[k].pBufferInfo = &bi[k]; }
+        vkUpdateDescriptorSets(vkn_device()->dev, 3, w, 0, NULL);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_wv_pl, 0, 1, &s, 0, NULL);
+        const uint32_t pc[2] = {j->words[i], i}; vkCmdPushConstants(cb, g_wv_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8, pc);
+        vkCmdDispatch(cb, (j->words[i] + 63) / 64, 1, 1);
+    }
+    const vkn_dep h = vkn_dep_host(); vkn_cmd_dep(cb, &h);
+    c->pipe = VK_NULL_HANDLE; c->pl = VK_NULL_HANDLE; c->set = VK_NULL_HANDLE; c->ndyn = 0; c->heaps = 0;   // another layout was bound: everything again
+    atomic_fetch_add_explicit(&c_wv_disp, 1, RLX);
+    g_wv_last = j->res.cpu;
+    vkn_retire(wv_read, j);
 }
 
 // ---------------------------------------------------------------- dispatch
@@ -753,9 +916,11 @@ int etr_vkn_comp_dispatch(VkCommandBuffer cb, int ctx, const etr_vkn_ops_ctx *st
         const VkDescriptorSet hs[2] = {vkn_heap_set(th), vkn_heap_set(sh)};
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, e->pl, 1, 2, hs, 0, NULL); c->heaps = 1;
     }
+    wv_job *wj = e->pipe2 ? wv_twin(cb, c, (etr_comp *)e, &rs, set, dyn, nd, x, y, z, ibuf, ioff) : NULL;   // [wide ballot 26.11] =2: the twin first, on copies
     vkn_mprof_dispatch((uint32_t)ctx, cb, e->key);   // [2.8] compute groups of the profiler
     if (ibuf) { vkCmdDispatchIndirect(cb, ibuf, ioff); atomic_fetch_add_explicit(&c_disp_ind, 1, RLX); }
     else vkCmdDispatch(cb, x, y, z);
+    if (wj) wv_compare(cb, c, wj);
     if (etr_vkn_fault_dispatch) etr_vkn_fault_dispatch(ctx, rid, e->key, ibuf != VK_NULL_HANDLE, x, y, z);   // [С4/1 fast28] the crumbs of a fault report
     atomic_fetch_add_explicit(&c_disp, 1, RLX); atomic_fetch_add_explicit((_Atomic uint64_t *)&e->dispatches, 1, RLX);
     if (rs.nsh) {   // shadows out (the written ones back), then free them after the frame
@@ -881,6 +1046,16 @@ void etr_vkn_comp_census(void) {
             (unsigned long long)lone, (unsigned long long)w32, (unsigned long long)opt, (unsigned long long)atomic_load(&c_cs_rw[4]), (unsigned long long)atomic_load(&c_cs_rw[5]),
             (unsigned long long)atomic_load(&c_cs_rw[6]), (unsigned long long)atomic_load(&c_cs_rw[7]), (unsigned long long)atomic_load(&c_cs_rw[8]), g_subgroup);
     }
+    {   // [wide ballot 26.11] the warp-aggregated append on the full subgroup; =2: the comparison with the lone-lane twin
+        const int wm = etr_vkn_spv_wide_mode ? etr_vkn_spv_wide_mode() : -1; char sk[200]; int o = 0; sk[0] = 0;
+        for (int i = 0; i < 6; i++) { const uint64_t v = atomic_load(&c_wv_skip[i]); if (v) o += snprintf(sk + o, sizeof sk - (size_t)o, "%s%s %llu", o ? ", " : "", k_wv_skip[i], (unsigned long long)v); if (o >= (int)sizeof sk) break; }
+        const uint64_t ne = atomic_load(&c_wv_ne);
+        LOG("%s[vkn] wide ballot [26.11] (DM_VK_NATIVE_WIDEBALLOT=%d): modules wide %llu, workgroup = warp kept raw %llu (DM_VK_NATIVE_WGWARP), lone-lane %llu; "
+            "verify: twins %llu (failed %llu), dispatches compared %llu: equal %llu, DIFFER %llu (word positions moved %llu); not compared: %s",
+            ne || (wm == 2 && atomic_load(&c_wv_twin_fail)) ? RED : "", wm, (unsigned long long)atomic_load(&c_cs_rw[3]), (unsigned long long)atomic_load(&c_cs_rw[9]),
+            (unsigned long long)atomic_load(&c_cs_rw[0]), (unsigned long long)atomic_load(&c_wv_twins), (unsigned long long)atomic_load(&c_wv_twin_fail),
+            (unsigned long long)atomic_load(&c_wv_disp), (unsigned long long)atomic_load(&c_wv_eq), (unsigned long long)ne, (unsigned long long)atomic_load(&c_wv_pos), o ? sk : "-");
+    }
     uint64_t df = 0, vf = 0; for (int i = 1; i < ETR_CD_N; i++) { df += atomic_load(&c_disp_fail[i]); vf += atomic_load(&c_verify_fail[i]); }
     LOG("%s[vkn] comp dispatches: recorded %llu (indirect %llu), dropped %llu (no program %llu, pending %llu, failed program %llu, UBO %llu, SSBO %llu, set %llu); verified (mode 2) %llu, would drop %llu "
         "(no program %llu, pending %llu, failed %llu, UBO %llu, SSBO %llu, set %llu); sets new %llu / reused %llu, generations %llu, set binds %llu, pipeline binds %llu; shadows %llu; "
@@ -910,7 +1085,9 @@ uint64_t etr_vkn_comp_stat(const char *n) {
         {"fail_set", &c_disp_fail[ETR_CD_SET]}, {"vfail_noprog", &c_verify_fail[ETR_CD_NOPROG]}, {"vfail_failed", &c_verify_fail[ETR_CD_FAILED]},
         {"bad_source", &c_failed[W_SOURCE]}, {"bad_pools", &c_failed[W_POOLS]}, {"bad_missing", &c_failed[W_MISSING]},
         {"fit", &c_fit}, {"fit_progs", &c_fit_progs}, {"parked", &c_parked}, {"unparked", &c_unparked},   // [2.13]
-        {"rec_reuse", &c_rec_reuse}, {"stale", &c_stale}, {"nopipe", &c_nopipe}};   // [С4/1 26.11]
+        {"rec_reuse", &c_rec_reuse}, {"stale", &c_stale}, {"nopipe", &c_nopipe},   // [С4/1 26.11]
+        {"wide", &c_cs_rw[3]}, {"wgwarp", &c_cs_rw[9]}, {"lone", &c_cs_rw[0]}, {"wv_twins", &c_wv_twins}, {"wv_twin_fail", &c_wv_twin_fail}, {"wv_disp", &c_wv_disp},   // [wide ballot 26.11]
+        {"wv_eq", &c_wv_eq}, {"wv_ne", &c_wv_ne}, {"wv_skip_img", &c_wv_skip[0]}, {"wv_skip_big", &c_wv_skip[1]}, {"wv_skip_alias", &c_wv_skip[2]}, {"wv_skip_shadow", &c_wv_skip[3]}};
     for (unsigned i = 0; i < sizeof t / sizeof *t; i++) if (!strcmp(t[i].n, n)) return atomic_load(t[i].c);
     return 0;
 }
@@ -918,6 +1095,7 @@ int etr_vkn_comp_install(int mode) {
     if (g_on) return 0;
     g_mode = mode;
     { const char *f = getenv("DM_VK_NATIVE_POOLFIT"); g_poolfit = !(f && *f && atoi(f) == 0); }   // [2.13]
+    { const char *f = getenv("DM_VK_NATIVE_WIDEBALLOT_EVERY"); if (f && *f) g_wv_every = atoi(f); }   // [wide ballot 26.11]
     const char *e = getenv("DM_GFX_UBO_SSBO_CAP"); if (e && *e) { const uint64_t v = strtoull(e, NULL, 0); if (v) g_ssbo_cap = v; }
     if (etr_vkn_alongside("nvnProgramSetShaders", (void *)w_pset, (void **)&o_pset)) { LOG(RED "[vkn] comp: the nvnProgramSetShaders wrapper could not be registered: no compute programs"); return -1; }
     pthread_t t;

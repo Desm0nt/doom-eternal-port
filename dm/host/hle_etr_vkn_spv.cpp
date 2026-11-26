@@ -5,6 +5,10 @@
 // (in the parent of the shader directory) and device facts:
 //   compute   [pic29 26.11] the old path's chain (compute_chain below: lone-lane for 32-lane warp idioms on a wider subgroup, the
 //             lighting / keys opt-in of the exact 32-lane rewrite, DM_GFX_WARP32, the tidy-ups); fast29 had only DM_GFX_WARP32 here;
+//             [wide ballot 26.11] before lone-lane: the warp-aggregated append on the FULL subgroup (xbg_spirv_wide.cpp,
+//             DM_VK_NATIVE_WIDEBALLOT 1; 2 = the same plus the lone-lane twin for the GPU comparison of hle_etr_vkn_comp.c; 0 = as pic29)
+//             and a workgroup of <= 32 threads that one subgroup holds whole kept raw (DM_VK_NATIVE_WGWARP 1: Switch warp = workgroup =
+//             our subgroup, exact; lone-lane breaks it - the light resolve 035b70bc3c9a5591 and three more);
 //   graphics  [2.3 26.11] lone-lane (subgroup idioms of 32-lane warps on a wider subgroup, a stage / operation the device lacks, every
 //             geometry shader with subgroup operations: DM_GFX_LONE_WIDE, DM_GFX_GSCULL_FIX & 1) -> early fragment tests for fragment
 //             shaders with stores (DM_GFX_EARLY_Z, default 1) -> position invariance (DM_GFX_INVARIANT, default 0) -> quad shuffles to
@@ -32,6 +36,7 @@
 #include "../gfx/vulkan/engine/xbg_spirv_quad.h"
 #include "../gfx/vulkan/engine/xbg_spirv_temps.h"
 #include "../gfx/vulkan/engine/xbg_spirv_warp.h"
+#include "../gfx/vulkan/engine/xbg_spirv_wide.h"
 
 #include "../gfx/vkn/vkn.h"
 extern "C" const char *dm_vk_shader_directory(void) __attribute__((weak));
@@ -44,6 +49,9 @@ struct cfg_t {
     // [pic29 26.11] the compute chain of the old path (DM_VK_NATIVE_CSREWRITE: 1 = as the translator, 0 = only warp32 as fast29);
     // DM_GFX_LIGHTING_WARP32=1 / DM_GFX_WARP32_KEYS: the exact 32-lane rewrite for the light resolve 035b70bc3c9a5591 / the listed keys
     int cs = 1; bool lighting_warp32 = false; std::string warp32_keys;
+    // [wide ballot 26.11] DM_VK_NATIVE_WIDEBALLOT (0 off, 1 on, 2 on + the lone-lane twin for the GPU comparison), DM_VK_NATIVE_WGWARP (1);
+    // the device's smallest subgroup (VkPhysicalDeviceSubgroupSizeControlProperties on Vulkan 1.3, else subgroupSize) and vendor
+    int wide = 1; bool wgwarp = true; uint32_t sg_min = 0, vendor = 0;
 };
 cfg_t g_cfg; std::mutex g_mu; std::atomic<bool> g_ready{false};
 bool marker(const std::string &base, const char *name, int *c) {
@@ -62,6 +70,13 @@ void init() {
         VkPhysicalDeviceProperties2 p2; memset(&p2, 0, sizeof p2); p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2; p2.pNext = &sg;
         vkGetPhysicalDeviceProperties2(d->phys, &p2);
         c.sg_size = sg.subgroupSize ? sg.subgroupSize : 32; c.sg_stages = sg.supportedStages; c.sg_ops = sg.supportedOperations;
+        c.vendor = d->props.vendorID; c.sg_min = c.sg_size;
+        if (d->props.apiVersion >= VK_API_VERSION_1_3) {   // [wide ballot] the smallest subgroup a dispatch may get (Turnip 64 of 128)
+            VkPhysicalDeviceSubgroupSizeControlProperties sc; memset(&sc, 0, sizeof sc); sc.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
+            VkPhysicalDeviceProperties2 q2; memset(&q2, 0, sizeof q2); q2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2; q2.pNext = &sc;
+            vkGetPhysicalDeviceProperties2(d->phys, &q2);
+            if (sc.minSubgroupSize && sc.minSubgroupSize <= c.sg_size) c.sg_min = sc.minSubgroupSize;
+        }
     }
     int m = 0; bool have;
     have = marker(base, "/gfx-quad-derivatives", &m); c.quad = xbg_adreno_rewrite_option(have, m, getenv("DM_GFX_QUAD_DERIVATIVES"), fault);
@@ -78,6 +93,8 @@ void init() {
     { const char *e = getenv("DM_VK_NATIVE_CSREWRITE"); c.cs = e && *e ? atoi(e) : 1; }
     { const char *e = getenv("DM_GFX_LIGHTING_WARP32"); c.lighting_warp32 = e && *e == '1'; }
     { const char *e = getenv("DM_GFX_WARP32_KEYS"); c.warp32_keys = e ? e : ""; }
+    { const char *e = getenv("DM_VK_NATIVE_WIDEBALLOT"); c.wide = e && *e ? atoi(e) : 1; }
+    { const char *e = getenv("DM_VK_NATIVE_WGWARP"); c.wgwarp = !(e && *e == '0'); }
     c.ready = d != nullptr;
     g_cfg = c;
 }
@@ -183,6 +200,11 @@ uint32_t tidy(std::vector<uint32_t> &words, const cfg_t &c) {
 // gives them the lone-lane form (DM_GFX_LONE_WIDE, default on) and, with DM_GFX_LIGHTING_WARP32=1 (the owner's env), the exact warp32
 // form to the light resolve 035b70bc3c9a5591 (and to DM_GFX_WARP32_KEYS). Bits: 1 lone-lane, 2 warp32 (DM_GFX_WARP32), 4 warp32 by the
 // lighting / keys opt-in, then the tidy bits.
+// [wide ballot 26.11] Before the opt-in and lone-lane: 8 = the warp-aggregated append on the full subgroup (xbg_spirv_wide.cpp; every width
+// but 32, where the raw module is already exact), 512 = a workgroup of <= 32 threads kept raw where one subgroup holds it whole (Qualcomm,
+// smallest subgroup >= the workgroup: the Switch warp IS the workgroup, so every warp operation on word 0 answers as on the Switch; lone-lane
+// would break its workgroup-wide list - 035b70bc3c9a5591 resolve32, 9bb3b53d90d2c70f, d00a449f72f27fb9, 61d8f66d7359d59b). With the wide
+// rewrite on, a subgroup narrower than 32 (Mali 16: a Maxwell warp is two subgroups there) gets lone-lane for the rest, not the raw module.
 uint32_t compute_chain(std::vector<uint32_t> &words, const cfg_t &c, uint64_t key, uint32_t sg) {
     uint32_t a = 0; std::vector<uint32_t> o;
     if (words.size() < 5) return 0;
@@ -196,13 +218,22 @@ uint32_t compute_chain(std::vector<uint32_t> &words, const cfg_t &c, uint64_t ke
     if (ops || groups) {
         char hex[17]; snprintf(hex, sizeof hex, "%016llx", (unsigned long long)key);
         const bool key_opt = !c.warp32_keys.empty() && (c.warp32_keys == "all" || c.warp32_keys.find(hex) != std::string::npos);
-        if ((c.lighting_warp32 || key_opt) && !c.warp32 && sg > 32 && (key_opt || key == 0x035b70bc3c9a5591ull) && native_ok) {
+        if (c.wide && sg != 32 && native_ok && !c.warp32) {   // [wide ballot 26.11] first: exact on any width and the cheapest (also before KEYS=all)
+            o.clear(); xbg_spirv_wide_stats ws;
+            if (xbg_spirv_wide_ballot(words.data(), words.size(), o, &ws) && !o.empty()) { words.swap(o); a |= 8; done = true; }
+        }
+        if (!done && (c.lighting_warp32 || key_opt) && !c.warp32 && sg > 32 && (key_opt || key == 0x035b70bc3c9a5591ull) && native_ok) {
             o.clear();
             if (xbg_spirv_warp32(words.data(), words.size(), sg, o) && !o.empty()) { words.swap(o); a |= 4; done = true; }
         }
+        if (!done && c.wgwarp && c.wide && sg > 32 && native_ok && !c.warp32 && c.vendor == 0x5143) {   // [wide ballot 26.11] workgroup = warp = subgroup
+            const uint32_t wg = xbg_spirv_workgroup_threads(words.data(), words.size());
+            if (wg && wg <= 32 && wg <= c.sg_min) { a |= 512; done = true; }
+        }
         if (!done) {
             const bool wide = c.lone_wide && sg > 32 && !c.warp32;
-            if (wide || !native_ok) { o.clear(); if (xbg_spirv_lone_lane(words.data(), words.size(), o) && !o.empty()) { words.swap(o); a |= 1; } }
+            const bool narrow = c.wide && sg < 32;   // [wide ballot 26.11] a Maxwell warp spans subgroups: lone-lane, not raw
+            if (wide || narrow || !native_ok) { o.clear(); if (xbg_spirv_lone_lane(words.data(), words.size(), o) && !o.empty()) { words.swap(o); a |= 1; } }
         }
     }
     if (!(a & 4) && c.warp32 && sg > 32) { o.clear(); if (xbg_spirv_warp32(words.data(), words.size(), sg, o) && !o.empty()) { words.swap(o); a |= 2; } }
@@ -223,12 +254,32 @@ extern "C" size_t etr_vkn_spv_compute_key(const uint32_t *w, size_t n, uint32_t 
     return words.size();
 }
 extern "C" int etr_vkn_spv_cs_mode(void) { return cfg().cs; }
+// [wide ballot 26.11] DM_VK_NATIVE_WIDEBALLOT as decided (0 / 1 / 2) and the twin of a module the chain made wide: the same chain with the wide
+// rewrite and the workgroup = warp rule off (today's lone-lane form), for the GPU comparison of DM_VK_NATIVE_WIDEBALLOT=2. 0 = no twin.
+extern "C" int etr_vkn_spv_wide_mode(void) { const cfg_t &c = cfg(); return c.cs ? c.wide : 0; }
+extern "C" size_t etr_vkn_spv_compute_twin(const uint32_t *w, size_t n, uint32_t subgroup_size, uint64_t key, uint32_t **out) {
+    *out = nullptr;
+    if (!w || n < 5) return 0;
+    cfg_t c = cfg(); c.wide = 0; c.wgwarp = false;
+    std::vector<uint32_t> words(w, w + n);
+    const uint32_t a = compute_chain(words, c, key, subgroup_size);
+    if (!a) return 0;
+    uint32_t *p = give(words); if (!p) return 0;
+    *out = p;
+    return words.size();
+}
 // host tests: the decided switches and device facts without a device (dm/host/tests/etr_vkn_spv_test.cpp)
 extern "C" void etr_vkn_spv_test_cfg(uint32_t sg_size, uint32_t sg_stages, uint32_t sg_ops, int warp32, int lone_wide, int lighting_warp32, const char *keys, int cs, int tidy_on) {
     std::lock_guard<std::mutex> l(g_mu);
     cfg_t c; c.sg_size = sg_size; c.sg_stages = sg_stages; c.sg_ops = sg_ops; c.warp32 = warp32 != 0; c.lone_wide = lone_wide != 0; c.lighting_warp32 = lighting_warp32 != 0;
     c.warp32_keys = keys ? keys : ""; c.cs = cs; c.nan = c.ldc_fold = c.fwd = tidy_on != 0; c.canon = c.f2i = tidy_on != 0; c.ready = true;
+    c.wide = 0; c.wgwarp = false; c.sg_min = sg_size;   // (the pic29 tests: the chain as pic29; etr_vkn_spv_test_wide turns the wide parts on)
     g_cfg = c; g_ready.store(true, std::memory_order_release);
+}
+// [wide ballot 26.11] host tests: DM_VK_NATIVE_WIDEBALLOT / DM_VK_NATIVE_WGWARP, the smallest subgroup and the vendor on top of etr_vkn_spv_test_cfg
+extern "C" void etr_vkn_spv_test_wide(int wide, int wgwarp, uint32_t sg_min, uint32_t vendor) {
+    std::lock_guard<std::mutex> l(g_mu);
+    g_cfg.wide = wide; g_cfg.wgwarp = wgwarp != 0; g_cfg.sg_min = sg_min; g_cfg.vendor = vendor;
 }
 
 extern "C" size_t etr_vkn_spv_compute(const uint32_t *w, size_t n, uint32_t subgroup_size, uint32_t **out) {
@@ -268,8 +319,9 @@ extern "C" size_t etr_vkn_spv_graphics(const uint32_t *w, size_t n, uint32_t sta
 // One line for the draw census: the switches as decided.
 extern "C" int etr_vkn_spv_report(char *b, size_t n) {
     const cfg_t &c = cfg();
-    return snprintf(b, n, "lone-wide %d (subgroup %u, stages %#x, ops %#x), early-z %d, invariant %d, quad %d, warp32 %d, NaN %d (sat %d), ldc fold %d, forward temps %d, ldc canon %d, f2i %d",
-                    int(c.lone_wide), c.sg_size, c.sg_stages, c.sg_ops, int(c.early_z), int(c.invariant), int(c.quad), int(c.warp32), int(c.nan), int(c.nan_sat), int(c.ldc_fold), int(c.fwd),
-                    int(c.canon), int(c.f2i));
+    return snprintf(b, n, "lone-wide %d (subgroup %u, smallest %u, stages %#x, ops %#x), early-z %d, invariant %d, quad %d, warp32 %d, NaN %d (sat %d), ldc fold %d, forward temps %d, "
+                    "ldc canon %d, f2i %d; compute: wide ballot %d (DM_VK_NATIVE_WIDEBALLOT), workgroup = warp kept raw %d (DM_VK_NATIVE_WGWARP)",
+                    int(c.lone_wide), c.sg_size, c.sg_min, c.sg_stages, c.sg_ops, int(c.early_z), int(c.invariant), int(c.quad), int(c.warp32), int(c.nan), int(c.nan_sat), int(c.ldc_fold), int(c.fwd),
+                    int(c.canon), int(c.f2i), c.wide, int(c.wgwarp));
 }
 #endif
