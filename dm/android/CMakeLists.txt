@@ -128,6 +128,7 @@ set(ANDROID_SRCS
   ${CMAKE_CURRENT_SOURCE_DIR}/stall_android.c
   ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_present.cpp
   ${HOST}/hle_etr_vkn_spv.cpp   # [ETERNAL route B 2.5] compute SPIR-V rewrites (C door into the translator's pure rewrite)
+  ${HOST}/hle_etr_vkn_sh_spv.cpp   # [ETERNAL route B 3.13] our exact patches over translated compute modules (DM_VK_NATIVE_SH)
   ${DM}/gfx/vulkan/engine/xbg_spirv_wide.cpp   # [ETERNAL route B, wide ballot 26.11] the warp-aggregated append on the full subgroup (route B only)
   ${CMAKE_CURRENT_SOURCE_DIR}/vk_driver.c
   ${CMAKE_CURRENT_SOURCE_DIR}/vk_tramp.S

@@ -189,6 +189,7 @@ done
 cp "$WT"/dm/gfx/vulkan/engine/xbg_spirv_*.cpp "$WT"/dm/gfx/vulkan/engine/xbg_spirv_*.h "$WT"/dm/gfx/vulkan/engine/xbg_adreno_policy.h $B/src/dm/gfx/vulkan/engine/
 SPV="dm/host/hle_etr_vkn_spv.cpp dm/gfx/vulkan/engine/xbg_spirv_lone.cpp dm/gfx/vulkan/engine/xbg_spirv_warp.cpp dm/gfx/vulkan/engine/xbg_spirv_ldc.cpp dm/gfx/vulkan/engine/xbg_spirv_peep.cpp dm/gfx/vulkan/engine/xbg_spirv_quad.cpp dm/gfx/vulkan/engine/xbg_spirv_temps.cpp"
 SPV="$SPV dm/gfx/vulkan/engine/xbg_spirv_wide.cpp"   # [wide ballot 26.11]
+SPV="$SPV dm/host/hle_etr_vkn_sh_spv.cpp"   # [3.13] our exact patches after the chain
 t=etr_vkn_spv_test
 for v in plain asan tsan; do
     f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
@@ -217,6 +218,26 @@ if [ -x $VAL ] && command -v wslpath > /dev/null; then
         if ! $VAL --target-env vulkan1.1 "$(wslpath -w "$WT/../work/wide_val.spv")" > $B/val.txt 2>&1; then nbad=$((nbad + 1)); echo "spirv-val: $(basename $m) INVALID"; head -5 $B/val.txt; rc=1; fi; done
     rm -f "$WT/../work/wide_val.spv"; echo "spirv-val (vulkan1.1): $nv rewritten modules, $nbad invalid"
 else echo "spirv-val: not found, skipped"; fi
+# [3.13 26.11] etr_vkn_sh_test.cpp: our exact patches over translated compute modules (hle_etr_vkn_sh_spv.cpp): the CPU model of the
+# identities, fixtures in the translator's shape (tests/sh, raw / warp32 / lone-lane / wide), with the extracted pack work/s3h/w32/all the
+# 62 subgroup compute modules in four forms; every rewritten module through spirv-val. Plain, ASan + UBSan, TSan.
+t=etr_vkn_sh_test
+SPACK="$WT/../work/s3h/w32/all"; [ -d "$SPACK" ] || SPACK=""
+SOUT=$B/sh_out; rm -rf $SOUT; mkdir -p $SOUT
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if ! g++ -std=gnu++17 -D_GNU_SOURCE -g -O1 -Wall -Wextra -Wno-unused-parameter -Wno-enum-compare $f -no-pie -o $B/${t}_$v dm/host/tests/$t.cpp dm/host/hle_etr_vkn_sh_spv.cpp dm/gfx/vulkan/engine/xbg_spirv_warp.cpp dm/gfx/vulkan/engine/xbg_spirv_lone.cpp dm/gfx/vulkan/engine/xbg_spirv_wide.cpp -lpthread > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | grep -v xbg_spirv_lone | head -10
+    pk="$SPACK"; [ $v != plain ] && pk=""   # (the pack once: plain)
+    ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" ETR_SH_PACK="$pk" SH_OUT=$SOUT $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^(model|pack)" $B/out_${t}_$v.txt
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
+done
+if [ -x $VAL ] && command -v wslpath > /dev/null; then
+    nv=0; nbad=0; for m in $SOUT/*.spv; do [ -f "$m" ] || continue; nv=$((nv + 1)); cp "$m" "$WT/../work/sh_val.spv" 2>/dev/null || continue
+        if ! $VAL --target-env vulkan1.1 "$(wslpath -w "$WT/../work/sh_val.spv")" > $B/val.txt 2>&1; then nbad=$((nbad + 1)); echo "spirv-val: $(basename $m) INVALID"; head -5 $B/val.txt; rc=1; fi; done
+    rm -f "$WT/../work/sh_val.spv"; echo "spirv-val (vulkan1.1, 3.13): $nv patched modules, $nbad invalid"
+else echo "spirv-val (3.13): not found, skipped"; fi
 # [3.7] etr_vkn_pc16_test.c: the block-8 -> push-constant rewrite alone (hle_etr_vkn_pc16.c): synthetic modules + the whole pack when
 # PACK (default work/shaders-live65k) exists. Plain, ASan + UBSan. spirv-val over the whole pack: SPIRV_VAL / SPIRV_TMP / SPIRV_TMP_WIN (the test's header).
 t=etr_vkn_pc16_test

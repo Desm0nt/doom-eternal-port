@@ -1,0 +1,24 @@
+#version 450
+// [ETERNAL route B, 3.13] Fixture of etr_vkn_sh_test.cpp: the SHFL.BFLY helper called with a K that is not a constant (read from a buffer):
+// raw it folds (idx = id ^ K for any K), after the warp32 rewrite it must stay ((id & 0x60) | ((id & 31) ^ K) = id ^ K only for K < 32).
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_basic : require
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) buffer P { int k; } p;
+layout(std430, set = 0, binding = 1) buffer O { uint out_[]; } o;
+int shfl_bfly(int a, int k, int cl) {
+    int clamp_ = cl & 31;
+    int seg = int(uint(cl) >> 8u) & 31;
+    int lane = int(gl_SubgroupInvocationID);
+    int minl = lane & seg;
+    int nseg = ~seg;
+    int maxl = (clamp_ & nseg) | minl;
+    int src = lane ^ k;
+    bool ok = uint(src) <= uint(maxl);
+    float r = subgroupShuffle(intBitsToFloat(a), uint(src));
+    return ok ? floatBitsToInt(r) : a;
+}
+void main() {
+    uint gi = gl_GlobalInvocationID.x;
+    o.out_[gi] = uint(shfl_bfly(int(gi), p.k, 31));
+}

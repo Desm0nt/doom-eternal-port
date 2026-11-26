@@ -1,0 +1,35 @@
+#version 450
+// [ETERNAL route B, 3.13] Fixture of etr_vkn_sh_test.cpp: the translator's SHFL.BFLY helper in its shape (Ryujinx HelperFunctionManager
+// ShuffleXor: registers in function variables, the helper a function with pointer parameters, K and the c-mask stored as constants at every
+// call), a butterfly OR of 5 steps, then the warp's lane 0 does the atomic (Maxwell's warp-aggregated OR) and every lane its own one.
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_basic : require
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) buffer W { uint word[]; } w;
+layout(std430, set = 0, binding = 1) buffer O { uint out_[]; } o;
+int shfl_bfly(int a, int k, int cl) {
+    int clamp_ = cl & 31;
+    int seg = int(uint(cl) >> 8u) & 31;
+    int lane = int(gl_SubgroupInvocationID);
+    int minl = lane & seg;
+    int nseg = ~seg;
+    int maxl = (clamp_ & nseg) | minl;
+    int src = lane ^ k;
+    bool ok = uint(src) <= uint(maxl);
+    float r = subgroupShuffle(intBitsToFloat(a), uint(src));
+    return ok ? floatBitsToInt(r) : a;
+}
+void main() {
+    uint gi = gl_GlobalInvocationID.x;
+    int bit = 1 << int(gi & 31u);
+    int v = bit;
+    v |= shfl_bfly(v, 1, 31);
+    v |= shfl_bfly(v, 2, 31);
+    v |= shfl_bfly(v, 4, 31);
+    v |= shfl_bfly(v, 8, 31);
+    v |= shfl_bfly(v, 16, 31);
+    uint tile = gi >> 6u;
+    if ((int(gl_SubgroupInvocationID) & 31) == 0) atomicOr(w.word[tile], uint(v));
+    atomicOr(w.word[tile + 1024u], uint(bit));
+    o.out_[gi] = uint(v);
+}
