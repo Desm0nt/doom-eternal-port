@@ -28,6 +28,7 @@ COMMON="$COMMON dm/gfx/vkn/vkn_astc.c"   # [2.12b] vkn_astc_sanitize (all-zero A
 COMMON="$COMMON dm/host/hle_etr_vkn_pace.c"   # [pace 26.11] the window pacing of n_acquire / n_present
 COMMON="$COMMON dm/host/hle_etr_vkn_view.c dm/host/hle_etr_vkn_fault.c dm/host/hle_etr_vkn_stale.c"   # [pic29] stale sampled images; [С4/1 fast28] storage views / shapes; faults, zero sink
 COMMON="$COMMON dm/host/hle_etr_vkn_tick.c"   # [owner 26.11] the game speed census of n_present
+COMMON="$COMMON dm/host/hle_etr_vkn_make.c dm/host/hle_etr_vkn_shlib.c"   # [3.1] creation by our functions (hle_etr_vkn.c installs it at =1); [3.2] the shader library
 rc=0
 for t in etr_vkn_test etr_vkn_pool_test etr_vkn_tex_test etr_vkn_frame_test etr_vkn_state_test etr_vkn_prof_test etr_vkn_draw_test etr_vkn_texfill_test; do   # [2.8] etr_vkn_prof_test, [2.3] etr_vkn_draw_test, [2.12] etr_vkn_texfill_test
 for v in plain asan tsan; do
@@ -42,7 +43,7 @@ done
 done
 # [2.5] etr_vkn_ops_test.c: package 2.5 (hle_etr_vkn_rec_ops.c, _comp.c, vkn_sync.c) on the mock's command journal + validator; it stubs the
 # entry table of hle_etr_vkn.c and the recorder of package 2.1 itself, so it links its own file list. Plain, ASan and TSan.
-OPS="dm/host/hle_etr_vkn_view.c dm/host/hle_etr_vkn_fault.c dm/host/hle_etr_vkn_rec_ops.c dm/host/hle_etr_vkn_comp.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_sync.c dm/gfx/vkn/vkn_pool.c dm/gfx/vkn/vkn_heap.c dm/gfx/vulkan/engine/xbg_shader_key.c dm/gfx/vkn/vkn_pool_st.c dm/gfx/vkn/vkn_mprof.c dm/gfx/vkn/vkn_mprof_dump.c"   # [2.8 / 2.11]
+OPS="dm/host/hle_etr_vkn_shlib.c dm/host/hle_etr_vkn_view.c dm/host/hle_etr_vkn_fault.c dm/host/hle_etr_vkn_rec_ops.c dm/host/hle_etr_vkn_comp.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_sync.c dm/gfx/vkn/vkn_pool.c dm/gfx/vkn/vkn_heap.c dm/gfx/vulkan/engine/xbg_shader_key.c dm/gfx/vkn/vkn_pool_st.c dm/gfx/vkn/vkn_mprof.c dm/gfx/vkn/vkn_mprof_dump.c"   # [2.8 / 2.11]
 t=etr_vkn_ops_test
 for v in plain asan tsan; do
     f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
@@ -76,6 +77,17 @@ for v in plain asan tsan; do
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^  (rate60|slow|eco30|period|unpaced)" $B/out_${t}_$v.txt
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
 done
+# [3.2 26.11] etr_vkn_shlib_unit_test.c: hle_etr_vkn_shlib.c alone (checks, cache, eviction, spv-override, off modes, 4 threads). The
+# comparison against the translator's loader over the whole pack is dm/host/tests/etr_vkn_shlib_test.sh (needs the pack; minutes).
+t=etr_vkn_shlib_unit_test
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_shlib.c -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "shlib \(3.2\): bundle requests" $B/out_${t}_$v.txt
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
+done
 # [owner 26.11: no frame cap] etr_vkn_tick_test.c: hle_etr_vkn_tick.c alone (the adaptive tick range, the game speed model and census on a
 # fake main image). Plain, ASan and TSan.
 t=etr_vkn_tick_test
@@ -99,6 +111,32 @@ for v in plain asan tsan; do
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; grep -E "^(rules|spv|bind|rpass|lost|stale):" $B/out_${t}_$v.txt | tr '
 ' ';'; echo
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|mock error|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
+done
+# [3.1 26.11] etr_vkn_make_test.c: hle_etr_vkn_make.c against the REAL HLE (gfx/nvn/hle_nvn.c linked in, its translator / page-watch calls
+# stubbed and counted): every creation entry byte for byte; runs of its own for DM_VK_NATIVE_CREATE=0 and a mask. Plain, ASan and TSan.
+cp "$WT"/dm/gfx/nvn/*.c "$WT"/dm/gfx/nvn/*.h "$WT"/dm/gfx/nvn/names.txt $B/src/dm/gfx/nvn/; cp "$WT"/dm/gfx/xtrace.h $B/src/dm/gfx/; cp "$WT"/dm/gfx/vulkan/engine/xbg_draw_plan.h $B/src/dm/gfx/vulkan/engine/
+{ echo "const char *nvn_names[523] = {"; tr -d '\015' < dm/gfx/nvn/names.txt | sed 's/.*/    "&",/'; echo "};"; echo "void *nvn_thunk[523];"; } > dm/host/tests/nvn_names_gen.inc
+t=etr_vkn_make_test
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if ! gcc $D $f -w -c dm/gfx/nvn/hle_nvn.c -o $B/hle_nvn_$v.o > $B/build_hle_nvn_$v.txt 2>&1; then echo "$t [$v]: hle_nvn.c BUILD FAILED"; head -20 $B/build_hle_nvn_$v.txt; rc=2; continue; fi
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_make.c dm/gfx/nvn/nvn_tex.c dm/gfx/tex/nvn_deswizzle.c $B/hle_nvn_$v.o -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    for a in "" off mask; do
+        ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v $a > $B/out_${t}_$v$a.txt 2>&1; r=$?
+        echo "$t [$v $a]: $(tail -1 $B/out_${t}_$v$a.txt) (exit $r)"
+        [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer|difference" $B/out_${t}_$v$a.txt | head -30; }
+    done
+    [ $v = plain ] && grep -E "^(install|pools|textures|WriteTexels|programs|buffers)" $B/out_${t}_plain.txt
+    # the chain at =1: the real entry table (hle_etr_vkn.c) -> an alongside wrapper -> our function (the HLE's not called); "off" = CREATE=0
+    c=etr_vkn_make_chain_test
+    if ! gcc $D $f -no-pie -o $B/${c}_$v dm/host/tests/$c.c dm/host/hle_etr_vkn.c dm/host/hle_etr_vkn_make.c dm/gfx/nvn/nvn_tex.c dm/gfx/tex/nvn_deswizzle.c $B/hle_nvn_$v.o -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${c}_$v.txt 2>&1; then echo "$c [$v]: BUILD FAILED"; head -40 $B/build_${c}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${c}_$v.txt | head -10
+    for a in "" off; do
+        ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${c}_$v $a > $B/out_${c}_$v$a.txt 2>&1; r=$?
+        echo "$c [$v $a]: $(tail -1 $B/out_${c}_$v$a.txt) (exit $r)"
+        [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${c}_$v$a.txt | head -30; }
+    done
 done
 # [pic29 26.11] etr_vkn_spv_test.cpp: the compute chain of hle_etr_vkn_spv.cpp (lone-lane / warp32 opt-ins / tidy-ups as the old path's loader)
 # with the translator's SPIR-V rewriters as they are. g++; plain, ASan + UBSan, TSan.

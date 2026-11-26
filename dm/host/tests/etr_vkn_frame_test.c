@@ -164,6 +164,7 @@ static void frame(int f, int gate) {
 }
 static void setup(const char *submit_mode) {
     setenv("DM_VK_NATIVE", "1", 1); setenv("DM_VK_NATIVE_POOL", "0", 1); setenv("DM_VK_NATIVE_TEXMEM_MB", "64", 1); setenv("DM_VK_NATIVE_PASSLOG", "2", 1);
+    setenv("DM_VK_NATIVE_CREATE", "0", 1);   // [3.1] this test's fake HLE makes textures from a tex_t, not a builder: package 3.1 has etr_vkn_make_test
     setenv("DM_VK_NATIVE_GATE_MS", "20", 1);
     if (submit_mode) setenv("DM_VK_NATIVE_SUBMIT", submit_mode, 1); else unsetenv("DM_VK_NATIVE_SUBMIT");
     fake_main();

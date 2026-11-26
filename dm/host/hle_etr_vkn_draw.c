@@ -86,6 +86,7 @@
 #include "hle_etr_vkn_rec_ops.h"
 #include "hle_etr_vkn_state.h"
 #include "hle_etr_vkn_draw.h"
+#include "hle_etr_vkn_shlib.h"   // [3.2]
 #include "hle_etr_vkn_vis.h"
 #include "hle_etr_vkn_pool.h"    // [2.13] engine memory for draws (virtual pools, imported physical pools)
 #include "hle_etr_vkn_view.h"    // [С4/1 fast28] storage views by the SPIR-V declaration, shapes
@@ -316,18 +317,7 @@ int etr_vkn_spv_fit_array(uint32_t **wp, size_t *np, uint32_t binding, uint32_t 
     free(w); *wp = o; *np = n + add;
     return 1;
 }
-static uint8_t *read_bundle(uint64_t key, size_t *len) {
-    const char *dir = dm_vk_shader_directory ? dm_vk_shader_directory() : NULL;
-    if (!dir) return NULL;
-    char path[1024]; snprintf(path, sizeof path, "%s/%016llx.xgs", dir, (unsigned long long)key);
-    FILE *f = fopen(path, "rb"); if (!f) return NULL;
-    fseek(f, 0, SEEK_END); const long n = ftell(f); rewind(f);
-    uint8_t *b = n >= 32 && n <= 16 * 1024 * 1024 ? malloc((size_t)n) : NULL;
-    if (b && fread(b, 1, (size_t)n, f) != (size_t)n) { free(b); b = NULL; }
-    fclose(f);
-    *len = (size_t)n;
-    return b;
-}
+static uint8_t *read_bundle(uint64_t key, size_t *len) { return etr_vkn_shlib_bundle(key, len); }   // [3.2] the shader library (hle_etr_vkn_shlib.c)
 static int is_dyn_ubo_src(uint32_t s) { return s == S_UNIFORM || s == S_DRIVER0; }
 static int is_dyn_ssbo_src(uint32_t s) { return s == S_UNIFORM || s == S_STORAGE || s == S_SSBO_UBO; }
 static int dyn_prio(const gprog *g, int i) {   // 0 first: the blocks the draws rebind (VS / FS slots 0, 1, 2, 8: the draw record, joints, 16 bytes)
@@ -344,7 +334,7 @@ static int gbuild(gprog *g) {
     uint32_t rfb[NBG]; uint8_t rff[NBG]; int nrf = 0;   // [С4/1 fast28] declared storage formats of every stage (bindings are disjoint across stages)
     for (int k = 0; k < g->nkeys && !rc; k++) {
         size_t len = 0; uint8_t *bytes = read_bundle(g->key[k], &len);
-        if (!bytes) { g->bad_key = g->key[k]; rc = gfail(g, GW_MISSING); break; }
+        if (!bytes) { g->bad_key = g->key[k]; rc = gfail(g, len ? GW_BADHDR : GW_MISSING); break; }   // [3.2] the library refuses a bad header itself (len > 0)
         xhdr h; memcpy(&h, bytes, sizeof h);
         const uint64_t off = sizeof h + (uint64_t)h.binding_count * 32 + (uint64_t)h.input_count * 4 + h.c1_bytes;
         if (h.magic != 0x31534758 || h.version != 1 || h.binding_count > 256 || h.input_count > 16 || h.c1_bytes > 65536 || h.spirv_bytes % 4 || h.spirv_bytes < 20 ||

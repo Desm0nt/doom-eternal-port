@@ -26,6 +26,7 @@
 #include "../gfx/vkn/vkn_heap.h"
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_tex.h"
+#include "hle_etr_vkn_shlib.h"   // [3.2]
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -224,15 +225,12 @@ typedef struct { uint32_t magic, version, stage, binding_count, input_count, c1_
 static void bundle_module(uint64_t key) {
     const char *dir = dm_vk_shader_directory ? dm_vk_shader_directory() : NULL;
     int state = 3; VkShaderModule m = VK_NULL_HANDLE; uint32_t words = 0, stage = 0; uint16_t inputs = 0;
-    char path[1024];
+    size_t blen = 0; uint8_t *b = dir ? etr_vkn_shlib_bundle(key, &blen) : NULL;   // [3.2] the shader library (hle_etr_vkn_shlib.c; off: the file as before)
     if (dir) {
-        snprintf(path, sizeof path, "%s/%016llx.xgs", dir, (unsigned long long)key);
-        FILE *f = fopen(path, "rb");
-        if (f) {
+        if (b || blen) {
             state = 4;
-            fseek(f, 0, SEEK_END); const long len = ftell(f); rewind(f);
-            uint8_t *b = len >= 32 && len <= 16 * 1024 * 1024 ? malloc((size_t)len) : NULL;
-            if (b && fread(b, 1, (size_t)len, f) == (size_t)len) {
+            const long len = (long)blen;
+            if (b) {
                 atomic_fetch_add_explicit(&c_mod_bytes_read, (uint64_t)len, RLX);
                 etr_xgs_header h; memcpy(&h, b, sizeof h);
                 const uint64_t off = sizeof h + (uint64_t)h.binding_count * 32 + (uint64_t)h.input_count * 4 + h.c1_bytes;
@@ -252,9 +250,9 @@ static void bundle_module(uint64_t key) {
                     }
                 } else atomic_fetch_add_explicit(&c_mod_badhdr, 1, RLX);
             }
-            free(b); fclose(f);
         }
     }
+    free(b);
     if (state == 1) atomic_fetch_add_explicit(&c_mod_ok, 1, RLX); else if (state == 2) atomic_fetch_add_explicit(&c_mod_over, 1, RLX);
     else if (state == 3) { atomic_fetch_add_explicit(&c_mod_missing, 1, RLX); if (g_missing_logged++ < 8) LOG("[vkn] create: no bundle %016llx.xgs%s (the translator skips its draws too)", (unsigned long long)key, dir ? "" : " (no pack directory)"); }
     pthread_mutex_lock(&g_sk_mu);
