@@ -253,6 +253,7 @@ static int mk_astc_bit(VkFormat f) {   // the mk_astc bit of an ASTC format, -1 
     if (f == VK_FORMAT_ASTC_4x4_UNORM_BLOCK || f == VK_FORMAT_ASTC_4x4_SRGB_BLOCK) return 0;
     if (f == VK_FORMAT_ASTC_5x5_UNORM_BLOCK || f == VK_FORMAT_ASTC_5x5_SRGB_BLOCK) return 1;
     if (f == VK_FORMAT_ASTC_6x6_UNORM_BLOCK || f == VK_FORMAT_ASTC_6x6_SRGB_BLOCK) return 2;
+    if (mk_fmt_astc(f)) return 3;   // [ETERNAL 2.12b] every other block size (5x4, 8x6, ...): bit 3, off by default (mk_astc = 7)
     return -1;
 }
 static int mk_fmt_rgb3(VkFormat f) {
@@ -1060,8 +1061,13 @@ static MK_U int mk_fmt_blk(VkFormat f, uint32_t *bw, uint32_t *bh) {
         case VK_FORMAT_R32G32B32A32_SFLOAT: case VK_FORMAT_R32G32B32A32_UINT: return 16;
         case VK_FORMAT_BC1_RGB_UNORM_BLOCK: case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: case VK_FORMAT_BC4_UNORM_BLOCK: *bw = *bh = 4; return 8;
         case VK_FORMAT_BC2_UNORM_BLOCK: case VK_FORMAT_BC3_UNORM_BLOCK: case VK_FORMAT_BC5_UNORM_BLOCK: case VK_FORMAT_BC7_UNORM_BLOCK: case VK_FORMAT_BC7_SRGB_BLOCK: case VK_FORMAT_ASTC_4x4_UNORM_BLOCK: *bw = *bh = 4; return 16;
-        default: return 0;
+        default: break;
     }
+    if (mk_fmt_astc(f)) {   // [ETERNAL 2.12b] every ASTC block size, UNORM and sRGB (the order of VkFormat = NVN's 0x79..)
+        static const uint8_t d[14][2] = {{4,4},{5,4},{5,5},{6,5},{6,6},{8,5},{8,6},{8,8},{10,5},{10,6},{10,8},{10,10},{12,10},{12,12}};
+        const int k = ((int)f - (int)VK_FORMAT_ASTC_4x4_UNORM_BLOCK) / 2; *bw = d[k][0]; *bh = d[k][1]; return 16;
+    }
+    return 0;
 }
 static MK_U uint64_t mk_img_sub(const mk_obj *im, uint32_t level, uint32_t layer, uint32_t *row, uint32_t *rows, uint32_t *slices) {
     uint32_t bw, bh; const int bpb = mk_fmt_blk(im->ici.format, &bw, &bh); uint64_t off = 0;

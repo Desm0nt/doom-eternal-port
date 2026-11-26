@@ -24,6 +24,7 @@ COMMON="$COMMON dm/host/hle_etr_vkn_prof.c dm/gfx/vkn/vkn_mprof.c dm/gfx/vkn/vkn
 COMMON="$COMMON dm/host/hle_etr_vkn_draw.c"   # [2.3] hle_etr_vkn.c calls package 2.3
 COMMON="$COMMON dm/host/hle_etr_vkn_vis.c dm/gfx/vkn/vkn_vis.c"   # [2.6] hle_etr_vkn.c calls package 2.6
 COMMON="$COMMON dm/host/hle_etr_vkn_texfill.c dm/gfx/tex/nvn_deswizzle.c dm/gfx/tex/nvn_bcdec.c"   # [2.12] hle_etr_vkn_tex.c calls the fill
+COMMON="$COMMON dm/gfx/vkn/vkn_astc.c"   # [2.12b] vkn_astc_sanitize (all-zero ASTC blocks)
 rc=0
 for t in etr_vkn_test etr_vkn_pool_test etr_vkn_tex_test etr_vkn_frame_test etr_vkn_state_test etr_vkn_prof_test etr_vkn_draw_test etr_vkn_texfill_test; do   # [2.8] etr_vkn_prof_test, [2.3] etr_vkn_draw_test, [2.12] etr_vkn_texfill_test
 for v in plain asan tsan; do
