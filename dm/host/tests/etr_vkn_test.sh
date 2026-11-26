@@ -61,7 +61,7 @@ for v in plain asan tsan; do
 done
 # [2.6] etr_vkn_vis_test.c: package 2.6 (hle_etr_vkn_vis.c, vkn_vis.c) on the mock's journal + validator; it stubs the recorder, the pass
 # layer's hook and the entry table itself, so it links its own file list. Plain, ASan and TSan.
-VIS="dm/host/hle_etr_vkn_vis.c dm/gfx/vkn/vkn_vis.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_pool.c dm/gfx/vkn/vkn_heap.c"
+VIS="dm/host/hle_etr_vkn_vis.c dm/gfx/vkn/vkn_vis.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_pool.c dm/gfx/vkn/vkn_heap.c dm/gfx/vkn/vkn_pso.c"   # [3.5b 26.11] vkn_pso_decode (the VIS=2 check names a bracket)
 t=etr_vkn_vis_test
 for v in plain asan tsan; do
     f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"

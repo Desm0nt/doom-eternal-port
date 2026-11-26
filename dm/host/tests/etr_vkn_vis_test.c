@@ -66,6 +66,8 @@ static int g_tag_names;
 void vkn_mprof_tag_names(const char *const names[8]) { g_tag_names += names && names[1] && names[4]; }
 static uint64_t g_presents;
 uint64_t etr_vkn_frame_presents(void) { return g_presents; }
+// [3.5b 26.11] the draw path's "draw being written" (a writer draw of program 0x1234, 3 indices)
+void etr_vkn_draw_cur(int ctx, uint64_t *key, int *kind, uint32_t *count, int *ind) { (void)ctx; *key = 0x1234; *kind = 1; *count = 3; *ind = 0; }
 int dm_vk_cond_render = 1;
 static int g_comp_reset;
 void etr_vkn_comp_new_recording(int ctx) { (void)ctx; g_comp_reset++; }
@@ -573,6 +575,41 @@ static void test_ab_a(void) {   // A/B needs "в": with "а" in effect the class
     rec_end_submit(r, NULL);
 }
 
+// [3.5b 26.11] VIS=2: the CPU check of each list entry (named violations) and a slot listed twice in one recording (the later decides)
+static void test_v2check(void) {
+    setenv("DM_VK_NATIVE_VIS", "2", 1);
+    setup(1, 1); install();
+    // brackets: 0 visible, 1 visible, 2 hidden, 3 = slot 1 again, hidden (supersedes 1), 4 visible but its writer "lost" (the GPU played
+    // without its flag: a violation the check must name), 5 visible
+    static const uint32_t samples[6] = {3, 2, 0, 0, 4, 1}, slots[6] = {0, 1, 2, 1, 4, 5};
+    for (int f = 0; f < 2; f++) {
+        etr_vkn_rec *r = rec_begin(5, 0);
+        g_nv = 0;
+        for (int b = 0; b < 6; b++) {
+            reset(5); g_vstamp[g_nv] = 0; int asked = 0;
+            vdraw(r, samples[b], &asked);
+            g_vvis[g_nv++] = samples[b] != 0 && b != 4;   // (bracket 4: the flag never lands)
+            report(5, A(SURF + slots[b] * 32));
+        }
+        memset((uint8_t *)vkn_vis_test_buf("list") + ((5 * VKN_MT_RING) * VKN_VIS_LIST_MAX + 6) * 16, 0, 16);
+        if (f) { const uint32_t *list = vkn_vis_test_buf("list"); const uint32_t base = (5 * VKN_MT_RING) * VKN_VIS_LIST_MAX;
+                 CHECK((list[(base + 1) * 4 + 3] & 2u) != 0 && (list[(base + 3) * 4 + 3] & 2u) == 0); }   // entry 1 superseded by entry 3
+        rec_end_submit(r, f ? v_gpu : NULL);
+    }
+    CHECK(etr_vkn_vis_stat("v_dup") >= 1);
+    const uint32_t *pred = vkn_vis_test_buf("pred");
+    CHECK(pred[1] == 0);   // the later bracket of slot 1 (hidden) decided
+    // the slot comes round again: the CPU check reads the entries of the second recording
+    etr_vkn_rec *r = rec_begin(5, 0);
+    CHECK_EQ(etr_vkn_vis_stat("vc_viol"), 1); CHECK(etr_vkn_vis_stat("vc_checked") >= 5); CHECK_EQ(etr_vkn_vis_stat("vc_viol_w"), 1);
+    CHECK_EQ(etr_vkn_vis_stat("vc_viol_prevvis"), 0);   // (the entry before it - slot 1 again - counted 0)
+    CHECK_EQ(etr_vkn_vis_stat("vc_viol_small"), 1);
+    rec_end_submit(r, NULL);
+    vkn_vis_cmp m; CHECK_EQ(vkn_vis_v_cmp(&m), 0); CHECK_EQ(m.violations, 1);   // the fold's own count agrees (the test plays it)
+    etr_vkn_vis_census();
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+}
+
 static int run_child(void (*fn)(void), const char *name) {
     fflush(stdout); fflush(stderr);
     const pid_t p = fork();
@@ -598,6 +635,7 @@ int main(void) {
     bad += run_child(test_ab, "A/B classes");
     bad += run_child(test_ab_a, "A/B under scheme a");
     bad += run_child(test_ab5, "A/B classes b / b unsorted");
+    bad += run_child(test_v2check, "VIS=2 CPU check, duplicate slots");   // [3.5b 26.11]
     printf("etr_vkn_vis_test: pure %d checks, %d failed; children failed %d -> %s\n", g_checks, g_fails, bad, g_fails || bad ? "FAILED" : "ok");
     return g_fails || bad ? 1 : 0;
 }

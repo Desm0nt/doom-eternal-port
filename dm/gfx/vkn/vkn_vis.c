@@ -229,8 +229,8 @@ void vkn_vis_fold_model(const uint32_t *slot, const uint32_t *stamp, const uint3
                         const uint32_t *flag, uint32_t ring_mask, uint32_t *pred, vkn_vis_cmp *st) {
     for (uint32_t i = 0; i < n; i++) {
         const uint32_t s = slot[i] % VKN_VIS_SLOTS, vis = !known[i] ? 1u : flag[stamp[i] & ring_mask] == stamp[i] ? 1u : 0u;
-        pred[s] = vis;
-        if (!st || !cnt || (measured && !measured[i])) continue;
+        if (!measured || !(measured[i] & 2u)) pred[s] = vis;   // [3.5b 26.11] (bit 1: superseded by a later entry of the slot)
+        if (!st || !cnt || (measured && !(measured[i] & 1u))) continue;
         const int c = cnt[i] != 0;
         if (!known[i]) st->unknown++;
         else if (c && vis) st->both_vis++;
@@ -387,6 +387,13 @@ int vkn_vis_v_list(vkn_vis_rec *v, uint32_t slot, uint32_t stamp, int known, int
     uint32_t *e = (uint32_t *)((uint8_t *)g.list.cpu + ((uint64_t)v->reg * REG_LIST + i) * 16);
     e[0] = slot % VKN_VIS_SLOTS; e[1] = stamp; e[2] = known ? 1u : 0u; e[3] = q >= 0;
     v->lq[i] = q;
+    return 0;
+}
+uint32_t vkn_vis_v_listed(const vkn_vis_rec *v) { return v ? v->lused : 0; }   // [3.5b 26.11]
+int vkn_vis_v_supersede(vkn_vis_rec *v, uint32_t entry) {
+    if (!v || !g.v_ok || entry < v->ldone || entry >= v->lused) return -1;   // (folded already: its fold ran before the later one's - the order holds)
+    uint32_t *e = (uint32_t *)((uint8_t *)g.list.cpu + ((uint64_t)v->reg * REG_LIST + entry) * 16);
+    e[3] |= 2u;
     return 0;
 }
 

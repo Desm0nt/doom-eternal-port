@@ -1220,6 +1220,17 @@ static void draw_dump(dctx *c, etr_vkn_rec *r, int i, const gprog *g, const etr_
 #undef DA
     LOG("%s", b);
 }
+// [3.5b 26.11] the draw being written on each context (hle_etr_vkn_vis.c names a VIS=2 violation by it): set right before
+// etr_vkn_vis_draw_begin, read on the same thread
+static struct { uint64_t key; int kind, ind; uint32_t count; } g_cur[CTX_N];
+void etr_vkn_draw_cur(int ctx, uint64_t *key, int *kind, uint32_t *count, int *indirect);
+void etr_vkn_draw_cur(int ctx, uint64_t *key, int *kind, uint32_t *count, int *indirect) {
+    if (ctx < 0 || ctx >= CTX_N) return;
+    *key = g_cur[ctx].key; *kind = g_cur[ctx].kind; *count = g_cur[ctx].count; *indirect = g_cur[ctx].ind;
+}
+static void cur_set(int i, const gprog *g, int wv, int count, uint64_t ind) {
+    g_cur[i].key = g->skey[4] ? g->skey[4] : g->skey[0]; g_cur[i].kind = wv ? 1 : g->mod[4] ? 2 : 0; g_cur[i].count = ind ? 0 : (uint32_t)count; g_cur[i].ind = ind != 0;
+}
 static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int prim, int itype, int count, uint64_t ib, uint64_t ind) {
     const uint8_t *ctx = ctx_ptr(i);
     if (!ctx) { drop(DR_NOREC); return; }
@@ -1339,6 +1350,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
                 if (q->has_pc) { atomic_fetch_add_explicit(&c_pc_push, 1, RLX); atomic_fetch_add_explicit(&c_pc_draws, 1, RLX); }
                 if (g->ring16) atomic_fetch_add_explicit(&c_pc_ring_draws, 1, RLX);
                 if (wv) { etr_vkn_vis_writer_done(r, 1); atomic_fetch_add_explicit(&c_w_var, 1, RLX); }
+                cur_set(i, g, wv, count, ind);
                 if (etr_vkn_vis_draw_begin(r)) atomic_fetch_add_explicit(&c_drop[DR_VIS], 1, RLX);   // (plain: never skips, nothing recorded)
                 if (ind) atomic_fetch_add_explicit(&c_draw_ind, 1, RLX);
                 if (etr_vkn_fault_draw) etr_vkn_fault_draw(i, c->rid, g->skey[4] ? g->skey[4] : g->skey[0], ind != 0, (uint32_t)count);
@@ -1404,6 +1416,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     }
     vkn_mprof_mark((uint32_t)i, VKN_MP_D_VBIB);
     // 5. visibility, the draw
+    cur_set(i, g, wv, count, ind);   // [3.5b 26.11]
     if (etr_vkn_vis_draw_begin(r)) { atomic_fetch_add_explicit(&c_drop[DR_VIS], 1, RLX); return; }
     vkn_mprof_mark((uint32_t)i, VKN_MP_D_VIS);
     if (ind) { vkCmdDrawIndexedIndirect(cb, abuf, aoff, 1, 20); atomic_fetch_add_explicit(&c_draw_ind, 1, RLX); }
