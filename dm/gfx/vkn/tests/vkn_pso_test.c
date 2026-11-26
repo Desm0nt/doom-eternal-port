@@ -262,6 +262,31 @@ static void test_table(void) {
     CHECK_EQ(st.entries, 2); CHECK_EQ(st.pipelines, 1); CHECK_EQ(st.failed, 1); CHECK_EQ(st.builds, 2); CHECK(st.hits >= 2);
 }
 
+// [3.3 26.11] the warm-up's doors: the cache loader (once, its bytes reach vkCreatePipelineCache), the build hook (after every build),
+// vkn_pso_ready, the builds-at-once peak
+static int g_loads, g_hooks; static vkn_pso_key g_hk; static VkPipeline g_hp;
+static size_t t_loader(void **data) {
+    g_loads++;
+    if (!data) return 0;
+    uint8_t *b = malloc(40); const uint32_t h[4] = {32, VK_PIPELINE_CACHE_HEADER_VERSION_ONE, 0x5143, 0}; memcpy(b, h, 16); memset(b + 16, 0, 16);
+    const uint64_t v = 0x1234; memcpy(b + 32, &v, 8); *data = b; return 40;
+}
+static void t_hook(const vkn_pso_key *k, const vkn_pso_src *src, VkPipeline p, uint64_t ns) { (void)src; (void)ns; g_hooks++; g_hk = *k; g_hp = p; }
+static void test_warm(void) {
+    vkn_pso_reset();
+    vkn_pso_set_cache_loader(t_loader); vkn_pso_set_build_hook(t_hook);
+    const int l0 = mk_pc_loaded;
+    vkn_pso_key k = key_of(vkn_pso_key_word(0x4000, 1, 3), 1); k.prog = 0x777;
+    const vkn_pso_src s = src_vf();
+    CHECK(!vkn_pso_ready(&k));
+    int built = 0; const VkPipeline p = vkn_pso_get(&k, &s, &built, NULL);
+    CHECK(p && built); CHECK_EQ(g_loads, 1); CHECK_EQ(mk_pc_loaded, l0 + 1);
+    CHECK_EQ(g_hooks, 1); CHECK(g_hp == p && !memcmp(&g_hk, &k, sizeof k)); CHECK(vkn_pso_ready(&k));
+    CHECK(vkn_pso_get(&k, &s, &built, NULL) == p && !built); CHECK_EQ(g_hooks, 1);   // a hit: no hook
+    CHECK(vkn_pso_cache() != VK_NULL_HANDLE); CHECK_EQ(g_loads, 1);                    // the loader once
+    uint32_t peak = 0; CHECK_EQ(vkn_pso_inflight(&peak), 0); CHECK(peak >= 1);
+    vkn_pso_set_cache_loader(NULL); vkn_pso_set_build_hook(NULL);
+}
 enum { TH = 8, TKEYS = 64, TROUNDS = 40 };
 static VkPipeline g_seen[TH][TKEYS];
 static void *worker(void *arg) {
@@ -284,6 +309,7 @@ static void test_threads(void) {
     for (int t = 0; t < TH; t++) pthread_join(th[t], NULL);
     CHECK_EQ(mk_created[MK_PIPE] - p0, TKEYS);   // never two builds of one key
     for (int j = 0; j < TKEYS; j++) for (int t = 1; t < TH; t++) CHECK(g_seen[t][j] == g_seen[0][j] && g_seen[0][j]);
+    { uint32_t peak = 0; CHECK_EQ(vkn_pso_inflight(&peak), 0); CHECK(peak >= 1 && peak <= TH); }   // [3.3 26.11]
     vkn_pso_stats st; vkn_pso_stats_get(&st);
     CHECK_EQ(st.builds, TKEYS); CHECK_EQ(st.lookups, (uint64_t)TH * TKEYS * TROUNDS);
     printf("threads: %d threads x %d keys x %d rounds: %llu lookups, %llu hits, %llu waits for a build in progress\n", TH, TKEYS, TROUNDS,
@@ -308,6 +334,7 @@ int main(void) {
     test_vtx();
     test_ci();
     test_table();
+    test_warm();   // [3.3 26.11]
     test_threads();
     CHECK_EQ(mk_errors, 0);
     if (g_fails) { printf("vkn_pso_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }

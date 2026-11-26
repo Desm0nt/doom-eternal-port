@@ -46,6 +46,9 @@
 #include "hle_etr_vkn_draw.h"  // [2.3] package 2.3 (DM_VK_NATIVE=1)
 #include "hle_etr_vkn_make.h"  // [3.1] package 3.1 (DM_VK_NATIVE=1)
 #include "hle_etr_vkn_shlib.h" // [3.2] package 3.2 (DM_VK_NATIVE=1)
+#include "hle_etr_vkn_warm.h"  // [3.3] package 3.3 (DM_VK_NATIVE=1)
+void etr_vkn_warm_install(void) __attribute__((weak));   // [3.3] (a link without hle_etr_vkn_warm.c: no warm-up)
+void etr_vkn_warm_census(void) __attribute__((weak));
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 static int g_mode;   // written once by etr_vkn_boot, before any other thread exists
@@ -214,6 +217,7 @@ static void *census_thread(void *arg) {
         if (g_mode == VKN_NATIVE && etr_vkn_sort_census) etr_vkn_sort_census();   // [3.6 / 3.8 26.11] the sort, the pass census
         if (g_mode == VKN_NATIVE) etr_vkn_make_census();   // [3.1] created N of N by our functions
         if (g_mode == VKN_NATIVE) etr_vkn_shlib_census();   // [3.2] the shader library
+        if (g_mode == VKN_NATIVE && etr_vkn_warm_census) etr_vkn_warm_census();   // [3.3] the warm-up: builds in a frame / by the warm-up, cache, list
         const uint32_t used = atomic_load(&g_used_resolved), unused = atomic_load(&g_unused_resolved);
         if (used + unused == last) continue;   // the loader resolves everything once at device init: a line when the picture changes
         last = used + unused;
@@ -256,6 +260,7 @@ void etr_vkn_after_load(void) {
     if (g_mode == VKN_NATIVE) etr_vkn_make_install();   // [3.1] hle_etr_vkn_make.c: creation by our functions (DM_VK_NATIVE_CREATE)
     LOG("[vkn] entry table: %d entries main calls (%d call sites in %d functions), %d names its loader resolves; native functions registered: none yet (package 1.2: skeleton)",
         N_ENT, ETR_VKN_SITES, ETR_VKN_FUNCS, ETR_VKN_RESOLVED);
+    if (g_mode == VKN_NATIVE && etr_vkn_warm_install) etr_vkn_warm_install();   // [3.3] hle_etr_vkn_warm.c: DM_VK_NATIVE_WARM / _SEED (after the draws' install)
     pthread_t t;
     if (!pthread_create(&t, NULL, census_thread, NULL)) pthread_detach(t);
 }

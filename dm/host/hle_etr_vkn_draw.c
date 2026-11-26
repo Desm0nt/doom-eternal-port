@@ -97,6 +97,7 @@
 #include "hle_etr_vkn_stack.h"   // [2.13] etr_vkn_caller (the first red line of a drop names the game's call site)
 #include "hle_etr_vkn_sort.h"    // [3.6 / 3.8 26.11] the sort of order-free draws, the pass census
 #include "hle_etr_vkn_pc16.h"    // [3.7] the 16 bytes per draw as push constants (the SPIR-V rewrite)
+#include "hle_etr_vkn_warm.h"    // [3.3] the warm-up: a program is ready, the doors its replay builds through (end of this file)
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -237,6 +238,7 @@ typedef struct gprog {
                                                                      //  pc_why: a stage's refusal (ETR_PC16_W_N: no device room); chains moved, selects
     vkn_block c1[5];
     _Atomic uint64_t draws;
+    uint32_t spv_words;                                              // [3.3 26.11] the SPIR-V words of its modules (the warm-up builds small ones first)
 } gprog;
 enum { PM_BITS = 14, PM_N = 1 << PM_BITS, Q_N = 4096 };
 static _Atomic uintptr_t g_pm_k[PM_N]; static gprog *_Atomic g_pm_v[PM_N];
@@ -484,7 +486,7 @@ static int gbuild(gprog *g) {
             if (k && o) { free(words[st]); words[st] = o; nw[st] = k; g->applied |= a; atomic_fetch_add_explicit(&c_spv_rw, 1, RLX); }
         }
         pc16_stage(g, st, &words[st], &nw[st]);   // [3.7] block 8 -> push constants (after the chain: its final form)
-        g->mod[st] = vkn_module_create(words[st], nw[st]);
+        g->mod[st] = vkn_module_create(words[st], nw[st]); g->spv_words += (uint32_t)nw[st];   // [3.3]
         if (!g->mod[st]) { rc = gfail(g, GW_MODULE); break; }
     }
     for (int st = 0; st < 5; st++) free(words[st]);
@@ -532,8 +534,10 @@ static void greset(gprog *g) {
     g->nb = 0; g->heaps = g->ndyn = g->stages = g->pool3d = g->fitted = 0; g->vs_inputs = 0; g->applied = 0; g->why = 0; g->bad_source = 0; g->bad_key = 0;
     g->pc_st = g->pc_left = g->pc_would = g->ring16 = 0; memset(g->pc_why, 0, sizeof g->pc_why); g->pc_moved = g->pc_sel = 0;   // [3.7]
     memset(g->dyn, 0, sizeof g->dyn); memset(g->skey, 0, sizeof g->skey);
+    g->spv_words = 0;   // [3.3]
 }
 static int heaps_exist(void) { return etr_vkn_tex_heap_any && etr_vkn_samp_heap_any && etr_vkn_tex_heap_any() && etr_vkn_samp_heap_any(); }
+void etr_vkn_warm_prog_ready(const void *gprog) __attribute__((weak));   // [3.3 26.11] hle_etr_vkn_warm.c (a link without it: no warm-up)
 static void gwork(gprog *g) {
     const uint64_t t0 = vkn_now_ns();
     const int r = gbuild(g);
@@ -554,6 +558,7 @@ static void gwork(gprog *g) {
         }
     }
     atomic_fetch_add_explicit(&c_build_ns, vkn_now_ns() - t0, RLX);
+    if (st == GP_READY && etr_vkn_warm_prog_ready) etr_vkn_warm_prog_ready(g);   // [3.3 26.11] before the publish: no draw builds a pipeline of it earlier
     atomic_store_explicit(&g->state, st, memory_order_release);
 }
 static void *gworker(void *arg) {
@@ -1595,4 +1600,15 @@ void etr_vkn_draw_install(const void *main_base, uint64_t main_size) {
         "graphics programs from the packs (our set layout: heaps at sets 0 / 1, the program at set 2); DM_VK_NATIVE_COST=%#x, DM_VK_NATIVE_POOL3D=%d, DM_VK_NATIVE_POOLFIT=%d, "
         "DM_VK_NATIVE_PC16=%d", bad ? RED : "", NNAT, g_cost, g_pool3d, g_poolfit, g_pc16);
 }
+// [3.3 26.11] the warm-up's doors (hle_etr_vkn_warm.h): a program etr_vkn_warm_prog_ready named (its gbuild is complete; the replay
+// builds with the same modules / layouts a draw of it hands to etr_vkn_state_draw), and its "в" writer layout (writer_layout above)
+int etr_vkn_draw_prog_parts(const void *gp, etr_vkn_draw_parts *o) {
+    const gprog *g = (const gprog *)gp;
+    memset(o, 0, sizeof *o);
+    if (!g || !g->pl || !g->mod[0]) return -1;
+    memcpy(o->skey, g->skey, sizeof o->skey); o->stages = g->stages; o->heaps = g->heaps; o->vs_inputs = g->vs_inputs;
+    memcpy(o->mod, g->mod, sizeof o->mod); o->layout = g->pl; o->spv_words = g->spv_words;
+    return 0;
+}
+VkPipelineLayout etr_vkn_draw_writer_layout(const void *gp, VkDescriptorSetLayout wdsl) { return gp ? writer_layout((gprog *)(uintptr_t)gp, wdsl) : VK_NULL_HANDLE; }
 #endif
