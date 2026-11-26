@@ -129,6 +129,9 @@ typedef struct vkn_mprof_stats {
     double last_canary_us, best_canary_us, last_gpu_ms;
 } vkn_mprof_stats;
 void vkn_mprof_stats_get(vkn_mprof_stats *s);
+// [pace 26.11] the GPU time (ms, top .. bottom of its buffers minus gaps: last_gpu_ms) of the newest completed frame and how many frames
+// completed so far (frames_gpu): the on-screen counter's GPU column (host/hle_etr_vkn_pace.c). 0 = the profiler is off / nothing yet.
+uint64_t vkn_mprof_gpu_last(double *ms);
 
 #ifdef __cplusplus
 }

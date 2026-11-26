@@ -29,3 +29,18 @@ static inline double nvn_pace_hz(double screen_hz, double floor_hz) {
     if (screen_hz <= 0 || floor_hz <= 0) return floor_hz;
     double k = (double)(long)(screen_hz / floor_hz + 0.02); return k >= 1 ? screen_hz / k : screen_hz;
 }
+
+// [ETERNAL route B, pace 26.11] The window's Switch semantics as pure steps, shared by the HLE (hle_nvn.c nvnQueuePresentTexture /
+// nvnWindowAcquireTexture, DM_VK_NATIVE=0) and our own driver (host/hle_etr_vkn_pace.c, DM_VK_NATIVE=1): a present only enqueues, its
+// display slot is the pacer's (nvn_pace), and its texture can be acquired again at slot + one period (avail[idx]; 0 = at once).
+// Returns the slot (ns, the caller's clock). pace / avail: win_t.pace / win_t.avail.
+static inline uint64_t nvn_pace_present(uint64_t *pace, uint64_t avail[4], int idx, uint64_t now, uint64_t period) {
+    nvn_pacer pc = {*pace};
+    const uint64_t slot = now + nvn_pace(&pc, now, period);
+    *pace = pc.target;
+    if (idx >= 0 && idx < 4) avail[idx] = period ? slot + period : 0;
+    return slot;
+}
+// The acquire of texture idx: when it may be handed out (0 = at once) and how long the caller has to wait from now (ns).
+static inline uint64_t nvn_pace_avail(const uint64_t avail[4], int idx) { return idx >= 0 && idx < 4 ? avail[idx] : 0; }
+static inline uint64_t nvn_pace_wait_ns(uint64_t at, uint64_t now) { return at > now ? at - now : 0; }

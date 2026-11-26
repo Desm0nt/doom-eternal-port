@@ -51,6 +51,13 @@ VkInstance instance;VkPhysicalDevice physical;VkDevice device;VkQueue queue;uint
 // vsync grid (anchored at a past frame's actual present time), half a vsync early so it cannot go out a vsync too soon. A frame that cannot make its slot
 // (now + GPU estimate + one vsync) moves the cadence to the first vsync it can make (a resync). Frames shown a vsync or more after their time count into
 // dm_present_late, the misses hle_nvn.c's adaptive tier (DM_PACE_ADAPT, which DM_FRAME_PACING=1 turns on when it is unset) steps 60 / 40 / 30 by.
+// [ETERNAL route B pace 26.11] Presented times of DM_VK_NATIVE=1's presents (dm_vk_present_image / _rest: route B presents on the game thread,
+// under render_mutex): the CPU time when vkQueuePresentKHR returned and, with DM_FRAME_PACING=1 (VK_GOOGLE_display_timing), the display's
+// actualPresentTime of the same present once the past timings report it (a few presents later). dm_vk_presented_pair reads a pair from one
+// source (host/hle_etr_vkn_pace.c -> hle_nvn.c dm_nvn_present_feed: dm_perf_present, perf.txt). Nothing fills it at DM_VK_NATIVE=0.
+namespace rbp{constexpr unsigned R=1024;struct ent{uint64_t n,id;double cpu,disp;};ent ring[R];struct idm{uint64_t id,n;};idm ids[R];uint64_t count=0,disp_n=0;bool on=false;
+void record(uint64_t id){timespec t;clock_gettime(CLOCK_MONOTONIC,&t);const uint64_t n=++count;ent &e=ring[n%R];e.n=n;e.id=id;e.cpu=double(t.tv_sec)+t.tv_nsec*1e-9;e.disp=0;if(id)ids[id%R]={id,n};}
+void note_disp(uint64_t id,uint64_t t){if(!id||!t)return;const idm m=ids[id%R];if(m.id!=id||!m.n)return;ent &e=ring[m.n%R];if(e.n==m.n&&e.id==id&&e.disp==0){e.disp=double(t)/1e9;++disp_n;}}}
 namespace pace{bool on=false;PFN_vkGetRefreshCycleDurationGOOGLE refresh_fn=nullptr;PFN_vkGetPastPresentationTimingGOOGLE past_fn=nullptr;
 uint64_t refresh=0,target=0,anchor=0,n=0,resyncs=0,slips=0,timed=0;uint32_t id=0;
 uint64_t mono(){timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return uint64_t(t.tv_sec)*1000000000ull+uint64_t(t.tv_nsec);}
@@ -61,7 +68,7 @@ uint64_t desired(VkSwapchainKHR sc,double period){   // 0: no time for this pres
     if(!refresh || n%120==0){VkRefreshCycleDurationGOOGLE rc{};const uint64_t was=refresh;if(refresh_fn(device,sc,&rc)==VK_SUCCESS && rc.refreshDuration>1000000)refresh=rc.refreshDuration;
         if(refresh && refresh!=was){__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","Frame pacing: display refresh %.3f ms",refresh/1e6);target=0;}}
     VkPastPresentationTimingGOOGLE pt[16];uint32_t np=16;
-    if(past_fn(device,sc,&np,pt)>=0)for(uint32_t i=0;i<np;i++){if(pt[i].actualPresentTime>anchor)anchor=pt[i].actualPresentTime;
+    if(past_fn(device,sc,&np,pt)>=0)for(uint32_t i=0;i<np;i++){if(pt[i].actualPresentTime>anchor)anchor=pt[i].actualPresentTime;rbp::note_disp(pt[i].presentID,pt[i].actualPresentTime);
         if(pt[i].desiredPresentTime && refresh && pt[i].actualPresentTime>pt[i].desiredPresentTime+refresh){++slips;dm_present_late.fetch_add(1,std::memory_order_relaxed);}}   // a vsync or more after its own time
     if(++n%600==0)__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","Frame pacing: %llu presents, %llu timed, %llu resyncs, %llu shown a vsync or more late (cumulative), refresh %.3f ms period %.2f ms",
         (unsigned long long)n,(unsigned long long)timed,(unsigned long long)resyncs,(unsigned long long)slips,refresh/1e6,period*1e3);
@@ -646,6 +653,7 @@ int present(void*,void*,VkImage source,VkFormat source_format,uint32_t width,uin
     VkPresentTimeGOOGLE ptm{};VkPresentTimesInfoGOOGLE pti{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE};   // [ETERNAL nx2a] DM_FRAME_PACING: the desired time of this present (0: none)
     if(pace::on){ptm.presentID=++pace::id;ptm.desiredPresentTime=pace::desired(swapchain,dm_present_period());pti.swapchainCount=1;pti.pTimes=&ptm;pti.pNext=pi.pNext;pi.pNext=&pti;}
     XTRACE_BEGIN("dm-queue-present");VkResult pr=vkQueuePresentKHR(queue,&pi);XTRACE_END();
+    if(rbp::on&&(pr==VK_SUCCESS||pr==VK_SUBOPTIMAL_KHR))rbp::record(pace::on?ptm.presentID:0);   // [ETERNAL route B pace 26.11] (DM_VK_NATIVE=1 only)
     // 呈现失败时先排空，拆除路径要求队列空闲。
     // Drain a failed present before teardown, which requires an idle queue.
     if(overlap){flight^=1;if(pr!=VK_SUCCESS && pr!=VK_SUBOPTIMAL_KHR && (r=vkQueueWaitIdle(queue)))return r;}
@@ -669,11 +677,16 @@ extern "C" PFN_vkVoidFunction dm_vk_instance_proc(const char *name){return insta
 extern "C" const char *dm_vk_shader_directory(void){return shader_path.empty()?nullptr:shader_path.c_str();}   // [ETERNAL route B 1.5] the packs' directory (host/hle_etr_vkn_create.c)
 // [ETERNAL route B 2.1] the presenter for DM_VK_NATIVE=1 (dm/gfx/vkn/vkn_mtf.c): the translator's callback, same contract (source in TRANSFER_SRC_OPTIMAL,
 // its work on the queue; synchronous; takes the queue lock itself)
-extern "C" int dm_vk_present_image(VkImage image,VkFormat format,uint32_t width,uint32_t height,const int32_t crop[4],int32_t interval){return present(nullptr,nullptr,image,format,width,height,crop,interval);}
+extern "C" int dm_vk_present_image(VkImage image,VkFormat format,uint32_t width,uint32_t height,const int32_t crop[4],int32_t interval){rbp::on=true;return present(nullptr,nullptr,image,format,width,height,crop,interval);}
 // [ETERNAL route B 2.13] the same with the source resting in `rest` (DM_VK_NATIVE_PRESENT_REST, dm/gfx/vkn/vkn_mtf.c): the present's command buffer moves it
 // to TRANSFER_SRC and back, its first barrier waits for everything submitted before (ALL_COMMANDS)
 extern "C" int dm_vk_present_image_rest(VkImage image,VkFormat format,uint32_t width,uint32_t height,VkImageLayout rest,const int32_t crop[4],int32_t interval){
-    present_src_rest=rest;const int r=present(nullptr,nullptr,image,format,width,height,crop,interval);present_src_rest=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;return r;}
+    rbp::on=true;present_src_rest=rest;const int r=present(nullptr,nullptr,image,format,width,height,crop,interval);present_src_rest=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;return r;}
+// [ETERNAL route B pace 26.11] the presented times (s) of route B's presents n and n-1 (1-based): 2 = both from the display (actualPresentTime),
+// 1 = both CPU times at vkQueuePresentKHR's return, 0 = not (yet) known. count: presents recorded so far; disp: of them with a display time.
+extern "C" int dm_vk_presented_pair(uint64_t n,double *a,double *b){std::lock_guard<std::mutex> l(render_mutex);*a=*b=0;if(n<2||n>rbp::count||rbp::count-n>=rbp::R-1)return 0;
+    const rbp::ent &x=rbp::ring[n%rbp::R],&y=rbp::ring[(n-1)%rbp::R];if(x.n!=n||y.n!=n-1)return 0;if(x.disp>0&&y.disp>0){*a=x.disp;*b=y.disp;return 2;}*a=x.cpu;*b=y.cpu;return 1;}
+extern "C" void dm_vk_presented_counts(uint64_t *count,uint64_t *disp){std::lock_guard<std::mutex> l(render_mutex);*count=rbp::count;*disp=rbp::disp_n;}
 extern "C" int dm_vk_handles(VkInstance *i,VkPhysicalDevice *p,VkDevice *d,VkQueue *q,uint32_t *f){if(!device)return 0;*i=instance;*p=physical;*d=device;*q=queue;*f=family;return 1;}
 extern "C" void dm_present_queue_lock(void){render_mutex.lock();}
 extern "C" void dm_present_queue_unlock(void){render_mutex.unlock();}

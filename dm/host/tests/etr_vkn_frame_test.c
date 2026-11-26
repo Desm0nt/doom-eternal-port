@@ -12,6 +12,9 @@
 //   each      DM_VK_NATIVE_SUBMIT=0: 13 + 1 submits a frame;
 //   other     a buffer that is not a context buffer: begin / end / submit go to the HLE (counted);
 //   cbfence   CommandBufferFenceSync: pending until the buffer is queued, then its serial; SyncWait on it waits for that submit.
+//   paced     [pace 26.11] 12 frames paced at 60 Hz on the real clock (hle_etr_vkn_pace.c with a real sleep), the END_FRAME event signalled
+//             by another thread 3 ms after the flush, the acquire before the begins / before the present in turn: no deadlock (alarm),
+//             no forced gate, every frame shown, ~16.7 ms a frame.
 // Build + run: dm/host/tests/etr_vkn_test.sh.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -25,6 +28,7 @@
 #include "../hle_etr_vkn.h"
 #include "../hle_etr_vkn_tex.h"
 #include "../hle_etr_vkn_rec.h"
+#include "../hle_etr_vkn_pace.h"   // [pace 26.11]
 #include "../../gfx/vkn/vkn_mtf.h"
 #include "../../gfx/vkn/vkn_rpass.h"
 
@@ -72,7 +76,8 @@ static void hle_qfence(NVNqueue *q, NVNsync *s, NVNsyncCondition c, int f) { (vo
 static NVNsyncWaitResult hle_wait(const NVNsync *s, uint64_t t) { (void)s; (void)t; h_wait++; return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED; }
 static uint8_t hle_tinit(void *t, const void *b) { memcpy(t, b, sizeof(tex_t)); ((tex_t *)t)->magic = 0x584554; return 1; }
 static void hle_tfini(void *t) { ((tex_t *)t)->magic = 0; }
-static void hle_evsig(NVNevent *e, NVNeventSignalMode m, uint32_t v) { ev_t *o = (ev_t *)e; if (m == NVN_EVENT_SIGNAL_MODE_ADD) *o->val += v; else *o->val = v; }
+static void hle_evsig(NVNevent *e, NVNeventSignalMode m, uint32_t v) {   // [pace 26.11] atomic: run_paced signals from another thread (the core reads it atomically)
+    ev_t *o = (ev_t *)e; if (m == NVN_EVENT_SIGNAL_MODE_ADD) __atomic_add_fetch(o->val, v, __ATOMIC_RELEASE); else __atomic_store_n(o->val, v, __ATOMIC_RELEASE); }
 static void hle_nop(void) {}
 static void *red_stub = (void *)0x1;
 // implementation pointers (what the game's thunks call through)
@@ -235,6 +240,52 @@ static void run_rest(void) {
     fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
 }
 // ---- [2.13] fence marks: a CommandBufferFenceSync is done where it stands in the buffer, before the submit's fence ----
+// ---- [pace 26.11] paced at 60 Hz on the real clock; the END_FRAME gate opened by another thread while the present waits for it ----
+static uint64_t rc_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
+static uint64_t rc_wait(win_t *o, uint64_t at, uint64_t now) {
+    (void)o; if (at <= now) return 0;
+    const struct timespec t = {(time_t)(at / 1000000000ull), (long)(at % 1000000000ull)};
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &t, NULL)) {}
+    return at - now;
+}
+static uint64_t rc_period(const win_t *o, int tick) { (void)o; (void)tick; return 16666667ull; }
+typedef struct { uint32_t v; } sigjob;
+static void *signaller(void *a) { const sigjob *j = a; usleep(3000); evsig(&g_event, j->v); return NULL; }
+static void frame_paced(int f, int acq_first) {
+    const int slot = f & 1;
+    int idx = acq_first ? acquire(&g_win, &g_acq_sync) : -1;
+    for (int c = 0; c < CTX_N; c++) { CHECK(swait(&g_slot_sync[c][slot], UINT64_MAX) != NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED); begin(cbuf(c, slot)); }
+    pthread_t t[3]; job j[3];
+    for (int i = 0; i < 3; i++) { j[i] = (job){i, f}; pthread_create(&t[i], NULL, worker, &j[i]); }
+    for (int i = 0; i < 3; i++) pthread_join(t[i], NULL);
+    waitev(cbuf(CTX_N - 1, slot), &g_event, ++g_event_n);
+    for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, slot))); qfence(&g_slot_sync[c][slot]); }
+    qfence(&g_frame_sync[slot]); flush();
+    pthread_t st; sigjob sj = {g_event_n}; pthread_create(&st, NULL, signaller, &sj);   // the upload job, on its own thread
+    if (!acq_first) idx = acquire(&g_win, &g_acq_sync);
+    present(&g_win, idx);
+    pthread_join(st, NULL);
+    if (f >= 1) CHECK(swait(&g_frame_sync[(f - 1) & 1], UINT64_MAX) != NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
+}
+static void run_paced(void) {
+    setup(NULL);
+    static const etr_vkn_pace_ops ops = {rc_now, rc_wait, rc_period};
+    etr_vkn_pace_test_ops(&ops);
+    CHECK(etr_vkn_pace_level() == 1);
+    alarm(20);   // a deadlock kills the child (exit 99)
+    const uint64_t t0 = rc_now();
+    for (int f = 0; f < 12; f++) frame_paced(f, f % 2);
+    const double ms = (rc_now() - t0) / 1e6;
+    alarm(0);
+    fprintf(stderr, "paced: 12 frames in %.1f ms\n", ms);
+    CHECK(ms >= 140.0 && ms < 3000.0);   // 2 textures: the first two acquires do not wait, then one a period
+    CHECK(g_presented_rest == 12);
+    vkn_mtf_stats s; vkn_mtf_stats_get(&s); CHECK(s.gate_forced == 0 && s.gate_opens_poke == 12 && s.presents == 12);
+    etr_vkn_pace_stats ps; etr_vkn_pace_stats_get(&ps); CHECK(ps.paced == 12 && ps.acquires == 12 && ps.sleeps >= 9 && ps.clamps == 0);
+    etr_vkn_frame_census();
+    CHECK(mk_val_errors == 0 && mk_errors == 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
 static void marks_frame(sync_t *fs0, sync_t *fs7, int f) {   // fs0 fenced at the start of MAIN (outside a pass, as 0x329b06c), fs7 inside OPAQUE's pass
     const int slot = f & 1;
     for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][slot], UINT64_MAX); begin(cbuf(c, slot)); }
@@ -325,6 +376,8 @@ int main(void) {
     CHECK(run(run_marks, "run_marks", out, sizeof out) == 0); HAS("DM_VK_NATIVE_FENCEMARK=1 (CommandBufferFenceSync signals where it stands");
     HAS("set at the fence 3, at the end of the buffer (fenced in a pass) 3"); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     CHECK(run(run_marks0, "run_marks0", out, sizeof out) == 0); HAS("DM_VK_NATIVE_FENCEMARK=0 (at the end of its submit)");
+    CHECK(run(run_paced, "run_paced", out, sizeof out) == 0); HAS("[vkn] pace: DM_VK_NATIVE_PACE=1"); HAS("[vkn] pace/10s: presents 12"); HAS("paced: 12 frames in ");   // [pace 26.11]
+    CHECK(strstr(out, "VAL 0 MK 0") != NULL); { const char *p_ = strstr(out, "paced: 12 frames in "); if (p_) printf("  %.30s\n", p_); }
     if (g_fails) { printf("etr_vkn_frame_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
     printf("etr_vkn_frame_test: %d checks passed\n", g_checks);
     return 0;

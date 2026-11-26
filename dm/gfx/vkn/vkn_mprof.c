@@ -569,6 +569,12 @@ void vkn_mprof_census(void) {
     for (uint32_t i = 0; i < g.nctx; i++) { p_recs[i] = atomic_load(&c_recs[i]); p_rec_ns[i] = atomic_load(&c_rec_ns[i]); }
     if (g.level >= 1) atomic_store_explicit(&g.canary_want, 1, RLX);   // one canary a window
 }
+uint64_t vkn_mprof_gpu_last(double *ms) {   // [pace 26.11]
+    const uint64_t n = atomic_load(&c_frames_gpu); *ms = -1.0;
+    if (!vkn_mprof_on || !n) return 0;
+    pthread_mutex_lock(&g.mu); *ms = g.last_gpu_ms; pthread_mutex_unlock(&g.mu);
+    return n;
+}
 void vkn_mprof_stats_get(vkn_mprof_stats *s) {
     memset(s, 0, sizeof *s);
     for (uint32_t i = 0; i < VKN_MP_CTX; i++) s->recs += atomic_load(&c_recs[i]);

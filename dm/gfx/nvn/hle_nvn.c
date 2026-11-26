@@ -1631,12 +1631,13 @@ extern uint64_t g_t0_ns;   // 宿主进程起点（main.c；UIMSG 时间戳同�
 static _Atomic uint64_t g_last_present_job;   // [ETERNAL] translation job of the latest present (DM_NVN_AHEAD)
 static _Atomic uint64_t g_prev_present_job;   // [ETERNAL cmp16] translation job of the present before the latest (DM_NVN_AHEAD=4)
 // [ETERNAL nx2b] DM_CTL helpers (dm_ctl_get / dm_ctl_gen / ctl_getenv): declared with the sync section above ([ETERNAL cmp16] moved, nvnSyncWait uses them)
-NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsync *s, int *idx) {
-    win_t *o = (win_t *)w;
-    *idx = o->ntex ? o->next++ % o->ntex : 0;
-    // 垂直同步阻塞在这里（真机 NVN：交换链里的贴图都在等显示时，等下一张被释放），不在出图里——游戏常持锁调出图
-    // Vsync blocks here (real-device NVN: when all textures in the swapchain are waiting for display, wait for the next one to be released), not in present -- the game often calls present while holding a lock
-    uint64_t at = *idx < 4 ? o->avail[*idx] : 0, now = dm_detclock_enabled() ? guest_ns() : now_ns(), wait = at > now ? at - now : 0;
+// [ETERNAL route B pace 26.11] The pacing wait of an acquire, moved out of nvnWindowAcquireTexture unchanged so that our own driver
+// (DM_VK_NATIVE=1, host/hle_etr_vkn_pace.c) waits exactly as the HLE does: the texture can be acquired again at `at` (its display slot +
+// one period, nvn_pace_present); the acquiring thread sleeps until then (no spin), declares itself a time-constraint thread, and under
+// DM_DETCLOCK does not sleep for `at` (DM_DETCLOCK_PACE steps instead). now: dm_nvn_pace_now(). Returns the wait (ns, 0 = none).
+uint64_t dm_nvn_pace_now(void) { return dm_detclock_enabled() ? guest_ns() : now_ns(); }
+uint64_t dm_nvn_pace_acquire(NVNwindow *w, uint64_t at, uint64_t now) {
+    win_t *o = (win_t *)w; const uint64_t wait = nvn_pace_wait_ns(at, now);
     if (!dm_detclock_enabled()) {   // 取图线程登记为时间约束线程（不再只在「来早了」时才登记：热态一直落后时也要声明） | Register the acquire thread as a time-constraint thread (no longer registered only when it "arrived early": it must also declare itself when it is constantly behind in the hot state)
         static uint64_t rt_period; uint64_t period = present_period(o);
         if (period && rt_period != period) { rt_period = period; set_time_constraint(&g_rt_main, period); }
@@ -1651,6 +1652,15 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
         if (pace) { if (last && now_ns() < last + step) sleep_until_ns(last + step); last = now_ns(); }
     }
     g_acq_wait_ns += wait; g_pa_wait += wait; trow(g_frame, "@late_ms", wait ? (now_ns() - at) / 1e6 : 0);
+    return wait;
+}
+NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsync *s, int *idx) {
+    win_t *o = (win_t *)w;
+    *idx = o->ntex ? o->next++ % o->ntex : 0;
+    // 垂直同步阻塞在这里（真机 NVN：交换链里的贴图都在等显示时，等下一张被释放），不在出图里——游戏常持锁调出图
+    // Vsync blocks here (real-device NVN: when all textures in the swapchain are waiting for display, wait for the next one to be released), not in present -- the game often calls present while holding a lock
+    // [ETERNAL route B pace 26.11] the wait itself is dm_nvn_pace_acquire (just above): DM_VK_NATIVE=1 calls the same one
+    dm_nvn_pace_acquire(w, nvn_pace_avail(o->avail, *idx), dm_nvn_pace_now());
     // 该张上一次出图还没被出图线程处理完（显示跟不上、落后一整轮交换链）：等它归还，再交给游戏画
     // The previous present of this texture has not yet been processed by the present thread (display cannot keep up, a whole swapchain round behind): wait for it to be returned, then hand it to the game to draw
     uint64_t tk = *idx < 4 ? o->ticket[*idx] : 0;
@@ -2036,6 +2046,32 @@ static uint64_t present_period(const win_t *o) {
     int itv = g_display_mode ? 1 : o->interval > 0 ? o->interval : 1; double hz = g_hz_auto ? present_auto_hz(mtl_display_refresh()) : g_hz;
     return hz > 0 ? (uint64_t)(itv * 1e9 / hz) : 0;
 }
+// [ETERNAL route B pace 26.11] The pacing and statistics steps of nvnQueuePresentTexture as functions, so that DM_VK_NATIVE=1 (our own
+// present, host/hle_etr_vkn_pace.c) runs the same ones. dm_nvn_pace_period: the period of the next present (DM_PRESENT_HZ / the screen's
+// tier, DM_PRESENT_INTERVAL, the window's interval, eco 30 fps, the adaptive tier: tick = 1 once a present moves it on).
+uint64_t dm_nvn_pace_period(const NVNwindow *w, int tick) { if (tick && g_hz_auto && !dm_detclock_enabled()) pace_adapt_tick(mtl_display_refresh()); return present_period((const win_t *)w); }
+static void display_feed(uint64_t f, uint64_t slot, uint64_t period) {
+    static uint64_t prev_slot; if (prev_slot && period) trow(f, "@display_ms", (slot - prev_slot) / 1e6); prev_slot = slot;   // 屏幕上相邻两帧的显示间隔（掉帧看这个） | display interval between two adjacent frames on screen (this is the one to look at for dropped frames)
+}
+// the presented times (s) of presents n-8 / n-9 (0 = no reading, a_ < 0 = dropped): @presented_ms, the ring tsummary reports, DM_NVN_UB,
+// dm_perf_present (perf.txt, dm_3d_scale_feed)
+static void presented_feed(uint64_t f, double a_, double b_) {
+    if (a_ < 0) trow(f - 8, "@presented_ms", -1); else if (a_ > 0 && b_ > 0) trow(f - 8, "@presented_ms", (a_ - b_) * 1e3);
+    g_pres_iv[g_presn++ % TWIN] = a_ < 0 ? -1 : (a_ > 0 && b_ > 0 ? (a_ - b_) * 1e3 : 0);
+    { double iv_ = a_ < 0 ? -1 : (a_ > 0 && b_ > 0 ? (a_ - b_) * 1e3 : 0); mtl_ub_present(iv_); }   // 同进程交替测量（DM_NVN_UB）按相统计上屏间隔；没开时只是一次原子读 | same-process alternating measurement (DM_NVN_UB) tallies on-screen present intervals per phase; when off it is just one atomic read
+    dm_perf_present(a_ < 0 ? -1 : (a_ > 0 && b_ > 0 ? (a_ - b_) * 1e3 : 0));   // 上屏间隔另存一圈，tsummary 每 300 帧报掉帧（M1 判据） | on-screen present intervals are also kept in a separate ring; tsummary reports dropped frames every 300 frames (M1 criterion)
+    if (a_ > 0) trow(f - 8, "@pres_at_ms", a_ * 1e3 - g_t0_ns / 1e6);   // 上屏时刻（进程起点 ms；presentedTime 与 mach_absolute_time 同基） | on-screen present time (ms since process start; presentedTime shares a time base with mach_absolute_time)
+}
+// DM_VK_NATIVE=1: a present of our own driver (nvnQueuePresentTexture of the HLE does not run): the on-screen counter (fstat_present ->
+// dm_frame_stats -> jni nativeFrameStats; gpu_ms: GPU time of a completed frame, < 0 = none), @display_ms, and with have the presented
+// interval of the present 8 back (a_ / b_ as mtl_presented_time gives them). Call before dm_nvn_frame_mark (the frame number).
+void dm_nvn_present_feed(uint64_t slot, uint64_t period, int have, double a_, double b_, double gpu_ms) {
+    const uint64_t f = g_frame;
+    fstat_present();
+    if (gpu_ms >= 0) { g_hr[g_hn++ % HRN] = gpu_ms; g_fs_gsum += gpu_ms; g_fs_gn++; }
+    display_feed(f, slot, period);
+    if (have && f >= 8) presented_feed(f, a_, b_);
+}
 // [ETERNAL route B 2.1] DM_VK_NATIVE=1 presents without nvnQueuePresentTexture of the HLE (host/hle_etr_vkn_frame.c): the frame boundary
 // (frame counter, per-frame dumps; the host command segments are reclaimed by it) still moves on
 void dm_nvn_frame_mark(void) { dump_frame(); }
@@ -2171,21 +2207,13 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     { xjob j = {XJ_FRAME}; j.frame = g_frame; j.period = present_period(o) / 1e9; x_push(&j); }   // 帧号随队列生效（见翻译队列说明） | The frame number takes effect in queue order (see the translation queue notes)
     // 真机语义：出图只入队、立即返回；本帧显示时刻按节拍器排，该贴图到「显示时刻 + 一个周期」才可再获取（阻塞在 AcquireTexture）
     // Real-device semantics: present only enqueues and returns immediately; this frame's display time is scheduled by the pacer, and the texture can be acquired again only at "display time + one period" (blocking in AcquireTexture)
-    if (g_hz_auto && !dm_detclock_enabled()) pace_adapt_tick(mtl_display_refresh());
-    uint64_t period = present_period(o), now = dm_detclock_enabled() ? guest_ns() : now_ns();
-    nvn_pacer pc = {o->pace};
-    uint64_t slot = now + nvn_pace(&pc, now, period);
-    o->pace = pc.target;
-    if (idx >= 0 && idx < 4) o->avail[idx] = period ? slot + period : 0;
-    static uint64_t prev_slot; if (prev_slot && period) trow(f, "@display_ms", (slot - prev_slot) / 1e6); prev_slot = slot;   // 屏幕上相邻两帧的显示间隔（掉帧看这个） | display interval between two adjacent frames on screen (this is the one to look at for dropped frames)
+    // [ETERNAL route B pace 26.11] the same steps, shared with DM_VK_NATIVE=1 (host/hle_etr_vkn_pace.c): dm_nvn_pace_period (adaptive tier +
+    // the period), nvn_pace_present (the slot, avail), display_feed / presented_feed (above)
+    const uint64_t period = dm_nvn_pace_period(w, 1), slot = nvn_pace_present(&o->pace, o->avail, idx, dm_nvn_pace_now(), period);
+    display_feed(f, slot, period);
     // 实际呈现间隔（窗口模式）：滞后 8 次出图取（呈现回调已到），第 n 次与第 n−1 次之差；−1 = 被丢弃
     // Actual presentation interval (windowed mode): taken 8 presents late (the presented callback has arrived by then), as the difference between the n-th and the (n−1)-th; −1 = discarded
-    if (o->presents > 9) { uint64_t n = o->presents - 8; double a_ = mtl_presented_time(n), b_ = mtl_presented_time(n - 1);
-        if (a_ < 0) trow(f - 8, "@presented_ms", -1); else if (a_ > 0 && b_ > 0) trow(f - 8, "@presented_ms", (a_ - b_) * 1e3);
-        g_pres_iv[g_presn++ % TWIN] = a_ < 0 ? -1 : (a_ > 0 && b_ > 0 ? (a_ - b_) * 1e3 : 0);
-        { double iv_ = a_ < 0 ? -1 : (a_ > 0 && b_ > 0 ? (a_ - b_) * 1e3 : 0); mtl_ub_present(iv_); }   // 同进程交替测量（DM_NVN_UB）按相统计上屏间隔；没开时只是一次原子读 | same-process alternating measurement (DM_NVN_UB) tallies on-screen present intervals per phase; when off it is just one atomic read
-        dm_perf_present(a_ < 0 ? -1 : (a_ > 0 && b_ > 0 ? (a_ - b_) * 1e3 : 0));   // 上屏间隔另存一圈，tsummary 每 300 帧报掉帧（M1 判据） | on-screen present intervals are also kept in a separate ring; tsummary reports dropped frames every 300 frames (M1 criterion)
-        if (a_ > 0) trow(f - 8, "@pres_at_ms", a_ * 1e3 - g_t0_ns / 1e6); }   // 上屏时刻（进程起点 ms；presentedTime 与 mach_absolute_time 同基） | on-screen present time (ms since process start; presentedTime shares a time base with mach_absolute_time)
+    if (o->presents > 9) { uint64_t n = o->presents - 8; presented_feed(f, mtl_presented_time(n), mtl_presented_time(n - 1)); }
     if (f >= 8 && slow_on()) slow_emit(f - 8);
     prev_out = now_ns();
 }

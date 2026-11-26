@@ -12,7 +12,7 @@ B=${B:-$HOME/etr-vkn-test}; mkdir -p $B/inc
 [ -d $B/inc/vulkan ] || cp -r $NDK/vulkan $NDK/vk_video $B/inc/
 rm -rf $B/src; mkdir -p $B/src/dm/gfx $B/src/dm/android/compat
 cp -r "$WT/dm/host" $B/src/dm/; cp -r "$WT/dm/gfx/vkn" $B/src/dm/gfx/; cp -r "$WT/dm/android/compat/include" $B/src/dm/android/compat/
-mkdir -p $B/src/dm/gfx/nvn $B/src/dm/gfx/vulkan/engine; cp -r "$WT/dm/gfx/nvn/include" "$WT"/dm/gfx/nvn/nvn_obj.h "$WT"/dm/gfx/nvn/nvn_tex.h "$WT"/dm/gfx/nvn/nvn_tex.c $B/src/dm/gfx/nvn/   # [1.5]
+mkdir -p $B/src/dm/gfx/nvn $B/src/dm/gfx/vulkan/engine; cp -r "$WT/dm/gfx/nvn/include" "$WT"/dm/gfx/nvn/nvn_obj.h "$WT"/dm/gfx/nvn/nvn_tex.h "$WT"/dm/gfx/nvn/nvn_tex.c "$WT"/dm/gfx/nvn/nvn_pace.h $B/src/dm/gfx/nvn/   # [1.5] [pace 26.11] nvn_pace.h
 cp "$WT"/dm/gfx/vulkan/engine/xbg_shader_key.c "$WT"/dm/gfx/vulkan/engine/xbg_pipecheck.h $B/src/dm/gfx/vulkan/engine/   # [2.2] xbg_pipecheck.h
 mkdir -p $B/src/dm/gfx/tex $B/src/dm/third_party; cp "$WT"/dm/gfx/tex/nvn_deswizzle.[ch] "$WT"/dm/gfx/tex/nvn_bcdec.[ch] $B/src/dm/gfx/tex/; cp -r "$WT/dm/third_party/bcdec" $B/src/dm/third_party/   # [2.12]
 cp "$WT"/dm/gfx/vulkan/engine/xbg_deswizzle_spv.h "$WT"/dm/gfx/vulkan/engine/xbg_deswizzle_math.h $B/src/dm/gfx/vulkan/engine/   # [2.12] the GPU de-swizzle shader
@@ -25,6 +25,7 @@ COMMON="$COMMON dm/host/hle_etr_vkn_draw.c"   # [2.3] hle_etr_vkn.c calls packag
 COMMON="$COMMON dm/host/hle_etr_vkn_vis.c dm/gfx/vkn/vkn_vis.c"   # [2.6] hle_etr_vkn.c calls package 2.6
 COMMON="$COMMON dm/host/hle_etr_vkn_texfill.c dm/gfx/tex/nvn_deswizzle.c dm/gfx/tex/nvn_bcdec.c"   # [2.12] hle_etr_vkn_tex.c calls the fill
 COMMON="$COMMON dm/gfx/vkn/vkn_astc.c"   # [2.12b] vkn_astc_sanitize (all-zero ASTC blocks)
+COMMON="$COMMON dm/host/hle_etr_vkn_pace.c"   # [pace 26.11] the window pacing of n_acquire / n_present
 rc=0
 for t in etr_vkn_test etr_vkn_pool_test etr_vkn_tex_test etr_vkn_frame_test etr_vkn_state_test etr_vkn_prof_test etr_vkn_draw_test etr_vkn_texfill_test; do   # [2.8] etr_vkn_prof_test, [2.3] etr_vkn_draw_test, [2.12] etr_vkn_texfill_test
 for v in plain asan tsan; do
@@ -62,6 +63,16 @@ for v in plain asan tsan; do
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; grep -E "^(scheme|no ext|OPS|class|mode 2)" $B/out_${t}_$v.txt | tr '
 ' ';'; echo
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|mock error|validat|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
+done
+# [pace 26.11] etr_vkn_pace_test.c: hle_etr_vkn_pace.c alone on a mock clock (it defines the platform doors itself). Plain, ASan and TSan.
+t=etr_vkn_pace_test
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_pace.c -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^  (rate60|slow|eco30|period|unpaced)" $B/out_${t}_$v.txt
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
 done
 echo "etr_vkn_test rc $rc"
 exit $rc

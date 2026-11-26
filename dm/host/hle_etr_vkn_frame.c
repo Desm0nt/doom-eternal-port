@@ -27,6 +27,8 @@
 //                                     of the recording (vkn_mtf_gate): it is not submitted before the event holds the value.
 //   nvnEventSignal                   (alongside wrapper: the HLE function first) vkn_mtf_poke: a gated buffer whose event opened goes.
 //   nvnWindowAcquireTexture          the next window texture (round robin, as the HLE); its sync = the serial of its last present.
+//                                     [pace 26.11] blocks (sleeps) until the texture's display slot + one period, as the HLE's
+//                                     (hle_etr_vkn_pace.c, DM_VK_NATIVE_PACE): without it fast28 ran the engine at 75-120 frames a second.
 //   nvnQueuePresentTexture           0x32937f0: our image of the window texture (hle_etr_vkn_tex.c) is presented (vkn_mtf_present ->
 //                                     dm_vk_present_image, android/vulkan_present.cpp, the old path's presenter: pacing, swapchain);
 //                                     an image no pass wrote is zero-filled first (black). The HLE's frame counter moves on
@@ -64,6 +66,7 @@
 #include "hle_etr_vkn_rec.h"
 #include "hle_etr_vkn_tex.h"
 #include "hle_etr_vkn_rec_ops.h"   // [2.3] etr_vkn_ops_end_of_frame (package 2.5)
+#include "hle_etr_vkn_pace.h"      // [pace 26.11] the window's pacing (acquire / present) and the present's statistics
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -281,6 +284,7 @@ static void w_signal(NVNevent *e, NVNeventSignalMode m, uint32_t v) { if (o_sign
 static NVNwindowAcquireTextureResult n_acquire(NVNwindow *w, NVNsync *s, int *idx) {
     win_t *o = (win_t *)w;
     *idx = o->ntex ? o->next++ % o->ntex : 0;
+    etr_vkn_pace_acquire(o, *idx);   // [pace 26.11] the HLE's vsync: blocks (sleeps) until this texture's display slot + one period
     if (s) { sync_t *y = (sync_t *)s; y->fence = *idx >= 0 && *idx < 4 ? g_pres_serial[*idx] : vkn_mtf_queued(); y->fenced = SYNC_OURS; }
     atomic_fetch_add_explicit(&c_acquires, 1, RLX);
     return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS;
@@ -288,6 +292,7 @@ static NVNwindowAcquireTextureResult n_acquire(NVNwindow *w, NVNsync *s, int *id
 static void n_present(NVNqueue *q, NVNwindow *w, int idx) {
     (void)q;
     win_t *o = (win_t *)w; o->presents++;
+    const uint64_t slot = etr_vkn_pace_present(o, idx);   // [pace 26.11] this present's display slot, avail[idx], the presenter's period (before it presents)
     vkn_img *im = idx >= 0 && idx < o->ntex && idx < 4 ? etr_vkn_tex_img(o->tex[idx]) : NULL;
     uint64_t s = 0;
     if (im && !vkn_rp_use(im)) {
@@ -303,6 +308,7 @@ static void n_present(NVNqueue *q, NVNwindow *w, int idx) {
     const uint64_t f = atomic_fetch_add(&g_frames, 1) + 1;
     etr_vkn_pass_frame_end(f);
     etr_vkn_prof_present(f, im);   // [2.8] frame counters, the dump's frame rule
+    etr_vkn_pace_feed(o, slot, s != 0);   // [pace 26.11] the on-screen counter, perf.txt, dm_perf_present (the HLE's present fed them; before the frame mark)
     if (dm_nvn_frame_mark) dm_nvn_frame_mark();
     if (f == 1 || f % 600 == 0) LOG("[vkn] frame: present #%llu (window texture %d, serial %llu)", (unsigned long long)f, idx, (unsigned long long)s);
 }
@@ -322,6 +328,7 @@ int etr_vkn_frame_install(const void *main_base, uint64_t main_size) {
     g_recid = env_int("DM_VK_NATIVE_RECID", 1) != 0;   // [С4/1 26.11]
     const vkn_mtf_cfg cfg = {.nctx = CTX_N, .submit = g_submit ? VKN_MTF_SUBMIT_ONE : VKN_MTF_SUBMIT_EACH, .gate_ms = (uint32_t)g_gate_ms, .present_rest = g_prest};
     if (vkn_mtf_init(&cfg)) return -1;
+    etr_vkn_pace_install();   // [pace 26.11] DM_VK_NATIVE_PACE
     for (int i = 0; i < CTX_N; i++) { g_rec[i].ctx = i; g_rec[i].rp = vkn_rp_rec_new((uint32_t)i); if (!g_rec[i].rp) { LOG(RED "[vkn] frame: out of memory"); return -1; } }
     static const struct { const char *n; void *f; } k_nat[] = {
         {"nvnCommandBufferBeginRecording", (void *)n_begin}, {"nvnCommandBufferEndRecording", (void *)n_end}, {"nvnQueueSubmitCommands", (void *)n_submit},
@@ -377,5 +384,6 @@ void etr_vkn_frame_census(void) {
         (unsigned long long)atomic_load(&c_mark_late), (unsigned long long)atomic_load(&c_mark_none), (unsigned long long)s.marks_full, (unsigned long long)atomic_load(&c_mark_lost),
         (unsigned long long)atomic_load(&c_mark_early), (unsigned long long)atomic_load(&c_mark_polls), (unsigned long long)s.waits_by_mark);
     p = s; pf = f; pother = other; psub_other = so;
+    etr_vkn_pace_census();   // [pace 26.11]
 }
 #endif
