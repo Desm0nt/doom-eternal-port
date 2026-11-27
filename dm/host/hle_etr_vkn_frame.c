@@ -68,6 +68,7 @@
 #include "hle_etr_vkn_rec_ops.h"   // [2.3] etr_vkn_ops_end_of_frame (package 2.5)
 #include "hle_etr_vkn_pace.h"      // [pace 26.11] the window's pacing (acquire / present) and the present's statistics
 #include "hle_etr_vkn_tick.h"      // [owner 26.11: no frame cap] the game speed census (the engine's adaptive tick)
+#include "hle_etr_vkn_tline.h"     // [ovl 27.11] the frame timeline (DM_VK_NATIVE_TIMELINE)
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -171,7 +172,9 @@ etr_vkn_rec *etr_vkn_rec_cur(void *nvn_cmdbuf) {
     const int v = ctx_of(nvn_cmdbuf, 0);
     if (v < 0) return NULL;
     etr_vkn_rec *r = &g_rec[v >> 1];
-    return r->rec && r->slot == (uint32_t)(v & 1) ? r : NULL;
+    if (!(r->rec && r->slot == (uint32_t)(v & 1))) return NULL;
+    etr_tl_rec(r->ctx);   // [ovl 27.11] (one branch when the timeline is off)
+    return r;
 }
 etr_vkn_rec *etr_vkn_rec_of(int i) { return g_on && i >= 0 && i < CTX_N ? &g_rec[i] : NULL; }
 VkCommandBuffer etr_vkn_rec_cb(etr_vkn_rec *r) { return r && r->rec ? r->cb : VK_NULL_HANDLE; }
@@ -198,7 +201,9 @@ static void n_begin(NVNcommandBuffer *c) {
     etr_vkn_rec *r = &g_rec[v >> 1];
     const uint32_t slot = (uint32_t)(v & 1);
     if (r->rec) { if (etr_vkn_shc_event) etr_vkn_shc_event(r->ctx, 5 /* ETR_SHC_EV_CLOSE */); vkn_rp_rec_close(r->rp); if (etr_vkn_vis_rec_end) etr_vkn_vis_rec_end(r); vkn_mprof_rec_close((uint32_t)r->ctx, r->cb); vkn_mtf_end((uint32_t)r->ctx); r->rec = 0; }   // begun twice (counted by vkn_mtf)
+    const uint64_t tl0 = etr_tl_on ? vkn_now_ns() : 0;
     const VkCommandBuffer cb = vkn_mtf_begin((uint32_t)r->ctx, slot);
+    if (etr_tl_on) etr_tl_begin_at(r->ctx, tl0, vkn_now_ns());   // [ovl 27.11] (MAIN's begin starts a frame; the time in the ring wait)
     r->slot = slot; r->nfs = 0; r->npm = 0;
     if (!cb) { atomic_fetch_add_explicit(&c_begin_fail, 1, RLX); return; }
     r->serial = atomic_fetch_add_explicit(&g_rec_serial, 1, RLX) + 1;   // [С4/1 26.11] (before rec: readers see it with the recording)
@@ -225,6 +230,7 @@ static NVNcommandHandle n_end(NVNcommandBuffer *c) {
         vkn_mprof_rec_close((uint32_t)r->ctx, r->cb);   // [2.8] (no pass open: its bottom stamp, the canary)
         r->rec = 0;
         if (vkn_mtf_end((uint32_t)r->ctx) == 0) __atomic_store_n(&r->handle, h, __ATOMIC_RELEASE);
+        if (etr_tl_on) etr_tl_end_at(r->ctx, vkn_now_ns());   // [ovl 27.11]
     }
     return h;
 }
@@ -237,6 +243,7 @@ static void n_submit(NVNqueue *q, int n, const NVNcommandHandle *h) {
         etr_vkn_rec *r = &g_rec[k];
         __atomic_store_n(&r->handle, 0, __ATOMIC_RELEASE);
         const uint64_t s = vkn_mtf_queue((uint32_t)k);
+        if (etr_tl_on) etr_tl_queue_at(k, s, vkn_now_ns());   // [ovl 27.11]
         for (uint32_t j = 0; j < r->nfs; j++) { r->fs[j]->fence = s ? s : 0; r->fs[j]->fenced = SYNC_OURS; }
         r->nfs = 0;
     }
@@ -261,8 +268,19 @@ static void n_cbfence(NVNcommandBuffer *c, NVNsync *s, NVNsyncCondition cond, in
         else { sm_put(o, 0); if (r->npm < FS_MAX) r->pm[r->npm++] = o; else atomic_fetch_add_explicit(&c_mark_none, 1, RLX); }
     }
 }
-static void n_qflush(NVNqueue *q) { (void)q; vkn_mtf_flush(); }
-static NVNsyncWaitResult n_wait(const NVNsync *s, uint64_t timeout) {
+static void n_qflush(NVNqueue *q) {
+    (void)q; const uint64_t t0 = etr_tl_on ? vkn_now_ns() : 0;
+    vkn_mtf_flush();
+    if (etr_tl_on) etr_tl_wait_at(ETR_TL_W_FLUSH, t0, vkn_now_ns());   // [ovl 27.11]
+}
+static NVNsyncWaitResult n_wait_(const NVNsync *s, uint64_t timeout);
+static NVNsyncWaitResult n_wait(const NVNsync *s, uint64_t timeout) {   // [ovl 27.11] the timeline's time in SyncWait (per thread)
+    if (!etr_tl_on) return n_wait_(s, timeout);
+    const uint64_t t0 = vkn_now_ns(); const NVNsyncWaitResult r = n_wait_(s, timeout);
+    etr_tl_wait_at(ETR_TL_W_SYNC, t0, vkn_now_ns());
+    return r;
+}
+static NVNsyncWaitResult n_wait_(const NVNsync *s, uint64_t timeout) {
     const sync_t *o = (const sync_t *)s;
     if (o->fenced == SYNC_OURS) {
         if (vkn_mtf_done(o->fence)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
@@ -285,19 +303,23 @@ static void n_waitev(NVNcommandBuffer *c, const NVNevent *e, NVNeventWaitMode m,
     etr_vkn_rec *r = etr_vkn_rec_cur(c);
     if (!r || !e) { atomic_fetch_add_explicit(&c_gate_other, 1, RLX); fn_waitev o = OLD(fn_waitev, "nvnCommandBufferWaitEvent"); if (o) o(c, e, m, v); return; }
     vkn_mtf_gate((uint32_t)r->ctx, ((const ev_t *)e)->val, m == NVN_EVENT_WAIT_MODE_GEQUAL_WRAP ? VKN_MTF_GATE_GEQUAL_WRAP : VKN_MTF_GATE_EQUAL, v);
+    if (etr_tl_on) etr_tl_gate_at(vkn_now_ns());   // [ovl 27.11]
 }
 static fn_signal o_signal;
-static void w_signal(NVNevent *e, NVNeventSignalMode m, uint32_t v) { if (o_signal) o_signal(e, m, v); vkn_mtf_poke(); }
+static void w_signal(NVNevent *e, NVNeventSignalMode m, uint32_t v) { if (o_signal) o_signal(e, m, v); if (etr_tl_on) etr_tl_signal_at(vkn_now_ns()); vkn_mtf_poke(); }
 static NVNwindowAcquireTextureResult n_acquire(NVNwindow *w, NVNsync *s, int *idx) {
     win_t *o = (win_t *)w;
     *idx = o->ntex ? o->next++ % o->ntex : 0;
+    const uint64_t tl0 = etr_tl_on ? vkn_now_ns() : 0;
     etr_vkn_pace_acquire(o, *idx);   // [pace 26.11] the HLE's vsync: blocks (sleeps) until this texture's display slot + one period (DM_VK_NATIVE_PACE=1 only; default uncapped, owner 26.11)
+    if (etr_tl_on) etr_tl_wait_at(ETR_TL_W_ACQUIRE, tl0, vkn_now_ns());   // [ovl 27.11]
     if (s) { sync_t *y = (sync_t *)s; y->fence = *idx >= 0 && *idx < 4 ? g_pres_serial[*idx] : vkn_mtf_queued(); y->fenced = SYNC_OURS; }
     atomic_fetch_add_explicit(&c_acquires, 1, RLX);
     return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS;
 }
 static void n_present(NVNqueue *q, NVNwindow *w, int idx) {
     (void)q;
+    const uint64_t tl0 = etr_tl_on ? vkn_now_ns() : 0;   // [ovl 27.11]
     win_t *o = (win_t *)w; o->presents++;
     const uint64_t slot = etr_vkn_pace_present(o, idx);   // [pace 26.11] this present's display slot, avail[idx], the presenter's period (before it presents)
     vkn_img *im = idx >= 0 && idx < o->ntex && idx < 4 ? etr_vkn_tex_img(o->tex[idx]) : NULL;
@@ -311,6 +333,7 @@ static void n_present(NVNqueue *q, NVNwindow *w, int idx) {
         vkn_mtf_flush();
     }
     if (idx >= 0 && idx < 4) g_pres_serial[idx] = s ? s : vkn_mtf_queued();
+    if (etr_tl_on) etr_tl_present_at(s ? s : vkn_mtf_queued(), tl0, vkn_now_ns());   // [ovl 27.11] (its frame: the newest whose buffers it covers)
     atomic_fetch_add_explicit(&c_presents, 1, RLX);
     const uint64_t f = atomic_fetch_add(&g_frames, 1) + 1;
     etr_vkn_pass_frame_end(f);
@@ -334,8 +357,11 @@ int etr_vkn_frame_install(const void *main_base, uint64_t main_size) {
     g_gate_ms = env_int("DM_VK_NATIVE_GATE_MS", 50); if (g_gate_ms <= 0) g_gate_ms = 50;
     g_fmark = env_int("DM_VK_NATIVE_FENCEMARK", 1) != 0; g_prest = env_int("DM_VK_NATIVE_PRESENT_REST", 1) != 0;   // [2.13]
     g_recid = env_int("DM_VK_NATIVE_RECID", 1) != 0;   // [С4/1 26.11]
-    const vkn_mtf_cfg cfg = {.nctx = CTX_N, .submit = g_submit ? VKN_MTF_SUBMIT_ONE : VKN_MTF_SUBMIT_EACH, .gate_ms = (uint32_t)g_gate_ms, .present_rest = g_prest};
+    const int tl = env_int("DM_VK_NATIVE_TIMELINE", 0) != 0;   // [ovl 27.11] the frame timeline (a diagnostic: default off)
+    const vkn_mtf_cfg cfg = {.nctx = CTX_N, .submit = g_submit ? VKN_MTF_SUBMIT_ONE : VKN_MTF_SUBMIT_EACH, .gate_ms = (uint32_t)g_gate_ms, .present_rest = g_prest, .stamps = tl};
     if (vkn_mtf_init(&cfg)) return -1;
+    etr_tl_install(tl);
+    if (tl) { vkn_mtf_set_tl(etr_tl_mtf); LOG("[vkn] frame: DM_VK_NATIVE_TIMELINE=1: \"[vkn] timeline/10s\" (threads, contexts, submits with GPU stamps, waits, present; ms from MAIN's begin)"); }
     etr_vkn_pace_install();   // [pace 26.11] DM_VK_NATIVE_PACE
     etr_vkn_tick_install(main_base, main_size);   // [owner 26.11] the game speed census (refused on another build: the frame goes on)
     for (int i = 0; i < CTX_N; i++) { g_rec[i].ctx = i; g_rec[i].rp = vkn_rp_rec_new((uint32_t)i); if (!g_rec[i].rp) { LOG(RED "[vkn] frame: out of memory"); return -1; } }
@@ -395,5 +421,6 @@ void etr_vkn_frame_census(void) {
     p = s; pf = f; pother = other; psub_other = so;
     etr_vkn_pace_census();   // [pace 26.11]
     etr_vkn_tick_census();   // [owner 26.11]
+    etr_tl_census();         // [ovl 27.11] DM_VK_NATIVE_TIMELINE=1
 }
 #endif
