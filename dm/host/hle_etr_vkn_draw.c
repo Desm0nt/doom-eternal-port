@@ -618,7 +618,7 @@ static void mrg_build(gprog *g, uint32_t *vw, size_t vn, uint32_t *fw, size_t fn
         if (why) continue;
         if (etr_vkn_mrg_rewrite(&vw, &vn, &pv, &r) != 1) { why = ETR_MRG_P_SPV; continue; }
         if (fw && (frc = etr_vkn_mrg_rewrite(&fw, &fn, &pf, &rf)) < 0) { why = ETR_MRG_P_SPV; continue; }
-        etr_vkn_merge_note_feat(ut ? (int)ntx : 0, uc, t);
+        if (!t_regen) etr_vkn_merge_note_feat(ut ? (int)ntx : 0, uc, t);   // [1.3 27.11]
         break;
     }
     free(vw0); free(fw0);
@@ -848,6 +848,7 @@ static int gregen_now(gprog *g) {   // the worker thread
     for (int i = 0; i < GSLOTS; i++) for (int q = 0; q < nh; q++) if (*ss[i] == handed[q]) *ss[i] = VK_NULL_HANDLE;   // the tokens' now
     if (s->mrg.fs && s->mrg.fs == s->mod[4]) s->mrg.fs = VK_NULL_HANDLE;   // (the rest goes with the scratch: greset)
     greset(s);
+    if (s->pl_c) vkDestroyPipelineLayout(d->dev, s->pl_c, NULL);   // [3.6б-2] the merged pipelines' layout (the predicate set: shared, not the scratch's)
     if (s->pl) vkDestroyPipelineLayout(d->dev, s->pl, NULL);
     if (s->dsl) vkDestroyDescriptorSetLayout(d->dev, s->dsl, NULL);
     free(s);
