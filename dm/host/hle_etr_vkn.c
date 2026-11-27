@@ -234,6 +234,8 @@ void etr_vkn_shc_install(void) __attribute__((weak));   // [4.6 27.11] hle_etr_v
 void etr_vkn_shc_census(void) __attribute__((weak));
 void etr_vkn_pol_census(void) __attribute__((weak));   // [4.1 27.11] hle_etr_vkn_policy.c: the class and every switch's value + source
 void etr_vkn_drv_census(void) __attribute__((weak));   // [4.3 27.11] hle_etr_vkn_drv.c: the driver corrections
+void etr_vkn_wrap_install(uint8_t *base, uint64_t size, uint64_t text_end) __attribute__((weak));   // [2.1 27.11] hle_etr_vkn_wrap.c: our draw wrappers
+void etr_vkn_wrap_census(void) __attribute__((weak));
 void etr_vkn_bc_census(void) __attribute__((weak));    // [4.3 27.11] hle_etr_vkn_bc.c: BC textures by route
 // ---- the 10 s census (mode 2) ----
 static void *census_thread(void *arg) {
@@ -263,6 +265,7 @@ static void *census_thread(void *arg) {
         if (g_mode == VKN_NATIVE && etr_vkn_warm_census) etr_vkn_warm_census();   // [3.3] the warm-up: builds in a frame / by the warm-up, cache, list
         if (g_mode == VKN_NATIVE && etr_vkn_nonvn_census) etr_vkn_nonvn_census();   // [3.4] the path without NVN: what is left of the HLE / translator
         if (g_mode == VKN_NATIVE && etr_vkn_direct_census) etr_vkn_direct_census();   // [1.1 27.11] stacks, the entries the game got as our functions
+        if (g_mode == VKN_NATIVE && etr_vkn_wrap_census) etr_vkn_wrap_census();   // [2.1 27.11] the draw wrappers: calls, one-call draws, verify
         const uint32_t used = atomic_load(&g_used_resolved), unused = atomic_load(&g_unused_resolved);
         if (used + unused == last) continue;   // the loader resolves everything once at device init: a line when the picture changes
         last = used + unused;
@@ -301,6 +304,7 @@ void etr_vkn_after_load(void) {
     if (g_mode == VKN_NATIVE) etr_vkn_stale_on();   // [pic29] DM_VK_NATIVE_STALE (hle_etr_vkn_stale.c)
     etr_vkn_state_install(m->base, m->size, m->text_end);   // [2.2] hle_etr_vkn_state.c: DM_VK_NATIVE_PIPECHECK / _STATE, the six state wrappers
     if (g_mode == VKN_NATIVE) etr_vkn_draw_install(m->base, m->size);   // [2.3] hle_etr_vkn_draw.c: the draws, vertex buffers, 16-byte blocks, setters
+    if (g_mode == VKN_NATIVE && etr_vkn_wrap_install) etr_vkn_wrap_install(m->base, m->size, m->text_end);   // [2.1 27.11] hle_etr_vkn_wrap.c: DM_VK_NATIVE_WRAP, the five draw wrappers -> C twins, one call a draw
     if (g_mode == VKN_NATIVE && etr_vkn_tricull_install) etr_vkn_tricull_install(m->base, m->text_end);   // [3.15 26.11] hle_etr_vkn_tricull.c: DM_VK_NATIVE_TRICULL, the records check
     if (g_mode == VKN_NATIVE && etr_vkn_ncull_install) etr_vkn_ncull_install();   // [3.15б 27.11] hle_etr_vkn_ncull.c: DM_VK_NATIVE_CULL (the kernel is made at the first program with a culling GS)
     if (g_mode == VKN_NATIVE && etr_vkn_sort_install) etr_vkn_sort_install();   // [3.6 / 3.8 26.11] hle_etr_vkn_sort.c: DM_VK_NATIVE_SORT / _PREMERGE / _PCEN (after the profiler)

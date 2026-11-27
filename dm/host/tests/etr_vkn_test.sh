@@ -436,5 +436,17 @@ for v in plain asan tsan; do
     done
     [ $v = plain ] && grep -E "^thread" $B/out_${t}_plain.txt
 done
+# [2.1 27.11] etr_vkn_wrap_test.c: the C twins of the five draw wrappers (hle_etr_vkn_wrap.c) against the game's own code: the fixtures of
+# etr_vkn_wrap_ref.py (unicorn on main.raw; regenerate: python dm/host/tests/etr_vkn_wrap_ref.py <main.raw> dm/host/tests/etr_vkn_wrap_fix.inc 24).
+t=etr_vkn_wrap_test
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_wrap.c -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>$B/err_${t}_$v.txt; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"
+    [ $v = plain ] && grep -E "^(table|fused|verify|np0|threads)" $B/out_${t}_plain.txt
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt $B/err_${t}_$v.txt | head -30; }
+done
 echo "etr_vkn_test rc $rc"
 exit $rc

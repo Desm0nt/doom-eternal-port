@@ -2494,6 +2494,35 @@ STATE_OBJ_FN(n_bind_poly, "nvnCommandBufferBindPolygonState")
 #define VTX_STATE_FN(fn, name) static void fn(NVNcommandBuffer *c, int n, const void *s) { if (etr_vkn_rec_cur(c)) { atomic_fetch_add_explicit(&c_vtx_state, 1, RLX); return; } NOREC(fn_ip, name, c, n, s); }
 VTX_STATE_FN(n_bind_vattr, "nvnCommandBufferBindVertexAttribState")
 VTX_STATE_FN(n_bind_vstream, "nvnCommandBufferBindVertexStreamState")
+// [2.1 27.11] the one call per draw of hle_etr_vkn_wrap.c (hle_etr_vkn_draw.h): n_update_ubo + n_bind_vbufs + draw() with one dc_of
+void etr_vkn_draw_wrapped(void *nvn_cb, const etr_vkn_wdraw *d) {
+    NVNcommandBuffer *nc = (NVNcommandBuffer *)nvn_cb;
+    etr_vkn_rec *r; int i; VkCommandBuffer cb;
+    dctx *c = dc_of(nc, &r, &i, &cb);
+    if (!c) {   // a command buffer of no context: the three entries (each takes today's HLE function)
+        if (d->has_ubo) n_update_ubo(nc, d->ubo_buf, d->ubo_size, d->ubo_off, d->ubo_n, d->ubo_data);
+        if (d->has_vb) n_bind_vbufs(nc, 0, d->nvb, (const NVNbufferRange *)d->vb);
+        if (d->ind) n_draw_elements_ind(nc, (NVNdrawPrimitive)d->prim, (NVNindexType)d->itype, d->ib, d->ind_addr);
+        else n_draw_elements(nc, (NVNdrawPrimitive)d->prim, (NVNindexType)d->itype, d->count, d->ib);
+        return;
+    }
+    if (d->has_ubo) {   // n_update_ubo
+        const uint64_t t0 = vkn_mprof_pre_begin((uint32_t)i);
+        if (etr_vkn_ghost_mem && d->ubo_off >= 0) etr_vkn_ghost_mem(ETR_GW_UBO, i, d->ubo_buf + (uint64_t)d->ubo_off, d->ubo_n);
+        update_ubo(c, d->ubo_buf, d->ubo_size, d->ubo_off, d->ubo_n, d->ubo_data);
+        vkn_mprof_pre_end((uint32_t)i, VKN_MP_D_UBO16, t0);
+    }
+    if (d->has_vb) {   // n_bind_vbufs(nc, 0, nvb, vb)
+        const NVNbufferRange *rg = (const NVNbufferRange *)d->vb; const int n = d->nvb;
+        KA(c, c_vb, 1);
+        if (n < 0 || n > NVB || (n && !rg)) KA(c, c_vb_fail, 1);
+        else for (int k = 0; k < n; k++) c->vb[k] = (etr_vkn_range){rg[k].address, rg[k].size};
+    }
+    if (d->ind && !d->ind_addr) { atomic_fetch_add_explicit(&c_drop[DR_INDIRECT], 1, RLX); return; }   // n_draw_elements_ind
+    vkn_mprof_draw_begin((uint32_t)i);   // draw()
+    draw_body(c, r, i, cb, d->prim, d->itype, d->ind ? 0 : d->count, d->ib, d->ind ? d->ind_addr : 0);
+    vkn_mprof_draw_end((uint32_t)i);
+}
 static const struct { const char *name; void *fn; } k_nat[] = {
     {"nvnCommandBufferDrawElements", (void *)n_draw_elements}, {"nvnCommandBufferDrawElementsIndirect", (void *)n_draw_elements_ind},
     {"nvnCommandBufferBindVertexBuffers", (void *)n_bind_vbufs}, {"nvnCommandBufferUpdateUniformBuffer", (void *)n_update_ubo},
