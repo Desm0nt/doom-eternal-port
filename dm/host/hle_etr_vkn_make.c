@@ -403,6 +403,7 @@ int etr_vkn_make_install(void) {
 typedef struct { _Atomic uint64_t cnt; void *fn; } mk_slot;   // gfx/nvn/hle_nvn.c nvn_slot_t (the counting thunks' table)
 extern mk_slot nvn_slot[] __attribute__((weak));
 int etr_vkn_entry_hle(const char *name);   // hle_etr_vkn.c: the HLE index of a resolved used entry, -1 = none
+int etr_vkn_direct_calls(void) __attribute__((weak));   // [1.1 27.11] hle_etr_vkn_direct.c: the game calls our functions without the thunk
 void etr_vkn_make_census(void) {
     if (!g_mask) return;
     static uint64_t last_sum, last_diff[K_N]; static int red_left = 8;
@@ -410,7 +411,9 @@ void etr_vkn_make_census(void) {
     for (int k = 0; k < K_N; k++) {
         ours[k] = (k_mk[k].group & g_mask) ? atomic_load(&g_ctr[k].n) : 0;   // ours first, then the thunk: thunk >= ours always (it counts before calling)
         const int i = &nvn_slot ? etr_vkn_entry_hle(k_mk[k].name) : -1;
-        thunk[k] = i >= 0 ? atomic_load(&nvn_slot[i].cnt) : ours[k];
+        // [1.1 27.11] at DM_VK_NATIVE_DIRECT=1 our entries are not counted by a thunk: the game's calls are ours
+        const int direct = (k_mk[k].group & g_mask) && etr_vkn_direct_calls && etr_vkn_direct_calls();
+        thunk[k] = i >= 0 && !direct ? atomic_load(&nvn_slot[i].cnt) : ours[k];
         sum += ours[k] * (uint64_t)(k + 1) + thunk[k];
     }
     if (sum == last_sum) return;

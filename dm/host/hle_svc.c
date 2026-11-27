@@ -170,6 +170,18 @@ static void map_add(uint64_t b, uint64_t n, uint64_t src, uint32_t st) {
     pthread_mutex_unlock(&g_map_lock);
 }
 static void map_del(int i) { pthread_mutex_lock(&g_map_lock); g_map[i] = g_map[--g_nmap]; pthread_mutex_unlock(&g_map_lock); }
+// [ETERNAL route B 1.1 27.11] hle_thread.c CreateThread (DM_VK_NATIVE_DIRECT=1): the size of the stack the SDK gave a thread = the part of
+// its MapMemory mapping below the stack top (0 = the top is not in a mapping: not known)
+uint64_t dm_svc_stack_size(uint64_t top);
+uint64_t dm_svc_stack_size(uint64_t top) {
+    uint64_t n = 0;
+    if (!top) return 0;
+    pthread_mutex_lock(&g_map_lock);
+    const int k = map_find(top - 1, 1);
+    if (k && g_map[k - 1].src) n = top - g_map[k - 1].base;
+    pthread_mutex_unlock(&g_map_lock);
+    return n;
+}
 
 #ifdef DM_GAME_DOOM
 // ---- [DOOM] nxnative memory semantics (hle_svc.c there): all registry access under g_map_lock ----

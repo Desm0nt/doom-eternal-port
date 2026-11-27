@@ -54,6 +54,9 @@ void etr_vkn_warm_census(void) __attribute__((weak));
 #pragma weak etr_vkn_nonvn_boot   // [3.4] (weak: host tests that link this file without hle_etr_vkn_nonvn.c)
 #pragma weak etr_vkn_nonvn_install
 #pragma weak etr_vkn_nonvn_census
+#include "hle_etr_vkn_direct.h" // [1.1 27.11] NVN calls straight into our driver (DM_VK_NATIVE_DIRECT)
+#pragma weak etr_vkn_direct_boot   // (weak: host tests that link this file without hle_etr_vkn_direct.c)
+#pragma weak etr_vkn_direct_census
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 static int g_mode;   // written once by etr_vkn_boot, before any other thread exists
@@ -92,6 +95,7 @@ void etr_vkn_boot(void) {
     const char *e = getenv("DM_VK_NATIVE"), *why = NULL;
     g_mode = etr_vkn_parse_mode(e, &why);
     vkn_set_mode(g_mode);
+    if (etr_vkn_direct_boot) etr_vkn_direct_boot(g_mode);   // [1.1 27.11] before any guest thread and any NVN lookup (mode 1 only)
     if (why) LOG(RED "[vkn] DM_VK_NATIVE=%s refused: %s; running DM_VK_NATIVE=0 (the old path)", e, why);
     else if (g_mode == VKN_ALONGSIDE) LOG("[vkn] DM_VK_NATIVE=2: route B alongside the old path (the old path draws; our driver only sets up and counts)");
     else if (g_mode == VKN_NATIVE) {
@@ -153,6 +157,12 @@ void *etr_vkn_old(const char *name) {
 // [3.1] the HLE index (nvn_slot / nvn_names) of a resolved used entry, -1 = not resolved / not used (the census of hle_etr_vkn_make.c)
 int etr_vkn_entry_hle(const char *name);
 int etr_vkn_entry_hle(const char *name) { const int k = ent_find(name); return k >= 0 && atomic_load(&g_ent[k].resolved) ? g_ent[k].nvn : -1; }
+// [1.1 27.11] hle_etr_vkn_direct.c: 1 = `impl` is the implementation slot of a resolved used entry that has our native function at mode 1
+int etr_vkn_entry_native_slot(const char *name, void **impl);
+int etr_vkn_entry_native_slot(const char *name, void **impl) {
+    const int k = ent_find(name);
+    return k >= 0 && g_mode == VKN_NATIVE && g_ent[k].native && impl && g_ent[k].impl == impl && atomic_load(&g_ent[k].resolved);
+}
 int etr_vkn_alongside(const char *name, void *fn, void **old) {
     const int k = ent_find(name);
     if (k < 0 || !fn || !old || g_ent[k].nalong >= ALONG_MAX) { LOG(RED "[vkn] alongside wrapper for %s refused (%s)", name, k < 0 ? "not a used entry" : "too many wrappers or no function"); return -1; }
@@ -253,6 +263,7 @@ static void *census_thread(void *arg) {
         if (g_mode == VKN_NATIVE) etr_vkn_shlib_census();   // [3.2] the shader library
         if (g_mode == VKN_NATIVE && etr_vkn_warm_census) etr_vkn_warm_census();   // [3.3] the warm-up: builds in a frame / by the warm-up, cache, list
         if (g_mode == VKN_NATIVE && etr_vkn_nonvn_census) etr_vkn_nonvn_census();   // [3.4] the path without NVN: what is left of the HLE / translator
+        if (g_mode == VKN_NATIVE && etr_vkn_direct_census) etr_vkn_direct_census();   // [1.1 27.11] stacks, the entries the game got as our functions
         const uint32_t used = atomic_load(&g_used_resolved), unused = atomic_load(&g_unused_resolved);
         if (used + unused == last) continue;   // the loader resolves everything once at device init: a line when the picture changes
         last = used + unused;

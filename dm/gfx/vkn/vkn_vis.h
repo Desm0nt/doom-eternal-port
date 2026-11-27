@@ -68,6 +68,15 @@ void vkn_vis_put_words(vkn_vis_rec *v, VkBuffer dst, uint64_t off, uint32_t lo, 
 // A timestamp now (any state) for a {value, time} report at off (16 bytes, 8-aligned): the value as given, the time in NVN ticks.
 // 0 = queued; -1 = no timestamps / no room (the caller writes {value, 0}).
 int vkn_vis_put_ts(vkn_vis_rec *v, VkBuffer dst, uint64_t off, uint64_t value);
+// [1.2 27.11] the same, returning the timestamp's index in this recording (>= 0; -1 = as above) - the route B check DM_VK_NATIVE_TS=2
+int vkn_vis_put_ts_q(vkn_vis_rec *v, VkBuffer dst, uint64_t off, uint64_t value);
+// [1.2 27.11] the converted time (NVN ticks) of timestamp q of the slot's LAST recording, read from the host-visible result buffer once
+// the GPU finished it (the next begin of the slot: the vkn_mt ring rule). 0 = read (*nvn may be 0: the conversion did not run); -1 = none.
+int vkn_vis_ts_result(const vkn_vis_rec *v, uint32_t slot, uint32_t q, uint64_t *nvn);
+// [1.2 27.11] timestamps from the CPU (route B DM_VK_NATIVE_TS=1, roadmap 1.2): CLOCK_MONOTONIC in NVN ticks (ns x 384 / 625, the unit of
+// the conversion pass, exact without overflow); nothing is recorded, no flush, no conversion pass.
+uint64_t vkn_vis_ns_to_nvn(uint64_t ns);
+uint64_t vkn_vis_cpu_ticks(void);
 int vkn_vis_pending_at(const vkn_vis_rec *v, VkBuffer dst, uint64_t off);   // an unflushed result targets [off, off+8)
 uint32_t vkn_vis_pending(const vkn_vis_rec *v);
 // Outside a pass: writes every pending result (copies, fills, conversion, fold), barriers around. Nothing to do: nothing recorded.

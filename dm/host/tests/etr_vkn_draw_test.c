@@ -1,3 +1,4 @@
+#include <time.h>
 // [ETERNAL route B] Host test of package 2.3 (dm/host/hle_etr_vkn_draw.c) and 2.7 (hle_etr_vkn.c etr_vkn_old_layers_off) at DM_VK_NATIVE=1,
 // x86 Linux (WSL gcc), on the whole route-B stack (frame 2.1, passes 2.4, state 2.2, compute / bindings 2.5, textures 1.5) over a fake
 // main image (the 13 context globals and engine caches, the texture hook words) and the mock Vulkan with its COMMAND JOURNAL and its
@@ -865,19 +866,24 @@ static void run_pc16_2(void) {   // =2: the ring draws, the push values compared
 // every draw reads (its indices' byte offset and count, its stream offset, every dynamic offset, its 16 bytes): =1 must give the base's
 // list from 1 indirect command of 6 + 1 plain draw (the records and commands read back from the mock's buffers), =2 the base journal itself.
 static uint8_t g_progM[0x2c10] __attribute__((aligned(16)));
+static uint64_t g_mrg_range = 256;   // [3.6б-2] the slot-0 blocks' bound range (the engine binds 64 KB)
+static double g_mrg_rec_us;          // [3.6б-2] the recording of context 5 (its draws + its end, where a held run is recorded): the bench
 static int frame_merge(int slot, int n) {
     for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][slot], UINT64_MAX); begin(cbuf(c, slot)); }
     void *c5 = cbuf(5, slot); g_cb5 = etr_vkn_rec_cb(etr_vkn_rec_cur(c5));
     engine_cache(5, NULL, &g_tex[CTX_N], 0x2000); setrt(c5, NULL, &g_tex[CTX_N]); set4(i_vp, c5, 0, 0, 64, 32);
     bind_prog(c5, g_progM);
     bind_ubo(c5, NVN_SHADER_STAGE_VERTEX, 8, A(PC_BUF), PC_SZ);
+    struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
     for (int k = 0; k < n; k++) {
-        const NVNbufferRange r0 = {A(0x1100 + 256 * (uint64_t)k), 256}, v0 = {A(0x2000 + 16 * (uint64_t)k + (k == n - 1 ? 8 : 0)), 64 * 16};
+        const NVNbufferRange r0 = {A(0x1100 + 256 * (uint64_t)k), g_mrg_range}, v0 = {A(0x2000 + 16 * (uint64_t)k + (k == n - 1 ? 8 : 0)), 64 * 16};
         bind_ubos(c5, NVN_SHADER_STAGE_VERTEX, 0, 1, &r0); bind_vbs(c5, 0, 1, &v0);
         update_ubo(c5, A(PC_BUF), PC_SZ, 0, 16, k_pd[k % 4]);
         draw_el(c5, NVN_INDEX_TYPE_UNSIGNED_SHORT, 3 + k % 2, A(0x3000) + 2 * (uint64_t)k);
     }
-    for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, slot))); qfence(&g_slot_sync[c][slot]); }
+    const NVNcommandHandle e5 = end(c5); clock_gettime(CLOCK_MONOTONIC, &t1);
+    g_mrg_rec_us += (double)(t1.tv_sec - t0.tv_sec) * 1e6 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e3;
+    for (int c = 0; c < CTX_N; c++) { submit(c == 5 ? e5 : end(cbuf(c, slot))); qfence(&g_slot_sync[c][slot]); }
     qfence(&g_frame_sync[slot]); flush(); swait(&g_frame_sync[slot], UINT64_MAX);
     return n;
 }
@@ -952,6 +958,39 @@ static void run_merge(void) {
     CHECK(same1); CHECK(same2); CHECK_EQ(base[0].ndyn, 2);
     CHECK(m1[0].indirect && m1[N - 2].indirect && !m1[N - 1].indirect);
     CHECK(base[1].dyn[0] == base[0].dyn[0] + 256 && base[2].vbo == base[0].vbo + 32 && base[3].ibo == base[0].ibo + 6);   // (the frame varies what it should)
+    {   // [3.6б-2] the engine's 64 KB ranges: the window holds the delta + the rows the VS reads (its footprint), not the range - the same
+        // runs, the same list of what every draw reads as the base of the same frame
+        g_mrg_range = 0x10000;
+        mdr b64[16], m64[16]; int nb64 = 0, nm64 = 0;
+        etr_vkn_merge_test_reset(0, 256); g_since = mk_seq; frame_merge(0, N);
+        const int k0 = merge_journal(g_cb5, b64, 16, &nb64);
+        etr_vkn_merge_test_reset(1, 256); g_since = mk_seq; frame_merge(1, N);
+        const int k1 = merge_journal(g_cb5, m64, 16, &nm64);
+        CHECK_EQ(k0, N); CHECK_EQ(k1, N); CHECK_EQ(nb64, N); CHECK_EQ(nm64, 2);
+        CHECK_EQ(etr_vkn_merge_stat("runs"), 1); CHECK_EQ(etr_vkn_merge_stat("why:17"), 0);   // (no ETR_MRG_R_WIN)
+        int same = k0 == k1;
+        for (int k = 0; k < k0 && k < k1; k++) {
+            const mdr *a = &b64[k], *b = &m64[k];
+            same &= a->count == b->count && a->ibo == b->ibo && a->vbo == b->vbo && a->ndyn == b->ndyn && !memcmp(a->dyn, b->dyn, 4 * a->ndyn) && !memcmp(a->pc, b->pc, 16);
+        }
+        CHECK(same);
+        // the CPU of the draw path a draw (lkbench style: the host's -O1, one thread, the mock Vulkan): frames of 200 draws of one program,
+        // the engine's 64 KB ranges, base (=0) against merged (=1)
+        enum { BN = 200, BF = 30 };
+        double us[2] = {0, 0};
+        for (int m = 0; m < 2; m++) {
+            etr_vkn_merge_test_reset(m, 256);
+            frame_merge(m, BN);   // (warm: the merged pipeline built, the ring grown)
+            pthread_mutex_lock(&mk_mu); mk_ev_base = mk_seq; pthread_mutex_unlock(&mk_mu);   // (the mock's log starts again: nothing in flight)
+            g_mrg_rec_us = 0;
+            for (int f = 0; f < BF; f++) { frame_merge((f + m) & 1, BN); pthread_mutex_lock(&mk_mu); mk_ev_base = mk_seq; pthread_mutex_unlock(&mk_mu); }
+            us[m] = g_mrg_rec_us / (BF * (double)BN);
+        }
+        CHECK(etr_vkn_merge_stat("runs") >= BF);
+        fprintf(stderr, "MERGEBENCH frames of %d draws: %.3f us a draw at MERGE=0, %.3f at MERGE=1 (runs %llu, draws in runs %llu; context 5's draws and its end, without submit)\n", BN, us[0], us[1],
+                (unsigned long long)etr_vkn_merge_stat("runs"), (unsigned long long)etr_vkn_merge_stat("run_draws"));
+        g_mrg_range = 256;
+    }
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
     fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
 }
@@ -1282,6 +1321,7 @@ int main(void) {
     CHECK(strstr(out, "mismatches 0") != NULL);
     CHECK(run(run_merge, "run_merge", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);   // [3.6б 27.11]
     HAS("[vkn] merge/10s [3.6б] (MERGE=1, device ok)"); HAS("programs since start: merged 1");
+    { const char *mb = strstr(out, "MERGEBENCH"); if (mb) { const char *e = strchr(mb, '\n'); printf("%.*s\n", e ? (int)(e - mb) : 200, mb); } }   // [3.6б-2]
     CHECK(run(run_fit_pure, "run_fit_pure", out, sizeof out) == 0);   // [2.13]
     CHECK(run(run_fit, "run_fit", out, sizeof out) == 0); HAS("pool arrays fitted to the heap 1 in 1 programs (DM_VK_NATIVE_POOLFIT=1)"); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     CHECK(run(run_fit0, "run_fit0", out, sizeof out) == 0); HAS(RED "[vkn] draw: graphics program"); HAS("bindless heaps absent / too small (bundle ");
