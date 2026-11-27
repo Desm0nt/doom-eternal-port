@@ -11,6 +11,7 @@
 #include "../gfx/vkn/vkn_mprof.h"
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_sort.h"
+#include "hle_etr_vkn_merge.h"   // [3.6б-2] a sorted list's packets go through the merge's runs (equal pipelines are neighbours now)
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -22,6 +23,8 @@ void etr_vkn_draw_emit_end(int ctx) __attribute__((weak));
 uint64_t etr_vkn_frame_presents(void) __attribute__((weak));
 int etr_vkn_vis_sort_off(int ctx) __attribute__((weak));   // hle_etr_vkn_vis.c: the A/B class "б unsorted"
 void etr_vkn_merge_flush(int ctx) __attribute__((weak));   // [3.6б 27.11] hle_etr_vkn_merge.c: a held run came before the list (recorded first)
+int etr_vkn_merge_take(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr_vkn_mx *x) __attribute__((weak));   // [3.6б-2]
+int etr_vkn_merge_mode(void) __attribute__((weak));
 static const char *const k_ctx[CTX_N] = {"MAIN", "VIEW_MAIN", "MVP_CULLING", "STREAMING", "CLUSTER_SETUP_SHADOWS", "DEPTH_OCCLUSION", "CLUSTER_SETUP_TILES",
                                          "OPAQUE", "GPU_PARTICLE_SIMULATE", "LIGHTATLAS_FOG_DEFERRED", "EMISSIVE_BLEND", "POST_PROCESS_GUI", "END_FRAME"};
 
@@ -48,9 +51,9 @@ int etr_vkn_sort_class(uint64_t word, uint32_t nrt, int writer, int fs_storage, 
 
 // ---------------------------------------------------------------- statistics
 enum { S_TAKEN, S_LISTS, S_REPLAYED, S_BINDS_BASE, S_BINDS_SORTED, S_IB_BASE, S_IB_SORTED, S_MOVED, S_RUNS, S_RUN_DRAWS, S_CLASS_FLUSH,
-       S_CB_FLUSH, S_FULL_FLUSH, S_CHECKS, S_CHECK_BAD, S_FIRSTIDX, S_OFFSET_KEPT, S_NOMEM, S_MAXLIST, S_AB_OFF, S_N };
+       S_CB_FLUSH, S_FULL_FLUSH, S_CHECKS, S_CHECK_BAD, S_FIRSTIDX, S_OFFSET_KEPT, S_NOMEM, S_MAXLIST, S_AB_OFF, S_TO_MERGE, S_N };
 static const char *const k_sname[S_N] = {"taken", "lists", "replayed", "binds_base", "binds_sorted", "ib_base", "ib_sorted", "moved", "runs", "run_draws",
-                                        "class_flush", "cb_flush", "full_flush", "checks", "check_bad", "firstidx", "offset_kept", "nomem", "maxlist", "ab_off"};
+                                        "class_flush", "cb_flush", "full_flush", "checks", "check_bad", "firstidx", "offset_kept", "nomem", "maxlist", "ab_off", "to_merge"};
 static _Atomic uint64_t g_s[S_N];
 #define SADD(k, v) atomic_fetch_add_explicit(&g_s[k], (uint64_t)(v), RLX)
 uint64_t etr_vkn_sort_stat(const char *n) { for (int k = 0; k < S_N; k++) if (!strcmp(n, k_sname[k])) return atomic_load(&g_s[k]); return 0; }
@@ -60,6 +63,7 @@ typedef struct {
     VkCommandBuffer cb; int cls;
     etr_vkn_pkt *p; uint32_t n, cap;
     uint32_t *order;
+    etr_vkn_mx *x; uint8_t *hx; uint32_t xcap;   // [3.6б-2] a packet's merge facts (hx[i] = 1: x[i] is filled; the replay hands it to the merge)
 } slist;
 static slist g_l[CTX_N];
 int etr_vkn_sort_held(int ctx) { return ctx >= 0 && ctx < CTX_N ? (int)g_l[ctx].n : 0; }
@@ -126,18 +130,30 @@ static void replay(int ctx, slist *l) {
         if (!i || l->p[i].pipe != l->p[i - 1].pipe) bb++;
         if (!i || l->p[i].ib != l->p[i - 1].ib || l->p[i].ibo != l->p[i - 1].ibo || l->p[i].itype != l->p[i - 1].itype) ib0++;
     }
-    uint64_t pb = 0, ibb = 0, runs = 0, run_draws = 0, fi = 0, kept = 0; uint32_t run = 0;
+    uint64_t pb = 0, ibb = 0, runs = 0, run_draws = 0, fi = 0, kept = 0, tm = 0; uint32_t run = 0;
+    // [3.6б-2] sorted (mode 1 / 3) and the merge on: a packet with merge facts joins the merge's runs in the sorted order (exact: the list's
+    // draws commute, a run keeps the order it gets); one it does not take is recorded here after the held run (the merge's flush first)
+    const int to_merge = sorted && l->x && etr_vkn_merge_take && etr_vkn_merge_mode && etr_vkn_merge_mode() == 1;
+    int first = 1;
     for (uint32_t k = 0; k < n; k++) {
         const etr_vkn_pkt *p = &l->p[ord[k]];
         if (k && etr_vkn_sort_same_but_range(&l->p[ord[k - 1]], p)) run++;
         else { if (run) { runs++; run_draws += run + 1; } run = 0; }
+        if (to_merge && ord[k] < l->xcap && l->hx[ord[k]]) {
+            if (etr_vkn_merge_take(ctx, cb, p, &l->x[ord[k]])) { tm++; first = 1; continue; }
+        }
+        if (to_merge && etr_vkn_merge_flush) etr_vkn_merge_flush(ctx);
         const uint32_t sz = isz(p->itype);
         const int fidx = first_index && !p->indirect && p->ibo % sz == 0 && p->ibo / sz <= 0xffffffffull;
-        const int r = etr_vkn_draw_emit ? etr_vkn_draw_emit(ctx, cb, p, k == 0, fidx) : 0;
+        const int r = etr_vkn_draw_emit ? etr_vkn_draw_emit(ctx, cb, p, first, fidx) : 0;
+        first = 0;
         pb += r & 1; ibb += (r >> 1) & 1;
         if (fidx) fi++; else if (first_index) kept++;
     }
     if (run) { runs++; run_draws += run + 1; }
+    if (to_merge && etr_vkn_merge_flush) etr_vkn_merge_flush(ctx);
+    if (l->hx) memset(l->hx, 0, l->xcap);
+    SADD(S_TO_MERGE, tm);
     if (etr_vkn_draw_emit_end) etr_vkn_draw_emit_end(ctx);
     SADD(S_LISTS, 1); SADD(S_REPLAYED, n); SADD(S_BINDS_BASE, bb); SADD(S_BINDS_SORTED, pb); SADD(S_IB_BASE, ib0); SADD(S_IB_SORTED, ibb);
     SADD(S_RUNS, runs); SADD(S_RUN_DRAWS, run_draws); SADD(S_FIRSTIDX, fi); SADD(S_OFFSET_KEPT, kept);
@@ -151,7 +167,8 @@ void etr_vkn_sort_flush(int ctx) {
 }
 void etr_vkn_sort_flush_held(int ctx) { if (ctx >= 0 && ctx < CTX_N && g_l[ctx].n) replay(ctx, &g_l[ctx]); }   // [3.6б 27.11]
 static void flush_hook(uint32_t ctx) { etr_vkn_sort_flush((int)ctx); }
-int etr_vkn_sort_take(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p) {
+int etr_vkn_sort_take(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p) { return etr_vkn_sort_take_mx(ctx, cb, p, NULL); }
+int etr_vkn_sort_take_mx(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr_vkn_mx *x) {
     if (!g_inst || !g_mode || ctx < 0 || ctx >= CTX_N || !cb || !p || p->cls == ETR_SORT_C_KEEP) return 0;
     if (etr_vkn_vis_sort_off && etr_vkn_vis_sort_off(ctx)) { SADD(S_AB_OFF, 1); return 0; }   // (DM_VK_NATIVE_VIS_AB class "б unsorted")
     slist *l = &g_l[ctx];
@@ -169,6 +186,12 @@ int etr_vkn_sort_take(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p) {
         }
     }
     if (!l->n) { l->cb = cb; l->cls = p->cls; }
+    if (x && l->xcap < l->cap) {   // [3.6б-2] (no memory: the packet replays as before)
+        etr_vkn_mx *nx = realloc(l->x, sizeof *nx * l->cap); uint8_t *nh = nx ? realloc(l->hx, l->cap) : NULL;
+        if (nx) l->x = nx;
+        if (nh) { memset(nh + l->xcap, 0, l->cap - l->xcap); l->hx = nh; l->xcap = l->cap; }
+    }
+    if (l->hx && l->n < l->xcap) { l->hx[l->n] = x != NULL; if (x) l->x[l->n] = *x; }
     l->p[l->n] = *p; l->p[l->n].seq = l->n; l->n++;
     SADD(S_TAKEN, 1);
     return 1;
@@ -242,11 +265,12 @@ void etr_vkn_sort_census(void) {
     if (sum)
         LOG("%s[vkn] sort/10s [3.6 / 3.8] (SORT=%d, PREMERGE=%d): draws taken %.1f a frame in %.1f lists (longest since start %llu); pipeline binds %.1f a frame against %.1f in their own order; "
             "index binds %.1f against %.1f (firstIndex draws %.1f, offsets kept %.1f); draws moved %.1f; runs equal but the index range %.1f (%.1f draws: an indirect multi-draw could merge them); "
-            "lists cut by a class change %llu, by a full list %llu, lost with an unended recording %llu, no memory %llu; journal checks %llu, FAILED %llu; left in place by the A/B class \"б unsorted\" %.1f a frame",
+            "lists cut by a class change %llu, by a full list %llu, lost with an unended recording %llu, no memory %llu; journal checks %llu, FAILED %llu; left in place by the A/B class \"б unsorted\" %.1f a frame; "
+            "[3.6б-2] handed to the merge's runs %.1f a frame",
             d[S_CHECK_BAD] || d[S_CB_FLUSH] ? RED : "", g_mode, g_merge, (double)d[S_TAKEN] / fr, (double)d[S_LISTS] / fr, (unsigned long long)v[S_MAXLIST],
             (double)d[S_BINDS_SORTED] / fr, (double)d[S_BINDS_BASE] / fr, (double)d[S_IB_SORTED] / fr, (double)d[S_IB_BASE] / fr, (double)d[S_FIRSTIDX] / fr,
             (double)d[S_OFFSET_KEPT] / fr, (double)d[S_MOVED] / fr, (double)d[S_RUNS] / fr, (double)d[S_RUN_DRAWS] / fr, (unsigned long long)d[S_CLASS_FLUSH],
-            (unsigned long long)d[S_FULL_FLUSH], (unsigned long long)d[S_CB_FLUSH], (unsigned long long)d[S_NOMEM], (unsigned long long)d[S_CHECKS], (unsigned long long)d[S_CHECK_BAD], (double)d[S_AB_OFF] / fr);
+            (unsigned long long)d[S_FULL_FLUSH], (unsigned long long)d[S_CB_FLUSH], (unsigned long long)d[S_NOMEM], (unsigned long long)d[S_CHECKS], (unsigned long long)d[S_CHECK_BAD], (double)d[S_AB_OFF] / fr, (double)d[S_TO_MERGE] / fr);
     if (!g_census) return;
     for (int i = 0; i < CTX_N; i++) {
         ccen *c = &g_cc[i]; uint64_t x[N_N];

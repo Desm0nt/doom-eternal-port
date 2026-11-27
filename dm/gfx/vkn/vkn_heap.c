@@ -288,7 +288,8 @@ static int placeholder_make(void) {
 }
 
 // ---------------------------------------------------------------- the heap
-struct vkn_heap { int kind; uint32_t cap; VkDescriptorSetLayout layout; VkDescriptorPool pool; VkDescriptorSet set; pthread_mutex_t mu; };
+struct vkn_heap { int kind; uint32_t cap; VkDescriptorSetLayout layout; VkDescriptorPool pool; VkDescriptorSet set; pthread_mutex_t mu;
+                  uintptr_t *mobj; uint32_t *mlay; };   // [ETERNAL 3.6б-2] the mirror of every entry (view / sampler, layout): vkn_heap_entry
 static VkDescriptorType heap_type(int kind) { return kind == VKN_HEAP_TEX ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLER; }
 static int heap_fill(vkn_heap *h, uint32_t first, uint32_t n) {   // placeholder / default sampler into [first, first+n); under h->mu
     enum { B = 1024 };
@@ -296,6 +297,10 @@ static int heap_fill(vkn_heap *h, uint32_t first, uint32_t n) {   // placeholder
     for (uint32_t done = 0; done < n;) {
         const uint32_t k = n - done < B ? n - done : B;
         for (uint32_t i = 0; i < k; i++) { ii[i].sampler = g_samp_default; ii[i].imageView = g_ph_view; ii[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL; }
+        if (h->mobj) for (uint32_t i = 0; i < k; i++) {
+            __atomic_store_n(&h->mobj[first + done + i], h->kind == VKN_HEAP_TEX ? (uintptr_t)g_ph_view : (uintptr_t)g_samp_default, __ATOMIC_RELAXED);
+            __atomic_store_n(&h->mlay[first + done + i], (uint32_t)VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, __ATOMIC_RELAXED);
+        }
         VkWriteDescriptorSet w; memset(&w, 0, sizeof w);
         w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w.dstSet = h->set; w.dstBinding = 0; w.dstArrayElement = first + done; w.descriptorCount = k;
         w.descriptorType = heap_type(h->kind); w.pImageInfo = ii;
@@ -349,6 +354,8 @@ vkn_heap *vkn_heap_create(int kind, uint32_t want, uint32_t max, const char **wh
         if (cap <= 1024) { pthread_mutex_destroy(&h->mu); free(h); if (why) *why = "descriptor set creation failed"; return NULL; }
         cap /= 2;
     }
+    h->mobj = calloc(h->cap, sizeof *h->mobj); h->mlay = calloc(h->cap, sizeof *h->mlay);   // [3.6б-2] (no memory: no mirror, vkn_heap_entry says -1)
+    if (!h->mobj || !h->mlay) { free(h->mobj); free(h->mlay); h->mobj = NULL; h->mlay = NULL; }
     pthread_mutex_lock(&h->mu); heap_fill(h, 0, h->cap); pthread_mutex_unlock(&h->mu);
     atomic_fetch_add(&a_heaps, 1);
     vkn_logf("heap: %s heap of %u entries (wanted %u, cap %u, device limit %u%s)", kind == VKN_HEAP_TEX ? "texture" : "sampler", h->cap, want, max, lim, g_cfg.uab ? ", update-after-bind" : "");
@@ -357,7 +364,13 @@ vkn_heap *vkn_heap_create(int kind, uint32_t want, uint32_t max, const char **wh
 void vkn_heap_destroy(vkn_heap *h) {
     if (!h) return;
     vkDestroyDescriptorPool(dev(), h->pool, NULL); vkDestroyDescriptorSetLayout(dev(), h->layout, NULL);
-    pthread_mutex_destroy(&h->mu); free(h); atomic_fetch_sub(&a_heaps, 1);
+    pthread_mutex_destroy(&h->mu); free(h->mobj); free(h->mlay); free(h); atomic_fetch_sub(&a_heaps, 1);
+}
+int vkn_heap_entry(const vkn_heap *h, uint32_t idx, uint64_t *obj, VkImageLayout *layout) {   // [3.6б-2]
+    if (!h || !h->mobj || idx >= h->cap) return -1;
+    *obj = (uint64_t)__atomic_load_n(&h->mobj[idx], __ATOMIC_ACQUIRE);
+    if (layout) *layout = (VkImageLayout)__atomic_load_n(&h->mlay[idx], __ATOMIC_RELAXED);
+    return 0;
 }
 uint32_t vkn_heap_cap(const vkn_heap *h) { return h ? h->cap : 0; }
 VkDescriptorSetLayout vkn_heap_layout(const vkn_heap *h) { return h ? h->layout : VK_NULL_HANDLE; }
@@ -368,7 +381,12 @@ static int heap_put(vkn_heap *h, uint32_t idx, VkImageView v, VkSampler s, VkIma
     VkWriteDescriptorSet w; memset(&w, 0, sizeof w);
     w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w.dstSet = h->set; w.dstBinding = 0; w.dstArrayElement = idx; w.descriptorCount = 1;
     w.descriptorType = heap_type(h->kind); w.pImageInfo = &ii;
-    pthread_mutex_lock(&h->mu); vkUpdateDescriptorSets(dev(), 1, &w, 0, NULL); pthread_mutex_unlock(&h->mu);
+    pthread_mutex_lock(&h->mu); vkUpdateDescriptorSets(dev(), 1, &w, 0, NULL);
+    if (h->mobj) {   // [3.6б-2] what the entry now holds
+        __atomic_store_n(&h->mlay[idx], (uint32_t)ii.imageLayout, __ATOMIC_RELAXED);
+        __atomic_store_n(&h->mobj[idx], h->kind == VKN_HEAP_TEX ? (uintptr_t)ii.imageView : (uintptr_t)ii.sampler, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&h->mu);
     atomic_fetch_add(&a_hwrites, 1);
     return 0;
 }

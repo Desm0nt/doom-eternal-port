@@ -23,7 +23,7 @@ uint64_t etr_vkn_frame_presents(void) __attribute__((weak));
 static const char *const k_ctx[CTX_N] = {"MAIN", "VIEW_MAIN", "MVP_CULLING", "STREAMING", "CLUSTER_SETUP_SHADOWS", "DEPTH_OCCLUSION", "CLUSTER_SETUP_TILES",
                                          "OPAQUE", "GPU_PARTICLE_SIMULATE", "LIGHTATLAS_FOG_DEFERRED", "EMISSIVE_BLEND", "POST_PROCESS_GUI", "END_FRAME"};
 
-static int g_inst, g_req = 1, g_max = 256, g_sync;
+static int g_inst, g_req = 1, g_max = 256, g_sync, g_tex = 1, g_cond = 1;   // [3.6б-2] g_tex / g_cond: DM_VK_NATIVE_MERGE_TEX / _COND
 static _Atomic int g_dev;   // 0 not checked yet (no device), 1 multi-draw usable, -1 not
 static _Atomic uint32_t g_max_locs = 16;
 
@@ -32,7 +32,8 @@ static const char *const k_pwhy[ETR_MRG_P_N] = {"-", "off", "a geometry / tessel
 const char *etr_vkn_merge_pwhy(int why) { return why >= 0 && why < ETR_MRG_P_N ? k_pwhy[why] : "?"; }
 static const char *const k_rwhy[ETR_MRG_R_N] = {"-", "program not mergeable", "merged pipeline not built yet", "indirect", "instance-rate stream", "geometry / tessellation",
                                                "pipeline", "layout", "set", "writer set", "dynamic state", "index buffer", "index offset", "vertex buffers",
-                                               "stream offsets (not one vertexOffset)", "VertexIndex", "dynamic offset (not a delta block)", "delta outside the window", "run full"};
+                                               "stream offsets (not one vertexOffset)", "VertexIndex", "dynamic offset (not a delta block)", "delta outside the window", "run full",
+                                               "a texture not as the heap holds it", "a condition the program cannot carry"};
 const char *etr_vkn_merge_rwhy(int why) { return why >= 0 && why < ETR_MRG_R_N ? k_rwhy[why] : "?"; }
 
 // ---------------------------------------------------------------- the device
@@ -56,13 +57,30 @@ int etr_vkn_merge_mode(void) {
 uint32_t etr_vkn_merge_max_locs(void) { dev_check(); return atomic_load(&g_max_locs); }
 static _Atomic uint64_t g_pw[ETR_MRG_P_N];
 void etr_vkn_merge_note_prog(int why) { if (why >= 0 && why < ETR_MRG_P_N) atomic_fetch_add_explicit(&g_pw[why], 1, RLX); }
+int etr_vkn_merge_tex_on(void) { return g_tex; }
+int etr_vkn_merge_cond_on(void) { return g_cond; }
+static _Atomic uint64_t g_pf_tex, g_pf_texn, g_pf_cond, g_pf_fell1, g_pf_fell2;   // [3.6б-2] programs with bindless textures (and how many), with the condition, plans tried again
+void etr_vkn_merge_note_feat(int ntex, int cond, int fell) {
+    if (ntex) { atomic_fetch_add_explicit(&g_pf_tex, 1, RLX); atomic_fetch_add_explicit(&g_pf_texn, (uint64_t)ntex, RLX); }
+    if (cond) atomic_fetch_add_explicit(&g_pf_cond, 1, RLX);
+    if (fell == 1) atomic_fetch_add_explicit(&g_pf_fell1, 1, RLX); else if (fell == 2) atomic_fetch_add_explicit(&g_pf_fell2, 1, RLX);
+}
 
 // ---------------------------------------------------------------- the plan of a program (pure)
 int etr_vkn_merge_plan_prog(const etr_vkn_mdyn *d, uint32_t nd, uint16_t vs_inputs, const etr_mrg_scan_t *vs, const etr_mrg_scan_t *fs, uint32_t max_locs,
                             etr_vkn_mprog *mp, etr_mrg_plan *pvs, etr_mrg_plan *pfs) {
+    return etr_vkn_merge_plan_prog2(d, nd, vs_inputs, vs, fs, max_locs, NULL, mp, pvs, pfs);
+}
+int etr_vkn_merge_plan_prog2(const etr_vkn_mdyn *d, uint32_t nd, uint16_t vs_inputs, const etr_mrg_scan_t *vs, const etr_mrg_scan_t *fs, uint32_t max_locs,
+                             const etr_vkn_mplan_in *in, etr_vkn_mprog *mp, etr_mrg_plan *pvs, etr_mrg_plan *pfs) {
     memset(mp, 0, sizeof *mp); memset(pvs, 0, sizeof *pvs); memset(pfs, 0, sizeof *pfs);
-    for (int k = 0; k < ETR_SORT_NDYN; k++) mp->dword[k] = -1;
-    mp->vid_word = -1;
+    for (int k = 0; k < ETR_SORT_NDYN; k++) { mp->dword[k] = -1; mp->foot[k] = ETR_MRG_FOOT_ANY; }
+    for (int k = 0; k < ETR_MRG_TEXN; k++) mp->tword[k] = -1;
+    mp->vid_word = -1; mp->cond_word = -1;
+    const uint32_t ntex = in && in->tex ? in->ntex : 0, condw = in && in->cond ? 1 : 0;
+    if (ntex > ETR_MRG_TEXN) return ETR_MRG_P_WORDS;
+    uint32_t nfst = 0, nvst = 0;
+    for (uint32_t t = 0; t < ntex; t++) { if (in->tex[t].stage == 4 && fs) nfst++; else if (in->tex[t].stage == 0) nvst++; else return ETR_MRG_P_STAGES; }
     if (!vs || !vs->ok || (fs && !fs->ok)) return ETR_MRG_P_SPV;
     if (nd > ETR_SORT_NDYN) return ETR_MRG_P_WORDS;
     if (vs->builtins & (ETR_MRG_B_INSTANCE | ETR_MRG_B_BASEI | ETR_MRG_B_DRAW | ETR_MRG_B_BASEV)) return ETR_MRG_P_BUILTIN;
@@ -71,9 +89,9 @@ int etr_vkn_merge_plan_prog(const etr_vkn_mdyn *d, uint32_t nd, uint16_t vs_inpu
         if (!d[k].delta) continue;
         if (d[k].stage == 4 && fs) nfsd++; else if (d[k].stage == 0) nvsd++; else return ETR_MRG_P_STAGES;
     }
-    const uint32_t nfv = (nfsd + 3) / 4, w0 = 8 + 4 * nfv, vidw = vs->builtins & ETR_MRG_B_VERTEX ? 1 : 0;
-    const uint32_t words = w0 + vidw + nvsd; uint32_t nvec = (words + 3) / 4; if (nvec < 2) nvec = 2;
-    if (nvec > ETR_MRG_VECS || nfsd > ETR_MRG_BLKS || nvsd > ETR_MRG_BLKS) return ETR_MRG_P_WORDS;
+    const uint32_t nfv = (nfsd + nfst + 3) / 4, w0 = 8 + 4 * nfv, vidw = vs->builtins & ETR_MRG_B_VERTEX ? 1 : 0;
+    const uint32_t words = w0 + vidw + condw + nvsd + nvst; uint32_t nvec = (words + 3) / 4; if (nvec < 2) nvec = 2;
+    if (nvec > ETR_MRG_VECS || nfsd > ETR_MRG_BLKS || nvsd > ETR_MRG_BLKS || nfst > ETR_MRG_BLKS || nvst > ETR_MRG_BLKS) return ETR_MRG_P_WORDS;
     const uint32_t nf = 1 + nfv;
     const uint32_t used = (uint32_t)vs_inputs | vs->in_locs;
     for (uint32_t v = 0, l = 0; v < nvec; v++) {
@@ -87,12 +105,25 @@ int etr_vkn_merge_plan_prog(const etr_vkn_mdyn *d, uint32_t nd, uint16_t vs_inpu
     for (uint32_t k = 0; k < nd; k++) {
         if (!d[k].delta) continue;
         const int f = d[k].stage == 4;
-        const uint32_t word = f ? 8 + fi++ : w0 + vidw + vi++;
+        const uint32_t word = f ? 8 + fi++ : w0 + vidw + condw + vi++;
         mp->dword[k] = (int8_t)word;
         etr_mrg_plan *pp = f ? pfs : pvs;
-        pp->blk[pp->nblk++] = (etr_mrg_blk){d[k].set, d[k].binding, (uint8_t)(word / 4), (uint8_t)(word % 4)};
+        pp->blk[pp->nblk++] = (etr_mrg_blk){d[k].set, d[k].binding, (uint8_t)(word / 4), (uint8_t)(word % 4), (uint8_t)k};
     }
     if (vidw) { mp->vid_word = (int8_t)w0; pvs->vid = 1; pvs->vid_vec = (uint8_t)(w0 / 4); pvs->vid_comp = (uint8_t)(w0 % 4); }
+    if (condw) {   // [3.6б-2]
+        const uint32_t cw = w0 + vidw; mp->cond_word = (int8_t)cw;
+        pvs->cond = 1; pvs->cond_vec = (uint8_t)(cw / 4); pvs->cond_comp = (uint8_t)(cw % 4); pvs->cond_set = in->cond_set;
+    }
+    for (uint32_t t = 0; t < ntex; t++) {   // [3.6б-2] the texture handles: FS after its deltas, VS after its deltas
+        const int f = in->tex[t].stage == 4;
+        const uint32_t word = f ? 8 + fi++ : w0 + vidw + condw + vi++;
+        etr_mrg_plan *pp = f ? pfs : pvs;
+        pp->tex[pp->ntex++] = (etr_mrg_blk){in->tex[t].set, in->tex[t].binding, (uint8_t)(word / 4), (uint8_t)(word % 4), (uint8_t)t};
+        mp->tb[mp->ntex] = in->tex[t].b; mp->tword[mp->ntex] = (int8_t)word; mp->ntex++;
+    }
+    pvs->tex_set = pfs->tex_set = in ? in->tex_set : 0; pvs->samp_set = pfs->samp_set = in ? in->samp_set : 0;
+    pvs->tex_cap = pfs->tex_cap = in ? in->tex_cap : 0; pvs->samp_cap = pfs->samp_cap = in ? in->samp_cap : 0;
     pvs->stage = 0; pvs->pc_vec = 0; pvs->in_first = 0; pvs->in_n = nvec; pvs->fwd_n = nf;
     for (uint32_t v = 0; v < nvec; v++) pvs->in_loc[v] = mp->loc[v];
     for (uint32_t v = 0; v < nf; v++) pvs->fwd_loc[v] = start + v;
@@ -100,6 +131,19 @@ int etr_vkn_merge_plan_prog(const etr_vkn_mdyn *d, uint32_t nd, uint16_t vs_inpu
     mp->nvec = (uint8_t)nvec; mp->nf = (uint8_t)nf; mp->fwd_loc = (uint8_t)start;
     return ETR_MRG_P_OK;
 }
+void etr_vkn_merge_set_foot(etr_vkn_mprog *mp, const etr_mrg_plan *pv, const etr_mrg_res *rv, const etr_mrg_plan *pf, const etr_mrg_res *rf) {
+    for (int q = 0; q < ETR_SORT_NDYN; q++) mp->foot[q] = mp->dword[q] >= 0 ? 0 : ETR_MRG_FOOT_ANY;
+    for (int s = 0; s < 2; s++) {
+        const etr_mrg_plan *p = s ? pf : pv; const etr_mrg_res *r = s ? rf : rv;
+        if (!p || !r) continue;
+        for (uint32_t k = 0; k < p->nblk && k < ETR_MRG_BLKS; k++) {
+            uint16_t *f = &mp->foot[p->blk[k].q % ETR_SORT_NDYN]; const uint16_t v = r->foot[k];
+            if (*f != ETR_MRG_FOOT_ANY && (v == ETR_MRG_FOOT_ANY || v > *f)) *f = v;
+        }
+    }
+}
+// [3.6б-2] what a draw's delta block needs of the window: its footprint, at most its own range (rows past it read 0 through the select)
+static uint32_t need_rows(const etr_vkn_mprog *mp, uint32_t q, uint32_t rows) { const uint32_t f = mp->foot[q]; return f < rows ? f : rows; }
 
 // ---------------------------------------------------------------- the run rules (pure)
 static uint64_t isz(uint32_t itype) { return itype == VK_INDEX_TYPE_UINT32 ? 4 : 2; }
@@ -111,15 +155,23 @@ int etr_vkn_merge_alone(const etr_vkn_pkt *p, const etr_vkn_mx *x) {
     if (!x->wset) return ETR_MRG_R_SET;
     if (p->ibo % isz(p->itype) || p->ibo / isz(p->itype) > 0xffffffffull) return ETR_MRG_R_FIRSTIDX;
     if (p->ndyn > ETR_SORT_NDYN || p->nvb > ETR_SORT_NVB) return ETR_MRG_R_LAYOUT;
+    if (x->tbad) return ETR_MRG_R_TEXHEAP;   // [3.6б-2]
+    if (x->cw && x->mp->cond_word < 0) return ETR_MRG_R_COND;
+    if (x->mp->cond_word >= 0 && !x->cset) return ETR_MRG_R_SET;
     if (!x->mpipe) return ETR_MRG_R_NOPIPE;
     return ETR_MRG_R_OK;
 }
-int etr_vkn_merge_pair(const etr_vkn_pkt *a, const etr_vkn_mx *ax, const etr_vkn_pkt *b, const etr_vkn_mx *bx, int32_t *vo) {
-    *vo = 0;
+int etr_vkn_merge_pair(const etr_vkn_pkt *a, const etr_vkn_mx *ax, const etr_vkn_pkt *b, const etr_vkn_mx *bx, int32_t *vo) { return etr_vkn_merge_pair2(a, ax, b, bx, vo, NULL); }
+static int set_sub(const etr_vkn_mx *ax, const etr_vkn_mx *bx) {   // [3.6б-2] the first kind of binding whose descriptors differ
+    for (int k = 0; k < ETR_MRG_SC_N; k++) if (ax->sh[k] != bx->sh[k]) return ETR_MRG_S_SET_TEX + k;
+    return ETR_MRG_S_SET_TEX + ETR_MRG_SC_OTHER;
+}
+int etr_vkn_merge_pair2(const etr_vkn_pkt *a, const etr_vkn_mx *ax, const etr_vkn_pkt *b, const etr_vkn_mx *bx, int32_t *vo, int *sub) {
+    *vo = 0; if (sub) *sub = 0;
     int why = etr_vkn_merge_alone(b, bx); if (why) return why;
     if (a->pipe != b->pipe || ax->mpipe != bx->mpipe) return ETR_MRG_R_PIPE;
-    if (a->pl != b->pl || a->wpl != b->wpl || a->si != b->si || a->hs[0] != b->hs[0] || a->hs[1] != b->hs[1] || ax->mp != bx->mp) return ETR_MRG_R_LAYOUT;
-    if (ax->wset != bx->wset || a->ndyn != b->ndyn) return ETR_MRG_R_SET;
+    if (a->pl != b->pl || a->wpl != b->wpl || a->si != b->si || a->hs[0] != b->hs[0] || a->hs[1] != b->hs[1] || ax->mp != bx->mp || ax->cset != bx->cset || ax->cpl != bx->cpl) return ETR_MRG_R_LAYOUT;
+    if (ax->wset != bx->wset || a->ndyn != b->ndyn) { if (sub) *sub = set_sub(ax, bx); return ETR_MRG_R_SET; }
     if (a->wset != b->wset) return ETR_MRG_R_WSET;
     if (memcmp(&a->dv, &b->dv, sizeof a->dv)) return ETR_MRG_R_DYNSTATE;
     if (a->ib != b->ib || a->itype != b->itype) return ETR_MRG_R_IB;
@@ -136,9 +188,12 @@ int etr_vkn_merge_pair(const etr_vkn_pkt *a, const etr_vkn_mx *ax, const etr_vkn
     if (k < -2147483647ll || k > 2147483647ll) return ETR_MRG_R_VBOFF;
     const etr_vkn_mprog *mp = bx->mp;
     for (uint32_t q = 0; q < b->ndyn; q++) {
-        if (mp->dword[q] < 0) { if (a->dyn[q] != b->dyn[q]) return ETR_MRG_R_DYN; continue; }
+        if (mp->dword[q] < 0) { if (a->dyn[q] != b->dyn[q]) { if (sub) *sub = bx->rows[q] ? ETR_MRG_S_DYN_UBO : ETR_MRG_S_DYN_SSBO; return ETR_MRG_R_DYN; } continue; }
         const int64_t dd = (int64_t)b->dyn[q] - (int64_t)a->dyn[q];
-        if (dd < 0 || dd % 16 || bx->win[q] != ax->win[q] || dd / 16 > 0xffff || dd / 16 + bx->rows[q] > ax->win[q]) return ETR_MRG_R_WIN;
+        if (dd < 0 || dd % 16 || bx->win[q] != ax->win[q] || dd / 16 > 0xffff || dd / 16 + need_rows(mp, q, bx->rows[q]) > ax->win[q]) {
+            if (sub) *sub = bx->win[q] != ax->win[q] || ax->win[q] <= ax->rows[q] ? ETR_MRG_S_NOWIN : dd < 0 ? ETR_MRG_S_BELOW : dd % 16 ? ETR_MRG_S_ALIGN : ETR_MRG_S_ABOVE;
+            return ETR_MRG_R_WIN;
+        }
     }
     *vo = (int32_t)k;
     return ETR_MRG_R_OK;
@@ -151,6 +206,8 @@ void etr_vkn_merge_record(const etr_vkn_pkt *a, const etr_vkn_pkt *b, const etr_
     for (uint32_t q = 0; q < b->ndyn; q++)
         if (mp->dword[q] >= 0) rec[mp->dword[q]] = (uint32_t)((b->dyn[q] - a->dyn[q]) / 16) | (uint32_t)bx->rows[q] << 16;
     if (mp->vid_word >= 0) rec[mp->vid_word] = (uint32_t)vo;
+    if (mp->cond_word >= 0) rec[mp->cond_word] = bx->cw;   // [3.6б-2]
+    for (uint32_t t = 0; t < mp->ntex && t < ETR_MRG_TEXN; t++) rec[mp->tword[t]] = bx->th[t];
     cmd[0] = b->count; cmd[1] = 1; cmd[2] = (uint32_t)(b->ibo / isz(b->itype)); cmd[3] = (uint32_t)vo; cmd[4] = j;
 }
 int etr_vkn_merge_check(const etr_vkn_pkt *a, const etr_vkn_mx *ax, const etr_vkn_pkt *b, const etr_vkn_mx *bx, const uint32_t *rec, const uint32_t cmd[5], uint32_t j) {
@@ -167,20 +224,29 @@ int etr_vkn_merge_check(const etr_vkn_pkt *a, const etr_vkn_mx *ax, const etr_vk
     for (uint32_t q = 0; q < b->ndyn; q++) {
         if (mp->dword[q] < 0) { if (a->dyn[q] != b->dyn[q]) return 10; continue; }
         const uint32_t dw = rec[mp->dword[q]], dr = dw & 0xffff, nr = dw >> 16;
-        if ((uint64_t)a->dyn[q] + 16ull * dr != b->dyn[q] || nr != bx->rows[q] || dr + nr > ax->win[q]) return 9;
+        if ((uint64_t)a->dyn[q] + 16ull * dr != b->dyn[q] || nr != bx->rows[q] || dr + need_rows(mp, q, nr) > ax->win[q]) return 9;
     }
     if (mp->vid_word >= 0 && (int32_t)rec[mp->vid_word] != vo) return 11;
+    if (mp->cond_word >= 0 ? rec[mp->cond_word] != bx->cw : bx->cw != 0) return 12;   // [3.6б-2]
+    for (uint32_t t = 0; t < mp->ntex && t < ETR_MRG_TEXN; t++) if (!(mp->tunused >> t & 1) && (rec[mp->tword[t]] != bx->th[t] || bx->tbad)) return 13;
     return 0;
 }
 
 // ---------------------------------------------------------------- statistics
 enum { S_OFFERED, S_TAKEN, S_RUNS, S_RUN_DRAWS, S_SINGLE, S_LONGEST, S_CHECKS, S_CHECK_BAD, S_BREQ, S_BUILT, S_BFAIL, S_RQFULL, S_NORING, S_EMITFAIL, S_LOST, S_N };
 static const char *const k_sname[S_N] = {"offered", "taken", "runs", "run_draws", "single", "longest", "checks", "check_bad", "breq", "built", "bfail", "rqfull", "noring", "emitfail", "lost"};
-static _Atomic uint64_t g_s[S_N], g_cs[CTX_N][S_N], g_why[CTX_N][ETR_MRG_R_N];
+static _Atomic uint64_t g_s[S_N], g_cs[CTX_N][S_N], g_why[CTX_N][ETR_MRG_R_N], g_sub[CTX_N][ETR_MRG_S_N], g_skip[CTX_N][ETR_MRG_K_N];
+static const char *const k_sub[ETR_MRG_S_N] = {"-", "window: the block has no window (no room after it)", "window: below the first draw's block", "window: past the window",
+                                              "window: not a 16-byte step", "set: textures", "set: uniform blocks", "set: storage blocks", "set: other bindings",
+                                              "dynamic offset: a uniform block", "dynamic offset: a storage block"};
+static const char *const k_skip[ETR_MRG_K_N] = {"under a condition", "other visibility work", "program not merged", "indirect", "geometry stage back", "taken by the sort"};
+void etr_vkn_merge_note_skip(int ctx, int why) { if (ctx >= 0 && ctx < CTX_N && why >= 0 && why < ETR_MRG_K_N) atomic_fetch_add_explicit(&g_skip[ctx][why], 1, RLX); }
 #define SADD(k, v) atomic_fetch_add_explicit(&g_s[k], (uint64_t)(v), RLX)
 #define CADD(c, k, v) atomic_fetch_add_explicit(&g_cs[c][k], (uint64_t)(v), RLX)
 uint64_t etr_vkn_merge_stat(const char *n) {
     for (int k = 0; k < S_N; k++) if (!strcmp(n, k_sname[k])) return atomic_load(&g_s[k]);
+    if (!strncmp(n, "sub:", 4)) { const int w = atoi(n + 4); uint64_t s = 0; if (w >= 0 && w < ETR_MRG_S_N) for (int c = 0; c < CTX_N; c++) s += atomic_load(&g_sub[c][w]); return s; }
+    if (!strncmp(n, "skip:", 5)) { const int w = atoi(n + 5); uint64_t s = 0; if (w >= 0 && w < ETR_MRG_K_N) for (int c = 0; c < CTX_N; c++) s += atomic_load(&g_skip[c][w]); return s; }
     if (!strncmp(n, "why:", 4)) { const int w = atoi(n + 4); uint64_t s = 0; if (w >= 0 && w < ETR_MRG_R_N) for (int c = 0; c < CTX_N; c++) s += atomic_load(&g_why[c][w]); return s; }
     return 0;
 }
@@ -230,10 +296,11 @@ int etr_vkn_merge_take(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const 
     const int why = etr_vkn_merge_alone(p, x);
     if (why) { atomic_fetch_add_explicit(&g_why[ctx][why], 1, RLX); return 0; }
     if (r->n) {
-        int32_t vo = 0; int w2 = etr_vkn_merge_pair(&r->d[0].p, &r->d[0].x, p, x, &vo);
+        int32_t vo = 0; int sub = 0; int w2 = etr_vkn_merge_pair2(&r->d[0].p, &r->d[0].x, p, x, &vo, &sub);
         if (!w2 && r->n >= (uint32_t)g_max) w2 = ETR_MRG_R_FULL;
         if (!w2) { mdraw *m = &r->d[r->n++]; m->p = *p; m->x = *x; m->vo = vo; SADD(S_TAKEN, 1); CADD(ctx, S_TAKEN, 1); return 1; }
         atomic_fetch_add_explicit(&g_why[ctx][w2], 1, RLX);
+        if (sub > 0 && sub < ETR_MRG_S_N) atomic_fetch_add_explicit(&g_sub[ctx][sub], 1, RLX);
         flush_run(ctx, r);
     }
     if (!r->cap) {
@@ -306,15 +373,17 @@ VkShaderModule etr_vkn_merge_flag_module(int kind, uint32_t set, uint32_t loc) {
 static int env_int(const char *n, int d) { const char *e = getenv(n); return e && *e ? (int)strtol(e, NULL, 0) : d; }
 void etr_vkn_merge_install(void) {
     if (g_inst || etr_vkn_mode() != VKN_NATIVE) return;
-    g_req = env_int("DM_VK_NATIVE_MERGE", 1); if (g_req < 0 || g_req > 2) g_req = 1;
+    g_req = env_int("DM_VK_NATIVE_MERGE", 0); if (g_req < 0 || g_req > 2) g_req = 0;   // [3.6б-2] default 0 until the phone proves the runs (wave 4 brief)
+    g_tex = env_int("DM_VK_NATIVE_MERGE_TEX", 1) != 0; g_cond = env_int("DM_VK_NATIVE_MERGE_COND", 1) != 0;
     g_max = env_int("DM_VK_NATIVE_MERGE_MAX", 256); if (g_max < 2) g_max = 2; if (g_max > 4096) g_max = 4096;
     g_inst = 1;
     static const char *const k_m[3] = {"off (one draw a command, as before 3.6б)", "runs merged into indirect multi-draws", "verify (runs formed and checked, drawn one by one)"};
-    LOG("[vkn] merge (3.6б): DM_VK_NATIVE_MERGE=%d = %s; longest run %d (DM_VK_NATIVE_MERGE_MAX); census every 10 s", g_req, k_m[g_req], g_max);
+    LOG("[vkn] merge (3.6б): DM_VK_NATIVE_MERGE=%d = %s; longest run %d (DM_VK_NATIVE_MERGE_MAX); [3.6б-2] bindless textures %d (DM_VK_NATIVE_MERGE_TEX), "
+        "the \"в\" condition in the record %d (DM_VK_NATIVE_MERGE_COND); census every 10 s", g_req, k_m[g_req], g_max, g_tex, g_cond);
 }
 void etr_vkn_merge_census(void) {
     if (!g_inst || !g_req) return;
-    static uint64_t last[S_N], clast[CTX_N][S_N], wlast[CTX_N][ETR_MRG_R_N], pf;
+    static uint64_t last[S_N], clast[CTX_N][S_N], wlast[CTX_N][ETR_MRG_R_N], slast[CTX_N][ETR_MRG_S_N], klast[CTX_N][ETR_MRG_K_N], pf;
     uint64_t d[S_N], sum = 0;
     for (int k = 0; k < S_N; k++) { const uint64_t v = atomic_load(&g_s[k]); d[k] = v - last[k]; if (k != S_LONGEST) sum += d[k]; last[k] = v; }
     const uint64_t f = etr_vkn_frame_presents ? etr_vkn_frame_presents() : 0, df = f > pf ? f - pf : 0; pf = f;
@@ -323,28 +392,42 @@ void etr_vkn_merge_census(void) {
     char pw[400]; int pa = 0; pw[0] = '-'; pw[1] = 0;
     for (int k = 0; k < ETR_MRG_P_N && pa < (int)sizeof pw - 80; k++) { const uint64_t v = atomic_load(&g_pw[k]); if (v) pa += snprintf(pw + pa, sizeof pw - (size_t)pa, "%s%s %llu", pa ? ", " : "", k ? k_pwhy[k] : "merged", (unsigned long long)v); }
     LOG("%s[vkn] merge/10s [3.6б] (MERGE=%d, device %s): draws held %.1f a frame; runs of 2+ %.1f a frame (%.1f draws, longest since start %llu), alone %.1f; pipelines asked %llu, built %llu, "
-        "failed %llu, table full %llu; ring failures %llu, record failures %llu, lost with an unended recording %llu; [=2] runs checked %llu, MISMATCHES %llu; programs since start: %s",
+        "failed %llu, table full %llu; ring failures %llu, record failures %llu, lost with an unended recording %llu; [=2] runs checked %llu, MISMATCHES %llu; programs since start: %s; "
+        "[3.6б-2] merged programs with bindless textures %llu (%llu textures), with the condition %llu, merged without the textures %llu / without both %llu",
         d[S_CHECK_BAD] || d[S_BFAIL] ? RED : "", g_req, atomic_load(&g_dev) > 0 ? "ok" : "lacks multi-draw", (double)d[S_TAKEN] / fr, (double)d[S_RUNS] / fr, (double)d[S_RUN_DRAWS] / fr,
         (unsigned long long)atomic_load(&g_s[S_LONGEST]), (double)d[S_SINGLE] / fr, (unsigned long long)d[S_BREQ], (unsigned long long)d[S_BUILT], (unsigned long long)d[S_BFAIL],
-        (unsigned long long)d[S_RQFULL], (unsigned long long)d[S_NORING], (unsigned long long)d[S_EMITFAIL], (unsigned long long)d[S_LOST], (unsigned long long)d[S_CHECKS], (unsigned long long)d[S_CHECK_BAD], pw);
+        (unsigned long long)d[S_RQFULL], (unsigned long long)d[S_NORING], (unsigned long long)d[S_EMITFAIL], (unsigned long long)d[S_LOST], (unsigned long long)d[S_CHECKS], (unsigned long long)d[S_CHECK_BAD], pw,
+        (unsigned long long)atomic_load(&g_pf_tex), (unsigned long long)atomic_load(&g_pf_texn), (unsigned long long)atomic_load(&g_pf_cond), (unsigned long long)atomic_load(&g_pf_fell1),
+        (unsigned long long)atomic_load(&g_pf_fell2));
     for (int c = 0; c < CTX_N; c++) {
         uint64_t x[S_N], w[ETR_MRG_R_N], nw = 0;
         for (int k = 0; k < S_N; k++) { const uint64_t v = atomic_load(&g_cs[c][k]); x[k] = v - clast[c][k]; clast[c][k] = v; }
         for (int k = 0; k < ETR_MRG_R_N; k++) { const uint64_t v = atomic_load(&g_why[c][k]); w[k] = v - wlast[c][k]; wlast[c][k] = v; nw += w[k]; }
-        if (x[S_OFFERED] < 50) continue;
-        const double D = (double)x[S_OFFERED], cmds = (double)(x[S_OFFERED] - x[S_RUN_DRAWS] + x[S_RUNS]);
+        uint64_t sb[ETR_MRG_S_N], kb[ETR_MRG_K_N], nk = 0, ns = 0;
+        for (int k = 0; k < ETR_MRG_S_N; k++) { const uint64_t v = atomic_load(&g_sub[c][k]); sb[k] = v - slast[c][k]; slast[c][k] = v; ns += sb[k]; }
+        for (int k = 0; k < ETR_MRG_K_N; k++) { const uint64_t v = atomic_load(&g_skip[c][k]); kb[k] = v - klast[c][k]; klast[c][k] = v; nk += kb[k]; }
+        if (x[S_OFFERED] < 50 && nk < 50) continue;
+        const double D = x[S_OFFERED] ? (double)x[S_OFFERED] : 1.0, cmds = (double)(x[S_OFFERED] - x[S_RUN_DRAWS] + x[S_RUNS]);
         char why[900]; int at = 0; why[0] = 0;
-        for (int k = 1; k < ETR_MRG_R_N && at < (int)sizeof why - 80; k++) if (w[k]) at += snprintf(why + at, sizeof why - (size_t)at, "%s%s %.1f %%", at ? ", " : "", k_rwhy[k], 100.0 * (double)w[k] / D);
+        for (int k = 1; k < ETR_MRG_R_N && at < (int)sizeof why - 80; k++) { if (w[k]) at += snprintf(why + at, sizeof why - (size_t)at, "%s%s %.1f %%", at ? ", " : "", k_rwhy[k], 100.0 * (double)w[k] / D); }
+        char sw[700]; int sa = 0; sw[0] = 0;   // [3.6б-2] the finer reasons (of the offered draws), the draws never offered (a frame)
+        for (int k = 1; k < ETR_MRG_S_N && sa < (int)sizeof sw - 90; k++) { if (sb[k]) sa += snprintf(sw + sa, sizeof sw - (size_t)sa, "%s%s %.1f %%", sa ? ", " : "", k_sub[k], 100.0 * (double)sb[k] / D); }
+        char kw[500]; int ka = 0; kw[0] = 0;
+        for (int k = 0; k < ETR_MRG_K_N && ka < (int)sizeof kw - 60; k++) { if (kb[k]) ka += snprintf(kw + ka, sizeof kw - (size_t)ka, "%s%s %.1f", ka ? ", " : "", k_skip[k], (double)kb[k] / fr); }
         LOG("[vkn] merge/10s [3.6б] %s: draws offered %.1f a frame, in runs of 2+ %.1f (%.1f runs, %.2f draws a run, longest %llu) -> draw commands %.1f instead of %.1f (-%.1f %%); "
-            "why a draw ended a run / was not held: %s",
-            k_ctx[c], D / fr, (double)x[S_RUN_DRAWS] / fr, (double)x[S_RUNS] / fr, x[S_RUNS] ? (double)x[S_RUN_DRAWS] / (double)x[S_RUNS] : 0.0, (unsigned long long)atomic_load(&g_cs[c][S_LONGEST]),
-            cmds / fr, D / fr, D > 0 ? 100.0 * (D - cmds) / D : 0.0, nw ? why : "-");
+            "why a draw ended a run / was not held: %s; finer [3.6б-2]: %s; not offered (a frame): %s",
+            k_ctx[c], (double)x[S_OFFERED] / fr, (double)x[S_RUN_DRAWS] / fr, (double)x[S_RUNS] / fr, x[S_RUNS] ? (double)x[S_RUN_DRAWS] / (double)x[S_RUNS] : 0.0, (unsigned long long)atomic_load(&g_cs[c][S_LONGEST]),
+            cmds / fr, (double)x[S_OFFERED] / fr, x[S_OFFERED] ? 100.0 * (D - cmds) / D : 0.0, nw ? why : "-", ns ? sw : "-", nk ? kw : "-");
     }
 }
 void etr_vkn_merge_test_reset(int mode, int max_run) {
-    for (int c = 0; c < CTX_N; c++) { g_r[c].n = 0; for (int k = 0; k < S_N; k++) atomic_store(&g_cs[c][k], 0); for (int k = 0; k < ETR_MRG_R_N; k++) atomic_store(&g_why[c][k], 0); }
+    for (int c = 0; c < CTX_N; c++) {
+        g_r[c].n = 0; for (int k = 0; k < S_N; k++) atomic_store(&g_cs[c][k], 0); for (int k = 0; k < ETR_MRG_R_N; k++) atomic_store(&g_why[c][k], 0);
+        for (int k = 0; k < ETR_MRG_S_N; k++) { atomic_store(&g_sub[c][k], 0); }
+        for (int k = 0; k < ETR_MRG_K_N; k++) { atomic_store(&g_skip[c][k], 0); }
+    }
     for (int k = 0; k < S_N; k++) atomic_store(&g_s[k], 0);
-    g_req = mode; g_max = max_run > 1 ? max_run : 256; g_inst = 1; g_sync = 1; atomic_store(&g_dev, mode ? 1 : 0); atomic_store(&g_max_locs, 32);
+    g_req = mode; g_max = max_run > 1 ? max_run : 256; g_inst = 1; g_sync = 1; g_tex = 1; g_cond = 1; atomic_store(&g_dev, mode ? 1 : 0); atomic_store(&g_max_locs, 32);
     for (int c = 0; c < CTX_N; c++) if (g_r[c].cap < (uint32_t)g_max) { free(g_r[c].d); g_r[c].d = NULL; g_r[c].cap = 0; }
     memset(g_rq, 0, sizeof g_rq); g_nrq = 0;
 }

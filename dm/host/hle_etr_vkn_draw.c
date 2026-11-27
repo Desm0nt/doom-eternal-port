@@ -109,6 +109,7 @@
 #include "hle_etr_vkn_draw.h"
 #include "hle_etr_vkn_shlib.h"   // [3.2]
 #include "hle_etr_vkn_vis.h"
+#include "../gfx/vkn/vkn_vis.h"   // [3.6б-2] vkn_vis_pred_buffer (the predicate set of merged conditional draws)
 #include "hle_etr_vkn_pool.h"    // [2.13] engine memory for draws (virtual pools, imported physical pools)
 #include "hle_etr_vkn_view.h"    // [С4/1 fast28] storage views by the SPIR-V declaration, shapes
 #include "hle_etr_vkn_fault.h"   // [С4/1 fast28] crumbs, the zero sink, GPU-written marks
@@ -185,6 +186,17 @@ __attribute__((weak)) VkPipeline etr_vkn_merge_pipeline(const vkn_pso_key *b, co
 __attribute__((weak)) VkShaderModule etr_vkn_merge_flag_module(int k, uint32_t s, uint32_t l) { (void)k; (void)s; (void)l; return VK_NULL_HANDLE; }
 __attribute__((weak)) uint32_t etr_vkn_merge_max_locs(void) { return 16; }
 __attribute__((weak)) void etr_vkn_merge_note_prog(int why) { (void)why; }
+__attribute__((weak)) void etr_vkn_merge_note_skip(int ctx, int why) { (void)ctx; (void)why; }   // [3.6б-2]
+int etr_vkn_vis_ctx_cond(int ctx, int *slot) __attribute__((weak));   // [3.6б-2] hle_etr_vkn_vis.c: the condition in force on the context
+__attribute__((weak)) int etr_vkn_vis_draw_cond(etr_vkn_rec *r, uint32_t *cw) { (void)r; (void)cw; return 0; }   // [3.6б-2] (no visibility layer: never)
+__attribute__((weak)) void etr_vkn_vis_draw_cond_taken(etr_vkn_rec *r) { (void)r; }
+__attribute__((weak)) int etr_vkn_merge_tex_on(void) { return 0; }
+int etr_vkn_sort_take_mx(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const struct etr_vkn_mx *x) __attribute__((weak));   // [3.6б-2] hle_etr_vkn_sort.c
+__attribute__((weak)) int etr_vkn_merge_cond_on(void) { return 0; }
+__attribute__((weak)) void etr_vkn_merge_note_feat(int ntex, int cond, int fell) { (void)ntex; (void)cond; (void)fell; }
+int etr_vkn_merge_plan_prog2(const etr_vkn_mdyn *d, uint32_t nd, uint16_t vs_inputs, const etr_mrg_scan_t *vs, const etr_mrg_scan_t *fs, uint32_t max_locs,
+                             const etr_vkn_mplan_in *in, etr_vkn_mprog *mp, etr_mrg_plan *pvs, etr_mrg_plan *pfs) __attribute__((weak));
+__attribute__((weak)) void etr_vkn_merge_set_foot(etr_vkn_mprog *mp, const etr_mrg_plan *pv, const etr_mrg_res *rv, const etr_mrg_plan *pf, const etr_mrg_res *rf) { (void)mp; (void)pv; (void)rv; (void)pf; (void)rf; }
 int etr_vkn_merge_plan_prog(const etr_vkn_mdyn *d, uint32_t nd, uint16_t vs_inputs, const etr_mrg_scan_t *vs, const etr_mrg_scan_t *fs, uint32_t max_locs,
                             etr_vkn_mprog *mp, etr_mrg_plan *pvs, etr_mrg_plan *pfs) __attribute__((weak));
 int etr_vkn_mrg_scan(const uint32_t *w, size_t n, etr_mrg_scan_t *s) __attribute__((weak));
@@ -248,9 +260,9 @@ static _Atomic uint64_t c_pc_vs, c_pc_fs, c_pc_vs_left, c_pc_fs_left, c_pc_moved
 void etr_vkn_state_new_recording(int ctx_index) __attribute__((weak));   // hle_etr_vkn_state.c (2.2's bound pipeline / dynamic state)
 static _Atomic uint64_t c_ib_virt, c_ib_copy, c_ib_copy_b, c_vb_virt, c_vb_copy, c_vb_copy_b, c_vb_cut, c_ubo_virt, c_ubo_copy, c_ind_virt, c_drop_res[8];
 // [3.14 26.11] the counters a draw bumps (see the header): per context, folded into these totals by kfold (etr_vkn_draw_stat, the census)
-static _Atomic uint64_t c_mw_hit, c_mw_new, c_mrg_cmds, c_mrg_draws;   // [3.6б 27.11] window sets found / made; merged commands and their draws
+static _Atomic uint64_t c_mw_hit, c_mw_new, c_mrg_cmds, c_mrg_draws, c_mt_ok, c_mt_bad, c_mc_bind;   // [3.6б-2] bindless draws: the heaps hold / not; predicate set binds   // [3.6б 27.11] window sets found / made; merged commands and their draws
 static _Atomic uint64_t c_mm_set, c_mm_hit, c_mm_res, c_mm_vol, c_mm_new, c_mm_look, c_mm_fresh, c_v_cmp, c_v_mis, c_v_bind, c_sup_miss, c_fb_col, c_fb_dep, c_fb_draws, c_uw_mem, c_uw_ov, c_uw_ov_diff;   // (+ [fast32] the UBO word reads)
-#define HOTC(X) X(c_draw) X(c_draw_ind) X(c_vb) X(c_vb_fail) X(c_ubu) X(c_ubu_big) X(c_ubu_fail) X(c_ubu_ovl_full) X(c_ovl_hits) X(c_set_new) X(c_set_hit) X(c_set_bind) X(c_set_fast) X(c_heap_bind) X(c_vb_bind) X(c_vb_zero) X(c_ib_bind) X(c_ph_tex) X(c_ph_samp) X(c_zero_ubo) X(c_zero_ssbo) X(c_unaligned) X(c_drv0) X(c_ubo_cut) X(c_vp_default) X(c_sc_clamped) X(c_ring_chunks) X(c_ring_fail) X(c_ib_virt) X(c_ib_copy) X(c_ib_copy_b) X(c_vb_virt) X(c_vb_copy) X(c_vb_copy_b) X(c_vb_cut) X(c_ubo_virt) X(c_ubo_copy) X(c_ind_virt) X(c_pc_draws) X(c_pc_ring_draws) X(c_pc_push) X(c_pc_lazy) X(c_pc_lazy_b) X(c_pc_mat) X(c_pc_mat_b) X(c_pc_zero) X(c_pc_none) X(c_w_var) X(c_w_own) X(c_w_fail) X(c_idx8) X(c_idx8_n) X(c_mm_set) X(c_mm_hit) X(c_mm_res) X(c_mm_vol) X(c_mm_new) X(c_mm_look) X(c_mm_fresh) X(c_v_cmp) X(c_v_mis) X(c_v_bind) X(c_sup_miss) X(c_fb_col) X(c_fb_dep) X(c_fb_draws) X(c_uw_mem) X(c_uw_ov) X(c_uw_ov_diff) X(c_ssbo_how0) X(c_ssbo_how1) X(c_ssbo_how2) X(c_ssbo_how3) X(c_mw_hit) X(c_mw_new) X(c_mrg_cmds) X(c_mrg_draws)
+#define HOTC(X) X(c_draw) X(c_draw_ind) X(c_vb) X(c_vb_fail) X(c_ubu) X(c_ubu_big) X(c_ubu_fail) X(c_ubu_ovl_full) X(c_ovl_hits) X(c_set_new) X(c_set_hit) X(c_set_bind) X(c_set_fast) X(c_heap_bind) X(c_vb_bind) X(c_vb_zero) X(c_ib_bind) X(c_ph_tex) X(c_ph_samp) X(c_zero_ubo) X(c_zero_ssbo) X(c_unaligned) X(c_drv0) X(c_ubo_cut) X(c_vp_default) X(c_sc_clamped) X(c_ring_chunks) X(c_ring_fail) X(c_ib_virt) X(c_ib_copy) X(c_ib_copy_b) X(c_vb_virt) X(c_vb_copy) X(c_vb_copy_b) X(c_vb_cut) X(c_ubo_virt) X(c_ubo_copy) X(c_ind_virt) X(c_pc_draws) X(c_pc_ring_draws) X(c_pc_push) X(c_pc_lazy) X(c_pc_lazy_b) X(c_pc_mat) X(c_pc_mat_b) X(c_pc_zero) X(c_pc_none) X(c_w_var) X(c_w_own) X(c_w_fail) X(c_idx8) X(c_idx8_n) X(c_mm_set) X(c_mm_hit) X(c_mm_res) X(c_mm_vol) X(c_mm_new) X(c_mm_look) X(c_mm_fresh) X(c_v_cmp) X(c_v_mis) X(c_v_bind) X(c_sup_miss) X(c_fb_col) X(c_fb_dep) X(c_fb_draws) X(c_uw_mem) X(c_uw_ov) X(c_uw_ov_diff) X(c_ssbo_how0) X(c_ssbo_how1) X(c_ssbo_how2) X(c_ssbo_how3) X(c_mw_hit) X(c_mw_new) X(c_mrg_cmds) X(c_mrg_draws) X(c_mt_ok) X(c_mt_bad) X(c_mc_bind)
 #define KID(n) K_##n,
 enum { HOTC(KID) K_N };
 #define c_ssbo_how0 c_ssbo_how[0]
@@ -341,6 +353,7 @@ typedef struct gprog {
     uint8_t nc_wslot;        // [3.15б 27.11] the uniform slot of the dropped culling GS that holds its word (etr_vkn_ncull_word_slot: 1 plain, 0 Hi-Z probe family)
     uint32_t spv_words;                                              // [3.3 26.11] the SPIR-V words of its modules (the warm-up builds small ones first)
     etr_vkn_mprog mrg;                                               // [3.6б 27.11] its merge facts (hle_etr_vkn_merge.h; ok 0 = never merged)
+    VkPipelineLayout pl_c;                                           // [3.6б-2] mrg.cond_word >= 0: the merged pipelines' layout (pl + the predicate set)
 } gprog;
 enum { PM_BITS = 14, PM_N = 1 << PM_BITS, Q_N = 4096 };
 static _Atomic uintptr_t g_pm_k[PM_N]; static gprog *_Atomic g_pm_v[PM_N];
@@ -516,6 +529,50 @@ static void pc16_mark_bindings(gprog *g) {
 }
 // [3.6б 27.11] the merged modules of a ready program (hle_etr_vkn_merge.h): the plan of its record, the rewrites of the final VS / FS words
 // (after the set layout: which blocks are dynamic), the modules. A program the plan or a rewrite refuses is never merged (counted). Frees vw / fw.
+// [3.6б-2] the predicate set of the merged conditional draws: binding 0 = the "в" predicates (storage, vertex stage); the layout at once, the
+// set when the predicate buffer exists (made at the first use of scheme "в")
+static pthread_mutex_t g_cmu = PTHREAD_MUTEX_INITIALIZER; static VkDescriptorSetLayout g_cdsl; static VkDescriptorPool g_cpool; static _Atomic uintptr_t g_cset;
+static VkDescriptorSetLayout cond_dsl(void) {
+    pthread_mutex_lock(&g_cmu);
+    const vkn_dev *d = vkn_device();
+    if (!g_cdsl && d) {
+        const VkDescriptorSetLayoutBinding b = {.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT};
+        const VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &b};
+        if (vkCreateDescriptorSetLayout(d->dev, &li, NULL, &g_cdsl)) g_cdsl = VK_NULL_HANDLE;
+    }
+    const VkDescriptorSetLayout l = g_cdsl;
+    pthread_mutex_unlock(&g_cmu);
+    return l;
+}
+// (no predicate buffer - scheme "а" / "б", or not made yet: a set over the zero block; a draw then never carries a condition, the VS reads
+// word 0 of it and draws)
+static _Atomic uintptr_t g_cset0;
+static VkDescriptorSet cond_set(void) {
+    const uintptr_t have = atomic_load_explicit(&g_cset, memory_order_acquire);
+    if (have) return (VkDescriptorSet)have;
+    const VkBuffer pb = vkn_vis_pred_buffer(); const VkDescriptorSetLayout l = cond_dsl(); const vkn_dev *d = vkn_device();
+    if (!l || !d) return VK_NULL_HANDLE;
+    if (!pb) { const uintptr_t z = atomic_load_explicit(&g_cset0, memory_order_acquire); if (z) return (VkDescriptorSet)z; if (!__atomic_load_n(&g_zero_ok, __ATOMIC_ACQUIRE)) return VK_NULL_HANDLE; }
+    pthread_mutex_lock(&g_cmu);
+    _Atomic uintptr_t *slot = pb ? &g_cset : &g_cset0;
+    VkDescriptorSet s = (VkDescriptorSet)atomic_load(slot);
+    if (!s) {
+        const VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2};
+        const VkDescriptorPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 2, .poolSizeCount = 1, .pPoolSizes = &ps};
+        if (!g_cpool && vkCreateDescriptorPool(d->dev, &pi, NULL, &g_cpool)) g_cpool = VK_NULL_HANDLE;
+        const VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = g_cpool, .descriptorSetCount = 1, .pSetLayouts = &l};
+        if (g_cpool && !vkAllocateDescriptorSets(d->dev, &ai, &s) && s) {
+            const VkDescriptorBufferInfo bi = {pb ? pb : g_zero.buf, pb ? 0 : g_zero.off, pb ? VK_WHOLE_SIZE : 256};
+            const VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s, .dstBinding = 0, .descriptorCount = 1,
+                                            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi};
+            vkUpdateDescriptorSets(d->dev, 1, &w, 0, NULL);
+            atomic_store_explicit(slot, (uintptr_t)s, memory_order_release);
+        } else s = VK_NULL_HANDLE;
+    }
+    pthread_mutex_unlock(&g_cmu);
+    return s;
+}
+static uint32_t *wdup(const uint32_t *w, size_t n) { if (!w) return NULL; uint32_t *p = malloc(n * 4); if (p) memcpy(p, w, n * 4); return p; }
 static void mrg_build(gprog *g, uint32_t *vw, size_t vn, uint32_t *fw, size_t fn) {
     memset(&g->mrg, 0, sizeof g->mrg);
     int why = ETR_MRG_P_OFF, frc = 0;
@@ -531,10 +588,52 @@ static void mrg_build(gprog *g, uint32_t *vw, size_t vn, uint32_t *fw, size_t fn
         md[nd++] = (etr_vkn_mdyn){si, b->binding, g->bst[i], (uint8_t)delta};
     }
     if (etr_vkn_mrg_scan(vw, vn, &sv) || (fw && etr_vkn_mrg_scan(fw, fn, &sf))) { why = ETR_MRG_P_SPV; goto out; }
-    why = etr_vkn_merge_plan_prog(md, nd, g->vs_inputs, &sv, fw ? &sf : NULL, etr_vkn_merge_max_locs(), &mp, &pv, &pf);
+    // [3.6б-2] what the record may carry besides deltas: the sampled textures (from the heaps by their handles) and the "в" condition
+    // (a program with its own fragment stage: never a writer, so set + 1 is free). Tried with both, without the textures, with neither.
+    etr_vkn_mtex tx[ETR_MRG_TEXN]; uint32_t ntx = 0;
+    vkn_heap *th = etr_vkn_tex_heap_any ? etr_vkn_tex_heap_any() : NULL, *sh = etr_vkn_samp_heap_any ? etr_vkn_samp_heap_any() : NULL;
+    if (g->heaps && th && sh && etr_vkn_merge_tex_on())
+        for (int i = 0; i < g->nb; i++) {
+            const xbind *b = &g->b[i];
+            if ((b->source != S_TEX_UBO && b->source != S_TEXTURE) || g->vt[i] != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || !(g->bst[i] == 0 || (g->bst[i] == 4 && fw))) continue;
+            if (ntx == ETR_MRG_TEXN) { ntx = 0; break; }   // (more than the record holds: none)
+            tx[ntx++] = (etr_vkn_mtex){si, b->binding, g->bst[i], (uint8_t)i};
+        }
+    const int cond = g->mod[4] && fw && etr_vkn_merge_cond_on() && cond_dsl();
+    etr_mrg_res rf; memset(&rf, 0, sizeof rf);
+    uint32_t *vw0 = vw, *fw0 = fw; const size_t vn0 = vn, fn0 = fn; vw = fw = NULL;
+    for (int t = 0; t < 3; t++) {
+        const int ut = t == 0 && ntx, uc = t < 2 && cond;
+        if (t > 0 && !(t == 1 ? ntx && cond : ntx || cond)) continue;   // (the same plan again)
+        free(vw); free(fw); vw = wdup(vw0, vn0); fw = wdup(fw0, fn0); vn = vn0; fn = fn0;
+        if (!vw || (fw0 && !fw)) { why = ETR_MRG_P_SPV; break; }
+        const etr_vkn_mplan_in in = {ut ? tx : NULL, ut ? ntx : 0, uc, si + 1, 0, 1, vkn_heap_cap(th), vkn_heap_cap(sh)};
+        why = etr_vkn_merge_plan_prog2 ? etr_vkn_merge_plan_prog2(md, nd, g->vs_inputs, &sv, fw ? &sf : NULL, etr_vkn_merge_max_locs(), &in, &mp, &pv, &pf)
+                                       : etr_vkn_merge_plan_prog(md, nd, g->vs_inputs, &sv, fw ? &sf : NULL, etr_vkn_merge_max_locs(), &mp, &pv, &pf);
+        if (why) continue;
+        if (etr_vkn_mrg_rewrite(&vw, &vn, &pv, &r) != 1) { why = ETR_MRG_P_SPV; continue; }
+        if (fw && (frc = etr_vkn_mrg_rewrite(&fw, &fn, &pf, &rf)) < 0) { why = ETR_MRG_P_SPV; continue; }
+        etr_vkn_merge_note_feat(ut ? (int)ntx : 0, uc, t);
+        break;
+    }
+    free(vw0); free(fw0);
     if (why) goto out;
-    if (etr_vkn_mrg_rewrite(&vw, &vn, &pv, &r) != 1) { why = ETR_MRG_P_SPV; goto out; }
-    if (fw && (frc = etr_vkn_mrg_rewrite(&fw, &fn, &pf, &r)) < 0) { why = ETR_MRG_P_SPV; goto out; }
+    etr_vkn_merge_set_foot(&mp, &pv, &r, fw ? &pf : NULL, fw ? &rf : NULL);   // [3.6б-2] the rows each delta block is read at
+    for (uint32_t t = 0; t < mp.ntex && t < ETR_MRG_TEXN; t++) {   // [3.6б-2] a texture no stage reads: not checked against the heaps
+        int used = 0;
+        for (uint32_t k = 0; k < pv.ntex; k++) if (pv.tex[k].q == t && (r.tex_used >> k & 1)) used = 1;
+        for (uint32_t k = 0; fw && k < pf.ntex; k++) if (pf.tex[k].q == t && (rf.tex_used >> k & 1)) used = 1;
+        if (!used) mp.tunused |= (uint16_t)(1u << t);
+    }
+    if (mp.cond_word >= 0) {   // [3.6б-2] the layout of the merged pipelines: the program's sets + the predicate set (the same push range)
+        const vkn_dev *dv = vkn_device();
+        VkDescriptorSetLayout sets[4]; uint32_t ns = 0;
+        if (g->heaps) { sets[ns++] = g->hl[0]; sets[ns++] = g->hl[1]; }
+        sets[ns++] = g->dsl; sets[ns++] = cond_dsl();
+        VkPipelineLayoutCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = ns, .pSetLayouts = sets};
+        if (pc16_on()) { pi.pushConstantRangeCount = 1; pi.pPushConstantRanges = &k_pc_range; }
+        if (!dv || vkCreatePipelineLayout(dv->dev, &pi, NULL, &g->pl_c) || !g->pl_c) { g->pl_c = VK_NULL_HANDLE; why = ETR_MRG_P_MODULE; goto out; }
+    }
     mp.vs = vkn_module_create(vw, vn);
     mp.fs = fw ? (frc == 1 ? vkn_module_create(fw, fn) : g->mod[4]) : VK_NULL_HANDLE;
     if (!mp.vs || (fw && !mp.fs)) { if (mp.vs) vkn_module_destroy(mp.vs); why = ETR_MRG_P_MODULE; goto out; }
@@ -789,7 +888,7 @@ typedef struct { uint64_t k1, k2; VkDescriptorSet set; } scache;
 // a reader of the block needs it (cpu NULL = not made; the next such update drops it), the push constants read pc
 typedef struct { uint64_t addr, size; VkBuffer buf; uint64_t off; uint8_t *cpu; uint8_t pc[16]; uint8_t pc_only; } ovl;
 typedef struct { VkDescriptorType t; VkBuffer buf; uint64_t off, range; VkImageView view; VkSampler samp; VkImageLayout layout; uint32_t dyn; uint8_t dynamic; uint64_t gen;
-                 const uint8_t *src; uint32_t room; } rdesc;   // [3.6б] room: bytes from a dynamic block's offset to its buffer's end as far as known (0 = unknown)   // [3.7] src: the CPU bytes a buffer descriptor names (=2 compares)
+                 const uint8_t *src; uint32_t room; uint32_t th; } rdesc;   // [3.6б-2] th: a sampled texture's NVN handle (the bindless record word)   // [3.6б] room: bytes from a dynamic block's offset to its buffer's end as far as known (0 = unknown)   // [3.7] src: the CPU bytes a buffer descriptor names (=2 compares)
 // [3.14] what resolving one binding did besides its descriptor: vol = never reuse it (a ring copy, a driver block, an overlay, a placeholder);
 // k = counters to bump again when the memo gives it (K id + 1); tex 1 = a storage image written (stamp), 2 = a sampled image (stale check);
 // sink = the zeroed storage block of the recording
@@ -1141,7 +1240,7 @@ static int resolve_one(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, float
             if ((__atomic_load_n(&im->alias, __ATOMIC_RELAXED) & ETR_GW_BIT) && etr_vkn_ghost_img) etr_vkn_ghost_img(im, t_draw_ctx, VKN_WK_STORAGE_DRAW); }   // [fast33]
         else if (im && etr_vkn_stale_sampled) { etr_vkn_stale_sampled(im, t & 0xfffff, t_draw_ctx, 0); ri->tex = 2; }   // [pic29] sampled long after its last write?
         ri->im = im; ri->t = t & 0xfffff;
-        d->view = v; d->gen = gen;
+        d->view = v; d->gen = gen; d->th = ok ? t : 0;
         d->layout = v == ph || is_null || img || (u & VK_IMAGE_USAGE_STORAGE_BIT) ? VK_IMAGE_LAYOUT_GENERAL : im ? vkn_rp_rest(im) : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         if (!img) {
             VkSampler smp = ok && etr_vkn_samp_id ? etr_vkn_samp_id(t >> 20) : VK_NULL_HANDLE;
@@ -1417,6 +1516,7 @@ int etr_vkn_draw_emit_run(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, con
         KA(c, c_set_bind, 1);
     }
     if (p->wpl && p->wset) vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->wpl, p->si + 1, 1, &p->wset, 1, &p->wdyn);
+    if (x->cset && x->cpl) { vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, x->cpl, p->si + 1, 1, &x->cset, 0, NULL); KA(c, c_mc_bind, 1); }   // [3.6б-2]
     if (p->has_pc) vkCmdPushConstants(cb, p->wpl ? p->wpl : p->pl, k_pc_range.stageFlags, 0, ETR_PC16_BYTES, p->pc);   // (the merged modules read the records; the
                                                                                                                        //  first draw's bytes keep the layout's range defined)
     for (uint32_t s = 0; s < p->nvb && s < NVB; s++)
@@ -1721,12 +1821,22 @@ static VkDescriptorSet window_set(dctx *c, const gprog *g, VkDescriptorSet set, 
         if (wi) mask |= 1ull << q;
         q++;
     }
+    const int canon = g->mrg.ok && g->mrg.ntex;   // [3.6б-2] the bindless textures: a placeholder in the window set (the merged stages read the heaps)
+    if (canon) mask |= 1ull << 63;
     const uint32_t h = (uint32_t)((((uint64_t)(uintptr_t)set >> 4) ^ mask * 0x9e3779b97f4a7c15ull) & 63);
     if (c->wc[h].wset && c->wc[h].set == set && c->wc[h].sgen == c->sgen && c->wc[h].mask == mask) { KA(c, c_mw_hit, 1); return c->wc[h].wset; }
     VkDescriptorSet ws = set;
     if (mask) {
         static __thread resolved rw; rw = *rs;
         q = 0; for (uint32_t k = 0; k < rw.nd; k++) if (rw.d[k].dynamic) { if (mask >> q & 1) rw.d[k].range = W; q++; }
+        if (canon) {
+            const VkImageView ph = etr_vkn_comp_placeholder(); const VkSampler ds = vkn_sampler_default();
+            if (!ph || !ds) return VK_NULL_HANDLE;
+            for (uint32_t t = 0; t < g->mrg.ntex && t < ETR_MRG_TEXN; t++) {
+                rdesc *d = &rw.d[g->mrg.tb[t] < rw.nd ? g->mrg.tb[t] : 0]; if (g->mrg.tb[t] >= rw.nd) return VK_NULL_HANDLE;
+                d->view = ph; d->samp = ds; d->layout = VK_IMAGE_LAYOUT_GENERAL; d->gen = 0; d->th = 0;
+            }
+        }
         if (!(ws = set_for(c, g, &rw))) return VK_NULL_HANDLE;
         KA(c, c_mw_new, 1);
     }
@@ -1743,13 +1853,41 @@ static void mx_fill(etr_vkn_mx *x, dctx *c, const gprog *g, const vkn_pso_key *p
     if (x->used >> ETR_MRG_REC_BINDING & 1) x->inst = 1;   // (the record binding is taken: as an instance-rate stream, never merged)
     x->wset = window_set(c, g, set, x->rows, x->win);
     x->stamp = wv ? w->stamp : 0;
+    const etr_vkn_mprog *mp = &g->mrg; uint64_t tmask = 0;
+    if (mp->ok && mp->ntex && t_last_rs) {   // [3.6б-2] the bindless textures: the heaps must hold what the draw binds (view, layout, sampler)
+        vkn_heap *th = etr_vkn_tex_heap_any ? etr_vkn_tex_heap_any() : NULL, *sh = etr_vkn_samp_heap_any ? etr_vkn_samp_heap_any() : NULL;
+        for (uint32_t t = 0; t < mp->ntex && t < ETR_MRG_TEXN; t++) {
+            const uint32_t k = mp->tb[t]; if (mp->tunused >> t & 1) { if (k < 64) tmask |= 1ull << k; continue; } if (k >= t_last_rs->nd) { x->tbad = 1; continue; }
+            const rdesc *d = &t_last_rs->d[k]; uint64_t hv = 0, hs = 0; VkImageLayout hl = VK_IMAGE_LAYOUT_UNDEFINED;
+            if (!d->th || !d->view || vkn_heap_entry(th, d->th & 0xfffff, &hv, &hl) || hv != (uint64_t)(uintptr_t)d->view || hl != d->layout ||
+                vkn_heap_entry(sh, d->th >> 20, &hs, NULL) || hs != (uint64_t)(uintptr_t)d->samp) x->tbad = 1;
+            x->th[t] = d->th; if (k < 64) tmask |= 1ull << k;
+        }
+        if (x->tbad) KA(c, c_mt_bad, 1); else KA(c, c_mt_ok, 1);
+    }
+    if (mp->ok && mp->cond_word >= 0) { x->cset = cond_set(); x->cpl = g->pl_c; }
+    if (t_last_rs) {   // [3.6б-2] the census: what made two sets differ (a hash of each kind of descriptor; a windowed block's range left out)
+        const resolved *rs = t_last_rs; uint32_t q = 0;
+        for (int k = 0; k < ETR_MRG_SC_N; k++) x->sh[k] = 0x9e3779b97f4a7c15ull * (uint64_t)(k + 1);
+        for (uint32_t k = 0; k < rs->nd; k++) {
+            const rdesc *d = &rs->d[k]; const VkDescriptorType t = d->t;
+            if (k < 64 && (tmask >> k & 1)) continue;   // (a bindless texture: not in the window set)
+            const int sc = t == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || t == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || t == VK_DESCRIPTOR_TYPE_SAMPLER ? ETR_MRG_SC_TEX
+                         : t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ? ETR_MRG_SC_UBO
+                         : t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ? ETR_MRG_SC_SSBO : ETR_MRG_SC_OTHER;
+            const int windowed = d->dynamic && q < ETR_SORT_NDYN && x->win[q] > x->rows[q];
+            if (d->dynamic) q++;
+            const uint64_t v[5] = {(uint64_t)(uintptr_t)d->buf ^ (uint64_t)k << 56, d->off, windowed ? 0 : d->range, (uint64_t)(uintptr_t)d->view ^ (uint64_t)d->layout << 48, (uint64_t)(uintptr_t)d->samp};
+            for (int j = 0; j < 5; j++) x->sh[sc] = (x->sh[sc] ^ v[j]) * 0x100000001b3ull + (uint64_t)j;
+        }
+    }
     if (!x->wset || x->inst || !pi) return;
     vkn_pso_src ms; memset(&ms, 0, sizeof ms);
     memcpy(ms.mod, bnd->mod, sizeof ms.mod); ms.mod[0] = g->mrg.vs;
     if (wv) ms.mod[4] = etr_vkn_merge_flag_module(w->variant ? w->variant - 1 : 0, si + 1, g->mrg.fwd_loc);
     else if (g->mod[4]) ms.mod[4] = g->mrg.fs;
     if (!ms.mod[0] || ((wv || g->mod[4]) && !ms.mod[4])) return;
-    ms.layout = bnd->layout; ms.pass = pi->rp; ms.vs_inputs = g->vs_inputs;
+    ms.layout = x->cpl ? x->cpl : bnd->layout; ms.pass = pi->rp; ms.vs_inputs = g->vs_inputs;
     ms.rec_n = g->mrg.nvec; memcpy(ms.rec_loc, g->mrg.loc, sizeof ms.rec_loc); ms.rec_stride = (uint16_t)(16u * g->mrg.nvec);
     x->mpipe = etr_vkn_merge_pipeline(pk, &ms);
 }
@@ -2063,11 +2201,18 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     const int sm = etr_vkn_sort_mode(), scen = etr_vkn_sort_census_on();
     // [3.6б 27.11] a draw of a merged program (hle_etr_vkn_merge.h) goes the same way into the merge's run - KEEP-class draws too, in
     // arrival order (the sort's held packets go first: they came before it)
-    const int mm = !ind && !gsback && g->mrg.ok && etr_vkn_merge_mode();
-    if ((sm || mm) && etr_vkn_vis_draw_plain(r)) {
+    const int mmode = etr_vkn_merge_mode(), mm = !ind && !gsback && g->mrg.ok && mmode;
+    const int plain = (sm || mm) && etr_vkn_vis_draw_plain(r);
+    uint32_t cw = 0;   // [3.6б-2] a draw whose only visibility work is a "в" condition: the merge carries the condition in the record
+    const int cplain = !plain && mm && g->mrg.cond_word >= 0 && etr_vkn_vis_draw_cond(r, &cw);
+    if (mmode && !(mm && (plain || cplain))) {   // [3.6б-2] the census: why this draw is never offered to a run
+        int cs = -1;
+        etr_vkn_merge_note_skip(i, !g->mrg.ok ? ETR_MRG_K_PROG : ind ? ETR_MRG_K_IND : gsback ? ETR_MRG_K_GS : etr_vkn_vis_ctx_cond && etr_vkn_vis_ctx_cond(i, &cs) == 2 ? ETR_MRG_K_COND : ETR_MRG_K_VIS);
+    }
+    if (plain || cplain) {
         bnd.dry = 1; const VkPipeline dp = etr_vkn_state_draw(ctx, i, cb, prim, &bnd); bnd.dry = 0;
         const vkn_pso_key *pk = dp ? etr_vkn_state_key(i) : NULL;
-        const int scls = sm && pk ? etr_vkn_sort_class(pk->word, pk->nrt, wv, g->mod[4] && fs_storage(g), sm) : ETR_SORT_C_KEEP;
+        const int scls = sm && pk && !cplain ? etr_vkn_sort_class(pk->word, pk->nrt, wv, g->mod[4] && fs_storage(g), sm) : ETR_SORT_C_KEEP;
         if (pk && (scls != ETR_SORT_C_KEEP || mm)) {
             static __thread etr_vkn_pkt pkt;
             etr_vkn_pkt *q = &pkt;
@@ -2088,11 +2233,16 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
                 if (g->pc_st & 16) pc_bytes(c, st, 1, q->pc + ETR_PC16_FS_OFF); else memset(q->pc + ETR_PC16_FS_OFF, 0, 16);
             }
             int taken = 0;
-            if (scls != ETR_SORT_C_KEEP) taken = etr_vkn_sort_take(i, cb, q);
+            if (scls != ETR_SORT_C_KEEP) {   // [3.6б-2] with its merge facts: the sorted replay hands it to the merge's runs
+                static __thread etr_vkn_mx smx;
+                if (mm && etr_vkn_sort_take_mx) { mx_fill(&smx, c, g, pk, &bnd, pi, set, wv, &w, si); taken = etr_vkn_sort_take_mx(i, cb, q, &smx); }
+                else { taken = etr_vkn_sort_take(i, cb, q); if (taken && mm) etr_vkn_merge_note_skip(i, ETR_MRG_K_SORT); }
+            }
             else {
                 etr_vkn_sort_flush_held(i);
                 static __thread etr_vkn_mx mx;
                 mx_fill(&mx, c, g, pk, &bnd, pi, set, wv, &w, si);
+                mx.cw = cw;
                 taken = etr_vkn_merge_take(i, cb, q, &mx);
             }
             if (taken) {
@@ -2100,7 +2250,8 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
                 if (g->ring16) KA(c, c_pc_ring_draws, 1);
                 if (wv) { etr_vkn_vis_writer_done(r, 1); KA(c, c_w_var, 1); }
                 cur_set(i, g, wv, count, ind);
-                if (etr_vkn_vis_draw_begin(r)) atomic_fetch_add_explicit(&c_drop[DR_VIS], 1, RLX);   // (plain: never skips, nothing recorded)
+                if (cplain) etr_vkn_vis_draw_cond_taken(r);   // [3.6б-2] (an open block of an earlier draw ends now: the run comes after it)
+                else if (etr_vkn_vis_draw_begin(r)) atomic_fetch_add_explicit(&c_drop[DR_VIS], 1, RLX);   // (plain: never skips, nothing recorded)
                 if (ind) KA(c, c_draw_ind, 1);
                 if (etr_vkn_fault_draw) etr_vkn_fault_draw(i, c->rid, g->skey[4] ? g->skey[4] : g->skey[0], ind != 0, (uint32_t)count);
                 if (g->gs_mod && !gsback && !ind) nc_note(c, r, i, cb, g, st, ib, (uint32_t)isz, count, vp, pi);   // [3.15б]
@@ -2366,7 +2517,7 @@ uint64_t etr_vkn_draw_stat(const char *n) {
     static const struct { const char *n; _Atomic uint64_t *c; } t[] = {
         {"uw_mem", &c_uw_mem}, {"uw_ov", &c_uw_ov}, {"uw_ov_diff", &c_uw_ov_diff}, {"ov_inner", &c_ov_inner},   // [fast32]
         {"draws", &c_draw}, {"draws_ind", &c_draw_ind}, {"vb", &c_vb}, {"ubu", &c_ubu}, {"ubu_fail", &c_ubu_fail}, {"ubu_big", &c_ubu_big}, {"ovl_hits", &c_ovl_hits},
-        {"mw_hit", &c_mw_hit}, {"mw_new", &c_mw_new}, {"mrg_cmds", &c_mrg_cmds}, {"mrg_draws", &c_mrg_draws},   // [3.6б]
+        {"mw_hit", &c_mw_hit}, {"mw_new", &c_mw_new}, {"mrg_cmds", &c_mrg_cmds}, {"mrg_draws", &c_mrg_draws}, {"mt_ok", &c_mt_ok}, {"mt_bad", &c_mt_bad}, {"mc_bind", &c_mc_bind},   // [3.6б]
         {"set_new", &c_set_new}, {"set_hit", &c_set_hit}, {"set_bind", &c_set_bind}, {"set_fast", &c_set_fast}, {"heap_bind", &c_heap_bind}, {"vb_bind", &c_vb_bind},
         {"vb_zero", &c_vb_zero}, {"ib_bind", &c_ib_bind}, {"ph_tex", &c_ph_tex}, {"ph_samp", &c_ph_samp}, {"zero_ubo", &c_zero_ubo}, {"zero_ssbo", &c_zero_ssbo},
         {"unaligned", &c_unaligned}, {"drv0", &c_drv0}, {"wait", &c_wait}, {"depth_bounds", &c_depth_bounds}, {"state_obj", &c_state_obj}, {"vtx_state", &c_vtx_state},

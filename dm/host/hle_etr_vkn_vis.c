@@ -100,11 +100,11 @@ int etr_vkn_vis_scheme(void) { return atomic_load_explicit(&g_decided, memory_or
 enum { C_RESET, C_REPORT, C_VALUE, C_ENABLE, C_COND, C_NOREC, C_SURF, C_OTHER, C_SURF_B, C_Q_PUT, C_ZERO, C_SPLIT, C_NORESET, C_NOROOM, C_UNMAPPED, C_CPUW,
        C_MISS_SURF, C_MISS_OTHER, C_TS, C_TS_FAIL, C_V_LIST, C_V_KNOWN, C_V_UNKNOWN, C_V_FULL, C_W_ASK, C_W_YES, C_W_DONE, C_W_NO, C_DRAWS, C_DRAW_SKIP,
        C_DRAW_COND, C_COND_A, C_COND_V, C_COND_ALWAYS, C_COND_NOEXT, C_COND_PAIR, C_COND_NOPOOL, C_COND_MODE, C_COND_FLUSH, C_DISP, C_DISP_SKIP,
-       C_DISP_COND, C_FLUSH_COMP, C_TYPE_OTHER, C_NOQ, C_W_SMALL, C_W_KIND0, C_W_KIND1, C_W_KIND2, C_AB_B, C_COND_AB, C_V_DUP, C_V_DUP_LATE, C_N };
+       C_DISP_COND, C_FLUSH_COMP, C_TYPE_OTHER, C_NOQ, C_W_SMALL, C_W_KIND0, C_W_KIND1, C_W_KIND2, C_AB_B, C_COND_AB, C_V_DUP, C_V_DUP_LATE, C_DRAW_MCOND, C_N };
 static const char *const k_cname[C_N] = {"reset", "report", "value", "enable", "cond", "norec", "surf", "other", "surf_b", "q_put", "zero", "split",
     "noreset", "noroom", "unmapped", "cpuw", "miss_surf", "miss_other", "ts", "ts_fail", "v_list", "v_known", "v_unknown", "v_full", "w_ask",
     "w_yes", "w_done", "w_no", "draws", "draw_skip", "draw_cond", "cond_a", "cond_v", "cond_always", "cond_noext", "cond_pair", "cond_nopool",
-    "cond_mode", "cond_flush", "disp", "disp_skip", "disp_cond", "flush_comp", "type_other", "noq", "w_small", "w_kind0", "w_kind1", "w_kind2", "ab_b", "cond_ab", "v_dup", "v_dup_late"};
+    "cond_mode", "cond_flush", "disp", "disp_skip", "disp_cond", "flush_comp", "type_other", "noq", "w_small", "w_kind0", "w_kind1", "w_kind2", "ab_b", "cond_ab", "v_dup", "v_dup_late", "draw_mcond"};
 static _Atomic uint64_t c_[C_N];
 #define CNT(k) atomic_fetch_add_explicit(&c_[k], 1, RLX)
 static uint64_t vc_stat(const char *n);   // [3.5b 26.11] the VIS=2 check's counters ("vc_checked", "vc_viol", ...)
@@ -504,6 +504,22 @@ int etr_vkn_vis_draw_plain(etr_vkn_rec *r) {
     vctx *c = cx(r); if (!c) return 1;
     if (c->cu != CU_ALWAYS || vkn_vis_cond_open(c->v) || vkn_vis_q_active(c->v)) return 0;
     return !(c->br == BR_OPEN && c->use_q && !c->qfail);
+}
+// [3.6б-2] hle_etr_vkn_merge.h: a draw whose only visibility work is a "в" predicate condition (no query, no open bracket) - the merge carries
+// the condition in its record (*cw = (pred slot + 1) | inverted << 31) and the merged VS reads the predicate; taken: the draw is counted as a
+// conditional draw, an open block of an earlier draw ends now (the merged run is recorded after it, outside any block)
+int etr_vkn_vis_draw_cond(etr_vkn_rec *r, uint32_t *cw);
+void etr_vkn_vis_draw_cond_taken(etr_vkn_rec *r);
+int etr_vkn_vis_draw_cond(etr_vkn_rec *r, uint32_t *cw) {
+    vctx *c = cx(r); if (!c || !cw) return 0;
+    if (c->cu != CU_COND || g_scheme < 2 || !c->cbuf || c->cbuf != vkn_vis_pred_buffer() || (c->coff & 3) || c->coff / 4 >= VKN_VIS_SLOTS || vkn_vis_q_active(c->v) || c->br == BR_OPEN) return 0;
+    *cw = (uint32_t)(c->coff / 4 + 1) | (c->cinv ? 1u << 31 : 0u);
+    return 1;
+}
+void etr_vkn_vis_draw_cond_taken(etr_vkn_rec *r) {
+    vctx *c = cx(r); if (!c) return;
+    CNT(C_DRAWS); CNT(C_DRAW_COND); CNT(C_DRAW_MCOND);
+    if (vkn_vis_cond_open(c->v)) vkn_vis_cond_end(c->v);
 }
 int etr_vkn_vis_writer_would(etr_vkn_rec *r) { vctx *c = cx(r); return c && c->br == BR_OPEN && c->use_w; }
 int etr_vkn_vis_writer_get(etr_vkn_rec *r, uint32_t set_index, etr_vkn_vis_writer *w) {

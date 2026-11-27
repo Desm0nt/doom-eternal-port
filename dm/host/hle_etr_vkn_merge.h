@@ -24,10 +24,23 @@
 // vkCmdDrawIndexedIndirect(n, stride 20) over commands {count, 1, firstIndex, vertexOffset, firstInstance = j}. A run of one draw is
 // recorded as the draw path would (etr_vkn_draw_emit).
 //
-// Switch DM_VK_NATIVE_MERGE (read at install, DM_VK_NATIVE=1 only): 1 (default) = merge; 2 = verify: runs formed and checked (every
-// draw's record and command decoded again and compared with what the draw binds: firstIndex, the stream offsets, each dynamic offset and
-// range, the push constants, the stamp), drawn one by one; 0 = off (as before 3.6б). Needs multiDrawIndirect + drawIndirectFirstInstance
-// (else off, a red line). DM_VK_NATIVE_MERGE_MAX (256): the longest run. The census every 10 s: `[vkn] merge/10s [3.6б]`.
+// Switch DM_VK_NATIVE_MERGE (read at install, DM_VK_NATIVE=1 only): 1 = merge; 2 = verify: runs formed and checked (every draw's record
+// and command decoded again and compared with what the draw binds: firstIndex, the stream offsets, each dynamic offset and range, the push
+// constants, the stamp, [3.6б-2] the texture handles and the condition), drawn one by one; 0 (default since 3.6б-2, until the phone proves
+// the runs) = off (as before 3.6б). Needs multiDrawIndirect + drawIndirectFirstInstance (else off, a red line). DM_VK_NATIVE_MERGE_MAX
+// (256): the longest run. The census every 10 s: `[vkn] merge/10s [3.6б]`.
+// [3.6б-2 27.11] What made runs happen (С11 / fast35: 0 runs - reasons pipeline 27-43 %, set 18-37 %, window 26-71 %):
+//   - the window: the engine binds every per-draw block at 64 KB, so "delta + the draw's range inside a 64 KB window" held no second draw;
+//     now delta + min(the rows the stage reads - its footprint from the SPIR-V, constant rows -, the draw's range) must fit;
+//   - the set: the sampled textures of a program (combined image samplers, S_TEX_UBO / S_TEXTURE) are read from the bindless heaps by the
+//     NVN handle in the record (DM_VK_NATIVE_MERGE_TEX, 1); a draw joins only when the heaps hold exactly what it would bind (view, layout,
+//     sampler; else alone, counted); the window set has a placeholder there, so materials of one program share it;
+//   - OPAQUE: every draw there sits under a "в" condition (one block a draw) - never offered before. Now the condition is a record word and
+//     the merged VS reads the predicate (DM_VK_NATIVE_MERGE_COND, 1; set + 1 of programs with their own fragment stage) and discards a
+//     failed draw by a position outside the clip volume (no primitive, no fragment: what conditional rendering gives);
+//   - the pipeline: the order-free draws of 3.8's sorted lists go through the runs in the sorted order (equal pipelines are neighbours).
+// The census line per context adds "finer" reasons (which kind of descriptor made two sets differ, where a delta fell out of the window,
+// which dynamic offset differed) and the draws never offered (under a condition / other visibility work / program not merged / ...).
 #ifndef DM_HLE_ETR_VKN_MERGE_H
 #define DM_HLE_ETR_VKN_MERGE_H
 #include <stdint.h>
@@ -37,6 +50,7 @@
 #include "../gfx/vkn/vkn_pso.h"
 
 enum { ETR_MRG_VARIANT = 0x40, ETR_MRG_REC_BINDING = 14, ETR_MRG_WIN = 65536 };
+enum { ETR_MRG_TEXN = 16 };   // [3.6б-2] bindless textures a program at most (both stages)
 
 // a program's merge facts (hle_etr_vkn_draw.c gbuild: etr_vkn_merge_plan_prog, then the rewrites)
 typedef struct etr_vkn_mprog {
@@ -47,7 +61,23 @@ typedef struct etr_vkn_mprog {
     uint8_t fwd_loc;                    // the flat location of record vector 1 (the merged writer's input)
     int8_t vid_word;                    // record word of the vertexOffset (-1: the VS does not read VertexIndex)
     int8_t dword[ETR_SORT_NDYN];        // dynamic offset k (bind order) -> record word of its delta (-1: must stay equal in a run)
+    uint16_t foot[ETR_SORT_NDYN];       // [3.6б-2] a delta block's footprint in rows (both stages: the larger; ETR_MRG_FOOT_ANY = any row);
+                                        // a run's window holds delta + min(footprint, the draw's range)
+    // [3.6б-2] bindless textures: binding index tb[t] (the program's binding list = the resolved descriptors) -> record word tword[t]
+    // (the NVN handle: texture id | sampler id << 20); the merged stages read them from the heaps, the window set holds a placeholder there
+    uint8_t ntex, tb[ETR_MRG_TEXN]; int8_t tword[ETR_MRG_TEXN]; uint16_t tunused;   // tunused: bit t = no stage reads texture t (not checked)
+    // [3.6б-2] the "в" condition in the record (cond_word >= 0): the merged VS reads the predicate (the layout has the predicate set at
+    // the program's set + 1) and discards a draw whose condition fails - a conditional draw (OPAQUE) can be in a run
+    int8_t cond_word;
 } etr_vkn_mprog;
+// [3.6б-2] what the plan may put into the record besides deltas (etr_vkn_merge_plan_prog2): textures (stage 0 / 4, set, binding, the
+// program's binding index), the condition (the predicate set index), the heaps (their sets and lengths)
+typedef struct { uint32_t set, binding; uint8_t stage, b; } etr_vkn_mtex;
+typedef struct {
+    const etr_vkn_mtex *tex; uint32_t ntex;
+    int cond; uint32_t cond_set;
+    uint32_t tex_set, samp_set, tex_cap, samp_cap;
+} etr_vkn_mplan_in;
 enum { ETR_MRG_P_OK, ETR_MRG_P_OFF, ETR_MRG_P_STAGES, ETR_MRG_P_BUILTIN, ETR_MRG_P_NOROOM_IN, ETR_MRG_P_NOROOM_OUT, ETR_MRG_P_WORDS,
        ETR_MRG_P_SPV, ETR_MRG_P_MODULE, ETR_MRG_P_N };
 const char *etr_vkn_merge_pwhy(int why);
@@ -59,6 +89,11 @@ typedef struct { uint32_t set, binding; uint8_t stage, delta; } etr_vkn_mdyn;   
 // (min(maxVertexOutputComponents, maxFragmentInputComponents) / 4). Pure. Returns ETR_MRG_P_OK or the reason.
 int etr_vkn_merge_plan_prog(const etr_vkn_mdyn *d, uint32_t nd, uint16_t vs_inputs, const etr_mrg_scan_t *vs, const etr_mrg_scan_t *fs, uint32_t max_locs,
                             etr_vkn_mprog *mp, etr_mrg_plan *pvs, etr_mrg_plan *pfs);
+// [3.6б-2] + the textures / the condition (in NULL = none, as above). Record: words 0..3 VS push constants, 4..7 FS push constants, from 8
+// the FS deltas then the FS texture handles (forwarded, 4 a vector), then the vertexOffset word, the condition word, the VS deltas, the
+// VS texture handles.
+int etr_vkn_merge_plan_prog2(const etr_vkn_mdyn *d, uint32_t nd, uint16_t vs_inputs, const etr_mrg_scan_t *vs, const etr_mrg_scan_t *fs, uint32_t max_locs,
+                             const etr_vkn_mplan_in *in, etr_vkn_mprog *mp, etr_mrg_plan *pvs, etr_mrg_plan *pfs);
 
 // what the merge needs of a draw beyond its packet (the draw path fills it)
 typedef struct etr_vkn_mx {
@@ -71,7 +106,14 @@ typedef struct etr_vkn_mx {
     uint16_t win[ETR_SORT_NDYN];        // its range in the window set, in rows (= rows: not windowed)
     uint32_t stamp;                     // the "в" writer's stamp
     uint8_t inst, gs;                   // an instance-rate stream; a geometry / tessellation stage
+    uint64_t sh[4];                     // [3.6б-2] the census: a hash of the draw's descriptors of each kind (ETR_MRG_SC_*; what made two sets differ)
+    uint32_t th[ETR_MRG_TEXN];          // [3.6б-2] the handles of the program's bindless textures (mp->tb order)
+    uint8_t tbad;                       // [3.6б-2] a bindless texture the heaps do not hold as the draw binds it (view, layout, sampler): alone
+    uint32_t cw;                        // [3.6б-2] the condition word (0 = none; (pred slot + 1) | inverted << 31)
+    VkDescriptorSet cset;               // [3.6б-2] the predicate set (mp->cond_word >= 0), bound at the program's set + 1 with cpl
+    VkPipelineLayout cpl;
 } etr_vkn_mx;
+enum { ETR_MRG_SC_TEX, ETR_MRG_SC_UBO, ETR_MRG_SC_SSBO, ETR_MRG_SC_OTHER, ETR_MRG_SC_N };
 
 // ---- the draw path (hle_etr_vkn_draw.c) ----
 int etr_vkn_merge_mode(void);                  // DM_VK_NATIVE_MERGE in effect (0 = off / no device support)
@@ -81,11 +123,17 @@ int etr_vkn_merge_held(int ctx);               // draws held in the context's ru
 // first (the draw starts a new run).
 int etr_vkn_merge_take(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr_vkn_mx *x);
 void etr_vkn_merge_flush(int ctx);             // record the held run (hle_etr_vkn_sort.c etr_vkn_sort_flush calls it first)
+// [3.6б-2] a draw never offered to the merge, by reason (the census: what the runs cannot see)
+enum { ETR_MRG_K_COND, ETR_MRG_K_VIS, ETR_MRG_K_PROG, ETR_MRG_K_IND, ETR_MRG_K_GS, ETR_MRG_K_SORT, ETR_MRG_K_N };
+void etr_vkn_merge_note_skip(int ctx, int why);
 // The merged pipeline of a draw: the key with ETR_MRG_VARIANT; built on the worker on a miss (src: the merged modules, layout, pass, the
 // record attributes); VK_NULL_HANDLE until it exists.
 VkPipeline etr_vkn_merge_pipeline(const vkn_pso_key *base, const vkn_pso_src *src);
 uint32_t etr_vkn_merge_max_locs(void);         // the flat locations the device has (min of VS outputs / FS inputs, in vec4s; <= 32)
 void etr_vkn_merge_note_prog(int why);         // a ready program's ETR_MRG_P_* (the census)
+int etr_vkn_merge_tex_on(void);                // [3.6б-2] DM_VK_NATIVE_MERGE_TEX (1): bindless textures in the record
+int etr_vkn_merge_cond_on(void);               // [3.6б-2] DM_VK_NATIVE_MERGE_COND (1): the "в" condition in the record
+void etr_vkn_merge_note_feat(int ntex, int cond, int fell);   // [3.6б-2] a merged program's record (fell: 1 = without its textures, 2 = without both)
 // The merged writer fragment module (kind: package 3.5's writer kind; set: the writer's set index; loc: the program's fwd_loc).
 VkShaderModule etr_vkn_merge_flag_module(int kind, uint32_t set, uint32_t loc);
 
@@ -96,11 +144,17 @@ int etr_vkn_draw_ring(int ctx, uint64_t bytes, VkBuffer *buf, VkDeviceSize *off,
 // ---- pure (host tests) ----
 enum { ETR_MRG_R_OK, ETR_MRG_R_NOPROG, ETR_MRG_R_NOPIPE, ETR_MRG_R_INDIRECT, ETR_MRG_R_INST, ETR_MRG_R_STAGES, ETR_MRG_R_PIPE, ETR_MRG_R_LAYOUT,
        ETR_MRG_R_SET, ETR_MRG_R_WSET, ETR_MRG_R_DYNSTATE, ETR_MRG_R_IB, ETR_MRG_R_FIRSTIDX, ETR_MRG_R_VB, ETR_MRG_R_VBOFF, ETR_MRG_R_VID,
-       ETR_MRG_R_DYN, ETR_MRG_R_WIN, ETR_MRG_R_FULL, ETR_MRG_R_N };
+       ETR_MRG_R_DYN, ETR_MRG_R_WIN, ETR_MRG_R_FULL, ETR_MRG_R_TEXHEAP, ETR_MRG_R_COND, ETR_MRG_R_N };
 const char *etr_vkn_merge_rwhy(int why);
 int etr_vkn_merge_alone(const etr_vkn_pkt *p, const etr_vkn_mx *x);   // ETR_MRG_R_OK = may be in a run at all
 // May b join the run that a starts (a = the run's FIRST draw)? ETR_MRG_R_OK or the first reason it may not; *vo = b's vertexOffset.
 int etr_vkn_merge_pair(const etr_vkn_pkt *a, const etr_vkn_mx *ax, const etr_vkn_pkt *b, const etr_vkn_mx *bx, int32_t *vo);
+// [3.6б-2] the same + *sub (NULL: not wanted) = a finer reason (ETR_MRG_S_*) for R_WIN / R_SET / R_DYN, 0 otherwise (the census)
+enum { ETR_MRG_S_NONE, ETR_MRG_S_NOWIN, ETR_MRG_S_BELOW, ETR_MRG_S_ABOVE, ETR_MRG_S_ALIGN, ETR_MRG_S_SET_TEX, ETR_MRG_S_SET_UBO, ETR_MRG_S_SET_SSBO,
+       ETR_MRG_S_SET_OTHER, ETR_MRG_S_DYN_UBO, ETR_MRG_S_DYN_SSBO, ETR_MRG_S_N };
+int etr_vkn_merge_pair2(const etr_vkn_pkt *a, const etr_vkn_mx *ax, const etr_vkn_pkt *b, const etr_vkn_mx *bx, int32_t *vo, int *sub);
+// [3.6б-2] a ready program's footprints (after both rewrites; pf / rf NULL: no fragment stage)
+void etr_vkn_merge_set_foot(etr_vkn_mprog *mp, const etr_mrg_plan *pv, const etr_mrg_res *rv, const etr_mrg_plan *pf, const etr_mrg_res *rf);
 // The record (16 x mp->nvec bytes) and the command (5 words) of draw b of a run that a starts (vo from etr_vkn_merge_pair, j = its place).
 void etr_vkn_merge_record(const etr_vkn_pkt *a, const etr_vkn_pkt *b, const etr_vkn_mx *bx, int32_t vo, uint32_t j, uint32_t *rec, uint32_t cmd[5]);
 // The check of mode 2: the record + command decoded back against what b binds; 0 = equal, else the first field that differs (1..).
