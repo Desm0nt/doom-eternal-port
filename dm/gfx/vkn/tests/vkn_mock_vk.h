@@ -570,12 +570,14 @@ VkResult vkCreatePipelineCache(VkDevice d, const VkPipelineCacheCreateInfo *ci, 
     *out = (VkPipelineCache)(uintptr_t)h; return VK_SUCCESS;
 }
 static int mk_pipe_fail_calls;
+static int mk_smod_check;   // [ETERNAL 1.3] 1 = a graphics pipeline's stage modules must be live mock modules (tests of real modules only)
 VkResult vkCreateGraphicsPipelines(VkDevice d, VkPipelineCache cache, uint32_t n, const VkGraphicsPipelineCreateInfo *ci, const VkAllocationCallbacks *a, VkPipeline *out) {
     (void)a; mk_dev_check(d, "vkCreateGraphicsPipelines");
     if (n != 1) mk_err("vkCreateGraphicsPipelines: %u at once", n);
     for (uint32_t i = 0; i < ci->stageCount; i++) if (ci->pStages[i].module == MK_BAD_MODULE) { mk_pipe_fail_calls++; *out = VK_NULL_HANDLE; return VK_ERROR_INITIALIZATION_FAILED; }
     pthread_mutex_lock(&mk_mu);
     if (!mk_find((uint64_t)(uintptr_t)ci->layout, MK_PL)) mk_err("graphics pipeline with a dead layout");
+    for (uint32_t i = 0; mk_smod_check && i < ci->stageCount; i++) if (!mk_find((uint64_t)(uintptr_t)ci->pStages[i].module, MK_SMOD)) mk_err("graphics pipeline with a dead shader module (stage %#x)", (unsigned)ci->pStages[i].stage);   // [ETERNAL 1.3]
     if (!mk_find((uint64_t)(uintptr_t)ci->renderPass, MK_RP)) mk_err("graphics pipeline with a dead render pass");
     mk_obj *o; const uint64_t h = mk_new(MK_PIPE, &o); mk_gp *g = &o->gp;
     g->nst = ci->stageCount > 2 ? 2 : ci->stageCount;

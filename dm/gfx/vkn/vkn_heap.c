@@ -2,6 +2,7 @@
 #ifdef DM_VKN_CORE
 #include "vkn_heap.h"
 #include "vkn_drvw.h"   // [4.3 27.11] DM_GFX_PIPE_SERIAL lock, the colour-output fact of a module (route B: hle_etr_vkn_drv.c; weak)
+#include "vkn_smod.h"   // [1.3 27.11] the shader-module store: live bytes, tokens (weak: a link without vkn_smod.c as before)
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -385,10 +386,11 @@ VkShaderModule vkn_module_create(const uint32_t *words, size_t n) {
     const int lk = vkn_drvw_lock(); const VkResult r = vkCreateShaderModule(dev(), &ci, NULL, &m); vkn_drvw_unlock(lk);   // [4.3 27.11]
     if (r != VK_SUCCESS) { atomic_fetch_add(&a_mod_ref, 1); return VK_NULL_HANDLE; }
     vkn_drvw_note(m, words, n);   // [4.3 27.11]
+    if (vkn_smod_made) vkn_smod_made(m, words, n);   // [1.3 27.11]
     atomic_fetch_add(&a_mod_live, 1); atomic_fetch_add(&a_mod_made, 1); atomic_fetch_add(&a_mod_bytes, n * 4);
     return m;
 }
-void vkn_module_destroy(VkShaderModule m) { if (m) { vkn_drvw_forget(m); vkDestroyShaderModule(dev(), m, NULL); atomic_fetch_sub(&a_mod_live, 1); } }
+void vkn_module_destroy(VkShaderModule m) { if (m) { if (vkn_smod_destroying && vkn_smod_destroying(m)) return; vkn_drvw_forget(m); vkDestroyShaderModule(dev(), m, NULL); atomic_fetch_sub(&a_mod_live, 1); } }
 
 // ---------------------------------------------------------------- init / stats
 int vkn_heap_init(const vkn_heap_cfg *cfg) {
