@@ -56,6 +56,7 @@ vkn_rp_rec *vkn_rp_rec_new(uint32_t ctx);
 // A recording of the rec's context began in cb on ring slot `slot` (the GPU finished that slot's last recording: its framebuffers go).
 void vkn_rp_rec_begin(vkn_rp_rec *r, VkCommandBuffer cb, uint32_t slot);
 void vkn_rp_rec_switch(vkn_rp_rec *r, VkCommandBuffer cb);   // [P3] same recording, a new buffer (the split): the pass ends, targets stay
+void vkn_rp_rec_inherit(vkn_rp_rec *r, const vkn_rp_rec *parent);   // [P3 fast36] a chunk starts on the parent's targets / scissor
 void vkn_rp_rec_close(vkn_rp_rec *r);                   // before vkEndCommandBuffer: ends the pass, runs remembered clears
 // The engine's targets (SetRenderTargets): n colour slots (color[i].img NULL = unbound), depth (NULL / .img NULL = none).
 void vkn_rp_targets(vkn_rp_rec *r, uint32_t n, const vkn_rp_att *color, const vkn_rp_att *depth);

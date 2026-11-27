@@ -18,7 +18,7 @@
 enum { N_PRE = 1000, N_OP = 700, L_PRE = 0x300028, L_OP = 0x100008, M_SETUP = 900000, M_TAIL = 910000 };
 typedef struct { uint64_t blk_ptr, cnt_ptr; int32_t i, limit; uint32_t z18, z1c; } fjob;
 static uint8_t *g_list[2]; static uint8_t g_arg[2][0x200] __attribute__((aligned(16))); static uint64_t g_ctxarr[2][2]; static uint8_t g_zero[64];
-static int32_t g_n[2] = {N_PRE, N_OP}; static VkPipelineLayout g_pl;
+static int32_t g_n[2] = {N_PRE, N_OP}; static _Atomic int g_rt_skipped; static VkPipelineLayout g_pl;
 static void marker(void *cb, uint32_t v) {
     etr_vkn_rec *r = etr_vkn_rec_cur(cb); CHECK(r != NULL); if (!r) return;
     CHECK(etr_vkn_rec_inside_pass(r) == 0);
@@ -30,7 +30,10 @@ static void fake_rb(void *jv, void *av, int w) {
     void *cb = (void *)(uintptr_t)*(const uint64_t *)(ctx + 0x6c8);
     const uint8_t *list = *(uint8_t *const *)(arg + (w ? 0xc8 : 0x68));
     const tex_t *col[1] = {&g_tex[w ? 7 : 5]};
-    setrt(cb, 1, col, &g_tex[CTX_N]);                         // every chunk (the engine: 0x3288d9c, viewport, scissor)
+    // the engine's SetRenderTargets wrapper (0x3288d9c) calls NVN only when the context's cache (here +0x980) names other targets: chunk 0
+    // sets them, the chunks run on a copy of that context and skip it (fast36: the chunks had no targets, the world was dropped)
+    const uint64_t tid = 0x5254000000ull + (uint64_t)w;
+    if (i == 0 || *(uint64_t *)(ctx + 0x980) != tid) { setrt(cb, 1, col, &g_tex[CTX_N]); *(uint64_t *)(ctx + 0x980) = tid; } else g_rt_skipped++;
     if (i == 0) { if (!w) cleards(cb); marker(cb, M_SETUP + (uint32_t)w); }   // chunk 0's setup
     const uint64_t rg = etr_vkn_parrec_range(jv, arg, list, (uint32_t)i, (uint32_t)w);
     for (uint32_t s = (uint32_t)rg; s < (uint32_t)(rg >> 32); s++) marker(cb, (uint32_t)w * 10000u + s);
@@ -84,6 +87,8 @@ static int pr_frame(int f, int nbuf_expect) {
     return (int)nl - pro;
 }
 static void run_parrec(void) {
+    // the switches of fast36 on (their defaults): the present without CPU waits, the wrapper twins, one vertex-buffer bind, the folded visibility
+    setenv("DM_VK_NATIVE_PRESENT_NOWAIT", "1", 1); setenv("DM_VK_NATIVE_WRAP", "1", 1); setenv("DM_VK_NATIVE_VB1", "1", 1); setenv("DM_VK_NATIVE_VIS_FOLD", "1", 1);
     setup(NULL);
     { const VkPushConstantRange pr = {VK_SHADER_STAGE_VERTEX_BIT, 0, 16};
       const VkPipelineLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .pushConstantRangeCount = 1, .pPushConstantRanges = &pr};
@@ -115,6 +120,7 @@ static void run_parrec(void) {
     CHECK(split_frames == 3);
     etr_vkn_parrec_test_set(fake_pre, fake_op, B, 1, 3, 2000);
     for (int k = 0; k < 2; k++) CHECK(pr_frame(f++, CTX_N) == CTX_N);                  // the lists are shorter than _MIN: serial
+    CHECK(g_rt_skipped > 0);   // (the chunks did skip SetRenderTargets: the inherited targets carried them)
     etr_vkn_parrec_census();
     vkn_mtf_stats ms; vkn_mtf_stats_get(&ms);
     fprintf(stderr, "parrec: splits %llu, chained %llu, refused %llu, lost %llu\n", (unsigned long long)ms.splits, (unsigned long long)ms.chained, (unsigned long long)ms.split_fail, (unsigned long long)st1[3]);

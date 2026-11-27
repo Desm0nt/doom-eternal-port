@@ -539,6 +539,13 @@ void vkn_rp_targets(vkn_rp_rec *r, uint32_t n, const vkn_rp_att *color, const vk
     r->set = h; r->closed_set = 0;
     ST(sets, 1);
 }
+// [P3 fast36] a chunk recorder starts on its parent's targets and scissor: the engine's SetRenderTargets wrapper (0x3288d9c) skips the NVN
+// call when the context's cache says these targets are set, and the chunk runs on a copy of the parent's context (fast36: no pass, the world dropped)
+void vkn_rp_rec_inherit(vkn_rp_rec *r, const vkn_rp_rec *p) {
+    if (!r || !p) return;
+    vkn_rp_targets(r, p->n, p->c, p->has_d ? &p->d : NULL);
+    r->has_sc = p->has_sc; memcpy(r->sc, p->sc, sizeof r->sc);
+}
 void vkn_rp_scissor(vkn_rp_rec *r, int32_t x, int32_t y, int32_t w, int32_t h) { if (r) { r->has_sc = 1; r->sc[0] = x; r->sc[1] = y; r->sc[2] = w; r->sc[3] = h; } }
 void vkn_rp_scissor_reset(vkn_rp_rec *r) { if (r) r->has_sc = 0; }
 // [ghost 27.11] A remembered clear of attachment j (DI: depth / stencil) would be replaced by one that does not cover it: counted, named,

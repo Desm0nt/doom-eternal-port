@@ -203,6 +203,7 @@ etr_vkn_rec *etr_vkn_rec_chunk_begin(etr_vkn_rec *p, int i) {
     if (!cb) { atomic_fetch_add_explicit(&c_begin_fail, 1, RLX); return NULL; }
     r->serial = atomic_fetch_add_explicit(&g_rec_serial, 1, RLX) + 1;
     r->cb = cb; vkn_rp_rec_begin(r->rp, cb, p->slot); r->rec = 1;
+    vkn_rp_rec_inherit(r->rp, p->rp);   // [P3 fast36] the engine may skip SetRenderTargets in the chunk (its cache in the copied context)
     if (etr_vkn_vis_rec_begin) etr_vkn_vis_rec_begin(r, cb, p->slot);
     return r;
 }
