@@ -83,6 +83,7 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
     static native void nativePadAxes(int device, float x, float y, float z, float rz, float lt, float rt, float hatX, float hatY);
     static native void nativePadRemoved(int device);
     static native boolean nativeLookDelta(float dxDp, float dyDp, float tiltSecPerDp);   // [DOOM] DoomPadView look -> the game's gyro aim channel (hle_hid.c); false = use the stick
+    static native long nativeAnchor(int kind, int n);   // [replay 27.11] game anchors (jni_android.c / hle_eternal_ui.c console Printf hook) for TouchReplay
 
     private static WeakReference<DmActivity> current = new WeakReference<>(null);
     private static volatile int bootFailure;
@@ -391,6 +392,10 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
             showStartError(resource == 0 ? getString(R.string.dmAndroidStartFailed, result) : getString(resource)); return;
         }
         started = true;
+        TouchReplay.begin(this, (name, n) -> {   // [replay 27.11] DM_TOUCH_REPLAY / DM_TOUCH_RECORD (frontend-common TouchReplay.java)
+            for (int k = 0; k < TouchReplay.ANCHOR_NAMES.length; k++) if (TouchReplay.ANCHOR_NAMES[k].equals(name)) {
+                try { return nativeAnchor(k, n); } catch (UnsatisfiedLinkError e) { return -1; } }
+            return -1; });
         PaceVote.install(this, resumed);        // [pace-vote] the window's display mode follows the frame cap (eco 30 -> 60 Hz; uncapped DM_VK_NATIVE=1 / 60: no request)
         if (DOOM) drivers.gameStarted(view);   // [front] VkDrivers: the notice from this launch's driver check (a dialog), then the crash guard watch
         if (touchOverlay != null) touchOverlay.setInputEnabled(true);
@@ -535,6 +540,11 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
         if (d == null || d.isVirtual()) return false;
         return (source & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD || (source & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
             || (source & InputDevice.SOURCE_DPAD) == InputDevice.SOURCE_DPAD;
+    }
+    // [replay 27.11] touches: recorded (DM_TOUCH_RECORD) and, while a DM_TOUCH_REPLAY script runs, real ones dropped (its own pass through)
+    @Override public boolean dispatchTouchEvent(MotionEvent e) {
+        if (TouchReplay.filter(this, e)) return true;
+        return super.dispatchTouchEvent(e);
     }
     @Override public boolean dispatchKeyEvent(KeyEvent e) {
         if (front != null && front.key(e)) return true;   // [front] the pause menu: Back / Home / Menu, its navigation; nothing reaches a held game

@@ -436,6 +436,12 @@ void dm_frame_stats(float out[4]);
 JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeFrameStats(JNIEnv *env, jclass cls, jfloatArray out) {
     (void)cls; float v[4]; dm_frame_stats(v); (*env)->SetFloatArrayRegion(env, out, 0, 4, v);
 }
+// [replay 27.11] game anchors for frontend-common TouchReplay (hle_eternal_ui.c, the console Printf hook): kind 0 launch / 1 load / 2 map /
+// 3 video; n = 0: count so far, n >= 1: CLOCK_MONOTONIC ns of the n-th (= SystemClock.uptimeMillis() x 1e6), -1 = not yet / no hook in this build
+long long dm_anchor_get(int kind, int n) __attribute__((weak));
+JNIEXPORT jlong JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeAnchor(JNIEnv *env, jclass cls, jint kind, jint n) {
+    (void)env; (void)cls; return dm_anchor_get ? (jlong)dm_anchor_get(kind, n) : -1;
+}
 JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativePadRemoved(JNIEnv *env, jclass cls, jint device) {
     (void)env; (void)cls;
     front_android_pad_removed(device);

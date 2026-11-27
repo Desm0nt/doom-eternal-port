@@ -189,4 +189,110 @@ static void drs_target(void) {
     if (now - t_log > 3000000000ull) { t_log = now; LOG("[drs] gpu=%.1f ms frame=%.1f ms idle=%.1f ms mode=%s target=%d fps", gpu, frame, idle, cpu ? "cpu" : "gpu", fps); }
 }
 void dm_eternal_frame_hook(void) { res_sync(); drs_target(); }
+// ---- [replay 27.11] the game console's Printf (main+0x351034c, idLib::Printf -> VPrintf main+0x350e5e0; 4966 call sites): anchors for the
+// touch replay (frontend-common TouchReplay.java) and an optional console log. Installed only when DM_TOUCH_REPLAY / DM_TOUCH_RECORD is set,
+// or DM_ANCHORS=1 / DM_GAME_LOG=1 (DM_ANCHORS=0 never); otherwise the image stays untouched. The first 5 instructions of Printf (sub sp /
+// stp x29,x30 / add x29 / str x28 / mov x9,#-0x38: no pc-relative ones) become ldr x16 / br x16 / literal -> dm_gprintf_tramp (below), which
+// saves x0-x8, x30, q0-q7, calls dm_gprintf_hook(fmt, ...) with the guest's own argument registers (the same AAPCS64 variadic ABI), restores
+// them, runs the 5 displaced instructions and jumps to main+0x3510360. Anchors are the format string pointers of 4 prints (RE 27.11):
+//   launch  "idLoadScreen::LaunchLoadScreen( \"%s\" )"  main+0xd57018 (a load screen starts; %s = its name)
+//   load    "idLoadScreen::LevelLoadCompleted()"         main+0xd546e8 (first line of LevelLoadCompleted, unconditional)
+//   map     "Map loaded in %.2f seconds."                main+0x1a58628
+//   video   "Start time of bink video %s in ms: %d"      main+0xd6da88
+// Each occurrence: count + CLOCK_MONOTONIC time (ring of 64), logged "[anchor] <name> #<n> mono <s> s: <text>" (the converter tools/touch_rec.py
+// reads these lines from logcat to place a getevent recording's phases); JNI nativeAnchor(kind, n) (jni_android.c) for the Java side.
+// DM_GAME_LOG=1 also logs every other console line as "[game] ..." (formatted only when every conversion is a plain C one, else the raw format).
+#if defined(__aarch64__) && !defined(__APPLE__)   // ELF asm syntax below (Android; the Mac host gets no hook)
+#include <errno.h>
+#include <stdarg.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+enum { AN_LAUNCH, AN_LOAD, AN_MAP, AN_VIDEO, AN_N, AN_RING = 64 };
+static const char *const k_an_name[AN_N] = {"launch", "load", "map", "video"};
+static const struct { uint32_t off; const char *text; } k_an_fmt[AN_N] = {
+    {0x4fa6947, "idLoadScreen::LaunchLoadScreen( \"%s\" )\n"}, {0x4e4e177, "idLoadScreen::LevelLoadCompleted()\n"},
+    {0x4bc8be0, "Map loaded in %.2f seconds.\n"}, {0x4b9e529, "Start time of bink video %s in ms: %d\n"}};
+static _Atomic uint32_t g_an_n[AN_N]; static _Atomic int64_t g_an_t[AN_N][AN_RING];
+static pthread_mutex_t g_an_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_glog;
+__attribute__((visibility("hidden"))) uint64_t g_gprintf_resume;
+// kind 0..3; n = 0: how many so far; n >= 1: CLOCK_MONOTONIC ns of the n-th (1-based), -1 not yet / out of the ring
+long long dm_anchor_get(int kind, int n) {
+    if (kind < 0 || kind >= AN_N) return -1;
+    uint32_t c = atomic_load(&g_an_n[kind]);
+    if (n <= 0) return c;
+    if ((uint32_t)n > c || c - (uint32_t)n >= AN_RING) return -1;
+    return atomic_load(&g_an_t[kind][(n - 1) % AN_RING]);
+}
+static int fmt_plain(const char *f) {   // every conversion one that vsnprintf handles as the guest does (no %n, no id extensions)
+    for (; *f; f++) {
+        if (*f != '%') continue;
+        if (*++f == '%') continue;
+        while (*f && strchr("-+ #0'", *f)) f++;
+        while (*f == '*' || (*f >= '0' && *f <= '9')) f++;
+        if (*f == '.') { f++; while (*f == '*' || (*f >= '0' && *f <= '9')) f++; }
+        while (*f && strchr("hlLqjzt", *f)) f++;
+        if (!*f || !strchr("diouxXcsfFeEgGaAp", *f)) return 0;
+    }
+    return 1;
+}
+__attribute__((visibility("hidden"), used)) void dm_gprintf_hook(const char *fmt, ...);
+void dm_gprintf_hook(const char *fmt, ...) {
+    int k = -1;
+    for (int i = 0; i < AN_N; i++) if (fmt == (const char *)(g_b + k_an_fmt[i].off)) k = i;
+    if (k < 0 && !g_glog) return;
+    char buf[640]; buf[0] = 0;
+    if (fmt && fmt_plain(fmt)) { va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof buf, fmt, ap); va_end(ap); }
+    else snprintf(buf, sizeof buf, "(format) %s", fmt ? fmt : "(null)");
+    size_t l = strlen(buf); while (l && (buf[l - 1] == '\n' || buf[l - 1] == '\r')) buf[--l] = 0;
+    if (k < 0) { LOG("[game] %s", buf); return; }
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); const int64_t t = (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec;
+    pthread_mutex_lock(&g_an_mu);
+    uint32_t n = atomic_load(&g_an_n[k]) + 1; atomic_store(&g_an_t[k][(n - 1) % AN_RING], t); atomic_store(&g_an_n[k], n);
+    pthread_mutex_unlock(&g_an_mu);
+    LOG("[anchor] %s #%u mono %.3f s: %s", k_an_name[k], n, t / 1e9, buf);
+}
+__asm__(
+    ".text\n.p2align 4\n.globl dm_gprintf_tramp\n.hidden dm_gprintf_tramp\n.type dm_gprintf_tramp, %function\n"
+    "dm_gprintf_tramp:\n"
+    "  hint #34\n"                                   // bti c (a nop without BTI): entered by br x16
+    "  sub sp, sp, #208\n"
+    "  stp x0, x1, [sp, #0]\n  stp x2, x3, [sp, #16]\n  stp x4, x5, [sp, #32]\n  stp x6, x7, [sp, #48]\n  stp x8, x30, [sp, #64]\n"
+    "  stp q0, q1, [sp, #80]\n  stp q2, q3, [sp, #112]\n  stp q4, q5, [sp, #144]\n  stp q6, q7, [sp, #176]\n"
+    "  bl dm_gprintf_hook\n"
+    "  ldp q0, q1, [sp, #80]\n  ldp q2, q3, [sp, #112]\n  ldp q4, q5, [sp, #144]\n  ldp q6, q7, [sp, #176]\n"
+    "  ldp x0, x1, [sp, #0]\n  ldp x2, x3, [sp, #16]\n  ldp x4, x5, [sp, #32]\n  ldp x6, x7, [sp, #48]\n  ldp x8, x30, [sp, #64]\n"
+    "  add sp, sp, #208\n"
+    "  sub sp, sp, #0x120\n  stp x29, x30, [sp, #0x100]\n  add x29, sp, #0x100\n  str x28, [sp, #0x110]\n  mov x9, #-0x38\n"   // the displaced 5
+    "  adrp x16, g_gprintf_resume\n  ldr x16, [x16, :lo12:g_gprintf_resume]\n  br x16\n"
+    ".size dm_gprintf_tramp, .-dm_gprintf_tramp\n");
+void dm_gprintf_tramp(void);
+static int env_on(const char *k) { const char *e = getenv(k); return e && *e && strcmp(e, "0"); }
+void dm_eternal_gprintf_patch(void) {
+    const char *ea = getenv("DM_ANCHORS");
+    if (ea && !strcmp(ea, "0")) { LOG("[anchor] DM_ANCHORS=0: Printf not hooked"); return; }
+    g_glog = env_on("DM_GAME_LOG");
+    if (!g_glog && !env_on("DM_ANCHORS") && !env_on("DM_TOUCH_REPLAY") && !env_on("DM_TOUCH_RECORD")) return;
+    enum { AT = 0x351034c };
+    static const uint32_t want[5] = {0xD10483FFu, 0xA9107BFDu, 0x910403FDu, 0xF9008BFCu, 0x928006E9u};
+    if (!base_ok() || AT + 20u > g_sz) return;
+    uint32_t *w = (uint32_t *)(g_b + AT);
+    if (memcmp(w, want, sizeof want)) { LOG("[anchor] Printf main+%#x = %08x %08x %08x ...: not the expected build, not hooked", AT, w[0], w[1], w[2]); return; }
+    for (int i = 0; i < AN_N; i++) if (k_an_fmt[i].off + 64u > g_sz || strcmp((const char *)(g_b + k_an_fmt[i].off), k_an_fmt[i].text)) {
+        LOG("[anchor] format %s not at main+%#x: not hooked", k_an_name[i], k_an_fmt[i].off); return; }
+    g_gprintf_resume = (uint64_t)(uintptr_t)(g_b + AT + 20);
+    const uint64_t tr = (uint64_t)(uintptr_t)&dm_gprintf_tramp;
+    const uintptr_t pg = (uintptr_t)getpagesize(), p0 = (uintptr_t)w & ~(pg - 1), p1 = ((uintptr_t)w + 19) & ~(pg - 1);
+    if (mprotect((void *)p0, p1 - p0 + pg, PROT_READ | PROT_WRITE)) { LOG("[anchor] mprotect errno %d: not hooked", errno); return; }
+    // main+0x351034c is 4 mod 8: ldr x16, #12 reads the 8-aligned literal at +12 (main+0x3510358); w[2] is never executed
+    w[0] = 0x58000070u; w[1] = 0xD61F0200u; w[2] = 0xD503201Fu; w[3] = (uint32_t)tr; w[4] = (uint32_t)(tr >> 32);
+    if (mprotect((void *)p0, p1 - p0 + pg, PROT_READ | PROT_EXEC)) { LOG("[anchor] RX restoration of Printf failed errno %d", errno); abort(); }
+    __builtin___clear_cache((char *)w, (char *)w + 20);
+    LOG("[anchor] Printf main+%#x hooked: anchors launch / load / map / video%s", AT, g_glog ? ", DM_GAME_LOG=1: every console line as [game]" : "");
+}
+#else
+long long dm_anchor_get(int kind, int n) { (void)kind; (void)n; return -1; }
+void dm_eternal_gprintf_patch(void) {}
+#endif
 #endif
