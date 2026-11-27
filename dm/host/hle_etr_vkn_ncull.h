@@ -37,7 +37,7 @@
 // = hle_etr_vkn_ncull.comp's Packet (72 bytes; the old path's cscull::Packet byte for byte: tools/cscull_host runs the kernel)
 typedef struct etr_vkn_ncull_packet {
     uint64_t idx, vtx, consts, rec, s1, verify;   // device addresses (consts: an offset into the batch's rows until the flush)
-    uint32_t tri_count, flags, stride;            // flags: bits 0-1 index type (0 u8, 1 u16, 2 u32), 4-7 VS kind, 8-15 position format
+    uint32_t tri_count, flags, stride;            // flags: bits 0-1 index type (0 u8, 1 u16, 2 u32), 4-7 epilogue kind, 8-15 position format, 16-23 constant rows
     int32_t base_vertex;                          // stride: bits 0-7 bytes, 8-31 vertices of the bound range (0 = unchecked)
     uint32_t cull_word, s1_slots;
 } etr_vkn_ncull_packet;
@@ -46,9 +46,10 @@ enum { ETR_NC_WG = 64 };                     // triangles per workgroup
 enum { ETR_NC_T_VISIBLE = 0, ETR_NC_T_FRUSTUM = 1, ETR_NC_T_BACK = 2, ETR_NC_T_SMALL = 3 };
 // position format codes (Packet.flags bits 8-15; 0 = unsupported: an identity packet)
 enum { ETR_NC_F_NONE = 0, ETR_NC_F_RGB32F, ETR_NC_F_RGBA32F, ETR_NC_F_RG32F, ETR_NC_F_RGBA16F, ETR_NC_F_RGBA16_SNORM, ETR_NC_F_RGBA16_UNORM,
-       ETR_NC_F_RGB16F, ETR_NC_F_RGB16_SNORM, ETR_NC_F_RG16F, ETR_NC_F_RGBA8_UNORM, ETR_NC_F_RGBA8_SNORM, ETR_NC_F_A2B10G10R10_UNORM };
+       ETR_NC_F_RGB16F, ETR_NC_F_RGB16_SNORM, ETR_NC_F_RG16F, ETR_NC_F_RGBA8_UNORM, ETR_NC_F_RGBA8_SNORM, ETR_NC_F_A2B10G10R10_UNORM,
+       ETR_NC_F_RGB16_UNORM };   // [3.15б finish 27.11] 13: the engine's packed positions (NVN format 0x1e, layout creator 0x3269d30)
 // identity reasons (the packet's triangles all appended, untested) and lost-packet reasons (nothing written: the shading pass loses it)
-enum { ETR_NC_I_VS, ETR_NC_I_FMT, ETR_NC_I_INST, ETR_NC_I_VTX, ETR_NC_I_N };
+enum { ETR_NC_I_VS, ETR_NC_I_FMT, ETR_NC_I_INST, ETR_NC_I_VTX, ETR_NC_I_STRIDE, ETR_NC_I_ROWS, ETR_NC_I_AFFINE, ETR_NC_I_N };   // [3.15б finish] fmt split into fmt / stride / rows / affine
 enum { ETR_NC_L_REC, ETR_NC_L_S1, ETR_NC_L_IDX, ETR_NC_L_ROOM, ETR_NC_L_N };
 enum { ETR_NC_W_PASS, ETR_NC_W_INDIRECT, ETR_NC_W_END, ETR_NC_W_N };   // why a batch was dispatched
 
@@ -82,6 +83,15 @@ typedef struct { int oc[3]; float xy[6]; float pos[3][4]; } etr_vkn_ncull_dbg;
 int etr_vkn_ncull_vs_kind(uint64_t vs_key);                              // 1-based kind of a decompiled pre-pass VS, 0 = none (identity)
 int etr_vkn_ncull_vs_rows(int kind, const uint16_t (**rows)[2]);         // its {NVN vertex uniform slot (255 = c1), row} table; rows
 int etr_vkn_ncull_vs_kinds(void);
+// [3.15б finish 27.11] The kernel runs the VS's AFFINE LEAVES (its values that are affine in the position: the generator proved it from the
+// operations) and the generated epilogue of the VS's kind (o0.x / o1.xy from the leaves; 38 VS share 3 epilogues). The packet's constant
+// block: leaf coefficient rows, leaf offset rows, the epilogue's rows - etr_vkn_ncull_block makes it from the gathered rows (probes of the
+// whole VS in double, 0 = the probes disagree: identity). etr_vkn_ncull_kern_classify = the kernel's path on the CPU (host tests).
+int etr_vkn_ncull_vs_ek(int kind);                                       // the VS's epilogue kind (Packet.flags bits 4-7), 0 = none
+int etr_vkn_ncull_block_rows(int kind);                                  // vec4 rows of its constant block
+int etr_vkn_ncull_block(int kind, const float *rows, float *block);      // rows written, 0 = not usable
+int etr_vkn_ncull_block_probe5(int kind, const float *rows, float *block);   // the same from five probes in double (host tests: the cross-check)
+int etr_vkn_ncull_kern_classify(int ek, const float *block, const float a[3][4], const int v[3], uint32_t word, uint32_t tests, etr_vkn_ncull_dbg *d);
 void etr_vkn_ncull_ref_fetch(const uint8_t *a, uint32_t fmt, float out[4]);   // a: >= 8 readable bytes (16 for RGBA32F)
 // One triangle through the kernel's path (consts = the gathered rows): ETR_NC_T_*; d (optional) = the VS outputs.
 int etr_vkn_ncull_ref_classify(int kind, const float *consts, const float a[3][4], const int v[3], uint32_t word, uint32_t tests, etr_vkn_ncull_dbg *d);
