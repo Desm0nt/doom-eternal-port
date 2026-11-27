@@ -386,6 +386,7 @@ static void rsig_push(const void *lo, uint64_t n, int kind) {
 
 // ---------------------------------------------------------------- engine function hooks (observers)
 static etr_texh_fn g_orig[ETR_TEXH_N];
+void *etr_vkn_direct_hook(void *hook) __attribute__((weak));   // [1.1b 27.11] hle_etr_vkn_direct.c
 void etr_vkn_tex_set_original(int k, etr_texh_fn f) { if (k >= 0 && k < ETR_TEXH_N) g_orig[k] = f; }
 static etr_r2 hook_common(int k, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7,
                           uint64_t s0, uint64_t s1, uint64_t s2, uint64_t s3) {
@@ -410,8 +411,9 @@ static etr_r2 hook_common(int k, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t
     if (k != ETR_TEXH_CREATE && t_sigs == s_before) { atomic_fetch_add_explicit(&c_hnosig[k], 1, RLX); if (c) atomic_fetch_add_explicit(&c->nosig, 1, RLX); }
     return r;
 }
+// [1.1b 27.11] ETR_VKN_CALLER_SCOPE: put into the game's code directly (DM_VK_NATIVE_DIRECT=1), the hook's return address is the caller
 #define HOOK(K) static etr_r2 hook_##K(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7, \
-                                       uint64_t s0, uint64_t s1, uint64_t s2, uint64_t s3) { return hook_common(K, a0, a1, a2, a3, a4, a5, a6, a7, s0, s1, s2, s3); }
+                                       uint64_t s0, uint64_t s1, uint64_t s2, uint64_t s3) { ETR_VKN_CALLER_SCOPE(); return hook_common(K, a0, a1, a2, a3, a4, a5, a6, a7, s0, s1, s2, s3); }
 HOOK(0) HOOK(1) HOOK(2) HOOK(3) HOOK(4)
 static const etr_texh_fn k_hook_fn[ETR_TEXH_N] = {hook_0, hook_1, hook_2, hook_3, hook_4};
 etr_texh_fn etr_vkn_tex_hook(int k) { return k >= 0 && k < ETR_TEXH_N ? k_hook_fn[k] : NULL; }
@@ -1233,7 +1235,7 @@ void etr_vkn_tex_install(uint8_t *base, uint64_t size, uint64_t text_end) {
 #if defined(__aarch64__) && defined(__ELF__)
         if (!g_orig[k]) g_orig[k] = (etr_texh_fn)(void *)(t + 8 * k);
 #endif
-        void *stub = etr_vkn_stack_stub((void *)k_hook_fn[k]);
+        void *stub = etr_vkn_direct_hook ? etr_vkn_direct_hook((void *)k_hook_fn[k]) : etr_vkn_stack_stub((void *)k_hook_fn[k]);   // [1.1b] the hook itself at DIRECT=1
         if (!stub) { LOG(RED "[vkn] tex: no host-stack stub for %s: not hooked", k_hook_name[k]); continue; }
         const uint64_t sc = (uint64_t)(uintptr_t)stub;
         const uint32_t ent[4] = {0x58000050, 0xd61f0200, (uint32_t)sc, (uint32_t)(sc >> 32)};
