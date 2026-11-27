@@ -38,6 +38,7 @@
 #define _GNU_SOURCE
 #endif
 #include "../hle_etr_vkn_merge.h"   // [3.6б]
+#include "../hle_etr_vkn_vb1.h"    // [1.4 27.11]
 #include <math.h>
 #include "../../gfx/vkn/tests/vkn_mock_vk.h"
 #include <sys/stat.h>
@@ -397,7 +398,8 @@ static void run_draw(void) {
     CHECK_EQ(etr_vkn_draw_stat("set_fast"), etr_vkn_drawfast() ? 2 : 1);   // [3.14] the memo also gives the byte draw (A again, inputs as at its 4th draw)
     { const mk_dw *t = mk_set_dw((VkDescriptorSet)(uintptr_t)s0.a[1], 10, 0); vkn_img *im = etr_vkn_tex_img(&g_tex[CTX_N + 1]);
       CHECK(t && im && t->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && t->smp != VK_NULL_HANDLE); }   // texture id 3 from the uniform word
-    CHECK_EQ(count_ops(cb, MK_E_BIND_VB), 2);   // stream 0 + the zero binding 15, once
+    CHECK_EQ(count_ops(cb, MK_E_BIND_VB), etr_vkn_vb1_mode() == 1 ? 3 : 2);   // stream 0 + the zero binding 15, once; [1.4] VB1=1: stream 0 at its base, then the
+                                                                              // indirect draw at its exact offset (its command has its own vertexOffset) - the draws after it keep that
     CHECK_EQ(count_ops(cb, MK_E_BIND_IB), 2);
     CHECK(nth_op(cb, MK_E_BIND_IB, 0, &e) && e.u[0] == VK_INDEX_TYPE_UINT16 && e.off[0] == g_pool->buf_off + 0x3000);
     CHECK(nth_op(cb, MK_E_DRAW_IDX, 0, &e) && e.u[0] == 6);
@@ -994,6 +996,75 @@ static void run_merge(void) {
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
     fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
 }
+// ---- [1.4 27.11] the vertex streams once per buffer (hle_etr_vkn_vb1.h) on the merge's frame (program M, one stream of stride 16, 7 draws
+// one stride apart, the 7th half a stride off): VB1=0 (the base), 1, 2 with MERGE=0, and VB1=1 with MERGE=1. What every draw reads (its
+// stream offset = the bound offset + vertexOffset x 16) equals the base's in each; stream 0 is bound once a draw at 0 and 2, twice at 1 (the
+// 7th's other residue); the merged run's commands carry V0 + k from a binding at the lowest base of the buffer.
+static int vb_binds(VkCommandBuffer cb, uint32_t binding, int *nvo) {
+    int n = 0; *nvo = 0;
+    pthread_mutex_lock(&mk_mu);
+    for (uint64_t q = g_since; q < mk_seq; q++) {
+        const mk_ev *e = mk_ev_at(q); if (!e || e->cb != cb) continue;
+        if (e->op == MK_E_BIND_VB && binding >= e->u[0] && binding < e->u[0] + e->u[1]) n++;
+        if (e->op == MK_E_DRAW_IDX && !e->a[3] && e->u[3]) (*nvo)++;   // (a plain draw with a vertexOffset)
+    }
+    pthread_mutex_unlock(&mk_mu);
+    return n;
+}
+static void run_vb1(void) {
+    setenv("DM_VK_NATIVE_SORT", "0", 1); setenv("DM_VK_NATIVE_PC16", "1", 1);
+    setup(NULL); bundle_pc16();
+    CHECK_EQ(etr_vkn_vb1_mode(), 1);   // (the default)
+    etr_vkn_merge_test_reset(1, 256);
+    const uint8_t *p[1] = {g_ctrl[7]}; set_shaders(g_progM, 1, p); etr_vkn_draw_drain();
+    for (uint32_t k = 0; k < PC_SZ / 4; k++) ((uint32_t *)(g_mem + PC_BUF))[k] = pat(k);
+    for (int k = 0; k < 16; k++) ((uint16_t *)(g_mem + 0x3000))[k] = (uint16_t)k;
+    enum { N = 7, M = 4 };
+    static const int k_vb[M] = {0, 1, 2, 1}, k_mg[M] = {0, 0, 0, 1};
+    mdr j[M][16]; int n[M], nc[M], vb[M], nvo[M];
+    for (int m = 0; m < M; m++) {
+        etr_vkn_vb1_test_set(k_vb[m]); etr_vkn_merge_test_reset(k_mg[m], 256);
+        g_since = mk_seq; frame_merge(m & 1, N);
+        n[m] = merge_journal(g_cb5, j[m], 16, &nc[m]); vb[m] = vb_binds(g_cb5, 0, &nvo[m]);
+    }
+    fprintf(stderr, "VB1 binds of stream 0: base %d, =1 %d, =2 %d, =1 merged %d; plain draws with a vertexOffset %d %d %d %d; commands %d %d %d %d\n", vb[0], vb[1], vb[2], vb[3],
+            nvo[0], nvo[1], nvo[2], nvo[3], nc[0], nc[1], nc[2], nc[3]);
+    for (int m = 0; m < M; m++) {
+        CHECK_EQ(n[m], N);
+        int same = n[m] == n[0];
+        for (int k = 0; k < n[0] && k < n[m]; k++) {
+            const mdr *a = &j[0][k], *b = &j[m][k];
+            const int e = a->count == b->count && a->ibo == b->ibo && a->vbo == b->vbo && a->ndyn == b->ndyn && !memcmp(a->dyn, b->dyn, 4 * a->ndyn) && !memcmp(a->pc, b->pc, 16);
+            if (!e) fprintf(stderr, "vb1 mode %d draw %d: base vbo %llu, here %llu\n", m, k, (unsigned long long)a->vbo, (unsigned long long)b->vbo);
+            same &= e;
+        }
+        CHECK(same);
+    }
+    CHECK_EQ(vb[0], N); CHECK_EQ(nvo[0], 0);   // the base: a bind a draw, no vertexOffset
+    CHECK_EQ(vb[2], N); CHECK_EQ(nvo[2], 0);   // =2 draws as the base
+    CHECK_EQ(etr_vkn_draw_stat("vb1_vid"), 0);  // (M's VS reads no VertexIndex)
+    CHECK_EQ(vb[1], 2); CHECK(nvo[1] >= N - 2);   // =1: once for the 6, once for the 7th (another residue)
+    CHECK_EQ(nc[3], 2); CHECK(vb[3] <= 2); CHECK(etr_vkn_draw_stat("vb1_run") >= 1);   // the run folded
+    CHECK(etr_vkn_draw_stat("vb1_vcmp") >= N); CHECK_EQ(etr_vkn_draw_stat("vb1_vmis"), 0);
+    CHECK(etr_vkn_draw_stat("vb1_draw") >= 2 * N);
+    {   // the CPU of the draw path a draw on the mock (one thread, -O1; the driver's cost of a bind is not in it - the phone shows that)
+        enum { BN = 200, BF = 30 }; double us[2] = {0, 0}; uint64_t binds[2] = {0, 0};
+        etr_vkn_merge_test_reset(0, 256);
+        for (int m = 0; m < 2; m++) {
+            etr_vkn_vb1_test_set(m); frame_merge(m, BN);
+            pthread_mutex_lock(&mk_mu); mk_ev_base = mk_seq; pthread_mutex_unlock(&mk_mu);
+            g_mrg_rec_us = 0; const uint64_t b0 = etr_vkn_draw_stat("vb_bind");
+            for (int f = 0; f < BF; f++) { frame_merge((f + m) & 1, BN); pthread_mutex_lock(&mk_mu); mk_ev_base = mk_seq; pthread_mutex_unlock(&mk_mu); }
+            us[m] = g_mrg_rec_us / (BF * (double)BN); binds[m] = etr_vkn_draw_stat("vb_bind") - b0;
+        }
+        CHECK(binds[1] * 10 < binds[0]);
+        fprintf(stderr, "VB1BENCH frames of %d draws: %.3f us a draw at VB1=0 (stream binds %.2f a draw), %.3f at VB1=1 (%.2f a draw)\n", BN, us[0],
+                (double)binds[0] / (BF * (double)BN), us[1], (double)binds[1] / (BF * (double)BN));
+    }
+    etr_vkn_draw_census();
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
 static void run_sets(void) {
     // ids 40 (binding 0, set 0), 41 (pool texture binding 16), 42 (pool sampler binding 22), 43 (set 5: left alone)
     uint32_t w[5 + 8 * 4] = {0x07230203u, 0x10000, 0, 100, 0}; size_t n = 5;
@@ -1322,6 +1393,7 @@ int main(void) {
     CHECK(run(run_merge, "run_merge", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);   // [3.6б 27.11]
     HAS("[vkn] merge/10s [3.6б] (MERGE=1, device ok)"); HAS("programs since start: merged 1");
     { const char *mb = strstr(out, "MERGEBENCH"); if (mb) { const char *e = strchr(mb, '\n'); printf("%.*s\n", e ? (int)(e - mb) : 200, mb); } }   // [3.6б-2]
+    CHECK(run(run_vb1, "run_vb1", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); { const char *v = strstr(out, "VB1 binds"); if (v) printf("%.*s\n", (int)strcspn(v, "\n"), v); } { const char *v = strstr(out, "VB1BENCH"); if (v) printf("%.*s\n", (int)strcspn(v, "\n"), v); }   // [1.4 27.11]
     CHECK(run(run_fit_pure, "run_fit_pure", out, sizeof out) == 0);   // [2.13]
     CHECK(run(run_fit, "run_fit", out, sizeof out) == 0); HAS("pool arrays fitted to the heap 1 in 1 programs (DM_VK_NATIVE_POOLFIT=1)"); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     CHECK(run(run_fit0, "run_fit0", out, sizeof out) == 0); HAS(RED "[vkn] draw: graphics program"); HAS("bindless heaps absent / too small (bundle ");

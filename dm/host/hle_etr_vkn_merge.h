@@ -23,6 +23,9 @@
 // the first draw's offsets, the record buffer at binding ETR_MRG_REC_BINDING (instance rate), the index buffer at 0, one
 // vkCmdDrawIndexedIndirect(n, stride 20) over commands {count, 1, firstIndex, vertexOffset, firstInstance = j}. A run of one draw is
 // recorded as the draw path would (etr_vkn_draw_emit).
+// [1.4 27.11] DM_VK_NATIVE_VB1=1 (hle_etr_vkn_vb1.h): the streams are bound at the lowest base of their buffer instead of the first draw's
+// offsets, every command and the VertexIndex record word carry V0 + k (etr_vkn_draw_run_v0 / etr_vkn_draw_emit_run2) - a run never reads
+// below its binding (3.6б: a later mesh lower in the buffer had k < 0), and consecutive runs / single draws of one buffer share the binding.
 //
 // Switch DM_VK_NATIVE_MERGE (read at install, DM_VK_NATIVE=1 only): 1 = merge; 2 = verify: runs formed and checked (every draw's record
 // and command decoded again and compared with what the draw binds: firstIndex, the stream offsets, each dynamic offset and range, the push
