@@ -72,6 +72,27 @@ static void run_plan(void) {
     CHECK_EQ(etr_vkn_merge_plan_prog(d, 5, 3, &vs, &fs, 8, &mp, &pv, &pf), ETR_MRG_P_NOROOM_OUT);
     etr_vkn_mdyn many[30]; for (int k = 0; k < 30; k++) many[k] = (etr_vkn_mdyn){2, (uint32_t)k * 6, 0, 1};
     CHECK_EQ(etr_vkn_merge_plan_prog(many, 30, 3, &vs, &fs, 32, &mp, &pv, &pf), ETR_MRG_P_WORDS);
+    // [3.6б-2] textures and the condition: FS handles after the FS deltas (forwarded), the condition word after vertexOffset, VS deltas, VS handles
+    const etr_vkn_mtex tx[3] = {{2, 20, 4, 7}, {2, 21, 0, 8}, {2, 22, 4, 9}};
+    const etr_vkn_mplan_in in = {tx, 3, 1, 3, 0, 1, 65536, 4096};
+    CHECK_EQ(etr_vkn_merge_plan_prog2(d, 5, 0x0003, &vv, &fs, 32, &in, &mp, &pv, &pf), ETR_MRG_P_OK);
+    CHECK_EQ(mp.dword[1], 8); CHECK_EQ(mp.dword[3], 9); CHECK_EQ(mp.tword[0], 10); CHECK_EQ(mp.tword[2], 11);   // FS: deltas 8 9, handles 10 11 (vector 2)
+    CHECK_EQ(mp.vid_word, 12); CHECK_EQ(mp.cond_word, 13); CHECK_EQ(mp.dword[0], 14); CHECK_EQ(mp.dword[4], 15); CHECK_EQ(mp.tword[1], 16);
+    CHECK_EQ(mp.ntex, 3); CHECK_EQ(mp.tb[0], 7); CHECK_EQ(mp.tb[1], 8); CHECK_EQ(mp.tb[2], 9); CHECK_EQ(mp.nvec, 5); CHECK_EQ(mp.nf, 2);
+    CHECK(pv.cond && pv.cond_vec == 3 && pv.cond_comp == 1 && pv.cond_set == 3); CHECK_EQ(pv.ntex, 1); CHECK_EQ(pv.tex[0].vec, 4); CHECK_EQ(pv.tex[0].binding, 21);
+    CHECK_EQ(pf.ntex, 2); CHECK(pf.tex[0].vec == 2 && pf.tex[0].comp == 2 && pf.tex[1].comp == 3); CHECK(pf.tex_cap == 65536 && pf.samp_cap == 4096 && pf.tex_set == 0 && pf.samp_set == 1);
+    CHECK_EQ(pf.in_n, 2); CHECK_EQ(pv.fwd_n, 2);
+    etr_vkn_mtex many_t[17]; for (int k = 0; k < 17; k++) many_t[k] = (etr_vkn_mtex){2, 30u + (uint32_t)k, 4, (uint8_t)k};
+    const etr_vkn_mplan_in in2 = {many_t, 17, 0, 0, 0, 1, 1, 1};
+    CHECK_EQ(etr_vkn_merge_plan_prog2(d, 5, 3, &vs, &fs, 32, &in2, &mp, &pv, &pf), ETR_MRG_P_WORDS);
+    const etr_vkn_mplan_in in3 = {tx, 3, 0, 0, 0, 1, 1, 1};
+    CHECK_EQ(etr_vkn_merge_plan_prog2(d, 5, 3, &vs, NULL, 32, &in3, &mp, &pv, &pf), ETR_MRG_P_STAGES);   // (an FS texture without a fragment stage)
+    // footprints: the larger of the two stages, ANY wins; a non-delta block stays ANY
+    CHECK_EQ(etr_vkn_merge_plan_prog(d, 5, 0x0003, &vs, &fs, 32, &mp, &pv, &pf), ETR_MRG_P_OK);
+    etr_mrg_res rv, rf; memset(&rv, 0, sizeof rv); memset(&rf, 0, sizeof rf);
+    rv.foot[0] = 3; rv.foot[1] = 9; rf.foot[0] = 5; rf.foot[1] = ETR_MRG_FOOT_ANY;   // VS blocks: d0, d4; FS blocks: d1, d3
+    etr_vkn_merge_set_foot(&mp, &pv, &rv, &pf, &rf);
+    CHECK_EQ(mp.foot[0], 3); CHECK_EQ(mp.foot[4], 9); CHECK_EQ(mp.foot[1], 5); CHECK_EQ(mp.foot[3], ETR_MRG_FOOT_ANY); CHECK_EQ(mp.foot[2], ETR_MRG_FOOT_ANY);
 }
 
 // ---- pair / records
@@ -86,8 +107,8 @@ static void mk(etr_vkn_pkt *p, etr_vkn_mx *x) {
     x->rows[0] = 16; x->rows[1] = 32; x->rows[2] = 0; x->win[0] = 4096; x->win[1] = 4096; x->win[2] = 0;
 }
 static void run_pair(void) {
-    memset(&g_mp, 0, sizeof g_mp); g_mp.ok = 1; g_mp.nvec = 4; g_mp.nf = 1; for (int k = 0; k < ETR_SORT_NDYN; k++) g_mp.dword[k] = -1;
-    g_mp.dword[0] = 8; g_mp.dword[1] = 9; g_mp.vid_word = 10;
+    memset(&g_mp, 0, sizeof g_mp); g_mp.ok = 1; g_mp.nvec = 4; g_mp.nf = 1; for (int k = 0; k < ETR_SORT_NDYN; k++) { g_mp.dword[k] = -1; g_mp.foot[k] = ETR_MRG_FOOT_ANY; }
+    g_mp.dword[0] = 8; g_mp.dword[1] = 9; g_mp.vid_word = 10; g_mp.cond_word = -1; for (int k = 0; k < ETR_MRG_TEXN; k++) g_mp.tword[k] = -1;
     etr_vkn_pkt a, b; etr_vkn_mx ax, bx; int32_t vo;
     mk(&a, &ax); mk(&b, &bx);
     b.vbo[0] += 16 * 5; b.vbo[1] += 12 * 5; b.dyn[0] += 256; b.ibo += 60; b.count = 9; b.pc[3] = 0xee;
@@ -115,6 +136,25 @@ static void run_pair(void) {
     { etr_vkn_mx y = bx; y.inst = 1; CHECK_EQ(etr_vkn_merge_pair(&a, &ax, &b, &y, &vo), ETR_MRG_R_INST); }
     { etr_vkn_mx y = bx; y.mpipe = VK_NULL_HANDLE; CHECK_EQ(etr_vkn_merge_pair(&a, &ax, &b, &y, &vo), ETR_MRG_R_NOPIPE); }
     { etr_vkn_mx y = bx; y.mp = NULL; CHECK_EQ(etr_vkn_merge_alone(&b, &y), ETR_MRG_R_NOPROG); }
+    // [3.6б-2] the footprint: a block read at rows 0..3 fits up to 4 rows before the window's end (its 16-row range does not matter)
+    g_mp.foot[0] = 4;
+    { etr_vkn_pkt c = b; c.dyn[0] = a.dyn[0] + 16 * (4096 - 4); CHECK_EQ(etr_vkn_merge_pair(&a, &ax, &c, &bx, &vo), ETR_MRG_R_OK); c.dyn[0] += 16; CHECK_EQ(etr_vkn_merge_pair(&a, &ax, &c, &bx, &vo), ETR_MRG_R_WIN); }
+    { etr_vkn_pkt c = b; etr_vkn_mx y = bx; y.rows[0] = 4096; c.dyn[0] = a.dyn[0] + 16 * 100; CHECK_EQ(etr_vkn_merge_pair(&a, &ax, &c, &y, &vo), ETR_MRG_R_OK); }   // (a 64 KB range: the engine's)
+    g_mp.foot[0] = ETR_MRG_FOOT_ANY;
+    { etr_vkn_pkt c = b; etr_vkn_mx y = bx; y.rows[0] = 4096; c.dyn[0] = a.dyn[0] + 16; CHECK_EQ(etr_vkn_merge_pair(&a, &ax, &c, &y, &vo), ETR_MRG_R_WIN); }   // (any row: the range)
+    {   // the finer reasons
+        int sub = 0; etr_vkn_pkt c = b;
+        c.dyn[0] = a.dyn[0] - 256; CHECK_EQ(etr_vkn_merge_pair2(&a, &ax, &c, &bx, &vo, &sub), ETR_MRG_R_WIN); CHECK_EQ(sub, ETR_MRG_S_BELOW);
+        c.dyn[0] = a.dyn[0] + 8; CHECK_EQ(etr_vkn_merge_pair2(&a, &ax, &c, &bx, &vo, &sub), ETR_MRG_R_WIN); CHECK_EQ(sub, ETR_MRG_S_ALIGN);
+        c.dyn[0] = a.dyn[0] + 16 * 5000; CHECK_EQ(etr_vkn_merge_pair2(&a, &ax, &c, &bx, &vo, &sub), ETR_MRG_R_WIN); CHECK_EQ(sub, ETR_MRG_S_ABOVE);
+        c = b; etr_vkn_mx y = bx, ay = ax; y.win[0] = y.rows[0]; ay.win[0] = ay.rows[0];
+        CHECK_EQ(etr_vkn_merge_pair2(&a, &ay, &c, &y, &vo, &sub), ETR_MRG_R_WIN); CHECK_EQ(sub, ETR_MRG_S_NOWIN);
+        y = bx; y.wset = (VkDescriptorSet)(uintptr_t)0x32; y.sh[ETR_MRG_SC_UBO] = 7;
+        CHECK_EQ(etr_vkn_merge_pair2(&a, &ax, &b, &y, &vo, &sub), ETR_MRG_R_SET); CHECK_EQ(sub, ETR_MRG_S_SET_UBO);
+        y.sh[ETR_MRG_SC_TEX] = 9; CHECK_EQ(etr_vkn_merge_pair2(&a, &ax, &b, &y, &vo, &sub), ETR_MRG_R_SET); CHECK_EQ(sub, ETR_MRG_S_SET_TEX);
+        c = b; c.dyn[2] += 256; CHECK_EQ(etr_vkn_merge_pair2(&a, &ax, &c, &bx, &vo, &sub), ETR_MRG_R_DYN); CHECK_EQ(sub, ETR_MRG_S_DYN_SSBO);
+        CHECK_EQ(etr_vkn_merge_pair2(&a, &ax, &b, &bx, &vo, &sub), ETR_MRG_R_OK); CHECK_EQ(sub, 0);
+    }
     // the record and command, decoded back; a corrupted word caught
     uint32_t rec[16], cmd[5];
     etr_vkn_merge_record(&a, &b, &bx, 5, 3, rec, cmd);
@@ -123,6 +163,21 @@ static void run_pair(void) {
     CHECK_EQ(rec[8], 16u | 16u << 16); CHECK_EQ(rec[9], 0u | 32u << 16); CHECK_EQ(rec[10], 5);
     for (int w = 0; w < 11; w++) { uint32_t r2[16]; memcpy(r2, rec, sizeof r2); r2[w] ^= 0x100; CHECK(etr_vkn_merge_check(&a, &ax, &b, &bx, r2, cmd, 3) != 0); }
     for (int w = 0; w < 5; w++) { uint32_t c2[5]; memcpy(c2, cmd, sizeof c2); c2[w] ^= 2; CHECK(etr_vkn_merge_check(&a, &ax, &b, &bx, rec, c2, 3) != 0); }
+    // [3.6б-2] bindless textures and the condition in the record
+    {
+        etr_vkn_mprog m2 = g_mp; m2.ntex = 2; m2.tword[0] = 11; m2.tword[1] = 12; m2.cond_word = 13;
+        etr_vkn_mx ax2 = ax, bx2 = bx; ax2.mp = bx2.mp = &m2; ax2.cset = bx2.cset = (VkDescriptorSet)(uintptr_t)0x61; ax2.cpl = bx2.cpl = (VkPipelineLayout)(uintptr_t)0x62;
+        bx2.th[0] = 0x00100005u; bx2.th[1] = 0x00200007u; bx2.cw = 42u | 1u << 31;
+        CHECK_EQ(etr_vkn_merge_pair(&a, &ax2, &b, &bx2, &vo), ETR_MRG_R_OK);
+        etr_vkn_merge_record(&a, &b, &bx2, 5, 2, rec, cmd);
+        CHECK_EQ(rec[11], 0x00100005u); CHECK_EQ(rec[12], 0x00200007u); CHECK_EQ(rec[13], 42u | 1u << 31); CHECK_EQ(etr_vkn_merge_check(&a, &ax2, &b, &bx2, rec, cmd, 2), 0);
+        for (int w = 11; w < 14; w++) { uint32_t r2[16]; memcpy(r2, rec, sizeof r2); r2[w] ^= 4; CHECK(etr_vkn_merge_check(&a, &ax2, &b, &bx2, r2, cmd, 2) != 0); }
+        etr_vkn_mx y = bx2; y.tbad = 1; CHECK_EQ(etr_vkn_merge_pair(&a, &ax2, &b, &y, &vo), ETR_MRG_R_TEXHEAP);
+        y = bx2; y.cset = VK_NULL_HANDLE; CHECK_EQ(etr_vkn_merge_alone(&b, &y), ETR_MRG_R_SET);
+        y = bx2; y.cset = (VkDescriptorSet)(uintptr_t)0x63; CHECK_EQ(etr_vkn_merge_pair(&a, &ax2, &b, &y, &vo), ETR_MRG_R_LAYOUT);
+        y = bx; y.cw = 5; CHECK_EQ(etr_vkn_merge_alone(&b, &y), ETR_MRG_R_COND);   // (a condition, the program has no word for it)
+        uint32_t r3[16], c3[5]; etr_vkn_merge_record(&a, &b, &bx, 5, 2, r3, c3); y = bx; y.cw = 5; CHECK(etr_vkn_merge_check(&a, &ax, &b, &y, r3, c3, 2) != 0);
+    }
     // a writer: word 4 is the stamp
     { etr_vkn_pkt c = b; c.wpl = (VkPipelineLayout)(uintptr_t)0x21; etr_vkn_pkt a2 = a; a2.wpl = c.wpl; etr_vkn_mx y = bx; y.stamp = 0xabcd;
       etr_vkn_merge_record(&a2, &c, &y, 5, 1, rec, cmd); CHECK_EQ(rec[4], 0xabcd); CHECK_EQ(etr_vkn_merge_check(&a2, &ax, &c, &y, rec, cmd, 1), 0);

@@ -4,7 +4,8 @@
 #include <string.h>
 
 static const char *const k_why[ETR_MRG_W_N] = {"-", "malformed", "SPIR-V 1.4+", "entry point", "types", "other use of a block / chain",
-                                              "access chain shape", "chain used other than by a float load", "row not a 32-bit integer", "plan"};
+                                              "access chain shape", "chain used other than by a float load", "row not a 32-bit integer", "plan",
+                                              "no gl_Position output (condition)", "a texture used other than by a load in its block"};
 const char *etr_vkn_mrg_why(int why) { return why >= 0 && why < ETR_MRG_W_N ? k_why[why] : "?"; }
 
 // 1 = `id` appears in an id operand of the instruction at p (literals of the opcodes listed are skipped; anything else: every word is an
@@ -112,14 +113,23 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
     for (uint32_t k = 0; k < p->nblk; k++) if (p->blk[k].vec < p->in_first || p->blk[k].vec >= p->in_first + p->in_n || p->blk[k].comp > 3) return refuse(res, ETR_MRG_W_PLAN);
     if (p->fwd_n && (p->in_first > 1 || p->in_first + p->in_n < 1 + p->fwd_n)) return refuse(res, ETR_MRG_W_PLAN);
     if (p->vid && (p->stage != 0 || p->vid_vec < p->in_first || p->vid_vec >= p->in_first + p->in_n || p->vid_comp > 3)) return refuse(res, ETR_MRG_W_PLAN);
+    if (p->cond && (p->stage != 0 || p->cond_vec < p->in_first || p->cond_vec >= p->in_first + p->in_n || p->cond_comp > 3)) return refuse(res, ETR_MRG_W_PLAN);   // [3.6б-2]
+    if (p->ntex > ETR_MRG_BLKS || (p->ntex && (!p->tex_cap || !p->samp_cap))) return refuse(res, ETR_MRG_W_PLAN);
+    for (uint32_t k = 0; k < p->ntex; k++) if (p->tex[k].vec < p->in_first || p->tex[k].vec >= p->in_first + p->in_n || p->tex[k].comp > 3) return refuse(res, ETR_MRG_W_PLAN);
     uint32_t *w = *wp; const size_t n = *np; const uint32_t bound = w[3];
     if (w[1] > 0x10300) return refuse(res, ETR_MRG_W_VERSION);   // (1.4+: the entry point lists every global it uses)
     // 1. the facts: entry point, types, decorations, variables
     size_t ep_at = 0; int nep = 0; uint32_t ep_fn = 0, tf = 0, tu = 0, tuv4 = 0, tbool = 0;
     uint8_t *istype = calloc(bound, 1), *ck = calloc(bound, 1), *varblk = calloc(bound, 1);   // varblk: 1 + block index; ck: chain kind
     uint32_t *dset = malloc(bound * 4), *dbind = malloc(bound * 4), *typeof_ = calloc(bound, 4), *cx = calloc(bound, 4), *crow = calloc(bound, 4), *cbool = calloc(bound, 4);
+    uint32_t *cval = calloc(bound, 4); uint8_t *iscon = calloc(bound, 1);   // [3.6б-2] 32-bit OpConstant values (the footprint of a block)
+    // [3.6б-2] pointer types (storage class + 1, pointee), sampled-image types (their image), texture variables / loads (1 + plan index), the
+    // block each texture load is in
+    uint32_t *ptsc = calloc(bound, 4), *ptpe = calloc(bound, 4), *siimg = calloc(bound, 4), *ldblk = calloc(bound, 4); uint8_t *vartex = calloc(bound, 1), *ldtex = calloc(bound, 1);
     int rc = 0;
-    if (!istype || !ck || !varblk || !dset || !dbind || !typeof_ || !cx || !crow || !cbool) { rc = refuse(res, ETR_MRG_W_MALFORMED); goto out; }
+    if (!istype || !ck || !varblk || !dset || !dbind || !typeof_ || !cx || !crow || !cbool || !cval || !iscon || !ptsc || !ptpe || !siimg || !ldblk || !vartex || !ldtex) { rc = refuse(res, ETR_MRG_W_MALFORMED); goto out; }
+    uint32_t tv4 = 0, tsamp = 0, posvar = 0, posT = 0, posm = 0, posblk = 0, p_out_v4 = 0;
+    uint32_t timg[ETR_MRG_BLKS], tsi[ETR_MRG_BLKS], tj[ETR_MRG_BLKS]; memset(timg, 0, sizeof timg); memset(tsi, 0, sizeof tsi); memset(tj, 0, sizeof tj);
     memset(dset, 0xff, bound * 4); memset(dbind, 0xff, bound * 4);
     uint32_t vpc = 0, vvi = 0; int npc = 0;
     size_t fn_at = 0, deco_at = 0;
@@ -134,25 +144,54 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
             if (op == 21 && wc == 4 && w[i + 2] == 32 && w[i + 3] == 0) tu = w[i + 1];
             if (op == 23 && wc == 4 && tu && w[i + 2] == tu && w[i + 3] == 4) tuv4 = w[i + 1];
             if (op == 20 && wc == 2) tbool = w[i + 1];
+            if (op == 23 && wc == 4 && tf && w[i + 2] == tf && w[i + 3] == 4) tv4 = w[i + 1];   // [3.6б-2]
+            if (op == 26 && wc == 2 && !tsamp) tsamp = w[i + 1];
+            if (op == 27 && wc == 3 && w[i + 2] < bound) siimg[w[i + 1]] = w[i + 2];
+            if (op == 32 && wc == 4) { ptsc[w[i + 1]] = w[i + 2] + 1; ptpe[w[i + 1]] = w[i + 3]; if (w[i + 2] == 3 && tv4 && w[i + 3] == tv4 && !p_out_v4) p_out_v4 = w[i + 1]; }
             continue;
         }
+        if (op == 71 && wc == 4 && w[i + 2] == 11 && w[i + 3] == 0) posvar = w[i + 1];   // [3.6б-2] BuiltIn Position (a variable)
+        if (op == 72 && wc == 5 && w[i + 3] == 11 && w[i + 4] == 0) { posT = w[i + 1]; posm = w[i + 2]; }   // (a block member)
         if (op == 71 && wc >= 4 && w[i + 1] < bound) { if (w[i + 2] == 34) dset[w[i + 1]] = w[i + 3]; if (w[i + 2] == 33) dbind[w[i + 1]] = w[i + 3]; if (w[i + 2] == 11 && w[i + 3] == 42) vvi = w[i + 1]; continue; }
         if (op == 5 || op == 6 || is_anno(op) || op == 15 || op == 16) continue;
         if (wc >= 3 && w[i + 1] < bound && istype[w[i + 1]] && w[i + 2] < bound) typeof_[w[i + 2]] = w[i + 1];
+        if (op == 43 && wc == 4 && w[i + 2] < bound) { iscon[w[i + 2]] = 1; cval[w[i + 2]] = w[i + 3]; }
         if (op == 59 && wc >= 4 && w[i + 3] == 9 && w[i + 2] < bound) { if (vpc != w[i + 2]) npc++; vpc = w[i + 2]; }
     }
     if (nep != 1 || !fn_at) { rc = refuse(res, ETR_MRG_W_ENTRY); goto out; }
     if (npc > 1) { rc = refuse(res, ETR_MRG_W_USE); goto out; }
     if (!deco_at) deco_at = fn_at;
     int any_blk = 0;
+    for (size_t i = 5; i < fn_at; i += w[i] >> 16) {   // [3.6б-2] the position output, the planned textures (UniformConstant sampled images)
+        if ((w[i] & 0xffff) != 59 || (w[i] >> 16) < 4 || w[i + 2] >= bound || w[i + 1] >= bound) continue;
+        const uint32_t v = w[i + 2], pt = ptpe[w[i + 1]], sc = w[i + 3];
+        if (sc == 3 && posT && pt == posT) posblk = v;
+        if (sc == 3 && v == posvar && pt != tv4) posvar = 0;
+        if (sc != 0) continue;
+        for (uint32_t k = 0; k < p->ntex; k++) if (dset[v] == p->tex[k].set && dbind[v] == p->tex[k].binding) {
+            if (vartex[v] || timg[k] || pt >= bound || !siimg[pt]) { rc = refuse(res, ETR_MRG_W_TEX); goto out; }
+            vartex[v] = (uint8_t)(k + 1); timg[k] = siimg[pt]; tsi[k] = pt;
+        }
+    }
+    if (p->cond && ((!posvar && !posblk) || !tv4 || !tf || (posblk && posm > 3))) { rc = refuse(res, ETR_MRG_W_POSITION); goto out; }
     for (size_t i = 5; i < fn_at; i += w[i] >> 16) {   // the planned blocks: Uniform variables at (set, binding)
         if ((w[i] & 0xffff) != 59 || (w[i] >> 16) < 4 || w[i + 3] != 2 || w[i + 2] >= bound) continue;
         const uint32_t v = w[i + 2];
         for (uint32_t k = 0; k < p->nblk; k++) if (dset[v] == p->blk[k].set && dbind[v] == p->blk[k].binding) { if (varblk[v]) { rc = refuse(res, ETR_MRG_W_USE); goto out; } varblk[v] = (uint8_t)(k + 1); any_blk = 1; }
     }
     // 2. the uses: the push-constant block only through 2-index chains, a planned block only through 3-index chains; chains only loaded as float
+    uint32_t curblk = 0;
     for (size_t i = fn_at; i < n; i += w[i] >> 16) {
         const uint32_t op = w[i] & 0xffff, wc = w[i] >> 16;
+        if (op == 248 && wc >= 2) curblk = w[i + 1];
+        if (op == 61 && wc >= 4 && w[i + 3] < bound && vartex[w[i + 3]] && w[i + 2] < bound) {   // [3.6б-2] a texture load: its uses stay in its block
+            ldtex[w[i + 2]] = vartex[w[i + 3]]; ldblk[w[i + 2]] = curblk; res->tex_loads++; res->tex_used |= 1u << (vartex[w[i + 3]] - 1);
+            continue;
+        }
+        for (uint32_t k = 1; k < wc && p->ntex; k++) {
+            const uint32_t x = w[i + k];
+            if (x < bound && (vartex[x] || (ldtex[x] && (op == 245 || ldblk[x] != curblk))) && mentions(w + i, x)) { rc = refuse(res, ETR_MRG_W_TEX); goto out; }
+        }
         if ((op == 65 || op == 66) && wc >= 4 && w[i + 3] < bound && ((vpc && w[i + 3] == vpc) || varblk[w[i + 3]])) {
             const uint32_t r = w[i + 2]; if (r >= bound) { rc = refuse(res, ETR_MRG_W_MALFORMED); goto out; }
             if (w[i + 3] == vpc) { if (wc != 6) { rc = refuse(res, ETR_MRG_W_CHAIN); goto out; } ck[r] = CK_PC; cx[r] = w[i + 5]; }
@@ -162,6 +201,11 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
                 int ok = 0; for (size_t j = 5; j < fn_at && !ok; j += w[j] >> 16) if ((w[j] & 0xffff) == 21 && w[j + 1] == rt && w[j + 2] == 32) ok = 1;
                 if (!ok) { rc = refuse(res, ETR_MRG_W_ROWTYPE); goto out; }
                 ck[r] = CK_BLK; cx[r] = varblk[w[i + 3]] - 1u; crow[r] = row; res->blk_chains++;
+                {   // [3.6б-2] the footprint: a constant row r reads rows 0..r; any other row - the whole block
+                    uint16_t *f = &res->foot[cx[r]];
+                    const uint32_t fr = row < bound && iscon[row] && cval[row] < ETR_MRG_FOOT_ANY - 1 ? cval[row] + 1 : ETR_MRG_FOOT_ANY;
+                    if (*f != ETR_MRG_FOOT_ANY && (fr == ETR_MRG_FOOT_ANY || fr > *f)) *f = (uint16_t)fr;
+                }
             }
             continue;
         }
@@ -185,24 +229,44 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
     for (size_t i = 5; i < fn_at; i += w[i] >> 16) {   // (globals: nothing but the variable's own declaration may name them)
         const uint32_t op = w[i] & 0xffff, wc = w[i] >> 16;
         if (op == 59 || op == 5 || op == 6 || is_anno(op) || op == 15) continue;
-        for (uint32_t k = 1; k < wc; k++) { const uint32_t x = w[i + k]; if (x < bound && (varblk[x] || (vpc && x == vpc)) && mentions(w + i, x)) { rc = refuse(res, ETR_MRG_W_USE); goto out; } }
+        for (uint32_t k = 1; k < wc; k++) { const uint32_t x = w[i + k]; if (x < bound && (varblk[x] || vartex[x] || (vpc && x == vpc)) && mentions(w + i, x)) { rc = refuse(res, ETR_MRG_W_USE); goto out; } }
     }
-    if (!res->pc_loads && !res->blk_loads && !p->fwd_n && !res->vid_loads) { rc = 0; goto out; }   // nothing of the plan here
+    if (!res->pc_loads && !res->blk_loads && !p->fwd_n && !res->vid_loads && !res->tex_loads && !p->cond) { rc = 0; goto out; }   // nothing of the plan here
     if ((res->pc_loads && (p->pc_vec < p->in_first || p->pc_vec >= p->in_first + p->in_n))) { rc = refuse(res, ETR_MRG_W_PLAN); goto out; }
     if (!tf && res->blk_loads) { rc = refuse(res, ETR_MRG_W_TYPE); goto out; }
     // 3. the new ids
     uint32_t nb = bound;
-    const int new_u = !tu, new_uv4 = !tuv4, new_bool = res->blk_loads && !tbool;
+    const int new_u = !tu, new_uv4 = !tuv4, new_bool = (res->blk_loads || p->cond) && !tbool, new_samp = res->tex_loads && !tsamp;
     if (new_u) tu = nb++;
     if (new_uv4) tuv4 = nb++;
     if (new_bool) tbool = nb++;
+    if (new_samp) tsamp = nb++;
+    // [3.6б-2] the condition: pred = struct { uint p[]; } at (cond_set, 0); the constants of the test and of the position
+    uint32_t c_rta = 0, c_st = 0, c_pst = 0, c_pu = 0, c_var = 0, c_7f = 0, c_31 = 0, c_f2 = 0, c_f1 = 0, c_pos = 0, c_lnew = 0, c_lk = 0, c_l0 = 0, new_pov4 = 0;
+    if (p->cond) {
+        c_rta = nb++; c_st = nb++; c_pst = nb++; c_pu = nb++; c_var = nb++; c_7f = nb++; c_31 = nb++; c_f2 = nb++; c_f1 = nb++; c_pos = nb++; c_lnew = nb++; c_lk = nb++;
+        if (posblk && !p_out_v4) { p_out_v4 = nb++; new_pov4 = 1; }
+    }
+    // [3.6б-2] the heaps: one array type / pointers / variable a distinct image type, one for the samplers
+    uint32_t ti_n = 0, ti_t[ETR_MRG_BLKS], ti_arr[ETR_MRG_BLKS], ti_parr[ETR_MRG_BLKS], ti_pimg[ETR_MRG_BLKS], ti_var[ETR_MRG_BLKS];
+    uint32_t s_arr = 0, s_parr = 0, s_ps = 0, s_var = 0, c_tcap = 0, c_scap = 0, c_fffff = 0, c_20 = 0;
+    if (res->tex_loads) {
+        for (uint32_t k = 0; k < p->ntex; k++) {
+            if (!(res->tex_used >> k & 1)) continue;
+            uint32_t j = 0; while (j < ti_n && ti_t[j] != timg[k]) j++;
+            if (j == ti_n) { ti_t[j] = timg[k]; ti_arr[j] = nb++; ti_parr[j] = nb++; ti_pimg[j] = nb++; ti_var[j] = nb++; ti_n++; }
+            tj[k] = j;
+        }
+        s_arr = nb++; s_parr = nb++; s_ps = nb++; s_var = nb++; c_tcap = nb++; c_scap = nb++; c_fffff = nb++; c_20 = nb++;
+    }
     const uint32_t p_in_uv4 = nb++, p_in_u = nb++, p_out_uv4 = p->fwd_n ? nb++ : 0;
     uint32_t c_comp[4]; for (int k = 0; k < 4; k++) c_comp[k] = nb++;
     const uint32_t c_ffff = nb++, c_16 = nb++, f_zero = tf ? nb++ : 0;
     uint32_t in_id[ETR_MRG_VECS], out_id[ETR_MRG_VECS];
     for (uint32_t k = 0; k < p->in_n; k++) in_id[k] = nb++;
     for (uint32_t k = 0; k < p->fwd_n; k++) out_id[k] = nb++;
-    const size_t cap = n + 128 + (size_t)(p->in_n + p->fwd_n) * 16 + (size_t)res->pc_loads * 12 + (size_t)res->blk_chains * 32 + (size_t)res->blk_loads * 12 + (size_t)res->vid_loads * 16;
+    const size_t cap = n + 128 + (size_t)(p->in_n + p->fwd_n) * 16 + (size_t)res->pc_loads * 12 + (size_t)res->blk_chains * 32 + (size_t)res->blk_loads * 12 + (size_t)res->vid_loads * 16
+                     + (p->cond ? 160 : 0) + (size_t)res->tex_loads * 40 + (size_t)ti_n * 24 + (res->tex_loads ? 48 : 0);
     uint32_t *o = malloc(cap * 4);
     if (!o) { rc = refuse(res, ETR_MRG_W_MALFORMED); goto out; }
     memcpy(o, w, 5 * 4);
@@ -213,17 +277,42 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
         if (i == deco_at) {   // our decorations (the end of the annotations)
             for (uint32_t k = 0; k < p->in_n; k++) { E(4u << 16 | 71); E(in_id[k]); E(30); E(p->in_loc[k]); if (p->stage == 4) { E(3u << 16 | 71); E(in_id[k]); E(14); } }
             for (uint32_t k = 0; k < p->fwd_n; k++) { E(4u << 16 | 71); E(out_id[k]); E(30); E(p->fwd_loc[k]); E(3u << 16 | 71); E(out_id[k]); E(14); }
+            if (p->cond) {   // [3.6б-2] ArrayStride 4, Offset 0, NonWritable, BufferBlock, the set and binding of the predicates
+                E(4u << 16 | 71); E(c_rta); E(6); E(4); E(5u << 16 | 72); E(c_st); E(0); E(35); E(0); E(4u << 16 | 72); E(c_st); E(0); E(24);
+                E(3u << 16 | 71); E(c_st); E(3); E(4u << 16 | 71); E(c_var); E(34); E(p->cond_set); E(4u << 16 | 71); E(c_var); E(33); E(0);
+            }
+            for (uint32_t j = 0; j < ti_n; j++) { E(4u << 16 | 71); E(ti_var[j]); E(34); E(p->tex_set); E(4u << 16 | 71); E(ti_var[j]); E(33); E(0); }
+            if (res->tex_loads) { E(4u << 16 | 71); E(s_var); E(34); E(p->samp_set); E(4u << 16 | 71); E(s_var); E(33); E(0); }
         }
         if (i == fn_at) {   // our types, constants and variables (the end of the globals)
             if (new_u) { E(4u << 16 | 21); E(tu); E(32); E(0); }
             if (new_uv4) { E(4u << 16 | 23); E(tuv4); E(tu); E(4); }
             if (new_bool) { E(2u << 16 | 20); E(tbool); }
+            if (new_samp) { E(2u << 16 | 26); E(tsamp); }
             E(4u << 16 | 32); E(p_in_uv4); E(1); E(tuv4);
             E(4u << 16 | 32); E(p_in_u); E(1); E(tu);
             if (p_out_uv4) { E(4u << 16 | 32); E(p_out_uv4); E(3); E(tuv4); }
             for (int k = 0; k < 4; k++) { E(4u << 16 | 43); E(tu); E(c_comp[k]); E((uint32_t)k); }
             E(4u << 16 | 43); E(tu); E(c_ffff); E(0xffffu); E(4u << 16 | 43); E(tu); E(c_16); E(16);
             if (f_zero) { E(4u << 16 | 43); E(tf); E(f_zero); E(0); }
+            if (p->cond) {
+                E(3u << 16 | 29); E(c_rta); E(tu); E(3u << 16 | 30); E(c_st); E(c_rta); E(4u << 16 | 32); E(c_pst); E(2); E(c_st); E(4u << 16 | 32); E(c_pu); E(2); E(tu);
+                E(4u << 16 | 43); E(tu); E(c_7f); E(0x7fffffffu); E(4u << 16 | 43); E(tu); E(c_31); E(31);
+                E(4u << 16 | 43); E(tf); E(c_f2); E(0x40000000u); E(4u << 16 | 43); E(tf); E(c_f1); E(0x3f800000u);
+                E(7u << 16 | 44); E(tv4); E(c_pos); E(c_f2); E(c_f2); E(c_f2); E(c_f1);
+                if (new_pov4) { E(4u << 16 | 32); E(p_out_v4); E(3); E(tv4); }
+                E(4u << 16 | 59); E(c_pst); E(c_var); E(2);
+            }
+            if (res->tex_loads) {
+                E(4u << 16 | 43); E(tu); E(c_tcap); E(p->tex_cap); E(4u << 16 | 43); E(tu); E(c_scap); E(p->samp_cap);
+                E(4u << 16 | 43); E(tu); E(c_fffff); E(0xfffffu); E(4u << 16 | 43); E(tu); E(c_20); E(20);
+                for (uint32_t j = 0; j < ti_n; j++) {
+                    E(4u << 16 | 28); E(ti_arr[j]); E(ti_t[j]); E(c_tcap); E(4u << 16 | 32); E(ti_parr[j]); E(0); E(ti_arr[j]); E(4u << 16 | 32); E(ti_pimg[j]); E(0); E(ti_t[j]);
+                    E(4u << 16 | 59); E(ti_parr[j]); E(ti_var[j]); E(0);
+                }
+                E(4u << 16 | 28); E(s_arr); E(tsamp); E(c_scap); E(4u << 16 | 32); E(s_parr); E(0); E(s_arr); E(4u << 16 | 32); E(s_ps); E(0); E(tsamp);
+                E(4u << 16 | 59); E(s_parr); E(s_var); E(0);
+            }
             for (uint32_t k = 0; k < p->in_n; k++) { E(4u << 16 | 59); E(p_in_uv4); E(in_id[k]); E(1); }
             for (uint32_t k = 0; k < p->fwd_n; k++) { E(4u << 16 | 59); E(p_out_uv4); E(out_id[k]); E(3); }
         }
@@ -234,7 +323,32 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
             continue;
         }
         if (op == 54 && wc >= 5) in_entry = w[i + 2] == ep_fn;
-        if (in_entry && p->fwd_n && !stored && labelled && op != 59 && op != 8 && op != 317) {   // the forwarded vectors, first thing of the entry point
+        if (in_entry && (p->fwd_n || p->cond) && !stored && labelled && op != 59 && op != 8 && op != 317) {   // the forwarded vectors, first thing of the entry point
+            if (p->cond) {   // [3.6б-2] the condition: a discarded draw writes a position outside the clip volume and returns
+                const uint32_t X = nb++, CW = nb++, HAS = nb++, S1 = nb++, S2 = nb++, S3 = nb++, PP = nb++, PV = nb++, NZ = nb++, IV = nb++, IB = nb++, DR = nb++, K0 = nb++, KL = nb++;
+                E(5u << 16 | 65); E(p_in_u); E(X); E(in_id[p->cond_vec - p->in_first]); E(c_comp[p->cond_comp]);
+                E(4u << 16 | 61); E(tu); E(CW); E(X);
+                E(5u << 16 | 171); E(tbool); E(HAS); E(CW); E(c_comp[0]);          // OpINotEqual: a condition at all
+                E(5u << 16 | 199); E(tu); E(S1); E(CW); E(c_7f);
+                E(5u << 16 | 130); E(tu); E(S2); E(S1); E(c_comp[1]);
+                E(6u << 16 | 169); E(tu); E(S3); E(HAS); E(S2); E(c_comp[0]);      // the slot (0 without a condition: never out of the buffer)
+                E(6u << 16 | 65); E(c_pu); E(PP); E(c_var); E(c_comp[0]); E(S3);
+                E(4u << 16 | 61); E(tu); E(PV); E(PP);
+                E(5u << 16 | 171); E(tbool); E(NZ); E(PV); E(c_comp[0]);
+                E(5u << 16 | 194); E(tu); E(IV); E(CW); E(c_31);
+                E(5u << 16 | 171); E(tbool); E(IB); E(IV); E(c_comp[0]);
+                E(5u << 16 | 165); E(tbool); E(DR); E(NZ); E(IB);                  // OpLogicalNotEqual: drawn = (pred != 0) != inverted
+                E(4u << 16 | 168); E(tbool); E(K0); E(DR);
+                E(5u << 16 | 167); E(tbool); E(KL); E(HAS); E(K0);
+                E(3u << 16 | 247); E(c_l0); E(0);
+                E(4u << 16 | 250); E(KL); E(c_lk); E(c_l0);
+                E(2u << 16 | 248); E(c_lk);
+                if (posblk) { const uint32_t AC = nb++; E(5u << 16 | 65); E(p_out_v4); E(AC); E(posblk); E(c_comp[posm]); E(3u << 16 | 62); E(AC); E(c_pos); }
+                else { E(3u << 16 | 62); E(posvar); E(c_pos); }
+                E(1u << 16 | 253);
+                E(2u << 16 | 248); E(c_l0);
+                res->cond_kill = 1;
+            }
             for (uint32_t k = 0; k < p->fwd_n; k++) {
                 const uint32_t t = nb++;
                 E(4u << 16 | 61); E(tuv4); E(t); E(in_id[1 + k - p->in_first]);
@@ -243,6 +357,7 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
             }
             stored = 1;
         }
+        if (in_entry && op == 248 && !labelled && p->cond && wc >= 2) { c_l0 = w[i + 1]; E(2u << 16 | 248); E(c_lnew); labelled = 1; continue; }   // [3.6б-2] the new entry block
         if (in_entry && op == 248) labelled = 1;
         if (op == 56) in_entry = 0;
         if ((op == 65 || op == 66) && wc >= 6 && w[i + 2] < bound && ck[w[i + 2]] == CK_PC && w[i + 3] == vpc) continue;   // (made again at each load)
@@ -267,6 +382,20 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
             E(5u << 16 | 130); E(w[i + 1]); E(w[i + 2]); E(U); E(K);   // OpISub
             continue;
         }
+        if (op == 61 && wc >= 4 && w[i + 3] < bound && vartex[w[i + 3]]) {   // [3.6б-2] the texture from the heaps by the record's handle
+            const uint32_t k = vartex[w[i + 3]] - 1u, j = tj[k];
+            const uint32_t X = nb++, H = nb++, TI = nb++, SI = nb++, PI = nb++, IM = nb++, PS = nb++, SM = nb++;
+            E(5u << 16 | 65); E(p_in_u); E(X); E(in_id[p->tex[k].vec - p->in_first]); E(c_comp[p->tex[k].comp]);
+            E(4u << 16 | 61); E(tu); E(H); E(X);
+            E(5u << 16 | 199); E(tu); E(TI); E(H); E(c_fffff);
+            E(5u << 16 | 194); E(tu); E(SI); E(H); E(c_20);
+            E(5u << 16 | 65); E(ti_pimg[j]); E(PI); E(ti_var[j]); E(TI);
+            E(4u << 16 | 61); E(ti_t[j]); E(IM); E(PI);
+            E(5u << 16 | 65); E(s_ps); E(PS); E(s_var); E(SI);
+            E(4u << 16 | 61); E(tsamp); E(SM); E(PS);
+            E(5u << 16 | 86); E(tsi[k]); E(w[i + 2]); E(IM); E(SM);   // OpSampledImage: the load's own result id
+            continue;
+        }
         if (op == 61 && wc >= 4 && w[i + 3] < bound && ck[w[i + 3]] == CK_PC) {   // bitcast(record[pc_vec][c])
             const uint32_t X2 = nb++, T = nb++;
             E(5u << 16 | 65); E(p_in_u); E(X2); E(in_id[p->pc_vec - p->in_first]); E(cx[w[i + 3]]);
@@ -283,13 +412,14 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
         memcpy(o + m, w + i, wc * 4); m += wc;
     }
 #undef E
-    if (m > cap || (p->fwd_n && !stored)) { free(o); rc = refuse(res, ETR_MRG_W_MALFORMED); goto out; }
+    if (m > cap || ((p->fwd_n || p->cond) && !stored)) { free(o); rc = refuse(res, ETR_MRG_W_MALFORMED); goto out; }
     o[3] = nb;
     free(w); *wp = o; *np = m;
     rc = 1;
     (void)any_blk;
 out:
-    free(istype); free(ck); free(varblk); free(dset); free(dbind); free(typeof_); free(cx); free(crow); free(cbool);
+    free(istype); free(ck); free(varblk); free(dset); free(dbind); free(typeof_); free(cx); free(crow); free(cbool); free(cval); free(iscon);
+    free(ptsc); free(ptpe); free(siimg); free(ldblk); free(vartex); free(ldtex);
     return rc;
 }
 

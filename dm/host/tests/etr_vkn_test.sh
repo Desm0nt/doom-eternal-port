@@ -292,7 +292,7 @@ for v in plain asan; do
     grep -i warning $B/build_${t}_$v.txt | head -10
     sv=""; [ $v = plain ] && [ -x $VAL ] && sv="SPIRV_VAL=$VAL SPIRV_TMP=$WT/../work SPIRV_TMP_WIN=$(wslpath -w "$WT/../work" | tr '\' '/') SPIRV_VAL_EVERY=5"
     env $sv ASAN_OPTIONS=detect_leaks=0 $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
-    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^(synth|pack):" $B/out_${t}_$v.txt | tail -2 | cut -c1-400
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^(synth|pack)" $B/out_${t}_$v.txt | tail -3 | cut -c1-500
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR" $B/out_${t}_$v.txt | head -30; }
 done
 v=chain
