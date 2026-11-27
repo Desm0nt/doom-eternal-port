@@ -212,6 +212,7 @@ static lp_v *vget(void) {
     return t_v;
 }
 uint64_t etr_vkn_lpre_entry(uint8_t *job, uint8_t *arg, uint8_t *ctx, uint32_t i, uint32_t w) {
+    ETR_VKN_CALLER_SCOPE();   // [1.1b] called directly at DIRECT=1: the trampoline is the caller; counts an entry off the host stack
     if (w > 2) w = 0;
     atomic_fetch_add_explicit(&c_st[ETR_LP_A + w], 1, RLX);
     const uint8_t *list = PTR(arg, 0x68);
@@ -245,6 +246,7 @@ uint64_t etr_vkn_lpre_entry(uint8_t *job, uint8_t *arg, uint8_t *ctx, uint32_t i
     return 0;
 }
 uint64_t etr_vkn_lpre_exit(uint8_t *x22, uint32_t w) {
+    ETR_VKN_CALLER_SCOPE();
     lp_v *v = t_v;
     if (!v || !v->active || x22 != v->c2) return P2U(x22);
     t_sink = NULL; v->active = 0;

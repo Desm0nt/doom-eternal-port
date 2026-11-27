@@ -95,6 +95,9 @@ static int same(const lp_fix *f, const uint8_t *ctx, const uint8_t *ctx0, int qu
     return ok;
 }
 
+// the 1.1b caller scope (hle_etr_vkn_stack.c): stand-ins
+uint64_t etr_vkn_caller_enter(uint64_t ra) { return ra; }
+void etr_vkn_caller_leave(uint64_t *prev) { (void)prev; }
 // ---------------------------------------------------------------- the test's PARREC
 static _Atomic int g_pr_on, g_pr_calls;
 int etr_vkn_parrec_mode(void) { return atomic_load(&g_pr_on); }
