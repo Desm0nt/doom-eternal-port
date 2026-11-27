@@ -219,7 +219,7 @@ __attribute__((weak)) int etr_vkn_ncull_vs_kind(uint64_t vs_key) { (void)vs_key;
 __attribute__((weak)) int etr_vkn_ncull_vs_rows(int kind, const uint16_t (**rows)[2]) { (void)kind; if (rows) *rows = NULL; return 0; }
 __attribute__((weak)) int etr_vkn_ncull_word_slot(const uint32_t *slots, int n) { for (int i = 0; i < n; i++) if (!slots[i]) return 0; return 1; }
 
-enum { CTX_N = 13, CTX_GLOBALS = 0x788ab20, C_NSTREAM = 0x378 };
+enum { CTX_N = ETR_CTX_REC, CTX_GLOBALS = 0x788ab20, C_NSTREAM = 0x378 };   // [P3] CTX_N: the 13 + the chunk recorders (hle_etr_vkn_ctx.h)
 enum { S_SUPPORT = 1, S_UNIFORM = 2, S_STORAGE = 3, S_C1 = 4, S_DRIVER0 = 5, S_DRIVER2 = 6, S_TEXTURE = 7, S_IMAGE = 8, S_TEX_UBO = 9, S_IMG_UBO = 10,
        S_SSBO_UBO = 11, S_TEX_POOL = 12, S_SAMP_POOL = 13, S_IMG_POOL = 14 };
 static const uint8_t k_ns[5] = {0, 3, 4, 2, 1};   // translator stage (VS, TCS, TES, GS, FS) -> NVN stage (xbg_game.cpp nvn_stage)
@@ -1048,13 +1048,29 @@ static void kfold(void) {   // the contexts' counters into the totals (what move
     pthread_mutex_unlock(&g_kf_mu);
 }
 #define LK(cx) (g_fast ? &(cx)->lk : (etr_vkn_lk *)NULL)
-static const uint8_t *ctx_ptr(int i) { return g_base ? (const uint8_t *)(uintptr_t)__atomic_load_n((const uint64_t *)(g_base + CTX_GLOBALS + 8 * i), __ATOMIC_ACQUIRE) : NULL; }
+static const uint8_t *ctx_ptr(int i) { if (i >= ETR_CTX_GAME) return etr_ctx_engine(i); return g_base ? (const uint8_t *)(uintptr_t)__atomic_load_n((const uint64_t *)(g_base + CTX_GLOBALS + 8 * i), __ATOMIC_ACQUIRE) : NULL; }
 static void dc_new_recording(dctx *c, VkCommandBuffer cb) {
     c->cb = cb; memset(c->vb, 0, sizeof c->vb); c->restart = 0; c->rindex = 0; c->opening = NULL; c->nov = 0; c->ov_next = 0; c->ov_gen++;
     c->set_pl = VK_NULL_HANDLE; c->set = VK_NULL_HANDLE; c->ndyn = 0; c->heaps = 0; c->vbm = 0; c->sh_vbm = 0; c->null_vb = 0; c->ibb = VK_NULL_HANDLE; c->f_ok = 0;
     memset(c->drv_gen, 0, sizeof c->drv_gen);
     c->sink_ok = 0;   // [С4/1 fast28]
     c->mm_rec++;      // [3.14] the memo's ring-backed descriptors (sink, copies) belong to the old recording
+}
+// [P3] recorder `to` goes on where `from` stands, in buffer cb / recording serial rid: the engine's bindings of this recording (vertex buffers,
+// primitive restart, UpdateUniformBuffer copies) are kept / copied, everything bound in a command buffer starts again
+void etr_vkn_draw_fork(int from, int to, void *cbv, uint64_t rid) {
+    const VkCommandBuffer cb = (VkCommandBuffer)cbv;
+    if (from < 0 || from >= CTX_N || to < 0 || to >= CTX_N) return;
+    dctx *s = &g_dc[from], *d = &g_dc[to];
+    etr_vkn_range vb[NVB]; memcpy(vb, s->vb, sizeof vb);
+    const uint8_t restart = s->restart; const uint32_t rindex = s->rindex, nov = s->nov, ovn = s->ov_next;
+    if (from != to) memcpy(d->ov, s->ov, sizeof d->ov);
+    ovl keep[OV_N]; if (from == to) memcpy(keep, s->ov, sizeof keep);
+    dc_new_recording(d, cb);
+    memcpy(d->vb, vb, sizeof vb); d->restart = restart; d->rindex = rindex;
+    if (from == to) memcpy(d->ov, keep, sizeof keep);
+    d->nov = nov; d->ov_next = ovn;
+    d->rid = rid;
 }
 // the recorder, its context index and our state of the current recording; NULL = not a context buffer (the HLE's)
 static dctx *dc_of(void *nvn_cb, etr_vkn_rec **rp, int *ip, VkCommandBuffer *cbp) {
@@ -1909,7 +1925,7 @@ static int dd_take(int j) {   // a dump allowed now (3 per window of 10 s)
     return atomic_fetch_sub(&g_dd_left[j], 1) > 0;
 }
 static void draw_dump(dctx *c, etr_vkn_rec *r, int i, const gprog *g, const etr_vkn_ops_ctx *st, const vkn_rp_info *pi, int count, uint64_t ib, uint64_t ind, int isz) {
-    static const char *const kc[CTX_N] = {"MAIN", "VIEW_MAIN", "MVP_CULLING", "STREAMING", "CLUSTER_SETUP_SHADOWS", "DEPTH_OCCLUSION", "CLUSTER_SETUP_TILES", "OPAQUE",
+    static const char *const kc[ETR_CTX_GAME] = {"MAIN", "VIEW_MAIN", "MVP_CULLING", "STREAMING", "CLUSTER_SETUP_SHADOWS", "DEPTH_OCCLUSION", "CLUSTER_SETUP_TILES", "OPAQUE",
                                           "GPU_PARTICLE_SIMULATE", "LIGHTATLAS_FOG_DEFERRED", "EMISSIVE_BLEND", "POST_PROCESS_GUI", "END_FRAME"};
     char b[3600]; int k = 0;
 #define DA(...) do { const int w_ = snprintf(b + k, sizeof b - (size_t)k, __VA_ARGS__); if (w_ > 0) k += w_; if (k > (int)sizeof b - 1) k = (int)sizeof b - 1; } while (0)
@@ -1917,7 +1933,7 @@ static void draw_dump(dctx *c, etr_vkn_rec *r, int i, const gprog *g, const etr_
     const vkn_pso_key *pk = etr_vkn_state_key(i);
     const vkn_img *t0 = vkn_rp_target0(etr_vkn_rec_rp(r));
     DA("[vkn] drawdump [fast32] fs %016llx vs %016llx ctx %s: target #%llx %ux%u fmt %d (pass %ux%u, %u colour); viewport %.1f %.1f %.1f %.1f, scissor %d %d %d %d (set %d); "
-       "state word %016llx (of the previous draw of this context) nrt %u; %s %d (index size %d)", (unsigned long long)g->skey[4], (unsigned long long)g->skey[0], i >= 0 && i < CTX_N ? kc[i] : "?",
+       "state word %016llx (of the previous draw of this context) nrt %u; %s %d (index size %d)", (unsigned long long)g->skey[4], (unsigned long long)g->skey[0], i >= 0 && i < ETR_CTX_GAME ? kc[i] : "?",
        (unsigned long long)(t0 ? t0->tag : 0), t0 ? t0->d.w : 0, t0 ? t0->d.h : 0, t0 ? (int)t0->d.format : 0, pi ? pi->w : 0, pi ? pi->h : 0, pi ? pi->ncolor : 0,
        (double)vp[0], (double)vp[1], (double)vp[2], (double)vp[3], sc[0], sc[1], sc[2], sc[3], ever, (unsigned long long)(pk ? pk->word : 0), pk ? (unsigned)pk->nrt : 0, ind ? "indirect" : "count", count, isz);
     for (int q = 0; q < g->nb; q++) {   // the textures
@@ -1934,7 +1950,7 @@ static void draw_dump(dctx *c, etr_vkn_rec *r, int i, const gprog *g, const etr_
             const uint32_t lw = __atomic_load_n(&im->last_write, __ATOMIC_RELAXED);
             if (lw) DA(" (last written %u frames ago, ctx %d kind %u)", vkn_img_frame() + 1 - lw, (int)__atomic_load_n(&im->wctx, __ATOMIC_RELAXED) - 1, (unsigned)__atomic_load_n(&im->wkind, __ATOMIC_RELAXED));
             else DA(" (never written)");
-            if (ok && etr_vkn_ghost_watch_id) etr_vkn_ghost_watch_id(t & 0xfffff, i >= 0 && i < CTX_N ? kc[i] : "?");
+            if (ok && etr_vkn_ghost_watch_id) etr_vkn_ghost_watch_id(t & 0xfffff, i >= 0 && i < ETR_CTX_GAME ? kc[i] : "?");
         }
     }
     for (int ns = 0; ns < 2 && st; ns++) {   // UBO slot 0 of VS / FS
@@ -1968,14 +1984,14 @@ static void draw_dump(dctx *c, etr_vkn_rec *r, int i, const gprog *g, const etr_
 // [ghost 27.11] DM_VK_NATIVE_DRAWDUMP_RT (hle_etr_vkn_rtdump.c): a draw into a set holding a listed image, one short line: program keys,
 // context, the set's images, viewport, scissor, the state word, count, every texture binding -> id -> our image (last writer, age)
 static void rt_line(dctx *c, etr_vkn_rec *r, int i, const gprog *g, const etr_vkn_ops_ctx *st, int count, uint64_t ind) {
-    static const char *const kc[CTX_N] = {"MAIN", "VIEW_MAIN", "MVP_CULLING", "STREAMING", "CLUSTER_SETUP_SHADOWS", "DEPTH_OCCLUSION", "CLUSTER_SETUP_TILES", "OPAQUE",
+    static const char *const kc[ETR_CTX_GAME] = {"MAIN", "VIEW_MAIN", "MVP_CULLING", "STREAMING", "CLUSTER_SETUP_SHADOWS", "DEPTH_OCCLUSION", "CLUSTER_SETUP_TILES", "OPAQUE",
                                           "GPU_PARTICLE_SIMULATE", "LIGHTATLAS_FOG_DEFERRED", "EMISSIVE_BLEND", "POST_PROCESS_GUI", "END_FRAME"};
     char b[2400]; int k = 0;
 #define RA(...) do { const int w_ = snprintf(b + k, sizeof b - (size_t)k, __VA_ARGS__); if (w_ > 0) k += w_; if (k > (int)sizeof b - 1) k = (int)sizeof b - 1; } while (0)
     float vp[4]; int32_t sc[4]; const int ever = etr_vkn_state_dyn_get(i, vp, sc);
     const vkn_pso_key *pk = etr_vkn_state_key(i);
     vkn_img *ts[VKN_RP_COLORS + 1]; const uint32_t nt = vkn_rp_set_imgs(etr_vkn_rec_rp(r), ts, VKN_RP_COLORS + 1);
-    RA("[vkn] rtdump [ghost 27.11] draw ctx %s fs %016llx vs %016llx: set", i >= 0 && i < CTX_N ? kc[i] : "?", (unsigned long long)g->skey[4], (unsigned long long)g->skey[0]);
+    RA("[vkn] rtdump [ghost 27.11] draw ctx %s fs %016llx vs %016llx: set", i >= 0 && i < ETR_CTX_GAME ? kc[i] : "?", (unsigned long long)g->skey[4], (unsigned long long)g->skey[0]);
     for (uint32_t q = 0; q < nt; q++) RA(" #%llx%s", (unsigned long long)ts[q]->tag, etr_vkn_rtdump_listed(ts[q]) ? "*" : "");
     RA("; viewport %.1f %.1f %.1f %.1f, scissor %d %d %d %d (set %d); state word %016llx nrt %u; %s %d", (double)vp[0], (double)vp[1], (double)vp[2], (double)vp[3], sc[0], sc[1], sc[2], sc[3], ever,
        (unsigned long long)(pk ? pk->word : 0), pk ? (unsigned)pk->nrt : 0, ind ? "indirect" : "count", count);

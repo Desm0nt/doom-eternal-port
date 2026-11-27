@@ -29,6 +29,7 @@ COMMON="$COMMON dm/gfx/vkn/vkn_astc.c"   # [2.12b] vkn_astc_sanitize (all-zero A
 COMMON="$COMMON dm/host/hle_etr_vkn_pace.c"   # [pace 26.11] the window pacing of n_acquire / n_present
 COMMON="$COMMON dm/host/hle_etr_vkn_view.c dm/host/hle_etr_vkn_fault.c dm/host/hle_etr_vkn_stale.c"   # [pic29] stale sampled images; [С4/1 fast28] storage views / shapes; faults, zero sink
 COMMON="$COMMON dm/host/hle_etr_vkn_tick.c"   # [owner 26.11] the game speed census of n_present
+COMMON="$COMMON dm/host/hle_etr_vkn_parrec.c"   # [P3] chunks of the pre-pass / shading (hle_etr_vkn.c installs it; etr_ctx_engine / etr_ctx_name)
 COMMON="$COMMON dm/host/hle_etr_vkn_tline.c"   # [ovl 27.11] the frame timeline (hle_etr_vkn_frame.c feeds it)
 COMMON="$COMMON dm/host/hle_etr_vkn_alias.c"   # [С4/1 fast30] textures over the same storage (hle_etr_vkn_tex.c calls it)
 COMMON="$COMMON dm/host/hle_etr_vkn_ghost.c"   # [fast33] the ghost's storage watch (draw / alias / tex / pool / rec_ops call it, weak)
@@ -44,9 +45,9 @@ COMMON="$COMMON dm/host/hle_etr_vkn_shcache.c"   # [4.6 27.11] the shadow cache 
 COMMON="$COMMON dm/host/hle_etr_vkn_direct.c"   # [1.1 27.11] NVN calls straight into our driver (hle_etr_vkn.c boots it, the state hooks ask it)
 COMMON="$COMMON dm/host/hle_etr_vkn_texmem.c"   # [0.7 27.11] DM_VK_NATIVE_TEXMEM (hle_etr_vkn_tex.c's census calls it)
 rc=0
-for t in etr_vkn_test etr_vkn_pool_test etr_vkn_tex_test etr_vkn_frame_test etr_vkn_state_test etr_vkn_prof_test etr_vkn_draw_test etr_vkn_texfill_test etr_vkn_drawfast_test; do   # [2.8] etr_vkn_prof_test, [2.3] etr_vkn_draw_test, [2.12] etr_vkn_texfill_test; [3.14] etr_vkn_drawfast_test (plain, ASan, TSan)
+for t in ${ETR_ONLY:-etr_vkn_test etr_vkn_pool_test etr_vkn_tex_test etr_vkn_frame_test etr_vkn_parrec_test etr_vkn_state_test etr_vkn_prof_test etr_vkn_draw_test etr_vkn_texfill_test etr_vkn_drawfast_test}; do   # [P3] etr_vkn_parrec_test (plain, ASan, TSan); ETR_ONLY=<tests>: only these, then stop   # [2.8] etr_vkn_prof_test, [2.3] etr_vkn_draw_test, [2.12] etr_vkn_texfill_test; [3.14] etr_vkn_drawfast_test (plain, ASan, TSan)
 for v in plain asan tsan; do
-    [ $t != etr_vkn_test ] && [ $t != etr_vkn_frame_test ] && [ $t != etr_vkn_prof_test ] && [ $t != etr_vkn_draw_test ] && [ $t != etr_vkn_texfill_test ] && [ $t != etr_vkn_drawfast_test ] && [ $v = tsan ] && continue   # [2.1] the frame test records on 3 threads: TSan too; [2.8] the prof test too
+    [ $t != etr_vkn_test ] && [ $t != etr_vkn_frame_test ] && [ $t != etr_vkn_parrec_test ] && [ $t != etr_vkn_prof_test ] && [ $t != etr_vkn_draw_test ] && [ $t != etr_vkn_texfill_test ] && [ $t != etr_vkn_drawfast_test ] && [ $v = tsan ] && continue   # [2.1] the frame test records on 3 threads: TSan too; [2.8] the prof test too
     f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
     if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $COMMON -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
     grep -i warning $B/build_${t}_$v.txt | head -10
@@ -55,6 +56,7 @@ for v in plain asan tsan; do
     [ $r -ne 0 ] && { rc=1; grep -E "^FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -20; }
 done
 done
+[ -n "${ETR_ONLY:-}" ] && { echo "etr_vkn_test.sh rc $rc (ETR_ONLY)"; exit $rc; }
 # [2.5] etr_vkn_ops_test.c: package 2.5 (hle_etr_vkn_rec_ops.c, _comp.c, vkn_sync.c) on the mock's command journal + validator; it stubs the
 # entry table of hle_etr_vkn.c and the recorder of package 2.1 itself, so it links its own file list. Plain, ASan and TSan.
 OPS="dm/host/hle_etr_vkn_shlib.c dm/host/hle_etr_vkn_view.c dm/host/hle_etr_vkn_fault.c dm/host/hle_etr_vkn_rec_ops.c dm/host/hle_etr_vkn_comp.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_sync.c dm/gfx/vkn/vkn_pool.c dm/gfx/vkn/vkn_heap.c dm/gfx/vulkan/engine/xbg_shader_key.c dm/gfx/vkn/vkn_pool_st.c dm/gfx/vkn/vkn_mprof.c dm/gfx/vkn/vkn_mprof_dump.c"   # [2.8 / 2.11]

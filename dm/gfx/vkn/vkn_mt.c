@@ -172,7 +172,7 @@ void vkn_mt_submit(uint32_t ctx) {
     const uint32_t want = atomic_load_explicit(&g_next_submit, RLX);
     if (ctx != want && ctx != 0) atomic_fetch_add_explicit(&g_order_errors, 1, RLX);   // context 0 always starts a frame's sequence
     else if (ctx == 0 && want != 0) atomic_fetch_add_explicit(&g_order_errors, 1, RLX); // the previous sequence stopped short
-    atomic_store_explicit(&g_next_submit, (ctx + 1) % g_cfg.nctx, RLX);
+    atomic_store_explicit(&g_next_submit, (ctx + 1) % (g_cfg.norder && g_cfg.norder <= g_cfg.nctx ? g_cfg.norder : g_cfg.nctx), RLX);   // [P3] norder
 }
 uint32_t vkn_mt_slot(uint32_t ctx) { return ctx < g_cfg.nctx ? atomic_load_explicit(&g_ctx[ctx].slot, RLX) : 0; }
 

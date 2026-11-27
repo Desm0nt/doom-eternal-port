@@ -65,6 +65,13 @@ VkCommandBuffer vkn_mtf_begin(uint32_t ctx, uint32_t slot);
 VkCommandBuffer vkn_mtf_cb(uint32_t ctx);   // the open buffer, VK_NULL_HANDLE = none
 // Ends the open buffer (vkEndCommandBuffer). 0 = ok (it may be queued), -1 = nothing open / failed (counted).
 int vkn_mtf_end(uint32_t ctx);
+// [P3] Splits the open recording of ctx (pre-pass / shading recorded in chunks by several threads): its buffer so far (part A) is ended;
+// the ended, not queued buffers of the chunk contexts ins[0..n-1] (begun with ctx's ring slot, ended with vkn_mtf_end) and then the
+// buffer of `tail` (begun here and returned) follow part A in the frame list when ctx is queued (each its own item serial; the queue
+// returns the last). Until vkn_mtf_end(ctx), vkn_mtf_cb / _gate / _mark / _end of ctx act on the tail. One split a recording
+// (VKN_MTF_CHAIN - 1 chunks); VK_NULL_HANDLE = refused (counted): nothing changed, or the tail could not begin (the recording is lost).
+enum { VKN_MTF_CHAIN = 8 };
+VkCommandBuffer vkn_mtf_split(uint32_t ctx, const uint32_t *ins, uint32_t n, uint32_t tail);
 // The engine's GPU-side wait inside the open recording of ctx: the buffer is not submitted before (*word cond value) on the CPU.
 void vkn_mtf_gate(uint32_t ctx, const volatile uint32_t *word, int mode, uint32_t value);
 
@@ -115,6 +122,7 @@ typedef struct vkn_mtf_stats {
     // closed time after their submit (sum, max since start), CPU-gate fallbacks (no events / buffer), prologue commands recorded while one was
     // closed (they run after that tail: before it at gpu_gate 0), presents that waited for a gate on the CPU (any mode)
     uint64_t gg_gates, gg_open_poke, gg_open_poll, gg_forced, gg_closed_ns, gg_closed_max_ns, gg_fallback, gg_pro_behind, presents_waited;
+    uint64_t splits, split_fail, split_dropped, chained, chain_lost;   // [P3] vkn_mtf_split done / refused / dropped by a begin; chain items listed / lost
 } vkn_mtf_stats;
 // [ovl 27.11] The frame timeline (dm/host/hle_etr_vkn_tline.c): events of the queue. SUBMIT under the queue state's mutex (a = the newest item serial it
 // carries, b = buffers | cause << 32, t = CPU ns just before vkQueueSubmit); PRESENT_CALL / PRESENT_DONE around the presenter (a = the present's serial,

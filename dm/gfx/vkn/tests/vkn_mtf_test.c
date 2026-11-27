@@ -45,9 +45,9 @@ static int g_checks, g_fails;
 #define CHECK_EQ(a, b) do { const long long a_ = (long long)(a), b_ = (long long)(b); __atomic_add_fetch(&g_checks, 1, __ATOMIC_RELAXED); \
     if (a_ != b_) { __atomic_add_fetch(&g_fails, 1, __ATOMIC_RELAXED); printf("FAIL %s:%d: %s == %s (%lld vs %lld)\n", __FILE__, __LINE__, #a, #b, a_, b_); } } while (0)
 
-enum { NCTX = 13, NTHR = 5 };
-static const char *const k_ctx[NCTX] = {"MAIN", "VIEW_MAIN", "MVP_CULLING", "STREAMING", "CLUSTER_SETUP_SHADOWS", "DEPTH_OCCLUSION", "CLUSTER_SETUP_TILES",
-                                         "OPAQUE", "GPU_PARTICLE_SIMULATE", "LIGHTATLAS_FOG_DEFERRED", "EMISSIVE_BLEND", "POST_PROCESS_GUI", "END_FRAME"};
+enum { NCTX = 13, NTHR = 5, NX = 3, NALL = NCTX + NX };   // [P3] NX extra contexts: two chunks + a tail (the split test)
+static const char *const k_ctx[NALL] = {"MAIN", "VIEW_MAIN", "MVP_CULLING", "STREAMING", "CLUSTER_SETUP_SHADOWS", "DEPTH_OCCLUSION", "CLUSTER_SETUP_TILES",
+                                         "OPAQUE", "GPU_PARTICLE_SIMULATE", "LIGHTATLAS_FOG_DEFERRED", "EMISSIVE_BLEND", "POST_PROCESS_GUI", "END_FRAME", "chunk1", "chunk2", "tail"};
 static const char *const k_kind[2] = {"BeginRecording", "EndRecording"};
 
 // ---- the presenter (android/vulkan_present.cpp in the game) ----
@@ -444,15 +444,95 @@ static void test_stamps(void) {
     vkn_mtf_stats ss; vkn_mtf_stats_get(&ss); CHECK_EQ(ss.stamps_lost, 0);
     printf("stamps: %d submits stamped, %d taken, skipped %llu\n", mk_submits - sub0, n, (unsigned long long)ss.stamps_skipped);
 }
+// [P3] the split of DEPTH_OCCLUSION's recording: part A, two chunk buffers recorded on two threads (own pools), the tail; the frame list
+// carries part A, chunk 1, chunk 2, the tail right where the context stands; each buffer passes the validator (passes paired, layouts at
+// rest); the ring reuses the chunk / tail buffers two frames later (their waits); refusals (twice, a chunk not ended) change nothing
+static vkn_rp_rec *g_xrec[NX];
+typedef struct { int k; uint32_t slot; } xjob;
+static void *chunk_thread(void *a) {
+    const xjob *j = a; const uint32_t c = NCTX + (uint32_t)j->k;
+    const VkCommandBuffer cb = vkn_mtf_begin(c, j->slot); CHECK(cb != VK_NULL_HANDLE);
+    vkn_rp_rec_begin(g_xrec[j->k], cb, j->slot);
+    vkn_rp_att dep = {g_dep, 0, 0, 0}, col = {g_col[5], 0, 0, 0};
+    vkn_rp_targets(g_xrec[j->k], 1, &col, &dep);
+    for (int d = 0; d < 3; d++) CHECK_EQ(vkn_rp_inside(g_xrec[j->k], NULL), 0);
+    vkn_rp_rec_close(g_xrec[j->k]);
+    CHECK_EQ(vkn_mtf_end(c), 0);
+    return NULL;
+}
+static void split_frame(int f, int split, uint64_t *fs) {
+    const uint32_t slot = (uint32_t)f & 1;
+    for (int c = 0; c < NCTX; c++) {
+        if (g_slot_serial[c][slot]) CHECK(vkn_mtf_wait(g_slot_serial[c][slot], UINT64_MAX));
+        const VkCommandBuffer cb = vkn_mtf_begin((uint32_t)c, slot); CHECK(cb != VK_NULL_HANDLE);
+        vkn_rp_rec_begin(g_rec[c], cb, slot);
+    }
+    for (int c = 0; c < NCTX; c++) if (c != 5) record_ctx(c, f);
+    record_ctx(5, f);   // part A (the setup)
+    VkCommandBuffer a = VK_NULL_HANDLE, ch[2] = {0}, tl = VK_NULL_HANDLE;
+    if (split) {
+        a = vkn_mtf_cb(5);
+        vkn_rp_outside(g_rec[5]);
+        pthread_t t[2]; xjob j[2];
+        for (int k = 0; k < 2; k++) { j[k] = (xjob){k, slot}; pthread_create(&t[k], NULL, chunk_thread, &j[k]); }
+        for (int k = 0; k < 2; k++) pthread_join(t[k], NULL);
+        for (int k = 0; k < 2; k++) ch[k] = vkn_mt_vk_cb_slot(NCTX + (uint32_t)k, slot);
+        const uint32_t ins[2] = {NCTX, NCTX + 1};
+        vkn_mtf_stats s0; vkn_mtf_stats_get(&s0);
+        CHECK(vkn_mtf_split(5, ins, 2, NCTX) == VK_NULL_HANDLE);            // the tail cannot be one of the chunks
+        uint32_t bad = 4; CHECK(vkn_mtf_split(5, &bad, 1, NCTX + 2) == VK_NULL_HANDLE);   // a context that is recording (not ended)
+        vkn_mtf_stats s1; vkn_mtf_stats_get(&s1); CHECK_EQ(s1.split_fail - s0.split_fail, 2);
+        tl = vkn_mtf_split(5, ins, 2, NCTX + 2);
+        CHECK(tl != VK_NULL_HANDLE); CHECK(tl != a);
+        CHECK(vkn_mtf_cb(5) == tl);
+        CHECK(vkn_mtf_split(5, ins, 2, NCTX + 2) == VK_NULL_HANDLE);   // once a recording
+        vkn_rp_rec_switch(g_rec[5], tl);
+        CHECK_EQ(vkn_rp_inside(g_rec[5], NULL), 0);   // the targets stayed: the tail's pass (load)
+        uint64_t tok = 0;   // (the caller marks outside a pass; the mark is the tail's; last frame only: the mock flags a reset while later frames fly)
+        if (f == 5) { vkn_rp_outside(g_rec[5]); CHECK_EQ(vkn_mtf_mark(5, &tok), 0); CHECK_EQ((tok >> 8) & 0xff, NCTX + 2); }
+    }
+    const uint64_t q0 = vkn_mtf_queued();
+    for (int c = 0; c < NCTX; c++) {
+        vkn_rp_rec_close(g_rec[c]);
+        CHECK_EQ(vkn_mtf_end((uint32_t)c), 0);
+        const uint64_t s = vkn_mtf_queue((uint32_t)c);
+        CHECK(s > 0);
+        g_slot_serial[c][slot] = vkn_mtf_queued();
+    }
+    CHECK_EQ(vkn_mtf_queued() - q0, NCTX + (split ? 3 : 0));
+    *fs = vkn_mtf_queued();
+    CHECK_EQ(vkn_mtf_flush(), 0);
+    VkCommandBuffer b[64]; const uint32_t n = vkn_mtf_last_submit(b, 64);
+    CHECK_EQ(n >= NCTX + (split ? 3u : 0u), 1);
+    const uint32_t k0 = n - NCTX - (split ? 3 : 0);
+    uint32_t i = k0;
+    for (int c = 0; c < NCTX; c++) {
+        CHECK(b[i] == vkn_mt_vk_cb_slot((uint32_t)c, slot)); i++;
+        if (c == 5 && split) { CHECK(b[i - 1] == a); CHECK(b[i] == ch[0]); CHECK(b[i + 1] == ch[1]); CHECK(b[i + 2] == tl); i += 3; }
+    }
+}
+static void test_split(void) {
+    for (int k = 0; k < NX; k++) g_xrec[k] = vkn_rp_rec_new(NCTX + (uint32_t)k);
+    memset(g_slot_serial, 0, sizeof g_slot_serial);
+    vkn_mtf_stats s0; vkn_mtf_stats_get(&s0);
+    uint64_t fs[6];
+    for (int f = 0; f < 6; f++) { split_frame(f, f != 3, &fs[f]); if (f >= 2) CHECK(vkn_mtf_wait(fs[f - 2], UINT64_MAX)); }
+    CHECK(vkn_mtf_wait(fs[5], UINT64_MAX));
+    vkn_mtf_stats s1; vkn_mtf_stats_get(&s1);
+    CHECK_EQ(s1.splits - s0.splits, 5); CHECK_EQ(s1.chained - s0.chained, 15); CHECK_EQ(s1.chain_lost - s0.chain_lost, 0); CHECK_EQ(s1.split_dropped - s0.split_dropped, 0);
+    all_rest("the split frames");
+    CHECK_EQ(mk_val_errors, 0);
+    printf("split: %llu splits, %llu chained buffers, %llu refused\n", (unsigned long long)(s1.splits - s0.splits), (unsigned long long)(s1.chained - s0.chained), (unsigned long long)(s1.split_fail - s0.split_fail));
+}
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     vkn_set_mode(VKN_NATIVE);
     mk_validate_on = 1; mk_fence_hold = 1;
     mk_ts_period = 52.083f;   // [ovl 27.11] timestamps on the queue (the stamps test; nothing else reads it here)
     const uint8_t fl[2] = {VKN_MT_K_SETUP, VKN_MT_K_SETUP};
-    const vkn_mt_cfg mc = {.nctx = NCTX, .ctx_name = k_ctx, .nkind = 2, .kind_name = k_kind, .kind_flags = fl};
+    const vkn_mt_cfg mc = {.norder = NCTX, .nctx = NALL, .ctx_name = k_ctx, .nkind = 2, .kind_name = k_kind, .kind_flags = fl};
     CHECK_EQ(vkn_mt_init(&mc), 0);
-    const vkn_mtf_cfg fc = {.nctx = NCTX, .submit = VKN_MTF_SUBMIT_ONE, .gate_ms = 10};
+    const vkn_mtf_cfg fc = {.nctx = NALL, .submit = VKN_MTF_SUBMIT_ONE, .gate_ms = 10};
     CHECK_EQ(vkn_mtf_init(&fc), 0);
     const vkn_heap_cfg hc = {.mem_cap = 256ull << 20, .chunk_mb = 32, .max_samplers = 8};
     CHECK_EQ(vkn_heap_init(&hc), 0);
@@ -469,6 +549,7 @@ int main(void) {
     test_rules();
     test_ghost();
     test_stamps();   // [ovl 27.11]
+    test_split();    // [P3]
     vkn_mtf_stats s; vkn_mtf_stats_get(&s);
     printf("stats: begins %llu queued %llu flushes %llu submits %llu early %llu ring waits %llu gates %llu forced %llu prologues %llu presents %llu fails %llu/%llu\n",
            (unsigned long long)s.begins, (unsigned long long)s.queued, (unsigned long long)s.flushes, (unsigned long long)s.submits, (unsigned long long)s.early_flushes,

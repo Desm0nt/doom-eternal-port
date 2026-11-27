@@ -9,6 +9,8 @@
 // the native entries (draws, vertex buffers, the 16-byte block, the dynamic-state setters, the state-object binds), the program worker.
 void etr_vkn_draw_install(const void *main_base, uint64_t main_size);
 void etr_vkn_draw_census(void);   // the 10 s census thread
+// [P3] recorder `to` goes on where `from` stands (engine bindings kept / copied), in buffer cb (a VkCommandBuffer) with recording serial rid
+void etr_vkn_draw_fork(int from, int to, void *cb, uint64_t rid);
 
 // DM_VK_NATIVE_COST (default 0x3f, every trick on; 0 = every bind recorded again at every draw, for bisecting):
 enum {

@@ -75,6 +75,7 @@
 #include "hle_etr_vkn_pace.h"      // [pace 26.11] the window's pacing (acquire / present) and the present's statistics
 #include "hle_etr_vkn_tick.h"      // [owner 26.11: no frame cap] the game speed census (the engine's adaptive tick)
 #include "hle_etr_vkn_tline.h"     // [ovl 27.11] the frame timeline (DM_VK_NATIVE_TIMELINE)
+#include "hle_etr_vkn_ctx.h"       // [P3] recorder indices (chunk recorders after the 13)
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -98,11 +99,12 @@ struct etr_vkn_rec {
 };
 static _Atomic uint64_t g_rec_serial;   // [С4/1] numbers of the recordings of all contexts (the first is 1)
 static int g_recid = 1;                 // [С4/1] DM_VK_NATIVE_RECID: 1 = the caches of "what is bound in this recording" key on the serial too
-static etr_vkn_rec g_rec[CTX_N];
+static etr_vkn_rec g_rec[ETR_CTX_REC];   // [P3] the 13 + the chunk recorders (hle_etr_vkn_parrec.c)
 static int g_on, g_submit = 1, g_gate_ms = 50, g_fmark = 1, g_prest = 1;   // [2.13] g_fmark: DM_VK_NATIVE_FENCEMARK, g_prest: DM_VK_NATIVE_PRESENT_REST
 static int g_nowait = 1;   // [pres 27.11] DM_VK_NATIVE_PRESENT_NOWAIT
 static const uint8_t *g_base; static uint64_t g_size;
-static uint64_t g_cbaddr[CTX_N][2]; static _Atomic int g_found;
+static uint64_t g_cbaddr[ETR_CTX_REC][2]; static _Atomic int g_found;
+static _Atomic int g_nrec = CTX_N;   // [P3] contexts ctx_of looks at: 13, or all once a shadow is registered
 static pthread_mutex_t g_scan_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_pres_serial[4];
 static _Atomic uint64_t c_begin_other, c_submit_other, c_fs_other, c_wait_hle, c_wait_never, c_present_noimg, c_presents, c_acquires, c_begin_fail, c_fs_full, c_gate_other;
@@ -163,8 +165,9 @@ static void ctx_scan(void) {
 // context << 1 | slot, -1 = not a context buffer
 static int ctx_of(const void *cb, int may_scan) {
     const uint64_t a = (uint64_t)(uintptr_t)cb;
+    const int nr = atomic_load_explicit(&g_nrec, memory_order_acquire);
     for (int pass = 0; pass < 2; pass++) {
-        for (int i = 0; i < CTX_N; i++) {
+        for (int i = 0; i < nr; i++) {
             const uint64_t s0 = __atomic_load_n(&g_cbaddr[i][0], __ATOMIC_ACQUIRE);
             if (a == s0 && s0) return i << 1;
             if (s0 && a == __atomic_load_n(&g_cbaddr[i][1], __ATOMIC_RELAXED)) return i << 1 | 1;
@@ -183,7 +186,60 @@ etr_vkn_rec *etr_vkn_rec_cur(void *nvn_cmdbuf) {
     etr_tl_rec(r->ctx);   // [ovl 27.11] (one branch when the timeline is off)
     return r;
 }
-etr_vkn_rec *etr_vkn_rec_of(int i) { return g_on && i >= 0 && i < CTX_N ? &g_rec[i] : NULL; }
+etr_vkn_rec *etr_vkn_rec_of(int i) { return g_on && i >= 0 && i < ETR_CTX_REC ? &g_rec[i] : NULL; }
+// ---- [P3] chunk recorders (hle_etr_vkn_parrec.c) ----
+void etr_vkn_frame_shadow(int i, uint64_t cb0, uint64_t cb1) {   // the NVN command buffers of chunk recorder i's shadow context (its two ring slots)
+    if (i < ETR_CTX_CHUNK0 || i >= ETR_CTX_REC) return;
+    __atomic_store_n(&g_cbaddr[i][1], cb1, __ATOMIC_RELAXED); __atomic_store_n(&g_cbaddr[i][0], cb0, __ATOMIC_RELEASE);
+    atomic_store_explicit(&g_nrec, ETR_CTX_REC, memory_order_release);
+}
+// Recorder i records on its parent's ring slot (the parent's state is forked into it by the caller); NULL = refused / no buffer.
+etr_vkn_rec *etr_vkn_rec_chunk_begin(etr_vkn_rec *p, int i) {
+    if (!g_on || !p || !p->rec || i < ETR_CTX_CHUNK0 || i >= ETR_CTX_REC) return NULL;
+    etr_vkn_rec *r = &g_rec[i];
+    if (r->rec) return NULL;
+    const VkCommandBuffer cb = vkn_mtf_begin((uint32_t)i, p->slot);
+    r->slot = p->slot; r->nfs = 0; r->npm = 0;
+    if (!cb) { atomic_fetch_add_explicit(&c_begin_fail, 1, RLX); return NULL; }
+    r->serial = atomic_fetch_add_explicit(&g_rec_serial, 1, RLX) + 1;
+    r->cb = cb; vkn_rp_rec_begin(r->rp, cb, p->slot); r->rec = 1;
+    if (etr_vkn_vis_rec_begin) etr_vkn_vis_rec_begin(r, cb, p->slot);
+    return r;
+}
+// Ends chunk recorder r (its buffer waits for the parent's split); its fenced syncs go to the parent (fenced at the parent's queue: later, never early).
+int etr_vkn_rec_chunk_end(etr_vkn_rec *r, etr_vkn_rec *p) {
+    if (!r || !r->rec || !p) return -1;
+    vkn_rp_rec_close(r->rp);
+    for (uint32_t j = 0; j < r->npm; j++) mark_sync(r, r->pm[j], 1);
+    r->npm = 0;
+    if (etr_vkn_vis_rec_end) etr_vkn_vis_rec_end(r);
+    r->rec = 0;
+    const int rc = vkn_mtf_end((uint32_t)r->ctx);
+    for (uint32_t j = 0; j < r->nfs; j++) { if (p->nfs < FS_MAX) p->fs[p->nfs++] = r->fs[j]; else { atomic_fetch_add_explicit(&c_fs_full, 1, RLX); r->fs[j]->fence = vkn_mtf_queued() + CTX_N; } }
+    r->nfs = 0;
+    return rc;
+}
+// The parent's recording goes on in a new buffer after the chunks ins[0..n-1] (vkn_mtf_split): part A ends here (the pass, its clears,
+// the held / merged draws, pending fence marks, the visibility results); the new buffer gets a new recording serial (the per-recording
+// caches of 2.2 / 2.3 / 2.5 are forked by the caller). 0 = ok; -1 = refused before anything changed; -2 = the recording is lost (red).
+int etr_vkn_rec_split(etr_vkn_rec *p, const uint32_t *ins, uint32_t n, uint32_t tail) {
+    if (!g_on || !p || !p->rec) return -1;
+    vkn_rp_rec_switch(p->rp, VK_NULL_HANDLE);   // the pass ends, pending clears run (in part A)
+    for (uint32_t j = 0; j < p->npm; j++) mark_sync(p, p->pm[j], 1);
+    p->npm = 0;
+    if (etr_vkn_vis_rec_end) etr_vkn_vis_rec_end(p);
+    const VkCommandBuffer cb = vkn_mtf_split((uint32_t)p->ctx, ins, n, tail);
+    if (!cb) {
+
+        if (vkn_mtf_cb((uint32_t)p->ctx) == p->cb) { if (etr_vkn_vis_rec_begin) etr_vkn_vis_rec_begin(p, p->cb, p->slot); return -1; }   // refused: part A goes on
+        LOG(RED "[vkn] frame: the split of context %d lost its recording (the tail did not begin)", p->ctx);
+        p->rec = 0; return -2;
+    }
+    p->cb = cb; p->serial = atomic_fetch_add_explicit(&g_rec_serial, 1, RLX) + 1;
+    vkn_rp_rec_switch(p->rp, cb);
+    if (etr_vkn_vis_rec_begin) etr_vkn_vis_rec_begin(p, cb, p->slot);
+    return 0;
+}
 VkCommandBuffer etr_vkn_rec_cb(etr_vkn_rec *r) { return r && r->rec ? r->cb : VK_NULL_HANDLE; }
 uint64_t etr_vkn_rec_serial(etr_vkn_rec *r) { return r && r->rec ? r->serial : 0; }   // [С4/1 26.11]
 int etr_vkn_rec_serial_keyed(void) { return g_recid; }
@@ -366,14 +422,14 @@ int etr_vkn_frame_install(const void *main_base, uint64_t main_size) {
     g_recid = env_int("DM_VK_NATIVE_RECID", 1) != 0;   // [С4/1 26.11]
     const int tl = env_int("DM_VK_NATIVE_TIMELINE", 0) != 0;   // [ovl 27.11] the frame timeline (a diagnostic: default off)
     g_nowait = env_int("DM_VK_NATIVE_PRESENT_NOWAIT", 1) != 0;   // [pres 27.11]
-    const vkn_mtf_cfg cfg = {.nctx = CTX_N, .submit = g_submit ? VKN_MTF_SUBMIT_ONE : VKN_MTF_SUBMIT_EACH, .gate_ms = (uint32_t)g_gate_ms, .present_rest = g_prest, .stamps = tl,
+    const vkn_mtf_cfg cfg = {.nctx = ETR_CTX_ALL, .submit = g_submit ? VKN_MTF_SUBMIT_ONE : VKN_MTF_SUBMIT_EACH, .gate_ms = (uint32_t)g_gate_ms, .present_rest = g_prest, .stamps = tl,
                              .gpu_gate = g_nowait};
     if (vkn_mtf_init(&cfg)) return -1;
     etr_tl_install(tl);
     if (tl) { vkn_mtf_set_tl(etr_tl_mtf); LOG("[vkn] frame: DM_VK_NATIVE_TIMELINE=1: \"[vkn] timeline/10s\" (threads, contexts, submits with GPU stamps, waits, present; ms from MAIN's begin)"); }
     etr_vkn_pace_install();   // [pace 26.11] DM_VK_NATIVE_PACE
     etr_vkn_tick_install(main_base, main_size);   // [owner 26.11] the game speed census (refused on another build: the frame goes on)
-    for (int i = 0; i < CTX_N; i++) { g_rec[i].ctx = i; g_rec[i].rp = vkn_rp_rec_new((uint32_t)i); if (!g_rec[i].rp) { LOG(RED "[vkn] frame: out of memory"); return -1; } }
+    for (int i = 0; i < ETR_CTX_REC; i++) { g_rec[i].ctx = i; g_rec[i].rp = vkn_rp_rec_new((uint32_t)i); if (!g_rec[i].rp) { LOG(RED "[vkn] frame: out of memory"); return -1; } }
     static const struct { const char *n; void *f; } k_nat[] = {
         {"nvnCommandBufferBeginRecording", (void *)n_begin}, {"nvnCommandBufferEndRecording", (void *)n_end}, {"nvnQueueSubmitCommands", (void *)n_submit},
         {"nvnQueueFenceSync", (void *)n_qfence}, {"nvnCommandBufferFenceSync", (void *)n_cbfence}, {"nvnQueueFlush", (void *)n_qflush},

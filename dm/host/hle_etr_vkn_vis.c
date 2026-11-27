@@ -77,6 +77,7 @@
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_rec.h"
 #include "hle_etr_vkn_vis.h"
+#include "hle_etr_vkn_ctx.h"   // [P3]
 #include "hle_etr_vkn_state.h"   // [3.5b 26.11] the pipeline word of the bracket's draw
 #include "../gfx/vkn/vkn_pso.h"
 #include "../gfx/vkn/vkn_mt.h"
@@ -84,7 +85,7 @@
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
-enum { CTX_N = 13, SURF_GLOBAL = 0x76a2978, SURF_REC = 32 };
+enum { CTX_N = ETR_CTX_REC, SURF_GLOBAL = 0x76a2978, SURF_REC = 32 };   // [P3] the 13 + the chunk recorders (hle_etr_vkn_ctx.h)
 extern int dm_vk_cond_render __attribute__((weak));   // android/vulkan_present.cpp: VK_EXT_conditional_rendering enabled
 void etr_vkn_comp_new_recording(int ctx) __attribute__((weak));   // hle_etr_vkn_comp.c: our compute pass took the compute bindings
 uint64_t etr_vkn_frame_presents(void) __attribute__((weak));       // [3.5 26.11] hle_etr_vkn_frame.c: presents so far (the A/B class)

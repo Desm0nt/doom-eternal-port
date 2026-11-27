@@ -506,6 +506,14 @@ void vkn_rp_rec_begin(vkn_rp_rec *r, VkCommandBuffer cb, uint32_t slot) {
     r->nord = 0; r->pe_i = -1; r->narrowed = r->would_ok = 0; r->drawn_any = 0; r->last_why = VKN_RP_WHY_SET;   // [4.2] (the history stays)
     static _Atomic int caps; if (!atomic_exchange(&caps, 1)) vkn_rp_caps();
 }
+// [P3] the recording goes on in another buffer of the same ring slot (vkn_mtf_split): the pass ends here (its clears run in the old
+// buffer); the targets, the scissor and the slot's framebuffers stay; the next draw begins a pass again (load / store)
+void vkn_rp_rec_switch(vkn_rp_rec *r, VkCommandBuffer cb) {   // (cb NULL: only the end of the pass and the pending clears, before the old buffer ends)
+    if (!r || !r->cb) return;
+    end_pass(r, VKN_RP_WHY_CLOSE);
+    flush_pending(r);
+    if (cb) { r->cb = cb; r->open = 0; }
+}
 void vkn_rp_rec_close(vkn_rp_rec *r) {
     if (!r || !r->cb) return;
     end_pass(r, VKN_RP_WHY_CLOSE);

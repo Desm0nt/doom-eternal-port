@@ -13,6 +13,7 @@
 #if defined(__has_include)
 #if __has_include("hle_etr_vkn_rec.h")
 #include "hle_etr_vkn_rec.h"
+#include "hle_etr_vkn_ctx.h"   // [P3]
 #define ETR_VKN_REC_IFACE 1
 #endif
 #endif
@@ -32,7 +33,8 @@ VkImageLayout vkn_rp_rest(const vkn_img *im);
 int vkn_rp_use(vkn_img *im);
 #endif
 
-enum { ETR_OPS_CTX = 13, ETR_OPS_STAGES = 6, ETR_OPS_SLOTS = 16, ETR_OPS_TEX = 32 };
+enum { ETR_OPS_CTX = ETR_CTX_REC, ETR_OPS_STAGES = 6,   // [P3] the 13 + the chunk recorders (hle_etr_vkn_ctx.h)
+       ETR_OPS_SLOTS = 16, ETR_OPS_TEX = 32 };
 
 // DM_VK_NATIVE_BARRIER as decided at install: 1 the game's barriers (default), 2 + a full barrier before every compute dispatch,
 // 3 every game barrier full (bisect). 0 before the install / at DM_VK_NATIVE=0.
@@ -68,6 +70,9 @@ typedef struct etr_vkn_ops_ctx {
 uint64_t etr_vkn_ops_rec_serial(etr_vkn_rec *r);
 int etr_vkn_ops_rec_keyed(void);
 const etr_vkn_ops_ctx *etr_vkn_ops_state(int ctx);
+// [P3] recorder `to` goes on with `from`'s bindings in buffer cb, recording serial rid (from == to: the same recording in a new buffer
+// after a split; else a chunk recorder starting where `from` stands); 2.3's caches see a new generation, compute state is new.
+void etr_vkn_ops_fork(int from, int to, VkCommandBuffer cb, uint64_t rid);
 void etr_vkn_ops_ubo_set(int ctx, int stage, int first, int n, const etr_vkn_range *r);
 // [2.3 / 2.2] The support block of the translated shaders (1392 bytes: 1 / viewport size, viewport size, 73 render scales of 1.0)
 // follows the current viewport for graphics; compute bundles take it at this size (default 1280 x 720).

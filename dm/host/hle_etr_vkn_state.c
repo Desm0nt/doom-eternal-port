@@ -61,6 +61,7 @@
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_stack.h"
 #include "hle_etr_vkn_state.h"
+#include "hle_etr_vkn_ctx.h"   // [P3]
 #include "hle_etr_vkn_direct.h"   // [1.1 27.11] the hooks without the host-stack stub (DM_VK_NATIVE_DIRECT=1)
 #pragma weak etr_vkn_direct_hook
 
@@ -71,7 +72,7 @@
 enum {
     A_GLSTATE = 0x32899d4, A_SETRT = 0x3288d9c, A_POLYOFS = 0x3289eb8, A_VIEWPORT = 0x3287478, A_VIEWPORT2 = 0x3287758, A_VTXLAYOUT = 0x328a7fc,
     F_VIEW_SIZE = 0x33469b0, F_VIEW_PARMS = 0x334552c, F_VIEW_UBO = 0x32e3500, F_DRAW_A = 0x328abd4, F_FATAL = 0x3510948, S_SPARSE = 0x4c8ee5e,
-    G_TILED_CVAR = 0x76a13d8, G_ATTR_TABLE = 0x7699620, CTX_GLOBALS = 0x788ab20, CTX_N = 13,
+    G_TILED_CVAR = 0x76a13d8, G_ATTR_TABLE = 0x7699620, CTX_GLOBALS = 0x788ab20, CTX_N = ETR_CTX_REC,   /* [P3] the 13 + the chunk recorders */
     // the game's NVN table slots of the CPU-object calls the wrappers make
     S_VIEW_DEFAULTS = 0x76af7b0, S_VIEW_LEVELS = 0x76af7b8, S_VS_GETSTRIDE = 0x76afcc8, S_VS_SETSTRIDE = 0x76afcb8,
     S_VA_DEFAULTS = 0x76afc88, S_VA_FORMAT = 0x76afc90, S_VA_STREAM = 0x76afc98,
@@ -83,7 +84,7 @@ static const uint32_t k_words[ETR_STH_N][4] = {   // the first 4 instructions (a
     {0xa9ba7bfd, 0xf9000bfb, 0x910003fd, 0xa90267fa}, {0xa9ba7bfd, 0xf9000bfc, 0x910003fd, 0xa90267fa}, {0xd10103ff, 0x6d0123e9, 0xa9027bfd, 0x910083fd},
     {0xd101c3ff, 0xa9017bfd, 0x910043fd, 0xa9026ffc}, {0xd10143ff, 0xa9017bfd, 0x910043fd, 0xa9025ff8}, {0xa9ba7bfd, 0xa9016ffc, 0x910003fd, 0xa90267fa}};
 static const uint32_t k_efn[ETR_STF_N] = {F_VIEW_SIZE, F_VIEW_PARMS, F_VIEW_UBO, F_DRAW_A, F_FATAL};
-static const char *const k_ctx_name[CTX_N] = {"MAIN", "VIEW_MAIN", "MVP_CULLING", "STREAMING", "CLUSTER_SETUP_SHADOWS", "DEPTH_OCCLUSION",
+static const char *const k_ctx_name[ETR_CTX_GAME] = {"MAIN", "VIEW_MAIN", "MVP_CULLING", "STREAMING", "CLUSTER_SETUP_SHADOWS", "DEPTH_OCCLUSION",
                                               "CLUSTER_SETUP_TILES", "OPAQUE", "GPU_PARTICLE_SIMULATE", "LIGHTATLAS_FOG_DEFERRED", "EMISSIVE_BLEND",
                                               "POST_PROCESS_GUI", "END_FRAME"};
 
@@ -138,7 +139,7 @@ typedef void (*fn_set_rt)(void *, int, const void *, const void *, const void *,
 
 static uint64_t g_ctxp[CTX_N];
 static int ctx_index_of(const void *ctx) {
-    for (int i = 0; i < CTX_N; i++) {
+    for (int i = 0; i < ETR_CTX_GAME; i++) {   // [P3] (the game's table)
         if (!g_ctxp[i] && g_base) g_ctxp[i] = __atomic_load_n((const uint64_t *)(g_base + CTX_GLOBALS + 8 * i), __ATOMIC_ACQUIRE);
         if (g_ctxp[i] == (uint64_t)(uintptr_t)ctx) return i;
     }
@@ -570,7 +571,7 @@ static void pc_old(const xbg_pipecheck_old *o) {   // the translator thread
             char b[256]; int bo = 0;
             for (int f = 0; f < PF_N; f++) if (bad >> f & 1) bo += snprintf(b + bo, sizeof b - (size_t)bo, "%s%s", bo ? ", " : "", k_pf[f]);
             LOG(RED "[vkn] pipecheck: %s draw (tag %llu): our description differs from the old path's in %s; word %#llx; old: ds %#llx poly %#x blend0 %#llx en %#x mask %#x rt %d fmt0 %#x depth %#x prim %d; ours: rt %u fmt0 %#x depth %#x prim %u",
-                k_ctx_name[r.ctx % CTX_N], (unsigned long long)o->tag, b, (unsigned long long)r.word, (unsigned long long)o->ds, o->poly, (unsigned long long)o->blend[0], o->blend_en, o->mask,
+                k_ctx_name[r.ctx % ETR_CTX_GAME], (unsigned long long)o->tag, b, (unsigned long long)r.word, (unsigned long long)o->ds, o->poly, (unsigned long long)o->blend[0], o->blend_en, o->mask,
                 o->rt_n, o->rt_fmt[0], o->depth_fmt, o->prim, r.nrt, r.fmt[0], r.dfmt, r.prim);
         }
     }
@@ -597,7 +598,7 @@ static uint64_t draw_on_stack(void *p) {
 }
 void etr_vkn_state_note(int what, uint32_t idx, uint64_t cb, uint64_t a1) {
     if (!g_on || idx >= CTX_N) return;
-    if (!g_ctxp[idx] && g_base) g_ctxp[idx] = __atomic_load_n((const uint64_t *)(g_base + CTX_GLOBALS + 8 * idx), __ATOMIC_ACQUIRE);
+    if (!g_ctxp[idx] && g_base && idx < ETR_CTX_GAME) g_ctxp[idx] = __atomic_load_n((const uint64_t *)(g_base + CTX_GLOBALS + 8 * idx), __ATOMIC_ACQUIRE);
     st_ctx *s = &g_ctx[idx];
     if (what == ETR_ST_NOTE_PROG) { s->prog = (const void *)(uintptr_t)a1; return; }
     if (what == ETR_ST_NOTE_BEGIN) { atomic_fetch_add_explicit(&s->cb_gen, 1, RLX); s->bound_ok = 0; s->rt_ok = 0; s->prog = NULL; return; }
@@ -624,6 +625,18 @@ void etr_vkn_state_test_dyn(void *ref, void *cmp, void *wr, void *bias, void *lw
 }
 static void dyn_init(st_dyn *d) { memset(d, 0, sizeof *d); d->dr[1] = 1.0f; d->lw = 1.0f; d->cmp[0] = d->cmp[1] = d->wr[0] = d->wr[1] = 0xff; }
 static void dyn_set(int idx, uint32_t bit) { if (idx >= 0 && idx < CTX_N) g_ctx[idx].dirty |= bit; }
+// [P3] chunk recorder `to` starts with `from`'s engine state (dynamic state, program, the pipeline inputs); its buffer binds everything again
+void etr_vkn_state_fork(int from, int to) {
+    if (from < 0 || from >= CTX_N || to < 0 || to >= CTX_N) return;
+    st_ctx *s = &g_ctx[from], *d = &g_ctx[to];
+    if (from != to) {
+        d->raw = s->raw; d->raw_ok = s->raw_ok; d->key = s->key; d->prog = s->prog; d->pk_prog = s->pk_prog; memcpy(d->pk, s->pk, sizeof d->pk); d->npk = s->npk;
+        d->ov_n = s->ov_n; d->ov_328 = s->ov_328; d->ov_410 = s->ov_410; d->dyn = s->dyn;
+        memcpy(d->rtid, s->rtid, sizeof d->rtid);
+    }
+    d->bound = VK_NULL_HANDLE; d->bound_cb = VK_NULL_HANDLE; d->dyn_cb = VK_NULL_HANDLE; d->bound_ok = 0; d->rt_ok = 0; d->dirty = D_ALL; d->cb = 0;
+    atomic_fetch_add_explicit(&d->cb_gen, 1, RLX);
+}
 void etr_vkn_state_viewport(int i, float x, float y, float w, float h) { if (i < 0 || i >= CTX_N) return; st_dyn *d = &g_ctx[i].dyn; d->vp[0] = x; d->vp[1] = y; d->vp[2] = w; d->vp[3] = h; d->ever |= D_VP; dyn_set(i, D_VP); }
 void etr_vkn_state_scissor(int i, int x, int y, int w, int h) { if (i < 0 || i >= CTX_N) return; st_dyn *d = &g_ctx[i].dyn; d->sc[0] = x; d->sc[1] = y; d->sc[2] = w; d->sc[3] = h; d->ever |= D_SC; dyn_set(i, D_SC); }
 const void *etr_vkn_state_program(int i) { return i >= 0 && i < CTX_N ? g_ctx[i].prog : NULL; }   // [2.3]
@@ -820,7 +833,7 @@ void etr_vkn_state_census(void) {
         memcpy(g_last[i], v, sizeof v);
         D += d; B += bi; P += p; O += ob;
         if (d && o < (int)sizeof b - 160)
-            o += snprintf(b + o, sizeof b - (size_t)o, "%s%s %llu draws / %llu passes / %llu binds (%.1f %%, %.1f a pass)%s", o ? "; " : "", k_ctx_name[i], (unsigned long long)d,
+            o += snprintf(b + o, sizeof b - (size_t)o, "%s%s %llu draws / %llu passes / %llu binds (%.1f %%, %.1f a pass)%s", o ? "; " : "", etr_ctx_name(i), (unsigned long long)d,
                           (unsigned long long)p, (unsigned long long)bi, 100.0 * (double)bi / (double)d, p ? (double)bi / (double)p : 0.0, "");
         if (d && g_pc >= 2 && o < (int)sizeof b - 60) o += snprintf(b + o, sizeof b - (size_t)o, ", old path %llu binds (%.1f %%)", (unsigned long long)ob, 100.0 * (double)ob / (double)d);
     }

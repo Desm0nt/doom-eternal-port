@@ -11,10 +11,12 @@
 #include "../gfx/vkn/vkn_heap.h"
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_merge.h"
+#include "hle_etr_vkn_ctx.h"   // [P3]
+#pragma weak etr_ctx_name   // (hle_etr_vkn_parrec.c; this module's own test links it alone)
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
-enum { CTX_N = 13, QN = 256, RQ_BITS = 12, RQ_N = 1 << RQ_BITS, FLAG_MODS = 64 };
+enum { CTX_N = ETR_CTX_REC, QN = 256,   /* [P3] the 13 + the chunk recorders */ RQ_BITS = 12, RQ_N = 1 << RQ_BITS, FLAG_MODS = 64 };
 int etr_vkn_draw_emit(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int first, int first_index) __attribute__((weak));
 void etr_vkn_draw_emit_end(int ctx) __attribute__((weak));
 int etr_vkn_draw_emit_run(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *first, const etr_vkn_mx *fx, uint32_t n, VkBuffer cbuf, VkDeviceSize coff, VkBuffer rbuf, VkDeviceSize roff) __attribute__((weak));
@@ -25,7 +27,7 @@ int etr_vkn_draw_run_v0(int ctx, const etr_vkn_pkt *p, int32_t kmin, int32_t kma
 int etr_vkn_draw_emit_run2(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *first, const etr_vkn_mx *fx, uint32_t n, VkBuffer cbuf, VkDeviceSize coff, VkBuffer rbuf,
                            VkDeviceSize roff, int32_t kmin, int32_t kmax, int32_t v0) __attribute__((weak));
 uint64_t etr_vkn_frame_presents(void) __attribute__((weak));
-static const char *const k_ctx[CTX_N] = {"MAIN", "VIEW_MAIN", "MVP_CULLING", "STREAMING", "CLUSTER_SETUP_SHADOWS", "DEPTH_OCCLUSION", "CLUSTER_SETUP_TILES",
+static const char *const k_ctx[ETR_CTX_GAME] = {"MAIN", "VIEW_MAIN", "MVP_CULLING", "STREAMING", "CLUSTER_SETUP_SHADOWS", "DEPTH_OCCLUSION", "CLUSTER_SETUP_TILES",
                                          "OPAQUE", "GPU_PARTICLE_SIMULATE", "LIGHTATLAS_FOG_DEFERRED", "EMISSIVE_BLEND", "POST_PROCESS_GUI", "END_FRAME"};
 
 static int g_inst, g_req = 1, g_max = 256, g_sync, g_tex = 1, g_cond = 1;   // [3.6б-2] g_tex / g_cond: DM_VK_NATIVE_MERGE_TEX / _COND
@@ -430,7 +432,7 @@ void etr_vkn_merge_census(void) {
         for (int k = 0; k < ETR_MRG_K_N && ka < (int)sizeof kw - 60; k++) { if (kb[k]) ka += snprintf(kw + ka, sizeof kw - (size_t)ka, "%s%s %.1f", ka ? ", " : "", k_skip[k], (double)kb[k] / fr); }
         LOG("[vkn] merge/10s [3.6б] %s: draws offered %.1f a frame, in runs of 2+ %.1f (%.1f runs, %.2f draws a run, longest %llu) -> draw commands %.1f instead of %.1f (-%.1f %%); "
             "why a draw ended a run / was not held: %s; finer [3.6б-2]: %s; not offered (a frame): %s",
-            k_ctx[c], (double)x[S_OFFERED] / fr, (double)x[S_RUN_DRAWS] / fr, (double)x[S_RUNS] / fr, x[S_RUNS] ? (double)x[S_RUN_DRAWS] / (double)x[S_RUNS] : 0.0, (unsigned long long)atomic_load(&g_cs[c][S_LONGEST]),
+            c < ETR_CTX_GAME ? k_ctx[c] : etr_ctx_name ? etr_ctx_name(c) : "chunk", (double)x[S_OFFERED] / fr, (double)x[S_RUN_DRAWS] / fr, (double)x[S_RUNS] / fr, x[S_RUNS] ? (double)x[S_RUN_DRAWS] / (double)x[S_RUNS] : 0.0, (unsigned long long)atomic_load(&g_cs[c][S_LONGEST]),
             cmds / fr, (double)x[S_OFFERED] / fr, x[S_OFFERED] ? 100.0 * (D - cmds) / D : 0.0, nw ? why : "-", ns ? sw : "-", nk ? kw : "-");
     }
 }

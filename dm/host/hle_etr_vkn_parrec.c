@@ -1,0 +1,315 @@
+// [ETERNAL route B, P3 27.11] The pre-pass and the shading recorded in chunks on several threads (DM_VK_NATIVE_PARREC; plan 8а «[О 27.11]»,
+// package 4.11). main = main.raw of update v983040.
+//
+// What the image does (work/re-native, capstone): the jobs 0x326c610 (pre-pass, RB_Draw_3313f20) and 0x326c720 (shading,
+// RB_DrawModelSurfaces 0x334cb80) are the engine's parallel loop: chunk i (taken from an atomic counter, limit {-1, 1} at 0x50084b8: ONE
+// chunk in the Switch build) records into context [[arg+0] + 8 i]; chunk 0 does the setup (state defaults, the cull buffers, the clears)
+// and the tail of the pass, chunks >= 1 only set targets / viewport / scissor and draw. The surface range of chunk i is [n i, n (i+1))
+// clamped to n, the division by the chunk count folded away by the compiler (limit 1): chunks >= 1 are always empty. The shading loop
+// (list +0x100008, records +0x80010, 32 bytes) moves a chunk's start past the model of the record before it and extends its end over the
+// model it ends in (queries are per model), as the PC build that runs 4 chunks needs. No TLS reads in the loops or their callees.
+//
+// What we do (=1): the range computation of both functions (0x3314858, 11 words; 0x334ceb4, 14 words) calls pr_range through a trampoline
+// (host stack via etr_vkn_stack_stub; x8 / x10 / x13 kept, the flags are dead there). For the engine's own call (chunk 0, after its setup):
+// K chunks of the list, each on a SHADOW copy of the engine context (its NVN command buffer -> a chunk recorder of ours, its own vkn_mt pool
+// and primary buffer), with the parent's bindings and state forked into it (2.5 / 2.2 / 2.3); chunk 0 of ours on this thread, the others on
+// worker threads, each calling the original function with chunk index 1 (setup skipped) and its own range; then the parent's recording is
+// split (vkn_mtf_split: part A, the chunks in order, the tail) and the engine's call gets an empty range: its tail (SaveZCull, ReportValue,
+// viewport / scissor) records into the tail. GPU order = part A (setup), the chunks in list order, the tail: what one thread recorded.
+// Not split (the original range): DM_VK_NATIVE_CULL on (the pre-pass only), PARREC 0, a recorder that is not ours, a list shorter than DM_VK_NATIVE_PARREC_MIN, the other drawing
+// mode (byte [[arg+8]+8] != 0), PROF on, a second split of the same recording, a chunk that could not begin.
+// =2: the check on the phone: split on odd frames only, the even ones serial (A/B in one run: timeline / draw lines of both kinds of frame);
+// the exact check is the host test (etr_vkn_parrec_test.c: the mock's journal of the split frame = the serial one).
+#ifdef DM_GAME_ETERNAL
+#include "hle.h"
+#include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include "../gfx/vkn/vkn.h"
+#include "../gfx/vkn/vkn_mtf.h"
+#include "hle_etr_vkn_ctx.h"
+#include "hle_etr_vkn_rec.h"
+#include "hle_etr_vkn_rec_ops.h"
+#include "hle_etr_vkn_state.h"
+#include "hle_etr_vkn_draw.h"
+#include "hle_etr_vkn_stack.h"
+#include "hle_etr_vkn_parrec.h"
+
+#define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
+#define RLX memory_order_relaxed
+enum { CTX_GLOBALS = 0x788ab20, CTX_BYTES = 0x998, C_CB = 0x6c8, CB_SLOT0 = 0x738, CB_SLOT1 = 0x868, ARG_COPY = 0x180,
+       F_PRE = 0x3313f20, F_OP = 0x334cb80, S_PRE = 0x3314858, S_OP = 0x334ceb4, N_PRE = 11, N_OP = 14,
+       L_PRE_N = 0x300028, L_OP_N = 0x100008, PARENT_PRE = 5, PARENT_OP = 7 };
+static const uint32_t k_orig_pre[N_PRE] = {0xb869690b, 0x1b1b7d6c, 0xb8696909, 0x6b09019f, 0xb86e690d, 0x1a89b189, 0x1100076c, 0x1b0c7d6b, 0x6b0d017f, 0xb86e691f, 0x1a8db16b};
+static const uint32_t k_orig_op[N_OP] = {0x52800108, 0x72a00208, 0x11000669, 0xf94065ae, 0x8b0801ca, 0xb940014b, 0xb9400148, 0x1b137d6c, 0x1b097d69, 0xb940014b, 0x6b08019f,
+                                         0x1a88b188, 0x6b0b013f, 0x1a8bb129};
+static const char *const k_game[ETR_CTX_GAME] = {"MAIN", "VIEW_MAIN", "MVP_CULLING", "STREAMING", "CLUSTER_SETUP_SHADOWS", "DEPTH_OCCLUSION", "CLUSTER_SETUP_TILES",
+                                                 "OPAQUE", "GPU_PARTICLE_SIMULATE", "LIGHTATLAS_FOG_DEFERRED", "EMISSIVE_BLEND", "POST_PROCESS_GUI", "END_FRAME"};
+
+// the frame side (hle_etr_vkn_frame.c)
+void etr_vkn_frame_shadow(int i, uint64_t cb0, uint64_t cb1);
+etr_vkn_rec *etr_vkn_rec_chunk_begin(etr_vkn_rec *p, int i);
+int etr_vkn_rec_chunk_end(etr_vkn_rec *r, etr_vkn_rec *p);
+int etr_vkn_rec_split(etr_vkn_rec *p, const uint32_t *ins, uint32_t n, uint32_t tail);
+uint64_t etr_vkn_rec_serial(etr_vkn_rec *r);
+uint64_t etr_vkn_frame_presents(void) __attribute__((weak));
+int vkn_mprof_level(void) __attribute__((weak));
+int etr_vkn_ncull_mode(void) __attribute__((weak));   // [3.15б] its pre-pass packets are gathered from DEPTH_OCCLUSION's recorder: no pre-pass split while it runs
+
+typedef void (*rb_fn)(void *job, void *arg);
+typedef struct {   // the job struct the loop reads (as 0x326c610 builds it): +0 -> 16 zero bytes, +8 -> {1, counter}, +0x10 i, +0x14 limit, +0x18 / +0x1c 0
+    uint64_t blk_ptr, cnt_ptr; int32_t i, limit; uint32_t z18, z1c;
+    uint64_t pad[4];
+    uint64_t blk[2]; uint32_t cnt[2];
+} pr_job;
+typedef struct pr_chunk {
+    pr_job job __attribute__((aligned(16)));
+    uint8_t arg[ARG_COPY] __attribute__((aligned(16)));
+    uint64_t ctxarr[2];
+    uint8_t *shadow;                // CTX_BYTES (+ slack), mmap'd once
+    int idx; int32_t start, end;
+    etr_vkn_rec *rec;
+    // the worker
+    pthread_t th; pthread_mutex_t mu; pthread_cond_t cv; int go, done, stop, started; int which;
+    uint64_t ns;                    // its time in the engine function
+} pr_chunk;
+static pr_chunk g_ch[ETR_PR_SPLITS][ETR_PR_KMAX];
+static const uint8_t *_Atomic g_engine[ETR_CTX_REC];   // the shadow a chunk recorder works on (while its chunk records)
+static uint8_t *g_base; static uint64_t g_size;
+static int g_mode, g_k = 3, g_min = 256, g_which = 3, g_on;
+static rb_fn g_fn[2];
+static _Atomic int g_busy[2];
+static uint64_t g_last_serial[2];
+// census
+enum { R_OFF, R_SMALL, R_FLAG, R_PARENT, R_BUSY, R_TWICE, R_BEGIN, R_SPLIT, R_ODD, R_CULL, R_N };
+static const char *const k_why[R_N] = {"off", "short list", "other mode", "not our recorder", "busy", "second split", "chunk not begun", "split refused", "=2 serial frame", "compute cull on (3.15b: its packets are DEPTH_OCCLUSION's)"};
+static _Atomic uint64_t c_calls[2], c_splits[2], c_chunks[2], c_surf[2], c_not[2][R_N], c_wall_ns[2], c_sum_ns[2], c_lost;
+
+const uint8_t *etr_ctx_engine(int i) {
+    if (i >= 0 && i < ETR_CTX_GAME) return g_base ? (const uint8_t *)(uintptr_t)__atomic_load_n((const uint64_t *)(g_base + CTX_GLOBALS + 8 * i), __ATOMIC_ACQUIRE) : NULL;
+    return i >= 0 && i < ETR_CTX_REC ? atomic_load_explicit(&g_engine[i], memory_order_acquire) : NULL;
+}
+const char *etr_ctx_name(int i) {
+    static char nm[ETR_CTX_ALL][32];
+    if (i < 0 || i >= ETR_CTX_ALL) return "?";
+    if (i < ETR_CTX_GAME) return k_game[i];
+    if (!nm[i][0]) {
+        if (i < ETR_CTX_REC) snprintf(nm[i], sizeof nm[i], "%s#%d", k_game[(i - ETR_CTX_CHUNK0) / ETR_PR_KMAX ? PARENT_OP : PARENT_PRE], (i - ETR_CTX_CHUNK0) % ETR_PR_KMAX + 1);
+        else snprintf(nm[i], sizeof nm[i], "%s.tail", k_game[i - ETR_CTX_TAIL0 ? PARENT_OP : PARENT_PRE]);
+    }
+    return nm[i];
+}
+int etr_vkn_parrec_mode(void) { return g_on ? g_mode : 0; }
+
+// the original range of the loop (32-bit products, signed compares, as the code)
+static uint64_t orig_range(int32_t n, int32_t i) {
+    const int32_t a = (int32_t)((uint32_t)n * (uint32_t)i), b = (int32_t)((uint32_t)n * (uint32_t)(i + 1));
+    const int32_t s = a < n ? a : n, e = b < n ? b : n;
+    return (uint32_t)s | (uint64_t)(uint32_t)e << 32;
+}
+static void run_chunk(pr_chunk *c) {
+    const uint64_t t0 = vkn_now_ns();
+    g_fn[c->which](&c->job, c->arg);
+    c->ns = vkn_now_ns() - t0;
+}
+static void *worker(void *a) {
+    pr_chunk *c = a;
+    pthread_mutex_lock(&c->mu);
+    for (;;) {
+        while (!c->go && !c->stop) pthread_cond_wait(&c->cv, &c->mu);
+        if (c->stop) break;
+        c->go = 0;
+        pthread_mutex_unlock(&c->mu);
+        run_chunk(c);
+        pthread_mutex_lock(&c->mu);
+        c->done = 1; pthread_cond_broadcast(&c->cv);
+    }
+    pthread_mutex_unlock(&c->mu);
+    return NULL;
+}
+static int note_not(int w, int why, int32_t n, int32_t i, uint64_t *out) { atomic_fetch_add_explicit(&c_not[w][why], 1, RLX); *out = orig_range(n, i); return 0; }
+
+// The split of one call (the engine's chunk 0, after its setup). 1 = done (*out = an empty range); 0 = not split (*out = the original).
+static int split(int w, uint8_t *job, uint8_t *arg, const uint8_t *list, int32_t i, int32_t n, uint64_t *out) {
+    if (!g_on || !g_mode || !(g_which & (1 << w))) return note_not(w, R_OFF, n, i, out);
+    if (i != 0 || n < g_min) return note_not(w, R_SMALL, n, i, out);
+    if (w == 0 && etr_vkn_ncull_mode && etr_vkn_ncull_mode()) return note_not(w, R_CULL, n, i, out);
+    const uint8_t *flags = *(const uint8_t *const *)(arg + 8);
+    if (w == 1 && flags && flags[8]) return note_not(w, R_FLAG, n, i, out);   // (the other drawing mode of the shading: chunks >= 1 draw nothing there)
+    const uint8_t *ctx0 = (const uint8_t *)(uintptr_t)**(const uint64_t *const *)arg;
+    const uint64_t cbv = ctx0 ? *(const uint64_t *)(ctx0 + C_CB) : 0;
+    etr_vkn_rec *p = cbv ? etr_vkn_rec_cur((void *)(uintptr_t)cbv) : NULL;
+    const int pi = p ? etr_vkn_rec_ctx_index(p) : -1;
+    if (!p || pi < 0 || pi >= ETR_CTX_GAME || (cbv - (uint64_t)(uintptr_t)ctx0 != CB_SLOT0 && cbv - (uint64_t)(uintptr_t)ctx0 != CB_SLOT1)) return note_not(w, R_PARENT, n, i, out);
+    if (g_mode == 2 && etr_vkn_frame_presents && !(etr_vkn_frame_presents() & 1)) return note_not(w, R_ODD, n, i, out);
+    const uint64_t ser = etr_vkn_rec_serial(p);
+    if (ser == g_last_serial[w]) return note_not(w, R_TWICE, n, i, out);
+    int z = 0;
+    if (!atomic_compare_exchange_strong(&g_busy[w], &z, 1)) return note_not(w, R_BUSY, n, i, out);
+    const uint64_t t0 = vkn_now_ns();
+    const int K = g_k;
+    uint32_t ins[ETR_PR_KMAX]; int nb = 0;
+    const VkCommandBuffer pcb = etr_vkn_rec_cb(p);
+    for (int k = 0; k < K; k++) {
+        pr_chunk *c = &g_ch[w][k];
+        memcpy(c->shadow, ctx0, CTX_BYTES);
+        *(uint64_t *)(c->shadow + C_CB) = (uint64_t)(uintptr_t)c->shadow + (cbv - (uint64_t)(uintptr_t)ctx0);
+        c->ctxarr[0] = (uint64_t)(uintptr_t)ctx0; c->ctxarr[1] = (uint64_t)(uintptr_t)c->shadow;
+        memcpy(c->arg, arg, ARG_COPY);
+        *(uint64_t *)c->arg = (uint64_t)(uintptr_t)c->ctxarr;
+        memset(&c->job, 0, sizeof c->job);
+        c->job.blk_ptr = (uint64_t)(uintptr_t)c->job.blk; c->job.cnt_ptr = (uint64_t)(uintptr_t)c->job.cnt;
+        c->job.cnt[0] = 1; c->job.cnt[1] = 2; c->job.i = 1; c->job.limit = 2;   // chunk 1 of 2: no setup / tail, the next fetch ends the loop
+        c->start = (int32_t)((int64_t)n * k / K); c->end = (int32_t)((int64_t)n * (k + 1) / K);
+        atomic_store_explicit(&g_engine[c->idx], c->shadow, memory_order_release);
+        c->rec = etr_vkn_rec_chunk_begin(p, c->idx);
+        if (!c->rec) break;
+        const VkCommandBuffer cb = etr_vkn_rec_cb(c->rec); const uint64_t rid = etr_vkn_rec_serial(c->rec);
+        etr_vkn_ops_fork(pi, c->idx, cb, rid); etr_vkn_state_fork(pi, c->idx); etr_vkn_draw_fork(pi, c->idx, (void *)cb, rid);
+        ins[nb++] = (uint32_t)c->idx;
+    }
+    if (nb < K) {   // a chunk recorder could not begin: the ones begun end empty, nothing is split (their buffers are dropped at their next begin)
+        for (int k = 0; k < nb; k++) { etr_vkn_rec_chunk_end(g_ch[w][k].rec, p); g_ch[w][k].rec = NULL; }
+        atomic_store(&g_busy[w], 0);
+        (void)pcb;
+        return note_not(w, R_BEGIN, n, i, out);
+    }
+    for (int k = 1; k < K; k++) {
+        pr_chunk *c = &g_ch[w][k];
+        pthread_mutex_lock(&c->mu); c->done = 0; c->go = 1; pthread_cond_signal(&c->cv); pthread_mutex_unlock(&c->mu);
+    }
+    run_chunk(&g_ch[w][0]);
+    uint64_t sum = g_ch[w][0].ns;
+    for (int k = 1; k < K; k++) {
+        pr_chunk *c = &g_ch[w][k];
+        pthread_mutex_lock(&c->mu); while (!c->done) pthread_cond_wait(&c->cv, &c->mu); pthread_mutex_unlock(&c->mu);
+        sum += c->ns;
+    }
+    for (int k = 0; k < K; k++) { etr_vkn_rec_chunk_end(g_ch[w][k].rec, p); g_ch[w][k].rec = NULL; }
+    const int rc = etr_vkn_rec_split(p, ins, (uint32_t)K, (uint32_t)(ETR_CTX_TAIL0 + w));
+    if (rc == 0) {
+        const VkCommandBuffer cb = etr_vkn_rec_cb(p); const uint64_t rid = etr_vkn_rec_serial(p);
+        etr_vkn_ops_fork(pi, pi, cb, rid); etr_vkn_state_fork(pi, pi); etr_vkn_draw_fork(pi, pi, (void *)cb, rid);
+        g_last_serial[w] = rid;
+        atomic_fetch_add_explicit(&c_splits[w], 1, RLX); atomic_fetch_add_explicit(&c_chunks[w], (uint64_t)K, RLX); atomic_fetch_add_explicit(&c_surf[w], (uint64_t)n, RLX);
+        atomic_fetch_add_explicit(&c_wall_ns[w], vkn_now_ns() - t0, RLX); atomic_fetch_add_explicit(&c_sum_ns[w], sum, RLX);
+    } else {
+        atomic_fetch_add_explicit(rc == -2 ? &c_lost : &c_not[w][R_SPLIT], 1, RLX);
+        if (rc == -2) LOG(RED "[vkn] parrec: the split of %s lost the recording (the chunks were recorded, the context's work this frame is gone)", k_game[pi]);
+    }
+    atomic_store(&g_busy[w], 0);
+    *out = (uint32_t)n | (uint64_t)(uint32_t)n << 32;   // the engine's own call: nothing left (start = end = n: safe for the end extension too)
+    return 1;
+}
+uint64_t etr_vkn_parrec_range(uint8_t *job, uint8_t *arg, const uint8_t *list, uint32_t i, uint32_t w);
+// The trampolines' target (host stack): the range of the loop for (job, arg, list, i); w 0 pre-pass, 1 shading.
+uint64_t etr_vkn_parrec_range(uint8_t *job, uint8_t *arg, const uint8_t *list, uint32_t i, uint32_t w) {
+    const int32_t n = *(const int32_t *)(list + (w ? L_OP_N : L_PRE_N));
+    w &= 1;
+    atomic_fetch_add_explicit(&c_calls[w], 1, RLX);
+    for (int k = 0; k < ETR_PR_KMAX; k++) if (job == (uint8_t *)&g_ch[w][k].job) return (uint32_t)g_ch[w][k].start | (uint64_t)(uint32_t)g_ch[w][k].end << 32;   // one of ours
+    uint64_t out;
+    split((int)w, job, arg, list, (int32_t)i, n, &out);
+    return out;
+}
+
+// host tests: the engine functions (C stand-ins), the mode, the chunk count; the range entry is etr_vkn_parrec_range (no patch on x86)
+void etr_vkn_parrec_test_set(void (*pre)(void *, void *), void (*op)(void *, void *), uint8_t *base, int mode, int k, int min) {
+    g_base = base; g_fn[0] = pre; g_fn[1] = op; g_mode = mode; g_k = k; g_min = min; g_which = 3;
+    if (!g_on) for (int w = 0; w < ETR_PR_SPLITS; w++) for (int j = 0; j < ETR_PR_KMAX; j++) {
+        pr_chunk *c = &g_ch[w][j];
+        c->idx = ETR_CTX_CHUNK0 + w * ETR_PR_KMAX + j; c->which = w;
+        c->shadow = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        etr_vkn_frame_shadow(c->idx, (uint64_t)(uintptr_t)c->shadow + CB_SLOT0, (uint64_t)(uintptr_t)c->shadow + CB_SLOT1);
+        pthread_mutex_init(&c->mu, NULL); pthread_cond_init(&c->cv, NULL);
+        if (j > 0) { pthread_create(&c->th, NULL, worker, c); c->started = 1; }
+    }
+    g_on = 1;
+}
+void etr_vkn_parrec_test_stop(void) {
+    for (int w = 0; w < ETR_PR_SPLITS; w++) for (int j = 0; j < ETR_PR_KMAX; j++) {
+        pr_chunk *c = &g_ch[w][j]; if (!c->started) continue;
+        pthread_mutex_lock(&c->mu); c->stop = 1; pthread_cond_broadcast(&c->cv); pthread_mutex_unlock(&c->mu); pthread_join(c->th, NULL); c->started = 0;
+    }
+}
+void etr_vkn_parrec_stats(uint64_t out[4]) { out[0] = atomic_load(&c_splits[0]); out[1] = atomic_load(&c_splits[1]); out[2] = atomic_load(&c_chunks[0]) + atomic_load(&c_chunks[1]); out[3] = atomic_load(&c_lost); }
+// ---- install ----
+static int env_int(const char *n, int d) { const char *e = getenv(n); return e && *e ? atoi(e) : d; }
+static int patch(uint64_t off, const uint32_t *w, unsigned n) {
+    const uintptr_t pg = (uintptr_t)getpagesize(), lo = (uintptr_t)(g_base + off) & ~(pg - 1), hi = ((uintptr_t)(g_base + off + 4 * n) + pg - 1) & ~(pg - 1);
+    if (mprotect((void *)lo, hi - lo, PROT_READ | PROT_WRITE)) { LOG(RED "[vkn] parrec: mprotect RW errno %d at main+%#llx", errno, (unsigned long long)off); return -1; }
+    memcpy(g_base + off, w, 4 * n);
+    if (mprotect((void *)lo, hi - lo, PROT_READ | PROT_EXEC)) die("[vkn] parrec: cannot restore RX of patched game text");
+    __builtin___clear_cache((char *)(g_base + off), (char *)(g_base + off + 4 * n));
+    return 0;
+}
+int etr_vkn_parrec_install(uint8_t *base, uint64_t size) {
+    if (g_on) return 0;
+    g_base = base; g_size = size;
+    g_mode = env_int("DM_VK_NATIVE_PARREC", 1);
+    g_k = env_int("DM_VK_NATIVE_PARREC_K", 3); if (g_k < 2) g_k = 2; if (g_k > ETR_PR_KMAX) g_k = ETR_PR_KMAX;
+    g_min = env_int("DM_VK_NATIVE_PARREC_MIN", 256);
+    g_which = env_int("DM_VK_NATIVE_PARREC_WHICH", 3) & 3;
+    if (g_mode < 0 || g_mode > 2) { LOG(RED "[vkn] DM_VK_NATIVE_PARREC=%d: not 0 / 1 / 2: 1", g_mode); g_mode = 1; }
+    if (g_mode && vkn_mprof_level && vkn_mprof_level() > 0) { LOG("[vkn] parrec: off while the profiler runs (DM_VK_NATIVE_PROF > 0: its tables know the 13 contexts only)"); g_mode = 0; }
+    if (!g_mode || !g_which) { LOG("[vkn] parrec (P3): DM_VK_NATIVE_PARREC=0: the pre-pass and the shading record on one thread each, as the game"); return 0; }
+    if (!base || size < S_OP + 4 * N_OP || memcmp(base + S_PRE, k_orig_pre, sizeof k_orig_pre) || memcmp(base + S_OP, k_orig_op, sizeof k_orig_op)) {
+        int zero = base && size >= S_OP + 4 * N_OP; for (unsigned k = 0; zero && k < 4 * N_PRE; k++) zero = !base[S_PRE + k];
+        LOG("%s[vkn] parrec: the range code at main+%#x / main+%#x is not the expected build: off", zero ? "" : RED, S_PRE, S_OP); g_mode = 0; return -1;
+    }
+    for (int w = 0; w < ETR_PR_SPLITS; w++) for (int k = 0; k < ETR_PR_KMAX; k++) {
+        pr_chunk *c = &g_ch[w][k];
+        c->idx = ETR_CTX_CHUNK0 + w * ETR_PR_KMAX + k; c->which = w;
+        c->shadow = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (c->shadow == MAP_FAILED) { LOG(RED "[vkn] parrec: no memory for the shadow contexts: off"); g_mode = 0; return -1; }
+        etr_vkn_frame_shadow(c->idx, (uint64_t)(uintptr_t)c->shadow + CB_SLOT0, (uint64_t)(uintptr_t)c->shadow + CB_SLOT1);
+        pthread_mutex_init(&c->mu, NULL); pthread_cond_init(&c->cv, NULL);
+        if (k > 0 && k < g_k && (g_which & (1 << w))) { if (pthread_create(&c->th, NULL, worker, c)) { LOG(RED "[vkn] parrec: no worker thread: off"); g_mode = 0; return -1; } c->started = 1; }
+    }
+    g_fn[0] = (rb_fn)(void *)(g_base + F_PRE); g_fn[1] = (rb_fn)(void *)(g_base + F_OP);
+    // the trampolines (pre-pass, shading): keep x8 / x10 / x13 / x30, pass (job, arg, list, i, which), call the stub, back with x0 = start | end << 32
+    uint32_t *t = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void *stub = etr_vkn_stack_stub((void *)etr_vkn_parrec_range);
+    if (t == MAP_FAILED || !stub) { LOG(RED "[vkn] parrec: no trampoline page / stub: off"); g_mode = 0; return -1; }
+    static const uint32_t k_tp[12] = {0xa9be2be8, 0xa9017bed, 0xf9402be0, 0xf94037e1, 0xaa0803e2, 0x2a1b03e3, 0x52800004, 0x580000b0, 0xd63f0200, 0xa9417bed, 0xa8c22be8, 0xd65f03c0};
+    static const uint32_t k_to[12] = {0xa9be2be8, 0xa9017bed, 0xf94027e0, 0xaa0d03e1, 0xf94065a2, 0x2a1303e3, 0x52800024, 0x580000b0, 0xd63f0200, 0xa9417bed, 0xa8c22be8, 0xd65f03c0};
+    const uint64_t sa = (uint64_t)(uintptr_t)stub;
+    memcpy(t, k_tp, sizeof k_tp); t[12] = (uint32_t)sa; t[13] = (uint32_t)(sa >> 32);
+    memcpy(t + 16, k_to, sizeof k_to); t[28] = (uint32_t)sa; t[29] = (uint32_t)(sa >> 32);
+    if (mprotect(t, 4096, PROT_READ | PROT_EXEC)) { LOG(RED "[vkn] parrec: trampoline mprotect errno %d: off", errno); g_mode = 0; return -1; }
+    __builtin___clear_cache((char *)t, (char *)(t + 32));
+    const uint64_t tp = (uint64_t)(uintptr_t)t, to = (uint64_t)(uintptr_t)(t + 16);
+    const uint32_t sp[N_PRE] = {0x58000090, 0xd63f0200, 0x2a0003e9, 0x14000003, (uint32_t)tp, (uint32_t)(tp >> 32), 0xd360fc0b, 0x14000004, 0xd503201f, 0xd503201f, 0xd503201f};
+    const uint32_t so[N_OP] = {0x58000070, 0xd63f0200, 0x14000003, (uint32_t)to, (uint32_t)(to >> 32), 0x2a0003e8, 0xd360fc09, 0xf94065ae, 0x5280010a, 0x72a0020a, 0x8b0a01ca,
+                               0xb940014b, 0xd503201f, 0xd503201f};
+    g_on = 1;
+    if (((g_which & 1) && patch(S_PRE, sp, N_PRE)) || ((g_which & 2) && patch(S_OP, so, N_OP))) { g_on = 0; return -1; }
+    LOG("[vkn] parrec (P3): DM_VK_NATIVE_PARREC=%d%s, %d chunks (DM_VK_NATIVE_PARREC_K), lists from %d surfaces (_MIN), %s%s: the range code of "
+        "RB_Draw_3313f20 / RB_DrawModelSurfaces calls ours; chunks on shadow contexts, the recording split in order (part A, chunks, tail)",
+        g_mode, g_mode == 2 ? " (check: odd frames split, even ones serial)" : "", g_k, g_min, g_which & 1 ? "pre-pass" : "", g_which == 3 ? " + shading" : g_which & 2 ? "shading" : "");
+    return 0;
+}
+void etr_vkn_parrec_census(void) {
+    if (!g_on) return;
+    static uint64_t pc[2], ps[2], pk[2], pn[2], pw[2], pu[2], pnot[2][R_N], pf;
+    const uint64_t f = etr_vkn_frame_presents ? etr_vkn_frame_presents() : 0, df = f > pf ? f - pf : 1; pf = f;
+    char b[900]; int o = 0;
+    static const char *const kw[2] = {"pre-pass", "shading"};
+    for (int w = 0; w < 2; w++) {
+        const uint64_t c = atomic_load(&c_calls[w]), s = atomic_load(&c_splits[w]), k = atomic_load(&c_chunks[w]), n = atomic_load(&c_surf[w]), wl = atomic_load(&c_wall_ns[w]), su = atomic_load(&c_sum_ns[w]);
+        const uint64_t ds = s - ps[w];
+        o += snprintf(b + o, sizeof b - (size_t)o, "%s%s: calls %.2f, splits %.2f a frame (chunks %.1f each, %.0f surfaces a split), chunk phase %.2f ms wall for %.2f ms of recording (x%.2f)",
+                      w ? "; " : "", kw[w], (double)(c - pc[w]) / (double)df, (double)ds / (double)df, ds ? (double)(k - pk[w]) / (double)ds : 0.0, ds ? (double)(n - pn[w]) / (double)ds : 0.0,
+                      ds ? (double)(wl - pw[w]) / (double)ds / 1e6 : 0.0, ds ? (double)(su - pu[w]) / (double)ds / 1e6 : 0.0, wl > pw[w] ? (double)(su - pu[w]) / (double)(wl - pw[w]) : 0.0);
+        int first = 1;
+        for (int r = 0; r < R_N; r++) { const uint64_t v = atomic_load(&c_not[w][r]); if (v - pnot[w][r]) { o += snprintf(b + o, sizeof b - (size_t)o, "%s%s %llu", first ? ", not split: " : ", ", k_why[r], (unsigned long long)(v - pnot[w][r])); first = 0; } pnot[w][r] = v; }
+        pc[w] = c; ps[w] = s; pk[w] = k; pn[w] = n; pw[w] = wl; pu[w] = su;
+    }
+    const uint64_t lost = atomic_load(&c_lost);
+    LOG("%s[vkn] parrec/10s [P3]: %s; recordings lost %llu", lost ? RED : "", b, (unsigned long long)lost);
+}
+#endif
