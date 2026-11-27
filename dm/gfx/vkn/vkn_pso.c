@@ -5,6 +5,7 @@
 #include "vkn.h"
 #include "vkn_pso.h"
 #include "vkn_drvw.h"   // [4.3 27.11] DM_GFX_PIPE_SERIAL lock, DM_GFX_NOOUT_MASK (route B: hle_etr_vkn_drv.c; weak)
+#include "vkn_smod.h"   // [1.3 27.11] tokens of dropped modules -> real ones for the build (weak)
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -311,7 +312,17 @@ static VkPipelineCache cache(VkDevice dev) {
     pthread_mutex_unlock(&g_cache_mu);
     return c;
 }
+static VkPipeline build_real(const vkn_pso_key *k, const vkn_pso_src *src, uint64_t *ns);
+// [1.3 27.11] the modules a token stands for (vkn_smod.h: a program's dropped module is made again from the pack), pinned while it builds
 static VkPipeline build(const vkn_pso_key *k, const vkn_pso_src *src, uint64_t *ns) {
+    if (!vkn_smod_acquire || !src) return build_real(k, src, ns);
+    vkn_pso_src r = *src;
+    if (vkn_smod_acquire(src->mod, r.mod, 5)) { if (ns) *ns = 0; return VK_NULL_HANDLE; }
+    const VkPipeline p = build_real(k, &r, ns);
+    vkn_smod_release(src->mod, 5);
+    return p;
+}
+static VkPipeline build_real(const vkn_pso_key *k, const vkn_pso_src *src, uint64_t *ns) {
     const vkn_dev *d = vkn_device();
     if (!d) return VK_NULL_HANDLE;
     vkn_pso_ci ci;

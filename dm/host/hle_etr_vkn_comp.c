@@ -42,6 +42,7 @@
 #include "../gfx/nvn/nvn_obj.h"
 #include "../gfx/vkn/vkn.h"
 #include "../gfx/vkn/vkn_heap.h"
+#include "../gfx/vkn/vkn_smod.h"   // [1.3 27.11] DM_VK_NATIVE_SPV_KEEP (weak)
 #include "../gfx/vkn/vkn_pool.h"
 #include "../gfx/vkn/vkn_sync.h"
 #include "../gfx/vkn/vkn_mprof.h"   // [2.8]
@@ -124,6 +125,7 @@ static _Atomic uint64_t c_progs, c_queued, c_qlost, c_notcs, c_ready, c_failed[W
 enum { CS_RW_N = 10 };   // [pic29] modules by rewrite bit (etr_vkn_spv_compute_key's applied); [wide ballot 26.11] bit 3 wide, bit 9 workgroup = warp
 static _Atomic uint64_t c_cs_rw[CS_RW_N];
 uint64_t etr_vkn_comp_rw_stat(int bit) { return bit >= 0 && bit < CS_RW_N ? atomic_load(&c_cs_rw[bit]) : atomic_load(&c_spv_rw); }
+static _Atomic uint64_t c_mod_drop;   // [1.3 27.11] modules destroyed once their pipelines were made (DM_VK_NATIVE_SPV_KEEP=0)
 static _Atomic uint64_t c_wv_twins, c_wv_twin_fail;   // [wide ballot 26.11] twins built / refused (DM_VK_NATIVE_WIDEBALLOT=2)
 static _Atomic uint64_t c_fit, c_fit_progs, c_parked, c_unparked;   // [2.13] pool arrays fitted to the heap (and programs) / parked for the heaps, built again
 static int g_poolfit = 1;   // [2.13] DM_VK_NATIVE_POOLFIT
@@ -398,6 +400,11 @@ static int build(etr_comp *e, uint8_t *bytes, size_t len) {
         ci.stage.module = e->mod2;
         if (vkn_drvw_ccp(d->dev, VK_NULL_HANDLE, 1, &ci, NULL, &e->pipe2) || !e->pipe2) { e->pipe2 = VK_NULL_HANDLE; atomic_fetch_add_explicit(&c_wv_twin_fail, 1, RLX); }
         else atomic_fetch_add_explicit(&c_wv_twins, 1, RLX);
+    }
+    if (vkn_smod_keep && vkn_smod_keep() != 1) {   // [1.3 27.11] its pipelines are made: the module (the SPIR-V a driver keeps in it) goes
+        vkn_module_destroy(e->mod); e->mod = VK_NULL_HANDLE;
+        if (e->mod2) { vkn_module_destroy(e->mod2); e->mod2 = VK_NULL_HANDLE; }
+        atomic_fetch_add_explicit(&c_mod_drop, 1, RLX);
     }
     for (int i = 0; i < e->nb; i++) if (e->b[i].source == S_TEX_UBO || e->b[i].source == S_IMG_UBO) { placeholder(); break; }
     return 0;
@@ -1157,14 +1164,15 @@ void etr_vkn_comp_census(void) {
     LOG("[vkn] comp programs: one-stage programs %llu, bundles queued %llu (lost %llu): compute ready %llu, not compute %llu, failed %llu (missing %llu, bad %llu, source %llu, "
         "pools %llu, SPIR-V %llu, module %llu, layout %llu, pipeline %llu, no device %llu); [2.13] pool arrays fitted to the heap %llu in %llu programs (DM_VK_NATIVE_POOLFIT=%d), "
         "parked before the heaps %llu (built again %llu); pool arrays moved %llu, warp rewrites %llu; build %.0f ms; waits at a dispatch %llu (%.1f ms); "
-        "program map full %llu; subgroup %u, dynamic limits %u / %u",
+        "program map full %llu; subgroup %u, dynamic limits %u / %u; [1.3] modules dropped after their pipelines %llu",
         (unsigned long long)atomic_load(&c_progs), (unsigned long long)atomic_load(&c_queued), (unsigned long long)atomic_load(&c_qlost), (unsigned long long)atomic_load(&c_ready),
         (unsigned long long)atomic_load(&c_notcs), (unsigned long long)fl, (unsigned long long)atomic_load(&c_failed[W_MISSING]), (unsigned long long)atomic_load(&c_failed[W_BADHDR]),
         (unsigned long long)atomic_load(&c_failed[W_SOURCE]) + atomic_load(&c_failed[W_COUNT]), (unsigned long long)atomic_load(&c_failed[W_POOLS]), (unsigned long long)atomic_load(&c_failed[W_SPV]),
         (unsigned long long)atomic_load(&c_failed[W_MODULE]), (unsigned long long)atomic_load(&c_failed[W_LAYOUT]), (unsigned long long)atomic_load(&c_failed[W_PIPE]),
         (unsigned long long)atomic_load(&c_failed[W_NODEV]), (unsigned long long)atomic_load(&c_fit), (unsigned long long)atomic_load(&c_fit_progs), g_poolfit,
         (unsigned long long)atomic_load(&c_parked), (unsigned long long)atomic_load(&c_unparked), (unsigned long long)atomic_load(&c_pool_moved), (unsigned long long)atomic_load(&c_spv_rw), atomic_load(&c_built_ns) / 1e6,
-        (unsigned long long)atomic_load(&c_wait), atomic_load(&c_wait_ns) / 1e6, (unsigned long long)atomic_load(&c_pm_full), g_subgroup, g_dyn_ubo, g_dyn_ssbo);
+        (unsigned long long)atomic_load(&c_wait), atomic_load(&c_wait_ns) / 1e6, (unsigned long long)atomic_load(&c_pm_full), g_subgroup, g_dyn_ubo, g_dyn_ssbo,
+        (unsigned long long)atomic_load(&c_mod_drop));
     {   // [pic29 26.11] the old path's compute chain on our modules: lone-lane > 0 expected on a 64 / 128-lane subgroup (fast29: 0 = raw warp idioms)
         const int cs = etr_vkn_spv_cs_mode ? etr_vkn_spv_cs_mode() : -1;
         const uint64_t lone = atomic_load(&c_cs_rw[0]), w32 = atomic_load(&c_cs_rw[1]), opt = atomic_load(&c_cs_rw[2]);

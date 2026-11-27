@@ -10,6 +10,11 @@
 //   ring      a begin on a slot whose last submit still runs waits for it (counted) - the engine forgot its ring wait;
 //   gate      the event wait of END_FRAME: the flush submits 0..11, the poke with the word unchanged nothing, the word set + poke the
 //             rest; a gate nobody opens is forced after gate_ms by a wait / by the present (red, counted);
+//   gpugate   [pres 27.11] cfg.gpu_gate (DM_VK_NATIVE_PRESENT_NOWAIT=1): the flush submits the head and right after it the tail with its
+//             vkCmdWaitEvents buffer first; the mock GPU holds the tail and everything after it until the host sets the event; the present
+//             returns at once (no CPU wait), its submit queues behind; the poke with the word unchanged sets nothing, with the word set the
+//             event; a waiter on another thread is released by a signal from the main thread (TSan); a gate nobody opens is forced by a
+//             wait after gate_ms; the next begin of the buffer resets the event; the same buffers in the same order as the CPU gate;
 //   prologue  recorded from 5 threads at once while frames are submitted: always first in a submit;
 //   present   the image is TRANSFER_SRC when the presenter sees it, back in its resting layout after the next submit;
 //   passes    resting layouts (every image back in rest after every submit), zero-fill at the first use (in the prologue), lazy begin,
@@ -230,6 +235,60 @@ static void test_gate(void) {
     vkn_mtf_stats_get(&s1); CHECK_EQ(s1.gate_forced - s0.gate_forced, 1);
     CHECK(vkn_mtf_wait(ps, UINT64_MAX));
 }
+// [pres 27.11]
+typedef struct { uint64_t serial; int ok; } gg_wait_arg;
+static void *gg_waiter(void *a) { gg_wait_arg *w = a; w->ok = vkn_mtf_wait(w->serial, UINT64_MAX); return NULL; }
+static void gg_frame(uint32_t slot, volatile uint32_t *word, uint32_t want) {
+    for (int c = 0; c < NCTX; c++) { CHECK(vkn_mtf_wait(g_slot_serial[c][slot], UINT64_MAX)); vkn_rp_rec_begin(g_rec[c], vkn_mtf_begin((uint32_t)c, slot), slot); }
+    vkn_mtf_gate(NCTX - 1, word, VKN_MTF_GATE_EQUAL, want);   // END_FRAME: WaitEvent(event, EQUAL, ++n)
+    for (int c = 0; c < NCTX; c++) { vkn_rp_rec_close(g_rec[c]); vkn_mtf_end((uint32_t)c); g_slot_serial[c][slot] = vkn_mtf_queue((uint32_t)c); }
+}
+static void test_gpu_gate(void) {
+    extern void vkn_mtf_test_set_gpu_gate(int);
+    static volatile uint32_t word = 40;
+    vkn_mtf_test_set_gpu_gate(1);
+    vkn_mtf_stats s0, s1; vkn_mtf_stats_get(&s0);
+    for (int round = 0; round < 4; round++) {
+        const uint32_t slot = (uint32_t)round & 1;
+        gg_frame(slot, &word, word + 1);
+        const int sub0 = mk_submits;
+        vkn_mtf_flush();
+        CHECK_EQ(mk_submits - sub0, 2);   // the head, then the tail (its own fence: the head's syncs are not held by the gate)
+        VkCommandBuffer b[64]; const uint32_t n = vkn_mtf_last_submit(b, 64);
+        CHECK_EQ(n, 2); CHECK(b[1] == vkn_mt_vk_cb_slot(NCTX - 1, slot)); CHECK(b[0] != b[1]);   // [the wait buffer][END_FRAME]
+        CHECK(vkn_mtf_wait(g_slot_serial[NCTX - 2][slot], UINT64_MAX));                            // the head finishes on its own
+        CHECK(!vkn_mtf_done(g_slot_serial[NCTX - 1][slot]));                                      // the GPU waits at the gate
+        const uint64_t t0 = vkn_now_ns();
+        const uint64_t ps = vkn_mtf_present(g_win->img, g_win->d.format, 64, 32, g_win->d.levels, g_win->d.layers, vkn_rp_rest(g_win), NULL, 1);
+        CHECK(vkn_now_ns() - t0 < 5000000ull);                                                    // no wait for the signal (gate_ms = 10)
+        CHECK(ps > g_slot_serial[NCTX - 1][slot]); CHECK(!vkn_mtf_done(ps));                      // queued behind the tail
+        vkn_mtf_poke(); CHECK(!vkn_mtf_done(g_slot_serial[NCTX - 1][slot]));                      // the word unchanged: still closed
+        if (round == 2) {   // a waiter on another thread, the signal from this one
+            gg_wait_arg w = {ps, 0}; pthread_t t; pthread_create(&t, NULL, gg_waiter, &w);
+            struct timespec d = {0, 2000000}; nanosleep(&d, NULL);
+            __atomic_store_n(&word, word + 1, __ATOMIC_RELEASE); vkn_mtf_poke();
+            pthread_join(t, NULL); CHECK(w.ok);
+        } else { __atomic_store_n(&word, word + 1, __ATOMIC_RELEASE); vkn_mtf_poke(); }
+        CHECK(vkn_mtf_wait(ps, UINT64_MAX));
+    }
+    vkn_mtf_stats_get(&s1);
+    CHECK_EQ(s1.gg_gates - s0.gg_gates, 4); CHECK_EQ(s1.gg_open_poke - s0.gg_open_poke, 4); CHECK_EQ(s1.gg_forced - s0.gg_forced, 0);
+    CHECK_EQ(s1.presents_waited - s0.presents_waited, 0); CHECK_EQ(s1.gate_forced - s0.gate_forced, 0); CHECK_EQ(s1.gg_fallback - s0.gg_fallback, 0);
+    CHECK_EQ(s1.submits_by[VKN_MTF_C_POKE] - s0.submits_by[VKN_MTF_C_POKE], 0);              // no submit at the signal any more
+    // opened before the flush: no GPU wait at all (as the CPU gate: submitted at once)
+    gg_frame(0, &word, word); { const int sub0 = mk_submits; vkn_mtf_flush(); CHECK_EQ(mk_submits - sub0, 1); CHECK(in_order()); }
+    CHECK(vkn_mtf_wait(g_slot_serial[NCTX - 1][0], UINT64_MAX));
+    // never opened: a wait forces it after gate_ms (red, counted) - the GPU would wait for ever
+    vkn_mtf_stats_get(&s0);
+    gg_frame(1, &word, word + 1000); vkn_mtf_flush();
+    const uint64_t t0 = vkn_now_ns();
+    CHECK(vkn_mtf_wait(g_slot_serial[NCTX - 1][1], UINT64_MAX));
+    CHECK(vkn_now_ns() - t0 >= 9000000ull);
+    vkn_mtf_stats_get(&s1); CHECK_EQ(s1.gg_forced - s0.gg_forced, 1); CHECK_EQ(s1.fence_timeouts - s0.fence_timeouts, 0);
+    printf("gpugate: GPU-waited gates %llu, closed %.2f ms avg after their submit, max %.2f ms; mock waits behind the gate %llu\n", (unsigned long long)s1.gg_gates,
+           s1.gg_gates ? s1.gg_closed_ns / 1e6 / (double)s1.gg_gates : 0.0, s1.gg_closed_max_ns / 1e6, (unsigned long long)mk_blocked_waits);
+    vkn_mtf_test_set_gpu_gate(0);
+}
 static void test_present(void) {
     const int p0 = atomic_load(&g_presents);
     uint64_t fs; frame(20, 1, &fs);
@@ -404,6 +463,7 @@ int main(void) {
     test_each();
     test_early_ring();
     test_gate();
+    test_gpu_gate();   // [pres 27.11]
     test_present();
     test_prologue();
     test_rules();

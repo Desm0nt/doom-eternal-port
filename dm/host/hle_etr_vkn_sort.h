@@ -49,6 +49,11 @@ typedef struct etr_vkn_pkt {
     etr_vkn_dynv dv;
     uint8_t has_pc, pc[ETR_SORT_PC];                // [3.7] the draw's push constants (VS block 8 at 0, FS block 8 at 16), pushed before the draw
     uint32_t seq;                                   // arrival in its list
+    // [1.4 27.11] the pipeline's vertex layout (hle_etr_vkn_vb1.h). vb1 0: every stream 0..nvb-1 bound at its exact offset (as before 1.4;
+    // a packet made outside the draw path). Else vdecl: the streams the pipeline declares (no other is bound), vfold: those read per vertex
+    // with a stride (vst), vvid: the VS reads VertexIndex / BaseVertex (one draw keeps its exact binding; a merged run folds anyway - its VS
+    // subtracts the record word)
+    uint8_t vb1, vvid; uint16_t vdecl, vfold, vst[ETR_SORT_NVB];
 } etr_vkn_pkt;
 
 // ---- the draw path (hle_etr_vkn_draw.c) ----

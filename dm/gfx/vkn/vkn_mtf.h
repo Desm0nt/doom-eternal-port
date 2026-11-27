@@ -16,7 +16,9 @@
 //   - GATES: a recording that holds the engine's GPU-side event wait (CommandBufferWaitEvent: the GPU front end waits until a CPU job
 //     signals) is not submitted before the condition holds on the CPU (vkn_mtf_gate during the recording; the flush submits the items
 //     before the first gated one and keeps the rest); vkn_mtf_poke (the engine's EventSignal) submits what opened. A gate still closed
-//     after cfg.gate_ms when somebody needs it (a wait, a present, the next flush) is forced open (counted, red);
+//     after cfg.gate_ms when somebody needs it (a wait, a present, the next flush) is forced open (counted, red); [pres 27.11] with
+//     cfg.gpu_gate (DM_VK_NATIVE_PRESENT_NOWAIT=1) a gate still closed at the submit is waited for by the GPU instead (a VkEvent the host
+//     sets on the signal), so the flush and the present never wait for it on the CPU (Switch: the GPU front end waits for the event);
 //   - the PROLOGUE: commands that must run before everything recorded after them (images entering their resting layout, the present
 //     image back to rest): recorded under a lock from any thread (vkn_mtf_prologue), put FIRST into the next submit;
 //   - present (vkn_mtf_present): the image goes rest -> TRANSFER_SRC in a small submit of its own (after everything queued before), the
@@ -42,6 +44,13 @@ typedef struct vkn_mtf_cfg {
                           // no transition submit of ours and no prologue entry back; 0 = the 2.1 way (falls back to it when the presenter lacks the entry)
     int stamps;           // [ovl 27.11] 1 = the frame timeline's GPU stamps: a timestamp before and after every vkQueueSubmit (two pre-recorded
                           // buffers of a ring around the batch; BOTTOM_OF_PIPE both: "everything before has finished"), read by vkn_mtf_stamps_take
+    int gpu_gate;         // [pres 27.11] 1 = a gate still closed when its buffer is submitted is waited for BY THE GPU (Switch: the GPU front end waits
+                          // for the event, the CPU goes on): a pre-recorded buffer of vkCmdWaitEvents (HOST -> ALL_COMMANDS, host writes made
+                          // visible) on a VkEvent of that buffer goes right before it in the same vkQueueSubmit; the host sets the event when the
+                          // condition holds (vkn_mtf_poke = the engine's EventSignal, or any poll: flush, present, waits, done checks), or forced
+                          // after gate_ms (counted, red). Nothing waits on the CPU for the gate: the flush submits the whole list, the present
+                          // goes at once (queue order + the presenter's ALL_COMMANDS barrier keep it after the tail). 0 = the CPU gate (2.1).
+                          // Falls back to the CPU gate without event entry points (counted).
 } vkn_mtf_cfg;
 // After vkn_mt_init. Vulkan objects are made at the first begin with a device. 0 = ok.
 int vkn_mtf_init(const vkn_mtf_cfg *cfg);
@@ -102,11 +111,17 @@ typedef struct vkn_mtf_stats {
     uint64_t submit_lost, submit_other, lost_submits_dropped, lost_presents_dropped; int32_t last_fail, lost;
     // [ovl 27.11] the present's wait for a gated tail (ns, its pump loop), the presenter's own time (ns), stamps skipped (ring busy) / unreadable
     uint64_t present_gate_ns, present_call_ns, stamps_skipped, stamps_lost;
+    // [pres 27.11] GPU-waited gates (cfg.gpu_gate): submitted closed, opened by the host on the signal (poke) / by a poll / forced after gate_ms,
+    // closed time after their submit (sum, max since start), CPU-gate fallbacks (no events / buffer), prologue commands recorded while one was
+    // closed (they run after that tail: before it at gpu_gate 0), presents that waited for a gate on the CPU (any mode)
+    uint64_t gg_gates, gg_open_poke, gg_open_poll, gg_forced, gg_closed_ns, gg_closed_max_ns, gg_fallback, gg_pro_behind, presents_waited;
 } vkn_mtf_stats;
 // [ovl 27.11] The frame timeline (dm/host/hle_etr_vkn_tline.c): events of the queue. SUBMIT under the queue state's mutex (a = the newest item serial it
 // carries, b = buffers | cause << 32, t = CPU ns just before vkQueueSubmit); PRESENT_CALL / PRESENT_DONE around the presenter (a = the present's serial,
 // b = its result), not under the mutex. fn must be cheap and must not call vkn_mtf.
 enum { VKN_MTF_TL_SUBMIT = 1, VKN_MTF_TL_PRESENT_CALL = 2, VKN_MTF_TL_PRESENT_DONE = 3 };
+// [pres 27.11] in SUBMIT's cause (b >> 32) and vkn_mtf_stamp.cause: the submit carries a tail whose event gate the GPU waits for (cfg.gpu_gate)
+enum { VKN_MTF_TL_CAUSE_GPU_TAIL = 0x10000 };
 typedef void (*vkn_mtf_tl_fn)(int ev, uint64_t a, uint64_t b, uint64_t t_ns);
 void vkn_mtf_set_tl(vkn_mtf_tl_fn fn);
 // [ovl 27.11] GPU times of finished submits (cfg.stamps): each one once, oldest first. gpu_* are GPU ns (ticks x timestampPeriod, the GPU's own clock).

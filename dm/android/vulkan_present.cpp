@@ -9,6 +9,7 @@ extern "C" void dm_aperf_present(ANativeWindow*,float);
 #endif
 #include "../gfx/vulkan/nvn_vk.h"
 #include "../gfx/xtrace.h"
+#include "../gfx/vkn/vkn_present_plan.h"   // [ETERNAL route B 1.5 27.11] DM_VK_NATIVE_PRESENT_DIRECT: bars once, copy at 1:1
 #include "gpu_floor.h"   // [gpu-floor] PNH-C01: GPU clock floor while frames run late (port-common gpu-floor)
 #include "../gfx/vulkan/engine/xbg_device_fault.h"   // [device-fault] FN-64 (port-common device-fault)
 #include <android/log.h>
@@ -100,6 +101,12 @@ bool in_flight[2];unsigned flight=0;
 // Diagnostic (marker gfx-present-timing; overlap mode): GPU time of each present's clear and blit, from two timestamps per
 // in-flight frame, read once that frame's fence has signalled; averaged over 300 presents.
 bool present_timing=false;VkQueryPool present_queries=VK_NULL_HANDLE;bool present_stamped[2];double present_tick_ns=1,present_gpu_ns=0;unsigned present_timed=0;
+// [ETERNAL route B 1.5 27.11] DM_VK_NATIVE_PRESENT_DIRECT (1 default; route B's presents only, dm_vk_present_image / _rest): the plan of
+// dm/gfx/vkn/vkn_present_plan.h - the buffer's bars cleared only when that swapchain image does not hold them yet (the image is taken from
+// PRESENT_SRC_KHR, its contents kept), vkCmdCopyImage at 1:1 with the same format instead of the NEAREST blit. Same picture; 0 = as before.
+// The translator's presents (DM_VK_NATIVE=0) never take it. pp_direct: this call (thread-local, set by the route B entries).
+int pp_cfg=-1;vkn_pp_state pp;static thread_local bool pp_direct=false;uint64_t pp_logged=0;
+bool pp_on(){if(pp_cfg<0){const char *e=getenv("DM_VK_NATIVE_PRESENT_DIRECT");pp_cfg=!(e && *e && atoi(e)==0);}return pp_cfg>0;}
 // 游戏线程（调用呈现的线程；同步翻译时也是翻译线程）钉在最高频的核上。Redmi K50 Ultra 上调度器一直把它放在 A710
 // （cpu4–6，MIUI 封顶 2.57 GHz），从不用空着的 X2（cpu7，封顶 2.25 GHz）；钉到 X2 后营地在 3D 比例 0.6 下从 40.2 升到
 // 44.3 fps（同进程 A/B，CPU 17.1 → 14.3 ms）。MIUI 会改线程的可用核掩码，所以按墙钟间隔核对（见下）。
@@ -338,7 +345,7 @@ void destroy_present_semaphores(){for(auto s:finished)if(s)vkDestroySemaphore(de
 // 调用者先等队列空闲；基础WSI销毁仍沿用WaitIdle惯例，不声称提供呈现栅栏保证。
 // Call only after queue idle. Base WSI teardown follows the WaitIdle convention,
 // which is not the explicit presentation-fence guarantee of swapchain_maintenance1.
-void destroy_swap(){destroy_present_semaphores();if(swapchain)vkDestroySwapchainKHR(device,swapchain,nullptr);swapchain=VK_NULL_HANDLE;images.clear();if(surface)vkDestroySurfaceKHR(instance,surface,nullptr);surface=VK_NULL_HANDLE;if(active)ANativeWindow_release(active);active=nullptr;}
+void destroy_swap(){vkn_pp_reset(&pp,0);destroy_present_semaphores();if(swapchain)vkDestroySwapchainKHR(device,swapchain,nullptr);swapchain=VK_NULL_HANDLE;images.clear();if(surface)vkDestroySurfaceKHR(instance,surface,nullptr);surface=VK_NULL_HANDLE;if(active)ANativeWindow_release(active);active=nullptr;}
 void cleanup_initialization(){
     if(queue)vkQueueWaitIdle(queue);
     if(device){if(fence)vkDestroyFence(device,fence,nullptr);if(acquired)vkDestroySemaphore(device,acquired,nullptr);if(command_pool)vkDestroyCommandPool(device,command_pool,nullptr);}
@@ -409,6 +416,7 @@ int create_swap(){pace::reset();   // [ETERNAL nx2a] DM_FRAME_PACING: a new swap
     created_transform=cap.currentTransform;created_surface_extent=cap.currentExtent;
     __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","Swapchain: window=%dx%d extent=%ux%u currentTransform=%u supported=%u selected=%u",ANativeWindow_getWidth(active),ANativeWindow_getHeight(active),extent.width,extent.height,unsigned(cap.currentTransform),unsigned(cap.supportedTransforms),unsigned(ci.preTransform));
     r=vkGetSwapchainImagesKHR(device,swapchain,&n,nullptr);if(r)return r;images.resize(n);r=vkGetSwapchainImagesKHR(device,swapchain,&n,images.data());if(r)return r;images.resize(n);
+    vkn_pp_reset(&pp,n);   // [1.5] new images: nothing known about their bars
     __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","Swapchain images: actual=%u requested=%u (surface min=%u max=%u, DM_SWAP_IMAGES=%s)",n,ci.minImageCount,cap.minImageCount,cap.maxImageCount,getenv("DM_SWAP_IMAGES")?getenv("DM_SWAP_IMAGES"):"unset");
     // 呈现完成信号量按交换链图像分配；重新获取该图像后才能再次发信号。
     // Index present-wait semaphores by acquired image, not by CPU frame/fence.
@@ -609,15 +617,18 @@ int present(void*,void*,VkImage source,VkFormat source_format,uint32_t width,uin
     if(src_rest!=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL){VkImageMemoryBarrier sb{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};sb.srcQueueFamilyIndex=sb.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;sb.image=source;
         sb.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};sb.oldLayout=src_rest;sb.newLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;sb.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT;sb.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_SHADER_READ_BIT;
         vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,0,nullptr,0,nullptr,1,&sb);}
-    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;barrier.image=images[index];barrier.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};barrier.oldLayout=VK_IMAGE_LAYOUT_UNDEFINED;barrier.newLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;barrier.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
+    // [1.5] the plan: the content rectangle (as before), clear or not, copy or blit, the old layout (UNDEFINED, or PRESENT_SRC_KHR to keep the bars)
+    const bool direct=pp_direct && pp_on();   // (a copy only without the RCAS stage: its output is what would be copied)
+    vkn_pp_out pl;{const vkn_pp_in pin{w,h,extent.width,extent.height,uint32_t(direct && !rcas::enabled()?source_format:VK_FORMAT_UNDEFINED),uint32_t(swap_format),direct?1:0};vkn_pp_plan(&pin,&pp,index,&pl);}
+    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;barrier.image=images[index];barrier.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};barrier.oldLayout=pl.from==VKN_PP_FROM_PRESENT?VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:VK_IMAGE_LAYOUT_UNDEFINED;barrier.newLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;barrier.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
     // 换布局须在获取信号量的等待阶段（下面提交的 TRANSFER）之后：源阶段写 TOP_OF_PIPE 时，换布局不等信号量，可能在呈现引擎
     // 读完这张图之前就发生（验证层同步检查：SYNC-HAZARD-WRITE-AFTER-READ）。
     // The layout transition must come after the acquire semaphore's wait stage (TRANSFER, in the submit below). With
     // TOP_OF_PIPE as the source stage it does not wait for the semaphore and can happen before the presentation engine has
     // finished reading the image (synchronization validation: SYNC-HAZARD-WRITE-AFTER-READ).
     vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&barrier);
-    double scale=std::min(double(extent.width)/w,double(extent.height)/h);int dw=std::max(1,int(w*scale)),dh=std::max(1,int(h*scale)),dx=(int(extent.width)-dw)/2,dy=(int(extent.height)-dh)/2;
-    if(dx || dy || dw!=int(extent.width) || dh!=int(extent.height)){   // letterbox bars only where the blit leaves part of the image
+    const int dw=pl.dw,dh=pl.dh,dx=pl.dx,dy=pl.dy;   // (vkn_pp_plan: the same arithmetic as before)
+    if(pl.clear){   // letterbox bars only where the blit leaves part of the image; [1.5] direct: only when this image does not hold them yet
         VkClearColorValue black{};vkCmdClearColorImage(cmd,images[index],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&black,1,&barrier.subresourceRange);
         barrier.oldLayout=barrier.newLayout;barrier.srcAccessMask=barrier.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&barrier);}
     VkImageBlit blit{};blit.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};blit.dstSubresource=blit.srcSubresource;blit.srcOffsets[0]={x,y,0};blit.srcOffsets[1]={x+w,y+h,1};blit.dstOffsets[0]={dx,dy,0};blit.dstOffsets[1]={dx+dw,dy+dh,1};
@@ -628,7 +639,9 @@ int present(void*,void*,VkImage source,VkFormat source_format,uint32_t width,uin
     if(sp.optimalTilingFeatures&VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)filter=VK_FILTER_LINEAR;
 #endif
     const bool sharpened=rcas::record(cmd,f,source,source_format,width,height);
-    vkCmdBlitImage(cmd,sharpened?rcas::image:source,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,images[index],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&blit,filter);
+    if(pl.copy && !sharpened){VkImageCopy cp{};cp.srcSubresource=blit.srcSubresource;cp.dstSubresource=blit.dstSubresource;cp.srcOffset={x,y,0};cp.dstOffset={dx,dy,0};cp.extent={uint32_t(w),uint32_t(h),1};   // [1.5] 1:1, same format: the same texels
+        vkCmdCopyImage(cmd,sharpened?rcas::image:source,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,images[index],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&cp);}
+    else vkCmdBlitImage(cmd,sharpened?rcas::image:source,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,images[index],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&blit,filter);
     // 同队列后续写入必须等源图读取完成；即使下一次图像布局未改变也建立 WAR 执行依赖。
     // Order subsequent same-queue writes after the source read, including reuse without a layout change.
     VkMemoryBarrier source_read{VK_STRUCTURE_TYPE_MEMORY_BARRIER};source_read.srcAccessMask=VK_ACCESS_TRANSFER_READ_BIT;source_read.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
@@ -639,7 +652,14 @@ int present(void*,void*,VkImage source,VkFormat source_format,uint32_t width,uin
         vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,0,nullptr,0,nullptr,1,&sb);}
     if(stamp){vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,present_queries,f*2+1);present_stamped[f]=true;}
     if((r=vkEndCommandBuffer(cmd)))return r;VkPipelineStageFlags stage=VK_PIPELINE_STAGE_TRANSFER_BIT;VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.waitSemaphoreCount=1;submit.pWaitSemaphores=&acq;submit.pWaitDstStageMask=&stage;submit.commandBufferCount=1;submit.pCommandBuffers=&cmd;submit.signalSemaphoreCount=1;submit.pSignalSemaphores=&finished[index];
-    if((r=vkQueueSubmit(queue,1,&submit,done)))return r;in_flight[f]=true;
+    if((r=vkQueueSubmit(queue,1,&submit,done))){vkn_pp_forget(&pp);return r;}in_flight[f]=true;
+    vkn_pp_done(&pp,index,&pl,direct?1:0);   // [1.5] the image goes to PRESENT_SRC_KHR with its bars (whatever the present below returns)
+    if(direct && pp.presents>=pp_logged+600){pp_logged=pp.presents;   // [1.5] census, every 600 route B presents
+        __android_log_print(ANDROID_LOG_INFO,"dm","[dm] [vkn] present [1.5]: game image %dx%d (format %d) -> buffer %ux%u (format %d) at %d,%d %dx%d, scale %.3f%s; window %dx%d (the display scales the buffer); "
+            "since start: presents %llu, copies %llu, blits %llu, bar clears %llu, skipped %llu, refreshes %llu (DM_VK_NATIVE_PRESENT_DIRECT=1)",
+            w,h,int(source_format),extent.width,extent.height,int(swap_format),dx,dy,dw,dh,double(dw)/w,dw==w&&dh==h?" (1:1, no stretch on the GPU)":"",
+            active?ANativeWindow_getWidth(active):0,active?ANativeWindow_getHeight(active):0,(unsigned long long)pp.presents,(unsigned long long)pp.copies,(unsigned long long)pp.blits,
+            (unsigned long long)pp.clears,(unsigned long long)pp.clears_skipped,(unsigned long long)pp.refreshes);}
     // [ETERNAL] the window went away while this frame was recorded: do not queue it to the abandoned surface. Draining the queue
     // completes the blit and its semaphore signal, so the swapchain (with this image still acquired) and its semaphores can be
     // destroyed at the top of the loop, which then waits for a new surface and presents this same source frame there.
@@ -684,11 +704,11 @@ extern "C" PFN_vkVoidFunction dm_vk_instance_proc(const char *name){return insta
 extern "C" const char *dm_vk_shader_directory(void){return shader_path.empty()?nullptr:shader_path.c_str();}   // [ETERNAL route B 1.5] the packs' directory (host/hle_etr_vkn_create.c)
 // [ETERNAL route B 2.1] the presenter for DM_VK_NATIVE=1 (dm/gfx/vkn/vkn_mtf.c): the translator's callback, same contract (source in TRANSFER_SRC_OPTIMAL,
 // its work on the queue; synchronous; takes the queue lock itself)
-extern "C" int dm_vk_present_image(VkImage image,VkFormat format,uint32_t width,uint32_t height,const int32_t crop[4],int32_t interval){rbp::on=true;return present(nullptr,nullptr,image,format,width,height,crop,interval);}
+extern "C" int dm_vk_present_image(VkImage image,VkFormat format,uint32_t width,uint32_t height,const int32_t crop[4],int32_t interval){rbp::on=true;pp_direct=true;const int r=present(nullptr,nullptr,image,format,width,height,crop,interval);pp_direct=false;return r;}
 // [ETERNAL route B 2.13] the same with the source resting in `rest` (DM_VK_NATIVE_PRESENT_REST, dm/gfx/vkn/vkn_mtf.c): the present's command buffer moves it
 // to TRANSFER_SRC and back, its first barrier waits for everything submitted before (ALL_COMMANDS)
 extern "C" int dm_vk_present_image_rest(VkImage image,VkFormat format,uint32_t width,uint32_t height,VkImageLayout rest,const int32_t crop[4],int32_t interval){
-    rbp::on=true;present_src_rest=rest;const int r=present(nullptr,nullptr,image,format,width,height,crop,interval);present_src_rest=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;return r;}
+    rbp::on=true;present_src_rest=rest;pp_direct=true;const int r=present(nullptr,nullptr,image,format,width,height,crop,interval);pp_direct=false;present_src_rest=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;return r;}
 // [ETERNAL route B pace 26.11] the presented times (s) of route B's presents n and n-1 (1-based): 2 = both from the display (actualPresentTime),
 // 1 = both CPU times at vkQueuePresentKHR's return, 0 = not (yet) known. count: presents recorded so far; disp: of them with a display time.
 extern "C" int dm_vk_presented_pair(uint64_t n,double *a,double *b){std::lock_guard<std::mutex> l(render_mutex);*a=*b=0;if(n<2||n>rbp::count||rbp::count-n>=rbp::R-1)return 0;
@@ -733,6 +753,7 @@ extern "C" int dm_android_vk_has_window(){return has_window(nullptr);}
 extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t bytes){
     if(path){std::string dir=path;size_t cut=dir.find_last_of('/');if(FILE *m=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-present-native").c_str(),"rb")){present_native=fgetc(m)!='0';fclose(m);}
         if(FILE *m=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-present-timing").c_str(),"rb")){present_timing=true;fclose(m);}}
+    if(const char *e=getenv("DM_PRESENT_TIMING");e && *e && atoi(e)>0)present_timing=true;   // [1.5 27.11] the same as the marker (a diagnostic, off by default)
     std::lock_guard<std::mutex> render_lock(render_mutex);
     auto fail=[&](const char *what,VkResult r)->int{if(error&&bytes)snprintf(error,bytes,"%s: VkResult %d",what,int(r));if(!ready)cleanup_initialization();return int(r?r:VK_ERROR_INITIALIZATION_FAILED);};
     if(ready||!path||!*path)return fail("Initialization requires an external shader directory and an uninitialized renderer",VK_ERROR_INITIALIZATION_FAILED);

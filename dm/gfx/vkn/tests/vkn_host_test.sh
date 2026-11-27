@@ -25,9 +25,10 @@ SRC_MT="dm/gfx/vkn/tests/vkn_mt_test.c dm/gfx/vkn/vkn_mt.c dm/gfx/vkn/vkn_core.c
 SRC_HEAP="dm/gfx/vkn/tests/vkn_heap_test.c dm/gfx/vkn/vkn_heap.c dm/gfx/vkn/vkn_core.c"   # [1.5]
 SRC_MTF="dm/gfx/vkn/tests/vkn_mtf_test.c dm/gfx/vkn/vkn_mtf.c dm/gfx/vkn/vkn_rpass.c dm/gfx/vkn/vkn_mt.c dm/gfx/vkn/vkn_heap.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_mprof.c dm/gfx/vkn/vkn_mprof_dump.c"   # [2.1 / 2.4]; [2.8] vkn_mprof*.c (vkn_rpass.c calls the profiler)
 SRC_PSO="dm/gfx/vkn/tests/vkn_pso_test.c dm/gfx/vkn/vkn_pso.c dm/gfx/vkn/vkn_core.c"   # [2.2]
+SRC_SMOD="dm/gfx/vkn/tests/vkn_smod_test.c dm/gfx/vkn/vkn_smod.c dm/gfx/vkn/vkn_heap.c dm/gfx/vkn/vkn_core.c"   # [1.3 27.11]
 run() {   # test, name, extra flags, environment
     local t=$1 n=$2 f=$3; shift 3
-    local s="$SRC"; [ $t = vkn_pool_test ] && s="$SRC_POOL"; [ $t = vkn_mt_test ] && s="$SRC_MT"; [ $t = vkn_heap_test ] && s="$SRC_HEAP"; [ $t = vkn_mtf_test ] && s="$SRC_MTF"; [ $t = vkn_rplan_test ] && s="${SRC_MTF/vkn_mtf_test.c/vkn_rplan_test.c}"; [ $t = vkn_pso_test ] && s="$SRC_PSO"
+    local s="$SRC"; [ $t = vkn_pool_test ] && s="$SRC_POOL"; [ $t = vkn_mt_test ] && s="$SRC_MT"; [ $t = vkn_heap_test ] && s="$SRC_HEAP"; [ $t = vkn_mtf_test ] && s="$SRC_MTF"; [ $t = vkn_rplan_test ] && s="${SRC_MTF/vkn_mtf_test.c/vkn_rplan_test.c}"; [ $t = vkn_pso_test ] && s="$SRC_PSO"; [ $t = vkn_smod_test ] && s="$SRC_SMOD"; [ $t = vkn_present_test ] && s="dm/gfx/vkn/tests/vkn_present_test.c"
     if ! gcc $D $f -o $B/${t}_$n $s -lpthread -lm > $B/build_${t}_$n.txt 2>&1; then echo "$t [$n]: BUILD FAILED"; cat $B/build_${t}_$n.txt | head -30; rc=2; return; fi
     grep -i "warning" $B/build_${t}_$n.txt | head -10
     env "$@" $B/${t}_$n > $B/out_${t}_$n.txt 2>&1; local r=$?
@@ -35,7 +36,7 @@ run() {   # test, name, extra flags, environment
     [ $t = vkn_mt_test ] && grep -E "^(race|cost):" $B/out_${t}_$n.txt
     if [ $r -ne 0 ]; then rc=1; grep -E "^FAIL|ERROR|WARNING: ThreadSanitizer|runtime error|MOCK ERROR|mock error" $B/out_${t}_$n.txt | head -20; fi
 }
-for t in vkn_core_test vkn_pool_test vkn_mt_test vkn_heap_test vkn_mtf_test vkn_pso_test vkn_rplan_test; do   # [4.2] vkn_rplan_test: the pass plan on the depth model
+for t in vkn_core_test vkn_pool_test vkn_mt_test vkn_heap_test vkn_mtf_test vkn_pso_test vkn_rplan_test vkn_smod_test vkn_present_test; do   # [4.2] vkn_rplan_test: the pass plan on the depth model; [1.5 27.11]
     run $t plain "-O1"
     run $t asan "-O1 -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined -DVKN_MT_NO_COST" ASAN_OPTIONS=detect_leaks=0
     run $t tsan "-O1 -fsanitize=thread -DVKN_MT_NO_COST" TSAN_OPTIONS=halt_on_error=1

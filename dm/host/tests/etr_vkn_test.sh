@@ -17,11 +17,12 @@ cp "$WT"/dm/gfx/vulkan/engine/xbg_shader_key.c "$WT"/dm/gfx/vulkan/engine/xbg_pi
 mkdir -p $B/src/dm/gfx/tex $B/src/dm/third_party; cp "$WT"/dm/gfx/tex/nvn_deswizzle.[ch] "$WT"/dm/gfx/tex/nvn_bcdec.[ch] $B/src/dm/gfx/tex/; cp -r "$WT/dm/third_party/bcdec" $B/src/dm/third_party/   # [2.12]
 cp "$WT"/dm/gfx/vulkan/engine/xbg_deswizzle_spv.h "$WT"/dm/gfx/vulkan/engine/xbg_deswizzle_math.h $B/src/dm/gfx/vulkan/engine/   # [2.12] the GPU de-swizzle shader
 cd $B/src
-COMMON="dm/host/hle_etr_vkn.c dm/host/hle_etr_vkn_stack.c dm/host/hle_etr_vkn_cmd.c dm/host/hle_etr_vkn_pool.c dm/host/hle_etr_vkn_tex.c dm/host/hle_etr_vkn_create.c dm/host/hle_etr_vkn_frame.c dm/host/hle_etr_vkn_pass.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_mt.c dm/gfx/vkn/vkn_mtf.c dm/gfx/vkn/vkn_rpass.c dm/gfx/vkn/vkn_pool.c dm/gfx/vkn/vkn_heap.c dm/gfx/nvn/nvn_tex.c dm/gfx/vulkan/engine/xbg_shader_key.c dm/host/hle_etr_vkn_state.c dm/gfx/vkn/vkn_pso.c"   # [2.2] _state.c, vkn_pso.c
+COMMON="dm/host/hle_etr_vkn.c dm/host/hle_etr_vkn_stack.c dm/host/hle_etr_vkn_cmd.c dm/host/hle_etr_vkn_pool.c dm/host/hle_etr_vkn_tex.c dm/host/hle_etr_vkn_create.c dm/host/hle_etr_vkn_frame.c dm/host/hle_etr_vkn_pass.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_mt.c dm/gfx/vkn/vkn_mtf.c dm/gfx/vkn/vkn_rpass.c dm/gfx/vkn/vkn_pool.c dm/gfx/vkn/vkn_heap.c dm/gfx/nvn/nvn_tex.c dm/gfx/vulkan/engine/xbg_shader_key.c dm/host/hle_etr_vkn_state.c dm/gfx/vkn/vkn_pso.c dm/gfx/vkn/vkn_smod.c"   # [2.2] _state.c, vkn_pso.c; [1.3 27.11] vkn_smod.c
 D="-std=gnu11 -D_GNU_SOURCE -DDM_GAME_DOOM=1 -DDM_GAME_ETERNAL=1 -DDM_VKN_CORE=1 -g -O1 -Wall -Wextra -Wno-unused-parameter -I$B/inc -Idm/android/compat/include -Idm/host -Idm/gfx/nvn/include"
 COMMON="$COMMON dm/host/hle_etr_vkn_rec_ops.c dm/host/hle_etr_vkn_comp.c dm/gfx/vkn/vkn_sync.c"   # [2.5] hle_etr_vkn.c calls package 2.5
 COMMON="$COMMON dm/host/hle_etr_vkn_prof.c dm/gfx/vkn/vkn_mprof.c dm/gfx/vkn/vkn_mprof_dump.c dm/gfx/vkn/vkn_pool_st.c"   # [2.8 / 2.10 / 2.11] the profiler, the dump, the second-buffer pool test
 COMMON="$COMMON dm/host/hle_etr_vkn_draw.c"   # [2.3] hle_etr_vkn.c calls package 2.3
+COMMON="$COMMON dm/host/hle_etr_vkn_vb1.c"   # [1.4 27.11] vertex streams once per buffer (the draws call it)
 COMMON="$COMMON dm/host/hle_etr_vkn_vis.c dm/gfx/vkn/vkn_vis.c"   # [2.6] hle_etr_vkn.c calls package 2.6
 COMMON="$COMMON dm/host/hle_etr_vkn_texfill.c dm/gfx/tex/nvn_deswizzle.c dm/gfx/tex/nvn_bcdec.c"   # [2.12] hle_etr_vkn_tex.c calls the fill
 COMMON="$COMMON dm/gfx/vkn/vkn_astc.c"   # [2.12b] vkn_astc_sanitize (all-zero ASTC blocks)
@@ -40,6 +41,7 @@ COMMON="$COMMON dm/host/hle_etr_vkn_merge.c dm/host/hle_etr_vkn_mrg_spv.c"   # [
 COMMON="$COMMON dm/host/hle_etr_vkn_tricull.c"   # [3.15 26.11] the pre-pass without the culling geometry stage
 COMMON="$COMMON dm/host/hle_etr_vkn_nonvn.c"   # [3.4] the path without NVN (hle_etr_vkn.c boots / installs it at =1)
 COMMON="$COMMON dm/host/hle_etr_vkn_shcache.c"   # [4.6 27.11] the shadow cache (hle_etr_vkn.c installs it at =1; the draws hand it the atlas draws)
+COMMON="$COMMON dm/host/hle_etr_vkn_direct.c"   # [1.1 27.11] NVN calls straight into our driver (hle_etr_vkn.c boots it, the state hooks ask it)
 rc=0
 for t in etr_vkn_test etr_vkn_pool_test etr_vkn_tex_test etr_vkn_frame_test etr_vkn_state_test etr_vkn_prof_test etr_vkn_draw_test etr_vkn_texfill_test etr_vkn_drawfast_test; do   # [2.8] etr_vkn_prof_test, [2.3] etr_vkn_draw_test, [2.12] etr_vkn_texfill_test; [3.14] etr_vkn_drawfast_test (plain, ASan, TSan)
 for v in plain asan tsan; do
@@ -98,6 +100,17 @@ for v in plain asan tsan; do
     ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^first launch" $B/out_${t}_$v.txt
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|missing|runtime error|ERROR|ThreadSanitizer|first:|second:|v1:|v2:" $B/out_${t}_$v.txt | head -30; }
+done
+# [1.3 27.11] etr_vkn_spvkeep_test.c: SPIR-V not kept after the build (DM_VK_NATIVE_SPV_KEEP 1 / 0 / 0 with budget 0 / 2, the draw test's
+# cases at budget 0, the warm-up's second launch making its modules again on its threads) on the draw test's stack. Plain, ASan and TSan.
+t=etr_vkn_spvkeep_test
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $COMMON -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^pipelines " $B/out_${t}_$v.txt
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|missing|runtime error|ERROR|ThreadSanitizer|k1:|k0:|k2:|wfirst:|wsecond:" $B/out_${t}_$v.txt | head -30; }
 done
 # [3.2 26.11] etr_vkn_shlib_unit_test.c: hle_etr_vkn_shlib.c alone (checks, cache, eviction, spv-override, off modes, 4 threads). The
 # comparison against the translator's loader over the whole pack is dm/host/tests/etr_vkn_shlib_test.sh (needs the pack; minutes).
@@ -307,6 +320,16 @@ for v in plain asan tsan; do
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
 done
+# [1.4 27.11] etr_vkn_vb1_test.c: the planner of hle_etr_vkn_vb1.c alone (cases by hand + a random walk checked against the exact binding).
+t=etr_vkn_vb1_test
+for v in plain asan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_vb1.c > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    ASAN_OPTIONS=detect_leaks=0 $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^walk:" $B/out_${t}_$v.txt
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR" $B/out_${t}_$v.txt | head -30; }
+done
 # [3.6б 27.11] etr_vkn_mrg_spv_test.c: the merge's SPIR-V rewrite (hle_etr_vkn_mrg_spv.c) on package 3.7's synthetic module and on the whole pack
 # (pc16 first, then the plan a program would get), spirv-val on every 5th pair; "chain": the pack through the graphics chain first.
 t=etr_vkn_mrg_spv_test
@@ -418,6 +441,34 @@ for v in plain asan tsan; do
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^(encoder self-test|GPU decoder vs)" $B/out_${t}_$v.txt
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|mock error|ThreadSanitizer|missing" $B/out_${t}_$v.txt | head -30; }
 done
+done
+# [1.1 27.11] etr_vkn_direct_test.c: DM_VK_NATIVE_DIRECT against the REAL HLE (hle_nvn.c: nvn_lookup, the host-stack registry) and the
+# real entry table: what the game's GetProcAddress gives, threads on their own host stack with a driver-deep call; runs off / count.
+t=etr_vkn_direct_test
+DR="dm/host/hle_etr_vkn.c dm/host/hle_etr_vkn_direct.c dm/host/hle_etr_vkn_stack.c dm/gfx/nvn/nvn_tex.c dm/gfx/tex/nvn_deswizzle.c"
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    [ -f $B/hle_nvn_$v.o ] || gcc $D $f -w -c dm/gfx/nvn/hle_nvn.c -o $B/hle_nvn_$v.o > $B/build_hle_nvn_$v.txt 2>&1
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $DR $B/hle_nvn_$v.o -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    for a in "" off count; do
+        ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v $a > $B/out_${t}_$v$a.txt 2>$B/err_${t}_$v$a.txt; r=$?
+        echo "$t [$v $a]: $(tail -1 $B/out_${t}_$v$a.txt) (exit $r)"
+        [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v$a.txt $B/err_${t}_$v$a.txt | head -30; }
+    done
+    [ $v = plain ] && grep -E "^thread" $B/out_${t}_plain.txt
+done
+# [2.1 27.11] etr_vkn_wrap_test.c: the C twins of the five draw wrappers (hle_etr_vkn_wrap.c) against the game's own code: the fixtures of
+# etr_vkn_wrap_ref.py (unicorn on main.raw; regenerate: python dm/host/tests/etr_vkn_wrap_ref.py <main.raw> dm/host/tests/etr_vkn_wrap_fix.inc 24).
+t=etr_vkn_wrap_test
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_wrap.c -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>$B/err_${t}_$v.txt; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"
+    [ $v = plain ] && grep -E "^(table|fused|verify|np0|threads)" $B/out_${t}_plain.txt
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt $B/err_${t}_$v.txt | head -30; }
 done
 echo "etr_vkn_test rc $rc"
 exit $rc

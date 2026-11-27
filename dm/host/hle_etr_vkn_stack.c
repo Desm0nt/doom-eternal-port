@@ -22,6 +22,7 @@
 #include "hle_etr_vkn_stack.h"
 
 void *nvn_bigstack_top(uintptr_t sp);   // gfx/nvn/hle_nvn.c (DM_GAME_ETERNAL): top of this thread's 1 MiB host stack, NULL = on it already
+int nvn_bigstack_on(uintptr_t sp) __attribute__((weak));   // [1.1 27.11] gfx/nvn/hle_nvn.c: 1 = sp is on this thread's host stack (own or made)
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 
 static __thread uint64_t t_caller;
@@ -133,6 +134,8 @@ static uint64_t os_tramp(uint64_t (*fn)(void *), void *ctx) { return fn(ctx); }
 static uint64_t (*g_os)(uint64_t (*)(void *), void *);
 uint64_t etr_vkn_on_stack(uint64_t (*fn)(void *ctx), void *ctx) {
     __atomic_add_fetch(&g_hs[2], 1, __ATOMIC_RELAXED);
+    // [1.1 27.11] on this thread's host stack already (DM_VK_NATIVE_DIRECT=1: every guest thread is): a plain call, no veneer
+    if (nvn_bigstack_on && nvn_bigstack_on((uintptr_t)__builtin_frame_address(0))) { __atomic_add_fetch(&g_hs[1], 1, __ATOMIC_RELAXED); return fn(ctx); }
     uint64_t (*s)(uint64_t (*)(void *), void *) = __atomic_load_n(&g_os, __ATOMIC_ACQUIRE);
     if (!s) {   // made once (first caller: the mode-2 boot self-test, single-threaded)
         s = (uint64_t (*)(uint64_t (*)(void *), void *))etr_vkn_stack_stub((void *)os_tramp);
@@ -156,6 +159,7 @@ int etr_vkn_stack_selftest(void) {
     uint64_t s1[3]; etr_vkn_stack_stats(s1);
     const uint64_t lo = top - (1u << 20);
     const int ok = top && fa > lo && fa <= top && outer > lo && outer <= top && inner > lo && inner <= top && s1[0] - s0[0] == 2 && s1[1] - s0[1] == 1;
+    for (int k = 0; k < 3; k++) __atomic_sub_fetch(&g_hs[k], s1[k] - s0[k], __ATOMIC_RELAXED);   // [1.1 27.11] the census counts the game's calls only
     LOG("%s[vkn] host stack self-test: %s (1 MiB stack ..%#llx: call frame %#llx, nested %#llx inside %#llx; switches %llu, in place %llu)", ok ? "" : RED,
         ok ? "ok" : "FAILED - our entries would run on the guest stack", (unsigned long long)top, (unsigned long long)fa, (unsigned long long)inner,
         (unsigned long long)outer, (unsigned long long)(s1[0] - s0[0]), (unsigned long long)(s1[1] - s0[1]));

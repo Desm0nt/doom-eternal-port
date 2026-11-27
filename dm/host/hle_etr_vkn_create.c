@@ -24,6 +24,7 @@
 #include "../gfx/nvn/nvn_obj.h"
 #include "../gfx/vkn/vkn.h"
 #include "../gfx/vkn/vkn_heap.h"
+#include "../gfx/vkn/vkn_smod.h"   // [1.3 27.11] DM_VK_NATIVE_SPV_KEEP, the live bytes of every module (weak)
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_tex.h"
 #include "hle_etr_vkn_shlib.h"   // [3.2]
@@ -138,8 +139,9 @@ static void w_sreg(const void *sp, int id, const void *s) {
 
 // ---------------------------------------------------------------- shader modules
 static _Atomic uint64_t c_prog, c_stages, c_keys, c_key_bad, c_mod_missing, c_mod_badhdr, c_mod_over, c_mod_fail, c_mod_ok, c_mod_bytes_read, c_queue_lost, c_mod_ns;
+static _Atomic uint64_t c_mod_keyonly;   // [1.3 27.11] DM_VK_NATIVE_SPV_KEEP=0: the key's facts only, no module (the draws build from hle_etr_vkn_draw.c's)
 enum { SK_BITS = 15, SK_N = 1 << SK_BITS, SQ_N = 4096 };
-typedef struct { uint64_t key; VkShaderModule m; uint32_t words; uint8_t stage, state; uint16_t inputs; } skey;   // state 0 queued, 1 module, 2 read only (cap), 3 missing, 4 bad; inputs: [2.2] input locations (vertex stage)
+typedef struct { uint64_t key; VkShaderModule m; uint32_t words; uint8_t stage, state; uint16_t inputs; } skey;   // state 0 queued, 1 module, 2 read only (cap), 3 missing, 4 bad, 5 key only ([1.3] SPV_KEEP=0); inputs: [2.2] input locations (vertex stage)
 static skey *g_sk; static uint32_t g_nsk; static pthread_mutex_t g_sk_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_sk_cv = PTHREAD_COND_INITIALIZER;
 static uint64_t g_q[SQ_N]; static uint32_t g_qh, g_qt; static uint64_t g_mod_cap = 64ull << 20, g_mod_kept; static int g_missing_logged;
 static uint32_t kh(uint64_t k) { return (uint32_t)((k * 0x9e3779b97f4a7c15ull) >> (64 - SK_BITS)); }
@@ -240,8 +242,13 @@ static void bundle_module(uint64_t key) {
                     for (uint32_t q = 0; q < h.input_count; q++) {   // [2.2] the input locations (u32 each, after the bindings)
                         uint32_t loc; memcpy(&loc, b + sizeof h + (uint64_t)h.binding_count * 32 + 4ull * q, 4); if (loc < 16) inputs |= (uint16_t)(1u << loc);
                     }
-                    pthread_mutex_lock(&g_sk_mu); const int room = g_mod_kept + h.spirv_bytes <= g_mod_cap; if (room) g_mod_kept += h.spirv_bytes; pthread_mutex_unlock(&g_sk_mu);
-                    if (!room) state = 2;
+                    // [1.3 27.11] SPV_KEEP=0: no module here - at =1 every draw builds its pipeline from its program's own modules
+                    // (hle_etr_vkn_draw.c gbuild; this table's are only the fallback of a draw without them, which =1 never has)
+                    const int keyonly = vkn_smod_keep && vkn_smod_keep() != 1;
+                    int room = 0;
+                    if (!keyonly) { pthread_mutex_lock(&g_sk_mu); room = g_mod_kept + h.spirv_bytes <= g_mod_cap; if (room) g_mod_kept += h.spirv_bytes; pthread_mutex_unlock(&g_sk_mu); }
+                    if (keyonly) state = 5;
+                    else if (!room) state = 2;
                     else {
                         uint32_t *w = malloc(h.spirv_bytes);   // (aligned copy)
                         if (w) { memcpy(w, b + off, h.spirv_bytes); m = vkn_module_create(w, words); free(w); }
@@ -253,7 +260,7 @@ static void bundle_module(uint64_t key) {
         }
     }
     free(b);
-    if (state == 1) atomic_fetch_add_explicit(&c_mod_ok, 1, RLX); else if (state == 2) atomic_fetch_add_explicit(&c_mod_over, 1, RLX);
+    if (state == 1) atomic_fetch_add_explicit(&c_mod_ok, 1, RLX); else if (state == 5) atomic_fetch_add_explicit(&c_mod_keyonly, 1, RLX); else if (state == 2) atomic_fetch_add_explicit(&c_mod_over, 1, RLX);
     else if (state == 3) { atomic_fetch_add_explicit(&c_mod_missing, 1, RLX); if (g_missing_logged++ < 8) LOG("[vkn] create: no bundle %016llx.xgs%s (the translator skips its draws too)", (unsigned long long)key, dir ? "" : " (no pack directory)"); }
     pthread_mutex_lock(&g_sk_mu);
     skey *e = sk_find(key | 1, 0);
@@ -294,9 +301,25 @@ static int w_swait(const void *s, uint64_t timeout) {
 }
 
 // ---------------------------------------------------------------- census / install
+uint64_t etr_vkn_draw_stat(const char *name) __attribute__((weak));
 void etr_vkn_create_census(void) {
     if (!g_on) return;
     static uint64_t last; vkn_heap_stats s; vkn_heap_stats_get(&s);
+    vkn_smod_stats ms; memset(&ms, 0, sizeof ms); if (vkn_smod_stats_get) vkn_smod_stats_get(&ms); else ms.live_bytes = s.module_bytes;   // [1.3 27.11]
+    {   // [1.3 27.11] the shader-module store: what is alive, the program modules it dropped and made again
+        static uint64_t mlast; const uint64_t mk = ms.live * 3 + ms.live_bytes + ms.held * 5 + ms.regens * 7 + ms.dropped * 11 + ms.refills * 13 + ms.regen_fail * 17;
+        if (vkn_smod_stats_get && mk != mlast) {
+            mlast = mk;
+            LOG("[vkn] spir-v (1.3): DM_VK_NATIVE_SPV_KEEP=%d, budget %.0f MB: live modules %llu, %.1f MB (peak %.1f MB; made %.1f MB); program tokens %llu, "
+                "held %llu (%.1f MB), dropped %llu (%.1f MB); made again from the pack: regens %llu (%.1f ms, max %.2f ms, failed %llu, another shape %llu), "
+                "modules %llu, hash differs %llu, checked (=2) %llu; registry full %llu",
+                ms.keep, ms.budget / 1048576.0, (unsigned long long)ms.live, ms.live_bytes / 1048576.0, ms.peak_bytes / 1048576.0, s.module_bytes / 1048576.0,
+                (unsigned long long)ms.tokens, (unsigned long long)ms.held, ms.held_bytes / 1048576.0, (unsigned long long)ms.dropped, ms.dropped_bytes / 1048576.0,
+                (unsigned long long)ms.regens, ms.regen_ns / 1e6, ms.regen_max_ns / 1e6, (unsigned long long)ms.regen_fail,
+                (unsigned long long)(etr_vkn_draw_stat ? etr_vkn_draw_stat("rg_odd") : 0), (unsigned long long)ms.refills, (unsigned long long)ms.mismatch,
+                (unsigned long long)ms.verified, (unsigned long long)ms.untracked);
+        }
+    }
     const uint64_t key = atomic_load(&c_samp) * 7 + atomic_load(&c_sreg) * 3 + atomic_load(&c_prog) * 5 + atomic_load(&c_mod_ok) + atomic_load(&c_mod_missing) * 11;
     uint64_t wn = 0; pthread_mutex_lock(&g_ws_mu); for (uint32_t k = 0; k < g_nws; k++) wn += g_ws[k].n; pthread_mutex_unlock(&g_ws_mu);
     if (key + wn * 13 == last) return;
@@ -307,11 +330,11 @@ void etr_vkn_create_census(void) {
         (unsigned long long)atomic_load(&c_samp), (unsigned long long)s.samplers, (unsigned long long)atomic_load(&c_samp_ref), (unsigned long long)atomic_load(&c_samp_mirror),
         (unsigned long long)atomic_load(&c_samp_border), (unsigned long long)atomic_load(&c_samp_reduce), (unsigned long long)atomic_load(&c_samp_aniso), cap, hi,
         (unsigned long long)atomic_load(&c_sreg), (unsigned long long)atomic_load(&c_sreg_unknown), (unsigned long long)atomic_load(&c_sreg_out), (unsigned long long)atomic_load(&c_sreg_nopool));
-    LOG("[vkn] modules: programs %llu (stages %llu, bad control %llu), shader keys %llu (queue lost %llu): modules %llu (live %llu, SPIR-V %.1f MB of the %.0f MB cap), read only (cap) %llu, "
+    LOG("[vkn] modules: programs %llu (stages %llu, bad control %llu), shader keys %llu (queue lost %llu): modules %llu (live %llu, SPIR-V %.1f MB live; this table's cap %.0f MB), key only (SPV_KEEP=0) %llu, read only (cap) %llu, "
         "missing bundle %llu, bad bundle %llu, refused by the driver %llu; bundles read %.1f MB in %.0f ms",
         (unsigned long long)atomic_load(&c_prog), (unsigned long long)atomic_load(&c_stages), (unsigned long long)atomic_load(&c_key_bad), (unsigned long long)atomic_load(&c_keys),
-        (unsigned long long)atomic_load(&c_queue_lost), (unsigned long long)atomic_load(&c_mod_ok), (unsigned long long)s.modules_live, s.module_bytes / 1048576.0, g_mod_cap / 1048576.0,
-        (unsigned long long)atomic_load(&c_mod_over), (unsigned long long)atomic_load(&c_mod_missing), (unsigned long long)atomic_load(&c_mod_badhdr), (unsigned long long)atomic_load(&c_mod_fail),
+        (unsigned long long)atomic_load(&c_queue_lost), (unsigned long long)atomic_load(&c_mod_ok), (unsigned long long)s.modules_live, ms.live_bytes / 1048576.0, g_mod_cap / 1048576.0,
+        (unsigned long long)atomic_load(&c_mod_keyonly), (unsigned long long)atomic_load(&c_mod_over), (unsigned long long)atomic_load(&c_mod_missing), (unsigned long long)atomic_load(&c_mod_badhdr), (unsigned long long)atomic_load(&c_mod_fail),
         atomic_load(&c_mod_bytes_read) / 1048576.0, atomic_load(&c_mod_ns) / 1e6);
     char b[1400]; int o = 0;
     pthread_mutex_lock(&g_ws_mu);

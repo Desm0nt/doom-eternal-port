@@ -35,6 +35,10 @@ typedef struct etr_tl_sum {
     uint64_t frames;
     etr_tl_v period, rec_end, last_cmd, end_first, end_last, qflush, gate, signal, pres_enter, pres_ret, pres_block, pres_call, pres_done;
     etr_tl_v s1_cpu, s1_gb, s1_ge, s2_cpu, s2_gb, s2_ge, gpu_busy, gpu_span, gpu_idle_before, gpu_lat, overlap_next, wait_total;
+    // [pres 27.11] the gated tail (submit 2: a vkQueueSubmit at the signal, or at the flush right after the head with the GPU waiting): GPU idle
+    // before it (ms: CPU gate = its GPU start - the head's GPU end; GPU gate = the signal - the GPU reaching it, within the tail), the signal against
+    // the head's GPU end (ms, < 0 = before the GPU needed it), the tail's submit after the signal (ms, CPU gate only)
+    etr_tl_v tail_idle, sig_vs_gpu, tail_lat;
     int nthreads; struct { char name[16]; etr_tl_v first, last, busy, wait[ETR_TL_W_N]; } th[ETR_TL_TH];
     etr_tl_v ctx_begin[ETR_TL_CTX], ctx_last[ETR_TL_CTX], ctx_end[ETR_TL_CTX];
     double cal_ms;   // the GPU -> CPU offset bound in use (ms, for the log)

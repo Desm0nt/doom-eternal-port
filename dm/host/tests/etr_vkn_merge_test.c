@@ -50,8 +50,8 @@ int etr_vkn_vis_fold_take(int ctx, uint32_t n, VkBuffer *buf, VkDeviceSize *off,
 }
 void etr_vkn_vis_fold_cond(int ctx, uint32_t rec, uint32_t cw, uint64_t src) { (void)ctx; if (rec < 64) { t_fe[rec][0] = cw; t_fe[rec][1] = (uint32_t)src; t_fe[rec][2] = 1; } }
 void etr_vkn_vis_fold_note(int kind, uint32_t n) { (void)kind; (void)n; }
-int etr_vkn_draw_emit_rec(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int first, VkBuffer rb, VkDeviceSize ro) {
-    (void)cb; (void)first; CHECK(rb == FOLD_BUF); if (t_nj < JMAX) t_j[t_nj++] = (jent){ctx, 2, p->count, 1, ro}; t_frec_draws++; return 0;
+int etr_vkn_draw_emit_rec(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int first, VkBuffer rb, VkDeviceSize ro, uint32_t *rw) {
+    (void)cb; (void)first; (void)rw; CHECK(rb == FOLD_BUF); if (t_nj < JMAX) t_j[t_nj++] = (jent){ctx, 2, p->count, 1, ro}; t_frec_draws++; return 0;
 }
 int etr_vkn_draw_emit_run(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *first, const etr_vkn_mx *fx, uint32_t n, VkBuffer cbuf, VkDeviceSize coff, VkBuffer rbuf, VkDeviceSize roff) {
     (void)cb; (void)fx; (void)rbuf;
