@@ -20,6 +20,7 @@
 #pragma GCC optimize("fp-contract=off")
 #endif
 #include "hle.h"
+#include "../gfx/vkn/vkn_drvw.h"   // [4.3 27.11] DM_GFX_PIPE_SERIAL: modules / compute pipelines under the creation lock (hle_etr_vkn_drv.c; weak)
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -286,7 +287,7 @@ static void init_once(void) {
             VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
             ci.stage = (VkPipelineShaderStageCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, m, "main", NULL};
             ci.layout = g_pl;
-            if (vkCreateComputePipelines(d->dev, VK_NULL_HANDLE, 1, &ci, NULL, &g_pipe) != VK_SUCCESS) { g_pipe = VK_NULL_HANDLE; why = "compute pipeline refused"; }
+            if (vkn_drvw_ccp(d->dev, VK_NULL_HANDLE, 1, &ci, NULL, &g_pipe) != VK_SUCCESS) { g_pipe = VK_NULL_HANDLE; why = "compute pipeline refused"; }
         }
         if (m) vkDestroyShaderModule(d->dev, m, NULL);
     }

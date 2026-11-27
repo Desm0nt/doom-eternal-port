@@ -30,6 +30,7 @@
 // pool list starts a new generation, the old pools go through vkn_retire.
 #ifdef DM_GAME_ETERNAL
 #include "hle.h"
+#include "../gfx/vkn/vkn_drvw.h"   // [4.3 27.11] DM_GFX_PIPE_SERIAL: modules / compute pipelines under the creation lock (hle_etr_vkn_drv.c; weak)
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stddef.h>
@@ -392,10 +393,10 @@ static int build(etr_comp *e, uint8_t *bytes, size_t len) {
     if (vkCreatePipelineLayout(d->dev, &pi, NULL, &e->pl)) return fail(e, W_LAYOUT);
     VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = e->pl};
     ci.stage = (VkPipelineShaderStageCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = e->mod, .pName = "main"};
-    if (vkCreateComputePipelines(d->dev, etr_vkn_warm_cache ? etr_vkn_warm_cache() : VK_NULL_HANDLE, 1, &ci, NULL, &e->pipe) || !e->pipe) return fail(e, W_PIPE);   // [3.3 26.11]
+    if (vkn_drvw_ccp(d->dev, etr_vkn_warm_cache ? etr_vkn_warm_cache() : VK_NULL_HANDLE, 1, &ci, NULL, &e->pipe) || !e->pipe) return fail(e, W_PIPE);   // [3.3 26.11]
     if (e->mod2) {   // [wide ballot 26.11] the twin: its failure only costs the comparison
         ci.stage.module = e->mod2;
-        if (vkCreateComputePipelines(d->dev, VK_NULL_HANDLE, 1, &ci, NULL, &e->pipe2) || !e->pipe2) { e->pipe2 = VK_NULL_HANDLE; atomic_fetch_add_explicit(&c_wv_twin_fail, 1, RLX); }
+        if (vkn_drvw_ccp(d->dev, VK_NULL_HANDLE, 1, &ci, NULL, &e->pipe2) || !e->pipe2) { e->pipe2 = VK_NULL_HANDLE; atomic_fetch_add_explicit(&c_wv_twin_fail, 1, RLX); }
         else atomic_fetch_add_explicit(&c_wv_twins, 1, RLX);
     }
     for (int i = 0; i < e->nb; i++) if (e->b[i].source == S_TEX_UBO || e->b[i].source == S_IMG_UBO) { placeholder(); break; }
@@ -791,12 +792,12 @@ static void wv_make(void) {
     VkDescriptorSetLayoutBinding lb[3]; for (uint32_t i = 0; i < 3; i++) lb[i] = (VkDescriptorSetLayoutBinding){i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL};
     const VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 3, .pBindings = lb};
     const VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 8};
-    if (vkCreateShaderModule(d->dev, &mi, NULL, &g_wv_mod) || vkCreateDescriptorSetLayout(d->dev, &li, NULL, &g_wv_dsl)) return;
+    if (vkn_drvw_csm(d->dev, &mi, NULL, &g_wv_mod) || vkCreateDescriptorSetLayout(d->dev, &li, NULL, &g_wv_dsl)) return;
     const VkPipelineLayoutCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &g_wv_dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pr};
     if (vkCreatePipelineLayout(d->dev, &pi, NULL, &g_wv_pl)) return;
     VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = g_wv_pl};
     ci.stage = (VkPipelineShaderStageCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = g_wv_mod, .pName = "main"};
-    if (vkCreateComputePipelines(d->dev, VK_NULL_HANDLE, 1, &ci, NULL, &g_wv_pipe)) g_wv_pipe = VK_NULL_HANDLE;
+    if (vkn_drvw_ccp(d->dev, VK_NULL_HANDLE, 1, &ci, NULL, &g_wv_pipe)) g_wv_pipe = VK_NULL_HANDLE;
 }
 static void wv_free(wv_job *j) {
     for (uint32_t i = 0; i < j->n; i++) { if (j->cp[i].buf) vkn_block_free(&j->cp[i]); if (j->real[i].buf) vkn_block_free(&j->real[i]); if (j->scr[i]) vkn_img_release(j->scr[i]); }
@@ -1121,12 +1122,12 @@ int etr_vkn_comp_selftest(void) {
     const VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &lb};
     const VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 8};
     int failed = 0, tested = 0; char b[600]; int o = 0;
-    if (vkCreateShaderModule(d->dev, &mi, NULL, &m) || vkCreateDescriptorSetLayout(d->dev, &li, NULL, &dsl)) { LOG(RED "[vkn] comp self-test: module / set layout refused"); failed = 1; goto out; }
+    if (vkn_drvw_csm(d->dev, &mi, NULL, &m) || vkCreateDescriptorSetLayout(d->dev, &li, NULL, &dsl)) { LOG(RED "[vkn] comp self-test: module / set layout refused"); failed = 1; goto out; }
     { const VkPipelineLayoutCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pr};
       if (vkCreatePipelineLayout(d->dev, &pi, NULL, &pl)) { LOG(RED "[vkn] comp self-test: pipeline layout refused"); failed = 1; goto out; } }
     { VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = pl};
       ci.stage = (VkPipelineShaderStageCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main"};
-      if (vkCreateComputePipelines(d->dev, VK_NULL_HANDLE, 1, &ci, NULL, &pipe) || !pipe) { LOG(RED "[vkn] comp self-test: pipeline refused"); failed = 1; goto out; } }
+      if (vkn_drvw_ccp(d->dev, VK_NULL_HANDLE, 1, &ci, NULL, &pipe) || !pipe) { LOG(RED "[vkn] comp self-test: pipeline refused"); failed = 1; goto out; } }
     for (int use = 0; use < VKN_PU_N; use++) {
         if (vkn_pool_use_type(use) < 0) continue;
         const char *why = "-"; const int r = selftest_use(use, pipe, pl, dsl, &why);

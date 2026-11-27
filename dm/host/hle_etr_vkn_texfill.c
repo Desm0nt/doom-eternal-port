@@ -72,6 +72,8 @@
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_pool.h"
 #include "hle_etr_vkn_texfill.h"
+#include "hle_etr_vkn_bc.h"   // [4.3 27.11] the GPU BC routes (weak)
+#include "../gfx/vkn/vkn_drvw.h"   // [4.3 27.11] DM_GFX_PIPE_SERIAL: modules / compute pipelines under the creation lock (hle_etr_vkn_drv.c; weak)
 #include "hle_etr_vkn_ghost.h"   // [fast33] the ghost's storage watch (weak)
 int etr_vkn_ghost_tex(int ev, const etr_gw_tex *t, int detail) __attribute__((weak));
 
@@ -168,11 +170,11 @@ static int gpu_ready(void) {
                     else {
                         const VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = G.dp, .descriptorSetCount = 1, .pSetLayouts = &G.dsl};
                         if (vkAllocateDescriptorSets(d->dev, &ai, &G.set) != VK_SUCCESS) why = "descriptor set";
-                        else if (vkCreateShaderModule(d->dev, &mi, NULL, &mod) != VK_SUCCESS) why = "shader module";
+                        else if (vkn_drvw_csm(d->dev, &mi, NULL, &mod) != VK_SUCCESS) why = "shader module";
                         else {
                             const VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = G.pl,
                                 .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = mod, .pName = "main"}};
-                            if (vkCreateComputePipelines(d->dev, VK_NULL_HANDLE, 1, &ci, NULL, &G.pipe) != VK_SUCCESS) { G.pipe = VK_NULL_HANDLE; why = "compute pipeline"; }
+                            if (vkn_drvw_ccp(d->dev, VK_NULL_HANDLE, 1, &ci, NULL, &G.pipe) != VK_SUCCESS) { G.pipe = VK_NULL_HANDLE; why = "compute pipeline"; }
                             vkDestroyShaderModule(d->dev, mod, NULL);
                         }
                     }
@@ -356,6 +358,13 @@ static void rec_fn(VkCommandBuffer cb, void *arg) {
 // ---------------------------------------------------------------- one subresource
 static int fill_one(const etr_tf_tex *t, int kind, unsigned level, unsigned layer) {
     vkn_img *im = t->img;
+    if (t->sub == ETR_TF_SUB_BC && etr_vkn_bc_fill) {   // [4.3 27.11] the GPU BC routes (ASTC 4x4 / RGBA8 by the GPU decoder); -1 = the CPU decodes below
+        uint64_t nb = 0; const int r = etr_vkn_bc_fill(t, level, layer, &nb);
+        if (r >= 0) {
+            if (r > 0) { atomic_fetch_add_explicit(&c_fill[kind >= 0 && kind < ETR_TF_KINDS ? kind : ETR_TF_OTHER], 1, RLX); atomic_fetch_add_explicit(&c_subres, 1, RLX); atomic_fetch_add_explicit(&c_bytes, nb, RLX); }
+            return r;
+        }
+    }
     int nbw = 1, nbh = 1; const int nbpb = nvn_fmt_bpb(t->d.format, &nbw, &nbh);
     tf_geo g; memset(&g, 0, sizeof g);
     g.w = mipd(im->d.w, level); g.h = mipd(im->d.h, level); g.d = im->d.type == VK_IMAGE_TYPE_3D ? mipd(im->d.d, level) : 1;

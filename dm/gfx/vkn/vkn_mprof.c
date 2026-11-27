@@ -8,6 +8,7 @@
 // the bottom); what lies between them (barriers, copies, image clears, waits for the previous context) is "outside".
 #if defined(DM_GAME_DOS2) || defined(DM_VKN_CORE)
 #include "vkn_mprof.h"
+#include "vkn_drvw.h"   // [4.3 27.11] DM_GFX_PIPE_SERIAL: modules / compute pipelines under the creation lock (hle_etr_vkn_drv.c; weak)
 #include "vkn.h"
 #include "vkn_mt.h"
 #include <pthread.h>
@@ -199,7 +200,7 @@ static int canary_make_locked(void) {
     const VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &lb};
     const VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 4};
     const char *w = NULL;
-    if (vkCreateShaderModule(d->dev, &mi, NULL, &g.cmod) != VK_SUCCESS) { g.cmod = VK_NULL_HANDLE; w = "module"; }
+    if (vkn_drvw_csm(d->dev, &mi, NULL, &g.cmod) != VK_SUCCESS) { g.cmod = VK_NULL_HANDLE; w = "module"; }
     else if (vkCreateDescriptorSetLayout(d->dev, &li, NULL, &g.cdsl) != VK_SUCCESS) { g.cdsl = VK_NULL_HANDLE; w = "set layout"; }
     else {
         const VkPipelineLayoutCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &g.cdsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pr};
@@ -208,7 +209,7 @@ static int canary_make_locked(void) {
     if (!w) {
         VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = g.cpl};
         ci.stage = (VkPipelineShaderStageCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = g.cmod, .pName = "main"};
-        if (vkCreateComputePipelines(d->dev, VK_NULL_HANDLE, 1, &ci, NULL, &g.cpipe) != VK_SUCCESS || !g.cpipe) { g.cpipe = VK_NULL_HANDLE; w = "pipeline"; }
+        if (vkn_drvw_ccp(d->dev, VK_NULL_HANDLE, 1, &ci, NULL, &g.cpipe) != VK_SUCCESS || !g.cpipe) { g.cpipe = VK_NULL_HANDLE; w = "pipeline"; }
     }
     if (!w) {
         const VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};

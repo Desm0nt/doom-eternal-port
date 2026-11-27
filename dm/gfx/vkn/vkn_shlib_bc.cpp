@@ -6,7 +6,7 @@
 // that block's, renamed vkn_shlib_bc* (declarations: vkn_bcgpu.h). Pure functions of their arguments over the engine's header-only
 // data / helpers (static inline, so this unit has its own copies) and xbg_texture.c's CPU decoder. Only BC1 / BC1A / BC2 / BC3 / BC7
 // and their sRGB twins (0x41..0x48, 0x4d, 0x4e): the decoder writes RGBA8 for them whatever xbg_bc_8bit_channels / xbg_bc6_e5 say.
-#ifdef DM_GAME_DOS2
+#if defined(DM_GAME_DOS2) || defined(DM_VKN_CORE)   // [ETERNAL 4.3 27.11] lifted: route B links it (dm/android/CMakeLists.txt; the headers: dm/gfx/vulkan/engine from DOS2 wt-vk)
 #include <stdio.h>
 #include <string.h>
 #include <vector>

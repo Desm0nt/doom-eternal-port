@@ -16,6 +16,7 @@
 // A type whose second buffer cannot be bound (memory type bits, alignment) is tested through its own buffer only (said in the note).
 #if defined(DM_GAME_DOS2) || defined(DM_VKN_CORE)
 #include "vkn_pool.h"
+#include "vkn_drvw.h"   // [4.3 27.11] DM_GFX_PIPE_SERIAL: modules / compute pipelines under the creation lock (hle_etr_vkn_drv.c; weak)
 #include <stdio.h>
 #include <string.h>
 
@@ -78,13 +79,13 @@ int vkn_pool_alias_test(VkBuffer own, VkDeviceMemory mem, uint64_t at, uint8_t *
                                                     {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}};
         const VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 3, .pBindings = lb};
         const VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 8};
-        if (vkCreateShaderModule(d->dev, &mi, NULL, &o.mod) != VK_SUCCESS) { o.mod = VK_NULL_HANDLE; w = "shader module refused"; goto out; }
+        if (vkn_drvw_csm(d->dev, &mi, NULL, &o.mod) != VK_SUCCESS) { o.mod = VK_NULL_HANDLE; w = "shader module refused"; goto out; }
         if (vkCreateDescriptorSetLayout(d->dev, &li, NULL, &o.dsl) != VK_SUCCESS) { o.dsl = VK_NULL_HANDLE; w = "set layout refused"; goto out; }
         const VkPipelineLayoutCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &o.dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pr};
         if (vkCreatePipelineLayout(d->dev, &pi, NULL, &o.pl) != VK_SUCCESS) { o.pl = VK_NULL_HANDLE; w = "pipeline layout refused"; goto out; }
         VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = o.pl};
         ci.stage = (VkPipelineShaderStageCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = o.mod, .pName = "main"};
-        if (vkCreateComputePipelines(d->dev, VK_NULL_HANDLE, 1, &ci, NULL, &o.pipe) != VK_SUCCESS || !o.pipe) { o.pipe = VK_NULL_HANDLE; w = "compute pipeline refused"; goto out; }
+        if (vkn_drvw_ccp(d->dev, VK_NULL_HANDLE, 1, &ci, NULL, &o.pipe) != VK_SUCCESS || !o.pipe) { o.pipe = VK_NULL_HANDLE; w = "compute pipeline refused"; goto out; }
         const VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4}};
         const VkDescriptorPoolCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 2, .poolSizeCount = 2, .pPoolSizes = ps};
         if (vkCreateDescriptorPool(d->dev, &dci, NULL, &o.dp) != VK_SUCCESS) { o.dp = VK_NULL_HANDLE; w = "descriptor pool refused"; goto out; }

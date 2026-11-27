@@ -98,7 +98,7 @@ typedef struct mk_obj {
     uint32_t nset; VkDescriptorSetLayout set0, setl[4];           // pipeline layout ([ETERNAL 2.3] setl: sets 0..3)
     mk_rp rp;
     VkRenderPass fb_pass; uint32_t fb_n, fb_w, fb_h, fb_layers; VkImageView fb_view[12];
-    int compute; mk_gp gp; VkShaderModule cs_module; VkPipelineLayout cs_layout;
+    int compute; mk_gp gp; VkShaderModule cs_module; VkPipelineLayout cs_layout; uint32_t cs_spec0;   // [ETERNAL 4.3] cs_spec0: the first specialization word
     int cb_state; uint32_t pool_family;                           // command buffer: 0 initial, 1 recording, 2 executable
     int signaled;                                                 // fence
     // stage 3
@@ -617,7 +617,9 @@ VkResult vkCreateComputePipelines(VkDevice d, VkPipelineCache cache, uint32_t n,
     (void)a; (void)cache; mk_dev_check(d, "vkCreateComputePipelines");
     if (n != 1 || ci->stage.stage != VK_SHADER_STAGE_COMPUTE_BIT) mk_err("vkCreateComputePipelines: bad arguments");
     if (ci->stage.module == MK_BAD_MODULE) { *out = VK_NULL_HANDLE; return VK_ERROR_INITIALIZATION_FAILED; }
-    pthread_mutex_lock(&mk_mu); mk_obj *o; const uint64_t h = mk_new(MK_PIPE, &o); o->compute = 1; o->cs_module = ci->stage.module; o->cs_layout = ci->layout; pthread_mutex_unlock(&mk_mu);
+    pthread_mutex_lock(&mk_mu); mk_obj *o; const uint64_t h = mk_new(MK_PIPE, &o); o->compute = 1; o->cs_module = ci->stage.module; o->cs_layout = ci->layout;
+    { const VkSpecializationInfo *si = ci->stage.pSpecializationInfo; o->cs_spec0 = si && si->dataSize >= 4 && si->pData ? *(const uint32_t *)si->pData : 0; }   // [ETERNAL 4.3]
+    pthread_mutex_unlock(&mk_mu);
     *out = (VkPipeline)(uintptr_t)h; return VK_SUCCESS;
 }
 void vkDestroyPipeline(VkDevice d, VkPipeline p, const VkAllocationCallbacks *a) { (void)a; (void)d; mk_del((uint64_t)(uintptr_t)p, MK_PIPE); }
@@ -1204,6 +1206,7 @@ static void mk_img_copy(const mk_ev *e, int to_image) {   // under mk_mu, at the
 }
 // [ETERNAL 2.12] a compute dispatch the TEST runs on the CPU: the shader module's FNV-1a hash, the bound set, the first 64 push bytes, the grid
 int mk_cs_user(uint64_t code_hash, const mk_obj *set, const uint32_t pc[16], const uint32_t grid[3]) __attribute__((weak));
+static uint32_t mk_cs_spec0 MK_U;   // [ETERNAL 4.3] the dispatching pipeline's first specialization word, while mk_cs_user runs
 static void mk_xfer_exec(const mk_obj *cbo, VkCommandBuffer cb) {   // under mk_mu, at the submit
     uint64_t cpipe = 0, cset = 0; uint32_t pc[4] = {0, 0, 0, 0}, pcx[16] = {0};   // [2.11] the compute state of the replay; [2.12] pcx
     for (uint64_t q = cbo->ev_first; q < mk_seq; q++) {
@@ -1215,7 +1218,7 @@ static void mk_xfer_exec(const mk_obj *cbo, VkCommandBuffer cb) {   // under mk_
             mk_cs_exec(cpipe, cset, pc, e->u);
             if (mk_cs_user) {   // [2.12]
                 const mk_obj *p = mk_find(cpipe, MK_PIPE), *m = p && p->compute ? mk_any(MK_H(p->cs_module)) : NULL, *ds = mk_find(cset, MK_DSET);   // (the module may be destroyed after the pipeline: legal)
-                if (m && ds) mk_cs_user(m->code_hash, ds, pcx, e->u);
+                if (m && ds) { mk_cs_spec0 = p->cs_spec0; mk_cs_user(m->code_hash, ds, pcx, e->u); }
             }
         }
         if (mk_img_on && e->op == MK_E_COPY_BUF_IMG) mk_img_copy(e, 1);   // [2.12]
@@ -1467,7 +1470,8 @@ static void mk_v_setk(mk_obj *cbo, const mk_vstate *st, uint64_t set, uint64_t p
                     kd++;
                     if (d % 64) MK_V("binding %u: dynamic offset %llu not aligned", lb->binding, (unsigned long long)d);
                 }
-                if (w->off + d + w->range > b->size) MK_V("binding %u: offset %llu + dynamic %llu + range %llu beyond the %llu-byte buffer", lb->binding, (unsigned long long)w->off, (unsigned long long)d, (unsigned long long)w->range, (unsigned long long)b->size);
+                // [ETERNAL 4.3] VK_WHOLE_SIZE (vkn_bcgpu.c sets): legal for a plain buffer descriptor, not for a dynamic one
+                if (w->range == VK_WHOLE_SIZE ? (w->off + d > b->size || mk_is_dyn_desc(w->type)) : w->off + d + w->range > b->size) MK_V("binding %u: offset %llu + dynamic %llu + range %llu beyond the %llu-byte buffer", lb->binding, (unsigned long long)w->off, (unsigned long long)d, (unsigned long long)w->range, (unsigned long long)b->size);
             }
         }
     }

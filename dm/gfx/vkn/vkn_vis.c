@@ -4,6 +4,7 @@
 #include "vkn_vis.h"
 #include "vkn.h"
 #include "vkn_mt.h"
+#include "vkn_drvw.h"   // [4.3 27.11] DM_GFX_PIPE_SERIAL lock, the writers' colour-output facts (route B: hle_etr_vkn_drv.c; weak)
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -104,7 +105,11 @@ static int mkbuf(vbuf *o, uint64_t size, VkBufferUsageFlags usage) {
 static VkShaderModule mkmod(const uint32_t *w, size_t n) {
     const vkn_dev *d = vkn_device(); VkShaderModule m = VK_NULL_HANDLE;
     const VkShaderModuleCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = n * 4, .pCode = w};
-    return d && !vkCreateShaderModule(d->dev, &ci, NULL, &m) ? m : VK_NULL_HANDLE;
+    if (!d) return VK_NULL_HANDLE;
+    const int lk = vkn_drvw_lock(); const VkResult r = vkCreateShaderModule(d->dev, &ci, NULL, &m); vkn_drvw_unlock(lk);   // [4.3 27.11]
+    if (r) return VK_NULL_HANDLE;
+    vkn_drvw_note(m, w, n);   // [4.3 27.11] the flag writers have no colour output: their pipelines get mask 0 under DM_GFX_NOOUT_MASK
+    return m;
 }
 static VkDescriptorSetLayout mkdsl(uint32_t n, const VkDescriptorType *t, VkShaderStageFlags st) {
     const vkn_dev *d = vkn_device(); VkDescriptorSetLayoutBinding b[8]; VkDescriptorSetLayout l = VK_NULL_HANDLE;
@@ -122,7 +127,9 @@ static VkPipeline mkcomp(VkShaderModule m, VkPipelineLayout pl) {
     const vkn_dev *d = vkn_device(); VkPipeline p = VK_NULL_HANDLE;
     VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = pl};
     ci.stage = (VkPipelineShaderStageCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main"};
-    return d && m && pl && !vkCreateComputePipelines(d->dev, VK_NULL_HANDLE, 1, &ci, NULL, &p) ? p : VK_NULL_HANDLE;
+    if (!d || !m || !pl) return VK_NULL_HANDLE;
+    const int lk = vkn_drvw_lock(); const VkResult r = vkCreateComputePipelines(d->dev, VK_NULL_HANDLE, 1, &ci, NULL, &p); vkn_drvw_unlock(lk);   // [4.3 27.11]
+    return r ? VK_NULL_HANDLE : p;
 }
 static VkDescriptorSet mkset(VkDescriptorSetLayout l) {
     const vkn_dev *d = vkn_device(); VkDescriptorSet s = VK_NULL_HANDLE;

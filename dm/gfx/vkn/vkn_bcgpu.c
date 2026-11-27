@@ -3,7 +3,7 @@
 // xbg_bc_astc_encode.comp: KB TEX-18), taken through the narrow data doors of vkn_shlib_bc.cpp (moved there from xbg_game.cpp's [DOS2] VK-NATIVE export block); the pipelines,
 // descriptor sets, scratch buffers and submissions are this file's own (the translator's bcgpu / bcastc buffers belong to its recording,
 // which still runs in mode 2). No game addresses, no NVN objects: NVN format / target NUMBERS only.
-#ifdef DM_GAME_DOS2
+#if defined(DM_GAME_DOS2) || defined(DM_VKN_CORE)   // [ETERNAL 4.3 27.11] lifted: route B's GPU BC route (dm/host/hle_etr_vkn_bc.c; vkn_drv_lock: hle_etr_vkn_drv.c)
 #define VKN_BCG_DOOR __attribute__((weak))
 #include "vkn_bcgpu.h"
 #include "vkn_drv.h"   // [stage 5.3 V2] DM_GFX_PIPE_SERIAL: the creation lock (PowerVR)

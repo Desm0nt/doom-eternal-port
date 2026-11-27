@@ -46,6 +46,7 @@
 //      (render pass object, pipeline layout, occlusion counting variant, other); (b) the shadow check of the hooks (above).
 #ifdef DM_GAME_ETERNAL
 #include "hle.h"
+#include "../gfx/vkn/vkn_drvw.h"   // [4.3 27.11] DM_GFX_DEPTH_BIAS_X2 (hle_etr_vkn_drv.c; weak)
 #include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -605,6 +606,7 @@ void etr_vkn_state_note(int what, uint32_t idx, uint64_t cb, uint64_t a1) {
 // ================================================================ DM_VK_NATIVE=1
 static PFN_vkCmdSetStencilCompareMask p_cmp; static PFN_vkCmdSetStencilWriteMask p_wr; static PFN_vkCmdSetStencilReference p_ref;
 static PFN_vkCmdSetDepthBias p_bias; static PFN_vkCmdSetLineWidth p_lw;
+static float bias_k(void) { const float k = vkn_drvw_bias(); if (k != 1.0f && vkn_drv_bias_note) vkn_drv_bias_note(); return k; }   // [4.3 27.11] x2 on PanVK / RADV
 static void dyn_fns(void) {
     if (p_ref) return;
     const vkn_dev *d = vkn_device(); if (!d) return;
@@ -652,7 +654,7 @@ void etr_vkn_state_flush(int i, VkCommandBuffer cb) {
         if ((s->dirty & D_WR) && p_wr) p_wr(cb, face, d->wr[f]);
         if ((s->dirty & D_REF) && p_ref) p_ref(cb, face, d->ref[f]);
     }
-    if ((s->dirty & D_BIAS) && p_bias) p_bias(cb, d->bias[1], d->bias[2], d->bias[0]);   // constant = NVN units, clamp, slope = NVN factor
+    if ((s->dirty & D_BIAS) && p_bias) p_bias(cb, d->bias[1] * bias_k(), d->bias[2], d->bias[0]);   // constant = NVN units, clamp, slope = NVN factor
     if ((s->dirty & D_LW) && p_lw) p_lw(cb, d->lw);
     s->dirty = 0;
 }
@@ -662,6 +664,14 @@ void etr_vkn_state_set_program(int i, const void *prog) { if (i >= 0 && i < CTX_
 // [С4/1 26.11] crash27: a new recording on the same VkCommandBuffer (the ring of 2; package 2.3 sees it by the recording serial): what
 // was bound in the old recording is gone - the pipeline, the dynamic state, the pass identity. The program (BindProgram of this recording,
 // before its first draw) and the dynamic values stay: they are re-emitted.
+// [4.3 27.11] DM_GFX_CLEAR_REBIND (hle_etr_vkn_draw.c etr_vkn_draw_forget_binds, after an in-pass vkCmdClearAttachments): the pipeline and
+// the dynamic state bound in the current recording are forgotten (bound again by the next draw); the pass identity stays
+void etr_vkn_state_forget_bound(int i) {
+    if (i < 0 || i >= CTX_N) return;
+    st_ctx *s = &g_ctx[i];
+    s->bound = VK_NULL_HANDLE; s->bound_cb = VK_NULL_HANDLE; s->dyn_cb = VK_NULL_HANDLE; s->bound_ok = 0;
+    atomic_fetch_add_explicit(&s->cb_gen, 1, RLX);
+}
 void etr_vkn_state_new_recording(int i) {
     if (i < 0 || i >= CTX_N) return;
     st_ctx *s = &g_ctx[i];
@@ -722,7 +732,7 @@ void etr_vkn_state_dyn_emit(VkCommandBuffer cb, const etr_vkn_dynv *v, const etr
         if ((!prev || prev->wr[f] != v->wr[f]) && p_wr) p_wr(cb, face, v->wr[f]);
         if ((!prev || prev->ref[f] != v->ref[f]) && p_ref) p_ref(cb, face, v->ref[f]);
     }
-    if ((!prev || memcmp(v->bias, prev->bias, sizeof v->bias)) && p_bias) p_bias(cb, v->bias[0], v->bias[1], v->bias[2]);
+    if ((!prev || memcmp(v->bias, prev->bias, sizeof v->bias)) && p_bias) p_bias(cb, v->bias[0] * bias_k(), v->bias[1], v->bias[2]);
     if ((!prev || prev->lw != v->lw) && p_lw) p_lw(cb, v->lw);
 }
 // [3.8 26.11] the sort's replay: bind p into cb unless it is the bound one (1 = bound now); after the replay every dynamic state is dirty

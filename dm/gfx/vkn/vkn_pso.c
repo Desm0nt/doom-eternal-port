@@ -4,6 +4,7 @@
 #if defined(DM_GAME_DOS2) || defined(DM_VKN_CORE)
 #include "vkn.h"
 #include "vkn_pso.h"
+#include "vkn_drvw.h"   // [4.3 27.11] DM_GFX_PIPE_SERIAL lock, DM_GFX_NOOUT_MASK (route B: hle_etr_vkn_drv.c; weak)
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -307,12 +308,15 @@ static VkPipeline build(const vkn_pso_key *k, const vkn_pso_src *src, uint64_t *
     vkn_pso_ci ci;
     if (vkn_pso_fill_ci(k, src, d->feat.fillModeNonSolid, &ci)) return VK_NULL_HANDLE;
     if (ci.fixups) atomic_fetch_add(&c_fix, 1);
+    if (vkn_drv_pso_noout) (void)vkn_drv_pso_noout(src->mod[4], k->nrt, ci.att);   // [4.3 27.11] a fragment stage without colour output: masks 0 (Mali)
     const VkPipelineCache pc = cache(d->dev);
     const uint64_t t0 = vkn_now_ns();
     VkPipeline p = VK_NULL_HANDLE;
     const uint64_t fl = atomic_fetch_add(&c_inflight, 1) + 1;   // [3.3 26.11] builds at the same time (the peak: Turnip lost a device with 4)
     for (uint64_t m = atomic_load(&c_inflight_peak); fl > m && !atomic_compare_exchange_weak(&c_inflight_peak, &m, fl);) {}
+    const int lk = vkn_drvw_lock();   // [4.3 27.11] DM_GFX_PIPE_SERIAL (PowerVR)
     if (vkCreateGraphicsPipelines(d->dev, pc, 1, &ci.gp, NULL, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
+    vkn_drvw_unlock(lk);
     atomic_fetch_sub(&c_inflight, 1);
     const uint64_t dt = vkn_now_ns() - t0;
     if (ns) *ns = dt;

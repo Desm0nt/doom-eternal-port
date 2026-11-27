@@ -7,6 +7,7 @@
 #include "vkn.h"
 #include "vkn_mtf.h"
 #include "vkn_mt.h"
+#include "vkn_drvw.h"   // [4.3 27.11] DM_GFX_CLEAR_REBIND after vkCmdClearAttachments (route B: hle_etr_vkn_drv.c; weak)
 #include "vkn_mprof.h"   // [2.8] pass timestamps / MB / draws of the profiler
 #include <pthread.h>
 #include <sched.h>   // [2.12] sched_yield
@@ -436,7 +437,9 @@ static int begin_pass(vkn_rp_rec *r, int clear_only, int grow) {
         if (r->pend[DI] && !r->pfull[DI] && (all & VK_IMAGE_ASPECT_DEPTH_BIT)) { VkClearValue v = r->pv[DI]; ca[nca] = (VkClearAttachment){VK_IMAGE_ASPECT_DEPTH_BIT, 0, v}; cr[nca] = (VkClearRect){r->prect[DI], 0, 1}; nca++; }
         if (r->pend_s && !r->psfull && (all & VK_IMAGE_ASPECT_STENCIL_BIT)) { VkClearValue v; v.depthStencil.depth = 0; v.depthStencil.stencil = r->pstencil; ca[nca] = (VkClearAttachment){VK_IMAGE_ASPECT_STENCIL_BIT, 0, v}; cr[nca] = (VkClearRect){r->psrect, 0, 1}; nca++; }
     }
-    for (uint32_t i = 0; i < nca; i++) if (cr[i].rect.extent.width && cr[i].rect.extent.height) { vkCmdClearAttachments(r->cb, 1, &ca[i], 1, &cr[i]); ST(clears_att, 1); }
+    int cleared = 0;
+    for (uint32_t i = 0; i < nca; i++) if (cr[i].rect.extent.width && cr[i].rect.extent.height) { vkCmdClearAttachments(r->cb, 1, &ca[i], 1, &cr[i]); ST(clears_att, 1); cleared = 1; }
+    if (cleared) vkn_drvw_cleared((int)r->ctx);   // [4.3 27.11]
     ST(clears_folded, folded);
     clear_pending(r);
     info.rp = rp; info.ncolor = r->n; info.samples = (VkSampleCountFlagBits)k.samples; info.w = w; info.h = h;
@@ -506,6 +509,7 @@ void vkn_rp_clear_color(vkn_rp_rec *r, uint32_t idx, const VkClearColorValue *v,
         const VkClearAttachment ca = {VK_IMAGE_ASPECT_COLOR_BIT, idx, {.color = *v}}; const VkClearRect cr = {rect, 0, 1};
         if (g_flush_hook) g_flush_hook(r->ctx);   // [3.8 26.11] (draws before the clear stay before it)
         vkCmdClearAttachments(r->cb, 1, &ca, 1, &cr); ST(clears_att, 1);
+        vkn_drvw_cleared((int)r->ctx);   // [4.3 27.11] DM_GFX_CLEAR_REBIND
         return;
     }
     r->pend[idx] = 1; r->pv[idx].color = *v; r->prect[idx] = rect; r->pfull[idx] = (uint8_t)full;
@@ -525,6 +529,7 @@ void vkn_rp_clear_ds(vkn_rp_rec *r, int depth_on, float depth, int stencil_on, u
         if (g_plan && touch(r, &rect)) { ST(clears_lost, 1); return; }   // [4.2]
         if (g_flush_hook) g_flush_hook(r->ctx);   // [3.8 26.11]
         vkCmdClearAttachments(r->cb, 1, &ca, 1, &cr); ST(clears_att, 1);
+        vkn_drvw_cleared((int)r->ctx);   // [4.3 27.11] DM_GFX_CLEAR_REBIND
         return;
     }
     if (depth_on) { r->pend[DI] = 1; r->pv[DI].depthStencil.depth = depth; r->prect[DI] = rect; r->pfull[DI] = (uint8_t)full; }

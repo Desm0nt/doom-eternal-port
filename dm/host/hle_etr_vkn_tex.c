@@ -65,6 +65,7 @@
 #include "hle_etr_vkn_stack.h"
 #include "hle_etr_vkn_tex.h"
 #include "hle_etr_vkn_texfill.h"   // [2.12] the fill of our images at DM_VK_NATIVE=1
+#include "hle_etr_vkn_bc.h"   // [4.3 27.11] BC on a device without BC: the GPU routes
 #include "hle_etr_vkn_view.h"      // [С4/1 fast28] heap views: 3D for a 3D image, RGBX alpha; the registered view of an id
 #include "hle_etr_vkn_fault.h"     // [С4/1 fast28] DM_VK_NATIVE_FAULTCHECK bit 1: a finalized texture leaves the heap
 #include "hle_etr_vkn_ghost.h"     // [fast33] the ghost's storage watch (weak)
@@ -455,11 +456,14 @@ static int image_desc(const tex_t *t, vkn_img_desc *out, VkFormat *vf, int *subp
     if (depth) u |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT; else if (d->flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) u |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     if (d->flags & NVN_TEXTURE_FLAGS_IMAGE) u |= VK_IMAGE_USAGE_STORAGE_BIT;
     int sub = SUB_NONE;
-    if (!vkn_fmt_image_ok(f, type, u, fl)) {
+    const int bc_hide = etr_vkn_bc_hidden ? etr_vkn_bc_hidden(f) : 0;   // [4.3 27.11] BC the model hides (DM_GFX_SIM_GPU): a substitute, as on a device without BC
+    if (bc_hide || !vkn_fmt_image_ok(f, type, u, fl)) {
         const VkImageUsageFlags base = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : 0);
-        int cls; const VkFormat s = substitute(f, &cls);
+        int cls; VkFormat s = substitute(f, &cls);
+        if (cls == SUB_BC && s != VK_FORMAT_UNDEFINED && etr_vkn_bc_pick)   // [4.3 27.11] the GPU routes (ASTC 4x4 / RGBA8 by the GPU decoder), else the CPU decode's format
+            s = etr_vkn_bc_pick(d, layers, (d->flags & NVN_TEXTURE_FLAGS_IMAGE) != 0, s, NULL);
         if (s != VK_FORMAT_UNDEFINED && vkn_fmt_image_ok(s, type, u, fl)) { f = s; sub = cls; }
-        else if (vkn_fmt_image_ok(f, type, base, fl)) { u = base; sub = SUB_USAGE; }
+        else if (!bc_hide && vkn_fmt_image_ok(f, type, base, fl)) { u = base; sub = SUB_USAGE; }
         else if (s != VK_FORMAT_UNDEFINED && vkn_fmt_image_ok(s, type, base, fl)) { f = s; u = base; sub = cls; }
         else { atomic_fetch_add_explicit(&c_unsup, 1, RLX); return 0; }
     }

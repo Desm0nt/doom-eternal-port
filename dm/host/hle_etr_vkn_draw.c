@@ -2311,5 +2311,15 @@ int etr_vkn_draw_prog_parts(const void *gp, etr_vkn_draw_parts *o) {
     memcpy(o->mod, g->mod, sizeof o->mod); o->layout = g->pl; o->spv_words = g->spv_words;
     return 0;
 }
+// [4.3 27.11] DM_GFX_CLEAR_REBIND (hle_etr_vkn_drv.c, after an in-pass vkCmdClearAttachments of context ctx's recording; its recording
+// thread): what this recording bound is forgotten - sets, streams, the null stream, the index buffer here, the pipeline and the dynamic
+// state in hle_etr_vkn_state.c - so the next draw binds all of it again (stock Qualcomm / AMD / Imagination drivers clobber them)
+void etr_vkn_state_forget_bound(int i) __attribute__((weak));
+void etr_vkn_draw_forget_binds(int ctx) {
+    if (ctx < 0 || ctx >= CTX_N) return;
+    dctx *c = &g_dc[ctx];
+    c->set_pl = VK_NULL_HANDLE; c->set = VK_NULL_HANDLE; c->ndyn = 0; c->heaps = 0; c->vbm = 0; c->null_vb = 0; c->ibb = VK_NULL_HANDLE;
+    if (etr_vkn_state_forget_bound) etr_vkn_state_forget_bound(ctx);
+}
 VkPipelineLayout etr_vkn_draw_writer_layout(const void *gp, VkDescriptorSetLayout wdsl) { return gp ? writer_layout((gprog *)(uintptr_t)gp, wdsl) : VK_NULL_HANDLE; }
 #endif

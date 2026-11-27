@@ -30,7 +30,13 @@
 #define DM_VKN_DRV_H
 #include <stdint.h>
 #include <vulkan/vulkan.h>
+#ifdef DM_GAME_DOS2
 #include "vkn_state.h"
+#endif
+// [ETERNAL 4.3 27.11] route B has no vkn_state / vkn_shader (DOS2 modules): vkn_drv.c stays DOS2-only; its twin for route B is
+// dm/host/hle_etr_vkn_drv.c (the same names below except vkn_drv_noout / vkn_drv_test_facts, which need DOS2's pipeline descriptions;
+// route B's colour-mask rule works on its own pipeline key: hle_etr_vkn_drv.h). The rules and defaults: vkn_policy.h "ETR 4.1" rows
+// DM_GFX_NOOUT_MASK / _PIPE_SERIAL / _CLEAR_REBIND / _DEPTH_BIAS_X2.
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -65,13 +71,17 @@ int vkn_drv_lock(void);
 void vkn_drv_unlock(int took);
 // Colour write mask decision of a graphics pipeline (vkn_state.c pipe_build): 1 = every colour attachment's mask 0 (no fragment stage,
 // or a fragment shader of the library with no colour output and no sample-mask write), 0 = as the key says. Counted.
+#ifdef DM_GAME_DOS2
 int vkn_drv_noout(const vkn_pipe_desc *k, const vkn_pipe_src *src);
+#endif
 // The depth bias constant factor scale of this driver (1 or 2); counted per built pipeline with bias on (vkn_drv_bias_note).
 float vkn_drv_bias_scale(void);
 void vkn_drv_bias_note(void);
 // After a vkCmdClearAttachments recorded inside a pass (recording thread): with DM_GFX_CLEAR_REBIND the draw path forgets what it bound
 // (vkn_draw_raw_begin), so the next draw binds pipeline, set, streams, viewport and scissor again. Counted.
 void vkn_drv_cleared(void);
+// [ETERNAL 4.3] route B: the same after a clear of context `ctx`'s recording (vkn_rpass.c; hle_etr_vkn_drv.c -> the draw path's caches).
+void vkn_drv_cleared_ctx(int ctx);
 // vkn_shader.c layout counters: shaders whose uniform buffers are all static because the family turned dynamic buffers off; bindings
 // the NR-08b rule kept static (not scanned / not read) / made dynamic.
 void vkn_drv_ubo_note(int all_static, uint32_t ro_static, uint32_t ro_dynamic);

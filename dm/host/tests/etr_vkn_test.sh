@@ -342,5 +342,28 @@ for v in plain asan tsan; do
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|mock error|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
 done
 done
+# [4.3 27.11] etr_vkn_drv_test.c: route B's driver corrections (hle_etr_vkn_drv.c) with the 4.1 policy on the mock device; etr_vkn_bc_test.c: BC on
+# a device without BC (hle_etr_vkn_bc.c + vkn_bcgpu.c + its real doors vkn_shlib_bc.cpp), the decoder / encoder dispatches run on the CPU by
+# etr_vkn_bc_emu.cpp (the GLSL through glsl_shim.h). Plain, ASan, TSan.
+cp "$WT"/dm/gfx/vulkan/engine/xbg_bc_*.h "$WT"/dm/gfx/vulkan/engine/xbg_bc_*.glsl "$WT"/dm/gfx/vulkan/engine/xbg_astc_ref_decode.h "$WT"/dm/gfx/vulkan/engine/xbg_texture.[ch] $B/src/dm/gfx/vulkan/engine/
+mkdir -p $B/src/dm/gfx/vulkan/engine/tests; cp "$WT"/dm/gfx/vulkan/engine/tests/glsl_shim.h $B/src/dm/gfx/vulkan/engine/tests/
+X="-std=gnu++20 -fsigned-char -D_GNU_SOURCE -DDM_GAME_DOOM=1 -DDM_GAME_ETERNAL=1 -DDM_VKN_CORE=1 -g -O1 -Wall -Wno-unused-parameter -Wno-unused-function -I$B/inc"
+for t in etr_vkn_drv_test etr_vkn_bc_test; do
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if [ $t = etr_vkn_drv_test ]; then
+        ok=0; gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_drv.c dm/host/hle_etr_vkn_policy.c dm/gfx/vkn/vkn_core.c -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1 && ok=1
+    else
+        ok=0; g++ $X $f -c -o $B/bcemu_$v.o dm/host/tests/etr_vkn_bc_emu.cpp > $B/build_${t}_$v.txt 2>&1 && g++ $X $f -c -o $B/shlibbc_$v.o dm/gfx/vkn/vkn_shlib_bc.cpp >> $B/build_${t}_$v.txt 2>&1 &&
+        gcc $D $f -fsigned-char -Idm -c -o $B/xbgtex_$v.o dm/gfx/vulkan/engine/xbg_texture.c >> $B/build_${t}_$v.txt 2>&1 &&
+        gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $COMMON dm/host/hle_etr_vkn_bc.c dm/host/hle_etr_vkn_drv.c dm/host/hle_etr_vkn_policy.c dm/gfx/vkn/vkn_bcgpu.c $B/bcemu_$v.o $B/shlibbc_$v.o $B/xbgtex_$v.o -Wl,--unresolved-symbols=ignore-all -lstdc++ -lpthread -lm >> $B/build_${t}_$v.txt 2>&1 && ok=1
+    fi
+    if [ $ok = 0 ]; then echo "$t [$v]: BUILD FAILED"; grep -E "error" $B/build_${t}_$v.txt | head -30; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | grep -v mk_live | head -10
+    ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^(encoder self-test|GPU decoder vs)" $B/out_${t}_$v.txt
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|mock error|ThreadSanitizer|missing" $B/out_${t}_$v.txt | head -30; }
+done
+done
 echo "etr_vkn_test rc $rc"
 exit $rc

@@ -270,7 +270,8 @@ static inline int vkn_policy_rewrite_fault(int real_cls, uint32_t vendor, const 
 // -1 = "auto" (the module decides by itself). A set environment value always wins (the reader validates it); readers take the default
 // through hle_etr_vkn_policy.c (etr_vkn_pol_env / etr_vkn_pol_def), which notes value and source for the census.
 enum { VKN_RB_VIS, VKN_RB_VIS_CPUQ, VKN_RB_PLAN, VKN_RB_TRICULL, VKN_RB_WIDEBALLOT, VKN_RB_SH, VKN_RB_WARP32_LIST, VKN_RB_POOL_EXPORT,
-       VKN_RB_NONVN_KIND, VKN_RB_WARM_JOBS, VKN_RB_PC16, VKN_RB_DRAWFAST, VKN_RB_GPU_FLOOR, VKN_RB_SHCACHE, VKN_RB_N };
+       VKN_RB_NONVN_KIND, VKN_RB_WARM_JOBS, VKN_RB_PC16, VKN_RB_DRAWFAST, VKN_RB_GPU_FLOOR, VKN_RB_SHCACHE,
+       VKN_RB_NOOUT_MASK, VKN_RB_PIPE_SERIAL, VKN_RB_CLEAR_REBIND, VKN_RB_DEPTH_BIAS_X2, VKN_RB_N };   // [4.3 27.11] the DOS2 driver corrections (hle_etr_vkn_drv.c)
 typedef struct vkn_rb_row { const char *name; int8_t def[VKN_CLS_N]; const char *why; } vkn_rb_row;
 static inline const vkn_rb_row *vkn_policy_rb_row(int id) {
     static const vkn_rb_row t[VKN_RB_N] = {
@@ -288,6 +289,12 @@ static inline const vkn_rb_row *vkn_policy_rb_row(int id) {
         {"DM_VK_NATIVE_DRAWFAST", {1, 1, 1, 1, 1, 1}, "exact (3.14)"},
         {"DM_GPU_FLOOR", {-1, -1, -1, -1, -1, -1}, "auto: acts only on Qualcomm by itself (kgsl / VK_QCOM_queue_perf_hint), nothing elsewhere"},
         {"DM_VK_NATIVE_SHCACHE", {1, 1, 1, 1, 1, 1}, "exact shadow-page reuse (4.6): the same on every class (tile GPUs gain the load / store, Turnip ~0)"},
+        // [4.3 27.11] the DOS2 core's driver corrections (vkn_drv.c, the old path's xbg_vendor_policy.h), route B's twin hle_etr_vkn_drv.c;
+        // -1 = the old rule over the driverID in force (the class's own when DM_GFX_SIM_GPU models one)
+        {"DM_GFX_NOOUT_MASK", {1, 0, 0, 1, 1, 1}, "colour mask 0 for pipelines whose fragment stage writes no colour (Mali writes 0 there, d2r #179): every family but Adreno (an unknown driver is family \"other\")"},
+        {"DM_GFX_PIPE_SERIAL", {0, 0, 0, 0, 1, 0}, "PowerVR's compiler is not thread-safe (KB PVR-02 / PVR-05): modules + pipelines under one lock"},
+        {"DM_GFX_CLEAR_REBIND", {-1, 0, 1, 0, -1, 0}, "vkCmdClearAttachments clobbers the bound streams on Qualcomm / AMD / Imagination's own drivers (Skia, field notes R14): bind again"},
+        {"DM_GFX_DEPTH_BIAS_X2", {-1, 0, 0, -1, 0, -1}, "PanVK and RADV halve the depth bias constant (field notes R14): x2 there"},
     };
     return id >= 0 && id < VKN_RB_N ? &t[id] : NULL;
 }

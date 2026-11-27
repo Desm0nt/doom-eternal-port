@@ -11,9 +11,9 @@
 BASE=65843fe3ab54bd70d70717b6b1b6e2c039a41c6d
 DOS2=${DOS2:?set DOS2 to the DOS2 port tree (its wt-vk worktree)}
 here=$(cd "$(dirname "$0")/.." && pwd)
-LIVE="vkn.h vkn_core.c vkn_mirror.c vkn_mirror.h vkn_astc.c vkn_astc.h vkn_policy.h"
+LIVE="vkn.h vkn_core.c vkn_mirror.c vkn_mirror.h vkn_astc.c vkn_astc.h vkn_policy.h vkn_bcgpu.c vkn_bcgpu.h vkn_shlib_bc.cpp vkn_drv.h"   # [4.3 27.11] + bcgpu / shlib_bc (live), vkn_drv.h (DOS2 parts guarded; route B twin dm/host/hle_etr_vkn_drv.c)
 INERT="vkn_frame.c vkn_frame.h vkn_pass.c vkn_pass.h vkn_pass_tile.inc vkn_pass_tile_head.inc vkn_read.c vkn_read.h vkn_warm.c vkn_warm.h
-       vkn_seed.c vkn_seed.h vkn_prof.c vkn_prof.h vkn_shlib.cpp vkn_shlib.h vkn_shlib_bc.cpp vkn_bcgpu.c vkn_bcgpu.h vkn_drv.c vkn_drv.h"
+       vkn_seed.c vkn_seed.h vkn_prof.c vkn_prof.h vkn_shlib.cpp vkn_shlib.h vkn_drv.c"
 show() {   # kind, our path, DOS2 path
     local t; t=$(mktemp)
     git -C "$DOS2" show "$BASE:$3" > "$t" 2>/dev/null || { echo "$1  $2: not in DOS2 $BASE"; rm -f "$t"; return; }
