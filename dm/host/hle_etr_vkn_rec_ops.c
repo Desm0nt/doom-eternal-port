@@ -85,6 +85,13 @@ static void bh_note(int bits) {
 
 static etr_vkn_ops_ctx g_ctx[ETR_OPS_CTX];
 const etr_vkn_ops_ctx *etr_vkn_ops_state(int ctx) { return ctx >= 0 && ctx < ETR_OPS_CTX ? &g_ctx[ctx] : NULL; }
+void etr_vkn_ops_fork(int from, int to, VkCommandBuffer cb, uint64_t rid) {   // [P3]
+    if (from < 0 || from >= ETR_OPS_CTX || to < 0 || to >= ETR_OPS_CTX) return;
+    const uint64_t gen = (g_ctx[to].gen > g_ctx[from].gen ? g_ctx[to].gen : g_ctx[from].gen) + 1;
+    if (from != to) g_ctx[to] = g_ctx[from];
+    g_ctx[to].cb = cb; g_ctx[to].rid = rid; g_ctx[to].gen = gen;
+    etr_vkn_comp_new_recording(to);
+}
 void etr_vkn_ops_ubo_set(int ctx, int stage, int first, int n, const etr_vkn_range *r) {
     if (ctx < 0 || ctx >= ETR_OPS_CTX || stage < 0 || stage >= ETR_OPS_STAGES || first < 0 || n < 0 || first + n > ETR_OPS_SLOTS || !r) return;
     etr_vkn_ops_ctx *s = &g_ctx[ctx];
@@ -102,7 +109,7 @@ static __thread const void *t_vcb; static __thread int t_vci = -1;
 static int ctx_of_nvn(const void *cb) {
     if (cb == t_vcb && cb) return t_vci;
     if (!g_base) return -1;
-    for (int i = 0; i < ETR_OPS_CTX; i++) {
+    for (int i = 0; i < ETR_CTX_GAME; i++) {   // [P3] (the game's 13 only)
         const uint64_t p = __atomic_load_n((const uint64_t *)(g_base + CTX_GLOBALS + 8 * i), __ATOMIC_ACQUIRE);
         if (p && ((uint64_t)(uintptr_t)cb == p + CB_SLOT0 || (uint64_t)(uintptr_t)cb == p + CB_SLOT1)) { t_vcb = cb; t_vci = i; return i; }
     }

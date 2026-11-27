@@ -11,10 +11,11 @@
 #include "../gfx/vkn/vkn_mprof.h"
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_sort.h"
+#include "hle_etr_vkn_ctx.h"   // [P3]
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
-enum { CTX_N = 13, CAP_MAX = 1 << 14, NPIPE = 128, NHIST = 6 };
+enum { CTX_N = ETR_CTX_REC, CAP_MAX = 1 << 14,   /* [P3] the 13 + the chunk recorders */ NPIPE = 128, NHIST = 6 };
 // hle_etr_vkn_draw.c: records one packet through its bound-state caches (first = the first of a replay: all dynamic state; first_index = the
 // index buffer at offset 0 and firstIndex = offset / size); bit 0 of the result = a pipeline bind, bit 1 = an index bind. _end: after a replay.
 int etr_vkn_draw_emit(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int first, int first_index) __attribute__((weak));
@@ -22,7 +23,7 @@ void etr_vkn_draw_emit_end(int ctx) __attribute__((weak));
 uint64_t etr_vkn_frame_presents(void) __attribute__((weak));
 int etr_vkn_vis_sort_off(int ctx) __attribute__((weak));   // hle_etr_vkn_vis.c: the A/B class "б unsorted"
 void etr_vkn_merge_flush(int ctx) __attribute__((weak));   // [3.6б 27.11] hle_etr_vkn_merge.c: a held run came before the list (recorded first)
-static const char *const k_ctx[CTX_N] = {"MAIN", "VIEW_MAIN", "MVP_CULLING", "STREAMING", "CLUSTER_SETUP_SHADOWS", "DEPTH_OCCLUSION", "CLUSTER_SETUP_TILES",
+static const char *const k_ctx[ETR_CTX_GAME] = {"MAIN", "VIEW_MAIN", "MVP_CULLING", "STREAMING", "CLUSTER_SETUP_SHADOWS", "DEPTH_OCCLUSION", "CLUSTER_SETUP_TILES",
                                          "OPAQUE", "GPU_PARTICLE_SIMULATE", "LIGHTATLAS_FOG_DEFERRED", "EMISSIVE_BLEND", "POST_PROCESS_GUI", "END_FRAME"};
 
 static int g_inst, g_mode, g_merge = 1, g_census;
@@ -257,7 +258,7 @@ void etr_vkn_sort_census(void) {
             "sizes <64 / <256 / <1K / <4K / <16K / more: %.0f / %.0f / %.0f / %.0f / %.0f / %.0f %%; changes from the previous draw: pipeline %.1f %%, set %.1f %%, dynamic offsets %.1f %%, "
             "vertex buffers %.1f %%, index buffer %.1f %% (its offset %.1f %%); equal but the index range %.1f %%, equal but the dynamic offsets and the range %.1f %%; "
             "order-free (sort classes min / max / equal) %.1f / %.1f / %.1f %%, taken by the sort %.1f %%; distinct pipelines a recording %.1f (= binds if sorted)",
-            k_ctx[i], D / fr, (double)x[N_WRITER] / fr, (double)x[N_OWNFS] / fr, (double)x[N_PLAIN] / fr, (double)x[N_INDIRECT] / fr, (double)x[N_INDICES] / fr / 1e6,
+            i < ETR_CTX_GAME ? k_ctx[i] : etr_ctx_name(i), D / fr, (double)x[N_WRITER] / fr, (double)x[N_OWNFS] / fr, (double)x[N_PLAIN] / fr, (double)x[N_INDIRECT] / fr, (double)x[N_INDICES] / fr / 1e6,
             x[N_DRAWS] > x[N_INDIRECT] ? (double)x[N_INDICES] / (double)(x[N_DRAWS] - x[N_INDIRECT]) : 0.0,
             100.0 * (double)x[N_H0] / D, 100.0 * (double)x[N_H0 + 1] / D, 100.0 * (double)x[N_H0 + 2] / D, 100.0 * (double)x[N_H0 + 3] / D, 100.0 * (double)x[N_H0 + 4] / D, 100.0 * (double)x[N_H5] / D,
             100.0 * (double)x[N_CH_PIPE] / D, 100.0 * (double)x[N_CH_SET] / D, 100.0 * (double)x[N_CH_DYN] / D, 100.0 * (double)x[N_CH_VB] / D, 100.0 * (double)x[N_CH_IB] / D,

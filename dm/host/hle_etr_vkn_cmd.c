@@ -37,6 +37,7 @@
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
 
+#include "hle_etr_vkn_ctx.h"   // [P3]
 // ---- the game (update v983040 main) ----
 enum { CTX_N = 13, CTX_GLOBALS = 0x788ab20, CB_SLOT0 = 0x738, CB_SLOT1 = 0x868, CTX_BYTES = 0x998 };
 static const char *const k_ctx_name[CTX_N] = {"MAIN", "VIEW_MAIN", "MVP_CULLING", "STREAMING", "CLUSTER_SETUP_SHADOWS", "DEPTH_OCCLUSION",
@@ -162,7 +163,7 @@ static inline void *cmd_note(uint64_t slot, uint64_t a0, uint64_t a1, uint64_t a
         if (n < 32) atomic_store_explicit(&g_init_cb[n], a0, RLX);
     }
     if ((int)k == K_BEGIN && ctx < CTX_N) vkn_mt_begin(ctx, v & 1);
-    vkn_mt_count(t->mt, k, ctx);
+    vkn_mt_count(t->mt, k, ctx < CTX_N ? ctx : ETR_CTX_ALL);   // [P3] (vkn_mt holds 23: "no context" is past all of them)
     if ((int)k == K_END && ctx < CTX_N) { vkn_mt_end(ctx); t->last_end1 = ctx + 1; }
     if ((int)k == K_SUBMIT && ctx < CTX_N) { vkn_mt_submit(ctx); t->last_end1 = 0; }
     if (__builtin_expect(etr_vkn_state_watch, 0) && ctx < CTX_N) {   // [2.2] hle_etr_vkn_state.c: the pipeline of every draw (PIPECHECK)
@@ -180,8 +181,8 @@ static inline void *cmd_note(uint64_t slot, uint64_t a0, uint64_t a1, uint64_t a
         const int s = site_find(off, k);
         if (s < 0) unk_note(k, off);
         const int disp = (int)k == K_DISP || (int)k == K_DISPI, draw = (int)k == K_DRAW || (int)k == K_DRAWI;
-        if (disp) vkn_mt_tag(t->mt, s >= 0 && g_site_tag[s] != 0xff ? g_site_tag[s] : TAG_COMP_UNK, ctx);
-        else if (draw) vkn_mt_tag(t->mt, s >= 0 && g_site_tag[s] != 0xff ? g_site_tag[s] : TAG_DRAW_RAW, ctx);
+        if (disp) vkn_mt_tag(t->mt, s >= 0 && g_site_tag[s] != 0xff ? g_site_tag[s] : TAG_COMP_UNK, ctx < CTX_N ? ctx : ETR_CTX_ALL);
+        else if (draw) vkn_mt_tag(t->mt, s >= 0 && g_site_tag[s] != 0xff ? g_site_tag[s] : TAG_DRAW_RAW, ctx < CTX_N ? ctx : ETR_CTX_ALL);
     }
     *ctxp = ctx;
     return next;
@@ -351,7 +352,10 @@ int etr_vkn_cmd_install(const void *main_base, uint64_t main_size) {
         }
     }
     g_map = vkn_mt_map_new(64);
-    const vkn_mt_cfg cfg = {.nctx = CTX_N, .ctx_name = k_ctx_name, .nkind = NK, .kind_name = g_kind_ptr, .kind_flags = g_kind_fl, .ntag = NTAG,
+    // [P3] vkn_mt / vkn_mtf hold the 13 + the chunk recorders + the split tails (hle_etr_vkn_ctx.h); the first 13 go in array order
+    static const char *all_names[ETR_CTX_ALL];
+    for (int i = 0; i < ETR_CTX_ALL; i++) all_names[i] = i < CTX_N ? k_ctx_name[i] : etr_ctx_name(i);
+    const vkn_mt_cfg cfg = {.nctx = ETR_CTX_ALL, .norder = CTX_N, .ctx_name = all_names, .nkind = NK, .kind_name = g_kind_ptr, .kind_flags = g_kind_fl, .ntag = NTAG,
                             .tag_name = g_tag_ptr, .check = g_check, .report = report};
     if (!g_map || vkn_mt_init(&cfg)) { LOG(RED "[vkn] cmd: vkn_mt init failed: not installed"); return -1; }
     g_on = 1;
@@ -410,7 +414,7 @@ void etr_vkn_cmd_census(void) {
     }
     // draws: through the wrappers / not
     uint64_t dw[NDRAWW], dw_all = 0, raw = 0;
-    const uint32_t c1 = CTX_N + 1;
+    const uint32_t c1 = ETR_CTX_ALL + 1;   // [P3] vkn_mt's contexts + "no context"
     for (int j = 0; j < NDRAWW; j++) { dw[j] = 0; for (uint32_t c = 0; c < c1; c++) dw[j] += s.tag[(size_t)(TAG_DRAWW + j) * c1 + c]; dw_all += dw[j]; }
     for (uint32_t c = 0; c < c1; c++) raw += s.tag[(size_t)TAG_DRAW_RAW * c1 + c];
     char b[1400]; int n = 0;
@@ -431,7 +435,7 @@ void etr_vkn_cmd_census(void) {
             n += snprintf(b + n, sizeof b - (size_t)n, "%s%s ->", n ? "; " : "", j < NCOMP ? g_tag_name[tag] + 8 : "unknown site");
             for (uint32_t c = 0; c < c1; c++) {
                 const uint64_t v = tg[(size_t)tag * c1 + c];
-                if (v) n += snprintf(b + n, sizeof b - (size_t)n, " %s %llu", c < CTX_N ? k_ctx_name[c] : "(no context)", (unsigned long long)v);
+                if (v) n += snprintf(b + n, sizeof b - (size_t)n, " %s %llu", c < CTX_N ? k_ctx_name[c] : c < ETR_CTX_ALL ? etr_ctx_name((int)c) : "(no context)", (unsigned long long)v);
             }
         }
         if (cum) LOG("[vkn] cmd compute map since start: %u of %d compute functions seen: %s", seen, NCOMP, n ? b : "none");

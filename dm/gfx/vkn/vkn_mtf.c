@@ -24,11 +24,12 @@ extern int xbg_safe_mode_record(const char *why) __attribute__((weak));
 
 enum { SUBS = 64, LIST = 96, PRO_RING = 8, PRES_RING = 4, LAST_MAX = 64, STAMPS = 32 };
 enum { FENCE_CAP_NS = 5000000000ull };
-enum { B_IDLE, B_REC, B_ENDED, B_LISTED, B_SUBMITTED };
+enum { B_IDLE, B_REC, B_ENDED, B_LISTED, B_SUBMITTED, B_CHAINED };   // [П3] B_CHAINED: ended, listed after its parent's buffer (vkn_mtf_split)
 
 typedef struct { uint64_t serial; uint8_t state, gated; const volatile uint32_t *gw; int gmode; uint32_t gval;
-                 VkEvent ev[VKN_MTF_MARKS]; uint32_t nmark, gen; } mtf_buf;   // [2.13] the fence marks of this buffer; gen: its begins (atomic)
-typedef struct { uint32_t slot; int open; mtf_buf b[VKN_MT_RING]; } mtf_ctx;
+                 VkEvent ev[VKN_MTF_MARKS]; uint32_t nmark, gen;    // [2.13] the fence marks of this buffer; gen: its begins (atomic)
+                 uint8_t chain[VKN_MTF_CHAIN]; uint32_t nchain; } mtf_buf;   // [П3] the contexts whose buffers (same slot) follow this one in the list
+typedef struct { uint32_t slot; int open; uint32_t redir; mtf_buf b[VKN_MT_RING]; } mtf_ctx;   // [П3] redir: tail + 1 while the recording goes on there
 typedef struct { VkFence fence; uint64_t last; uint8_t busy, freeme; uint32_t waiters; } mtf_sub;
 typedef struct { uint32_t ctx, slot; uint64_t serial; uint64_t blocked_ns; } mtf_item;
 // [ovl 27.11] a pair of pre-recorded timestamp buffers around one submit (the timeline); reusable once its submit finished
@@ -318,7 +319,8 @@ VkCommandBuffer vkn_mtf_begin(uint32_t ctx, uint32_t slot) {
     pthread_mutex_lock(&g.mu);
     if (vk_init_locked()) { pthread_mutex_unlock(&g.mu); ST(begin_fail, 1); return VK_NULL_HANDLE; }
     mtf_ctx *c = &g.c[ctx]; mtf_buf *b = &c->b[slot];
-    if (c->open) { mtf_buf *o = &c->b[c->slot]; if (o->state == B_REC) { vkEndCommandBuffer(vkn_mt_vk_cb_slot(ctx, c->slot)); o->state = B_IDLE; } c->open = 0; }   // begun twice: the old one is dropped
+    if (c->open) { mtf_buf *o = &c->b[c->slot]; if (o->state == B_REC) { if (!c->redir) vkEndCommandBuffer(vkn_mt_vk_cb_slot(ctx, c->slot)); o->state = B_IDLE; } c->open = 0; }   // begun twice: the old one is dropped
+    if (c->redir) { mtf_ctx *t = &g.c[c->redir - 1]; if (t->open) { vkEndCommandBuffer(vkn_mt_vk_cb_slot(c->redir - 1, t->slot)); t->b[t->slot].state = B_IDLE; t->open = 0; } c->redir = 0; ST(split_dropped, 1); }   // [П3]
     if (b->state == B_LISTED) { if (b->serial > g.flush_upto) g.flush_upto = b->serial; g.cause = VKN_MTF_C_BEGIN; pump_locked(1, 1, 0); ST(early_flushes, 1); }
     const uint64_t s = b->serial;
     pthread_mutex_unlock(&g.mu);
@@ -326,7 +328,7 @@ VkCommandBuffer vkn_mtf_begin(uint32_t ctx, uint32_t slot) {
     vkn_mt_begin(ctx, slot);
     if (vkn_mt_vk_begin(ctx) != 0) { ST(begin_fail, 1); return VK_NULL_HANDLE; }
     pthread_mutex_lock(&g.mu);   // (the buffer's state is read by the submitting thread's pump)
-    c->slot = slot; c->open = 1; b->state = B_REC; b->gated = 0; b->gw = NULL;
+    c->slot = slot; c->open = 1; b->state = B_REC; b->gated = 0; b->gw = NULL; b->nchain = 0;   // [П3] (its chain was listed with it)
     // [2.13] its fence marks: the last submission of this buffer finished (waited for above), so its events are free; gen first (a waiter
     // that still sees the old gen and then a reset event just polls once more)
     __atomic_add_fetch(&b->gen, 1, __ATOMIC_ACQ_REL);
@@ -335,10 +337,45 @@ VkCommandBuffer vkn_mtf_begin(uint32_t ctx, uint32_t slot) {
     pthread_mutex_unlock(&g.mu);
     return vkn_mt_vk_cb(ctx);
 }
-VkCommandBuffer vkn_mtf_cb(uint32_t ctx) { return g.on && ctx < g.cfg.nctx && g.c[ctx].open ? vkn_mt_vk_cb_slot(ctx, g.c[ctx].slot) : VK_NULL_HANDLE; }
+static uint32_t live_ctx(uint32_t ctx) { const uint32_t r = __atomic_load_n(&g.c[ctx].redir, __ATOMIC_ACQUIRE); return r ? r - 1 : ctx; }   // [П3] where ctx records now
+VkCommandBuffer vkn_mtf_cb(uint32_t ctx) {
+    if (!g.on || ctx >= g.cfg.nctx || !g.c[ctx].open) return VK_NULL_HANDLE;
+    const uint32_t l = live_ctx(ctx);
+    return g.c[l].open ? vkn_mt_vk_cb_slot(l, g.c[l].slot) : VK_NULL_HANDLE;
+}
+// [П3] see vkn_mtf.h
+VkCommandBuffer vkn_mtf_split(uint32_t ctx, const uint32_t *ins, uint32_t n, uint32_t tail) {
+    if (!g.on || ctx >= g.cfg.nctx || tail >= g.cfg.nctx || tail == ctx || n + 1 > VKN_MTF_CHAIN || !g.c[ctx].open || g.c[ctx].redir || g.c[tail].open) { ST(split_fail, 1); return VK_NULL_HANDLE; }
+    mtf_ctx *c = &g.c[ctx];
+    pthread_mutex_lock(&g.mu);
+    mtf_buf *b = &c->b[c->slot];
+    int ok = b->state == B_REC;
+    for (uint32_t k = 0; k < n && ok; k++) { const uint32_t i = ins[k]; ok = i < g.cfg.nctx && i != ctx && i != tail && !g.c[i].open && g.c[i].slot == c->slot && g.c[i].b[c->slot].state == B_ENDED; }
+    pthread_mutex_unlock(&g.mu);
+    if (!ok || vkn_mt_vk_end(ctx) != 0) { ST(split_fail, 1); return VK_NULL_HANDLE; }   // part A ends here
+    const VkCommandBuffer cb = vkn_mtf_begin(tail, c->slot);
+    pthread_mutex_lock(&g.mu);
+    for (uint32_t k = 0; k < n; k++) { g.c[ins[k]].b[c->slot].state = B_CHAINED; b->chain[k] = (uint8_t)ins[k]; }
+    b->chain[n] = (uint8_t)tail; b->nchain = n + 1;
+    __atomic_store_n(&c->redir, tail + 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g.mu);
+    if (!cb) ST(split_fail, 1); else ST(splits, 1);
+    return cb;
+}
 int vkn_mtf_end(uint32_t ctx) {
     if (!g.on || ctx >= g.cfg.nctx || !g.c[ctx].open) { ST(end_fail, 1); return -1; }
     mtf_ctx *c = &g.c[ctx];
+    if (c->redir) {   // [П3] the tail ends; the parent's buffer (part A) was ended at the split
+        const uint32_t t = c->redir - 1;
+        const int r = vkn_mtf_end(t);
+        vkn_mt_end(ctx);
+        pthread_mutex_lock(&g.mu);
+        if (!r) g.c[t].b[g.c[t].slot].state = B_CHAINED;
+        c->open = 0; c->b[c->slot].state = B_ENDED; __atomic_store_n(&c->redir, 0, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&g.mu);
+        if (!r) ST(ends, 1);
+        return r;
+    }
     vkn_mt_end(ctx);
     const int bad = vkn_mt_vk_end(ctx) != 0;
     pthread_mutex_lock(&g.mu);
@@ -350,6 +387,7 @@ int vkn_mtf_end(uint32_t ctx) {
 }
 void vkn_mtf_gate(uint32_t ctx, const volatile uint32_t *word, int mode, uint32_t value) {
     if (!g.on || ctx >= g.cfg.nctx || !g.c[ctx].open || !word) return;
+    ctx = live_ctx(ctx);   // [П3]
     pthread_mutex_lock(&g.mu);
     mtf_buf *b = &g.c[ctx].b[g.c[ctx].slot];
     b->gated = 1; b->gw = word; b->gmode = mode; b->gval = value;   // (one gate a recording: the engine records one wait a frame; the last one counts)
@@ -363,10 +401,17 @@ uint64_t vkn_mtf_queue(uint32_t ctx) {
     pthread_mutex_lock(&g.mu);
     mtf_ctx *c = &g.c[ctx]; uint32_t slot = c->slot; mtf_buf *b = &c->b[slot];
     if (b->state != B_ENDED) { pthread_mutex_unlock(&g.mu); ST(queue_none, 1); return 0; }
-    if (g.nlist == LIST) { g.flush_upto = g.qserial; g.cause = VKN_MTF_C_QUEUE; pump_locked(1, 1, 0); }   // (never in a sane frame: 13 a frame)
-    const uint64_t s = ++g.qserial;
+    if (g.nlist + 1 + b->nchain > LIST) { g.flush_upto = g.qserial; g.cause = VKN_MTF_C_QUEUE; pump_locked(1, 1, 0); }   // (never in a sane frame: 13 a frame)
+    uint64_t s = ++g.qserial;
     b->serial = s; b->state = B_LISTED;
     g.list[g.nlist++] = (mtf_item){ctx, slot, s, 0};
+    for (uint32_t k = 0; k < b->nchain && g.nlist < LIST; k++) {   // [П3] the chunks and the tail, in order, right after it
+        mtf_buf *x = &g.c[b->chain[k]].b[slot];
+        if (x->state != B_CHAINED) { ST(chain_lost, 1); continue; }
+        s = ++g.qserial; x->serial = s; x->state = B_LISTED;
+        g.list[g.nlist++] = (mtf_item){b->chain[k], slot, s, 0};
+        ST(chained, 1);
+    }
     if (g.nlist > g.st.max_list) g.st.max_list = g.nlist;
     ST(queued, 1);
     vkn_mt_submit(ctx);   // the array-order check of vkn_mt
@@ -467,6 +512,8 @@ static int wait_impl(uint64_t serial, uint64_t timeout_ns, uint64_t mark) {
 // ---- [2.13] fence marks ----
 int vkn_mtf_mark(uint32_t ctx, uint64_t *token) {
     if (!g.on || !g.vk || !g.ev_create || ctx >= g.cfg.nctx || !g.c[ctx].open || !token) return -1;
+    ctx = live_ctx(ctx);   // [П3]
+    if (!g.c[ctx].open) return -1;
     mtf_ctx *c = &g.c[ctx]; const uint32_t slot = c->slot; mtf_buf *b = &c->b[slot];
     pthread_mutex_lock(&g.mu);
     int rc = -1;

@@ -1,0 +1,136 @@
+// [ETERNAL route B, P3 27.11] Host test of dm/host/hle_etr_vkn_parrec.c (the pre-pass and the shading recorded in chunks) on the whole
+// frame stack of etr_vkn_frame_test.c (included: its fake main, fake HLE, the mock Vulkan with its validator and held fences). The engine's
+// two loops are C stand-ins with the image's structure: chunk i records into context [[arg] + 8 i] (its +0x6c8 command buffer); chunk 0
+// sets the targets, clears the depth (pre-pass), draws a "setup" marker, asks the range, draws its surfaces, draws a "tail" marker;
+// chunks >= 1 set the targets and draw their range. A surface = one push-constant word (inside the pass) that names it.
+//   journal  6 frames serial (DM_VK_NATIVE_PARREC=0), 6 split (=1, K = 3), 6 with K = 4, 6 at =2: the draws the GPU runs, in the order of
+//            the submitted buffers, are the same list every frame (setup, surfaces 0..n-1, tail; both loops, in context order); the split
+//            frames carry part A + the chunks + the tail where DEPTH_OCCLUSION / OPAQUE stand; the validator stays clean (passes paired,
+//            layouts at rest after every buffer, the depth clear before the chunks' loads); the two loops split at once on two threads (TSan);
+//   short    a list below DM_VK_NATIVE_PARREC_MIN: not split (counted), the journal the same.
+// Build + run: dm/host/tests/etr_vkn_test.sh (plain, ASan, TSan).
+#define main etr_vkn_frame_test_main
+#include "etr_vkn_frame_test.c"
+#undef main
+#include "../hle_etr_vkn_parrec.h"
+#include "../hle_etr_vkn_ctx.h"
+
+enum { N_PRE = 1000, N_OP = 700, L_PRE = 0x300028, L_OP = 0x100008, M_SETUP = 900000, M_TAIL = 910000 };
+typedef struct { uint64_t blk_ptr, cnt_ptr; int32_t i, limit; uint32_t z18, z1c; } fjob;
+static uint8_t *g_list[2]; static uint8_t g_arg[2][0x200] __attribute__((aligned(16))); static uint64_t g_ctxarr[2][2]; static uint8_t g_zero[64];
+static int32_t g_n[2] = {N_PRE, N_OP}; static VkPipelineLayout g_pl;
+static void marker(void *cb, uint32_t v) {
+    etr_vkn_rec *r = etr_vkn_rec_cur(cb); CHECK(r != NULL); if (!r) return;
+    CHECK(etr_vkn_rec_inside_pass(r) == 0);
+    vkCmdPushConstants(etr_vkn_rec_cb(r), g_pl, VK_SHADER_STAGE_VERTEX_BIT, 0, 4, &v);   // (the surface's "draw": the validator wants no pipeline for it)
+}
+static void fake_rb(void *jv, void *av, int w) {
+    const fjob *j = jv; uint8_t *arg = av; const int i = j->i;
+    uint8_t *ctx = (uint8_t *)(uintptr_t)((const uint64_t *)(uintptr_t)*(const uint64_t *)arg)[i];
+    void *cb = (void *)(uintptr_t)*(const uint64_t *)(ctx + 0x6c8);
+    const uint8_t *list = *(uint8_t *const *)(arg + (w ? 0xc8 : 0x68));
+    const tex_t *col[1] = {&g_tex[w ? 7 : 5]};
+    setrt(cb, 1, col, &g_tex[CTX_N]);                         // every chunk (the engine: 0x3288d9c, viewport, scissor)
+    if (i == 0) { if (!w) cleards(cb); marker(cb, M_SETUP + (uint32_t)w); }   // chunk 0's setup
+    const uint64_t rg = etr_vkn_parrec_range(jv, arg, list, (uint32_t)i, (uint32_t)w);
+    for (uint32_t s = (uint32_t)rg; s < (uint32_t)(rg >> 32); s++) marker(cb, (uint32_t)w * 10000u + s);
+    if (i == 0) marker(cb, M_TAIL + (uint32_t)w);            // chunk 0's tail
+}
+static void fake_pre(void *j, void *a) { fake_rb(j, a, 0); }
+static void fake_op(void *j, void *a) { fake_rb(j, a, 1); }
+static void record_pr(int c, int f) {
+    if (c != 5 && c != 7) { record(c, f); return; }
+    const int w = c == 7;
+    *(uint64_t *)(g_ctx[c] + 0x6c8) = (uint64_t)(uintptr_t)cbuf(c, f & 1);   // the context's current command buffer (the engine's +0x6c8)
+    fjob j; memset(&j, 0, sizeof j); j.i = 0; j.limit = 1;
+    fake_rb(&j, g_arg[w], w);
+}
+static void *worker_pr(void *a) { const job *j = a; for (int c = j->t; c < CTX_N; c += 3) record_pr(c, j->f); return NULL; }
+// the draws the GPU runs this frame: every submit since `from` in order, each buffer's draws since its begin
+static int journal(uint64_t from, uint32_t *out, int cap) {
+    int n = 0;
+    pthread_mutex_lock(&mk_mu);
+    for (uint64_t s = from > mk_ev_base ? from : mk_ev_base; s < mk_seq; s++) {
+        const mk_ev *e = &mk_evs[s - mk_ev_base];
+        if (e->op != MK_E_SUBMIT) continue;
+        uint64_t b = s; while (b > mk_ev_base && !(mk_evs[b - mk_ev_base].op == MK_E_BEGIN_CB && mk_evs[b - mk_ev_base].cb == e->cb)) b--;
+        for (uint64_t q = b; q < s; q++) { const mk_ev *d = &mk_evs[q - mk_ev_base]; if (d->cb == e->cb && d->op == MK_E_PUSH && n < cap) out[n++] = d->u[0]; }
+    }
+    pthread_mutex_unlock(&mk_mu);
+    return n;
+}
+static uint32_t g_want[N_PRE + N_OP + 8]; static int g_nwant;
+static int pr_frame(int f, int nbuf_expect) {
+    const int slot = f & 1;
+    uint64_t from; pthread_mutex_lock(&mk_mu); mk_ev_base = mk_seq; from = mk_seq; pthread_mutex_unlock(&mk_mu);   // (nothing records between frames: the log starts again)
+    for (int c = 0; c < CTX_N; c++) { CHECK(swait(&g_slot_sync[c][slot], UINT64_MAX) != NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED); begin(cbuf(c, slot)); }
+    pthread_t t[3]; job jb[3];
+    for (int i = 0; i < 3; i++) { jb[i] = (job){i, f}; pthread_create(&t[i], NULL, worker_pr, &jb[i]); }
+    for (int i = 0; i < 3; i++) pthread_join(t[i], NULL);
+    for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, slot))); qfence(&g_slot_sync[c][slot]); }
+    qfence(&g_frame_sync[slot]); flush();
+    VkCommandBuffer last[64]; const uint32_t nl = vkn_mtf_last_submit(last, 64);
+    const int pro = (int)nl == nbuf_expect + 1;   // (a prologue first: images entering their resting layout)
+    if (nbuf_expect && (int)nl != nbuf_expect && !pro) printf("FAIL frame %d: %u buffers in the flush, want %d\n", f, nl, nbuf_expect);
+    if (nbuf_expect) CHECK((int)nl == nbuf_expect || pro);
+    const int idx = acquire(&g_win, &g_acq_sync); present(&g_win, idx);
+    if (f >= 1) CHECK(swait(&g_frame_sync[(f - 1) & 1], UINT64_MAX) != NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
+    static uint32_t got[N_PRE + N_OP + 64];
+    const int n = journal(from, got, (int)(sizeof got / sizeof *got));
+    int same = n == g_nwant;
+    for (int k = 0; same && k < n; k++) same = got[k] == g_want[k];
+    if (!same) { printf("FAIL frame %d: journal of %d draws, want %d", f, n, g_nwant); for (int k = 0; k < n && k < 12; k++) printf(" %u", got[k]); printf("\n"); }
+    CHECK(same);
+    return (int)nl - pro;
+}
+static void run_parrec(void) {
+    setup(NULL);
+    { const VkPushConstantRange pr = {VK_SHADER_STAGE_VERTEX_BIT, 0, 16};
+      const VkPipelineLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .pushConstantRangeCount = 1, .pPushConstantRanges = &pr};
+      CHECK(vkn_device() && vkCreatePipelineLayout(vkn_device()->dev, &li, NULL, &g_pl) == VK_SUCCESS); }
+    for (int w = 0; w < 2; w++) {
+        g_list[w] = calloc(1, (size_t)(w ? L_OP : L_PRE) + 64);
+        *(int32_t *)(g_list[w] + (w ? L_OP : L_PRE)) = g_n[w];
+        g_ctxarr[w][0] = (uint64_t)(uintptr_t)g_ctx[w ? 7 : 5];
+        *(uint64_t *)g_arg[w] = (uint64_t)(uintptr_t)g_ctxarr[w];
+        *(uint64_t *)(g_arg[w] + 8) = (uint64_t)(uintptr_t)g_zero;               // the drawing-mode flags (byte 8 = 0)
+        *(uint64_t *)(g_arg[w] + (w ? 0xc8 : 0x68)) = (uint64_t)(uintptr_t)g_list[w];
+    }
+    // the journal every frame must show: DEPTH_OCCLUSION's then OPAQUE's (array order)
+    g_nwant = 0;
+    for (int w = 0; w < 2; w++) { g_want[g_nwant++] = M_SETUP + (uint32_t)w; for (int s = 0; s < g_n[w]; s++) g_want[g_nwant++] = (uint32_t)w * 10000u + (uint32_t)s; g_want[g_nwant++] = M_TAIL + (uint32_t)w; }
+    uint64_t st0[4], st1[4];
+    int f = 0;
+    etr_vkn_parrec_test_set(fake_pre, fake_op, B, 0, 3, 256);
+    for (int k = 0; k < 6; k++) CHECK(pr_frame(f++, CTX_N) == CTX_N);                 // serial: 13 buffers
+    etr_vkn_parrec_stats(st0); CHECK(st0[0] == 0 && st0[1] == 0);
+    etr_vkn_parrec_test_set(fake_pre, fake_op, B, 1, 3, 256);
+    for (int k = 0; k < 6; k++) CHECK(pr_frame(f++, CTX_N + 2 * 4) == CTX_N + 8);     // split: + (3 chunks + a tail) x 2
+    etr_vkn_parrec_stats(st1); CHECK(st1[0] - st0[0] == 6); CHECK(st1[1] - st0[1] == 6); CHECK(st1[2] - st0[2] == 36); CHECK(st1[3] == 0);
+    etr_vkn_parrec_test_set(fake_pre, fake_op, B, 1, 4, 256);
+    for (int k = 0; k < 6; k++) CHECK(pr_frame(f++, CTX_N + 2 * 5) == CTX_N + 10);    // K = 4
+    etr_vkn_parrec_test_set(fake_pre, fake_op, B, 2, 3, 256);
+    int split_frames = 0;
+    for (int k = 0; k < 6; k++) split_frames += pr_frame(f++, 0) == CTX_N + 8;        // =2: every other frame
+    CHECK(split_frames == 3);
+    etr_vkn_parrec_test_set(fake_pre, fake_op, B, 1, 3, 2000);
+    for (int k = 0; k < 2; k++) CHECK(pr_frame(f++, CTX_N) == CTX_N);                  // the lists are shorter than _MIN: serial
+    etr_vkn_parrec_census();
+    vkn_mtf_stats ms; vkn_mtf_stats_get(&ms);
+    fprintf(stderr, "parrec: splits %llu, chained %llu, refused %llu, lost %llu\n", (unsigned long long)ms.splits, (unsigned long long)ms.chained, (unsigned long long)ms.split_fail, (unsigned long long)st1[3]);
+    CHECK(ms.split_fail == 0); CHECK(ms.chain_lost == 0);
+    etr_vkn_parrec_test_stop();
+    CHECK(swait(&g_frame_sync[(f - 1) & 1], UINT64_MAX) != NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    static char out[1 << 22];
+    setenv("DM_VK_NATIVE_PARREC", "0", 1);   // (the install sees the fake main; the test drives the module through its test door)
+    CHECK(run(run_parrec, "run_parrec", out, sizeof out) == 0);
+    HAS("[vkn] parrec/10s [P3]: pre-pass: calls"); HAS("short list 2"); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+    { const char *p_ = strstr(out, "parrec: splits"); if (p_) printf("%.80s\n", p_); }
+    if (g_fails) { printf("etr_vkn_parrec_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
+    printf("etr_vkn_parrec_test: %d checks passed\n", g_checks);
+    return 0;
+}

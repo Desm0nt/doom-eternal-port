@@ -40,6 +40,7 @@ typedef struct vkn_mt_cfg {
     uint32_t ntag; const char *const *tag_name;                        // tags of calls (the port: compute functions, draw paths)
     int check;                                                         // 1 = owner check spans (vkn_mt_enter / vkn_mt_leave)
     void (*report)(const vkn_mt_collision *c);                         // on the colliding thread; NULL = vkn_logf red line
+    uint32_t norder;   // [P3] the first norder contexts are the engine's, submitted in array order (0 = all nctx); the rest: our chunk / tail recorders
 } vkn_mt_cfg;
 
 int vkn_mt_init(const vkn_mt_cfg *cfg);   // 0 = ok; -1 = bad configuration (logged). Once.
