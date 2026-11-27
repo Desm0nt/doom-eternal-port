@@ -189,6 +189,44 @@ static void drs_target(void) {
     if (now - t_log > 3000000000ull) { t_log = now; LOG("[drs] gpu=%.1f ms frame=%.1f ms idle=%.1f ms mode=%s target=%d fps", gpu, frame, idle, cpu ? "cpu" : "gpu", fps); }
 }
 void dm_eternal_frame_hook(void) { res_sync(); drs_target(); }
+// ---- [map 27.11] The automap screen (dossier "Map") is open: touch look then turns the map, not the view (DOOM 2016's issue #40 fix, BUGS_AND_FIXES
+// 2.51, with the game's own flag instead of 2016's "no gameplay frame" guess). RE (update main, work/maptouch-re): idAutomap (0x4ba0 bytes, type
+// info main+0x626ed30) is a member of idGameLocal at +0x1a6f70; the game's pointer to idGameLocal is main+0x693d2c8. idAutomap::Open main+0x1468f18
+// (only caller: idDossier_Map's show, main+0x1d1a1a8, in game state 6) sets the byte +0x1a18 and clears the current / previous idAutomapInput_t
+// (+0x230 / +0x274); idAutomap::Close main+0x146daf8 (from idDossier_Map's hide, main+0x1d1cd44) clears it; idAutomap::Update main+0x146f0f8
+// returns at once while it is 0. So the byte = "the map is on screen and takes input". The map's pad input (main+0x147896c, events of the
+// joystick): left stick -> pan (+0x258), right stick -> rotate / pitch (+0x260), key 0x118 (ZL) -> +0x268 = distance up (zoom out), 0x119 (ZR)
+// -> +0x269 = zoom in, 0x107 (R3) -> +0x26e centre; the map never reads the gyro channel, so a finger there turned nothing.
+// The offsets are used only when the instructions that hold them are in place (another build: the flag reads as closed, nothing changes).
+// DM_MAP_TOUCH=0: always closed (the old behaviour: touch look stays in the gyro channel on the map screen).
+enum { MAP_GAMELOCAL = 0x693d2c8, MAP_AUTOMAP = 0x1a6f70, MAP_OPEN = 0x1a18 };
+int dm_eternal_map_open(void) {
+    static _Atomic int st, last = -1;   // st: 0 not decided, 1 usable, -1 off
+    int s = atomic_load(&st);
+    if (s == 0) {
+        const char *e = getenv("DM_MAP_TOUCH");
+        if (e && !strcmp(e, "0")) { atomic_store(&st, -1); LOG("[map] DM_MAP_TOUCH=0: the map screen is not followed (touch look as in gameplay)"); return 0; }
+        if (!base_ok()) return 0;   // main not mapped yet: ask again
+        static const struct { uint32_t off, word; } k[] = {
+            {0x1468f30, 0x52834308u}, {0x1468f34, 0x52800029u}, {0x1468f40, 0x390002e9u},   // Open: mov w8,#0x1a18 / mov w9,#1 / strb w9,[x23]
+            {0x1468fb8, 0xb002a6b6u}, {0x1468fbc, 0xf94166c0u},                             // Open: adrp x22 / ldr x0,[x22,#0x2c8] = the idGameLocal pointer
+            {0x146db08, 0x52834308u}, {0x146db0c, 0x3828681fu},                             // Close: strb wzr,[x0,#0x1a18]
+            {0x146f12c, 0x52834308u},                                                       // Update: the same byte gates it
+            {0x1d1a198, 0xf94166c8u}, {0x1d1a19c, 0x528dee09u}, {0x1d1a1a0, 0x72a00349u}, {0x1d1a1a4, 0x8b090100u}};   // the show: x0 = idGameLocal + 0x1a6f70
+        int ok = MAP_GAMELOCAL + 8u <= g_sz;
+        for (unsigned i = 0; ok && i < sizeof k / sizeof k[0]; i++) ok = k[i].off + 4u <= g_sz && *(const uint32_t *)(g_b + k[i].off) == k[i].word;
+        s = ok ? 1 : -1; atomic_store(&st, s);
+        if (ok) LOG("[map] automap flag found (idGameLocal +0x1a6f70 +0x1a18): on the map screen touch look turns the right stick (DM_MAP_TOUCH=0 = off)");
+        else LOG("[map] automap code not as expected (another build): the map screen is not followed");
+    }
+    if (s < 0) return 0;
+    const uint64_t gl = *(const volatile uint64_t *)(g_b + MAP_GAMELOCAL);
+    if (!ptr_ok(gl)) return 0;   // idGameLocal not created yet
+    const uint8_t *am = (const uint8_t *)(uintptr_t)gl + MAP_AUTOMAP;   // a member of the game object: readable whenever that exists
+    const int open = *(const volatile uint8_t *)(am + MAP_OPEN) != 0;
+    if (atomic_exchange(&last, open) != open) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 60) LOG("[map] automap %s", open ? "open" : "closed"); }
+    return open;
+}
 // ---- [replay 27.11] the game console's Printf (main+0x351034c, idLib::Printf -> VPrintf main+0x350e5e0; 4966 call sites): anchors for the
 // touch replay (frontend-common TouchReplay.java) and an optional console log. Installed only when DM_TOUCH_REPLAY / DM_TOUCH_RECORD is set,
 // or DM_ANCHORS=1 / DM_GAME_LOG=1 (DM_ANCHORS=0 never); otherwise the image stays untouched. The first 5 instructions of Printf (sub sp /

@@ -80,6 +80,27 @@ static void *thread_body(void *arg) {
     return NULL;
 }
 
+// [1.1b 27.11] a host thread of ours that runs game code (the parrec chunk workers): created with etr_vkn_direct_host_attr, registers
+// its stack with etr_vkn_direct_adopt_host; a driver-deep call stays inside it, etr_vkn_on_stack runs in place, no switch
+typedef struct { int adopt_rc, on, deep_ok, onstack_inplace; uintptr_t lo, hi; } host_res;
+static void *host_body(void *arg) {
+    host_res *r = arg;
+    r->adopt_rc = etr_vkn_direct_adopt_host();
+    pthread_attr_t a; void *addr; size_t sz; pthread_getattr_np(pthread_self(), &a); pthread_attr_getstack(&a, &addr, &sz); pthread_attr_destroy(&a);
+    r->lo = (uintptr_t)addr; r->hi = r->lo + sz;
+    const uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+    r->on = nvn_bigstack_on(sp);
+    g_lo_seen = sp; deep(sp, 2048u << 10);   // the game's drawing code (a 2 MiB guest budget) + the driver below it
+    r->deep_ok = g_lo_seen > r->lo && g_lo_seen < sp;
+    uint64_t s0[3]; etr_vkn_stack_stats(s0);
+    uintptr_t f = 0; etr_vkn_on_stack(probe, &f);
+    uint64_t s1[3]; etr_vkn_stack_stats(s1);
+    r->onstack_inplace = s1[0] == s0[0] && (r->on ? f > r->lo && f <= r->hi && s1[1] == s0[1] + 1 : 1);
+    return NULL;
+}
+uint64_t nvn_thunk_calls(const char **top, uint64_t *top_n);
+int etr_vkn_stack_sources(char *b, size_t cap);
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     const char *run = argc > 1 ? argv[1] : "";
@@ -149,6 +170,32 @@ int main(int argc, char **argv) {
         }
         uint64_t s[6]; etr_vkn_direct_stats(s);
         CHECK(s[0] == 2 && s[1] == 2);
+    }
+    // [1.1b] a host worker (parrec): its own big stack and registration at DIRECT=1, the default attributes and no registration at =0
+    {
+        host_res r; memset(&r, 0, sizeof r);
+        pthread_attr_t a; const int big = etr_vkn_direct_host_attr(&a);
+        CHECK(big == !off);
+        CHECK(etr_vkn_direct_host_size() == (3u << 20));
+        pthread_t t; CHECK(pthread_create(&t, big ? &a : NULL, host_body, &r) == 0); if (big) pthread_attr_destroy(&a);
+        pthread_join(t, NULL);
+        CHECK(off ? r.adopt_rc == -1 && !r.on : r.adopt_rc == 0 && r.on && r.deep_ok);
+        CHECK(r.onstack_inplace);
+        if (big) CHECK(r.hi - r.lo >= etr_vkn_direct_host_size());
+        printf("host worker: %s, stack %.2f MiB\n", off ? "default attributes, not registered" : "own host stack, registered", (r.hi - r.lo) / 1048576.0);
+    }
+    // [1.1b] the thunk's calls (the census sums the slot counters): one entry called 5 times through it
+    {
+        const char *top = NULL; uint64_t tn = 0; const uint64_t t0 = nvn_thunk_calls(&top, &tn);
+        atomic_fetch_add(&nvn_slot[idx("nvnDeviceGetInteger")].cnt, 5);
+        const uint64_t t1 = nvn_thunk_calls(&top, &tn);
+        CHECK(t1 == t0 + 5 && top && tn >= 5);
+        if (direct) CHECK(!strcmp(top, "nvnDeviceGetInteger") && tn == 5);
+        atomic_fetch_sub(&nvn_slot[idx("nvnDeviceGetInteger")].cnt, 5);
+        uint64_t hs[3]; etr_vkn_stack_stats(hs);
+        char b[256]; CHECK(etr_vkn_stack_sources(b, sizeof b) == 0 && hs[0] == 0);   // x86: no veneer, nothing switched
+        CHECK(etr_vkn_stack_off_host() == 0);
+        { ETR_VKN_CALLER_SCOPE(); CHECK(etr_vkn_caller() == 0); }   // x86: the scope keeps the value (the tests call hooks themselves)
     }
     // a thread that did not register: the old rule (a 1 MiB stack of its own is made, sp off it)
     CHECK(nvn_bigstack_top((uintptr_t)__builtin_frame_address(0)) != NULL);

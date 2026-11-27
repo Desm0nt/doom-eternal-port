@@ -84,6 +84,17 @@ static __thread uint8_t *t_big;
 // stack + 1 MiB) and registers it here: sp on it = "on the host stack already" (the wrappers left run in place, no mmap).
 static __thread uintptr_t t_own_lo, t_own_hi;
 void nvn_bigstack_adopt(uintptr_t lo, uintptr_t hi) { t_own_lo = lo; t_own_hi = hi; }
+int nvn_bigstack_owned(void) { return t_own_hi != 0; }   // [1.1b 27.11] the census of the switches (host/hle_etr_vkn_stack.c)
+// [1.1b 27.11] calls that went through the counting thunks so far (at DM_VK_NATIVE_DIRECT=1: only the entries the game did not get as
+// our functions), the most called one and its count (host/hle_etr_vkn_direct.c census)
+uint64_t nvn_thunk_calls(const char **top, uint64_t *top_n);
+uint64_t nvn_thunk_calls(const char **top, uint64_t *top_n) {
+    uint64_t t = 0, m = 0; const char *nm = NULL;
+    for (unsigned i = 0; i < NVN_NFUNC; i++) { const uint64_t c = atomic_load_explicit(&nvn_slot[i].cnt, memory_order_relaxed); t += c; if (c > m) { m = c; nm = nvn_names[i]; } }
+    if (top) *top = nm;
+    if (top_n) *top_n = m;
+    return t;
+}
 int nvn_bigstack_on(uintptr_t sp) { return (t_own_hi && sp > t_own_lo && sp <= t_own_hi) || (t_big && sp >= (uintptr_t)t_big && sp <= (uintptr_t)t_big + NVN_BIGSTACK); }
 void *nvn_bigstack_top(uintptr_t sp) {   // the top of this thread's 1 MiB host stack, or NULL when sp already runs on it
     if (t_own_hi && sp > t_own_lo && sp <= t_own_hi) return NULL;   // [1.1] (sp 0, the self-test's "make one", never matches)

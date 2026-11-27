@@ -454,6 +454,13 @@ JNIEXPORT jboolean JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeLookDelta(JNI
     (void)env; (void)cls;
     return dm_touch_look_add(dx, dy, k) ? JNI_TRUE : JNI_FALSE;
 }
+// [map 27.11] The game's map screen is open (DOOM Eternal: hle_eternal_ui.c dm_eternal_map_open, the automap's own flag); DoomPadView.MapHost asks
+// at every touch: touch look then drives the right stick and a pinch holds ZR / ZL (zoom). Another game: never.
+int dm_eternal_map_open(void) __attribute__((weak));
+JNIEXPORT jboolean JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeMapOpen(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    return dm_eternal_map_open && dm_eternal_map_open() ? JNI_TRUE : JNI_FALSE;
+}
 #endif
 
 // [front] The unified front end (frontend-common, docs/FRONTEND_UNIFIED.md); the same names and signatures as nx2android's front_android.c and DOOM

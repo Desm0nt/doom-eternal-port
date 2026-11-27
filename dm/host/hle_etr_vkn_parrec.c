@@ -116,8 +116,14 @@ static void run_chunk(pr_chunk *c) {
     g_fn[c->which](&c->job, c->arg);
     c->ns = vkn_now_ns() - t0;
 }
+void *etr_vkn_direct_hook(void *hook) __attribute__((weak));               // [1.1b 27.11] hle_etr_vkn_direct.c
+int etr_vkn_direct_host_attr(pthread_attr_t *a) __attribute__((weak));
+int etr_vkn_direct_adopt_host(void) __attribute__((weak));
 static void *worker(void *a) {
     pr_chunk *c = a;
+    // [1.1b 27.11] DM_VK_NATIVE_DIRECT=1: this thread runs the game's drawing code and our NVN entries straight on its stack (no big-stack
+    // wrapper, no stub): a stack the size of the biggest guest thread's, registered as this thread's host stack
+    if (etr_vkn_direct_adopt_host) etr_vkn_direct_adopt_host();
     pthread_mutex_lock(&c->mu);
     for (;;) {
         while (!c->go && !c->stop) pthread_cond_wait(&c->cv, &c->mu);
@@ -208,6 +214,7 @@ static int split(int w, uint8_t *job, uint8_t *arg, const uint8_t *list, int32_t
 uint64_t etr_vkn_parrec_range(uint8_t *job, uint8_t *arg, const uint8_t *list, uint32_t i, uint32_t w);
 // The trampolines' target (host stack): the range of the loop for (job, arg, list, i); w 0 pre-pass, 1 shading.
 uint64_t etr_vkn_parrec_range(uint8_t *job, uint8_t *arg, const uint8_t *list, uint32_t i, uint32_t w) {
+    ETR_VKN_CALLER_SCOPE();   // [1.1b 27.11] called directly at DIRECT=1: the trampoline is the caller (as the stub made it); checks the stack is a host one
     const int32_t n = *(const int32_t *)(list + (w ? L_OP_N : L_PRE_N));
     w &= 1;
     atomic_fetch_add_explicit(&c_calls[w], 1, RLX);
@@ -268,12 +275,18 @@ int etr_vkn_parrec_install(uint8_t *base, uint64_t size) {
         if (c->shadow == MAP_FAILED) { LOG(RED "[vkn] parrec: no memory for the shadow contexts: off"); g_mode = 0; return -1; }
         etr_vkn_frame_shadow(c->idx, (uint64_t)(uintptr_t)c->shadow + CB_SLOT0, (uint64_t)(uintptr_t)c->shadow + CB_SLOT1);
         pthread_mutex_init(&c->mu, NULL); pthread_cond_init(&c->cv, NULL);
-        if (k > 0 && k < g_k && (g_which & (1 << w))) { if (pthread_create(&c->th, NULL, worker, c)) { LOG(RED "[vkn] parrec: no worker thread: off"); g_mode = 0; return -1; } c->started = 1; }
+        if (k > 0 && k < g_k && (g_which & (1 << w))) {
+            pthread_attr_t at; const int big = etr_vkn_direct_host_attr && etr_vkn_direct_host_attr(&at);   // [1.1b] own host stack at DIRECT=1
+            const int e = pthread_create(&c->th, big ? &at : NULL, worker, c);
+            if (big) pthread_attr_destroy(&at);
+            if (e) { LOG(RED "[vkn] parrec: no worker thread: off"); g_mode = 0; return -1; }
+            c->started = 1;
+        }
     }
     g_fn[0] = (rb_fn)(void *)(g_base + F_PRE); g_fn[1] = (rb_fn)(void *)(g_base + F_OP);
     // the trampolines (pre-pass, shading): keep x8 / x10 / x13 / x30, pass (job, arg, list, i, which), call the stub, back with x0 = start | end << 32
     uint32_t *t = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    void *stub = etr_vkn_stack_stub((void *)etr_vkn_parrec_range);
+    void *stub = etr_vkn_direct_hook ? etr_vkn_direct_hook((void *)etr_vkn_parrec_range) : etr_vkn_stack_stub((void *)etr_vkn_parrec_range);   // [1.1b] itself at DIRECT=1
     if (t == MAP_FAILED || !stub) { LOG(RED "[vkn] parrec: no trampoline page / stub: off"); g_mode = 0; return -1; }
     static const uint32_t k_tp[12] = {0xa9be2be8, 0xa9017bed, 0xf9402be0, 0xf94037e1, 0xaa0803e2, 0x2a1b03e3, 0x52800004, 0x580000b0, 0xd63f0200, 0xa9417bed, 0xa8c22be8, 0xd65f03c0};
     static const uint32_t k_to[12] = {0xa9be2be8, 0xa9017bed, 0xf94027e0, 0xaa0d03e1, 0xf94065a2, 0x2a1303e3, 0x52800024, 0x580000b0, 0xd63f0200, 0xa9417bed, 0xa8c22be8, 0xd65f03c0};

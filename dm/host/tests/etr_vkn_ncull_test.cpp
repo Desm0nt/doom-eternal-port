@@ -54,10 +54,18 @@ VkShaderModule vkn_module_create(const uint32_t *w, size_t n) { return n > 5 && 
 uint64_t vkn_frame(void) { return g_frame; }
 uint64_t vkn_pool_map_gen(void) { return 1; }
 void vkn_rp_set_after_hook(void (*fn)(VkCommandBuffer, uint32_t)) { g_after = fn; }
+// [3.15б fix 27.11] a virtual pool's s1: [g_sp_lo, g_sp_mid) on the arena, [g_sp_mid, g_sp_hi) on another physical buffer at g_sp_off (pages
+// of one guest range in two physical runs; the guest bytes there are not what the GPU sees)
+static uint64_t g_sp_lo, g_sp_mid, g_sp_hi, g_sp_off; static VkBuffer g_sp_buf;
 int etr_vkn_pool_piece(const void *cpu, uint64_t n, VkBuffer *buf, uint64_t *off, uint64_t *len) {
     const uint8_t *p = (const uint8_t *)cpu;
+    if (g_sp_hi && (uint64_t)(uintptr_t)p >= g_sp_lo && (uint64_t)(uintptr_t)p < g_sp_hi) {
+        const uint64_t a = (uint64_t)(uintptr_t)p, end = a < g_sp_mid ? g_sp_mid : g_sp_hi;
+        if (a < g_sp_mid) { *buf = POOLBUF; *off = (uint64_t)(p - g_arena); } else { *buf = g_sp_buf; *off = g_sp_off + (a - g_sp_mid); }
+        *len = end - a < n ? end - a : n; return 0;
+    }
     if (p < g_arena || p + n > g_arena + ARENA) return -1;
-    *buf = POOLBUF; *off = (uint64_t)(p - g_arena); *len = (uint64_t)(g_arena + ARENA - p); return 0;
+    *buf = POOLBUF; *off = (uint64_t)(p - g_arena); const uint64_t rem = (uint64_t)(g_arena + ARENA - p); *len = rem < n ? rem : n; return 0;   // [3.15б fix 27.11] as etr_vkn_pool_piece: at most n
 }
 int etr_vkn_tricull_records(void) { return 0; }   // fwd_direct not applied: the records are read
 static int g_comp_reset;
@@ -92,6 +100,11 @@ VKAPI_ATTR void VKAPI_CALL vkCmdBindPipeline(VkCommandBuffer, VkPipelineBindPoin
 static etr_vkn_ncull_push g_push;
 VKAPI_ATTR void VKAPI_CALL vkCmdPushConstants(VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags, uint32_t off, uint32_t n, const void *v) { if (!off && n == sizeof g_push) memcpy(&g_push, v, n); }
 VKAPI_ATTR void VKAPI_CALL vkCmdDispatch(VkCommandBuffer, uint32_t x, uint32_t, uint32_t);
+static uint64_t g_copies;
+static uint8_t *fake_mem(VkBuffer b) { return b == POOLBUF ? g_arena : ((FakeBuf *)(uintptr_t)b)->mem; }
+VKAPI_ATTR void VKAPI_CALL vkCmdCopyBuffer(VkCommandBuffer, VkBuffer s, VkBuffer d, uint32_t n, const VkBufferCopy *r) {   // [3.15б fix 27.11] verify's list copies
+    for (uint32_t i = 0; i < n; i++) { memcpy(fake_mem(d) + r[i].dstOffset, fake_mem(s) + r[i].srcOffset, r[i].size); g_copies++; }
+}
 }
 
 // ---------------------------------------------------------------- the kernel on the CPU (hle_etr_vkn_ncull.comp, line by line)
@@ -101,6 +114,7 @@ static uint32_t index_at(uint64_t base, uint32_t i, uint32_t it) {
     return it == 2 ? w : it == 1 ? (w >> sh) & 0xffffu : (w >> sh) & 0xffu;
 }
 static uint64_t g_emul_tris;
+static int g_drop_store;   // [3.15б fix 27.11] the emulated kernel counts the runs of sampled packets but stores nothing (the phone's failure: verify must see it)
 VKAPI_ATTR void VKAPI_CALL vkCmdDispatch(VkCommandBuffer, uint32_t nwg, uint32_t, uint32_t) {
     g_disp++;
     for (uint32_t g = 0; g < nwg; g++) {
@@ -132,7 +146,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDispatch(VkCommandBuffer, uint32_t nwg, uint32_t
         if (g_push.stats) { uint32_t *s = (uint32_t *)(uintptr_t)g_push.stats; s[0] += cnt[0]; s[1] += kept; s[2] += cnt[2]; s[3] += cnt[3]; s[4] += cnt[4]; }
         uint32_t *rec = (uint32_t *)(uintptr_t)p.rec;
         uint32_t rw[5]; memcpy(rw, rec, 20);
-        etr_vkn_ncull_model_append(rw, (uint16_t *)(uintptr_t)p.s1, p.s1_slots, ix, vis, n);
+        etr_vkn_ncull_model_append(rw, (uint16_t *)(uintptr_t)p.s1, g_drop_store && p.verify ? 0u : p.s1_slots, ix, vis, n);
         memcpy(rec, rw, 4);   // (word 0 only, as the kernel's atomic add)
     }
 }
@@ -260,7 +274,8 @@ static void t_engine(int verify) {
     memcpy(vb, m.pos.data(), m.pos.size() * 4);
     // packets: (slot, word bits, triangles, index width); two of slot 9; odd / even firstIndex
     struct Spec { uint32_t slot, bits, tris; int u32; } spec[] = {{3, 0x4000, 1, 0}, {5, 0x4000 | 0x8000, 63, 0}, {9, 0, 64, 1}, {9, 0, 65, 0}, {11, 0x4000, 700, 0},
-                                                              {12, 0x4000, 129, 1}, {20, 0x4000 | 0x8000, 1000, 0}, {21, 0, 257, 0}, {22, 0x4000, 333, 1}, {30, 0x4000, 448, 0}};
+                                                              {12, 0x4000, 129, 1}, {20, 0x4000 | 0x8000, 1000, 0}, {21, 0, 257, 0}, {22, 0x4000, 333, 1}, {30, 0x4000, 448, 0},
+                                                              {41, 0, 100, 0}, {41, 0, 110, 1}, {41, 0, 120, 0}};   // [3.15б fix 27.11] one record, three draws (the phone's white holes)
     std::vector<Pk> pks; uint32_t tri0 = 0, first = 1; uint64_t ibo = 0;
     std::map<uint32_t, uint32_t> slot_first;
     const int K2d = etr_vkn_ncull_vs_kind(0x2d648f247a14270dull);
@@ -272,7 +287,7 @@ static void t_engine(int verify) {
         p.ib = (uint64_t)(uintptr_t)(ibm + ibo);
         for (uint32_t k = 0; k < p.tris * 3; k++) { const uint32_t vi = p.first_tri * 3 + k; if (p.u32) memcpy(ibm + ibo + 4 * k, &vi, 4); else { const uint16_t v16 = (uint16_t)vi; memcpy(ibm + ibo + 2 * k, &v16, 2); } }
         ibo += ((uint64_t)p.tris * 3 * (p.u32 ? 4 : 2) + 15) & ~15ull;
-        if (!slot_first.count(p.slot)) { slot_first[p.slot] = first; first += p.tris * 3 * 2 + 1; }   // (room for both packets of slot 9; odd starts)
+        if (!slot_first.count(p.slot)) { slot_first[p.slot] = first; first += p.tris * 3 * 3 + 1; }   // (room for the packets of slots 9 / 41; odd starts)
         setup_blocks(c13.data(), blkA.data(), blkB.data(), (int)pks.size());
         p.rows.resize((size_t)nrows * 4);
         for (int r = 0; r < nrows; r++) {
@@ -302,6 +317,7 @@ static void t_engine(int verify) {
     etr_vkn_ncull_flush(2, cbA, ETR_NC_W_INDIRECT);
     CHECK_EQ(g_disp - d0, 2); CHECK_EQ((uint64_t)g_comp_reset - comp0, 2); CHECK_EQ(etr_vkn_ncull_stat("noted"), pks.size());
     CHECK_EQ(etr_vkn_ncull_stat("flush_pass"), 1); CHECK_EQ(etr_vkn_ncull_stat("flush_ind"), 1);
+    CHECK_EQ(etr_vkn_ncull_stat("multi"), 3);   // [3.15б fix] slot 9: two draws, slot 41: three
     // the reference: per slot, the set of visible triangles from the raw inputs; every culled triangle rasterised
     std::map<uint32_t, std::multiset<std::array<uint16_t, 3>>> want, got;
     for (auto &p : pks) {
@@ -346,6 +362,7 @@ static void t_engine(int verify) {
         etr_vkn_ncull_in in0 = in_of(pks[0]); in0.word = 0; etr_vkn_ncull_note(2, cbB, 101, &in0);   // a new recording on cbB (word 0: skipped)
         etr_vkn_ncull_in in1 = in0; etr_vkn_ncull_note(2, cbA, 102, &in1);                             // cbA again: verify runs over recording 1's samples
         CHECK(etr_vkn_ncull_stat("v_pk") >= 1); CHECK_EQ(etr_vkn_ncull_stat("v_mis"), 0); CHECK_EQ(etr_vkn_ncull_stat("v_cover"), 0);
+        CHECK(etr_vkn_ncull_stat("v_list_pk") >= 1); CHECK_EQ(etr_vkn_ncull_stat("v_list"), 0); CHECK(g_copies >= 2);   // [3.15б fix] the lists as the draw reads them
         printf("verify: %llu sampled packets, %llu differing, %llu culled-but-covering\n", (unsigned long long)etr_vkn_ncull_stat("v_pk"),
                (unsigned long long)etr_vkn_ncull_stat("v_mis"), (unsigned long long)etr_vkn_ncull_stat("v_cover"));
         // a flipped bit is found: one more recording with a sampled packet, the emulated kernel lies about its first triangle
@@ -357,6 +374,17 @@ static void t_engine(int verify) {
         etr_vkn_ncull_note(2, cbB, 103, &in0); etr_vkn_ncull_note(2, cbA, 104, &in0);
         CHECK_EQ(g_flip_one, 0); CHECK(etr_vkn_ncull_stat("v_mis") >= m0 + 1);
         printf("verify: the flipped triangle is reported (%llu differing)\n", (unsigned long long)etr_vkn_ncull_stat("v_mis"));
+        // [3.15б fix 27.11] the phone's failure class: runs counted in the record but not stored where the shading draw reads them
+        for (auto &kv : slot_first) { uint32_t w[5] = {0, 1, kv.second, 0, 0}; memcpy(s0 + (size_t)kv.first * 20, w, 20); }
+        memset(s1, 0, 1u << 20);
+        g_drop_store = 1;
+        for (size_t i = 0; i < pks.size(); i++) { const etr_vkn_ncull_in in = in_of(pks[i]); etr_vkn_ncull_note(2, cbA, 106, &in); }
+        if (g_after) g_after(cbA, 2);
+        g_drop_store = 0;
+        const uint64_t l0 = etr_vkn_ncull_stat("v_list");
+        etr_vkn_ncull_note(2, cbB, 107, &in0); etr_vkn_ncull_note(2, cbA, 108, &in0);
+        CHECK(etr_vkn_ncull_stat("v_list") > l0);
+        printf("verify: kept triangles missing from the shading draw's list are reported (%llu)\n", (unsigned long long)(etr_vkn_ncull_stat("v_list") - l0));
     }
 }
 // [3.15б finish 27.11] every decompiled kind: the kernel's path (the block measured from the rows by probes + the epilogue of the kind) against
@@ -453,6 +481,53 @@ static void t_paths() {
            (unsigned long long)etr_vkn_ncull_stat("id_fmt"), (unsigned long long)etr_vkn_ncull_stat("idx_copy"), (unsigned long long)etr_vkn_ncull_stat("skip0"),
            (unsigned long long)etr_vkn_ncull_stat("lost_rec"), (unsigned long long)etr_vkn_ncull_stat("lost_room"));
 }
+// [3.15б fix 27.11] s1 in two physical runs: every record's list is read by the shading draw through etr_vkn_ncull_draw_ib's view, where
+// the kernel stored it (records in the second run: bound at their own piece); a record whose piece cannot be bound is lost (count 0, -1)
+static void t_split() {
+    etr_vkn_ncull_test_reset(1, 1);
+    memset(g_arena, 0, 2u << 20);
+    uint8_t *s0 = g_arena, *s1 = g_arena + (1u << 20), *vb = g_arena + (8u << 20);
+    VkBuffer ph = VK_NULL_HANDLE; VkBufferCreateInfo bci{}; bci.size = 4u << 20; vkCreateBuffer(g_dev.dev, &bci, nullptr, &ph);
+    VkDeviceMemory pm; VkMemoryAllocateInfo mai{}; mai.allocationSize = 4u << 20; vkAllocateMemory(g_dev.dev, &mai, nullptr, &pm); vkBindBufferMemory(g_dev.dev, ph, pm, 0);
+    g_sp_lo = (uint64_t)(uintptr_t)s1; g_sp_mid = g_sp_lo + 65536; g_sp_hi = g_sp_lo + (1u << 20); g_sp_buf = ph; g_sp_off = 1u << 20;
+    float q[6 * 4] = {0, 0, 5, 1, 1, 0, 5, 1, 0, 1, 5, 1, 2, 2, 5, 1, 3, 2, 5, 1, 2, 3, 5, 1}; memcpy(vb, q, sizeof q);
+    static uint16_t ib[6] = {0, 1, 2, 3, 4, 5};
+    const uint32_t firsts[3] = {8, 40001, 300};   // (halves: in the first run; in the second; the third record's run is placed below)
+    for (int r = 0; r < 3; r++) { uint32_t w[5] = {0, 1, firsts[r], 0, 0}; memcpy(s0 + (size_t)(r + 1) * 20, w, 20); }
+    const VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)0x1c0;
+    etr_vkn_ncull_in in{}; in.vs_key = 0x1234;   // (unknown VS: identity packets, every triangle appended)
+    in.s0 = {(uint64_t)(uintptr_t)s0, 16384 * 20}; in.s1 = {(uint64_t)(uintptr_t)s1, 1u << 20}; in.ib = (uint64_t)(uintptr_t)ib; in.isz = 2; in.count = 6;
+    in.nvn_fmt = 1; in.stride = 16; in.vb = {(uint64_t)(uintptr_t)vb, sizeof q};
+    for (int r = 0; r < 2; r++) for (int k = 0; k < 3; k++) { in.word = (uint32_t)(r + 1); etr_vkn_ncull_note(6, cb, 500, &in); }   // three draws a record
+    static uint8_t ib8[6] = {0, 1, 2, 3, 4, 5};   // a u8 list (its own index size, not read as u16)
+    { etr_vkn_ncull_in i8 = in; i8.ib = (uint64_t)(uintptr_t)ib8; i8.isz = 1; i8.word = 3; etr_vkn_ncull_note(6, cb, 500, &i8); }
+    { etr_vkn_ncull_in st = in; st.word = 3; st.not_list = 1; etr_vkn_ncull_note(6, cb, 500, &st); CHECK_EQ(etr_vkn_ncull_stat("topo"), 1); }   // (a strip: not culled)
+    if (g_after) g_after(cb, 6);
+    { uint32_t w[5]; memcpy(w, s0 + 3 * 20, 20); CHECK_EQ(w[0], 6); const uint16_t *l = (const uint16_t *)s1 + w[2]; CHECK(l[0] == 0 && l[1] == 1 && l[2] == 2 && l[3] == 3 && l[5] == 5); }
+    CHECK_EQ(etr_vkn_ncull_stat("s1_short"), 1); CHECK_EQ(etr_vkn_ncull_stat("lost_s1"), 0);
+    for (int r = 0; r < 2; r++) {
+        uint32_t w[5]; memcpy(w, s0 + (size_t)(r + 1) * 20, 20); CHECK_EQ(w[0], 18);
+        VkBuffer b = VK_NULL_HANDLE; uint64_t o = 0;
+        CHECK_EQ(etr_vkn_ncull_draw_ib((uint64_t)(uintptr_t)s1, (uint64_t)(uintptr_t)(s0 + (size_t)(r + 1) * 20), &b, &o), 1);
+        CHECK(b == (r ? ph : POOLBUF));
+        const uint16_t *l = (const uint16_t *)(fake_mem(b) + o) + w[2];   // what vkCmdDrawIndexedIndirect reads: the bound buffer at firstIndex
+        int ok = 1; for (uint32_t i = 0; i < w[0]; i++) ok &= l[i] == ib[i % 6];
+        CHECK(ok);
+    }
+    CHECK_EQ(etr_vkn_ncull_stat("draw_ib_moved"), 1);
+    // the same guest s1 bytes of record 2 are NOT what the draw reads (the second run is elsewhere): the old base binding would lose it
+    { const uint16_t *g = (const uint16_t *)s1 + firsts[1]; CHECK(g[0] == 0 && g[1] == 0 && g[2] == 0); }
+    // a second run placed below 2 x firstIndex in its buffer: unbindable - the record is lost, the draw path says -1
+    g_sp_off = 0; etr_vkn_ncull_test_reset(1, 1);
+    in.word = 2; etr_vkn_ncull_note(6, cb, 501, &in); if (g_after) g_after(cb, 6);
+    CHECK_EQ(etr_vkn_ncull_stat("lost_s1"), 1); CHECK_EQ(etr_vkn_ncull_stat("s1_beyond"), 1);
+    { in.word = 1; etr_vkn_ncull_note(6, cb, 502, &in); if (g_after) g_after(cb, 6); }   // (registers the binding again after the reset)
+    VkBuffer b = VK_NULL_HANDLE; uint64_t o = 0;
+    CHECK_EQ(etr_vkn_ncull_draw_ib((uint64_t)(uintptr_t)s1, (uint64_t)(uintptr_t)(s0 + 2 * 20), &b, &o), -1);
+    CHECK_EQ(etr_vkn_ncull_draw_ib((uint64_t)(uintptr_t)s1 + 2, (uint64_t)(uintptr_t)(s0 + 2 * 20), &b, &o), 0);   // (another index buffer: not ours)
+    printf("split: s1 in two physical runs: lists read where the kernel stored them (one draw bound at its own piece), an unbindable record lost: as expected\n");
+    g_sp_hi = 0; vkDestroyBuffer(g_dev.dev, ph, nullptr); vkFreeMemory(g_dev.dev, pm, nullptr);
+}
 int main() {
     g_arena = (uint8_t *)aligned_alloc(4096, ARENA);
     g_dev.dev = (VkDevice)(uintptr_t)0x5; g_dev.phys = (VkPhysicalDevice)(uintptr_t)0x6; g_dev.props.apiVersion = VK_API_VERSION_1_1;
@@ -464,6 +539,7 @@ int main() {
     CHECK_EQ(etr_vkn_ncull_writer(), 1); CHECK_EQ(etr_vkn_ncull_mode(), 1);
     t_engine(0);
     t_paths();
+    t_split();   // [3.15б fix 27.11]
     t_kinds();
     t_engine(1);
     etr_vkn_ncull_census();
