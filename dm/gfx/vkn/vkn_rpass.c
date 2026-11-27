@@ -22,6 +22,7 @@ enum { NA = VKN_RP_COLORS + 1, DI = VKN_RP_COLORS, RP_MAX = 512, FB_MAX = 128, L
 
 static vkn_rp_stats g_st;
 #define ST(f, v) __atomic_add_fetch(&g_st.f, (v), RLX)
+static void (*g_ev_hook)(const vkn_rp_ev *e);   // [ghost 27.11] vkn_rp_set_ev_hook (below)
 static int g_plan;   // [4.2 27.11] DM_VK_NATIVE_PLAN as the game side set it (vkn_rp_plan_set); 0 = package 2.4
 void vkn_rp_plan_set(int mode) { g_plan = mode < 0 || mode > VKN_RP_PLAN_VERIFY ? VKN_RP_PLAN_OFF : mode; }
 int vkn_rp_plan(void) { return g_plan; }
@@ -159,6 +160,17 @@ struct vkn_rp_rec {
     const VkRect2D *q_rect;   // the first draw's rectangle while vkn_rp_inside_rect begins the pass
     uint64_t would_bytes;     // =2: the model bytes the predicted area would have saved (taken back at a would-grow)
 };
+static void ev_att(vkn_rp_ev *e, const vkn_rp_rec *r) {   // [ghost 27.11] the set: colours, then the depth
+    e->ctx = r->ctx; e->natt = 0;
+    for (uint32_t i = 0; i < r->n && i < VKN_RP_COLORS; i++) e->img[e->natt++] = r->c[i].img;
+    e->img[VKN_RP_COLORS] = r->has_d ? r->d.img : NULL;
+}
+static void ev_clear(const vkn_rp_rec *r, int kind, uint32_t att, const VkRect2D *rect, const VkClearValue *v, const VkRect2D *old, int fixed) {
+    if (!g_ev_hook) return;
+    vkn_rp_ev e; memset(&e, 0, sizeof e); ev_att(&e, r);
+    e.kind = kind; e.att = att; if (rect) e.rect = *rect; if (v) e.v = *v; if (old) e.rect_old = *old; e.fixed = fixed; e.sc_on = r->has_sc;
+    g_ev_hook(&e);
+}
 vkn_rp_rec *vkn_rp_rec_new(uint32_t ctx) { vkn_rp_rec *r = calloc(1, sizeof *r); if (r) { r->ctx = ctx; r->log_i = -1; r->pe_i = -1; } return r; }
 uint64_t vkn_rp_first_set(const vkn_rp_rec *r) { return r ? r->first_set : 0; }
 uint64_t vkn_rp_last_set(const vkn_rp_rec *r) { return r ? r->last_set : 0; }
@@ -173,6 +185,12 @@ int vkn_rp_is_target(const vkn_rp_rec *r, const vkn_img *im) {   // [3.14]
     return r->has_d && r->d.img == im ? 2 : 0;
 }
 int vkn_rp_is_open(const vkn_rp_rec *r) { return r && r->open; }
+uint32_t vkn_rp_set_imgs(const vkn_rp_rec *r, vkn_img **out, uint32_t cap) {   // [ghost 27.11] the current set's images (colours, then depth)
+    uint32_t n = 0; if (!r) return 0;
+    for (uint32_t i = 0; i < r->n && n < cap; i++) if (r->c[i].img) out[n++] = r->c[i].img;
+    if (r->has_d && r->d.img && n < cap) out[n++] = r->d.img;
+    return n;
+}
 const vkn_rp_info *vkn_rp_open_info(const vkn_rp_rec *r) { return r && r->open ? &r->info : NULL; }
 
 static uint32_t mipd(uint32_t s, uint32_t l) { s >>= l; return s ? s : 1; }
@@ -206,6 +224,14 @@ static void (*g_flush_hook)(uint32_t ctx);   // [3.8 26.11] vkn_rp_set_flush_hoo
 void vkn_rp_set_flush_hook(void (*fn)(uint32_t ctx)) { g_flush_hook = fn; }
 static void (*g_written_hook)(VkCommandBuffer, uint32_t, vkn_img *const *, uint32_t);   // [С4/1 fast30] vkn_rp_set_written_hook
 void vkn_rp_set_written_hook(void (*fn)(VkCommandBuffer cb, uint32_t ctx, vkn_img *const *imgs, uint32_t n)) { g_written_hook = fn; }
+// [ghost 27.11] DM_VK_NATIVE_GHOST (vkn_rp_ghost_set; 1 default): a clear remembered for a target whose pass has not begun is no longer
+// REPLACED by a later clear of the same target that does not cover it (the first one's texels stayed as they were: the ghost); the
+// remembered clears run first (an image clear / a clear-only pass), as the old path runs every clear at once. 0 = replaced (as fast35).
+static int g_ghost = 1;
+void vkn_rp_ghost_set(int on) { g_ghost = on ? 1 : 0; }
+int vkn_rp_ghost(void) { return g_ghost; }
+// (g_ev_hook: declared at the top)
+void vkn_rp_set_ev_hook(void (*fn)(const vkn_rp_ev *e)) { g_ev_hook = fn; }
 // ---- [4.2 27.11] rectangles and the plan's history ----
 static int rc_empty(const VkRect2D *a) { return !a->extent.width || !a->extent.height; }
 static int rc_inside(const VkRect2D *in, const VkRect2D *out) {   // in lies inside out (an empty in: anywhere)
@@ -279,6 +305,7 @@ static void end_pass(vkn_rp_rec *r, int why) {
     r->open = 0; r->closed_set = r->open_set; r->log_i = -1;
     ST(ends, 1); ST(ends_why[why], 1); r->last_why = (uint32_t)why;
     if (why != VKN_RP_WHY_GROW) pe_done(r);   // [4.2] (a grow continues the same instance)
+    if (g_ev_hook) { vkn_rp_ev e; memset(&e, 0, sizeof e); ev_att(&e, r); e.kind = VKN_RP_EV_END; e.why = why; e.area = r->area; g_ev_hook(&e); }   // [ghost 27.11]
     if (g_after_hook) g_after_hook(r->cb, r->ctx);   // [3.15б 27.11] the pre-pass packets' compute cull
     if (g_written_hook) {   // [С4/1 fast30] the targets of the pass that just ended (the set is still the pass's: vkn_rp_targets ends first)
         vkn_img *w[NA]; uint32_t nw = 0;
@@ -306,6 +333,7 @@ static void flush_pending(vkn_rp_rec *r) {
         barrier(r->cb, im, VK_IMAGE_ASPECT_COLOR_BIT, rest, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, ANY_WRITE, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
         const VkImageSubresourceRange sr = {VK_IMAGE_ASPECT_COLOR_BIT, r->c[i].level, 1, r->c[i].layer, 1};
         vkCmdClearColorImage(r->cb, im->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &r->pv[i].color, 1, &sr); vkn_img_stamp_by(im, (int)r->ctx, VKN_WK_CLEAR);   // [pic29] [fast31] by whom
+        ev_clear(r, VKN_RP_EV_CLEAR_IMG, i, &r->prect[i], &r->pv[i], NULL, 0);   // [ghost 27.11]
         barrier(r->cb, im, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, rest, VK_ACCESS_TRANSFER_WRITE_BIT, ANY_READ | ANY_WRITE, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
         ST(clears_img, 1);
         if (g_written_hook) g_written_hook(r->cb, r->ctx, &im, 1);   // [С4/1 fast30]
@@ -316,7 +344,7 @@ static void flush_pending(vkn_rp_rec *r) {
         barrier(r->cb, im, all, rest, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, ANY_WRITE, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
         const VkClearDepthStencilValue v = {r->pv[DI].depthStencil.depth, r->pstencil};
         const VkImageSubresourceRange sr = {a & all, r->d.level, 1, r->d.layer, 1};
-        if (sr.aspectMask) { vkCmdClearDepthStencilImage(r->cb, im->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &sr); vkn_img_stamp_by(im, (int)r->ctx, VKN_WK_CLEAR); }   // [pic29]
+        if (sr.aspectMask) { vkCmdClearDepthStencilImage(r->cb, im->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &sr); vkn_img_stamp_by(im, (int)r->ctx, VKN_WK_CLEAR); ev_clear(r, VKN_RP_EV_CLEAR_IMG, DI, &r->prect[DI], &r->pv[DI], NULL, 0); }   // [pic29]
         barrier(r->cb, im, all, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, rest, VK_ACCESS_TRANSFER_WRITE_BIT, ANY_READ | ANY_WRITE, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
         ST(clears_img, 1);
         if (g_written_hook) g_written_hook(r->cb, r->ctx, &im, 1);   // [С4/1 fast30]
@@ -438,7 +466,14 @@ static int begin_pass(vkn_rp_rec *r, int clear_only, int grow) {
         if (r->pend_s && !r->psfull && (all & VK_IMAGE_ASPECT_STENCIL_BIT)) { VkClearValue v; v.depthStencil.depth = 0; v.depthStencil.stencil = r->pstencil; ca[nca] = (VkClearAttachment){VK_IMAGE_ASPECT_STENCIL_BIT, 0, v}; cr[nca] = (VkClearRect){r->psrect, 0, 1}; nca++; }
     }
     int cleared = 0;
-    for (uint32_t i = 0; i < nca; i++) if (cr[i].rect.extent.width && cr[i].rect.extent.height) { vkCmdClearAttachments(r->cb, 1, &ca[i], 1, &cr[i]); ST(clears_att, 1); cleared = 1; }
+    if (g_ev_hook) {   // [ghost 27.11] the begin: load ops (CLEAR = a folded full clear), the render area
+        vkn_rp_ev e; memset(&e, 0, sizeof e); ev_att(&e, r); e.kind = VKN_RP_EV_BEGIN; e.area = area; e.w = w; e.h = h; e.clear_only = clear_only; e.grow = grow; e.narrowed = r->narrowed;
+        for (uint32_t i = 0; i < r->n && i < VKN_RP_COLORS; i++) { e.load[i] = k.load[i]; if (k.load[i]) e.lv[i] = r->pv[i]; }
+        e.load[VKN_RP_COLORS] = (uint8_t)(k.load[DI] | k.sload << 1); e.lv[VKN_RP_COLORS] = r->pv[DI];
+        g_ev_hook(&e);
+    }
+    for (uint32_t i = 0; i < nca; i++) if (cr[i].rect.extent.width && cr[i].rect.extent.height) { vkCmdClearAttachments(r->cb, 1, &ca[i], 1, &cr[i]); ST(clears_att, 1); cleared = 1;
+        ev_clear(r, VKN_RP_EV_CLEAR_ATT, ca[i].aspectMask == VK_IMAGE_ASPECT_COLOR_BIT ? ca[i].colorAttachment : DI, &cr[i].rect, &ca[i].clearValue, NULL, 1); }   // [ghost 27.11] (fixed 1: folded at the begin)
     if (cleared) vkn_drvw_cleared((int)r->ctx);   // [4.3 27.11]
     ST(clears_folded, folded);
     clear_pending(r);
@@ -498,6 +533,20 @@ void vkn_rp_targets(vkn_rp_rec *r, uint32_t n, const vkn_rp_att *color, const vk
 }
 void vkn_rp_scissor(vkn_rp_rec *r, int32_t x, int32_t y, int32_t w, int32_t h) { if (r) { r->has_sc = 1; r->sc[0] = x; r->sc[1] = y; r->sc[2] = w; r->sc[3] = h; } }
 void vkn_rp_scissor_reset(vkn_rp_rec *r) { if (r) r->has_sc = 0; }
+// [ghost 27.11] A remembered clear of attachment j (DI: depth / stencil) would be replaced by one that does not cover it: counted, named,
+// and with DM_VK_NATIVE_GHOST=1 every remembered clear runs now (flush_pending: an image clear, or a clear-only pass for partial ones).
+static void pend_replace(vkn_rp_rec *r, uint32_t j, const VkRect2D *now) {
+    ST(clears_replaced, 1);
+    const VkRect2D old = j == DI && !r->pend[DI] ? r->psrect : r->prect[j];
+    ev_clear(r, VKN_RP_EV_CLEAR_REPLACED, j == DI ? VKN_RP_COLORS : j, now, &r->pv[j], &old, g_ghost);
+    static _Atomic int told;
+    if (atomic_fetch_add(&told, 1) < 16)
+        vkn_logf("pass [ghost 27.11]: ctx %u: a remembered clear of %s #%llx (%d,%d %ux%u) %s by a clear of (%d,%d %ux%u) before any pass began (DM_VK_NATIVE_GHOST=%d)",
+                 r->ctx, j == DI ? "depth / stencil" : "colour", (unsigned long long)(j == DI ? (r->d.img ? r->d.img->tag : 0) : (r->c[j].img ? r->c[j].img->tag : 0)),
+                 old.offset.x, old.offset.y, old.extent.width, old.extent.height, g_ghost ? "runs first instead of being replaced" : "LOST (replaced)",
+                 now->offset.x, now->offset.y, now->extent.width, now->extent.height, g_ghost);
+    if (g_ghost) { ST(clears_replaced_run, 1); flush_pending(r); }
+}
 void vkn_rp_clear_color(vkn_rp_rec *r, uint32_t idx, const VkClearColorValue *v, uint32_t mask) {
     if (!r || !v) return;
     if (idx >= r->n || !r->c[idx].img || !(mask & 0xf)) { ST(clears_lost, 1); return; }
@@ -510,9 +559,12 @@ void vkn_rp_clear_color(vkn_rp_rec *r, uint32_t idx, const VkClearColorValue *v,
         if (g_flush_hook) g_flush_hook(r->ctx);   // [3.8 26.11] (draws before the clear stay before it)
         vkCmdClearAttachments(r->cb, 1, &ca, 1, &cr); ST(clears_att, 1);
         vkn_drvw_cleared((int)r->ctx);   // [4.3 27.11] DM_GFX_CLEAR_REBIND
+        ev_clear(r, VKN_RP_EV_CLEAR_ATT, idx, &rect, &ca.clearValue, NULL, 0);   // [ghost 27.11]
         return;
     }
+    if (r->pend[idx] && !rc_inside(&r->prect[idx], &rect)) pend_replace(r, idx, &rect);   // [ghost 27.11] the remembered one is not covered by this one
     r->pend[idx] = 1; r->pv[idx].color = *v; r->prect[idx] = rect; r->pfull[idx] = (uint8_t)full;
+    { VkClearValue cv; cv.color = *v; ev_clear(r, VKN_RP_EV_CLEAR_PEND, idx, &rect, &cv, NULL, 0); }
 }
 void vkn_rp_clear_ds(vkn_rp_rec *r, int depth_on, float depth, int stencil_on, uint32_t stencil) {
     if (!r || (!depth_on && !stencil_on)) return;
@@ -530,8 +582,11 @@ void vkn_rp_clear_ds(vkn_rp_rec *r, int depth_on, float depth, int stencil_on, u
         if (g_flush_hook) g_flush_hook(r->ctx);   // [3.8 26.11]
         vkCmdClearAttachments(r->cb, 1, &ca, 1, &cr); ST(clears_att, 1);
         vkn_drvw_cleared((int)r->ctx);   // [4.3 27.11] DM_GFX_CLEAR_REBIND
+        ev_clear(r, VKN_RP_EV_CLEAR_ATT, DI, &rect, &ca.clearValue, NULL, 0);   // [ghost 27.11]
         return;
     }
+    if ((depth_on && r->pend[DI] && !rc_inside(&r->prect[DI], &rect)) || (stencil_on && r->pend_s && !rc_inside(&r->psrect, &rect))) pend_replace(r, DI, &rect);   // [ghost 27.11]
+    { VkClearValue cv; cv.depthStencil.depth = depth; cv.depthStencil.stencil = stencil & 0xff; ev_clear(r, VKN_RP_EV_CLEAR_PEND, DI, &rect, &cv, NULL, 0); }
     if (depth_on) { r->pend[DI] = 1; r->pv[DI].depthStencil.depth = depth; r->prect[DI] = rect; r->pfull[DI] = (uint8_t)full; }
     if (stencil_on) { r->pend_s = 1; r->pstencil = stencil & 0xff; r->psrect = rect; r->psfull = (uint8_t)full; }
 }

@@ -64,6 +64,10 @@ int etr_vkn_sort_take(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p);
 // Replay what ctx holds (nothing held: one branch). Called by the vkn_rpass flush hook, by the draw path before a draw it records itself,
 // by the visibility entries. After a replay the draw path's and 2.2's bound state of ctx are forgotten (etr_vkn_draw_forget / state_forget).
 void etr_vkn_sort_flush(int ctx);
+// [3.6б-2] etr_vkn_sort_take + the draw's merge facts (hle_etr_vkn_merge.h; x NULL = as etr_vkn_sort_take): at DM_VK_NATIVE_MERGE=1 the
+// sorted replay hands such packets to the merge's runs - the sort makes equal pipelines neighbours, the merge turns them into one command.
+struct etr_vkn_mx;
+int etr_vkn_sort_take_mx(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const struct etr_vkn_mx *x);
 // [3.6б 27.11] etr_vkn_sort_flush also records the merge's held run (hle_etr_vkn_merge.c) - first: a run always came before the list.
 // _held: only when the list holds packets (before the merge takes a draw: the packets came before it; the run is recorded first again).
 void etr_vkn_sort_flush_held(int ctx);

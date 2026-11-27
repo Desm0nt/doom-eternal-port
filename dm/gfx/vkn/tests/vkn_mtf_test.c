@@ -311,10 +311,85 @@ static void test_rules(void) {
     const VkViewport v = vkn_rp_viewport(0, 0, 1280, 720, 0, 1); CHECK(v.y == 720 && v.height == -720);
 }
 
+// [ghost 27.11] two scissored clears of one target before its pass begins: the old path runs each at once, so both rectangles are cleared;
+// with DM_VK_NATIVE_GHOST=0 the second replaced the first (its rectangle kept the old texels = the ghost). The D16 content model checks it.
+static int g_ev_n[VKN_RP_EV_N];
+static void ev_count(const vkn_rp_ev *e) { if (e->kind >= 0 && e->kind < VKN_RP_EV_N) g_ev_n[e->kind]++; }
+static void test_ghost(void) {
+    for (int on = 0; on < 2; on++) {
+        mk_depth_on = 1; vkn_rp_ghost_set(on); memset(g_ev_n, 0, sizeof g_ev_n); vkn_rp_set_ev_hook(ev_count);
+        vkn_rp_stats a, b; vkn_rp_stats_get(&a);
+        vkn_img *z = mkimg(VK_FORMAT_D16_UNORM, 32, 32, DS), *x = mkimg(VK_FORMAT_R8G8B8A8_UNORM, 32, 32, RT); CHECK(z && x);
+        const uint32_t slot = 1;
+        vkn_mtf_wait(g_slot_serial[2][slot], UINT64_MAX);
+        VkCommandBuffer cb = vkn_mtf_begin(2, slot); vkn_rp_rec *r = g_rec[2]; vkn_rp_rec_begin(r, cb, slot);
+        vkn_rp_att az = {z, 0, 0, 0}, ax = {x, 0, 0, 0};
+        vkn_rp_targets(r, 0, NULL, &az);
+        vkn_rp_scissor(r, 0, 0, 8, 8); vkn_rp_clear_ds(r, 1, 1.0f, 0, 0);
+        vkn_rp_scissor(r, 16, 16, 8, 8); vkn_rp_clear_ds(r, 1, 1.0f, 0, 0);   // does not cover the first: replaced (0) / the first runs (1)
+        vkn_rp_scissor(r, 12, 12, 16, 16); vkn_rp_clear_ds(r, 1, 1.0f, 0, 0);   // covers the remembered one: no loss, not counted
+        vkn_rp_scissor_reset(r);
+        vkn_rp_outside(r);
+        const VkClearColorValue red = {{1, 0, 0, 1}};
+        vkn_rp_targets(r, 1, &ax, NULL);
+        vkn_rp_scissor(r, 0, 0, 8, 8); vkn_rp_clear_color(r, 0, &red, 0xf);
+        vkn_rp_scissor_reset(r); vkn_rp_clear_color(r, 0, &red, 0xf);   // a full one covers the remembered one: not counted
+        CHECK_EQ(vkn_rp_inside(r, NULL), 0);
+        vkn_rp_rec_close(r); vkn_mtf_end(2); g_slot_serial[2][slot] = vkn_mtf_queue(2); vkn_mtf_flush();
+        CHECK(vkn_mtf_wait(g_slot_serial[2][slot], UINT64_MAX));
+        vkn_rp_stats_get(&b);
+        CHECK_EQ(b.clears_replaced - a.clears_replaced, 1); CHECK_EQ(b.clears_replaced_run - a.clears_replaced_run, (uint64_t)on);
+        CHECK_EQ(g_ev_n[VKN_RP_EV_CLEAR_REPLACED], 1); CHECK_EQ(g_ev_n[VKN_RP_EV_CLEAR_PEND], 5);
+        CHECK_EQ(g_ev_n[VKN_RP_EV_BEGIN], on ? 3 : 2); CHECK_EQ(g_ev_n[VKN_RP_EV_END], on ? 3 : 2);
+        mk_obj *o = mk_obj_of((uint64_t)(uintptr_t)z->img);
+        CHECK(o && o->dpx);
+        if (o && o->dpx) {
+            CHECK_EQ(o->dpx[2 * 32 + 2], on ? 0xffff : 0);   // the first rectangle: cleared only when it runs first (else the zero fill of the first use)
+            CHECK_EQ(o->dpx[20 * 32 + 20], 0xffff); CHECK_EQ(o->dpx[12 * 32 + 12], 0xffff); CHECK_EQ(o->dpx[10 * 32 + 10], 0); CHECK_EQ(o->dpx[30 * 32 + 30], 0);
+        }
+        vkn_rp_set_ev_hook(NULL);
+    }
+    mk_depth_on = 0; vkn_rp_ghost_set(1);
+}
+
+// [ovl 27.11] the timeline's stamps: every submit framed by a stamp pair (first and last buffer), the hook sees every submit with its newest
+// serial, vkn_mtf_stamps_take hands each finished submit once with GPU end >= begin; off again: submits as before
+static _Atomic int g_tl_sub; static _Atomic uint64_t g_tl_last;
+static void tl_hook(int ev, uint64_t a, uint64_t b, uint64_t t) { (void)b; (void)t; if (ev == VKN_MTF_TL_SUBMIT) { atomic_fetch_add(&g_tl_sub, 1); atomic_store(&g_tl_last, a); } }
+static void test_stamps(void) {
+    extern void vkn_mtf_test_set_stamps(int);
+    vkn_mtf_test_set_stamps(1); vkn_mtf_set_tl(tl_hook);
+    const int sub0 = mk_submits, h0 = atomic_load(&g_tl_sub);
+    uint64_t fs[4];
+    for (int f = 0; f < 4; f++) {
+        frame(f, 0, &fs[f]);
+        VkCommandBuffer b[64]; const uint32_t n = vkn_mtf_last_submit(b, 64);
+        CHECK(n >= NCTX + 2);
+        int ctx_first = 0; for (uint32_t i = 0; i < n; i++) if (b[i] == vkn_mt_vk_cb_slot(0, vkn_mt_slot(0))) { ctx_first = (int)i; break; }
+        CHECK(ctx_first >= 1);                                                       // the top stamp before the contexts (and the prologue)
+        CHECK(b[n - 1] != vkn_mt_vk_cb_slot(NCTX - 1, vkn_mt_slot(NCTX - 1)));      // the bottom stamp after them
+        CHECK(b[n - 2] == vkn_mt_vk_cb_slot(NCTX - 1, vkn_mt_slot(NCTX - 1)));
+        CHECK_EQ(atomic_load(&g_tl_last), fs[f]);
+        CHECK(vkn_mtf_wait(fs[f], UINT64_MAX));
+    }
+    CHECK_EQ(atomic_load(&g_tl_sub) - h0, mk_submits - sub0);
+    vkn_mtf_stamp st[64]; const int n = vkn_mtf_stamps_take(st, 64);
+    CHECK(n >= 4);
+    int found = 0; for (int i = 0; i < n; i++) { CHECK(st[i].gpu_end_ns >= st[i].gpu_begin_ns); CHECK(st[i].cpu_ns > 0); for (int f = 0; f < 4; f++) found += st[i].last == fs[f]; }
+    CHECK_EQ(found, 4);
+    CHECK_EQ(vkn_mtf_stamps_take(st, 64), 0);   // each once
+    vkn_mtf_test_set_stamps(0); vkn_mtf_set_tl(NULL);
+    uint64_t s; frame(4, 0, &s); CHECK(in_order());
+    VkCommandBuffer b[64]; CHECK_EQ(vkn_mtf_last_submit(b, 64) >= NCTX && b[vkn_mtf_last_submit(b, 64) - 1] == vkn_mt_vk_cb_slot(NCTX - 1, vkn_mt_slot(NCTX - 1)), 1);
+    CHECK(vkn_mtf_wait(s, UINT64_MAX));
+    vkn_mtf_stats ss; vkn_mtf_stats_get(&ss); CHECK_EQ(ss.stamps_lost, 0);
+    printf("stamps: %d submits stamped, %d taken, skipped %llu\n", mk_submits - sub0, n, (unsigned long long)ss.stamps_skipped);
+}
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     vkn_set_mode(VKN_NATIVE);
     mk_validate_on = 1; mk_fence_hold = 1;
+    mk_ts_period = 52.083f;   // [ovl 27.11] timestamps on the queue (the stamps test; nothing else reads it here)
     const uint8_t fl[2] = {VKN_MT_K_SETUP, VKN_MT_K_SETUP};
     const vkn_mt_cfg mc = {.nctx = NCTX, .ctx_name = k_ctx, .nkind = 2, .kind_name = k_kind, .kind_flags = fl};
     CHECK_EQ(vkn_mt_init(&mc), 0);
@@ -332,6 +407,8 @@ int main(void) {
     test_present();
     test_prologue();
     test_rules();
+    test_ghost();
+    test_stamps();   // [ovl 27.11]
     vkn_mtf_stats s; vkn_mtf_stats_get(&s);
     printf("stats: begins %llu queued %llu flushes %llu submits %llu early %llu ring waits %llu gates %llu forced %llu prologues %llu presents %llu fails %llu/%llu\n",
            (unsigned long long)s.begins, (unsigned long long)s.queued, (unsigned long long)s.flushes, (unsigned long long)s.submits, (unsigned long long)s.early_flushes,

@@ -22,7 +22,7 @@ extern int dm_vk_present_image_rest(VkImage image, VkFormat format, uint32_t wid
 // The safe-mode ladder (gfx/vulkan/engine/xbg_safe_mode.inc; weak): a lost device / a fence that never signals, once per process.
 extern int xbg_safe_mode_record(const char *why) __attribute__((weak));
 
-enum { SUBS = 64, LIST = 96, PRO_RING = 8, PRES_RING = 4, LAST_MAX = 64 };
+enum { SUBS = 64, LIST = 96, PRO_RING = 8, PRES_RING = 4, LAST_MAX = 64, STAMPS = 32 };
 enum { FENCE_CAP_NS = 5000000000ull };
 enum { B_IDLE, B_REC, B_ENDED, B_LISTED, B_SUBMITTED };
 
@@ -31,6 +31,8 @@ typedef struct { uint64_t serial; uint8_t state, gated; const volatile uint32_t 
 typedef struct { uint32_t slot; int open; mtf_buf b[VKN_MT_RING]; } mtf_ctx;
 typedef struct { VkFence fence; uint64_t last; uint8_t busy, freeme; uint32_t waiters; } mtf_sub;
 typedef struct { uint32_t ctx, slot; uint64_t serial; uint64_t blocked_ns; } mtf_item;
+// [ovl 27.11] a pair of pre-recorded timestamp buffers around one submit (the timeline); reusable once its submit finished
+typedef struct { VkCommandBuffer top, bot; uint64_t last, cpu_ns; uint32_t nbuf, cause; uint8_t used, read; } mtf_stamp;
 
 static struct {
     int on, vk; vkn_mtf_cfg cfg; VkDevice dev; VkQueue queue;
@@ -50,6 +52,8 @@ static struct {
     PFN_vkCreateEvent ev_create; PFN_vkDestroyEvent ev_destroy; PFN_vkResetEvent ev_reset; PFN_vkGetEventStatus ev_status; PFN_vkCmdSetEvent ev_cmd_set;
     // [С4/1 fast28 26.11] the failure hook, the device-lost latch, the contexts of the submit in progress (under mu)
     vkn_mtf_fail_fn fail_fn; int lost_stop, failed_once; _Atomic int lost; uint32_t cur_mask;
+    // [ovl 27.11] the timeline: its hook, the GPU stamps (query pool of 2 x STAMPS, the ring of buffer pairs; made at the first submit)
+    vkn_mtf_tl_fn tl; VkQueryPool sq; mtf_stamp stamp[STAMPS]; uint32_t st_cur; int st_tried; double tick_ns;
 } g = {.mu = PTHREAD_MUTEX_INITIALIZER};
 #define ST(f, v) __atomic_add_fetch(&g.st.f, (v), __ATOMIC_RELAXED)
 static uint64_t done_get(void) { return atomic_load_explicit(&g.done, memory_order_acquire); }
@@ -81,6 +85,8 @@ int vkn_mtf_on(void) { return g.on; }
 int vkn_mtf_submit_mode(void) { return g.cfg.submit; }
 void vkn_mtf_test_set_submit(int m);   // host tests: the submit mode at run time (one process has one core instance)
 void vkn_mtf_test_set_submit(int m) { pthread_mutex_lock(&g.mu); g.cfg.submit = m; pthread_mutex_unlock(&g.mu); }
+void vkn_mtf_test_set_stamps(int on);   // [ovl 27.11] host tests: the timeline's stamps at run time (made at the next submit)
+void vkn_mtf_test_set_stamps(int on) { pthread_mutex_lock(&g.mu); g.cfg.stamps = on; pthread_mutex_unlock(&g.mu); }
 int vkn_mtf_init(const vkn_mtf_cfg *cfg) {
     if (g.on) return 0;
     if (!cfg || !cfg->nctx || cfg->nctx > VKN_MT_CTX_MAX || !vkn_mt_on()) { vkn_logf(RED "mtf: bad configuration or vkn_mt not initialised"); return -1; }
@@ -181,22 +187,55 @@ int vkn_mtf_prologue(vkn_mtf_pro_fn fn, void *arg) {
     return rc;
 }
 
+// [ovl 27.11] the stamp ring (under mu, a device): a query pool and 2 x STAMPS buffers recorded once (reset the pair + a BOTTOM_OF_PIPE
+// timestamp / a BOTTOM_OF_PIPE timestamp); without timestamps on the queue (timestampPeriod 0) the timeline stays CPU only
+static void stamps_init_locked(void) {
+    g.st_tried = 1;
+    const vkn_dev *d = vkn_device();
+    if (!d || d->props.limits.timestampPeriod <= 0.0f) { vkn_logf("mtf: no GPU timestamps on this device: the frame timeline is CPU only"); return; }
+    const VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 * STAMPS};
+    if (vkCreateQueryPool(g.dev, &qi, NULL, &g.sq) != VK_SUCCESS) { g.sq = VK_NULL_HANDLE; vkn_logf(RED "mtf: timeline query pool not created: CPU only"); return; }
+    VkCommandBuffer cb[2 * STAMPS];
+    const VkCommandBufferAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g.pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 2 * STAMPS};
+    VkResult r = vkAllocateCommandBuffers(g.dev, &ai, cb);
+    const VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    for (uint32_t i = 0; i < STAMPS && r == VK_SUCCESS; i++) {
+        g.stamp[i].top = cb[2 * i]; g.stamp[i].bot = cb[2 * i + 1];
+        if ((r = vkBeginCommandBuffer(g.stamp[i].top, &bi)) != VK_SUCCESS) break;
+        vkCmdResetQueryPool(g.stamp[i].top, g.sq, 2 * i, 2);
+        vkCmdWriteTimestamp(g.stamp[i].top, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g.sq, 2 * i);
+        if ((r = vkEndCommandBuffer(g.stamp[i].top)) != VK_SUCCESS) break;
+        if ((r = vkBeginCommandBuffer(g.stamp[i].bot, &bi)) != VK_SUCCESS) break;
+        vkCmdWriteTimestamp(g.stamp[i].bot, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g.sq, 2 * i + 1);
+        r = vkEndCommandBuffer(g.stamp[i].bot);
+    }
+    if (r != VK_SUCCESS) { vkDestroyQueryPool(g.dev, g.sq, NULL); g.sq = VK_NULL_HANDLE; vkn_logf(RED "mtf: timeline stamp buffers not recorded (VkResult %d): CPU only", (int)r); return; }
+    g.tick_ns = d->props.limits.timestampPeriod;
+    vkn_logf("mtf: frame timeline stamps on: %d pairs, %.3f ns a tick", STAMPS, g.tick_ns);
+}
 // ---- submit (under mu): [the open prologue] + bufs, one vkQueueSubmit, one fence; *serial = the newest item it carries ----
 static int submit_locked(VkCommandBuffer *bufs, uint32_t n, uint64_t last) {
-    VkCommandBuffer all[LIST + 2]; uint32_t k = 0;
-    int pro = -1;
+    VkCommandBuffer all[LIST + 4]; uint32_t k = 0;
+    int pro = -1, st = -1;
+    if (g.cfg.stamps && !g.st_tried) stamps_init_locked();
+    if (g.sq && g.cfg.stamps) {   // [ovl 27.11] a free stamp pair (its last submit finished; unread samples are dropped)
+        const mtf_stamp *p = &g.stamp[g.st_cur % STAMPS];
+        if (!p->used || p->last <= done_get()) { st = (int)(g.st_cur % STAMPS); all[k++] = p->top; } else ST(stamps_skipped, 1);
+    }
     if (g.pro_open) {
         const uint32_t pk = g.pro_cur % PRO_RING;
         if (vkEndCommandBuffer(g.pro[pk]) == VK_SUCCESS) { all[k++] = g.pro[pk]; pro = (int)pk; ST(prologues, 1); }
         g.pro_open = 0; g.pro_cur++;
     }
     for (uint32_t i = 0; i < n && k < LIST + 2; i++) all[k++] = bufs[i];
-    if (!k) return 0;
+    if (k == (st >= 0 ? 1u : 0u)) return 0;
+    if (st >= 0) all[k++] = g.stamp[st].bot;
     if (atomic_load_explicit(&g.lost, memory_order_acquire)) { ST(lost_submits_dropped, 1); done_set(last); if (pro >= 0) g.pro_serial[pro] = 0; return -1; }   // [С4/1 fast28] the device is gone
     mtf_sub *s = sub_take_locked();
     if (!s) { ST(submit_fail, 1); if (g.red_fail++ < 16) vkn_logf(RED "mtf: no free fence for a submit: %u buffers lost", k); done_set(last); return -1; }
     if (vkResetFences(g.dev, 1, &s->fence) != VK_SUCCESS) { ST(submit_fail, 1); done_set(last); return -1; }
     const VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = k, .pCommandBuffers = all};
+    const uint64_t t_sub = g.tl || st >= 0 ? vkn_now_ns() : 0;
     vkn_queue_lock(); const VkResult r = vkQueueSubmit(g.queue, 1, &si, s->fence); vkn_queue_unlock();
     if (r != VK_SUCCESS) {
         ST(submit_fail, 1); safe_count("vkQueueSubmit", r);
@@ -210,7 +249,30 @@ static int submit_locked(VkCommandBuffer *bufs, uint32_t n, uint64_t last) {
     if (last > g.submitted) g.submitted = last;
     ST(submits, 1); ST(submit_bufs, n); ST(submits_by[g.cause < VKN_MTF_C_N ? g.cause : VKN_MTF_C_QUEUE], 1);
     g.nlast = k < LAST_MAX ? k : LAST_MAX; memcpy(g.last, all, sizeof all[0] * g.nlast);
+    if (st >= 0) { mtf_stamp *p = &g.stamp[st]; p->used = 1; p->read = 0; p->last = last; p->cpu_ns = t_sub; p->nbuf = n; p->cause = (uint32_t)g.cause; g.st_cur++; }
+    if (g.tl) g.tl(VKN_MTF_TL_SUBMIT, last, (uint64_t)n | (uint64_t)(uint32_t)g.cause << 32, t_sub);
     return 0;
+}
+void vkn_mtf_set_tl(vkn_mtf_tl_fn fn) { pthread_mutex_lock(&g.mu); g.tl = fn; pthread_mutex_unlock(&g.mu); }
+int vkn_mtf_stamps_take(vkn_mtf_stamp *out, int cap) {
+    if (!g.on || !out || cap <= 0) return 0;
+    pthread_mutex_lock(&g.mu);
+    int n = 0;
+    if (g.vk && g.sq) {
+        reap_locked();
+        const uint64_t d = done_get();
+        for (uint32_t j = 0; j < STAMPS && n < cap; j++) {   // oldest first
+            const uint32_t i = (g.st_cur + j) % STAMPS; mtf_stamp *p = &g.stamp[i];
+            if (!p->used || p->read || p->last > d) continue;
+            uint64_t t[2] = {0, 0};
+            const VkResult r = vkGetQueryPoolResults(g.dev, g.sq, 2 * i, 2, sizeof t, t, sizeof t[0], VK_QUERY_RESULT_64_BIT);
+            p->read = 1;
+            if (r != VK_SUCCESS || t[1] < t[0]) { ST(stamps_lost, 1); continue; }
+            out[n++] = (vkn_mtf_stamp){p->last, p->cpu_ns, (uint64_t)((double)t[0] * g.tick_ns), (uint64_t)((double)t[1] * g.tick_ns), p->nbuf, p->cause};
+        }
+    }
+    pthread_mutex_unlock(&g.mu);
+    return n;
 }
 static int gate_open(const mtf_buf *b) {
     if (!b->gated || !b->gw) return 1;
@@ -461,6 +523,8 @@ uint64_t vkn_mtf_present(VkImage img, VkFormat fmt, uint32_t w, uint32_t h, uint
         pthread_mutex_lock(&g.mu);
         g.cause = VKN_MTF_C_PRESENT; pump_locked(vkn_now_ns() - t0 > 4ull * g.cfg.gate_ms * 1000000ull, 1, 0);
     }
+    const vkn_mtf_tl_fn tl = g.tl;   // [ovl 27.11]
+    g.st.present_gate_ns += vkn_now_ns() - t0;
     if (atomic_load_explicit(&g.lost, memory_order_acquire)) {   // [С4/1 fast28] no present on a lost device: a frame's sleep instead (the game runs on, nothing shown)
         ST(lost_presents_dropped, 1); pthread_mutex_unlock(&g.mu);
         struct timespec d = {0, 16000000}; nanosleep(&d, NULL);
@@ -470,7 +534,9 @@ uint64_t vkn_mtf_present(VkImage img, VkFormat fmt, uint32_t w, uint32_t h, uint
         uint64_t s = g.flush_upto > g.qserial ? g.qserial : g.flush_upto;   // (every item up to it is submitted: the acquire sync of this image)
         if (g.pro_open) { s = ++g.qserial; if (s > g.flush_upto) g.flush_upto = s; g.cause = VKN_MTF_C_PRESENT_OWN; submit_locked(NULL, 0, s); }   // (images entering rest since the last submit)
         pthread_mutex_unlock(&g.mu);
+        const uint64_t tp = vkn_now_ns(); if (tl) tl(VKN_MTF_TL_PRESENT_CALL, s, 0, tp);
         const int r = dm_vk_present_image_rest(img, fmt, w, h, rest, crop, interval);
+        const uint64_t tq = vkn_now_ns(); if (tl) tl(VKN_MTF_TL_PRESENT_DONE, s, (uint64_t)(int64_t)r, tq); ST(present_call_ns, tq - tp);
         if (r) { ST(present_fail, 1); if (g.red_fail++ < 16) vkn_logf(RED "mtf: the presenter refused the frame (%s, %d)", vkn_mtf_result_name(r), r);
                  pthread_mutex_lock(&g.mu); fail_note((VkResult)r, 1); pthread_mutex_unlock(&g.mu); }
         else { ST(presents, 1); ST(presents_rest, 1); }
@@ -533,6 +599,7 @@ void vkn_mtf_fini(void) {
     if (g.vk) {
         for (int i = 0; i < SUBS; i++) if (g.sub[i].busy) vkWaitForFences(g.dev, 1, &g.sub[i].fence, VK_TRUE, FENCE_CAP_NS);
         for (int i = 0; i < SUBS; i++) vkDestroyFence(g.dev, g.sub[i].fence, NULL);
+        if (g.sq) vkDestroyQueryPool(g.dev, g.sq, NULL);   // [ovl 27.11] (its buffers go with the pool)
         vkDestroyCommandPool(g.dev, g.pool, NULL);
     }
     pthread_mutex_unlock(&g.mu);

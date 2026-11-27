@@ -28,8 +28,10 @@ COMMON="$COMMON dm/gfx/vkn/vkn_astc.c"   # [2.12b] vkn_astc_sanitize (all-zero A
 COMMON="$COMMON dm/host/hle_etr_vkn_pace.c"   # [pace 26.11] the window pacing of n_acquire / n_present
 COMMON="$COMMON dm/host/hle_etr_vkn_view.c dm/host/hle_etr_vkn_fault.c dm/host/hle_etr_vkn_stale.c"   # [pic29] stale sampled images; [С4/1 fast28] storage views / shapes; faults, zero sink
 COMMON="$COMMON dm/host/hle_etr_vkn_tick.c"   # [owner 26.11] the game speed census of n_present
+COMMON="$COMMON dm/host/hle_etr_vkn_tline.c"   # [ovl 27.11] the frame timeline (hle_etr_vkn_frame.c feeds it)
 COMMON="$COMMON dm/host/hle_etr_vkn_alias.c"   # [С4/1 fast30] textures over the same storage (hle_etr_vkn_tex.c calls it)
 COMMON="$COMMON dm/host/hle_etr_vkn_ghost.c"   # [fast33] the ghost's storage watch (draw / alias / tex / pool / rec_ops call it, weak)
+COMMON="$COMMON dm/host/hle_etr_vkn_rtdump.c"   # [ghost 27.11] DM_VK_NATIVE_DRAWDUMP_RT (pass / draw calls, weak)
 COMMON="$COMMON dm/host/hle_etr_vkn_warm.c"   # [3.3] the warm-up (hle_etr_vkn.c installs it at =1; the draws' build hook)
 COMMON="$COMMON dm/host/hle_etr_vkn_pc16.c"   # [3.7] the block-8 rewrite of the draws' programs
 COMMON="$COMMON dm/host/hle_etr_vkn_make.c dm/host/hle_etr_vkn_shlib.c"   # [3.1] creation by our functions (hle_etr_vkn.c installs it at =1); [3.2] the shader library
@@ -119,6 +121,17 @@ for v in plain asan tsan; do
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "shlib \(3.2\): bundle requests" $B/out_${t}_$v.txt
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
 done
+# [ovl 27.11] etr_vkn_tline_test.c: hle_etr_vkn_tline.c alone (the frame timeline on fake per-thread clocks: a serial and an overlapped
+# frame model, 3 recording threads). Plain, ASan and TSan.
+t=etr_vkn_tline_test
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_tline.c -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^(serial|overlap):" $B/out_${t}_$v.txt
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
+done
 # [owner 26.11: no frame cap] etr_vkn_tick_test.c: hle_etr_vkn_tick.c alone (the adaptive tick range, the game speed model and census on a
 # fake main image). Plain, ASan and TSan.
 t=etr_vkn_tick_test
@@ -166,6 +179,17 @@ for v in plain asan tsan; do
     ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>$B/err_${t}_$v.txt; r=$?
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; grep -E "^(off|watch|threads):" $B/out_${t}_$v.txt | tr '
 ' ';'; echo
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|mock error|ThreadSanitizer" $B/out_${t}_$v.txt $B/err_${t}_$v.txt | head -30; }
+done
+# [ghost 27.11] etr_vkn_rtdump_test.c: hle_etr_vkn_rtdump.c (DM_VK_NATIVE_DRAWDUMP_RT) with the real pass recorder on the mock (validator on):
+# the window, the lines of listed images only, the picture (blit + copy outside the pass, the files 8 presents later). Plain, ASan, TSan.
+t=etr_vkn_rtdump_test
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $ALS dm/host/hle_etr_vkn_rtdump.c -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>$B/err_${t}_$v.txt; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|mock error|ThreadSanitizer" $B/out_${t}_$v.txt $B/err_${t}_$v.txt | head -30; }
 done
 # [3.1 26.11] etr_vkn_make_test.c: hle_etr_vkn_make.c against the REAL HLE (gfx/nvn/hle_nvn.c linked in, its translator / page-watch calls
@@ -303,7 +327,7 @@ for v in plain asan; do
     grep -i warning $B/build_${t}_$v.txt | head -10
     sv=""; [ $v = plain ] && [ -x $VAL ] && sv="SPIRV_VAL=$VAL SPIRV_TMP=$WT/../work SPIRV_TMP_WIN=$(wslpath -w "$WT/../work" | tr '\' '/') SPIRV_VAL_EVERY=5"
     env $sv ASAN_OPTIONS=detect_leaks=0 $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
-    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^(synth|pack):" $B/out_${t}_$v.txt | tail -2 | cut -c1-400
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^(synth|pack)" $B/out_${t}_$v.txt | tail -3 | cut -c1-500
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR" $B/out_${t}_$v.txt | head -30; }
 done
 v=chain
@@ -362,7 +386,7 @@ done
 t=etr_vkn_ncull_test
 for v in plain asan tsan; do
     f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
-    if gcc $D $f -c -o $B/ncull_$v.o dm/host/hle_etr_vkn_ncull.c > $B/build_${t}_$v.txt 2>&1 && g++ -std=gnu++17 -D_GNU_SOURCE -DDM_GAME_DOOM=1 -DDM_GAME_ETERNAL=1 -DDM_VKN_CORE=1 -g -O1 -Wall -Wno-unused-parameter -I$B/inc -Idm/android/compat/include -Idm/host $f -no-pie -o $B/${t}_$v dm/host/tests/$t.cpp dm/host/hle_etr_vkn_ncull_ref.cpp $B/ncull_$v.o -lpthread >> $B/build_${t}_$v.txt 2>&1; then
+    if gcc $D $f -c -o $B/ncull_$v.o dm/host/hle_etr_vkn_ncull.c > $B/build_${t}_$v.txt 2>&1 && g++ -std=gnu++17 -D_GNU_SOURCE -DDM_GAME_DOOM=1 -DDM_GAME_ETERNAL=1 -DDM_VKN_CORE=1 -g -O1 -Wall -Wno-unused-parameter -I$B/inc -Idm/android/compat/include -Idm/host $f -no-pie -o $B/${t}_$v -DETR_NC_PROBE5 dm/host/tests/$t.cpp dm/host/hle_etr_vkn_ncull_ref.cpp $B/ncull_$v.o -lpthread >> $B/build_${t}_$v.txt 2>&1; then
         grep -i warning $B/build_${t}_$v.txt | head -10
         ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1" ETR_NC_PACK="$TCPACK" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
         echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^(engine|verify|paths|layout)" $B/out_${t}_$v.txt

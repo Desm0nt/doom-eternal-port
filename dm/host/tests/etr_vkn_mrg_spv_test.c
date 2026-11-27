@@ -57,7 +57,7 @@ static void run_synth(void) {
     etr_mrg_scan_t s; CHECK_EQ(etr_vkn_mrg_scan(w, m, &s), 0); CHECK(s.ok); CHECK(s.has_pc); CHECK_EQ(s.in_locs, 0); CHECK_EQ(s.out_end, 0); CHECK_EQ(s.builtins, 0);
     etr_mrg_plan p; memset(&p, 0, sizeof p);
     p.stage = 0; p.pc_vec = 0; p.in_first = 0; p.in_n = 3; p.in_loc[0] = 1; p.in_loc[1] = 2; p.in_loc[2] = 3; p.fwd_n = 1; p.fwd_loc[0] = 0;
-    p.nblk = 2; p.blk[0] = (etr_mrg_blk){0, 6, 2, 0}; p.blk[1] = (etr_mrg_blk){0, 18, 2, 1};
+    p.nblk = 2; p.blk[0] = (etr_mrg_blk){0, 6, 2, 0, 0}; p.blk[1] = (etr_mrg_blk){0, 18, 2, 1, 1};
     const int sel0 = count_op(w, m, 169), bc0 = count_op(w, m, 124);
     uint32_t *orig = wdup(w, m); const size_t m0 = m;
     etr_mrg_res res;
@@ -65,6 +65,7 @@ static void run_synth(void) {
     CHECK_EQ(res.pc_loads, 3);    // x0, x1 (row 0) and the select's row-0 load
     CHECK_EQ(res.blk_chains, 3);  // vp_c1 row 0, vp_c11 the dynamic row and row 2
     CHECK_EQ(res.blk_loads, 3); CHECK_EQ(res.fwd, 1);
+    CHECK_EQ(res.foot[0], 1); CHECK_EQ(res.foot[1], ETR_MRG_FOOT_ANY);   // [3.6б-2] vp_c1: row 0 only; vp_c11: a dynamic row
     CHECK_EQ(count_op(w, m, 169), sel0 + 3); CHECK_EQ(count_op(w, m, 124), bc0 + 3);
     CHECK_EQ(count_op(w, m, 176), 3); CHECK_EQ(count_op(w, m, 128), 3);
     etr_mrg_scan_t s2; CHECK_EQ(etr_vkn_mrg_scan(w, m, &s2), 0); CHECK_EQ(s2.in_locs, 0xe); CHECK_EQ(s2.out_end, 1);
@@ -74,6 +75,18 @@ static void run_synth(void) {
     CHECK(spirv_val_words(orig, m0, "so")); CHECK(spirv_val_words(w, m, "sr"));
     if (!spirv_val_words(w, m, "sr")) spirv_val_show(w, m);
     free(w);
+    {   // [3.6б-2] the condition: the entry block split, the predicate read, the position written and a return; spirv-val
+        uint32_t *wc = wdup(orig, m0); size_t mc = m0; etr_mrg_plan pc = p; pc.cond = 1; pc.cond_vec = 2; pc.cond_comp = 2; pc.cond_set = 3;
+        etr_mrg_res rc2; CHECK_EQ(etr_vkn_mrg_rewrite(&wc, &mc, &pc, &rc2), 1); CHECK_EQ(rc2.cond_kill, 1);
+        CHECK_EQ(count_op(wc, mc, 253), count_op(orig, m0, 253) + 1);   // one more OpReturn
+        CHECK_EQ(count_op(wc, mc, 247), count_op(orig, m0, 247) + 1);   // one more OpSelectionMerge
+        CHECK(spirv_val_words(wc, mc, "sc")); if (!spirv_val_words(wc, mc, "sc")) spirv_val_show(wc, mc);
+        free(wc);
+        wc = wdup(orig, m0); mc = m0; pc.cond_vec = 7;   // (a vector the plan does not read)
+        CHECK_EQ(etr_vkn_mrg_rewrite(&wc, &mc, &pc, &rc2), -1); CHECK_EQ(rc2.why, ETR_MRG_W_PLAN); free(wc);
+        wc = wdup(orig, m0); mc = m0; pc.cond_vec = 2; pc.stage = 4; pc.fwd_n = 0;   // (a fragment plan with the condition)
+        CHECK_EQ(etr_vkn_mrg_rewrite(&wc, &mc, &pc, &rc2), -1); free(wc);
+    }
     // the fragment form of the same module is a vertex entry point: refused as a fragment plan
     w = wdup(orig, m0); m = m0; etr_mrg_plan pf = p; pf.stage = 4; pf.fwd_n = 0; pf.pc_vec = 1; pf.in_first = 1; pf.in_n = 2; pf.blk[0].vec = 2; pf.blk[1].vec = 2;
     CHECK_EQ(etr_vkn_mrg_rewrite(&w, &m, &pf, &res), -1); CHECK_EQ(res.why, ETR_MRG_W_ENTRY); free(w);
@@ -117,6 +130,7 @@ static void run_pack(const char *dir) {
     const int every = getenv("SPIRV_VAL_EVERY") ? atoi(getenv("SPIRV_VAL_EVERY")) : 1;
     int st_n[5] = {0}, rew[5] = {0}, zero[5] = {0}, why[ETR_MRG_W_N] = {0}, vals = 0, val_fail = 0, val_orig_fail = 0, k = 0, chained = 0, noroom = 0;
     int bi[5] = {0}, nblk_hist[6] = {0}, out_hist[5] = {0}; uint64_t pcl = 0, bch = 0, bld = 0, vidl = 0;
+    int nt_skip = 0, t_try = 0, t_ok = 0, t_refused = 0, c_ok = 0, c_refused = 0, foot_any = 0, foot_k = 0, foot_hist[5] = {0}; uint64_t tld = 0, tpl = 0;   // [3.6б-2]
     struct dirent *e;
     while ((e = readdir(d))) {
         const size_t L = strlen(e->d_name);
@@ -130,11 +144,12 @@ static void run_pack(const char *dir) {
         if (st != 0 && st != 4) { free(b); continue; }
         st_n[st]++;
         uint32_t bind8 = ~0u; etr_mrg_plan p; memset(&p, 0, sizeof p); p.stage = (int)st;
-        uint16_t vs_in = 0;
+        uint16_t vs_in = 0; uint32_t tb[ETR_MRG_BLKS], ntb = 0;
         for (uint32_t i = 0; i < h[3]; i++) {
             xb x; memcpy(&x, b + 32 + 32 * i, 32);
             if (x.source == 2 && x.slot == 8) bind8 = x.binding;
-            if (x.type == 6 && (x.source == 2 || x.source == 5) && p.nblk < ETR_MRG_BLKS) { p.blk[p.nblk] = (etr_mrg_blk){0, x.binding, 0, (uint8_t)(p.nblk & 3)}; p.nblk++; }
+            if (x.type == 6 && (x.source == 2 || x.source == 5) && p.nblk < ETR_MRG_BLKS) { p.blk[p.nblk] = (etr_mrg_blk){0, x.binding, 0, (uint8_t)(p.nblk & 3), 0}; p.nblk++; }
+            if (x.type == 1 && (x.source == 9 || x.source == 7) && ntb < ETR_MRG_BLKS) tb[ntb++] = x.binding;   // [3.6б-2] the combined samplers the draw path makes bindless
         }
         for (uint32_t q = 0; q < h[4]; q++) { uint32_t l; memcpy(&l, b + 32 + 32ull * h[3] + 4ull * q, 4); if (l < 16) vs_in |= (uint16_t)(1u << l); }
         const size_t off = 32 + 32ull * h[3] + 4ull * h[4] + h[5]; size_t n = h[6] / 4;
@@ -159,9 +174,31 @@ static void run_pack(const char *dir) {
         } else {
             p.pc_vec = 1; p.in_first = 1; p.in_n = nvec - 1; for (uint32_t v = 0; v < p.in_n; v++) p.in_loc[v] = s.in_end + v;
         }
+        // [3.6б-2] the textures in vectors after the deltas (as many as fit), the condition in the VS (vector 1, z; set 3), heaps at sets 5 / 6
+        etr_mrg_plan p0 = p;
+        const uint32_t tvec = nvec, room = tvec < ETR_MRG_VECS ? (ETR_MRG_VECS - tvec) * 4 : 0, nt = ntb < room ? ntb : room;
+        for (uint32_t t = 0; t < nt; t++) p.tex[p.ntex++] = (etr_mrg_blk){0, tb[t], (uint8_t)(tvec + t / 4), (uint8_t)(t % 4), (uint8_t)t};
+        if (nt) {
+            p.in_n += (nt + 3) / 4;
+            if (st == 0) { uint32_t l = 0, used = vs_in | s.in_locs; for (uint32_t v = 0; v < p.in_n; v++) { while (l < 16 && (used >> l & 1)) l++; p.in_loc[v] = l++; } if (l > 16) { p = p0; nt_skip++; } }
+            else for (uint32_t v = 0; v < p.in_n; v++) p.in_loc[v] = s.in_end + v;
+        }
+        p.tex_set = 5; p.samp_set = 6; p.tex_cap = 65536; p.samp_cap = 4096;
+        if (st == 0) { p.cond = 1; p.cond_vec = 1; p.cond_comp = 2; p.cond_set = 3; }
+        if (p.ntex) t_try++;
         uint32_t *orig = wdup(w, n); const size_t n0 = n;
         etr_mrg_res r;
-        const int rc = etr_vkn_mrg_rewrite(&w, &n, &p, &r);
+        int rc = etr_vkn_mrg_rewrite(&w, &n, &p, &r);
+        if (rc < 0 && (r.why == ETR_MRG_W_TEX || r.why == ETR_MRG_W_POSITION)) {   // (the draw path plans again without them)
+            if (r.why == ETR_MRG_W_TEX) t_refused++; else c_refused++;
+            if (r.why == ETR_MRG_W_TEX && st == 0) { etr_mrg_plan pq = p0; pq.cond = 1; pq.cond_vec = 1; pq.cond_comp = 2; pq.cond_set = 3; p = pq; rc = etr_vkn_mrg_rewrite(&w, &n, &p, &r); if (rc < 0 && r.why == ETR_MRG_W_POSITION) c_refused++; }
+            if (rc < 0 && (r.why == ETR_MRG_W_TEX || r.why == ETR_MRG_W_POSITION)) { p = p0; rc = etr_vkn_mrg_rewrite(&w, &n, &p, &r); }
+        }
+        if (rc == 1) {
+            if (p.ntex && r.tex_loads) { t_ok++; tld += r.tex_loads; tpl += (uint64_t)__builtin_popcount(r.tex_used); }
+            if (r.cond_kill) c_ok++;
+            for (uint32_t k = 0; k < p.nblk; k++) { if (r.foot[k] == ETR_MRG_FOOT_ANY) foot_any++; else if (r.foot[k]) { foot_k++; foot_hist[r.foot[k] <= 4 ? 0 : r.foot[k] <= 16 ? 1 : r.foot[k] <= 64 ? 2 : r.foot[k] <= 256 ? 3 : 4]++; } }
+        }
         if (rc < 0) { why[r.why]++; if (why[r.why] <= 3) printf("pack: %s stage %u refused: %s\n", e->d_name, st, etr_vkn_mrg_why(r.why)); }
         else if (!rc) zero[st]++;
         else {
@@ -184,6 +221,10 @@ static void run_pack(const char *dir) {
            nblk_hist[0], nblk_hist[1], nblk_hist[2], nblk_hist[3], nblk_hist[4], nblk_hist[5], chained);
     if (g_val) printf("; spirv-val: %d pairs, rewritten failing %d (originals failing %d)", vals, val_fail, val_orig_fail);
     printf("\n");
+    printf("pack [3.6б-2]: stages with textures planned %d (no input room for them %d), rewritten with them %d (texture loads %llu, textures read %llu), refused for a texture use %d; "
+           "VS with the condition %d, refused (no position) %d; delta blocks read at constant rows %d (rows <=4 / <=16 / <=64 / <=256 / more: %d / %d / %d / %d / %d), at a computed row %d\n",
+           t_try, nt_skip, t_ok, (unsigned long long)tld, (unsigned long long)tpl, t_refused, c_ok, c_refused, foot_k, foot_hist[0], foot_hist[1], foot_hist[2], foot_hist[3], foot_hist[4], foot_any);
+    CHECK(t_ok > 0); CHECK(c_ok > 0);
     CHECK_EQ(refused, 0); CHECK_EQ(val_fail, 0); CHECK_EQ(val_orig_fail, 0);
     CHECK(rew[0] > 0 && rew[4] > 0);
 }

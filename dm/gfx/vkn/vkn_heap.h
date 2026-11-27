@@ -122,6 +122,9 @@ int vkn_heap_put_view(vkn_heap *h, uint32_t idx, VkImageView v);
 // [2.4] the same with the layout the image rests in (vkn_rpass.h vkn_rp_rest: GENERAL for storage images); put_view = SHADER_READ_ONLY_OPTIMAL
 int vkn_heap_put_view_layout(vkn_heap *h, uint32_t idx, VkImageView v, VkImageLayout layout);
 int vkn_heap_put_sampler(vkn_heap *h, uint32_t idx, VkSampler s);
+// [ETERNAL 3.6б-2] What entry idx holds now (a texture heap: the view - the placeholder's own view for an empty entry - and its layout; a
+// sampler heap: the sampler, the default one for an empty entry): lock-free, the last written. 0 = ok, -1 = out of the heap / no mirror.
+int vkn_heap_entry(const vkn_heap *h, uint32_t idx, uint64_t *obj, VkImageLayout *layout);
 
 // ---- shader modules ----
 VkShaderModule vkn_module_create(const uint32_t *words, size_t n);   // counted; VK_NULL_HANDLE = refused

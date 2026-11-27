@@ -25,9 +25,10 @@
 enum { ETR_MRG_VECS = 8, ETR_MRG_BLKS = 24 };
 enum { ETR_MRG_B_VERTEX = 1, ETR_MRG_B_INSTANCE = 2, ETR_MRG_B_BASEV = 4, ETR_MRG_B_BASEI = 8, ETR_MRG_B_DRAW = 16 };   // built-ins read
 enum { ETR_MRG_W_NONE, ETR_MRG_W_MALFORMED, ETR_MRG_W_VERSION, ETR_MRG_W_ENTRY, ETR_MRG_W_TYPE, ETR_MRG_W_USE, ETR_MRG_W_CHAIN,
-       ETR_MRG_W_LOADUSE, ETR_MRG_W_ROWTYPE, ETR_MRG_W_PLAN, ETR_MRG_W_N };
+       ETR_MRG_W_LOADUSE, ETR_MRG_W_ROWTYPE, ETR_MRG_W_PLAN, ETR_MRG_W_POSITION, ETR_MRG_W_TEX, ETR_MRG_W_N };
 
-typedef struct { uint32_t set, binding; uint8_t vec, comp; } etr_mrg_blk;   // a dynamic uniform block and its delta word in the record
+typedef struct { uint32_t set, binding; uint8_t vec, comp, q; } etr_mrg_blk;   // a dynamic uniform block and its delta word in the record (q: the CPU side's
+                                                                             // dynamic-offset index, the rewrite ignores it)
 typedef struct {
     int stage;                                         // 0 vertex, 4 fragment
     uint32_t pc_vec;                                   // record vector of the stage's 16 push-constant bytes (VS 0, FS 1)
@@ -36,6 +37,18 @@ typedef struct {
     etr_mrg_blk blk[ETR_MRG_BLKS]; uint32_t nblk;      // the stage's dynamic uniform blocks (a block the module does not declare: skipped)
     uint8_t vid, vid_vec, vid_comp;                    // VS, vid = 1: every load of the VertexIndex input minus the record word (vid_vec, vid_comp)
                                                        // = the command's vertexOffset (the unmerged draw has vertexOffset 0: VertexIndex = the index)
+    // [3.6б-2 27.11] VS, cond = 1: the draw's "в" condition is the record word (cond_vec, cond_comp): 0 = none, else (pred slot + 1) | inverted << 31.
+    // First thing of the entry point: the predicate word pred[slot] is read from a storage block at (cond_set, binding 0) (uint[]), and a draw
+    // the condition discards writes gl_Position = (2, 2, 2, 1) - outside the clip volume, every vertex the same point: no primitive, no
+    // fragment, as vkCmdBeginConditionalRenderingEXT gives the unmerged draw - and returns (the entry block is split: its label moves to
+    // the rest of the block, the new entry block holds the variables and the test; refused with ETR_MRG_W_POSITION when gl_Position is
+    // not an Output variable / a member of an Output block).
+    uint8_t cond, cond_vec, cond_comp; uint32_t cond_set;
+    // [3.6б-2 27.11] bindless textures: combined image-samplers (set, binding) whose every OpLoad is used in its own block read the heap
+    // instead: image = heap_tex[h & 0xfffff] (set tex_set, binding 0, an array of tex_cap images of the variable's image type), sampler =
+    // heap_samp[h >> 20] (set samp_set, binding 0, samp_cap samplers), OpSampledImage of the two; h = the record word (vec, comp) - the
+    // NVN handle the draw resolved. Any other use of such a variable / its loads refuses the stage (ETR_MRG_W_TEX).
+    etr_mrg_blk tex[ETR_MRG_BLKS]; uint32_t ntex, tex_set, samp_set, tex_cap, samp_cap;
 } etr_mrg_plan;
 typedef struct {
     int ok;                    // parsed
@@ -45,7 +58,11 @@ typedef struct {
     uint32_t builtins;         // ETR_MRG_B_* the module declares as inputs
     int has_pc;                // a PushConstant variable (package 3.7's block)
 } etr_mrg_scan_t;
-typedef struct { int why; uint32_t pc_loads, blk_chains, blk_loads, fwd, vid_loads; } etr_mrg_res;
+// [3.6б-2 27.11] foot[k]: the rows of plan block k the stage reads - the highest constant row + 1 (0 = never read, ETR_MRG_FOOT_ANY = a row
+// computed at run time: any row of the block). The run's window must hold a draw's delta + its footprint (not its bound range: the engine
+// binds every per-draw block at 64 KB, so a window of 64 KB held no second draw - С11 "delta outside the window" ~30 %, runs 0).
+enum { ETR_MRG_FOOT_ANY = 0xffff };
+typedef struct { int why; uint32_t pc_loads, blk_chains, blk_loads, fwd, vid_loads; uint16_t foot[ETR_MRG_BLKS]; uint32_t cond_kill, tex_loads, tex_used; } etr_mrg_res;   // tex_used: bit k = plan texture k is read
 
 int etr_vkn_mrg_scan(const uint32_t *w, size_t n, etr_mrg_scan_t *s);   // 0 = ok
 // 1 = rewritten (*w replaced, the old array freed), 0 = nothing of the plan in the module (unchanged; VS with fwd_n still rewritten), -1 = refused

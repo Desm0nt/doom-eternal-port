@@ -95,6 +95,21 @@ void vkn_rp_set_flush_hook(void (*fn)(uint32_t ctx));
 // [С4/1 fast30] Called right AFTER every vkCmdEndRenderPass and after every image clear that ran outside a pass, outside any pass, with
 // the images that pass / clear wrote (the storage-aliasing copies of dm/host/hle_etr_vkn_alias.c record there). NULL = none.
 void vkn_rp_set_written_hook(void (*fn)(VkCommandBuffer cb, uint32_t ctx, vkn_img *const *imgs, uint32_t n));
+// [ghost 27.11] DM_VK_NATIVE_GHOST: 1 (default) = a remembered clear (its pass not begun) that a later clear of the same target does not
+// cover runs first; 0 = it is replaced (fast35 and earlier: its texels stay as they were). Counted either way (clears_replaced).
+void vkn_rp_ghost_set(int on);
+int vkn_rp_ghost(void);
+// [ghost 27.11] Pass events for DM_VK_NATIVE_DRAWDUMP_RT (dm/host/hle_etr_vkn_rtdump.c): every begin (load ops, render area), end, clear
+// (in a pass, remembered, as an image clear, replaced). img[0..natt) the colour targets, img[VKN_RP_COLORS] the depth one (or NULL);
+// att = the colour index or VKN_RP_COLORS for depth / stencil. Called on the recording thread; the hook filters.
+enum { VKN_RP_EV_BEGIN, VKN_RP_EV_END, VKN_RP_EV_CLEAR_ATT, VKN_RP_EV_CLEAR_IMG, VKN_RP_EV_CLEAR_PEND, VKN_RP_EV_CLEAR_REPLACED, VKN_RP_EV_N };
+typedef struct vkn_rp_ev {
+    int kind; uint32_t ctx, natt, att, w, h; vkn_img *img[VKN_RP_COLORS + 1];
+    uint8_t load[VKN_RP_COLORS + 1]; VkClearValue lv[VKN_RP_COLORS + 1];   // BEGIN: 1 = CLEAR (depth: bit 0 depth, bit 1 stencil)
+    VkRect2D area, rect, rect_old; VkClearValue v; int clear_only, grow, narrowed, why, fixed, sc_on;
+} vkn_rp_ev;
+void vkn_rp_set_ev_hook(void (*fn)(const vkn_rp_ev *e));
+uint32_t vkn_rp_set_imgs(const vkn_rp_rec *r, vkn_img **out, uint32_t cap);   // the current set's images (colours, then depth)
 // [3.15б 27.11] Called right AFTER every vkCmdEndRenderPass (before the written hook), outside any pass: the compute cull of the shading
 // pass dispatches the pre-pass packets of the pass that just ended (dm/host/hle_etr_vkn_ncull.c). NULL = none.
 void vkn_rp_set_after_hook(void (*fn)(VkCommandBuffer cb, uint32_t ctx));
@@ -126,6 +141,7 @@ typedef struct vkn_rp_stats {
     uint64_t begins, ends, sets, reopen_same, clears_folded, clears_att, clears_img, clear_only_passes, clears_mask, clears_lost;
     uint64_t inits, zero_fills, no_targets, no_view, no_memory, size_mismatch, rp_made, rp_fail, fb_made, fb_fail, draws_inside, outside_ends;
     uint64_t clears_flushed_outside;
+    uint64_t clears_replaced, clears_replaced_run;   // [ghost 27.11] a remembered clear met a later one that does not cover it; of those, run first (GHOST=1)
     uint64_t begins_ctx[32];
     // [4.2 27.11] ends by why, reopens of the same set by why the previous pass ended; the plan; the tile-traffic model (bytes: texel
     // bytes x the render area for every LOAD attachment and every STORE attachment, as vkn_mprof_pass_mb; full = on the whole target)
