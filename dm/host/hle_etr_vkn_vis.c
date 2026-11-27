@@ -28,6 +28,17 @@
 // In every scheme the view and CPU-read counters are real queries (DM_VK_NATIVE_VIS_CPUQ=1; default 0 only on the stock Qualcomm driver,
 // where a vkCmdBeginQuery crash is reported - KB ADR-08 - and "visible" is written at record time instead), and the timestamps are
 // real (DM_VK_NATIVE_VIS_TS=1: vkCmdWriteTimestamp, converted to NVN ticks by a compute pass, copied into the report; 0 = {value, 0}).
+// [1.2 27.11] Roadmap 1.2 (docs/NATIVE_ROADMAP_2026-11-27.md): the source of those times, DM_VK_NATIVE_TS -
+//   1 (default) from the CPU: the {value, time} report is written into the game's memory at record time, the time = CLOCK_MONOTONIC in NVN
+//     ticks (vkn_vis_cpu_ticks); nothing goes into the command buffer - no vkCmdWriteTimestamp, no copy, no conversion pass, no flush with
+//     its four barriers (AUDIT-1127 Т4: 13 conversion passes + 52 barriers a frame for the engine profiler's 28 stamps), and the draws the
+//     sort of 3.8 / the shadow cache hold are not flushed for a stamp. The engine reads these reports only after its fence (profiler slots,
+//     the DRS's frame pair) and never on the GPU; the times are then the recording's, not the GPU's. So while the game's dynamic resolution
+//     is on (DM_ETERNAL_DRS / the gear's DRS: it takes the frame's GPU time from the pair) the default is 0.
+//   0 the old way above (DM_VK_NATIVE_VIS_TS decides real / {value, 0}); also the default under DM_VK_NATIVE_OPS_VIS=1.
+//   2 the old way (the game gets the GPU times) + the CPU time of each stamp kept; when the slot comes round (its GPU work done) the
+//     converted GPU times are read back and compared: order and monotonicity inside a recording and between consecutive recordings of
+//     a context, the first-to-last span of both (census line "vis timestamps [1.2]").
 //
 // Prediction: whether a bracket is a surface is only known at its Report (the address); its draws come first. The bracket is taken to
 // be of the same kind as the context's last one (brackets come in long runs); a wrong guess is safe either way (a surface measured
@@ -82,6 +93,7 @@ uint64_t etr_vkn_frame_presents(void) __attribute__((weak));       // [3.5 26.11
 void etr_vkn_draw_cur(int ctx, uint64_t *key, int *kind, uint32_t *count, int *indirect) __attribute__((weak));
 void etr_vkn_sort_flush(int ctx) __attribute__((weak));            // [3.8 26.11] hle_etr_vkn_sort.c: held draws go first (before anything recorded here)
 void etr_vkn_rec_outside_pass_why(etr_vkn_rec *r, int why) __attribute__((weak));   // [4.2 27.11] hle_etr_vkn_pass.c (a host test stubs the plain end only)
+void dm_eternal_res_policy(float *forced, int *drs_on) __attribute__((weak));        // [1.2 27.11] hle_args.c: the game's DRS on (it reads the stamps)
 
 // ---------------------------------------------------------------- switches, decision
 static int g_mode, g_inst, g_env_vis = -1, g_env_cpuq = -1, g_env_ts = -1, g_disp = 1, g_opsvis, g_check;
@@ -95,22 +107,31 @@ static pthread_mutex_t g_dmu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int g_decided;
 static int g_scheme = -1, g_cpuq = 1, g_ts = 1, g_cond;   // in effect after the decision
 static const char *g_why = "";
+static int g_env_tsrc = -1, g_tsrc = 1; static const char *g_tsrc_why = "";   // [1.2 27.11] DM_VK_NATIVE_TS: 1 CPU, 0 GPU (old), 2 both + check
 int etr_vkn_vis_scheme(void) { return atomic_load_explicit(&g_decided, memory_order_acquire) ? g_scheme : -1; }
 
 enum { C_RESET, C_REPORT, C_VALUE, C_ENABLE, C_COND, C_NOREC, C_SURF, C_OTHER, C_SURF_B, C_Q_PUT, C_ZERO, C_SPLIT, C_NORESET, C_NOROOM, C_UNMAPPED, C_CPUW,
        C_MISS_SURF, C_MISS_OTHER, C_TS, C_TS_FAIL, C_V_LIST, C_V_KNOWN, C_V_UNKNOWN, C_V_FULL, C_W_ASK, C_W_YES, C_W_DONE, C_W_NO, C_DRAWS, C_DRAW_SKIP,
        C_DRAW_COND, C_COND_A, C_COND_V, C_COND_ALWAYS, C_COND_NOEXT, C_COND_PAIR, C_COND_NOPOOL, C_COND_MODE, C_COND_FLUSH, C_DISP, C_DISP_SKIP,
-       C_DISP_COND, C_FLUSH_COMP, C_TYPE_OTHER, C_NOQ, C_W_SMALL, C_W_KIND0, C_W_KIND1, C_W_KIND2, C_AB_B, C_COND_AB, C_V_DUP, C_V_DUP_LATE, C_N };
+       C_DISP_COND, C_FLUSH_COMP, C_TYPE_OTHER, C_NOQ, C_W_SMALL, C_W_KIND0, C_W_KIND1, C_W_KIND2, C_AB_B, C_COND_AB, C_V_DUP, C_V_DUP_LATE, C_TS_CPU, C_N };
 static const char *const k_cname[C_N] = {"reset", "report", "value", "enable", "cond", "norec", "surf", "other", "surf_b", "q_put", "zero", "split",
     "noreset", "noroom", "unmapped", "cpuw", "miss_surf", "miss_other", "ts", "ts_fail", "v_list", "v_known", "v_unknown", "v_full", "w_ask",
     "w_yes", "w_done", "w_no", "draws", "draw_skip", "draw_cond", "cond_a", "cond_v", "cond_always", "cond_noext", "cond_pair", "cond_nopool",
-    "cond_mode", "cond_flush", "disp", "disp_skip", "disp_cond", "flush_comp", "type_other", "noq", "w_small", "w_kind0", "w_kind1", "w_kind2", "ab_b", "cond_ab", "v_dup", "v_dup_late"};
+    "cond_mode", "cond_flush", "disp", "disp_skip", "disp_cond", "flush_comp", "type_other", "noq", "w_small", "w_kind0", "w_kind1", "w_kind2", "ab_b", "cond_ab", "v_dup", "v_dup_late",
+    "ts_cpu"};
 static _Atomic uint64_t c_[C_N];
 #define CNT(k) atomic_fetch_add_explicit(&c_[k], 1, RLX)
 static uint64_t vc_stat(const char *n);   // [3.5b 26.11] the VIS=2 check's counters ("vc_checked", "vc_viol", ...)
+// [1.2 27.11] the DM_VK_NATIVE_TS=2 check: recordings / stamps compared, backwards steps (CPU, GPU) and steps of a different direction inside
+// a recording, the same between consecutive recordings of a context, stamps without a GPU result, the first-to-last spans (NVN ticks)
+enum { VT_REC, VT_STAMPS, VT_CPU_BACK, VT_GPU_BACK, VT_ORDER, VT_X, VT_X_CPU_BACK, VT_X_GPU_BACK, VT_X_ORDER, VT_NORES, VT_CPU_SPAN, VT_GPU_SPAN, VT_N };
+static const char *const k_vtname[VT_N] = {"rec", "stamps", "cpu_back", "gpu_back", "order", "x", "x_cpu_back", "x_gpu_back", "x_order", "nores", "cpu_span", "gpu_span"};
+static _Atomic uint64_t g_vt[VT_N];
 uint64_t etr_vkn_vis_stat(const char *n) {
     for (int k = 0; k < C_N; k++) if (!strcmp(n, k_cname[k])) return atomic_load(&c_[k]);
     if (!strncmp(n, "vc_", 3)) return vc_stat(n + 3);
+    if (!strncmp(n, "vt_", 3)) { for (int k = 0; k < VT_N; k++) if (!strcmp(n + 3, k_vtname[k])) return atomic_load(&g_vt[k]); return 0; }   // [1.2 27.11]
+    if (!strcmp(n, "tssrc")) return (uint64_t)g_tsrc;
     if (!strcmp(n, "scheme")) return (uint64_t)(int64_t)etr_vkn_vis_scheme();
     if (!strcmp(n, "cpuq")) return (uint64_t)g_cpuq;
     if (!strcmp(n, "tsmode")) return (uint64_t)g_ts;
@@ -172,14 +193,26 @@ static void decide_locked(void) {
     etr_vkn_pol_notev(VKN_RB_VIS_CPUQ, g_cpuq, g_env_cpuq >= 0);
     g_ts = g_env_ts >= 0 ? g_env_ts != 0 : !g_opsvis;
     if (g_ts && (!c || !c->ts_bits || etr_vkn_pol_lacksv(VKN_MODEL_NOTS))) g_ts = 0;   // [4.1] the PowerVR model: no timestamps
+    // [1.2 27.11] the source of the times: the CPU unless asked, the old bisect, or the game's DRS (it takes the frame's GPU time from them)
+    { int drs = 0; float forced = 0; if (dm_eternal_res_policy) dm_eternal_res_policy(&forced, &drs);
+      if (g_env_tsrc >= 0) { g_tsrc = g_env_tsrc; g_tsrc_why = "DM_VK_NATIVE_TS"; }
+      else if (g_opsvis) { g_tsrc = 0; g_tsrc_why = "DM_VK_NATIVE_OPS_VIS=1 (the old bisect)"; }
+      else if (drs) { g_tsrc = 0; g_tsrc_why = "the game's dynamic resolution is on (it reads the GPU time of a frame from these stamps)"; }
+      else { g_tsrc = 1; g_tsrc_why = "default"; }
+      if (g_tsrc == 2 && !g_ts) LOG(RED "[vkn] vis: DM_VK_NATIVE_TS=2 compares against GPU timestamps, and there are none here (DM_VK_NATIVE_VIS_TS / the GPU class): "
+                                        "the game gets {value, 0}, nothing is compared"); }
     vkn_vis_v_set_compare(s == 2);
     static const char *const k_sn[4] = {"\"б\" (draw what Umbra gave)", "\"а\" (queries + conditional rendering, the Switch scheme)", "\"в\" compared against \"а\"", "\"в\" (the pre-pass flag)"};
     LOG("[vkn] vis (package 2.6): scheme %d = %s [%s; GPU family %s, driver %u]; CPU-read / view counters: %s; timestamps: %s (valid bits %u, %.3f ns a tick); "
         "conditional rendering %s; precise queries %d; conditions on dispatches %d; \"visible\" = %llu samples; [3.5] writer kind %d (ballot in the fragment stage %d), "
         "small draws without a writer below %d indices, A/B classes %d (mask %#x)",
         s, k_sn[s], g_why, vkn_policy_family_name(fam), drv, g_cpuq ? "real queries" : "\"visible\" written at record time (DM_VK_NATIVE_VIS_CPUQ=0)",
+        g_tsrc == 1 ? "from the CPU at record time (DM_VK_NATIVE_TS=1: nothing on the GPU)" : g_tsrc == 2 && g_ts ? "real on the GPU, compared with the CPU's (DM_VK_NATIVE_TS=2)" :
         g_ts ? "real, converted to NVN ticks" : "value + time 0", c ? c->ts_bits : 0, c ? (double)c->ts_period : 0.0, g_cond ? "on" : "off", c ? c->precise : 0, g_disp,
         (unsigned long long)g_qvis, g_wkind, c ? c->frag_ballot : 0, g_wmin, g_ab_n, g_ab);
+    LOG("[vkn] vis timestamps [1.2]: DM_VK_NATIVE_TS=%d = %s [%s]", g_tsrc,
+        g_tsrc == 1 ? "from the CPU (written into the report at record time; no timestamp, copy, conversion pass or flush on the GPU)" :
+        g_tsrc == 2 ? "on the GPU as before + the CPU's kept and compared when the slot comes round" : "on the GPU as before (DM_VK_NATIVE_VIS_TS)", g_tsrc_why);
     atomic_store_explicit(&g_decided, 1, memory_order_release);
 }
 static void decide(void) { if (atomic_load_explicit(&g_decided, memory_order_acquire)) return; pthread_mutex_lock(&g_dmu); decide_locked(); pthread_mutex_unlock(&g_dmu); }
@@ -218,6 +251,11 @@ static uint64_t vc_stat(const char *n) {
     return 0;
 }
 static vctx g_c[CTX_N];
+// [1.2 27.11] DM_VK_NATIVE_TS=2: the CPU time of each GPU timestamp of a (context, ring slot) recording (its index there), the recording's
+// serial (c->gen); per context the last stamp of the last compared recording (the step between recordings)
+typedef struct { uint32_t q; uint64_t cpu; } vtsl;
+static vtsl *g_tsl[CTX_N][VKN_MT_RING]; static uint32_t g_ntsl[CTX_N][VKN_MT_RING], g_tsl_gen[CTX_N][VKN_MT_RING];
+static struct { uint64_t cpu, gpu; uint32_t gen; int have; } g_tsx[CTX_N];
 static pthread_mutex_t g_cmu = PTHREAD_MUTEX_INITIALIZER;
 static vctx *cx(etr_vkn_rec *r) {
     const int i = etr_vkn_rec_ctx_index(r);
@@ -307,6 +345,45 @@ static void check_slot(int ctx, uint32_t rs) {
         prev = (int)k;
     }
 }
+// [1.2 27.11] the slot's last recording is done on the GPU: its converted timestamps against the CPU times kept for them
+static void ts_check(int i, uint32_t slot) {
+    const uint32_t n = g_ntsl[i][slot]; g_ntsl[i][slot] = 0;
+    const vtsl *e = g_tsl[i][slot];
+    if (!n || !e || !g_c[i].v) return;
+    uint64_t pc = 0, pg = 0, fc = 0, fg = 0; uint32_t got = 0;
+    for (uint32_t k = 0; k < n; k++) {
+        uint64_t gv = 0;
+        if (vkn_vis_ts_result(g_c[i].v, slot, e[k].q, &gv) || !gv) { atomic_fetch_add_explicit(&g_vt[VT_NORES], 1, RLX); continue; }
+        if (got) {
+            const int cb = e[k].cpu < pc, gb = gv < pg;
+            if (cb) atomic_fetch_add_explicit(&g_vt[VT_CPU_BACK], 1, RLX);
+            if (gb) atomic_fetch_add_explicit(&g_vt[VT_GPU_BACK], 1, RLX);
+            if (cb != gb) atomic_fetch_add_explicit(&g_vt[VT_ORDER], 1, RLX);
+        } else {
+            fc = e[k].cpu; fg = gv;
+            if (g_tsx[i].have && g_tsx[i].gen + 1 == g_tsl_gen[i][slot]) {   // the context's previous recording was compared too
+                const int cb = fc < g_tsx[i].cpu, gb = fg < g_tsx[i].gpu;
+                atomic_fetch_add_explicit(&g_vt[VT_X], 1, RLX);
+                if (cb) atomic_fetch_add_explicit(&g_vt[VT_X_CPU_BACK], 1, RLX);
+                if (gb) atomic_fetch_add_explicit(&g_vt[VT_X_GPU_BACK], 1, RLX);
+                if (cb != gb) atomic_fetch_add_explicit(&g_vt[VT_X_ORDER], 1, RLX);
+            }
+        }
+        pc = e[k].cpu; pg = gv; got++;
+    }
+    if (!got) { g_tsx[i].have = 0; return; }
+    atomic_fetch_add_explicit(&g_vt[VT_REC], 1, RLX); atomic_fetch_add_explicit(&g_vt[VT_STAMPS], got, RLX);
+    atomic_fetch_add_explicit(&g_vt[VT_CPU_SPAN], pc >= fc ? pc - fc : 0, RLX); atomic_fetch_add_explicit(&g_vt[VT_GPU_SPAN], pg >= fg ? pg - fg : 0, RLX);
+    g_tsx[i].cpu = pc; g_tsx[i].gpu = pg; g_tsx[i].gen = g_tsl_gen[i][slot]; g_tsx[i].have = 1;
+}
+static void ts_note(vctx *c, uint32_t q) {   // [1.2 27.11] (q < VKN_VIS_TS_MAX: the core resets no more)
+    const int ci = (int)(c - g_c); if (ci < 0 || ci >= CTX_N || c->rslot >= VKN_MT_RING || q >= VKN_VIS_TS_MAX) return;
+    vtsl **t = &g_tsl[ci][c->rslot];
+    if (!*t) *t = calloc(VKN_VIS_TS_MAX, sizeof **t);
+    uint32_t *n = &g_ntsl[ci][c->rslot];
+    if (!*t || *n >= VKN_VIS_TS_MAX) return;
+    (*t)[(*n)++] = (vtsl){q, vkn_vis_cpu_ticks()};
+}
 void etr_vkn_vis_rec_begin(etr_vkn_rec *r, VkCommandBuffer cb, uint32_t slot) {
     if (!g_inst || g_mode != VKN_NATIVE) return;
     const int i = etr_vkn_rec_ctx_index(r); if (i < 0 || i >= CTX_N) return;
@@ -314,8 +391,10 @@ void etr_vkn_vis_rec_begin(etr_vkn_rec *r, VkCommandBuffer cb, uint32_t slot) {
     vctx *c = &g_c[i];
     if (!c->v) { pthread_mutex_lock(&g_cmu); if (!c->v) c->v = vkn_vis_rec_new((uint32_t)i); pthread_mutex_unlock(&g_cmu); if (!c->v) return; }
     if (g_scheme == 2 && slot < VKN_MT_RING) check_slot(i, slot);   // [3.5b 26.11] before the list of this slot is written again
+    if (g_tsrc == 2 && slot < VKN_MT_RING) ts_check(i, slot);       // [1.2 27.11] (the same moment: the slot's GPU work is done)
     vkn_vis_rec_begin(c->v, cb, slot);
     c->gen++; c->rslot = slot < VKN_MT_RING ? slot : 0; if (g_scheme == 2 && slot < VKN_MT_RING) g_ninf[i][slot] = 0;
+    if (g_tsrc == 2 && slot < VKN_MT_RING) { g_ntsl[i][slot] = 0; g_tsl_gen[i][slot] = c->gen; }   // [1.2 27.11]
     c->br = BR_NONE; c->segs = 0; c->q = -1; c->split = 0; c->use_q = c->use_w = 0; c->draws = c->wrote = c->wask = 0; c->cu = CU_ALWAYS; c->disp_cond = 0; c->creq = 0; c->cslot = -1;
     // [3.5 26.11] the A/B class of this recording: the frame (presents so far) modulo the classes; the profiler gets it as a tag
     c->cls = CL_NONE; c->wkind = g_wkind; c->wsmall = 0;
@@ -378,10 +457,17 @@ static void list_note(vctx *c, uint32_t slot) {
     x->frame = etr_vkn_frame_presents ? (uint32_t)etr_vkn_frame_presents() : 0;
     g_ninf[ci][c->rslot] = ent + 1;
 }
+// [1.2 27.11] DM_VK_NATIVE_TS=1: {value, CPU time in NVN ticks} into the report now (pool memory; the engine reads it after its fence)
+static void ts_cpu(uint64_t a, uint64_t value) {
+    if (!a || (a & 7) || !vkn_pool_find((const void *)(uintptr_t)a, 16)) { CNT(C_UNMAPPED); return; }
+    volatile uint64_t *p = (volatile uint64_t *)(uintptr_t)a; p[0] = value; p[1] = vkn_vis_cpu_ticks();
+    CNT(C_TS_CPU);
+}
 static void report_ts(vctx *c, uint64_t a, uint64_t value) {
+    if (g_tsrc == 1) { ts_cpu(a, value); return; }
     VkBuffer b; uint64_t off;
     if ((a & 7) || resolve(a, 16, &b, &off)) { cpu_words(a, value, 0, 2); return; }
-    if (g_ts && !vkn_vis_put_ts(c->v, b, off, value)) { CNT(C_TS); return; }
+    if (g_ts) { const int q = vkn_vis_put_ts_q(c->v, b, off, value); if (q >= 0) { CNT(C_TS); if (g_tsrc == 2) ts_note(c, (uint32_t)q); return; } }
     if (g_ts) CNT(C_TS_FAIL);
     vkn_vis_put_words(c->v, b, off, (uint32_t)value, (uint32_t)(value >> 32));
     vkn_vis_put_words(c->v, b, off + 8, 0, 0);
@@ -390,8 +476,9 @@ static void n_report(NVNcommandBuffer *cb, NVNcounterType t, NVNbufferAddress a)
     CNT(C_REPORT);
     etr_vkn_rec *r = etr_vkn_rec_cur(cb); vctx *c = r ? cx(r) : NULL;
     if (!c) { CNT(C_NOREC); fn_report o = OLD(fn_report, "nvnCommandBufferReportCounter"); if (o) o(cb, t, a); return; }
-    if (t == NVN_COUNTER_TYPE_TIMESTAMP || t == NVN_COUNTER_TYPE_TIMESTAMP_TOP || vkn_vis_q_active(c->v)) sort_first(r);   // [3.8 26.11] a stamp / a query end
-    if (t == NVN_COUNTER_TYPE_TIMESTAMP || t == NVN_COUNTER_TYPE_TIMESTAMP_TOP) { report_ts(c, a, 0); return; }
+    const int ts = t == NVN_COUNTER_TYPE_TIMESTAMP || t == NVN_COUNTER_TYPE_TIMESTAMP_TOP;
+    if (ts ? g_tsrc != 1 : vkn_vis_q_active(c->v)) sort_first(r);   // [3.8 26.11] a stamp / a query end ([1.2 27.11] a CPU stamp records nothing)
+    if (ts) { report_ts(c, a, 0); return; }
     if (t != NVN_COUNTER_TYPE_SAMPLES_PASSED) { CNT(C_TYPE_OTHER); gpu_words(c, a, 0, 0); return; }
     const int slot = surf_slot(a), surf = slot >= 0, open = c->br == BR_OPEN;
     CNT(surf ? C_SURF : C_OTHER);
@@ -428,7 +515,7 @@ static void n_value(NVNcommandBuffer *cb, uint32_t v, NVNbufferAddress a) {
     CNT(C_VALUE);
     etr_vkn_rec *r = etr_vkn_rec_cur(cb); vctx *c = r ? cx(r) : NULL;
     if (!c) { CNT(C_NOREC); fn_value o = OLD(fn_value, "nvnCommandBufferReportValue"); if (o) o(cb, v, a); return; }
-    sort_first(r);
+    if (g_tsrc != 1) sort_first(r);   // [1.2 27.11] (a CPU stamp records nothing: the held draws stay held)
     report_ts(c, a, v);
 }
 static void cond_off(vctx *c) { c->cu = CU_ALWAYS; c->creq = 0; if (vkn_vis_cond_open(c->v)) vkn_vis_cond_end(c->v); }
@@ -576,6 +663,8 @@ void etr_vkn_vis_install(const void *main_base, uint64_t main_size) {
     if (g_env_vis > 3 || (e && *e && g_env_vis < 0)) { LOG(RED "[vkn] DM_VK_NATIVE_VIS=%s: not 0 / 1 / 2 / 3, the GPU-class default is used", e); g_env_vis = -1; }
     e = getenv("DM_VK_NATIVE_VIS_CPUQ"); g_env_cpuq = e && *e ? env_int("DM_VK_NATIVE_VIS_CPUQ", 1) : -1;
     e = getenv("DM_VK_NATIVE_VIS_TS"); g_env_ts = e && *e ? env_int("DM_VK_NATIVE_VIS_TS", 1) : -1;
+    e = getenv("DM_VK_NATIVE_TS"); g_env_tsrc = e && *e ? env_int("DM_VK_NATIVE_TS", 1) : -1;   // [1.2 27.11]
+    if (g_env_tsrc > 2 || (e && *e && g_env_tsrc < 0)) { LOG(RED "[vkn] DM_VK_NATIVE_TS=%s: not 0 / 1 / 2, the default is used", e); g_env_tsrc = -1; }
     g_disp = env_int("DM_VK_NATIVE_VIS_DISP", 1) != 0;
     g_opsvis = env_int("DM_VK_NATIVE_OPS_VIS", 0) == 1;
     { const char *q = getenv("DM_VK_NATIVE_QVIS"); if (q && *q) g_qvis = strtoull(q, NULL, 0); if (!g_qvis) g_qvis = 1; }
@@ -592,10 +681,10 @@ void etr_vkn_vis_install(const void *main_base, uint64_t main_size) {
         bad |= etr_vkn_alongside("nvnCommandBufferSetRenderEnableConditional", (void *)w_cond, &o_cond) != 0; n = 2;
     }
     g_inst = 1;
-    LOG("%s[vkn] vis (package 2.6): %d entries %s; DM_VK_NATIVE_VIS=%s (decided at the first recording), CPUQ=%s, TS=%s, DISP=%d%s",
+    LOG("%s[vkn] vis (package 2.6): %d entries %s; DM_VK_NATIVE_VIS=%s (decided at the first recording), CPUQ=%s, VIS_TS=%s, DISP=%d, [1.2] DM_VK_NATIVE_TS=%s%s",
         bad ? RED : "", n, g_mode == VKN_NATIVE ? "native (ResetCounter, ReportCounter, ReportValue, SetRenderEnable(Conditional))" : g_check ? "counted next to the old path (DM_VK_NATIVE_VISCHECK=1)" : "untouched",
         g_env_vis < 0 ? "GPU-class default" : (const char *[]){"0", "1", "2", "3"}[g_env_vis], g_env_cpuq < 0 ? "default" : g_env_cpuq ? "1" : "0",
-        g_env_ts < 0 ? "default" : g_env_ts ? "1" : "0", g_disp, g_opsvis ? "; DM_VK_NATIVE_OPS_VIS=1: the old \"б\" bisect of package 2.5" : "");
+        g_env_ts < 0 ? "default" : g_env_ts ? "1" : "0", g_disp, g_env_tsrc < 0 ? "default" : (const char *[]){"0", "1", "2"}[g_env_tsrc], g_opsvis ? "; DM_VK_NATIVE_OPS_VIS=1: the old \"б\" bisect of package 2.5" : "");
 }
 void etr_vkn_vis_census(void) {
     if (!g_inst) return;
@@ -630,6 +719,21 @@ void etr_vkn_vis_census(void) {
         (unsigned long long)s.copy_runs, (unsigned long long)s.fills, (unsigned long long)s.ts, (unsigned long long)s.ts_noroom, (unsigned long long)s.ts_dispatches,
         (unsigned long long)s.flushes, (unsigned long long)s.flush_barriers, (unsigned long long)s.cond_begins, (unsigned long long)s.cond_kept, (unsigned long long)s.cond_noext,
         (unsigned long long)s.pass_end_q, (unsigned long long)s.pass_end_cond, (unsigned long long)s.pend_full);
+    {   // [1.2 27.11]
+        uint64_t t[VT_N]; for (int k = 0; k < VT_N; k++) t[k] = atomic_load(&g_vt[k]);
+        const double us = 625.0 / 384.0 / 1000.0;   // (an NVN tick in microseconds)
+        const int bad = g_tsrc == 2 && (t[VT_CPU_BACK] || t[VT_GPU_BACK] || t[VT_ORDER] || t[VT_X_CPU_BACK] || t[VT_X_GPU_BACK] || t[VT_X_ORDER]);
+        LOG("%s[vkn] vis timestamps [1.2]: DM_VK_NATIVE_TS=%d (%s); from the CPU %llu, on the GPU %llu (no room %llu), conversion passes %llu",
+            bad ? RED : "", g_tsrc, g_tsrc_why, V(C_TS_CPU), V(C_TS), V(C_TS_FAIL), (unsigned long long)s.ts_dispatches);
+        if (g_tsrc == 2)
+            LOG("%s[vkn] vis timestamps [1.2] check (DM_VK_NATIVE_TS=2, each recording when its slot comes round): recordings %llu (stamps %llu, without a GPU "
+                "result %llu); inside a recording backwards CPU %llu / GPU %llu, order differs %llu; between consecutive recordings of a context %llu: "
+                "backwards CPU %llu / GPU %llu, order differs %llu; first-to-last span a recording CPU %.1f us, GPU %.1f us",
+                bad ? RED : "", (unsigned long long)t[VT_REC], (unsigned long long)t[VT_STAMPS], (unsigned long long)t[VT_NORES], (unsigned long long)t[VT_CPU_BACK],
+                (unsigned long long)t[VT_GPU_BACK], (unsigned long long)t[VT_ORDER], (unsigned long long)t[VT_X], (unsigned long long)t[VT_X_CPU_BACK],
+                (unsigned long long)t[VT_X_GPU_BACK], (unsigned long long)t[VT_X_ORDER], t[VT_REC] ? (double)t[VT_CPU_SPAN] * us / (double)t[VT_REC] : 0.0,
+                t[VT_REC] ? (double)t[VT_GPU_SPAN] * us / (double)t[VT_REC] : 0.0);
+    }
     if (g_scheme >= 2) {
         vkn_vis_cmp m; memset(&m, 0, sizeof m);
         const int have = !vkn_vis_v_cmp(&m);
@@ -666,6 +770,8 @@ void etr_vkn_vis_census(void) {
 void etr_vkn_vis_test_reset(void) {
     atomic_store(&g_decided, 0); g_scheme = -1; g_ab_n = 0;
     for (int k = 0; k < VC_N; k++) atomic_store(&g_vc[k], 0);
+    for (int k = 0; k < VT_N; k++) atomic_store(&g_vt[k], 0);   // [1.2 27.11]
+    for (int i = 0; i < CTX_N; i++) { for (int s = 0; s < VKN_MT_RING; s++) g_ntsl[i][s] = 0; g_tsx[i].have = 0; }
     atomic_store(&g_vlog, 0);
     for (int i = 0; i < CTX_N; i++) for (int s = 0; s < VKN_MT_RING; s++) g_ninf[i][s] = 0;
     for (int i = 0; i < CTX_N; i++) { vkn_vis_rec *v = g_c[i].v; memset(&g_c[i], 0, sizeof g_c[i]); g_c[i].v = v; if (v) vkn_vis_rec_begin(v, VK_NULL_HANDLE, 0); }

@@ -25,6 +25,11 @@
 //             indirect one keeps it), etr_vkn_vis_draw_plain (a pre-pass bracket of "в": plain; a shading condition: not);
 //   ab        DM_VK_NATIVE_VIS_AB=0x12: frames alternate "в" (writer, conditions on pred) and "б" (no writer, brackets listed visible,
 //             conditions not applied), the recordings tagged for the profiler; the GPU-class default on Turnip is now "в".
+//   ts [1.2]  DM_VK_NATIVE_TS: 1 (default) the {value, time} report written at record time from the CPU clock (NVN ticks, monotone,
+//             following the clock) with nothing in the command buffer (no timestamp, copy, dispatch, barrier, no flush, the sort's held
+//             draws and the pass untouched), an address outside our pools counted; 0 = the old GPU path (scheme "а" above runs with it);
+//             2 = the GPU path + the check when the slot comes round (no step backwards, the order the same, spans; a broken GPU result
+//             counted); the game's DRS on -> 0 by default, an explicit 1 still wins.
 // Build + run: dm/host/tests/etr_vkn_test.sh.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -33,6 +38,7 @@
 #include "../../gfx/vkn/tests/vkn_mock_vk.h"
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <time.h>   // [1.2 27.11] nanosleep
 #include <unistd.h>
 #include "../hle.h"
 #include "../../gfx/nvn/nvn_obj.h"
@@ -75,6 +81,10 @@ void etr_vkn_draw_cur(int ctx, uint64_t *key, int *kind, uint32_t *count, int *i
 int dm_vk_cond_render = 1;
 static int g_comp_reset;
 void etr_vkn_comp_new_recording(int ctx) { (void)ctx; g_comp_reset++; }
+static int g_sortf;   // [1.2 27.11] hle_etr_vkn_sort.c: held draws flushed before something this file records
+void etr_vkn_sort_flush(int ctx) { (void)ctx; g_sortf++; }
+static int g_drs;     // [1.2 27.11] hle_args.c: the game's DRS
+void dm_eternal_res_policy(float *forced, int *drs_on) { *forced = 0; *drs_on = g_drs; }
 
 // ---------------------------------------------------------------- the neighbours
 static int g_mode_t = 1;
@@ -255,6 +265,7 @@ static void ts_gpu(void) {   // the conversion pass: raw (copied at record time 
 }
 static void test_a(void) {
     setenv("DM_VK_NATIVE_VIS", "1", 1);
+    setenv("DM_VK_NATIVE_TS", "0", 1);   // [1.2 27.11] the GPU timestamps of package 2.6 (the default is now the CPU's: test_ts_cpu)
     setup(1, 1); install();
     CHECK(find("nvnCommandBufferReportCounter") && find("nvnCommandBufferResetCounter") && find("nvnCommandBufferReportValue") && find("nvnCommandBufferSetRenderEnable") &&
           find("nvnCommandBufferSetRenderEnableConditional"));
@@ -443,6 +454,7 @@ static void test_opsvis(void) {
     setup(1, 1); install();
     etr_vkn_rec *r = rec_begin(5, 0);
     CHECK_EQ(etr_vkn_vis_scheme(), 0); CHECK_EQ(etr_vkn_vis_stat("cpuq"), 0); CHECK_EQ(etr_vkn_vis_stat("tsmode"), 0);
+    CHECK_EQ(etr_vkn_vis_stat("tssrc"), 0);   // [1.2 27.11] the bisect keeps the old {value, 0}
     memset(g_mem + OTHER, 0, 32);
     reset(5); draw(r, 1); report(5, A(OTHER)); CHECK_EQ(u64(OTHER), 77);   // written at record time, as package 2.5's stub did
     value(5, 0x10, A(TSA));
@@ -632,6 +644,92 @@ static void test_v2check(void) {
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
 }
 
+// ================================================================================================================ [1.2 27.11] timestamps from the CPU
+static void rep_ts(int ctx, uint64_t a) { NAT("nvnCommandBufferReportCounter", f_rep)(g_nvncb[ctx], NVN_COUNTER_TYPE_TIMESTAMP, a); }
+static void test_ts_cpu(void) {
+    // the conversion: ns x 384 / 625 exactly, no overflow near 2^64
+    CHECK_EQ(vkn_vis_ns_to_nvn(625), 384); CHECK_EQ(vkn_vis_ns_to_nvn(1000000000ull), 614400000ull); CHECK_EQ(vkn_vis_ns_to_nvn(624), 383);
+    CHECK(vkn_vis_ns_to_nvn(~0ull) == (uint64_t)((unsigned __int128)~0ull * 384 / 625));
+    setenv("DM_VK_NATIVE_VIS", "1", 1); unsetenv("DM_VK_NATIVE_TS");
+    setup(1, 1); install();
+    uint64_t prev = 0;
+    for (int f = 0; f < 3; f++) {
+        memset(g_mem + TSA, 0xee, 32);
+        etr_vkn_rec *r = rec_begin(5, 0); const VkCommandBuffer cb = r->cb;
+        if (!f) { CHECK_EQ(etr_vkn_vis_stat("tssrc"), 1); CHECK_EQ(etr_vkn_vis_scheme(), 1); }
+        const int s0 = g_sortf;
+        value(5, 0x10, A(TSA));   // W_BeginRec's stamp: written now
+        CHECK_EQ(u64(TSA), 0x10); const uint64_t t0 = u64(TSA + 8); CHECK(t0 != 0 && t0 >= prev);
+        draw(r, 1); CHECK(r->in_pass);
+        rep_ts(5, A(TSB));        // a TIMESTAMP counter report inside the pass: written now, the pass stays open, nothing held is flushed
+        CHECK(r->in_pass); CHECK_EQ(u64(TSB), 0); CHECK(u64(TSB + 8) >= t0);
+        if (f == 1) { const struct timespec d = {0, 3000000}; nanosleep(&d, NULL); }
+        value(5, 0, A(TSB));      // W_EndSubmit's
+        const uint64_t t1 = u64(TSB + 8); CHECK(t1 >= t0); CHECK_EQ(u64(TSB), 0);
+        if (f == 1) CHECK(t1 - t0 >= 3000000ull * 384 / 625);   // (the CPU clock in NVN ticks)
+        CHECK_EQ(g_sortf, s0);
+        rec_end_submit(r, NULL);
+        CHECK_EQ(count_ops(cb, MK_E_TIMESTAMP) + count_ops(cb, MK_E_DISPATCH) + count_ops(cb, MK_E_COPY_Q) + count_ops(cb, MK_E_COPY_BUF) + count_ops(cb, MK_E_FILL_BUF) +
+                 count_ops(cb, MK_E_BARRIER) + count_ops(cb, MK_E_PUSH), 0);
+        CHECK_EQ(u64(TSB + 8), t1);   // (nothing on the GPU wrote over it)
+        prev = t1;
+    }
+    vkn_vis_stats st; vkn_vis_stats_get(&st);
+    CHECK_EQ(st.ts, 0); CHECK_EQ(st.ts_noroom, 0); CHECK_EQ(st.ts_dispatches, 0); CHECK_EQ(st.flushes, 0); CHECK_EQ(st.flush_barriers, 0);
+    CHECK_EQ(etr_vkn_vis_stat("ts_cpu"), 9); CHECK_EQ(etr_vkn_vis_stat("ts"), 0); CHECK_EQ(etr_vkn_vis_stat("ts_fail"), 0);
+    // an address outside our pools: not written, counted (as the old path)
+    etr_vkn_rec *r = rec_begin(5, 0);
+    memset(g_main + 0x100, 0x5a, 16);
+    value(5, 7, (uint64_t)(uintptr_t)(g_main + 0x100));
+    CHECK_EQ(g_main[0x100], 0x5a); CHECK_EQ(etr_vkn_vis_stat("unmapped"), 1);
+    // other entries still record as before: a surface query of scheme "а" next to a CPU stamp
+    reset(5); draw(r, 4); report(5, A(SURF + 3 * 32)); value(5, 0x10, A(TSA));
+    rec_end_submit(r, NULL);
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    etr_vkn_vis_census();
+}
+static void test_ts_check(void) {   // DM_VK_NATIVE_TS=2: the GPU path + the CPU times compared when the slot comes round
+    setenv("DM_VK_NATIVE_VIS", "0", 1); setenv("DM_VK_NATIVE_TS", "2", 1);
+    setup(1, 1); install();
+    for (int f = 0; f < 6; f++) {   // slots 0 1 0 1 ...: the first recording of each grows its timestamp pool ({value, 0}), the rest are real
+        etr_vkn_rec *r = rec_begin(5, (uint32_t)f & 1);
+        if (!f) CHECK_EQ(etr_vkn_vis_stat("tssrc"), 2);
+        const int s0 = g_sortf;
+        value(5, 0x10, A(TSA)); draw(r, 1); rep_ts(5, A(OTHER)); value(5, 0, A(TSB));
+        CHECK_EQ(g_sortf, s0 + 3);   // (the old path: the held draws go first)
+        if (f >= 2) CHECK_EQ(count_ops(r->cb, MK_E_TIMESTAMP), 3);
+        rec_end_submit(r, ts_gpu);
+        if (f >= 2) { CHECK(u64(TSA + 8) != 0 && u64(TSB + 8) > u64(TSA + 8)); }   // the game got the GPU times
+    }
+    // checked so far: the recordings of f = 2, 3 (at the begins of f = 4, 5); the step between f = 2 and f = 3 too
+    CHECK_EQ(etr_vkn_vis_stat("vt_rec"), 2); CHECK_EQ(etr_vkn_vis_stat("vt_stamps"), 6); CHECK_EQ(etr_vkn_vis_stat("vt_nores"), 0);
+    CHECK_EQ(etr_vkn_vis_stat("vt_cpu_back") + etr_vkn_vis_stat("vt_gpu_back") + etr_vkn_vis_stat("vt_order"), 0);
+    CHECK_EQ(etr_vkn_vis_stat("vt_x"), 1); CHECK_EQ(etr_vkn_vis_stat("vt_x_cpu_back") + etr_vkn_vis_stat("vt_x_gpu_back") + etr_vkn_vis_stat("vt_x_order"), 0);
+    CHECK(etr_vkn_vis_stat("vt_gpu_span") > 0);
+    // a broken GPU result: the second stamp of the slot-0 recording (f = 4) put before the first
+    uint32_t *out = vkn_vis_test_buf("out"); CHECK(out != NULL);
+    if (out) { const uint32_t reg = 5 * VKN_MT_RING + 0; out[(reg * VKN_VIS_TS_MAX + 1) * 4 + 2] = 1; out[(reg * VKN_VIS_TS_MAX + 1) * 4 + 3] = 0; }
+    etr_vkn_rec *r = rec_begin(5, 0);
+    CHECK_EQ(etr_vkn_vis_stat("vt_rec"), 3);   // (f = 4 now; f = 5 waits for its slot's next begin)
+    CHECK_EQ(etr_vkn_vis_stat("vt_x"), 2);
+    CHECK_EQ(etr_vkn_vis_stat("vt_gpu_back"), 1); CHECK_EQ(etr_vkn_vis_stat("vt_order"), 1); CHECK_EQ(etr_vkn_vis_stat("vt_cpu_back"), 0);
+    rec_end_submit(r, ts_gpu);
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    etr_vkn_vis_census();
+}
+static void test_ts_drs(void) {   // the game's DRS on: the GPU times by default
+    g_drs = 1; setenv("DM_VK_NATIVE_VIS", "0", 1); unsetenv("DM_VK_NATIVE_TS");
+    setup(1, 1); install();
+    etr_vkn_rec *r = rec_begin(5, 0); CHECK_EQ(etr_vkn_vis_stat("tssrc"), 0);
+    rec_end_submit(r, NULL);
+}
+static void test_ts_drs_env(void) {   // ... unless DM_VK_NATIVE_TS says otherwise
+    g_drs = 1; setenv("DM_VK_NATIVE_VIS", "0", 1); setenv("DM_VK_NATIVE_TS", "1", 1);
+    setup(1, 1); install();
+    etr_vkn_rec *r = rec_begin(5, 0); CHECK_EQ(etr_vkn_vis_stat("tssrc"), 1);
+    rec_end_submit(r, NULL);
+}
+
 static int run_child(void (*fn)(void), const char *name) {
     fflush(stdout); fflush(stderr);
     const pid_t p = fork();
@@ -659,6 +757,10 @@ int main(void) {
     bad += run_child(test_ab_a, "A/B under scheme a");
     bad += run_child(test_ab5, "A/B classes b / b unsorted");
     bad += run_child(test_v2check, "VIS=2 CPU check, duplicate slots");   // [3.5b 26.11]
+    bad += run_child(test_ts_cpu, "timestamps from the CPU (TS=1)");           // [1.2 27.11]
+    bad += run_child(test_ts_check, "timestamps GPU + check (TS=2)");
+    bad += run_child(test_ts_drs, "timestamps with the DRS on");
+    bad += run_child(test_ts_drs_env, "timestamps with the DRS on, TS=1");
     printf("etr_vkn_vis_test: pure %d checks, %d failed; children failed %d -> %s\n", g_checks, g_fails, bad, g_fails || bad ? "FAILED" : "ok");
     return g_fails || bad ? 1 : 0;
 }
