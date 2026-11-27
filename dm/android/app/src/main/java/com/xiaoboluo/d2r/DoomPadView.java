@@ -119,6 +119,37 @@ public class DoomPadView extends View implements FrontMenu.Pad, PadSurface.Paint
     // mapDefault: the constructor's mapKeyDefault (DOOM 2016: KEYCODE_M = "-", every other port 0).
     private final int mapDefault;
     private int mapKey; private boolean mapOn;
+    // [map 27.11] The same map mode, driven by the port instead of a guess (DOOM Eternal: the automap's own "open" flag): an activity that implements
+    // MapHost is asked at every touch whether the game's map screen is open; while it is, look-finger travel goes to the right stick as above (the
+    // map's "rotate"), also with the swipe camera switched off. setMapPinch(zoomIn, zoomOut) (port, optional) adds a pinch: a second finger on a
+    // free spot while the look finger is down stops the rotation, and the change of the distance between the two holds the zoom-in key (spread) or
+    // the zoom-out key (pinch): PINCH_S_PER_DP seconds of key per dp, at most PINCH_MAX_S pending, so the zoom follows the fingers and stops with
+    // them. The move stick, the buttons and the gear work as always (the map's pan, centre, legend, back). No MapHost and no keys = nothing changes.
+    public interface MapHost { boolean padMapOpen(); }
+    private static final float PINCH_S_PER_DP = 0.006f, PINCH_MAX_S = 0.2f, PINCH_MIN_S = 0.02f;
+    private boolean mapHost; private int mapHostLogs;
+    private int zoomInKey, zoomOutKey, zoomKey;   // the port's zoom keys (0 = no pinch) and the one held now
+    private final Look pinch = new Look(); private float pinchD, zoomPend; private long zoomNanos;
+    public void setMapPinch(int zoomIn, int zoomOut) { synchronized (lock) { zoomInKey = zoomIn; zoomOutKey = zoomIn != 0 ? zoomOut : 0; } }
+    private boolean mapMode() { return mapOn || mapHost; }
+    private boolean playing() { return pendX != 0 || pendY != 0 || lookX != 0 || lookY != 0 || zoomPend != 0; }   // something is still played out between touches
+    private void mapPoll() {
+        boolean on = false; Context c = getContext();
+        if (c instanceof MapHost) try { on = ((MapHost) c).padMapOpen(); } catch (UnsatisfiedLinkError err) { on = false; }
+        if (on == mapHost) return;
+        mapHost = on; pendX = pendY = lookDx = lookDy = 0; lookTakenLog = -1; pinch.pointer = -1; zoomPend = 0;
+        if (mapHostLogs++ < 60) android.util.Log.i("dm", "[java] map mode " + (on ? "on (the game's map screen is open): touch look turns the right stick" + (zoomInKey != 0 ? ", pinch zooms" : "") : "off (map closed)"));
+    }
+    private float pinchDist() { return (float) Math.hypot(look.x - pinch.x, look.y - pinch.y) / dp; }
+    // the pinch's pending zoom, played out as a held key (axes(): every touch and every playout tick)
+    private void updateZoom() {
+        long now = System.nanoTime();
+        float dt = zoomNanos == 0 ? 0 : Math.min(0.1f, (now - zoomNanos) * 1e-9f);
+        if (zoomPend > 0) zoomPend = Math.max(0, zoomPend - dt); else if (zoomPend < 0) zoomPend = Math.min(0, zoomPend + dt);
+        zoomNanos = zoomPend != 0 ? now : 0;
+        int k = !mapMode() ? 0 : zoomPend > PINCH_MIN_S ? zoomInKey : zoomPend < -PINCH_MIN_S ? zoomOutKey : 0;
+        if (k != zoomKey) { zoomKey = k; sendKeys(); }
+    }
     private int lookTakenLog = -1, lookTakenLogs;   // the last path touch look took (1 host gyro, 0 stick), logged on a change
     private long lookNanos;
     private float opacity = 1, sizeK = 1; private boolean shown = true, lookOn = true;
@@ -448,11 +479,11 @@ public class DoomPadView extends View implements FrontMenu.Pad, PadSurface.Paint
         float k = lookGain / DP_PER_TILT_SECOND;
         boolean taken = false;
         // map mode (issue #40): the right stick, not the host's gyro channel; the host itself declines outside gameplay (hle_hid.c)
-        if (hostLook && !mapOn) try { taken = DmActivity.nativeLookDelta(lookDx, lookDy, k); } catch (UnsatisfiedLinkError err) { hostLook = false; }
+        if (hostLook && !mapMode()) try { taken = DmActivity.nativeLookDelta(lookDx, lookDy, k); } catch (UnsatisfiedLinkError err) { hostLook = false; }
         if (!taken) { pendX += lookDx * k; pendY += lookDy * k; }
         if (hostLook && (taken ? 1 : 0) != lookTakenLog && lookTakenLogs < 60) {
             lookTakenLog = taken ? 1 : 0; lookTakenLogs++;
-            android.util.Log.i("dm", "[java] touch look -> " + (taken ? "gyro aim channel (host)" : mapOn ? "right stick (map mode)" : "right stick (host declined: not in gameplay / no gyro reads / DM_TOUCH_LOOK=stick)"));
+            android.util.Log.i("dm", "[java] touch look -> " + (taken ? "gyro aim channel (host)" : mapMode() ? "right stick (map mode)" : "right stick (host declined: not in gameplay / no gyro reads / DM_TOUCH_LOOK=stick)"));
         }
         lookDx = lookDy = 0;
     }
@@ -491,6 +522,7 @@ public class DoomPadView extends View implements FrontMenu.Pad, PadSurface.Paint
                 if ((c.dirBits & PadTheme.LEFT) != 0) want.add(KeyEvent.KEYCODE_DPAD_LEFT); if ((c.dirBits & PadTheme.RIGHT) != 0) want.add(KeyEvent.KEYCODE_DPAD_RIGHT);
             }
         }
+        if (zoomKey != 0) want.add(zoomKey);   // [map] the pinch
         for (Integer k : new ArrayList<>(sent)) if (!want.contains(k)) { key(k, false); sent.remove(k); }
         boolean pressed = false;
         for (Integer k : want) if (sent.add(k)) { key(k, true); pressed = true; mapKeyPressed(k); }
@@ -500,7 +532,7 @@ public class DoomPadView extends View implements FrontMenu.Pad, PadSurface.Paint
     interface Ticker { void padTick(); }
     private boolean tick;
     private void axes() {
-        updateLook();
+        updateLook(); updateZoom();
         float lx = 0, ly = 0, rx = 0, ry = 0;
         for (Ctl c : ctls) if (c.kind == K_STICK) { float R = box(c)[2]; float[] v = shape(c.kx / R, c.ky / R); if (c.right) { rx = v[0]; ry = v[1]; } else { lx = v[0]; ly = v[1]; } }
         if (wheelOn) { rx += wheelX; ry += wheelY; }
@@ -518,6 +550,7 @@ public class DoomPadView extends View implements FrontMenu.Pad, PadSurface.Paint
         for (Ctl c : ctls) { c.pointer = -1; c.kx = c.ky = 0; c.dirBits = 0; c.bx = Float.NaN; }
         look.pointer = fireLook.pointer = wheelLook.pointer = -1; pendX = pendY = lookX = lookY = lookDx = lookDy = 0; lookNanos = 0; menuPtr = -1;
         wheelOn = false; wheelX = wheelY = 0;
+        pinch.pointer = -1; zoomPend = 0; zoomKey = 0; zoomNanos = 0;
         for (Integer k : sent) key(k, false);
         sent.clear();
         if (!controllerMode) try { DmActivity.nativePadAxes(PAD_DEVICE, 0, 0, 0, 0, 0, 0, 0, 0); } catch (UnsatisfiedLinkError e) { /* not loaded yet */ }
@@ -530,6 +563,7 @@ public class DoomPadView extends View implements FrontMenu.Pad, PadSurface.Paint
     private void touch(MotionEvent e) {
         ensureBuilt();
         if (edit) { editTouch(e); return; }
+        mapPoll();
         int a = e.getActionMasked(), i = e.getActionIndex(), id = e.getPointerId(i);
         float x = e.getX(i), y = e.getY(i);
         switch (a) {
@@ -543,7 +577,8 @@ public class DoomPadView extends View implements FrontMenu.Pad, PadSurface.Paint
             else if (c != null && c.kind == K_BUTTON && c.pointer < 0) { c.pointer = id; if (c.look && fireLook.pointer < 0) lookStart(fireLook, id, x, y);
                 if (wheelKey != 0 && c.key == wheelKey && wheelLook.pointer < 0) lookStart(wheelLook, id, x, y); }
             else if (c == null && floatOn && (ms = moveCtl()) != null && ms.pointer < 0 && visible(ms) && inFloatZone(ms, x, y)) grabFloat(ms, id, x, y);   // [issue #40]
-            else if (lookOn && look.pointer < 0) lookStart(look, id, x, y);   // any other free spot turns the view
+            else if ((lookOn || mapMode()) && look.pointer < 0) lookStart(look, id, x, y);   // any other free spot turns the view (the map: also with the swipe camera off)
+            else if (c == null && mapMode() && zoomInKey != 0 && look.pointer >= 0 && pinch.pointer < 0) { lookStart(pinch, id, x, y); pinchD = pinchDist(); lookDx = lookDy = 0; }   // [map] second finger: pinch
             if (c == null && !holds(id)) fpsView.pressDown(id, x, y);   // [front] a long press on the counter: the throttle dot's explanation
             break;
         }
@@ -555,11 +590,16 @@ public class DoomPadView extends View implements FrontMenu.Pad, PadSurface.Paint
                     else if (c.kind == K_DPAD) dpadAt(c, px, py);
                     else if (c.kind == K_MENU && pid == menuPtr) menuDrag(c, px, py);
                 }
+                if (pid == pinch.pointer) { pinch.x = px; pinch.y = py; continue; }
+                if (pid == look.pointer && pinch.pointer >= 0) { look.x = px; look.y = py; continue; }   // [map] pinching: this finger zooms, it does not rotate
                 Look l = pid == look.pointer ? look : pid == fireLook.pointer ? fireLook : pid == wheelLook.pointer ? wheelLook : null;
                 if (l != null) {   // every batched sample (getHistoricalX/Y), then the current position
                     for (int h = 0, n = e.getHistorySize(); h < n; h++) lookMove(l, e.getHistoricalX(k, h), e.getHistoricalY(k, h));
                     lookMove(l, px, py);
                 }
+            }
+            if (pinch.pointer >= 0 && look.pointer >= 0) {   // [map] spread = zoom in, pinch = zoom out
+                float d = pinchDist(); zoomPend = Math.max(-PINCH_MAX_S, Math.min(PINCH_MAX_S, zoomPend + (d - pinchD) * PINCH_S_PER_DP)); pinchD = d;
             }
             flushLook(); fpsView.pressMove(e);
             break;
@@ -570,6 +610,8 @@ public class DoomPadView extends View implements FrontMenu.Pad, PadSurface.Paint
                 else if (c.kind == K_MENU) { if (menuMoved) savePlaces(); else if (a != MotionEvent.ACTION_CANCEL && c.pointer == id) post(this::openMenu); c.pointer = -1; menuPtr = -1; }
                 else { c.pointer = -1; c.dirBits = 0; }
             }
+            if (id == pinch.pointer || all) pinch.pointer = -1;
+            else if (id == look.pointer && pinch.pointer >= 0) { look.pointer = pinch.pointer; look.x = pinch.x; look.y = pinch.y; pinch.pointer = -1; }   // [map] the finger left rotates on
             if (id == look.pointer || all) look.pointer = -1;
             if (id == fireLook.pointer || all) fireLook.pointer = -1;
             if (id == wheelLook.pointer || all) wheelLook.pointer = -1;
@@ -740,13 +782,13 @@ public class DoomPadView extends View implements FrontMenu.Pad, PadSurface.Paint
         if (surface != null) return;   // [front] drawn by PadSurface's thread
         ensureBuilt();
         // tick every frame while a pending turn is being played out
-        if (pendX != 0 || pendY != 0 || lookX != 0 || lookY != 0) { axes(); postInvalidateOnAnimation(); }
+        if (playing()) { axes(); postInvalidateOnAnimation(); }
         drawPad(c);
     }
     // [front] With a PadSurface the pending stick turn (DM_TOUCH_LOOK=stick) is played out by a Choreographer callback on the UI thread, which draws nothing.
     private boolean playoutPosted;
-    private final Runnable playout = () -> { synchronized (lock) { playoutPosted = false; if (pendX != 0 || pendY != 0 || lookX != 0 || lookY != 0) { axes(); kickPlayout(); } } };
-    private void kickPlayout() { if (surface != null && !playoutPosted && (pendX != 0 || pendY != 0 || lookX != 0 || lookY != 0)) { playoutPosted = true; postOnAnimation(playout); } }
+    private final Runnable playout = () -> { synchronized (lock) { playoutPosted = false; if (playing()) { axes(); kickPlayout(); } } };
+    private void kickPlayout() { if (surface != null && !playoutPosted && (playing())) { playoutPosted = true; postOnAnimation(playout); } }
     @Override protected void onSizeChanged(int w, int h, int ow, int oh) {
         super.onSizeChanged(w, h, ow, oh);
         if (surface != null) { synchronized (lock) { ensureBuilt(); } redraw(); }

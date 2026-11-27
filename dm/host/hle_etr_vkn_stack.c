@@ -19,6 +19,11 @@
 #include "hle.h"
 #include <string.h>
 #include <sys/mman.h>
+#include <dlfcn.h>
+#include <stdio.h>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 #include "hle_etr_vkn_stack.h"
 
 void *nvn_bigstack_top(uintptr_t sp);   // gfx/nvn/hle_nvn.c (DM_GAME_ETERNAL): top of this thread's 1 MiB host stack, NULL = on it already
@@ -27,6 +32,44 @@ int nvn_bigstack_on(uintptr_t sp) __attribute__((weak));   // [1.1 27.11] gfx/nv
 
 static __thread uint64_t t_caller;
 static uint64_t g_hs[3];
+int nvn_bigstack_owned(void) __attribute__((weak));   // [1.1b 27.11] gfx/nvn/hle_nvn.c: 1 = this thread registered its own host stack
+
+// [1.1b 27.11] who switched: the census names each source of a switch (the hook, the game's call site, the thread). Switch path only.
+enum { SRC_N = 8 };
+static struct { uint64_t hook, lr, n; int ready, owned; char th[16]; } g_src[SRC_N];
+static uint64_t g_src_lost;
+static void note_switch(const uint64_t *f) {   // f = the veneer's frame: [1] the guest x30, [11] x17 = the hook
+    const uint64_t h = f[11];
+    for (int k = 0; k < SRC_N; k++) {
+        uint64_t cur = __atomic_load_n(&g_src[k].hook, __ATOMIC_ACQUIRE);
+        if (!cur && __atomic_compare_exchange_n(&g_src[k].hook, &cur, h, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            g_src[k].lr = f[1]; g_src[k].owned = nvn_bigstack_owned ? nvn_bigstack_owned() : -1;
+#if defined(__linux__)
+            prctl(PR_GET_NAME, (unsigned long)g_src[k].th, 0, 0, 0);
+#endif
+            __atomic_store_n(&g_src[k].ready, 1, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&g_src[k].n, 1, __ATOMIC_RELAXED);
+            return;
+        }
+        if (cur == h) { __atomic_add_fetch(&g_src[k].n, 1, __ATOMIC_RELAXED); return; }
+    }
+    __atomic_add_fetch(&g_src_lost, 1, __ATOMIC_RELAXED);
+}
+int etr_vkn_stack_sources(char *b, size_t cap) {
+    int o = 0; b[0] = 0;
+    for (int k = 0; k < SRC_N && o < (int)cap - 200; k++) {
+        if (!__atomic_load_n(&g_src[k].ready, __ATOMIC_ACQUIRE)) continue;
+        Dl_info di; const char *sym = NULL; uintptr_t off = 0;
+        if (dladdr((void *)(uintptr_t)g_src[k].hook, &di) && di.dli_fbase) { sym = di.dli_sname; off = (uintptr_t)g_src[k].hook - (uintptr_t)di.dli_fbase; }
+        module_t *m = module_of((void *)(uintptr_t)g_src[k].lr);
+        o += snprintf(b + o, cap - o, "%s%llu: hook %s (dm+%#llx) from %s+%#llx on '%s' (%s)", o ? "; " : "", (unsigned long long)__atomic_load_n(&g_src[k].n, __ATOMIC_RELAXED),
+                      sym ? sym : "?", (unsigned long long)off, m ? m->name : "?", (unsigned long long)(m ? g_src[k].lr - (uint64_t)(uintptr_t)m->base : g_src[k].lr),
+                      g_src[k].th, g_src[k].owned > 0 ? "its host stack registered" : g_src[k].owned == 0 ? "a thread without its own host stack" : "?");
+    }
+    const uint64_t lost = __atomic_load_n(&g_src_lost, __ATOMIC_RELAXED);
+    if (lost && o < (int)cap - 40) o += snprintf(b + o, cap - o, "%sother sources %llu", o ? "; " : "", (unsigned long long)lost);
+    return o;
+}
 
 typedef struct { uint64_t top; uint64_t *slot; } etr_hs_ret;   // x0 / x1
 etr_hs_ret etr_vkn_hs_enter(uint64_t sp) __attribute__((visibility("hidden"), used));
@@ -35,10 +78,30 @@ etr_hs_ret etr_vkn_hs_enter(uint64_t sp) {
     r.top = (uint64_t)(uintptr_t)nvn_bigstack_top((uintptr_t)sp);
     r.slot = &t_caller;
     __atomic_add_fetch(&g_hs[r.top ? 0 : 1], 1, __ATOMIC_RELAXED);
+    if (r.top) note_switch((const uint64_t *)(uintptr_t)sp);   // [1.1b]
     return r;
 }
 uint64_t etr_vkn_caller(void) { return t_caller; }
 void etr_vkn_stack_stats(uint64_t out[3]) { for (int i = 0; i < 3; i++) out[i] = __atomic_load_n(&g_hs[i], __ATOMIC_RELAXED); }
+
+// [1.1b 27.11] a hook put into the game's code directly (DM_VK_NATIVE_DIRECT=1): its own return address is the game's call site. Under
+// the veneer (DIRECT=0) the return address is inside the veneer and t_caller is set already: left as it is.
+static uint64_t g_off_host;
+#if defined(__aarch64__) && defined(__ELF__)
+extern const char etr_vkn_hs_veneer_end[] __attribute__((visibility("hidden")));
+void etr_vkn_hs_veneer(void) __attribute__((visibility("hidden")));
+uint64_t etr_vkn_caller_enter(uint64_t ra) {
+    const uint64_t prev = t_caller;
+    if (ra >= (uint64_t)(uintptr_t)etr_vkn_hs_veneer && ra < (uint64_t)(uintptr_t)etr_vkn_hs_veneer_end) return prev;
+    t_caller = ra;
+    if (nvn_bigstack_on && !nvn_bigstack_on((uintptr_t)__builtin_frame_address(0))) __atomic_add_fetch(&g_off_host, 1, __ATOMIC_RELAXED);
+    return prev;
+}
+#else
+uint64_t etr_vkn_caller_enter(uint64_t ra) { (void)ra; return t_caller; }   // host tests: the tests call the hooks themselves
+#endif
+void etr_vkn_caller_leave(uint64_t *prev) { t_caller = *prev; }
+uint64_t etr_vkn_stack_off_host(void) { return __atomic_load_n(&g_off_host, __ATOMIC_RELAXED); }
 
 #if defined(__aarch64__) && defined(__ELF__)
 void etr_vkn_hs_veneer(void) __attribute__((visibility("hidden")));
@@ -101,6 +164,9 @@ __asm__(
     "    ldp x29, x30, [sp]\n"
     "    add sp, sp, #0x110\n"
     "    ret\n"
+    "    .globl etr_vkn_hs_veneer_end\n"
+    "    .hidden etr_vkn_hs_veneer_end\n"
+    "etr_vkn_hs_veneer_end:\n"          // [1.1b] etr_vkn_caller_enter: a return address inside the veneer = called through a stub
     "    .size etr_vkn_hs_veneer, . - etr_vkn_hs_veneer\n");
 
 // Stubs: 8 words each in pages of their own (RW while written, then RX; install time only).

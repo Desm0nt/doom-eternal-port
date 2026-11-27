@@ -115,6 +115,7 @@ typedef struct etr_vkn_mx {
     uint32_t cw;                        // [3.6б-2] the condition word (0 = none; (pred slot + 1) | inverted << 31)
     VkDescriptorSet cset;               // [3.6б-2] the predicate set (mp->cond_word >= 0), bound at the program's set + 1 with cpl
     VkPipelineLayout cpl;
+    uint8_t shno;                       // [mrg3 27.11] sh not made for this draw (the census hashes 64 draws of every 512): no finer "set" reason
     uint8_t fold;                       // [2.2 27.11] the visibility counter carries cw (instanceCount; hle_etr_vkn_vis.h): a program without a condition word may join
 } etr_vkn_mx;
 enum { ETR_MRG_SC_TEX, ETR_MRG_SC_UBO, ETR_MRG_SC_SSBO, ETR_MRG_SC_OTHER, ETR_MRG_SC_N };
@@ -128,7 +129,14 @@ int etr_vkn_merge_held(int ctx);               // draws held in the context's ru
 int etr_vkn_merge_take(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr_vkn_mx *x);
 void etr_vkn_merge_flush(int ctx);             // record the held run (hle_etr_vkn_sort.c etr_vkn_sort_flush calls it first)
 // [3.6б-2] a draw never offered to the merge, by reason (the census: what the runs cannot see)
-enum { ETR_MRG_K_COND, ETR_MRG_K_VIS, ETR_MRG_K_PROG, ETR_MRG_K_IND, ETR_MRG_K_GS, ETR_MRG_K_SORT, ETR_MRG_K_N };
+// [mrg3 27.11] ETR_MRG_K_LONE: a lone program's draw (below)
+enum { ETR_MRG_K_COND, ETR_MRG_K_VIS, ETR_MRG_K_PROG, ETR_MRG_K_IND, ETR_MRG_K_GS, ETR_MRG_K_SORT, ETR_MRG_K_LONE, ETR_MRG_K_N };
+// [mrg3 27.11] Lone programs (MERGE=1 only; =2 offers everything): a held draw that ends alone costs its packet, its merge facts, its copy
+// into the run and a second recording pass (fast36: 5332 of 8532 draws a frame ended alone). A program of a context whose last
+// ETR_MRG_LONE_N runs were all single draws is not offered for its next 32 draws (doubling while it stays alone, up to 256; a run of 2+
+// sets it back): those draws are recorded at once as at MERGE=0. Exact either way (the order and every bind are the draw path's).
+enum { ETR_MRG_LONE_N = 8 };
+void etr_vkn_draw_mfate(int ctx, const etr_vkn_mprog *mp, uint32_t n);   // hle_etr_vkn_draw.c (weak in hle_etr_vkn_merge.c)
 void etr_vkn_merge_note_skip(int ctx, int why);
 // The merged pipeline of a draw: the key with ETR_MRG_VARIANT; built on the worker on a miss (src: the merged modules, layout, pass, the
 // record attributes); VK_NULL_HANDLE until it exists.
