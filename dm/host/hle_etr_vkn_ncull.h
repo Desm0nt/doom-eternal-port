@@ -102,7 +102,8 @@ typedef struct etr_vkn_ncull_in {
     uint64_t vs_key;                     // the program's vertex bundle
     uint32_t word;                       // the GS word as this draw's GS would read it (0 = the GS appends nothing)
     etr_vkn_ncull_range s0, s1;          // the GS's storage slots 0 (records) / 1 (compacted lists) as bound
-    uint64_t ib; uint32_t isz, count;    // the index list (guest address), 2 / 4 bytes an index, indices
+    uint64_t ib; uint32_t isz, count;    // the index list (guest address), 1 / 2 / 4 bytes an index ([3.15б fix 27.11] 1: u8 lists), indices
+    uint32_t not_list;                   // [3.15б fix 27.11] the draw's topology is not a triangle list (not culled: counted)
     uint32_t nvn_fmt, attr_offset, stride, divisor;   // position attribute (location 0) and its stream
     etr_vkn_ncull_range vb;              // the stream's bound range
     const float *rows; uint32_t nrows;   // the VS's uniform rows (etr_vkn_ncull_vs_rows order), read now
@@ -119,6 +120,10 @@ void etr_vkn_ncull_note(int ctx, VkCommandBuffer cb, uint64_t serial, const etr_
 int etr_vkn_ncull_pending(int ctx);                         // packets wait for a dispatch
 void etr_vkn_ncull_flush(int ctx, VkCommandBuffer cb, int why);   // outside a render pass: the dispatch of the batch
 void etr_vkn_ncull_census(void);
+// [3.15б fix 27.11] an indirect draw (the shading pass): 1 = ib is the s1 of records the kernel writes and ind one of them: bind the index
+// buffer at (*buf, *off), the view of that record's list (the pieces the kernel's runs use; s1 of a virtual pool need not be one piece);
+// 0 = the usual resolution; -1 = such a record whose view cannot be bound (the kernel lost its packets: count 0)
+int etr_vkn_ncull_draw_ib(uint64_t ib, uint64_t ind, VkBuffer *buf, uint64_t *off);
 uint64_t etr_vkn_ncull_stat(const char *name);
 void etr_vkn_ncull_test_reset(int mode, int writer);        // host tests
 #endif
