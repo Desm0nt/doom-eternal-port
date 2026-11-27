@@ -104,8 +104,12 @@ typedef struct vkn_pso_src {
     uint16_t patch_points;          // tessellation patch size (0 = 3)
     int lower_left;                 // vkn_pso_vk_front
     float line_width_max;           // (unused: line width is dynamic, the draw sets 1)
+    // [ETERNAL 3.6б] a merged run's records (hle_etr_vkn_merge.h): rec_n uvec4 attributes (R32G32B32A32_UINT) at locations rec_loc[v], offset
+    // 16 v, from binding VKN_PSO_REC_BINDING at rec_stride bytes a record, INSTANCE rate; the layout's attributes at those locations are
+    // left out (the module does not read them); 0 = none (every other pipeline, byte for byte as before)
+    uint8_t rec_n, rec_loc[8]; uint16_t rec_stride;
 } vkn_pso_src;
-enum { VKN_PSO_NULL_BINDING = 15 };
+enum { VKN_PSO_NULL_BINDING = 15, VKN_PSO_REC_BINDING = 14 };
 // The pipeline of key k: a lock-free lookup; on a miss (src != NULL) the build, once - concurrent callers of the same key wait for
 // it. VK_NULL_HANDLE: src NULL and not built yet / the build failed (cached: no rebuild storm, counted) / no device.
 // *built (non-NULL) = 1 when this call built it (the caller counts builds in a frame); *ns = the build time.

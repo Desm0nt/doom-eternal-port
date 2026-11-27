@@ -36,6 +36,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include "../hle_etr_vkn_merge.h"   // [3.6б]
 #include <math.h>
 #include "../../gfx/vkn/tests/vkn_mock_vk.h"
 #include <sys/stat.h>
@@ -857,6 +858,103 @@ static void run_pc16_2(void) {   // =2: the ring draws, the push values compared
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
     fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
 }
+// ---- [3.6б 27.11] the merge (hle_etr_vkn_merge.c) on the draw path: a VS-only pc16 program M (block 8 at binding 18 kept for its dynamic
+// row, the slot-0 block at binding 6 re-bound every draw), 6 draws in the depth pass of context 5 - each with its own 16 bytes, its own
+// slot-0 block (256 bytes further each), its own index offset and vertex offset (one stride further each) - then a 7th whose stream is
+// half a stride off (no vertexOffset can carry it). The same frame at MERGE=0 (the base), 1 and 2; the journal of each is reduced to what
+// every draw reads (its indices' byte offset and count, its stream offset, every dynamic offset, its 16 bytes): =1 must give the base's
+// list from 1 indirect command of 6 + 1 plain draw (the records and commands read back from the mock's buffers), =2 the base journal itself.
+static uint8_t g_progM[0x2c10] __attribute__((aligned(16)));
+static int frame_merge(int slot, int n) {
+    for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][slot], UINT64_MAX); begin(cbuf(c, slot)); }
+    void *c5 = cbuf(5, slot); g_cb5 = etr_vkn_rec_cb(etr_vkn_rec_cur(c5));
+    engine_cache(5, NULL, &g_tex[CTX_N], 0x2000); setrt(c5, NULL, &g_tex[CTX_N]); set4(i_vp, c5, 0, 0, 64, 32);
+    bind_prog(c5, g_progM);
+    bind_ubo(c5, NVN_SHADER_STAGE_VERTEX, 8, A(PC_BUF), PC_SZ);
+    for (int k = 0; k < n; k++) {
+        const NVNbufferRange r0 = {A(0x1100 + 256 * (uint64_t)k), 256}, v0 = {A(0x2000 + 16 * (uint64_t)k + (k == n - 1 ? 8 : 0)), 64 * 16};
+        bind_ubos(c5, NVN_SHADER_STAGE_VERTEX, 0, 1, &r0); bind_vbs(c5, 0, 1, &v0);
+        update_ubo(c5, A(PC_BUF), PC_SZ, 0, 16, k_pd[k % 4]);
+        draw_el(c5, NVN_INDEX_TYPE_UNSIGNED_SHORT, 3 + k % 2, A(0x3000) + 2 * (uint64_t)k);
+    }
+    for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, slot))); qfence(&g_slot_sync[c][slot]); }
+    qfence(&g_frame_sync[slot]); flush(); swait(&g_frame_sync[slot], UINT64_MAX);
+    return n;
+}
+typedef struct { uint32_t count; uint64_t ibo, vbo; uint32_t ndyn, dyn[4]; uint32_t pc[4]; int indirect; } mdr;
+// the draws of cb since g_since as they read: plain draws from the last binds; an indirect draw's commands j from the mock's command
+// buffer, the records from the last bind of binding 14 (words 0..3 the VS bytes, 8 / 9 the deltas of the dynamic blocks 0 / 1)
+static int merge_journal(VkCommandBuffer cb, mdr *out, int cap, int *ncmd) {
+    int nd = 0; *ncmd = 0;
+    uint64_t ibo = 0, vbo = 0, rbuf = 0, roff = 0; uint32_t dyn[4] = {0}, ndyn = 0, pc[8] = {0};
+    pthread_mutex_lock(&mk_mu);
+    for (uint64_t q = g_since; q < mk_seq; q++) {
+        const mk_ev *e = mk_ev_at(q); if (!e || e->cb != cb) continue;
+        if (e->op == MK_E_BIND_IB) ibo = e->off[0];
+        if (e->op == MK_E_BIND_VB) for (uint32_t i = 0; i < e->u[1] && i < 4; i++) { if (e->u[0] + i == 0) vbo = e->off[i]; if (e->u[0] + i == 14) { rbuf = e->a[i]; roff = e->off[i]; } }
+        if (e->op == MK_E_BIND_SETS && e->u[1] == 2) { ndyn = e->n > 4 ? 4 : e->n; memcpy(dyn, e->dyn, 4 * ndyn); }
+        if (e->op == MK_E_PUSH) memcpy(pc, e->pcx, 32);
+        if (e->op != MK_E_DRAW_IDX) continue;
+        (*ncmd)++;
+        if (e->a[3] && e->u[5] == 20) {   // an indirect multi-draw (this test's mock logs it so)
+            mk_obj *cbo = mk_find(e->a[3], MK_BUFFER), *rbo = mk_find(rbuf, MK_BUFFER);
+            if (!cbo || !cbo->cpu || !rbo || !rbo->cpu) { nd = -1; break; }
+            const uint32_t *cmd = (const uint32_t *)((const uint8_t *)cbo->cpu + e->off[0]), *rec = (const uint32_t *)((const uint8_t *)rbo->cpu + roff);
+            for (uint32_t j = 0; j < e->u[1] && nd < cap; j++) {
+                const uint32_t *c = cmd + 5 * j, *r = rec + 12 * j;   // (3 record vectors a draw: 48 bytes)
+                mdr *d = &out[nd++]; memset(d, 0, sizeof *d);
+                d->count = c[0]; d->ibo = ibo + 2ull * c[2]; d->vbo = vbo + 16ull * (int32_t)c[3]; d->ndyn = ndyn; d->indirect = 1;
+                for (uint32_t k = 0; k < ndyn; k++) d->dyn[k] = dyn[k] + (k < 2 ? 16u * (r[8 + k] & 0xffff) : 0);
+                memcpy(d->pc, r, 16);
+                if (c[1] != 1 || c[4] != j) nd = -2;
+            }
+            if (nd < 0) break;
+            continue;
+        }
+        if (nd >= cap) break;
+        mdr *d = &out[nd++]; memset(d, 0, sizeof *d);
+        d->count = e->u[0]; d->ibo = ibo + 2ull * e->u[2]; d->vbo = vbo + 16ull * (int32_t)e->u[3]; d->ndyn = ndyn; memcpy(d->dyn, dyn, 4 * ndyn); memcpy(d->pc, pc, 16);
+    }
+    pthread_mutex_unlock(&mk_mu);
+    return nd;
+}
+static void run_merge(void) {
+    setenv("DM_VK_NATIVE_SORT", "0", 1); setenv("DM_VK_NATIVE_PC16", "1", 1);
+    setup(NULL); bundle_pc16();
+    etr_vkn_merge_test_reset(1, 256);   // (before the program is built: its merged modules are made at its build)
+    const uint8_t *p[1] = {g_ctrl[7]}; set_shaders(g_progM, 1, p); etr_vkn_draw_drain();
+    for (uint32_t k = 0; k < PC_SZ / 4; k++) ((uint32_t *)(g_mem + PC_BUF))[k] = pat(k);
+    for (int k = 0; k < 16; k++) ((uint16_t *)(g_mem + 0x3000))[k] = (uint16_t)k;
+    enum { N = 7 };
+    mdr base[16], m1[16], m2[16]; int nc0 = 0, nc1 = 0, nc2 = 0;
+    etr_vkn_merge_test_reset(0, 256); g_since = mk_seq; frame_merge(0, N);
+    const int n0 = merge_journal(g_cb5, base, 16, &nc0);
+    etr_vkn_merge_test_reset(1, 256); g_since = mk_seq; frame_merge(1, N);
+    const int n1 = merge_journal(g_cb5, m1, 16, &nc1);
+    CHECK_EQ(etr_vkn_merge_stat("runs"), 1); CHECK_EQ(etr_vkn_merge_stat("run_draws"), N - 1); CHECK_EQ(etr_vkn_merge_stat("single"), 1);
+    CHECK_EQ(etr_vkn_merge_stat("why:14"), 1);   // ETR_MRG_R_VBOFF: the 7th draw's stream
+    CHECK(etr_vkn_merge_stat("built") >= 1); CHECK_EQ(etr_vkn_merge_stat("bfail"), 0);
+    etr_vkn_merge_census();
+    etr_vkn_merge_test_reset(2, 256); g_since = mk_seq; frame_merge(0, N);
+    const int n2 = merge_journal(g_cb5, m2, 16, &nc2);
+    CHECK_EQ(etr_vkn_merge_stat("checks"), 1); CHECK_EQ(etr_vkn_merge_stat("check_bad"), 0);
+    CHECK_EQ(n0, N); CHECK_EQ(n1, N); CHECK_EQ(n2, N);
+    CHECK_EQ(nc0, N); CHECK_EQ(nc1, 2); CHECK_EQ(nc2, N);   // =1: one indirect command of 6 + the 7th
+    int same1 = n1 == n0, same2 = n2 == n0;
+    for (int k = 0; k < n0 && k < n1 && k < n2; k++) {
+        const mdr *a = &base[k], *b = &m1[k], *c = &m2[k];
+        const int e1 = a->count == b->count && a->ibo == b->ibo && a->vbo == b->vbo && a->ndyn == b->ndyn && !memcmp(a->dyn, b->dyn, 4 * a->ndyn) && !memcmp(a->pc, b->pc, 16);
+        const int e2 = a->count == c->count && a->ibo == c->ibo && a->vbo == c->vbo && a->ndyn == c->ndyn && !memcmp(a->dyn, c->dyn, 4 * a->ndyn) && !memcmp(a->pc, c->pc, 16);
+        if (!e1) fprintf(stderr, "merge draw %d: base count %u ibo %llu vbo %llu dyn %u/%u pc %x | merged count %u ibo %llu vbo %llu dyn %u/%u pc %x (indirect %d)\n", k, a->count,
+                         (unsigned long long)a->ibo, (unsigned long long)a->vbo, a->dyn[0], a->dyn[1], a->pc[0], b->count, (unsigned long long)b->ibo, (unsigned long long)b->vbo, b->dyn[0], b->dyn[1], b->pc[0], b->indirect);
+        same1 &= e1; same2 &= e2;
+    }
+    CHECK(same1); CHECK(same2); CHECK_EQ(base[0].ndyn, 2);
+    CHECK(m1[0].indirect && m1[N - 2].indirect && !m1[N - 1].indirect);
+    CHECK(base[1].dyn[0] == base[0].dyn[0] + 256 && base[2].vbo == base[0].vbo + 32 && base[3].ibo == base[0].ibo + 6);   // (the frame varies what it should)
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
 static void run_sets(void) {
     // ids 40 (binding 0, set 0), 41 (pool texture binding 16), 42 (pool sampler binding 22), 43 (set 5: left alone)
     uint32_t w[5 + 8 * 4] = {0x07230203u, 0x10000, 0, 100, 0}; size_t n = 5;
@@ -1182,6 +1280,8 @@ int main(void) {
     CHECK(run(run_pc16_sort, "run_pc16_sort", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);   // [3.6 / 3.8 + 3.7 26.11]
     CHECK(run(run_pc16_2, "run_pc16_2", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("[=2] stages that would be rewritten 2, compared ");
     CHECK(strstr(out, "mismatches 0") != NULL);
+    CHECK(run(run_merge, "run_merge", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);   // [3.6б 27.11]
+    HAS("[vkn] merge/10s [3.6б] (MERGE=1, device ok)"); HAS("programs since start: merged 1");
     CHECK(run(run_fit_pure, "run_fit_pure", out, sizeof out) == 0);   // [2.13]
     CHECK(run(run_fit, "run_fit", out, sizeof out) == 0); HAS("pool arrays fitted to the heap 1 in 1 programs (DM_VK_NATIVE_POOLFIT=1)"); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     CHECK(run(run_fit0, "run_fit0", out, sizeof out) == 0); HAS(RED "[vkn] draw: graphics program"); HAS("bindless heaps absent / too small (bundle ");

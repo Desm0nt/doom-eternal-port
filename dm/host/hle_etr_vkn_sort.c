@@ -21,6 +21,7 @@ int etr_vkn_draw_emit(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int fir
 void etr_vkn_draw_emit_end(int ctx) __attribute__((weak));
 uint64_t etr_vkn_frame_presents(void) __attribute__((weak));
 int etr_vkn_vis_sort_off(int ctx) __attribute__((weak));   // hle_etr_vkn_vis.c: the A/B class "б unsorted"
+void etr_vkn_merge_flush(int ctx) __attribute__((weak));   // [3.6б 27.11] hle_etr_vkn_merge.c: a held run came before the list (recorded first)
 static const char *const k_ctx[CTX_N] = {"MAIN", "VIEW_MAIN", "MVP_CULLING", "STREAMING", "CLUSTER_SETUP_SHADOWS", "DEPTH_OCCLUSION", "CLUSTER_SETUP_TILES",
                                          "OPAQUE", "GPU_PARTICLE_SIMULATE", "LIGHTATLAS_FOG_DEFERRED", "EMISSIVE_BLEND", "POST_PROCESS_GUI", "END_FRAME"};
 
@@ -108,6 +109,7 @@ static uint32_t isz(uint32_t itype) { return itype == VK_INDEX_TYPE_UINT32 ? 4 :
 // caches as its own draws, so nothing is bound twice around a list); the base order's pipeline / index binds are counted next to it.
 static void replay(int ctx, slist *l) {
     const uint32_t n = l->n; if (!n) return;
+    if (etr_vkn_merge_flush) etr_vkn_merge_flush(ctx);   // [3.6б 27.11] the merge's held run was recorded before every packet of the list
     const VkCommandBuffer cb = l->cb;
     const int mode = g_mode, sorted = mode == 1 || mode == 3, first_index = g_merge == 1;
     uint32_t *ord = l->order;
@@ -143,9 +145,11 @@ static void replay(int ctx, slist *l) {
     l->n = 0;
 }
 void etr_vkn_sort_flush(int ctx) {
-    if (ctx < 0 || ctx >= CTX_N || !g_l[ctx].n) return;
+    if (ctx < 0 || ctx >= CTX_N) return;
+    if (!g_l[ctx].n) { if (etr_vkn_merge_flush) etr_vkn_merge_flush(ctx); return; }   // [3.6б 27.11] (the run first, then the list: replay)
     replay(ctx, &g_l[ctx]);
 }
+void etr_vkn_sort_flush_held(int ctx) { if (ctx >= 0 && ctx < CTX_N && g_l[ctx].n) replay(ctx, &g_l[ctx]); }   // [3.6б 27.11]
 static void flush_hook(uint32_t ctx) { etr_vkn_sort_flush((int)ctx); }
 int etr_vkn_sort_take(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p) {
     if (!g_inst || !g_mode || ctx < 0 || ctx >= CTX_N || !cb || !p || p->cls == ETR_SORT_C_KEEP) return 0;

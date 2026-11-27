@@ -214,6 +214,8 @@ static int np0_check(const char *when) {
     return 0;
 }
 
+void etr_vkn_merge_install(void) __attribute__((weak));   // [3.6б 27.11] hle_etr_vkn_merge.c
+void etr_vkn_merge_census(void) __attribute__((weak));
 void etr_vkn_sort_install(void) __attribute__((weak));   // [3.6 / 3.8 26.11] hle_etr_vkn_sort.c
 void etr_vkn_tricull_install(const void *main_base, uint64_t text_end) __attribute__((weak));   // [3.15 26.11] hle_etr_vkn_tricull.c
 void etr_vkn_ncull_install(void) __attribute__((weak));   // [3.15б 27.11] hle_etr_vkn_ncull.c
@@ -244,6 +246,7 @@ static void *census_thread(void *arg) {
         if (g_mode == VKN_NATIVE) { etr_vkn_view_census(); etr_vkn_fault_census(); }   // [С4/1 fast28] storage views / shapes; submit results, faults
         if (g_mode == VKN_NATIVE) etr_vkn_stale_census();   // [pic29] sampled targets not written for long (the lobby ghost)
         if (g_mode == VKN_NATIVE && etr_vkn_sort_census) etr_vkn_sort_census();   // [3.6 / 3.8 26.11] the sort, the pass census
+        if (g_mode == VKN_NATIVE && etr_vkn_merge_census) etr_vkn_merge_census();   // [3.6б 27.11] the merge
         if (g_mode == VKN_NATIVE && etr_vkn_shc_census) etr_vkn_shc_census();   // [4.6 27.11] the shadow cache
         if (g_mode == VKN_NATIVE) etr_vkn_make_census();   // [3.1] created N of N by our functions
         if (g_mode == VKN_NATIVE) etr_vkn_shlib_census();   // [3.2] the shader library
@@ -290,6 +293,7 @@ void etr_vkn_after_load(void) {
     if (g_mode == VKN_NATIVE && etr_vkn_tricull_install) etr_vkn_tricull_install(m->base, m->text_end);   // [3.15 26.11] hle_etr_vkn_tricull.c: DM_VK_NATIVE_TRICULL, the records check
     if (g_mode == VKN_NATIVE && etr_vkn_ncull_install) etr_vkn_ncull_install();   // [3.15б 27.11] hle_etr_vkn_ncull.c: DM_VK_NATIVE_CULL (the kernel is made at the first program with a culling GS)
     if (g_mode == VKN_NATIVE && etr_vkn_sort_install) etr_vkn_sort_install();   // [3.6 / 3.8 26.11] hle_etr_vkn_sort.c: DM_VK_NATIVE_SORT / _PREMERGE / _PCEN (after the profiler)
+    if (g_mode == VKN_NATIVE && etr_vkn_merge_install) etr_vkn_merge_install();   // [3.6б 27.11] hle_etr_vkn_merge.c: DM_VK_NATIVE_MERGE / _MAX
     if (g_mode == VKN_NATIVE && etr_vkn_shc_install) etr_vkn_shc_install();   // [4.6 27.11] hle_etr_vkn_shcache.c: DM_VK_NATIVE_SHCACHE / _KB / _VN
     if (g_mode == VKN_NATIVE) etr_vkn_make_install();   // [3.1] hle_etr_vkn_make.c: creation by our functions (DM_VK_NATIVE_CREATE)
     if (g_mode == VKN_NATIVE && etr_vkn_nonvn_install) etr_vkn_nonvn_install();   // [3.4] hle_etr_vkn_nonvn.c: the HLE's remaining entries, physical pools on our memory (after the pools' init)
