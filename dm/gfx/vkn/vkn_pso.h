@@ -138,6 +138,7 @@ typedef struct vkn_pso_stats {
 } vkn_pso_stats;
 void vkn_pso_stats_get(vkn_pso_stats *s);
 void vkn_pso_reset(void);    // host tests: forget everything (no pipeline is destroyed: tests use the mock)
+uint32_t vkn_pso_gen(void);  // [mrg3 27.11] +1 at every vkn_pso_reset: a caller's memo of key -> pipeline holds while it is unchanged (pipelines are never destroyed)
 
 // ---- [3.3 26.11] the warm-up (dm/host/hle_etr_vkn_warm.c) ----
 // The build hook: called after every build of vkn_pso_get (on the thread that built it, after the entry is published: waiters already

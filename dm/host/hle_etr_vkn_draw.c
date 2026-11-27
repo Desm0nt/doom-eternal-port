@@ -272,14 +272,14 @@ void etr_vkn_state_new_recording(int ctx_index) __attribute__((weak));   // hle_
 static _Atomic uint64_t c_ib_virt, c_ib_copy, c_ib_copy_b, c_vb_virt, c_vb_copy, c_vb_copy_b, c_vb_cut, c_ubo_virt, c_ubo_copy, c_ind_virt, c_drop_res[8];
 // [3.14 26.11] the counters a draw bumps (see the header): per context, folded into these totals by kfold (etr_vkn_draw_stat, the census)
 static _Atomic uint64_t c_draw_fold;   // [2.2 27.11] draws from a record of the visibility counter
-static _Atomic uint64_t c_mw_hit, c_mw_new, c_mrg_cmds, c_mrg_draws, c_mt_ok, c_mt_bad, c_mc_bind;   // [3.6б-2] bindless draws: the heaps hold / not; predicate set binds   // [3.6б 27.11] window sets found / made; merged commands and their draws
+static _Atomic uint64_t c_mrg_lone, c_mp_memo, c_mw_hit, c_mw_new, c_mrg_cmds, c_mrg_draws, c_mt_ok, c_mt_bad, c_mc_bind;   // [3.6б-2] bindless draws: the heaps hold / not; predicate set binds   // [3.6б 27.11] window sets found / made; merged commands and their draws
 static _Atomic uint64_t c_vb1_pvid, c_vb1_pok, c_vb1_pout;   // [1.4 27.11] programs whose VS reads VertexIndex / BaseVertex (never folded) / does not
 // [1.4 27.11] draws folded (one vertexOffset), their streams, binds of those streams; streams not declared by the pipeline (not bound);
 // draws not folded: indirect, the VS reads VertexIndex, no common vertexOffset; streams bound exactly in a folded draw (instance rate /
 // stride 0); merged runs folded / not; =2 plans checked, mismatches
 static _Atomic uint64_t c_vb1_draw, c_vb1_str, c_vb1_bind, c_vb1_undecl, c_vb1_ind, c_vb1_vid, c_vb1_nofit, c_vb1_exact, c_vb1_run, c_vb1_run_no, c_vb1_vcmp, c_vb1_vmis;
 static _Atomic uint64_t c_mm_set, c_mm_hit, c_mm_res, c_mm_vol, c_mm_new, c_mm_look, c_mm_fresh, c_v_cmp, c_v_mis, c_v_bind, c_sup_miss, c_fb_col, c_fb_dep, c_fb_draws, c_uw_mem, c_uw_ov, c_uw_ov_diff;   // (+ [fast32] the UBO word reads)
-#define HOTC(X) X(c_draw) X(c_draw_ind) X(c_vb) X(c_vb_fail) X(c_ubu) X(c_ubu_big) X(c_ubu_fail) X(c_ubu_ovl_full) X(c_ovl_hits) X(c_set_new) X(c_set_hit) X(c_set_bind) X(c_set_fast) X(c_heap_bind) X(c_vb_bind) X(c_vb_zero) X(c_ib_bind) X(c_ph_tex) X(c_ph_samp) X(c_zero_ubo) X(c_zero_ssbo) X(c_unaligned) X(c_drv0) X(c_ubo_cut) X(c_vp_default) X(c_sc_clamped) X(c_ring_chunks) X(c_ring_fail) X(c_ib_virt) X(c_ib_copy) X(c_ib_copy_b) X(c_vb_virt) X(c_vb_copy) X(c_vb_copy_b) X(c_vb_cut) X(c_ubo_virt) X(c_ubo_copy) X(c_ind_virt) X(c_pc_draws) X(c_pc_ring_draws) X(c_pc_push) X(c_pc_lazy) X(c_pc_lazy_b) X(c_pc_mat) X(c_pc_mat_b) X(c_pc_zero) X(c_pc_none) X(c_w_var) X(c_w_own) X(c_w_fail) X(c_idx8) X(c_idx8_n) X(c_mm_set) X(c_mm_hit) X(c_mm_res) X(c_mm_vol) X(c_mm_new) X(c_mm_look) X(c_mm_fresh) X(c_v_cmp) X(c_v_mis) X(c_v_bind) X(c_sup_miss) X(c_fb_col) X(c_fb_dep) X(c_fb_draws) X(c_uw_mem) X(c_uw_ov) X(c_uw_ov_diff) X(c_ssbo_how0) X(c_ssbo_how1) X(c_ssbo_how2) X(c_ssbo_how3) X(c_mw_hit) X(c_mw_new) X(c_mrg_cmds) X(c_mrg_draws) X(c_mt_ok) X(c_mt_bad) X(c_mc_bind) X(c_draw_fold) \
+#define HOTC(X) X(c_draw) X(c_draw_ind) X(c_vb) X(c_vb_fail) X(c_ubu) X(c_ubu_big) X(c_ubu_fail) X(c_ubu_ovl_full) X(c_ovl_hits) X(c_set_new) X(c_set_hit) X(c_set_bind) X(c_set_fast) X(c_heap_bind) X(c_vb_bind) X(c_vb_zero) X(c_ib_bind) X(c_ph_tex) X(c_ph_samp) X(c_zero_ubo) X(c_zero_ssbo) X(c_unaligned) X(c_drv0) X(c_ubo_cut) X(c_vp_default) X(c_sc_clamped) X(c_ring_chunks) X(c_ring_fail) X(c_ib_virt) X(c_ib_copy) X(c_ib_copy_b) X(c_vb_virt) X(c_vb_copy) X(c_vb_copy_b) X(c_vb_cut) X(c_ubo_virt) X(c_ubo_copy) X(c_ind_virt) X(c_pc_draws) X(c_pc_ring_draws) X(c_pc_push) X(c_pc_lazy) X(c_pc_lazy_b) X(c_pc_mat) X(c_pc_mat_b) X(c_pc_zero) X(c_pc_none) X(c_w_var) X(c_w_own) X(c_w_fail) X(c_idx8) X(c_idx8_n) X(c_mm_set) X(c_mm_hit) X(c_mm_res) X(c_mm_vol) X(c_mm_new) X(c_mm_look) X(c_mm_fresh) X(c_v_cmp) X(c_v_mis) X(c_v_bind) X(c_sup_miss) X(c_fb_col) X(c_fb_dep) X(c_fb_draws) X(c_uw_mem) X(c_uw_ov) X(c_uw_ov_diff) X(c_ssbo_how0) X(c_ssbo_how1) X(c_ssbo_how2) X(c_ssbo_how3) X(c_mrg_lone) X(c_mp_memo) X(c_mw_hit) X(c_mw_new) X(c_mrg_cmds) X(c_mrg_draws) X(c_mt_ok) X(c_mt_bad) X(c_mc_bind) X(c_draw_fold) \
     X(c_vb1_draw) X(c_vb1_str) X(c_vb1_bind) X(c_vb1_undecl) X(c_vb1_ind) X(c_vb1_vid) X(c_vb1_nofit) X(c_vb1_exact) X(c_vb1_run) X(c_vb1_run_no) X(c_vb1_vcmp) X(c_vb1_vmis)
 #define KID(n) K_##n,
 enum { HOTC(KID) K_N };
@@ -1045,6 +1045,12 @@ typedef struct dctx {
     uint64_t w_lo[4], w_hi[4]; uint32_t w_n, w_next;   // [3.14б 27.11] the pool ranges the last uniform words were read from (ubo_word; С11: one window thrashed between
                                                        // the blocks of the two stages in different pools - ~9 lookups a draw)
     struct { VkDescriptorSet set, wset; uint64_t sgen, mask; } wc[64];   // [3.6б 27.11] the window sets of this context's sets (by set, generation, windowed blocks)
+    // [mrg3 27.11] the merged pipelines of this context's draws by the draw's key (the merge's lookup asked the shared table, built its
+    // source, took the writer module's lock every draw): found once, then a compare of the key; mpc_gen: vkn_pso_gen at the fill
+    struct { vkn_pso_key k; VkPipeline p; uint32_t gen; } mpc[64];
+    // [mrg3 27.11] programs whose draws end alone (hle_etr_vkn_merge.h "lone programs"): by the program's merge facts, direct-mapped
+    struct { const void *mp; uint16_t alone, skip, back; } lon[128];
+    uint32_t mx_n;   // [mrg3 27.11] draws given merge facts (the census hash of their sets: 64 of every 512)
     uint64_t k[K_N] __attribute__((aligned(64)));   // the per-draw counters of this context (one writer)
 } dctx;
 static dctx g_dc[CTX_N];
@@ -2119,7 +2125,10 @@ static void mx_fill(etr_vkn_mx *x, dctx *c, const gprog *g, const vkn_pso_key *p
         if (x->tbad) KA(c, c_mt_bad, 1); else KA(c, c_mt_ok, 1);
     }
     if (mp->ok && mp->cond_word >= 0) { x->cset = cond_set(); x->cpl = g->pl_c; }
-    if (t_last_rs) {   // [3.6б-2] the census: what made two sets differ (a hash of each kind of descriptor; a windowed block's range left out)
+    // [3.6б-2] the census: what made two sets differ (a hash of each kind of descriptor; a windowed block's range left out). [mrg3 27.11]
+    // 64 draws of every 512 a context (the census line's finer "set" reasons are of those: both draws of a pair hashed, else x->shno)
+    const int shs = !((c->mx_n++ >> 6) & 7); x->shno = !shs;
+    if (t_last_rs && shs) {
         const resolved *rs = t_last_rs; uint32_t q = 0;
         for (int k = 0; k < ETR_MRG_SC_N; k++) x->sh[k] = 0x9e3779b97f4a7c15ull * (uint64_t)(k + 1);
         for (uint32_t k = 0; k < rs->nd; k++) {
@@ -2135,6 +2144,11 @@ static void mx_fill(etr_vkn_mx *x, dctx *c, const gprog *g, const vkn_pso_key *p
         }
     }
     if (!x->wset || x->inst || !pi) return;
+    // [mrg3 27.11] the memo: the merged key is the draw's key + ETR_MRG_VARIANT (the program, the writer's kind and the formats are in the
+    // key: the same key always asks the same source), a pipeline once made is never replaced - the memo returns what the table would
+    const uint32_t mh = (uint32_t)((pk->word ^ pk->prog * 0x9e3779b97f4a7c15ull ^ (uint64_t)pk->vtx << 40 ^ (uint64_t)pk->variant << 32 ^ pk->pass) >> 58);
+    const uint32_t pg = vkn_pso_gen();
+    if (c->mpc[mh].p && c->mpc[mh].gen == pg && !memcmp(&c->mpc[mh].k, pk, sizeof *pk)) { x->mpipe = c->mpc[mh].p; KA(c, c_mp_memo, 1); return; }
     vkn_pso_src ms; memset(&ms, 0, sizeof ms);
     memcpy(ms.mod, bnd->mod, sizeof ms.mod); ms.mod[0] = g->mrg.vs;
     if (wv) ms.mod[4] = etr_vkn_merge_flag_module(w->variant ? w->variant - 1 : 0, si + 1, g->mrg.fwd_loc);
@@ -2143,6 +2157,25 @@ static void mx_fill(etr_vkn_mx *x, dctx *c, const gprog *g, const vkn_pso_key *p
     ms.layout = x->cpl ? x->cpl : bnd->layout; ms.pass = pi->rp; ms.vs_inputs = g->vs_inputs;
     ms.rec_n = g->mrg.nvec; memcpy(ms.rec_loc, g->mrg.loc, sizeof ms.rec_loc); ms.rec_stride = (uint16_t)(16u * g->mrg.nvec);
     x->mpipe = etr_vkn_merge_pipeline(pk, &ms);
+    if (x->mpipe) { c->mpc[mh].k = *pk; c->mpc[mh].p = x->mpipe; c->mpc[mh].gen = pg; }
+}
+// [mrg3 27.11] lone programs (hle_etr_vkn_merge.h): a program of this context whose last ETR_MRG_LONE_N runs were all of one draw skips the
+// merge for its next `back` draws (32, doubling while it stays alone, up to 256; a run of 2+ sets it back to 32) - such a draw is recorded
+// at once by the path of MERGE=0 (nothing held, nothing copied, nothing emitted twice), then it is offered again
+static int lone_skip(dctx *c, const etr_vkn_mprog *mp) {
+    const uint32_t h = (uint32_t)(((uintptr_t)mp >> 5) ^ ((uintptr_t)mp >> 13)) & 127;
+    if (c->lon[h].mp != mp || !c->lon[h].skip) return 0;
+    c->lon[h].skip--;
+    return 1;
+}
+void etr_vkn_draw_mfate(int ctx, const etr_vkn_mprog *mp, uint32_t n) {   // hle_etr_vkn_merge.c flush_run: a run of n of program mp ended
+    if (ctx < 0 || ctx >= CTX_N || !mp) return;
+    dctx *c = &g_dc[ctx]; const uint32_t h = (uint32_t)(((uintptr_t)mp >> 5) ^ ((uintptr_t)mp >> 13)) & 127;
+    if (c->lon[h].mp != mp) { c->lon[h].mp = mp; c->lon[h].alone = 0; c->lon[h].skip = 0; c->lon[h].back = 32; }
+    if (n >= 2) { c->lon[h].alone = 0; c->lon[h].back = 32; return; }
+    if (++c->lon[h].alone < ETR_MRG_LONE_N) return;
+    c->lon[h].alone = 0; c->lon[h].skip = c->lon[h].back; KA(c, c_mrg_lone, 1);
+    if (c->lon[h].back < 256) c->lon[h].back = (uint16_t)(c->lon[h].back * 2);
 }
 static void cur_set(int i, const gprog *g, int wv, int count, uint64_t ind) {
     g_cur[i].key = g->skey[4] ? g->skey[4] : g->skey[0]; g_cur[i].kind = wv ? 1 : g->mod[4] ? 2 : 0; g_cur[i].count = ind ? 0 : (uint32_t)count; g_cur[i].ind = ind != 0;
@@ -2487,7 +2520,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     const int sm = etr_vkn_sort_mode(), scen = etr_vkn_sort_census_on();
     // [3.6б 27.11] a draw of a merged program (hle_etr_vkn_merge.h) goes the same way into the merge's run - KEEP-class draws too, in
     // arrival order (the sort's held packets go first: they came before it)
-    const int mmode = etr_vkn_merge_mode(), mm = !ind && !gsback && g->mrg.ok && mmode;
+    const int mmode = etr_vkn_merge_mode(), lone = mmode == 1 && g->mrg.ok && lone_skip(c, &g->mrg), mm = !ind && !gsback && g->mrg.ok && mmode && !lone;
     const int plain = (sm || mm) && etr_vkn_vis_draw_plain(r);
     uint32_t cw = 0;   // [3.6б-2] a draw whose only visibility work is a "в" condition: the merge carries the condition in the record
     // [2.2 27.11] with the visibility counter armed (1, not verify) a run's commands carry the condition (instanceCount): the program needs no condition word
@@ -2495,7 +2528,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     const int cplain = !plain && mm && (g->mrg.cond_word >= 0 || fold1) && etr_vkn_vis_draw_cond(r, &cw);
     if (mmode && !(mm && (plain || cplain))) {   // [3.6б-2] the census: why this draw is never offered to a run
         int cs = -1;
-        etr_vkn_merge_note_skip(i, !g->mrg.ok ? ETR_MRG_K_PROG : ind ? ETR_MRG_K_IND : gsback ? ETR_MRG_K_GS : etr_vkn_vis_ctx_cond && etr_vkn_vis_ctx_cond(i, &cs) == 2 ? ETR_MRG_K_COND : ETR_MRG_K_VIS);
+        etr_vkn_merge_note_skip(i, !g->mrg.ok ? ETR_MRG_K_PROG : lone ? ETR_MRG_K_LONE : ind ? ETR_MRG_K_IND : gsback ? ETR_MRG_K_GS : etr_vkn_vis_ctx_cond && etr_vkn_vis_ctx_cond(i, &cs) == 2 ? ETR_MRG_K_COND : ETR_MRG_K_VIS);
     }
     if (plain || cplain) {
         bnd.dry = 1; const VkPipeline dp = etr_vkn_state_draw(ctx, i, cb, prim, &bnd); bnd.dry = 0;
@@ -2846,7 +2879,7 @@ uint64_t etr_vkn_draw_stat(const char *n) {
     static const struct { const char *n; _Atomic uint64_t *c; } t[] = {
         {"uw_mem", &c_uw_mem}, {"uw_ov", &c_uw_ov}, {"uw_ov_diff", &c_uw_ov_diff}, {"ov_inner", &c_ov_inner},   // [fast32]
         {"draws", &c_draw}, {"draws_ind", &c_draw_ind}, {"vb", &c_vb}, {"ubu", &c_ubu}, {"ubu_fail", &c_ubu_fail}, {"ubu_big", &c_ubu_big}, {"ovl_hits", &c_ovl_hits},
-        {"mw_hit", &c_mw_hit}, {"mw_new", &c_mw_new}, {"mrg_cmds", &c_mrg_cmds}, {"mrg_draws", &c_mrg_draws}, {"mt_ok", &c_mt_ok}, {"mt_bad", &c_mt_bad}, {"mc_bind", &c_mc_bind}, {"draw_fold", &c_draw_fold},   // [3.6б]
+        {"mrg_lone", &c_mrg_lone}, {"mp_memo", &c_mp_memo}, {"mw_hit", &c_mw_hit}, {"mw_new", &c_mw_new}, {"mrg_cmds", &c_mrg_cmds}, {"mrg_draws", &c_mrg_draws}, {"mt_ok", &c_mt_ok}, {"mt_bad", &c_mt_bad}, {"mc_bind", &c_mc_bind}, {"draw_fold", &c_draw_fold},   // [3.6б]
         {"set_new", &c_set_new}, {"set_hit", &c_set_hit}, {"set_bind", &c_set_bind}, {"set_fast", &c_set_fast}, {"heap_bind", &c_heap_bind}, {"vb_bind", &c_vb_bind},
         {"vb_zero", &c_vb_zero}, {"ib_bind", &c_ib_bind}, {"ph_tex", &c_ph_tex}, {"ph_samp", &c_ph_samp}, {"zero_ubo", &c_zero_ubo}, {"zero_ssbo", &c_zero_ssbo},
         {"unaligned", &c_unaligned}, {"drv0", &c_drv0}, {"wait", &c_wait}, {"depth_bounds", &c_depth_bounds}, {"state_obj", &c_state_obj}, {"vtx_state", &c_vtx_state},
