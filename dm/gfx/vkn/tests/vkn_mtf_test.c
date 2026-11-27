@@ -311,6 +311,46 @@ static void test_rules(void) {
     const VkViewport v = vkn_rp_viewport(0, 0, 1280, 720, 0, 1); CHECK(v.y == 720 && v.height == -720);
 }
 
+// [ghost 27.11] two scissored clears of one target before its pass begins: the old path runs each at once, so both rectangles are cleared;
+// with DM_VK_NATIVE_GHOST=0 the second replaced the first (its rectangle kept the old texels = the ghost). The D16 content model checks it.
+static int g_ev_n[VKN_RP_EV_N];
+static void ev_count(const vkn_rp_ev *e) { if (e->kind >= 0 && e->kind < VKN_RP_EV_N) g_ev_n[e->kind]++; }
+static void test_ghost(void) {
+    for (int on = 0; on < 2; on++) {
+        mk_depth_on = 1; vkn_rp_ghost_set(on); memset(g_ev_n, 0, sizeof g_ev_n); vkn_rp_set_ev_hook(ev_count);
+        vkn_rp_stats a, b; vkn_rp_stats_get(&a);
+        vkn_img *z = mkimg(VK_FORMAT_D16_UNORM, 32, 32, DS), *x = mkimg(VK_FORMAT_R8G8B8A8_UNORM, 32, 32, RT); CHECK(z && x);
+        const uint32_t slot = 1;
+        vkn_mtf_wait(g_slot_serial[2][slot], UINT64_MAX);
+        VkCommandBuffer cb = vkn_mtf_begin(2, slot); vkn_rp_rec *r = g_rec[2]; vkn_rp_rec_begin(r, cb, slot);
+        vkn_rp_att az = {z, 0, 0, 0}, ax = {x, 0, 0, 0};
+        vkn_rp_targets(r, 0, NULL, &az);
+        vkn_rp_scissor(r, 0, 0, 8, 8); vkn_rp_clear_ds(r, 1, 1.0f, 0, 0);
+        vkn_rp_scissor(r, 16, 16, 8, 8); vkn_rp_clear_ds(r, 1, 1.0f, 0, 0);   // does not cover the first: replaced (0) / the first runs (1)
+        vkn_rp_scissor(r, 12, 12, 16, 16); vkn_rp_clear_ds(r, 1, 1.0f, 0, 0);   // covers the remembered one: no loss, not counted
+        vkn_rp_scissor_reset(r);
+        vkn_rp_outside(r);
+        const VkClearColorValue red = {{1, 0, 0, 1}};
+        vkn_rp_targets(r, 1, &ax, NULL);
+        vkn_rp_scissor(r, 0, 0, 8, 8); vkn_rp_clear_color(r, 0, &red, 0xf);
+        vkn_rp_scissor_reset(r); vkn_rp_clear_color(r, 0, &red, 0xf);   // a full one covers the remembered one: not counted
+        CHECK_EQ(vkn_rp_inside(r, NULL), 0);
+        vkn_rp_rec_close(r); vkn_mtf_end(2); g_slot_serial[2][slot] = vkn_mtf_queue(2); vkn_mtf_flush();
+        CHECK(vkn_mtf_wait(g_slot_serial[2][slot], UINT64_MAX));
+        vkn_rp_stats_get(&b);
+        CHECK_EQ(b.clears_replaced - a.clears_replaced, 1); CHECK_EQ(b.clears_replaced_run - a.clears_replaced_run, (uint64_t)on);
+        CHECK_EQ(g_ev_n[VKN_RP_EV_CLEAR_REPLACED], 1); CHECK_EQ(g_ev_n[VKN_RP_EV_CLEAR_PEND], 5);
+        CHECK_EQ(g_ev_n[VKN_RP_EV_BEGIN], on ? 3 : 2); CHECK_EQ(g_ev_n[VKN_RP_EV_END], on ? 3 : 2);
+        mk_obj *o = mk_obj_of((uint64_t)(uintptr_t)z->img);
+        CHECK(o && o->dpx);
+        if (o && o->dpx) {
+            CHECK_EQ(o->dpx[2 * 32 + 2], on ? 0xffff : 0);   // the first rectangle: cleared only when it runs first (else the zero fill of the first use)
+            CHECK_EQ(o->dpx[20 * 32 + 20], 0xffff); CHECK_EQ(o->dpx[12 * 32 + 12], 0xffff); CHECK_EQ(o->dpx[10 * 32 + 10], 0); CHECK_EQ(o->dpx[30 * 32 + 30], 0);
+        }
+        vkn_rp_set_ev_hook(NULL);
+    }
+    mk_depth_on = 0; vkn_rp_ghost_set(1);
+}
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     vkn_set_mode(VKN_NATIVE);
@@ -332,6 +372,7 @@ int main(void) {
     test_present();
     test_prologue();
     test_rules();
+    test_ghost();
     vkn_mtf_stats s; vkn_mtf_stats_get(&s);
     printf("stats: begins %llu queued %llu flushes %llu submits %llu early %llu ring waits %llu gates %llu forced %llu prologues %llu presents %llu fails %llu/%llu\n",
            (unsigned long long)s.begins, (unsigned long long)s.queued, (unsigned long long)s.flushes, (unsigned long long)s.submits, (unsigned long long)s.early_flushes,

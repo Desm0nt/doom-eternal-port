@@ -29,6 +29,9 @@
 #pragma weak etr_vkn_shc_targets
 #pragma weak etr_vkn_shc_clear
 #pragma weak etr_vkn_shc_frame_end
+#include "hle_etr_vkn_rtdump.h"   // [ghost 27.11] DM_VK_NATIVE_DRAWDUMP_RT (weak)
+#pragma weak etr_vkn_rtdump_install
+#pragma weak etr_vkn_rtdump_frame
 #define SHC_EV(r, ev) do { if (etr_vkn_shc_event && (r)) etr_vkn_shc_event(etr_vkn_rec_ctx_index(r), (ev)); } while (0)
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
@@ -108,6 +111,10 @@ int etr_vkn_pass_install(void) {
     const char *pe = getenv("DM_VK_NATIVE_PLAN");   // [4.2 27.11] (1 on every GPU class: exact)
     { const int pv = pe && *pe ? atoi(pe) : etr_vkn_pol_defv(VKN_RB_PLAN, VKN_RP_PLAN_ON); vkn_rp_plan_set(pv); etr_vkn_pol_notev(VKN_RB_PLAN, pv, pe && *pe); }   // [4.1]
     const char *pv = getenv("DM_VK_NATIVE_PLAN_VP"); g_plan_vp = pv && *pv ? atoi(pv) != 0 : 0;   // (0: the scissor alone bounds a draw)
+    { const char *ge = getenv("DM_VK_NATIVE_GHOST"); vkn_rp_ghost_set(ge && *ge ? atoi(ge) != 0 : 1);   // [ghost 27.11] (1: a remembered clear is never replaced by one that does not cover it)
+      LOG("[vkn] passes [ghost 27.11]: DM_VK_NATIVE_GHOST=%d (%s)", vkn_rp_ghost(), vkn_rp_ghost() ? "a remembered clear that a later clear of the same target does not cover runs first, as the old path runs every clear"
+                                                                                       : "off: a later clear REPLACES a remembered one (fast35)"); }
+    if (etr_vkn_rtdump_install) etr_vkn_rtdump_install();   // [ghost 27.11] DM_VK_NATIVE_DRAWDUMP_RT
     int bad = etr_vkn_native("nvnCommandBufferSetRenderTargets", (void *)n_setrt) | etr_vkn_native("nvnCommandBufferClearColor", (void *)n_clearc) |
               etr_vkn_native("nvnCommandBufferClearDepthStencil", (void *)n_cleards);
     g_on = 1;
@@ -122,6 +129,7 @@ static uint64_t g_next_dump_ns; static int g_armed;
 void etr_vkn_pass_frame_end(uint64_t frame) {
     if (!g_on) return;
     vkn_img_frame_set((uint32_t)frame);   // [pic29] the frame of the write stamps (hle_etr_vkn_stale.c)
+    if (etr_vkn_rtdump_frame) etr_vkn_rtdump_frame(frame);   // [ghost 27.11] the pictures of DM_VK_NATIVE_DRAWDUMP_RT
     if (etr_vkn_shc_frame_end) etr_vkn_shc_frame_end(frame);   // [4.6] the GPU-write registry's frame
     atomic_store(&c_frames, frame);
     if (!g_log) return;
@@ -147,7 +155,17 @@ void etr_vkn_pass_frame_end(uint64_t frame) {
     } else if (now >= g_next_dump_ns) { vkn_rp_log_arm(256); g_armed = 1; }
 }
 void etr_vkn_pass_census(void) {
-    if (!g_on || !g_log) return;
+    if (!g_on) return;
+    {   // [ghost 27.11] the census of replaced remembered clears (every 10 s while it grows; PASSLOG not needed)
+        static uint64_t last; vkn_rp_stats gs; vkn_rp_stats_get(&gs);
+        if (gs.clears_replaced != last) {
+            LOG("%s[vkn] passes [ghost 27.11]: remembered clears met by a later clear of the same target that does not cover them %llu (+%llu in 10 s), run first %llu; "
+                "DM_VK_NATIVE_GHOST=%d (0: they were lost - their texels kept the old picture)", vkn_rp_ghost() ? "" : RED, (unsigned long long)gs.clears_replaced,
+                (unsigned long long)(gs.clears_replaced - last), (unsigned long long)gs.clears_replaced_run, vkn_rp_ghost());
+            last = gs.clears_replaced;
+        }
+    }
+    if (!g_log) return;
     static vkn_rp_stats p; static uint64_t pf, pcross;
     vkn_rp_stats s; vkn_rp_stats_get(&s);
     const uint64_t f = atomic_load(&c_frames), df = f - pf, cross = atomic_load(&c_cross_same);
