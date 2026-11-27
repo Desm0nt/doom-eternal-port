@@ -41,6 +41,7 @@ COMMON="$COMMON dm/host/hle_etr_vkn_tricull.c"   # [3.15 26.11] the pre-pass wit
 COMMON="$COMMON dm/host/hle_etr_vkn_nonvn.c"   # [3.4] the path without NVN (hle_etr_vkn.c boots / installs it at =1)
 COMMON="$COMMON dm/host/hle_etr_vkn_shcache.c"   # [4.6 27.11] the shadow cache (hle_etr_vkn.c installs it at =1; the draws hand it the atlas draws)
 COMMON="$COMMON dm/host/hle_etr_vkn_direct.c"   # [1.1 27.11] NVN calls straight into our driver (hle_etr_vkn.c boots it, the state hooks ask it)
+COMMON="$COMMON dm/host/hle_etr_vkn_texmem.c"   # [0.7 27.11] DM_VK_NATIVE_TEXMEM (hle_etr_vkn_tex.c's census calls it)
 rc=0
 for t in etr_vkn_test etr_vkn_pool_test etr_vkn_tex_test etr_vkn_frame_test etr_vkn_state_test etr_vkn_prof_test etr_vkn_draw_test etr_vkn_texfill_test etr_vkn_drawfast_test; do   # [2.8] etr_vkn_prof_test, [2.3] etr_vkn_draw_test, [2.12] etr_vkn_texfill_test; [3.14] etr_vkn_drawfast_test (plain, ASan, TSan)
 for v in plain asan tsan; do
@@ -447,5 +448,18 @@ for v in plain asan tsan; do
     done
     [ $v = plain ] && grep -E "^thread" $B/out_${t}_plain.txt
 done
+# [0.5 / 0.7 27.11] etr_vkn_r05_test.c: the guest thread's host name (hle_thread_name.h) and the texture memory census report on a mock
+# table (hle_etr_vkn_texmem.c); plain and ASan. + hle_thread.c compiles for the host with the naming (Android's compat headers).
+t=etr_vkn_r05_test
+for v in plain asan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_texmem.c -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    ASAN_OPTIONS=detect_leaks=0 $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^names" $B/out_${t}_$v.txt
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|missing|runtime error|ERROR" $B/out_${t}_$v.txt | head -30; }
+done
+if gcc $D -DDM_TEST_HOOKS -Wno-unused-function -c dm/host/hle_thread.c -o $B/hle_thread_r05.o > $B/build_hle_thread.txt 2>&1; then echo "hle_thread.c [host compile]: ok"; grep -i "warning" $B/build_hle_thread.txt | grep -i "thr_self_name\|thr_name\|comm" | head -5
+else echo "hle_thread.c [host compile]: FAILED (see $B/build_hle_thread.txt)"; grep -E "error" $B/build_hle_thread.txt | head -10; fi
 echo "etr_vkn_test rc $rc"
 exit $rc

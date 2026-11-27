@@ -2141,6 +2141,38 @@ static void nc_note(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, const gp
     memcpy(in.vp, vp, sizeof in.vp);
     etr_vkn_ncull_note(i, cb, etr_vkn_rec_serial(r), &in);
 }
+// [0.6 27.11] DM_VK_NATIVE_PROF=3, detailed recordings only (vkn_mprof_read_on): what this draw reads, for the "read by pass" lines - its
+// indices (count x size), the vertex range of each stream (min .. max index of its indices x stride, cut to the bound range; an instanced
+// stream: one element), the images of its texture bindings (bindless reads through the heap set are not seen here). Reads the game's index
+// memory (as ring_copy does); at most 1 M indices scanned.
+static void mp_read(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int i, uint64_t ib, uint64_t esz, int count, uint64_t ind) {
+    uint64_t ibytes = 0, vbytes = 0;
+    if (!ind && ib && count > 0) {
+        ibytes = (uint64_t)count * esz;
+        uint32_t lo = 0xffffffffu, hi = 0; const uint32_t n = count < (1 << 20) ? (uint32_t)count : (1u << 20);
+        if (esz == 1) { const uint8_t *p = (const uint8_t *)(uintptr_t)ib; for (uint32_t k = 0; k < n; k++) { if (p[k] < lo) lo = p[k]; if (p[k] > hi) hi = p[k]; } }
+        else if (esz == 2) { const uint16_t *p = (const uint16_t *)(uintptr_t)ib; for (uint32_t k = 0; k < n; k++) { if (p[k] < lo) lo = p[k]; if (p[k] > hi) hi = p[k]; } }
+        else { const uint32_t *p = (const uint32_t *)(uintptr_t)ib; for (uint32_t k = 0; k < n; k++) { if (p[k] < lo) lo = p[k]; if (p[k] > hi) hi = p[k]; } }
+        const vkn_pso_key *pk = etr_vkn_state_key(i);
+        const vkn_pso_vtx *v = pk && pk->vtx ? vkn_pso_vtx_get(pk->vtx) : NULL;
+        uint32_t used = 0;
+        for (uint32_t a = 0; v && a < v->nattr && a < VKN_PSO_LOCS; a++) if (v->a[a].fmt && v->a[a].stream < v->nstream && v->a[a].stream < NVB) used |= 1u << v->a[a].stream;
+        for (uint32_t s = 0; v && lo <= hi && s < NVB; s++) if (used >> s & 1) {
+            uint64_t b = v->s[s].divisor ? v->s[s].stride : ((uint64_t)hi - lo + 1) * v->s[s].stride;
+            if (c->vb[s].size && b > c->vb[s].size) b = c->vb[s].size;
+            vbytes += b;
+        }
+    }
+    vkn_img *ims[64]; uint32_t ni = 0;
+    for (uint32_t k = 0; g && st && k < g->nb && ni < 64; k++) {
+        const xbind *b = &g->b[k];
+        if (b->source != S_TEX_UBO && b->source != S_TEXTURE && b->source != S_IMG_UBO) continue;
+        int ok = 1; const uint32_t t = tex_handle(c, st, k_ns[g->bst[k]], b, &ok);
+        VkImageView vw = VK_NULL_HANDLE; VkImageUsageFlags u = 0; uint64_t gen = 0; vkn_img *im = NULL;
+        if (ok && t && etr_vkn_tex_id_view && etr_vkn_tex_id_view(t & 0xfffff, &vw, &u, &gen, &im) && im) ims[ni++] = im;
+    }
+    vkn_mprof_read_note((uint32_t)i, ibytes, vbytes, ind != 0, ims, ni);
+}
 static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int prim, int itype, int count, uint64_t ib, uint64_t ind) {
     const uint8_t *ctx = ctx_ptr(i);
     if (!ctx) { drop(DR_NOREC); return; }
@@ -2181,6 +2213,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     // 3. the descriptors (no command recorded yet)
     const etr_vkn_ops_ctx *st0 = etr_vkn_ops_state(i);
     const etr_vkn_ops_ctx *st = st0 && st0->cb == cb && (st0->rid == c->rid || !etr_vkn_ops_rec_keyed()) ? st0 : NULL;   // (a table of an earlier recording is not this one's: nothing bound yet; [С4/1] by the serial too)
+    if (vkn_mprof_read_on((uint32_t)i)) mp_read(c, g, st, i, ib, byte ? 1 : isz, count, ind);   // [0.6 27.11] PROF=3 detailed frames: what it reads
     float vp[4]; int32_t sc[4]; const int ever = etr_vkn_state_dyn_get(i, vp, sc);
     VkDescriptorSet set = VK_NULL_HANDLE; uint32_t ndyn = 0, dyn[NDYN];
     const uint64_t gen = st ? st->gen : 0;

@@ -129,6 +129,7 @@ static uint8_t g_store[8 << 20] __attribute__((aligned(4096)));   // "pool memor
 static void run_on(void) {
     setenv("DM_VK_NATIVE", "2", 1); setenv("DM_VK_NATIVE_POOL", "0", 1); setenv("DM_VK_NATIVE_TEXMEM_MB", "1", 1); setenv("DM_VK_NATIVE_HEAP_MAX", "100", 1);
     setenv("DM_VK_NATIVE_TEXSIG", "2", 1);
+    setenv("DM_VK_NATIVE_TEXMEM", "1", 1);   // [0.7 27.11] the census (the first census with images; the next ones within 30 s print none)
     fake_main(1);
     snprintf(g_dir, sizeof g_dir, "/tmp/etr_vkn_tex_test_%d", (int)getpid()); mkdir(g_dir, 0755);
     etr_vkn_boot(); etr_vkn_after_load(); resolve_all();
@@ -286,6 +287,8 @@ int main(void) {
     HAS("[vkn] textures: DM_VK_NATIVE_TEX=1 DM_VK_NATIVE_TEXSIG=2: hooks TexCreate TexUpload TexUpload2 StreamUpload TexFlushOnly (main+0x3338088/0x3337064/0x33373a8/0x33a7490/0x33c9ba4), image memory cap 1 MB");
     HAS("route B's alongside wrapper installed (1; no HLE function: the red stub is not called)");
     HAS("[vkn] textures: live 5 (made 6, finalized 1, ");
+    HAS("[vkn] tex mem: textures 5, images "); HAS("[vkn] tex mem by format (MB, images): "); HAS("[vkn] tex mem by size of one image (MB, images): <=64K "); HAS("[vkn] tex mem top ");   // [0.7]
+    CHECK(count(out, "[vkn] tex mem: textures ") == 1);
     HAS("none: buffer textures 1, format unknown / unsupported 0, refused 0; substitutes BC 1 ASTC 0");
     HAS("lazy 2 = 4.0 MB: over the cap 2");
     HAS("registrations 8: new number 5, same texture again 1, REUSED after finalize 1 / while the old one lived 1; entry = placeholder: lazy image 3, no view 0, unknown texture 0; out of the heap 1");
