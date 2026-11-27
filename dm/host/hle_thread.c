@@ -62,6 +62,7 @@ typedef struct event { int signaled; int refs; } event_t;
 typedef struct thr {
     uint32_t handle; uint64_t id;
     uint64_t entry, arg, stack_top; int prio, core; uint64_t mask;
+    uint64_t own_stack;        // [ETERNAL 1.1 27.11] DM_VK_NATIVE_DIRECT=1: runs on its pthread stack (the game's stack + 1 MiB); the game's stack size, ~0 = not known
     int vcore, vlast;          // [ETERNAL] emulated current core while running (-1 blocked / not started) and the last one (vcore_enter)
     uint64_t tp;               // [ETERNAL] host thread pointer (tpidr_el0) of the guest thread, for the job trace
     _Atomic int preempt; int core_wait; uint64_t core_want_ns;   // [ETERNAL] core scheduler: asked to give its core up / waiting for one since
@@ -876,6 +877,14 @@ static void guest_timer_slack(void) {
     if (slack > 0) prctl(PR_SET_TIMERSLACK, (unsigned long)slack, 0, 0, 0);
 #endif
 }
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL route B 1.1 27.11] host/hle_etr_vkn_direct.c (weak: the host tests link this file alone)
+int etr_vkn_direct_threads(void) __attribute__((weak));
+size_t etr_vkn_direct_stack_size(uint64_t guest) __attribute__((weak));
+int etr_vkn_direct_adopt_self(uint64_t guest, int main_thread) __attribute__((weak));
+uint64_t dm_svc_stack_size(uint64_t top) __attribute__((weak));   // hle_svc.c
+static int direct_threads(void) { return etr_vkn_direct_threads && etr_vkn_direct_stack_size && etr_vkn_direct_adopt_self && etr_vkn_direct_threads(); }
+#endif
 static void *thread_main(void *p) {
     thr_t *t = p;
     pthread_setspecific(g_keythr, t);
@@ -895,6 +904,13 @@ static void *thread_main(void *p) {
     core_request(t);
 #endif
     G_UNLOCK();
+#if defined(DM_GAME_ETERNAL) && defined(__aarch64__)
+    if (t->own_stack) {   // [1.1 27.11] the guest runs on this pthread stack, below this frame (thread_main never returns); the game's stack stays unused
+        etr_vkn_direct_adopt_self(t->own_stack == ~0ull ? 0 : t->own_stack, 0);
+        uintptr_t sp; __asm__ volatile("mov %0, sp" : "=r"(sp));
+        dm_thread_enter(t->entry, t->arg, (sp - 256) & ~(uintptr_t)15);
+    }
+#endif
     dm_thread_enter(t->entry, t->arg, t->stack_top);   // 不返回：客体须经 ExitThread 退出 | Does not return: the guest must exit through ExitThread
     die("客体线程入口返回");
 }
@@ -944,6 +960,9 @@ uint32_t svc_thread_main_init(void) {
     pthread_setspecific(g_keythr, t);
 #ifdef DM_CS2
     if (g_csched == 2) { crash_thread_init(); cs2_thread_init(); }   // the preemption handler runs on the alternate stack
+#endif
+#ifdef DM_GAME_ETERNAL
+    if (direct_threads()) etr_vkn_direct_adopt_self(0, 1);   // [1.1 27.11] the guest main thread's own host stack (8 MiB, the front end's thread)
 #endif
     qos_class_t qc = QOS_CLASS_UNSPECIFIED; int rp = 0;
     pthread_get_qos_class_np(pthread_self(), &qc, &rp); t->qos = (uint32_t)qc;
@@ -1414,7 +1433,15 @@ static int svc_thread_impl(int num, uint64_t *regs) {
 #endif
         t->born_ns = now_ns(); t->born_tick = dm_thread_tick_fn ? dm_thread_tick_fn() : 0;
         G_LOCK(); t->handle = h_new(O_THREAD, t); t->id = g_next_id++; t->all = g_all; g_all = t; G_UNLOCK();
-        pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 1 << 20);
+        pthread_attr_t a; pthread_attr_init(&a);
+#ifdef DM_GAME_ETERNAL
+        if (direct_threads()) {   // [1.1 27.11] the guest's stack + 1 MiB for our driver, a 16 KiB guard (as the old big stack's)
+            const uint64_t g = dm_svc_stack_size ? dm_svc_stack_size(t->stack_top) : 0;
+            t->own_stack = g ? g : ~0ull;
+            pthread_attr_setstacksize(&a, etr_vkn_direct_stack_size(g)); pthread_attr_setguardsize(&a, 16384);
+        } else
+#endif
+        pthread_attr_setstacksize(&a, 1 << 20);
         pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);   // 退出即回收宿主资源（客体经句柄等待，不 join） | Host resources are reclaimed on exit (the guest waits through the handle, no join)
         if (pthread_create(&t->pt, &a, thread_main, t)) die("pthread_create");
         pthread_attr_destroy(&a);

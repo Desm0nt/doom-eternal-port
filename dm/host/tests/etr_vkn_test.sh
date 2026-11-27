@@ -38,6 +38,7 @@ COMMON="$COMMON dm/host/hle_etr_vkn_merge.c dm/host/hle_etr_vkn_mrg_spv.c"   # [
 COMMON="$COMMON dm/host/hle_etr_vkn_tricull.c"   # [3.15 26.11] the pre-pass without the culling geometry stage
 COMMON="$COMMON dm/host/hle_etr_vkn_nonvn.c"   # [3.4] the path without NVN (hle_etr_vkn.c boots / installs it at =1)
 COMMON="$COMMON dm/host/hle_etr_vkn_shcache.c"   # [4.6 27.11] the shadow cache (hle_etr_vkn.c installs it at =1; the draws hand it the atlas draws)
+COMMON="$COMMON dm/host/hle_etr_vkn_direct.c"   # [1.1 27.11] NVN calls straight into our driver (hle_etr_vkn.c boots it, the state hooks ask it)
 rc=0
 for t in etr_vkn_test etr_vkn_pool_test etr_vkn_tex_test etr_vkn_frame_test etr_vkn_state_test etr_vkn_prof_test etr_vkn_draw_test etr_vkn_texfill_test etr_vkn_drawfast_test; do   # [2.8] etr_vkn_prof_test, [2.3] etr_vkn_draw_test, [2.12] etr_vkn_texfill_test; [3.14] etr_vkn_drawfast_test (plain, ASan, TSan)
 for v in plain asan tsan; do
@@ -394,6 +395,22 @@ for v in plain asan tsan; do
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^(encoder self-test|GPU decoder vs)" $B/out_${t}_$v.txt
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|mock error|ThreadSanitizer|missing" $B/out_${t}_$v.txt | head -30; }
 done
+done
+# [1.1 27.11] etr_vkn_direct_test.c: DM_VK_NATIVE_DIRECT against the REAL HLE (hle_nvn.c: nvn_lookup, the host-stack registry) and the
+# real entry table: what the game's GetProcAddress gives, threads on their own host stack with a driver-deep call; runs off / count.
+t=etr_vkn_direct_test
+DR="dm/host/hle_etr_vkn.c dm/host/hle_etr_vkn_direct.c dm/host/hle_etr_vkn_stack.c dm/gfx/nvn/nvn_tex.c dm/gfx/tex/nvn_deswizzle.c"
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    [ -f $B/hle_nvn_$v.o ] || gcc $D $f -w -c dm/gfx/nvn/hle_nvn.c -o $B/hle_nvn_$v.o > $B/build_hle_nvn_$v.txt 2>&1
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $DR $B/hle_nvn_$v.o -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    for a in "" off count; do
+        ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v $a > $B/out_${t}_$v$a.txt 2>$B/err_${t}_$v$a.txt; r=$?
+        echo "$t [$v $a]: $(tail -1 $B/out_${t}_$v$a.txt) (exit $r)"
+        [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v$a.txt $B/err_${t}_$v$a.txt | head -30; }
+    done
+    [ $v = plain ] && grep -E "^thread" $B/out_${t}_plain.txt
 done
 echo "etr_vkn_test rc $rc"
 exit $rc

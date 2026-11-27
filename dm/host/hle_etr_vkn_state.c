@@ -61,6 +61,8 @@
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_stack.h"
 #include "hle_etr_vkn_state.h"
+#include "hle_etr_vkn_direct.h"   // [1.1 27.11] the hooks without the host-stack stub (DM_VK_NATIVE_DIRECT=1)
+#pragma weak etr_vkn_direct_hook
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -898,7 +900,7 @@ void etr_vkn_state_install(uint8_t *base, uint64_t size, uint64_t text_end) {
     for (int k = 0; k < ETR_STH_N; k++) {
         uint32_t *tk = t + 8 * k; const uint64_t cont = (uint64_t)(uintptr_t)(base + k_site[k] + 16);
         memcpy(tk, k_words[k], 16); tk[4] = 0x58000050; tk[5] = 0xd61f0200; tk[6] = (uint32_t)cont; tk[7] = (uint32_t)(cont >> 32);   // ldr x16, #8; br x16; .quad
-        stub[k] = etr_vkn_stack_stub(k_hook[k]);
+        stub[k] = etr_vkn_direct_hook ? etr_vkn_direct_hook(k_hook[k]) : etr_vkn_stack_stub(k_hook[k]);   // [1.1 27.11] the hook itself at DIRECT=1
         if (!stub[k]) { LOG(RED "[vkn] state: no host-stack stub: no hooks"); munmap(t, 4096); return; }
     }
     if (mprotect(t, 4096, PROT_READ | PROT_EXEC)) { LOG(RED "[vkn] state: trampoline mprotect errno %d: no hooks", errno); munmap(t, 4096); return; }
