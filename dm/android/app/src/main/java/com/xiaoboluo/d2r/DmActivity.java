@@ -50,7 +50,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Locale;
 
-public class DmActivity extends Activity implements SurfaceHolder.Callback, DisplayManager.DisplayListener, InputManager.InputDeviceListener, FrontMenu.Host, FrontMenu.Owner, GearHost {
+public class DmActivity extends Activity implements SurfaceHolder.Callback, DisplayManager.DisplayListener, InputManager.InputDeviceListener, FrontMenu.Host, FrontMenu.Owner, GearHost, DoomPadView.MapHost {
     static final boolean ETERNAL = "eternal".equals(BuildConfig.DM_GAME);   // [ETERNAL] DOOM Eternal: the DOOM front end, own data folder
     static final boolean DOOM = "doom".equals(BuildConfig.DM_GAME) || ETERNAL;
     static final String DATA_DIR = ETERNAL ? "DOOM Eternal Mobile" : "DOOM Mobile";   // [DOOM] Download/<DATA_DIR>/{romfs,dm,drivers}
@@ -84,6 +84,10 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
     static native void nativePadRemoved(int device);
     static native boolean nativeLookDelta(float dxDp, float dyDp, float tiltSecPerDp);   // [DOOM] DoomPadView look -> the game's gyro aim channel (hle_hid.c); false = use the stick
     static native long nativeAnchor(int kind, int n);   // [replay 27.11] game anchors (jni_android.c / hle_eternal_ui.c console Printf hook) for TouchReplay
+    // [map 27.11] the game's map screen (automap) is open: hle_eternal_ui.c dm_eternal_map_open; DoomPadView asks at every touch (MapHost) and then
+    // plays touch look out on the right stick (rotate) and holds ZR / ZL on a two-finger spread / pinch (zoom in / out)
+    static native boolean nativeMapOpen();
+    @Override public boolean padMapOpen() { return libraryLoaded && nativeMapOpen(); }
 
     private static WeakReference<DmActivity> current = new WeakReference<>(null);
     private static volatile int bootFailure;
@@ -339,6 +343,7 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
             nativeContext(getApplicationContext());
         }
         if (DOOM && doomPad == null) { doomPad = new DoomPadView(this);
+            doomPad.setMapPinch(android.view.KeyEvent.KEYCODE_CTRL_LEFT, android.view.KeyEvent.KEYCODE_SHIFT_LEFT);   // [map 27.11] the automap: ZR zooms in, ZL out
             // [anrfix] the pad is drawn on its own surface and thread (PadSurface.java), above the game's surface and below the window; the UI thread
             // then draws nothing while the game runs and cannot be held by HWUI waiting for a GPU our Vulkan work occupies (the ANR of nrec4-b1).
             // Debug extras: --ez dmPadHwui true = the old drawing on the window; --ei dmPadStallMs N = the pad's draw thread sleeps N ms holding a buffer.
