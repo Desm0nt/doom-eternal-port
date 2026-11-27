@@ -485,6 +485,18 @@ for v in plain asan tsan; do
     [ $v = plain ] && grep -E "^(image|verify|parrec|threads)" $B/out_${t}_plain.txt
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt $B/err_${t}_$v.txt | head -30; }
 done
+# [2.4 28.11] etr_vkn_loop_shade_test.c: our own shading surface loops (hle_etr_vkn_loop_shade.c) against the game's own code: the fixtures of
+# etr_vkn_loop_shade_ref.py (unicorn on main.raw; regenerate: python dm/host/tests/etr_vkn_loop_shade_ref.py <main.raw> dm/host/tests/etr_vkn_loop_shade_fix.inc 30).
+t=etr_vkn_loop_shade_test
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_loop_shade.c -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>$B/err_${t}_$v.txt; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"
+    [ $v = plain ] && grep -E "^(image|verify|debug|threads)" $B/out_${t}_plain.txt
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt $B/err_${t}_$v.txt | head -30; }
+done
 # [0.5 / 0.7 27.11] etr_vkn_r05_test.c: the guest thread's host name (hle_thread_name.h) and the texture memory census report on a mock
 # table (hle_etr_vkn_texmem.c); plain and ASan. + hle_thread.c with the naming in t_condvar.
 t=etr_vkn_r05_test

@@ -357,7 +357,12 @@ static void h_draw_a(void *st, const void *prog, const void *geo, uint64_t word,
 #define H_B(fn, K) static void fn(void *st, const void *rec, const void *P, const void *par, uint64_t x4, int32_t n, const void *geo, uint64_t x7, \
                                   uint64_t s0, uint64_t s1, uint64_t s2, uint64_t s3) { \
     const uint64_t a[12] = {P2U(st), P2U(rec), P2U(P), P2U(par), x4, (uint64_t)(uint32_t)n, P2U(geo), x7, s0, s1, s2, s3}; go(K, a); }
-H_B(h_draw_b, ETR_WR_B)
+int etr_vkn_lshd_cap_draw(int ind, const uint64_t a[12]) __attribute__((weak));   // [2.4 28.11] hle_etr_vkn_loop_shade.c: the game's shading loop under its verify
+static void h_draw_b(void *st, const void *rec, const void *P, const void *par, uint64_t x4, int32_t n, const void *geo, uint64_t x7, uint64_t s0, uint64_t s1, uint64_t s2, uint64_t s3) {
+    const uint64_t a[12] = {P2U(st), P2U(rec), P2U(P), P2U(par), x4, (uint64_t)(uint32_t)n, P2U(geo), x7, s0, s1, s2, s3};
+    if (etr_vkn_lshd_cap_draw && etr_vkn_lshd_cap_draw(0, a)) return;   // (journalled and swallowed there)
+    go(ETR_WR_B, a);
+}
 int etr_vkn_lpre_cap_drawc(const uint64_t a[12]) __attribute__((weak));   // [2.3 27.11] hle_etr_vkn_loop_pre.c: the game's loop under its verify
 static void h_draw_c(void *st, const void *rec, const void *P, const void *par, uint64_t x4, int32_t n, const void *geo, uint64_t x7, uint64_t s0, uint64_t s1, uint64_t s2, uint64_t s3) {
     const uint64_t a[12] = {P2U(st), P2U(rec), P2U(P), P2U(par), x4, (uint64_t)(uint32_t)n, P2U(geo), x7, s0, s1, s2, s3};
@@ -373,7 +378,24 @@ void etr_vkn_wrap_draw_c(void *st, const void *rec, const void *P, const void *p
 }
 int etr_vkn_wrap_hooked(void);
 int etr_vkn_wrap_hooked(void) { return g_on && g_mode && g_hooks; }
-H_B(h_drawind, ETR_WR_IND)
+static void h_drawind(void *st, const void *rec, const void *P, const void *par, uint64_t x4, int32_t n, const void *geo, uint64_t x7, uint64_t s0, uint64_t s1, uint64_t s2, uint64_t s3) {
+    const uint64_t a[12] = {P2U(st), P2U(rec), P2U(P), P2U(par), x4, (uint64_t)(uint32_t)n, P2U(geo), x7, s0, s1, s2, s3};
+    if (etr_vkn_lshd_cap_draw && etr_vkn_lshd_cap_draw(1, a)) return;
+    go(ETR_WR_IND, a);
+}
+// [2.4 28.11] W_Draw_B / W_DrawInd for our own shading loop (hle_etr_vkn_loop_shade.c): what the hooks do, without the hook's entry
+void etr_vkn_wrap_draw_b(void *st, const void *rec, const void *P, const void *par, int32_t n, const void *geo, uint64_t x7);
+void etr_vkn_wrap_draw_b(void *st, const void *rec, const void *P, const void *par, int32_t n, const void *geo, uint64_t x7) {
+    if (__builtin_expect(g_mode == 1, 1) && !np0_set()) { TC(ETR_WR_B, 1); tw_bci(0, st, rec, P, par, n, geo, 0, 0, 0, 0); return; }
+    const uint64_t a[12] = {P2U(st), P2U(rec), P2U(P), P2U(par), 0, (uint64_t)(uint32_t)n, P2U(geo), x7, 0, 0, 0, 0};
+    go(ETR_WR_B, a);
+}
+void etr_vkn_wrap_draw_ind(void *st, const void *rec, const void *P, const void *par, int32_t n, const void *geo, uint64_t x7, uint64_t ind, uint32_t off, uint64_t ib);
+void etr_vkn_wrap_draw_ind(void *st, const void *rec, const void *P, const void *par, int32_t n, const void *geo, uint64_t x7, uint64_t ind, uint32_t off, uint64_t ib) {
+    if (__builtin_expect(g_mode == 1, 1) && !np0_set()) { TC(ETR_WR_IND, 1); tw_bci(2, st, rec, P, par, n, geo, ind, off, ib, 0); return; }
+    const uint64_t a[12] = {P2U(st), P2U(rec), P2U(P), P2U(par), 0, (uint64_t)(uint32_t)n, P2U(geo), x7, ind, off, ib, 0};
+    go(ETR_WR_IND, a);
+}
 static void h_drawind2(void *st, const void *prog, const void *geo, uint64_t ind, int32_t off, uint64_t ib, uint64_t word, const void *push16) {
     const uint64_t a[12] = {P2U(st), P2U(prog), P2U(geo), ind, (uint64_t)(uint32_t)off, ib, word, P2U(push16)};
     go(ETR_WR_IND2, a);
