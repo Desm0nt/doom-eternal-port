@@ -19,6 +19,11 @@ int etr_vkn_draw_emit(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int fir
 void etr_vkn_draw_emit_end(int ctx) __attribute__((weak));
 int etr_vkn_draw_emit_run(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *first, const etr_vkn_mx *fx, uint32_t n, VkBuffer cbuf, VkDeviceSize coff, VkBuffer rbuf, VkDeviceSize roff) __attribute__((weak));
 int etr_vkn_draw_ring(int ctx, uint64_t bytes, VkBuffer *buf, VkDeviceSize *off, void **cpu) __attribute__((weak));
+// [1.4 27.11] the streams of a run folded: one binding per buffer, the commands' vertexOffset = V0 + k (hle_etr_vkn_vb1.h; weak: without
+// them the run binds the first draw's offsets and draws with k, as in 3.6б)
+int etr_vkn_draw_run_v0(int ctx, const etr_vkn_pkt *p, int32_t kmin, int32_t kmax, int32_t *v0) __attribute__((weak));
+int etr_vkn_draw_emit_run2(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *first, const etr_vkn_mx *fx, uint32_t n, VkBuffer cbuf, VkDeviceSize coff, VkBuffer rbuf,
+                           VkDeviceSize roff, int32_t kmin, int32_t kmax, int32_t v0) __attribute__((weak));
 uint64_t etr_vkn_frame_presents(void) __attribute__((weak));
 static const char *const k_ctx[CTX_N] = {"MAIN", "VIEW_MAIN", "MVP_CULLING", "STREAMING", "CLUSTER_SETUP_SHADOWS", "DEPTH_OCCLUSION", "CLUSTER_SETUP_TILES",
                                          "OPAQUE", "GPU_PARTICLE_SIMULATE", "LIGHTATLAS_FOG_DEFERRED", "EMISSIVE_BLEND", "POST_PROCESS_GUI", "END_FRAME"};
@@ -283,8 +288,17 @@ static void flush_run(int ctx, mrun *r) {
         SADD(S_NORING, 1); one_by_one(ctx, r, n); return;
     }
     uint32_t *cmd = cc, *rec = rc;
-    for (uint32_t j = 0; j < n; j++) etr_vkn_merge_record(&r->d[0].p, &r->d[j].p, &r->d[j].x, r->d[j].vo, j, rec + (size_t)j * rw, cmd + 5 * (size_t)j);
-    if (etr_vkn_draw_emit_run(ctx, r->cb, &r->d[0].p, &r->d[0].x, n, cbuf, coff, rbuf, roff)) { SADD(S_EMITFAIL, 1); one_by_one(ctx, r, n); return; }
+    // [1.4 27.11] the streams once per buffer: every command (and the VertexIndex record word) carries V0 + k - never below the binding
+    // (3.6б bound the first draw's offsets: a later mesh lower in the buffer had a negative k, a fetch before the binding's start)
+    int32_t kmin = 0, kmax = 0, v0 = 0; int fold = 0;
+    if (etr_vkn_draw_run_v0 && etr_vkn_draw_emit_run2) {
+        for (uint32_t j = 0; j < n; j++) { if (r->d[j].vo < kmin) kmin = r->d[j].vo; if (r->d[j].vo > kmax) kmax = r->d[j].vo; }
+        fold = !etr_vkn_draw_run_v0(ctx, &r->d[0].p, kmin, kmax, &v0);
+    }
+    for (uint32_t j = 0; j < n; j++) etr_vkn_merge_record(&r->d[0].p, &r->d[j].p, &r->d[j].x, (int32_t)((int64_t)r->d[j].vo + v0), j, rec + (size_t)j * rw, cmd + 5 * (size_t)j);
+    const int er = etr_vkn_draw_emit_run2 ? etr_vkn_draw_emit_run2(ctx, r->cb, &r->d[0].p, &r->d[0].x, n, cbuf, coff, rbuf, roff, kmin, kmax, fold ? v0 : -1)
+                                          : etr_vkn_draw_emit_run(ctx, r->cb, &r->d[0].p, &r->d[0].x, n, cbuf, coff, rbuf, roff);
+    if (er) { SADD(S_EMITFAIL, 1); one_by_one(ctx, r, n); return; }
     if (etr_vkn_draw_emit_end) etr_vkn_draw_emit_end(ctx);
 }
 void etr_vkn_merge_flush(int ctx) { if (ctx >= 0 && ctx < CTX_N && g_r[ctx].n) flush_run(ctx, &g_r[ctx]); }
