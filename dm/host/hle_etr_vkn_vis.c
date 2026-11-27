@@ -85,6 +85,7 @@
 #include "../gfx/vkn/vkn.h"
 #include "../gfx/vkn/vkn_pool.h"
 #include "../gfx/vkn/vkn_policy.h"
+#include "../gfx/vkn/vkn_pcnt.h"   // [mrg3 27.11]
 #include "../gfx/vkn/vkn_rpass.h"
 #include "../gfx/vkn/vkn_vis.h"
 #include "../gfx/vkn/vkn_mprof.h"   // [3.5 26.11] the A/B class tags
@@ -137,8 +138,10 @@ static const char *const k_cname[C_N] = {"reset", "report", "value", "enable", "
     "w_yes", "w_done", "w_no", "draws", "draw_skip", "draw_cond", "cond_a", "cond_v", "cond_always", "cond_noext", "cond_pair", "cond_nopool",
     "cond_mode", "cond_flush", "disp", "disp_skip", "disp_cond", "flush_comp", "type_other", "noq", "w_small", "w_kind0", "w_kind1", "w_kind2", "ab_b", "cond_ab", "v_dup", "v_dup_late", "draw_mcond",
     "ts_cpu", "f_armed", "f_ask", "f_one", "f_ind", "f_nosrc", "f_norec", "f_run", "f_runrec", "f_runno", "f_back"};
-static _Atomic uint64_t c_[C_N];
-#define CNT(k) atomic_fetch_add_explicit(&c_[k], 1, RLX)
+// [mrg3 27.11] per-thread shards (../gfx/vkn/vkn_pcnt.h): every draw counts here several times, from three recording threads at once
+VKN_PCNT(c_, C_N);
+#define CNT(k) VKN_PCNT_ADD(c_, k, 1)
+#define CGET(k) VKN_PCNT_GET(c_, k)
 static uint64_t vc_stat(const char *n);   // [3.5b 26.11] the VIS=2 check's counters ("vc_checked", "vc_viol", ...)
 // [1.2 27.11] the DM_VK_NATIVE_TS=2 check: recordings / stamps compared, backwards steps (CPU, GPU) and steps of a different direction inside
 // a recording, the same between consecutive recordings of a context, stamps without a GPU result, the first-to-last spans (NVN ticks)
@@ -146,7 +149,7 @@ enum { VT_REC, VT_STAMPS, VT_CPU_BACK, VT_GPU_BACK, VT_ORDER, VT_X, VT_X_CPU_BAC
 static const char *const k_vtname[VT_N] = {"rec", "stamps", "cpu_back", "gpu_back", "order", "x", "x_cpu_back", "x_gpu_back", "x_order", "nores", "cpu_span", "gpu_span"};
 static _Atomic uint64_t g_vt[VT_N];
 uint64_t etr_vkn_vis_stat(const char *n) {
-    for (int k = 0; k < C_N; k++) if (!strcmp(n, k_cname[k])) return atomic_load(&c_[k]);
+    for (int k = 0; k < C_N; k++) if (!strcmp(n, k_cname[k])) return CGET(k);
     if (!strncmp(n, "vc_", 3)) return vc_stat(n + 3);
     if (!strncmp(n, "vt_", 3)) { for (int k = 0; k < VT_N; k++) if (!strcmp(n + 3, k_vtname[k])) return atomic_load(&g_vt[k]); return 0; }   // [1.2 27.11]
     if (!strcmp(n, "tssrc")) return (uint64_t)g_tsrc;
@@ -663,7 +666,7 @@ void etr_vkn_vis_fold_cond(int ctx, uint32_t rec, uint32_t cw, uint64_t src) { i
 uint64_t etr_vkn_vis_fold_src(VkBuffer b, VkDeviceSize off) { const uint64_t a = vkn_vis_c_addr(b); if (!a) CNT(C_F_NOSRC); return a ? a + off : 0; }
 void etr_vkn_vis_fold_note(int kind, uint32_t n) {
     static const int k[ETR_VIS_F_N] = {C_F_ONE, C_F_IND, C_F_RUN, C_F_RUNREC, C_F_RUNNO, C_F_BACK};
-    if (kind >= 0 && kind < ETR_VIS_F_N) atomic_fetch_add_explicit(&c_[k[kind]], n, RLX);
+    if (kind >= 0 && kind < ETR_VIS_F_N) VKN_PCNT_ADD(c_, k[kind], n);
 }
 int etr_vkn_vis_writer_would(etr_vkn_rec *r) { vctx *c = cx(r); return c && c->br == BR_OPEN && c->use_w; }
 int etr_vkn_vis_writer_get(etr_vkn_rec *r, uint32_t set_index, etr_vkn_vis_writer *w) {
@@ -763,7 +766,7 @@ void etr_vkn_vis_install(const void *main_base, uint64_t main_size) {
 void etr_vkn_vis_census(void) {
     if (!g_inst) return;
     static uint64_t last;
-    uint64_t sum = 0; for (int k = 0; k < C_N; k++) sum += atomic_load(&c_[k]);
+    uint64_t sum = 0; for (int k = 0; k < C_N; k++) sum += CGET(k);
     sum += atomic_load(&c_m2_surf) + atomic_load(&c_m2_other) + atomic_load(&c_m2_cond_surf) + atomic_load(&c_m2_cond_other);
     if (sum == last) return;
     last = sum;
@@ -776,8 +779,8 @@ void etr_vkn_vis_census(void) {
             (unsigned long long)atomic_load(&c_m2_cond_other), (unsigned long long)atomic_load(&c_m2_pair), SURF_GLOBAL, (unsigned long long)base);
         return;
     }
-#define V(k) (unsigned long long)atomic_load(&c_[k])
-    const int red = atomic_load(&c_[C_UNMAPPED]) || atomic_load(&c_[C_COND_PAIR]) || atomic_load(&c_[C_COND_NOPOOL]) || atomic_load(&c_[C_COND_MODE]) || atomic_load(&c_[C_TYPE_OTHER]);
+#define V(k) (unsigned long long)CGET(k)
+    const int red = CGET(C_UNMAPPED) || CGET(C_COND_PAIR) || CGET(C_COND_NOPOOL) || CGET(C_COND_MODE) || CGET(C_TYPE_OTHER);
     LOG("%s[vkn] vis since start (scheme %d): resets %llu, reports %llu (surfaces %llu, others %llu; guess missed %llu / %llu), values %llu (timestamps %llu, without %llu); "
         "results: query %llu, zero %llu, \"visible\" for a split / no reset query left / not measured %llu / %llu / %llu, without a reset %llu, \"б\" surfaces not measured %llu, written by the CPU %llu, "
         "not in our pools %llu; conditions %llu (\"а\" %llu, \"в\" %llu, always %llu, no extension %llu, second word set %llu, not a pool %llu, flushed first %llu), "
@@ -862,6 +865,6 @@ void etr_vkn_vis_test_reset(void) {
     atomic_store(&g_vlog, 0);
     for (int i = 0; i < CTX_N; i++) for (int s = 0; s < VKN_MT_RING; s++) g_ninf[i][s] = 0;
     for (int i = 0; i < CTX_N; i++) { vkn_vis_rec *v = g_c[i].v; memset(&g_c[i], 0, sizeof g_c[i]); g_c[i].v = v; if (v) vkn_vis_rec_begin(v, VK_NULL_HANDLE, 0); }
-    for (int k = 0; k < C_N; k++) atomic_store(&c_[k], 0);
+    VKN_PCNT_CLEAR(c_, C_N);
 }
 #endif

@@ -1059,6 +1059,58 @@ static void run_merge(void) {
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
     fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
 }
+// ---- [mrg3 27.11] the merge's CPU on frames like the phone's: runs of L draws (a stream half a stride off ends a run: the next group
+// starts at the other residue), L = 1 (every draw alone), 3 (the phone's ~2.4 / 3.7 a run), 200 (one run). ETR_MBENCH=1 runs it alone
+// (no fork: gprof / timing), the test runs it once (MBENCH lines). us a draw of context 5's draws and its end, MERGE=0 against 1.
+static double frame_mb(int slot, int n, int L) {
+    for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][slot], UINT64_MAX); begin(cbuf(c, slot)); }
+    void *c5 = cbuf(5, slot); g_cb5 = etr_vkn_rec_cb(etr_vkn_rec_cur(c5));
+    engine_cache(5, NULL, &g_tex[CTX_N], 0x2000); setrt(c5, NULL, &g_tex[CTX_N]); set4(i_vp, c5, 0, 0, 64, 32);
+    bind_prog(c5, g_progM);
+    bind_ubo(c5, NVN_SHADER_STAGE_VERTEX, 8, A(PC_BUF), PC_SZ);
+    struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (int k = 0; k < n; k++) {
+        const uint64_t half = (k / L) % 2 ? 8 : 0;
+        const NVNbufferRange r0 = {A(0x1100 + 256 * (uint64_t)k), 0x10000}, v0 = {A(0x2000 + 16 * (uint64_t)k + half), 64 * 16};
+        bind_ubos(c5, NVN_SHADER_STAGE_VERTEX, 0, 1, &r0); bind_vbs(c5, 0, 1, &v0);
+        update_ubo(c5, A(PC_BUF), PC_SZ, 0, 16, k_pd[k % 4]);
+        draw_el(c5, NVN_INDEX_TYPE_UNSIGNED_SHORT, 3 + k % 2, A(0x3000) + 2 * (uint64_t)k);
+    }
+    const NVNcommandHandle e5 = end(c5); clock_gettime(CLOCK_MONOTONIC, &t1);
+    for (int c = 0; c < CTX_N; c++) { submit(c == 5 ? e5 : end(cbuf(c, slot))); qfence(&g_slot_sync[c][slot]); }
+    qfence(&g_frame_sync[slot]); flush(); swait(&g_frame_sync[slot], UINT64_MAX);
+    pthread_mutex_lock(&mk_mu); mk_ev_base = mk_seq; pthread_mutex_unlock(&mk_mu);   // (the mock's log starts again: nothing in flight)
+    return (double)(t1.tv_sec - t0.tv_sec) * 1e6 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e3;
+}
+static void run_mbench(void) {
+    setenv("DM_VK_NATIVE_SORT", "0", 1); setenv("DM_VK_NATIVE_PC16", "1", 1);
+    setup(NULL); bundle_pc16();
+    etr_vkn_merge_test_reset(1, 256);
+    const uint8_t *p[1] = {g_ctrl[7]}; set_shaders(g_progM, 1, p); etr_vkn_draw_drain();
+    for (uint32_t k = 0; k < PC_SZ / 4; k++) ((uint32_t *)(g_mem + PC_BUF))[k] = pat(k);
+    for (int k = 0; k < 16; k++) ((uint16_t *)(g_mem + 0x3000))[k] = (uint16_t)k;
+    const char *e = getenv("ETR_MBENCH"); const int BF = e && atoi(e) > 1 ? atoi(e) : 20, only = getenv("ETR_MBENCH_MODE") ? atoi(getenv("ETR_MBENCH_MODE")) : -1;
+    enum { BN = 200 };
+    static const int Ls[3] = {1, 3, 200};
+    const int onlyL = getenv("ETR_MBENCH_L") ? atoi(getenv("ETR_MBENCH_L")) : 0;
+    for (int li = 0; li < 3; li++) {
+        if (onlyL && Ls[li] != onlyL) continue;
+        double us[2] = {0, 0}; uint64_t runs = 0, rd = 0;
+        for (int m = 0; m < 2; m++) {
+            if (only >= 0 && m != only) continue;
+            etr_vkn_merge_test_reset(m, 256);
+            frame_mb(m, BN, Ls[li]);   // (warm)
+            double t = 0;
+            for (int f = 0; f < BF; f++) t += frame_mb((f + m) & 1, BN, Ls[li]);
+            us[m] = t / (BF * (double)BN);
+            if (m) { runs = etr_vkn_merge_stat("runs"); rd = etr_vkn_merge_stat("run_draws"); }
+        }
+        fprintf(stderr, "MBENCH L=%d: %.3f us a draw at MERGE=0, %.3f at MERGE=1 (%+.3f; runs %llu, draws in runs %llu)\n", Ls[li], us[0], us[1], us[1] - us[0],
+                (unsigned long long)runs, (unsigned long long)rd);
+    }
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
 // ---- [1.4 27.11] the vertex streams once per buffer (hle_etr_vkn_vb1.h) on the merge's frame (program M, one stream of stride 16, 7 draws
 // one stride apart, the 7th half a stride off): VB1=0 (the base), 1, 2 with MERGE=0, and VB1=1 with MERGE=1. What every draw reads (its
 // stream offset = the bound offset + vertexOffset x 16) equals the base's in each; stream 0 is bound once a draw at 0 and 2, twice at 1 (the
@@ -1430,6 +1482,7 @@ static void run_gs0(void) {   // DM_VK_NATIVE_TRICULL=0: as fast32
 }
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
+    if (getenv("ETR_MBENCH")) { setvbuf(stderr, NULL, _IONBF, 0); run_mbench(); return g_fails; }   // [mrg3 27.11]
     static char out[1 << 21];
     CHECK(run(run_draw, "run_draw", out, sizeof out) == 0);
     HAS("[vkn] draw (package 2.3): 21 native entries"); HAS("[vkn] old layers off (2.7):");
@@ -1457,6 +1510,8 @@ int main(void) {
     CHECK(run(run_merge, "run_merge", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);   // [3.6б 27.11]
     HAS("[vkn] merge/10s [3.6б] (MERGE=1, device ok)"); HAS("programs since start: merged 1");
     { const char *mb = strstr(out, "MERGEBENCH"); if (mb) { const char *e = strchr(mb, '\n'); printf("%.*s\n", e ? (int)(e - mb) : 200, mb); } }   // [3.6б-2]
+    CHECK(run(run_mbench, "run_mbench", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);   // [mrg3 27.11] the bench (MBENCH lines with ETR_TEST_VERBOSE)
+    for (const char *m = strstr(out, "MBENCH L="); m; m = strstr(m + 1, "MBENCH L=")) { const char *e = strchr(m, 10); printf("%.*s%c", e ? (int)(e - m) : (int)strlen(m), m, 10); }
     CHECK(run(run_vb1, "run_vb1", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); { const char *v = strstr(out, "VB1 binds"); if (v) printf("%.*s\n", (int)strcspn(v, "\n"), v); } { const char *v = strstr(out, "VB1BENCH"); if (v) printf("%.*s\n", (int)strcspn(v, "\n"), v); }   // [1.4 27.11]
     CHECK(run(run_fit_pure, "run_fit_pure", out, sizeof out) == 0);   // [2.13]
     CHECK(run(run_fit, "run_fit", out, sizeof out) == 0); HAS("pool arrays fitted to the heap 1 in 1 programs (DM_VK_NATIVE_POOLFIT=1)"); CHECK(strstr(out, "VAL 0 MK 0") != NULL);

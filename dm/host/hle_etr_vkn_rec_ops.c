@@ -68,7 +68,9 @@ enum { E_BARRIER, E_PROG, E_UBOS, E_UBO, E_SSBO, E_TEX, E_DISP, E_DISPI, E_CLRBU
 static const char *const k_ename[E_N] = {"Barrier", "BindProgram", "BindUniformBuffers", "BindUniformBuffer", "BindStorageBuffer", "BindTexture", "DispatchCompute",
                                          "DispatchComputeIndirect", "ClearBuffer", "CopyBufferToBuffer", "ResetCounter", "ReportCounter", "ReportValue", "SetRenderEnable",
                                          "SetRenderEnableConditional", "WaitEvent", "WaitSync", "SaveZCullData", "RestoreZCullData"};
-static _Atomic uint64_t c_call[E_N], c_norec[E_N], c_fail[E_N];
+#include "../gfx/vkn/vkn_pcnt.h"
+// [mrg3 27.11] c_call: every NVN call of every recording thread counts here - per-thread shards (vkn_pcnt.h)
+VKN_PCNT(c_call, E_N); static _Atomic uint64_t c_norec[E_N], c_fail[E_N];
 static _Atomic uint64_t c_bar_none, c_bar_frag, c_bar_full_disp, c_disp_zero, c_unmapped, c_eof, c_prog_both;
 static _Atomic uint64_t c_split, c_copy_nobuf, c_copy_overlap;   // [2.13] copies / fills over several pieces; copies with a side without a buffer; overlapping regions
 enum { BH = 32 };
@@ -117,7 +119,7 @@ static int ctx_of_nvn(const void *cb) {
 }
 // mode 1: the recorder, its context and the binding table of the current recording (a new command buffer starts an empty table)
 static etr_vkn_rec *rec_of(void *c, int k) {
-    atomic_fetch_add_explicit(&c_call[k], 1, RLX);
+    VKN_PCNT_ADD(c_call, k, 1);
     etr_vkn_rec *r = etr_vkn_rec_cur(c);
     if (!r) atomic_fetch_add_explicit(&c_norec[k], 1, RLX);
     return r;
@@ -267,7 +269,7 @@ static void dispatch(NVNcommandBuffer *c, int k, uint32_t x, uint32_t y, uint32_
     if (etr_vkn_vis_dispatch_end) etr_vkn_vis_dispatch_end(r);
 }
 static void n_dispatch(NVNcommandBuffer *c, int x, int y, int z) {
-    if (x < 0 || y < 0 || z < 0) { atomic_fetch_add_explicit(&c_call[E_DISP], 1, RLX); atomic_fetch_add_explicit(&c_fail[E_DISP], 1, RLX); return; }
+    if (x < 0 || y < 0 || z < 0) { VKN_PCNT_ADD(c_call, E_DISP, 1); atomic_fetch_add_explicit(&c_fail[E_DISP], 1, RLX); return; }
     dispatch(c, E_DISP, (uint32_t)x, (uint32_t)y, (uint32_t)z, 0);
 }
 static void n_dispatch_ind(NVNcommandBuffer *c, NVNbufferAddress a) { dispatch(c, E_DISPI, 0, 0, 0, a); }
@@ -323,13 +325,13 @@ static void n_wait_sync(NVNcommandBuffer *c, const NVNsync *s) {
     etr_vkn_rec_outside_pass_why(r, VKN_RP_WHY_WAIT);   // [4.2] (the census names the end)
     const vkn_dep d = vkn_dep_full(); vkn_cmd_dep(cb, &d);
 }
-static void n_save_zcull(NVNcommandBuffer *c, NVNbufferAddress a, size_t n) { (void)c; (void)a; (void)n; atomic_fetch_add_explicit(&c_call[E_SAVEZ], 1, RLX); }
-static void n_restore_zcull(NVNcommandBuffer *c, NVNbufferAddress a, size_t n) { (void)c; (void)a; (void)n; atomic_fetch_add_explicit(&c_call[E_RESTZ], 1, RLX); }
+static void n_save_zcull(NVNcommandBuffer *c, NVNbufferAddress a, size_t n) { (void)c; (void)a; (void)n; VKN_PCNT_ADD(c_call, E_SAVEZ, 1); }
+static void n_restore_zcull(NVNcommandBuffer *c, NVNbufferAddress a, size_t n) { (void)c; (void)a; (void)n; VKN_PCNT_ADD(c_call, E_RESTZ, 1); }
 
 // ---------------------------------------------------------------- mode 2: verify wrappers (today's HLE function runs first)
 static void *o_[E_N];
 static etr_vkn_ops_ctx *vstate(const void *c, int *ci) { const int i = ctx_of_nvn(c); *ci = i; return i >= 0 ? &g_ctx[i] : NULL; }
-#define VCALL(k) atomic_fetch_add_explicit(&c_call[k], 1, RLX)
+#define VCALL(k) VKN_PCNT_ADD(c_call, k, 1)
 #define VNOCTX(k) atomic_fetch_add_explicit(&c_norec[k], 1, RLX)
 static void v_barrier(NVNcommandBuffer *c, int bits) {
     if (o_[E_BARRIER]) ((void (*)(NVNcommandBuffer *, int))o_[E_BARRIER])(c, bits);
@@ -474,7 +476,7 @@ uint64_t etr_vkn_ops_stat(const char *n);
 uint64_t etr_vkn_ops_stat(const char *n) {
     for (int k = 0; k < E_N; k++) {
         const size_t l = strlen(k_ename[k]);
-        if (!strncmp(n, k_ename[k], l) && n[l] == '.') return !strcmp(n + l, ".calls") ? atomic_load(&c_call[k]) : !strcmp(n + l, ".fails") ? atomic_load(&c_fail[k]) : atomic_load(&c_norec[k]);
+        if (!strncmp(n, k_ename[k], l) && n[l] == '.') return !strcmp(n + l, ".calls") ? VKN_PCNT_GET(c_call, k) : !strcmp(n + l, ".fails") ? atomic_load(&c_fail[k]) : atomic_load(&c_norec[k]);
     }
     static const struct { const char *n; _Atomic uint64_t *c; } t[] = {{"bar_none", &c_bar_none}, {"bar_frag", &c_bar_frag}, {"bar_full_disp", &c_bar_full_disp}, {"disp_zero", &c_disp_zero},
         {"unmapped", &c_unmapped}, {"eof", &c_eof}, {"rec_reuse", &c_rec_reuse}};
@@ -513,12 +515,12 @@ void etr_vkn_ops_census(void) {
     static int selftested;
     if (!selftested && vkn_device() && env_int("DM_VK_NATIVE_CS_SELFTEST", 1)) { selftested = 1; pthread_once(&g_dev_once, dev_init); etr_vkn_comp_selftest(); }
     static uint64_t last;
-    uint64_t sum = 0; for (int k = 0; k < E_N; k++) sum += atomic_load(&c_call[k]);
+    uint64_t sum = 0; for (int k = 0; k < E_N; k++) sum += VKN_PCNT_GET(c_call, k);
     if (sum != last) {
         last = sum;
         char b[1500]; int o = 0; uint64_t fails = 0;
         for (int k = 0; k < E_N && o < (int)sizeof b - 120; k++) {
-            const uint64_t c = atomic_load(&c_call[k]); if (!c) continue;
+            const uint64_t c = VKN_PCNT_GET(c_call, k); if (!c) continue;
             const uint64_t f = atomic_load(&c_fail[k]), nr = atomic_load(&c_norec[k]); fails += f;
             o += snprintf(b + o, sizeof b - (size_t)o, "%s%s %llu", o ? ", " : "", k_ename[k], (unsigned long long)c);
             if (f || nr) o += snprintf(b + o, sizeof b - (size_t)o, " (%s %llu, no %s %llu)", g_mode == VKN_NATIVE ? "dropped" : "would fail", (unsigned long long)f,

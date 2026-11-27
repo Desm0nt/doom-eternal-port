@@ -186,7 +186,7 @@ int etr_vkn_merge_pair2(const etr_vkn_pkt *a, const etr_vkn_mx *ax, const etr_vk
     int why = etr_vkn_merge_alone(b, bx); if (why) return why;
     if (a->pipe != b->pipe || ax->mpipe != bx->mpipe) return ETR_MRG_R_PIPE;
     if (a->pl != b->pl || a->wpl != b->wpl || a->si != b->si || a->hs[0] != b->hs[0] || a->hs[1] != b->hs[1] || ax->mp != bx->mp || ax->cset != bx->cset || ax->cpl != bx->cpl) return ETR_MRG_R_LAYOUT;
-    if (ax->wset != bx->wset || a->ndyn != b->ndyn) { if (sub) *sub = set_sub(ax, bx); return ETR_MRG_R_SET; }
+    if (ax->wset != bx->wset || a->ndyn != b->ndyn) { if (sub && !ax->shno && !bx->shno) *sub = set_sub(ax, bx); return ETR_MRG_R_SET; }
     if (a->wset != b->wset) return ETR_MRG_R_WSET;
     if (memcmp(&a->dv, &b->dv, sizeof a->dv)) return ETR_MRG_R_DYNSTATE;
     if (a->ib != b->ib || a->itype != b->itype) return ETR_MRG_R_IB;
@@ -250,25 +250,35 @@ int etr_vkn_merge_check(const etr_vkn_pkt *a, const etr_vkn_mx *ax, const etr_vk
 // ---------------------------------------------------------------- statistics
 enum { S_OFFERED, S_TAKEN, S_RUNS, S_RUN_DRAWS, S_SINGLE, S_LONGEST, S_CHECKS, S_CHECK_BAD, S_BREQ, S_BUILT, S_BFAIL, S_RQFULL, S_NORING, S_EMITFAIL, S_LOST, S_N };
 static const char *const k_sname[S_N] = {"offered", "taken", "runs", "run_draws", "single", "longest", "checks", "check_bad", "breq", "built", "bfail", "rqfull", "noring", "emitfail", "lost"};
-static _Atomic uint64_t g_s[S_N], g_cs[CTX_N][S_N], g_why[CTX_N][ETR_MRG_R_N], g_sub[CTX_N][ETR_MRG_S_N], g_skip[CTX_N][ETR_MRG_K_N];
+// [mrg3 27.11] every draw's counters live in its context's own lines (one writer: a context records on one thread at a time) and are
+// added without a read-modify-write; the totals are summed at the census. A shared _Atomic total moved its cache line between the three
+// recording threads at every draw (2 of the 4 adds a draw were on such lines). g_s keeps the worker's counters (builds) only.
+typedef struct { _Atomic uint64_t s[S_N], why[ETR_MRG_R_N], sub[ETR_MRG_S_N], skip[ETR_MRG_K_N]; } __attribute__((aligned(64))) cstat;
+static _Atomic uint64_t g_s[S_N]; static cstat g_c[CTX_N];
+static inline void cinc(_Atomic uint64_t *p, uint64_t v) { atomic_store_explicit(p, atomic_load_explicit(p, RLX) + v, RLX); }
+static uint64_t tot(int k) {   // a counter over the contexts (+ the worker's); S_LONGEST: the longest
+    uint64_t v = atomic_load_explicit(&g_s[k], RLX);
+    for (int c = 0; c < CTX_N; c++) { const uint64_t x = atomic_load_explicit(&g_c[c].s[k], RLX); if (k == S_LONGEST) { if (x > v) v = x; } else v += x; }
+    return v;
+}
 static const char *const k_sub[ETR_MRG_S_N] = {"-", "window: the block has no window (no room after it)", "window: below the first draw's block", "window: past the window",
                                               "window: not a 16-byte step", "set: textures", "set: uniform blocks", "set: storage blocks", "set: other bindings",
                                               "dynamic offset: a uniform block", "dynamic offset: a storage block"};
-static const char *const k_skip[ETR_MRG_K_N] = {"under a condition", "other visibility work", "program not merged", "indirect", "geometry stage back", "taken by the sort"};
-void etr_vkn_merge_note_skip(int ctx, int why) { if (ctx >= 0 && ctx < CTX_N && why >= 0 && why < ETR_MRG_K_N) atomic_fetch_add_explicit(&g_skip[ctx][why], 1, RLX); }
+static const char *const k_skip[ETR_MRG_K_N] = {"under a condition", "other visibility work", "program not merged", "indirect", "geometry stage back", "taken by the sort", "lone program [mrg3]"};
+void etr_vkn_merge_note_skip(int ctx, int why) { if (ctx >= 0 && ctx < CTX_N && why >= 0 && why < ETR_MRG_K_N) cinc(&g_c[ctx].skip[why], 1); }
 #define SADD(k, v) atomic_fetch_add_explicit(&g_s[k], (uint64_t)(v), RLX)
-#define CADD(c, k, v) atomic_fetch_add_explicit(&g_cs[c][k], (uint64_t)(v), RLX)
+#define CADD(c, k, v) cinc(&g_c[c].s[k], (uint64_t)(v))
 uint64_t etr_vkn_merge_stat(const char *n) {
-    for (int k = 0; k < S_N; k++) if (!strcmp(n, k_sname[k])) return atomic_load(&g_s[k]);
-    if (!strncmp(n, "sub:", 4)) { const int w = atoi(n + 4); uint64_t s = 0; if (w >= 0 && w < ETR_MRG_S_N) for (int c = 0; c < CTX_N; c++) s += atomic_load(&g_sub[c][w]); return s; }
-    if (!strncmp(n, "skip:", 5)) { const int w = atoi(n + 5); uint64_t s = 0; if (w >= 0 && w < ETR_MRG_K_N) for (int c = 0; c < CTX_N; c++) s += atomic_load(&g_skip[c][w]); return s; }
-    if (!strncmp(n, "why:", 4)) { const int w = atoi(n + 4); uint64_t s = 0; if (w >= 0 && w < ETR_MRG_R_N) for (int c = 0; c < CTX_N; c++) s += atomic_load(&g_why[c][w]); return s; }
+    for (int k = 0; k < S_N; k++) if (!strcmp(n, k_sname[k])) return tot(k);
+    if (!strncmp(n, "sub:", 4)) { const int w = atoi(n + 4); uint64_t s = 0; if (w >= 0 && w < ETR_MRG_S_N) for (int c = 0; c < CTX_N; c++) s += atomic_load(&g_c[c].sub[w]); return s; }
+    if (!strncmp(n, "skip:", 5)) { const int w = atoi(n + 5); uint64_t s = 0; if (w >= 0 && w < ETR_MRG_K_N) for (int c = 0; c < CTX_N; c++) s += atomic_load(&g_c[c].skip[w]); return s; }
+    if (!strncmp(n, "why:", 4)) { const int w = atoi(n + 4); uint64_t s = 0; if (w >= 0 && w < ETR_MRG_R_N) for (int c = 0; c < CTX_N; c++) s += atomic_load(&g_c[c].why[w]); return s; }
     return 0;
 }
 
 // ---------------------------------------------------------------- the runs
 typedef struct { etr_vkn_pkt p; etr_vkn_mx x; int32_t vo; } mdraw;
-typedef struct { VkCommandBuffer cb; mdraw *d; uint32_t n, cap; } mrun;
+typedef struct { VkCommandBuffer cb; mdraw *d; uint32_t n, cap; } __attribute__((aligned(64))) mrun;   // [mrg3] (a line of its own: r->n moves every draw)
 static mrun g_r[CTX_N];
 int etr_vkn_merge_held(int ctx) { return ctx >= 0 && ctx < CTX_N ? (int)g_r[ctx].n : 0; }
 static void one_by_one(int ctx, mrun *r, uint32_t n) {
@@ -284,21 +294,22 @@ static void one_by_one(int ctx, mrun *r, uint32_t n) {
     }
     if (etr_vkn_draw_emit_end) etr_vkn_draw_emit_end(ctx);
 }
+void etr_vkn_draw_mfate(int ctx, const etr_vkn_mprog *mp, uint32_t n) __attribute__((weak));
 static void flush_run(int ctx, mrun *r) {
     const uint32_t n = r->n; if (!n) return;
     r->n = 0;
-    if (n == 1) { one_by_one(ctx, r, 1); SADD(S_SINGLE, 1); CADD(ctx, S_SINGLE, 1); return; }
+    if (etr_vkn_draw_mfate) etr_vkn_draw_mfate(ctx, r->d[0].x.mp, n);   // [mrg3 27.11] lone programs
+    if (n == 1) { one_by_one(ctx, r, 1); CADD(ctx, S_SINGLE, 1); return; }
     const etr_vkn_mprog *mp = r->d[0].x.mp; const uint32_t rw = 4u * mp->nvec;
-    SADD(S_RUNS, 1); SADD(S_RUN_DRAWS, n); CADD(ctx, S_RUNS, 1); CADD(ctx, S_RUN_DRAWS, n);
-    for (uint64_t m = atomic_load(&g_s[S_LONGEST]); n > m && !atomic_compare_exchange_weak(&g_s[S_LONGEST], &m, n);) {}
-    for (uint64_t m = atomic_load(&g_cs[ctx][S_LONGEST]); n > m && !atomic_compare_exchange_weak(&g_cs[ctx][S_LONGEST], &m, n);) {}
+    CADD(ctx, S_RUNS, 1); CADD(ctx, S_RUN_DRAWS, n);
+    if (n > atomic_load_explicit(&g_c[ctx].s[S_LONGEST], RLX)) atomic_store_explicit(&g_c[ctx].s[S_LONGEST], n, RLX);
     if (g_req == 2) {   // verify: the records and commands made and decoded back, the draws recorded one by one
         uint32_t rec[4 * ETR_MRG_VECS], cmd[5]; int bad = 0;
         for (uint32_t j = 0; j < n; j++) {
             etr_vkn_merge_record(&r->d[0].p, &r->d[j].p, &r->d[j].x, r->d[j].vo, j, rec, cmd);
             if (etr_vkn_merge_check(&r->d[0].p, &r->d[0].x, &r->d[j].p, &r->d[j].x, rec, cmd, j)) bad = 1;
         }
-        SADD(S_CHECKS, 1); CADD(ctx, S_CHECKS, 1); if (bad) { SADD(S_CHECK_BAD, 1); CADD(ctx, S_CHECK_BAD, 1); }
+        CADD(ctx, S_CHECKS, 1); if (bad) { CADD(ctx, S_CHECK_BAD, 1); }
         one_by_one(ctx, r, n);
         return;
     }
@@ -311,7 +322,7 @@ static void flush_run(int ctx, mrun *r) {
     if (fm && etr_vkn_draw_emit_run && !etr_vkn_vis_fold_take(ctx, n, &cbuf, &coff, &fw, &fi)) { folded = 1; cc = fw; }
     if (ncw) fold_note(folded ? MRG_F_RUN : MRG_F_RUNNO, 1);
     if (!etr_vkn_draw_ring || !etr_vkn_draw_emit_run || (!folded && etr_vkn_draw_ring(ctx, 20ull * n, &cbuf, &coff, &cc)) || etr_vkn_draw_ring(ctx, 4ull * rw * n, &rbuf, &roff, &rc)) {
-        SADD(S_NORING, 1); one_by_one(ctx, r, n); return;   // (records taken stay {0}: no entry names them, nothing reads them)
+        CADD(ctx, S_NORING, 1); one_by_one(ctx, r, n); return;   // (records taken stay {0}: no entry names them, nothing reads them)
     }
     uint32_t *cmd = cc, *rec = rc;
     // [1.4 27.11] the streams once per buffer: every command (and the VertexIndex record word) carries V0 + k - never below the binding
@@ -331,23 +342,23 @@ static void flush_run(int ctx, mrun *r) {
     }
     const int er = etr_vkn_draw_emit_run2 ? etr_vkn_draw_emit_run2(ctx, r->cb, &r->d[0].p, &r->d[0].x, n, cbuf, coff, rbuf, roff, kmin, kmax, fold ? v0 : -1)
                                           : etr_vkn_draw_emit_run(ctx, r->cb, &r->d[0].p, &r->d[0].x, n, cbuf, coff, rbuf, roff);
-    if (er) { SADD(S_EMITFAIL, 1); one_by_one(ctx, r, n); return; }
+    if (er) { CADD(ctx, S_EMITFAIL, 1); one_by_one(ctx, r, n); return; }
     if (etr_vkn_draw_emit_end) etr_vkn_draw_emit_end(ctx);
 }
 void etr_vkn_merge_flush(int ctx) { if (ctx >= 0 && ctx < CTX_N && g_r[ctx].n) flush_run(ctx, &g_r[ctx]); }
 int etr_vkn_merge_take(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr_vkn_mx *x) {
     if (!etr_vkn_merge_mode() || ctx < 0 || ctx >= CTX_N || !cb || !p || !x) return 0;
     mrun *r = &g_r[ctx];
-    SADD(S_OFFERED, 1); CADD(ctx, S_OFFERED, 1);
-    if (r->n && r->cb != cb) { SADD(S_LOST, r->n); r->n = 0; }   // (a run of a recording that never ended: its pass ended through the hook)
+    CADD(ctx, S_OFFERED, 1);
+    if (r->n && r->cb != cb) { CADD(ctx, S_LOST, r->n); r->n = 0; }   // (a run of a recording that never ended: its pass ended through the hook)
     const int why = etr_vkn_merge_alone(p, x);
-    if (why) { atomic_fetch_add_explicit(&g_why[ctx][why], 1, RLX); return 0; }
+    if (why) { cinc(&g_c[ctx].why[why], 1); return 0; }
     if (r->n) {
         int32_t vo = 0; int sub = 0; int w2 = etr_vkn_merge_pair2(&r->d[0].p, &r->d[0].x, p, x, &vo, &sub);
         if (!w2 && r->n >= (uint32_t)g_max) w2 = ETR_MRG_R_FULL;
-        if (!w2) { mdraw *m = &r->d[r->n++]; m->p = *p; m->x = *x; m->vo = vo; SADD(S_TAKEN, 1); CADD(ctx, S_TAKEN, 1); return 1; }
-        atomic_fetch_add_explicit(&g_why[ctx][w2], 1, RLX);
-        if (sub > 0 && sub < ETR_MRG_S_N) atomic_fetch_add_explicit(&g_sub[ctx][sub], 1, RLX);
+        if (!w2) { mdraw *m = &r->d[r->n++]; m->p = *p; m->x = *x; m->vo = vo; CADD(ctx, S_TAKEN, 1); return 1; }
+        cinc(&g_c[ctx].why[w2], 1);
+        if (sub > 0 && sub < ETR_MRG_S_N) cinc(&g_c[ctx].sub[sub], 1);
         flush_run(ctx, r);
     }
     if (!r->cap) {
@@ -356,7 +367,7 @@ int etr_vkn_merge_take(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const 
         r->d = d; r->cap = cap;
     }
     r->cb = cb; r->d[0].p = *p; r->d[0].x = *x; r->d[0].vo = 0; r->n = 1;
-    SADD(S_TAKEN, 1); CADD(ctx, S_TAKEN, 1);
+    CADD(ctx, S_TAKEN, 1);
     return 1;
 }
 
@@ -432,7 +443,7 @@ void etr_vkn_merge_census(void) {
     if (!g_inst || !g_req) return;
     static uint64_t last[S_N], clast[CTX_N][S_N], wlast[CTX_N][ETR_MRG_R_N], slast[CTX_N][ETR_MRG_S_N], klast[CTX_N][ETR_MRG_K_N], pf;
     uint64_t d[S_N], sum = 0;
-    for (int k = 0; k < S_N; k++) { const uint64_t v = atomic_load(&g_s[k]); d[k] = v - last[k]; if (k != S_LONGEST) sum += d[k]; last[k] = v; }
+    for (int k = 0; k < S_N; k++) { const uint64_t v = tot(k); d[k] = v - last[k]; if (k != S_LONGEST) sum += d[k]; last[k] = v; }
     const uint64_t f = etr_vkn_frame_presents ? etr_vkn_frame_presents() : 0, df = f > pf ? f - pf : 0; pf = f;
     const double fr = df ? (double)df : 1.0;
     if (!sum) return;
@@ -442,36 +453,39 @@ void etr_vkn_merge_census(void) {
         "failed %llu, table full %llu; ring failures %llu, record failures %llu, lost with an unended recording %llu; [=2] runs checked %llu, MISMATCHES %llu; programs since start: %s; "
         "[3.6б-2] merged programs with bindless textures %llu (%llu textures), with the condition %llu, merged without the textures %llu / without both %llu",
         d[S_CHECK_BAD] || d[S_BFAIL] ? RED : "", g_req, atomic_load(&g_dev) > 0 ? "ok" : "lacks multi-draw", (double)d[S_TAKEN] / fr, (double)d[S_RUNS] / fr, (double)d[S_RUN_DRAWS] / fr,
-        (unsigned long long)atomic_load(&g_s[S_LONGEST]), (double)d[S_SINGLE] / fr, (unsigned long long)d[S_BREQ], (unsigned long long)d[S_BUILT], (unsigned long long)d[S_BFAIL],
+        (unsigned long long)tot(S_LONGEST), (double)d[S_SINGLE] / fr, (unsigned long long)d[S_BREQ], (unsigned long long)d[S_BUILT], (unsigned long long)d[S_BFAIL],
         (unsigned long long)d[S_RQFULL], (unsigned long long)d[S_NORING], (unsigned long long)d[S_EMITFAIL], (unsigned long long)d[S_LOST], (unsigned long long)d[S_CHECKS], (unsigned long long)d[S_CHECK_BAD], pw,
         (unsigned long long)atomic_load(&g_pf_tex), (unsigned long long)atomic_load(&g_pf_texn), (unsigned long long)atomic_load(&g_pf_cond), (unsigned long long)atomic_load(&g_pf_fell1),
         (unsigned long long)atomic_load(&g_pf_fell2));
     for (int c = 0; c < CTX_N; c++) {
         uint64_t x[S_N], w[ETR_MRG_R_N], nw = 0;
-        for (int k = 0; k < S_N; k++) { const uint64_t v = atomic_load(&g_cs[c][k]); x[k] = v - clast[c][k]; clast[c][k] = v; }
-        for (int k = 0; k < ETR_MRG_R_N; k++) { const uint64_t v = atomic_load(&g_why[c][k]); w[k] = v - wlast[c][k]; wlast[c][k] = v; nw += w[k]; }
+        for (int k = 0; k < S_N; k++) { const uint64_t v = atomic_load(&g_c[c].s[k]); x[k] = v - clast[c][k]; clast[c][k] = v; }
+        for (int k = 0; k < ETR_MRG_R_N; k++) { const uint64_t v = atomic_load(&g_c[c].why[k]); w[k] = v - wlast[c][k]; wlast[c][k] = v; nw += w[k]; }
         uint64_t sb[ETR_MRG_S_N], kb[ETR_MRG_K_N], nk = 0, ns = 0;
-        for (int k = 0; k < ETR_MRG_S_N; k++) { const uint64_t v = atomic_load(&g_sub[c][k]); sb[k] = v - slast[c][k]; slast[c][k] = v; ns += sb[k]; }
-        for (int k = 0; k < ETR_MRG_K_N; k++) { const uint64_t v = atomic_load(&g_skip[c][k]); kb[k] = v - klast[c][k]; klast[c][k] = v; nk += kb[k]; }
+        for (int k = 0; k < ETR_MRG_S_N; k++) { const uint64_t v = atomic_load(&g_c[c].sub[k]); sb[k] = v - slast[c][k]; slast[c][k] = v; ns += sb[k]; }
+        for (int k = 0; k < ETR_MRG_K_N; k++) { const uint64_t v = atomic_load(&g_c[c].skip[k]); kb[k] = v - klast[c][k]; klast[c][k] = v; nk += kb[k]; }
         if (x[S_OFFERED] < 50 && nk < 50) continue;
         const double D = x[S_OFFERED] ? (double)x[S_OFFERED] : 1.0, cmds = (double)(x[S_OFFERED] - x[S_RUN_DRAWS] + x[S_RUNS]);
         char why[900]; int at = 0; why[0] = 0;
         for (int k = 1; k < ETR_MRG_R_N && at < (int)sizeof why - 80; k++) { if (w[k]) at += snprintf(why + at, sizeof why - (size_t)at, "%s%s %.1f %%", at ? ", " : "", k_rwhy[k], 100.0 * (double)w[k] / D); }
         char sw[700]; int sa = 0; sw[0] = 0;   // [3.6б-2] the finer reasons (of the offered draws), the draws never offered (a frame)
-        for (int k = 1; k < ETR_MRG_S_N && sa < (int)sizeof sw - 90; k++) { if (sb[k]) sa += snprintf(sw + sa, sizeof sw - (size_t)sa, "%s%s %.1f %%", sa ? ", " : "", k_sub[k], 100.0 * (double)sb[k] / D); }
+        for (int k = 1; k < ETR_MRG_S_N && sa < (int)sizeof sw - 90; k++) {   // [mrg3 27.11] the "set" kinds: of 1 draw in 8 (x 8 here)
+            const double sk = k >= ETR_MRG_S_SET_TEX && k <= ETR_MRG_S_SET_OTHER ? 8.0 : 1.0;
+            if (sb[k]) sa += snprintf(sw + sa, sizeof sw - (size_t)sa, "%s%s %.1f %%", sa ? ", " : "", k_sub[k], 100.0 * sk * (double)sb[k] / D);
+        }
         char kw[500]; int ka = 0; kw[0] = 0;
         for (int k = 0; k < ETR_MRG_K_N && ka < (int)sizeof kw - 60; k++) { if (kb[k]) ka += snprintf(kw + ka, sizeof kw - (size_t)ka, "%s%s %.1f", ka ? ", " : "", k_skip[k], (double)kb[k] / fr); }
         LOG("[vkn] merge/10s [3.6б] %s: draws offered %.1f a frame, in runs of 2+ %.1f (%.1f runs, %.2f draws a run, longest %llu) -> draw commands %.1f instead of %.1f (-%.1f %%); "
             "why a draw ended a run / was not held: %s; finer [3.6б-2]: %s; not offered (a frame): %s",
-            c < ETR_CTX_GAME ? k_ctx[c] : etr_ctx_name ? etr_ctx_name(c) : "chunk", (double)x[S_OFFERED] / fr, (double)x[S_RUN_DRAWS] / fr, (double)x[S_RUNS] / fr, x[S_RUNS] ? (double)x[S_RUN_DRAWS] / (double)x[S_RUNS] : 0.0, (unsigned long long)atomic_load(&g_cs[c][S_LONGEST]),
+            c < ETR_CTX_GAME ? k_ctx[c] : etr_ctx_name ? etr_ctx_name(c) : "chunk", (double)x[S_OFFERED] / fr, (double)x[S_RUN_DRAWS] / fr, (double)x[S_RUNS] / fr, x[S_RUNS] ? (double)x[S_RUN_DRAWS] / (double)x[S_RUNS] : 0.0, (unsigned long long)atomic_load(&g_c[c].s[S_LONGEST]),
             cmds / fr, (double)x[S_OFFERED] / fr, x[S_OFFERED] ? 100.0 * (D - cmds) / D : 0.0, nw ? why : "-", ns ? sw : "-", nk ? kw : "-");
     }
 }
 void etr_vkn_merge_test_reset(int mode, int max_run) {
     for (int c = 0; c < CTX_N; c++) {
-        g_r[c].n = 0; for (int k = 0; k < S_N; k++) atomic_store(&g_cs[c][k], 0); for (int k = 0; k < ETR_MRG_R_N; k++) atomic_store(&g_why[c][k], 0);
-        for (int k = 0; k < ETR_MRG_S_N; k++) { atomic_store(&g_sub[c][k], 0); }
-        for (int k = 0; k < ETR_MRG_K_N; k++) { atomic_store(&g_skip[c][k], 0); }
+        g_r[c].n = 0; for (int k = 0; k < S_N; k++) atomic_store(&g_c[c].s[k], 0); for (int k = 0; k < ETR_MRG_R_N; k++) atomic_store(&g_c[c].why[k], 0);
+        for (int k = 0; k < ETR_MRG_S_N; k++) { atomic_store(&g_c[c].sub[k], 0); }
+        for (int k = 0; k < ETR_MRG_K_N; k++) { atomic_store(&g_c[c].skip[k], 0); }
     }
     for (int k = 0; k < S_N; k++) atomic_store(&g_s[k], 0);
     g_req = mode; g_max = max_run > 1 ? max_run : 256; g_inst = 1; g_sync = 1; g_tex = 1; g_cond = 1; atomic_store(&g_dev, mode ? 1 : 0); atomic_store(&g_max_locs, 32);
