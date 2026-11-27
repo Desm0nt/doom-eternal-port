@@ -80,7 +80,13 @@ void nvn_bigstack_entry(void);
 void *nvn_real_big[NVN_NFUNC];
 static __thread uint8_t *t_big;
 #define NVN_BIGSTACK (1u << 20)
+// [1.1 27.11] DM_VK_NATIVE_DIRECT=1 (host/hle_etr_vkn_direct.c): a guest thread runs on its own host stack (its pthread stack, the game's
+// stack + 1 MiB) and registers it here: sp on it = "on the host stack already" (the wrappers left run in place, no mmap).
+static __thread uintptr_t t_own_lo, t_own_hi;
+void nvn_bigstack_adopt(uintptr_t lo, uintptr_t hi) { t_own_lo = lo; t_own_hi = hi; }
+int nvn_bigstack_on(uintptr_t sp) { return (t_own_hi && sp > t_own_lo && sp <= t_own_hi) || (t_big && sp >= (uintptr_t)t_big && sp <= (uintptr_t)t_big + NVN_BIGSTACK); }
 void *nvn_bigstack_top(uintptr_t sp) {   // the top of this thread's 1 MiB host stack, or NULL when sp already runs on it
+    if (t_own_hi && sp > t_own_lo && sp <= t_own_hi) return NULL;   // [1.1] (sp 0, the self-test's "make one", never matches)
     if (!t_big) {
         uint8_t *m = mmap(NULL, NVN_BIGSTACK + 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         if (m == MAP_FAILED) die("NVN big stack mmap");
@@ -216,16 +222,22 @@ static void **nvn_impl_slot(unsigned i) {
     return p;
 }
 #endif
+#ifdef DM_GAME_ETERNAL
+int etr_vkn_direct_calls(void) __attribute__((weak));   // [1.1 27.11] host/hle_etr_vkn_direct.c
+void *etr_vkn_direct_entry(unsigned i, const char *name, void **impl) __attribute__((weak));
+#endif
 static void *nvn_lookup(const char *name) {
     nvn_init_slots();
 #ifdef DM_GAME_ETERNAL
+    const int direct = etr_vkn_direct_calls && etr_vkn_direct_calls();   // [1.1] DM_VK_NATIVE_DIRECT=1 at DM_VK_NATIVE=1 (decided at boot)
     { static int traced; if (!traced) { traced = 1;
     // [ETERNAL] DM_NVN_TRACE=1: implemented functions get the trace wrapper; the last calls are printed on a crash (dm_nvn_trace_dump)
     if (getenv("DM_NVN_TRACE") && !getenv("DM_NVN_PROF"))
         for (unsigned i = 0; i < NVN_NFUNC; i++)
             if (nvn_slot[i].fn != (void *)nvn_unimpl_entry) { nvn_real[i] = nvn_slot[i].fn; nvn_slot[i].fn = (void *)nvn_trace_entry; }
     // big host stack for every implemented NVN call (DM_NVN_BIGSTACK=0 turns it off)
-    { const char *e = getenv("DM_NVN_BIGSTACK"); if (!(e && *e == '0'))
+    // [1.1] not with DM_VK_NATIVE_DIRECT=1: every guest thread runs on its own host stack already, the game gets our functions
+    { const char *e = getenv("DM_NVN_BIGSTACK"); if (!(e && *e == '0') && !direct)
         for (unsigned i = 0; i < NVN_NFUNC; i++)
             if (nvn_slot[i].fn != (void *)nvn_unimpl_entry) { nvn_real_big[i] = nvn_slot[i].fn; nvn_slot[i].fn = (void *)nvn_bigstack_entry; } }
     } }
@@ -236,7 +248,11 @@ static void *nvn_lookup(const char *name) {
     for (unsigned i = 0; i < NVN_NFUNC; i++)
         if (!strcmp(nvn_names[i], name)) {
 #ifdef DM_GAME_ETERNAL
-            if (etr_vkn_mode()) { void **p = nvn_impl_slot(i); etr_vkn_nvn_resolved(i, name, p, *p != (void *)nvn_unimpl_entry); }   // route B (DM_VK_NATIVE != 0 only)
+            if (etr_vkn_mode()) { void **p = nvn_impl_slot(i); etr_vkn_nvn_resolved(i, name, p, *p != (void *)nvn_unimpl_entry);   // route B (DM_VK_NATIVE != 0 only)
+                // [1.1] the game's table cell gets the function itself (a native entry of route B, as its slot holds it now); never an
+                // entry that needs the thunk's x16 (red stub, timing / trace / big-stack wrappers)
+                if (direct && etr_vkn_direct_entry && *p != (void *)nvn_unimpl_entry && *p != (void *)nvn_prof_entry && *p != (void *)nvn_trace_entry
+                    && *p != (void *)nvn_bigstack_entry) { void *d = etr_vkn_direct_entry(i, name, p); if (d) return d; } }
 #endif
             return nvn_thunk[i];
         }
