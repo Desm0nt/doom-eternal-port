@@ -1928,6 +1928,15 @@ static int draw_set_fast(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int
     *setp = set; *ndynp = ndyn;
     return 0;
 }
+// [ghost2 27.11] DM_VK_NATIVE_FBBREAK (vkn_rpass.c vkn_rp_feedback): before the draw, every image its program reads that is a target of
+// the current set - the pass ends first when it already wrote that target (the old path's prepare_read). Needs the draw's memo (the
+// DRAWFAST path, the default); a draw without one is counted (c_fb_nomemo).
+static _Atomic uint64_t g_fb_nomemo;
+static void fb_break(dctx *c, etr_vkn_rec *r, const gprog *g, const memo *m) {
+    vkn_rp_rec *rp = etr_vkn_rec_rp(r); if (!rp) return;
+    (void)c;
+    for (int k = 0; k < g->nb; k++) { const vkn_img *im = m->ri[k].im; if (im && m->ri[k].tex && vkn_rp_feedback(rp, im)) break; }
+}
 // [3.14 26.11] The census of feedback loops (plan, the peanuts comparison: B-05 "draw and read your own attachment"; route B had no count of
 // it): a draw whose program reads, as a texture or storage image, a target of the pass it draws into. Counted by kind; the first four named.
 // Nothing changes for the draw (Vulkan calls it undefined unless the read and the write never touch the same texels).
@@ -2451,6 +2460,9 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
         etr_vkn_ncull_flush(i, cb, ETR_NC_W_INDIRECT);
     }
     if (i == 12 && etr_vkn_rtdump_on && etr_vkn_rtdump_on()) etr_vkn_rtdump_snapshot(r, i);   // [ghost 27.11] DM_VK_NATIVE_DRAWDUMP_RT: the pictures (outside a pass), once a dumped frame
+    if (vkn_rp_fbbreak()) {   // [ghost2 27.11] DM_VK_NATIVE_FBBREAK: a read of a target its pass already wrote ends the pass first
+        if (g_fast && c->last_m && c->last_m->g == g && c->last_m->ok) fb_break(c, r, g, c->last_m); else atomic_fetch_add_explicit(&g_fb_nomemo, 1, RLX);
+    }
     c->opening = g;   // (a lazy begin names the pass by this draw's fragment key: etr_vkn_draw_pass_key)
     // [4.2 27.11] what this draw can touch (the pass plan's render area is proven by it, vkn_rpass.h): its scissor (the scissor the
     // draw is emitted with: inside the target, so inside the area too); DM_VK_NATIVE_PLAN_VP=1 also cuts it by the viewport for triangle
@@ -2482,6 +2494,10 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     if (no_pass) { drop(DR_PASS); return; }
     const vkn_rp_info *pi = etr_vkn_rec_pass(r);
     if (!pi) { drop(DR_PASS); return; }
+    {   // [ghost2 27.11] the depth / stencil this draw writes (the state word at ctx+0x128, as hle_etr_vkn_state.c reads it): the pass wrote its depth
+        uint64_t sw; memcpy(&sw, ctx + 0x128, 8); vkn_pso_nvn sn; vkn_pso_decode(sw, &sn);
+        if ((sn.depth_test && sn.depth_write) || sn.stencil_test) vkn_rp_note_depth_write(etr_vkn_rec_rp(r));
+    }
     if (g_fast && c->last_m && c->last_m->g == g && c->last_m->ok) fb_census(c, r, g, c->last_m, i);   // [3.14]
     vkn_mprof_mark((uint32_t)i, VKN_MP_D_PASS);
     if (!(ever & 1) || !(vp[2] > 0) || vp[3] == 0) { etr_vkn_state_viewport(i, 0, 0, (float)pi->w, (float)pi->h); KA(c, c_vp_default, 1); }
