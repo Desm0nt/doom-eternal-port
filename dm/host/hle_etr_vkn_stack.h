@@ -19,6 +19,17 @@ uint64_t etr_vkn_caller(void);
 // Calls so far: [0] switched onto the host stack, [1] already on it (nested), [2] etr_vkn_on_stack calls ([1.1] the boot self-test's own
 // calls are not counted).
 void etr_vkn_stack_stats(uint64_t out[3]);
+// [1.1b 27.11] the sources of the switches so far (hook, the game's call site, thread; at most 8): text for the census, its length
+#include <stddef.h>
+int etr_vkn_stack_sources(char *b, size_t cap);
+// [1.1b 27.11] a hook the game calls directly (DM_VK_NATIVE_DIRECT=1, no stub): ETR_VKN_CALLER_SCOPE() first in it makes
+// etr_vkn_caller() the game's call site (its own return address) for its duration; through a stub it leaves the veneer's value.
+// etr_vkn_stack_off_host: such hooks entered on a stack that is not the thread's host stack (must stay 0).
+uint64_t etr_vkn_caller_enter(uint64_t ra);
+void etr_vkn_caller_leave(uint64_t *prev);
+uint64_t etr_vkn_stack_off_host(void);
+#define ETR_VKN_CALLER_SCOPE() uint64_t etr_caller_prev_ __attribute__((cleanup(etr_vkn_caller_leave))) = \
+    etr_vkn_caller_enter((uint64_t)(uintptr_t)__builtin_return_address(0))
 // Mode 2 boot: one call through the stub onto the host stack and one nested call; 0 = both ran where they must (one log line).
 int etr_vkn_stack_selftest(void);
 #endif
