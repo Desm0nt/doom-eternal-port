@@ -43,6 +43,7 @@
 #include <linux/futex.h>
 #include "dm_uctx.h"
 #endif
+#include "hle_thread_name.h"   // [0.5 27.11] the host name of a guest thread
 
 #define R_TIMEOUT     0xEA01u   // 内核模块 1，描述 117 | Kernel module 1, description 117
 #define R_CANCELLED   0xEC01u   // 118
@@ -101,6 +102,7 @@ typedef struct thr {
     const uint32_t *whs; int whn;   // WaitSynchronization's handle array while waiting there: a signal wakes only waiters holding the object
     uint64_t nyield, nbackoff, yrun_svc, yrun_t0, yrun_sig, yrun_sig2;   // yields, back-off sleeps, current run of yields (thr_yield)
     uint64_t nspin, srun_svc, srun_t0, spin_ret;   // spin-wait passes and the current spin wait (dm_spin_wait)
+    char comm[16];             // [0.5 27.11] the host name it got (thr_self_name; the owning thread alone writes it)
 } thr_t;
 static thr_t *g_all;
 
@@ -885,6 +887,7 @@ int etr_vkn_direct_adopt_self(uint64_t guest, int main_thread) __attribute__((we
 uint64_t dm_svc_stack_size(uint64_t top) __attribute__((weak));   // hle_svc.c
 static int direct_threads(void) { return etr_vkn_direct_threads && etr_vkn_direct_stack_size && etr_vkn_direct_adopt_self && etr_vkn_direct_threads(); }
 #endif
+static void thr_self_name(thr_t *t, int note);   // [0.5 27.11]
 static void *thread_main(void *p) {
     thr_t *t = p;
     pthread_setspecific(g_keythr, t);
@@ -904,6 +907,7 @@ static void *thread_main(void *p) {
     core_request(t);
 #endif
     G_UNLOCK();
+    thr_self_name(t, 1);   // [0.5 27.11] (nn::os names a thread between CreateThread and StartThread: the name is there now)
 #if defined(DM_GAME_ETERNAL) && defined(__aarch64__)
     if (t->own_stack) {   // [1.1 27.11] the guest runs on this pthread stack, below this frame (thread_main never returns); the game's stack stays unused
         etr_vkn_direct_adopt_self(t->own_stack == ~0ull ? 0 : t->own_stack, 0);
@@ -1027,9 +1031,34 @@ void dm_guest_clock_advanced(void) {
 static const char *thr_name(thr_t *t, char *nb, size_t n) {   // SDK ThreadType+0x1a0 = 名字指针 | SDK ThreadType+0x1a0 = name pointer
     if (!t->arg) return t->handle == 0x1001 ? "主线程" : "?";
     uint64_t np = 0; vm_size_t got = 0;
-    if (vm_read_overwrite(mach_task_self(), t->arg + THR_NAME_OFF, 8, (vm_address_t)&np, &got) || !np ||
-        vm_read_overwrite(mach_task_self(), np, n - 1, (vm_address_t)nb, &got)) return "?";
-    nb[got] = 0; return nb;
+    if (vm_read_overwrite(mach_task_self(), t->arg + THR_NAME_OFF, 8, (vm_address_t)&np, &got) || !np) return "?";
+    // [0.5 27.11] page by page: a name near the end of its mapping used to fail whole (the read wanted all n - 1 bytes)
+    size_t have = 0;
+    while (have < n - 1) {
+        size_t want = n - 1 - have; const uint64_t at = np + have, pe = (at | 4095) + 1;
+        if (want > pe - at) want = (size_t)(pe - at);
+        if (vm_read_overwrite(mach_task_self(), at, want, (vm_address_t)(nb + have), &got)) break;
+        const int end = memchr(nb + have, 0, want) != NULL;
+        have += want;
+        if (end) break;
+    }
+    if (!have) return "?";
+    nb[have] = 0; return nb;
+}
+// [0.5 27.11] the calling thread's host name after its guest name (hle_thread_name.h). Only the thread itself renames itself (no /proc
+// write, no race on comm). note = log the change: host stacks only (thread_main); the SVC path may run on a guest stack of a dozen KiB
+static void thr_self_name(thr_t *t, int note) {
+    char nb[48], comm[16]; nb[0] = 0;
+    const char *gn = thr_name(t, nb, sizeof nb);
+    dm_thread_comm(gn, t->handle, t->prio, t->core, comm);
+    if (!strcmp(comm, t->comm)) return;
+#if defined(__linux__)
+    prctl(PR_SET_NAME, comm, 0, 0, 0);
+#elif defined(__APPLE__)
+    pthread_setname_np(comm);
+#endif
+    if (note) LOG("[dm] thread %#x: host name \"%s\" (was \"%s\"; guest name \"%s\", priority %d, core %d)", t->handle, comm, t->comm, gn, t->prio, t->core);
+    memcpy(t->comm, comm, sizeof comm);
 }
 // 全部活着的客体线程（采样器 DM_SAMPLE=毫秒:* 用）：把 pthread 填进 out，返回个数
 // All live guest threads (used by the sampler DM_SAMPLE=ms:*): fill the pthreads into out, return the count
@@ -1417,7 +1446,7 @@ int svc_thread(int num, uint64_t *regs) {
     return r;
 }
 static int svc_thread_impl(int num, uint64_t *regs) {
-    { thr_t *me = pthread_getspecific(g_keythr); if (me) { me->last_svc = num; me->last_lr = regs[30]; me->nsvc++; } }
+    { thr_t *me = pthread_getspecific(g_keythr); if (me) { me->last_svc = num; me->last_lr = regs[30]; if (!(++me->nsvc & 4095) && !me->host_owned) thr_self_name(me, 0); } }   // [0.5] renamed while running
     if (g_flag.thr && num != 0x0B) { thr_t *me = pthread_getspecific(g_keythr); LOG("[%#x] svc %#x x0=%#llx x1=%#llx x2=%#llx x3=%#llx", me ? me->handle : 0, num, regs[0], regs[1], regs[2], regs[3]); }
     switch (num) {
     case 0x08: {  // CreateThread(→w1 句柄; x1 入口, x2 参数, x3 栈顶, w4 优先级, w5 核) | CreateThread(→w1 handle; x1 entry, x2 argument, x3 stack top, w4 priority, w5 core)

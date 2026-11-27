@@ -42,6 +42,7 @@ COMMON="$COMMON dm/host/hle_etr_vkn_tricull.c"   # [3.15 26.11] the pre-pass wit
 COMMON="$COMMON dm/host/hle_etr_vkn_nonvn.c"   # [3.4] the path without NVN (hle_etr_vkn.c boots / installs it at =1)
 COMMON="$COMMON dm/host/hle_etr_vkn_shcache.c"   # [4.6 27.11] the shadow cache (hle_etr_vkn.c installs it at =1; the draws hand it the atlas draws)
 COMMON="$COMMON dm/host/hle_etr_vkn_direct.c"   # [1.1 27.11] NVN calls straight into our driver (hle_etr_vkn.c boots it, the state hooks ask it)
+COMMON="$COMMON dm/host/hle_etr_vkn_texmem.c"   # [0.7 27.11] DM_VK_NATIVE_TEXMEM (hle_etr_vkn_tex.c's census calls it)
 rc=0
 for t in etr_vkn_test etr_vkn_pool_test etr_vkn_tex_test etr_vkn_frame_test etr_vkn_state_test etr_vkn_prof_test etr_vkn_draw_test etr_vkn_texfill_test etr_vkn_drawfast_test; do   # [2.8] etr_vkn_prof_test, [2.3] etr_vkn_draw_test, [2.12] etr_vkn_texfill_test; [3.14] etr_vkn_drawfast_test (plain, ASan, TSan)
 for v in plain asan tsan; do
@@ -470,5 +471,21 @@ for v in plain asan tsan; do
     [ $v = plain ] && grep -E "^(table|fused|verify|np0|threads)" $B/out_${t}_plain.txt
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt $B/err_${t}_$v.txt | head -30; }
 done
+# [0.5 / 0.7 27.11] etr_vkn_r05_test.c: the guest thread's host name (hle_thread_name.h) and the texture memory census report on a mock
+# table (hle_etr_vkn_texmem.c); plain and ASan. + hle_thread.c with the naming in t_condvar.
+t=etr_vkn_r05_test
+for v in plain asan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_texmem.c -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    ASAN_OPTIONS=detect_leaks=0 $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^names" $B/out_${t}_$v.txt
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|missing|runtime error|ERROR" $B/out_${t}_$v.txt | head -30; }
+done
+# hle_thread.c (thread names) with the condition-variable test t_condvar.c (as dm/host/tests/Makefile, glibc: the Android-only calls stubbed)
+printf '#define _GNU_SOURCE\n#include <pthread.h>\n#include <unistd.h>\npid_t pthread_gettid_np(pthread_t t) { (void)t; return gettid(); }\nint task_threads(void) { return 1; }\nint thread_get_state(void) { return 1; }\nint thread_info(void) { return 1; }\nint thread_resume(void) { return 1; }\nint thread_suspend(void) { return 1; }\n' > $B/glibc_stubs.c
+if gcc -std=gnu11 -D_GNU_SOURCE -O1 -w -DDM_TEST_HOOKS -Idm/host -Idm/android/compat/include -o $B/t_condvar dm/host/tests/t_condvar.c dm/host/tests/t_condvar_stub.c dm/host/hle_thread.c $B/glibc_stubs.c -lpthread > $B/build_t_condvar.txt 2>&1; then
+    timeout 300 $B/t_condvar > $B/out_t_condvar.txt 2>&1; r=$?; echo "t_condvar (hle_thread.c): $(tail -1 $B/out_t_condvar.txt) (exit $r)"; [ $r -ne 0 ] && rc=1
+else echo "t_condvar (hle_thread.c): BUILD FAILED"; grep -E "error" $B/build_t_condvar.txt | head -10; rc=2; fi
 echo "etr_vkn_test rc $rc"
 exit $rc

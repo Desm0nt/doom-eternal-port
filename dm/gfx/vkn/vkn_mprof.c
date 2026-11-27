@@ -21,6 +21,7 @@
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
+enum { RIMG = 64, TSET = 1024 };   // [0.6] images noted a draw / distinct images tracked a pass
 enum { RING = VKN_MT_RING, MAXSEG = 160, QPR = 4 + 2 * MAXSEG, FR = 8, KMAX = 768, TOP = 20, CUM = 1024, DPERIOD = 64, THR = 16 };
 enum { SEG_PASS = 1, SEG_COMP = 2 };
 
@@ -31,7 +32,8 @@ static const uint32_t k_canary_spv[] = {
 int vkn_mprof_on;
 vkn_mprof_hot vkn_mprof_h[VKN_MP_CTX] __attribute__((aligned(64)));
 
-typedef struct seg { uint8_t kind, ncolor, samples, pad; uint32_t fmt0, dfmt, w, h, d0, draws, disp; uint64_t key; float load_mb, store_mb; } seg;
+typedef struct seg { uint8_t kind, ncolor, samples, pad; uint32_t fmt0, dfmt, w, h, d0, draws, disp; uint64_t key; float load_mb, store_mb;
+                     float ib_mb, vb_mb, tex_mb; uint32_t ntex, nind, nrd; } seg;   // [0.6 27.11] what its draws read (level 3: vkn_mprof_read_note)
 typedef struct slotrec { int pending, detail, canary; uint64_t frame, epoch; uint32_t nseg, over, tag; seg s[MAXSEG]; } slotrec;   // [3.5 26.11] tag: vkn_mprof_rec_tag
 typedef struct ctxst {
     VkCommandBuffer cb; uint32_t slot; int rec, ts, detail, pass_open, in_group, canary;
@@ -41,14 +43,18 @@ typedef struct ctxst {
     uint64_t q[2 * MAXSEG];
     // draw parts (level 3): sampled-draw accumulators, read by the census (relaxed atomics: one writer)
     _Atomic uint64_t dacc[VKN_MP_DPARTS], dcnt[VKN_MP_DPARTS], dsamples, dunended, dcalls;
+    // [0.6 27.11] the noted draw reads waiting for their pass, and the images the open pass sampled so far (a set: distinct a pass)
+    uint64_t p_ib, p_vb; uint32_t p_ind, p_n, p_nimg, tn; vkn_img *p_img[RIMG]; vkn_img *tset[TSET];
 } ctxst;
-typedef struct kind { uint8_t kind, ncolor, samples, ctx; uint32_t fmt0, dfmt, w, h; uint64_t key; uint32_t n, draws, disp; double ms, load_mb, store_mb; uint32_t epochs; } kind;
+typedef struct kind { uint8_t kind, ncolor, samples, ctx; uint32_t fmt0, dfmt, w, h; uint64_t key; uint32_t n, draws, disp; double ms, load_mb, store_mb; uint32_t epochs;
+                      double ib_mb, vb_mb, tex_mb; uint32_t ntex, nind, nrd; } kind;   // [0.6 27.11]
 static int kind_eq(const kind *k, uint32_t ctx, const seg *s) {
     return k->ctx == ctx && k->kind == s->kind && k->key == s->key && k->fmt0 == s->fmt0 && k->dfmt == s->dfmt && k->ncolor == s->ncolor && k->w == s->w && k->h == s->h;
 }
 typedef struct epoch {
     uint64_t id, frame, start_ns; uint32_t nrep, ctxmask, nseg, ngroups, npasses, over, nk, printed; uint64_t top, bot;
     double ctx_ms[VKN_MP_CTX], seg_ms, load_mb, store_mb; uint32_t ctx_seg[VKN_MP_CTX];
+    double ib_mb, vb_mb, tex_mb; uint32_t ntex, nrd;   // [0.6 27.11]
     kind k[KMAX];
 } epoch;
 typedef struct fent { uint64_t tag, top, bot, busy, canary; uint32_t n, cls; } fent;   // [3.5 26.11] cls: the classes (vkn_mprof_rec_tag) of its recordings, a bit each
@@ -304,6 +310,8 @@ static void harvest(uint32_t ctx, uint32_t slot) {
                     n->kind = s->kind; n->ncolor = s->ncolor; n->samples = s->samples; n->ctx = (uint8_t)ctx; n->fmt0 = s->fmt0; n->dfmt = s->dfmt; n->w = s->w; n->h = s->h; n->key = s->key;
                 }
                 kind *n = &e->k[k]; n->n++; n->draws += s->draws; n->disp += s->disp; n->ms += ms; n->load_mb += s->load_mb; n->store_mb += s->store_mb;
+                n->ib_mb += s->ib_mb; n->vb_mb += s->vb_mb; n->tex_mb += s->tex_mb; n->ntex += s->ntex; n->nind += s->nind; n->nrd += s->nrd;   // [0.6]
+                e->ib_mb += s->ib_mb; e->vb_mb += s->vb_mb; e->tex_mb += s->tex_mb; e->ntex += s->ntex; e->nrd += s->nrd;
             }
             else if (sl->nseg) atomic_fetch_add_explicit(&c_unready, 1, RLX);
         }
@@ -319,6 +327,7 @@ void vkn_mprof_rec_begin_(uint32_t ctx, uint32_t slot, VkCommandBuffer cb, uint6
     c->rec = 1; c->cb = cb; c->slot = slot; c->frame = frame; c->t0 = now();
     c->passes = c->disp = 0; c->pass_open = c->in_group = c->canary = 0; c->detail = 0; c->ts = 0;
     c->draws0 = vkn_mprof_h[ctx].draws;
+    vkn_mprof_h[ctx].rd = vkn_mprof_h[ctx].rpend = 0; c->p_ib = c->p_vb = 0; c->p_ind = c->p_n = c->p_nimg = 0;   // [0.6]
     if ((g.level < 1 && !g.stamps0) || !ts_ready()) return;
     harvest(ctx, slot);
     if (g.level < 1) {   // [3.14] level 0 with stamps: the two of the recording, nothing else
@@ -339,6 +348,7 @@ void vkn_mprof_rec_begin_(uint32_t ctx, uint32_t slot, VkCommandBuffer cb, uint6
     vkCmdResetQueryPool(cb, g.qp, qbase(ctx, slot), c->detail ? QPR : 4);
     stamp(c, cb, ctx, 0);
     c->ts = 1;
+    vkn_mprof_h[ctx].rd = g.level >= 3 && c->detail;   // [0.6] the draws of this recording note what they read
 }
 // [3.5 26.11] the class of the open recording of ctx (vkn_mprof.h); a recording without timestamps keeps nothing
 void vkn_mprof_rec_tag_(uint32_t ctx, uint32_t tag) {
@@ -356,8 +366,40 @@ static seg *seg_open(ctxst *c, VkCommandBuffer cb, uint32_t ctx, int kind) {
     slotrec *sl = &c->sl[c->slot];
     if (sl->nseg >= MAXSEG) { sl->over++; atomic_fetch_add_explicit(&c_over, 1, RLX); return NULL; }
     seg *s = &sl->s[sl->nseg]; memset(s, 0, sizeof *s); s->kind = (uint8_t)kind;
+    if (kind == SEG_PASS && c->tn) { memset(c->tset, 0, sizeof c->tset); c->tn = 0; }   // [0.6] distinct images a pass
     stamp(c, cb, ctx, 4 + 2 * sl->nseg);
     return s;
+}
+// [0.6 27.11] the noted reads -> the open pass segment s (NULL: dropped - no timed pass is open)
+static void read_book(ctxst *c, uint32_t ctx, seg *s) {
+    vkn_mprof_h[ctx].rpend = 0;
+    if (s) {
+        s->ib_mb += (float)(c->p_ib / 1048576.0); s->vb_mb += (float)(c->p_vb / 1048576.0); s->nind += c->p_ind; s->nrd += c->p_n;
+        for (uint32_t i = 0; i < c->p_nimg; i++) {
+            vkn_img *im = c->p_img[i]; if (!im) continue;
+            uint32_t h = (uint32_t)(((uintptr_t)im >> 4) * 0x9e3779b1u) & (TSET - 1), k = 0;
+            for (; k < TSET && c->tset[h] && c->tset[h] != im; k++) h = (h + 1) & (TSET - 1);
+            if (k == TSET || c->tset[h] == im || c->tn >= TSET * 3 / 4) continue;   // (seen in this pass already / the set is full)
+            c->tset[h] = im; c->tn++; s->ntex++; s->tex_mb += (float)(im->need / 1048576.0);
+        }
+    }
+    c->p_ib = c->p_vb = 0; c->p_ind = c->p_n = c->p_nimg = 0;
+}
+void vkn_mprof_read_note(uint32_t ctx, uint64_t ib, uint64_t vb, int indirect, vkn_img *const *imgs, uint32_t nimg) {
+    if (ctx >= g.nctx || !g_c) return;
+    ctxst *c = &g_c[ctx];
+    if (!c->rec || !c->detail) return;
+    // (every draw that reaches its pass books its note there at once - vkn_mprof_draw in vkn_rp_inside; a note still open now belongs to a
+    // draw that was dropped after noting: not counted. Booking at a pass END would be wrong: a draw's lazy begin ends the previous pass first)
+    if (vkn_mprof_h[ctx].rpend) { c->p_ib = c->p_vb = 0; c->p_ind = c->p_n = c->p_nimg = 0; }
+    c->p_ib += ib; c->p_vb += vb; c->p_ind += indirect != 0; c->p_n++;
+    for (uint32_t i = 0; i < nimg && c->p_nimg < RIMG; i++) c->p_img[c->p_nimg++] = imgs[i];
+    vkn_mprof_h[ctx].rpend = 1;
+}
+void vkn_mprof_read_commit_(uint32_t ctx) {
+    if (ctx >= g.nctx || !g_c) { if (ctx < VKN_MP_CTX) vkn_mprof_h[ctx].rpend = 0; return; }
+    ctxst *c = &g_c[ctx]; slotrec *sl = &c->sl[c->slot];
+    read_book(c, ctx, c->rec && c->detail && c->pass_open ? &sl->s[sl->nseg] : NULL);
 }
 static void seg_close(ctxst *c, VkCommandBuffer cb, uint32_t ctx) {
     slotrec *sl = &c->sl[c->slot];
@@ -429,6 +471,7 @@ void vkn_mprof_rec_close_(uint32_t ctx, VkCommandBuffer cb) {
         sl->pending = 1;
     }
     c->rec = 0; c->ts = 0; c->detail = 0;
+    vkn_mprof_h[ctx].rd = vkn_mprof_h[ctx].rpend = 0; c->p_nimg = c->p_n = 0;   // [0.6]
 }
 
 // ---- draw parts ----
@@ -496,6 +539,16 @@ static void ep_print_locked(epoch *e, const char *why) {
     if (top < e->nk) {
         double ms = 0; uint32_t n = 0; for (uint32_t i = top; i < e->nk; i++) { ms += e->k[i].ms; n += e->k[i].n; }
         vkn_logf("gpu by pass: the rest: %6.3f ms %5.1f %% in %u more kinds (%u segments)", ms, busy > 0 ? 100.0 * ms / busy : 0.0, e->nk - top, n);
+    }
+    if (g.level >= 3 && e->nrd) {   // [0.6 27.11] what the passes read (the same kinds, the same order; tools/rprof_fit.py)
+        vkn_logf("read by pass (frame %llu, detailed #%llu): draws measured %u: index %.2f MB, vertex %.2f MB (index range x stride), textures %u (distinct a pass, summed) = %.1f MB of images",
+                 (unsigned long long)e->frame, (unsigned long long)e->id, e->nrd, e->ib_mb, e->vb_mb, e->ntex, e->tex_mb);
+        for (uint32_t i = 0; i < top; i++) {
+            const kind *k = &e->k[i]; if (k->kind != SEG_PASS) continue;
+            char nm[160]; kind_name(k, nm, sizeof nm);
+            vkn_logf("read by pass: %2u. %6.3f ms  %s  x%u, draws %u (measured %u, indirect %u): index MB %.3f, vertex MB %.3f, textures %u MB %.2f",
+                     i + 1, k->ms, nm, k->n, k->draws, k->nrd, k->nind, k->ib_mb, k->vb_mb, k->ntex, k->tex_mb);
+        }
     }
     char b[900]; int o = 0; b[0] = 0;
     for (uint32_t i = 0; i < g.nctx && o < (int)sizeof b - 48; i++) if (e->ctx_ms[i] > 0) o += snprintf(b + o, sizeof b - (size_t)o, "%s%s %.2f (%u)", o ? ", " : "", g.names[i], e->ctx_ms[i], e->ctx_seg[i]);

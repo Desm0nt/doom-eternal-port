@@ -72,6 +72,7 @@
 int etr_vkn_ghost_reg(uint32_t id, const void *obj, uint64_t serial, const vkn_img *img) __attribute__((weak));
 void etr_vkn_ghost_census(void) __attribute__((weak));
 #include "hle_etr_vkn_alias.h"     // [С4/1 fast30] textures over the same storage
+#include "hle_etr_vkn_texmem.h"    // [0.7 27.11] DM_VK_NATIVE_TEXMEM: the texture memory census
 #include "../gfx/vkn/vkn_tcnt.h"      // [3.14] per-thread counters (the id-view cache)
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
@@ -1056,8 +1057,33 @@ static void fallback_fill(void) {
     }
     g_nfb = 0;
 }
+// [0.7 27.11] DM_VK_NATIVE_TEXMEM: a copy of the records (under g_tmu, nothing else held) -> the "[vkn] tex mem" lines (hle_etr_vkn_texmem.c)
+static void texmem_line(const char *ln, void *u) { (void)u; LOG("%s", ln); }
+static void texmem_census(void) {
+    if (!g_tr) return;
+    pthread_mutex_lock(&g_tmu);
+    const uint32_t cap = g_ntr + 16; etr_texmem_rec *t = calloc(cap, sizeof *t); uint32_t n = 0;
+    for (uint32_t i = 0; t && i < TR_N && n < cap; i++) {
+        const trec *r = &g_tr[i]; if (!r->obj) continue;
+        etr_texmem_rec *x = &t[n++];
+        x->serial = r->serial; x->storage = r->size; x->ptype = r->ptype; x->sub = r->sub; x->alias = r->al; x->in_heap = r->in_heap; x->drawn = r->used_draw; x->fills = r->fills;
+        x->w = r->d.width; x->h = r->d.height; x->d = 1; x->levels = r->d.levels; x->layers = 1; x->vf = (int32_t)r->vf;
+        if (r->img) {
+            const vkn_img *im = r->img;
+            x->has_img = 1; x->bytes = r->al ? 0 : im->need; x->bound = im->bound != 0; x->vf = (int32_t)im->d.format;
+            x->w = im->d.w; x->h = im->d.h; x->d = im->d.d ? im->d.d : 1; x->levels = im->d.levels; x->layers = im->d.layers ? im->d.layers : 1;
+            x->rt = (im->d.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0;
+            x->storage_img = (im->d.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
+        }
+    }
+    pthread_mutex_unlock(&g_tmu);
+    if (!t) return;
+    etr_vkn_texmem_report(t, n, texmem_line, NULL);
+    free(t);
+}
 void etr_vkn_tex_census(void) {
     if (!g_installed) return;
+    if (etr_vkn_texmem_period()) { vkn_heap_stats hs; vkn_heap_stats_get(&hs); if (etr_vkn_texmem_due(vkn_now_ns(), hs.imgs_live)) texmem_census(); }   // [0.7 27.11]
     if (etr_vkn_texfill_level() > 0) {   // [2.12] every 10 s
         static char nb[2400];
         pthread_mutex_lock(&g_census_mu);

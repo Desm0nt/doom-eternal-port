@@ -79,9 +79,20 @@ static inline void vkn_mprof_pass_begin(uint32_t ctx, VkCommandBuffer cb, const 
 static inline void vkn_mprof_pass_end(uint32_t ctx, VkCommandBuffer cb) { if (vkn_mprof_on) vkn_mprof_pass_end_(ctx, cb); }
 static inline void vkn_mprof_dispatch(uint32_t ctx, VkCommandBuffer cb, uint64_t key) { if (vkn_mprof_on) vkn_mprof_dispatch_(ctx, cb, key); }
 // A draw inside the open pass of ctx (vkn_rp_inside): counted on the context (plain field: one writer) and on the open pass.
-typedef struct vkn_mprof_hot { uint32_t draws, on; uint32_t dleft, don; uint64_t dlast; uint8_t pad[40]; } vkn_mprof_hot;
+// [0.6 27.11] rd: this recording is a detailed one at level 3 (the draw path measures what its draws read: vkn_mprof_read_on); rpend: a
+// draw's reads wait for its pass (noted before the lazy pass begin, booked at the draw's vkn_mprof_draw inside the pass)
+typedef struct vkn_mprof_hot { uint32_t draws, on; uint32_t dleft, don; uint64_t dlast; uint32_t rd, rpend; uint8_t pad[32]; } vkn_mprof_hot;
 extern vkn_mprof_hot vkn_mprof_h[VKN_MP_CTX];
-static inline void vkn_mprof_draw(uint32_t ctx) { if (vkn_mprof_on && ctx < VKN_MP_CTX) vkn_mprof_h[ctx].draws++; }
+void vkn_mprof_read_commit_(uint32_t ctx);
+static inline void vkn_mprof_draw(uint32_t ctx) {
+    if (vkn_mprof_on && ctx < VKN_MP_CTX) { vkn_mprof_h[ctx].draws++; if (__builtin_expect(vkn_mprof_h[ctx].rpend != 0, 0)) vkn_mprof_read_commit_(ctx); }
+}
+// ---- [0.6 27.11] what the draws of a pass read (DM_VK_NATIVE_PROF=3, detailed frames only; printed as "read by pass") ----
+// The draw path asks vkn_mprof_read_on(ctx) (one load and a branch otherwise) and then notes the draw: index bytes (count x index size; 0
+// for an indirect draw: the GPU's count), vertex bytes (the index range x stride of each vertex stream, cut to the bound range), the images it
+// samples (counted once a pass: distinct textures and their memory, vkn_img.need). tools/rprof_fit.py fits ms of a pass kind against them.
+static inline int vkn_mprof_read_on(uint32_t ctx) { return ctx < VKN_MP_CTX && __builtin_expect(vkn_mprof_h[ctx].rd != 0, 0); }
+void vkn_mprof_read_note(uint32_t ctx, uint64_t index_bytes, uint64_t vertex_bytes, int indirect, vkn_img *const *imgs, uint32_t nimg);
 
 // ---- CPU draw parts (level 3; package 2.3's draw path calls these: begin at its entry, mark after each part, end at its exit) ----
 // Unsampled draw: begin = one decrement and a branch, mark / end = one branch. A sampled draw that never reaches end is closed by the next
