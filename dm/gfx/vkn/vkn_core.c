@@ -78,7 +78,7 @@ static int chunk_new(int cls, uint64_t size) {
     vkn_chunk *c = &g_chunk[ci]; memset(c, 0, sizeof *c);
     const VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT};   // [ETERNAL 3.6б] + indirect: a merged run's commands live in the ring
     if (vkCreateBuffer(d->dev, &bi, NULL, &c->buf) != VK_SUCCESS) return -1;
     VkMemoryRequirements mr; vkGetBufferMemoryRequirements(d->dev, c->buf, &mr);
     // Cached memory first: the engine reads its buffers back (buffer-to-buffer copies, opcode 0x2f); coherent so no flush calls are needed.

@@ -34,6 +34,7 @@ COMMON="$COMMON dm/host/hle_etr_vkn_warm.c"   # [3.3] the warm-up (hle_etr_vkn.c
 COMMON="$COMMON dm/host/hle_etr_vkn_pc16.c"   # [3.7] the block-8 rewrite of the draws' programs
 COMMON="$COMMON dm/host/hle_etr_vkn_make.c dm/host/hle_etr_vkn_shlib.c"   # [3.1] creation by our functions (hle_etr_vkn.c installs it at =1); [3.2] the shader library
 COMMON="$COMMON dm/host/hle_etr_vkn_sort.c"   # [3.6 / 3.8 26.11] the sort of order-free draws, the pass census
+COMMON="$COMMON dm/host/hle_etr_vkn_merge.c dm/host/hle_etr_vkn_mrg_spv.c"   # [3.6б 27.11] runs merged into indirect multi-draws + their SPIR-V rewrite
 COMMON="$COMMON dm/host/hle_etr_vkn_tricull.c"   # [3.15 26.11] the pre-pass without the culling geometry stage
 COMMON="$COMMON dm/host/hle_etr_vkn_nonvn.c"   # [3.4] the path without NVN (hle_etr_vkn.c boots / installs it at =1)
 COMMON="$COMMON dm/host/hle_etr_vkn_shcache.c"   # [4.6 27.11] the shadow cache (hle_etr_vkn.c installs it at =1; the draws hand it the atlas draws)
@@ -269,6 +270,35 @@ v=chain
 if gcc $D -DPC16_CHAIN -c -o $B/${t}_chain.o dm/host/tests/$t.c > $B/build_${t}_$v.txt 2>&1 && gcc $D -c -o $B/pc16_chain.o dm/host/hle_etr_vkn_pc16.c >> $B/build_${t}_$v.txt 2>&1 && g++ -std=gnu++17 -D_GNU_SOURCE -DDM_GAME_DOOM=1 -DDM_GAME_ETERNAL=1 -DDM_VKN_CORE=1 -g -O1 -Wno-unused-parameter -Wno-misleading-indentation -Wno-enum-compare -I$B/inc -Idm/android/compat/include -no-pie -o $B/${t}_$v $B/${t}_chain.o $B/pc16_chain.o $SPV -lpthread >> $B/build_${t}_$v.txt 2>&1; then
     $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; grep -E "^pack:" $B/out_${t}_$v.txt | tail -1
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR" $B/out_${t}_$v.txt | head -30; }
+else echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; fi
+# [3.6б 27.11] etr_vkn_merge_test.c: hle_etr_vkn_merge.c alone (the record plan of a program, every run rule, records decoded back over a random
+# walk, runs through stub emitters, the longest run, mode 2, two contexts on two threads). Plain, ASan + UBSan, TSan.
+t=etr_vkn_merge_test
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_merge.c dm/host/hle_etr_vkn_mrg_spv.c -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
+done
+# [3.6б 27.11] etr_vkn_mrg_spv_test.c: the merge's SPIR-V rewrite (hle_etr_vkn_mrg_spv.c) on package 3.7's synthetic module and on the whole pack
+# (pc16 first, then the plan a program would get), spirv-val on every 5th pair; "chain": the pack through the graphics chain first.
+t=etr_vkn_mrg_spv_test
+for v in plain asan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_mrg_spv.c dm/host/hle_etr_vkn_pc16.c > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    sv=""; [ $v = plain ] && [ -x $VAL ] && sv="SPIRV_VAL=$VAL SPIRV_TMP=$WT/../work SPIRV_TMP_WIN=$(wslpath -w "$WT/../work" | tr '\' '/') SPIRV_VAL_EVERY=5"
+    env $sv ASAN_OPTIONS=detect_leaks=0 $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^(synth|pack):" $B/out_${t}_$v.txt | tail -2 | cut -c1-400
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR" $B/out_${t}_$v.txt | head -30; }
+done
+v=chain
+if gcc $D -DMRG_CHAIN -c -o $B/${t}_chain.o dm/host/tests/$t.c > $B/build_${t}_$v.txt 2>&1 && gcc $D -c -o $B/mrg_chain.o dm/host/hle_etr_vkn_mrg_spv.c >> $B/build_${t}_$v.txt 2>&1 && gcc $D -c -o $B/mrg_pc16.o dm/host/hle_etr_vkn_pc16.c >> $B/build_${t}_$v.txt 2>&1 && g++ -std=gnu++17 -D_GNU_SOURCE -DDM_GAME_DOOM=1 -DDM_GAME_ETERNAL=1 -DDM_VKN_CORE=1 -g -O1 -Wno-unused-parameter -Wno-misleading-indentation -Wno-enum-compare -I$B/inc -Idm/android/compat/include -no-pie -o $B/${t}_$v $B/${t}_chain.o $B/mrg_chain.o $B/mrg_pc16.o $SPV -lpthread >> $B/build_${t}_$v.txt 2>&1; then
+    $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; grep -E "^pack:" $B/out_${t}_$v.txt | tail -1 | cut -c1-400
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR" $B/out_${t}_$v.txt | head -30; }
 else echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; fi
 # [3.6 / 3.8 26.11] etr_vkn_sort_test.c: hle_etr_vkn_sort.c alone (the class of a draw, the replay order and its checks, lists through a

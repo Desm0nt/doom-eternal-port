@@ -514,7 +514,7 @@ int etr_vkn_vis_writer_get(etr_vkn_rec *r, uint32_t set_index, etr_vkn_vis_write
     int k = c->wkind;
     w->fs = vkn_vis_v_module_kind(set_index, k);
     if (!w->fs && k != VKN_VIS_W_STORE) { k = VKN_VIS_W_STORE; w->fs = vkn_vis_v_module_kind(set_index, k); }
-    w->dsl = vkn_vis_v_dsl(); w->set = vkn_vis_v_set(); w->dyn = c->sdyn; w->variant = (uint8_t)(1 + k);
+    w->dsl = vkn_vis_v_dsl(); w->set = vkn_vis_v_set(); w->dyn = c->sdyn; w->variant = (uint8_t)(1 + k); w->stamp = c->stamp;   // [3.6б] (the stamp too)
     if (!w->fs || !w->dsl || !w->set) return 0;
     c->wask = 1; CNT(C_W_YES); CNT(C_W_KIND0 + k);
     return 1;

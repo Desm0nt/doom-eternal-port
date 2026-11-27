@@ -1,0 +1,228 @@
+// [ETERNAL route B] Host test of package 3.6б's CPU half (dm/host/hle_etr_vkn_merge.c) alone, x86 Linux (WSL gcc), no Vulkan device:
+//   plan     the record layout of a program (etr_vkn_merge_plan_prog): words, vectors, locations, the two stage plans; refusals (built-ins,
+//            no input / flat location, too many words);
+//   pair     every rule of a run (etr_vkn_merge_pair) by one changed field each; vertexOffset from stream offsets (two streams, one stride 0);
+//   records  a random walk: random draws, runs formed by the rule, each draw's record + command made and decoded back (etr_vkn_merge_check
+//            = 0); one corrupted word / command field at a time is caught;
+//   runs     take / flush through stub emitters: arrival order kept, a run of one emitted as a plain draw, a run of n as one multi-draw with
+//            n commands (the records read back from the stub ring = the draws), the longest run cut by DM_VK_NATIVE_MERGE_MAX, mode 2 checks
+//            and draws one by one; two threads on two contexts (TSan).
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "../../gfx/vkn/vkn.h"
+#include "../hle_etr_vkn.h"
+#include "../hle_etr_vkn_merge.h"
+
+static int g_checks, g_fails;
+#define CHECK(c) do { __atomic_add_fetch(&g_checks, 1, __ATOMIC_RELAXED); if (!(c)) { __atomic_add_fetch(&g_fails, 1, __ATOMIC_RELAXED); fprintf(stdout, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
+#define CHECK_EQ(a, b) do { __atomic_add_fetch(&g_checks, 1, __ATOMIC_RELAXED); const long long _a = (long long)(a), _b = (long long)(b); if (_a != _b) { __atomic_add_fetch(&g_fails, 1, __ATOMIC_RELAXED); fprintf(stdout, "FAIL %s:%d: %s = %lld, want %lld\n", __FILE__, __LINE__, #a, _a, _b); } } while (0)
+
+// ---- the neighbours
+int etr_vkn_mode(void) { return VKN_NATIVE; }
+const vkn_dev *vkn_device(void) { return NULL; }
+uint64_t etr_vkn_frame_presents(void) { return 0; }
+VkPipeline vkn_pso_get(const vkn_pso_key *k, const vkn_pso_src *s, int *built, uint64_t *ns) { (void)k; (void)s; (void)built; (void)ns; return VK_NULL_HANDLE; }
+uint64_t vkn_pso_key_hash(const vkn_pso_key *k) { return 1 + k->word; }
+VkShaderModule vkn_module_create(const uint32_t *w, size_t n) { (void)w; (void)n; return (VkShaderModule)(uintptr_t)0x77; }
+enum { JMAX = 8192 };
+typedef struct { int ctx, kind; uint32_t count, n; uint64_t ibo; } jent;   // kind 0 a draw, 1 a multi-draw (n commands)
+static __thread jent t_j[JMAX]; static __thread int t_nj;
+static __thread uint8_t t_ring[1 << 20]; static __thread size_t t_rused;
+static __thread uint32_t *t_cmd, *t_rec;
+int etr_vkn_draw_emit(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int first, int first_index) {
+    (void)cb; (void)first; (void)first_index; if (t_nj < JMAX) t_j[t_nj++] = (jent){ctx, 0, p->count, 1, p->ibo}; return 0;
+}
+void etr_vkn_draw_emit_end(int ctx) { (void)ctx; }
+int etr_vkn_draw_ring(int ctx, uint64_t bytes, VkBuffer *buf, VkDeviceSize *off, void **cpu) {
+    (void)ctx; if (t_rused + bytes > sizeof t_ring) t_rused = 0;
+    *buf = (VkBuffer)(uintptr_t)0x99; *off = t_rused; *cpu = t_ring + t_rused; t_rused += (bytes + 15) & ~15ull; return 0;
+}
+int etr_vkn_draw_emit_run(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *first, const etr_vkn_mx *fx, uint32_t n, VkBuffer cbuf, VkDeviceSize coff, VkBuffer rbuf, VkDeviceSize roff) {
+    (void)cb; (void)fx; (void)cbuf; (void)rbuf;
+    t_cmd = (uint32_t *)(t_ring + coff); t_rec = (uint32_t *)(t_ring + roff);
+    if (t_nj < JMAX) t_j[t_nj++] = (jent){ctx, 1, first->count, n, first->ibo};
+    return 0;
+}
+
+// ---- plan
+static void run_plan(void) {
+    etr_mrg_scan_t vs = {.ok = 1, .out_end = 5}, fs = {.ok = 1, .in_end = 7};
+    const etr_vkn_mdyn d[5] = {{2, 0, 0, 1}, {2, 4, 4, 1}, {2, 6, 0, 0}, {2, 10, 4, 1}, {2, 48, 0, 1}};   // VS delta, FS delta, VS equal, FS delta, VS delta
+    etr_vkn_mprog mp; etr_mrg_plan pv, pf;
+    CHECK_EQ(etr_vkn_merge_plan_prog(d, 5, 0x0003, &vs, &fs, 32, &mp, &pv, &pf), ETR_MRG_P_OK);
+    CHECK_EQ(mp.nvec, 4); CHECK_EQ(mp.nf, 2);            // words 0..7 the push constants, FS deltas 8 9 (vector 2), VS deltas 12 13 (vector 3)
+    CHECK_EQ(mp.dword[0], 12); CHECK_EQ(mp.dword[1], 8); CHECK_EQ(mp.dword[2], -1); CHECK_EQ(mp.dword[3], 9); CHECK_EQ(mp.dword[4], 13);
+    CHECK_EQ(mp.loc[0], 2); CHECK_EQ(mp.loc[1], 3); CHECK_EQ(mp.fwd_loc, 7);
+    CHECK_EQ(pv.in_n, mp.nvec); CHECK_EQ(pv.fwd_n, 2); CHECK_EQ(pv.fwd_loc[0], 7); CHECK_EQ(pv.fwd_loc[1], 8); CHECK_EQ(pv.nblk, 2); CHECK_EQ(pv.vid, 0);
+    CHECK_EQ(pf.in_first, 1); CHECK_EQ(pf.in_n, 2); CHECK_EQ(pf.in_loc[0], 7); CHECK_EQ(pf.nblk, 2); CHECK_EQ(pf.blk[0].vec, 2); CHECK_EQ(pf.blk[1].comp, 1);
+    // a VertexIndex reader: the vertexOffset word right after the FS deltas
+    etr_mrg_scan_t vv = vs; vv.builtins = ETR_MRG_B_VERTEX;
+    CHECK_EQ(etr_vkn_merge_plan_prog(d, 5, 0x0003, &vv, &fs, 32, &mp, &pv, &pf), ETR_MRG_P_OK);
+    CHECK_EQ(mp.vid_word, 12); CHECK_EQ(mp.dword[0], 13); CHECK_EQ(mp.dword[4], 14); CHECK(pv.vid && pv.vid_vec == 3 && pv.vid_comp == 0); CHECK_EQ(mp.nvec, 4);
+    // no fragment stage: one forwarded vector (a writer's stamp), FS-stage blocks refused
+    const etr_vkn_mdyn dv[2] = {{0, 0, 0, 1}, {0, 6, 0, 1}};
+    CHECK_EQ(etr_vkn_merge_plan_prog(dv, 2, 0x0001, &vs, NULL, 32, &mp, &pv, &pf), ETR_MRG_P_OK); CHECK_EQ(mp.nf, 1); CHECK_EQ(mp.nvec, 3); CHECK_EQ(mp.fwd_loc, 5);
+    CHECK_EQ(etr_vkn_merge_plan_prog(d, 5, 0x0003, &vs, NULL, 32, &mp, &pv, &pf), ETR_MRG_P_STAGES);
+    // refusals
+    etr_mrg_scan_t vi = vs; vi.builtins = ETR_MRG_B_INSTANCE; CHECK_EQ(etr_vkn_merge_plan_prog(d, 5, 3, &vi, &fs, 32, &mp, &pv, &pf), ETR_MRG_P_BUILTIN);
+    CHECK_EQ(etr_vkn_merge_plan_prog(d, 5, 0x3fff, &vs, &fs, 32, &mp, &pv, &pf), ETR_MRG_P_NOROOM_IN);
+    CHECK_EQ(etr_vkn_merge_plan_prog(d, 5, 3, &vs, &fs, 8, &mp, &pv, &pf), ETR_MRG_P_NOROOM_OUT);
+    etr_vkn_mdyn many[30]; for (int k = 0; k < 30; k++) many[k] = (etr_vkn_mdyn){2, (uint32_t)k * 6, 0, 1};
+    CHECK_EQ(etr_vkn_merge_plan_prog(many, 30, 3, &vs, &fs, 32, &mp, &pv, &pf), ETR_MRG_P_WORDS);
+}
+
+// ---- pair / records
+static etr_vkn_mprog g_mp;
+static void mk(etr_vkn_pkt *p, etr_vkn_mx *x) {
+    memset(p, 0, sizeof *p); memset(x, 0, sizeof *x);
+    p->pipe = (VkPipeline)(uintptr_t)0x10; p->pl = (VkPipelineLayout)(uintptr_t)0x20; p->set = (VkDescriptorSet)(uintptr_t)0x30; p->si = 2; p->ndyn = 3;
+    p->dyn[0] = 0x1000; p->dyn[1] = 0x8000; p->dyn[2] = 0x400; p->nvb = 2; p->vb[0] = p->vb[1] = (VkBuffer)(uintptr_t)0x40; p->vbo[0] = 0x10000; p->vbo[1] = 0x20000;
+    p->ib = (VkBuffer)(uintptr_t)0x50; p->ibo = 0x600; p->itype = VK_INDEX_TYPE_UINT16; p->count = 30; p->has_pc = 1;
+    for (int k = 0; k < 32; k++) p->pc[k] = (uint8_t)k;
+    x->mp = &g_mp; x->mpipe = (VkPipeline)(uintptr_t)0x11; x->wset = (VkDescriptorSet)(uintptr_t)0x31; x->used = 3; x->stride[0] = 16; x->stride[1] = 12;
+    x->rows[0] = 16; x->rows[1] = 32; x->rows[2] = 0; x->win[0] = 4096; x->win[1] = 4096; x->win[2] = 0;
+}
+static void run_pair(void) {
+    memset(&g_mp, 0, sizeof g_mp); g_mp.ok = 1; g_mp.nvec = 4; g_mp.nf = 1; for (int k = 0; k < ETR_SORT_NDYN; k++) g_mp.dword[k] = -1;
+    g_mp.dword[0] = 8; g_mp.dword[1] = 9; g_mp.vid_word = 10;
+    etr_vkn_pkt a, b; etr_vkn_mx ax, bx; int32_t vo;
+    mk(&a, &ax); mk(&b, &bx);
+    b.vbo[0] += 16 * 5; b.vbo[1] += 12 * 5; b.dyn[0] += 256; b.ibo += 60; b.count = 9; b.pc[3] = 0xee;
+    CHECK_EQ(etr_vkn_merge_pair(&a, &ax, &b, &bx, &vo), ETR_MRG_R_OK); CHECK_EQ(vo, 5);
+    b.vbo[1] += 12; CHECK_EQ(etr_vkn_merge_pair(&a, &ax, &b, &bx, &vo), ETR_MRG_R_VBOFF); b.vbo[1] -= 12;
+    b.vbo[0] += 4; CHECK_EQ(etr_vkn_merge_pair(&a, &ax, &b, &bx, &vo), ETR_MRG_R_VBOFF); b.vbo[0] -= 4;
+    bx.used = 1; CHECK_EQ(etr_vkn_merge_pair(&a, &ax, &b, &bx, &vo), ETR_MRG_R_VB); bx.used = 3;
+    { etr_vkn_pkt c = b; c.vb[1] = (VkBuffer)(uintptr_t)0x41; CHECK_EQ(etr_vkn_merge_pair(&a, &ax, &c, &bx, &vo), ETR_MRG_R_VB); }
+    { etr_vkn_mx y = bx; y.stride[1] = 0; etr_vkn_mx ay = ax; ay.stride[1] = 0; etr_vkn_pkt c = b; c.vbo[1] = a.vbo[1];
+      CHECK_EQ(etr_vkn_merge_pair(&a, &ay, &c, &y, &vo), ETR_MRG_R_OK); CHECK_EQ(vo, 5); c.vbo[1] += 4; CHECK_EQ(etr_vkn_merge_pair(&a, &ay, &c, &y, &vo), ETR_MRG_R_VBOFF); }
+    { etr_vkn_pkt c = b; c.dyn[2] += 256; CHECK_EQ(etr_vkn_merge_pair(&a, &ax, &c, &bx, &vo), ETR_MRG_R_DYN); }
+    { etr_vkn_pkt c = b; c.dyn[0] = a.dyn[0] - 256; CHECK_EQ(etr_vkn_merge_pair(&a, &ax, &c, &bx, &vo), ETR_MRG_R_WIN); }
+    { etr_vkn_pkt c = b; c.dyn[0] = a.dyn[0] + 8; CHECK_EQ(etr_vkn_merge_pair(&a, &ax, &c, &bx, &vo), ETR_MRG_R_WIN); }
+    { etr_vkn_pkt c = b; c.dyn[0] = a.dyn[0] + 16 * (4096 - 16); CHECK_EQ(etr_vkn_merge_pair(&a, &ax, &c, &bx, &vo), ETR_MRG_R_OK); c.dyn[0] += 16; CHECK_EQ(etr_vkn_merge_pair(&a, &ax, &c, &bx, &vo), ETR_MRG_R_WIN); }
+    { etr_vkn_mx y = bx; y.win[0] = 16; CHECK_EQ(etr_vkn_merge_pair(&a, &ax, &b, &y, &vo), ETR_MRG_R_WIN); }
+    { etr_vkn_pkt c = b; c.pipe = (VkPipeline)(uintptr_t)0x12; CHECK_EQ(etr_vkn_merge_pair(&a, &ax, &c, &bx, &vo), ETR_MRG_R_PIPE); }
+    { etr_vkn_pkt c = b; c.wpl = (VkPipelineLayout)(uintptr_t)0x21; CHECK_EQ(etr_vkn_merge_pair(&a, &ax, &c, &bx, &vo), ETR_MRG_R_LAYOUT); }
+    { etr_vkn_mx y = bx; y.wset = (VkDescriptorSet)(uintptr_t)0x32; CHECK_EQ(etr_vkn_merge_pair(&a, &ax, &b, &y, &vo), ETR_MRG_R_SET); }
+    { etr_vkn_pkt c = b; c.set = (VkDescriptorSet)(uintptr_t)0x33; CHECK_EQ(etr_vkn_merge_pair(&a, &ax, &c, &bx, &vo), ETR_MRG_R_OK); }   // (another set, the same window set)
+    { etr_vkn_pkt c = b; c.wset = (VkDescriptorSet)(uintptr_t)0x34; CHECK_EQ(etr_vkn_merge_pair(&a, &ax, &c, &bx, &vo), ETR_MRG_R_WSET); }
+    { etr_vkn_pkt c = b; c.dv.lw = 2; CHECK_EQ(etr_vkn_merge_pair(&a, &ax, &c, &bx, &vo), ETR_MRG_R_DYNSTATE); }
+    { etr_vkn_pkt c = b; c.ib = (VkBuffer)(uintptr_t)0x51; CHECK_EQ(etr_vkn_merge_pair(&a, &ax, &c, &bx, &vo), ETR_MRG_R_IB); }
+    { etr_vkn_pkt c = b; c.ibo += 1; CHECK_EQ(etr_vkn_merge_pair(&a, &ax, &c, &bx, &vo), ETR_MRG_R_FIRSTIDX); }
+    { etr_vkn_pkt c = b; c.indirect = 1; CHECK_EQ(etr_vkn_merge_pair(&a, &ax, &c, &bx, &vo), ETR_MRG_R_INDIRECT); }
+    { etr_vkn_mx y = bx; y.inst = 1; CHECK_EQ(etr_vkn_merge_pair(&a, &ax, &b, &y, &vo), ETR_MRG_R_INST); }
+    { etr_vkn_mx y = bx; y.mpipe = VK_NULL_HANDLE; CHECK_EQ(etr_vkn_merge_pair(&a, &ax, &b, &y, &vo), ETR_MRG_R_NOPIPE); }
+    { etr_vkn_mx y = bx; y.mp = NULL; CHECK_EQ(etr_vkn_merge_alone(&b, &y), ETR_MRG_R_NOPROG); }
+    // the record and command, decoded back; a corrupted word caught
+    uint32_t rec[16], cmd[5];
+    etr_vkn_merge_record(&a, &b, &bx, 5, 3, rec, cmd);
+    CHECK_EQ(etr_vkn_merge_check(&a, &ax, &b, &bx, rec, cmd, 3), 0);
+    CHECK_EQ(cmd[0], 9); CHECK_EQ(cmd[1], 1); CHECK_EQ(cmd[2], (0x600 + 60) / 2); CHECK_EQ((int32_t)cmd[3], 5); CHECK_EQ(cmd[4], 3);
+    CHECK_EQ(rec[8], 16u | 16u << 16); CHECK_EQ(rec[9], 0u | 32u << 16); CHECK_EQ(rec[10], 5);
+    for (int w = 0; w < 11; w++) { uint32_t r2[16]; memcpy(r2, rec, sizeof r2); r2[w] ^= 0x100; CHECK(etr_vkn_merge_check(&a, &ax, &b, &bx, r2, cmd, 3) != 0); }
+    for (int w = 0; w < 5; w++) { uint32_t c2[5]; memcpy(c2, cmd, sizeof c2); c2[w] ^= 2; CHECK(etr_vkn_merge_check(&a, &ax, &b, &bx, rec, c2, 3) != 0); }
+    // a writer: word 4 is the stamp
+    { etr_vkn_pkt c = b; c.wpl = (VkPipelineLayout)(uintptr_t)0x21; etr_vkn_pkt a2 = a; a2.wpl = c.wpl; etr_vkn_mx y = bx; y.stamp = 0xabcd;
+      etr_vkn_merge_record(&a2, &c, &y, 5, 1, rec, cmd); CHECK_EQ(rec[4], 0xabcd); CHECK_EQ(etr_vkn_merge_check(&a2, &ax, &c, &y, rec, cmd, 1), 0);
+      rec[4]++; CHECK(etr_vkn_merge_check(&a2, &ax, &c, &y, rec, cmd, 1) != 0); }
+}
+static uint32_t g_seed = 12345;
+static uint32_t rnd(void) { g_seed = g_seed * 1103515245u + 12345u; return g_seed >> 8; }
+static void run_random(void) {   // runs by the rule over random draws; every member's record decodes back to what it binds
+    int runs = 0, members = 0;
+    for (int it = 0; it < 4000; it++) {
+        etr_vkn_pkt a, b; etr_vkn_mx ax, bx; mk(&a, &ax); mk(&b, &bx);
+        const int k = (int)(rnd() % 2000) - 1000;
+        b.vbo[0] = a.vbo[0] + (uint64_t)((int64_t)k * 16); b.vbo[1] = a.vbo[1] + (uint64_t)((int64_t)k * 12);
+        if (rnd() % 7 == 0) b.vbo[1] += 1 + rnd() % 11;
+        b.dyn[0] = a.dyn[0] + 16 * (rnd() % 5000); b.dyn[1] = a.dyn[1] + (rnd() % 3 ? 0 : 16 * (rnd() % 100));
+        if (rnd() % 9 == 0) b.dyn[2] += 64;
+        b.ibo = 2 * (rnd() % 100000) + (rnd() % 13 == 0); b.count = 1 + rnd() % 3000; bx.rows[0] = (uint16_t)(1 + rnd() % 64);
+        for (int q = 0; q < 32; q++) b.pc[q] = (uint8_t)rnd();
+        int32_t vo; const int why = etr_vkn_merge_pair(&a, &ax, &b, &bx, &vo);
+        if (why) continue;
+        runs++;
+        for (uint32_t j = 0; j < 4; j++) {
+            uint32_t rec[16], cmd[5]; etr_vkn_merge_record(&a, &b, &bx, vo, j, rec, cmd);
+            CHECK_EQ(etr_vkn_merge_check(&a, &ax, &b, &bx, rec, cmd, j), 0); members++;
+        }
+    }
+    CHECK(runs > 300);
+    printf("random: %d pairs mergeable, %d records checked\n", runs, members);
+}
+
+// ---- runs through the stub emitters
+static int count_kind(int ctx, int kind) { int n = 0; for (int i = 0; i < t_nj; i++) n += t_j[i].ctx == ctx && t_j[i].kind == kind; return n; }
+static void runs_on(int ctx) {
+    etr_vkn_pkt a; etr_vkn_mx ax; mk(&a, &ax);
+    const VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)(0x1000 + ctx);
+    t_nj = 0;
+    for (int k = 0; k < 10; k++) {   // 10 draws of one run, then one that cannot join, then 2 more
+        etr_vkn_pkt b = a; b.vbo[0] += 16ull * k; b.vbo[1] += 12ull * k; b.dyn[0] += 256u * k; b.ibo += 6ull * k; b.count = 3 + k; b.pc[0] = (uint8_t)k;
+        CHECK_EQ(etr_vkn_merge_take(ctx, cb, &b, &ax), 1);
+    }
+    CHECK_EQ(etr_vkn_merge_held(ctx), 10); CHECK_EQ(t_nj, 0);
+    { etr_vkn_pkt b = a; b.pipe = (VkPipeline)(uintptr_t)0x99; CHECK_EQ(etr_vkn_merge_take(ctx, cb, &b, &ax), 1); }   // (another pipeline: a new run)
+    CHECK_EQ(t_nj, 1); CHECK_EQ(t_j[0].kind, 1); CHECK_EQ(t_j[0].n, 10); CHECK_EQ(t_j[0].count, 3);
+    for (uint32_t j = 0; j < 10; j++) {   // the records / commands the multi-draw got
+        CHECK_EQ(t_cmd[5 * j], 3 + j); CHECK_EQ(t_cmd[5 * j + 2], (a.ibo + 6 * j) / 2); CHECK_EQ((int32_t)t_cmd[5 * j + 3], (int32_t)j); CHECK_EQ(t_cmd[5 * j + 4], j);
+        CHECK_EQ(t_rec[16 * j] & 0xff, j); CHECK_EQ(t_rec[16 * j + 8] & 0xffff, 16 * j);
+    }
+    { etr_vkn_pkt b = a; b.indirect = 1; CHECK_EQ(etr_vkn_merge_take(ctx, cb, &b, &ax), 0); }   // not mergeable: the caller flushes
+    etr_vkn_merge_flush(ctx);
+    CHECK_EQ(t_nj, 2); CHECK_EQ(t_j[1].kind, 0);   // the run of one: a plain draw
+    CHECK_EQ(count_kind(ctx, 1), 1);
+}
+static void *thr(void *u) { const int ctx = (int)(intptr_t)u; for (int r = 0; r < 50; r++) runs_on(ctx); return NULL; }
+static void run_runs(void) {
+    etr_vkn_merge_test_reset(1, 256);
+    runs_on(5);
+    CHECK_EQ(etr_vkn_merge_stat("runs"), 1); CHECK_EQ(etr_vkn_merge_stat("run_draws"), 10); CHECK_EQ(etr_vkn_merge_stat("single"), 1);
+    CHECK_EQ(etr_vkn_merge_stat("why:6"), 1); CHECK_EQ(etr_vkn_merge_stat("why:3"), 1);   // pipeline, indirect
+    // the longest run: 4
+    etr_vkn_merge_test_reset(1, 4); t_nj = 0;
+    etr_vkn_pkt a; etr_vkn_mx ax; mk(&a, &ax);
+    for (int k = 0; k < 9; k++) { etr_vkn_pkt b = a; b.dyn[0] += 16u * k; CHECK_EQ(etr_vkn_merge_take(7, (VkCommandBuffer)(uintptr_t)7, &b, &ax), 1); }
+    etr_vkn_merge_flush(7);
+    CHECK_EQ(t_nj, 3); CHECK(t_j[0].n == 4 && t_j[1].n == 4 && t_j[2].kind == 0); CHECK_EQ(etr_vkn_merge_stat("why:18"), 2);
+    // mode 2: checked, drawn one by one
+    etr_vkn_merge_test_reset(2, 256); t_nj = 0;
+    for (int k = 0; k < 5; k++) { etr_vkn_pkt b = a; b.vbo[0] += 16ull * k; b.vbo[1] += 12ull * k; b.pc[1] = (uint8_t)k; CHECK_EQ(etr_vkn_merge_take(7, (VkCommandBuffer)(uintptr_t)7, &b, &ax), 1); }
+    etr_vkn_merge_flush(7);
+    CHECK_EQ(t_nj, 5); CHECK_EQ(count_kind(7, 1), 0); CHECK_EQ(etr_vkn_merge_stat("checks"), 1); CHECK_EQ(etr_vkn_merge_stat("check_bad"), 0);
+    // off: nothing taken
+    etr_vkn_merge_test_reset(0, 256); CHECK_EQ(etr_vkn_merge_take(7, (VkCommandBuffer)(uintptr_t)7, &a, &ax), 0);
+    // two contexts on two threads
+    etr_vkn_merge_test_reset(1, 256);
+    pthread_t t1, t2; pthread_create(&t1, NULL, thr, (void *)(intptr_t)3); pthread_create(&t2, NULL, thr, (void *)(intptr_t)9);
+    pthread_join(t1, NULL); pthread_join(t2, NULL);
+    CHECK_EQ(etr_vkn_merge_stat("runs"), 100); CHECK_EQ(etr_vkn_merge_stat("run_draws"), 1000);
+    etr_vkn_merge_census();
+}
+
+static double now_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec * 1e6 + (double)t.tv_nsec / 1e3; }
+static void run_bench(void) {   // the merge's own CPU a draw (take + the run's record / command at its flush), runs of 32 (the host's ns, not the phone's)
+    etr_vkn_merge_test_reset(1, 256);
+    etr_vkn_pkt a; etr_vkn_mx ax; mk(&a, &ax);
+    enum { R = 20000, L = 32 };
+    const double t0 = now_us();
+    for (int r = 0; r < R; r++) {
+        t_nj = 0;
+        for (int k = 0; k < L; k++) { etr_vkn_pkt b = a; b.vbo[0] += 16ull * k; b.vbo[1] += 12ull * k; b.dyn[0] += 256u * k; b.ibo += 6ull * k; etr_vkn_merge_take(4, (VkCommandBuffer)(uintptr_t)4, &b, &ax); }
+        etr_vkn_merge_flush(4);
+    }
+    const double us = (now_us() - t0) / ((double)R * L);
+    CHECK_EQ(etr_vkn_merge_stat("runs"), R);
+    printf("bench: merge bookkeeping %.3f us a draw (runs of %d; packet copy, rule, record, command)\n", us, L);
+}
+int main(void) {
+    run_plan();
+    run_pair();
+    run_random();
+    run_runs();
+    run_bench();
+    printf("etr_vkn_merge_test: %d checks, %d failed\n", g_checks, g_fails);
+    return g_fails ? 1 : 0;
+}

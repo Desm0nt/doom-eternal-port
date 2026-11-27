@@ -24,7 +24,7 @@ void etr_vkn_vis_draw_end(etr_vkn_rec *r);     // matching end (nothing to undo 
 // "в" draws what "б" draws.
 // [3.5 26.11] variant: the pipeline key's variant byte for this writer (1 + its kind: vkn_vis.h VKN_VIS_W_*; another module = another
 // pipeline of the same draw state).
-typedef struct etr_vkn_vis_writer { VkShaderModule fs; VkDescriptorSetLayout dsl; VkDescriptorSet set; uint32_t dyn; uint8_t variant; } etr_vkn_vis_writer;
+typedef struct etr_vkn_vis_writer { VkShaderModule fs; VkDescriptorSetLayout dsl; VkDescriptorSet set; uint32_t dyn; uint8_t variant; uint32_t stamp; } etr_vkn_vis_writer;   // [3.6б] stamp: the bracket's (a merged run carries it in the record)
 int  etr_vkn_vis_writer_get(etr_vkn_rec *r, uint32_t set_index, etr_vkn_vis_writer *w);
 void etr_vkn_vis_writer_done(etr_vkn_rec *r, int written);
 // [3.5 26.11] Before etr_vkn_vis_writer_get: the size of the coming draw (indices; indirect = 1: the GPU's count). DM_VK_NATIVE_VIS_WMIN=N:
