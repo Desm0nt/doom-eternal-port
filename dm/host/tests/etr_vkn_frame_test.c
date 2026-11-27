@@ -49,12 +49,15 @@ int dm_vk_present_image(VkImage image, VkFormat format, uint32_t width, uint32_t
     mk_obj *o = mk_obj_of((uint64_t)(uintptr_t)image); pthread_mutex_lock(&mk_mu); g_pres_layout = o ? o->gpu_layout : VK_IMAGE_LAYOUT_UNDEFINED; pthread_mutex_unlock(&mk_mu);
     g_presented++; return 0;
 }
+static VkImage g_rest_img[64]; static int g_nrest_img;   // [pres 27.11]
 // [2.13] the presenter from the resting layout (vulkan_present.cpp): the layout the image is in when the presenter's buffer starts
 static int g_presented_rest; static VkImageLayout g_rest_seen;
 int dm_vk_present_image_rest(VkImage image, VkFormat format, uint32_t width, uint32_t height, VkImageLayout rest, const int32_t crop[4], int32_t interval) {
     (void)format; (void)width; (void)height; (void)crop; (void)interval;
     mk_obj *o = mk_obj_of((uint64_t)(uintptr_t)image); pthread_mutex_lock(&mk_mu); g_rest_seen = o ? o->gpu_layout : VK_IMAGE_LAYOUT_UNDEFINED; pthread_mutex_unlock(&mk_mu);
-    g_pres_layout = rest; g_presented_rest++; return 0;
+    g_pres_layout = rest; g_presented_rest++;
+    if (g_nrest_img < 64) g_rest_img[g_nrest_img++] = image;   // [pres 27.11] which image each present showed
+    return 0;
 }
 
 static int g_checks, g_fails;
@@ -176,6 +179,7 @@ static void setup(const char *submit_mode) {
     g_win.ntex = 2; g_win.tex[0] = (NVNtexture *)&g_tex[CTX_N + 1]; g_win.tex[1] = (NVNtexture *)&g_tex[CTX_N + 2]; g_win.interval = 1;
 }
 static void run_one(void) {
+    setenv("DM_VK_NATIVE_PRESENT_NOWAIT", "0", 1);   // [pres 27.11] the CPU gate: the checks below count its submit at the signal
     setenv("DM_VK_NATIVE_PRESENT_REST", "0", 1);   // [2.13] the 2.1 present (its own transition submit): the checks below
     setup(NULL);
     CHECK(etr_vkn_mode() == 1 && etr_vkn_frame_submit_level() == 1 && etr_vkn_pass_log_level() == 2);
@@ -211,6 +215,7 @@ static void run_each(void) {
     CHECK(h_submits == 0 && mk_val_errors == 0 && mk_errors == 0);
 }
 static void run_forced(void) {   // the signal never comes: the present forces the gate after DM_VK_NATIVE_GATE_MS (red)
+    setenv("DM_VK_NATIVE_PRESENT_NOWAIT", "0", 1);   // [pres 27.11]
     setenv("DM_VK_NATIVE_PRESENT_REST", "0", 1);
     setup(NULL);
     frame(0, 0);
@@ -227,6 +232,7 @@ static void run_forced(void) {   // the signal never comes: the present forces t
 
 // ---- [2.13] the present from the resting layout: no submit of ours; С4/1 had 3 a frame (head, gated tail, present) ----
 static void run_rest(void) {
+    setenv("DM_VK_NATIVE_PRESENT_NOWAIT", "0", 1);   // [pres 27.11] (run_nowait: the same frames with the GPU gate)
     setup(NULL);
     for (int f = 0; f < 6; f++) {
         frame(f, f >= 2);
@@ -240,6 +246,72 @@ static void run_rest(void) {
     etr_vkn_frame_census();
     CHECK(mk_val_errors == 0 && mk_errors == 0);
     fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+// ---- [pres 27.11] DM_VK_NATIVE_PRESENT_NOWAIT=1 (default): END_FRAME's event wait is waited for by the GPU; the present comes BEFORE the
+// signal (the order the engine can have: the job signals when it is done) and returns at once; the head and the tail go at the QueueFlush
+// (2 vkQueueSubmit, none at the signal, none for the present); the slot syncs of the head are done before the signal, END_FRAME's not;
+// the same window textures presented as run_rest; the signal that never comes is forced by the next wait after DM_VK_NATIVE_GATE_MS (red)
+static void print_seq(void) {   // [pres 27.11] the window texture of every present ("IMGSEQ": the same in both gate modes)
+    char q[70]; int n = 0;
+    for (int i = 0; i < g_nrest_img && n < 64; i++) { const vkn_img *a = etr_vkn_tex_img(&g_tex[CTX_N + 1]), *b = etr_vkn_tex_img(&g_tex[CTX_N + 2]); q[n++] = a && g_rest_img[i] == a->img ? '0' : b && g_rest_img[i] == b->img ? '1' : '?'; }
+    q[n] = 0; fprintf(stderr, "IMGSEQ %s.\n", q);
+}
+static uint64_t nw_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
+static double g_nw_present_ms;
+static void frame_nowait(int f, int gate, int signal) {
+    const int slot = f & 1;
+    for (int c = 0; c < CTX_N; c++) { CHECK(swait(&g_slot_sync[c][slot], UINT64_MAX) != NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED); begin(cbuf(c, slot)); }
+    for (int c = 0; c < CTX_N; c++) record(c, f);
+    if (gate) waitev(cbuf(CTX_N - 1, slot), &g_event, ++g_event_n);
+    const int m0 = mk_submits;
+    for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, slot))); qfence(&g_slot_sync[c][slot]); }
+    qfence(&g_frame_sync[slot]); flush();
+    g_submits_last = mk_submits - m0;
+    if (gate) {
+        CHECK(swait(&g_slot_sync[CTX_N - 2][slot], UINT64_MAX) != NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);   // the head: done without the signal
+        CHECK(swait(&g_slot_sync[CTX_N - 1][slot], 0) == NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);           // END_FRAME: the GPU waits at the gate
+    }
+    const uint64_t t0 = nw_now();
+    present(&g_win, acquire(&g_win, &g_acq_sync));   // before the signal
+    const double ms = (nw_now() - t0) / 1e6; if (ms > g_nw_present_ms) g_nw_present_ms = ms;
+    if (gate && signal) evsig(&g_event, g_event_n);   // the upload job, after the present
+    if (f >= 1) CHECK(swait(&g_frame_sync[(f - 1) & 1], UINT64_MAX) != NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
+}
+static void run_nowait(void) {
+    setup(NULL);
+    for (int f = 0; f < 6; f++) { frame_nowait(f, f >= 2, 1); CHECK(g_submits_last == (f >= 2 ? 2 : 1)); }   // head + tail at the flush
+    CHECK(swait(&g_frame_sync[1], UINT64_MAX) != NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
+    CHECK(g_presented == 0 && g_presented_rest == 6);
+    CHECK(g_pres_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && g_rest_seen == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    vkn_mtf_stats s; vkn_mtf_stats_get(&s);
+    CHECK(s.presents == 6 && s.presents_rest == 6 && s.submits_by[VKN_MTF_C_PRESENT_OWN] == 0 && s.submits_by[VKN_MTF_C_POKE] == 0 && s.submits_by[VKN_MTF_C_FLUSH] == 10);
+    CHECK(s.gg_gates == 4 && s.gg_open_poke == 4 && s.gg_forced == 0 && s.gg_fallback == 0 && s.presents_waited == 0 && s.gate_forced == 0 && s.gate_opens_poke == 0);
+    fprintf(stderr, "nowait: the present took %.2f ms at most (gate cap 20 ms)\n", g_nw_present_ms);
+    CHECK(g_nw_present_ms < 10.0);
+    print_seq();
+    etr_vkn_frame_census();
+    CHECK(mk_val_errors == 0 && mk_errors == 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+static void run_rest_order(void) {   // run_rest's frames in frame_nowait's order with the CPU gate: the reference image sequence
+    setenv("DM_VK_NATIVE_PRESENT_NOWAIT", "0", 1);
+    setup(NULL);
+    for (int f = 0; f < 6; f++) frame(f, f >= 2);
+    CHECK(swait(&g_frame_sync[1], UINT64_MAX) != NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
+    CHECK(g_presented_rest == 6 && mk_val_errors == 0 && mk_errors == 0);
+    print_seq();
+}
+static void run_nowait_forced(void) {   // the signal never comes: nothing waits for it at the present; the frame's SyncWait forces it (red)
+    setup(NULL);
+    frame_nowait(0, 0, 0);
+    frame_nowait(1, 1, 0);
+    CHECK(g_nw_present_ms < 10.0);
+    const uint64_t t0 = nw_now();
+    CHECK(swait(&g_frame_sync[1], UINT64_MAX) != NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
+    CHECK(nw_now() - t0 >= 15000000ull);   // DM_VK_NATIVE_GATE_MS = 20
+    vkn_mtf_stats s; vkn_mtf_stats_get(&s); CHECK(s.gg_forced == 1 && s.gate_forced == 0 && s.fence_timeouts == 0);
+    etr_vkn_frame_census();
+    CHECK(mk_val_errors == 0 && mk_errors == 0);
 }
 // ---- [2.13] fence marks: a CommandBufferFenceSync is done where it stands in the buffer, before the submit's fence ----
 // ---- [pace 26.11] paced at 60 Hz on the real clock; the END_FRAME gate opened by another thread while the present waits for it ----
@@ -270,6 +342,7 @@ static void frame_paced(int f, int acq_first) {
     if (f >= 1) CHECK(swait(&g_frame_sync[(f - 1) & 1], UINT64_MAX) != NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
 }
 static void run_paced(void) {
+    setenv("DM_VK_NATIVE_PRESENT_NOWAIT", "0", 1);   // [pres 27.11] (the present waits for the other thread's signal: the CPU gate)
     setenv("DM_VK_NATIVE_PACE", "1", 1);   // [owner 26.11] the default is uncapped now: the paced mode is asked for
     setup(NULL);
     static const etr_vkn_pace_ops ops = {rc_now, rc_wait, rc_period};
@@ -390,6 +463,15 @@ int main(void) {
     CHECK(run(run_forced, "run_forced", out, sizeof out) == 0); HAS(RED "[vkn] mtf: the event wait of context 12"); HAS("(needed by the present)");
     CHECK(run(run_rest, "run_rest", out, sizeof out) == 0); HAS("DM_VK_NATIVE_PRESENT_REST=1 (the presenter takes the image from its resting layout");   // [2.13]
     HAS("vkQueueSubmit a frame by cause: QueueFlush 1.00, event signal (gated tail) 0.67"); HAS("presents from the resting layout 6"); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+    // [pres 27.11] the GPU gate (default): no wait at the present, the same images as the CPU gate
+    static char ref[1 << 21];
+    CHECK(run(run_rest_order, "run_rest_order", ref, sizeof ref) == 0);
+    CHECK(run(run_nowait, "run_nowait", out, sizeof out) == 0); HAS("DM_VK_NATIVE_PRESENT_NOWAIT=1 (END_FRAME's event wait on the GPU");
+    HAS("gated tails waited on the GPU 0.67 a frame (opened by the signal 4, by a poll 0, forced 0)"); HAS("presents that waited for a gate 0");
+    HAS("vkQueueSubmit a frame by cause: QueueFlush 1.67;"); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+    { const char *a = strstr(ref, "IMGSEQ "), *b = strstr(out, "IMGSEQ "); CHECK(a && b);
+      if (a && b) { const size_t la = strcspn(a, "."), lb = strcspn(b, "."); CHECK(la == lb && la == 13 && !strncmp(a, b, la)); printf("  presented: CPU gate %.13s, GPU gate %.13s\n", a, b); } }
+    CHECK(run(run_nowait_forced, "run_nowait_forced", out, sizeof out) == 0); HAS(RED "[vkn] mtf: the GPU-waited event gate of context 12");
     CHECK(run(run_nonvn, "run_nonvn", out, sizeof out) == 0); HAS("[vkn] no-NVN path (3.4): DM_VK_NATIVE_NONVN=0x1f"); CHECK(strstr(out, "VAL 0 MK 0") != NULL);   // [3.4]
     CHECK(run(run_marks, "run_marks", out, sizeof out) == 0); HAS("DM_VK_NATIVE_FENCEMARK=1 (CommandBufferFenceSync signals where it stands");
     HAS("set at the fence 3, at the end of the buffer (fenced in a pass) 3"); CHECK(strstr(out, "VAL 0 MK 0") != NULL);

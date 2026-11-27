@@ -39,6 +39,7 @@
 #include <sys/mman.h>
 #include <sys/syscall.h>   // [3.4] memfd_create (mk_fd_ext)
 #include <unistd.h>
+#include <time.h>     // [ETERNAL pres] nanosleep (a wait behind a blocked queue)
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -106,6 +107,7 @@ typedef struct mk_obj {
     uint64_t ev_first; int began;                                 // command buffer: log sequence number of its last begin
     uint64_t inh_rp; uint32_t inh_sub, inh_flags; int inh;        // [P10 fix 3] command buffer: the begin's flags and inheritance (render pass, subpass)
     uint64_t pend_seq;                                            // command buffer / fence: submission sequence while in flight (0 = not)
+    uint64_t wait_ev; int ev_defer;                               // [ETERNAL pres] command buffer: the event its vkCmdWaitEvents waits on; event: set when the queue moves on
     uint64_t *uses; uint32_t nuses, capuses;                      // command buffer: objects its last submitted recording uses
     uint32_t max_sets, nsets;                                     // descriptor pool
     VkDescriptorSetLayout set_layout; uint64_t dpool; mk_dw *dw; uint32_t ndw;   // descriptor set
@@ -160,6 +162,7 @@ enum { MK_E_BEGIN_CB = 1, MK_E_END_CB, MK_E_SUBMIT, MK_E_PRESENT, MK_E_PRESENT_W
        MK_E_NEXT_SUBPASS, MK_E_EXECUTE,                                          // [P10] a[0] of EXECUTE: one secondary buffer (an entry each)
        MK_E_FILL_BUF,                                                            // [ETERNAL pool] a[0] buffer, off[0] offset, off[1] size, u[0] word
        MK_E_SET_EVENT,                                                           // [ETERNAL 2.13] a[0] event, u[0] stage mask
+       MK_E_WAIT_EVENT,                                                          // [ETERNAL pres] a[0] event, u[0] src stages, u[1] dst stages, u[2] src access
        MK_E_N };
 static const char *const mk_ev_name[MK_E_N] MK_U = {"?", "begin", "end", "submit", "present", "present-wait", "barrier", "copy-buf-img", "copy-img",
     "blit", "clear-color-img", "clear-ds-img", "begin-rp", "end-rp", "clear-att", "bind-pipe", "bind-sets", "bind-vb", "bind-ib", "viewport",
@@ -169,7 +172,8 @@ static const char *const mk_ev_name[MK_E_N] MK_U = {"?", "begin", "end", "submit
     "copy-img-buf",                                                      // [stage 5.1 A5]
     "next-subpass", "execute",                                           // [P10]
     "fill-buf",                                                          // [ETERNAL pool]
-    "set-event"};                                                        // [ETERNAL 2.13]
+    "set-event",                                                         // [ETERNAL 2.13]
+    "wait-event"};                                                       // [ETERNAL pres]
 typedef struct mk_ev {
     int op; VkCommandBuffer cb; uint64_t seq;
     uint64_t a[4];                 // handles (image / buffer / pipeline / set / pass / framebuffer / fence), by op
@@ -657,7 +661,7 @@ VkResult vkBeginCommandBuffer(VkCommandBuffer cb, const VkCommandBufferBeginInfo
     if (mk_fail_begin > 0) { mk_fail_begin--; pthread_mutex_unlock(&mk_mu); return VK_ERROR_OUT_OF_DEVICE_MEMORY; }
     mk_obj *o = mk_cb(cb, "vkBeginCommandBuffer", 0);
     if (o && o->pend_seq) mk_err("vkBeginCommandBuffer of a command buffer still in flight");
-    if (o) { o->cb_state = 1; o->ev_first = mk_log(cb, MK_E_BEGIN_CB)->seq; o->began = 1;
+    if (o) { o->cb_state = 1; o->ev_first = mk_log(cb, MK_E_BEGIN_CB)->seq; o->began = 1; o->wait_ev = 0;
         o->inh_flags = bi ? bi->flags : 0; o->inh = bi && bi->pInheritanceInfo; o->inh_rp = o->inh ? (uint64_t)(uintptr_t)bi->pInheritanceInfo->renderPass : 0; o->inh_sub = o->inh ? bi->pInheritanceInfo->subpass : 0; }
     pthread_mutex_unlock(&mk_mu); return VK_SUCCESS;
 }
@@ -679,7 +683,13 @@ VkResult vkResetFences(VkDevice d, uint32_t n, const VkFence *f) {
     pthread_mutex_unlock(&mk_mu); return VK_SUCCESS;
 }
 // The GPU finishes every submission up to sequence s (queue order): their fences signal, their command buffers leave flight. Under mk_mu.
+// [ETERNAL pres] the GPU blocked on vkCmdWaitEvents of an unset event: everything submitted from that submission on stays in flight (queue
+// order) until the host sets the event (vkSetEvent); several blocks queue up in submission order
+typedef struct { uint64_t seq, ev; } mk_blk_t;
+static mk_blk_t mk_blk[16] MK_U; static uint32_t mk_nblk MK_U; static uint64_t mk_blocked_submits MK_U, mk_blocked_waits MK_U;
+static uint64_t mk_blk_lim(void) { return mk_nblk ? mk_blk[0].seq : ~0ull; }   // under mk_mu: the first submission that cannot finish
 static void mk_gpu_done_upto(uint64_t s) {
+    if (s >= mk_blk_lim()) s = mk_blk_lim() - 1;   // [ETERNAL pres]
     for (uint32_t i = 0; i < mk_nobj; i++) {
         mk_obj *o = mk_obj_tab[i];
         if ((o->kind == MK_FENCE || o->kind == MK_CB) && o->pend_seq && o->pend_seq <= s) { o->pend_seq = 0; if (o->kind == MK_FENCE) o->signaled = 1; }
@@ -690,6 +700,11 @@ VkResult vkWaitForFences(VkDevice d, uint32_t n, const VkFence *f, VkBool32 all,
     (void)d; (void)all; (void)timeout; VkResult r = VK_SUCCESS; pthread_mutex_lock(&mk_mu);
     for (uint32_t i = 0; i < n; i++) {
         mk_obj *o = mk_find((uint64_t)(uintptr_t)f[i], MK_FENCE);
+        if (o && !o->signaled && o->pend_seq && o->pend_seq >= mk_blk_lim()) {   // [ETERNAL pres] behind an unset event the GPU waits on
+            mk_blocked_waits++; r = VK_TIMEOUT;
+            if (timeout) { pthread_mutex_unlock(&mk_mu); struct timespec ts = {0, timeout < 100000 ? (long)timeout : 100000}; nanosleep(&ts, NULL); pthread_mutex_lock(&mk_mu); }
+            continue;
+        }
         if (o && !o->signaled && o->pend_seq) {   // in flight (mk_fence_hold): the GPU finishes it now, unless it is stuck
             mk_ev *e = mk_log(VK_NULL_HANDLE, MK_E_WAIT); e->a[0] = (uint64_t)(uintptr_t)f[i];
             if (mk_fence_stuck) { r = VK_TIMEOUT; continue; }
@@ -727,6 +742,12 @@ VkResult vkQueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFence fe
         const VkCommandBuffer cb = si[i].pCommandBuffers[j];
         mk_obj *o = mk_cb(cb, "vkQueueSubmit", 2); mk_last_submitted = cb;
         mk_ev *e = mk_log(cb, MK_E_SUBMIT); e->a[0] = (uint64_t)(uintptr_t)fence; e->qlock = mk_qlock_depth; e->u[0] = (uint32_t)s;
+        if (o && o->wait_ev) {   // [ETERNAL pres] the GPU front end waits here until the host sets the event
+            const mk_obj *ev = mk_find(o->wait_ev, MK_EVENT);
+            if (!ev) mk_err("submit of a vkCmdWaitEvents of a dead event");
+            else if (!ev->signaled) { if (mk_nblk < 16) { mk_blk[mk_nblk].seq = s; mk_blk[mk_nblk].ev = o->wait_ev; mk_nblk++; } else mk_err("mock: too many blocked waits"); }
+        }
+        if (o && mk_nblk) { mk_blocked_submits++; o->pend_seq = s; }   // [ETERNAL pres] (in flight until the block goes)
         if (o) { mk_replay(o, cb); if (mk_fence_hold) o->pend_seq = s; if (mk_exec_xfer) mk_xfer_exec(o, cb); mk_events_exec(o, cb); }
         if (o && mk_jr_on) mk_jr_submit(o, cb, e);   // [stage 5.5]
     }
@@ -734,7 +755,7 @@ VkResult vkQueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFence fe
     if (fence) {
         mk_obj *o = mk_find((uint64_t)(uintptr_t)fence, MK_FENCE);
         if (!o || o->signaled || o->pend_seq) mk_err("submit with a dead, signalled or pending fence");
-        else if (mk_fence_hold) o->pend_seq = s; else o->signaled = 1;
+        else if (mk_fence_hold || mk_nblk) o->pend_seq = s; else o->signaled = 1;   // [ETERNAL pres] (blocked: pending)
     }
     mk_submits++;
     pthread_mutex_unlock(&mk_mu); return VK_SUCCESS;
@@ -809,6 +830,7 @@ static void mk_events_exec(const mk_obj *cbo, VkCommandBuffer cb) {   // under m
         mk_obj *ev = mk_find(e->a[0], MK_EVENT);
         if (!ev) { mk_err("submit of a vkCmdSetEvent of a dead event"); continue; }
         ev->pend_seq = mk_sub_seq;
+        if (mk_nblk) { ev->ev_defer = 1; continue; }   // [ETERNAL pres] behind a GPU wait: set when the queue moves on
         if (!mk_event_hold) { ev->signaled = 1; mk_events_set++; }
     }
 }
@@ -823,12 +845,46 @@ VkResult vkGetEventStatus(VkDevice d, VkEvent e) {
     if (!o) mk_err("vkGetEventStatus of a dead event"); else r = o->signaled ? VK_EVENT_SET : VK_EVENT_RESET;
     pthread_mutex_unlock(&mk_mu); return r;
 }
-VkResult vkSetEvent(VkDevice d, VkEvent e) { (void)d; pthread_mutex_lock(&mk_mu); mk_obj *o = mk_find(MK_H(e), MK_EVENT); if (o) o->signaled = 1; else mk_err("vkSetEvent of a dead event"); pthread_mutex_unlock(&mk_mu); return VK_SUCCESS; }
+// [ETERNAL pres] the blocks whose events are set go (in order); what they held finishes (fences / buffers / deferred events) unless mk_fence_hold
+static void mk_unblock(void) {   // under mk_mu
+    uint32_t k = 0;
+    while (k < mk_nblk) { const mk_obj *ev = mk_find(mk_blk[k].ev, MK_EVENT); if (ev && !ev->signaled) break; k++; }
+    if (!k) return;
+    memmove(mk_blk, mk_blk + k, sizeof mk_blk[0] * (mk_nblk - k)); mk_nblk -= k;
+    const uint64_t lim = mk_blk_lim();
+    for (uint32_t i = 0; i < mk_nobj; i++) {
+        mk_obj *o = mk_obj_tab[i];
+        if (o->kind == MK_EVENT && o->ev_defer && o->pend_seq < lim) { o->ev_defer = 0; if (!mk_event_hold) { o->signaled = 1; mk_events_set++; } }
+        if (!mk_fence_hold && (o->kind == MK_FENCE || o->kind == MK_CB) && o->pend_seq && o->pend_seq < lim) { o->pend_seq = 0; if (o->kind == MK_FENCE) o->signaled = 1; }
+    }
+}
+VkResult vkSetEvent(VkDevice d, VkEvent e) { (void)d; pthread_mutex_lock(&mk_mu); mk_obj *o = mk_find(MK_H(e), MK_EVENT); if (o) { o->signaled = 1; mk_unblock(); } else mk_err("vkSetEvent of a dead event"); pthread_mutex_unlock(&mk_mu); return VK_SUCCESS; }
+// [ETERNAL pres] vkCmdWaitEvents on events the host sets (the only use): srcStageMask HOST (VUID-vkCmdWaitEvents-srcStageMask-01158), outside a render
+// pass (VUID-vkCmdWaitEvents-pEvents-01163), the host writes made visible (a memory barrier from HOST_WRITE); one event a call in this mock
+void vkCmdWaitEvents(VkCommandBuffer cb, uint32_t n, const VkEvent *evs, VkPipelineStageFlags src, VkPipelineStageFlags dst, uint32_t nm, const VkMemoryBarrier *mb,
+                     uint32_t nbb, const VkBufferMemoryBarrier *bb, uint32_t nib, const VkImageMemoryBarrier *ib) {
+    (void)nbb; (void)bb; (void)nib; (void)ib;
+    pthread_mutex_lock(&mk_mu);
+    mk_obj *o = mk_find(MK_H(cb), MK_CB);
+    int rp = 0;
+    if (o) for (uint64_t q = o->ev_first + 1; q < mk_seq; q++) { const mk_ev *x = mk_ev_at(q); if (x && x->cb == cb) rp += x->op == MK_E_BEGIN_RP ? 1 : x->op == MK_E_END_RP ? -1 : 0; }
+    if (rp > 0) mk_err("vkCmdWaitEvents of a host-set event inside a render pass");
+    if (!(src & VK_PIPELINE_STAGE_HOST_BIT)) mk_err("vkCmdWaitEvents without VK_PIPELINE_STAGE_HOST_BIT in srcStageMask (a host-set event)");
+    if (!nm || !(mb[0].srcAccessMask & VK_ACCESS_HOST_WRITE_BIT)) mk_err("vkCmdWaitEvents: host writes not made visible (no HOST_WRITE memory barrier)");
+    if (n != 1) mk_err("mock: vkCmdWaitEvents of %u events", n);
+    for (uint32_t i = 0; i < n; i++) {
+        mk_ev *e = mk_cmd(cb, "vkCmdWaitEvents", MK_E_WAIT_EVENT); e->a[0] = MK_H(evs[i]); e->u[0] = src; e->u[1] = dst; e->u[2] = nm ? mb[0].srcAccessMask : 0;
+        if (!mk_find(MK_H(evs[i]), MK_EVENT)) mk_err("vkCmdWaitEvents of a dead event");
+        if (o) o->wait_ev = MK_H(evs[i]);
+    }
+    pthread_mutex_unlock(&mk_mu);
+}
 VkResult vkResetEvent(VkDevice d, VkEvent e) {
     (void)d; pthread_mutex_lock(&mk_mu); mk_obj *o = mk_find(MK_H(e), MK_EVENT);
     if (!o) mk_err("vkResetEvent of a dead event");
     else {
         for (uint32_t i = 0; i < mk_nobj; i++) { const mk_obj *c = mk_obj_tab[i]; if (c->kind == MK_CB && c->live && c->pend_seq && c->pend_seq >= o->pend_seq && o->pend_seq) { mk_err("vkResetEvent of an event a command buffer in flight sets"); break; } }
+        for (uint32_t i = 0; i < mk_nblk; i++) if (mk_blk[i].ev == MK_H(e)) mk_err("vkResetEvent of an event the GPU waits on");   // [ETERNAL pres]
         o->signaled = 0;
     }
     pthread_mutex_unlock(&mk_mu); return VK_SUCCESS;
@@ -1049,6 +1105,8 @@ PFN_vkVoidFunction vkGetDeviceProcAddr(VkDevice d, const char *name) {
         if (!strcmp(name, "vkResetEvent")) return (PFN_vkVoidFunction)vkResetEvent;
         if (!strcmp(name, "vkGetEventStatus")) return (PFN_vkVoidFunction)vkGetEventStatus;
         if (!strcmp(name, "vkCmdSetEvent")) return (PFN_vkVoidFunction)vkCmdSetEvent;
+        if (!strcmp(name, "vkCmdWaitEvents")) return (PFN_vkVoidFunction)vkCmdWaitEvents;   // [ETERNAL pres]
+        if (!strcmp(name, "vkSetEvent")) return (PFN_vkVoidFunction)vkSetEvent;
     }
     return NULL;
 }

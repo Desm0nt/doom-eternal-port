@@ -27,7 +27,9 @@ enum { FENCE_CAP_NS = 5000000000ull };
 enum { B_IDLE, B_REC, B_ENDED, B_LISTED, B_SUBMITTED };
 
 typedef struct { uint64_t serial; uint8_t state, gated; const volatile uint32_t *gw; int gmode; uint32_t gval;
-                 VkEvent ev[VKN_MTF_MARKS]; uint32_t nmark, gen; } mtf_buf;   // [2.13] the fence marks of this buffer; gen: its begins (atomic)
+                 VkEvent ev[VKN_MTF_MARKS]; uint32_t nmark, gen;   // [2.13] the fence marks of this buffer; gen: its begins (atomic)
+                 VkEvent gev; VkCommandBuffer gcb; uint8_t gg, gset; uint64_t gsince; } mtf_buf;   // [pres 27.11] its GPU-waited gate: the event, the
+                 // pre-recorded wait buffer (made once), submitted with the GPU wait / the host set it, when it was submitted (CPU ns)
 typedef struct { uint32_t slot; int open; mtf_buf b[VKN_MT_RING]; } mtf_ctx;
 typedef struct { VkFence fence; uint64_t last; uint8_t busy, freeme; uint32_t waiters; } mtf_sub;
 typedef struct { uint32_t ctx, slot; uint64_t serial; uint64_t blocked_ns; } mtf_item;
@@ -54,7 +56,10 @@ static struct {
     vkn_mtf_fail_fn fail_fn; int lost_stop, failed_once; _Atomic int lost; uint32_t cur_mask;
     // [ovl 27.11] the timeline: its hook, the GPU stamps (query pool of 2 x STAMPS, the ring of buffer pairs; made at the first submit)
     vkn_mtf_tl_fn tl; VkQueryPool sq; mtf_stamp stamp[STAMPS]; uint32_t st_cur; int st_tried; double tick_ns;
+    // [pres 27.11] the GPU-waited gates: entry points (vkGetDeviceProcAddr, as the marks'), how many are submitted and still closed (under mu)
+    PFN_vkCmdWaitEvents ev_cmd_wait; PFN_vkSetEvent ev_set; uint32_t gpend;
 } g = {.mu = PTHREAD_MUTEX_INITIALIZER};
+static void gg_check_locked(int force, int by_poke);   // [pres 27.11] below the gates
 #define ST(f, v) __atomic_add_fetch(&g.st.f, (v), __ATOMIC_RELAXED)
 static uint64_t done_get(void) { return atomic_load_explicit(&g.done, memory_order_acquire); }
 static void done_set(uint64_t s) { uint64_t d = done_get(); while (s > d && !atomic_compare_exchange_weak_explicit(&g.done, &d, s, memory_order_acq_rel, memory_order_acquire)) {} }
@@ -87,6 +92,8 @@ void vkn_mtf_test_set_submit(int m);   // host tests: the submit mode at run tim
 void vkn_mtf_test_set_submit(int m) { pthread_mutex_lock(&g.mu); g.cfg.submit = m; pthread_mutex_unlock(&g.mu); }
 void vkn_mtf_test_set_stamps(int on);   // [ovl 27.11] host tests: the timeline's stamps at run time (made at the next submit)
 void vkn_mtf_test_set_stamps(int on) { pthread_mutex_lock(&g.mu); g.cfg.stamps = on; pthread_mutex_unlock(&g.mu); }
+void vkn_mtf_test_set_gpu_gate(int on);   // [pres 27.11] host tests: the GPU-waited gates at run time
+void vkn_mtf_test_set_gpu_gate(int on) { pthread_mutex_lock(&g.mu); g.cfg.gpu_gate = on; pthread_mutex_unlock(&g.mu); }
 int vkn_mtf_init(const vkn_mtf_cfg *cfg) {
     if (g.on) return 0;
     if (!cfg || !cfg->nctx || cfg->nctx > VKN_MT_CTX_MAX || !vkn_mt_on()) { vkn_logf(RED "mtf: bad configuration or vkn_mt not initialised"); return -1; }
@@ -121,6 +128,8 @@ static int vk_init_locked(void) {
     g.ev_reset = (PFN_vkResetEvent)vkGetDeviceProcAddr(g.dev, "vkResetEvent"); g.ev_status = (PFN_vkGetEventStatus)vkGetDeviceProcAddr(g.dev, "vkGetEventStatus");
     g.ev_cmd_set = (PFN_vkCmdSetEvent)vkGetDeviceProcAddr(g.dev, "vkCmdSetEvent");
     if (!g.ev_create || !g.ev_destroy || !g.ev_reset || !g.ev_status || !g.ev_cmd_set) { g.ev_create = NULL; vkn_logf(RED "mtf: no VkEvent entry points: fence marks off (a CommandBufferFenceSync is done with its submit)"); }
+    g.ev_cmd_wait = (PFN_vkCmdWaitEvents)vkGetDeviceProcAddr(g.dev, "vkCmdWaitEvents"); g.ev_set = (PFN_vkSetEvent)vkGetDeviceProcAddr(g.dev, "vkSetEvent");   // [pres 27.11]
+    if (g.cfg.gpu_gate && (!g.ev_create || !g.ev_cmd_wait || !g.ev_set)) vkn_logf(RED "mtf: no vkCmdWaitEvents / vkSetEvent: event gates stay on the CPU (the present waits for the gated tail, as DM_VK_NATIVE_PRESENT_NOWAIT=0)");
     vkn_logf("mtf: native frame ready: %u contexts x %d ring buffers, %s, %d fences, prologue ring %d, gate cap %u ms, presenter %s", g.cfg.nctx, VKN_MT_RING,
              g.cfg.submit == VKN_MTF_SUBMIT_ONE ? "one vkQueueSubmit of the frame list at the engine's QueueFlush (DM_VK_NATIVE_SUBMIT=1)" : "one vkQueueSubmit per queued buffer (DM_VK_NATIVE_SUBMIT=0, as the game)",
              SUBS, PRO_RING, g.cfg.gate_ms, dm_vk_present_image ? "dm_vk_present_image" : "none (frames are not shown)");
@@ -131,6 +140,7 @@ static int vk_init_locked(void) {
 static void sub_free(mtf_sub *s) { s->busy = 0; s->freeme = 0; }
 // Every in-flight submit whose fence signalled: done; slot free (or freed by its last waiter). Under mu.
 static void reap_locked(void) {
+    gg_check_locked(1, 0);   // [pres 27.11] (every poll of the GPU also opens / forces the GPU-waited gates; nothing when none is closed)
     for (int i = 0; i < SUBS; i++) {
         mtf_sub *s = &g.sub[i];
         if (!s->busy || s->freeme) continue;
@@ -151,6 +161,7 @@ static mtf_sub *sub_take_locked(void) {
     mtf_sub *old = NULL;
     for (int i = 0; i < SUBS; i++) if (!g.sub[i].freeme && (!old || g.sub[i].last < old->last)) old = &g.sub[i];
     if (!old) return NULL;
+    gg_check_locked(2, 0);   // [pres 27.11] (64 submits in flight: never in a frame; a closed GPU gate must not hang this wait under mu)
     const uint64_t t0 = vkn_now_ns();
     const VkResult r = vkWaitForFences(g.dev, 1, &old->fence, VK_TRUE, FENCE_CAP_NS);
     ST(ring_waits, 1); ST(ring_wait_ns, vkn_now_ns() - t0);
@@ -167,6 +178,7 @@ static int pro_open_locked(void) {
     const uint32_t k = g.pro_cur % PRO_RING;
     if (g.pro_serial[k] > done_get()) {   // its last submit still runs: wait (rare: 8 submits back)
         reap_locked();
+        if (g.pro_serial[k] > done_get()) gg_check_locked(2, 0);   // [pres 27.11] (8 submits back: never in a frame; no closed GPU gate under mu)
         for (int i = 0; i < SUBS && g.pro_serial[k] > done_get(); i++) {
             mtf_sub *s = &g.sub[i];
             if (s->busy && !s->freeme && s->last >= g.pro_serial[k]) { const VkResult r = vkWaitForFences(g.dev, 1, &s->fence, VK_TRUE, FENCE_CAP_NS); if (r == VK_SUCCESS) done_set(s->last); else ST(fence_timeouts, 1); }
@@ -182,7 +194,7 @@ int vkn_mtf_prologue(vkn_mtf_pro_fn fn, void *arg) {
     if (!g.on || !fn) return -1;
     pthread_mutex_lock(&g.mu);
     int rc = -1;
-    if (!vk_init_locked() && !pro_open_locked()) { fn(g.pro[g.pro_cur % PRO_RING], arg); g.pro_cmds++; ST(prologue_cmds, 1); rc = 0; }
+    if (!vk_init_locked() && !pro_open_locked()) { fn(g.pro[g.pro_cur % PRO_RING], arg); g.pro_cmds++; ST(prologue_cmds, 1); if (g.gpend) ST(gg_pro_behind, 1); rc = 0; }
     pthread_mutex_unlock(&g.mu);
     return rc;
 }
@@ -214,8 +226,12 @@ static void stamps_init_locked(void) {
     vkn_logf("mtf: frame timeline stamps on: %d pairs, %.3f ns a tick", STAMPS, g.tick_ns);
 }
 // ---- submit (under mu): [the open prologue] + bufs, one vkQueueSubmit, one fence; *serial = the newest item it carries ----
-static int submit_locked(VkCommandBuffer *bufs, uint32_t n, uint64_t last) {
-    VkCommandBuffer all[LIST + 4]; uint32_t k = 0;
+// [pres 27.11] nb buffers in bufs carrying nitems list items (a GPU-waited gate adds its wait buffer before its item); tlflag goes to the
+// timeline's cause (VKN_MTF_TL_CAUSE_GPU_TAIL: this submit is a tail whose gate the GPU waits for)
+static int submit_x_locked(VkCommandBuffer *bufs, uint32_t nb, uint32_t nitems, uint64_t last, uint32_t tlflag);
+static int submit_locked(VkCommandBuffer *bufs, uint32_t n, uint64_t last) { return submit_x_locked(bufs, n, n, last, 0); }
+static int submit_x_locked(VkCommandBuffer *bufs, uint32_t nb, uint32_t nitems, uint64_t last, uint32_t tlflag) {
+    VkCommandBuffer all[2 * LIST + 4]; uint32_t k = 0; const uint32_t n = nitems;
     int pro = -1, st = -1;
     if (g.cfg.stamps && !g.st_tried) stamps_init_locked();
     if (g.sq && g.cfg.stamps) {   // [ovl 27.11] a free stamp pair (its last submit finished; unread samples are dropped)
@@ -227,7 +243,7 @@ static int submit_locked(VkCommandBuffer *bufs, uint32_t n, uint64_t last) {
         if (vkEndCommandBuffer(g.pro[pk]) == VK_SUCCESS) { all[k++] = g.pro[pk]; pro = (int)pk; ST(prologues, 1); }
         g.pro_open = 0; g.pro_cur++;
     }
-    for (uint32_t i = 0; i < n && k < LIST + 2; i++) all[k++] = bufs[i];
+    for (uint32_t i = 0; i < nb && k < 2 * LIST + 2; i++) all[k++] = bufs[i];
     if (k == (st >= 0 ? 1u : 0u)) return 0;
     if (st >= 0) all[k++] = g.stamp[st].bot;
     if (atomic_load_explicit(&g.lost, memory_order_acquire)) { ST(lost_submits_dropped, 1); done_set(last); if (pro >= 0) g.pro_serial[pro] = 0; return -1; }   // [С4/1 fast28] the device is gone
@@ -249,8 +265,8 @@ static int submit_locked(VkCommandBuffer *bufs, uint32_t n, uint64_t last) {
     if (last > g.submitted) g.submitted = last;
     ST(submits, 1); ST(submit_bufs, n); ST(submits_by[g.cause < VKN_MTF_C_N ? g.cause : VKN_MTF_C_QUEUE], 1);
     g.nlast = k < LAST_MAX ? k : LAST_MAX; memcpy(g.last, all, sizeof all[0] * g.nlast);
-    if (st >= 0) { mtf_stamp *p = &g.stamp[st]; p->used = 1; p->read = 0; p->last = last; p->cpu_ns = t_sub; p->nbuf = n; p->cause = (uint32_t)g.cause; g.st_cur++; }
-    if (g.tl) g.tl(VKN_MTF_TL_SUBMIT, last, (uint64_t)n | (uint64_t)(uint32_t)g.cause << 32, t_sub);
+    if (st >= 0) { mtf_stamp *p = &g.stamp[st]; p->used = 1; p->read = 0; p->last = last; p->cpu_ns = t_sub; p->nbuf = n; p->cause = (uint32_t)g.cause | tlflag; g.st_cur++; }
+    if (g.tl) g.tl(VKN_MTF_TL_SUBMIT, last, (uint64_t)n | (uint64_t)((uint32_t)g.cause | tlflag) << 32, t_sub);
     return 0;
 }
 void vkn_mtf_set_tl(vkn_mtf_tl_fn fn) { pthread_mutex_lock(&g.mu); g.tl = fn; pthread_mutex_unlock(&g.mu); }
@@ -279,13 +295,64 @@ static int gate_open(const mtf_buf *b) {
     const uint32_t v = __atomic_load_n(b->gw, __ATOMIC_ACQUIRE);
     return b->gmode == VKN_MTF_GATE_GEQUAL_WRAP ? (int32_t)(v - b->gval) >= 0 : v == b->gval;
 }
+// ---- [pres 27.11] GPU-waited gates (cfg.gpu_gate) ----
+// The engine's CommandBufferWaitEvent is a wait of the GPU front end on the event's memory word (Horizon / NVN: the CPU never waits; the
+// job 0x33a7490 writes the word with EventSignal while the GPU runs the frame). Here: the buffer's own VkEvent and a buffer recorded once
+// with vkCmdWaitEvents(HOST -> ALL_COMMANDS, host writes made visible to every later access) go right before the gated buffer in the same
+// vkQueueSubmit, so the whole gated buffer waits on the GPU, as the CPU gate held the whole buffer (the engine records the wait first in
+// END_FRAME); the host sets the event once the word holds the value. Legal (VUID-vkCmdWaitEvents-pEvents-01163): outside a render pass,
+// srcStageMask = HOST. Under mu.
+enum { GATE_SLICE_NS = 500000 };
+static int gg_ready_locked(mtf_buf *b) {   // 0 = the event and its wait buffer exist
+    if (!g.cfg.gpu_gate || !g.vk || !g.ev_create || !g.ev_cmd_wait || !g.ev_set) return -1;
+    if (b->gcb) return 0;
+    if (!b->gev) { const VkEventCreateInfo ei = {.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO}; if (g.ev_create(g.dev, &ei, NULL, &b->gev) != VK_SUCCESS) { b->gev = VK_NULL_HANDLE; return -1; } }
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    const VkCommandBufferAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g.pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    if (vkAllocateCommandBuffers(g.dev, &ai, &cb) != VK_SUCCESS) return -1;
+    const VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    const VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+    if (vkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) return -1;   // (a failed buffer stays in the pool: freed with it)
+    g.ev_cmd_wait(cb, 1, &b->gev, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 1, &mb, 0, NULL, 0, NULL);
+    if (vkEndCommandBuffer(cb) != VK_SUCCESS) return -1;
+    b->gcb = cb;
+    return 0;
+}
+static void gg_set_locked(mtf_buf *b, int how, uint64_t now) {   // how: 0 the signal (poke), 1 a poll, 2 forced
+    g.ev_set(g.dev, b->gev); b->gset = 1; if (g.gpend) g.gpend--;
+    const uint64_t d = now > b->gsince ? now - b->gsince : 0;
+    ST(gg_closed_ns, d); if (d > g.st.gg_closed_max_ns) g.st.gg_closed_max_ns = d;
+    if (how == 0) ST(gg_open_poke, 1); else if (how == 1) ST(gg_open_poll, 1); else ST(gg_forced, 1);
+}
+// Every submitted GPU-waited gate still closed: set when its word holds the value; force 1: also the ones closed for gate_ms (red), 2: all.
+static void gg_check_locked(int force, int by_poke) {
+    if (!g.gpend) return;
+    const uint64_t now = vkn_now_ns();
+    for (uint32_t c = 0; c < g.cfg.nctx; c++) for (int sl = 0; sl < VKN_MT_RING; sl++) {
+        mtf_buf *b = &g.c[c].b[sl];
+        if (!b->gg || b->gset) continue;
+        if (gate_open(b)) { gg_set_locked(b, by_poke ? 0 : 1, now); continue; }
+        if (force == 2 || (force == 1 && now - b->gsince >= (uint64_t)g.cfg.gate_ms * 1000000ull)) {
+            if (g.red_gate++ < 16) vkn_logf(RED "mtf: the GPU-waited event gate of context %u (word %#x, want %s %#x) still closed %.1f ms after its submit: set by the host (forced%s)", c,
+                                            b->gw ? __atomic_load_n(b->gw, __ATOMIC_RELAXED) : 0u, b->gmode == VKN_MTF_GATE_GEQUAL_WRAP ? ">=" : "==", b->gval, (now - b->gsince) / 1e6,
+                                            force == 2 ? ": a wait under the queue lock" : "");
+            gg_set_locked(b, 2, now);
+        }
+    }
+}
 // Submits the listed items up to flush_upto, stopping at a closed gate (force: open it; a gate blocked longer than gate_ms is forced
 // too when force_late). Under mu.
 static void pump_locked(int force, int force_late, int by_poke) {
-    uint32_t n = 0; const uint64_t now = vkn_now_ns();
+    uint32_t n = 0, ngg = 0; const uint64_t now = vkn_now_ns();
+    uint8_t ggi[LIST];   // [pres 27.11] 1 = item n goes with a GPU wait for its gate
     while (n < g.nlist && g.list[n].serial <= g.flush_upto) {
         mtf_item *it = &g.list[n];
-        const mtf_buf *b = &g.c[it->ctx].b[it->slot];
+        mtf_buf *b = &g.c[it->ctx].b[it->slot];
+        ggi[n] = 0;
+        if (b->gated && !gate_open(b) && !force && g.cfg.gpu_gate) {   // [pres 27.11] the GPU waits for it: submitted now
+            if (gg_ready_locked(b) == 0) { ggi[n++] = 1; ngg++; continue; }
+            if (!it->blocked_ns) ST(gg_fallback, 1);   // (no events / buffer: the CPU gate below; counted once an item)
+        }
         if (b->gated && !gate_open(b)) {
             if (!it->blocked_ns) { it->blocked_ns = now; ST(gated_flushes, 1); }
             const int late = now - it->blocked_ns >= (uint64_t)g.cfg.gate_ms * 1000000ull;
@@ -299,14 +366,25 @@ static void pump_locked(int force, int force_late, int by_poke) {
         n++;
     }
     if (!n) return;
-    VkCommandBuffer bufs[LIST]; uint32_t mask = 0;
+    VkCommandBuffer bufs[2 * LIST]; uint32_t mask = 0, nb = 0, split = 0, nhead = 0; uint64_t split_last = 0;
     for (uint32_t i = 0; i < n; i++) {
         mtf_buf *b = &g.c[g.list[i].ctx].b[g.list[i].slot];
-        bufs[i] = vkn_mt_vk_cb_slot(g.list[i].ctx, g.list[i].slot);
+        if (ggi[i]) { if (!split && nb) { split = nb; nhead = i; split_last = g.list[i - 1].serial; } bufs[nb++] = b->gcb; }   // [pres 27.11] its GPU wait first
+        bufs[nb++] = vkn_mt_vk_cb_slot(g.list[i].ctx, g.list[i].slot);
         b->state = B_SUBMITTED; mask |= g.list[i].ctx < 32 ? 1u << g.list[i].ctx : 0;
     }
     const uint64_t last = g.list[n - 1].serial;
-    g.cur_mask = mask; submit_locked(bufs, n, last); g.cur_mask = 0;   // [С4/1 fast28] (the contexts a failing submit carried)
+    // [С4/1 fast28] (cur_mask: the contexts a failing submit carried) [pres 27.11] a GPU-waited tail is a vkQueueSubmit of its own right after
+    // the head's (both now): the head's fence - its contexts' syncs - is not held by the gate, as at the CPU gate
+    g.cur_mask = mask; int rc = 0;
+    if (split) { submit_x_locked(bufs, split, nhead, split_last, 0); rc = submit_x_locked(bufs + split, nb - split, n - nhead, last, VKN_MTF_TL_CAUSE_GPU_TAIL); }
+    else rc = submit_x_locked(bufs, nb, n, last, ngg ? VKN_MTF_TL_CAUSE_GPU_TAIL : 0);
+    g.cur_mask = 0;
+    if (ngg && rc == 0) {   // [pres 27.11] closed on the GPU from now; a word that changed meanwhile is set at once (a poke waits for mu)
+        const uint64_t t = vkn_now_ns();
+        for (uint32_t i = 0; i < n; i++) if (ggi[i]) { mtf_buf *b = &g.c[g.list[i].ctx].b[g.list[i].slot]; b->gg = 1; b->gset = 0; b->gsince = t; g.gpend++; ST(gg_gates, 1); }
+        gg_check_locked(0, by_poke);
+    }
     memmove(g.list, g.list + n, sizeof g.list[0] * (g.nlist - n)); g.nlist -= n;
 }
 
@@ -332,6 +410,11 @@ VkCommandBuffer vkn_mtf_begin(uint32_t ctx, uint32_t slot) {
     __atomic_add_fetch(&b->gen, 1, __ATOMIC_ACQ_REL);
     for (uint32_t k = 0; k < b->nmark && k < VKN_MTF_MARKS; k++) if (b->ev[k] && g.ev_reset) g.ev_reset(g.dev, b->ev[k]);
     b->nmark = 0;
+    if (b->gg) {   // [pres 27.11] its GPU-waited gate: set (the GPU passed it: the last submission finished), back to unset for the next one
+        if (!b->gset) gg_set_locked(b, 2, vkn_now_ns());   // (never: that submission could not finish with the event unset)
+        if (g.ev_reset) g.ev_reset(g.dev, b->gev);
+        b->gg = 0; b->gset = 0;
+    }
     pthread_mutex_unlock(&g.mu);
     return vkn_mt_vk_cb(ctx);
 }
@@ -382,12 +465,14 @@ int vkn_mtf_flush(void) {
     // an earlier frame's gated tail goes first (in order): forced when it blocked too long
     g.flush_upto = g.qserial;
     g.cause = VKN_MTF_C_FLUSH; pump_locked(0, 1, 0);
+    gg_check_locked(1, 0);   // [pres 27.11] an earlier frame's GPU-waited gate closed too long: forced
     pthread_mutex_unlock(&g.mu);
     return 0;
 }
 void vkn_mtf_poke(void) {
     if (!g.on) return;
     pthread_mutex_lock(&g.mu);
+    gg_check_locked(0, 1);   // [pres 27.11] the signal: the GPU-waited gates whose word holds the value go (vkSetEvent, no submit)
     if (g.nlist && g.list[0].serial <= g.flush_upto) { g.cause = VKN_MTF_C_POKE; pump_locked(0, 0, 1); }
     pthread_mutex_unlock(&g.mu);
 }
@@ -435,8 +520,11 @@ static int wait_impl(uint64_t serial, uint64_t timeout_ns, uint64_t mark) {
         uint64_t left = timeout_ns == UINT64_MAX ? FENCE_CAP_NS : spent >= timeout_ns ? 0 : timeout_ns - spent;
         if (left > FENCE_CAP_NS) left = FENCE_CAP_NS;
         // [2.13] a marked wait goes in slices (the mark is checked between them); without a limit it counts as hung once FENCE_CAP_NS passed in all
-        const int hung_now = mark && timeout_ns == UINT64_MAX && spent >= FENCE_CAP_NS;
-        const uint64_t slice = mark && left > MARK_SLICE_NS ? MARK_SLICE_NS : left;
+        // [pres 27.11] so does a wait while a GPU-waited gate is closed (the reap above opens / forces it between the slices)
+        const int sliced = mark || g.gpend;
+        const int hung_now = sliced && timeout_ns == UINT64_MAX && spent >= FENCE_CAP_NS;
+        const uint64_t sl = mark ? MARK_SLICE_NS : GATE_SLICE_NS;
+        const uint64_t slice = sliced && left > sl ? sl : left;
         VkResult r = VK_TIMEOUT;
         if (!hung_now) {
             w->waiters++; const VkFence f = w->fence;
@@ -446,11 +534,11 @@ static int wait_impl(uint64_t serial, uint64_t timeout_ns, uint64_t mark) {
             w->waiters--;
             if (r == VK_SUCCESS) { done_set(w->last); if (w->freeme && !w->waiters) sub_free(w); continue; }
             if (r == VK_TIMEOUT && slice < left) {   // a slice: the mark, then the next slice
-                if (vkn_mtf_mark_done(mark - 1)) { ok = 1; ST(waits_by_mark, 1); break; }
+                if (mark && vkn_mtf_mark_done(mark - 1)) { ok = 1; ST(waits_by_mark, 1); break; }
                 continue;
             }
         }
-        if (hung_now || (left == FENCE_CAP_NS && !mark) || r != VK_TIMEOUT) {   // the device is lost / hung: never wait on this one again
+        if (hung_now || (left == FENCE_CAP_NS && !sliced) || r != VK_TIMEOUT) {   // the device is lost / hung: never wait on this one again
             ST(fence_timeouts, 1); safe_count("vkWaitForFences", r);
             if (g.red_fence++ < 16) vkn_logf(RED "mtf: a submit (items up to %llu) not finished by the GPU (VkResult %d after %.1f s): counted as done", (unsigned long long)w->last, (int)r, (vkn_now_ns() - t0) / 1e9);
             done_set(w->last); w->freeme = 1; if (!w->waiters) sub_free(w);
@@ -515,8 +603,12 @@ uint64_t vkn_mtf_present(VkImage img, VkFormat fmt, uint32_t w, uint32_t h, uint
     pthread_mutex_lock(&g.mu);
     if (vk_init_locked()) { pthread_mutex_unlock(&g.mu); ST(present_fail, 1); return 0; }
     // everything queued before the present is submitted first (a gated tail: waited for up to gate_ms, then forced)
+    // [pres 27.11] with GPU-waited gates (cfg.gpu_gate) the pump submits a closed gate too: nothing to wait for here, the presenter's
+    // submit queues behind the tail (its first barrier: ALL_COMMANDS of everything submitted before)
     g.flush_upto = g.qserial;
+    gg_check_locked(1, 0);
     g.cause = VKN_MTF_C_PRESENT; pump_locked(0, 1, 0);
+    if (g.nlist && g.list[0].serial <= g.flush_upto) ST(presents_waited, 1);
     while (g.nlist && g.list[0].serial <= g.flush_upto) {
         pthread_mutex_unlock(&g.mu);
         struct timespec d = {0, 200000}; nanosleep(&d, NULL);
@@ -594,8 +686,13 @@ void vkn_mtf_fini(void) {
     pthread_mutex_lock(&g.mu);
     g.flush_upto = g.qserial; g.cause = VKN_MTF_C_FINI; pump_locked(1, 1, 0);
     if (g.pro_open) { submit_locked(NULL, 0, ++g.qserial); }
-    for (uint32_t c = 0; c < VKN_MT_CTX_MAX; c++) for (int sl = 0; sl < VKN_MT_RING; sl++) for (int k = 0; k < VKN_MTF_MARKS; k++)   // [2.13]
-        if (g.c[c].b[sl].ev[k]) { if (g.vk && g.ev_destroy) g.ev_destroy(g.dev, g.c[c].b[sl].ev[k], NULL); g.c[c].b[sl].ev[k] = VK_NULL_HANDLE; }
+    gg_check_locked(2, 0);   // [pres 27.11] (nothing may stay waiting on the GPU)
+    if (g.vk) for (int i = 0; i < SUBS; i++) if (g.sub[i].busy) vkWaitForFences(g.dev, 1, &g.sub[i].fence, VK_TRUE, FENCE_CAP_NS);   // (before the events go)
+    for (uint32_t c = 0; c < VKN_MT_CTX_MAX; c++) for (int sl = 0; sl < VKN_MT_RING; sl++) {
+        for (int k = 0; k < VKN_MTF_MARKS; k++)   // [2.13]
+            if (g.c[c].b[sl].ev[k]) { if (g.vk && g.ev_destroy) g.ev_destroy(g.dev, g.c[c].b[sl].ev[k], NULL); g.c[c].b[sl].ev[k] = VK_NULL_HANDLE; }
+        if (g.c[c].b[sl].gev) { if (g.vk && g.ev_destroy) g.ev_destroy(g.dev, g.c[c].b[sl].gev, NULL); g.c[c].b[sl].gev = VK_NULL_HANDLE; }   // [pres 27.11] (its buffer goes with the pool)
+    }
     if (g.vk) {
         for (int i = 0; i < SUBS; i++) if (g.sub[i].busy) vkWaitForFences(g.dev, 1, &g.sub[i].fence, VK_TRUE, FENCE_CAP_NS);
         for (int i = 0; i < SUBS; i++) vkDestroyFence(g.dev, g.sub[i].fence, NULL);
