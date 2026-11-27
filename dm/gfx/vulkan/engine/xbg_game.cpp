@@ -9921,6 +9921,66 @@ std::unordered_map<VkRenderPass,LazyInfo> lazy_info;std::map<std::pair<VkRenderP
 #define XBG_GSYNC_LATE
 #include "xbg_gsync.h"   // [ETERNAL gpu] rp_deps_make, lean_pre, on_end, clear_outside_try, dispatch_pre / _post, report
 #undef XBG_GSYNC_LATE
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL route B ghost 27.11] DM_GFX_DRAWDUMP_RT=<NVN serials, hex, comma separated, up to 4> (default off; log only): the old path's twin
+// of route B's DM_VK_NATIVE_DRAWDUMP_RT (dm/host/hle_etr_vkn_rtdump.c). One whole present every 10 s, everything it does to the listed
+// textures' images: every pass made over them (create_pass: draw / clear-only / soft, the attachments, the whole-target render area -
+// this path loads and stores every attachment), every clear (the rectangle = the scissor cut to the pass, the value, how it runs: in the
+// open pass, folded into a lazy pass begin, its own clear pass, a masked clear), every draw into them (program keys, viewport, scissor,
+// blend, count, every image binding of every stage -> handle -> id -> registered serial -> this path's image: gpu_written / uploaded and
+// the age of its last pass / storage / upload write in write_seq steps, or NONE). Same frame on both paths = which step differs.
+namespace rtdump{
+int n=-1;uint64_t ser[4];uint64_t cap=0,next_ns=0;int left=0;unsigned window=0;
+void init(){if(n>=0)return;n=0;const char *e=getenv("DM_GFX_DRAWDUMP_RT");if(!e || !*e || !strcmp(e,"0"))return;
+    for(const char *q=e;*q && n<4;){while(*q=='#' || *q==' ')q++;char *end;const unsigned long long v=strtoull(q,&end,16);if(end==q)break;if(v)ser[n++]=v;q=*end?end+1:end;}
+    if(n)xbg_logf("NVN rtdump [ghost 27.11]: DM_GFX_DRAWDUMP_RT: %d serial(s), one present every 10 s: passes, clears, draws over them (log only)",n);}
+bool listed(const tex_t *t){if(!t)return false;for(int i=0;i<n;i++)if(ser[i]==t->serial)return true;return false;}
+bool active(){
+    const uint64_t pr=stats.presents.load(std::memory_order_relaxed);if(cap && pr==cap)return true;if(cap && pr<cap)return false;
+    const uint64_t now=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    if(now>=next_ns){next_ns=now+10000000000ull;cap=pr+1;left=240;++window;xbg_logf("NVN rtdump [ghost 27.11] window %u: present %llu",window,(unsigned long long)cap);}
+    return false;}
+bool take(){if(left<=0)return false;--left;return true;}
+std::string tex_str(const tex_t *t,const char *pre){char b[96];snprintf(b,sizeof b,"%s%llx%s %ux%u f%#x",pre,(unsigned long long)t->serial,listed(t)?"*":"",t->d.width,t->d.height,unsigned(t->d.format));return b;}
+std::string set_str(){std::string s;for(int i=0;i<state.rt.n;i++)if(state.rt.color[i])s+=(s.empty()?"":", ")+tex_str(state.rt.color[i],"#");if(state.rt.depth)s+=(s.empty()?"":", ")+tex_str(state.rt.depth,"depth #");return s;}
+std::string img_str(uint64_t serial){char b[200];Image *im=find_image(serial);if(!im)return "image NONE (zero texture / placeholder)";
+    auto age=[](uint64_t v)->long long{return v?(long long)(write_seq-v):-1;};
+    snprintf(b,sizeof b,"image %llx%s %ux%u gpu_written %d uploaded %d, pass %lld / storage %lld / upload %lld ago",(unsigned long long)im->source.serial,im->source.serial!=serial?" (ALIAS)":"",im->width,im->height,
+        int(im->gpu_written),int(im->uploaded),age(im->last_write),age(im->storage_write),age(im->upload_seq));return b;}
+void pass(const std::array<const tex_t*,9> &t,int clear_color,bool clear_depth,bool soft,bool draw,uint32_t w,uint32_t h){
+    if(n<0)init();if(!n || !active())return;bool hit=false;for(auto *x:t)hit|=listed(x);if(!hit || !take())return;
+    std::string s;for(unsigned i=0;i<9;i++)if(t[i])s+=(s.empty()?"":", ")+tex_str(t[i],i==8?"depth #":"#");
+    xbg_logf("NVN rtdump [ghost 27.11] pass (%s) %ux%u: %s; render area the whole %ux%u, every attachment LOAD / STORE",clear_color>=0?"clear-colour":clear_depth?"clear-depth":soft?"soft (a clear in the draw pass)":draw?"draw":"other",
+        w,h,s.c_str(),w,h);}
+void clear(const p_clear_color *color,const p_clear_ds *depth,const VkRect2D &r,const char *how){
+    if(n<0)init();if(!n || !active())return;const tex_t *t=color?state.rt.color[color->index]:state.rt.depth;if(!listed(t) || !take())return;
+    char v[120];if(color)snprintf(v,sizeof v,"%g %g %g %g mask %#x",color->rgba[0],color->rgba[1],color->rgba[2],color->rgba[3],unsigned(color->mask));else snprintf(v,sizeof v,"depth %g (mask %d) stencil %u (mask %#x)",depth->depth,int(depth->depth_mask),unsigned(depth->stencil),unsigned(depth->stencil_mask));
+    xbg_logf("NVN rtdump [ghost 27.11] clear %s of %s: rect %d,%d %ux%u (scissor %d,%d %ux%u) value %s; %s; set %s",color?"colour":"depth",tex_str(t,"#").c_str(),r.offset.x,r.offset.y,r.extent.width,r.extent.height,
+        state.scissor.offset.x,state.scissor.offset.y,state.scissor.extent.width,state.scissor.extent.height,v,how,set_str().c_str());}
+void draw(int count,bool indexed){
+    if(n<0)init();if(!n || !active())return;bool hit=false;for(int i=0;i<state.rt.n;i++)hit|=listed(state.rt.color[i]);hit|=listed(state.rt.depth);if(!hit || !take())return;
+    std::string s;char b[400];
+    snprintf(b,sizeof b,"NVN rtdump [ghost 27.11] draw fs %016llx vs %016llx: set %s; viewport %.1f %.1f %.1f %.1f, scissor %d %d %u %u; blend_en %#x blend0 src %u dst %u srcA %u dstA %u eq %u/%u; channel mask %#x; %s %d",
+        (unsigned long long)shader_k64(state.shader[4]),(unsigned long long)shader_k64(state.shader[0]),set_str().c_str(),state.viewport.x,state.viewport.y,state.viewport.width,state.viewport.height,
+        state.scissor.offset.x,state.scissor.offset.y,state.scissor.extent.width,state.scissor.extent.height,unsigned(state.color.blend_en),unsigned(state.blend[0].src_rgb),unsigned(state.blend[0].dst_rgb),
+        unsigned(state.blend[0].src_a),unsigned(state.blend[0].dst_a),unsigned(state.blend[0].eq_rgb),unsigned(state.blend[0].eq_a),state.mask.mask,indexed?"indexed":"count",count);s+=b;
+    const std::map<int,RegisteredTexture> *tt=&legacy_textures;if(state.texture_pool.pool){auto f=textures.find(pool_key(&state.texture_pool));if(f!=textures.end())tt=&f->second;}
+    for(unsigned st=0;st<5;st++)if(state.shader[st]){const unsigned ns=nvn_stage[st];
+        for(const auto &bd:state.shader[st]->bindings){
+            if(bd.type!=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && bd.type!=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && bd.type!=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)continue;
+            uint32_t h=0;bool ok=true;
+            if(bd.source==XBG_SOURCE_TEXTURE_UBO || bd.source==XBG_SOURCE_IMAGE_UBO)ok=bindless::ubo_handle_peek(ns,bd,h);
+            else if(bd.source==XBG_SOURCE_TEXTURE || bd.source==XBG_SOURCE_IMAGE){const unsigned sl=bd.slot;h=sl<(bd.source==XBG_SOURCE_IMAGE?16u:128u)?uint32_t(bd.source==XBG_SOURCE_IMAGE?state.img[ns][sl]:state.tex[ns][sl]):0;}
+            else continue;
+            const uint32_t id=h&0xfffff;snprintf(b,sizeof b,"; st%u tex %u: id %u -> ",st,bd.binding,id);s+=b;
+            if(!ok){s+="unreadable";continue;}
+            auto it=tt->find(int(id));if(!id || it==tt->end()){s+="unregistered (zero texture)";continue;}
+            const tex_t &tx=it->second.texture;snprintf(b,sizeof b,"serial %llx %ux%u f%#x live %d, ",(unsigned long long)tx.serial,tx.d.width,tx.d.height,unsigned(tx.d.format),int(tx.mem && bindless::live(tx)));s+=b;
+            s+=img_str(tx.serial);
+            if(s.size()>3400){s+=" ...";break;}}}
+    xbg_logf("%s",s.c_str());}
+}
+#endif
 struct RenderPassEntry {VkRenderPass pass{},noload{};PipelineDefinition definition;};
 std::map<std::vector<uint32_t>,RenderPassEntry> render_pass_cache;
 void clear_render_pass_cache(){for(auto &tw:lazy_twins)if(tw.second)vkDestroyRenderPass(cfg.device,tw.second,nullptr);lazy_twins.clear();lazy_info.clear();lazy_pending=false;for(auto &r:render_pass_cache){vkDestroyRenderPass(cfg.device,r.second.pass,nullptr);if(r.second.noload)vkDestroyRenderPass(cfg.device,r.second.noload,nullptr);}render_pass_cache.clear();pipeline_fast.clear();pipe_memo_valid=false;}
@@ -9955,6 +10015,9 @@ bool create_pass(Pass &p,Commands &c,int clear_color=-1,bool clear_depth=false,b
     }
     if(result && soft)return false;
     if(result)xbg_fatalf("NVN framebuffer %s result=%d attachment=%d",xbg_framebuffer_error(result),result,bad==UINT32_MAX?-1:int(bad));
+#ifdef DM_GAME_ETERNAL
+    if(rtdump::n)rtdump::pass(targets,clear_color,clear_depth,soft,c.draw,plan.width,plan.height);   // [ETERNAL route B ghost 27.11] DM_GFX_DRAWDUMP_RT (log only)
+#endif
     p.width=plan.width;p.height=plan.height;p.samples=VkSampleCountFlagBits(plan.samples);
     static std::vector<VkAttachmentDescription> descriptions;descriptions.clear();static std::vector<VkImageView> views;views.clear();   // not re-entrant: graphics thread
     static std::vector<VkAttachmentReference> colors;colors.assign(size_t(state.rt.n),{VK_ATTACHMENT_UNUSED,VK_IMAGE_LAYOUT_GENERAL});VkAttachmentReference depth{VK_ATTACHMENT_UNUSED,VK_IMAGE_LAYOUT_GENERAL};
@@ -11016,6 +11079,7 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
     if(crumbs::active)crumbs::note_draw(shader_k64(state.shader[0]),shader_k64(state.shader[3]),shader_k64(state.shader[4]));   // [ETERNAL nx2b] DM_GFX_CRUMBS
 #ifdef DM_GAME_ETERNAL
     if(drawdump::n)drawdump::maybe(first,count,indexed);   // [ETERNAL route B fast32] DM_GFX_DRAWDUMP (logging only; n starts at -1: read once)
+    if(rtdump::n)rtdump::draw(count,indexed!=nullptr);   // [ETERNAL route B ghost 27.11] DM_GFX_DRAWDUMP_RT (log only)
 #endif
     DRAW_MARK(0);GsPassthru gs_passthru;preflight_cpu_reads();
     if(taafix::probe_on())taafix::probe();
@@ -11614,6 +11678,9 @@ void clear_attachment(const p_clear_color *color,const p_clear_ds *depth,int sca
                 // with DM_GFX_LAZY_CLEAR a stencil-only clear no longer counts as a depth clear for the depth-feedback shortcut (prepare_read): the depth aspect keeps
                 // its contents; a packed D24S8 counts it as a depth/stencil write instead.
                 if(depth){open_pass.depth_used=true;if(!lazy_clear_on || (a.aspectMask&VK_IMAGE_ASPECT_DEPTH_BIT))open_pass.depth_cleared=true;else if(ti.fmt==VK_FORMAT_D24_UNORM_S8_UINT)open_pass.depth_written=true;}
+#ifdef DM_GAME_ETERNAL
+                if(rtdump::n)rtdump::clear(color,depth,r.rect,lazy_pending && whole?"folded into the lazy pass begin (DM_GFX_LAZY_CLEAR)":"vkCmdClearAttachments in the draw pass");   // [ETERNAL route B ghost 27.11]
+#endif
                 if(lazy_pending){if(whole){lazy_clear_add(a);++perf.folded_clears;return;}lazy_clear_flush();}   // a partial clear: the pending pass begins the old way first
                 if(r.rect.extent.width && r.rect.extent.height){vkrec::CmdClearAttachments(c.command,1,&a,1,&r);++gp_clear_att;if(a.aspectMask&VK_IMAGE_ASPECT_DEPTH_BIT)++gsync::clear_att_depth;}
                 ++perf.folded_clears;return;
@@ -11635,6 +11702,9 @@ void clear_attachment(const p_clear_color *color,const p_clear_ds *depth,int sca
     end_occlusion_query();
     Commands c;Pass p;create_pass(p,c,color?color->index:-1,depth!=nullptr);VkClearRect r{scissor(p),0,1};auto masked_object=std::make_shared<MaskedClear>();MaskedClear &masked=*masked_object;retire_object(masked_object);
     bool area=r.rect.extent.width && r.rect.extent.height;
+#ifdef DM_GAME_ETERNAL
+    if(rtdump::n)rtdump::clear(color,depth,r.rect,partial?"its own pass, masked clear":"its own pass, vkCmdClearAttachments");   // [ETERNAL route B ghost 27.11]
+#endif
     if(partial && area)masked.prepare(p,color?color->index:-1,scalar,cm,color?0:sm,color?0:uint32_t(depth->stencil));
     begin_pass(p,c);
     if(area){

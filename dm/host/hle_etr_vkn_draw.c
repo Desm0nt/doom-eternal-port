@@ -133,6 +133,12 @@
 #pragma weak etr_vkn_shc_h_bad
 int etr_vkn_vis_writer_would(etr_vkn_rec *r) __attribute__((weak));   // [4.6] hle_etr_vkn_vis.c
 #include "hle_etr_vkn_ghost.h"   // [fast33] the ghost's storage watch (weak)
+#include "hle_etr_vkn_rtdump.h"  // [ghost 27.11] DM_VK_NATIVE_DRAWDUMP_RT (weak: a link without it dumps nothing)
+#pragma weak etr_vkn_rtdump_on
+#pragma weak etr_vkn_rtdump_draw_want
+#pragma weak etr_vkn_rtdump_listed
+#pragma weak etr_vkn_rtdump_draw_line
+#pragma weak etr_vkn_rtdump_snapshot
 int etr_vkn_ghost_mem(int ev, int ctx, uint64_t addr, uint64_t n) __attribute__((weak));
 int etr_vkn_ghost_img(vkn_img *im, int ctx, int kind) __attribute__((weak));
 void etr_vkn_ghost_install(int want) __attribute__((weak));
@@ -1655,6 +1661,38 @@ static void draw_dump(dctx *c, etr_vkn_rec *r, int i, const gprog *g, const etr_
 #undef DA
     LOG("%s", b);
 }
+// [ghost 27.11] DM_VK_NATIVE_DRAWDUMP_RT (hle_etr_vkn_rtdump.c): a draw into a set holding a listed image, one short line: program keys,
+// context, the set's images, viewport, scissor, the state word, count, every texture binding -> id -> our image (last writer, age)
+static void rt_line(dctx *c, etr_vkn_rec *r, int i, const gprog *g, const etr_vkn_ops_ctx *st, int count, uint64_t ind) {
+    static const char *const kc[CTX_N] = {"MAIN", "VIEW_MAIN", "MVP_CULLING", "STREAMING", "CLUSTER_SETUP_SHADOWS", "DEPTH_OCCLUSION", "CLUSTER_SETUP_TILES", "OPAQUE",
+                                          "GPU_PARTICLE_SIMULATE", "LIGHTATLAS_FOG_DEFERRED", "EMISSIVE_BLEND", "POST_PROCESS_GUI", "END_FRAME"};
+    char b[2400]; int k = 0;
+#define RA(...) do { const int w_ = snprintf(b + k, sizeof b - (size_t)k, __VA_ARGS__); if (w_ > 0) k += w_; if (k > (int)sizeof b - 1) k = (int)sizeof b - 1; } while (0)
+    float vp[4]; int32_t sc[4]; const int ever = etr_vkn_state_dyn_get(i, vp, sc);
+    const vkn_pso_key *pk = etr_vkn_state_key(i);
+    vkn_img *ts[VKN_RP_COLORS + 1]; const uint32_t nt = vkn_rp_set_imgs(etr_vkn_rec_rp(r), ts, VKN_RP_COLORS + 1);
+    RA("[vkn] rtdump [ghost 27.11] draw ctx %s fs %016llx vs %016llx: set", i >= 0 && i < CTX_N ? kc[i] : "?", (unsigned long long)g->skey[4], (unsigned long long)g->skey[0]);
+    for (uint32_t q = 0; q < nt; q++) RA(" #%llx%s", (unsigned long long)ts[q]->tag, etr_vkn_rtdump_listed(ts[q]) ? "*" : "");
+    RA("; viewport %.1f %.1f %.1f %.1f, scissor %d %d %d %d (set %d); state word %016llx nrt %u; %s %d", (double)vp[0], (double)vp[1], (double)vp[2], (double)vp[3], sc[0], sc[1], sc[2], sc[3], ever,
+       (unsigned long long)(pk ? pk->word : 0), pk ? (unsigned)pk->nrt : 0, ind ? "indirect" : "count", count);
+    for (int q = 0; q < g->nb; q++) {
+        const xbind *x = &g->b[q]; const int ns = k_ns[g->bst[q]];
+        if (x->source != S_TEX_UBO && x->source != S_IMG_UBO && x->source != S_TEXTURE) continue;
+        uint32_t t = 0, m = 0; int fo = 0, ok;
+        if (x->source == S_TEXTURE) { t = st && x->slot < ETR_OPS_TEX ? (uint32_t)st->tex[ns][x->slot] : 0; m = t; ok = t != 0; }
+        else { t_uw_quiet = 1; ok = ubo_word_ex(c, st, ns, x->slot, &t, &fo, &m); t_uw_quiet = 0; }
+        VkImageView v = VK_NULL_HANDLE; VkImageUsageFlags u = 0; uint64_t gen = 0; vkn_img *im = NULL;
+        if (ok && etr_vkn_tex_id_view) etr_vkn_tex_id_view(t & 0xfffff, &v, &u, &gen, &im);
+        RA("; tex %u: id %u -> ", x->binding, t & 0xfffff);
+        if (!im) { RA("%s", ok ? "NO IMAGE (placeholder)" : "unreadable"); continue; }
+        RA("#%llx %ux%u f%d", (unsigned long long)im->tag, im->d.w, im->d.h, (int)im->d.format);
+        const uint32_t lw = __atomic_load_n(&im->last_write, __ATOMIC_RELAXED);
+        if (lw) RA(" (written %u frames ago, ctx %d kind %u)", vkn_img_frame() + 1 - lw, (int)__atomic_load_n(&im->wctx, __ATOMIC_RELAXED) - 1, (unsigned)__atomic_load_n(&im->wkind, __ATOMIC_RELAXED));
+        else RA(" (never written)");
+    }
+#undef RA
+    etr_vkn_rtdump_draw_line(b);
+}
 // [3.5b 26.11] the draw being written on each context (hle_etr_vkn_vis.c names a VIS=2 violation by it): set right before
 // etr_vkn_vis_draw_begin, read on the same thread
 static struct { uint64_t key; int kind, ind; uint32_t count; } g_cur[CTX_N];
@@ -1952,6 +1990,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
         etr_vkn_rec_outside_pass(r);         // (a pass end dispatches them through vkn_rpass's after-end hook)
         etr_vkn_ncull_flush(i, cb, ETR_NC_W_INDIRECT);
     }
+    if (i == 12 && etr_vkn_rtdump_on && etr_vkn_rtdump_on()) etr_vkn_rtdump_snapshot(r, i);   // [ghost 27.11] DM_VK_NATIVE_DRAWDUMP_RT: the pictures (outside a pass), once a dumped frame
     c->opening = g;   // (a lazy begin names the pass by this draw's fragment key: etr_vkn_draw_pass_key)
     // [4.2 27.11] what this draw can touch (the pass plan's render area is proven by it, vkn_rpass.h): its scissor (the scissor the
     // draw is emitted with: inside the target, so inside the area too); DM_VK_NATIVE_PLAN_VP=1 also cuts it by the viewport for triangle
@@ -1997,6 +2036,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
         etr_vkn_state_scissor(i, x, y, w, h); KA(c, c_sc_clamped, 1);
     }
     if (g_dd_n) { const int dj = dd_slot(g); if (dj >= 0 && dd_take(dj)) draw_dump(c, r, i, g, st, pi, count, ib, ind, (int)isz); }   // [fast32] DM_VK_NATIVE_DRAWDUMP
+    if (etr_vkn_rtdump_on && etr_vkn_rtdump_on() && etr_vkn_rtdump_draw_want(r)) rt_line(c, r, i, g, st, count, ind);   // [ghost 27.11] DM_VK_NATIVE_DRAWDUMP_RT
     // "в" (package 2.6, plan 4.5): a counted pre-pass draw writes its bracket's flag through the variant pipeline (the header)
     const uint32_t si = g->heaps ? 2 : 0;
     etr_vkn_vis_writer w; VkPipelineLayout wpl = VK_NULL_HANDLE; int wv = 0;
