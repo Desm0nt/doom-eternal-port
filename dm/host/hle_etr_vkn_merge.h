@@ -112,6 +112,7 @@ typedef struct etr_vkn_mx {
     uint32_t cw;                        // [3.6б-2] the condition word (0 = none; (pred slot + 1) | inverted << 31)
     VkDescriptorSet cset;               // [3.6б-2] the predicate set (mp->cond_word >= 0), bound at the program's set + 1 with cpl
     VkPipelineLayout cpl;
+    uint8_t fold;                       // [2.2 27.11] the visibility counter carries cw (instanceCount; hle_etr_vkn_vis.h): a program without a condition word may join
 } etr_vkn_mx;
 enum { ETR_MRG_SC_TEX, ETR_MRG_SC_UBO, ETR_MRG_SC_SSBO, ETR_MRG_SC_OTHER, ETR_MRG_SC_N };
 

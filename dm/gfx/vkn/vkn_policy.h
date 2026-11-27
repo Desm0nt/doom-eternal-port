@@ -275,7 +275,7 @@ enum { VKN_RB_VIS, VKN_RB_VIS_CPUQ, VKN_RB_PLAN, VKN_RB_TRICULL, VKN_RB_WIDEBALL
 typedef struct vkn_rb_row { const char *name; int8_t def[VKN_CLS_N]; const char *why; } vkn_rb_row;
 static inline const vkn_rb_row *vkn_policy_rb_row(int id) {
     static const vkn_rb_row t[VKN_RB_N] = {
-        {"DM_VK_NATIVE_VIS", {0, 3, 0, 0, 0, 1}, "turnip \"в\" (3.5), xclipse \"а\", the rest \"б\" (plan 4.6); no conditional rendering -> \"б\", no fragment stores -> \"а\""},
+        {"DM_VK_NATIVE_VIS", {0, 3, 0, 3, 0, 1}, "turnip \"в\" (3.5), mali \"в\" through the visibility counter (2.2: no conditional rendering needed), xclipse \"а\", the rest \"б\" (plan 4.6; PowerVR: fragment stores in the pre-pass cost its hidden-surface removal); no conditional rendering and no counter -> \"б\", no fragment stores -> \"а\" / \"б\""},
         {"DM_VK_NATIVE_VIS_CPUQ", {1, 1, 0, 1, 0, 1}, "stock Qualcomm crashes in vkCmdBeginQuery (KB ADR-08; real queries again when VIS is set to 1 / 2), PowerVR without queries (plan 4.6)"},
         {"DM_VK_NATIVE_PLAN", {1, 1, 1, 1, 1, 1}, "exact on every class (4.2)"},
         {"DM_VK_NATIVE_TRICULL", {1, 1, 1, 1, 1, 1}, "exact (3.15); where geometryShader is missing (Mali) the only way the pre-pass builds"},

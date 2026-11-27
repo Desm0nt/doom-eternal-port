@@ -190,6 +190,15 @@ __attribute__((weak)) void etr_vkn_merge_note_skip(int ctx, int why) { (void)ctx
 int etr_vkn_vis_ctx_cond(int ctx, int *slot) __attribute__((weak));   // [3.6б-2] hle_etr_vkn_vis.c: the condition in force on the context
 __attribute__((weak)) int etr_vkn_vis_draw_cond(etr_vkn_rec *r, uint32_t *cw) { (void)r; (void)cw; return 0; }   // [3.6б-2] (no visibility layer: never)
 __attribute__((weak)) void etr_vkn_vis_draw_cond_taken(etr_vkn_rec *r) { (void)r; }
+// [2.2 27.11] the counter (hle_etr_vkn_vis.h; no visibility layer: never)
+__attribute__((weak)) int etr_vkn_vis_draw_fold(etr_vkn_rec *r, uint32_t *cw) { (void)r; (void)cw; return 0; }
+__attribute__((weak)) void etr_vkn_vis_draw_fold_taken(etr_vkn_rec *r) { (void)r; }
+__attribute__((weak)) int etr_vkn_vis_fold_take(int ctx, uint32_t n, VkBuffer *b, VkDeviceSize *o, uint32_t **w, uint32_t *f) { (void)ctx; (void)n; (void)b; (void)o; (void)w; (void)f; return -1; }
+__attribute__((weak)) void etr_vkn_vis_fold_cond(int ctx, uint32_t rec, uint32_t cw, uint64_t src) { (void)ctx; (void)rec; (void)cw; (void)src; }
+__attribute__((weak)) uint64_t etr_vkn_vis_fold_src(VkBuffer b, VkDeviceSize off) { (void)b; (void)off; return 0; }
+__attribute__((weak)) int etr_vkn_vis_fold_mode(int ctx) { (void)ctx; return 0; }
+__attribute__((weak)) int etr_vkn_vis_fold_armed(int ctx) { (void)ctx; return 0; }
+__attribute__((weak)) void etr_vkn_vis_fold_note(int kind, uint32_t n) { (void)kind; (void)n; }
 __attribute__((weak)) int etr_vkn_merge_tex_on(void) { return 0; }
 int etr_vkn_sort_take_mx(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const struct etr_vkn_mx *x) __attribute__((weak));   // [3.6б-2] hle_etr_vkn_sort.c
 __attribute__((weak)) int etr_vkn_merge_cond_on(void) { return 0; }
@@ -260,9 +269,10 @@ static _Atomic uint64_t c_pc_vs, c_pc_fs, c_pc_vs_left, c_pc_fs_left, c_pc_moved
 void etr_vkn_state_new_recording(int ctx_index) __attribute__((weak));   // hle_etr_vkn_state.c (2.2's bound pipeline / dynamic state)
 static _Atomic uint64_t c_ib_virt, c_ib_copy, c_ib_copy_b, c_vb_virt, c_vb_copy, c_vb_copy_b, c_vb_cut, c_ubo_virt, c_ubo_copy, c_ind_virt, c_drop_res[8];
 // [3.14 26.11] the counters a draw bumps (see the header): per context, folded into these totals by kfold (etr_vkn_draw_stat, the census)
+static _Atomic uint64_t c_draw_fold;   // [2.2 27.11] draws from a record of the visibility counter
 static _Atomic uint64_t c_mw_hit, c_mw_new, c_mrg_cmds, c_mrg_draws, c_mt_ok, c_mt_bad, c_mc_bind;   // [3.6б-2] bindless draws: the heaps hold / not; predicate set binds   // [3.6б 27.11] window sets found / made; merged commands and their draws
 static _Atomic uint64_t c_mm_set, c_mm_hit, c_mm_res, c_mm_vol, c_mm_new, c_mm_look, c_mm_fresh, c_v_cmp, c_v_mis, c_v_bind, c_sup_miss, c_fb_col, c_fb_dep, c_fb_draws, c_uw_mem, c_uw_ov, c_uw_ov_diff;   // (+ [fast32] the UBO word reads)
-#define HOTC(X) X(c_draw) X(c_draw_ind) X(c_vb) X(c_vb_fail) X(c_ubu) X(c_ubu_big) X(c_ubu_fail) X(c_ubu_ovl_full) X(c_ovl_hits) X(c_set_new) X(c_set_hit) X(c_set_bind) X(c_set_fast) X(c_heap_bind) X(c_vb_bind) X(c_vb_zero) X(c_ib_bind) X(c_ph_tex) X(c_ph_samp) X(c_zero_ubo) X(c_zero_ssbo) X(c_unaligned) X(c_drv0) X(c_ubo_cut) X(c_vp_default) X(c_sc_clamped) X(c_ring_chunks) X(c_ring_fail) X(c_ib_virt) X(c_ib_copy) X(c_ib_copy_b) X(c_vb_virt) X(c_vb_copy) X(c_vb_copy_b) X(c_vb_cut) X(c_ubo_virt) X(c_ubo_copy) X(c_ind_virt) X(c_pc_draws) X(c_pc_ring_draws) X(c_pc_push) X(c_pc_lazy) X(c_pc_lazy_b) X(c_pc_mat) X(c_pc_mat_b) X(c_pc_zero) X(c_pc_none) X(c_w_var) X(c_w_own) X(c_w_fail) X(c_idx8) X(c_idx8_n) X(c_mm_set) X(c_mm_hit) X(c_mm_res) X(c_mm_vol) X(c_mm_new) X(c_mm_look) X(c_mm_fresh) X(c_v_cmp) X(c_v_mis) X(c_v_bind) X(c_sup_miss) X(c_fb_col) X(c_fb_dep) X(c_fb_draws) X(c_uw_mem) X(c_uw_ov) X(c_uw_ov_diff) X(c_ssbo_how0) X(c_ssbo_how1) X(c_ssbo_how2) X(c_ssbo_how3) X(c_mw_hit) X(c_mw_new) X(c_mrg_cmds) X(c_mrg_draws) X(c_mt_ok) X(c_mt_bad) X(c_mc_bind)
+#define HOTC(X) X(c_draw) X(c_draw_ind) X(c_vb) X(c_vb_fail) X(c_ubu) X(c_ubu_big) X(c_ubu_fail) X(c_ubu_ovl_full) X(c_ovl_hits) X(c_set_new) X(c_set_hit) X(c_set_bind) X(c_set_fast) X(c_heap_bind) X(c_vb_bind) X(c_vb_zero) X(c_ib_bind) X(c_ph_tex) X(c_ph_samp) X(c_zero_ubo) X(c_zero_ssbo) X(c_unaligned) X(c_drv0) X(c_ubo_cut) X(c_vp_default) X(c_sc_clamped) X(c_ring_chunks) X(c_ring_fail) X(c_ib_virt) X(c_ib_copy) X(c_ib_copy_b) X(c_vb_virt) X(c_vb_copy) X(c_vb_copy_b) X(c_vb_cut) X(c_ubo_virt) X(c_ubo_copy) X(c_ind_virt) X(c_pc_draws) X(c_pc_ring_draws) X(c_pc_push) X(c_pc_lazy) X(c_pc_lazy_b) X(c_pc_mat) X(c_pc_mat_b) X(c_pc_zero) X(c_pc_none) X(c_w_var) X(c_w_own) X(c_w_fail) X(c_idx8) X(c_idx8_n) X(c_mm_set) X(c_mm_hit) X(c_mm_res) X(c_mm_vol) X(c_mm_new) X(c_mm_look) X(c_mm_fresh) X(c_v_cmp) X(c_v_mis) X(c_v_bind) X(c_sup_miss) X(c_fb_col) X(c_fb_dep) X(c_fb_draws) X(c_uw_mem) X(c_uw_ov) X(c_uw_ov_diff) X(c_ssbo_how0) X(c_ssbo_how1) X(c_ssbo_how2) X(c_ssbo_how3) X(c_mw_hit) X(c_mw_new) X(c_mrg_cmds) X(c_mrg_draws) X(c_mt_ok) X(c_mt_bad) X(c_mc_bind) X(c_draw_fold)
 #define KID(n) K_##n,
 enum { HOTC(KID) K_N };
 #define c_ssbo_how0 c_ssbo_how[0]
@@ -1453,7 +1463,13 @@ static VkPipelineLayout writer_layout(gprog *g, VkDescriptorSetLayout wdsl) {
 int etr_vkn_draw_emit(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int first, int first_index);
 void etr_vkn_draw_emit_end(int ctx);
 static __thread etr_vkn_dynv t_emit_dv; static __thread VkCommandBuffer t_emit_cb;
-int etr_vkn_draw_emit(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int first, int first_index) {
+static int emit_core(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int first, int first_index, VkBuffer rb, VkDeviceSize ro);
+int etr_vkn_draw_emit(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int first, int first_index) { return emit_core(ctx, cb, p, first, first_index, VK_NULL_HANDLE, 0); }
+// [2.2 27.11] the same draw from a record of the visibility counter (hle_etr_vkn_merge.c: a single draw of a run under a "в" condition);
+// the binds as etr_vkn_draw_emit with first_index 0 (the record: {count, 1, 0, 0, 0})
+int etr_vkn_draw_emit_rec(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int first, VkBuffer rb, VkDeviceSize ro);
+int etr_vkn_draw_emit_rec(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int first, VkBuffer rb, VkDeviceSize ro) { return emit_core(ctx, cb, p, first, 0, rb, ro); }
+static int emit_core(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int first, int first_index, VkBuffer rb, VkDeviceSize ro) {
     if (ctx < 0 || ctx >= CTX_N || !cb || !p) return 0;
     dctx *c = &g_dc[ctx]; int out = 0;
     if (c->cb != cb) return 0;   // (another recording: nothing of it can be bound here)
@@ -1483,9 +1499,24 @@ int etr_vkn_draw_emit(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int fir
         vkCmdBindIndexBuffer(cb, p->ib, io, (VkIndexType)p->itype); c->ibb = p->ib; c->ibo = io; c->ibt = (int)p->itype; out |= 2;
         KA(c, c_ib_bind, 1);
     }
-    if (p->indirect) vkCmdDrawIndexedIndirect(cb, p->ab, p->abo, 1, 20);
+    if (rb) { vkCmdDrawIndexedIndirect(cb, rb, ro, 1, 20); KA(c, c_draw_fold, 1); }   // [2.2 27.11]
+    else if (p->indirect) vkCmdDrawIndexedIndirect(cb, p->ab, p->abo, 1, 20);
     else vkCmdDrawIndexed(cb, p->count, 1, first_index ? (uint32_t)(p->ibo / sz) : 0, 0, 0);
     return out;
+}
+// [2.2 27.11] a "в"-conditional draw of draw_body from a record of the visibility counter: the command it would be (direct: {count, 1, 0,
+// 0, 0} - the index buffer is bound at the draw's offset; indirect: a copy of the engine's record by device address at the apply), its
+// condition in the entry. 0 = *rb / *ro hold the record; -1 = draw as before (not armed - that arms the next recording -, full, no address)
+static int fold_rec(int i, uint32_t cw, int ind, int count, VkBuffer abuf, uint64_t aoff, VkBuffer *rb, VkDeviceSize *ro) {
+    uint64_t src = 0;
+    if (ind && !(src = etr_vkn_vis_fold_src(abuf, aoff))) return -1;
+    uint32_t *w, k;
+    if (etr_vkn_vis_fold_take(i, 1, rb, ro, &w, &k)) return -1;
+    if (ind) { w[0] = 0; w[1] = 1; w[2] = 0; w[3] = 0; w[4] = 0; }   // (replaced by the copy before any draw reads it)
+    else { w[0] = (uint32_t)count; w[1] = 1; w[2] = 0; w[3] = 0; w[4] = 0; }
+    etr_vkn_vis_fold_cond(i, k, cw, src);
+    etr_vkn_vis_fold_note(ind ? ETR_VIS_F_IND : ETR_VIS_F_ONE, 1);
+    return 0;
 }
 void etr_vkn_draw_emit_end(int ctx) { if (t_emit_cb) etr_vkn_state_dyn_left(ctx, t_emit_cb, &t_emit_dv); t_emit_cb = VK_NULL_HANDLE; }
 // [3.6б 27.11] a merged run (hle_etr_vkn_merge.c): the merged pipeline, the first draw's dynamic state, heaps and writer set, the WINDOW set
@@ -2204,7 +2235,9 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     const int mmode = etr_vkn_merge_mode(), mm = !ind && !gsback && g->mrg.ok && mmode;
     const int plain = (sm || mm) && etr_vkn_vis_draw_plain(r);
     uint32_t cw = 0;   // [3.6б-2] a draw whose only visibility work is a "в" condition: the merge carries the condition in the record
-    const int cplain = !plain && mm && g->mrg.cond_word >= 0 && etr_vkn_vis_draw_cond(r, &cw);
+    // [2.2 27.11] with the visibility counter armed (1, not verify) a run's commands carry the condition (instanceCount): the program needs no condition word
+    const int fold1 = !plain && mm && etr_vkn_vis_fold_mode(i) == 1 && etr_vkn_vis_fold_armed(i);
+    const int cplain = !plain && mm && (g->mrg.cond_word >= 0 || fold1) && etr_vkn_vis_draw_cond(r, &cw);
     if (mmode && !(mm && (plain || cplain))) {   // [3.6б-2] the census: why this draw is never offered to a run
         int cs = -1;
         etr_vkn_merge_note_skip(i, !g->mrg.ok ? ETR_MRG_K_PROG : ind ? ETR_MRG_K_IND : gsback ? ETR_MRG_K_GS : etr_vkn_vis_ctx_cond && etr_vkn_vis_ctx_cond(i, &cs) == 2 ? ETR_MRG_K_COND : ETR_MRG_K_VIS);
@@ -2242,7 +2275,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
                 etr_vkn_sort_flush_held(i);
                 static __thread etr_vkn_mx mx;
                 mx_fill(&mx, c, g, pk, &bnd, pi, set, wv, &w, si);
-                mx.cw = cw;
+                mx.cw = cw; mx.fold = (uint8_t)(cplain && fold1);   // [2.2 27.11]
                 taken = etr_vkn_merge_take(i, cb, q, &mx);
             }
             if (taken) {
@@ -2318,9 +2351,14 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     vkn_mprof_mark((uint32_t)i, VKN_MP_D_VBIB);
     // 5. visibility, the draw
     cur_set(i, g, wv, count, ind);   // [3.5b 26.11]
-    if (etr_vkn_vis_draw_begin(r)) { atomic_fetch_add_explicit(&c_drop[DR_VIS], 1, RLX); return; }
+    // [2.2 27.11] a "в" condition through the counter: drawn indirectly from its record (1: no conditional block; 2 verify: the block stays)
+    uint32_t fcw = 0; VkBuffer frb = VK_NULL_HANDLE; VkDeviceSize fro = 0;
+    const int fm = etr_vkn_vis_draw_fold(r, &fcw), folded = fm && !fold_rec(i, fcw, ind != 0, count, abuf, aoff, &frb, &fro);
+    if (folded && fm == 1) etr_vkn_vis_draw_fold_taken(r);
+    else if (etr_vkn_vis_draw_begin(r)) { atomic_fetch_add_explicit(&c_drop[DR_VIS], 1, RLX); return; }
     vkn_mprof_mark((uint32_t)i, VKN_MP_D_VIS);
-    if (ind) { vkCmdDrawIndexedIndirect(cb, abuf, aoff, 1, 20); KA(c, c_draw_ind, 1); }
+    if (folded) { vkCmdDrawIndexedIndirect(cb, frb, fro, 1, 20); KA(c, c_draw_fold, 1); if (ind) KA(c, c_draw_ind, 1); }
+    else if (ind) { vkCmdDrawIndexedIndirect(cb, abuf, aoff, 1, 20); KA(c, c_draw_ind, 1); }
     else vkCmdDrawIndexed(cb, (uint32_t)count, 1, 0, 0, 0);
     if (etr_vkn_fault_draw) etr_vkn_fault_draw(i, c->rid, g->skey[4] ? g->skey[4] : g->skey[0], ind != 0, (uint32_t)count);   // [С4/1 fast28] the crumbs of a fault report
     if (g->gs_mod && !gsback && !ind) nc_note(c, r, i, cb, g, st, ib, (uint32_t)isz, count, vp, pi);   // [3.15б 27.11] what the dropped culling stage would append
@@ -2517,7 +2555,7 @@ uint64_t etr_vkn_draw_stat(const char *n) {
     static const struct { const char *n; _Atomic uint64_t *c; } t[] = {
         {"uw_mem", &c_uw_mem}, {"uw_ov", &c_uw_ov}, {"uw_ov_diff", &c_uw_ov_diff}, {"ov_inner", &c_ov_inner},   // [fast32]
         {"draws", &c_draw}, {"draws_ind", &c_draw_ind}, {"vb", &c_vb}, {"ubu", &c_ubu}, {"ubu_fail", &c_ubu_fail}, {"ubu_big", &c_ubu_big}, {"ovl_hits", &c_ovl_hits},
-        {"mw_hit", &c_mw_hit}, {"mw_new", &c_mw_new}, {"mrg_cmds", &c_mrg_cmds}, {"mrg_draws", &c_mrg_draws}, {"mt_ok", &c_mt_ok}, {"mt_bad", &c_mt_bad}, {"mc_bind", &c_mc_bind},   // [3.6б]
+        {"mw_hit", &c_mw_hit}, {"mw_new", &c_mw_new}, {"mrg_cmds", &c_mrg_cmds}, {"mrg_draws", &c_mrg_draws}, {"mt_ok", &c_mt_ok}, {"mt_bad", &c_mt_bad}, {"mc_bind", &c_mc_bind}, {"draw_fold", &c_draw_fold},   // [3.6б]
         {"set_new", &c_set_new}, {"set_hit", &c_set_hit}, {"set_bind", &c_set_bind}, {"set_fast", &c_set_fast}, {"heap_bind", &c_heap_bind}, {"vb_bind", &c_vb_bind},
         {"vb_zero", &c_vb_zero}, {"ib_bind", &c_ib_bind}, {"ph_tex", &c_ph_tex}, {"ph_samp", &c_ph_samp}, {"zero_ubo", &c_zero_ubo}, {"zero_ssbo", &c_zero_ssbo},
         {"unaligned", &c_unaligned}, {"drv0", &c_drv0}, {"wait", &c_wait}, {"depth_bounds", &c_depth_bounds}, {"state_obj", &c_state_obj}, {"vtx_state", &c_vtx_state},

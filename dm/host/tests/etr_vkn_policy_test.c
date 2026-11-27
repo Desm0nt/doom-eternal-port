@@ -80,7 +80,7 @@ static void test_pure(void) {
     // the table: every row named, its defaults per class (columns: unknown, turnip, stock, mali, powervr, xclipse)
     for (int i = 0; i < VKN_RB_N; i++) { const vkn_rb_row *r = vkn_policy_rb_row(i); CHECK(r && r->name && !strncmp(r->name, "DM_", 3) && r->why && *r->why); }
     CHECK(vkn_policy_rb_row(VKN_RB_N) == NULL); CHECK(vkn_policy_rb_row(-1) == NULL);
-    static const int vis[VKN_CLS_N] = {0, 3, 0, 0, 0, 1}, cpuq[VKN_CLS_N] = {1, 1, 0, 1, 0, 1};
+    static const int vis[VKN_CLS_N] = {0, 3, 0, 3, 0, 1}, cpuq[VKN_CLS_N] = {1, 1, 0, 1, 0, 1};   // [2.2 27.11] Mali "в" (the counter)
     for (int c = 0; c < VKN_CLS_N; c++) {
         CHECK_EQ(vkn_policy_rb_def(VKN_RB_VIS, c), vis[c]); CHECK_EQ(vkn_policy_rb_def(VKN_RB_VIS_CPUQ, c), cpuq[c]);
         CHECK_EQ(vkn_policy_rb_def(VKN_RB_PLAN, c), 1); CHECK_EQ(vkn_policy_rb_def(VKN_RB_TRICULL, c), 1); CHECK_EQ(vkn_policy_rb_def(VKN_RB_WIDEBALLOT, c), 1);
@@ -128,7 +128,7 @@ static void c_sim_mali(void) {
     CHECK_EQ(d->feat.samplerAnisotropy, VK_TRUE); CHECK_EQ(d->feat.occlusionQueryPrecise, VK_TRUE);   // what Mali has stays
     CHECK_EQ(etr_vkn_pol_lacks(VKN_MODEL_NOCOND), 1); CHECK_EQ(etr_vkn_pol_lacks(VKN_MODEL_NOTS), 0);
     CHECK_EQ(etr_vkn_pol_subgroup(), 16); CHECK_EQ(p->sg_real, 128);   // decisions see 16 (warp32 list off), the rewrites keep the device's width
-    CHECK_EQ(etr_vkn_pol_def(VKN_RB_VIS), 0); CHECK_EQ(etr_vkn_pol_def(VKN_RB_VIS_CPUQ), 1);
+    CHECK_EQ(etr_vkn_pol_def(VKN_RB_VIS), 3); CHECK_EQ(etr_vkn_pol_def(VKN_RB_VIS_CPUQ), 1);   // [2.2 27.11] "в" through the counter
     etr_vkn_pol_census();
 }
 static void c_sim_powervr(void) {

@@ -488,7 +488,7 @@ static void test_sim(const char *sim, uint32_t driver, int want_scheme, int want
     etr_vkn_pol_census();
 }
 static void ts_stock(void) { test_sim("stock", 18, 0, 0, 1, 1); }
-static void ts_mali(void) { test_sim("mali", 18, 0, 1, 1, 0); }          // conditional rendering refused by the model -> "б"
+static void ts_mali(void) { test_sim("mali", 18, 3, 1, 1, 0); }          // conditional rendering refused by the model -> [2.2 27.11] "в" through the counter
 static void ts_powervr(void) { test_sim("powervr", 18, 0, 0, 0, 0); }    // + no queries read back, no timestamps
 static void ts_xclipse(void) { test_sim("xclipse", 18, 1, 1, 1, 1); }    // "а"
 static void ts_turnip(void) { test_sim("turnip", 8, 3, 1, 1, 1); }       // the Turnip model on a stock device: "в"
@@ -730,6 +730,182 @@ static void test_ts_drs_env(void) {   // ... unless DM_VK_NATIVE_TS says otherwi
     rec_end_submit(r, NULL);
 }
 
+// ================================================================================================================ [2.2 27.11] the counter
+// The mock lacks the two indirect commands: logged as a draw of no indices / a dispatch (the validator checks pass, pipelines, sets).
+void vkCmdDrawIndexedIndirect(VkCommandBuffer cb, VkBuffer b, VkDeviceSize off, uint32_t n, uint32_t stride) {
+    pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdDrawIndexedIndirect", MK_E_DRAW_IDX); e->u[0] = 0; e->u[1] = n; e->u[2] = 0; e->a[3] = MK_H(b); e->off[0] = off; e->u[5] = stride;
+    if (!mk_find(MK_H(b), MK_BUFFER)) mk_err("vkCmdDrawIndexedIndirect: dead buffer");
+    pthread_mutex_unlock(&mk_mu);
+}
+void vkCmdDispatchIndirect(VkCommandBuffer cb, VkBuffer b, VkDeviceSize off) {
+    pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdDispatchIndirect", MK_E_DISPATCH); e->a[3] = MK_H(b); e->off[0] = off; e->u[7] = 1;
+    if (!mk_find(MK_H(b), MK_BUFFER)) mk_err("vkCmdDispatchIndirect: dead buffer");
+    pthread_mutex_unlock(&mk_mu);
+}
+static uint32_t g_fsrc[4][5]; static uint64_t g_fsrc_a[4];
+static const uint32_t *fsrc(uint64_t a) { for (int i = 0; i < 4; i++) if (g_fsrc_a[i] == a) return g_fsrc[i]; return NULL; }
+// pure: the apply / the check of vkn_vis_c_model (the shader's rule) on a hand-made region
+static void test_fold_pure(void) {
+    enum { CAP = 8 }; static uint32_t w[VKN_VIS_C_HDR + 10 * CAP], pred[VKN_VIS_SLOTS];
+    for (int m = 1; m <= 2; m++) {
+        memset(w, 0, sizeof w); memset(pred, 0, sizeof pred); w[3] = 7; w[4] = CAP; pred[3] = 1; pred[4] = 0; pred[9] = 5;
+        uint32_t *e = w + VKN_VIS_C_HDR, *rc = w + VKN_VIS_C_HDR + 4 * CAP, *sh = w + VKN_VIS_C_HDR + 9 * CAP;
+        for (int i = 0; i < 7; i++) { rc[5 * i] = 10 + (uint32_t)i; rc[5 * i + 1] = 1; }
+        // 0 none, 1 slot 3 (visible), 2 slot 4 (hidden), 3 inverted 4 (visible), 4 inverted 3 (hidden), 5 a source + slot 4 (hidden), 6 a slot past the buffer (visible)
+        e[4 * 1] = 3 + 1; e[4 * 2] = 4 + 1; e[4 * 3] = (4 + 1) | 1u << 31; e[4 * 4] = (3 + 1) | 1u << 31; e[4 * 5] = 4 + 1; e[4 * 6] = VKN_VIS_SLOTS + 7;
+        g_fsrc_a[0] = 0x1234567890ull; for (int k = 0; k < 5; k++) g_fsrc[0][k] = 100 + (uint32_t)k;
+        e[4 * 5 + 1] = 0x34567890u; e[4 * 5 + 2] = 0x12u;
+        vkn_vis_cst st; memset(&st, 0, sizeof st);
+        vkn_vis_c_model(w, pred, m, 1, fsrc, &st);
+        CHECK_EQ(st.vis, 3); CHECK_EQ(st.hidden, 3); CHECK_EQ(st.copied, 1);
+        CHECK_EQ(rc[5 * 5], 100); CHECK_EQ(rc[5 * 5 + 2], 102); CHECK_EQ(rc[5 * 5 + 4], 104);   // the copy
+        static const uint32_t want1[7] = {1, 1, 0, 1, 0, 0, 1};
+        for (int i = 0; i < 7; i++) {
+            if (m == 1) CHECK_EQ(rc[5 * i + 1], want1[i]);   // (the copy's 101 -> 0: hidden)
+            else { CHECK_EQ(rc[5 * i + 1], i == 5 ? 101u : 1u); if (i) CHECK_EQ(sh[i], want1[i]); }   // verify: records untouched, the verdicts in the shadows
+        }
+        if (m == 2) {   // the check: nothing changed -> 0; pred[3] changed -> the two entries of slot 3; the source changed -> stale
+            memset(&st, 0, sizeof st); vkn_vis_c_model(w, pred, m, 3, fsrc, &st); CHECK_EQ(st.checked, 7); CHECK_EQ(st.mismatch, 0); CHECK_EQ(st.stale, 0);
+            pred[3] = 0; g_fsrc[0][2] = 7;
+            memset(&st, 0, sizeof st); vkn_vis_c_model(w, pred, m, 3, fsrc, &st); CHECK_EQ(st.mismatch, 2); CHECK_EQ(st.stale, 1);
+        }
+    }
+}
+// a shading draw as hle_etr_vkn_draw.c writes it with the counter: the record ({3, 1, 0, 0, 0}), its condition, the indirect draw
+static int g_fold_drawn;
+static int fdraw(etr_vkn_rec *r) {
+    etr_vkn_rec_inside_pass(r);
+    vkCmdBindIndexBuffer(r->cb, g_pool->buf, g_pool->buf_off, VK_INDEX_TYPE_UINT16);
+    uint32_t cw = 0, *w, k; VkBuffer b; VkDeviceSize o;
+    const int fm = etr_vkn_vis_draw_fold(r, &cw), fd = fm && !etr_vkn_vis_fold_take(r->ctx, 1, &b, &o, &w, &k);
+    if (fd) { w[0] = 3; w[1] = 1; w[2] = w[3] = w[4] = 0; etr_vkn_vis_fold_cond(r->ctx, k, cw, 0); }
+    if (fd && fm == 1) etr_vkn_vis_draw_fold_taken(r);
+    else if (etr_vkn_vis_draw_begin(r)) return 0;
+    mk_draw_samples = 1;
+    if (fd) { vkCmdDrawIndexedIndirect(r->cb, b, o, 1, 20); g_fold_drawn++; } else vkCmdDraw(r->cb, 3, 1, 0, 0);
+    etr_vkn_vis_draw_end(r);
+    return 1;
+}
+static int g_fmode;
+static void f_gpu7(void) {   // the apply (and the verify check) of region (7, 0), with pred as the pre-pass fold left it
+    uint32_t cap = 0, *w = vkn_vis_test_cbuf(etr_vkn_vis_test_rec(7), 0, &cap); const uint32_t *pred = vkn_vis_test_buf("pred"); uint32_t *cs = vkn_vis_test_buf("cst");
+    if (!w || !pred || !cs) return;
+    vkn_vis_cst st; memset(&st, 0, sizeof st);
+    vkn_vis_c_model(w, pred, g_fmode, 1, NULL, &st);
+    if (g_fmode == 2) vkn_vis_c_model(w, pred, g_fmode, 3, NULL, &st);
+    cs[0] += st.vis; cs[1] += st.hidden; cs[2] += st.checked; cs[3] += st.mismatch; cs[4] += st.stale; cs[5] += st.copied;
+}
+// one engine frame's pre-pass (context 5, brackets of slots 0..3 with samples 1, 0, 2, 0 - the writer and the fold played)
+static const uint32_t k_fsamp[4] = {1, 0, 2, 0};
+static void f_frame_pre(void) {
+    etr_vkn_rec *r = rec_begin(5, 0);
+    g_nv = 0;
+    for (int b = 0; b < 4; b++) { reset(5); g_vstamp[g_nv] = 0; int asked = 0; vdraw(r, k_fsamp[b], &asked); g_vvis[g_nv++] = k_fsamp[b] != 0; report(5, A(SURF + (uint32_t)b * 32)); }
+    memset((uint8_t *)vkn_vis_test_buf("list") + ((5 * VKN_MT_RING) * VKN_VIS_LIST_MAX + 4) * 16, 0, 16);   // (end marker for the test's fold)
+    rec_end_submit(r, v_gpu);
+}
+static void test_fold(int cond_ext, int mode) {
+    setenv("DM_VK_NATIVE_VIS", "3", 1); char m[4]; snprintf(m, sizeof m, "%d", mode); setenv("DM_VK_NATIVE_VIS_FOLD", m, 1); g_fmode = mode;
+    setup(1, cond_ext); install();
+    for (int f = 0; f < 3; f++) {
+        f_frame_pre();
+        CHECK_EQ(etr_vkn_vis_scheme(), 3); CHECK_EQ(etr_vkn_vis_stat("fold"), mode);
+        etr_vkn_rec *r = rec_begin(7, 0); const VkCommandBuffer cb = r->cb; const int drawn0 = g_fold_drawn;
+        const int armed = count_ops(cb, MK_E_DISPATCH);
+        CHECK_EQ(armed, f ? 1 : 0);   // frame 0: nobody took records in context 7 yet - not armed; that arms frame 1
+        if (armed) { const mk_ev *d = last_op(cb, MK_E_DISPATCH); CHECK(d && d->u[7] == 1 && d->off[0] == 0); CHECK_EQ(count_ops(cb, MK_E_BEGIN_RP), 0); }   // (indirect, before any pass)
+        for (int s = 0; s < 4; s++) { cond(7, 1, A(SURF + (uint32_t)s * 32)); CHECK(fdraw(r)); }
+        enable(7, 1);
+        const int blocks = count_ops(cb, MK_E_BEGIN_COND);
+        CHECK_EQ(g_fold_drawn - drawn0, f ? 4 : 0);
+        if (!f) CHECK_EQ(blocks, cond_ext ? 4 : 0);              // as before: a block a draw (or none: everything drawn)
+        else CHECK_EQ(blocks, mode == 2 && cond_ext ? 4 : 0);    // 1: no conditional block at all; 2: the condition stays
+        rec_end_submit(r, f ? f_gpu7 : NULL);
+        CHECK_EQ(count_ops(cb, MK_E_DISPATCH), armed ? (mode == 2 ? 2 : 1) : 0);   // verify: + the check at the end
+        if (f) {
+            uint32_t cap = 0, *w = vkn_vis_test_cbuf(etr_vkn_vis_test_rec(7), 0, &cap);
+            CHECK(w != NULL && cap >= VKN_VIS_C_MIN);
+            if (w) {
+                CHECK_EQ(w[0], 1); CHECK_EQ(w[3], 4);
+                for (int s = 0; s < 4; s++) {
+                    const uint32_t *rc = w + VKN_VIS_C_HDR + 4ull * cap + 5ull * (uint32_t)s, *e = w + VKN_VIS_C_HDR + 4ull * (uint32_t)s;
+                    CHECK_EQ(e[0], (uint32_t)s + 1); CHECK_EQ(rc[0], 3);
+                    CHECK_EQ(rc[1], mode == 1 ? (k_fsamp[s] != 0) : 1u);   // the hidden draws: instanceCount 0
+                }
+            }
+        }
+    }
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    vkn_vis_cst q; CHECK_EQ(vkn_vis_c_gpu(&q), 0); CHECK_EQ(q.vis, 4); CHECK_EQ(q.hidden, 4); CHECK_EQ(q.mismatch, 0);
+    if (mode == 2) CHECK_EQ(q.checked, 8);
+    CHECK(etr_vkn_vis_stat("f_norec") >= 4);   // frame 0's four takes (not armed)
+    etr_vkn_vis_census();
+}
+static void t_fold1(void) { test_fold(1, 1); }
+static void t_fold1_noext(void) { test_fold(0, 1); }   // Mali / PowerVR: "в" without conditional rendering, through the counter only
+static void t_fold2(void) { test_fold(1, 2); }
+static void t_fold2_noext(void) { test_fold(0, 2); }
+static void t_fold_off_noext(void) {   // DM_VK_NATIVE_VIS_FOLD=0 without the extension: "в" impossible -> "б", as before
+    setenv("DM_VK_NATIVE_VIS", "3", 1); setenv("DM_VK_NATIVE_VIS_FOLD", "0", 1);
+    setup(1, 0); install();
+    etr_vkn_rec *r = rec_begin(7, 0); CHECK_EQ(etr_vkn_vis_scheme(), 0); CHECK_EQ(etr_vkn_vis_stat("fold"), 0);
+    cond(7, 1, A(SURF)); CHECK(fdraw(r)); CHECK_EQ(g_fold_drawn, 0);
+    rec_end_submit(r, NULL);
+    CHECK_EQ(mk_val_errors, 0);
+}
+static void t_fold_grow(void) {   // more records than the region holds: refused (counted), the next begin of the slot grows; a quiet stretch disarms
+    setenv("DM_VK_NATIVE_VIS", "3", 1); setenv("DM_VK_NATIVE_VIS_FOLD", "1", 1); g_fmode = 1;
+    setup(1, 1); install();
+    f_frame_pre();
+    for (int f = 0; f < 3; f++) {
+        etr_vkn_rec *r = rec_begin(7, 0);
+        int ok = 0, no = 0; VkBuffer b; VkDeviceSize o; uint32_t *w, k;
+        for (int i = 0; i < 1100; i++) { if (!etr_vkn_vis_fold_take(7, 1, &b, &o, &w, &k)) { w[0] = 3; w[1] = 1; ok++; } else no++; }
+        if (f == 0) CHECK_EQ(ok, 0);    // not armed (the need noted: 1100)
+        if (f >= 1) CHECK_EQ(ok, 1100); // armed with room for the need + a quarter
+        (void)no;
+        rec_end_submit(r, NULL);
+    }
+    vkn_vis_stats s; vkn_vis_stats_get(&s);
+    CHECK(s.c_noarm >= 1); CHECK(s.c_grown >= 1); CHECK_EQ(s.c_disarm, 0); CHECK_EQ(s.c_full, 0);
+    {   // a recording that needs more than the slot holds: the rest refused (full), the slot grows at its next begin
+        etr_vkn_rec *r = rec_begin(7, 0); uint32_t cap = 0; vkn_vis_test_cbuf(etr_vkn_vis_test_rec(7), 0, &cap);
+        int ok = 0; VkBuffer b; VkDeviceSize o; uint32_t *w, k;
+        for (uint32_t i = 0; i < cap + 10; i++) ok += !etr_vkn_vis_fold_take(7, 1, &b, &o, &w, &k);
+        CHECK_EQ(ok, (int)cap); rec_end_submit(r, NULL);
+        vkn_vis_stats_get(&s); CHECK_EQ(s.c_full, 10);
+        r = rec_begin(7, 0); uint32_t cap2 = 0; vkn_vis_test_cbuf(etr_vkn_vis_test_rec(7), 0, &cap2); CHECK(cap2 > cap); rec_end_submit(r, NULL);
+    }
+    for (int f = 0; f < VKN_VIS_C_KEEP + 2; f++) { etr_vkn_rec *r = rec_begin(7, (uint32_t)f & 1); rec_end_submit(r, NULL); }   // nothing taken: disarmed
+    vkn_vis_stats_get(&s); CHECK(s.c_disarm >= 1);
+    etr_vkn_rec *r = rec_begin(7, 0); CHECK_EQ(count_ops(r->cb, MK_E_DISPATCH), 0); rec_end_submit(r, NULL);
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+}
+
+// two threads take records of one recording at once (src-parrec cuts OPAQUE into pieces on worker threads): every index once, all written
+static uint8_t g_fmt_seen[VKN_VIS_C_MAX];
+static void *fold_taker(void *u) {
+    (void)u; VkBuffer b; VkDeviceSize o; uint32_t *w, k;
+    for (int i = 0; i < 300; i++) if (!etr_vkn_vis_fold_take(7, 1, &b, &o, &w, &k)) { w[0] = 3; w[1] = 1; __atomic_add_fetch(&g_fmt_seen[k], 1, __ATOMIC_RELAXED); etr_vkn_vis_fold_cond(7, k, 1, 0); }
+    return NULL;
+}
+static void t_fold_mt(void) {
+    setenv("DM_VK_NATIVE_VIS", "3", 1); setenv("DM_VK_NATIVE_VIS_FOLD", "1", 1); g_fmode = 1;
+    setup(1, 1); install();
+    f_frame_pre();
+    etr_vkn_rec *r = rec_begin(7, 0); VkBuffer b; VkDeviceSize o; uint32_t *w, k;
+    for (int i = 0; i < 600; i++) etr_vkn_vis_fold_take(7, 1, &b, &o, &w, &k);   // (not armed: the need noted)
+    rec_end_submit(r, NULL);
+    r = rec_begin(7, 0);
+    pthread_t t1, t2; pthread_create(&t1, NULL, fold_taker, NULL); pthread_create(&t2, NULL, fold_taker, NULL); pthread_join(t1, NULL); pthread_join(t2, NULL);
+    int ones = 0; for (int i = 0; i < 600; i++) ones += g_fmt_seen[i] == 1;
+    CHECK_EQ(ones, 600);
+    rec_end_submit(r, NULL);
+    uint32_t cap = 0; const uint32_t *rw = vkn_vis_test_cbuf(etr_vkn_vis_test_rec(7), 0, &cap);
+    CHECK(rw != NULL); if (rw) { CHECK_EQ(rw[3], 600); CHECK_EQ(rw[0], (600 + 63) / 64); for (uint32_t i = 0; i < 600; i++) CHECK_EQ(rw[VKN_VIS_C_HDR + 4 * i], 1); }
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+}
+
 static int run_child(void (*fn)(void), const char *name) {
     fflush(stdout); fflush(stderr);
     const pid_t p = fork();
@@ -761,6 +937,14 @@ int main(void) {
     bad += run_child(test_ts_check, "timestamps GPU + check (TS=2)");
     bad += run_child(test_ts_drs, "timestamps with the DRS on");
     bad += run_child(test_ts_drs_env, "timestamps with the DRS on, TS=1");
+    test_fold_pure();                                                           // [2.2 27.11]
+    bad += run_child(t_fold1, "fold 2.2: counter, conditional rendering present");
+    bad += run_child(t_fold1_noext, "fold 2.2: counter, no conditional rendering (Mali)");
+    bad += run_child(t_fold2, "fold 2.2: verify");
+    bad += run_child(t_fold2_noext, "fold 2.2: verify, no conditional rendering");
+    bad += run_child(t_fold_off_noext, "fold 2.2 off, no conditional rendering");
+    bad += run_child(t_fold_grow, "fold 2.2: full, grow, disarm");
+    bad += run_child(t_fold_mt, "fold 2.2: two threads take records of one recording");
     printf("etr_vkn_vis_test: pure %d checks, %d failed; children failed %d -> %s\n", g_checks, g_fails, bad, g_fails || bad ? "FAILED" : "ok");
     return g_fails || bad ? 1 : 0;
 }
