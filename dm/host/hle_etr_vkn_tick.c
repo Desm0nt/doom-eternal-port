@@ -129,8 +129,30 @@ int etr_vkn_tick_install(const void *main_base, uint64_t main_size) {
     return 0;
 }
 
+// [fps1s 27.11] DM_VK_NATIVE_FPS1S=1: one line a second "[vkn] fps/1s" (frames, avg / worst / 1 %-low frame from the present intervals) so a
+// replay run can split the route in motion from the stand and see the dips, not only 10 s means. Off by default (a diagnostic report).
+static int g_fps1s = -1; static uint64_t g_f_last, g_f_win; static uint32_t g_f_iv[2048], g_f_n;
+static int f_cmp(const void *a, const void *b) { const uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b; return x < y ? 1 : x > y ? -1 : 0; }
+static void fps1s_step(void) {
+    if (g_fps1s < 0) { const char *e = getenv("DM_VK_NATIVE_FPS1S"); g_fps1s = e && atoi(e) > 0; }
+    if (!g_fps1s) return;
+    const uint64_t t = mono_us();
+    if (g_f_last && g_f_n < 2048) g_f_iv[g_f_n++] = (uint32_t)(t - g_f_last);
+    g_f_last = t; if (!g_f_win) g_f_win = t;
+    if (t - g_f_win < 1000000 || !g_f_n) return;
+    uint64_t sum = 0; for (uint32_t i = 0; i < g_f_n; i++) sum += g_f_iv[i];
+    qsort(g_f_iv, g_f_n, sizeof g_f_iv[0], f_cmp);
+    const uint32_t k = g_f_n / 100;   // the 1 % slowest frames: their mean = the "1 % low"
+    uint64_t ls = 0; for (uint32_t i = 0; i <= k && i < g_f_n; i++) ls += g_f_iv[i];
+    const double low = (double)ls / (double)(k + 1);
+    LOG("[vkn] fps/1s: %u frames in %.0f ms: avg %.1f ms (%.1f fps), worst %.1f ms (%.1f fps), 1%% low %.1f ms (%.1f fps), mono %.3f", g_f_n, (t - g_f_win) / 1000.0,
+        sum / 1000.0 / g_f_n, g_f_n * 1e6 / (double)sum, g_f_iv[0] / 1000.0, 1e6 / g_f_iv[0], low / 1000.0, 1e6 / low, t / 1e6);
+    g_f_n = 0; g_f_win = t;
+}
+
 void etr_vkn_tick_present(void) {
     if (!g_on) return;
+    fps1s_step();
     const uint64_t tp = rd64(M_TICKOBJ);
     const int allow = readable(tp + 0x30, 1) ? __atomic_load_n((const uint8_t *)(uintptr_t)(tp + 0x30), __ATOMIC_RELAXED) : 1;
     const int hzt = readable(tp, 4) ? __atomic_load_n((const int32_t *)(uintptr_t)tp, __ATOMIC_RELAXED) : -1;
