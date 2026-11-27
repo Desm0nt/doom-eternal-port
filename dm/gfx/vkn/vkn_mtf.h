@@ -40,6 +40,8 @@ typedef struct vkn_mtf_cfg {
     uint32_t gate_ms;     // a gate needed by someone is forced open after this (0 = 50)
     int present_rest;     // [2.13] 1 = the presenter takes the image in its resting layout (dm_vk_present_image_rest: its own barriers),
                           // no transition submit of ours and no prologue entry back; 0 = the 2.1 way (falls back to it when the presenter lacks the entry)
+    int stamps;           // [ovl 27.11] 1 = the frame timeline's GPU stamps: a timestamp before and after every vkQueueSubmit (two pre-recorded
+                          // buffers of a ring around the batch; BOTTOM_OF_PIPE both: "everything before has finished"), read by vkn_mtf_stamps_take
 } vkn_mtf_cfg;
 // After vkn_mt_init. Vulkan objects are made at the first begin with a device. 0 = ok.
 int vkn_mtf_init(const vkn_mtf_cfg *cfg);
@@ -98,7 +100,18 @@ typedef struct vkn_mtf_stats {
     uint64_t waits_by_mark;                                           // [2.13] waits that ended by the mark before the submit's fence
     // [С4/1 fast28 26.11] submit results: failures by kind, the last failing VkResult, what the device-lost latch dropped
     uint64_t submit_lost, submit_other, lost_submits_dropped, lost_presents_dropped; int32_t last_fail, lost;
+    // [ovl 27.11] the present's wait for a gated tail (ns, its pump loop), the presenter's own time (ns), stamps skipped (ring busy) / unreadable
+    uint64_t present_gate_ns, present_call_ns, stamps_skipped, stamps_lost;
 } vkn_mtf_stats;
+// [ovl 27.11] The frame timeline (dm/host/hle_etr_vkn_tline.c): events of the queue. SUBMIT under the queue state's mutex (a = the newest item serial it
+// carries, b = buffers | cause << 32, t = CPU ns just before vkQueueSubmit); PRESENT_CALL / PRESENT_DONE around the presenter (a = the present's serial,
+// b = its result), not under the mutex. fn must be cheap and must not call vkn_mtf.
+enum { VKN_MTF_TL_SUBMIT = 1, VKN_MTF_TL_PRESENT_CALL = 2, VKN_MTF_TL_PRESENT_DONE = 3 };
+typedef void (*vkn_mtf_tl_fn)(int ev, uint64_t a, uint64_t b, uint64_t t_ns);
+void vkn_mtf_set_tl(vkn_mtf_tl_fn fn);
+// [ovl 27.11] GPU times of finished submits (cfg.stamps): each one once, oldest first. gpu_* are GPU ns (ticks x timestampPeriod, the GPU's own clock).
+typedef struct vkn_mtf_stamp { uint64_t last, cpu_ns, gpu_begin_ns, gpu_end_ns; uint32_t nbuf, cause; } vkn_mtf_stamp;
+int vkn_mtf_stamps_take(vkn_mtf_stamp *out, int cap);
 // [С4/1 fast28 26.11] The first failing vkQueueSubmit (or present) calls fn ONCE (under the queue state's mutex: fn must not call vkn_mtf;
 // it logs): the VkResult, the contexts whose buffers that submit carried (bit mask; 0 = a submit of no context: prologue / present),
 // what (0 submit, 1 present). lost_stop 1: after VK_ERROR_DEVICE_LOST nothing is submitted or presented any more (items count as done,

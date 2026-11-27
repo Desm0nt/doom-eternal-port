@@ -28,6 +28,7 @@ COMMON="$COMMON dm/gfx/vkn/vkn_astc.c"   # [2.12b] vkn_astc_sanitize (all-zero A
 COMMON="$COMMON dm/host/hle_etr_vkn_pace.c"   # [pace 26.11] the window pacing of n_acquire / n_present
 COMMON="$COMMON dm/host/hle_etr_vkn_view.c dm/host/hle_etr_vkn_fault.c dm/host/hle_etr_vkn_stale.c"   # [pic29] stale sampled images; [С4/1 fast28] storage views / shapes; faults, zero sink
 COMMON="$COMMON dm/host/hle_etr_vkn_tick.c"   # [owner 26.11] the game speed census of n_present
+COMMON="$COMMON dm/host/hle_etr_vkn_tline.c"   # [ovl 27.11] the frame timeline (hle_etr_vkn_frame.c feeds it)
 COMMON="$COMMON dm/host/hle_etr_vkn_alias.c"   # [С4/1 fast30] textures over the same storage (hle_etr_vkn_tex.c calls it)
 COMMON="$COMMON dm/host/hle_etr_vkn_ghost.c"   # [fast33] the ghost's storage watch (draw / alias / tex / pool / rec_ops call it, weak)
 COMMON="$COMMON dm/host/hle_etr_vkn_warm.c"   # [3.3] the warm-up (hle_etr_vkn.c installs it at =1; the draws' build hook)
@@ -106,6 +107,17 @@ for v in plain asan tsan; do
     grep -i warning $B/build_${t}_$v.txt | head -10
     ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "shlib \(3.2\): bundle requests" $B/out_${t}_$v.txt
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
+done
+# [ovl 27.11] etr_vkn_tline_test.c: hle_etr_vkn_tline.c alone (the frame timeline on fake per-thread clocks: a serial and an overlapped
+# frame model, 3 recording threads). Plain, ASan and TSan.
+t=etr_vkn_tline_test
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_tline.c -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^(serial|overlap):" $B/out_${t}_$v.txt
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
 done
 # [owner 26.11: no frame cap] etr_vkn_tick_test.c: hle_etr_vkn_tick.c alone (the adaptive tick range, the game speed model and census on a
