@@ -40,9 +40,22 @@ int etr_vkn_draw_ring(int ctx, uint64_t bytes, VkBuffer *buf, VkDeviceSize *off,
     (void)ctx; if (t_rused + bytes > sizeof t_ring) t_rused = 0;
     *buf = (VkBuffer)(uintptr_t)0x99; *off = t_rused; *cpu = t_ring + t_rused; t_rused += (bytes + 15) & ~15ull; return 0;
 }
+// [2.2 27.11] hle_etr_vkn_vis.c's half of the visibility counter: a region of 64 records per thread, armed / mode as the test says
+#define FOLD_BUF ((VkBuffer)(uintptr_t)0x98)
+static __thread int t_fmode, t_farmed; static __thread uint32_t t_fc[5 * 64], t_fe[64][3], t_fn; static __thread int t_frec_draws;
+int etr_vkn_vis_fold_mode(int ctx) { (void)ctx; return t_fmode; }
+int etr_vkn_vis_fold_take(int ctx, uint32_t n, VkBuffer *buf, VkDeviceSize *off, uint32_t **cmd, uint32_t *first) {
+    (void)ctx; if (!t_fmode || !t_farmed || t_fn + n > 64) return -1;
+    *first = t_fn; *buf = FOLD_BUF; *off = 20ull * t_fn; *cmd = t_fc + 5 * t_fn; memset(t_fe + t_fn, 0, sizeof *t_fe * n); t_fn += n; return 0;
+}
+void etr_vkn_vis_fold_cond(int ctx, uint32_t rec, uint32_t cw, uint64_t src) { (void)ctx; if (rec < 64) { t_fe[rec][0] = cw; t_fe[rec][1] = (uint32_t)src; t_fe[rec][2] = 1; } }
+void etr_vkn_vis_fold_note(int kind, uint32_t n) { (void)kind; (void)n; }
+int etr_vkn_draw_emit_rec(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int first, VkBuffer rb, VkDeviceSize ro, uint32_t *rw) {
+    (void)cb; (void)first; (void)rw; CHECK(rb == FOLD_BUF); if (t_nj < JMAX) t_j[t_nj++] = (jent){ctx, 2, p->count, 1, ro}; t_frec_draws++; return 0;
+}
 int etr_vkn_draw_emit_run(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *first, const etr_vkn_mx *fx, uint32_t n, VkBuffer cbuf, VkDeviceSize coff, VkBuffer rbuf, VkDeviceSize roff) {
-    (void)cb; (void)fx; (void)cbuf; (void)rbuf;
-    t_cmd = (uint32_t *)(t_ring + coff); t_rec = (uint32_t *)(t_ring + roff);
+    (void)cb; (void)fx; (void)rbuf;
+    t_cmd = cbuf == FOLD_BUF ? t_fc + coff / 4 : (uint32_t *)(t_ring + coff); t_rec = (uint32_t *)(t_ring + roff);   // [2.2] (the counter's records)
     if (t_nj < JMAX) t_j[t_nj++] = (jent){ctx, 1, first->count, n, first->ibo};
     return 0;
 }
@@ -257,6 +270,48 @@ static void run_runs(void) {
     etr_vkn_merge_census();
 }
 
+// [2.2 27.11] runs under "в" conditions with the visibility counter: the commands in its records, the entries named, the record's condition
+// word 0 (mode 1) / kept (2 verify); not armed: the ring and the word as before; a program without a condition word joins only with the
+// counter (x.fold), a run of one of it is drawn from a record (or plainly when there is none)
+static void run_fold(void) {
+    memset(&g_mp, 0, sizeof g_mp); g_mp.ok = 1; g_mp.nvec = 4; g_mp.nf = 1; for (int k = 0; k < ETR_SORT_NDYN; k++) { g_mp.dword[k] = -1; g_mp.foot[k] = ETR_MRG_FOOT_ANY; }
+    g_mp.dword[0] = 8; g_mp.dword[1] = 9; g_mp.vid_word = 10; g_mp.cond_word = 11; for (int k = 0; k < ETR_MRG_TEXN; k++) g_mp.tword[k] = -1;
+    const VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)7;
+    for (int c = 0; c < 3; c++) {   // c 0: mode 1 armed; 1: mode 2 armed; 2: mode 1 not armed
+        etr_vkn_merge_test_reset(1, 256); t_nj = 0; t_fn = 0; memset(t_fe, 0, sizeof t_fe);
+        t_fmode = c == 1 ? 2 : 1; t_farmed = c != 2;
+        etr_vkn_pkt a; etr_vkn_mx ax; mk(&a, &ax); ax.cset = (VkDescriptorSet)(uintptr_t)0x60;
+        for (int k = 0; k < 4; k++) {
+            etr_vkn_pkt b = a; etr_vkn_mx bx = ax; b.vbo[0] += 16ull * k; b.vbo[1] += 12ull * k; b.count = 3 + k;
+            bx.cw = k == 2 ? 0 : (uint32_t)(10 + k) | (k == 3 ? 1u << 31 : 0); bx.fold = (uint8_t)(c == 0);
+            CHECK_EQ(etr_vkn_merge_take(7, cb, &b, &bx), 1);
+        }
+        etr_vkn_merge_flush(7);
+        CHECK_EQ(t_nj, 1); CHECK_EQ(t_j[0].kind, 1); CHECK_EQ(t_j[0].n, 4);
+        CHECK_EQ(t_fn, c == 2 ? 0u : 4u);
+        for (uint32_t j = 0; j < 4; j++) {
+            const uint32_t cw = j == 2 ? 0 : (10 + j) | (j == 3 ? 1u << 31 : 0);
+            CHECK_EQ(t_cmd[5 * j], 3 + j); CHECK_EQ(t_cmd[5 * j + 1], 1); CHECK_EQ(t_cmd[5 * j + 4], j);
+            if (c != 2) { CHECK(t_cmd == t_fc); CHECK_EQ(t_fe[j][0], cw); CHECK_EQ(t_fe[j][2], cw != 0); }
+            CHECK_EQ(t_rec[16 * j + 11], c == 0 ? 0 : cw);   // mode 1: the merged VS no longer reads pred; verify / not armed: it does
+        }
+    }
+    // a program without a condition word: only with the counter
+    g_mp.cond_word = -1;
+    etr_vkn_merge_test_reset(1, 256); t_nj = 0; t_fn = 0; t_fmode = 1; t_farmed = 1; t_frec_draws = 0;
+    etr_vkn_pkt a; etr_vkn_mx ax; mk(&a, &ax); ax.cw = 5;
+    CHECK_EQ(etr_vkn_merge_alone(&a, &ax), ETR_MRG_R_COND);
+    ax.fold = 1; CHECK_EQ(etr_vkn_merge_alone(&a, &ax), ETR_MRG_R_OK);
+    for (int k = 0; k < 3; k++) { etr_vkn_pkt b = a; b.vbo[0] += 16ull * k; b.vbo[1] += 12ull * k; CHECK_EQ(etr_vkn_merge_take(7, cb, &b, &ax), 1); }
+    etr_vkn_merge_flush(7);
+    CHECK_EQ(t_nj, 1); CHECK_EQ(t_j[0].n, 3); CHECK_EQ(t_fn, 3); CHECK(t_cmd == t_fc); CHECK_EQ(t_fe[0][0], 5); CHECK_EQ(t_fe[2][0], 5);
+    CHECK_EQ(etr_vkn_merge_take(7, cb, &a, &ax), 1); etr_vkn_merge_flush(7);   // a run of one: from a record
+    CHECK_EQ(t_nj, 2); CHECK_EQ(t_j[1].kind, 2); CHECK_EQ(t_frec_draws, 1); CHECK_EQ(t_fn, 4); CHECK_EQ(t_fc[5 * 3], a.count); CHECK_EQ(t_fc[5 * 3 + 1], 1); CHECK_EQ(t_fe[3][0], 5);
+    t_farmed = 0; CHECK_EQ(etr_vkn_merge_take(7, cb, &a, &ax), 1); etr_vkn_merge_flush(7);   // no record: drawn plainly (never hidden by mistake)
+    CHECK_EQ(t_nj, 3); CHECK_EQ(t_j[2].kind, 0); CHECK_EQ(t_frec_draws, 1);
+    t_fmode = 0; t_farmed = 0;
+}
+
 static double now_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec * 1e6 + (double)t.tv_nsec / 1e3; }
 static void run_bench(void) {   // the merge's own CPU a draw (take + the run's record / command at its flush), runs of 32 (the host's ns, not the phone's)
     etr_vkn_merge_test_reset(1, 256);
@@ -277,6 +332,7 @@ int main(void) {
     run_pair();
     run_random();
     run_runs();
+    run_fold();   // [2.2 27.11]
     run_bench();
     printf("etr_vkn_merge_test: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;

@@ -35,6 +35,24 @@ void etr_vkn_vis_draw_size(etr_vkn_rec *r, int count, int indirect);
 int  etr_vkn_vis_draw_plain(etr_vkn_rec *r);
 int  etr_vkn_vis_sort_off(int ctx);   // [3.8 26.11] 1 = the recording's A/B class leaves its draws unsorted ("б unsorted")
 
+// ---- [2.2 27.11] roadmap 2.2: the "в" visibility into the indirect counter (DM_VK_NATIVE_VIS_FOLD; vkn_vis.h "the counter") ----
+// The draw path (hle_etr_vkn_draw.c), right before etr_vkn_vis_draw_begin of a draw: 0 = as before; 1 / 2 = the draw's only visibility
+// work is a "в" condition (*cw = (pred slot + 1) | inverted << 31) and the counter is on (2 = verify). Then take a record
+// (etr_vkn_vis_fold_take; it fails while the recording is not armed - that arms the next one - or full: draw as before), write the
+// command into it, name the condition (etr_vkn_vis_fold_cond; an indirect draw: its record's device address as the source, from
+// etr_vkn_vis_fold_src - 0 = none: draw as before) and draw indirectly from it; with 1 call etr_vkn_vis_draw_fold_taken instead of
+// etr_vkn_vis_draw_begin (no conditional block), with 2 call etr_vkn_vis_draw_begin as before (the condition stays).
+int  etr_vkn_vis_draw_fold(etr_vkn_rec *r, uint32_t *cw);
+void etr_vkn_vis_draw_fold_taken(etr_vkn_rec *r);
+// n consecutive records (stride 20) of context ctx's recording: 0 = ok (*first = the first's index, *buf / *off its place, *cmd its words)
+int  etr_vkn_vis_fold_take(int ctx, uint32_t n, VkBuffer *buf, VkDeviceSize *off, uint32_t **cmd, uint32_t *first);
+void etr_vkn_vis_fold_cond(int ctx, uint32_t rec, uint32_t cw, uint64_t src);
+uint64_t etr_vkn_vis_fold_src(VkBuffer b, VkDeviceSize off);   // the device address of an indirect draw's record (0 = none)
+int  etr_vkn_vis_fold_mode(int ctx);    // DM_VK_NATIVE_VIS_FOLD in effect for ctx's recording (0 = off / no "в")
+int  etr_vkn_vis_fold_armed(int ctx);   // its records can be taken now
+enum { ETR_VIS_F_ONE, ETR_VIS_F_IND, ETR_VIS_F_RUN, ETR_VIS_F_RUNREC, ETR_VIS_F_RUNNO, ETR_VIS_F_BACK, ETR_VIS_F_N };   // the census (one, indirect, runs, ...)
+void etr_vkn_vis_fold_note(int kind, uint32_t n);
+
 // ---- package 2.5 (dispatches; hle_etr_vkn_rec_ops.c): a compute dispatch under an engine condition (the view pass 0x33551f0) ----
 // After etr_vkn_rec_outside_pass, before the dispatch: 1 = skip (rendering disabled); else 0, a conditional block may be open around it
 // (DM_VK_NATIVE_VIS_DISP=1, default). etr_vkn_vis_dispatch_end right after the dispatch closes it (never left open outside a pass).
@@ -59,4 +77,5 @@ int etr_vkn_vis_scheme(void);
 uint64_t etr_vkn_vis_stat(const char *name);   // the counters by name (census names)
 void etr_vkn_vis_test_reset(void);             // forget the decision and the per-context state (a new mock device)
 void *etr_vkn_vis_native_fn(const char *name); // the native function of an entry of this package (NULL = none)
+void *etr_vkn_vis_test_rec(int ctx);           // [2.2 27.11] the context's vkn_vis_rec (vkn_vis_test_cbuf)
 #endif

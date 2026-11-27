@@ -21,6 +21,14 @@ int etr_vkn_draw_emit(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int fir
 void etr_vkn_draw_emit_end(int ctx) __attribute__((weak));
 int etr_vkn_draw_emit_run(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *first, const etr_vkn_mx *fx, uint32_t n, VkBuffer cbuf, VkDeviceSize coff, VkBuffer rbuf, VkDeviceSize roff) __attribute__((weak));
 int etr_vkn_draw_ring(int ctx, uint64_t bytes, VkBuffer *buf, VkDeviceSize *off, void **cpu) __attribute__((weak));
+// [2.2 27.11] the visibility counter (hle_etr_vkn_vis.h) and a single draw from one of its records (hle_etr_vkn_draw.c)
+int etr_vkn_draw_emit_rec(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int first, VkBuffer rb, VkDeviceSize ro, uint32_t *rw) __attribute__((weak));
+int etr_vkn_vis_fold_take(int ctx, uint32_t n, VkBuffer *buf, VkDeviceSize *off, uint32_t **cmd, uint32_t *first) __attribute__((weak));
+void etr_vkn_vis_fold_cond(int ctx, uint32_t rec, uint32_t cw, uint64_t src) __attribute__((weak));
+int etr_vkn_vis_fold_mode(int ctx) __attribute__((weak));
+void etr_vkn_vis_fold_note(int kind, uint32_t n) __attribute__((weak));
+enum { MRG_F_ONE = 0, MRG_F_RUN = 2, MRG_F_RUNREC = 3, MRG_F_RUNNO = 4, MRG_F_BACK = 5 };   // (= hle_etr_vkn_vis.h ETR_VIS_F_*)
+static void fold_note(int k, uint32_t n) { if (etr_vkn_vis_fold_note) etr_vkn_vis_fold_note(k, n); }
 // [1.4 27.11] the streams of a run folded: one binding per buffer, the commands' vertexOffset = V0 + k (hle_etr_vkn_vb1.h; weak: without
 // them the run binds the first draw's offsets and draws with k, as in 3.6б)
 int etr_vkn_draw_run_v0(int ctx, const etr_vkn_pkt *p, int32_t kmin, int32_t kmax, int32_t *v0) __attribute__((weak));
@@ -163,7 +171,7 @@ int etr_vkn_merge_alone(const etr_vkn_pkt *p, const etr_vkn_mx *x) {
     if (p->ibo % isz(p->itype) || p->ibo / isz(p->itype) > 0xffffffffull) return ETR_MRG_R_FIRSTIDX;
     if (p->ndyn > ETR_SORT_NDYN || p->nvb > ETR_SORT_NVB) return ETR_MRG_R_LAYOUT;
     if (x->tbad) return ETR_MRG_R_TEXHEAP;   // [3.6б-2]
-    if (x->cw && x->mp->cond_word < 0) return ETR_MRG_R_COND;
+    if (x->cw && x->mp->cond_word < 0 && !x->fold) return ETR_MRG_R_COND;   // [2.2 27.11] (the counter carries it)
     if (x->mp->cond_word >= 0 && !x->cset) return ETR_MRG_R_SET;
     if (!x->mpipe) return ETR_MRG_R_NOPIPE;
     return ETR_MRG_R_OK;
@@ -264,7 +272,16 @@ typedef struct { VkCommandBuffer cb; mdraw *d; uint32_t n, cap; } mrun;
 static mrun g_r[CTX_N];
 int etr_vkn_merge_held(int ctx) { return ctx >= 0 && ctx < CTX_N ? (int)g_r[ctx].n : 0; }
 static void one_by_one(int ctx, mrun *r, uint32_t n) {
-    for (uint32_t k = 0; k < n; k++) if (etr_vkn_draw_emit) etr_vkn_draw_emit(ctx, r->cb, &r->d[k].p, k == 0, 0);
+    for (uint32_t k = 0; k < n; k++) {
+        // [2.2 27.11] a draw under a "в" condition the counter carries: from one of its records ({count, 1, 0, 0, 0}: the index buffer at the
+        // draw's offset), else as before (drawn: never hidden by mistake)
+        const mdraw *m = &r->d[k]; VkBuffer rb; VkDeviceSize ro; uint32_t *w, fi;
+        if (m->x.cw && m->x.fold && etr_vkn_draw_emit_rec && etr_vkn_vis_fold_take && !etr_vkn_vis_fold_take(ctx, 1, &rb, &ro, &w, &fi)) {
+            w[0] = m->p.count; w[1] = 1; w[2] = 0; w[3] = 0; w[4] = 0;   // (the draw path writes the command again with its vertexOffset)
+            etr_vkn_vis_fold_cond(ctx, fi, m->x.cw, 0);
+            etr_vkn_draw_emit_rec(ctx, r->cb, &m->p, k == 0, rb, ro, w); fold_note(MRG_F_BACK, 1);
+        } else if (etr_vkn_draw_emit) etr_vkn_draw_emit(ctx, r->cb, &m->p, k == 0, 0);
+    }
     if (etr_vkn_draw_emit_end) etr_vkn_draw_emit_end(ctx);
 }
 static void flush_run(int ctx, mrun *r) {
@@ -286,8 +303,15 @@ static void flush_run(int ctx, mrun *r) {
         return;
     }
     VkBuffer cbuf = VK_NULL_HANDLE, rbuf = VK_NULL_HANDLE; VkDeviceSize coff = 0, roff = 0; void *cc = NULL, *rc = NULL;
-    if (!etr_vkn_draw_ring || !etr_vkn_draw_emit_run || etr_vkn_draw_ring(ctx, 20ull * n, &cbuf, &coff, &cc) || etr_vkn_draw_ring(ctx, 4ull * rw * n, &rbuf, &roff, &rc)) {
-        SADD(S_NORING, 1); one_by_one(ctx, r, n); return;
+    // [2.2 27.11] a run with "в" conditions: its commands in records of the visibility counter (instanceCount from pred at the recording's
+    // begin; mode 1: the records' condition word 0 - the merged VS no longer reads pred; 2 verify: it stays), else in the ring as before
+    uint32_t ncw = 0, fi = 0; for (uint32_t j = 0; j < n; j++) ncw += r->d[j].x.cw != 0;
+    const int fm = ncw && etr_vkn_vis_fold_mode && etr_vkn_vis_fold_take ? etr_vkn_vis_fold_mode(ctx) : 0;
+    uint32_t *fw = NULL; int folded = 0;
+    if (fm && etr_vkn_draw_emit_run && !etr_vkn_vis_fold_take(ctx, n, &cbuf, &coff, &fw, &fi)) { folded = 1; cc = fw; }
+    if (ncw) fold_note(folded ? MRG_F_RUN : MRG_F_RUNNO, 1);
+    if (!etr_vkn_draw_ring || !etr_vkn_draw_emit_run || (!folded && etr_vkn_draw_ring(ctx, 20ull * n, &cbuf, &coff, &cc)) || etr_vkn_draw_ring(ctx, 4ull * rw * n, &rbuf, &roff, &rc)) {
+        SADD(S_NORING, 1); one_by_one(ctx, r, n); return;   // (records taken stay {0}: no entry names them, nothing reads them)
     }
     uint32_t *cmd = cc, *rec = rc;
     // [1.4 27.11] the streams once per buffer: every command (and the VertexIndex record word) carries V0 + k - never below the binding
@@ -297,7 +321,14 @@ static void flush_run(int ctx, mrun *r) {
         for (uint32_t j = 0; j < n; j++) { if (r->d[j].vo < kmin) kmin = r->d[j].vo; if (r->d[j].vo > kmax) kmax = r->d[j].vo; }
         fold = !etr_vkn_draw_run_v0(ctx, &r->d[0].p, kmin, kmax, &v0);
     }
-    for (uint32_t j = 0; j < n; j++) etr_vkn_merge_record(&r->d[0].p, &r->d[j].p, &r->d[j].x, (int32_t)((int64_t)r->d[j].vo + v0), j, rec + (size_t)j * rw, cmd + 5 * (size_t)j);
+    for (uint32_t j = 0; j < n; j++) {
+        uint32_t *rj = rec + (size_t)j * rw;
+        etr_vkn_merge_record(&r->d[0].p, &r->d[j].p, &r->d[j].x, (int32_t)((int64_t)r->d[j].vo + v0), j, rj, cmd + 5 * (size_t)j);
+        if (folded && r->d[j].x.cw) {   // [2.2 27.11]
+            etr_vkn_vis_fold_cond(ctx, fi + j, r->d[j].x.cw, 0); fold_note(MRG_F_RUNREC, 1);
+            if (fm == 1 && mp->cond_word >= 0) rj[mp->cond_word] = 0;
+        }
+    }
     const int er = etr_vkn_draw_emit_run2 ? etr_vkn_draw_emit_run2(ctx, r->cb, &r->d[0].p, &r->d[0].x, n, cbuf, coff, rbuf, roff, kmin, kmax, fold ? v0 : -1)
                                           : etr_vkn_draw_emit_run(ctx, r->cb, &r->d[0].p, &r->d[0].x, n, cbuf, coff, rbuf, roff);
     if (er) { SADD(S_EMITFAIL, 1); one_by_one(ctx, r, n); return; }

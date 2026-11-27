@@ -17,6 +17,8 @@
 #include "vkn_vis_flag_frag.inc"
 #include "vkn_vis_flag_chk_frag.inc"   // [3.5 26.11] writer kinds CHECK / ONE
 #include "vkn_vis_flag_one_frag.inc"
+#include "vkn_vis_cnt_comp.inc"       // [2.2 27.11] the counter apply (and its bufferDeviceAddress twin)
+#include "vkn_vis_cnt_bda_comp.inc"
 #pragma weak vkGetPhysicalDeviceProperties2   // [3.5 26.11] (Vulkan 1.1; a host test's mock may lack it)
 
 enum { NREG = VKN_MT_CTX_MAX * VKN_MT_RING, WRITER_MODS = 24 };
@@ -35,6 +37,9 @@ static struct {
     vbuf raw, out, list, cnt, flag, pred, stats, stamp;
     int v_tried, v_ok, compare; _Atomic uint32_t stamp_next;
     struct { uint32_t set; int kind; VkShaderModule m; } wmod[WRITER_MODS]; uint32_t nwmod;
+    // [2.2 27.11] the counter: mode / bda as configured, the apply pipeline (one set per region), the GPU counters
+    int c_mode, c_bda, c_tried, c_ok; VkDescriptorPool c_dp; VkDescriptorSetLayout c_dsl; VkPipelineLayout c_pl; VkPipeline c_pipe; VkShaderModule c_mod;
+    vbuf cst; PFN_vkGetBufferDeviceAddress c_gbda;
 } g = {.mu = PTHREAD_MUTEX_INITIALIZER};
 static int comp_ready_locked(void);
 
@@ -167,7 +172,7 @@ static int comp_ready_locked(void) {
 static int v_ready_locked(void) {
     if (g.v_tried) return g.v_ok;
     g.v_tried = 1;
-    if (!comp_ready_locked() || !g.caps.cond || !g.caps.frag_stores) return 0;
+    if (!comp_ready_locked() || (!g.caps.cond && !g.c_mode) || !g.caps.frag_stores) return 0;   // [2.2 27.11] the counter needs no conditional rendering
     const VkDescriptorType t5[5] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
     const VkDescriptorType tw[2] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC};
     g.fold_dsl = mkdsl(5, t5, VK_SHADER_STAGE_COMPUTE_BIT); g.fold_pl = mkpl(g.fold_dsl, 16);
@@ -175,7 +180,7 @@ static int v_ready_locked(void) {
     g.w_dsl = mkdsl(2, tw, VK_SHADER_STAGE_FRAGMENT_BIT);
     const VkBufferUsageFlags sb = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (!g.fold_pipe || !g.w_dsl || mkbuf(&g.list, (uint64_t)NREG * REG_LIST * 16, sb) || mkbuf(&g.cnt, (uint64_t)NREG * REG_LIST * 4, sb) ||
-        mkbuf(&g.flag, (uint64_t)VKN_VIS_RING * 4, sb) || mkbuf(&g.pred, (uint64_t)VKN_VIS_SLOTS * 4, sb | VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT) ||
+        mkbuf(&g.flag, (uint64_t)VKN_VIS_RING * 4, sb) || mkbuf(&g.pred, (uint64_t)VKN_VIS_SLOTS * 4, sb | (g.caps.cond ? VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT : 0)) ||   /* [2.2] (no such usage without the extension) */
         mkbuf(&g.stats, 64, sb) || mkbuf(&g.stamp, (uint64_t)VKN_VIS_RING * g.caps.ubo_align, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) ||
         !(g.fold_set = mkset(g.fold_dsl)) || !(g.w_set = mkset(g.w_dsl))) {
         vkn_logf(RED "vis: scheme \"в\" objects could not be made: \"в\" is off"); return 0;
@@ -189,7 +194,14 @@ static int v_ready_locked(void) {
     g.v_ok = 1;
     return 1;
 }
-int vkn_vis_v_ready(void) { pthread_mutex_lock(&g.mu); const int r = g.inited ? v_ready_locked() : 0; pthread_mutex_unlock(&g.mu); return r ? 0 : -1; }
+static int c_ready_locked(void);
+int vkn_vis_v_ready(void) {
+    pthread_mutex_lock(&g.mu);
+    const int r = g.inited ? v_ready_locked() : 0;
+    if (r && g.c_mode) c_ready_locked();   // [2.2 27.11] the counter made with "в" (vkn_vis_c_mode says 0 when it could not be)
+    pthread_mutex_unlock(&g.mu);
+    return r ? 0 : -1;
+}
 VkBuffer vkn_vis_pred_buffer(void) { return g.v_ok ? g.pred.b : VK_NULL_HANDLE; }
 VkDescriptorSetLayout vkn_vis_v_dsl(void) { return g.v_ok ? g.w_dsl : VK_NULL_HANDLE; }
 VkDescriptorSet vkn_vis_v_set(void) { return g.v_ok ? g.w_set : VK_NULL_HANDLE; }
@@ -262,6 +274,10 @@ struct vkn_vis_rec {
     uint32_t lused, ldone; int lcmp;    // "в" list entries of this recording (lused written, ldone folded); a compared entry this flush
     int32_t *lq;                        // the query of each list entry (-1 = none)
     uint32_t *tgt; uint32_t tgen;       // target -> pending index + 1 (generation in the high bits): a later result wins
+    // [2.2 27.11] the counter: the region of each ring slot (its set, capacity in records); this recording's records, the most a recording
+    // asked for, armed now, armed for the next begins (a take was asked lately), armed recordings in a row without a take
+    vbuf creg[VKN_MT_RING]; VkDescriptorSet cset[VKN_MT_RING]; uint32_t ccap[VKN_MT_RING];
+    uint32_t cn, cask, cneed, cepoch; int con, cwant, cidle;
 };
 vkn_vis_rec *vkn_vis_rec_new(uint32_t ctx) {
     vkn_vis_rec *v = calloc(1, sizeof *v);
@@ -282,6 +298,7 @@ void vkn_vis_rec_begin(vkn_vis_rec *v, VkCommandBuffer cb, uint32_t slot) {
     const uint32_t s = slot % VKN_MT_RING;
     v->cb = cb; v->slot = s; v->reg = (v->ctx % VKN_MT_CTX_MAX) * VKN_MT_RING + s;
     v->qn = v->tsn = v->ts_done = 0; v->qa = 0; v->cond = 0; v->np = 0; v->lused = v->ldone = 0; v->lcmp = 0; v->tgen++;
+    v->con = 0; v->cn = 0; v->cask = 0;   // [2.2 27.11] (armed again only by vkn_vis_c_begin)
     if (!(v->tgen & 0x3ffff)) { memset(v->tgt, 0, TGT_N * 8); v->tgen = 1; }
     if (!cb || !g.inited) return;
     // occlusion: as many queries reset as the slot needed last time (+ a margin), the chunks made on demand
@@ -501,16 +518,178 @@ int vkn_vis_flush(vkn_vis_rec *v) {
     v->ts_done += nts; v->ldone = v->lused; v->np = 0; v->tgen++;
     return comp;
 }
+static void c_end(vkn_vis_rec *v);
 void vkn_vis_rec_end(vkn_vis_rec *v) {
     if (!v || !v->cb) return;
     if (v->qa) vkn_vis_q_end(v);   // (the pass layer ended it already: a query never outlives its pass)
     vkn_vis_cond_end(v);
+    c_end(v);   // [2.2 27.11] the apply's size (and the verify check) - before the flush (a fold after it: its barriers cover the check)
     vkn_vis_flush(v);
     v->cb = VK_NULL_HANDLE;
 }
 
+// ---------------------------------------------------------------- [2.2 27.11] the counter (vkn_vis.h; the shader vkn_vis_cnt.comp)
+static uint32_t g_c_epoch;   // (host tests: a new mock device makes every region of the old one unknown)
+void vkn_vis_c_config(int mode, int bda) {
+    pthread_mutex_lock(&g.mu);
+    g.c_mode = mode == VKN_VIS_C_ON || mode == VKN_VIS_C_VERIFY ? mode : VKN_VIS_C_OFF; g.c_bda = bda != 0;
+    pthread_mutex_unlock(&g.mu);
+}
+int vkn_vis_c_mode(void) { return g.c_tried && !g.c_ok ? 0 : g.c_mode; }
+int vkn_vis_c_bda(void) { return g.c_mode && g.c_ok && g.c_gbda; }
+static int c_ready_locked(void) {   // under g.mu, after scheme "в" was made (pred)
+    if (g.c_tried) return g.c_ok;
+    g.c_tried = 1;
+    const vkn_dev *d = vkn_device(); if (!d || !g.v_ok || !g.c_mode) return 0;
+    const VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 * NREG};
+    const VkDescriptorPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = NREG, .poolSizeCount = 1, .pPoolSizes = &ps};
+    const VkDescriptorType t3[3] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
+    if (g.c_bda) {
+        g.c_gbda = (PFN_vkGetBufferDeviceAddress)vkGetDeviceProcAddr(d->dev, "vkGetBufferDeviceAddress");
+        if (!g.c_gbda) g.c_gbda = (PFN_vkGetBufferDeviceAddress)vkGetDeviceProcAddr(d->dev, "vkGetBufferDeviceAddressKHR");
+    }
+    const int bda = g.c_bda && g.c_gbda;
+    if (vkCreateDescriptorPool(d->dev, &pci, NULL, &g.c_dp)) g.c_dp = VK_NULL_HANDLE;
+    g.c_dsl = mkdsl(3, t3, VK_SHADER_STAGE_COMPUTE_BIT); g.c_pl = mkpl(g.c_dsl, 16);
+    g.c_mod = bda ? mkmod(k_vis_cnt_bda_spv, sizeof k_vis_cnt_bda_spv / 4) : mkmod(k_vis_cnt_spv, sizeof k_vis_cnt_spv / 4);
+    g.c_pipe = mkcomp(g.c_mod, g.c_pl);
+    if (!g.c_dp || !g.c_pipe || mkbuf(&g.cst, 64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
+        vkn_logf(RED "vis: the counter's apply pass (2.2) could not be made: the shading conditions stay as before"); ST(c_made_fail, 1); return 0;
+    }
+    if (!bda) g.c_gbda = NULL;
+    g.c_ok = 1; g_c_epoch++;
+    return 1;
+}
+int vkn_vis_c_armed(const vkn_vis_rec *v) { return v && v->con; }
+uint64_t vkn_vis_c_addr(VkBuffer b) {
+    const vkn_dev *d = vkn_device();
+    if (!b || !d || !g.c_ok || !g.c_gbda) return 0;
+    const VkBufferDeviceAddressInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = b};
+    return (uint64_t)g.c_gbda(d->dev, &bi);
+}
+static uint64_t c_words(uint32_t cap) { return (uint64_t)VKN_VIS_C_HDR + 10ull * cap; }   // header, entries 4, records 5, shadows 1
+// the slot's region of at least `want` records (the GPU finished the slot's last recording: its old region and set may go)
+static int c_region(vkn_vis_rec *v, uint32_t s, uint32_t want) {
+    if (v->cepoch != g_c_epoch) { memset(v->creg, 0, sizeof v->creg); memset(v->cset, 0, sizeof v->cset); memset(v->ccap, 0, sizeof v->ccap); v->cepoch = g_c_epoch; }
+    if (v->ccap[s] >= want && v->creg[s].b && v->cset[s]) return 0;
+    const vkn_dev *d = vkn_device(); if (!d) return -1;
+    if (v->creg[s].b) { vkDestroyBuffer(d->dev, v->creg[s].b, NULL); vkFreeMemory(d->dev, v->creg[s].m, NULL); memset(&v->creg[s], 0, sizeof v->creg[s]); }
+    v->ccap[s] = 0;
+    if (mkbuf(&v->creg[s], c_words(want) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT)) return -1;
+    if (!v->cset[s]) {   // one set per (context, slot) for good: a grown region is written into it again (the slot's GPU work is done)
+        pthread_mutex_lock(&g.mu);   // (the descriptor pool is shared by every context's recorder)
+        const VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = g.c_dp, .descriptorSetCount = 1, .pSetLayouts = &g.c_dsl};
+        const VkResult r = vkAllocateDescriptorSets(d->dev, &ai, &v->cset[s]);
+        pthread_mutex_unlock(&g.mu);
+        if (r || !v->cset[s]) { v->cset[s] = VK_NULL_HANDLE; return -1; }
+    }
+    wset(v->cset[s], 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &v->creg[s], 0); wset(v->cset[s], 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &g.pred, 0);
+    wset(v->cset[s], 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &g.cst, 0);
+    v->ccap[s] = want; ST(c_grown, 1);
+    return 0;
+}
+static void c_dispatch(vkn_vis_rec *v, uint32_t step) {
+    const uint32_t s = v->slot, pc[4] = {v->ccap[s], (uint32_t)g.c_mode, step, VKN_VIS_SLOTS};
+    vkCmdBindPipeline(v->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.c_pipe);
+    vkCmdBindDescriptorSets(v->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.c_pl, 0, 1, &v->cset[s], 0, NULL);
+    vkCmdPushConstants(v->cb, g.c_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
+    vkCmdDispatchIndirect(v->cb, v->creg[s].b, 0);
+}
+int vkn_vis_c_begin(vkn_vis_rec *v) {
+    if (!v) return 0;
+    v->con = 0; v->cn = 0;
+    if (!v->cb || !g.c_mode || !g.v_ok || !v->cwant) return 0;
+    if (++v->cidle > VKN_VIS_C_KEEP) { v->cwant = 0; v->cidle = 0; ST(c_disarm, 1); return 0; }   // (nothing taken lately: the begin costs a dispatch + 2 barriers)
+    pthread_mutex_lock(&g.mu); const int ok = c_ready_locked(); pthread_mutex_unlock(&g.mu);
+    if (!ok) return 0;
+    const uint32_t s = v->slot;
+    uint32_t want = v->cneed + v->cneed / 4 + 64; want = (want + 255) & ~255u;
+    if (want < VKN_VIS_C_MIN) want = VKN_VIS_C_MIN;
+    if (want > VKN_VIS_C_MAX) want = VKN_VIS_C_MAX;
+    if (v->ccap[s] > want) want = v->ccap[s];   // (never shrinks)
+    if (c_region(v, s, want)) { ST(c_made_fail, 1); return 0; }
+    uint32_t *w = v->creg[s].cpu;
+    w[0] = 0; w[1] = 1; w[2] = 1; w[3] = 0; w[4] = v->ccap[s];
+    // the engine's records a source names were written by earlier compute / copies (3.15б's cull kernel, the pre-pass context); pred by
+    // the fold, whose own trailing barrier covers every later command; the CPU's words by the submit
+    mem_dep(v->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    c_dispatch(v, 1);
+    mem_dep(v->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+    v->con = 1; ST(c_armed, 1); ST(c_disp, 1);
+    return 1;
+}
+int vkn_vis_c_take(vkn_vis_rec *v, uint32_t n, VkBuffer *buf, VkDeviceSize *off, uint32_t **cmd, uint32_t *first) {
+    if (!v || !v->cb || !g.c_mode || !n || n > VKN_VIS_C_MAX) return -1;
+    // (atomics: the recording of a context may be cut into pieces recorded by several threads - src-parrec's chunks of OPAQUE; the
+    // pieces join before the recording ends, which is when c_end reads cn)
+    __atomic_store_n(&v->cwant, 1, RLX);
+    const uint32_t ask = __atomic_add_fetch(&v->cask, n, RLX), want = ask < VKN_VIS_C_MAX ? ask : VKN_VIS_C_MAX;   // (asked, taken or not: the size the slot needs)
+    for (uint32_t m = __atomic_load_n(&v->cneed, RLX); want > m && !__atomic_compare_exchange_n(&v->cneed, &m, want, 1, RLX, RLX);) {}
+    if (!__atomic_load_n(&v->con, RLX)) { ST(c_noarm, 1); return -1; }
+    const uint32_t s = v->slot, cap = v->ccap[s];
+    uint32_t i = __atomic_load_n(&v->cn, RLX);
+    do { if (i + n > cap) { ST(c_full, 1); return -1; } } while (!__atomic_compare_exchange_n(&v->cn, &i, i + n, 1, RLX, RLX));
+    __atomic_store_n(&v->cidle, 0, RLX);
+    uint32_t *w = v->creg[s].cpu;
+    memset(w + VKN_VIS_C_HDR + 4ull * i, 0, 16ull * n);
+    *first = i; *buf = v->creg[s].b; *off = ((uint64_t)VKN_VIS_C_HDR + 4ull * cap + 5ull * i) * 4; *cmd = w + VKN_VIS_C_HDR + 4ull * cap + 5ull * i;
+    ST(c_recs, n);
+    return 0;
+}
+void vkn_vis_c_cond(vkn_vis_rec *v, uint32_t rec, uint32_t cw, uint64_t src) {
+    if (!v || !v->con || rec >= __atomic_load_n(&v->cn, RLX)) return;
+    uint32_t *e = (uint32_t *)v->creg[v->slot].cpu + VKN_VIS_C_HDR + 4ull * rec;
+    if (!g.c_gbda) src = 0;
+    e[0] = cw; e[1] = (uint32_t)src; e[2] = (uint32_t)(src >> 32); e[3] = 0;
+}
+static void c_end(vkn_vis_rec *v) {
+    if (!v->con) return;
+    uint32_t *w = v->creg[v->slot].cpu;
+    w[0] = (v->cn + 63) / 64; w[1] = 1; w[2] = 1; w[3] = v->cn;   // (the GPU reads them after the submit)
+    if (g.c_mode == VKN_VIS_C_VERIFY && v->cn) {   // the check: the shadows (the apply) and the copies against pred / the sources now
+        mem_dep(v->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        c_dispatch(v, 3);
+        mem_dep(v->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_HOST_READ_BIT);
+        ST(c_checks, 1);
+    }
+    v->con = 0;
+}
+void vkn_vis_c_model(uint32_t *w, const uint32_t *pred, int mode, int step, const uint32_t *(*src)(uint64_t addr), vkn_vis_cst *st) {
+    const uint32_t cap = w[4], n = w[3] < cap ? w[3] : cap;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t *e = w + VKN_VIS_C_HDR + 4ull * i, *b = w + VKN_VIS_C_HDR + 4ull * cap + 5ull * i, *sh = w + VKN_VIS_C_HDR + 9ull * cap + i;
+        const uint32_t cw = e[0]; const uint64_t a = (uint64_t)e[1] | (uint64_t)e[2] << 32;
+        uint32_t pr = 1;
+        if (cw) { const uint32_t sl = (cw & 0x7fffffffu) - 1u; int vv = sl < VKN_VIS_SLOTS ? pred[sl] != 0 : 1; if (cw >> 31) vv = !vv; pr = (uint32_t)vv; }
+        const uint32_t *sw = a && src ? src(a) : NULL;
+        if (step == 1) {
+            if (sw) { memcpy(b, sw, 20); st->copied++; }
+            if (cw) { if (mode == VKN_VIS_C_ON) { if (!pr) b[1] = 0; } else *sh = pr; if (pr) st->vis++; else st->hidden++; }
+        } else if (step == 3) {
+            st->checked++;
+            if (cw && *sh != pr) st->mismatch++;
+            if (sw && memcmp(sw, b, 20)) st->stale++;
+        }
+    }
+}
+int vkn_vis_c_gpu(vkn_vis_cst *o) {
+    if (!o || !g.c_ok || !g.cst.cpu) return -1;
+    const volatile uint32_t *s = g.cst.cpu;
+    o->vis = s[0]; o->hidden = s[1]; o->checked = s[2]; o->mismatch = s[3]; o->stale = s[4]; o->copied = s[5];
+    return 0;
+}
+uint32_t *vkn_vis_test_cbuf(const vkn_vis_rec *v, uint32_t slot, uint32_t *cap) {
+    const uint32_t s = slot % VKN_MT_RING;
+    if (!v || !v->creg[s].cpu) return NULL;
+    if (cap) *cap = v->ccap[s];
+    return v->creg[s].cpu;
+}
+
 void *vkn_vis_test_buf(const char *n) {
-    const struct { const char *n; vbuf *b; } t[] = {{"raw", &g.raw}, {"out", &g.out}, {"list", &g.list}, {"cnt", &g.cnt}, {"flag", &g.flag}, {"pred", &g.pred}, {"stats", &g.stats}, {"stamp", &g.stamp}};
+    const struct { const char *n; vbuf *b; } t[] = {{"raw", &g.raw}, {"out", &g.out}, {"list", &g.list}, {"cnt", &g.cnt}, {"flag", &g.flag}, {"pred", &g.pred}, {"stats", &g.stats}, {"stamp", &g.stamp},
+                                                    {"cst", &g.cst}};   // [2.2 27.11]
     for (unsigned i = 0; i < sizeof t / sizeof *t; i++) if (!strcmp(t[i].n, n)) return t[i].b->cpu;
     return NULL;
 }

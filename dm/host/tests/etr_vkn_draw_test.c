@@ -133,6 +133,7 @@ static void *i_begin = (void *)hle_begin, *i_end = (void *)hle_end, *i_submit = 
             *i_prog = (void *)hle_nop, *i_ubos = (void *)hle_nop, *i_ubo = (void *)hle_nop, *i_sc = (void *)hle_nop, *i_vp = (void *)hle_nop, *i_sref = (void *)hle_nop,
             *i_poff = (void *)hle_nop, *i_lw = (void *)hle_nop, *i_prst = (void *)hle_nop, *i_dbnd = (void *)hle_nop, *i_bpoly = (void *)hle_nop, *i_bar = (void *)hle_nop,
             *i_rst = (void *)hle_nop, *i_rep = (void *)hle_nop,   // [хвосты 26.11] package 2.6's counter entries
+            *i_cnd = (void *)hle_nop, *i_ren = (void *)hle_nop,   // [2.2 27.11] its condition entries
             *i_disp = (void *)hle_nop;   // [С4/1 26.11] package 2.5's dispatch (run_reuse)
 static void resolve_all(void) {
     i_ftex = red_stub;
@@ -149,7 +150,8 @@ static void resolve_all(void) {
         {"nvnCommandBufferSetStencilRef", &i_sref, 1}, {"nvnCommandBufferSetPolygonOffsetClamp", &i_poff, 1}, {"nvnCommandBufferSetLineWidth", &i_lw, 1},
         {"nvnCommandBufferSetPrimitiveRestart", &i_prst, 1}, {"nvnCommandBufferSetDepthBounds", &i_dbnd, 1}, {"nvnCommandBufferBindPolygonState", &i_bpoly, 1},
         {"nvnCommandBufferBarrier", &i_bar, 1}, {"nvnCommandBufferResetCounter", &i_rst, 1}, {"nvnCommandBufferReportCounter", &i_rep, 1},
-        {"nvnCommandBufferDispatchCompute", &i_disp, 1}};
+        {"nvnCommandBufferDispatchCompute", &i_disp, 1},
+        {"nvnCommandBufferSetRenderEnableConditional", &i_cnd, 1}, {"nvnCommandBufferSetRenderEnable", &i_ren, 1}};   // [2.2 27.11]
     for (unsigned k = 0; k < sizeof r / sizeof *r; k++) etr_vkn_nvn_resolved(200 + k, r[k].n, r[k].p, r[k].impl);
 }
 // the game's calls
@@ -696,6 +698,67 @@ static void run_v(void) {
     vkn_mprof_stats ms; vkn_mprof_stats_get(&ms);
     CHECK_EQ(ms.dsamples, 2); CHECK_EQ(ms.dpart_n[VKN_MP_D_UBO16], 2); CHECK_EQ(ms.dpart_n[VKN_MP_D_CMD], 2); CHECK_EQ(ms.dpart_n[VKN_MP_D_TAIL], 2); CHECK(ms.dpart_n[VKN_MP_D_STATE] >= 4);
     etr_vkn_prof_census(); etr_vkn_draw_census();
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+// ---- [2.2 27.11] the shading draws under "в" conditions through the visibility counter (draw_body: a record, an indirect draw, no block)
+void vkCmdDispatchIndirect(VkCommandBuffer cb, VkBuffer b, VkDeviceSize off) {   // (the mock lacks it: the apply of the counter)
+    pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdDispatchIndirect", MK_E_DISPATCH); e->a[3] = MK_H(b); e->off[0] = off; e->u[7] = 1;
+    if (!mk_find(MK_H(b), MK_BUFFER)) mk_err("vkCmdDispatchIndirect: dead buffer");
+    pthread_mutex_unlock(&mk_mu);
+}
+static void cond_c(void *c, uint64_t a) { ((void (*)(NVNcommandBuffer *, NVNconditionalRenderMode, NVNbufferAddress))i_cnd)(c, NVN_CONDITIONAL_RENDER_MODE_RENDER_IF_NOT_EQUAL, a); }
+static void enable_c(void *c, uint32_t on) { ((void (*)(NVNcommandBuffer *, uint32_t))i_ren)(c, on); }
+static void frame_fold(int slot) {
+    for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][slot], UINT64_MAX); begin(cbuf(c, slot)); }
+    void *c7 = cbuf(7, slot), *c5 = cbuf(5, slot);
+    g_cb7 = etr_vkn_rec_cb(etr_vkn_rec_cur(c7)); g_cb5 = etr_vkn_rec_cb(etr_vkn_rec_cur(c5));
+    const NVNbufferRange v0 = {A(0x2000), 64 * 16};
+    engine_cache(5, NULL, &g_tex[CTX_N], 0x4000); setrt(c5, NULL, &g_tex[CTX_N]);   // the pre-pass: brackets of slots 0, 1, 2
+    bind_prog(c5, g_prog[1]);
+    const NVNbufferRange b1 = {A(0x1500), 256}; bind_ubos(c5, NVN_SHADER_STAGE_VERTEX, 1, 1, &b1);
+    bind_vbs(c5, 0, 1, &v0);
+    for (int s = 0; s < 3; s++) { reset_c(c5); draw_el(c5, NVN_INDEX_TYPE_UNSIGNED_INT, 3, A(0x3000)); report_c(c5, A(SURF) + 32 * s); }
+    engine_cache(7, &g_tex[7], &g_tex[CTX_N], 0x4000); setrt(c7, &g_tex[7], &g_tex[CTX_N]);   // the shading: one draw under each slot's condition
+    bind_prog(c7, g_prog[0]);
+    const NVNbufferRange vs[3] = {{A(0x1100), 256}, {A(0x1200), 256}, {A(0x1300), 256}}, fs[2] = {{A(0x1000), 256}, {A(0x1400), 256}};
+    bind_ubos(c7, NVN_SHADER_STAGE_VERTEX, 0, 3, vs); bind_ubos(c7, NVN_SHADER_STAGE_FRAGMENT, 0, 2, fs);
+    bind_ubo(c7, NVN_SHADER_STAGE_VERTEX, 8, A(0x1800), 16); bind_vbs(c7, 0, 1, &v0);
+    for (int s = 0; s < 3; s++) { cond_c(c7, A(SURF) + 32 * s); draw_el(c7, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000)); }
+    enable_c(c7, 1); draw_el(c7, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000));   // (no condition: a plain draw)
+    for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, slot))); qfence(&g_slot_sync[c][slot]); }
+    qfence(&g_frame_sync[slot]); flush();
+    swait(&g_frame_sync[slot], UINT64_MAX);
+}
+static void run_fold(void) {
+    mk_feat_vis = 1; mk_cond_ext = 1; dm_vk_cond_render = 1;
+    setenv("DM_VK_NATIVE_VIS", "3", 1);
+    setup(NULL);
+    *(uint64_t *)(B + 0x76a2978) = A(SURF);
+    for (int f = 0; f < 3; f++) {
+        const int ind0 = g_ind_draws; g_since = mk_seq;
+        frame_fold(f & 1);
+        CHECK_EQ(etr_vkn_vis_scheme(), 3); CHECK_EQ(etr_vkn_vis_stat("fold"), 1);
+        const int disp = count_ops(g_cb7, MK_E_DISPATCH), blocks = count_ops(g_cb7, MK_E_BEGIN_COND);
+        CHECK_EQ(disp, f ? 1 : 0);                 // frame 0 arms the next recordings of context 7: the apply at their begin
+        CHECK_EQ(blocks, f ? 0 : 3);               // frame 0: a conditional block a draw, as before; then none
+        CHECK_EQ(g_ind_draws - ind0, f ? 3 : 0);   // the three conditional draws from their records
+        CHECK_EQ(count_ops(g_cb7, MK_E_DRAW_IDX), 4);
+        if (f) {
+            mk_ev d; CHECK(nth_op(g_cb7, MK_E_DISPATCH, 0, &d)); mk_ev rp; CHECK(nth_op(g_cb7, MK_E_BEGIN_RP, 0, &rp)); CHECK(d.seq < rp.seq);   // (before any pass)
+            uint32_t cap = 0, *w = vkn_vis_test_cbuf(etr_vkn_vis_test_rec(7), (uint32_t)(f & 1), &cap);
+            CHECK(w != NULL);
+            if (w) {
+                CHECK_EQ(w[3], 3); CHECK_EQ(w[0], 1);
+                for (uint32_t s = 0; s < 3; s++) {
+                    const uint32_t *e = w + VKN_VIS_C_HDR + 4ull * s, *rc = w + VKN_VIS_C_HDR + 4ull * cap + 5ull * s;
+                    CHECK_EQ(e[0], s + 1); CHECK_EQ(e[1], 0); CHECK_EQ(rc[0], 6); CHECK_EQ(rc[1], 1); CHECK_EQ(rc[2], 0); CHECK_EQ(rc[3], 0x2000 / 16); CHECK_EQ(rc[4], 0);   // ([1.4] vertexOffset of the stream bound at its buffer's base: the mesh at +0x2000, stride 16)
+                }
+            }
+        }
+    }
+    CHECK_EQ(etr_vkn_draw_stat("draw_fold"), 6); CHECK_EQ(etr_vkn_vis_stat("f_one"), 6); CHECK_EQ(etr_vkn_vis_stat("f_norec"), 3);
+    etr_vkn_vis_census();
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
     fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
 }
@@ -1379,6 +1442,7 @@ int main(void) {
     CHECK(run(run_pool3d0, "run_pool3d0", out, sizeof out) == 0); HAS("DM_VK_NATIVE_POOL3D=0"); HAS(RED "[vkn] draw: graphics program"); HAS("3D pool array");   // [хвосты 26.11]
     CHECK(run(run_v, "run_v", out, sizeof out) == 0); HAS("scheme 3 = \"в\" (the pre-pass flag)");   // (the PERF / draw-part lines need presents: the stats above)
     HAS("\"в\" writer: variant draws 3, own fragment stage (unknown) 2, variant failed 0"); HAS("byte-index draws widened 2 (12 indices)"); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+    CHECK(run(run_fold, "run_fold", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("[vkn] vis fold [2.2]: DM_VK_NATIVE_VIS_FOLD=1");   // [2.2 27.11]
     CHECK(run(run_passkey, "run_passkey", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     { const char *a = strstr(out, "AKEY "); char want[160] = "?"; if (a) snprintf(want, sizeof want, "OPAQUE pass fs=%.16s RGBA8 +D32FS8 64x32", a + 5); HAS(want); }
     HAS("DEPTH_OCCLUSION pass fs=none depth-only D32FS8 64x32"); CHECK(!strstr(out, "pass fs=?"));

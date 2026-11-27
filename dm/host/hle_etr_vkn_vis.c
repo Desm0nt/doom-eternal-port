@@ -56,6 +56,20 @@
 // profiler (vkn_mprof_rec_tag; DM_VK_NATIVE_PROF >= 1: the line "gpu by class/10s"). A pre-pass and a shading recording of one engine
 // frame may fall into different classes when a present lands between their begins: harmless either way (an unflagged pre-pass lists
 // its slots visible; a shading pass of "б" draws all).
+// [2.2 27.11] Roadmap 2.2 (docs/NATIVE_ROADMAP_2026-11-27.md): the "в" visibility into the indirect counter, DM_VK_NATIVE_VIS_FOLD -
+//   1 (default, every class) a shading draw under a "в" condition (pred[slot]) is drawn INDIRECTLY from a record of the recording's counter
+//     region (vkn_vis.h "the counter"): a direct draw's record is the command it would be ({count, 1, 0, 0, 0}), an indirect draw's is a
+//     copy of the engine's record (3.15б's cull kernel wrote it in the pre-pass context; by device address); the apply dispatch at the
+//     very begin of the recording sets instanceCount = 0 where pred says hidden - no conditional-rendering block, no vertex work for a
+//     hidden draw. Merged runs of 3.6б (DM_VK_NATIVE_MERGE) put their commands into the region too (their records' condition word becomes
+//     0: the merged VS no longer reads pred), and a single draw a run hands back is drawn the same way. "в" then needs no conditional
+//     rendering at all: on Mali / PowerVR (and DM_GFX_SIM_GPU=mali) "в" runs with the counter alone, the policy table makes it Mali's
+//     default. A recording is armed only when its context took records lately: the first one after a quiet stretch draws as before
+//     (conditional rendering where there is one, else everything) and arms the next.
+//   2 verify: the records and the apply as 1, but the condition stays as before (conditional rendering / the merged VS); the apply writes
+//     only its verdict, and a check at the recording's end compares it with pred then (mismatch) and each copy with its source then
+//     (stale) - census "vis fold [2.2]", both must be 0.
+//   0 off: conditions as before (and "в" again needs conditional rendering).
 // Switches (read once at install; the GPU-class defaults at the first recording): DM_VK_NATIVE_VIS (above), DM_VK_NATIVE_VIS_CPUQ,
 // DM_VK_NATIVE_VIS_TS, DM_VK_NATIVE_VIS_DISP (1: conditions also hold compute dispatches - the view pass's 0x33551f0; 0: dispatches always
 // run), DM_VK_NATIVE_QVIS (the "visible" sample count, 1 << 20), DM_VK_NATIVE_VISCHECK (mode 2, diagnostic: count / classify the
@@ -95,6 +109,7 @@ void etr_vkn_draw_cur(int ctx, uint64_t *key, int *kind, uint32_t *count, int *i
 void etr_vkn_sort_flush(int ctx) __attribute__((weak));            // [3.8 26.11] hle_etr_vkn_sort.c: held draws go first (before anything recorded here)
 void etr_vkn_rec_outside_pass_why(etr_vkn_rec *r, int why) __attribute__((weak));   // [4.2 27.11] hle_etr_vkn_pass.c (a host test stubs the plain end only)
 void dm_eternal_res_policy(float *forced, int *drs_on) __attribute__((weak));        // [1.2 27.11] hle_args.c: the game's DRS on (it reads the stamps)
+extern int dm_vk_bda_vkn __attribute__((weak));                                      // [2.2 27.11] android/vulkan_present.cpp: bufferDeviceAddress for route B
 
 // ---------------------------------------------------------------- switches, decision
 static int g_mode, g_inst, g_env_vis = -1, g_env_cpuq = -1, g_env_ts = -1, g_disp = 1, g_opsvis, g_check;
@@ -109,17 +124,19 @@ static _Atomic int g_decided;
 static int g_scheme = -1, g_cpuq = 1, g_ts = 1, g_cond;   // in effect after the decision
 static const char *g_why = "";
 static int g_env_tsrc = -1, g_tsrc = 1; static const char *g_tsrc_why = "";   // [1.2 27.11] DM_VK_NATIVE_TS: 1 CPU, 0 GPU (old), 2 both + check
+static int g_env_fold = 1, g_fold;   // [2.2 27.11] DM_VK_NATIVE_VIS_FOLD as set / in effect (0 off, 1 the counter, 2 verify)
 int etr_vkn_vis_scheme(void) { return atomic_load_explicit(&g_decided, memory_order_acquire) ? g_scheme : -1; }
 
 enum { C_RESET, C_REPORT, C_VALUE, C_ENABLE, C_COND, C_NOREC, C_SURF, C_OTHER, C_SURF_B, C_Q_PUT, C_ZERO, C_SPLIT, C_NORESET, C_NOROOM, C_UNMAPPED, C_CPUW,
        C_MISS_SURF, C_MISS_OTHER, C_TS, C_TS_FAIL, C_V_LIST, C_V_KNOWN, C_V_UNKNOWN, C_V_FULL, C_W_ASK, C_W_YES, C_W_DONE, C_W_NO, C_DRAWS, C_DRAW_SKIP,
        C_DRAW_COND, C_COND_A, C_COND_V, C_COND_ALWAYS, C_COND_NOEXT, C_COND_PAIR, C_COND_NOPOOL, C_COND_MODE, C_COND_FLUSH, C_DISP, C_DISP_SKIP,
-       C_DISP_COND, C_FLUSH_COMP, C_TYPE_OTHER, C_NOQ, C_W_SMALL, C_W_KIND0, C_W_KIND1, C_W_KIND2, C_AB_B, C_COND_AB, C_V_DUP, C_V_DUP_LATE, C_DRAW_MCOND, C_TS_CPU, C_N };
+       C_DISP_COND, C_FLUSH_COMP, C_TYPE_OTHER, C_NOQ, C_W_SMALL, C_W_KIND0, C_W_KIND1, C_W_KIND2, C_AB_B, C_COND_AB, C_V_DUP, C_V_DUP_LATE, C_DRAW_MCOND, C_TS_CPU,
+       C_F_ARMED, C_F_ASK, C_F_ONE, C_F_IND, C_F_NOSRC, C_F_NOREC, C_F_RUN, C_F_RUNREC, C_F_RUNNO, C_F_BACK, C_N };   // [2.2 27.11] the counter
 static const char *const k_cname[C_N] = {"reset", "report", "value", "enable", "cond", "norec", "surf", "other", "surf_b", "q_put", "zero", "split",
     "noreset", "noroom", "unmapped", "cpuw", "miss_surf", "miss_other", "ts", "ts_fail", "v_list", "v_known", "v_unknown", "v_full", "w_ask",
     "w_yes", "w_done", "w_no", "draws", "draw_skip", "draw_cond", "cond_a", "cond_v", "cond_always", "cond_noext", "cond_pair", "cond_nopool",
     "cond_mode", "cond_flush", "disp", "disp_skip", "disp_cond", "flush_comp", "type_other", "noq", "w_small", "w_kind0", "w_kind1", "w_kind2", "ab_b", "cond_ab", "v_dup", "v_dup_late", "draw_mcond",
-    "ts_cpu"};
+    "ts_cpu", "f_armed", "f_ask", "f_one", "f_ind", "f_nosrc", "f_norec", "f_run", "f_runrec", "f_runno", "f_back"};
 static _Atomic uint64_t c_[C_N];
 #define CNT(k) atomic_fetch_add_explicit(&c_[k], 1, RLX)
 static uint64_t vc_stat(const char *n);   // [3.5b 26.11] the VIS=2 check's counters ("vc_checked", "vc_viol", ...)
@@ -136,6 +153,7 @@ uint64_t etr_vkn_vis_stat(const char *n) {
     if (!strcmp(n, "scheme")) return (uint64_t)(int64_t)etr_vkn_vis_scheme();
     if (!strcmp(n, "cpuq")) return (uint64_t)g_cpuq;
     if (!strcmp(n, "tsmode")) return (uint64_t)g_ts;
+    if (!strcmp(n, "fold")) return (uint64_t)g_fold;   // [2.2 27.11]
     return 0;
 }
 
@@ -161,20 +179,26 @@ static void decide_locked(void) {
     const vkn_vis_caps *c = vkn_vis_caps_get();
     int fam; uint32_t drv; gpu_class(&fam, &drv);
     g_cond = c && c->cond;
+    // [2.2 27.11] the counter, configured before "в" is made (with it "в" needs no conditional rendering); sources by device address
+    g_fold = g_opsvis ? 0 : g_env_fold;
+    vkn_vis_c_config(g_fold, &dm_vk_bda_vkn && dm_vk_bda_vkn > 0);
     int s = g_env_vis;
     if (s < 0) {
         // [3.5 26.11] Turnip: "в" (the pre-pass flag; C5 fast30 its best run); Xclipse: "а"; the rest "б" (plan 4.6)
         const int tu = fam == VKN_FAM_ADRENO && drv == DRV_TURNIP;
         // [4.1 27.11] the class column of the policy table (vkn_policy.h VKN_RB_VIS: turnip 3, xclipse 1, the rest 0); no conditional rendering -> 0
         const int pd = etr_vkn_pol_defv(VKN_RB_VIS, tu ? 3 : fam == VKN_FAM_XCLIPSE ? 1 : 0);
-        s = g_opsvis ? 0 : g_cond ? pd : 0;
-        g_why = g_opsvis ? "DM_VK_NATIVE_OPS_VIS=1 (package 2.5's bisect)" : s == 3 ? "Turnip with conditional rendering (package 3.5)" : s ? "Xclipse with conditional rendering" : pd ? "no conditional rendering" : "GPU class default (plan 4.6)";
+        s = g_opsvis ? 0 : g_cond || (g_fold && pd >= 2) ? pd : 0;   // [2.2 27.11] "в" with the counter needs no conditional rendering
+        g_why = g_opsvis ? "DM_VK_NATIVE_OPS_VIS=1 (package 2.5's bisect)" : s >= 2 && !g_cond ? "the class's \"в\" through the counter (2.2: no conditional rendering)" :
+                s == 3 ? "Turnip with conditional rendering (package 3.5)" : s ? "Xclipse with conditional rendering" : pd ? "no conditional rendering" : "GPU class default (plan 4.6)";
     } else g_why = "DM_VK_NATIVE_VIS";
-    if (s >= 1 && !g_cond) { LOG(RED "[vkn] vis: DM_VK_NATIVE_VIS=%d needs VK_EXT_conditional_rendering - not enabled on this device: scheme \"б\" instead", s); s = 0; g_why = "no conditional rendering"; }
+    if (s >= 1 && !g_cond && !(s >= 2 && g_fold)) { LOG(RED "[vkn] vis: DM_VK_NATIVE_VIS=%d needs VK_EXT_conditional_rendering - not enabled on this device: scheme \"б\" instead", s); s = 0; g_why = "no conditional rendering"; }
     if (s >= 2 && vkn_vis_v_ready() < 0) {
-        LOG(RED "[vkn] vis: scheme \"в\" needs fragment stores and conditional rendering (fragmentStoresAndAtomics %d): scheme \"а\" instead", c ? c->frag_stores : 0);
-        s = 1; g_why = "no fragment stores";
+        if (g_cond) { LOG(RED "[vkn] vis: scheme \"в\" needs fragment stores (fragmentStoresAndAtomics %d): scheme \"а\" instead", c ? c->frag_stores : 0); s = 1; g_why = "no fragment stores"; }
+        else { LOG(RED "[vkn] vis: scheme \"в\" through the counter needs fragment stores (fragmentStoresAndAtomics %d), and \"а\" needs conditional rendering: scheme \"б\"", c ? c->frag_stores : 0); s = 0; g_why = "no fragment stores, no conditional rendering"; }
     }
+    if (s >= 2 && !g_cond && !vkn_vis_c_mode()) { LOG(RED "[vkn] vis: the counter (2.2) could not be made and there is no conditional rendering: scheme \"б\""); s = 0; g_why = "no counter, no conditional rendering"; }
+    if (s < 2 && g_fold) { g_fold = 0; vkn_vis_c_config(0, 0); }   // [2.2] (only "в" has the predicates the counter reads)
     g_scheme = s;
     etr_vkn_pol_notev(VKN_RB_VIS, s, g_env_vis >= 0);   // [4.1]
     // [3.5 26.11] the writer kind and the A/B list (only meaningful with "в")
@@ -211,6 +235,10 @@ static void decide_locked(void) {
         g_tsrc == 1 ? "from the CPU at record time (DM_VK_NATIVE_TS=1: nothing on the GPU)" : g_tsrc == 2 && g_ts ? "real on the GPU, compared with the CPU's (DM_VK_NATIVE_TS=2)" :
         g_ts ? "real, converted to NVN ticks" : "value + time 0", c ? c->ts_bits : 0, c ? (double)c->ts_period : 0.0, g_cond ? "on" : "off", c ? c->precise : 0, g_disp,
         (unsigned long long)g_qvis, g_wkind, c ? c->frag_ballot : 0, g_wmin, g_ab_n, g_ab);
+    LOG("[vkn] vis fold [2.2]: DM_VK_NATIVE_VIS_FOLD=%d = %s; sources (indirect draws) by device address %s; conditional rendering %s",
+        g_fold, g_fold == 1 ? "\"в\" shading draws drawn indirectly, instanceCount from pred by one dispatch at the recording's begin (no conditional block)" :
+        g_fold == 2 ? "verify: the records and the apply, the condition stays as before, a check at the recording's end" : s >= 2 ? "off (conditions as before)" : "off (no \"в\")",
+        vkn_vis_c_bda() ? "yes" : "no (indirect conditional draws as before)", g_cond ? "on" : "off");
     LOG("[vkn] vis timestamps [1.2]: DM_VK_NATIVE_TS=%d = %s [%s]", g_tsrc,
         g_tsrc == 1 ? "from the CPU (written into the report at record time; no timestamp, copy, conversion pass or flush on the GPU)" :
         g_tsrc == 2 ? "on the GPU as before + the CPU's kept and compared when the slot comes round" : "on the GPU as before (DM_VK_NATIVE_VIS_TS)", g_tsrc_why);
@@ -394,6 +422,7 @@ void etr_vkn_vis_rec_begin(etr_vkn_rec *r, VkCommandBuffer cb, uint32_t slot) {
     if (g_scheme == 2 && slot < VKN_MT_RING) check_slot(i, slot);   // [3.5b 26.11] before the list of this slot is written again
     if (g_tsrc == 2 && slot < VKN_MT_RING) ts_check(i, slot);       // [1.2 27.11] (the same moment: the slot's GPU work is done)
     vkn_vis_rec_begin(c->v, cb, slot);
+    if (g_fold && vkn_vis_c_begin(c->v)) { CNT(C_F_ARMED); if (etr_vkn_comp_new_recording) etr_vkn_comp_new_recording(i); }   // [2.2 27.11] the apply (compute)
     c->gen++; c->rslot = slot < VKN_MT_RING ? slot : 0; if (g_scheme == 2 && slot < VKN_MT_RING) g_ninf[i][slot] = 0;
     if (g_tsrc == 2 && slot < VKN_MT_RING) { g_ntsl[i][slot] = 0; g_tsl_gen[i][slot] = c->gen; }   // [1.2 27.11]
     c->br = BR_NONE; c->segs = 0; c->q = -1; c->split = 0; c->use_q = c->use_w = 0; c->draws = c->wrote = c->wask = 0; c->cu = CU_ALWAYS; c->disp_cond = 0; c->creq = 0; c->cslot = -1;
@@ -538,9 +567,10 @@ static void n_cond(NVNcommandBuffer *cb, NVNconditionalRenderMode m, NVNbufferAd
     const int slot = surf_slot(a), inv = m == NVN_CONDITIONAL_RENDER_MODE_RENDER_IF_EQUAL;
     c->cslot = slot; c->creq = 1;
     if (slot >= 0 && g_scheme == 0) { CNT(C_COND_ALWAYS); return; }
-    if (!g_cond) { CNT(C_COND_NOEXT); return; }
     if (slot >= 0 && g_scheme >= 2 && (c->cls == CL_B || c->cls == CL_B_NOSORT)) { CNT(C_COND_AB); return; }   // [3.5 26.11] A/B "б": the shading draws everything
+    // [2.2 27.11] (before the extension check: "в" without it is applied by the counter / the merged VS; a block that cannot begin draws)
     if (slot >= 0 && g_scheme >= 2) { c->cu = CU_COND; c->cbuf = vkn_vis_pred_buffer(); c->coff = (uint64_t)slot * 4; c->cinv = inv; CNT(C_COND_V); return; }
+    if (!g_cond) { CNT(C_COND_NOEXT); return; }
     if (slot < 0 && !g_cpuq) { CNT(C_COND_ALWAYS); return; }   // (its report was written "visible")
     VkBuffer b; uint64_t off;
     if ((a & 7) || resolve(a, 32, &b, &off) || !vkn_pool_cond_usage()) { CNT(C_COND_NOPOOL); return; }
@@ -608,6 +638,32 @@ void etr_vkn_vis_draw_cond_taken(etr_vkn_rec *r) {
     vctx *c = cx(r); if (!c) return;
     CNT(C_DRAWS); CNT(C_DRAW_COND); CNT(C_DRAW_MCOND);
     if (vkn_vis_cond_open(c->v)) vkn_vis_cond_end(c->v);
+}
+// [2.2 27.11] the counter (hle_etr_vkn_vis.h): the draw path and the merge's runs
+int etr_vkn_vis_fold_mode(int ctx) { return g_fold && ctx >= 0 && ctx < CTX_N && g_c[ctx].v && vkn_vis_rec_cb(g_c[ctx].v) ? g_fold : 0; }
+int etr_vkn_vis_fold_armed(int ctx) { return etr_vkn_vis_fold_mode(ctx) && vkn_vis_c_armed(g_c[ctx].v); }
+int etr_vkn_vis_draw_fold(etr_vkn_rec *r, uint32_t *cw) {
+    vctx *c = cx(r); if (!c || !cw || !g_fold) return 0;
+    if (c->cu != CU_COND || g_scheme < 2 || !c->cbuf || c->cbuf != vkn_vis_pred_buffer() || (c->coff & 3) || c->coff / 4 >= VKN_VIS_SLOTS || vkn_vis_q_active(c->v) || c->br == BR_OPEN) return 0;
+    *cw = (uint32_t)(c->coff / 4 + 1) | (c->cinv ? 1u << 31 : 0u);
+    CNT(C_F_ASK);
+    return g_fold;
+}
+void etr_vkn_vis_draw_fold_taken(etr_vkn_rec *r) {
+    vctx *c = cx(r); if (!c) return;
+    CNT(C_DRAWS); CNT(C_DRAW_COND);
+    if (vkn_vis_cond_open(c->v)) vkn_vis_cond_end(c->v);   // (an earlier draw's block: this one is not under it)
+}
+int etr_vkn_vis_fold_take(int ctx, uint32_t n, VkBuffer *buf, VkDeviceSize *off, uint32_t **cmd, uint32_t *first) {
+    if (!etr_vkn_vis_fold_mode(ctx)) return -1;
+    if (vkn_vis_c_take(g_c[ctx].v, n, buf, off, cmd, first)) { CNT(C_F_NOREC); return -1; }
+    return 0;
+}
+void etr_vkn_vis_fold_cond(int ctx, uint32_t rec, uint32_t cw, uint64_t src) { if (etr_vkn_vis_fold_mode(ctx)) vkn_vis_c_cond(g_c[ctx].v, rec, cw, src); }
+uint64_t etr_vkn_vis_fold_src(VkBuffer b, VkDeviceSize off) { const uint64_t a = vkn_vis_c_addr(b); if (!a) CNT(C_F_NOSRC); return a ? a + off : 0; }
+void etr_vkn_vis_fold_note(int kind, uint32_t n) {
+    static const int k[ETR_VIS_F_N] = {C_F_ONE, C_F_IND, C_F_RUN, C_F_RUNREC, C_F_RUNNO, C_F_BACK};
+    if (kind >= 0 && kind < ETR_VIS_F_N) atomic_fetch_add_explicit(&c_[k[kind]], n, RLX);
 }
 int etr_vkn_vis_writer_would(etr_vkn_rec *r) { vctx *c = cx(r); return c && c->br == BR_OPEN && c->use_w; }
 int etr_vkn_vis_writer_get(etr_vkn_rec *r, uint32_t set_index, etr_vkn_vis_writer *w) {
@@ -689,6 +745,7 @@ void etr_vkn_vis_install(const void *main_base, uint64_t main_size) {
     g_env_w = env_int("DM_VK_NATIVE_VIS_W", 0); if (g_env_w < 0 || g_env_w >= VKN_VIS_W_KINDS) g_env_w = 0;   // [3.5 26.11]
     g_wmin = env_int("DM_VK_NATIVE_VIS_WMIN", 0); if (g_wmin < 0) g_wmin = 0;
     g_ab = env_int("DM_VK_NATIVE_VIS_AB", 0) & (((1 << CL_N) - 1) & ~1);
+    g_env_fold = env_int("DM_VK_NATIVE_VIS_FOLD", 1); if (g_env_fold < 0 || g_env_fold > 2) { LOG(RED "[vkn] DM_VK_NATIVE_VIS_FOLD=%d: not 0 / 1 / 2, 1 is used", g_env_fold); g_env_fold = 1; }   // [2.2 27.11]
     int bad = 0, n = 0;
     if (g_mode == VKN_NATIVE) {
         for (unsigned i = 0; i < sizeof k_nat / sizeof *k_nat; i++) { bad |= etr_vkn_native(k_nat[i].name, k_nat[i].fn) != 0; n++; }
@@ -751,6 +808,18 @@ void etr_vkn_vis_census(void) {
                 (unsigned long long)t[VT_X_GPU_BACK], (unsigned long long)t[VT_X_ORDER], t[VT_REC] ? (double)t[VT_CPU_SPAN] * us / (double)t[VT_REC] : 0.0,
                 t[VT_REC] ? (double)t[VT_GPU_SPAN] * us / (double)t[VT_REC] : 0.0);
     }
+    if (g_scheme >= 2 && g_fold) {   // [2.2 27.11]
+        vkn_vis_cst q; memset(&q, 0, sizeof q); const int have = !vkn_vis_c_gpu(&q);
+        LOG("%s[vkn] vis fold [2.2] (DM_VK_NATIVE_VIS_FOLD=%d): recordings armed %llu (dispatches %llu, regions grown %llu, disarmed after a quiet stretch %llu, made failed %llu); "
+            "draws asked %llu: drawn from a record %llu (indirect, copied from the engine's record %llu; no device address %llu), no record %llu (not armed %llu, full %llu); "
+            "merged runs %llu (records %llu with a condition, runs without a record %llu), single draws of a run %llu; GPU: visible %u, HIDDEN (instanceCount 0) %u, copies %u%s",
+            have && (q.mismatch || q.stale) ? RED : "", g_fold, V(C_F_ARMED), (unsigned long long)s.c_disp, (unsigned long long)s.c_grown, (unsigned long long)s.c_disarm,
+            (unsigned long long)s.c_made_fail, V(C_F_ASK), V(C_F_ONE), V(C_F_IND), V(C_F_NOSRC), V(C_F_NOREC), (unsigned long long)s.c_noarm, (unsigned long long)s.c_full,
+            V(C_F_RUN), V(C_F_RUNREC), V(C_F_RUNNO), V(C_F_BACK), q.vis, q.hidden, q.copied, "");
+        if (g_fold == 2)
+            LOG("%s[vkn] vis fold [2.2] verify (the condition stayed; each recording's end): checks %llu, entries checked %u, MISMATCH (pred changed after the apply) %u, "
+                "STALE (a source written after its copy) %u", have && (q.mismatch || q.stale) ? RED : "", (unsigned long long)s.c_checks, q.checked, q.mismatch, q.stale);
+    }
     if (g_scheme >= 2) {
         vkn_vis_cmp m; memset(&m, 0, sizeof m);
         const int have = !vkn_vis_v_cmp(&m);
@@ -784,8 +853,9 @@ void etr_vkn_vis_census(void) {
     }
 #undef V
 }
+void *etr_vkn_vis_test_rec(int ctx) { return ctx >= 0 && ctx < CTX_N ? (void *)g_c[ctx].v : NULL; }   // [2.2 27.11] (the counter's region)
 void etr_vkn_vis_test_reset(void) {
-    atomic_store(&g_decided, 0); g_scheme = -1; g_ab_n = 0;
+    atomic_store(&g_decided, 0); g_scheme = -1; g_ab_n = 0; g_fold = 0;
     for (int k = 0; k < VC_N; k++) atomic_store(&g_vc[k], 0);
     for (int k = 0; k < VT_N; k++) atomic_store(&g_vt[k], 0);   // [1.2 27.11]
     for (int i = 0; i < CTX_N; i++) { for (int s = 0; s < VKN_MT_RING; s++) g_ntsl[i][s] = 0; g_tsx[i].have = 0; }

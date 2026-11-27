@@ -95,7 +95,7 @@ int vkn_vis_cond_open(const vkn_vis_rec *v);
 // The global buffers (made at the first use): flag[VKN_VIS_RING] (written by the writer fragment shader of a bracket: flag[stamp &
 // (RING - 1)] = stamp), the stamp ring (one uniform entry per bracket, at the uniform-buffer alignment), pred[VKN_VIS_SLOTS] (the
 // predicate the shading draws read; conditional-rendering usage; 1 until folded), the comparison counters. 0 = ok (all made), -1 = not
-// available (no device / no fragment stores / no conditional rendering).
+// available (no device / no fragment stores / no conditional rendering - [2.2 27.11] not needed when the counter is configured on).
 int vkn_vis_v_ready(void);
 VkBuffer vkn_vis_pred_buffer(void);
 // A stamp for a new pre-pass bracket (never 0; its ring entry written now) and the dynamic offset of that entry (binding 1).
@@ -130,9 +130,52 @@ void vkn_vis_v_set_compare(int on);
 void vkn_vis_fold_model(const uint32_t *slot, const uint32_t *stamp, const uint32_t *known, const uint32_t *cnt, const uint32_t *measured, uint32_t n,
                         const uint32_t *flag, uint32_t ring_mask, uint32_t *pred, vkn_vis_cmp *st);
 
+// ---- [2.2 27.11] visibility into the indirect counter (roadmap 2.2, DM_VK_NATIVE_VIS_FOLD; vkn_vis_cnt.comp) ----
+// A shading draw under a "в" condition is recorded as an INDIRECT draw from a record of this recording's counter region (one region per
+// (context, ring slot), host-visible, grown at the slot's next begin like the query pools): the CPU writes the record (20 bytes, the
+// command the draw would be) and its entry {condition word, source} at record time; ONE compute dispatch at the very begin of the
+// recording (outside any pass, before anything else of it) - the "apply" - sets instanceCount = 0 in the record of every entry whose
+// pred[slot] says hidden (the "в" fold of the pre-pass ran in an earlier context: its trailing barrier covers every later command), so
+// a hidden draw costs no vertex, no primitive, no fragment and no conditional-rendering block. The apply is an INDIRECT dispatch: its
+// size is written at the recording's end, before vkEndCommandBuffer - the CPU wrote every record and entry by then, and the GPU reads
+// them only after the submit (host writes before vkQueueSubmit are visible to it). A source (indirect draws: the engine's own record,
+// e.g. the one 3.15б's cull kernel wrote in the pre-pass context) is copied by device address first; then instanceCount of the copy.
+// Arming: the dispatch is recorded only when the context took records lately (VKN_VIS_C_KEEP recordings); a recording that is not armed
+// gets "no records" (the caller draws as before) and arms the next one. Conditional rendering is NOT needed (Mali / PowerVR).
+// Modes (vkn_vis_c_config): 1 apply; 2 verify - the condition stays the caller's (conditional rendering / the merged VS), the apply only
+// copies and writes what it WOULD set into a shadow word; at the recording's end a check dispatch compares it with pred[slot] then and
+// the copy with its source then (both must be equal: the counter = the flag; the source did not change after the copy).
+// Records are words: cmd[5] (indexed: count, instances, firstIndex, vertexOffset, firstInstance; non-indexed draws use cmd[0..3]).
+enum { VKN_VIS_C_OFF = 0, VKN_VIS_C_ON = 1, VKN_VIS_C_VERIFY = 2, VKN_VIS_C_MIN = 1024, VKN_VIS_C_MAX = 16384, VKN_VIS_C_KEEP = 8 };
+// mode 0 / 1 / 2 (before vkn_vis_v_ready: with mode != 0 scheme "в" may be made without conditional rendering); bda: the device enabled
+// bufferDeviceAddress (sources by address; 0 = draws with a source are refused: the caller draws as before).
+void vkn_vis_c_config(int mode, int bda);
+int vkn_vis_c_mode(void);           // in effect (0 = off or not made)
+int vkn_vis_c_bda(void);            // sources accepted
+// Right after vkn_vis_rec_begin (nothing else recorded yet): when armed, the apply dispatch + its barriers are recorded. 1 = recorded
+// (the caller's compute bindings are gone), 0 = not armed / off.
+int vkn_vis_c_begin(vkn_vis_rec *v);
+int vkn_vis_c_armed(const vkn_vis_rec *v);
+// n consecutive records (stride 20) of this recording, their entries zeroed (= no condition, no source): *first = the index of the
+// first, *buf / *off the first record's place (for vkCmdDraw*Indirect), *cmd the CPU words to write. 0 = ok; -1 = not armed / no room
+// (counted; the next begin arms / grows).
+int vkn_vis_c_take(vkn_vis_rec *v, uint32_t n, VkBuffer *buf, VkDeviceSize *off, uint32_t **cmd, uint32_t *first);
+// Entry of record rec: its condition word ((pred slot + 1) | inverted << 31) and its source (a device address, 0 = the CPU's words).
+void vkn_vis_c_cond(vkn_vis_rec *v, uint32_t rec, uint32_t cw, uint64_t src);
+uint64_t vkn_vis_c_addr(VkBuffer b);   // the device address of a buffer made with SHADER_DEVICE_ADDRESS (0 = none / no bda)
+// The apply in C (the shader's rule; host tests play the GPU with it). words = the region (vkn_vis_test_cbuf), pred = the predicates,
+// src(addr) = the source's 5 words (NULL: sources not followed), step 1 = the apply, 3 = the verify check; st += the counters.
+typedef struct vkn_vis_cst { uint32_t vis, hidden, checked, mismatch, stale, copied; } vkn_vis_cst;
+void vkn_vis_c_model(uint32_t *words, const uint32_t *pred, int mode, int step, const uint32_t *(*src)(uint64_t addr), vkn_vis_cst *st);
+int vkn_vis_c_gpu(vkn_vis_cst *out);   // the GPU's counters since start (host-visible; 0 = read)
+// host tests: the CPU words of the region of (rec, ring slot) and its capacity (records); NULL = none made.
+uint32_t *vkn_vis_test_cbuf(const vkn_vis_rec *v, uint32_t slot, uint32_t *cap);
+enum { VKN_VIS_C_HDR = 8 };   // region words: [0..2] dispatch size, [3] records, [4] capacity; entries at HDR (4 words), records, shadows (1)
+
 typedef struct vkn_vis_stats {
     uint64_t q_begun, q_noroom, q_grown, resets, copies, copy_runs, fills, ts, ts_noroom, ts_dispatches, folds, fold_entries, list_full;
     uint64_t flushes, flush_barriers, cond_begins, cond_kept, cond_noext, pass_end_q, pass_end_cond, pend_full;
+    uint64_t c_armed, c_disp, c_checks, c_recs, c_noarm, c_full, c_grown, c_disarm, c_made_fail;   // [2.2 27.11] the counter
 } vkn_vis_stats;
 void vkn_vis_stats_get(vkn_vis_stats *s);
 void vkn_vis_reset_all(void);   // host tests: forget the global objects (the mock device is new)
