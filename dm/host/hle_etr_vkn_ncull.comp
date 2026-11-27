@@ -6,7 +6,8 @@
 // The Packet / push layout is the old kernel's byte for byte (uint64 = uvec2 little-endian), so tools/cscull_host runs this SPIR-V too.
 //
 // One workgroup = up to 64 triangles of one packet (a pre-pass draw whose culling GS left the pipeline). Per triangle: its three indices,
-// the position attribute fetched + decoded, the pre-pass vertex shader (hle_etr_vkn_ncull_vs.glsl: its SPIR-V decompiled to scalar GLSL),
+// the position attribute fetched + decoded, the pre-pass vertex shader's cull outputs ([3.15б finish 27.11]: its affine leaves from the packet's
+// constant block, then the generated epilogue of its kind, hle_etr_vkn_ncull_vs.glsl - 38 decompiled VS share 3 epilogues),
 // the GS's tests bit for bit (frustum out-codes, back face under the word's 0x4000 / 0x8000, "no pixel centre covered"), then the visible
 // triangles' 16-bit vertex indices appended to the packet's compacted list (s1 from record.firstIndex) and their number added to the
 // DrawElementsIndirect record (s0 + slot * 20, word 0) - what the GS did per warp, so the engine's own RB_DrawElementsIndirect_A draws work.
@@ -31,7 +32,7 @@ struct Packet {
     uvec2 s1;             // base of the compacted index storage (u16 units, record.firstIndex on top)
     uvec2 verify;         // 0, or where the per-triangle visibility bits of this packet go (DM_VK_NATIVE_CULL=2)
     uint tri_count;       // triangles
-    uint flags;           // bits 0-1 index type (0 u8, 1 u16, 2 u32), 4-7 VS kind (0 = identity: no tests), 8-15 position format code
+    uint flags;           // bits 0-1 index type (0 u8, 1 u16, 2 u32), 4-7 epilogue kind (0 = identity: no tests), 8-15 position format code, 16-23 constant rows
     uint stride;          // bits 0-7 vertex stride in bytes; 8-31 vertices the bound range holds (0 = not checked): a vertex past it is kept untested
     int base_vertex;
     uint cull_word;       // the GS's word: slot | 0x4000 back-face test | 0x8000 winding sign
@@ -51,10 +52,31 @@ layout(push_constant) uniform PC {
 uvec2 A(uvec2 a, uint o) { const uint lo = a.x + o; return uvec2(lo, a.y + (lo < a.x ? 1u : 0u)); }
 bool nz(uvec2 a) { return (a.x | a.y) != 0u; }
 uvec2 g_consts;
-vec4 K(int k) { return RV4(A(g_consts, uint(k) * 16u)).v; }
+shared vec4 sh_k[64];   // [3.15б finish] the packet's constant block (Packet.flags bits 16-23 rows), loaded once per workgroup
+vec4 K(int k) { return sh_k[k]; }
+// [3.15б finish 27.11] The packet's constant block: nl rows of leaf coefficients, ceil(nl / 4) rows of leaf offsets, then the epilogue's rows.
+// Leaf i = the VS's value number i as an affine function of the position attribute (the CPU measured it at draw time: hle_etr_vkn_ncull_ref.cpp).
+const int MAXL = 32;
+float g_L[MAXL];
+void leaves(vec4 a0, int nl) {
+    for (int i = 0; i < nl && i < MAXL; i++) {
+        const vec4 c = K(i);
+        const float off = K(nl + (i >> 2))[i & 3];
+        g_L[i] = fma(c.x, a0.x, fma(c.y, a0.y, fma(c.z, a0.z, fma(c.w, a0.w, off))));
+    }
+}
+#define LF(nl, i) g_L[i]
+#define KF(base, j) K((base) + (j))
 #include "hle_etr_vkn_ncull_vs.glsl"
 
 uint ld(uvec2 a) { return RU32(a).v; }
+// [3.15б finish] a 32-bit word at any byte address (packed 6-byte positions sit at 2-byte alignment): two aligned words
+uint ldu(uvec2 a) {
+    const uint sh = (a.x & 3u) * 8u;
+    const uvec2 b = uvec2(a.x & ~3u, a.y);
+    if (sh == 0u) return ld(b);
+    return (ld(b) >> sh) | (ld(A(b, 4u)) << (32u - sh));
+}
 // an index of 1 / 2 / 4 bytes at any alignment its size allows
 uint index_at(uvec2 base, uint i, uint itype) {
     const uvec2 a = A(base, i << itype);
@@ -65,14 +87,15 @@ uint index_at(uvec2 base, uint i, uint itype) {
 float snorm(int v, float m) { return max(float(v) / m, -1.0); }
 // The position attribute as the vertex stage would see it (missing components 0, 0, 1). Codes: etr_vkn_ncull_fmt_code.
 vec4 fetch(uvec2 a, uint fmt) {
-    uint w0 = ld(a);
-    if (fmt == 1u) return vec4(uintBitsToFloat(w0), uintBitsToFloat(ld(A(a, 4u))), uintBitsToFloat(ld(A(a, 8u))), 1.0);                          // R32G32B32_SFLOAT
-    if (fmt == 2u) return vec4(uintBitsToFloat(w0), uintBitsToFloat(ld(A(a, 4u))), uintBitsToFloat(ld(A(a, 8u))), uintBitsToFloat(ld(A(a, 12u))));   // R32G32B32A32_SFLOAT
-    if (fmt == 3u) return vec4(uintBitsToFloat(w0), uintBitsToFloat(ld(A(a, 4u))), 0.0, 1.0);                                                  // R32G32_SFLOAT
+    uint w0 = ldu(a);
+    if (fmt == 1u) return vec4(uintBitsToFloat(w0), uintBitsToFloat(ldu(A(a, 4u))), uintBitsToFloat(ldu(A(a, 8u))), 1.0);                          // R32G32B32_SFLOAT
+    if (fmt == 2u) return vec4(uintBitsToFloat(w0), uintBitsToFloat(ldu(A(a, 4u))), uintBitsToFloat(ldu(A(a, 8u))), uintBitsToFloat(ldu(A(a, 12u))));   // R32G32B32A32_SFLOAT
+    if (fmt == 3u) return vec4(uintBitsToFloat(w0), uintBitsToFloat(ldu(A(a, 4u))), 0.0, 1.0);                                                  // R32G32_SFLOAT
     if (fmt == 10u) return unpackUnorm4x8(w0);                                                                                               // R8G8B8A8_UNORM
     if (fmt == 11u) return unpackSnorm4x8(w0);                                                                                               // R8G8B8A8_SNORM
     if (fmt == 12u) return vec4(float(w0 & 1023u), float((w0 >> 10) & 1023u), float((w0 >> 20) & 1023u), 0.0) / 1023.0 + vec4(0.0, 0.0, 0.0, float(w0 >> 30) / 3.0);   // A2B10G10R10_UNORM
-    uint w1 = ld(A(a, 4u));
+    uint w1 = ldu(A(a, 4u));
+    if (fmt == 13u) return vec4(float(w0 & 0xffffu), float(w0 >> 16), float(w1 & 0xffffu), 65535.0) / 65535.0;                              // R16G16B16_UNORM (packed positions)
     if (fmt == 4u) return vec4(unpackHalf2x16(w0), unpackHalf2x16(w1));                                                                      // R16G16B16A16_SFLOAT
     if (fmt == 5u) return vec4(snorm(int(w0 << 16) >> 16, 32767.0), snorm(int(w0) >> 16, 32767.0), snorm(int(w1 << 16) >> 16, 32767.0), snorm(int(w1) >> 16, 32767.0));   // R16G16B16A16_SNORM
     if (fmt == 6u) return vec4(float(w0 & 0xffffu), float(w0 >> 16), float(w1 & 0xffffu), float(w1 >> 16)) / 65535.0;                        // R16G16B16A16_UNORM
@@ -95,6 +118,9 @@ void main() {
     const bool live = tri < p.tri_count;
     const uint itype = p.flags & 3u, kind = (p.flags >> 4) & 15u, fmt = (p.flags >> 8) & 255u;
     const uint stride = p.stride & 255u, nvtx = p.stride >> 8;
+    const uint nb = (p.flags >> 16) & 255u;
+    if (kind != 0u && tid < nb) sh_k[tid] = RV4(A(p.consts, tid * 16u)).v;
+    barrier();
     uint u0 = 0u, u1 = 0u, u2 = 0u;
     bool vis = false, c_frustum = false, c_back = false, c_small = false;
     if (live) {
@@ -106,13 +132,18 @@ void main() {
         const bool inside = nvtx == 0u || (uint(v0) < nvtx && uint(v1) < nvtx && uint(v2) < nvtx);   // (never read past the bound range)
         if (kind != 0u && pc.tests != 0u && inside) {
             g_consts = p.consts;
-            vec4 pos, o0, o1;
-            vs_run(int(kind), fetch(A(p.vtx, uint(v0) * stride), fmt), v0, pos, o0, o1);
-            const int oc0 = floatBitsToInt(o0.x); precise float x0 = o1.x, y0 = o1.y;
-            vs_run(int(kind), fetch(A(p.vtx, uint(v1) * stride), fmt), v1, pos, o0, o1);
-            const int oc1 = floatBitsToInt(o0.x); precise float x1 = o1.x, y1 = o1.y;
-            vs_run(int(kind), fetch(A(p.vtx, uint(v2) * stride), fmt), v2, pos, o0, o1);
-            const int oc2 = floatBitsToInt(o0.x); precise float x2 = o1.x, y2 = o1.y;
+            const int nl = ep_nleaves(int(kind));
+            int oc[3]; float sx[3], sy[3];
+            for (int k = 0; k < 3; k++) {   // (one epilogue call site: a smaller kernel)
+                const int vk = k == 0 ? v0 : k == 1 ? v1 : v2;
+                const vec4 a = fetch(A(p.vtx, uint(vk) * stride), fmt);
+                leaves(a, nl);
+                vec4 o0, o1;
+                ep_run(int(kind), a, vk, o0, o1);
+                oc[k] = floatBitsToInt(o0.x); sx[k] = o1.x; sy[k] = o1.y;
+            }
+            const int oc0 = oc[0], oc1 = oc[1], oc2 = oc[2];
+            precise float x0 = sx[0], y0 = sy[0], x1 = sx[1], y1 = sy[1], x2 = sx[2], y2 = sy[2];
             // the GS's tests, in its order (docs/CSCULL_2026-11-06.md section 1)
             if ((oc0 & oc1 & oc2 & 127) != 0) {                        // all three vertices outside one frustum plane
                 if ((pc.tests & 1u) != 0u) { vis = false; c_frustum = true; }

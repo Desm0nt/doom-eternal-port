@@ -448,7 +448,7 @@ static const gp_patch_t gp_patches[] = {
     {"fwd_direct", gp_fwd_direct, sizeof gp_fwd_direct / sizeof gp_fwd_direct[0], "RB_DrawModelSurfaces: culled packets drawn with RB_DrawElements_B (full index list) under the conditional, not RB_DrawElementsIndirect_A"},
 };
 // [3.15б 27.11] Route B's compute cull writes the records the six sites read (dm/host/hle_etr_vkn_ncull.h): at DM_VK_NATIVE=1 with
-// DM_VK_NATIVE_CULL != 0 fwd_direct is not applied even when DM_GAME_PATCH names it (every dm/env of the fast runs does); the game's own
+// DM_VK_NATIVE_CULL 1 / 2 ([3.15б finish 27.11]: unset = 0) fwd_direct is not applied even when DM_GAME_PATCH names it (every dm/env of the fast runs does); the game's own
 // RB_DrawElementsIndirect_A draws the culled lists. DM_VK_NATIVE_CULL=0 = fast33: the patch as DM_GAME_PATCH says.
 int etr_vkn_ncull_loader_skip(const char *dm_vk_native, const char *dm_vk_native_cull) __attribute__((weak));
 static int gp_route_b_cull(void) {

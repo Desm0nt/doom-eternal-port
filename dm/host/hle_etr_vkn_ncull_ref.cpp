@@ -18,8 +18,121 @@
 #pragma GCC diagnostic ignored "-Wunused-variable"
 namespace cscull { namespace ref {
 #define CSCULL_CPP 1
+#include "hle_etr_vkn_ncull_vs_full.inc"    // the whole VS per key (the reference), the tables
+#if defined(ETR_NC_PROBE5)   // (host tests only: the five double probes and the float probe are the cross-check of the affine run)
+typedef float krow_t; typedef vec4 AV; typedef float AF;
+#define K(k) kload(KR_, k)
+inline vec4 kload(const float *r, int k) { r += size_t(k) * 4; return vec4(r[0], r[1], r[2], r[3]); }
+#include "hle_etr_vkn_ncull_vs_probe.inc"   // the leaves per key (float: the uniform leaves exactly as the GPU computes them)
+#undef K
+#endif
+// [3.15б finish 27.11] the kernel's own path: leaves from the packet's block, then the generated epilogue of the kind
+static thread_local float g_L[32];
+#define LF(nl, i) g_L[i]
+#define KF(base, j) K((base) + (j))
 #include "hle_etr_vkn_ncull_vs.glsl"
+#undef LF
+#undef KF
 #undef CSCULL_CPP
+} }
+// the same probes in double precision: the affine maps of the leaves without float rounding (coefficients = differences of probes)
+#if defined(ETR_NC_PROBE5)
+namespace cscull { namespace refd {
+typedef uint32_t uint;
+struct vec4 {
+    double x, y, z, w;
+    vec4() : x(0), y(0), z(0), w(0) {}
+    explicit vec4(double f) : x(f), y(f), z(f), w(f) {}
+    vec4(double a, double b, double c, double d) : x(a), y(b), z(c), w(d) {}
+    double &operator[](int i) { return (&x)[i & 3]; }
+};
+static thread_local const float *g_consts = nullptr;
+inline vec4 K(int k) { vec4 v; if (g_consts) { const float *r = g_consts + size_t(k) * 4; v.x = r[0]; v.y = r[1]; v.z = r[2]; v.w = r[3]; } return v; }
+inline double fma(double a, double b, double c) { return std::fma(a, b, c); }
+inline double floor(double a) { return std::floor(a); }
+inline double trunc(double a) { return std::trunc(a); }
+inline double fract(double a) { return a - std::floor(a); }
+inline double abs(double a) { return std::fabs(a); }
+inline double sqrt(double a) { return std::sqrt(a); }
+inline double inversesqrt(double a) { return 1.0 / std::sqrt(a); }
+inline double min(double a, double b) { return std::fmin(a, b); }
+inline double max(double a, double b) { return std::fmax(a, b); }
+inline double clamp(double a, double lo, double hi) { return std::fmin(std::fmax(a, lo), hi); }
+inline bool isnan(double a) { return a != a; }
+inline bool isinf(double a) { return std::isinf(a); }
+inline int floatBitsToInt(double d) { const float f = float(d); int i; memcpy(&i, &f, 4); return i; }
+inline uint floatBitsToUint(double d) { const float f = float(d); uint i; memcpy(&i, &f, 4); return i; }
+inline double intBitsToFloat(int i) { float f; memcpy(&f, &i, 4); return f; }
+inline double uintBitsToFloat(uint i) { float f; memcpy(&f, &i, 4); return f; }
+typedef float krow_t; typedef vec4 AV; typedef double AF;
+inline vec4 kload(const float *r, int k) { r += size_t(k) * 4; return vec4(r[0], r[1], r[2], r[3]); }
+#define K(k) kload(KR_, k)
+#define float double
+#define CSCULL_CPP 1
+#include "hle_etr_vkn_ncull_vs_probe.inc"
+#undef CSCULL_CPP
+#undef float
+#undef K
+} }
+#endif
+// [3.15б finish 27.11] the probes ONCE in affine arithmetic: every value is c . a0 + o (float, as the GPU rounds), uniform values have no c.
+// The generator proved every leaf affine in a0 (sums, uniform factors and divisors only), so the leaves' maps come out of one run with no
+// cancellation (no differences of probes). A product or quotient of two a0-dependent values, or a non-linear function of one, marks the run
+// bad (cannot happen for an accepted VS; then the packet is identity).
+namespace cscull { namespace refa {
+typedef uint32_t uint;
+// the generator types every a0-dependent value AF (c . a0 + o) and leaves uniform ones float: AF meets only sums, uniform factors and
+// uniform divisors (proved by the generator), so the probes are straight float code plus 4-wide multiply-adds
+struct AF {
+    float c[4]; float o;
+    AF() : c{0, 0, 0, 0}, o(0) {}
+    AF(float v) : c{0, 0, 0, 0}, o(v) {}
+    AF(double v) : c{0, 0, 0, 0}, o(float(v)) {}
+};
+static inline AF operator+(const AF &a, const AF &b) { AF r; for (int i = 0; i < 4; i++) r.c[i] = a.c[i] + b.c[i]; r.o = a.o + b.o; return r; }
+static inline AF operator-(const AF &a, const AF &b) { AF r; for (int i = 0; i < 4; i++) r.c[i] = a.c[i] - b.c[i]; r.o = a.o - b.o; return r; }
+static inline AF operator-(const AF &a) { AF r; for (int i = 0; i < 4; i++) r.c[i] = -a.c[i]; r.o = -a.o; return r; }
+static inline AF operator+(const AF &a, float b) { AF r = a; r.o = a.o + b; return r; }
+static inline AF operator+(float b, const AF &a) { AF r = a; r.o = b + a.o; return r; }
+static inline AF operator-(const AF &a, float b) { AF r = a; r.o = a.o - b; return r; }
+static inline AF operator-(float b, const AF &a) { AF r; for (int i = 0; i < 4; i++) r.c[i] = -a.c[i]; r.o = b - a.o; return r; }
+static inline AF operator*(const AF &a, float k) { AF r; for (int i = 0; i < 4; i++) r.c[i] = a.c[i] * k; r.o = a.o * k; return r; }
+static inline AF operator*(float k, const AF &a) { AF r; for (int i = 0; i < 4; i++) r.c[i] = k * a.c[i]; r.o = k * a.o; return r; }
+static inline AF operator/(const AF &a, float k) { AF r; for (int i = 0; i < 4; i++) r.c[i] = a.c[i] / k; r.o = a.o / k; return r; }
+static inline AF fma(const AF &a, float b, const AF &c) { AF r; for (int i = 0; i < 4; i++) r.c[i] = std::fma(a.c[i], b, c.c[i]); r.o = std::fma(a.o, b, c.o); return r; }
+static inline AF fma(float a, const AF &b, const AF &c) { return fma(b, a, c); }
+static inline AF fma(const AF &a, float b, float c) { AF r; for (int i = 0; i < 4; i++) r.c[i] = a.c[i] * b; r.o = std::fma(a.o, b, c); return r; }
+static inline AF fma(float a, const AF &b, float c) { return fma(b, a, c); }
+static inline AF fma(float a, float b, const AF &c) { AF r = c; r.o = std::fma(a, b, c.o); return r; }
+static inline float fma(float a, float b, float c) { return std::fma(a, b, c); }
+static inline float floor(float a) { return std::floor(a); }
+static inline float trunc(float a) { return std::trunc(a); }
+static inline float fract(float a) { return a - std::floor(a); }
+static inline float abs(float a) { return std::fabs(a); }
+static inline float sqrt(float a) { return std::sqrt(a); }
+static inline float inversesqrt(float a) { return 1.0f / std::sqrt(a); }
+static inline float min(float a, float b) { return std::fmin(a, b); }
+static inline float max(float a, float b) { return std::fmax(a, b); }
+static inline float clamp(float a, float lo, float hi) { return std::fmin(std::fmax(a, lo), hi); }
+static inline bool isnan(float a) { return a != a; }
+static inline bool isinf(float a) { return std::isinf(a); }
+static inline int floatBitsToInt(float f) { int i; memcpy(&i, &f, 4); return i; }
+static inline uint floatBitsToUint(float f) { uint i; memcpy(&i, &f, 4); return i; }
+static inline float intBitsToFloat(int i) { float f; memcpy(&f, &i, 4); return f; }
+static inline float uintBitsToFloat(uint i) { float f; memcpy(&f, &i, 4); return f; }
+struct vec4 {
+    float x, y, z, w;
+    vec4() : x(0), y(0), z(0), w(0) {}
+    vec4(float a, float b, float c, float d) : x(a), y(b), z(c), w(d) {}
+};
+struct AV { AF x, y, z, w; };
+typedef float krow_t;
+inline vec4 kload(const float *r, int k) { r += size_t(k) * 4; return vec4(r[0], r[1], r[2], r[3]); }
+#define K(k) kload(KR_, k)
+#define CSCULL_CPP 1
+#include "hle_etr_vkn_ncull_vs_probe.inc"
+#undef CSCULL_CPP
+#undef K
 } }
 #pragma GCC diagnostic pop
 #undef C
@@ -65,6 +178,7 @@ extern "C" void etr_vkn_ncull_ref_fetch(const uint8_t *a, uint32_t fmt, float f[
         switch (fmt) {
         case ETR_NC_F_RGBA16F: f[0] = half_to_float(uint16_t(w0)); f[1] = half_to_float(uint16_t(w0 >> 16)); f[2] = half_to_float(uint16_t(w1)); f[3] = half_to_float(uint16_t(w1 >> 16)); break;
         case ETR_NC_F_RGBA16_SNORM: f[0] = snorm_of(int16_t(w0), 32767.0f); f[1] = snorm_of(int16_t(w0 >> 16), 32767.0f); f[2] = snorm_of(int16_t(w1), 32767.0f); f[3] = snorm_of(int16_t(w1 >> 16), 32767.0f); break;
+        case ETR_NC_F_RGB16_UNORM: f[0] = float(w0 & 0xffffu) / 65535.0f; f[1] = float(w0 >> 16) / 65535.0f; f[2] = float(w1 & 0xffffu) / 65535.0f; break;
         case ETR_NC_F_RGBA16_UNORM: f[0] = float(w0 & 0xffffu) / 65535.0f; f[1] = float(w0 >> 16) / 65535.0f; f[2] = float(w1 & 0xffffu) / 65535.0f; f[3] = float(w1 >> 16) / 65535.0f; break;
         case ETR_NC_F_RGB16F: f[0] = half_to_float(uint16_t(w0)); f[1] = half_to_float(uint16_t(w0 >> 16)); f[2] = half_to_float(uint16_t(w1)); break;
         case ETR_NC_F_RGB16_SNORM: f[0] = snorm_of(int16_t(w0), 32767.0f); f[1] = snorm_of(int16_t(w0 >> 16), 32767.0f); f[2] = snorm_of(int16_t(w1), 32767.0f); break;
@@ -85,4 +199,79 @@ extern "C" int etr_vkn_ncull_ref_classify(int kind, const float *consts, const f
     g_consts = nullptr;
     if (d) { memcpy(d->oc, oc, sizeof oc); memcpy(d->xy, xy, sizeof xy); }
     return etr_vkn_ncull_tests(oc, xy, word, tests);
+}
+
+// ---- [3.15б finish 27.11] the packet's constant block and the kernel's path
+extern "C" int etr_vkn_ncull_vs_ek(int kind) { return kind <= 0 || kind > int(vs_kinds) ? 0 : vs_info[kind - 1].ek; }
+extern "C" int etr_vkn_ncull_block_rows(int kind) {
+    if (kind <= 0 || kind > int(vs_kinds)) return 0;
+    const int nl = vs_info[kind - 1].nleaves;
+    return nl + (nl + 3) / 4 + vs_info[kind - 1].nerows;
+}
+// rows = the VS's gathered rows (etr_vkn_ncull_vs_rows order); block: etr_vkn_ncull_block_rows(kind) vec4 rows. Six probes of the leaves:
+// double at a0 = 0 and at the four unit vectors (coefficient = difference: exact for an affine leaf, the generator proved every leaf affine
+// in a0 by its operations), float at a0 = 0 (the GPU's own rounding of a uniform leaf, and the check that the double run took the same
+// branches as the float one: a leaf whose two values at 0 differ by more than rounding makes the packet an identity one: returns 0).
+#if defined(ETR_NC_PROBE5)
+extern "C" int etr_vkn_ncull_block_probe5(int kind, const float *rows, float *block) {
+    if (kind <= 0 || kind > int(vs_kinds) || !rows || !block) return 0;
+    const VsInfo &vi = vs_info[kind - 1];
+    const int nl = vi.nleaves, no = (nl + 3) / 4;
+    double Ld[5][32]; float Lf[32];
+    memset(Ld, 0, sizeof Ld); memset(Lf, 0, sizeof Lf);
+    cscull::refd::g_consts = rows;
+    for (int p = 0; p < 5; p++) {
+        cscull::refd::vec4 a(0.0, 0.0, 0.0, 0.0);
+        if (p) a[p - 1] = 1.0;
+        cscull::refd::pr_run(kind, a, Ld[p], rows);
+    }
+    cscull::refd::g_consts = nullptr;
+    pr_run(kind, vec4(0.0f, 0.0f, 0.0f, 0.0f), Lf, rows);
+    memset(block, 0, sizeof(float) * 4 * size_t(nl + no + vi.nerows));
+    for (int i = 0; i < nl; i++) {
+        float *c = block + 4 * i, *o = block + 4 * (nl + i / 4) + (i & 3);
+        int lin = 0;
+        for (int k = 0; k < 4; k++) { const double d = Ld[k + 1][i] - Ld[0][i]; c[k] = float(d); lin |= d != 0.0; }
+        const double v0 = Ld[0][i], f0 = Lf[i];
+        if (!(std::fabs(v0 - f0) <= 1e-4 * (std::fabs(f0) + 1.0)) && !(v0 != v0 && f0 != f0)) return 0;   // (another branch, or a NaN in one run only)
+        *o = lin ? float(v0) : Lf[i];
+    }
+    for (int j = 0; j < vi.nerows; j++) memcpy(block + 4 * (nl + no + j), rows + 4 * vi.erows[j], 16);
+    return nl + no + vi.nerows;
+}
+#endif
+extern "C" int etr_vkn_ncull_kern_classify(int ek, const float *block, const float a[3][4], const int v[3], uint32_t word, uint32_t tests, etr_vkn_ncull_dbg *d) {
+    if (ek <= 0 || ek > int(ep_kinds) || !tests) return ETR_NC_T_VISIBLE;
+    g_consts = block;
+    const int nl = ep_nleaves(ek);
+    int oc[3]; float xy[6];
+    for (int k = 0; k < 3; k++) {
+        const vec4 a0(a[k][0], a[k][1], a[k][2], a[k][3]);
+        for (int i = 0; i < nl && i < 32; i++) {
+            const vec4 c = K(i); vec4 orow = K(nl + (i >> 2)); const float off = orow[i & 3];
+            g_L[i] = std::fma(c.x, a0.x, std::fma(c.y, a0.y, std::fma(c.z, a0.z, std::fma(c.w, a0.w, off))));
+        }
+        vec4 o0, o1; vec4 aa = a0; ep_run(ek, aa, v[k], o0, o1);
+        oc[k] = floatBitsToInt(o0.x); xy[2 * k] = o1.x; xy[2 * k + 1] = o1.y;
+    }
+    g_consts = nullptr;
+    if (d) { memcpy(d->oc, oc, sizeof oc); memcpy(d->xy, xy, sizeof xy); memset(d->pos, 0, sizeof d->pos); }
+    return etr_vkn_ncull_tests(oc, xy, word, tests);
+}
+
+// the production block: one run of the probes in affine arithmetic (refa above); its uniform leaves are the float values exactly
+extern "C" int etr_vkn_ncull_block(int kind, const float *rows, float *block) {
+    if (kind <= 0 || kind > int(vs_kinds) || !rows || !block) return 0;
+    const VsInfo &vi = vs_info[kind - 1];
+    const int nl = vi.nleaves, no = (nl + 3) / 4;
+    cscull::refa::AF L[32];
+    cscull::refa::AV a0;
+    a0.x.c[0] = 1; a0.y.c[1] = 1; a0.z.c[2] = 1; a0.w.c[3] = 1;
+    cscull::refa::pr_run(kind, a0, L, rows);
+    float *o = block + 4 * nl;
+    memset(o, 0, sizeof(float) * 4 * size_t(no));
+    for (int i = 0; i < nl; i++) { memcpy(block + 4 * i, L[i].c, 16); o[i] = L[i].o; }
+    for (int j = 0; j < vi.nerows; j++) memcpy(block + 4 * (nl + no + j), rows + 4 * vi.erows[j], 16);
+    for (int i = 0; i < 4 * (nl + no); i++) if (!std::isfinite(block[i])) return 0;   // (a NaN / infinite map: identity, the kernel would test garbage)
+    return nl + no + vi.nerows;
 }

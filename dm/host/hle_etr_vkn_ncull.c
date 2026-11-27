@@ -49,6 +49,7 @@ uint32_t etr_vkn_ncull_fmt_code(VkFormat f) {
     case VK_FORMAT_R8G8B8A8_UNORM: return ETR_NC_F_RGBA8_UNORM;
     case VK_FORMAT_R8G8B8A8_SNORM: return ETR_NC_F_RGBA8_SNORM;
     case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return ETR_NC_F_A2B10G10R10_UNORM;
+    case VK_FORMAT_R16G16B16_UNORM: return ETR_NC_F_RGB16_UNORM;
     default: return ETR_NC_F_NONE;
     }
 }
@@ -56,7 +57,7 @@ uint32_t etr_vkn_ncull_fmt_bytes(uint32_t f) {   // what the kernel's fetch read
     switch (f) {
     case ETR_NC_F_RGBA32F: return 16;
     case ETR_NC_F_RGB32F: return 12;
-    case ETR_NC_F_RG32F: case ETR_NC_F_RGBA16F: case ETR_NC_F_RGBA16_SNORM: case ETR_NC_F_RGBA16_UNORM: case ETR_NC_F_RGB16F: case ETR_NC_F_RGB16_SNORM: return 8;
+    case ETR_NC_F_RG32F: case ETR_NC_F_RGBA16F: case ETR_NC_F_RGBA16_SNORM: case ETR_NC_F_RGBA16_UNORM: case ETR_NC_F_RGB16F: case ETR_NC_F_RGB16_SNORM: case ETR_NC_F_RGB16_UNORM: return 8;
     case ETR_NC_F_RG16F: case ETR_NC_F_RGBA8_UNORM: case ETR_NC_F_RGBA8_SNORM: case ETR_NC_F_A2B10G10R10_UNORM: return 4;
     default: return 0;
     }
@@ -67,8 +68,9 @@ int etr_vkn_ncull_word_slot(const uint32_t *slots, int n) {
 }
 int etr_vkn_ncull_loader_skip(const char *nat, const char *cull) {
     if (!nat || strcmp(nat, "1")) return 0;   // route B only
-    if (cull && *cull && strtol(cull, NULL, 0) == 0) return 0;
-    return 1;
+    if (!cull || !*cull) return 0;            // [3.15б finish 27.11] unset = 0 (fwd_direct as DM_GAME_PATCH says) until the phone proves a gain
+    const long v = strtol(cull, NULL, 0);
+    return v == 1 || v == 2;
 }
 // The GS's tests (CSCULL_2026-11-06.md 1), statement for statement as the kernel (no contraction: the pragmas above)
 int etr_vkn_ncull_tests(const int oc[3], const float xy[6], uint32_t word, uint32_t tests) {
@@ -152,7 +154,7 @@ int etr_vkn_ncull_packet_s1(etr_vkn_ncull_packet *p, uint64_t run_dev, uint64_t 
     return 0;
 }
 uint32_t etr_vkn_ncull_stride_word(uint32_t stride, uint64_t vb_bytes, uint32_t off, uint32_t fb) {
-    if (!stride || stride > 255 || (stride & 3) || !fb || (off & 3) || (uint64_t)off + fb > vb_bytes) return 0;
+    if (!stride || stride > 255 || (stride & 1) || !fb || (off & 1) || (uint64_t)off + fb > vb_bytes) return 0;   // [3.15б finish] 2-byte alignment: the kernel reads unaligned words
     uint64_t nv = (vb_bytes - off - fb) / stride + 1;   // vertices whose fetch stays inside the bound range
     if (nv > 0xffffffu) nv = 0xffffffu;
     return stride | (uint32_t)nv << 8;
@@ -177,13 +179,13 @@ static const uint32_t k_spv[] = {
 #include "hle_etr_vkn_ncull_comp.inc"
 };
 enum { CTXN = 16, NPART = 6, NCH = 8, CHUNK = 4u << 20, VMAX = 64, WG_MAX = 65535 };
-static int g_mode = 1, g_inst, g_stats_on, g_every = 16, g_writer = -1;
+static int g_mode = 0, g_inst, g_stats_on, g_every = 16, g_writer = -1, g_tests = 7;
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
 static VkPipeline g_pipe; static VkPipelineLayout g_pl;
 static PFN_vkGetBufferDeviceAddress g_bda;
 static uint32_t g_sg_size;
 static VkBuffer g_stats_buf; static VkDeviceMemory g_stats_mem; static uint32_t *g_stats_cpu; static uint64_t g_stats_dev; static uint32_t g_stats_last[5];
-static _Atomic uint64_t c_noted, c_tris, c_ident[ETR_NC_I_N], c_lost[ETR_NC_L_N], c_flush[ETR_NC_W_N], c_disp, c_wg, c_skip0, c_rec_nz, c_rec_odd,
+static _Atomic uint64_t c_pc_hit, c_tested, c_noted, c_tris, c_ident[ETR_NC_I_N], c_lost[ETR_NC_L_N], c_flush[ETR_NC_W_N], c_disp, c_wg, c_skip0, c_rec_nz, c_rec_odd,
     c_idx_copy, c_idx_copy_b, c_note_ns, c_flush_ns, c_chunks, c_chunk_fail, c_parts, c_v_pk, c_v_tris, c_v_mis, c_v_edge, c_v_cover, c_v_frust,
     c_v_skip, c_lost_told[ETR_NC_L_N];
 static _Atomic uint32_t g_v_logged;
@@ -206,6 +208,8 @@ typedef struct {
     uint32_t *icref; uint32_t nicref, cap_icref;   // packets whose idx is an offset into ic
     vpk *v; uint32_t nv, cap_v;                    // this batch's sampled packets
     uint64_t vtick;
+    struct { uint64_t lo, hi, dev; } pc[4]; uint32_t pc_next;   // [3.15б finish] the last pool pieces found (s0, s1, the vertex / index pools)
+    uint64_t shc_s0, shc_s1;                       // [3.15б finish] the record / list ranges told to the shadow cache this recording
 } nctx;
 static nctx g_c[CTXN];
 
@@ -232,6 +236,23 @@ static uint64_t dev_piece(uint64_t cpu, uint64_t n, uint64_t *len) {   // [cpu, 
     const uint64_t a = dev_of(b);
     if (len) *len = l;
     return a ? a + off : 0;
+}
+// [3.15б finish 27.11] the same through the context's last pieces (s0 / s1 / the vertex and index pools repeat packet after packet: the pool
+// search and the device-address query once per piece and recording; a piece is [cpu, cpu + len) = [dev, dev + len), one buffer)
+static uint64_t dev_piece_c(nctx *c, uint64_t cpu, uint64_t n, uint64_t *len) {
+    if (!cpu) return 0;
+    const uint64_t need = n ? n : 1;
+    for (int i = 0; i < 4; i++)
+        if (c->pc[i].hi && cpu >= c->pc[i].lo && cpu + need <= c->pc[i].hi) {
+            atomic_fetch_add_explicit(&c_pc_hit, 1, RLX);
+            if (len) *len = c->pc[i].hi - cpu;
+            return c->pc[i].dev + (cpu - c->pc[i].lo);
+        }
+    uint64_t l = 0;
+    const uint64_t d = dev_piece(cpu, n, &l);
+    if (d && l >= need) { const uint32_t k = c->pc_next++ & 3u; c->pc[k].lo = cpu; c->pc[k].hi = cpu + l; c->pc[k].dev = d; }
+    if (len) *len = l;
+    return d;
 }
 static int buf_make(uint64_t size, VkBuffer *buf, VkDeviceMemory *mem, uint8_t **cpu, uint64_t *dev) {
     const vkn_dev *d = vkn_device ? vkn_device() : NULL;
@@ -307,7 +328,8 @@ static void init_once(void) {
 void etr_vkn_ncull_install(void) {
     if (g_inst) return;
     g_inst = 1;
-    g_mode = env_int("DM_VK_NATIVE_CULL", 1); if (g_mode < 0 || g_mode > 2) g_mode = 1;
+    g_mode = env_int("DM_VK_NATIVE_CULL", 0); if (g_mode < 0 || g_mode > 2) g_mode = 0;   // [3.15б finish 27.11] default 0 until the phone proves a gain
+    g_tests = env_int("DM_VK_NATIVE_CULL_TESTS", 7) & 7;   // [3.15б finish] 1 frustum, 2 back face, 4 small; 0 = the kernel copies every list (its cost alone)
     g_stats_on = env_int("DM_VK_NATIVE_CULL_STATS", 0) > 0;
     g_every = env_int("DM_VK_NATIVE_CULL_EVERY", 16); if (g_every < 1) g_every = 1;
     LOG("[vkn] ncull [3.15б]: DM_VK_NATIVE_CULL=%d (%s)", g_mode, g_mode == 0 ? "off: fwd_direct as DM_GAME_PATCH says" : g_mode == 2 ? "compute cull + verify" : "compute cull");
@@ -329,6 +351,7 @@ static void new_recording(nctx *c, VkCommandBuffer cb, uint64_t serial) {
         for (uint32_t i = 0; i < c->nv; i++) { free(c->v[i].ix); free(c->v[i].vi); free(c->v[i].pos); free(c->v[i].k); }
     }
     c->cb = cb; c->serial = serial; c->npk = c->nwg = c->nk = 0; c->nic = 0; c->nicref = 0; c->nv = 0;
+    memset(c->pc, 0, sizeof c->pc); c->pc_next = 0; c->shc_s0 = c->shc_s1 = 0;
     const uint64_t fr = vkn_frame ? vkn_frame() : 0;
     int pi = -1;
     for (int i = 0; i < c->np; i++) if (c->p[i].cb == cb) { pi = i; break; }   // begun again: its GPU work is done
@@ -359,6 +382,15 @@ static void lost(int why, const etr_vkn_ncull_in *in, uint32_t slot) {
             k_why[why], slot, (unsigned long long)in->s0.addr, (unsigned long long)in->s0.size, (unsigned long long)in->s1.addr, (unsigned long long)in->s1.size, in->count);
 }
 void etr_vkn_shc_gpu_wrote(uint64_t addr, uint64_t n) __attribute__((weak));   // [4.6 27.11] hle_etr_vkn_shcache.c: game memory the GPU writes
+static void vsk_count(uint64_t key);
+static _Atomic uint32_t g_fmt_told[4];
+static void note_fmt(uint32_t nvn) {   // [3.15б finish] a position format the kernel does not fetch: named once (up to four)
+    for (int i = 0; i < 4; i++) {
+        uint32_t z = 0;
+        if (atomic_load_explicit(&g_fmt_told[i], RLX) == nvn + 1) return;
+        if (atomic_compare_exchange_strong(&g_fmt_told[i], &z, nvn + 1)) { LOG(RED "[vkn] ncull [3.15б]: position format NVN %#x (Vulkan %d) is not fetched by the kernel: its packets are identity (counted)", nvn, (int)vkn_pso_vk_vertex_format(nvn)); return; }
+    }
+}
 void etr_vkn_ncull_note(int ctx, VkCommandBuffer cb, uint64_t serial, const etr_vkn_ncull_in *in) {
     if (ctx < 0 || ctx >= CTXN || g_writer <= 0 || !in) return;
     const uint64_t t0 = nc_now();
@@ -368,7 +400,10 @@ void etr_vkn_ncull_note(int ctx, VkCommandBuffer cb, uint64_t serial, const etr_
     const uint32_t slot = in->word & 16383u, tris = in->count / 3;
     if (!tris || !in->s0.addr || !in->s1.addr || (uint64_t)slot * 20 + 20 > in->s0.size || (in->isz != 2 && in->isz != 4)) { atomic_fetch_add_explicit(&c_skip0, 1, RLX); return; }
     atomic_fetch_add_explicit(&c_noted, 1, RLX); atomic_fetch_add_explicit(&c_tris, tris, RLX);
-    if (etr_vkn_shc_gpu_wrote) { etr_vkn_shc_gpu_wrote(in->s0.addr + (uint64_t)slot * 20, 20); etr_vkn_shc_gpu_wrote(in->s1.addr, in->s1.size); }   // [4.6] the kernel writes the record and s1: the shadow cache never trusts them
+    if (etr_vkn_shc_gpu_wrote) {   // [4.6] the kernel writes the records and s1: the shadow cache never trusts them ([3.15б finish] whole ranges, once a recording)
+        if (c->shc_s0 != in->s0.addr) { etr_vkn_shc_gpu_wrote(in->s0.addr, in->s0.size); c->shc_s0 = in->s0.addr; }
+        if (c->shc_s1 != in->s1.addr) { etr_vkn_shc_gpu_wrote(in->s1.addr, in->s1.size); c->shc_s1 = in->s1.addr; }
+    }
     etr_vkn_ncull_packet p; memset(&p, 0, sizeof p);
     p.tri_count = tris; p.cull_word = in->word; p.flags = in->isz == 4 ? 2u : 1u;
     // the record and the run of s1 (the game's words: indexCount as the CPU sees it now - the game resets it; firstIndex)
@@ -376,15 +411,15 @@ void etr_vkn_ncull_note(int ctx, VkCommandBuffer cb, uint64_t serial, const etr_
     uint32_t rw[3]; memcpy(rw, (const void *)(uintptr_t)rec, 12);
     if (rw[0]) atomic_fetch_add_explicit(&c_rec_nz, 1, RLX);
     if (rw[1] != 1) atomic_fetch_add_explicit(&c_rec_odd, 1, RLX);
-    if (!(p.rec = dev_piece(rec, 20, NULL))) { lost(ETR_NC_L_REC, in, slot); return; }
+    if (!(p.rec = dev_piece_c(c, rec, 20, NULL))) { lost(ETR_NC_L_REC, in, slot); return; }
     const uint64_t at = (uint64_t)(rw[2] & ~1u) * 2; uint64_t rl = 0;
     const uint64_t need = (uint64_t)tris * 6 + 8;   // (at least this packet's run; the bound below is the piece)
-    const uint64_t rdev = at < in->s1.size ? dev_piece(in->s1.addr + at, need < in->s1.size - at ? need : in->s1.size - at, &rl) : 0;
+    const uint64_t rdev = at < in->s1.size ? dev_piece_c(c, in->s1.addr + at, need < in->s1.size - at ? need : in->s1.size - at, &rl) : 0;
     if (etr_vkn_ncull_packet_s1(&p, rdev, rl, rw[2], in->s1.size)) { lost(ETR_NC_L_S1, in, slot); return; }
     // the index list: its pool piece, or a copy into our chunk (an offset into the batch's copies until the flush)
     const uint64_t ib_bytes = (uint64_t)tris * 3 * in->isz;
     int copied = 0;
-    if (!(p.idx = dev_piece(in->ib, ib_bytes, NULL))) {
+    if (!(p.idx = dev_piece_c(c, in->ib, ib_bytes, NULL))) {
         const uint64_t o = (c->nic + 15) & ~15ull;
         if (o + ib_bytes > 0xffffffffu) { lost(ETR_NC_L_ROOM, in, slot); return; }
         if (o + ib_bytes > c->cap_ic) { uint64_t cap = c->cap_ic ? c->cap_ic : 65536; while (cap < o + ib_bytes) cap *= 2; uint8_t *nb = realloc(c->ic, cap); if (!nb) { lost(ETR_NC_L_ROOM, in, slot); return; } c->ic = nb; c->cap_ic = cap; }
@@ -393,20 +428,25 @@ void etr_vkn_ncull_note(int ctx, VkCommandBuffer cb, uint64_t serial, const etr_
     }
     // the vertex shader, its position attribute, its rows: anything missing makes an identity packet
     int kind = etr_vkn_ncull_vs_kind(in->vs_key); uint32_t fmt = 0;
-    if (!kind) atomic_fetch_add_explicit(&c_ident[ETR_NC_I_VS], 1, RLX);
+    if (!kind) { atomic_fetch_add_explicit(&c_ident[ETR_NC_I_VS], 1, RLX); vsk_count(in->vs_key); }
     if (kind && in->divisor) { kind = 0; atomic_fetch_add_explicit(&c_ident[ETR_NC_I_INST], 1, RLX); }
     if (kind) {
         fmt = etr_vkn_ncull_fmt_code(vkn_pso_vk_vertex_format(in->nvn_fmt));
         const uint32_t sw = fmt ? etr_vkn_ncull_stride_word(in->stride, in->vb.size, in->attr_offset, etr_vkn_ncull_fmt_bytes(fmt)) : 0;
-        if (!sw || !in->rows || (int)in->nrows != etr_vkn_ncull_vs_rows(kind, NULL)) { kind = 0; atomic_fetch_add_explicit(&c_ident[ETR_NC_I_FMT], 1, RLX); }
-        else if (!(p.vtx = dev_piece(in->vb.addr, in->vb.size, NULL))) { kind = 0; atomic_fetch_add_explicit(&c_ident[ETR_NC_I_VTX], 1, RLX); }
+        if (!fmt) { kind = 0; atomic_fetch_add_explicit(&c_ident[ETR_NC_I_FMT], 1, RLX); note_fmt(in->nvn_fmt); }
+        else if (!sw) { kind = 0; atomic_fetch_add_explicit(&c_ident[ETR_NC_I_STRIDE], 1, RLX); }
+        else if (!in->rows || (int)in->nrows != etr_vkn_ncull_vs_rows(kind, NULL)) { kind = 0; atomic_fetch_add_explicit(&c_ident[ETR_NC_I_ROWS], 1, RLX); }
+        else if (!(p.vtx = dev_piece_c(c, in->vb.addr, in->vb.size, NULL))) { kind = 0; atomic_fetch_add_explicit(&c_ident[ETR_NC_I_VTX], 1, RLX); }
         else { p.vtx += in->attr_offset; p.stride = sw; }
     }
-    if (kind) {
-        if (grow((void **)&c->k, &c->cap_k, c->nk + in->nrows * 4, sizeof(float))) { kind = 0; atomic_fetch_add_explicit(&c_ident[ETR_NC_I_FMT], 1, RLX); }
-        else { p.consts = (uint64_t)c->nk * 4; memcpy(c->k + c->nk, in->rows, (size_t)in->nrows * 16); c->nk += in->nrows * 4; p.flags |= (uint32_t)kind << 4 | fmt << 8; }
+    if (kind) {   // [3.15б finish 27.11] the constant block: the VS's affine leaves measured now + the epilogue's rows
+        const int nb = etr_vkn_ncull_block_rows(kind);
+        if (nb <= 0 || nb > 64 || grow((void **)&c->k, &c->cap_k, c->nk + (uint32_t)nb * 4, sizeof(float))) { kind = 0; atomic_fetch_add_explicit(&c_ident[ETR_NC_I_ROWS], 1, RLX); }
+        else if (etr_vkn_ncull_block(kind, in->rows, c->k + c->nk) != nb) { kind = 0; atomic_fetch_add_explicit(&c_ident[ETR_NC_I_AFFINE], 1, RLX); }
+        else { p.consts = (uint64_t)c->nk * 4; c->nk += (uint32_t)nb * 4; p.flags |= (uint32_t)etr_vkn_ncull_vs_ek(kind) << 4 | fmt << 8 | (uint32_t)nb << 16; }
     }
     if (!kind) p.vtx = 0, p.stride = 0;
+    else atomic_fetch_add_explicit(&c_tested, 1, RLX);
     // mode 2: a sampled packet's inputs as the CPU sees them now
     if (g_mode == 2 && kind && (c->vtick++ % (uint64_t)g_every) == 0 && tris <= 65536 && !grow((void **)&c->v, &c->cap_v, c->nv + 1, sizeof(vpk))) {
         vpk *v = &c->v[c->nv]; memset(v, 0, sizeof *v);
@@ -478,7 +518,7 @@ void etr_vkn_ncull_flush(int ctx, VkCommandBuffer cb, int why) {
     const int st = g_stats_on || g_mode == 2;
     for (uint32_t at = 0; at < c->nwg; at += WG_MAX) {
         const uint32_t n = c->nwg - at < WG_MAX ? c->nwg - at : WG_MAX;
-        const etr_vkn_ncull_push pu = {pd, wd + (uint64_t)at * 8, st ? g_stats_dev : 0, 7u, 0};
+        const etr_vkn_ncull_push pu = {pd, wd + (uint64_t)at * 8, st ? g_stats_dev : 0, (uint32_t)g_tests, 0};
         vkCmdPushConstants(cb, g_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pu, &pu);
         vkCmdDispatch(cb, n, 1, 1); atomic_fetch_add_explicit(&c_disp, 1, RLX);
     }
@@ -553,13 +593,44 @@ static void verify_part(part *pt) {
 }
 
 // ---- census
+static uint64_t ident_sum(void) { uint64_t n = 0; for (int i = 0; i < ETR_NC_I_N; i++) n += atomic_load(&c_ident[i]); return n; }
+// [3.15б finish] the vertex shaders the kernel does not know, by packets (the first 32 keys seen; the census names the top ones)
+enum { NVSK = 32 };
+static _Atomic uint64_t g_vsk_key[NVSK], g_vsk_n[NVSK];
+static void vsk_count(uint64_t key) {
+    for (int i = 0; i < NVSK; i++) {
+        uint64_t k = atomic_load_explicit(&g_vsk_key[i], RLX);
+        if (k == key) { atomic_fetch_add_explicit(&g_vsk_n[i], 1, RLX); return; }
+        if (!k) {
+            uint64_t z = 0;
+            if (atomic_compare_exchange_strong(&g_vsk_key[i], &z, key) || z == key) { atomic_fetch_add_explicit(&g_vsk_n[i], 1, RLX); return; }
+        }
+    }
+}
+static void census_ident(double f) {
+    static uint64_t l_n[NVSK], l_i[ETR_NC_I_N], l_t;
+    uint64_t di[ETR_NC_I_N]; for (int i = 0; i < ETR_NC_I_N; i++) { const uint64_t v = atomic_load(&c_ident[i]); di[i] = v - l_i[i]; l_i[i] = v; }
+    const uint64_t t = atomic_load(&c_tested), dt = t - l_t; l_t = t;
+    char top[512]; int o = 0; top[0] = 0;
+    uint64_t dn[NVSK]; for (int i = 0; i < NVSK; i++) { const uint64_t v = atomic_load(&g_vsk_n[i]); dn[i] = v - l_n[i]; l_n[i] = v; }
+    for (int r = 0; r < 6; r++) {
+        int b = -1; for (int i = 0; i < NVSK; i++) if (dn[i] && (b < 0 || dn[i] > dn[b])) b = i;
+        if (b < 0) break;
+        o += snprintf(top + o, sizeof top - (size_t)o, "%s%016llx %.1f", r ? ", " : "", (unsigned long long)atomic_load(&g_vsk_key[b]), (double)dn[b] / f); dn[b] = 0;
+        if (o >= (int)sizeof top) break;
+    }
+    LOG("[vkn] ncull kinds/10s [3.15б finish]: a frame: tested packets %.1f, identity %.1f by reason: VS not decompiled %.1f, position format %.1f, stride / offset %.1f, "
+        "rows %.1f, probes disagree %.1f, instanced %.1f, vertex buffer %.1f; the VS not decompiled, packets a frame: %s; decompiled kinds %d (epilogues of the kernel: 3)",
+        (double)dt / f, (double)(di[0] + di[1] + di[2] + di[3] + di[4] + di[5] + di[6]) / f, (double)di[ETR_NC_I_VS] / f, (double)di[ETR_NC_I_FMT] / f, (double)di[ETR_NC_I_STRIDE] / f,
+        (double)di[ETR_NC_I_ROWS] / f, (double)di[ETR_NC_I_AFFINE] / f, (double)di[ETR_NC_I_INST] / f, (double)di[ETR_NC_I_VTX] / f, top[0] ? top : "none", etr_vkn_ncull_vs_kinds());
+}
 void etr_vkn_ncull_census(void) {
     if (!g_inst || !g_mode) return;
     static uint64_t l_pres, l[16];
     const uint64_t pres = etr_vkn_frame_presents ? etr_vkn_frame_presents() : 0, fr = pres > l_pres ? pres - l_pres : 0; l_pres = pres;
     const double f = fr ? (double)fr : 1.0;
     uint64_t v[16] = {atomic_load(&c_noted), atomic_load(&c_tris), atomic_load(&c_disp), atomic_load(&c_wg), atomic_load(&c_flush[0]), atomic_load(&c_flush[1]), atomic_load(&c_flush[2]),
-                      atomic_load(&c_note_ns), atomic_load(&c_flush_ns), atomic_load(&c_ident[0]) + atomic_load(&c_ident[1]) + atomic_load(&c_ident[2]) + atomic_load(&c_ident[3]),
+                      atomic_load(&c_note_ns), atomic_load(&c_flush_ns), ident_sum(),
                       atomic_load(&c_lost[0]) + atomic_load(&c_lost[1]) + atomic_load(&c_lost[2]) + atomic_load(&c_lost[3]), atomic_load(&c_idx_copy), atomic_load(&c_rec_nz), atomic_load(&c_skip0), 0, 0};
     uint64_t d[16]; for (int i = 0; i < 14; i++) { d[i] = v[i] - l[i]; l[i] = v[i]; }
     uint32_t s[5] = {0}, ds[5] = {0};
@@ -579,6 +650,7 @@ void etr_vkn_ncull_census(void) {
         (unsigned long long)atomic_load(&c_lost[2]), (unsigned long long)atomic_load(&c_lost[3]), (double)d[11] / f, (double)d[12] / f, (double)d[13] / f,
         d[0] ? (double)d[7] / (double)d[0] : 0.0, (d[4] + d[5] + d[6]) ? (double)d[8] / 1e3 / (double)(d[4] + d[5] + d[6]) : 0.0, (double)(d[7] + d[8]) / 1e6 / f,
         (unsigned long long)atomic_load(&c_parts), (unsigned long long)atomic_load(&c_chunks), (unsigned long long)atomic_load(&c_chunk_fail));
+    census_ident(f);
     if (g_mode == 2) {
         const uint64_t mis = atomic_load(&c_v_mis), cov = atomic_load(&c_v_cover), fru = atomic_load(&c_v_frust);
         LOG("%s[vkn] ncull verify/10s [3.15б]: since start packets %llu (%llu triangles, 1 in %d), kernel vs reference %llu differing (+ %llu on a threshold), culled as small but "
@@ -591,7 +663,7 @@ uint64_t etr_vkn_ncull_stat(const char *nm) {
     static const struct { const char *n; _Atomic uint64_t *c; } t[] = {
         {"noted", &c_noted}, {"tris", &c_tris}, {"disp", &c_disp}, {"wg", &c_wg}, {"flush_pass", &c_flush[ETR_NC_W_PASS]}, {"flush_ind", &c_flush[ETR_NC_W_INDIRECT]},
         {"flush_end", &c_flush[ETR_NC_W_END]}, {"id_vs", &c_ident[ETR_NC_I_VS]}, {"id_fmt", &c_ident[ETR_NC_I_FMT]}, {"id_inst", &c_ident[ETR_NC_I_INST]},
-        {"id_vtx", &c_ident[ETR_NC_I_VTX]}, {"lost_rec", &c_lost[ETR_NC_L_REC]}, {"lost_s1", &c_lost[ETR_NC_L_S1]}, {"lost_room", &c_lost[ETR_NC_L_ROOM]},
+        {"id_vtx", &c_ident[ETR_NC_I_VTX]}, {"id_stride", &c_ident[ETR_NC_I_STRIDE]}, {"id_rows", &c_ident[ETR_NC_I_ROWS]}, {"id_affine", &c_ident[ETR_NC_I_AFFINE]}, {"tested", &c_tested}, {"pc_hit", &c_pc_hit}, {"lost_rec", &c_lost[ETR_NC_L_REC]}, {"lost_s1", &c_lost[ETR_NC_L_S1]}, {"lost_room", &c_lost[ETR_NC_L_ROOM]},
         {"idx_copy", &c_idx_copy}, {"skip0", &c_skip0}, {"rec_nz", &c_rec_nz}, {"v_pk", &c_v_pk}, {"v_mis", &c_v_mis}, {"v_cover", &c_v_cover}};
     for (unsigned i = 0; i < sizeof t / sizeof *t; i++) if (!strcmp(t[i].n, nm)) return atomic_load(t[i].c);
     return 0;
@@ -602,6 +674,7 @@ void etr_vkn_ncull_test_reset(int mode, int writer) {
     c_noted = c_tris = c_disp = c_wg = c_skip0 = c_rec_nz = c_rec_odd = c_idx_copy = c_idx_copy_b = 0;
     c_v_pk = c_v_tris = c_v_mis = c_v_edge = c_v_cover = c_v_frust = c_v_skip = 0;
     for (int i = 0; i < ETR_NC_I_N; i++) c_ident[i] = 0;
+    c_tested = 0;
     for (int i = 0; i < ETR_NC_L_N; i++) c_lost[i] = c_lost_told[i] = 0;
     for (int i = 0; i < ETR_NC_W_N; i++) c_flush[i] = 0;
 }
