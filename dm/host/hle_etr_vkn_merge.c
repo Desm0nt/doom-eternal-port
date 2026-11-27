@@ -12,6 +12,7 @@
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_merge.h"
 #include "hle_etr_vkn_ctx.h"   // [P3]
+#pragma weak etr_ctx_name   // (hle_etr_vkn_parrec.c; this module's own test links it alone)
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -417,7 +418,7 @@ void etr_vkn_merge_census(void) {
         for (int k = 0; k < ETR_MRG_K_N && ka < (int)sizeof kw - 60; k++) { if (kb[k]) ka += snprintf(kw + ka, sizeof kw - (size_t)ka, "%s%s %.1f", ka ? ", " : "", k_skip[k], (double)kb[k] / fr); }
         LOG("[vkn] merge/10s [3.6б] %s: draws offered %.1f a frame, in runs of 2+ %.1f (%.1f runs, %.2f draws a run, longest %llu) -> draw commands %.1f instead of %.1f (-%.1f %%); "
             "why a draw ended a run / was not held: %s; finer [3.6б-2]: %s; not offered (a frame): %s",
-            c < ETR_CTX_GAME ? k_ctx[c] : etr_ctx_name(c), (double)x[S_OFFERED] / fr, (double)x[S_RUN_DRAWS] / fr, (double)x[S_RUNS] / fr, x[S_RUNS] ? (double)x[S_RUN_DRAWS] / (double)x[S_RUNS] : 0.0, (unsigned long long)atomic_load(&g_cs[c][S_LONGEST]),
+            c < ETR_CTX_GAME ? k_ctx[c] : etr_ctx_name ? etr_ctx_name(c) : "chunk", (double)x[S_OFFERED] / fr, (double)x[S_RUN_DRAWS] / fr, (double)x[S_RUNS] / fr, x[S_RUNS] ? (double)x[S_RUN_DRAWS] / (double)x[S_RUNS] : 0.0, (unsigned long long)atomic_load(&g_cs[c][S_LONGEST]),
             cmds / fr, (double)x[S_OFFERED] / fr, x[S_OFFERED] ? 100.0 * (D - cmds) / D : 0.0, nw ? why : "-", ns ? sw : "-", nk ? kw : "-");
     }
 }

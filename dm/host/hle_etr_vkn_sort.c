@@ -12,6 +12,7 @@
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_sort.h"
 #include "hle_etr_vkn_ctx.h"   // [P3]
+#pragma weak etr_ctx_name   // (hle_etr_vkn_parrec.c; this module's own test links it alone)
 #include "hle_etr_vkn_merge.h"   // [3.6б-2] a sorted list's packets go through the merge's runs (equal pipelines are neighbours now)
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
@@ -282,7 +283,7 @@ void etr_vkn_sort_census(void) {
             "sizes <64 / <256 / <1K / <4K / <16K / more: %.0f / %.0f / %.0f / %.0f / %.0f / %.0f %%; changes from the previous draw: pipeline %.1f %%, set %.1f %%, dynamic offsets %.1f %%, "
             "vertex buffers %.1f %%, index buffer %.1f %% (its offset %.1f %%); equal but the index range %.1f %%, equal but the dynamic offsets and the range %.1f %%; "
             "order-free (sort classes min / max / equal) %.1f / %.1f / %.1f %%, taken by the sort %.1f %%; distinct pipelines a recording %.1f (= binds if sorted)",
-            i < ETR_CTX_GAME ? k_ctx[i] : etr_ctx_name(i), D / fr, (double)x[N_WRITER] / fr, (double)x[N_OWNFS] / fr, (double)x[N_PLAIN] / fr, (double)x[N_INDIRECT] / fr, (double)x[N_INDICES] / fr / 1e6,
+            i < ETR_CTX_GAME ? k_ctx[i] : etr_ctx_name ? etr_ctx_name(i) : "chunk", D / fr, (double)x[N_WRITER] / fr, (double)x[N_OWNFS] / fr, (double)x[N_PLAIN] / fr, (double)x[N_INDIRECT] / fr, (double)x[N_INDICES] / fr / 1e6,
             x[N_DRAWS] > x[N_INDIRECT] ? (double)x[N_INDICES] / (double)(x[N_DRAWS] - x[N_INDIRECT]) : 0.0,
             100.0 * (double)x[N_H0] / D, 100.0 * (double)x[N_H0 + 1] / D, 100.0 * (double)x[N_H0 + 2] / D, 100.0 * (double)x[N_H0 + 3] / D, 100.0 * (double)x[N_H0 + 4] / D, 100.0 * (double)x[N_H5] / D,
             100.0 * (double)x[N_CH_PIPE] / D, 100.0 * (double)x[N_CH_SET] / D, 100.0 * (double)x[N_CH_DYN] / D, 100.0 * (double)x[N_CH_VB] / D, 100.0 * (double)x[N_CH_IB] / D,
