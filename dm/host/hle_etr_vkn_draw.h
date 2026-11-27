@@ -23,6 +23,14 @@ enum {
 int etr_vkn_draw_cost(void);
 int etr_vkn_drawfast(void);   // [3.14 26.11] DM_VK_NATIVE_DRAWFAST as installed: 1 the set by content + lookup caches (default), 0 as before, 2 verify
 
+// [2.1 27.11] hle_etr_vkn_wrap.c (the C twins of the engine's draw wrappers): ONE call for the draw's NVN sequence - UpdateUniformBuffer
+// (has_ubo), BindVertexBuffers(cb, 0, nvb, vb) (has_vb) and DrawElements / DrawElementsIndirect (ind) - with one recorder lookup; the
+// same effects as n_update_ubo + n_bind_vbufs + n_draw_elements(_ind) in this order (a command buffer of no context: those three).
+typedef struct { uint64_t ubo_buf, ubo_size; int64_t ubo_off; uint64_t ubo_n; const void *ubo_data; int has_ubo;
+                 int has_vb, nvb; const void *vb;   // NVNbufferRange[nvb]
+                 int ind, prim, itype, count; uint64_t ib, ind_addr; } etr_vkn_wdraw;
+void etr_vkn_draw_wrapped(void *nvn_cb, const etr_vkn_wdraw *d);
+
 // ---- host-test doors ----
 void *etr_vkn_draw_native_fn(const char *name);     // the native function of an entry (NULL = not this package's)
 uint64_t etr_vkn_draw_stat(const char *name);       // a counter by name (0 = unknown)
