@@ -204,7 +204,7 @@ static void run_on(void) {
     CHECK(((uint8_t (*)(void *, int, const NVNshaderData *))i_pset)(NULL, 2, sd));
     CHECK(((uint8_t (*)(void *, int, const NVNshaderData *))i_pset)(NULL, 2, sd));   // the same keys: queued once
     etr_vkn_create_drain();
-    vkn_heap_stats_get(&s); CHECK(s.modules_live == 1);
+    vkn_heap_stats_get(&s); CHECK(s.modules_live == 0);   // [1.3 27.11] DM_VK_NATIVE_SPV_KEEP=0 (default): the key's facts only, no module here
     // GPU waits
     etr_vkn_tex_set_test_ra(0x7777); ((int (*)(const void *, uint64_t))i_swait)(NULL, 0); ((int (*)(const void *, uint64_t))i_swait)(NULL, 0);
     CHECK(g_sw == 2);
@@ -299,7 +299,7 @@ int main(void) {
     HAS(RED "[vkn] texsig: UNCOVERED write: texture #15 (format 0x25, 256x256x1, 1 levels, 256.0 KB");
     HAS("writer pc main+0x6666");
     HAS("[vkn] samplers: made 3 (Vulkan samplers 3, refused 0; mirror-clamp substituted 0, non-standard border 1, min/max reduction ignored 0, anisotropic 3); sampler heap 16 entries, highest number 41, registrations 3 (unknown object 0, out of the heap 1");
-    HAS("shader keys 2 (queue lost 0): modules 1 (live 1");
+    HAS("shader keys 2 (queue lost 0): modules 0 (live 0"); HAS("key only (SPV_KEEP=0) 1, read only (cap) 0");   // [1.3 27.11]
     HAS("missing bundle 1, bad bundle 0");
     HAS("[vkn] GPU waits (nvnSyncWait) by call site: main+0x7777 2 calls");
     HAS("page-watch events 6 (lost 1), in texture storage 4 (virtual-pool textures 0), in no texture 2; textures written 4");

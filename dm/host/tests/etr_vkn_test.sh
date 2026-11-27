@@ -17,7 +17,7 @@ cp "$WT"/dm/gfx/vulkan/engine/xbg_shader_key.c "$WT"/dm/gfx/vulkan/engine/xbg_pi
 mkdir -p $B/src/dm/gfx/tex $B/src/dm/third_party; cp "$WT"/dm/gfx/tex/nvn_deswizzle.[ch] "$WT"/dm/gfx/tex/nvn_bcdec.[ch] $B/src/dm/gfx/tex/; cp -r "$WT/dm/third_party/bcdec" $B/src/dm/third_party/   # [2.12]
 cp "$WT"/dm/gfx/vulkan/engine/xbg_deswizzle_spv.h "$WT"/dm/gfx/vulkan/engine/xbg_deswizzle_math.h $B/src/dm/gfx/vulkan/engine/   # [2.12] the GPU de-swizzle shader
 cd $B/src
-COMMON="dm/host/hle_etr_vkn.c dm/host/hle_etr_vkn_stack.c dm/host/hle_etr_vkn_cmd.c dm/host/hle_etr_vkn_pool.c dm/host/hle_etr_vkn_tex.c dm/host/hle_etr_vkn_create.c dm/host/hle_etr_vkn_frame.c dm/host/hle_etr_vkn_pass.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_mt.c dm/gfx/vkn/vkn_mtf.c dm/gfx/vkn/vkn_rpass.c dm/gfx/vkn/vkn_pool.c dm/gfx/vkn/vkn_heap.c dm/gfx/nvn/nvn_tex.c dm/gfx/vulkan/engine/xbg_shader_key.c dm/host/hle_etr_vkn_state.c dm/gfx/vkn/vkn_pso.c"   # [2.2] _state.c, vkn_pso.c
+COMMON="dm/host/hle_etr_vkn.c dm/host/hle_etr_vkn_stack.c dm/host/hle_etr_vkn_cmd.c dm/host/hle_etr_vkn_pool.c dm/host/hle_etr_vkn_tex.c dm/host/hle_etr_vkn_create.c dm/host/hle_etr_vkn_frame.c dm/host/hle_etr_vkn_pass.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_mt.c dm/gfx/vkn/vkn_mtf.c dm/gfx/vkn/vkn_rpass.c dm/gfx/vkn/vkn_pool.c dm/gfx/vkn/vkn_heap.c dm/gfx/nvn/nvn_tex.c dm/gfx/vulkan/engine/xbg_shader_key.c dm/host/hle_etr_vkn_state.c dm/gfx/vkn/vkn_pso.c dm/gfx/vkn/vkn_smod.c"   # [2.2] _state.c, vkn_pso.c; [1.3 27.11] vkn_smod.c
 D="-std=gnu11 -D_GNU_SOURCE -DDM_GAME_DOOM=1 -DDM_GAME_ETERNAL=1 -DDM_VKN_CORE=1 -g -O1 -Wall -Wextra -Wno-unused-parameter -I$B/inc -Idm/android/compat/include -Idm/host -Idm/gfx/nvn/include"
 COMMON="$COMMON dm/host/hle_etr_vkn_rec_ops.c dm/host/hle_etr_vkn_comp.c dm/gfx/vkn/vkn_sync.c"   # [2.5] hle_etr_vkn.c calls package 2.5
 COMMON="$COMMON dm/host/hle_etr_vkn_prof.c dm/gfx/vkn/vkn_mprof.c dm/gfx/vkn/vkn_mprof_dump.c dm/gfx/vkn/vkn_pool_st.c"   # [2.8 / 2.10 / 2.11] the profiler, the dump, the second-buffer pool test
@@ -99,6 +99,17 @@ for v in plain asan tsan; do
     ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^first launch" $B/out_${t}_$v.txt
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|missing|runtime error|ERROR|ThreadSanitizer|first:|second:|v1:|v2:" $B/out_${t}_$v.txt | head -30; }
+done
+# [1.3 27.11] etr_vkn_spvkeep_test.c: SPIR-V not kept after the build (DM_VK_NATIVE_SPV_KEEP 1 / 0 / 0 with budget 0 / 2, the draw test's
+# cases at budget 0, the warm-up's second launch making its modules again on its threads) on the draw test's stack. Plain, ASan and TSan.
+t=etr_vkn_spvkeep_test
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $COMMON -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^pipelines " $B/out_${t}_$v.txt
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|missing|runtime error|ERROR|ThreadSanitizer|k1:|k0:|k2:|wfirst:|wsecond:" $B/out_${t}_$v.txt | head -30; }
 done
 # [3.2 26.11] etr_vkn_shlib_unit_test.c: hle_etr_vkn_shlib.c alone (checks, cache, eviction, spv-override, off modes, 4 threads). The
 # comparison against the translator's loader over the whole pack is dm/host/tests/etr_vkn_shlib_test.sh (needs the pack; minutes).

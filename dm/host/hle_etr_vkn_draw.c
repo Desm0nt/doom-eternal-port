@@ -101,6 +101,7 @@
 #include "../gfx/vkn/vkn_heap.h"
 #include "../gfx/vkn/vkn_pool.h"
 #include "../gfx/vkn/vkn_pso.h"
+#include "../gfx/vkn/vkn_smod.h"   // [1.3 27.11] the shader-module store: a program's modules as tokens, made again from the pack (weak)
 #include "../gfx/vkn/vkn_mprof.h"
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_rec.h"
@@ -381,6 +382,10 @@ static gprog *gprog_of(const void *prog) {
     }
     return NULL;
 }
+// [1.3 27.11] 1 on the worker while it makes a program's modules again for the module store (gregen below): gbuild runs on a scratch
+// copy of the program and leaves out what only the first build makes or counts (the c1 blocks, the census counters, the culling-stage
+// verdict: t_regen_gs is the first build's)
+static __thread int t_regen, t_gworker, t_regen_gs;
 static int gfail(gprog *g, int why) { g->why = (uint8_t)why; atomic_fetch_add_explicit(&c_gwhy[why], 1, RLX); return -1; }
 
 // The descriptor-set decorations of a module (see hle_etr_vkn_draw.h).
@@ -613,7 +618,7 @@ static void mrg_build(gprog *g, uint32_t *vw, size_t vn, uint32_t *fw, size_t fn
         if (why) continue;
         if (etr_vkn_mrg_rewrite(&vw, &vn, &pv, &r) != 1) { why = ETR_MRG_P_SPV; continue; }
         if (fw && (frc = etr_vkn_mrg_rewrite(&fw, &fn, &pf, &rf)) < 0) { why = ETR_MRG_P_SPV; continue; }
-        etr_vkn_merge_note_feat(ut ? (int)ntx : 0, uc, t);
+        if (!t_regen) etr_vkn_merge_note_feat(ut ? (int)ntx : 0, uc, t);   // [1.3 27.11]
         break;
     }
     free(vw0); free(fw0);
@@ -640,7 +645,7 @@ static void mrg_build(gprog *g, uint32_t *vw, size_t vn, uint32_t *fw, size_t fn
     mp.ok = 1; mp.why = 0; g->mrg = mp; why = ETR_MRG_P_OK;
 out:
     if (why) g->mrg.why = (uint8_t)why;
-    if (etr_vkn_merge_mode()) etr_vkn_merge_note_prog(why);
+    if (etr_vkn_merge_mode() && !t_regen) etr_vkn_merge_note_prog(why);   // [1.3 27.11] (a regen is not counted again)
     free(vw); free(fw);
 }
 static int gbuild(gprog *g) {
@@ -690,7 +695,7 @@ static int gbuild(gprog *g) {
         }
         if (!rc && st == 0)
             for (uint32_t q = 0; q < h.input_count; q++) { uint32_t loc; memcpy(&loc, bytes + sizeof h + 32ull * h.binding_count + 4ull * q, 4); if (loc < 16) g->vs_inputs |= (uint16_t)(1u << loc); }
-        if (!rc && h.c1_bytes) {
+        if (!rc && h.c1_bytes && !t_regen) {   // [1.3 27.11] (a regen: the program has its blocks)
             const uint32_t room = (h.c1_bytes + 255) & ~255u;
             if (vkn_block_alloc(VKN_ARENA_STATIC, room, 256, &g->c1[st])) rc = gfail(g, GW_MODULE);
             else { memset(g->c1[st].cpu, 0, room); memcpy(g->c1[st].cpu, bytes + sizeof h + 32ull * h.binding_count + 4ull * h.input_count, h.c1_bytes); }
@@ -700,7 +705,7 @@ static int gbuild(gprog *g) {
         for (int q = 0; !rc && q < nfit[st]; q++) {   // [2.13] before the set rewrite: the decorations are still the bundle's (set 0, its binding)
             const int f = etr_vkn_spv_fit_array(&words[st], &nw[st], fitb[st][q], fitc[st][q]);
             if (f < 0) { g->bad_key = g->key[k]; rc = gfail(g, GW_POOLS); }
-            else if (f) atomic_fetch_add_explicit(&c_fit, 1, RLX);
+            else if (f && !t_regen) atomic_fetch_add_explicit(&c_fit, 1, RLX);
         }
         if (!rc && nfit[st]) g->fitted = 1;
         free(bytes);
@@ -714,7 +719,7 @@ static int gbuild(gprog *g) {
         if (etr_vkn_draw_spv_sets(words[st], nw[st], pbind[st], pset[st], npool[st], g->heaps ? 2 : 0) < 0) { rc = gfail(g, GW_SPV); break; }
         if (etr_vkn_spv_graphics) {
             uint32_t *o = NULL, a = 0; const size_t k = etr_vkn_spv_graphics(words[st], nw[st], (uint32_t)st, &a, &o);
-            if (k && o) { free(words[st]); words[st] = o; nw[st] = k; g->applied |= a; atomic_fetch_add_explicit(&c_spv_rw, 1, RLX); }
+            if (k && o) { free(words[st]); words[st] = o; nw[st] = k; g->applied |= a; if (!t_regen) atomic_fetch_add_explicit(&c_spv_rw, 1, RLX); }
         }
         pc16_stage(g, st, &words[st], &nw[st]);   // [3.7] block 8 -> push constants (after the chain: its final form)
         g->mod[st] = vkn_module_create(words[st], nw[st]); g->spv_words += (uint32_t)nw[st];   // [3.3]
@@ -727,13 +732,14 @@ static int gbuild(gprog *g) {
             for (int k = 0; k < g->nb && nu < NBG; k++) if (g->bst[k] == 3 && g->b[k].source == S_UNIFORM) us[nu++] = g->b[k].slot;
             g->nc_wslot = (uint8_t)etr_vkn_ncull_word_slot(us, nu);
         }
-        if (etr_vkn_tricull_program(cw, nw, g->skey[3]) == ETR_TC_DROP) {
+        if (t_regen ? t_regen_gs : etr_vkn_tricull_program(cw, nw, g->skey[3]) == ETR_TC_DROP) {   // [1.3 27.11] (a regen: the first verdict)
             g->gs_mod = g->mod[3]; g->mod[3] = VK_NULL_HANDLE;
             // at =1 the stage never comes back: its bindings (the records s0, the compacted indices s1, its blocks) leave the set layout too -
             // nothing to resolve for them at each pre-pass draw; =2 keeps them for its frames with the stage
             if (etr_vkn_tricull_mode() == 1) {
                 int o = 0; for (int k = 0; k < g->nb; k++) if (g->bst[k] != 3) { g->b[o] = g->b[k]; g->bst[o] = g->bst[k]; o++; }
-                etr_vkn_tricull_note_bindings(g->nb - o); g->nb = (uint16_t)o;
+                if (!t_regen) etr_vkn_tricull_note_bindings(g->nb - o);
+                g->nb = (uint16_t)o;
             }
         }
     }
@@ -793,6 +799,74 @@ static void greset(gprog *g) {
     memset(g->dyn, 0, sizeof g->dyn); memset(g->skey, 0, sizeof g->skey);
     g->spv_words = 0;   // [3.3]
 }
+// [1.3 27.11] DM_VK_NATIVE_SPV_KEEP=0 (default): a ready program's modules (its stages, the dropped culling stage, the merged VS / FS)
+// become tokens of the module store (vkn_smod.h). The store holds the real modules in its budget (DM_VK_NATIVE_SPV_MB, least recently
+// used out) and, when a pipeline build needs a dropped one, asks gregen: the worker builds the program again on a scratch copy (the
+// same bundles from the pack, the same chain) and hands each module to its token; the store checks the words' hash against the first
+// build. Everything else keeps using g->mod[] / gs_mod / mrg as before (a token is the module's identity). =1: nothing of this.
+enum { GSLOTS = 8 };
+static void gslots(gprog *g, VkShaderModule *sl[GSLOTS]) {
+    for (int i = 0; i < 5; i++) sl[i] = &g->mod[i];
+    sl[5] = &g->gs_mod; sl[6] = &g->mrg.vs; sl[7] = &g->mrg.fs;
+}
+static _Atomic uint64_t c_rg_n, c_rg_fail, c_rg_odd;
+static int gregen(void *ctx);
+static void gadopt(gprog *g) {
+    if (!vkn_smod_adopt || !vkn_smod_keep || vkn_smod_keep() == 1) return;
+    VkShaderModule *sl[GSLOTS], from[GSLOTS], to[GSLOTS]; int n = 0;
+    gslots(g, sl);
+    for (int i = 0; i < GSLOTS; i++) {
+        const VkShaderModule m = *sl[i]; if (!m) continue;
+        int k = 0; while (k < n && from[k] != m) k++;   // (the merged FS may be the program's own FS module: one token)
+        if (k == n) { from[n] = m; to[n] = vkn_smod_adopt(m, gregen, g); n++; }
+        if (to[k]) *sl[i] = to[k];
+    }
+}
+static int gregen_now(gprog *g) {   // the worker thread
+    const vkn_dev *d = vkn_device();
+    gprog *s = calloc(1, sizeof *s);
+    if (!s || !d) { free(s); return -1; }
+    s->prog = g->prog; memcpy(s->key, g->key, sizeof s->key); s->nkeys = g->nkeys;
+    t_regen = 1; t_regen_gs = g->gs_mod != VK_NULL_HANDLE; const int r = gbuild(s); t_regen = 0;
+    int rc = r ? -2 : 0;
+    VkShaderModule *ls[GSLOTS], *ss[GSLOTS], given[GSLOTS], tok[GSLOTS], handed[GSLOTS]; int ng = 0, nh = 0;
+    gslots(g, ls); gslots(s, ss);
+    // slot by slot: a slot both builds have goes to its token; one the regen lacks stays without its module (counted: "another shape";
+    // a build that needs it fails, the others go on - e.g. a switch changed since the first build)
+    for (int i = 0; i < GSLOTS && !r; i++) {
+        const VkShaderModule t = *ls[i], m = *ss[i];
+        if (!t && !m) continue;
+        if (!t || !m) { if (t) rc = -3; continue; }
+        int k = 0; while (k < ng && tok[k] != t) k++;
+        if (k < ng) { if (given[k] != m) rc = -3; continue; }              // (one token twice: the same module twice - the merged FS)
+        int dup = 0; for (int q = 0; q < ng; q++) dup |= given[q] == m;    // (one module for two tokens)
+        if (dup) { rc = -3; continue; }
+        tok[ng] = t; given[ng] = m; ng++;
+        if (vkn_smod_is_token && vkn_smod_is_token(t)) { (void)vkn_smod_refill(t, m); handed[nh++] = m; }   // (refill takes m in every case)
+    }
+    if (rc == -3) atomic_fetch_add_explicit(&c_rg_odd, 1, RLX);
+    for (int i = 0; i < GSLOTS; i++) for (int q = 0; q < nh; q++) if (*ss[i] == handed[q]) *ss[i] = VK_NULL_HANDLE;   // the tokens' now
+    if (s->mrg.fs && s->mrg.fs == s->mod[4]) s->mrg.fs = VK_NULL_HANDLE;   // (the rest goes with the scratch: greset)
+    greset(s);
+    if (s->pl_c) vkDestroyPipelineLayout(d->dev, s->pl_c, NULL);   // [3.6б-2] the merged pipelines' layout (the predicate set: shared, not the scratch's)
+    if (s->pl) vkDestroyPipelineLayout(d->dev, s->pl, NULL);
+    if (s->dsl) vkDestroyDescriptorSetLayout(d->dev, s->dsl, NULL);
+    free(s);
+    atomic_fetch_add_explicit(r ? &c_rg_fail : &c_rg_n, 1, RLX);
+    return r ? rc : 0;   // (another shape: what matched is handed; the store fails only a build that needs a missing one)
+}
+typedef struct rgq { gprog *g; int done, rc; struct rgq *next; } rgq;
+static rgq *g_rgq;   // under g_mu: regens asked of the worker (before its queue)
+static int gregen(void *ctx) {   // a pipeline builder's thread (a draw, the warm-up)
+    gprog *g = (gprog *)ctx;
+    if (t_gworker) return gregen_now(g);
+    rgq q = {g, 0, 0, NULL};
+    pthread_mutex_lock(&g_mu);
+    q.next = g_rgq; g_rgq = &q; pthread_cond_broadcast(&g_cv);
+    while (!q.done) pthread_cond_wait(&g_done_cv, &g_mu);
+    pthread_mutex_unlock(&g_mu);
+    return q.rc;
+}
 static int heaps_exist(void) { return etr_vkn_tex_heap_any && etr_vkn_samp_heap_any && etr_vkn_tex_heap_any() && etr_vkn_samp_heap_any(); }
 void etr_vkn_warm_prog_ready(const void *gprog) __attribute__((weak));   // [3.3 26.11] hle_etr_vkn_warm.c (a link without it: no warm-up)
 static void gwork(gprog *g) {
@@ -815,14 +889,23 @@ static void gwork(gprog *g) {
         }
     }
     atomic_fetch_add_explicit(&c_build_ns, vkn_now_ns() - t0, RLX);
+    if (st == GP_READY) gadopt(g);   // [1.3 27.11] (before the warm-up and the draws see its modules)
     if (st == GP_READY && etr_vkn_warm_prog_ready) etr_vkn_warm_prog_ready(g);   // [3.3 26.11] before the publish: no draw builds a pipeline of it earlier
     atomic_store_explicit(&g->state, st, memory_order_release);
 }
 static void *gworker(void *arg) {
     (void)arg;
+    t_gworker = 1;   // [1.3 27.11]
     for (;;) {
         pthread_mutex_lock(&g_mu);
-        while (g_qt == g_qh) { g_busy = 0; pthread_cond_broadcast(&g_done_cv); pthread_cond_wait(&g_cv, &g_mu); }
+        while (g_qt == g_qh && !g_rgq) { g_busy = 0; pthread_cond_broadcast(&g_done_cv); pthread_cond_wait(&g_cv, &g_mu); }
+        if (g_rgq) {   // [1.3 27.11] a regen first: a pipeline build waits for it
+            rgq *q = g_rgq; g_rgq = q->next;
+            pthread_mutex_unlock(&g_mu);
+            const int rc = gregen_now(q->g);
+            pthread_mutex_lock(&g_mu); q->rc = rc; q->done = 1; pthread_cond_broadcast(&g_done_cv); pthread_mutex_unlock(&g_mu);
+            continue;
+        }
         gprog *g = g_q[g_qt++ % Q_N]; g_busy = 1;
         pthread_mutex_unlock(&g_mu);
         gwork(g);
@@ -2523,6 +2606,7 @@ uint64_t etr_vkn_draw_stat(const char *n) {
         {"unaligned", &c_unaligned}, {"drv0", &c_drv0}, {"wait", &c_wait}, {"depth_bounds", &c_depth_bounds}, {"state_obj", &c_state_obj}, {"vtx_state", &c_vtx_state},
         {"dyn_calls", &c_dyn_calls}, {"vp_default", &c_vp_default}, {"sc_clamped", &c_sc_clamped}, {"old_calls", &c_old_calls}, {"progs", &c_progs}, {"ready", &c_ready},
         {"notgfx", &c_notgfx}, {"gfailed", &c_gfailed}, {"spv_rw", &c_spv_rw}, {"ring_chunks", &c_ring_chunks}, {"restart_index", &c_restart_index},
+        {"rg_n", &c_rg_n}, {"rg_fail", &c_rg_fail}, {"rg_odd", &c_rg_odd},   // [1.3 27.11]
         {"drop_noprog", &c_drop[DR_NOPROG]}, {"drop_failed", &c_drop[DR_FAILED]}, {"drop_pending", &c_drop[DR_PENDING]}, {"drop_index", &c_drop[DR_INDEX]},
         {"drop_indirect", &c_drop[DR_INDIRECT]}, {"drop_set", &c_drop[DR_SET]}, {"drop_pass", &c_drop[DR_PASS]}, {"drop_pipe", &c_drop[DR_PIPE]}, {"drop_vis", &c_drop[DR_VIS]},
         {"drop_itype", &c_drop[DR_ITYPE]}, {"drop_count", &c_drop[DR_COUNT]}, {"gw_pool3d", &c_gwhy[GW_POOL3D]}, {"gw_missing", &c_gwhy[GW_MISSING]}, {"gw_source", &c_gwhy[GW_SOURCE]},
