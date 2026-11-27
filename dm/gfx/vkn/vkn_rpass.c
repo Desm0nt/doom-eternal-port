@@ -147,6 +147,7 @@ uint32_t vkn_rp_log_take(vkn_rp_log *out, uint32_t cap) {
 struct vkn_rp_rec {
     uint32_t ctx, slot; VkCommandBuffer cb;
     uint32_t n; vkn_rp_att c[VKN_RP_COLORS], d; int has_d; uint64_t set;       // the current set
+    uint8_t pw_col, pw_dep;   // [ghost2 27.11] the open pass instance wrote its colour targets / its depth-stencil (draws, clears, CLEAR load ops)
     uint8_t pend[NA], pend_s; VkClearValue pv[NA]; uint32_t pstencil; VkRect2D prect[NA], psrect; uint8_t pfull[NA], psfull;   // remembered clears
     int has_sc; int32_t sc[4];
     int open; vkn_rp_info info; uint64_t open_set, closed_set; VkRect2D area; int32_t log_i;
@@ -453,6 +454,8 @@ static int begin_pass(vkn_rp_rec *r, int clear_only, int grow) {
     if (vkn_mprof_on) prof_pass(r, &k, w, h);   // [2.8] right before the begin: its timestamp, targets, MB, the dump's list
     vkCmdBeginRenderPass(r->cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
     r->open = 1; r->area = bi.renderArea;
+    r->pw_col = 0; r->pw_dep = (uint8_t)(k.has_depth && (k.load[DI] || k.sload));   // [ghost2] (everything before is stored: the pass began with LOAD / CLEAR)
+    for (uint32_t j = 0; j < r->n && j < VKN_RP_COLORS; j++) if (k.fmt[j] && k.load[j]) r->pw_col = 1;
     uint32_t folded = 0, loads = 0, clears = 0;
     for (int j = 0; j < NA; j++) if (k.fmt[j]) { if (k.load[j]) { clears |= 1u << j; folded++; } else loads |= 1u << j; }
     if (k.sload) folded++;
@@ -475,6 +478,7 @@ static int begin_pass(vkn_rp_rec *r, int clear_only, int grow) {
     for (uint32_t i = 0; i < nca; i++) if (cr[i].rect.extent.width && cr[i].rect.extent.height) { vkCmdClearAttachments(r->cb, 1, &ca[i], 1, &cr[i]); ST(clears_att, 1); cleared = 1;
         ev_clear(r, VKN_RP_EV_CLEAR_ATT, ca[i].aspectMask == VK_IMAGE_ASPECT_COLOR_BIT ? ca[i].colorAttachment : DI, &cr[i].rect, &ca[i].clearValue, NULL, 1); }   // [ghost 27.11] (fixed 1: folded at the begin)
     if (cleared) vkn_drvw_cleared((int)r->ctx);   // [4.3 27.11]
+    for (uint32_t q = 0; q < nca; q++) { if (ca[q].aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) r->pw_col = 1; else r->pw_dep = 1; }   // [ghost2] folded partial clears
     ST(clears_folded, folded);
     clear_pending(r);
     info.rp = rp; info.ncolor = r->n; info.samples = (VkSampleCountFlagBits)k.samples; info.w = w; info.h = h;
@@ -572,7 +576,7 @@ void vkn_rp_clear_color(vkn_rp_rec *r, uint32_t idx, const VkClearColorValue *v,
         if (g_plan && touch(r, &rect)) { ST(clears_lost, 1); return; }   // [4.2] (a narrowed area grows first)
         const VkClearAttachment ca = {VK_IMAGE_ASPECT_COLOR_BIT, idx, {.color = *v}}; const VkClearRect cr = {rect, 0, 1};
         if (g_flush_hook) g_flush_hook(r->ctx);   // [3.8 26.11] (draws before the clear stay before it)
-        vkCmdClearAttachments(r->cb, 1, &ca, 1, &cr); ST(clears_att, 1);
+        vkCmdClearAttachments(r->cb, 1, &ca, 1, &cr); ST(clears_att, 1); r->pw_col = 1;   // [ghost2]
         vkn_drvw_cleared((int)r->ctx);   // [4.3 27.11] DM_GFX_CLEAR_REBIND
         ev_clear(r, VKN_RP_EV_CLEAR_ATT, idx, &rect, &ca.clearValue, NULL, 0);   // [ghost 27.11]
         return;
@@ -595,7 +599,7 @@ void vkn_rp_clear_ds(vkn_rp_rec *r, int depth_on, float depth, int stencil_on, u
         const VkClearRect cr = {rect, 0, 1};
         if (g_plan && touch(r, &rect)) { ST(clears_lost, 1); return; }   // [4.2]
         if (g_flush_hook) g_flush_hook(r->ctx);   // [3.8 26.11]
-        vkCmdClearAttachments(r->cb, 1, &ca, 1, &cr); ST(clears_att, 1);
+        vkCmdClearAttachments(r->cb, 1, &ca, 1, &cr); ST(clears_att, 1); r->pw_dep = 1;   // [ghost2]
         vkn_drvw_cleared((int)r->ctx);   // [4.3 27.11] DM_GFX_CLEAR_REBIND
         ev_clear(r, VKN_RP_EV_CLEAR_ATT, DI, &rect, &ca.clearValue, NULL, 0);   // [ghost 27.11]
         return;
@@ -626,11 +630,41 @@ int vkn_rp_inside_rect(vkn_rp_rec *r, vkn_rp_info *info, const VkRect2D *rect) {
     if (g_plan && touch(r, rect)) return -1;
     vkn_mprof_draw(r->ctx);   // [2.8]
     ST(draws_inside, 1);
+    r->pw_col = 1;   // [ghost2] this draw writes the colour targets (vkn_rp_note_depth_write: the depth)
     if (r->log_i >= 0 && (uint32_t)r->log_i < LOG_MAX) g_log[r->log_i].draws++;
     if (info) *info = r->info;
     return 0;
 }
 int vkn_rp_inside(vkn_rp_rec *r, vkn_rp_info *info) { return vkn_rp_inside_rect(r, info, NULL); }
+// [ghost2 27.11] DM_VK_NATIVE_FBBREAK (vkn_rp_fbbreak_set; 1 default): a draw about to sample (or bind as a storage image) a target of the
+// pass it draws into sees what the earlier draws / clears of that pass wrote, as on the Switch and the old path (xbg_game.cpp
+// prepare_read: a sampled attachment of the open pass ends the pass + full barrier; a depth attachment the pass has neither cleared
+// nor written is read in place - memory holds it as of the begin). Here: the pass ends (its writes stored, the end dependency orders
+// them before the next pass's reads) only when it wrote that very target; a remembered clear of it runs first. The next draw reopens
+// the same set with LOAD. 0 = nothing (fast36: the read saw the target as of the pass begin - on a tiler, the PREVIOUS frame's texels).
+static int g_fbbreak = 1;
+void vkn_rp_fbbreak_set(int on) { g_fbbreak = on ? 1 : 0; }
+int vkn_rp_fbbreak(void) { return g_fbbreak; }
+void vkn_rp_note_depth_write(vkn_rp_rec *r) { if (r && r->open) r->pw_dep = 1; }
+int vkn_rp_feedback(vkn_rp_rec *r, const vkn_img *im) {
+    if (!r || !im || !r->cb) return 0;
+    int t = 0, j = -1;
+    for (uint32_t i = 0; i < r->n; i++) if (r->c[i].img == im) { t = 1; j = (int)i; }
+    if (!t && r->has_d && r->d.img == im) { t = 2; j = DI; }
+    if (!t) return 0;
+    ST(fb_reads, 1);
+    if (!r->open) {   // a remembered clear of it would be folded into the begin: the read would miss it
+        const int pend = j == DI ? (r->pend[DI] || r->pend_s) : r->pend[j];
+        if (!pend) return 0;
+        if (!g_fbbreak) return 0;
+        ST(fb_breaks, 1); flush_pending(r); return 1;
+    }
+    if (!(t == 1 ? r->pw_col : r->pw_dep)) { ST(fb_in_place, 1); return 0; }   // (the pass did not write it: memory = the begin = exact)
+    if (!g_fbbreak) { ST(fb_stale, 1); return 0; }
+    ST(fb_breaks, 1);
+    end_pass(r, VKN_RP_WHY_BARRIER);
+    return 1;
+}
 void vkn_rp_outside_why(vkn_rp_rec *r, int why) {
     if (!r || !r->cb) return;
     if (why < 0 || why >= VKN_RP_WHY_N) why = VKN_RP_WHY_OTHER;

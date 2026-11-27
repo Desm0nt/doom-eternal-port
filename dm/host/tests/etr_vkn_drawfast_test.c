@@ -357,7 +357,8 @@ int main(void) {
     static const struct { const char *name; void (*fn)(void); } sc[] = {{"draw", j_draw}, {"pc16", j_pc16}, {"pc16_sort", j_pc16s}, {"sort", j_sort}, {"v", j_v},
                                                                        {"copyfb", j_copyfb}, {"reuse", j_reuse}, {"memo", j_memo}};
     const char *only = getenv("ETR_ONLY");
-    setenv("DM_VK_NATIVE_WARM", "0", 1);   // (the 3.3 warm-up builds pipelines on its own threads: their numbering in the journal would follow its timing)
+    setenv("DM_VK_NATIVE_WARM", "0", 1);
+    setenv("DM_VK_NATIVE_FBBREAK", "0", 1);   // [ghost2 27.11] the feedback pass break needs the DRAWFAST memo: =0 and =1 journals would differ by it (d6)   // (the 3.3 warm-up builds pipelines on its own threads: their numbering in the journal would follow its timing)
     for (unsigned k = 0; k < sizeof sc / sizeof *sc; k++) {
         if (only && strcmp(only, sc[k].name)) continue;
         // (a scenario's journal is not always the same from run to run even in one mode - the build worker makes the layouts of two

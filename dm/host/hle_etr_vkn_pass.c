@@ -115,6 +115,9 @@ int etr_vkn_pass_install(void) {
       LOG("[vkn] passes [ghost 27.11]: DM_VK_NATIVE_GHOST=%d (%s)", vkn_rp_ghost(), vkn_rp_ghost() ? "a remembered clear that a later clear of the same target does not cover runs first, as the old path runs every clear"
                                                                                        : "off: a later clear REPLACES a remembered one (fast35)"); }
     if (etr_vkn_rtdump_install) etr_vkn_rtdump_install();   // [ghost 27.11] DM_VK_NATIVE_DRAWDUMP_RT
+    { const char *fe = getenv("DM_VK_NATIVE_FBBREAK"); vkn_rp_fbbreak_set(fe && *fe ? atoi(fe) != 0 : 1);   // [ghost2 27.11]
+      LOG("[vkn] passes [ghost2 27.11]: DM_VK_NATIVE_FBBREAK=%d (%s)", vkn_rp_fbbreak(), vkn_rp_fbbreak() ? "a draw reading a target its pass already wrote ends the pass first, as the old path's prepare_read"
+                                                                                          : "off: such a read sees the target as of the pass begin (fast36)"); }
     int bad = etr_vkn_native("nvnCommandBufferSetRenderTargets", (void *)n_setrt) | etr_vkn_native("nvnCommandBufferClearColor", (void *)n_clearc) |
               etr_vkn_native("nvnCommandBufferClearDepthStencil", (void *)n_cleards);
     g_on = 1;
@@ -163,6 +166,13 @@ void etr_vkn_pass_census(void) {
                 "DM_VK_NATIVE_GHOST=%d (0: they were lost - their texels kept the old picture)", vkn_rp_ghost() ? "" : RED, (unsigned long long)gs.clears_replaced,
                 (unsigned long long)(gs.clears_replaced - last), (unsigned long long)gs.clears_replaced_run, vkn_rp_ghost());
             last = gs.clears_replaced;
+        }
+        static uint64_t lastfb;   // [ghost2 27.11]
+        if (gs.fb_reads != lastfb) {
+            LOG("%s[vkn] passes [ghost2 27.11]: draws reading a target of their own set %llu (+%llu in 10 s): in place (the pass had not written it) %llu, "
+                "pass ended first %llu, read stale %llu; DM_VK_NATIVE_FBBREAK=%d", vkn_rp_fbbreak() || !gs.fb_stale ? "" : RED, (unsigned long long)gs.fb_reads,
+                (unsigned long long)(gs.fb_reads - lastfb), (unsigned long long)gs.fb_in_place, (unsigned long long)gs.fb_breaks, (unsigned long long)gs.fb_stale, vkn_rp_fbbreak());
+            lastfb = gs.fb_reads;
         }
     }
     if (!g_log) return;
