@@ -365,7 +365,8 @@ static vpend *pend_add(vkn_vis_rec *v, int kind, VkBuffer buf, uint64_t off) {
 }
 void vkn_vis_put_occ(vkn_vis_rec *v, int q, VkBuffer dst, uint64_t off) { vpend *e = q >= 0 ? pend_add(v, P_OCC, dst, off) : NULL; if (e) e->q = q; }
 void vkn_vis_put_words(vkn_vis_rec *v, VkBuffer dst, uint64_t off, uint32_t lo, uint32_t hi) { vpend *e = pend_add(v, P_WORDS, dst, off); if (e) { e->lo = lo; e->hi = hi; } }
-int vkn_vis_put_ts(vkn_vis_rec *v, VkBuffer dst, uint64_t off, uint64_t value) {
+int vkn_vis_put_ts(vkn_vis_rec *v, VkBuffer dst, uint64_t off, uint64_t value) { return vkn_vis_put_ts_q(v, dst, off, value) >= 0 ? 0 : -1; }
+int vkn_vis_put_ts_q(vkn_vis_rec *v, VkBuffer dst, uint64_t off, uint64_t value) {   // [1.2 27.11] (the body of vkn_vis_put_ts, the index returned)
     if (!v || !v->cb || !dst) return -1;
     const uint32_t s = v->slot;
     if (v->tsn >= v->ts_reset[s] || !g.comp_ok) {   // no reset timestamp left (or no conversion pass): grows at the next begin
@@ -379,8 +380,17 @@ int vkn_vis_put_ts(vkn_vis_rec *v, VkBuffer dst, uint64_t off, uint64_t value) {
     o[0] = (uint32_t)value; o[1] = (uint32_t)(value >> 32); o[2] = o[3] = 0;
     vpend *e = pend_add(v, P_TS, dst, off); if (e) e->q = (int32_t)q;
     ST(ts, 1);
+    return (int)q;
+}
+int vkn_vis_ts_result(const vkn_vis_rec *v, uint32_t slot, uint32_t q, uint64_t *nvn) {   // [1.2 27.11]
+    if (!v || !nvn || !g.out.cpu || q >= REG_TS) return -1;
+    const uint32_t reg = (v->ctx % VKN_MT_CTX_MAX) * VKN_MT_RING + slot % VKN_MT_RING;
+    const volatile uint32_t *o = (const volatile uint32_t *)((const uint8_t *)g.out.cpu + ((uint64_t)reg * REG_TS + q) * 16);
+    *nvn = (uint64_t)o[2] | (uint64_t)o[3] << 32;
     return 0;
 }
+uint64_t vkn_vis_ns_to_nvn(uint64_t ns) { return ns / 625 * 384 + ns % 625 * 384 / 625; }   // [1.2 27.11] (ns x 0.6144)
+uint64_t vkn_vis_cpu_ticks(void) { return vkn_vis_ns_to_nvn(vkn_now_ns()); }
 uint32_t vkn_vis_pending(const vkn_vis_rec *v) { return v ? v->np + (v->lused - v->ldone) : 0; }
 int vkn_vis_pending_at(const vkn_vis_rec *v, VkBuffer dst, uint64_t off) {
     if (!v) return 0;
