@@ -1452,6 +1452,7 @@ static void eternal_render_handoff_patch(module_t *m) {
 void eternal_runtime_patches(void) {
     module_t *m = NULL; for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) m = &g_mod[i];
     if (!m || !m->base) return;
+    { void dm_eternal_gprintf_patch(void); dm_eternal_gprintf_patch(); }   // [replay 27.11] console Printf anchors (hle_eternal_ui.c; only with DM_TOUCH_REPLAY / _RECORD / DM_ANCHORS / DM_GAME_LOG)
     eternal_render_handoff_patch(m);
     eternal_phase_completion_patch(m);
     uint8_t *b = (uint8_t *)m->base;
