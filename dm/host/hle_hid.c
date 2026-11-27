@@ -1142,8 +1142,15 @@ static int tl_mode(void) {
     return m;
 }
 // UI thread (jni_android.c nativeLookDelta): a finger delta in dp and the tilt-seconds per dp. 0 = not taken: play it out on the stick.
+int dm_eternal_map_open(void);   // hle_eternal_ui.c
 int dm_touch_look_add(float dx_dp, float dy_dp, float k) {
     if (!tl_mode()) return 0;
+    // [map 27.11, as DOOM 2016 issue #40] the automap is open: it reads the right stick, never the gyro channel -> not taken, DoomPadView plays
+    // the finger travel out on the right stick (the map's "rotate"); nothing is left pending here for the moment the map closes
+    if (dm_eternal_map_open()) {
+        pthread_mutex_lock(&g_six_mu); g_tl.px = g_tl.py = 0; pthread_mutex_unlock(&g_six_mu);
+        return 0;
+    }
     pthread_mutex_lock(&g_six_mu);
     int st = g_tl.state;
     if (st >= 0) {
