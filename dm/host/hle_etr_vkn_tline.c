@@ -41,6 +41,7 @@ static struct {
     uint64_t frames, dropped;
     acc period, rec_end, last_cmd, end_first, end_last, qflush, gate, signal, pres_enter, pres_ret, pres_block, pres_call, pres_done;
     acc s1_cpu, s1_gb, s1_ge, s2_cpu, s2_gb, s2_ge, gpu_busy, gpu_span, gpu_idle_before, gpu_lat, overlap_next, wait_total;
+    acc tail_idle, sig_vs_gpu, tail_lat;   // [pres 27.11]
     acc thf[TH], thl[TH], thb[TH], thw[TH][WN];
     acc cb[NC], cl[NC], ce[NC];
 } W;
@@ -95,7 +96,7 @@ static void finalize_locked(tl_fr *f) {
     if (pd) ac(&W.pres_done, ms(pd, t0));
     // submits in CPU order; the GPU on the CPU clock by the window's bound
     uint32_t ns = (uint32_t)LD(&f->nsub); if (ns > SUB) ns = SUB;
-    tl_sub s[SUB]; for (uint32_t i = 0; i < ns; i++) { s[i].cpu = LD(&f->sub[i].cpu); s[i].last = LD(&f->sub[i].last); s[i].gb = LD(&f->sub[i].gb); s[i].ge = LD(&f->sub[i].ge); }
+    tl_sub s[SUB]; for (uint32_t i = 0; i < ns; i++) { s[i].cpu = LD(&f->sub[i].cpu); s[i].last = LD(&f->sub[i].last); s[i].gb = LD(&f->sub[i].gb); s[i].ge = LD(&f->sub[i].ge); s[i].cause = LD(&f->sub[i].cause); }
     for (uint32_t i = 1; i < ns; i++) for (uint32_t j = i; j > 0 && s[j].cpu < s[j - 1].cpu; j--) { const tl_sub x = s[j]; s[j] = s[j - 1]; s[j - 1] = x; }
     const int64_t off = g_off_cur != INT64_MIN ? g_off_cur : g_off_prev;
     uint64_t gmin = 0, gmax = 0, busy = 0, ov = 0; int ng = 0;
@@ -111,6 +112,17 @@ static void finalize_locked(tl_fr *f) {
         if (ge > gmax) gmax = ge;
         busy += ge - gb; ng++;
         if (n1t0 && n1re > n1t0) { const uint64_t a = gb > n1t0 ? gb : n1t0, b = ge < n1re ? ge : n1re; if (b > a) ov += b - a; }
+    }
+    if (ns >= 2 && s[0].ge && s[1].ge && off != INT64_MIN) {   // [pres 27.11] the gated tail: who made the GPU wait before END_FRAME
+        const uint64_t ge0 = (uint64_t)((int64_t)s[0].ge + off), gb1 = (uint64_t)((int64_t)s[1].gb + off), ge1 = (uint64_t)((int64_t)s[1].ge + off);
+        if (s[1].cause & VKN_MTF_TL_CAUSE_GPU_TAIL) {   // submitted with the head: the GPU reached it at its top stamp and waited there for the signal
+            double w = sg > gb1 ? (double)(sg - gb1) / 1e6 : 0.0; const double cap = ge1 > gb1 ? (double)(ge1 - gb1) / 1e6 : 0.0;
+            ac(&W.tail_idle, w < cap ? w : cap);
+        } else if ((s[1].cause & 0xffff) == VKN_MTF_C_POKE) {   // the CPU gate: its own vkQueueSubmit at the signal
+            ac(&W.tail_idle, gb1 > ge0 ? (double)(gb1 - ge0) / 1e6 : 0.0);
+            if (sg) ac(&W.tail_lat, (double)(int64_t)(s[1].cpu - sg) / 1e6);
+        }
+        if (sg) ac(&W.sig_vs_gpu, (double)(int64_t)(sg - ge0) / 1e6);
     }
     if (ng) {
         ac(&W.gpu_busy, busy / 1e6); ac(&W.gpu_span, (double)(gmax - gmin) / 1e6);
@@ -224,6 +236,7 @@ void etr_tl_window(etr_tl_sum *o, int reset) {
 #define V(x) o->x = vo(&W.x)
     V(period); V(rec_end); V(last_cmd); V(end_first); V(end_last); V(qflush); V(gate); V(signal); V(pres_enter); V(pres_ret); V(pres_block); V(pres_call); V(pres_done);
     V(s1_cpu); V(s1_gb); V(s1_ge); V(s2_cpu); V(s2_gb); V(s2_ge); V(gpu_busy); V(gpu_span); V(gpu_idle_before); V(gpu_lat); V(overlap_next); V(wait_total);
+    V(tail_idle); V(sig_vs_gpu); V(tail_lat);   // [pres 27.11]
 #undef V
     int nt = atomic_load(&g_nth); if (nt > TH) nt = TH; o->nthreads = nt;
     for (int t = 0; t < nt; t++) {
@@ -259,6 +272,10 @@ void etr_tl_census(void) {
                       s.th[t].first.avg, s.th[t].last.avg, AM(s.th[t].busy));
         for (int k = 0; k < WN; k++) if (s.th[t].wait[k].n) o += snprintf(b + o, sizeof b - (size_t)o, ", %s %.2f/%.2f (%llu)", wk[k], AM(s.th[t].wait[k]), (unsigned long long)s.th[t].wait[k].n);
     }
+    // [pres 27.11] the GPU hole before END_FRAME and who made it (the job's signal late, or our submit of the tail after it)
+    LOG("[vkn] timeline/10s tail [pres]: GPU idle before END_FRAME %.2f/%.2f ms; EventSignal against the GPU finishing the other 12 contexts %+.2f/%+.2f ms (> 0: the GPU "
+        "waited for the job); the tail's vkQueueSubmit after the signal %.2f/%.2f ms (%llu frames; 0 = the GPU waits for the gate: DM_VK_NATIVE_PRESENT_NOWAIT=1)",
+        AM(s.tail_idle), AM(s.sig_vs_gpu), AM(s.tail_lat), (unsigned long long)s.tail_lat.n);
     LOG("[vkn] timeline/10s threads (ms, avg/worst; waits a frame, frames with any): %s", o ? b : "none");
     o = 0;
     for (int c = 0; c < NC; c++) o += snprintf(b + o, sizeof b - (size_t)o, "%s%s %.1f/%.1f/%.1f", c ? ", " : "", k_ctx[c], s.ctx_begin[c].avg, s.ctx_last[c].avg, s.ctx_end[c].avg);

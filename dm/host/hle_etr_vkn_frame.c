@@ -49,6 +49,12 @@
 //   DM_VK_NATIVE_GATE_MS  50: a closed event gate somebody needs (a wait, the present, the next flush) is forced open after this (red)
 //   DM_VK_NATIVE_FENCEMARK [2.13] 1 (default): CommandBufferFenceSync signals where it is recorded (a VkEvent); 0 = at the end of its submit (2.1)
 //   DM_VK_NATIVE_PRESENT_REST [2.13] 1 (default): present from the resting layout, no submit of ours; 0 = the transition submit + prologue (2.1)
+//   DM_VK_NATIVE_PRESENT_NOWAIT [pres 27.11] 1 (default): END_FRAME's event wait is waited for by the GPU (vkn_mtf cfg.gpu_gate: the gated tail
+//                         goes with the QueueFlush's vkQueueSubmit behind a vkCmdWaitEvents on a VkEvent the host sets in EventSignal), so the
+//                         present never waits on the game thread for the signal (Switch: the GPU front end waits, the CPU goes on). Same GPU
+//                         order, same images; prologue entries recorded between the flush and the signal now run after the tail (census
+//                         "behind a closed gate"; the StreamUpload job's own fills already did: they are made when it returns). 0 = the CPU gate
+//                         (the present loops in 0.2 ms sleeps until the signal, the tail is a second vkQueueSubmit at the signal).
 #ifdef DM_GAME_ETERNAL
 #include "hle.h"
 #include <pthread.h>
@@ -94,6 +100,7 @@ static _Atomic uint64_t g_rec_serial;   // [С4/1] numbers of the recordings of 
 static int g_recid = 1;                 // [С4/1] DM_VK_NATIVE_RECID: 1 = the caches of "what is bound in this recording" key on the serial too
 static etr_vkn_rec g_rec[CTX_N];
 static int g_on, g_submit = 1, g_gate_ms = 50, g_fmark = 1, g_prest = 1;   // [2.13] g_fmark: DM_VK_NATIVE_FENCEMARK, g_prest: DM_VK_NATIVE_PRESENT_REST
+static int g_nowait = 1;   // [pres 27.11] DM_VK_NATIVE_PRESENT_NOWAIT
 static const uint8_t *g_base; static uint64_t g_size;
 static uint64_t g_cbaddr[CTX_N][2]; static _Atomic int g_found;
 static pthread_mutex_t g_scan_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -358,7 +365,9 @@ int etr_vkn_frame_install(const void *main_base, uint64_t main_size) {
     g_fmark = env_int("DM_VK_NATIVE_FENCEMARK", 1) != 0; g_prest = env_int("DM_VK_NATIVE_PRESENT_REST", 1) != 0;   // [2.13]
     g_recid = env_int("DM_VK_NATIVE_RECID", 1) != 0;   // [С4/1 26.11]
     const int tl = env_int("DM_VK_NATIVE_TIMELINE", 0) != 0;   // [ovl 27.11] the frame timeline (a diagnostic: default off)
-    const vkn_mtf_cfg cfg = {.nctx = CTX_N, .submit = g_submit ? VKN_MTF_SUBMIT_ONE : VKN_MTF_SUBMIT_EACH, .gate_ms = (uint32_t)g_gate_ms, .present_rest = g_prest, .stamps = tl};
+    g_nowait = env_int("DM_VK_NATIVE_PRESENT_NOWAIT", 1) != 0;   // [pres 27.11]
+    const vkn_mtf_cfg cfg = {.nctx = CTX_N, .submit = g_submit ? VKN_MTF_SUBMIT_ONE : VKN_MTF_SUBMIT_EACH, .gate_ms = (uint32_t)g_gate_ms, .present_rest = g_prest, .stamps = tl,
+                             .gpu_gate = g_nowait};
     if (vkn_mtf_init(&cfg)) return -1;
     etr_tl_install(tl);
     if (tl) { vkn_mtf_set_tl(etr_tl_mtf); LOG("[vkn] frame: DM_VK_NATIVE_TIMELINE=1: \"[vkn] timeline/10s\" (threads, contexts, submits with GPU stamps, waits, present; ms from MAIN's begin)"); }
@@ -376,11 +385,12 @@ int etr_vkn_frame_install(const void *main_base, uint64_t main_size) {
     g_on = 1;
     LOG("%s[vkn] frame (package 2.1): %u native entries (begin / end / submit / fences / flush / waits / event wait / acquire / present) + EventSignal alongside; "
         "DM_VK_NATIVE_SUBMIT=%d (%s), DM_VK_NATIVE_GATE_MS=%d; [2.13] DM_VK_NATIVE_FENCEMARK=%d (%s), DM_VK_NATIVE_PRESENT_REST=%d (%s); "
-        "[С4/1] DM_VK_NATIVE_RECID=%d (%s)", bad ? RED : "", (unsigned)(sizeof k_nat / sizeof k_nat[0]), g_submit,
+        "[С4/1] DM_VK_NATIVE_RECID=%d (%s); [pres] DM_VK_NATIVE_PRESENT_NOWAIT=%d (%s)", bad ? RED : "", (unsigned)(sizeof k_nat / sizeof k_nat[0]), g_submit,
         g_submit ? "one vkQueueSubmit of the 13 context buffers at the engine's QueueFlush" : "one vkQueueSubmit per buffer, as the game", g_gate_ms,
         g_fmark, g_fmark ? "CommandBufferFenceSync signals where it stands in the buffer: a VkEvent" : "at the end of its submit", g_prest,
         g_prest ? "the presenter takes the image from its resting layout, no submit of ours" : "a transition submit a present",
-        g_recid, g_recid ? "a recording = command buffer + its serial: bindings bound again in every recording" : "a recording = its command buffer only (the 26.11 crash; the compute guard rebinds)");
+        g_recid, g_recid ? "a recording = command buffer + its serial: bindings bound again in every recording" : "a recording = its command buffer only (the 26.11 crash; the compute guard rebinds)",
+        g_nowait, g_nowait ? "END_FRAME's event wait on the GPU (VkEvent set at EventSignal), the present never waits for it" : "the CPU gate: the present waits for the signal");
     return bad ? -1 : 0;
 }
 
@@ -418,6 +428,18 @@ void etr_vkn_frame_census(void) {
         o ? b : "none", go ? gfb : "none", (unsigned long long)(s.presents_rest - p.presents_rest), g_prest, g_fmark, (unsigned long long)atomic_load(&c_mark_now),
         (unsigned long long)atomic_load(&c_mark_late), (unsigned long long)atomic_load(&c_mark_none), (unsigned long long)s.marks_full, (unsigned long long)atomic_load(&c_mark_lost),
         (unsigned long long)atomic_load(&c_mark_early), (unsigned long long)atomic_load(&c_mark_polls), (unsigned long long)s.waits_by_mark);
+    // [pres 27.11] where the gated tail waits: on the GPU (DM_VK_NATIVE_PRESENT_NOWAIT=1) or on the CPU (the present's loop)
+    {
+        const uint64_t gg = s.gg_gates - p.gg_gates, opened = (s.gg_open_poke - p.gg_open_poke) + (s.gg_open_poll - p.gg_open_poll) + (s.gg_forced - p.gg_forced);
+        const int rg = s.gg_forced != p.gg_forced || s.gg_fallback != p.gg_fallback;
+        LOG("%s[vkn] frame present/10s [pres]: DM_VK_NATIVE_PRESENT_NOWAIT=%d; gated tails waited on the GPU %.2f a frame (opened by the signal %llu, by a poll %llu, forced %llu), "
+            "closed after their submit %.2f ms avg (max since start %.2f ms); CPU gates instead (no events / wait buffer) %llu; presents that waited for a gate %llu "
+            "(%.2f ms a frame in the present's gate loop); prologue commands recorded behind a closed GPU gate %llu (run after that tail)",
+            rg ? RED : "", g_nowait, gg / n, (unsigned long long)(s.gg_open_poke - p.gg_open_poke), (unsigned long long)(s.gg_open_poll - p.gg_open_poll),
+            (unsigned long long)(s.gg_forced - p.gg_forced), opened ? (double)(s.gg_closed_ns - p.gg_closed_ns) / (double)opened / 1e6 : 0.0, s.gg_closed_max_ns / 1e6,
+            (unsigned long long)(s.gg_fallback - p.gg_fallback), (unsigned long long)(s.presents_waited - p.presents_waited), (double)(s.present_gate_ns - p.present_gate_ns) / n / 1e6,
+            (unsigned long long)(s.gg_pro_behind - p.gg_pro_behind));
+    }
     p = s; pf = f; pother = other; psub_other = so;
     etr_vkn_pace_census();   // [pace 26.11]
     etr_vkn_tick_census();   // [owner 26.11]
