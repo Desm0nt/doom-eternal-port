@@ -423,7 +423,9 @@ static void h_viewport2(uint8_t *c, const void *geo, const uint8_t *prog, int w,
     if (s) st_viewport2_impl(t_sh, geo, prog, w, h, word, NULL);
     shadow_post(ETR_STH_VIEWPORT2, s, c);
 }
+int etr_vkn_lshd_cap_prog(uint8_t *st, const uint8_t *P, const void *fmt, uint64_t x3) __attribute__((weak));   // [2.4 28.11] the game's shading loop under its verify
 static void h_vtxlayout(uint8_t *st, const uint8_t *P, const uint8_t *prog, uint64_t word) {
+    if (etr_vkn_lshd_cap_prog && etr_vkn_lshd_cap_prog(st, P, prog, word)) return;   // (journalled and swallowed there)
     uint8_t *c = st - 0x110; atomic_fetch_add_explicit(&c_hooks[ETR_STH_VTXLAYOUT], 1, RLX);
     const int idx = ctx_index_of(c); st_ctx *sc = idx >= 0 ? &g_ctx[idx] : NULL;
     if (g_native) { st_fx f; st_vtxlayout_impl(c, P, prog, word, fx_of(c, &f), sc); return; }

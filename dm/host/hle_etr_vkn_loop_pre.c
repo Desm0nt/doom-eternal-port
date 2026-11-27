@@ -174,7 +174,9 @@ int etr_vkn_lpre_cap_drawc(const uint64_t a[12]) {
 typedef void (*f_prog4)(uint8_t *, const uint8_t *, const void *, uint64_t);
 typedef void (*f_reset)(void *, int);
 typedef void (*f_report)(void *, int, uint64_t);
+int etr_vkn_lshd_cap_prog(uint8_t *st, const uint8_t *P, const void *fmt, uint64_t x3) __attribute__((weak));   // [2.4 28.11] the shading loop's verify
 static void h_prog(uint8_t *st, const uint8_t *P, const void *fmt, uint64_t x3) {
+    if (etr_vkn_lshd_cap_prog && etr_vkn_lshd_cap_prog(st, P, fmt, x3)) return;
     if (t_sink && t_sink->capture) { o_prog(st, P, fmt, x3); return; }
     ((f_prog4)g_prog_fn)(st, P, fmt, x3);
 }
