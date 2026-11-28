@@ -456,6 +456,26 @@ static int gp_route_b_cull(void) {
     if (etr_vkn_ncull_loader_skip) return etr_vkn_ncull_loader_skip(n, c);
     return 0;   // (a link without route B: as before)
 }
+// [2.5 28.11] DM_VK_NATIVE_GSDEAD (dm/host/hle_etr_vkn_gsdead.h): with fwd_direct applied, the pass-through culling GS dropped
+// (DM_VK_NATIVE_TRICULL 1) and no compute cull, nobody writes or reads the compacted index buffer of 0x32f46bc: it is allocated with
+// 64 KB instead of 18 MB (the size the buffer object keeps, the allocation, the memset). Not a DM_GAME_PATCH name ("all" must not take it
+// where the buffer lives): decided here from the switches. The CPU writer (0x331f420) and its 0x900000-index limit are untouched.
+static const gp_word_t gp_gsdead[] = {   // movz x8 / w1 / w2, #0x120, lsl #16 -> #0x1, lsl #16
+    {0x32f46f0, 0xd2a02408, 0xd2a00028}, {0x32f46f8, 0x52a02401, 0x52a00021}, {0x32f4770, 0x52a02402, 0x52a00022},
+};
+int etr_vkn_gsdead_want(const char *native, const char *tricull, const char *gsdead, int cull_on, int fwd_applied, const char **why) __attribute__((weak));
+void etr_vkn_gsdead_note_applied(int applied, const char *why) __attribute__((weak));
+static int gp_words(module_t *m, const char *name, const gp_word_t *w, unsigned n) {   // checked like a gp_patches entry: 1 = patched
+    unsigned bad = 0;
+    for (unsigned k = 0; k < n; k++) {
+        uint32_t cur; if (w[k].off + 4 > m->text_end) { bad++; continue; }
+        memcpy(&cur, m->base + w[k].off, 4);
+        if (cur != w[k].old && cur != w[k].new) { if (bad < 3) LOG("【红】[gamepatch] %s: main+%#llx holds %08x, expected %08x: other build or a conflicting cut, patch skipped", name, (unsigned long long)w[k].off, cur, w[k].old); bad++; }
+    }
+    if (bad) return 0;
+    for (unsigned k = 0; k < n; k++) memcpy(m->base + w[k].off, &w[k].new, 4);
+    return 1;
+}
 static int gp_wanted(const char *list, const char *name) {
     if (!list) return 0;
     if (!strcmp(list, "all") || !strcmp(list, "1")) return 1;
@@ -470,7 +490,9 @@ static int gp_wanted(const char *list, const char *name) {
 // Called on the RW copy of the image (text not yet sealed); only main carries game code we patch.
 static void apply_game_patches(module_t *m) {
     const char *list = getenv("DM_GAME_PATCH");
-    if (!list || !*list || *list == '0' || strcmp(m->name, "main")) return;
+    int fwd = 0;   // [2.5] fwd_direct went in
+    if (strcmp(m->name, "main")) return;
+    if (!list || !*list || *list == '0') goto gsdead;
     for (unsigned i = 0; i < sizeof gp_patches / sizeof gp_patches[0]; i++) {
         const gp_patch_t *g = &gp_patches[i];
         if (!gp_wanted(list, g->name)) continue;
@@ -488,12 +510,21 @@ static void apply_game_patches(module_t *m) {
         if (bad) continue;
         for (unsigned k = 0; k < g->n; k++) memcpy(m->base + g->w[k].off, &g->w[k].new, 4);
         LOG("[gamepatch] %s: %u words patched (%s)", g->name, g->n, g->why);
+        if (!strcmp(g->name, "fwd_direct")) fwd = 1;
     }
     for (const char *p = list; *p; ) {   // names nobody knows: say so instead of silently doing nothing
         const char *e = strchr(p, ','); size_t l = e ? (size_t)(e - p) : strlen(p); int known = (l == 3 && !strncmp(p, "all", 3)) || (l == 1 && *p == '1');
         for (unsigned i = 0; i < sizeof gp_patches / sizeof gp_patches[0] && !known; i++) known = strlen(gp_patches[i].name) == l && !strncmp(p, gp_patches[i].name, l);
         if (!known) LOG("【红】[gamepatch] DM_GAME_PATCH names an unknown patch: %.*s", (int)l, p);
         if (!e) break; p = e + 1;
+    }
+gsdead:
+    if (etr_vkn_gsdead_want && etr_vkn_gsdead_note_applied) {   // [2.5 28.11]
+        const char *why = "";
+        int on = etr_vkn_gsdead_want(getenv("DM_VK_NATIVE"), getenv("DM_VK_NATIVE_TRICULL"), getenv("DM_VK_NATIVE_GSDEAD"), gp_route_b_cull(), fwd, &why);
+        if (on && !gp_words(m, "gsdead", gp_gsdead, sizeof gp_gsdead / sizeof gp_gsdead[0])) { on = 0; why = "the words of 0x32f46bc differ (other build)"; }
+        if (on) LOG("[gamepatch] gsdead: %u words patched (0x32f46bc: the culling GS's compacted index buffer 64 KB instead of 18 MB)", (unsigned)(sizeof gp_gsdead / sizeof gp_gsdead[0]));
+        etr_vkn_gsdead_note_applied(on, why);
     }
 }
 #endif

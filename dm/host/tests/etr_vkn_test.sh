@@ -397,10 +397,21 @@ for v in plain asan tsan; do
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^pack:" $B/out_${t}_$v.txt
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
 done
+# [2.5 28.11] etr_vkn_gsdead_test.c: hle_etr_vkn_gsdead.c (the decision, the sink of the compacted index buffer on tests/gsdead's shaders
+# and on every geometry bundle of the pack, the verdict of hle_etr_vkn_tricull.c unchanged by it). Plain, ASan, TSan.
+t=etr_vkn_gsdead_test
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_gsdead.c dm/host/hle_etr_vkn_tricull.c -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" ETR_TC_PACK="$TCPACK" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^pack:" $B/out_${t}_$v.txt
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
+done
 t=etr_vkn_tricull_chain_test
 for v in plain asan; do
     f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
-    if gcc $D $f -c -o $B/tricull_$v.o dm/host/hle_etr_vkn_tricull.c > $B/build_${t}_$v.txt 2>&1 && g++ -std=gnu++17 -D_GNU_SOURCE -DDM_GAME_DOOM=1 -DDM_GAME_ETERNAL=1 -DDM_VKN_CORE=1 -g -O1 -Wall -Wno-unused-parameter -Wno-misleading-indentation -Wno-enum-compare -I$B/inc -Idm/android/compat/include $f -no-pie -o $B/${t}_$v dm/host/tests/$t.cpp $B/tricull_$v.o $SPV -lpthread >> $B/build_${t}_$v.txt 2>&1; then
+    if gcc $D $f -c -o $B/tricull_$v.o dm/host/hle_etr_vkn_tricull.c > $B/build_${t}_$v.txt 2>&1 && gcc $D $f -c -o $B/gsdead_$v.o dm/host/hle_etr_vkn_gsdead.c >> $B/build_${t}_$v.txt 2>&1 && g++ -std=gnu++17 -D_GNU_SOURCE -DDM_GAME_DOOM=1 -DDM_GAME_ETERNAL=1 -DDM_VKN_CORE=1 -g -O1 -Wall -Wno-unused-parameter -Wno-misleading-indentation -Wno-enum-compare -I$B/inc -Idm/android/compat/include $f -no-pie -o $B/${t}_$v dm/host/tests/$t.cpp $B/tricull_$v.o $B/gsdead_$v.o $SPV -lpthread >> $B/build_${t}_$v.txt 2>&1; then
         ASAN_OPTIONS=detect_leaks=0 ETR_TC_PACK="$TCPACK" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
         echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^chain" $B/out_${t}_$v.txt
         [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR" $B/out_${t}_$v.txt | head -30; }
