@@ -155,7 +155,13 @@ void etr_vkn_ncull_surf(uint64_t ind, uint64_t ib, uint32_t count, int nvn_itype
 // DM_VK_NATIVE_CULL_EVERY of a context) notes the record's words as the CPU sees them now; right after the render pass that drew it the
 // GPU copies the record as it then is (vkn_rpass after-end hook), checked when the part is reused: a firstIndex that changed = the CPU
 // rewrote the record before the GPU drew it (the ring of two record buffers reused early). Census "ncull drawn records/10s [cull6]".
-void etr_vkn_ncull_shade_probe(int ctx, VkCommandBuffer cb, uint64_t serial, uint64_t ind);
+// [cull7 28.11] + ib / ibuf / ioff: the draw's index buffer (guest address) and its resolved binding. A slot in DM_VK_NATIVE_CULL_S1EVERY (64)
+// of the kernel's records also gets the s1 window check: the window as the GPU left it right after the kernel (the flush), as it is after the
+// shading pass, the drawn triangles against the pre-pass list that fed the record, the binding's device address against the kernel's.
+// Census "ncull s1 check/10s [cull7]".
+void etr_vkn_ncull_shade_probe(int ctx, VkCommandBuffer cb, uint64_t serial, uint64_t ind, uint64_t ib, VkBuffer ibuf, uint64_t ioff);
+void etr_vkn_ncull_test_s1every(int n);      // host tests: DM_VK_NATIVE_CULL_S1EVERY
+void etr_vkn_ncull_test_s1check(void);       // host tests: check the shading parts' window snapshots now
 // pure: 1 = the pre-pass list (pib, pisz bytes an index) and the surface's list (sib, sisz) hold the same n indices modulo 2^16 (the GS
 // stores VertexIndex & 0xffff)
 int etr_vkn_ncull_same_list(const void *pib, uint32_t pisz, const void *sib, uint32_t sisz, uint32_t n);
