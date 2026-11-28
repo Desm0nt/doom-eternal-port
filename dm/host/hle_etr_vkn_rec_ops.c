@@ -234,6 +234,16 @@ static void n_bind_ubos(NVNcommandBuffer *c, NVNshaderStage st, int first, int n
     for (int i = 0; i < n; i++) s->ub[st][first + i] = (etr_vkn_range){rg[i].address, rg[i].size};
     s->gen++;
 }
+// [dl 28.11] DM_VK_NATIVE_DIRECTDRAW (hle_etr_vkn_wrap.c): n_bind_ubos of a recording the caller already has (no lookup of the buffer)
+int etr_vkn_ops_bind_ubos_rec(void *rec, int st, int first, int n, const void *rgv);
+int etr_vkn_ops_bind_ubos_rec(void *rec, int st, int first, int n, const void *rgv) {
+    etr_vkn_rec *r = rec; const NVNbufferRange *rg = rgv;
+    int ci; etr_vkn_ops_ctx *s = r ? state_of(r, &ci, NULL) : NULL;
+    if (!s || (unsigned)st >= ETR_OPS_STAGES || first < 0 || n < 0 || first + n > ETR_OPS_SLOTS || (n && !rg)) { atomic_fetch_add_explicit(&c_fail[E_UBOS], 1, RLX); return -1; }
+    for (int i = 0; i < n; i++) s->ub[st][first + i] = (etr_vkn_range){rg[i].address, rg[i].size};
+    s->gen++;
+    return ci;
+}
 static void n_bind_ubo(NVNcommandBuffer *c, NVNshaderStage st, int i, NVNbufferAddress a, size_t n) {
     etr_vkn_rec *r = rec_of(c, E_UBO); if (!r) return;
     int ci; etr_vkn_ops_ctx *s = state_of(r, &ci, NULL);

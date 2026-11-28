@@ -32,6 +32,13 @@ typedef struct { uint64_t ubo_buf, ubo_size; int64_t ubo_off; uint64_t ubo_n; co
                  int has_vb, nvb; const void *vb;   // NVNbufferRange[nvb]
                  int ind, prim, itype, count; uint64_t ib, ind_addr; } etr_vkn_wdraw;
 void etr_vkn_draw_wrapped(void *nvn_cb, const etr_vkn_wdraw *d);
+// [dl 28.11] DM_VK_NATIVE_DIRECTDRAW (hle_etr_vkn_wrap.c): the context of a wrapper call looked up ONCE, then each of its draws written
+// straight into our recording (= etr_vkn_draw_wrapped without its lookup). open: 1 = a context buffer of ours (h filled), 0 = not (the
+// cells' way). same: 1 = the per-draw lookup would give h (DIRECTDRAW=2).
+typedef struct { void *c, *r; int i; void *cb; void *nc; } etr_vkn_ddraw;
+int etr_vkn_draw_direct_open(void *nvn_cb, etr_vkn_ddraw *h);
+void etr_vkn_draw_direct(const etr_vkn_ddraw *h, const etr_vkn_wdraw *d);
+int etr_vkn_draw_direct_same(void *nvn_cb, const etr_vkn_ddraw *h);
 
 // ---- host-test doors ----
 void *etr_vkn_draw_native_fn(const char *name);     // the native function of an entry (NULL = not this package's)

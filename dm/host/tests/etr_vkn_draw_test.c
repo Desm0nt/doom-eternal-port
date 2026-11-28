@@ -420,9 +420,9 @@ static void run_draw(void) {
     // a buffer of no context: the HLE's function
     uint8_t other[0x100] = {0}; draw_el(other, NVN_INDEX_TYPE_UNSIGNED_SHORT, 3, A(0x3000)); CHECK_EQ(h_draws, 1); CHECK_EQ(etr_vkn_draw_stat("old_calls"), 1);
     // a second frame: the same draws, the other ring slot: everything bound again in the new buffer, the sets found again
-    const uint64_t hits = etr_vkn_draw_stat("set_hit");
+    const uint64_t hits = etr_vkn_draw_stat("set_hit"), msets = etr_vkn_draw_stat("mm_set");
     g_since = mk_seq; frame_draws(1);
-    CHECK_EQ(count_ops(g_cb7, MK_E_DRAW_IDX), 6); CHECK(etr_vkn_draw_stat("set_hit") > hits);
+    CHECK_EQ(count_ops(g_cb7, MK_E_DRAW_IDX), 6); CHECK(etr_vkn_draw_stat("set_hit") > hits || etr_vkn_draw_stat("mm_set") > msets);   // ([dl 28.11] SET0FAST: the memo kept over the recording gives the set)
     etr_vkn_draw_census();
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
     fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
