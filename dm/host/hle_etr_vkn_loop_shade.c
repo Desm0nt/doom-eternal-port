@@ -48,6 +48,11 @@ static const uint32_t k_exit_w[4] = {0xf94043e8, 0xf9400100, 0xd0021b08, 0xf9400
 static const uint32_t k_flush_w[4] = {0xa9be7bfd, 0xa9014ff4, 0x910003fd, 0x90022c49};   // stp; stp; mov x29, sp; adrp x9, #0x788a000
 static const uint32_t k_prog_w[4] = {0xa9ba7bfd, 0xa9016ffc, 0x910003fd, 0xa90267fa};
 static const char *const k_wn[ETR_LS_W] = {"L1Q", "L2Q", "L3Q", "L1N", "L2N", "L3N"};
+// [2.4b 28.11] the loop's `bl W_DrawInd` per loop: the loader's game patch fwd_direct (DM_GAME_PATCH, every dm/env of the fast runs; not at
+// DM_VK_NATIVE_CULL 1 / 2) turns it into `bl W_Draw_B` with zero stack slots - the culled records are never written, so the shading pass
+// draws the full lists under the condition. The census of fast36: Ind 0. Our loop must do the same: g_fwd[w] read from these words.
+static const uint32_t k_ind_site[ETR_LS_W] = {0x334d394, 0x334d7f4, 0x334e5b8, 0x334db28, 0x334ddf8, 0x334e0f4};
+static int g_fwd[ETR_LS_W];
 
 void etr_vkn_wrap_draw_b(void *st, const void *rec, const void *P, const void *par, int32_t n, const void *geo, uint64_t x7) __attribute__((weak));   // [2.1]
 void etr_vkn_wrap_draw_ind(void *st, const void *rec, const void *P, const void *par, int32_t n, const void *geo, uint64_t x7, uint64_t ind, uint32_t off,
@@ -145,7 +150,7 @@ static void q_tab(const etr_lshd_ops *o, const uint8_t *arg, uint32_t lo, int64_
 }
 
 // ---------------------------------------------------------------- the loop
-static inline void body(const etr_lshd_ops *o, uint8_t *ctx, const uint8_t *arg, const uint8_t *ent, uint32_t *prog, uint32_t *tog, uint64_t *nd) {
+static inline void body(const etr_lshd_ops *o, uint8_t *ctx, const uint8_t *arg, const uint8_t *ent, uint32_t *prog, uint32_t *tog, uint64_t *nd, int fwd) {
     const uint8_t *L = PTR(arg, 0xc0);
     const uint64_t r0 = U64(ent, 8), r1 = U64(ent, 16);
     const uint32_t lo = (uint32_t)(r0 & 0xffff), idx = (uint32_t)(r0 >> 16 & 0x3ffff), sub = (uint32_t)(r0 >> 61);
@@ -185,18 +190,19 @@ static inline void body(const etr_lshd_ops *o, uint8_t *ctx, const uint8_t *arg,
         o->draw(0, st, D, P2, par, n, geo, U64(P2, 0), 0, 0, 0); nd[0]++;
     } else {
         o->renc(PTR(ctx, 0x6c8), 1, U64(g_base, G_REPB) + ((uint64_t)(s16 & 0x3fff) << 5));
-        o->draw(1, st, D, P2, par, n, geo, U64(P2, 0), U64(arg, 0x150), 20u * (s16 & 0x3fff), U64(arg, 0x148)); nd[1]++;
+        if (fwd) { o->draw(0, st, D, P2, par, n, geo, U64(P2, 0), 0, 0, 0); nd[0]++; }   // (fwd_direct: W_Draw_B under the condition)
+        else { o->draw(1, st, D, P2, par, n, geo, U64(P2, 0), U64(arg, 0x150), 20u * (s16 & 0x3fff), U64(arg, 0x148)); nd[1]++; }
     }
 }
 void etr_vkn_lshd_run_body(const etr_lshd_ops *o, int w, uint8_t *ctx, const uint8_t *arg, int32_t s, int32_t e, uint64_t *pend_out, int64_t *ring_out) {
-    const int li = w % 3, q = w < 3;
+    const int li = w % 3, q = w < 3, fwd = g_fwd[w];
     const uint8_t *E = PTR(arg, 0xc8) + k_eoff[li];
     const int32_t cnt = I32(PTR(arg, 0xc8), k_coff[li]);
     uint32_t prog = 0, tog = 0;
     uint64_t nd[4] = {0}, ns = 0;
     if (!q) {
         int64_t i = li == 2 ? s : 0, m = li == 2 ? (s < e ? (int64_t)e - s : 0) : (cnt < 1 ? 0 : cnt);
-        for (; m > 0; m--, i++, ns++) body(o, ctx, arg, E + 32 * i, &prog, &tog, nd);
+        for (; m > 0; m--, i++, ns++) body(o, ctx, arg, E + 32 * i, &prog, &tog, nd, fwd);
     } else {
         if (li != 2) { s = 0; e = cnt; }
         else if (s >= 1 && cnt > s) {   // (the record before the chunk is another chunk's model)
@@ -216,7 +222,7 @@ void etr_vkn_lshd_run_body(const etr_lshd_ops *o, int w, uint8_t *ctx, const uin
                 if (r0 >> 60 & 1) { ring = q_alloc(o); o->reset(PTR(ctx, 0x6c8), 1); q_tab(o, arg, lo, ring); nd[3]++; }
                 pend = r0 >> 60 & 1; lo_prev = lo;
             }
-            body(o, ctx, arg, ent, &prog, &tog, nd);
+            body(o, ctx, arg, ent, &prog, &tog, nd, fwd);
         }
         if (pend_out) { *pend_out = pend; *ring_out = ring; return; }   // (the host test's stand-in of the game's loop: its exit block is the stub's)
         o->ren(PTR(ctx, 0x6c8), 1);
@@ -400,6 +406,7 @@ int etr_vkn_lshd_build(uint32_t *t, uint64_t at, uint64_t base, uint64_t stub_en
 // ---------------------------------------------------------------- install, census, tests
 int etr_vkn_lshd_mode(void) { return g_on ? g_mode : 0; }
 void etr_vkn_lshd_stats(uint64_t out[ETR_LSC_N]) { for (int k = 0; k < ETR_LSC_N; k++) out[k] = atomic_load_explicit(&c_st[k], RLX); }
+void etr_vkn_lshd_test_fwd(int on) { for (int w = 0; w < ETR_LS_W; w++) g_fwd[w] = on; }
 void etr_vkn_lshd_test_set(uint8_t *base, int mode, const etr_lshd_ops *real) {
     g_base = base; g_mode = mode; g_on = 1; g_vok = mode == 2;
     if (real) { g_real = *real; g_real.virt = 0; }
@@ -428,6 +435,13 @@ int etr_vkn_lshd_install(uint8_t *base, uint64_t size, uint64_t text_end) {
         if (memcmp(base + k_head[w], k_head_w[w], 16) || (m == 2 && memcmp(base + k_exit[w], xw, 16))) {
             LOG(RED "[vkn] loop shade: loop %s at main+%#x / its exit main+%#x is not the expected build: off", k_wn[w], k_head[w], k_exit[w]); g_mode = 0; return -1;
         }
+    }
+    int nfwd = 0;
+    for (int w = 0; w < ETR_LS_W; w++) {   // [2.4b] the loader's fwd_direct (applied before us) or the image's call
+        uint32_t wd; memcpy(&wd, base + k_ind_site[w], 4);
+        const int64_t t = (wd & 0xfc000000u) == 0x94000000u ? (int64_t)k_ind_site[w] + 4 * (((int64_t)(wd & 0x03ffffffu) ^ 0x02000000) - 0x02000000) : -1;
+        if (t == F_B) { g_fwd[w] = 1; nfwd++; }
+        else if (t != F_IND) { LOG(RED "[vkn] loop shade: loop %s: the call at main+%#x (%08x) is neither W_DrawInd nor W_Draw_B: off", k_wn[w], k_ind_site[w], wd); g_mode = 0; return -1; }
     }
     const int wrap = etr_vkn_wrap_hooked && etr_vkn_wrap_draw_b && etr_vkn_wrap_draw_ind && etr_vkn_wrap_hooked();
     g_eng_b = base + F_B; g_eng_ind = base + F_IND;
@@ -465,8 +479,9 @@ int etr_vkn_lshd_install(uint8_t *base, uint64_t size, uint64_t text_end) {
     (void)patch; (void)jump4;
 #endif
     LOG("[vkn] loop shade (2.4): DM_VK_NATIVE_OWNLOOP_SHADE=%d: the shading loops L1 / L2 / L3 (Q main+%#x +%#x +%#x, N +%#x +%#x +%#x) of RB_DrawModelSurfaces run ours "
-        "(%s, L3 chunks: the range code's / PARREC's)%s", m, k_head[0], k_head[1], k_head[2], k_head[3], k_head[4], k_head[5],
+        "(%s, L3 chunks: the range code's / PARREC's; the indirect draws: %s)%s", m, k_head[0], k_head[1], k_head[2], k_head[3], k_head[4], k_head[5],
         wrap ? "W_Draw_B / W_DrawInd = the 2.1 twins, called directly" : "W_Draw_B / W_DrawInd = the engine's (DM_VK_NATIVE_WRAP=0)",
+        nfwd == ETR_LS_W ? "W_Draw_B as the loader's fwd_direct made them" : nfwd ? "fwd_direct in part" : "W_DrawInd, the game's records",
         m == 2 ? "; verify: ours on a copy, the game's loop in place on a second copy (its draws / binds / query ends / counter and condition calls journalled and "
                  "swallowed, its ring slots real), compared at its exit, then ours for real" : "");
     return 0;

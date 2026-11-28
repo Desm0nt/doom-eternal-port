@@ -65,6 +65,7 @@ enum { ETR_LSC_SURF = ETR_LS_W, ETR_LSC_B, ETR_LSC_IND, ETR_LSC_PROG, ETR_LSC_QU
 void etr_vkn_lshd_stats(uint64_t out[ETR_LSC_N]);
 // host tests: the image base, the mode, the real callees (NULL = the device's)
 void etr_vkn_lshd_test_set(uint8_t *base, int mode, const etr_lshd_ops *real);
+void etr_vkn_lshd_test_fwd(int on);   // [2.4b] the loader's fwd_direct as the image words would say (all six loops)
 // the trampoline / stub words for a page at `at` (host tests print them); off[0..5] heads, [6..11] exits (word indexes); -> words written
 int etr_vkn_lshd_build(uint32_t *out, uint64_t at, uint64_t base, uint64_t stub_entry, uint64_t stub_exit, uint32_t off[12]);
 #ifdef __cplusplus
