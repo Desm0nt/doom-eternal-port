@@ -9930,15 +9930,16 @@ std::unordered_map<VkRenderPass,LazyInfo> lazy_info;std::map<std::pair<VkRenderP
 // blend, count, every image binding of every stage -> handle -> id -> registered serial -> this path's image: gpu_written / uploaded and
 // the age of its last pass / storage / upload write in write_seq steps, or NONE). Same frame on both paths = which step differs.
 namespace rtdump{
-int n=-1;uint64_t ser[4];uint64_t cap=0,next_ns=0;int left=0;unsigned window=0;
+int n=-1;uint64_t ser[4];uint64_t cap=0,next_ns=0,period_ns=10000000000ull;int left=0;unsigned window=0;   // [28.11] period: DM_GFX_DRAWDUMP_RT_MS
 void init(){if(n>=0)return;n=0;const char *e=getenv("DM_GFX_DRAWDUMP_RT");if(!e || !*e || !strcmp(e,"0"))return;
     for(const char *q=e;*q && n<4;){while(*q=='#' || *q==' ')q++;char *end;const unsigned long long v=strtoull(q,&end,16);if(end==q)break;if(v)ser[n++]=v;q=*end?end+1:end;}
-    if(n)xbg_logf("NVN rtdump [ghost 27.11]: DM_GFX_DRAWDUMP_RT: %d serial(s), one present every 10 s: passes, clears, draws over them (log only)",n);}
+    if(const char *pm=getenv("DM_GFX_DRAWDUMP_RT_MS");pm && *pm){const long ms=strtol(pm,nullptr,0);if(ms>0)period_ns=uint64_t(ms)*1000000ull;}
+    if(n)xbg_logf("NVN rtdump [ghost 27.11]: DM_GFX_DRAWDUMP_RT: %d serial(s), one present every %llu ms: passes, clears, draws over them (log only)",n,(unsigned long long)(period_ns/1000000ull));}
 bool listed(const tex_t *t){if(!t)return false;for(int i=0;i<n;i++)if(ser[i]==t->serial)return true;return false;}
 bool active(){
     const uint64_t pr=stats.presents.load(std::memory_order_relaxed);if(cap && pr==cap)return true;if(cap && pr<cap)return false;
     const uint64_t now=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
-    if(now>=next_ns){next_ns=now+10000000000ull;cap=pr+1;left=240;++window;xbg_logf("NVN rtdump [ghost 27.11] window %u: present %llu",window,(unsigned long long)cap);}
+    if(now>=next_ns){next_ns=now+period_ns;cap=pr+1;left=240;++window;xbg_logf("NVN rtdump [ghost 27.11] window %u: present %llu",window,(unsigned long long)cap);}
     return false;}
 bool take(){if(left<=0)return false;--left;return true;}
 std::string tex_str(const tex_t *t,const char *pre){char b[96];snprintf(b,sizeof b,"%s%llx%s %ux%u f%#x",pre,(unsigned long long)t->serial,listed(t)?"*":"",t->d.width,t->d.height,unsigned(t->d.format));return b;}
@@ -9977,8 +9978,8 @@ void draw(int count,bool indexed){
             auto it=tt->find(int(id));if(!id || it==tt->end()){s+="unregistered (zero texture)";continue;}
             const tex_t &tx=it->second.texture;snprintf(b,sizeof b,"serial %llx %ux%u f%#x live %d, ",(unsigned long long)tx.serial,tx.d.width,tx.d.height,unsigned(tx.d.format),int(tx.mem && bindless::live(tx)));s+=b;
             s+=img_str(tx.serial);
-            {const bindless::Mirror &mm=bindless::cur_mirror();const int k2=bd.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE?-1:0;   // [28.11] what the set holds for this id (2D array)
-             if(k2>=0 && id<mm.tex[0].size()){const bindless::TexEntry &e=mm.tex[0][id];s+=e.im?(e.im==find_image(tx.serial)?"; set: this image":"; set: ANOTHER image"):e.view?"; set: ZERO texture":"; set: unset";}}
+            {const bindless::Mirror &mm=bindless::cur_mirror();const int k2=bd.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE?-1:tx.d.target==2?1:0;   // [28.11] what the set holds for this id (2D array)
+             if(k2>=0 && id<mm.tex[k2].size()){const bindless::TexEntry &e=mm.tex[k2][id];s+=e.im?(e.im==find_image(tx.serial)?"; set: this image":"; set: ANOTHER image"):e.view?"; set: ZERO texture":"; set: unset";}}
             }}
     for(size_t at=0,part=0;at<s.size();at+=900,part++)xbg_logf("%s%s",part?"NVN rtdump [ghost 27.11]   (cont.) ":"",s.substr(at,900).c_str());}
 }
