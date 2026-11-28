@@ -12,6 +12,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include "hle_etr_vkn_draw.h"
+#include "hle_etr_vkn_rec_ops.h"   // [dl 28.11] etr_vkn_ops_ctx (DIRECTDRAW=2)
 #include "hle_etr_vkn_stack.h"
 #include "hle_etr_vkn_wrap.h"
 
@@ -20,6 +21,14 @@
 void *etr_vkn_direct_hook(void *hook) __attribute__((weak));                          // hle_etr_vkn_direct.c [1.1]
 void etr_vkn_draw_wrapped(void *nvn_cb, const etr_vkn_wdraw *d) __attribute__((weak));  // hle_etr_vkn_draw.c
 void *etr_vkn_draw_native_fn(const char *name) __attribute__((weak));                   // hle_etr_vkn_draw.c
+// [dl 28.11] DM_VK_NATIVE_DIRECTDRAW: the draws of B / C / Ind straight into our recording (hle_etr_vkn_draw.h), their BindUniformBuffers
+// into the binding table of hle_etr_vkn_rec_ops.c - one context lookup a wrapper call instead of one a table call / a draw
+int etr_vkn_draw_direct_open(void *nvn_cb, etr_vkn_ddraw *h) __attribute__((weak));
+void etr_vkn_draw_direct(const etr_vkn_ddraw *h, const etr_vkn_wdraw *d) __attribute__((weak));
+int etr_vkn_draw_direct_same(void *nvn_cb, const etr_vkn_ddraw *h) __attribute__((weak));
+int etr_vkn_ops_bind_ubos_rec(void *rec, int st, int first, int n, const void *rg) __attribute__((weak));
+void *etr_vkn_ops_native_fn(const char *name) __attribute__((weak));
+const etr_vkn_ops_ctx *etr_vkn_ops_state(int ctx) __attribute__((weak));
 
 enum { A_DRAW_A = 0x328abd4, A_DRAW_B = 0x328b0d0, A_DRAW_C = 0x328b4c0, A_DRAWIND = 0x328b898, A_DRAWIND2 = 0x328bb84 };
 enum { G_O58 = 0x7658128, G_O71 = 0x7671370, G_NP0 = 0x65cc050, G_POOLTAB = 0x78e4518, IMG_MIN = 0x78e4518 + 8 * 65536 };
@@ -50,7 +59,8 @@ typedef void (*o_b)(void *, const void *, const void *, const void *, uint64_t, 
 typedef void (*o_i2)(void *, const void *, const void *, uint64_t, int32_t, uint64_t, uint64_t, const void *);
 
 static uint8_t *g_base;
-static int g_mode, g_on, g_hooks;
+static int g_mode, g_on, g_hooks, g_dd = 1;   // [dl 28.11] g_dd: DM_VK_NATIVE_DIRECTDRAW
+static void *g_nat_ubos;                      // [dl 28.11] hle_etr_vkn_rec_ops.c's BindUniformBuffers (the cell must hold it)
 static void *g_orig[ETR_WR_N], *g_eng[2], *g_nat[4];
 
 // ---------------------------------------------------------------- memory
@@ -165,15 +175,36 @@ static inline int np0_set(void) { const uint32_t *p = PTR(g_base, G_NP0); return
 
 // ---------------------------------------------------------------- the twins
 // W_BindUBOs 0x328ae24: the skinning block of vertex slot 2, BindUniformBuffers(VERTEX, 0, 3) and, with fragment blocks, (FRAGMENT, 0, 2)
-static void t_ubos(uint8_t *st) {
+static _Atomic uint32_t g_dd_told;
+static void dd_bad(const char *what) {
+    TC(ETR_WRC_DDBAD, 1);
+    if (atomic_fetch_add(&g_dd_told, 1) < 4) LOG(RED "[vkn] wrap direct [dl] verify: %s", what);
+}
+// [dl 28.11] BindUniformBuffers straight into the table of the recording h holds (=2: then through the cell too, the table compared)
+static void dd_ubos(const etr_vkn_ddraw *h, void *cb, int stage, int n, const void *rg) {
+    if (etr_vkn_ops_bind_ubos_rec(h->r, stage, 0, n, rg) < 0) { ((f_ubos)cell(C_UBOS))(cb, stage, 0, n, rg); TC(ETR_WRC_TABLE, 1); return; }
+    TC(ETR_WRC_DUBOS, 1);
+    if (g_dd != 2) return;
+    const etr_vkn_ops_ctx *s = etr_vkn_ops_state ? etr_vkn_ops_state(h->i) : NULL;
+    etr_vkn_range was[3]; memset(was, 0, sizeof was); if (s) memcpy(was, s->ub[stage], sizeof was);
+    ((f_ubos)cell(C_UBOS))(cb, stage, 0, n, rg);
+    TC(ETR_WRC_DDCMP, 1);
+    if (!s || memcmp(was, s->ub[stage], sizeof was) || memcmp(was, rg, 16 * (size_t)n)) dd_bad("BindUniformBuffers: the table differs from what the cell writes");
+}
+static void t_ubos(uint8_t *st, const etr_vkn_ddraw *h) {
     if (I32(st, 0x5a8) != -1) {
         const uint8_t *o = PTR(g_base, G_O58);
         const uint64_t a = gba_idx(U16(o, 0x504)) + U32(o, 0x4f8) + (uint64_t)(int64_t)I32(st, 0x5a8);
         W64(st, 0x328, a); W64(st, 0x330, 0x10000);
     }
     void *cb = PTR(st, 0x5b8); W8(cb, 0x10, 1);
-    ((f_ubos)cell(C_UBOS))(cb, 0, 0, 3, st + 0x308); TC(ETR_WRC_TABLE, 1);
-    if (U8(st, 0x6d)) { cb = PTR(st, 0x5b8); W8(cb, 0x10, 1); ((f_ubos)cell(C_UBOS))(cb, 1, 0, 2, st + 0x3e8); TC(ETR_WRC_TABLE, 1); }
+    if (h) dd_ubos(h, cb, 0, 3, st + 0x308);
+    else { ((f_ubos)cell(C_UBOS))(cb, 0, 0, 3, st + 0x308); TC(ETR_WRC_TABLE, 1); }
+    if (U8(st, 0x6d)) {
+        cb = PTR(st, 0x5b8); W8(cb, 0x10, 1);
+        if (h) dd_ubos(h, cb, 1, 2, st + 0x3e8);
+        else { ((f_ubos)cell(C_UBOS))(cb, 1, 0, 2, st + 0x3e8); TC(ETR_WRC_TABLE, 1); }
+    }
 }
 // W_BindVB 0x328a46c up to its call: the vertex ranges of geo into st+0x270.. (+ the extra stream); -> the count of the bind
 static int t_vb_mem(uint8_t *st, const uint8_t *geo, const uint8_t *P) {
@@ -201,6 +232,10 @@ static inline uint64_t idx_addr(const uint8_t *geo) { return gba_idx(U16(geo, 0x
 static inline int fusable(int ind) {
     return g_nat[0] && etr_vkn_draw_wrapped && eff(C_UBU) == g_nat[0] && eff(C_VBS) == g_nat[1] && eff(ind ? C_DRAWI : C_DRAW) == g_nat[ind ? 3 : 2];
 }
+// [dl 28.11] may this wrapper call's draws go straight into our recording? (the cells reach our natives, the functions are linked)
+static inline int dd_ok(int ind) {
+    return g_dd && g_nat_ubos && etr_vkn_draw_direct_open && etr_vkn_draw_direct && etr_vkn_ops_bind_ubos_rec && !t_j && eff(C_UBOS) == g_nat_ubos && fusable(ind);
+}
 static void one_call(void *cb, const etr_vkn_wdraw *d) {
     if (t_j) {   // =2: the journal of what the three entries would have got
         jl(J_UBU, P2U(cb), d->ubo_buf, d->ubo_size, (uint64_t)d->ubo_off, d->ubo_n, fnv(d->ubo_data, d->ubo_n));
@@ -212,8 +247,8 @@ static void one_call(void *cb, const etr_vkn_wdraw *d) {
     etr_vkn_draw_wrapped(cb, d); TC(ETR_WRC_FUSED, 1);
 }
 // one draw of W_Draw_B / W_Draw_C / W_DrawInd, its 16 bytes already at st+8: UpdateUniformBuffer, W_BindVB, the draw
-static void t_draw3(uint8_t *st, const uint8_t *geo, const uint8_t *P, int ind, int prim, int itype, uint64_t ib, uint64_t ind_addr) {
-    const int fz = fusable(ind);
+static void t_draw3(uint8_t *st, const uint8_t *geo, const uint8_t *P, int ind, int prim, int itype, uint64_t ib, uint64_t ind_addr, const etr_vkn_ddraw *h) {
+    const int fz = h || fusable(ind);
     void *cb = PTR(st, 0x5b8); const uint64_t buf = U64(st, 0x388), sz = U64(st, 0x390); W8(cb, 0x10, 1);
     if (!fz) { ((f_ubu)cell(C_UBU))(cb, buf, sz, 0, 16, st + 8); TC(ETR_WRC_TABLE, 1); }
     const int nvb = t_vb_mem(st, geo, P);
@@ -226,6 +261,11 @@ static void t_draw3(uint8_t *st, const uint8_t *geo, const uint8_t *P, int ind, 
     if (fz) {
         const etr_vkn_wdraw d = {.ubo_buf = buf, .ubo_size = sz, .ubo_off = 0, .ubo_n = 16, .ubo_data = st + 8, .has_ubo = 1, .has_vb = 1, .nvb = nvb, .vb = st + 0x270,
                                  .ind = ind, .prim = prim, .itype = itype, .count = count, .ib = ib, .ind_addr = ind_addr};
+        if (h) {   // [dl 28.11]
+            if (g_dd == 2) { TC(ETR_WRC_DDCMP, 1); if (!etr_vkn_draw_direct_same || !etr_vkn_draw_direct_same(cb, h)) dd_bad("the draw's context lookup differs from the wrapper call's"); }
+            etr_vkn_draw_direct(h, &d); TC(ETR_WRC_DDRAW, 1); TC(ETR_WRC_FUSED, 1);
+            return;
+        }
         one_call(cb, &d);
         return;
     }
@@ -244,14 +284,16 @@ static void tw_bci(int kind, uint8_t *st, const uint8_t *rec, const uint8_t *P, 
     const uint16_t c_hi = U16(par, 2); const uint64_t c_q = U64(par, 8);
     const int b_itype = kind == 0 ? I32(P, 0x98) : 1, b_prim = kind == 0 ? I32(P, 0x9c) : 4;
     ubo_rec(st, rec);
-    t_ubos(st);
+    etr_vkn_ddraw hd, *h = NULL;   // [dl 28.11] DM_VK_NATIVE_DIRECTDRAW: the context once for the call
+    if (dd_ok(kind == 2) && etr_vkn_draw_direct_open(PTR(st, 0x5b8), &hd)) h = &hd;
+    t_ubos(st, h);
     if (n < 1) return;
     for (uint32_t i = 0; i < (uint32_t)n; i++, geo += 0x148) {
         W16(st, 8, (uint16_t)i);
         if (kind == 1) { W16(st, 0xa, c_hi); W32(st, 0xc, (uint32_t)s3 + i); W64(st, 0x10, c_q); }
         else memcpy(st + 0xa, p14, 14);
-        if (kind == 2) t_draw3(st, geo, P, 1, 4, 1, s2, s0 + (uint64_t)(int64_t)(int32_t)((uint32_t)s1 + 0x14u * i));
-        else t_draw3(st, geo, P, 0, b_prim, b_itype, 0, 0);
+        if (kind == 2) t_draw3(st, geo, P, 1, 4, 1, s2, s0 + (uint64_t)(int64_t)(int32_t)((uint32_t)s1 + 0x14u * i), h);
+        else t_draw3(st, geo, P, 0, b_prim, b_itype, 0, 0, h);
     }
 }
 // W_Draw_A 0x328abd4 (ind 0) / W_DrawInd2 0x328bb84 (ind 1): the word, the program, the blocks, the 16 bytes, W_VB2, one draw
@@ -266,7 +308,7 @@ static void tw_a(int ind, uint8_t *st, const uint8_t *prog, const uint8_t *geo, 
         W64(st, 0x28, U64(prog, 0x38));
     }
     W64(st, 0x20, (uint64_t)(uintptr_t)prog);
-    t_ubos(st);
+    t_ubos(st, NULL);
     const int vb2 = U32(geo, 0x114) != 0, fz = !vb2 && fusable(ind);
     void *cb = PTR(st, 0x5b8); const uint64_t buf = U64(st, 0x388), sz = U64(st, 0x390); W8(cb, 0x10, 1);
     if (!fz) { ((f_ubu)cell(C_UBU))(cb, buf, sz, 0, 16, st + 8); TC(ETR_WRC_TABLE, 1); }
@@ -408,6 +450,8 @@ int etr_vkn_wrap_mode(void) { return g_on ? g_mode : 0; }
 static void natives(void) {
     for (int k = 0; k < 4; k++) g_nat[k] = etr_vkn_draw_native_fn ? etr_vkn_draw_native_fn(k_nat_name[k]) : NULL;
     for (int k = 0; k < 4; k++) if (!g_nat[k]) { memset(g_nat, 0, sizeof g_nat); break; }
+    g_nat_ubos = etr_vkn_ops_native_fn ? etr_vkn_ops_native_fn("nvnCommandBufferBindUniformBuffers") : NULL;   // [dl 28.11]
+    const char *e = getenv("DM_VK_NATIVE_DIRECTDRAW"); g_dd = e && *e ? (int)strtol(e, NULL, 0) : 1; if (g_dd < 0 || g_dd > 2) g_dd = 1;
 }
 void etr_vkn_wrap_test_mode(uint8_t *base, int mode) {
     g_base = base; g_mode = mode; g_on = 1; g_hooks = 1; natives();
@@ -464,9 +508,10 @@ void etr_vkn_wrap_install(uint8_t *base, uint64_t size, uint64_t text_end) {
 #endif
     g_hooks = 1;
     LOG("[vkn] wrap (2.1): DM_VK_NATIVE_WRAP=%d: the five draw wrappers hooked (W_Draw_A main+%#x, W_Draw_B +%#x, W_Draw_C +%#x, W_DrawInd +%#x, W_DrawInd2 +%#x): %s; "
-        "the one call per draw %s", m, A_DRAW_A, A_DRAW_B, A_DRAW_C, A_DRAWIND, A_DRAWIND2,
+        "the one call per draw %s; [dl] DM_VK_NATIVE_DIRECTDRAW=%d: B / C / Ind %s", m, A_DRAW_A, A_DRAW_B, A_DRAW_C, A_DRAWIND, A_DRAWIND2,
         m == 2 ? "the C twins for real + the originals on a copy of the context, journals and cache compared" : "the C twins write the engine's cache",
-        g_nat[0] ? "when the NVN cells hold the draw package's natives (else the twins call through the cells)" : "unavailable (no draw package natives): the twins call through the cells");
+        g_nat[0] ? "when the NVN cells hold the draw package's natives (else the twins call through the cells)" : "unavailable (no draw package natives): the twins call through the cells",
+        g_dd, !g_dd ? "as 2.1 (BindUniformBuffers through the cell, one lookup a draw)" : g_nat_ubos && g_nat[0] ? (g_dd == 2 ? "straight into our recording, each also through the cells and compared" : "straight into our recording (one context lookup a wrapper call, BindUniformBuffers into the table)") : "unavailable (no natives): through the cells");
 }
 void etr_vkn_wrap_census(void) {
     if (!g_on || !g_mode || !g_hooks) return;
@@ -478,11 +523,14 @@ void etr_vkn_wrap_census(void) {
     const uint64_t calls = d[0] + d[1] + d[2] + d[3] + d[4];
     const int red = d[ETR_WRC_JBAD] || d[ETR_WRC_CBAD] || d[ETR_WRC_GBAD];
     LOG("%s[vkn] wrap/10s (2.1): calls A %llu B %llu C %llu Ind %llu Ind2 %llu; draws %llu, one call %llu (%.1f %%), NVN table calls of the twins %llu (%.2f a draw, "
-        "BindUniformBuffers / BindProgram / the cells' path), original (nvnPrivate0) %llu; verify: compared %llu, journal apart %llu, cache apart %llu, getters apart %llu",
-        red ? RED : "", (unsigned long long)d[0], (unsigned long long)d[1], (unsigned long long)d[2], (unsigned long long)d[3], (unsigned long long)d[4],
+        "BindUniformBuffers / BindProgram / the cells' path), original (nvnPrivate0) %llu; verify: compared %llu, journal apart %llu, cache apart %llu, getters apart %llu; "
+        "[dl] direct: draws %llu, BindUniformBuffers into the table %llu (%.2f a draw), =2 compared %llu, apart %llu",
+        red || d[ETR_WRC_DDBAD] ? RED : "", (unsigned long long)d[0], (unsigned long long)d[1], (unsigned long long)d[2], (unsigned long long)d[3], (unsigned long long)d[4],
         (unsigned long long)d[ETR_WRC_DRAWS], (unsigned long long)d[ETR_WRC_FUSED], d[ETR_WRC_DRAWS] ? 100.0 * (double)d[ETR_WRC_FUSED] / (double)d[ETR_WRC_DRAWS] : 0.0,
         (unsigned long long)d[ETR_WRC_TABLE], d[ETR_WRC_DRAWS] ? (double)d[ETR_WRC_TABLE] / (double)d[ETR_WRC_DRAWS] : 0.0, (unsigned long long)d[ETR_WRC_NP0],
-        (unsigned long long)d[ETR_WRC_CMP], (unsigned long long)d[ETR_WRC_JBAD], (unsigned long long)d[ETR_WRC_CBAD], (unsigned long long)d[ETR_WRC_GBAD]);
+        (unsigned long long)d[ETR_WRC_CMP], (unsigned long long)d[ETR_WRC_JBAD], (unsigned long long)d[ETR_WRC_CBAD], (unsigned long long)d[ETR_WRC_GBAD],
+        (unsigned long long)d[ETR_WRC_DDRAW], (unsigned long long)d[ETR_WRC_DUBOS], d[ETR_WRC_DDRAW] ? (double)d[ETR_WRC_DUBOS] / (double)d[ETR_WRC_DDRAW] : 0.0,
+        (unsigned long long)d[ETR_WRC_DDCMP], (unsigned long long)d[ETR_WRC_DDBAD]);
     (void)calls;
 }
 #endif

@@ -166,9 +166,9 @@ static void run_memo(void) {
     g_since = mk_seq; frame_begin(1);
     void *d7 = cbuf(7, 1); cb = etr_vkn_rec_cb(etr_vkn_rec_cur(d7));
     m_begin(d7, 7, &g_tex[7], &g_tex[CTX_N]); m_draw(d7, 7); m_draw(d7, 8);
-    const uint64_t r0 = etr_vkn_draw_stat("mm_res");
+    const uint64_t r0 = etr_vkn_draw_stat("mm_res") + etr_vkn_draw_stat("s0_rb");
     treg(41, &g_mt[1]); m_draw(d7, 9);                   // [3.14б] an id no binding reads registered: only the draw record is resolved again
-    if (fast == 1) CHECK_EQ(etr_vkn_draw_stat("mm_res") - r0, getenv("DM_VK_NATIVE_MEMO_TEXID") ? 5 : 1);   // (=0: the epoch moved - the four textures too)
+    if (fast == 1) CHECK_EQ(etr_vkn_draw_stat("mm_res") + etr_vkn_draw_stat("s0_rb") - r0, getenv("DM_VK_NATIVE_MEMO_TEXID") ? 5 : 1);   // (=0: the epoch moved - the four textures too; [dl 28.11] SET0FAST: the record rebased)
     frame_end(1);
     CHECK_EQ(count_ops(cb, MK_E_DRAW_IDX), 3);
     if (fast == 1) CHECK(etr_vkn_draw_stat("mm_fresh") >= 2);

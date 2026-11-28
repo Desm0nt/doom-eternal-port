@@ -1023,8 +1023,10 @@ typedef struct { VkDescriptorType t; VkBuffer buf; uint64_t off, range; VkImageV
 // sink = the zeroed storage block of the recording
 typedef struct { uint8_t vol, sink, tex, k[3]; uint32_t t; vkn_img *im; } rinfo;
 typedef struct { uint64_t a, b, c; } bin;   // a binding's inputs
+static __thread struct { int armed, pool, pw, rr; uint64_t lo, hi; } t_s0;   // [dl 28.11] SET0FAST: what resolve_one / buf_desc saw (the rebase's facts)
 typedef struct memo {
     const struct gprog *g; VkDescriptorSetLayout dsl; uint64_t rec, mgen, tgen, sgen, used; VkDescriptorSet set; uint32_t cap; int ok;
+    uint64_t mkey, sink_rec;   // [dl 28.11] SET0FAST (hle_etr_vkn_set0.inc): the material key of the memo; the recording its sink descriptors belong to
     bin *in; rdesc *d; rinfo *ri;
 } memo;
 typedef struct dctx {
@@ -1250,6 +1252,7 @@ static int buf_desc(dctx *c, rdesc *d, uint64_t addr, uint64_t n, int storage, i
         }
     VkBuffer b = VK_NULL_HANDLE; uint64_t off = 0;
     const int rr = etr_vkn_lk_resolve(LK(c), (const void *)(uintptr_t)addr, n, &b, &off);   // [2.13] our pools, virtual pools through their physical pages; [3.14] cached
+    if (t_s0.armed) t_s0.rr = rr;   // [dl 28.11]
     if (rr == ETR_RES_VIRT) { KA(c, c_ubo_virt, 1); rk(ri, K_c_ubo_virt); }
     if (rr < 0 && skipped) { ri->vol = 1; return ov_desc(c, d, skipped, n, dynamic); }   // [3.7] memory without a buffer: today's 4 KB copy, not one of n bytes
     if (rr < 0) {   // [2.13] a uniform block in engine memory without a buffer: its bytes into the ring now (a storage block may be GPU-written: not copied)
@@ -1359,7 +1362,9 @@ static int resolve_one(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, float
             }
         if (!over) {
             uint64_t plo = 0, phi = 0; int pw = 0;
-            if (etr_vkn_lk_pool(LK(c), (const void *)(uintptr_t)r.addr, 1, &plo, &phi, &pw) && r.addr + n > phi) n = phi - r.addr;   // (rounding past the pool end)
+            const int pf = etr_vkn_lk_pool(LK(c), (const void *)(uintptr_t)r.addr, 1, &plo, &phi, &pw);
+            if (pf && r.addr + n > phi) n = phi - r.addr;   // (rounding past the pool end)
+            if (t_s0.armed) { t_s0.pool = pf; t_s0.lo = plo; t_s0.hi = phi; t_s0.pw = pw; }   // [dl 28.11]
         }
         if (buf_desc(c, d, r.addr, n, storage, dyn, skip, ri)) return -1;
         break;
@@ -1473,6 +1478,8 @@ static memo *memo_get(dctx *c, const gprog *g) {
     m->used = ++c->mm_tick;
     return m;
 }
+static VkDescriptorSet set_for(dctx *c, const gprog *g, const resolved *rs);
+#include "hle_etr_vkn_set0.inc"   // [dl 28.11] DM_VK_NATIVE_SET0FAST
 // ---- the set cache (per context, by content; no vkResetDescriptorPool: a full cache or pool list starts a new generation) ----
 static void pool_destroy(void *p) { const vkn_dev *d = vkn_device(); if (d) vkDestroyDescriptorPool(d->dev, (VkDescriptorPool)(uintptr_t)p, NULL); }
 static void new_generation(dctx *c) {
@@ -1871,11 +1878,15 @@ static int draw_set_fast(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int
     t_last_rs = NULL;
     t_draw_ctx = i;   // [pic29]
     if (etr_vkn_stale_draw_key) etr_vkn_stale_draw_key(g->skey[4] ? g->skey[4] : g->skey[0]);   // [С4/1 fast30]
-    memo *m = memo_get(c, g);
+    memo *m = g_set0 ? NULL : memo_get(c, g);
     c->last_m = m;
     VkDescriptorSet set = VK_NULL_HANDLE;
     uint32_t ndyn = 0;
-    if (!m) {   // (no memory for a memo: today's way)
+    if (g_set0) {   // [dl 28.11] hle_etr_vkn_set0.inc
+        const int r0 = s0_run(c, g, st, i, vw, vh, &rs, &m, &set);
+        c->last_m = r0 ? NULL : m;
+        if (r0) return -1;
+    } else if (!m) {   // (no memory for a memo: today's way)
         if (resolve(c, g, st, vw, vh, &rs) || !(set = set_for(c, g, &rs))) return -1;
     } else {
         const uint64_t mg = vkn_pool_map_gen(), tg = g_memo_texid ? etr_vkn_tex_rec_gen() : etr_vkn_tex_epoch ? etr_vkn_tex_epoch() : 0;   // [3.14б] (records only: the id's own count is an input)
@@ -2905,6 +2916,7 @@ STATE_OBJ_FN(n_bind_poly, "nvnCommandBufferBindPolygonState")
 VTX_STATE_FN(n_bind_vattr, "nvnCommandBufferBindVertexAttribState")
 VTX_STATE_FN(n_bind_vstream, "nvnCommandBufferBindVertexStreamState")
 // [2.1 27.11] the one call per draw of hle_etr_vkn_wrap.c (hle_etr_vkn_draw.h): n_update_ubo + n_bind_vbufs + draw() with one dc_of
+static void wdraw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, const etr_vkn_wdraw *d);
 void etr_vkn_draw_wrapped(void *nvn_cb, const etr_vkn_wdraw *d) {
     NVNcommandBuffer *nc = (NVNcommandBuffer *)nvn_cb;
     etr_vkn_rec *r; int i; VkCommandBuffer cb;
@@ -2916,6 +2928,23 @@ void etr_vkn_draw_wrapped(void *nvn_cb, const etr_vkn_wdraw *d) {
         else n_draw_elements(nc, (NVNdrawPrimitive)d->prim, (NVNindexType)d->itype, d->count, d->ib);
         return;
     }
+    wdraw_body(c, r, i, cb, d);
+}
+// [dl 28.11] DM_VK_NATIVE_DIRECTDRAW (hle_etr_vkn_draw.h): the lookup once a wrapper call, the draws without it
+int etr_vkn_draw_direct_open(void *nvn_cb, etr_vkn_ddraw *h) {
+    etr_vkn_rec *r; int i; VkCommandBuffer cb;
+    dctx *c = dc_of(nvn_cb, &r, &i, &cb);
+    if (!c) return 0;
+    h->c = c; h->r = r; h->i = i; h->cb = (void *)cb; h->nc = nvn_cb;
+    return 1;
+}
+int etr_vkn_draw_direct_same(void *nvn_cb, const etr_vkn_ddraw *h) {
+    etr_vkn_rec *r; int i; VkCommandBuffer cb;
+    dctx *c = dc_of(nvn_cb, &r, &i, &cb);
+    return c && (void *)c == h->c && (void *)r == h->r && i == h->i && (void *)cb == h->cb && nvn_cb == h->nc;
+}
+void etr_vkn_draw_direct(const etr_vkn_ddraw *h, const etr_vkn_wdraw *d) { wdraw_body((dctx *)h->c, (etr_vkn_rec *)h->r, h->i, (VkCommandBuffer)h->cb, d); }
+static void wdraw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, const etr_vkn_wdraw *d) {
     if (d->has_ubo) {   // n_update_ubo
         const uint64_t t0 = vkn_mprof_pre_begin((uint32_t)i);
         if (etr_vkn_ghost_mem && d->ubo_off >= 0) etr_vkn_ghost_mem(ETR_GW_UBO, i, d->ubo_buf + (uint64_t)d->ubo_off, d->ubo_n);
@@ -2955,6 +2984,7 @@ uint64_t etr_vkn_draw_stat(const char *n) {
     kfold();   // [3.14]
     static const struct { const char *n; _Atomic uint64_t *c; } t[] = {
         {"uw_mem", &c_uw_mem}, {"uw_ov", &c_uw_ov}, {"uw_ov_diff", &c_uw_ov_diff}, {"ov_inner", &c_ov_inner},   // [fast32]
+        {"s0_rb", &c_s0_rb}, {"s0_rbno", &c_s0_rbno}, {"s0_way", &c_s0_way}, {"s0_seed", &c_s0_seed}, {"s0_cold", &c_s0_cold}, {"s0_keep", &c_s0_keep}, {"s0_vcmp", &c_s0_vcmp}, {"s0_vmis", &c_s0_vmis},   // [dl 28.11]
         {"draws", &c_draw}, {"draws_ind", &c_draw_ind}, {"vb", &c_vb}, {"ubu", &c_ubu}, {"ubu_fail", &c_ubu_fail}, {"ubu_big", &c_ubu_big}, {"ovl_hits", &c_ovl_hits},
         {"mrg_lone", &c_mrg_lone}, {"mp_memo", &c_mp_memo}, {"mw_hit", &c_mw_hit}, {"mw_new", &c_mw_new}, {"mrg_cmds", &c_mrg_cmds}, {"mrg_draws", &c_mrg_draws}, {"mt_ok", &c_mt_ok}, {"mt_bad", &c_mt_bad}, {"mc_bind", &c_mc_bind}, {"draw_fold", &c_draw_fold},   // [3.6б]
         {"set_new", &c_set_new}, {"set_hit", &c_set_hit}, {"set_bind", &c_set_bind}, {"set_fast", &c_set_fast}, {"heap_bind", &c_heap_bind}, {"vb_bind", &c_vb_bind},
@@ -3047,6 +3077,7 @@ void etr_vkn_draw_census(void) {
         const double nd = d ? (double)d : 1.0;
         const uint64_t mh = atomic_load(&c_mm_hit), mr = atomic_load(&c_mm_res), vm = atomic_load(&c_v_mis);
         vkn_pool_stats vps; vkn_pool_stats_get(&vps);   // [3.14б]
+        if (g_set0) { char s0b[600]; s0_census(s0b, sizeof s0b); LOG("%s%s", atomic_load(&c_s0_vmis) ? RED : "", s0b); }   // [dl 28.11]
         LOG("%s[vkn] drawfast [3.14] DM_VK_NATIVE_DRAWFAST=%d: draws %llu; program sets from the memo %llu (nothing resolved %llu), looked up %llu, memos made %llu (fresh %llu); "
             "bindings reused %llu, resolved %llu (never reusable %llu) = %.1f / %.1f a draw; lookups through the context caches: hits %llu, misses %llu (%.2f a draw), emptied %llu, "
             "runs past the cache %llu; texture views: from the thread cache %llu, under the lock %llu (lock waits %llu); support blocks looked up %llu; "
@@ -3103,6 +3134,8 @@ void etr_vkn_draw_install(const void *main_base, uint64_t main_size) {
     g_fast = etr_vkn_pol_int(VKN_RB_DRAWFAST, "DM_VK_NATIVE_DRAWFAST", 1);   /* [4.1] */ if (g_fast < 0 || g_fast > 2) g_fast = 1;   // [3.14]
     g_shc = etr_vkn_shc_atlas && etr_vkn_pol_int(VKN_RB_SHCACHE, "DM_VK_NATIVE_SHCACHE", 1) > 0;   // [4.6 27.11] [4.1] (hle_etr_vkn_shcache.c installs after this file; it answers nothing before)
     g_memo_texid = env_int("DM_VK_NATIVE_MEMO_TEXID", 1) != 0 && etr_vkn_tex_id_gen && etr_vkn_tex_rec_gen;   // [3.14б]
+    g_set0 = g_fast ? env_int("DM_VK_NATIVE_SET0FAST", 1) : 0; if (g_set0 < 0 || g_set0 > 2) g_set0 = 1;   // [dl 28.11] (the memo's: DRAWFAST)
+    LOG("[vkn] set0 [dl]: DM_VK_NATIVE_SET0FAST=%d (%s)", g_set0, g_set0 ? "dynamic blocks rebased in their pool, a memo per material of a program, memos kept over a new recording" : "the memo of 3.14 as it was");
     if (etr_vkn_tex_idc_on) etr_vkn_tex_idc_on(g_fast != 0);
     vkn_pool_set_rd_local(g_fast != 0); etr_vkn_lk_set_verify(g_fast == 2);
     g_uboword = env_int("DM_VK_NATIVE_UBOWORD", 1) != 0;   // [fast32]
