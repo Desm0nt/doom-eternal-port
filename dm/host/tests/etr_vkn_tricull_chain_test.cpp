@@ -16,6 +16,7 @@
 extern "C" size_t etr_vkn_spv_graphics(const uint32_t *w, size_t n, uint32_t stage, uint32_t *applied, uint32_t **out);
 extern "C" void etr_vkn_spv_test_cfg(uint32_t sg_size, uint32_t sg_stages, uint32_t sg_ops, int warp32, int lone_wide, int lighting_warp32, const char *keys, int cs, int tidy_on);
 extern "C" int etr_vkn_tricull_gs_passthrough(const uint32_t *w, size_t n, uint32_t *locs, const char **why);
+extern "C" int etr_vkn_gsdead_sink(const uint32_t *w, size_t n, uint32_t binding, uint32_t **out, size_t *on, const char **why);   // [2.5 28.11]
 extern "C" int etr_vkn_tricull_fs_iface(const uint32_t *vs, size_t nvs, const uint32_t *fs, size_t nfs, const char **why);
 extern "C" const vkn_dev *vkn_device(void) { return nullptr; }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(VkPhysicalDevice, VkPhysicalDeviceProperties2 *) {}
@@ -52,7 +53,7 @@ int main() {
     closedir(d);
     for (int tidy = 0; tidy < 2; tidy++) {
         etr_vkn_spv_test_cfg(64, 0x3f, 0x6ff, 0, 1, 0, "", 1, tidy);
-        int n = 0, ok = 0, rewritten = 0;
+        int n = 0, ok = 0, rewritten = 0, sunk = 0;
         for (const std::string &f : gs) {
             uint32_t st = 0; std::vector<uint32_t> w;
             if (!bundle(std::string(dir) + "/" + f, &st, w) || st != 3) continue;
@@ -60,8 +61,17 @@ int main() {
             const char *why = nullptr; const int v = etr_vkn_tricull_gs_passthrough(c.data(), c.size(), nullptr, &why);
             n++; ok += v == 1; rewritten += a != 0;
             if (v != 1) printf("  %s (chain %#x): %d (%s)\n", f.c_str(), a, v, why);
+            int got = 0;   // [2.5 28.11] the sink of s1 on the FINAL words (the pack's s1 sits at binding 15 or 21): changes, the verdict kept
+            for (uint32_t b : {15u, 21u}) {
+                uint32_t *o = nullptr; size_t on = 0; const char *y = nullptr; const int r = etr_vkn_gsdead_sink(c.data(), c.size(), b, &o, &on, &y);
+                if (r > 0) { got++; const char *y2 = nullptr; const int v2 = etr_vkn_tricull_gs_passthrough(o, on, nullptr, &y2); if (v2 != v) printf("  %s: verdict %d after the sink of %u\n", f.c_str(), v2, b); CHECK(v2 == v); }
+                else CHECK(r == -1 && y && !strcmp(y, "no storage block at that binding"));
+                free(o);
+            }
+            sunk += got >= 1;   // (some families have s0 / s1 at 15 and 21: both sink; the real slot is in etr_vkn_gsdead_test)
         }
-        printf("chain tidy %d: geometry bundles %d, rewritten by the chain %d, pass-through proven after it %d\n", tidy, n, rewritten, ok);
+        printf("chain tidy %d: geometry bundles %d, rewritten by the chain %d, pass-through proven after it %d, s1 sunk after it %d\n", tidy, n, rewritten, ok, sunk);
+        CHECK(sunk == n);
         CHECK(n > 0); CHECK(ok == n);
         uint32_t s1 = 0, s2 = 0; std::vector<uint32_t> vs, fs;
         if (bundle(std::string(dir) + "/d9c7250c888586b0.xgs", &s1, vs) && bundle(std::string(dir) + "/cd11386aed458a00.xgs", &s2, fs)) {

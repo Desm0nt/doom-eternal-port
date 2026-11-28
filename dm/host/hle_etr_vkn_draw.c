@@ -118,6 +118,7 @@
 #include "hle_etr_vkn_sort.h"    // [3.6 / 3.8 26.11] the sort of order-free draws, the pass census
 #include "hle_etr_vkn_pc16.h"    // [3.7] the 16 bytes per draw as push constants (the SPIR-V rewrite)
 #include "hle_etr_vkn_tricull.h" // [3.15 26.11] the pre-pass without the culling geometry stage
+#include "hle_etr_vkn_gsdead.h"  // [2.5 28.11] the culling GS's compacted index buffer not kept when nobody uses it
 #include "hle_etr_vkn_ncull.h"   // [3.15б 27.11] our compute cull for the shading pass (the records the dropped stage wrote)
 #include "hle_etr_vkn_prebig.h"   // [2.6 count 27.11] the census of "pre-pass only for big occluders" (DM_VK_NATIVE_PREBIG_COUNT=1)
 #include "hle_etr_vkn_warm.h"    // [3.3] the warm-up: a program is ready, the doors its replay builds through (end of this file)
@@ -220,6 +221,10 @@ __attribute__((weak)) void etr_vkn_tricull_note_draw(int dropped, uint32_t count
 __attribute__((weak)) void etr_vkn_tricull_census(void) {}
 __attribute__((weak)) int etr_vkn_tricull_mode(void) { return 0; }
 __attribute__((weak)) void etr_vkn_tricull_note_bindings(int n) { (void)n; }
+// [2.5 28.11] hle_etr_vkn_gsdead.c (weak: a link without it - and every host test - never shrinks the buffer, nothing to sink)
+__attribute__((weak)) int etr_vkn_gsdead_applied(void) { return 0; }
+__attribute__((weak)) int etr_vkn_gsdead_sink(const uint32_t *w, size_t n, uint32_t binding, uint32_t **out, size_t *on, const char **why) { (void)w; (void)n; (void)binding; *out = NULL; *on = 0; if (why) *why = "no gsdead"; return -1; }
+__attribute__((weak)) void etr_vkn_gsdead_note_kept(int rc) { (void)rc; }
 // [3.15б 27.11] hle_etr_vkn_ncull.c (weak: a link without it notes nothing; the stage then stays - tricull asks the writer)
 __attribute__((weak)) void etr_vkn_ncull_note(int ctx, VkCommandBuffer cb, uint64_t serial, const etr_vkn_ncull_in *in) { (void)ctx; (void)cb; (void)serial; (void)in; }
 __attribute__((weak)) int etr_vkn_ncull_pending(int ctx) { (void)ctx; return 0; }
@@ -773,6 +778,22 @@ static int gbuild(gprog *g) {
                 g->nb = (uint16_t)o;
             }
         }
+    }
+    if (!rc && g->mod[3] && etr_vkn_gsdead_applied()) {   // [2.5 28.11] a geometry stage that stays while s1 is 64 KB: its accesses to s1 removed (nobody reads s1)
+        int bi = -1; for (int k = 0; k < g->nb; k++) if (g->bst[k] == 3 && g->b[k].source == S_STORAGE && g->b[k].slot == 1) { bi = k; break; }
+        uint32_t *so = NULL; size_t sn = 0; const char *why = "";
+        const int sr = bi < 0 ? 0 : etr_vkn_gsdead_sink(words[3], nw[3], g->b[bi].binding, &so, &sn, &why);
+        if (sr > 0) {
+            VkShaderModule m = vkn_module_create(so, sn);
+            if (!m) rc = gfail(g, GW_MODULE);
+            else { vkn_module_destroy(g->mod[3]); g->mod[3] = m; g->spv_words += (uint32_t)sn; g->spv_words -= (uint32_t)nw[3]; free(words[3]); words[3] = so; nw[3] = sn; so = NULL; }
+        } else if (sr < 0) {
+            static _Atomic int told; if (atomic_fetch_add(&told, 1) < 4)
+                LOG(RED "[vkn] gsdead [2.5]: the geometry stage %016llx stays and its accesses to the compacted index buffer (binding %u) cannot be removed: %s - it writes past the 64 KB buffer",
+                    (unsigned long long)g->skey[3], bi >= 0 ? g->b[bi].binding : 0u, why);
+        }
+        free(so);
+        if (!t_regen) etr_vkn_gsdead_note_kept(sr);
     }
     {   // [1.4 27.11] the final VS: can anything see VertexIndex / BaseVertex (a vertexOffset changes both)? Not read / read but dead: no;
         // only into output locations: only when a later stage reads one (a geometry / tessellation stage: yes; the fragment stage: its
