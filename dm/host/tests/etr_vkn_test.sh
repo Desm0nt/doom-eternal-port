@@ -373,6 +373,17 @@ for v in plain asan tsan; do
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
 done
+# [2.6 count 27.11] etr_vkn_prebig_test.c: hle_etr_vkn_prebig.c (+ vkn_pso.c for the word decode) alone: classes, the clipped area, the
+# flag verdict, the twin table, the visibility queue, 6 threads at once, the census lines. Plain, ASan, TSan.
+t=etr_vkn_prebig_test
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_prebig.c dm/gfx/vkn/vkn_pso.c -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
+done
 # [3.15 26.11] etr_vkn_tricull_test.c: hle_etr_vkn_tricull.c alone (the pass-through proof on tests/tricull's shaders, the records check on a
 # fake image, the verdicts and the A/B classes; with the pack in work/shaders-live65k every geometry bundle must be proven). Plain, ASan, TSan.
 # etr_vkn_tricull_chain_test.cpp: the same proof after the graphics chain of hle_etr_vkn_spv.cpp (g++ with the rewriters above).
