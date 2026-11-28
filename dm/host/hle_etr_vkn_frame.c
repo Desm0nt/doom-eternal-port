@@ -85,6 +85,7 @@ static const uint64_t SERIAL_PENDING = 0x7fffffffffffffffull;
 extern void dm_nvn_frame_mark(void) __attribute__((weak));
 // [2.6] package 2.6 (hle_etr_vkn_vis.c, hle_etr_vkn_vis.h); weak: host tests without it
 void etr_vkn_vis_rec_begin(etr_vkn_rec *r, VkCommandBuffer cb, uint32_t slot) __attribute__((weak));
+void etr_vkn_vis_rec_split_begin(etr_vkn_rec *r, VkCommandBuffer cb, uint32_t slot, uint32_t tail) __attribute__((weak));
 void etr_vkn_shc_event(int ctx, int ev) __attribute__((weak));            // [4.6 27.11] hle_etr_vkn_shcache.c: held shadow draws go in before the close
 void etr_vkn_shc_rec_begin(int ctx, uint32_t slot) __attribute__((weak));
 void etr_vkn_vis_rec_end(etr_vkn_rec *r) __attribute__((weak));
@@ -238,7 +239,8 @@ int etr_vkn_rec_split(etr_vkn_rec *p, const uint32_t *ins, uint32_t n, uint32_t 
     }
     p->cb = cb; p->serial = atomic_fetch_add_explicit(&g_rec_serial, 1, RLX) + 1;
     vkn_rp_rec_switch(p->rp, cb);
-    if (etr_vkn_vis_rec_begin) etr_vkn_vis_rec_begin(p, cb, p->slot);
+    if (etr_vkn_vis_rec_split_begin) etr_vkn_vis_rec_split_begin(p, cb, p->slot, tail);
+    else if (etr_vkn_vis_rec_begin) etr_vkn_vis_rec_begin(p, cb, p->slot);
     return 0;
 }
 VkCommandBuffer etr_vkn_rec_cb(etr_vkn_rec *r) { return r && r->rec ? r->cb : VK_NULL_HANDLE; }

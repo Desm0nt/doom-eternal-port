@@ -185,6 +185,7 @@ const etr_comp *etr_vkn_comp_of(const void *prog) {
 static VkDeviceSize g_ubo_align = 256, g_ssbo_align = 256, g_ubo_range = 65536, g_ssbo_range = 1u << 27;
 static uint32_t g_dyn_ubo = 8, g_dyn_ssbo = 4, g_subgroup;
 static uint64_t g_ssbo_cap = 256 * 1024;
+static int g_ssbo_widen = 1;   // [fast40] DM_VK_NATIVE_SSBO_WIDEN: 1 = zero-copy S_SSBO_UBO uses pool rest (up to maxStorageBufferRange), ignoring word+2
 static void dev_facts(void) {
     const vkn_dev *d = vkn_device(); if (!d) return;
     const VkPhysicalDeviceLimits *l = &d->props.limits;
@@ -682,6 +683,7 @@ static int resolve(const etr_comp *e, const etr_vkn_ops_ctx *st, resolved *rs, i
             const int has = ubo_word(st, b->slot + 2, &sz);
             uint64_t n = lighting_bytes(st, b, a, pend);
             if (n) atomic_fetch_add_explicit(&c_ssbo_how[1], 1, RLX);
+            else if (g_ssbo_widen && ((a - plo) % g_ssbo_align) == 0) { n = pend - a; if (n > g_ssbo_range) n = g_ssbo_range; atomic_fetch_add_explicit(&c_ssbo_how[3], 1, RLX); }
             else if (has && sz && sz <= g_ssbo_range && a + sz <= pend) { n = sz; atomic_fetch_add_explicit(&c_ssbo_how[2], 1, RLX); }
             else { n = pend - a; if (n > g_ssbo_range) n = g_ssbo_range; if (n > g_ssbo_cap) n = g_ssbo_cap; atomic_fetch_add_explicit(&c_ssbo_how[3], 1, RLX); }
             if (buf_desc(rs, d, a, n, 1, 1, e->dyn[i], verify)) return ETR_CD_SSBO;
@@ -1244,6 +1246,7 @@ int etr_vkn_comp_install(int mode) {
     { const char *f = getenv("DM_VK_NATIVE_DRAWFAST"); g_cfast = !(f && *f && atoi(f) == 0); }   // [3.14] the lookup cache of the dispatches
     { const char *f = getenv("DM_VK_NATIVE_WIDEBALLOT_EVERY"); if (f && *f) g_wv_every = atoi(f); }   // [wide ballot 26.11]
     const char *e = getenv("DM_GFX_UBO_SSBO_CAP"); if (e && *e) { const uint64_t v = strtoull(e, NULL, 0); if (v) g_ssbo_cap = v; }
+    { const char *f = getenv("DM_VK_NATIVE_SSBO_WIDEN"); g_ssbo_widen = !(f && *f && atoi(f) == 0); }   // [fast40]
     if (etr_vkn_alongside("nvnProgramSetShaders", (void *)w_pset, (void **)&o_pset)) { LOG(RED "[vkn] comp: the nvnProgramSetShaders wrapper could not be registered: no compute programs"); return -1; }
     pthread_t t;
     if (pthread_create(&t, NULL, worker, NULL)) { LOG(RED "[vkn] comp: no worker thread"); return -1; }

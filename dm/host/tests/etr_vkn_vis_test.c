@@ -906,6 +906,64 @@ static void t_fold_mt(void) {
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
 }
 
+// [fast40] P3 parrec split on OPAQUE (ctx 7 -> tail ETR_CTX_TAIL0+1 = 22) under VIS_FOLD=1:
+// Part A's fold header w[0]/w[3] must NOT be clobbered when the tail buffer begins on the same ring slot;
+// also verify vkn_vis_c_begin barrier includes GEOMETRY_SHADER_BIT (for native culling GS at TRICULL=0).
+static void test_fold_split(int split_on) {
+    setenv("DM_VK_NATIVE_VIS", "3", 1); setenv("DM_VK_NATIVE_VIS_FOLD", "1", 1);
+    setenv("DM_VK_NATIVE_VIS_SPLIT", split_on ? "1" : "0", 1);
+    g_fmode = 1;
+    setup(1, 1); install();
+    f_frame_pre();
+    // Frame 0: arm context 7
+    etr_vkn_rec *r = rec_begin(7, 0);
+    for (int s = 0; s < 4; s++) { cond(7, 1, A(SURF + (uint32_t)s * 32)); CHECK(fdraw(r)); }
+    enable(7, 1);
+    rec_end_submit(r, NULL);
+    // Frame 1: Part A records 4 conditional draws on ctx 7, then splits into tail buffer (tail = 22) with 0 draws
+    f_frame_pre();
+    r = rec_begin(7, 0);
+    const VkCommandBuffer cb_a = r->cb;
+    // verify GEOMETRY_SHADER_BIT in vkn_vis_c_begin barrier (srcStageMask)
+    { int has_gs = 0;
+      for (uint64_t q = g_since; q < mk_seq; q++) {
+          const mk_ev *e = mk_ev_at(q);
+          if (e && e->cb == cb_a && e->op == MK_E_BARRIER && (e->u[0] & VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT)) has_gs = 1;
+      }
+      CHECK(has_gs); }
+    for (int s = 0; s < 4; s++) { cond(7, 1, A(SURF + (uint32_t)s * 32)); CHECK(fdraw(r)); }
+    enable(7, 1);
+    etr_vkn_rec_outside_pass(r);
+    etr_vkn_vis_rec_end(r);
+    // Part A's fold header right after Part A ends: w[0]=1, w[3]=4
+    uint32_t cap = 0, *wa = vkn_vis_test_cbuf(etr_vkn_vis_test_rec(7), 0, &cap);
+    CHECK(wa != NULL); if (wa) { CHECK_EQ(wa[0], 1); CHECK_EQ(wa[3], 4); }
+    // Now P3 opens the tail buffer (ctx 7's recorder continues on tail = 22, same ring slot 0) BEFORE Part A is submitted!
+    VkCommandBuffer cb_t = new_cb();
+    r->cb = cb_t;
+    etr_vkn_vis_rec_split_begin(r, cb_t, 0, 22);
+    etr_vkn_rec_outside_pass(r);
+    etr_vkn_vis_rec_end(r);
+    vkEndCommandBuffer(cb_a); vkEndCommandBuffer(cb_t);
+    // Part A's header must STILL be {1, 4} when VIS_SPLIT=1 (at =0 it is clobbered to {0, 0}!)
+    wa = vkn_vis_test_cbuf(etr_vkn_vis_test_rec(7), 0, &cap);
+    CHECK(wa != NULL);
+    if (wa) {
+        if (split_on) { CHECK_EQ(wa[0], 1); CHECK_EQ(wa[3], 4); CHECK(etr_vkn_vis_test_rec(22) != NULL); }
+        else { CHECK_EQ(wa[0], 0); CHECK_EQ(wa[3], 0); }
+    }
+    const VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb_a};
+    const VkSubmitInfo si2 = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb_t};
+    vkn_queue_lock();
+    CHECK_EQ(vkQueueSubmit(vkn_device()->queue, 1, &si, VK_NULL_HANDLE), VK_SUCCESS);
+    CHECK_EQ(vkQueueSubmit(vkn_device()->queue, 1, &si2, VK_NULL_HANDLE), VK_SUCCESS);
+    vkn_queue_unlock();
+    r->cb = VK_NULL_HANDLE;
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+}
+static void t_fold_split(void) { test_fold_split(1); }
+static void t_fold_split0(void) { test_fold_split(0); }
+
 static int run_child(void (*fn)(void), const char *name) {
     fflush(stdout); fflush(stderr);
     const pid_t p = fork();
@@ -945,6 +1003,8 @@ int main(void) {
     bad += run_child(t_fold_off_noext, "fold 2.2 off, no conditional rendering");
     bad += run_child(t_fold_grow, "fold 2.2: full, grow, disarm");
     bad += run_child(t_fold_mt, "fold 2.2: two threads take records of one recording");
+    bad += run_child(t_fold_split, "fold fast40: P3 split keeps part A header + GS barrier");
+    bad += run_child(t_fold_split0, "fold fast40: VIS_SPLIT=0 reproduces old clobber");
     printf("etr_vkn_vis_test: pure %d checks, %d failed; children failed %d -> %s\n", g_checks, g_fails, bad, g_fails || bad ? "FAILED" : "ok");
     return g_fails || bad ? 1 : 0;
 }

@@ -54,11 +54,12 @@ uint32_t etr_vkn_ncull_fmt_code(VkFormat f) {
     default: return ETR_NC_F_NONE;
     }
 }
-uint32_t etr_vkn_ncull_fmt_bytes(uint32_t f) {   // what the kernel's fetch reads (whole words; RGB16 reads 8)
+uint32_t etr_vkn_ncull_fmt_bytes(uint32_t f) {   // [fast40] what the kernel's fetch reads (RGB16 reads 6 bytes via ld16)
     switch (f) {
     case ETR_NC_F_RGBA32F: return 16;
     case ETR_NC_F_RGB32F: return 12;
-    case ETR_NC_F_RG32F: case ETR_NC_F_RGBA16F: case ETR_NC_F_RGBA16_SNORM: case ETR_NC_F_RGBA16_UNORM: case ETR_NC_F_RGB16F: case ETR_NC_F_RGB16_SNORM: case ETR_NC_F_RGB16_UNORM: return 8;
+    case ETR_NC_F_RG32F: case ETR_NC_F_RGBA16F: case ETR_NC_F_RGBA16_SNORM: case ETR_NC_F_RGBA16_UNORM: return 8;
+    case ETR_NC_F_RGB16F: case ETR_NC_F_RGB16_SNORM: case ETR_NC_F_RGB16_UNORM: return 6;
     case ETR_NC_F_RG16F: case ETR_NC_F_RGBA8_UNORM: case ETR_NC_F_RGBA8_SNORM: case ETR_NC_F_A2B10G10R10_UNORM: return 4;
     default: return 0;
     }
@@ -1111,12 +1112,13 @@ void etr_vkn_ncull_note(int ctx, VkCommandBuffer cb, uint64_t serial, const etr_
         const uint32_t nk = kind ? in->nrows : 0;   // [cull3] (identity: no rows, no positions)
         v->ix = malloc((size_t)n * 2); v->vi = malloc((size_t)n * 4); v->pos = calloc((size_t)n, 16); v->k = malloc((size_t)(nk ? nk : 1) * 16); v->nk = nk;
         int ok = v->ix && v->vi && v->pos && v->k;
+        uint32_t bad_x = 0;
         const uint8_t *src = (const uint8_t *)(uintptr_t)in->ib, *vb = (const uint8_t *)(uintptr_t)(in->vb.addr + in->attr_offset);
         for (uint32_t i = 0; i < n && ok; i++) {
             uint32_t x; if (in->isz == 4) memcpy(&x, src + 4 * i, 4); else if (in->isz == 2) { uint16_t s; memcpy(&s, src + 2 * i, 2); x = s; } else x = src[i];
             v->vi[i] = (int32_t)x; v->ix[i] = (uint16_t)x;
             if (!kind) continue;
-            if (x >= nvx) ok = 0; else memcpy(v->pos + (size_t)i * 16, vb + (uint64_t)x * sw, etr_vkn_ncull_fmt_bytes(fmt));
+            if (x >= nvx) { bad_x = x; ok = 0; } else memcpy(v->pos + (size_t)i * 16, vb + (uint64_t)x * sw, etr_vkn_ncull_fmt_bytes(fmt));
         }
         if (ok) {   // [3.15б fix 27.11] the record's piece and s1's base piece (the shading draw's view), for the list check
             VkBuffer b = VK_NULL_HANDLE; uint64_t o = 0, l = 0;
@@ -1126,7 +1128,13 @@ void etr_vkn_ncull_note(int ctx, VkCommandBuffer cb, uint64_t serial, const etr_
             if (!s1_view(in->s1.addr, in->s1.size, rw[2], &b, &o, &l)) { v->sbuf = b; v->soff = o + at; v->savail = l; }   // (the draw's view of the record)
         }
         if (ok) { if (nk) memcpy(v->k, in->rows, (size_t)nk * 16); p.verify = 1; c->nv++; if (!kind) atomic_fetch_add_explicit(&c_v_id, 1, RLX); }   // (p.verify: set to the bits' address at the flush)
-        else { free(v->ix); free(v->vi); free(v->pos); free(v->k); atomic_fetch_add_explicit(&c_v_skip, 1, RLX); }
+        else {
+            static _Atomic uint32_t vskip_told;
+            if (!atomic_fetch_add_explicit(&vskip_told, 1, RLX))
+                LOG(RED "[vkn] ncull verify: skipped sampled packet (alloc %d, bad_x %u >= nvx %u, stride %u, vb_size %llu, attr_off %u, fmt %u, fmt_bytes %u, kind %d)",
+                    v->ix && v->vi && v->pos && v->k, bad_x, nvx, sw, (unsigned long long)in->vb.size, in->attr_offset, fmt, etr_vkn_ncull_fmt_bytes(fmt), kind);
+            free(v->ix); free(v->vi); free(v->pos); free(v->k); atomic_fetch_add_explicit(&c_v_skip, 1, RLX);
+        }
     }
     const uint32_t nw = (tris + ETR_NC_WG - 1) / ETR_NC_WG;
     if (grow((void **)&c->pk, &c->cap_pk, c->npk + 1, sizeof p) || grow((void **)&c->wg, &c->cap_wg, c->nwg * 2 + nw * 2, 4) ||
@@ -1522,7 +1530,7 @@ uint64_t etr_vkn_ncull_stat(const char *nm) {
         {"noted", &c_noted}, {"tris", &c_tris}, {"disp", &c_disp}, {"wg", &c_wg}, {"flush_pass", &c_flush[ETR_NC_W_PASS]}, {"flush_ind", &c_flush[ETR_NC_W_INDIRECT]},
         {"flush_end", &c_flush[ETR_NC_W_END]}, {"id_vs", &c_ident[ETR_NC_I_VS]}, {"id_fmt", &c_ident[ETR_NC_I_FMT]}, {"id_inst", &c_ident[ETR_NC_I_INST]},
         {"id_vtx", &c_ident[ETR_NC_I_VTX]}, {"id_stride", &c_ident[ETR_NC_I_STRIDE]}, {"id_rows", &c_ident[ETR_NC_I_ROWS]}, {"id_affine", &c_ident[ETR_NC_I_AFFINE]}, {"tested", &c_tested}, {"pc_hit", &c_pc_hit}, {"lost_rec", &c_lost[ETR_NC_L_REC]}, {"lost_s1", &c_lost[ETR_NC_L_S1]}, {"lost_room", &c_lost[ETR_NC_L_ROOM]},
-        {"idx_copy", &c_idx_copy}, {"skip0", &c_skip0}, {"rec_nz", &c_rec_nz}, {"v_pk", &c_v_pk}, {"v_mis", &c_v_mis}, {"v_cover", &c_v_cover},
+        {"idx_copy", &c_idx_copy}, {"skip0", &c_skip0}, {"rec_nz", &c_rec_nz}, {"v_pk", &c_v_pk}, {"v_mis", &c_v_mis}, {"v_cover", &c_v_cover}, {"v_skip", &c_v_skip},
         {"v_list", &c_v_list}, {"v_list_pk", &c_v_list_pk}, {"v_list_skip", &c_v_list_skip}, {"s1_short", &c_s1_short}, {"s1_beyond", &c_s1_beyond}, {"topo", &c_topo},
         {"multi", &c_multi}, {"draw_ib", &c_draw_ib}, {"draw_ib_moved", &c_draw_ib_moved}, {"draw_ib_bad", &c_draw_ib_bad},   // [3.15б fix]
         {"l_frames", &c_l_frames}, {"l_reads", &c_l_reads}, {"l_kern", &c_l_kern}, {"l_gs", &c_l_gs}, {"l_never", &c_l_never}, {"l_skew", &c_l_skew},

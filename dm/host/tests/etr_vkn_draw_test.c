@@ -1513,6 +1513,49 @@ static void run_gsncull_own(void) {
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
     fprintf(stderr, "VAL %d MK %d NC %d READS %d\n", mk_val_errors, mk_errors, g_nc_notes, g_nc_reads);
 }
+// [fast40] S_SSBO_UBO widening (automap 2.47 MiB bitfield + paired pointers where word+2 is the next pointer's low word)
+static void run_ssbo_widen_case(int widen) {
+    setenv("DM_VK_NATIVE_SSBO_WIDEN", widen ? "1" : "0", 1);
+    setup(NULL);
+    const char *why = NULL;
+    vkn_pool *big = vkn_pool_create(4u << 20, 4096, VKN_PU_STREAM, 1, &why); CHECK(big != NULL);
+    static uint8_t ctrl_sw[0x880], prog_sw[0x2c10] __attribute__((aligned(16)));
+    memset(ctrl_sw, 0x79, sizeof ctrl_sw);
+    const xb fs_sw[] = {{4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, 256, 2, 0, ~0u, 0},
+                        {10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, 0, 11, 3u << 16 | 4, ~0u, 0}};
+    spv_with((const uint32_t[][2]){{50, 4}, {51, 10}}, 2);
+    write_bundle(ctrl_sw, 4, fs_sw, 2, 0, NULL, 0, g_spv, g_nspv);
+    const uint8_t *ps[2] = {g_ctrl[0], ctrl_sw}; set_shaders(prog_sw, 2, ps); etr_vkn_draw_drain();
+    // FS slot 0 words 4..6: pointer into 4 MiB pool at +0x10000, word+2 = 0x1234 (looks like next ptr low 32 bits)
+    const uint64_t pa = (uint64_t)(uintptr_t)(big->cpu + 0x10000);
+    uint32_t *w = (uint32_t *)(g_mem + 0x1000);
+    w[4] = (uint32_t)pa; w[5] = (uint32_t)(pa >> 32); w[6] = 0x1234u;
+    g_since = mk_seq;
+    for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][0], UINT64_MAX); begin(cbuf(c, 0)); }
+    void *c7 = cbuf(7, 0); g_cb7 = etr_vkn_rec_cb(etr_vkn_rec_cur(c7));
+    engine_cache(7, &g_tex[7], &g_tex[CTX_N], 0x4000); setrt(c7, &g_tex[7], &g_tex[CTX_N]); set4(i_vp, c7, 0, 0, 64, 32);
+    bind_prog(c7, prog_sw);
+    const NVNbufferRange r0 = {A(0x1000), 256}, v0 = {A(0x2000), 64 * 16};
+    bind_ubos(c7, NVN_SHADER_STAGE_VERTEX, 0, 1, &r0); bind_ubos(c7, NVN_SHADER_STAGE_FRAGMENT, 0, 1, &r0); bind_vbs(c7, 0, 1, &v0);
+    draw_el(c7, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000));
+    // second draw: word+2 invalid (0xffffffff) -> widens to full rest (3.94 MiB) at =1, capped to 256 KiB at =0
+    w[6] = 0xffffffffu;
+    draw_el(c7, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000));
+    for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, 0))); qfence(&g_slot_sync[c][0]); }
+    qfence(&g_frame_sync[0]); flush(); swait(&g_frame_sync[0], UINT64_MAX);
+    mk_ev e0, e1;
+    CHECK(sets_at(g_cb7, 2, &e0, 0));
+    const mk_dw *dw0 = mk_set_dw((VkDescriptorSet)(uintptr_t)e0.a[1], 10, 0); CHECK(dw0 != NULL);
+    if (dw0) CHECK_EQ(dw0->range, widen ? (4u << 20) - 0x10000 : 0x1234u);
+    if (!widen) {
+        CHECK(sets_at(g_cb7, 2, &e1, 1));
+        const mk_dw *dw1 = mk_set_dw((VkDescriptorSet)(uintptr_t)e1.a[1], 10, 0); CHECK(dw1 && dw1->range == 256 * 1024);
+    }
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+static void run_ssbo_widen(void) { run_ssbo_widen_case(1); }
+static void run_ssbo_widen0(void) { run_ssbo_widen_case(0); }
 static void run_gs0(void) {   // DM_VK_NATIVE_TRICULL=0: as fast32
     gs_setup(1, "0");
     CHECK_EQ(etr_vkn_tricull_stat("k_mode"), 2);
@@ -1585,6 +1628,8 @@ int main(void) {
     HAS("[vkn] ubo words [fast32] (DM_VK_NATIVE_UBOWORD=1): read at record time from the game's memory ");
     CHECK(run(run_uboword0, "run_uboword0", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     HAS("DM_VK_NATIVE_UBOWORD=0"); CHECK(!strstr(out, "[vkn] drawdump"));
+    CHECK(run(run_ssbo_widen, "run_ssbo_widen", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);   // [fast40]
+    CHECK(run(run_ssbo_widen0, "run_ssbo_widen0", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     (void)count;
     if (g_fails) { printf("etr_vkn_draw_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
     printf("etr_vkn_draw_test: %d checks passed\n", g_checks);

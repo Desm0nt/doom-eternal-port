@@ -154,14 +154,14 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDispatch(VkCommandBuffer, uint32_t nwg, uint32_t
 // ---------------------------------------------------------------- pure
 static void t_pure() {
     CHECK_EQ(etr_vkn_ncull_fmt_code(VK_FORMAT_R32G32B32A32_SFLOAT), ETR_NC_F_RGBA32F); CHECK_EQ(etr_vkn_ncull_fmt_code(VK_FORMAT_R16G16B16A16_SNORM), ETR_NC_F_RGBA16_SNORM);
-    CHECK_EQ(etr_vkn_ncull_fmt_code(VK_FORMAT_B8G8R8A8_UNORM), 0); CHECK_EQ(etr_vkn_ncull_fmt_bytes(ETR_NC_F_RGB16F), 8); CHECK_EQ(etr_vkn_ncull_fmt_bytes(ETR_NC_F_RGB32F), 12);
+    CHECK_EQ(etr_vkn_ncull_fmt_code(VK_FORMAT_B8G8R8A8_UNORM), 0); CHECK_EQ(etr_vkn_ncull_fmt_bytes(ETR_NC_F_RGB16F), 6); CHECK_EQ(etr_vkn_ncull_fmt_bytes(ETR_NC_F_RGB16_UNORM), 6); CHECK_EQ(etr_vkn_ncull_fmt_bytes(ETR_NC_F_RGB16_SNORM), 6); CHECK_EQ(etr_vkn_ncull_fmt_bytes(ETR_NC_F_RGB32F), 12);
     const uint32_t plain[1] = {1}, probe[2] = {1, 0};
     CHECK_EQ(etr_vkn_ncull_word_slot(plain, 1), 1); CHECK_EQ(etr_vkn_ncull_word_slot(probe, 2), 0); CHECK_EQ(etr_vkn_ncull_word_slot(nullptr, 0), 1);
     CHECK_EQ(etr_vkn_ncull_loader_skip("1", nullptr), 0); CHECK_EQ(etr_vkn_ncull_loader_skip("1", "1"), 1); CHECK_EQ(etr_vkn_ncull_loader_skip("1", "2"), 1);
     CHECK_EQ(etr_vkn_ncull_loader_skip("1", "0"), 0); CHECK_EQ(etr_vkn_ncull_loader_skip("2", nullptr), 0); CHECK_EQ(etr_vkn_ncull_loader_skip("0", "1"), 0);
     CHECK_EQ(etr_vkn_ncull_loader_skip(nullptr, "1"), 0); CHECK_EQ(etr_vkn_ncull_loader_skip("1", ""), 0); CHECK_EQ(etr_vkn_ncull_loader_skip("1", "3"), 0);
     CHECK_EQ(etr_vkn_ncull_stride_word(16, 1600, 0, 16), 16u | 100u << 8); CHECK_EQ(etr_vkn_ncull_stride_word(16, 1599, 0, 16), 16u | 99u << 8);
-    CHECK_EQ(etr_vkn_ncull_stride_word(12, 1200, 4, 8), 12u | 100u << 8); CHECK_EQ(etr_vkn_ncull_stride_word(17, 1000, 0, 8), 0); CHECK_EQ(etr_vkn_ncull_stride_word(6, 600, 0, 8), 6u | 99u << 8); CHECK_EQ(etr_vkn_ncull_stride_word(16, 8, 0, 16), 0);
+    CHECK_EQ(etr_vkn_ncull_stride_word(12, 1200, 4, 8), 12u | 100u << 8); CHECK_EQ(etr_vkn_ncull_stride_word(17, 1000, 0, 8), 0); CHECK_EQ(etr_vkn_ncull_stride_word(6, 600, 0, 6), 6u | 100u << 8); CHECK_EQ(etr_vkn_ncull_stride_word(6, 600, 0, 8), 6u | 99u << 8); CHECK_EQ(etr_vkn_ncull_stride_word(16, 8, 0, 16), 0);
     etr_vkn_ncull_packet p{};
     CHECK_EQ(etr_vkn_ncull_packet_s1(&p, 0x10000 + 1000 * 2, 4000, 1001, 1u << 20), 0); CHECK_EQ(p.s1, 0x10000); CHECK_EQ(p.s1_slots, 1000 + 2000);
     CHECK_EQ(etr_vkn_ncull_packet_s1(&p, 0x10000 + 1000 * 2, 1u << 30, 1000, 4000), 0); CHECK_EQ(p.s1_slots, 2000);   // (bounded by the bound range)
@@ -906,6 +906,56 @@ static void t_cull7() {
            (unsigned long long)etr_vkn_ncull_stat("w_nok"));
     etr_vkn_ncull_test_every(16); etr_vkn_ncull_test_s1every(64); etr_vkn_ncull_ledger_flush();
 }
+// [fast40] 6-byte RGB16_* formats: exact 6-byte fetch (no over-read under ASan) + last vertex N-1 not skipped by CULL=2 verify
+static void t_rgb16_exact() {
+    uint8_t *b6 = (uint8_t *)malloc(6); CHECK(b6 != nullptr);
+    const uint16_t raw[3] = {0x0000u, 0x8000u, 0xffffu}; memcpy(b6, raw, 6);
+    float f[4] = {};
+    etr_vkn_ncull_ref_fetch(b6, ETR_NC_F_RGB16_UNORM, f);
+    CHECK(std::fabs(f[0] - 0.0f) < 1e-6f && std::fabs(f[1] - 32768.0f / 65535.0f) < 1e-5f && std::fabs(f[2] - 1.0f) < 1e-6f && f[3] == 1.0f);
+    etr_vkn_ncull_ref_fetch(b6, ETR_NC_F_RGB16_SNORM, f);
+    CHECK(f[0] == 0.0f && f[1] == -1.0f && f[3] == 1.0f);
+    const uint16_t h3[3] = {0x3c00u, 0x4000u, 0x4200u}; memcpy(b6, h3, 6);
+    etr_vkn_ncull_ref_fetch(b6, ETR_NC_F_RGB16F, f);
+    CHECK(f[0] == 1.0f && f[1] == 2.0f && f[2] == 3.0f && f[3] == 1.0f);
+    free(b6);
+    uint8_t *b4 = (uint8_t *)malloc(4); CHECK(b4 != nullptr);
+    memcpy(b4, h3, 4); etr_vkn_ncull_ref_fetch(b4, ETR_NC_F_RG16F, f);
+    CHECK(f[0] == 1.0f && f[1] == 2.0f && f[2] == 0.0f && f[3] == 1.0f);
+    free(b4);
+    // verify mode with an exact 6*100 byte R16G16B16_UNORM VB referencing vertex 99 (previously nvx=99 -> 100% c_v_skip)
+    etr_vkn_ncull_test_reset(2, 1); etr_vkn_ncull_test_every(1);
+    memset(g_arena, 0, 2u << 20);
+    uint8_t *s0 = g_arena, *s1 = g_arena + (1u << 20), *vb = g_arena + (8u << 20), *c13 = g_arena + (10u << 20), *c3 = g_arena + (10u << 20) + 4096, *c4 = g_arena + (10u << 20) + 8192;
+    setup_blocks(c13, c3, c4, 0);
+    const int kind = etr_vkn_ncull_vs_kind(0x2d648f247a14270dull); CHECK(kind > 0);
+    const uint16_t (*rt)[2] = nullptr; const int nr = etr_vkn_ncull_vs_rows(kind, &rt); CHECK(nr > 0);
+    std::vector<float> rows((size_t)nr * 4, 0.0f);
+    for (int r = 0; r < nr; r++) {
+        const uint8_t *src = rt[r][0] == 255 ? (g_c1.size() >= (size_t)(rt[r][1] + 1) * 16 ? g_c1.data() : nullptr) : rt[r][0] == 0 ? c3 : rt[r][0] == 1 ? c4 : rt[r][0] == 10 ? c13 : nullptr;
+        if (src) memcpy(rows.data() + (size_t)r * 4, src + (size_t)rt[r][1] * 16, 16);
+    }
+    const uint16_t vtx[3][3] = {{1000, 1000, 32768}, {50000, 1000, 32768}, {1000, 50000, 32768}};
+    memcpy(vb + 0 * 6, vtx[0], 6); memcpy(vb + 50 * 6, vtx[1], 6); memcpy(vb + 99 * 6, vtx[2], 6);
+    uint16_t *ib = (uint16_t *)(g_arena + (9u << 20)); ib[0] = 0; ib[1] = 50; ib[2] = 99;   // vertex 99 = N - 1
+    { uint32_t w[5] = {0, 1, 16, 0, 0}; memcpy(s0 + 1 * 20, w, 20); }
+    etr_vkn_ncull_in in{}; in.vs_key = 0x2d648f247a14270dull; in.word = 1 | 0x4000;
+    in.s0 = {(uint64_t)(uintptr_t)s0, 16384 * 20}; in.s1 = {(uint64_t)(uintptr_t)s1, 1u << 20};
+    in.ib = (uint64_t)(uintptr_t)ib; in.isz = 2; in.count = 3;
+    in.nvn_fmt = 4; in.stride = 6; in.vb = {(uint64_t)(uintptr_t)vb, 600};   // exact 6 * 100 bytes (test mock fmt 4 = R16G16B16_UNORM)
+    in.rows = rows.data(); in.nrows = (uint32_t)nr; in.screen_w = 1280; in.screen_h = 720;
+    in.vp[2] = 1280; in.vp[3] = 720;
+    const VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)0x8a0;
+    g_frame = 9000; etr_vkn_ncull_note(4, cb, 4000, &in);
+    if (g_after) g_after(cb, 4);
+    CHECK_EQ(etr_vkn_ncull_stat("v_skip"), 0);
+    // reuse slot to trigger verify check
+    g_frame = 9002; etr_vkn_ncull_note(4, cb, 4001, &in);
+    if (g_after) g_after(cb, 4);
+    CHECK_EQ(etr_vkn_ncull_stat("v_skip"), 0); CHECK(etr_vkn_ncull_stat("v_pk") >= 1); CHECK_EQ(etr_vkn_ncull_stat("v_mis"), 0);
+    etr_vkn_ncull_test_every(16);
+    printf("rgb16_exact: 6-byte fetch + verify vertex N-1 (nvx=100, v_skip=0, v_pkt=1): as expected\n");
+}
 int main() {
     g_arena = (uint8_t *)aligned_alloc(4096, ARENA);
     g_dev.dev = (VkDevice)(uintptr_t)0x5; g_dev.phys = (VkPhysicalDevice)(uintptr_t)0x6; g_dev.props.apiVersion = VK_API_VERSION_1_1;
@@ -923,6 +973,7 @@ int main() {
     t_surf();     // [cull5 28.11]
     t_cull6();    // [cull6 28.11]
     t_cull7();    // [cull7 28.11]
+    t_rgb16_exact();   // [fast40]
     t_kinds();
     t_engine(1);
     etr_vkn_ncull_census();

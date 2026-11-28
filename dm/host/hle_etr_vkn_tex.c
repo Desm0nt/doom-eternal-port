@@ -311,7 +311,7 @@ static void sig_count(int kind, int hit_tex) {
 // deeper frame than the returning one). A GetViewOffset outside every hooked function (0x33b3d50: hands out level pointers for a later CPU
 // write, which TexFlushOnly signals) is counted, not filled.
 typedef struct { const void *t; uint16_t level, layer, n; uint8_t depth, k; } tmark;
-enum { MARKS = 32 };
+enum { MARKS = 256 };   // [fast40] 32 overflowed 46 times in f39-g1-fbd1 and flushed in-progress uploads early
 static __thread tmark t_mk[MARKS]; static __thread int t_nmk;
 static int tf_kind_of_hook(int k) { return k == ETR_TEXH_UPLOAD ? ETR_TF_UPLOAD : k == ETR_TEXH_UPLOAD2 ? ETR_TF_UPLOAD2 : k == ETR_TEXH_STREAM ? ETR_TF_STREAM : k == ETR_TEXH_FLUSHONLY ? ETR_TF_FLUSHONLY : ETR_TF_OTHER; }
 static void marks_flush(int above) {   // every mark made at a frame depth > above (the functions that returned)
@@ -326,7 +326,10 @@ static void marks_flush(int above) {   // every mark made at a frame depth > abo
 }
 static void mark(const void *t, unsigned level, unsigned layer, unsigned n) {
     if (!t_depth) { atomic_fetch_add_explicit(&c_tf_noview_out, 1, RLX); return; }
-    if (t_nmk == MARKS) { atomic_fetch_add_explicit(&c_tf_marks_lost, 1, RLX); marks_flush(0); }   // (never: one mark a call)
+    if (t_nmk == MARKS) {
+        marks_flush(t_depth);   // flush only returned calls first; never cut short the active call's memcpy
+        if (t_nmk == MARKS) { atomic_fetch_add_explicit(&c_tf_marks_lost, 1, RLX); marks_flush(0); }
+    }
     const int d = t_depth < 8 ? t_depth : 8;
     t_mk[t_nmk++] = (tmark){t, (uint16_t)level, (uint16_t)layer, (uint16_t)n, (uint8_t)t_depth, t_fr[d - 1].k};
 }

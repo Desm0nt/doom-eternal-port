@@ -311,6 +311,7 @@ static _Atomic uint64_t *const k_tot[K_N] = { HOTC(KPTR) };   // [2.13] buffers 
 static VkDeviceSize g_ubo_align = 256, g_ssbo_align = 256, g_ubo_range = 65536, g_ssbo_range = 1u << 27;
 static uint32_t g_dyn_ubo = 8, g_dyn_ssbo = 4;
 static uint64_t g_ssbo_cap = 256 * 1024;
+static int g_ssbo_widen = 1;   // [fast40] DM_VK_NATIVE_SSBO_WIDEN: 1 = zero-copy S_SSBO_UBO uses pool rest (up to maxStorageBufferRange), ignoring word+2 (matches xbg_game DM_GFX_BDA_WIDEN)
 static pthread_once_t g_facts_once = PTHREAD_ONCE_INIT;
 static void dev_facts_once(void) {
     const vkn_dev *d = vkn_device(); if (!d) return;
@@ -1313,6 +1314,10 @@ static int ssbo_range(dctx *c, const etr_vkn_ops_ctx *st, int ns, const xbind *b
     const int has = ubo_word(c, st, ns, b->slot + 2, &sz);
     uint64_t n = lighting_bytes(c, st, ns, b, a, pend);
     if (n) { *np = n; return 1; }
+    if (g_ssbo_widen && ((a - plo) % g_ssbo_align) == 0) {
+        n = pend - a; if (n > g_ssbo_range) n = g_ssbo_range;
+        *np = n; return 3;
+    }
     if (has && sz && sz <= g_ssbo_range && a + sz <= pend) { *np = sz; return 2; }
     n = pend - a; if (n > g_ssbo_range) n = g_ssbo_range; if (n > g_ssbo_cap) n = g_ssbo_cap;
     *np = n; return 3;
@@ -2019,7 +2024,7 @@ static int dd_take(int j) {   // a dump allowed now (3 per window of 10 s)
 static void draw_dump(dctx *c, etr_vkn_rec *r, int i, const gprog *g, const etr_vkn_ops_ctx *st, const vkn_rp_info *pi, int count, uint64_t ib, uint64_t ind, int isz) {
     static const char *const kc[ETR_CTX_GAME] = {"MAIN", "VIEW_MAIN", "MVP_CULLING", "STREAMING", "CLUSTER_SETUP_SHADOWS", "DEPTH_OCCLUSION", "CLUSTER_SETUP_TILES", "OPAQUE",
                                           "GPU_PARTICLE_SIMULATE", "LIGHTATLAS_FOG_DEFERRED", "EMISSIVE_BLEND", "POST_PROCESS_GUI", "END_FRAME"};
-    char b[3600]; int k = 0;
+    char b[4608]; int k = 0;
 #define DA(...) do { const int w_ = snprintf(b + k, sizeof b - (size_t)k, __VA_ARGS__); if (w_ > 0) k += w_; if (k > (int)sizeof b - 1) k = (int)sizeof b - 1; } while (0)
     float vp[4]; int32_t sc[4]; const int ever = etr_vkn_state_dyn_get(i, vp, sc);
     const vkn_pso_key *pk = etr_vkn_state_key(i);
@@ -2045,14 +2050,18 @@ static void draw_dump(dctx *c, etr_vkn_rec *r, int i, const gprog *g, const etr_
             if (ok && etr_vkn_ghost_watch_id) etr_vkn_ghost_watch_id(t & 0xfffff, i >= 0 && i < ETR_CTX_GAME ? kc[i] : "?");
         }
     }
-    for (int ns = 0; ns < 2 && st; ns++) {   // UBO slot 0 of VS / FS
-        const etr_vkn_range ur = st->ub[ns][0];
-        DA("; %s slot 0 %#llx+%#llx:", ns ? "FS" : "VS", (unsigned long long)ur.addr, (unsigned long long)ur.size);
-        for (uint32_t w = 0; w < 24 && ur.addr && (uint64_t)w * 4 + 4 <= ur.size; w++) {
-            const uint64_t a = ur.addr + 4ull * w; uint32_t mv = 0, ov = 0; const int mem = vkn_pool_find((const void *)(uintptr_t)a, 4) != NULL;
-            if (mem) memcpy(&mv, (const void *)(uintptr_t)a, 4);
-            const int has = ov_word(c, a, &ov);
-            if (has && (!mem || ov != mv)) DA(" %08x*%08x", mv, ov); else DA(" %08x", mv);
+    for (int ns = 0; ns < 2 && st; ns++) {   // UBO slots 0..2 of VS / FS (slot 0 = c3, 1 = c4, 2 = c5)
+        for (int s = 0; s < 3; s++) {
+            const etr_vkn_range ur = st->ub[ns][s];
+            if (s > 0 && (!ur.addr || !ur.size)) continue;
+            const uint32_t nw = s == 0 ? 24u : 16u;
+            DA("; %s slot %d %#llx+%#llx:", ns ? "FS" : "VS", s, (unsigned long long)ur.addr, (unsigned long long)ur.size);
+            for (uint32_t w = 0; w < nw && ur.addr && (uint64_t)w * 4 + 4 <= ur.size; w++) {
+                const uint64_t a = ur.addr + 4ull * w; uint32_t mv = 0, ov = 0; const int mem = vkn_pool_find((const void *)(uintptr_t)a, 4) != NULL;
+                if (mem) memcpy(&mv, (const void *)(uintptr_t)a, 4);
+                const int has = ov_word(c, a, &ov);
+                if (has && (!mem || ov != mv)) DA(" %08x*%08x", mv, ov); else DA(" %08x", mv);
+            }
         }
         uint8_t pcb[16]; pc_bytes(c, st, ns, pcb);
         DA("; %s block 8:", ns ? "FS" : "VS"); for (int w = 0; w < 4; w++) { uint32_t x; memcpy(&x, pcb + 4 * w, 4); DA(" %08x", x); }
@@ -3170,6 +3179,7 @@ void etr_vkn_draw_install(const void *main_base, uint64_t main_size) {
       if (etr_vkn_ghost_install) etr_vkn_ghost_install(g_dd_n > 0);   // [fast33] DM_VK_NATIVE_GHOSTWATCH (default: on while DRAWDUMP lists keys)
       LOG("[vkn] draw [fast32]: DM_VK_NATIVE_UBOWORD=%d (UBO words read at record time see this recording's UpdateUniformBuffer bytes first); DM_VK_NATIVE_DRAWDUMP: %d program key(s), 3 draws each every 10 s", g_uboword, g_dd_n); }
     { const char *e = getenv("DM_GFX_UBO_SSBO_CAP"); if (e && *e) { const uint64_t v = strtoull(e, NULL, 0); if (v) g_ssbo_cap = v; } }
+    g_ssbo_widen = env_int("DM_VK_NATIVE_SSBO_WIDEN", 1) != 0;   // [fast40]
     int bad = 0;
     for (int k = 0; k < NNAT; k++) bad |= etr_vkn_native(k_nat[k].name, k_nat[k].fn) != 0;
     if (etr_vkn_alongside("nvnProgramSetShaders", (void *)w_pset, (void **)&o_pset)) { LOG(RED "[vkn] draw: the nvnProgramSetShaders wrapper could not be registered: no graphics programs (every draw dropped)"); bad = 1; }

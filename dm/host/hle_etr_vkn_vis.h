@@ -61,6 +61,7 @@ void etr_vkn_vis_dispatch_end(etr_vkn_rec *r);
 
 // ---- packages 2.1 / 2.4 (hle_etr_vkn_frame.c, vkn_rpass.c) ----
 void etr_vkn_vis_rec_begin(etr_vkn_rec *r, VkCommandBuffer cb, uint32_t slot);   // after vkBeginCommandBuffer (nothing recorded yet)
+void etr_vkn_vis_rec_split_begin(etr_vkn_rec *r, VkCommandBuffer cb, uint32_t slot, uint32_t tail);   // [fast40] P3 tail buffer: own vkn_vis_rec so part A's fold header is not clobbered
 void etr_vkn_vis_rec_end(etr_vkn_rec *r);   // after vkn_rp_rec_close (outside a pass), before vkEndCommandBuffer: results written
 
 // ---- install / census ----

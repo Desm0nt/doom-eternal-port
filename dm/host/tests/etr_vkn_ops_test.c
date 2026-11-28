@@ -367,27 +367,27 @@ static void test_native(void) {
     CHECK(dw && dw->view == g_view[0] && dw->smp == g_smp && dw->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     dw = bs ? mk_set_dw((VkDescriptorSet)(uintptr_t)bs->a[1], 13, 0) : NULL; CHECK(dw && dw->view == g_view[1] && dw->layout == VK_IMAGE_LAYOUT_GENERAL);
     dw = bs ? mk_set_dw((VkDescriptorSet)(uintptr_t)bs->a[1], 14, 0) : NULL; CHECK(dw && dw->view != g_view[0] && dw->layout == VK_IMAGE_LAYOUT_GENERAL);   // placeholder
-    dw = bs ? mk_set_dw((VkDescriptorSet)(uintptr_t)bs->a[1], 11, 0) : NULL; CHECK(dw && dw->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC && dw->buf == g_pool->buf && dw->range == 0x100);
+    dw = bs ? mk_set_dw((VkDescriptorSet)(uintptr_t)bs->a[1], 11, 0) : NULL; CHECK(dw && dw->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC && dw->buf == g_pool->buf && dw->range == (1u << 20) - 0x8000);   // [fast40] SSBO_WIDEN=1: full pool rest > 256 KB, ignores word+2
     dw = bs ? mk_set_dw((VkDescriptorSet)(uintptr_t)bs->a[1], 23, 0) : NULL; CHECK(dw && dw->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC && dw->range == 0x400);
     dw = bs ? mk_set_dw((VkDescriptorSet)(uintptr_t)bs->a[1], 71, 0) : NULL; CHECK(dw && dw->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && dw->range == 256);
     dw = bs ? mk_set_dw((VkDescriptorSet)(uintptr_t)bs->a[1], 5, 0) : NULL; CHECK(dw && dw->range == 1392);
-    CHECK_EQ(etr_vkn_comp_stat("ssbo_size"), 1); CHECK_EQ(etr_vkn_comp_stat("ph_tex"), 1); CHECK_EQ(etr_vkn_comp_stat("set_new"), 1);
+    CHECK_EQ(etr_vkn_comp_stat("ssbo_rest"), 1); CHECK_EQ(etr_vkn_comp_stat("ssbo_size"), 0); CHECK_EQ(etr_vkn_comp_stat("ph_tex"), 1); CHECK_EQ(etr_vkn_comp_stat("set_new"), 1);
     // again: the same set, nothing rebound
     NAT("nvnCommandBufferDispatchCompute", f_disp)(c, 1, 1, 1);
     CHECK_EQ(count_ops(cb, MK_E_DISPATCH), 2); CHECK_EQ(count_ops(cb, MK_E_BIND_PIPE), 1); CHECK_EQ(count_ops(cb, MK_E_BIND_SETS), 1); CHECK_EQ(etr_vkn_comp_stat("set_hit"), 1);
-    // another SSBO address (aligned): the same set, other dynamic offsets
+    // another SSBO address (aligned): widened range = pool rest from 0x9000
     ubo_words(0x1000, A(0x9000), 0x100);
     NAT("nvnCommandBufferDispatchCompute", f_disp)(c, 1, 1, 1);
-    CHECK_EQ(count_ops(cb, MK_E_BIND_SETS), 2); CHECK_EQ(etr_vkn_comp_stat("set_new"), 1);
-    // unaligned: the shadow copy in, the dispatch, back out
+    CHECK_EQ(count_ops(cb, MK_E_BIND_SETS), 2); CHECK_EQ(etr_vkn_comp_stat("set_new"), 2);
+    // unaligned: keeps word+2 / cap (never tries to ring-copy the whole pool), shadow copy in + out
     ubo_words(0x1000, A(0x9004), 0x100);
     const int copies0 = count_ops(cb, MK_E_COPY_BUF);
     NAT("nvnCommandBufferDispatchCompute", f_disp)(c, 1, 1, 1);
-    CHECK_EQ(count_ops(cb, MK_E_COPY_BUF) - copies0, 2); CHECK_EQ(etr_vkn_comp_stat("shadow"), 1);
+    CHECK_EQ(count_ops(cb, MK_E_COPY_BUF) - copies0, 2); CHECK_EQ(etr_vkn_comp_stat("shadow"), 1); CHECK_EQ(etr_vkn_comp_stat("ssbo_size"), 1);
     const mk_ev *cp = last_op(cb, MK_E_COPY_BUF); CHECK(cp && cp->a[1] == MK_H(g_pool->buf) && cp->off[1] == g_pool->buf_off + 0x9004 && cp->off[2] == 0x100);
-    // the size word not plausible: the rest of the pool, capped (256 KB)
+    // the size word not plausible: the rest of the pool (widened, no 256 KB cap)
     ubo_words(0x1000, A(0x9000), 0xffffffffu);
-    NAT("nvnCommandBufferDispatchCompute", f_disp)(c, 1, 1, 1); CHECK_EQ(etr_vkn_comp_stat("ssbo_rest"), 1);
+    NAT("nvnCommandBufferDispatchCompute", f_disp)(c, 1, 1, 1); CHECK_EQ(etr_vkn_comp_stat("ssbo_rest"), 4);
     // indirect
     NAT("nvnCommandBufferDispatchComputeIndirect", f_ind)(c, A(0x2000));
     CHECK_EQ(g_ind, 1); const mk_ev *di = last_op(cb, MK_E_DISPATCH); CHECK(di && di->u[7] == 1 && di->a[3] == MK_H(g_pool->buf) && di->off[0] == g_pool->buf_off + 0x2000);
@@ -582,7 +582,7 @@ static void test_verify_off(void) {   // DM_VK_NATIVE=2 without DM_VK_NATIVE_OPS
 // ================================================================================================================ [wide ballot 26.11]
 static void test_wide(void) {
     snprintf(g_dir, sizeof g_dir, "/tmp/etr_vkn_ops_wide_%d", (int)getpid()); mkdir(g_dir, 0755);
-    setenv("DM_VK_NATIVE_WIDEBALLOT_EVERY", "4", 1);
+    setenv("DM_VK_NATIVE_WIDEBALLOT_EVERY", "4", 1); setenv("DM_VK_NATIVE_SSBO_WIDEN", "0", 1);   // (wide compare copies SSBO range; keep 0x100)
     g_mode_t = 1; setup_device(1); bundles();
     // bundle 7: support + an SSBO from uniform words + uniform slot 0 (a list writer without images)
     static uint8_t ctrl7[0x880], prog7[112] __attribute__((aligned(16))); memset(ctrl7, 0x37, sizeof ctrl7);
@@ -646,6 +646,28 @@ static void test_wide(void) {
     etr_vkn_comp_census();
     CHECK_EQ(mk_errors, 0);
 }
+// [fast40] DM_VK_NATIVE_SSBO_WIDEN=0 keeps the legacy word+2 / 256 KB cap behaviour
+static void test_ssbo_widen0(void) {
+    snprintf(g_dir, sizeof g_dir, "/tmp/etr_vkn_ops_w0_%d", (int)getpid()); mkdir(g_dir, 0755);
+    setenv("DM_VK_NATIVE_SSBO_WIDEN", "0", 1);
+    g_mode_t = 1; setup_device(1); bundles(); mk_validate_on = 1;
+    etr_vkn_ops_install(NULL, 0);
+    set_shaders(0, 1); etr_vkn_comp_drain();
+    g_rec[0] = (struct etr_vkn_rec){new_cb(), 2, 0, 0, 0}; VkCommandBuffer cb = g_rec[0].cb; void *c = g_nvncb[0]; g_since = mk_seq;
+    images_to_layouts(cb);
+    ubo_words(0x1000, A(0x8000), 0x100); const NVNbufferRange ub = {A(0x1000), 0x400};
+    NAT("nvnCommandBufferBindProgram", f_prog)(c, g_prog[0], NVN_SHADER_STAGE_COMPUTE_BIT);
+    NAT("nvnCommandBufferBindUniformBuffers", f_ubos)(c, 5, 0, 1, &ub);
+    NAT("nvnCommandBufferDispatchCompute", f_disp)(c, 1, 1, 1);
+    const mk_ev *bs = last_op(cb, MK_E_BIND_SETS);
+    const mk_dw *dw = bs ? mk_set_dw((VkDescriptorSet)(uintptr_t)bs->a[1], 11, 0) : NULL;
+    CHECK(dw && dw->range == 0x100); CHECK_EQ(etr_vkn_comp_stat("ssbo_size"), 1);
+    ubo_words(0x1000, A(0x8000), 0xffffffffu);
+    NAT("nvnCommandBufferDispatchCompute", f_disp)(c, 1, 1, 1);
+    bs = last_op(cb, MK_E_BIND_SETS); dw = bs ? mk_set_dw((VkDescriptorSet)(uintptr_t)bs->a[1], 11, 0) : NULL;
+    CHECK(dw && dw->range == 256 * 1024); CHECK_EQ(etr_vkn_comp_stat("ssbo_rest"), 1);
+    submit(cb); CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+}
 static int run_child(void (*fn)(void), const char *name) {
     fflush(stdout); fflush(stderr);
     const pid_t p = fork();
@@ -665,6 +687,7 @@ int main(void) {
     bad += run_child(test_verify, "verify");
     bad += run_child(test_verify_off, "verify off");
     bad += run_child(test_wide, "wide");   // [wide ballot 26.11]
+    bad += run_child(test_ssbo_widen0, "ssbo widen 0");   // [fast40]
     printf("etr_vkn_ops_test: pure %d checks, %d failed; children failed %d -> %s\n", g_checks, g_fails, bad, g_fails || bad ? "FAILED" : "ok");
     return g_fails || bad ? 1 : 0;
 }
