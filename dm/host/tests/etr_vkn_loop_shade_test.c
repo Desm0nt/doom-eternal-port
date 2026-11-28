@@ -29,7 +29,7 @@ typedef struct { uint32_t off, size; uint64_t seed; } ls_ffl;
 typedef struct { uint32_t off, size; uint64_t val; int isptr; } ls_fov;
 typedef struct { int kind; uint64_t a[10]; } ls_fje;
 typedef struct { uint32_t off; uint8_t b; } ls_fmd;
-typedef struct { int w; uint64_t seed; int s, e, f0, fn, o0, on, j0, jn, m0, mn; } ls_fix;
+typedef struct { int w; uint64_t seed; int s, e, fwd, f0, fn, o0, on, j0, jn, m0, mn; } ls_fix;   // fwd: the loader's fwd_direct on (the phone)
 #include "etr_vkn_loop_shade_fix.inc"
 
 enum { SIZE = 0x8400000, DATA = 0x7a00000, ARG = DATA + 0x390000, CTX = DATA + 0x391000, CTXB = 0x9a0, OWN = DATA + 0x1b0000, TAB = DATA + 0x1c0000,
@@ -45,6 +45,7 @@ static _Atomic int fails, checks;   // (the threads check too)
 
 static uint64_t xs(uint64_t *s) { uint64_t x = *s; x ^= x << 13; x ^= x >> 7; x ^= x << 17; return *s = x; }
 static void build(const ls_fix *f) {
+    etr_vkn_lshd_test_fwd(f->fwd);
     memset(g_img + DATA, 0, 0x3b0000);
     for (int k = 0; k < f->fn; k++) {
         const ls_ffl *l = &k_ffl[f->f0 + k]; uint64_t s = l->seed;
@@ -191,6 +192,10 @@ int main(int argc, char **argv) {
     etr_vkn_lshd_test_set(g_img, 1, &k_tops);
     int okn = 0, kinds[6] = {0}, nj = 0;
     for (int i = 0; i < NFIX; i++) { build(&k_fix[i]); const int ok = one(&k_fix[i], g_img + CTX, 1, 4, 0); okn += ok; kinds[k_fix[i].w] += ok; nj += k_fix[i].jn; CHECK(ok); }
+    int nf = 0, cb_ = 0;   // [2.4b] the phone's case: fwd_direct fixtures, and their conditional draws that are W_Draw_B (slot != 0x4000)
+    for (int i = 0; i < NFIX; i++) { if (!k_fix[i].fwd) continue; nf++; for (int m = 1; m < k_fix[i].jn; m++) if (k_fje[k_fix[i].j0 + m - 1].kind == 6) { CHECK(k_fje[k_fix[i].j0 + m].kind == 1); cb_++; } }
+    CHECK(nf == NFIX / 2 && cb_ > 20);
+    printf("fwd_direct: %d fixtures with the loader's patch, %d conditional draws in the game's journals are W_Draw_B\n", nf, cb_);
     printf("image: %d of %d fixtures equal to the game's loops (L1Q %d L2Q %d L3Q %d L1N %d L2N %d L3N %d; %d calls)\n", okn, NFIX, kinds[0], kinds[1], kinds[2], kinds[3], kinds[4], kinds[5], nj);
     uint64_t s0[ETR_LSC_N], s1[ETR_LSC_N]; etr_vkn_lshd_stats(s0);
     // verify: =2 with an honest stand-in, then with one byte / one call / one table entry off
