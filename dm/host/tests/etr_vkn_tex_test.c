@@ -23,6 +23,8 @@
 #include "../../gfx/nvn/nvn_obj.h"
 #include "../hle_etr_vkn.h"
 #include "../hle_etr_vkn_tex.h"
+#include "../../gfx/vkn/vkn.h"        // [bufwr 28.11] vkn_once_begin / _end
+#include "../../gfx/vkn/vkn_heap.h"   // [bufwr 28.11] vkn_img
 #include "../hle_etr_vkn_fault.h"   // [С4/1 fast28]
 
 module_t g_mod[MAX_MOD]; int g_nmod;
@@ -36,6 +38,7 @@ void etr_vkn_create_drain(void);
 
 static int g_checks, g_fails;
 #define CHECK(c) do { g_checks++; if (!(c)) { g_fails++; fprintf(stdout, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
+#define CHECK_EQ(a, b) do { g_checks++; const long long a_ = (long long)(a), b_ = (long long)(b); if (a_ != b_) { g_fails++; fprintf(stdout, "FAIL %s:%d: %s = %lld, want %lld\n", __FILE__, __LINE__, #a, a_, b_); } } while (0)   // [bufwr 28.11]
 enum { IMG = 0x80d0000, TEXT_END = 0x356ead0 };
 static const uint32_t k_at[5] = {0x3338088, 0x3337064, 0x33373a8, 0x33a7490, 0x33c9ba4};
 static const uint32_t k_words[5][4] = {{0xa9bb7bfd, 0xf9000bf9, 0x910003fd, 0xa9025ff8}, {0xd10443ff, 0xa90c7bfd, 0x910303fd, 0xa90d67fc}, {0xd102c3ff, 0xa9057bfd, 0x910143fd, 0xa9066ffc},
@@ -263,6 +266,39 @@ static void run_alias(void) {
     vkn_heap_stats_get(&s); CHECK(s.imgs_live == 0 && s.imgs_pending == 0);
     CHECK(mk_errors == 0);
 }
+// [bufwr 28.11] DM_VK_NATIVE_BUFWRITE: ClearBuffer / CopyBufferToBuffer over texture storage. A whole-cover ClearBuffer of 0 clears the image
+// (a GPU-written target) in the same command buffer (the mock validator: legal, layouts back to rest); a partial cover, a value, a copy:
+// named and counted only; BUFWRITE=0: counted only; a range over no texture: nothing.
+static void run_bufwr(void) {
+    setenv("DM_VK_NATIVE", "2", 1); setenv("DM_VK_NATIVE_POOL", "0", 1); setenv("DM_VK_NATIVE_TEXMEM_MB", "64", 1);
+    unsetenv("DM_VK_NATIVE_TEX"); unsetenv("DM_VK_NATIVE_TEXSIG");
+    fake_main(1); etr_vkn_boot(); etr_vkn_after_load(); resolve_all();
+    static uint8_t bo[2][0x80] __attribute__((aligned(16)));
+    tex_t a = texd(1, 0x3f, 64, 64, 1, 1, g_store + 0x300000, 0x10000, 601), b = texd(1, 0x25, 64, 64, 1, 1, g_store + 0x320000, 0x10000, 602);
+    a.d.flags = b.d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE;
+    CHECK(tinit(bo[0], &a) && tinit(bo[1], &b));
+    vkn_img *ia = etr_vkn_tex_img(bo[0]); CHECK(ia != NULL);
+    if (ia) __atomic_store_n(&ia->gpu_written, 1, __ATOMIC_RELAXED);   // (a target of earlier frames: in its resting layout already)
+    vkn_img *ib = etr_vkn_tex_img(bo[1]); if (ia) __atomic_store_n(&ia->rp_state, 2, __ATOMIC_RELAXED); if (ib) __atomic_store_n(&ib->rp_state, 2, __ATOMIC_RELAXED);
+    const uint64_t base = (uint64_t)(uintptr_t)g_store;
+    VkCommandBuffer cb = vkn_once_begin(); CHECK(cb != VK_NULL_HANDLE);
+    CHECK_EQ(etr_vkn_tex_bufwrite(cb, 11, base + 0x300000, 0x10000, 0, 0), 1);          // whole, 0: cleared
+    CHECK_EQ(etr_vkn_tex_bufwrite(cb, 11, base + 0x2ff000, 0x40000, 0, 0), 2);          // both, whole: both cleared
+    CHECK_EQ(etr_vkn_tex_bufwrite(cb, 11, base + 0x300100, 0x100, 0, 0), 0);            // partial: counted
+    CHECK_EQ(etr_vkn_tex_bufwrite(cb, 11, base + 0x300000, 0x10000, 0, 7), 0);          // a value: counted
+    CHECK_EQ(etr_vkn_tex_bufwrite(VK_NULL_HANDLE, 11, base + 0x300000, 0x10000, 1, 0), 0);   // a copy: counted
+    CHECK_EQ(etr_vkn_tex_bufwrite(cb, 11, base + 0x100, 0x100, 0, 0), 0);               // no texture
+    etr_vkn_tex_bufwrite_set(0);
+    CHECK_EQ(etr_vkn_tex_bufwrite(cb, 11, base + 0x300000, 0x10000, 0, 0), 0);          // off: counted only
+    etr_vkn_tex_bufwrite_set(1);
+    CHECK_EQ(vkn_once_end(cb), 0);
+    uint64_t st[8]; etr_vkn_tex_bufwrite_stats(st);
+    CHECK_EQ(st[0], 7); CHECK_EQ(st[1], 7);   // calls, images over the ranges
+    CHECK_EQ(st[2], 4); CHECK_EQ(st[3], 1); CHECK_EQ(st[4], 1); CHECK_EQ(st[5], 1); CHECK_EQ(st[6], 1);   // clear0 / value / copy / partial / not GPU-written (b)
+    etr_vkn_tex_census();
+    tfini(bo[0]); tfini(bo[1]);
+    CHECK(mk_errors == 0); CHECK(mk_val_errors == 0);
+}
 static int child(void (*fn)(void), char *buf, size_t n) {
     int p[2]; if (pipe(p)) return -1;
     const pid_t pid = fork();
@@ -316,6 +352,8 @@ int main(void) {
     HAS("[vkn] alias [С4/1 fast30]: DM_VK_NATIVE_ALIAS=1 (on;");
     HAS("[vkn] alias [С4/1 fast30] (DM_VK_NATIVE_ALIAS=1): creations over live storage 2 of 3 (overlapping pairs 3); by best class, target-target / target-sampled / sampled-sampled: same start + same description 1/0/0, same start + flags only 0/0/0, same start + format of the same size class 0/0/0, same start + other shape 1/0/0");
     HAS("ONE image shared: 1 (same description 1, flags only 0, other format 0; live now 1 textures");
+    CHECK(run(run_bufwr, "run_bufwr", out, sizeof out) == 0);   // [bufwr 28.11]
+    HAS("[vkn] tex bufwrite [28.11]: ctx 11 ClearBuffer of"); HAS("whole + ClearBuffer 0 4 (cleared to zero), whole + ClearBuffer of a value 1, whole + copy 1, partial 1; of them filled from the storage (not GPU-written) 1");
     if (g_fails) { printf("etr_vkn_tex_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
     printf("etr_vkn_tex_test: %d checks passed\n", g_checks);
     return 0;
