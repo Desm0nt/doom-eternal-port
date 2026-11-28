@@ -30,6 +30,7 @@
 #include "../gfx/vkn/vkn.h"
 #include "../gfx/vkn/vkn_pso.h"
 #include "hle_etr_vkn_ncull.h"
+#include "hle_etr_vkn_ctx.h"   // [cull3 28.11] ETR_CTX_REC: every recorder (the chunk recorders too)
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -153,6 +154,34 @@ int etr_vkn_ncull_packet_s1(etr_vkn_ncull_packet *p, uint64_t run_dev, uint64_t 
     p->s1 = run_dev - at; p->s1_slots = (uint32_t)slots;
     return 0;
 }
+// [cull3 28.11] a strip / fan as the triangles the GS saw (Vulkan's order: strip i even (i, i+1, i+2), odd (i+1, i, i+2); fan (i+1, i+2, 0))
+static uint32_t ix_get(const void *p, uint32_t isz, uint32_t i) {
+    if (isz == 4) { uint32_t v; memcpy(&v, (const uint8_t *)p + 4 * (size_t)i, 4); return v; }
+    if (isz == 2) { uint16_t v; memcpy(&v, (const uint8_t *)p + 2 * (size_t)i, 2); return v; }
+    return ((const uint8_t *)p)[i];
+}
+static void ix_put(void *p, uint32_t isz, uint32_t i, uint32_t v) {
+    if (isz == 4) memcpy((uint8_t *)p + 4 * (size_t)i, &v, 4);
+    else if (isz == 2) { const uint16_t s = (uint16_t)v; memcpy((uint8_t *)p + 2 * (size_t)i, &s, 2); }
+    else ((uint8_t *)p)[i] = (uint8_t)v;
+}
+uint32_t etr_vkn_ncull_assemble(uint32_t prim, int restart, uint32_t rindex, const void *ix, uint32_t isz, uint32_t n, void *out) {
+    if ((prim != 5 && prim != 6) || (isz != 1 && isz != 2 && isz != 4) || !ix || !out) return 0;
+    const uint32_t rs = rindex & (isz == 4 ? 0xffffffffu : isz == 2 ? 0xffffu : 0xffu);
+    uint32_t o = 0, s = 0;   // s: where the current strip / fan starts
+    while (s < n) {
+        uint32_t e = s;
+        while (e < n && !(restart && ix_get(ix, isz, e) == rs)) e++;   // [s, e): one strip / fan
+        for (uint32_t i = s; i + 2 < e; i++) {
+            const uint32_t k = i - s; uint32_t a, b, c;
+            if (prim == 5) { a = k & 1 ? i + 1 : i; b = k & 1 ? i : i + 1; c = i + 2; }
+            else { a = i + 1; b = i + 2; c = s; }
+            ix_put(out, isz, o++, ix_get(ix, isz, a)); ix_put(out, isz, o++, ix_get(ix, isz, b)); ix_put(out, isz, o++, ix_get(ix, isz, c));
+        }
+        s = e + 1;
+    }
+    return o;
+}
 uint32_t etr_vkn_ncull_stride_word(uint32_t stride, uint64_t vb_bytes, uint32_t off, uint32_t fb) {
     if (!stride || stride > 255 || (stride & 1) || !fb || (off & 1) || (uint64_t)off + fb > vb_bytes) return 0;   // [3.15б finish] 2-byte alignment: the kernel reads unaligned words
     uint64_t nv = (vb_bytes - off - fb) / stride + 1;   // vertices whose fetch stays inside the bound range
@@ -178,7 +207,7 @@ extern VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(VkPhysicalDevic
 static const uint32_t k_spv[] = {
 #include "hle_etr_vkn_ncull_comp.inc"
 };
-enum { CTXN = 16, NPART = 6, NCH = 8, CHUNK = 4u << 20, VMAX = 64, WG_MAX = 65535, RSN = 8192 };
+enum { CTXN = ETR_CTX_REC, NPART = 6, NCH = 8, CHUNK = 4u << 20, VMAX = 64, WG_MAX = 65535, RSN = 8192 };
 static int g_mode = 0, g_inst, g_stats_on, g_every = 16, g_writer = -1, g_tests = 7;
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
 static VkPipeline g_pipe; static VkPipelineLayout g_pl;
@@ -187,7 +216,8 @@ static uint32_t g_sg_size;
 static VkBuffer g_stats_buf; static VkDeviceMemory g_stats_mem; static uint32_t *g_stats_cpu; static uint64_t g_stats_dev; static uint32_t g_stats_last[5];
 static _Atomic uint64_t c_pc_hit, c_tested, c_noted, c_tris, c_ident[ETR_NC_I_N], c_lost[ETR_NC_L_N], c_flush[ETR_NC_W_N], c_disp, c_wg, c_skip0, c_rec_nz, c_rec_odd,
     c_idx_copy, c_idx_copy_b, c_note_ns, c_flush_ns, c_chunks, c_chunk_fail, c_parts, c_v_pk, c_v_tris, c_v_mis, c_v_edge, c_v_cover, c_v_frust,
-    c_v_skip, c_lost_told[ETR_NC_L_N], c_s1_short, c_s1_beyond, c_multi, c_v_list, c_v_list_pk, c_v_list_skip, c_topo, g_s1_short_told, g_topo_told;   // [3.15б fix 27.11] the last six
+    c_v_skip, c_lost_told[ETR_NC_L_N], c_s1_short, c_s1_beyond, c_multi, c_v_list, c_v_list_pk, c_v_list_skip, c_topo, g_s1_short_told, g_topo_told,   // [3.15б fix 27.11] the last six
+    c_rec_bv, c_rec_bi, c_ctx_out, c_asm, c_asm_tris, c_wide, c_wide_told, c_v_id;   // [cull3 28.11] record words 3 / 4 non-zero at the note, recorders past the table, strips / fans assembled, u32 lists past 16 bits, identity packets list-checked
 static _Atomic uint32_t g_v_logged;
 static int env_int(const char *n, int d) { const char *e = getenv(n); return e && *e ? (int)strtol(e, NULL, 0) : d; }
 static uint64_t nc_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
@@ -443,6 +473,109 @@ int etr_vkn_ncull_draw_ib(uint64_t ib, uint64_t ind, VkBuffer *buf, uint64_t *of
     return 0;
 }
 
+// ---- [cull3 28.11] the record ledger (hle_etr_vkn_ncull.h etr_vkn_ncull_ind_read): per frame (presents so far, 8 kept), per registered
+// (s0, s1) pair (the first LREG of g_reg), per slot: written by the kernel (a packet noted) / by a culling GS that stayed; the reads of the
+// shading pass logged (reg, slot, firstIndex as the CPU wrote it). A frame is checked when its ledger entry is taken again 8 frames later.
+enum { LF = 8, LREG = 4, LW = 16384 / 32, RLOG = 16384, LTOLD = 6 };
+typedef struct { _Atomic uint64_t fid; _Atomic uint32_t w[LREG][LW], g[LREG][LW]; _Atomic uint32_t rn; _Atomic uint64_t rl[RLOG]; } ledger;
+static ledger g_led[LF];
+static pthread_mutex_t g_led_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic uint64_t c_l_frames, c_l_reads, c_l_kern, c_l_gs, c_l_never, c_l_skew, c_l_full, c_l_other_ib, c_l_other, c_l_ind, c_l_twice;
+static _Atomic uint32_t g_l_told, g_l_ib_told;
+static uint64_t led_now(void) { return (etr_vkn_frame_presents ? etr_vkn_frame_presents() : vkn_frame ? vkn_frame() : 0) + 1; }   // (0 = an empty entry)
+static int led_bit(const _Atomic uint32_t *b, uint32_t slot) { return (int)(atomic_load_explicit(&b[slot >> 5], RLX) >> (slot & 31) & 1u); }
+static ledger *led_peek(uint64_t fid) { ledger *l = &g_led[fid % LF]; return atomic_load_explicit(&l->fid, memory_order_acquire) == fid ? l : NULL; }
+static void led_check(ledger *l, uint64_t fid) {   // (under g_led_mu) the reads of frame fid against its writes
+    uint32_t n = atomic_load_explicit(&l->rn, RLX); if (n > RLOG) { atomic_fetch_add_explicit(&c_l_full, n - RLOG, RLX); n = RLOG; }
+    const ledger *pv = led_peek(fid - 1), *nx = led_peek(fid + 1);
+    for (uint32_t i = 0; i < n; i++) {
+        const uint64_t e = atomic_load_explicit(&l->rl[i], RLX);
+        const uint32_t reg = (uint32_t)(e >> 14 & 3u), slot = (uint32_t)(e & 16383u), first = (uint32_t)(e >> 32);
+        atomic_fetch_add_explicit(&c_l_reads, 1, RLX);
+        if (led_bit(l->w[reg], slot)) { atomic_fetch_add_explicit(&c_l_kern, 1, RLX); continue; }
+        if (led_bit(l->g[reg], slot)) { atomic_fetch_add_explicit(&c_l_gs, 1, RLX); continue; }
+        atomic_fetch_add_explicit(&c_l_never, 1, RLX);
+        const int skew = (pv && (led_bit(pv->w[reg], slot) || led_bit(pv->g[reg], slot))) || (nx && (led_bit(nx->w[reg], slot) || led_bit(nx->g[reg], slot)));
+        if (skew) atomic_fetch_add_explicit(&c_l_skew, 1, RLX);
+        if ((g_mode == 2 || atomic_load_explicit(&g_l_told, RLX) == 0) && atomic_fetch_add_explicit(&g_l_told, 1, RLX) < LTOLD)
+            LOG(RED "[vkn] ncull ledger [cull3]: frame %llu: the shading pass read record slot %u of s0 %#llx (firstIndex %u) that NOTHING wrote this frame "
+                "(no kernel packet, no culling GS%s): its count is the CPU's 0 - the surface is drawn as depth only (white)", (unsigned long long)(fid - 1), slot,
+                (unsigned long long)atomic_load_explicit(&g_reg[reg].s0, RLX), first, skew ? "; written in a neighbouring frame" : "");
+    }
+    atomic_fetch_add_explicit(&c_l_frames, 1, RLX);
+}
+static ledger *led_get(uint64_t fid) {   // frame fid's entry; the frame it held before is checked and the entry cleared
+    ledger *l = &g_led[fid % LF];
+    if (atomic_load_explicit(&l->fid, memory_order_acquire) == fid) return l;
+    pthread_mutex_lock(&g_led_mu);
+    const uint64_t old = atomic_load_explicit(&l->fid, RLX);
+    if (old != fid) {
+        if (old && old < fid) led_check(l, old);
+        if (old > fid) { pthread_mutex_unlock(&g_led_mu); return NULL; }   // (a thread 8 frames behind: not logged)
+        for (int r = 0; r < LREG; r++) for (int k = 0; k < LW; k++) { atomic_store_explicit(&l->w[r][k], 0, RLX); atomic_store_explicit(&l->g[r][k], 0, RLX); }
+        atomic_store_explicit(&l->rn, 0, RLX);
+        atomic_store_explicit(&l->fid, fid, memory_order_release);
+    }
+    pthread_mutex_unlock(&g_led_mu);
+    return l;
+}
+static int reg_find(uint64_t s0, uint64_t s0n, uint64_t s1, uint64_t s1n) {
+    for (int i = 0; i < NREG; i++) {
+        const uint64_t a = atomic_load_explicit(&g_reg[i].s0, memory_order_acquire);
+        if (!a) return -1;
+        if (a == s0 && g_reg[i].s0n == s0n && g_reg[i].s1 == s1 && g_reg[i].s1n == s1n) return i;
+    }
+    return -1;
+}
+static void led_write(int gs, const etr_vkn_ncull_in *in, uint32_t slot) {
+    const int reg = reg_find(in->s0.addr, in->s0.size, in->s1.addr, in->s1.size);
+    if (reg < 0 || reg >= LREG || slot >= 16384) return;
+    ledger *l = led_get(led_now());
+    if (!l) return;
+    const uint32_t old = atomic_fetch_or_explicit(gs ? &l->g[reg][slot >> 5] : &l->w[reg][slot >> 5], 1u << (slot & 31), RLX);
+    if (old >> (slot & 31) & 1u) atomic_fetch_add_explicit(&c_l_twice, 1, RLX);   // a record fed by more than one draw this frame (s1 holds room for one full list)
+}
+void etr_vkn_ncull_gs_fed(const etr_vkn_ncull_in *in) {
+    if (g_writer <= 0 || !in || !in->word || !in->s0.addr || !in->s1.addr) return;
+    led_write(1, in, in->word & 16383u);
+}
+void etr_vkn_ncull_ind_read(uint64_t ib, uint32_t isz, uint64_t ind) {
+    if (g_writer <= 0 || !ind) return;
+    atomic_fetch_add_explicit(&c_l_ind, 1, RLX);
+    for (int i = 0; i < NREG; i++) {
+        const uint64_t a = atomic_load_explicit(&g_reg[i].s0, memory_order_acquire);
+        if (!a) break;
+        if (ind < a || ind + 20 > a + g_reg[i].s0n) continue;
+        if (ib != g_reg[i].s1 || isz != 2) {   // our records, read with another index list: the compacted list is u16 at s1
+            atomic_fetch_add_explicit(&c_l_other_ib, 1, RLX);
+            if (!atomic_exchange_explicit(&g_l_ib_told, 1, RLX))
+                LOG(RED "[vkn] ncull ledger [cull3]: an indirect draw reads record slot %llu of s0 %#llx with index buffer %#llx (%u bytes an index), not the compacted "
+                    "u16 list s1 %#llx: it draws other indices (counted)", (unsigned long long)((ind - a) / 20), (unsigned long long)a, (unsigned long long)ib, isz,
+                    (unsigned long long)g_reg[i].s1);
+            return;
+        }
+        if (i >= LREG || (ind - a) % 20) return;
+        ledger *l = led_get(led_now());
+        if (!l) return;
+        uint32_t first = 0; memcpy(&first, (const void *)(uintptr_t)(ind + 8), 4);
+        const uint32_t k = atomic_fetch_add_explicit(&l->rn, 1, RLX);
+        if (k < RLOG) atomic_store_explicit(&l->rl[k], (uint64_t)((ind - a) / 20) | (uint64_t)i << 14 | (uint64_t)first << 32, RLX);
+        return;
+    }
+    atomic_fetch_add_explicit(&c_l_other, 1, RLX);
+}
+void etr_vkn_ncull_ledger_flush(void) {   // host tests: every logged frame checked now
+    pthread_mutex_lock(&g_led_mu);
+    uint64_t f[LF]; for (int i = 0; i < LF; i++) f[i] = atomic_load_explicit(&g_led[i].fid, RLX);
+    for (int k = 0; k < LF; k++) {   // oldest first (the skew test looks at the neighbours)
+        int b = -1; for (int i = 0; i < LF; i++) if (f[i] && (b < 0 || f[i] < f[b])) b = i;
+        if (b < 0) break;
+        led_check(&g_led[b], f[b]); f[b] = 0;
+    }
+    for (int i = 0; i < LF; i++) { atomic_store_explicit(&g_led[i].fid, 0, RLX); atomic_store_explicit(&g_led[i].rn, 0, RLX); }
+    pthread_mutex_unlock(&g_led_mu);
+}
+
 // ---- the note
 static void lost(int why, const etr_vkn_ncull_in *in, uint32_t slot) {
     atomic_fetch_add_explicit(&c_lost[why], 1, RLX);
@@ -461,14 +594,27 @@ static void note_fmt(uint32_t nvn) {   // [3.15б finish] a position format the 
         if (atomic_compare_exchange_strong(&g_fmt_told[i], &z, nvn + 1)) { LOG(RED "[vkn] ncull [3.15б]: position format NVN %#x (Vulkan %d) is not fetched by the kernel: its packets are identity (counted)", nvn, (int)vkn_pso_vk_vertex_format(nvn)); return; }
     }
 }
-void etr_vkn_ncull_note(int ctx, VkCommandBuffer cb, uint64_t serial, const etr_vkn_ncull_in *in) {
-    if (ctx < 0 || ctx >= CTXN || g_writer <= 0 || !in) return;
+void etr_vkn_ncull_note(int ctx, VkCommandBuffer cb, uint64_t serial, const etr_vkn_ncull_in *in0) {
+    if (g_writer <= 0 || !in0) return;
+    if (ctx < 0 || ctx >= CTXN) { atomic_fetch_add_explicit(&c_ctx_out, 1, RLX); return; }   // [cull3 28.11] (counted: its record would stay unwritten)
+    const etr_vkn_ncull_in *in = in0;
     const uint64_t t0 = nc_now();
     nctx *c = &g_c[ctx];
     if (c->cb != cb || c->serial != serial) new_recording(c, cb, serial);
     if (!in->word) { atomic_fetch_add_explicit(&c_skip0, 1, RLX); return; }   // the GS passes the triangles through, appends nothing
+    // [cull3 28.11] a strip / fan: the GS saw its assembled triangles and appended them - here the list is assembled on the CPU (a copied
+    // index list) and goes as an identity packet: the record gets its full count, as the shading pass expects (was: left unwritten = white)
+    etr_vkn_ncull_in asm_in; static __thread uint8_t *t_asm; static __thread uint32_t t_asm_cap;
+    if (in->not_list && (in->prim == 5 || in->prim == 6) && in->count >= 3 && (in->isz == 1 || in->isz == 2 || in->isz == 4) && in->ib && in->count <= (1u << 22)) {
+        const uint32_t need = in->count * 3 * in->isz;
+        if (need > t_asm_cap) { uint8_t *nb = realloc(t_asm, need); if (nb) { t_asm = nb; t_asm_cap = need; } }
+        const uint32_t na = need <= t_asm_cap ? etr_vkn_ncull_assemble(in->prim, (int)in->restart, in->rindex, (const void *)(uintptr_t)in->ib, in->isz, in->count, t_asm) : 0;
+        asm_in = *in; asm_in.not_list = 0; asm_in.ib = (uint64_t)(uintptr_t)t_asm; asm_in.count = na; asm_in.vs_key = 0;   // (vs_key 0: identity, the list is copied)
+        in = &asm_in;
+        atomic_fetch_add_explicit(&c_asm, 1, RLX); atomic_fetch_add_explicit(&c_asm_tris, na / 3, RLX);
+    }
     const uint32_t slot = in->word & 16383u, tris = in->count / 3;
-    if (in->not_list) {   // [3.15б fix 27.11] the GS would see assembled triangles of a strip / fan: not culled here (the record stays unwritten), counted, red
+    if (in->not_list) {   // [3.15б fix 27.11] points / lines: no triangles for the GS (the record stays unwritten), counted, red
         atomic_fetch_add_explicit(&c_topo, 1, RLX);
         if (!atomic_exchange_explicit(&g_topo_told, 1, RLX)) LOG(RED "[vkn] ncull [3.15б]: a pre-pass draw of slot %u is not a triangle list: not culled, its record stays unwritten (counted)", slot);
         return;
@@ -486,6 +632,7 @@ void etr_vkn_ncull_note(int ctx, VkCommandBuffer cb, uint64_t serial, const etr_
     uint32_t rw[3]; memcpy(rw, (const void *)(uintptr_t)rec, 12);
     if (rw[0]) atomic_fetch_add_explicit(&c_rec_nz, 1, RLX);
     if (rw[1] != 1) atomic_fetch_add_explicit(&c_rec_odd, 1, RLX);
+    { uint32_t w34[2]; memcpy(w34, (const void *)(uintptr_t)(rec + 12), 8); if (w34[0]) atomic_fetch_add_explicit(&c_rec_bv, 1, RLX); if (w34[1]) atomic_fetch_add_explicit(&c_rec_bi, 1, RLX); }   // [cull3]
     if (!(p.rec = dev_piece_c(c, rec, 20, NULL))) { lost(ETR_NC_L_REC, in, slot); return; }
     if (c->rs || (c->rs = calloc(RSN, sizeof *c->rs))) {   // [3.15б fix 27.11] census: a record fed by more than one draw of this recording (the case that lost its runs)
         uint32_t h = (uint32_t)((rec >> 2) * 0x9e3779b97f4a7c15ull >> 51) & (RSN - 1);
@@ -520,6 +667,15 @@ void etr_vkn_ncull_note(int ctx, VkCommandBuffer cb, uint64_t serial, const etr_
         }
     }
     if (!vdev || !vlen || etr_vkn_ncull_packet_s1(&p, vdev + at, vlen, rw[2], in->s1.size)) { lost(ETR_NC_L_S1, in, slot); return; }
+    led_write(0, in, slot);   // [cull3 28.11] the ledger: this frame's record has a writer
+    if (g_mode == 2 && in->isz == 4) {   // [cull3 28.11] the compacted list is u16 (the GS stores VertexIndex & 0xffff): a u32 list past 16 bits loses its high bits
+        const uint8_t *src = (const uint8_t *)(uintptr_t)in->ib; uint32_t mx = 0;
+        for (uint32_t i = 0; i < tris * 3; i++) { uint32_t x; memcpy(&x, src + 4 * (size_t)i, 4); if (x > mx) mx = x; }
+        if (mx > 0xffffu) {
+            atomic_fetch_add_explicit(&c_wide, 1, RLX);
+            if (!atomic_exchange_explicit(&c_wide_told, 1, RLX)) LOG(RED "[vkn] ncull [cull3]: slot %u: a u32 index list with index %u > 65535 - the u16 list the shading reads cannot hold it (the Switch's GS cuts it the same way; counted)", slot, mx);
+        }
+    }
     // the index list: its pool piece, or a copy into our chunk (an offset into the batch's copies until the flush)
     const uint64_t ib_bytes = (uint64_t)tris * 3 * in->isz;
     int copied = 0;
@@ -552,16 +708,18 @@ void etr_vkn_ncull_note(int ctx, VkCommandBuffer cb, uint64_t serial, const etr_
     if (!kind) p.vtx = 0, p.stride = 0;
     else atomic_fetch_add_explicit(&c_tested, 1, RLX);
     // mode 2: a sampled packet's inputs as the CPU sees them now
-    if (g_mode == 2 && kind && (c->vtick++ % (uint64_t)g_every) == 0 && tris <= 65536 && !grow((void **)&c->v, &c->cap_v, c->nv + 1, sizeof(vpk))) {
+    if (g_mode == 2 && (c->vtick++ % (uint64_t)g_every) == 0 && tris <= 65536 && !grow((void **)&c->v, &c->cap_v, c->nv + 1, sizeof(vpk))) {   // [cull3] identity packets too (the list check only)
         vpk *v = &c->v[c->nv]; memset(v, 0, sizeof *v);
         const uint32_t n = tris * 3, sw = p.stride & 255u, nvx = p.stride >> 8;
         v->tris = tris; v->kind = (uint32_t)kind; v->fmt = fmt; v->word = in->word; v->w = in->screen_w; v->h = in->screen_h; memcpy(v->vp, in->vp, sizeof v->vp);
-        v->ix = malloc((size_t)n * 2); v->vi = malloc((size_t)n * 4); v->pos = calloc((size_t)n, 16); v->k = malloc((size_t)in->nrows * 16); v->nk = in->nrows;
+        const uint32_t nk = kind ? in->nrows : 0;   // [cull3] (identity: no rows, no positions)
+        v->ix = malloc((size_t)n * 2); v->vi = malloc((size_t)n * 4); v->pos = calloc((size_t)n, 16); v->k = malloc((size_t)(nk ? nk : 1) * 16); v->nk = nk;
         int ok = v->ix && v->vi && v->pos && v->k;
         const uint8_t *src = (const uint8_t *)(uintptr_t)in->ib, *vb = (const uint8_t *)(uintptr_t)(in->vb.addr + in->attr_offset);
         for (uint32_t i = 0; i < n && ok; i++) {
             uint32_t x; if (in->isz == 4) memcpy(&x, src + 4 * i, 4); else if (in->isz == 2) { uint16_t s; memcpy(&s, src + 2 * i, 2); x = s; } else x = src[i];
             v->vi[i] = (int32_t)x; v->ix[i] = (uint16_t)x;
+            if (!kind) continue;
             if (x >= nvx) ok = 0; else memcpy(v->pos + (size_t)i * 16, vb + (uint64_t)x * sw, etr_vkn_ncull_fmt_bytes(fmt));
         }
         if (ok) {   // [3.15б fix 27.11] the record's piece and s1's base piece (the shading draw's view), for the list check
@@ -571,7 +729,7 @@ void etr_vkn_ncull_note(int ctx, VkCommandBuffer cb, uint64_t serial, const etr_
             b = VK_NULL_HANDLE; o = l = 0;
             if (!s1_view(in->s1.addr, in->s1.size, rw[2], &b, &o, &l)) { v->sbuf = b; v->soff = o + at; v->savail = l; }   // (the draw's view of the record)
         }
-        if (ok) { memcpy(v->k, in->rows, (size_t)in->nrows * 16); p.verify = 1; c->nv++; }   // (p.verify: set to the bits' address at the flush)
+        if (ok) { if (nk) memcpy(v->k, in->rows, (size_t)nk * 16); p.verify = 1; c->nv++; if (!kind) atomic_fetch_add_explicit(&c_v_id, 1, RLX); }   // (p.verify: set to the bits' address at the flush)
         else { free(v->ix); free(v->vi); free(v->pos); free(v->k); atomic_fetch_add_explicit(&c_v_skip, 1, RLX); }
     }
     const uint32_t nw = (tris + ETR_NC_WG - 1) / ETR_NC_WG;
@@ -708,7 +866,11 @@ static void verify_part(part *pt) {
         if (v->bits) {
             atomic_fetch_add_explicit(&c_v_pk, 1, RLX); atomic_fetch_add_explicit(&c_v_tris, v->tris, RLX);
             list_check(v);   // [3.15б fix 27.11]
-            for (uint32_t t = 0; t < v->tris; t++) {
+            if (!v->kind) {   // [cull3 28.11] an identity packet: the kernel keeps every triangle (the list check above is its test)
+                uint32_t drop = 0; for (uint32_t t = 0; t < v->tris; t++) drop += !(v->bits[t >> 5] >> (t & 31) & 1u);
+                if (drop) atomic_fetch_add_explicit(&c_v_mis, drop, RLX);
+            }
+            for (uint32_t t = 0; v->kind && t < v->tris; t++) {
                 float a[3][4]; int vi[3];
                 for (int k = 0; k < 3; k++) { etr_vkn_ncull_ref_fetch(v->pos + (size_t)(t * 3 + k) * 16, v->fmt, a[k]); vi[k] = v->vi[t * 3 + k]; }
                 etr_vkn_ncull_dbg d; const int cls = etr_vkn_ncull_ref_classify((int)v->kind, v->k, a, vi, v->word, 7u, &d);
@@ -828,6 +990,21 @@ void etr_vkn_ncull_census(void) {
             "UNBINDABLE %llu); s1 bindings not in one piece %llu; packets lost as unreachable %llu; pre-pass draws not a triangle list %llu", be || db || tp ? RED : "",
             (double)dmu / f, (unsigned long long)di, (unsigned long long)dm, (unsigned long long)db, (unsigned long long)sh, (unsigned long long)be, (unsigned long long)tp);
     }
+    {   // [cull3 28.11] the record ledger: what the shading pass read against what was written that frame
+        static uint64_t l_v[13];
+        const uint64_t v2[13] = {atomic_load(&c_l_frames), atomic_load(&c_l_reads), atomic_load(&c_l_kern), atomic_load(&c_l_gs), atomic_load(&c_l_never), atomic_load(&c_l_skew),
+                                 atomic_load(&c_l_other_ib), atomic_load(&c_l_other), atomic_load(&c_l_ind), atomic_load(&c_l_full), atomic_load(&c_asm), atomic_load(&c_asm_tris), atomic_load(&c_l_twice)};
+        uint64_t dv[13]; for (int i = 0; i < 13; i++) { dv[i] = v2[i] - l_v[i]; l_v[i] = v2[i]; }
+        const double lf = dv[0] ? (double)dv[0] : 1.0;
+        const uint64_t bad = dv[4] + dv[6] + atomic_load(&c_ctx_out) + atomic_load(&c_wide);
+        LOG("%s[vkn] ncull records/10s [cull3]: frames checked %llu; a frame: shading reads of the kernel's record pairs %.1f - written by the kernel %.1f, by a culling GS "
+            "that stayed %.1f, NEVER WRITTEN %.1f (of them written in a neighbouring frame %.1f), read with another index buffer / size %.1f; other indirect draws %.1f "
+            "(all indirect %.1f), log full %llu; records fed by more than one draw a frame %.1f (the multi line above counts one recording); strips / fans assembled into lists %.1f (%.1f triangles); since start: record words at the note - instanceCount not 1 %llu, "
+            "baseVertex not 0 %llu, baseInstance not 0 %llu; pre-pass draws of recorders past the table %llu; u32 lists past 16 bits (CULL=2) %llu; identity packets list-checked %llu",
+            bad ? RED : "", (unsigned long long)dv[0], dv[1] / lf, dv[2] / lf, dv[3] / lf, dv[4] / lf, dv[5] / lf, dv[6] / f, dv[7] / f, dv[8] / f, (unsigned long long)dv[9], dv[12] / f,
+            dv[10] / f, dv[11] / f, (unsigned long long)atomic_load(&c_rec_odd), (unsigned long long)atomic_load(&c_rec_bv), (unsigned long long)atomic_load(&c_rec_bi),
+            (unsigned long long)atomic_load(&c_ctx_out), (unsigned long long)atomic_load(&c_wide), (unsigned long long)atomic_load(&c_v_id));
+    }
     if (g_mode == 2) {
         const uint64_t mis = atomic_load(&c_v_mis), cov = atomic_load(&c_v_cover), fru = atomic_load(&c_v_frust);
         const uint64_t lmis = atomic_load(&c_v_list);
@@ -846,17 +1023,23 @@ uint64_t etr_vkn_ncull_stat(const char *nm) {
         {"id_vtx", &c_ident[ETR_NC_I_VTX]}, {"id_stride", &c_ident[ETR_NC_I_STRIDE]}, {"id_rows", &c_ident[ETR_NC_I_ROWS]}, {"id_affine", &c_ident[ETR_NC_I_AFFINE]}, {"tested", &c_tested}, {"pc_hit", &c_pc_hit}, {"lost_rec", &c_lost[ETR_NC_L_REC]}, {"lost_s1", &c_lost[ETR_NC_L_S1]}, {"lost_room", &c_lost[ETR_NC_L_ROOM]},
         {"idx_copy", &c_idx_copy}, {"skip0", &c_skip0}, {"rec_nz", &c_rec_nz}, {"v_pk", &c_v_pk}, {"v_mis", &c_v_mis}, {"v_cover", &c_v_cover},
         {"v_list", &c_v_list}, {"v_list_pk", &c_v_list_pk}, {"v_list_skip", &c_v_list_skip}, {"s1_short", &c_s1_short}, {"s1_beyond", &c_s1_beyond}, {"topo", &c_topo},
-        {"multi", &c_multi}, {"draw_ib", &c_draw_ib}, {"draw_ib_moved", &c_draw_ib_moved}, {"draw_ib_bad", &c_draw_ib_bad}};   // [3.15б fix]
+        {"multi", &c_multi}, {"draw_ib", &c_draw_ib}, {"draw_ib_moved", &c_draw_ib_moved}, {"draw_ib_bad", &c_draw_ib_bad},   // [3.15б fix]
+        {"l_frames", &c_l_frames}, {"l_reads", &c_l_reads}, {"l_kern", &c_l_kern}, {"l_gs", &c_l_gs}, {"l_never", &c_l_never}, {"l_skew", &c_l_skew},
+        {"l_twice", &c_l_twice}, {"l_other_ib", &c_l_other_ib}, {"l_other", &c_l_other}, {"l_ind", &c_l_ind}, {"asm", &c_asm}, {"asm_tris", &c_asm_tris}, {"rec_bv", &c_rec_bv},
+        {"rec_bi", &c_rec_bi}, {"ctx_out", &c_ctx_out}, {"wide", &c_wide}, {"v_id", &c_v_id}};   // [cull3 28.11]
     for (unsigned i = 0; i < sizeof t / sizeof *t; i++) if (!strcmp(t[i].n, nm)) return atomic_load(t[i].c);
     return 0;
 }
 void etr_vkn_ncull_test_reset(int mode, int writer) {
     g_inst = 1; g_mode = mode; g_writer = writer;
-    for (int i = 0; i < CTXN; i++) { g_c[i].npk = g_c[i].nwg = g_c[i].nk = 0; g_c[i].nic = 0; g_c[i].nicref = 0; g_c[i].cb = VK_NULL_HANDLE; g_c[i].serial = 0; g_c[i].s1_addr = 0; free(g_c[i].rs); g_c[i].rs = NULL; }
+    for (int i = 0; i < CTXN; i++) { g_c[i].npk = g_c[i].nwg = g_c[i].nk = 0; g_c[i].nic = 0; g_c[i].nicref = 0; g_c[i].cb = VK_NULL_HANDLE; g_c[i].serial = 0; g_c[i].s1_addr = 0; g_c[i].vtick = 0; free(g_c[i].rs); g_c[i].rs = NULL; }
     c_noted = c_tris = c_disp = c_wg = c_skip0 = c_rec_nz = c_rec_odd = c_idx_copy = c_idx_copy_b = 0;
     c_v_pk = c_v_tris = c_v_mis = c_v_edge = c_v_cover = c_v_frust = c_v_skip = 0;
     c_v_list = c_v_list_pk = c_v_list_skip = c_s1_short = c_s1_beyond = c_topo = 0; g_s1_short_told = g_topo_told = 0;   // [3.15б fix]
     c_draw_ib = c_draw_ib_moved = c_draw_ib_bad = c_multi = 0; for (int i = 0; i < NREG; i++) g_reg[i].s0 = 0;
+    etr_vkn_ncull_ledger_flush();   // [cull3 28.11]
+    c_l_frames = c_l_reads = c_l_kern = c_l_gs = c_l_never = c_l_skew = c_l_other_ib = c_l_other = c_l_ind = c_l_full = c_l_twice = 0; g_l_told = g_l_ib_told = 0;
+    c_asm = c_asm_tris = c_rec_bv = c_rec_bi = c_ctx_out = c_wide = c_wide_told = c_v_id = 0;
     for (int i = 0; i < ETR_NC_I_N; i++) c_ident[i] = 0;
     c_tested = 0;
     for (int i = 0; i < ETR_NC_L_N; i++) c_lost[i] = c_lost_told[i] = 0;

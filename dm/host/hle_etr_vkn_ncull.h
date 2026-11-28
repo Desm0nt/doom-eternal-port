@@ -104,6 +104,7 @@ typedef struct etr_vkn_ncull_in {
     etr_vkn_ncull_range s0, s1;          // the GS's storage slots 0 (records) / 1 (compacted lists) as bound
     uint64_t ib; uint32_t isz, count;    // the index list (guest address), 1 / 2 / 4 bytes an index ([3.15б fix 27.11] 1: u8 lists), indices
     uint32_t not_list;                   // [3.15б fix 27.11] the draw's topology is not a triangle list (not culled: counted)
+    uint32_t prim, restart, rindex;      // [cull3 28.11] its NVN topology (5 strip, 6 fan: assembled into a list, an identity packet), primitive restart on, its index
     uint32_t nvn_fmt, attr_offset, stride, divisor;   // position attribute (location 0) and its stream
     etr_vkn_ncull_range vb;              // the stream's bound range
     const float *rows; uint32_t nrows;   // the VS's uniform rows (etr_vkn_ncull_vs_rows order), read now
@@ -124,6 +125,18 @@ void etr_vkn_ncull_census(void);
 // buffer at (*buf, *off), the view of that record's list (the pieces the kernel's runs use; s1 of a virtual pool need not be one piece);
 // 0 = the usual resolution; -1 = such a record whose view cannot be bound (the kernel lost its packets: count 0)
 int etr_vkn_ncull_draw_ib(uint64_t ib, uint64_t ind, VkBuffer *buf, uint64_t *off);
+// [cull3 28.11] The record ledger: what the shading pass reads against what was written in the same frame (frame = presents so far).
+// ind_read: EVERY indirect draw of route B (any thread; ib / isz as the draw binds them) - a record of a registered s0 read with s1 as a u16
+// list is logged for the frame, one read with another index buffer / size is counted (red); gs_fed: a pre-pass draw whose culling GS stayed
+// in its pipeline (it writes its record itself). The frame is checked 8 frames later (every recording of it is done by then; the engine
+// records the pre-pass and the shading on different threads at once, so a read can come before the note of the same frame): reads of
+// records nobody wrote that frame = "NEVER WRITTEN" (red; DM_VK_NATIVE_CULL=2 names the first ones).
+void etr_vkn_ncull_ind_read(uint64_t ib, uint32_t isz, uint64_t ind);
+void etr_vkn_ncull_gs_fed(const etr_vkn_ncull_in *in);
+// pure: a strip (NVN 5) / fan (6) of n indices of isz bytes as the triangle list the GS would see (restart: an index equal to rindex cut to
+// isz bytes starts a new one); out holds up to 3 * n indices of the same size. Returns the indices written (a multiple of 3).
+uint32_t etr_vkn_ncull_assemble(uint32_t prim, int restart, uint32_t rindex, const void *ix, uint32_t isz, uint32_t n, void *out);
+void etr_vkn_ncull_ledger_flush(void);                      // host tests: check every frame logged so far now
 uint64_t etr_vkn_ncull_stat(const char *name);
 void etr_vkn_ncull_test_reset(int mode, int writer);        // host tests
 #endif

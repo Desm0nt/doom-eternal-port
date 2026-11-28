@@ -226,6 +226,8 @@ __attribute__((weak)) int etr_vkn_ncull_pending(int ctx) { (void)ctx; return 0; 
 __attribute__((weak)) void etr_vkn_ncull_flush(int ctx, VkCommandBuffer cb, int why) { (void)ctx; (void)cb; (void)why; }
 __attribute__((weak)) void etr_vkn_ncull_census(void) {}
 __attribute__((weak)) int etr_vkn_ncull_draw_ib(uint64_t ib, uint64_t ind, VkBuffer *buf, uint64_t *off) { (void)ib; (void)ind; (void)buf; (void)off; return 0; }   // [3.15б fix]
+__attribute__((weak)) void etr_vkn_ncull_ind_read(uint64_t ib, uint32_t isz, uint64_t ind) { (void)ib; (void)isz; (void)ind; }   // [cull3 28.11] the record ledger
+__attribute__((weak)) void etr_vkn_ncull_gs_fed(const etr_vkn_ncull_in *in) { (void)in; }
 __attribute__((weak)) int etr_vkn_ncull_vs_kind(uint64_t vs_key) { (void)vs_key; return 0; }
 __attribute__((weak)) int etr_vkn_ncull_vs_rows(int kind, const uint16_t (**rows)[2]) { (void)kind; if (rows) *rows = NULL; return 0; }
 __attribute__((weak)) int etr_vkn_ncull_word_slot(const uint32_t *slots, int n) { for (int i = 0; i < n; i++) if (!slots[i]) return 0; return 1; }
@@ -2339,6 +2341,7 @@ static int nc_fill(dctx *c, int i, const gprog *g, const etr_vkn_ops_ctx *st, ui
     etr_vkn_ncull_in in; memset(&in, 0, sizeof in);
     if (!st) return -1;
     in.not_list = prim != NVN_DRAW_PRIMITIVE_TRIANGLES;   // [3.15б fix 27.11]
+    in.prim = (uint32_t)prim; in.restart = c->restart; in.rindex = c->rindex;      // [cull3 28.11] a strip / fan is assembled into a list there
     in.vs_key = g->skey[0];
     t_uw_quiet = 1;
     const int got = ubo_word(c, st, 2, (uint32_t)(3 + g->nc_wslot) << 16 | 1u, &in.word);   // (NVN stage 2 = geometry; word 1 = .y of row 0)
@@ -2368,6 +2371,18 @@ static int nc_fill(dctx *c, int i, const gprog *g, const etr_vkn_ops_ctx *st, ui
 static void nc_note(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, const gprog *g, const etr_vkn_ops_ctx *st, uint64_t ib, uint32_t isz, int count, const float vp[4], const vkn_rp_info *pi, int prim) {
     etr_vkn_ncull_in in; float rows[64 * 4];
     if (!nc_fill(c, i, g, st, ib, isz, count, vp, pi, prim, &in, rows)) etr_vkn_ncull_note(i, cb, etr_vkn_rec_serial(r), &in);
+}
+// [cull3 28.11] a pre-pass draw whose culling GS is in its pipeline (kept by 3.15's verdict, or a DM_VK_NATIVE_TRICULL=2 frame): the GS
+// writes its record itself - the ledger is told (its word and storage slots as nc_fill reads them; nothing else)
+static void nc_gs(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st) {
+    if (!st || !st->sb[2][0].addr || !st->sb[2][1].addr) return;
+    etr_vkn_ncull_in in; memset(&in, 0, sizeof in);
+    t_uw_quiet = 1;
+    const int got = ubo_word(c, st, 2, (uint32_t)(3 + g->nc_wslot) << 16 | 1u, &in.word);
+    t_uw_quiet = 0;
+    if (!got || !in.word) return;
+    in.s0 = (etr_vkn_ncull_range){st->sb[2][0].addr, st->sb[2][0].size}; in.s1 = (etr_vkn_ncull_range){st->sb[2][1].addr, st->sb[2][1].size};
+    etr_vkn_ncull_gs_fed(&in);
 }
 // [2.6 count 27.11] DM_VK_NATIVE_PREBIG_COUNT=1 (hle_etr_vkn_prebig.h, off by default): every draw of the pre-pass and of OPAQUE told after
 // its pipeline is chosen; a sampled pre-pass draw of a program without its culling GS also gets the compute cull's inputs (its screen size)
@@ -2443,6 +2458,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     vkn_img *shims[NBG]; const resolved *shrs = NULL;
     // 2. buffers
     VkBuffer ibuf, abuf = VK_NULL_HANDLE; uint64_t ioff, aoff = 0;
+    if (ind) etr_vkn_ncull_ind_read(ib, (uint32_t)isz, ind);   // [cull3 28.11] the record ledger: every indirect draw (what it reads)
     if (byte) { if (widen8(c, ib, count, prim, &ibuf, &ioff)) { drop(DR_INDEX); return; } }
     else if (ind && isz == 2 && etr_vkn_ncull_draw_ib(ib, ind, &ibuf, &ioff) == 1) {}   // [3.15б fix 27.11] the list of a record our cull writes: its own piece of s1
     else {   // [2.13] our pools, then virtual pools (their imported physical pages), then a copy of the indices (direct draws: the count is known)
@@ -2633,6 +2649,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
                 if (ind) KA(c, c_draw_ind, 1);
                 if (etr_vkn_fault_draw) etr_vkn_fault_draw(i, c->rid, g->skey[4] ? g->skey[4] : g->skey[0], ind != 0, (uint32_t)count);
                 if (g->gs_mod && !gsback && !ind) nc_note(c, r, i, cb, g, st, ib, byte ? 1u : (uint32_t)isz, count, vp, pi, prim);   // [3.15б]
+                else if ((g->mod[3] || gsback) && !ind) nc_gs(c, g, st);   // [cull3 28.11]
                 if (g_pb) pb_hook(c, i, g, st, ib, byte ? 1u : (uint32_t)isz, count, ind, vp, ever, pi, wv, w.stamp, gsback, prim);   // [2.6 count]
                 vkn_mprof_mark((uint32_t)i, VKN_MP_D_CMD);
                 etr_vkn_vis_draw_end(r);
@@ -2714,6 +2731,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     else vkCmdDrawIndexed(cb, (uint32_t)count, 1, 0, vpl.v, 0);   // [1.4 27.11] vertexOffset: 0 unless folded
     if (etr_vkn_fault_draw) etr_vkn_fault_draw(i, c->rid, g->skey[4] ? g->skey[4] : g->skey[0], ind != 0, (uint32_t)count);   // [С4/1 fast28] the crumbs of a fault report
     if (g->gs_mod && !gsback && !ind) nc_note(c, r, i, cb, g, st, ib, byte ? 1u : (uint32_t)isz, count, vp, pi, prim);   // [3.15б 27.11] what the dropped culling stage would append
+    else if ((g->mod[3] || gsback) && !ind) nc_gs(c, g, st);   // [cull3 28.11] the GS in the pipeline writes its record: the ledger is told
     if (g_pb) pb_hook(c, i, g, st, ib, byte ? 1u : (uint32_t)isz, count, ind, vp, ever, pi, wv, w.stamp, gsback, prim);   // [2.6 count 27.11]
     vkn_mprof_mark((uint32_t)i, VKN_MP_D_CMD);
     etr_vkn_vis_draw_end(r);
