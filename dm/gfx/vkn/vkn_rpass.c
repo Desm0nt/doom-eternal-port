@@ -148,6 +148,7 @@ struct vkn_rp_rec {
     uint32_t ctx, slot; VkCommandBuffer cb;
     uint32_t n; vkn_rp_att c[VKN_RP_COLORS], d; int has_d; uint64_t set;       // the current set
     uint8_t pw_col, pw_dep;   // [ghost2 27.11] the open pass instance wrote its colour targets / its depth-stencil (draws, clears, CLEAR load ops)
+    uint8_t pdr, fbd_rd;      // [ghost5 28.11] the open pass instance holds a draw that is not a reader of its depth; the coming draw reads it (vkn_rp_feedback)
     uint8_t pend[NA], pend_s; VkClearValue pv[NA]; uint32_t pstencil; VkRect2D prect[NA], psrect; uint8_t pfull[NA], psfull;   // remembered clears
     int has_sc; int32_t sc[4];
     int open; vkn_rp_info info; uint64_t open_set, closed_set; VkRect2D area; int32_t log_i;
@@ -455,6 +456,7 @@ static int begin_pass(vkn_rp_rec *r, int clear_only, int grow) {
     vkCmdBeginRenderPass(r->cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
     r->open = 1; r->area = bi.renderArea;
     r->pw_col = 0; r->pw_dep = (uint8_t)(k.has_depth && (k.load[DI] || k.sload));   // [ghost2] (everything before is stored: the pass began with LOAD / CLEAR)
+    r->pdr = 0;   // [ghost5]
     for (uint32_t j = 0; j < r->n && j < VKN_RP_COLORS; j++) if (k.fmt[j] && k.load[j]) r->pw_col = 1;
     uint32_t folded = 0, loads = 0, clears = 0;
     for (int j = 0; j < NA; j++) if (k.fmt[j]) { if (k.load[j]) { clears |= 1u << j; folded++; } else loads |= 1u << j; }
@@ -505,7 +507,7 @@ void vkn_rp_rec_begin(vkn_rp_rec *r, VkCommandBuffer cb, uint32_t slot) {
     const vkn_dev *d = vkn_device();
     for (uint32_t i = 0; i < r->nfb[sl]; i++) if (d) vkDestroyFramebuffer(d->dev, r->fb[sl][i], NULL);   // the GPU finished this slot's last recording
     r->nfb[sl] = 0;
-    r->cb = cb; r->slot = slot; r->open = 0; r->n = 0; r->has_d = 0; r->set = 0; r->closed_set = 0; r->first_set = r->last_set = 0;
+    r->cb = cb; r->slot = slot; r->open = 0; r->fbd_rd = 0; r->pdr = 0; r->n = 0; r->has_d = 0; r->set = 0; r->closed_set = 0; r->first_set = r->last_set = 0;
     clear_pending(r); r->has_sc = 0; r->log_i = -1;
     r->nord = 0; r->pe_i = -1; r->narrowed = r->would_ok = 0; r->drawn_any = 0; r->last_why = VKN_RP_WHY_SET;   // [4.2] (the history stays)
     static _Atomic int caps; if (!atomic_exchange(&caps, 1)) vkn_rp_caps();
@@ -631,6 +633,8 @@ int vkn_rp_inside_rect(vkn_rp_rec *r, vkn_rp_info *info, const VkRect2D *rect) {
     vkn_mprof_draw(r->ctx);   // [2.8]
     ST(draws_inside, 1);
     r->pw_col = 1;   // [ghost2] this draw writes the colour targets (vkn_rp_note_depth_write: the depth)
+    if (!r->fbd_rd) r->pdr = 1;   // [ghost5] (a reader of the depth is not one that could have written it: a draw that samples and writes the same depth is a loop on the Switch too)
+    r->fbd_rd = 0;
     if (r->log_i >= 0 && (uint32_t)r->log_i < LOG_MAX) g_log[r->log_i].draws++;
     if (info) *info = r->info;
     return 0;
@@ -643,6 +647,13 @@ int vkn_rp_inside(vkn_rp_rec *r, vkn_rp_info *info) { return vkn_rp_inside_rect(
 // them before the next pass's reads) only when it wrote that very target; a remembered clear of it runs first. The next draw reopens
 // the same set with LOAD. 0 = nothing (fast36: the read saw the target as of the pass begin - on a tiler, the PREVIOUS frame's texels).
 static int g_fbbreak = 1;
+// [ghost5 28.11] DM_VK_NATIVE_FBDEPTH (vkn_rp_fbdepth_set; 1 default, only with FBBREAK=1): a draw that samples the DEPTH target of its own open
+// pass that the pass has not written ("in place": the depth attachment is in an attachment layout while it is sampled - Vulkan calls the
+// read undefined) ends the pass first when the pass holds a draw that does not read that depth (one whose depth write could have gone
+// unnoticed); the draw reopens the same set with LOAD, so it reads what memory holds. A run of readers costs one end. 0 = read in place (fast38).
+static int g_fbdepth = 1;
+void vkn_rp_fbdepth_set(int on) { g_fbdepth = on ? 1 : 0; }
+int vkn_rp_fbdepth(void) { return g_fbdepth; }
 void vkn_rp_fbbreak_set(int on) { g_fbbreak = on ? 1 : 0; }
 int vkn_rp_fbbreak(void) { return g_fbbreak; }
 void vkn_rp_note_depth_write(vkn_rp_rec *r) { if (r && r->open) r->pw_dep = 1; }
@@ -653,13 +664,17 @@ int vkn_rp_feedback(vkn_rp_rec *r, const vkn_img *im) {
     if (!t && r->has_d && r->d.img == im) { t = 2; j = DI; }
     if (!t) return 0;
     ST(fb_reads, 1);
+    if (t == 2) r->fbd_rd = 1;   // [ghost5] (the coming vkn_rp_inside* clears it)
     if (!r->open) {   // a remembered clear of it would be folded into the begin: the read would miss it
         const int pend = j == DI ? (r->pend[DI] || r->pend_s) : r->pend[j];
         if (!pend) return 0;
         if (!g_fbbreak) return 0;
         ST(fb_breaks, 1); flush_pending(r); return 1;
     }
-    if (!(t == 1 ? r->pw_col : r->pw_dep)) { ST(fb_in_place, 1); return 0; }   // (the pass did not write it: memory = the begin = exact)
+    if (!(t == 1 ? r->pw_col : r->pw_dep)) {   // (the pass did not write it: memory = the begin)
+        if (t == 2 && g_fbbreak && g_fbdepth && r->pdr) { ST(fb_dep_breaks, 1); end_pass(r, VKN_RP_WHY_BARRIER); return 1; }   // [ghost5] DM_VK_NATIVE_FBDEPTH
+        ST(fb_in_place, 1); return 0;
+    }
     if (!g_fbbreak) { ST(fb_stale, 1); return 0; }
     ST(fb_breaks, 1);
     end_pass(r, VKN_RP_WHY_BARRIER);
@@ -667,6 +682,7 @@ int vkn_rp_feedback(vkn_rp_rec *r, const vkn_img *im) {
 }
 void vkn_rp_outside_why(vkn_rp_rec *r, int why) {
     if (!r || !r->cb) return;
+    r->fbd_rd = 0;   // [ghost5]
     if (why < 0 || why >= VKN_RP_WHY_N) why = VKN_RP_WHY_OTHER;
     if (r->open) { end_pass(r, why); ST(outside_ends, 1); }
     if (any_pending(r)) { ST(clears_flushed_outside, 1); flush_pending(r); }

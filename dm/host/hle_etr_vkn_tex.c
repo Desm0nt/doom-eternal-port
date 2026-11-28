@@ -65,6 +65,9 @@
 #include "hle_etr_vkn_stack.h"
 #include "hle_etr_vkn_tex.h"
 #include "hle_etr_vkn_texfill.h"   // [2.12] the fill of our images at DM_VK_NATIVE=1
+// [ghost5 28.11] DM_VK_NATIVE_TEXSUM: ../gfx/nvn/nvn_texsum.c (weak: the host tests link without it; the header is not copied with them)
+void dm_texsum_reg(int path, uint32_t id, uint64_t serial, const void *mem, uint64_t size, uint32_t fmt, uint32_t w, uint32_t h, uint32_t levels) __attribute__((weak));
+void dm_texsum_release(int path, uint64_t serial) __attribute__((weak));
 #include "hle_etr_vkn_bc.h"   // [4.3 27.11] BC on a device without BC: the GPU routes
 #include "hle_etr_vkn_view.h"      // [С4/1 fast28] heap views: 3D for a 3D image, RGBX alpha; the registered view of an id
 #include "hle_etr_vkn_fault.h"     // [С4/1 fast28] DM_VK_NATIVE_FAULTCHECK bit 1: a finalized texture leaves the heap
@@ -529,6 +532,7 @@ static void w_tfini(void *t) {
     pthread_mutex_unlock(&g_tmu);
     if (had && (nids || over) && (etr_vkn_faultcheck() & ETR_FC_FINALIZE)) fin_heap(t, serial, ids, idp, nids, over);   // [С4/1 fast28]
     if (had) atomic_fetch_add_explicit(&c_fin, 1, RLX);
+    if (had && dm_texsum_release) dm_texsum_release(1, serial);   // [ghost5]
     if (had && etr_vkn_alias_drop(t, serial, lo, im)) vkn_img_release(im);   // [С4/1 fast30] an image other textures over the same storage hold stays
     if (o_tfini) o_tfini(t);
 }
@@ -736,6 +740,7 @@ static void w_treg(const void *tp, int id, const void *t, const void *v) {
     pthread_mutex_unlock(&g_reg_mu);
     idv_note(tp, id, view, have ? r.img : NULL, t, have ? r.serial : 0);   // [2.5]
     if (etr_vkn_ghost_reg) etr_vkn_ghost_reg((uint32_t)id, t, have ? r.serial : 0, have ? r.img : NULL);   // [fast33] a watched id registered again
+    if (have && dm_texsum_reg) dm_texsum_reg(1, (uint32_t)id, r.serial, r.lo, r.size, (uint32_t)r.d.format, r.d.width, r.d.height, r.d.levels);   // [ghost5] DM_VK_NATIVE_TEXSUM
     if (have) {   // [2.12] in a heap: every draw may sample it (the never-filled census)
         int pi = -1; pthread_mutex_lock(&g_reg_mu); for (int k = 0; k < TPOOLS; k++) if (g_tp[k].tp == tp) pi = k; pthread_mutex_unlock(&g_reg_mu);
         pthread_mutex_lock(&g_tmu); const int j = tr_find(t);

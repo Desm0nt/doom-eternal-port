@@ -72,6 +72,10 @@
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_pool.h"
 #include "hle_etr_vkn_texfill.h"
+// [ghost5 28.11] DM_VK_NATIVE_TEXSUM: ../gfx/nvn/nvn_texsum.c (weak: the host tests link without it; the header is not copied with them)
+int dm_texsum_on(int path) __attribute__((weak));
+void dm_texsum_fill(int path, const char *what, uint64_t serial, const void *mem, uint64_t size, const void *out, uint64_t nout, unsigned level, unsigned layer) __attribute__((weak));
+static int texsum(void) { return dm_texsum_on && dm_texsum_fill && dm_texsum_on(1); }
 #include "hle_etr_vkn_bc.h"   // [4.3 27.11] the GPU BC routes (weak)
 #include "../gfx/vkn/vkn_drvw.h"   // [4.3 27.11] DM_GFX_PIPE_SERIAL: modules / compute pipelines under the creation lock (hle_etr_vkn_drv.c; weak)
 #include "hle_etr_vkn_ghost.h"   // [fast33] the ghost's storage watch (weak)
@@ -361,6 +365,7 @@ static int fill_one(const etr_tf_tex *t, int kind, unsigned level, unsigned laye
     if (t->sub == ETR_TF_SUB_BC && etr_vkn_bc_fill) {   // [4.3 27.11] the GPU BC routes (ASTC 4x4 / RGBA8 by the GPU decoder); -1 = the CPU decodes below
         uint64_t nb = 0; const int r = etr_vkn_bc_fill(t, level, layer, &nb);
         if (r >= 0) {
+            if (r > 0 && texsum()) dm_texsum_fill(1, "filled (GPU BC route)", t->serial, t->mem, t->size, NULL, 0, level, layer);   // [ghost5]
             if (r > 0) { atomic_fetch_add_explicit(&c_fill[kind >= 0 && kind < ETR_TF_KINDS ? kind : ETR_TF_OTHER], 1, RLX); atomic_fetch_add_explicit(&c_subres, 1, RLX); atomic_fetch_add_explicit(&c_bytes, nb, RLX); }
             return r;
         }
@@ -438,6 +443,8 @@ static int fill_one(const etr_tf_tex *t, int kind, unsigned level, unsigned laye
         atomic_fetch_add_explicit(&c_cpu, 1, RLX); atomic_fetch_add_explicit(&c_cpu_bytes, img_n, RLX);
         if (t->sub == ETR_TF_SUB_BC) atomic_fetch_add_explicit(&c_decoded, 1, RLX); else if (t->sub == ETR_TF_SUB_RGB) atomic_fetch_add_explicit(&c_expanded, 1, RLX);
     }
+    if (texsum()) dm_texsum_fill(1, j.route == R_CPU ? "filled (CPU copy)" : j.route == R_GPU ? "filled (GPU deswizzle)" : "filled (linear copy)", t->serial, t->mem, t->size,
+                                 j.route == R_CPU ? (const uint8_t *)sb.cpu + sat : NULL, j.route == R_CPU ? img_n : 0, level, layer);   // [ghost5] (queued; the bytes: the CPU route's)
     // verify (DM_VK_NATIVE_TEXFILL=2): a read-back and the CPU reference of the same bytes
     tf_ver *v = NULL;
     if (g_level == 2 && atomic_fetch_sub(&g_verify_left, 1) > 0) {
@@ -472,6 +479,8 @@ int etr_vkn_fault_refill_refused(const vkn_img *im, int range_or_census) __attri
 int etr_vkn_texfill(const etr_tf_tex *t, int kind, unsigned level, unsigned layer0, unsigned nlayers) {
     if (g_level <= 0 || !t) return 0;
     if (etr_vkn_ghost_tex) { const etr_gw_tex g = {t->obj, t->serial, t->mem, t->size, t->d, t->img}; etr_vkn_ghost_tex(ETR_GW_FILL, &g, kind); }   // [fast33] (filled or not)
+    if (texsum()) { char w[64]; snprintf(w, sizeof w, "signal %s level %u layers %u+%u", etr_vkn_texfill_kind_name(kind), level, layer0, nlayers);
+                    dm_texsum_fill(1, w, t->serial, t->mem, t->size, NULL, 0, level, layer0); }   // [ghost5] (a "filled" line follows unless it is skipped)
     etr_vkn_texfill_reap();
     vkn_img *im = t->img;
     if (!im || t->d.target == NVN_TEXTURE_TARGET_BUFFER) { atomic_fetch_add_explicit(&c_noimg, 1, RLX); return 0; }
