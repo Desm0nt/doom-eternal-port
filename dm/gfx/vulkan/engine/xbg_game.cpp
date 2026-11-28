@@ -9977,8 +9977,10 @@ void draw(int count,bool indexed){
             auto it=tt->find(int(id));if(!id || it==tt->end()){s+="unregistered (zero texture)";continue;}
             const tex_t &tx=it->second.texture;snprintf(b,sizeof b,"serial %llx %ux%u f%#x live %d, ",(unsigned long long)tx.serial,tx.d.width,tx.d.height,unsigned(tx.d.format),int(tx.mem && bindless::live(tx)));s+=b;
             s+=img_str(tx.serial);
-            if(s.size()>3400){s+=" ...";break;}}}
-    xbg_logf("%s",s.c_str());}
+            {const bindless::Mirror &mm=bindless::cur_mirror();const int k2=bd.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE?-1:0;   // [28.11] what the set holds for this id (2D array)
+             if(k2>=0 && id<mm.tex[0].size()){const bindless::TexEntry &e=mm.tex[0][id];s+=e.im?(e.im==find_image(tx.serial)?"; set: this image":"; set: ANOTHER image"):e.view?"; set: ZERO texture":"; set: unset";}}
+            }}
+    for(size_t at=0,part=0;at<s.size();at+=900,part++)xbg_logf("%s%s",part?"NVN rtdump [ghost 27.11]   (cont.) ":"",s.substr(at,900).c_str());}
 }
 #endif
 struct RenderPassEntry {VkRenderPass pass{},noload{};PipelineDefinition definition;};
@@ -11079,7 +11081,6 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
     if(crumbs::active)crumbs::note_draw(shader_k64(state.shader[0]),shader_k64(state.shader[3]),shader_k64(state.shader[4]));   // [ETERNAL nx2b] DM_GFX_CRUMBS
 #ifdef DM_GAME_ETERNAL
     if(drawdump::n)drawdump::maybe(first,count,indexed);   // [ETERNAL route B fast32] DM_GFX_DRAWDUMP (logging only; n starts at -1: read once)
-    if(rtdump::n)rtdump::draw(count,indexed!=nullptr);   // [ETERNAL route B ghost 27.11] DM_GFX_DRAWDUMP_RT (log only)
 #endif
     DRAW_MARK(0);GsPassthru gs_passthru;preflight_cpu_reads();
     if(taafix::probe_on())taafix::probe();
@@ -11152,6 +11153,7 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
     DRAW_MARK(1);   // [perf4, from DOOM 2016 port] section boundary (DM_GFX_DRAW_PROFILE): time since the previous mark goes to section 1-1
 #ifdef DM_GAME_ETERNAL
     if(bindless::uses(false))bindless::sync(recording_slot().cmd,false);   // [ETERNAL] mirror sync may end the submission (uploads): do it before taking the command buffer
+    if(rtdump::n)rtdump::draw(count,indexed!=nullptr);   // [ETERNAL route B ghost 27.11] DM_GFX_DRAWDUMP_RT (log only; [28.11] after the sync: the mirror entry is what the draw samples)
 #endif
     const uint64_t fc_t0=perf_clock();Commands c(true);Descriptors &d=descriptors_stable(c,false);if(fc_t0)fcache::time_desc(perf_clock()-fc_t0);fcache::desc_verify(d);   // [ETERNAL fcache] timing / verify
 #ifdef DM_GAME_ETERNAL

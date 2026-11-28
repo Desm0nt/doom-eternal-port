@@ -836,6 +836,64 @@ static int ix_each(uintptr_t lo, uint64_t n, void (*fn)(trec *, uintptr_t, void 
     }
     return hits;
 }
+// [bufwr 28.11] DM_VK_NATIVE_BUFWRITE (1 default; 0 = count only): the GPU writes the game makes over texture storage AS A BUFFER -
+// nvnCommandBufferClearBuffer / CopyBufferToBuffer (hle_etr_vkn_rec_ops.c) - change the texels the Switch would sample there; the old
+// path follows them (xbg_game.cpp invalidate_cpu_range: every image over the written range drops its GPU content and is uploaded from
+// the bytes again; a partial write over a GPU-written image is its fatal "readback / merge required"). Here every texture image over the
+// range is named; a ClearBuffer of 0 covering a texture's whole storage clears its image to zero right after the fill in the same
+// command buffer (exact: zero bytes = zero texels for every format a target / storage image has); other writes (a non-zero fill, a
+// copy, a partial cover) are counted by kind (they would need the bytes taken back into the image on the GPU: not done yet).
+enum { BW_CLEAR0, BW_CLEARV, BW_COPY, BW_PART, BW_NOGPU, BW_N };
+static _Atomic uint64_t c_bw[BW_N], c_bw_calls, c_bw_imgs;
+static int g_bw = 1; static _Atomic int g_bw_told;
+int etr_vkn_tex_bufwrite_level(void) { return g_bw; }
+void etr_vkn_tex_bufwrite_set(int on) { g_bw = on ? 1 : 0; }
+typedef struct { uint64_t a, n; int kind; uint32_t v; vkn_img *im[16]; uint64_t serial[16]; uint8_t full[16]; int ni, more; } bwctx;
+static void on_bw(trec *r, uintptr_t at, void *cv) {
+    (void)at; bwctx *c = cv;
+    if (!r->img) return;
+    const uint64_t lo = (uint64_t)(uintptr_t)r->lo, hi = lo + r->size;
+    const int full = lo >= c->a && hi <= c->a + c->n;
+    for (int i = 0; i < c->ni; i++) if (c->im[i] == r->img) { c->full[i] &= (uint8_t)full; return; }   // a shared image: once
+    if (c->ni >= 16) { c->more = 1; return; }
+    c->im[c->ni] = r->img; c->serial[c->ni] = r->serial; c->full[c->ni] = (uint8_t)full; c->ni++;
+}
+int etr_vkn_tex_bufwrite(VkCommandBuffer cb, int ctx, uint64_t a, uint64_t n, int is_copy, uint32_t value) {
+    if (!g_tr || !n) return 0;
+    atomic_fetch_add_explicit(&c_bw_calls, 1, RLX);
+    bwctx c; memset(&c, 0, sizeof c); c.a = a; c.n = n; c.kind = is_copy; c.v = value;
+    pthread_mutex_lock(&g_tmu); ix_build(); ix_each((uintptr_t)a, n, on_bw, &c); pthread_mutex_unlock(&g_tmu);
+    int done = 0;
+    for (int i = 0; i < c.ni; i++) {
+        vkn_img *im = c.im[i]; const int gpu = __atomic_load_n(&im->gpu_written, __ATOMIC_RELAXED) != 0;
+        atomic_fetch_add_explicit(&c_bw_imgs, 1, RLX);
+        const int k = !c.full[i] ? BW_PART : is_copy ? BW_COPY : value ? BW_CLEARV : BW_CLEAR0;
+        atomic_fetch_add_explicit(&c_bw[k], 1, RLX); if (!gpu) atomic_fetch_add_explicit(&c_bw[BW_NOGPU], 1, RLX);
+        const int act = g_bw && k == BW_CLEAR0 && cb && im->bound && !vkn_fmt_is_compressed(im->d.format) && (im->d.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) && !vkn_rp_use(im);
+        if (atomic_fetch_add(&g_bw_told, 1) < 16)
+            LOG("[vkn] tex bufwrite [28.11]: ctx %d %s %#llx+%#llx over texture #%llx (image %ux%u fmt %d, %s, %s cover)%s", ctx, is_copy ? "CopyBufferToBuffer into" : "ClearBuffer of",
+                (unsigned long long)a, (unsigned long long)n, (unsigned long long)c.serial[i], im->d.w, im->d.h, (int)im->d.format, gpu ? "GPU-written" : "filled from the storage",
+                c.full[i] ? "whole" : "PARTIAL", act ? ": its image cleared to zero (DM_VK_NATIVE_BUFWRITE=1)" : k == BW_CLEAR0 ? (g_bw ? ": not cleared (no memory / format)" : ": counted (DM_VK_NATIVE_BUFWRITE=0)") : ": counted (not taken back yet)");
+        if (!act) continue;
+        const VkImageAspectFlags as = vkn_rp_aspects(im->d.format); const VkImageLayout rest = vkn_rp_rest(im);
+        const VkImageSubresourceRange sr = {as, 0, im->d.levels, 0, im->d.layers};
+        VkImageMemoryBarrier b = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                  .oldLayout = rest, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                  .image = im->img, .subresourceRange = sr};
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+        if (as & VK_IMAGE_ASPECT_COLOR_BIT) { const VkClearColorValue z = {{0, 0, 0, 0}}; vkCmdClearColorImage(cb, im->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &z, 1, &sr); }
+        else { const VkClearDepthStencilValue z = {0, 0}; vkCmdClearDepthStencilImage(cb, im->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &z, 1, &sr); }
+        b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT; b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.newLayout = rest;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+        vkn_img_stamp_by(im, ctx, VKN_WK_CLEAR);
+        done++;
+    }
+    return done;
+}
+void etr_vkn_tex_bufwrite_stats(uint64_t out[8]) {
+    out[0] = atomic_load(&c_bw_calls); out[1] = atomic_load(&c_bw_imgs);
+    for (int i = 0; i < BW_N; i++) out[2 + i] = atomic_load(&c_bw[i]);
+}
 // [2.12] fills a range signal asks for (collected under g_tmu, made after it: the fill takes the frame queue's lock)
 typedef struct { const void *obj; uint64_t off, n; } rfill;
 enum { RFILL = 1024 };
@@ -1085,6 +1143,16 @@ static void texmem_census(void) {
 }
 void etr_vkn_tex_census(void) {
     if (!g_installed) return;
+    {   // [bufwr 28.11]
+        static uint64_t last; const uint64_t imgs = atomic_load(&c_bw_imgs);
+        if (imgs != last) {
+            LOG("[vkn] tex bufwrite [28.11]: ClearBuffer / CopyBufferToBuffer over texture storage: calls %llu, images over the range %llu: whole + ClearBuffer 0 %llu (cleared to zero), "
+                "whole + ClearBuffer of a value %llu, whole + copy %llu, partial %llu; of them filled from the storage (not GPU-written) %llu; DM_VK_NATIVE_BUFWRITE=%d",
+                (unsigned long long)atomic_load(&c_bw_calls), (unsigned long long)imgs, (unsigned long long)atomic_load(&c_bw[BW_CLEAR0]), (unsigned long long)atomic_load(&c_bw[BW_CLEARV]),
+                (unsigned long long)atomic_load(&c_bw[BW_COPY]), (unsigned long long)atomic_load(&c_bw[BW_PART]), (unsigned long long)atomic_load(&c_bw[BW_NOGPU]), g_bw);
+            last = imgs;
+        }
+    }
     if (etr_vkn_texmem_period()) { vkn_heap_stats hs; vkn_heap_stats_get(&hs); if (etr_vkn_texmem_due(vkn_now_ns(), hs.imgs_live)) texmem_census(); }   // [0.7 27.11]
     if (etr_vkn_texfill_level() > 0) {   // [2.12] every 10 s
         static char nb[2400];
@@ -1185,6 +1253,7 @@ static int patch(uint64_t off, const uint32_t *repl, unsigned n) {
 static int env_int(const char *name, int dflt) { const char *e = getenv(name); return e && *e ? (int)strtol(e, NULL, 0) : dflt; }
 extern int dm_vk_descriptor_indexing __attribute__((weak));
 void etr_vkn_tex_install(uint8_t *base, uint64_t size, uint64_t text_end) {
+    g_bw = env_int("DM_VK_NATIVE_BUFWRITE", 1) != 0;   // [bufwr 28.11]
     if (g_installed) return;
     const char *e = getenv("DM_VK_NATIVE_TEX"), *es = getenv("DM_VK_NATIVE_TEXSIG");
     g_level = !e || !*e ? 1 : !strcmp(e, "0") ? 0 : !strcmp(e, "1") ? 1 : -1;

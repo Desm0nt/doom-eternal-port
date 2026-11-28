@@ -44,4 +44,10 @@ void etr_vkn_tex_set_test_ra(uint64_t ra);                 // not aarch64: what 
 void etr_vkn_texsig_tick(void);                            // one pass of the TEXSIG thread (tests call it; the thread every 100 ms)
 void etr_vkn_texsig_set_window_ms(uint32_t cover_ms, uint32_t judge_ms);
 void etr_vkn_texsig_fault_tap(const void *addr, const void *uc);   // the nvn_dirty fault tap (signal-safe)
+// [bufwr 28.11] DM_VK_NATIVE_BUFWRITE: a ClearBuffer (is_copy 0, value) / CopyBufferToBuffer (is_copy 1) of [a, a+n) just recorded into cb by
+// context ctx: the texture images over the range are named and counted; a whole-cover ClearBuffer of 0 clears them to zero (the number).
+int etr_vkn_tex_bufwrite(VkCommandBuffer cb, int ctx, uint64_t a, uint64_t n, int is_copy, uint32_t value);
+int etr_vkn_tex_bufwrite_level(void);
+void etr_vkn_tex_bufwrite_set(int on);
+void etr_vkn_tex_bufwrite_stats(uint64_t out[8]);
 #endif
