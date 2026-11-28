@@ -87,6 +87,15 @@ static inline VkViewport vkn_rp_viewport(float x, float y, float w, float h, flo
     VkViewport v = {x, y + h, w, -h, zn, zf}; return v;
 }
 
+// [4.3 28.11] A compute dispatch in place of a one-draw full-target pass (dm/host/hle_etr_vkn_post.c).
+// vkn_rp_cur: the current set as vkn_rp_targets left it, whether or not a pass is open (color: VKN_RP_COLORS entries; 0 = ok).
+// vkn_rp_replace_begin: the dispatch is about to write EVERY texel of colour slot idx: an open pass ends first; a remembered full clear of
+//   that slot is dropped (nothing can see it: counted `clears_dropped_replace`), the other remembered clears run as vkn_rp_outside.
+//   0 = go on (outside any pass); -1 = no such slot / no recording.
+// vkn_rp_replace_end: after the dispatch: the write stamp of the image (as a pass's) and the written hook (the aliasing copies).
+int vkn_rp_cur(const vkn_rp_rec *r, uint32_t *ncolor, vkn_rp_att *color, vkn_rp_att *depth, int *has_depth);
+int vkn_rp_replace_begin(vkn_rp_rec *r, uint32_t idx);
+void vkn_rp_replace_end(vkn_rp_rec *r, uint32_t idx);
 void vkn_rp_caps(void);   // one log line: what the device offers and what is used (at the first recording with a device)
 // [2.6] Called right before every vkCmdEndRenderPass with the rec's context (an occlusion query or a conditional block begun inside the
 // pass must end there: vkn_vis.h). One hook (package 2.6 sets it at install); NULL = none.
@@ -158,6 +167,7 @@ typedef struct vkn_rp_stats {
     uint64_t ends_why[VKN_RP_WHY_N], reopen_why[VKN_RP_WHY_N];
     uint64_t plan_narrowed, plan_grows, plan_backoff, plan_would, plan_would_grow, plan_clear_only_narrowed;
     uint64_t model_load, model_store, model_full_load, model_full_store, model_would_saved;
+    uint64_t clears_dropped_replace;   // [4.3 28.11] a remembered full clear dropped: a dispatch writes every texel of that target (vkn_rp_replace_begin)
 } vkn_rp_stats;
 void vkn_rp_stats_get(vkn_rp_stats *s);
 // [3.3 26.11] the warm-up (dm/host/hle_etr_vkn_warm.c): the formats / samples of a render pass this file made (rp, ncolor, color, depth,
