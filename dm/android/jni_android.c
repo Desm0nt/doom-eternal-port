@@ -442,6 +442,10 @@ long long dm_anchor_get(int kind, int n) __attribute__((weak));
 JNIEXPORT jlong JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeAnchor(JNIEnv *env, jclass cls, jint kind, jint n) {
     (void)env; (void)cls; return dm_anchor_get ? (jlong)dm_anchor_get(kind, n) : -1;
 }
+void dm_replay_done(int ok) __attribute__((weak));   // [replay 28.11] hle_eternal_ui.c: DM_REPLAY_END_CMD after the touch replay
+JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeReplayDone(JNIEnv *env, jclass cls, jboolean ok) {
+    (void)env; (void)cls; if (dm_replay_done) dm_replay_done(ok ? 1 : 0);
+}
 JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativePadRemoved(JNIEnv *env, jclass cls, jint device) {
     (void)env; (void)cls;
     front_android_pad_removed(device);
