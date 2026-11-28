@@ -278,11 +278,16 @@ static void ubo_rec(uint8_t *st, const uint8_t *rec) {   // blocks 0 / 1 of the 
     if (a) { W64(st, 0x308, (uint64_t)a << 8); W64(st, 0x310, 0x10000); W64(st, 0x3e8, (uint64_t)a << 8); W64(st, 0x3f0, 0x10000); W64(st, 0x4c8, (uint64_t)a << 8); W64(st, 0x4d0, 0x10000); }
     if (b) { W64(st, 0x318, (uint64_t)b << 8); W64(st, 0x320, 0x10000); W64(st, 0x3f8, (uint64_t)b << 8); W64(st, 0x400, 0x10000); }
 }
+int etr_vkn_ncull_full_on(void) __attribute__((weak));        // [cull4 28.11] hle_etr_vkn_ncull.c: the compute cull's safety latch
+int etr_vkn_ncull_full_at(uint64_t ind) __attribute__((weak));
 // W_Draw_B 0x328b0d0 (kind 0), W_Draw_C 0x328b4c0 (1), W_DrawInd 0x328b898 (2)
+// [cull4 28.11] W_DrawInd while the compute cull's safety latch is on: a surface whose record is the cull's is drawn as W_Draw_B with zero
+// slots draws it (its full list under the condition: the loader's fwd_direct form) - the game's own shading loop, other callers
 static void tw_bci(int kind, uint8_t *st, const uint8_t *rec, const uint8_t *P, const uint8_t *par, int32_t n, const uint8_t *geo, uint64_t s0, uint64_t s1, uint64_t s2, uint64_t s3) {
     uint8_t p14[14]; memcpy(p14, par + 2, 14);
     const uint16_t c_hi = U16(par, 2); const uint64_t c_q = U64(par, 8);
     const int b_itype = kind == 0 ? I32(P, 0x98) : 1, b_prim = kind == 0 ? I32(P, 0x9c) : 4;
+    const int full = kind == 2 && etr_vkn_ncull_full_on && etr_vkn_ncull_full_on() && etr_vkn_ncull_full_at;
     ubo_rec(st, rec);
     etr_vkn_ddraw hd, *h = NULL;   // [dl 28.11] DM_VK_NATIVE_DIRECTDRAW: the context once for the call
     if (dd_ok(kind == 2) && etr_vkn_draw_direct_open(PTR(st, 0x5b8), &hd)) h = &hd;
@@ -292,7 +297,11 @@ static void tw_bci(int kind, uint8_t *st, const uint8_t *rec, const uint8_t *P, 
         W16(st, 8, (uint16_t)i);
         if (kind == 1) { W16(st, 0xa, c_hi); W32(st, 0xc, (uint32_t)s3 + i); W64(st, 0x10, c_q); }
         else memcpy(st + 0xa, p14, 14);
-        if (kind == 2) t_draw3(st, geo, P, 1, 4, 1, s2, s0 + (uint64_t)(int64_t)(int32_t)((uint32_t)s1 + 0x14u * i), h);
+        if (kind == 2) {
+            const uint64_t ia = s0 + (uint64_t)(int64_t)(int32_t)((uint32_t)s1 + 0x14u * i);
+            if (full && etr_vkn_ncull_full_at(ia)) t_draw3(st, geo, P, 0, I32(P, 0x9c), I32(P, 0x98), 0, 0, h);   // [cull4] W_Draw_B's draw
+            else t_draw3(st, geo, P, 1, 4, 1, s2, ia, h);
+        }
         else t_draw3(st, geo, P, 0, b_prim, b_itype, 0, 0, h);
     }
 }

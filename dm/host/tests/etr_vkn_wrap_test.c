@@ -156,6 +156,44 @@ static void run_all(const char *tag) {
     printf("%s: %d fixtures against the game's code, %d apart\n", tag, nf, bad);
 }
 
+// ---------------------------------------------------------------- [cull4 28.11] the compute cull's safety latch
+// (hle_etr_vkn_ncull.c: etr_vkn_ncull_test.cpp) on: a W_DrawInd surface whose record is the cull's is drawn as W_Draw_B with zero slots - the
+// twin's journal and bytes equal W_Draw_B's twin on the same arguments (the loader's fwd_direct form); a record that is not the cull's: as
+// the game's code
+static int g_nc_full, g_nc_at;
+int etr_vkn_ncull_full_on(void) { return g_nc_full; }
+int etr_vkn_ncull_full_at(uint64_t ind) { (void)ind; return g_nc_at; }
+static void latch_case(void) {
+    static jr j1, j2;
+    static uint8_t c1[0xa00 + 0x40];
+    const int nf = (int)(sizeof k_fix / sizeof k_fix[0]);
+    int n = 0, bad = 0, keep = 0;
+    for (int fi = 0; fi < nf; fi++) {
+        const wr_fix *f = &k_fix[fi];
+        if (f->w != ETR_WR_IND) continue;
+        n++;
+        g_nc_full = 1; g_nc_at = 0;   // latched, but not the cull's record: the game's W_DrawInd
+        build(f); snap(); uint64_t a[12]; args_of(f, a);
+        j1.n = 0; tj = &j1; call_hook(f->w, a); tj = NULL;
+        keep += !(check_jr(f, &j1, "latch (not the cull's)", fi) || check_bytes(f, "latch (not the cull's)", fi));
+        g_nc_at = 1;
+        build(f); args_of(f, a);
+        j1.n = 0; tj = &j1; call_hook(f->w, a); tj = NULL;
+        memcpy(c1, g_img + k_reg[R_CTX].off, 0xa00); memcpy(c1 + 0xa00, g_img + k_reg[R_CB].off, 0x40);
+        g_nc_full = 0;
+        build(f); args_of(f, a); a[8] = a[9] = a[10] = a[11] = 0;
+        j2.n = 0; tj = &j2; etr_vkn_wrap_test_twin(ETR_WR_B, a); tj = NULL;
+        int d = j1.n != j2.n || memcmp(c1, g_img + k_reg[R_CTX].off, 0xa00) || memcmp(c1 + 0xa00, g_img + k_reg[R_CB].off, 0x40);
+        for (int i = 0; !d && i < j1.n && i < 512; i++) d = j1.e[i].kind != j2.e[i].kind || memcmp(j1.e[i].a, j2.e[i].a, sizeof j1.e[i].a) || j1.e[i].h != j2.e[i].h;
+        int drawi = 0; for (int i = 0; i < j1.n && i < 512; i++) drawi += j1.e[i].kind == 6;
+        if (d || drawi) { bad++; FAIL("latch fixture %d: the latched W_DrawInd is not W_Draw_B's twin with zero slots (%d / %d calls, %d indirect left)", fi, j1.n, j2.n, drawi); }
+        checks++;
+    }
+    g_nc_full = g_nc_at = 0;
+    if (!n) FAIL("latch: no W_DrawInd fixture");
+    printf("latch: %d W_DrawInd fixtures - the cull's records drawn as W_Draw_B with zero slots (%d apart), others as the game's code (%d of %d equal)\n", n, bad, keep, n);
+}
+
 // ---------------------------------------------------------------- verify (=2)
 static int g_orig_bug, g_cur_k;
 static void o_twin_a(void *st, const void *p, const void *g, uint64_t w, const void *q) {
@@ -279,6 +317,7 @@ int main(void) {
     printf("fused: draws %llu, one call %llu, NVN table calls %llu (%.2f a draw)\n", (unsigned long long)(s1[ETR_WRC_DRAWS] - s0[ETR_WRC_DRAWS]), (unsigned long long)(s1[ETR_WRC_FUSED] - s0[ETR_WRC_FUSED]),
            (unsigned long long)(s1[ETR_WRC_TABLE] - s0[ETR_WRC_TABLE]), (double)(s1[ETR_WRC_TABLE] - s0[ETR_WRC_TABLE]) / (double)(s1[ETR_WRC_DRAWS] - s0[ETR_WRC_DRAWS] + !(s1[ETR_WRC_DRAWS] - s0[ETR_WRC_DRAWS])));
     if (s1[ETR_WRC_FUSED] == s0[ETR_WRC_FUSED]) FAIL("fused: no one-call draw");
+    latch_case();   // [cull4 28.11]
     verify_case();
     np0_case();
     thread_case();
