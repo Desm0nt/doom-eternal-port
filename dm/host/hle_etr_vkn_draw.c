@@ -227,7 +227,7 @@ __attribute__((weak)) void etr_vkn_ncull_flush(int ctx, VkCommandBuffer cb, int 
 __attribute__((weak)) void etr_vkn_ncull_census(void) {}
 __attribute__((weak)) int etr_vkn_ncull_draw_ib(uint64_t ib, uint64_t ind, VkBuffer *buf, uint64_t *off) { (void)ib; (void)ind; (void)buf; (void)off; return 0; }   // [3.15б fix]
 __attribute__((weak)) void etr_vkn_ncull_ind_read(uint64_t ib, uint32_t isz, uint64_t ind) { (void)ib; (void)isz; (void)ind; }
-__attribute__((weak)) void etr_vkn_ncull_shade_probe(int ctx, VkCommandBuffer cb, uint64_t serial, uint64_t ind) { (void)ctx; (void)cb; (void)serial; (void)ind; }   // [cull6 28.11]   // [cull3 28.11] the record ledger
+__attribute__((weak)) void etr_vkn_ncull_shade_probe(int ctx, VkCommandBuffer cb, uint64_t serial, uint64_t ind, uint64_t ib, VkBuffer ibuf, uint64_t ioff) { (void)ctx; (void)cb; (void)serial; (void)ind; (void)ib; (void)ibuf; (void)ioff; }   // [cull6 28.11]   // [cull3 28.11] the record ledger
 __attribute__((weak)) void etr_vkn_ncull_gs_fed(const etr_vkn_ncull_in *in) { (void)in; }
 __attribute__((weak)) int etr_vkn_ncull_vs_kind(uint64_t vs_key) { (void)vs_key; return 0; }
 __attribute__((weak)) int etr_vkn_ncull_vs_rows(int kind, const uint16_t (**rows)[2]) { (void)kind; if (rows) *rows = NULL; return 0; }
@@ -2470,7 +2470,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     vkn_img *shims[NBG]; const resolved *shrs = NULL;
     // 2. buffers
     VkBuffer ibuf, abuf = VK_NULL_HANDLE; uint64_t ioff, aoff = 0;
-    if (ind) { etr_vkn_ncull_ind_read(ib, (uint32_t)isz, ind); etr_vkn_ncull_shade_probe(i, cb, etr_vkn_rec_serial(r), ind); }   // [cull3 28.11] the record ledger: every indirect draw (what it reads); [cull6] + the GPU copy after the pass
+    if (ind) etr_vkn_ncull_ind_read(ib, (uint32_t)isz, ind);   // [cull3 28.11] the record ledger: every indirect draw (what it reads)
     if (byte) { if (widen8(c, ib, count, prim, &ibuf, &ioff)) { drop(DR_INDEX); return; } }
     else if (ind && isz == 2 && etr_vkn_ncull_draw_ib(ib, ind, &ibuf, &ioff) == 1) {}   // [3.15б fix 27.11] the list of a record our cull writes: its own piece of s1
     else {   // [2.13] our pools, then virtual pools (their imported physical pages), then a copy of the indices (direct draws: the count is known)
@@ -2485,6 +2485,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
             KA(c, c_ib_copy, 1); KA(c, c_ib_copy_b, ibn);
         }
     }
+    if (ind) etr_vkn_ncull_shade_probe(i, cb, etr_vkn_rec_serial(r), ind, isz == 2 ? ib : 0, ibuf, ioff);   // [cull6] the GPU copy of the record after the pass; [cull7] + the s1 window at the binding
     if (ind) {   // (GPU-written arguments are never copied)
         const int ra = etr_vkn_lk_resolve(LK(c), (const void *)(uintptr_t)ind, 20, &abuf, &aoff);
         if (ra < 0 || (aoff & 3)) { drop_buf(DR_INDIRECT, ind, 20, ra < 0 ? ra : -6); return; }

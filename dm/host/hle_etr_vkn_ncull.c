@@ -209,6 +209,7 @@ static const uint32_t k_spv[] = {
 };
 enum { CTXN = ETR_CTX_REC, NPART = 6, NCH = 8, CHUNK = 4u << 20, VMAX = 64, WG_MAX = 65535, RSN = 8192 };
 static int g_mode = 0, g_inst, g_stats_on, g_every = 16, g_writer = -1, g_tests = 7;
+static int g_s1every = 64;   // [cull7 28.11] DM_VK_NATIVE_CULL_S1EVERY
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
 static VkPipeline g_pipe; static VkPipelineLayout g_pl;
 static PFN_vkGetBufferDeviceAddress g_bda;
@@ -236,7 +237,14 @@ typedef struct {   // a sampled packet of mode 2: its inputs as the CPU saw them
 } vpk;
 // [cull6 28.11] CULL=2: a sampled shading draw of a kernel record - the record's words as the CPU saw them at the draw, and (snap) the
 // 20 bytes as the GPU left them after the shading pass (copied right after its render pass ends; checked when the part is reused)
-typedef struct { uint64_t ind; uint32_t fi, cnt; VkBuffer rb; uint64_t ro; const uint32_t *snap; } sprb;
+// [cull7 28.11] + (s1w) a sampled slot's s1 window: the memory at s1 + 2 x (firstIndex & ~1) copied after the pass (sb, so, sl: its pool piece),
+// bdev = the device address the draw's index binding reads there, mdev = that memory's; probe = the cull6 record check is on for it
+typedef struct { uint64_t ind; uint32_t fi, cnt; VkBuffer rb; uint64_t ro; const uint32_t *snap;
+                 int probe, s1w; uint32_t slot, wn; VkBuffer sb; uint64_t so, sl, bdev, mdev, frame; const uint16_t *win; } sprb;
+// [cull7 28.11] a sampled slot's record as the kernel fed it this batch (pending until the flush): the pre-pass list on the CPU at the note
+// (triangle keys sorted, the first indices raw), the pieces the GPU copies right after the kernel (record, s1 window, the pre-pass list)
+typedef struct { uint64_t rec, frame, kdev; uint32_t slot, first, nidx, isz, pn, multi; VkBuffer rb, sb, pb; uint64_t ro, so, sl, po;
+                 uint64_t *keys; uint32_t nkeys; uint16_t *raw; uint32_t nraw; } kq;
 typedef struct { VkCommandBuffer cb; uint64_t last_frame; chunk ch[NCH]; int nch; vpk *v; uint32_t nv, cap_v; sprb *pr; uint32_t npr, cap_pr; } part;
 typedef struct {
     VkCommandBuffer cb; uint64_t serial; int pi;   // the open recording, its part
@@ -253,6 +261,7 @@ typedef struct {
     uint64_t s1_addr, s1_size, s1_dev, s1_len;     // [3.15б fix 27.11] s1 from its BASE (what the shading draw binds): device address, contiguous bytes
     struct { uint64_t rec, serial; } *rs;          // [3.15б fix 27.11] the records this recording's packets fed (open addressing, stamped by serial)
     sprb *q; uint32_t nq, cap_q; uint64_t ptick;   // [cull6 28.11] this recording's sampled shading draws not copied yet (the pass is open)
+    kq *kq; uint32_t nkq, cap_kq;                  // [cull7 28.11] this batch's sampled records (the kernel's snapshot at the flush)
 } nctx;
 static nctx g_c[CTXN];
 
@@ -385,6 +394,7 @@ void etr_vkn_ncull_install(void) {
     g_tests = env_int("DM_VK_NATIVE_CULL_TESTS", 7) & 7;   // [3.15б finish] 1 frustum, 2 back face, 4 small; 0 = the kernel copies every list (its cost alone)
     g_stats_on = env_int("DM_VK_NATIVE_CULL_STATS", 0) > 0;
     g_every = env_int("DM_VK_NATIVE_CULL_EVERY", 16); if (g_every < 1) g_every = 1;
+    g_s1every = env_int("DM_VK_NATIVE_CULL_S1EVERY", 64); if (g_s1every < 1) g_s1every = 1;   // [cull7 28.11] CULL=2: 1 slot in N gets the s1 window check
     g_safe = env_int("DM_VK_NATIVE_CULL_SAFE", 1) > 0;   // [cull4 28.11] default on: never-written records turn the six sites to full lists (=0: report only)
     LOG("[vkn] ncull [3.15б]: DM_VK_NATIVE_CULL=%d (%s)", g_mode, g_mode == 0 ? "off: fwd_direct as DM_GAME_PATCH says" : g_mode == 2 ? "compute cull + verify" : "compute cull");
 }
@@ -399,6 +409,7 @@ int etr_vkn_ncull_writer(void) {
 static void verify_part(part *pt);
 static _Atomic uint64_t c_p_seen, c_p_copied, c_p_same, c_p_changed, c_p_zero, c_p_zero_ch, c_p_odd, c_p_undone, c_p_nopass, c_p_nopiece, c_p_cpu_nz;   // [cull6 28.11]
 static _Atomic uint32_t g_p_told;
+static void kq_drop(nctx *c);   // [cull7 28.11]
 static void part_reset(part *pt) { for (int k = 0; k < pt->nch; k++) pt->ch[k].used = 0; verify_part(pt); }
 static void new_recording(nctx *c, VkCommandBuffer cb, uint64_t serial) {
     if (c->npk) {   // (never expected: every pass end dispatches; a batch of a recording that ended without one is lost)
@@ -407,6 +418,7 @@ static void new_recording(nctx *c, VkCommandBuffer cb, uint64_t serial) {
         for (uint32_t i = 0; i < c->nv; i++) { free(c->v[i].ix); free(c->v[i].vi); free(c->v[i].pos); free(c->v[i].k); }
     }
     if (c->nq) { atomic_fetch_add_explicit(&c_p_nopass, c->nq, RLX); c->nq = 0; }   // [cull6] sampled draws of a recording whose pass never ended here
+    kq_drop(c);   // [cull7] (a batch without a dispatch)
     c->cb = cb; c->serial = serial; c->npk = c->nwg = c->nk = 0; c->nic = 0; c->nicref = 0; c->nv = 0;
     memset(c->pc, 0, sizeof c->pc); c->pc_next = 0; c->shc_s0 = c->shc_s1 = 0; c->s1_addr = c->s1_size = c->s1_dev = c->s1_len = 0;
     const uint64_t fr = vkn_frame ? vkn_frame() : 0;
@@ -792,6 +804,190 @@ static void note_fmt(uint32_t nvn) {   // [3.15б finish] a position format the 
         if (atomic_compare_exchange_strong(&g_fmt_told[i], &z, nvn + 1)) { LOG(RED "[vkn] ncull [3.15б]: position format NVN %#x (Vulkan %d) is not fetched by the kernel: its packets are identity (counted)", nvn, (int)vkn_pso_vk_vertex_format(nvn)); return; }
     }
 }
+// ---- [cull7 28.11] DM_VK_NATIVE_CULL=2: the s1 window check (records are intact - cull6 CHANGED 0 - yet CULL=1/2 shows white)
+// A sampled slot (slot % DM_VK_NATIVE_CULL_S1EVERY, default 64: the same slots on both sides) gets three snapshots:
+//  K - at the kernel's flush (right after the dispatch, the pre-pass context): the record, the s1 window from 2 x (firstIndex & ~1) (S1W
+//      indices) and the pre-pass list's first S1W indices as the GPU reads them (its pool piece); on the CPU at the note: the pre-pass list
+//      (triangle keys, the first indices raw). Kept in a global ring of KN entries (own memory: the shading side pairs with it later).
+//  S - at the shading draw of that record (draw_body, after the index buffer is resolved): the device address its index binding reads at
+//      the window; right after its pass the GPU copies the record and the window (the memory at s1 + 2 x (firstIndex & ~1)).
+// When the shading part is reused (its GPU work done), S is paired with the K of the same record and frame (+-1: OPAQUE is recorded ahead
+// of the pre-pass) and compared: record words, the binding (drawn address = the kernel's), the window (changed between kernel and shading),
+// the drawn triangles against the pre-pass list (a triangle the pre-pass did not draw = other vertices = EQUAL fails), count past the list.
+// Census "ncull s1 check/10s [cull7]".
+enum { S1W = 2048, KN = 1024, KE = 32 + 2 * S1W + 4 * S1W };
+typedef struct { uint64_t rec, gen, frame, kdev, mdev; uint32_t slot, first, nidx, isz, pn, wn, multi, self; uint64_t *keys; uint32_t nkeys; uint16_t *raw; uint32_t nraw; } kent;
+static kent g_ke[KN]; static uint64_t g_kgen; static pthread_mutex_t g_k_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct { VkBuffer buf; VkDeviceMemory mem; uint8_t *cpu; uint64_t dev; int st; } g_kr;   // st: 0 not made, 1 ok, -1 failed
+static _Atomic uint64_t c_k_taken, c_k_lost, c_k_kelse, c_k_fk, c_k_fk_d, c_k_pg, c_k_self, c_k_undone;
+static _Atomic uint64_t c_w_seen, c_w_nowin, c_w_pair, c_w_nok, c_w_undone, c_w_recdiff, c_w_bound, c_w_changed, c_w_chg_ix, c_w_fs, c_w_fs_t, c_w_over, c_w_cut, c_w_exact, c_w_perm, c_w_ok;
+static _Atomic uint32_t g_w_told;
+static void barrier(VkCommandBuffer cb, VkPipelineStageFlags src, VkAccessFlags sa, VkPipelineStageFlags dst, VkAccessFlags da);
+static int key_cmp(const void *a, const void *b);
+static uint64_t tkey(const uint16_t *w) { return (uint64_t)w[0] | (uint64_t)w[1] << 16 | (uint64_t)w[2] << 32; }
+static int key_in(const uint64_t *k, uint32_t n, uint64_t x) { return n && bsearch(&x, k, n, 8, key_cmp) != NULL; }
+static void kq_drop(nctx *c) { for (uint32_t i = 0; i < c->nkq; i++) { free(c->kq[i].keys); free(c->kq[i].raw); } if (c->nkq) atomic_fetch_add_explicit(&c_k_lost, c->nkq, RLX); c->nkq = 0; }
+// the note (mode 2, a sampled slot): kdev = the device address the kernel's run of this record starts from (p.s1 + 2 x (first & ~1))
+static void kq_add(nctx *c, const etr_vkn_ncull_in *in, uint64_t rec, uint32_t slot, uint32_t first, uint64_t kdev) {
+    const uint32_t n = in->count / 3 * 3, isz = in->isz;
+    if (!n || n > (3u << 20)) return;
+    kq *k = NULL;
+    for (uint32_t i = 0; i < c->nkq; i++) if (c->kq[i].rec == rec) { k = &c->kq[i]; break; }
+    const uint8_t *src = (const uint8_t *)(uintptr_t)in->ib;
+    if (k) {   // another draw of the batch fed the record too: its triangles join the set
+        uint64_t *nk = realloc(k->keys, (size_t)(k->nkeys + n / 3) * 8); if (!nk) return;
+        k->keys = nk;
+        for (uint32_t t = 0; t < n / 3; t++) { uint16_t w[3]; for (int j = 0; j < 3; j++) w[j] = (uint16_t)ix_get(src, isz, 3 * t + (uint32_t)j); k->keys[k->nkeys++] = tkey(w); }
+        qsort(k->keys, k->nkeys, 8, key_cmp); k->nidx += n; k->multi = 1;
+        return;
+    }
+    if (grow((void **)&c->kq, &c->cap_kq, c->nkq + 1, sizeof(kq))) return;
+    k = &c->kq[c->nkq]; memset(k, 0, sizeof *k);
+    k->rec = rec; k->frame = led_now(); k->slot = slot; k->first = first; k->kdev = kdev; k->nidx = n; k->isz = isz;
+    VkBuffer b = VK_NULL_HANDLE; uint64_t o = 0, l = 0;
+    if (etr_vkn_pool_piece((const void *)(uintptr_t)rec, 20, &b, &o, &l) < 0 || l < 20) return;
+    k->rb = b; k->ro = o;
+    const uint64_t at = (uint64_t)(first & ~1u) * 2;
+    if (at >= in->s1.size) return;
+    const uint64_t want = in->s1.size - at < 2ull * S1W ? in->s1.size - at : 2ull * S1W;
+    b = VK_NULL_HANDLE; o = l = 0;
+    if (etr_vkn_pool_piece((const void *)(uintptr_t)(in->s1.addr + at), want, &b, &o, &l) < 0 || l < 4) return;
+    k->sb = b; k->so = o; k->sl = (l < want ? l : want) & ~1ull;
+    const uint32_t pn = n < S1W ? n : S1W;
+    b = VK_NULL_HANDLE; o = l = 0;
+    if (etr_vkn_pool_piece(src, (uint64_t)pn * isz, &b, &o, &l) >= 0 && l >= (uint64_t)pn * isz) { k->pb = b; k->po = o; k->pn = pn; }
+    k->keys = malloc((size_t)(n / 3) * 8); k->raw = malloc((size_t)pn * 2);
+    if (!k->keys || !k->raw) { free(k->keys); free(k->raw); return; }
+    for (uint32_t t = 0; t < n / 3; t++) { uint16_t w[3]; for (int j = 0; j < 3; j++) w[j] = (uint16_t)ix_get(src, isz, 3 * t + (uint32_t)j); k->keys[t] = tkey(w); }
+    k->nkeys = n / 3; qsort(k->keys, k->nkeys, 8, key_cmp);
+    for (uint32_t i = 0; i < pn; i++) k->raw[i] = (uint16_t)ix_get(src, isz, i);
+    k->nraw = pn;
+    c->nkq++;
+}
+static const uint32_t *k_rec(const kent *e) { return (const uint32_t *)(g_kr.cpu + (size_t)(e - g_ke) * KE); }
+static const uint16_t *k_win(const kent *e) { return (const uint16_t *)(g_kr.cpu + (size_t)(e - g_ke) * KE + 32); }
+static const uint8_t *k_pre(const kent *e) { return g_kr.cpu + (size_t)(e - g_ke) * KE + 32 + 2 * S1W; }
+static void k_self(kent *e) {   // (under g_k_mu, the GPU done) the kernel's side alone
+    e->self = 1; atomic_fetch_add_explicit(&c_k_self, 1, RLX);
+    const uint32_t *r = k_rec(e);
+    if (r[0] == 0xffffffffu && r[2] == 0xffffffffu) { atomic_fetch_add_explicit(&c_k_undone, 1, RLX); return; }
+    if (e->kdev != e->mdev) atomic_fetch_add_explicit(&c_k_kelse, 1, RLX);
+    const uint32_t lo = e->first & 1u, cnt = r[0];
+    uint32_t n = e->wn > lo ? e->wn - lo : 0; if (cnt < n) n = cnt; n -= n % 3;
+    const uint16_t *w = k_win(e); uint32_t fk = 0, f1 = 0;
+    for (uint32_t t = 0; t < n / 3; t++) if (!key_in(e->keys, e->nkeys, tkey(w + lo + 3 * t))) { if (!fk) f1 = t; fk++; }
+    if (fk) {
+        atomic_fetch_add_explicit(&c_k_fk_d, 1, RLX); atomic_fetch_add_explicit(&c_k_fk, fk, RLX);
+        if (atomic_fetch_add_explicit(&g_w_told, 1, RLX) < 8)
+            LOG(RED "[vkn] ncull s1 check [cull7]: record %#llx (slot %u, firstIndex %u, count %u): right after the kernel %u of its triangles are NOT triangles of the "
+                "pre-pass list that fed it (first: #%u = %u %u %u) - the kernel's window holds other indices", (unsigned long long)e->rec, e->slot, e->first, cnt, fk, f1,
+                w[lo + 3 * f1], w[lo + 3 * f1 + 1], w[lo + 3 * f1 + 2]);
+    }
+    const uint8_t *pg = k_pre(e); const uint32_t m = e->pn < e->nraw ? e->pn : e->nraw;
+    for (uint32_t i = 0; i < m; i++) if ((uint16_t)ix_get(pg, e->isz, i) != e->raw[i]) { atomic_fetch_add_explicit(&c_k_pg, 1, RLX); break; }
+}
+static void k_free(kent *e) { if (e->gen && !e->self) k_self(e); free(e->keys); free(e->raw); memset(e, 0, sizeof *e); }
+// the flush, right after the kernel's barrier: the K copies of this batch's sampled records
+static void k_flush(nctx *c, VkCommandBuffer cb) {
+    pthread_mutex_lock(&g_k_mu);
+    if (!g_kr.st) g_kr.st = buf_make((uint64_t)KN * KE, &g_kr.buf, &g_kr.mem, &g_kr.cpu, &g_kr.dev) ? -1 : 1;
+    if (g_kr.st < 0) { pthread_mutex_unlock(&g_k_mu); kq_drop(c); return; }
+    barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    for (uint32_t i = 0; i < c->nkq; i++) {
+        kq *k = &c->kq[i];
+        if (!k->rb || !k->sb || !k->keys) { free(k->keys); free(k->raw); atomic_fetch_add_explicit(&c_k_lost, 1, RLX); continue; }
+        const uint32_t idx = (uint32_t)(g_kgen % KN); kent *e = &g_ke[idx];
+        k_free(e);
+        e->rec = k->rec; e->gen = ++g_kgen; e->frame = k->frame; e->kdev = k->kdev; e->mdev = dev_of(k->sb) + k->so; e->slot = k->slot; e->first = k->first;
+        e->nidx = k->nidx; e->isz = k->isz; e->pn = k->pn; e->wn = (uint32_t)(k->sl / 2); e->multi = k->multi;
+        e->keys = k->keys; e->nkeys = k->nkeys; e->raw = k->raw; e->nraw = k->nraw;
+        const uint64_t base = (uint64_t)idx * KE;
+        memset(g_kr.cpu + base, 0xff, KE);   // (a copy the GPU has not made reads as all ones)
+        const VkBufferCopy r0 = {k->ro, base, 20}, r1 = {k->so, base + 32, k->sl}, r2 = {k->po, base + 32 + 2 * S1W, (uint64_t)k->pn * k->isz};
+        vkCmdCopyBuffer(cb, k->rb, g_kr.buf, 1, &r0);
+        if (k->sl) vkCmdCopyBuffer(cb, k->sb, g_kr.buf, 1, &r1);
+        if (k->pn) vkCmdCopyBuffer(cb, k->pb, g_kr.buf, 1, &r2);
+        atomic_fetch_add_explicit(&c_k_taken, 1, RLX);
+    }
+    barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+    pthread_mutex_unlock(&g_k_mu);
+    c->nkq = 0;   // (the keys belong to the ring now)
+}
+// the shading side (its part's GPU work done): q against the K of its record and frame
+static void w_check(const sprb *q) {
+    if (!q->win || !q->snap) { atomic_fetch_add_explicit(&c_w_nowin, 1, RLX); return; }
+    pthread_mutex_lock(&g_k_mu);
+    kent *e = NULL; int64_t bd = 3;
+    for (int i = 0; i < KN; i++) {
+        kent *x = &g_ke[i];
+        if (!x->gen || x->rec != q->ind) continue;
+        const int64_t d = (int64_t)(x->frame - q->frame), ad = d < 0 ? -d : d;
+        if (ad <= 1 && (ad < bd || (ad == bd && e && x->frame > e->frame))) { e = x; bd = ad; }
+    }
+    if (!e) { pthread_mutex_unlock(&g_k_mu); atomic_fetch_add_explicit(&c_w_nok, 1, RLX); return; }
+    if (!e->self) k_self(e);
+    const uint32_t *kr = k_rec(e), *sr = q->snap;
+    if ((kr[0] == 0xffffffffu && kr[2] == 0xffffffffu) || (sr[0] == 0xffffffffu && sr[2] == 0xffffffffu)) { pthread_mutex_unlock(&g_k_mu); atomic_fetch_add_explicit(&c_w_undone, 1, RLX); return; }
+    atomic_fetch_add_explicit(&c_w_pair, 1, RLX);
+    int bad = 0;
+    if (kr[0] != sr[0] || kr[2] != sr[2]) {
+        atomic_fetch_add_explicit(&c_w_recdiff, 1, RLX);
+        if (atomic_fetch_add_explicit(&g_w_told, 1, RLX) < 8)
+            LOG(RED "[vkn] ncull s1 check [cull7]: record %#llx (slot %u): {%u, %u, %u} right after the kernel, {%u, %u, %u} after the shading pass (frames %llu / %llu)",
+                (unsigned long long)q->ind, q->slot, kr[0], kr[1], kr[2], sr[0], sr[1], sr[2], (unsigned long long)e->frame, (unsigned long long)q->frame);
+        pthread_mutex_unlock(&g_k_mu); return;
+    }
+    if (q->bdev != e->kdev) {
+        bad = 1; atomic_fetch_add_explicit(&c_w_bound, 1, RLX);
+        if (atomic_fetch_add_explicit(&g_w_told, 1, RLX) < 8)
+            LOG(RED "[vkn] ncull s1 check [cull7]: record %#llx (slot %u, firstIndex %u): the shading draw's index binding reads the window at device address %#llx, the kernel "
+                "wrote it at %#llx (the memory at s1 + 2 x firstIndex: %#llx) - the draw reads another piece", (unsigned long long)q->ind, q->slot, sr[2],
+                (unsigned long long)q->bdev, (unsigned long long)e->kdev, (unsigned long long)q->mdev);
+    }
+    const uint32_t lo = sr[2] & 1u, cnt = sr[0], wn = e->wn < q->wn ? e->wn : q->wn;
+    uint32_t n = cnt;
+    if (lo + n > wn) { atomic_fetch_add_explicit(&c_w_cut, 1, RLX); n = wn > lo ? wn - lo : 0; n -= n % 3; }
+    const uint16_t *kw = k_win(e) + lo, *sw = q->win + lo;
+    uint32_t nd = 0, d1 = 0;
+    for (uint32_t i = 0; i < n; i++) if (kw[i] != sw[i]) { if (!nd) d1 = i; nd++; }
+    if (nd) {
+        bad = 1; atomic_fetch_add_explicit(&c_w_changed, 1, RLX); atomic_fetch_add_explicit(&c_w_chg_ix, nd, RLX);
+        if (atomic_fetch_add_explicit(&g_w_told, 1, RLX) < 8)
+            LOG(RED "[vkn] ncull s1 check [cull7]: record %#llx (slot %u, firstIndex %u, count %u): s1 CHANGED between the kernel and the end of the shading pass - %u of %u "
+                "indices differ (first: #%u, %u after the kernel, %u after the shading)", (unsigned long long)q->ind, q->slot, sr[2], cnt, nd, n, d1, kw[d1], sw[d1]);
+    }
+    uint32_t fs = 0, f1 = 0;
+    for (uint32_t t = 0; t < n / 3; t++) if (!key_in(e->keys, e->nkeys, tkey(sw + 3 * t))) { if (!fs) f1 = t; fs++; }
+    if (fs) {
+        bad = 1; atomic_fetch_add_explicit(&c_w_fs, 1, RLX); atomic_fetch_add_explicit(&c_w_fs_t, fs, RLX);
+        if (atomic_fetch_add_explicit(&g_w_told, 1, RLX) < 8)
+            LOG(RED "[vkn] ncull s1 check [cull7]: record %#llx (slot %u, firstIndex %u, count %u): the shading draw reads %u triangle(s) the pre-pass did NOT draw (first: #%u = "
+                "%u %u %u; the pre-pass list %u indices) - other vertices, other depth: EQUAL fails", (unsigned long long)q->ind, q->slot, sr[2], cnt, fs, f1, sw[3 * f1],
+                sw[3 * f1 + 1], sw[3 * f1 + 2], e->nidx);
+    }
+    if (cnt > e->nidx) { bad = 1; atomic_fetch_add_explicit(&c_w_over, 1, RLX); }
+    if (cnt == e->nidx && !e->multi && n) {   // every triangle kept: the list itself, perhaps in another order (the subgroups' runs)
+        const uint32_t m = n < e->nraw ? n : e->nraw;
+        atomic_fetch_add_explicit(memcmp(sw, e->raw, (size_t)m * 2) ? &c_w_perm : &c_w_exact, 1, RLX);
+    }
+    if (!bad) atomic_fetch_add_explicit(&c_w_ok, 1, RLX);
+    pthread_mutex_unlock(&g_k_mu);
+}
+static void s1_census(void) {
+    const uint64_t kf = atomic_load(&c_k_fk_d), ke = atomic_load(&c_k_kelse), b = atomic_load(&c_w_bound), ch = atomic_load(&c_w_changed), fs = atomic_load(&c_w_fs),
+                   ov = atomic_load(&c_w_over), rd = atomic_load(&c_w_recdiff);
+    LOG("%s[vkn] ncull s1 check/10s [cull7]: since start (slots 1 in %d, windows of %d indices) kernel snapshots %llu (lost %llu, copy not done %llu): kernel writes elsewhere than "
+        "s1's piece %llu, kernel's triangles NOT of the pre-pass list %llu (in %llu records), pre-pass list on the GPU not as at the note %llu; shading draws sampled %llu, paired %llu "
+        "(no kernel snapshot %llu, window not copied %llu, copy not done %llu): record differs %llu, BOUND ELSEWHERE %llu, s1 CHANGED between kernel and shading %llu (%llu "
+        "indices), drawn triangles NOT of the pre-pass list %llu (%llu triangles), count past the pre-pass list %llu, window cut %llu; all kept: the list in order %llu, in "
+        "another order %llu; clean %llu", kf || ke || b || ch || fs || ov || rd ? RED : "", g_s1every, S1W, (unsigned long long)atomic_load(&c_k_taken),
+        (unsigned long long)atomic_load(&c_k_lost), (unsigned long long)atomic_load(&c_k_undone), (unsigned long long)ke, (unsigned long long)atomic_load(&c_k_fk),
+        (unsigned long long)kf, (unsigned long long)atomic_load(&c_k_pg), (unsigned long long)atomic_load(&c_w_seen), (unsigned long long)atomic_load(&c_w_pair),
+        (unsigned long long)atomic_load(&c_w_nok), (unsigned long long)atomic_load(&c_w_nowin), (unsigned long long)atomic_load(&c_w_undone), (unsigned long long)rd,
+        (unsigned long long)b, (unsigned long long)ch, (unsigned long long)atomic_load(&c_w_chg_ix), (unsigned long long)fs, (unsigned long long)atomic_load(&c_w_fs_t),
+        (unsigned long long)ov, (unsigned long long)atomic_load(&c_w_cut), (unsigned long long)atomic_load(&c_w_exact), (unsigned long long)atomic_load(&c_w_perm),
+        (unsigned long long)atomic_load(&c_w_ok));
+}
 void etr_vkn_ncull_note(int ctx, VkCommandBuffer cb, uint64_t serial, const etr_vkn_ncull_in *in0) {
     if (g_writer <= 0 || !in0) return;
     if (ctx < 0 || ctx >= CTXN) { atomic_fetch_add_explicit(&c_ctx_out, 1, RLX); return; }   // [cull3 28.11] (counted: its record would stay unwritten)
@@ -866,6 +1062,7 @@ void etr_vkn_ncull_note(int ctx, VkCommandBuffer cb, uint64_t serial, const etr_
     }
     if (!vdev || !vlen || etr_vkn_ncull_packet_s1(&p, vdev + at, vlen, rw[2], in->s1.size)) { lost(ETR_NC_L_S1, in, slot); return; }
     led_write(0, in, slot);   // [cull3 28.11] the ledger: this frame's record has a writer
+    if (g_mode == 2 && in == in0 && slot % (uint32_t)g_s1every == 0) kq_add(c, in, rec, slot, rw[2], vdev + at);   // [cull7 28.11] the s1 window check
     if (g_mode == 2 && in == in0) src_note(in, slot);   // [cull5 28.11] which list fed it (a strip / fan assembled here: not the surface's own list, not checked)
     if (g_mode == 2 && in->isz == 4) {   // [cull3 28.11] the compacted list is u16 (the GS stores VertexIndex & 0xffff): a u32 list past 16 bits loses its high bits
         const uint8_t *src = (const uint8_t *)(uintptr_t)in->ib; uint32_t mx = 0;
@@ -1004,7 +1201,7 @@ void etr_vkn_ncull_flush(int ctx, VkCommandBuffer cb, int why) {
     if (ctx < 0 || ctx >= CTXN || !cb) return;
     nctx *c = &g_c[ctx];
     if (!c->npk) return;
-    if (c->cb != cb) { c->npk = c->nwg = c->nk = 0; c->nic = 0; c->nicref = 0; c->nv = 0; return; }   // (never: the batch belongs to this recording)
+    if (c->cb != cb) { c->npk = c->nwg = c->nk = 0; c->nic = 0; c->nicref = 0; c->nv = 0; kq_drop(c); return; }   // (never: the batch belongs to this recording)
     const uint64_t t0 = nc_now();
     part *pt = &c->p[c->pi];
     const uint64_t kb = (uint64_t)c->nk * 4, pb = (uint64_t)c->npk * sizeof(etr_vkn_ncull_packet), wb = (uint64_t)c->nwg * 8;
@@ -1016,7 +1213,7 @@ void etr_vkn_ncull_flush(int ctx, VkCommandBuffer cb, int why) {
         atomic_fetch_add_explicit(&c_lost[ETR_NC_L_ROOM], c->npk, RLX);
         if (!atomic_exchange_explicit(&c_lost_told[ETR_NC_L_ROOM], 1, RLX)) LOG(RED "[vkn] ncull [3.15б]: no room for a batch of %u packets (%u workgroups): LOST (counted)", c->npk, c->nwg);
         c->npk = c->nwg = c->nk = 0; c->nic = 0; c->nicref = 0; for (uint32_t i = 0; i < c->nv; i++) { free(c->v[i].ix); free(c->v[i].vi); free(c->v[i].pos); free(c->v[i].k); } c->nv = 0;
-        return;
+        kq_drop(c); return;
     }
     for (uint32_t i = 0; i < c->npk; i++) if ((c->pk[i].flags >> 4) & 15u) c->pk[i].consts += kd;
     for (uint32_t i = 0; i < c->nicref; i++) c->pk[c->icref[i]].idx += icd;
@@ -1048,6 +1245,7 @@ void etr_vkn_ncull_flush(int ctx, VkCommandBuffer cb, int why) {
     barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
     if (vfrom != 0xffffffffu) list_copies(c, pt, vfrom, cb);   // [3.15б fix 27.11] mode 2: what the shading draws will read
+    if (c->nkq) k_flush(c, cb);   // [cull7 28.11] the sampled records and s1 windows right after the kernel
     if (etr_vkn_comp_new_recording) etr_vkn_comp_new_recording(ctx);   // our pipeline was bound: route B's compute binds again
     atomic_fetch_add_explicit(&c_flush[why >= 0 && why < ETR_NC_W_N ? why : 0], 1, RLX); atomic_fetch_add_explicit(&c_wg, c->nwg, RLX);
     c->npk = c->nwg = c->nk = 0; c->nic = 0; c->nicref = 0;
@@ -1067,31 +1265,55 @@ static void probe_copies(nctx *c, VkCommandBuffer cb) {
         memset(cpu, 0xff, 32);   // (a copy the GPU has not made yet reads as all ones: "not done", never a false change)
         const VkBufferCopy r = {q->ro, t_pa_off, 20};
         vkCmdCopyBuffer(cb, q->rb, t_pa_buf, 1, &r);
-        q->snap = (const uint32_t *)cpu; pt->pr[pt->npr++] = *q;
-        atomic_fetch_add_explicit(&c_p_copied, 1, RLX);
+        q->snap = (const uint32_t *)cpu;
+        if (q->s1w && q->sl && !part_alloc(pt, 2ull * S1W, &cpu, &dev)) {   // [cull7 28.11] the s1 window as the GPU left it after the pass
+            memset(cpu, 0xff, 2ull * S1W);
+            const VkBufferCopy rw = {q->so, t_pa_off, q->sl};
+            vkCmdCopyBuffer(cb, q->sb, t_pa_buf, 1, &rw);
+            q->win = (const uint16_t *)cpu; q->wn = (uint32_t)(q->sl / 2);
+        }
+        pt->pr[pt->npr++] = *q;
+        if (q->probe) atomic_fetch_add_explicit(&c_p_copied, 1, RLX);
     }
     barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
     c->nq = 0;
 }
-void etr_vkn_ncull_shade_probe(int ctx, VkCommandBuffer cb, uint64_t serial, uint64_t ind) {
+void etr_vkn_ncull_shade_probe(int ctx, VkCommandBuffer cb, uint64_t serial, uint64_t ind, uint64_t ib, VkBuffer ibuf, uint64_t ioff) {
     if (g_mode != 2 || g_writer <= 0 || !ind || !cb || ctx < 0 || ctx >= CTXN) return;
     const int reg = reg_of(ind);
-    if (reg < 0 || (ind - atomic_load_explicit(&g_reg[reg].s0, memory_order_acquire)) % 20) return;
+    const uint64_t s0 = reg < 0 ? 0 : atomic_load_explicit(&g_reg[reg].s0, memory_order_acquire);
+    if (reg < 0 || (ind - s0) % 20) return;
     nctx *c = &g_c[ctx];
     if (c->cb != cb || c->serial != serial) new_recording(c, cb, serial);
-    if (c->ptick++ % (uint64_t)(g_every > 0 ? g_every : 1)) return;
+    const uint32_t slot = (uint32_t)((ind - s0) / 20);
+    const int probe = c->ptick++ % (uint64_t)(g_every > 0 ? g_every : 1) == 0, s1w = ib && ibuf && slot % (uint32_t)g_s1every == 0;   // [cull7] the s1 window: its own slots
+    if (!probe && !s1w) return;
     VkBuffer b = VK_NULL_HANDLE; uint64_t o = 0, l = 0;
-    if (!etr_vkn_pool_piece || etr_vkn_pool_piece((const void *)(uintptr_t)ind, 20, &b, &o, &l) < 0 || l < 20) { atomic_fetch_add_explicit(&c_p_nopiece, 1, RLX); return; }
+    if (!etr_vkn_pool_piece || etr_vkn_pool_piece((const void *)(uintptr_t)ind, 20, &b, &o, &l) < 0 || l < 20) { if (probe) atomic_fetch_add_explicit(&c_p_nopiece, 1, RLX); return; }
     if (grow((void **)&c->q, &c->cap_q, c->nq + 1, sizeof(sprb))) return;
     sprb *q = &c->q[c->nq++]; memset(q, 0, sizeof *q);
     q->ind = ind; memcpy(&q->cnt, (const void *)(uintptr_t)ind, 4); memcpy(&q->fi, (const void *)(uintptr_t)(ind + 8), 4); q->rb = b; q->ro = o;
-    atomic_fetch_add_explicit(&c_p_seen, 1, RLX);
-    if (q->cnt) atomic_fetch_add_explicit(&c_p_cpu_nz, 1, RLX);   // (this frame's kernel has not run yet: a count here is an earlier GPU use's, written after the CPU's reset)
+    q->probe = probe; q->slot = slot;
+    if (probe) {
+        atomic_fetch_add_explicit(&c_p_seen, 1, RLX);
+        if (q->cnt) atomic_fetch_add_explicit(&c_p_cpu_nz, 1, RLX);   // (this frame's kernel has not run yet: a count here is an earlier GPU use's, written after the CPU's reset)
+    }
+    if (s1w) {   // [cull7 28.11] the address the draw's binding reads at the window, and the memory there (s1 + 2 x (firstIndex & ~1)): copied after the pass
+        const uint64_t at = (uint64_t)(q->fi & ~1u) * 2, s1n = g_reg[reg].s1n;
+        atomic_fetch_add_explicit(&c_w_seen, 1, RLX);
+        q->s1w = 1; q->frame = led_now(); q->bdev = dev_of(ibuf) + ioff + at;
+        VkBuffer sb = VK_NULL_HANDLE; uint64_t so = 0, sl = 0;
+        const uint64_t want = at < s1n ? (s1n - at < 2ull * S1W ? s1n - at : 2ull * S1W) : 0;
+        if (want >= 4 && etr_vkn_pool_piece((const void *)(uintptr_t)(ib + at), want, &sb, &so, &sl) >= 0 && sl >= 4) {
+            q->sb = sb; q->so = so; q->sl = (sl < want ? sl : want) & ~1ull; q->mdev = dev_of(sb) + so;
+        }
+    }
 }
 static void probe_check(part *pt) {   // (the part's GPU work is done)
     for (uint32_t i = 0; i < pt->npr; i++) {
         const sprb *q = &pt->pr[i]; const uint32_t *w = q->snap;
-        if (!w) continue;
+        if (q->s1w) w_check(q);   // [cull7 28.11]
+        if (!w || !q->probe) continue;
         if (w[0] == 0xffffffffu && w[2] == 0xffffffffu) { atomic_fetch_add_explicit(&c_p_undone, 1, RLX); continue; }
         const int ch = w[2] != q->fi;
         atomic_fetch_add_explicit(ch ? &c_p_changed : &c_p_same, 1, RLX);
@@ -1292,6 +1514,7 @@ void etr_vkn_ncull_census(void) {
             pc || pn ? RED : "", g_every, (unsigned long long)atomic_load(&c_p_seen), (unsigned long long)atomic_load(&c_p_copied), (unsigned long long)atomic_load(&c_p_nopass),
             (unsigned long long)atomic_load(&c_p_nopiece), (unsigned long long)atomic_load(&c_p_same), (unsigned long long)pc, (unsigned long long)atomic_load(&c_p_zero),
             (unsigned long long)pz, (unsigned long long)atomic_load(&c_p_odd), (unsigned long long)atomic_load(&c_p_undone), (unsigned long long)pn);
+        s1_census();   // [cull7 28.11]
     }
 }
 uint64_t etr_vkn_ncull_stat(const char *nm) {
@@ -1310,13 +1533,22 @@ uint64_t etr_vkn_ncull_stat(const char *nm) {
         {"s_nosrc", &c_s_nosrc}, {"s_old", &c_s_old}, {"s_unread", &c_s_unread},   // [cull5 28.11]
         {"s_later", &c_s_later}, {"s_twice", &c_s_twice}, {"p_seen", &c_p_seen}, {"p_copied", &c_p_copied}, {"p_same", &c_p_same}, {"p_changed", &c_p_changed},
         {"p_zero", &c_p_zero}, {"p_zero_ch", &c_p_zero_ch}, {"p_odd", &c_p_odd}, {"p_undone", &c_p_undone}, {"p_nopass", &c_p_nopass}, {"p_nopiece", &c_p_nopiece},
-        {"p_cpu_nz", &c_p_cpu_nz}};   // [cull6 28.11]
+        {"p_cpu_nz", &c_p_cpu_nz},   // [cull6 28.11]
+        {"k_taken", &c_k_taken}, {"k_lost", &c_k_lost}, {"k_kelse", &c_k_kelse}, {"k_fk", &c_k_fk}, {"k_fk_d", &c_k_fk_d}, {"k_pg", &c_k_pg}, {"k_self", &c_k_self},
+        {"k_undone", &c_k_undone}, {"w_seen", &c_w_seen}, {"w_nowin", &c_w_nowin}, {"w_pair", &c_w_pair}, {"w_nok", &c_w_nok}, {"w_undone", &c_w_undone},
+        {"w_recdiff", &c_w_recdiff}, {"w_bound", &c_w_bound}, {"w_changed", &c_w_changed}, {"w_chg_ix", &c_w_chg_ix}, {"w_fs", &c_w_fs}, {"w_fs_t", &c_w_fs_t},
+        {"w_over", &c_w_over}, {"w_cut", &c_w_cut}, {"w_exact", &c_w_exact}, {"w_perm", &c_w_perm}, {"w_ok", &c_w_ok}};   // [cull7 28.11]
     if (!strcmp(nm, "full")) return (uint64_t)atomic_load(&g_full);
     for (unsigned i = 0; i < sizeof t / sizeof *t; i++) if (!strcmp(t[i].n, nm)) return atomic_load(t[i].c);
     return 0;
 }
 void etr_vkn_ncull_test_safe(int on) { g_safe = on; }
 void etr_vkn_ncull_test_every(int n) { g_every = n > 0 ? n : 1; }   // [cull5 28.11]
+void etr_vkn_ncull_test_s1every(int n) { g_s1every = n > 0 ? n : 1; }   // [cull7 28.11]
+void etr_vkn_ncull_test_s1check(void) {   // [cull7 28.11] host tests: the shading parts checked now (the mock's copies are done at once), the K ring self-checked
+    for (int i = 0; i < CTXN; i++) for (int k = 0; k < g_c[i].np; k++) probe_check(&g_c[i].p[k]);
+    pthread_mutex_lock(&g_k_mu); for (int i = 0; i < KN; i++) if (g_ke[i].gen && !g_ke[i].self) k_self(&g_ke[i]); pthread_mutex_unlock(&g_k_mu);
+}
 void etr_vkn_ncull_test_reset(int mode, int writer) {
     g_inst = 1; g_mode = mode; g_writer = writer;
     for (int i = 0; i < CTXN; i++) { g_c[i].npk = g_c[i].nwg = g_c[i].nk = 0; g_c[i].nic = 0; g_c[i].nicref = 0; g_c[i].cb = VK_NULL_HANDLE; g_c[i].serial = 0; g_c[i].s1_addr = 0; g_c[i].vtick = 0; free(g_c[i].rs); g_c[i].rs = NULL; g_c[i].nq = 0; g_c[i].ptick = 0; for (int k = 0; k < NPART; k++) g_c[i].p[k].npr = 0; }
@@ -1329,6 +1561,10 @@ void etr_vkn_ncull_test_reset(int mode, int writer) {
     c_asm = c_asm_tris = c_rec_bv = c_rec_bi = c_ctx_out = c_wide = c_wide_told = c_v_id = 0;
     c_site = c_full_draws = c_full_at = c_l_unfed = c_l_gapf = g_full_fid = 0; g_full = 0; g_u_told = 0;   // [cull4 28.11]
     c_s_chk = c_s_addr = c_s_content = c_s_other = c_s_vb_yes = c_s_vb_no = c_s_nosrc = c_s_old = c_s_unread = c_s_tick = c_s_later = c_s_twice = 0; g_s_told = 0;
+    for (int i = 0; i < CTXN; i++) kq_drop(&g_c[i]);   // [cull7 28.11]
+    pthread_mutex_lock(&g_k_mu); for (int i = 0; i < KN; i++) { free(g_ke[i].keys); free(g_ke[i].raw); memset(&g_ke[i], 0, sizeof g_ke[i]); } g_kgen = 0; pthread_mutex_unlock(&g_k_mu);
+    c_k_taken = c_k_lost = c_k_kelse = c_k_fk = c_k_fk_d = c_k_pg = c_k_self = c_k_undone = 0; g_w_told = 0;
+    c_w_seen = c_w_nowin = c_w_pair = c_w_nok = c_w_undone = c_w_recdiff = c_w_bound = c_w_changed = c_w_chg_ix = c_w_fs = c_w_fs_t = c_w_over = c_w_cut = c_w_exact = c_w_perm = c_w_ok = 0;
     c_p_seen = c_p_copied = c_p_same = c_p_changed = c_p_zero = c_p_zero_ch = c_p_odd = c_p_undone = c_p_nopass = c_p_nopiece = c_p_cpu_nz = 0; g_p_told = 0; if (g_src) memset(g_src, 0, (size_t)LREG * 16384 * sizeof *g_src);   // [cull5] [cull6]
     for (int i = 0; i < ETR_NC_I_N; i++) c_ident[i] = 0;
     c_tested = 0;

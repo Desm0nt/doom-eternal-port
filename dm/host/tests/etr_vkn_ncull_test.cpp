@@ -821,27 +821,90 @@ static void t_cull6() {
     const VkCommandBuffer cbs = (VkCommandBuffer)(uintptr_t)0x6c0; const uint64_t r3 = (uint64_t)(uintptr_t)(s0a + 3 * 20);
     g_frame = 7030; ser++; feed(16, 3, ibA); if (g_after) g_after(cbp[0], 4);
     uint32_t w[5]; memcpy(w, s0a + 3 * 20, 20); CHECK_EQ(w[0], 3);   // the kernel kept the triangle
-    etr_vkn_ncull_shade_probe(6, cbs, 2000, r3); if (g_after) g_after(cbs, 6);            // drawn, copied: unchanged
-    etr_vkn_ncull_shade_probe(6, cbs, 2001, r3);                                          // the buffer begun again: the first is checked
+    etr_vkn_ncull_shade_probe(6, cbs, 2000, r3, 0, VK_NULL_HANDLE, 0); if (g_after) g_after(cbs, 6);            // drawn, copied: unchanged
+    etr_vkn_ncull_shade_probe(6, cbs, 2001, r3, 0, VK_NULL_HANDLE, 0);                                          // the buffer begun again: the first is checked
     CHECK_EQ(etr_vkn_ncull_stat("p_same"), 1); CHECK_EQ(etr_vkn_ncull_stat("p_changed"), 0);
     setrec(s0a, 3, 99);   // the CPU's next use of the ring buffer rewrites the record before the GPU drew it
     if (g_after) g_after(cbs, 6);
-    etr_vkn_ncull_shade_probe(6, cbs, 2002, r3);
+    etr_vkn_ncull_shade_probe(6, cbs, 2002, r3, 0, VK_NULL_HANDLE, 0);
     CHECK_EQ(etr_vkn_ncull_stat("p_changed"), 1); CHECK_EQ(etr_vkn_ncull_stat("p_zero_ch"), 1);
     CHECK_EQ(etr_vkn_ncull_stat("p_cpu_nz"), 2);   // (the mock's kernel ran before the draws 2000 / 2001 were recorded: its count 3 is seen on the CPU)
-    etr_vkn_ncull_shade_probe(6, cbs, 2003, r3);   // the previous recording's pass never ended here: not copied (counted)
+    etr_vkn_ncull_shade_probe(6, cbs, 2003, r3, 0, VK_NULL_HANDLE, 0);   // the previous recording's pass never ended here: not copied (counted)
     CHECK_EQ(etr_vkn_ncull_stat("p_nopass"), 1);
     if (g_after) g_after(cbs, 6);
     { uint32_t k[5] = {6, 1, 99, 0, 0}; memcpy(s0a + 3 * 20, k, 20); }   // a count on the CPU at the draw: an earlier GPU use after the reset
-    etr_vkn_ncull_shade_probe(6, cbs, 2004, r3); if (g_after) g_after(cbs, 6);
+    etr_vkn_ncull_shade_probe(6, cbs, 2004, r3, 0, VK_NULL_HANDLE, 0); if (g_after) g_after(cbs, 6);
     CHECK_EQ(etr_vkn_ncull_stat("p_cpu_nz"), 3);
-    etr_vkn_ncull_shade_probe(6, cbs, 2005, r3);
+    etr_vkn_ncull_shade_probe(6, cbs, 2005, r3, 0, VK_NULL_HANDLE, 0);
     CHECK_EQ(etr_vkn_ncull_stat("p_seen"), 6); CHECK_EQ(etr_vkn_ncull_stat("p_same"), 3); CHECK_EQ(etr_vkn_ncull_stat("p_undone"), 0);
     if (g_after) g_after(cbs, 6);
     etr_vkn_ncull_census();
     etr_vkn_ncull_test_every(16); etr_vkn_ncull_ledger_flush();
     printf("cull6 probe: the record after the shading pass as at the draw %llu, CHANGED by a CPU rewrite %llu, no pass end %llu: as expected\n",
            (unsigned long long)etr_vkn_ncull_stat("p_same"), (unsigned long long)etr_vkn_ncull_stat("p_changed"), (unsigned long long)etr_vkn_ncull_stat("p_nopass"));
+}
+// [cull7 28.11] the phone (fast38c r12-r15): the records are intact after the shading pass (CHANGED 0) yet CULL=1/2 is white. The s1 window
+// check: the window right after the kernel (K, the flush), after the shading pass at the draw's binding (S), the pre-pass list on the CPU at the
+// note. Clean: paired, the list itself in order (an identity packet keeps every triangle). Then the mechanisms it must name: s1 rewritten
+// between the kernel and the shading pass (CHANGED + triangles the pre-pass did not draw), the index buffer bound at another offset (BOUND
+// ELSEWHERE), the engine's index list changed between the pre-pass draw's note and the kernel (the kernel's triangles not of the pre-pass
+// list, the pre-pass list on the GPU not as at the note), a shading draw without a kernel snapshot of its frame, a slot not sampled.
+static void t_cull7() {
+    etr_vkn_ncull_test_reset(2, 1); etr_vkn_ncull_test_every(1); etr_vkn_ncull_test_s1every(2);
+    memset(g_arena, 0, 3u << 20);
+    uint8_t *s0 = g_arena, *s1 = g_arena + (1u << 20), *vb = g_arena + (8u << 20);
+    float q[6 * 4] = {0, 0, 5, 1, 1, 0, 5, 1, 0, 1, 5, 1, 2, 2, 5, 1, 3, 2, 5, 1, 2, 3, 5, 1}; memcpy(vb, q, sizeof q);
+    uint16_t *ib = (uint16_t *)(g_arena + (9u << 20)); const uint16_t ib0[6] = {0, 1, 2, 3, 4, 5}; memcpy(ib, ib0, sizeof ib0);
+    etr_vkn_ncull_in in{}; in.vs_key = 0x77; in.s1 = {(uint64_t)(uintptr_t)s1, 1u << 20}; in.isz = 2; in.count = 6;
+    in.nvn_fmt = 1; in.stride = 16; in.vb = {(uint64_t)(uintptr_t)vb, sizeof q}; in.s0 = {(uint64_t)(uintptr_t)s0, 16384 * 20}; in.ib = (uint64_t)(uintptr_t)ib;
+    const VkCommandBuffer cbp = (VkCommandBuffer)(uintptr_t)0x7a0, cbs = (VkCommandBuffer)(uintptr_t)0x7c0;
+    uint64_t ser = 3000;
+    const uint64_t ioff = (uint64_t)(s1 - g_arena);   // the shading draw's index binding: s1 in the pool buffer
+    auto feed = [&](int slot, uint32_t first) {
+        uint32_t w[5] = {0, 1, first, 0, 0}; memcpy(s0 + (size_t)slot * 20, w, 20);
+        in.word = (uint32_t)slot | 0x4000; etr_vkn_ncull_note(4, cbp, ser, &in);
+    };
+    auto shade = [&](int slot, uint64_t off) {
+        etr_vkn_ncull_shade_probe(6, cbs, ser, (uint64_t)(uintptr_t)(s0 + (size_t)slot * 20), (uint64_t)(uintptr_t)s1, POOLBUF, off);
+    };
+    // 1. clean (slot 2, firstIndex 17: an odd start), and slot 3 not sampled (1 in 2)
+    g_frame = 8000; ser++; feed(2, 17); feed(3, 40);
+    if (g_after) g_after(cbp, 4);
+    CHECK_EQ(etr_vkn_ncull_stat("k_taken"), 1);
+    { uint32_t w[5]; memcpy(w, s0 + 2 * 20, 20); CHECK_EQ(w[0], 6); }
+    ser++; shade(2, ioff); shade(3, ioff); if (g_after) g_after(cbs, 6);
+    etr_vkn_ncull_test_s1check();
+    CHECK_EQ(etr_vkn_ncull_stat("w_seen"), 1); CHECK_EQ(etr_vkn_ncull_stat("w_pair"), 1); CHECK_EQ(etr_vkn_ncull_stat("w_ok"), 1);
+    CHECK_EQ(etr_vkn_ncull_stat("w_exact"), 1); CHECK_EQ(etr_vkn_ncull_stat("w_changed"), 0); CHECK_EQ(etr_vkn_ncull_stat("w_bound"), 0);
+    CHECK_EQ(etr_vkn_ncull_stat("w_fs"), 0); CHECK_EQ(etr_vkn_ncull_stat("k_fk_d"), 0); CHECK_EQ(etr_vkn_ncull_stat("k_kelse"), 0); CHECK_EQ(etr_vkn_ncull_stat("k_pg"), 0);
+    // 2. s1 rewritten after the kernel, before the shading pass ends (another kernel / record writing the same piece)
+    g_frame = 8002; ser++; feed(2, 17); if (g_after) g_after(cbp, 4);
+    { uint16_t *w = (uint16_t *)s1 + 17; w[1] = 9; }   // (index #1 of the run: 1 -> 9)
+    ser++; shade(2, ioff); if (g_after) g_after(cbs, 6); etr_vkn_ncull_test_s1check();
+    CHECK_EQ(etr_vkn_ncull_stat("w_pair"), 2); CHECK_EQ(etr_vkn_ncull_stat("w_changed"), 1); CHECK_EQ(etr_vkn_ncull_stat("w_chg_ix"), 1);
+    CHECK_EQ(etr_vkn_ncull_stat("w_fs"), 1); CHECK_EQ(etr_vkn_ncull_stat("w_fs_t"), 1); CHECK_EQ(etr_vkn_ncull_stat("w_ok"), 1);
+    // 3. the draw binds the index buffer at another offset (bytes vs indices, another piece): BOUND ELSEWHERE
+    g_frame = 8004; ser++; feed(2, 17); if (g_after) g_after(cbp, 4);
+    ser++; shade(2, ioff + 64); if (g_after) g_after(cbs, 6); etr_vkn_ncull_test_s1check();
+    CHECK_EQ(etr_vkn_ncull_stat("w_bound"), 1); CHECK_EQ(etr_vkn_ncull_stat("w_changed"), 1);
+    // 4. the engine's index list changes between the pre-pass draw (the note) and the kernel
+    g_frame = 8006; ser++; feed(2, 17); ib[3] = 7; if (g_after) g_after(cbp, 4); memcpy(ib, ib0, sizeof ib0);
+    etr_vkn_ncull_test_s1check();
+    CHECK_EQ(etr_vkn_ncull_stat("k_fk_d"), 1); CHECK_EQ(etr_vkn_ncull_stat("k_fk"), 1); CHECK_EQ(etr_vkn_ncull_stat("k_pg"), 1);
+    // 5. a shading draw no kernel snapshot of its frame (+-1) meets
+    g_frame = 8050; ser++; shade(2, ioff); if (g_after) g_after(cbs, 6); etr_vkn_ncull_test_s1check();
+    CHECK_EQ(etr_vkn_ncull_stat("w_nok"), 1); CHECK_EQ(etr_vkn_ncull_stat("w_seen"), 4);
+    // 6. OPAQUE recorded ahead: the shading draw before the note, the feed after a present (frame + 1): paired
+    g_frame = 8060; ser++; shade(2, ioff); g_frame = 8061; ser++; feed(2, 17); if (g_after) g_after(cbp, 4);
+    if (g_after) g_after(cbs, 6);
+    etr_vkn_ncull_test_s1check();
+    CHECK_EQ(etr_vkn_ncull_stat("w_pair"), 4); CHECK_EQ(etr_vkn_ncull_stat("w_ok"), 2);
+    etr_vkn_ncull_census();
+    printf("cull7 s1 check: paired %llu, clean %llu, CHANGED %llu, bound elsewhere %llu, drawn triangles not of the pre-pass %llu, kernel's not of the pre-pass %llu, no snapshot %llu: as expected\n",
+           (unsigned long long)etr_vkn_ncull_stat("w_pair"), (unsigned long long)etr_vkn_ncull_stat("w_ok"), (unsigned long long)etr_vkn_ncull_stat("w_changed"),
+           (unsigned long long)etr_vkn_ncull_stat("w_bound"), (unsigned long long)etr_vkn_ncull_stat("w_fs"), (unsigned long long)etr_vkn_ncull_stat("k_fk_d"),
+           (unsigned long long)etr_vkn_ncull_stat("w_nok"));
+    etr_vkn_ncull_test_every(16); etr_vkn_ncull_test_s1every(64); etr_vkn_ncull_ledger_flush();
 }
 int main() {
     g_arena = (uint8_t *)aligned_alloc(4096, ARENA);
@@ -859,6 +922,7 @@ int main() {
     t_safety();   // [cull4 28.11]
     t_surf();     // [cull5 28.11]
     t_cull6();    // [cull6 28.11]
+    t_cull7();    // [cull7 28.11]
     t_kinds();
     t_engine(1);
     etr_vkn_ncull_census();
