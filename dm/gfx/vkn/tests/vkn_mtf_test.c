@@ -528,6 +528,7 @@ static void test_split(void) {
 // for colour, vkn_rp_note_depth_write / a clear for depth): the pass ends first and the next draw reopens it; not open + a remembered clear
 // of it: the clear runs first; another image: nothing; FBBREAK=0: counted stale, nothing changes. The validator checks the passes.
 static void test_fb(void) {
+    vkn_rp_fbdepth_set(0);   // [ghost5] (the depth read in place below: test_fbdepth)
     for (int on = 0; on < 2; on++) {
         vkn_rp_fbbreak_set(on);
         vkn_rp_stats a, b; vkn_rp_stats_get(&a);
@@ -559,7 +560,38 @@ static void test_fb(void) {
         CHECK_EQ(b.fb_breaks - a.fb_breaks, on ? 3u : 0u); CHECK_EQ(b.fb_stale - a.fb_stale, on ? 0u : 2u);
         CHECK_EQ(b.begins - a.begins, on ? 4u : 2u);
     }
-    vkn_rp_fbbreak_set(1);
+    vkn_rp_fbbreak_set(1); vkn_rp_fbdepth_set(1);
+}
+// [ghost5 28.11] DM_VK_NATIVE_FBDEPTH: a draw sampling the depth of its own open pass that the pass has not written. =1: the pass ends
+// first when it holds a draw that does not read that depth; the reader reopens with LOAD; the next reader of the run reads in place
+// (nothing could have written the depth since the reopen); another draw in between: the next reader ends the pass again. =0: always in place.
+static void test_fbdepth(void) {
+    for (int fd = 0; fd < 2; fd++) {
+        vkn_rp_fbbreak_set(1); vkn_rp_fbdepth_set(fd);
+        vkn_rp_stats a, b; vkn_rp_stats_get(&a);
+        vkn_img *x = mkimg(VK_FORMAT_R8G8B8A8_UNORM, 32, 32, RT), *z = mkimg(VK_FORMAT_D32_SFLOAT_S8_UINT, 32, 32, DS);
+        CHECK(x && z);
+        const uint32_t slot = 0;
+        vkn_mtf_wait(g_slot_serial[3][slot], UINT64_MAX);
+        VkCommandBuffer cb = vkn_mtf_begin(3, slot); vkn_rp_rec *r = g_rec[3]; vkn_rp_rec_begin(r, cb, slot);
+        vkn_rp_att ax = {x, 0, 0, 0}, az = {z, 0, 0, 0};
+        vkn_rp_targets(r, 1, &ax, &az);
+        CHECK_EQ(vkn_rp_feedback(r, z), 0);                         // not open: the begin LOADs it; this draw is a reader
+        CHECK_EQ(vkn_rp_inside(r, NULL), 0);                        // (the first draw of the pass: nothing to end)
+        CHECK_EQ(vkn_rp_feedback(r, z), 0); CHECK_EQ(vkn_rp_inside(r, NULL), 0);   // a run of readers: in place
+        CHECK_EQ(vkn_rp_inside(r, NULL), 0);                        // another draw (not a reader, no depth write noted)
+        CHECK_EQ(vkn_rp_feedback(r, z), fd); CHECK(vkn_rp_is_open(r) == !fd);   // ended first (fd)
+        CHECK_EQ(vkn_rp_inside(r, NULL), 0);                        // reopened with LOAD
+        CHECK_EQ(vkn_rp_feedback(r, z), 0); CHECK_EQ(vkn_rp_inside(r, NULL), 0);   // the next reader of the run: in place
+        CHECK_EQ(vkn_rp_feedback(r, x), 1); CHECK_EQ(vkn_rp_inside(r, NULL), 0);   // colour written: FBBREAK ends it as before
+        vkn_rp_rec_close(r); vkn_mtf_end(3); g_slot_serial[3][slot] = vkn_mtf_queue(3); vkn_mtf_flush();
+        CHECK(vkn_mtf_wait(g_slot_serial[3][slot], UINT64_MAX));
+        vkn_rp_stats_get(&b);
+        CHECK_EQ(b.fb_reads - a.fb_reads, 5); CHECK_EQ(b.fb_dep_breaks - a.fb_dep_breaks, fd ? 1u : 0u);
+        CHECK_EQ(b.fb_in_place - a.fb_in_place, fd ? 2u : 3u); CHECK_EQ(b.fb_breaks - a.fb_breaks, 1u);
+        CHECK_EQ(b.begins - a.begins, fd ? 3u : 2u);
+    }
+    vkn_rp_fbbreak_set(1); vkn_rp_fbdepth_set(1);
 }
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -586,6 +618,7 @@ int main(void) {
     test_rules();
     test_ghost();
     test_fb();
+    test_fbdepth();
     test_stamps();   // [ovl 27.11]
     test_split();    // [P3]
     vkn_mtf_stats s; vkn_mtf_stats_get(&s);

@@ -107,6 +107,11 @@ void vkn_rp_fbbreak_set(int on);
 int vkn_rp_fbbreak(void);
 int vkn_rp_feedback(vkn_rp_rec *r, const vkn_img *im);
 void vkn_rp_note_depth_write(vkn_rp_rec *r);
+// [ghost5 28.11] DM_VK_NATIVE_FBDEPTH: 1 (default; acts with FBBREAK=1) = a draw sampling the depth of its own open pass that the pass has
+// not written ends the pass first when the pass holds a draw that does not read that depth (vkn_rp_feedback returns 1, counted
+// fb_dep_breaks); 0 = read in place (counted fb_in_place, fast38).
+void vkn_rp_fbdepth_set(int on);
+int vkn_rp_fbdepth(void);
 int vkn_rp_ghost(void);
 // [ghost 27.11] Pass events for DM_VK_NATIVE_DRAWDUMP_RT (dm/host/hle_etr_vkn_rtdump.c): every begin (load ops, render area), end, clear
 // (in a pass, remembered, as an image clear, replaced). img[0..natt) the colour targets, img[VKN_RP_COLORS] the depth one (or NULL);
@@ -150,7 +155,7 @@ typedef struct vkn_rp_stats {
     uint64_t begins, ends, sets, reopen_same, clears_folded, clears_att, clears_img, clear_only_passes, clears_mask, clears_lost;
     uint64_t inits, zero_fills, no_targets, no_view, no_memory, size_mismatch, rp_made, rp_fail, fb_made, fb_fail, draws_inside, outside_ends;
     uint64_t clears_flushed_outside;
-    uint64_t fb_reads, fb_in_place, fb_breaks, fb_stale;   // [ghost2 27.11] a draw reads a target of its own set: in place (not written by the pass), the pass broken (FBBREAK=1), read stale (FBBREAK=0)
+    uint64_t fb_reads, fb_in_place, fb_breaks, fb_stale, fb_dep_breaks;   // [ghost2 27.11] a draw reads a target of its own set: in place (not written by the pass), the pass broken (FBBREAK=1), read stale (FBBREAK=0)
     uint64_t clears_replaced, clears_replaced_run;   // [ghost 27.11] a remembered clear met a later one that does not cover it; of those, run first (GHOST=1)
     uint64_t begins_ctx[32];
     // [4.2 27.11] ends by why, reopens of the same set by why the previous pass ended; the plan; the tile-traffic model (bytes: texel

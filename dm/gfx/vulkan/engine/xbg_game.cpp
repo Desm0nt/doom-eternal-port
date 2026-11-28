@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <new>
 #include "../../nvn/nvn_copy_pitch.h"
+#include "../../nvn/nvn_texsum.h"   // [ghost5 28.11] DM_GFX_TEXSUM
 #include "../../xtrace.h"
 #include <pthread.h>
 #include "xbg_game_internal.h"
@@ -5589,6 +5590,7 @@ Image &get_image_slow(const tex_t *t,bool upload){CPU_SCOPE(Image);
     }
 #endif
     if(upload && !im.uploaded && !im.gpu_written){
+        if(dm_texsum_on(0))dm_texsum_fill(0,im.cpu_hash?"re-upload":"upload",t->serial,t->mem,t->L.size,nullptr,0,0,0);   // [ghost5 28.11] DM_GFX_TEXSUM (a deferred re-upload included)
         if(im.cpu_hash && !im.sparse && ts::defer_re(im,*t,partial_eligible(im,t) && !ab_off("texdirty"))){im.uploaded=true;provenance_image("GET_UPLOAD",t,im);im.slot_use=slot_serial;return im;}   // [ETERNAL async] DM_GFX_ASYNC_TEX 0x4: the old content until the worker's lands
         const uint64_t up_t0=timing_clock();const bool reupload=im.cpu_hash!=0;
 #ifdef DM_GAME_ETERNAL
@@ -8321,6 +8323,7 @@ void pool_change(uintptr_t p,bool add,size_t n){
 // A texture release: the serial joins `released`; live_gen moves only when a registration names that serial.
 void tex_released(uint64_t serial){
     if(ghostw::nw)ghostw::released(serial);   // [ETERNAL route B fast33] DM_GFX_GHOSTWATCH
+    dm_texsum_release(0,serial);   // [ghost5 28.11] DM_GFX_TEXSUM
     ++lvx::n_rel;const bool first=released.insert(serial).second;ts::forget_serial(serial);   // [ETERNAL] texstream: a queued conversion of it is dropped
     if(!lvx::on()){++live_gen;++lvx::n_rel_hit;return;}
     if(first && lvx::serials.count(serial)){++live_gen;++lvx::n_rel_hit;lvx::push(&serial,1);}
@@ -13145,7 +13148,7 @@ extern "C" void xbg_legacy_finish(){gfx_drain();std::lock_guard<std::recursive_m
    ++perf.why_finish;complete_all();vkrec::sync(vkrec::W_FINISH);VK(vkQueueWaitIdle(cfg.queue));}   // [ETERNAL record-thread] queue operations of the front drain first
 static void xbg_present_texture_now(const win_t *window,const tex_t *texture){std::lock_guard<std::recursive_mutex> lock(mutex);drain_regs();ts::pump();preflight_cpu_reads();cpu_visible_flush();debug_dump_frame(texture);{SiteScope site(SITE_PRESENT);cur_op=61;TimingRoot timing_root;CPU_SCOPE(Other);need(initialized&&cfg.present,"Game presentation callback not installed");uint64_t present_begin=timing_clock();Image &im=get_image(texture,false);need(im.gpu_written,"Game tried to present a texture never rendered");Commands c;im.transition(c.command,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     const VkImage shown=taafix::lower_left()?taafix::flip(c.command,im):im.image;   // DM_GFX_TAA_FIX 2: the lower-left window is stored bottom-up
-    c.finish();submit_slots(false);vkrec::sync(vkrec::W_PRESENT);int r;{CPU_SCOPE(Present);r=cfg.present(cfg.userdata,window->native,shown,im.fmt,im.width,im.height,window->crop,window->interval);}if(r)xbg_fatalf("Game presentation failed: %d",r);++stats.presents;zcubo::frame();flk_frame();if(pass_prof_enabled && stats.presents.load()==pass_prof_frame)xbg_logf("NVN GPASS boundary frame=%llu slots=%u skipped_slots=%u reserved_queries=%u max_queries=%u max_slots=%u",(unsigned long long)pass_prof_frame,pass_prof_slots,pass_prof_skipped_slots,pass_prof_queries,pass_prof_query_limit,pass_prof_slot_limit);perf.present_cpu_ns+=timing_clock()-present_begin;perf_frame();if(provenance_file && stats.presents.load()>=provenance.target)provenance_close("END");capture_complete(stats.presents.load(),texture->serial,im.image);}timing_boundary();}
+    c.finish();submit_slots(false);vkrec::sync(vkrec::W_PRESENT);int r;{CPU_SCOPE(Present);r=cfg.present(cfg.userdata,window->native,shown,im.fmt,im.width,im.height,window->crop,window->interval);}if(r)xbg_fatalf("Game presentation failed: %d",r);++stats.presents;dm_texsum_frame(0,stats.presents.load());zcubo::frame();flk_frame();if(pass_prof_enabled && stats.presents.load()==pass_prof_frame)xbg_logf("NVN GPASS boundary frame=%llu slots=%u skipped_slots=%u reserved_queries=%u max_queries=%u max_slots=%u",(unsigned long long)pass_prof_frame,pass_prof_slots,pass_prof_skipped_slots,pass_prof_queries,pass_prof_query_limit,pass_prof_slot_limit);perf.present_cpu_ns+=timing_clock()-present_begin;perf_frame();if(provenance_file && stats.presents.load()>=provenance.target)provenance_close("END");capture_complete(stats.presents.load(),texture->serial,im.image);}timing_boundary();}
 extern "C" void xbg_legacy_read_texels(const tex_t *t,unsigned level,unsigned layer,const NVNcopyRegion *r,uint8_t *dst,size_t row,size_t image){{static std::map<uint64_t,unsigned> rs;if(alias_log>0 && t && rs[t->serial]++<3)xbg_logf("NVN ReadTexels serial=%llu fmt=%#x",(unsigned long long)t->serial,t->d.format);}gfx_drain();std::lock_guard<std::recursive_mutex> lock(mutex);preflight_cpu_reads();need(t&&r&&dst,"Invalid ReadTexels arguments");auto found=images.find(t->serial);if(found==images.end() || !found->second->gpu_written){int bw,bh,bpp=nvn_fmt_bpb(t->d.format,&bw,&bh);need(bpp && r->xoffset==0 && r->yoffset==0 && r->zoffset==0 && r->depth==1 && uint32_t(r->width)==std::max(1u,t->d.width>>level) && uint32_t(r->height)==std::max(1u,t->d.height>>level),"CPU ReadTexels partial region unsupported");need(!(t->d.flags&0x10),"Linear CPU ReadTexels not implemented");need(nvn_deswizzle(&t->d,level,layer,t->mem,dst,row)==0,"ReadTexels deswizzle failed");}
     else{p_copy_b2t p{};p.src=uint64_t(dst);p.tex=t;p.has_view=1;p.view.set_levels=p.view.set_layers=1;p.view.base_level=level;p.view.nlevels=1;p.view.min_layer=layer;p.view.nlayers=1;p.r=*r;int64_t old=state.copy_stride,old_image=state.copy_image_stride;state.copy_stride=row;state.copy_image_stride=image;copy_texture_buffer(p,true);state.copy_stride=old;state.copy_image_stride=old_image;}}
 
