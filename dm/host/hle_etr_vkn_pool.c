@@ -239,7 +239,9 @@ static uint32_t original(uint64_t size, uint32_t align, int32_t type) {   // the
     }
     return r;
 }
+void *etr_vkn_direct_hook(void *hook) __attribute__((weak));   // [1.1b 27.11] hle_etr_vkn_direct.c
 uint32_t etr_vkn_pool_create_hook(uint64_t size, uint32_t align, int32_t type) {
+    ETR_VKN_CALLER_SCOPE();   // [1.1b 27.11] the game's call site when it calls us directly (DM_VK_NATIVE_DIRECT=1)
     const int use = type >= 0 && type < 8 && (g_taken >> type & 1) ? g_use[type] : -1;   // g_taken: the mask, the use, the =2 rule (install)
     int32_t *head = (int32_t *)(g_base + G_FREE_HEAD);
     const int32_t id = *head;
@@ -329,6 +331,7 @@ uint32_t etr_vkn_pool_create_hook(uint64_t size, uint32_t align, int32_t type) {
     return (uint32_t)id;
 }
 void etr_vkn_pool_storage_free_hook(void *x0_unused, void *storage) {
+    ETR_VKN_CALLER_SCOPE();   // [1.1b 27.11]
     (void)x0_unused;
     vkn_pool *p = storage && vkn_pool_count() ? vkn_pool_find(storage, 1) : NULL;
     if (!p || p->wrapped) { atomic_fetch_add(&c_engine_frees, 1); eng_free(storage); return; }
@@ -845,7 +848,8 @@ void etr_vkn_pool_install(uint8_t *base, uint64_t size, uint64_t text_end) {
         along && !(g_types & 8) && g_use[3] >= 0 ? "; type 3 (textures, render targets) keeps the engine's memory at DM_VK_NATIVE=2 (DM_VK_NATIVE_POOL_TYPES=0xf takes it)" : "");
     void *s_create = NULL, *s_free = NULL;
     if (g_taken) {
-        s_create = etr_vkn_stack_stub((void *)etr_vkn_pool_create_hook); s_free = etr_vkn_stack_stub((void *)etr_vkn_pool_storage_free_hook);
+        if (etr_vkn_direct_hook) { s_create = etr_vkn_direct_hook((void *)etr_vkn_pool_create_hook); s_free = etr_vkn_direct_hook((void *)etr_vkn_pool_storage_free_hook); }   // [1.1b] the hooks themselves at DIRECT=1
+        else { s_create = etr_vkn_stack_stub((void *)etr_vkn_pool_create_hook); s_free = etr_vkn_stack_stub((void *)etr_vkn_pool_storage_free_hook); }
         if (!s_create || !s_free) { LOG(RED "[vkn] pools: no host-stack stubs: pools off"); g_level = 0; return; }
         // the original: its 4 prologue words (position independent) + a jump to main+0x338cf0c
         uint32_t *t = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

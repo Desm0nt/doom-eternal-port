@@ -87,8 +87,8 @@ void etr_vkn_prebig_tri(etr_vkn_pb_meas *m, const float xy[6], int cls, int near
 // ---------------------------------------------------------------- state
 static int g_on, g_every = 16, g_tris = 64;
 enum { LAG = 5, VQ = 16384, TW_BITS = 15, TW_N = 1 << TW_BITS, TW_PROBE = 16, PX_FIX = 16 };
-enum { WHY_NOIN, WHY_VS, WHY_INST, WHY_FMT, WHY_STRIDE, WHY_ROWS, WHY_AFFINE, WHY_IDX, WHY_N };
-static const char *const k_why[WHY_N] = {"no dropped culling GS / indirect", "vertex shader not decompiled", "instanced", "position format", "stride / range", "rows", "affine block", "index past the range"};
+enum { WHY_NOIN, WHY_VS, WHY_INST, WHY_FMT, WHY_STRIDE, WHY_ROWS, WHY_AFFINE, WHY_IDX, WHY_LIST, WHY_N };
+static const char *const k_why[WHY_N] = {"no dropped culling GS / indirect", "vertex shader not decompiled", "instanced", "position format", "stride / range", "rows", "affine block", "index past the range", "not a triangle list"};
 static const char *const k_ic[ETR_PB_IC] = {"<64", "<256", "<1K", "<4K", "<16K", ">=16K"};
 static const char *const k_pc[ETR_PB_PC] = {"<16", "<64", "<256", "<1K", "<4K", "<16K", ">=16K/near", "no data"};
 static const char *const k_fn[8] = {"NEVER", "LESS", "EQUAL", "LEQUAL", "GREATER", "NOTEQUAL", "GEQUAL", "ALWAYS"};
@@ -186,6 +186,7 @@ static int screen(const etr_vkn_prebig_draw *d, const etr_vkn_ncull_in *in, doub
     const int kind = etr_vkn_ncull_vs_kind(in->vs_key);
     if (!kind) return WHY_VS;
     if (in->divisor) return WHY_INST;
+    if (in->not_list) return WHY_LIST;   // [3.15б fix] a strip / fan: the census reads triangle lists only
     const uint32_t fmt = etr_vkn_ncull_fmt_code(vkn_pso_vk_vertex_format(in->nvn_fmt)), fb = fmt ? etr_vkn_ncull_fmt_bytes(fmt) : 0;
     if (!fmt || !fb || fb > 16) return WHY_FMT;
     const uint32_t sw = etr_vkn_ncull_stride_word(in->stride, in->vb.size, in->attr_offset, fb);
@@ -210,7 +211,7 @@ static int screen(const etr_vkn_prebig_draw *d, const etr_vkn_ncull_in *in, doub
         const uint32_t t = (uint32_t)((uint64_t)k * tris / n);
         float a[3][4]; int v[3];
         for (int j = 0; j < 3; j++) {
-            uint32_t x; if (in->isz == 4) memcpy(&x, ix + 4ull * (3ull * t + j), 4); else { uint16_t s; memcpy(&s, ix + 2ull * (3ull * t + j), 2); x = s; }
+            uint32_t x; if (in->isz == 4) memcpy(&x, ix + 4ull * (3ull * t + j), 4); else if (in->isz == 1) x = ix[3ull * t + j]; else { uint16_t s; memcpy(&s, ix + 2ull * (3ull * t + j), 2); x = s; }
             if (x >= nvx) return WHY_IDX;
             uint8_t buf[16]; memset(buf, 0, sizeof buf); memcpy(buf, vb + (uint64_t)x * stride, fb);
             etr_vkn_ncull_ref_fetch(buf, fmt, a[j]); v[j] = (int)x;

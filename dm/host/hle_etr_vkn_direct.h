@@ -26,6 +26,13 @@ int etr_vkn_direct_calls(void);       // (b) in force
 size_t etr_vkn_direct_stack_size(uint64_t guest);
 // (a) on the new thread itself (and on the guest main thread): register its pthread stack as its host stack; 0 = done
 int etr_vkn_direct_adopt_self(uint64_t guest, int main_thread);
+// [1.1b 27.11] host threads of ours that run game code (hle_etr_vkn_parrec.c chunk workers): at (a) `a` gets a stack of
+// etr_vkn_direct_host_size() (the biggest guest thread's host stack) + the guard, 1 = use it (destroy it after pthread_create), 0 = the
+// default attributes; the thread calls etr_vkn_direct_adopt_host() first (registers its stack as its host stack; -1 = not at (a) / failed)
+#include <pthread.h>
+size_t etr_vkn_direct_host_size(void);
+int etr_vkn_direct_host_attr(pthread_attr_t *a);
+int etr_vkn_direct_adopt_host(void);
 // (b) hle_nvn.c nvn_lookup: what the game's table gets for HLE entry i (`impl` = the pointer that holds its implementation, `fn` =
 // what it holds now, never one of the x16 entries); NULL = keep the thunk
 void *etr_vkn_direct_entry(unsigned i, const char *name, void **impl);
