@@ -279,7 +279,7 @@ static inline const vkn_rb_row *vkn_policy_rb_row(int id) {
         {"DM_VK_NATIVE_VIS_CPUQ", {1, 1, 0, 1, 0, 1}, "stock Qualcomm crashes in vkCmdBeginQuery (KB ADR-08; real queries again when VIS is set to 1 / 2), PowerVR without queries (plan 4.6)"},
         {"DM_VK_NATIVE_PLAN", {1, 1, 1, 1, 1, 1}, "exact on every class (4.2)"},
         {"DM_VK_NATIVE_TRICULL", {1, 1, 1, 1, 1, 1}, "exact (3.15); where geometryShader is missing (Mali) the only way the pre-pass builds"},
-        {"DM_VK_NATIVE_WIDEBALLOT", {1, 1, 1, 1, 1, 1}, "exact at any subgroup width (the rewrite reads the device's width)"},
+        {"DM_VK_NATIVE_WIDEBALLOT", {3, 3, 3, 3, 3, 3}, "exact at any subgroup width (the rewrite reads the device's width); [4.2 28.11] 3 = its leader shuffles proven uniform over the control flow: no run-time test, no shuffle kept"},
         {"DM_VK_NATIVE_SH", {1, 1, 1, 1, 1, 1}, "exact patches (3.13)"},
         {"DM_VK_NATIVE_WARP32_LIST", {0, 0, 0, 0, 0, 0}, "list A by hand only (3.13); forced off where the (model) subgroup is below 32 (Mali 16)"},
         {"DM_VK_NATIVE_POOL_EXPORT", {1, 1, 1, 1, 1, 1}, "the front end enables dma-buf export where listed (every Mali log has it), else the old memory"},
