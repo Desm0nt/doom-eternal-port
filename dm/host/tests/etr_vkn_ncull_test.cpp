@@ -528,6 +528,130 @@ static void t_split() {
     printf("split: s1 in two physical runs: lists read where the kernel stored them (one draw bound at its own piece), an unbindable record lost: as expected\n");
     g_sp_hi = 0; vkDestroyBuffer(g_dev.dev, ph, nullptr); vkFreeMemory(g_dev.dev, pm, nullptr);
 }
+// [cull3 28.11] the phone's white surfaces / weapon at CULL=1 (f37 r5 / r5b / r5c): records the shading pass reads must have a writer that
+// frame. (1) The ledger: reads (logged at the indirect draw, possibly BEFORE the pre-pass note of the same frame - the engine records them
+// on two threads at once) against the kernel's packets and the culling GSs that stayed; a record nobody wrote = NEVER WRITTEN, one written
+// only a frame later = skew; a record read with another index buffer is counted. (2) Strips / fans (pass-through packets the kernel did
+// not take before) get their full-count record: the assembled list, as the GS saw it. (3) CULL=2 list-checks identity packets (the
+// weapon's: skinned, never tested) and finds a lost run there; a u32 list past 16 bits is counted.
+static void t_ledger() {
+    etr_vkn_ncull_test_reset(1, 1);
+    memset(g_arena, 0, 2u << 20);
+    uint8_t *s0 = g_arena, *s1 = g_arena + (1u << 20), *vb = g_arena + (8u << 20);
+    float q[3 * 4] = {0, 0, 5, 1, 1, 0, 5, 1, 0, 1, 5, 1}; memcpy(vb, q, sizeof q);
+    uint16_t *ib = (uint16_t *)(g_arena + (9u << 20)); ib[0] = 0; ib[1] = 1; ib[2] = 2;
+    for (int r = 1; r <= 8; r++) { uint32_t w[5] = {0, 1, (uint32_t)(r * 16), 0, 0}; memcpy(s0 + (size_t)r * 20, w, 20); }
+    etr_vkn_ncull_in in{}; in.vs_key = 0x77;   // (unknown VS: identity packets)
+    in.s0 = {(uint64_t)(uintptr_t)s0, 16384 * 20}; in.s1 = {(uint64_t)(uintptr_t)s1, 1u << 20}; in.ib = (uint64_t)(uintptr_t)ib; in.isz = 2; in.count = 3;
+    in.nvn_fmt = 1; in.stride = 16; in.vb = {(uint64_t)(uintptr_t)vb, sizeof q};
+    const uint64_t S1 = (uint64_t)(uintptr_t)s1;
+    auto rec = [&](int slot) { return (uint64_t)(uintptr_t)(s0 + (size_t)slot * 20); };
+    const VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)0x2c0, cb2 = (VkCommandBuffer)(uintptr_t)0x2d0;
+    g_frame = 1000;
+    etr_vkn_ncull_ind_read(S1, 2, rec(1));   // (a read before anything registered the pair: not ours yet)
+    CHECK_EQ(etr_vkn_ncull_stat("l_other"), 1);
+    in.word = 1; etr_vkn_ncull_note(4, cb, 900, &in);
+    in.word = 2; etr_vkn_ncull_note(4, cb, 900, &in);
+    etr_vkn_ncull_ind_read(S1, 2, rec(6));   // read first, noted later in the same frame (parallel recording): written
+    in.word = 6; etr_vkn_ncull_note(4, cb, 900, &in);
+    { etr_vkn_ncull_in g = in; g.word = 5 | 0x4000; etr_vkn_ncull_gs_fed(&g); }   // a culling GS that stayed writes slot 5
+    for (int slot : {1, 2, 3, 4, 5}) etr_vkn_ncull_ind_read(S1, 2, rec(slot));   // 3: nobody; 4: only next frame
+    etr_vkn_ncull_ind_read(S1 + 64, 2, rec(1));   // our record read with another index buffer
+    etr_vkn_ncull_ind_read(S1, 4, rec(2));        // ... or as a u32 list
+    etr_vkn_ncull_ind_read(S1, 2, (uint64_t)(uintptr_t)(g_arena + (12u << 20)));   // another indirect draw
+    if (g_after) g_after(cb, 4);
+    g_frame = 1001;
+    in.word = 4; etr_vkn_ncull_note(4, cb2, 901, &in);
+    if (g_after) g_after(cb2, 4);
+    etr_vkn_ncull_ledger_flush();
+    CHECK_EQ(etr_vkn_ncull_stat("l_frames"), 2); CHECK_EQ(etr_vkn_ncull_stat("l_reads"), 6);
+    CHECK_EQ(etr_vkn_ncull_stat("l_kern"), 3); CHECK_EQ(etr_vkn_ncull_stat("l_gs"), 1);
+    CHECK_EQ(etr_vkn_ncull_stat("l_never"), 2); CHECK_EQ(etr_vkn_ncull_stat("l_skew"), 1);
+    CHECK_EQ(etr_vkn_ncull_stat("l_other_ib"), 2); CHECK_EQ(etr_vkn_ncull_stat("l_other"), 2); CHECK_EQ(etr_vkn_ncull_stat("l_ind"), 10);
+    CHECK_EQ(etr_vkn_ncull_stat("l_twice"), 0);
+    { g_frame = 1500; in.word = 2; etr_vkn_ncull_note(4, cb, 950, &in); if (g_after) g_after(cb, 4); etr_vkn_ncull_note(4, cb2, 951, &in); if (g_after) g_after(cb2, 4); }   // one record, two recordings, one frame
+    CHECK_EQ(etr_vkn_ncull_stat("l_twice"), 1); CHECK_EQ(etr_vkn_ncull_stat("multi"), 0);
+    // frames recycled through the 8 entries: a frame is checked when its entry comes round (nothing lost, nothing counted twice)
+    for (int f = 0; f < 20; f++) {
+        g_frame = 2000 + (uint64_t)f; const VkCommandBuffer c = (VkCommandBuffer)(uintptr_t)(f & 1 ? 0x3c0 : 0x3d0);
+        in.word = 7; etr_vkn_ncull_note(5, c, 1000 + (uint64_t)f, &in); etr_vkn_ncull_ind_read(S1, 2, rec(7)); etr_vkn_ncull_ind_read(S1, 2, rec(8));
+        if (g_after) g_after(c, 5);
+    }
+    CHECK_EQ(etr_vkn_ncull_stat("l_frames"), 3 + 12);   // (frame 1500 checked when 2004 took its entry, 2000..2011 when 2008..2019 took theirs)
+    etr_vkn_ncull_ledger_flush();
+    CHECK_EQ(etr_vkn_ncull_stat("l_frames"), 3 + 20); CHECK_EQ(etr_vkn_ncull_stat("l_never"), 2 + 20); CHECK_EQ(etr_vkn_ncull_stat("l_kern"), 3 + 20);
+    printf("ledger: reads %llu (kernel %llu, GS %llu, NEVER WRITTEN %llu, skew %llu), other index buffer %llu, other indirect %llu: as expected\n",
+           (unsigned long long)etr_vkn_ncull_stat("l_reads"), (unsigned long long)etr_vkn_ncull_stat("l_kern"), (unsigned long long)etr_vkn_ncull_stat("l_gs"),
+           (unsigned long long)etr_vkn_ncull_stat("l_never"), (unsigned long long)etr_vkn_ncull_stat("l_skew"), (unsigned long long)etr_vkn_ncull_stat("l_other_ib"),
+           (unsigned long long)etr_vkn_ncull_stat("l_other"));
+}
+static void t_strip() {
+    {   // pure: Vulkan's assembly order, restart, u8 / u32
+        const uint16_t st[5] = {10, 11, 12, 13, 14}; uint16_t o[15];
+        CHECK_EQ(etr_vkn_ncull_assemble(5, 0, 0xffffffffu, st, 2, 5, o), 9);
+        const uint16_t w1[9] = {10, 11, 12, 12, 11, 13, 12, 13, 14}; CHECK(!memcmp(o, w1, sizeof w1));
+        CHECK_EQ(etr_vkn_ncull_assemble(6, 0, 0xffffffffu, st, 2, 4, o), 6);
+        const uint16_t w2[6] = {11, 12, 10, 12, 13, 10}; CHECK(!memcmp(o, w2, sizeof w2));
+        const uint16_t rs[8] = {1, 2, 3, 0xffff, 4, 5, 6, 7}; uint16_t o2[24];
+        CHECK_EQ(etr_vkn_ncull_assemble(5, 1, 0xffffffffu, rs, 2, 8, o2), 9);
+        const uint16_t w3[9] = {1, 2, 3, 4, 5, 6, 6, 5, 7}; CHECK(!memcmp(o2, w3, sizeof w3));
+        CHECK_EQ(etr_vkn_ncull_assemble(5, 0, 0xffffffffu, rs, 2, 8, o2), 18);   // (restart off: 0xffff is a vertex)
+        const uint8_t b8[4] = {3, 4, 5, 6}; uint8_t o8[12];
+        CHECK_EQ(etr_vkn_ncull_assemble(5, 0, 0, b8, 1, 4, o8), 6); CHECK(o8[3] == 5 && o8[4] == 4 && o8[5] == 6);
+        const uint32_t b32[3] = {70000, 70001, 70002}; uint32_t o32[9];
+        CHECK_EQ(etr_vkn_ncull_assemble(6, 0, 0, b32, 4, 3, o32), 3); CHECK(o32[0] == 70001 && o32[2] == 70000);
+        CHECK_EQ(etr_vkn_ncull_assemble(4, 0, 0, b32, 4, 3, o32), 0); CHECK_EQ(etr_vkn_ncull_assemble(5, 0, 0, b32, 4, 2, o32), 0);
+    }
+    etr_vkn_ncull_test_reset(1, 1);
+    memset(g_arena, 0, 2u << 20);
+    uint8_t *s0 = g_arena, *s1 = g_arena + (1u << 20), *vb = g_arena + (8u << 20);
+    float q[5 * 4] = {0}; memcpy(vb, q, sizeof q);
+    static uint16_t st[5] = {0, 1, 2, 3, 4};
+    uint32_t w[5] = {0, 1, 33, 0, 0}; memcpy(s0 + 9 * 20, w, 20);
+    etr_vkn_ncull_in in{}; in.vs_key = 0x2d648f247a14270dull; in.word = 9 | 0x4000;
+    in.s0 = {(uint64_t)(uintptr_t)s0, 16384 * 20}; in.s1 = {(uint64_t)(uintptr_t)s1, 1u << 20}; in.ib = (uint64_t)(uintptr_t)st; in.isz = 2; in.count = 5;
+    in.not_list = 1; in.prim = 5; in.nvn_fmt = 1; in.stride = 16; in.vb = {(uint64_t)(uintptr_t)vb, sizeof q};
+    const VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)0x4c0;
+    etr_vkn_ncull_note(4, cb, 1200, &in);
+    { etr_vkn_ncull_in pt = in; pt.prim = 0; pt.word = 10; etr_vkn_ncull_note(4, cb, 1200, &pt); }   // points: still not culled (counted)
+    if (g_after) g_after(cb, 4);
+    memcpy(w, s0 + 9 * 20, 20);
+    CHECK_EQ(w[0], 9); CHECK_EQ(etr_vkn_ncull_stat("asm"), 1); CHECK_EQ(etr_vkn_ncull_stat("topo"), 1);
+    const uint16_t *l = (const uint16_t *)s1 + 33, want[9] = {0, 1, 2, 2, 1, 3, 2, 3, 4};
+    int ok = 1; for (int i = 0; i < 9; i++) ok &= l[i] == want[i];
+    CHECK(ok);
+    printf("strip: a strip's record has its full count (%u indices), the assembled list in s1; points still counted: as expected\n", w[0]);
+}
+static void t_verify_identity() {
+    etr_vkn_ncull_test_reset(2, 1);
+    memset(g_arena, 0, 2u << 20);
+    uint8_t *s0 = g_arena, *s1 = g_arena + (1u << 20), *vb = g_arena + (8u << 20);
+    float q[3 * 4] = {0}; memcpy(vb, q, sizeof q);
+    uint16_t *ib = (uint16_t *)(g_arena + (9u << 20)); for (int i = 0; i < 300; i++) ib[i] = (uint16_t)(i % 7);
+    uint32_t *ib32 = (uint32_t *)(g_arena + (10u << 20)); ib32[0] = 0; ib32[1] = 1; ib32[2] = 70000;
+    uint32_t w[5] = {0, 1, 40, 0, 0}; memcpy(s0 + 3 * 20, w, 20);
+    etr_vkn_ncull_in in{}; in.vs_key = 0x99; in.word = 3;   // the weapon's kind: no decompiled VS (identity)
+    in.s0 = {(uint64_t)(uintptr_t)s0, 16384 * 20}; in.s1 = {(uint64_t)(uintptr_t)s1, 1u << 20}; in.ib = (uint64_t)(uintptr_t)ib; in.isz = 2; in.count = 300;
+    in.nvn_fmt = 1; in.stride = 16; in.vb = {(uint64_t)(uintptr_t)vb, sizeof q};
+    const VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)0x5c0;
+    for (int round = 0; round < 2; round++) {   // 0: the kernel stores the lists; 1: it counts them but stores nothing (the lost-run failure)
+        etr_vkn_ncull_test_reset(2, 1); g_drop_store = round;   // (the context's first packet is the sampled one)
+        const uint64_t lp = etr_vkn_ncull_stat("v_list_pk"), lm = etr_vkn_ncull_stat("v_list");
+        memcpy(s0 + 3 * 20, w, 20); memset(s1, 0, 4096);
+        etr_vkn_ncull_note(6, cb, 1300 + (uint64_t)round * 2, &in);
+        if (g_after) g_after(cb, 6);
+        etr_vkn_ncull_note(6, cb, 1301 + (uint64_t)round * 2, &in);   // the same buffer begun again: its part is verified
+        CHECK(etr_vkn_ncull_stat("v_list_pk") > lp);
+        if (round == 0) CHECK_EQ(etr_vkn_ncull_stat("v_list"), lm); else CHECK(etr_vkn_ncull_stat("v_list") > lm);
+        if (g_after) g_after(cb, 6);
+    }
+    g_drop_store = 0;
+    CHECK(etr_vkn_ncull_stat("v_id") >= 1); CHECK_EQ(etr_vkn_ncull_stat("v_mis"), 0);
+    { etr_vkn_ncull_in wd = in; wd.ib = (uint64_t)(uintptr_t)ib32; wd.isz = 4; wd.count = 3; etr_vkn_ncull_note(6, cb, 1310, &wd); if (g_after) g_after(cb, 6); }
+    CHECK_EQ(etr_vkn_ncull_stat("wide"), 1);
+    printf("verify identity: identity packets list-checked (%llu), a lost run found, a u32 list past 16 bits counted: as expected\n", (unsigned long long)etr_vkn_ncull_stat("v_id"));
+    etr_vkn_ncull_test_reset(1, 1);
+}
 int main() {
     g_arena = (uint8_t *)aligned_alloc(4096, ARENA);
     g_dev.dev = (VkDevice)(uintptr_t)0x5; g_dev.phys = (VkPhysicalDevice)(uintptr_t)0x6; g_dev.props.apiVersion = VK_API_VERSION_1_1;
@@ -540,6 +664,7 @@ int main() {
     t_engine(0);
     t_paths();
     t_split();   // [3.15б fix 27.11]
+    t_ledger(); t_strip(); t_verify_identity();   // [cull3 28.11]
     t_kinds();
     t_engine(1);
     etr_vkn_ncull_census();
