@@ -83,6 +83,7 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
     static native void nativePadAxes(int device, float x, float y, float z, float rz, float lt, float rt, float hatX, float hatY);
     static native void nativePadRemoved(int device);
     static native boolean nativeLookDelta(float dxDp, float dyDp, float tiltSecPerDp);   // [DOOM] DoomPadView look -> the game's gyro aim channel (hle_hid.c); false = use the stick
+    static native void nativeReplayDone(boolean ok);   // [replay 28.11] TouchReplay finished -> DM_REPLAY_END_CMD (hle_eternal_ui.c)
     static native long nativeAnchor(int kind, int n);   // [replay 27.11] game anchors (jni_android.c / hle_eternal_ui.c console Printf hook) for TouchReplay
     // [map 27.11] the game's map screen (automap) is open: hle_eternal_ui.c dm_eternal_map_open; DoomPadView asks at every touch (MapHost) and then
     // plays touch look out on the right stick (rotate) and holds ZR / ZL on a two-finger spread / pinch (zoom in / out)
@@ -397,6 +398,7 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
             showStartError(resource == 0 ? getString(R.string.dmAndroidStartFailed, result) : getString(resource)); return;
         }
         started = true;
+        TouchReplay.onEnd = ok -> { try { nativeReplayDone(ok); } catch (Throwable t) { } };
         TouchReplay.begin(this, (name, n) -> {   // [replay 27.11] DM_TOUCH_REPLAY / DM_TOUCH_RECORD (frontend-common TouchReplay.java)
             for (int k = 0; k < TouchReplay.ANCHOR_NAMES.length; k++) if (TouchReplay.ANCHOR_NAMES[k].equals(name)) {
                 try { return nativeAnchor(k, n); } catch (UnsatisfiedLinkError e) { return -1; } }

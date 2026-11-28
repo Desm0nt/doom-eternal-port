@@ -48,6 +48,8 @@ final class TouchReplay {
 
     private static Activity act;
     private static Anchors anchors;
+    interface End { void on(boolean ok); }
+    static End onEnd;   // [replay 28.11] the port's end hook (true = played to the end): DM_REPLAY_END_CMD
     private static Handler ui;
     private static long startMs;
     private static TouchReplay play;      // the running replay, null when none / finished
@@ -274,5 +276,6 @@ final class TouchReplay {
         Log.i(TAG, String.format(Locale.ROOT, "[replay] %s: %d of %d events in %d frames (%d MotionEvents), %d phases, lag max %d ms mean %.1f ms",
             why == null ? "done" : "stopped (" + why + ")", ev, events.size(), frames, sends, Math.max(0, ph + 1), lagMax, sends > 0 ? (double) lagSum / sends : 0.0));
         play = null;
+        if (onEnd != null) try { onEnd.on(why == null); } catch (Throwable t) { Log.e(TAG, "[replay] end hook: " + t); }
     }
 }
