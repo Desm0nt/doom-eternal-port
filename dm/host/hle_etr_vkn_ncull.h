@@ -151,6 +151,11 @@ int etr_vkn_ncull_full_at(uint64_t ind);
 // position stream): the same list (address or content, 16 bits an index as the GS stores them) = the record is this surface's; else the
 // kernel's indices of ANOTHER surface are drawn with this surface's vertices (EQUAL fails: white). Census "ncull surfaces/10s [cull5]".
 void etr_vkn_ncull_surf(uint64_t ind, uint64_t ib, uint32_t count, int nvn_itype, const uint8_t *vb16, int nvb);
+// [cull6 28.11] DM_VK_NATIVE_CULL=2: the draw path (hle_etr_vkn_draw.c draw_body, every indirect draw of a kernel record; 1 in
+// DM_VK_NATIVE_CULL_EVERY of a context) notes the record's words as the CPU sees them now; right after the render pass that drew it the
+// GPU copies the record as it then is (vkn_rpass after-end hook), checked when the part is reused: a firstIndex that changed = the CPU
+// rewrote the record before the GPU drew it (the ring of two record buffers reused early). Census "ncull drawn records/10s [cull6]".
+void etr_vkn_ncull_shade_probe(int ctx, VkCommandBuffer cb, uint64_t serial, uint64_t ind);
 // pure: 1 = the pre-pass list (pib, pisz bytes an index) and the surface's list (sib, sisz) hold the same n indices modulo 2^16 (the GS
 // stores VertexIndex & 0xffff)
 int etr_vkn_ncull_same_list(const void *pib, uint32_t pisz, const void *sib, uint32_t sisz, uint32_t n);

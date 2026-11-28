@@ -751,10 +751,12 @@ static void t_surf() {
     CHECK_EQ(etr_vkn_ncull_stat("s_other"), 0); CHECK_EQ(etr_vkn_ncull_stat("s_vb_yes"), 2);
     etr_vkn_ncull_surf(rec(4), (uint64_t)(uintptr_t)ibA, 3, 1, (const uint8_t *)vro, 1);    // A draws B's record (the slot mix-up): caught
     CHECK_EQ(etr_vkn_ncull_stat("s_other"), 1); CHECK_EQ(etr_vkn_ncull_stat("s_vb_no"), 1);
-    etr_vkn_ncull_surf(rec(9), (uint64_t)(uintptr_t)ibA, 3, 1, (const uint8_t *)vr, 1);     // nobody fed slot 9
-    CHECK_EQ(etr_vkn_ncull_stat("s_nosrc"), 1);
-    g_frame = 6003; etr_vkn_ncull_surf(rec(3), (uint64_t)(uintptr_t)ibA, 3, 1, (const uint8_t *)vr, 1);   // fed three frames ago: not this frame's pair
-    CHECK_EQ(etr_vkn_ncull_stat("s_old"), 1); CHECK_EQ(etr_vkn_ncull_stat("s_chk"), 5);
+    etr_vkn_ncull_surf(rec(9), (uint64_t)(uintptr_t)ibA, 3, 1, (const uint8_t *)vr, 1);     // nobody fed slot 9 (pending: a feed may follow in its frame)
+    CHECK_EQ(etr_vkn_ncull_stat("s_nosrc"), 0);
+    g_frame = 6003; etr_vkn_ncull_surf(rec(3), (uint64_t)(uintptr_t)ibA, 3, 1, (const uint8_t *)vr, 1);   // fed three frames ago: not this frame's pair (pending)
+    CHECK_EQ(etr_vkn_ncull_stat("s_old"), 0); CHECK_EQ(etr_vkn_ncull_stat("s_chk"), 5);
+    g_frame = 6010; etr_vkn_ncull_ledger_flush();   // [cull6] their frames passed without a feed
+    CHECK_EQ(etr_vkn_ncull_stat("s_nosrc"), 1); CHECK_EQ(etr_vkn_ncull_stat("s_old"), 1);
     etr_vkn_ncull_surf((uint64_t)(uintptr_t)(g_arena + (12u << 20)), (uint64_t)(uintptr_t)ibA, 3, 1, (const uint8_t *)vr, 1);   // not a record of ours: not checked
     CHECK_EQ(etr_vkn_ncull_stat("s_chk"), 5);
     CHECK_EQ(etr_vkn_ncull_same_list(ibA, 2, ibA32, 4, 3), 1); CHECK_EQ(etr_vkn_ncull_same_list(ibA, 2, ibB, 2, 3), 0);
@@ -763,6 +765,83 @@ static void t_surf() {
     printf("surfaces: own list by address %llu / content %llu, another surface's list %llu, no packet %llu, other frame %llu: as expected\n",
            (unsigned long long)etr_vkn_ncull_stat("s_addr"), (unsigned long long)etr_vkn_ncull_stat("s_content"), (unsigned long long)etr_vkn_ncull_stat("s_other"),
            (unsigned long long)etr_vkn_ncull_stat("s_nosrc"), (unsigned long long)etr_vkn_ncull_stat("s_old"));
+}
+// [cull6 28.11] the phone (fast38b r9, CULL=2): "fed in another frame" for 90 % of the checked draws, the ledger clean. The engine's ring of
+// TWO record buffers (frame N: s0[N & 1], two pairs) and OPAQUE recorded on its own thread AHEAD of the pre-pass draw that feeds the record:
+// the slot's last feed at the read is frame N-2's. Here frames 7000.. alternate the pairs, and the shading read comes before the feed in
+// even frames (as PARREC / the parallel contexts record them), after it in odd ones: every read is paired with its own frame's feed
+// (s_later counts the reads checked at the feed), "another frame" stays 0; a wrong surface read before its feed is still caught; a read no
+// feed of its frame meets is "another frame". Then the GPU probe: the record as the GPU left it after the shading pass against the CPU's
+// words at the draw - a CPU rewrite of the ring buffer between the draw and the GPU (the suspected white) is CHANGED.
+static void t_cull6() {
+    etr_vkn_ncull_test_reset(2, 1); etr_vkn_ncull_test_every(1);
+    memset(g_arena, 0, 3u << 20);
+    uint8_t *s0a = g_arena, *s0b = g_arena + (512u << 10), *s1 = g_arena + (1u << 20), *vb = g_arena + (8u << 20);
+    float q[6 * 4] = {0, 0, 5, 1, 1, 0, 5, 1, 0, 1, 5, 1, 2, 2, 5, 1, 3, 2, 5, 1, 2, 3, 5, 1}; memcpy(vb, q, sizeof q);
+    uint16_t *ibA = (uint16_t *)(g_arena + (9u << 20)), *ibB = ibA + 64; ibA[0] = 0; ibA[1] = 1; ibA[2] = 2; ibB[0] = 3; ibB[1] = 4; ibB[2] = 5;
+    auto setrec = [&](uint8_t *s0, int slot, uint32_t first) { uint32_t w[5] = {0, 1, first, 0, 0}; memcpy(s0 + (size_t)slot * 20, w, 20); };
+    etr_vkn_ncull_in in{}; in.vs_key = 0x77; in.s1 = {(uint64_t)(uintptr_t)s1, 1u << 20}; in.isz = 2; in.count = 3;
+    in.nvn_fmt = 1; in.stride = 16; in.vb = {(uint64_t)(uintptr_t)vb, sizeof q};
+    const uint64_t vr[2] = {(uint64_t)(uintptr_t)vb, sizeof q};
+    const VkCommandBuffer cbp[2] = {(VkCommandBuffer)(uintptr_t)0x6a0, (VkCommandBuffer)(uintptr_t)0x6b0};
+    uint64_t ser = 1500;
+    auto feed = [&](int f, int slot, uint16_t *ib) {   // the pre-pass draw of frame f (its own recording of context 4)
+        uint8_t *s0 = f & 1 ? s0b : s0a; setrec(s0, slot, (uint32_t)(16 * slot + (f & 3)));
+        in.s0 = {(uint64_t)(uintptr_t)s0, 16384 * 20}; in.word = (uint32_t)slot | 0x4000; in.ib = (uint64_t)(uintptr_t)ib;
+        etr_vkn_ncull_note(4, cbp[f & 1], ser, &in);
+    };
+    auto read = [&](int f, int slot, uint16_t *ib) { uint8_t *s0 = f & 1 ? s0b : s0a; etr_vkn_ncull_surf((uint64_t)(uintptr_t)(s0 + (size_t)slot * 20), (uint64_t)(uintptr_t)ib, 3, 1, (const uint8_t *)vr, 1); };
+    for (int f = 0; f < 2; f++) { g_frame = 6990 + (uint64_t)f; ser++; feed(f, 3, ibA); feed(f, 4, ibB); if (g_after) g_after(cbp[f & 1], 4); }   // (both pairs known)
+    const uint64_t c0 = etr_vkn_ncull_stat("s_chk");
+    for (int f = 2; f < 10; f++) {
+        g_frame = 6998 + (uint64_t)f; ser++;
+        if (!(f & 1)) { read(f, 3, ibA); read(f, 4, ibB); }   // OPAQUE's thread ahead: read, then the feed
+        feed(f, 3, ibA); feed(f, 4, ibB);
+        if (f & 1) { read(f, 3, ibA); read(f, 4, ibB); }
+        if (g_after) g_after(cbp[f & 1], 4);
+    }
+    etr_vkn_ncull_ledger_flush();
+    CHECK_EQ(etr_vkn_ncull_stat("s_chk") - c0, 16); CHECK_EQ(etr_vkn_ncull_stat("s_old"), 0); CHECK_EQ(etr_vkn_ncull_stat("s_nosrc"), 0);
+    CHECK_EQ(etr_vkn_ncull_stat("s_later"), 8); CHECK_EQ(etr_vkn_ncull_stat("s_addr"), 16); CHECK_EQ(etr_vkn_ncull_stat("s_other"), 0);
+    CHECK_EQ(etr_vkn_ncull_stat("s_vb_yes"), 16); CHECK_EQ(etr_vkn_ncull_stat("s_vb_no"), 0);
+    // a surface drawing B's record, recorded before B's feed: caught at the feed
+    g_frame = 7010; ser++; read(12, 4, ibA); feed(12, 4, ibB); if (g_after) g_after(cbp[0], 4);
+    CHECK_EQ(etr_vkn_ncull_stat("s_other"), 1); CHECK_EQ(etr_vkn_ncull_stat("s_later"), 9);
+    // a read no feed of its frame meets (slot 3 of s0a is next fed two frames later): another frame
+    g_frame = 7011; ser++; read(12, 3, ibA);
+    g_frame = 7013; ser++; feed(14, 3, ibA); if (g_after) g_after(cbp[0], 4);
+    CHECK_EQ(etr_vkn_ncull_stat("s_old"), 1);
+    g_frame = 7014; read(14, 5, ibA);   // slot 5: never fed, aged out by the flush
+    g_frame = 7020; etr_vkn_ncull_ledger_flush();
+    CHECK_EQ(etr_vkn_ncull_stat("s_nosrc"), 1); CHECK_EQ(etr_vkn_ncull_stat("s_old"), 1);
+    printf("cull6 pairing: reads recorded before their feed %llu (checked at the feed), own list %llu, another surface %llu, another frame %llu, no feed %llu: as expected\n",
+           (unsigned long long)etr_vkn_ncull_stat("s_later"), (unsigned long long)etr_vkn_ncull_stat("s_addr"), (unsigned long long)etr_vkn_ncull_stat("s_other"),
+           (unsigned long long)etr_vkn_ncull_stat("s_old"), (unsigned long long)etr_vkn_ncull_stat("s_nosrc"));
+    // the GPU probe (context 6 = the shading recorder): the record s0a slot 3 as the GPU left it after the pass
+    const VkCommandBuffer cbs = (VkCommandBuffer)(uintptr_t)0x6c0; const uint64_t r3 = (uint64_t)(uintptr_t)(s0a + 3 * 20);
+    g_frame = 7030; ser++; feed(16, 3, ibA); if (g_after) g_after(cbp[0], 4);
+    uint32_t w[5]; memcpy(w, s0a + 3 * 20, 20); CHECK_EQ(w[0], 3);   // the kernel kept the triangle
+    etr_vkn_ncull_shade_probe(6, cbs, 2000, r3); if (g_after) g_after(cbs, 6);            // drawn, copied: unchanged
+    etr_vkn_ncull_shade_probe(6, cbs, 2001, r3);                                          // the buffer begun again: the first is checked
+    CHECK_EQ(etr_vkn_ncull_stat("p_same"), 1); CHECK_EQ(etr_vkn_ncull_stat("p_changed"), 0);
+    setrec(s0a, 3, 99);   // the CPU's next use of the ring buffer rewrites the record before the GPU drew it
+    if (g_after) g_after(cbs, 6);
+    etr_vkn_ncull_shade_probe(6, cbs, 2002, r3);
+    CHECK_EQ(etr_vkn_ncull_stat("p_changed"), 1); CHECK_EQ(etr_vkn_ncull_stat("p_zero_ch"), 1);
+    CHECK_EQ(etr_vkn_ncull_stat("p_cpu_nz"), 2);   // (the mock's kernel ran before the draws 2000 / 2001 were recorded: its count 3 is seen on the CPU)
+    etr_vkn_ncull_shade_probe(6, cbs, 2003, r3);   // the previous recording's pass never ended here: not copied (counted)
+    CHECK_EQ(etr_vkn_ncull_stat("p_nopass"), 1);
+    if (g_after) g_after(cbs, 6);
+    { uint32_t k[5] = {6, 1, 99, 0, 0}; memcpy(s0a + 3 * 20, k, 20); }   // a count on the CPU at the draw: an earlier GPU use after the reset
+    etr_vkn_ncull_shade_probe(6, cbs, 2004, r3); if (g_after) g_after(cbs, 6);
+    CHECK_EQ(etr_vkn_ncull_stat("p_cpu_nz"), 3);
+    etr_vkn_ncull_shade_probe(6, cbs, 2005, r3);
+    CHECK_EQ(etr_vkn_ncull_stat("p_seen"), 6); CHECK_EQ(etr_vkn_ncull_stat("p_same"), 3); CHECK_EQ(etr_vkn_ncull_stat("p_undone"), 0);
+    if (g_after) g_after(cbs, 6);
+    etr_vkn_ncull_census();
+    etr_vkn_ncull_test_every(16); etr_vkn_ncull_ledger_flush();
+    printf("cull6 probe: the record after the shading pass as at the draw %llu, CHANGED by a CPU rewrite %llu, no pass end %llu: as expected\n",
+           (unsigned long long)etr_vkn_ncull_stat("p_same"), (unsigned long long)etr_vkn_ncull_stat("p_changed"), (unsigned long long)etr_vkn_ncull_stat("p_nopass"));
 }
 int main() {
     g_arena = (uint8_t *)aligned_alloc(4096, ARENA);
@@ -779,6 +858,7 @@ int main() {
     t_ledger(); t_strip(); t_verify_identity();   // [cull3 28.11]
     t_safety();   // [cull4 28.11]
     t_surf();     // [cull5 28.11]
+    t_cull6();    // [cull6 28.11]
     t_kinds();
     t_engine(1);
     etr_vkn_ncull_census();

@@ -234,7 +234,10 @@ typedef struct {   // a sampled packet of mode 2: its inputs as the CPU saw them
     // piece, s1's BASE piece + firstIndex), copied by the GPU right after the kernel; verify looks for every triangle the kernel kept there
     VkBuffer rbuf, sbuf; uint64_t roff, soff, savail; uint32_t first, pki, lhalves; const uint32_t *lrec; const uint16_t *lwin;
 } vpk;
-typedef struct { VkCommandBuffer cb; uint64_t last_frame; chunk ch[NCH]; int nch; vpk *v; uint32_t nv, cap_v; } part;
+// [cull6 28.11] CULL=2: a sampled shading draw of a kernel record - the record's words as the CPU saw them at the draw, and (snap) the
+// 20 bytes as the GPU left them after the shading pass (copied right after its render pass ends; checked when the part is reused)
+typedef struct { uint64_t ind; uint32_t fi, cnt; VkBuffer rb; uint64_t ro; const uint32_t *snap; } sprb;
+typedef struct { VkCommandBuffer cb; uint64_t last_frame; chunk ch[NCH]; int nch; vpk *v; uint32_t nv, cap_v; sprb *pr; uint32_t npr, cap_pr; } part;
 typedef struct {
     VkCommandBuffer cb; uint64_t serial; int pi;   // the open recording, its part
     part p[NPART]; int np;
@@ -249,6 +252,7 @@ typedef struct {
     uint64_t shc_s0, shc_s1;                       // [3.15б finish] the record / list ranges told to the shadow cache this recording
     uint64_t s1_addr, s1_size, s1_dev, s1_len;     // [3.15б fix 27.11] s1 from its BASE (what the shading draw binds): device address, contiguous bytes
     struct { uint64_t rec, serial; } *rs;          // [3.15б fix 27.11] the records this recording's packets fed (open addressing, stamped by serial)
+    sprb *q; uint32_t nq, cap_q; uint64_t ptick;   // [cull6 28.11] this recording's sampled shading draws not copied yet (the pass is open)
 } nctx;
 static nctx g_c[CTXN];
 
@@ -393,6 +397,8 @@ int etr_vkn_ncull_writer(void) {
 
 // ---- parts: the chunks of one command buffer of the context's ring
 static void verify_part(part *pt);
+static _Atomic uint64_t c_p_seen, c_p_copied, c_p_same, c_p_changed, c_p_zero, c_p_zero_ch, c_p_odd, c_p_undone, c_p_nopass, c_p_nopiece, c_p_cpu_nz;   // [cull6 28.11]
+static _Atomic uint32_t g_p_told;
 static void part_reset(part *pt) { for (int k = 0; k < pt->nch; k++) pt->ch[k].used = 0; verify_part(pt); }
 static void new_recording(nctx *c, VkCommandBuffer cb, uint64_t serial) {
     if (c->npk) {   // (never expected: every pass end dispatches; a batch of a recording that ended without one is lost)
@@ -400,6 +406,7 @@ static void new_recording(nctx *c, VkCommandBuffer cb, uint64_t serial) {
         if (!atomic_exchange_explicit(&c_lost_told[ETR_NC_L_ROOM], 1, RLX)) LOG(RED "[vkn] ncull [3.15б]: %u packets of a recording that ended without a dispatch: LOST (counted)", c->npk);
         for (uint32_t i = 0; i < c->nv; i++) { free(c->v[i].ix); free(c->v[i].vi); free(c->v[i].pos); free(c->v[i].k); }
     }
+    if (c->nq) { atomic_fetch_add_explicit(&c_p_nopass, c->nq, RLX); c->nq = 0; }   // [cull6] sampled draws of a recording whose pass never ended here
     c->cb = cb; c->serial = serial; c->npk = c->nwg = c->nk = 0; c->nic = 0; c->nicref = 0; c->nv = 0;
     memset(c->pc, 0, sizeof c->pc); c->pc_next = 0; c->shc_s0 = c->shc_s1 = 0; c->s1_addr = c->s1_size = c->s1_dev = c->s1_len = 0;
     const uint64_t fr = vkn_frame ? vkn_frame() : 0;
@@ -643,11 +650,52 @@ void etr_vkn_ncull_ind_read(uint64_t ib, uint32_t isz, uint64_t ind) {
     atomic_fetch_add_explicit(&c_l_other, 1, RLX);
 }
 // ---- [cull5 28.11] CULL=2: which pre-pass packet fed each record (per registered pair < LREG, per slot), against the surface that draws it
-typedef struct { _Atomic uint64_t fid; uint64_t ib, vb, vbn; uint32_t count, isz; } srcrec;
+// [cull6 28.11] The phone (fast38b r9): 90 % of the checked shading draws found their record "fed in another frame" while the ledger had
+// every read written in its own frame. Cause (the check's, not the picture's): the engine keeps TWO record buffers (0x7882650, the number in
+// 0x7882660: frame N uses s0[N & 1] - two registered pairs) and records the pre-pass (context 5) and OPAQUE (7) on different threads at once;
+// at CULL=2 a note costs ~2 us (8 ms a frame), so OPAQUE's draws are mostly RECORDED before the pre-pass draw that feeds the same record -
+// the slot's last feed then is frame N-2's (the other buffer had N-1). On the GPU both are in one vkQueueSubmit, 5 before 7: the kernel runs
+// first, the record is this frame's. The check now pairs a read recorded before its feed with the feed that follows it in the same frame
+// (resolved at that note), a read after its feed as before; only a read no feed of its own frame meets is "fed in another frame".
+typedef struct {
+    uint64_t fid, ib, vb, vbn; uint32_t count, isz;                          // the last feed (frame, its list, its position stream)
+    uint64_t rfid, rib, rvb[8]; uint32_t rcount, rssz, rnvb;                 // [cull6] a read recorded before its frame's feed (pending; rfid 0 = none)
+} srcrec;
 static srcrec *g_src;   // LREG x 16384, made at the first CULL=2 note
-static _Atomic uint64_t c_s_chk, c_s_addr, c_s_content, c_s_other, c_s_vb_yes, c_s_vb_no, c_s_nosrc, c_s_old, c_s_unread, c_s_tick;
+static pthread_mutex_t g_src_mu[64];   // (striped by slot: the note's and the shading's threads)
+static _Atomic int g_src_mu_ok;
+static _Atomic uint64_t c_s_chk, c_s_addr, c_s_content, c_s_other, c_s_vb_yes, c_s_vb_no, c_s_nosrc, c_s_old, c_s_unread, c_s_tick, c_s_later, c_s_twice;
 static _Atomic uint32_t g_s_told;
 int etr_vkn_pool_known(const void *cpu, uint64_t n) __attribute__((weak));
+static pthread_mutex_t *src_mu(uint32_t slot) {
+    if (!atomic_load_explicit(&g_src_mu_ok, memory_order_acquire)) {
+        pthread_mutex_lock(&g_reg_mu);
+        if (!atomic_load_explicit(&g_src_mu_ok, RLX)) { for (int i = 0; i < 64; i++) pthread_mutex_init(&g_src_mu[i], NULL); atomic_store_explicit(&g_src_mu_ok, 1, memory_order_release); }
+        pthread_mutex_unlock(&g_reg_mu);
+    }
+    return &g_src_mu[slot & 63];
+}
+// the surface (its list ib / count / NVN index size ssz, its vertex ranges vb: nvb x {address, bytes}) against the feed of its record
+static void src_cmp(const srcrec *s, uint32_t slot, uint64_t s0, uint64_t ib, uint32_t count, uint32_t ssz, const uint64_t *vb, int nvb) {
+    int same = 0, how = 0;
+    if (s->ib == ib && s->count == count) { same = 1; how = 1; }
+    else if (s->count == count && count && ib && s->ib && s->isz &&
+             (!etr_vkn_pool_known || (etr_vkn_pool_known((const void *)(uintptr_t)ib, (uint64_t)count * ssz) && etr_vkn_pool_known((const void *)(uintptr_t)s->ib, (uint64_t)count * s->isz)))) {
+        same = etr_vkn_ncull_same_list((const void *)(uintptr_t)s->ib, s->isz, (const void *)(uintptr_t)ib, ssz, count < (3u << 16) ? count : (3u << 16));
+        how = 2;
+    } else if (s->count == count && count) { atomic_fetch_add_explicit(&c_s_unread, 1, RLX); how = 3; }
+    if (same) atomic_fetch_add_explicit(how == 1 ? &c_s_addr : &c_s_content, 1, RLX);
+    else if (how != 3) {
+        atomic_fetch_add_explicit(&c_s_other, 1, RLX);
+        if (atomic_fetch_add_explicit(&g_s_told, 1, RLX) < 6)
+            LOG(RED "[vkn] ncull surfaces [cull5]: record slot %u of s0 %#llx is drawn by a surface whose own list is %#llx (%u indices, %u bytes each), but the "
+                "pre-pass packet that fed it read %#llx (%u indices, %u bytes each): the kernel's indices of ANOTHER surface are drawn with this surface's vertices",
+                slot, (unsigned long long)s0, (unsigned long long)ib, count, ssz, (unsigned long long)s->ib, s->count, s->isz);
+    }
+    int vb_in = 0;
+    for (int k = 0; k < nvb; k++) { const uint64_t a = vb[2 * k], n = vb[2 * k + 1]; if (s->vb >= a && s->vb < a + (n ? n : 1)) { vb_in = 1; break; } }
+    atomic_fetch_add_explicit(vb_in ? &c_s_vb_yes : &c_s_vb_no, 1, RLX);
+}
 static void src_note(const etr_vkn_ncull_in *in, uint32_t slot) {
     if (g_mode != 2 || slot >= 16384) return;
     const int reg = reg_find(in->s0.addr, in->s0.size, in->s1.addr, in->s1.size);
@@ -658,9 +706,27 @@ static void src_note(const etr_vkn_ncull_in *in, uint32_t slot) {
         pthread_mutex_unlock(&g_reg_mu);
         if (!g_src) return;
     }
+    pthread_mutex_t *mu = src_mu(slot);
+    pthread_mutex_lock(mu);
     srcrec *s = &g_src[(size_t)reg * 16384 + slot];
-    s->ib = in->ib; s->isz = in->isz; s->count = in->count; s->vb = in->vb.addr; s->vbn = in->vb.size;
-    atomic_store_explicit(&s->fid, led_now(), memory_order_release);
+    const uint64_t now = led_now();
+    s->ib = in->ib; s->isz = in->isz; s->count = in->count; s->vb = in->vb.addr; s->vbn = in->vb.size; s->fid = now;
+    if (s->rfid) {   // [cull6] a read recorded before this feed: its own frame's (this or the previous present) is checked now, an older one was fed elsewhere
+        if (s->rfid == now || s->rfid + 1 == now) { atomic_fetch_add_explicit(&c_s_later, 1, RLX); src_cmp(s, slot, in->s0.addr, s->rib, s->rcount, s->rssz, s->rvb, (int)s->rnvb); }
+        else atomic_fetch_add_explicit(&c_s_old, 1, RLX);
+        s->rfid = 0;
+    }
+    pthread_mutex_unlock(mu);
+}
+static void src_age(void) {   // [cull6] pending reads whose frame passed without a feed: fed in another frame (census / host tests)
+    if (!g_src) return;
+    const uint64_t now = led_now();
+    for (uint32_t slot = 0; slot < 16384; slot++) {
+        pthread_mutex_t *mu = src_mu(slot);
+        pthread_mutex_lock(mu);
+        for (int reg = 0; reg < LREG; reg++) { srcrec *s = &g_src[(size_t)reg * 16384 + slot]; if (s->rfid && s->rfid + 1 < now) { atomic_fetch_add_explicit(s->fid ? &c_s_old : &c_s_nosrc, 1, RLX); s->rfid = 0; } }
+        pthread_mutex_unlock(mu);
+    }
 }
 int etr_vkn_ncull_same_list(const void *pib, uint32_t pisz, const void *sib, uint32_t sisz, uint32_t n) {
     const uint8_t *p = (const uint8_t *)pib, *q = (const uint8_t *)sib;
@@ -680,34 +746,23 @@ void etr_vkn_ncull_surf(uint64_t ind, uint64_t ib, uint32_t count, int nvn_itype
     if (reg >= LREG || (ind - s0) % 20) return;
     atomic_fetch_add_explicit(&c_s_chk, 1, RLX);
     const uint32_t slot = (uint32_t)((ind - s0) / 20);
-    const srcrec *s = g_src && slot < 16384 ? &g_src[(size_t)reg * 16384 + slot] : NULL;
-    const uint64_t fid = s ? atomic_load_explicit(&s->fid, memory_order_acquire) : 0, now = led_now();
-    if (!fid) { atomic_fetch_add_explicit(&c_s_nosrc, 1, RLX); return; }
-    if (fid + 1 < now || fid > now) { atomic_fetch_add_explicit(&c_s_old, 1, RLX); return; }   // (a packet of another frame: not this one's pair)
+    if (!g_src || slot >= 16384) { atomic_fetch_add_explicit(&c_s_nosrc, 1, RLX); return; }
     const uint32_t ssz = nvn_itype == 2 ? 4u : nvn_itype == 0 ? 1u : 2u;
-    int same = 0, how = 0;
-    if (s->ib == ib && s->count == count) { same = 1; how = 1; }
-    else if (s->count == count && count && ib && s->ib && s->isz &&
-             (!etr_vkn_pool_known || (etr_vkn_pool_known((const void *)(uintptr_t)ib, (uint64_t)count * ssz) && etr_vkn_pool_known((const void *)(uintptr_t)s->ib, (uint64_t)count * s->isz)))) {
-        same = etr_vkn_ncull_same_list((const void *)(uintptr_t)s->ib, s->isz, (const void *)(uintptr_t)ib, ssz, count < (3u << 16) ? count : (3u << 16));
-        how = 2;
-    } else if (s->count == count && count) { atomic_fetch_add_explicit(&c_s_unread, 1, RLX); how = 3; }
-    if (same) atomic_fetch_add_explicit(how == 1 ? &c_s_addr : &c_s_content, 1, RLX);
-    else if (how != 3) {
-        atomic_fetch_add_explicit(&c_s_other, 1, RLX);
-        if (atomic_fetch_add_explicit(&g_s_told, 1, RLX) < 6)
-            LOG(RED "[vkn] ncull surfaces [cull5]: record slot %u of s0 %#llx is drawn by a surface whose own list is %#llx (%u indices, %u bytes each), but the "
-                "pre-pass packet that fed it read %#llx (%u indices, %u bytes each): the kernel's indices of ANOTHER surface are drawn with this surface's vertices",
-                slot, (unsigned long long)s0, (unsigned long long)ib, count, ssz, (unsigned long long)s->ib, s->count, s->isz);
+    uint64_t vb[8] = {0}; const int nv = nvb < 0 || !vb16 ? 0 : nvb > 4 ? 4 : nvb;
+    for (int k = 0; k < nv; k++) { memcpy(&vb[2 * k], vb16 + 16 * k, 8); memcpy(&vb[2 * k + 1], vb16 + 16 * k + 8, 8); }
+    pthread_mutex_t *mu = src_mu(slot);
+    pthread_mutex_lock(mu);
+    srcrec *s = &g_src[(size_t)reg * 16384 + slot];
+    const uint64_t fid = s->fid, now = led_now();
+    if (fid && (fid == now || fid + 1 == now)) src_cmp(s, slot, s0, ib, count, ssz, vb, nv);   // fed before this read, in its frame
+    else {   // [cull6] not fed yet this frame (OPAQUE recorded ahead of the pre-pass): the feed that follows is its own, checked at that note
+        if (s->rfid) atomic_fetch_add_explicit(s->rfid + 1 >= now ? &c_s_twice : fid ? &c_s_old : &c_s_nosrc, 1, RLX);   // (an earlier read still pending)
+        s->rfid = now; s->rib = ib; s->rcount = count; s->rssz = ssz; s->rnvb = (uint32_t)nv; memcpy(s->rvb, vb, sizeof vb);
     }
-    int vb_in = 0;
-    for (int k = 0; k < nvb && vb16; k++) {
-        uint64_t a, n; memcpy(&a, vb16 + 16 * k, 8); memcpy(&n, vb16 + 16 * k + 8, 8);
-        if (s->vb >= a && s->vb < a + (n ? n : 1)) { vb_in = 1; break; }
-    }
-    atomic_fetch_add_explicit(vb_in ? &c_s_vb_yes : &c_s_vb_no, 1, RLX);
+    pthread_mutex_unlock(mu);
 }
 void etr_vkn_ncull_ledger_flush(void) {   // host tests: every logged frame checked now
+    if (g_mode == 2) src_age();   // [cull6]
     pthread_mutex_lock(&g_led_mu);
     uint64_t f[LF]; for (int i = 0; i < LF; i++) f[i] = atomic_load_explicit(&g_led[i].fid, RLX);
     for (int k = 0; k < LF; k++) {   // oldest first (the skew test looks at the neighbours)
@@ -999,12 +1054,64 @@ void etr_vkn_ncull_flush(int ctx, VkCommandBuffer cb, int why) {
     pt->last_frame = vkn_frame ? vkn_frame() : 0;
     atomic_fetch_add_explicit(&c_flush_ns, nc_now() - t0, RLX);
 }
+// [cull6 28.11] CULL=2: the records the shading pass drew, as the GPU left them - copied right after the pass that drew them (outside it)
+static void probe_copies(nctx *c, VkCommandBuffer cb) {
+    if (c->cb != cb) { atomic_fetch_add_explicit(&c_p_nopass, c->nq, RLX); c->nq = 0; return; }
+    part *pt = &c->p[c->pi];
+    if (grow((void **)&pt->pr, &pt->cap_pr, pt->npr + c->nq, sizeof(sprb))) { atomic_fetch_add_explicit(&c_p_nopass, c->nq, RLX); c->nq = 0; return; }
+    // the kernel's stores (an earlier context of the submit, or this one) and the draws' indirect reads -> the copies
+    barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    for (uint32_t i = 0; i < c->nq; i++) {
+        sprb *q = &c->q[i]; uint8_t *cpu; uint64_t dev;
+        if (part_alloc(pt, 32, &cpu, &dev)) { atomic_fetch_add_explicit(&c_p_nopass, 1, RLX); continue; }
+        memset(cpu, 0xff, 32);   // (a copy the GPU has not made yet reads as all ones: "not done", never a false change)
+        const VkBufferCopy r = {q->ro, t_pa_off, 20};
+        vkCmdCopyBuffer(cb, q->rb, t_pa_buf, 1, &r);
+        q->snap = (const uint32_t *)cpu; pt->pr[pt->npr++] = *q;
+        atomic_fetch_add_explicit(&c_p_copied, 1, RLX);
+    }
+    barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+    c->nq = 0;
+}
+void etr_vkn_ncull_shade_probe(int ctx, VkCommandBuffer cb, uint64_t serial, uint64_t ind) {
+    if (g_mode != 2 || g_writer <= 0 || !ind || !cb || ctx < 0 || ctx >= CTXN) return;
+    const int reg = reg_of(ind);
+    if (reg < 0 || (ind - atomic_load_explicit(&g_reg[reg].s0, memory_order_acquire)) % 20) return;
+    nctx *c = &g_c[ctx];
+    if (c->cb != cb || c->serial != serial) new_recording(c, cb, serial);
+    if (c->ptick++ % (uint64_t)(g_every > 0 ? g_every : 1)) return;
+    VkBuffer b = VK_NULL_HANDLE; uint64_t o = 0, l = 0;
+    if (!etr_vkn_pool_piece || etr_vkn_pool_piece((const void *)(uintptr_t)ind, 20, &b, &o, &l) < 0 || l < 20) { atomic_fetch_add_explicit(&c_p_nopiece, 1, RLX); return; }
+    if (grow((void **)&c->q, &c->cap_q, c->nq + 1, sizeof(sprb))) return;
+    sprb *q = &c->q[c->nq++]; memset(q, 0, sizeof *q);
+    q->ind = ind; memcpy(&q->cnt, (const void *)(uintptr_t)ind, 4); memcpy(&q->fi, (const void *)(uintptr_t)(ind + 8), 4); q->rb = b; q->ro = o;
+    atomic_fetch_add_explicit(&c_p_seen, 1, RLX);
+    if (q->cnt) atomic_fetch_add_explicit(&c_p_cpu_nz, 1, RLX);   // (this frame's kernel has not run yet: a count here is an earlier GPU use's, written after the CPU's reset)
+}
+static void probe_check(part *pt) {   // (the part's GPU work is done)
+    for (uint32_t i = 0; i < pt->npr; i++) {
+        const sprb *q = &pt->pr[i]; const uint32_t *w = q->snap;
+        if (!w) continue;
+        if (w[0] == 0xffffffffu && w[2] == 0xffffffffu) { atomic_fetch_add_explicit(&c_p_undone, 1, RLX); continue; }
+        const int ch = w[2] != q->fi;
+        atomic_fetch_add_explicit(ch ? &c_p_changed : &c_p_same, 1, RLX);
+        if (!w[0]) atomic_fetch_add_explicit(ch ? &c_p_zero_ch : &c_p_zero, 1, RLX);
+        if (w[1] != 1) atomic_fetch_add_explicit(&c_p_odd, 1, RLX);
+        if (ch && atomic_fetch_add_explicit(&g_p_told, 1, RLX) < 6)
+            LOG(RED "[vkn] ncull drawn records [cull6]: record %#llx: firstIndex %u when the shading draw was recorded, but the GPU left {%u, %u, %u} after the shading pass - "
+                "the CPU rewrote the record (the engine's ring of two record buffers reused) before the GPU drew it: the draw reads another frame's record",
+                (unsigned long long)q->ind, q->fi, w[0], w[1], w[2]);
+    }
+    pt->npr = 0;
+}
 static void hook_after(VkCommandBuffer cb, uint32_t ctx) {   // vkn_rpass: right after vkCmdEndRenderPass of this context
     if (ctx < CTXN && g_c[ctx].npk) etr_vkn_ncull_flush((int)ctx, cb, ETR_NC_W_PASS);
+    if (ctx < CTXN && g_c[ctx].nq) probe_copies(&g_c[ctx], cb);   // [cull6 28.11]
 }
 
 // ---- mode 2: the sampled packets of a part whose GPU work is done
 static void verify_part(part *pt) {
+    probe_check(pt);   // [cull6 28.11]
     for (uint32_t i = 0; i < pt->nv; i++) {
         vpk *v = &pt->v[i];
         if (v->bits) {
@@ -1161,6 +1268,7 @@ void etr_vkn_ncull_census(void) {
                 ds[2] / f, ds[3] / f);
     }
     if (g_mode == 2) {
+        src_age();   // [cull6] pending reads whose frame passed: fed in another frame
         const uint64_t mis = atomic_load(&c_v_mis), cov = atomic_load(&c_v_cover), fru = atomic_load(&c_v_frust);
         const uint64_t lmis = atomic_load(&c_v_list);
         LOG("%s[vkn] ncull verify/10s [3.15б]: since start packets %llu (%llu triangles, 1 in %d), kernel vs reference %llu differing (+ %llu on a threshold), culled as small but "
@@ -1175,6 +1283,15 @@ void etr_vkn_ncull_census(void) {
             "the pre-pass position stream among the surface's vertex ranges: yes %llu, NO %llu", so ? RED : "", (unsigned long long)atomic_load(&c_s_chk), g_every,
             (unsigned long long)atomic_load(&c_s_addr), (unsigned long long)atomic_load(&c_s_content), (unsigned long long)so, (unsigned long long)atomic_load(&c_s_unread),
             (unsigned long long)atomic_load(&c_s_nosrc), (unsigned long long)atomic_load(&c_s_old), (unsigned long long)atomic_load(&c_s_vb_yes), (unsigned long long)sv);
+        LOG("[vkn] ncull surfaces/10s [cull6]: of the checked draws recorded BEFORE the pre-pass draw that fed their record (OPAQUE's thread ahead; checked at that note) %llu, "
+            "a record read twice before its feed %llu", (unsigned long long)atomic_load(&c_s_later), (unsigned long long)atomic_load(&c_s_twice));
+        const uint64_t pc = atomic_load(&c_p_changed), pz = atomic_load(&c_p_zero_ch), pn = atomic_load(&c_p_cpu_nz);
+        LOG("%s[vkn] ncull drawn records/10s [cull6]: since start the records sampled shading draws read (1 in %d): seen %llu, copied after their pass %llu (no pass end %llu, "
+            "no pool piece %llu); as the GPU left them: firstIndex as at the draw %llu, CHANGED %llu (the CPU rewrote the record before the GPU drew it), count 0 %llu (of the "
+            "changed %llu), instanceCount not 1 %llu, copy not done at the check %llu; a count on the CPU at the draw (an earlier GPU use after the CPU's reset) %llu",
+            pc || pn ? RED : "", g_every, (unsigned long long)atomic_load(&c_p_seen), (unsigned long long)atomic_load(&c_p_copied), (unsigned long long)atomic_load(&c_p_nopass),
+            (unsigned long long)atomic_load(&c_p_nopiece), (unsigned long long)atomic_load(&c_p_same), (unsigned long long)pc, (unsigned long long)atomic_load(&c_p_zero),
+            (unsigned long long)pz, (unsigned long long)atomic_load(&c_p_odd), (unsigned long long)atomic_load(&c_p_undone), (unsigned long long)pn);
     }
 }
 uint64_t etr_vkn_ncull_stat(const char *nm) {
@@ -1190,7 +1307,10 @@ uint64_t etr_vkn_ncull_stat(const char *nm) {
         {"rec_bi", &c_rec_bi}, {"ctx_out", &c_ctx_out}, {"wide", &c_wide}, {"v_id", &c_v_id},   // [cull3 28.11]
         {"site", &c_site}, {"full_draws", &c_full_draws}, {"full_at", &c_full_at}, {"l_unfed", &c_l_unfed}, {"l_gapf", &c_l_gapf},   // [cull4 28.11]
         {"s_chk", &c_s_chk}, {"s_addr", &c_s_addr}, {"s_content", &c_s_content}, {"s_other", &c_s_other}, {"s_vb_yes", &c_s_vb_yes}, {"s_vb_no", &c_s_vb_no},
-        {"s_nosrc", &c_s_nosrc}, {"s_old", &c_s_old}, {"s_unread", &c_s_unread}};   // [cull5 28.11]
+        {"s_nosrc", &c_s_nosrc}, {"s_old", &c_s_old}, {"s_unread", &c_s_unread},   // [cull5 28.11]
+        {"s_later", &c_s_later}, {"s_twice", &c_s_twice}, {"p_seen", &c_p_seen}, {"p_copied", &c_p_copied}, {"p_same", &c_p_same}, {"p_changed", &c_p_changed},
+        {"p_zero", &c_p_zero}, {"p_zero_ch", &c_p_zero_ch}, {"p_odd", &c_p_odd}, {"p_undone", &c_p_undone}, {"p_nopass", &c_p_nopass}, {"p_nopiece", &c_p_nopiece},
+        {"p_cpu_nz", &c_p_cpu_nz}};   // [cull6 28.11]
     if (!strcmp(nm, "full")) return (uint64_t)atomic_load(&g_full);
     for (unsigned i = 0; i < sizeof t / sizeof *t; i++) if (!strcmp(t[i].n, nm)) return atomic_load(t[i].c);
     return 0;
@@ -1199,7 +1319,7 @@ void etr_vkn_ncull_test_safe(int on) { g_safe = on; }
 void etr_vkn_ncull_test_every(int n) { g_every = n > 0 ? n : 1; }   // [cull5 28.11]
 void etr_vkn_ncull_test_reset(int mode, int writer) {
     g_inst = 1; g_mode = mode; g_writer = writer;
-    for (int i = 0; i < CTXN; i++) { g_c[i].npk = g_c[i].nwg = g_c[i].nk = 0; g_c[i].nic = 0; g_c[i].nicref = 0; g_c[i].cb = VK_NULL_HANDLE; g_c[i].serial = 0; g_c[i].s1_addr = 0; g_c[i].vtick = 0; free(g_c[i].rs); g_c[i].rs = NULL; }
+    for (int i = 0; i < CTXN; i++) { g_c[i].npk = g_c[i].nwg = g_c[i].nk = 0; g_c[i].nic = 0; g_c[i].nicref = 0; g_c[i].cb = VK_NULL_HANDLE; g_c[i].serial = 0; g_c[i].s1_addr = 0; g_c[i].vtick = 0; free(g_c[i].rs); g_c[i].rs = NULL; g_c[i].nq = 0; g_c[i].ptick = 0; for (int k = 0; k < NPART; k++) g_c[i].p[k].npr = 0; }
     c_noted = c_tris = c_disp = c_wg = c_skip0 = c_rec_nz = c_rec_odd = c_idx_copy = c_idx_copy_b = 0;
     c_v_pk = c_v_tris = c_v_mis = c_v_edge = c_v_cover = c_v_frust = c_v_skip = 0;
     c_v_list = c_v_list_pk = c_v_list_skip = c_s1_short = c_s1_beyond = c_topo = 0; g_s1_short_told = g_topo_told = 0;   // [3.15б fix]
@@ -1208,7 +1328,8 @@ void etr_vkn_ncull_test_reset(int mode, int writer) {
     c_l_frames = c_l_reads = c_l_kern = c_l_gs = c_l_never = c_l_skew = c_l_other_ib = c_l_other = c_l_ind = c_l_full = c_l_twice = 0; g_l_told = g_l_ib_told = 0;
     c_asm = c_asm_tris = c_rec_bv = c_rec_bi = c_ctx_out = c_wide = c_wide_told = c_v_id = 0;
     c_site = c_full_draws = c_full_at = c_l_unfed = c_l_gapf = g_full_fid = 0; g_full = 0; g_u_told = 0;   // [cull4 28.11]
-    c_s_chk = c_s_addr = c_s_content = c_s_other = c_s_vb_yes = c_s_vb_no = c_s_nosrc = c_s_old = c_s_unread = c_s_tick = 0; g_s_told = 0; if (g_src) memset(g_src, 0, (size_t)LREG * 16384 * sizeof *g_src);   // [cull5]
+    c_s_chk = c_s_addr = c_s_content = c_s_other = c_s_vb_yes = c_s_vb_no = c_s_nosrc = c_s_old = c_s_unread = c_s_tick = c_s_later = c_s_twice = 0; g_s_told = 0;
+    c_p_seen = c_p_copied = c_p_same = c_p_changed = c_p_zero = c_p_zero_ch = c_p_odd = c_p_undone = c_p_nopass = c_p_nopiece = c_p_cpu_nz = 0; g_p_told = 0; if (g_src) memset(g_src, 0, (size_t)LREG * 16384 * sizeof *g_src);   // [cull5] [cull6]
     for (int i = 0; i < ETR_NC_I_N; i++) c_ident[i] = 0;
     c_tested = 0;
     for (int i = 0; i < ETR_NC_L_N; i++) c_lost[i] = c_lost_told[i] = 0;
