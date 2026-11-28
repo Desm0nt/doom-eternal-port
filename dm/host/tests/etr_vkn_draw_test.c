@@ -191,6 +191,8 @@ void etr_vkn_ncull_note(int ctx, VkCommandBuffer cb, uint64_t serial, const etr_
     g_nc_notes++;
 }
 int etr_vkn_ncull_pending(int ctx) { (void)ctx; int f = 0; for (int i = 0; i < ETR_NC_W_N; i++) f += g_nc_flush[i]; return g_nc_notes > f; }
+static int g_nc_reads; static uint64_t g_nc_read[3];   // [cull4 28.11] the ledger's door: every indirect draw (its index buffer, size, record)
+void etr_vkn_ncull_ind_read(uint64_t ib, uint32_t isz, uint64_t ind) { __atomic_fetch_add(&g_nc_reads, 1, __ATOMIC_RELAXED); __atomic_store_n(&g_nc_read[0], ib, __ATOMIC_RELAXED); __atomic_store_n(&g_nc_read[1], (uint64_t)isz, __ATOMIC_RELAXED); __atomic_store_n(&g_nc_read[2], ind, __ATOMIC_RELAXED); }   // (other tests draw on threads)
 void etr_vkn_ncull_flush(int ctx, VkCommandBuffer cb, int why) { (void)ctx; (void)cb; if (why >= 0 && why < ETR_NC_W_N) g_nc_flush[why] = g_nc_notes; }
 static void fake_main(void) {
     B = mmap(NULL, IMG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -1472,6 +1474,45 @@ static void run_gsncull(void) {
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
     fprintf(stderr, "VAL %d MK %d NC %d\n", mk_val_errors, mk_errors, g_nc_notes);
 }
+// [cull4 28.11] the phone (fast37c): "our own loops (2.3 / 2.4) bypass the cull's feed". They draw through the 2.1 twins' ONE call per draw
+// (etr_vkn_draw_wrapped: the 16 bytes, the vertex streams and the draw in one) - here the same draws as run_gsncull made that way: the
+// notes carry exactly what the NVN-call path's carry (word from the draw's own 16 bytes, count, index list, stream, VS rows), the shading
+// pass's indirect draw is read by the ledger (ind_read) and flushes the pending packets first
+static void run_gsncull_own(void) {
+    g_nc_writer = 1;
+    gs_setup(2, NULL);
+    CHECK_EQ(etr_vkn_tricull_stat("drop"), 2); CHECK_EQ(etr_vkn_tricull_stat("k_records"), 0);
+    for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][0], UINT64_MAX); begin(cbuf(c, 0)); }
+    void *c5 = cbuf(5, 0); g_cb5 = etr_vkn_rec_cb(etr_vkn_rec_cur(c5));
+    engine_cache(5, NULL, &g_tex[CTX_N], 0x4000); setrt(c5, NULL, &g_tex[CTX_N]);
+    const uint32_t mem_word[2] = {0, 0x4009};
+    memcpy((void *)(uintptr_t)A(0x5000), mem_word, 8);
+    const float vrow[4] = {1.5f, 2.5f, 3.5f, 4.5f}; memcpy((void *)(uintptr_t)A(0x5400), vrow, 16);
+    bind_ubo(c5, NVN_SHADER_STAGE_GEOMETRY, 1, A(0x5000), 256); bind_ubo(c5, NVN_SHADER_STAGE_VERTEX, 0, A(0x5400), 256);
+    g_since = mk_seq;
+    const NVNbufferRange v0 = {A(0x2000), 64 * 16};
+    const uint32_t u0[4] = {0, 0x4009, 0, 0}, u1[4] = {0, 0xc00b, 0, 0};   // (the twins' 16 bytes of each draw: slot 9 back-face; slot 11 mirrored)
+    etr_vkn_wdraw d = {.ubo_buf = A(0x5000), .ubo_size = 256, .ubo_off = 0, .ubo_n = 16, .ubo_data = u0, .has_ubo = 1, .has_vb = 1, .nvb = 1, .vb = &v0,
+                       .ind = 0, .prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .itype = NVN_INDEX_TYPE_UNSIGNED_SHORT, .count = 6, .ib = A(0x3000), .ind_addr = 0};
+    bind_prog(c5, g_progG[0]); etr_vkn_draw_wrapped(c5, &d);
+    d.ubo_data = u1; d.count = 3; bind_prog(c5, g_progG[1]); etr_vkn_draw_wrapped(c5, &d);
+    const uint32_t rec[5] = {0, 1, 0, 0, 0}; memcpy((void *)(uintptr_t)A(0x6000), rec, 20);
+    d.ubo_data = u0; d.has_vb = 0; d.ind = 1; d.count = 0; d.ind_addr = A(0x6000); bind_prog(c5, g_progG[0]); etr_vkn_draw_wrapped(c5, &d);
+    for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, 0))); qfence(&g_slot_sync[c][0]); }
+    qfence(&g_frame_sync[0]); flush(); swait(&g_frame_sync[0], UINT64_MAX);
+    CHECK_EQ(g_nc_notes, 2);
+    CHECK_EQ(g_nc_in[0].word, 0x4009); CHECK_EQ(g_nc_in[1].word, 0xc00b);
+    CHECK_EQ(g_nc_in[0].count, 6); CHECK_EQ(g_nc_in[1].count, 3); CHECK_EQ(g_nc_in[0].isz, 2); CHECK_EQ(g_nc_in[0].ib, A(0x3000));
+    CHECK_EQ(g_nc_in[0].vb.addr, A(0x2000)); CHECK_EQ(g_nc_in[0].vb.size, 64 * 16); CHECK_EQ(g_nc_in[0].nrows, 2);
+    CHECK(g_nc_rows[0][0] == 1.5f && g_nc_rows[0][3] == 4.5f);
+    CHECK_EQ(g_nc_flush[ETR_NC_W_INDIRECT], 2);
+    CHECK_EQ(g_nc_reads, 1); CHECK_EQ(g_nc_read[0], A(0x3000)); CHECK_EQ(g_nc_read[1], 2); CHECK_EQ(g_nc_read[2], A(0x6000));
+    CHECK_EQ(count_ops(g_cb5, MK_E_DRAW_IDX), 3);
+    gs_pipes(0, VK_SHADER_STAGE_FRAGMENT_BIT);
+    etr_vkn_draw_census();
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d NC %d READS %d\n", mk_val_errors, mk_errors, g_nc_notes, g_nc_reads);
+}
 static void run_gs0(void) {   // DM_VK_NATIVE_TRICULL=0: as fast32
     gs_setup(1, "0");
     CHECK_EQ(etr_vkn_tricull_stat("k_mode"), 2);
@@ -1534,6 +1575,7 @@ int main(void) {
     HAS("programs with a geometry stage: dropped 2, kept 0"); HAS("since start without 4 (indirect 0), with 0");
     CHECK(run(run_gskeep, "run_gskeep", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("unknown (another build): the geometry stage stays");
     CHECK(run(run_gsncull, "run_gsncull", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0 NC 2") != NULL);   // [3.15б 27.11]
+    CHECK(run(run_gsncull_own, "run_gsncull_own", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0 NC 2 READS 1") != NULL);   // [cull4 28.11]
     HAS("READ: the geometry stage stays unless the compute cull writes them"); HAS("programs with a geometry stage: dropped 2, kept 0");
     CHECK(run(run_gs0, "run_gs0", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("DM_VK_NATIVE_TRICULL=0 = every stage in the pipeline (fast32)");
     CHECK(run(run_uboword, "run_uboword", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);   // [fast32]

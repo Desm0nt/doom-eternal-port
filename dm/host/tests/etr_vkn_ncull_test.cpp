@@ -585,6 +585,76 @@ static void t_ledger() {
            (unsigned long long)etr_vkn_ncull_stat("l_never"), (unsigned long long)etr_vkn_ncull_stat("l_skew"), (unsigned long long)etr_vkn_ncull_stat("l_other_ib"),
            (unsigned long long)etr_vkn_ncull_stat("l_other"));
 }
+// [cull4 28.11] the phone (fast37c): "own loops + DM_VK_NATIVE_CULL=1 -> the shading pass reads records nobody writes (white)". The gap
+// that hid it: reads of records whose (s0, s1) pair NO pre-pass packet / culling GS ever fed were "other indirect draws" for the ledger
+// (blind: NEVER WRITTEN 0). Our shading loop now tells the ledger every record run it reads (etr_vkn_ncull_site): (1) such reads are
+// NEVER WRITTEN ("unfed") and after 3 checked frames with gaps the safety latch turns the six sites to full lists (site() = 1; the twin
+// of W_DrawInd asks full_at for the records of fed pairs); (2) CULL=2 counts, never latches; (3) CULL_SAFE=0 reports only; (4) no false
+// alarm: a read before the same frame's note (the shading records first) is written, a pair only a culling GS feeds is known.
+static void t_safety() {
+    etr_vkn_ncull_test_reset(1, 1); etr_vkn_ncull_test_safe(1);
+    memset(g_arena, 0, 5u << 20);
+    uint8_t *s0 = g_arena, *s1 = g_arena + (1u << 20), *s0b = g_arena + (3u << 20), *s1b = g_arena + (4u << 20), *vb = g_arena + (8u << 20);
+    float q[3 * 4] = {0, 0, 5, 1, 1, 0, 5, 1, 0, 1, 5, 1}; memcpy(vb, q, sizeof q);
+    uint16_t *ib = (uint16_t *)(g_arena + (9u << 20)); ib[0] = 0; ib[1] = 1; ib[2] = 2;
+    for (int r = 1; r <= 12; r++) { uint32_t w[5] = {0, 1, (uint32_t)(r * 16), 0, 0}; memcpy(s0 + (size_t)r * 20, w, 20); memcpy(s0b + (size_t)r * 20, w, 20); }
+    etr_vkn_ncull_in in{}; in.vs_key = 0x77;
+    in.s0 = {(uint64_t)(uintptr_t)s0, 16384 * 20}; in.s1 = {(uint64_t)(uintptr_t)s1, 1u << 20}; in.ib = (uint64_t)(uintptr_t)ib; in.isz = 2; in.count = 3;
+    in.nvn_fmt = 1; in.stride = 16; in.vb = {(uint64_t)(uintptr_t)vb, sizeof q};
+    const uint64_t S1 = (uint64_t)(uintptr_t)s1, S1B = (uint64_t)(uintptr_t)s1b;
+    auto rec = [&](int slot) { return (uint64_t)(uintptr_t)(s0 + (size_t)slot * 20); };
+    auto recb = [&](int slot) { return (uint64_t)(uintptr_t)(s0b + (size_t)slot * 20); };
+    // (0) the reproduction, as before cull4 (the draws' reads only): a pre-pass that never reaches the note, the shading reading its records
+    // every frame - the ledger is blind: all "other indirect", NEVER WRITTEN 0, nothing latches (the white of fast37c would go unseen)
+    for (int f = 0; f < 12; f++) { g_frame = 2900 + (uint64_t)f; etr_vkn_ncull_ind_read(S1, 2, rec(10)); etr_vkn_ncull_ind_read(S1, 2, rec(11)); }
+    etr_vkn_ncull_ledger_flush();
+    CHECK_EQ(etr_vkn_ncull_stat("l_other"), 24); CHECK_EQ(etr_vkn_ncull_stat("l_never"), 0); CHECK_EQ(etr_vkn_ncull_stat("full"), 0);
+    etr_vkn_ncull_test_reset(1, 1);
+    // (1) the bypass at CULL=1: nothing fed, our loop reads slots 10 / 11 every frame
+    int lat = -1;
+    for (int f = 0; f < 12; f++) {
+        g_frame = 3000 + (uint64_t)f;
+        const int full = etr_vkn_ncull_site(rec(10), 2);
+        if (full && lat < 0) lat = f;
+        etr_vkn_ncull_ind_read(S1, 2, rec(10)); etr_vkn_ncull_ind_read(S1, 2, rec(11));   // (the draws themselves: no fed pair = "other")
+    }
+    CHECK_EQ(lat, 11);   // (3000..3002 checked when 3008..3010 took their entries: latched at 3010's check, site() = 1 from 3011)
+    CHECK_EQ(etr_vkn_ncull_stat("full"), 1); CHECK_EQ(etr_vkn_ncull_stat("l_other"), 24); CHECK_EQ(etr_vkn_ncull_stat("site"), 24);
+    CHECK_EQ(etr_vkn_ncull_stat("full_draws"), 2);
+    CHECK_EQ(etr_vkn_ncull_full_at(rec(10)), 0);   // (no fed pair holds it: the twin cannot tell - our loop's site() does)
+    etr_vkn_ncull_ledger_flush();
+    CHECK_EQ(etr_vkn_ncull_stat("l_unfed"), 22); CHECK_EQ(etr_vkn_ncull_stat("l_never"), 22); CHECK_EQ(etr_vkn_ncull_stat("l_kern"), 0);
+    CHECK(etr_vkn_ncull_stat("l_gapf") >= 3);
+    g_frame = 3100; in.word = 3; etr_vkn_ncull_note(4, (VkCommandBuffer)(uintptr_t)0x4c0, 1200, &in); if (g_after) g_after((VkCommandBuffer)(uintptr_t)0x4c0, 4);
+    CHECK_EQ(etr_vkn_ncull_full_at(rec(3)), 1); CHECK_EQ(etr_vkn_ncull_full_at(recb(3)), 0);   // (a fed pair now: the twin draws its records full)
+    // (2) CULL=2: counted, never latched
+    etr_vkn_ncull_test_reset(2, 1);
+    for (int f = 0; f < 12; f++) { g_frame = 4000 + (uint64_t)f; CHECK_EQ(etr_vkn_ncull_site(rec(10), 2), 0); }
+    etr_vkn_ncull_ledger_flush();
+    CHECK_EQ(etr_vkn_ncull_stat("full"), 0); CHECK_EQ(etr_vkn_ncull_stat("l_unfed"), 24);
+    // (3) CULL=1, DM_VK_NATIVE_CULL_SAFE=0: report only
+    etr_vkn_ncull_test_reset(1, 1); etr_vkn_ncull_test_safe(0);
+    for (int f = 0; f < 12; f++) { g_frame = 4500 + (uint64_t)f; CHECK_EQ(etr_vkn_ncull_site(rec(10), 2), 0); }
+    etr_vkn_ncull_ledger_flush();
+    CHECK_EQ(etr_vkn_ncull_stat("full"), 0); CHECK_EQ(etr_vkn_ncull_stat("l_unfed"), 24);
+    etr_vkn_ncull_test_safe(1);
+    // (4) fed pairs, the shading's read first (frame 0: neither pair known yet): no gap, no latch
+    etr_vkn_ncull_test_reset(1, 1);
+    etr_vkn_ncull_in gin = in; gin.s0 = {(uint64_t)(uintptr_t)s0b, 16384 * 20}; gin.s1 = {S1B, 1u << 20}; gin.word = 2 | 0x4000;
+    for (int f = 0; f < 12; f++) {
+        g_frame = 5000 + (uint64_t)f; const VkCommandBuffer c = (VkCommandBuffer)(uintptr_t)(f & 1 ? 0x5c0 : 0x5d0);
+        CHECK_EQ(etr_vkn_ncull_site(rec(1), 1), 0); CHECK_EQ(etr_vkn_ncull_site(recb(2), 1), 0);
+        in.word = 1; etr_vkn_ncull_note(4, c, 1300 + (uint64_t)f, &in); etr_vkn_ncull_gs_fed(&gin);
+        etr_vkn_ncull_ind_read(S1, 2, rec(1)); etr_vkn_ncull_ind_read(S1B, 2, recb(2));
+        if (g_after) g_after(c, 4);
+    }
+    etr_vkn_ncull_ledger_flush();
+    CHECK_EQ(etr_vkn_ncull_stat("l_never"), 0); CHECK_EQ(etr_vkn_ncull_stat("l_unfed"), 0); CHECK_EQ(etr_vkn_ncull_stat("full"), 0);
+    CHECK_EQ(etr_vkn_ncull_stat("l_kern"), 13); CHECK_EQ(etr_vkn_ncull_stat("l_gs"), 13);   // (12 reads each + frame 0's early read through site())
+    CHECK_EQ(etr_vkn_ncull_stat("l_other"), 0);
+    printf("safety: unfed reads of a bypassed pre-pass caught (NEVER WRITTEN), latched after 3 frames at CULL=1 (full lists), counted only at CULL=2 / SAFE=0, "
+           "reads before the same frame's note and GS-only pairs clean: as expected\n");
+}
 static void t_strip() {
     {   // pure: Vulkan's assembly order, restart, u8 / u32
         const uint16_t st[5] = {10, 11, 12, 13, 14}; uint16_t o[15];
@@ -665,6 +735,7 @@ int main() {
     t_paths();
     t_split();   // [3.15б fix 27.11]
     t_ledger(); t_strip(); t_verify_identity();   // [cull3 28.11]
+    t_safety();   // [cull4 28.11]
     t_kinds();
     t_engine(1);
     etr_vkn_ncull_census();

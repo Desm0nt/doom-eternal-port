@@ -61,7 +61,7 @@ void etr_vkn_lshd_run_body(const etr_lshd_ops *o, int w, uint8_t *ctx, const uin
 const etr_lshd_ops *etr_vkn_lshd_cap_ops(void);   // the callees as the game's loop reaches them under verify
 // counters: [0..5] loop calls per w, then:
 enum { ETR_LSC_SURF = ETR_LS_W, ETR_LSC_B, ETR_LSC_IND, ETR_LSC_PROG, ETR_LSC_QUERY, ETR_LSC_GAME, ETR_LSC_CMP, ETR_LSC_JBAD, ETR_LSC_CBAD,
-       ETR_LSC_TBAD, ETR_LSC_SKIP, ETR_LSC_N };
+       ETR_LSC_TBAD, ETR_LSC_SKIP, ETR_LSC_FULL, ETR_LSC_N };   // [cull4 28.11] FULL: W_DrawInd surfaces drawn as W_Draw_B by the cull's safety latch
 void etr_vkn_lshd_stats(uint64_t out[ETR_LSC_N]);
 // host tests: the image base, the mode, the real callees (NULL = the device's)
 void etr_vkn_lshd_test_set(uint8_t *base, int mode, const etr_lshd_ops *real);

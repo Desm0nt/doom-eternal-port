@@ -133,10 +133,22 @@ int etr_vkn_ncull_draw_ib(uint64_t ib, uint64_t ind, VkBuffer *buf, uint64_t *of
 // records nobody wrote that frame = "NEVER WRITTEN" (red; DM_VK_NATIVE_CULL=2 names the first ones).
 void etr_vkn_ncull_ind_read(uint64_t ib, uint32_t isz, uint64_t ind);
 void etr_vkn_ncull_gs_fed(const etr_vkn_ncull_in *in);
+// [cull4 28.11] Our shading loop (hle_etr_vkn_loop_shade.c, RB_DrawModelSurfaces' six sites: by definition reads of culling records) before
+// its W_DrawInd of n surfaces whose records are ind0 + 20 i: a record outside every (s0, s1) pair a pre-pass packet / culling GS fed is
+// logged for its frame ("unfed": a pre-pass path that never reached the note - nothing would ever write it), checked with the frame as
+// NEVER WRITTEN. Returns 1 = draw the full lists instead (W_Draw_B, the loader's fwd_direct form): the safety latch is on - at
+// DM_VK_NATIVE_CULL=1 (DM_VK_NATIVE_CULL_SAFE=1, default) records nobody wrote (no neighbouring-frame write) in 3 checked frames turn the
+// six sites to full lists for the rest of the run (red line); CULL=2 only reports (its verify stays on the cull's path). 0 = draw the records.
+int etr_vkn_ncull_site(uint64_t ind0, int32_t n);
+// [cull4 28.11] the 2.1 twin of W_DrawInd (the game's own loop, other callers): 1 = the latch is on and ind is a record of a fed pair:
+// draw this surface's full list (W_Draw_B form) instead. etr_vkn_ncull_full_on: the latch (one load; 0 = never ask full_at).
+int etr_vkn_ncull_full_on(void);
+int etr_vkn_ncull_full_at(uint64_t ind);
 // pure: a strip (NVN 5) / fan (6) of n indices of isz bytes as the triangle list the GS would see (restart: an index equal to rindex cut to
 // isz bytes starts a new one); out holds up to 3 * n indices of the same size. Returns the indices written (a multiple of 3).
 uint32_t etr_vkn_ncull_assemble(uint32_t prim, int restart, uint32_t rindex, const void *ix, uint32_t isz, uint32_t n, void *out);
 void etr_vkn_ncull_ledger_flush(void);                      // host tests: check every frame logged so far now
 uint64_t etr_vkn_ncull_stat(const char *name);
 void etr_vkn_ncull_test_reset(int mode, int writer);        // host tests
+void etr_vkn_ncull_test_safe(int on);                       // host tests: DM_VK_NATIVE_CULL_SAFE
 #endif

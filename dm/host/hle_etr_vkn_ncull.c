@@ -219,6 +219,10 @@ static _Atomic uint64_t c_pc_hit, c_tested, c_noted, c_tris, c_ident[ETR_NC_I_N]
     c_v_skip, c_lost_told[ETR_NC_L_N], c_s1_short, c_s1_beyond, c_multi, c_v_list, c_v_list_pk, c_v_list_skip, c_topo, g_s1_short_told, g_topo_told,   // [3.15б fix 27.11] the last six
     c_rec_bv, c_rec_bi, c_ctx_out, c_asm, c_asm_tris, c_wide, c_wide_told, c_v_id;   // [cull3 28.11] record words 3 / 4 non-zero at the note, recorders past the table, strips / fans assembled, u32 lists past 16 bits, identity packets list-checked
 static _Atomic uint32_t g_v_logged;
+// [cull4 28.11] the safety latch (DM_VK_NATIVE_CULL_SAFE): records the shading pass read that nothing wrote -> the six sites draw full lists
+static int g_safe = 1;
+static _Atomic int g_full;
+static _Atomic uint64_t g_full_fid, c_site, c_full_draws, c_full_at, c_l_unfed, c_l_gapf;
 static int env_int(const char *n, int d) { const char *e = getenv(n); return e && *e ? (int)strtol(e, NULL, 0) : d; }
 static uint64_t nc_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 
@@ -377,6 +381,7 @@ void etr_vkn_ncull_install(void) {
     g_tests = env_int("DM_VK_NATIVE_CULL_TESTS", 7) & 7;   // [3.15б finish] 1 frustum, 2 back face, 4 small; 0 = the kernel copies every list (its cost alone)
     g_stats_on = env_int("DM_VK_NATIVE_CULL_STATS", 0) > 0;
     g_every = env_int("DM_VK_NATIVE_CULL_EVERY", 16); if (g_every < 1) g_every = 1;
+    g_safe = env_int("DM_VK_NATIVE_CULL_SAFE", 1) > 0;   // [cull4 28.11] default on: never-written records turn the six sites to full lists (=0: report only)
     LOG("[vkn] ncull [3.15б]: DM_VK_NATIVE_CULL=%d (%s)", g_mode, g_mode == 0 ? "off: fwd_direct as DM_GAME_PATCH says" : g_mode == 2 ? "compute cull + verify" : "compute cull");
 }
 int etr_vkn_ncull_mode(void) { return g_mode; }
@@ -476,8 +481,9 @@ int etr_vkn_ncull_draw_ib(uint64_t ib, uint64_t ind, VkBuffer *buf, uint64_t *of
 // ---- [cull3 28.11] the record ledger (hle_etr_vkn_ncull.h etr_vkn_ncull_ind_read): per frame (presents so far, 8 kept), per registered
 // (s0, s1) pair (the first LREG of g_reg), per slot: written by the kernel (a packet noted) / by a culling GS that stayed; the reads of the
 // shading pass logged (reg, slot, firstIndex as the CPU wrote it). A frame is checked when its ledger entry is taken again 8 frames later.
-enum { LF = 8, LREG = 4, LW = 16384 / 32, RLOG = 16384, LTOLD = 6 };
-typedef struct { _Atomic uint64_t fid; _Atomic uint32_t w[LREG][LW], g[LREG][LW]; _Atomic uint32_t rn; _Atomic uint64_t rl[RLOG]; } ledger;
+// [cull4 28.11] + the reads our shading loop made of records outside every fed pair at the time (addresses; resolved at the check).
+enum { LF = 8, LREG = 4, LW = 16384 / 32, RLOG = 16384, LTOLD = 6, ULOG = 2048 };
+typedef struct { _Atomic uint64_t fid; _Atomic uint32_t w[LREG][LW], g[LREG][LW]; _Atomic uint32_t rn; _Atomic uint64_t rl[RLOG]; _Atomic uint32_t un; _Atomic uint64_t ul[ULOG]; } ledger;
 static ledger g_led[LF];
 static pthread_mutex_t g_led_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint64_t c_l_frames, c_l_reads, c_l_kern, c_l_gs, c_l_never, c_l_skew, c_l_full, c_l_other_ib, c_l_other, c_l_ind, c_l_twice;
@@ -485,9 +491,19 @@ static _Atomic uint32_t g_l_told, g_l_ib_told;
 static uint64_t led_now(void) { return (etr_vkn_frame_presents ? etr_vkn_frame_presents() : vkn_frame ? vkn_frame() : 0) + 1; }   // (0 = an empty entry)
 static int led_bit(const _Atomic uint32_t *b, uint32_t slot) { return (int)(atomic_load_explicit(&b[slot >> 5], RLX) >> (slot & 31) & 1u); }
 static ledger *led_peek(uint64_t fid) { ledger *l = &g_led[fid % LF]; return atomic_load_explicit(&l->fid, memory_order_acquire) == fid ? l : NULL; }
+static int reg_of(uint64_t a) {   // [cull4] the registered pair whose s0 holds record a (any of NREG), -1 = none
+    for (int i = 0; i < NREG; i++) {
+        const uint64_t s = atomic_load_explicit(&g_reg[i].s0, memory_order_acquire);
+        if (!s) return -1;
+        if (a >= s && a + 20 <= s + g_reg[i].s0n) return i;
+    }
+    return -1;
+}
+static _Atomic uint32_t g_u_told;
 static void led_check(ledger *l, uint64_t fid) {   // (under g_led_mu) the reads of frame fid against its writes
     uint32_t n = atomic_load_explicit(&l->rn, RLX); if (n > RLOG) { atomic_fetch_add_explicit(&c_l_full, n - RLOG, RLX); n = RLOG; }
     const ledger *pv = led_peek(fid - 1), *nx = led_peek(fid + 1);
+    uint32_t gaps = 0;   // [cull4] reads nothing wrote this frame nor a neighbouring one
     for (uint32_t i = 0; i < n; i++) {
         const uint64_t e = atomic_load_explicit(&l->rl[i], RLX);
         const uint32_t reg = (uint32_t)(e >> 14 & 3u), slot = (uint32_t)(e & 16383u), first = (uint32_t)(e >> 32);
@@ -496,13 +512,44 @@ static void led_check(ledger *l, uint64_t fid) {   // (under g_led_mu) the reads
         if (led_bit(l->g[reg], slot)) { atomic_fetch_add_explicit(&c_l_gs, 1, RLX); continue; }
         atomic_fetch_add_explicit(&c_l_never, 1, RLX);
         const int skew = (pv && (led_bit(pv->w[reg], slot) || led_bit(pv->g[reg], slot))) || (nx && (led_bit(nx->w[reg], slot) || led_bit(nx->g[reg], slot)));
-        if (skew) atomic_fetch_add_explicit(&c_l_skew, 1, RLX);
+        if (skew) atomic_fetch_add_explicit(&c_l_skew, 1, RLX); else gaps++;
         if ((g_mode == 2 || atomic_load_explicit(&g_l_told, RLX) == 0) && atomic_fetch_add_explicit(&g_l_told, 1, RLX) < LTOLD)
             LOG(RED "[vkn] ncull ledger [cull3]: frame %llu: the shading pass read record slot %u of s0 %#llx (firstIndex %u) that NOTHING wrote this frame "
                 "(no kernel packet, no culling GS%s): its count is the CPU's 0 - the surface is drawn as depth only (white)", (unsigned long long)(fid - 1), slot,
                 (unsigned long long)atomic_load_explicit(&g_reg[reg].s0, RLX), first, skew ? "; written in a neighbouring frame" : "");
     }
+    // [cull4 28.11] our shading loop's reads of records outside every fed pair when read: a pair fed later that frame is checked as above,
+    // one still outside every pair was never fed by any pre-pass packet / culling GS (a pre-pass path that does not reach the note)
+    uint32_t u = atomic_load_explicit(&l->un, RLX); if (u > ULOG) { atomic_fetch_add_explicit(&c_l_full, u - ULOG, RLX); u = ULOG; }
+    for (uint32_t i = 0; i < u; i++) {
+        const uint64_t a = atomic_load_explicit(&l->ul[i], RLX);
+        const int reg = reg_of(a);
+        if (reg >= LREG) continue;   // (a pair past the ledger's four: not checked, as ind_read)
+        atomic_fetch_add_explicit(&c_l_reads, 1, RLX);
+        if (reg >= 0) {
+            const uint64_t s = atomic_load_explicit(&g_reg[reg].s0, RLX);
+            if ((a - s) % 20 == 0) {
+                const uint32_t slot = (uint32_t)((a - s) / 20);
+                if (led_bit(l->w[reg], slot)) { atomic_fetch_add_explicit(&c_l_kern, 1, RLX); continue; }
+                if (led_bit(l->g[reg], slot)) { atomic_fetch_add_explicit(&c_l_gs, 1, RLX); continue; }
+            }
+        }
+        atomic_fetch_add_explicit(&c_l_never, 1, RLX); atomic_fetch_add_explicit(&c_l_unfed, 1, RLX); gaps++;
+        if ((g_mode == 2 || atomic_load_explicit(&g_u_told, RLX) == 0) && atomic_fetch_add_explicit(&g_u_told, 1, RLX) < LTOLD)
+            LOG(RED "[vkn] ncull ledger [cull4]: frame %llu: our shading loop read record %#llx that NO pre-pass packet / culling GS fed (%s): a pre-pass draw "
+                "that never reached the note - its count is the CPU's 0 (white)", (unsigned long long)(fid - 1), (unsigned long long)a,
+                reg >= 0 ? "its pair is known, this slot was not written that frame" : "no fed pair holds it");
+    }
     atomic_fetch_add_explicit(&c_l_frames, 1, RLX);
+    if (gaps) {
+        const uint64_t gf = atomic_fetch_add_explicit(&c_l_gapf, 1, RLX) + 1;
+        if (g_mode == 1 && g_safe && gf >= 3 && !atomic_exchange_explicit(&g_full, 1, RLX)) {
+            atomic_store_explicit(&g_full_fid, fid - 1, RLX);
+            LOG(RED "[vkn] ncull [cull4]: DM_VK_NATIVE_CULL=1: records the shading pass read were NEVER WRITTEN in %llu checked frames (the last: frame %llu, %u reads): "
+                "DM_VK_NATIVE_CULL_SAFE=1 - RB_DrawModelSurfaces' six sites draw the FULL lists from now on (fwd_direct's form: exact, the cull's saving lost; "
+                "the kernel and the ledger keep running)", (unsigned long long)gf, (unsigned long long)(fid - 1), gaps);
+        }
+    }
 }
 static ledger *led_get(uint64_t fid) {   // frame fid's entry; the frame it held before is checked and the entry cleared
     ledger *l = &g_led[fid % LF];
@@ -513,7 +560,7 @@ static ledger *led_get(uint64_t fid) {   // frame fid's entry; the frame it held
         if (old && old < fid) led_check(l, old);
         if (old > fid) { pthread_mutex_unlock(&g_led_mu); return NULL; }   // (a thread 8 frames behind: not logged)
         for (int r = 0; r < LREG; r++) for (int k = 0; k < LW; k++) { atomic_store_explicit(&l->w[r][k], 0, RLX); atomic_store_explicit(&l->g[r][k], 0, RLX); }
-        atomic_store_explicit(&l->rn, 0, RLX);
+        atomic_store_explicit(&l->rn, 0, RLX); atomic_store_explicit(&l->un, 0, RLX);
         atomic_store_explicit(&l->fid, fid, memory_order_release);
     }
     pthread_mutex_unlock(&g_led_mu);
@@ -537,7 +584,38 @@ static void led_write(int gs, const etr_vkn_ncull_in *in, uint32_t slot) {
 }
 void etr_vkn_ncull_gs_fed(const etr_vkn_ncull_in *in) {
     if (g_writer <= 0 || !in || !in->word || !in->s0.addr || !in->s1.addr) return;
+    if (reg_find(in->s0.addr, in->s0.size, in->s1.addr, in->s1.size) < 0) {   // [cull4] a pair only culling GSs feed: known too (its binding untouched: whole)
+        pthread_mutex_lock(&g_reg_mu);
+        int i = 0;
+        for (; i < NREG && atomic_load_explicit(&g_reg[i].s0, memory_order_acquire); i++) {}
+        if (i < NREG && reg_find(in->s0.addr, in->s0.size, in->s1.addr, in->s1.size) < 0) {
+            g_reg[i].s0n = in->s0.size; g_reg[i].s1 = in->s1.addr; g_reg[i].s1n = in->s1.size; atomic_store_explicit(&g_reg[i].whole, 1, RLX);
+            atomic_store_explicit(&g_reg[i].s0, in->s0.addr, memory_order_release);
+        }
+        pthread_mutex_unlock(&g_reg_mu);
+    }
     led_write(1, in, in->word & 16383u);
+}
+// [cull4 28.11] our shading loop's W_DrawInd: its records against the fed pairs, the latch's answer
+int etr_vkn_ncull_site(uint64_t ind0, int32_t n) {
+    if (g_writer <= 0 || n <= 0) return 0;   // (no kernel: the records are the culling GSs' or fwd_direct's)
+    atomic_fetch_add_explicit(&c_site, (uint64_t)n, RLX);
+    if (atomic_load_explicit(&g_full, RLX)) { atomic_fetch_add_explicit(&c_full_draws, (uint64_t)n, RLX); return 1; }
+    ledger *l = NULL;
+    for (int32_t i = 0; i < n; i++) {
+        const uint64_t a = ind0 + 20u * (uint64_t)(uint32_t)i;
+        if (reg_of(a) >= 0) continue;   // (a fed pair: the indirect draw itself logs the read, ind_read)
+        if (!l && !(l = led_get(led_now()))) return 0;
+        const uint32_t k = atomic_fetch_add_explicit(&l->un, 1, RLX);
+        if (k < ULOG) atomic_store_explicit(&l->ul[k], a, RLX);
+    }
+    return 0;
+}
+int etr_vkn_ncull_full_on(void) { return atomic_load_explicit(&g_full, RLX); }
+int etr_vkn_ncull_full_at(uint64_t ind) {
+    if (!atomic_load_explicit(&g_full, RLX) || reg_of(ind) < 0) return 0;
+    atomic_fetch_add_explicit(&c_full_at, 1, RLX);
+    return 1;
 }
 void etr_vkn_ncull_ind_read(uint64_t ib, uint32_t isz, uint64_t ind) {
     if (g_writer <= 0 || !ind) return;
@@ -1004,6 +1082,17 @@ void etr_vkn_ncull_census(void) {
             bad ? RED : "", (unsigned long long)dv[0], dv[1] / lf, dv[2] / lf, dv[3] / lf, dv[4] / lf, dv[5] / lf, dv[6] / f, dv[7] / f, dv[8] / f, (unsigned long long)dv[9], dv[12] / f,
             dv[10] / f, dv[11] / f, (unsigned long long)atomic_load(&c_rec_odd), (unsigned long long)atomic_load(&c_rec_bv), (unsigned long long)atomic_load(&c_rec_bi),
             (unsigned long long)atomic_load(&c_ctx_out), (unsigned long long)atomic_load(&c_wide), (unsigned long long)atomic_load(&c_v_id));
+        // [cull4 28.11] our shading loop's record reads, those outside every fed pair (in NEVER WRITTEN above), the safety latch
+        static uint64_t l_s[4];
+        const uint64_t s2[4] = {atomic_load(&c_site), atomic_load(&c_l_unfed), atomic_load(&c_full_draws), atomic_load(&c_full_at)};
+        uint64_t ds[4]; for (int i = 0; i < 4; i++) { ds[i] = s2[i] - l_s[i]; l_s[i] = s2[i]; }
+        const int full = atomic_load(&g_full);
+        if (ds[0] || ds[1] || ds[2] || ds[3] || full)
+            LOG("%s[vkn] ncull safety/10s [cull4]: our shading loop's record reads %.1f a frame, of them fed by no pre-pass packet / culling GS (NEVER WRITTEN) %llu; "
+                "frames with records nobody wrote %llu since start; DM_VK_NATIVE_CULL_SAFE=%d: %s (full-list draws a frame: our loop %.1f, the twin of W_DrawInd %.1f)",
+                ds[1] || full ? RED : "", ds[0] / f, (unsigned long long)ds[1], (unsigned long long)atomic_load(&c_l_gapf), g_safe,
+                full ? "LATCHED - the six sites draw the full lists (fwd_direct's form)" : g_mode == 1 && g_safe ? "armed (3 frames with gaps latch it)" : "report only",
+                ds[2] / f, ds[3] / f);
     }
     if (g_mode == 2) {
         const uint64_t mis = atomic_load(&c_v_mis), cov = atomic_load(&c_v_cover), fru = atomic_load(&c_v_frust);
@@ -1026,10 +1115,13 @@ uint64_t etr_vkn_ncull_stat(const char *nm) {
         {"multi", &c_multi}, {"draw_ib", &c_draw_ib}, {"draw_ib_moved", &c_draw_ib_moved}, {"draw_ib_bad", &c_draw_ib_bad},   // [3.15б fix]
         {"l_frames", &c_l_frames}, {"l_reads", &c_l_reads}, {"l_kern", &c_l_kern}, {"l_gs", &c_l_gs}, {"l_never", &c_l_never}, {"l_skew", &c_l_skew},
         {"l_twice", &c_l_twice}, {"l_other_ib", &c_l_other_ib}, {"l_other", &c_l_other}, {"l_ind", &c_l_ind}, {"asm", &c_asm}, {"asm_tris", &c_asm_tris}, {"rec_bv", &c_rec_bv},
-        {"rec_bi", &c_rec_bi}, {"ctx_out", &c_ctx_out}, {"wide", &c_wide}, {"v_id", &c_v_id}};   // [cull3 28.11]
+        {"rec_bi", &c_rec_bi}, {"ctx_out", &c_ctx_out}, {"wide", &c_wide}, {"v_id", &c_v_id},   // [cull3 28.11]
+        {"site", &c_site}, {"full_draws", &c_full_draws}, {"full_at", &c_full_at}, {"l_unfed", &c_l_unfed}, {"l_gapf", &c_l_gapf}};   // [cull4 28.11]
+    if (!strcmp(nm, "full")) return (uint64_t)atomic_load(&g_full);
     for (unsigned i = 0; i < sizeof t / sizeof *t; i++) if (!strcmp(t[i].n, nm)) return atomic_load(t[i].c);
     return 0;
 }
+void etr_vkn_ncull_test_safe(int on) { g_safe = on; }
 void etr_vkn_ncull_test_reset(int mode, int writer) {
     g_inst = 1; g_mode = mode; g_writer = writer;
     for (int i = 0; i < CTXN; i++) { g_c[i].npk = g_c[i].nwg = g_c[i].nk = 0; g_c[i].nic = 0; g_c[i].nicref = 0; g_c[i].cb = VK_NULL_HANDLE; g_c[i].serial = 0; g_c[i].s1_addr = 0; g_c[i].vtick = 0; free(g_c[i].rs); g_c[i].rs = NULL; }
@@ -1040,6 +1132,7 @@ void etr_vkn_ncull_test_reset(int mode, int writer) {
     etr_vkn_ncull_ledger_flush();   // [cull3 28.11]
     c_l_frames = c_l_reads = c_l_kern = c_l_gs = c_l_never = c_l_skew = c_l_other_ib = c_l_other = c_l_ind = c_l_full = c_l_twice = 0; g_l_told = g_l_ib_told = 0;
     c_asm = c_asm_tris = c_rec_bv = c_rec_bi = c_ctx_out = c_wide = c_wide_told = c_v_id = 0;
+    c_site = c_full_draws = c_full_at = c_l_unfed = c_l_gapf = g_full_fid = 0; g_full = 0; g_u_told = 0;   // [cull4 28.11]
     for (int i = 0; i < ETR_NC_I_N; i++) c_ident[i] = 0;
     c_tested = 0;
     for (int i = 0; i < ETR_NC_L_N; i++) c_lost[i] = c_lost_told[i] = 0;
