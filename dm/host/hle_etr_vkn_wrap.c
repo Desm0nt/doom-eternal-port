@@ -279,6 +279,8 @@ static void ubo_rec(uint8_t *st, const uint8_t *rec) {   // blocks 0 / 1 of the 
     if (b) { W64(st, 0x318, (uint64_t)b << 8); W64(st, 0x320, 0x10000); W64(st, 0x3f8, (uint64_t)b << 8); W64(st, 0x400, 0x10000); }
 }
 int etr_vkn_ncull_full_on(void) __attribute__((weak));        // [cull4 28.11] hle_etr_vkn_ncull.c: the compute cull's safety latch
+void etr_vkn_ncull_surf(uint64_t ind, uint64_t ib, uint32_t count, int nvn_itype, const uint8_t *vb16, int nvb) __attribute__((weak));   // [cull5 28.11] CULL=2
+int etr_vkn_ncull_mode(void) __attribute__((weak));
 int etr_vkn_ncull_full_at(uint64_t ind) __attribute__((weak));
 // W_Draw_B 0x328b0d0 (kind 0), W_Draw_C 0x328b4c0 (1), W_DrawInd 0x328b898 (2)
 // [cull4 28.11] W_DrawInd while the compute cull's safety latch is on: a surface whose record is the cull's is drawn as W_Draw_B with zero
@@ -288,6 +290,7 @@ static void tw_bci(int kind, uint8_t *st, const uint8_t *rec, const uint8_t *P, 
     const uint16_t c_hi = U16(par, 2); const uint64_t c_q = U64(par, 8);
     const int b_itype = kind == 0 ? I32(P, 0x98) : 1, b_prim = kind == 0 ? I32(P, 0x9c) : 4;
     const int full = kind == 2 && etr_vkn_ncull_full_on && etr_vkn_ncull_full_on() && etr_vkn_ncull_full_at;
+    const int surf = kind == 2 && etr_vkn_ncull_surf && etr_vkn_ncull_mode && etr_vkn_ncull_mode() == 2;   // [cull5 28.11] the per-surface check (CULL=2)
     ubo_rec(st, rec);
     etr_vkn_ddraw hd, *h = NULL;   // [dl 28.11] DM_VK_NATIVE_DIRECTDRAW: the context once for the call
     if (dd_ok(kind == 2) && etr_vkn_draw_direct_open(PTR(st, 0x5b8), &hd)) h = &hd;
@@ -300,7 +303,10 @@ static void tw_bci(int kind, uint8_t *st, const uint8_t *rec, const uint8_t *P, 
         if (kind == 2) {
             const uint64_t ia = s0 + (uint64_t)(int64_t)(int32_t)((uint32_t)s1 + 0x14u * i);
             if (full && etr_vkn_ncull_full_at(ia)) t_draw3(st, geo, P, 0, I32(P, 0x9c), I32(P, 0x98), 0, 0, h);   // [cull4] W_Draw_B's draw
-            else t_draw3(st, geo, P, 1, 4, 1, s2, ia, h);
+            else {
+                t_draw3(st, geo, P, 1, 4, 1, s2, ia, h);
+                if (surf) etr_vkn_ncull_surf(ia, idx_addr(geo), U32(geo, 0xc4), I32(P, 0x98), st + 0x270, I32(st, 0x268));   // [cull5] the record against the surface's own list
+            }
         }
         else t_draw3(st, geo, P, 0, b_prim, b_itype, 0, 0, h);
     }

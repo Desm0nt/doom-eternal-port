@@ -722,6 +722,48 @@ static void t_verify_identity() {
     printf("verify identity: identity packets list-checked (%llu), a lost run found, a u32 list past 16 bits counted: as expected\n", (unsigned long long)etr_vkn_ncull_stat("v_id"));
     etr_vkn_ncull_test_reset(1, 1);
 }
+// [cull5 28.11] the phone (fast38 r4 / r8): CULL=1 white surfaces (floor, weapon, gate) with a clean ledger and CULL_TESTS=0 still white -
+// every record had a writer and the kernel's lists were right for the packets that fed them, so nothing checked WHICH surface fed a record.
+// CULL=2 now does (etr_vkn_ncull_surf from the twin of W_DrawInd): the surface that draws record r against the pre-pass packet that fed r
+// this frame - its own list (same address, or the same indices modulo 2^16 at another address / size) and its position stream; a record fed
+// by another surface's list (a wrong slot word, a stale 16 bytes) is ANOTHER SURFACE'S LIST, red.
+static void t_surf() {
+    etr_vkn_ncull_test_reset(2, 1); etr_vkn_ncull_test_every(1);
+    memset(g_arena, 0, 2u << 20);
+    uint8_t *s0 = g_arena, *s1 = g_arena + (1u << 20), *vb = g_arena + (8u << 20), *vb2 = g_arena + (8u << 20) + 4096;
+    float q[6 * 4] = {0, 0, 5, 1, 1, 0, 5, 1, 0, 1, 5, 1, 2, 2, 5, 1, 3, 2, 5, 1, 2, 3, 5, 1}; memcpy(vb, q, sizeof q);
+    uint16_t *ibA = (uint16_t *)(g_arena + (9u << 20)), *ibB = ibA + 64; ibA[0] = 0; ibA[1] = 1; ibA[2] = 2; ibB[0] = 3; ibB[1] = 4; ibB[2] = 5;
+    uint32_t *ibA32 = (uint32_t *)(g_arena + (9u << 20) + 4096); ibA32[0] = 0x10000; ibA32[1] = 0x10001; ibA32[2] = 0x10002;   // (A's indices modulo 2^16)
+    for (int r = 1; r <= 12; r++) { uint32_t w[5] = {0, 1, (uint32_t)(r * 16), 0, 0}; memcpy(s0 + (size_t)r * 20, w, 20); }
+    etr_vkn_ncull_in in{}; in.vs_key = 0x77;
+    in.s0 = {(uint64_t)(uintptr_t)s0, 16384 * 20}; in.s1 = {(uint64_t)(uintptr_t)s1, 1u << 20}; in.isz = 2; in.count = 3;
+    in.nvn_fmt = 1; in.stride = 16; in.vb = {(uint64_t)(uintptr_t)vb, sizeof q};
+    auto rec = [&](int slot) { return (uint64_t)(uintptr_t)(s0 + (size_t)slot * 20); };
+    const uint64_t vr[2] = {(uint64_t)(uintptr_t)vb, sizeof q}, vr2[4] = {(uint64_t)(uintptr_t)vb2, 64, (uint64_t)(uintptr_t)vb, sizeof q}, vro[2] = {(uint64_t)(uintptr_t)vb2, 64};
+    const VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)0x4c0;
+    g_frame = 6000;
+    in.word = 3 | 0x4000; in.ib = (uint64_t)(uintptr_t)ibA; etr_vkn_ncull_note(4, cb, 1200, &in);   // surface A feeds slot 3
+    in.word = 4; in.ib = (uint64_t)(uintptr_t)ibB; etr_vkn_ncull_note(4, cb, 1200, &in);            // surface B feeds slot 4
+    if (g_after) g_after(cb, 4);
+    etr_vkn_ncull_surf(rec(3), (uint64_t)(uintptr_t)ibA, 3, 1, (const uint8_t *)vr, 1);     // A draws A's record: its own list, its stream
+    etr_vkn_ncull_surf(rec(3), (uint64_t)(uintptr_t)ibA32, 3, 2, (const uint8_t *)vr2, 2);  // the same indices as u32 elsewhere, the stream second
+    CHECK_EQ(etr_vkn_ncull_stat("s_chk"), 2); CHECK_EQ(etr_vkn_ncull_stat("s_addr"), 1); CHECK_EQ(etr_vkn_ncull_stat("s_content"), 1);
+    CHECK_EQ(etr_vkn_ncull_stat("s_other"), 0); CHECK_EQ(etr_vkn_ncull_stat("s_vb_yes"), 2);
+    etr_vkn_ncull_surf(rec(4), (uint64_t)(uintptr_t)ibA, 3, 1, (const uint8_t *)vro, 1);    // A draws B's record (the slot mix-up): caught
+    CHECK_EQ(etr_vkn_ncull_stat("s_other"), 1); CHECK_EQ(etr_vkn_ncull_stat("s_vb_no"), 1);
+    etr_vkn_ncull_surf(rec(9), (uint64_t)(uintptr_t)ibA, 3, 1, (const uint8_t *)vr, 1);     // nobody fed slot 9
+    CHECK_EQ(etr_vkn_ncull_stat("s_nosrc"), 1);
+    g_frame = 6003; etr_vkn_ncull_surf(rec(3), (uint64_t)(uintptr_t)ibA, 3, 1, (const uint8_t *)vr, 1);   // fed three frames ago: not this frame's pair
+    CHECK_EQ(etr_vkn_ncull_stat("s_old"), 1); CHECK_EQ(etr_vkn_ncull_stat("s_chk"), 5);
+    etr_vkn_ncull_surf((uint64_t)(uintptr_t)(g_arena + (12u << 20)), (uint64_t)(uintptr_t)ibA, 3, 1, (const uint8_t *)vr, 1);   // not a record of ours: not checked
+    CHECK_EQ(etr_vkn_ncull_stat("s_chk"), 5);
+    CHECK_EQ(etr_vkn_ncull_same_list(ibA, 2, ibA32, 4, 3), 1); CHECK_EQ(etr_vkn_ncull_same_list(ibA, 2, ibB, 2, 3), 0);
+    etr_vkn_ncull_census();
+    etr_vkn_ncull_test_every(16); etr_vkn_ncull_ledger_flush();
+    printf("surfaces: own list by address %llu / content %llu, another surface's list %llu, no packet %llu, other frame %llu: as expected\n",
+           (unsigned long long)etr_vkn_ncull_stat("s_addr"), (unsigned long long)etr_vkn_ncull_stat("s_content"), (unsigned long long)etr_vkn_ncull_stat("s_other"),
+           (unsigned long long)etr_vkn_ncull_stat("s_nosrc"), (unsigned long long)etr_vkn_ncull_stat("s_old"));
+}
 int main() {
     g_arena = (uint8_t *)aligned_alloc(4096, ARENA);
     g_dev.dev = (VkDevice)(uintptr_t)0x5; g_dev.phys = (VkPhysicalDevice)(uintptr_t)0x6; g_dev.props.apiVersion = VK_API_VERSION_1_1;
@@ -736,6 +778,7 @@ int main() {
     t_split();   // [3.15б fix 27.11]
     t_ledger(); t_strip(); t_verify_identity();   // [cull3 28.11]
     t_safety();   // [cull4 28.11]
+    t_surf();     // [cull5 28.11]
     t_kinds();
     t_engine(1);
     etr_vkn_ncull_census();

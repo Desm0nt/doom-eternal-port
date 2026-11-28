@@ -144,6 +144,16 @@ int etr_vkn_ncull_site(uint64_t ind0, int32_t n);
 // draw this surface's full list (W_Draw_B form) instead. etr_vkn_ncull_full_on: the latch (one load; 0 = never ask full_at).
 int etr_vkn_ncull_full_on(void);
 int etr_vkn_ncull_full_at(uint64_t ind);
+// [cull5 28.11] DM_VK_NATIVE_CULL=2: the per-surface identity check. The twin of W_DrawInd (hle_etr_vkn_wrap.c tw_bci, every shading
+// draw of a record; sampled 1 in DM_VK_NATIVE_CULL_EVERY) tells what the surface itself is: its record ind, its own index list (ib, count,
+// NVN index type - the list fwd_direct's W_Draw_B form draws) and its vertex ranges (vb16: nvb x {u64 address, u64 bytes}, the engine's
+// BindVertexBuffers array). Checked against the pre-pass packet that fed that record this frame (its list as the kernel read it, its
+// position stream): the same list (address or content, 16 bits an index as the GS stores them) = the record is this surface's; else the
+// kernel's indices of ANOTHER surface are drawn with this surface's vertices (EQUAL fails: white). Census "ncull surfaces/10s [cull5]".
+void etr_vkn_ncull_surf(uint64_t ind, uint64_t ib, uint32_t count, int nvn_itype, const uint8_t *vb16, int nvb);
+// pure: 1 = the pre-pass list (pib, pisz bytes an index) and the surface's list (sib, sisz) hold the same n indices modulo 2^16 (the GS
+// stores VertexIndex & 0xffff)
+int etr_vkn_ncull_same_list(const void *pib, uint32_t pisz, const void *sib, uint32_t sisz, uint32_t n);
 // pure: a strip (NVN 5) / fan (6) of n indices of isz bytes as the triangle list the GS would see (restart: an index equal to rindex cut to
 // isz bytes starts a new one); out holds up to 3 * n indices of the same size. Returns the indices written (a multiple of 3).
 uint32_t etr_vkn_ncull_assemble(uint32_t prim, int restart, uint32_t rindex, const void *ix, uint32_t isz, uint32_t n, void *out);
@@ -151,4 +161,5 @@ void etr_vkn_ncull_ledger_flush(void);                      // host tests: check
 uint64_t etr_vkn_ncull_stat(const char *name);
 void etr_vkn_ncull_test_reset(int mode, int writer);        // host tests
 void etr_vkn_ncull_test_safe(int on);                       // host tests: DM_VK_NATIVE_CULL_SAFE
+void etr_vkn_ncull_test_every(int n);                       // host tests: DM_VK_NATIVE_CULL_EVERY
 #endif
