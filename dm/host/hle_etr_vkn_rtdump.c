@@ -34,6 +34,7 @@ static _Atomic uint32_t g_cap;            // the frame (vkn_img_frame) being dum
 static _Atomic uint64_t g_next_ns, g_lines; static _Atomic int g_left; static _Atomic uint32_t g_window;
 static _Atomic(vkn_img *) g_seen[RT_MAX]; static _Atomic int g_snap;   // the listed images met in the dumped frame; the picture taken
 static char g_dir[256];
+static uint64_t g_period_ns = 10000000000ull;   // [28.11] DM_VK_NATIVE_DRAWDUMP_RT_MS (10000): the window period (250: every frame of the first seconds of a level)
 
 static const char *cx(uint32_t c) { return c < 13 ? k_ctx[c] : "?"; }
 static int slot_of(const vkn_img *im) { if (!im) return -1; for (int i = 0; i < g_n; i++) if (im->tag == g_tag[i]) return i; return -1; }
@@ -46,7 +47,7 @@ static int capturing(void) {
     if (c && f == c) return 1;
     if (c && f < c) return 0;
     const uint64_t now = vkn_now_ns(); uint64_t nx = atomic_load_explicit(&g_next_ns, RLX);
-    if (now >= nx && atomic_compare_exchange_strong(&g_next_ns, &nx, now + 10000000000ull)) {
+    if (now >= nx && atomic_compare_exchange_strong(&g_next_ns, &nx, now + g_period_ns)) {
         for (int i = 0; i < RT_MAX; i++) atomic_store(&g_seen[i], NULL);
         atomic_store(&g_snap, 0); atomic_store(&g_left, LINES); atomic_fetch_add(&g_window, 1);
         atomic_store(&g_cap, f + 1);
@@ -212,6 +213,7 @@ static void dir_of(const char *dir) {
 }
 int etr_vkn_rtdump_install(void) {
     parse(getenv("DM_VK_NATIVE_DRAWDUMP_RT")); dir_of(NULL);
+    { const char *pm = getenv("DM_VK_NATIVE_DRAWDUMP_RT_MS"); const long ms = pm && *pm ? strtol(pm, NULL, 0) : 10000; g_period_ns = (uint64_t)(ms > 0 ? ms : 10000) * 1000000ull; }
     vkn_rp_set_ev_hook(g_n ? on_ev : NULL);
     if (g_n) {
         char b[160]; int k = 0; for (int i = 0; i < g_n; i++) k += snprintf(b + k, sizeof b - (size_t)k, "%s#%llx", i ? ", " : "", (unsigned long long)g_tag[i]);
