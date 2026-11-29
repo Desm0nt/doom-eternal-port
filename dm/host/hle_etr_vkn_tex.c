@@ -680,10 +680,15 @@ static int image_desc(const tex_t *t, vkn_img_desc *out, VkFormat *vf, int *subp
     if (depth) u |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT; else if (d->flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) u |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     if (d->flags & NVN_TEXTURE_FLAGS_IMAGE) u |= VK_IMAGE_USAGE_STORAGE_BIT;
     // [4.3 28.11] a small colour target of the reduction chains (R11G11B10F / R16F / R32F): the STORAGE usage too, so that its one-draw
-    // full-target passes can be recorded as a compute dispatch (hle_etr_vkn_post.h); its resting layout becomes GENERAL (vkn_rp_rest)
+    // full-target passes can be recorded as a compute dispatch (hle_etr_vkn_post.h); its resting layout becomes GENERAL (vkn_rp_rest).
+    // [4.3 29.11] over the start of an RTALIAS group of the same format (the later, smaller rows of one target's dynamic-resolution steps)
+    // the first row's decision holds: a 1280x720 row never gets STORAGE in its 896x504 step, a group never mixes usages by size
     if (!depth && (u & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && !(u & VK_IMAGE_USAGE_STORAGE_BIT) && etr_vkn_post_want_storage &&
-        vkn_fmt_image_ok(f, type, u | VK_IMAGE_USAGE_STORAGE_BIT, fl) &&
-        etr_vkn_post_want_storage((uint32_t)f, w, h, (uint32_t)d->samples, type == VK_IMAGE_TYPE_2D && layers == 1)) u |= VK_IMAGE_USAGE_STORAGE_BIT;
+        vkn_fmt_image_ok(f, type, u | VK_IMAGE_USAGE_STORAGE_BIT, fl)) {
+        uint32_t gf = 0, gu = 0; int grp = -1;
+        if (!etr_vkn_rtalias_start_usage(t->mem, &gf, &gu) && gf == (uint32_t)f) grp = (gu & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
+        if (etr_vkn_post_want_storage((uint32_t)f, w, h, (uint32_t)d->samples, type == VK_IMAGE_TYPE_2D && layers == 1, grp)) u |= VK_IMAGE_USAGE_STORAGE_BIT;
+    }
     int sub = SUB_NONE;
     const int bc_hide = etr_vkn_bc_hidden ? etr_vkn_bc_hidden(f) : 0;   // [4.3 27.11] BC the model hides (DM_GFX_SIM_GPU): a substitute, as on a device without BC
     if (bc_hide || !vkn_fmt_image_ok(f, type, u, fl)) {

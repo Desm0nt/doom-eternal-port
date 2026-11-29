@@ -51,7 +51,7 @@ static pent g_e[NE]; static _Atomic uint32_t g_ne;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_mode = -1, g_all, g_maxw = 960, g_maxh = 540, g_fmt_ok[NFMT], g_facts;
 static uint64_t g_keys[NKEYS]; static int g_nkeys;
-static _Atomic uint64_t c_seen, c_cand, c_pno[P_N], c_pipes, c_disp, c_keep[R_N], c_storage_rt, c_vf_cmp, c_vf_eq, c_vf_ne, c_vf_lost, c_vf_fail;
+static _Atomic uint64_t c_seen, c_cand, c_pno[P_N], c_pipes, c_disp, c_keep[R_N], c_storage_rt, c_storage_grp_off, c_vf_cmp, c_vf_eq, c_vf_ne, c_vf_lost, c_vf_fail;
 static _Atomic uint64_t c_pno_key[P_N];   // the last fragment key refused for each reason (the census names it)
 
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
@@ -73,11 +73,12 @@ static void facts(void) {   // which of the three formats the device writes as a
     pthread_mutex_unlock(&g_mu);
 }
 static int fmt_index(VkFormat f) { for (int i = 0; i < NFMT; i++) if (k_fmt[i] == f) return i; return -1; }
-int etr_vkn_post_want_storage(uint32_t vk_format, uint32_t w, uint32_t h, uint32_t samples, int plain_2d) {
+int etr_vkn_post_want_storage(uint32_t vk_format, uint32_t w, uint32_t h, uint32_t samples, int plain_2d, int group) {
     INIT();
     if (g_mode <= 0 || !plain_2d || samples > 1 || !w || !h || w > (uint32_t)g_maxw || h > (uint32_t)g_maxh) return 0;
     const int i = fmt_index((VkFormat)vk_format); if (i < 0) return 0;
     facts(); if (!g_fmt_ok[i]) return 0;
+    if (group == 0) { atomic_fetch_add_explicit(&c_storage_grp_off, 1, RLX); return 0; }   // (the first row of its RTALIAS group has none)
     atomic_fetch_add_explicit(&c_storage_rt, 1, RLX);
     return 1;
 }
@@ -235,6 +236,11 @@ static void job_drop(void *p) { job_free(p); }
 
 // ---------------------------------------------------------------- the draw
 static int keep(pent *e, int why) { atomic_fetch_add_explicit(&c_keep[why], 1, RLX); atomic_fetch_add_explicit(&e->keep[why], 1, RLX); return 0; }
+static void before_write(VkCommandBuffer cb) {   // what earlier passes / copies / dispatches wrote is there to read, earlier reads of the target are done
+    const vkn_dep dep = {VKN_S2_VERTEX_SHADER | VKN_S2_FRAGMENT_SHADER | VKN_S2_COLOR_OUTPUT | VKN_S2_COMPUTE | VKN_S2_TRANSFER, VKN_S2_COMPUTE,
+                         VKN_A2_COLOR_WRITE | VKN_A2_SHADER_WRITE | VKN_A2_TRANSFER_WRITE, VKN_A2_SHADER_READ | VKN_A2_SHADER_WRITE, 0};
+    vkn_cmd_dep(cb, &dep);
+}
 static void after_write(VkCommandBuffer cb) {   // the dispatch's texels are there for whatever comes next
     const vkn_dep dep = {VKN_S2_COMPUTE, VKN_S2_ALL_COMMANDS, VKN_A2_SHADER_WRITE, VKN_A2_MEMORY_READ | VKN_A2_MEMORY_WRITE, 0}; vkn_cmd_dep(cb, &dep);
 }
@@ -285,6 +291,7 @@ int etr_vkn_post_try(const etr_vkn_post_draw *d) {
         memset(job->res.cpu, 0, 32);
         vkn_rp_outside(d->rp);   // (the scratch dispatch must not sit inside whatever pass is open)
     } else if (vkn_rp_replace_begin(d->rp, 0)) return keep(e, R_TARGETS);
+    before_write(d->cb);   // (a pass's end orders its attachment writes before compute reads, not a read of the target before this write)
     vkCmdBindPipeline(d->cb, VK_PIPELINE_BIND_POINT_COMPUTE, e->pipe[fi]);
     if (e->heaps) {
         const VkDescriptorSet hs[2] = {vkn_heap_set((const vkn_heap *)etr_vkn_tex_heap_any()), vkn_heap_set((const vkn_heap *)etr_vkn_samp_heap_any())};
@@ -326,7 +333,7 @@ void etr_vkn_post_after(int ctx, vkn_rp_rec *rp, VkCommandBuffer cb) {
 
 // ---------------------------------------------------------------- the census, the switches
 uint64_t etr_vkn_post_stat(const char *n) {
-    static const struct { const char *n; _Atomic uint64_t *p; } t[] = {{"seen", &c_seen}, {"candidates", &c_cand}, {"pipes", &c_pipes}, {"dispatches", &c_disp}, {"storage_rt", &c_storage_rt},
+    static const struct { const char *n; _Atomic uint64_t *p; } t[] = {{"seen", &c_seen}, {"candidates", &c_cand}, {"pipes", &c_pipes}, {"dispatches", &c_disp}, {"storage_rt", &c_storage_rt}, {"storage_grp_off", &c_storage_grp_off},
         {"vf_cmp", &c_vf_cmp}, {"vf_eq", &c_vf_eq}, {"vf_ne", &c_vf_ne}, {"vf_lost", &c_vf_lost}, {"vf_fail", &c_vf_fail},
         {"p_vs", &c_pno[P_VS]}, {"p_class", &c_pno[P_CLASS]}, {"p_stages", &c_pno[P_STAGES]}, {"p_push", &c_pno[P_PUSH]}, {"p_build", &c_pno[P_BUILD]},
         {"k_draw", &c_keep[R_DRAW]}, {"k_tri", &c_keep[R_TRI]}, {"k_state", &c_keep[R_STATE]}, {"k_targets", &c_keep[R_TARGETS]}, {"k_usage", &c_keep[R_USAGE]}, {"k_format", &c_keep[R_FORMAT]},
@@ -348,7 +355,8 @@ void etr_vkn_post_census(void) {
     A("; programs: wanted by key %llu, taken %llu (compute pipelines %llu)", (unsigned long long)atomic_load_explicit(&c_seen, RLX), (unsigned long long)atomic_load_explicit(&c_cand, RLX),
       (unsigned long long)atomic_load_explicit(&c_pipes, RLX));
     for (int i = 0; i < P_N; i++) { const uint64_t v = atomic_load_explicit(&c_pno[i], RLX); if (v) A(", refused: %s %llu (last %016llx)", k_pno[i], (unsigned long long)v, (unsigned long long)atomic_load_explicit(&c_pno_key[i], RLX)); }
-    A("; targets given the STORAGE usage %llu (formats writable: R11G11B10F %d, R16F %d, R32F %d)", (unsigned long long)atomic_load_explicit(&c_storage_rt, RLX), g_fmt_ok[0], g_fmt_ok[1], g_fmt_ok[2]);
+    A("; targets given the STORAGE usage %llu, kept without it as their RTALIAS group's first row %llu (formats writable: R11G11B10F %d, R16F %d, R32F %d)", (unsigned long long)atomic_load_explicit(&c_storage_rt, RLX),
+      (unsigned long long)atomic_load_explicit(&c_storage_grp_off, RLX), g_fmt_ok[0], g_fmt_ok[1], g_fmt_ok[2]);
     const uint32_t n = atomic_load_explicit(&g_ne, memory_order_acquire);
     A("; by fragment key:");
     for (uint32_t i = 0; i < n && k < (int)sizeof b - 200; i++) {

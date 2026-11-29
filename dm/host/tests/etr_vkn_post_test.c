@@ -49,7 +49,7 @@ static vkn_img *mkimg(VkFormat f, uint32_t w, uint32_t h, uint64_t id, int ask) 
     vkn_img_desc d; memset(&d, 0, sizeof d);
     d.type = VK_IMAGE_TYPE_2D; d.format = f; d.w = w; d.h = h; d.d = 1; d.layers = 1; d.levels = 1; d.samples = VK_SAMPLE_COUNT_1_BIT; d.usage = RT;
     if (f == VK_FORMAT_D16_UNORM) d.usage = (d.usage & ~(VkImageUsageFlags)VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-    else if (ask && etr_vkn_post_want_storage((uint32_t)f, w, h, 1, 1)) d.usage |= VK_IMAGE_USAGE_STORAGE_BIT;   // as hle_etr_vkn_tex.c
+    else if (ask && etr_vkn_post_want_storage((uint32_t)f, w, h, 1, 1, -1)) d.usage |= VK_IMAGE_USAGE_STORAGE_BIT;   // as hle_etr_vkn_tex.c
     vkn_img *im = vkn_img_create(&d, id, NULL);
     if (im) vkn_img_bind(im);
     return im;
@@ -139,10 +139,15 @@ static void test_programs(void) {
     CHECK_EQ(prog(&P1, 0xaaaa0001, FX(k_post_down_frag), FX(k_post_pass_vert), 0, 0), 1);
     CHECK_EQ(prog(&P7, 0xaaaa0006, FX(k_post_nofc_frag), FX(k_post_pass_vert), 0, 0), 1);   // (the reset forgot it)
     // the targets: small R11G11B10F / R16F / R32F only
-    CHECK(etr_vkn_post_want_storage(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 640, 360, 1, 1)); CHECK(etr_vkn_post_want_storage(VK_FORMAT_R16_SFLOAT, 2, 2, 1, 1));
-    CHECK(etr_vkn_post_want_storage(VK_FORMAT_R32_SFLOAT, 960, 540, 1, 1));
-    CHECK(!etr_vkn_post_want_storage(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 1280, 720, 1, 1)); CHECK(!etr_vkn_post_want_storage(VK_FORMAT_R8G8B8A8_UNORM, 64, 64, 1, 1));
-    CHECK(!etr_vkn_post_want_storage(VK_FORMAT_R16_SFLOAT, 64, 64, 4, 1)); CHECK(!etr_vkn_post_want_storage(VK_FORMAT_R16_SFLOAT, 64, 64, 1, 0));
+    CHECK(etr_vkn_post_want_storage(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 640, 360, 1, 1, -1)); CHECK(etr_vkn_post_want_storage(VK_FORMAT_R16_SFLOAT, 2, 2, 1, 1, -1));
+    CHECK(etr_vkn_post_want_storage(VK_FORMAT_R32_SFLOAT, 960, 540, 1, 1, -1));
+    // [4.3 29.11] an RTALIAS group of the same format at its storage: its first row's decision holds (a small step of a big target: none)
+    { const uint64_t g0 = etr_vkn_post_stat("storage_grp_off");
+      CHECK(!etr_vkn_post_want_storage(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 896, 504, 1, 1, 0)); CHECK(etr_vkn_post_want_storage(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 632, 356, 1, 1, 1));
+      CHECK(!etr_vkn_post_want_storage(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 1280, 720, 1, 1, 1));   // (the size rule still holds: such an image does not fit its group anyway)
+      CHECK_EQ(etr_vkn_post_stat("storage_grp_off") - g0, 1); }
+    CHECK(!etr_vkn_post_want_storage(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 1280, 720, 1, 1, -1)); CHECK(!etr_vkn_post_want_storage(VK_FORMAT_R8G8B8A8_UNORM, 64, 64, 1, 1, -1));
+    CHECK(!etr_vkn_post_want_storage(VK_FORMAT_R16_SFLOAT, 64, 64, 4, 1, -1)); CHECK(!etr_vkn_post_want_storage(VK_FORMAT_R16_SFLOAT, 64, 64, 1, 0, -1));
     printf("programs: taken %llu, pipelines %llu\n", (unsigned long long)etr_vkn_post_stat("candidates"), (unsigned long long)etr_vkn_post_stat("pipes"));
 }
 
@@ -259,7 +264,7 @@ static void test_verify(void) {
 static void test_off(void) {
     switches("0", NULL);
     CHECK_EQ(etr_vkn_post_mode(), 0);
-    CHECK(!etr_vkn_post_want_storage(VK_FORMAT_R16_SFLOAT, 64, 64, 1, 1)); CHECK(!etr_vkn_post_key_wanted(0xda789995ff7ce10dull));
+    CHECK(!etr_vkn_post_want_storage(VK_FORMAT_R16_SFLOAT, 64, 64, 1, 1, -1)); CHECK(!etr_vkn_post_key_wanted(0xda789995ff7ce10dull));
     CHECK_EQ(prog(&P1, 0xda789995ff7ce10dull, FX(k_post_down_frag), FX(k_post_pass_vert), 0, 0), 0);
     vkn_img *a = mkimg(VK_FORMAT_R16_SFLOAT, 64, 64, 0x300, 1); CHECK(a && !(a->d.usage & VK_IMAGE_USAGE_STORAGE_BIT));
     VkCommandBuffer cb = frame_begin(); const vkn_rp_att ca = {a, 0, 0, 0}; vkn_rp_targets(g_rec[0], 1, &ca, NULL);

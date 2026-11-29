@@ -30,8 +30,11 @@ extern "C" {
 int etr_vkn_post_mode(void) __attribute__((weak));   // 0 off, 1 on, 2 verify (after etr_vkn_post_install)
 void etr_vkn_post_install(void) __attribute__((weak));
 void etr_vkn_post_census(void) __attribute__((weak));
-// hle_etr_vkn_tex.c, at the creation of a colour target: 1 = give it the STORAGE usage too (the caller checks the device takes it)
-int etr_vkn_post_want_storage(uint32_t vk_format, uint32_t w, uint32_t h, uint32_t samples, int plain_2d) __attribute__((weak));
+// hle_etr_vkn_tex.c, at the creation of a colour target: 1 = give it the STORAGE usage too (the caller checks the device takes it).
+// group: -1 = no RTALIAS group of this format starts at its storage; 0 / 1 = the group's first image has no / the STORAGE usage - then
+// that decision holds (a smaller dynamic-resolution step of a big target stays without it: counted `storage_grp_off`), so the images of
+// one group never differ in usage (memory requirements, UBWC / AFBC) by their size alone.
+int etr_vkn_post_want_storage(uint32_t vk_format, uint32_t w, uint32_t h, uint32_t samples, int plain_2d, int group) __attribute__((weak));
 
 // hle_etr_vkn_draw.c, when a graphics program is built (any thread): its final fragment / vertex words and its set layout's bindings.
 typedef struct etr_vkn_post_prog {
