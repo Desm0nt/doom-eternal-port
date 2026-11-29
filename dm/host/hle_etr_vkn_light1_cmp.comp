@@ -1,0 +1,25 @@
+#version 450
+// [ETERNAL route B, roadmap 4.4 29.11] DM_VK_NATIVE_LIGHT1=2: a target of the light / fog pass after the recorded stream (a) against the
+// scratch image the merged stream (=3) wrote from the same inputs (b), texel by texel, bit by bit (the 4.3 comparison, the same words).
+// r: 0 texels that differ, 1..4 the largest |a - b| of each channel as float bits (non-negative floats order as their bits), 5 texels
+// compared, 6 texels whose difference is not a number (a NaN on one side only, or infinities).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D A;
+layout(set = 0, binding = 1) uniform sampler2D B;
+layout(set = 0, binding = 2, std430) buffer R { uint r[8]; };
+layout(push_constant) uniform P { uint channels; };
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy); ivec2 sz = textureSize(B, 0);
+    if (p.x >= sz.x || p.y >= sz.y) return;
+    vec4 a = texelFetch(A, p, 0), b = texelFetch(B, p, 0);
+    atomicAdd(r[5], 1u);
+    bool ne = false, nan = false;
+    for (uint c = 0u; c < channels && c < 4u; c++) {
+        if (floatBitsToUint(a[c]) == floatBitsToUint(b[c])) continue;
+        ne = true;
+        float d = abs(a[c] - b[c]);
+        if (isnan(d) || isinf(d)) nan = true; else atomicMax(r[1u + c], floatBitsToUint(d));
+    }
+    if (ne) atomicAdd(r[0], 1u);
+    if (nan) atomicAdd(r[6], 1u);
+}

@@ -593,6 +593,41 @@ static void test_fbdepth(void) {
     }
     vkn_rp_fbbreak_set(1); vkn_rp_fbdepth_set(1);
 }
+// [4.4 29.11] vkn_rp_hold: a dependency held across the open pass runs right after the pass ends (the validator: a barrier inside a pass
+// is an error, so the callback's barrier proves where it lands), once; refused without an open pass / with one held; the work counter
+// (+1 a pass begin, an outside call, an image clear), the draws of the open pass; a recording that ends with one held runs it at its close.
+static int g_hold_runs; static vkn_rp_rec *g_hold_r;
+static void hold_cb(VkCommandBuffer cb, void *u) {
+    CHECK(u == (void *)&g_hold_runs); CHECK(!vkn_rp_is_open(g_hold_r)); g_hold_runs++;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 0, NULL);
+}
+static void test_hold(void) {
+    vkn_rp_stats a, b; vkn_rp_stats_get(&a);
+    const uint32_t slot = 0;
+    vkn_mtf_wait(g_slot_serial[3][slot], UINT64_MAX);
+    VkCommandBuffer cb = vkn_mtf_begin(3, slot); vkn_rp_rec *r = g_rec[3]; vkn_rp_rec_begin(r, cb, slot); g_hold_r = r; g_hold_runs = 0;
+    vkn_rp_att ac = {g_col[3], 0, 0, 0}, az = {g_dep, 0, 0, 0};
+    vkn_rp_targets(r, 1, &ac, &az);
+    CHECK_EQ(vkn_rp_hold(r, hold_cb, &g_hold_runs), 0);                // no pass open
+    const uint64_t w0 = vkn_rp_work(r);
+    CHECK_EQ(vkn_rp_pass_draws(r), 0);
+    CHECK_EQ(vkn_rp_inside(r, NULL), 0); CHECK_EQ(vkn_rp_work(r), w0 + 1); CHECK_EQ(vkn_rp_pass_draws(r), 1);
+    CHECK_EQ(vkn_rp_hold(r, hold_cb, &g_hold_runs), 1); CHECK(vkn_rp_held(r));
+    CHECK_EQ(vkn_rp_hold(r, hold_cb, &g_hold_runs), 0);                // one at a time
+    CHECK_EQ(vkn_rp_inside(r, NULL), 0); CHECK_EQ(vkn_rp_pass_draws(r), 2); CHECK(vkn_rp_is_open(r));   // the next draw: the same pass
+    CHECK_EQ(g_hold_runs, 0);
+    vkn_rp_outside_why(r, VKN_RP_WHY_BARRIER);                         // the end: then the held one, outside the pass
+    CHECK_EQ(g_hold_runs, 1); CHECK(!vkn_rp_held(r)); CHECK_EQ(vkn_rp_work(r), w0 + 2); CHECK_EQ(vkn_rp_pass_draws(r), 0);
+    vkn_rp_outside(r); CHECK_EQ(g_hold_runs, 1); CHECK_EQ(vkn_rp_work(r), w0 + 3);   // (once)
+    uint32_t n = 9; vkn_rp_att col[VKN_RP_COLORS], dep; int hd = 0;
+    CHECK_EQ(vkn_rp_cur_set(r, &n, col, &dep, &hd), 0); CHECK_EQ(n, 1); CHECK(col[0].img == g_col[3]); CHECK(hd && dep.img == g_dep);
+    CHECK_EQ(vkn_rp_inside(r, NULL), 0); CHECK_EQ(vkn_rp_hold(r, hold_cb, &g_hold_runs), 1);
+    vkn_rp_rec_close(r); CHECK_EQ(g_hold_runs, 2);                     // the close ends the pass: the held one runs before vkEndCommandBuffer
+    vkn_mtf_end(3); g_slot_serial[3][slot] = vkn_mtf_queue(3); vkn_mtf_flush();
+    CHECK(vkn_mtf_wait(g_slot_serial[3][slot], UINT64_MAX));
+    vkn_rp_stats_get(&b);
+    CHECK_EQ(b.holds - a.holds, 2); CHECK_EQ(b.holds_refused - a.holds_refused, 2); CHECK_EQ(b.holds_run - a.holds_run, 2);
+}
 // [ghostfix] DM_VK_NATIVE_DEPTH_GENERAL: 1 (default) = depth rests in GENERAL, depth attachment initial/final/subpass layout GENERAL,
 // dep[0] includes FRAGMENT_SHADER/SHADER_READ; 0 = legacy SHADER_READ_ONLY_OPTIMAL / DEPTH_STENCIL_ATTACHMENT_OPTIMAL.
 static void test_depth_general(void) {
@@ -656,6 +691,7 @@ int main(void) {
     test_depth_general();   // [ghostfix]
     test_stamps();   // [ovl 27.11]
     test_split();    // [P3]
+    test_hold();     // [4.4 29.11]
     vkn_mtf_stats s; vkn_mtf_stats_get(&s);
     printf("stats: begins %llu queued %llu flushes %llu submits %llu early %llu ring waits %llu gates %llu forced %llu prologues %llu presents %llu fails %llu/%llu\n",
            (unsigned long long)s.begins, (unsigned long long)s.queued, (unsigned long long)s.flushes, (unsigned long long)s.submits, (unsigned long long)s.early_flushes,
