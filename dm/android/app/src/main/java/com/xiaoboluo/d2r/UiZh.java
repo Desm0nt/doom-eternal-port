@@ -166,6 +166,8 @@ final class UiZh {
         "; a second finger resizes it; − / + with none chosen resize all; Hide takes the chosen out of the game; Add… brings L3 / R3 and hidden ones; Name… sets a label", "；第二根手指调整大小；未选中按钮时 − / + 调整全部；“隐藏”把所选按钮移出游戏；“添加…”可加入 L3 / R3 和已隐藏的按钮；“命名…”设置按钮文字",
         "Up to %d characters; empty = the default (%s)", "最多 %d 个字符；留空 = 默认（%s）",
         // [front] FpsOverlay: the throttle dot's explanation (long press on the counter)
+        "Numbers: frames a second, frame time average/worst (ms), C = the processor's work a frame, G = the graphics chip's work a frame (ms). In yellow: what limits the frame.",
+        "数字：每秒帧数、帧时间 平均/最差（毫秒）、C = 每帧处理器工作时间、G = 每帧显卡工作时间（毫秒）。黄色：限制帧率的一方。",
         "The phone is hot and has cut its clocks: the frame rate may drop", "手机过热，已大幅降低频率：帧率可能下降",
         "The phone is warm and has lowered its clocks a little", "手机已发热，频率略有降低",
         "No throttling: the phone runs at full speed", "没有降频：手机正以全速运行",

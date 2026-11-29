@@ -434,7 +434,8 @@ JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativePadAxes(JNIEnv *e
 // [DOOM] frame counter for the on-screen overlay: {fps, mean frame ms, max frame ms, mean GPU ms (-1 unknown)} over the last 0.5 s
 void dm_frame_stats(float out[4]);
 JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeFrameStats(JNIEnv *env, jclass cls, jfloatArray out) {
-    (void)cls; float v[4]; dm_frame_stats(v); (*env)->SetFloatArrayRegion(env, out, 0, 4, v);
+    (void)cls; float v[6]; void dm_frame_stats_n(float *o, int n); dm_frame_stats_n(v, 6);   // [fps-counter] + CPU ms, CPU kind: as many as the array holds
+    jsize nv_ = out ? (*env)->GetArrayLength(env, out) : 0; if (nv_ > 6) nv_ = 6; if (nv_ > 0) (*env)->SetFloatArrayRegion(env, out, 0, nv_, v);
 }
 // [replay 27.11] game anchors for frontend-common TouchReplay (hle_eternal_ui.c, the console Printf hook): kind 0 launch / 1 load / 2 map /
 // 3 video; n = 0: count so far, n >= 1: CLOCK_MONOTONIC ns of the n-th (= SystemClock.uptimeMillis() x 1e6), -1 = not yet / no hook in this build

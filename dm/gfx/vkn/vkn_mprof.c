@@ -1,6 +1,7 @@
 // [ETERNAL route B 2.8 / 2.10] vkn_mprof (vkn_mprof.h): what the frame of the multi-context recording costs, by context, pass and draw part.
 // No game addresses. The levels, the line formats and the thread rules are in the header.
-// Query pool: one for every context x ring slot region (QPR stamps: [0] top, [1] bottom, [2] / [3] the canary, [4 + 2i] / [5 + 2i] segment i
+// Query pool: one for every context x ring slot region (QPR stamps: [0] top, [1] bottom, [2] / [3] the canary, [4] / [5] the end of part A /
+// the start of the tail of a P3-split recording (level >= 1, vkn_mprof_rec_switch), [6 + 2i] / [7 + 2i] segment i
 // of a detailed recording). A region is reset at the top of the recording that writes it and read at the next begin of the same context and
 // ring slot (vkn_mtf_begin waited for that buffer's last submission: the stamps are final, read without a wait). A recording that was
 // begun but never submitted leaves its region unavailable (VK_NOT_READY: counted "unready", nothing merged).
@@ -22,7 +23,7 @@
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
 enum { RIMG = 64, TSET = 1024 };   // [0.6] images noted a draw / distinct images tracked a pass
-enum { RING = VKN_MT_RING, MAXSEG = 160, QPR = 4 + 2 * MAXSEG, FR = 8, KMAX = 768, TOP = 20, CUM = 1024, DPERIOD = 64, THR = 16 };
+enum { RING = VKN_MT_RING, MAXSEG = 160, QPR = 6 + 2 * MAXSEG, FR = 8, KMAX = 768, TOP = 20, CUM = 1024, DPERIOD = 64, THR = 16 };
 enum { SEG_PASS = 1, SEG_COMP = 2 };
 
 static const uint32_t k_canary_spv[] = {
@@ -34,9 +35,9 @@ vkn_mprof_hot vkn_mprof_h[VKN_MP_CTX] __attribute__((aligned(64)));
 
 typedef struct seg { uint8_t kind, ncolor, samples, pad; uint32_t fmt0, dfmt, w, h, d0, draws, disp; uint64_t key; float load_mb, store_mb;
                      float ib_mb, vb_mb, tex_mb; uint32_t ntex, nind, nrd; } seg;   // [0.6 27.11] what its draws read (level 3: vkn_mprof_read_note)
-typedef struct slotrec { int pending, detail, canary; uint64_t frame, epoch; uint32_t nseg, over, tag; seg s[MAXSEG]; } slotrec;   // [3.5 26.11] tag: vkn_mprof_rec_tag
+typedef struct slotrec { int pending, detail, canary, split; uint64_t frame, epoch; uint32_t nseg, over, tag; seg s[MAXSEG]; } slotrec;   // [fps 29.11] split: [4] / [5] stamped   // [3.5 26.11] tag: vkn_mprof_rec_tag
 typedef struct ctxst {
-    VkCommandBuffer cb; uint32_t slot; int rec, ts, detail, pass_open, in_group, canary;
+    VkCommandBuffer cb; uint32_t slot; int rec, ts, detail, pass_open, in_group, canary, a_end;   // [fps 29.11] a_end: part A's end stamped
     uint64_t frame, epoch, last_epoch, t0;
     uint32_t passes, disp, draws0;
     slotrec sl[RING];
@@ -57,10 +58,14 @@ typedef struct epoch {
     double ib_mb, vb_mb, tex_mb; uint32_t ntex, nrd;   // [0.6 27.11]
     kind k[KMAX];
 } epoch;
-typedef struct fent { uint64_t tag, top, bot, busy, canary; uint32_t n, cls; } fent;   // [3.5 26.11] cls: the classes (vkn_mprof_rec_tag) of its recordings, a bit each
+// [fps 29.11] the frame's recordings [top, bottom] (wrap-safe ticks): their union is the frame's GPU busy time (last_gpu_ms: the on-screen
+// counter, ADPF, the [drs] mode); `busy` sums them (a recording the GPU overlaps with another counts twice there)
+enum { FIV = 32 };
+typedef struct fiv { uint64_t a, b; } fiv;
+typedef struct fent { uint64_t tag, top, bot, busy, canary; uint32_t n, cls, niv; fiv iv[FIV]; } fent;   // [3.5 26.11] cls: the classes (vkn_mprof_rec_tag) of its recordings, a bit each
 
 static struct {
-    int level, stamps0; uint32_t nctx; char names[VKN_MP_CTX][32]; uint64_t (*pass_key)(uint32_t);
+    int level, stamps0; uint32_t nctx; char names[VKN_MP_CTX][32]; uint64_t (*pass_key)(uint32_t); uint8_t parent[VKN_MP_CTX];   // [fps 29.11] parent
     int ts_tried, ts_ok; VkDevice dev; VkQueryPool qp; double period_ns; uint64_t mask;
     uint64_t detail_ns; _Atomic uint64_t next_detail_ns, epoch;
     pthread_mutex_t mu;
@@ -70,7 +75,7 @@ static struct {
     double canary_last_us, canary_best_us, w_canary_us; uint64_t canary_n, w_canary_n;
     // frames, windows (under mu)
     fent fr[FR];
-    uint64_t w_frames, w_span, w_busy, w_ctx_ticks[VKN_MP_CTX], w_ctx_n[VKN_MP_CTX];
+    uint64_t w_frames, w_span, w_busy, w_uni, w_ctx_ticks[VKN_MP_CTX], w_ctx_n[VKN_MP_CTX];   // [fps 29.11] w_uni: union of the recordings
     // [3.5 26.11] by class (vkn_mprof_rec_tag): recordings of each context, frames whose recordings were all of one class, mixed frames
     uint64_t w_tag_ticks[VKN_MP_TAGS][VKN_MP_CTX], w_tag_n[VKN_MP_TAGS][VKN_MP_CTX], w_tag_fr[VKN_MP_TAGS], w_tag_busy[VKN_MP_TAGS], w_tag_mixed;
     char tag_names[VKN_MP_TAGS][24];
@@ -82,7 +87,7 @@ static struct {
 static ctxst *g_c;   // [VKN_MP_CTX]
 // always-on counters (any thread)
 static _Atomic uint64_t c_recs[VKN_MP_CTX], c_rec_ns[VKN_MP_CTX], c_passes, c_draws, c_disp, c_frames, c_ts_recs, c_unready, c_bad, c_lost, c_detail, c_segs, c_over,
-                        c_canary, c_canary_fail, c_frames_gpu;
+                        c_canary, c_canary_fail, c_frames_gpu, c_switches;   // [fps 29.11] c_switches: vkn_mprof_rec_switch
 // draw parts per thread (level 3)
 static _Atomic uint64_t t_acc[THR][VKN_MP_DPARTS], t_samples[THR]; static _Atomic int t_tid[THR]; static _Atomic uint32_t t_n;
 static __thread int t_slot = -1;
@@ -134,6 +139,26 @@ void vkn_mprof_pass_mb(const vkn_mprof_pass *p, double *load_mb, double *store_m
     *load_mb = ld; *store_mb = st;
 }
 
+// [fps 29.11] vkn_mprof.h: the union of n intervals, sorted by start (insertion sort on the stack: n is ~13 a frame), overlaps merged
+uint64_t vkn_mprof_union_ticks(const uint64_t *iv, uint32_t n, uint64_t base, uint64_t mask) {
+    uint64_t a[64], b[64]; uint32_t k = 0;
+    for (uint32_t i = 0; i < n && k < 64; i++) {
+        uint64_t x = (iv[2 * i] - base) & mask, y = (iv[2 * i + 1] - base) & mask;
+        if (x > (mask >> 1)) x = 0;                 // (before base: never, base is the frame's first top)
+        if (y < x || y > (mask >> 1)) continue;     // a bottom before its top / garbage: left out
+        uint32_t j = k++;
+        while (j && a[j - 1] > x) { a[j] = a[j - 1]; b[j] = b[j - 1]; j--; }
+        a[j] = x; b[j] = y;
+    }
+    uint64_t sum = 0, cs = 0, ce = 0;
+    for (uint32_t i = 0; i < k; i++) {
+        if (i && a[i] <= ce) { if (b[i] > ce) ce = b[i]; continue; }
+        if (i) sum += ce - cs;
+        cs = a[i]; ce = b[i];
+    }
+    return k ? sum + (ce - cs) : 0;
+}
+
 // ---- init ----
 int vkn_mprof_init(const vkn_mprof_cfg *cfg) {
     if (!cfg || !cfg->nctx || cfg->nctx > VKN_MP_CTX) { vkn_logf(RED "mprof: %u contexts: not 1..%d, no measurement", cfg ? cfg->nctx : 0, VKN_MP_CTX); return -1; }
@@ -141,6 +166,7 @@ int vkn_mprof_init(const vkn_mprof_cfg *cfg) {
     g.level = cfg->level < 0 ? 0 : cfg->level > 3 ? 3 : cfg->level; g.nctx = cfg->nctx; g.pass_key = cfg->pass_key; g.stamps0 = cfg->stamps0 != 0;
     for (uint32_t i = 0; i < g.nctx; i++) snprintf(g.names[i], sizeof g.names[i], "%s", cfg->ctx_names && cfg->ctx_names[i] ? cfg->ctx_names[i] : "ctx");
     if (!cfg->ctx_names) for (uint32_t i = 0; i < g.nctx; i++) snprintf(g.names[i], sizeof g.names[i], "ctx%u", i);
+    for (uint32_t i = 0; i < VKN_MP_CTX; i++) g.parent[i] = (uint8_t)(cfg->ctx_parent && i < g.nctx && cfg->ctx_parent[i] < g.nctx ? cfg->ctx_parent[i] : i);   // [fps 29.11]
     g.steps = cfg->canary_steps ? cfg->canary_steps : 4096;
     g.ref_us = (cfg->canary_ref_us > 0 ? cfg->canary_ref_us : 238.0) * (double)g.steps / 4096.0;   // (a chain: time ~ steps)
     g.detail_ns = (uint64_t)(cfg->detail_s ? cfg->detail_s : g.level >= 2 ? 2 : 10) * 1000000000ull;
@@ -253,7 +279,9 @@ static void frame_add_locked(fent *e) {
         if (m & (m - 1)) g.w_tag_mixed++;
         else { const int k = __builtin_ctz(m); if (k < VKN_MP_TAGS) { g.w_tag_fr[k]++; g.w_tag_busy[k] += e->busy; } }
     }
-    g.last_gpu_ms = (double)e->busy * g.period_ns / 1e6;
+    const uint64_t uni = vkn_mprof_union_ticks(&e->iv[0].a, e->niv, e->top, g.mask);   // [fps 29.11]
+    g.w_uni += uni;
+    g.last_gpu_ms = (double)uni * g.period_ns / 1e6;
     atomic_fetch_add_explicit(&c_frames_gpu, 1, RLX);
 }
 static void harvest(uint32_t ctx, uint32_t slot) {
@@ -261,23 +289,31 @@ static void harvest(uint32_t ctx, uint32_t slot) {
     if (!sl->pending) return;
     sl->pending = 0;
     const uint32_t base = qbase(ctx, slot);
-    uint64_t t[2], cn[2] = {0, 0};
+    uint64_t t[2], cn[2] = {0, 0}, ab[2] = {0, 0};
     if (vkGetQueryPoolResults(g.dev, g.qp, base, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) { atomic_fetch_add_explicit(&c_unready, 1, RLX); return; }
+    // [fps 29.11] a split recording at level >= 1: [t0, end of A] + [start of the tail, t1] (its chunks are stamped on their own)
+    const int split = sl->split && vkGetQueryPoolResults(g.dev, g.qp, base + 4, 2, sizeof ab, ab, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
+                      ((ab[0] - t[0]) & g.mask) <= ((t[1] - t[0]) & g.mask) && ((ab[1] - ab[0]) & g.mask) <= ((t[1] - ab[0]) & g.mask);
+    const uint64_t ticks = split ? ((ab[0] - t[0]) & g.mask) + ((t[1] - ab[1]) & g.mask) : (t[1] - t[0]) & g.mask;
+    const uint32_t pc = g.parent[ctx];
     const double rec_ms = tick_ms(t[0], t[1]);
     if (!(rec_ms >= 0 && rec_ms < 2000.0)) { atomic_fetch_add_explicit(&c_bad, 1, RLX); return; }
     int canary_ok = 0;
     if (sl->canary) canary_ok = vkGetQueryPoolResults(g.dev, g.qp, base + 2, 2, sizeof cn, cn, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && ((cn[1] - cn[0]) & g.mask) > 0;
     int det_ok = 0;
-    if (sl->detail && sl->nseg) det_ok = vkGetQueryPoolResults(g.dev, g.qp, base + 4, 2 * sl->nseg, sizeof(uint64_t) * 2 * sl->nseg, c->q, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS;
+    if (sl->detail && sl->nseg) det_ok = vkGetQueryPoolResults(g.dev, g.qp, base + 6, 2 * sl->nseg, sizeof(uint64_t) * 2 * sl->nseg, c->q, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS;
     atomic_fetch_add_explicit(&c_ts_recs, 1, RLX);
     pthread_mutex_lock(&g.mu);
-    g.w_ctx_ticks[ctx] += (t[1] - t[0]) & g.mask; g.w_ctx_n[ctx]++;
-    if (sl->tag && sl->tag < VKN_MP_TAGS) { g.w_tag_ticks[sl->tag][ctx] += (t[1] - t[0]) & g.mask; g.w_tag_n[sl->tag][ctx]++; }   // [3.5 26.11]
+    g.w_ctx_ticks[pc] += ticks; g.w_ctx_n[pc] += pc == ctx;   // [fps 29.11] a chunk's time to its parent (a recording each: the parent's)
+    if (sl->tag && sl->tag < VKN_MP_TAGS) { g.w_tag_ticks[sl->tag][pc] += ticks; g.w_tag_n[sl->tag][pc] += pc == ctx; }   // [3.5 26.11]
     fent *f = &g.fr[sl->frame % FR];
     if (f->tag != sl->frame || !f->n) { frame_add_locked(f); memset(f, 0, sizeof *f); f->tag = sl->frame; f->top = t[0]; f->bot = t[1]; }
     if (((t[0] - f->top) & g.mask) > (g.mask >> 1)) f->top = t[0];   // earlier (wrap-safe compare)
     if (((f->bot - t[1]) & g.mask) > (g.mask >> 1)) f->bot = t[1];
-    f->busy += (t[1] - t[0]) & g.mask; f->n++; f->cls |= 1u << (sl->tag < VKN_MP_TAGS ? sl->tag : 0);
+    f->busy += ticks; f->n++; f->cls |= 1u << (sl->tag < VKN_MP_TAGS ? sl->tag : 0);
+    if (split && f->niv + 1 < FIV) { f->iv[f->niv].a = t[0]; f->iv[f->niv].b = ab[0]; f->niv++; f->iv[f->niv].a = ab[1]; f->iv[f->niv].b = t[1]; f->niv++; }
+    else if (f->niv < FIV) { f->iv[f->niv].a = t[0]; f->iv[f->niv].b = t[1]; f->niv++; }   // [fps 29.11] (more than FIV recordings a frame: never
+    else { fiv *l = &f->iv[FIV - 1]; if (((t[1] - l->b) & g.mask) < (g.mask >> 1)) l->b = t[1]; }    // with 13 contexts; the rest extends the last)
     if (sl->canary) {
         if (canary_ok) {
             const double us = (double)((cn[1] - cn[0]) & g.mask) * g.period_ns / 1000.0;
@@ -293,21 +329,21 @@ static void harvest(uint32_t ctx, uint32_t slot) {
             memset(e, 0, sizeof *e); e->id = sl->epoch; e->frame = sl->frame; e->start_ns = now(); e->top = t[0]; e->bot = t[1];
         }
         if (sl->epoch == e->id) {
-            e->nrep++; if (ctx < 32) e->ctxmask |= 1u << ctx;
+            e->nrep++; if (pc < 32) e->ctxmask |= 1u << pc;
             if (((t[0] - e->top) & g.mask) > (g.mask >> 1)) e->top = t[0];
             if (((e->bot - t[1]) & g.mask) > (g.mask >> 1)) e->bot = t[1];
-            e->ctx_ms[ctx] += rec_ms; e->over += sl->over;
+            e->ctx_ms[pc] += split ? (double)ticks * g.period_ns / 1e6 : rec_ms; e->over += sl->over;
             if (det_ok) for (uint32_t i = 0; i < sl->nseg; i++) {
                 const seg *s = &sl->s[i];
                 const double ms = tick_ms(c->q[2 * i], c->q[2 * i + 1]);
                 if (!(ms >= 0 && ms < 2000.0)) continue;
-                e->seg_ms += ms; e->nseg++; e->ctx_seg[ctx]++; e->load_mb += s->load_mb; e->store_mb += s->store_mb;
+                e->seg_ms += ms; e->nseg++; e->ctx_seg[pc]++; e->load_mb += s->load_mb; e->store_mb += s->store_mb;
                 if (s->kind == SEG_PASS) e->npasses++; else e->ngroups++;
-                uint32_t k = 0; for (; k < e->nk; k++) if (kind_eq(&e->k[k], ctx, s)) break;
+                uint32_t k = 0; for (; k < e->nk; k++) if (kind_eq(&e->k[k], pc, s)) break;   // [fps 29.11] a chunk's passes: the parent's kinds
                 if (k == e->nk) {
                     if (e->nk >= KMAX) continue;
                     kind *n = &e->k[e->nk++]; memset(n, 0, sizeof *n);
-                    n->kind = s->kind; n->ncolor = s->ncolor; n->samples = s->samples; n->ctx = (uint8_t)ctx; n->fmt0 = s->fmt0; n->dfmt = s->dfmt; n->w = s->w; n->h = s->h; n->key = s->key;
+                    n->kind = s->kind; n->ncolor = s->ncolor; n->samples = s->samples; n->ctx = (uint8_t)pc; n->fmt0 = s->fmt0; n->dfmt = s->dfmt; n->w = s->w; n->h = s->h; n->key = s->key;
                 }
                 kind *n = &e->k[k]; n->n++; n->draws += s->draws; n->disp += s->disp; n->ms += ms; n->load_mb += s->load_mb; n->store_mb += s->store_mb;
                 n->ib_mb += s->ib_mb; n->vb_mb += s->vb_mb; n->tex_mb += s->tex_mb; n->ntex += s->ntex; n->nind += s->nind; n->nrd += s->nrd;   // [0.6]
@@ -320,19 +356,21 @@ static void harvest(uint32_t ctx, uint32_t slot) {
 }
 
 // ---- the recorder ----
+static void group_close(ctxst *c, VkCommandBuffer cb, uint32_t ctx);
+static void seg_close(ctxst *c, VkCommandBuffer cb, uint32_t ctx);
 void vkn_mprof_rec_begin_(uint32_t ctx, uint32_t slot, VkCommandBuffer cb, uint64_t frame) {
     if (ctx >= g.nctx || slot >= RING || !cb) return;
     ctxst *c = &g_c[ctx];
     if (c->rec) atomic_fetch_add_explicit(&c_lost, 1, RLX);   // the previous recording never closed
     c->rec = 1; c->cb = cb; c->slot = slot; c->frame = frame; c->t0 = now();
-    c->passes = c->disp = 0; c->pass_open = c->in_group = c->canary = 0; c->detail = 0; c->ts = 0;
+    c->passes = c->disp = 0; c->pass_open = c->in_group = c->canary = 0; c->detail = 0; c->ts = 0; c->a_end = 0;
     c->draws0 = vkn_mprof_h[ctx].draws;
     vkn_mprof_h[ctx].rd = vkn_mprof_h[ctx].rpend = 0; c->p_ib = c->p_vb = 0; c->p_ind = c->p_n = c->p_nimg = 0;   // [0.6]
     if ((g.level < 1 && !g.stamps0) || !ts_ready()) return;
     harvest(ctx, slot);
     if (g.level < 1) {   // [3.14] level 0 with stamps: the two of the recording, nothing else
         slotrec *s0 = &c->sl[slot];
-        s0->nseg = s0->over = 0; s0->detail = 0; s0->canary = 0; s0->frame = frame; s0->epoch = 0; s0->tag = 0;
+        s0->nseg = s0->over = 0; s0->detail = 0; s0->canary = 0; s0->split = 0; s0->frame = frame; s0->epoch = 0; s0->tag = 0;
         vkCmdResetQueryPool(cb, g.qp, qbase(ctx, slot), 4);
         stamp(c, cb, ctx, 0);
         c->ts = 1;
@@ -344,11 +382,29 @@ void vkn_mprof_rec_begin_(uint32_t ctx, uint32_t slot, VkCommandBuffer cb, uint6
     const uint64_t ep = atomic_load(&g.epoch);
     if (ep && ep != c->last_epoch) { c->detail = 1; c->last_epoch = ep; c->epoch = ep; }
     slotrec *sl = &c->sl[slot];
-    sl->nseg = sl->over = 0; sl->detail = c->detail; sl->canary = 0; sl->frame = frame; sl->epoch = c->epoch; sl->tag = 0;
-    vkCmdResetQueryPool(cb, g.qp, qbase(ctx, slot), c->detail ? QPR : 4);
+    sl->nseg = sl->over = 0; sl->detail = c->detail; sl->canary = 0; sl->split = 0; sl->frame = frame; sl->epoch = c->epoch; sl->tag = 0;
+    vkCmdResetQueryPool(cb, g.qp, qbase(ctx, slot), c->detail ? QPR : 6);   // [fps 29.11] (6: the split stamps)
     stamp(c, cb, ctx, 0);
     c->ts = 1;
     vkn_mprof_h[ctx].rd = g.level >= 3 && c->detail;   // [0.6] the draws of this recording note what they read
+}
+// [fps 29.11] vkn_mprof.h: the recording of ctx goes on in another buffer (P3 split). A compute group / pass still timed closes in the old
+// buffer (part A); the bottom stamp, later segments and the canary go into the new one.
+void vkn_mprof_rec_part_end_(uint32_t ctx) {   // before part A's vkEndCommandBuffer (vkn_mtf_split)
+    if (ctx >= g.nctx) return;
+    ctxst *c = &g_c[ctx];
+    if (!c->rec || !c->ts) return;
+    if (c->detail) { group_close(c, c->cb, ctx); if (c->pass_open) { seg_close(c, c->cb, ctx); c->pass_open = 0; } }
+    if (g.level >= 1 && !c->sl[c->slot].split) { stamp(c, c->cb, ctx, 4); c->a_end = 1; }   // part A ends (the tail's start: vkn_mprof_rec_switch)
+}
+void vkn_mprof_rec_switch_(uint32_t ctx, VkCommandBuffer cb) {
+    if (ctx >= g.nctx || !cb) return;
+    ctxst *c = &g_c[ctx];
+    if (!c->rec || cb == c->cb) return;
+    if (c->ts && c->detail) { group_close(c, c->cb, ctx); if (c->pass_open) { seg_close(c, c->cb, ctx); c->pass_open = 0; } }   // (part_end did it: nothing open)
+    if (c->a_end) { stamp(c, cb, ctx, 5); c->sl[c->slot].split = 1; c->a_end = 0; }   // the tail starts
+    c->cb = cb;
+    atomic_fetch_add_explicit(&c_switches, 1, RLX);
 }
 // [3.5 26.11] the class of the open recording of ctx (vkn_mprof.h); a recording without timestamps keeps nothing
 void vkn_mprof_rec_tag_(uint32_t ctx, uint32_t tag) {
@@ -367,7 +423,7 @@ static seg *seg_open(ctxst *c, VkCommandBuffer cb, uint32_t ctx, int kind) {
     if (sl->nseg >= MAXSEG) { sl->over++; atomic_fetch_add_explicit(&c_over, 1, RLX); return NULL; }
     seg *s = &sl->s[sl->nseg]; memset(s, 0, sizeof *s); s->kind = (uint8_t)kind;
     if (kind == SEG_PASS && c->tn) { memset(c->tset, 0, sizeof c->tset); c->tn = 0; }   // [0.6] distinct images a pass
-    stamp(c, cb, ctx, 4 + 2 * sl->nseg);
+    stamp(c, cb, ctx, 6 + 2 * sl->nseg);
     return s;
 }
 // [0.6 27.11] the noted reads -> the open pass segment s (NULL: dropped - no timed pass is open)
@@ -404,7 +460,7 @@ void vkn_mprof_read_commit_(uint32_t ctx) {
 static void seg_close(ctxst *c, VkCommandBuffer cb, uint32_t ctx) {
     slotrec *sl = &c->sl[c->slot];
     seg *s = &sl->s[sl->nseg];
-    stamp(c, cb, ctx, 5 + 2 * sl->nseg);
+    stamp(c, cb, ctx, 7 + 2 * sl->nseg);
     if (s->kind == SEG_PASS) s->draws = vkn_mprof_h[ctx].draws - s->d0;
     sl->nseg++; atomic_fetch_add_explicit(&c_segs, 1, RLX);
 }
@@ -598,6 +654,7 @@ void vkn_mprof_census(void) {
     uint64_t rec_ns = 0, recs = 0, mx = 0; uint32_t mxc = 0, active = 0; double cpu_ms[VKN_MP_CTX];
     for (uint32_t i = 0; i < g.nctx; i++) {
         const uint64_t n = atomic_load(&c_rec_ns[i]) - p_rec_ns[i], r = atomic_load(&c_recs[i]) - p_recs[i]; rec_ns += n; recs += r; cpu_ms[i] = (double)n / fr / 1e6; active += r > 0;
+        if (g.parent[i] != i && g.parent[i] < i) cpu_ms[g.parent[i]] += cpu_ms[i];   // [fps 29.11] a chunk's recording CPU to its parent (the parents come first)
         if (n > mx) { mx = n; mxc = i; }
     }
     const double passes = (double)(atomic_load(&c_passes) - p_passes) / fr, draws = (double)(atomic_load(&c_draws) - p_draws) / fr, disp = (double)(atomic_load(&c_disp) - p_disp) / fr;
@@ -605,6 +662,7 @@ void vkn_mprof_census(void) {
     for (uint32_t i = 0; i < FR; i++) if (g.fr[i].n && g.fr[i].tag + 4 < frames) { frame_add_locked(&g.fr[i]); memset(&g.fr[i], 0, sizeof g.fr[i]); }   // frames done: into the window
     const uint64_t wf = g.w_frames;
     const double gpu_ms = wf ? (double)g.w_busy * g.period_ns / 1e6 / (double)wf : -1.0, span_ms = wf ? (double)g.w_span * g.period_ns / 1e6 / (double)wf : -1.0;
+    const double uni_ms = wf ? (double)g.w_uni * g.period_ns / 1e6 / (double)wf : -1.0;   // [fps 29.11]
     const double can = g.w_canary_n ? g.w_canary_us / (double)g.w_canary_n : g.canary_last_us;
     const double rel = can > 0 && g.canary_best_us > 0 ? g.canary_best_us / can : 0.0, norm = gpu_ms > 0 && can > 0 ? gpu_ms * g.ref_us / can : -1.0;
     double ctx_ms[VKN_MP_CTX];
@@ -629,7 +687,7 @@ void vkn_mprof_census(void) {
         else cls_line[0] = 0;
     }
     memset(g.w_tag_ticks, 0, sizeof g.w_tag_ticks); memset(g.w_tag_n, 0, sizeof g.w_tag_n); memset(g.w_tag_fr, 0, sizeof g.w_tag_fr); memset(g.w_tag_busy, 0, sizeof g.w_tag_busy); g.w_tag_mixed = 0;
-    g.w_frames = g.w_span = g.w_busy = 0; memset(g.w_ctx_ticks, 0, sizeof g.w_ctx_ticks); memset(g.w_ctx_n, 0, sizeof g.w_ctx_n); g.w_canary_us = 0; g.w_canary_n = 0;
+    g.w_frames = g.w_span = g.w_busy = g.w_uni = 0; memset(g.w_ctx_ticks, 0, sizeof g.w_ctx_ticks); memset(g.w_ctx_n, 0, sizeof g.w_ctx_n); g.w_canary_us = 0; g.w_canary_n = 0;
     // a detailed frame that completed (every context that recorded in this window reported, or half a second passed)
     if (g.ep && g.ep->id && g.ep->nrep && !g.ep->printed && (g.ep->nrep >= active || t - g.ep->start_ns > 500000000ull)) ep_print_locked(g.ep, "window");
     if (g.level >= 3) cum_print_locked();
@@ -637,12 +695,12 @@ void vkn_mprof_census(void) {
     const uint64_t unready = atomic_load(&c_unready);
     // the line comparable with the old path's "NVN PERF v=1" (fps=, gpu_ms= = the GPU busy time of the frame's buffers, passes= draws= dispatches=)
     vkn_logf("PERF v=1 path=native level=%d frames=%llu wall_ms=%.1f fps=%.2f gpu_ms=%.2f gpu_span_ms=%.2f gpu_samples=%llu canary_us=%.2f rel=%.2f gpu_ms_norm=%.2f "
-             "passes=%.1f draws=%.1f dispatches=%.1f recs=%.1f rec_cpu_ms=%.2f rec_cpu_max=%s:%.2f unready=%llu",
+             "passes=%.1f draws=%.1f dispatches=%.1f recs=%.1f rec_cpu_ms=%.2f rec_cpu_max=%s:%.2f unready=%llu gpu_union_ms=%.2f",
              g.level, (unsigned long long)df, secs * 1000.0, secs > 0 ? (double)df / secs : 0.0, gpu_ms, span_ms, (unsigned long long)wf, can > 0 ? can : -1.0, rel, norm,
-             passes, draws, disp, (double)recs / fr, (double)rec_ns / fr / 1e6, g.names[mxc], cpu_ms[mxc], (unsigned long long)(unready - p_unready));
+             passes, draws, disp, (double)recs / fr, (double)rec_ns / fr / 1e6, g.names[mxc], cpu_ms[mxc], (unsigned long long)(unready - p_unready), uni_ms);
     if (g.level >= 1) {
         char b[1000]; int o = 0; b[0] = 0;
-        for (uint32_t i = 0; i < g.nctx && o < (int)sizeof b - 56; i++) o += snprintf(b + o, sizeof b - (size_t)o, "%s%s gpu %.2f cpu %.2f", i ? ", " : "", g.names[i], ctx_ms[i], cpu_ms[i]);
+        for (uint32_t i = 0; i < g.nctx && o < (int)sizeof b - 56; i++) if (g.parent[i] == i) o += snprintf(b + o, sizeof b - (size_t)o, "%s%s gpu %.2f cpu %.2f", i ? ", " : "", g.names[i], ctx_ms[i], cpu_ms[i]);   // [fps 29.11] (chunks inside their parents)
         vkn_logf("by context/10s (ms a frame; gpu = top .. bottom of its buffer, cpu = its recording on the engine thread): %s", b);
         if (cls_line[0]) vkn_logf("gpu by class/10s (frames alternated by the port, vkn_mprof_rec_tag; frame gpu = busy of frames all of one class, then ms a recording of each context >= 0.2): %s", cls_line);
     }
@@ -687,7 +745,7 @@ void vkn_mprof_stats_get(vkn_mprof_stats *s) {
     s->passes = atomic_load(&c_passes); s->draws = atomic_load(&c_draws); s->dispatches = atomic_load(&c_disp); s->ts_recs = atomic_load(&c_ts_recs);
     s->ts_unready = atomic_load(&c_unready); s->ts_bad = atomic_load(&c_bad); s->ts_lost = atomic_load(&c_lost); s->detail_frames = atomic_load(&c_detail);
     s->detail_segs = atomic_load(&c_segs); s->detail_over = atomic_load(&c_over); s->canaries = atomic_load(&c_canary); s->canary_fail = atomic_load(&c_canary_fail);
-    s->frames_gpu = atomic_load(&c_frames_gpu);
+    s->frames_gpu = atomic_load(&c_frames_gpu); s->switches = atomic_load(&c_switches);
     for (uint32_t i = 0; g_c && i < VKN_MP_CTX; i++) { s->dsamples += atomic_load(&g_c[i].dsamples); for (int k = 0; k < VKN_MP_DPARTS; k++) s->dpart_n[k] += atomic_load(&g_c[i].dcnt[k]); }   // [хвосты 26.11]
     pthread_mutex_lock(&g.mu); s->last_canary_us = g.canary_last_us; s->best_canary_us = g.canary_best_us; s->last_gpu_ms = g.last_gpu_ms; pthread_mutex_unlock(&g.mu);
 }

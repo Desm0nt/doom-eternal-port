@@ -84,6 +84,9 @@ int vkn_mtf_done(uint64_t serial);          // 1 = finished on the GPU (0 = done
 // 1 = done within timeout_ns (UINT64_MAX = no limit; capped at 5 s, after which the device counts as hung); 0 = not done.
 // Flushes / forces a gate when serial is not submitted yet and timeout_ns > 0.
 int vkn_mtf_wait(uint64_t serial, uint64_t timeout_ns);
+// [fps 29.11] the calling thread's time spent in vkn_mtf_wait / vkn_mtf_wait_mark (and the ring wait of vkn_mtf_begin, which waits through it), ns
+// since the thread started: the native frame's CPU time leaves out these GPU waits of its recording threads (hle_etr_vkn_frame.c)
+uint64_t vkn_mtf_thread_wait_ns(void);
 void vkn_mtf_poke(void);                    // a gate's word may have changed: submit what opened
 // Records fn(cb, arg) into the prologue (the next submit runs it first). 0 = recorded, -1 = no device / failure.
 typedef void (*vkn_mtf_pro_fn)(VkCommandBuffer cb, void *arg);

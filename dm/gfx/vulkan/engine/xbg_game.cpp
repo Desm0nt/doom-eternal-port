@@ -988,6 +988,21 @@ std::atomic<uint64_t> made{0},made_ns{0},partial_ns{0};   // [ETERNAL async] ima
 // frame 8 frames back, never the entry being written.
 struct Gpu{std::atomic<uint64_t> frame{~0ull},ns{0};};Gpu gpu[64];
 void gpu_add(uint64_t f,uint64_t ns){Gpu &g=gpu[f%64];if(g.frame.load(std::memory_order_relaxed)!=f){g.ns.store(0,std::memory_order_relaxed);g.frame.store(f,std::memory_order_release);}g.ns.fetch_add(ns,std::memory_order_release);}
+// [fps-counter] (KB FE-FPS3) the on-screen counter's GPU column: the UNION of the frame's slot spans. A slot queued behind a running one gets
+// its top-of-pipe stamp when the command processor reaches it, before the running one ends, so the plain sum counted that overlap twice.
+// Folded per frame in retire order (slots retire in submission order): a span counts only past the end of the frame's previous one; a span
+// that ends before it is a new clock base (GPU power collapse) and counts whole. t0 / t1 masked ticks, tick = ns a tick.
+struct GpuEnd{std::atomic<uint64_t> frame{~0ull},end{0};};GpuEnd gpu_end[64];
+void gpu_add_span(uint64_t f,uint64_t t0,uint64_t t1,uint64_t ns,double tick){
+    GpuEnd &e=gpu_end[f%64];uint64_t last=e.frame.load(std::memory_order_relaxed)==f?e.end.load(std::memory_order_relaxed):0;
+    if(t1<last)last=0;   // (a later slot on one queue never ends before an earlier one: a new clock base)
+    const uint64_t b=t0>last?t0:last;
+    e.end.store(t1>last?t1:last,std::memory_order_relaxed);e.frame.store(f,std::memory_order_relaxed);
+    gpu_add(f,!last?ns:t1>b?uint64_t(double(t1-b)*tick):0);
+}
+// The slot retire's call (the one hud::gpu_add(s.hud_frame,ns) of this file, inside its timestamp block where t[2] and mask are the slot's
+// stamps) becomes the union, without touching that line (it differs between the trees): every later gpu_add( below is that call.
+#define gpu_add(f_,ns_) gpu_add_span(f_,t[0]&mask,t[1]&mask,ns_,properties.limits.timestampPeriod)
 }
 uint64_t cleanup_ns[5]={},writeback_bytes=0; // perf: cleanup phase split
 int cpu_fix();uint64_t snap_inval_walk=0,snap_inval_big=0;   // [ETERNAL cpu] DM_GFX_CPU_FIX (see SnapArena); NVN PERF snapfront walked= / big_checks=

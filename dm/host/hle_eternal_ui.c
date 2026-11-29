@@ -165,7 +165,11 @@ void dm_eternal_npad_hook(void) {
 // are raised out of reach (drop 4.0 / raise 3.9 x budget: GPU time is always "below raise"), so the DRS climbs back to full and holds,
 // as 2016 reporting min(GPU, 0.97 x raise). DM_DOOM_DRS_GPUBOUND=0: never cpu. (2016's "does lowering help" fit is not ported.)
 // Default target 45 fps (DM_DOOM_DRS_FPS / gear 30 / 45 / 60): this phone rarely reaches 60 in heavy scenes.
-void dm_frame_stats(float out[4]);
+// [fps 29.11] Route B's GPU number was the sum of the recordings that kept their own buffer: every P3-split recording (pre-pass, shading) was
+// left out, 7.4 of 27.8 ms (work/ab/s34-1-new.log), so idle looked like 21 ms and the mode said cpu while the GPU set the frame; now the
+// union of all recordings (vkn_mprof.c). And the frame's CPU time (dm_frame_stats_n [4], hle_etr_vkn_frame.c) guards it: a GPU at least as
+// busy as the CPU is never "cpu-bound", whatever the idle says.
+void dm_frame_stats_n(float *out, int n);
 static void drs_target(void) {
     static int fps0 = -1, gb = -1;
     if (fps0 < 0) { const char *e = getenv("DM_DOOM_DRS_FPS"); fps0 = e && *e ? atoi(e) : 45; if (fps0 && (fps0 < 20 || fps0 > 120)) fps0 = 45;
@@ -174,10 +178,11 @@ static void drs_target(void) {
     if (cv_i(CV_RS_ENABLE, 0) == 0 || !cv(CV_RS_DROP_TH) || !base_ok()) return;
     float budget = *(const float *)(g_b + 0x65b149c); if (!(budget > 5 && budget < 200)) return;
     static int cpu; static uint64_t t_flip, t_log; uint64_t now = now_ns();
-    float st[4]; dm_frame_stats(st); float frame = st[1], gpu = st[3], idle = frame - gpu;
+    float st[6]; dm_frame_stats_n(st, 6); float frame = st[1], gpu = st[3], cpu_ms = st[4], idle = frame - gpu;
     if (gb && gpu > 0 && frame > 0 && now - t_flip > 500000000ull) {
         int want = cpu ? !(idle < fmaxf(1.0f, 0.08f * frame)) : idle > fmaxf(2.0f, 0.15f * frame);
-        if (want != cpu) { cpu = want; t_flip = now; LOG("[drs] mode %s -> %s (frame %.1f ms, GPU %.1f ms, idle %.1f ms)", cpu ? "gpu" : "cpu", cpu ? "cpu" : "gpu", frame, gpu, idle); }
+        if (want && cpu_ms >= 0 && gpu >= cpu_ms) want = 0;   // [fps 29.11]
+        if (want != cpu) { cpu = want; t_flip = now; LOG("[drs] mode %s -> %s (frame %.1f ms, GPU %.1f ms, CPU %.1f ms, idle %.1f ms)", cpu ? "gpu" : "cpu", cpu ? "cpu" : "gpu", frame, gpu, cpu_ms, idle); }
     }
     float drop = fps ? 1000.0f / fps / budget : 0.97f, raise = fps ? drop * 0.945f : 0.948f;
     if (cpu) { drop = 4.0f; raise = 3.9f; }
@@ -186,7 +191,7 @@ static void drs_target(void) {
         static int n; if (n++ < 40) LOG("[drs] target %d fps%s: rs_dropThreshold %.3f rs_raiseThreshold %.3f (x budget %.2f ms = drop %.2f / raise %.2f ms of GPU busy time)",
                                        fps, cpu ? " (cpu-bound: hold / climb back)" : "", drop, raise, budget, drop * budget, raise * budget);
     }
-    if (now - t_log > 3000000000ull) { t_log = now; LOG("[drs] gpu=%.1f ms frame=%.1f ms idle=%.1f ms mode=%s target=%d fps", gpu, frame, idle, cpu ? "cpu" : "gpu", fps); }
+    if (now - t_log > 3000000000ull) { t_log = now; LOG("[drs] gpu=%.1f ms cpu=%.1f ms frame=%.1f ms idle=%.1f ms mode=%s target=%d fps", gpu, cpu_ms, frame, idle, cpu ? "cpu" : "gpu", fps); }
 }
 void dm_game_cmd_tick(void);   // [replay 28.11] below: console commands from env / the ctl file (the game main thread)
 void dm_eternal_frame_hook(void) { res_sync(); drs_target(); dm_game_cmd_tick(); }

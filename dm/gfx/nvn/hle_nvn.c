@@ -1813,7 +1813,18 @@ static void tpush(int k, double v) { g_tw[k][g_tn[k]++ % TWIN] = v; }
 static double g_hr[HRN]; static uint64_t g_hn, g_hn_read;
 // [DOOM] On-screen frame counter (DoomPadView via jni nativeFrameStats): every 0.5 s of presents -> fps, mean / max frame interval
 // and mean GPU time of the frames completed in that window.
-static _Atomic float g_fs[4]; static double g_fs_gsum; static unsigned g_fs_gn;
+// [fps-counter] (KB FE-FPS3, port-common/modules/fps-counter) six numbers: + [4] the CPU time of the frames finished in the window
+// (dm_frame_cpu_feed: the port's frame start -> its last submit, minus the waits it could take out; < 0 unknown) and [5] what [4] is (0 =
+// the waits for GPU / present / pacing taken out, 1 = with some waits in: an upper bound, the counter prints "C<="). GPU [3]: the frame's GPU
+// busy time (the translator: hud::gpu of xbg_game.cpp, the union of its slot spans with fps-counter; route B: vkn_mprof_gpu_last).
+enum { FS_N = 6 };
+static _Atomic float g_fs[FS_N] = {0, 0, 0, -1, -1, 0}; static double g_fs_gsum, g_fs_csum; static unsigned g_fs_gn, g_fs_cn; static int g_fs_ckind;
+void dm_frame_stats(float out[4]);
+// [fps-counter] the first n (<= 6) numbers (jni nativeFrameStats: as many as the Java array holds; the rest -1); the first 4 through
+// dm_frame_stats, so a port's own source of them (DOS2 route B: dm_vkn_nonvn_frame_stats) still answers
+void dm_frame_stats_n(float *out, int n) { float v[4]; dm_frame_stats(v); for (int i = 0; i < n && i < FS_N; i++) out[i] = i < 4 ? v[i] : atomic_load(&g_fs[i]); for (int i = FS_N; i < n; i++) out[i] = -1.f; }
+// [fps-counter] one frame's CPU time (ms) into the window, kind as g_fs[5]; the presenting thread (fstat_present's), as the GPU time
+void dm_frame_cpu_feed(double ms, int kind) { if (ms >= 0) { g_fs_csum += ms; g_fs_cn++; g_fs_ckind = kind; } }
 static void fstat_present(void) {
     static int64_t last, win0; static unsigned n; static double sum, mx;
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); int64_t t = ts.tv_sec * 1000000000LL + ts.tv_nsec;
@@ -1822,7 +1833,9 @@ static void fstat_present(void) {
     if (t - win0 >= 500000000LL && n) {
         atomic_store(&g_fs[0], (float)(n * 1e9 / (t - win0))); atomic_store(&g_fs[1], (float)(sum / n)); atomic_store(&g_fs[2], (float)mx);
         atomic_store(&g_fs[3], g_fs_gn ? (float)(g_fs_gsum / g_fs_gn) : -1.f);
-        win0 = t; n = 0; sum = mx = 0; g_fs_gsum = 0; g_fs_gn = 0;
+        atomic_store(&g_fs[4], g_fs_cn ? (float)(g_fs_csum / g_fs_cn) : -1.f); atomic_store(&g_fs[5], (float)g_fs_ckind);   // [fps-counter]
+        { static int pcd; if (!pcd) { pcd = 1; void pc_note(const char *id, int applied, const char *fmt, ...); pc_note("fps-counter", 1, "the counter: frame, CPU %s (%s), GPU %s", g_fs_cn ? "known" : "unknown", g_fs_ckind ? "an upper bound" : "waits taken out", g_fs_gn ? "known" : "unknown"); } }   // [pc]
+        win0 = t; n = 0; sum = mx = 0; g_fs_gsum = 0; g_fs_gn = 0; g_fs_csum = 0; g_fs_cn = 0;
     }
 }
 void dm_frame_stats(float out[4]) { for (int i = 0; i < 4; i++) out[i] = atomic_load(&g_fs[i]); }
@@ -2177,6 +2190,8 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         double fr = (t0 - prev_in) / 1e6, wk = (t0 - prev_out) / 1e6, nv = atomic_exchange(&g_nvn_ns, 0) / 1e6;
         tpush(0, fr); tpush(1, wk); tpush(2, nv); XTRACE_COUNT("dm-game-frame", f); XTRACE_COUNT("dm-frame-ms", (int64_t)fr);
         trow(f, "@frame_ms", fr); trow(f, "@work_ms", wk); trow(f, "@nvn_ms", nv);
+        dm_frame_cpu_feed(wk - (g_acq_wait_ns + g_pq_wait_ns) / 1e6, 1);   // [fps-counter] the game thread's frame (end of the last present -> this one)
+        // minus its pacing sleep and its wait for the present queue; the game's SyncWait polls stay in (timing them would cost): an upper bound, "C<="
         if (dm_lfd_on()) dm_lfd_frame(f, t0 - prev_in, present_period(o));   // [longframe-diag] a frame >= DM_LONGFRAME_X (2) x the period: the sampler logs its top 3 threads
         { static int pcd; if (!pcd) { pcd = 1; void pc_note(const char *id, int applied, const char *fmt, ...); pc_note("longframe-diag", dm_lfd_on(), "%s", dm_lfd_why()); } }   // [pc]
         // 慢帧归因（只在开 DM_NVN_TSV 时取）：本帧出图线程 CPU 时间（换线程记 −1）、进程全部线程 CPU、取图等待按帧累计、出图调用时刻（与 GPU / 上屏时刻同基：进程起点 ms）

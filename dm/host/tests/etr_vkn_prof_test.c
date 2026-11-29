@@ -231,7 +231,19 @@ static void run_prof0_stamps(void) {   // [3.14 26.11] the default PROF=0: the t
     vkn_mprof_stats s; vkn_mprof_stats_get(&s); CHECK(s.recs == 6 * CTX_N && s.ts_recs > 0 && s.detail_frames == 0 && s.canaries == 0 && s.frames_gpu > 0);
     fprintf(stderr, "GPUMS %.3f frames %llu ts %llu\n", dm_vk_native_gpu_ms(), (unsigned long long)s.frames_gpu, (unsigned long long)s.ts_recs);
     CHECK(dm_vk_native_gpu_ms() > 0);
+    // [fps 29.11] the GPU time is the union of the recordings (the mock stamps them in record order: no overlap here, so union <= sum, > 0)
+    { double g = -1; CHECK(vkn_mprof_gpu_last(&g) > 0 && g > 0); }
+    // [fps 29.11] the frame's CPU time (MAIN's begin -> the last QueueFlush, the frame threads' GPU waits out)
+    { double c = -1; const uint64_t n = etr_vkn_frame_cpu_last(&c); fprintf(stderr, "CPUMS %.3f frames %llu\n", c, (unsigned long long)n); CHECK(n >= 4 && c >= 0 && c < 1000); }
     CHECK(mk_val_errors == 0 && mk_errors == 0);
+}
+static void run_union(void) {   // [fps 29.11] vkn_mprof_union_ticks: overlaps once, gaps out, a wrapping clock
+    const uint64_t a[] = {100, 110, 105, 120, 130, 140}; CHECK(vkn_mprof_union_ticks(a, 3, 100, ~0ull) == 30);
+    const uint64_t b[] = {130, 140, 100, 110, 105, 120}; CHECK(vkn_mprof_union_ticks(b, 3, 100, ~0ull) == 30);   // (any order)
+    const uint64_t c[] = {100, 200, 120, 150}; CHECK(vkn_mprof_union_ticks(c, 2, 100, ~0ull) == 100);              // (one inside the other)
+    const uint64_t m = (1ull << 36) - 1, w[] = {m - 9, 5, 10, 20}; CHECK(vkn_mprof_union_ticks(w, 2, m - 9, m) == 15 + 10);   // (wraps at 36 bits)
+    const uint64_t bad[] = {100, 90, 100, 110}; CHECK(vkn_mprof_union_ticks(bad, 2, 100, ~0ull) == 10);             // (a bottom before its top: left out)
+    CHECK(vkn_mprof_union_ticks(a, 0, 0, ~0ull) == 0);
 }
 static void run_prof0(void) {
     unsetenv("DM_VK_NATIVE_PROF"); unsetenv("DM_VK_NATIVE_DUMP"); setenv("DM_VK_NATIVE_GPUTIME", "0", 1);   // [3.14] =0: no stamps, as before
@@ -285,6 +297,8 @@ int main(void) {
     CHECK(run(run_prof0_stamps, "run_prof0_stamps", out, sizeof out) == 0);   // [3.14]
     HAS("[vkn] mprof: DM_VK_NATIVE_PROF=0: frame counters (the 10 s PERF line) + [3.14] the top / bottom stamps"); HAS("[vkn] PERF v=1 path=native level=0 frames=6");
     CHECK(strstr(out, " gpu_ms=-1.00 ") == NULL && strstr(out, "gpu by pass") == NULL && strstr(out, "by context/10s") == NULL && strstr(out, "read by pass") == NULL);
+    CHECK(strstr(out, " gpu_union_ms=-1.00") == NULL); HAS(" gpu_union_ms=");   // [fps 29.11]
+    CHECK(run(run_union, "run_union", out, sizeof out) == 0);   // [fps 29.11]
     CHECK(run(run_prof0, "run_prof0", out, sizeof out) == 0);
     HAS("[vkn] mprof: DM_VK_NATIVE_PROF=0: frame counters only"); HAS("[vkn] PERF v=1 path=native level=0 frames=4"); HAS(" gpu_ms=-1.00 ");
     CHECK(strstr(out, "gpu by pass") == NULL && strstr(out, "by context/10s") == NULL);
