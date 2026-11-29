@@ -56,9 +56,9 @@ static void one(uint32_t mask, int light) {
     const VkShaderModule stub = (mask & (ETR_CEIL_OPQ_FS | ETR_CEIL_LIGHT_FS)) ? etr_vkn_ceil_fs(1) : VK_NULL_HANDLE;   // (one colour target in OPAQUE)
     const VkShaderModule stub0 = (mask & (ETR_CEIL_OPQ_FS | ETR_CEIL_LIGHT_FS)) ? etr_vkn_ceil_fs(0) : VK_NULL_HANDLE;  // (depth only in the pre-pass)
     pass_scan p5, p7; scan(g_cb5, stub0, 6, &p5); scan(g_cb7, stub, 6, &p7);
-    fprintf(stderr, "CEIL %#x pre: draws %d ind %d zero %d sc1 %d sc %d binds %d cull %d stub %d/%d; opaque: draws %d ind %d zero %d sc1 %d sc %d binds %d cull %d stub %d/%d\n",
+    fprintf(stderr, "CEIL %#x pre: draws %d ind %d zero %d sc1 %d sc %d binds %d cull %d stub %d/%d; opaque: draws %d ind %d zero %d sc1 %d sc %d binds %d cull %d stub %d/%d; sorted %llu\n",
             mask, p5.draws, p5.ind, p5.zero, p5.sc1, p5.sc_other, p5.binds, p5.cull_both, p5.stub, p5.fs_binds, p7.draws, p7.ind, p7.zero, p7.sc1, p7.sc_other, p7.binds,
-            p7.cull_both, p7.stub, p7.fs_binds);
+            p7.cull_both, p7.stub, p7.fs_binds, (unsigned long long)etr_vkn_sort_stat("taken"));
     CHECK_EQ(p5.draws, 3); CHECK_EQ(p7.draws, 71);   // (every draw recorded, whatever the mask)
     // the pre-pass
     if (mask & ETR_CEIL_PRE_CULL) { CHECK(p5.binds > 0); CHECK_EQ(p5.cull_both, p5.binds); } else CHECK_EQ(p5.cull_both, 0);
@@ -95,6 +95,25 @@ static void c_opq_zero(void) { one(ETR_CEIL_OPQ_ZERO, 0); }
 static void c_opq_fs(void) { one(ETR_CEIL_OPQ_FS, 0); }
 static void c_light(void) { one(ETR_CEIL_LIGHT_FS, 1); }
 static void c_all(void) { one(0x77, 0); }
+// the sort's replay (hle_etr_vkn_draw.c etr_vkn_draw_emit): 16 depth-tested pre-pass draws held and replayed sorted (frame_sort of the draw
+// test) with the three pre-pass bits - every replayed draw indirect with instanceCount 0, every scissor 1x1, every pipeline cull both
+static void c_sort(void) {
+    setenv("DM_VK_NATIVE_CEIL", "0x7", 1);
+    mk_depth_on = 1;
+    setup(NULL);
+    mktex(&g_d16, NVN_FORMAT_DEPTH16, 64, 32, 500);
+    for (int k = 0; k < 16; k++) ((uint16_t *)(g_mem + 0x3000))[k] = (uint16_t)(k * 7 % 13);
+    etr_vkn_sort_test_reset(1, 1, 1);
+    g_since = mk_seq; const int nd = frame_sort(0, 0);
+    pass_scan p5; scan(g_cb5, VK_NULL_HANDLE, 3, &p5);
+    fprintf(stderr, "CEIL sort: draws %d (of %d) ind %d zero %d count ok %d sc1 %d sc %d binds %d cull %d; sorted %llu\n", p5.draws, nd, p5.ind, p5.zero, p5.zero_count_ok,
+            p5.sc1, p5.sc_other, p5.binds, p5.cull_both, (unsigned long long)etr_vkn_sort_stat("taken"));
+    CHECK_EQ(etr_vkn_sort_stat("taken"), 16);
+    CHECK_EQ(p5.draws, nd); CHECK_EQ(p5.zero, nd); CHECK_EQ(p5.zero_count_ok, nd);
+    CHECK(p5.sc1 > 0); CHECK_EQ(p5.sc_other, 0); CHECK(p5.binds > 0); CHECK_EQ(p5.cull_both, p5.binds);
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
 // the stub modules: 0..8 colour outputs, valid SPIR-V headers, one Fragment entry point each, made once
 static void c_words(void) {
     for (uint32_t n = 0; n <= 8; n++) {
@@ -116,11 +135,12 @@ int main(void) {
         {c_pre_cull, "c_pre_cull", "DM_VK_NATIVE_CEIL=0x1 - DIAGNOSTICS"}, {c_pre_sc1, "c_pre_sc1", "DM_VK_NATIVE_CEIL=0x2 - DIAGNOSTICS"},
         {c_pre_zero, "c_pre_zero", "DM_VK_NATIVE_CEIL=0x4 - DIAGNOSTICS"}, {c_opq_cull, "c_opq_cull", "OPAQUE cull both"},
         {c_opq_sc1, "c_opq_sc1", "OPAQUE scissor 1x1"}, {c_opq_zero, "c_opq_zero", "draws with instanceCount 0 142 (no ring room 0)"},
-        {c_opq_fs, "c_opq_fs", "fragment = constant"}, {c_light, "c_light", "draws with the constant fragment"}, {c_all, "c_all", "DM_VK_NATIVE_CEIL=0x77"}};
+        {c_opq_fs, "c_opq_fs", "fragment = constant"}, {c_light, "c_light", "draws with the constant fragment"}, {c_all, "c_all", "DM_VK_NATIVE_CEIL=0x77"},
+        {c_sort, "c_sort", "CEIL sort: draws 16"}};
     for (unsigned i = 0; i < sizeof k / sizeof *k; i++) {
         CHECK(run(k[i].fn, k[i].name, out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
         HAS(k[i].line);
-        const char *c = strstr(out, "CEIL 0x"); if (c) printf("%.*s\n", (int)strcspn(c, "\n"), c);
+        const char *c = strstr(out, "CEIL "); if (c) printf("%.*s\n", (int)strcspn(c, "\n"), c);
     }
     if (g_fails) { printf("etr_vkn_ceil_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
     printf("etr_vkn_ceil_test: %d checks passed\n", g_checks);
