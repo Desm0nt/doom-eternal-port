@@ -68,6 +68,7 @@ struct vkn_img {
     uint8_t lclr_w;                                // [ghost6b 29.11] the OWNER's (atomic): 1 + its entry in the loadclear readers watch (0 = none)
     // private
     struct vkn_view_ent *views; uint32_t nviews; uint64_t release_ns; vkn_img *next;
+    struct vkn_grp *grp; uint64_t grp_off; vkn_img *grp_next;   // [3.1 29.11] the shared memory it is bound in (vkn_img_bind_grp; NULL = its own)
 };
 enum { VKN_LAZY_NONE, VKN_LAZY_CAP, VKN_LAZY_NOMEM, VKN_LAZY_OFF };
 // The image (no memory yet). NULL = refused (*why; nothing left behind).
@@ -106,6 +107,33 @@ static inline void vkn_img_stamp(vkn_img *im) {
 static inline void vkn_img_wseq_bump(vkn_img *im) { if (im) __atomic_fetch_add(&im->wseq, 1, __ATOMIC_RELAXED); }
 void vkn_heap_collect(int force);    // frees what is due (force: everything released)
 
+// ---- [3.1 29.11] shared image memory: memory aliasing as NVN pool storage ----
+// A group is ONE memory range (device-local, from the chunks; a range bigger than half a chunk gets its own allocation) that several
+// images are bound into at offsets the owner chooses (two images over the same bytes = memory aliasing). The owner (dm/host/
+// hle_etr_vkn_rtalias.c) decides who goes where and that two images share bytes only where the engine's textures share storage on the
+// Switch. The group lives while its owner holds it (vkn_grp_release) or an image is bound in it (until that image is destroyed). Its
+// bytes count once into bound_bytes (the cap); the images in it add nothing there.
+// Content rule (Vulkan memory aliasing): after one image of a group wrote its bytes, another image over them sees undefined content -
+// as the Switch sees another texture's bytes over its storage. The first use of an image (vkn_rpass vkn_rp_use) zero-fills it only
+// when no other image over its bytes was put into use before (fresh memory = zero, as a new pool; afterwards the bytes belong to
+// whoever wrote them last): vkn_img_grp_inited_other.
+typedef struct vkn_grp vkn_grp;
+vkn_grp *vkn_grp_create(uint64_t size, uint64_t align, uint32_t type_bits, uint64_t tag, const char **why);   // NULL = refused (*why)
+// 1 = im (no memory yet) bound at off of g; 0 = refused (*why: memory type, alignment, outside the group, already bound)
+int vkn_img_bind_grp(vkn_img *im, vkn_grp *g, uint64_t off, const char **why);
+void vkn_grp_release(vkn_grp *g);   // the owner is done with it (the memory goes with the last image bound in it)
+uint64_t vkn_grp_size(const vkn_grp *g);
+// another image of im's group over im's bytes was put into use (vkn_rpass rp_state != 0): 1 (counted: a first use without the zero fill)
+int vkn_img_grp_inited_other(const vkn_img *im);
+// another image of im's group over im's bytes was written later than im (vkn_img.last_write): 1 (LOADCLEAR clears the newest only)
+int vkn_img_grp_newer(const vkn_img *im);
+int vkn_img_grp_overlap(const vkn_img *a, const vkn_img *b);   // both in one group and their bytes overlap
+// a pass / clear wrote im: 1 when the previous writer of its group was ANOTHER image over its bytes (*prev_tag, *prev_frame: its tag
+// and stamp; frame = now's stamp). For the census of alias switches; values only (no pointer to an image that may be gone).
+int vkn_grp_note_write(vkn_img *im, uint32_t frame, uint64_t *prev_tag, uint32_t *prev_frame);
+// the census: the group's bytes when im is the one its memory is charged to (the newest image bound in it), else 0; im's own need when no group
+uint64_t vkn_img_grp_charge(const vkn_img *im);
+
 // ---- samplers (deduplicated: the engine makes many equal ones; drivers cap samplers at ~4000) ----
 // VK_NULL_HANDLE = refused (over the cap: the placeholder sampler is the caller's fallback).
 VkSampler vkn_sampler_get(const VkSamplerCreateInfo *ci);
@@ -140,6 +168,7 @@ typedef struct vkn_heap_stats {
     uint64_t samplers, sampler_gets, sampler_refused;
     uint64_t heaps, heap_writes, heap_out;
     uint64_t modules_live, modules_made, modules_refused, module_bytes;
+    uint64_t grp_live, grp_bytes, grp_made, grp_refused, grp_imgs, grp_img_need, grp_bind_refused, grp_nozero;   // [3.1] groups, their bytes; images bound in them, what they would cost alone
 } vkn_heap_stats;
 void vkn_heap_stats_get(vkn_heap_stats *s);
 

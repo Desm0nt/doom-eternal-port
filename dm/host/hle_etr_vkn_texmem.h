@@ -21,6 +21,7 @@ typedef struct etr_texmem_rec {
     int8_t ptype;               // the engine's pool type 0..7, 8 virtual, -1 unknown
     uint8_t has_img, alias, bound, rt, storage_img, sub;   // sub: substitute class (hle_etr_vkn_tex.c SUB_*: 0 none, 1 BC, 2 ASTC, 3 RGB, 4 depth, 5 usage)
     uint8_t in_heap, drawn;     // registered in a texture heap / fetched by a draw's descriptor set (id_view)
+    uint8_t grp;                // [3.1 29.11] its image is bound in a group's shared memory (bytes = the group's size on ONE of its images, 0 on the others)
 } etr_texmem_rec;
 
 int etr_vkn_texmem_period(void);   // 0 = off, else seconds between reports (DM_VK_NATIVE_TEXMEM, read once)

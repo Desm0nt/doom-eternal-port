@@ -93,6 +93,9 @@ int vkn_rp_use(vkn_img *im) {
     const VkImageUsageFlags u = im->d.usage;
     init_arg a = {im, vkn_rp_rest(im), (u & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) && (u & VK_IMAGE_USAGE_TRANSFER_DST_BIT) &&
                                        !vkn_fmt_is_compressed(im->d.format)};
+    // [3.1 29.11] an image in shared memory (vkn_heap.h vkn_grp): the zero fill only while its bytes are fresh - once another image over them
+    // is in use, they hold that image's writes (as a texture over another's storage on the Switch); the first use then only enters the layout
+    if (a.zero && im->grp && vkn_img_grp_inited_other(im)) a.zero = 0;
     if (vkn_mtf_prologue(init_rec, &a)) { __atomic_store_n(&im->rp_state, 0, __ATOMIC_RELEASE); ST(no_memory, 1); return -1; }
     __atomic_store_n(&im->rp_state, 2, __ATOMIC_RELEASE);   // [2.12] recorded
     ST(inits, 1); if (a.zero) ST(zero_fills, 1);

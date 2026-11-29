@@ -37,6 +37,8 @@
 #include "../gfx/vkn/vkn_rpass.h"
 #include "hle_etr_vkn_alias.h"
 #include "hle_etr_vkn_ghost.h"   // [fast33] the ghost's storage watch (weak: other test lists do not link it)
+#include "hle_etr_vkn_rtalias.h"   // [3.1 29.11] the alias switches census of the targets in shared memory (weak)
+#pragma weak etr_vkn_rtalias_written
 int etr_vkn_ghost_tex(int ev, const etr_gw_tex *t, int detail) __attribute__((weak));
 int etr_vkn_ghost_img(vkn_img *im, int ctx, int kind) __attribute__((weak));
 
@@ -219,6 +221,7 @@ void etr_vkn_alias_own(const etr_al_tex *t, vkn_img *img) {
     if (g_level > 0 && img)   // kept same-start pairs of one Vulkan shape: copy links both ways
         for (uint32_t k = lower(lo); k < g_n && g_ix[k].lo == lo; k++) {
             if (cls_of(&g_ix[k], t) > CL_FORMAT) continue;
+            if (vkn_img_grp_overlap(img, g_ix[k].img)) continue;   // [3.1] the same bytes already (shared target memory): nothing to copy
             const int c = copyable(&g_ix[k], t, img);
             if (c > 0) { link_pair(img, g_ix[k].img); link_pair(g_ix[k].img, img); atomic_fetch_add_explicit(&c_links, 1, RLX); }
             else if (c < 0) atomic_fetch_add_explicit(&c_copy_dc, 1, RLX);
@@ -278,6 +281,7 @@ static void copy_img(VkCommandBuffer cb, vkn_img *a, vkn_img *b) {
 }
 void etr_vkn_alias_written(VkCommandBuffer cb, uint32_t ctx, vkn_img *const *imgs, uint32_t n) {
     t_copy_ctx = ctx;
+    if (etr_vkn_rtalias_written) etr_vkn_rtalias_written(ctx, imgs, n);   // [3.1 29.11]
     if (etr_vkn_ghost_img) for (uint32_t i = 0; i < n; i++)   // [fast33] a pass / clear wrote an image over the ghost's watched storage
         if (imgs[i] && (__atomic_load_n(&imgs[i]->alias, __ATOMIC_RELAXED) & ETR_GW_BIT)) etr_vkn_ghost_img(imgs[i], (int)ctx, __atomic_load_n(&imgs[i]->wkind, __ATOMIC_RELAXED));
     if (!cb || g_level <= 0) return;
@@ -407,7 +411,7 @@ void etr_vkn_alias_census(void) {
     LOG("[vkn] alias [С4/1 fast30] (DM_VK_NATIVE_ALIAS=%d): creations over live storage %llu of %llu (overlapping pairs %llu); by best class, target-target / "
         "target-sampled / sampled-sampled: %s (other shape with the same block rows = a sub-rectangle in memory: %llu); ONE image shared: %llu (same description %llu, flags only %llu, other format %llu; live now %llu textures, "
         "%.1f MB not allocated); own image kept: %s; copy links made %llu (live pairs %u, lost %llu), copies %llu (%.1f MB at 4 bytes a texel), skipped %llu, "
-        "depth<->colour not copied %llu; storage-image writes not followed; memory-aliased 0 (not used); index %u entries (lost %llu)",
+        "depth<->colour not copied %llu; storage-image writes not followed; memory aliasing of targets: the rtalias [3.1] line; index %u entries (lost %llu)",
         g_level > 0, (unsigned long long)over, (unsigned long long)atomic_load(&c_seen), (unsigned long long)atomic_load(&c_pairs_seen), b, (unsigned long long)atomic_load(&c_subrect), (unsigned long long)sh,
         (unsigned long long)atomic_load(&c_share[0]), (unsigned long long)atomic_load(&c_share[1]), (unsigned long long)atomic_load(&c_share[2]),
         (unsigned long long)atomic_load(&c_shared_live), atomic_load(&c_saved) / 1048576.0, kb, (unsigned long long)atomic_load(&c_links), prs,

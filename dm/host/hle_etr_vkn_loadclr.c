@@ -36,6 +36,7 @@
 
 long long dm_anchor_get(int kind, int n) __attribute__((weak));   // hle_eternal_ui.c: kind 1 = load; n 0 = how many so far
 uint32_t etr_vkn_tex_lclr_imgs(struct vkn_img **out, uint32_t cap, int wide) __attribute__((weak));
+#pragma weak vkn_img_grp_newer   // [3.1 29.11] (vkn_heap.c; weak: test lists without it)
 
 #define RLX memory_order_relaxed
 enum { CTX_FIRST = 5, CTX_LAST = 11, CTX_OPAQUE = 7, CTX_N = 13, RECENT = 4, CAP = 192, LIST = 4096, KEYS = 4 };
@@ -48,7 +49,7 @@ static uint32_t g_watch_frames = 600;
 static _Atomic uint32_t g_sw, g_sh;               // the scene's size (OPAQUE's first colour target)
 static long long g_loads_seen;                    // anchors handled (present thread only)
 static uint32_t g_prev_load_frame;                // the frame of the previous anchor (0 = none yet)
-static _Atomic uint64_t c_events, c_cleared, c_recent, c_size, c_notready, c_marked, c_old, c_reads;
+static _Atomic uint64_t c_events, c_cleared, c_recent, c_size, c_notready, c_marked, c_old, c_reads, c_newer;
 // the readers watch: entry i <-> vkn_img.lclr_w = i + 1 (the image pointer checked on every record: lclr_w of an image of an older load)
 typedef struct { _Atomic(const vkn_img *) im; uint64_t tag; uint32_t w, h, layers, levels; int fmt; _Atomic uint32_t ctxs; _Atomic uint64_t draws, disp; _Atomic uint64_t key[KEYS]; } went;
 static went g_w[CAP]; static _Atomic uint32_t g_nw; static _Atomic int g_watch; static uint32_t g_watch_end;
@@ -136,7 +137,7 @@ uint32_t etr_vkn_loadclr_run(uint32_t frame, vkn_img *const *imgs, uint32_t n, u
         if ((uint64_t)im->d.w * im->d.h > (uint64_t)sw * sh) { sw = im->d.w; sh = im->d.h; }
     }
     clr_arg a; a.n = 0;
-    uint32_t recent = 0, size = 0, notready = 0, depth = 0, old = 0;
+    uint32_t recent = 0, size = 0, notready = 0, depth = 0, old = 0, newer = 0;
     for (uint32_t i = 0; i < n && !first; i++) {
         vkn_img *im = imgs[i]; if (!im) continue;
         if (vkn_fmt_is_depth(im->d.format)) { depth++; continue; }
@@ -144,6 +145,9 @@ uint32_t etr_vkn_loadclr_run(uint32_t frame, vkn_img *const *imgs, uint32_t n, u
         const uint32_t lw = __atomic_load_n(&im->last_write, __ATOMIC_RELAXED);
         if (lw && now - lw < RECENT) { recent++; continue; }   // written lately: the loading screen's own (or a level frame already)
         if (wide && (!lw || (int32_t)(lw - since) < 0)) { old++; continue; }   // not written since the previous load: boot's / an older map's, kept
+        // [3.1 29.11] shared target memory (DM_VK_NATIVE_RTALIAS): an image whose bytes another image wrote later holds nothing of its own any
+        // more (as on the Switch); clearing it would wipe the newer one's content - only the newest writer of the bytes is cleared
+        if (im->grp && vkn_img_grp_newer && vkn_img_grp_newer(im)) { newer++; continue; }
         if (!im->bound || __atomic_load_n(&im->rp_state, __ATOMIC_ACQUIRE) != 2 || vkn_fmt_is_compressed(im->d.format) || !(im->d.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) { notready++; continue; }
         int dup = 0; for (uint32_t j = 0; j < a.n; j++) if (a.im[j] == im) dup = 1;
         if (dup || a.n >= CAP) continue;
@@ -164,9 +168,9 @@ uint32_t etr_vkn_loadclr_run(uint32_t frame, vkn_img *const *imgs, uint32_t n, u
     if (done && g_watch_frames) { g_watch_end = frame + g_watch_frames; atomic_store(&g_watch, 1); }
     // the lines (before the stamps: the age is the menu's)
     LOG("[vkn] loadclear [ghost6b 29.11]: level load #%u at frame %u: %s%s%u colour image(s) cleared to zero in the frame prologue (%s); skipped: written in the last %d frames %u, "
-        "not written since the previous load (frame %u) %u, other size %u, depth %u, not clearable / not in its resting layout yet %u (of %u %s); DM_VK_NATIVE_LOADCLEAR=%d",
+        "not written since the previous load (frame %u) %u, other size %u, depth %u, not clearable / not in its resting layout yet %u, shared memory another image wrote later %u (of %u %s); DM_VK_NATIVE_LOADCLEAR=%d",
         load_n, frame, first ? "the first load (boot -> shell): baseline only, " : "", ok ? "" : "PROLOGUE REFUSED, ", done,
-        wide ? "wide: every GPU-written colour image the previous map wrote" : "the scene's size", RECENT, recent, since - 1, old, size, depth, notready, n,
+        wide ? "wide: every GPU-written colour image the previous map wrote" : "the scene's size", RECENT, recent, since - 1, old, size, depth, notready, newer, n,
         wide ? "GPU-written images" : "marked targets", g_mode);
     if (!wide) LOG("[vkn] loadclear [ghost6b 29.11]:   the scene's size %ux%u (%s)", sw, sh, from_opaque ? "OPAQUE's target" : "the largest marked");
     char b[1000]; int k = 0; b[0] = 0;
@@ -179,7 +183,7 @@ uint32_t etr_vkn_loadclr_run(uint32_t frame, vkn_img *const *imgs, uint32_t n, u
     }
     if (ok) for (uint32_t i = 0; i < a.n; i++) vkn_img_stamp_by(a.im[i], -1, VKN_WK_CLEAR);
     atomic_fetch_add_explicit(&c_cleared, done, RLX); atomic_fetch_add_explicit(&c_recent, recent, RLX); atomic_fetch_add_explicit(&c_old, old, RLX);
-    atomic_fetch_add_explicit(&c_size, size, RLX); atomic_fetch_add_explicit(&c_notready, notready, RLX);
+    atomic_fetch_add_explicit(&c_size, size, RLX); atomic_fetch_add_explicit(&c_notready, notready, RLX); atomic_fetch_add_explicit(&c_newer, newer, RLX);
     return done;
 }
 
@@ -217,7 +221,7 @@ void etr_vkn_loadclr_test_reset(int mode) {
     g_mode = mode; g_on = mode != 0; g_loads_seen = 0; g_prev_load_frame = 0; atomic_store(&g_sw, 0); atomic_store(&g_sh, 0);
     atomic_store(&g_watch, 0); atomic_store(&g_nw, 0); g_watch_frames = 600;
     atomic_store(&c_events, 0); atomic_store(&c_cleared, 0); atomic_store(&c_recent, 0); atomic_store(&c_size, 0); atomic_store(&c_notready, 0); atomic_store(&c_marked, 0);
-    atomic_store(&c_old, 0); atomic_store(&c_reads, 0);
+    atomic_store(&c_old, 0); atomic_store(&c_reads, 0); atomic_store(&c_newer, 0);
 }
 uint64_t etr_vkn_loadclr_stat(const char *w) {
     if (!strcmp(w, "events")) return atomic_load(&c_events);
@@ -228,6 +232,7 @@ uint64_t etr_vkn_loadclr_stat(const char *w) {
     if (!strcmp(w, "notready")) return atomic_load(&c_notready);
     if (!strcmp(w, "marked")) return atomic_load(&c_marked);
     if (!strcmp(w, "reads")) return atomic_load(&c_reads);
+    if (!strcmp(w, "newer")) return atomic_load(&c_newer);
     if (!strcmp(w, "watch")) return (uint64_t)atomic_load(&g_watch);
     if (!strcmp(w, "scene_w")) return atomic_load(&g_sw);
     if (!strcmp(w, "scene_h")) return atomic_load(&g_sh);

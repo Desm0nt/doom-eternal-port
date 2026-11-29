@@ -75,6 +75,7 @@ void dm_texsum_release(int path, uint64_t serial) __attribute__((weak));
 int etr_vkn_ghost_reg(uint32_t id, const void *obj, uint64_t serial, const vkn_img *img) __attribute__((weak));
 void etr_vkn_ghost_census(void) __attribute__((weak));
 #include "hle_etr_vkn_alias.h"     // [С4/1 fast30] textures over the same storage
+#include "hle_etr_vkn_rtalias.h"   // [3.1 29.11] render targets over shared memory (DM_VK_NATIVE_RTALIAS)
 #include "hle_etr_vkn_texmem.h"    // [0.7 27.11] DM_VK_NATIVE_TEXMEM: the texture memory census
 #include "../gfx/vkn/vkn_tcnt.h"      // [3.14] per-thread counters (the id-view cache)
 
@@ -501,11 +502,11 @@ static int image_desc(const tex_t *t, vkn_img_desc *out, VkFormat *vf, int *subp
     (void)mut; *out = id; *vf = f; *subp = sub;
     return 1;
 }
-static void image_make(trec *r, const tex_t *t, const vkn_img_desc *id, VkFormat f, int sub) {   // under no lock of ours (vkn_heap locks itself)
+static void image_make(trec *r, const tex_t *t, const etr_al_tex *at, const vkn_img_desc *id, VkFormat f, int sub) {   // under no lock of ours (vkn_heap locks itself)
     const char *why = NULL;
     vkn_img *im = vkn_img_create(id, t->serial, &why);
     if (!im) { atomic_fetch_add_explicit(&c_noimg, 1, RLX); return; }
-    vkn_img_bind(im);   // lazy beyond the cap (counted by vkn_heap)
+    if (!etr_vkn_rtalias_place(at, r->ptype, im)) vkn_img_bind(im);   // [3.1] a target into its group's memory, else its own (lazy beyond the cap: counted by vkn_heap)
     r->img = im; r->vf = f; r->sub = (uint8_t)sub; r->mutable_fmt = (uint8_t)!!(id->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT);
 }
 static uint8_t w_tinit(void *t, const void *b) {
@@ -522,8 +523,8 @@ static uint8_t w_tinit(void *t, const void *b) {
         int sub = SUB_NONE; VkFormat vf = VK_FORMAT_UNDEFINED;
         at.has_id = (uint8_t)image_desc(x, &at.id, &vf, &sub); at.vf = vf; at.sub = (uint8_t)sub;
         VkFormat af = VK_FORMAT_UNDEFINED; vkn_img *sh = etr_vkn_alias_share(&at, &af);
-        if (sh) { tmp.img = sh; tmp.vf = af; tmp.sub = (uint8_t)sub; tmp.mutable_fmt = (uint8_t)!!(sh->d.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT); tmp.al = 1; }
-        else { if (at.has_id) image_make(&tmp, x, &at.id, vf, sub); etr_vkn_alias_own(&at, tmp.img); }
+        if (sh) { tmp.img = sh; tmp.vf = af; tmp.sub = (uint8_t)sub; tmp.mutable_fmt = (uint8_t)!!(sh->d.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT); tmp.al = 1; etr_vkn_rtalias_join(&at, sh); }
+        else { if (at.has_id) image_make(&tmp, x, &at, &at.id, vf, sub); etr_vkn_alias_own(&at, tmp.img); }
     }
     vkn_img *old = NULL; uint64_t old_serial = 0; const uint8_t *old_lo = NULL;
     pthread_mutex_lock(&g_tmu);
@@ -535,7 +536,8 @@ static uint8_t w_tinit(void *t, const void *b) {
     }
     atomic_fetch_add(&g_tr_gen, 1);
     pthread_mutex_unlock(&g_tmu);
-    if (!r) { atomic_fetch_add_explicit(&c_full, 1, RLX); if (etr_vkn_alias_drop(t, tmp.serial, tmp.lo, tmp.img)) vkn_img_release(tmp.img); }
+    if (!r) { atomic_fetch_add_explicit(&c_full, 1, RLX); etr_vkn_rtalias_drop(t, tmp.serial, tmp.lo); if (etr_vkn_alias_drop(t, tmp.serial, tmp.lo, tmp.img)) vkn_img_release(tmp.img); }
+    if (existed) etr_vkn_rtalias_drop(t, old_serial, old_lo);   // [3.1]
     if (existed && etr_vkn_alias_drop(t, old_serial, old_lo, old)) vkn_img_release(old);   // [С4/1 fast30] (an image shared with others stays)
     atomic_fetch_add_explicit(&c_made, 1, RLX);
     return ok;
@@ -550,6 +552,7 @@ static void w_tfini(void *t) {
     if (had && (nids || over) && (etr_vkn_faultcheck() & ETR_FC_FINALIZE)) fin_heap(t, serial, ids, idp, nids, over);   // [С4/1 fast28]
     if (had) atomic_fetch_add_explicit(&c_fin, 1, RLX);
     if (had && dm_texsum_release) dm_texsum_release(1, serial);   // [ghost5]
+    if (had) etr_vkn_rtalias_drop(t, serial, lo);   // [3.1] its group forgets it (the memory goes with the group's last image)
     if (had && etr_vkn_alias_drop(t, serial, lo, im)) vkn_img_release(im);   // [С4/1 fast30] an image other textures over the same storage hold stays
     if (o_tfini) o_tfini(t);
 }
@@ -1152,7 +1155,7 @@ static void texmem_census(void) {
         x->w = r->d.width; x->h = r->d.height; x->d = 1; x->levels = r->d.levels; x->layers = 1; x->vf = (int32_t)r->vf;
         if (r->img) {
             const vkn_img *im = r->img;
-            x->has_img = 1; x->bytes = r->al ? 0 : im->need; x->bound = im->bound != 0; x->vf = (int32_t)im->d.format;
+            x->has_img = 1; x->bytes = r->al ? 0 : im->grp ? vkn_img_grp_charge(im) : im->need; x->grp = im->grp != NULL;   // [3.1] a group's bytes charged once (its newest image) x->bound = im->bound != 0; x->vf = (int32_t)im->d.format;
             x->w = im->d.w; x->h = im->d.h; x->d = im->d.d ? im->d.d : 1; x->levels = im->d.levels; x->layers = im->d.layers ? im->d.layers : 1;
             x->rt = (im->d.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0;
             x->storage_img = (im->d.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
@@ -1193,6 +1196,7 @@ void etr_vkn_tex_census(void) {
             (unsigned long long)fb, (unsigned long long)atomic_load(&c_tf_fb_sub), (unsigned long long)atomic_load(&c_tf_fb_empty),
             (unsigned long long)u, (unsigned long long)ml, (unsigned long long)rl);
     }
+    etr_vkn_rtalias_census();   // [3.1 29.11]
     etr_vkn_alias_census();   // [С4/1 fast30]
     if (etr_vkn_ghost_census) etr_vkn_ghost_census();   // [fast33]
     vkn_heap_collect(0);
@@ -1302,6 +1306,7 @@ void etr_vkn_tex_install(uint8_t *base, uint64_t size, uint64_t text_end) {
     vkn_heap_cfg cfg = {.mem_cap = g_level ? cap : 0, .chunk_mb = 32, .uab = &dm_vk_descriptor_indexing && dm_vk_descriptor_indexing > 0, .max_samplers = 0, .placeholder_clear = 1};
     if (vkn_heap_init(&cfg)) { g_level = g_sig = 0; return; }
     if (g_level) etr_vkn_texfill_install();   // [2.12] (DM_VK_NATIVE=1 only; before the wrappers below decide on GetViewOffset)
+    if (g_level) etr_vkn_rtalias_install(etr_vkn_mode() == VKN_NATIVE);   // [3.1 29.11] DM_VK_NATIVE_RTALIAS (1 at =1, 0 at =2)
     if (g_level) etr_vkn_alias_install(etr_vkn_mode() == VKN_NATIVE);   // [С4/1 fast30] DM_VK_NATIVE_ALIAS (1 at =1, census only at =2)
     g_tr = calloc(TR_N, sizeof *g_tr);
     if (!g_tr) { LOG(RED "[vkn] tex: no memory for the texture table: textures off"); g_level = g_sig = 0; return; }
