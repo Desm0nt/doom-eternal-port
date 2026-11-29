@@ -262,6 +262,148 @@ bool uniform(const Mod &m, uint32_t id, uint32_t block, int depth) {
     default: return false;
     }
 }
+// ---------------------------------------------------------------- UNI by the flow [4.2 28.11] (ETR_SH_UNI_FLOW)
+// The text proof above gives up as soon as the lane travels through a register of the translator stored in another block - and the wide
+// ballot's leader always does (found before the leader's `if`, used after it): 41 of the 72 leader shuffles of the six wide modules stayed
+// behind the run-time test with the shuffle (a waterfall loop on Turnip) kept as the slow path. Here the same claim is proven over the
+// function's control flow. "Uniform at block X" = every lane that runs one dynamic instance of X holds the same value.
+//   - ok(D, C): block D dominates C and every loop construct (OpLoopMerge: dominated by the header, not by the merge block) holding D
+//     also holds C. Then the lanes of one dynamic instance of C all ran the SAME dynamic instance of D (same iteration of every loop
+//     around D), so a value uniform at D is uniform at C. A value leaving its loop is refused: lanes may have left at different rounds.
+//   - a load of a Function variable: its reaching write must be one OpStore S - the last write before the load in the load's block, else
+//     the last write of the nearest block with a write that dominates it (ok() as above) with no other write of the variable on any path
+//     from S to the load that does not pass S's block again (reachability with that block removed). A "write" is any use of the variable
+//     but a load: stores, access chains, calls that take it.
+//   - an SSA value: its block must be ok() for the place that uses it; then its operands at its own block (the same rules as above:
+//     constants, uniform built-ins, ballots / votes / broadcast-first, pure arithmetic of those).
+struct Flow {
+    const Mod &m; size_t f0 = 0, f1 = 0; bool valid = false;
+    std::vector<uint32_t> lab; std::unordered_map<uint32_t, int> bi;
+    std::vector<std::vector<int>> succ; std::vector<std::vector<uint64_t>> dom; std::vector<std::pair<int, int>> loops;
+    std::unordered_map<uint32_t, std::vector<size_t>> writes;   // Function variable -> the instructions that may write it
+    std::unordered_set<uint32_t> vars;
+    Flow(const Mod &mm, size_t at) : m(mm) {
+        if (at >= m.in.size() || m.fn[at] == SIZE_MAX) return;
+        f0 = m.fn[at]; f1 = f0; while (f1 < m.in.size() && Mod::op(m.in[f1]) != OpFunctionEnd) f1++;
+        for (size_t i = f0; i < f1; i++) {
+            const auto &w = m.in[i]; const uint32_t o = Mod::op(w);
+            if (o == OpLabel) { bi[w[1]] = (int)lab.size(); lab.push_back(w[1]); }
+            if (o == OpVariable && w.size() >= 4 && w[3] == StFunction) vars.insert(w[2]);
+        }
+        const int n = (int)lab.size(); if (!n || n > 8192) return;
+        succ.assign((size_t)n, {}); std::vector<std::pair<int, uint32_t>> lm; int cur = -1; bool bad = false;
+        auto edge = [&](int b, uint32_t l) { auto it = bi.find(l); if (it == bi.end() || b < 0) bad = true; else succ[(size_t)b].push_back(it->second); };
+        for (size_t i = f0; i < f1; i++) {
+            const auto &w = m.in[i]; const uint32_t o = Mod::op(w);
+            if (o == OpLabel) { cur = bi[w[1]]; continue; }
+            if (o == OpLoopMerge && w.size() >= 3) lm.push_back({cur, w[1]});
+            else if (o == OpBranch && w.size() == 2) edge(cur, w[1]);
+            else if (o == OpBranchConditional && w.size() >= 4) { edge(cur, w[2]); edge(cur, w[3]); }
+            else if (o == 251) {   // OpSwitch (32-bit selector: literal, label pairs)
+                if (w.size() < 3 || ((w.size() - 3) & 1)) { bad = true; continue; }
+                edge(cur, w[2]); for (size_t q = 4; q < w.size(); q += 2) edge(cur, w[q]);
+            }
+            if (cur < 0 || o == OpPhi) continue;
+            // the writes: every use of a Function variable but a load of it (the variable's own definition aside)
+            for (size_t q = 1; q < w.size(); q++) {
+                if (!vars.count(w[q])) continue;
+                if (o == OpVariable && q == 2) continue;
+                if (o == OpLoad && q == 3) continue;
+                writes[w[q]].push_back(i);
+            }
+        }
+        for (auto &l : lm) { auto it = bi.find(l.second); if (it == bi.end() || l.first < 0) bad = true; else loops.push_back({l.first, it->second}); }
+        if (bad) return;
+        const size_t W = ((size_t)n + 63) / 64;
+        dom.assign((size_t)n, std::vector<uint64_t>(W, ~0ull)); std::vector<std::vector<int>> pred((size_t)n);
+        for (int b = 0; b < n; b++) for (int t : succ[(size_t)b]) pred[(size_t)t].push_back(b);
+        std::fill(dom[0].begin(), dom[0].end(), 0ull); dom[0][0] = 1;
+        for (bool ch = true; ch;) {
+            ch = false;
+            for (int b = 1; b < n; b++) {
+                if (pred[(size_t)b].empty()) continue;   // unreachable: stays "dominated by everything" (it never runs)
+                std::vector<uint64_t> d(W, ~0ull);
+                for (int p : pred[(size_t)b]) for (size_t k = 0; k < W; k++) d[k] &= dom[(size_t)p][k];
+                d[(size_t)b / 64] |= 1ull << (b % 64);
+                if (d != dom[(size_t)b]) { dom[(size_t)b].swap(d); ch = true; }
+            }
+        }
+        valid = true;
+    }
+    int block_of(size_t i) const { if (i < f0 || i >= f1 || !m.blk[i]) return -1; auto it = bi.find((uint32_t)m.blk[i]); return it == bi.end() ? -1 : it->second; }
+    bool dominates(int a, int b) const { return (dom[(size_t)b][(size_t)a / 64] >> (a % 64)) & 1; }
+    bool ok(int d, int c) const {
+        if (d < 0 || c < 0) return false;
+        if (d == c) return true;
+        if (!dominates(d, c)) return false;
+        for (auto &l : loops) {
+            const bool in_d = dominates(l.first, d) && !dominates(l.second, d), in_c = dominates(l.first, c) && !dominates(l.second, c);
+            if (in_d && !in_c) return false;
+        }
+        return true;
+    }
+    // is `to` reachable from the successors of `from` on a path that never enters `avoid`
+    bool reach(int from, int to, int avoid) const {
+        std::vector<char> seen(lab.size(), 0); std::vector<int> st;
+        for (int t : succ[(size_t)from]) if (t != avoid && !seen[(size_t)t]) { seen[(size_t)t] = 1; st.push_back(t); }
+        while (!st.empty()) {
+            const int b = st.back(); st.pop_back(); if (b == to) return true;
+            for (int t : succ[(size_t)b]) if (t != avoid && !seen[(size_t)t]) { seen[(size_t)t] = 1; st.push_back(t); }
+        }
+        return false;
+    }
+    // the one OpStore whose value the load at instruction k reads on every path (SIZE_MAX: not provable)
+    size_t reaching(uint32_t p, size_t k) const {
+        const int C = block_of(k); if (C < 0) return SIZE_MAX;
+        auto it = writes.find(p); if (it == writes.end()) return SIZE_MAX;
+        const auto &ws = it->second; size_t cand = SIZE_MAX;
+        auto is_store = [&](size_t i) { const auto &w = m.in[i]; return Mod::op(w) == OpStore && w.size() >= 3 && w[1] == p && w[2] != p; };
+        for (size_t i : ws) if (block_of(i) == C && i < k) cand = cand == SIZE_MAX ? i : std::max(cand, i);
+        if (cand != SIZE_MAX) return is_store(cand) ? cand : SIZE_MAX;
+        int D = -1;
+        for (size_t i : ws) { const int b = block_of(i); if (b < 0) return SIZE_MAX; if (b != C && dominates(b, C) && (D < 0 || dominates(D, b))) D = b; }
+        if (D < 0 || !ok(D, C)) return SIZE_MAX;
+        for (size_t i : ws) if (block_of(i) == D) cand = cand == SIZE_MAX ? i : std::max(cand, i);
+        if (cand == SIZE_MAX || !is_store(cand)) return SIZE_MAX;
+        for (size_t i : ws) {
+            const int b = block_of(i);
+            if (b == D) continue;                                            // before the candidate in its block
+            if (b == C) { if (reach(C, C, D)) return SIZE_MAX; continue; }   // after the load: comes round without the candidate's block
+            if (reach(D, b, D) && reach(b, C, D)) return SIZE_MAX;           // between the candidate and the load
+        }
+        return cand;
+    }
+    bool uniform(uint32_t id, int ctx, int depth) const {
+        if (depth > 96) return false;
+        const size_t k = m.di(id); if (k == SIZE_MAX) return false;
+        const auto &w = m.in[k]; const uint32_t o = Mod::op(w);
+        if ((o >= OpConstantTrue && o <= 46) || (o >= 48 && o <= 52)) return true;
+        const int bx = block_of(k); if (bx < 0 || !ok(bx, ctx)) return false;
+        switch (o) {
+        case OpLoad: {
+            if (w.size() < 4) return false;
+            auto b = m.builtin.find(w[3]);
+            if (b != m.builtin.end()) return b->second == 24 || b->second == 26 || b->second == 36 || b->second == 38 || b->second == 40;
+            if (!vars.count(w[3])) return false;
+            const size_t s = reaching(w[3], k); if (s == SIZE_MAX) return false;
+            return uniform(m.in[s][2], block_of(s), depth + 1);
+        }
+        case 334: case 335: case 336: case 338: case 339: case 342: case 343: case 344: return true;   // uniform at their own block; ok() brought it here
+        case OpExtInst:
+            if (w.size() < 5 || w[3] != m.glsl) return false;
+            if (!(w[4] == 73 || w[4] == 74 || w[4] == 75 || w[4] == 38 || w[4] == 39 || w[4] == 41 || w[4] == 42)) return false;
+            for (size_t a = 5; a < w.size(); a++) if (!uniform(w[a], bx, depth + 1)) return false;
+            return true;
+        case OpCompositeExtract: return w.size() >= 5 && uniform(w[3], bx, depth + 1);
+        case OpBitcast: case OpCopyObject: case 113: case 114: case 128: case 130: case 132: case 154: case 155: case 164: case 165: case 166: case 167: case 168:
+        case OpSelect: case 170: case 171: case 172: case 173: case 174: case 175: case 176: case 177: case 178: case 179: case 194: case 195: case 196:
+        case OpBitwiseOr: case OpBitwiseXor: case OpBitwiseAnd: case 200: case 204: case 205:
+            for (size_t a = 3; a < w.size(); a++) if (!uniform(w[a], bx, depth + 1)) return false;
+            return w.size() >= 4;
+        default: return false;
+        }
+    }
+};
 // the block of instruction i: its label, and whether it may be split (not a loop header: the split would move its OpLoopMerge)
 bool splittable(const Mod &m, size_t i, size_t *b0, uint32_t *label) {
     if (m.fn[i] == SIZE_MAX || !m.blk[i]) return false;
@@ -278,7 +420,7 @@ void phi_fix(Mod &m, size_t from, uint32_t label, uint32_t tail) {
         for (size_t q = 4; q < w.size(); q += 2) if (w[q] == label) w[q] = tail;
     }
 }
-int pass_uni(Mod &m, etr_vkn_sh_stats *st, bool dyn) {
+int pass_uni(Mod &m, etr_vkn_sh_stats *st, bool dyn, bool flow) {
     uint32_t lane_var = 0; for (auto &b : m.builtin) if (b.second == BuiltInSubgroupLocalInvocationId) lane_var = b.first;
     std::unordered_set<uint32_t> done;   // the shuffles of our slow paths
     int n = 0;
@@ -286,7 +428,11 @@ int pass_uni(Mod &m, etr_vkn_sh_stats *st, bool dyn) {
         if (Mod::op(m.in[i]) != OpGroupNonUniformShuffle || m.in[i].size() != 6 || done.count(m.in[i][2])) continue;
         const uint32_t L = m.in[i][5], T = m.in[i][1], res = m.in[i][2];
         uint32_t sign = 0;
-        const bool proven = uniform(m, L, (uint32_t)m.blk[i], 0);
+        bool proven = uniform(m, L, (uint32_t)m.blk[i], 0);
+        if (!proven && flow) {   // [4.2 28.11] the same claim over the control flow (the leader of the wide ballot lives in a register)
+            const Flow fl(m, i);
+            if (fl.valid && fl.uniform(L, fl.block_of(i), 0)) { proven = true; st->uni_flow++; }
+        }
         const bool isf = m.is_f32(T), isi = m.is_int32(T, &sign);
         size_t b0 = 0; uint32_t label = 0;
         if (!lane_var || (!isf && !isi) || (!proven && (!dyn || !splittable(m, i, &b0, &label)))) { st->uni_skip++; continue; }
@@ -448,7 +594,7 @@ extern "C" size_t etr_vkn_sh_rewrite(const uint32_t *w, size_t n, uint32_t passe
     Mod m; if (!w || !m.decode(w, n)) return 0;
     int k = 0;
     if ((passes & ETR_SH_XOR) && (sg_ops & SgShuffle)) k += pass_xor(m, st);
-    if ((passes & ETR_SH_UNI) && (sg_ops & SgArith)) k += pass_uni(m, st, (sg_ops & SgVote) != 0);
+    if ((passes & ETR_SH_UNI) && (sg_ops & SgArith)) k += pass_uni(m, st, (sg_ops & SgVote) != 0, (passes & ETR_SH_UNI_FLOW) != 0);
     if ((passes & ETR_SH_ATOM) && (sg_ops & (SgBasic | SgVote | SgArith)) == (SgBasic | SgVote | SgArith)) k += pass_atom(m, st);
     for (auto &x : m.in) if (Mod::op(x) == OpGroupNonUniformShuffle) st->shfl_left++;
     if (!k) return 0;

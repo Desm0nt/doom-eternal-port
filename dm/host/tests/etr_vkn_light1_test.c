@@ -43,7 +43,7 @@ static void end(vkn_rp_rec *r) {
 void vkn_rp_outside_why(vkn_rp_rec *r, int why) { (void)why; r->work++; end(r); }
 void vkn_rp_outside(vkn_rp_rec *r) { vkn_rp_outside_why(r, VKN_RP_WHY_OTHER); }
 int vkn_rp_inside(vkn_rp_rec *r, vkn_rp_info *info) { (void)info; if (!r->open) { r->open = 1; r->work++; r->pdraws = 0; jr("B"); } r->pdraws++; return 0; }
-int vkn_rp_cur_set(const vkn_rp_rec *r, uint32_t *n, vkn_rp_att *col, vkn_rp_att *dep, int *has_d) { *n = r->n; memcpy(col, r->c, sizeof r->c); *dep = r->d; *has_d = r->has_d; return 0; }
+int vkn_rp_cur(const vkn_rp_rec *r, uint32_t *n, vkn_rp_att *col, vkn_rp_att *dep, int *has_d) { *n = r->n; memcpy(col, r->c, sizeof r->c); *dep = r->d; *has_d = r->has_d; return 0; }
 void vkn_rp_targets(vkn_rp_rec *r, uint32_t n, const vkn_rp_att *c, const vkn_rp_att *d) { end(r); r->n = n; memcpy(r->c, c, sizeof *c * n); r->has_d = d && d->img; if (d) r->d = *d; }
 void vkn_rp_clear_color(vkn_rp_rec *r, uint32_t i, const VkClearColorValue *v, uint32_t m) { (void)r; (void)i; (void)v; (void)m; }
 int vkn_rp_use(vkn_img *im) { (void)im; return 0; }

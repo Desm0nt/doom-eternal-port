@@ -116,7 +116,36 @@ static void fixtures() {
       CHECK(etr_vkn_sh_iface_same(w.data(), w.size(), o.data(), o.size(), why, sizeof why));
       printf("fixtures: wide append leader shuffles %u: folded %u, left %u\n", before, s.uni_fold, s.shfl_left);
       if (!g_out.empty()) wr(g_out + "/fix_append_wide.spv", o); }
+    // [4.2 28.11] UNI by the control flow: the same wide append with ETR_SH_UNI_FLOW - no run-time test in main, the shuffle only in the
+    // (dead) helper; without the bit as before; the bit alone (no UNI) does nothing
+    { const V w = form(app, "wide"); const uint32_t before = count_op(w, 345);
+      etr_vkn_sh_stats s0, s; const V o0 = rw(w, ETR_SH_UNI, &s0); const V o = rw(w, ETR_SH_UNI | ETR_SH_UNI_FLOW, &s);
+      CHECK(s0.uni_flow == 0); CHECK(s.uni_flow >= 1); CHECK(s.uni_fold == s0.uni_fold + s.uni_flow); CHECK(s.uni_dyn + s.uni_flow == s0.uni_dyn);
+      CHECK(s.uni_fold + s.uni_dyn == before); CHECK(count_op(o, 345) == s.uni_dyn); CHECK(count_op(o, 360) == before);
+      CHECK(s.uni_dyn <= 1);   // (the translator's helper function, no longer called, keeps its own shuffle: its lane is a parameter)
+      CHECK(etr_vkn_sh_iface_same(w.data(), w.size(), o.data(), o.size(), why, sizeof why));
+      CHECK(rw(w, ETR_SH_UNI | ETR_SH_UNI_FLOW, nullptr) == o);
+      { etr_vkn_sh_stats sx; CHECK(rw(w, ETR_SH_UNI_FLOW, &sx).empty()); CHECK(sx.uni_fold == 0 && sx.uni_flow == 0); }
+      printf("fixtures: wide append with the flow proof: folded %u (by the flow %u), run-time test %u, shuffles left %u\n", s.uni_fold, s.uni_flow, s.uni_dyn, s.shfl_left);
+      if (!g_out.empty()) wr(g_out + "/fix_append_wide_flow.spv", o); }
+    // the flow fixture (tests/sh/flow.comp): 7 shuffles, exactly a and d proven, the five traps refused (they keep the run-time test)
+    { const V fl(k_sh_flow, k_sh_flow + sizeof k_sh_flow / 4); CHECK(count_op(fl, 345) == 7);
+      etr_vkn_sh_stats s0, s; const V o0 = rw(fl, ETR_SH_UNI, &s0); const V o = rw(fl, ETR_SH_UNI | ETR_SH_UNI_FLOW, &s);
+      CHECK(s0.uni_fold == 0); CHECK(s0.uni_dyn == 7); CHECK(s0.uni_flow == 0);
+      CHECK(s.uni_flow == 2); CHECK(s.uni_fold == 2); CHECK(s.uni_dyn == 5); CHECK(s.shfl_left == 5); CHECK(count_op(o, 345) == 5); CHECK(count_op(o, 360) == 7);
+      CHECK(count_op(o, 336) == 5);   // AllEqual only for the five
+      CHECK(etr_vkn_sh_iface_same(fl.data(), fl.size(), o.data(), o.size(), why, sizeof why));
+      // which two: the first shuffle of the module (a) and the one inside the 4-round loop (d) lost their shuffle; in the result the
+      // remaining five shuffles are b, c, e, f, g in this order - each still reads the lane the source gave it
+      { std::vector<uint32_t> src, dst;
+        for (size_t i = 5; i < fl.size();) { const uint32_t c = fl[i] >> 16; if ((fl[i] & 0xffff) == 345) src.push_back(fl[i + 5]); i += c; }
+        for (size_t i = 5; i < o.size();) { const uint32_t c = o[i] >> 16; if ((o[i] & 0xffff) == 345) dst.push_back(o[i + 5]); i += c; }
+        CHECK(src.size() == 7 && dst.size() == 5);
+        if (src.size() == 7 && dst.size() == 5) { CHECK(dst[0] == src[1]); CHECK(dst[1] == src[2]); CHECK(dst[2] == src[4]); CHECK(dst[3] == src[5]); CHECK(dst[4] == src[6]); } }
+      printf("fixtures: flow: 7 shuffles, proven by the flow %u, run-time test %u\n", s.uni_flow, s.uni_dyn);
+      if (!g_out.empty()) wr(g_out + "/fix_flow.spv", o); }
     // UNI must not take the per-lane source of the raw SHFL.IDX helper
+    { etr_vkn_sh_stats s; const V o = rw(app, ETR_SH_UNI | ETR_SH_UNI_FLOW, &s); CHECK(s.uni_fold == 0); CHECK(s.uni_flow == 0); CHECK(s.uni_dyn >= 1); }   // [4.2] nor by the flow
     { etr_vkn_sh_stats s; const V o = rw(app, ETR_SH_UNI, &s); CHECK(s.uni_fold == 0); CHECK(s.uni_dyn >= 1); }   // never "proven"
     { etr_vkn_sh_stats s; const V o = rw(app, ETR_SH_UNI, &s, 1 | 4 | 8 | 16); CHECK(o.empty()); CHECK(s.uni_skip >= 1); }   // no VOTE: no run-time test
     { etr_vkn_sh_stats s; const V o = rw(bfly, ETR_SH_UNI, &s); CHECK(s.uni_fold == 0); }
@@ -147,6 +176,20 @@ static void pack(const char *dir) {
     DIR *d = opendir(dir); if (!d) { printf("pack: %s not found, skipped\n", dir); return; }
     std::vector<std::string> keys; for (dirent *e; (e = readdir(d));) { std::string n = e->d_name; const size_t p = n.find(".raw.spv"); if (p != std::string::npos && p + 8 == n.size()) keys.push_back(n.substr(0, p)); }
     closedir(d); std::sort(keys.begin(), keys.end());
+    {   // [4.2 28.11] the wide form with the flow proof: every leader shuffle of every wide module folded, only the dead helpers' own left
+        uint32_t mods = 0, flow = 0, fold = 0, dyn = 0, dyn0 = 0, left = 0, bad = 0;
+        for (auto &k : keys) {
+            V w; if (!rd((std::string(dir) + "/" + k + ".raw.spv").c_str(), w)) continue;
+            const V x = form(w, "wide"); if (x == w) continue;
+            etr_vkn_sh_stats s0, s; rw(x, ETR_SH_XOR | ETR_SH_UNI, &s0); const V o = rw(x, ETR_SH_XOR | ETR_SH_UNI | ETR_SH_UNI_FLOW, &s);
+            mods++; flow += s.uni_flow; fold += s.uni_fold; dyn += s.uni_dyn; dyn0 += s0.uni_dyn; left += s.shfl_left;
+            if (s.uni_dyn > 1 || s.uni_fold + s.uni_dyn != s0.uni_fold + s0.uni_dyn) bad++;
+            if (!o.empty() && !etr_vkn_sh_iface_same(x.data(), x.size(), o.data(), o.size(), nullptr, 0)) bad++;
+            if (!o.empty() && !g_out.empty()) wr(g_out + "/" + k + ".wideflow.spv", o);
+        }
+        CHECK(bad == 0); CHECK(mods == 0 || flow > 0);
+        printf("pack wide + flow [4.2]: modules %u; leader shuffles folded %u (by the flow %u), run-time test %u (was %u), shuffles left %u (one per module: the unused helper)\n", mods, fold, flow, dyn, dyn0, left);
+    }
     const char *forms[] = {"raw", "lone", "wide", "warp32"};
     for (const char *f : forms) {
         etr_vkn_sh_stats t; memset(&t, 0, sizeof t); uint32_t mods = 0, changed = 0, shfl_in = 0, iface_bad = 0;

@@ -44,7 +44,7 @@ enum { R_OFF, R_KIND, R_PTYPE, R_DEPTH, R_FIT, R_SWITCH, R_BIND, R_NOMEM, R_N };
 static const char *const k_r[R_N] = {"switch off", "not a target", "pool type", "depth (DM_VK_NATIVE_RTALIAS_DEPTH=0)", "does not fit inside one group",
                                      "would share bytes the Switch does not share", "alignment / memory type", "no group memory"};
 typedef struct { const void *obj; uint64_t serial; uintptr_t lo, st_hi, vk_hi; } member;
-typedef struct { uintptr_t lo, hi; vkn_grp *g; member *m; uint32_t n, cap, peak; } group;
+typedef struct { uintptr_t lo, hi; vkn_grp *g; member *m; uint32_t n, cap, peak; uint32_t fmt0, use0; } group;   // [4.3 29.11] fmt0 / use0: the first image's format and usage
 static group *g_gr; static uint32_t g_ng, g_capg;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_level = -1, g_depth; static uint32_t g_types = 0x8;
@@ -116,6 +116,7 @@ int etr_vkn_rtalias_place(const etr_al_tex *t, int ptype, vkn_img *im) {
         const char *w = NULL;
         vkn_grp *g = vkn_grp_create(im->need, im->align, im->type_bits, im->tag, &w);
         group *gr = g ? group_insert(lo, vk_hi, g) : NULL;
+        if (gr) { gr->fmt0 = (uint32_t)im->d.format; gr->use0 = (uint32_t)im->d.usage; }
         if (!gr || add_member(gr, &me) || !vkn_img_bind_grp(im, g, 0, &w)) {
             why = gr && gr->n ? R_BIND : R_NOMEM;
             if (gr) { free(gr->m); memmove(gr, gr + 1, sizeof *g_gr * (size_t)(g_gr + g_ng - gr - 1)); g_ng--; }
@@ -136,6 +137,16 @@ int etr_vkn_rtalias_place(const etr_al_tex *t, int ptype, vkn_img *im) {
     if (ok) atomic_fetch_add_explicit(&c_placed, 1, RLX);
     else if (why >= 0) atomic_fetch_add_explicit(&c_r[why], 1, RLX);
     return ok;
+}
+// [4.3 29.11] the first image of the group that starts exactly at lo (a row of dynamic-resolution steps of one target): its format and usage
+int etr_vkn_rtalias_start_usage(const void *lo, uint32_t *vk_format, uint32_t *usage) {
+    if (g_level <= 0 || !lo) return -1;
+    int rc = -1;
+    pthread_mutex_lock(&g_mu);
+    const int i = g_gr ? containing((uintptr_t)lo) : -1;
+    if (i >= 0 && g_gr[i].lo == (uintptr_t)lo) { if (vk_format) *vk_format = g_gr[i].fmt0; if (usage) *usage = g_gr[i].use0; rc = 0; }
+    pthread_mutex_unlock(&g_mu);
+    return rc;
 }
 void etr_vkn_rtalias_join(const etr_al_tex *t, vkn_img *im) {
     if (!t || !im || !im->grp || !t->lo || g_level <= 0) return;

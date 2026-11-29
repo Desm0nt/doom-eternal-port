@@ -567,6 +567,39 @@ for v in plain asan; do
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^names" $B/out_${t}_$v.txt
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|missing|runtime error|ERROR" $B/out_${t}_$v.txt | head -30; }
 done
+# [4.3 28.11] etr_vkn_post_test.c: the driver side of "the reduction chains as compute" (hle_etr_vkn_post.c + its SPIR-V side) with the real
+# core (vkn_rpass.c, vkn_heap.c, vkn_mtf.c) on the mock's journal + validator. Plain, ASan + UBSan, TSan.
+t=etr_vkn_post_test
+PSRC="dm/host/hle_etr_vkn_post.c dm/host/hle_etr_vkn_post_spv.c dm/gfx/vkn/vkn_mtf.c dm/gfx/vkn/vkn_rpass.c dm/gfx/vkn/vkn_mt.c dm/gfx/vkn/vkn_heap.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_mprof.c dm/gfx/vkn/vkn_mprof_dump.c dm/gfx/vkn/vkn_pso.c dm/gfx/vkn/vkn_sync.c"
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $PSRC -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | grep -v vkn_mock_vk.h | head -10
+    ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^(programs|on|verify):" $B/out_${t}_$v.txt | cut -c1-400
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|VALIDATION|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
+done
+# [4.3 28.11] etr_vkn_post_spv_test.c: the SPIR-V side of "the reduction chains as compute" (hle_etr_vkn_post_spv.c): the class of a fragment
+# module, the compute module made of it, the copying vertex stage, the triangle cover test; with the pack (work/shaders-live65k) every
+# fragment / vertex module; every written compute module through spirv-val. Plain, ASan + UBSan.
+t=etr_vkn_post_spv_test
+PPACK="$WT/../work/shaders-live65k"; [ -d "$PPACK" ] || PPACK=""
+POUT=$B/post_out; rm -rf $POUT; mkdir -p $POUT
+for v in plain asan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
+    if ! gcc -std=gnu11 -D_GNU_SOURCE -g -O1 -Wall -Wextra -Wno-unused-parameter $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_post_spv.c > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    pk="$PPACK"; po=$POUT; [ $v != plain ] && { pk=""; po=""; }   # (the pack and the files once: plain)
+    ASAN_OPTIONS=detect_leaks=0 POST_PACK="$pk" POST_OUT="$po" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^pack" $B/out_${t}_$v.txt | cut -c1-700
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR" $B/out_${t}_$v.txt | head -30; }
+done
+PVAL=${VULKAN_SDK_BIN:-/opt/VulkanSDK/1.4.363.1/Bin}/spirv-val.exe
+if [ -x $PVAL ] && command -v wslpath > /dev/null; then
+    nv=0; nbad=0; for m in $POUT/*.spv; do [ -f "$m" ] || continue; nv=$((nv + 1)); cp "$m" "$WT/../work/post_val_$$.spv" 2>/dev/null || continue
+        if ! $PVAL --target-env vulkan1.1 "$(wslpath -w "$WT/../work/post_val_$$.spv")" > $B/val.txt 2>&1; then nbad=$((nbad + 1)); echo "spirv-val: $(basename $m) INVALID"; head -5 $B/val.txt; rc=1; fi; done
+    rm -f "$WT/../work/post_val_$$.spv"; echo "spirv-val (vulkan1.1, 4.3): $nv compute modules, $nbad invalid"
+else echo "spirv-val (4.3): not found, skipped"; fi
 # hle_thread.c (thread names) with the condition-variable test t_condvar.c (as dm/host/tests/Makefile, glibc: the Android-only calls stubbed)
 printf '#define _GNU_SOURCE\n#include <pthread.h>\n#include <unistd.h>\npid_t pthread_gettid_np(pthread_t t) { (void)t; return gettid(); }\nint task_threads(void) { return 1; }\nint thread_get_state(void) { return 1; }\nint thread_info(void) { return 1; }\nint thread_resume(void) { return 1; }\nint thread_suspend(void) { return 1; }\n' > $B/glibc_stubs.c
 if gcc -std=gnu11 -D_GNU_SOURCE -O1 -w -DDM_TEST_HOOKS -Idm/host -Idm/android/compat/include -o $B/t_condvar dm/host/tests/t_condvar.c dm/host/tests/t_condvar_stub.c dm/host/hle_thread.c $B/glibc_stubs.c -lpthread > $B/build_t_condvar.txt 2>&1; then

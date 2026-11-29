@@ -191,6 +191,18 @@ int main() {
         { uint32_t *t = nullptr; const size_t k = etr_vkn_spv_compute_twin(ap.data(), ap.size(), 128, OTHER, &t); CHECK(k > 0 && t);
           bool ops = true, caps = true; if (t) scan(t, k, &ops, &caps); CHECK(!ops); free(t); }
         { uint32_t *t = nullptr; CHECK(etr_vkn_spv_compute_twin(pm.data(), pm.size(), 128, OTHER, &t) == 0 && !t); }
+        // [4.2 28.11] =3 (default) and =2: the made-wide module's leader shuffles proven by the control flow (no AllEqual test in main);
+        // =1: as on 26.11 (the run-time test)
+        { auto shape = [&](int wide, uint32_t *alleq, uint32_t *shfl) {
+              etr_vkn_spv_test_cfg(128, ALL_ST, ALL_OPS, 0, 1, 0, "", 1, 0); etr_vkn_spv_test_wide(wide, 1, 64, 0x5143); etr_vkn_spv_test_sh(1, 3, "", 0);
+              uint32_t *o = nullptr, a = 0; const size_t k = etr_vkn_spv_compute_key(ap.data(), ap.size(), 128, OTHER, &a, &o);
+              *alleq = o ? count_op(o, k, 336) : 99; *shfl = o ? count_op(o, k, 345) : 99; free(o); return a; };
+          uint32_t e1, s1, e3, s3, e2, s2;
+          CHECK((shape(1, &e1, &s1) & (8 | 1024)) == (8 | 1024)); CHECK((shape(2, &e2, &s2) & (8 | 1024)) == (8 | 1024)); CHECK(etr_vkn_spv_twin_kind(8 | 1024) == 1);
+          CHECK((shape(3, &e3, &s3) & (8 | 1024)) == (8 | 1024));
+          CHECK(e1 >= 2 && s1 == e1); CHECK(e3 <= 1 && s3 == e3); CHECK(e2 == e3 && s2 == s3);
+          CHECK(etr_vkn_spv_twin_kind(8 | 1024) == 0);
+          etr_vkn_spv_test_sh(0, 3, "", 0); etr_vkn_spv_test_cfg(128, ALL_ST, ALL_OPS, 0, 1, 0, "", 1, 0); }
         // two threads, wide
         etr_vkn_spv_test_wide(1, 1, 64, 0x5143);
         int bad[2] = {0, 0};

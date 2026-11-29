@@ -253,7 +253,7 @@ static void job_drop(void *p) { job_free(p); KADD(K_VF_LOST, 1); }
 // draws: no depth write, KEEP), then the set of the engine comes back (no pass open: the engine's next command opens what it needs).
 static void verify(int i, l1c *s, VkCommandBuffer cb, const etr_vkn_pkt *lv, const etr_vkn_pkt *fq) {
     uint32_t n = 0; vkn_rp_att col[VKN_RP_COLORS], dep, sc[VKN_RP_COLORS]; int has_d = 0;
-    if (vkn_rp_cur_set(s->rp, &n, col, &dep, &has_d) || !n || n > VKN_RP_COLORS) { KADD(K_VF_FAIL, 1); return; }
+    if (vkn_rp_cur(s->rp, &n, col, &dep, &has_d) || !n || n > VKN_RP_COLORS) { KADD(K_VF_FAIL, 1); return; }
     uint32_t w = 0, h = 0; vkn_img *im[VKN_RP_COLORS];
     pthread_mutex_lock(&g_mu);
     int ok = cmp_make();

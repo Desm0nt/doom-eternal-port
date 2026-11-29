@@ -235,6 +235,8 @@ void etr_vkn_light1_install(void) __attribute__((weak));   // [4.4 29.11] hle_et
 void etr_vkn_light1_census(void) __attribute__((weak));
 void etr_vkn_shc_install(void) __attribute__((weak));   // [4.6 27.11] hle_etr_vkn_shcache.c
 void etr_vkn_shc_census(void) __attribute__((weak));
+void etr_vkn_post_install(void) __attribute__((weak));   // [4.3 28.11] hle_etr_vkn_post.c: the reduction chains as compute
+void etr_vkn_post_census(void) __attribute__((weak));
 void etr_vkn_pol_census(void) __attribute__((weak));   // [4.1 27.11] hle_etr_vkn_policy.c: the class and every switch's value + source
 void etr_vkn_drv_census(void) __attribute__((weak));   // [4.3 27.11] hle_etr_vkn_drv.c: the driver corrections
 void etr_vkn_wrap_install(uint8_t *base, uint64_t size, uint64_t text_end) __attribute__((weak));   // [2.1 27.11] hle_etr_vkn_wrap.c: our draw wrappers
@@ -268,6 +270,7 @@ static void *census_thread(void *arg) {
         if (g_mode == VKN_NATIVE && etr_vkn_light1_census) etr_vkn_light1_census();   // [4.4 29.11] light + fog application in one pass
         if (g_mode == VKN_NATIVE && etr_vkn_merge_census) etr_vkn_merge_census();   // [3.6б 27.11] the merge
         if (g_mode == VKN_NATIVE && etr_vkn_shc_census) etr_vkn_shc_census();   // [4.6 27.11] the shadow cache
+        if (g_mode == VKN_NATIVE && etr_vkn_post_census) etr_vkn_post_census();   // [4.3 28.11] the reduction chains as compute
         if (g_mode == VKN_NATIVE) etr_vkn_make_census();   // [3.1] created N of N by our functions
         if (g_mode == VKN_NATIVE) etr_vkn_shlib_census();   // [3.2] the shader library
         if (g_mode == VKN_NATIVE && etr_vkn_warm_census) etr_vkn_warm_census();   // [3.3] the warm-up: builds in a frame / by the warm-up, cache, list
@@ -324,6 +327,7 @@ void etr_vkn_after_load(void) {
     if (g_mode == VKN_NATIVE && etr_vkn_merge_install) etr_vkn_merge_install();   // [3.6б 27.11] hle_etr_vkn_merge.c: DM_VK_NATIVE_MERGE / _MAX
     if (g_mode == VKN_NATIVE && etr_vkn_light1_install) etr_vkn_light1_install();   // [4.4 29.11] hle_etr_vkn_light1.c: DM_VK_NATIVE_LIGHT1 (after the sort: its flush hook)
     if (g_mode == VKN_NATIVE && etr_vkn_shc_install) etr_vkn_shc_install();   // [4.6 27.11] hle_etr_vkn_shcache.c: DM_VK_NATIVE_SHCACHE / _KB / _VN
+    if (g_mode == VKN_NATIVE && etr_vkn_post_install) etr_vkn_post_install();   // [4.3 28.11] hle_etr_vkn_post.c: DM_VK_NATIVE_POST / _KEYS
     if (g_mode == VKN_NATIVE) etr_vkn_make_install();   // [3.1] hle_etr_vkn_make.c: creation by our functions (DM_VK_NATIVE_CREATE)
     if (g_mode == VKN_NATIVE && etr_vkn_nonvn_install) etr_vkn_nonvn_install();   // [3.4] hle_etr_vkn_nonvn.c: the HLE's remaining entries, physical pools on our memory (after the pools' init)
     LOG("[vkn] entry table: %d entries main calls (%d call sites in %d functions), %d names its loader resolves; native functions registered: none yet (package 1.2: skeleton)",

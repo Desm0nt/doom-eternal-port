@@ -727,13 +727,28 @@ int vkn_rp_hold(vkn_rp_rec *r, void (*fn)(VkCommandBuffer cb, void *u), void *u)
 int vkn_rp_held(const vkn_rp_rec *r) { return r && r->hold_fn != NULL; }
 uint64_t vkn_rp_work(const vkn_rp_rec *r) { return r ? r->work : 0; }
 uint32_t vkn_rp_pass_draws(const vkn_rp_rec *r) { return r && r->open ? r->pdraws : 0; }
-int vkn_rp_cur_set(const vkn_rp_rec *r, uint32_t *n, vkn_rp_att *col, vkn_rp_att *dep, int *has_d) {
+// [4.3 28.11] a compute dispatch in place of a one-draw full-target pass (the header)
+int vkn_rp_cur(const vkn_rp_rec *r, uint32_t *ncolor, vkn_rp_att *color, vkn_rp_att *depth, int *has_depth) {
     if (!r) return -1;
-    if (n) *n = r->n;
-    if (col) memcpy(col, r->c, sizeof r->c);
-    if (dep) *dep = r->d;
-    if (has_d) *has_d = r->has_d;
+    if (ncolor) *ncolor = r->n;
+    if (color) memcpy(color, r->c, sizeof r->c);
+    if (depth) *depth = r->d;
+    if (has_depth) *has_depth = r->has_d && r->d.img != NULL;
     return 0;
+}
+int vkn_rp_replace_begin(vkn_rp_rec *r, uint32_t idx) {
+    if (!r || !r->cb || idx >= r->n || idx >= VKN_RP_COLORS || !r->c[idx].img) return -1;
+    if (r->open) { end_pass(r, VKN_RP_WHY_OTHER); ST(outside_ends, 1); }
+    if (r->pend[idx] && r->pfull[idx]) { r->pend[idx] = 0; ST(clears_dropped_replace, 1); }
+    if (any_pending(r)) { ST(clears_flushed_outside, 1); flush_pending(r); }
+    return 0;
+}
+void vkn_rp_replace_end(vkn_rp_rec *r, uint32_t idx) {
+    if (!r || !r->cb || idx >= r->n || idx >= VKN_RP_COLORS || !r->c[idx].img) return;
+    vkn_img *im = r->c[idx].img;
+    if (!__atomic_load_n(&im->gpu_written, __ATOMIC_RELAXED)) __atomic_store_n(&im->gpu_written, 1, __ATOMIC_RELAXED);
+    vkn_img_stamp_by(im, (int)r->ctx, VKN_WK_STORAGE_DISPATCH);
+    if (g_written_hook) g_written_hook(r->cb, r->ctx, &im, 1);
 }
 
 void vkn_rp_caps(void) {

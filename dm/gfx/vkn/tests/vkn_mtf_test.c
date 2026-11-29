@@ -620,7 +620,7 @@ static void test_hold(void) {
     CHECK_EQ(g_hold_runs, 1); CHECK(!vkn_rp_held(r)); CHECK_EQ(vkn_rp_work(r), w0 + 2); CHECK_EQ(vkn_rp_pass_draws(r), 0);
     vkn_rp_outside(r); CHECK_EQ(g_hold_runs, 1); CHECK_EQ(vkn_rp_work(r), w0 + 3);   // (once)
     uint32_t n = 9; vkn_rp_att col[VKN_RP_COLORS], dep; int hd = 0;
-    CHECK_EQ(vkn_rp_cur_set(r, &n, col, &dep, &hd), 0); CHECK_EQ(n, 1); CHECK(col[0].img == g_col[3]); CHECK(hd && dep.img == g_dep);
+    CHECK_EQ(vkn_rp_cur(r, &n, col, &dep, &hd), 0); CHECK_EQ(n, 1); CHECK(col[0].img == g_col[3]); CHECK(hd && dep.img == g_dep);
     CHECK_EQ(vkn_rp_inside(r, NULL), 0); CHECK_EQ(vkn_rp_hold(r, hold_cb, &g_hold_runs), 1);
     vkn_rp_rec_close(r); CHECK_EQ(g_hold_runs, 2);                     // the close ends the pass: the held one runs before vkEndCommandBuffer
     vkn_mtf_end(3); g_slot_serial[3][slot] = vkn_mtf_queue(3); vkn_mtf_flush();
