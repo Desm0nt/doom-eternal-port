@@ -112,6 +112,11 @@ void vkn_rp_note_depth_write(vkn_rp_rec *r);
 // fb_dep_breaks); 0 = read in place (counted fb_in_place, fast38).
 void vkn_rp_fbdepth_set(int on);
 int vkn_rp_fbdepth(void);
+// [ghostfix] DM_VK_NATIVE_DEPTH_GENERAL: 1 (default) = depth images rest in GENERAL and render passes use GENERAL for depth
+// initial/final/subpass layouts + FRAGMENT_SHADER/SHADER_READ in dep[0] (matching the old path); 0 = legacy SHADER_READ_ONLY /
+// DEPTH_STENCIL_ATTACHMENT_OPTIMAL.
+void vkn_rp_depth_general_set(int on);
+int vkn_rp_depth_general(void);
 int vkn_rp_ghost(void);
 // [ghost 27.11] Pass events for DM_VK_NATIVE_DRAWDUMP_RT (dm/host/hle_etr_vkn_rtdump.c): every begin (load ops, render area), end, clear
 // (in a pass, remembered, as an image clear, replaced). img[0..natt) the colour targets, img[VKN_RP_COLORS] the depth one (or NULL);

@@ -358,7 +358,7 @@ static void test_rules(void) {
     CHECK_EQ(b.begins - a.begins, 4);
     CHECK_EQ(nl, 4); CHECK(nl == 4 && logs[0].clears == 0x101 && logs[0].draws == 1 && logs[1].loads == 1 && logs[2].draws == UINT32_MAX && logs[3].draws == 1);
     CHECK_EQ(layout_of(x->img), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL); CHECK_EQ(layout_of(y->img), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    CHECK_EQ(layout_of(z->img), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    CHECK_EQ(layout_of(z->img), vkn_rp_rest(z));
     // framebuffers live with the slot: gone when slot 0 begins again
     const uint64_t fb0 = mk_live(MK_FB);
     cb = vkn_mtf_begin(0, slot); vkn_rp_rec_begin(r, cb, slot);
@@ -593,6 +593,40 @@ static void test_fbdepth(void) {
     }
     vkn_rp_fbbreak_set(1); vkn_rp_fbdepth_set(1);
 }
+// [ghostfix] DM_VK_NATIVE_DEPTH_GENERAL: 1 (default) = depth rests in GENERAL, depth attachment initial/final/subpass layout GENERAL,
+// dep[0] includes FRAGMENT_SHADER/SHADER_READ; 0 = legacy SHADER_READ_ONLY_OPTIMAL / DEPTH_STENCIL_ATTACHMENT_OPTIMAL.
+static void test_depth_general(void) {
+    CHECK_EQ(vkn_rp_depth_general(), 1);
+    for (int on = 1; on >= 0; on--) {
+        vkn_rp_depth_general_set(on);
+        vkn_img *c = mkimg(VK_FORMAT_R8G8B8A8_UNORM, 32, 32, RT);
+        vkn_img *z = mkimg(VK_FORMAT_D32_SFLOAT_S8_UINT, 32, 32, DS);
+        CHECK(c && z);
+        CHECK_EQ(vkn_rp_rest(c), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        CHECK_EQ(vkn_rp_rest(z), on ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        const uint32_t slot = 0;
+        vkn_mtf_wait(g_slot_serial[3][slot], UINT64_MAX);
+        VkCommandBuffer cb = vkn_mtf_begin(3, slot); vkn_rp_rec *r = g_rec[3]; vkn_rp_rec_begin(r, cb, slot);
+        vkn_rp_att ac = {c, 0, 0, 0}, az = {z, 0, 0, 0};
+        vkn_rp_targets(r, 1, &ac, &az);
+        vkn_rp_info info; CHECK_EQ(vkn_rp_inside(r, &info), 0);
+        mk_obj *o = mk_obj_of((uint64_t)(uintptr_t)info.rp);
+        CHECK(o && o->rp.natt == 2 && o->rp.has_depth && o->rp.ndep == 2);
+        if (o) {
+            const VkImageLayout drest = on ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            const VkImageLayout dsub = on ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            CHECK_EQ(o->rp.att[1].initialLayout, drest);
+            CHECK_EQ(o->rp.att[1].finalLayout, drest);
+            CHECK_EQ(o->rp.depth.layout, dsub);
+            CHECK_EQ((o->rp.dep[0].dstStageMask & VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT) != 0, on);
+            CHECK_EQ((o->rp.dep[0].dstAccessMask & VK_ACCESS_SHADER_READ_BIT) != 0, on);
+        }
+        vkn_rp_rec_close(r); vkn_mtf_end(3); g_slot_serial[3][slot] = vkn_mtf_queue(3); vkn_mtf_flush();
+        CHECK(vkn_mtf_wait(g_slot_serial[3][slot], UINT64_MAX));
+        CHECK_EQ(layout_of(z->img), on ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
+    vkn_rp_depth_general_set(1);
+}
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     vkn_set_mode(VKN_NATIVE);
@@ -619,6 +653,7 @@ int main(void) {
     test_ghost();
     test_fb();
     test_fbdepth();
+    test_depth_general();   // [ghostfix]
     test_stamps();   // [ovl 27.11]
     test_split();    // [P3]
     vkn_mtf_stats s; vkn_mtf_stats_get(&s);

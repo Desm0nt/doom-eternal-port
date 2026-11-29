@@ -35,64 +35,111 @@ static int g_on; static uint8_t *g_base;
 int xbg_shader_control_key(const void *control_0x880, char out_hex17[17]);   // gfx/vulkan/engine/xbg_shader_key.c (pure)
 const char *dm_vk_shader_directory(void) __attribute__((weak));               // android/vulkan_present.cpp
 extern int dm_vk_mirror_clamp __attribute__((weak));
+extern int dm_vk_sampler_minmax __attribute__((weak));
 
 // ---------------------------------------------------------------- samplers
-static _Atomic uint64_t c_samp, c_samp_ref, c_samp_mirror, c_samp_border, c_samp_reduce, c_samp_aniso, c_sreg, c_sreg_out, c_sreg_nopool, c_sreg_unknown;
+static _Atomic int g_cmp_by_use = 1, g_samp_fix = 1;
+void etr_vkn_create_cmp_by_use_set(int on) { atomic_store_explicit(&g_cmp_by_use, on ? 1 : 0, memory_order_release); }
+int etr_vkn_create_cmp_by_use(void) { return atomic_load_explicit(&g_cmp_by_use, memory_order_acquire); }
+void etr_vkn_create_samp_fix_set(int on) { atomic_store_explicit(&g_samp_fix, on ? 1 : 0, memory_order_release); }
+int etr_vkn_create_samp_fix(void) { return atomic_load_explicit(&g_samp_fix, memory_order_acquire); }
+static _Atomic uint64_t c_samp, c_samp_ref, c_samp_mirror, c_samp_border, c_samp_reduce, c_samp_reduce_on, c_samp_aniso, c_samp_cmp_strip, c_samp_cmp_force, c_sreg, c_sreg_out, c_sreg_nopool, c_sreg_unknown;
+uint64_t etr_vkn_samp_cmp_stripped(void) { return atomic_load_explicit(&c_samp_cmp_strip, RLX); }   // ids whose compare sampler was used in a plain sample
+uint64_t etr_vkn_samp_cmp_forced(void) { return atomic_load_explicit(&c_samp_cmp_force, RLX); }     // ids whose plain sampler was used in a Dref sample
 enum { SO_BITS = 12, SO_N = 1 << SO_BITS };
-typedef struct { const void *obj; VkSampler s; } sobj;
+typedef struct { const void *obj; VkSampler s, cmp; uint8_t kind; } sobj;   // kind: 1 = NVN compare sampler (s = compare off), 2 = plain (cmp = compare forced on)
 static sobj g_so[SO_N]; static uint32_t g_nso; static pthread_mutex_t g_so_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t sh(const void *o) { return (uint32_t)(((uint64_t)(uintptr_t)o >> 4) * 0x9e3779b97f4a7c15ull >> (64 - SO_BITS)); }
-static void so_put(const void *o, VkSampler s) {   // (sampler objects are few and long-lived; a full table drops new ones: registration remakes them)
+static void so_put(const void *o, VkSampler s, VkSampler cmp, uint8_t kind) {   // (sampler objects are few and long-lived; a full table drops new ones: registration remakes them)
     pthread_mutex_lock(&g_so_mu);
     uint32_t i = sh(o), k = 0;
     for (; k < SO_N && g_so[i].obj && g_so[i].obj != o; k++) i = (i + 1) & (SO_N - 1);
-    if (k < SO_N && (g_so[i].obj == o || g_nso < SO_N * 3 / 4)) { if (!g_so[i].obj) g_nso++; g_so[i].obj = o; g_so[i].s = s; }
+    if (k < SO_N && (g_so[i].obj == o || g_nso < SO_N * 3 / 4)) { if (!g_so[i].obj) g_nso++; g_so[i].obj = o; g_so[i].s = s; g_so[i].cmp = cmp; g_so[i].kind = kind; }
     pthread_mutex_unlock(&g_so_mu);
 }
-static VkSampler so_get(const void *o) {
+static VkSampler so_get(const void *o, VkSampler *cmp, uint8_t *kind) {
     pthread_mutex_lock(&g_so_mu);
-    VkSampler s = VK_NULL_HANDLE;
-    for (uint32_t i = sh(o), k = 0; k < SO_N && g_so[i].obj; k++, i = (i + 1) & (SO_N - 1)) if (g_so[i].obj == o) { s = g_so[i].s; break; }
+    VkSampler s = VK_NULL_HANDLE, c = VK_NULL_HANDLE; uint8_t kd = 0;
+    for (uint32_t i = sh(o), k = 0; k < SO_N && g_so[i].obj; k++, i = (i + 1) & (SO_N - 1)) if (g_so[i].obj == o) { s = g_so[i].s; c = g_so[i].cmp; kd = g_so[i].kind; break; }
     pthread_mutex_unlock(&g_so_mu);
+    if (cmp) *cmp = c;
+    if (kind) *kind = kd;
     return s;
 }
-static VkSamplerAddressMode wrap(int w) {
+static VkSamplerAddressMode wrap(int w, int count) {
     switch (w) {
         case 1: return VK_SAMPLER_ADDRESS_MODE_REPEAT;
-        case 2: case 3: if (&dm_vk_mirror_clamp && dm_vk_mirror_clamp > 0) return VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
-                atomic_fetch_add_explicit(&c_samp_mirror, 1, RLX); return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
-        case 4: atomic_fetch_add_explicit(&c_samp_mirror, 1, RLX); return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
+        case 2: case 3:
+            if (&dm_vk_mirror_clamp && dm_vk_mirror_clamp > 0) return VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
+            if (count) atomic_fetch_add_explicit(&c_samp_mirror, 1, RLX);
+            return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
+        case 4:
+            if (count) atomic_fetch_add_explicit(&c_samp_mirror, 1, RLX);
+            return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
         case 5: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
         case 6: return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
         default: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;   // CLAMP (GL clamp: half border) and CLAMP_TO_EDGE
     }
 }
-static VkSampler sampler_of(const samp_par *p) {
+static VkSampler sampler_of(const samp_par *p, int cmp, int count) {   // cmp: -1 the sampler's own compare mode, 0 off, 1 on
     VkSamplerCreateInfo ci; memset(&ci, 0, sizeof ci);
     ci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
     ci.magFilter = p->magf == 1 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     const int mf = p->minf;   // 0 N, 1 L, 2 N_MIP_N, 3 L_MIP_N, 4 N_MIP_L, 5 L_MIP_L
     ci.minFilter = mf == 1 || mf == 3 || mf == 5 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     ci.mipmapMode = mf >= 4 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
-    ci.addressModeU = wrap(p->ws); ci.addressModeV = wrap(p->wt); ci.addressModeW = wrap(p->wr);
-    ci.mipLodBias = p->lod_bias; ci.minLod = p->lod_min; ci.maxLod = mf < 2 ? (p->lod_min + 0.25f) : p->lod_max;   // no mipmaps: the GL rule
+    ci.addressModeU = wrap(p->ws, count); ci.addressModeV = wrap(p->wt, count); ci.addressModeW = wrap(p->wr, count);
+    ci.mipLodBias = p->lod_bias;
+    const int sfix = atomic_load_explicit(&g_samp_fix, RLX);
+    if (sfix) {   // [ghostfix] match xbg_sampler.cpp:28-29 (no negative -1000 / -999.75 LOD clamp)
+        ci.minLod = mf < 2 ? 0.0f : (p->lod_min < 0.0f ? 0.0f : p->lod_min);
+        ci.maxLod = mf < 2 ? 0.25f : (p->lod_max < 0.0f ? 0.0f : p->lod_max);
+    } else {
+        ci.minLod = p->lod_min;
+        ci.maxLod = mf < 2 ? (p->lod_min + 0.25f) : p->lod_max;   // no mipmaps: the GL rule
+    }
     if (ci.maxLod < ci.minLod) ci.maxLod = ci.minLod;
     const vkn_dev *d = vkn_device();
     if (p->aniso > 1.0f && d && d->feat.samplerAnisotropy) {
         ci.anisotropyEnable = VK_TRUE; ci.maxAnisotropy = p->aniso < d->props.limits.maxSamplerAnisotropy ? p->aniso : d->props.limits.maxSamplerAnisotropy;
-        atomic_fetch_add_explicit(&c_samp_aniso, 1, RLX);
+        if (count) atomic_fetch_add_explicit(&c_samp_aniso, 1, RLX);
     }
-    if (p->cmp_mode == 1) { ci.compareEnable = VK_TRUE; ci.compareOp = p->cmp_func >= 1 && p->cmp_func <= 8 ? (VkCompareOp)(p->cmp_func - 1) : VK_COMPARE_OP_ALWAYS; }
+    if (cmp == 1 && p->cmp_mode != 1) {   // [ghostfix] a Dref sample through a plain sampler: compare on, NVN NEVER / unset -> LEQUAL (xbg_game.cpp compare_for_use)
+        ci.compareEnable = VK_TRUE; ci.compareOp = p->cmp_func >= 2 && p->cmp_func <= 8 ? (VkCompareOp)(p->cmp_func - 1) : VK_COMPARE_OP_LESS_OR_EQUAL;
+    } else if (p->cmp_mode == 1 && cmp != 0) { ci.compareEnable = VK_TRUE; ci.compareOp = p->cmp_func >= 1 && p->cmp_func <= 8 ? (VkCompareOp)(p->cmp_func - 1) : VK_COMPARE_OP_ALWAYS; }
     const float *b = p->border;   // the nearest standard border colour
     if (b[3] < 0.5f) ci.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
     else ci.borderColor = b[0] + b[1] + b[2] > 1.5f ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE : VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
     const int std_b = (b[0] == b[1] && b[1] == b[2] && (b[0] == 0.0f || b[0] == 1.0f) && (b[3] == 0.0f || b[3] == 1.0f) && !(b[3] == 0.0f && b[0] == 1.0f));
-    if (!std_b && (ci.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || ci.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || ci.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER))
+    if (count && !std_b && (ci.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || ci.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || ci.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER))
         atomic_fetch_add_explicit(&c_samp_border, 1, RLX);
-    if (p->reduction) atomic_fetch_add_explicit(&c_samp_reduce, 1, RLX);   // min / max reduction: VkSamplerReductionModeCreateInfo in stage 2
+    VkSamplerReductionModeCreateInfo rci;
+    if (p->reduction) {
+        if (sfix && !ci.compareEnable && (p->reduction == 1 || p->reduction == 2) && &dm_vk_sampler_minmax && dm_vk_sampler_minmax > 0) {
+            memset(&rci, 0, sizeof rci);
+            rci.sType = VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO;
+            rci.reductionMode = p->reduction == 1 ? VK_SAMPLER_REDUCTION_MODE_MIN : VK_SAMPLER_REDUCTION_MODE_MAX;
+            ci.pNext = &rci;
+            if (count) atomic_fetch_add_explicit(&c_samp_reduce_on, 1, RLX);
+        } else if (count) atomic_fetch_add_explicit(&c_samp_reduce, 1, RLX);
+    }
     const VkSampler s = vkn_sampler_get(&ci);
     if (!s) atomic_fetch_add_explicit(&c_samp_ref, 1, RLX);
     return s;
+}
+// [ghostfix] DM_VK_NATIVE_COMPARE_BY_USE=1 (default): the compare follows the instruction, not the NVN sampler, as on the old path
+// (xbg_game.cpp compare_for_use): two Vulkan samplers per NVN sampler - *plain (compare off: the bindless sampler heap, plain samples)
+// and *cmp (compare on: Dref samples; a plain NVN sampler gets compare forced on). =0: one sampler with the NVN compare mode.
+static void sampler_pair(const samp_par *p, VkSampler *out_plain, VkSampler *out_cmp, uint8_t *kind) {
+    if (atomic_load_explicit(&g_cmp_by_use, RLX)) {
+        const int c = p->cmp_mode == 1;
+        *out_plain = sampler_of(p, 0, !c);
+        *out_cmp = sampler_of(p, 1, c);
+        *kind = c ? 1 : 2;
+    } else {
+        *out_plain = sampler_of(p, -1, 1);
+        *out_cmp = VK_NULL_HANDLE; *kind = 0;
+    }
 }
 typedef uint8_t (*fn_sinit)(void *, const void *); typedef uint8_t (*fn_spinit)(void *, const void *, ptrdiff_t, int); typedef void (*fn_sreg)(const void *, int, const void *);
 static fn_sinit o_sinit; static fn_spinit o_spinit; static fn_sreg o_sreg;
@@ -100,7 +147,9 @@ static uint8_t w_sinit(void *s, const void *b) {
     const uint8_t ok = o_sinit ? o_sinit(s, b) : 0;
     if (!ok) return ok;
     atomic_fetch_add_explicit(&c_samp, 1, RLX);
-    so_put(s, sampler_of(&((const samp_t *)s)->p));
+    VkSampler plain = VK_NULL_HANDLE, cmp = VK_NULL_HANDLE; uint8_t kind = 0;
+    sampler_pair(&((const samp_t *)s)->p, &plain, &cmp, &kind);
+    so_put(s, plain, cmp, kind);
     return ok;
 }
 enum { SPOOLS = 4 };
@@ -119,20 +168,52 @@ static uint8_t w_spinit(void *sp, const void *mp, ptrdiff_t off, int n) {
 }
 // [2.5 25.11] per-id samplers of the FIRST sampler pool (hle_etr_vkn_comp.c source 9) and its heap (source 13)
 enum { IDS_N = 4096 };
-static _Atomic(VkSampler) g_ids[IDS_N];
+static _Atomic(VkSampler) g_ids[IDS_N], g_ids_cmp[IDS_N];
+static _Atomic uint8_t g_ids_kind[IDS_N], g_ids_seen[IDS_N];   // [ghostfix] sobj kind of the id; census bits (1 stripped, 2 forced) once per registration
+static void id_note(uint32_t id, uint8_t bit, _Atomic uint64_t *c) {   // (a load on the hot path; one RMW per id and registration)
+    if (!(atomic_load_explicit(&g_ids_seen[id], RLX) & bit) && !(atomic_fetch_or_explicit(&g_ids_seen[id], bit, RLX) & bit)) atomic_fetch_add_explicit(c, 1, RLX);
+}
+// The sampler of id for a binding (dref = its Dref bit, flags bit 14): the compare variant for Dref samples, the plain one otherwise.
+VkSampler etr_vkn_samp_id_peek(uint32_t id, int dref);
+VkSampler etr_vkn_samp_id_peek(uint32_t id, int dref) {
+    if (id >= IDS_N) return VK_NULL_HANDLE;
+    if (dref && atomic_load_explicit(&g_cmp_by_use, RLX)) {
+        const VkSampler c = atomic_load_explicit(&g_ids_cmp[id], memory_order_acquire);
+        if (c) return c;
+    }
+    return atomic_load_explicit(&g_ids[id], memory_order_acquire);
+}
+VkSampler etr_vkn_samp_id_use(uint32_t id, int dref);   // = _peek + the census (stripped / forced ids)
+VkSampler etr_vkn_samp_id_use(uint32_t id, int dref) {
+    if (id >= IDS_N) return VK_NULL_HANDLE;
+    if (atomic_load_explicit(&g_cmp_by_use, RLX)) {
+        const VkSampler c = atomic_load_explicit(&g_ids_cmp[id], memory_order_acquire);
+        if (c) {
+            const uint8_t k = atomic_load_explicit(&g_ids_kind[id], RLX);
+            if (dref) { if (k == 2) id_note(id, 2, &c_samp_cmp_force); return c; }
+            if (k == 1) id_note(id, 1, &c_samp_cmp_strip);
+        }
+    }
+    return atomic_load_explicit(&g_ids[id], memory_order_acquire);
+}
 VkSampler etr_vkn_samp_id(uint32_t id);
-VkSampler etr_vkn_samp_id(uint32_t id) { return id < IDS_N ? atomic_load_explicit(&g_ids[id], memory_order_acquire) : VK_NULL_HANDLE; }
+VkSampler etr_vkn_samp_id(uint32_t id) { return etr_vkn_samp_id_peek(id, 0); }
 void *etr_vkn_samp_heap_any(void);
 void *etr_vkn_samp_heap_any(void) { pthread_mutex_lock(&g_sp_mu); void *h = g_sp[0].h; pthread_mutex_unlock(&g_sp_mu); return h; }
 static void w_sreg(const void *sp, int id, const void *s) {
     if (o_sreg) o_sreg(sp, id, s);
     atomic_fetch_add_explicit(&c_sreg, 1, RLX);
-    VkSampler vs = s ? so_get(s) : VK_NULL_HANDLE;
-    if (!vs && s) { atomic_fetch_add_explicit(&c_sreg_unknown, 1, RLX); vs = sampler_of(&((const samp_t *)s)->p); so_put(s, vs); }
+    VkSampler vcmp = VK_NULL_HANDLE; uint8_t kind = 0;
+    VkSampler vs = s ? so_get(s, &vcmp, &kind) : VK_NULL_HANDLE;
+    if (!vs && s) { atomic_fetch_add_explicit(&c_sreg_unknown, 1, RLX); sampler_pair(&((const samp_t *)s)->p, &vs, &vcmp, &kind); so_put(s, vs, vcmp, kind); }
     pthread_mutex_lock(&g_sp_mu);
     int k = 0; while (k < SPOOLS && g_sp[k].sp != sp) k++;
     if (k < SPOOLS) { if (id >= 0 && (uint32_t)id + 1 > g_sp[k].hi) g_sp[k].hi = (uint32_t)id + 1; if (id < 0 || vkn_heap_put_sampler(g_sp[k].h, (uint32_t)id, vs)) atomic_fetch_add_explicit(&c_sreg_out, 1, RLX); }
-    if (k == 0 && id >= 0 && id < IDS_N) atomic_store_explicit(&g_ids[id], vs, memory_order_release);   // [2.5]
+    if (k == 0 && id >= 0 && id < IDS_N) {
+        atomic_store_explicit(&g_ids_kind[id], kind, RLX); atomic_store_explicit(&g_ids_seen[id], 0, RLX);
+        atomic_store_explicit(&g_ids_cmp[id], vcmp, memory_order_release);
+        atomic_store_explicit(&g_ids[id], vs, memory_order_release);   // [2.5]
+    }
     else atomic_fetch_add_explicit(&c_sreg_nopool, 1, RLX);
     pthread_mutex_unlock(&g_sp_mu);
 }
@@ -320,15 +401,16 @@ void etr_vkn_create_census(void) {
                 (unsigned long long)ms.verified, (unsigned long long)ms.untracked);
         }
     }
-    const uint64_t key = atomic_load(&c_samp) * 7 + atomic_load(&c_sreg) * 3 + atomic_load(&c_prog) * 5 + atomic_load(&c_mod_ok) + atomic_load(&c_mod_missing) * 11;
+    const uint64_t key = atomic_load(&c_samp) * 7 + atomic_load(&c_sreg) * 3 + atomic_load(&c_prog) * 5 + atomic_load(&c_mod_ok) + atomic_load(&c_mod_missing) * 11 + atomic_load(&c_samp_cmp_strip) * 17 + atomic_load(&c_samp_cmp_force) * 19;
     uint64_t wn = 0; pthread_mutex_lock(&g_ws_mu); for (uint32_t k = 0; k < g_nws; k++) wn += g_ws[k].n; pthread_mutex_unlock(&g_ws_mu);
     if (key + wn * 13 == last) return;
     last = key + wn * 13;
     uint32_t hi = 0, cap = 0; pthread_mutex_lock(&g_sp_mu); for (int k = 0; k < SPOOLS; k++) if (g_sp[k].sp) { if (g_sp[k].hi > hi) hi = g_sp[k].hi; cap += vkn_heap_cap(g_sp[k].h); } pthread_mutex_unlock(&g_sp_mu);
-    LOG("[vkn] samplers: made %llu (Vulkan samplers %llu, refused %llu; mirror-clamp substituted %llu, non-standard border %llu, min/max reduction ignored %llu, anisotropic %llu); "
+    LOG("[vkn] samplers: made %llu (Vulkan samplers %llu, refused %llu; mirror-clamp substituted %llu, non-standard border %llu, min/max reduction %llu (ignored %llu), anisotropic %llu, compare-by-use stripped %llu, forced %llu); "
         "sampler heap %u entries, highest number %u, registrations %llu (unknown object %llu, out of the heap %llu, no pool %llu)",
         (unsigned long long)atomic_load(&c_samp), (unsigned long long)s.samplers, (unsigned long long)atomic_load(&c_samp_ref), (unsigned long long)atomic_load(&c_samp_mirror),
-        (unsigned long long)atomic_load(&c_samp_border), (unsigned long long)atomic_load(&c_samp_reduce), (unsigned long long)atomic_load(&c_samp_aniso), cap, hi,
+        (unsigned long long)atomic_load(&c_samp_border), (unsigned long long)atomic_load(&c_samp_reduce_on), (unsigned long long)atomic_load(&c_samp_reduce),
+        (unsigned long long)atomic_load(&c_samp_aniso), (unsigned long long)atomic_load(&c_samp_cmp_strip), (unsigned long long)atomic_load(&c_samp_cmp_force), cap, hi,
         (unsigned long long)atomic_load(&c_sreg), (unsigned long long)atomic_load(&c_sreg_unknown), (unsigned long long)atomic_load(&c_sreg_out), (unsigned long long)atomic_load(&c_sreg_nopool));
     LOG("[vkn] modules: programs %llu (stages %llu, bad control %llu), shader keys %llu (queue lost %llu): modules %llu (live %llu, SPIR-V %.1f MB live; this table's cap %.0f MB), key only (SPV_KEEP=0) %llu, read only (cap) %llu, "
         "missing bundle %llu, bad bundle %llu, refused by the driver %llu; bundles read %.1f MB in %.0f ms",
@@ -350,6 +432,8 @@ void etr_vkn_create_install(uint8_t *base, uint64_t size, uint64_t text_end) {
     if (g_on || !etr_vkn_tex_level()) return;   // (DM_VK_NATIVE_TEX=0 / no vkn_heap: nothing of this)
     g_base = base; (void)g_base;
     const int mb = env_int("DM_VK_NATIVE_MODULE_MB", 64); g_mod_cap = mb > 0 ? (uint64_t)mb << 20 : 0;
+    etr_vkn_create_cmp_by_use_set(env_int("DM_VK_NATIVE_COMPARE_BY_USE", 1));
+    etr_vkn_create_samp_fix_set(env_int("DM_VK_NATIVE_SAMP_FIX", 1));
     g_sk = calloc(SK_N, sizeof *g_sk); g_pk = calloc(PK_N, sizeof *g_pk);   // [2.2] g_pk: the programs' keys
     int bad = etr_vkn_alongside("nvnSamplerInitialize", (void *)w_sinit, (void **)&o_sinit) | etr_vkn_alongside("nvnSamplerPoolInitialize", (void *)w_spinit, (void **)&o_spinit) |
               etr_vkn_alongside("nvnSamplerPoolRegisterSampler", (void *)w_sreg, (void **)&o_sreg) | etr_vkn_alongside("nvnSyncWait", (void *)w_swait, (void **)&o_swait);
@@ -357,6 +441,7 @@ void etr_vkn_create_install(uint8_t *base, uint64_t size, uint64_t text_end) {
     if (bad) LOG(RED "[vkn] create: an NVN entry wrapper could not be registered");
     if (g_sk) { pthread_t t; if (!pthread_create(&t, NULL, module_thread, NULL)) pthread_detach(t); }
     g_on = 1;
-    LOG("[vkn] create: samplers + sampler heap, shader modules from the packs (DM_VK_NATIVE_MODULE_MB=%d), GPU-wait census", mb);
+    LOG("[vkn] create: samplers + sampler heap (DM_VK_NATIVE_COMPARE_BY_USE=%d, DM_VK_NATIVE_SAMP_FIX=%d, minmax=%d), shader modules from the packs (DM_VK_NATIVE_MODULE_MB=%d), GPU-wait census",
+        etr_vkn_create_cmp_by_use(), etr_vkn_create_samp_fix(), &dm_vk_sampler_minmax && dm_vk_sampler_minmax > 0 ? 1 : 0, mb);
 }
 #endif

@@ -117,6 +117,8 @@ int etr_vkn_spv_cs_mode(void) __attribute__((weak));
 struct vkn_img;
 int etr_vkn_tex_id_view(uint32_t id, VkImageView *view, VkImageUsageFlags *usage, uint64_t *gen, struct vkn_img **img) __attribute__((weak));
 VkSampler etr_vkn_samp_id(uint32_t id) __attribute__((weak));
+VkSampler etr_vkn_samp_id_use(uint32_t id, int dref) __attribute__((weak));
+VkSampler etr_vkn_samp_id_peek(uint32_t id, int dref) __attribute__((weak));
 void *etr_vkn_tex_heap_any(void) __attribute__((weak));    // vkn_heap * of the texture pool (the bindless arrays, sources 12 / 14)
 void *etr_vkn_samp_heap_any(void) __attribute__((weak));   // vkn_heap * of the sampler pool (source 13)
 #endif

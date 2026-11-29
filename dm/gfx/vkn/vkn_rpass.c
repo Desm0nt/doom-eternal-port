@@ -34,10 +34,22 @@ VkImageAspectFlags vkn_rp_aspects(VkFormat f) {
     const int z = vkn_fmt_is_depth(f);
     return !z ? VK_IMAGE_ASPECT_COLOR_BIT : z == 1 ? VK_IMAGE_ASPECT_DEPTH_BIT : z == 2 ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
 }
+static _Atomic int g_depth_general = -1;
+void vkn_rp_depth_general_set(int on) { atomic_store_explicit(&g_depth_general, on ? 1 : 0, memory_order_release); }
+int vkn_rp_depth_general(void) {
+    int v = atomic_load_explicit(&g_depth_general, memory_order_relaxed);   // (vkn_rp_rest: every sampled binding)
+    if (v < 0) {
+        const char *e = getenv("DM_VK_NATIVE_DEPTH_GENERAL");
+        v = e && *e ? atoi(e) != 0 : 1;
+        atomic_store_explicit(&g_depth_general, v, memory_order_release);
+    }
+    return v;
+}
 VkImageLayout vkn_rp_rest(const vkn_img *im) {
     if (!im) return VK_IMAGE_LAYOUT_UNDEFINED;
     const VkImageUsageFlags u = im->d.usage;
     if (u & VK_IMAGE_USAGE_STORAGE_BIT) return VK_IMAGE_LAYOUT_GENERAL;
+    if (vkn_rp_depth_general() && (vkn_fmt_is_depth(im->d.format) || (u & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))) return VK_IMAGE_LAYOUT_GENERAL;
     if (u & VK_IMAGE_USAGE_SAMPLED_BIT) return VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;   // the heap's descriptors say this (vkn_heap_put_view)
     if (u & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) return VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     if (u & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) return VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -88,7 +100,7 @@ int vkn_rp_use(vkn_img *im) {
 }
 
 // ---- render passes (cached for good) ----
-typedef struct { uint8_t ncolor, has_depth, samples, sload; uint8_t load[NA]; uint32_t fmt[NA], rest[NA]; } rp_key;
+typedef struct { uint8_t ncolor, has_depth, samples, sload, dgen; uint8_t load[NA]; uint32_t fmt[NA], rest[NA]; } rp_key;
 static struct { rp_key k; VkRenderPass rp; } g_rp[RP_MAX];
 static uint32_t g_nrp; static pthread_mutex_t g_rp_mu = PTHREAD_MUTEX_INITIALIZER;
 static VkRenderPass rp_get(const rp_key *k) {
@@ -105,22 +117,26 @@ static VkRenderPass rp_get(const rp_key *k) {
                                                 VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE, (VkImageLayout)k->rest[i], (VkImageLayout)k->rest[i]};
             cref[i] = (VkAttachmentReference){na++, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
         }
+        const int dgen = k->has_depth && k->dgen;
         if (k->has_depth) {
             const int st = vkn_fmt_is_depth((VkFormat)k->fmt[DI]) & 2;
+            const VkImageLayout dlay = dgen ? VK_IMAGE_LAYOUT_GENERAL : (VkImageLayout)k->rest[DI];
             att[na] = (VkAttachmentDescription){0, (VkFormat)k->fmt[DI], (VkSampleCountFlagBits)k->samples, k->load[DI] ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
                                                 VK_ATTACHMENT_STORE_OP_STORE, st ? (k->sload ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD) : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-                                                st ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE, (VkImageLayout)k->rest[DI], (VkImageLayout)k->rest[DI]};
-            dref = (VkAttachmentReference){na++, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+                                                st ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE, dlay, dlay};
+            dref = (VkAttachmentReference){na++, dgen ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
         }
         const VkSubpassDescription sp = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = k->ncolor, .pColorAttachments = k->ncolor ? cref : NULL,
                                          .pDepthStencilAttachment = k->has_depth ? &dref : NULL};
         enum { ATT_ST = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
                ATT_W = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
                ATT_RW = ATT_W | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT };
+        const VkPipelineStageFlags d0_dst_st = ATT_ST | (dgen ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : 0);
+        const VkAccessFlags d0_dst_ac = ATT_RW | (dgen ? VK_ACCESS_SHADER_READ_BIT : 0);
         const VkSubpassDependency dep[2] = {
             // before: earlier writes of the attachments (passes, clears, copies, shaders) and earlier reads of them (sampling, copies)
             {VK_SUBPASS_EXTERNAL, 0, ATT_ST | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-             ATT_ST, ATT_W | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, ATT_RW, 0},
+             d0_dst_st, ATT_W | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, d0_dst_ac, 0},
             // after: the attachment writes visible to every later use (sampling, copies, the next pass, the present)
             {0, VK_SUBPASS_EXTERNAL, ATT_ST, ATT_ST | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
              ATT_W, ATT_RW | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT, 0}};
@@ -397,7 +413,7 @@ static int begin_pass(vkn_rp_rec *r, int clear_only, int grow) {
         k.fmt[j] = (uint32_t)af; k.rest[j] = (uint32_t)vkn_rp_rest(im);
         if (r->pend[j] && r->pfull[j]) { k.load[j] = 1; cv[na] = r->pv[j]; }
         if (dep) {
-            k.has_depth = 1;
+            k.has_depth = 1; k.dgen = (uint8_t)vkn_rp_depth_general();
             if (r->pend_s && r->psfull) { k.sload = 1; cv[na].depthStencil.stencil = r->pstencil; }
             info.depth = af;
         } else info.color[i] = af;
@@ -692,8 +708,9 @@ void vkn_rp_outside(vkn_rp_rec *r) { vkn_rp_outside_why(r, VKN_RP_WHY_OTHER); }
 void vkn_rp_caps(void) {
     const vkn_dev *d = vkn_device();
     vkn_logf("rpass: render pass objects + framebuffers (Vulkan 1.0 core) on every GPU; dynamic rendering not used (not enabled on the device, not in the "
-             "trampoline list; stock Adreno 6xx / older Mali lack it)%s; resting layouts: storage GENERAL, sampled SHADER_READ_ONLY_OPTIMAL",
-             d && d->props.apiVersion >= VK_MAKE_VERSION(1, 3, 0) ? " - this device reports Vulkan 1.3 (dynamic rendering in core)" : "");
+             "trampoline list; stock Adreno 6xx / older Mali lack it)%s; resting layouts: storage GENERAL, depth %s (DM_VK_NATIVE_DEPTH_GENERAL=%d), sampled colour SHADER_READ_ONLY_OPTIMAL",
+             d && d->props.apiVersion >= VK_MAKE_VERSION(1, 3, 0) ? " - this device reports Vulkan 1.3 (dynamic rendering in core)" : "",
+             vkn_rp_depth_general() ? "GENERAL" : "SHADER_READ_ONLY_OPTIMAL", vkn_rp_depth_general());
 }
 void vkn_rp_stats_get(vkn_rp_stats *s) { memcpy(s, &g_st, sizeof *s); }
 
@@ -721,7 +738,11 @@ VkRenderPass vkn_rp_compatible(const vkn_rp_info *in) {
     rp_key k; memset(&k, 0, sizeof k);
     k.ncolor = (uint8_t)in->ncolor; k.samples = (uint8_t)(in->samples ? in->samples : VK_SAMPLE_COUNT_1_BIT);
     for (uint32_t c = 0; c < in->ncolor; c++) if (in->color[c]) { k.fmt[c] = (uint32_t)in->color[c]; k.rest[c] = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL; }
-    if (in->depth) { k.has_depth = 1; k.fmt[DI] = (uint32_t)in->depth; k.rest[DI] = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL; }
+    if (in->depth) {
+        const int dg = vkn_rp_depth_general();
+        k.has_depth = 1; k.dgen = (uint8_t)dg; k.fmt[DI] = (uint32_t)in->depth;
+        k.rest[DI] = dg ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    }
     if (!k.ncolor && !k.has_depth) return VK_NULL_HANDLE;
     pthread_mutex_lock(&g_rp_mu);
     for (uint32_t i = 0; i < g_nrp; i++) {

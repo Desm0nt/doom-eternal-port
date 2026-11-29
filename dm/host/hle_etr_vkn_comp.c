@@ -714,7 +714,8 @@ static int resolve(const etr_comp *e, const etr_vkn_ops_ctx *st, resolved *rs, i
             // the layout rule of our images (plan 3.8): an image that can be a storage image stays in GENERAL, the others are sampled read-only
             d->layout = v == g_ph_view || is_null || img || (u & VK_IMAGE_USAGE_STORAGE_BIT) ? VK_IMAGE_LAYOUT_GENERAL : im ? vkn_rp_rest(im) : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             if (!img) {
-                VkSampler smp = ok && etr_vkn_samp_id ? etr_vkn_samp_id(t >> 20) : VK_NULL_HANDLE;
+                const int dref = (b->flags >> 14) & 1;
+                VkSampler smp = ok ? (etr_vkn_samp_id_use ? etr_vkn_samp_id_use(t >> 20, dref) : etr_vkn_samp_id ? etr_vkn_samp_id(t >> 20) : VK_NULL_HANDLE) : VK_NULL_HANDLE;
                 if (!smp) { if (!defs) defs = vkn_sampler_default(); smp = defs; atomic_fetch_add_explicit(&c_ph_samp, 1, RLX); }
                 d->samp = smp;
             }
