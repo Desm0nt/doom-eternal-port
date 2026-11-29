@@ -90,6 +90,18 @@ const char *etr_vkn_texfill_kind_name(int k) { return k >= 0 && k < ETR_TF_KINDS
 static int g_level, g_gpu_on = 1, g_src_pool, g_red_cap, g_astc0 = 1, g_fallback = 1;   // [2.12b] g_astc0 / g_fallback: DM_VK_NATIVE_TEXFILL_ASTC0 / _FALLBACK
 static uint64_t g_scratch_want = 32ull << 20, g_stage_cap = 512ull << 20;
 static _Atomic int g_verify_left;
+// [3.2 29.11] DM_VK_NATIVE_FILL_GPU (docs/NATIVE_ROADMAP_2026-11-27.md 3.2). The 5202 MB of "CPU 130" in f36-r6a / g6b-1-wide were ONE
+// form: 3D RGBA16F 256x256x102 (#35513, 51 MB a level) written by WriteTexels one slice at a time (inside TexUpload2): every slice's
+// signal refilled the WHOLE 3D level (etr_vkn_texfill: "3D: the whole level"), and a 51 MB level is above the 32 MB scratch, so all 102
+// went through the CPU de-swizzle: 102 x 51 MB = 5202 MB ("filled 102/1"); #35512 RGBA8 256x256x24 the same way on the GPU (24 x 6 MB).
+//   1 (default): WriteTexels on a 3D level fills only the slices its region names (etr_vkn_texfill_z); a 3D level's slices go to the GPU
+//     gathered one GOB deep (fill_slices), in parts that fit the scratch (a level above the scratch too); rows that are not a multiple of
+//     4 bytes (R8 / RG8 tail levels) take the GPU route with the scratch pitch rounded up to 4 (bufferRowLength = that pitch).
+//   0: as before 3.2 (the whole 3D level a signal, the CPU route for those forms).
+//   2: =1 and every fill of a 3.2 route read back and compared with the CPU de-swizzle of the same bytes (DM_VK_NATIVE_FILL_GPU_VERIFY_N,
+//     default 4096): a red line a mismatch, the census line "[vkn] fill-gpu (3.2)" counts them.
+static int g_fgpu = 1;
+static _Atomic int g_fgpu_vleft;
 int etr_vkn_texfill_level(void) { return g_level; }
 int etr_vkn_texfill_fallback(void) { return g_level > 0 && g_fallback; }
 
@@ -98,6 +110,11 @@ static _Atomic uint64_t c_fill[ETR_TF_KINDS], c_subres, c_bytes, c_gpu, c_gpu_by
 static _Atomic uint64_t c_noimg, c_lazy, c_fmt, c_ms, c_geom, c_mem, c_rec, c_vok, c_vbad, c_over;
 static _Atomic uint64_t c_geomk[ETR_TF_GEOM_N], c_astc_fills, c_astc_zero, c_astc_empty;   // [2.12b]
 static _Atomic int g_geom_red;
+// [3.2] why a fill took the CPU route; the 3.2 routes; time on the signalling threads (all fills / the CPU route's bytes)
+enum { CW_GPUOFF, CW_BC, CW_RGB, CW_TEXEL, CW_PITCH, CW_BIG, CW_REFUSED, CW_OTHER, CW_N };
+static const char *const k_cw[CW_N] = {"GPU route off", "BC decode", "RGB expand", "texel size", "row not a multiple of 4", "level above the scratch", "GPU refused", "other"};
+static _Atomic uint64_t c_cw[CW_N], c_cw_bytes[CW_N], c_fg_parts, c_fg_slices, c_fg_bytes, c_fg_pad, c_fg_vok, c_fg_vbad, c_fg_z, c_ns_all, c_ns_cpu;
+static _Atomic int g_cw_lines;
 // [2.12b] a "geometry" skip, by site; the first 8 are red lines naming the texture, the signal and the subresource asked for
 static void geom_skip(int site, const etr_tf_tex *t, int kind, unsigned level, unsigned layer) {
     atomic_fetch_add_explicit(&c_geom, 1, RLX); atomic_fetch_add_explicit(&c_geomk[site], 1, RLX);
@@ -204,6 +221,7 @@ static int gpu_ready(void) {
 typedef struct tf_ver {
     vkn_block rb; uint64_t rb_at; uint8_t *ref; uint64_t n;   // the read-back block, where its bytes start, the CPU reference
     uint64_t serial; int fmt, route; uint32_t w, h, d, level, layer;
+    int fg;   // [3.2] a fill of a DM_VK_NATIVE_FILL_GPU route (counted in the "[vkn] fill-gpu (3.2)" line too)
 } tf_ver;
 typedef struct { uint64_t serial; vkn_block b; tf_ver *v; } tf_pend;
 static tf_pend *g_pend; static uint32_t g_phead, g_ptail, g_pcap; static pthread_mutex_t g_pmu = PTHREAD_MUTEX_INITIALIZER;
@@ -230,12 +248,12 @@ static void pend_push(uint64_t serial, const vkn_block *b, tf_ver *v) {
 static void verify_check(tf_ver *v) {
     const uint8_t *g = (const uint8_t *)v->rb.cpu + v->rb_at;
     uint64_t i = 0; while (i < v->n && g[i] == v->ref[i]) i++;
-    if (i == v->n) { atomic_fetch_add_explicit(&c_vok, 1, RLX); return; }
-    atomic_fetch_add_explicit(&c_vbad, 1, RLX);
+    if (i == v->n) { atomic_fetch_add_explicit(v->fg ? &c_fg_vok : &c_vok, 1, RLX); return; }
+    atomic_fetch_add_explicit(v->fg ? &c_fg_vbad : &c_vbad, 1, RLX);
     if (atomic_fetch_add(&g_red_lines, 1) < 16)
-        LOG(RED "[vkn] texfill verify: MISMATCH texture #%llu (format %#x, %ux%ux%u, level %u layer %u, %s route): first byte differing at %llu of %llu (image %02x, storage %02x)",
-            (unsigned long long)v->serial, v->fmt, v->w, v->h, v->d, v->level, v->layer, v->route == 1 ? "GPU" : v->route == 2 ? "LINEAR" : "CPU", (unsigned long long)i,
-            (unsigned long long)v->n, g[i], v->ref[i]);
+        LOG(RED "[vkn] %s verify: MISMATCH texture #%llu (format %#x, %ux%ux%u, level %u layer %u, %s route): first byte differing at %llu of %llu (image %02x, storage %02x)",
+            v->fg ? "fill-gpu (3.2)" : "texfill", (unsigned long long)v->serial, v->fmt, v->w, v->h, v->d, v->level, v->layer,
+            v->route == 1 ? "GPU" : v->route == 2 ? "LINEAR" : "CPU", (unsigned long long)i, (unsigned long long)v->n, g[i], v->ref[i]);
 }
 void etr_vkn_texfill_reap(void) {
     for (;;) {
@@ -305,6 +323,22 @@ static int cpu_bytes(const etr_tf_tex *t, const tf_geo *g, unsigned level, unsig
     }
     return rc;
 }
+// [3.2] the CPU reference of slices [z0, z0 + k) of a plain block-linear 3D level: tight rows, slice after slice (= cpu_bytes' bytes of
+// those slices: the same nvn_bl_offset de-swizzle, bounded by the storage, ASTC sanitised)
+static void cpu_slices(const etr_tf_tex *t, const tf_geo *g, unsigned z0, unsigned k, uint8_t *out) {
+    const uint32_t nrow = blkd(g->w, g->nbw) * g->nbpb, nrows = blkd(g->h, g->nbh);
+    const uint8_t *lvl = t->mem + g->base;
+    for (uint32_t z = 0; z < k; z++)
+        for (uint32_t y = 0; y < nrows; y++) {
+            uint8_t *row = out + ((size_t)z * nrows + y) * nrow;
+            for (uint32_t x = 0; x < nrow; x += 16) {
+                const uint32_t n = nrow - x < 16 ? nrow - x : 16;
+                const uint64_t at = nvn_bl_offset(x, y, z0 + z, nrow, nrows, g->th, g->td);
+                if (at + n <= g->span) memcpy(row + x, lvl + at, n); else memset(row + x, 0, n);
+            }
+        }
+    if (g_astc0 && astc_native(t)) (void)etr_vkn_texfill_astc0(out, (uint64_t)nrow * nrows * k);
+}
 
 // ---------------------------------------------------------------- recording (inside vkn_mtf_prologue: the frame queue's lock is held)
 enum { R_CPU = 0, R_GPU = 1, R_LIN = 2 };
@@ -359,8 +393,82 @@ static void rec_fn(VkCommandBuffer cb, void *arg) {
     else ibar(cb, j, now, j->rest, VK_ACCESS_TRANSFER_WRITE_BIT, ANY_READ | ANY_WRITE, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
 }
 
+// ---------------------------------------------------------------- [3.2] slices of a 3D level on the GPU
+// Slices [z0, z0 + nz) of a plain block-linear 3D level. The GOBs of slice z sit in every block of its block slab (z >> td) as one run of
+// 2^th GOBs at (z & (2^td - 1)) << th GOBs: gathered run by run (memcpy of exactly that slice's bytes) they ARE the slice in a one-GOB-deep
+// layout (td = 0: the block of slice z' at z' * gobs_x * blocks_y * 2^th GOBs, the same block order), which xbg_deswizzle.comp
+// de-swizzles unchanged with td = 0 (xbg_deswizzle_math.h desw_bl: (z / 1) * slice + block row + block column + GOB row + GOB). Parts
+// of as many slices as fit the scratch, one prologue record each (the scratch reused in queue order, as every GPU fill). Returns the
+// parts queued; -1 = one slice does not fit the scratch or the GPU route is refused (the caller goes the old way).
+static int fill_slices(const etr_tf_tex *t, int kind, const tf_geo *g, unsigned level, unsigned z0, unsigned nz) {
+    vkn_img *im = t->img;
+    const uint32_t nrow = blkd(g->w, g->nbw) * g->nbpb, nrows = blkd(g->h, g->nbh), pitch = (nrow + 3) & ~3u, segs = (nrow + 15) / 16;
+    const uint64_t bh = 1ull << g->th, bd = 1ull << g->td, nblk = (uint64_t)((nrow + 63) / 64) * ((nrows + 8 * bh - 1) / (8 * bh));
+    const uint64_t block = 512 * bh * bd, run = 512 * bh, slab = nblk * block, sl_src = nblk * run, sl_dst = (uint64_t)pitch * nrows, sl_img = (uint64_t)nrow * nrows;
+    if (!gpu_ready()) return -1;
+    const uint64_t cap = G.cap < g_scratch_want ? G.cap : g_scratch_want, big = sl_src > sl_dst ? sl_src : sl_dst;
+    const uint64_t per = big ? cap / big : 0;
+    if (!per || (uint64_t)segs * nrows >= (1ull << 31)) return -1;
+    const int astc = astc_native(t) && g_astc0;
+    const uint64_t talign = g->ibpb > 16 ? 16 : (g->ibpb < 4 ? 4 : g->ibpb);
+    int n = 0;
+    for (unsigned zs = z0; zs < z0 + nz;) {
+        const unsigned k = (unsigned)((uint64_t)(z0 + nz - zs) < per ? z0 + nz - zs : per);
+        vkn_block sb; uint64_t sat;
+        if (stage_alloc(k * sl_src, 16, &sb, &sat)) return n;
+        uint8_t *o = (uint8_t *)sb.cpu + sat;
+        for (unsigned i = 0; i < k; i++) {
+            const uint64_t s0 = (zs + i) / bd * slab + (zs + i) % bd * run;
+            for (uint64_t b = 0; b < nblk; b++, o += run) {
+                const uint64_t at = s0 + b * block;
+                if (at + run <= g->span) memcpy(o, t->mem + g->base + at, run);
+                else if (at < g->span) { memcpy(o, t->mem + g->base + at, g->span - at); memset(o + (g->span - at), 0, run - (g->span - at)); }
+                else memset(o, 0, run);
+            }
+        }
+        const unsigned zero = astc ? etr_vkn_texfill_astc0((uint8_t *)sb.cpu + sat, k * sl_src) : 0;
+        tf_rec j; memset(&j, 0, sizeof j);
+        j.img = im->img; j.levels = im->d.levels; j.layers = im->d.layers; j.rest = vkn_rp_rest(im); j.route = R_GPU;
+        j.src = sb.buf; j.src_off = sb.off + sat; j.src_n = k * sl_src;
+        j.push = (tf_push){0, (uint32_t)j.src_n, nrow, nrows, g->th, 0, 0, pitch, segs, segs * nrows * k, !(pitch & 15), 0};
+        j.reg.imageSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1};
+        j.reg.imageOffset = (VkOffset3D){0, 0, (int32_t)zs}; j.reg.imageExtent = (VkExtent3D){g->w, g->h, k};
+        j.reg.bufferRowLength = pitch != nrow ? pitch / g->nbpb * g->nbw : 0;
+        tf_ver *v = NULL;   // =2: the read-back of this part against the CPU de-swizzle of its slices
+        if (g_fgpu == 2 && atomic_fetch_sub(&g_fgpu_vleft, 1) > 0) {
+            v = calloc(1, sizeof *v); if (v) v->ref = malloc(k * sl_img);
+            if (!v || !v->ref || stage_alloc(k * sl_img, talign, &v->rb, &v->rb_at)) { if (v) { stage_free(&v->rb); free(v->ref); free(v); } v = NULL; }
+            else {
+                cpu_slices(t, g, zs, k, v->ref);
+                v->n = k * sl_img; v->serial = t->serial; v->fmt = t->d.format; v->route = R_GPU; v->w = g->w; v->h = g->h; v->d = k; v->level = level; v->layer = zs; v->fg = 1;
+                j.rb = v->rb.buf; j.rb_off = v->rb.off + v->rb_at;
+            }
+        }
+        if (vkn_mtf_prologue(rec_fn, &j)) {
+            stage_free(&sb); if (v) { stage_free(&v->rb); free(v->ref); free(v); }
+            atomic_fetch_add_explicit(&c_rec, 1, RLX); return n;
+        }
+        pend_push(vkn_mtf_queued() + 1, &sb, v);   // AFTER recording (the header: 5.)
+        atomic_fetch_add_explicit(&c_fill[kind >= 0 && kind < ETR_TF_KINDS ? kind : ETR_TF_OTHER], 1, RLX);
+        atomic_fetch_add_explicit(&c_subres, 1, RLX); atomic_fetch_add_explicit(&c_bytes, k * sl_img, RLX);
+        atomic_fetch_add_explicit(&c_gpu, 1, RLX); atomic_fetch_add_explicit(&c_gpu_bytes, k * sl_img, RLX);
+        atomic_fetch_add_explicit(&c_fg_parts, 1, RLX); atomic_fetch_add_explicit(&c_fg_slices, k, RLX); atomic_fetch_add_explicit(&c_fg_bytes, k * sl_img, RLX);
+        if (astc_native(t)) { atomic_fetch_add_explicit(&c_astc_fills, 1, RLX); if (zero) atomic_fetch_add_explicit(&c_astc_zero, zero, RLX); if (astc && zero == k * sl_src / 16) atomic_fetch_add_explicit(&c_astc_empty, 1, RLX); }
+        if (texsum()) dm_texsum_fill(1, "filled (GPU 3D slices, 3.2)", t->serial, t->mem, t->size, NULL, 0, level, zs);
+        n++; zs += k;
+    }
+    return n;
+}
+static void cpu_why(const etr_tf_tex *t, int why, uint64_t bytes, unsigned level, unsigned layer, const tf_geo *g) {
+    atomic_fetch_add_explicit(&c_cw[why], 1, RLX); atomic_fetch_add_explicit(&c_cw_bytes[why], bytes, RLX);
+    if (atomic_fetch_add(&g_cw_lines, 1) < 16)
+        LOG("[vkn] fill-gpu (3.2): CPU route: texture #%llu format %#x %ux%ux%u (target %d, %u levels), level %u layer %u: %ux%ux%u, %.2f MB (%s)",
+            (unsigned long long)t->serial, t->d.format, t->d.width, t->d.height, t->d.depth, t->d.target, t->d.levels, level, layer, g->w, g->h, g->d, bytes / 1048576.0, k_cw[why]);
+}
+
 // ---------------------------------------------------------------- one subresource
-static int fill_one(const etr_tf_tex *t, int kind, unsigned level, unsigned layer) {
+// [3.2] z0 / nz: slices of a 3D level (nz 0 = all; only etr_vkn_texfill_z at DM_VK_NATIVE_FILL_GPU >= 1 names fewer)
+static int fill_one(const etr_tf_tex *t, int kind, unsigned level, unsigned layer, unsigned z0, unsigned nz) {
     vkn_img *im = t->img;
     if (t->sub == ETR_TF_SUB_BC && etr_vkn_bc_fill) {   // [4.3 27.11] the GPU BC routes (ASTC 4x4 / RGBA8 by the GPU decoder); -1 = the CPU decodes below
         uint64_t nb = 0; const int r = etr_vkn_bc_fill(t, level, layer, &nb);
@@ -395,6 +503,18 @@ static int fill_one(const etr_tf_tex *t, int kind, unsigned level, unsigned laye
     }
     const uint64_t img_row = (uint64_t)blkd(g.w, g.ibw) * g.ibpb, img_n = img_row * blkd(g.h, g.ibh) * g.d;
     const int plain = t->sub == ETR_TF_SUB_NONE || t->sub == ETR_TF_SUB_USAGE;
+    const int texel_ok = g.nbpb == 1 || g.nbpb == 2 || g.nbpb == 4 || g.nbpb == 8 || g.nbpb == 16;
+    if (g_fgpu && !g.linear && plain && g_gpu_on && texel_ok && g.d > 1) {   // [3.2] a 3D level: its slices on the GPU (only those named)
+        if (z0 >= g.d) { geom_skip(ETR_TF_GEOM_LAYER, t, kind, level, z0); return 0; }
+        if (!nz || nz > g.d - z0) nz = g.d - z0;
+        if (nz < g.d || g.span > g_scratch_want || img_n > g_scratch_want) {
+            if (nz < g.d) atomic_fetch_add_explicit(&c_fg_z, 1, RLX);
+            const int r = fill_slices(t, kind, &g, level, z0, nz);
+            if (r >= 0) return r;
+        }
+    }
+    // [3.2] the scratch pitch: the rows rounded up to 4 bytes at DM_VK_NATIVE_FILL_GPU >= 1 (the shader stores 4-byte words)
+    const uint32_t spitch = g_fgpu ? (nrow + 3) & ~3u : nrow;
     // the source in one of our pools (DM_VK_NATIVE_TEXFILL_SRC=1)
     VkBuffer pbuf = VK_NULL_HANDLE; uint64_t poff = 0;
     const int astc = astc_native(t) && g_astc0;   // [2.12b] ASTC: always a snapshot (its all-zero blocks are replaced there)
@@ -409,9 +529,11 @@ static int fill_one(const etr_tf_tex *t, int kind, unsigned level, unsigned laye
     j.reg.imageExtent = (VkExtent3D){g.w, g.h, g.d};
     vkn_block sb; memset(&sb, 0, sizeof sb); uint64_t sat = 0;
     const uint64_t talign = g.ibpb % 3 ? (g.ibpb > 16 ? 16 : (g.ibpb < 4 ? 4 : g.ibpb)) : 48;   // bufferOffset: a multiple of 4 and of the texel block
-    const int gpu_fit = !g.linear && plain && g_gpu_on && (g.nbpb == 1 || g.nbpb == 2 || g.nbpb == 4 || g.nbpb == 8 || g.nbpb == 16) && !(nrow & 3) &&
-                        img_n && g.span <= g_scratch_want && img_n <= g_scratch_want && img_n < (1ull << 31);
-    if (gpu_fit && gpu_ready() && g.span <= G.cap && img_n <= G.cap) {
+    const uint64_t sdst = (uint64_t)spitch * nrows * g.d;   // [3.2] the de-swizzled bytes in the scratch (= img_n unless the pitch is rounded up)
+    const int gpu_fit = !g.linear && plain && g_gpu_on && texel_ok && !(spitch & 3) &&
+                        img_n && g.span <= g_scratch_want && sdst <= g_scratch_want && sdst < (1ull << 31);
+    int fg = 0;   // [3.2] this fill takes a route 3.2 added (the rounded pitch)
+    if (gpu_fit && gpu_ready() && g.span <= G.cap && sdst <= G.cap) {
         j.route = R_GPU;
         if (pbuf) { j.src = pbuf; j.src_off = poff; atomic_fetch_add_explicit(&c_src_pool, 1, RLX); }
         else {
@@ -422,8 +544,9 @@ static int fill_one(const etr_tf_tex *t, int kind, unsigned level, unsigned laye
         j.src_n = g.span;   // (the shader reads 16-byte pieces below src_end; a clamped tail piece reads as zero)
         if (!j.src_n) { stage_free(&sb); geom_skip(ETR_TF_GEOM_BEYOND, t, kind, level, layer); return 0; }
         const uint32_t segs = (nrow + 15) / 16;
-        j.push = (tf_push){0, (uint32_t)j.src_n, nrow, nrows, g.th, g.td, 0, nrow, segs, segs * nrows * g.d, !(nrow & 15), 0};
+        j.push = (tf_push){0, (uint32_t)j.src_n, nrow, nrows, g.th, g.td, 0, spitch, segs, segs * nrows * g.d, !(spitch & 15), 0};
         j.reg.bufferOffset = 0;
+        if (spitch != nrow) { j.reg.bufferRowLength = spitch / g.nbpb * g.nbw; fg = 1; atomic_fetch_add_explicit(&c_fg_pad, 1, RLX); }   // (texels: the pitch is a whole number of blocks)
         atomic_fetch_add_explicit(&c_gpu, 1, RLX); atomic_fetch_add_explicit(&c_gpu_bytes, img_n, RLX);
     } else if (g.linear && plain && !(g.stride % g.nbpb)) {
         j.route = R_LIN;
@@ -438,23 +561,29 @@ static int fill_one(const etr_tf_tex *t, int kind, unsigned level, unsigned laye
     } else {
         j.route = R_CPU;
         if (stage_alloc(img_n, talign, &sb, &sat)) return 0;
+        const uint64_t t0 = vkn_now_ns();
         if (cpu_bytes(t, &g, level, layer, (uint8_t *)sb.cpu + sat, &zero)) { stage_free(&sb); geom_skip(ETR_TF_GEOM_CPU, t, kind, level, layer); return 0; }
+        atomic_fetch_add_explicit(&c_ns_cpu, vkn_now_ns() - t0, RLX);
         j.cbuf = sb.buf; j.reg.bufferOffset = sb.off + sat;
         atomic_fetch_add_explicit(&c_cpu, 1, RLX); atomic_fetch_add_explicit(&c_cpu_bytes, img_n, RLX);
+        cpu_why(t, !g_gpu_on ? CW_GPUOFF : t->sub == ETR_TF_SUB_BC ? CW_BC : t->sub == ETR_TF_SUB_RGB ? CW_RGB : (!plain || g.linear) ? CW_OTHER : !texel_ok ? CW_TEXEL :
+                   (spitch & 3) ? CW_PITCH : (g.span > g_scratch_want || sdst > g_scratch_want || sdst >= (1ull << 31)) ? CW_BIG : G.state < 0 ? CW_REFUSED : CW_OTHER,
+                img_n, level, layer, &g);
         if (t->sub == ETR_TF_SUB_BC) atomic_fetch_add_explicit(&c_decoded, 1, RLX); else if (t->sub == ETR_TF_SUB_RGB) atomic_fetch_add_explicit(&c_expanded, 1, RLX);
     }
     if (texsum()) dm_texsum_fill(1, j.route == R_CPU ? "filled (CPU copy)" : j.route == R_GPU ? "filled (GPU deswizzle)" : "filled (linear copy)", t->serial, t->mem, t->size,
                                  j.route == R_CPU ? (const uint8_t *)sb.cpu + sat : NULL, j.route == R_CPU ? img_n : 0, level, layer);   // [ghost5] (queued; the bytes: the CPU route's)
     // verify (DM_VK_NATIVE_TEXFILL=2): a read-back and the CPU reference of the same bytes
     tf_ver *v = NULL;
-    if (g_level == 2 && atomic_fetch_sub(&g_verify_left, 1) > 0) {
+    if (fg && g_fgpu == 2 && atomic_fetch_sub(&g_fgpu_vleft, 1) > 0) fg = 2;   // [3.2] =2: this fill is read back and compared too
+    if (fg == 2 || (g_level == 2 && atomic_fetch_sub(&g_verify_left, 1) > 0)) {
         v = calloc(1, sizeof *v);
         if (v) v->ref = malloc(img_n ? img_n : 1);
         if (!v || !v->ref || stage_alloc(img_n, talign, &v->rb, &v->rb_at) || cpu_bytes(t, &g, level, layer, v->ref, NULL)) {
             if (v) { stage_free(&v->rb); free(v->ref); free(v); }
             v = NULL;
         } else {
-            v->n = img_n; v->serial = t->serial; v->fmt = t->d.format; v->route = j.route; v->w = g.w; v->h = g.h; v->d = g.d; v->level = level; v->layer = layer;
+            v->n = img_n; v->serial = t->serial; v->fmt = t->d.format; v->route = j.route; v->w = g.w; v->h = g.h; v->d = g.d; v->level = level; v->layer = layer; v->fg = fg == 2;
             j.rb = v->rb.buf; j.rb_off = v->rb.off + v->rb_at;
         }
     }
@@ -476,8 +605,9 @@ static int fill_one(const etr_tf_tex *t, int kind, unsigned level, unsigned laye
 
 // [С4/1 fast28] hle_etr_vkn_fault.c: an image the GPU wrote is not refilled from its storage by a range signal / the census (weak: tests)
 int etr_vkn_fault_refill_refused(const vkn_img *im, int range_or_census) __attribute__((weak));
-int etr_vkn_texfill(const etr_tf_tex *t, int kind, unsigned level, unsigned layer0, unsigned nlayers) {
-    if (g_level <= 0 || !t) return 0;
+static void load_mark(void);
+// z0 / nz: [3.2] the slices of a 3D level (nz 0 = the whole level; etr_vkn_texfill_z)
+static int texfill_do(const etr_tf_tex *t, int kind, unsigned level, unsigned layer0, unsigned nlayers, unsigned z0, unsigned nz) {
     if (etr_vkn_ghost_tex) { const etr_gw_tex g = {t->obj, t->serial, t->mem, t->size, t->d, t->img}; etr_vkn_ghost_tex(ETR_GW_FILL, &g, kind); }   // [fast33] (filled or not)
     if (texsum()) { char w[64]; snprintf(w, sizeof w, "signal %s level %u layers %u+%u", etr_vkn_texfill_kind_name(kind), level, layer0, nlayers);
                     dm_texsum_fill(1, w, t->serial, t->mem, t->size, NULL, 0, level, layer0); }   // [ghost5] (a "filled" line follows unless it is skipped)
@@ -489,13 +619,28 @@ int etr_vkn_texfill(const etr_tf_tex *t, int kind, unsigned level, unsigned laye
     if (t->d.samples > 1 || im->d.samples != VK_SAMPLE_COUNT_1_BIT) { atomic_fetch_add_explicit(&c_ms, 1, RLX); return 0; }
     if (t->sub == ETR_TF_SUB_ASTC || t->sub == ETR_TF_SUB_DEPTH || vkn_fmt_is_depth(t->vf) || !nvn_fmt_bpb(t->d.format, NULL, NULL) || !t->mem) { atomic_fetch_add_explicit(&c_fmt, 1, RLX); return 0; }
     if (level >= im->d.levels) { geom_skip(ETR_TF_GEOM_LEVEL, t, kind, level, layer0); return 0; }
-    if (im->d.type == VK_IMAGE_TYPE_3D) { layer0 = 0; nlayers = 1; }
+    if (im->d.type == VK_IMAGE_TYPE_3D) { layer0 = 0; nlayers = 1; } else z0 = nz = 0;
     if (layer0 >= im->d.layers) { geom_skip(ETR_TF_GEOM_LAYER, t, kind, level, layer0); return 0; }
     if (!nlayers || layer0 + nlayers > im->d.layers) nlayers = im->d.layers - layer0;
     if (vkn_rp_use(im)) { atomic_fetch_add_explicit(&c_lazy, 1, RLX); return 0; }   // (puts it into its resting layout first, in the prologue)
     vkn_img_wseq_bump(im);   // [4.6 27.11] new texels: what the shadow cache's signatures of the draws sampling it read
     int n = 0;
-    for (unsigned l = layer0; l < layer0 + nlayers; l++) n += fill_one(t, kind, level, l);
+    for (unsigned l = layer0; l < layer0 + nlayers; l++) n += fill_one(t, kind, level, l, z0, nz);
+    return n;
+}
+int etr_vkn_texfill(const etr_tf_tex *t, int kind, unsigned level, unsigned layer0, unsigned nlayers) {
+    if (g_level <= 0 || !t) return 0;
+    load_mark();
+    const uint64_t t0 = vkn_now_ns(); const int n = texfill_do(t, kind, level, layer0, nlayers, 0, 0);
+    atomic_fetch_add_explicit(&c_ns_all, vkn_now_ns() - t0, RLX);
+    return n;
+}
+int etr_vkn_texfill_z(const etr_tf_tex *t, int kind, unsigned level, unsigned z0, unsigned nz) {
+    if (g_level <= 0 || !t) return 0;
+    if (!g_fgpu || !nz || t->d.target != NVN_TEXTURE_TARGET_3D) return etr_vkn_texfill(t, kind, level, z0, nz);   // (=0: as before 3.2 - a 3D level whole)
+    load_mark();
+    const uint64_t t0 = vkn_now_ns(); const int n = texfill_do(t, kind, level, 0, 1, z0, nz);
+    atomic_fetch_add_explicit(&c_ns_all, vkn_now_ns() - t0, RLX);
     return n;
 }
 int etr_vkn_texfill_range(const etr_tf_tex *t, int kind, uint64_t off, uint64_t n) {
@@ -514,6 +659,27 @@ int etr_vkn_texfill_range(const etr_tf_tex *t, int kind, uint64_t off, uint64_t 
 
 // ---------------------------------------------------------------- install, census, stats
 static int env_int(const char *n, int d) { const char *e = getenv(n); return e && *e ? (int)strtol(e, NULL, 0) : d; }
+// [3.2] the fills between two level-load anchors (idLoadScreen::LevelLoadCompleted, hle_eternal_ui.c dm_anchor_get): the first fill or
+// census after a new anchor prints them once (the fills of a load come before its anchor)
+long long dm_anchor_get(int kind, int n) __attribute__((weak));
+static _Atomic long long g_fg_loads;
+static uint64_t g_fg_prev[8];   // (written by the one thread that won the anchor)
+static void load_mark(void) {
+    if (!dm_anchor_get) return;
+    const long long c = dm_anchor_get(1, 0);
+    long long seen = atomic_load_explicit(&g_fg_loads, RLX);
+    if (c <= seen || !atomic_compare_exchange_strong(&g_fg_loads, &seen, c)) return;
+    const uint64_t now[8] = {atomic_load(&c_subres), atomic_load(&c_bytes), atomic_load(&c_cpu), atomic_load(&c_cpu_bytes), atomic_load(&c_gpu),
+                             atomic_load(&c_gpu_bytes), atomic_load(&c_ns_all), atomic_load(&c_ns_cpu)};
+    uint64_t d[8]; for (int i = 0; i < 8; i++) d[i] = now[i] - g_fg_prev[i];
+    const long long ta = dm_anchor_get(1, (int)c), tb = c > 1 ? dm_anchor_get(1, (int)c - 1) : -1;
+    char gap[64] = ""; if (ta > 0 && tb > 0) snprintf(gap, sizeof gap, " (%.1f s after load #%lld)", (ta - tb) / 1e9, c - 1);
+    LOG("[vkn] fill time (3.2): level load #%lld%s: since the previous load anchor %llu fills (%.1f MB): GPU de-swizzle %llu (%.1f MB), CPU %llu (%.1f MB, "
+        "CPU de-swizzle %.0f ms); time in the fills on the signalling threads %.0f ms (snapshots, gathers, CPU de-swizzle, recording); DM_VK_NATIVE_FILL_GPU=%d",
+        c, gap, (unsigned long long)d[0], d[1] / 1048576.0, (unsigned long long)d[4], d[5] / 1048576.0, (unsigned long long)d[2], d[3] / 1048576.0,
+        d[7] / 1e6, d[6] / 1e6, g_fgpu);
+    memcpy(g_fg_prev, now, sizeof now);
+}
 void etr_vkn_texfill_install(void) {
     if (etr_vkn_mode() != 1) { g_level = 0; return; }
     const char *e = getenv("DM_VK_NATIVE_TEXFILL");
@@ -525,6 +691,13 @@ void etr_vkn_texfill_install(void) {
     mb = env_int("DM_VK_NATIVE_TEXFILL_STAGE_MB", 512); if (mb < 16) mb = 16; g_stage_cap = (uint64_t)mb << 20;
     atomic_store(&g_verify_left, g_level == 2 ? env_int("DM_VK_NATIVE_TEXFILL_VERIFY_N", 64) : 0);
     g_astc0 = env_int("DM_VK_NATIVE_TEXFILL_ASTC0", 1) != 0; g_fallback = env_int("DM_VK_NATIVE_TEXFILL_FALLBACK", 1) != 0;   // [2.12b]
+    g_fgpu = env_int("DM_VK_NATIVE_FILL_GPU", 1); if (g_fgpu < 0 || g_fgpu > 2) { LOG(RED "[vkn] DM_VK_NATIVE_FILL_GPU=%d: not 0 / 1 / 2, using 1", g_fgpu); g_fgpu = 1; }   // [3.2]
+    atomic_store(&g_fgpu_vleft, g_fgpu == 2 ? env_int("DM_VK_NATIVE_FILL_GPU_VERIFY_N", 4096) : 0);
+    if (dm_anchor_get) { const long long c = dm_anchor_get(1, 0); atomic_store(&g_fg_loads, c > 0 ? c : 0); }
+    LOG("[vkn] fill-gpu (3.2): DM_VK_NATIVE_FILL_GPU=%d (%s); census line \"[vkn] fill-gpu (3.2)\", a \"[vkn] fill time (3.2)\" line at each level-load anchor%s", g_fgpu,
+        !g_fgpu ? "off: a 3D level whole on every signal, the CPU route for 3D levels above the scratch and rows not a multiple of 4, as before 3.2" :
+        g_fgpu == 2 ? "on + every 3.2-route fill read back and compared with the CPU de-swizzle" : "on: WriteTexels fills only its 3D slices, 3D slices gathered one GOB deep on the GPU, rows padded to 4 bytes",
+        dm_anchor_get ? "" : " (no load anchor in this build)");
     LOG("[vkn] texfill (package 2.12): DM_VK_NATIVE_TEXFILL=%d (%s), GPU de-swizzle %s (DM_VK_NATIVE_TEXFILL_GPU), source %s (DM_VK_NATIVE_TEXFILL_SRC), scratch %d MB, staging cap %.0f MB%s; "
         "all-zero ASTC blocks %s (DM_VK_NATIVE_TEXFILL_ASTC0), census fallback %s (DM_VK_NATIVE_TEXFILL_FALLBACK)",
         g_level, !g_level ? "off: the images stay empty, as fast26" : g_level == 2 ? "fill + verify" : "fill", g_gpu_on ? "on" : "off",
@@ -568,6 +741,25 @@ void etr_vkn_texfill_census(uint64_t never, const char *never_list) {
     if (g_level == 2)
         LOG("%s[vkn] texfill verify: read back %llu, equal %llu, MISMATCH %llu, still on the GPU %llu", s.verify_bad ? RED : "", (unsigned long long)(s.verify_ok + s.verify_bad),
             (unsigned long long)s.verify_ok, (unsigned long long)s.verify_bad, (unsigned long long)s.verify_pending);
+    {   // [3.2]
+        char cb[400]; int co = 0; cb[0] = 0;
+        for (int k = 0; k < CW_N; k++) { const uint64_t c = atomic_load(&c_cw[k]); if (c) co += snprintf(cb + co, sizeof cb - (size_t)co, "%s%s %llu (%.1f MB)", co ? ", " : "", k_cw[k], (unsigned long long)c, atomic_load(&c_cw_bytes[k]) / 1048576.0); }
+        const uint64_t vb = atomic_load(&c_fg_vbad);
+        LOG("%s[vkn] fill-gpu (3.2): DM_VK_NATIVE_FILL_GPU=%d; CPU route %llu (%.1f MB) by reason: %s; 3D slices on the GPU: parts %llu, slices %llu (%.1f MB; WriteTexels naming slices %llu); "
+            "rows padded to 4 bytes %llu; time in the fills %.0f ms (CPU de-swizzle %.0f ms)%s",
+            vb ? RED : "", g_fgpu, (unsigned long long)s.cpu, s.cpu_bytes / 1048576.0, co ? cb : "none", (unsigned long long)atomic_load(&c_fg_parts), (unsigned long long)atomic_load(&c_fg_slices),
+            atomic_load(&c_fg_bytes) / 1048576.0, (unsigned long long)atomic_load(&c_fg_z), (unsigned long long)atomic_load(&c_fg_pad), atomic_load(&c_ns_all) / 1e6, atomic_load(&c_ns_cpu) / 1e6, "");
+        if (g_fgpu == 2)
+            LOG("%s[vkn] fill-gpu (3.2) verify: read back %llu, equal %llu, MISMATCH %llu", vb ? RED : "", (unsigned long long)(atomic_load(&c_fg_vok) + vb),
+                (unsigned long long)atomic_load(&c_fg_vok), (unsigned long long)vb);
+    }
+    load_mark();
+}
+// [3.2] host tests: the 3.2 counters
+void etr_vkn_texfill_fg_stats(uint64_t out[8]) {
+    out[0] = atomic_load(&c_fg_parts); out[1] = atomic_load(&c_fg_slices); out[2] = atomic_load(&c_fg_bytes); out[3] = atomic_load(&c_fg_pad);
+    out[4] = atomic_load(&c_fg_vok); out[5] = atomic_load(&c_fg_vbad); out[6] = atomic_load(&c_fg_z);
+    uint64_t c = 0; for (int k = 0; k < CW_N; k++) c += atomic_load(&c_cw[k]); out[7] = c;
 }
 void etr_vkn_texfill_reset(void) {
     for (;;) {   // everything pending is finished (the tests wait for the GPU first)
