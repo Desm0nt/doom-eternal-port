@@ -196,6 +196,20 @@ vkn_img *etr_vkn_tex_img(const void *tex) {
     pthread_mutex_lock(&g_tmu); const int i = tr_find(tex); vkn_img *im = i >= 0 ? g_tr[i].img : NULL; pthread_mutex_unlock(&g_tmu);
     return im;
 }
+// [ghost6 29.11] the live images marked as scene colour targets (vkn_img.lclr, hle_etr_vkn_loadclr.c), each once; a level load only
+uint32_t etr_vkn_tex_lclr_imgs(vkn_img **out, uint32_t cap) {
+    if (!g_tr || !out || !cap) return 0;
+    uint32_t n = 0;
+    pthread_mutex_lock(&g_tmu);
+    for (uint32_t i = 0; i < TR_N && n < cap; i++) {
+        vkn_img *im = g_tr[i].obj ? g_tr[i].img : NULL;
+        if (!im || !__atomic_load_n(&im->lclr, __ATOMIC_RELAXED)) continue;
+        int dup = 0; for (uint32_t j = 0; j < n && !dup; j++) dup = out[j] == im;
+        if (!dup) out[n++] = im;
+    }
+    pthread_mutex_unlock(&g_tmu);
+    return n;
+}
 // [С4/1 fast30] the same + the format the texture renders in when its image is another texture's of another format (0 = the image's)
 vkn_img *etr_vkn_tex_img_fmt(const void *tex, VkFormat *fmt) {
     *fmt = VK_FORMAT_UNDEFINED;

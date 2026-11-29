@@ -33,6 +33,11 @@
 // [ghost5 28.11] DM_VK_NATIVE_TEXSUM: ../gfx/nvn/nvn_texsum.c (weak: the host tests link without it; the header is not copied with them)
 void dm_texsum_frame(int path, uint64_t frame) __attribute__((weak));
 #pragma weak etr_vkn_rtdump_install
+#include "hle_etr_vkn_loadclr.h"   // [ghost6 29.11] DM_VK_NATIVE_LOADCLEAR (weak: links without it)
+#pragma weak etr_vkn_loadclr_install
+#pragma weak etr_vkn_loadclr_target
+#pragma weak etr_vkn_loadclr_frame
+static int g_lclr;   // [ghost6] etr_vkn_loadclr_install said on
 #pragma weak etr_vkn_rtdump_frame
 #define SHC_EV(r, ev) do { if (etr_vkn_shc_event && (r)) etr_vkn_shc_event(etr_vkn_rec_ctx_index(r), (ev)); } while (0)
 
@@ -90,6 +95,7 @@ static void n_setrt(NVNcommandBuffer *c, int n, const NVNtexture *const *ct, con
     for (int i = 0; i < n; i++) col[i] = att_of(ct ? ct[i] : NULL, cv ? cv[i] : NULL);
     dep = att_of(dt, dv);
     shc_targets(r, (uint32_t)n, col, &dep);   // [4.6]
+    if (g_lclr) { const int cx = etr_vkn_rec_ctx_index(r); for (int i = 0; i < n; i++) if (col[i].img) etr_vkn_loadclr_target(col[i].img, cx, i); }   // [ghost6]
     vkn_rp_targets(etr_vkn_rec_rp(r), (uint32_t)n, col, &dep);
 }
 static void n_clearc(NVNcommandBuffer *c, int idx, const float *rgba, int mask) {
@@ -117,6 +123,7 @@ int etr_vkn_pass_install(void) {
       LOG("[vkn] passes [ghost 27.11]: DM_VK_NATIVE_GHOST=%d (%s)", vkn_rp_ghost(), vkn_rp_ghost() ? "a remembered clear that a later clear of the same target does not cover runs first, as the old path runs every clear"
                                                                                        : "off: a later clear REPLACES a remembered one (fast35)"); }
     if (etr_vkn_rtdump_install) etr_vkn_rtdump_install();   // [ghost 27.11] DM_VK_NATIVE_DRAWDUMP_RT
+    g_lclr = etr_vkn_loadclr_install && etr_vkn_loadclr_target && etr_vkn_loadclr_install() > 0;   // [ghost6 29.11] DM_VK_NATIVE_LOADCLEAR
     { const char *fe = getenv("DM_VK_NATIVE_FBBREAK"); vkn_rp_fbbreak_set(fe && *fe ? atoi(fe) != 0 : 1);   // [ghost2 27.11]
       LOG("[vkn] passes [ghost2 27.11]: DM_VK_NATIVE_FBBREAK=%d (%s)", vkn_rp_fbbreak(), vkn_rp_fbbreak() ? "a draw reading a target its pass already wrote ends the pass first, as the old path's prepare_read"
                                                                                           : "off: such a read sees the target as of the pass begin (fast36)"); }
@@ -145,6 +152,7 @@ void etr_vkn_pass_frame_end(uint64_t frame) {
     if (dm_texsum_frame) dm_texsum_frame(1, frame);   // [ghost5 28.11] DM_VK_NATIVE_TEXSUM
     if (etr_vkn_rtdump_frame) etr_vkn_rtdump_frame(frame);   // [ghost 27.11] the pictures of DM_VK_NATIVE_DRAWDUMP_RT
     if (etr_vkn_shc_frame_end) etr_vkn_shc_frame_end(frame);   // [4.6] the GPU-write registry's frame
+    if (g_lclr && etr_vkn_loadclr_frame) etr_vkn_loadclr_frame(frame);   // [ghost6 29.11] a level load: the scene's targets cleared
     atomic_store(&c_frames, frame);
     if (!g_log) return;
     uint64_t prev = 0; uint32_t same = 0;
