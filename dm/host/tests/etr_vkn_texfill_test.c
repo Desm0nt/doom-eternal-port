@@ -542,8 +542,7 @@ static void run_phys_mode(int mode) {
             for (unsigned l = 0; l < 10; l++) { const uint64_t lo = nvn_tex_level_offset(&T[5].d, l), hi = nvn_tex_level_offset(&T[5].d, l + 1); in[l] = lo < (uint64_t)x->doff + x->total && x->doff < hi; want += (unsigned)in[l]; }
             etr_tf_stats a1; etr_vkn_texfill_stats(&a1); CHECK(a1.fills[ETR_TF_FLUSHONLY] - a0.fills[ETR_TF_FLUSHONLY] == want);
             submit_now();
-            for (unsigned l = 0; l < 10; l++) { const int is = lvl_is(&T[5], g_obj[5], l, 0, salt); CHECK(is == in[l]); if (is != in[l]) printf("  fixture %u level %u: filled %d, in the range %d
-", i, l, is, in[l]); }
+            for (unsigned l = 0; l < 10; l++) { const int is = lvl_is(&T[5], g_obj[5], l, 0, salt); CHECK(is == in[l]); if (is != in[l]) printf("  fixture %u level %u: filled %d, in the range %d\n", i, l, is, in[l]); }
         }
         CHECK(used == 24);
     }
