@@ -79,7 +79,7 @@ const char *const k_list_a = "121a68b4aa878577,1f7b733f0f189ecb,20c47bd0b277d3e7
                              "cc089a7df4e584f4,e6043c564798606d,f2229f0aa426f8f4,f7baf479abecf8c7,fcf1847fdfa23fcc,068b148298fa2236,42741938105df942,"
                              "b190c6bf3fb119a4,d2bd21b92d49e2f9,da36ebc21902b9fb,0513ab9aeab0bad0,ae48d13c9716debb";
 // [3.13] the census of our patches (modules of the primary chain only; the twins are not counted)
-std::atomic<uint64_t> g_sh_mods{0}, g_sh_xor{0}, g_sh_uni{0}, g_sh_dyn{0}, g_sh_atom{0}, g_sh_left{0}, g_sh_skipped{0}, g_w32_list{0};
+std::atomic<uint64_t> g_sh_mods{0}, g_sh_xor{0}, g_sh_uni{0}, g_sh_dyn{0}, g_sh_atom{0}, g_sh_left{0}, g_sh_skipped{0}, g_w32_list{0}, g_sh_flow{0};   // [4.2 28.11] g_sh_flow: leader shuffles proven by the control flow
 bool marker(const std::string &base, const char *name, int *c) {
     if (base.empty()) return false;
     FILE *q = fopen((base + name).c_str(), "rb"); if (!q) return false;
@@ -120,7 +120,11 @@ void init() {
     { const char *e = getenv("DM_VK_NATIVE_CSREWRITE"); c.cs = e && *e ? atoi(e) : 1; }
     { const char *e = getenv("DM_GFX_LIGHTING_WARP32"); c.lighting_warp32 = e && *e == '1'; }
     { const char *e = getenv("DM_GFX_WARP32_KEYS"); c.warp32_keys = e ? e : ""; }
-    c.wide = etr_vkn_pol_int(VKN_RB_WIDEBALLOT, "DM_VK_NATIVE_WIDEBALLOT", 1);   // [4.1] the table's default
+    // [4.2 28.11] 3 (default) = the wide rewrite + its leader shuffles proven uniform over the control flow (ETR_SH_UNI_FLOW of
+    // hle_etr_vkn_sh_spv.cpp: no run-time test, no shuffle kept); 2 = the same + the lone-lane twin for the GPU comparison; 1 = the wide
+    // rewrite as on 26.11 (the text proof, the rest behind the run-time test); 0 = off (lone-lane).
+    c.wide = etr_vkn_pol_int(VKN_RB_WIDEBALLOT, "DM_VK_NATIVE_WIDEBALLOT", 3);   // [4.1] the table's default
+    if (c.wide < 0 || c.wide > 3) c.wide = 3;
     { const char *e = getenv("DM_VK_NATIVE_WGWARP"); c.wgwarp = !(e && *e == '0'); }
     { const char *e = getenv("DM_VK_NATIVE_WARP32_LIST"); c.w32list = !e || !*e ? etr_vkn_pol_defv(VKN_RB_WARP32_LIST, 0) : (*e == 'a' || *e == 'A') ? 1 : atoi(e);   // [3.13]
       // [4.1 27.11] warp32 is exact only at a width that is a multiple of 32: off where the (model) subgroup is narrower (Mali 16), even when set
@@ -279,11 +283,12 @@ uint32_t compute_chain(std::vector<uint32_t> &words, const cfg_t &c, uint64_t ke
 }
 // [3.13 26.11] our exact patches (hle_etr_vkn_sh_spv.cpp) after the chain: DM_VK_NATIVE_SH >= 1, the mask, not a skipped key, the
 // device's subgroup operations. true = changed.
-bool apply_sh(std::vector<uint32_t> &words, const cfg_t &c, uint64_t key, etr_vkn_sh_stats *s) {
+bool apply_sh(std::vector<uint32_t> &words, const cfg_t &c, uint64_t key, etr_vkn_sh_stats *s, uint32_t chain = 0) {
     memset(s, 0, sizeof *s);
     if (c.sh <= 0 || !c.sh_mask || c.sh_skip == "all" || words.size() < 5) return false;
     if (!c.sh_skip.empty()) { char hex[17]; snprintf(hex, sizeof hex, "%016llx", (unsigned long long)key); if (c.sh_skip.find(hex) != std::string::npos) { g_sh_skipped.fetch_add(1, std::memory_order_relaxed); return false; } }
-    const uint32_t mask = c.sh_mask;
+    uint32_t mask = c.sh_mask;
+    if ((chain & 8) && c.wide >= 2 && (mask & ETR_SH_UNI)) mask |= ETR_SH_UNI_FLOW;   // [4.2 28.11] DM_VK_NATIVE_WIDEBALLOT=3 / 2: the modules made wide
     uint32_t *o = nullptr; const size_t k = etr_vkn_sh_rewrite(words.data(), words.size(), mask, c.sg_ops, s, &o);
     if (!k || !o) { free(o); return false; }
     words.assign(o, o + k); free(o);
@@ -300,7 +305,8 @@ extern "C" size_t etr_vkn_spv_compute_key(const uint32_t *w, size_t n, uint32_t 
     uint32_t a = compute_chain(words, c, key, subgroup_size);
     if (a & 2048) g_w32_list.fetch_add(1, std::memory_order_relaxed);
     etr_vkn_sh_stats s; memset(&s, 0, sizeof s);
-    if (apply_sh(words, c, key, &s)) a |= 1024;
+    if (apply_sh(words, c, key, &s, a)) a |= 1024;
+    g_sh_flow.fetch_add(s.uni_flow, std::memory_order_relaxed);   // [4.2 28.11]
     if (s.xor_fold || s.uni_fold || s.uni_dyn || s.atom_agg) g_sh_mods.fetch_add(1, std::memory_order_relaxed);
     g_sh_xor.fetch_add(s.xor_fold, std::memory_order_relaxed); g_sh_uni.fetch_add(s.uni_fold, std::memory_order_relaxed);
     g_sh_dyn.fetch_add(s.uni_dyn, std::memory_order_relaxed); g_sh_atom.fetch_add(s.atom_agg, std::memory_order_relaxed);
@@ -332,7 +338,7 @@ extern "C" size_t etr_vkn_spv_compute_twin_kind(const uint32_t *w, size_t n, uin
     std::vector<uint32_t> words(w, w + n);
     uint32_t a = compute_chain(words, c, key, subgroup_size);
     etr_vkn_sh_stats s;
-    if (kind != 3 && apply_sh(words, c, key, &s)) a |= 1024;   // kind 3: the chain without our patches
+    if (kind != 3 && apply_sh(words, c, key, &s, a)) a |= 1024;   // kind 3: the chain without our patches
     if (!a) return 0;
     uint32_t *p = give(words); if (!p) return 0;
     *out = p;
@@ -343,10 +349,10 @@ extern "C" int etr_vkn_spv_w32list_mode(void) { return cfg().w32list; }
 extern "C" int etr_vkn_spv_sh_report(char *b, size_t n) {
     const cfg_t &c = cfg();
     return snprintf(b, n, "DM_VK_NATIVE_SH=%d (mask %#x%s%s): compute modules patched %llu - exchanges as one shfl (SHFL.BFLY -> ShuffleXor) %llu, "
-                    "uniform-lane shuffles as an OR %llu + with the run-time test %llu, atomics aggregated on the subgroup %llu; shuffles left %llu; "
+                    "uniform-lane shuffles as an OR %llu (of them by the control flow [4.2, DM_VK_NATIVE_WIDEBALLOT=3] %llu) + with the run-time test %llu, atomics aggregated on the subgroup %llu; shuffles left %llu; "
                     "DM_VK_NATIVE_WARP32_LIST=%d: modules on warp32 by list A %llu",
                     c.sh, c.sh_mask, c.sh_skip.empty() ? "" : ", skip ", c.sh_skip.c_str(), (unsigned long long)g_sh_mods.load(), (unsigned long long)g_sh_xor.load(),
-                    (unsigned long long)g_sh_uni.load(), (unsigned long long)g_sh_dyn.load(), (unsigned long long)g_sh_atom.load(), (unsigned long long)g_sh_left.load(),
+                    (unsigned long long)g_sh_uni.load(), (unsigned long long)g_sh_flow.load(), (unsigned long long)g_sh_dyn.load(), (unsigned long long)g_sh_atom.load(), (unsigned long long)g_sh_left.load(),
                     c.w32list, (unsigned long long)g_w32_list.load());
 }
 extern "C" size_t etr_vkn_spv_compute_twin_kind(const uint32_t *w, size_t n, uint32_t subgroup_size, uint64_t key, int kind, uint32_t **out);

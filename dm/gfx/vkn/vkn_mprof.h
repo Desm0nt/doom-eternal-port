@@ -33,7 +33,7 @@
 extern "C" {
 #endif
 
-enum { VKN_MP_CTX = 16, VKN_MP_COLORS = 8, VKN_MP_TAGS = 8 };
+enum { VKN_MP_CTX = 24, VKN_MP_COLORS = 8, VKN_MP_TAGS = 8 };   // [fps 29.11] 24: the 13 contexts + the P3 chunk recorders (ETR 21)
 #define VKN_MP_KEY_NOFS 0xffffffffffffffffull   // [хвосты 26.11] pass_key: the pass's first draw has no fragment stage (depth only)
 typedef struct vkn_mprof_cfg {
     int level;                          // 0..3
@@ -46,6 +46,10 @@ typedef struct vkn_mprof_cfg {
     uint32_t detail_s;                  // seconds between detailed frames (0 = 10 at level 1, 2 at levels 2 / 3)
     int stamps0;                        // [3.14 26.11] level 0 too: the top / bottom stamps of every recording (26 a frame; the frame's GPU time for
                                         // ADPF and the PERF line's gpu_ms; no canary, no detailed frame). 0 = level 0 without timestamps (as before)
+    const uint8_t *ctx_parent;          // [fps 29.11] nctx entries (NULL: each its own): the context a recording's GPU / CPU time and its pass kinds
+                                        // are booked to (a P3 chunk recorder -> the engine context it records a piece of). The port begins a
+                                        // chunk recording (vkn_mprof_rec_begin / _close with the chunk's context) only at level >= 1: at level 0
+                                        // the parent's [top, bottom] already covers its chunks (vkn_mprof_rec_switch), no stamp more
 } vkn_mprof_cfg;
 int vkn_mprof_init(const vkn_mprof_cfg *cfg);   // install time; one log line. 0 = ok
 int vkn_mprof_level(void);
@@ -75,6 +79,17 @@ void vkn_mprof_rec_tag_(uint32_t ctx, uint32_t tag);
 static inline void vkn_mprof_rec_tag(uint32_t ctx, uint32_t tag) { if (vkn_mprof_on) vkn_mprof_rec_tag_(ctx, tag); }
 void vkn_mprof_tag_names(const char *const names[VKN_MP_TAGS]);
 static inline void vkn_mprof_rec_close(uint32_t ctx, VkCommandBuffer cb) { if (vkn_mprof_on) vkn_mprof_rec_close_(ctx, cb); }
+// [fps 29.11] The open recording of ctx goes on in buffer cb (the P3 split: part A ended, the chunks and then the tail cb follow it in the frame
+// list): its bottom stamp, the canary and later detailed segments go into cb, so the recording's [top, bottom] covers part A, the chunks and the
+// tail. Without it vkn_mprof_rec_close saw another buffer and dropped the recording (the split contexts never reached the GPU time).
+// At level >= 1 (the chunks are stamped on their own then) two stamps more: the end of part A and the start of the tail, so the recording is
+// booked as A + tail and the chunks between them are not counted twice ("by context" sums to the frame's busy time).
+void vkn_mprof_rec_switch_(uint32_t ctx, VkCommandBuffer cb);
+// [fps 29.11] Right before part A is ended (vkn_mtf_split ends it): an open compute group closes there; at level >= 1 the end-of-A stamp
+// (vkn_mprof_rec_switch then stamps the tail's start into the new buffer; a refused split leaves A open and the stamp unused).
+void vkn_mprof_rec_part_end_(uint32_t ctx);
+static inline void vkn_mprof_rec_part_end(uint32_t ctx) { if (vkn_mprof_on) vkn_mprof_rec_part_end_(ctx); }
+static inline void vkn_mprof_rec_switch(uint32_t ctx, VkCommandBuffer cb) { if (vkn_mprof_on) vkn_mprof_rec_switch_(ctx, cb); }
 static inline void vkn_mprof_pass_begin(uint32_t ctx, VkCommandBuffer cb, const vkn_mprof_pass *p) { if (vkn_mprof_on) vkn_mprof_pass_begin_(ctx, cb, p); }
 static inline void vkn_mprof_pass_end(uint32_t ctx, VkCommandBuffer cb) { if (vkn_mprof_on) vkn_mprof_pass_end_(ctx, cb); }
 static inline void vkn_mprof_dispatch(uint32_t ctx, VkCommandBuffer cb, uint64_t key) { if (vkn_mprof_on) vkn_mprof_dispatch_(ctx, cb, key); }
@@ -143,14 +158,20 @@ const char *vkn_mprof_fmt_name(VkFormat f, char buf[16]);
 void vkn_mprof_pass_mb(const vkn_mprof_pass *p, double *load_mb, double *store_mb);
 typedef struct vkn_mprof_stats {
     uint64_t recs, passes, draws, dispatches, ts_recs, ts_unready, ts_bad, ts_lost, detail_frames, detail_segs, detail_over, canaries, canary_fail;
-    uint64_t frames_gpu, dumps_written, dump_images;
+    uint64_t frames_gpu, dumps_written, dump_images, switches;   // [fps 29.11] switches: vkn_mprof_rec_switch calls
     uint64_t dsamples, dpart_n[VKN_MP_DPARTS];   // [хвосты 26.11] sampled draws, timed steps per part (all contexts, since start)
     double last_canary_us, best_canary_us, last_gpu_ms;
 } vkn_mprof_stats;
 void vkn_mprof_stats_get(vkn_mprof_stats *s);
-// [pace 26.11] the GPU time (ms, top .. bottom of its buffers minus gaps: last_gpu_ms) of the newest completed frame and how many frames
-// completed so far (frames_gpu): the on-screen counter's GPU column (host/hle_etr_vkn_pace.c). 0 = the profiler is off / nothing yet.
+// [pace 26.11] the GPU time (ms) of the newest completed frame and how many frames completed so far (frames_gpu): the on-screen counter's
+// GPU column (host/hle_etr_vkn_pace.c), ADPF, the [drs] mode. 0 = the profiler is off / nothing yet.
+// [fps 29.11] The time is the UNION of the frame's recordings [top, bottom] (GPU busy without the gaps between them; the PERF line's
+// gpu_union_ms; gpu_ms there stays the sum). It was the sum of the recordings that reached vkn_mprof_rec_close with their own buffer,
+// which left out every P3-split recording (7.4 ms against 27.8 of the queue stamps, work/ab/s34-1-new.log).
 uint64_t vkn_mprof_gpu_last(double *ms);
+// [fps 29.11] the union (ticks) of n intervals iv[2i] .. iv[2i + 1] (GPU ticks wrapping at mask, base = the earliest start): overlaps once,
+// gaps left out (host tests)
+uint64_t vkn_mprof_union_ticks(const uint64_t *iv, uint32_t n, uint64_t base, uint64_t mask);
 
 #ifdef __cplusplus
 }

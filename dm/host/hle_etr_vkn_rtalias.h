@@ -24,6 +24,10 @@ int etr_vkn_rtalias_level(void);
 int etr_vkn_rtalias_place(const etr_al_tex *t, int ptype, vkn_img *im);
 // t holds the image of another texture over the same storage (hle_etr_vkn_alias.c share): a member of that image's group too
 void etr_vkn_rtalias_join(const etr_al_tex *t, vkn_img *im);
+// [4.3 29.11] the group that starts exactly at storage lo: its first image's VkFormat / VkImageUsageFlags (0 = found, -1 = none or off).
+// hle_etr_vkn_tex.c asks it before it makes a target over lo: the later rows of one target take the first row's STORAGE decision, so a
+// group never holds images that differ in usage only because of their size (hle_etr_vkn_post.h etr_vkn_post_want_storage)
+int etr_vkn_rtalias_start_usage(const void *lo, uint32_t *vk_format, uint32_t *usage);
 void etr_vkn_rtalias_drop(const void *obj, uint64_t serial, const void *storage);   // t goes (finalize, initialised again, table full)
 void etr_vkn_rtalias_written(uint32_t ctx, vkn_img *const *imgs, uint32_t n);      // vkn_rpass written hook (through hle_etr_vkn_alias.c)
 void etr_vkn_rtalias_census(void);         // every 10 s: the "[vkn] rtalias [3.1]" line when something changed

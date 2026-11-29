@@ -19,13 +19,18 @@
 extern "C" {
 #endif
 
-enum { ETR_SH_XOR = 1, ETR_SH_UNI = 2, ETR_SH_ATOM = 4, ETR_SH_ALL = 7 };
+enum { ETR_SH_XOR = 1, ETR_SH_UNI = 2, ETR_SH_ATOM = 4, ETR_SH_ALL = 7,
+       // [4.2 28.11] with UNI: the uniform lane also proven over the function's control flow (dominating single store of the translator's
+       // register, same loop round) - the wide ballot's leader, which the text proof left to the run-time test with the shuffle kept as its
+       // slow path. Not a bit of DM_VK_NATIVE_SH_MASK: DM_VK_NATIVE_WIDEBALLOT=3 (default) / 2 sets it for the modules made wide.
+       ETR_SH_UNI_FLOW = 8 };
 typedef struct etr_vkn_sh_stats {
     uint32_t xor_fold, xor_skip;      // SHFL.BFLY helpers folded / shuffles of that shape left (no proof of K < 32, value not reachable)
     uint32_t uni_fold, uni_skip;      // uniform-lane shuffles folded / left (vector value, loop-header block, no lane built-in, no VOTE)
     uint32_t uni_dyn;                 // lane not proven uniform from the text: AllEqual(L) ? the OR : the shuffle as it was (run-time test)
     uint32_t atom_agg, atom_skip;     // atomics aggregated / skipped (result used, loop header block, other pointer or type)
     uint32_t shfl_left;               // OpGroupNonUniformShuffle left in the result (each a waterfall loop on Turnip)
+    uint32_t uni_flow;                // [4.2 28.11] of uni_fold: proven by the control flow (ETR_SH_UNI_FLOW): no run-time test, no shuffle kept
 } etr_vkn_sh_stats;
 
 // The patches of `passes` (ETR_SH_*) that the device's subgroup operations allow (sg_ops: VkSubgroupFeatureFlags; XOR needs SHUFFLE,

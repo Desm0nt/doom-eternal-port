@@ -14,6 +14,7 @@
 #undef main
 #include "../hle_etr_vkn_parrec.h"
 #include "../hle_etr_vkn_ctx.h"
+#include "../../gfx/vkn/vkn_mprof.h"   // [fps 29.11] the split recordings in the profiler
 
 enum { N_PRE = 1000, N_OP = 700, L_PRE = 0x300028, L_OP = 0x100008, M_SETUP = 900000, M_TAIL = 910000 };
 typedef struct { uint64_t blk_ptr, cnt_ptr; int32_t i, limit; uint32_t z18, z1c; } fjob;
@@ -112,6 +113,13 @@ static void run_parrec(void) {
     etr_vkn_parrec_test_set(fake_pre, fake_op, B, 1, 3, 256);
     for (int k = 0; k < 6; k++) CHECK(pr_frame(f++, CTX_N + 2 * 4) == CTX_N + 8);     // split: + (3 chunks + a tail) x 2
     etr_vkn_parrec_stats(st1); CHECK(st1[0] - st0[0] == 6); CHECK(st1[1] - st0[1] == 6); CHECK(st1[2] - st0[2] == 36); CHECK(st1[3] == 0);
+    {   // [fps 29.11] the split recordings reach the profiler (their bottom stamp in the tail): 13 recordings a frame, 2 switches a split frame
+        vkn_mprof_stats ps; vkn_mprof_stats_get(&ps);
+        fprintf(stderr, "mprof: recs %llu switches %llu ts %llu unready %llu frames_gpu %llu\n", (unsigned long long)ps.recs, (unsigned long long)ps.switches,
+                (unsigned long long)ps.ts_recs, (unsigned long long)ps.ts_unready, (unsigned long long)ps.frames_gpu);
+        CHECK(vkn_mprof_on); CHECK(ps.switches == 12); CHECK(ps.ts_unready == 0);
+        CHECK(ps.recs == 12ull * CTX_N + (vkn_mprof_level() >= 1 ? 36 : 0));   // (level >= 1: the 36 chunk recordings are profiled too)
+    }
     etr_vkn_parrec_test_set(fake_pre, fake_op, B, 1, 4, 256);
     for (int k = 0; k < 6; k++) CHECK(pr_frame(f++, CTX_N + 2 * 5) == CTX_N + 10);    // K = 4
     etr_vkn_parrec_test_set(fake_pre, fake_op, B, 2, 3, 256);
@@ -134,6 +142,11 @@ int main(void) {
     static char out[1 << 22];
     setenv("DM_VK_NATIVE_PARREC", "0", 1);   // (the install sees the fake main; the test drives the module through its test door)
     CHECK(run(run_parrec, "run_parrec", out, sizeof out) == 0);
+    {   // [fps 29.11] the same at DM_VK_NATIVE_PROF=1: the chunks stamped on their own, the split parents as part A + tail, no unready stamp
+        static char out1[1 << 22]; setenv("DM_VK_NATIVE_PROF", "1", 1);
+        CHECK(run(run_parrec, "run_parrec_prof1", out1, sizeof out1) == 0); unsetenv("DM_VK_NATIVE_PROF");
+        CHECK(strstr(out1, "VAL 0 MK 0") != NULL); CHECK(strstr(out1, "OPAQUE#0") == NULL || strstr(out1, "by context/10s") != NULL);
+    }
     HAS("[vkn] parrec/10s [P3]: pre-pass: calls"); HAS("short list 2"); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     { const char *p_ = strstr(out, "parrec: splits"); if (p_) printf("%.80s\n", p_); }
     if (g_fails) { printf("etr_vkn_parrec_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }

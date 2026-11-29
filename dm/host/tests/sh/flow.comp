@@ -1,0 +1,46 @@
+#version 450
+// [ETERNAL route B, 4.2 28.11] Fixture of etr_vkn_sh_test.cpp: the lane of a shuffle travelling through function variables (the
+// translator's registers), for the control-flow proof of ETR_SH_UNI_FLOW. Seven shuffles:
+//   a  proven   the leader found before an `if`, used after it (the wide ballot's shape)
+//   b  refused  stored in the two arms of an `if` (lanes of one arm each hold their own ballot's answer)
+//   c  refused  found inside a loop the lanes leave at different rounds, used after it (the store does not dominate: zero rounds)
+//   d  proven   found and used inside the same loop round, an `if` between
+//   e  refused  a conditional overwrite between the find and the use
+//   f  refused  a per-lane value
+//   g  refused  a do-while: the store dominates the use, but the lanes leave the loop at different rounds
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) buffer P { uint k[]; } p;
+layout(std430, set = 0, binding = 1) buffer O { uint out_[]; } o;
+void main() {
+    uint gi = gl_GlobalInvocationID.x;
+    uint v = p.k[gi];
+    uint lead = subgroupBallotFindLSB(subgroupBallot((v & 1u) != 0u));
+    uint base = v;
+    if (gl_SubgroupInvocationID == lead) { base = v * 3u; }
+    uint a = subgroupShuffle(base, lead);
+    uint l2;
+    if ((v & 2u) != 0u) { l2 = subgroupBallotFindLSB(subgroupBallot(true)); } else { l2 = subgroupBallotFindMSB(subgroupBallot(true)); }
+    uint b = subgroupShuffle(v, l2);
+    uint l3 = 0u;
+    for (uint i = 0u; i < (v & 7u); i++) { l3 = subgroupBallotFindLSB(subgroupBallot(((v >> i) & 1u) != 0u)); }
+    uint c = subgroupShuffle(v, l3);
+    uint d = 0u;
+    for (uint i = 0u; i < 4u; i++) {
+        uint l4 = subgroupBallotFindLSB(subgroupBallot(((v >> i) & 1u) != 0u));
+        uint t = v;
+        if (gl_SubgroupInvocationID == l4) { t += i; }
+        d += subgroupShuffle(t, l4);
+    }
+    uint l5 = subgroupBallotFindLSB(subgroupBallot((v & 4u) != 0u));
+    if ((v & 8u) != 0u) { l5 = v & 63u; }
+    uint e = subgroupShuffle(v, l5);
+    uint l6 = v & 63u;
+    uint f = subgroupShuffle(v, l6);
+    uint l7; uint i7 = 0u;
+    do { l7 = subgroupBallotFindLSB(subgroupBallot(((v >> i7) & 1u) != 0u)); i7++; } while (i7 < (v & 3u));
+    uint g = subgroupShuffle(v, l7);
+    o.out_[gi] = a + b + c + d + e + f + g;
+}

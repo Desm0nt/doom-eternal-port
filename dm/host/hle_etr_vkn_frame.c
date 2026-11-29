@@ -114,6 +114,39 @@ uint64_t etr_vkn_frame_presents(void);   // [3.5 26.11] presents so far (hle_etr
 uint64_t etr_vkn_frame_presents(void) { return atomic_load_explicit(&g_frames, memory_order_relaxed); }
 static _Atomic uint64_t c_mark_now, c_mark_late, c_mark_none, c_mark_early, c_mark_polls, c_mark_lost;   // [2.13]
 
+// ---- [fps 29.11] the frame's CPU time (the on-screen counter's C, the [drs] mode; KB FE-FPS3): from MAIN's begin (the frame start
+// 0x33015e0) to the frame's last nvnQueueFlush (the one vkQueueSubmit of the 13 contexts: the last of the frame's work handed to the GPU;
+// the gated END_FRAME tail is already in that submit), minus the GPU waits inside that window of the threads that record the frame: the ring
+// waits of vkn_mtf_begin and the engine's nvnSyncWait that block (vkn_mtf_thread_wait_ns: the waits' own clock reads, no new ones). A thread
+// counts as a frame thread when it began / ended a context or a chunk or flushed in this frame or the previous one (thread #2 of the
+// timeline, a SyncWait thread that records nothing, is not on the frame's path). Present, acquire and pacing come after the flush.
+// Cost: one clock read at MAIN's begin and one a flush, a thread-local store at the other entries. Finalised at the next MAIN begin; read
+// by the present (hle_etr_vkn_pace.c -> hle_nvn.c dm_frame_cpu_feed). The 10 s line "[vkn] cpu/10s" gives the window and the waits taken out.
+static __thread uint64_t t_cpu_ep;   // the frame (g_cpu_ep) this thread last did frame work in
+static _Atomic uint64_t g_cpu_ep, g_cpu_t0, g_cpu_flush, g_cpu_wait, g_cpu_wflush, g_cpu_last, g_cpu_n;
+static _Atomic uint64_t c_cpu_win, c_cpu_waits, c_cpu_frames, c_cpu_nofl;
+static inline void cpu_mark(void) { t_cpu_ep = atomic_load_explicit(&g_cpu_ep, RLX); }
+static inline void cpu_wait_add(uint64_t w0) {   // a wait of this thread since w0 (vkn_mtf_thread_wait_ns) inside the frame
+    const uint64_t d = vkn_mtf_thread_wait_ns() - w0;
+    if (d && t_cpu_ep + 1 >= atomic_load_explicit(&g_cpu_ep, RLX)) atomic_fetch_add_explicit(&g_cpu_wait, d, RLX);
+}
+static void cpu_frame_start(void) {   // MAIN's begin
+    const uint64_t t = vkn_now_ns(), t0 = atomic_exchange_explicit(&g_cpu_t0, t, RLX), fl = atomic_load_explicit(&g_cpu_flush, RLX);
+    const uint64_t w = atomic_load_explicit(&g_cpu_wflush, RLX);
+    atomic_store_explicit(&g_cpu_wait, 0, RLX); atomic_store_explicit(&g_cpu_wflush, 0, RLX);
+    atomic_fetch_add_explicit(&g_cpu_ep, 1, RLX); cpu_mark();
+    if (!t0) return;
+    if (fl <= t0 || fl > t) { atomic_fetch_add_explicit(&c_cpu_nofl, 1, RLX); return; }   // no flush in the frame
+    const uint64_t win = fl - t0, ww = w < win ? w : win;
+    atomic_store_explicit(&g_cpu_last, win - ww, RLX); atomic_fetch_add_explicit(&g_cpu_n, 1, memory_order_release);
+    atomic_fetch_add_explicit(&c_cpu_win, win, RLX); atomic_fetch_add_explicit(&c_cpu_waits, ww, RLX); atomic_fetch_add_explicit(&c_cpu_frames, 1, RLX);
+}
+uint64_t etr_vkn_frame_cpu_last(double *ms) {   // hle_etr_vkn_rec.h
+    const uint64_t n = atomic_load_explicit(&g_cpu_n, memory_order_acquire);
+    *ms = n ? (double)atomic_load_explicit(&g_cpu_last, RLX) / 1e6 : -1.0;
+    return n;
+}
+
 // ---- [2.13] the fence marks of syncs: sync -> token (open addressing, the engine has a few dozen syncs a frame); a QueueFenceSync or a mark-less
 // CommandBufferFenceSync of the same sync clears its entry ----
 enum { SM_BITS = 10, SM_N = 1 << SM_BITS };
@@ -199,11 +232,14 @@ etr_vkn_rec *etr_vkn_rec_chunk_begin(etr_vkn_rec *p, int i) {
     if (!g_on || !p || !p->rec || i < ETR_CTX_CHUNK0 || i >= ETR_CTX_REC) return NULL;
     etr_vkn_rec *r = &g_rec[i];
     if (r->rec) return NULL;
+    cpu_mark(); const uint64_t w0 = vkn_mtf_thread_wait_ns();   // [fps 29.11]
     const VkCommandBuffer cb = vkn_mtf_begin((uint32_t)i, p->slot);
+    cpu_wait_add(w0);
     r->slot = p->slot; r->nfs = 0; r->npm = 0;
     if (!cb) { atomic_fetch_add_explicit(&c_begin_fail, 1, RLX); return NULL; }
     r->serial = atomic_fetch_add_explicit(&g_rec_serial, 1, RLX) + 1;
     r->cb = cb; vkn_rp_rec_begin(r->rp, cb, p->slot); r->rec = 1;
+    if (vkn_mprof_level() >= 1) vkn_mprof_rec_begin((uint32_t)i, p->slot, cb, atomic_load_explicit(&g_frames, RLX));   // [fps 29.11] (level 0: the parent covers it)
     vkn_rp_rec_inherit(r->rp, p->rp);   // [P3 fast36] the engine may skip SetRenderTargets in the chunk (its cache in the copied context)
     if (etr_vkn_vis_rec_begin) etr_vkn_vis_rec_begin(r, cb, p->slot);
     return r;
@@ -211,10 +247,12 @@ etr_vkn_rec *etr_vkn_rec_chunk_begin(etr_vkn_rec *p, int i) {
 // Ends chunk recorder r (its buffer waits for the parent's split); its fenced syncs go to the parent (fenced at the parent's queue: later, never early).
 int etr_vkn_rec_chunk_end(etr_vkn_rec *r, etr_vkn_rec *p) {
     if (!r || !r->rec || !p) return -1;
+    cpu_mark();   // [fps 29.11]
     vkn_rp_rec_close(r->rp);
     for (uint32_t j = 0; j < r->npm; j++) mark_sync(r, r->pm[j], 1);
     r->npm = 0;
     if (etr_vkn_vis_rec_end) etr_vkn_vis_rec_end(r);
+    if (vkn_mprof_level() >= 1) vkn_mprof_rec_close((uint32_t)r->ctx, r->cb);   // [fps 29.11] its bottom stamp (no pass open)
     r->rec = 0;
     const int rc = vkn_mtf_end((uint32_t)r->ctx);
     for (uint32_t j = 0; j < r->nfs; j++) { if (p->nfs < FS_MAX) p->fs[p->nfs++] = r->fs[j]; else { atomic_fetch_add_explicit(&c_fs_full, 1, RLX); r->fs[j]->fence = vkn_mtf_queued() + CTX_N; } }
@@ -230,6 +268,7 @@ int etr_vkn_rec_split(etr_vkn_rec *p, const uint32_t *ins, uint32_t n, uint32_t 
     for (uint32_t j = 0; j < p->npm; j++) mark_sync(p, p->pm[j], 1);
     p->npm = 0;
     if (etr_vkn_vis_rec_end) etr_vkn_vis_rec_end(p);
+    vkn_mprof_rec_part_end((uint32_t)p->ctx);   // [fps 29.11] (part A still open: its last stamps)
     const VkCommandBuffer cb = vkn_mtf_split((uint32_t)p->ctx, ins, n, tail);
     if (!cb) {
 
@@ -239,6 +278,7 @@ int etr_vkn_rec_split(etr_vkn_rec *p, const uint32_t *ins, uint32_t n, uint32_t 
     }
     p->cb = cb; p->serial = atomic_fetch_add_explicit(&g_rec_serial, 1, RLX) + 1;
     vkn_rp_rec_switch(p->rp, cb);
+    vkn_mprof_rec_switch((uint32_t)p->ctx, cb);   // [fps 29.11] the bottom stamp goes into the tail (else the recording left the GPU time)
     if (etr_vkn_vis_rec_split_begin) etr_vkn_vis_rec_split_begin(p, cb, p->slot, tail);
     else if (etr_vkn_vis_rec_begin) etr_vkn_vis_rec_begin(p, cb, p->slot);
     return 0;
@@ -267,8 +307,10 @@ static void n_begin(NVNcommandBuffer *c) {
     etr_vkn_rec *r = &g_rec[v >> 1];
     const uint32_t slot = (uint32_t)(v & 1);
     if (r->rec) { if (etr_vkn_shc_event) etr_vkn_shc_event(r->ctx, 5 /* ETR_SHC_EV_CLOSE */); vkn_rp_rec_close(r->rp); if (etr_vkn_vis_rec_end) etr_vkn_vis_rec_end(r); vkn_mprof_rec_close((uint32_t)r->ctx, r->cb); vkn_mtf_end((uint32_t)r->ctx); r->rec = 0; }   // begun twice (counted by vkn_mtf)
-    const uint64_t tl0 = etr_tl_on ? vkn_now_ns() : 0;
+    if (r->ctx == 0) cpu_frame_start(); else cpu_mark();   // [fps 29.11] MAIN's begin = the frame start
+    const uint64_t tl0 = etr_tl_on ? vkn_now_ns() : 0, w0 = vkn_mtf_thread_wait_ns();
     const VkCommandBuffer cb = vkn_mtf_begin((uint32_t)r->ctx, slot);
+    cpu_wait_add(w0);   // [fps 29.11] the ring wait (the GPU still had this slot)
     if (etr_tl_on) etr_tl_begin_at(r->ctx, tl0, vkn_now_ns());   // [ovl 27.11] (MAIN's begin starts a frame; the time in the ring wait)
     r->slot = slot; r->nfs = 0; r->npm = 0;
     if (!cb) { atomic_fetch_add_explicit(&c_begin_fail, 1, RLX); return; }
@@ -285,6 +327,7 @@ static NVNcommandHandle n_end(NVNcommandBuffer *c) {
     if (v < 0) return h;
     etr_vkn_rec *r = &g_rec[v >> 1];
     if (r->rec && r->slot == (uint32_t)(v & 1)) {
+        cpu_mark();   // [fps 29.11]
         // [2.3 26.11, wave-1 tail (b)] END_FRAME is the last buffer of the frame's submit (array order): every GPU write of the frame ->
         // host reads (query results, particle counters, readback pools: plan 3.9), before its vkEndCommandBuffer
         if (r->ctx == CTX_N - 1) etr_vkn_ops_end_of_frame(r);
@@ -336,14 +379,18 @@ static void n_cbfence(NVNcommandBuffer *c, NVNsync *s, NVNsyncCondition cond, in
 }
 static void n_qflush(NVNqueue *q) {
     (void)q; const uint64_t t0 = etr_tl_on ? vkn_now_ns() : 0;
+    cpu_mark(); atomic_store_explicit(&g_cpu_flush, t0 ? t0 : vkn_now_ns(), RLX);   // [fps 29.11] the frame's work handed to the GPU (the last flush wins)
+    atomic_store_explicit(&g_cpu_wflush, atomic_load_explicit(&g_cpu_wait, RLX), RLX);
     vkn_mtf_flush();
     if (etr_tl_on) etr_tl_wait_at(ETR_TL_W_FLUSH, t0, vkn_now_ns());   // [ovl 27.11]
 }
 static NVNsyncWaitResult n_wait_(const NVNsync *s, uint64_t timeout);
 static NVNsyncWaitResult n_wait(const NVNsync *s, uint64_t timeout) {   // [ovl 27.11] the timeline's time in SyncWait (per thread)
-    if (!etr_tl_on) return n_wait_(s, timeout);
+    const uint64_t w0 = vkn_mtf_thread_wait_ns();   // [fps 29.11] a blocking wait of a frame thread is not the frame's CPU time
+    if (!etr_tl_on) { const NVNsyncWaitResult r = n_wait_(s, timeout); cpu_wait_add(w0); return r; }
     const uint64_t t0 = vkn_now_ns(); const NVNsyncWaitResult r = n_wait_(s, timeout);
     etr_tl_wait_at(ETR_TL_W_SYNC, t0, vkn_now_ns());
+    cpu_wait_add(w0);
     return r;
 }
 static NVNsyncWaitResult n_wait_(const NVNsync *s, uint64_t timeout) {
@@ -498,6 +545,14 @@ void etr_vkn_frame_census(void) {
             (unsigned long long)(s.gg_forced - p.gg_forced), opened ? (double)(s.gg_closed_ns - p.gg_closed_ns) / (double)opened / 1e6 : 0.0, s.gg_closed_max_ns / 1e6,
             (unsigned long long)(s.gg_fallback - p.gg_fallback), (unsigned long long)(s.presents_waited - p.presents_waited), (double)(s.present_gate_ns - p.present_gate_ns) / n / 1e6,
             (unsigned long long)(s.gg_pro_behind - p.gg_pro_behind));
+    }
+    {   // [fps 29.11] the counter's CPU time
+        static uint64_t pw, pww, pfr, pnf;
+        const uint64_t w = atomic_load(&c_cpu_win), ww = atomic_load(&c_cpu_waits), fr = atomic_load(&c_cpu_frames), nf = atomic_load(&c_cpu_nofl), dfr = fr - pfr;
+        if (dfr) LOG("[vkn] cpu/10s [fps]: %llu frames: MAIN's begin -> the frame's last QueueFlush %.2f ms, GPU waits of the frame threads inside it %.2f ms, "
+                     "CPU (the counter's C) %.2f ms a frame; frames without a flush %llu", (unsigned long long)dfr, (double)(w - pw) / dfr / 1e6, (double)(ww - pww) / dfr / 1e6,
+                     (double)((w - pw) - (ww - pww)) / dfr / 1e6, (unsigned long long)(nf - pnf));
+        pw = w; pww = ww; pfr = fr; pnf = nf;
     }
     p = s; pf = f; pother = other; psub_other = so;
     etr_vkn_pace_census();   // [pace 26.11]

@@ -291,6 +291,42 @@ static void run_rtalias(void) {
     unsetenv("DM_VK_NATIVE_RTALIAS"); unsetenv("DM_VK_NATIVE_RTALIAS_TYPES"); unsetenv("DM_VK_NATIVE_TEXMEM");
     CHECK(mk_errors == 0);
 }
+// [4.3 29.11] the STORAGE usage of the reduction-chain targets (hle_etr_vkn_post.c, stubbed here: its size rule R11G11B10F <= 960x540 and its
+// group rule) against the RTALIAS groups: the 896x504 step of a 1280x720 row stays without STORAGE (its first row has none: one usage per
+// group, the group holds), a small row has it in every step, a lone 896x504 target has it by its size.
+static int g_post_stub;
+int etr_vkn_post_want_storage(uint32_t f, uint32_t w, uint32_t h, uint32_t samples, int plain_2d, int group) {
+    if (!g_post_stub || f != VK_FORMAT_B10G11R11_UFLOAT_PACK32 || samples > 1 || !plain_2d || w > 960 || h > 540) return 0;
+    return group != 0;
+}
+static void run_rtalias_post(void) {
+    setenv("DM_VK_NATIVE", "2", 1); setenv("DM_VK_NATIVE_POOL", "0", 1); setenv("DM_VK_NATIVE_TEXMEM_MB", "64", 1); setenv("DM_VK_NATIVE_ALIAS", "1", 1);
+    setenv("DM_VK_NATIVE_RTALIAS", "1", 1); setenv("DM_VK_NATIVE_RTALIAS_TYPES", "0x200", 1);
+    unsetenv("DM_VK_NATIVE_TEX"); unsetenv("DM_VK_NATIVE_TEXSIG");
+    g_post_stub = 1;
+    fake_main(1); etr_vkn_boot(); etr_vkn_after_load(); resolve_all();
+    static uint8_t ro[5][0x80] __attribute__((aligned(16)));
+    static uint8_t st[64 << 20] __attribute__((aligned(4096)));   // (the mock's images need 32 bytes a texel: the three storages far apart; never touched)
+    tex_t a = texd(1, 0x3f, 1280, 720, 1, 1, st, 0x390000, 711), b = texd(1, 0x3f, 896, 504, 1, 1, st, 0x1b9000, 712),
+          c = texd(1, 0x3f, 640, 360, 1, 1, st + (32 << 20), 0xe1000, 713), e = texd(1, 0x3f, 632, 356, 1, 1, st + (32 << 20), 0xdc000, 714),
+          l = texd(1, 0x3f, 896, 504, 1, 1, st + (44 << 20), 0x1b9000, 715);
+    a.d.flags = b.d.flags = c.d.flags = e.d.flags = l.d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE;
+    CHECK(tinit(ro[0], &a) && tinit(ro[1], &b) && tinit(ro[2], &c) && tinit(ro[3], &e) && tinit(ro[4], &l));
+    vkn_img *ia = etr_vkn_tex_img(ro[0]), *ib = etr_vkn_tex_img(ro[1]), *ic = etr_vkn_tex_img(ro[2]), *ie = etr_vkn_tex_img(ro[3]), *il = etr_vkn_tex_img(ro[4]);
+    CHECK(ia && ib && ic && ie && il);
+    if (ia && ib && ic && ie && il) {
+        CHECK(!(ia->d.usage & VK_IMAGE_USAGE_STORAGE_BIT)); CHECK(!(ib->d.usage & VK_IMAGE_USAGE_STORAGE_BIT));   // the big row: none in any step
+        CHECK(ia->grp && ia->grp == ib->grp);                                                                   // ... and one group
+        CHECK((ic->d.usage & VK_IMAGE_USAGE_STORAGE_BIT) && (ie->d.usage & VK_IMAGE_USAGE_STORAGE_BIT));         // the small row: in every step
+        CHECK(ic->grp && ic->grp == ie->grp && ic->grp != ia->grp);
+        CHECK(il->d.usage & VK_IMAGE_USAGE_STORAGE_BIT);                                                         // alone: by its size
+    }
+    etr_vkn_tex_census();
+    for (int k = 0; k < 5; k++) tfini(ro[k]);
+    vkn_heap_set_grace_ms(0); vkn_heap_collect(1);
+    g_post_stub = 0; unsetenv("DM_VK_NATIVE_RTALIAS"); unsetenv("DM_VK_NATIVE_RTALIAS_TYPES");
+    CHECK(mk_errors == 0);
+}
 // [bufwr 28.11] DM_VK_NATIVE_BUFWRITE: ClearBuffer / CopyBufferToBuffer over texture storage. A whole-cover ClearBuffer of 0 clears the image
 // (a GPU-written target) in the same command buffer (the mock validator: legal, layouts back to rest); a partial cover, a value, a copy:
 // named and counted only; BUFWRITE=0: counted only; a range over no texture: nothing.
@@ -471,6 +507,8 @@ int main(void) {
     CHECK(run(run_rtalias, "run_rtalias", out, sizeof out) == 0);   // [3.1 29.11]
     HAS("[vkn] rtalias [3.1] (DM_VK_NATIVE_RTALIAS=1, depth 0): images on shared target memory 3 "); HAS("in 1 groups = "); HAS("placed 3 (groups made 1, joined 2), own memory 0 (none)");
     HAS("[3.1] on shared target memory 3 in 1 groups ");
+    CHECK(run(run_rtalias_post, "run_rtalias_post", out, sizeof out) == 0);   // [4.3 29.11]
+    HAS("placed 5 (groups made 3, joined 2), own memory 0 (none)");
     CHECK(run(run_bufwr, "run_bufwr", out, sizeof out) == 0);   // [bufwr 28.11]
     HAS("[vkn] tex bufwrite [28.11]: ctx 11 ClearBuffer of"); HAS("whole + ClearBuffer 0 4 (cleared to zero), whole + ClearBuffer of a value 1, whole + copy 1, partial 1; of them filled from the storage (not GPU-written) 1");
     CHECK(run(run_samp_ghostfix, "run_samp_ghostfix", out, sizeof out) == 0);   // [ghostfix]

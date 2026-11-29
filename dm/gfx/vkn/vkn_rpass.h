@@ -87,6 +87,15 @@ static inline VkViewport vkn_rp_viewport(float x, float y, float w, float h, flo
     VkViewport v = {x, y + h, w, -h, zn, zf}; return v;
 }
 
+// [4.3 28.11] A compute dispatch in place of a one-draw full-target pass (dm/host/hle_etr_vkn_post.c).
+// vkn_rp_cur: the current set as vkn_rp_targets left it, whether or not a pass is open (color: VKN_RP_COLORS entries; 0 = ok).
+// vkn_rp_replace_begin: the dispatch is about to write EVERY texel of colour slot idx: an open pass ends first; a remembered full clear of
+//   that slot is dropped (nothing can see it: counted `clears_dropped_replace`), the other remembered clears run as vkn_rp_outside.
+//   0 = go on (outside any pass); -1 = no such slot / no recording.
+// vkn_rp_replace_end: after the dispatch: the write stamp of the image (as a pass's) and the written hook (the aliasing copies).
+int vkn_rp_cur(const vkn_rp_rec *r, uint32_t *ncolor, vkn_rp_att *color, vkn_rp_att *depth, int *has_depth);
+int vkn_rp_replace_begin(vkn_rp_rec *r, uint32_t idx);
+void vkn_rp_replace_end(vkn_rp_rec *r, uint32_t idx);
 void vkn_rp_caps(void);   // one log line: what the device offers and what is used (at the first recording with a device)
 // [2.6] Called right before every vkCmdEndRenderPass with the rec's context (an occlusion query or a conditional block begun inside the
 // pass must end there: vkn_vis.h). One hook (package 2.6 sets it at install); NULL = none.
@@ -132,6 +141,19 @@ uint32_t vkn_rp_set_imgs(const vkn_rp_rec *r, vkn_img **out, uint32_t cap);   //
 // [3.15б 27.11] Called right AFTER every vkCmdEndRenderPass (before the written hook), outside any pass: the compute cull of the shading
 // pass dispatches the pre-pass packets of the pass that just ended (dm/host/hle_etr_vkn_ncull.c). NULL = none.
 void vkn_rp_set_after_hook(void (*fn)(VkCommandBuffer cb, uint32_t ctx));
+// ---- [4.4 29.11] a dependency held across the open pass (DM_VK_NATIVE_LIGHT1, dm/host/hle_etr_vkn_light1.c) ----
+// The game side proved that an engine barrier recorded between two draws of the open pass orders nothing the next draws of that pass
+// read: the pass stays open and fn(cb, u) records the barrier right AFTER the pass ends (after the end / after / written hooks, before
+// anything else is recorded: every command that must be outside a pass ends it first), so every later command still finds it before
+// itself. One held at a time per rec. 1 = held; 0 = refused (no open pass / one already held / fn NULL).
+int vkn_rp_hold(vkn_rp_rec *r, void (*fn)(VkCommandBuffer cb, void *u), void *u);
+int vkn_rp_held(const vkn_rp_rec *r);
+// +1 at every pass begin, every vkn_rp_outside* call and every remembered clear run as an image clear: what this rec put into its
+// command buffer outside the draws of a pass (monotonic for the rec's life). The game side compares it at a barrier with its value at the
+// last barrier recorded: "the open pass is the only work since that barrier".
+uint64_t vkn_rp_work(const vkn_rp_rec *r);
+uint32_t vkn_rp_pass_draws(const vkn_rp_rec *r);   // draws (vkn_rp_inside*) of the open pass instance so far; 0 = none / not open
+// (the current set: vkn_rp_cur, 4.3; restored with vkn_rp_targets)
 
 // ---- [4.2 27.11] the pass plan (DM_VK_NATIVE_PLAN; the game side sets it at install, the core's default is 0 = package 2.4 as it was) ----
 // The render area of a pass is the union of what its draws and clears can touch, not the whole target: a tile GPU loads and stores
@@ -168,6 +190,8 @@ typedef struct vkn_rp_stats {
     uint64_t ends_why[VKN_RP_WHY_N], reopen_why[VKN_RP_WHY_N];
     uint64_t plan_narrowed, plan_grows, plan_backoff, plan_would, plan_would_grow, plan_clear_only_narrowed;
     uint64_t model_load, model_store, model_full_load, model_full_store, model_would_saved;
+    uint64_t holds, holds_refused, holds_run;   // [4.4 29.11] vkn_rp_hold: held, refused, run at a pass end
+    uint64_t clears_dropped_replace;   // [4.3 28.11] a remembered full clear dropped: a dispatch writes every texel of that target (vkn_rp_replace_begin)
 } vkn_rp_stats;
 void vkn_rp_stats_get(vkn_rp_stats *s);
 // [3.3 26.11] the warm-up (dm/host/hle_etr_vkn_warm.c): the formats / samples of a render pass this file made (rp, ncolor, color, depth,

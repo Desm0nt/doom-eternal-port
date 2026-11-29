@@ -116,6 +116,7 @@
 #include "hle_etr_vkn_fault.h"   // [С4/1 fast28] crumbs, the zero sink, GPU-written marks
 #include "hle_etr_vkn_stack.h"   // [2.13] etr_vkn_caller (the first red line of a drop names the game's call site)
 #include "hle_etr_vkn_sort.h"    // [3.6 / 3.8 26.11] the sort of order-free draws, the pass census
+#include "hle_etr_vkn_light1.h"  // [4.4 29.11] the light and the fog application in one pass
 #include "hle_etr_vkn_pc16.h"    // [3.7] the 16 bytes per draw as push constants (the SPIR-V rewrite)
 #include "hle_etr_vkn_tricull.h" // [3.15 26.11] the pre-pass without the culling geometry stage
 #include "hle_etr_vkn_gsdead.h"  // [2.5 28.11] the culling GS's compacted index buffer not kept when nobody uses it
@@ -123,6 +124,7 @@
 #include "hle_etr_vkn_prebig.h"   // [2.6 count 27.11] the census of "pre-pass only for big occluders" (DM_VK_NATIVE_PREBIG_COUNT=1)
 #include "hle_etr_vkn_warm.h"    // [3.3] the warm-up: a program is ready, the doors its replay builds through (end of this file)
 #include "hle_etr_vkn_shcache.h" // [4.6 27.11] the shadow cache (weak: a link without it never holds a draw)
+#include "hle_etr_vkn_post.h"    // [4.3 28.11] the reduction chains as compute (weak: a link without it draws every pass)
 #include "hle_etr_vkn_merge.h"   // [3.6б 27.11] runs merged into indirect multi-draws (weak: a link without it never holds a draw)
 #include "hle_etr_vkn_vb1.h"     // [1.4 27.11] a vertex stream bound once per buffer, vertexOffset for the draw
 #pragma weak etr_vkn_shc_mode
@@ -186,6 +188,13 @@ __attribute__((weak)) int etr_vkn_sort_take(int ctx, VkCommandBuffer cb, const e
 __attribute__((weak)) void etr_vkn_sort_flush(int ctx) { (void)ctx; }
 __attribute__((weak)) void etr_vkn_sort_note(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int taken) { (void)ctx; (void)cb; (void)p; (void)taken; }
 __attribute__((weak)) void etr_vkn_sort_flush_held(int ctx) { (void)ctx; }
+// [4.4 29.11] hle_etr_vkn_light1.c (weak no-ops for a link without it: nothing is ever taken)
+__attribute__((weak)) int etr_vkn_light1_mode(void) { return 0; }
+__attribute__((weak)) int etr_vkn_light1_pre(int ctx, etr_vkn_rec *r, VkCommandBuffer cb, const etr_vkn_l1_draw *d) { (void)ctx; (void)r; (void)cb; (void)d; return 0; }
+__attribute__((weak)) int etr_vkn_light1_take(int ctx, etr_vkn_rec *r, VkCommandBuffer cb, const etr_vkn_pkt *q, const vkn_pso_key *pk, const etr_vkn_state_bind *b, const vkn_rp_info *pi) {
+    (void)ctx; (void)r; (void)cb; (void)q; (void)pk; (void)b; (void)pi; return 0;
+}
+__attribute__((weak)) void etr_vkn_light1_flush(int ctx) { (void)ctx; }
 __attribute__((weak)) int etr_vkn_merge_mode(void) { return 0; }   // [3.6б 27.11] hle_etr_vkn_merge.c / hle_etr_vkn_mrg_spv.c
 __attribute__((weak)) int etr_vkn_merge_take(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr_vkn_mx *x) { (void)ctx; (void)cb; (void)p; (void)x; return 0; }
 __attribute__((weak)) VkPipeline etr_vkn_merge_pipeline(const vkn_pso_key *b, const vkn_pso_src *s) { (void)b; (void)s; return VK_NULL_HANDLE; }
@@ -399,6 +408,7 @@ typedef struct gprog {
     uint32_t spv_words;                                              // [3.3 26.11] the SPIR-V words of its modules (the warm-up builds small ones first)
     etr_vkn_mprog mrg;                                               // [3.6б 27.11] its merge facts (hle_etr_vkn_merge.h; ok 0 = never merged)
     VkPipelineLayout pl_c;                                           // [3.6б-2] mrg.cond_word >= 0: the merged pipelines' layout (pl + the predicate set)
+    uint8_t post;                                                    // [4.3 28.11] a candidate of hle_etr_vkn_post.c (its one-draw full-target passes may go as a dispatch)
     uint8_t vb_vid, vb_out;                                          // [1.4 27.11] a later stage can see its VertexIndex / BaseVertex (or unknown): never folded;
                                                                      //  vb_out: the VS puts it into outputs only (the culling GS back: not folded)
 } gprog;
@@ -823,10 +833,15 @@ static int gbuild(gprog *g) {
         }
         if (!rc) atomic_fetch_add_explicit(g->vb_vid ? &c_vb1_pvid : vi == ETR_VB1_VI_OUT ? &c_vb1_pout : &c_vb1_pok, 1, RLX);
     }
+    uint32_t *pw[2] = {NULL, NULL}; size_t pn[2] = {nw[4], nw[0]};   // [4.3 28.11] the final FS / VS words of a program hle_etr_vkn_post.c wants by its fragment key
+    if (!rc && words[0] && words[4] && etr_vkn_post_key_wanted && etr_vkn_post_key_wanted(g->skey[4])) {
+        pw[0] = malloc(nw[4] * 4); pw[1] = malloc(nw[0] * 4);
+        if (pw[0] && pw[1]) { memcpy(pw[0], words[4], nw[4] * 4); memcpy(pw[1], words[0], nw[0] * 4); } else { free(pw[0]); free(pw[1]); pw[0] = pw[1] = NULL; }
+    }
     uint32_t *mw[2] = {NULL, NULL}; size_t mn[2] = {nw[0], nw[4]};   // [3.6б 27.11] the final VS / FS words, for the merged modules (after the set layout)
     if (!rc && etr_vkn_merge_mode() && etr_vkn_mrg_rewrite) { mw[0] = words[0]; mw[1] = words[4]; words[0] = words[4] = NULL; }
     for (int st = 0; st < 5; st++) free(words[st]);
-#define GB_RET(x) do { free(mw[0]); free(mw[1]); return (x); } while (0)
+#define GB_RET(x) do { free(mw[0]); free(mw[1]); free(pw[0]); free(pw[1]); return (x); } while (0)
     if (rc) GB_RET(rc);
     pc16_drop_bindings(g);   // [3.7]
     // the bindings in binding order (the dynamic offsets of a bind follow it)
@@ -877,6 +892,13 @@ static int gbuild(gprog *g) {
     VkPipelineLayoutCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = g->heaps ? 3 : 1, .pSetLayouts = sets};
     if (pc16_on()) { pi.pushConstantRangeCount = 1; pi.pPushConstantRanges = &k_pc_range; }   // [3.7] every graphics layout the same range (compatible)
     if (vkCreatePipelineLayout(d->dev, &pi, NULL, &g->pl)) GB_RET(gfail(g, GW_LAYOUT));
+    g->post = 0;
+    if (pw[0] && etr_vkn_post_program) {   // [4.3 28.11] its compute form on the same bindings (the pipelines are built here, on the build thread)
+        const etr_vkn_post_prog pp = {.prog = g, .fs_key = g->skey[4], .vs_key = g->skey[0], .fs = pw[0], .vs = pw[1], .nfs = pn[0], .nvs = pn[1], .lb = lb, .nlb = g->nb, .heaps = g->heaps,
+                                      .hl = {g->hl[0], g->hl[1]}, .other_stages = g->mod[1] || g->mod[2] || g->mod[3] || g->gs_mod, .fs_push = (g->pc_st >> 4) & 1, .vs_inputs = g->vs_inputs};
+        g->post = (uint8_t)(etr_vkn_post_program(&pp) == 1);
+    }
+    free(pw[0]); free(pw[1]);
     mrg_build(g, mw[0], mn[0], mw[1], mn[1]);   // [3.6б 27.11] (frees the words)
     return 0;
 #undef GB_RET
@@ -2519,6 +2541,40 @@ static void mp_read(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int i, u
     }
     vkn_mprof_read_note((uint32_t)i, ibytes, vbytes, ind != 0, ims, ni);
 }
+// ---------------------------------------------------------------- [4.3 28.11] the reduction chains as compute (hle_etr_vkn_post.h)
+// What hle_etr_vkn_post.c needs from a draw of a candidate program: its bindings in a set of another layout (the same bindings for the
+// compute stage + the target), and the three vertices as the copying vertex stage hands them on (attribute 0 of the engine's stream).
+static int g_post;   // DM_VK_NATIVE_POST in effect (read at install)
+typedef struct { dctx *c; const gprog *g; const etr_vkn_ops_ctx *st; float vw, vh; int ctx; } post_u;
+static int post_set(void *u, VkDescriptorSetLayout l, VkDescriptorSet *set, uint32_t *ndyn, uint32_t *dyn) {
+    post_u *p = u; static __thread resolved rs;
+    t_draw_ctx = p->ctx;
+    if (resolve(p->c, p->g, p->st, p->vw, p->vh, &rs)) return -1;
+    const VkDescriptorSet s = set_alloc(p->c, l); if (!s) return -1;
+    set_write(s, p->g, &rs);
+    uint32_t n = 0; for (uint32_t k = 0; k < rs.nd && n < ETR_POST_DYN; k++) if (rs.d[k].dynamic) dyn[n++] = rs.d[k].dyn;
+    *ndyn = n; *set = s;
+    return 0;
+}
+static int post_tri(dctx *c, const uint8_t *ctx, uint64_t ib, uint64_t isz, float out[3][4]) {
+    if (!ib || (isz != 2 && isz != 4) || !etr_vkn_lk_known(LK(c), (const void *)(uintptr_t)ib, 3 * isz)) return 0;
+    int32_t na, ns; memcpy(&na, ctx + 0x328, 4); memcpy(&ns, ctx + 0x378, 4);   // (the state word's neighbours, as hle_etr_vkn_state.c's raw_read)
+    va_st a; memcpy(&a, ctx + 0x2e8, 4);
+    if (na < 1 || ns < 1 || (int32_t)a.stream >= ns || a.stream >= NVB) return 0;
+    vs_st s; memcpy(&s, ctx + 0x330 + 8 * a.stream, 8);
+    const VkFormat f = vkn_pso_vk_vertex_format(a.fmt);
+    const uint32_t nc = f == VK_FORMAT_R32G32B32A32_SFLOAT ? 4 : f == VK_FORMAT_R32G32B32_SFLOAT ? 3 : f == VK_FORMAT_R32G32_SFLOAT ? 2 : 0;
+    const etr_vkn_range v = c->vb[a.stream];
+    if (!nc || !s.stride || s.divisor || !v.addr) return 0;
+    for (int k = 0; k < 3; k++) {
+        uint32_t ix = 0; memcpy(&ix, (const void *)(uintptr_t)(ib + (uint64_t)k * isz), (size_t)isz);
+        const uint64_t off = (uint64_t)ix * s.stride + a.offset;
+        if (off + nc * 4 > v.size || !etr_vkn_lk_known(LK(c), (const void *)(uintptr_t)(v.addr + off), nc * 4)) return 0;
+        out[k][0] = out[k][1] = out[k][2] = 0; out[k][3] = 1.0f;   // (a missing component: 0, w 1 - the vertex fetch rule)
+        memcpy(out[k], (const void *)(uintptr_t)(v.addr + off), nc * 4);
+    }
+    return 1;
+}
 static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int prim, int itype, int count, uint64_t ib, uint64_t ind) {
     const uint8_t *ctx = ctx_ptr(i);
     if (!ctx) { drop(DR_NOREC); return; }
@@ -2588,6 +2644,24 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     vkn_mprof_mark((uint32_t)i, VKN_MP_D_SETS);
     if (g_shc && g->mod[4] && fs_storage(g)) shc_fs_writes(c, g, st);   // [4.6] the GPU-written ranges the shadow cache must not trust
     if (sha && shc_try(c, r, i, cb, ctx, g, st, shrs, shims, sha, prim, itype, count, ib, isz, ind, ibuf, ioff, set, ndyn, dyn, ever, vp, sc)) return;   // [4.6] held
+    if (g->post && g_post && !ind && etr_vkn_post_try) {   // [4.3 28.11] a one-draw full-target pass of the reduction chains: one dispatch, no pass
+        etr_vkn_post_draw pd; post_u pu = {c, g, st, vp[2], vp[3], i};
+        memset(&pd, 0, sizeof pd);
+        pd.ctx = i; pd.rp = etr_vkn_rec_rp(r); pd.cb = cb; pd.prog = g; pd.tri_list = prim == NVN_DRAW_PRIMITIVE_TRIANGLES; pd.count = count;
+        memcpy(pd.vp, vp, sizeof pd.vp); memcpy(pd.sc, sc, sizeof pd.sc); pd.ever = ever; memcpy(&pd.state_word, ctx + 0x128, 8);
+        pd.tri_ok = pd.tri_list && count == 3 && !byte && post_tri(c, ctx, ib, isz, pd.tri);
+        pd.set = post_set; pd.u = &pu;
+        if (etr_vkn_post_try(&pd) == 1) return;   // (2 = verify: drawn as recorded, compared after the draw - the callers of this function)
+    }
+    int l1 = 0;   // [4.4 29.11] DM_VK_NATIVE_LIGHT1 (hle_etr_vkn_light1.h): the light / the fog application taken as packets; anything else: a held light first
+    if (etr_vkn_light1_mode()) {
+        etr_vkn_l1_draw ld; memset(&ld, 0, sizeof ld);
+        ld.fs_key = g->skey[4]; memcpy(&ld.word, ctx + 0x128, 8); ld.count = count; ld.indirect = ind != 0; ld.fs_storage = g->mod[4] && fs_storage(g);
+        const vkn_rp_rec *lrp = etr_vkn_rec_rp(r);
+        if (g_fast && c->last_m && c->last_m->g == g && c->last_m->ok) { for (int k = 0; k < g->nb; k++) { const vkn_img *im = c->last_m->ri[k].im; if (im && c->last_m->ri[k].tex && vkn_rp_is_target(lrp, im) == 1) ld.reads_colour = 1; } }
+        else ld.reads_colour = -1;
+        l1 = etr_vkn_light1_pre(i, r, cb, &ld);
+    }
     // 4. the pass, the pipeline (and the dynamic state), the binds
     if (ind && etr_vkn_ncull_pending(i)) {   // [3.15б 27.11] the consumer of the records: the context's pending pre-pass packets are culled first
         etr_vkn_rec_outside_pass(r);         // (a pass end dispatches them through vkn_rpass's after-end hook)
@@ -2674,7 +2748,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     // [3.6б 27.11] a draw of a merged program (hle_etr_vkn_merge.h) goes the same way into the merge's run - KEEP-class draws too, in
     // arrival order (the sort's held packets go first: they came before it)
     const int mmode = etr_vkn_merge_mode(), lone = mmode == 1 && g->mrg.ok && lone_skip(c, &g->mrg), mm = !ind && !gsback && g->mrg.ok && mmode && !lone;
-    const int plain = (sm || mm) && etr_vkn_vis_draw_plain(r);
+    const int plain = (sm || mm || l1) && etr_vkn_vis_draw_plain(r);   // [4.4] l1
     uint32_t cw = 0;   // [3.6б-2] a draw whose only visibility work is a "в" condition: the merge carries the condition in the record
     // [2.2 27.11] with the visibility counter armed (1, not verify) a run's commands carry the condition (instanceCount): the program needs no condition word
     const int fold1 = !plain && mm && etr_vkn_vis_fold_mode(i) == 1 && etr_vkn_vis_fold_armed(i);
@@ -2687,7 +2761,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
         bnd.dry = 1; const VkPipeline dp = etr_vkn_state_draw(ctx, i, cb, prim, &bnd); bnd.dry = 0;
         const vkn_pso_key *pk = dp ? etr_vkn_state_key(i) : NULL;
         const int scls = sm && pk && !cplain ? etr_vkn_sort_class(pk->word, pk->nrt, wv, g->mod[4] && fs_storage(g), sm) : ETR_SORT_C_KEEP;
-        if (pk && (scls != ETR_SORT_C_KEEP || mm)) {
+        if (pk && (scls != ETR_SORT_C_KEEP || mm || l1)) {   // [4.4] l1
             static __thread etr_vkn_pkt pkt;
             etr_vkn_pkt *q = &pkt;
             memset(q, 0, offsetof(etr_vkn_pkt, dyn));
@@ -2707,7 +2781,8 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
                 if (g->pc_st & 16) pc_bytes(c, st, 1, q->pc + ETR_PC16_FS_OFF); else memset(q->pc + ETR_PC16_FS_OFF, 0, 16);
             }
             int taken = 0;
-            if (scls != ETR_SORT_C_KEEP) {   // [3.6б-2] with its merge facts: the sorted replay hands it to the merge's runs
+            if (l1) { etr_vkn_sort_flush(i); taken = etr_vkn_light1_take(i, r, cb, q, pk, &bnd, pi); }   // [4.4] (what the sort / the merge hold came before it: first)
+            else if (scls != ETR_SORT_C_KEEP) {   // [3.6б-2] with its merge facts: the sorted replay hands it to the merge's runs
                 static __thread etr_vkn_mx smx;
                 if (mm && etr_vkn_sort_take_mx) { mx_fill(&smx, c, g, pk, &bnd, pi, set, wv, &w, si); taken = etr_vkn_sort_take_mx(i, cb, q, &smx); }
                 else { taken = etr_vkn_sort_take(i, cb, q); if (taken && mm) etr_vkn_merge_note_skip(i, ETR_MRG_K_SORT); }
@@ -2739,6 +2814,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
             }
         }
     }
+    if (l1) etr_vkn_light1_flush(i);   // [4.4] a held light before a fog draw recorded here (pre checked that it can join the light's pass)
     etr_vkn_sort_flush(i);   // [3.8 26.11] the held draws keep their place before this one
     VkPipeline bound_pipe;
     if (!(bound_pipe = etr_vkn_state_draw(ctx, i, cb, prim, &bnd))) {
@@ -2843,6 +2919,7 @@ static void draw(NVNcommandBuffer *nc, int prim, int itype, int count, uint64_t 
     }
     vkn_mprof_draw_begin((uint32_t)i);   // [хвосты 26.11] package 2.8's draw parts (1 of 64 at DM_VK_NATIVE_PROF=3; a decrement otherwise)
     draw_body(c, r, i, cb, prim, itype, count, ib, ind);
+    if (g_post == 2 && etr_vkn_post_after) etr_vkn_post_after(i, etr_vkn_rec_rp(r), cb);   // [4.3 28.11] =2: the pass against the dispatch's scratch image
     vkn_mprof_draw_end((uint32_t)i);
 }
 // [хвосты 26.11] the pass a draw of ctx is opening: its program's fragment key (VKN_MP_KEY_NOFS: vertex only); 0 = no draw is opening one
@@ -3029,6 +3106,7 @@ static void wdraw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, const
     if (d->ind && !d->ind_addr) { atomic_fetch_add_explicit(&c_drop[DR_INDIRECT], 1, RLX); return; }   // n_draw_elements_ind
     vkn_mprof_draw_begin((uint32_t)i);   // draw()
     draw_body(c, r, i, cb, d->prim, d->itype, d->ind ? 0 : d->count, d->ib, d->ind ? d->ind_addr : 0);
+    if (g_post == 2 && etr_vkn_post_after) etr_vkn_post_after(i, etr_vkn_rec_rp(r), cb);   // [4.3 28.11]
     vkn_mprof_draw_end((uint32_t)i);
 }
 static const struct { const char *name; void *fn; } k_nat[] = {
@@ -3206,6 +3284,7 @@ void etr_vkn_draw_install(const void *main_base, uint64_t main_size) {
     g_pc16 = etr_vkn_pol_int(VKN_RB_PC16, "DM_VK_NATIVE_PC16", 1);   /* [4.1] */ if (g_pc16 < 0 || g_pc16 > 2) g_pc16 = 1;   // [3.7]
     g_fast = etr_vkn_pol_int(VKN_RB_DRAWFAST, "DM_VK_NATIVE_DRAWFAST", 1);   /* [4.1] */ if (g_fast < 0 || g_fast > 2) g_fast = 1;   // [3.14]
     g_shc = etr_vkn_shc_atlas && etr_vkn_pol_int(VKN_RB_SHCACHE, "DM_VK_NATIVE_SHCACHE", 1) > 0;   // [4.6 27.11] [4.1] (hle_etr_vkn_shcache.c installs after this file; it answers nothing before)
+    g_post = etr_vkn_post_mode && etr_vkn_post_try ? etr_vkn_post_mode() : 0;   // [4.3 28.11] DM_VK_NATIVE_POST (hle_etr_vkn_post.c reads it)
     g_memo_texid = env_int("DM_VK_NATIVE_MEMO_TEXID", 1) != 0 && etr_vkn_tex_id_gen && etr_vkn_tex_rec_gen;   // [3.14б]
     g_set0 = g_fast ? env_int("DM_VK_NATIVE_SET0FAST", 1) : 0; if (g_set0 < 0 || g_set0 > 2) g_set0 = 1;   // [dl 28.11] (the memo's: DRAWFAST)
     LOG("[vkn] set0 [dl]: DM_VK_NATIVE_SET0FAST=%d (%s)", g_set0, g_set0 ? "dynamic blocks rebased in their pool, a memo per material of a program, memos kept over a new recording" : "the memo of 3.14 as it was");

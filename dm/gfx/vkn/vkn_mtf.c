@@ -532,6 +532,11 @@ static int wait_impl(uint64_t serial, uint64_t timeout_ns, uint64_t mark);
 int vkn_mtf_wait(uint64_t serial, uint64_t timeout_ns) { return wait_impl(serial, timeout_ns, 0); }
 int vkn_mtf_wait_mark(uint64_t serial, uint64_t timeout_ns, uint64_t token) { return wait_impl(serial, timeout_ns, token + 1); }
 enum { MARK_SLICE_NS = 250000 };
+// [fps 29.11] this thread's time in wait_impl (fence / ring / SyncWait waits for the GPU), ns since start: the frame's CPU time leaves out the
+// waits of the threads that record it (hle_etr_vkn_frame.c). A thread-local add next to the stats' own clock reads: no extra reads.
+static __thread uint64_t t_wait_ns;
+uint64_t vkn_mtf_thread_wait_ns(void) { return t_wait_ns; }
+static void wait_took(uint64_t t0) { const uint64_t d = vkn_now_ns() - t0; ST(wait_ns, d); t_wait_ns += d; }
 static int wait_impl(uint64_t serial, uint64_t timeout_ns, uint64_t mark) {
     if (serial <= done_get()) return 1;
     if (!g.on || !g.vk) return 0;
@@ -549,10 +554,10 @@ static int wait_impl(uint64_t serial, uint64_t timeout_ns, uint64_t mark) {
             struct timespec d = {0, 200000}; nanosleep(&d, NULL);
             pthread_mutex_lock(&g.mu);
             g.cause = VKN_MTF_C_WAIT; pump_locked(0, 1, 0);
-            if (mark && vkn_mtf_mark_done(mark - 1)) { pthread_mutex_unlock(&g.mu); ST(wait_ns, vkn_now_ns() - t0); ST(waits_by_mark, 1); return 1; }   // [2.13]
+            if (mark && vkn_mtf_mark_done(mark - 1)) { pthread_mutex_unlock(&g.mu); wait_took(t0); ST(waits_by_mark, 1); return 1; }   // [2.13]
             if (timeout_ns != UINT64_MAX && vkn_now_ns() - t0 >= timeout_ns) break;
         }
-        if (serial > g.submitted) { pthread_mutex_unlock(&g.mu); ST(wait_ns, vkn_now_ns() - t0); return serial <= done_get(); }
+        if (serial > g.submitted) { pthread_mutex_unlock(&g.mu); wait_took(t0); return serial <= done_get(); }
     }
     int ok = 0;
     for (;;) {
@@ -593,7 +598,7 @@ static int wait_impl(uint64_t serial, uint64_t timeout_ns, uint64_t mark) {
         break;
     }
     pthread_mutex_unlock(&g.mu);
-    ST(wait_ns, vkn_now_ns() - t0);
+    wait_took(t0);
     return ok;
 }
 

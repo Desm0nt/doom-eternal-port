@@ -25,6 +25,7 @@
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_prof.h"
 #include "hle_etr_vkn_rec_ops.h"
+#include "hle_etr_vkn_ctx.h"   // [fps 29.11] the chunk recorders
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 enum { CTX_N = 13, FS_STAGE = 4 };
@@ -52,7 +53,15 @@ int etr_vkn_prof_install(void) {
     const char *e = getenv("DM_VK_NATIVE_PROF");
     g_level = !e || !*e ? 0 : atoi(e);
     if (g_level < 0 || g_level > 3) { LOG(RED "[vkn] DM_VK_NATIVE_PROF=%s: not 0..3, using 0", e); g_level = 0; }
-    const vkn_mprof_cfg cfg = {.level = g_level, .nctx = CTX_N, .ctx_names = k_ctx_name, .pass_key = pass_key,
+    // [fps 29.11] the P3 chunk recorders are profiler contexts too (level >= 1: hle_etr_vkn_frame.c chunk begin / end), booked to their parent
+    static const char *names[ETR_CTX_REC]; static uint8_t parent[ETR_CTX_REC]; static char cn[ETR_CTX_REC - ETR_CTX_CHUNK0][32];
+    for (int i = 0; i < ETR_CTX_REC; i++) {
+        if (i < CTX_N) { names[i] = k_ctx_name[i]; parent[i] = (uint8_t)i; continue; }
+        const int s = (i - ETR_CTX_CHUNK0) / ETR_PR_KMAX, k = (i - ETR_CTX_CHUNK0) % ETR_PR_KMAX;
+        parent[i] = (uint8_t)(s ? 7 : 5);   // (hle_etr_vkn_parrec.c PARENT_OP / PARENT_PRE: OPAQUE's shading, DEPTH_OCCLUSION's pre-pass)
+        snprintf(cn[i - ETR_CTX_CHUNK0], sizeof cn[0], "%s#%d", k_ctx_name[parent[i]], k); names[i] = cn[i - ETR_CTX_CHUNK0];
+    }
+    const vkn_mprof_cfg cfg = {.level = g_level, .nctx = ETR_CTX_REC, .ctx_names = names, .ctx_parent = parent, .pass_key = pass_key,
                                .canary_steps = (uint32_t)env_int("DM_GFX_GPUBENCH_CANARY", 4096), .canary_ref_us = 238.0, .detail_s = (uint32_t)env_int("DM_VK_NATIVE_PROF_DETAIL_S", 0),
                                .stamps0 = env_int("DM_VK_NATIVE_GPUTIME", 1) != 0};   // [3.14] the frame's GPU time at PROF=0 too (ADPF)
     if (vkn_mprof_init(&cfg)) return -1;
