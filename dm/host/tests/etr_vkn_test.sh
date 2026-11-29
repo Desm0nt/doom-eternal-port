@@ -44,6 +44,7 @@ COMMON="$COMMON dm/host/hle_etr_vkn_nonvn.c"   # [3.4] the path without NVN (hle
 COMMON="$COMMON dm/host/hle_etr_vkn_shcache.c"   # [4.6 27.11] the shadow cache (hle_etr_vkn.c installs it at =1; the draws hand it the atlas draws)
 COMMON="$COMMON dm/host/hle_etr_vkn_direct.c"   # [1.1 27.11] NVN calls straight into our driver (hle_etr_vkn.c boots it, the state hooks ask it)
 COMMON="$COMMON dm/host/hle_etr_vkn_texmem.c"   # [0.7 27.11] DM_VK_NATIVE_TEXMEM (hle_etr_vkn_tex.c's census calls it)
+COMMON="$COMMON dm/host/hle_etr_vkn_loadclr.c"   # [ghost6 29.11] DM_VK_NATIVE_LOADCLEAR (hle_etr_vkn_pass.c calls it, weak)
 rc=0
 for t in ${ETR_ONLY:-etr_vkn_test etr_vkn_pool_test etr_vkn_tex_test etr_vkn_frame_test etr_vkn_parrec_test etr_vkn_state_test etr_vkn_prof_test etr_vkn_draw_test etr_vkn_texfill_test etr_vkn_drawfast_test}; do   # [P3] etr_vkn_parrec_test (plain, ASan, TSan); ETR_ONLY=<tests>: only these, then stop   # [2.8] etr_vkn_prof_test, [2.3] etr_vkn_draw_test, [2.12] etr_vkn_texfill_test; [3.14] etr_vkn_drawfast_test (plain, ASan, TSan)
 for v in plain asan tsan; do
@@ -192,6 +193,17 @@ t=etr_vkn_rtdump_test
 for v in plain asan tsan; do
     f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
     if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $ALS dm/host/hle_etr_vkn_rtdump.c -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>$B/err_${t}_$v.txt; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|mock error|ThreadSanitizer" $B/out_${t}_$v.txt $B/err_${t}_$v.txt | head -30; }
+done
+# [ghost6 29.11] etr_vkn_loadclr_test.c: hle_etr_vkn_loadclr.c (DM_VK_NATIVE_LOADCLEAR) with the real pass recorder / frame queue on the mock
+# (validator on): which marked targets a level-load anchor clears in the prologue. Plain, ASan, TSan.
+t=etr_vkn_loadclr_test
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $ALS dm/host/hle_etr_vkn_loadclr.c -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
     grep -i warning $B/build_${t}_$v.txt | head -10
     ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>$B/err_${t}_$v.txt; r=$?
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"

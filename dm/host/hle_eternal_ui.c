@@ -316,12 +316,18 @@ __asm__(
     ".size dm_gprintf_tramp, .-dm_gprintf_tramp\n");
 void dm_gprintf_tramp(void);
 static int env_on(const char *k) { const char *e = getenv(k); return e && *e && strcmp(e, "0"); }
+// [ghost6 29.11] route B's DM_VK_NATIVE_LOADCLEAR (1 by default at DM_VK_NATIVE=1; hle_etr_vkn_loadclr.c) clears the scene's targets at the
+// "load" anchor: the hook is installed for it too (DM_ANCHORS=0 still wins: then no clear happens, the loadclear line says so)
+static int loadclr_wants(void) {
+    const char *v = getenv("DM_VK_NATIVE"), *l = getenv("DM_VK_NATIVE_LOADCLEAR");
+    return v && !strcmp(v, "1") && !(l && *l && atoi(l) == 0);
+}
 void dm_eternal_gprintf_patch(void) {
     const char *ea = getenv("DM_ANCHORS");
     if (ea && !strcmp(ea, "0")) { LOG("[anchor] DM_ANCHORS=0: Printf not hooked"); return; }
     g_glog = env_on("DM_GAME_LOG");
     if (!g_glog && !env_on("DM_ANCHORS") && !env_on("DM_TOUCH_REPLAY") && !env_on("DM_TOUCH_RECORD") && !env_on("DM_REPLAY_END_CMD") &&
-        !env_on("DM_GAME_CMD_AT_LOAD") && !env_on("DM_GAME_CMD_EVERY") && !env_on("DM_GAME_CMD_FILE")) return;   // + the commands below
+        !env_on("DM_GAME_CMD_AT_LOAD") && !env_on("DM_GAME_CMD_EVERY") && !env_on("DM_GAME_CMD_FILE") && !loadclr_wants()) return;   // + the commands below
     enum { AT = 0x351034c };
     static const uint32_t want[5] = {0xD10483FFu, 0xA9107BFDu, 0x910403FDu, 0xF9008BFCu, 0x928006E9u};
     if (!base_ok() || AT + 20u > g_sz) return;
