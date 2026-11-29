@@ -359,7 +359,12 @@ static void run_samp_ghostfix_mode(int on) {
       if (om) { CHECK(om->sci.minLod == (on ? 0.0f : -1000.0f) && om->sci.maxLod == 12.0f); } }
     // 3. Slot overwrite: replacing compare sampler at id 5 with non-compare clears cmp
     ((void (*)(const void *, int, const void *))i_sreg)(sp, 5, so[1]);
-    CHECK(etr_vkn_samp_id_use(5, 1) == etr_vkn_samp_id(6));
+    if (on) {   // a Dref sample through the plain sampler now at id 5: compare forced on, NVN func 0 -> LEQUAL (xbg_game.cpp compare_for_use)
+        const VkSampler f = etr_vkn_samp_id_use(5, 1); mk_obj *of = mk_obj_of((uint64_t)(uintptr_t)f);
+        CHECK(f && f != etr_vkn_samp_id(6) && of && of->sci.compareEnable == VK_TRUE && of->sci.compareOp == VK_COMPARE_OP_LESS_OR_EQUAL);
+        CHECK(of && of->sci.minLod == 0.0f && of->sci.maxLod == 12.0f);
+        CHECK(etr_vkn_samp_id_use(5, 1) == f); CHECK_EQ(etr_vkn_samp_cmp_forced(), 1);   // (counted once per id)
+    } else { CHECK(etr_vkn_samp_id_use(5, 1) == etr_vkn_samp_id(6)); CHECK_EQ(etr_vkn_samp_cmp_forced(), 0); }
     CHECK(etr_vkn_samp_id_use(5, 0) == etr_vkn_samp_id(6));
     // 4. Min/max reduction: gated on dm_vk_sampler_minmax (0 = fallback average, no crash; 1 = MIN/MAX when SAMP_FIX=1)
     memset(&sb, 0, sizeof sb); sb.p.minf = 3; sb.p.magf = 1; sb.p.ws = sb.p.wt = sb.p.wr = 7; sb.p.lod_max = 8.0f; sb.p.aniso = 1.0f; sb.p.reduction = 1;
@@ -425,7 +430,8 @@ int main(void) {
     HAS("texsig: page-watch events 4 (lost 1), in texture storage 3 (virtual-pool textures 0), in no texture 1; textures written 3: writes covered by a signal already there 1 / arriving later 1, UNCOVERED 1 (1 textures; not judged, list full 0); by site: main+0x6666");
     HAS(RED "[vkn] texsig: UNCOVERED write: texture #15 (format 0x25, 256x256x1, 1 levels, 256.0 KB");
     HAS("writer pc main+0x6666");
-    HAS("[vkn] samplers: made 3 (Vulkan samplers 3, refused 0; mirror-clamp substituted 0, non-standard border 1, min/max reduction 0 (ignored 0), anisotropic 3, compare-by-use stripped 0); sampler heap 16 entries, highest number 41, registrations 3 (unknown object 0, out of the heap 1");
+    HAS("[vkn] samplers: made 3 (Vulkan samplers 5, refused 0; mirror-clamp substituted 0, non-standard border 1, min/max reduction 0 (ignored 0), anisotropic 3, compare-by-use stripped 0, forced 0); sampler heap");   // [ghostfix] + the compare variants (2 plain samplers share one)
+    HAS("sampler heap 16 entries, highest number 41, registrations 3 (unknown object 0, out of the heap 1");
     HAS("shader keys 2 (queue lost 0): modules 0 (live 0"); HAS("key only (SPV_KEEP=0) 1, read only (cap) 0");   // [1.3 27.11]
     HAS("missing bundle 1, bad bundle 0");
     HAS("[vkn] GPU waits (nvnSyncWait) by call site: main+0x7777 2 calls");
@@ -443,9 +449,9 @@ int main(void) {
     CHECK(run(run_bufwr, "run_bufwr", out, sizeof out) == 0);   // [bufwr 28.11]
     HAS("[vkn] tex bufwrite [28.11]: ctx 11 ClearBuffer of"); HAS("whole + ClearBuffer 0 4 (cleared to zero), whole + ClearBuffer of a value 1, whole + copy 1, partial 1; of them filled from the storage (not GPU-written) 1");
     CHECK(run(run_samp_ghostfix, "run_samp_ghostfix", out, sizeof out) == 0);   // [ghostfix]
-    HAS("DM_VK_NATIVE_COMPARE_BY_USE=1, DM_VK_NATIVE_SAMP_FIX=1"); HAS("min/max reduction 2 (ignored 1)"); HAS("compare-by-use stripped 1");
+    HAS("DM_VK_NATIVE_COMPARE_BY_USE=1, DM_VK_NATIVE_SAMP_FIX=1"); HAS("min/max reduction 2 (ignored 1)"); HAS("compare-by-use stripped 1, forced 1)");
     CHECK(run(run_samp_ghostfix0, "run_samp_ghostfix0", out, sizeof out) == 0);   // [ghostfix] legacy
-    HAS("DM_VK_NATIVE_COMPARE_BY_USE=0, DM_VK_NATIVE_SAMP_FIX=0"); HAS("min/max reduction 0 (ignored 3)"); HAS("compare-by-use stripped 0");
+    HAS("DM_VK_NATIVE_COMPARE_BY_USE=0, DM_VK_NATIVE_SAMP_FIX=0"); HAS("min/max reduction 0 (ignored 3)"); HAS("compare-by-use stripped 0, forced 0)");
     if (g_fails) { printf("etr_vkn_tex_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
     printf("etr_vkn_tex_test: %d checks passed\n", g_checks);
     return 0;
