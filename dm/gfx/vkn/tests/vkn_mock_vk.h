@@ -318,10 +318,15 @@ void vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice p, VkPhysicalDeviceMem
 }
 static float mk_ts_period MK_U; static uint32_t mk_api_version MK_U; static int mk_feat_vis MK_U;   // [2.8] timestampPeriod; [ETERNAL 2.6] (0 = as before)
 static uint32_t mk_ssbo_range MK_U;   // [ETERNAL 2.12] limits.maxStorageBufferRange (0 = as before: the other tests' device)
+// [ETERNAL ubo 29.11] limits.maxUniformBufferRange (0 = not reported; the write check stays 64 KiB), limits.minStorageBufferOffsetAlignment
+// (0 = not reported; the dynamic check takes 64), and mk_dyn_check = 1: vkCmdBindDescriptorSets checks every dynamic offset (VUID 01971 /
+// 01972 / 01979: a multiple of the alignment, offset + dynamic offset + range inside the buffer; the count = the sets' dynamic descriptors)
+static uint32_t mk_ubo_range MK_U, mk_ssbo_align MK_U; static int mk_dyn_check MK_U;
 static uint8_t mk_uuid0 MK_U;   // [ETERNAL 3.3] the first byte of pipelineCacheUUID (the pipeline cache model below)
 void vkGetPhysicalDeviceProperties(VkPhysicalDevice p, VkPhysicalDeviceProperties *o) {
     (void)p; memset(o, 0, sizeof *o);
     o->limits.maxStorageBufferRange = mk_ssbo_range;
+    o->limits.maxUniformBufferRange = mk_ubo_range; o->limits.minStorageBufferOffsetAlignment = mk_ssbo_align;   /* [ETERNAL ubo 29.11] */
     o->apiVersion = VK_API_VERSION_1_1; o->vendorID = 0x5143; o->driverVersion = 1; strcpy(o->deviceName, "mock GPU");
     o->pipelineCacheUUID[0] = mk_uuid0;   /* [ETERNAL 3.3] */
     o->limits.timestampPeriod = mk_ts_period;   /* [2.8] */
@@ -980,6 +985,34 @@ void vkCmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipel
     if (!n || n > 3 || first + n > 4) mk_err("vkCmdBindDescriptorSets: sets %u..%u (the mock models sets 0..3, 3 at once)", first, first + n);
     if (ndyn > 16) mk_err("vkCmdBindDescriptorSets: %u dynamic offsets", ndyn);
     e->n = ndyn > 16 ? 16 : ndyn; if (e->n) memcpy(e->dyn, dyn, sizeof *dyn * e->n);
+    if (mk_dyn_check) {   // [ETERNAL ubo 29.11] the dynamic offsets: set order, then binding order, then array element
+        uint32_t q = 0;
+        for (uint32_t k = 0; k < n && k < 3; k++) {
+            mk_obj *so = mk_find(MK_H(sets[k]), MK_DSET); mk_obj *lo = so ? mk_any(MK_H(so->set_layout)) : NULL;
+            if (!lo) continue;
+            const VkDescriptorSetLayoutBinding *db[64]; uint32_t nd = 0;   // its dynamic bindings by number (the layout's own order may differ)
+            for (uint32_t j = 0; j < lo->nb && nd < 64; j++)
+                if (lo->b[j].descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC || lo->b[j].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
+                    uint32_t p = nd++; while (p > 0 && db[p - 1]->binding > lo->b[j].binding) { db[p] = db[p - 1]; p--; }
+                    db[p] = &lo->b[j];
+                }
+            for (uint32_t j = 0; j < nd; j++) {
+                const VkDescriptorSetLayoutBinding *nx = db[j]; const int u = nx->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+                for (uint32_t el = 0; el < nx->descriptorCount; el++, q++) {
+                    if (q >= ndyn) { mk_err("vkCmdBindDescriptorSets: %u dynamic offsets, the sets need more", ndyn); goto dyn_done; }
+                    const uint32_t al = u ? 64u : mk_ssbo_align ? mk_ssbo_align : 64u;
+                    if (dyn[q] % al) mk_err("vkCmdBindDescriptorSets: dynamic offset %u (binding %u) not a multiple of %u", dyn[q], nx->binding, al);
+                    const mk_dw *w = NULL; for (uint32_t t = 0; t < so->ndw; t++) if (so->dw[t].binding == nx->binding && so->dw[t].elem == el) w = &so->dw[t];
+                    if (!w) { mk_err("vkCmdBindDescriptorSets: dynamic binding %u never written", nx->binding); continue; }
+                    mk_obj *bo = mk_find(MK_H(w->buf), MK_BUFFER);
+                    if (bo && w->range != VK_WHOLE_SIZE && w->off + dyn[q] + w->range > bo->size)
+                        mk_err("vkCmdBindDescriptorSets: binding %u: offset %llu + dynamic %u + range %llu past the %llu-byte buffer", nx->binding, (unsigned long long)w->off, dyn[q], (unsigned long long)w->range, (unsigned long long)bo->size);
+                }
+            }
+        }
+        if (q != ndyn) mk_err("vkCmdBindDescriptorSets: %u dynamic offsets for %u dynamic descriptors", ndyn, q);
+    dyn_done:;
+    }
     pthread_mutex_unlock(&mk_mu);
 }
 void vkCmdBindVertexBuffers(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkBuffer *b, const VkDeviceSize *off) {
@@ -1399,7 +1432,7 @@ void vkUpdateDescriptorSets(VkDevice d, uint32_t n, const VkWriteDescriptorSet *
                 if (!b) mk_err("descriptor write (binding %u): buffer is not live", x.binding);
                 else if (!x.range || (x.range != VK_WHOLE_SIZE && x.off + x.range > b->size)) mk_err("descriptor write (binding %u): range %llu at %llu of a %llu-byte buffer", x.binding, (unsigned long long)x.range, (unsigned long long)x.off, (unsigned long long)b->size);
                 if (x.off % 64) mk_err("descriptor write (binding %u): offset %llu not aligned to 64", x.binding, (unsigned long long)x.off);
-                if ((x.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || x.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) && x.range > 65536) mk_err("uniform range %llu > 64 KiB", (unsigned long long)x.range);
+                if ((x.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || x.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) && x.range > (mk_ubo_range ? mk_ubo_range : 65536u)) mk_err("uniform range %llu > maxUniformBufferRange %u", (unsigned long long)x.range, mk_ubo_range ? mk_ubo_range : 65536u);   // [ETERNAL ubo 29.11]
             }
             uint32_t j = 0; while (j < s->ndw && (s->dw[j].binding != x.binding || s->dw[j].elem != x.elem)) j++;
             if (j >= MK_DW_MAX) { mk_err("too many descriptors in one set"); break; }

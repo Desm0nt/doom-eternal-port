@@ -49,7 +49,8 @@ uint32_t etr_vkn_pol_subgroup(void) { return atomic_load_explicit(&g_ready, memo
 
 static void hides_str(uint32_t h, char *b, size_t n) {
     static const char *const k[] = {"textureCompressionBC", "conditional rendering", "timestamps", "samplerAnisotropy", "shaderImageGatherExtended",
-                                    "depthBounds", "occlusionQueryPrecise", "fillModeNonSolid", "maxTexelBufferElements 65536"};
+                                    "depthBounds", "occlusionQueryPrecise", "fillModeNonSolid", "maxTexelBufferElements 65536",
+                                    "maxDescriptorSetUniformBuffersDynamic 8"};
     size_t o = 0; b[0] = 0;
     for (unsigned i = 0; i < sizeof k / sizeof *k; i++) if (h >> i & 1) o += (size_t)snprintf(b + o, o < n ? n - o : 0, "%s%s", o ? ", " : "", k[i]);
     if (!o) snprintf(b, n, "nothing");
@@ -90,6 +91,10 @@ void vkn_dev_model_hook(struct vkn_dev *dv) {
         if (p.hides & VKN_MODEL_NOPRECISE) f->occlusionQueryPrecise = VK_FALSE;
         if (p.hides & VKN_MODEL_NOFILLMODE) f->fillModeNonSolid = VK_FALSE;
         if ((p.hides & VKN_MODEL_TEXEL64K) && d->props.limits.maxTexelBufferElements > 65536u) d->props.limits.maxTexelBufferElements = 65536u;
+    }
+    if (mode == VKN_NATIVE && vkn_policy_sim_ubdyn8(sim)) {   // [ubo 29.11] the D16 / DOS2 token (SIM_GPU=mali,ubdyn8): the layouts see 8 dynamic uniform buffers
+        p.hides |= VKN_MODEL_UBDYN8;
+        if (d->props.limits.maxDescriptorSetUniformBuffersDynamic > 8u) d->props.limits.maxDescriptorSetUniformBuffersDynamic = 8u;
     }
     g_pol = p;
     atomic_store_explicit(&g_ready, 1, memory_order_release);

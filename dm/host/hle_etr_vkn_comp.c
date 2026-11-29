@@ -184,8 +184,10 @@ const etr_comp *etr_vkn_comp_of(const void *prog) {
 // ---------------------------------------------------------------- device facts
 static VkDeviceSize g_ubo_align = 256, g_ssbo_align = 256, g_ubo_range = 65536, g_ssbo_range = 1u << 27;
 static uint32_t g_dyn_ubo = 8, g_dyn_ssbo = 4, g_subgroup;
+static uint32_t g_ps_ubo, g_ps_ssbo; static _Atomic uint64_t c_lim_over; static _Atomic int g_lim_told;   // [ubo 29.11] per-stage buffer counts (0 = not reported)
 static uint64_t g_ssbo_cap = 256 * 1024;
 static int g_ssbo_widen = 1;   // [fast40] DM_VK_NATIVE_SSBO_WIDEN: 1 = zero-copy S_SSBO_UBO uses pool rest (up to maxStorageBufferRange), ignoring word+2
+static uint32_t lim_min(uint32_t a, uint32_t b) { return !a ? b : !b ? a : a < b ? a : b; }   // (0 = not reported)
 static void dev_facts(void) {
     const vkn_dev *d = vkn_device(); if (!d) return;
     const VkPhysicalDeviceLimits *l = &d->props.limits;
@@ -196,6 +198,8 @@ static void dev_facts(void) {
     g_dyn_ubo = l->maxDescriptorSetUniformBuffersDynamic; g_dyn_ssbo = l->maxDescriptorSetStorageBuffersDynamic;
     if (!g_dyn_ubo) g_dyn_ubo = 8;     // (not reported: the spec's minimums)
     if (!g_dyn_ssbo) g_dyn_ssbo = 4;
+    g_ps_ubo = lim_min(l->maxPerStageDescriptorUniformBuffers, l->maxDescriptorSetUniformBuffers);   // [ubo 29.11] one stage, one set of buffers
+    g_ps_ssbo = lim_min(l->maxPerStageDescriptorStorageBuffers, l->maxDescriptorSetStorageBuffers);
     if (!g_subgroup) {
         VkPhysicalDeviceSubgroupProperties sg; memset(&sg, 0, sizeof sg); sg.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
         VkPhysicalDeviceProperties2 p2; memset(&p2, 0, sizeof p2); p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2; p2.pNext = &sg;
@@ -389,6 +393,16 @@ static int build(etr_comp *e, uint8_t *bytes, size_t len) {
         lb[nlb++] = (VkDescriptorSetLayoutBinding){.binding = b->binding, .descriptorType = t, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT};
     }
     e->ndyn_u = (uint8_t)du; e->ndyn_s = (uint8_t)ds;
+    {   // [ubo 29.11] the stage's uniform / storage buffer counts against the device (Mali / PowerVR may report fewer than Adreno): counted, red
+        uint32_t nu = 0, ns = 0;
+        for (uint32_t k = 0; k < nlb; k++) { const VkDescriptorType t = lb[k].descriptorType;
+            if (t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) nu++;
+            else if (t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) ns++; }
+        if ((g_ps_ubo && nu > g_ps_ubo) || (g_ps_ssbo && ns > g_ps_ssbo)) {
+            atomic_fetch_add_explicit(&c_lim_over, 1, RLX);
+            if (atomic_fetch_add(&g_lim_told, 1) < 4) LOG(RED "[vkn] comp [ubo 29.11]: bundle %016llx passes the device's buffer counts (uniform %u, storage %u; device %u / %u)", (unsigned long long)e->key, nu, ns, g_ps_ubo, g_ps_ssbo);
+        }
+    }
     VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = nlb, .pBindings = lb};
     if (vkCreateDescriptorSetLayout(d->dev, &li, NULL, &e->dsl)) return fail(e, W_LAYOUT);
     VkDescriptorSetLayout sets[3] = {e->dsl, th ? vkn_heap_layout(th) : VK_NULL_HANDLE, sh ? vkn_heap_layout(sh) : VK_NULL_HANDLE};
@@ -658,7 +672,7 @@ static int resolve(const etr_comp *e, const etr_vkn_ops_ctx *st, resolved *rs, i
             if (!r.addr || !r.size) {
                 atomic_fetch_add_explicit(&c_zero_ubo, 1, RLX);
                 if (storage) zero_storage(rs, d, verify);   // [С4/1 fast28]
-                else blk_desc(d, &g_zero, b->bytes && b->bytes < 65536 ? (b->bytes + 15) & ~15u : 65536);
+                else { uint64_t zn = b->bytes && b->bytes < 65536 ? (b->bytes + 15) & ~15u : 65536; if (zn > g_ubo_range) zn = g_ubo_range; blk_desc(d, &g_zero, zn); }   // [ubo 29.11] <= maxUniformBufferRange
                 if (e->dyn[i]) { d->dynamic = 1; d->dyn = (uint32_t)d->off; d->off = 0; }
                 break;
             }
@@ -1166,7 +1180,7 @@ void etr_vkn_comp_census(void) {
     LOG("[vkn] comp programs: one-stage programs %llu, bundles queued %llu (lost %llu): compute ready %llu, not compute %llu, failed %llu (missing %llu, bad %llu, source %llu, "
         "pools %llu, SPIR-V %llu, module %llu, layout %llu, pipeline %llu, no device %llu); [2.13] pool arrays fitted to the heap %llu in %llu programs (DM_VK_NATIVE_POOLFIT=%d), "
         "parked before the heaps %llu (built again %llu); pool arrays moved %llu, warp rewrites %llu; build %.0f ms; waits at a dispatch %llu (%.1f ms); "
-        "program map full %llu; subgroup %u, dynamic limits %u / %u; [1.3] modules dropped after their pipelines %llu",
+        "program map full %llu; subgroup %u, dynamic limits %u / %u; [ubo 29.11] buffer limits per stage %u / %u, bundles over them %llu; [1.3] modules dropped after their pipelines %llu",
         (unsigned long long)atomic_load(&c_progs), (unsigned long long)atomic_load(&c_queued), (unsigned long long)atomic_load(&c_qlost), (unsigned long long)atomic_load(&c_ready),
         (unsigned long long)atomic_load(&c_notcs), (unsigned long long)fl, (unsigned long long)atomic_load(&c_failed[W_MISSING]), (unsigned long long)atomic_load(&c_failed[W_BADHDR]),
         (unsigned long long)atomic_load(&c_failed[W_SOURCE]) + atomic_load(&c_failed[W_COUNT]), (unsigned long long)atomic_load(&c_failed[W_POOLS]), (unsigned long long)atomic_load(&c_failed[W_SPV]),
@@ -1174,7 +1188,7 @@ void etr_vkn_comp_census(void) {
         (unsigned long long)atomic_load(&c_failed[W_NODEV]), (unsigned long long)atomic_load(&c_fit), (unsigned long long)atomic_load(&c_fit_progs), g_poolfit,
         (unsigned long long)atomic_load(&c_parked), (unsigned long long)atomic_load(&c_unparked), (unsigned long long)atomic_load(&c_pool_moved), (unsigned long long)atomic_load(&c_spv_rw), atomic_load(&c_built_ns) / 1e6,
         (unsigned long long)atomic_load(&c_wait), atomic_load(&c_wait_ns) / 1e6, (unsigned long long)atomic_load(&c_pm_full), g_subgroup, g_dyn_ubo, g_dyn_ssbo,
-        (unsigned long long)atomic_load(&c_mod_drop));
+        g_ps_ubo, g_ps_ssbo, (unsigned long long)atomic_load(&c_lim_over), (unsigned long long)atomic_load(&c_mod_drop));
     {   // [pic29 26.11] the old path's compute chain on our modules: lone-lane > 0 expected on a 64 / 128-lane subgroup (fast29: 0 = raw warp idioms)
         const int cs = etr_vkn_spv_cs_mode ? etr_vkn_spv_cs_mode() : -1;
         const uint64_t lone = atomic_load(&c_cs_rw[0]), w32 = atomic_load(&c_cs_rw[1]), opt = atomic_load(&c_cs_rw[2]);
