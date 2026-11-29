@@ -928,7 +928,16 @@ static void sig_fill(const void *t, const void *v, const void *rg, int kind) {
     const NVNcopyRegion *r = (const NVNcopyRegion *)rg;
     const unsigned level = hv && w.set_levels ? (unsigned)w.base_level : 0;
     unsigned layer = hv && w.set_layers ? (unsigned)w.min_layer : 0, n = hv && w.set_layers && w.nlayers > 0 ? (unsigned)w.nlayers : 1;
-    if (r && r->zoffset >= 0 && r->depth > 0) { layer += (unsigned)r->zoffset; n = (unsigned)r->depth; }   // (tf: a 3D image ignores layers)
+    if (r && r->zoffset >= 0 && r->depth > 0) {
+        if (kind == ETR_TF_WRITE) {   // [3.2 29.11] a 3D texture: only the slices WriteTexels wrote (hle_nvn.c write_texels: z = zoffset + k)
+            pthread_mutex_t *m = fmu_of(t); pthread_mutex_lock(m);
+            etr_tf_tex x;
+            if (!tf_get(t, &x)) { atomic_fetch_add_explicit(&c_tf_unknown, 1, memory_order_relaxed); pthread_mutex_unlock(m); return; }
+            if (x.d.target == NVN_TEXTURE_TARGET_3D) { tf_done(&x, etr_vkn_texfill_z(&x, kind, level, (unsigned)r->zoffset, (unsigned)r->depth)); pthread_mutex_unlock(m); return; }
+            pthread_mutex_unlock(m);
+        }
+        layer += (unsigned)r->zoffset; n = (unsigned)r->depth;   // (tf: a 3D image ignores layers)
+    }
     tf_fill(t, kind, level, layer, n);
 }
 static void w_wtex(const void *t, const void *v, const void *rg, const void *src) { sig_tex(t, SIG_WRITE); if (o_wtex) o_wtex(t, v, rg, src); sig_fill(t, v, rg, ETR_TF_WRITE); }

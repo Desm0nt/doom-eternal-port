@@ -5,7 +5,7 @@
 // address math: xbg_deswizzle_math.h). The "HLE": TextureInitialize keeps tex_t, WriteTexels swizzles into the storage (nvn_swizzle),
 // GetViewOffset = level offset + layer * layer size, as gfx/nvn/hle_nvn.c.
 //   main     block-linear RGBA8 2D, 4 levels, by TexUpload (GetViewOffset mark, filled at the return): GPU route, byte-exact per level;
-//            R8 13x7 2D array, 3 layers x 2 levels, by WriteTexels (view layer 1 + region depth 2): CPU route (13-byte rows), layers 1-2 only;
+//            R8 13x7 2D array, 3 layers x 2 levels, by WriteTexels (view layer 1 + region depth 2): [3.2] GPU route, scratch pitch 16 (13-byte rows), layers 1-2 only;
 //            native BC1 by TexUpload: GPU route, blocks exact; BC3 on a device without BC (RGBA8 image): CPU decode = nvn_bc_decode;
 //            Bink-like LINEAR R8 100x60, stride 128, by TexUpload2: rows exact; the storage rewritten after the signal and before the submit
 //            does NOT reach the image (snapshot), a second call does; 3D RGBA8 level 1 (8 slices) by FlushTexels; a cube by TexFlushOnly
@@ -22,7 +22,14 @@
 //            texture no signal reached (and turns its zero blocks into void extents), the next census reports 0; a geometry skip by site;
 //   verify   DM_VK_NATIVE_TEXFILL=2: every fill read back and compared: equal; a corrupted GPU de-swizzle -> MISMATCH (red);
 //   cpu      DM_VK_NATIVE_TEXFILL_GPU=0: the RGBA8 levels and an ASTC 5x5 29x80 (3 levels) on the CPU route, byte-exact;
-//   off      DM_VK_NATIVE_TEXFILL=0: no fill, GetViewOffset not wrapped, images untouched.
+//   off      DM_VK_NATIVE_TEXFILL=0: no fill, GetViewOffset not wrapped, images untouched;
+//   fill3d   [3.2] DM_VK_NATIVE_FILL_GPU: the f36-r6a form (#35513 3D RGBA16F 256x256x102 written by WriteTexels a slice at a time) scaled to
+//            a 1 MB scratch: 3D RGBA16F 64x64x40 (block 1 x 8 x 16 GOBs: slices 0-15 / 16-31 / 32-39 share blocks), 2 levels, and 3D R8
+//            6x6x20 (6-byte rows): WriteTexels of one slice fills only that slice (the storage rewritten after it does not reach the
+//            other slices; the old rule copied the whole level each signal), each byte = the CPU de-swizzle (nvn_swizzle's inverse);
+//            a whole 1.25 MB level (TexUpload) in parts that fit the scratch (32 + 8 slices); CPU route 0; =2 every 3.2 fill read back:
+//            equal, a corrupted de-swizzle -> MISMATCH (red); =0 the old routes (CPU for the level above the scratch, the whole level
+//            each slice signal) give the same final image.
 // Build + run: dm/host/tests/etr_vkn_test.sh.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -105,6 +112,7 @@ static void hle_wtex(const void *t, const void *v, const void *r, const void *sr
     const tex_t *o = t; const view16 *w = v; const NVNcopyRegion *rg = r; (void)src;
     const unsigned level = w && (w->flags & 1) ? w->base_level : 0, layer0 = w && (w->flags & 2) ? w->min_layer : 0;
     const unsigned z0 = rg ? (unsigned)rg->zoffset : 0, nz = rg && rg->depth > 0 ? (unsigned)rg->depth : 1;
+    if (o->d.target == NVN_TEXTURE_TARGET_3D) return;   // [3.2] run_fill3d writes the 3D storage itself (store_level / store_slice)
     for (unsigned k = 0; k < nz; k++) nvn_swizzle(&o->d, level, layer0 + z0 + k, g_wsrc + k * g_wpitch * 4096, g_wpitch, o->mem);   // (layer k's rows at k * 4096 rows)
 }
 static int g_hle_ftex;
@@ -295,12 +303,12 @@ static void run_main(void) {
     (void)gvo(g_obj[9], vw(0, 0));
     etr_tf_stats s0; etr_vkn_texfill_stats(&s0);
     CHECK(s0.fills[ETR_TF_UPLOAD] == 4 + 2 + 1 + 1 && s0.fills[ETR_TF_WRITE] == 2 && s0.fills[ETR_TF_UPLOAD2] == 1 && s0.fills[ETR_TF_FLUSH] == 1 && s0.fills[ETR_TF_FLUSHONLY] == 6 && s0.fills[ETR_TF_RANGE] == 1);
-    CHECK(s0.gpu == 4 + 2 + 6 + 1 + 1 && s0.cpu == 2 + 1 + 1 && s0.linear == 1 && s0.decoded == 1 && s0.expanded == 1);   // A, C, G, F, I on the GPU; B x2, D, H on the CPU
+    CHECK(s0.gpu == 4 + 2 + 6 + 1 + 1 + 2 && s0.cpu == 1 + 1 && s0.linear == 1 && s0.decoded == 1 && s0.expanded == 1);   // A, C, G, F, I, B x2 ([3.2] 13-byte rows: pitch 16) on the GPU; D, H on the CPU
     CHECK(s0.staging_live > 0);
     // nothing reached the images before the submit
     CHECK(img_zero(g_obj[0], 0, 0));
     submit_now();
-    CHECK(g_desw_runs == 14);
+    CHECK(g_desw_runs == 16);
     for (unsigned l = 0; l < 4; l++) CHECK(lvl_is(&T[0], g_obj[0], l, 0, 1));
     CHECK(lvl_is(&T[1], g_obj[1], 1, 1, 2) && lvl_is(&T[1], g_obj[1], 1, 2, 2)); CHECK(img_zero(g_obj[1], 1, 0) && img_zero(g_obj[1], 0, 1));
     CHECK(lvl_is(&T[2], g_obj[2], 0, 0, 3) && lvl_is(&T[2], g_obj[2], 1, 0, 3));
@@ -589,6 +597,86 @@ static void run_off(void) {
     CHECK(mk_val_errors == 0); CHECK(mk_errors == 0);
 }
 
+// ---- [3.2] 3D slices ----
+// slice z of a 3D level as pattern `salt` written into the storage (the other slices untouched): per 16-byte piece, nvn_bl_offset
+static void store_slice(const tex_t *t, unsigned level, unsigned z, unsigned salt) {
+    uint32_t row, rows, sl; uint8_t *p = lin(t, level, 0, salt, &row, &rows, &sl); uint64_t base; unsigned th, td; uint32_t bpb, r2, rs2, s2;
+    CHECK(nvn_deswizzle_geom(&t->d, level, 0, &r2, &rs2, &s2, &base, &th, &td, &bpb) == 0);
+    for (uint32_t y = 0; y < rows; y++) for (uint32_t x = 0; x < row; x += 16) {
+        const uint32_t k = row - x < 16 ? row - x : 16;
+        memcpy(t->mem + base + nvn_bl_offset(x, y, z, row, rows, th, td), p + ((size_t)z * rows + y) * row + x, k);
+    }
+    free(p);
+}
+// slice z of our image = slice z of pattern salt
+static int slice_is(const tex_t *t, const void *obj, unsigned level, unsigned z, unsigned salt) {
+    uint32_t row, rows, sl; uint8_t *p = lin(t, level, 0, salt, &row, &rows, &sl);
+    vkn_img *im = etr_vkn_tex_img(obj); mk_obj *o = im ? mk_obj_of((uint64_t)(uintptr_t)im->img) : NULL; int ok = 0;
+    if (o) {
+        pthread_mutex_lock(&mk_mu); uint32_t ir, irs, isl; const uint64_t at = mk_img_sub(o, level, 0, &ir, &irs, &isl);
+        const uint64_t n = (uint64_t)row * rows;
+        ok = o->ipx && ir == row && irs == rows && z < isl && at + (z + 1) * n <= o->ipx_n && !memcmp(o->ipx + at + z * n, p + z * n, n);
+        pthread_mutex_unlock(&mk_mu);
+    }
+    if (!ok) printf("  slice %u of level %u (texture #%llu) differs from pattern %u\n", z, level, (unsigned long long)t->serial, salt);
+    free(p); return ok;
+}
+static int slice_zero(const void *obj, unsigned level, unsigned z) {
+    vkn_img *im = etr_vkn_tex_img(obj); mk_obj *o = im ? mk_obj_of((uint64_t)(uintptr_t)im->img) : NULL; if (!o) return 0;
+    pthread_mutex_lock(&mk_mu); uint32_t r, rs, sl; const uint64_t at = mk_img_sub(o, level, 0, &r, &rs, &sl), n = (uint64_t)r * rs; int zz = 1;
+    for (uint64_t i = 0; o->ipx && i < n; i++) if (o->ipx[at + z * n + i]) { zz = 0; break; }
+    pthread_mutex_unlock(&mk_mu); return zz;
+}
+static void wslice(const void *obj, unsigned level, unsigned z, uint32_t w, uint32_t h) { wtex(obj, vw((int)level, -1), (NVNcopyRegion){0, 0, (int)z, (int)w, (int)h, 1}); }
+static int g_fill3d_mode;   // DM_VK_NATIVE_FILL_GPU of this child
+static void run_fill3d(void) {
+    const int mode = g_fill3d_mode;
+    char m[4]; snprintf(m, sizeof m, "%d", mode); setenv("DM_VK_NATIVE_FILL_GPU", m, 1); setenv("DM_VK_NATIVE_TEXFILL_SCRATCH_MB", "1", 1);
+    setup();
+    // V: 3D RGBA16F 64x64x40, 2 levels (level 0 = 1.25 MB: above the 1 MB scratch); S: 3D R8 6x6x20, 1 level (6-byte rows)
+    T[0] = mk_tex(NVN_TEXTURE_TARGET_3D, NVN_FORMAT_RGBA16F, 64, 64, 40, 2, 0, 0, 30); tinit(g_obj[0], &T[0]);
+    T[1] = mk_tex(NVN_TEXTURE_TARGET_3D, NVN_FORMAT_R8, 6, 6, 20, 1, 0, 0, 31); tinit(g_obj[1], &T[1]);
+    { vkn_img *im = etr_vkn_tex_img(g_obj[0]); CHECK(im && im->d.type == VK_IMAGE_TYPE_3D && im->d.format == VK_FORMAT_R16G16B16A16_SFLOAT && im->d.d == 40); }
+    { unsigned th, td; nvn_tex_level_tiles(&T[0].d, 0, &th, &td); CHECK(th == 3 && td == 4); }   // (the shape of the test: 64-row blocks 16 slices deep)
+    // 1. slice 3 written (pattern 1) and signalled; then the WHOLE storage rewritten (pattern 2) and only slice 4 signalled
+    store_slice(&T[0], 0, 3, 1); wslice(g_obj[0], 0, 3, 64, 64);
+    store_level(&T[0], 0, 0, 2); wslice(g_obj[0], 0, 4, 64, 64);
+    for (unsigned z = 0; z < 6; z++) store_slice(&T[1], 0, z, 3);
+    for (unsigned z = 0; z < 6; z++) wslice(g_obj[1], 0, z, 6, 6);
+    submit_now();
+    if (mode) {   // only the named slices
+        CHECK(slice_is(&T[0], g_obj[0], 0, 3, 1)); CHECK(slice_is(&T[0], g_obj[0], 0, 4, 2)); CHECK(slice_zero(g_obj[0], 0, 2) && slice_zero(g_obj[0], 0, 5) && slice_zero(g_obj[0], 0, 39));
+        for (unsigned z = 0; z < 6; z++) CHECK(slice_is(&T[1], g_obj[1], 0, z, 3));
+        CHECK(slice_zero(g_obj[1], 0, 6));
+    } else { for (unsigned z = 0; z < 40; z++) CHECK(slice_is(&T[0], g_obj[0], 0, z, 2)); }   // (=0: the whole level on each signal: the last storage)
+    // 2. every slice rewritten (pattern 4) and signalled a slice at a time, as the engine does: the image = the storage, slice by slice
+    store_level(&T[0], 0, 0, 4); for (unsigned z = 0; z < 40; z++) wslice(g_obj[0], 0, z, 64, 64);
+    store_level(&T[0], 1, 0, 5); for (unsigned z = 0; z < 20; z++) wslice(g_obj[0], 1, z, 32, 32);
+    store_level(&T[1], 0, 0, 6); for (unsigned z = 0; z < 20; z++) wslice(g_obj[1], 0, z, 6, 6);
+    submit_now();
+    CHECK(lvl_is(&T[0], g_obj[0], 0, 0, 4)); CHECK(lvl_is(&T[0], g_obj[0], 1, 0, 5)); CHECK(lvl_is(&T[1], g_obj[1], 0, 0, 6));
+    // 3. the whole 1.25 MB level by TexUpload (the mark names level 0 of a 3D texture: the whole level)
+    upload(g_obj[0], 0, 0, 7); submit_now(); CHECK(lvl_is(&T[0], g_obj[0], 0, 0, 7));
+    etr_tf_stats s; etr_vkn_texfill_stats(&s); uint64_t f[8]; etr_vkn_texfill_fg_stats(f);
+    fprintf(stderr, "fill3d mode %d: gpu %llu cpu %llu (%.2f MB) parts %llu slices %llu padded %llu named %llu desw %d\n", mode, (unsigned long long)s.gpu, (unsigned long long)s.cpu,
+            s.cpu_bytes / 1048576.0, (unsigned long long)f[0], (unsigned long long)f[1], (unsigned long long)f[3], (unsigned long long)f[6], g_desw_runs);
+    if (mode) {
+        CHECK(s.cpu == 0 && f[7] == 0);
+        // 1: 2 + 6 parts (one slice each); 2: 40 + 20 + 20; 3: 32 + 8 slices in 2 parts
+        CHECK(f[0] == 2 + 6 + 40 + 20 + 20 + 2); CHECK(f[1] == 2 + 6 + 40 + 20 + 20 + 40); CHECK(f[6] == 2 + 6 + 40 + 20 + 20);
+        CHECK(s.fills[ETR_TF_WRITE] == 2 + 6 + 40 + 20 + 20);
+    } else {
+        CHECK(f[0] == 0 && f[1] == 0); CHECK(s.cpu >= 2 + 40 + 1); CHECK(s.cpu_bytes >= 43ull * 64 * 64 * 40 * 8);   // (the 1.25 MB level whole on every signal, on the CPU)
+    }
+    if (mode == 2) {   // =2: everything read back; then one corrupted de-swizzle
+        CHECK(f[4] == f[0] && f[5] == 0);
+        g_desw_corrupt = 1; wslice(g_obj[0], 0, 9, 64, 64); submit_now(); etr_vkn_texfill_fg_stats(f); CHECK(f[5] == 1);
+    }
+    etr_vkn_tex_census();
+    CHECK(mk_val_errors == 0); CHECK(mk_errors == 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+
 static int child(void (*fn)(void), char *buf, size_t n) {
     int p[2]; if (pipe(p)) return -1;
     const pid_t pid = fork();
@@ -647,6 +735,13 @@ int main(void) {
     CHECK(run(run_cpu, "run_cpu", out, sizeof out) == 0); HAS("GPU de-swizzle off (DM_VK_NATIVE_TEXFILL_GPU)");
     CHECK(run(run_off, "run_off", out, sizeof out) == 0); HAS("DM_VK_NATIVE_TEXFILL=0 (off: the images stay empty, as fast26)");
     CHECK(strstr(out, "[vkn] texfill: subresources") == NULL);
+    for (g_fill3d_mode = 0; g_fill3d_mode <= 2; g_fill3d_mode++) {   // [3.2]
+        CHECK(run(run_fill3d, "run_fill3d", out, sizeof out) == 0);
+        HAS("[vkn] fill-gpu (3.2): DM_VK_NATIVE_FILL_GPU="); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+        if (g_fill3d_mode) { HAS("CPU route 0 (0.0 MB) by reason: none"); CHECK(strstr(out, "fill-gpu (3.2): CPU route: texture") == NULL); }
+        else HAS("[vkn] fill-gpu (3.2): CPU route: texture #30 format 0x29 64x64x40 (target 2, 2 levels), level 0 layer 0: 64x64x40, 1.25 MB (level above the scratch)");
+        if (g_fill3d_mode == 2) { HAS("[vkn] fill-gpu (3.2) verify: read back 91, equal 90, MISMATCH 1"); HAS(RED "[vkn] fill-gpu (3.2) verify: MISMATCH texture #30 (format 0x29, 64x64x1, level 0 layer 9, GPU route)"); }
+    }
     if (g_fails) { printf("etr_vkn_texfill_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
     printf("etr_vkn_texfill_test: %d checks passed\n", g_checks);
     return 0;
