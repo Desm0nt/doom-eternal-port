@@ -55,5 +55,9 @@ void etr_vkn_texsig_fault_tap(const void *addr, const void *uc);   // the nvn_di
 int etr_vkn_tex_bufwrite(VkCommandBuffer cb, int ctx, uint64_t a, uint64_t n, int is_copy, uint32_t value);
 int etr_vkn_tex_bufwrite_level(void);
 void etr_vkn_tex_bufwrite_set(int on);
+// [3.3 29.11] DM_VK_NATIVE_FLUSHRANGE as read at install (1 default: TexFlushOnly fills the written range - a physical pointer through our
+// page map -, never-written zero-storage textures apart from the census fallback, fill marks merged / collapsed; 0 as before; 2 check)
+int etr_vkn_tex_flushrange_level(void);
+void etr_vkn_tex_flushrange_set(int v);
 void etr_vkn_tex_bufwrite_stats(uint64_t out[8]);
 #endif

@@ -974,6 +974,32 @@ int vkn_vpool_resolve(const vkn_vpool *v, uint64_t voff, uint64_t n, vkn_pool **
     if (*contig == n) TCA(TC_VR_ONE, 1); else TCA(TC_VR_SPLIT, 1);
     return 1;
 }
+// [3.3 29.11] see vkn_pool.h: page by page (each page's own pool and place: no arena join - the CPU addresses of two neighbouring slices are
+// not neighbours), the bytes of [voff, voff+n) whose physical bytes lie in [pcpu, pcpu+pn)
+int vkn_vpool_phys_span(const vkn_vpool *v, uint64_t voff, uint64_t n, const uint8_t *pcpu, uint64_t pn, uint64_t *lo, uint64_t *hi) {
+    if (!v || !n || voff >= v->size || n > v->size - voff) return -1;
+    const uint64_t wlo = (uint64_t)(uintptr_t)pcpu, whi = wlo + pn, end = voff + n;
+    uint64_t a = ~0ull, b = 0, lslot = 0; const vkn_pool *lp = NULL; int hit = 0;
+    for (uint64_t pg = voff >> 12; (pg << 12) < end; pg++) {
+        const uint64_t e = entry_at(v, pg);
+        if (!e) continue;
+        if (!lp || (e >> 32) != lslot) { lslot = e >> 32; lp = vkn_pool_by_slot((uint32_t)lslot); }
+        if (!lp || !lp->cpu) continue;   // (its pool died: unmapped)
+        const uint64_t pc = (uint64_t)(uintptr_t)lp->cpu + ((e & 0xffffffffull) << 12);   // the physical page's CPU address
+        const uint64_t x = pc > wlo ? pc : wlo, y = pc + 4096 < whi ? pc + 4096 : whi;   // written bytes on this page
+        if (x >= y) continue;
+        uint64_t vx = (pg << 12) + (x - pc), vy = (pg << 12) + (y - pc);
+        if (vx < voff) vx = voff;
+        if (vy > end) vy = end;
+        if (vx >= vy) continue;
+        if (vx < a) a = vx;
+        if (vy > b) b = vy;
+        hit++;
+    }
+    if (!hit) return 0;
+    *lo = a; *hi = b;
+    return hit;
+}
 // [3.14 26.11] The whole run around voff that maps onto ONE physical piece: [*lo, *hi) of the virtual pool (page aligned, at most `back` bytes
 // before voff's page and `fwd` after it), voff's place in phys (*poff); *hi_exact = 1 when the run truly ends at *hi (the next page maps elsewhere
 // or the pool ends), 0 when the walk stopped at `fwd`. 1 = mapped, 0 = unmapped / its pool died, -1 = bounds. Counted apart (runs).

@@ -158,6 +158,10 @@ int vkn_vpool_map(vkn_vpool *v, uint64_t voff, const vkn_pool *phys, uint64_t po
 // The piece at voff (n >= 1, voff + n within the pool): 1 = mapped, *phys / *poff = where voff lies, *contig = bytes from voff that are
 // one piece of that pool (<= n); 0 = unmapped (or its pool died: counted as stale), *contig = bytes from voff unmapped; -1 = bounds.
 int vkn_vpool_resolve(const vkn_vpool *v, uint64_t voff, uint64_t n, vkn_pool **phys, uint64_t *poff, uint64_t *contig);
+// [3.3 29.11] The writer wrote PHYSICAL bytes [pcpu, pcpu+pn) (CPU addresses of physical pools); which bytes of the virtual range
+// [voff, voff+n) show them: [*lo, *hi) (virtual offsets, byte exact at both ends; the span of every hit, so a range mapped out of order is
+// covered whole). Returns the pages hit (> 0), 0 = none of the written bytes is mapped there, -1 = bounds. Lock-free (as vkn_vpool_resolve).
+int vkn_vpool_phys_span(const vkn_vpool *v, uint64_t voff, uint64_t n, const uint8_t *pcpu, uint64_t pn, uint64_t *lo, uint64_t *hi);
 // [3.14 26.11] The run of pages around voff that maps onto one physical piece - one buffer, the arena join of vkn_vpool_resolve included - (a lookup cache entry): [*lo, *hi) of the pool, at most `back`
 // bytes before voff's page and `fwd` after it; *poff = where voff lies in *phys; *hi_exact = the run really ends at *hi. 1 = mapped, 0 =
 // unmapped (or its pool died), -1 = bounds.
