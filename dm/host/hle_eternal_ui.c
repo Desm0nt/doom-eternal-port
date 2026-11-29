@@ -202,13 +202,36 @@ static void drs_target(void) {
 // +0x3313640, +0x3332688) read the value as a plain int, none of them looks at the operation mode; no data relocation names it; no .cfg of
 // the RomFS and no +set of hle_args.c set it - so its value comes from a config the game executes (the saved one or a packed one) or stays 0.
 long long dm_anchor_get(int kind, int n);
+int dm_etr_forward(void);   // hle_args.c [5.3 30.11] DM_ETR_FORWARD
+#define ETR_UI_RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"   // the log viewer's red mark (as hle_etr_vkn*.c RED)
+// [5.3 30.11] Why "r_deferred 0" typed on a loaded level breaks the picture (s50-12; RE update main): the pass setup reads r_deferred every
+// frame (+0x3281920: the view's "deferred" byte; +0x3313640: the composite / light passes), but the material programs are picked once per
+// entity: main+0x3331e4c builds an entity's draw records (an array of 0x1f0-byte records at entity+0x1b8, the program of each pass at
+// record+0x20+8*pass) and ORs the rpf_deferred flag (the mask at main+0x767daf0 +0x78) into the program request only while r_deferred is
+// set (+0x3332688), then main+0x322f714 returns that variant; the records are rebuilt only for entities in the "changed" list
+// (main+0x3334efc over main+0x78be8f8, clearing entity+0x1d0). So after the switch the forward pass (one target + one) still runs the
+// G-buffer programs (665dc837 ... with five outputs): their albedo / normal outputs land in the lit colour. Not our driver: the game never
+// asks for another program (the "draw programs: set" count did not move). DM_ETR_FORWARD=1 sets it before any level loads and holds it.
 static void render_cvars_watch(void) {
     if (!cv(CV_R_DEFERRED)) return;   // not constructed yet
+    if (dm_etr_forward()) {   // [5.3 30.11] DM_ETR_FORWARD=1: r_deferred stays 0 (whatever sets it to 1 at the start)
+        const int rd = cv_i(CV_R_DEFERRED, 0);
+        if (rd != 0) {
+            const long long loads = dm_anchor_get(1, 0);
+            cv_set(CV_R_DEFERRED, 0.f);
+            static unsigned nf;
+            if (nf++ < 40) LOG("%s[cvars] DM_ETR_FORWARD=1: r_deferred %d -> 0 (level loads so far %lld%s)", loads > 0 ? ETR_UI_RED : "", rd, loads,
+                               loads > 0 ? ": on a loaded level its entities keep the programs they were built with until the next level load" : loads < 0 ? ", anchors off" : ": before any level, as wanted");
+        }
+    }
     static int last[6] = {-9, -9, -9, -9, -9, -9}; static float last_f = -9; static long long last_load = -1; static unsigned n;
     const int v[6] = {cv_i(CV_R_DEFERRED, -1), cv_i(CV_R_CTB, -1), cv_i(CV_R_CTBR, -1), cv_i(CV_R_SKIPDECALS, -1), dm_opmode(), cv_i(CV_RS_ENABLE, -1)};
     const float f = cv_f(CV_RS_FORCE, -1); const long long ld = dm_anchor_get(1, 0);   // (kind 1 = the "load" anchor: how many so far)
     const int changed = memcmp(v, last, sizeof v) || f != last_f, load = ld != last_load && last_load >= 0;
     if (!changed && !load) { last_load = ld; return; }
+    if (changed && last[0] != -9 && v[0] != last[0] && ld > 0 && n < 200)   // [5.3 30.11] (the block above has the why)
+        LOG(ETR_UI_RED "[cvars] r_deferred %d -> %d on a loaded level: the pass setup follows at once, the entities keep their programs until the next "
+            "level load (G-buffer programs in the forward pass = the s50-12 picture; the \"fsout [5.3]\" line counts them); set it before the level (DM_ETR_FORWARD=1 / +set)", last[0], v[0]);
     if (n++ < 200) LOG("[cvars] %s: r_deferred %d, r_combinedTileBinning %d, r_combinedTileBinningResolve %d, r_skipDecals %d; mode %s, rs_enable %d, rs_forceResolution %.2f",
                        load && !changed ? "level load" : last[0] == -9 ? "first read" : "changed", v[0], v[1], v[2], v[3], v[4] ? "docked" : "handheld", v[5], f);
     memcpy(last, v, sizeof v); last_f = f; last_load = ld;

@@ -46,6 +46,18 @@ void dm_eternal_res_policy(float *forced, int *drs_on) {
     }
     *forced = f; *drs_on = d;
 }
+// [5.3 30.11] DM_ETR_FORWARD=1: the game's own forward path (r_deferred 0: the light inside the material programs, one colour target
+// + one, no G-buffer and no full-screen light pass) from the start; 0 (the default until the owner accepts the side-by-side frames) = as
+// before (the game ends up with r_deferred 1). It must be set before a level builds its entities: the game picks each entity's programs
+// when it builds the entity's draw records (main+0x3331e4c, the flag at +0x3332688) and keeps them, while the pass setup reads r_deferred
+// every frame (+0x3281920, +0x3313640) - "r_deferred 0" on a loaded level gave G-buffer programs in the forward pass (s50-12: white,
+// bleached walls, black edges). Here: "+set r_deferred 0" on the command line; hle_eternal_ui.c holds the value at 0 every frame (whatever
+// sets it to 1 at the start: no .cfg of the RomFS, no code but the constructor names it) and logs it.
+int dm_etr_forward(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DM_ETR_FORWARD"); v = e && *e == '1'; }
+    return v;
+}
 #endif
 static void build(void) {
     if (g_argc >= 0) return;
@@ -160,6 +172,7 @@ static void build(void) {
     { float forced; int drs_on; dm_eternal_res_policy(&forced, &drs_on);
       if (forced > 0) { static char rv[16]; snprintf(rv, sizeof rv, "%.3f", forced); add("+set"); add("rs_forceResolution"); add(rv); }
       if (!drs_on) { add("+set"); add("rs_enable"); add("0"); } }   // also with a fixed scale: the game keeps rs_enable in its saved config
+    if (dm_etr_forward()) { add("+set"); add("r_deferred"); add("0"); }   // [5.3 30.11] DM_ETR_FORWARD=1 (above)
 #endif
     const char *extra = getenv("DM_DOOM_ARGS");
     if (extra && *extra) {
