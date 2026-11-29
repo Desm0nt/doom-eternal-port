@@ -44,7 +44,12 @@ import java.util.function.BooleanSupplier;
 // invalidate() of the whole view = the UI thread recording the pad again and HWUI's RenderThread drawing the window on the GPU; D3PadView the same).
 // Now the pad never redraws for the counter:
 //   - the numbers are read on this class's own thread ("dm-fps", background priority), twice a second, as before: {fps, mean / max frame ms,
-//     GPU ms} of the last 0.5 s (the port's nativeFrameStats, atomic loads in hle_nvn.c dm_frame_stats; same text as the old counter);
+//     GPU ms, CPU ms, CPU kind} of the last 0.5 s (the port's nativeFrameStats, atomic loads in hle_nvn.c dm_frame_stats_n);
+//   - [fps 29.11] (KB FE-FPS3, owner 29.11: the long line took half the screen) one compact line for every port, line():
+//       "35  28.8/34  C22 G28" = fps, frame ms mean / worst, CPU ms a frame, GPU ms a frame (whole ms; under 10 one decimal: "C7.4");
+//     a number the port does not know is not printed (old ports fill only the first 4: no C); "C<=" (shown with the less-or-equal sign) = the
+//     port can only time frame start -> submit with its waits in (an upper bound); the letter of what sets the frame (the larger of C / G
+//     when it is at least 90 % of the mean frame) is drawn in amber - the same single drawText pass split in up to three runs, no new view;
 //   - a pad drawn on its own PadSurface (DOOM 2016, DOOM Eternal: the window must not draw while the game runs, KB APP-01 - an HWUI frame of the
 //     window was the ANR this surface fixed, the counter tick was the pending message) gets a small SurfaceView of the counter's size, drawn by
 //     the same thread with a CPU canvas (no HWUI, no UI-thread frame); a pad drawn on the window (D3PadView, TL2 / DOS2 / NieR without the
@@ -70,13 +75,17 @@ import java.util.function.BooleanSupplier;
 // log can be matched with throttling. A long press on the counter (a still finger on a free spot of the pad, not on a control: the pad hands
 // those touches over, pressDown / pressMove / pressUp) opens a short explanation with the readings (Ui.t: ru / en / zh).
 final class FpsOverlay {
-    interface Stats { void read(float[] out); }        // {fps, mean ms, max ms, GPU ms (< 0 unknown)} of the last 0.5 s; fps <= 0 = no frames yet
+    // {fps, mean ms, max ms, GPU ms (< 0 unknown), CPU ms (< 0 unknown), CPU kind (0 = the waits for GPU / present / pacing taken out, 1 = frame
+    // start -> submit with them in)} of the last 0.5 s; fps <= 0 = no frames yet. A port filling only the first 4 (its old jni) keeps working: the rest
+    // reads unknown.
+    interface Stats { void read(float[] out); }
+    static final int N = 6;
     interface Legacy { void stats(float[] s); }        // UI thread: the pad draws the counter itself (DM_FPS_VIEW=0 / no FrameLayout); null = stop
     static final String PREF_DOT = "fps_dot";
     static final int GREY = -1, GREEN = 0, YELLOW = 1, RED = 2;
     private static final int[] DOT = {0xFF4CAF50, 0xFFFFC107, 0xFFF44336};
     private static final int DOT_GREY = 0xFF9E9E9E;
-    private static final String FMT = "%.0f fps  %.1f ms (max %.0f)%s";   // the old counter's text, unchanged
+    private static final int AMBER = 0xFFFFC107;   // [fps 29.11] the letter of what sets the frame
     private static final long TICK_MS = 500;
 
     private final View pad; private final Context ctx; private final Stats stats; private final Legacy legacy; private final BooleanSupplier onSurface;
@@ -87,12 +96,12 @@ final class FpsOverlay {
     private volatile View host;        // Small or Surf in the pad's parent, null = none (set on the UI thread, read by the tick thread)
     private HandlerThread thread; private volatile Handler h;
     // the picture (written by the tick thread under `this`, painted by it (Surf) or by the UI thread (Small))
-    private String text; private int level = GREY; private boolean dot; private float pillRight;
+    private String text; private int level = GREY; private boolean dot; private float pillRight; private int hlA = -1, hlB = -1;   // hl: the amber run
     private volatile float left;       // x where the line starts: clear of the rounded screen corner and the cutout (UI thread, from the insets)
-    private final Paint tp = new Paint(Paint.ANTI_ALIAS_FLAG), bg = new Paint(Paint.ANTI_ALIAS_FLAG), dp_ = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint tp = new Paint(Paint.ANTI_ALIAS_FLAG), bg = new Paint(Paint.ANTI_ALIAS_FLAG), dp_ = new Paint(Paint.ANTI_ALIAS_FLAG), tpHl;
     private Paint tpTick, tpUi;   // copies of tp for measuring: one per thread (a Paint is not meant to be shared between threads)
     private final float padT, baseline, height, dotR, dotCy, gap, padR;
-    private final float[] f = new float[4];
+    private final float[] f = new float[N];
 
     FpsOverlay(View pad, Stats stats, Legacy legacy, BooleanSupplier onSurface) {
         this.pad = pad; ctx = pad.getContext(); this.stats = stats; this.legacy = legacy; this.onSurface = onSurface;
@@ -104,7 +113,7 @@ final class FpsOverlay {
         padT = 3 * dp; baseline = padT - fm.ascent; height = (float) Math.ceil(baseline + fm.descent + 4 * dp);
         Rect r = new Rect(); tp.getTextBounds("8", 0, 1, r);
         dotR = 4 * dp; dotCy = baseline + r.top / 2f; gap = 7 * dp; padR = 9 * dp;
-        left = 18 * dp; tpTick = new Paint(tp); tpUi = new Paint(tp);
+        left = 18 * dp; tpTick = new Paint(tp); tpUi = new Paint(tp); tpHl = new Paint(tp); tpHl.setColor(AMBER);
         power = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
     }
 
@@ -141,10 +150,30 @@ final class FpsOverlay {
         if (v != null && v.getParent() instanceof ViewGroup) ((ViewGroup) v.getParent()).removeView(v);
         synchronized (this) { text = null; }
     }
-    private int width() {   // the widest line: four-digit max, three-digit mean, GPU (tabular digits: every digit is as wide as an 8)
-        float w = tpUi.measureText(String.format(Locale.ROOT, FMT, 888f, 888.8f, 8888f, "  GPU 888.8"));
+    private int width() {   // the widest line: four-digit max, three-digit mean, CPU (upper bound) and GPU (tabular digits: every digit is as wide as an 8)
+        float w = tpUi.measureText(line(new float[] {888f, 888.8f, 8888f, 888f, 888f, 1f}, null));
         return (int) Math.ceil(left + 2 * dotR + gap + w + padR);
     }
+    // [fps 29.11] the counter's text (also the pads' own drawFps): "fps  mean/max  C<cpu> G<gpu>", null = no frames yet. hl (2 ints, may be null):
+    // the start / end of the run to draw in amber (the bound one: the larger of C / G when >= 90 % of the mean frame), -1 = none.
+    static String line(float[] f, int[] hl) {
+        if (hl != null) { hl[0] = -1; hl[1] = -1; }
+        if (f == null || f.length < 3 || !(f[0] > 0)) return null;
+        StringBuilder b = new StringBuilder(32);
+        b.append(String.format(Locale.ROOT, "%.0f  %.1f/%.0f", f[0], f[1], f[2]));
+        float g = f.length > 3 ? f[3] : -1, c = f.length > 4 ? f[4] : -1; boolean le = f.length > 5 && f[5] == 1f;
+        boolean hasC = c >= 0 && c < 100000, hasG = g >= 0 && g < 100000;
+        int bound = 0;   // 1 = C, 2 = G
+        if (f[1] > 0) {
+            float m = Math.max(hasC ? c : -1, hasG ? g : -1);
+            if (m >= 0.9f * f[1]) bound = hasG && g >= (hasC ? c : -1) ? 2 : 1;
+        }
+        if (hasC || hasG) b.append(' ');
+        if (hasC) { int a = b.length() + 1; b.append(' ').append(le ? "C≤" : "C").append(ms(c)); if (bound == 1 && hl != null) { hl[0] = a; hl[1] = b.length(); } }
+        if (hasG) { int a = b.length() + 1; b.append(' ').append('G').append(ms(g)); if (bound == 2 && hl != null) { hl[0] = a; hl[1] = b.length(); } }
+        return b.toString();
+    }
+    private static String ms(float v) { return v < 9.95f ? String.format(Locale.ROOT, "%.1f", v) : String.format(Locale.ROOT, "%.0f", v); }
     // the insets of the window: the top-left rounded corner (Android 12+) and the cutout, as the pads' old drawFps (FE-FPS, diablo3-port #1)
     private void geometry(View v) {
         WindowInsets in = v.getRootWindowInsets();
@@ -189,6 +218,7 @@ final class FpsOverlay {
     private void tickNow() {
         Handler hh = h; if (!running || hh == null) return;
         hh.removeCallbacks(tick);
+        f[3] = -1; f[4] = -1; f[5] = 0;   // [fps 29.11] (a port that fills only 4: CPU unknown)
         try { stats.read(f); } catch (Throwable e) { f[0] = 0; }   // the library not loaded yet / no such native
         if (envOld < 0 && f[0] > 0) {
             String v = null; try { v = android.system.Os.getenv("DM_FPS_VIEW"); } catch (Throwable e) { /* none */ }
@@ -203,11 +233,12 @@ final class FpsOverlay {
             boolean wantDot = dotOn;
             if (wantDot && ticks % 4 == 0) readSlow();
             int lv = wantDot ? levelNow() : GREY;
-            String t = f[0] > 0 ? String.format(Locale.ROOT, FMT, f[0], f[1], f[2], f[3] >= 0 ? String.format(Locale.ROOT, "  GPU %.1f", f[3]) : "") : null;
+            int[] hl = new int[2];
+            String t = line(f, hl);
             boolean changed;
             synchronized (this) {
-                changed = !java.util.Objects.equals(t, text) || lv != level || wantDot != dot;
-                text = t; level = lv; dot = wantDot;
+                changed = !java.util.Objects.equals(t, text) || lv != level || wantDot != dot || hl[0] != hlA;
+                text = t; level = lv; dot = wantDot; hlA = hl[0]; hlB = hl[1];
                 pillRight = t == null ? 0 : left + (wantDot ? 2 * dotR + gap : 0) + tpTick.measureText(t) + padR;
             }
             if (wantDot) note(lv);
@@ -224,14 +255,18 @@ final class FpsOverlay {
     }
     // the picture: a dark pill flush with the top-left screen corner (only its bottom-right corner rounded), the dot, the numbers
     private void paint(Canvas c) {
-        String t; int lv; boolean d; float right;
-        synchronized (this) { t = text; lv = level; d = dot; right = pillRight; }
+        String t; int lv; boolean d; float right; int ha, hb;
+        synchronized (this) { t = text; lv = level; d = dot; right = pillRight; ha = hlA; hb = hlB; }
         if (t == null) return;
         float r = 8 * dp, l = left;
         c.drawRoundRect(-r, -r, right, height, r, r, bg);
         float x = l;
         if (d) { dp_.setColor(lv < 0 ? DOT_GREY : DOT[lv]); c.drawCircle(x + dotR, dotCy, dotR, dp_); x += 2 * dotR + gap; }
-        c.drawText(t, x, baseline, tp);
+        if (ha < 0 || hb > t.length() || ha >= hb) { c.drawText(t, x, baseline, tp); return; }
+        // [fps 29.11] the bound letter's run in amber: three runs of the same line (one Paint each, no other drawing)
+        c.drawText(t, 0, ha, x, baseline, tp); x += tp.measureText(t, 0, ha);
+        c.drawText(t, ha, hb, x, baseline, tpHl); x += tpHl.measureText(t, ha, hb);
+        if (hb < t.length()) c.drawText(t, hb, t.length(), x, baseline, tp);
     }
 
     // ---- the throttle dot's readings (the listener: UI thread with the thread's start / stop; the rest: tick thread)
@@ -302,6 +337,9 @@ final class FpsOverlay {
         if (k < 0 || Math.hypot(e.getX(k) - pressX, e.getY(k) - pressY) > ViewConfiguration.get(ctx).getScaledTouchSlop()) pressCancel();
     }
     void pressUp(int id, boolean all) { if (pressId >= 0 && (all || id == pressId)) pressCancel(); }
+    // the counter with its dot is under (x, y) in the pad's coordinates: a pad whose free taps go to the game (DOS2 UI mode touch: the game's
+    // mouse) gives such a finger to the counter alone, so the long press opens the explanation and the game gets no click / right click
+    boolean hits(float x, float y) { return inPill(x, y); }
     private void pressCancel() { pressId = -1; ui.removeCallbacks(longPress); }
     private boolean inPill(float x, float y) {
         View v = host; if (v == null || !shown) return false;
@@ -329,6 +367,8 @@ final class FpsOverlay {
             Ui.t(ctx, HEAT[th][0], HEAT[th][1])));
         if (!Float.isNaN(hr)) s.append("\n").append(String.format(Locale.ROOT, Ui.t(ctx, "Тепловой запас: %.2f (с 1.00 телефон сильно режет частоты)", "Thermal headroom: %.2f (from 1.00 the phone throttles hard)"), hr));
         if (ck > 0 && pk > 0) s.append("\n").append(String.format(Locale.ROOT, Ui.t(ctx, "Предел частоты процессора: %.1f из %.1f ГГц (самого высокого за эту игру)", "CPU clock limit: %.1f of %.1f GHz (the highest this session)"), ck / 1e6, pk / 1e6));
+        s.append("\n\n").append(Ui.t(ctx, "Числа: кадров в секунду, время кадра среднее/худшее (мс), C — работа процессора на кадр, G — работа видеокарты на кадр (мс). Жёлтым — то, во что упирается кадр.",
+            "Numbers: frames a second, frame time average/worst (ms), C = the processor's work a frame, G = the graphics chip's work a frame (ms). In yellow: what limits the frame."));
         s.append("\n\n").append(Ui.t(ctx, "Зелёная — полная скорость, жёлтая — телефон греется, красная — горячий. Остыть помогают: снять чехол, играть без зарядки, снизить настройки в ⚙.",
             "Green: full speed. Yellow: the phone is warming up. Red: it is hot. To cool it down: take off the case, play unplugged, lower the settings in ⚙."));
         s.append("\n").append(Ui.t(ctx, "Точку можно убрать в ⚙.", "The dot can be turned off in ⚙."));

@@ -61,6 +61,9 @@ int etr_vkn_pass_log_level(void);
 int etr_vkn_frame_install(const void *main_base, uint64_t main_size);
 int etr_vkn_pass_install(void);
 void etr_vkn_frame_census(void);   // the 10 s census thread (a line when frames ran)
+// [fps 29.11] the newest finished frame's CPU time (ms: MAIN's begin -> its last QueueFlush minus the frame threads' GPU waits; -1 = none):
+// the on-screen counter (hle_etr_vkn_pace.c). Returns the frames finished so far (0 = none).
+uint64_t etr_vkn_frame_cpu_last(double *ms);
 void etr_vkn_pass_census(void);
 void etr_vkn_pass_frame_end(uint64_t frame);   // at every present: the cross-context counts, the PASSLOG=k frame dump
 // The recorder of context i (0..12) even when it is not recording (NULL before install): the frame census of _pass.c.

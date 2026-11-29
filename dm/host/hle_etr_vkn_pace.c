@@ -51,6 +51,9 @@ extern int dm_vk_presented_pair(uint64_t n, double *a, double *b) __attribute__(
 extern void dm_vk_presented_counts(uint64_t *count, uint64_t *disp) __attribute__((weak));
 extern uint64_t dm_present_late_count(void) __attribute__((weak));
 extern uint64_t vkn_mprof_gpu_last(double *ms) __attribute__((weak));
+// [fps 29.11] the counter's CPU column: the frame's CPU time (hle_etr_vkn_frame.c) into the 0.5 s window (hle_nvn.c); weak: host tests
+extern uint64_t etr_vkn_frame_cpu_last(double *ms) __attribute__((weak));
+extern void dm_frame_cpu_feed(double ms, int kind) __attribute__((weak));
 
 static int g_level = 0, g_inst, g_have;   // [owner 26.11] default 0: uncapped
 static uint64_t g_max_ns = 250000000ull;
@@ -58,6 +61,7 @@ static etr_vkn_pace_ops g_test;   // host tests
 static _Atomic uint64_t c_acq, c_sleeps, c_sleep_ns, c_clamps, c_pres, c_paced, c_miss, c_resync, c_feeds, c_iv_disp, c_iv_cpu, c_iv_none, c_gpu, g_period;
 static uint64_t g_census_t;   // the last census (monotonic ns)
 static uint64_t g_gpu_n;   // the profiler's completed frames already fed (the presenting thread)
+static uint64_t g_cpu_n;   // [fps 29.11] the same for the frame's CPU time
 
 static uint64_t r_now(void) { return g_test.now ? g_test.now() : dm_nvn_pace_now ? dm_nvn_pace_now() : 0; }
 static uint64_t r_wait(win_t *o, uint64_t at, uint64_t now) { return g_test.wait ? g_test.wait(o, at, now) : dm_nvn_pace_acquire ? dm_nvn_pace_acquire((NVNwindow *)o, at, now) : 0; }
@@ -131,6 +135,10 @@ void etr_vkn_pace_feed(win_t *o, uint64_t slot, int shown) {
     }
     double g = -1.0;
     if (vkn_mprof_gpu_last) { const uint64_t gn = vkn_mprof_gpu_last(&g); if (!gn || gn == g_gpu_n) g = -1.0; else { g_gpu_n = gn; atomic_fetch_add_explicit(&c_gpu, 1, RLX); } }
+    if (etr_vkn_frame_cpu_last && dm_frame_cpu_feed) {   // [fps 29.11] (kind 0: the waits of the frame threads are taken out)
+        double c = -1.0; const uint64_t cn = etr_vkn_frame_cpu_last(&c);
+        if (cn && cn != g_cpu_n && c >= 0) { g_cpu_n = cn; dm_frame_cpu_feed(c, 0); }
+    }
     dm_nvn_present_feed(slot, g_level && g_have ? atomic_load_explicit(&g_period, RLX) : 0, have, a, b, g);
 }
 

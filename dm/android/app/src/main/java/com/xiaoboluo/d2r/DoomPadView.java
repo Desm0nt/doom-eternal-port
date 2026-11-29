@@ -309,10 +309,10 @@ public class DoomPadView extends View implements FrontMenu.Pad, PadSurface.Paint
     // Frame counter (gear dialog "fps"): fps, mean / max frame time and GPU time of the last 0.5 s, twice a second, and the throttle dot ("fps_dot").
     // [front] Drawn by FpsOverlay in a small view of its own (PNH-C04: the pad is no longer drawn again twice a second for it). The pad draws the
     // counter itself (drawFps, the old way) only when FpsOverlay hands it the numbers: DM_FPS_VIEW=0, or a parent that is not a FrameLayout.
-    private boolean showFps, legacyFps; private final float[] fstats = new float[4];
+    private boolean showFps, legacyFps; private final float[] fstats = new float[FpsOverlay.N];
     private final FpsOverlay fpsView;
     private void legacyFps(float[] s) {   // UI thread (FpsOverlay.Legacy): the numbers for drawFps, null = the overlay draws them again
-        synchronized (lock) { legacyFps = s != null; if (s != null) System.arraycopy(s, 0, fstats, 0, 4); }
+        synchronized (lock) { legacyFps = s != null; if (s != null) System.arraycopy(s, 0, fstats, 0, Math.min(s.length, fstats.length)); }
         redraw();
     }
     private void fpsShown() { fpsView.shown(getVisibility() == VISIBLE && !edit); }
@@ -336,8 +336,8 @@ public class DoomPadView extends View implements FrontMenu.Pad, PadSurface.Paint
     }
     private void drawFps(Canvas c) {
         if (!showFps || !legacyFps || fstats[0] <= 0) return;
-        String t = String.format(Locale.ROOT, "%.0f fps  %.1f ms (max %.0f)%s", fstats[0], fstats[1], fstats[2],
-            fstats[3] >= 0 ? String.format(Locale.ROOT, "  GPU %.1f", fstats[3]) : "");
+        String t = FpsOverlay.line(fstats, null);   // [fps 29.11] the compact line of FpsOverlay (one format in every port)
+        if (t == null) return;
         // top left corner, clear of the rounded screen corner (cornerLeft; at least 18 dp)
         text.setTextSize(15 * dp); text.setColor(0xd0ffffff);
         float y = text.getTextSize(), top = y + text.ascent();
