@@ -182,6 +182,9 @@ static int pieces(uint64_t addr, uint64_t n, piece *pc, int max, int *np) {
 }
 
 // ---------------------------------------------------------------- barriers
+// [4.4 29.11] DM_VK_NATIVE_LIGHT1 (hle_etr_vkn_light1.c, weak): the barrier between the light and the fog application held in their pass
+int etr_vkn_light1_barrier(int ctx, etr_vkn_rec *r, VkCommandBuffer cb, const vkn_dep *d) __attribute__((weak));
+void etr_vkn_light1_dep_done(int ctx, etr_vkn_rec *r) __attribute__((weak));
 // NVN bits (nvn.h NVNbarrierBits): 1 ORDER_PRIMITIVES, 2 ORDER_FRAGMENTS, 4 ORDER_FRAGMENTS_TILED, 8 ORDER_INDIRECT_DATA, 0x10
 // INVALIDATE_TEXTURE, 0x20 INVALIDATE_SHADER, 0x40 INVALIDATE_TEXTURE_DESCRIPTOR, 0x80 INVALIDATE_ZCULL (the last two: never in the
 // image, ETR-MAP-3 6). An NVN barrier names what must be ordered / which caches invalidated, never what was written: the source scope
@@ -216,8 +219,10 @@ static void n_barrier(NVNcommandBuffer *c, int bits) {
     bh_note(bits);
     vkn_dep d;
     if (!etr_vkn_nvn_barrier_dep(bits, g_bar, &d)) { atomic_fetch_add_explicit(bits & 6 ? &c_bar_frag : &c_bar_none, 1, RLX); return; }
+    if (g_bar == 1 && etr_vkn_light1_barrier && etr_vkn_light1_barrier(ci, r, cb, &d)) return;   // [4.4 29.11] held to the end of the light's pass
     etr_vkn_rec_outside_pass_why(r, VKN_RP_WHY_BARRIER);   // [4.2] (the census names the end)
     vkn_cmd_dep(cb, &d);
+    if (etr_vkn_light1_dep_done) etr_vkn_light1_dep_done(ci, r);   // [4.4]
 }
 
 // ---------------------------------------------------------------- bindings

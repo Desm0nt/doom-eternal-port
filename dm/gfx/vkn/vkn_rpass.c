@@ -180,6 +180,8 @@ struct vkn_rp_rec {
     struct { uint64_t set; uint32_t n; } ord[64]; uint32_t nord;
     const VkRect2D *q_rect;   // the first draw's rectangle while vkn_rp_inside_rect begins the pass
     uint64_t would_bytes;     // =2: the model bytes the predicted area would have saved (taken back at a would-grow)
+    void (*hold_fn)(VkCommandBuffer, void *); void *hold_u;   // [4.4 29.11] a dependency held until the pass ends (vkn_rp_hold)
+    uint64_t work; uint32_t pdraws;                            // [4.4] vkn_rp_work, vkn_rp_pass_draws
 };
 static void ev_att(vkn_rp_ev *e, const vkn_rp_rec *r) {   // [ghost 27.11] the set: colours, then the depth
     e->ctx = r->ctx; e->natt = 0;
@@ -334,6 +336,12 @@ static void end_pass(vkn_rp_rec *r, int why) {
         if (r->has_d && r->d.img) w[nw++] = r->d.img;
         if (nw) g_written_hook(r->cb, r->ctx, w, nw);
     }
+    r->pdraws = 0;
+    if (r->hold_fn) {   // [4.4 29.11] the held dependency: right after the pass (and what its hooks recorded), before anything else
+        void (*fn)(VkCommandBuffer, void *) = r->hold_fn; void *u = r->hold_u;
+        r->hold_fn = NULL; r->hold_u = NULL; ST(holds_run, 1);
+        fn(r->cb, u);
+    }
 }
 static int any_pending(const vkn_rp_rec *r) { for (int i = 0; i < NA; i++) if (r->pend[i]) return 1; return r->pend_s; }
 static void clear_pending(vkn_rp_rec *r) { memset(r->pend, 0, sizeof r->pend); r->pend_s = 0; }
@@ -353,7 +361,7 @@ static void flush_pending(vkn_rp_rec *r) {
         const VkImageLayout rest = vkn_rp_rest(im);
         barrier(r->cb, im, VK_IMAGE_ASPECT_COLOR_BIT, rest, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, ANY_WRITE, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
         const VkImageSubresourceRange sr = {VK_IMAGE_ASPECT_COLOR_BIT, r->c[i].level, 1, r->c[i].layer, 1};
-        vkCmdClearColorImage(r->cb, im->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &r->pv[i].color, 1, &sr); vkn_img_stamp_by(im, (int)r->ctx, VKN_WK_CLEAR);   // [pic29] [fast31] by whom
+        vkCmdClearColorImage(r->cb, im->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &r->pv[i].color, 1, &sr); vkn_img_stamp_by(im, (int)r->ctx, VKN_WK_CLEAR); r->work++;   // [pic29] [fast31] by whom; [4.4]
         ev_clear(r, VKN_RP_EV_CLEAR_IMG, i, &r->prect[i], &r->pv[i], NULL, 0);   // [ghost 27.11]
         barrier(r->cb, im, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, rest, VK_ACCESS_TRANSFER_WRITE_BIT, ANY_READ | ANY_WRITE, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
         ST(clears_img, 1);
@@ -508,6 +516,7 @@ static int begin_pass(vkn_rp_rec *r, int clear_only, int grow) {
     r->last_set = r->set;
     if (r->closed_set == r->set && !grow) { ST(reopen_same, 1); ST(reopen_why[r->last_why < VKN_RP_WHY_N ? r->last_why : VKN_RP_WHY_OTHER], 1); }   // [4.2] by why
     ST(begins, 1); ST(begins_ctx[r->ctx & 31], 1);
+    r->work++; r->pdraws = 0;   // [4.4]
     const uint32_t arm = atomic_load_explicit(&g_log_arm, memory_order_relaxed);
     r->log_i = -1;
     if (arm) {
@@ -528,6 +537,7 @@ void vkn_rp_rec_begin(vkn_rp_rec *r, VkCommandBuffer cb, uint32_t slot) {
     r->nfb[sl] = 0;
     r->cb = cb; r->slot = slot; r->open = 0; r->fbd_rd = 0; r->pdr = 0; r->n = 0; r->has_d = 0; r->set = 0; r->closed_set = 0; r->first_set = r->last_set = 0;
     clear_pending(r); r->has_sc = 0; r->log_i = -1;
+    r->hold_fn = NULL; r->hold_u = NULL; r->pdraws = 0;   // [4.4] (the last recording's close ran any held one)
     r->nord = 0; r->pe_i = -1; r->narrowed = r->would_ok = 0; r->drawn_any = 0; r->last_why = VKN_RP_WHY_SET;   // [4.2] (the history stays)
     static _Atomic int caps; if (!atomic_exchange(&caps, 1)) vkn_rp_caps();
 }
@@ -650,7 +660,7 @@ int vkn_rp_inside_rect(vkn_rp_rec *r, vkn_rp_info *info, const VkRect2D *rect) {
     if (!r->open) { r->q_rect = rect; const int bad = begin_pass(r, 0, 0); r->q_rect = NULL; if (bad) return -1; }
     if (g_plan && touch(r, rect)) return -1;
     vkn_mprof_draw(r->ctx);   // [2.8]
-    ST(draws_inside, 1);
+    ST(draws_inside, 1); r->pdraws++;   // [4.4]
     r->pw_col = 1;   // [ghost2] this draw writes the colour targets (vkn_rp_note_depth_write: the depth)
     if (!r->fbd_rd) r->pdr = 1;   // [ghost5] (a reader of the depth is not one that could have written it: a draw that samples and writes the same depth is a loop on the Switch too)
     r->fbd_rd = 0;
@@ -701,12 +711,22 @@ int vkn_rp_feedback(vkn_rp_rec *r, const vkn_img *im) {
 }
 void vkn_rp_outside_why(vkn_rp_rec *r, int why) {
     if (!r || !r->cb) return;
+    r->work++;   // [4.4]
     r->fbd_rd = 0;   // [ghost5]
     if (why < 0 || why >= VKN_RP_WHY_N) why = VKN_RP_WHY_OTHER;
     if (r->open) { end_pass(r, why); ST(outside_ends, 1); }
     if (any_pending(r)) { ST(clears_flushed_outside, 1); flush_pending(r); }
 }
 void vkn_rp_outside(vkn_rp_rec *r) { vkn_rp_outside_why(r, VKN_RP_WHY_OTHER); }
+// [4.4 29.11] a dependency held until the open pass ends (vkn_rpass.h)
+int vkn_rp_hold(vkn_rp_rec *r, void (*fn)(VkCommandBuffer cb, void *u), void *u) {
+    if (!r || !r->cb || !r->open || !fn || r->hold_fn) { ST(holds_refused, 1); return 0; }
+    r->hold_fn = fn; r->hold_u = u; ST(holds, 1);
+    return 1;
+}
+int vkn_rp_held(const vkn_rp_rec *r) { return r && r->hold_fn != NULL; }
+uint64_t vkn_rp_work(const vkn_rp_rec *r) { return r ? r->work : 0; }
+uint32_t vkn_rp_pass_draws(const vkn_rp_rec *r) { return r && r->open ? r->pdraws : 0; }
 // [4.3 28.11] a compute dispatch in place of a one-draw full-target pass (the header)
 int vkn_rp_cur(const vkn_rp_rec *r, uint32_t *ncolor, vkn_rp_att *color, vkn_rp_att *depth, int *has_depth) {
     if (!r) return -1;

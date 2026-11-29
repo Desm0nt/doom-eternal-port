@@ -116,6 +116,7 @@
 #include "hle_etr_vkn_fault.h"   // [С4/1 fast28] crumbs, the zero sink, GPU-written marks
 #include "hle_etr_vkn_stack.h"   // [2.13] etr_vkn_caller (the first red line of a drop names the game's call site)
 #include "hle_etr_vkn_sort.h"    // [3.6 / 3.8 26.11] the sort of order-free draws, the pass census
+#include "hle_etr_vkn_light1.h"  // [4.4 29.11] the light and the fog application in one pass
 #include "hle_etr_vkn_pc16.h"    // [3.7] the 16 bytes per draw as push constants (the SPIR-V rewrite)
 #include "hle_etr_vkn_tricull.h" // [3.15 26.11] the pre-pass without the culling geometry stage
 #include "hle_etr_vkn_gsdead.h"  // [2.5 28.11] the culling GS's compacted index buffer not kept when nobody uses it
@@ -185,6 +186,13 @@ __attribute__((weak)) int etr_vkn_sort_take(int ctx, VkCommandBuffer cb, const e
 __attribute__((weak)) void etr_vkn_sort_flush(int ctx) { (void)ctx; }
 __attribute__((weak)) void etr_vkn_sort_note(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int taken) { (void)ctx; (void)cb; (void)p; (void)taken; }
 __attribute__((weak)) void etr_vkn_sort_flush_held(int ctx) { (void)ctx; }
+// [4.4 29.11] hle_etr_vkn_light1.c (weak no-ops for a link without it: nothing is ever taken)
+__attribute__((weak)) int etr_vkn_light1_mode(void) { return 0; }
+__attribute__((weak)) int etr_vkn_light1_pre(int ctx, etr_vkn_rec *r, VkCommandBuffer cb, const etr_vkn_l1_draw *d) { (void)ctx; (void)r; (void)cb; (void)d; return 0; }
+__attribute__((weak)) int etr_vkn_light1_take(int ctx, etr_vkn_rec *r, VkCommandBuffer cb, const etr_vkn_pkt *q, const vkn_pso_key *pk, const etr_vkn_state_bind *b, const vkn_rp_info *pi) {
+    (void)ctx; (void)r; (void)cb; (void)q; (void)pk; (void)b; (void)pi; return 0;
+}
+__attribute__((weak)) void etr_vkn_light1_flush(int ctx) { (void)ctx; }
 __attribute__((weak)) int etr_vkn_merge_mode(void) { return 0; }   // [3.6б 27.11] hle_etr_vkn_merge.c / hle_etr_vkn_mrg_spv.c
 __attribute__((weak)) int etr_vkn_merge_take(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr_vkn_mx *x) { (void)ctx; (void)cb; (void)p; (void)x; return 0; }
 __attribute__((weak)) VkPipeline etr_vkn_merge_pipeline(const vkn_pso_key *b, const vkn_pso_src *s) { (void)b; (void)s; return VK_NULL_HANDLE; }
@@ -2641,6 +2649,15 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
         pd.set = post_set; pd.u = &pu;
         if (etr_vkn_post_try(&pd) == 1) return;   // (2 = verify: drawn as recorded, compared after the draw - the callers of this function)
     }
+    int l1 = 0;   // [4.4 29.11] DM_VK_NATIVE_LIGHT1 (hle_etr_vkn_light1.h): the light / the fog application taken as packets; anything else: a held light first
+    if (etr_vkn_light1_mode()) {
+        etr_vkn_l1_draw ld; memset(&ld, 0, sizeof ld);
+        ld.fs_key = g->skey[4]; memcpy(&ld.word, ctx + 0x128, 8); ld.count = count; ld.indirect = ind != 0; ld.fs_storage = g->mod[4] && fs_storage(g);
+        const vkn_rp_rec *lrp = etr_vkn_rec_rp(r);
+        if (g_fast && c->last_m && c->last_m->g == g && c->last_m->ok) { for (int k = 0; k < g->nb; k++) { const vkn_img *im = c->last_m->ri[k].im; if (im && c->last_m->ri[k].tex && vkn_rp_is_target(lrp, im) == 1) ld.reads_colour = 1; } }
+        else ld.reads_colour = -1;
+        l1 = etr_vkn_light1_pre(i, r, cb, &ld);
+    }
     // 4. the pass, the pipeline (and the dynamic state), the binds
     if (ind && etr_vkn_ncull_pending(i)) {   // [3.15б 27.11] the consumer of the records: the context's pending pre-pass packets are culled first
         etr_vkn_rec_outside_pass(r);         // (a pass end dispatches them through vkn_rpass's after-end hook)
@@ -2727,7 +2744,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     // [3.6б 27.11] a draw of a merged program (hle_etr_vkn_merge.h) goes the same way into the merge's run - KEEP-class draws too, in
     // arrival order (the sort's held packets go first: they came before it)
     const int mmode = etr_vkn_merge_mode(), lone = mmode == 1 && g->mrg.ok && lone_skip(c, &g->mrg), mm = !ind && !gsback && g->mrg.ok && mmode && !lone;
-    const int plain = (sm || mm) && etr_vkn_vis_draw_plain(r);
+    const int plain = (sm || mm || l1) && etr_vkn_vis_draw_plain(r);   // [4.4] l1
     uint32_t cw = 0;   // [3.6б-2] a draw whose only visibility work is a "в" condition: the merge carries the condition in the record
     // [2.2 27.11] with the visibility counter armed (1, not verify) a run's commands carry the condition (instanceCount): the program needs no condition word
     const int fold1 = !plain && mm && etr_vkn_vis_fold_mode(i) == 1 && etr_vkn_vis_fold_armed(i);
@@ -2740,7 +2757,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
         bnd.dry = 1; const VkPipeline dp = etr_vkn_state_draw(ctx, i, cb, prim, &bnd); bnd.dry = 0;
         const vkn_pso_key *pk = dp ? etr_vkn_state_key(i) : NULL;
         const int scls = sm && pk && !cplain ? etr_vkn_sort_class(pk->word, pk->nrt, wv, g->mod[4] && fs_storage(g), sm) : ETR_SORT_C_KEEP;
-        if (pk && (scls != ETR_SORT_C_KEEP || mm)) {
+        if (pk && (scls != ETR_SORT_C_KEEP || mm || l1)) {   // [4.4] l1
             static __thread etr_vkn_pkt pkt;
             etr_vkn_pkt *q = &pkt;
             memset(q, 0, offsetof(etr_vkn_pkt, dyn));
@@ -2760,7 +2777,8 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
                 if (g->pc_st & 16) pc_bytes(c, st, 1, q->pc + ETR_PC16_FS_OFF); else memset(q->pc + ETR_PC16_FS_OFF, 0, 16);
             }
             int taken = 0;
-            if (scls != ETR_SORT_C_KEEP) {   // [3.6б-2] with its merge facts: the sorted replay hands it to the merge's runs
+            if (l1) { etr_vkn_sort_flush(i); taken = etr_vkn_light1_take(i, r, cb, q, pk, &bnd, pi); }   // [4.4] (what the sort / the merge hold came before it: first)
+            else if (scls != ETR_SORT_C_KEEP) {   // [3.6б-2] with its merge facts: the sorted replay hands it to the merge's runs
                 static __thread etr_vkn_mx smx;
                 if (mm && etr_vkn_sort_take_mx) { mx_fill(&smx, c, g, pk, &bnd, pi, set, wv, &w, si); taken = etr_vkn_sort_take_mx(i, cb, q, &smx); }
                 else { taken = etr_vkn_sort_take(i, cb, q); if (taken && mm) etr_vkn_merge_note_skip(i, ETR_MRG_K_SORT); }
@@ -2792,6 +2810,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
             }
         }
     }
+    if (l1) etr_vkn_light1_flush(i);   // [4.4] a held light before a fog draw recorded here (pre checked that it can join the light's pass)
     etr_vkn_sort_flush(i);   // [3.8 26.11] the held draws keep their place before this one
     VkPipeline bound_pipe;
     if (!(bound_pipe = etr_vkn_state_draw(ctx, i, cb, prim, &bnd))) {
