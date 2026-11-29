@@ -163,6 +163,10 @@ static void run_all(const char *tag) {
 static int g_nc_full, g_nc_at;
 int etr_vkn_ncull_full_on(void) { return g_nc_full; }
 int etr_vkn_ncull_full_at(uint64_t ind) { (void)ind; return g_nc_at; }
+// [cullperf 29.11] a surface below DM_VK_NATIVE_CULL_MIN (the pre-pass fed no packet; asked only while the cull is on): W_Draw_B's form too
+static int g_nc_small, g_nc_mode;
+int etr_vkn_ncull_small(int ctx, uint32_t count) { (void)ctx; (void)count; return g_nc_small; }
+int etr_vkn_ncull_mode(void) { return g_nc_mode; }
 static void latch_case(void) {
     static jr j1, j2;
     static uint8_t c1[0xa00 + 0x40];
@@ -176,9 +180,11 @@ static void latch_case(void) {
         build(f); snap(); uint64_t a[12]; args_of(f, a);
         j1.n = 0; tj = &j1; call_hook(f->w, a); tj = NULL;
         keep += !(check_jr(f, &j1, "latch (not the cull's)", fi) || check_bytes(f, "latch (not the cull's)", fi));
-        g_nc_at = 1;
+        for (int sm = 0; sm <= 1; sm++) {   // [cullperf] 0: the latch (g_nc_at), 1: the MIN bar alone (latch off, cull on)
+        if (sm) { g_nc_full = 0; g_nc_at = 0; g_nc_small = 1; g_nc_mode = 1; } else g_nc_at = 1;
         build(f); args_of(f, a);
         j1.n = 0; tj = &j1; call_hook(f->w, a); tj = NULL;
+        g_nc_small = 0; g_nc_mode = 0;
         memcpy(c1, g_img + k_reg[R_CTX].off, 0xa00); memcpy(c1 + 0xa00, g_img + k_reg[R_CB].off, 0x40);
         g_nc_full = 0;
         build(f); args_of(f, a); a[8] = a[9] = a[10] = a[11] = 0;
@@ -186,8 +192,10 @@ static void latch_case(void) {
         int d = j1.n != j2.n || memcmp(c1, g_img + k_reg[R_CTX].off, 0xa00) || memcmp(c1 + 0xa00, g_img + k_reg[R_CB].off, 0x40);
         for (int i = 0; !d && i < j1.n && i < 512; i++) d = j1.e[i].kind != j2.e[i].kind || memcmp(j1.e[i].a, j2.e[i].a, sizeof j1.e[i].a) || j1.e[i].h != j2.e[i].h;
         int drawi = 0; for (int i = 0; i < j1.n && i < 512; i++) drawi += j1.e[i].kind == 6;
-        if (d || drawi) { bad++; FAIL("latch fixture %d: the latched W_DrawInd is not W_Draw_B's twin with zero slots (%d / %d calls, %d indirect left)", fi, j1.n, j2.n, drawi); }
+        if (d || drawi) { bad++; FAIL("latch fixture %d (%s): the W_DrawInd is not W_Draw_B's twin with zero slots (%d / %d calls, %d indirect left)", fi, sm ? "below MIN" : "latched", j1.n, j2.n, drawi); }
         checks++;
+        g_nc_full = 1;
+        }
     }
     g_nc_full = g_nc_at = 0;
     if (!n) FAIL("latch: no W_DrawInd fixture");

@@ -59,6 +59,7 @@ void etr_vkn_wrap_draw_ind(void *st, const void *rec, const void *P, const void 
                            uint64_t ib) __attribute__((weak));
 int etr_vkn_wrap_hooked(void) __attribute__((weak));
 int etr_vkn_ncull_site(uint64_t ind0, int32_t n) __attribute__((weak));   // [cull4 28.11] hle_etr_vkn_ncull.c: the records' ledger, the safety latch
+int etr_vkn_ncull_small_run(const uint8_t *geo, int32_t n) __attribute__((weak));   // [cullperf 29.11] below DM_VK_NATIVE_CULL_MIN: the pre-pass fed no packet
 void *etr_vkn_direct_hook(void *hook) __attribute__((weak));   // [1.1]
 uint64_t etr_vkn_frame_presents(void) __attribute__((weak));
 
@@ -155,6 +156,11 @@ static void q_tab(const etr_lshd_ops *o, const uint8_t *arg, uint32_t lo, int64_
 // which records the shading pass reads (those no pre-pass packet fed = NEVER WRITTEN); 1 = its safety latch is on: draw the full lists
 // (W_Draw_B with zero slots, what the loader's fwd_direct makes of the site) - never a record nobody wrote
 static inline int nc_site(const etr_lshd_ops *o, uint64_t ind0, int32_t n) { return !o->virt && etr_vkn_ncull_site && etr_vkn_ncull_site(ind0, n); }
+// [cullperf 29.11] a run with a surface below DM_VK_NATIVE_CULL_MIN (its index count, the number the pre-pass note tested): the pre-pass gave
+// the kernel no packet for it, so its record is not written - the run draws the full lists directly (W_Draw_B, as the latch / fwd_direct)
+static inline int nc_small(const etr_lshd_ops *o, const uint8_t *geo, int32_t n) {
+    return !o->virt && etr_vkn_ncull_small_run && etr_vkn_ncull_small_run(geo, n);
+}
 static inline void body(const etr_lshd_ops *o, uint8_t *ctx, const uint8_t *arg, const uint8_t *ent, uint32_t *prog, uint32_t *tog, uint64_t *nd, int fwd) {
     const uint8_t *L = PTR(arg, 0xc0);
     const uint64_t r0 = U64(ent, 8), r1 = U64(ent, 16);
@@ -196,7 +202,7 @@ static inline void body(const etr_lshd_ops *o, uint8_t *ctx, const uint8_t *arg,
     } else {
         o->renc(PTR(ctx, 0x6c8), 1, U64(g_base, G_REPB) + ((uint64_t)(s16 & 0x3fff) << 5));
         if (fwd) { o->draw(0, st, D, P2, par, n, geo, U64(P2, 0), 0, 0, 0); nd[0]++; }   // (fwd_direct: W_Draw_B under the condition)
-        else if (nc_site(o, U64(arg, 0x150) + 20u * (s16 & 0x3fff), n)) { o->draw(0, st, D, P2, par, n, geo, U64(P2, 0), 0, 0, 0); nd[0]++; nd[4]++; }   // [cull4] latched
+        else if (nc_small(o, geo, n) || nc_site(o, U64(arg, 0x150) + 20u * (s16 & 0x3fff), n)) { o->draw(0, st, D, P2, par, n, geo, U64(P2, 0), 0, 0, 0); nd[0]++; nd[4]++; }   // [cull4] latched
         else { o->draw(1, st, D, P2, par, n, geo, U64(P2, 0), U64(arg, 0x150), 20u * (s16 & 0x3fff), U64(arg, 0x148)); nd[1]++; }
     }
 }

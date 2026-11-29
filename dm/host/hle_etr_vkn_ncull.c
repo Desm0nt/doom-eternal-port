@@ -209,7 +209,8 @@ static const uint32_t k_spv[] = {
 #include "hle_etr_vkn_ncull_comp.inc"
 };
 enum { CTXN = ETR_CTX_REC, NPART = 6, NCH = 8, CHUNK = 4u << 20, VMAX = 64, WG_MAX = 65535, RSN = 8192 };
-static int g_mode = 0, g_inst, g_stats_on, g_every = 16, g_writer = -1, g_tests = 7;
+static int g_mode = 0, g_inst, g_stats_on, g_every = 16, g_writer = -1, g_tests = 5;   // [cullperf 29.11] tests 5 = frustum + small (back face: the rasteriser's)
+static int g_min = 256, g_par = 1, g_bar = 1;   // [cullperf 29.11] DM_VK_NATIVE_CULL_MIN / _PARREC / _BAR
 static int g_s1every = 64;   // [cull7 28.11] DM_VK_NATIVE_CULL_S1EVERY
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
 static VkPipeline g_pipe; static VkPipelineLayout g_pl;
@@ -217,10 +218,11 @@ static PFN_vkGetBufferDeviceAddress g_bda;
 static uint32_t g_sg_size;
 static VkBuffer g_stats_buf; static VkDeviceMemory g_stats_mem; static uint32_t *g_stats_cpu; static uint64_t g_stats_dev; static uint32_t g_stats_last[5];
 static _Atomic uint64_t c_pc_hit, c_tested, c_noted, c_tris, c_ident[ETR_NC_I_N], c_lost[ETR_NC_L_N], c_flush[ETR_NC_W_N], c_disp, c_wg, c_skip0, c_rec_nz, c_rec_odd,
-    c_idx_copy, c_idx_copy_b, c_note_ns, c_flush_ns, c_chunks, c_chunk_fail, c_parts, c_v_pk, c_v_tris, c_v_mis, c_v_edge, c_v_cover, c_v_frust,
+    c_idx_copy, c_idx_copy_b, c_flush_ns, c_chunks, c_chunk_fail, c_parts, c_v_pk, c_v_tris, c_v_mis, c_v_edge, c_v_cover, c_v_frust,
     c_v_skip, c_lost_told[ETR_NC_L_N], c_s1_short, c_s1_beyond, c_multi, c_v_list, c_v_list_pk, c_v_list_skip, c_topo, g_s1_short_told, g_topo_told,   // [3.15б fix 27.11] the last six
     c_rec_bv, c_rec_bi, c_ctx_out, c_asm, c_asm_tris, c_wide, c_wide_told, c_v_id;   // [cull3 28.11] record words 3 / 4 non-zero at the note, recorders past the table, strips / fans assembled, u32 lists past 16 bits, identity packets list-checked
 static _Atomic uint32_t g_v_logged;
+static _Atomic uint64_t c_sh_direct, c_cf, c_cf_disp, c_pw_pk, c_pw_t, c_pw_fr, c_pw_fr_t, c_pw_all, c_pw_all_t;   // [cullperf 29.11] chunk flushes; whole-packet potential (CULL=2)
 // [cull4 28.11] the safety latch (DM_VK_NATIVE_CULL_SAFE): records the shading pass read that nothing wrote -> the six sites draw full lists
 static int g_safe = 1;
 static _Atomic int g_full;
@@ -246,6 +248,10 @@ typedef struct { uint64_t ind; uint32_t fi, cnt; VkBuffer rb; uint64_t ro; const
 // (triangle keys sorted, the first indices raw), the pieces the GPU copies right after the kernel (record, s1 window, the pre-pass list)
 typedef struct { uint64_t rec, frame, kdev; uint32_t slot, first, nidx, isz, pn, multi; VkBuffer rb, sb, pb; uint64_t ro, so, sl, po;
                  uint64_t *keys; uint32_t nkeys; uint16_t *raw; uint32_t nraw; } kq;
+// [cullperf 29.11] the per-packet counters of a recorder, written by its own thread only (a relaxed load + store, no shared cache line
+// bounced between the P3 chunk threads); the census and etr_vkn_ncull_stat add them over the recorders
+enum { H_NOTED, H_TRIS, H_TESTED, H_NOTE_NS, H_PCHIT, H_SMALL, H_SMALL_T, H_B0, H_BT0 = H_B0 + 5, H_N = H_BT0 + 5 };
+#define HI(c, k, v) atomic_store_explicit(&(c)->h[k], atomic_load_explicit(&(c)->h[k], RLX) + (uint64_t)(v), RLX)
 typedef struct { VkCommandBuffer cb; uint64_t last_frame; chunk ch[NCH]; int nch; vpk *v; uint32_t nv, cap_v; sprb *pr; uint32_t npr, cap_pr; } part;
 typedef struct {
     VkCommandBuffer cb; uint64_t serial; int pi;   // the open recording, its part
@@ -263,6 +269,7 @@ typedef struct {
     struct { uint64_t rec, serial; } *rs;          // [3.15б fix 27.11] the records this recording's packets fed (open addressing, stamped by serial)
     sprb *q; uint32_t nq, cap_q; uint64_t ptick;   // [cull6 28.11] this recording's sampled shading draws not copied yet (the pass is open)
     kq *kq; uint32_t nkq, cap_kq;                  // [cull7 28.11] this batch's sampled records (the kernel's snapshot at the flush)
+    _Atomic uint64_t h[H_N];                       // [cullperf 29.11]
 } nctx;
 static nctx g_c[CTXN];
 
@@ -307,7 +314,7 @@ static uint64_t dev_piece_c(nctx *c, uint64_t cpu, uint64_t n, uint64_t *len) {
     const uint64_t need = n ? n : 1;
     for (int i = 0; i < 4; i++)
         if (c->pc[i].hi && cpu >= c->pc[i].lo && cpu + need <= c->pc[i].hi) {
-            atomic_fetch_add_explicit(&c_pc_hit, 1, RLX);
+            HI(c, H_PCHIT, 1);
             if (len) *len = c->pc[i].hi - cpu;
             return c->pc[i].dev + (cpu - c->pc[i].lo);
         }
@@ -392,12 +399,17 @@ void etr_vkn_ncull_install(void) {
     if (g_inst) return;
     g_inst = 1;
     g_mode = env_int("DM_VK_NATIVE_CULL", 0); if (g_mode < 0 || g_mode > 2) g_mode = 0;   // [3.15б finish 27.11] default 0 until the phone proves a gain
-    g_tests = env_int("DM_VK_NATIVE_CULL_TESTS", 7) & 7;   // [3.15б finish] 1 frustum, 2 back face, 4 small; 0 = the kernel copies every list (its cost alone)
+    g_tests = env_int("DM_VK_NATIVE_CULL_TESTS", 5) & 7;   // [cullperf 29.11] default 5: no back-face test (=7 the GS's three)
+    g_min = env_int("DM_VK_NATIVE_CULL_MIN", 256); if (g_min < 0) g_min = 0;   // [cullperf 29.11] packets below MIN triangles: not culled, shading draws them directly
+    g_par = env_int("DM_VK_NATIVE_CULL_PARREC", 1) > 0;   // [cullperf 29.11] P3 splits the pre-pass with the cull on (one dispatch in the tail)
+    g_bar = env_int("DM_VK_NATIVE_CULL_BAR", 1) > 0;      // [cullperf 29.11] the barrier before the kernel without the pre-pass's attachment writes (=0: ALL_COMMANDS)   // [3.15б finish] 1 frustum, 2 back face, 4 small; 0 = the kernel copies every list (its cost alone)
     g_stats_on = env_int("DM_VK_NATIVE_CULL_STATS", 0) > 0;
     g_every = env_int("DM_VK_NATIVE_CULL_EVERY", 16); if (g_every < 1) g_every = 1;
     g_s1every = env_int("DM_VK_NATIVE_CULL_S1EVERY", 64); if (g_s1every < 1) g_s1every = 1;   // [cull7 28.11] CULL=2: 1 slot in N gets the s1 window check
     g_safe = env_int("DM_VK_NATIVE_CULL_SAFE", 1) > 0;   // [cull4 28.11] default on: never-written records turn the six sites to full lists (=0: report only)
-    LOG("[vkn] ncull [3.15б]: DM_VK_NATIVE_CULL=%d (%s)", g_mode, g_mode == 0 ? "off: fwd_direct as DM_GAME_PATCH says" : g_mode == 2 ? "compute cull + verify" : "compute cull");
+    LOG("[vkn] ncull [3.15б]: DM_VK_NATIVE_CULL=%d (%s); [cullperf] tests %d (_TESTS: 1 frustum 2 back 4 small), packets from %d triangles (_MIN; smaller: direct "
+        "shading), P3 pre-pass split %s (_PARREC), kernel barrier %s (_BAR)", g_mode, g_mode == 0 ? "off: fwd_direct as DM_GAME_PATCH says" : g_mode == 2 ? "compute cull + verify" : "compute cull",
+        g_tests, g_min, g_par ? "on" : "off", g_bar ? "narrow" : "ALL_COMMANDS");
 }
 int etr_vkn_ncull_mode(void) { return g_mode; }
 int etr_vkn_ncull_writer(void) {
@@ -1015,7 +1027,8 @@ void etr_vkn_ncull_note(int ctx, VkCommandBuffer cb, uint64_t serial, const etr_
         return;
     }
     if (!tris || !in->s0.addr || !in->s1.addr || (uint64_t)slot * 20 + 20 > in->s0.size || (in->isz != 1 && in->isz != 2 && in->isz != 4)) { atomic_fetch_add_explicit(&c_skip0, 1, RLX); return; }
-    atomic_fetch_add_explicit(&c_noted, 1, RLX); atomic_fetch_add_explicit(&c_tris, tris, RLX);
+    HI(c, H_NOTED, 1); HI(c, H_TRIS, tris);
+    { const int b = tris < 64 ? 0 : tris < 256 ? 1 : tris < 1024 ? 2 : tris < 4096 ? 3 : 4; HI(c, H_B0 + b, 1); HI(c, H_BT0 + b, tris); }   // [cullperf] sizes
     if (etr_vkn_shc_gpu_wrote) {   // [4.6] the kernel writes the records and s1: the shadow cache never trusts them ([3.15б finish] whole ranges, once a recording)
         if (c->shc_s0 != in->s0.addr) { etr_vkn_shc_gpu_wrote(in->s0.addr, in->s0.size); c->shc_s0 = in->s0.addr; }
         if (c->shc_s1 != in->s1.addr) { etr_vkn_shc_gpu_wrote(in->s1.addr, in->s1.size); c->shc_s1 = in->s1.addr; }
@@ -1103,7 +1116,7 @@ void etr_vkn_ncull_note(int ctx, VkCommandBuffer cb, uint64_t serial, const etr_
         else { p.consts = (uint64_t)c->nk * 4; c->nk += (uint32_t)nb * 4; p.flags |= (uint32_t)etr_vkn_ncull_vs_ek(kind) << 4 | fmt << 8 | (uint32_t)nb << 16; }
     }
     if (!kind) p.vtx = 0, p.stride = 0;
-    else atomic_fetch_add_explicit(&c_tested, 1, RLX);
+    else HI(c, H_TESTED, 1);
     // mode 2: a sampled packet's inputs as the CPU sees them now
     if (g_mode == 2 && (c->vtick++ % (uint64_t)g_every) == 0 && tris <= 65536 && !grow((void **)&c->v, &c->cap_v, c->nv + 1, sizeof(vpk))) {   // [cull3] identity packets too (the list check only)
         vpk *v = &c->v[c->nv]; memset(v, 0, sizeof *v);
@@ -1142,7 +1155,7 @@ void etr_vkn_ncull_note(int ctx, VkCommandBuffer cb, uint64_t serial, const etr_
     if (copied) c->icref[c->nicref++] = c->npk;
     const uint32_t pi = c->npk; c->pk[c->npk++] = p;
     for (uint32_t t = 0; t < tris; t += ETR_NC_WG) { c->wg[c->nwg * 2] = pi; c->wg[c->nwg * 2 + 1] = t; c->nwg++; }
-    atomic_fetch_add_explicit(&c_note_ns, nc_now() - t0, RLX);
+    HI(c, H_NOTE_NS, nc_now() - t0);
 }
 int etr_vkn_ncull_pending(int ctx) { return ctx >= 0 && ctx < CTXN && g_c[ctx].npk != 0; }
 
@@ -1205,11 +1218,21 @@ static void list_check(const vpk *v) {
                 past ? ", cut at the end of its piece" : "");
     }
 }
+// [cullperf 29.11] one batch into cb: bars bit 0 = the barrier before + the pipeline bind, bit 1 = the barrier after (a run of chunk batches
+// in one tail buffer shares them); rctx = the recorder that owns cb (route B's compute cache). 1 = dispatched, 0 = no room (lost, counted).
+static int flush_batch(nctx *c, int rctx, VkCommandBuffer cb, int why, int bars);
 void etr_vkn_ncull_flush(int ctx, VkCommandBuffer cb, int why) {
     if (ctx < 0 || ctx >= CTXN || !cb) return;
     nctx *c = &g_c[ctx];
     if (!c->npk) return;
     if (c->cb != cb) { c->npk = c->nwg = c->nk = 0; c->nic = 0; c->nicref = 0; c->nv = 0; kq_drop(c); return; }   // (never: the batch belongs to this recording)
+    flush_batch(c, ctx, cb, why, 3);
+}
+__attribute__((weak)) void vkn_mprof_dispatch_(uint32_t ctx, VkCommandBuffer cb, uint64_t key);   // [cullperf] the kernel as its own compute group of PROF
+extern int vkn_mprof_on __attribute__((weak));
+enum { NC_PROF_KEY = 0xc011c011u };   // (PROF lines: "compute cs=00000000c011c011")
+static void post_barrier(VkCommandBuffer cb);
+static int flush_batch(nctx *c, int rctx, VkCommandBuffer cb, int why, int bars) {
     const uint64_t t0 = nc_now();
     part *pt = &c->p[c->pi];
     const uint64_t kb = (uint64_t)c->nk * 4, pb = (uint64_t)c->npk * sizeof(etr_vkn_ncull_packet), wb = (uint64_t)c->nwg * 8;
@@ -1221,7 +1244,7 @@ void etr_vkn_ncull_flush(int ctx, VkCommandBuffer cb, int why) {
         atomic_fetch_add_explicit(&c_lost[ETR_NC_L_ROOM], c->npk, RLX);
         if (!atomic_exchange_explicit(&c_lost_told[ETR_NC_L_ROOM], 1, RLX)) LOG(RED "[vkn] ncull [3.15б]: no room for a batch of %u packets (%u workgroups): LOST (counted)", c->npk, c->nwg);
         c->npk = c->nwg = c->nk = 0; c->nic = 0; c->nicref = 0; for (uint32_t i = 0; i < c->nv; i++) { free(c->v[i].ix); free(c->v[i].vi); free(c->v[i].pos); free(c->v[i].k); } c->nv = 0;
-        kq_drop(c); return;
+        kq_drop(c); return 0;
     }
     for (uint32_t i = 0; i < c->npk; i++) if ((c->pk[i].flags >> 4) & 15u) c->pk[i].consts += kd;
     for (uint32_t i = 0; i < c->nicref; i++) c->pk[c->icref[i]].idx += icd;
@@ -1240,25 +1263,37 @@ void etr_vkn_ncull_flush(int ctx, VkCommandBuffer cb, int why) {
     memcpy(pc_, c->pk, pb); memcpy(wc, c->wg, wb);
     // every earlier write (vertex data a compute pass made, the game's records via the host) -> the kernel; the earlier readers of s0 / s1
     // (the previous frame's indirect shading draws) before the kernel's stores
-    barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipe);
+    // [cullperf 29.11] =1 (DM_VK_NATIVE_CULL_BAR): the writers the kernel can read are compute / transfer / the host (vertex data, records);
+    // the readers it must follow are the indirect / index / compute reads of s0 / s1 - not the pre-pass's depth writes (ALL_COMMANDS with
+    // MEMORY_WRITE made the driver flush the depth / colour caches of the pass that just ended: the tile GPU's cost)
+    if ((bars & 1) && g_bar)
+        barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+                VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    else if (bars & 1)
+        barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    if (bars & 1) vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipe);
     const int st = g_stats_on || g_mode == 2;
     for (uint32_t at = 0; at < c->nwg; at += WG_MAX) {
         const uint32_t n = c->nwg - at < WG_MAX ? c->nwg - at : WG_MAX;
         const etr_vkn_ncull_push pu = {pd, wd + (uint64_t)at * 8, st ? g_stats_dev : 0, (uint32_t)g_tests, 0};
         vkCmdPushConstants(cb, g_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pu, &pu);
+        if (&vkn_mprof_on && vkn_mprof_on && vkn_mprof_dispatch_) vkn_mprof_dispatch_((uint32_t)rctx, cb, NC_PROF_KEY);   // [cullperf] PROF: the kernel's own GPU time
         vkCmdDispatch(cb, n, 1, 1); atomic_fetch_add_explicit(&c_disp, 1, RLX);
     }
-    barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
+    if (bars & 2) post_barrier(cb);
     if (vfrom != 0xffffffffu) list_copies(c, pt, vfrom, cb);   // [3.15б fix 27.11] mode 2: what the shading draws will read
     if (c->nkq) k_flush(c, cb);   // [cull7 28.11] the sampled records and s1 windows right after the kernel
-    if (etr_vkn_comp_new_recording) etr_vkn_comp_new_recording(ctx);   // our pipeline was bound: route B's compute binds again
+    if (etr_vkn_comp_new_recording) etr_vkn_comp_new_recording(rctx);   // our pipeline was bound: route B's compute binds again
     atomic_fetch_add_explicit(&c_flush[why >= 0 && why < ETR_NC_W_N ? why : 0], 1, RLX); atomic_fetch_add_explicit(&c_wg, c->nwg, RLX);
     c->npk = c->nwg = c->nk = 0; c->nic = 0; c->nicref = 0;
     pt->last_frame = vkn_frame ? vkn_frame() : 0;
     atomic_fetch_add_explicit(&c_flush_ns, nc_now() - t0, RLX);
+    return 1;
+}
+static void post_barrier(VkCommandBuffer cb) {   // the kernel's writes -> the indirect commands, the index reads, the vis fold's compute copies
+    barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
 }
 // [cull6 28.11] CULL=2: the records the shading pass drew, as the GPU left them - copied right after the pass that drew them (outside it)
 static void probe_copies(nctx *c, VkCommandBuffer cb) {
@@ -1335,8 +1370,41 @@ static void probe_check(part *pt) {   // (the part's GPU work is done)
     pt->npr = 0;
 }
 static void hook_after(VkCommandBuffer cb, uint32_t ctx) {   // vkn_rpass: right after vkCmdEndRenderPass of this context
-    if (ctx < CTXN && g_c[ctx].npk) etr_vkn_ncull_flush((int)ctx, cb, ETR_NC_W_PASS);
+    // [cullperf 29.11] a P3 chunk recorder of the pre-pass keeps its batch: the parent dispatches every chunk's after the split, in its tail
+    // (one barrier pair for the pass, no compute between the chunks' render passes); mode 2 too (the same placement is verified)
+    const int defer = g_par && ctx >= ETR_CTX_CHUNK0 && ctx < ETR_CTX_CHUNK0 + ETR_PR_KMAX;
+    if (ctx < CTXN && g_c[ctx].npk && !defer) etr_vkn_ncull_flush((int)ctx, cb, ETR_NC_W_PASS);
     if (ctx < CTXN && g_c[ctx].nq) probe_copies(&g_c[ctx], cb);   // [cull6 28.11]
+}
+int etr_vkn_ncull_par(void) { return g_par; }
+int etr_vkn_ncull_small(int ctx, uint32_t count) {
+    if (!g_mode || !g_min || count >= 3u * (uint32_t)g_min) return 0;
+    if (ctx >= 0 && ctx < CTXN) { nctx *c = &g_c[ctx]; HI(c, H_SMALL, 1); HI(c, H_SMALL_T, count / 3); }
+    else { static __thread uint32_t t_n; if (++t_n == 64) { atomic_fetch_add_explicit(&c_sh_direct, 64, RLX); t_n = 0; } }   // (the shading side: sampled into one counter)
+    return 1;
+}
+int etr_vkn_ncull_small_run(const uint8_t *geo, int32_t n) {   // the shading loop's run of n surfaces (0x148 bytes each, index count at +0xc4)
+    if (!g_mode || !g_min || !geo) return 0;
+    for (int32_t i = 0; i < n; i++) { uint32_t c; memcpy(&c, geo + 0x148 * (size_t)i + 0xc4, 4); if (etr_vkn_ncull_small(-1, c)) return 1; }
+    return 0;
+}
+int etr_vkn_ncull_chunks_flush(int parent, const uint32_t *chunk_ctx, uint32_t n, VkCommandBuffer tail_cb) {
+    if (g_writer <= 0 || !tail_cb || !chunk_ctx || parent < 0 || parent >= CTXN) return 0;
+    int idx[ETR_PR_KMAX]; uint32_t m = 0;
+    for (uint32_t k = 0; k < n && m < ETR_PR_KMAX; k++) {
+        const int i = (int)chunk_ctx[k];
+        if (i >= 0 && i < CTXN && g_c[i].npk) idx[m++] = i;
+    }
+    int done = 0, open = 0;
+    for (uint32_t k = 0; k < m; k++) {
+        // mode 2: every batch with its own barrier pair (its copies of the sampled records / windows follow its kernel); mode 1: one pair for the
+        // run. A batch's memory is its chunk recorder's part (reused when that buffer is begun again: after the same submission as the tail)
+        const int last = k + 1 == m, bars = g_mode == 2 ? 3 : (open ? 0 : 1) | (last ? 2 : 0);
+        if (flush_batch(&g_c[idx[k]], parent, tail_cb, ETR_NC_W_PASS, bars)) { done++; open = g_mode != 2; }
+        else if (last && open) post_barrier(tail_cb);   // (the run's last batch found no room: the run still gets its closing barrier)
+    }
+    if (m) { atomic_fetch_add_explicit(&c_cf, 1, RLX); atomic_fetch_add_explicit(&c_cf_disp, (uint64_t)done, RLX); }
+    return done;
 }
 
 // ---- mode 2: the sampled packets of a part whose GPU work is done
@@ -1351,11 +1419,13 @@ static void verify_part(part *pt) {
                 uint32_t drop = 0; for (uint32_t t = 0; t < v->tris; t++) drop += !(v->bits[t >> 5] >> (t & 31) & 1u);
                 if (drop) atomic_fetch_add_explicit(&c_v_mis, drop, RLX);
             }
+            uint32_t n_fr = 0, n_cul = 0;   // [cullperf 29.11] the whole-packet potential: triangles of this packet out by frustum / culled by any test
             for (uint32_t t = 0; v->kind && t < v->tris; t++) {
                 float a[3][4]; int vi[3];
                 for (int k = 0; k < 3; k++) { etr_vkn_ncull_ref_fetch(v->pos + (size_t)(t * 3 + k) * 16, v->fmt, a[k]); vi[k] = v->vi[t * 3 + k]; }
-                etr_vkn_ncull_dbg d; const int cls = etr_vkn_ncull_ref_classify((int)v->kind, v->k, a, vi, v->word, 7u, &d);
+                etr_vkn_ncull_dbg d; const int cls = etr_vkn_ncull_ref_classify((int)v->kind, v->k, a, vi, v->word, (uint32_t)g_tests, &d);   // [cullperf] the tests the kernel ran (DM_VK_NATIVE_CULL_TESTS)
                 const int gpu = (int)(v->bits[t >> 5] >> (t & 31) & 1u);
+                n_fr += cls == ETR_NC_T_FRUSTUM; n_cul += cls != ETR_NC_T_VISIBLE;
                 if (gpu != (cls == ETR_NC_T_VISIBLE)) {
                     if (etr_vkn_ncull_near(d.xy)) atomic_fetch_add_explicit(&c_v_edge, 1, RLX);
                     else {
@@ -1397,6 +1467,11 @@ static void verify_part(part *pt) {
                     }
                 }
             }
+            if (v->kind && v->tris) {
+                atomic_fetch_add_explicit(&c_pw_pk, 1, RLX); atomic_fetch_add_explicit(&c_pw_t, v->tris, RLX);
+                if (n_fr == v->tris) { atomic_fetch_add_explicit(&c_pw_fr, 1, RLX); atomic_fetch_add_explicit(&c_pw_fr_t, v->tris, RLX); }
+                if (n_cul == v->tris) { atomic_fetch_add_explicit(&c_pw_all, 1, RLX); atomic_fetch_add_explicit(&c_pw_all_t, v->tris, RLX); }
+            }
         }
         free(v->ix); free(v->vi); free(v->pos); free(v->k);
     }
@@ -1404,6 +1479,7 @@ static void verify_part(part *pt) {
 }
 
 // ---- census
+static uint64_t hsum(int k) { uint64_t n = 0; for (int i = 0; i < CTXN; i++) n += atomic_load_explicit(&g_c[i].h[k], RLX); return n; }   // [cullperf]
 static uint64_t ident_sum(void) { uint64_t n = 0; for (int i = 0; i < ETR_NC_I_N; i++) n += atomic_load(&c_ident[i]); return n; }
 // [3.15б finish] the vertex shaders the kernel does not know, by packets (the first 32 keys seen; the census names the top ones)
 enum { NVSK = 32 };
@@ -1421,7 +1497,7 @@ static void vsk_count(uint64_t key) {
 static void census_ident(double f) {
     static uint64_t l_n[NVSK], l_i[ETR_NC_I_N], l_t;
     uint64_t di[ETR_NC_I_N]; for (int i = 0; i < ETR_NC_I_N; i++) { const uint64_t v = atomic_load(&c_ident[i]); di[i] = v - l_i[i]; l_i[i] = v; }
-    const uint64_t t = atomic_load(&c_tested), dt = t - l_t; l_t = t;
+    const uint64_t t = hsum(H_TESTED), dt = t - l_t; l_t = t;
     char top[512]; int o = 0; top[0] = 0;
     uint64_t dn[NVSK]; for (int i = 0; i < NVSK; i++) { const uint64_t v = atomic_load(&g_vsk_n[i]); dn[i] = v - l_n[i]; l_n[i] = v; }
     for (int r = 0; r < 6; r++) {
@@ -1440,8 +1516,8 @@ void etr_vkn_ncull_census(void) {
     static uint64_t l_pres, l[16];
     const uint64_t pres = etr_vkn_frame_presents ? etr_vkn_frame_presents() : 0, fr = pres > l_pres ? pres - l_pres : 0; l_pres = pres;
     const double f = fr ? (double)fr : 1.0;
-    uint64_t v[16] = {atomic_load(&c_noted), atomic_load(&c_tris), atomic_load(&c_disp), atomic_load(&c_wg), atomic_load(&c_flush[0]), atomic_load(&c_flush[1]), atomic_load(&c_flush[2]),
-                      atomic_load(&c_note_ns), atomic_load(&c_flush_ns), ident_sum(),
+    uint64_t v[16] = {hsum(H_NOTED), hsum(H_TRIS), atomic_load(&c_disp), atomic_load(&c_wg), atomic_load(&c_flush[0]), atomic_load(&c_flush[1]), atomic_load(&c_flush[2]),
+                      hsum(H_NOTE_NS), atomic_load(&c_flush_ns), ident_sum(),
                       atomic_load(&c_lost[0]) + atomic_load(&c_lost[1]) + atomic_load(&c_lost[2]) + atomic_load(&c_lost[3]), atomic_load(&c_idx_copy), atomic_load(&c_rec_nz), atomic_load(&c_skip0), 0, 0};
     uint64_t d[16]; for (int i = 0; i < 14; i++) { d[i] = v[i] - l[i]; l[i] = v[i]; }
     uint32_t s[5] = {0}, ds[5] = {0};
@@ -1462,6 +1538,23 @@ void etr_vkn_ncull_census(void) {
         d[0] ? (double)d[7] / (double)d[0] : 0.0, (d[4] + d[5] + d[6]) ? (double)d[8] / 1e3 / (double)(d[4] + d[5] + d[6]) : 0.0, (double)(d[7] + d[8]) / 1e6 / f,
         (unsigned long long)atomic_load(&c_parts), (unsigned long long)atomic_load(&c_chunks), (unsigned long long)atomic_load(&c_chunk_fail));
     census_ident(f);
+    {   // [cullperf 29.11] what the cull costs and where its packets are
+        static uint64_t lh[H_N], l_cf, l_cfd, l_sd;
+        uint64_t h[H_N], dh[H_N]; for (int k = 0; k < H_N; k++) { h[k] = hsum(k); dh[k] = h[k] - lh[k]; lh[k] = h[k]; }
+        const uint64_t cf = atomic_load(&c_cf), cfd = atomic_load(&c_cf_disp), sd = atomic_load(&c_sh_direct);
+        const uint64_t dcf = cf - l_cf, dcfd = cfd - l_cfd, dsd = sd - l_sd; l_cf = cf; l_cfd = cfd; l_sd = sd;
+        const double tt = (double)(dh[H_BT0] + dh[H_BT0 + 1] + dh[H_BT0 + 2] + dh[H_BT0 + 3] + dh[H_BT0 + 4]);
+        char hb[320]; int o = 0; static const char *const kb[5] = {"<64", "64-255", "256-1023", "1024-4095", ">=4096"};
+        for (int b = 0; b < 5; b++) o += snprintf(hb + o, sizeof hb - (size_t)o, "%s%s %.0f (%.0f %% of the triangles)", b ? ", " : "", kb[b], (double)dh[H_B0 + b] / f, tt > 0 ? 100.0 * (double)dh[H_BT0 + b] / tt : 0.0);
+        const uint64_t pk = atomic_load(&c_pw_pk), pt = atomic_load(&c_pw_t);
+        LOG("[vkn] ncull cost/10s [cullperf] (tests %d, _MIN %d, _PARREC %d, _BAR %d): a frame: packets below _MIN not culled %.1f (%.3f M triangles; their shading draws direct, sampled "
+            "%.0f), noted %.1f by size (triangles): %s; note %.0f ns a packet; pre-pass chunk batches dispatched in the tail %.2f (%.2f tails); since start, CULL=2 sampled packets "
+            "%llu (%llu triangles): ALL triangles out of the frustum %llu (%.1f %% of the packets, %.1f %% of their triangles), all culled by any test %llu (%.1f %%, %.1f %%) - "
+            "the most a whole-packet cull could save", g_tests, g_min, g_par, g_bar, (double)dh[H_SMALL] / f, (double)dh[H_SMALL_T] / f / 1e6, (double)dsd / f, (double)dh[H_NOTED] / f, hb,
+            dh[H_NOTED] ? (double)dh[H_NOTE_NS] / (double)dh[H_NOTED] : 0.0, (double)dcfd / f, (double)dcf / f, (unsigned long long)pk, (unsigned long long)pt,
+            (unsigned long long)atomic_load(&c_pw_fr), pk ? 100.0 * (double)atomic_load(&c_pw_fr) / (double)pk : 0.0, pt ? 100.0 * (double)atomic_load(&c_pw_fr_t) / (double)pt : 0.0,
+            (unsigned long long)atomic_load(&c_pw_all), pk ? 100.0 * (double)atomic_load(&c_pw_all) / (double)pk : 0.0, pt ? 100.0 * (double)atomic_load(&c_pw_all_t) / (double)pt : 0.0);
+    }
     {   // [3.15б fix 27.11]
         static uint64_t l_multi; const uint64_t mu = atomic_load(&c_multi), dmu = mu - l_multi; l_multi = mu;
         const uint64_t sh = atomic_load(&c_s1_short), be = atomic_load(&c_s1_beyond), tp = atomic_load(&c_topo), di = atomic_load(&c_draw_ib), dm = atomic_load(&c_draw_ib_moved),
@@ -1547,10 +1640,18 @@ uint64_t etr_vkn_ncull_stat(const char *nm) {
         {"w_recdiff", &c_w_recdiff}, {"w_bound", &c_w_bound}, {"w_changed", &c_w_changed}, {"w_chg_ix", &c_w_chg_ix}, {"w_fs", &c_w_fs}, {"w_fs_t", &c_w_fs_t},
         {"w_over", &c_w_over}, {"w_cut", &c_w_cut}, {"w_exact", &c_w_exact}, {"w_perm", &c_w_perm}, {"w_ok", &c_w_ok}};   // [cull7 28.11]
     if (!strcmp(nm, "full")) return (uint64_t)atomic_load(&g_full);
+    static const struct { const char *n; int k; } h[] = {{"noted", H_NOTED}, {"tris", H_TRIS}, {"tested", H_TESTED}, {"pc_hit", H_PCHIT}, {"small", H_SMALL}, {"small_t", H_SMALL_T}};   // [cullperf]
+    for (unsigned i = 0; i < sizeof h / sizeof *h; i++) if (!strcmp(h[i].n, nm)) return hsum(h[i].k);
+    if (!strcmp(nm, "chunks_flush")) return atomic_load(&c_cf);
+    if (!strcmp(nm, "chunks_disp")) return atomic_load(&c_cf_disp);
+    if (!strcmp(nm, "pw_pk")) return atomic_load(&c_pw_pk);
+    if (!strcmp(nm, "pw_fr")) return atomic_load(&c_pw_fr);
+    if (!strcmp(nm, "pw_all")) return atomic_load(&c_pw_all);
     for (unsigned i = 0; i < sizeof t / sizeof *t; i++) if (!strcmp(t[i].n, nm)) return atomic_load(t[i].c);
     return 0;
 }
 void etr_vkn_ncull_test_safe(int on) { g_safe = on; }
+void etr_vkn_ncull_test_cfg(int tests, int min, int par, int bar) { g_tests = tests & 7; g_min = min; g_par = par; g_bar = bar; }   // [cullperf 29.11]
 void etr_vkn_ncull_test_every(int n) { g_every = n > 0 ? n : 1; }   // [cull5 28.11]
 void etr_vkn_ncull_test_s1every(int n) { g_s1every = n > 0 ? n : 1; }   // [cull7 28.11]
 void etr_vkn_ncull_test_s1check(void) {   // [cull7 28.11] host tests: the shading parts checked now (the mock's copies are done at once), the K ring self-checked
@@ -1576,6 +1677,8 @@ void etr_vkn_ncull_test_reset(int mode, int writer) {
     c_p_seen = c_p_copied = c_p_same = c_p_changed = c_p_zero = c_p_zero_ch = c_p_odd = c_p_undone = c_p_nopass = c_p_nopiece = c_p_cpu_nz = 0; g_p_told = 0; if (g_src) memset(g_src, 0, (size_t)LREG * 16384 * sizeof *g_src);   // [cull5] [cull6]
     for (int i = 0; i < ETR_NC_I_N; i++) c_ident[i] = 0;
     c_tested = 0;
+    for (int i = 0; i < CTXN; i++) for (int k = 0; k < H_N; k++) atomic_store(&g_c[i].h[k], 0);   // [cullperf]
+    c_sh_direct = c_cf = c_cf_disp = c_pw_pk = c_pw_t = c_pw_fr = c_pw_fr_t = c_pw_all = c_pw_all_t = 0;
     for (int i = 0; i < ETR_NC_L_N; i++) c_lost[i] = c_lost_told[i] = 0;
     for (int i = 0; i < ETR_NC_W_N; i++) c_flush[i] = 0;
 }
