@@ -37,6 +37,11 @@ void etr_vkn_texfill_install(void);
 // staging memory, or the pool's own buffer with DM_VK_NATIVE_TEXFILL_SRC=1), the copy goes into the frame prologue (vkn_mtf_prologue: before
 // every command buffer submitted after this call). Returns the subresources queued (0 = none: skipped or failed, counted by reason).
 int etr_vkn_texfill(const etr_tf_tex *t, int kind, unsigned level, unsigned layer0, unsigned nlayers);
+// [3.2 29.11] DM_VK_NATIVE_FILL_GPU >= 1: slices [z0, z0 + nz) of level `level` of a 3D texture only (WriteTexels names them); at =0, or
+// for a texture that is not 3D, = etr_vkn_texfill(t, kind, level, z0, nz).
+int etr_vkn_texfill_z(const etr_tf_tex *t, int kind, unsigned level, unsigned z0, unsigned nz);
+// [3.2] host tests: {3D slice parts, slices, their bytes, rows padded to 4 bytes, =2 equal, =2 MISMATCH, WriteTexels naming slices, CPU route fills}
+void etr_vkn_texfill_fg_stats(uint64_t out[8]);
 // The subresources of t whose storage overlaps bytes [off, off + n) of the storage (a FlushMappedRange over it).
 int etr_vkn_texfill_range(const etr_tf_tex *t, int kind, uint64_t off, uint64_t n);
 // Staging memory of finished fills back; verify (=2) comparisons of finished read-backs. Census and fills call it; tests too.
