@@ -464,13 +464,13 @@ int main(void) {
     CHECK(run(run_off, "run_off", out, sizeof out) == 0); HAS("DM_VK_NATIVE_TEX=0: route B textures off");
     CHECK(run(run_build, "run_build", out, sizeof out) == 0); HAS("(StreamUpload) = d105c3ff a9117bfd d503201f a9126ffc: not the expected build, nothing patched, textures off");
     CHECK(run(run_zero, "run_zero", out, sizeof out) == 0); CHECK(strstr(out, "[vkn]") == NULL);
-    CHECK(run(run_alias, "run_alias", out, sizeof out) == 0);
-    CHECK(run(run_rtalias, "run_rtalias", out, sizeof out) == 0);   // [3.1 29.11]
-    HAS("[vkn] rtalias [3.1] (DM_VK_NATIVE_RTALIAS=1, depth 0): images on shared target memory 3 "); HAS("in 1 groups = "); HAS("placed 3 (groups made 1, joined 2), own memory 0 (none)");
-    HAS("[3.1] on shared target memory 3 in 1 groups ");   // [С4/1 fast30]
+    CHECK(run(run_alias, "run_alias", out, sizeof out) == 0);   // [С4/1 fast30]
     HAS("[vkn] alias [С4/1 fast30]: DM_VK_NATIVE_ALIAS=1 (on;");
     HAS("[vkn] alias [С4/1 fast30] (DM_VK_NATIVE_ALIAS=1): creations over live storage 2 of 3 (overlapping pairs 3); by best class, target-target / target-sampled / sampled-sampled: same start + same description 1/0/0, same start + flags only 0/0/0, same start + format of the same size class 0/0/0, same start + other shape 1/0/0");
     HAS("ONE image shared: 1 (same description 1, flags only 0, other format 0; live now 1 textures");
+    CHECK(run(run_rtalias, "run_rtalias", out, sizeof out) == 0);   // [3.1 29.11]
+    HAS("[vkn] rtalias [3.1] (DM_VK_NATIVE_RTALIAS=1, depth 0): images on shared target memory 3 "); HAS("in 1 groups = "); HAS("placed 3 (groups made 1, joined 2), own memory 0 (none)");
+    HAS("[3.1] on shared target memory 3 in 1 groups ");
     CHECK(run(run_bufwr, "run_bufwr", out, sizeof out) == 0);   // [bufwr 28.11]
     HAS("[vkn] tex bufwrite [28.11]: ctx 11 ClearBuffer of"); HAS("whole + ClearBuffer 0 4 (cleared to zero), whole + ClearBuffer of a value 1, whole + copy 1, partial 1; of them filled from the storage (not GPU-written) 1");
     CHECK(run(run_samp_ghostfix, "run_samp_ghostfix", out, sizeof out) == 0);   // [ghostfix]
