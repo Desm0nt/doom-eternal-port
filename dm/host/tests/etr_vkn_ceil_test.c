@@ -78,7 +78,9 @@ static void one(uint32_t mask, int light) {
     CHECK_EQ(etr_vkn_ceil_stat(ETR_CEIL_N_ZERO_NOROOM), 0); CHECK_EQ(etr_vkn_ceil_stat(ETR_CEIL_N_FS_NONE), 0);
     g_since = mk_seq; frame_v(1);   // a second frame (the other ring slot): the pipelines found again, the same rules
     { pass_scan q5, q7; scan(g_cb5, stub0, 6, &q5); scan(g_cb7, stub, 6, &q7); CHECK_EQ(q5.draws, 3); CHECK_EQ(q7.draws, 71);
-      if (mask & ETR_CEIL_OPQ_ZERO) CHECK_EQ(q7.zero, 71); if (mask & ETR_CEIL_PRE_SC1) CHECK_EQ(q5.sc_other, 0); if (mask & ETR_CEIL_OPQ_CULL) CHECK_EQ(q7.cull_both, q7.binds); }
+      if (mask & ETR_CEIL_OPQ_ZERO) { CHECK_EQ(q7.zero, 71); }
+      if (mask & ETR_CEIL_PRE_SC1) { CHECK_EQ(q5.sc_other, 0); }
+      if (mask & ETR_CEIL_OPQ_CULL) { CHECK_EQ(q7.cull_both, q7.binds); } }
     etr_vkn_ceil_census();
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
     fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
