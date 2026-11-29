@@ -257,6 +257,7 @@ static void b_twin(void) {
     tw_census();
 }
 
+#ifndef ETR_DL_NO_MAIN   // [5.1b 30.11] etr_vkn_ceil_test.c includes this file for its twin helpers (it has its own main)
 static void line_of(const char *out, const char *key, char *l, size_t n) {
     const char *b = strstr(out, key); snprintf(l, n, "%s", "?");
     if (b) { snprintf(l, n, "%.*s", (int)n - 1, b); char *e = strchr(l, '\n'); if (e) *e = 0; }
@@ -322,3 +323,4 @@ int main(void) {
     printf("etr_vkn_dl_test: %d checks passed\n", g_checks);
     return 0;
 }
+#endif

@@ -1038,9 +1038,19 @@ void vkCmdSetScissor(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkRec
 // marks a draw the predicate discarded. mk_cond_ext: vkGetDeviceProcAddr hands out the two entry points.
 static uint32_t mk_draw_samples = 1; static int mk_cond_ext;
 static mk_obj *mk_q_pool; static uint32_t mk_q_idx; static int mk_q_on;
-static int mk_cond_on, mk_cond_pass; static uint64_t mk_cond_draws, mk_cond_discarded;
+static uint64_t mk_cond_draws, mk_cond_discarded;
+// [5.1b 30.11] the active conditional block is the state of ITS command buffer (Vulkan's rule): several threads record buffers at once
+// (P3's chunks), each with its own blocks; the first 64 buffers that begin one keep a slot (then slot 0 is shared, as before)
+typedef struct { VkCommandBuffer cb; int on, pass; } mk_cond_st;
+static mk_cond_st mk_conds[64];
+static mk_cond_st *mk_cond_of(VkCommandBuffer cb) {   // under mk_mu
+    for (int i = 0; i < 64; i++) if (mk_conds[i].cb == cb) return &mk_conds[i];
+    for (int i = 0; i < 64; i++) if (!mk_conds[i].cb) { mk_conds[i].cb = cb; return &mk_conds[i]; }
+    return &mk_conds[0];
+}
 static void mk_q_draw(mk_ev *e) {   // under mk_mu
-    if (mk_cond_on) { mk_cond_draws++; if (!mk_cond_pass) { e->u[7] = 1; mk_cond_discarded++; return; } }
+    const mk_cond_st *cs = mk_cond_of(e->cb);
+    if (cs->on) { mk_cond_draws++; if (!cs->pass) { e->u[7] = 1; mk_cond_discarded++; return; } }
     if (mk_q_on && mk_q_pool) mk_q_pool->qocc[mk_q_idx] += mk_draw_samples;
 }
 void vkCmdBeginQuery(VkCommandBuffer cb, VkQueryPool p, uint32_t q, VkQueryControlFlags fl) {
@@ -1079,14 +1089,16 @@ static void VKAPI_CALL mk_begin_cond(VkCommandBuffer cb, const VkConditionalRend
     mk_obj *b = mk_find(MK_H(bi->buffer), MK_BUFFER); uint32_t v = 1;
     if (!b || !(b->usage & VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT) || bi->offset % 4 || bi->offset + 4 > b->size) mk_err("vkCmdBeginConditionalRenderingEXT: bad buffer / offset");
     else if (b->cpu) memcpy(&v, (const uint8_t *)b->cpu + bi->offset, 4);
-    if (mk_cond_on) mk_err("vkCmdBeginConditionalRenderingEXT: already active");
-    mk_cond_on = 1; mk_cond_pass = (v != 0) != ((bi->flags & VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT) != 0); e->u[1] = v;
+    mk_cond_st *cs = mk_cond_of(cb);
+    if (cs->on) mk_err("vkCmdBeginConditionalRenderingEXT: already active");
+    cs->on = 1; cs->pass = (v != 0) != ((bi->flags & VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT) != 0); e->u[1] = v;
     pthread_mutex_unlock(&mk_mu);
 }
 static void VKAPI_CALL mk_end_cond(VkCommandBuffer cb) {
     pthread_mutex_lock(&mk_mu); mk_cmd(cb, "vkCmdEndConditionalRenderingEXT", MK_E_END_COND);
-    if (!mk_cond_on) mk_err("vkCmdEndConditionalRenderingEXT: not active");
-    mk_cond_on = 0; pthread_mutex_unlock(&mk_mu);
+    mk_cond_st *cs = mk_cond_of(cb);
+    if (!cs->on) mk_err("vkCmdEndConditionalRenderingEXT: not active");
+    cs->on = 0; pthread_mutex_unlock(&mk_mu);
 }
 // [pool fix 2] VK_KHR_map_memory2 + VK_EXT_map_memory_placed (mk_placed_ext = 1: vkGetDeviceProcAddr hands both out). A placed map moves the
 // memory's host backing to the address (mremap: MAP_FIXED semantics, whatever was there is gone; the bound buffers follow); mk_placed_extra =

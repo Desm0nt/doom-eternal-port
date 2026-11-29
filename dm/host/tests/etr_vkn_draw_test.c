@@ -92,12 +92,13 @@ void vkCmdDrawIndexedIndirect(VkCommandBuffer cb, VkBuffer b, VkDeviceSize off, 
     if (!mk_find(MK_H(b), MK_BUFFER)) mk_err("vkCmdDrawIndexedIndirect: dead buffer");
     g_ind_draws++; pthread_mutex_unlock(&mk_mu);
 }
-static int g_dyn_ref, g_dyn_cmp, g_dyn_wr, g_dyn_bias, g_dyn_lw; static float g_bias_clamp = -1;
-static void VKAPI_CALL t_ref(VkCommandBuffer c, VkStencilFaceFlags f, uint32_t v) { (void)c; (void)f; (void)v; g_dyn_ref++; }
-static void VKAPI_CALL t_cmp(VkCommandBuffer c, VkStencilFaceFlags f, uint32_t v) { (void)c; (void)f; (void)v; g_dyn_cmp++; }
-static void VKAPI_CALL t_wr(VkCommandBuffer c, VkStencilFaceFlags f, uint32_t v) { (void)c; (void)f; (void)v; g_dyn_wr++; }
-static void VKAPI_CALL t_bias(VkCommandBuffer c, float a, float cl, float s) { (void)c; (void)a; (void)s; if (cl > g_bias_clamp) g_bias_clamp = cl; g_dyn_bias++; }
-static void VKAPI_CALL t_lw(VkCommandBuffer c, float w) { (void)c; (void)w; g_dyn_lw++; }
+static int g_dyn_ref, g_dyn_cmp, g_dyn_wr, g_dyn_bias, g_dyn_lw; static float g_bias_clamp = -1;   // [5.1b 30.11] atomics / a lock: etr_vkn_ceil_test records on PARREC's worker threads too
+static pthread_mutex_t g_dyn_mu = PTHREAD_MUTEX_INITIALIZER;
+static void VKAPI_CALL t_ref(VkCommandBuffer c, VkStencilFaceFlags f, uint32_t v) { (void)c; (void)f; (void)v; __atomic_fetch_add(&g_dyn_ref, 1, __ATOMIC_RELAXED); }
+static void VKAPI_CALL t_cmp(VkCommandBuffer c, VkStencilFaceFlags f, uint32_t v) { (void)c; (void)f; (void)v; __atomic_fetch_add(&g_dyn_cmp, 1, __ATOMIC_RELAXED); }
+static void VKAPI_CALL t_wr(VkCommandBuffer c, VkStencilFaceFlags f, uint32_t v) { (void)c; (void)f; (void)v; __atomic_fetch_add(&g_dyn_wr, 1, __ATOMIC_RELAXED); }
+static void VKAPI_CALL t_bias(VkCommandBuffer c, float a, float cl, float s) { (void)c; (void)a; (void)s; pthread_mutex_lock(&g_dyn_mu); if (cl > g_bias_clamp) g_bias_clamp = cl; pthread_mutex_unlock(&g_dyn_mu); __atomic_fetch_add(&g_dyn_bias, 1, __ATOMIC_RELAXED); }
+static void VKAPI_CALL t_lw(VkCommandBuffer c, float w) { (void)c; (void)w; __atomic_fetch_add(&g_dyn_lw, 1, __ATOMIC_RELAXED); }
 
 static int g_checks, g_fails;
 #define CHECK(c) do { __atomic_add_fetch(&g_checks, 1, __ATOMIC_RELAXED); if (!(c)) { __atomic_add_fetch(&g_fails, 1, __ATOMIC_RELAXED); fprintf(stdout, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)

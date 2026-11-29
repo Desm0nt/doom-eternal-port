@@ -100,13 +100,14 @@ for v in plain asan tsan; do
 done
 # [5.1 29.11] etr_vkn_ceil_test.c: DM_VK_NATIVE_CEIL, each bit of the mask (and 0, and 0x77) on the draw test's whole stack (it includes
 # etr_vkn_draw_test.c): only the bit's pass changes, the validator stays clean. Plain, ASan and TSan.
+# [5.1b 30.11] it includes etr_vkn_dl_test.c (the twins) and drives PARREC with real draws: + hle_etr_vkn_wrap.c; "PATHS" lines = every path.
 t=etr_vkn_ceil_test
 for v in plain asan tsan; do
     f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
-    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $COMMON -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $COMMON dm/host/hle_etr_vkn_wrap.c -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
     grep -i warning $B/build_${t}_$v.txt | head -10
     ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
-    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^CEIL " $B/out_${t}_$v.txt
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^CEIL |^PATHS |^  coverage" $B/out_${t}_$v.txt
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|missing|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
 done
 # [3.3 26.11] etr_vkn_warm_test.c: the warm-up's first / second launch (and off, =2, driver update, seed, seed verify, torn list, "в") on

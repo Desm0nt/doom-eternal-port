@@ -2771,6 +2771,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
             else bnd.ceil = (uint8_t)(bnd.ceil & ~VKN_PSO_CEIL_FS);
         }
         if (bnd.ceil & VKN_PSO_CEIL_CULL) etr_vkn_ceil_note(ETR_CEIL_N_CULL, 1);
+        etr_vkn_ceil_draw(i, bnd.ceil, g->skey[4]);   // [5.1b 30.11] the coverage (the pass of i: the engine context or a PARREC chunk)
     }
     // [3.8 26.11] an order-free draw (hle_etr_vkn_sort.h) with nothing for the visibility layer to record goes into the context's list,
     // with everything it binds by value - [3.7] its 32 bytes of push constants too (read now: a later update must not reach it), pushed by

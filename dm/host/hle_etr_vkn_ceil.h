@@ -13,6 +13,8 @@
 //   0x80   OPAQUE (7)                  fragment stage = a constant writer (own FS only)         the material's pixel shader text
 //   0x100  the full-screen light       fragment stage = a constant writer                       the light shader text
 //          (fs key DM_VK_NATIVE_CEIL_LIGHT, default 4d47d50a08522a1c, any context)
+// [5.1b 30.11] "DEPTH_OCCLUSION (5)" / "OPAQUE (7)" = the pass: the engine context AND PARREC's chunk recorders of it (13..16 / 17..20,
+// hle_etr_vkn_ctx.h) - on the phone the lists are recorded on the chunks (5.1 changed only the 1-3 % of the draws left on 5 / 7).
 // "instanceCount 0": every draw of the pass is recorded as vkCmdDrawIndexedIndirect of a record of the context's ring {indexCount (the
 // direct draw's count, 0 for an indirect one: the GPU's count is not known here), 0, 0, 0, 0} - the shape of a hidden "в" draw (vis fold).
 // The scissor bits change only what reaches the command buffer (hle_etr_vkn_state.c flush / packet values); the pass plan's render area,
@@ -47,6 +49,13 @@ uint8_t etr_vkn_ceil_key(int ctx, uint64_t fs_key, int has_fs);
 // The scissor of a draw of context ctx as it is recorded: 1 = *r became 1x1 at its origin (an empty one stays empty).
 int etr_vkn_ceil_scissor(int ctx, VkRect2D *r);
 int etr_vkn_ceil_zero(int ctx);   // 1 = the draws of ctx are recorded with instanceCount 0
+// [5.1b 30.11] the pass of a recorder index: 0 = the pre-pass (DEPTH_OCCLUSION 5 and PARREC's pre-pass chunks 13..16), 1 = OPAQUE (7 and the
+// shading chunks 17..20), -1 = another context. Every answer above goes by it.
+int etr_vkn_ceil_pass(int ctx);
+// [5.1b] the coverage: called once for every draw at the point its pipeline bits are chosen (key = its vkn_pso_key.ceil, fs_key = its
+// program's fragment key); counted by pass: on the engine context / on a chunk, changed by a bit of the mask. out = {context, chunks, changed}.
+void etr_vkn_ceil_draw(int ctx, uint8_t key, uint64_t fs_key);
+void etr_vkn_ceil_cov(int pass, uint64_t out[3]);
 // The stub fragment module with nrt colour outputs (0..8; made once each, any thread). VK_NULL_HANDLE = not made (counted).
 VkShaderModule etr_vkn_ceil_fs(uint32_t nrt);
 const uint32_t *etr_vkn_ceil_fs_words(uint32_t nrt, size_t *n);   // its SPIR-V (host tests)

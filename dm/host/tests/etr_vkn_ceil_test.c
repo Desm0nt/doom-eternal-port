@@ -9,14 +9,20 @@
 //                 OPAQUE fragment -> every pipeline of the pass has the constant stub as its fragment module; light -> the program whose
 //                 fragment key is the light key gets the stub in any pass (the test names program A's key as the light);
 //   0x77          the six geometry bits together.
+//   [5.1b 30.11] paths: a frame through EVERY way the phone records a draw of the two passes (DM_VK_NATIVE_VIS=3 "в" with the folded
+//                 shading conditions 2.2, the 2.1 draw twins W_Draw_B / W_Draw_C / W_DrawInd that the own loops 2.3 / 2.4 call, at
+//                 DIRECTDRAW=1 (default) and 0, plain NVN draws, PARREC P3 splitting both lists into 3 chunks on shadow contexts on worker
+//                 threads + the tail): each bit changes ALL draws of its pass in part A, every chunk and the tail; the other pass stays as
+//                 at mask 0; the coverage counters (etr_vkn_ceil_cov) see every draw of the pass, all of them changed.
 // Build + run: dm/host/tests/etr_vkn_test.sh (ETR_ONLY=etr_vkn_ceil_test for this one).
-#define main etr_vkn_draw_test_main
+#define ETR_DL_NO_MAIN   // [5.1b] the dl test (the draw test + the twins on its stack), without its main
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
-#include "etr_vkn_draw_test.c"
+#include "etr_vkn_dl_test.c"
 #pragma GCC diagnostic pop
-#undef main
 #include "../hle_etr_vkn_ceil.h"
+#include "../hle_etr_vkn_parrec.h"
+#include "../hle_etr_vkn_ctx.h"
 #include "../../gfx/vkn/vkn_pso.h"
 
 typedef struct { int draws, ind, zero, zero_count_ok, sc1, sc_other, binds, cull_both, stub, fs_binds; } pass_scan;
@@ -125,6 +131,184 @@ static void c_words(void) {
     }
     size_t a = 0, b = 0; CHECK(etr_vkn_ceil_fs_words(9, &a) == etr_vkn_ceil_fs_words(8, &b) && a == b);   // (clamped)
 }
+// ---------------------------------------------------------------- [5.1b 30.11] every recording path of the two passes
+// The engine's two parallel loops as C stand-ins with the image's structure (as etr_vkn_parrec_test.c): chunk i records into context
+// [[arg] + 8 i] (its +0x6c8 command buffer, the twins' state block at +0x110); chunk 0 does the setup, draws part A, asks the range (PARREC
+// splits the list into K chunks on shadow contexts, worker threads), draws the tail; chunks >= 1 set viewport / scissor (the targets only
+// when the context's cache names others) and draw their range. A pre-pass surface = ResetCounter + W_Draw_C (the twin the own loop 2.3
+// calls) or a plain draw + ReportCounter (the "в" bracket); a shading surface = SetRenderEnableConditional on its slot (folded at
+// DM_VK_NATIVE_VIS_FOLD=1, 2.2) + W_Draw_B / W_DrawInd (the twins of 2.4) or a plain draw.
+enum { PT_NS = 30, PT_L_PRE = 0x300028, PT_L_OP = 0x100008, PT_K = 3, PT_CBS = 16 };
+typedef struct { uint64_t blk_ptr, cnt_ptr; int32_t i, limit; uint32_t z18, z1c; } pt_job;
+static uint8_t *pt_list[2]; static uint8_t pt_arg[2][0x200] __attribute__((aligned(16))); static uint64_t pt_ctxarr[2][2]; static uint8_t pt_zero[64];
+static pthread_mutex_t pt_mu = PTHREAD_MUTEX_INITIALIZER;
+static VkCommandBuffer pt_chunk_cb[2][PT_CBS]; static int pt_nchunk[2];   // the chunk recordings of this frame (by pass)
+static void pt_chunk_add(int w, VkCommandBuffer cb) {
+    pthread_mutex_lock(&pt_mu);
+    int have = 0; for (int k = 0; k < pt_nchunk[w]; k++) have |= pt_chunk_cb[w][k] == cb;
+    if (!have && pt_nchunk[w] < PT_CBS) pt_chunk_cb[w][pt_nchunk[w]++] = cb;
+    pthread_mutex_unlock(&pt_mu);
+}
+static void pt_state(uint8_t *x, void *cb, int fs) {   // the twins' state block (tw_begin's words) of the context x
+    uint8_t *st = x + 0x110;
+    *(uint64_t *)(st + 0x5b8) = (uint64_t)(uintptr_t)cb;
+    *(int32_t *)(st + 0x5a8) = -1; *(int32_t *)(st + 0x5ac) = -1;
+    *(uint64_t *)(st + 0x328) = A(P_R2); *(uint64_t *)(st + 0x330) = 0x10000;
+    *(uint64_t *)(st + 0x388) = A(0x1800); *(uint64_t *)(st + 0x390) = 256;
+    st[0x6d] = (uint8_t)fs;
+}
+static void pt_twin(uint8_t *x, uint32_t k, int kind) {   // kind 0 W_Draw_B, 1 W_Draw_C, 2 W_DrawInd (the record at 0x3100)
+    uint8_t *st = x + 0x110; uint8_t rec[12] = {0};
+    const uint64_t ra = A(P_REC + 256 * (uint64_t)(k % 256)), rb = A(P_MAT + 0x100 * (uint64_t)(k / 2 % NMAT));
+    *(uint64_t *)(st + 0x308) = ra; *(uint64_t *)(st + 0x310) = 0x10000; *(uint64_t *)(st + 0x318) = rb; *(uint64_t *)(st + 0x320) = 0x10000;
+    *(uint64_t *)(st + 0x3e8) = ra; *(uint64_t *)(st + 0x3f0) = 0x10000; *(uint64_t *)(st + 0x3f8) = rb; *(uint64_t *)(st + 0x400) = 0x10000;
+    if (kind == 2) etr_vkn_wrap_draw_ind(st, rec, g_wP, g_wpar, 1, g_wgeo[0], 0, A(0x3100), 0, A(0x3000));
+    else if (kind == 1) etr_vkn_wrap_draw_c(st, rec, g_wP, g_wpar, 1, g_wgeo[0], 0, k);
+    else etr_vkn_wrap_draw_b(st, rec, g_wP, g_wpar, 1, g_wgeo[0], 0);
+}
+static void pt_surface(uint8_t *x, void *cb, int w, uint32_t s) {
+    if (!w) {   // the pre-pass: the bracket of slot s around W_Draw_C (every 4th: a plain draw)
+        reset_c(cb);
+        if (s % 4 == 3) draw_el(cb, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000)); else pt_twin(x, s, 1);
+        report_c(cb, A(SURF) + 32 * s);
+        return;
+    }
+    cond_c(cb, A(SURF) + 32 * s);   // the shading: the slot's condition (2.2 folds it into the draw's record), then W_Draw_B / W_DrawInd / plain
+    if (s % 7 == 5) pp_draw(cb, s); else pt_twin(x, s, s % 5 == 2 ? 2 : 0);
+}
+static void pt_setup_pass(uint8_t *x, void *cb, int w) {   // chunk 0's setup (the game's: targets, viewport / scissor, program, streams)
+    const int c = w ? 7 : 5;
+    if (w) { engine_cache(c, &g_tex[c], &g_tex[CTX_N], 0x4000); pp_begin(cb, c); }   // OPAQUE: program P (VS + FS), its blocks
+    else {
+        engine_cache(c, NULL, &g_tex[CTX_N], 0x4000); setrt(cb, NULL, &g_tex[CTX_N]); set4(i_vp, cb, 0, 0, 64, 32); set4(i_sc, cb, 0, 0, 64, 32);
+        bind_prog(cb, g_prog[1]);   // the pre-pass: the vertex-only program B (the "в" writer variant)
+        const NVNbufferRange b1 = {A(0x1500), 256}, v0 = {A(0x2000), 64 * 16}; bind_ubos(cb, NVN_SHADER_STAGE_VERTEX, 1, 1, &b1); bind_vbs(cb, 0, 1, &v0);
+    }
+    pt_state(x, cb, w);
+    *(uint64_t *)(x + 0x980) = 0x5254000000ull + (uint64_t)w;   // (the engine's target cache: the chunks' copies skip SetRenderTargets)
+}
+static void pt_loop(void *jv, void *av, int w) {
+    const pt_job *j = jv; uint8_t *arg = av; const int ci = j->i;
+    uint8_t *x = (uint8_t *)(uintptr_t)((const uint64_t *)(uintptr_t)*(const uint64_t *)arg)[ci];
+    void *cb = (void *)(uintptr_t)*(const uint64_t *)(x + 0x6c8);
+    const uint8_t *list = *(uint8_t *const *)(arg + (w ? 0xc8 : 0x68));
+    if (ci == 0) {
+        pt_setup_pass(x, cb, w);
+        for (uint32_t s = 0; s < 4; s++) pt_surface(x, cb, w, 100 + s);   // part A: a few surfaces before the range (slots 100..)
+    } else {
+        if (*(uint64_t *)(x + 0x980) != 0x5254000000ull + (uint64_t)w) { const tex_t *col = w ? &g_tex[7] : NULL; setrt(cb, col, &g_tex[CTX_N]); }
+        set4(i_vp, cb, 0, 0, 64, 32); set4(i_sc, cb, 0, 0, 64, 32);
+        etr_vkn_rec *r = etr_vkn_rec_cur(cb); CHECK(r != NULL); if (r) { CHECK(etr_vkn_rec_ctx_index(r) >= ETR_CTX_CHUNK0); pt_chunk_add(w, etr_vkn_rec_cb(r)); }
+    }
+    const uint64_t rg = etr_vkn_parrec_range(jv, arg, list, (uint32_t)ci, (uint32_t)w);
+    for (uint32_t s = (uint32_t)rg; s < (uint32_t)(rg >> 32); s++) pt_surface(x, cb, w, s);
+    if (ci == 0) for (uint32_t s = 0; s < 2; s++) pt_surface(x, cb, w, 110 + s);   // the tail (after the split: the parent's tail buffer)
+}
+static void pt_pre(void *j, void *a) { pt_loop(j, a, 0); }
+static void pt_op(void *j, void *a) { pt_loop(j, a, 1); }
+// what the cbs of a set recorded since g_since (scan's rules over several buffers)
+static void scan_n(const VkCommandBuffer *cbs, int n, VkShaderModule stub, pass_scan *o) {
+    memset(o, 0, sizeof *o);
+    for (int k = 0; k < n; k++) {
+        pass_scan q; scan(cbs[k], stub, 6, &q);
+        o->draws += q.draws; o->ind += q.ind; o->zero += q.zero; o->sc1 += q.sc1; o->sc_other += q.sc_other; o->binds += q.binds; o->cull_both += q.cull_both;
+        o->stub += q.stub; o->fs_binds += q.fs_binds;
+        o->zero_count_ok += q.zero_count_ok;
+    }
+}
+static int g_pt_draws[2];
+static void pt_frame(int f, uint32_t mask, uint64_t cov0[2][3], int split) {
+    const int slot = f & 1;
+    for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][slot], UINT64_MAX); begin(cbuf(c, slot)); }
+    VkCommandBuffer part_a[2], tail[2];
+    g_since = mk_seq; pt_nchunk[0] = pt_nchunk[1] = 0;
+    for (int w = 0; w < 2; w++) {
+        const int c = w ? 7 : 5; void *cx = cbuf(c, slot);
+        part_a[w] = etr_vkn_rec_cb(etr_vkn_rec_cur(cx));
+        *(uint64_t *)(g_ctx[c] + 0x6c8) = (uint64_t)(uintptr_t)cx;
+        pt_job j; memset(&j, 0, sizeof j); j.limit = 1;
+        pt_loop(&j, pt_arg[w], w);
+        tail[w] = etr_vkn_rec_cb(etr_vkn_rec_cur(cx));
+    }
+    for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, slot))); qfence(&g_slot_sync[c][slot]); }
+    qfence(&g_frame_sync[slot]); flush(); swait(&g_frame_sync[slot], UINT64_MAX);
+    const VkShaderModule stub = (mask & ETR_CEIL_OPQ_FS) ? etr_vkn_ceil_fs(1) : VK_NULL_HANDLE;
+    for (int w = 0; w < 2; w++) {
+        VkCommandBuffer all[PT_CBS + 2]; int n = 0;
+        all[n++] = part_a[w]; if (tail[w] != part_a[w]) all[n++] = tail[w];
+        for (int k = 0; k < pt_nchunk[w]; k++) all[n++] = pt_chunk_cb[w][k];
+        pass_scan p, ch; scan_n(all, n, w ? stub : VK_NULL_HANDLE, &p); scan_n(all + (n - pt_nchunk[w]), pt_nchunk[w], w ? stub : VK_NULL_HANDLE, &ch);
+        uint64_t cov[3]; etr_vkn_ceil_cov(w, cov);
+        const uint64_t cd = cov[0] + cov[1] - cov0[w][0] - cov0[w][1], cc = cov[2] - cov0[w][2], cchunk = cov[1] - cov0[w][1];
+        memcpy(cov0[w], cov, sizeof cov);
+        const uint32_t b = w ? mask >> 4 & 0xf : mask & 0x7;
+        fprintf(stderr, "PATHS %#x f%d %s: buffers %d (chunks %d) draws %d (chunks %d) ind %d zero %d sc1 %d sc %d binds %d cull %d stub %d/%d; coverage %llu (chunks %llu) changed %llu\n",
+                mask, f, w ? "opaque" : "pre", n, pt_nchunk[w], p.draws, ch.draws, p.ind, p.zero, p.sc1, p.sc_other, p.binds, p.cull_both, p.stub, p.fs_binds,
+                (unsigned long long)cd, (unsigned long long)cchunk, (unsigned long long)cc);
+        if (split) {   // (the list was split: K chunk recordings + the tail)
+            CHECK_EQ(pt_nchunk[w], PT_K); CHECK(tail[w] != part_a[w]); CHECK_EQ(ch.draws, PT_NS);
+            if (mask) CHECK_EQ(cchunk, (uint64_t)ch.draws);
+        } else { CHECK_EQ(pt_nchunk[w], 0); CHECK(tail[w] == part_a[w]); CHECK_EQ(cchunk, 0); }   // (the serial frame: one recording)
+        CHECK_EQ(p.draws, PT_NS + 6);                                         // (part A 4, the list, the tail 2)
+        if (!g_pt_draws[w]) g_pt_draws[w] = p.draws; else CHECK_EQ(p.draws, g_pt_draws[w]);
+        if (mask) CHECK_EQ(cd, (uint64_t)p.draws);                           // the coverage sees every draw (the chunks' as chunks)
+        if (b & 1) { CHECK(!split || ch.binds > 0); CHECK_EQ(p.cull_both, p.binds); } else CHECK_EQ(p.cull_both, 0);
+        if (b & 2) { CHECK(!split || ch.sc1 > 0); CHECK(p.sc1 > 0); CHECK_EQ(p.sc_other, 0); } else CHECK_EQ(p.sc1, 0);
+        if (b & 4) { CHECK_EQ(p.ind, p.draws); CHECK_EQ(p.zero, p.draws); CHECK_EQ(p.zero_count_ok, p.draws); } else CHECK_EQ(p.zero, 0);
+        if (w && (b & 8)) { CHECK(!split || ch.fs_binds > 0); CHECK(p.fs_binds > 0); CHECK_EQ(p.stub, p.fs_binds); } else CHECK_EQ(p.stub, 0);
+        if (b) CHECK_EQ(cc, cd);                                              // every draw of a pass with bits changed
+        else if (mask) CHECK_EQ(cc, 0);
+    }
+}
+static void one_paths(uint32_t mask) {
+    if (mask) { char m[16]; snprintf(m, sizeof m, "%#x", mask); setenv("DM_VK_NATIVE_CEIL", m, 1); } else unsetenv("DM_VK_NATIVE_CEIL");
+    setenv("DM_VK_NATIVE_PARREC", "0", 1);   // (the install sees the fake main; the test drives the module through its test door)
+    setenv("DM_VK_NATIVE_VIS", "3", 1); setenv("DM_VK_NATIVE_VIS_FOLD", "1", 1); setenv("DM_VK_NATIVE_WRAP", "1", 1);
+    setenv("DM_VK_NATIVE_WARM", "0", 1); setenv("DM_VK_NATIVE_FBBREAK", "0", 1);
+    mk_feat_vis = 1; mk_cond_ext = 1; dm_vk_cond_render = 1;
+    setup(NULL); prep_p(); tw_setup();
+    *(uint64_t *)(B + 0x76a2978) = A(SURF);
+    const uint32_t indirect[5] = {6, 1, 0, 0, 0}; memcpy(g_mem + 0x3100, indirect, 20);
+    CHECK_EQ(etr_vkn_ceil_mask(), mask);
+    for (int w = 0; w < 2; w++) {
+        pt_list[w] = calloc(1, (size_t)(w ? PT_L_OP : PT_L_PRE) + 64);
+        *(int32_t *)(pt_list[w] + (w ? PT_L_OP : PT_L_PRE)) = PT_NS;
+        pt_ctxarr[w][0] = (uint64_t)(uintptr_t)g_ctx[w ? 7 : 5];
+        *(uint64_t *)pt_arg[w] = (uint64_t)(uintptr_t)pt_ctxarr[w];
+        *(uint64_t *)(pt_arg[w] + 8) = (uint64_t)(uintptr_t)pt_zero;                       // the drawing-mode flags (byte 8 = 0)
+        *(uint64_t *)(pt_arg[w] + (w ? 0xc8 : 0x68)) = (uint64_t)(uintptr_t)pt_list[w];
+    }
+    // frame 0 serial (a list shorter than _MIN): it arms the fold of both contexts (2.2: the first recording after a quiet stretch draws
+    // under conditional blocks, and the mock tracks those as one state at record time - one recording thread only); then 3 split frames
+    etr_vkn_parrec_test_set(pt_pre, pt_op, B, 1, PT_K, 1000);
+    uint64_t cov0[2][3]; memset(cov0, 0, sizeof cov0);
+    pt_frame(0, mask, cov0, 0);
+    etr_vkn_parrec_test_set(pt_pre, pt_op, B, 1, PT_K, 8);
+    for (int f = 1; f < 4; f++) pt_frame(f, mask, cov0, 1);
+    uint64_t ps[4]; etr_vkn_parrec_stats(ps); CHECK_EQ(ps[0], 3); CHECK_EQ(ps[1], 3); CHECK_EQ(ps[3], 0);
+    uint64_t ws[64]; memset(ws, 0, sizeof ws); etr_vkn_wrap_stats(ws);
+    const char *dd = getenv("DM_VK_NATIVE_DIRECTDRAW");
+    fprintf(stderr, "PATHS %#x twins: draws %llu ddraw %llu fused %llu; fold: drawn from a record %llu (draw_fold %llu)\n", mask, (unsigned long long)ws[ETR_WRC_DRAWS],
+            (unsigned long long)ws[ETR_WRC_DDRAW], (unsigned long long)ws[ETR_WRC_FUSED], (unsigned long long)etr_vkn_vis_stat("f_one"), (unsigned long long)etr_vkn_draw_stat("draw_fold"));
+    CHECK(ws[ETR_WRC_DRAWS] > 0); CHECK_EQ(ws[ETR_WRC_FUSED], ws[ETR_WRC_DRAWS]);
+    if (dd && !strcmp(dd, "0")) CHECK_EQ(ws[ETR_WRC_DDRAW], 0); else CHECK_EQ(ws[ETR_WRC_DDRAW], ws[ETR_WRC_DRAWS]);   // the direct path / the fused call
+    CHECK(etr_vkn_vis_stat("f_one") > 0);   // (the shading conditions were drawn from their records: the fold path ran)
+    etr_vkn_ceil_census(); etr_vkn_parrec_census();
+    etr_vkn_parrec_test_stop();
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+static void c_paths_0(void) { one_paths(0); }
+static void c_paths_pre_cull(void) { one_paths(ETR_CEIL_PRE_CULL); }
+static void c_paths_pre_sc1(void) { one_paths(ETR_CEIL_PRE_SC1); }
+static void c_paths_pre_zero(void) { one_paths(ETR_CEIL_PRE_ZERO); }
+static void c_paths_opq_cull(void) { one_paths(ETR_CEIL_OPQ_CULL); }
+static void c_paths_opq_sc1(void) { one_paths(ETR_CEIL_OPQ_SC1); }
+static void c_paths_opq_zero(void) { one_paths(ETR_CEIL_OPQ_ZERO); }
+static void c_paths_opq_fs(void) { one_paths(ETR_CEIL_OPQ_FS); }
+static void c_paths_41(void) { one_paths(0x41); }
+static void c_paths_all(void) { one_paths(0xf7); }
+static void c_paths_all_dd0(void) { setenv("DM_VK_NATIVE_DIRECTDRAW", "0", 1); one_paths(0xf7); }
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     mk_dyn_check = 1;
@@ -141,6 +325,19 @@ int main(void) {
         CHECK(run(k[i].fn, k[i].name, out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
         HAS(k[i].line);
         const char *c = strstr(out, "CEIL "); if (c) printf("%.*s\n", (int)strcspn(c, "\n"), c);
+    }
+    // [5.1b 30.11] every recording path (twins direct / fused, plain, the fold, PARREC chunks + tail): each bit reaches all draws of its pass
+    struct { void (*fn)(void); const char *name, *line; } pk[] = {
+        {c_paths_0, "c_paths_0", "PATHS 0 twins"}, {c_paths_pre_cull, "c_paths_pre_cull", "coverage [5.1b]"}, {c_paths_pre_sc1, "c_paths_pre_sc1", "coverage [5.1b]"},
+        {c_paths_pre_zero, "c_paths_pre_zero", "coverage [5.1b]"}, {c_paths_opq_cull, "c_paths_opq_cull", "coverage [5.1b]"}, {c_paths_opq_sc1, "c_paths_opq_sc1", "coverage [5.1b]"},
+        {c_paths_opq_zero, "c_paths_opq_zero", "coverage [5.1b]"}, {c_paths_opq_fs, "c_paths_opq_fs", "coverage [5.1b]"}, {c_paths_41, "c_paths_41", "coverage [5.1b]"},
+        {c_paths_all, "c_paths_all", "coverage [5.1b]"}, {c_paths_all_dd0, "c_paths_all_dd0", "coverage [5.1b]"}};
+    for (unsigned i = 0; i < sizeof pk / sizeof *pk; i++) {
+        CHECK(run(pk[i].fn, pk[i].name, out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+        HAS(pk[i].line);
+        if (i) { CHECK(strstr(out, "coverage [5.1b]") != NULL); CHECK(strstr(out, "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91[vkn] ceil [5.1] (") == NULL); }   // (no pass left short: not red)
+        for (const char *c = out; (c = strstr(c, "PATHS ")); c++) if (strstr(c, " f3 ") && strstr(c, " f3 ") < strchr(c, '\n')) printf("%.*s\n", (int)strcspn(c, "\n"), c);
+        const char *l = strstr(out, "coverage [5.1b]"); if (l) printf("  %.*s\n", (int)strcspn(l, "\n"), l);
     }
     if (g_fails) { printf("etr_vkn_ceil_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
     printf("etr_vkn_ceil_test: %d checks passed\n", g_checks);
