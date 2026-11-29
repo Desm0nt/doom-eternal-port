@@ -123,13 +123,15 @@ static void hle_nop(void) {}
 static uint8_t hle_pset(void *p, int n, const NVNshaderData *sd) { (void)p; (void)n; (void)sd; return 1; }
 static uint8_t hle_pinit(void *p, const void *mp, ptrdiff_t off, int n) { (void)p; (void)mp; (void)off; (void)n; return 1; }
 static void hle_treg(const void *tp, int id, const void *t, const void *v) { (void)tp; (void)id; (void)t; (void)v; }
+static uint8_t hle_sinit(void *s, const void *b) { memcpy(&((samp_t *)s)->p, &((const samp_builder_t *)b)->p, sizeof(samp_par)); return 1; }
+static void hle_sreg(const void *sp, int id, const void *s) { (void)sp; (void)id; (void)s; }
 static void hle_draw(NVNcommandBuffer *c, NVNdrawPrimitive p, NVNindexType it, int n, NVNbufferAddress ib) { (void)c; (void)p; (void)it; (void)n; (void)ib; h_draws++; }
 static void *red_stub = (void *)0x1;
 static void *i_begin = (void *)hle_begin, *i_end = (void *)hle_end, *i_submit = (void *)hle_submit, *i_qfence = (void *)hle_nop, *i_cbfence = (void *)hle_nop,
             *i_flush = (void *)hle_nop, *i_wait = (void *)hle_wait, *i_qwait = (void *)hle_nop, *i_waitev = (void *)hle_nop, *i_evsig = (void *)hle_evsig,
             *i_acq = (void *)hle_nop, *i_pres = (void *)hle_nop, *i_setrt = (void *)hle_nop, *i_clc = (void *)hle_nop, *i_clds = (void *)hle_nop,
             *i_tinit = (void *)hle_tinit, *i_tfini = (void *)hle_tfini, *i_ftex, *i_pset = (void *)hle_pset, *i_tpinit = (void *)hle_pinit, *i_treg = (void *)hle_treg,
-            *i_spinit = (void *)hle_pinit, *i_draw = (void *)hle_draw, *i_drawi = (void *)hle_nop, *i_vbs = (void *)hle_nop, *i_ubu = (void *)hle_nop,
+            *i_spinit = (void *)hle_pinit, *i_sinit = (void *)hle_sinit, *i_sreg = (void *)hle_sreg, *i_draw = (void *)hle_draw, *i_drawi = (void *)hle_nop, *i_vbs = (void *)hle_nop, *i_ubu = (void *)hle_nop,
             *i_prog = (void *)hle_nop, *i_ubos = (void *)hle_nop, *i_ubo = (void *)hle_nop, *i_sc = (void *)hle_nop, *i_vp = (void *)hle_nop, *i_sref = (void *)hle_nop,
             *i_poff = (void *)hle_nop, *i_lw = (void *)hle_nop, *i_prst = (void *)hle_nop, *i_dbnd = (void *)hle_nop, *i_bpoly = (void *)hle_nop, *i_bar = (void *)hle_nop,
             *i_rst = (void *)hle_nop, *i_rep = (void *)hle_nop,   // [хвосты 26.11] package 2.6's counter entries
@@ -144,6 +146,7 @@ static void resolve_all(void) {
         {"nvnQueuePresentTexture", &i_pres, 1}, {"nvnCommandBufferSetRenderTargets", &i_setrt, 1}, {"nvnCommandBufferClearColor", &i_clc, 1},
         {"nvnCommandBufferClearDepthStencil", &i_clds, 1}, {"nvnTextureInitialize", &i_tinit, 1}, {"nvnTextureFinalize", &i_tfini, 1}, {"nvnTextureFlushTexels", &i_ftex, 0},
         {"nvnProgramSetShaders", &i_pset, 1}, {"nvnTexturePoolInitialize", &i_tpinit, 1}, {"nvnTexturePoolRegisterTexture", &i_treg, 1}, {"nvnSamplerPoolInitialize", &i_spinit, 1},
+        {"nvnSamplerInitialize", &i_sinit, 1}, {"nvnSamplerPoolRegisterSampler", &i_sreg, 1},
         {"nvnCommandBufferDrawElements", &i_draw, 1}, {"nvnCommandBufferDrawElementsIndirect", &i_drawi, 1}, {"nvnCommandBufferBindVertexBuffers", &i_vbs, 1},
         {"nvnCommandBufferUpdateUniformBuffer", &i_ubu, 1}, {"nvnCommandBufferBindProgram", &i_prog, 1}, {"nvnCommandBufferBindUniformBuffers", &i_ubos, 1},
         {"nvnCommandBufferBindUniformBuffer", &i_ubo, 1}, {"nvnCommandBufferSetScissor", &i_sc, 1}, {"nvnCommandBufferSetViewport", &i_vp, 1},
@@ -191,6 +194,8 @@ void etr_vkn_ncull_note(int ctx, VkCommandBuffer cb, uint64_t serial, const etr_
     g_nc_notes++;
 }
 int etr_vkn_ncull_pending(int ctx) { (void)ctx; int f = 0; for (int i = 0; i < ETR_NC_W_N; i++) f += g_nc_flush[i]; return g_nc_notes > f; }
+static int g_nc_reads; static uint64_t g_nc_read[3];   // [cull4 28.11] the ledger's door: every indirect draw (its index buffer, size, record)
+void etr_vkn_ncull_ind_read(uint64_t ib, uint32_t isz, uint64_t ind) { __atomic_fetch_add(&g_nc_reads, 1, __ATOMIC_RELAXED); __atomic_store_n(&g_nc_read[0], ib, __ATOMIC_RELAXED); __atomic_store_n(&g_nc_read[1], (uint64_t)isz, __ATOMIC_RELAXED); __atomic_store_n(&g_nc_read[2], ind, __ATOMIC_RELAXED); }   // (other tests draw on threads)
 void etr_vkn_ncull_flush(int ctx, VkCommandBuffer cb, int why) { (void)ctx; (void)cb; if (why >= 0 && why < ETR_NC_W_N) g_nc_flush[why] = g_nc_notes; }
 static void fake_main(void) {
     B = mmap(NULL, IMG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -420,9 +425,9 @@ static void run_draw(void) {
     // a buffer of no context: the HLE's function
     uint8_t other[0x100] = {0}; draw_el(other, NVN_INDEX_TYPE_UNSIGNED_SHORT, 3, A(0x3000)); CHECK_EQ(h_draws, 1); CHECK_EQ(etr_vkn_draw_stat("old_calls"), 1);
     // a second frame: the same draws, the other ring slot: everything bound again in the new buffer, the sets found again
-    const uint64_t hits = etr_vkn_draw_stat("set_hit");
+    const uint64_t hits = etr_vkn_draw_stat("set_hit"), msets = etr_vkn_draw_stat("mm_set");
     g_since = mk_seq; frame_draws(1);
-    CHECK_EQ(count_ops(g_cb7, MK_E_DRAW_IDX), 6); CHECK(etr_vkn_draw_stat("set_hit") > hits);
+    CHECK_EQ(count_ops(g_cb7, MK_E_DRAW_IDX), 6); CHECK(etr_vkn_draw_stat("set_hit") > hits || etr_vkn_draw_stat("mm_set") > msets);   // ([dl 28.11] SET0FAST: the memo kept over the recording gives the set)
     etr_vkn_draw_census();
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
     fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
@@ -1472,6 +1477,205 @@ static void run_gsncull(void) {
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
     fprintf(stderr, "VAL %d MK %d NC %d\n", mk_val_errors, mk_errors, g_nc_notes);
 }
+// [cull4 28.11] the phone (fast37c): "our own loops (2.3 / 2.4) bypass the cull's feed". They draw through the 2.1 twins' ONE call per draw
+// (etr_vkn_draw_wrapped: the 16 bytes, the vertex streams and the draw in one) - here the same draws as run_gsncull made that way: the
+// notes carry exactly what the NVN-call path's carry (word from the draw's own 16 bytes, count, index list, stream, VS rows), the shading
+// pass's indirect draw is read by the ledger (ind_read) and flushes the pending packets first
+static void run_gsncull_own(void) {
+    g_nc_writer = 1;
+    gs_setup(2, NULL);
+    CHECK_EQ(etr_vkn_tricull_stat("drop"), 2); CHECK_EQ(etr_vkn_tricull_stat("k_records"), 0);
+    for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][0], UINT64_MAX); begin(cbuf(c, 0)); }
+    void *c5 = cbuf(5, 0); g_cb5 = etr_vkn_rec_cb(etr_vkn_rec_cur(c5));
+    engine_cache(5, NULL, &g_tex[CTX_N], 0x4000); setrt(c5, NULL, &g_tex[CTX_N]);
+    const uint32_t mem_word[2] = {0, 0x4009};
+    memcpy((void *)(uintptr_t)A(0x5000), mem_word, 8);
+    const float vrow[4] = {1.5f, 2.5f, 3.5f, 4.5f}; memcpy((void *)(uintptr_t)A(0x5400), vrow, 16);
+    bind_ubo(c5, NVN_SHADER_STAGE_GEOMETRY, 1, A(0x5000), 256); bind_ubo(c5, NVN_SHADER_STAGE_VERTEX, 0, A(0x5400), 256);
+    g_since = mk_seq;
+    const NVNbufferRange v0 = {A(0x2000), 64 * 16};
+    const uint32_t u0[4] = {0, 0x4009, 0, 0}, u1[4] = {0, 0xc00b, 0, 0};   // (the twins' 16 bytes of each draw: slot 9 back-face; slot 11 mirrored)
+    etr_vkn_wdraw d = {.ubo_buf = A(0x5000), .ubo_size = 256, .ubo_off = 0, .ubo_n = 16, .ubo_data = u0, .has_ubo = 1, .has_vb = 1, .nvb = 1, .vb = &v0,
+                       .ind = 0, .prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .itype = NVN_INDEX_TYPE_UNSIGNED_SHORT, .count = 6, .ib = A(0x3000), .ind_addr = 0};
+    bind_prog(c5, g_progG[0]); etr_vkn_draw_wrapped(c5, &d);
+    d.ubo_data = u1; d.count = 3; bind_prog(c5, g_progG[1]); etr_vkn_draw_wrapped(c5, &d);
+    const uint32_t rec[5] = {0, 1, 0, 0, 0}; memcpy((void *)(uintptr_t)A(0x6000), rec, 20);
+    d.ubo_data = u0; d.has_vb = 0; d.ind = 1; d.count = 0; d.ind_addr = A(0x6000); bind_prog(c5, g_progG[0]); etr_vkn_draw_wrapped(c5, &d);
+    for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, 0))); qfence(&g_slot_sync[c][0]); }
+    qfence(&g_frame_sync[0]); flush(); swait(&g_frame_sync[0], UINT64_MAX);
+    CHECK_EQ(g_nc_notes, 2);
+    CHECK_EQ(g_nc_in[0].word, 0x4009); CHECK_EQ(g_nc_in[1].word, 0xc00b);
+    CHECK_EQ(g_nc_in[0].count, 6); CHECK_EQ(g_nc_in[1].count, 3); CHECK_EQ(g_nc_in[0].isz, 2); CHECK_EQ(g_nc_in[0].ib, A(0x3000));
+    CHECK_EQ(g_nc_in[0].vb.addr, A(0x2000)); CHECK_EQ(g_nc_in[0].vb.size, 64 * 16); CHECK_EQ(g_nc_in[0].nrows, 2);
+    CHECK(g_nc_rows[0][0] == 1.5f && g_nc_rows[0][3] == 4.5f);
+    CHECK_EQ(g_nc_flush[ETR_NC_W_INDIRECT], 2);
+    CHECK_EQ(g_nc_reads, 1); CHECK_EQ(g_nc_read[0], A(0x3000)); CHECK_EQ(g_nc_read[1], 2); CHECK_EQ(g_nc_read[2], A(0x6000));
+    CHECK_EQ(count_ops(g_cb5, MK_E_DRAW_IDX), 3);
+    gs_pipes(0, VK_SHADER_STAGE_FRAGMENT_BIT);
+    etr_vkn_draw_census();
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d NC %d READS %d\n", mk_val_errors, mk_errors, g_nc_notes, g_nc_reads);
+}
+// [fast40] S_SSBO_UBO widening (automap 2.47 MiB bitfield + paired pointers where word+2 is the next pointer's low word)
+static void run_ssbo_widen_case(int widen) {
+    setenv("DM_VK_NATIVE_SSBO_WIDEN", widen ? "1" : "0", 1);
+    setup(NULL);
+    const char *why = NULL;
+    vkn_pool *big = vkn_pool_create(4u << 20, 4096, VKN_PU_STREAM, 1, &why); CHECK(big != NULL);
+    static uint8_t ctrl_sw[0x880], prog_sw[0x2c10] __attribute__((aligned(16)));
+    memset(ctrl_sw, 0x79, sizeof ctrl_sw);
+    const xb fs_sw[] = {{4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, 256, 2, 0, ~0u, 0},
+                        {10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, 0, 11, 3u << 16 | 4, ~0u, 0}};
+    spv_with((const uint32_t[][2]){{50, 4}, {51, 10}}, 2);
+    write_bundle(ctrl_sw, 4, fs_sw, 2, 0, NULL, 0, g_spv, g_nspv);
+    const uint8_t *ps[2] = {g_ctrl[0], ctrl_sw}; set_shaders(prog_sw, 2, ps); etr_vkn_draw_drain();
+    // FS slot 0 words 4..6: pointer into 4 MiB pool at +0x10000, word+2 = 0x1234 (looks like next ptr low 32 bits)
+    const uint64_t pa = (uint64_t)(uintptr_t)(big->cpu + 0x10000);
+    uint32_t *w = (uint32_t *)(g_mem + 0x1000);
+    w[4] = (uint32_t)pa; w[5] = (uint32_t)(pa >> 32); w[6] = 0x1234u;
+    g_since = mk_seq;
+    for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][0], UINT64_MAX); begin(cbuf(c, 0)); }
+    void *c7 = cbuf(7, 0); g_cb7 = etr_vkn_rec_cb(etr_vkn_rec_cur(c7));
+    engine_cache(7, &g_tex[7], &g_tex[CTX_N], 0x4000); setrt(c7, &g_tex[7], &g_tex[CTX_N]); set4(i_vp, c7, 0, 0, 64, 32);
+    bind_prog(c7, prog_sw);
+    const NVNbufferRange r0 = {A(0x1000), 256}, v0 = {A(0x2000), 64 * 16};
+    bind_ubos(c7, NVN_SHADER_STAGE_VERTEX, 0, 1, &r0); bind_ubos(c7, NVN_SHADER_STAGE_FRAGMENT, 0, 1, &r0); bind_vbs(c7, 0, 1, &v0);
+    draw_el(c7, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000));
+    // second draw: word+2 invalid (0xffffffff) -> widens to full rest (3.94 MiB) at =1, capped to 256 KiB at =0
+    w[6] = 0xffffffffu;
+    draw_el(c7, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000));
+    for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, 0))); qfence(&g_slot_sync[c][0]); }
+    qfence(&g_frame_sync[0]); flush(); swait(&g_frame_sync[0], UINT64_MAX);
+    mk_ev e0, e1;
+    CHECK(sets_at(g_cb7, 2, &e0, 0));
+    const mk_dw *dw0 = mk_set_dw((VkDescriptorSet)(uintptr_t)e0.a[1], 10, 0); CHECK(dw0 != NULL);
+    if (dw0) CHECK_EQ(dw0->range, widen ? (4u << 20) - 0x10000 : 0x1234u);
+    if (!widen) {
+        CHECK(sets_at(g_cb7, 2, &e1, 1));
+        const mk_dw *dw1 = mk_set_dw((VkDescriptorSet)(uintptr_t)e1.a[1], 10, 0); CHECK(dw1 && dw1->range == 256 * 1024);
+    }
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+static void run_ssbo_widen(void) { run_ssbo_widen_case(1); }
+static void run_ssbo_widen0(void) { run_ssbo_widen_case(0); }
+// [fast41] nc_row when VS UBO sits in the last 64 KiB of its pool (r->addr + 0x10000 > pool_end, while the read row [a, a+16) is inside)
+static void run_ncrow_tail_case(int on) {
+    setenv("DM_VK_NATIVE_NCROW_TAIL", on ? "1" : "0", 1);
+    g_nc_writer = 1;
+    gs_setup(2, NULL);
+    for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][0], UINT64_MAX); begin(cbuf(c, 0)); }
+    void *c5 = cbuf(5, 0); g_cb5 = etr_vkn_rec_cb(etr_vkn_rec_cur(c5));
+    engine_cache(5, NULL, &g_tex[CTX_N], 0x4000); setrt(c5, NULL, &g_tex[CTX_N]);
+    const NVNbufferRange v0 = {A(0x2000), 64 * 16}; bind_vbs(c5, 0, 1, &v0);
+    const uint32_t mem_word[2] = {0, 0x4009}; memcpy((void *)(uintptr_t)A(0x5000), mem_word, 8);
+    const uint64_t tail = (1u << 20) - 256u;   // 256 B before pool end, bound with 64 KiB range (as Eternal binds c3/c4/c13)
+    const float vrow[4] = {7.25f, -1.5f, 2.0f, -3.5f}; memcpy((void *)(uintptr_t)A(tail), vrow, 16);
+    bind_ubo(c5, NVN_SHADER_STAGE_GEOMETRY, 1, A(0x5000), 256);
+    bind_ubo(c5, NVN_SHADER_STAGE_VERTEX, 0, A(tail), 0x10000);
+    bind_prog(c5, g_progG[0]); draw_el(c5, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000));
+    for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, 0))); qfence(&g_slot_sync[c][0]); }
+    qfence(&g_frame_sync[0]); flush(); swait(&g_frame_sync[0], UINT64_MAX);
+    CHECK_EQ(g_nc_notes, 1);
+    if (on) CHECK(g_nc_rows[0][0] == 7.25f && g_nc_rows[0][3] == -3.5f);
+    else CHECK(g_nc_rows[0][0] == 0.0f && g_nc_rows[0][3] == 0.0f);
+    etr_vkn_draw_census();
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+static void run_ncrow_tail(void) { run_ncrow_tail_case(1); }
+// [ubo 29.11] a device with maxUniformBufferRange 16 KiB (the spec's minimum; Adreno 5xx class): every uniform range the draws write stays
+// inside it - the 64 KiB pool-tail block (cut), the blocks without a resource (the zero block) - and every dynamic offset is checked (mk_dyn_check)
+static void run_ubo_lim_case(uint32_t lim) {
+    mk_ubo_range = lim; setenv("DM_VK_NATIVE_NCROW_TAIL", "1", 1);
+    gs_setup(2, NULL);
+    for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][0], UINT64_MAX); begin(cbuf(c, 0)); }
+    void *c5 = cbuf(5, 0); g_cb5 = etr_vkn_rec_cb(etr_vkn_rec_cur(c5));
+    engine_cache(5, NULL, &g_tex[CTX_N], 0x4000); setrt(c5, NULL, &g_tex[CTX_N]);
+    const NVNbufferRange v0 = {A(0x2000), 64 * 16}; bind_vbs(c5, 0, 1, &v0);
+    bind_ubo(c5, NVN_SHADER_STAGE_VERTEX, 0, A((1u << 20) - 256u), 0x10000);   // (the pool tail: cut to the pool end)
+    bind_prog(c5, g_progG[0]); draw_el(c5, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000));   // the GS block (65536 declared) without a resource: the zero block
+    bind_ubo(c5, NVN_SHADER_STAGE_GEOMETRY, 1, A(0x8000), 0x10000);   // a 64 KiB block: cut to maxUniformBufferRange
+    draw_el(c5, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000));
+    bind_ubo(c5, NVN_SHADER_STAGE_GEOMETRY, 1, A((1u << 20) - 256u), 0x10000);   // [fast41] a 64 KiB block 256 B before the pool end: range to the end
+    draw_el(c5, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000));
+    for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, 0))); qfence(&g_slot_sync[c][0]); }
+    qfence(&g_frame_sync[0]); flush(); swait(&g_frame_sync[0], UINT64_MAX);
+    etr_vkn_draw_census();
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+static void run_ubo16k(void) { run_ubo_lim_case(16384); }
+static void run_ubo64k(void) { run_ubo_lim_case(0); }
+static void run_ncrow_tail0(void) { run_ncrow_tail_case(0); }
+// [ghostfix] End-to-end draw resolve_one + bin_of: depth sampled layout (DM_VK_NATIVE_DEPTH_GENERAL) +
+// compare_by_use (DM_VK_NATIVE_COMPARE_BY_USE: plain binding gets compareEnable=FALSE, Dref bit 14 gets compareEnable=TRUE).
+static void run_ghostfix_draw_case(int on) {
+    setenv("DM_VK_NATIVE_DEPTH_GENERAL", on ? "1" : "0", 1);
+    setenv("DM_VK_NATIVE_COMPARE_BY_USE", on ? "1" : "0", 1);
+    setenv("DM_VK_NATIVE_SAMP_FIX", on ? "1" : "0", 1);
+    setup(NULL);
+    // Register depth texture g_tex[CTX_N] at id 4 and a compare sampler at id 5
+    ((void (*)(const void *, int, const void *, const void *))i_treg)(g_tpool, 4, &g_tex[CTX_N], NULL);
+    static uint8_t cmp_so[64];
+    samp_builder_t sb; memset(&sb, 0, sizeof sb);
+    sb.p.minf = 1; sb.p.magf = 1; sb.p.ws = sb.p.wt = sb.p.wr = 7;
+    sb.p.lod_min = -1000.0f; sb.p.lod_max = 1000.0f; sb.p.aniso = 1.0f;
+    sb.p.cmp_mode = 1; sb.p.cmp_func = 4;
+    CHECK(((uint8_t (*)(void *, const void *))i_sinit)(cmp_so, &sb) == 1);
+    ((void (*)(const void *, int, const void *))i_sreg)(g_spool, 5, cmp_so);
+    // Custom FS bundle with binding 10 (plain) and binding 11 (Dref bit 14) both sampling depth id 4 + sampler id 5
+    static uint8_t gf_ctrl[0x880], gf_prog[0x2c10] __attribute__((aligned(16)));
+    memset(gf_ctrl, 0x9a, sizeof gf_ctrl);
+    const xb fs[] = {
+        {4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, 256, 2, 0, ~0u, 0},
+        {10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, 0, 9, 3u << 16 | 0, 3u << 16 | 1, 2u << 20 | 0x80000100u},
+        {11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, 0, 9, 3u << 16 | 0, 3u << 16 | 1, 2u << 20 | 0x80000100u | (1u << 14)},
+    };
+    spv_with((const uint32_t[][2]){{50, 4}, {51, 10}, {52, 11}}, 3);
+    write_bundle(gf_ctrl, 4, fs, 3, 0, NULL, 0, g_spv, g_nspv);
+    const uint8_t *gf[2] = {g_ctrl[0], gf_ctrl};
+    set_shaders(gf_prog, 2, gf); etr_vkn_draw_drain();
+    // FS slot 0 words: tex id 4, sampler id 5
+    uint32_t *w = (uint32_t *)(g_mem + 0x1000); w[0] = 4; w[1] = 5;
+    g_since = mk_seq;
+    for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][0], UINT64_MAX); begin(cbuf(c, 0)); }
+    void *c7 = cbuf(7, 0); g_cb7 = etr_vkn_rec_cb(etr_vkn_rec_cur(c7));
+    engine_cache(7, &g_tex[7], NULL, 0x4000);
+    setrt(c7, &g_tex[7], NULL);
+    set4(i_vp, c7, 0, 0, 64, 32); set4(i_sc, c7, 0, 0, 64, 32);
+    bind_prog(c7, gf_prog);
+    const NVNbufferRange vs[3] = {{A(0x1100), 256}, {A(0x1200), 256}, {A(0x1300), 256}}, fsr[1] = {{A(0x1000), 256}};
+    bind_ubos(c7, NVN_SHADER_STAGE_VERTEX, 0, 3, vs); bind_ubos(c7, NVN_SHADER_STAGE_FRAGMENT, 0, 1, fsr);
+    bind_ubo(c7, NVN_SHADER_STAGE_VERTEX, 8, A(0x1800), 16);
+    const NVNbufferRange v0 = {A(0x2000), 64 * 16}; bind_vbs(c7, 0, 1, &v0);
+    draw_el(c7, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000));
+    draw_el(c7, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000));   // second draw exercises bin_of memo
+    for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, 0))); qfence(&g_slot_sync[c][0]); }
+    qfence(&g_frame_sync[0]); flush(); swait(&g_frame_sync[0], UINT64_MAX);
+    mk_ev e0; CHECK(sets_at(g_cb7, 2, &e0, 0));
+    const mk_dw *dw10 = mk_set_dw((VkDescriptorSet)(uintptr_t)e0.a[1], 10, 0);
+    const mk_dw *dw11 = mk_set_dw((VkDescriptorSet)(uintptr_t)e0.a[1], 11, 0);
+    CHECK(dw10 && dw11);
+    if (dw10 && dw11) {
+        const VkImageLayout want_lay = on ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        CHECK_EQ(dw10->layout, want_lay);
+        CHECK_EQ(dw11->layout, want_lay);
+        mk_obj *s10 = mk_obj_of(MK_H(dw10->smp)), *s11 = mk_obj_of(MK_H(dw11->smp));
+        CHECK(s10 && s11);
+        if (s10 && s11) {
+            CHECK_EQ(s10->sci.compareEnable, on ? VK_FALSE : VK_TRUE);
+            CHECK_EQ(s11->sci.compareEnable, VK_TRUE);
+            CHECK(on ? dw10->smp != dw11->smp : dw10->smp == dw11->smp);
+            CHECK(s10->sci.minLod == (on ? 0.0f : -1000.0f) && s10->sci.maxLod == (on ? 0.25f : -999.75f));
+        }
+    }
+    CHECK(on ? etr_vkn_samp_cmp_stripped() >= 1 : etr_vkn_samp_cmp_stripped() == 0);
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+static void run_ghostfix_draw(void) { run_ghostfix_draw_case(1); }
+static void run_ghostfix_draw0(void) { run_ghostfix_draw_case(0); }
 static void run_gs0(void) {   // DM_VK_NATIVE_TRICULL=0: as fast32
     gs_setup(1, "0");
     CHECK_EQ(etr_vkn_tricull_stat("k_mode"), 2);
@@ -1482,6 +1686,7 @@ static void run_gs0(void) {   // DM_VK_NATIVE_TRICULL=0: as fast32
 }
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
+    mk_dyn_check = 1;   // [ubo 29.11] every vkCmdBindDescriptorSets: dynamic offsets aligned, inside their buffers (the children inherit it)
     if (getenv("ETR_MBENCH")) { setvbuf(stderr, NULL, _IONBF, 0); run_mbench(); return g_fails; }   // [mrg3 27.11]
     static char out[1 << 21];
     CHECK(run(run_draw, "run_draw", out, sizeof out) == 0);
@@ -1534,6 +1739,7 @@ int main(void) {
     HAS("programs with a geometry stage: dropped 2, kept 0"); HAS("since start without 4 (indirect 0), with 0");
     CHECK(run(run_gskeep, "run_gskeep", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("unknown (another build): the geometry stage stays");
     CHECK(run(run_gsncull, "run_gsncull", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0 NC 2") != NULL);   // [3.15б 27.11]
+    CHECK(run(run_gsncull_own, "run_gsncull_own", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0 NC 2 READS 1") != NULL);   // [cull4 28.11]
     HAS("READ: the geometry stage stays unless the compute cull writes them"); HAS("programs with a geometry stage: dropped 2, kept 0");
     CHECK(run(run_gs0, "run_gs0", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("DM_VK_NATIVE_TRICULL=0 = every stage in the pipeline (fast32)");
     CHECK(run(run_uboword, "run_uboword", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);   // [fast32]
@@ -1543,6 +1749,14 @@ int main(void) {
     HAS("[vkn] ubo words [fast32] (DM_VK_NATIVE_UBOWORD=1): read at record time from the game's memory ");
     CHECK(run(run_uboword0, "run_uboword0", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     HAS("DM_VK_NATIVE_UBOWORD=0"); CHECK(!strstr(out, "[vkn] drawdump"));
+    CHECK(run(run_ssbo_widen, "run_ssbo_widen", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);   // [fast40]
+    CHECK(run(run_ssbo_widen0, "run_ssbo_widen0", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+    CHECK(run(run_ncrow_tail, "run_ncrow_tail", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("nc_row pool-tail 1 miss 0 (DM_VK_NATIVE_NCROW_TAIL=1)");   // [fast41]
+    CHECK(run(run_ubo16k, "run_ubo16k", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("buffer limits: uniform align 64 range 16384");   // [ubo 29.11]
+    CHECK(run(run_ubo64k, "run_ubo64k", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("buffer limits: uniform align 64 range 65536");
+    CHECK(run(run_ncrow_tail0, "run_ncrow_tail0", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("nc_row pool-tail 0 miss 1 (DM_VK_NATIVE_NCROW_TAIL=0)");
+    CHECK(run(run_ghostfix_draw, "run_ghostfix_draw", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("DM_VK_NATIVE_DEPTH_GENERAL=1"); HAS("DM_VK_NATIVE_COMPARE_BY_USE=1");
+    CHECK(run(run_ghostfix_draw0, "run_ghostfix_draw0", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("DM_VK_NATIVE_DEPTH_GENERAL=0"); HAS("DM_VK_NATIVE_COMPARE_BY_USE=0");
     (void)count;
     if (g_fails) { printf("etr_vkn_draw_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
     printf("etr_vkn_draw_test: %d checks passed\n", g_checks);

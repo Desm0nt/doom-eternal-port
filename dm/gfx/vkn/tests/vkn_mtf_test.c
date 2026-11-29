@@ -358,7 +358,7 @@ static void test_rules(void) {
     CHECK_EQ(b.begins - a.begins, 4);
     CHECK_EQ(nl, 4); CHECK(nl == 4 && logs[0].clears == 0x101 && logs[0].draws == 1 && logs[1].loads == 1 && logs[2].draws == UINT32_MAX && logs[3].draws == 1);
     CHECK_EQ(layout_of(x->img), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL); CHECK_EQ(layout_of(y->img), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    CHECK_EQ(layout_of(z->img), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    CHECK_EQ(layout_of(z->img), vkn_rp_rest(z));
     // framebuffers live with the slot: gone when slot 0 begins again
     const uint64_t fb0 = mk_live(MK_FB);
     cb = vkn_mtf_begin(0, slot); vkn_rp_rec_begin(r, cb, slot);
@@ -528,6 +528,7 @@ static void test_split(void) {
 // for colour, vkn_rp_note_depth_write / a clear for depth): the pass ends first and the next draw reopens it; not open + a remembered clear
 // of it: the clear runs first; another image: nothing; FBBREAK=0: counted stale, nothing changes. The validator checks the passes.
 static void test_fb(void) {
+    vkn_rp_fbdepth_set(0);   // [ghost5] (the depth read in place below: test_fbdepth)
     for (int on = 0; on < 2; on++) {
         vkn_rp_fbbreak_set(on);
         vkn_rp_stats a, b; vkn_rp_stats_get(&a);
@@ -559,7 +560,72 @@ static void test_fb(void) {
         CHECK_EQ(b.fb_breaks - a.fb_breaks, on ? 3u : 0u); CHECK_EQ(b.fb_stale - a.fb_stale, on ? 0u : 2u);
         CHECK_EQ(b.begins - a.begins, on ? 4u : 2u);
     }
-    vkn_rp_fbbreak_set(1);
+    vkn_rp_fbbreak_set(1); vkn_rp_fbdepth_set(1);
+}
+// [ghost5 28.11] DM_VK_NATIVE_FBDEPTH: a draw sampling the depth of its own open pass that the pass has not written. =1: the pass ends
+// first when it holds a draw that does not read that depth; the reader reopens with LOAD; the next reader of the run reads in place
+// (nothing could have written the depth since the reopen); another draw in between: the next reader ends the pass again. =0: always in place.
+static void test_fbdepth(void) {
+    for (int fd = 0; fd < 2; fd++) {
+        vkn_rp_fbbreak_set(1); vkn_rp_fbdepth_set(fd);
+        vkn_rp_stats a, b; vkn_rp_stats_get(&a);
+        vkn_img *x = mkimg(VK_FORMAT_R8G8B8A8_UNORM, 32, 32, RT), *z = mkimg(VK_FORMAT_D32_SFLOAT_S8_UINT, 32, 32, DS);
+        CHECK(x && z);
+        const uint32_t slot = 0;
+        vkn_mtf_wait(g_slot_serial[3][slot], UINT64_MAX);
+        VkCommandBuffer cb = vkn_mtf_begin(3, slot); vkn_rp_rec *r = g_rec[3]; vkn_rp_rec_begin(r, cb, slot);
+        vkn_rp_att ax = {x, 0, 0, 0}, az = {z, 0, 0, 0};
+        vkn_rp_targets(r, 1, &ax, &az);
+        CHECK_EQ(vkn_rp_feedback(r, z), 0);                         // not open: the begin LOADs it; this draw is a reader
+        CHECK_EQ(vkn_rp_inside(r, NULL), 0);                        // (the first draw of the pass: nothing to end)
+        CHECK_EQ(vkn_rp_feedback(r, z), 0); CHECK_EQ(vkn_rp_inside(r, NULL), 0);   // a run of readers: in place
+        CHECK_EQ(vkn_rp_inside(r, NULL), 0);                        // another draw (not a reader, no depth write noted)
+        CHECK_EQ(vkn_rp_feedback(r, z), fd); CHECK(vkn_rp_is_open(r) == !fd);   // ended first (fd)
+        CHECK_EQ(vkn_rp_inside(r, NULL), 0);                        // reopened with LOAD
+        CHECK_EQ(vkn_rp_feedback(r, z), 0); CHECK_EQ(vkn_rp_inside(r, NULL), 0);   // the next reader of the run: in place
+        CHECK_EQ(vkn_rp_feedback(r, x), 1); CHECK_EQ(vkn_rp_inside(r, NULL), 0);   // colour written: FBBREAK ends it as before
+        vkn_rp_rec_close(r); vkn_mtf_end(3); g_slot_serial[3][slot] = vkn_mtf_queue(3); vkn_mtf_flush();
+        CHECK(vkn_mtf_wait(g_slot_serial[3][slot], UINT64_MAX));
+        vkn_rp_stats_get(&b);
+        CHECK_EQ(b.fb_reads - a.fb_reads, 5); CHECK_EQ(b.fb_dep_breaks - a.fb_dep_breaks, fd ? 1u : 0u);
+        CHECK_EQ(b.fb_in_place - a.fb_in_place, fd ? 2u : 3u); CHECK_EQ(b.fb_breaks - a.fb_breaks, 1u);
+        CHECK_EQ(b.begins - a.begins, fd ? 3u : 2u);
+    }
+    vkn_rp_fbbreak_set(1); vkn_rp_fbdepth_set(1);
+}
+// [ghostfix] DM_VK_NATIVE_DEPTH_GENERAL: 1 (default) = depth rests in GENERAL, depth attachment initial/final/subpass layout GENERAL,
+// dep[0] includes FRAGMENT_SHADER/SHADER_READ; 0 = legacy SHADER_READ_ONLY_OPTIMAL / DEPTH_STENCIL_ATTACHMENT_OPTIMAL.
+static void test_depth_general(void) {
+    CHECK_EQ(vkn_rp_depth_general(), 1);
+    for (int on = 1; on >= 0; on--) {
+        vkn_rp_depth_general_set(on);
+        vkn_img *c = mkimg(VK_FORMAT_R8G8B8A8_UNORM, 32, 32, RT);
+        vkn_img *z = mkimg(VK_FORMAT_D32_SFLOAT_S8_UINT, 32, 32, DS);
+        CHECK(c && z);
+        CHECK_EQ(vkn_rp_rest(c), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        CHECK_EQ(vkn_rp_rest(z), on ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        const uint32_t slot = 0;
+        vkn_mtf_wait(g_slot_serial[3][slot], UINT64_MAX);
+        VkCommandBuffer cb = vkn_mtf_begin(3, slot); vkn_rp_rec *r = g_rec[3]; vkn_rp_rec_begin(r, cb, slot);
+        vkn_rp_att ac = {c, 0, 0, 0}, az = {z, 0, 0, 0};
+        vkn_rp_targets(r, 1, &ac, &az);
+        vkn_rp_info info; CHECK_EQ(vkn_rp_inside(r, &info), 0);
+        mk_obj *o = mk_obj_of((uint64_t)(uintptr_t)info.rp);
+        CHECK(o && o->rp.natt == 2 && o->rp.has_depth && o->rp.ndep == 2);
+        if (o) {
+            const VkImageLayout drest = on ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            const VkImageLayout dsub = on ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            CHECK_EQ(o->rp.att[1].initialLayout, drest);
+            CHECK_EQ(o->rp.att[1].finalLayout, drest);
+            CHECK_EQ(o->rp.depth.layout, dsub);
+            CHECK_EQ((o->rp.dep[0].dstStageMask & VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT) != 0, on);
+            CHECK_EQ((o->rp.dep[0].dstAccessMask & VK_ACCESS_SHADER_READ_BIT) != 0, on);
+        }
+        vkn_rp_rec_close(r); vkn_mtf_end(3); g_slot_serial[3][slot] = vkn_mtf_queue(3); vkn_mtf_flush();
+        CHECK(vkn_mtf_wait(g_slot_serial[3][slot], UINT64_MAX));
+        CHECK_EQ(layout_of(z->img), on ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
+    vkn_rp_depth_general_set(1);
 }
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -586,6 +652,8 @@ int main(void) {
     test_rules();
     test_ghost();
     test_fb();
+    test_fbdepth();
+    test_depth_general();   // [ghostfix]
     test_stamps();   // [ovl 27.11]
     test_split();    // [P3]
     vkn_mtf_stats s; vkn_mtf_stats_get(&s);

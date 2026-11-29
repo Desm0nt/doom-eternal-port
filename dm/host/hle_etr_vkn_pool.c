@@ -472,6 +472,19 @@ int etr_vkn_pool_piece(const void *cpu, uint64_t n, VkBuffer *buf, uint64_t *off
     if (g_mapchk) vr_stamp(vslot, voff, *len);   // [3.4]
     RES(ETR_RES_K_VIRT, 1); return ETR_RES_VIRT;
 }
+// [3.3 29.11] see hle_etr_vkn_pool.h
+int etr_vkn_pool_virt_written(const void *vcpu, uint64_t vn, const void *pcpu, uint64_t pn, uint64_t *off, uint64_t *len) {
+    const uint64_t a = (uint64_t)(uintptr_t)vcpu; uint64_t voff = 0, room = 0;
+    vkn_vpool *vv = a && vn && pcpu && pn ? vr_of(a, &voff, &room) : NULL;
+    if (!vv) return -1;
+    if (vn > room) vn = room;
+    uint64_t lo = 0, hi = 0;
+    const int r = vkn_vpool_phys_span(vv, voff, vn, (const uint8_t *)pcpu, pn, &lo, &hi);
+    if (r < 0) return -1;
+    if (!r) return 0;
+    *off = lo - voff; *len = hi - lo;
+    return 1;
+}
 int etr_vkn_pool_resolve_any(const void *cpu, uint64_t n, VkBuffer *buf, uint64_t *off) {
     uint64_t len = 0;
     const int r = etr_vkn_pool_piece(cpu, n, buf, off, &len);

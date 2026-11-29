@@ -34,10 +34,22 @@ VkImageAspectFlags vkn_rp_aspects(VkFormat f) {
     const int z = vkn_fmt_is_depth(f);
     return !z ? VK_IMAGE_ASPECT_COLOR_BIT : z == 1 ? VK_IMAGE_ASPECT_DEPTH_BIT : z == 2 ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
 }
+static _Atomic int g_depth_general = -1;
+void vkn_rp_depth_general_set(int on) { atomic_store_explicit(&g_depth_general, on ? 1 : 0, memory_order_release); }
+int vkn_rp_depth_general(void) {
+    int v = atomic_load_explicit(&g_depth_general, memory_order_relaxed);   // (vkn_rp_rest: every sampled binding)
+    if (v < 0) {
+        const char *e = getenv("DM_VK_NATIVE_DEPTH_GENERAL");
+        v = e && *e ? atoi(e) != 0 : 1;
+        atomic_store_explicit(&g_depth_general, v, memory_order_release);
+    }
+    return v;
+}
 VkImageLayout vkn_rp_rest(const vkn_img *im) {
     if (!im) return VK_IMAGE_LAYOUT_UNDEFINED;
     const VkImageUsageFlags u = im->d.usage;
     if (u & VK_IMAGE_USAGE_STORAGE_BIT) return VK_IMAGE_LAYOUT_GENERAL;
+    if (vkn_rp_depth_general() && (vkn_fmt_is_depth(im->d.format) || (u & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))) return VK_IMAGE_LAYOUT_GENERAL;
     if (u & VK_IMAGE_USAGE_SAMPLED_BIT) return VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;   // the heap's descriptors say this (vkn_heap_put_view)
     if (u & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) return VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     if (u & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) return VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -81,6 +93,9 @@ int vkn_rp_use(vkn_img *im) {
     const VkImageUsageFlags u = im->d.usage;
     init_arg a = {im, vkn_rp_rest(im), (u & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) && (u & VK_IMAGE_USAGE_TRANSFER_DST_BIT) &&
                                        !vkn_fmt_is_compressed(im->d.format)};
+    // [3.1 29.11] an image in shared memory (vkn_heap.h vkn_grp): the zero fill only while its bytes are fresh - once another image over them
+    // is in use, they hold that image's writes (as a texture over another's storage on the Switch); the first use then only enters the layout
+    if (a.zero && im->grp && vkn_img_grp_inited_other(im)) a.zero = 0;
     if (vkn_mtf_prologue(init_rec, &a)) { __atomic_store_n(&im->rp_state, 0, __ATOMIC_RELEASE); ST(no_memory, 1); return -1; }
     __atomic_store_n(&im->rp_state, 2, __ATOMIC_RELEASE);   // [2.12] recorded
     ST(inits, 1); if (a.zero) ST(zero_fills, 1);
@@ -88,7 +103,7 @@ int vkn_rp_use(vkn_img *im) {
 }
 
 // ---- render passes (cached for good) ----
-typedef struct { uint8_t ncolor, has_depth, samples, sload; uint8_t load[NA]; uint32_t fmt[NA], rest[NA]; } rp_key;
+typedef struct { uint8_t ncolor, has_depth, samples, sload, dgen; uint8_t load[NA]; uint32_t fmt[NA], rest[NA]; } rp_key;
 static struct { rp_key k; VkRenderPass rp; } g_rp[RP_MAX];
 static uint32_t g_nrp; static pthread_mutex_t g_rp_mu = PTHREAD_MUTEX_INITIALIZER;
 static VkRenderPass rp_get(const rp_key *k) {
@@ -105,22 +120,26 @@ static VkRenderPass rp_get(const rp_key *k) {
                                                 VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE, (VkImageLayout)k->rest[i], (VkImageLayout)k->rest[i]};
             cref[i] = (VkAttachmentReference){na++, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
         }
+        const int dgen = k->has_depth && k->dgen;
         if (k->has_depth) {
             const int st = vkn_fmt_is_depth((VkFormat)k->fmt[DI]) & 2;
+            const VkImageLayout dlay = dgen ? VK_IMAGE_LAYOUT_GENERAL : (VkImageLayout)k->rest[DI];
             att[na] = (VkAttachmentDescription){0, (VkFormat)k->fmt[DI], (VkSampleCountFlagBits)k->samples, k->load[DI] ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
                                                 VK_ATTACHMENT_STORE_OP_STORE, st ? (k->sload ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD) : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-                                                st ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE, (VkImageLayout)k->rest[DI], (VkImageLayout)k->rest[DI]};
-            dref = (VkAttachmentReference){na++, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+                                                st ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE, dlay, dlay};
+            dref = (VkAttachmentReference){na++, dgen ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
         }
         const VkSubpassDescription sp = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = k->ncolor, .pColorAttachments = k->ncolor ? cref : NULL,
                                          .pDepthStencilAttachment = k->has_depth ? &dref : NULL};
         enum { ATT_ST = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
                ATT_W = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
                ATT_RW = ATT_W | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT };
+        const VkPipelineStageFlags d0_dst_st = ATT_ST | (dgen ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : 0);
+        const VkAccessFlags d0_dst_ac = ATT_RW | (dgen ? VK_ACCESS_SHADER_READ_BIT : 0);
         const VkSubpassDependency dep[2] = {
             // before: earlier writes of the attachments (passes, clears, copies, shaders) and earlier reads of them (sampling, copies)
             {VK_SUBPASS_EXTERNAL, 0, ATT_ST | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-             ATT_ST, ATT_W | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, ATT_RW, 0},
+             d0_dst_st, ATT_W | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, d0_dst_ac, 0},
             // after: the attachment writes visible to every later use (sampling, copies, the next pass, the present)
             {0, VK_SUBPASS_EXTERNAL, ATT_ST, ATT_ST | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
              ATT_W, ATT_RW | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT, 0}};
@@ -148,6 +167,7 @@ struct vkn_rp_rec {
     uint32_t ctx, slot; VkCommandBuffer cb;
     uint32_t n; vkn_rp_att c[VKN_RP_COLORS], d; int has_d; uint64_t set;       // the current set
     uint8_t pw_col, pw_dep;   // [ghost2 27.11] the open pass instance wrote its colour targets / its depth-stencil (draws, clears, CLEAR load ops)
+    uint8_t pdr, fbd_rd;      // [ghost5 28.11] the open pass instance holds a draw that is not a reader of its depth; the coming draw reads it (vkn_rp_feedback)
     uint8_t pend[NA], pend_s; VkClearValue pv[NA]; uint32_t pstencil; VkRect2D prect[NA], psrect; uint8_t pfull[NA], psfull;   // remembered clears
     int has_sc; int32_t sc[4];
     int open; vkn_rp_info info; uint64_t open_set, closed_set; VkRect2D area; int32_t log_i;
@@ -396,7 +416,7 @@ static int begin_pass(vkn_rp_rec *r, int clear_only, int grow) {
         k.fmt[j] = (uint32_t)af; k.rest[j] = (uint32_t)vkn_rp_rest(im);
         if (r->pend[j] && r->pfull[j]) { k.load[j] = 1; cv[na] = r->pv[j]; }
         if (dep) {
-            k.has_depth = 1;
+            k.has_depth = 1; k.dgen = (uint8_t)vkn_rp_depth_general();
             if (r->pend_s && r->psfull) { k.sload = 1; cv[na].depthStencil.stencil = r->pstencil; }
             info.depth = af;
         } else info.color[i] = af;
@@ -455,6 +475,7 @@ static int begin_pass(vkn_rp_rec *r, int clear_only, int grow) {
     vkCmdBeginRenderPass(r->cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
     r->open = 1; r->area = bi.renderArea;
     r->pw_col = 0; r->pw_dep = (uint8_t)(k.has_depth && (k.load[DI] || k.sload));   // [ghost2] (everything before is stored: the pass began with LOAD / CLEAR)
+    r->pdr = 0;   // [ghost5]
     for (uint32_t j = 0; j < r->n && j < VKN_RP_COLORS; j++) if (k.fmt[j] && k.load[j]) r->pw_col = 1;
     uint32_t folded = 0, loads = 0, clears = 0;
     for (int j = 0; j < NA; j++) if (k.fmt[j]) { if (k.load[j]) { clears |= 1u << j; folded++; } else loads |= 1u << j; }
@@ -505,7 +526,7 @@ void vkn_rp_rec_begin(vkn_rp_rec *r, VkCommandBuffer cb, uint32_t slot) {
     const vkn_dev *d = vkn_device();
     for (uint32_t i = 0; i < r->nfb[sl]; i++) if (d) vkDestroyFramebuffer(d->dev, r->fb[sl][i], NULL);   // the GPU finished this slot's last recording
     r->nfb[sl] = 0;
-    r->cb = cb; r->slot = slot; r->open = 0; r->n = 0; r->has_d = 0; r->set = 0; r->closed_set = 0; r->first_set = r->last_set = 0;
+    r->cb = cb; r->slot = slot; r->open = 0; r->fbd_rd = 0; r->pdr = 0; r->n = 0; r->has_d = 0; r->set = 0; r->closed_set = 0; r->first_set = r->last_set = 0;
     clear_pending(r); r->has_sc = 0; r->log_i = -1;
     r->nord = 0; r->pe_i = -1; r->narrowed = r->would_ok = 0; r->drawn_any = 0; r->last_why = VKN_RP_WHY_SET;   // [4.2] (the history stays)
     static _Atomic int caps; if (!atomic_exchange(&caps, 1)) vkn_rp_caps();
@@ -631,6 +652,8 @@ int vkn_rp_inside_rect(vkn_rp_rec *r, vkn_rp_info *info, const VkRect2D *rect) {
     vkn_mprof_draw(r->ctx);   // [2.8]
     ST(draws_inside, 1);
     r->pw_col = 1;   // [ghost2] this draw writes the colour targets (vkn_rp_note_depth_write: the depth)
+    if (!r->fbd_rd) r->pdr = 1;   // [ghost5] (a reader of the depth is not one that could have written it: a draw that samples and writes the same depth is a loop on the Switch too)
+    r->fbd_rd = 0;
     if (r->log_i >= 0 && (uint32_t)r->log_i < LOG_MAX) g_log[r->log_i].draws++;
     if (info) *info = r->info;
     return 0;
@@ -643,6 +666,13 @@ int vkn_rp_inside(vkn_rp_rec *r, vkn_rp_info *info) { return vkn_rp_inside_rect(
 // them before the next pass's reads) only when it wrote that very target; a remembered clear of it runs first. The next draw reopens
 // the same set with LOAD. 0 = nothing (fast36: the read saw the target as of the pass begin - on a tiler, the PREVIOUS frame's texels).
 static int g_fbbreak = 1;
+// [ghost5 28.11] DM_VK_NATIVE_FBDEPTH (vkn_rp_fbdepth_set; 1 default, only with FBBREAK=1): a draw that samples the DEPTH target of its own open
+// pass that the pass has not written ("in place": the depth attachment is in an attachment layout while it is sampled - Vulkan calls the
+// read undefined) ends the pass first when the pass holds a draw that does not read that depth (one whose depth write could have gone
+// unnoticed); the draw reopens the same set with LOAD, so it reads what memory holds. A run of readers costs one end. 0 = read in place (fast38).
+static int g_fbdepth = 1;
+void vkn_rp_fbdepth_set(int on) { g_fbdepth = on ? 1 : 0; }
+int vkn_rp_fbdepth(void) { return g_fbdepth; }
 void vkn_rp_fbbreak_set(int on) { g_fbbreak = on ? 1 : 0; }
 int vkn_rp_fbbreak(void) { return g_fbbreak; }
 void vkn_rp_note_depth_write(vkn_rp_rec *r) { if (r && r->open) r->pw_dep = 1; }
@@ -653,13 +683,17 @@ int vkn_rp_feedback(vkn_rp_rec *r, const vkn_img *im) {
     if (!t && r->has_d && r->d.img == im) { t = 2; j = DI; }
     if (!t) return 0;
     ST(fb_reads, 1);
+    if (t == 2) r->fbd_rd = 1;   // [ghost5] (the coming vkn_rp_inside* clears it)
     if (!r->open) {   // a remembered clear of it would be folded into the begin: the read would miss it
         const int pend = j == DI ? (r->pend[DI] || r->pend_s) : r->pend[j];
         if (!pend) return 0;
         if (!g_fbbreak) return 0;
         ST(fb_breaks, 1); flush_pending(r); return 1;
     }
-    if (!(t == 1 ? r->pw_col : r->pw_dep)) { ST(fb_in_place, 1); return 0; }   // (the pass did not write it: memory = the begin = exact)
+    if (!(t == 1 ? r->pw_col : r->pw_dep)) {   // (the pass did not write it: memory = the begin)
+        if (t == 2 && g_fbbreak && g_fbdepth && r->pdr) { ST(fb_dep_breaks, 1); end_pass(r, VKN_RP_WHY_BARRIER); return 1; }   // [ghost5] DM_VK_NATIVE_FBDEPTH
+        ST(fb_in_place, 1); return 0;
+    }
     if (!g_fbbreak) { ST(fb_stale, 1); return 0; }
     ST(fb_breaks, 1);
     end_pass(r, VKN_RP_WHY_BARRIER);
@@ -667,6 +701,7 @@ int vkn_rp_feedback(vkn_rp_rec *r, const vkn_img *im) {
 }
 void vkn_rp_outside_why(vkn_rp_rec *r, int why) {
     if (!r || !r->cb) return;
+    r->fbd_rd = 0;   // [ghost5]
     if (why < 0 || why >= VKN_RP_WHY_N) why = VKN_RP_WHY_OTHER;
     if (r->open) { end_pass(r, why); ST(outside_ends, 1); }
     if (any_pending(r)) { ST(clears_flushed_outside, 1); flush_pending(r); }
@@ -699,8 +734,9 @@ void vkn_rp_replace_end(vkn_rp_rec *r, uint32_t idx) {
 void vkn_rp_caps(void) {
     const vkn_dev *d = vkn_device();
     vkn_logf("rpass: render pass objects + framebuffers (Vulkan 1.0 core) on every GPU; dynamic rendering not used (not enabled on the device, not in the "
-             "trampoline list; stock Adreno 6xx / older Mali lack it)%s; resting layouts: storage GENERAL, sampled SHADER_READ_ONLY_OPTIMAL",
-             d && d->props.apiVersion >= VK_MAKE_VERSION(1, 3, 0) ? " - this device reports Vulkan 1.3 (dynamic rendering in core)" : "");
+             "trampoline list; stock Adreno 6xx / older Mali lack it)%s; resting layouts: storage GENERAL, depth %s (DM_VK_NATIVE_DEPTH_GENERAL=%d), sampled colour SHADER_READ_ONLY_OPTIMAL",
+             d && d->props.apiVersion >= VK_MAKE_VERSION(1, 3, 0) ? " - this device reports Vulkan 1.3 (dynamic rendering in core)" : "",
+             vkn_rp_depth_general() ? "GENERAL" : "SHADER_READ_ONLY_OPTIMAL", vkn_rp_depth_general());
 }
 void vkn_rp_stats_get(vkn_rp_stats *s) { memcpy(s, &g_st, sizeof *s); }
 
@@ -728,7 +764,11 @@ VkRenderPass vkn_rp_compatible(const vkn_rp_info *in) {
     rp_key k; memset(&k, 0, sizeof k);
     k.ncolor = (uint8_t)in->ncolor; k.samples = (uint8_t)(in->samples ? in->samples : VK_SAMPLE_COUNT_1_BIT);
     for (uint32_t c = 0; c < in->ncolor; c++) if (in->color[c]) { k.fmt[c] = (uint32_t)in->color[c]; k.rest[c] = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL; }
-    if (in->depth) { k.has_depth = 1; k.fmt[DI] = (uint32_t)in->depth; k.rest[DI] = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL; }
+    if (in->depth) {
+        const int dg = vkn_rp_depth_general();
+        k.has_depth = 1; k.dgen = (uint8_t)dg; k.fmt[DI] = (uint32_t)in->depth;
+        k.rest[DI] = dg ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    }
     if (!k.ncolor && !k.has_depth) return VK_NULL_HANDLE;
     pthread_mutex_lock(&g_rp_mu);
     for (uint32_t i = 0; i < g_nrp; i++) {

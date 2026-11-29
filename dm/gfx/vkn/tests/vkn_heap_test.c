@@ -103,9 +103,21 @@ static void test_samplers(void) {
     const uint64_t s0 = mk_live(MK_SAMPLER);
     VkSampler x = vkn_sampler_get(&a), y = vkn_sampler_get(&a), z = vkn_sampler_get(&b);
     CHECK(x && x == y && z && z != x); CHECK_EQ(mk_live(MK_SAMPLER), s0 + 2);
+    // [ghostfix] reduction mode pNext deduplication and pass-through
+    VkSamplerReductionModeCreateInfo rmin = {.sType = VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO, .reductionMode = VK_SAMPLER_REDUCTION_MODE_MIN};
+    VkSamplerReductionModeCreateInfo rmax = {.sType = VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO, .reductionMode = VK_SAMPLER_REDUCTION_MODE_MAX};
+    VkSamplerCreateInfo amin = a; amin.pNext = &rmin;
+    VkSamplerCreateInfo amax = a; amax.pNext = &rmax;
+    VkSampler smin1 = vkn_sampler_get(&amin), smin2 = vkn_sampler_get(&amin), smax = vkn_sampler_get(&amax);
+    CHECK(smin1 && smin1 == smin2 && smax && smin1 != x && smax != x && smax != smin1);
+    { mk_obj *o0 = mk_obj_of((uint64_t)(uintptr_t)x), *o1 = mk_obj_of((uint64_t)(uintptr_t)smin1), *o2 = mk_obj_of((uint64_t)(uintptr_t)smax);
+      CHECK(o0 && o0->sred == VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE);
+      CHECK(o1 && o1->sred == VK_SAMPLER_REDUCTION_MODE_MIN);
+      CHECK(o2 && o2->sred == VK_SAMPLER_REDUCTION_MODE_MAX); }
+    CHECK_EQ(mk_live(MK_SAMPLER), s0 + 4);
     CHECK(vkn_sampler_default() != VK_NULL_HANDLE);
     int refused = 0; for (int i = 0; i < 40; i++) { VkSamplerCreateInfo c = a; c.mipLodBias = (float)i; if (!vkn_sampler_get(&c)) refused++; }
-    CHECK_EQ(refused, 40 - 1 - (32 - 3));   // cap 32: default + x + z already; bias 0 is x itself
+    CHECK_EQ(refused, 40 - 1 - (32 - 5));   // cap 32: default + x + z + smin + smax already; bias 0 is x itself
     vkn_heap_stats s; vkn_heap_stats_get(&s); CHECK_EQ(s.samplers, 32); CHECK_EQ(s.sampler_refused, refused);
 }
 

@@ -30,7 +30,14 @@
 #pragma weak etr_vkn_shc_clear
 #pragma weak etr_vkn_shc_frame_end
 #include "hle_etr_vkn_rtdump.h"   // [ghost 27.11] DM_VK_NATIVE_DRAWDUMP_RT (weak)
+// [ghost5 28.11] DM_VK_NATIVE_TEXSUM: ../gfx/nvn/nvn_texsum.c (weak: the host tests link without it; the header is not copied with them)
+void dm_texsum_frame(int path, uint64_t frame) __attribute__((weak));
 #pragma weak etr_vkn_rtdump_install
+#include "hle_etr_vkn_loadclr.h"   // [ghost6 29.11] DM_VK_NATIVE_LOADCLEAR (weak: links without it)
+#pragma weak etr_vkn_loadclr_install
+#pragma weak etr_vkn_loadclr_target
+#pragma weak etr_vkn_loadclr_frame
+static int g_lclr;   // [ghost6] etr_vkn_loadclr_install said on
 #pragma weak etr_vkn_rtdump_frame
 #define SHC_EV(r, ev) do { if (etr_vkn_shc_event && (r)) etr_vkn_shc_event(etr_vkn_rec_ctx_index(r), (ev)); } while (0)
 
@@ -88,6 +95,7 @@ static void n_setrt(NVNcommandBuffer *c, int n, const NVNtexture *const *ct, con
     for (int i = 0; i < n; i++) col[i] = att_of(ct ? ct[i] : NULL, cv ? cv[i] : NULL);
     dep = att_of(dt, dv);
     shc_targets(r, (uint32_t)n, col, &dep);   // [4.6]
+    if (g_lclr) { const int cx = etr_vkn_rec_ctx_index(r); for (int i = 0; i < n; i++) if (col[i].img) etr_vkn_loadclr_target(col[i].img, cx, i); }   // [ghost6]
     vkn_rp_targets(etr_vkn_rec_rp(r), (uint32_t)n, col, &dep);
 }
 static void n_clearc(NVNcommandBuffer *c, int idx, const float *rgba, int mask) {
@@ -115,9 +123,18 @@ int etr_vkn_pass_install(void) {
       LOG("[vkn] passes [ghost 27.11]: DM_VK_NATIVE_GHOST=%d (%s)", vkn_rp_ghost(), vkn_rp_ghost() ? "a remembered clear that a later clear of the same target does not cover runs first, as the old path runs every clear"
                                                                                        : "off: a later clear REPLACES a remembered one (fast35)"); }
     if (etr_vkn_rtdump_install) etr_vkn_rtdump_install();   // [ghost 27.11] DM_VK_NATIVE_DRAWDUMP_RT
+    g_lclr = etr_vkn_loadclr_install && etr_vkn_loadclr_target && etr_vkn_loadclr_install() > 0;   // [ghost6 29.11] DM_VK_NATIVE_LOADCLEAR
     { const char *fe = getenv("DM_VK_NATIVE_FBBREAK"); vkn_rp_fbbreak_set(fe && *fe ? atoi(fe) != 0 : 1);   // [ghost2 27.11]
       LOG("[vkn] passes [ghost2 27.11]: DM_VK_NATIVE_FBBREAK=%d (%s)", vkn_rp_fbbreak(), vkn_rp_fbbreak() ? "a draw reading a target its pass already wrote ends the pass first, as the old path's prepare_read"
                                                                                           : "off: such a read sees the target as of the pass begin (fast36)"); }
+    { const char *fe = getenv("DM_VK_NATIVE_FBDEPTH"); vkn_rp_fbdepth_set(fe && *fe ? atoi(fe) != 0 : 1);   // [ghost5 28.11]
+      LOG("[vkn] passes [ghost5 28.11]: DM_VK_NATIVE_FBDEPTH=%d (%s)", vkn_rp_fbdepth(), !vkn_rp_fbdepth() ? "off: a draw reading the depth of its own pass that the pass has not written reads it in place (fast38)"
+          : vkn_rp_fbbreak() ? "a draw reading the depth of its own pass in place ends the pass first when the pass holds another draw; it reopens with LOAD"
+                             : "set, but FBBREAK=0: no effect"); }
+    { const char *de = getenv("DM_VK_NATIVE_DEPTH_GENERAL"); vkn_rp_depth_general_set(de && *de ? atoi(de) != 0 : 1);   // [ghostfix]
+      LOG("[vkn] passes [ghostfix]: DM_VK_NATIVE_DEPTH_GENERAL=%d (%s)", vkn_rp_depth_general(),
+          vkn_rp_depth_general() ? "depth images rest in GENERAL, depth subpass layout GENERAL, dep[0] includes FRAGMENT_SHADER/SHADER_READ"
+                                 : "off: legacy SHADER_READ_ONLY / DEPTH_STENCIL_ATTACHMENT_OPTIMAL"); }
     int bad = etr_vkn_native("nvnCommandBufferSetRenderTargets", (void *)n_setrt) | etr_vkn_native("nvnCommandBufferClearColor", (void *)n_clearc) |
               etr_vkn_native("nvnCommandBufferClearDepthStencil", (void *)n_cleards);
     g_on = 1;
@@ -132,8 +149,10 @@ static uint64_t g_next_dump_ns; static int g_armed;
 void etr_vkn_pass_frame_end(uint64_t frame) {
     if (!g_on) return;
     vkn_img_frame_set((uint32_t)frame);   // [pic29] the frame of the write stamps (hle_etr_vkn_stale.c)
+    if (dm_texsum_frame) dm_texsum_frame(1, frame);   // [ghost5 28.11] DM_VK_NATIVE_TEXSUM
     if (etr_vkn_rtdump_frame) etr_vkn_rtdump_frame(frame);   // [ghost 27.11] the pictures of DM_VK_NATIVE_DRAWDUMP_RT
     if (etr_vkn_shc_frame_end) etr_vkn_shc_frame_end(frame);   // [4.6] the GPU-write registry's frame
+    if (g_lclr && etr_vkn_loadclr_frame) etr_vkn_loadclr_frame(frame);   // [ghost6 29.11] a level load: the scene's targets cleared
     atomic_store(&c_frames, frame);
     if (!g_log) return;
     uint64_t prev = 0; uint32_t same = 0;
@@ -170,8 +189,9 @@ void etr_vkn_pass_census(void) {
         static uint64_t lastfb;   // [ghost2 27.11]
         if (gs.fb_reads != lastfb) {
             LOG("%s[vkn] passes [ghost2 27.11]: draws reading a target of their own set %llu (+%llu in 10 s): in place (the pass had not written it) %llu, "
-                "pass ended first %llu, read stale %llu; DM_VK_NATIVE_FBBREAK=%d", vkn_rp_fbbreak() || !gs.fb_stale ? "" : RED, (unsigned long long)gs.fb_reads,
-                (unsigned long long)(gs.fb_reads - lastfb), (unsigned long long)gs.fb_in_place, (unsigned long long)gs.fb_breaks, (unsigned long long)gs.fb_stale, vkn_rp_fbbreak());
+                "pass ended first %llu, read stale %llu; depth read in place -> pass ended first %llu [ghost5]; DM_VK_NATIVE_FBBREAK=%d FBDEPTH=%d", vkn_rp_fbbreak() || !gs.fb_stale ? "" : RED, (unsigned long long)gs.fb_reads,
+                (unsigned long long)(gs.fb_reads - lastfb), (unsigned long long)gs.fb_in_place, (unsigned long long)gs.fb_breaks, (unsigned long long)gs.fb_stale,
+                (unsigned long long)gs.fb_dep_breaks, vkn_rp_fbbreak(), vkn_rp_fbdepth());
             lastfb = gs.fb_reads;
         }
     }

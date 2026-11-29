@@ -19,7 +19,7 @@
 #extension GL_KHR_shader_subgroup_ballot : require
 layout(local_size_x = 64) in;
 
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RV4 { vec4 v; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RU4 { uvec4 v; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RU32 { uint v; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer WU32 { uint v; };
 
@@ -52,8 +52,8 @@ layout(push_constant) uniform PC {
 uvec2 A(uvec2 a, uint o) { const uint lo = a.x + o; return uvec2(lo, a.y + (lo < a.x ? 1u : 0u)); }
 bool nz(uvec2 a) { return (a.x | a.y) != 0u; }
 uvec2 g_consts;
-shared vec4 sh_k[64];   // [3.15б finish] the packet's constant block (Packet.flags bits 16-23 rows), loaded once per workgroup
-vec4 K(int k) { return sh_k[k]; }
+shared uvec4 sh_k[64];   // [fast40] raw uvec4 keeps subnormal bit masks (0x40 behind-eye outcode) immune to float FTZ on mobile GPUs
+vec4 K(int k) { return uintBitsToFloat(sh_k[k]); }
 // [3.15б finish 27.11] The packet's constant block: nl rows of leaf coefficients, ceil(nl / 4) rows of leaf offsets, then the epilogue's rows.
 // Leaf i = the VS's value number i as an affine function of the position attribute (the CPU measured it at draw time: hle_etr_vkn_ncull_ref.cpp).
 const int MAXL = 32;
@@ -77,6 +77,14 @@ uint ldu(uvec2 a) {
     if (sh == 0u) return ld(b);
     return (ld(b) >> sh) | (ld(A(b, 4u)) << (32u - sh));
 }
+// [fast40] a 16-bit halfword at any byte address: for 2-byte aligned 6-byte RGB16 vertices, reads only the owning 32-bit word (never past the 6th byte)
+uint ld16(uvec2 a) {
+    const uint sh = (a.x & 3u) * 8u;
+    const uvec2 b = uvec2(a.x & ~3u, a.y);
+    const uint w = ld(b);
+    if (sh <= 16u) return (w >> sh) & 0xffffu;
+    return ((w >> 24u) & 0xffu) | ((ld(A(b, 4u)) & 0xffu) << 8u);
+}
 // an index of 1 / 2 / 4 bytes at any alignment its size allows
 uint index_at(uvec2 base, uint i, uint itype) {
     const uvec2 a = A(base, i << itype);
@@ -91,17 +99,20 @@ vec4 fetch(uvec2 a, uint fmt) {
     if (fmt == 1u) return vec4(uintBitsToFloat(w0), uintBitsToFloat(ldu(A(a, 4u))), uintBitsToFloat(ldu(A(a, 8u))), 1.0);                          // R32G32B32_SFLOAT
     if (fmt == 2u) return vec4(uintBitsToFloat(w0), uintBitsToFloat(ldu(A(a, 4u))), uintBitsToFloat(ldu(A(a, 8u))), uintBitsToFloat(ldu(A(a, 12u))));   // R32G32B32A32_SFLOAT
     if (fmt == 3u) return vec4(uintBitsToFloat(w0), uintBitsToFloat(ldu(A(a, 4u))), 0.0, 1.0);                                                  // R32G32_SFLOAT
+    if (fmt == 9u) return vec4(unpackHalf2x16(w0), 0.0, 1.0);                                                                                // R16G16_SFLOAT (4 bytes)
     if (fmt == 10u) return unpackUnorm4x8(w0);                                                                                               // R8G8B8A8_UNORM
     if (fmt == 11u) return unpackSnorm4x8(w0);                                                                                               // R8G8B8A8_SNORM
     if (fmt == 12u) return vec4(float(w0 & 1023u), float((w0 >> 10) & 1023u), float((w0 >> 20) & 1023u), 0.0) / 1023.0 + vec4(0.0, 0.0, 0.0, float(w0 >> 30) / 3.0);   // A2B10G10R10_UNORM
+    if (fmt == 13u || fmt == 7u || fmt == 8u) {                                                                                              // 6-byte RGB16_* (never reads bytes +6..+7)
+        const uint h2 = ld16(A(a, 4u));
+        if (fmt == 13u) return vec4(float(w0 & 0xffffu), float(w0 >> 16), float(h2), 65535.0) / 65535.0;                                     // R16G16B16_UNORM (packed positions)
+        if (fmt == 7u) return vec4(unpackHalf2x16(w0), unpackHalf2x16(h2).x, 1.0);                                                           // R16G16B16_SFLOAT
+        return vec4(snorm(int(w0 << 16) >> 16, 32767.0), snorm(int(w0) >> 16, 32767.0), snorm(int(h2 << 16) >> 16, 32767.0), 1.0);           // R16G16B16_SNORM
+    }
     uint w1 = ldu(A(a, 4u));
-    if (fmt == 13u) return vec4(float(w0 & 0xffffu), float(w0 >> 16), float(w1 & 0xffffu), 65535.0) / 65535.0;                              // R16G16B16_UNORM (packed positions)
     if (fmt == 4u) return vec4(unpackHalf2x16(w0), unpackHalf2x16(w1));                                                                      // R16G16B16A16_SFLOAT
     if (fmt == 5u) return vec4(snorm(int(w0 << 16) >> 16, 32767.0), snorm(int(w0) >> 16, 32767.0), snorm(int(w1 << 16) >> 16, 32767.0), snorm(int(w1) >> 16, 32767.0));   // R16G16B16A16_SNORM
     if (fmt == 6u) return vec4(float(w0 & 0xffffu), float(w0 >> 16), float(w1 & 0xffffu), float(w1 >> 16)) / 65535.0;                        // R16G16B16A16_UNORM
-    if (fmt == 7u) return vec4(unpackHalf2x16(w0), unpackHalf2x16(w1).x, 1.0);                                                               // R16G16B16_SFLOAT
-    if (fmt == 8u) return vec4(snorm(int(w0 << 16) >> 16, 32767.0), snorm(int(w0) >> 16, 32767.0), snorm(int(w1 << 16) >> 16, 32767.0), 1.0);   // R16G16B16_SNORM
-    if (fmt == 9u) return vec4(unpackHalf2x16(w0), 0.0, 1.0);                                                                                // R16G16_SFLOAT
     return vec4(0.0, 0.0, 0.0, 1.0);
 }
 
@@ -119,7 +130,7 @@ void main() {
     const uint itype = p.flags & 3u, kind = (p.flags >> 4) & 15u, fmt = (p.flags >> 8) & 255u;
     const uint stride = p.stride & 255u, nvtx = p.stride >> 8;
     const uint nb = (p.flags >> 16) & 255u;
-    if (kind != 0u && tid < nb) sh_k[tid] = RV4(A(p.consts, tid * 16u)).v;
+    if (kind != 0u && tid < nb) sh_k[tid] = RU4(A(p.consts, tid * 16u)).v;
     barrier();
     uint u0 = 0u, u1 = 0u, u2 = 0u;
     bool vis = false, c_frustum = false, c_back = false, c_small = false;

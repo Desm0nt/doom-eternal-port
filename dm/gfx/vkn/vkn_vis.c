@@ -610,9 +610,9 @@ int vkn_vis_c_begin(vkn_vis_rec *v) {
     if (c_region(v, s, want)) { ST(c_made_fail, 1); return 0; }
     uint32_t *w = v->creg[s].cpu;
     w[0] = 0; w[1] = 1; w[2] = 1; w[3] = 0; w[4] = v->ccap[s];
-    // the engine's records a source names were written by earlier compute / copies (3.15б's cull kernel, the pre-pass context); pred by
-    // the fold, whose own trailing barrier covers every later command; the CPU's words by the submit
-    mem_dep(v->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+    // the engine's records a source names were written by earlier compute / copies / culling GS (3.15б's cull kernel, the pre-pass context);
+    // pred by the fold, whose own trailing barrier covers every later command; the CPU's words by the submit
+    mem_dep(v->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     c_dispatch(v, 1);
     mem_dep(v->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT);

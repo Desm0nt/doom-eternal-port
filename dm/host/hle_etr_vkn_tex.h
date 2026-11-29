@@ -16,6 +16,12 @@ void etr_vkn_tex_census(void);   // every 10 s (a line when something changed)
 // hle_etr_vkn_create.c
 void etr_vkn_create_install(uint8_t *main_base, uint64_t main_size, uint64_t text_end);
 void etr_vkn_create_census(void);
+void etr_vkn_create_cmp_by_use_set(int on);
+int etr_vkn_create_cmp_by_use(void);
+void etr_vkn_create_samp_fix_set(int on);
+int etr_vkn_create_samp_fix(void);
+uint64_t etr_vkn_samp_cmp_stripped(void);   // [ghostfix] ids: compare sampler in a plain sample (compare off)
+uint64_t etr_vkn_samp_cmp_forced(void);     // [ghostfix] ids: plain sampler in a Dref sample (compare forced on)
 
 // Shared by the two files: the guest return address of the NVN call being served (main offset; 0 = unknown), the engine function
 // frame of this thread (hook index + 1, 0 = none) and its caller.
@@ -44,4 +50,14 @@ void etr_vkn_tex_set_test_ra(uint64_t ra);                 // not aarch64: what 
 void etr_vkn_texsig_tick(void);                            // one pass of the TEXSIG thread (tests call it; the thread every 100 ms)
 void etr_vkn_texsig_set_window_ms(uint32_t cover_ms, uint32_t judge_ms);
 void etr_vkn_texsig_fault_tap(const void *addr, const void *uc);   // the nvn_dirty fault tap (signal-safe)
+// [bufwr 28.11] DM_VK_NATIVE_BUFWRITE: a ClearBuffer (is_copy 0, value) / CopyBufferToBuffer (is_copy 1) of [a, a+n) just recorded into cb by
+// context ctx: the texture images over the range are named and counted; a whole-cover ClearBuffer of 0 clears them to zero (the number).
+int etr_vkn_tex_bufwrite(VkCommandBuffer cb, int ctx, uint64_t a, uint64_t n, int is_copy, uint32_t value);
+int etr_vkn_tex_bufwrite_level(void);
+void etr_vkn_tex_bufwrite_set(int on);
+// [3.3 29.11] DM_VK_NATIVE_FLUSHRANGE as read at install (1 default: TexFlushOnly fills the written range - a physical pointer through our
+// page map -, never-written zero-storage textures apart from the census fallback, fill marks merged / collapsed; 0 as before; 2 check)
+int etr_vkn_tex_flushrange_level(void);
+void etr_vkn_tex_flushrange_set(int v);
+void etr_vkn_tex_bufwrite_stats(uint64_t out[8]);
 #endif

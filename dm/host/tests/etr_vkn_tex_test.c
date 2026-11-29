@@ -23,7 +23,12 @@
 #include "../../gfx/nvn/nvn_obj.h"
 #include "../hle_etr_vkn.h"
 #include "../hle_etr_vkn_tex.h"
+#include "../../gfx/vkn/vkn.h"        // [bufwr 28.11] vkn_once_begin / _end
+#include "../../gfx/vkn/vkn_heap.h"   // [bufwr 28.11] vkn_img
 #include "../hle_etr_vkn_fault.h"   // [С4/1 fast28]
+#include "../hle_etr_vkn_rec_ops.h" // [ghostfix] etr_vkn_samp_id_use / _peek
+
+int dm_vk_sampler_minmax = 0;       // [ghostfix] strong definition for testing reduction mode on/off
 
 module_t g_mod[MAX_MOD]; int g_nmod;
 module_t *module_of(const void *p) {
@@ -36,6 +41,7 @@ void etr_vkn_create_drain(void);
 
 static int g_checks, g_fails;
 #define CHECK(c) do { g_checks++; if (!(c)) { g_fails++; fprintf(stdout, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
+#define CHECK_EQ(a, b) do { g_checks++; const long long a_ = (long long)(a), b_ = (long long)(b); if (a_ != b_) { g_fails++; fprintf(stdout, "FAIL %s:%d: %s = %lld, want %lld\n", __FILE__, __LINE__, #a, a_, b_); } } while (0)   // [bufwr 28.11]
 enum { IMG = 0x80d0000, TEXT_END = 0x356ead0 };
 static const uint32_t k_at[5] = {0x3338088, 0x3337064, 0x33373a8, 0x33a7490, 0x33c9ba4};
 static const uint32_t k_words[5][4] = {{0xa9bb7bfd, 0xf9000bf9, 0x910003fd, 0xa9025ff8}, {0xd10443ff, 0xa90c7bfd, 0x910303fd, 0xa90d67fc}, {0xd102c3ff, 0xa9057bfd, 0x910143fd, 0xa9066ffc},
@@ -263,6 +269,151 @@ static void run_alias(void) {
     vkn_heap_stats_get(&s); CHECK(s.imgs_live == 0 && s.imgs_pending == 0);
     CHECK(mk_errors == 0);
 }
+// [3.1 29.11] DM_VK_NATIVE_RTALIAS through nvnTextureInitialize / Finalize: a resolution row of targets over one storage start shares ONE
+// memory (each image at offset 0 of its group), the census lines count the group once; finalized: the group goes with the last image.
+static void run_rtalias(void) {
+    setenv("DM_VK_NATIVE", "2", 1); setenv("DM_VK_NATIVE_POOL", "0", 1); setenv("DM_VK_NATIVE_TEXMEM_MB", "64", 1); setenv("DM_VK_NATIVE_ALIAS", "1", 1);
+    setenv("DM_VK_NATIVE_RTALIAS", "1", 1); setenv("DM_VK_NATIVE_RTALIAS_TYPES", "0x200", 1); setenv("DM_VK_NATIVE_TEXMEM", "1", 1);   // (no pools here: the unknown pool type)
+    unsetenv("DM_VK_NATIVE_TEX"); unsetenv("DM_VK_NATIVE_TEXSIG");
+    fake_main(1); etr_vkn_boot(); etr_vkn_after_load(); resolve_all();
+    static uint8_t ro[3][0x80] __attribute__((aligned(16)));
+    tex_t a = texd(1, 0x3f, 64, 64, 1, 1, g_store + 0x300000, 0x20000, 701), b = texd(1, 0x3f, 60, 60, 1, 1, g_store + 0x300000, 0x20000, 702),
+          c = texd(1, 0x3f, 56, 56, 1, 1, g_store + 0x300000, 0x20000, 703);
+    a.d.flags = b.d.flags = c.d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE;
+    vkn_heap_stats s0, s; vkn_heap_stats_get(&s0);
+    CHECK(tinit(ro[0], &a) && tinit(ro[1], &b) && tinit(ro[2], &c));
+    vkn_img *ia = etr_vkn_tex_img(ro[0]), *ib = etr_vkn_tex_img(ro[1]), *ic = etr_vkn_tex_img(ro[2]);
+    CHECK(ia && ib && ic && ia != ib && ib != ic && ia->grp && ia->grp == ib->grp && ib->grp == ic->grp && ia->mem == ic->mem && ia->mem_off == ic->mem_off);
+    vkn_heap_stats_get(&s); CHECK(s.imgs_live - s0.imgs_live == 3); CHECK(s.grp_live == 1); CHECK(s.bound_bytes - s0.bound_bytes == ia->need);
+    etr_vkn_tex_census();
+    tfini(ro[0]); tfini(ro[1]); tfini(ro[2]); vkn_heap_set_grace_ms(0); vkn_heap_collect(1);
+    vkn_heap_stats_get(&s); CHECK(s.imgs_live == 0 && s.grp_live == 0 && s.grp_bytes == 0);
+    unsetenv("DM_VK_NATIVE_RTALIAS"); unsetenv("DM_VK_NATIVE_RTALIAS_TYPES"); unsetenv("DM_VK_NATIVE_TEXMEM");
+    CHECK(mk_errors == 0);
+}
+// [bufwr 28.11] DM_VK_NATIVE_BUFWRITE: ClearBuffer / CopyBufferToBuffer over texture storage. A whole-cover ClearBuffer of 0 clears the image
+// (a GPU-written target) in the same command buffer (the mock validator: legal, layouts back to rest); a partial cover, a value, a copy:
+// named and counted only; BUFWRITE=0: counted only; a range over no texture: nothing.
+static void run_bufwr(void) {
+    setenv("DM_VK_NATIVE", "2", 1); setenv("DM_VK_NATIVE_POOL", "0", 1); setenv("DM_VK_NATIVE_TEXMEM_MB", "64", 1);
+    unsetenv("DM_VK_NATIVE_TEX"); unsetenv("DM_VK_NATIVE_TEXSIG");
+    fake_main(1); etr_vkn_boot(); etr_vkn_after_load(); resolve_all();
+    static uint8_t bo[2][0x80] __attribute__((aligned(16)));
+    tex_t a = texd(1, 0x3f, 64, 64, 1, 1, g_store + 0x300000, 0x10000, 601), b = texd(1, 0x25, 64, 64, 1, 1, g_store + 0x320000, 0x10000, 602);
+    a.d.flags = b.d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE;
+    CHECK(tinit(bo[0], &a) && tinit(bo[1], &b));
+    vkn_img *ia = etr_vkn_tex_img(bo[0]); CHECK(ia != NULL);
+    if (ia) __atomic_store_n(&ia->gpu_written, 1, __ATOMIC_RELAXED);   // (a target of earlier frames: in its resting layout already)
+    vkn_img *ib = etr_vkn_tex_img(bo[1]); if (ia) __atomic_store_n(&ia->rp_state, 2, __ATOMIC_RELAXED); if (ib) __atomic_store_n(&ib->rp_state, 2, __ATOMIC_RELAXED);
+    const uint64_t base = (uint64_t)(uintptr_t)g_store;
+    VkCommandBuffer cb = vkn_once_begin(); CHECK(cb != VK_NULL_HANDLE);
+    CHECK_EQ(etr_vkn_tex_bufwrite(cb, 11, base + 0x300000, 0x10000, 0, 0), 1);          // whole, 0: cleared
+    CHECK_EQ(etr_vkn_tex_bufwrite(cb, 11, base + 0x2ff000, 0x40000, 0, 0), 2);          // both, whole: both cleared
+    CHECK_EQ(etr_vkn_tex_bufwrite(cb, 11, base + 0x300100, 0x100, 0, 0), 0);            // partial: counted
+    CHECK_EQ(etr_vkn_tex_bufwrite(cb, 11, base + 0x300000, 0x10000, 0, 7), 0);          // a value: counted
+    CHECK_EQ(etr_vkn_tex_bufwrite(VK_NULL_HANDLE, 11, base + 0x300000, 0x10000, 1, 0), 0);   // a copy: counted
+    CHECK_EQ(etr_vkn_tex_bufwrite(cb, 11, base + 0x100, 0x100, 0, 0), 0);               // no texture
+    etr_vkn_tex_bufwrite_set(0);
+    CHECK_EQ(etr_vkn_tex_bufwrite(cb, 11, base + 0x300000, 0x10000, 0, 0), 0);          // off: counted only
+    etr_vkn_tex_bufwrite_set(1);
+    CHECK_EQ(vkn_once_end(cb), 0);
+    uint64_t st[8]; etr_vkn_tex_bufwrite_stats(st);
+    CHECK_EQ(st[0], 7); CHECK_EQ(st[1], 7);   // calls, images over the ranges
+    CHECK_EQ(st[2], 4); CHECK_EQ(st[3], 1); CHECK_EQ(st[4], 1); CHECK_EQ(st[5], 1); CHECK_EQ(st[6], 1);   // clear0 / value / copy / partial / not GPU-written (b)
+    etr_vkn_tex_census();
+    tfini(bo[0]); tfini(bo[1]);
+    CHECK(mk_errors == 0); CHECK(mk_val_errors == 0);
+}
+// [ghostfix] Fix B (DM_VK_NATIVE_COMPARE_BY_USE=1 vs 0) + Fix C (DM_VK_NATIVE_SAMP_FIX=1 vs 0):
+// compare_by_use splits cmp_mode==1 into plain (bindless heap + plain bindings, stripped counted) + cmp (Dref only);
+// samp_fix clamps non-mip/mip minLod/maxLod and attaches VkSamplerReductionModeCreateInfo when dm_vk_sampler_minmax > 0.
+static void run_samp_ghostfix_mode(int on) {
+    setenv("DM_VK_NATIVE", "2", 1); setenv("DM_VK_NATIVE_POOL", "0", 1); setenv("DM_VK_NATIVE_TEXMEM_MB", "64", 1);
+    setenv("DM_VK_NATIVE_COMPARE_BY_USE", on ? "1" : "0", 1);
+    setenv("DM_VK_NATIVE_SAMP_FIX", on ? "1" : "0", 1);
+    unsetenv("DM_VK_NATIVE_TEX"); unsetenv("DM_VK_NATIVE_TEXSIG");
+    dm_vk_sampler_minmax = 0;
+    fake_main(1); etr_vkn_boot(); etr_vkn_after_load(); resolve_all();
+    CHECK_EQ(etr_vkn_create_cmp_by_use(), on);
+    CHECK_EQ(etr_vkn_create_samp_fix(), on);
+    static uint8_t sp[64], so[6][64];
+    CHECK(((uint8_t (*)(void *, const void *, ptrdiff_t, int))i_spinit)(sp, NULL, 0, 16));
+    // 1. Compare sampler (cmp_mode=1, cmp_func=4 LEQUAL)
+    samp_builder_t sb; memset(&sb, 0, sizeof sb);
+    sb.p.minf = 1; sb.p.magf = 1; sb.p.ws = sb.p.wt = sb.p.wr = 7;
+    sb.p.lod_min = -1000.0f; sb.p.lod_max = 1000.0f; sb.p.aniso = 1.0f;
+    sb.p.cmp_mode = 1; sb.p.cmp_func = 4;
+    CHECK(((uint8_t (*)(void *, const void *))i_sinit)(so[0], &sb));
+    ((void (*)(const void *, int, const void *))i_sreg)(sp, 5, so[0]);
+    VkSampler s_plain = etr_vkn_samp_id_use(5, 0);
+    VkSampler s_dref = etr_vkn_samp_id_use(5, 1);
+    CHECK(s_plain != VK_NULL_HANDLE && s_dref != VK_NULL_HANDLE);
+    mk_obj *op = mk_obj_of((uint64_t)(uintptr_t)s_plain), *od = mk_obj_of((uint64_t)(uintptr_t)s_dref);
+    CHECK(op && od);
+    if (op && od) {
+        if (on) {
+            CHECK(s_plain != s_dref);
+            CHECK_EQ(op->sci.compareEnable, VK_FALSE);
+            CHECK_EQ(od->sci.compareEnable, VK_TRUE);
+            CHECK_EQ(od->sci.compareOp, VK_COMPARE_OP_LESS_OR_EQUAL);
+            CHECK_EQ(etr_vkn_samp_cmp_stripped(), 1);
+            // bindless heap entry holds the plain sampler
+            uint64_t hobj = 0;
+            CHECK_EQ(vkn_heap_entry((const vkn_heap *)etr_vkn_samp_heap_any(), 5, &hobj, NULL), 0);
+            CHECK(hobj == (uint64_t)(uintptr_t)s_plain);
+            // non-mip LOD clamp: 0 .. 0.25 (not -1000 .. -999.75)
+            CHECK(op->sci.minLod == 0.0f && op->sci.maxLod == 0.25f);
+            CHECK(od->sci.minLod == 0.0f && od->sci.maxLod == 0.25f);
+        } else {
+            CHECK(s_plain == s_dref);
+            CHECK_EQ(op->sci.compareEnable, VK_TRUE);
+            CHECK_EQ(etr_vkn_samp_cmp_stripped(), 0);
+            CHECK(op->sci.minLod == -1000.0f && op->sci.maxLod == -999.75f);
+        }
+    }
+    // 2. Mip sampler with negative lod_min
+    memset(&sb, 0, sizeof sb); sb.p.minf = 5; sb.p.magf = 1; sb.p.ws = sb.p.wt = sb.p.wr = 1;
+    sb.p.lod_min = -1000.0f; sb.p.lod_max = 12.0f; sb.p.aniso = 1.0f;
+    CHECK(((uint8_t (*)(void *, const void *))i_sinit)(so[1], &sb));
+    ((void (*)(const void *, int, const void *))i_sreg)(sp, 6, so[1]);
+    { mk_obj *om = mk_obj_of((uint64_t)(uintptr_t)etr_vkn_samp_id(6));
+      CHECK(om != NULL);
+      if (om) { CHECK(om->sci.minLod == (on ? 0.0f : -1000.0f) && om->sci.maxLod == 12.0f); } }
+    // 3. Slot overwrite: replacing compare sampler at id 5 with non-compare clears cmp
+    ((void (*)(const void *, int, const void *))i_sreg)(sp, 5, so[1]);
+    if (on) {   // a Dref sample through the plain sampler now at id 5: compare forced on, NVN func 0 -> LEQUAL (xbg_game.cpp compare_for_use)
+        const VkSampler f = etr_vkn_samp_id_use(5, 1); mk_obj *of = mk_obj_of((uint64_t)(uintptr_t)f);
+        CHECK(f && f != etr_vkn_samp_id(6) && of && of->sci.compareEnable == VK_TRUE && of->sci.compareOp == VK_COMPARE_OP_LESS_OR_EQUAL);
+        CHECK(of && of->sci.minLod == 0.0f && of->sci.maxLod == 12.0f);
+        CHECK(etr_vkn_samp_id_use(5, 1) == f); CHECK_EQ(etr_vkn_samp_cmp_forced(), 1);   // (counted once per id)
+    } else { CHECK(etr_vkn_samp_id_use(5, 1) == etr_vkn_samp_id(6)); CHECK_EQ(etr_vkn_samp_cmp_forced(), 0); }
+    CHECK(etr_vkn_samp_id_use(5, 0) == etr_vkn_samp_id(6));
+    // 4. Min/max reduction: gated on dm_vk_sampler_minmax (0 = fallback average, no crash; 1 = MIN/MAX when SAMP_FIX=1)
+    memset(&sb, 0, sizeof sb); sb.p.minf = 3; sb.p.magf = 1; sb.p.ws = sb.p.wt = sb.p.wr = 7; sb.p.lod_max = 8.0f; sb.p.aniso = 1.0f; sb.p.reduction = 1;
+    dm_vk_sampler_minmax = 0;
+    CHECK(((uint8_t (*)(void *, const void *))i_sinit)(so[2], &sb));
+    ((void (*)(const void *, int, const void *))i_sreg)(sp, 7, so[2]);
+    { mk_obj *or0 = mk_obj_of((uint64_t)(uintptr_t)etr_vkn_samp_id(7));
+      CHECK(or0 && or0->sred == VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE); }
+    dm_vk_sampler_minmax = 1;
+    CHECK(((uint8_t (*)(void *, const void *))i_sinit)(so[3], &sb));   // MIN
+    ((void (*)(const void *, int, const void *))i_sreg)(sp, 8, so[3]);
+    sb.p.reduction = 2;
+    CHECK(((uint8_t (*)(void *, const void *))i_sinit)(so[4], &sb));   // MAX
+    ((void (*)(const void *, int, const void *))i_sreg)(sp, 9, so[4]);
+    { mk_obj *omin = mk_obj_of((uint64_t)(uintptr_t)etr_vkn_samp_id(8)), *omax = mk_obj_of((uint64_t)(uintptr_t)etr_vkn_samp_id(9));
+      CHECK(omin && omax);
+      if (omin && omax) {
+          CHECK_EQ(omin->sred, on ? VK_SAMPLER_REDUCTION_MODE_MIN : VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE);
+          CHECK_EQ(omax->sred, on ? VK_SAMPLER_REDUCTION_MODE_MAX : VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE);
+      } }
+    etr_vkn_create_census();
+    vkn_heap_shutdown();
+    CHECK_EQ(mk_live(MK_SAMPLER), 0);
+    CHECK(mk_errors == 0);
+}
+static void run_samp_ghostfix(void) { run_samp_ghostfix_mode(1); }
+static void run_samp_ghostfix0(void) { run_samp_ghostfix_mode(0); }
 static int child(void (*fn)(void), char *buf, size_t n) {
     int p[2]; if (pipe(p)) return -1;
     const pid_t pid = fork();
@@ -301,7 +452,8 @@ int main(void) {
     HAS("texsig: page-watch events 4 (lost 1), in texture storage 3 (virtual-pool textures 0), in no texture 1; textures written 3: writes covered by a signal already there 1 / arriving later 1, UNCOVERED 1 (1 textures; not judged, list full 0); by site: main+0x6666");
     HAS(RED "[vkn] texsig: UNCOVERED write: texture #15 (format 0x25, 256x256x1, 1 levels, 256.0 KB");
     HAS("writer pc main+0x6666");
-    HAS("[vkn] samplers: made 3 (Vulkan samplers 3, refused 0; mirror-clamp substituted 0, non-standard border 1, min/max reduction ignored 0, anisotropic 3); sampler heap 16 entries, highest number 41, registrations 3 (unknown object 0, out of the heap 1");
+    HAS("[vkn] samplers: made 3 (Vulkan samplers 5, refused 0; mirror-clamp substituted 0, non-standard border 1, min/max reduction 0 (ignored 0), anisotropic 3, compare-by-use stripped 0, forced 0); sampler heap");   // [ghostfix] + the compare variants (2 plain samplers share one)
+    HAS("sampler heap 16 entries, highest number 41, registrations 3 (unknown object 0, out of the heap 1");
     HAS("shader keys 2 (queue lost 0): modules 0 (live 0"); HAS("key only (SPV_KEEP=0) 1, read only (cap) 0");   // [1.3 27.11]
     HAS("missing bundle 1, bad bundle 0");
     HAS("[vkn] GPU waits (nvnSyncWait) by call site: main+0x7777 2 calls");
@@ -316,6 +468,15 @@ int main(void) {
     HAS("[vkn] alias [С4/1 fast30]: DM_VK_NATIVE_ALIAS=1 (on;");
     HAS("[vkn] alias [С4/1 fast30] (DM_VK_NATIVE_ALIAS=1): creations over live storage 2 of 3 (overlapping pairs 3); by best class, target-target / target-sampled / sampled-sampled: same start + same description 1/0/0, same start + flags only 0/0/0, same start + format of the same size class 0/0/0, same start + other shape 1/0/0");
     HAS("ONE image shared: 1 (same description 1, flags only 0, other format 0; live now 1 textures");
+    CHECK(run(run_rtalias, "run_rtalias", out, sizeof out) == 0);   // [3.1 29.11]
+    HAS("[vkn] rtalias [3.1] (DM_VK_NATIVE_RTALIAS=1, depth 0): images on shared target memory 3 "); HAS("in 1 groups = "); HAS("placed 3 (groups made 1, joined 2), own memory 0 (none)");
+    HAS("[3.1] on shared target memory 3 in 1 groups ");
+    CHECK(run(run_bufwr, "run_bufwr", out, sizeof out) == 0);   // [bufwr 28.11]
+    HAS("[vkn] tex bufwrite [28.11]: ctx 11 ClearBuffer of"); HAS("whole + ClearBuffer 0 4 (cleared to zero), whole + ClearBuffer of a value 1, whole + copy 1, partial 1; of them filled from the storage (not GPU-written) 1");
+    CHECK(run(run_samp_ghostfix, "run_samp_ghostfix", out, sizeof out) == 0);   // [ghostfix]
+    HAS("DM_VK_NATIVE_COMPARE_BY_USE=1, DM_VK_NATIVE_SAMP_FIX=1"); HAS("min/max reduction 2 (ignored 1)"); HAS("compare-by-use stripped 1, forced 1)");
+    CHECK(run(run_samp_ghostfix0, "run_samp_ghostfix0", out, sizeof out) == 0);   // [ghostfix] legacy
+    HAS("DM_VK_NATIVE_COMPARE_BY_USE=0, DM_VK_NATIVE_SAMP_FIX=0"); HAS("min/max reduction 0 (ignored 3)"); HAS("compare-by-use stripped 0, forced 0)");
     if (g_fails) { printf("etr_vkn_tex_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
     printf("etr_vkn_tex_test: %d checks passed\n", g_checks);
     return 0;

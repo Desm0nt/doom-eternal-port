@@ -480,6 +480,7 @@ void wait_resize(){std::unique_lock<std::mutex> lock(window_mutex);window_cv.wai
 // compiled). DM_GFX_SHARPEN=<stops> turns it on (0 = strongest, 0.2 typical, 1 mild); used with DM_DOOM_RES (the game renders
 // 3D at a fraction and upscales it itself). Only for 8-bit UNORM RGBA/BGRA frames; anything else is presented unsharpened.
 extern "C" { int dm_vk_mirror_clamp=0; }   // [ETERNAL route B 1.5] VK_KHR_sampler_mirror_clamp_to_edge enabled on the device (read by host/hle_etr_vkn_create.c)
+extern "C" { int dm_vk_sampler_minmax=0; } // [ETERNAL route B ghostfix] VK_EXT_sampler_filter_minmax enabled on the device (read by host/hle_etr_vkn_create.c)
 extern "C" { int dm_vk_format_list=0; }   // VK_KHR_image_format_list enabled on the device (read by the Vulkan engine)
 extern "C" { int dm_vk_descriptor_indexing=0; }   // [ETERNAL] VK_EXT_descriptor_indexing enabled: partially bound + sampled-image update-after-bind (bindless pools)
 extern "C" { int dm_vk_cond_render=0; }
@@ -804,7 +805,7 @@ extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t byte
     std::vector<const char*> dext={VK_KHR_SWAPCHAIN_EXTENSION_NAME};if(mirror){dext.push_back(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME);dm_vk_mirror_clamp=1;}
     if(dm_gpu_floor_want_hint(physical,available.data(),uint32_t(available.size()))){dext.push_back("VK_QCOM_queue_perf_hint");draw.pNext=dm_gpu_floor_chain(draw.pNext);}dm_gpu_floor_before_device();   // [gpu-floor] PNH-C01: Qualcomm's queue perf hint where the driver has it, else the KGSL contexts this process owns before the device (DM_GPU_FLOOR=0: off)
     // NVN min/max reduction samplers (depth pyramids): extension only (the instance is Vulkan 1.1); without it reductions sample as average.
-    if(minmax)dext.push_back(VK_EXT_SAMPLER_FILTER_MINMAX_EXTENSION_NAME);
+    if(minmax){dext.push_back(VK_EXT_SAMPLER_FILTER_MINMAX_EXTENSION_NAME);dm_vk_sampler_minmax=1;}
     // [DOOM] GPU-driven culling writes DrawElementsIndirect arguments and counts on the GPU; replayed as vkCmdDraw*IndirectCount.
     if(indirect_count)dext.push_back(VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME);
     // [DOOM] format lists keep UBWC compression on images that need a second view format (xbg_game.cpp upgrade_mutable)

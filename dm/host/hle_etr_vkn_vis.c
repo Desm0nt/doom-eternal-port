@@ -100,7 +100,7 @@
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
-enum { CTX_N = ETR_CTX_REC, SURF_GLOBAL = 0x76a2978, SURF_REC = 32 };   // [P3] the 13 + the chunk recorders (hle_etr_vkn_ctx.h)
+enum { CTX_N = ETR_CTX_REC, VCTX_N = ETR_CTX_ALL, SURF_GLOBAL = 0x76a2978, SURF_REC = 32 };   // [P3] the 13 + chunks; [fast40] VCTX_N adds P3 tail buffers
 extern int dm_vk_cond_render __attribute__((weak));   // android/vulkan_present.cpp: VK_EXT_conditional_rendering enabled
 void etr_vkn_comp_new_recording(int ctx) __attribute__((weak));   // hle_etr_vkn_comp.c: our compute pass took the compute bindings
 uint64_t etr_vkn_frame_presents(void) __attribute__((weak));       // [3.5 26.11] hle_etr_vkn_frame.c: presents so far (the A/B class)
@@ -126,6 +126,7 @@ static int g_scheme = -1, g_cpuq = 1, g_ts = 1, g_cond;   // in effect after the
 static const char *g_why = "";
 static int g_env_tsrc = -1, g_tsrc = 1; static const char *g_tsrc_why = "";   // [1.2 27.11] DM_VK_NATIVE_TS: 1 CPU, 0 GPU (old), 2 both + check
 static int g_env_fold = 1, g_fold;   // [2.2 27.11] DM_VK_NATIVE_VIS_FOLD as set / in effect (0 off, 1 the counter, 2 verify)
+static int g_vis_split = 1;          // [fast40] DM_VK_NATIVE_VIS_SPLIT: 1 = P3 tail buffer uses its own vkn_vis_rec (keeps part A's fold header intact)
 int etr_vkn_vis_scheme(void) { return atomic_load_explicit(&g_decided, memory_order_acquire) ? g_scheme : -1; }
 
 enum { C_RESET, C_REPORT, C_VALUE, C_ENABLE, C_COND, C_NOREC, C_SURF, C_OTHER, C_SURF_B, C_Q_PUT, C_ZERO, C_SPLIT, C_NORESET, C_NOROOM, C_UNMAPPED, C_CPUW,
@@ -269,10 +270,10 @@ typedef struct {
 } vctx;
 // [3.5b 26.11] a slot listed twice in one recording: the later entry decides pred (vkn_vis_v_supersede); per context, by slot, lazily
 typedef struct { uint32_t gen, ent; } vseen;
-static vseen *g_seen[CTX_N];
+static vseen *g_seen[VCTX_N];
 // [3.5b 26.11] VIS=2: what each list entry of a (context, ring slot) was, read back when the slot comes round again (its GPU work done)
 typedef struct { uint64_t key, word; uint32_t slot, count, kinds, ends, draws, ind, frame, prev_q; } vinfo;
-static vinfo *g_inf[CTX_N][VKN_MT_RING]; static uint32_t g_ninf[CTX_N][VKN_MT_RING];
+static vinfo *g_inf[VCTX_N][VKN_MT_RING]; static uint32_t g_ninf[VCTX_N][VKN_MT_RING];
 enum { VC_CHECKED, VC_VIOL, VC_GPUVIS, VC_VIOL_W, VC_VIOL_MULTI, VC_VIOL_ENDS, VC_VIOL_IND, VC_VIOL_PREVVIS, VC_VIOL_SAMEPREV, VC_VIOL_SMALL, VC_VIOL_FIRST,
        VC_VIOL_LEQ, VC_VIOL_GEQ, VC_VIOL_ALW, VC_VIOL_EQ, VC_VIOL_NOWRITE, VC_VIOL_BIAS, VC_VIOL_NOTEST, VC_N };
 static _Atomic uint64_t g_vc[VC_N]; static _Atomic uint32_t g_vlog;
@@ -282,17 +283,23 @@ static uint64_t vc_stat(const char *n) {
     for (int i = 0; i < VC_N; i++) if (!strcmp(n, k[i])) return atomic_load(&g_vc[i]);
     return 0;
 }
-static vctx g_c[CTX_N];
+static vctx g_c[VCTX_N];
+static int g_vidx[CTX_N];   // [fast40] active vctx slot for recorder ctx (ctx itself before a P3 split, tail after)
 // [1.2 27.11] DM_VK_NATIVE_TS=2: the CPU time of each GPU timestamp of a (context, ring slot) recording (its index there), the recording's
 // serial (c->gen); per context the last stamp of the last compared recording (the step between recordings)
 typedef struct { uint32_t q; uint64_t cpu; } vtsl;
-static vtsl *g_tsl[CTX_N][VKN_MT_RING]; static uint32_t g_ntsl[CTX_N][VKN_MT_RING], g_tsl_gen[CTX_N][VKN_MT_RING];
-static struct { uint64_t cpu, gpu; uint32_t gen; int have; } g_tsx[CTX_N];
+static vtsl *g_tsl[VCTX_N][VKN_MT_RING]; static uint32_t g_ntsl[VCTX_N][VKN_MT_RING], g_tsl_gen[VCTX_N][VKN_MT_RING];
+static struct { uint64_t cpu, gpu; uint32_t gen; int have; } g_tsx[VCTX_N];
 static pthread_mutex_t g_cmu = PTHREAD_MUTEX_INITIALIZER;
+static int vidx(int ctx) {
+    if (ctx < 0 || ctx >= CTX_N) return -1;
+    const int vi = g_vidx[ctx];
+    return vi > 0 && vi < VCTX_N ? vi : ctx;
+}
 static vctx *cx(etr_vkn_rec *r) {
-    const int i = etr_vkn_rec_ctx_index(r);
-    if (i < 0 || i >= CTX_N || !g_c[i].v || !vkn_vis_rec_cb(g_c[i].v)) return NULL;
-    return &g_c[i];
+    const int vi = vidx(etr_vkn_rec_ctx_index(r));
+    if (vi < 0 || !g_c[vi].v || !vkn_vis_rec_cb(g_c[vi].v)) return NULL;
+    return &g_c[vi];
 }
 // [3.8 26.11] an entry of this file may record into the pass (a query end, a conditional block end, a timestamp): the sort's held draws first
 void etr_vkn_shc_event(int ctx, int ev) __attribute__((weak));   // [4.6 27.11] hle_etr_vkn_shcache.c: the held shadow draws first too
@@ -323,8 +330,9 @@ static void gpu_words(vctx *c, uint64_t a, uint32_t lo, uint32_t hi) {
 
 // ---------------------------------------------------------------- recording hooks
 static void pass_end_hook(uint32_t ctx) {   // vkn_rpass, before vkCmdEndRenderPass of this context
-    if (ctx >= CTX_N || !g_c[ctx].v || !vkn_vis_rec_cb(g_c[ctx].v)) return;
-    vctx *c = &g_c[ctx];
+    const int vi = vidx((int)ctx);
+    if (vi < 0 || !g_c[vi].v || !vkn_vis_rec_cb(g_c[vi].v)) return;
+    vctx *c = &g_c[vi];
     if (c->br == BR_OPEN) c->bends++;   // [3.5b 26.11]
     if (vkn_vis_q_active(c->v)) { vkn_vis_q_end(c->v); if (c->br == BR_OPEN) c->split = 1; }   // the next draw of the bracket begins another
     vkn_vis_pass_end(c->v);
@@ -409,25 +417,23 @@ static void ts_check(int i, uint32_t slot) {
     g_tsx[i].cpu = pc; g_tsx[i].gpu = pg; g_tsx[i].gen = g_tsl_gen[i][slot]; g_tsx[i].have = 1;
 }
 static void ts_note(vctx *c, uint32_t q) {   // [1.2 27.11] (q < VKN_VIS_TS_MAX: the core resets no more)
-    const int ci = (int)(c - g_c); if (ci < 0 || ci >= CTX_N || c->rslot >= VKN_MT_RING || q >= VKN_VIS_TS_MAX) return;
+    const int ci = (int)(c - g_c); if (ci < 0 || ci >= VCTX_N || c->rslot >= VKN_MT_RING || q >= VKN_VIS_TS_MAX) return;
     vtsl **t = &g_tsl[ci][c->rslot];
     if (!*t) *t = calloc(VKN_VIS_TS_MAX, sizeof **t);
     uint32_t *n = &g_ntsl[ci][c->rslot];
     if (!*t || *n >= VKN_VIS_TS_MAX) return;
     (*t)[(*n)++] = (vtsl){q, vkn_vis_cpu_ticks()};
 }
-void etr_vkn_vis_rec_begin(etr_vkn_rec *r, VkCommandBuffer cb, uint32_t slot) {
-    if (!g_inst || g_mode != VKN_NATIVE) return;
-    const int i = etr_vkn_rec_ctx_index(r); if (i < 0 || i >= CTX_N) return;
+static void rec_begin_on(int ctx, int vi, VkCommandBuffer cb, uint32_t slot) {
     decide();
-    vctx *c = &g_c[i];
-    if (!c->v) { pthread_mutex_lock(&g_cmu); if (!c->v) c->v = vkn_vis_rec_new((uint32_t)i); pthread_mutex_unlock(&g_cmu); if (!c->v) return; }
-    if (g_scheme == 2 && slot < VKN_MT_RING) check_slot(i, slot);   // [3.5b 26.11] before the list of this slot is written again
-    if (g_tsrc == 2 && slot < VKN_MT_RING) ts_check(i, slot);       // [1.2 27.11] (the same moment: the slot's GPU work is done)
+    vctx *c = &g_c[vi];
+    if (!c->v) { pthread_mutex_lock(&g_cmu); if (!c->v) c->v = vkn_vis_rec_new((uint32_t)vi); pthread_mutex_unlock(&g_cmu); if (!c->v) return; }
+    if (g_scheme == 2 && slot < VKN_MT_RING) check_slot(vi, slot);   // [3.5b 26.11] before the list of this slot is written again
+    if (g_tsrc == 2 && slot < VKN_MT_RING) ts_check(vi, slot);       // [1.2 27.11] (the same moment: the slot's GPU work is done)
     vkn_vis_rec_begin(c->v, cb, slot);
-    if (g_fold && vkn_vis_c_begin(c->v)) { CNT(C_F_ARMED); if (etr_vkn_comp_new_recording) etr_vkn_comp_new_recording(i); }   // [2.2 27.11] the apply (compute)
-    c->gen++; c->rslot = slot < VKN_MT_RING ? slot : 0; if (g_scheme == 2 && slot < VKN_MT_RING) g_ninf[i][slot] = 0;
-    if (g_tsrc == 2 && slot < VKN_MT_RING) { g_ntsl[i][slot] = 0; g_tsl_gen[i][slot] = c->gen; }   // [1.2 27.11]
+    if (g_fold && vkn_vis_c_begin(c->v)) { CNT(C_F_ARMED); if (etr_vkn_comp_new_recording) etr_vkn_comp_new_recording(ctx); }   // [2.2 27.11] the apply (compute)
+    c->gen++; c->rslot = slot < VKN_MT_RING ? slot : 0; if (g_scheme == 2 && slot < VKN_MT_RING) g_ninf[vi][slot] = 0;
+    if (g_tsrc == 2 && slot < VKN_MT_RING) { g_ntsl[vi][slot] = 0; g_tsl_gen[vi][slot] = c->gen; }   // [1.2 27.11]
     c->br = BR_NONE; c->segs = 0; c->q = -1; c->split = 0; c->use_q = c->use_w = 0; c->draws = c->wrote = c->wask = 0; c->cu = CU_ALWAYS; c->disp_cond = 0; c->creq = 0; c->cslot = -1;
     // [3.5 26.11] the A/B class of this recording: the frame (presents so far) modulo the classes; the profiler gets it as a tag
     c->cls = CL_NONE; c->wkind = g_wkind; c->wsmall = 0;
@@ -435,8 +441,21 @@ void etr_vkn_vis_rec_begin(etr_vkn_rec *r, VkCommandBuffer cb, uint32_t slot) {
         const uint64_t p = etr_vkn_frame_presents ? etr_vkn_frame_presents() : 0;
         c->cls = g_ab_list[p % (uint64_t)g_ab_n];
         if (c->cls >= CL_V_STORE && c->cls <= CL_V_ONE) c->wkind = c->cls - CL_V_STORE;
-        vkn_mprof_rec_tag((uint32_t)i, (uint32_t)c->cls);
+        vkn_mprof_rec_tag((uint32_t)ctx, (uint32_t)c->cls);
     }
+}
+void etr_vkn_vis_rec_begin(etr_vkn_rec *r, VkCommandBuffer cb, uint32_t slot) {
+    if (!g_inst || g_mode != VKN_NATIVE) return;
+    const int i = etr_vkn_rec_ctx_index(r); if (i < 0 || i >= CTX_N) return;
+    g_vidx[i] = i;
+    rec_begin_on(i, i, cb, slot);
+}
+void etr_vkn_vis_rec_split_begin(etr_vkn_rec *r, VkCommandBuffer cb, uint32_t slot, uint32_t tail) {
+    if (!g_inst || g_mode != VKN_NATIVE) return;
+    const int i = etr_vkn_rec_ctx_index(r); if (i < 0 || i >= CTX_N) return;
+    if (!g_vis_split || tail >= VCTX_N) { g_vidx[i] = i; rec_begin_on(i, i, cb, slot); return; }
+    g_vidx[i] = (int)tail;
+    rec_begin_on(i, (int)tail, cb, slot);
 }
 static void flush_now(vctx *c, int ctx) {
     if (vkn_vis_flush(c->v)) { CNT(C_FLUSH_COMP); if (etr_vkn_comp_new_recording) etr_vkn_comp_new_recording(ctx); }
@@ -473,7 +492,7 @@ static void n_reset(NVNcommandBuffer *cb, NVNcounterType t) {
 // [3.5b 26.11] a list entry was written: a slot listed before in this recording is superseded (the later bracket decides pred, as the
 // Switch's last report of a counter decides its condition); VIS=2 keeps what the bracket was for check_slot
 static void list_note(vctx *c, uint32_t slot) {
-    const int ci = (int)(c - g_c); if (ci < 0 || ci >= CTX_N) return;
+    const int ci = (int)(c - g_c); if (ci < 0 || ci >= VCTX_N) return;
     const uint32_t ent = vkn_vis_v_listed(c->v) - 1; slot %= VKN_VIS_SLOTS;
     if (!g_seen[ci]) g_seen[ci] = calloc(VKN_VIS_SLOTS, sizeof *g_seen[ci]);
     vseen *sv = g_seen[ci] ? &g_seen[ci][slot] : NULL;
@@ -592,8 +611,9 @@ static void n_cond(NVNcommandBuffer *cb, NVNconditionalRenderMode m, NVNbufferAd
 int etr_vkn_vis_ctx_cond(int ctx, int *slot);
 int etr_vkn_vis_ctx_cond(int ctx, int *slot) {
     *slot = -1;
-    if (ctx < 0 || ctx >= CTX_N || !g_c[ctx].v) return 0;
-    const vctx *c = &g_c[ctx];
+    const int vi = vidx(ctx);
+    if (vi < 0 || !g_c[vi].v) return 0;
+    const vctx *c = &g_c[vi];
     if (c->cu == CU_NEVER) return 1;
     *slot = c->cslot;
     return c->cu == CU_COND ? 2 : c->creq ? 3 : 0;
@@ -643,8 +663,8 @@ void etr_vkn_vis_draw_cond_taken(etr_vkn_rec *r) {
     if (vkn_vis_cond_open(c->v)) vkn_vis_cond_end(c->v);
 }
 // [2.2 27.11] the counter (hle_etr_vkn_vis.h): the draw path and the merge's runs
-int etr_vkn_vis_fold_mode(int ctx) { return g_fold && ctx >= 0 && ctx < CTX_N && g_c[ctx].v && vkn_vis_rec_cb(g_c[ctx].v) ? g_fold : 0; }
-int etr_vkn_vis_fold_armed(int ctx) { return etr_vkn_vis_fold_mode(ctx) && vkn_vis_c_armed(g_c[ctx].v); }
+int etr_vkn_vis_fold_mode(int ctx) { const int vi = vidx(ctx); return g_fold && vi >= 0 && g_c[vi].v && vkn_vis_rec_cb(g_c[vi].v) ? g_fold : 0; }
+int etr_vkn_vis_fold_armed(int ctx) { const int vi = vidx(ctx); return etr_vkn_vis_fold_mode(ctx) && vkn_vis_c_armed(g_c[vi].v); }
 int etr_vkn_vis_draw_fold(etr_vkn_rec *r, uint32_t *cw) {
     vctx *c = cx(r); if (!c || !cw || !g_fold) return 0;
     if (c->cu != CU_COND || g_scheme < 2 || !c->cbuf || c->cbuf != vkn_vis_pred_buffer() || (c->coff & 3) || c->coff / 4 >= VKN_VIS_SLOTS || vkn_vis_q_active(c->v) || c->br == BR_OPEN) return 0;
@@ -658,11 +678,12 @@ void etr_vkn_vis_draw_fold_taken(etr_vkn_rec *r) {
     if (vkn_vis_cond_open(c->v)) vkn_vis_cond_end(c->v);   // (an earlier draw's block: this one is not under it)
 }
 int etr_vkn_vis_fold_take(int ctx, uint32_t n, VkBuffer *buf, VkDeviceSize *off, uint32_t **cmd, uint32_t *first) {
+    const int vi = vidx(ctx);
     if (!etr_vkn_vis_fold_mode(ctx)) return -1;
-    if (vkn_vis_c_take(g_c[ctx].v, n, buf, off, cmd, first)) { CNT(C_F_NOREC); return -1; }
+    if (vkn_vis_c_take(g_c[vi].v, n, buf, off, cmd, first)) { CNT(C_F_NOREC); return -1; }
     return 0;
 }
-void etr_vkn_vis_fold_cond(int ctx, uint32_t rec, uint32_t cw, uint64_t src) { if (etr_vkn_vis_fold_mode(ctx)) vkn_vis_c_cond(g_c[ctx].v, rec, cw, src); }
+void etr_vkn_vis_fold_cond(int ctx, uint32_t rec, uint32_t cw, uint64_t src) { const int vi = vidx(ctx); if (etr_vkn_vis_fold_mode(ctx)) vkn_vis_c_cond(g_c[vi].v, rec, cw, src); }
 uint64_t etr_vkn_vis_fold_src(VkBuffer b, VkDeviceSize off) { const uint64_t a = vkn_vis_c_addr(b); if (!a) CNT(C_F_NOSRC); return a ? a + off : 0; }
 void etr_vkn_vis_fold_note(int kind, uint32_t n) {
     static const int k[ETR_VIS_F_N] = {C_F_ONE, C_F_IND, C_F_RUN, C_F_RUNREC, C_F_RUNNO, C_F_BACK};
@@ -683,7 +704,7 @@ int etr_vkn_vis_writer_get(etr_vkn_rec *r, uint32_t set_index, etr_vkn_vis_write
     return 1;
 }
 // [3.8 26.11] the A/B class "б unsorted" of the context's recording: the sort leaves its draws in place (DM_VK_NATIVE_VIS_AB bit 5)
-int etr_vkn_vis_sort_off(int ctx) { return ctx >= 0 && ctx < CTX_N && g_c[ctx].v && g_c[ctx].cls == CL_B_NOSORT; }
+int etr_vkn_vis_sort_off(int ctx) { const int vi = vidx(ctx); return vi >= 0 && g_c[vi].v && g_c[vi].cls == CL_B_NOSORT; }
 void etr_vkn_vis_draw_size(etr_vkn_rec *r, int count, int indirect) {   // [3.5 26.11]
     vctx *c = cx(r); if (!c) return;
     c->wsmall = g_wmin > 0 && !indirect && count < g_wmin && c->br == BR_OPEN && c->use_w;
@@ -749,6 +770,7 @@ void etr_vkn_vis_install(const void *main_base, uint64_t main_size) {
     g_wmin = env_int("DM_VK_NATIVE_VIS_WMIN", 0); if (g_wmin < 0) g_wmin = 0;
     g_ab = env_int("DM_VK_NATIVE_VIS_AB", 0) & (((1 << CL_N) - 1) & ~1);
     g_env_fold = env_int("DM_VK_NATIVE_VIS_FOLD", 1); if (g_env_fold < 0 || g_env_fold > 2) { LOG(RED "[vkn] DM_VK_NATIVE_VIS_FOLD=%d: not 0 / 1 / 2, 1 is used", g_env_fold); g_env_fold = 1; }   // [2.2 27.11]
+    g_vis_split = env_int("DM_VK_NATIVE_VIS_SPLIT", 1) != 0;   // [fast40]
     int bad = 0, n = 0;
     if (g_mode == VKN_NATIVE) {
         for (unsigned i = 0; i < sizeof k_nat / sizeof *k_nat; i++) { bad |= etr_vkn_native(k_nat[i].name, k_nat[i].fn) != 0; n++; }
@@ -856,15 +878,16 @@ void etr_vkn_vis_census(void) {
     }
 #undef V
 }
-void *etr_vkn_vis_test_rec(int ctx) { return ctx >= 0 && ctx < CTX_N ? (void *)g_c[ctx].v : NULL; }   // [2.2 27.11] (the counter's region)
+void *etr_vkn_vis_test_rec(int ctx) { return ctx >= 0 && ctx < VCTX_N ? (void *)g_c[ctx].v : NULL; }   // [2.2 27.11] (the counter's region)
 void etr_vkn_vis_test_reset(void) {
     atomic_store(&g_decided, 0); g_scheme = -1; g_ab_n = 0; g_fold = 0;
     for (int k = 0; k < VC_N; k++) atomic_store(&g_vc[k], 0);
     for (int k = 0; k < VT_N; k++) atomic_store(&g_vt[k], 0);   // [1.2 27.11]
-    for (int i = 0; i < CTX_N; i++) { for (int s = 0; s < VKN_MT_RING; s++) g_ntsl[i][s] = 0; g_tsx[i].have = 0; }
+    for (int i = 0; i < VCTX_N; i++) { for (int s = 0; s < VKN_MT_RING; s++) g_ntsl[i][s] = 0; g_tsx[i].have = 0; }
     atomic_store(&g_vlog, 0);
-    for (int i = 0; i < CTX_N; i++) for (int s = 0; s < VKN_MT_RING; s++) g_ninf[i][s] = 0;
-    for (int i = 0; i < CTX_N; i++) { vkn_vis_rec *v = g_c[i].v; memset(&g_c[i], 0, sizeof g_c[i]); g_c[i].v = v; if (v) vkn_vis_rec_begin(v, VK_NULL_HANDLE, 0); }
+    for (int i = 0; i < VCTX_N; i++) for (int s = 0; s < VKN_MT_RING; s++) g_ninf[i][s] = 0;
+    for (int i = 0; i < CTX_N; i++) g_vidx[i] = i;
+    for (int i = 0; i < VCTX_N; i++) { vkn_vis_rec *v = g_c[i].v; memset(&g_c[i], 0, sizeof g_c[i]); g_c[i].v = v; if (v) vkn_vis_rec_begin(v, VK_NULL_HANDLE, 0); }
     VKN_PCNT_CLEAR(c_, C_N);
 }
 #endif

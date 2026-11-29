@@ -194,7 +194,7 @@ static void run_one(void) {
     CHECK(s.queued == 6 * CTX_N && s.flushes == 6 && s.gate_opens_poke == 4 && s.gate_forced == 0 && s.early_flushes == 0 && s.submit_fail == 0);
     // everything back in its resting layout
     swait(&g_frame_sync[1], UINT64_MAX); swait(&g_acq_sync, UINT64_MAX);
-    for (int k = 0; k < CTX_N + 3; k++) { vkn_img *im = etr_vkn_tex_img(&g_tex[k]); CHECK(im != NULL); if (im) { mk_obj *o = mk_obj_of((uint64_t)(uintptr_t)im->img); CHECK(o && (o->gpu_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL || k == CTX_N + 2)); } }
+    for (int k = 0; k < CTX_N + 3; k++) { vkn_img *im = etr_vkn_tex_img(&g_tex[k]); CHECK(im != NULL); if (im) { mk_obj *o = mk_obj_of((uint64_t)(uintptr_t)im->img); CHECK(o && (o->gpu_layout == vkn_rp_rest(im) || k == CTX_N + 2)); } }
     // a CommandBufferFenceSync: pending until queued
     sync_t fs = {0}; begin(cbuf(0, 0)); cbfence(cbuf(0, 0), &fs);
     CHECK(fs.fenced == 2 && swait(&fs, 0) == NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);

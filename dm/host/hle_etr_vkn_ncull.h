@@ -104,6 +104,7 @@ typedef struct etr_vkn_ncull_in {
     etr_vkn_ncull_range s0, s1;          // the GS's storage slots 0 (records) / 1 (compacted lists) as bound
     uint64_t ib; uint32_t isz, count;    // the index list (guest address), 1 / 2 / 4 bytes an index ([3.15б fix 27.11] 1: u8 lists), indices
     uint32_t not_list;                   // [3.15б fix 27.11] the draw's topology is not a triangle list (not culled: counted)
+    uint32_t prim, restart, rindex;      // [cull3 28.11] its NVN topology (5 strip, 6 fan: assembled into a list, an identity packet), primitive restart on, its index
     uint32_t nvn_fmt, attr_offset, stride, divisor;   // position attribute (location 0) and its stream
     etr_vkn_ncull_range vb;              // the stream's bound range
     const float *rows; uint32_t nrows;   // the VS's uniform rows (etr_vkn_ncull_vs_rows order), read now
@@ -120,10 +121,68 @@ void etr_vkn_ncull_note(int ctx, VkCommandBuffer cb, uint64_t serial, const etr_
 int etr_vkn_ncull_pending(int ctx);                         // packets wait for a dispatch
 void etr_vkn_ncull_flush(int ctx, VkCommandBuffer cb, int why);   // outside a render pass: the dispatch of the batch
 void etr_vkn_ncull_census(void);
+// [cullperf 29.11] The cost cuts (docs/CULLPERF_2026-11-29.md):
+// DM_VK_NATIVE_CULL_MIN (default 256): a pre-pass draw of fewer indices than 3 x MIN is not handed to the kernel at all (no note, no
+// record write) and the shading draws that surface's full list DIRECTLY (W_Draw_B, the fwd_direct form) - both sides decide by the same
+// number, the surface's index count (the pre-pass list is the surface's own: cull5 census "same address" 100 %). 0 = every draw (old).
+// small: 1 = a list of `count` indices is below the bar (counted for recorder ctx; ctx < 0: not counted - the shading side).
+int etr_vkn_ncull_small(int ctx, uint32_t count);
+int etr_vkn_ncull_small_run(const uint8_t *geo, int32_t n);   // the shading loop: any of n surfaces (geo + 0x148 i, index count at +0xc4) below the bar
+// DM_VK_NATIVE_CULL_PARREC (default 1): the P3 chunk recorders of the pre-pass note their packets in their own batches (no dispatch at
+// their pass ends); after the split the parent calls this on its tail buffer: ONE barrier, one pipeline bind, the chunks' dispatches, one
+// barrier (=0: the pre-pass is not split while the cull is on, as before). Returns the chunks dispatched.
+int etr_vkn_ncull_chunks_flush(int parent, const uint32_t *chunk_ctx, uint32_t n, VkCommandBuffer tail_cb);
+int etr_vkn_ncull_par(void);   // DM_VK_NATIVE_CULL_PARREC as read (0 / 1)
 // [3.15б fix 27.11] an indirect draw (the shading pass): 1 = ib is the s1 of records the kernel writes and ind one of them: bind the index
 // buffer at (*buf, *off), the view of that record's list (the pieces the kernel's runs use; s1 of a virtual pool need not be one piece);
 // 0 = the usual resolution; -1 = such a record whose view cannot be bound (the kernel lost its packets: count 0)
 int etr_vkn_ncull_draw_ib(uint64_t ib, uint64_t ind, VkBuffer *buf, uint64_t *off);
+// [cull3 28.11] The record ledger: what the shading pass reads against what was written in the same frame (frame = presents so far).
+// ind_read: EVERY indirect draw of route B (any thread; ib / isz as the draw binds them) - a record of a registered s0 read with s1 as a u16
+// list is logged for the frame, one read with another index buffer / size is counted (red); gs_fed: a pre-pass draw whose culling GS stayed
+// in its pipeline (it writes its record itself). The frame is checked 8 frames later (every recording of it is done by then; the engine
+// records the pre-pass and the shading on different threads at once, so a read can come before the note of the same frame): reads of
+// records nobody wrote that frame = "NEVER WRITTEN" (red; DM_VK_NATIVE_CULL=2 names the first ones).
+void etr_vkn_ncull_ind_read(uint64_t ib, uint32_t isz, uint64_t ind);
+void etr_vkn_ncull_gs_fed(const etr_vkn_ncull_in *in);
+// [cull4 28.11] Our shading loop (hle_etr_vkn_loop_shade.c, RB_DrawModelSurfaces' six sites: by definition reads of culling records) before
+// its W_DrawInd of n surfaces whose records are ind0 + 20 i: a record outside every (s0, s1) pair a pre-pass packet / culling GS fed is
+// logged for its frame ("unfed": a pre-pass path that never reached the note - nothing would ever write it), checked with the frame as
+// NEVER WRITTEN. Returns 1 = draw the full lists instead (W_Draw_B, the loader's fwd_direct form): the safety latch is on - at
+// DM_VK_NATIVE_CULL=1 (DM_VK_NATIVE_CULL_SAFE=1, default) records nobody wrote (no neighbouring-frame write) in 3 checked frames turn the
+// six sites to full lists for the rest of the run (red line); CULL=2 only reports (its verify stays on the cull's path). 0 = draw the records.
+int etr_vkn_ncull_site(uint64_t ind0, int32_t n);
+// [cull4 28.11] the 2.1 twin of W_DrawInd (the game's own loop, other callers): 1 = the latch is on and ind is a record of a fed pair:
+// draw this surface's full list (W_Draw_B form) instead. etr_vkn_ncull_full_on: the latch (one load; 0 = never ask full_at).
+int etr_vkn_ncull_full_on(void);
+int etr_vkn_ncull_full_at(uint64_t ind);
+// [cull5 28.11] DM_VK_NATIVE_CULL=2: the per-surface identity check. The twin of W_DrawInd (hle_etr_vkn_wrap.c tw_bci, every shading
+// draw of a record; sampled 1 in DM_VK_NATIVE_CULL_EVERY) tells what the surface itself is: its record ind, its own index list (ib, count,
+// NVN index type - the list fwd_direct's W_Draw_B form draws) and its vertex ranges (vb16: nvb x {u64 address, u64 bytes}, the engine's
+// BindVertexBuffers array). Checked against the pre-pass packet that fed that record this frame (its list as the kernel read it, its
+// position stream): the same list (address or content, 16 bits an index as the GS stores them) = the record is this surface's; else the
+// kernel's indices of ANOTHER surface are drawn with this surface's vertices (EQUAL fails: white). Census "ncull surfaces/10s [cull5]".
+void etr_vkn_ncull_surf(uint64_t ind, uint64_t ib, uint32_t count, int nvn_itype, const uint8_t *vb16, int nvb);
+// [cull6 28.11] DM_VK_NATIVE_CULL=2: the draw path (hle_etr_vkn_draw.c draw_body, every indirect draw of a kernel record; 1 in
+// DM_VK_NATIVE_CULL_EVERY of a context) notes the record's words as the CPU sees them now; right after the render pass that drew it the
+// GPU copies the record as it then is (vkn_rpass after-end hook), checked when the part is reused: a firstIndex that changed = the CPU
+// rewrote the record before the GPU drew it (the ring of two record buffers reused early). Census "ncull drawn records/10s [cull6]".
+// [cull7 28.11] + ib / ibuf / ioff: the draw's index buffer (guest address) and its resolved binding. A slot in DM_VK_NATIVE_CULL_S1EVERY (64)
+// of the kernel's records also gets the s1 window check: the window as the GPU left it right after the kernel (the flush), as it is after the
+// shading pass, the drawn triangles against the pre-pass list that fed the record, the binding's device address against the kernel's.
+// Census "ncull s1 check/10s [cull7]".
+void etr_vkn_ncull_shade_probe(int ctx, VkCommandBuffer cb, uint64_t serial, uint64_t ind, uint64_t ib, VkBuffer ibuf, uint64_t ioff);
+void etr_vkn_ncull_test_s1every(int n);      // host tests: DM_VK_NATIVE_CULL_S1EVERY
+void etr_vkn_ncull_test_s1check(void);       // host tests: check the shading parts' window snapshots now
+// pure: 1 = the pre-pass list (pib, pisz bytes an index) and the surface's list (sib, sisz) hold the same n indices modulo 2^16 (the GS
+// stores VertexIndex & 0xffff)
+int etr_vkn_ncull_same_list(const void *pib, uint32_t pisz, const void *sib, uint32_t sisz, uint32_t n);
+// pure: a strip (NVN 5) / fan (6) of n indices of isz bytes as the triangle list the GS would see (restart: an index equal to rindex cut to
+// isz bytes starts a new one); out holds up to 3 * n indices of the same size. Returns the indices written (a multiple of 3).
+uint32_t etr_vkn_ncull_assemble(uint32_t prim, int restart, uint32_t rindex, const void *ix, uint32_t isz, uint32_t n, void *out);
+void etr_vkn_ncull_ledger_flush(void);                      // host tests: check every frame logged so far now
 uint64_t etr_vkn_ncull_stat(const char *name);
 void etr_vkn_ncull_test_reset(int mode, int writer);        // host tests
+void etr_vkn_ncull_test_safe(int on);                       // host tests: DM_VK_NATIVE_CULL_SAFE
+void etr_vkn_ncull_test_every(int n);                       // host tests: DM_VK_NATIVE_CULL_EVERY
 #endif

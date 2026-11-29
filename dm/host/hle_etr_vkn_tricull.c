@@ -462,6 +462,7 @@ enum { TAG_DROP = 6, TAG_KEEP = 7, CTXN = 16 };
 static struct { uint64_t serial; int gs; } g_rec[CTXN];   // mode 2: the class of each context's open recording (one recorder thread a context)
 static int env_int(const char *n, int d) { const char *e = getenv(n); return e && *e ? (int)strtol(e, NULL, 0) : d; }
 uint64_t etr_vkn_frame_presents(void) __attribute__((weak));
+void etr_vkn_gsdead_census(void) __attribute__((weak));   // [2.5 28.11] hle_etr_vkn_gsdead.c: its line rides on this one
 
 void etr_vkn_tricull_install(const void *main_base, uint64_t text_end) {
     if (g_inst) return;
@@ -521,6 +522,7 @@ void etr_vkn_tricull_note_draw(int dropped, uint32_t count, int indirect) {
 void etr_vkn_tricull_note_bindings(int n) { if (n > 0) atomic_fetch_add_explicit(&c_bind, (uint64_t)n, RLX); }
 void etr_vkn_tricull_census(void) {
     if (!g_inst) return;
+    if (etr_vkn_gsdead_census) etr_vkn_gsdead_census();
     static uint64_t last_pres;
     const uint64_t pres = etr_vkn_frame_presents ? etr_vkn_frame_presents() : 0, fr = pres > last_pres ? pres - last_pres : 0; last_pres = pres;
     const uint64_t dd = atomic_load(&c_dr_drop), dk = atomic_load(&c_dr_keep), xd = atomic_load(&c_ix_drop), xk = atomic_load(&c_ix_keep);

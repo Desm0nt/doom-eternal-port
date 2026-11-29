@@ -3,6 +3,7 @@
 #include "../nvn/nvn_obj.h"
 #include "../nvn/nvn_mtl.h"
 #include "../nvn/nvn_pace.h"
+#include "../nvn/nvn_texsum.h"   // [ghost5 28.11] DM_GFX_TEXSUM
 #include "../../host/front.h"
 #include "nvn_vk.h"
 #include "engine/xbg_game_internal.h"
@@ -139,7 +140,8 @@ uint64_t mtl_last_fence(void){XC(FENCE);return g_null?g_null_fence:xbg_legacy_la
 int mtl_wait(uint64_t fence,uint64_t timeout){XC(WAIT);return g_null?1:xbg_legacy_wait(fence,timeout);}
 void mtl_finish(void){XC(FINISH);if(!g_null)xbg_legacy_finish();}
 void mtl_drain(void){XC(FINISH);if(!g_null)xbg_legacy_finish();}
-void mtl_reg_tex(int id,const tex_t *t,const view_t *v){XC(REG_TEX);if(g_null)return;xbg_legacy_register_texture(id,t,v);}
+void mtl_reg_tex(int id,const tex_t *t,const view_t *v){XC(REG_TEX);if(g_null)return;xbg_legacy_register_texture(id,t,v);
+    if(id>=0 && t)dm_texsum_reg(0,(uint32_t)id,t->serial,t->mem,t->L.size,(uint32_t)t->d.format,t->d.width,t->d.height,t->d.levels);}   // [ghost5 28.11] DM_GFX_TEXSUM
 void mtl_reg_samp(int id,const samp_par *s){XC(REG_SAMP);if(g_null)return;xbg_legacy_register_sampler(id,s);}
 void mtl_set_tex_pool_n(int n){(void)n;}
 void mtl_prog_release(prog_t *p){XC(PROG_REL);if(g_null)return;xbg_legacy_prog_release(p);}

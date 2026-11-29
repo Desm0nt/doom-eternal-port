@@ -36,6 +36,7 @@
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_rec_ops.h"
 #include "hle_etr_vkn_ghost.h"   // [fast33] the ghost's storage watch (weak)
+int etr_vkn_tex_bufwrite(VkCommandBuffer cb, int ctx, uint64_t a, uint64_t n, int is_copy, uint32_t value) __attribute__((weak));   // [bufwr 28.11] hle_etr_vkn_tex.c
 int etr_vkn_ghost_mem(int ev, int ctx, uint64_t addr, uint64_t n) __attribute__((weak));
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
@@ -234,6 +235,16 @@ static void n_bind_ubos(NVNcommandBuffer *c, NVNshaderStage st, int first, int n
     for (int i = 0; i < n; i++) s->ub[st][first + i] = (etr_vkn_range){rg[i].address, rg[i].size};
     s->gen++;
 }
+// [dl 28.11] DM_VK_NATIVE_DIRECTDRAW (hle_etr_vkn_wrap.c): n_bind_ubos of a recording the caller already has (no lookup of the buffer)
+int etr_vkn_ops_bind_ubos_rec(void *rec, int st, int first, int n, const void *rgv);
+int etr_vkn_ops_bind_ubos_rec(void *rec, int st, int first, int n, const void *rgv) {
+    etr_vkn_rec *r = rec; const NVNbufferRange *rg = rgv;
+    int ci; etr_vkn_ops_ctx *s = r ? state_of(r, &ci, NULL) : NULL;
+    if (!s || (unsigned)st >= ETR_OPS_STAGES || first < 0 || n < 0 || first + n > ETR_OPS_SLOTS || (n && !rg)) { atomic_fetch_add_explicit(&c_fail[E_UBOS], 1, RLX); return -1; }
+    for (int i = 0; i < n; i++) s->ub[st][first + i] = (etr_vkn_range){rg[i].address, rg[i].size};
+    s->gen++;
+    return ci;
+}
 static void n_bind_ubo(NVNcommandBuffer *c, NVNshaderStage st, int i, NVNbufferAddress a, size_t n) {
     etr_vkn_rec *r = rec_of(c, E_UBO); if (!r) return;
     int ci; etr_vkn_ops_ctx *s = state_of(r, &ci, NULL);
@@ -285,6 +296,7 @@ static void n_clear_buffer(NVNcommandBuffer *c, NVNbufferAddress a, size_t n, ui
     etr_vkn_rec_outside_pass_why(r, VKN_RP_WHY_COPY);   // [4.2] (the census names the end)
     if (etr_vkn_ghost_mem) etr_vkn_ghost_mem(ETR_GW_CLEARBUF, ci, a, n);   // [fast33]
     for (int k = 0; k < np; k++) vkCmdFillBuffer(cb, pc[k].b, pc[k].off, pc[k].len, v);
+    if (etr_vkn_tex_bufwrite) etr_vkn_tex_bufwrite(cb, ci, a, n, 0, v);   // [bufwr 28.11] the texture images over the cleared range (the old path's invalidate_cpu_range)
     if (etr_vkn_shc_gpu_wrote) etr_vkn_shc_gpu_wrote(a, n);   // [4.6]
     if (np > 1) atomic_fetch_add_explicit(&c_split, 1, RLX);
 }
@@ -298,6 +310,7 @@ static void n_copy_b2b(NVNcommandBuffer *c, NVNbufferAddress src, NVNbufferAddre
     etr_vkn_rec_outside_pass_why(r, VKN_RP_WHY_COPY);   // [4.2] (the census names the end)
     if (etr_vkn_shc_gpu_wrote) etr_vkn_shc_gpu_wrote(dst, n);   // [4.6]
     if (etr_vkn_ghost_mem) etr_vkn_ghost_mem(ETR_GW_COPY, ci, dst, n);   // [fast33]
+    if (etr_vkn_tex_bufwrite) etr_vkn_tex_bufwrite(VK_NULL_HANDLE, ci, dst, n, 1, 0);   // [bufwr 28.11] named and counted (a copy is not taken back yet)
     int i = 0, j = 0; uint64_t at = 0, regions = 0;
     while (at < n && i < ns && j < nd) {
         const uint64_t si = at - ps[i].at, di = at - pd[j].at, k1 = ps[i].len - si, k2 = pd[j].len - di, k = k1 < k2 ? k1 : k2;

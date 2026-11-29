@@ -15,6 +15,7 @@
 //            end hook, before an indirect draw), a recording ended without a dispatch, part reuse across a ring of two command buffers;
 //   verify   mode 2: the sampled packets checked at the part's reuse (0 mismatches), and a flipped bit is found.
 #include <cmath>
+#include <pthread.h>
 #include <ctime>
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +29,7 @@
 #include <vulkan/vulkan.h>
 extern "C" {
 #include "../hle_etr_vkn_ncull.h"
+#include "../hle_etr_vkn_ctx.h"
 #include "../../gfx/vkn/vkn.h"
 }
 static int g_checks, g_fails;
@@ -47,6 +49,7 @@ static uint64_t g_frame = 10;
 static int g_flip_one;   // the emulated kernel flips the visibility of one sampled triangle (verify must see it)
 static uint64_t g_disp, g_barriers, g_binds;
 extern "C" {
+void etr_vkn_ncull_test_cfg(int tests, int min, int par, int bar);   // [cullperf 29.11]
 int dm_vk_bda_vkn = 1;
 const vkn_dev *vkn_device(void) { return &g_dev; }
 int vkn_mem_type(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags prefer) { (void)bits; (void)want; (void)prefer; return 0; }
@@ -154,14 +157,14 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDispatch(VkCommandBuffer, uint32_t nwg, uint32_t
 // ---------------------------------------------------------------- pure
 static void t_pure() {
     CHECK_EQ(etr_vkn_ncull_fmt_code(VK_FORMAT_R32G32B32A32_SFLOAT), ETR_NC_F_RGBA32F); CHECK_EQ(etr_vkn_ncull_fmt_code(VK_FORMAT_R16G16B16A16_SNORM), ETR_NC_F_RGBA16_SNORM);
-    CHECK_EQ(etr_vkn_ncull_fmt_code(VK_FORMAT_B8G8R8A8_UNORM), 0); CHECK_EQ(etr_vkn_ncull_fmt_bytes(ETR_NC_F_RGB16F), 8); CHECK_EQ(etr_vkn_ncull_fmt_bytes(ETR_NC_F_RGB32F), 12);
+    CHECK_EQ(etr_vkn_ncull_fmt_code(VK_FORMAT_B8G8R8A8_UNORM), 0); CHECK_EQ(etr_vkn_ncull_fmt_bytes(ETR_NC_F_RGB16F), 6); CHECK_EQ(etr_vkn_ncull_fmt_bytes(ETR_NC_F_RGB16_UNORM), 6); CHECK_EQ(etr_vkn_ncull_fmt_bytes(ETR_NC_F_RGB16_SNORM), 6); CHECK_EQ(etr_vkn_ncull_fmt_bytes(ETR_NC_F_RGB32F), 12);
     const uint32_t plain[1] = {1}, probe[2] = {1, 0};
     CHECK_EQ(etr_vkn_ncull_word_slot(plain, 1), 1); CHECK_EQ(etr_vkn_ncull_word_slot(probe, 2), 0); CHECK_EQ(etr_vkn_ncull_word_slot(nullptr, 0), 1);
     CHECK_EQ(etr_vkn_ncull_loader_skip("1", nullptr), 0); CHECK_EQ(etr_vkn_ncull_loader_skip("1", "1"), 1); CHECK_EQ(etr_vkn_ncull_loader_skip("1", "2"), 1);
     CHECK_EQ(etr_vkn_ncull_loader_skip("1", "0"), 0); CHECK_EQ(etr_vkn_ncull_loader_skip("2", nullptr), 0); CHECK_EQ(etr_vkn_ncull_loader_skip("0", "1"), 0);
     CHECK_EQ(etr_vkn_ncull_loader_skip(nullptr, "1"), 0); CHECK_EQ(etr_vkn_ncull_loader_skip("1", ""), 0); CHECK_EQ(etr_vkn_ncull_loader_skip("1", "3"), 0);
     CHECK_EQ(etr_vkn_ncull_stride_word(16, 1600, 0, 16), 16u | 100u << 8); CHECK_EQ(etr_vkn_ncull_stride_word(16, 1599, 0, 16), 16u | 99u << 8);
-    CHECK_EQ(etr_vkn_ncull_stride_word(12, 1200, 4, 8), 12u | 100u << 8); CHECK_EQ(etr_vkn_ncull_stride_word(17, 1000, 0, 8), 0); CHECK_EQ(etr_vkn_ncull_stride_word(6, 600, 0, 8), 6u | 99u << 8); CHECK_EQ(etr_vkn_ncull_stride_word(16, 8, 0, 16), 0);
+    CHECK_EQ(etr_vkn_ncull_stride_word(12, 1200, 4, 8), 12u | 100u << 8); CHECK_EQ(etr_vkn_ncull_stride_word(17, 1000, 0, 8), 0); CHECK_EQ(etr_vkn_ncull_stride_word(6, 600, 0, 6), 6u | 100u << 8); CHECK_EQ(etr_vkn_ncull_stride_word(6, 600, 0, 8), 6u | 99u << 8); CHECK_EQ(etr_vkn_ncull_stride_word(16, 8, 0, 16), 0);
     etr_vkn_ncull_packet p{};
     CHECK_EQ(etr_vkn_ncull_packet_s1(&p, 0x10000 + 1000 * 2, 4000, 1001, 1u << 20), 0); CHECK_EQ(p.s1, 0x10000); CHECK_EQ(p.s1_slots, 1000 + 2000);
     CHECK_EQ(etr_vkn_ncull_packet_s1(&p, 0x10000 + 1000 * 2, 1u << 30, 1000, 4000), 0); CHECK_EQ(p.s1_slots, 2000);   // (bounded by the bound range)
@@ -528,6 +531,497 @@ static void t_split() {
     printf("split: s1 in two physical runs: lists read where the kernel stored them (one draw bound at its own piece), an unbindable record lost: as expected\n");
     g_sp_hi = 0; vkDestroyBuffer(g_dev.dev, ph, nullptr); vkFreeMemory(g_dev.dev, pm, nullptr);
 }
+// [cull3 28.11] the phone's white surfaces / weapon at CULL=1 (f37 r5 / r5b / r5c): records the shading pass reads must have a writer that
+// frame. (1) The ledger: reads (logged at the indirect draw, possibly BEFORE the pre-pass note of the same frame - the engine records them
+// on two threads at once) against the kernel's packets and the culling GSs that stayed; a record nobody wrote = NEVER WRITTEN, one written
+// only a frame later = skew; a record read with another index buffer is counted. (2) Strips / fans (pass-through packets the kernel did
+// not take before) get their full-count record: the assembled list, as the GS saw it. (3) CULL=2 list-checks identity packets (the
+// weapon's: skinned, never tested) and finds a lost run there; a u32 list past 16 bits is counted.
+static void t_ledger() {
+    etr_vkn_ncull_test_reset(1, 1);
+    memset(g_arena, 0, 2u << 20);
+    uint8_t *s0 = g_arena, *s1 = g_arena + (1u << 20), *vb = g_arena + (8u << 20);
+    float q[3 * 4] = {0, 0, 5, 1, 1, 0, 5, 1, 0, 1, 5, 1}; memcpy(vb, q, sizeof q);
+    uint16_t *ib = (uint16_t *)(g_arena + (9u << 20)); ib[0] = 0; ib[1] = 1; ib[2] = 2;
+    for (int r = 1; r <= 8; r++) { uint32_t w[5] = {0, 1, (uint32_t)(r * 16), 0, 0}; memcpy(s0 + (size_t)r * 20, w, 20); }
+    etr_vkn_ncull_in in{}; in.vs_key = 0x77;   // (unknown VS: identity packets)
+    in.s0 = {(uint64_t)(uintptr_t)s0, 16384 * 20}; in.s1 = {(uint64_t)(uintptr_t)s1, 1u << 20}; in.ib = (uint64_t)(uintptr_t)ib; in.isz = 2; in.count = 3;
+    in.nvn_fmt = 1; in.stride = 16; in.vb = {(uint64_t)(uintptr_t)vb, sizeof q};
+    const uint64_t S1 = (uint64_t)(uintptr_t)s1;
+    auto rec = [&](int slot) { return (uint64_t)(uintptr_t)(s0 + (size_t)slot * 20); };
+    const VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)0x2c0, cb2 = (VkCommandBuffer)(uintptr_t)0x2d0;
+    g_frame = 1000;
+    etr_vkn_ncull_ind_read(S1, 2, rec(1));   // (a read before anything registered the pair: not ours yet)
+    CHECK_EQ(etr_vkn_ncull_stat("l_other"), 1);
+    in.word = 1; etr_vkn_ncull_note(4, cb, 900, &in);
+    in.word = 2; etr_vkn_ncull_note(4, cb, 900, &in);
+    etr_vkn_ncull_ind_read(S1, 2, rec(6));   // read first, noted later in the same frame (parallel recording): written
+    in.word = 6; etr_vkn_ncull_note(4, cb, 900, &in);
+    { etr_vkn_ncull_in g = in; g.word = 5 | 0x4000; etr_vkn_ncull_gs_fed(&g); }   // a culling GS that stayed writes slot 5
+    for (int slot : {1, 2, 3, 4, 5}) etr_vkn_ncull_ind_read(S1, 2, rec(slot));   // 3: nobody; 4: only next frame
+    etr_vkn_ncull_ind_read(S1 + 64, 2, rec(1));   // our record read with another index buffer
+    etr_vkn_ncull_ind_read(S1, 4, rec(2));        // ... or as a u32 list
+    etr_vkn_ncull_ind_read(S1, 2, (uint64_t)(uintptr_t)(g_arena + (12u << 20)));   // another indirect draw
+    if (g_after) g_after(cb, 4);
+    g_frame = 1001;
+    in.word = 4; etr_vkn_ncull_note(4, cb2, 901, &in);
+    if (g_after) g_after(cb2, 4);
+    etr_vkn_ncull_ledger_flush();
+    CHECK_EQ(etr_vkn_ncull_stat("l_frames"), 2); CHECK_EQ(etr_vkn_ncull_stat("l_reads"), 6);
+    CHECK_EQ(etr_vkn_ncull_stat("l_kern"), 3); CHECK_EQ(etr_vkn_ncull_stat("l_gs"), 1);
+    CHECK_EQ(etr_vkn_ncull_stat("l_never"), 2); CHECK_EQ(etr_vkn_ncull_stat("l_skew"), 1);
+    CHECK_EQ(etr_vkn_ncull_stat("l_other_ib"), 2); CHECK_EQ(etr_vkn_ncull_stat("l_other"), 2); CHECK_EQ(etr_vkn_ncull_stat("l_ind"), 10);
+    CHECK_EQ(etr_vkn_ncull_stat("l_twice"), 0);
+    { g_frame = 1500; in.word = 2; etr_vkn_ncull_note(4, cb, 950, &in); if (g_after) g_after(cb, 4); etr_vkn_ncull_note(4, cb2, 951, &in); if (g_after) g_after(cb2, 4); }   // one record, two recordings, one frame
+    CHECK_EQ(etr_vkn_ncull_stat("l_twice"), 1); CHECK_EQ(etr_vkn_ncull_stat("multi"), 0);
+    // frames recycled through the 8 entries: a frame is checked when its entry comes round (nothing lost, nothing counted twice)
+    for (int f = 0; f < 20; f++) {
+        g_frame = 2000 + (uint64_t)f; const VkCommandBuffer c = (VkCommandBuffer)(uintptr_t)(f & 1 ? 0x3c0 : 0x3d0);
+        in.word = 7; etr_vkn_ncull_note(5, c, 1000 + (uint64_t)f, &in); etr_vkn_ncull_ind_read(S1, 2, rec(7)); etr_vkn_ncull_ind_read(S1, 2, rec(8));
+        if (g_after) g_after(c, 5);
+    }
+    CHECK_EQ(etr_vkn_ncull_stat("l_frames"), 3 + 12);   // (frame 1500 checked when 2004 took its entry, 2000..2011 when 2008..2019 took theirs)
+    etr_vkn_ncull_ledger_flush();
+    CHECK_EQ(etr_vkn_ncull_stat("l_frames"), 3 + 20); CHECK_EQ(etr_vkn_ncull_stat("l_never"), 2 + 20); CHECK_EQ(etr_vkn_ncull_stat("l_kern"), 3 + 20);
+    printf("ledger: reads %llu (kernel %llu, GS %llu, NEVER WRITTEN %llu, skew %llu), other index buffer %llu, other indirect %llu: as expected\n",
+           (unsigned long long)etr_vkn_ncull_stat("l_reads"), (unsigned long long)etr_vkn_ncull_stat("l_kern"), (unsigned long long)etr_vkn_ncull_stat("l_gs"),
+           (unsigned long long)etr_vkn_ncull_stat("l_never"), (unsigned long long)etr_vkn_ncull_stat("l_skew"), (unsigned long long)etr_vkn_ncull_stat("l_other_ib"),
+           (unsigned long long)etr_vkn_ncull_stat("l_other"));
+}
+// [cull4 28.11] the phone (fast37c): "own loops + DM_VK_NATIVE_CULL=1 -> the shading pass reads records nobody writes (white)". The gap
+// that hid it: reads of records whose (s0, s1) pair NO pre-pass packet / culling GS ever fed were "other indirect draws" for the ledger
+// (blind: NEVER WRITTEN 0). Our shading loop now tells the ledger every record run it reads (etr_vkn_ncull_site): (1) such reads are
+// NEVER WRITTEN ("unfed") and after 3 checked frames with gaps the safety latch turns the six sites to full lists (site() = 1; the twin
+// of W_DrawInd asks full_at for the records of fed pairs); (2) CULL=2 counts, never latches; (3) CULL_SAFE=0 reports only; (4) no false
+// alarm: a read before the same frame's note (the shading records first) is written, a pair only a culling GS feeds is known.
+static void t_safety() {
+    etr_vkn_ncull_test_reset(1, 1); etr_vkn_ncull_test_safe(1);
+    memset(g_arena, 0, 5u << 20);
+    uint8_t *s0 = g_arena, *s1 = g_arena + (1u << 20), *s0b = g_arena + (3u << 20), *s1b = g_arena + (4u << 20), *vb = g_arena + (8u << 20);
+    float q[3 * 4] = {0, 0, 5, 1, 1, 0, 5, 1, 0, 1, 5, 1}; memcpy(vb, q, sizeof q);
+    uint16_t *ib = (uint16_t *)(g_arena + (9u << 20)); ib[0] = 0; ib[1] = 1; ib[2] = 2;
+    for (int r = 1; r <= 12; r++) { uint32_t w[5] = {0, 1, (uint32_t)(r * 16), 0, 0}; memcpy(s0 + (size_t)r * 20, w, 20); memcpy(s0b + (size_t)r * 20, w, 20); }
+    etr_vkn_ncull_in in{}; in.vs_key = 0x77;
+    in.s0 = {(uint64_t)(uintptr_t)s0, 16384 * 20}; in.s1 = {(uint64_t)(uintptr_t)s1, 1u << 20}; in.ib = (uint64_t)(uintptr_t)ib; in.isz = 2; in.count = 3;
+    in.nvn_fmt = 1; in.stride = 16; in.vb = {(uint64_t)(uintptr_t)vb, sizeof q};
+    const uint64_t S1 = (uint64_t)(uintptr_t)s1, S1B = (uint64_t)(uintptr_t)s1b;
+    auto rec = [&](int slot) { return (uint64_t)(uintptr_t)(s0 + (size_t)slot * 20); };
+    auto recb = [&](int slot) { return (uint64_t)(uintptr_t)(s0b + (size_t)slot * 20); };
+    // (0) the reproduction, as before cull4 (the draws' reads only): a pre-pass that never reaches the note, the shading reading its records
+    // every frame - the ledger is blind: all "other indirect", NEVER WRITTEN 0, nothing latches (the white of fast37c would go unseen)
+    for (int f = 0; f < 12; f++) { g_frame = 2900 + (uint64_t)f; etr_vkn_ncull_ind_read(S1, 2, rec(10)); etr_vkn_ncull_ind_read(S1, 2, rec(11)); }
+    etr_vkn_ncull_ledger_flush();
+    CHECK_EQ(etr_vkn_ncull_stat("l_other"), 24); CHECK_EQ(etr_vkn_ncull_stat("l_never"), 0); CHECK_EQ(etr_vkn_ncull_stat("full"), 0);
+    etr_vkn_ncull_test_reset(1, 1);
+    // (1) the bypass at CULL=1: nothing fed, our loop reads slots 10 / 11 every frame
+    int lat = -1;
+    for (int f = 0; f < 12; f++) {
+        g_frame = 3000 + (uint64_t)f;
+        const int full = etr_vkn_ncull_site(rec(10), 2);
+        if (full && lat < 0) lat = f;
+        etr_vkn_ncull_ind_read(S1, 2, rec(10)); etr_vkn_ncull_ind_read(S1, 2, rec(11));   // (the draws themselves: no fed pair = "other")
+    }
+    CHECK_EQ(lat, 11);   // (3000..3002 checked when 3008..3010 took their entries: latched at 3010's check, site() = 1 from 3011)
+    CHECK_EQ(etr_vkn_ncull_stat("full"), 1); CHECK_EQ(etr_vkn_ncull_stat("l_other"), 24); CHECK_EQ(etr_vkn_ncull_stat("site"), 24);
+    CHECK_EQ(etr_vkn_ncull_stat("full_draws"), 2);
+    CHECK_EQ(etr_vkn_ncull_full_at(rec(10)), 0);   // (no fed pair holds it: the twin cannot tell - our loop's site() does)
+    etr_vkn_ncull_ledger_flush();
+    CHECK_EQ(etr_vkn_ncull_stat("l_unfed"), 22); CHECK_EQ(etr_vkn_ncull_stat("l_never"), 22); CHECK_EQ(etr_vkn_ncull_stat("l_kern"), 0);
+    CHECK(etr_vkn_ncull_stat("l_gapf") >= 3);
+    g_frame = 3100; in.word = 3; etr_vkn_ncull_note(4, (VkCommandBuffer)(uintptr_t)0x4c0, 1200, &in); if (g_after) g_after((VkCommandBuffer)(uintptr_t)0x4c0, 4);
+    CHECK_EQ(etr_vkn_ncull_full_at(rec(3)), 1); CHECK_EQ(etr_vkn_ncull_full_at(recb(3)), 0);   // (a fed pair now: the twin draws its records full)
+    // (2) CULL=2: counted, never latched
+    etr_vkn_ncull_test_reset(2, 1);
+    for (int f = 0; f < 12; f++) { g_frame = 4000 + (uint64_t)f; CHECK_EQ(etr_vkn_ncull_site(rec(10), 2), 0); }
+    etr_vkn_ncull_ledger_flush();
+    CHECK_EQ(etr_vkn_ncull_stat("full"), 0); CHECK_EQ(etr_vkn_ncull_stat("l_unfed"), 24);
+    // (3) CULL=1, DM_VK_NATIVE_CULL_SAFE=0: report only
+    etr_vkn_ncull_test_reset(1, 1); etr_vkn_ncull_test_safe(0);
+    for (int f = 0; f < 12; f++) { g_frame = 4500 + (uint64_t)f; CHECK_EQ(etr_vkn_ncull_site(rec(10), 2), 0); }
+    etr_vkn_ncull_ledger_flush();
+    CHECK_EQ(etr_vkn_ncull_stat("full"), 0); CHECK_EQ(etr_vkn_ncull_stat("l_unfed"), 24);
+    etr_vkn_ncull_test_safe(1);
+    // (4) fed pairs, the shading's read first (frame 0: neither pair known yet): no gap, no latch
+    etr_vkn_ncull_test_reset(1, 1);
+    etr_vkn_ncull_in gin = in; gin.s0 = {(uint64_t)(uintptr_t)s0b, 16384 * 20}; gin.s1 = {S1B, 1u << 20}; gin.word = 2 | 0x4000;
+    for (int f = 0; f < 12; f++) {
+        g_frame = 5000 + (uint64_t)f; const VkCommandBuffer c = (VkCommandBuffer)(uintptr_t)(f & 1 ? 0x5c0 : 0x5d0);
+        CHECK_EQ(etr_vkn_ncull_site(rec(1), 1), 0); CHECK_EQ(etr_vkn_ncull_site(recb(2), 1), 0);
+        in.word = 1; etr_vkn_ncull_note(4, c, 1300 + (uint64_t)f, &in); etr_vkn_ncull_gs_fed(&gin);
+        etr_vkn_ncull_ind_read(S1, 2, rec(1)); etr_vkn_ncull_ind_read(S1B, 2, recb(2));
+        if (g_after) g_after(c, 4);
+    }
+    etr_vkn_ncull_ledger_flush();
+    CHECK_EQ(etr_vkn_ncull_stat("l_never"), 0); CHECK_EQ(etr_vkn_ncull_stat("l_unfed"), 0); CHECK_EQ(etr_vkn_ncull_stat("full"), 0);
+    CHECK_EQ(etr_vkn_ncull_stat("l_kern"), 13); CHECK_EQ(etr_vkn_ncull_stat("l_gs"), 13);   // (12 reads each + frame 0's early read through site())
+    CHECK_EQ(etr_vkn_ncull_stat("l_other"), 0);
+    printf("safety: unfed reads of a bypassed pre-pass caught (NEVER WRITTEN), latched after 3 frames at CULL=1 (full lists), counted only at CULL=2 / SAFE=0, "
+           "reads before the same frame's note and GS-only pairs clean: as expected\n");
+}
+static void t_strip() {
+    {   // pure: Vulkan's assembly order, restart, u8 / u32
+        const uint16_t st[5] = {10, 11, 12, 13, 14}; uint16_t o[15];
+        CHECK_EQ(etr_vkn_ncull_assemble(5, 0, 0xffffffffu, st, 2, 5, o), 9);
+        const uint16_t w1[9] = {10, 11, 12, 12, 11, 13, 12, 13, 14}; CHECK(!memcmp(o, w1, sizeof w1));
+        CHECK_EQ(etr_vkn_ncull_assemble(6, 0, 0xffffffffu, st, 2, 4, o), 6);
+        const uint16_t w2[6] = {11, 12, 10, 12, 13, 10}; CHECK(!memcmp(o, w2, sizeof w2));
+        const uint16_t rs[8] = {1, 2, 3, 0xffff, 4, 5, 6, 7}; uint16_t o2[24];
+        CHECK_EQ(etr_vkn_ncull_assemble(5, 1, 0xffffffffu, rs, 2, 8, o2), 9);
+        const uint16_t w3[9] = {1, 2, 3, 4, 5, 6, 6, 5, 7}; CHECK(!memcmp(o2, w3, sizeof w3));
+        CHECK_EQ(etr_vkn_ncull_assemble(5, 0, 0xffffffffu, rs, 2, 8, o2), 18);   // (restart off: 0xffff is a vertex)
+        const uint8_t b8[4] = {3, 4, 5, 6}; uint8_t o8[12];
+        CHECK_EQ(etr_vkn_ncull_assemble(5, 0, 0, b8, 1, 4, o8), 6); CHECK(o8[3] == 5 && o8[4] == 4 && o8[5] == 6);
+        const uint32_t b32[3] = {70000, 70001, 70002}; uint32_t o32[9];
+        CHECK_EQ(etr_vkn_ncull_assemble(6, 0, 0, b32, 4, 3, o32), 3); CHECK(o32[0] == 70001 && o32[2] == 70000);
+        CHECK_EQ(etr_vkn_ncull_assemble(4, 0, 0, b32, 4, 3, o32), 0); CHECK_EQ(etr_vkn_ncull_assemble(5, 0, 0, b32, 4, 2, o32), 0);
+    }
+    etr_vkn_ncull_test_reset(1, 1);
+    memset(g_arena, 0, 2u << 20);
+    uint8_t *s0 = g_arena, *s1 = g_arena + (1u << 20), *vb = g_arena + (8u << 20);
+    float q[5 * 4] = {0}; memcpy(vb, q, sizeof q);
+    static uint16_t st[5] = {0, 1, 2, 3, 4};
+    uint32_t w[5] = {0, 1, 33, 0, 0}; memcpy(s0 + 9 * 20, w, 20);
+    etr_vkn_ncull_in in{}; in.vs_key = 0x2d648f247a14270dull; in.word = 9 | 0x4000;
+    in.s0 = {(uint64_t)(uintptr_t)s0, 16384 * 20}; in.s1 = {(uint64_t)(uintptr_t)s1, 1u << 20}; in.ib = (uint64_t)(uintptr_t)st; in.isz = 2; in.count = 5;
+    in.not_list = 1; in.prim = 5; in.nvn_fmt = 1; in.stride = 16; in.vb = {(uint64_t)(uintptr_t)vb, sizeof q};
+    const VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)0x4c0;
+    etr_vkn_ncull_note(4, cb, 1200, &in);
+    { etr_vkn_ncull_in pt = in; pt.prim = 0; pt.word = 10; etr_vkn_ncull_note(4, cb, 1200, &pt); }   // points: still not culled (counted)
+    if (g_after) g_after(cb, 4);
+    memcpy(w, s0 + 9 * 20, 20);
+    CHECK_EQ(w[0], 9); CHECK_EQ(etr_vkn_ncull_stat("asm"), 1); CHECK_EQ(etr_vkn_ncull_stat("topo"), 1);
+    const uint16_t *l = (const uint16_t *)s1 + 33, want[9] = {0, 1, 2, 2, 1, 3, 2, 3, 4};
+    int ok = 1; for (int i = 0; i < 9; i++) ok &= l[i] == want[i];
+    CHECK(ok);
+    printf("strip: a strip's record has its full count (%u indices), the assembled list in s1; points still counted: as expected\n", w[0]);
+}
+static void t_verify_identity() {
+    etr_vkn_ncull_test_reset(2, 1);
+    memset(g_arena, 0, 2u << 20);
+    uint8_t *s0 = g_arena, *s1 = g_arena + (1u << 20), *vb = g_arena + (8u << 20);
+    float q[3 * 4] = {0}; memcpy(vb, q, sizeof q);
+    uint16_t *ib = (uint16_t *)(g_arena + (9u << 20)); for (int i = 0; i < 300; i++) ib[i] = (uint16_t)(i % 7);
+    uint32_t *ib32 = (uint32_t *)(g_arena + (10u << 20)); ib32[0] = 0; ib32[1] = 1; ib32[2] = 70000;
+    uint32_t w[5] = {0, 1, 40, 0, 0}; memcpy(s0 + 3 * 20, w, 20);
+    etr_vkn_ncull_in in{}; in.vs_key = 0x99; in.word = 3;   // the weapon's kind: no decompiled VS (identity)
+    in.s0 = {(uint64_t)(uintptr_t)s0, 16384 * 20}; in.s1 = {(uint64_t)(uintptr_t)s1, 1u << 20}; in.ib = (uint64_t)(uintptr_t)ib; in.isz = 2; in.count = 300;
+    in.nvn_fmt = 1; in.stride = 16; in.vb = {(uint64_t)(uintptr_t)vb, sizeof q};
+    const VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)0x5c0;
+    for (int round = 0; round < 2; round++) {   // 0: the kernel stores the lists; 1: it counts them but stores nothing (the lost-run failure)
+        etr_vkn_ncull_test_reset(2, 1); g_drop_store = round;   // (the context's first packet is the sampled one)
+        const uint64_t lp = etr_vkn_ncull_stat("v_list_pk"), lm = etr_vkn_ncull_stat("v_list");
+        memcpy(s0 + 3 * 20, w, 20); memset(s1, 0, 4096);
+        etr_vkn_ncull_note(6, cb, 1300 + (uint64_t)round * 2, &in);
+        if (g_after) g_after(cb, 6);
+        etr_vkn_ncull_note(6, cb, 1301 + (uint64_t)round * 2, &in);   // the same buffer begun again: its part is verified
+        CHECK(etr_vkn_ncull_stat("v_list_pk") > lp);
+        if (round == 0) CHECK_EQ(etr_vkn_ncull_stat("v_list"), lm); else CHECK(etr_vkn_ncull_stat("v_list") > lm);
+        if (g_after) g_after(cb, 6);
+    }
+    g_drop_store = 0;
+    CHECK(etr_vkn_ncull_stat("v_id") >= 1); CHECK_EQ(etr_vkn_ncull_stat("v_mis"), 0);
+    { etr_vkn_ncull_in wd = in; wd.ib = (uint64_t)(uintptr_t)ib32; wd.isz = 4; wd.count = 3; etr_vkn_ncull_note(6, cb, 1310, &wd); if (g_after) g_after(cb, 6); }
+    CHECK_EQ(etr_vkn_ncull_stat("wide"), 1);
+    printf("verify identity: identity packets list-checked (%llu), a lost run found, a u32 list past 16 bits counted: as expected\n", (unsigned long long)etr_vkn_ncull_stat("v_id"));
+    etr_vkn_ncull_test_reset(1, 1);
+}
+// [cull5 28.11] the phone (fast38 r4 / r8): CULL=1 white surfaces (floor, weapon, gate) with a clean ledger and CULL_TESTS=0 still white -
+// every record had a writer and the kernel's lists were right for the packets that fed them, so nothing checked WHICH surface fed a record.
+// CULL=2 now does (etr_vkn_ncull_surf from the twin of W_DrawInd): the surface that draws record r against the pre-pass packet that fed r
+// this frame - its own list (same address, or the same indices modulo 2^16 at another address / size) and its position stream; a record fed
+// by another surface's list (a wrong slot word, a stale 16 bytes) is ANOTHER SURFACE'S LIST, red.
+static void t_surf() {
+    etr_vkn_ncull_test_reset(2, 1); etr_vkn_ncull_test_every(1);
+    memset(g_arena, 0, 2u << 20);
+    uint8_t *s0 = g_arena, *s1 = g_arena + (1u << 20), *vb = g_arena + (8u << 20), *vb2 = g_arena + (8u << 20) + 4096;
+    float q[6 * 4] = {0, 0, 5, 1, 1, 0, 5, 1, 0, 1, 5, 1, 2, 2, 5, 1, 3, 2, 5, 1, 2, 3, 5, 1}; memcpy(vb, q, sizeof q);
+    uint16_t *ibA = (uint16_t *)(g_arena + (9u << 20)), *ibB = ibA + 64; ibA[0] = 0; ibA[1] = 1; ibA[2] = 2; ibB[0] = 3; ibB[1] = 4; ibB[2] = 5;
+    uint32_t *ibA32 = (uint32_t *)(g_arena + (9u << 20) + 4096); ibA32[0] = 0x10000; ibA32[1] = 0x10001; ibA32[2] = 0x10002;   // (A's indices modulo 2^16)
+    for (int r = 1; r <= 12; r++) { uint32_t w[5] = {0, 1, (uint32_t)(r * 16), 0, 0}; memcpy(s0 + (size_t)r * 20, w, 20); }
+    etr_vkn_ncull_in in{}; in.vs_key = 0x77;
+    in.s0 = {(uint64_t)(uintptr_t)s0, 16384 * 20}; in.s1 = {(uint64_t)(uintptr_t)s1, 1u << 20}; in.isz = 2; in.count = 3;
+    in.nvn_fmt = 1; in.stride = 16; in.vb = {(uint64_t)(uintptr_t)vb, sizeof q};
+    auto rec = [&](int slot) { return (uint64_t)(uintptr_t)(s0 + (size_t)slot * 20); };
+    const uint64_t vr[2] = {(uint64_t)(uintptr_t)vb, sizeof q}, vr2[4] = {(uint64_t)(uintptr_t)vb2, 64, (uint64_t)(uintptr_t)vb, sizeof q}, vro[2] = {(uint64_t)(uintptr_t)vb2, 64};
+    const VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)0x4c0;
+    g_frame = 6000;
+    in.word = 3 | 0x4000; in.ib = (uint64_t)(uintptr_t)ibA; etr_vkn_ncull_note(4, cb, 1200, &in);   // surface A feeds slot 3
+    in.word = 4; in.ib = (uint64_t)(uintptr_t)ibB; etr_vkn_ncull_note(4, cb, 1200, &in);            // surface B feeds slot 4
+    if (g_after) g_after(cb, 4);
+    etr_vkn_ncull_surf(rec(3), (uint64_t)(uintptr_t)ibA, 3, 1, (const uint8_t *)vr, 1);     // A draws A's record: its own list, its stream
+    etr_vkn_ncull_surf(rec(3), (uint64_t)(uintptr_t)ibA32, 3, 2, (const uint8_t *)vr2, 2);  // the same indices as u32 elsewhere, the stream second
+    CHECK_EQ(etr_vkn_ncull_stat("s_chk"), 2); CHECK_EQ(etr_vkn_ncull_stat("s_addr"), 1); CHECK_EQ(etr_vkn_ncull_stat("s_content"), 1);
+    CHECK_EQ(etr_vkn_ncull_stat("s_other"), 0); CHECK_EQ(etr_vkn_ncull_stat("s_vb_yes"), 2);
+    etr_vkn_ncull_surf(rec(4), (uint64_t)(uintptr_t)ibA, 3, 1, (const uint8_t *)vro, 1);    // A draws B's record (the slot mix-up): caught
+    CHECK_EQ(etr_vkn_ncull_stat("s_other"), 1); CHECK_EQ(etr_vkn_ncull_stat("s_vb_no"), 1);
+    etr_vkn_ncull_surf(rec(9), (uint64_t)(uintptr_t)ibA, 3, 1, (const uint8_t *)vr, 1);     // nobody fed slot 9 (pending: a feed may follow in its frame)
+    CHECK_EQ(etr_vkn_ncull_stat("s_nosrc"), 0);
+    g_frame = 6003; etr_vkn_ncull_surf(rec(3), (uint64_t)(uintptr_t)ibA, 3, 1, (const uint8_t *)vr, 1);   // fed three frames ago: not this frame's pair (pending)
+    CHECK_EQ(etr_vkn_ncull_stat("s_old"), 0); CHECK_EQ(etr_vkn_ncull_stat("s_chk"), 5);
+    g_frame = 6010; etr_vkn_ncull_ledger_flush();   // [cull6] their frames passed without a feed
+    CHECK_EQ(etr_vkn_ncull_stat("s_nosrc"), 1); CHECK_EQ(etr_vkn_ncull_stat("s_old"), 1);
+    etr_vkn_ncull_surf((uint64_t)(uintptr_t)(g_arena + (12u << 20)), (uint64_t)(uintptr_t)ibA, 3, 1, (const uint8_t *)vr, 1);   // not a record of ours: not checked
+    CHECK_EQ(etr_vkn_ncull_stat("s_chk"), 5);
+    CHECK_EQ(etr_vkn_ncull_same_list(ibA, 2, ibA32, 4, 3), 1); CHECK_EQ(etr_vkn_ncull_same_list(ibA, 2, ibB, 2, 3), 0);
+    etr_vkn_ncull_census();
+    etr_vkn_ncull_test_every(16); etr_vkn_ncull_ledger_flush();
+    printf("surfaces: own list by address %llu / content %llu, another surface's list %llu, no packet %llu, other frame %llu: as expected\n",
+           (unsigned long long)etr_vkn_ncull_stat("s_addr"), (unsigned long long)etr_vkn_ncull_stat("s_content"), (unsigned long long)etr_vkn_ncull_stat("s_other"),
+           (unsigned long long)etr_vkn_ncull_stat("s_nosrc"), (unsigned long long)etr_vkn_ncull_stat("s_old"));
+}
+// [cull6 28.11] the phone (fast38b r9, CULL=2): "fed in another frame" for 90 % of the checked draws, the ledger clean. The engine's ring of
+// TWO record buffers (frame N: s0[N & 1], two pairs) and OPAQUE recorded on its own thread AHEAD of the pre-pass draw that feeds the record:
+// the slot's last feed at the read is frame N-2's. Here frames 7000.. alternate the pairs, and the shading read comes before the feed in
+// even frames (as PARREC / the parallel contexts record them), after it in odd ones: every read is paired with its own frame's feed
+// (s_later counts the reads checked at the feed), "another frame" stays 0; a wrong surface read before its feed is still caught; a read no
+// feed of its frame meets is "another frame". Then the GPU probe: the record as the GPU left it after the shading pass against the CPU's
+// words at the draw - a CPU rewrite of the ring buffer between the draw and the GPU (the suspected white) is CHANGED.
+static void t_cull6() {
+    etr_vkn_ncull_test_reset(2, 1); etr_vkn_ncull_test_every(1);
+    memset(g_arena, 0, 3u << 20);
+    uint8_t *s0a = g_arena, *s0b = g_arena + (512u << 10), *s1 = g_arena + (1u << 20), *vb = g_arena + (8u << 20);
+    float q[6 * 4] = {0, 0, 5, 1, 1, 0, 5, 1, 0, 1, 5, 1, 2, 2, 5, 1, 3, 2, 5, 1, 2, 3, 5, 1}; memcpy(vb, q, sizeof q);
+    uint16_t *ibA = (uint16_t *)(g_arena + (9u << 20)), *ibB = ibA + 64; ibA[0] = 0; ibA[1] = 1; ibA[2] = 2; ibB[0] = 3; ibB[1] = 4; ibB[2] = 5;
+    auto setrec = [&](uint8_t *s0, int slot, uint32_t first) { uint32_t w[5] = {0, 1, first, 0, 0}; memcpy(s0 + (size_t)slot * 20, w, 20); };
+    etr_vkn_ncull_in in{}; in.vs_key = 0x77; in.s1 = {(uint64_t)(uintptr_t)s1, 1u << 20}; in.isz = 2; in.count = 3;
+    in.nvn_fmt = 1; in.stride = 16; in.vb = {(uint64_t)(uintptr_t)vb, sizeof q};
+    const uint64_t vr[2] = {(uint64_t)(uintptr_t)vb, sizeof q};
+    const VkCommandBuffer cbp[2] = {(VkCommandBuffer)(uintptr_t)0x6a0, (VkCommandBuffer)(uintptr_t)0x6b0};
+    uint64_t ser = 1500;
+    auto feed = [&](int f, int slot, uint16_t *ib) {   // the pre-pass draw of frame f (its own recording of context 4)
+        uint8_t *s0 = f & 1 ? s0b : s0a; setrec(s0, slot, (uint32_t)(16 * slot + (f & 3)));
+        in.s0 = {(uint64_t)(uintptr_t)s0, 16384 * 20}; in.word = (uint32_t)slot | 0x4000; in.ib = (uint64_t)(uintptr_t)ib;
+        etr_vkn_ncull_note(4, cbp[f & 1], ser, &in);
+    };
+    auto read = [&](int f, int slot, uint16_t *ib) { uint8_t *s0 = f & 1 ? s0b : s0a; etr_vkn_ncull_surf((uint64_t)(uintptr_t)(s0 + (size_t)slot * 20), (uint64_t)(uintptr_t)ib, 3, 1, (const uint8_t *)vr, 1); };
+    for (int f = 0; f < 2; f++) { g_frame = 6990 + (uint64_t)f; ser++; feed(f, 3, ibA); feed(f, 4, ibB); if (g_after) g_after(cbp[f & 1], 4); }   // (both pairs known)
+    const uint64_t c0 = etr_vkn_ncull_stat("s_chk");
+    for (int f = 2; f < 10; f++) {
+        g_frame = 6998 + (uint64_t)f; ser++;
+        if (!(f & 1)) { read(f, 3, ibA); read(f, 4, ibB); }   // OPAQUE's thread ahead: read, then the feed
+        feed(f, 3, ibA); feed(f, 4, ibB);
+        if (f & 1) { read(f, 3, ibA); read(f, 4, ibB); }
+        if (g_after) g_after(cbp[f & 1], 4);
+    }
+    etr_vkn_ncull_ledger_flush();
+    CHECK_EQ(etr_vkn_ncull_stat("s_chk") - c0, 16); CHECK_EQ(etr_vkn_ncull_stat("s_old"), 0); CHECK_EQ(etr_vkn_ncull_stat("s_nosrc"), 0);
+    CHECK_EQ(etr_vkn_ncull_stat("s_later"), 8); CHECK_EQ(etr_vkn_ncull_stat("s_addr"), 16); CHECK_EQ(etr_vkn_ncull_stat("s_other"), 0);
+    CHECK_EQ(etr_vkn_ncull_stat("s_vb_yes"), 16); CHECK_EQ(etr_vkn_ncull_stat("s_vb_no"), 0);
+    // a surface drawing B's record, recorded before B's feed: caught at the feed
+    g_frame = 7010; ser++; read(12, 4, ibA); feed(12, 4, ibB); if (g_after) g_after(cbp[0], 4);
+    CHECK_EQ(etr_vkn_ncull_stat("s_other"), 1); CHECK_EQ(etr_vkn_ncull_stat("s_later"), 9);
+    // a read no feed of its frame meets (slot 3 of s0a is next fed two frames later): another frame
+    g_frame = 7011; ser++; read(12, 3, ibA);
+    g_frame = 7013; ser++; feed(14, 3, ibA); if (g_after) g_after(cbp[0], 4);
+    CHECK_EQ(etr_vkn_ncull_stat("s_old"), 1);
+    g_frame = 7014; read(14, 5, ibA);   // slot 5: never fed, aged out by the flush
+    g_frame = 7020; etr_vkn_ncull_ledger_flush();
+    CHECK_EQ(etr_vkn_ncull_stat("s_nosrc"), 1); CHECK_EQ(etr_vkn_ncull_stat("s_old"), 1);
+    printf("cull6 pairing: reads recorded before their feed %llu (checked at the feed), own list %llu, another surface %llu, another frame %llu, no feed %llu: as expected\n",
+           (unsigned long long)etr_vkn_ncull_stat("s_later"), (unsigned long long)etr_vkn_ncull_stat("s_addr"), (unsigned long long)etr_vkn_ncull_stat("s_other"),
+           (unsigned long long)etr_vkn_ncull_stat("s_old"), (unsigned long long)etr_vkn_ncull_stat("s_nosrc"));
+    // the GPU probe (context 6 = the shading recorder): the record s0a slot 3 as the GPU left it after the pass
+    const VkCommandBuffer cbs = (VkCommandBuffer)(uintptr_t)0x6c0; const uint64_t r3 = (uint64_t)(uintptr_t)(s0a + 3 * 20);
+    g_frame = 7030; ser++; feed(16, 3, ibA); if (g_after) g_after(cbp[0], 4);
+    uint32_t w[5]; memcpy(w, s0a + 3 * 20, 20); CHECK_EQ(w[0], 3);   // the kernel kept the triangle
+    etr_vkn_ncull_shade_probe(6, cbs, 2000, r3, 0, VK_NULL_HANDLE, 0); if (g_after) g_after(cbs, 6);            // drawn, copied: unchanged
+    etr_vkn_ncull_shade_probe(6, cbs, 2001, r3, 0, VK_NULL_HANDLE, 0);                                          // the buffer begun again: the first is checked
+    CHECK_EQ(etr_vkn_ncull_stat("p_same"), 1); CHECK_EQ(etr_vkn_ncull_stat("p_changed"), 0);
+    setrec(s0a, 3, 99);   // the CPU's next use of the ring buffer rewrites the record before the GPU drew it
+    if (g_after) g_after(cbs, 6);
+    etr_vkn_ncull_shade_probe(6, cbs, 2002, r3, 0, VK_NULL_HANDLE, 0);
+    CHECK_EQ(etr_vkn_ncull_stat("p_changed"), 1); CHECK_EQ(etr_vkn_ncull_stat("p_zero_ch"), 1);
+    CHECK_EQ(etr_vkn_ncull_stat("p_cpu_nz"), 2);   // (the mock's kernel ran before the draws 2000 / 2001 were recorded: its count 3 is seen on the CPU)
+    etr_vkn_ncull_shade_probe(6, cbs, 2003, r3, 0, VK_NULL_HANDLE, 0);   // the previous recording's pass never ended here: not copied (counted)
+    CHECK_EQ(etr_vkn_ncull_stat("p_nopass"), 1);
+    if (g_after) g_after(cbs, 6);
+    { uint32_t k[5] = {6, 1, 99, 0, 0}; memcpy(s0a + 3 * 20, k, 20); }   // a count on the CPU at the draw: an earlier GPU use after the reset
+    etr_vkn_ncull_shade_probe(6, cbs, 2004, r3, 0, VK_NULL_HANDLE, 0); if (g_after) g_after(cbs, 6);
+    CHECK_EQ(etr_vkn_ncull_stat("p_cpu_nz"), 3);
+    etr_vkn_ncull_shade_probe(6, cbs, 2005, r3, 0, VK_NULL_HANDLE, 0);
+    CHECK_EQ(etr_vkn_ncull_stat("p_seen"), 6); CHECK_EQ(etr_vkn_ncull_stat("p_same"), 3); CHECK_EQ(etr_vkn_ncull_stat("p_undone"), 0);
+    if (g_after) g_after(cbs, 6);
+    etr_vkn_ncull_census();
+    etr_vkn_ncull_test_every(16); etr_vkn_ncull_ledger_flush();
+    printf("cull6 probe: the record after the shading pass as at the draw %llu, CHANGED by a CPU rewrite %llu, no pass end %llu: as expected\n",
+           (unsigned long long)etr_vkn_ncull_stat("p_same"), (unsigned long long)etr_vkn_ncull_stat("p_changed"), (unsigned long long)etr_vkn_ncull_stat("p_nopass"));
+}
+// [cull7 28.11] the phone (fast38c r12-r15): the records are intact after the shading pass (CHANGED 0) yet CULL=1/2 is white. The s1 window
+// check: the window right after the kernel (K, the flush), after the shading pass at the draw's binding (S), the pre-pass list on the CPU at the
+// note. Clean: paired, the list itself in order (an identity packet keeps every triangle). Then the mechanisms it must name: s1 rewritten
+// between the kernel and the shading pass (CHANGED + triangles the pre-pass did not draw), the index buffer bound at another offset (BOUND
+// ELSEWHERE), the engine's index list changed between the pre-pass draw's note and the kernel (the kernel's triangles not of the pre-pass
+// list, the pre-pass list on the GPU not as at the note), a shading draw without a kernel snapshot of its frame, a slot not sampled.
+static void t_cull7() {
+    etr_vkn_ncull_test_reset(2, 1); etr_vkn_ncull_test_every(1); etr_vkn_ncull_test_s1every(2);
+    memset(g_arena, 0, 3u << 20);
+    uint8_t *s0 = g_arena, *s1 = g_arena + (1u << 20), *vb = g_arena + (8u << 20);
+    float q[6 * 4] = {0, 0, 5, 1, 1, 0, 5, 1, 0, 1, 5, 1, 2, 2, 5, 1, 3, 2, 5, 1, 2, 3, 5, 1}; memcpy(vb, q, sizeof q);
+    uint16_t *ib = (uint16_t *)(g_arena + (9u << 20)); const uint16_t ib0[6] = {0, 1, 2, 3, 4, 5}; memcpy(ib, ib0, sizeof ib0);
+    etr_vkn_ncull_in in{}; in.vs_key = 0x77; in.s1 = {(uint64_t)(uintptr_t)s1, 1u << 20}; in.isz = 2; in.count = 6;
+    in.nvn_fmt = 1; in.stride = 16; in.vb = {(uint64_t)(uintptr_t)vb, sizeof q}; in.s0 = {(uint64_t)(uintptr_t)s0, 16384 * 20}; in.ib = (uint64_t)(uintptr_t)ib;
+    const VkCommandBuffer cbp = (VkCommandBuffer)(uintptr_t)0x7a0, cbs = (VkCommandBuffer)(uintptr_t)0x7c0;
+    uint64_t ser = 3000;
+    const uint64_t ioff = (uint64_t)(s1 - g_arena);   // the shading draw's index binding: s1 in the pool buffer
+    auto feed = [&](int slot, uint32_t first) {
+        uint32_t w[5] = {0, 1, first, 0, 0}; memcpy(s0 + (size_t)slot * 20, w, 20);
+        in.word = (uint32_t)slot | 0x4000; etr_vkn_ncull_note(4, cbp, ser, &in);
+    };
+    auto shade = [&](int slot, uint64_t off) {
+        etr_vkn_ncull_shade_probe(6, cbs, ser, (uint64_t)(uintptr_t)(s0 + (size_t)slot * 20), (uint64_t)(uintptr_t)s1, POOLBUF, off);
+    };
+    // 1. clean (slot 2, firstIndex 17: an odd start), and slot 3 not sampled (1 in 2)
+    g_frame = 8000; ser++; feed(2, 17); feed(3, 40);
+    if (g_after) g_after(cbp, 4);
+    CHECK_EQ(etr_vkn_ncull_stat("k_taken"), 1);
+    { uint32_t w[5]; memcpy(w, s0 + 2 * 20, 20); CHECK_EQ(w[0], 6); }
+    ser++; shade(2, ioff); shade(3, ioff); if (g_after) g_after(cbs, 6);
+    etr_vkn_ncull_test_s1check();
+    CHECK_EQ(etr_vkn_ncull_stat("w_seen"), 1); CHECK_EQ(etr_vkn_ncull_stat("w_pair"), 1); CHECK_EQ(etr_vkn_ncull_stat("w_ok"), 1);
+    CHECK_EQ(etr_vkn_ncull_stat("w_exact"), 1); CHECK_EQ(etr_vkn_ncull_stat("w_changed"), 0); CHECK_EQ(etr_vkn_ncull_stat("w_bound"), 0);
+    CHECK_EQ(etr_vkn_ncull_stat("w_fs"), 0); CHECK_EQ(etr_vkn_ncull_stat("k_fk_d"), 0); CHECK_EQ(etr_vkn_ncull_stat("k_kelse"), 0); CHECK_EQ(etr_vkn_ncull_stat("k_pg"), 0);
+    // 2. s1 rewritten after the kernel, before the shading pass ends (another kernel / record writing the same piece)
+    g_frame = 8002; ser++; feed(2, 17); if (g_after) g_after(cbp, 4);
+    { uint16_t *w = (uint16_t *)s1 + 17; w[1] = 9; }   // (index #1 of the run: 1 -> 9)
+    ser++; shade(2, ioff); if (g_after) g_after(cbs, 6); etr_vkn_ncull_test_s1check();
+    CHECK_EQ(etr_vkn_ncull_stat("w_pair"), 2); CHECK_EQ(etr_vkn_ncull_stat("w_changed"), 1); CHECK_EQ(etr_vkn_ncull_stat("w_chg_ix"), 1);
+    CHECK_EQ(etr_vkn_ncull_stat("w_fs"), 1); CHECK_EQ(etr_vkn_ncull_stat("w_fs_t"), 1); CHECK_EQ(etr_vkn_ncull_stat("w_ok"), 1);
+    // 3. the draw binds the index buffer at another offset (bytes vs indices, another piece): BOUND ELSEWHERE
+    g_frame = 8004; ser++; feed(2, 17); if (g_after) g_after(cbp, 4);
+    ser++; shade(2, ioff + 64); if (g_after) g_after(cbs, 6); etr_vkn_ncull_test_s1check();
+    CHECK_EQ(etr_vkn_ncull_stat("w_bound"), 1); CHECK_EQ(etr_vkn_ncull_stat("w_changed"), 1);
+    // 4. the engine's index list changes between the pre-pass draw (the note) and the kernel
+    g_frame = 8006; ser++; feed(2, 17); ib[3] = 7; if (g_after) g_after(cbp, 4); memcpy(ib, ib0, sizeof ib0);
+    etr_vkn_ncull_test_s1check();
+    CHECK_EQ(etr_vkn_ncull_stat("k_fk_d"), 1); CHECK_EQ(etr_vkn_ncull_stat("k_fk"), 1); CHECK_EQ(etr_vkn_ncull_stat("k_pg"), 1);
+    // 5. a shading draw no kernel snapshot of its frame (+-1) meets
+    g_frame = 8050; ser++; shade(2, ioff); if (g_after) g_after(cbs, 6); etr_vkn_ncull_test_s1check();
+    CHECK_EQ(etr_vkn_ncull_stat("w_nok"), 1); CHECK_EQ(etr_vkn_ncull_stat("w_seen"), 4);
+    // 6. OPAQUE recorded ahead: the shading draw before the note, the feed after a present (frame + 1): paired
+    g_frame = 8060; ser++; shade(2, ioff); g_frame = 8061; ser++; feed(2, 17); if (g_after) g_after(cbp, 4);
+    if (g_after) g_after(cbs, 6);
+    etr_vkn_ncull_test_s1check();
+    CHECK_EQ(etr_vkn_ncull_stat("w_pair"), 4); CHECK_EQ(etr_vkn_ncull_stat("w_ok"), 2);
+    etr_vkn_ncull_census();
+    printf("cull7 s1 check: paired %llu, clean %llu, CHANGED %llu, bound elsewhere %llu, drawn triangles not of the pre-pass %llu, kernel's not of the pre-pass %llu, no snapshot %llu: as expected\n",
+           (unsigned long long)etr_vkn_ncull_stat("w_pair"), (unsigned long long)etr_vkn_ncull_stat("w_ok"), (unsigned long long)etr_vkn_ncull_stat("w_changed"),
+           (unsigned long long)etr_vkn_ncull_stat("w_bound"), (unsigned long long)etr_vkn_ncull_stat("w_fs"), (unsigned long long)etr_vkn_ncull_stat("k_fk_d"),
+           (unsigned long long)etr_vkn_ncull_stat("w_nok"));
+    etr_vkn_ncull_test_every(16); etr_vkn_ncull_test_s1every(64); etr_vkn_ncull_ledger_flush();
+}
+// [fast40] 6-byte RGB16_* formats: exact 6-byte fetch (no over-read under ASan) + last vertex N-1 not skipped by CULL=2 verify
+static void t_rgb16_exact() {
+    uint8_t *b6 = (uint8_t *)malloc(6); CHECK(b6 != nullptr);
+    const uint16_t raw[3] = {0x0000u, 0x8000u, 0xffffu}; memcpy(b6, raw, 6);
+    float f[4] = {};
+    etr_vkn_ncull_ref_fetch(b6, ETR_NC_F_RGB16_UNORM, f);
+    CHECK(std::fabs(f[0] - 0.0f) < 1e-6f && std::fabs(f[1] - 32768.0f / 65535.0f) < 1e-5f && std::fabs(f[2] - 1.0f) < 1e-6f && f[3] == 1.0f);
+    etr_vkn_ncull_ref_fetch(b6, ETR_NC_F_RGB16_SNORM, f);
+    CHECK(f[0] == 0.0f && f[1] == -1.0f && f[3] == 1.0f);
+    const uint16_t h3[3] = {0x3c00u, 0x4000u, 0x4200u}; memcpy(b6, h3, 6);
+    etr_vkn_ncull_ref_fetch(b6, ETR_NC_F_RGB16F, f);
+    CHECK(f[0] == 1.0f && f[1] == 2.0f && f[2] == 3.0f && f[3] == 1.0f);
+    free(b6);
+    uint8_t *b4 = (uint8_t *)malloc(4); CHECK(b4 != nullptr);
+    memcpy(b4, h3, 4); etr_vkn_ncull_ref_fetch(b4, ETR_NC_F_RG16F, f);
+    CHECK(f[0] == 1.0f && f[1] == 2.0f && f[2] == 0.0f && f[3] == 1.0f);
+    free(b4);
+    // verify mode with an exact 6*100 byte R16G16B16_UNORM VB referencing vertex 99 (previously nvx=99 -> 100% c_v_skip)
+    etr_vkn_ncull_test_reset(2, 1); etr_vkn_ncull_test_every(1);
+    memset(g_arena, 0, 2u << 20);
+    uint8_t *s0 = g_arena, *s1 = g_arena + (1u << 20), *vb = g_arena + (8u << 20), *c13 = g_arena + (10u << 20), *c3 = g_arena + (10u << 20) + 4096, *c4 = g_arena + (10u << 20) + 8192;
+    setup_blocks(c13, c3, c4, 0);
+    const int kind = etr_vkn_ncull_vs_kind(0x2d648f247a14270dull); CHECK(kind > 0);
+    const uint16_t (*rt)[2] = nullptr; const int nr = etr_vkn_ncull_vs_rows(kind, &rt); CHECK(nr > 0);
+    std::vector<float> rows((size_t)nr * 4, 0.0f);
+    for (int r = 0; r < nr; r++) {
+        const uint8_t *src = rt[r][0] == 255 ? (g_c1.size() >= (size_t)(rt[r][1] + 1) * 16 ? g_c1.data() : nullptr) : rt[r][0] == 0 ? c3 : rt[r][0] == 1 ? c4 : rt[r][0] == 10 ? c13 : nullptr;
+        if (src) memcpy(rows.data() + (size_t)r * 4, src + (size_t)rt[r][1] * 16, 16);
+    }
+    const uint16_t vtx[3][3] = {{1000, 1000, 32768}, {50000, 1000, 32768}, {1000, 50000, 32768}};
+    memcpy(vb + 0 * 6, vtx[0], 6); memcpy(vb + 50 * 6, vtx[1], 6); memcpy(vb + 99 * 6, vtx[2], 6);
+    uint16_t *ib = (uint16_t *)(g_arena + (9u << 20)); ib[0] = 0; ib[1] = 50; ib[2] = 99;   // vertex 99 = N - 1
+    { uint32_t w[5] = {0, 1, 16, 0, 0}; memcpy(s0 + 1 * 20, w, 20); }
+    etr_vkn_ncull_in in{}; in.vs_key = 0x2d648f247a14270dull; in.word = 1 | 0x4000;
+    in.s0 = {(uint64_t)(uintptr_t)s0, 16384 * 20}; in.s1 = {(uint64_t)(uintptr_t)s1, 1u << 20};
+    in.ib = (uint64_t)(uintptr_t)ib; in.isz = 2; in.count = 3;
+    in.nvn_fmt = 4; in.stride = 6; in.vb = {(uint64_t)(uintptr_t)vb, 600};   // exact 6 * 100 bytes (test mock fmt 4 = R16G16B16_UNORM)
+    in.rows = rows.data(); in.nrows = (uint32_t)nr; in.screen_w = 1280; in.screen_h = 720;
+    in.vp[2] = 1280; in.vp[3] = 720;
+    const VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)0x8a0;
+    g_frame = 9000; etr_vkn_ncull_note(4, cb, 4000, &in);
+    if (g_after) g_after(cb, 4);
+    CHECK_EQ(etr_vkn_ncull_stat("v_skip"), 0);
+    // reuse slot to trigger verify check
+    g_frame = 9002; etr_vkn_ncull_note(4, cb, 4001, &in);
+    if (g_after) g_after(cb, 4);
+    CHECK_EQ(etr_vkn_ncull_stat("v_skip"), 0); CHECK(etr_vkn_ncull_stat("v_pk") >= 1); CHECK_EQ(etr_vkn_ncull_stat("v_mis"), 0);
+    etr_vkn_ncull_test_every(16);
+    printf("rgb16_exact: 6-byte fetch + verify vertex N-1 (nvx=100, v_skip=0, v_pkt=1): as expected\n");
+}
+// [cullperf 29.11] the cost cuts: (1) P3 chunk recorders of the pre-pass keep their batches at their pass ends and the parent dispatches them
+// all at the head of its tail - one barrier pair, one bind, the records written as by a per-pass flush; =0 flushes at the chunk's pass end;
+// CULL=2 gives every batch its own pair. (2) DM_VK_NATIVE_CULL_MIN: the bar both sides use (index count < 3 x MIN), off at CULL=0.
+// (3) chunk threads noting at once (TSan): the per-recorder counters, the shared ledger / pairs, then one tail flush.
+static void cp_note(int ctx, VkCommandBuffer cb, uint64_t serial, etr_vkn_ncull_in in, uint32_t slot) { in.word = slot; etr_vkn_ncull_note(ctx, cb, serial, &in); }
+struct CpArg { int ctx; VkCommandBuffer cb; etr_vkn_ncull_in in; uint32_t slot0; };
+static void *cp_thread(void *a) { CpArg *c = (CpArg *)a; for (uint32_t k = 0; k < 200; k++) cp_note(c->ctx, c->cb, 900, c->in, c->slot0 + k); if (g_after) g_after(c->cb, (uint32_t)c->ctx); return nullptr; }
+static void t_cullperf() {
+    etr_vkn_ncull_test_reset(1, 1); etr_vkn_ncull_test_cfg(5, 256, 1, 1);
+    memset(g_arena, 0, 2u << 20);
+    uint8_t *s0 = g_arena, *s1 = g_arena + (1u << 20), *vb = g_arena + (8u << 20);
+    float q[3 * 4] = {0, 0, 5, 1, 1, 0, 5, 1, 0, 1, 5, 1}; memcpy(vb, q, sizeof q);
+    static uint16_t ib[3] = {0, 1, 2};
+    for (uint32_t r = 0; r < 1000; r++) { uint32_t w[5] = {0, 1, 16 + 8 * r, 0, 0}; memcpy(s0 + (size_t)r * 20, w, 20); }
+    etr_vkn_ncull_in in{}; in.vs_key = 0x1234;   // (identity packets: every triangle appended - the record count says who dispatched)
+    in.s0 = {(uint64_t)(uintptr_t)s0, 16384 * 20}; in.s1 = {(uint64_t)(uintptr_t)s1, 1u << 20}; in.ib = (uint64_t)(uintptr_t)ib; in.isz = 2; in.count = 3;
+    in.nvn_fmt = 1; in.stride = 16; in.vb = {(uint64_t)(uintptr_t)vb, sizeof q};
+    const int C0 = ETR_CTX_CHUNK0;
+    const VkCommandBuffer cA = (VkCommandBuffer)(uintptr_t)0x2a0, cB = (VkCommandBuffer)(uintptr_t)0x2b0, tail = (VkCommandBuffer)(uintptr_t)0x2c0;
+    auto cnt = [&](uint32_t r) { uint32_t w; memcpy(&w, s0 + (size_t)r * 20, 4); return w; };
+    cp_note(C0, cA, 700, in, 1); cp_note(C0, cA, 700, in, 2); cp_note(C0 + 1, cB, 701, in, 3);
+    const uint64_t b0 = g_barriers, n0 = g_binds, d0 = etr_vkn_ncull_stat("disp");
+    if (g_after) { g_after(cA, (uint32_t)C0); g_after(cB, (uint32_t)(C0 + 1)); }   // the chunks' pass ends: kept
+    CHECK(etr_vkn_ncull_pending(C0) && etr_vkn_ncull_pending(C0 + 1)); CHECK_EQ(cnt(1), 0); CHECK_EQ(g_barriers, b0);
+    const uint32_t ch[3] = {(uint32_t)C0, (uint32_t)(C0 + 1), (uint32_t)(C0 + 2)};
+    CHECK_EQ(etr_vkn_ncull_chunks_flush(5, ch, 3, tail), 2);
+    CHECK_EQ(cnt(1), 3); CHECK_EQ(cnt(2), 3); CHECK_EQ(cnt(3), 3);
+    CHECK_EQ(g_barriers - b0, 2); CHECK_EQ(g_binds - n0, 1); CHECK_EQ(etr_vkn_ncull_stat("disp") - d0, 2);
+    CHECK(!etr_vkn_ncull_pending(C0) && !etr_vkn_ncull_pending(C0 + 1));
+    CHECK_EQ(etr_vkn_ncull_stat("chunks_flush"), 1); CHECK_EQ(etr_vkn_ncull_stat("chunks_disp"), 2);
+    { const uint16_t *l = (const uint16_t *)s1 + 16 + 8 * 3; CHECK(l[0] == 0 && l[1] == 1 && l[2] == 2); }
+    CHECK_EQ(etr_vkn_ncull_chunks_flush(5, ch, 3, tail), 0);   // (nothing pending: no commands)
+    // =0: the chunk's pass end dispatches at once (the old placement)
+    etr_vkn_ncull_test_cfg(5, 256, 0, 1);
+    cp_note(C0, cA, 702, in, 4); if (g_after) g_after(cA, (uint32_t)C0); CHECK_EQ(cnt(4), 3); CHECK(!etr_vkn_ncull_pending(C0));
+    // CULL=2: a pair of barriers per batch
+    etr_vkn_ncull_test_reset(2, 1); etr_vkn_ncull_test_cfg(5, 256, 1, 1);
+    cp_note(C0, cA, 703, in, 5); cp_note(C0 + 1, cB, 704, in, 6);
+    if (g_after) { g_after(cA, (uint32_t)C0); g_after(cB, (uint32_t)(C0 + 1)); }
+    const uint64_t b1 = g_barriers;
+    CHECK_EQ(etr_vkn_ncull_chunks_flush(5, ch, 2, tail), 2); CHECK(g_barriers - b1 >= 4); CHECK_EQ(cnt(5), 3); CHECK_EQ(cnt(6), 3);
+    // the bar: index count < 3 x MIN, counted for the recorder; off at MIN 0 and at CULL=0
+    etr_vkn_ncull_test_reset(1, 1); etr_vkn_ncull_test_cfg(5, 256, 1, 1);
+    CHECK_EQ(etr_vkn_ncull_small(5, 765), 1); CHECK_EQ(etr_vkn_ncull_small(5, 768), 0); CHECK_EQ(etr_vkn_ncull_small(-1, 3), 1);
+    CHECK_EQ(etr_vkn_ncull_stat("small"), 1); CHECK_EQ(etr_vkn_ncull_stat("small_t"), 255);
+    { static uint8_t geo[0x148 * 3]; const uint32_t c3[3] = {900, 300, 900}; for (int k = 0; k < 3; k++) memcpy(geo + 0x148 * k + 0xc4, &c3[k], 4);
+      CHECK_EQ(etr_vkn_ncull_small_run(geo, 3), 1); CHECK_EQ(etr_vkn_ncull_small_run(geo, 1), 0); CHECK_EQ(etr_vkn_ncull_small_run(geo + 0x148 * 2, 1), 0); }   // (a run: any surface below)
+    etr_vkn_ncull_test_cfg(5, 0, 1, 1); CHECK_EQ(etr_vkn_ncull_small(5, 3), 0);
+    etr_vkn_ncull_test_reset(0, 1); etr_vkn_ncull_test_cfg(5, 256, 1, 1); CHECK_EQ(etr_vkn_ncull_small(5, 3), 0);
+    // three chunk threads at once, then the tail
+    etr_vkn_ncull_test_reset(1, 1); etr_vkn_ncull_test_cfg(5, 256, 1, 1);
+    for (uint32_t r = 0; r < 1000; r++) { uint32_t w[5] = {0, 1, 16 + 8 * r, 0, 0}; memcpy(s0 + (size_t)r * 20, w, 20); }
+    CpArg a[3]; pthread_t th[3];
+    for (int k = 0; k < 3; k++) { a[k].ctx = C0 + k; a[k].cb = (VkCommandBuffer)(uintptr_t)(0x300 + 0x10 * k); a[k].in = in; a[k].slot0 = 10 + 200 * (uint32_t)k; pthread_create(&th[k], nullptr, cp_thread, &a[k]); }
+    for (int k = 0; k < 3; k++) pthread_join(th[k], nullptr);
+    CHECK_EQ(etr_vkn_ncull_stat("noted"), 600);
+    CHECK_EQ(etr_vkn_ncull_chunks_flush(5, ch, 3, tail), 3);
+    int ok = 1; for (uint32_t r = 10; r < 610; r++) ok &= cnt(r) == 3;
+    CHECK(ok);
+    etr_vkn_ncull_test_cfg(7, 256, 1, 1);   // (the rest of the run: the GS's three tests, as the older cases expect)
+    etr_vkn_ncull_census();
+    printf("cullperf: chunk batches kept at their pass ends and dispatched in the tail (one barrier pair, one bind), =0 at the pass end, CULL=2 a pair each, the MIN bar, three chunk threads: as expected\n");
+}
 int main() {
     g_arena = (uint8_t *)aligned_alloc(4096, ARENA);
     g_dev.dev = (VkDevice)(uintptr_t)0x5; g_dev.phys = (VkPhysicalDevice)(uintptr_t)0x6; g_dev.props.apiVersion = VK_API_VERSION_1_1;
@@ -535,11 +1029,19 @@ int main() {
     t_pure();
     t_layout();
     load_c1();
+    setenv("DM_VK_NATIVE_CULL_TESTS", "7", 1);   // [cullperf 29.11] (the cases below expect the GS's three tests; the default is 5)
     etr_vkn_ncull_install();
     CHECK_EQ(etr_vkn_ncull_writer(), 1); CHECK_EQ(etr_vkn_ncull_mode(), 1);
     t_engine(0);
     t_paths();
     t_split();   // [3.15б fix 27.11]
+    t_ledger(); t_strip(); t_verify_identity();   // [cull3 28.11]
+    t_safety();   // [cull4 28.11]
+    t_surf();     // [cull5 28.11]
+    t_cull6();    // [cull6 28.11]
+    t_cull7();    // [cull7 28.11]
+    t_rgb16_exact();   // [fast40]
+    t_cullperf();      // [cullperf 29.11]
     t_kinds();
     t_engine(1);
     etr_vkn_ncull_census();

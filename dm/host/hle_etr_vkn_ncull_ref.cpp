@@ -173,16 +173,20 @@ extern "C" void etr_vkn_ncull_ref_fetch(const uint8_t *a, uint32_t fmt, float f[
     case ETR_NC_F_RGBA8_UNORM: for (int i = 0; i < 4; i++) f[i] = float((w0 >> (8 * i)) & 255u) / 255.0f; break;
     case ETR_NC_F_RGBA8_SNORM: for (int i = 0; i < 4; i++) { float v = float(int8_t((w0 >> (8 * i)) & 255u)) / 127.0f; f[i] = v < -1.0f ? -1.0f : v > 1.0f ? 1.0f : v; } break;
     case ETR_NC_F_A2B10G10R10_UNORM: f[0] = float(w0 & 1023u) / 1023.0f; f[1] = float((w0 >> 10) & 1023u) / 1023.0f; f[2] = float((w0 >> 20) & 1023u) / 1023.0f; f[3] = float(w0 >> 30) / 3.0f; break;
+    case ETR_NC_F_RG16F: f[0] = half_to_float(uint16_t(w0)); f[1] = half_to_float(uint16_t(w0 >> 16)); break;
+    case ETR_NC_F_RGB16_UNORM: case ETR_NC_F_RGB16F: case ETR_NC_F_RGB16_SNORM: {
+        uint16_t h2; memcpy(&h2, a + 4, 2);
+        if (fmt == ETR_NC_F_RGB16_UNORM) { f[0] = float(w0 & 0xffffu) / 65535.0f; f[1] = float(w0 >> 16) / 65535.0f; f[2] = float(h2) / 65535.0f; }
+        else if (fmt == ETR_NC_F_RGB16F) { f[0] = half_to_float(uint16_t(w0)); f[1] = half_to_float(uint16_t(w0 >> 16)); f[2] = half_to_float(h2); }
+        else { f[0] = snorm_of(int16_t(w0), 32767.0f); f[1] = snorm_of(int16_t(w0 >> 16), 32767.0f); f[2] = snorm_of(int16_t(h2), 32767.0f); }
+        break;
+    }
     default:
         memcpy(&w1, a + 4, 4);
         switch (fmt) {
         case ETR_NC_F_RGBA16F: f[0] = half_to_float(uint16_t(w0)); f[1] = half_to_float(uint16_t(w0 >> 16)); f[2] = half_to_float(uint16_t(w1)); f[3] = half_to_float(uint16_t(w1 >> 16)); break;
         case ETR_NC_F_RGBA16_SNORM: f[0] = snorm_of(int16_t(w0), 32767.0f); f[1] = snorm_of(int16_t(w0 >> 16), 32767.0f); f[2] = snorm_of(int16_t(w1), 32767.0f); f[3] = snorm_of(int16_t(w1 >> 16), 32767.0f); break;
-        case ETR_NC_F_RGB16_UNORM: f[0] = float(w0 & 0xffffu) / 65535.0f; f[1] = float(w0 >> 16) / 65535.0f; f[2] = float(w1 & 0xffffu) / 65535.0f; break;
         case ETR_NC_F_RGBA16_UNORM: f[0] = float(w0 & 0xffffu) / 65535.0f; f[1] = float(w0 >> 16) / 65535.0f; f[2] = float(w1 & 0xffffu) / 65535.0f; f[3] = float(w1 >> 16) / 65535.0f; break;
-        case ETR_NC_F_RGB16F: f[0] = half_to_float(uint16_t(w0)); f[1] = half_to_float(uint16_t(w0 >> 16)); f[2] = half_to_float(uint16_t(w1)); break;
-        case ETR_NC_F_RGB16_SNORM: f[0] = snorm_of(int16_t(w0), 32767.0f); f[1] = snorm_of(int16_t(w0 >> 16), 32767.0f); f[2] = snorm_of(int16_t(w1), 32767.0f); break;
-        case ETR_NC_F_RG16F: f[0] = half_to_float(uint16_t(w0)); f[1] = half_to_float(uint16_t(w0 >> 16)); break;
         default: break;
         }
     }

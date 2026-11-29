@@ -142,7 +142,8 @@ static void run_memo(void) {
     const VkImageView v3old = view_of_id(3);
     treg(3, &g_mt[6]); m_draw(c7, 2);                   // d2: id 3 registered again (another texture)
     ((uint32_t *)(g_mem + M_FS0))[1] = 7; m_draw(c7, 3);   // d3: the texture word of binding 11 now names id 7
-    ((uint32_t *)(g_mem + M_VS1))[2] = 0x200; m_draw(c7, 4);   // d4: the storage block's size word
+    { const uint64_t sb = A(M_SSBO + 0x1000); ((uint32_t *)(g_mem + M_VS1))[0] = (uint32_t)sb; ((uint32_t *)(g_mem + M_VS1))[1] = (uint32_t)(sb >> 32); }
+    m_draw(c7, 4);   // d4: the storage block's address moved (range = pool rest under SSBO_WIDEN=1)
     { const char *why = NULL; vkn_pool *p = vkn_pool_create(1 << 16, 4096, VKN_PU_STREAM, 77, &why); CHECK(p != NULL); vkn_pool_release(p); }
     m_draw(c7, 5);                                      // d5: after a pool was made and released (the lookup map moved)
     treg(8, &g_tex[7]); ((uint32_t *)(g_mem + M_FS0))[2] = 8; m_draw(c7, 6);   // d6: binding 12 samples the pass's own colour target (the feedback census)
@@ -158,7 +159,7 @@ static void run_memo(void) {
         CHECK(t10[1]->view == v3old);                                             // (before: the first texture of id 3)
         CHECK(t10[2]->view == view_of_id(3) && t10[2]->view != t10[1]->view);    // id 3 again: the new view
         CHECK(t11[3]->view == view_of_id(7) && t11[3]->view != t11[2]->view);    // the word changed: id 7
-        CHECK_EQ(s8[3]->range, 0x400); CHECK_EQ(s8[4]->range, 0x200);             // the size word
+        CHECK_EQ(s8[3]->range, (1u << 20) - M_SSBO); CHECK_EQ(s8[4]->range, (1u << 20) - (M_SSBO + 0x1000));   // [fast40] SSBO_WIDEN=1: pool rest
         CHECK(e[5].a[1] == e[4].a[1]);                                            // the lookup map moved: resolved again, the same content
     }
     if (fast == 1) { CHECK(etr_vkn_draw_stat("mm_set") >= 2); CHECK(etr_vkn_draw_stat("mm_hit") > 0); }
@@ -166,9 +167,9 @@ static void run_memo(void) {
     g_since = mk_seq; frame_begin(1);
     void *d7 = cbuf(7, 1); cb = etr_vkn_rec_cb(etr_vkn_rec_cur(d7));
     m_begin(d7, 7, &g_tex[7], &g_tex[CTX_N]); m_draw(d7, 7); m_draw(d7, 8);
-    const uint64_t r0 = etr_vkn_draw_stat("mm_res");
+    const uint64_t r0 = etr_vkn_draw_stat("mm_res") + etr_vkn_draw_stat("s0_rb");
     treg(41, &g_mt[1]); m_draw(d7, 9);                   // [3.14б] an id no binding reads registered: only the draw record is resolved again
-    if (fast == 1) CHECK_EQ(etr_vkn_draw_stat("mm_res") - r0, getenv("DM_VK_NATIVE_MEMO_TEXID") ? 5 : 1);   // (=0: the epoch moved - the four textures too)
+    if (fast == 1) CHECK_EQ(etr_vkn_draw_stat("mm_res") + etr_vkn_draw_stat("s0_rb") - r0, getenv("DM_VK_NATIVE_MEMO_TEXID") ? 5 : 1);   // (=0: the epoch moved - the four textures too; [dl 28.11] SET0FAST: the record rebased)
     frame_end(1);
     CHECK_EQ(count_ops(cb, MK_E_DRAW_IDX), 3);
     if (fast == 1) CHECK(etr_vkn_draw_stat("mm_fresh") >= 2);
@@ -353,6 +354,7 @@ static int jr_of(const char *out, char *dst, size_t n) { const char *j = strstr(
 static void vfy_of(const char *out, unsigned long long v[4]) { v[0] = v[1] = v[2] = v[3] = ~0ull; const char *j = strstr(out, "\nVFY "); if (j) sscanf(j, "\nVFY sets %llu mis %llu lookups %llu mis %llu", &v[0], &v[1], &v[2], &v[3]); }
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
+    mk_dyn_check = 1;   // [ubo 29.11] the mock checks every dynamic offset (aligned, inside its buffer)
     static char out[1 << 21];
     static const struct { const char *name; void (*fn)(void); } sc[] = {{"draw", j_draw}, {"pc16", j_pc16}, {"pc16_sort", j_pc16s}, {"sort", j_sort}, {"v", j_v},
                                                                        {"copyfb", j_copyfb}, {"reuse", j_reuse}, {"memo", j_memo}};

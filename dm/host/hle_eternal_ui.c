@@ -188,7 +188,8 @@ static void drs_target(void) {
     }
     if (now - t_log > 3000000000ull) { t_log = now; LOG("[drs] gpu=%.1f ms frame=%.1f ms idle=%.1f ms mode=%s target=%d fps", gpu, frame, idle, cpu ? "cpu" : "gpu", fps); }
 }
-void dm_eternal_frame_hook(void) { res_sync(); drs_target(); }
+void dm_game_cmd_tick(void);   // [replay 28.11] below: console commands from env / the ctl file (the game main thread)
+void dm_eternal_frame_hook(void) { res_sync(); drs_target(); dm_game_cmd_tick(); }
 // ---- [map 27.11] The automap screen (dossier "Map") is open: touch look then turns the map, not the view (DOOM 2016's issue #40 fix, BUGS_AND_FIXES
 // 2.51, with the game's own flag instead of 2016's "no gameplay frame" guess). RE (update main, work/maptouch-re): idAutomap (0x4ba0 bytes, type
 // info main+0x626ed30) is a member of idGameLocal at +0x1a6f70; the game's pointer to idGameLocal is main+0x693d2c8. idAutomap::Open main+0x1468f18
@@ -252,10 +253,15 @@ static const struct { uint32_t off; const char *text; } k_an_fmt[AN_N] = {
     {0x4fa6947, "idLoadScreen::LaunchLoadScreen( \"%s\" )\n"}, {0x4e4e177, "idLoadScreen::LevelLoadCompleted()\n"},
     {0x4bc8be0, "Map loaded in %.2f seconds.\n"}, {0x4b9e529, "Start time of bink video %s in ms: %d\n"}};
 static _Atomic uint32_t g_an_n[AN_N]; static _Atomic int64_t g_an_t[AN_N][AN_RING];
+static _Atomic int g_an_tid[AN_N];   // [3.4 29.11] the kernel thread id that printed the newest anchor of each kind (dm_anchor_tid)
 static pthread_mutex_t g_an_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_glog;
 __attribute__((visibility("hidden"))) uint64_t g_gprintf_resume;
+enum { POS_FMT = 0x4c0e9b2 };   // "%s": the format of getviewpos's print (checked at install)
+static _Atomic int64_t g_cmd_out_until; static _Atomic int g_pos_want, g_hooked;
 // kind 0..3; n = 0: how many so far; n >= 1: CLOCK_MONOTONIC ns of the n-th (1-based), -1 not yet / out of the ring
+// [3.4 29.11] the kernel thread id that printed the newest anchor of `kind` (0 = none yet / no hook): the fill-time census marks that thread
+int dm_anchor_tid(int kind) { return kind >= 0 && kind < AN_N ? atomic_load(&g_an_tid[kind]) : 0; }
 long long dm_anchor_get(int kind, int n) {
     if (kind < 0 || kind >= AN_N) return -1;
     uint32_t c = atomic_load(&g_an_n[kind]);
@@ -279,14 +285,21 @@ __attribute__((visibility("hidden"), used)) void dm_gprintf_hook(const char *fmt
 void dm_gprintf_hook(const char *fmt, ...) {
     int k = -1;
     for (int i = 0; i < AN_N; i++) if (fmt == (const char *)(g_b + k_an_fmt[i].off)) k = i;
-    if (k < 0 && !g_glog) return;
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); const int64_t t = (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec;
+    const int out = k < 0 && t < atomic_load(&g_cmd_out_until);   // [replay 28.11] console output of our own commands
+    if (k < 0 && !g_glog && !out) return;
     char buf[640]; buf[0] = 0;
     if (fmt && fmt_plain(fmt)) { va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof buf, fmt, ap); va_end(ap); }
     else snprintf(buf, sizeof buf, "(format) %s", fmt ? fmt : "(null)");
     size_t l = strlen(buf); while (l && (buf[l - 1] == '\n' || buf[l - 1] == '\r')) buf[--l] = 0;
+    if (out) {   // getviewpos: Printf("%s", "<x> <y> <z> <yaw> <pitch>") (handler main+0x1bdeea0; its line formatted by "%s %.1f %.1f\n")
+        if (fmt == (const char *)(g_b + POS_FMT) && atomic_exchange(&g_pos_want, 0)) LOG("[pos] %s (mono %.3f s)", buf, t / 1e9);
+        else LOG("[cmd-out] %s", buf);
+        if (!g_glog) return;
+    }
     if (k < 0) { LOG("[game] %s", buf); return; }
-    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); const int64_t t = (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec;
     pthread_mutex_lock(&g_an_mu);
+    atomic_store(&g_an_tid[k], (int)gettid());   // [3.4]
     uint32_t n = atomic_load(&g_an_n[k]) + 1; atomic_store(&g_an_t[k][(n - 1) % AN_RING], t); atomic_store(&g_an_n[k], n);
     pthread_mutex_unlock(&g_an_mu);
     LOG("[anchor] %s #%u mono %.3f s: %s", k_an_name[k], n, t / 1e9, buf);
@@ -307,11 +320,18 @@ __asm__(
     ".size dm_gprintf_tramp, .-dm_gprintf_tramp\n");
 void dm_gprintf_tramp(void);
 static int env_on(const char *k) { const char *e = getenv(k); return e && *e && strcmp(e, "0"); }
+// [ghost6 29.11] route B's DM_VK_NATIVE_LOADCLEAR (1 by default at DM_VK_NATIVE=1; hle_etr_vkn_loadclr.c) clears the scene's targets at the
+// "load" anchor: the hook is installed for it too (DM_ANCHORS=0 still wins: then no clear happens, the loadclear line says so)
+static int loadclr_wants(void) {
+    const char *v = getenv("DM_VK_NATIVE"), *l = getenv("DM_VK_NATIVE_LOADCLEAR");
+    return v && !strcmp(v, "1") && !(l && *l && atoi(l) == 0);
+}
 void dm_eternal_gprintf_patch(void) {
     const char *ea = getenv("DM_ANCHORS");
     if (ea && !strcmp(ea, "0")) { LOG("[anchor] DM_ANCHORS=0: Printf not hooked"); return; }
     g_glog = env_on("DM_GAME_LOG");
-    if (!g_glog && !env_on("DM_ANCHORS") && !env_on("DM_TOUCH_REPLAY") && !env_on("DM_TOUCH_RECORD")) return;
+    if (!g_glog && !env_on("DM_ANCHORS") && !env_on("DM_TOUCH_REPLAY") && !env_on("DM_TOUCH_RECORD") && !env_on("DM_REPLAY_END_CMD") &&
+        !env_on("DM_GAME_CMD_AT_LOAD") && !env_on("DM_GAME_CMD_EVERY") && !env_on("DM_GAME_CMD_FILE") && !loadclr_wants()) return;   // + the commands below
     enum { AT = 0x351034c };
     static const uint32_t want[5] = {0xD10483FFu, 0xA9107BFDu, 0x910403FDu, 0xF9008BFCu, 0x928006E9u};
     if (!base_ok() || AT + 20u > g_sz) return;
@@ -319,6 +339,7 @@ void dm_eternal_gprintf_patch(void) {
     if (memcmp(w, want, sizeof want)) { LOG("[anchor] Printf main+%#x = %08x %08x %08x ...: not the expected build, not hooked", AT, w[0], w[1], w[2]); return; }
     for (int i = 0; i < AN_N; i++) if (k_an_fmt[i].off + 64u > g_sz || strcmp((const char *)(g_b + k_an_fmt[i].off), k_an_fmt[i].text)) {
         LOG("[anchor] format %s not at main+%#x: not hooked", k_an_name[i], k_an_fmt[i].off); return; }
+    if (strcmp((const char *)(g_b + POS_FMT), "%s")) { LOG("[anchor] getviewpos format not at main+%#x: not hooked", POS_FMT); return; }
     g_gprintf_resume = (uint64_t)(uintptr_t)(g_b + AT + 20);
     const uint64_t tr = (uint64_t)(uintptr_t)&dm_gprintf_tramp;
     const uintptr_t pg = (uintptr_t)getpagesize(), p0 = (uintptr_t)w & ~(pg - 1), p1 = ((uintptr_t)w + 19) & ~(pg - 1);
@@ -328,9 +349,113 @@ void dm_eternal_gprintf_patch(void) {
     if (mprotect((void *)p0, p1 - p0 + pg, PROT_READ | PROT_EXEC)) { LOG("[anchor] RX restoration of Printf failed errno %d", errno); abort(); }
     __builtin___clear_cache((char *)w, (char *)w + 20);
     LOG("[anchor] Printf main+%#x hooked: anchors launch / load / map / video%s", AT, g_glog ? ", DM_GAME_LOG=1: every console line as [game]" : "");
+    atomic_store(&g_hooked, 1);
+}
+// ---- [replay 28.11] game console commands from the port (owner 28.11: the touch replay's end point / camera drift run to run, so the replay ends
+// with "setviewpos X Y Z yaw [pitch]" at the reference spot). RE (update main, work/re-native tools 28.11): idCmdSystemLocal is the static object
+// main+0x6bf7aa0 (vtable main+0x6594070, written by main+0x2d1ca68); the game's cmdSystem pointer main+0x80cf5d0 points at it. vtable +0x50 =
+// BufferCommandText(this, text) main+0x2b93df0 (109 call sites: appends to one of two command buffers [this+0x10]+0x38 / +0x10068, picked by a
+// thread-local flag; +0x10 of a buffer = its length), +0x60 = ExecuteCommandBuffer main+0x2b93f64 (runs both; the game's frame calls it),
+// +0x48 = ExecuteCommandText, +0x80 = ExecuteTokenizedString ("Unknown command '%s'"; no cheat gate there). The text is only appended, on the
+// game main thread (TryPopNotificationMessage, between frames), and the game runs it at its own ExecuteCommandBuffer, as its own binds do;
+// "done" = both buffer lengths back at 0. Pointer, vtable, slots and code words are checked before the first call (another build: nothing is
+// called). Off unless one of these env is set:
+//   DM_REPLAY_END_CMD="<cmd>;<cmd>"  once when TouchReplay finishes ("[replay] done", JNI nativeReplayDone) -> "[replay] end cmd done ..."
+//   DM_GAME_CMD_AT_LOAD="<cmd>"      after each level load anchor (LevelLoadCompleted) + DM_GAME_CMD_AT_LOAD_S s (default 2)
+//   DM_GAME_CMD_EVERY="<cmd>"        every DM_GAME_CMD_EVERY_S s (default 5), e.g. getviewpos
+//   DM_GAME_CMD_FILE=<path>|1        polled once a second (1 = ctl.txt in the files dir = the cwd): its text is run, then the file is removed
+// Console output for 2 s after a command: "[cmd-out] <line>"; getviewpos's own line: "[pos] <x> <y> <z> <yaw> <pitch>".
+enum { CS_PTR = 0x80cf5d0, CS_OBJ = 0x6bf7aa0, CS_VT = 0x6594070, CS_BUF_FN = 0x2b93df0, CS_EXEC_FN = 0x2b93f64, CS_BUF_A = 0x38, CS_BUF_B = 0x10068 };
+static _Atomic int g_replay_done;
+void dm_replay_done(int ok) { atomic_store(&g_replay_done, ok ? 1 : 2); }
+static uint8_t *cs_obj(void) {   // the command system; NULL until constructed (or forever when the code is not as expected)
+    static int st;   // 0 not checked, 1 ok, -1 off
+    if (st < 0 || !atomic_load(&g_hooked) || !base_ok()) return NULL;
+    uint8_t *o = *(uint8_t *const volatile *)(g_b + CS_PTR);
+    if (o != g_b + CS_OBJ || *(uint8_t *const *)o != g_b + CS_VT) return NULL;   // not set up yet
+    if (!st) {
+        static const struct { uint32_t off, word; } k[] = {
+            {0x2b93df0, 0xa9bf7bfdu}, {0x2b93df4, 0x910003fdu}, {0x2b93df8, 0xaa0103e8u}, {0x2b93dfc, 0xaa0003e9u},   // BufferCommandText
+            {0x2b93e18, 0xf9400929u}, {0x2b93e1c, 0x52800d0cu}, {0x2b93e20, 0x72a0002cu}, {0x2b93e24, 0x9100e12bu},   // [this+0x10] +0x38 / +0x10068
+            {0x2b94bac, 0xb94012c9u}};                                                                                // ExecuteCommandBuffer: length +0x10
+        int ok = 1;
+        for (unsigned i = 0; ok && i < sizeof k / sizeof k[0]; i++) ok = *(const uint32_t *)(g_b + k[i].off) == k[i].word;
+        const uint64_t *vt = *(const uint64_t *const *)o;
+        ok = ok && vt[0x50 / 8] == (uint64_t)(uintptr_t)(g_b + CS_BUF_FN) && vt[0x60 / 8] == (uint64_t)(uintptr_t)(g_b + CS_EXEC_FN);
+        st = ok ? 1 : -1;
+        if (ok) LOG("[cmd] console command system found (main+%#x, BufferCommandText main+%#x)", CS_OBJ, CS_BUF_FN);
+        else { LOG("[cmd] console command system not as expected at main+%#x (another build): no commands", CS_OBJ); return NULL; }
+    }
+    return o;
+}
+static int cs_pending(uint8_t *o) {
+    const uint8_t *b = *(uint8_t *const volatile *)(o + 0x10); if (!ptr_ok((uint64_t)(uintptr_t)b)) return 0;
+    return *(const volatile int32_t *)(b + CS_BUF_A + 0x10) > 0 || *(const volatile int32_t *)(b + CS_BUF_B + 0x10) > 0;
+}
+static int64_t mono_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec; }
+static struct { char tag[16], text[480]; int64_t t_q; int on; unsigned frames; } g_cq;   // the batch in flight (the main thread only)
+static int cmd_queue(const char *tag, const char *text) {
+    uint8_t *o = cs_obj(); if (!o || g_cq.on || !text || !*text) return 0;
+    char t[496]; snprintf(t, sizeof t, "%s\n", text);
+    if (strstr(text, "getviewpos")) atomic_store(&g_pos_want, 1);
+    g_cq.t_q = mono_ns(); atomic_store(&g_cmd_out_until, g_cq.t_q + 2000000000ll);
+    ((void (*)(void *, const char *))(g_b + CS_BUF_FN))(o, t);
+    snprintf(g_cq.tag, sizeof g_cq.tag, "%s", tag); snprintf(g_cq.text, sizeof g_cq.text, "%s", text); g_cq.on = 1; g_cq.frames = 0;
+    LOG("[cmd] %s queued: %s (mono %.3f s)", tag, text, g_cq.t_q / 1e9);
+    return 1;
+}
+void dm_game_cmd_tick(void) {
+    static int init; static const char *e_end, *e_load, *e_every, *e_file; static double load_s = 2, every_s = 5;
+    if (!init) {
+        init = 1; const char *e;
+        e_end = (e = getenv("DM_REPLAY_END_CMD")) && *e ? e : NULL; e_load = (e = getenv("DM_GAME_CMD_AT_LOAD")) && *e ? e : NULL;
+        e_every = (e = getenv("DM_GAME_CMD_EVERY")) && *e ? e : NULL;
+        e_file = (e = getenv("DM_GAME_CMD_FILE")) && *e && strcmp(e, "0") ? (strcmp(e, "1") ? e : "ctl.txt") : NULL;
+        if ((e = getenv("DM_GAME_CMD_AT_LOAD_S")) && *e) load_s = atof(e);
+        if ((e = getenv("DM_GAME_CMD_EVERY_S")) && *e) every_s = atof(e);
+        if (every_s < 0.25) every_s = 0.25;
+        if (e_end || e_load || e_every || e_file)
+            LOG("[cmd] env: end '%s', at load '%s' +%.1f s, every '%s' %.1f s, file '%s'", e_end ? e_end : "-", e_load ? e_load : "-", load_s,
+                e_every ? e_every : "-", every_s, e_file ? e_file : "-");
+    }
+    if (!e_end && !e_load && !e_every && !e_file) return;
+    const int64_t now = mono_ns();
+    if (g_cq.on) {   // a batch in flight: done once the game drained its buffers
+        uint8_t *o = cs_obj(); g_cq.frames++;
+        if (o && !cs_pending(o)) {
+            g_cq.on = 0;
+            if (!strcmp(g_cq.tag, "end")) LOG("[replay] end cmd done: %s (mono %.3f s, %.3f s after queueing, %u frames)", g_cq.text, now / 1e9, (now - g_cq.t_q) / 1e9, g_cq.frames);
+            else LOG("[cmd] %s done: %s (mono %.3f s, %.3f s after queueing, %u frames)", g_cq.tag, g_cq.text, now / 1e9, (now - g_cq.t_q) / 1e9, g_cq.frames);
+        } else if (now - g_cq.t_q > 10000000000ll) { g_cq.on = 0; LOG("[cmd] %s: not run by the game within 10 s: %s", g_cq.tag, g_cq.text); }
+        return;
+    }
+    static int end_done; static uint32_t load_seen; static int64_t load_at, every_t, file_t;
+    if (e_end && !end_done && atomic_load(&g_replay_done)) {
+        end_done = 1;
+        if (atomic_load(&g_replay_done) != 1) LOG("[replay] end cmd skipped: the replay was stopped, not finished");
+        else if (!cmd_queue("end", e_end)) LOG("[replay] end cmd not queued (no command system): %s", e_end);
+        return;
+    }
+    if (e_load) {
+        uint32_t n = atomic_load(&g_an_n[AN_LOAD]);
+        if (n != load_seen) { load_seen = n; load_at = now + (int64_t)(load_s * 1e9); }
+        if (load_at && now >= load_at) { load_at = 0; if (cmd_queue("at-load", e_load)) return; }
+    }
+    if (e_every && now - every_t >= (int64_t)(every_s * 1e9)) { every_t = now; if (cmd_queue("every", e_every)) return; }
+    if (e_file && now - file_t >= 1000000000ll) {
+        file_t = now;
+        FILE *f = fopen(e_file, "r"); if (!f) return;
+        char t[480]; size_t n = fread(t, 1, sizeof t - 1, f); fclose(f); t[n] = 0; remove(e_file);
+        for (char *c = t; *c; c++) if (*c == '\r' || *c == '\n') *c = ';';
+        n = strlen(t); while (n && (t[n - 1] == ';' || t[n - 1] == ' ')) t[--n] = 0;
+        if (n) cmd_queue("file", t);
+    }
 }
 #else
 long long dm_anchor_get(int kind, int n) { (void)kind; (void)n; return -1; }
+int dm_anchor_tid(int kind) { (void)kind; return 0; }
 void dm_eternal_gprintf_patch(void) {}
+void dm_game_cmd_tick(void) {}
+void dm_replay_done(int ok) { (void)ok; }
 #endif
 #endif

@@ -5,7 +5,7 @@
 // address math: xbg_deswizzle_math.h). The "HLE": TextureInitialize keeps tex_t, WriteTexels swizzles into the storage (nvn_swizzle),
 // GetViewOffset = level offset + layer * layer size, as gfx/nvn/hle_nvn.c.
 //   main     block-linear RGBA8 2D, 4 levels, by TexUpload (GetViewOffset mark, filled at the return): GPU route, byte-exact per level;
-//            R8 13x7 2D array, 3 layers x 2 levels, by WriteTexels (view layer 1 + region depth 2): CPU route (13-byte rows), layers 1-2 only;
+//            R8 13x7 2D array, 3 layers x 2 levels, by WriteTexels (view layer 1 + region depth 2): [3.2] GPU route, scratch pitch 16 (13-byte rows), layers 1-2 only;
 //            native BC1 by TexUpload: GPU route, blocks exact; BC3 on a device without BC (RGBA8 image): CPU decode = nvn_bc_decode;
 //            Bink-like LINEAR R8 100x60, stride 128, by TexUpload2: rows exact; the storage rewritten after the signal and before the submit
 //            does NOT reach the image (snapshot), a second call does; 3D RGBA8 level 1 (8 slices) by FlushTexels; a cube by TexFlushOnly
@@ -17,12 +17,24 @@
 //   stream   [2.12b] the С4/1 fast27 magenta: ASTC 5x5 / 8x6 textures of odd sizes (29x80, 160x80, 420x80, 96x96, 300x30; 3-5 levels) in a
 //            VIRTUAL pool (a memfd whose pages the virtual range maps in a shuffled order, as hle_nvn.c's sparse pools), written by the
 //            "stream decoder" through the PHYSICAL pages, then TexFlushOnly with the decoders' request {pointer, bytes}: every level exact
-//            (the gather through the page map), a partial stream (levels 1..) leaves level 0 alone; zero storage -> void-extent blocks, not
+//            (the gather through the page map), a partial stream (levels 1..) fills never-filled level 0 too ([3.3b]); zero storage -> void-extent blocks, not
 //            zeros (DM_VK_NATIVE_TEXFILL_ASTC0); a pointer outside the storage -> the whole texture (red); the census fallback fills a sampled
 //            texture no signal reached (and turns its zero blocks into void extents), the next census reports 0; a geometry skip by site;
 //   verify   DM_VK_NATIVE_TEXFILL=2: every fill read back and compared: equal; a corrupted GPU de-swizzle -> MISMATCH (red);
 //   cpu      DM_VK_NATIVE_TEXFILL_GPU=0: the RGBA8 levels and an ASTC 5x5 29x80 (3 levels) on the CPU route, byte-exact;
-//   off      DM_VK_NATIVE_TEXFILL=0: no fill, GetViewOffset not wrapped, images untouched.
+//   off      DM_VK_NATIVE_TEXFILL=0: no fill, GetViewOffset not wrapped, images untouched;
+//   fill3d   [3.2] DM_VK_NATIVE_FILL_GPU: the f36-r6a form (#35513 3D RGBA16F 256x256x102 written by WriteTexels a slice at a time) scaled to
+//            a 1 MB scratch: 3D RGBA16F 64x64x40 (block 1 x 8 x 16 GOBs: slices 0-15 / 16-31 / 32-39 share blocks), 2 levels, and 3D R8
+//            6x6x20 (6-byte rows): WriteTexels of one slice fills only that slice (the storage rewritten after it does not reach the
+//            other slices; the old rule copied the whole level each signal), each byte = the CPU de-swizzle (nvn_swizzle's inverse);
+//            a whole 1.25 MB level (TexUpload) in parts that fit the scratch (32 + 8 slices); CPU route 0; =2 every 3.2 fill read back:
+//            equal, a corrupted de-swizzle -> MISMATCH (red); =0 the old routes (CPU for the level above the scratch, the whole level
+//            each slice signal) give the same final image.
+//   batch    [3.4] DM_VK_NATIVE_FILL_BATCH 0 / 1 / 2 and 1 with a 1 MB scratch: one TexFlushOnly / FlushMappedRange = one prologue record
+//            (a 2D array 3 x 4, R8 tail levels with padded rows, a range pass), every byte exact; =0 one record a subresource; =2 every
+//            item read back: equal, a corrupted de-swizzle -> MISMATCH (red); a 1 MB scratch: "scratch full", a CPU-route level between
+//            batched ones ("a single fill", the order kept); two threads batching while the main one submits (TSan); the "fill time
+//            (3.4)" lines at a load anchor (the test's dm_anchor_get): window, signal, thread with the anchor marks.
 // Build + run: dm/host/tests/etr_vkn_test.sh.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -31,6 +43,7 @@
 #include "../../gfx/vkn/tests/vkn_mock_vk.h"
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <sys/syscall.h>   // [3.4] SYS_gettid (the test's anchor thread)
 #include <unistd.h>
 #include "../hle.h"
 #include "../../gfx/nvn/nvn_obj.h"
@@ -39,6 +52,7 @@
 #include "../hle_etr_vkn.h"
 #include "../hle_etr_vkn_tex.h"
 #include "../hle_etr_vkn_texfill.h"
+#include "../hle_etr_vkn_pool.h"   // [3.3] the virtual range of the physical-pointer test
 #include "../hle_etr_vkn_rec.h"
 #include "../../gfx/vkn/vkn_mtf.h"
 #include "../../gfx/vulkan/engine/xbg_deswizzle_spv.h"
@@ -104,6 +118,7 @@ static void hle_wtex(const void *t, const void *v, const void *r, const void *sr
     const tex_t *o = t; const view16 *w = v; const NVNcopyRegion *rg = r; (void)src;
     const unsigned level = w && (w->flags & 1) ? w->base_level : 0, layer0 = w && (w->flags & 2) ? w->min_layer : 0;
     const unsigned z0 = rg ? (unsigned)rg->zoffset : 0, nz = rg && rg->depth > 0 ? (unsigned)rg->depth : 1;
+    if (o->d.target == NVN_TEXTURE_TARGET_3D) return;   // [3.2] run_fill3d writes the 3D storage itself (store_level / store_slice)
     for (unsigned k = 0; k < nz; k++) nvn_swizzle(&o->d, level, layer0 + z0 + k, g_wsrc + k * g_wpitch * 4096, g_wpitch, o->mem);   // (layer k's rows at k * 4096 rows)
 }
 static int g_hle_ftex;
@@ -286,6 +301,7 @@ static void run_main(void) {
     etr_vkn_texsig_tick();
     // J: a texture in the heap no signal ever names (the never-filled census); the others registered too
     T[9] = mk_tex(NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA8, 8, 8, 1, 1, 0, 0, 19); tinit(g_obj[9], &T[9]);
+    store_level(&T[9], 0, 0, 19);   // [3.3] written by a writer we do not hook (its storage holds data: the red census fallback, not "never written")
     static uint8_t tp[64];
     CHECK(((uint8_t (*)(void *, const void *, ptrdiff_t, int))i_tpinit)(tp, NULL, 0, 64));
     for (int k = 0; k <= 9; k++) ((void (*)(const void *, int, const void *, const void *))i_treg)(tp, k, g_obj[k], NULL);
@@ -293,12 +309,12 @@ static void run_main(void) {
     (void)gvo(g_obj[9], vw(0, 0));
     etr_tf_stats s0; etr_vkn_texfill_stats(&s0);
     CHECK(s0.fills[ETR_TF_UPLOAD] == 4 + 2 + 1 + 1 && s0.fills[ETR_TF_WRITE] == 2 && s0.fills[ETR_TF_UPLOAD2] == 1 && s0.fills[ETR_TF_FLUSH] == 1 && s0.fills[ETR_TF_FLUSHONLY] == 6 && s0.fills[ETR_TF_RANGE] == 1);
-    CHECK(s0.gpu == 4 + 2 + 6 + 1 + 1 && s0.cpu == 2 + 1 + 1 && s0.linear == 1 && s0.decoded == 1 && s0.expanded == 1);   // A, C, G, F, I on the GPU; B x2, D, H on the CPU
+    CHECK(s0.gpu == 4 + 2 + 6 + 1 + 1 + 2 && s0.cpu == 1 + 1 && s0.linear == 1 && s0.decoded == 1 && s0.expanded == 1);   // A, C, G, F, I, B x2 ([3.2] 13-byte rows: pitch 16) on the GPU; D, H on the CPU
     CHECK(s0.staging_live > 0);
     // nothing reached the images before the submit
     CHECK(img_zero(g_obj[0], 0, 0));
     submit_now();
-    CHECK(g_desw_runs == 14);
+    CHECK(g_desw_runs == 16);
     for (unsigned l = 0; l < 4; l++) CHECK(lvl_is(&T[0], g_obj[0], l, 0, 1));
     CHECK(lvl_is(&T[1], g_obj[1], 1, 1, 2) && lvl_is(&T[1], g_obj[1], 1, 2, 2)); CHECK(img_zero(g_obj[1], 1, 0) && img_zero(g_obj[1], 0, 1));
     CHECK(lvl_is(&T[2], g_obj[2], 0, 0, 3) && lvl_is(&T[2], g_obj[2], 1, 0, 3));
@@ -370,6 +386,13 @@ static void flushonly(const void *obj, const uint8_t *ptr, uint32_t bytes) {
     memcpy(req, &ptr, sizeof ptr); memcpy(req + 0x18, &bytes, 4); const uint64_t arg = 0x1234; memcpy(req + 8, &arg, 8);
     etr_vkn_tex_hook(ETR_TEXH_FLUSHONLY)((uint64_t)(uintptr_t)eng, (uint64_t)(uintptr_t)req, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 }
+static void flushonly_req(const void *obj, const uint8_t *req0) {   // [3.3] the same with a request as the decoder built it
+    static uint8_t eng[0x100], rec[16], req[0x30];
+    memset(eng, 0, sizeof eng); memcpy(req, req0, sizeof req);
+    void *p = (void *)obj; memcpy(rec, &p, sizeof p); void *r = rec; memcpy(eng + 0x78, &r, sizeof r); eng[0x61] = 2;
+    etr_vkn_tex_hook(ETR_TEXH_FLUSHONLY)((uint64_t)(uintptr_t)eng, (uint64_t)(uintptr_t)req, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+}
+#include "etr_vkn_frange_fix.inc"   // [3.3] python dm/host/tests/etr_vkn_frange_ref.py <main.raw> dm/host/tests/etr_vkn_frange_fix.inc 12
 static const uint8_t k_void[16] = {0xFC, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0};
 static int img_void(const void *obj, unsigned level, unsigned layer) {   // every block of the subresource = the void extent of transparent black
     vkn_img *im = etr_vkn_tex_img(obj); mk_obj *o = im ? mk_obj_of((uint64_t)(uintptr_t)im->img) : NULL; if (!o || !o->ipx) return 0;
@@ -402,17 +425,17 @@ static void run_stream(void) {
     // a geometry skip by site: FlushTexels of level 7 of a 1-level texture
     ftex(g_obj[6], vw(7, -1));
     etr_tf_stats s; etr_vkn_texfill_stats(&s);
-    CHECK(s.fills[ETR_TF_FLUSHONLY] == 3 + 5 + 5 + 5 + 2 + 2 + 1); CHECK(s.skip_geom == 1 && s.geom[ETR_TF_GEOM_LEVEL] == 1); CHECK(s.skip_fmt == 0);
-    CHECK(s.astc_fills == 23); CHECK(s.astc_zero >= 16); CHECK(s.astc_empty == 1);   // (level 1 of T[5]: 4x4 blocks, + the GOB padding of the snapshots)
+    CHECK(s.fills[ETR_TF_FLUSHONLY] == 3 + 5 + 5 + 5 + 3 + 2 + 1);   // [3.3b] T[4]: level 0 never filled -> filled too CHECK(s.skip_geom == 1 && s.geom[ETR_TF_GEOM_LEVEL] == 1); CHECK(s.skip_fmt == 0);
+    CHECK(s.astc_fills == 24); CHECK(s.astc_zero >= 16); CHECK(s.astc_empty == 2);   // (level 1 of T[5]: 4x4 blocks, + the GOB padding of the snapshots)
     submit_now();
     for (int i = 0; i < 4; i++) for (unsigned l = 0; l < k_s[i].lv; l++) { const int ok = lvl_is(&T[i], g_obj[i], l, 0, (unsigned)(40 + i)); CHECK(ok); if (!ok) printf("  stream texture %d level %u\n", i, l); }
-    CHECK(img_zero(g_obj[4], 0, 0)); CHECK(lvl_is(&T[4], g_obj[4], 1, 0, 44) && lvl_is(&T[4], g_obj[4], 2, 0, 44));
+    CHECK(img_void(g_obj[4], 0, 0)); CHECK(lvl_is(&T[4], g_obj[4], 1, 0, 44) && lvl_is(&T[4], g_obj[4], 2, 0, 44));
     CHECK(lvl_is(&T[5], g_obj[5], 0, 0, 45)); CHECK(img_void(g_obj[5], 1, 0));
     CHECK(lvl_is(&T[6], g_obj[6], 0, 0, 46));
     CHECK(img_zero(g_obj[7], 0, 0) && img_zero(g_obj[8], 0, 0));
     usleep(2100000);
     etr_vkn_tex_census();   // T[7], T[8]: never filled -> named, then filled from storage
-    etr_vkn_texfill_stats(&s); CHECK(s.fills[ETR_TF_CENSUS] == 2); CHECK(s.astc_empty == 2);   // (+ T[8]: never written)
+    etr_vkn_texfill_stats(&s); CHECK(s.fills[ETR_TF_CENSUS] == 2); CHECK(s.astc_empty == 3);   // (+ T[8]: never written)
     submit_now();
     CHECK(lvl_is(&T[7], g_obj[7], 0, 0, 47)); CHECK(img_void(g_obj[8], 0, 0));
     etr_vkn_tex_census();   // nothing left
@@ -420,6 +443,128 @@ static void run_stream(void) {
     CHECK(mk_val_errors == 0); CHECK(mk_errors == 0);
     fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
 }
+// ---- [3.3 29.11] DM_VK_NATIVE_FLUSHRANGE: TexFlushOnly with the PHYSICAL pointer, as on the phone (g6b-1-wide: [img+0x40] = 0x12de000000..,
+// the storage 0x6d89..). A second virtual pool laid out as the engine streams: virtual page k -> physical page k + 5 (contiguous), the last
+// 16 virtual pages mapped on the host but NOT in our page map (MapVirtual not seen yet); registered as route B's virtual range (our page
+// map: vkn_vpool over a wrapped physical pool) ----
+enum { V2_PAGES = 256, V2_SHIFT = 5, V2_UNMAPPED = 16 };
+static uint8_t *g_phys2, *g_virt2; static uint64_t g_v2at;
+void etr_vkn_pool_test_vrange(uint64_t base, uint64_t len, vkn_vpool *vv);   // hle_etr_vkn_pool.c (tests)
+static uint32_t v2map(uint32_t k) { return (k + V2_SHIFT) % V2_PAGES; }
+static void vpool2_make(void) {
+    const int fd = memfd_create("etr-vpool2", 0); CHECK(fd >= 0); CHECK(ftruncate(fd, (off_t)V2_PAGES * PG) == 0);
+    g_phys2 = mmap(NULL, (size_t)V2_PAGES * PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); CHECK(g_phys2 != MAP_FAILED);
+    g_virt2 = mmap(NULL, (size_t)V2_PAGES * PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); CHECK(g_virt2 != MAP_FAILED);
+    for (uint32_t k = 0; k < V2_PAGES; k++) CHECK(mmap(g_virt2 + (size_t)k * PG, PG, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, (off_t)v2map(k) * PG) == g_virt2 + (size_t)k * PG);
+    close(fd);
+    vkn_pool *ph = vkn_pool_wrap(g_phys2, (uint64_t)V2_PAGES * PG, ~0ull); CHECK(ph != NULL);
+    vkn_vpool *vv = vkn_vpool_create((uint64_t)V2_PAGES * PG, 7); CHECK(vv != NULL);
+    for (uint32_t k = 0; k + V2_UNMAPPED < V2_PAGES; k++) CHECK(vkn_vpool_map(vv, (uint64_t)k * PG, ph, (uint64_t)v2map(k) * PG, PG) == 0);
+    etr_vkn_pool_test_vrange((uint64_t)(uintptr_t)g_virt2, (uint64_t)V2_PAGES * PG, vv);
+    g_v2at = 0;
+}
+static tex_t mk_v2tex(int target, int format, uint32_t w, uint32_t h, uint32_t d, uint32_t levels, uint64_t serial, int tail) {   // tail: in the unmapped pages
+    tex_t t; memset(&t, 0, sizeof t);
+    t.d.target = target; t.d.format = format; t.d.width = w; t.d.height = h; t.d.depth = d; t.d.levels = levels; t.serial = serial;
+    nvn_tex_layout(&t.d, &t.L);
+    if (tail) { t.mem = g_virt2 + (uint64_t)(V2_PAGES - V2_UNMAPPED) * PG; return t; }
+    g_v2at = (g_v2at + 511) & ~511ull; t.mem = g_virt2 + g_v2at; g_v2at += t.L.size; CHECK(g_v2at <= (uint64_t)(V2_PAGES - V2_UNMAPPED - V2_SHIFT) * PG);
+    return t;
+}
+static uint8_t *phys2_of(const uint8_t *v) { const uint64_t o = (uint64_t)(v - g_virt2); return g_phys2 + (uint64_t)v2map((uint32_t)(o / PG)) * PG + o % PG; }
+// the stream decoder: levels [l0, l1) of layer 0, pre-swizzled, memcpy'd through the PHYSICAL pointer (contiguous: no wrap below V2_PAGES - V2_SHIFT)
+static void phys2_write_levels(const tex_t *t, unsigned l0, unsigned l1, unsigned salt) {
+    uint8_t *tmp = calloc(1, t->L.size);
+    for (unsigned l = l0; l < l1; l++) { uint32_t row, rows, sl; uint8_t *p = lin(t, l, 0, salt, &row, &rows, &sl); CHECK(nvn_swizzle(&t->d, l, 0, p, row, tmp) == 0); free(p); }
+    const uint64_t a = nvn_tex_level_offset(&t->d, l0), b = l1 >= t->d.levels ? t->L.size : nvn_tex_level_offset(&t->d, l1);
+    memcpy(phys2_of(t->mem + a), tmp + a, b - a);
+    free(tmp);
+}
+// an upload loop in ONE engine call (TexUpload's frame): a0 the texture, a1 = 0 every layer x level (one GetViewOffset each), 1 every other layer
+static etr_r2 o_many(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7, uint64_t s0, uint64_t s1, uint64_t s2, uint64_t s3) {
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)s0; (void)s1; (void)s2; (void)s3;
+    const tex_t *t = (const tex_t *)(uintptr_t)a0; const unsigned layers = t->L.layers ? t->L.layers : 1, step = a1 ? 2 : 1;
+    for (unsigned ly = 0; ly < layers; ly += step)
+        for (unsigned lv = 0; lv < t->d.levels; lv++) { (void)gvo(t, vw((int)lv, (int)ly)); store_level(t, lv, ly, 60 + lv); }
+    return (etr_r2){a0, 0};
+}
+static void run_phys_mode(int mode) {
+    char m[8]; snprintf(m, sizeof m, "%d", mode); setenv("DM_VK_NATIVE_FLUSHRANGE", m, 1);
+    mk_astc |= 8;
+    setup(); vpool2_make(); CHECK(etr_vkn_tex_flushrange_level() == mode);
+    // A: ASTC 5x5 160x80, 5 levels, streamed whole through the physical pages: every level exact
+    T[0] = mk_v2tex(NVN_TEXTURE_TARGET_2D, 0x7b, 160, 80, 1, 5, 200, 0); tinit(g_obj[0], &T[0]);
+    phys2_write_levels(&T[0], 0, 5, 70); flushonly(g_obj[0], phys2_of(T[0].mem), (uint32_t)T[0].L.size);
+    // B: RGBA8 64x64, 4 levels, a partial stream (levels 2..3; the pointer at level 2): only those two (=1)
+    T[1] = mk_v2tex(NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA8, 64, 64, 1, 4, 201, 0); tinit(g_obj[1], &T[1]);
+    const uint64_t o2 = nvn_tex_level_offset(&T[1].d, 2);
+    phys2_write_levels(&T[1], 0, 2, 76);   // [3.3b] its "mip tail" (levels 0-1 here) already in the storage, no signal (fast45: the tail outside the stream's range)
+    phys2_write_levels(&T[1], 2, 4, 71); flushonly(g_obj[1], phys2_of(T[1].mem + o2), (uint32_t)(T[1].L.size - o2));
+    // C: its pages are not in our page map yet: the whole texture, the reason named
+    T[2] = mk_v2tex(NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA8, 32, 32, 1, 1, 202, 1); tinit(g_obj[2], &T[2]);
+    store_level(&T[2], 0, 0, 72); flushonly(g_obj[2], g_phys2 + (uint64_t)v2map(V2_PAGES - V2_UNMAPPED) * PG, (uint32_t)T[2].L.size);
+    etr_tf_stats s; etr_vkn_texfill_stats(&s);
+    CHECK(s.fills[ETR_TF_FLUSHONLY] == 5u + 4u + 1u);   // [3.3b] =1 too: B's levels 0-1 never filled -> filled from the storage with the range
+    if (mode == 1) {   // [3.3b] a later signal: the range only - levels 2-3 again, level 0 rewritten without being named stays as filled
+        phys2_write_levels(&T[1], 2, 4, 74); phys2_write_levels(&T[1], 0, 1, 75); flushonly(g_obj[1], phys2_of(T[1].mem + o2), (uint32_t)(T[1].L.size - o2));
+        etr_tf_stats s1; etr_vkn_texfill_stats(&s1); CHECK(s1.fills[ETR_TF_FLUSHONLY] == 5u + 4u + 1u + 2u);
+    }
+    if (mode == 2) {   // a writer that names less than it wrote: level 0 of B written too, the pointer still at level 2 -> RANGE MISSED (and B filled whole)
+        phys2_write_levels(&T[1], 0, 1, 73); flushonly(g_obj[1], phys2_of(T[1].mem + o2), (uint32_t)(T[1].L.size - o2));
+    }
+    submit_now();
+    for (unsigned l = 0; l < 5; l++) CHECK(lvl_is(&T[0], g_obj[0], l, 0, 70));
+    CHECK(lvl_is(&T[1], g_obj[1], 2, 0, mode == 1 ? 74 : 71) && lvl_is(&T[1], g_obj[1], 3, 0, mode == 1 ? 74 : 71));
+    CHECK(lvl_is(&T[1], g_obj[1], 0, 0, mode == 2 ? 73 : 76) && lvl_is(&T[1], g_obj[1], 1, 0, 76));   // [3.3b] the tail: filled (fast45: undefined = magenta)
+    CHECK(lvl_is(&T[2], g_obj[2], 0, 0, 72));
+    if (mode == 1) {
+        // D: a layer loop in one call (40 layers x 2 levels = 80 GetViewOffset): merged into one mark a level, every subresource exact
+        T[3] = mk_tex(NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_R8, 16, 16, 40, 2, 0, 0, 203); tinit(g_obj[3], &T[3]);
+        // E: every other layer of 600 (300 marks, none mergeable): the list overflows inside the call -> collapsed to the whole texture at its return
+        T[4] = mk_tex(NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_R8, 4, 4, 600, 1, 0, 0, 204); tinit(g_obj[4], &T[4]);
+        etr_vkn_tex_set_original(ETR_TEXH_UPLOAD, o_many);
+        etr_vkn_tex_hook(ETR_TEXH_UPLOAD)((uint64_t)(uintptr_t)g_obj[3], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        etr_vkn_tex_hook(ETR_TEXH_UPLOAD)((uint64_t)(uintptr_t)g_obj[4], 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        etr_vkn_tex_set_original(ETR_TEXH_UPLOAD, o_upload);
+        etr_tf_stats s3; etr_vkn_texfill_stats(&s3); CHECK(s3.fills[ETR_TF_UPLOAD] == 80u + 600u);
+        submit_now();
+        int ok = 1;
+        for (unsigned ly = 0; ly < 40; ly++) for (unsigned lv = 0; lv < 2; lv++) ok &= lvl_is(&T[3], g_obj[3], lv, ly, 60 + lv);
+        CHECK(ok); ok = 1;
+        for (unsigned ly = 0; ly < 600; ly++) ok &= ly & 1 ? img_zero(g_obj[4], 0, ly) : lvl_is(&T[4], g_obj[4], 0, ly, 60);
+        CHECK(ok);
+        // F: the reference fixtures (etr_vkn_frange_ref.py: the game's two stream decoders in unicorn): the written span is the request's
+        // [+0, +0 + u32 +0x18) every time; the request as captured (its pointer rebased onto F's physical start) fills exactly the levels it overlaps
+        T[5] = mk_v2tex(NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA8, 512, 256, 1, 10, 205, 0); tinit(g_obj[5], &T[5]);
+        for (unsigned l = 0; l < 10; l++) store_level(&T[5], l, 0, 79);
+        flushonly(g_obj[5], phys2_of(T[5].mem), (uint32_t)T[5].L.size);   // [3.3b] its first signal: every level (later: the range only)
+        int used = 0;
+        for (unsigned i = 0; i < sizeof k_frange_fix / sizeof *k_frange_fix; i++) {
+            const frange_fix *x = &k_frange_fix[i];
+            CHECK(x->lo == x->doff && x->hi == x->doff + x->total && x->ptr == x->doff && x->bytes == x->total && x->x0img == 1);
+            if ((uint64_t)x->doff + x->total > T[5].L.size) continue;
+            used++;
+            const unsigned salt = 80 + i;
+            for (unsigned l = 0; l < 10; l++) store_level(&T[5], l, 0, salt);
+            uint8_t req[0x30]; memcpy(req, x->req, sizeof req);
+            const uint8_t *ptr = phys2_of(T[5].mem) + x->ptr; memcpy(req, &ptr, sizeof ptr);
+            etr_tf_stats a0; etr_vkn_texfill_stats(&a0);
+            flushonly_req(g_obj[5], req);
+            unsigned want = 0; int in[10];
+            for (unsigned l = 0; l < 10; l++) { const uint64_t lo = nvn_tex_level_offset(&T[5].d, l), hi = nvn_tex_level_offset(&T[5].d, l + 1); in[l] = lo < (uint64_t)x->doff + x->total && x->doff < hi; want += (unsigned)in[l]; }
+            etr_tf_stats a1; etr_vkn_texfill_stats(&a1); CHECK(a1.fills[ETR_TF_FLUSHONLY] - a0.fills[ETR_TF_FLUSHONLY] == want);
+            submit_now();
+            for (unsigned l = 0; l < 10; l++) { const int is = lvl_is(&T[5], g_obj[5], l, 0, salt); CHECK(is == in[l]); if (is != in[l]) printf("  fixture %u level %u: filled %d, in the range %d\n", i, l, is, in[l]); }
+        }
+        CHECK(used == 24);
+    }
+    etr_vkn_tex_census();
+    CHECK(mk_val_errors == 0); CHECK(mk_errors == 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+static void run_phys1(void) { run_phys_mode(1); }
+static void run_phys2(void) { run_phys_mode(2); }
+static void run_phys0(void) { run_phys_mode(0); }
 static void run_verify(void) {
     setenv("DM_VK_NATIVE_TEXFILL", "2", 1);
     setup(); CHECK(etr_vkn_texfill_level() == 2);
@@ -463,6 +608,178 @@ static void run_off(void) {
     CHECK(mk_val_errors == 0); CHECK(mk_errors == 0);
 }
 
+// ---- [3.2] 3D slices ----
+// slice z of a 3D level as pattern `salt` written into the storage (the other slices untouched): per 16-byte piece, nvn_bl_offset
+static void store_slice(const tex_t *t, unsigned level, unsigned z, unsigned salt) {
+    uint32_t row, rows, sl; uint8_t *p = lin(t, level, 0, salt, &row, &rows, &sl); uint64_t base; unsigned th, td; uint32_t bpb, r2, rs2, s2;
+    CHECK(nvn_deswizzle_geom(&t->d, level, 0, &r2, &rs2, &s2, &base, &th, &td, &bpb) == 0);
+    for (uint32_t y = 0; y < rows; y++) for (uint32_t x = 0; x < row; x += 16) {
+        const uint32_t k = row - x < 16 ? row - x : 16;
+        memcpy(t->mem + base + nvn_bl_offset(x, y, z, row, rows, th, td), p + ((size_t)z * rows + y) * row + x, k);
+    }
+    free(p);
+}
+// slice z of our image = slice z of pattern salt
+static int slice_is(const tex_t *t, const void *obj, unsigned level, unsigned z, unsigned salt) {
+    uint32_t row, rows, sl; uint8_t *p = lin(t, level, 0, salt, &row, &rows, &sl);
+    vkn_img *im = etr_vkn_tex_img(obj); mk_obj *o = im ? mk_obj_of((uint64_t)(uintptr_t)im->img) : NULL; int ok = 0;
+    if (o) {
+        pthread_mutex_lock(&mk_mu); uint32_t ir, irs, isl; const uint64_t at = mk_img_sub(o, level, 0, &ir, &irs, &isl);
+        const uint64_t n = (uint64_t)row * rows;
+        ok = o->ipx && ir == row && irs == rows && z < isl && at + (z + 1) * n <= o->ipx_n && !memcmp(o->ipx + at + z * n, p + z * n, n);
+        pthread_mutex_unlock(&mk_mu);
+    }
+    if (!ok) printf("  slice %u of level %u (texture #%llu) differs from pattern %u\n", z, level, (unsigned long long)t->serial, salt);
+    free(p); return ok;
+}
+static int slice_zero(const void *obj, unsigned level, unsigned z) {
+    vkn_img *im = etr_vkn_tex_img(obj); mk_obj *o = im ? mk_obj_of((uint64_t)(uintptr_t)im->img) : NULL; if (!o) return 0;
+    pthread_mutex_lock(&mk_mu); uint32_t r, rs, sl; const uint64_t at = mk_img_sub(o, level, 0, &r, &rs, &sl), n = (uint64_t)r * rs; int zz = 1;
+    for (uint64_t i = 0; o->ipx && i < n; i++) if (o->ipx[at + z * n + i]) { zz = 0; break; }
+    pthread_mutex_unlock(&mk_mu); return zz;
+}
+static void wslice(const void *obj, unsigned level, unsigned z, uint32_t w, uint32_t h) { wtex(obj, vw((int)level, -1), (NVNcopyRegion){0, 0, (int)z, (int)w, (int)h, 1}); }
+static int g_fill3d_mode;   // DM_VK_NATIVE_FILL_GPU of this child
+static void run_fill3d(void) {
+    const int mode = g_fill3d_mode;
+    char m[4]; snprintf(m, sizeof m, "%d", mode); setenv("DM_VK_NATIVE_FILL_GPU", m, 1); setenv("DM_VK_NATIVE_TEXFILL_SCRATCH_MB", "1", 1);
+    setup();
+    // V: 3D RGBA16F 64x64x40, 2 levels (level 0 = 1.25 MB: above the 1 MB scratch); S: 3D R8 6x6x20, 1 level (6-byte rows)
+    T[0] = mk_tex(NVN_TEXTURE_TARGET_3D, NVN_FORMAT_RGBA16F, 64, 64, 40, 2, 0, 0, 30); tinit(g_obj[0], &T[0]);
+    T[1] = mk_tex(NVN_TEXTURE_TARGET_3D, NVN_FORMAT_R8, 6, 6, 20, 1, 0, 0, 31); tinit(g_obj[1], &T[1]);
+    { vkn_img *im = etr_vkn_tex_img(g_obj[0]); CHECK(im && im->d.type == VK_IMAGE_TYPE_3D && im->d.format == VK_FORMAT_R16G16B16A16_SFLOAT && im->d.d == 40); }
+    { unsigned th, td; nvn_tex_level_tiles(&T[0].d, 0, &th, &td); CHECK(th == 3 && td == 4); }   // (the shape of the test: 64-row blocks 16 slices deep)
+    // 1. slice 3 written (pattern 1) and signalled; then the WHOLE storage rewritten (pattern 2) and only slice 4 signalled
+    store_slice(&T[0], 0, 3, 1); wslice(g_obj[0], 0, 3, 64, 64);
+    store_level(&T[0], 0, 0, 2); wslice(g_obj[0], 0, 4, 64, 64);
+    for (unsigned z = 0; z < 6; z++) store_slice(&T[1], 0, z, 3);
+    for (unsigned z = 0; z < 6; z++) wslice(g_obj[1], 0, z, 6, 6);
+    submit_now();
+    if (mode) {   // only the named slices
+        CHECK(slice_is(&T[0], g_obj[0], 0, 3, 1)); CHECK(slice_is(&T[0], g_obj[0], 0, 4, 2)); CHECK(slice_zero(g_obj[0], 0, 2) && slice_zero(g_obj[0], 0, 5) && slice_zero(g_obj[0], 0, 39));
+        for (unsigned z = 0; z < 6; z++) CHECK(slice_is(&T[1], g_obj[1], 0, z, 3));
+        CHECK(slice_zero(g_obj[1], 0, 6));
+    } else { for (unsigned z = 0; z < 40; z++) CHECK(slice_is(&T[0], g_obj[0], 0, z, 2)); }   // (=0: the whole level on each signal: the last storage)
+    // 2. every slice rewritten (pattern 4) and signalled a slice at a time, as the engine does: the image = the storage, slice by slice
+    store_level(&T[0], 0, 0, 4); for (unsigned z = 0; z < 40; z++) wslice(g_obj[0], 0, z, 64, 64);
+    store_level(&T[0], 1, 0, 5); for (unsigned z = 0; z < 20; z++) wslice(g_obj[0], 1, z, 32, 32);
+    store_level(&T[1], 0, 0, 6); for (unsigned z = 0; z < 20; z++) wslice(g_obj[1], 0, z, 6, 6);
+    submit_now();
+    CHECK(lvl_is(&T[0], g_obj[0], 0, 0, 4)); CHECK(lvl_is(&T[0], g_obj[0], 1, 0, 5)); CHECK(lvl_is(&T[1], g_obj[1], 0, 0, 6));
+    // 3. the whole 1.25 MB level by TexUpload (the mark names level 0 of a 3D texture: the whole level)
+    upload(g_obj[0], 0, 0, 7); submit_now(); CHECK(lvl_is(&T[0], g_obj[0], 0, 0, 7));
+    etr_tf_stats s; etr_vkn_texfill_stats(&s); uint64_t f[8]; etr_vkn_texfill_fg_stats(f);
+    fprintf(stderr, "fill3d mode %d: gpu %llu cpu %llu (%.2f MB) parts %llu slices %llu padded %llu named %llu desw %d\n", mode, (unsigned long long)s.gpu, (unsigned long long)s.cpu,
+            s.cpu_bytes / 1048576.0, (unsigned long long)f[0], (unsigned long long)f[1], (unsigned long long)f[3], (unsigned long long)f[6], g_desw_runs);
+    if (mode) {
+        CHECK(s.cpu == 0 && f[7] == 0);
+        // 1: 2 + 6 parts (one slice each); 2: 40 + 20 + 20; 3: 32 + 8 slices in 2 parts
+        CHECK(f[0] == 2 + 6 + 40 + 20 + 20 + 2); CHECK(f[1] == 2 + 6 + 40 + 20 + 20 + 40); CHECK(f[6] == 2 + 6 + 40 + 20 + 20);
+        CHECK(s.fills[ETR_TF_WRITE] == 2 + 6 + 40 + 20 + 20);
+    } else {
+        CHECK(f[0] == 0 && f[1] == 0); CHECK(s.cpu >= 2 + 40 + 1); CHECK(s.cpu_bytes >= 43ull * 64 * 64 * 40 * 8);   // (the 1.25 MB level whole on every signal, on the CPU)
+    }
+    if (mode == 2) {   // =2: everything read back; then one corrupted de-swizzle
+        CHECK(f[4] == f[0] && f[5] == 0);
+        g_desw_corrupt = 1; wslice(g_obj[0], 0, 9, 64, 64); submit_now(); etr_vkn_texfill_fg_stats(f); CHECK(f[5] == 1);
+    }
+    etr_vkn_tex_census();
+    CHECK(mk_val_errors == 0); CHECK(mk_errors == 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+
+// ---- [3.4 29.11] DM_VK_NATIVE_FILL_BATCH: the GPU-route subresources of one signal in ONE prologue record; the "fill time (3.4)" census ----
+// The test's own load anchors (strong definitions of the weak dm_anchor_get / dm_anchor_tid of hle_eternal_ui.c): counts per kind
+// (0 launch, 1 load, 2 map) set by the test; the other runs keep them 0 (no load: no 3.2 / 3.4 line)
+static int g_an[3], g_an_tidv;
+long long dm_anchor_get(int kind, int n) {
+    if (kind < 0 || kind > 2) return -1;
+    const int c = __atomic_load_n(&g_an[kind], __ATOMIC_ACQUIRE);
+    return n <= 0 ? c : n <= c ? 1000000000ll * (long long)n + kind : -1;
+}
+int dm_anchor_tid(int kind) { (void)kind; return __atomic_load_n(&g_an_tidv, __ATOMIC_ACQUIRE); }
+static int g_bt_mode;   // DM_VK_NATIVE_FILL_BATCH 0 / 1 / 2; 3 = 1 with a 1 MB scratch (early records: "scratch full", "a single fill")
+static void flushonly_ts(const void *obj, const uint8_t *ptr, uint32_t bytes) {   // flushonly() with the engine's objects on this thread's stack
+    uint8_t eng[0x100] __attribute__((aligned(16))), rec[16] __attribute__((aligned(16))), req[0x30] __attribute__((aligned(16)));
+    memset(eng, 0, sizeof eng); memset(rec, 0, sizeof rec); memset(req, 0, sizeof req);
+    void *p = (void *)obj; memcpy(rec, &p, sizeof p); void *r = rec; memcpy(eng + 0x78, &r, sizeof r); eng[0x61] = 2;
+    memcpy(req, &ptr, sizeof ptr); memcpy(req + 0x18, &bytes, 4);
+    etr_vkn_tex_hook(ETR_TEXH_FLUSHONLY)((uint64_t)(uintptr_t)eng, (uint64_t)(uintptr_t)req, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+}
+static void *bt_worker(void *a) {   // TSan: whole-texture signals of one texture (batches on this thread) while the main thread submits
+    const int k = (int)(intptr_t)a;
+    for (int i = 0; i < 30; i++) flushonly_ts(g_obj[k], T[k].mem, (uint32_t)T[k].L.size);
+    return NULL;
+}
+static int all_is(int k, unsigned layers, unsigned levels, unsigned salt) {
+    int ok = 1;
+    for (unsigned ly = 0; ly < layers; ly++) for (unsigned l = 0; l < levels; l++) { const int o = lvl_is(&T[k], g_obj[k], l, ly, salt); if (!o) printf("  batch texture %d level %u layer %u\n", k, l, ly); ok &= o; }
+    return ok;
+}
+static void run_batch(void) {
+    char v[8]; snprintf(v, sizeof v, "%d", g_bt_mode == 3 ? 1 : g_bt_mode); setenv("DM_VK_NATIVE_FILL_BATCH", v, 1);
+    if (g_bt_mode == 3) setenv("DM_VK_NATIVE_TEXFILL_SCRATCH_MB", "1", 1);
+    setup();
+    __atomic_store_n(&g_an_tidv, (int)syscall(SYS_gettid), __ATOMIC_RELEASE); __atomic_store_n(&g_an[0], 1, __ATOMIC_RELEASE);   // LaunchLoadScreen #1: loading
+    // A: RGBA8 64x64 2D array, 3 layers x 4 levels, one TexFlushOnly over the whole storage: 12 subresources, one record
+    T[0] = mk_tex(NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGBA8, 64, 64, 3, 4, 0, 0, 300); tinit(g_obj[0], &T[0]);
+    for (unsigned ly = 0; ly < 3; ly++) for (unsigned l = 0; l < 4; l++) store_level(&T[0], l, ly, 60);
+    flushonly_ts(g_obj[0], T[0].mem, (uint32_t)T[0].L.size);
+    // B: R8 16x16, 5 levels (rows of 16, 8, 4, 2, 1 bytes: the last two with the scratch pitch rounded up to 4): one record
+    T[1] = mk_tex(NVN_TEXTURE_TARGET_2D, NVN_FORMAT_R8, 16, 16, 1, 5, 0, 0, 301); tinit(g_obj[1], &T[1]);
+    for (unsigned l = 0; l < 5; l++) store_level(&T[1], l, 0, 61);
+    flushonly_ts(g_obj[1], T[1].mem, (uint32_t)T[1].L.size);
+    // E: FlushMappedRange over the whole storage of an RGBA8 32x32 x 3 levels (the tex thread's range pass): one record
+    T[2] = mk_tex(NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA8, 32, 32, 1, 3, 0, 0, 302); tinit(g_obj[2], &T[2]);
+    for (unsigned l = 0; l < 3; l++) store_level(&T[2], l, 0, 62);
+    static pool_t pl; pl.mem = g_store; pl.size = sizeof g_store;
+    frange(&pl, (ptrdiff_t)(T[2].mem - g_store), (size_t)T[2].L.size); etr_vkn_texsig_tick();
+    if (g_bt_mode == 3) {
+        // C: RGBA8 256x256 x 6 layers (256 KB each) with a 1 MB scratch: 4 + 2 ("scratch full")
+        T[3] = mk_tex(NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGBA8, 256, 256, 6, 1, 0, 0, 303); tinit(g_obj[3], &T[3]);
+        for (unsigned ly = 0; ly < 6; ly++) store_level(&T[3], 0, ly, 63);
+        flushonly_ts(g_obj[3], T[3].mem, (uint32_t)T[3].L.size);
+        // D: RGBA8 1024x1024 x 2 layers x 2 levels: level 0 (4 MB) above the scratch = the CPU route (single), level 1 (1 MB) batched:
+        // layer 0 level 1 is recorded before layer 1 level 0 ("a single fill"), the order kept
+        T[4] = mk_tex(NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGBA8, 1024, 1024, 2, 2, 0, 0, 304); tinit(g_obj[4], &T[4]);
+        for (unsigned ly = 0; ly < 2; ly++) for (unsigned l = 0; l < 2; l++) store_level(&T[4], l, ly, 64);
+        flushonly_ts(g_obj[4], T[4].mem, (uint32_t)T[4].L.size);
+    }
+    CHECK(img_zero(g_obj[0], 0, 0));   // (nothing before the submit)
+    submit_now();
+    CHECK(all_is(0, 3, 4, 60)); CHECK(all_is(1, 1, 5, 61)); CHECK(all_is(2, 1, 3, 62));
+    if (g_bt_mode == 3) { CHECK(all_is(3, 6, 1, 63)); CHECK(all_is(4, 2, 2, 64)); }
+    uint64_t b[8]; etr_vkn_texfill_bt_stats(b);
+    const uint64_t subs = g_bt_mode == 3 ? 30 : 20;
+    etr_tf_stats s; etr_vkn_texfill_stats(&s); CHECK(s.subres == subs); CHECK(s.skip_rec == 0 && s.skip_mem == 0 && s.skip_geom == 0); CHECK(s.staging_live == 0);
+    if (!g_bt_mode) { CHECK(b[0] == 0 && b[1] == 0 && b[2] == 20); }
+    else if (g_bt_mode == 3) { CHECK(b[0] == 7 && b[1] == 28 && b[2] == 9); CHECK((b[7] & 0xffffffffu) == 1); CHECK(s.cpu == 2); }
+    else { CHECK(b[0] == 3 && b[1] == 20 && b[2] == 3); }
+    if (g_bt_mode == 2) { CHECK(b[3] == 20 && b[4] == 0); }
+    CHECK(g_desw_runs == (int)(g_bt_mode == 3 ? 28 : 20));
+    // the 3.4 census at the load anchor: everything above came while loading, before "Map loaded"
+    __atomic_store_n(&g_an[1], 1, __ATOMIC_RELEASE);
+    etr_vkn_tex_census();
+    if (g_bt_mode == 1) {   // two threads with batches while this one submits (TSan); a repeated signal fills its range only
+        T[5] = mk_tex(NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGBA8, 32, 32, 2, 2, 0, 0, 305); tinit(g_obj[5], &T[5]);
+        T[6] = mk_tex(NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGBA8, 32, 32, 2, 2, 0, 0, 306); tinit(g_obj[6], &T[6]);
+        for (int k = 5; k <= 6; k++) for (unsigned ly = 0; ly < 2; ly++) for (unsigned l = 0; l < 2; l++) store_level(&T[k], l, ly, (unsigned)(60 + k));
+        pthread_t th[2]; pthread_create(&th[0], NULL, bt_worker, (void *)(intptr_t)5); pthread_create(&th[1], NULL, bt_worker, (void *)(intptr_t)6);
+        for (int i = 0; i < 8; i++) submit_now();
+        pthread_join(th[0], NULL); pthread_join(th[1], NULL);
+        submit_now();
+        CHECK(all_is(5, 2, 2, 65)); CHECK(all_is(6, 2, 2, 66));
+        etr_vkn_texfill_bt_stats(b); CHECK(b[0] == 3 + 60 && b[1] == 20 + 240);
+        etr_vkn_texfill_stats(&s); CHECK(s.staging_live == 0);
+    }
+    if (g_bt_mode == 2) {   // a corrupted de-swizzle of one batched item -> MISMATCH (red)
+        g_desw_corrupt = 1; flushonly_ts(g_obj[1], T[1].mem, (uint32_t)T[1].L.size); submit_now();
+        etr_vkn_texfill_bt_stats(b); CHECK(b[3] == 24 && b[4] == 1);
+    }
+    etr_vkn_tex_census();
+    CHECK(mk_val_errors == 0); CHECK(mk_errors == 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
 static int child(void (*fn)(void), char *buf, size_t n) {
     int p[2]; if (pipe(p)) return -1;
     const pid_t pid = fork();
@@ -488,25 +805,63 @@ int main(void) {
     HAS("[vkn] NVN entry nvnTextureGetViewOffset: route B's alongside wrapper installed");
     HAS(RED "[vkn] texfill: subresources filled"); HAS("NEVER filled but sampled: 1: #19 fmt 0x25 8x8x1 lv 1 BL pool type");
     HAS("TexFlushOnly to the engine's upload queue 1"); HAS("GetViewOffset outside the upload functions (a level pointer handed out) 1");
-    HAS("TexFlushOnly fills: by the written range 1, whole texture 0 (pointer outside the storage 0), subresources 6");   // [2.12b]
+    HAS("TexFlushOnly fills (DM_VK_NATIVE_FLUSHRANGE=1): by the written range 1 (of them through the physical pages, pointer outside the storage: 0), whole texture 0 (not a virtual range of ours 0, written pages not mapped into the storage 0, fewer than 16 bytes 0, FLUSHRANGE=0 0), subresources 6");   // [2.12b] [3.3]
     HAS(RED "[vkn] texfill: census fallback: texture #19 (format 0x25 8x8x1");
     CHECK(run(run_stream, "run_stream", out, sizeof out) == 0);   // [2.12b]
-    HAS("NEVER filled but sampled: 2: "); HAS("#107 fmt 0x7b 20x20x1 lv 1 BL pool type -1"); HAS("#108 fmt 0x89 20x20x1 lv 1 BL pool type -1");
-    HAS(RED "[vkn] texfill: census fallback: texture #107 (format 0x7b 20x20x1, 1 levels, block-linear"); HAS("filled from its storage, 1 subresources");
+    HAS("NEVER filled but sampled: 1: #107 fmt 0x7b 20x20x1 lv 1 BL pool type -1"); CHECK(strstr(out, "#108 fmt") == NULL);   // [3.3] #108: never written (zero storage)
+    HAS("[vkn] texfill: census (never written): texture #108 (format 0x89 20x20x1"); HAS("its storage is all zero (nobody wrote it: NVN samples zero texels), filled as zero, 1 subresources");
+    HAS(RED "[vkn] texfill: census fallback: texture #107 (format 0x7b 20x20x1, 1 levels, block-linear"); HAS("filled from its storage (its bytes came by a signal we do not hook), 1 subresources");
     HAS("NEVER filled but sampled: 0"); HAS("geometry 1 (level 1)"); HAS(RED "[vkn] texfill: skipped (geometry, level): texture #106 format 0x7b 20x20x1, 1 levels");
     HAS("asked by FlushTexels for level 7 layer 0");
     HAS(RED "[vkn] texfill: TexFlushOnly of texture #106 (format 0x7b 20x20, 1 levels, pool type -1): the written pointer");
-    HAS("TexFlushOnly fills: by the written range 6, whole texture 1 (pointer outside the storage 1), subresources 23");
-    HAS("census fallback: textures 2 (subresources 2, nothing fillable 0)"); HAS("all-zero ASTC blocks -> transparent black (DM_VK_NATIVE_TEXFILL_ASTC0)");
+    HAS("TexFlushOnly fills (DM_VK_NATIVE_FLUSHRANGE=1): by the written range 6 (of them through the physical pages, pointer outside the storage: 0), whole texture 1 (not a virtual range of ours 1, written pages not mapped into the storage 0, fewer than 16 bytes 0, FLUSHRANGE=0 0), subresources 24 (of them never filled before, outside the range: 1)");
+    HAS("census fallback: textures 1 (subresources 1, nothing fillable 0), never written (zero storage, filled as zero) 1 (subresources 1)"); HAS("all-zero ASTC blocks -> transparent black (DM_VK_NATIVE_TEXFILL_ASTC0)");
     CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     CHECK(strstr(out, "image memory cap 8192 MB") != NULL);   // [2.12] =1: the whole device-local heap (the mock's 8 GB)
+    CHECK(run(run_phys1, "run_phys1", out, sizeof out) == 0);   // [3.3]
+    HAS("[vkn] texfill (3.3): DM_VK_NATIVE_FLUSHRANGE=1 (TexFlushOnly fills the written range, a physical pointer through our page map)");
+    HAS("TexFlushOnly fills (DM_VK_NATIVE_FLUSHRANGE=1): by the written range 28 (of them through the physical pages, pointer outside the storage: 28), whole texture 1 (not a virtual range of ours 0, written pages not mapped into the storage 1, fewer than 16 bytes 0, FLUSHRANGE=0 0), subresources ");   // (A, B x2, F's first + the 24 reference fixtures)
+    HAS("(of them never filled before, outside the range: 2)");   // [3.3b] B's tail
+    HAS(RED "[vkn] texfill: TexFlushOnly of texture #202 (format 0x25 32x32, 1 levels, pool type -1): the written pointer"); HAS("the whole texture filled (the written pages are not mapped into its storage)");
+    HAS("marks lost 0 (merged 122, collapsed to the whole texture 1)"); CHECK(strstr(out, "RANGE MISSED") == NULL); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+    CHECK(run(run_phys2, "run_phys2", out, sizeof out) == 0);
+    HAS("DM_VK_NATIVE_FLUSHRANGE=2 (check: the range derived and compared with the changed subresources, the whole texture filled)");
+    HAS("=2 check (against what =1 fills: the range + never-filled subresources): signals 3, subresources 13 (not filled by =1 2; never filled, outside the range, filled by =1 2), RANGE MISSED changed subresources: 1 signal(s)");
+    HAS(RED "[vkn] texfill: DM_VK_NATIVE_FLUSHRANGE=2: TexFlushOnly of texture #201 (format 0x25 64x64, 4 levels, pool type -1): the range"); HAS("missed 1 changed subresource(s) of 4 (first: level 0 layer 0");
+    CHECK(count(out, "FLUSHRANGE=2: TexFlushOnly of texture") == 1); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+    CHECK(run(run_phys0, "run_phys0", out, sizeof out) == 0);
+    HAS("TexFlushOnly fills (DM_VK_NATIVE_FLUSHRANGE=0): by the written range 0 (of them through the physical pages, pointer outside the storage: 0), whole texture 3 (not a virtual range of ours 0, written pages not mapped into the storage 0, fewer than 16 bytes 0, FLUSHRANGE=0 3), subresources 10");
+    CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     CHECK(run(run_verify, "run_verify", out, sizeof out) == 0);
     HAS("[vkn] texfill verify: read back 13, equal 12, MISMATCH 1"); HAS(RED "[vkn] texfill verify: MISMATCH texture #10 (format 0x25, 32x32x1, level 1 layer 0, GPU route)");
     CHECK(count(out, "texfill verify: MISMATCH") == 1);
     CHECK(run(run_cpu, "run_cpu", out, sizeof out) == 0); HAS("GPU de-swizzle off (DM_VK_NATIVE_TEXFILL_GPU)");
     CHECK(run(run_off, "run_off", out, sizeof out) == 0); HAS("DM_VK_NATIVE_TEXFILL=0 (off: the images stay empty, as fast26)");
     CHECK(strstr(out, "[vkn] texfill: subresources") == NULL);
+    for (g_fill3d_mode = 0; g_fill3d_mode <= 2; g_fill3d_mode++) {   // [3.2]
+        CHECK(run(run_fill3d, "run_fill3d", out, sizeof out) == 0);
+        HAS("[vkn] fill-gpu (3.2): DM_VK_NATIVE_FILL_GPU="); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+        if (g_fill3d_mode) { HAS("CPU route 0 (0.0 MB) by reason: none"); CHECK(strstr(out, "fill-gpu (3.2): CPU route: texture") == NULL); }
+        else HAS("[vkn] fill-gpu (3.2): CPU route: texture #30 format 0x29 64x64x40 (target 2, 2 levels), level 0 layer 0: 64x64x40, 1.25 MB (level above the scratch)");
+        if (g_fill3d_mode == 2) { HAS("[vkn] fill-gpu (3.2) verify: read back 91, equal 90, MISMATCH 1"); HAS(RED "[vkn] fill-gpu (3.2) verify: MISMATCH texture #30 (format 0x29, 64x64x1, level 0 layer 9, GPU route)"); }
+    }
+    for (g_bt_mode = 0; g_bt_mode <= 3; g_bt_mode++) {   // [3.4]
+        CHECK(run(run_batch, "run_batch", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+        HAS("[vkn] fill batch (3.4): DM_VK_NATIVE_FILL_BATCH=");
+        HAS("[vkn] fill time (3.4): level load #1: since the previous load anchor");
+        HAS("[printed the launch map load anchor]");
+        if (g_bt_mode == 3) {
+            HAS("30 fill calls, 30 subresources in 9 prologue records (batches 7 carrying 28 subresources; DM_VK_NATIVE_FILL_BATCH=1)");
+            HAS("loading before \"Map loaded\" 30 calls, 30 subresources"); HAS("TexFlushOnly 27 calls, 27 subresources"); HAS("scratch full 1, a single fill 1");
+        } else {
+            HAS("[vkn] fill time (3.4) by window: not loading 0 calls, 0 subresources, 0 ms; loading before \"Map loaded\" 20 calls, 20 subresources");
+            HAS("TexFlushOnly 17 calls, 17 subresources"); HAS("FlushMappedRange 3 calls, 3 subresources");
+            HAS(g_bt_mode ? "20 fill calls, 20 subresources in 3 prologue records (batches 3 carrying 20 subresources" : "20 fill calls, 20 subresources in 20 prologue records (batches 0 carrying 0 subresources; DM_VK_NATIVE_FILL_BATCH=0)");
+        }
+        if (g_bt_mode == 2) { HAS("[vkn] fill batch (3.4) verify: read back 25, equal 24, MISMATCH 1"); HAS(RED "[vkn] fill batch (3.4) verify: MISMATCH texture #301"); }
+        CHECK(strstr(out, "MISMATCH texture") == NULL || g_bt_mode == 2);
+    }
     if (g_fails) { printf("etr_vkn_texfill_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
     printf("etr_vkn_texfill_test: %d checks passed\n", g_checks);
     return 0;

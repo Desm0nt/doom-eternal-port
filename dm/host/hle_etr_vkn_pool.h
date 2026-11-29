@@ -39,6 +39,10 @@ int etr_vkn_pool_use_of_flags(uint32_t nvn_flags);
 enum { ETR_RES_OURS = 0, ETR_RES_VIRT = 1, ETR_RES_NONE = -1, ETR_RES_WRAPPED = -2, ETR_RES_VUNMAPPED = -3, ETR_RES_VSPLIT = -4, ETR_RES_VPHYS = -5 };
 enum { ETR_RES_K_OURS, ETR_RES_K_VIRT, ETR_RES_K_NONE, ETR_RES_K_WRAPPED, ETR_RES_K_VUNMAPPED, ETR_RES_K_VSPLIT, ETR_RES_K_VPHYS, ETR_RES_KINDS };
 int etr_vkn_pool_resolve_any(const void *cpu, uint64_t n, VkBuffer *buf, uint64_t *off);
+// [3.3 29.11] A CPU write named by a PHYSICAL pointer (the stream decoders behind TexFlushOnly write a virtual-pool texture's physical pages,
+// [img+0x40]) seen from the virtual storage [vcpu, vcpu+vn) it backs: 1 = *off / *len = the part of that storage which shows the written
+// bytes [pcpu, pcpu+pn) (byte exact, through our page map), 0 = none of them is mapped there, -1 = vcpu is not in a virtual range we know.
+int etr_vkn_pool_virt_written(const void *vcpu, uint64_t vn, const void *pcpu, uint64_t pn, uint64_t *off, uint64_t *len);
 int etr_vkn_pool_piece(const void *cpu, uint64_t n, VkBuffer *buf, uint64_t *off, uint64_t *len);
 int etr_vkn_pool_known(const void *cpu, uint64_t n);
 int etr_vkn_pool_describe(const void *cpu, char *buf, size_t n);

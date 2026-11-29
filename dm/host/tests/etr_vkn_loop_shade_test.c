@@ -116,6 +116,18 @@ uint64_t etr_vkn_caller_enter(uint64_t ra) { return ra; }
 void etr_vkn_caller_leave(uint64_t *prev) { (void)prev; }
 
 static int g_thr;     // the threads phase: the ring counter is shared
+// [cull4 28.11] the compute cull's door as our loop calls it (the module: etr_vkn_ncull_test.cpp): the record runs our W_DrawInd reads; the
+// safety latch's answer (1 = full lists). (Not journalled in the threads phase.)
+static int g_site_full, g_site_n; static uint64_t g_site_a[512]; static int32_t g_site_c[512];
+int etr_vkn_ncull_site(uint64_t ind0, int32_t n) {
+    if (g_thr) return 0;
+    if (g_site_n < 512) { g_site_a[g_site_n] = ind0; g_site_c[g_site_n] = n; }
+    g_site_n++;
+    return g_site_full;
+}
+// [cullperf 29.11] DM_VK_NATIVE_CULL_MIN's bar as our loop asks it (1 = every surface below it: the pre-pass fed no packet)
+static int g_small, g_small_n;
+int etr_vkn_ncull_small_run(const uint8_t *geo, int32_t n) { (void)geo; if (g_thr) return 0; g_small_n += n; return g_small; }
 static int g_extra;   // 1: one context byte more, 2: one call more, 3: a model table entry off
 // the stand-in of the game's loop on the copy: ours through the capture points (real ring slots, real table writes), no exit block
 static void run_ref(int w, uint8_t *c2, const uint8_t *arg, int32_t s, int32_t e, uint8_t *fsp, uint64_t *x27, uint64_t *x28) {
@@ -224,6 +236,41 @@ int main(int argc, char **argv) {
     }
     g_extra = 0;
     printf("verify: a byte more caught %d, a call more caught %d, a model table entry off caught %d\n", caught[1], caught[2], caught[3]);
+    // [cull4 28.11] (the phone, fast37c: "own loops + DM_VK_NATIVE_CULL=1 -> records never written") every W_DrawInd of ours tells the cull's
+    // ledger which records it reads - one call per surface run, the game's own record base + slot offset and its surfaces - and with the
+    // cull's safety latch on the same surfaces are drawn as W_Draw_B with zero slots (the loader's fwd_direct form: the full lists)
+    {
+        etr_vkn_lshd_test_set(g_img, 1, &k_tops);
+        int fx = 0, ni = 0, site_ok = 1, full_ok = 1;
+        for (int i = 0; i < NFIX; i++) {
+            const ls_fix *f = &k_fix[i];
+            int nind = 0; for (int m = 0; m < f->jn; m++) nind += k_fje[f->j0 + m].kind == 2;
+            if (f->fwd || !nind) continue;
+            fx++; ni += nind;
+            for (int full = 0; full <= 2; full++) {   // [cullperf] 2: every surface below DM_VK_NATIVE_CULL_MIN - the full lists, the ledger not asked
+                build(f); g_site_full = full == 1; g_small = full == 2; g_site_n = 0; g_small_n = 0;
+                uint8_t fsp[0x100] __attribute__((aligned(16))); frame(fsp, g_img + CTX); tj->n = 0; tj->ctx = NULL;
+                CHECK(etr_vkn_lshd_entry(g_img + CTX, g_img + ARG, (uint32_t)f->w, f->s, f->e, fsp) == 0);
+                if (full == 2 && g_small_n < nind) { FAIL("cullperf fixture %s: the bar asked %d times for %d W_DrawInd", k_wn[f->w], g_small_n, nind); full_ok = 0; }
+                if (tj->n != f->jn || g_site_n != (full == 2 ? 0 : nind)) { FAIL("cull4 fixture %s %#llx latch %d: %d calls (the game's %d), %d site calls (W_DrawInd %d)", k_wn[f->w],
+                                                               (unsigned long long)f->seed, full, tj->n, f->jn, g_site_n, nind); site_ok = 0; continue; }
+                int k = 0;
+                for (int m = 0; m < f->jn; m++) {
+                    ls_fje want = k_fje[f->j0 + m];
+                    if (want.kind == 2) {
+                        if (full < 2 && k < 512 && (g_site_a[k] != want.a[6] + want.a[7] || g_site_c[k] != (int32_t)(want.a[3] >> 32))) site_ok = 0;
+                        k++;
+                        if (full) { want.kind = 1; want.a[6] = want.a[7] = want.a[8] = 0; }   // W_Draw_B, zero slots
+                    }
+                    if (tj->e[m].kind != want.kind || memcmp(tj->e[m].a, want.a, sizeof want.a)) { if (full) full_ok = 0; else site_ok = 0; }
+                }
+            }
+        }
+        g_site_full = 0; g_site_n = 0; g_small = 0;
+        CHECK(fx > 0 && ni > fx); CHECK(site_ok); CHECK(full_ok);
+        printf("cull4: %d fixtures with %d W_DrawInd: every record run told to the cull's ledger %s; latched: all drawn as W_Draw_B with zero slots %s\n", fx, ni,
+               site_ok ? "(base + slot offset, surfaces: equal)" : "DIFFERS", full_ok ? "(journals equal to the fwd_direct form; [cullperf] below DM_VK_NATIVE_CULL_MIN too)" : "DIFFERS");
+    }
     // debug: the cvar on -> Q hands back to the game's loop (1), N does not
     etr_vkn_lshd_test_set(g_img, 1, &k_tops);
     int dq = 0, dn = 0;

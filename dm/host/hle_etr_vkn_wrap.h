@@ -42,7 +42,8 @@ void etr_vkn_wrap_census(void);                                                 
 int etr_vkn_wrap_mode(void);                                                    // 0 / 1 / 2 (after install)
 
 // counters (sums over threads): [k] calls of wrapper k (ETR_WR_*), then:
-enum { ETR_WRC_DRAWS = ETR_WR_N, ETR_WRC_FUSED, ETR_WRC_TABLE, ETR_WRC_NP0, ETR_WRC_CMP, ETR_WRC_JBAD, ETR_WRC_CBAD, ETR_WRC_GBAD, ETR_WRC_N };
+enum { ETR_WRC_DRAWS = ETR_WR_N, ETR_WRC_FUSED, ETR_WRC_TABLE, ETR_WRC_NP0, ETR_WRC_CMP, ETR_WRC_JBAD, ETR_WRC_CBAD, ETR_WRC_GBAD,
+       ETR_WRC_DDRAW, ETR_WRC_DUBOS, ETR_WRC_DDCMP, ETR_WRC_DDBAD, ETR_WRC_N };   // [dl 28.11] DIRECTDRAW: draws / BindUniformBuffers written directly; =2 compared / apart
 void etr_vkn_wrap_stats(uint64_t out[ETR_WRC_N]);
 
 // host tests (not aarch64 ELF: nothing is patched; the test calls the hooks and sets what the device takes from the image)
