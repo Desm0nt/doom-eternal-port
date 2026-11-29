@@ -215,7 +215,7 @@ int vkn_pso_fill_ci(const vkn_pso_key *k, const vkn_pso_src *src, int non_solid,
     o->rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
     o->rs.polygonMode = n.poly_mode == 1 ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
     if (o->rs.polygonMode == VK_POLYGON_MODE_LINE && !non_solid) { o->rs.polygonMode = VK_POLYGON_MODE_FILL; o->fixups |= VKN_PSO_FIX_LINE_AS_FILL; }
-    o->rs.cullMode = vkn_pso_vk_cull(n.cull); o->rs.frontFace = vkn_pso_vk_front(n.front, src->lower_left);
+    o->rs.cullMode = k->ceil & VKN_PSO_CEIL_CULL ? VK_CULL_MODE_FRONT_AND_BACK : vkn_pso_vk_cull(n.cull); o->rs.frontFace = vkn_pso_vk_front(n.front, src->lower_left);   // [5.1] ceil: DM_VK_NATIVE_CEIL
     o->rs.depthBiasEnable = n.poly_offset ? VK_TRUE : VK_FALSE; o->rs.lineWidth = 1.0f;
     o->ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO; o->ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
     // depth / stencil

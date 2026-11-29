@@ -837,10 +837,12 @@ void etr_vkn_vis_census(void) {
         vkn_vis_cst q; memset(&q, 0, sizeof q); const int have = !vkn_vis_c_gpu(&q);
         LOG("%s[vkn] vis fold [2.2] (DM_VK_NATIVE_VIS_FOLD=%d): recordings armed %llu (dispatches %llu, regions grown %llu, disarmed after a quiet stretch %llu, made failed %llu); "
             "draws asked %llu: drawn from a record %llu (indirect, copied from the engine's record %llu; no device address %llu), no record %llu (not armed %llu, full %llu); "
-            "merged runs %llu (records %llu with a condition, runs without a record %llu), single draws of a run %llu; GPU: visible %u, HIDDEN (instanceCount 0) %u, copies %u%s",
+            "merged runs %llu (records %llu with a condition, runs without a record %llu), single draws of a run %llu; GPU: visible %u, HIDDEN (instanceCount 0) %u, copies %u; "
+            "[5.1] indices visible %llu, hidden %llu (hidden %.1f %% of the indices)%s",
             have && (q.mismatch || q.stale) ? RED : "", g_fold, V(C_F_ARMED), (unsigned long long)s.c_disp, (unsigned long long)s.c_grown, (unsigned long long)s.c_disarm,
             (unsigned long long)s.c_made_fail, V(C_F_ASK), V(C_F_ONE), V(C_F_IND), V(C_F_NOSRC), V(C_F_NOREC), (unsigned long long)s.c_noarm, (unsigned long long)s.c_full,
-            V(C_F_RUN), V(C_F_RUNREC), V(C_F_RUNNO), V(C_F_BACK), q.vis, q.hidden, q.copied, "");
+            V(C_F_RUN), V(C_F_RUNREC), V(C_F_RUNNO), V(C_F_BACK), q.vis, q.hidden, q.copied, (unsigned long long)q.vis_idx, (unsigned long long)q.hid_idx,
+            q.vis_idx + q.hid_idx ? 100.0 * (double)q.hid_idx / (double)(q.vis_idx + q.hid_idx) : 0.0, "");
         if (g_fold == 2)
             LOG("%s[vkn] vis fold [2.2] verify (the condition stayed; each recording's end): checks %llu, entries checked %u, MISMATCH (pred changed after the apply) %u, "
                 "STALE (a source written after its copy) %u", have && (q.mismatch || q.stale) ? RED : "", (unsigned long long)s.c_checks, q.checked, q.mismatch, q.stale);

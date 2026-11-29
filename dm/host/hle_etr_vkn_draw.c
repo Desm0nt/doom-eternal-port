@@ -117,6 +117,7 @@
 #include "hle_etr_vkn_stack.h"   // [2.13] etr_vkn_caller (the first red line of a drop names the game's call site)
 #include "hle_etr_vkn_sort.h"    // [3.6 / 3.8 26.11] the sort of order-free draws, the pass census
 #include "hle_etr_vkn_light1.h"  // [4.4 29.11] the light and the fog application in one pass
+#include "hle_etr_vkn_ceil.h"    // [5.1 29.11] DM_VK_NATIVE_CEIL: the ceilings of the pre-pass and OPAQUE (diagnostics)
 #include "hle_etr_vkn_pc16.h"    // [3.7] the 16 bytes per draw as push constants (the SPIR-V rewrite)
 #include "hle_etr_vkn_tricull.h" // [3.15 26.11] the pre-pass without the culling geometry stage
 #include "hle_etr_vkn_gsdead.h"  // [2.5 28.11] the culling GS's compacted index buffer not kept when nobody uses it
@@ -1756,6 +1757,17 @@ static void vb_pkt(dctx *c, const etr_vkn_pkt *p, int single, int64_t kmin, int6
 // pipeline bind; bit 1: an index bind.
 int etr_vkn_draw_emit(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int first, int first_index);
 void etr_vkn_draw_emit_end(int ctx);
+// [5.1 29.11] DM_VK_NATIVE_CEIL's "instanceCount 0" (hle_etr_vkn_ceil.h): n draws recorded as one vkCmdDrawIndexedIndirect of n records of the
+// context's ring {count, 0, 0, 0, 0} - the shape of a hidden "в" draw. 1 = recorded (the caller draws nothing else); 0 = no room (counted).
+static int ceil_zero(dctx *c, VkCommandBuffer cb, uint32_t n, uint32_t count) {
+    VkBuffer b; uint64_t o; uint8_t *p;
+    if (!n || ring_alloc(c, 20ull * n, 16, &b, &o, &p)) { etr_vkn_ceil_note(ETR_CEIL_N_ZERO_NOROOM, 1); return 0; }
+    uint32_t *w = (uint32_t *)(void *)p;
+    for (uint32_t k = 0; k < n; k++) { w[5 * k] = count; w[5 * k + 1] = 0; w[5 * k + 2] = 0; w[5 * k + 3] = 0; w[5 * k + 4] = 0; }
+    vkCmdDrawIndexedIndirect(cb, b, o, n, 20);
+    etr_vkn_ceil_note(ETR_CEIL_N_ZERO, n);
+    return 1;
+}
 static __thread etr_vkn_dynv t_emit_dv; static __thread VkCommandBuffer t_emit_cb;
 static int emit_core(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int first, int first_index, VkBuffer rb, VkDeviceSize ro, uint32_t *rw);
 int etr_vkn_draw_emit(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int first, int first_index) { return emit_core(ctx, cb, p, first, first_index, VK_NULL_HANDLE, 0, NULL); }
@@ -1789,8 +1801,9 @@ static int emit_core(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int firs
         vkCmdBindIndexBuffer(cb, p->ib, io, (VkIndexType)p->itype); c->ibb = p->ib; c->ibo = io; c->ibt = (int)p->itype; out |= 2;
         KA(c, c_ib_bind, 1);
     }
-    if (rb) {   // [2.2 27.11] from a record of the visibility counter: the command this draw would be ([1.4] its vertexOffset)
-        if (rw) { rw[0] = p->count; rw[1] = 1; rw[2] = first_index ? (uint32_t)(p->ibo / sz) : 0; rw[3] = (uint32_t)vp.v; rw[4] = 0; }
+    if (rb && rw) { rw[0] = p->count; rw[1] = 1; rw[2] = first_index ? (uint32_t)(p->ibo / sz) : 0; rw[3] = (uint32_t)vp.v; rw[4] = 0; }   // [2.2 27.11] the command this draw would be
+    if (etr_vkn_ceil_zero(ctx) && ceil_zero(c, cb, 1, p->indirect ? 0 : p->count)) { if (rb) KA(c, c_draw_fold, 1); }   // [5.1] DM_VK_NATIVE_CEIL
+    else if (rb) {   // [2.2 27.11] from a record of the visibility counter ([1.4] its vertexOffset)
         vkCmdDrawIndexedIndirect(cb, rb, ro, 1, 20); KA(c, c_draw_fold, 1);
     } else if (p->indirect) vkCmdDrawIndexedIndirect(cb, p->ab, p->abo, 1, 20);
     else vkCmdDrawIndexed(cb, p->count, 1, first_index ? (uint32_t)(p->ibo / sz) : 0, vp.v, 0);
@@ -1867,7 +1880,8 @@ static int emit_run(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr
         vkCmdBindIndexBuffer(cb, p->ib, 0, (VkIndexType)p->itype); c->ibb = p->ib; c->ibo = 0; c->ibt = (int)p->itype;
         KA(c, c_ib_bind, 1);
     }
-    vkCmdDrawIndexedIndirect(cb, cbuf, coff, n, 20);
+    if (etr_vkn_ceil_key(ctx, 0, 1) & VKN_PSO_CEIL_FS) etr_vkn_ceil_note(ETR_CEIL_N_RUN, 1);   // [5.1] (a run keeps its merged fragment module)
+    if (!(etr_vkn_ceil_zero(ctx) && ceil_zero(c, cb, n, 0))) vkCmdDrawIndexedIndirect(cb, cbuf, coff, n, 20);   // [5.1] DM_VK_NATIVE_CEIL
     KA(c, c_mrg_cmds, 1); KA(c, c_mrg_draws, n);
     return 0;
 }
@@ -2745,6 +2759,19 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     if (g->gs_mod || g->mod[3]) etr_vkn_tricull_note_draw(g->gs_mod && !gsback, ind ? 0 : (uint32_t)count, ind != 0);
     VkShaderModule wmod[5];
     if (wv) { memcpy(wmod, bnd.mod, sizeof wmod); wmod[4] = w.fs; bnd.layout = wpl; bnd.mod = wmod; bnd.variant = (uint8_t)((w.variant ? w.variant : 1) | (gsback ? ETR_TC_VARIANT_GS : 0)); }   // [3.5 26.11] 1 + the writer's kind
+    // [5.1 29.11] DM_VK_NATIVE_CEIL (hle_etr_vkn_ceil.h): the ceiling bits of this draw's pipeline (cull both; the constant fragment module in place
+    // of the program's own - not for a writer variant, whose fragment stage is the flag)
+    VkShaderModule cmod[5];
+    if (etr_vkn_ceil_mask()) {
+        bnd.ceil = etr_vkn_ceil_key(i, g->skey[4], g->mod[4] != VK_NULL_HANDLE && !wv);
+        if (bnd.ceil & VKN_PSO_CEIL_FS) {
+            uint32_t nrt; memcpy(&nrt, ctx + 0x140, 4);
+            const VkShaderModule stub = etr_vkn_ceil_fs(nrt > 8 ? 8 : nrt);
+            if (stub) { memcpy(cmod, bnd.mod, sizeof cmod); cmod[4] = stub; bnd.mod = cmod; etr_vkn_ceil_note(ETR_CEIL_N_FS, 1); }
+            else bnd.ceil = (uint8_t)(bnd.ceil & ~VKN_PSO_CEIL_FS);
+        }
+        if (bnd.ceil & VKN_PSO_CEIL_CULL) etr_vkn_ceil_note(ETR_CEIL_N_CULL, 1);
+    }
     // [3.8 26.11] an order-free draw (hle_etr_vkn_sort.h) with nothing for the visibility layer to record goes into the context's list,
     // with everything it binds by value - [3.7] its 32 bytes of push constants too (read now: a later update must not reach it), pushed by
     // etr_vkn_draw_emit with the layout the draw path would push them with (the writer's for a variant: the same range, layouts compatible).
@@ -2886,7 +2913,8 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     if (folded && fm == 1) etr_vkn_vis_draw_fold_taken(r);
     else if (etr_vkn_vis_draw_begin(r)) { atomic_fetch_add_explicit(&c_drop[DR_VIS], 1, RLX); return; }
     vkn_mprof_mark((uint32_t)i, VKN_MP_D_VIS);
-    if (folded) { vkCmdDrawIndexedIndirect(cb, frb, fro, 1, 20); KA(c, c_draw_fold, 1); if (ind) KA(c, c_draw_ind, 1); }   // [2.2 27.11]
+    if (etr_vkn_ceil_zero(i) && ceil_zero(c, cb, 1, ind ? 0 : (uint32_t)count)) { if (folded) KA(c, c_draw_fold, 1); if (ind) KA(c, c_draw_ind, 1); }   // [5.1] DM_VK_NATIVE_CEIL
+    else if (folded) { vkCmdDrawIndexedIndirect(cb, frb, fro, 1, 20); KA(c, c_draw_fold, 1); if (ind) KA(c, c_draw_ind, 1); }   // [2.2 27.11]
     else if (ind) { vkCmdDrawIndexedIndirect(cb, abuf, aoff, 1, 20); KA(c, c_draw_ind, 1); }
     else vkCmdDrawIndexed(cb, (uint32_t)count, 1, 0, vpl.v, 0);   // [1.4 27.11] vertexOffset: 0 unless folded
     if (etr_vkn_fault_draw) etr_vkn_fault_draw(i, c->rid, g->skey[4] ? g->skey[4] : g->skey[0], ind != 0, (uint32_t)count);   // [С4/1 fast28] the crumbs of a fault report
@@ -3168,6 +3196,7 @@ void etr_vkn_draw_census(void) {
     etr_vkn_tricull_census();   // [3.15 26.11]
     etr_vkn_ncull_census();     // [3.15б 27.11]
     etr_vkn_prebig_census();    // [2.6 count 27.11] (DM_VK_NATIVE_PREBIG_COUNT=1 only)
+    etr_vkn_ceil_census();      // [5.1 29.11] (DM_VK_NATIVE_CEIL != 0 only)
     if (!g_on) return;
     kfold();   // [3.14]
     static uint64_t last_d, last_k, last_drop;
@@ -3297,6 +3326,7 @@ void etr_vkn_draw_install(const void *main_base, uint64_t main_size) {
     g_uboword = env_int("DM_VK_NATIVE_UBOWORD", 1) != 0;   // [fast32]
     etr_vkn_prebig_install(); g_pb = etr_vkn_prebig_on();   // [2.6 count 27.11] DM_VK_NATIVE_PREBIG_COUNT (off by default)
     etr_vkn_vb1_install();   // [1.4 27.11] DM_VK_NATIVE_VB1
+    etr_vkn_ceil_install();  // [5.1 29.11] DM_VK_NATIVE_CEIL (0 = off)
     { const char *e = getenv("DM_VK_NATIVE_DRAWDUMP"); const char *lst = e && *e ? e : "efbce3f544bfe505,075e875d58d544ba";   // [fast32] (the ghost's two programs; 0 = off)
       g_dd_n = 0;
       if (strcmp(lst, "0")) for (const char *q = lst; *q && g_dd_n < DD_KEYS;) { char *end; const unsigned long long v = strtoull(q, &end, 16); if (end == q) break; g_dd_key[g_dd_n++] = v; q = *end ? end + 1 : end; }

@@ -666,7 +666,7 @@ void vkn_vis_c_model(uint32_t *w, const uint32_t *pred, int mode, int step, cons
         const uint32_t *sw = a && src ? src(a) : NULL;
         if (step == 1) {
             if (sw) { memcpy(b, sw, 20); st->copied++; }
-            if (cw) { if (mode == VKN_VIS_C_ON) { if (!pr) b[1] = 0; } else *sh = pr; if (pr) st->vis++; else st->hidden++; }
+            if (cw) { const uint32_t ix = b[0]; if (mode == VKN_VIS_C_ON) { if (!pr) b[1] = 0; } else *sh = pr; if (pr) { st->vis++; st->vis_idx += ix; } else { st->hidden++; st->hid_idx += ix; } }   // [5.1] + indices
         } else if (step == 3) {
             st->checked++;
             if (cw && *sh != pr) st->mismatch++;
@@ -678,6 +678,7 @@ int vkn_vis_c_gpu(vkn_vis_cst *o) {
     if (!o || !g.c_ok || !g.cst.cpu) return -1;
     const volatile uint32_t *s = g.cst.cpu;
     o->vis = s[0]; o->hidden = s[1]; o->checked = s[2]; o->mismatch = s[3]; o->stale = s[4]; o->copied = s[5];
+    o->vis_idx = (uint64_t)s[6] | (uint64_t)s[7] << 32; o->hid_idx = (uint64_t)s[8] | (uint64_t)s[9] << 32;   // [5.1 29.11] (lo, hi: the shader carries)
     return 0;
 }
 uint32_t *vkn_vis_test_cbuf(const vkn_vis_rec *v, uint32_t slot, uint32_t *cap) {

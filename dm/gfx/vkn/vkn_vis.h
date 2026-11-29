@@ -165,7 +165,7 @@ void vkn_vis_c_cond(vkn_vis_rec *v, uint32_t rec, uint32_t cw, uint64_t src);
 uint64_t vkn_vis_c_addr(VkBuffer b);   // the device address of a buffer made with SHADER_DEVICE_ADDRESS (0 = none / no bda)
 // The apply in C (the shader's rule; host tests play the GPU with it). words = the region (vkn_vis_test_cbuf), pred = the predicates,
 // src(addr) = the source's 5 words (NULL: sources not followed), step 1 = the apply, 3 = the verify check; st += the counters.
-typedef struct vkn_vis_cst { uint32_t vis, hidden, checked, mismatch, stale, copied; } vkn_vis_cst;
+typedef struct vkn_vis_cst { uint32_t vis, hidden, checked, mismatch, stale, copied; uint64_t vis_idx, hid_idx; } vkn_vis_cst;   // [5.1] + the index counts (record word 0)
 void vkn_vis_c_model(uint32_t *words, const uint32_t *pred, int mode, int step, const uint32_t *(*src)(uint64_t addr), vkn_vis_cst *st);
 int vkn_vis_c_gpu(vkn_vis_cst *out);   // the GPU's counters since start (host-visible; 0 = read)
 // host tests: the CPU words of the region of (rec, ring slot) and its capacity (records); NULL = none made.

@@ -758,6 +758,7 @@ static void test_fold_pure(void) {
         vkn_vis_cst st; memset(&st, 0, sizeof st);
         vkn_vis_c_model(w, pred, m, 1, fsrc, &st);
         CHECK_EQ(st.vis, 3); CHECK_EQ(st.hidden, 3); CHECK_EQ(st.copied, 1);
+        CHECK_EQ(st.vis_idx, 11 + 13 + 16); CHECK_EQ(st.hid_idx, 12 + 14 + 100);   // [5.1 29.11] the index counts (the copy's word 0 for entry 5)
         CHECK_EQ(rc[5 * 5], 100); CHECK_EQ(rc[5 * 5 + 2], 102); CHECK_EQ(rc[5 * 5 + 4], 104);   // the copy
         static const uint32_t want1[7] = {1, 1, 0, 1, 0, 0, 1};
         for (int i = 0; i < 7; i++) {
@@ -794,6 +795,7 @@ static void f_gpu7(void) {   // the apply (and the verify check) of region (7, 0
     vkn_vis_c_model(w, pred, g_fmode, 1, NULL, &st);
     if (g_fmode == 2) vkn_vis_c_model(w, pred, g_fmode, 3, NULL, &st);
     cs[0] += st.vis; cs[1] += st.hidden; cs[2] += st.checked; cs[3] += st.mismatch; cs[4] += st.stale; cs[5] += st.copied;
+    { uint64_t v = ((uint64_t)cs[7] << 32 | cs[6]) + st.vis_idx, h = ((uint64_t)cs[9] << 32 | cs[8]) + st.hid_idx; cs[6] = (uint32_t)v; cs[7] = (uint32_t)(v >> 32); cs[8] = (uint32_t)h; cs[9] = (uint32_t)(h >> 32); }   // [5.1]
 }
 // one engine frame's pre-pass (context 5, brackets of slots 0..3 with samples 1, 0, 2, 0 - the writer and the fold played)
 static const uint32_t k_fsamp[4] = {1, 0, 2, 0};
@@ -837,6 +839,7 @@ static void test_fold(int cond_ext, int mode) {
     }
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
     vkn_vis_cst q; CHECK_EQ(vkn_vis_c_gpu(&q), 0); CHECK_EQ(q.vis, 4); CHECK_EQ(q.hidden, 4); CHECK_EQ(q.mismatch, 0);
+    CHECK_EQ(q.vis_idx, 12); CHECK_EQ(q.hid_idx, 12);   // [5.1 29.11] 3 indices a record
     if (mode == 2) CHECK_EQ(q.checked, 8);
     CHECK(etr_vkn_vis_stat("f_norec") >= 4);   // frame 0's four takes (not armed)
     etr_vkn_vis_census();
