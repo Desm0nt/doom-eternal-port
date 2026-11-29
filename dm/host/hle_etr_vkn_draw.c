@@ -118,6 +118,7 @@
 #include "hle_etr_vkn_sort.h"    // [3.6 / 3.8 26.11] the sort of order-free draws, the pass census
 #include "hle_etr_vkn_light1.h"  // [4.4 29.11] the light and the fog application in one pass
 #include "hle_etr_vkn_ceil.h"    // [5.1 29.11] DM_VK_NATIVE_CEIL: the ceilings of the pre-pass and OPAQUE (diagnostics)
+#include "hle_etr_vkn_fsout.h"   // [5.3 30.11] DM_VK_NATIVE_FSOUT: draws writing colour targets the pass lacks (r_deferred on a loaded level)
 #include "hle_etr_vkn_pc16.h"    // [3.7] the 16 bytes per draw as push constants (the SPIR-V rewrite)
 #include "hle_etr_vkn_tricull.h" // [3.15 26.11] the pre-pass without the culling geometry stage
 #include "hle_etr_vkn_gsdead.h"  // [2.5 28.11] the culling GS's compacted index buffer not kept when nobody uses it
@@ -410,6 +411,7 @@ typedef struct gprog {
     etr_vkn_mprog mrg;                                               // [3.6б 27.11] its merge facts (hle_etr_vkn_merge.h; ok 0 = never merged)
     VkPipelineLayout pl_c;                                           // [3.6б-2] mrg.cond_word >= 0: the merged pipelines' layout (pl + the predicate set)
     uint8_t post;                                                    // [4.3 28.11] a candidate of hle_etr_vkn_post.c (its one-draw full-target passes may go as a dispatch)
+    uint32_t fs_outs;                                                // [5.3 30.11] the fragment module's colour output locations (etr_vkn_fsout_mask)
     uint8_t vb_vid, vb_out;                                          // [1.4 27.11] a later stage can see its VertexIndex / BaseVertex (or unknown): never folded;
                                                                      //  vb_out: the VS puts it into outputs only (the culling GS back: not folded)
 } gprog;
@@ -781,6 +783,7 @@ static int gbuild(gprog *g) {
             if (k && o) { free(words[st]); words[st] = o; nw[st] = k; g->applied |= a; if (!t_regen) atomic_fetch_add_explicit(&c_spv_rw, 1, RLX); }
         }
         pc16_stage(g, st, &words[st], &nw[st]);   // [3.7] block 8 -> push constants (after the chain: its final form)
+        if (st == 4 && etr_vkn_fsout_on()) g->fs_outs = etr_vkn_fsout_mask(words[4], nw[4]);   // [5.3 30.11] DM_VK_NATIVE_FSOUT
         g->mod[st] = vkn_module_create(words[st], nw[st]); g->spv_words += (uint32_t)nw[st];   // [3.3]
         if (!g->mod[st]) { rc = gfail(g, GW_MODULE); break; }
     }
@@ -2739,6 +2742,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     }
     if (g_dd_n) { const int dj = dd_slot(g); if (dj >= 0 && dd_take(dj)) draw_dump(c, r, i, g, st, pi, count, ib, ind, (int)isz); }   // [fast32] DM_VK_NATIVE_DRAWDUMP
     if (etr_vkn_rtdump_on && etr_vkn_rtdump_on() && etr_vkn_rtdump_draw_want(r)) rt_line(c, r, i, g, st, count, ind);   // [ghost 27.11] DM_VK_NATIVE_DRAWDUMP_RT
+    if (g->mod[4] && g->fs_outs) { uint32_t fnrt; memcpy(&fnrt, ctx + 0x140, 4); etr_vkn_fsout_note(i, g->skey[4], g->fs_outs, fnrt); }   // [5.3 30.11] DM_VK_NATIVE_FSOUT
     // "в" (package 2.6, plan 4.5): a counted pre-pass draw writes its bracket's flag through the variant pipeline (the header)
     const uint32_t si = g->heaps ? 2 : 0;
     etr_vkn_vis_writer w; VkPipelineLayout wpl = VK_NULL_HANDLE; int wv = 0;
@@ -3197,6 +3201,7 @@ void etr_vkn_draw_census(void) {
     etr_vkn_ncull_census();     // [3.15б 27.11]
     etr_vkn_prebig_census();    // [2.6 count 27.11] (DM_VK_NATIVE_PREBIG_COUNT=1 only)
     etr_vkn_ceil_census();      // [5.1 29.11] (DM_VK_NATIVE_CEIL != 0 only)
+    etr_vkn_fsout_census();     // [5.3 30.11] (only when some draw was counted)
     if (!g_on) return;
     kfold();   // [3.14]
     static uint64_t last_d, last_k, last_drop;
@@ -3327,6 +3332,7 @@ void etr_vkn_draw_install(const void *main_base, uint64_t main_size) {
     etr_vkn_prebig_install(); g_pb = etr_vkn_prebig_on();   // [2.6 count 27.11] DM_VK_NATIVE_PREBIG_COUNT (off by default)
     etr_vkn_vb1_install();   // [1.4 27.11] DM_VK_NATIVE_VB1
     etr_vkn_ceil_install();  // [5.1 29.11] DM_VK_NATIVE_CEIL (0 = off)
+    etr_vkn_fsout_install(); // [5.3 30.11] DM_VK_NATIVE_FSOUT (1 = count)
     { const char *e = getenv("DM_VK_NATIVE_DRAWDUMP"); const char *lst = e && *e ? e : "efbce3f544bfe505,075e875d58d544ba";   // [fast32] (the ghost's two programs; 0 = off)
       g_dd_n = 0;
       if (strcmp(lst, "0")) for (const char *q = lst; *q && g_dd_n < DD_KEYS;) { char *end; const unsigned long long v = strtoull(q, &end, 16); if (end == q) break; g_dd_key[g_dd_n++] = v; q = *end ? end + 1 : end; }
