@@ -124,6 +124,10 @@ int etr_vkn_pass_install(void) {
       LOG("[vkn] passes [ghost5 28.11]: DM_VK_NATIVE_FBDEPTH=%d (%s)", vkn_rp_fbdepth(), !vkn_rp_fbdepth() ? "off: a draw reading the depth of its own pass that the pass has not written reads it in place (fast38)"
           : vkn_rp_fbbreak() ? "a draw reading the depth of its own pass in place ends the pass first when the pass holds another draw; it reopens with LOAD"
                              : "set, but FBBREAK=0: no effect"); }
+    { const char *de = getenv("DM_VK_NATIVE_DEPTH_GENERAL"); vkn_rp_depth_general_set(de && *de ? atoi(de) != 0 : 1);   // [ghostfix]
+      LOG("[vkn] passes [ghostfix]: DM_VK_NATIVE_DEPTH_GENERAL=%d (%s)", vkn_rp_depth_general(),
+          vkn_rp_depth_general() ? "depth images rest in GENERAL, depth subpass layout GENERAL, dep[0] includes FRAGMENT_SHADER/SHADER_READ"
+                                 : "off: legacy SHADER_READ_ONLY / DEPTH_STENCIL_ATTACHMENT_OPTIMAL"); }
     int bad = etr_vkn_native("nvnCommandBufferSetRenderTargets", (void *)n_setrt) | etr_vkn_native("nvnCommandBufferClearColor", (void *)n_clearc) |
               etr_vkn_native("nvnCommandBufferClearDepthStencil", (void *)n_cleards);
     g_on = 1;

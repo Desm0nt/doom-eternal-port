@@ -94,7 +94,7 @@ typedef struct mk_obj {
     void *cpu;                                 // memory: host backing (host-visible types); buffer: the bound memory's backing
     uint64_t bound;                            // buffer / image: memory handle bound
     int mapped;
-    VkImageCreateInfo ici; VkImageViewCreateInfo vci; VkSamplerCreateInfo sci;
+    VkImageCreateInfo ici; VkImageViewCreateInfo vci; VkSamplerCreateInfo sci; VkSamplerReductionMode sred;
     uint32_t nb; VkDescriptorSetLayoutBinding b[64];              // set layout
     uint32_t nset; VkDescriptorSetLayout set0, setl[4];           // pipeline layout ([ETERNAL 2.3] setl: sets 0..3)
     mk_rp rp;
@@ -463,7 +463,10 @@ VkResult vkCreateImageView(VkDevice d, const VkImageViewCreateInfo *ci, const Vk
 void vkDestroyImageView(VkDevice d, VkImageView v, const VkAllocationCallbacks *a) { (void)a; mk_dev_check(d, "vkDestroyImageView"); mk_del((uint64_t)(uintptr_t)v, MK_VIEW); }
 VkResult vkCreateSampler(VkDevice d, const VkSamplerCreateInfo *ci, const VkAllocationCallbacks *a, VkSampler *out) {
     (void)a; mk_dev_check(d, "vkCreateSampler");
-    pthread_mutex_lock(&mk_mu); mk_obj *o; const uint64_t h = mk_new(MK_SAMPLER, &o); o->sci = *ci; o->sci.pNext = NULL; pthread_mutex_unlock(&mk_mu);
+    VkSamplerReductionMode red = VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
+    for (const VkBaseInStructure *p = (const VkBaseInStructure *)ci->pNext; p; p = p->pNext)
+        if (p->sType == VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO) { red = ((const VkSamplerReductionModeCreateInfo *)p)->reductionMode; break; }
+    pthread_mutex_lock(&mk_mu); mk_obj *o; const uint64_t h = mk_new(MK_SAMPLER, &o); o->sci = *ci; o->sci.pNext = NULL; o->sred = red; pthread_mutex_unlock(&mk_mu);
     *out = (VkSampler)(uintptr_t)h; return VK_SUCCESS;
 }
 void vkDestroySampler(VkDevice d, VkSampler s, const VkAllocationCallbacks *a) { (void)a; mk_dev_check(d, "vkDestroySampler"); mk_del((uint64_t)(uintptr_t)s, MK_SAMPLER); }

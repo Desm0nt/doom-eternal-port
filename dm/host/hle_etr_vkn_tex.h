@@ -16,6 +16,12 @@ void etr_vkn_tex_census(void);   // every 10 s (a line when something changed)
 // hle_etr_vkn_create.c
 void etr_vkn_create_install(uint8_t *main_base, uint64_t main_size, uint64_t text_end);
 void etr_vkn_create_census(void);
+void etr_vkn_create_cmp_by_use_set(int on);
+int etr_vkn_create_cmp_by_use(void);
+void etr_vkn_create_samp_fix_set(int on);
+int etr_vkn_create_samp_fix(void);
+uint64_t etr_vkn_samp_cmp_stripped(void);   // [ghostfix] ids: compare sampler in a plain sample (compare off)
+uint64_t etr_vkn_samp_cmp_forced(void);     // [ghostfix] ids: plain sampler in a Dref sample (compare forced on)
 
 // Shared by the two files: the guest return address of the NVN call being served (main offset; 0 = unknown), the engine function
 // frame of this thread (hook index + 1, 0 = none) and its caller.

@@ -238,20 +238,28 @@ void vkn_heap_collect(int force) {
 }
 
 // ---------------------------------------------------------------- samplers
-typedef struct { VkSamplerCreateInfo k; VkSampler s; } samp_ent;
+typedef struct { VkSamplerCreateInfo k; VkSamplerReductionMode red; VkSampler s; } samp_ent;
 static samp_ent *g_samp; static uint32_t g_nsamp, g_capsamp, g_maxsamp; static pthread_mutex_t g_samp_mu = PTHREAD_MUTEX_INITIALIZER;
 static VkSampler g_samp_default;
-static void samp_key(const VkSamplerCreateInfo *ci, VkSamplerCreateInfo *k) { *k = *ci; k->pNext = NULL; k->sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO; }
+static void samp_key(const VkSamplerCreateInfo *ci, VkSamplerCreateInfo *k, VkSamplerReductionMode *red) {
+    *k = *ci; k->pNext = NULL; k->sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    *red = VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
+    for (const VkBaseInStructure *p = (const VkBaseInStructure *)ci->pNext; p; p = p->pNext)
+        if (p->sType == VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO) { *red = ((const VkSamplerReductionModeCreateInfo *)p)->reductionMode; break; }
+}
 VkSampler vkn_sampler_get(const VkSamplerCreateInfo *ci) {
     if (!g_init || !ci) return VK_NULL_HANDLE;
     atomic_fetch_add(&a_samp_gets, 1);
-    VkSamplerCreateInfo k; samp_key(ci, &k);
+    VkSamplerCreateInfo k; VkSamplerReductionMode red; samp_key(ci, &k, &red);
     pthread_mutex_lock(&g_samp_mu);
-    for (uint32_t i = 0; i < g_nsamp; i++) if (!memcmp(&g_samp[i].k, &k, sizeof k)) { const VkSampler s = g_samp[i].s; pthread_mutex_unlock(&g_samp_mu); return s; }
+    for (uint32_t i = 0; i < g_nsamp; i++) if (!memcmp(&g_samp[i].k, &k, sizeof k) && g_samp[i].red == red) { const VkSampler s = g_samp[i].s; pthread_mutex_unlock(&g_samp_mu); return s; }
+    VkSamplerCreateInfo cc = k;
+    VkSamplerReductionModeCreateInfo rci = {.sType = VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO, .pNext = NULL, .reductionMode = red};
+    if (red != VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE) cc.pNext = &rci;
     VkSampler s = VK_NULL_HANDLE;
-    if (g_nsamp >= g_maxsamp || vkCreateSampler(dev(), &k, NULL, &s) != VK_SUCCESS) { pthread_mutex_unlock(&g_samp_mu); atomic_fetch_add(&a_samp_ref, 1); return VK_NULL_HANDLE; }
+    if (g_nsamp >= g_maxsamp || vkCreateSampler(dev(), &cc, NULL, &s) != VK_SUCCESS) { pthread_mutex_unlock(&g_samp_mu); atomic_fetch_add(&a_samp_ref, 1); return VK_NULL_HANDLE; }
     if (g_nsamp == g_capsamp) { samp_ent *n = realloc(g_samp, sizeof *n * (g_capsamp * 2 + 16)); if (!n) { vkDestroySampler(dev(), s, NULL); pthread_mutex_unlock(&g_samp_mu); return VK_NULL_HANDLE; } g_samp = n; g_capsamp = g_capsamp * 2 + 16; }
-    g_samp[g_nsamp].k = k; g_samp[g_nsamp].s = s; g_nsamp++;
+    g_samp[g_nsamp].k = k; g_samp[g_nsamp].red = red; g_samp[g_nsamp].s = s; g_nsamp++;
     pthread_mutex_unlock(&g_samp_mu);
     return s;
 }

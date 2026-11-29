@@ -1430,7 +1430,8 @@ static int resolve_one(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, float
         d->view = v; d->gen = gen; d->th = ok ? t : 0;
         d->layout = v == ph || is_null || img || (u & VK_IMAGE_USAGE_STORAGE_BIT) ? VK_IMAGE_LAYOUT_GENERAL : im ? vkn_rp_rest(im) : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         if (!img) {
-            VkSampler smp = ok && etr_vkn_samp_id ? etr_vkn_samp_id(t >> 20) : VK_NULL_HANDLE;
+            const int dref = (b->flags >> 14) & 1;
+            VkSampler smp = ok ? (etr_vkn_samp_id_use ? etr_vkn_samp_id_use(t >> 20, dref) : etr_vkn_samp_id ? etr_vkn_samp_id(t >> 20) : VK_NULL_HANDLE) : VK_NULL_HANDLE;
             if (!smp) { if (!*defs) *defs = vkn_sampler_default(); smp = *defs; KA(c, c_ph_samp, 1); rk(ri, K_c_ph_samp); }
             d->samp = smp;
         }
@@ -1470,7 +1471,11 @@ static int bin_of(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, float vw, 
     case S_TEX_UBO: case S_IMG_UBO: case S_TEXTURE: {
         int ok = 1; const uint32_t t = tex_handle(c, st, ns, b, &ok);
         in->a = (uint64_t)t | (uint64_t)ok << 32;
-        if (b->source != S_IMG_UBO && ok && etr_vkn_samp_id) in->b = (uint64_t)(uintptr_t)etr_vkn_samp_id(t >> 20);   // (a sampler registered again at the id)
+        if (b->source != S_IMG_UBO && ok) {
+            const int dref = (b->flags >> 14) & 1;
+            if (etr_vkn_samp_id_peek) in->b = (uint64_t)(uintptr_t)etr_vkn_samp_id_peek(t >> 20, dref);   // (a sampler registered again at the id)
+            else if (etr_vkn_samp_id) in->b = (uint64_t)(uintptr_t)etr_vkn_samp_id(t >> 20);
+        }
         if (g_memo_texid && ok) in->c = etr_vkn_tex_id_gen(t & 0xfffff);   // [3.14б] (this id registered again)
         return 2;
     }
