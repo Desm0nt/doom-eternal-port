@@ -32,6 +32,7 @@
 #include "../gfx/vkn/vkn.h"
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_parrec.h"   // [P3]
+#include "hle_etr_vkn_lod.h"   // [lod 29.11] the LOD census
 #include "hle_etr_vkn_mode.h"
 #include "hle_etr_vkn_pool.h"
 #include "hle_etr_vkn_rec_ops.h"
@@ -262,6 +263,7 @@ static void *census_thread(void *arg) {
         etr_vkn_cmd_census();   // package 1.4: contexts, entries, threads, compute -> context, draws (every 10 s)
         etr_vkn_tex_census(); etr_vkn_create_census();   // package 1.5: textures, heap, signals, TEXSIG; samplers, modules, GPU waits
         if (g_mode == VKN_NATIVE) { etr_vkn_frame_census(); etr_vkn_pass_census(); etr_vkn_draw_census(); etr_vkn_parrec_census(); }   // [2.1 / 2.4] [2.3] [P3]
+        etr_vkn_lod_census();   // [lod 29.11] the engine's LOD choice: visible entities by level (DM_VK_NATIVE_LODCENSUS)
         if (g_mode == VKN_NATIVE) etr_vkn_prof_census();   // [2.8] the PERF line, GPU by context / pass, top 20
         etr_vkn_state_census();   // [2.2] pipelines: draws, binds, passes, keys; PIPECHECK=2: the old path's pipeline, the hooks' C twins
         if (g_mode == VKN_NATIVE) { etr_vkn_view_census(); etr_vkn_fault_census(); }   // [С4/1 fast28] storage views / shapes; submit results, faults
@@ -313,6 +315,7 @@ void etr_vkn_after_load(void) {
     etr_vkn_tex_install(m->base, m->size, m->text_end); etr_vkn_create_install(m->base, m->size, m->text_end);   // package 1.5 (hle_etr_vkn_tex.c / _create.c); [2.1] mode 1 too
     if (g_mode == VKN_NATIVE) { etr_vkn_frame_install(m->base, m->size); etr_vkn_pass_install(); }   // [2.1 / 2.4] the native entries (hle_etr_vkn_frame.c / _pass.c)
     if (g_mode == VKN_NATIVE) etr_vkn_parrec_install((uint8_t *)m->base, m->size);   // [P3] hle_etr_vkn_parrec.c (DM_VK_NATIVE_PARREC)
+    etr_vkn_lod_install((uint8_t *)m->base, m->size);   // [lod 29.11] hle_etr_vkn_lod.c: entry notes of the LOD jobs (census only)
     if (g_mode == VKN_NATIVE) etr_vkn_prof_install();   // [2.8] DM_VK_NATIVE_PROF / _DUMP (hle_etr_vkn_prof.c)
     if (g_mode == VKN_NATIVE) { etr_vkn_view_install(); etr_vkn_fault_install(); }   // [С4/1 fast28] DM_VK_NATIVE_VIEWFIX; FAULTCHECK / ZEROSINK, the first-failure report
     if (g_mode == VKN_NATIVE) etr_vkn_stale_on();   // [pic29] DM_VK_NATIVE_STALE (hle_etr_vkn_stale.c)
