@@ -141,6 +141,15 @@ static void c_sim_powervr(void) {
     CHECK_EQ(etr_vkn_pol_def(VKN_RB_VIS_CPUQ), 0);
     etr_vkn_pol_census();
 }
+static void c_sim_ubdyn8(void) {   // [ubo 29.11] the ubdyn8 token: the layouts see 8 dynamic uniform buffers; "mali" alone keeps the device's
+    mk_dyn_limit = 16;
+    const vkn_dev *d = dev(VK_API_VERSION_1_3, 18, "mali,ubdyn8");
+    const etr_vkn_pol *p = etr_vkn_pol_info();
+    CHECK_EQ(p->cls, VKN_CLS_MALI); CHECK_EQ(p->hides, VKN_MODEL_NOBC | VKN_MODEL_NOCOND | VKN_MODEL_NOFILLMODE | VKN_MODEL_UBDYN8);
+    CHECK_EQ(d->props.limits.maxDescriptorSetUniformBuffersDynamic, 8);
+    etr_vkn_pol_census();
+}
+static void c_sim_mali16(void) { mk_dyn_limit = 16; const vkn_dev *d = dev(VK_API_VERSION_1_3, 18, "mali"); CHECK_EQ(d->props.limits.maxDescriptorSetUniformBuffersDynamic, 16); CHECK_EQ(etr_vkn_pol_info()->hides & VKN_MODEL_UBDYN8, 0); }
 static void c_sim_stock(void) {
     const vkn_dev *d = dev(VK_API_VERSION_1_3, 18, "stock"); (void)d;
     const etr_vkn_pol *p = etr_vkn_pol_info();
@@ -210,7 +219,7 @@ int main(void) {
     test_pure();
     int bad = 0;
     bad += run_child(c_turnip, "turnip"); bad += run_child(c_sim_mali, "model mali"); bad += run_child(c_sim_powervr, "model powervr");
-    bad += run_child(c_sim_stock, "model stock"); bad += run_child(c_sim_xclipse, "model xclipse"); bad += run_child(c_ldplayer, "emulator driver");
+    bad += run_child(c_sim_stock, "model stock"); bad += run_child(c_sim_ubdyn8, "model mali,ubdyn8"); bad += run_child(c_sim_mali16, "model mali, 16 dynamic"); bad += run_child(c_sim_xclipse, "model xclipse"); bad += run_child(c_ldplayer, "emulator driver");
     bad += run_child(c_api11, "Vulkan 1.1 driver"); bad += run_child(c_mode2, "mode 2"); bad += run_child(c_mode0, "mode 0");
     bad += run_child(c_early, "reader before the device"); bad += run_child(c_threads, "threads");
     printf("etr_vkn_policy_test: pure %d checks, %d failed; children failed %d -> %s\n", g_checks, g_fails, bad, g_fails || bad ? "FAILED" : "ok");

@@ -680,6 +680,7 @@ static void t_bar3(void) { test_bar(3); }
 static void t_native(void) { test_native(); test_sync2(); }
 int main(void) {
     test_pure();
+    mk_dyn_check = 1;   // [ubo 29.11] the mock checks every dynamic offset (aligned, inside its buffer)
     int bad = 0;
     bad += run_child(t_native, "native");
     bad += run_child(t_bar2, "barrier 2");

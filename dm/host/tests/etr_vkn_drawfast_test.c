@@ -354,6 +354,7 @@ static int jr_of(const char *out, char *dst, size_t n) { const char *j = strstr(
 static void vfy_of(const char *out, unsigned long long v[4]) { v[0] = v[1] = v[2] = v[3] = ~0ull; const char *j = strstr(out, "\nVFY "); if (j) sscanf(j, "\nVFY sets %llu mis %llu lookups %llu mis %llu", &v[0], &v[1], &v[2], &v[3]); }
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
+    mk_dyn_check = 1;   // [ubo 29.11] the mock checks every dynamic offset (aligned, inside its buffer)
     static char out[1 << 21];
     static const struct { const char *name; void (*fn)(void); } sc[] = {{"draw", j_draw}, {"pc16", j_pc16}, {"pc16_sort", j_pc16s}, {"sort", j_sort}, {"v", j_v},
                                                                        {"copyfb", j_copyfb}, {"reuse", j_reuse}, {"memo", j_memo}};

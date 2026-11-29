@@ -306,7 +306,8 @@ static inline int vkn_policy_rb_same(int id) {   // 1 = one default for every cl
 }
 // What the model of a class lacks (applied by hle_etr_vkn_policy.c to the backend's view of the device, mode 1 only). Bits:
 enum { VKN_MODEL_NOBC = 1, VKN_MODEL_NOCOND = 2, VKN_MODEL_NOTS = 4, VKN_MODEL_NOANISO = 8, VKN_MODEL_NOGATHER_EXT = 16, VKN_MODEL_NODEPTHBOUNDS = 32,
-       VKN_MODEL_NOPRECISE = 64, VKN_MODEL_NOFILLMODE = 128, VKN_MODEL_TEXEL64K = 256 };
+       VKN_MODEL_NOPRECISE = 64, VKN_MODEL_NOFILLMODE = 128, VKN_MODEL_TEXEL64K = 256,
+       VKN_MODEL_UBDYN8 = 512 };   // [ubo 29.11] the ubdyn8 token (by name, any class): maxDescriptorSetUniformBuffersDynamic at most 8
 static inline uint32_t vkn_policy_model_hides(int c) {
     switch (c) {
     case VKN_CLS_MALI: return VKN_MODEL_NOBC | VKN_MODEL_NOCOND | VKN_MODEL_NOFILLMODE;   // KB MALI-02; conditional rendering: "may not" (plan §3.10 / 2.6)

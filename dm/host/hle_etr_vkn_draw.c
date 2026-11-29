@@ -311,6 +311,8 @@ static _Atomic uint64_t *const k_tot[K_N] = { HOTC(KPTR) };   // [2.13] buffers 
 // ---------------------------------------------------------------- device facts
 static VkDeviceSize g_ubo_align = 256, g_ssbo_align = 256, g_ubo_range = 65536, g_ssbo_range = 1u << 27;
 static uint32_t g_dyn_ubo = 8, g_dyn_ssbo = 4;
+// [ubo 29.11] the device's per-stage / per-set buffer counts (0 = not reported: not checked); programs whose layout passes one: counted, red
+static uint32_t g_ps_ubo, g_ps_ssbo, g_set_ubo, g_set_ssbo; static _Atomic uint64_t c_lim_over; static _Atomic int g_lim_told;
 static uint64_t g_ssbo_cap = 256 * 1024;
 static int g_ssbo_widen = 1;   // [fast40] DM_VK_NATIVE_SSBO_WIDEN: 1 = zero-copy S_SSBO_UBO uses pool rest (up to maxStorageBufferRange), ignoring word+2 (matches xbg_game DM_GFX_BDA_WIDEN)
 static int g_ncrow_tail = 1;   // [fast41] DM_VK_NATIVE_NCROW_TAIL: 1 = nc_row checks the 16-byte row [a, a+16) when r->addr+r->size runs past pool end (matches resolve_bind clamping)
@@ -325,6 +327,8 @@ static void dev_facts_once(void) {
     g_ssbo_range = l->maxStorageBufferRange ? l->maxStorageBufferRange : (1u << 27);
     g_dyn_ubo = l->maxDescriptorSetUniformBuffersDynamic ? l->maxDescriptorSetUniformBuffersDynamic : 8;
     g_dyn_ssbo = l->maxDescriptorSetStorageBuffersDynamic ? l->maxDescriptorSetStorageBuffersDynamic : 4;
+    g_ps_ubo = l->maxPerStageDescriptorUniformBuffers; g_ps_ssbo = l->maxPerStageDescriptorStorageBuffers;   // [ubo 29.11]
+    g_set_ubo = l->maxDescriptorSetUniformBuffers; g_set_ssbo = l->maxDescriptorSetStorageBuffers;
     g_pc_ok = l->maxPushConstantsSize >= ETR_PC16_BYTES;   // [3.7] (128 is the spec's minimum: always, but checked)
 }
 static void dev_facts(void) { if (vkn_device()) pthread_once(&g_facts_once, dev_facts_once); }
@@ -846,6 +850,21 @@ static int gbuild(gprog *g) {
         if (g->dyn[i]) t = t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
         g->vt[i] = t;
         lb[i] = (VkDescriptorSetLayoutBinding){.binding = g->b[i].binding, .descriptorType = t, .descriptorCount = 1, .stageFlags = k_vkst[g->bst[i]]};
+    }
+    {   // [ubo 29.11] per-stage / per-set uniform and storage buffer counts against the device (Mali / PowerVR may report fewer than Adreno)
+        uint32_t su[5] = {0}, ss[5] = {0}, tu = 0, ts = 0; int over = 0;
+        for (int i = 0; i < g->nb; i++) {
+            const VkDescriptorType t = g->vt[i]; const int s = g->bst[i] < 5 ? g->bst[i] : 4;
+            if (t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) { su[s]++; tu++; }
+            else if (t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) { ss[s]++; ts++; }
+        }
+        for (int s = 0; s < 5; s++) over |= (g_ps_ubo && su[s] > g_ps_ubo) || (g_ps_ssbo && ss[s] > g_ps_ssbo);
+        over |= (g_set_ubo && tu > g_set_ubo) || (g_set_ssbo && ts > g_set_ssbo);
+        if (over && !t_regen) {
+            atomic_fetch_add_explicit(&c_lim_over, 1, RLX);
+            if (atomic_fetch_add(&g_lim_told, 1) < 4) LOG(RED "[vkn] draw [ubo 29.11]: program %016llx passes the device's buffer counts (uniform VS %u FS %u, per set %u; storage per set %u; device per stage %u / %u, per set %u / %u)",
+                (unsigned long long)(g->skey[4] ? g->skey[4] : g->skey[0]), su[0], su[4], tu, ts, g_ps_ubo, g_ps_ssbo, g_set_ubo, g_set_ssbo);
+        }
     }
     const VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = g->nb, .pBindings = lb};
     if (vkCreateDescriptorSetLayout(d->dev, &li, NULL, &g->dsl)) GB_RET(gfail(g, GW_LAYOUT));
@@ -1376,7 +1395,7 @@ static int resolve_one(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, float
         if (!r.addr || !r.size) {
             if (storage) { KA(c, c_zero_ssbo, 1); rk(ri, K_c_zero_ssbo); } else { KA(c, c_zero_ubo, 1); rk(ri, K_c_zero_ubo); }
             if (storage) sink_desc(c, d, dyn, ri);   // [С4/1 fast28]
-            else zero_desc(d, b->bytes && b->bytes < 65536 ? (b->bytes + 15) & ~15u : 65536, dyn);
+            else { uint64_t zn = b->bytes && b->bytes < 65536 ? (b->bytes + 15) & ~15u : 65536; if (zn > g_ubo_range) zn = g_ubo_range; zero_desc(d, zn, dyn); }   // [ubo 29.11] <= maxUniformBufferRange
             break;
         }
         uint64_t n = r.size;
@@ -3158,14 +3177,16 @@ void etr_vkn_draw_census(void) {
     uint64_t fl = 0; for (int w = 1; w < GW_N; w++) if (w != GW_NOHEAP) fl += atomic_load(&c_gwhy[w]);   // [2.13] (parked programs are not failed)
     LOG("[vkn] draw programs: set %llu, queued %llu (lost %llu): graphics ready %llu, compute (not ours) %llu, failed %llu (missing %llu, bad %llu, source %llu, array %llu, 3D pool %llu, "
         "heaps %llu, SPIR-V %llu, module %llu, layout %llu, no keys %llu, too many %llu); [2.13] pool arrays fitted to the heap %llu in %llu programs (DM_VK_NATIVE_POOLFIT=%d), "
-        "parked before the heaps %llu (built again %llu); rewritten modules %llu; build %.0f ms; program map full %llu; dynamic limits %u / %u; rewrites: %s",
+        "parked before the heaps %llu (built again %llu); rewritten modules %llu; build %.0f ms; program map full %llu; dynamic limits %u / %u; [ubo 29.11] buffer limits: uniform align %llu range %llu, storage align %llu range %llu, per stage %u / %u, per set %u / %u, programs over them %llu; rewrites: %s",
         (unsigned long long)atomic_load(&c_progs), (unsigned long long)atomic_load(&c_queued), (unsigned long long)atomic_load(&c_qlost), (unsigned long long)atomic_load(&c_ready),
         (unsigned long long)atomic_load(&c_notgfx), (unsigned long long)fl, (unsigned long long)atomic_load(&c_gwhy[GW_MISSING]), (unsigned long long)atomic_load(&c_gwhy[GW_BADHDR]),
         (unsigned long long)atomic_load(&c_gwhy[GW_SOURCE]), (unsigned long long)atomic_load(&c_gwhy[GW_COUNT]), (unsigned long long)atomic_load(&c_gwhy[GW_POOL3D]),
         (unsigned long long)atomic_load(&c_gwhy[GW_POOLS]), (unsigned long long)atomic_load(&c_gwhy[GW_SPV]), (unsigned long long)atomic_load(&c_gwhy[GW_MODULE]),
         (unsigned long long)atomic_load(&c_gwhy[GW_LAYOUT]), (unsigned long long)atomic_load(&c_gwhy[GW_NOKEYS]), (unsigned long long)atomic_load(&c_gwhy[GW_TOOMANY]),
         (unsigned long long)atomic_load(&c_fit), (unsigned long long)atomic_load(&c_fit_progs), g_poolfit, (unsigned long long)atomic_load(&c_parked), (unsigned long long)atomic_load(&c_unparked),
-        (unsigned long long)atomic_load(&c_spv_rw), atomic_load(&c_build_ns) / 1e6, (unsigned long long)atomic_load(&c_pm_full), g_dyn_ubo, g_dyn_ssbo, sp);
+        (unsigned long long)atomic_load(&c_spv_rw), atomic_load(&c_build_ns) / 1e6, (unsigned long long)atomic_load(&c_pm_full), g_dyn_ubo, g_dyn_ssbo,
+        (unsigned long long)g_ubo_align, (unsigned long long)g_ubo_range, (unsigned long long)g_ssbo_align, (unsigned long long)g_ssbo_range, g_ps_ubo, g_ps_ssbo, g_set_ubo, g_set_ssbo,
+        (unsigned long long)atomic_load(&c_lim_over), sp);
     last_d = d; last_k = k; last_drop = dropped;
 }
 static int env_int(const char *n, int d) { const char *e = getenv(n); return e && *e ? (int)strtol(e, NULL, 0) : d; }

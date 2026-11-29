@@ -1584,6 +1584,29 @@ static void run_ncrow_tail_case(int on) {
     fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
 }
 static void run_ncrow_tail(void) { run_ncrow_tail_case(1); }
+// [ubo 29.11] a device with maxUniformBufferRange 16 KiB (the spec's minimum; Adreno 5xx class): every uniform range the draws write stays
+// inside it - the 64 KiB pool-tail block (cut), the blocks without a resource (the zero block) - and every dynamic offset is checked (mk_dyn_check)
+static void run_ubo_lim_case(uint32_t lim) {
+    mk_ubo_range = lim; setenv("DM_VK_NATIVE_NCROW_TAIL", "1", 1);
+    gs_setup(2, NULL);
+    for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][0], UINT64_MAX); begin(cbuf(c, 0)); }
+    void *c5 = cbuf(5, 0); g_cb5 = etr_vkn_rec_cb(etr_vkn_rec_cur(c5));
+    engine_cache(5, NULL, &g_tex[CTX_N], 0x4000); setrt(c5, NULL, &g_tex[CTX_N]);
+    const NVNbufferRange v0 = {A(0x2000), 64 * 16}; bind_vbs(c5, 0, 1, &v0);
+    bind_ubo(c5, NVN_SHADER_STAGE_VERTEX, 0, A((1u << 20) - 256u), 0x10000);   // (the pool tail: cut to the pool end)
+    bind_prog(c5, g_progG[0]); draw_el(c5, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000));   // the GS block (65536 declared) without a resource: the zero block
+    bind_ubo(c5, NVN_SHADER_STAGE_GEOMETRY, 1, A(0x8000), 0x10000);   // a 64 KiB block: cut to maxUniformBufferRange
+    draw_el(c5, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000));
+    bind_ubo(c5, NVN_SHADER_STAGE_GEOMETRY, 1, A((1u << 20) - 256u), 0x10000);   // [fast41] a 64 KiB block 256 B before the pool end: range to the end
+    draw_el(c5, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000));
+    for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, 0))); qfence(&g_slot_sync[c][0]); }
+    qfence(&g_frame_sync[0]); flush(); swait(&g_frame_sync[0], UINT64_MAX);
+    etr_vkn_draw_census();
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+static void run_ubo16k(void) { run_ubo_lim_case(16384); }
+static void run_ubo64k(void) { run_ubo_lim_case(0); }
 static void run_ncrow_tail0(void) { run_ncrow_tail_case(0); }
 // [ghostfix] End-to-end draw resolve_one + bin_of: depth sampled layout (DM_VK_NATIVE_DEPTH_GENERAL) +
 // compare_by_use (DM_VK_NATIVE_COMPARE_BY_USE: plain binding gets compareEnable=FALSE, Dref bit 14 gets compareEnable=TRUE).
@@ -1663,6 +1686,7 @@ static void run_gs0(void) {   // DM_VK_NATIVE_TRICULL=0: as fast32
 }
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
+    mk_dyn_check = 1;   // [ubo 29.11] every vkCmdBindDescriptorSets: dynamic offsets aligned, inside their buffers (the children inherit it)
     if (getenv("ETR_MBENCH")) { setvbuf(stderr, NULL, _IONBF, 0); run_mbench(); return g_fails; }   // [mrg3 27.11]
     static char out[1 << 21];
     CHECK(run(run_draw, "run_draw", out, sizeof out) == 0);
@@ -1728,6 +1752,8 @@ int main(void) {
     CHECK(run(run_ssbo_widen, "run_ssbo_widen", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);   // [fast40]
     CHECK(run(run_ssbo_widen0, "run_ssbo_widen0", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     CHECK(run(run_ncrow_tail, "run_ncrow_tail", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("nc_row pool-tail 1 miss 0 (DM_VK_NATIVE_NCROW_TAIL=1)");   // [fast41]
+    CHECK(run(run_ubo16k, "run_ubo16k", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("buffer limits: uniform align 64 range 16384");   // [ubo 29.11]
+    CHECK(run(run_ubo64k, "run_ubo64k", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("buffer limits: uniform align 64 range 65536");
     CHECK(run(run_ncrow_tail0, "run_ncrow_tail0", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("nc_row pool-tail 0 miss 1 (DM_VK_NATIVE_NCROW_TAIL=0)");
     CHECK(run(run_ghostfix_draw, "run_ghostfix_draw", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("DM_VK_NATIVE_DEPTH_GENERAL=1"); HAS("DM_VK_NATIVE_COMPARE_BY_USE=1");
     CHECK(run(run_ghostfix_draw0, "run_ghostfix_draw0", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("DM_VK_NATIVE_DEPTH_GENERAL=0"); HAS("DM_VK_NATIVE_COMPARE_BY_USE=0");
