@@ -1556,6 +1556,32 @@ static void run_ssbo_widen_case(int widen) {
 }
 static void run_ssbo_widen(void) { run_ssbo_widen_case(1); }
 static void run_ssbo_widen0(void) { run_ssbo_widen_case(0); }
+// [fast41] nc_row when VS UBO sits in the last 64 KiB of its pool (r->addr + 0x10000 > pool_end, while the read row [a, a+16) is inside)
+static void run_ncrow_tail_case(int on) {
+    setenv("DM_VK_NATIVE_NCROW_TAIL", on ? "1" : "0", 1);
+    g_nc_writer = 1;
+    gs_setup(2, NULL);
+    for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][0], UINT64_MAX); begin(cbuf(c, 0)); }
+    void *c5 = cbuf(5, 0); g_cb5 = etr_vkn_rec_cb(etr_vkn_rec_cur(c5));
+    engine_cache(5, NULL, &g_tex[CTX_N], 0x4000); setrt(c5, NULL, &g_tex[CTX_N]);
+    const NVNbufferRange v0 = {A(0x2000), 64 * 16}; bind_vbs(c5, 0, 1, &v0);
+    const uint32_t mem_word[2] = {0, 0x4009}; memcpy((void *)(uintptr_t)A(0x5000), mem_word, 8);
+    const uint64_t tail = (1u << 20) - 256u;   // 256 B before pool end, bound with 64 KiB range (as Eternal binds c3/c4/c13)
+    const float vrow[4] = {7.25f, -1.5f, 2.0f, -3.5f}; memcpy((void *)(uintptr_t)A(tail), vrow, 16);
+    bind_ubo(c5, NVN_SHADER_STAGE_GEOMETRY, 1, A(0x5000), 256);
+    bind_ubo(c5, NVN_SHADER_STAGE_VERTEX, 0, A(tail), 0x10000);
+    bind_prog(c5, g_progG[0]); draw_el(c5, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000));
+    for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, 0))); qfence(&g_slot_sync[c][0]); }
+    qfence(&g_frame_sync[0]); flush(); swait(&g_frame_sync[0], UINT64_MAX);
+    CHECK_EQ(g_nc_notes, 1);
+    if (on) CHECK(g_nc_rows[0][0] == 7.25f && g_nc_rows[0][3] == -3.5f);
+    else CHECK(g_nc_rows[0][0] == 0.0f && g_nc_rows[0][3] == 0.0f);
+    etr_vkn_draw_census();
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+static void run_ncrow_tail(void) { run_ncrow_tail_case(1); }
+static void run_ncrow_tail0(void) { run_ncrow_tail_case(0); }
 static void run_gs0(void) {   // DM_VK_NATIVE_TRICULL=0: as fast32
     gs_setup(1, "0");
     CHECK_EQ(etr_vkn_tricull_stat("k_mode"), 2);
@@ -1630,6 +1656,8 @@ int main(void) {
     HAS("DM_VK_NATIVE_UBOWORD=0"); CHECK(!strstr(out, "[vkn] drawdump"));
     CHECK(run(run_ssbo_widen, "run_ssbo_widen", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);   // [fast40]
     CHECK(run(run_ssbo_widen0, "run_ssbo_widen0", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+    CHECK(run(run_ncrow_tail, "run_ncrow_tail", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("nc_row pool-tail 1 miss 0 (DM_VK_NATIVE_NCROW_TAIL=1)");   // [fast41]
+    CHECK(run(run_ncrow_tail0, "run_ncrow_tail0", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("nc_row pool-tail 0 miss 1 (DM_VK_NATIVE_NCROW_TAIL=0)");
     (void)count;
     if (g_fails) { printf("etr_vkn_draw_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
     printf("etr_vkn_draw_test: %d checks passed\n", g_checks);

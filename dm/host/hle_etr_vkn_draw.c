@@ -312,6 +312,8 @@ static VkDeviceSize g_ubo_align = 256, g_ssbo_align = 256, g_ubo_range = 65536, 
 static uint32_t g_dyn_ubo = 8, g_dyn_ssbo = 4;
 static uint64_t g_ssbo_cap = 256 * 1024;
 static int g_ssbo_widen = 1;   // [fast40] DM_VK_NATIVE_SSBO_WIDEN: 1 = zero-copy S_SSBO_UBO uses pool rest (up to maxStorageBufferRange), ignoring word+2 (matches xbg_game DM_GFX_BDA_WIDEN)
+static int g_ncrow_tail = 1;   // [fast41] DM_VK_NATIVE_NCROW_TAIL: 1 = nc_row checks the 16-byte row [a, a+16) when r->addr+r->size runs past pool end (matches resolve_bind clamping)
+static _Atomic uint64_t c_nc_tail, c_nc_miss;
 static pthread_once_t g_facts_once = PTHREAD_ONCE_INIT;
 static void dev_facts_once(void) {
     const vkn_dev *d = vkn_device(); if (!d) return;
@@ -2370,11 +2372,16 @@ static void nc_row(dctx *c, const etr_vkn_ops_ctx *st, const gprog *g, uint32_t 
     if (!r->addr || (uint64_t)row * 16 + 16 > r->size) return;
     const uint64_t a = r->addr + (uint64_t)row * 16;
     int ov = 0; for (uint32_t k = 0; k < c->nov && !ov; k++) ov = a + 16 > c->ov[k].addr && a < c->ov[k].addr + (c->ov[k].cpu ? c->ov[k].size : 16);
-    if (!(*known >> sl & 1)) { if (etr_vkn_lk_known(LK(c), (const void *)(uintptr_t)r->addr, r->size)) *known |= 1ull << sl; else if (!ov) return; }
+    int row_ok = (*known >> sl & 1) != 0;
+    if (!row_ok) {
+        if (etr_vkn_lk_known(LK(c), (const void *)(uintptr_t)r->addr, r->size)) { *known |= 1ull << sl; row_ok = 1; }
+        else if (g_ncrow_tail && etr_vkn_lk_known(LK(c), (const void *)(uintptr_t)a, 16)) { row_ok = 1; atomic_fetch_add_explicit(&c_nc_tail, 1, RLX); }
+        else if (!ov) { atomic_fetch_add_explicit(&c_nc_miss, 1, RLX); return; }
+    }
     if (!ov) { memcpy(out, (const void *)(uintptr_t)a, 16); return; }
     for (int j = 0; j < 4; j++) {
         uint32_t w = 0;
-        if (!ov_word(c, a + 4u * (uint32_t)j, &w) && (*known >> sl & 1)) memcpy(&w, (const void *)(uintptr_t)(a + 4u * (uint32_t)j), 4);
+        if (!ov_word(c, a + 4u * (uint32_t)j, &w) && row_ok) memcpy(&w, (const void *)(uintptr_t)(a + 4u * (uint32_t)j), 4);
         memcpy(&out[j], &w, 4);
     }
 }
@@ -3055,8 +3062,9 @@ void etr_vkn_draw_census(void) {
     uint64_t dropped = 0; for (int k = 0; k < DR_N; k++) if (k != DR_VIS) dropped += atomic_load(&c_drop[k]);
     const uint64_t d = atomic_load(&c_draw), k = atomic_load(&c_progs) + atomic_load(&c_ready) * 3 + atomic_load(&c_gfailed) * 5;
     if (d == last_d && k == last_k && dropped == last_drop) return;
-    LOG("%s[vkn] ubo words [fast32] (DM_VK_NATIVE_UBOWORD=%d): read at record time from the game's memory %llu, from this recording's UpdateUniformBuffer %llu (differing from memory %llu); updates inside a bound block (not at its start) %llu",
-        atomic_load(&c_ov_inner) ? RED : "", g_uboword, (unsigned long long)atomic_load(&c_uw_mem), (unsigned long long)atomic_load(&c_uw_ov), (unsigned long long)atomic_load(&c_uw_ov_diff), (unsigned long long)atomic_load(&c_ov_inner));
+    LOG("%s[vkn] ubo words [fast32] (DM_VK_NATIVE_UBOWORD=%d): read at record time from the game's memory %llu, from this recording's UpdateUniformBuffer %llu (differing from memory %llu); updates inside a bound block (not at its start) %llu; nc_row pool-tail %llu miss %llu (DM_VK_NATIVE_NCROW_TAIL=%d)",
+        atomic_load(&c_ov_inner) ? RED : "", g_uboword, (unsigned long long)atomic_load(&c_uw_mem), (unsigned long long)atomic_load(&c_uw_ov), (unsigned long long)atomic_load(&c_uw_ov_diff), (unsigned long long)atomic_load(&c_ov_inner),
+        (unsigned long long)atomic_load(&c_nc_tail), (unsigned long long)atomic_load(&c_nc_miss), g_ncrow_tail);
     char b[700]; int o = 0;
     for (int r = 0; r < DR_N; r++) { const uint64_t v = atomic_load(&c_drop[r]); if (v) o += snprintf(b + o, sizeof b - (size_t)o, "%s%s %llu", o ? ", " : "", k_dr[r], (unsigned long long)v); }
     LOG("%s[vkn] draw/10s: %llu draws recorded since start (+%llu; indirect %llu), dropped %llu (%s); sets: new %llu, reused %llu, fast %llu, binds %llu, generations %llu; "
@@ -3180,6 +3188,7 @@ void etr_vkn_draw_install(const void *main_base, uint64_t main_size) {
       LOG("[vkn] draw [fast32]: DM_VK_NATIVE_UBOWORD=%d (UBO words read at record time see this recording's UpdateUniformBuffer bytes first); DM_VK_NATIVE_DRAWDUMP: %d program key(s), 3 draws each every 10 s", g_uboword, g_dd_n); }
     { const char *e = getenv("DM_GFX_UBO_SSBO_CAP"); if (e && *e) { const uint64_t v = strtoull(e, NULL, 0); if (v) g_ssbo_cap = v; } }
     g_ssbo_widen = env_int("DM_VK_NATIVE_SSBO_WIDEN", 1) != 0;   // [fast40]
+    g_ncrow_tail = env_int("DM_VK_NATIVE_NCROW_TAIL", 1) != 0;   // [fast41]
     int bad = 0;
     for (int k = 0; k < NNAT; k++) bad |= etr_vkn_native(k_nat[k].name, k_nat[k].fn) != 0;
     if (etr_vkn_alongside("nvnProgramSetShaders", (void *)w_pset, (void **)&o_pset)) { LOG(RED "[vkn] draw: the nvnProgramSetShaders wrapper could not be registered: no graphics programs (every draw dropped)"); bad = 1; }
