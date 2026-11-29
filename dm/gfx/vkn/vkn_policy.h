@@ -271,7 +271,8 @@ static inline int vkn_policy_rewrite_fault(int real_cls, uint32_t vendor, const 
 // through hle_etr_vkn_policy.c (etr_vkn_pol_env / etr_vkn_pol_def), which notes value and source for the census.
 enum { VKN_RB_VIS, VKN_RB_VIS_CPUQ, VKN_RB_PLAN, VKN_RB_TRICULL, VKN_RB_WIDEBALLOT, VKN_RB_SH, VKN_RB_WARP32_LIST, VKN_RB_POOL_EXPORT,
        VKN_RB_NONVN_KIND, VKN_RB_WARM_JOBS, VKN_RB_PC16, VKN_RB_DRAWFAST, VKN_RB_GPU_FLOOR, VKN_RB_SHCACHE, VKN_RB_SHADOWAREA,
-       VKN_RB_NOOUT_MASK, VKN_RB_PIPE_SERIAL, VKN_RB_CLEAR_REBIND, VKN_RB_DEPTH_BIAS_X2, VKN_RB_N };   // [4.3 27.11] the DOS2 driver corrections (hle_etr_vkn_drv.c)
+       VKN_RB_NOOUT_MASK, VKN_RB_PIPE_SERIAL, VKN_RB_CLEAR_REBIND, VKN_RB_DEPTH_BIAS_X2,
+       VKN_RB_MEDIUMP, VKN_RB_N };   // [4.8 29.11] RelaxedPrecision on the colour math (hle_etr_vkn_mp_spv.cpp)   // [4.3 27.11] the DOS2 driver corrections (hle_etr_vkn_drv.c)
 typedef struct vkn_rb_row { const char *name; int8_t def[VKN_CLS_N]; const char *why; } vkn_rb_row;
 static inline const vkn_rb_row *vkn_policy_rb_row(int id) {
     static const vkn_rb_row t[VKN_RB_N] = {
@@ -296,6 +297,9 @@ static inline const vkn_rb_row *vkn_policy_rb_row(int id) {
         {"DM_GFX_PIPE_SERIAL", {0, 0, 0, 0, 1, 0}, "PowerVR's compiler is not thread-safe (KB PVR-02 / PVR-05): modules + pipelines under one lock"},
         {"DM_GFX_CLEAR_REBIND", {-1, 0, 1, 0, -1, 0}, "vkCmdClearAttachments clobbers the bound streams on Qualcomm / AMD / Imagination's own drivers (Skia, field notes R14): bind again"},
         {"DM_GFX_DEPTH_BIAS_X2", {-1, 0, 0, -1, 0, -1}, "PanVK and RADV halve the depth bias constant (field notes R14): x2 there"},
+        // [4.8 29.11] 1 = the colour-only math of the fragment modules the host interpreter judged invisible in 16 bits (allow list); xclipse
+        // off (ANGLE keeps RelaxedPrecision off on Samsung), an unknown driver off (an emulator / translation layer: no gain to price)
+        {"DM_VK_NATIVE_MEDIUMP", {0, 1, 1, 1, 1, 0}, "fp16 colour math (4.8): modules of the host interpreter's allow list; off on xclipse (ANGLE) and an unknown driver"},
     };
     return id >= 0 && id < VKN_RB_N ? &t[id] : NULL;
 }

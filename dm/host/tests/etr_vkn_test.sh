@@ -271,6 +271,7 @@ cp "$WT"/dm/gfx/vulkan/engine/xbg_spirv_*.cpp "$WT"/dm/gfx/vulkan/engine/xbg_spi
 SPV="dm/host/hle_etr_vkn_spv.cpp dm/gfx/vulkan/engine/xbg_spirv_lone.cpp dm/gfx/vulkan/engine/xbg_spirv_warp.cpp dm/gfx/vulkan/engine/xbg_spirv_ldc.cpp dm/gfx/vulkan/engine/xbg_spirv_peep.cpp dm/gfx/vulkan/engine/xbg_spirv_quad.cpp dm/gfx/vulkan/engine/xbg_spirv_temps.cpp"
 SPV="$SPV dm/gfx/vulkan/engine/xbg_spirv_wide.cpp"   # [wide ballot 26.11]
 SPV="$SPV dm/host/hle_etr_vkn_sh_spv.cpp"   # [3.13] our exact patches after the chain
+SPV="$SPV dm/host/hle_etr_vkn_mp_spv.cpp"   # [4.8] RelaxedPrecision, the last rewrite of the graphics chain
 t=etr_vkn_spv_test
 for v in plain asan tsan; do
     f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
@@ -605,5 +606,9 @@ printf '#define _GNU_SOURCE\n#include <pthread.h>\n#include <unistd.h>\npid_t pt
 if gcc -std=gnu11 -D_GNU_SOURCE -O1 -w -DDM_TEST_HOOKS -Idm/host -Idm/android/compat/include -o $B/t_condvar dm/host/tests/t_condvar.c dm/host/tests/t_condvar_stub.c dm/host/hle_thread.c $B/glibc_stubs.c -lpthread > $B/build_t_condvar.txt 2>&1; then
     timeout 300 $B/t_condvar > $B/out_t_condvar.txt 2>&1; r=$?; echo "t_condvar (hle_thread.c): $(tail -1 $B/out_t_condvar.txt) (exit $r)"; [ $r -ne 0 ] && rc=1
 else echo "t_condvar (hle_thread.c): BUILD FAILED"; grep -E "error" $B/build_t_condvar.txt | head -10; rc=2; fi
+# [4.8 29.11] etr_vkn_mp_test.sh: RelaxedPrecision on the colour math (hle_etr_vkn_mp_spv.cpp): fixtures, the interpreter, the pack census and
+# verdicts, the chain with DM_VK_NATIVE_MEDIUMP=1, the allow list current, spirv-val (several minutes with the pack)
+if B=$B/mp WT="$WT" bash <(tr -d '\r' < "$WT/dm/host/tests/etr_vkn_mp_test.sh") > $B/out_etr_vkn_mp.txt 2>&1; then echo "etr_vkn_mp_test: $(grep -E '^etr_vkn_mp_test rc' $B/out_etr_vkn_mp.txt)"
+else echo "etr_vkn_mp_test: FAILED"; grep -E "FAIL|DIFFERS|INVALID|BUILD" $B/out_etr_vkn_mp.txt | head -20; rc=1; fi
 echo "etr_vkn_test rc $rc"
 exit $rc

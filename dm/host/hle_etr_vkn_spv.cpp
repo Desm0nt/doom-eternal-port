@@ -38,6 +38,7 @@
 #include "../gfx/vulkan/engine/xbg_spirv_warp.h"
 #include "../gfx/vulkan/engine/xbg_spirv_wide.h"
 #include "hle_etr_vkn_sh.h"   // [3.13] our exact patches after the chain
+#include "hle_etr_vkn_mp.h"   // [4.8] RelaxedPrecision on the colour math of fragment modules, last
 
 #include "../gfx/vkn/vkn.h"
 #include "hle_etr_vkn_policy.h"   // [4.1 27.11] the family policy table (defaults of the route B switches)
@@ -62,6 +63,12 @@ struct cfg_t {
     // only a phone A/B can price (DM_VK_NATIVE_SH_MASK=7 against 3; the two modules where tu_stats shows fewer instructions only stopped
     // being unrolled - Loops 1 -> 2 - not a proof)
     int w32list = 0, sh = 1; uint32_t sh_mask = ETR_SH_XOR | ETR_SH_UNI; bool sh_mask_set = false; std::string sh_skip;
+    // [4.8 29.11] DM_VK_NATIVE_MEDIUMP (hle_etr_vkn_mp.h): 0 off (the module byte for byte as before); 1 the colour-only math of the fragment
+    // modules on the allow list (hle_etr_vkn_mp_allow.inc: the host interpreter found no visible difference - owner 29.11: not 1:1, no
+    // NaN / inf, no large error; the key AND the bundle's SPIR-V size must match); 2 census only (both analyses counted, nothing changed);
+    // 3 only what the error bound proves (in this pack: nothing - the census says why); 4 the ceiling: every module, no list (diagnostic
+    // A/B of the gain, the picture may differ). DM_VK_NATIVE_MEDIUMP_ISLAND (4): the smallest 16-bit island; _SKIP: keys left whole.
+    int mp = 1, mp_island = 4; std::string mp_skip;
 };
 cfg_t g_cfg; std::mutex g_mu; std::atomic<bool> g_ready{false};
 // [3.13 26.11] list A of the wide-ballot inventory (plan 7а): the 26 compute modules lone-lane breaks (neighbour exchange xor 1 / 8 of the
@@ -126,6 +133,9 @@ void init() {
     c.sh = etr_vkn_pol_int(VKN_RB_SH, "DM_VK_NATIVE_SH", 1);   // [4.1] the table's default
     { const char *e = getenv("DM_VK_NATIVE_SH_MASK"); if (e && *e) { c.sh_mask = uint32_t(strtoul(e, nullptr, 0)) & ETR_SH_ALL; c.sh_mask_set = true; } }
     { const char *e = getenv("DM_VK_NATIVE_SH_SKIP"); c.sh_skip = e ? e : ""; }
+    c.mp = etr_vkn_pol_int(VKN_RB_MEDIUMP, "DM_VK_NATIVE_MEDIUMP", 1); if (c.mp < 0 || c.mp > 4) c.mp = 1;   // [4.8] the table's default
+    { const char *e = getenv("DM_VK_NATIVE_MEDIUMP_ISLAND"); c.mp_island = e && *e ? atoi(e) : 4; if (c.mp_island < 1) c.mp_island = 1; }
+    { const char *e = getenv("DM_VK_NATIVE_MEDIUMP_SKIP"); c.mp_skip = e ? e : ""; }
     c.ready = d != nullptr;
     g_cfg = c;
 }
@@ -361,12 +371,18 @@ extern "C" void etr_vkn_spv_test_cfg(uint32_t sg_size, uint32_t sg_stages, uint3
     c.warp32_keys = keys ? keys : ""; c.cs = cs; c.nan = c.ldc_fold = c.fwd = tidy_on != 0; c.canon = c.f2i = tidy_on != 0; c.ready = true;
     c.wide = 0; c.wgwarp = false; c.sg_min = sg_size;   // (the pic29 tests: the chain as pic29; etr_vkn_spv_test_wide turns the wide parts on)
     c.sh = 0; c.w32list = 0;   // [3.13] (etr_vkn_spv_test_sh turns them on)
+    c.mp = 0;   // [4.8] (etr_vkn_spv_test_mp turns it on)
     g_cfg = c; g_ready.store(true, std::memory_order_release);
 }
 // [3.13 26.11] host tests: DM_VK_NATIVE_SH / _SH_MASK / _SH_SKIP / DM_VK_NATIVE_WARP32_LIST on top of etr_vkn_spv_test_cfg
 extern "C" void etr_vkn_spv_test_sh(int sh, uint32_t mask, const char *skip, int w32list) {
     std::lock_guard<std::mutex> l(g_mu);
     g_cfg.sh = sh; g_cfg.sh_mask = mask; g_cfg.sh_mask_set = true; g_cfg.sh_skip = skip ? skip : ""; g_cfg.w32list = w32list;
+}
+// [4.8 29.11] host tests: DM_VK_NATIVE_MEDIUMP / _ISLAND on top of etr_vkn_spv_test_cfg
+extern "C" void etr_vkn_spv_test_mp(int mp, int island) {
+    std::lock_guard<std::mutex> l(g_mu);
+    g_cfg.mp = mp; g_cfg.mp_island = island > 0 ? island : 4;
 }
 // [wide ballot 26.11] host tests: DM_VK_NATIVE_WIDEBALLOT / DM_VK_NATIVE_WGWARP, the smallest subgroup and the vendor on top of etr_vkn_spv_test_cfg
 extern "C" void etr_vkn_spv_test_wide(int wide, int wgwarp, uint32_t sg_min, uint32_t vendor) {
@@ -386,9 +402,73 @@ extern "C" size_t etr_vkn_spv_compute(const uint32_t *w, size_t n, uint32_t subg
     return o.size();
 }
 
+namespace {
+// [4.8 29.11] RelaxedPrecision on the colour math (hle_etr_vkn_mp_spv.cpp), the last rewrite of a fragment module. The allow list:
+// key, bundle SPIR-V bytes (the pack the interpreter judged: work/shaders-live65k), sorted by key.
+struct mp_allow_t { uint64_t key; uint32_t bytes; };
+#include "hle_etr_vkn_mp_allow.inc"
+std::atomic<uint64_t> g_mp_seen{0}, g_mp_listed{0}, g_mp_bytes{0}, g_mp_mods{0}, g_mp_ops{0}, g_mp_fops{0}, g_mp_precise{0}, g_mp_islands{0}, g_mp_conv{0},
+                      g_mp_skip_key{0}, g_mp_c_wide{0}, g_mp_c_list{0}, g_mp_c_proven{0}, g_mp_kind[ETR_MP_K_N];
+int mp_listed(uint64_t key, uint32_t bytes) {   // 1 listed, 0 not, -1 listed with another size (another pack)
+    const size_t n = sizeof k_mp_allow / sizeof k_mp_allow[0];
+    size_t lo = 0, hi = n;
+    while (lo < hi) { const size_t m = (lo + hi) / 2; if (k_mp_allow[m].key < key) lo = m + 1; else hi = m; }
+    int seen = 0;   // (a key judged in two packs is listed twice, once per bundle size)
+    for (; lo < n && k_mp_allow[lo].key == key; lo++) { if (k_mp_allow[lo].bytes == bytes) return 1; seen = 1; }
+    return seen ? -1 : 0;
+}
+bool apply_mp(std::vector<uint32_t> &words, const cfg_t &c, uint64_t key, uint32_t bytes) {
+    if (c.mp <= 0 || words.size() < 5) return false;
+    g_mp_seen.fetch_add(1, std::memory_order_relaxed);
+    char hex[17]; snprintf(hex, sizeof hex, "%016llx", (unsigned long long)key);
+    if (!c.mp_skip.empty() && c.mp_skip.find(hex) != std::string::npos) { g_mp_skip_key.fetch_add(1, std::memory_order_relaxed); return false; }
+    const int li = key ? mp_listed(key, bytes) : 0;
+    if (li > 0) g_mp_listed.fetch_add(1, std::memory_order_relaxed); else if (li < 0) g_mp_bytes.fetch_add(1, std::memory_order_relaxed);
+    etr_vkn_mp_cfg mc; memset(&mc, 0, sizeof mc); mc.tex = ETR_MP_TEX_HALF; mc.min_island = c.mp_island; mc.ftz = 1;
+    if (c.mp == 2) {   // census: what =1 / =4 / =3 would mark, the module unchanged
+        etr_vkn_mp_stats w, p; mc.wide = 1; etr_vkn_mp_rewrite(words.data(), words.size(), &mc, 0, &w, nullptr);
+        mc.wide = 0; etr_vkn_mp_rewrite(words.data(), words.size(), &mc, 0, &p, nullptr);
+        g_mp_c_wide.fetch_add(w.marked, std::memory_order_relaxed); g_mp_c_proven.fetch_add(p.marked, std::memory_order_relaxed);
+        if (li > 0) g_mp_c_list.fetch_add(w.marked, std::memory_order_relaxed);
+        g_mp_fops.fetch_add(w.fops, std::memory_order_relaxed); g_mp_precise.fetch_add(w.precise, std::memory_order_relaxed);
+        for (int k = 0; k < ETR_MP_K_N; k++) g_mp_kind[k].fetch_add(li > 0 ? w.kind[k] : 0, std::memory_order_relaxed);
+        return false;
+    }
+    if (c.mp == 1 && li <= 0) return false;
+    mc.wide = c.mp != 3;
+    etr_vkn_mp_stats st; uint32_t *o = nullptr;
+    const size_t k = etr_vkn_mp_rewrite(words.data(), words.size(), &mc, 1, &st, &o);
+    g_mp_fops.fetch_add(st.fops, std::memory_order_relaxed); g_mp_precise.fetch_add(st.precise, std::memory_order_relaxed);
+    if (!k || !o) { free(o); return false; }
+    words.assign(o, o + k); free(o);
+    g_mp_mods.fetch_add(1, std::memory_order_relaxed); g_mp_ops.fetch_add(st.marked, std::memory_order_relaxed);
+    g_mp_islands.fetch_add(st.islands, std::memory_order_relaxed); g_mp_conv.fetch_add(st.conv, std::memory_order_relaxed);
+    for (int q = 0; q < ETR_MP_K_N; q++) g_mp_kind[q].fetch_add(st.kind[q], std::memory_order_relaxed);
+    return true;
+}
+}   // namespace
+extern "C" int etr_vkn_spv_mp_mode(void) { return cfg().mp; }
+extern "C" int etr_vkn_spv_mp_report(char *b, size_t n) {
+    const cfg_t &c = cfg(); char kinds[256]; size_t q = 0; kinds[0] = 0;
+    for (int k = 0; k < ETR_MP_K_N && q < sizeof kinds; k++) q += (size_t)snprintf(kinds + q, sizeof kinds - q, "%s%s %llu", k ? ", " : "", etr_vkn_mp_kind_name(k), (unsigned long long)g_mp_kind[k].load());
+    const uint64_t f = g_mp_fops.load();
+    if (c.mp == 2)
+        return snprintf(b, n, "DM_VK_NATIVE_MEDIUMP=2 (census, nothing changed): fragment modules %llu (allow-listed %llu, listed with another size %llu, keys skipped %llu); "
+                        "float results %llu, precise cone %llu (%.1f %%); would mark: =1 %llu, =4 (every module) %llu, =3 (proven) %llu; =1 by kind: %s",
+                        (unsigned long long)g_mp_seen.load(), (unsigned long long)g_mp_listed.load(), (unsigned long long)g_mp_bytes.load(), (unsigned long long)g_mp_skip_key.load(),
+                        (unsigned long long)f, (unsigned long long)g_mp_precise.load(), f ? 100.0 * (double)g_mp_precise.load() / (double)f : 0.0,
+                        (unsigned long long)g_mp_c_list.load(), (unsigned long long)g_mp_c_wide.load(), (unsigned long long)g_mp_c_proven.load(), kinds);
+    return snprintf(b, n, "DM_VK_NATIVE_MEDIUMP=%d (%s, island %d): fragment modules %llu (allow-listed %llu, listed with another size %llu, keys skipped %llu), marked %llu: "
+                    "operations %llu of %llu float results analysed (precise cone %llu), islands %llu, boundary edges <= %llu; by kind: %s",
+                    c.mp, c.mp == 0 ? "off" : c.mp == 1 ? "allow list" : c.mp == 3 ? "proven only" : "every module, diagnostic", c.mp_island,
+                    (unsigned long long)g_mp_seen.load(), (unsigned long long)g_mp_listed.load(), (unsigned long long)g_mp_bytes.load(), (unsigned long long)g_mp_skip_key.load(),
+                    (unsigned long long)g_mp_mods.load(), (unsigned long long)g_mp_ops.load(), (unsigned long long)f, (unsigned long long)g_mp_precise.load(),
+                    (unsigned long long)g_mp_islands.load(), (unsigned long long)g_mp_conv.load(), kinds);
+}
 // [2.3 26.11] applied: bits 1 lone-lane, 2 early tests, 4 invariant, 8 quad, 16 NaN, 32 ldc fold, 64 forwarded temps, 128 ldc canon,
-// 256 f2i. 0 = unchanged (*out NULL), n = *out (malloc'ed) holds the n rewritten words.
-extern "C" size_t etr_vkn_spv_graphics(const uint32_t *w, size_t n, uint32_t stage, uint32_t *applied, uint32_t **out) {
+// 256 f2i, [4.8] 512 RelaxedPrecision. 0 = unchanged (*out NULL), n = *out (malloc'ed) holds the n rewritten words. key / spv_bytes: the
+// bundle's key and SPIR-V size (the allow list of DM_VK_NATIVE_MEDIUMP=1; 0 = not known: not listed).
+extern "C" size_t etr_vkn_spv_graphics_key(const uint32_t *w, size_t n, uint32_t stage, uint64_t key, uint32_t spv_bytes, uint32_t *applied, uint32_t **out) {
     *out = nullptr; if (applied) *applied = 0;
     if (!w || n < 5 || stage > 4) return 0;
     const cfg_t &c = cfg();
@@ -402,11 +482,15 @@ extern "C" size_t etr_vkn_spv_graphics(const uint32_t *w, size_t n, uint32_t sta
     if (c.fwd) { o.clear(); if (xbg_spirv_forward_temps(words.data(), words.size(), o)) { words.swap(o); a |= 64; } }
     if (c.canon) { o.clear(); size_t m = 0; if (xbg_spirv_ldc_canon(words.data(), words.size(), o, &m)) { words.swap(o); a |= 128; } }
     if (c.f2i) { o.clear(); if (xbg_spirv_f2i_notrunc(words.data(), words.size(), o)) { words.swap(o); a |= 256; } }
+    if (stage == 4 && apply_mp(words, c, key, spv_bytes)) a |= 512;   // [4.8] last: on the final arithmetic
     if (applied) *applied = a;
     if (!a) return 0;
     uint32_t *p = give(words); if (!p) return 0;
     *out = p;
     return words.size();
+}
+extern "C" size_t etr_vkn_spv_graphics(const uint32_t *w, size_t n, uint32_t stage, uint32_t *applied, uint32_t **out) {
+    return etr_vkn_spv_graphics_key(w, n, stage, 0, 0, applied, out);
 }
 // One line for the draw census: the switches as decided.
 extern "C" int etr_vkn_spv_report(char *b, size_t n) {

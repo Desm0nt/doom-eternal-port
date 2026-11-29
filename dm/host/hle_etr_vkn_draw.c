@@ -156,6 +156,8 @@ void etr_vkn_ghost_watch_id(uint32_t id, const char *why) __attribute__((weak));
 int xbg_shader_control_key(const void *control_0x880, char out_hex17[17]);   // gfx/vulkan/engine/xbg_shader_key.c (pure)
 const char *dm_vk_shader_directory(void) __attribute__((weak));               // android/vulkan_present.cpp
 size_t etr_vkn_spv_graphics(const uint32_t *w, size_t n, uint32_t stage, uint32_t *applied, uint32_t **out) __attribute__((weak));   // hle_etr_vkn_spv.cpp
+size_t etr_vkn_spv_graphics_key(const uint32_t *w, size_t n, uint32_t stage, uint64_t key, uint32_t spv_bytes, uint32_t *applied, uint32_t **out) __attribute__((weak));   // [4.8] + the key, bundle size
+int etr_vkn_spv_mp_report(char *b, size_t n) __attribute__((weak));   // [4.8]
 int etr_vkn_spv_report(char *b, size_t n) __attribute__((weak));
 VkImageView etr_vkn_comp_placeholder(void);   // hle_etr_vkn_comp.c: the 1x1 image (GENERAL) for bindings without a resource
 // [С4/1 fast28] hle_etr_vkn_view.c / _fault.c (weak: a link without them keeps the fast28 behaviour)
@@ -707,7 +709,7 @@ static int gbuild(gprog *g) {
     if (!d) return gfail(g, GW_NODEV);
     dev_facts();
     if (!g->nkeys) return gfail(g, GW_NOKEYS);
-    uint32_t *words[5] = {0}; size_t nw[5] = {0}; uint32_t pbind[5][3], pset[5][3], fitb[5][3], fitc[5][3]; int npool[5] = {0}, nfit[5] = {0}; int rc = 0;
+    uint32_t *words[5] = {0}; size_t nw[5] = {0}; uint32_t sbytes[5] = {0}; uint32_t pbind[5][3], pset[5][3], fitb[5][3], fitc[5][3]; int npool[5] = {0}, nfit[5] = {0}; int rc = 0;
     uint32_t rfb[NBG]; uint8_t rff[NBG]; int nrf = 0;   // [С4/1 fast28] declared storage formats of every stage (bindings are disjoint across stages)
     for (int k = 0; k < g->nkeys && !rc; k++) {
         size_t len = 0; uint8_t *bytes = read_bundle(g->key[k], &len);
@@ -754,7 +756,7 @@ static int gbuild(gprog *g) {
             if (vkn_block_alloc(VKN_ARENA_STATIC, room, 256, &g->c1[st])) rc = gfail(g, GW_MODULE);
             else { memset(g->c1[st].cpu, 0, room); memcpy(g->c1[st].cpu, bytes + sizeof h + 32ull * h.binding_count + 4ull * h.input_count, h.c1_bytes); }
         }
-        if (!rc) { nw[st] = h.spirv_bytes / 4; words[st] = malloc(h.spirv_bytes); if (words[st]) memcpy(words[st], bytes + off, h.spirv_bytes); else rc = gfail(g, GW_SPV); }
+        if (!rc) { nw[st] = h.spirv_bytes / 4; sbytes[st] = h.spirv_bytes; words[st] = malloc(h.spirv_bytes); if (words[st]) memcpy(words[st], bytes + off, h.spirv_bytes); else rc = gfail(g, GW_SPV); }
         if (!rc && etr_vkn_view_spv_formats && nrf < NBG) nrf += etr_vkn_view_spv_formats(words[st], nw[st], rfb + nrf, rff + nrf, NBG - nrf);   // [С4/1 fast28] (set 0, before the set rewrite)
         for (int q = 0; !rc && q < nfit[st]; q++) {   // [2.13] before the set rewrite: the decorations are still the bundle's (set 0, its binding)
             const int f = etr_vkn_spv_fit_array(&words[st], &nw[st], fitb[st][q], fitc[st][q]);
@@ -772,7 +774,9 @@ static int gbuild(gprog *g) {
         if (npool[st] && !g->heaps) { rc = gfail(g, GW_NOHEAP); break; }   // [2.13] (one heap made, the other not yet: parked as well)
         if (etr_vkn_draw_spv_sets(words[st], nw[st], pbind[st], pset[st], npool[st], g->heaps ? 2 : 0) < 0) { rc = gfail(g, GW_SPV); break; }
         if (etr_vkn_spv_graphics) {
-            uint32_t *o = NULL, a = 0; const size_t k = etr_vkn_spv_graphics(words[st], nw[st], (uint32_t)st, &a, &o);
+            uint32_t *o = NULL, a = 0;   // [4.8] the key and the bundle's SPIR-V size: the allow list of DM_VK_NATIVE_MEDIUMP=1
+            const size_t k = etr_vkn_spv_graphics_key ? etr_vkn_spv_graphics_key(words[st], nw[st], (uint32_t)st, g->skey[st], sbytes[st], &a, &o)
+                                                      : etr_vkn_spv_graphics(words[st], nw[st], (uint32_t)st, &a, &o);
             if (k && o) { free(words[st]); words[st] = o; nw[st] = k; g->applied |= a; if (!t_regen) atomic_fetch_add_explicit(&c_spv_rw, 1, RLX); }
         }
         pc16_stage(g, st, &words[st], &nw[st]);   // [3.7] block 8 -> push constants (after the chain: its final form)
@@ -3269,6 +3273,7 @@ void etr_vkn_draw_census(void) {
         (unsigned long long)atomic_load(&c_spv_rw), atomic_load(&c_build_ns) / 1e6, (unsigned long long)atomic_load(&c_pm_full), g_dyn_ubo, g_dyn_ssbo,
         (unsigned long long)g_ubo_align, (unsigned long long)g_ubo_range, (unsigned long long)g_ssbo_align, (unsigned long long)g_ssbo_range, g_ps_ubo, g_ps_ssbo, g_set_ubo, g_set_ssbo,
         (unsigned long long)atomic_load(&c_lim_over), sp);
+    if (etr_vkn_spv_mp_report) { char mp[900]; etr_vkn_spv_mp_report(mp, sizeof mp); LOG("[vkn] mediump/10s [4.8]: %s", mp); }   // [4.8 29.11]
     last_d = d; last_k = k; last_drop = dropped;
 }
 static int env_int(const char *n, int d) { const char *e = getenv(n); return e && *e ? (int)strtol(e, NULL, 0) : d; }
