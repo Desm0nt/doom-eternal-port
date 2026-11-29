@@ -23,7 +23,7 @@
 //     over it takes the marks off its whole backward cone; this repeats until every output passes;
 //   - 16-bit islands smaller than cfg.min_island operations are left fp32 (each boundary costs a conversion).
 // What the proof gives on this game (work/shaders-live65k, 1709 fragment modules, 771019 float results): 68.8 % are in the precise cone
-// (bit packing through int shifts, comparisons, coordinates, conversions), the rest start from constant buffers, varyings and textures of
+// (bit packing through int shifts, comparisons, coordinates, conversions; 83.7 % with the other targets of a G-buffer), the rest start from constant buffers, varyings and textures of
 // unknown range and sign - no output bound closes: the proof marks NOTHING. So the run-time default is the "wide" set (cfg.wide: every
 // operation outside the precise cone, no range proof) limited to the modules the host interpreter judged invisible (owner 29.11: no 1:1
 // needed - off only where a difference may become visible: NaN / inf, large errors, a trace change of the precise uses); the precise cone

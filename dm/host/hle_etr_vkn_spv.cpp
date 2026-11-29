@@ -407,8 +407,9 @@ int mp_listed(uint64_t key, uint32_t bytes) {   // 1 listed, 0 not, -1 listed wi
     const size_t n = sizeof k_mp_allow / sizeof k_mp_allow[0];
     size_t lo = 0, hi = n;
     while (lo < hi) { const size_t m = (lo + hi) / 2; if (k_mp_allow[m].key < key) lo = m + 1; else hi = m; }
-    if (lo < n && k_mp_allow[lo].key == key) return k_mp_allow[lo].bytes == bytes ? 1 : -1;
-    return 0;
+    int seen = 0;   // (a key judged in two packs is listed twice, once per bundle size)
+    for (; lo < n && k_mp_allow[lo].key == key; lo++) { if (k_mp_allow[lo].bytes == bytes) return 1; seen = 1; }
+    return seen ? -1 : 0;
 }
 bool apply_mp(std::vector<uint32_t> &words, const cfg_t &c, uint64_t key, uint32_t bytes) {
     if (c.mp <= 0 || words.size() < 5) return false;

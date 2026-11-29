@@ -128,7 +128,8 @@ struct Ana {
     std::vector<std::vector<uint32_t>> deps;   // node -> data inputs
     std::vector<uint32_t> sinks;            // values that must be precise
     std::vector<uint32_t> sink_op;          // the opcode (ExtInst: 0x10000 | number) that made each sink (census)
-    struct Out { uint32_t val; };
+    struct Out { uint32_t val, loc; };
+    std::unordered_map<uint32_t, uint32_t> var_loc;   // output variable -> Location
     std::vector<Out> outs;                  // colour output stores
     std::vector<size_t> body;               // instruction indexes of the entry function
     std::vector<uint8_t> is_out_var, is_builtin_out, ptr_sc;   // per id
@@ -236,7 +237,7 @@ bool Ana::build() {
         if (o == OpDecorate && c >= 3 && x[2] == DecRelaxedPrecision) has_rp = true;
         if (o == OpMemberDecorate && c >= 4 && x[3] == DecRelaxedPrecision) has_rp = true;
         if (o == OpDecorate && c >= 4 && x[2] == DecBuiltIn && x[1] < bound) { is_builtin_out[x[1]] = 1; if (x[3] == BuiltInFragDepth) has_depth = true; }
-        if (o == OpDecorate && c >= 4 && x[2] == DecLocation && x[1] < bound) is_out_var[x[1]] |= 2;   // has a location (decided with the storage class below)
+        if (o == OpDecorate && c >= 4 && x[2] == DecLocation && x[1] < bound) { is_out_var[x[1]] |= 2; var_loc[x[1]] = x[3]; }   // has a location (decided with the storage class below)
         // result ids / types
         if (o == OpFunction) in_entry = c >= 3 && x[2] == entry;
         if (o == OpFunctionEnd) in_entry = false;
@@ -306,7 +307,7 @@ bool Ana::build() {
             if (c >= 3) {
                 const uint32_t r = rootof(x[1]);
                 if (r && nd[r].var) {}   // (reach())
-                else if (r && (is_out_var[r] & 1) && !is_builtin_out[r] && (is_out_var[r] & 2) && x[2] < bound && is_float_type(nd[x[2]].type)) outs.push_back({x[2]});
+                else if (r && (is_out_var[r] & 1) && !is_builtin_out[r] && (is_out_var[r] & 2) && x[2] < bound && is_float_type(nd[x[2]].type)) outs.push_back({x[2], var_loc.count(r) ? var_loc[r] : 0u});
                 else sink(x[2]);   // FragDepth / SampleMask / a buffer / an integer output / unknown pointer
             }
             break;
@@ -715,6 +716,14 @@ bool analyse(Ana &a, etr_vkn_mp_stats *st) {
     if (a.outs.empty()) { st->skip = ETR_MP_SKIP_NOOUT; return false; }
     if (!a.glsl) {}   // (no extended instructions: only the core arithmetic)
     a.close_precise();
+    {   // several colour targets (a G-buffer: normals, material data next to the colour): only the cone of location 0 may be 16-bit -
+        // what goes to the other locations stays exact with its whole cone (counted as precise)
+        bool multi = false; for (const Ana::Out &o : a.outs) if (o.loc != 0) multi = true;
+        if (multi) {
+            std::vector<uint32_t> stk; for (const Ana::Out &o : a.outs) if (o.loc != 0) stk.push_back(o.val);
+            while (!stk.empty()) { const uint32_t id = stk.back(); stk.pop_back(); if (id >= a.bound || a.nd[id].precise) continue; a.nd[id].precise = 1; for (uint32_t d : a.deps[id]) stk.push_back(d); }
+        }
+    }
     a.ranges();
     for (size_t i : a.body) {
         if (!a.decoratable(i)) continue;
