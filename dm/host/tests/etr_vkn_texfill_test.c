@@ -17,7 +17,7 @@
 //   stream   [2.12b] the С4/1 fast27 magenta: ASTC 5x5 / 8x6 textures of odd sizes (29x80, 160x80, 420x80, 96x96, 300x30; 3-5 levels) in a
 //            VIRTUAL pool (a memfd whose pages the virtual range maps in a shuffled order, as hle_nvn.c's sparse pools), written by the
 //            "stream decoder" through the PHYSICAL pages, then TexFlushOnly with the decoders' request {pointer, bytes}: every level exact
-//            (the gather through the page map), a partial stream (levels 1..) leaves level 0 alone; zero storage -> void-extent blocks, not
+//            (the gather through the page map), a partial stream (levels 1..) fills never-filled level 0 too ([3.3b]); zero storage -> void-extent blocks, not
 //            zeros (DM_VK_NATIVE_TEXFILL_ASTC0); a pointer outside the storage -> the whole texture (red); the census fallback fills a sampled
 //            texture no signal reached (and turns its zero blocks into void extents), the next census reports 0; a geometry skip by site;
 //   verify   DM_VK_NATIVE_TEXFILL=2: every fill read back and compared: equal; a corrupted GPU de-swizzle -> MISMATCH (red);
@@ -419,17 +419,17 @@ static void run_stream(void) {
     // a geometry skip by site: FlushTexels of level 7 of a 1-level texture
     ftex(g_obj[6], vw(7, -1));
     etr_tf_stats s; etr_vkn_texfill_stats(&s);
-    CHECK(s.fills[ETR_TF_FLUSHONLY] == 3 + 5 + 5 + 5 + 2 + 2 + 1); CHECK(s.skip_geom == 1 && s.geom[ETR_TF_GEOM_LEVEL] == 1); CHECK(s.skip_fmt == 0);
-    CHECK(s.astc_fills == 23); CHECK(s.astc_zero >= 16); CHECK(s.astc_empty == 1);   // (level 1 of T[5]: 4x4 blocks, + the GOB padding of the snapshots)
+    CHECK(s.fills[ETR_TF_FLUSHONLY] == 3 + 5 + 5 + 5 + 3 + 2 + 1);   // [3.3b] T[4]: level 0 never filled -> filled too CHECK(s.skip_geom == 1 && s.geom[ETR_TF_GEOM_LEVEL] == 1); CHECK(s.skip_fmt == 0);
+    CHECK(s.astc_fills == 24); CHECK(s.astc_zero >= 16); CHECK(s.astc_empty == 2);   // (level 1 of T[5]: 4x4 blocks, + the GOB padding of the snapshots)
     submit_now();
     for (int i = 0; i < 4; i++) for (unsigned l = 0; l < k_s[i].lv; l++) { const int ok = lvl_is(&T[i], g_obj[i], l, 0, (unsigned)(40 + i)); CHECK(ok); if (!ok) printf("  stream texture %d level %u\n", i, l); }
-    CHECK(img_zero(g_obj[4], 0, 0)); CHECK(lvl_is(&T[4], g_obj[4], 1, 0, 44) && lvl_is(&T[4], g_obj[4], 2, 0, 44));
+    CHECK(img_void(g_obj[4], 0, 0)); CHECK(lvl_is(&T[4], g_obj[4], 1, 0, 44) && lvl_is(&T[4], g_obj[4], 2, 0, 44));
     CHECK(lvl_is(&T[5], g_obj[5], 0, 0, 45)); CHECK(img_void(g_obj[5], 1, 0));
     CHECK(lvl_is(&T[6], g_obj[6], 0, 0, 46));
     CHECK(img_zero(g_obj[7], 0, 0) && img_zero(g_obj[8], 0, 0));
     usleep(2100000);
     etr_vkn_tex_census();   // T[7], T[8]: never filled -> named, then filled from storage
-    etr_vkn_texfill_stats(&s); CHECK(s.fills[ETR_TF_CENSUS] == 2); CHECK(s.astc_empty == 2);   // (+ T[8]: never written)
+    etr_vkn_texfill_stats(&s); CHECK(s.fills[ETR_TF_CENSUS] == 2); CHECK(s.astc_empty == 3);   // (+ T[8]: never written)
     submit_now();
     CHECK(lvl_is(&T[7], g_obj[7], 0, 0, 47)); CHECK(img_void(g_obj[8], 0, 0));
     etr_vkn_tex_census();   // nothing left
@@ -492,20 +492,24 @@ static void run_phys_mode(int mode) {
     // B: RGBA8 64x64, 4 levels, a partial stream (levels 2..3; the pointer at level 2): only those two (=1)
     T[1] = mk_v2tex(NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA8, 64, 64, 1, 4, 201, 0); tinit(g_obj[1], &T[1]);
     const uint64_t o2 = nvn_tex_level_offset(&T[1].d, 2);
+    phys2_write_levels(&T[1], 0, 2, 76);   // [3.3b] its "mip tail" (levels 0-1 here) already in the storage, no signal (fast45: the tail outside the stream's range)
     phys2_write_levels(&T[1], 2, 4, 71); flushonly(g_obj[1], phys2_of(T[1].mem + o2), (uint32_t)(T[1].L.size - o2));
     // C: its pages are not in our page map yet: the whole texture, the reason named
     T[2] = mk_v2tex(NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA8, 32, 32, 1, 1, 202, 1); tinit(g_obj[2], &T[2]);
     store_level(&T[2], 0, 0, 72); flushonly(g_obj[2], g_phys2 + (uint64_t)v2map(V2_PAGES - V2_UNMAPPED) * PG, (uint32_t)T[2].L.size);
     etr_tf_stats s; etr_vkn_texfill_stats(&s);
-    CHECK(s.fills[ETR_TF_FLUSHONLY] == (mode == 1 ? 5u + 2u + 1u : 5u + 4u + 1u));
+    CHECK(s.fills[ETR_TF_FLUSHONLY] == 5u + 4u + 1u);   // [3.3b] =1 too: B's levels 0-1 never filled -> filled from the storage with the range
+    if (mode == 1) {   // [3.3b] a later signal: the range only - levels 2-3 again, level 0 rewritten without being named stays as filled
+        phys2_write_levels(&T[1], 2, 4, 74); phys2_write_levels(&T[1], 0, 1, 75); flushonly(g_obj[1], phys2_of(T[1].mem + o2), (uint32_t)(T[1].L.size - o2));
+        etr_tf_stats s1; etr_vkn_texfill_stats(&s1); CHECK(s1.fills[ETR_TF_FLUSHONLY] == 5u + 4u + 1u + 2u);
+    }
     if (mode == 2) {   // a writer that names less than it wrote: level 0 of B written too, the pointer still at level 2 -> RANGE MISSED (and B filled whole)
         phys2_write_levels(&T[1], 0, 1, 73); flushonly(g_obj[1], phys2_of(T[1].mem + o2), (uint32_t)(T[1].L.size - o2));
     }
     submit_now();
     for (unsigned l = 0; l < 5; l++) CHECK(lvl_is(&T[0], g_obj[0], l, 0, 70));
-    CHECK(lvl_is(&T[1], g_obj[1], 2, 0, 71) && lvl_is(&T[1], g_obj[1], 3, 0, 71));
-    if (mode == 1) CHECK(img_zero(g_obj[1], 0, 0) && img_zero(g_obj[1], 1, 0));   // (the range: levels 0-1 never touched)
-    if (mode == 2) CHECK(lvl_is(&T[1], g_obj[1], 0, 0, 73));
+    CHECK(lvl_is(&T[1], g_obj[1], 2, 0, mode == 1 ? 74 : 71) && lvl_is(&T[1], g_obj[1], 3, 0, mode == 1 ? 74 : 71));
+    CHECK(lvl_is(&T[1], g_obj[1], 0, 0, mode == 2 ? 73 : 76) && lvl_is(&T[1], g_obj[1], 1, 0, 76));   // [3.3b] the tail: filled (fast45: undefined = magenta)
     CHECK(lvl_is(&T[2], g_obj[2], 0, 0, 72));
     if (mode == 1) {
         // D: a layer loop in one call (40 layers x 2 levels = 80 GetViewOffset): merged into one mark a level, every subresource exact
@@ -526,6 +530,8 @@ static void run_phys_mode(int mode) {
         // F: the reference fixtures (etr_vkn_frange_ref.py: the game's two stream decoders in unicorn): the written span is the request's
         // [+0, +0 + u32 +0x18) every time; the request as captured (its pointer rebased onto F's physical start) fills exactly the levels it overlaps
         T[5] = mk_v2tex(NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA8, 512, 256, 1, 10, 205, 0); tinit(g_obj[5], &T[5]);
+        for (unsigned l = 0; l < 10; l++) store_level(&T[5], l, 0, 79);
+        flushonly(g_obj[5], phys2_of(T[5].mem), (uint32_t)T[5].L.size);   // [3.3b] its first signal: every level (later: the range only)
         int used = 0;
         for (unsigned i = 0; i < sizeof k_frange_fix / sizeof *k_frange_fix; i++) {
             const frange_fix *x = &k_frange_fix[i];
@@ -710,19 +716,20 @@ int main(void) {
     HAS("NEVER filled but sampled: 0"); HAS("geometry 1 (level 1)"); HAS(RED "[vkn] texfill: skipped (geometry, level): texture #106 format 0x7b 20x20x1, 1 levels");
     HAS("asked by FlushTexels for level 7 layer 0");
     HAS(RED "[vkn] texfill: TexFlushOnly of texture #106 (format 0x7b 20x20, 1 levels, pool type -1): the written pointer");
-    HAS("TexFlushOnly fills (DM_VK_NATIVE_FLUSHRANGE=1): by the written range 6 (of them through the physical pages, pointer outside the storage: 0), whole texture 1 (not a virtual range of ours 1, written pages not mapped into the storage 0, fewer than 16 bytes 0, FLUSHRANGE=0 0), subresources 23");
+    HAS("TexFlushOnly fills (DM_VK_NATIVE_FLUSHRANGE=1): by the written range 6 (of them through the physical pages, pointer outside the storage: 0), whole texture 1 (not a virtual range of ours 1, written pages not mapped into the storage 0, fewer than 16 bytes 0, FLUSHRANGE=0 0), subresources 24 (of them never filled before, outside the range: 1)");
     HAS("census fallback: textures 1 (subresources 1, nothing fillable 0), never written (zero storage, filled as zero) 1 (subresources 1)"); HAS("all-zero ASTC blocks -> transparent black (DM_VK_NATIVE_TEXFILL_ASTC0)");
     CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     CHECK(strstr(out, "image memory cap 8192 MB") != NULL);   // [2.12] =1: the whole device-local heap (the mock's 8 GB)
     CHECK(run(run_phys1, "run_phys1", out, sizeof out) == 0);   // [3.3]
     HAS("[vkn] texfill (3.3): DM_VK_NATIVE_FLUSHRANGE=1 (TexFlushOnly fills the written range, a physical pointer through our page map)");
-    HAS("TexFlushOnly fills (DM_VK_NATIVE_FLUSHRANGE=1): by the written range 26 (of them through the physical pages, pointer outside the storage: 26), whole texture 1 (not a virtual range of ours 0, written pages not mapped into the storage 1, fewer than 16 bytes 0, FLUSHRANGE=0 0), subresources ");   // (A, B + the 24 reference fixtures)
+    HAS("TexFlushOnly fills (DM_VK_NATIVE_FLUSHRANGE=1): by the written range 28 (of them through the physical pages, pointer outside the storage: 28), whole texture 1 (not a virtual range of ours 0, written pages not mapped into the storage 1, fewer than 16 bytes 0, FLUSHRANGE=0 0), subresources ");   // (A, B x2, F's first + the 24 reference fixtures)
+    HAS("(of them never filled before, outside the range: 2)");   // [3.3b] B's tail
     HAS(RED "[vkn] texfill: TexFlushOnly of texture #202 (format 0x25 32x32, 1 levels, pool type -1): the written pointer"); HAS("the whole texture filled (the written pages are not mapped into its storage)");
     HAS("marks lost 0 (merged 122, collapsed to the whole texture 1)"); CHECK(strstr(out, "RANGE MISSED") == NULL); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     CHECK(run(run_phys2, "run_phys2", out, sizeof out) == 0);
     HAS("DM_VK_NATIVE_FLUSHRANGE=2 (check: the range derived and compared with the changed subresources, the whole texture filled)");
-    HAS("=2 check: signals 3, subresources 13 (outside the range 4), RANGE MISSED changed subresources: 1 signal(s) (on a first signal 0)");
+    HAS("=2 check (against what =1 fills: the range + never-filled subresources): signals 3, subresources 13 (not filled by =1 2; never filled, outside the range, filled by =1 2), RANGE MISSED changed subresources: 1 signal(s)");
     HAS(RED "[vkn] texfill: DM_VK_NATIVE_FLUSHRANGE=2: TexFlushOnly of texture #201 (format 0x25 64x64, 4 levels, pool type -1): the range"); HAS("missed 1 changed subresource(s) of 4 (first: level 0 layer 0");
     CHECK(count(out, "FLUSHRANGE=2: TexFlushOnly of texture") == 1); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     CHECK(run(run_phys0, "run_phys0", out, sizeof out) == 0);

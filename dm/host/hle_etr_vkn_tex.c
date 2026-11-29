@@ -172,6 +172,7 @@ typedef struct trec {
     uint64_t sig_ns, pend_ns, pend_pc, pend_lr; uint32_t unc, writes, sigs, li;   // li: index in g_live
     uint64_t reg_ns; uint32_t fills; uint8_t in_heap, used_draw;   // [2.12] first registration, subresources filled, in a heap / fetched by a draw
     uint8_t fb;                   // [2.12b] the census fallback tried it (once a texture)
+    uint64_t fmask;               // [3.3b] subresources ever filled (bit i = layer * levels + level, i < 63; bit 63 = the whole texture once)
     uint8_t al;                   // [С4/1 fast30] its image is another texture's over the same storage (hle_etr_vkn_alias.c); vf = its own format
     uint32_t ids[4]; uint8_t idp[4], nids, ids_over;   // [С4/1 fast28] the (pool, id) entries it was registered at (FAULTCHECK bit 1); over 4: a scan at finalize
 } trec;
@@ -241,11 +242,32 @@ static _Atomic uint64_t c_tf_noview_out, c_tf_fo_queued, c_tf_marks_lost, c_tf_u
 enum { FSTRIPES = 64 };
 static pthread_mutex_t g_fmu[FSTRIPES] = {[0 ... FSTRIPES - 1] = PTHREAD_MUTEX_INITIALIZER};
 static pthread_mutex_t *fmu_of(const void *o) { return &g_fmu[(uint32_t)(((uint64_t)(uintptr_t)o >> 4) * 0x9e3779b97f4a7c15ull >> 58)]; }
+// [3.3b 29.11] the subresources of a texture ever filled (trec.fmask): TexFlushOnly's range fill adds every one never filled (its image is
+// undefined there, the storage is what NVN samples). Recorded where it is cheap (whole fills, marks, TexFlushOnly); a fill not recorded only
+// makes a later TexFlushOnly fill that subresource again (never fewer).
+static uint64_t fm_get(const etr_tf_tex *t) {
+    pthread_mutex_lock(&g_tmu); const int i = tr_find(t->obj); const uint64_t m = i >= 0 && g_tr[i].serial == t->serial ? g_tr[i].fmask : 0; pthread_mutex_unlock(&g_tmu);
+    return m;
+}
+static void fm_or(const etr_tf_tex *t, uint64_t bits) {
+    if (!bits) return;
+    pthread_mutex_lock(&g_tmu); const int i = tr_find(t->obj); if (i >= 0 && g_tr[i].serial == t->serial) g_tr[i].fmask |= bits; pthread_mutex_unlock(&g_tmu);
+}
+static unsigned fm_levels(const etr_tf_tex *t) { return (t->d.flags & NVN_TEXTURE_FLAGS_LINEAR) || t->d.target == NVN_TEXTURE_TARGET_BUFFER ? 1 : t->d.levels ? (unsigned)t->d.levels : 1; }
+static uint64_t fm_bits(const etr_tf_tex *t, unsigned level, unsigned layer0, unsigned nlayers) {   // (nlayers 0: to the last layer)
+    nvn_texlayout L; nvn_tex_layout(&t->d, &L);
+    const unsigned lv = fm_levels(t), layers = (t->d.flags & NVN_TEXTURE_FLAGS_LINEAR) || t->d.target == NVN_TEXTURE_TARGET_BUFFER || !L.layers ? 1 : L.layers;
+    const unsigned l1 = !nlayers || layer0 + nlayers > layers ? layers : layer0 + nlayers;
+    uint64_t b = 0;
+    for (unsigned ly = layer0; ly < l1; ly++) { const unsigned i = ly * lv + level; if (i < 63) b |= 1ull << i; }
+    return b;
+}
 // every level, every layer of t (a LINEAR texture: its one subresource)
 static int tf_whole(const etr_tf_tex *t, int kind) {
     const unsigned lv = (t->d.flags & NVN_TEXTURE_FLAGS_LINEAR) ? 1 : t->d.levels ? (unsigned)t->d.levels : 1;
     int n = 0;
     for (unsigned l = 0; l < lv; l++) n += etr_vkn_texfill(t, kind, l, 0, 0);
+    if (n) fm_or(t, ~0ull);   // [3.3b]
     return n;
 }
 // fill (level, layers) of the texture object `tex` (nlayers 0 = from layer0 to the last)
@@ -253,7 +275,7 @@ static int tf_fill(const void *tex, int kind, unsigned level, unsigned layer0, u
     pthread_mutex_t *m = fmu_of(tex); pthread_mutex_lock(m);
     etr_tf_tex t; int n = 0;
     if (!tf_get(tex, &t)) atomic_fetch_add_explicit(&c_tf_unknown, 1, memory_order_relaxed);
-    else { n = etr_vkn_texfill(&t, kind, level, layer0, nlayers); tf_done(&t, n); }
+    else { n = etr_vkn_texfill(&t, kind, level, layer0, nlayers); tf_done(&t, n); if (n) fm_or(&t, fm_bits(&t, level, layer0, nlayers)); }
     pthread_mutex_unlock(m);
     return n;
 }
@@ -428,7 +450,7 @@ enum { FO_NOTVIRT, FO_UNMAPPED, FO_SMALL, FO_OLD, FO_WHY_N };
 static const char *const k_fo_why[FO_WHY_N] = {"the storage is not a virtual range of ours", "the written pages are not mapped into its storage",
                                                "fewer than 16 bytes", "DM_VK_NATIVE_FLUSHRANGE=0"};
 static _Atomic uint64_t c_tf_fo_range, c_tf_fo_phys, c_tf_fo_whole, c_tf_fo_outside, c_tf_fo_subres, c_tf_fo_why[FO_WHY_N]; static _Atomic int g_fo_red;
-static _Atomic uint64_t c_fv_sig, c_fv_sub, c_fv_bad, c_fv_first_bad, c_fv_saved; static _Atomic int g_fv_red;
+static _Atomic uint64_t c_fv_sig, c_fv_sub, c_fv_bad, c_fv_never, c_fv_saved; static _Atomic int g_fv_red;   // [3.3b] c_fv_never: never-filled subresources outside the range
 int etr_vkn_tex_flushrange_level(void) { return g_frange; }
 void etr_vkn_tex_flushrange_set(int v) { g_frange = v < 0 ? 0 : v > 2 ? 2 : v; }
 // the storage span of every subresource (layer-major as etr_vkn_texfill_range; a LINEAR / buffer texture: one), clamped to the storage
@@ -464,12 +486,20 @@ static void fo_verify(const etr_tf_tex *t, uint64_t off, uint64_t len) {
     const int first = r->n != n || !r->h;
     if (first) { free(r->h); r->h = calloc(n ? n : 1, sizeof *r->h); r->n = r->h ? n : 0; }
     r->serial = t->serial;
+    // [3.3b] judged against what =1 fills: the range + every subresource never filled (trec.fmask before this signal; > 63 subresources:
+    // all of them until one whole fill). Round 1 judged a first signal against zero storage and reported the non-zero tail apart ("on a first
+    // signal", not counted as missed): exactly the subresources =1 left unfilled (fast45 magenta) - now they are what =1 fills, and a change
+    // outside that set is RANGE MISSED, first signal or not.
+    const uint64_t fm = fm_get(t); const int big = n > 63;
     unsigned bad = 0, inr = 0, bad_sub = 0;
     for (unsigned i = 0; i < n; i++) {
         int nz; const uint64_t h = fv_hash(t->mem + sp[i][0], sp[i][1] - sp[i][0], &nz);
-        const int in = sp[i][1] > sp[i][0] && sp[i][0] < off + len && off < sp[i][1];
+        const int never = big ? !(fm >> 63) : !((fm >> i) & 1);
+        const int inrange = sp[i][1] > sp[i][0] && sp[i][0] < off + len && off < sp[i][1], in = inrange || never;
         inr += (unsigned)in;
-        const int changed = first ? nz : h != r->h[i];
+        if (never && !inrange) atomic_fetch_add_explicit(&c_fv_never, 1, RLX);
+        const int changed = !first && h != r->h[i];   // (a first signal: never-filled ones are in the set, filled ones cannot be judged yet)
+        (void)nz;
         if (changed && !in) { if (!bad) bad_sub = i; bad++; }
         if (r->h) r->h[i] = h;
     }
@@ -477,12 +507,39 @@ static void fo_verify(const etr_tf_tex *t, uint64_t off, uint64_t len) {
     pthread_mutex_unlock(&g_fv_mu);
     atomic_fetch_add_explicit(&c_fv_sig, 1, RLX); atomic_fetch_add_explicit(&c_fv_sub, n, RLX); atomic_fetch_add_explicit(&c_fv_saved, n - inr, RLX);
     if (bad) {
-        atomic_fetch_add_explicit(first ? &c_fv_first_bad : &c_fv_bad, 1, RLX);
+        atomic_fetch_add_explicit(&c_fv_bad, 1, RLX);
         if (atomic_fetch_add(&g_fv_red, 1) < 8)
             LOG(RED "[vkn] texfill: DM_VK_NATIVE_FLUSHRANGE=2: TexFlushOnly of texture #%llu (format %#x %ux%u, %u levels, pool type %d): the range %#llx+%#llx missed %u changed subresource(s) of %u (first: level %u layer %u, storage %#llx..%#llx)%s",
                 (unsigned long long)t->serial, t->d.format, t->d.width, t->d.height, t->d.levels, t->ptype, (unsigned long long)off, (unsigned long long)len, bad, n,
-                bad_sub % nlv, bad_sub / nlv, (unsigned long long)blo, (unsigned long long)bhi, first ? " (its first TexFlushOnly: judged against zero storage)" : "");
+                bad_sub % nlv, bad_sub / nlv, (unsigned long long)blo, (unsigned long long)bhi, "");
     }
+}
+// [3.3b 29.11] PHONE fast45 (s3-2-new / s3-4-new): magenta / pink rims and lettering on the arches with =1, none with =2 / =0. The streams
+// write only their levels (#10530 ASTC 40x40, 4 levels: 0+0x400 = level 0), the mip tail is ALREADY in the storage at the first signal (=2:
+// 11 631 of 13 164 first signals had non-zero subresources outside the range; never a change outside it later) - written earlier without a
+// signal, or left in recycled physical pages: on Switch the GPU samples those bytes; our image there was never filled = undefined (ASTC:
+// the error colour). Now the range fill also fills every subresource of the texture never filled before (trec.fmask), from its storage; a
+// texture of more than 63 subresources: the whole texture until it was filled whole once.
+static _Atomic uint64_t c_tf_fo_first;   // subresources outside the range filled because they were never filled
+static int fo_fill(const etr_tf_tex *t, uint64_t off, uint64_t len) {
+    static __thread uint64_t sp[64][2]; unsigned nlv = 1;
+    const uint64_t m = fm_get(t);
+    nvn_texlayout L; nvn_tex_layout(&t->d, &L);
+    const unsigned levels = fm_levels(t), layers = (t->d.flags & NVN_TEXTURE_FLAGS_LINEAR) || t->d.target == NVN_TEXTURE_TARGET_BUFFER || !L.layers ? 1 : L.layers;
+    if ((uint64_t)levels * layers > 63) {
+        if (!(m >> 63)) { const int n = tf_whole(t, ETR_TF_FLUSHONLY); atomic_fetch_add_explicit(&c_tf_fo_first, (uint64_t)n, RLX); return n; }
+        return etr_vkn_texfill_range(t, ETR_TF_FLUSHONLY, off, len);
+    }
+    const unsigned ns = fo_subs(t, sp, 64, &nlv);
+    int n = 0; uint64_t got = 0;
+    for (unsigned i = 0; i < ns; i++) {
+        const int in = sp[i][1] > sp[i][0] && sp[i][0] < off + len && off < sp[i][1], never = !((m >> i) & 1);
+        if (!in && !never) continue;
+        const int k = etr_vkn_texfill(t, ETR_TF_FLUSHONLY, i % nlv, i / nlv, 1);
+        if (k > 0) { got |= 1ull << i; n += k; if (!in) atomic_fetch_add_explicit(&c_tf_fo_first, (uint64_t)k, RLX); }
+    }
+    fm_or(t, got);
+    return n;
 }
 static void flushonly_fill(uint64_t a0, uint64_t a1) {
     const uint8_t *o = (const uint8_t *)(uintptr_t)a0, *rq = (const uint8_t *)(uintptr_t)a1;
@@ -510,7 +567,7 @@ static void flushonly_fill(uint64_t a0, uint64_t a1) {
         if (!inside) atomic_fetch_add_explicit(&c_tf_fo_outside, 1, RLX);
         if (why < 0) {
             if (mode == 2) { fo_verify(&t, off, len); n = tf_whole(&t, ETR_TF_FLUSHONLY); }   // (=2: derived and checked, filled whole)
-            else n = etr_vkn_texfill_range(&t, ETR_TF_FLUSHONLY, off, len);
+            else n = fo_fill(&t, off, len);   // [3.3b] the range + every subresource never filled
             atomic_fetch_add_explicit(&c_tf_fo_range, 1, RLX);
             if (phys) atomic_fetch_add_explicit(&c_tf_fo_phys, 1, RLX);
         } else {
@@ -1353,19 +1410,20 @@ void etr_vkn_tex_census(void) {
         etr_vkn_texfill_census(nf - nz, nb);
         pthread_mutex_unlock(&g_census_mu);
         const uint64_t a = atomic_load(&c_tf_noview_out), q = atomic_load(&c_tf_fo_queued), u = atomic_load(&c_tf_unknown), ml = atomic_load(&c_tf_marks_lost), rl = atomic_load(&c_tf_rfill_lost);
-        const uint64_t fo_whole = atomic_load(&c_tf_fo_whole), fb = atomic_load(&c_tf_fb_tex), fvb = atomic_load(&c_fv_bad), fvf = atomic_load(&c_fv_first_bad);
+        const uint64_t fo_whole = atomic_load(&c_tf_fo_whole), fb = atomic_load(&c_tf_fb_tex), fvb = atomic_load(&c_fv_bad), fvn = atomic_load(&c_fv_never);
         char fv[256] = "";
-        if (g_frange == 2) snprintf(fv, sizeof fv, "; =2 check: signals %llu, subresources %llu (outside the range %llu), RANGE MISSED changed subresources: %llu signal(s) (on a first signal %llu)",
-                                    (unsigned long long)atomic_load(&c_fv_sig), (unsigned long long)atomic_load(&c_fv_sub), (unsigned long long)atomic_load(&c_fv_saved), (unsigned long long)fvb, (unsigned long long)fvf);
+        if (g_frange == 2) snprintf(fv, sizeof fv, "; =2 check (against what =1 fills: the range + never-filled subresources): signals %llu, subresources %llu (not filled by =1 %llu; never filled, outside the range, filled by =1 %llu), RANGE MISSED changed subresources: %llu signal(s)",
+                                    (unsigned long long)atomic_load(&c_fv_sig), (unsigned long long)atomic_load(&c_fv_sub), (unsigned long long)atomic_load(&c_fv_saved), (unsigned long long)fvn, (unsigned long long)fvb);
         LOG("%s[vkn] texfill signals: GetViewOffset outside the upload functions (a level pointer handed out) %llu, TexFlushOnly to the engine's upload queue %llu, "
             "TexFlushOnly fills (DM_VK_NATIVE_FLUSHRANGE=%d): by the written range %llu (of them through the physical pages, pointer outside the storage: %llu), "
-            "whole texture %llu (not a virtual range of ours %llu, written pages not mapped into the storage %llu, fewer than 16 bytes %llu, FLUSHRANGE=0 %llu), subresources %llu%s; "
+            "whole texture %llu (not a virtual range of ours %llu, written pages not mapped into the storage %llu, fewer than 16 bytes %llu, FLUSHRANGE=0 %llu), subresources %llu "
+            "(of them never filled before, outside the range: %llu)%s; "
             "census fallback: textures %llu (subresources %llu, nothing fillable %llu), never written (zero storage, filled as zero) %llu (subresources %llu); "
             "signals on textures we do not know %llu; marks lost %llu (merged %llu, collapsed to the whole texture %llu), range fills lost %llu",
-            ml || rl || fo_whole || fb || fvb || fvf ? RED : "", (unsigned long long)a, (unsigned long long)q, g_frange,
+            ml || rl || fo_whole || fb || fvb ? RED : "", (unsigned long long)a, (unsigned long long)q, g_frange,
             (unsigned long long)atomic_load(&c_tf_fo_range), (unsigned long long)atomic_load(&c_tf_fo_phys), (unsigned long long)fo_whole,
             (unsigned long long)atomic_load(&c_tf_fo_why[FO_NOTVIRT]), (unsigned long long)atomic_load(&c_tf_fo_why[FO_UNMAPPED]), (unsigned long long)atomic_load(&c_tf_fo_why[FO_SMALL]),
-            (unsigned long long)atomic_load(&c_tf_fo_why[FO_OLD]), (unsigned long long)atomic_load(&c_tf_fo_subres), fv,
+            (unsigned long long)atomic_load(&c_tf_fo_why[FO_OLD]), (unsigned long long)atomic_load(&c_tf_fo_subres), (unsigned long long)atomic_load(&c_tf_fo_first), fv,
             (unsigned long long)fb, (unsigned long long)atomic_load(&c_tf_fb_sub), (unsigned long long)atomic_load(&c_tf_fb_empty),
             (unsigned long long)atomic_load(&c_tf_fb_zero), (unsigned long long)atomic_load(&c_tf_fb_zero_sub),
             (unsigned long long)u, (unsigned long long)ml, (unsigned long long)atomic_load(&c_tf_marks_merged), (unsigned long long)atomic_load(&c_tf_marks_collapsed), (unsigned long long)rl);
