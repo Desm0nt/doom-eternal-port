@@ -282,6 +282,7 @@ int etr_vkn_ncull_full_on(void) __attribute__((weak));        // [cull4 28.11] h
 void etr_vkn_ncull_surf(uint64_t ind, uint64_t ib, uint32_t count, int nvn_itype, const uint8_t *vb16, int nvb) __attribute__((weak));   // [cull5 28.11] CULL=2
 int etr_vkn_ncull_mode(void) __attribute__((weak));
 int etr_vkn_ncull_full_at(uint64_t ind) __attribute__((weak));
+int etr_vkn_ncull_small(int ctx, uint32_t count) __attribute__((weak));   // [cullperf 29.11]
 // W_Draw_B 0x328b0d0 (kind 0), W_Draw_C 0x328b4c0 (1), W_DrawInd 0x328b898 (2)
 // [cull4 28.11] W_DrawInd while the compute cull's safety latch is on: a surface whose record is the cull's is drawn as W_Draw_B with zero
 // slots draws it (its full list under the condition: the loader's fwd_direct form) - the game's own shading loop, other callers
@@ -291,6 +292,7 @@ static void tw_bci(int kind, uint8_t *st, const uint8_t *rec, const uint8_t *P, 
     const int b_itype = kind == 0 ? I32(P, 0x98) : 1, b_prim = kind == 0 ? I32(P, 0x9c) : 4;
     const int full = kind == 2 && etr_vkn_ncull_full_on && etr_vkn_ncull_full_on() && etr_vkn_ncull_full_at;
     const int surf = kind == 2 && etr_vkn_ncull_surf && etr_vkn_ncull_mode && etr_vkn_ncull_mode() == 2;   // [cull5 28.11] the per-surface check (CULL=2)
+    const int smallq = kind == 2 && etr_vkn_ncull_small && etr_vkn_ncull_mode && etr_vkn_ncull_mode();   // [cullperf 29.11] DM_VK_NATIVE_CULL_MIN
     ubo_rec(st, rec);
     etr_vkn_ddraw hd, *h = NULL;   // [dl 28.11] DM_VK_NATIVE_DIRECTDRAW: the context once for the call
     if (dd_ok(kind == 2) && etr_vkn_draw_direct_open(PTR(st, 0x5b8), &hd)) h = &hd;
@@ -302,7 +304,7 @@ static void tw_bci(int kind, uint8_t *st, const uint8_t *rec, const uint8_t *P, 
         else memcpy(st + 0xa, p14, 14);
         if (kind == 2) {
             const uint64_t ia = s0 + (uint64_t)(int64_t)(int32_t)((uint32_t)s1 + 0x14u * i);
-            if (full && etr_vkn_ncull_full_at(ia)) t_draw3(st, geo, P, 0, I32(P, 0x9c), I32(P, 0x98), 0, 0, h);   // [cull4] W_Draw_B's draw
+            if ((full && etr_vkn_ncull_full_at(ia)) || (smallq && etr_vkn_ncull_small(-1, U32(geo, 0xc4)))) t_draw3(st, geo, P, 0, I32(P, 0x9c), I32(P, 0x98), 0, 0, h);   // [cull4] W_Draw_B's draw; [cullperf] a surface the pre-pass fed no packet
             else {
                 t_draw3(st, geo, P, 1, 4, 1, s2, ia, h);
                 if (surf) etr_vkn_ncull_surf(ia, idx_addr(geo), U32(geo, 0xc4), I32(P, 0x98), st + 0x270, I32(st, 0x268));   // [cull5] the record against the surface's own list

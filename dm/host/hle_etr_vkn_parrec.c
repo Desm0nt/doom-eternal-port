@@ -16,7 +16,8 @@
 // worker threads, each calling the original function with chunk index 1 (setup skipped) and its own range; then the parent's recording is
 // split (vkn_mtf_split: part A, the chunks in order, the tail) and the engine's call gets an empty range: its tail (SaveZCull, ReportValue,
 // viewport / scissor) records into the tail. GPU order = part A (setup), the chunks in list order, the tail: what one thread recorded.
-// Not split (the original range): DM_VK_NATIVE_CULL on (the pre-pass only), PARREC 0, a recorder that is not ours, a list shorter than DM_VK_NATIVE_PARREC_MIN, the other drawing
+// Not split (the original range): DM_VK_NATIVE_CULL on with DM_VK_NATIVE_CULL_PARREC=0 (the pre-pass only; [cullperf 29.11] =1 default: split,
+// the chunks' cull batches dispatched at the head of the tail), PARREC 0, a recorder that is not ours, a list shorter than DM_VK_NATIVE_PARREC_MIN, the other drawing
 // mode (byte [[arg+8]+8] != 0), PROF on, a second split of the same recording, a chunk that could not begin.
 // =2: the check on the phone: split on odd frames only, the even ones serial (A/B in one run: timeline / draw lines of both kinds of frame);
 // the exact check is the host test (etr_vkn_parrec_test.c: the mock's journal of the split frame = the serial one).
@@ -59,6 +60,8 @@ uint64_t etr_vkn_rec_serial(etr_vkn_rec *r);
 uint64_t etr_vkn_frame_presents(void) __attribute__((weak));
 int vkn_mprof_level(void) __attribute__((weak));
 int etr_vkn_ncull_mode(void) __attribute__((weak));   // [3.15б] its pre-pass packets are gathered from DEPTH_OCCLUSION's recorder: no pre-pass split while it runs
+int etr_vkn_ncull_par(void) __attribute__((weak));    // [cullperf 29.11] =1: the chunks note their own batches, dispatched in the tail (below)
+int etr_vkn_ncull_chunks_flush(int parent, const uint32_t *chunk_ctx, uint32_t n, VkCommandBuffer tail_cb) __attribute__((weak));
 
 typedef void (*rb_fn)(void *job, void *arg);
 typedef struct {   // the job struct the loop reads (as 0x326c610 builds it): +0 -> 16 zero bytes, +8 -> {1, counter}, +0x10 i, +0x14 limit, +0x18 / +0x1c 0
@@ -143,7 +146,8 @@ static int note_not(int w, int why, int32_t n, int32_t i, uint64_t *out) { atomi
 static int split(int w, uint8_t *job, uint8_t *arg, const uint8_t *list, int32_t i, int32_t n, uint64_t *out) {
     if (!g_on || !g_mode || !(g_which & (1 << w))) return note_not(w, R_OFF, n, i, out);
     if (i != 0 || n < g_min) return note_not(w, R_SMALL, n, i, out);
-    if (w == 0 && etr_vkn_ncull_mode && etr_vkn_ncull_mode()) return note_not(w, R_CULL, n, i, out);
+    const int cull = w == 0 && etr_vkn_ncull_mode && etr_vkn_ncull_mode();
+    if (cull && !(etr_vkn_ncull_par && etr_vkn_ncull_par() && etr_vkn_ncull_chunks_flush)) return note_not(w, R_CULL, n, i, out);   // [cullperf] =0: as before
     const uint8_t *flags = *(const uint8_t *const *)(arg + 8);
     if (w == 1 && flags && flags[8]) return note_not(w, R_FLAG, n, i, out);   // (the other drawing mode of the shading: chunks >= 1 draw nothing there)
     const uint8_t *ctx0 = (const uint8_t *)(uintptr_t)**(const uint64_t *const *)arg;
@@ -200,6 +204,9 @@ static int split(int w, uint8_t *job, uint8_t *arg, const uint8_t *list, int32_t
     if (rc == 0) {
         const VkCommandBuffer cb = etr_vkn_rec_cb(p); const uint64_t rid = etr_vkn_rec_serial(p);
         etr_vkn_ops_fork(pi, pi, cb, rid); etr_vkn_state_fork(pi, pi); etr_vkn_draw_fork(pi, pi, (void *)cb, rid);
+        // [cullperf 29.11] the compute cull's batches of the chunks (their passes kept them): one dispatch run at the head of the tail, outside
+        // any pass, before anything reads the records (OPAQUE, a later context of the same submission)
+        if (cull) etr_vkn_ncull_chunks_flush(pi, ins, (uint32_t)K, cb);
         g_last_serial[w] = rid;
         atomic_fetch_add_explicit(&c_splits[w], 1, RLX); atomic_fetch_add_explicit(&c_chunks[w], (uint64_t)K, RLX); atomic_fetch_add_explicit(&c_surf[w], (uint64_t)n, RLX);
         atomic_fetch_add_explicit(&c_wall_ns[w], vkn_now_ns() - t0, RLX); atomic_fetch_add_explicit(&c_sum_ns[w], sum, RLX);

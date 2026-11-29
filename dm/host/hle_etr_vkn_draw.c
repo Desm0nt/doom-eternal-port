@@ -228,6 +228,7 @@ __attribute__((weak)) void etr_vkn_gsdead_note_kept(int rc) { (void)rc; }
 // [3.15б 27.11] hle_etr_vkn_ncull.c (weak: a link without it notes nothing; the stage then stays - tricull asks the writer)
 __attribute__((weak)) void etr_vkn_ncull_note(int ctx, VkCommandBuffer cb, uint64_t serial, const etr_vkn_ncull_in *in) { (void)ctx; (void)cb; (void)serial; (void)in; }
 __attribute__((weak)) int etr_vkn_ncull_pending(int ctx) { (void)ctx; return 0; }
+__attribute__((weak)) int etr_vkn_ncull_small(int ctx, uint32_t count) { (void)ctx; (void)count; return 0; }   // [cullperf 29.11]
 __attribute__((weak)) void etr_vkn_ncull_flush(int ctx, VkCommandBuffer cb, int why) { (void)ctx; (void)cb; (void)why; }
 __attribute__((weak)) void etr_vkn_ncull_census(void) {}
 __attribute__((weak)) int etr_vkn_ncull_draw_ib(uint64_t ib, uint64_t ind, VkBuffer *buf, uint64_t *off) { (void)ib; (void)ind; (void)buf; (void)off; return 0; }   // [3.15б fix]
@@ -2424,6 +2425,7 @@ static int nc_fill(dctx *c, int i, const gprog *g, const etr_vkn_ops_ctx *st, ui
 }
 static void nc_note(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, const gprog *g, const etr_vkn_ops_ctx *st, uint64_t ib, uint32_t isz, int count, const float vp[4], const vkn_rp_info *pi, int prim) {
     etr_vkn_ncull_in in; float rows[64 * 4];
+    if (count > 0 && etr_vkn_ncull_small(i, (uint32_t)count)) return;   // [cullperf 29.11] below DM_VK_NATIVE_CULL_MIN: no packet; the shading draws the surface's list directly
     if (!nc_fill(c, i, g, st, ib, isz, count, vp, pi, prim, &in, rows)) etr_vkn_ncull_note(i, cb, etr_vkn_rec_serial(r), &in);
 }
 // [cull3 28.11] a pre-pass draw whose culling GS is in its pipeline (kept by 3.15's verdict, or a DM_VK_NATIVE_TRICULL=2 frame): the GS

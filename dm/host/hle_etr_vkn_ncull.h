@@ -121,6 +121,18 @@ void etr_vkn_ncull_note(int ctx, VkCommandBuffer cb, uint64_t serial, const etr_
 int etr_vkn_ncull_pending(int ctx);                         // packets wait for a dispatch
 void etr_vkn_ncull_flush(int ctx, VkCommandBuffer cb, int why);   // outside a render pass: the dispatch of the batch
 void etr_vkn_ncull_census(void);
+// [cullperf 29.11] The cost cuts (docs/CULLPERF_2026-11-29.md):
+// DM_VK_NATIVE_CULL_MIN (default 256): a pre-pass draw of fewer indices than 3 x MIN is not handed to the kernel at all (no note, no
+// record write) and the shading draws that surface's full list DIRECTLY (W_Draw_B, the fwd_direct form) - both sides decide by the same
+// number, the surface's index count (the pre-pass list is the surface's own: cull5 census "same address" 100 %). 0 = every draw (old).
+// small: 1 = a list of `count` indices is below the bar (counted for recorder ctx; ctx < 0: not counted - the shading side).
+int etr_vkn_ncull_small(int ctx, uint32_t count);
+int etr_vkn_ncull_small_run(const uint8_t *geo, int32_t n);   // the shading loop: any of n surfaces (geo + 0x148 i, index count at +0xc4) below the bar
+// DM_VK_NATIVE_CULL_PARREC (default 1): the P3 chunk recorders of the pre-pass note their packets in their own batches (no dispatch at
+// their pass ends); after the split the parent calls this on its tail buffer: ONE barrier, one pipeline bind, the chunks' dispatches, one
+// barrier (=0: the pre-pass is not split while the cull is on, as before). Returns the chunks dispatched.
+int etr_vkn_ncull_chunks_flush(int parent, const uint32_t *chunk_ctx, uint32_t n, VkCommandBuffer tail_cb);
+int etr_vkn_ncull_par(void);   // DM_VK_NATIVE_CULL_PARREC as read (0 / 1)
 // [3.15б fix 27.11] an indirect draw (the shading pass): 1 = ib is the s1 of records the kernel writes and ind one of them: bind the index
 // buffer at (*buf, *off), the view of that record's list (the pieces the kernel's runs use; s1 of a virtual pool need not be one piece);
 // 0 = the usual resolution; -1 = such a record whose view cannot be bound (the kernel lost its packets: count 0)

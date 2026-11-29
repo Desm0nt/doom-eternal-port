@@ -15,6 +15,7 @@
 //            end hook, before an indirect draw), a recording ended without a dispatch, part reuse across a ring of two command buffers;
 //   verify   mode 2: the sampled packets checked at the part's reuse (0 mismatches), and a flipped bit is found.
 #include <cmath>
+#include <pthread.h>
 #include <ctime>
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +29,7 @@
 #include <vulkan/vulkan.h>
 extern "C" {
 #include "../hle_etr_vkn_ncull.h"
+#include "../hle_etr_vkn_ctx.h"
 #include "../../gfx/vkn/vkn.h"
 }
 static int g_checks, g_fails;
@@ -47,6 +49,7 @@ static uint64_t g_frame = 10;
 static int g_flip_one;   // the emulated kernel flips the visibility of one sampled triangle (verify must see it)
 static uint64_t g_disp, g_barriers, g_binds;
 extern "C" {
+void etr_vkn_ncull_test_cfg(int tests, int min, int par, int bar);   // [cullperf 29.11]
 int dm_vk_bda_vkn = 1;
 const vkn_dev *vkn_device(void) { return &g_dev; }
 int vkn_mem_type(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags prefer) { (void)bits; (void)want; (void)prefer; return 0; }
@@ -956,6 +959,69 @@ static void t_rgb16_exact() {
     etr_vkn_ncull_test_every(16);
     printf("rgb16_exact: 6-byte fetch + verify vertex N-1 (nvx=100, v_skip=0, v_pkt=1): as expected\n");
 }
+// [cullperf 29.11] the cost cuts: (1) P3 chunk recorders of the pre-pass keep their batches at their pass ends and the parent dispatches them
+// all at the head of its tail - one barrier pair, one bind, the records written as by a per-pass flush; =0 flushes at the chunk's pass end;
+// CULL=2 gives every batch its own pair. (2) DM_VK_NATIVE_CULL_MIN: the bar both sides use (index count < 3 x MIN), off at CULL=0.
+// (3) chunk threads noting at once (TSan): the per-recorder counters, the shared ledger / pairs, then one tail flush.
+static void cp_note(int ctx, VkCommandBuffer cb, uint64_t serial, etr_vkn_ncull_in in, uint32_t slot) { in.word = slot; etr_vkn_ncull_note(ctx, cb, serial, &in); }
+struct CpArg { int ctx; VkCommandBuffer cb; etr_vkn_ncull_in in; uint32_t slot0; };
+static void *cp_thread(void *a) { CpArg *c = (CpArg *)a; for (uint32_t k = 0; k < 200; k++) cp_note(c->ctx, c->cb, 900, c->in, c->slot0 + k); if (g_after) g_after(c->cb, (uint32_t)c->ctx); return nullptr; }
+static void t_cullperf() {
+    etr_vkn_ncull_test_reset(1, 1); etr_vkn_ncull_test_cfg(5, 256, 1, 1);
+    memset(g_arena, 0, 2u << 20);
+    uint8_t *s0 = g_arena, *s1 = g_arena + (1u << 20), *vb = g_arena + (8u << 20);
+    float q[3 * 4] = {0, 0, 5, 1, 1, 0, 5, 1, 0, 1, 5, 1}; memcpy(vb, q, sizeof q);
+    static uint16_t ib[3] = {0, 1, 2};
+    for (uint32_t r = 0; r < 1000; r++) { uint32_t w[5] = {0, 1, 16 + 8 * r, 0, 0}; memcpy(s0 + (size_t)r * 20, w, 20); }
+    etr_vkn_ncull_in in{}; in.vs_key = 0x1234;   // (identity packets: every triangle appended - the record count says who dispatched)
+    in.s0 = {(uint64_t)(uintptr_t)s0, 16384 * 20}; in.s1 = {(uint64_t)(uintptr_t)s1, 1u << 20}; in.ib = (uint64_t)(uintptr_t)ib; in.isz = 2; in.count = 3;
+    in.nvn_fmt = 1; in.stride = 16; in.vb = {(uint64_t)(uintptr_t)vb, sizeof q};
+    const int C0 = ETR_CTX_CHUNK0;
+    const VkCommandBuffer cA = (VkCommandBuffer)(uintptr_t)0x2a0, cB = (VkCommandBuffer)(uintptr_t)0x2b0, tail = (VkCommandBuffer)(uintptr_t)0x2c0;
+    auto cnt = [&](uint32_t r) { uint32_t w; memcpy(&w, s0 + (size_t)r * 20, 4); return w; };
+    cp_note(C0, cA, 700, in, 1); cp_note(C0, cA, 700, in, 2); cp_note(C0 + 1, cB, 701, in, 3);
+    const uint64_t b0 = g_barriers, n0 = g_binds, d0 = etr_vkn_ncull_stat("disp");
+    if (g_after) { g_after(cA, (uint32_t)C0); g_after(cB, (uint32_t)(C0 + 1)); }   // the chunks' pass ends: kept
+    CHECK(etr_vkn_ncull_pending(C0) && etr_vkn_ncull_pending(C0 + 1)); CHECK_EQ(cnt(1), 0); CHECK_EQ(g_barriers, b0);
+    const uint32_t ch[3] = {(uint32_t)C0, (uint32_t)(C0 + 1), (uint32_t)(C0 + 2)};
+    CHECK_EQ(etr_vkn_ncull_chunks_flush(5, ch, 3, tail), 2);
+    CHECK_EQ(cnt(1), 3); CHECK_EQ(cnt(2), 3); CHECK_EQ(cnt(3), 3);
+    CHECK_EQ(g_barriers - b0, 2); CHECK_EQ(g_binds - n0, 1); CHECK_EQ(etr_vkn_ncull_stat("disp") - d0, 2);
+    CHECK(!etr_vkn_ncull_pending(C0) && !etr_vkn_ncull_pending(C0 + 1));
+    CHECK_EQ(etr_vkn_ncull_stat("chunks_flush"), 1); CHECK_EQ(etr_vkn_ncull_stat("chunks_disp"), 2);
+    { const uint16_t *l = (const uint16_t *)s1 + 16 + 8 * 3; CHECK(l[0] == 0 && l[1] == 1 && l[2] == 2); }
+    CHECK_EQ(etr_vkn_ncull_chunks_flush(5, ch, 3, tail), 0);   // (nothing pending: no commands)
+    // =0: the chunk's pass end dispatches at once (the old placement)
+    etr_vkn_ncull_test_cfg(5, 256, 0, 1);
+    cp_note(C0, cA, 702, in, 4); if (g_after) g_after(cA, (uint32_t)C0); CHECK_EQ(cnt(4), 3); CHECK(!etr_vkn_ncull_pending(C0));
+    // CULL=2: a pair of barriers per batch
+    etr_vkn_ncull_test_reset(2, 1); etr_vkn_ncull_test_cfg(5, 256, 1, 1);
+    cp_note(C0, cA, 703, in, 5); cp_note(C0 + 1, cB, 704, in, 6);
+    if (g_after) { g_after(cA, (uint32_t)C0); g_after(cB, (uint32_t)(C0 + 1)); }
+    const uint64_t b1 = g_barriers;
+    CHECK_EQ(etr_vkn_ncull_chunks_flush(5, ch, 2, tail), 2); CHECK(g_barriers - b1 >= 4); CHECK_EQ(cnt(5), 3); CHECK_EQ(cnt(6), 3);
+    // the bar: index count < 3 x MIN, counted for the recorder; off at MIN 0 and at CULL=0
+    etr_vkn_ncull_test_reset(1, 1); etr_vkn_ncull_test_cfg(5, 256, 1, 1);
+    CHECK_EQ(etr_vkn_ncull_small(5, 765), 1); CHECK_EQ(etr_vkn_ncull_small(5, 768), 0); CHECK_EQ(etr_vkn_ncull_small(-1, 3), 1);
+    CHECK_EQ(etr_vkn_ncull_stat("small"), 1); CHECK_EQ(etr_vkn_ncull_stat("small_t"), 255);
+    { static uint8_t geo[0x148 * 3]; const uint32_t c3[3] = {900, 300, 900}; for (int k = 0; k < 3; k++) memcpy(geo + 0x148 * k + 0xc4, &c3[k], 4);
+      CHECK_EQ(etr_vkn_ncull_small_run(geo, 3), 1); CHECK_EQ(etr_vkn_ncull_small_run(geo, 1), 0); CHECK_EQ(etr_vkn_ncull_small_run(geo + 0x148 * 2, 1), 0); }   // (a run: any surface below)
+    etr_vkn_ncull_test_cfg(5, 0, 1, 1); CHECK_EQ(etr_vkn_ncull_small(5, 3), 0);
+    etr_vkn_ncull_test_reset(0, 1); etr_vkn_ncull_test_cfg(5, 256, 1, 1); CHECK_EQ(etr_vkn_ncull_small(5, 3), 0);
+    // three chunk threads at once, then the tail
+    etr_vkn_ncull_test_reset(1, 1); etr_vkn_ncull_test_cfg(5, 256, 1, 1);
+    for (uint32_t r = 0; r < 1000; r++) { uint32_t w[5] = {0, 1, 16 + 8 * r, 0, 0}; memcpy(s0 + (size_t)r * 20, w, 20); }
+    CpArg a[3]; pthread_t th[3];
+    for (int k = 0; k < 3; k++) { a[k].ctx = C0 + k; a[k].cb = (VkCommandBuffer)(uintptr_t)(0x300 + 0x10 * k); a[k].in = in; a[k].slot0 = 10 + 200 * (uint32_t)k; pthread_create(&th[k], nullptr, cp_thread, &a[k]); }
+    for (int k = 0; k < 3; k++) pthread_join(th[k], nullptr);
+    CHECK_EQ(etr_vkn_ncull_stat("noted"), 600);
+    CHECK_EQ(etr_vkn_ncull_chunks_flush(5, ch, 3, tail), 3);
+    int ok = 1; for (uint32_t r = 10; r < 610; r++) ok &= cnt(r) == 3;
+    CHECK(ok);
+    etr_vkn_ncull_test_cfg(7, 256, 1, 1);   // (the rest of the run: the GS's three tests, as the older cases expect)
+    etr_vkn_ncull_census();
+    printf("cullperf: chunk batches kept at their pass ends and dispatched in the tail (one barrier pair, one bind), =0 at the pass end, CULL=2 a pair each, the MIN bar, three chunk threads: as expected\n");
+}
 int main() {
     g_arena = (uint8_t *)aligned_alloc(4096, ARENA);
     g_dev.dev = (VkDevice)(uintptr_t)0x5; g_dev.phys = (VkPhysicalDevice)(uintptr_t)0x6; g_dev.props.apiVersion = VK_API_VERSION_1_1;
@@ -963,6 +1029,7 @@ int main() {
     t_pure();
     t_layout();
     load_c1();
+    setenv("DM_VK_NATIVE_CULL_TESTS", "7", 1);   // [cullperf 29.11] (the cases below expect the GS's three tests; the default is 5)
     etr_vkn_ncull_install();
     CHECK_EQ(etr_vkn_ncull_writer(), 1); CHECK_EQ(etr_vkn_ncull_mode(), 1);
     t_engine(0);
@@ -974,6 +1041,7 @@ int main() {
     t_cull6();    // [cull6 28.11]
     t_cull7();    // [cull7 28.11]
     t_rgb16_exact();   // [fast40]
+    t_cullperf();      // [cullperf 29.11]
     t_kinds();
     t_engine(1);
     etr_vkn_ncull_census();
