@@ -2696,6 +2696,10 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     const int no_pass = etr_vkn_rec_inside_pass_rect(r, dr);
     c->opening = NULL;
     if (no_pass) { drop(DR_PASS); return; }
+    if (vkn_rp_atlas_open(etr_vkn_rec_rp(r)) && (ever & 1) && vp[2] > 0 && vp[3] > 0 && prim >= NVN_DRAW_PRIMITIVE_TRIANGLES) {   // [4.1 29.11] the census: would the viewport cut this draw?
+        const double sw = (ever & 2) ? (sc[2] > 0 ? sc[2] : 0) : 65536.0, sh = (ever & 2) ? (sc[3] > 0 ? sc[3] : 0) : 65536.0;
+        vkn_rp_note_vp(etr_vkn_rec_rp(r), ((double)vp[2] + 2) * ((double)vp[3] + 2) * 4 <= sw * sh * 3);
+    }
     const vkn_rp_info *pi = etr_vkn_rec_pass(r);
     if (!pi) { drop(DR_PASS); return; }
     {   // [ghost2 27.11] the depth / stencil this draw writes (the state word at ctx+0x128, as hle_etr_vkn_state.c reads it): the pass wrote its depth

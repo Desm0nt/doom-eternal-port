@@ -178,6 +178,31 @@ enum { VKN_RP_WHY_SET, VKN_RP_WHY_CLOSE, VKN_RP_WHY_BARRIER, VKN_RP_WHY_DISPATCH
 extern const char *const vkn_rp_why_name[VKN_RP_WHY_N];
 void vkn_rp_outside_why(vkn_rp_rec *r, int why);   // = vkn_rp_outside, naming the outside call
 
+// ---- [4.1 29.11] the area of an ATLAS pass (DM_VK_NATIVE_SHADOWAREA; acts with DM_VK_NATIVE_PLAN=1; the core's default is 0) ----
+// An atlas pass = a pass with no colour attachment bound, a depth attachment, the target at least min_texels (the game: 1024x1024 -
+// the 4096x2048 D16 shadow atlas). The engine draws it page by page with the page as its scissor; the atlas keeps the pages of earlier
+// frames (the engine's own cache), which only the render area keeps safe: Vulkan leaves the attachments outside it as they are.
+// 4.2's history (the union of the last 4 instances of the pass) is a bounding box over pages that move from frame to frame (phone
+// 28.11, f37b-r17: 1536x1536 for 4 page draws). The rule here takes no history: the area of a begin = what it knows it touches (the
+// first draw's rectangle, the partial clears it folds, the hint below); a draw / clear outside the open area SPLITS the pass - it ends
+// and reopens (LOAD; what the first part stored is in memory) on that draw's rectangle (+ the hint) instead of the whole atlas, without
+// the 4.2 back-off; after VKN_RP_SA_SPLITS splits in one instance the reopen takes the bounding box of 4.2's area + what was touched.
+// Exact on every GPU for the same reason as 4.2 (nothing is discarded; every draw / clear lies inside the area it is recorded in).
+//   0 = 4.2 as it was;  1 = the rule above (the game's default);  2 = 4.2's areas, the rule above run alongside (its bytes counted).
+// The census (vkn_rp_stats sa_*): atlas pass instances, begins, splits, hints, the model bytes (texel bytes x area for every LOAD and
+// STORE attachment) of what ran, of the other rule (=1: 4.2's, =2: this one) and of the whole atlas; draws with no rectangle (the whole
+// atlas) and draws whose viewport is much tighter than their scissor (vkn_rp_note_vp: the viewport cut would narrow them).
+enum { VKN_RP_SA_OFF = 0, VKN_RP_SA_ON = 1, VKN_RP_SA_VERIFY = 2, VKN_RP_SA_SPLITS = 8 };
+void vkn_rp_shadowarea_set(int mode, uint64_t min_texels);
+int vkn_rp_shadowarea(void);
+// The exact union of what the coming draws of this recording touch (the shadow cache knows it before it emits the page draws it held:
+// dm/host/hle_etr_vkn_shcache.c); the next begin / split of an atlas pass takes it in its area. NULL = no hint (after the emission).
+void vkn_rp_area_hint(vkn_rp_rec *r, const VkRect2D *u);
+int vkn_rp_atlas_open(const vkn_rp_rec *r);   // the open pass is an atlas pass under SHADOWAREA >= 1 (the draw path's census door)
+void vkn_rp_note_vp(vkn_rp_rec *r, int tighter);   // after a draw's vkn_rp_inside_rect: its viewport would cut its rectangle to <= 3/4
+// The last atlas instance as text (its begins' areas, its draws' rectangles; for the census line). Returns the length.
+int vkn_rp_sa_last(char *buf, int cap);
+
 typedef struct vkn_rp_stats {
     uint64_t begins, ends, sets, reopen_same, clears_folded, clears_att, clears_img, clear_only_passes, clears_mask, clears_lost;
     uint64_t inits, zero_fills, no_targets, no_view, no_memory, size_mismatch, rp_made, rp_fail, fb_made, fb_fail, draws_inside, outside_ends;
@@ -192,6 +217,10 @@ typedef struct vkn_rp_stats {
     uint64_t model_load, model_store, model_full_load, model_full_store, model_would_saved;
     uint64_t holds, holds_refused, holds_run;   // [4.4 29.11] vkn_rp_hold: held, refused, run at a pass end
     uint64_t clears_dropped_replace;   // [4.3 28.11] a remembered full clear dropped: a dispatch writes every texel of that target (vkn_rp_replace_begin)
+    // [4.1 29.11] atlas passes (SHADOWAREA >= 1): instances, begins (with splits / grows), splits, splits over the cap, begins with a hint,
+    // begins on the whole atlas; model bytes of what ran, of the other rule, of the whole atlas; draws, draws with no rectangle, draws the
+    // viewport would cut
+    uint64_t sa_inst, sa_begins, sa_splits, sa_split_cap, sa_hint, sa_whole, sa_bytes, sa_alt_bytes, sa_full_bytes, sa_draws, sa_draw_norect, sa_draw_vp;
 } vkn_rp_stats;
 void vkn_rp_stats_get(vkn_rp_stats *s);
 // [3.3 26.11] the warm-up (dm/host/hle_etr_vkn_warm.c): the formats / samples of a render pass this file made (rp, ncolor, color, depth,

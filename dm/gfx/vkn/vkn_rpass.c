@@ -26,6 +26,10 @@ static void (*g_ev_hook)(const vkn_rp_ev *e);   // [ghost 27.11] vkn_rp_set_ev_h
 static int g_plan;   // [4.2 27.11] DM_VK_NATIVE_PLAN as the game side set it (vkn_rp_plan_set); 0 = package 2.4
 void vkn_rp_plan_set(int mode) { g_plan = mode < 0 || mode > VKN_RP_PLAN_VERIFY ? VKN_RP_PLAN_OFF : mode; }
 int vkn_rp_plan(void) { return g_plan; }
+static int g_sarea; static uint64_t g_sarea_min = 1ull << 20;   // [4.1 29.11] DM_VK_NATIVE_SHADOWAREA as the game side set it; 0 = 4.2 as it was
+void vkn_rp_shadowarea_set(int mode, uint64_t min_texels) { g_sarea = mode < 0 || mode > VKN_RP_SA_VERIFY ? VKN_RP_SA_OFF : mode; if (min_texels) g_sarea_min = min_texels; }
+int vkn_rp_shadowarea(void) { return g_sarea; }
+static pthread_mutex_t g_sa_mu = PTHREAD_MUTEX_INITIALIZER; static char g_sa_last[640]; static int g_sa_last_n;   // [4.1] the last atlas instance (text)
 const char *const vkn_rp_why_name[VKN_RP_WHY_N] = {"set change", "end of recording", "barrier", "dispatch", "copy / fill", "query / condition",
                                                    "wait", "other outside call", "area grow", "clear-only"};
 
@@ -182,6 +186,11 @@ struct vkn_rp_rec {
     uint64_t would_bytes;     // =2: the model bytes the predicted area would have saved (taken back at a would-grow)
     void (*hold_fn)(VkCommandBuffer, void *); void *hold_u;   // [4.4 29.11] a dependency held until the pass ends (vkn_rp_hold)
     uint64_t work; uint32_t pdraws;                            // [4.4] vkn_rp_work, vkn_rp_pass_draws
+    // [4.1 29.11] the atlas pass instance (SHADOWAREA >= 1): on, its splits, the hint, bytes a texel of its set (LOAD + STORE, x samples),
+    // the other rule run alongside (=1: 4.2's area and whether it went whole; =2: this rule's current piece), what 4.2's begin predicted;
+    // the sample for the census (areas of its begins, rectangles of its draws)
+    int sa_on, hint_on, alt_whole; uint32_t splits; VkRect2D hint, alt, a42; uint64_t bpx;
+    uint32_t nsa, nsd; VkRect2D sa_a[6], sa_d[12];
 };
 static void ev_att(vkn_rp_ev *e, const vkn_rp_rec *r) {   // [ghost 27.11] the set: colours, then the depth
     e->ctx = r->ctx; e->natt = 0;
@@ -284,6 +293,51 @@ static VkRect2D rc_fit(const VkRect2D *a, uint32_t w, uint32_t h, int align) {
     const VkRect2D o = {{(int32_t)x0, (int32_t)y0}, {(uint32_t)(x1 - x0), (uint32_t)(y1 - y0)}};
     return o;
 }
+// ---- [4.1 29.11] atlas passes (vkn_rpass.h "the area of an ATLAS pass") ----
+static uint64_t rc_px(const VkRect2D *a) { return (uint64_t)a->extent.width * a->extent.height; }
+static int atlas_set(const vkn_rp_rec *r, uint32_t w, uint32_t h) {
+    if (!r->has_d || !r->d.img) return 0;
+    for (uint32_t i = 0; i < r->n; i++) if (r->c[i].img) return 0;
+    return (uint64_t)w * h >= g_sarea_min;
+}
+// The area of a begin that knows it touches u (any: it knows something): the 32-grid fit, or the whole target when that is not <= 3/4 of it.
+static VkRect2D sa_fit(const VkRect2D *u, int any, uint32_t w, uint32_t h, int *narrow) {
+    const VkRect2D whole = {{0, 0}, {w, h}};
+    *narrow = 0;
+    if (!any || rc_empty(u)) return whole;
+    const VkRect2D f = rc_fit(u, w, h, 1);
+    if (rc_empty(&f) || rc_px(&f) * 4 > (uint64_t)w * h * 3) return whole;
+    *narrow = 1; return f;
+}
+// The piece after a draw / clear touching c missed the open one: c + the hint; past the cap also 4.2's area and what was touched.
+static VkRect2D sa_next(const vkn_rp_rec *r, const VkRect2D *c, uint32_t nsplit, uint32_t w, uint32_t h, int *narrow) {
+    VkRect2D u = *c; int any = !rc_empty(c);
+    if (r->hint_on) rc_union(&u, &any, &r->hint);
+    if (nsplit > VKN_RP_SA_SPLITS) { rc_union(&u, &any, &r->a42); if (r->drawn_any) rc_union(&u, &any, &r->drawn); }
+    return sa_fit(&u, any, w, h, narrow);
+}
+static void sa_note_area(vkn_rp_rec *r, const VkRect2D *a) { if (r->nsa < 6) r->sa_a[r->nsa] = *a; r->nsa++; }
+static void sa_done(vkn_rp_rec *r) {   // the atlas instance ended for good: the census sample
+    if (!r->sa_on) return;
+    r->sa_on = 0;
+    char b[sizeof g_sa_last]; int k = snprintf(b, sizeof b, "ctx %u: %u begin(s)", r->ctx, r->nsa);
+    for (uint32_t i = 0; i < r->nsa && i < 6 && k < (int)sizeof b - 40; i++)
+        k += snprintf(b + k, sizeof b - (size_t)k, "%s%d,%d %ux%u", i ? " " : " [", r->sa_a[i].offset.x, r->sa_a[i].offset.y, r->sa_a[i].extent.width, r->sa_a[i].extent.height);
+    if (k < (int)sizeof b - 40) k += snprintf(b + k, sizeof b - (size_t)k, "]; %u draw / clear rectangle(s)", r->nsd);
+    for (uint32_t i = 0; i < r->nsd && i < 12 && k < (int)sizeof b - 40; i++)
+        k += snprintf(b + k, sizeof b - (size_t)k, "%s%d,%d %ux%u", i ? " " : " [", r->sa_d[i].offset.x, r->sa_d[i].offset.y, r->sa_d[i].extent.width, r->sa_d[i].extent.height);
+    if (r->nsd && k < (int)sizeof b - 2) k += snprintf(b + k, sizeof b - (size_t)k, "]");
+    if (k >= (int)sizeof b) k = (int)sizeof b - 1;
+    pthread_mutex_lock(&g_sa_mu); memcpy(g_sa_last, b, (size_t)k + 1); g_sa_last_n = k; pthread_mutex_unlock(&g_sa_mu);
+}
+int vkn_rp_sa_last(char *buf, int cap) {
+    if (!buf || cap <= 0) return 0;
+    pthread_mutex_lock(&g_sa_mu); int n = g_sa_last_n < cap - 1 ? g_sa_last_n : cap - 1; memcpy(buf, g_sa_last, (size_t)n); buf[n] = 0; pthread_mutex_unlock(&g_sa_mu);
+    return n;
+}
+void vkn_rp_area_hint(vkn_rp_rec *r, const VkRect2D *u) { if (!r) return; r->hint_on = u && !rc_empty(u); if (r->hint_on) r->hint = *u; }
+int vkn_rp_atlas_open(const vkn_rp_rec *r) { return r && r->open && r->sa_on; }
+void vkn_rp_note_vp(vkn_rp_rec *r, int tighter) { if (r && r->open && r->sa_on && tighter) ST(sa_draw_vp, 1); }
 // The entry of the pass the recording begins now: the set + which time this recording begins it (0, 1, ...).
 static int32_t pe_find(vkn_rp_rec *r, uint64_t set) {
     uint32_t n = 0, k;
@@ -327,7 +381,7 @@ static void end_pass(vkn_rp_rec *r, int why) {
     if (r->log_i >= 0 && (uint32_t)r->log_i < LOG_MAX) g_log[r->log_i].why = (uint32_t)why;   // [4.2]
     r->open = 0; r->closed_set = r->open_set; r->log_i = -1;
     ST(ends, 1); ST(ends_why[why], 1); r->last_why = (uint32_t)why;
-    if (why != VKN_RP_WHY_GROW) pe_done(r);   // [4.2] (a grow continues the same instance)
+    if (why != VKN_RP_WHY_GROW) { pe_done(r); sa_done(r); }   // [4.2] (a grow continues the same instance); [4.1] a split too
     if (g_ev_hook) { vkn_rp_ev e; memset(&e, 0, sizeof e); ev_att(&e, r); e.kind = VKN_RP_EV_END; e.why = why; e.area = r->area; g_ev_hook(&e); }   // [ghost 27.11]
     if (g_after_hook) g_after_hook(r->cb, r->ctx);   // [3.15б 27.11] the pre-pass packets' compute cull
     if (g_written_hook) {   // [С4/1 fast30] the targets of the pass that just ended (the set is still the pass's: vkn_rp_targets ends first)
@@ -381,9 +435,9 @@ static void flush_pending(vkn_rp_rec *r) {
     clear_pending(r);
 }
 // [2.8] the pass for vkn_mprof: attachments, formats, which load (LOAD) / clear (CLEAR); every attachment is stored (STORE)
-static void prof_pass(const vkn_rp_rec *r, const rp_key *k, uint32_t w, uint32_t h) {
+static void prof_pass(const vkn_rp_rec *r, const rp_key *k, uint32_t w, uint32_t h, const VkRect2D *area) {
     vkn_mprof_pass p; memset(&p, 0, sizeof p);
-    p.ncolor = k->ncolor; p.w = w; p.h = h; p.samples = k->samples;
+    p.ncolor = k->ncolor; p.w = w; p.h = h; p.samples = k->samples; p.aw = area->extent.width; p.ah = area->extent.height;   // [4.1 29.11] the MB by the render area
     for (uint32_t i = 0; i < k->ncolor && i < VKN_MP_COLORS; i++) if (k->fmt[i]) { p.color[i] = (VkFormat)k->fmt[i]; p.img[i] = r->c[i].img; p.load_mask |= (uint32_t)!k->load[i] << i; p.clear_mask |= (uint32_t)k->load[i] << i; }
     if (k->has_depth) {
         p.depth = (VkFormat)k->fmt[DI]; p.img[VKN_MP_COLORS] = r->d.img; p.load_mask |= (uint32_t)!k->load[DI] << 8; p.clear_mask |= (uint32_t)k->load[DI] << 8;
@@ -445,7 +499,7 @@ static int begin_pass(vkn_rp_rec *r, int clear_only, int grow) {
     // already knows it touches (the first draw, the partial clears it runs now); never narrowed under a folded full clear
     VkRect2D area = {{0, 0}, {w, h}};
     r->narrowed = 0; r->would_ok = 0; r->clear_only = clear_only;
-    if (!grow) { r->drawn_any = 0; r->pe_i = -1; }
+    if (!grow) { r->drawn_any = 0; r->pe_i = -1; r->sa_on = 0; }
     if (g_plan) {
         int anyclear = k.sload;
         for (int j = 0; j < NA; j++) if (k.fmt[j] && k.load[j]) anyclear = 1;
@@ -458,13 +512,36 @@ static int begin_pass(vkn_rp_rec *r, int clear_only, int grow) {
             if (r->has_d && r->d.img && r->pend[DI] && !r->pfull[DI]) rc_union(&pred, &ok, &r->prect[DI]);
             if (r->has_d && r->d.img && r->pend_s && !r->psfull) rc_union(&pred, &ok, &r->psrect);
         }
+        VkRect2D a42 = area; int n42 = 0;   // what 4.2 gives this begin (a grow: the whole target)
         if (ok && !anyclear && !rc_empty(&pred)) {
             const VkRect2D fit = rc_fit(&pred, w, h, 1);
-            if (!rc_empty(&fit) && (uint64_t)fit.extent.width * fit.extent.height * 4 <= (uint64_t)w * h * 3) {
-                if (g_plan == VKN_RP_PLAN_VERIFY) { r->would = fit; r->would_ok = 1; ST(plan_would, 1); }
-                else { area = fit; r->narrowed = 1; ST(plan_narrowed, 1); if (clear_only) ST(plan_clear_only_narrowed, 1); }
+            if (!rc_empty(&fit) && (uint64_t)fit.extent.width * fit.extent.height * 4 <= (uint64_t)w * h * 3) { a42 = fit; n42 = 1; }
+        }
+        // [4.1 29.11] an atlas pass (SHADOWAREA >= 1, PLAN=1): the area of what this begin knows it touches - no history
+        const int atl = g_sarea && g_plan == VKN_RP_PLAN_ON && !clear_only && atlas_set(r, w, h);
+        VkRect2D ap = area; int np = 0;
+        if (atl) {
+            if (!grow) { r->sa_on = 1; r->splits = 0; r->nsa = r->nsd = 0; r->a42 = a42; r->alt_whole = !n42; ST(sa_inst, 1); }
+            if (!anyclear && r->q_rect) {
+                if (grow) ap = sa_next(r, r->q_rect, r->splits, w, h, &np);
+                else {
+                    VkRect2D u = *r->q_rect; int any = !rc_empty(&u);
+                    if (r->hint_on) rc_union(&u, &any, &r->hint);
+                    for (uint32_t i = 0; i < r->n; i++) if (r->pend[i] && !r->pfull[i] && r->c[i].img) rc_union(&u, &any, &r->prect[i]);
+                    if (r->has_d && r->d.img && r->pend[DI] && !r->pfull[DI]) rc_union(&u, &any, &r->prect[DI]);
+                    if (r->has_d && r->d.img && r->pend_s && !r->psfull) rc_union(&u, &any, &r->psrect);
+                    ap = sa_fit(&u, any, w, h, &np);
+                }
+            }
+            if (r->hint_on) ST(sa_hint, 1);
+            if (!grow) {
+                if (g_sarea == VKN_RP_SA_VERIFY) r->alt = ap;   // =2: this rule's first piece, run alongside 4.2's real area
+                else r->alt = a42;                              // =1: 4.2's area, run alongside
             }
         }
+        if (g_plan == VKN_RP_PLAN_VERIFY) { if (n42) { r->would = a42; r->would_ok = 1; ST(plan_would, 1); } }
+        else if (atl && g_sarea == VKN_RP_SA_ON) { if (np) { area = ap; r->narrowed = 1; ST(plan_narrowed, 1); } }
+        else if (n42) { area = a42; r->narrowed = 1; ST(plan_narrowed, 1); if (clear_only) ST(plan_clear_only_narrowed, 1); }
     }
     {   // the tile-traffic model (as vkn_mprof_pass_mb: every attachment stored, LOAD ones loaded; the stencil plane of a LOAD stencil alone 1 byte)
         uint64_t ld = 0, sto = 0, px = (uint64_t)area.extent.width * area.extent.height * k.samples, fpx = (uint64_t)w * h * k.samples;
@@ -478,8 +555,16 @@ static int begin_pass(vkn_rp_rec *r, int clear_only, int grow) {
         r->would_bytes = r->would_ok ? (ld + sto) * (fpx - (uint64_t)r->would.extent.width * r->would.extent.height * k.samples) : 0;
         if (r->would_bytes) ST(model_would_saved, r->would_bytes);
     }
+    if (r->sa_on) {   // [4.1 29.11] the atlas census: what ran, the other rule (at the instance's begin; its later growth in touch), the whole atlas
+        uint64_t b = 0;
+        for (int j = 0; j < NA; j++) if (k.fmt[j]) { const uint64_t t = vkn_mprof_fmt_bytes((VkFormat)k.fmt[j]); b += t; if (!k.load[j]) b += t; }
+        r->bpx = b * k.samples;
+        ST(sa_begins, 1); ST(sa_bytes, r->bpx * rc_px(&area)); if (rc_px(&area) == (uint64_t)w * h) ST(sa_whole, 1);
+        if (!grow) { ST(sa_full_bytes, r->bpx * (uint64_t)w * h); ST(sa_alt_bytes, r->bpx * rc_px(&r->alt)); }
+        sa_note_area(r, &area);
+    }
     const VkRenderPassBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = fb, .renderArea = area, .clearValueCount = na, .pClearValues = cv};
-    if (vkn_mprof_on) prof_pass(r, &k, w, h);   // [2.8] right before the begin: its timestamp, targets, MB, the dump's list
+    if (vkn_mprof_on) prof_pass(r, &k, w, h, &area);   // [2.8] right before the begin: its timestamp, targets, MB, the dump's list
     vkCmdBeginRenderPass(r->cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
     r->open = 1; r->area = bi.renderArea;
     r->pw_col = 0; r->pw_dep = (uint8_t)(k.has_depth && (k.load[DI] || k.sload));   // [ghost2] (everything before is stored: the pass began with LOAD / CLEAR)
@@ -539,6 +624,7 @@ void vkn_rp_rec_begin(vkn_rp_rec *r, VkCommandBuffer cb, uint32_t slot) {
     clear_pending(r); r->has_sc = 0; r->log_i = -1;
     r->hold_fn = NULL; r->hold_u = NULL; r->pdraws = 0;   // [4.4] (the last recording's close ran any held one)
     r->nord = 0; r->pe_i = -1; r->narrowed = r->would_ok = 0; r->drawn_any = 0; r->last_why = VKN_RP_WHY_SET;   // [4.2] (the history stays)
+    r->sa_on = 0; r->hint_on = 0;   // [4.1 29.11]
     static _Atomic int caps; if (!atomic_exchange(&caps, 1)) vkn_rp_caps();
 }
 // [P3] the recording goes on in another buffer of the same ring slot (vkn_mtf_split): the pass ends here (its clears run in the old
@@ -646,10 +732,22 @@ void vkn_rp_clear_ds(vkn_rp_rec *r, int depth_on, float depth, int stencil_on, u
 static int touch(vkn_rp_rec *r, const VkRect2D *rect) {
     const VkRect2D full = {{0, 0}, {r->info.w, r->info.h}};
     const VkRect2D c = rect ? rc_fit(rect, r->info.w, r->info.h, 0) : full;
+    const int split = r->sa_on && g_sarea == VKN_RP_SA_ON;   // [4.1 29.11] an atlas pass splits instead of growing to the whole atlas
+    if (r->sa_on) {   // [4.1] the other rule run alongside, the census sample
+        if (r->nsd < 12) r->sa_d[r->nsd] = c;
+        r->nsd++;
+        if (g_sarea == VKN_RP_SA_ON) {   // 4.2: a miss would have grown to the whole atlas (and counts towards its back-off, as it would have)
+            if (!r->alt_whole && !rc_inside(&c, &r->alt)) { r->alt_whole = 1; ST(sa_alt_bytes, r->bpx * (uint64_t)r->info.w * r->info.h); if (r->pe_i >= 0) r->pe[r->pe_i].grew = 1; }
+        } else if (!rc_inside(&c, &r->alt)) {   // =2: this rule would split here
+            int np; r->splits++; r->alt = sa_next(r, &c, r->splits, r->info.w, r->info.h, &np); ST(sa_alt_bytes, r->bpx * rc_px(&r->alt));
+        }
+    }
     if (r->narrowed && !rc_inside(&c, &r->area)) {
-        if (r->pe_i >= 0) r->pe[r->pe_i].grew = 1;
-        end_pass(r, VKN_RP_WHY_GROW); ST(plan_grows, 1);
-        if (begin_pass(r, 0, 1)) return -1;
+        if (!split && r->pe_i >= 0) r->pe[r->pe_i].grew = 1;
+        end_pass(r, VKN_RP_WHY_GROW);
+        if (split) { r->splits++; ST(sa_splits, 1); if (r->splits > VKN_RP_SA_SPLITS) ST(sa_split_cap, 1); } else ST(plan_grows, 1);
+        r->q_rect = &c; const int bad = begin_pass(r, 0, 1); r->q_rect = NULL;
+        if (bad) return -1;
     }
     if (r->would_ok && !rc_inside(&c, &r->would)) { r->would_ok = 0; ST(plan_would_grow, 1); __atomic_sub_fetch(&g_st.model_would_saved, r->would_bytes, RLX); }
     rc_union(&r->drawn, &r->drawn_any, &c);
@@ -659,6 +757,7 @@ int vkn_rp_inside_rect(vkn_rp_rec *r, vkn_rp_info *info, const VkRect2D *rect) {
     if (!r) return -1;
     if (!r->open) { r->q_rect = rect; const int bad = begin_pass(r, 0, 0); r->q_rect = NULL; if (bad) return -1; }
     if (g_plan && touch(r, rect)) return -1;
+    if (r->sa_on) { ST(sa_draws, 1); if (!rect) ST(sa_draw_norect, 1); }   // [4.1 29.11]
     vkn_mprof_draw(r->ctx);   // [2.8]
     ST(draws_inside, 1); r->pdraws++;   // [4.4]
     r->pw_col = 1;   // [ghost2] this draw writes the colour targets (vkn_rp_note_depth_write: the depth)

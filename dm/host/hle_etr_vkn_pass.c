@@ -119,6 +119,14 @@ int etr_vkn_pass_install(void) {
     const char *pe = getenv("DM_VK_NATIVE_PLAN");   // [4.2 27.11] (1 on every GPU class: exact)
     { const int pv = pe && *pe ? atoi(pe) : etr_vkn_pol_defv(VKN_RB_PLAN, VKN_RP_PLAN_ON); vkn_rp_plan_set(pv); etr_vkn_pol_notev(VKN_RB_PLAN, pv, pe && *pe); }   // [4.1]
     const char *pv = getenv("DM_VK_NATIVE_PLAN_VP"); g_plan_vp = pv && *pv ? atoi(pv) != 0 : 0;   // (0: the scissor alone bounds a draw)
+    {   // [4.1 29.11] DM_VK_NATIVE_SHADOWAREA (1 on every class: exact): the shadow atlas pass by its pages (vkn_rpass.h "the area of an ATLAS pass")
+        const char *se = getenv("DM_VK_NATIVE_SHADOWAREA");
+        int sv = se && *se ? atoi(se) : etr_vkn_pol_defv(VKN_RB_SHADOWAREA, VKN_RP_SA_ON);
+        if (sv < 0 || sv > VKN_RP_SA_VERIFY) sv = VKN_RP_SA_ON;
+        vkn_rp_shadowarea_set(sv, 1ull << 20); etr_vkn_pol_notev(VKN_RB_SHADOWAREA, sv, se && *se);
+        LOG("[vkn] passes [4.1 29.11]: DM_VK_NATIVE_SHADOWAREA=%d (%s)%s", sv, sv == VKN_RP_SA_ON ? "the shadow atlas pass takes the area of its pages: no history, a page outside the area splits the pass (not the whole atlas)"
+            : sv == VKN_RP_SA_VERIFY ? "verify: 4.2's areas, the page rule counted alongside (shadow area/10s at PASSLOG >= 1)" : "off: 4.2's areas", vkn_rp_plan() == VKN_RP_PLAN_ON || !sv ? "" : " - acts only with DM_VK_NATIVE_PLAN=1");
+    }
     { const char *ge = getenv("DM_VK_NATIVE_GHOST"); vkn_rp_ghost_set(ge && *ge ? atoi(ge) != 0 : 1);   // [ghost 27.11] (1: a remembered clear is never replaced by one that does not cover it)
       LOG("[vkn] passes [ghost 27.11]: DM_VK_NATIVE_GHOST=%d (%s)", vkn_rp_ghost(), vkn_rp_ghost() ? "a remembered clear that a later clear of the same target does not cover runs first, as the old path runs every clear"
                                                                                        : "off: a later clear REPLACES a remembered one (fast35)"); }
@@ -228,6 +236,16 @@ void etr_vkn_pass_census(void) {
             (double)(s.model_load - p.model_load) / M, (double)(s.model_store - p.model_store) / M, (double)(s.model_full_load - p.model_full_load) / M,
             (double)(s.model_full_store - p.model_full_store) / M,
             (double)((s.model_full_load - p.model_full_load) + (s.model_full_store - p.model_full_store) - (s.model_load - p.model_load) - (s.model_store - p.model_store)) / M);
+    }
+    if (s.sa_inst != p.sa_inst || vkn_rp_shadowarea()) {   // [4.1 29.11] the shadow atlas passes (MB a frame: the tile-traffic model, LOAD + STORE over the area)
+        const double M = 1048576.0 * n; char last[640]; vkn_rp_sa_last(last, sizeof last);
+        const int m = vkn_rp_shadowarea();
+        LOG("[vkn] shadow area/10s [4.1]: DM_VK_NATIVE_SHADOWAREA=%d (PLAN=%d); atlas passes %.1f a frame, begins %.1f (splits %.1f, over the cap %.1f, on the whole atlas %.1f, with the "
+            "shadow cache's hint %.1f); draws %.1f (no rectangle %.1f, the viewport would cut %.1f); model MB a frame: ran %.2f, %s %.2f, the whole atlas %.2f; last: %s",
+            m, vkn_rp_plan(), (s.sa_inst - p.sa_inst) / n, (s.sa_begins - p.sa_begins) / n, (s.sa_splits - p.sa_splits) / n, (s.sa_split_cap - p.sa_split_cap) / n,
+            (s.sa_whole - p.sa_whole) / n, (s.sa_hint - p.sa_hint) / n, (s.sa_draws - p.sa_draws) / n, (s.sa_draw_norect - p.sa_draw_norect) / n,
+            (s.sa_draw_vp - p.sa_draw_vp) / n, (double)(s.sa_bytes - p.sa_bytes) / M, m == VKN_RP_SA_VERIFY ? "by pages (=1) would be" : "4.2's areas would be",
+            (double)(s.sa_alt_bytes - p.sa_alt_bytes) / M, (double)(s.sa_full_bytes - p.sa_full_bytes) / M, last[0] ? last : "-");
     }
     p = s; pf = f; pcross = cross;
 }

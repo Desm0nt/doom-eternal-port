@@ -126,7 +126,7 @@ const char *vkn_mprof_fmt_name(VkFormat f, char b[16]) {
 }
 void vkn_mprof_pass_mb(const vkn_mprof_pass *p, double *load_mb, double *store_mb) {
     double ld = 0, st = 0;
-    const double px = (double)p->w * p->h * (p->samples ? p->samples : 1) / 1048576.0;
+    const double px = (p->aw && p->ah ? (double)p->aw * p->ah : (double)p->w * p->h) * (p->samples ? p->samples : 1) / 1048576.0;   // [4.1 29.11] by the render area
     for (uint32_t i = 0; i <= p->ncolor && i <= VKN_MP_COLORS; i++) {
         const int dep = i == p->ncolor; const VkFormat f = dep ? p->depth : p->color[i]; const int bit = dep ? 8 : (int)i;
         if (dep && f == VK_FORMAT_UNDEFINED) break;
