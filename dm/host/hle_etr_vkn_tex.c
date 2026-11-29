@@ -266,17 +266,21 @@ static uint64_t fm_bits(const etr_tf_tex *t, unsigned level, unsigned layer0, un
 static int tf_whole(const etr_tf_tex *t, int kind) {
     const unsigned lv = (t->d.flags & NVN_TEXTURE_FLAGS_LINEAR) ? 1 : t->d.levels ? (unsigned)t->d.levels : 1;
     int n = 0;
+    etr_vkn_texfill_batch_begin();   // [3.4] every level of the texture: one prologue record
     for (unsigned l = 0; l < lv; l++) n += etr_vkn_texfill(t, kind, l, 0, 0);
-    if (n) fm_or(t, ~0ull);   // [3.3b]
+    const int lost = etr_vkn_texfill_batch_end(); n -= lost;
+    if (n && !lost) fm_or(t, ~0ull);   // [3.3b]
     return n;
 }
 // fill (level, layers) of the texture object `tex` (nlayers 0 = from layer0 to the last)
 static int tf_fill(const void *tex, int kind, unsigned level, unsigned layer0, unsigned nlayers) {
+    const uint64_t t0 = vkn_now_ns();   // [3.4]
     pthread_mutex_t *m = fmu_of(tex); pthread_mutex_lock(m);
     etr_tf_tex t; int n = 0;
     if (!tf_get(tex, &t)) atomic_fetch_add_explicit(&c_tf_unknown, 1, memory_order_relaxed);
     else { n = etr_vkn_texfill(&t, kind, level, layer0, nlayers); tf_done(&t, n); if (n) fm_or(&t, fm_bits(&t, level, layer0, nlayers)); }
     pthread_mutex_unlock(m);
+    etr_vkn_texfill_sig_time(kind, t0);
     return n;
 }
 static void live_set(trec *r) {   // under g_tmu: r's span into g_live (new or updated)
@@ -361,11 +365,13 @@ static __thread tmark t_mk[MARKS]; static __thread int t_nmk;
 static _Atomic uint64_t c_tf_marks_merged, c_tf_marks_collapsed;
 static int tf_kind_of_hook(int k) { return k == ETR_TEXH_UPLOAD ? ETR_TF_UPLOAD : k == ETR_TEXH_UPLOAD2 ? ETR_TF_UPLOAD2 : k == ETR_TEXH_STREAM ? ETR_TF_STREAM : k == ETR_TEXH_FLUSHONLY ? ETR_TF_FLUSHONLY : ETR_TF_OTHER; }
 static int tf_fill_whole(const void *tex, int kind) {
+    const uint64_t t0 = vkn_now_ns();   // [3.4]
     pthread_mutex_t *m = fmu_of(tex); pthread_mutex_lock(m);
     etr_tf_tex t; int n = 0;
     if (!tf_get(tex, &t)) atomic_fetch_add_explicit(&c_tf_unknown, 1, memory_order_relaxed);
     else { n = tf_whole(&t, kind); tf_done(&t, n); }
     pthread_mutex_unlock(m);
+    etr_vkn_texfill_sig_time(kind, t0);
     return n;
 }
 static void marks_flush(int above) {   // every mark made at a frame depth > above (the functions that returned)
@@ -532,13 +538,15 @@ static int fo_fill(const etr_tf_tex *t, uint64_t off, uint64_t len) {
     }
     const unsigned ns = fo_subs(t, sp, 64, &nlv);
     int n = 0; uint64_t got = 0;
+    etr_vkn_texfill_batch_begin();   // [3.4] the range + the never-filled ones: one prologue record
     for (unsigned i = 0; i < ns; i++) {
         const int in = sp[i][1] > sp[i][0] && sp[i][0] < off + len && off < sp[i][1], never = !((m >> i) & 1);
         if (!in && !never) continue;
         const int k = etr_vkn_texfill(t, ETR_TF_FLUSHONLY, i % nlv, i / nlv, 1);
         if (k > 0) { got |= 1ull << i; n += k; if (!in) atomic_fetch_add_explicit(&c_tf_fo_first, (uint64_t)k, RLX); }
     }
-    fm_or(t, got);
+    const int lost = etr_vkn_texfill_batch_end(); n -= lost;
+    if (!lost) fm_or(t, got);   // (a refused record: nothing marked, the next TexFlushOnly fills them again)
     return n;
 }
 static void flushonly_fill(uint64_t a0, uint64_t a1) {
@@ -550,6 +558,7 @@ static void flushonly_fill(uint64_t a0, uint64_t a1) {
     if (!tex) return;
     const uint8_t *ptr; memcpy(&ptr, rq, sizeof ptr);
     uint32_t bytes; memcpy(&bytes, rq + 0x18, sizeof bytes);
+    const uint64_t t0 = vkn_now_ns();   // [3.4]
     pthread_mutex_t *m = fmu_of(tex); pthread_mutex_lock(m);
     etr_tf_tex t; int n = 0;
     if (!tf_get(tex, &t)) atomic_fetch_add_explicit(&c_tf_unknown, 1, RLX);
@@ -581,6 +590,7 @@ static void flushonly_fill(uint64_t a0, uint64_t a1) {
         atomic_fetch_add_explicit(&c_tf_fo_subres, (uint64_t)n, RLX);
     }
     pthread_mutex_unlock(m);
+    etr_vkn_texfill_sig_time(ETR_TF_FLUSHONLY, t0);
 }
 
 // ---------------------------------------------------------------- range signals (FlushMappedRange / MapVirtual): queued for the tex thread
@@ -993,7 +1003,7 @@ static void sig_fill(const void *t, const void *v, const void *rg, int kind) {
             pthread_mutex_t *m = fmu_of(t); pthread_mutex_lock(m);
             etr_tf_tex x;
             if (!tf_get(t, &x)) { atomic_fetch_add_explicit(&c_tf_unknown, 1, memory_order_relaxed); pthread_mutex_unlock(m); return; }
-            if (x.d.target == NVN_TEXTURE_TARGET_3D) { tf_done(&x, etr_vkn_texfill_z(&x, kind, level, (unsigned)r->zoffset, (unsigned)r->depth)); pthread_mutex_unlock(m); return; }
+            if (x.d.target == NVN_TEXTURE_TARGET_3D) { const uint64_t t0 = vkn_now_ns(); tf_done(&x, etr_vkn_texfill_z(&x, kind, level, (unsigned)r->zoffset, (unsigned)r->depth)); pthread_mutex_unlock(m); etr_vkn_texfill_sig_time(kind, t0); return; }
             pthread_mutex_unlock(m);
         }
         layer += (unsigned)r->zoffset; n = (unsigned)r->depth;   // (tf: a 3D image ignores layers)
@@ -1250,9 +1260,11 @@ static void texsig_tick_locked(void) {
         }
         pthread_mutex_unlock(&g_tmu);
         for (uint32_t i = 0; i < rc.nq; i++) {   // [2.12] FlushMappedRange over texture storage: the subresources it covers
+            const uint64_t t0 = vkn_now_ns();   // [3.4]
             pthread_mutex_t *m = fmu_of(q[i].obj); pthread_mutex_lock(m);   // [2.12b]
             etr_tf_tex t; if (tf_get(q[i].obj, &t)) tf_done(&t, etr_vkn_texfill_range(&t, ETR_TF_RANGE, q[i].off, q[i].n));
             pthread_mutex_unlock(m);
+            etr_vkn_texfill_sig_time(ETR_TF_RANGE, t0);
         }
     }
     if (g_sig < 2 || !nvn_dirty_event_read) return;

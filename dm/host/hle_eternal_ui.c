@@ -253,12 +253,15 @@ static const struct { uint32_t off; const char *text; } k_an_fmt[AN_N] = {
     {0x4fa6947, "idLoadScreen::LaunchLoadScreen( \"%s\" )\n"}, {0x4e4e177, "idLoadScreen::LevelLoadCompleted()\n"},
     {0x4bc8be0, "Map loaded in %.2f seconds.\n"}, {0x4b9e529, "Start time of bink video %s in ms: %d\n"}};
 static _Atomic uint32_t g_an_n[AN_N]; static _Atomic int64_t g_an_t[AN_N][AN_RING];
+static _Atomic int g_an_tid[AN_N];   // [3.4 29.11] the kernel thread id that printed the newest anchor of each kind (dm_anchor_tid)
 static pthread_mutex_t g_an_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_glog;
 __attribute__((visibility("hidden"))) uint64_t g_gprintf_resume;
 enum { POS_FMT = 0x4c0e9b2 };   // "%s": the format of getviewpos's print (checked at install)
 static _Atomic int64_t g_cmd_out_until; static _Atomic int g_pos_want, g_hooked;
 // kind 0..3; n = 0: how many so far; n >= 1: CLOCK_MONOTONIC ns of the n-th (1-based), -1 not yet / out of the ring
+// [3.4 29.11] the kernel thread id that printed the newest anchor of `kind` (0 = none yet / no hook): the fill-time census marks that thread
+int dm_anchor_tid(int kind) { return kind >= 0 && kind < AN_N ? atomic_load(&g_an_tid[kind]) : 0; }
 long long dm_anchor_get(int kind, int n) {
     if (kind < 0 || kind >= AN_N) return -1;
     uint32_t c = atomic_load(&g_an_n[kind]);
@@ -296,6 +299,7 @@ void dm_gprintf_hook(const char *fmt, ...) {
     }
     if (k < 0) { LOG("[game] %s", buf); return; }
     pthread_mutex_lock(&g_an_mu);
+    atomic_store(&g_an_tid[k], (int)gettid());   // [3.4]
     uint32_t n = atomic_load(&g_an_n[k]) + 1; atomic_store(&g_an_t[k][(n - 1) % AN_RING], t); atomic_store(&g_an_n[k], n);
     pthread_mutex_unlock(&g_an_mu);
     LOG("[anchor] %s #%u mono %.3f s: %s", k_an_name[k], n, t / 1e9, buf);
@@ -449,6 +453,7 @@ void dm_game_cmd_tick(void) {
 }
 #else
 long long dm_anchor_get(int kind, int n) { (void)kind; (void)n; return -1; }
+int dm_anchor_tid(int kind) { (void)kind; return 0; }
 void dm_eternal_gprintf_patch(void) {}
 void dm_game_cmd_tick(void) {}
 void dm_replay_done(int ok) { (void)ok; }

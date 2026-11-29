@@ -30,6 +30,11 @@
 //            a whole 1.25 MB level (TexUpload) in parts that fit the scratch (32 + 8 slices); CPU route 0; =2 every 3.2 fill read back:
 //            equal, a corrupted de-swizzle -> MISMATCH (red); =0 the old routes (CPU for the level above the scratch, the whole level
 //            each slice signal) give the same final image.
+//   batch    [3.4] DM_VK_NATIVE_FILL_BATCH 0 / 1 / 2 and 1 with a 1 MB scratch: one TexFlushOnly / FlushMappedRange = one prologue record
+//            (a 2D array 3 x 4, R8 tail levels with padded rows, a range pass), every byte exact; =0 one record a subresource; =2 every
+//            item read back: equal, a corrupted de-swizzle -> MISMATCH (red); a 1 MB scratch: "scratch full", a CPU-route level between
+//            batched ones ("a single fill", the order kept); two threads batching while the main one submits (TSan); the "fill time
+//            (3.4)" lines at a load anchor (the test's dm_anchor_get): window, signal, thread with the anchor marks.
 // Build + run: dm/host/tests/etr_vkn_test.sh.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -38,6 +43,7 @@
 #include "../../gfx/vkn/tests/vkn_mock_vk.h"
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <sys/syscall.h>   // [3.4] SYS_gettid (the test's anchor thread)
 #include <unistd.h>
 #include "../hle.h"
 #include "../../gfx/nvn/nvn_obj.h"
@@ -682,6 +688,98 @@ static void run_fill3d(void) {
     fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
 }
 
+// ---- [3.4 29.11] DM_VK_NATIVE_FILL_BATCH: the GPU-route subresources of one signal in ONE prologue record; the "fill time (3.4)" census ----
+// The test's own load anchors (strong definitions of the weak dm_anchor_get / dm_anchor_tid of hle_eternal_ui.c): counts per kind
+// (0 launch, 1 load, 2 map) set by the test; the other runs keep them 0 (no load: no 3.2 / 3.4 line)
+static int g_an[3], g_an_tidv;
+long long dm_anchor_get(int kind, int n) {
+    if (kind < 0 || kind > 2) return -1;
+    const int c = __atomic_load_n(&g_an[kind], __ATOMIC_ACQUIRE);
+    return n <= 0 ? c : n <= c ? 1000000000ll * (long long)n + kind : -1;
+}
+int dm_anchor_tid(int kind) { (void)kind; return __atomic_load_n(&g_an_tidv, __ATOMIC_ACQUIRE); }
+static int g_bt_mode;   // DM_VK_NATIVE_FILL_BATCH 0 / 1 / 2; 3 = 1 with a 1 MB scratch (early records: "scratch full", "a single fill")
+static void flushonly_ts(const void *obj, const uint8_t *ptr, uint32_t bytes) {   // flushonly() with the engine's objects on this thread's stack
+    uint8_t eng[0x100] __attribute__((aligned(16))), rec[16] __attribute__((aligned(16))), req[0x30] __attribute__((aligned(16)));
+    memset(eng, 0, sizeof eng); memset(rec, 0, sizeof rec); memset(req, 0, sizeof req);
+    void *p = (void *)obj; memcpy(rec, &p, sizeof p); void *r = rec; memcpy(eng + 0x78, &r, sizeof r); eng[0x61] = 2;
+    memcpy(req, &ptr, sizeof ptr); memcpy(req + 0x18, &bytes, 4);
+    etr_vkn_tex_hook(ETR_TEXH_FLUSHONLY)((uint64_t)(uintptr_t)eng, (uint64_t)(uintptr_t)req, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+}
+static void *bt_worker(void *a) {   // TSan: whole-texture signals of one texture (batches on this thread) while the main thread submits
+    const int k = (int)(intptr_t)a;
+    for (int i = 0; i < 30; i++) flushonly_ts(g_obj[k], T[k].mem, (uint32_t)T[k].L.size);
+    return NULL;
+}
+static int all_is(int k, unsigned layers, unsigned levels, unsigned salt) {
+    int ok = 1;
+    for (unsigned ly = 0; ly < layers; ly++) for (unsigned l = 0; l < levels; l++) { const int o = lvl_is(&T[k], g_obj[k], l, ly, salt); if (!o) printf("  batch texture %d level %u layer %u\n", k, l, ly); ok &= o; }
+    return ok;
+}
+static void run_batch(void) {
+    char v[8]; snprintf(v, sizeof v, "%d", g_bt_mode == 3 ? 1 : g_bt_mode); setenv("DM_VK_NATIVE_FILL_BATCH", v, 1);
+    if (g_bt_mode == 3) setenv("DM_VK_NATIVE_TEXFILL_SCRATCH_MB", "1", 1);
+    setup();
+    __atomic_store_n(&g_an_tidv, (int)syscall(SYS_gettid), __ATOMIC_RELEASE); __atomic_store_n(&g_an[0], 1, __ATOMIC_RELEASE);   // LaunchLoadScreen #1: loading
+    // A: RGBA8 64x64 2D array, 3 layers x 4 levels, one TexFlushOnly over the whole storage: 12 subresources, one record
+    T[0] = mk_tex(NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGBA8, 64, 64, 3, 4, 0, 0, 300); tinit(g_obj[0], &T[0]);
+    for (unsigned ly = 0; ly < 3; ly++) for (unsigned l = 0; l < 4; l++) store_level(&T[0], l, ly, 60);
+    flushonly_ts(g_obj[0], T[0].mem, (uint32_t)T[0].L.size);
+    // B: R8 16x16, 5 levels (rows of 16, 8, 4, 2, 1 bytes: the last two with the scratch pitch rounded up to 4): one record
+    T[1] = mk_tex(NVN_TEXTURE_TARGET_2D, NVN_FORMAT_R8, 16, 16, 1, 5, 0, 0, 301); tinit(g_obj[1], &T[1]);
+    for (unsigned l = 0; l < 5; l++) store_level(&T[1], l, 0, 61);
+    flushonly_ts(g_obj[1], T[1].mem, (uint32_t)T[1].L.size);
+    // E: FlushMappedRange over the whole storage of an RGBA8 32x32 x 3 levels (the tex thread's range pass): one record
+    T[2] = mk_tex(NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA8, 32, 32, 1, 3, 0, 0, 302); tinit(g_obj[2], &T[2]);
+    for (unsigned l = 0; l < 3; l++) store_level(&T[2], l, 0, 62);
+    static pool_t pl; pl.mem = g_store; pl.size = sizeof g_store;
+    frange(&pl, (ptrdiff_t)(T[2].mem - g_store), (size_t)T[2].L.size); etr_vkn_texsig_tick();
+    if (g_bt_mode == 3) {
+        // C: RGBA8 256x256 x 6 layers (256 KB each) with a 1 MB scratch: 4 + 2 ("scratch full")
+        T[3] = mk_tex(NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGBA8, 256, 256, 6, 1, 0, 0, 303); tinit(g_obj[3], &T[3]);
+        for (unsigned ly = 0; ly < 6; ly++) store_level(&T[3], 0, ly, 63);
+        flushonly_ts(g_obj[3], T[3].mem, (uint32_t)T[3].L.size);
+        // D: RGBA8 1024x1024 x 2 layers x 2 levels: level 0 (4 MB) above the scratch = the CPU route (single), level 1 (1 MB) batched:
+        // layer 0 level 1 is recorded before layer 1 level 0 ("a single fill"), the order kept
+        T[4] = mk_tex(NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGBA8, 1024, 1024, 2, 2, 0, 0, 304); tinit(g_obj[4], &T[4]);
+        for (unsigned ly = 0; ly < 2; ly++) for (unsigned l = 0; l < 2; l++) store_level(&T[4], l, ly, 64);
+        flushonly_ts(g_obj[4], T[4].mem, (uint32_t)T[4].L.size);
+    }
+    CHECK(img_zero(g_obj[0], 0, 0));   // (nothing before the submit)
+    submit_now();
+    CHECK(all_is(0, 3, 4, 60)); CHECK(all_is(1, 1, 5, 61)); CHECK(all_is(2, 1, 3, 62));
+    if (g_bt_mode == 3) { CHECK(all_is(3, 6, 1, 63)); CHECK(all_is(4, 2, 2, 64)); }
+    uint64_t b[8]; etr_vkn_texfill_bt_stats(b);
+    const uint64_t subs = g_bt_mode == 3 ? 30 : 20;
+    etr_tf_stats s; etr_vkn_texfill_stats(&s); CHECK(s.subres == subs); CHECK(s.skip_rec == 0 && s.skip_mem == 0 && s.skip_geom == 0); CHECK(s.staging_live == 0);
+    if (!g_bt_mode) { CHECK(b[0] == 0 && b[1] == 0 && b[2] == 20); }
+    else if (g_bt_mode == 3) { CHECK(b[0] == 7 && b[1] == 28 && b[2] == 9); CHECK((b[7] & 0xffffffffu) == 1); CHECK(s.cpu == 2); }
+    else { CHECK(b[0] == 3 && b[1] == 20 && b[2] == 3); }
+    if (g_bt_mode == 2) { CHECK(b[3] == 20 && b[4] == 0); }
+    CHECK(g_desw_runs == (int)(g_bt_mode == 3 ? 28 : 20));
+    // the 3.4 census at the load anchor: everything above came while loading, before "Map loaded"
+    __atomic_store_n(&g_an[1], 1, __ATOMIC_RELEASE);
+    etr_vkn_tex_census();
+    if (g_bt_mode == 1) {   // two threads with batches while this one submits (TSan); a repeated signal fills its range only
+        T[5] = mk_tex(NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGBA8, 32, 32, 2, 2, 0, 0, 305); tinit(g_obj[5], &T[5]);
+        T[6] = mk_tex(NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGBA8, 32, 32, 2, 2, 0, 0, 306); tinit(g_obj[6], &T[6]);
+        for (int k = 5; k <= 6; k++) for (unsigned ly = 0; ly < 2; ly++) for (unsigned l = 0; l < 2; l++) store_level(&T[k], l, ly, (unsigned)(60 + k));
+        pthread_t th[2]; pthread_create(&th[0], NULL, bt_worker, (void *)(intptr_t)5); pthread_create(&th[1], NULL, bt_worker, (void *)(intptr_t)6);
+        for (int i = 0; i < 8; i++) submit_now();
+        pthread_join(th[0], NULL); pthread_join(th[1], NULL);
+        submit_now();
+        CHECK(all_is(5, 2, 2, 65)); CHECK(all_is(6, 2, 2, 66));
+        etr_vkn_texfill_bt_stats(b); CHECK(b[0] == 3 + 60 && b[1] == 20 + 240);
+        etr_vkn_texfill_stats(&s); CHECK(s.staging_live == 0);
+    }
+    if (g_bt_mode == 2) {   // a corrupted de-swizzle of one batched item -> MISMATCH (red)
+        g_desw_corrupt = 1; flushonly_ts(g_obj[1], T[1].mem, (uint32_t)T[1].L.size); submit_now();
+        etr_vkn_texfill_bt_stats(b); CHECK(b[3] == 24 && b[4] == 1);
+    }
+    etr_vkn_tex_census();
+    CHECK(mk_val_errors == 0); CHECK(mk_errors == 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
 static int child(void (*fn)(void), char *buf, size_t n) {
     int p[2]; if (pipe(p)) return -1;
     const pid_t pid = fork();
@@ -747,6 +845,22 @@ int main(void) {
         if (g_fill3d_mode) { HAS("CPU route 0 (0.0 MB) by reason: none"); CHECK(strstr(out, "fill-gpu (3.2): CPU route: texture") == NULL); }
         else HAS("[vkn] fill-gpu (3.2): CPU route: texture #30 format 0x29 64x64x40 (target 2, 2 levels), level 0 layer 0: 64x64x40, 1.25 MB (level above the scratch)");
         if (g_fill3d_mode == 2) { HAS("[vkn] fill-gpu (3.2) verify: read back 91, equal 90, MISMATCH 1"); HAS(RED "[vkn] fill-gpu (3.2) verify: MISMATCH texture #30 (format 0x29, 64x64x1, level 0 layer 9, GPU route)"); }
+    }
+    for (g_bt_mode = 0; g_bt_mode <= 3; g_bt_mode++) {   // [3.4]
+        CHECK(run(run_batch, "run_batch", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+        HAS("[vkn] fill batch (3.4): DM_VK_NATIVE_FILL_BATCH=");
+        HAS("[vkn] fill time (3.4): level load #1: since the previous load anchor");
+        HAS("[printed the launch map load anchor]");
+        if (g_bt_mode == 3) {
+            HAS("30 fill calls, 30 subresources in 9 prologue records (batches 7 carrying 28 subresources; DM_VK_NATIVE_FILL_BATCH=1)");
+            HAS("loading before \"Map loaded\" 30 calls, 30 subresources"); HAS("TexFlushOnly 27 calls, 27 subresources"); HAS("scratch full 1, a single fill 1");
+        } else {
+            HAS("[vkn] fill time (3.4) by window: not loading 0 calls, 0 subresources, 0 ms; loading before \"Map loaded\" 20 calls, 20 subresources");
+            HAS("TexFlushOnly 17 calls, 17 subresources"); HAS("FlushMappedRange 3 calls, 3 subresources");
+            HAS(g_bt_mode ? "20 fill calls, 20 subresources in 3 prologue records (batches 3 carrying 20 subresources" : "20 fill calls, 20 subresources in 20 prologue records (batches 0 carrying 0 subresources; DM_VK_NATIVE_FILL_BATCH=0)");
+        }
+        if (g_bt_mode == 2) { HAS("[vkn] fill batch (3.4) verify: read back 25, equal 24, MISMATCH 1"); HAS(RED "[vkn] fill batch (3.4) verify: MISMATCH texture #301"); }
+        CHECK(strstr(out, "MISMATCH texture") == NULL || g_bt_mode == 2);
     }
     if (g_fails) { printf("etr_vkn_texfill_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
     printf("etr_vkn_texfill_test: %d checks passed\n", g_checks);

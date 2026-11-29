@@ -46,6 +46,15 @@ void etr_vkn_texfill_fg_stats(uint64_t out[8]);
 int etr_vkn_texfill_range(const etr_tf_tex *t, int kind, uint64_t off, uint64_t n);
 // Staging memory of finished fills back; verify (=2) comparisons of finished read-backs. Census and fills call it; tests too.
 void etr_vkn_texfill_reap(void);
+// [3.4 29.11] DM_VK_NATIVE_FILL_BATCH: the fills between begin and end (one signal's subresources of ONE texture, inside its fill stripe)
+// go into one prologue record; scopes nest (the outermost end records). end returns the fills that a record refused (the calls inside
+// counted them as queued): a caller that marks subresources as filled marks none when it is not 0.
+void etr_vkn_texfill_batch_begin(void);
+int etr_vkn_texfill_batch_end(void);
+// [3.4] the whole handling of one signal's fill in hle_etr_vkn_tex.c (fill stripe, texture record, the fills) took vkn_now_ns() - t0
+void etr_vkn_texfill_sig_time(int kind, uint64_t t0);
+// [3.4] host tests: {batches, their subresources, prologue records, =2 equal, =2 MISMATCH, refused, early "again", early "single" | "another image" << 32}
+void etr_vkn_texfill_bt_stats(uint64_t out[8]);
 // The 10 s census line (hle_etr_vkn_tex.c etr_vkn_tex_census): fills by signal, bytes, routes, skips; `never` = the never-filled report of
 // hle_etr_vkn_tex.c (count + first textures), printed red when nonzero.
 void etr_vkn_texfill_census(uint64_t never, const char *never_list);
