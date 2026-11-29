@@ -49,12 +49,22 @@ static void t_texmem(void) {
     const int n = etr_vkn_texmem_report(r, 8, sink, NULL);
     printf("%s", g_out);
     CHECK(n == 5 && g_lines == 5);   // summary, formats, sizes, top (6 images: two lines of five)
-    HAS("[vkn] tex mem: textures 8, images 6 = 31.3 MB (bound 15.3, lazy 16.0; no image 1, over another texture's storage 1)");
+    HAS("[vkn] tex mem: textures 8, images 6 = 31.3 MB (bound 15.3, lazy 16.0; no image 1, over another texture's storage 1; [3.1] on shared target memory 0 in 0 groups 0.0 MB)");
     HAS("kind: sampled 22.3 MB (4), render targets 7.0 MB (1), storage 2.0 MB (1)");
     HAS("selected: by a draw's set 13.0 MB (3), in a heap only (bindless reads unseen) 16.0 MB (1), NEVER 2.2 MB (2)");
     HAS("sampled filled: none 0.2 MB (1), part 16.0 MB (1), all 6.0 MB (2)");
     HAS("substitutes: BC 0.0 MB (0), ASTC 16.0 MB (1)");
     HAS("pool types 1:0.2 MB (1) 3:22.0 MB (2) 5:7.0 MB (1) virtual:2.0 MB (1) unknown:0.0 MB (1)");
+    {   // [3.1 29.11] a row of three targets in one group: the group's bytes on one of them, the others 0 -> counted once
+        etr_texmem_rec q[3]; memset(q, 0, sizeof q);
+        for (int i = 0; i < 3; i++) q[i] = (etr_texmem_rec){.serial = 20 + (uint64_t)i, .w = 1280u - 8u * (uint32_t)i, .h = 720, .d = 1, .levels = 1, .layers = 1, .vf = 122, .ptype = 3, .has_img = 1, .bound = 1, .rt = 1, .grp = 1};
+        q[2].bytes = 4 * M;
+        char keep[sizeof g_out]; memcpy(keep, g_out, sizeof keep); g_out[0] = 0;
+        etr_vkn_texmem_report(q, 3, sink, NULL);
+        const int h1 = strstr(g_out, "textures 3, images 1 = 4.0 MB") != NULL, h2 = strstr(g_out, "[3.1] on shared target memory 3 in 1 groups 4.0 MB") != NULL;
+        CHECK(h1); CHECK(h2); if (!h1 || !h2) printf("  group report: %s\n", g_out);
+        memcpy(g_out, keep, sizeof keep);
+    }
     HAS("[vkn] tex mem by format (MB, images): RGBA8 16.2 (2), RGBA16F 7.0 (1), BC7 6.0 (1), R32U 2.0 (1), ASTC8x8s 0.0 (1)");
     HAS("[vkn] tex mem by size of one image (MB, images): <=64K 0.0 (1), <=256K 0.2 (1), <=1M 0.0 (0), <=4M 2.0 (1), <=16M 29.0 (3), <=64M 0.0 (0), >64M 0.0 (0)");
     HAS("[vkn] tex mem top 6 (1..5): 1. #11 2048x2048x1 L12 A1 RGBA8 16.0 MB (storage 4.0) pool 3 sampled, filled 1/12 heap lazy; 2. #13 1280x720x1 L1 A1 RGBA16F 7.0 MB");

@@ -48,12 +48,14 @@ int etr_vkn_texmem_report(const etr_texmem_rec *r, uint32_t n, void (*out)(const
     static const uint64_t edge[NB - 1] = {64u << 10, 256u << 10, 1u << 20, 4u << 20, 16u << 20, 64u << 20};
     static const char *const bname[NB] = {"<=64K", "<=256K", "<=1M", "<=4M", "<=16M", "<=64M", ">64M"};
     uint64_t all = 0, bound = 0, lazy = 0, rt = 0, sto = 0, smp = 0, drawn = 0, heap = 0, never = 0, f0 = 0, fp = 0, fa = 0, sub[6] = {0}, pt[10] = {0}, bk[NB] = {0};
+    uint32_t ngrp = 0, ngrp_charged = 0; uint64_t grp_b = 0;   // [3.1]
     uint32_t nimg = 0, noimg = 0, alias = 0, ndrawn = 0, nheap = 0, nnever = 0, nf0 = 0, nfp = 0, nfa = 0, nsub[6] = {0}, npt[10] = {0}, nbk[NB] = {0}, nrt = 0, nsto = 0, nsmp = 0;
     fmt_ag fa_t[NF]; uint32_t nfa_t = 0; uint64_t fmt_other = 0; uint32_t nfmt_other = 0;
     const etr_texmem_rec **big = calloc(n ? n : 1, sizeof *big); uint32_t nbig = 0;
     for (uint32_t i = 0; i < n; i++) {
         const etr_texmem_rec *x = &r[i];
         if (x->alias) alias++;
+        if (x->has_img && x->grp && !x->alias) { ngrp++; if (x->bytes) { ngrp_charged++; grp_b += x->bytes; } }
         if (!x->has_img || !x->bytes) { if (!x->has_img) noimg++; continue; }
         const uint64_t b = x->bytes; nimg++; all += b;
         if (x->bound) bound += b; else lazy += b;
@@ -72,11 +74,11 @@ int etr_vkn_texmem_report(const etr_texmem_rec *r, uint32_t n, void (*out)(const
         if (big) big[nbig++] = x;
     }
     char ln[1800]; int o = 0, lines = 0; char fb[16];
-    APP("[vkn] tex mem: textures %u, images %u = %.1f MB (bound %.1f, lazy %.1f; no image %u, over another texture's storage %u); "
+    APP("[vkn] tex mem: textures %u, images %u = %.1f MB (bound %.1f, lazy %.1f; no image %u, over another texture's storage %u; [3.1] on shared target memory %u in %u groups %.1f MB); "
         "kind: sampled %.1f MB (%u), render targets %.1f MB (%u), storage %.1f MB (%u); "
         "selected: by a draw's set %.1f MB (%u), in a heap only (bindless reads unseen) %.1f MB (%u), NEVER %.1f MB (%u); "
         "sampled filled: none %.1f MB (%u), part %.1f MB (%u), all %.1f MB (%u); substitutes: BC %.1f MB (%u), ASTC %.1f MB (%u), RGB %.1f MB (%u), depth %.1f MB (%u), usage %.1f MB (%u); pool types",
-        n, nimg, MB(all), MB(bound), MB(lazy), noimg, alias, MB(smp), nsmp, MB(rt), nrt, MB(sto), nsto, MB(drawn), ndrawn, MB(heap), nheap, MB(never), nnever,
+        n, nimg, MB(all), MB(bound), MB(lazy), noimg, alias, ngrp, ngrp_charged, MB(grp_b), MB(smp), nsmp, MB(rt), nrt, MB(sto), nsto, MB(drawn), ndrawn, MB(heap), nheap, MB(never), nnever,
         MB(f0), nf0, MB(fp), nfp, MB(fa), nfa, MB(sub[1]), nsub[1], MB(sub[2]), nsub[2], MB(sub[3]), nsub[3], MB(sub[4]), nsub[4], MB(sub[5]), nsub[5]);
     for (int p = 0; p < 10; p++) if (npt[p]) APP(" %s:%.1f MB (%u)", p < 8 ? (const char *[]){"0", "1", "2", "3", "4", "5", "6", "7"}[p] : p == 8 ? "virtual" : "unknown", MB(pt[p]), npt[p]);
     out(ln, u); lines++;

@@ -269,6 +269,28 @@ static void run_alias(void) {
     vkn_heap_stats_get(&s); CHECK(s.imgs_live == 0 && s.imgs_pending == 0);
     CHECK(mk_errors == 0);
 }
+// [3.1 29.11] DM_VK_NATIVE_RTALIAS through nvnTextureInitialize / Finalize: a resolution row of targets over one storage start shares ONE
+// memory (each image at offset 0 of its group), the census lines count the group once; finalized: the group goes with the last image.
+static void run_rtalias(void) {
+    setenv("DM_VK_NATIVE", "2", 1); setenv("DM_VK_NATIVE_POOL", "0", 1); setenv("DM_VK_NATIVE_TEXMEM_MB", "64", 1); setenv("DM_VK_NATIVE_ALIAS", "1", 1);
+    setenv("DM_VK_NATIVE_RTALIAS", "1", 1); setenv("DM_VK_NATIVE_RTALIAS_TYPES", "0x200", 1); setenv("DM_VK_NATIVE_TEXMEM", "1", 1);   // (no pools here: the unknown pool type)
+    unsetenv("DM_VK_NATIVE_TEX"); unsetenv("DM_VK_NATIVE_TEXSIG");
+    fake_main(1); etr_vkn_boot(); etr_vkn_after_load(); resolve_all();
+    static uint8_t ro[3][0x80] __attribute__((aligned(16)));
+    tex_t a = texd(1, 0x3f, 64, 64, 1, 1, g_store + 0x300000, 0x20000, 701), b = texd(1, 0x3f, 60, 60, 1, 1, g_store + 0x300000, 0x20000, 702),
+          c = texd(1, 0x3f, 56, 56, 1, 1, g_store + 0x300000, 0x20000, 703);
+    a.d.flags = b.d.flags = c.d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE;
+    vkn_heap_stats s0, s; vkn_heap_stats_get(&s0);
+    CHECK(tinit(ro[0], &a) && tinit(ro[1], &b) && tinit(ro[2], &c));
+    vkn_img *ia = etr_vkn_tex_img(ro[0]), *ib = etr_vkn_tex_img(ro[1]), *ic = etr_vkn_tex_img(ro[2]);
+    CHECK(ia && ib && ic && ia != ib && ib != ic && ia->grp && ia->grp == ib->grp && ib->grp == ic->grp && ia->mem == ic->mem && ia->mem_off == ic->mem_off);
+    vkn_heap_stats_get(&s); CHECK(s.imgs_live - s0.imgs_live == 3); CHECK(s.grp_live == 1); CHECK(s.bound_bytes - s0.bound_bytes == ia->need);
+    etr_vkn_tex_census();
+    tfini(ro[0]); tfini(ro[1]); tfini(ro[2]); vkn_heap_set_grace_ms(0); vkn_heap_collect(1);
+    vkn_heap_stats_get(&s); CHECK(s.imgs_live == 0 && s.grp_live == 0 && s.grp_bytes == 0);
+    unsetenv("DM_VK_NATIVE_RTALIAS"); unsetenv("DM_VK_NATIVE_RTALIAS_TYPES"); unsetenv("DM_VK_NATIVE_TEXMEM");
+    CHECK(mk_errors == 0);
+}
 // [bufwr 28.11] DM_VK_NATIVE_BUFWRITE: ClearBuffer / CopyBufferToBuffer over texture storage. A whole-cover ClearBuffer of 0 clears the image
 // (a GPU-written target) in the same command buffer (the mock validator: legal, layouts back to rest); a partial cover, a value, a copy:
 // named and counted only; BUFWRITE=0: counted only; a range over no texture: nothing.
@@ -446,6 +468,9 @@ int main(void) {
     HAS("[vkn] alias [С4/1 fast30]: DM_VK_NATIVE_ALIAS=1 (on;");
     HAS("[vkn] alias [С4/1 fast30] (DM_VK_NATIVE_ALIAS=1): creations over live storage 2 of 3 (overlapping pairs 3); by best class, target-target / target-sampled / sampled-sampled: same start + same description 1/0/0, same start + flags only 0/0/0, same start + format of the same size class 0/0/0, same start + other shape 1/0/0");
     HAS("ONE image shared: 1 (same description 1, flags only 0, other format 0; live now 1 textures");
+    CHECK(run(run_rtalias, "run_rtalias", out, sizeof out) == 0);   // [3.1 29.11]
+    HAS("[vkn] rtalias [3.1] (DM_VK_NATIVE_RTALIAS=1, depth 0): images on shared target memory 3 "); HAS("in 1 groups = "); HAS("placed 3 (groups made 1, joined 2), own memory 0 (none)");
+    HAS("[3.1] on shared target memory 3 in 1 groups ");
     CHECK(run(run_bufwr, "run_bufwr", out, sizeof out) == 0);   // [bufwr 28.11]
     HAS("[vkn] tex bufwrite [28.11]: ctx 11 ClearBuffer of"); HAS("whole + ClearBuffer 0 4 (cleared to zero), whole + ClearBuffer of a value 1, whole + copy 1, partial 1; of them filled from the storage (not GPU-written) 1");
     CHECK(run(run_samp_ghostfix, "run_samp_ghostfix", out, sizeof out) == 0);   // [ghostfix]

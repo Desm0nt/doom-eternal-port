@@ -129,6 +129,18 @@ vkn_img *vkn_img_create(const vkn_img_desc *d, uint64_t tag, const char **why) {
     pthread_mutex_unlock(&g_mu);
     return im;
 }
+// a range of `need` bytes of memory type mt (a chunk's free range, or its own allocation past half a chunk); -1 = none (under g_mu)
+static int mem_take(int mt, uint64_t need, uint64_t align, uint64_t *off) {
+    const uint64_t csz = (uint64_t)(g_cfg.chunk_mb ? g_cfg.chunk_mb : 32) << 20;
+    int ci = -1; *off = 0;
+    if (mt >= 0 && need > csz / 2) ci = chunk_new((uint32_t)mt, need, 1);
+    else if (mt >= 0) {
+        for (uint32_t i = 0; i < g_nch && ci < 0; i++) if (g_ch[i].live && !g_ch[i].dedicated && g_ch[i].mtype == (uint32_t)mt && !fr_take(&g_ch[i], need, align, off)) ci = (int)i;
+        if (ci < 0) { const int n = chunk_new((uint32_t)mt, csz, 0); if (n >= 0 && !fr_take(&g_ch[n], need, align, off)) ci = n; }
+    }
+    return ci;
+}
+static void mem_give(int ci, uint64_t off, uint64_t need) { if (g_ch[ci].dedicated) chunk_free((uint32_t)ci); else fr_give(&g_ch[ci], off, need); }   // under g_mu
 int vkn_img_bind(vkn_img *im) {
     if (!im) return 0;
     pthread_mutex_lock(&g_mu);
@@ -139,15 +151,9 @@ int vkn_img_bind(vkn_img *im) {
         im->lazy_reason = VKN_LAZY_CAP; pthread_mutex_unlock(&g_mu); return 0;
     }
     const int mt = vkn_mem_type(im->type_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
-    const uint64_t csz = (uint64_t)(g_cfg.chunk_mb ? g_cfg.chunk_mb : 32) << 20;
-    int ci = -1; uint64_t off = 0;
-    if (mt >= 0 && im->need > csz / 2) { ci = chunk_new((uint32_t)mt, im->need, 1); off = 0; }
-    else if (mt >= 0) {
-        for (uint32_t i = 0; i < g_nch && ci < 0; i++) if (g_ch[i].live && !g_ch[i].dedicated && g_ch[i].mtype == (uint32_t)mt && !fr_take(&g_ch[i], im->need, im->align, &off)) ci = (int)i;
-        if (ci < 0) { const int n = chunk_new((uint32_t)mt, csz, 0); if (n >= 0 && !fr_take(&g_ch[n], im->need, im->align, &off)) ci = n; }
-    }
+    uint64_t off = 0; const int ci = mem_take(mt, im->need, im->align, &off);
     if (ci < 0 || vkBindImageMemory(dev(), im->img, g_ch[ci].mem, off) != VK_SUCCESS) {
-        if (ci >= 0) { if (g_ch[ci].dedicated) chunk_free((uint32_t)ci); else fr_give(&g_ch[ci], off, im->need); }
+        if (ci >= 0) mem_give(ci, off, im->need);
         if (im->lazy_reason != VKN_LAZY_NOMEM) g_st.lazy_nomem++;
         im->lazy_reason = VKN_LAZY_NOMEM; pthread_mutex_unlock(&g_mu); return 0;
     }
@@ -203,10 +209,12 @@ VkImageView vkn_img_view(vkn_img *im, const vkn_view_desc *v) {
     pthread_mutex_unlock(&g_mu);
     return view;
 }
+static void grp_unref_img(vkn_img *im);
 static void img_destroy(vkn_img *im) {   // under g_mu
     for (vkn_view_ent *e = im->views, *n; e; e = n) { n = e->next; vkDestroyImageView(dev(), e->v, NULL); free(e); g_st.views_live--; }
     vkDestroyImage(dev(), im->img, NULL);
-    if (im->bound) {
+    if (im->grp) grp_unref_img(im);   // [3.1] its group's memory stays for the others
+    else if (im->bound) {
         chunk *c = &g_ch[im->chunk];
         if (c->dedicated) chunk_free((uint32_t)im->chunk); else fr_give(c, im->mem_off, im->need);
     }
@@ -218,7 +226,7 @@ void vkn_img_release(vkn_img *im) {
     pthread_mutex_lock(&g_mu);
     im->release_ns = vkn_now_ns(); im->next = g_rel; g_rel = im;
     g_st.imgs_live--; g_st.imgs_released++; g_st.imgs_pending++; g_st.need_bytes -= im->need;
-    if (im->bound) { g_st.bound_live--; g_st.bound_bytes -= im->need; } else { g_st.lazy_live--; g_st.lazy_bytes -= im->need; }
+    if (im->bound) { g_st.bound_live--; if (!im->grp) g_st.bound_bytes -= im->need; } else { g_st.lazy_live--; g_st.lazy_bytes -= im->need; }   // [3.1] a group's bytes go with the group
     pthread_mutex_unlock(&g_mu);
 }
 void vkn_heap_collect(int force) {
@@ -235,6 +243,106 @@ void vkn_heap_collect(int force) {
         if (other || force) chunk_free(i);
     }
     pthread_mutex_unlock(&g_mu);
+}
+
+// ---------------------------------------------------------------- [3.1 29.11] shared image memory (vkn_heap.h)
+struct vkn_grp {
+    uint64_t size, align, mem_off, tag; VkDeviceMemory mem; int32_t chunk; uint32_t mtype, refs; vkn_img *imgs;   // refs: the owner + every image bound
+    pthread_mutex_t wmu; uint64_t w_tag, w_off, w_end; uint32_t w_frame; uint8_t w_have;               // the last writer (values: vkn_grp_note_write)
+};
+static void grp_unref(vkn_grp *g) {   // under g_mu
+    if (!g || !g->refs || --g->refs) return;
+    mem_give(g->chunk, g->mem_off, g->size);
+    g_st.grp_live--; g_st.grp_bytes -= g->size; g_st.bound_bytes -= g->size;
+    pthread_mutex_destroy(&g->wmu); free(g);
+}
+static void grp_unref_img(vkn_img *im) {   // under g_mu: im leaves its group's list
+    vkn_grp *g = im->grp;
+    for (vkn_img **pp = &g->imgs; *pp; pp = &(*pp)->grp_next) if (*pp == im) { *pp = im->grp_next; break; }
+    g_st.grp_imgs--; g_st.grp_img_need -= im->need;
+    im->grp = NULL; im->grp_next = NULL;
+    grp_unref(g);
+}
+vkn_grp *vkn_grp_create(uint64_t size, uint64_t align, uint32_t type_bits, uint64_t tag, const char **why) {
+    if (why) *why = NULL;
+    if (!g_init || !dev() || !size) { if (why) *why = "no device"; return NULL; }
+    if (align < 4096) align = 4096;
+    if (align & (align - 1)) { if (why) *why = "alignment not a power of two"; return NULL; }
+    vkn_grp *g = calloc(1, sizeof *g);
+    if (!g) { if (why) *why = "no host memory"; return NULL; }
+    pthread_mutex_lock(&g_mu);
+    const char *w = NULL; int ci = -1; uint64_t off = 0;
+    const int mt = vkn_mem_type(type_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+    if (!g_cfg.mem_cap || g_st.bound_bytes + size > g_cfg.mem_cap) w = "over the cap";
+    else if (mt < 0) w = "no memory type";
+    else if ((ci = mem_take(mt, size, align, &off)) < 0) w = "no memory";
+    if (w) { g_st.grp_refused++; pthread_mutex_unlock(&g_mu); free(g); if (why) *why = w; return NULL; }
+    g->size = size; g->align = align; g->mem_off = off; g->tag = tag; g->mem = g_ch[ci].mem; g->chunk = ci; g->mtype = (uint32_t)mt; g->refs = 1;
+    pthread_mutex_init(&g->wmu, NULL);
+    g_st.grp_live++; g_st.grp_made++; g_st.grp_bytes += size; g_st.bound_bytes += size;
+    pthread_mutex_unlock(&g_mu);
+    return g;
+}
+uint64_t vkn_grp_size(const vkn_grp *g) { return g ? g->size : 0; }
+int vkn_img_bind_grp(vkn_img *im, vkn_grp *g, uint64_t off, const char **why) {
+    if (why) *why = NULL;
+    if (!im || !g) { if (why) *why = "no image / group"; return 0; }
+    pthread_mutex_lock(&g_mu);
+    const char *w = NULL;
+    if (im->bound) w = "already bound";
+    else if (!((im->type_bits >> g->mtype) & 1)) w = "memory type";
+    else if ((g->mem_off + off) % im->align) w = "alignment";
+    else if (off > g->size || im->need > g->size - off) w = "outside the group";
+    else if (vkBindImageMemory(dev(), im->img, g->mem, g->mem_off + off) != VK_SUCCESS) w = "vkBindImageMemory failed";
+    if (w) { g_st.grp_bind_refused++; pthread_mutex_unlock(&g_mu); if (why) *why = w; return 0; }
+    im->mem = g->mem; im->mem_off = g->mem_off + off; im->chunk = -1; im->bound = 1; im->lazy_reason = VKN_LAZY_NONE;
+    im->grp = g; im->grp_off = off; im->grp_next = g->imgs; g->imgs = im; g->refs++;
+    g_st.bound_live++; g_st.lazy_live--; g_st.lazy_bytes -= im->need; g_st.grp_imgs++; g_st.grp_img_need += im->need;
+    pthread_mutex_unlock(&g_mu);
+    return 1;
+}
+void vkn_grp_release(vkn_grp *g) { if (!g) return; pthread_mutex_lock(&g_mu); grp_unref(g); pthread_mutex_unlock(&g_mu); }
+static int over(const vkn_img *a, const vkn_img *b) { return a->grp_off < b->grp_off + b->need && b->grp_off < a->grp_off + a->need; }
+int vkn_img_grp_inited_other(const vkn_img *im) {
+    if (!im || !im->grp) return 0;
+    int r = 0;
+    pthread_mutex_lock(&g_mu);
+    if (im->grp) for (const vkn_img *o = im->grp->imgs; o && !r; o = o->grp_next) r = o != im && over(o, im) && __atomic_load_n(&o->rp_state, __ATOMIC_ACQUIRE) != 0;
+    if (r) g_st.grp_nozero++;
+    pthread_mutex_unlock(&g_mu);
+    return r;
+}
+int vkn_img_grp_newer(const vkn_img *im) {
+    if (!im || !im->grp) return 0;
+    int r = 0; const uint32_t mine = __atomic_load_n(&im->last_write, __ATOMIC_RELAXED);
+    pthread_mutex_lock(&g_mu);
+    if (im->grp) for (const vkn_img *o = im->grp->imgs; o && !r; o = o->grp_next) {
+        const uint32_t lw = __atomic_load_n(&o->last_write, __ATOMIC_RELAXED);
+        r = o != im && over(o, im) && lw && (int32_t)(lw - mine) > 0;
+    }
+    pthread_mutex_unlock(&g_mu);
+    return r;
+}
+int vkn_img_grp_overlap(const vkn_img *a, const vkn_img *b) {
+    if (!a || !b || a == b) return 0;
+    pthread_mutex_lock(&g_mu); const int r = a->grp && a->grp == b->grp && over(a, b); pthread_mutex_unlock(&g_mu);
+    return r;
+}
+int vkn_grp_note_write(vkn_img *im, uint32_t frame, uint64_t *prev_tag, uint32_t *prev_frame) {
+    vkn_grp *g = im ? im->grp : NULL;   // (an image in a group stays in it until it is destroyed: the caller holds it)
+    if (!g) return 0;
+    const uint64_t lo = im->grp_off, hi = im->grp_off + im->need;
+    pthread_mutex_lock(&g->wmu);
+    const int sw = g->w_have && g->w_tag != im->tag && g->w_off < hi && lo < g->w_end;
+    if (sw) { if (prev_tag) *prev_tag = g->w_tag; if (prev_frame) *prev_frame = g->w_frame; }
+    g->w_have = 1; g->w_tag = im->tag; g->w_off = lo; g->w_end = hi; g->w_frame = frame;
+    pthread_mutex_unlock(&g->wmu);
+    return sw;
+}
+uint64_t vkn_img_grp_charge(const vkn_img *im) {
+    if (!im) return 0;
+    pthread_mutex_lock(&g_mu); const uint64_t r = !im->grp ? im->need : im->grp->imgs == im ? im->grp->size : 0; pthread_mutex_unlock(&g_mu);
+    return r;
 }
 
 // ---------------------------------------------------------------- samplers
