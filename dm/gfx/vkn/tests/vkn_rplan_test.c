@@ -153,6 +153,96 @@ static vkn_rp_stats run(int mode) {
            (unsigned long long)d.ends_why[VKN_RP_WHY_GROW], (unsigned long long)d.ends_why[VKN_RP_WHY_CLOSE], (unsigned long long)d.reopen_why[VKN_RP_WHY_BARRIER]);
     return d;
 }
+// ---- [4.1 29.11] the atlas rule (DM_VK_NATIVE_SHADOWAREA, vkn_rpass.h "the area of an ATLAS pass") ----
+// The same 512x256 atlas counts as an atlas here (min texels 512x256). Per frame: frame 0 a full clear and page 3 drawn (page 3 is then
+// never drawn again: the engine's cached page - its texels must stay those of frame 0 in every run); frames 1, 4, 7, ...: a scissored
+// clear of page 4 waits for pass A; pass A: pages 0 and 7 (opposite corners: the box of 4.2 is the whole atlas, the rule splits once),
+// frame 5 also a draw with no rectangle (the whole atlas); pass B: pages 2 and 5 with the shadow cache's hint (their union: no split);
+// frames 12..: pass C alternates pages 1 and 6 ten times (splits past the cap); the small target last (a set change).
+static void record_sa(vkn_rp_rec *r, VkCommandBuffer cb, int f, vkn_img *atlas, vkn_img *small) {
+    const vkn_rp_att a = {atlas, 0, 0, 0}, sm = {small, 0, 0, 0};
+    vkn_rp_targets(r, 0, NULL, &a);
+    if (f == 0) { vkn_rp_scissor_reset(r); vkn_rp_clear_ds(r, 1, 1.0f, 0, 0); }
+    if (f % 3 == 1) { const VkRect2D p4 = page(4); vkn_rp_scissor(r, p4.offset.x, p4.offset.y, (int)p4.extent.width, (int)p4.extent.height); vkn_rp_clear_ds(r, 1, 0.25f + 0.01f * (float)f, 0, 0); vkn_rp_scissor_reset(r); }
+    { const VkRect2D p0 = page(0), p7 = page(7); draw(r, cb, &p0, (uint32_t)(f * 13 + 1)); draw(r, cb, &p7, (uint32_t)(f * 13 + 2)); }
+    if (f == 0) { const VkRect2D p3 = page(3); draw(r, cb, &p3, 77); }
+    if (f == 5) draw(r, cb, NULL, 55);
+    vkn_rp_outside_why(r, VKN_RP_WHY_BARRIER);
+    { const VkRect2D p5 = page(5), p2 = page(2);   // the union of pages 2 (256,0) and 5 (128,128): 128,0 256x256
+      const VkRect2D u = {{p5.offset.x, p2.offset.y}, {(uint32_t)(p2.offset.x + (int32_t)p2.extent.width - p5.offset.x), (uint32_t)(p5.offset.y + (int32_t)p5.extent.height - p2.offset.y)}};
+      vkn_rp_area_hint(r, &u); draw(r, cb, &p2, (uint32_t)(f * 7 + 3)); draw(r, cb, &p5, (uint32_t)(f * 7 + 4)); vkn_rp_area_hint(r, NULL); }
+    vkn_rp_outside_why(r, VKN_RP_WHY_BARRIER);
+    if (f >= 12) for (int k = 0; k < 10; k++) { const VkRect2D pg = page(k & 1 ? 6 : 1); draw(r, cb, &pg, (uint32_t)(f * 5 + k)); }
+    vkn_rp_targets(r, 0, NULL, &sm);
+    draw(r, cb, NULL, (uint32_t)f + 100);
+}
+static uint64_t page_texels(vkn_img *im, int p) {   // the texels of one page
+    mk_obj *o = mk_obj_of((uint64_t)(uintptr_t)im->img);
+    if (!o || !o->dpx) return 0;
+    const VkRect2D pg = page(p); const uint16_t *d = (const uint16_t *)o->dpx;
+    uint64_t h = 1469598103934665603ull;
+    for (uint32_t y = 0; y < pg.extent.height; y++)
+        for (uint32_t x = 0; x < pg.extent.width; x++) h = (h ^ d[(size_t)(pg.offset.y + (int32_t)y) * im->d.w + (size_t)pg.offset.x + x]) * 1099511628211ull;
+    return h;
+}
+enum { SA_RUNS = 4 };
+static uint64_t g_sh[SA_RUNS][FRAMES][3];
+static vkn_rp_stats run_sa(int k, int plan, int sa) {
+    vkn_rp_plan_set(plan); vkn_rp_shadowarea_set(sa, (uint64_t)AW * AH); CHECK_EQ(vkn_rp_shadowarea(), sa);
+    vkn_rp_rec *rec = vkn_rp_rec_new(0), *idle = vkn_rp_rec_new(1);
+    vkn_img *atlas = mkimg(AW, AH, 950 + (uint64_t)k * 2), *small = mkimg(PG, PG, 951 + (uint64_t)k * 2);
+    CHECK(rec && idle && atlas && small);
+    vkn_rp_stats s0; vkn_rp_stats_get(&s0);
+    for (int f = 0; f < FRAMES; f++) {
+        const uint32_t slot = (uint32_t)f & 1;
+        VkCommandBuffer cb0 = VK_NULL_HANDLE;
+        for (int c = 0; c < NCTX; c++) {
+            if (g_serial[c][slot]) CHECK(vkn_mtf_wait(g_serial[c][slot], UINT64_MAX));
+            VkCommandBuffer cb = vkn_mtf_begin((uint32_t)c, slot); CHECK(cb != VK_NULL_HANDLE); if (!c) cb0 = cb;
+            vkn_rp_rec_begin(c ? idle : rec, cb, slot);
+        }
+        record_sa(rec, cb0, f, atlas, small);
+        for (int c = 0; c < NCTX; c++) { vkn_rp_rec_close(c ? idle : rec); CHECK_EQ(vkn_mtf_end((uint32_t)c), 0); g_serial[c][slot] = vkn_mtf_queue((uint32_t)c); }
+        const uint64_t fs = vkn_mtf_queued(); CHECK_EQ(vkn_mtf_flush(), 0); CHECK(vkn_mtf_wait(fs, UINT64_MAX));
+        g_sh[k][f][0] = texels(atlas); g_sh[k][f][1] = texels(small); g_sh[k][f][2] = page_texels(atlas, 3);
+        CHECK(g_sh[k][f][0] && g_sh[k][f][1] && g_sh[k][f][2]);
+    }
+    vkn_rp_stats s1; vkn_rp_stats_get(&s1);
+    vkn_rp_stats d; uint64_t *pd = (uint64_t *)&d; const uint64_t *p1 = (const uint64_t *)&s1, *p0 = (const uint64_t *)&s0;
+    for (size_t i = 0; i < sizeof d / 8; i++) pd[i] = p1[i] - p0[i];
+    char last[640]; vkn_rp_sa_last(last, sizeof last);
+    printf("plan=%d shadowarea=%d: begins %llu, narrowed %llu, grows %llu; atlas: instances %llu, begins %llu, splits %llu (over the cap %llu), whole %llu, hints %llu, "
+           "draws %llu (no rectangle %llu); MB ran %.3f, the other rule %.3f, whole %.3f; model load %.3f + store %.3f MB; last: %s\n", plan, sa,
+           (unsigned long long)d.begins, (unsigned long long)d.plan_narrowed, (unsigned long long)d.plan_grows, (unsigned long long)d.sa_inst, (unsigned long long)d.sa_begins,
+           (unsigned long long)d.sa_splits, (unsigned long long)d.sa_split_cap, (unsigned long long)d.sa_whole, (unsigned long long)d.sa_hint,
+           (unsigned long long)d.sa_draws, (unsigned long long)d.sa_draw_norect, d.sa_bytes / 1048576.0, d.sa_alt_bytes / 1048576.0, d.sa_full_bytes / 1048576.0,
+           d.model_load / 1048576.0, d.model_store / 1048576.0, last);
+    return d;
+}
+static void test_sa(void) {
+    const vkn_rp_stats p0 = run_sa(0, VKN_RP_PLAN_OFF, VKN_RP_SA_ON);   // PLAN=0: the rule does nothing (whole targets)
+    const vkn_rp_stats a0 = run_sa(1, VKN_RP_PLAN_ON, VKN_RP_SA_OFF), a1 = run_sa(2, VKN_RP_PLAN_ON, VKN_RP_SA_ON), a2 = run_sa(3, VKN_RP_PLAN_ON, VKN_RP_SA_VERIFY);
+    vkn_rp_shadowarea_set(VKN_RP_SA_OFF, 1ull << 20);
+    int diff = 0;
+    for (int f = 0; f < FRAMES; f++) for (int k = 1; k < SA_RUNS; k++) for (int j = 0; j < 3; j++)
+        if (g_sh[k][f][j] != g_sh[0][f][j]) { if (diff++ < 8) printf("FAIL shadowarea texels (image %d) after frame %d: run %d %016llx vs PLAN=0 %016llx\n", j, f, k,
+                                                                     (unsigned long long)g_sh[k][f][j], (unsigned long long)g_sh[0][f][j]); }
+    CHECK_EQ(diff, 0);
+    for (int f = 1; f < FRAMES; f++) CHECK_EQ(g_sh[2][f][2], g_sh[2][0][2]);   // the cached page 3: as frame 0 left it, in every later frame
+    for (int f = 1; f < FRAMES; f++) CHECK(g_sh[0][f][0] != g_sh[0][f - 1][0]);   // (the scenario changes the atlas every frame)
+    // PLAN=0 / SHADOWAREA=0: no atlas census
+    CHECK_EQ(p0.sa_inst, 0); CHECK_EQ(a0.sa_inst, 0); CHECK_EQ(p0.plan_narrowed, 0);
+    // =1: atlas passes A, B a frame + C from frame 12; splits: A one a frame (page 7) + frame 5's whole draw; C past the cap
+    CHECK_EQ(a1.sa_inst, 2 * FRAMES + (FRAMES - 12)); CHECK_EQ(a2.sa_inst, a1.sa_inst);
+    CHECK(a1.sa_splits >= (uint64_t)FRAMES); CHECK(a1.sa_split_cap > 0); CHECK_EQ(a1.sa_hint, FRAMES); CHECK_EQ(a1.plan_grows, 0);
+    CHECK_EQ(a1.sa_draw_norect, 1);
+    CHECK(a1.sa_bytes < a1.sa_alt_bytes); CHECK(a1.sa_alt_bytes <= 2 * a1.sa_full_bytes);
+    // the rules run alongside agree: the "4.2 would be" of =1 = the real 4.2 bytes of =2, the "pages would be" of =2 = the real bytes of =1
+    CHECK_EQ(a1.sa_bytes, a2.sa_alt_bytes); CHECK_EQ(a1.sa_alt_bytes, a2.sa_bytes); CHECK_EQ(a1.sa_full_bytes, a2.sa_full_bytes);
+    CHECK_EQ(a2.sa_splits, 0); CHECK_EQ(a2.begins, a0.begins); CHECK_EQ(a2.plan_grows, a0.plan_grows);
+    CHECK((a1.model_load + a1.model_store) < (a0.model_load + a0.model_store));
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+}
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     vkn_set_mode(VKN_NATIVE);
@@ -165,6 +255,7 @@ int main(void) {
     const vkn_heap_cfg hc = {.mem_cap = 256ull << 20, .chunk_mb = 32, .max_samplers = 8};
     CHECK_EQ(vkn_heap_init(&hc), 0);
     make_pipe();
+    vkn_rp_shadowarea_set(VKN_RP_SA_OFF, 1ull << 20);   // [4.1] (the 4.2 scenario: as it was)
     const vkn_rp_stats d0 = run(VKN_RP_PLAN_OFF), d1 = run(VKN_RP_PLAN_ON), d2 = run(VKN_RP_PLAN_VERIFY);
     // the negative control: =1 with draws that lie about their rectangle - the narrowed area cuts them and the texels differ
     CHECK_EQ(mk_val_errors, 0);
@@ -196,6 +287,7 @@ int main(void) {
     CHECK_EQ(d0.begins, 3 * FRAMES); CHECK_EQ(d0.ends_why[VKN_RP_WHY_BARRIER], FRAMES); CHECK_EQ(d0.ends_why[VKN_RP_WHY_SET], FRAMES);
     CHECK_EQ(d0.ends_why[VKN_RP_WHY_CLOSE], FRAMES); CHECK_EQ(d0.reopen_why[VKN_RP_WHY_BARRIER], FRAMES); CHECK_EQ(d1.reopen_why[VKN_RP_WHY_BARRIER], FRAMES);
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    test_sa();   // [4.1 29.11]
     vkn_mtf_fini();
     if (g_fails) { printf("vkn_rplan_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
     printf("vkn_rplan_test: %d checks passed\n", g_checks);

@@ -26,6 +26,7 @@ vkn_rp_rec *etr_vkn_rec_rp(etr_vkn_rec *r) __attribute__((weak));
 vkn_img *vkn_rp_target0(const vkn_rp_rec *r) __attribute__((weak));
 int vkn_rp_is_target(const vkn_rp_rec *r, const vkn_img *im) __attribute__((weak));
 VkImageLayout vkn_rp_rest(const vkn_img *im) __attribute__((weak));
+void vkn_rp_area_hint(vkn_rp_rec *r, const VkRect2D *u) __attribute__((weak));   // [4.1 29.11]
 const vkn_dev *vkn_device(void) __attribute__((weak));
 int vkn_block_alloc(int cls, uint64_t size, uint32_t align, vkn_block *out) __attribute__((weak));
 void vkn_retire_block(const vkn_block *b) __attribute__((weak));
@@ -356,6 +357,22 @@ static void decide(shx *x, int why) {
     if (vg >= 0 && !verify_begin(x, &grc[vg])) vg = -1;
     if (etr_vkn_sort_flush) etr_vkn_sort_flush(ETR_SHC_CTX);   // (draws the sort holds in an open pass of this context came before ours)
     int first = 1; uint32_t emitted = 0; VkRect2D erc[EVR]; uint32_t ner = 0; int efull = 0;
+    // [4.1 29.11] the pass plan's atlas area knows what comes: the union of the pages drawn now (kept pages stay out of it - their depth stays)
+    vkn_rp_rec *const hrp = vkn_rp_area_hint && etr_vkn_rec_rp ? etr_vkn_rec_rp(x->r) : NULL;
+    if (hrp) {
+        VkRect2D hu = {{0, 0}, {0, 0}}; int hany = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            const VkRect2D *q = &x->it[i].rc;
+            if ((keep[gof[i]] && !verify) || !q->extent.width || !q->extent.height) continue;
+            if (!hany) { hu = *q; hany = 1; continue; }
+            const int64_t x0 = hu.offset.x < q->offset.x ? hu.offset.x : q->offset.x, y0 = hu.offset.y < q->offset.y ? hu.offset.y : q->offset.y;
+            const int64_t x1a = (int64_t)hu.offset.x + hu.extent.width, x1b = (int64_t)q->offset.x + q->extent.width;
+            const int64_t y1a = (int64_t)hu.offset.y + hu.extent.height, y1b = (int64_t)q->offset.y + q->extent.height;
+            hu.offset.x = (int32_t)x0; hu.offset.y = (int32_t)y0;
+            hu.extent.width = (uint32_t)((x1a > x1b ? x1a : x1b) - x0); hu.extent.height = (uint32_t)((y1a > y1b ? y1a : y1b) - y0);
+        }
+        vkn_rp_area_hint(hrp, hany ? &hu : NULL);
+    }
     for (uint32_t i = 0; i < n; i++) {
         const uint32_t g = gof[i];
         if (keep[g] && !verify) { SADD(S_KEPT_DRAWS, 1); continue; }
@@ -367,6 +384,7 @@ static void decide(shx *x, int why) {
         if (!seen) { if (ner < EVR) erc[ner++] = x->it[i].rc; else efull = 1; }
     }
     if (emitted && etr_vkn_draw_emit_end) etr_vkn_draw_emit_end(ETR_SHC_CTX);
+    if (hrp) vkn_rp_area_hint(hrp, NULL);   // [4.1]
     if (vg >= 0) verify_end(x);
     if (emitted) ev_push(x, efull ? NULL : erc, efull ? EVR + 1 : ner, 0);
     else SADD(S_NOPASS, 1);

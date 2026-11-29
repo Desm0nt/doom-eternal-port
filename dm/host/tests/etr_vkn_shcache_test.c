@@ -32,6 +32,9 @@ int vkn_rp_is_target(const vkn_rp_rec *r, const vkn_img *im) { (void)r; return i
 int etr_vkn_rec_inside_pass_rect(etr_vkn_rec *r, const VkRect2D *rect) { (void)r; (void)rect; if (!g_pass_open) { g_pass_open = 1; g_begins++; } return 0; }
 void etr_vkn_rec_outside_pass_why(etr_vkn_rec *r, int why) { (void)r; (void)why; g_pass_open = 0; }
 void etr_vkn_sort_flush(int ctx) { (void)ctx; }
+// [4.1 29.11] the pass plan's atlas hint: set before the emission (the union of the pages drawn), cleared after; an emission outside it = a miss
+static VkRect2D g_hint; static int g_hint_on, g_hint_sets, g_hint_miss;
+void vkn_rp_area_hint(vkn_rp_rec *r, const VkRect2D *u) { (void)r; g_hint_on = u != NULL; if (u) { g_hint = *u; g_hint_sets++; } }
 // a packet: pipe 1 = overwrite with depth `count` over the scissor, pipe 2 = min with depth `count`
 static void gpu_draw(const etr_vkn_pkt *p) {
     const VkRect2D s = p->dv.sc;
@@ -41,7 +44,13 @@ static void gpu_draw(const etr_vkn_pkt *p) {
             if ((uintptr_t)p->pipe == 1) g_atlas_px[y][x] = d; else if (d < g_atlas_px[y][x]) g_atlas_px[y][x] = d;
         }
 }
-int etr_vkn_draw_emit(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int first, int first_index) { (void)ctx; (void)cb; (void)first; (void)first_index; g_emits++; gpu_draw(p); return 0; }
+int etr_vkn_draw_emit(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int first, int first_index) {
+    (void)ctx; (void)cb; (void)first; (void)first_index; g_emits++; gpu_draw(p);
+    const VkRect2D s = p->dv.sc;   // [4.1] every emitted draw lies inside the hint
+    if (!g_hint_on || s.offset.x < g_hint.offset.x || s.offset.y < g_hint.offset.y || s.offset.x + (int64_t)s.extent.width > g_hint.offset.x + (int64_t)g_hint.extent.width ||
+        s.offset.y + (int64_t)s.extent.height > g_hint.offset.y + (int64_t)g_hint.extent.height) g_hint_miss++;
+    return 0;
+}
 void etr_vkn_draw_emit_end(int ctx) { (void)ctx; g_ends++; }
 
 // ---- a draw as the draw path hands it over
@@ -110,6 +119,8 @@ static void test_keep(void) {
     reference_scene(100, 200);
     CHECK(same_picture()); CHECK_EQ(g_emits, 4); CHECK_EQ(etr_vkn_shc_stat("kept_pages"), 0);
     CHECK_EQ(etr_vkn_shc_stat("held"), 4);
+    CHECK_EQ(g_hint_on, 0); CHECK(g_hint_sets >= 1); CHECK_EQ(g_hint_miss, 0);   // [4.1] both pages: 0,0 64x32
+    CHECK(g_hint.offset.x == 0 && g_hint.offset.y == 0 && g_hint.extent.width == 64 && g_hint.extent.height == 32);
     // frame 2: the same: both pages kept, nothing recorded, no pass begun
     g_emits = 0; g_begins = 0;
     frame_begin(); scene(100, 200, 0); frame_close(++f);
@@ -119,6 +130,7 @@ static void test_keep(void) {
     frame_begin(); scene(100, 150, 0); frame_close(++f);
     reference_scene(100, 150);
     CHECK(same_picture()); CHECK_EQ(g_emits, 2); CHECK_EQ(etr_vkn_shc_stat("kept_pages"), 3); CHECK_EQ(etr_vkn_shc_stat("diff"), 1);
+    CHECK_EQ(g_hint_miss, 0); CHECK(g_hint.offset.x == 32 && g_hint.extent.width == 32 && g_hint.extent.height == 32);   // [4.1] only page B: kept A stays out
     // frame 4: the caster of B moves back far (depth bigger than before): the restore must win - B drawn again
     g_emits = 0; memcpy(g_mem[2], "back!", 5);
     frame_begin(); scene(100, 600, 0); frame_close(++f);

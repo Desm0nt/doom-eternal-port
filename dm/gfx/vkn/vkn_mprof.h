@@ -60,6 +60,7 @@ void vkn_mprof_rec_close_(uint32_t ctx, VkCommandBuffer cb);
 // samples, which load (loadOp LOAD) and which clear (loadOp CLEAR); every attachment is stored (vkn_rpass: STORE always).
 typedef struct vkn_mprof_pass {
     uint32_t ncolor, w, h, samples, load_mask, clear_mask;   // masks: bit i = colour i, bit 8 = depth, bit 9 = stencil
+    uint32_t aw, ah;   // [4.1 29.11] the render area's size (0 = the whole target): a tile GPU loads / stores only it (vkn_mprof_pass_mb)
     VkFormat color[VKN_MP_COLORS], depth;
     vkn_img *img[VKN_MP_COLORS + 1];
 } vkn_mprof_pass;
