@@ -76,7 +76,9 @@ static void carried(const vkn_img *im, int ctx, int compute, uint32_t now) {
         if (etr_vkn_rec_of && etr_vkn_rec_rp && vkn_rp_target0) { struct etr_vkn_rec *rr = etr_vkn_rec_of(ctx); const vkn_img *d = rr ? vkn_rp_target0(etr_vkn_rec_rp(rr)) : NULL; if (d) atomic_store_explicit(&e->dst_tag, d->tag, RLX); }
     }
 }
+void etr_vkn_loadclr_read(const vkn_img *im, int ctx, int compute, uint64_t key) __attribute__((weak));   // [ghost6b] hle_etr_vkn_loadclr.c
 int etr_vkn_stale_sampled(const vkn_img *im, uint32_t id, int ctx, int compute) {
+    if (im && __atomic_load_n(&im->lclr_w, __ATOMIC_RELAXED) && etr_vkn_loadclr_read) etr_vkn_loadclr_read(im, ctx, compute, compute ? 0 : t_key);   // [ghost6b] who reads what a level load cleared
     if (!im || g_on <= 0) return 0;
     vkn_tc_add(&g_tc, &t_tc, 0, 1);
     { const uint32_t tn = __atomic_load_n(&im->taint, __ATOMIC_RELAXED);   // [fast31] made from a stale image in the last 4 frames?

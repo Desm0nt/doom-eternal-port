@@ -65,6 +65,7 @@ struct vkn_img {
     uint32_t wseq; uint8_t wkeep1;                 // [4.6 27.11] (atomic) writes counted by vkn_img_stamp_by / _stamp / _wseq_bump, except the pass begins
                                                    // of context wkeep1 - 1 (0 = none; hle_etr_vkn_shcache.c sets it on the shadow atlas and tracks those itself)
     uint8_t lclr;                                  // [ghost6 29.11] the OWNER's (atomic): a colour target of a scene context (dm/host/hle_etr_vkn_loadclr.c)
+    uint8_t lclr_w;                                // [ghost6b 29.11] the OWNER's (atomic): 1 + its entry in the loadclear readers watch (0 = none)
     // private
     struct vkn_view_ent *views; uint32_t nviews; uint64_t release_ns; vkn_img *next;
 };

@@ -5,6 +5,8 @@
 // their resting layout (history / scene target), and NOT: the loading screen's GUI target (written last frame), a small marked image,
 // a depth image, a marked image never used (no resting layout yet), an image of a non-scene context; layouts back to rest (validator);
 // the cleared images are stamped (a second anchor right after clears nothing); the same anchor never fires twice; =0 never clears.
+// [ghost6b] =1 wide: the first anchor is a baseline; then every GPU-written colour image written since the previous anchor (any size, a cube
+// with all its layers, any context) except recent / depth / boot's; the readers watch counts texture bindings of cleared images and ends.
 // Ends with "etr_vkn_loadclr_test: N checks passed" (exit 0). Build + run: work/ghost6_test.sh (or dm/host/tests/etr_vkn_test.sh).
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -33,9 +35,9 @@ int dm_vk_present_image(VkImage image, VkFormat format, uint32_t width, uint32_t
 static long long g_anchor;
 long long dm_anchor_get(int kind, int n) { return kind == 1 && n == 0 ? g_anchor : -1; }
 static vkn_img *g_all[16]; static uint32_t g_nall;
-uint32_t etr_vkn_tex_lclr_imgs(vkn_img **out, uint32_t cap) {
+uint32_t etr_vkn_tex_lclr_imgs(vkn_img **out, uint32_t cap, int wide) {
     uint32_t n = 0;
-    for (uint32_t i = 0; i < g_nall && n < cap; i++) if (__atomic_load_n(&g_all[i]->lclr, __ATOMIC_RELAXED)) out[n++] = g_all[i];
+    for (uint32_t i = 0; i < g_nall && n < cap; i++) if (__atomic_load_n(wide ? &g_all[i]->gpu_written : &g_all[i]->lclr, __ATOMIC_RELAXED)) out[n++] = g_all[i];
     return n;
 }
 
@@ -45,13 +47,14 @@ static const char *const k_ctx[NCTX] = {"MAIN", "VIEW_MAIN", "MVP_CULLING", "STR
 static const char *const k_kind[2] = {"BeginRecording", "EndRecording"};
 enum { RT = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
        DS = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT };
-static vkn_img *mkimg(VkFormat f, uint32_t w, uint32_t h, uint64_t tag, VkImageUsageFlags u) {
+static vkn_img *mkimg2(VkFormat f, uint32_t w, uint32_t h, uint64_t tag, VkImageUsageFlags u, uint32_t layers, VkImageCreateFlags fl) {
     vkn_img_desc d; memset(&d, 0, sizeof d);
-    d.type = VK_IMAGE_TYPE_2D; d.format = f; d.w = w; d.h = h; d.d = 1; d.layers = 1; d.levels = 1; d.samples = VK_SAMPLE_COUNT_1_BIT; d.usage = u;
+    d.type = VK_IMAGE_TYPE_2D; d.format = f; d.w = w; d.h = h; d.d = 1; d.layers = layers; d.levels = 1; d.samples = VK_SAMPLE_COUNT_1_BIT; d.usage = u; d.flags = fl;
     vkn_img *im = vkn_img_create(&d, tag, NULL);
     if (im) { vkn_img_bind(im); g_all[g_nall++] = im; }
     return im;
 }
+static vkn_img *mkimg(VkFormat f, uint32_t w, uint32_t h, uint64_t tag, VkImageUsageFlags u) { return mkimg2(f, w, h, tag, u, 1, 0); }
 static VkCommandBuffer g_cb; static vkn_rp_rec *g_rec, *g_recs[NCTX]; static uint64_t g_serial[2]; static uint32_t g_slot, g_ctx;
 static void rec_begin(uint32_t ctx) {
     g_ctx = ctx; g_slot ^= 1; if (g_serial[g_slot]) vkn_mtf_wait(g_serial[g_slot], UINT64_MAX);
@@ -68,7 +71,8 @@ static void write_target(uint32_t ctx, vkn_img *c, vkn_img *d) {
     rec_begin(ctx); vkn_rp_targets(g_rec, c ? 1 : 0, c ? &ca : NULL, d ? &da : NULL);
     if (c) vkn_rp_clear_color(g_rec, 0, &z, 0xf); else vkn_rp_clear_ds(g_rec, 1, 1.0f, 0, 0);
     CHECK_EQ(vkn_rp_inside(g_rec, NULL), 0); rec_end();
-    if (c) etr_vkn_loadclr_target(c, (int)ctx, 0);   // what n_setrt does for the colour targets
+    if (c) { etr_vkn_loadclr_target(c, (int)ctx, 0); c->gpu_written = 1; }
+    if (d) d->gpu_written = 1;   // what n_setrt does for the colour targets
 }
 static uint32_t clears_of(uint64_t from, VkImage img) {   // vkCmdClearColorImage on img in the log since from
     uint32_t n = 0;
@@ -101,8 +105,8 @@ int main(void) {
     g_anchor = 1; etr_vkn_loadclr_frame(2000); CHECK_EQ(etr_vkn_loadclr_stat("events"), 0);
     g_anchor = 0;
 
-    // (2) on: the menu frame writes the scene's targets (frame 100); the loading screen writes only its GUI target (frame 1999)
-    etr_vkn_loadclr_test_reset(1);
+    // (2) =2 (the ghost6 rule, scene size): the menu frame writes the scene's targets (frame 100); the loading screen writes only its GUI target (frame 1999)
+    etr_vkn_loadclr_test_reset(2);
     vkn_img_frame_set(100);
     write_target(7, gbuf, NULL); write_target(11, hist, NULL); write_target(11, hist2, NULL); write_target(11, small, NULL);
     write_target(5, NULL, depth); etr_vkn_loadclr_target(depth, 5, 0);   // (a depth image marked anyway: never cleared)
@@ -140,6 +144,37 @@ int main(void) {
     CHECK_EQ(etr_vkn_loadclr_stat("cleared"), 6);
     vkn_img_frame_set(4001); write_target(11, gui, NULL);
     CHECK_EQ(clears_of(s1, hist->img), 1); CHECK_EQ(clears_of(s1, gui->img), 0);
+    // (5) =1 WIDE (ghost6b): any GPU-written colour image the previous map wrote - other sizes, a cube; not boot's, not depth, not recent
+    etr_vkn_loadclr_test_reset(1);
+    vkn_img *cube = mkimg2(F, 16, 16, 0x5c, RT, 6, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT), *lut = mkimg(VK_FORMAT_R8G8B8A8_UNORM, 32, 32, 0x10, RT);
+    CHECK(cube && lut);
+    vkn_img_frame_set(4990); write_target(0, lut, NULL);                       // made at boot (MAIN)
+    vkn_img_frame_set(5000); g_anchor = 4; etr_vkn_loadclr_frame(5000);       // boot -> shell: the baseline only
+    CHECK_EQ(etr_vkn_loadclr_stat("events"), 1); CHECK_EQ(etr_vkn_loadclr_stat("cleared"), 0);
+    vkn_img_frame_set(5100);                                                    // the menu
+    write_target(7, gbuf, NULL); write_target(11, hist, NULL); write_target(11, small, NULL); write_target(2, other, NULL); write_target(9, cube, NULL);
+    write_target(5, NULL, depth);
+    vkn_img_frame_set(7000); write_target(11, gui, NULL);                      // the loading screen
+    vkn_img_frame_set(7001); g_anchor = 5; const uint64_t s2 = mk_seq; etr_vkn_loadclr_frame(7001);
+    CHECK_EQ(etr_vkn_loadclr_stat("events"), 2);
+    CHECK_EQ(etr_vkn_loadclr_stat("cleared"), 5);   // #270, #1e16, #1a42 8x8, #77 (any context), the cube
+    CHECK_EQ(etr_vkn_loadclr_stat("old"), 2);       // the boot LUT, #1e67 (last written by the clear of (4), before the shell load)
+    CHECK_EQ(etr_vkn_loadclr_stat("recent"), 1);    // #2c1
+    CHECK_EQ(etr_vkn_loadclr_stat("watch"), 1);
+    vkn_img_frame_set(7002); write_target(11, gui, NULL);
+    CHECK_EQ(clears_of(s2, cube->img), 1); CHECK_EQ(clears_of(s2, small->img), 1); CHECK_EQ(clears_of(s2, other->img), 1);
+    CHECK_EQ(clears_of(s2, lut->img), 0); CHECK_EQ(clears_of(s2, hist2->img), 0); CHECK_EQ(clears_of(s2, gui->img), 0); CHECK_EQ(clears_of(s2, depth->img), 0);
+    { const mk_ev *ce = NULL; for (uint64_t s = s2; s < mk_seq; s++) { const mk_ev *e = mk_ev_at(s); if (e && e->op == MK_E_CLEAR_COLOR_IMG && e->a[0] == MK_H(cube->img)) ce = e; }
+      CHECK(ce && ce->r.layerCount == 6 && ce->r.levelCount == 1); }
+    // the readers watch: the glass samples #1e16 twice, a dispatch samples #1a42; the LUT (not cleared) is not watched
+    etr_vkn_loadclr_read(hist, 10, 0, 0xcb7e869856ee86afull); etr_vkn_loadclr_read(hist, 10, 0, 0xcb7e869856ee86afull);
+    etr_vkn_loadclr_read(small, 9, 1, 0); etr_vkn_loadclr_read(lut, 10, 0, 1);
+    CHECK_EQ(etr_vkn_loadclr_stat("reads"), 3);
+    CHECK_EQ(etr_vkn_loadclr_reader(1, 0), 2); CHECK_EQ(etr_vkn_loadclr_reader(1, 3), 0xcb7e869856ee86afull); CHECK_EQ(etr_vkn_loadclr_reader(1, 2), 1u << 10);
+    CHECK_EQ(etr_vkn_loadclr_reader(2, 1), 1);
+    etr_vkn_loadclr_frame(7300); CHECK_EQ(etr_vkn_loadclr_stat("watch"), 1);
+    etr_vkn_loadclr_frame(7601); CHECK_EQ(etr_vkn_loadclr_stat("watch"), 0);   // the report, the watch over
+    etr_vkn_loadclr_read(hist, 10, 0, 7); CHECK_EQ(etr_vkn_loadclr_stat("reads"), 3);
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
     printf("loadclr: events %llu cleared %llu recent %llu size %llu notready %llu\n", (unsigned long long)etr_vkn_loadclr_stat("events"), (unsigned long long)etr_vkn_loadclr_stat("cleared"),
            (unsigned long long)etr_vkn_loadclr_stat("recent"), (unsigned long long)etr_vkn_loadclr_stat("size"), (unsigned long long)etr_vkn_loadclr_stat("notready"));

@@ -14,10 +14,13 @@ void etr_vkn_loadclr_frame(uint64_t frame);                   // every present: 
 // The clear itself over a candidate list (the frame path takes it from hle_etr_vkn_tex.c): the number of images cleared.
 uint32_t etr_vkn_loadclr_run(uint32_t frame, struct vkn_img *const *imgs, uint32_t n, uint32_t load_n);
 // hle_etr_vkn_tex.c: the live images marked by etr_vkn_loadclr_target (unique), up to cap; the count found
-uint32_t etr_vkn_tex_lclr_imgs(struct vkn_img **out, uint32_t cap);
+uint32_t etr_vkn_tex_lclr_imgs(struct vkn_img **out, uint32_t cap, int wide);   // [ghost6b] wide: every GPU-written image
+// [ghost6b] hle_etr_vkn_stale.c: a texture binding samples im (vkn_img.lclr_w set): the readers watch after a load
+void etr_vkn_loadclr_read(const struct vkn_img *im, int ctx, int compute, uint64_t key);
 // tests
-void etr_vkn_loadclr_test_reset(int on);
-uint64_t etr_vkn_loadclr_stat(const char *what);   // "events", "cleared", "recent", "size", "notready", "scene_w", "scene_h"
+void etr_vkn_loadclr_test_reset(int mode);   // 0 off, 1 wide, 2 scene size
+uint64_t etr_vkn_loadclr_reader(uint32_t i, int what);
+uint64_t etr_vkn_loadclr_stat(const char *what);   // "events", "cleared", "recent", "old", "size", "notready", "reads", "watch", "scene_w", "scene_h"
 #ifdef __cplusplus
 }
 #endif
