@@ -245,6 +245,7 @@ static void hook(const vkn_pso_key *k, const vkn_pso_src *src, VkPipeline p, uin
     if (!p) { atomic_fetch_add_explicit(&a_ffail, 1, RLX); return; }
     // [3.15 26.11] a DM_VK_NATIVE_TRICULL=2 frame that took the geometry stage back (variant bit ETR_TC_VARIANT_GS): a diagnostic pipeline,
     // not listed (its program's parts have no geometry module: the warm-up builds what =1 draws - parts.mod as the draw's g->mod)
+    if (k->ceil) return;   // [5.1 29.11] a DM_VK_NATIVE_CEIL pipeline (diagnostics): never listed for the next launch
     if (k->variant & 0x50) return;   // [3.6б 27.11] (0x40: a merged run's pipeline - its modules are the merge's, built by hle_etr_vkn_merge.c; not listed yet)
     if (k->variant) atomic_store(&a_kick, 1);   // the writer exists now: the deferred writer variants again at once
     if (k->pass) { atomic_fetch_add_explicit(&a_nl[ETR_WARM_NL_PASSID], 1, RLX); return; }

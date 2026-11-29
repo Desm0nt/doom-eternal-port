@@ -86,8 +86,11 @@ typedef struct vkn_pso_key {
     uint8_t restart;      // primitive restart on (the caller: SetPrimitiveRestart on and a strip topology; Vulkan 1.1 has it static)
     uint8_t variant;      // [хвосты 26.11] 0 = the draw's own stages; 1 = the "в" pre-pass flag writer (package 2.6): the caller's fragment
                           // module and layout differ (hle_etr_vkn_draw.c) - another pipeline of the same draw state
-    uint8_t pad[4];
+    uint8_t ceil;         // [5.1 29.11] DM_VK_NATIVE_CEIL (hle_etr_vkn_ceil.h): VKN_PSO_CEIL_CULL = cull FRONT_AND_BACK; VKN_PSO_CEIL_FS = the caller's
+                          // fragment module is the constant stub (another pipeline); 0 = as before
+    uint8_t pad[3];
 } vkn_pso_key;            // 48 bytes, no padding holes (zero it, then fill)
+enum { VKN_PSO_CEIL_CULL = 1, VKN_PSO_CEIL_FS = 2 };
 _Static_assert(sizeof(vkn_pso_key) == 48, "vkn_pso_key is hashed and compared as bytes");
 // The word part: masked, then normalised - no colour target: blend and write mask bits cleared; no depth target or depth test off:
 // depth write off, depth func 0; no stencil aspect: the stencil bits cleared; blending off: the factor / equation bits are 0 already.

@@ -38,7 +38,8 @@ static int base_ok(void) {
     return g_b != NULL;
 }
 enum { CV_RS_FORCE, CV_RS_ENABLE, CV_AA_SETTING, CV_IN_JOY, CV_MP_FRICTION, CV_MP_ADHESION, CV_MARK_INACTIVE,
-       CV_AA_OVERRIDE, CV_FMIN, CV_FMAX, CV_FMINZ, CV_FMAXZ, CV_ADH, CV_ADHZ, CV_FRAD, CV_ARAD, CV_RS_DROP_TH, CV_RS_RAISE_TH, CV_N };
+       CV_AA_OVERRIDE, CV_FMIN, CV_FMAX, CV_FMINZ, CV_FMAXZ, CV_ADH, CV_ADHZ, CV_FRAD, CV_ARAD, CV_RS_DROP_TH, CV_RS_RAISE_TH,
+       CV_R_DEFERRED, CV_R_CTB, CV_R_CTBR, CV_R_SKIPDECALS, CV_N };   // [5.1 29.11] the frame scheme's cvars (only read: render_cvars_watch)
 static const struct { uint32_t off; const char *name; } k_cv[CV_N] = {
     {0x78d9d20, "rs_forceResolution"}, {0x78d9c50, "rs_enable"}, {0x6948038, "g_setting_aim_assist"}, {0x7d26418, "in_joystick"},
     {0x69bfb10, "aa_useMPFriction"}, {0x69bfa20, "aa_useMPAdhesion"}, {0x6a15618, "in_MarkJoystickInactiveOnMouseInput"},
@@ -46,7 +47,8 @@ static const struct { uint32_t off; const char *name; } k_cv[CV_N] = {
     {0x69bf840, "aa_DESIGN_FrictionMultiplierMinZoom"}, {0x69bf8b8, "aa_DESIGN_FrictionMultiplierMaxZoom"},
     {0x69bf660, "aa_DESIGN_AdhesionContributionPctMax"}, {0x69bf6d8, "aa_DESIGN_AdhesionContributionPctMaxZoom"},
     {0x69bf930, "aa_DESIGN_FrictionOptimalRadius"}, {0x69bf9a8, "aa_DESIGN_AdhesionOptimalRadius"},
-    {0x78da350, "rs_dropThreshold"}, {0x78da3c8, "rs_raiseThreshold"}};
+    {0x78da350, "rs_dropThreshold"}, {0x78da3c8, "rs_raiseThreshold"},
+    {0x769dfa0, "r_deferred"}, {0x78dd2b8, "r_combinedTileBinning"}, {0x78dd3a8, "r_combinedTileBinningResolve"}, {0x769a2d0, "r_skipDecals"}};
 // The value block of cvar i, NULL until the object is constructed (or when this is another executable: then never again).
 static uint8_t *cv(int i) {
     static int bad[CV_N];
@@ -193,8 +195,26 @@ static void drs_target(void) {
     }
     if (now - t_log > 3000000000ull) { t_log = now; LOG("[drs] gpu=%.1f ms cpu=%.1f ms frame=%.1f ms idle=%.1f ms mode=%s target=%d fps", gpu, cpu_ms, frame, idle, cpu ? "cpu" : "gpu", fps); }
 }
+// [5.1 29.11] The frame scheme's cvars in the log (roadmap 5.1 (б): the owner asked whether r_deferred 0 is the handheld mode). A line
+// "[cvars] ..." when any of them, the operation mode or the forced scale changes (the first read, a console command such as "r_deferred 0"
+// from DM_REPLAY_END_CMD / DM_GAME_CMD_FILE, a docked / handheld switch) and at each level load (anchor "load"). Only read, never written.
+// RE (update main, 29.11): r_deferred's name has one reference in main (its constructor, default "0", flags 1); three readers (main+0x3281920,
+// +0x3313640, +0x3332688) read the value as a plain int, none of them looks at the operation mode; no data relocation names it; no .cfg of
+// the RomFS and no +set of hle_args.c set it - so its value comes from a config the game executes (the saved one or a packed one) or stays 0.
+long long dm_anchor_get(int kind, int n);
+static void render_cvars_watch(void) {
+    if (!cv(CV_R_DEFERRED)) return;   // not constructed yet
+    static int last[6] = {-9, -9, -9, -9, -9, -9}; static float last_f = -9; static long long last_load = -1; static unsigned n;
+    const int v[6] = {cv_i(CV_R_DEFERRED, -1), cv_i(CV_R_CTB, -1), cv_i(CV_R_CTBR, -1), cv_i(CV_R_SKIPDECALS, -1), dm_opmode(), cv_i(CV_RS_ENABLE, -1)};
+    const float f = cv_f(CV_RS_FORCE, -1); const long long ld = dm_anchor_get(1, 0);   // (kind 1 = the "load" anchor: how many so far)
+    const int changed = memcmp(v, last, sizeof v) || f != last_f, load = ld != last_load && last_load >= 0;
+    if (!changed && !load) { last_load = ld; return; }
+    if (n++ < 200) LOG("[cvars] %s: r_deferred %d, r_combinedTileBinning %d, r_combinedTileBinningResolve %d, r_skipDecals %d; mode %s, rs_enable %d, rs_forceResolution %.2f",
+                       load && !changed ? "level load" : last[0] == -9 ? "first read" : "changed", v[0], v[1], v[2], v[3], v[4] ? "docked" : "handheld", v[5], f);
+    memcpy(last, v, sizeof v); last_f = f; last_load = ld;
+}
 void dm_game_cmd_tick(void);   // [replay 28.11] below: console commands from env / the ctl file (the game main thread)
-void dm_eternal_frame_hook(void) { res_sync(); drs_target(); dm_game_cmd_tick(); }
+void dm_eternal_frame_hook(void) { res_sync(); drs_target(); dm_game_cmd_tick(); render_cvars_watch(); }
 // ---- [map 27.11] The automap screen (dossier "Map") is open: touch look then turns the map, not the view (DOOM 2016's issue #40 fix, BUGS_AND_FIXES
 // 2.51, with the game's own flag instead of 2016's "no gameplay frame" guess). RE (update main, work/maptouch-re): idAutomap (0x4ba0 bytes, type
 // info main+0x626ed30) is a member of idGameLocal at +0x1a6f70; the game's pointer to idGameLocal is main+0x693d2c8. idAutomap::Open main+0x1468f18

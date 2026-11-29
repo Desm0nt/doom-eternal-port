@@ -31,6 +31,7 @@ typedef struct etr_vkn_state_bind {
     // NVNprogram address (a program object set again / an address reused by a new program is another pipeline).
     const VkShaderModule *mod; uint16_t vs_inputs; uint64_t prog_id;
     uint8_t dry;                   // [3.8 26.11] 1 = only find / build the pipeline: no bind, no dynamic-state flush (the sort records it later)
+    uint8_t ceil;                  // [5.1 29.11] vkn_pso_key.ceil (DM_VK_NATIVE_CEIL, hle_etr_vkn_ceil.h; mod[4] is then the stub when VKN_PSO_CEIL_FS); 0 = as before
 } etr_vkn_state_bind;
 // The pipeline of the next draw of context ctx (engine context pointer, its index) with NVN primitive prim: the key from the engine's
 // cache (a per-context copy of the last inputs: an unchanged draw costs one compare), the shared table, a build on a miss (modules of

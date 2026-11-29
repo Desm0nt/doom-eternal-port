@@ -107,6 +107,7 @@ typedef struct etr_vkn_rec etr_vkn_rec;
 #endif
 etr_vkn_rec *etr_vkn_rec_cur(void *nvn_cmdbuf) __attribute__((weak));
 int etr_vkn_rec_ctx_index(etr_vkn_rec *r) __attribute__((weak));
+int etr_vkn_ceil_scissor(int ctx, VkRect2D *r) __attribute__((weak));   // [5.1 29.11] hle_etr_vkn_ceil.c: DM_VK_NATIVE_CEIL's 1x1 scissors
 void etr_vkn_rec_scissor(etr_vkn_rec *r, int32_t x, int32_t y, int32_t w, int32_t h) __attribute__((weak));   // the clears respect the engine's scissor
 static inline VkViewport st_viewport_vk(float x, float y, float w, float h, float zn, float zf) {
 #if ST_HAVE_RPASS
@@ -465,7 +466,7 @@ static void key_of(const st_raw *r, vkn_pso_key *k, uint16_t pass) {
     for (uint32_t i = 0; i < r->nrt; i++) k->fmt[i] = r->rt[i] ? (uint16_t)((const tex_t *)(uintptr_t)r->rt[i])->d.format : 0;
     k->depth_fmt = r->depth ? (uint16_t)((const tex_t *)(uintptr_t)r->depth)->d.format : 0;
     k->word = vkn_pso_key_word(r->word, r->nrt, vkn_pso_depth_aspects(k->depth_fmt));
-    k->prog = r->prog; k->prim = (uint8_t)r->prim; k->restart = (uint8_t)r->restart; k->pass = pass; k->variant = (uint8_t)r->variant;
+    k->prog = r->prog; k->prim = (uint8_t)r->prim; k->restart = (uint8_t)r->restart; k->pass = pass; k->variant = (uint8_t)r->variant; k->ceil = (uint8_t)(r->variant >> 8);
     vkn_pso_vtx v; memset(&v, 0, sizeof v);
     v.nattr = (uint8_t)r->nattr; v.nstream = (uint8_t)r->nstream;
     for (uint32_t i = 0; i < r->nattr; i++) { va_st a; memcpy(&a, &r->attr[i], 4); v.a[i].fmt = (uint16_t)a.fmt; v.a[i].stream = (uint8_t)a.stream; v.a[i].offset = a.offset; }
@@ -474,11 +475,11 @@ static void key_of(const st_raw *r, vkn_pso_key *k, uint16_t pass) {
 }
 // One draw of context idx (both modes): the raw inputs, the key on a change, the counters. 1 = the key differs from the last one
 // bound in this command buffer (a bind).
-static int st_draw_key(int idx, const uint8_t *c, uint64_t cb, uint32_t prim, uint64_t restart, uint16_t pass, uint64_t prog_id, uint8_t variant) {
+static int st_draw_key(int idx, const uint8_t *c, uint64_t cb, uint32_t prim, uint64_t restart, uint16_t pass, uint64_t prog_id, uint32_t variant) {
     st_ctx *s = &g_ctx[idx];
     st_raw r; raw_read(s, c, prim, restart, &r);
     if (prog_id) r.prog = prog_id;   // [2.3] the draw's program object (hle_etr_vkn_draw.c)
-    r.variant = variant;             // [хвосты 26.11] the "в" writer variant: its own key
+    r.variant = variant;             // [хвосты 26.11] the "в" writer variant: its own key; [5.1] bits 8..15 = the ceil bits
     atomic_fetch_add_explicit(&s->draws, 1, RLX);
     if (s->prog && U64(0x130) && (uint64_t)(uintptr_t)s->prog != U64(0x130) + 0x2b88) atomic_fetch_add_explicit(&s->prog_other, 1, RLX);
     if (!s->raw_ok || memcmp(&r, &s->raw, sizeof r)) {
@@ -664,7 +665,7 @@ void etr_vkn_state_flush(int i, VkCommandBuffer cb) {
     if (!s->dirty) return;
     dyn_fns();
     if (s->dirty & D_VP) { const VkViewport v = st_viewport_vk(d->vp[0], d->vp[1], d->vp[2], d->vp[3], d->dr[0], d->dr[1]); vkCmdSetViewport(cb, 0, 1, &v); }   // the old path's flip
-    if (s->dirty & D_SC) { const VkRect2D r = {{d->sc[0] < 0 ? 0 : d->sc[0], d->sc[1] < 0 ? 0 : d->sc[1]}, {d->sc[2] < 0 ? 0u : (uint32_t)d->sc[2], d->sc[3] < 0 ? 0u : (uint32_t)d->sc[3]}}; vkCmdSetScissor(cb, 0, 1, &r); }
+    if (s->dirty & D_SC) { const VkRect2D r = {{d->sc[0] < 0 ? 0 : d->sc[0], d->sc[1] < 0 ? 0 : d->sc[1]}, {d->sc[2] < 0 ? 0u : (uint32_t)d->sc[2], d->sc[3] < 0 ? 0u : (uint32_t)d->sc[3]}}; VkRect2D rr = r; if (etr_vkn_ceil_scissor) etr_vkn_ceil_scissor(i, &rr); vkCmdSetScissor(cb, 0, 1, &rr); }   // [5.1] ceil
     for (int f = 0; f < 2; f++) {
         const VkStencilFaceFlags face = f ? VK_STENCIL_FACE_BACK_BIT : VK_STENCIL_FACE_FRONT_BIT;
         if ((s->dirty & D_CMP) && p_cmp) p_cmp(cb, face, d->cmp[f]);
@@ -699,7 +700,7 @@ VkPipeline etr_vkn_state_draw(const void *ctx, int i, VkCommandBuffer cb, int pr
     if (i < 0 || i >= CTX_N || !ctx || !b) return VK_NULL_HANDLE;
     st_ctx *s = &g_ctx[i];
     if (s->bound_cb != cb) { s->bound_cb = cb; s->bound = VK_NULL_HANDLE; atomic_fetch_add_explicit(&s->cb_gen, 1, RLX); }
-    st_draw_key(i, ctx, (uint64_t)(uintptr_t)cb, (uint32_t)prim, b->restart, b->pass_compat, b->prog_id, b->variant);
+    st_draw_key(i, ctx, (uint64_t)(uintptr_t)cb, (uint32_t)prim, b->restart, b->pass_compat, b->prog_id, (uint32_t)b->variant | (uint32_t)b->ceil << 8);
     vkn_pso_src src; memset(&src, 0, sizeof src);
     src.layout = b->layout; src.pass = b->pass; src.subpass = b->subpass;
 #if ST_HAVE_RPASS
@@ -733,6 +734,7 @@ void etr_vkn_state_dyn_values(int i, etr_vkn_dynv *o) {
     const st_dyn *d = &g_ctx[i].dyn;
     o->vp = st_viewport_vk(d->vp[0], d->vp[1], d->vp[2], d->vp[3], d->dr[0], d->dr[1]);
     o->sc = (VkRect2D){{d->sc[0] < 0 ? 0 : d->sc[0], d->sc[1] < 0 ? 0 : d->sc[1]}, {d->sc[2] < 0 ? 0u : (uint32_t)d->sc[2], d->sc[3] < 0 ? 0u : (uint32_t)d->sc[3]}};
+    if (etr_vkn_ceil_scissor) etr_vkn_ceil_scissor(i, &o->sc);   // [5.1] DM_VK_NATIVE_CEIL: the packets record the scissor as the flush would
     for (int f = 0; f < 2; f++) { o->cmp[f] = d->cmp[f]; o->wr[f] = d->wr[f]; o->ref[f] = d->ref[f]; }
     o->bias[0] = d->bias[1]; o->bias[1] = d->bias[2]; o->bias[2] = d->bias[0];   // (constant, clamp, slope: vkCmdSetDepthBias order)
     o->lw = d->lw;
