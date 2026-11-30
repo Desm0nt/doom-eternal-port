@@ -53,6 +53,9 @@ void etr_vkn_vis_fold_cond(int ctx, uint32_t rec, uint32_t cw, uint64_t src);
 // [5.4 30.11] roadmap 5.4 (hle_etr_vkn_pre2.h): the predictor's tag of a record (0 = none); an open conditional block of ctx ends now (the
 // held draws of 5.4 are recorded outside any block); 1 = an occlusion query of ctx is active now
 void etr_vkn_vis_fold_tag(int ctx, uint32_t rec, uint32_t tag);
+// [5.4б 30.11] DM_VK_NATIVE_RUNS_CNT: draw n consecutive counter records at (buf, off) of ctx's recording with only their visible ones
+// (vkn_vis_c_draw_run): 0 = drawn; -1 = the caller draws them as before
+int etr_vkn_vis_fold_run(int ctx, VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off, uint32_t n);
 void etr_vkn_vis_cond_close(int ctx);
 int  etr_vkn_vis_q_busy(int ctx);
 int  etr_vkn_vis_cond_opened(int ctx);   // [5.16 30.11] 1 = a conditional block of ctx is open now (its end would be recorded by the next entry)

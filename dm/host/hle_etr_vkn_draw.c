@@ -299,6 +299,7 @@ __attribute__((weak)) void etr_vkn_vis_draw_fold_taken(etr_vkn_rec *r) { (void)r
 __attribute__((weak)) int etr_vkn_vis_fold_take(int ctx, uint32_t n, VkBuffer *b, VkDeviceSize *o, uint32_t **w, uint32_t *f) { (void)ctx; (void)n; (void)b; (void)o; (void)w; (void)f; return -1; }
 __attribute__((weak)) void etr_vkn_vis_fold_cond(int ctx, uint32_t rec, uint32_t cw, uint64_t src) { (void)ctx; (void)rec; (void)cw; (void)src; }
 __attribute__((weak)) uint64_t etr_vkn_vis_fold_src(VkBuffer b, VkDeviceSize off) { (void)b; (void)off; return 0; }
+__attribute__((weak)) int etr_vkn_vis_fold_run(int ctx, VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, uint32_t n) { (void)ctx; (void)cb; (void)b; (void)o; (void)n; return -1; }   // [5.4б]
 __attribute__((weak)) int etr_vkn_vis_fold_mode(int ctx) { (void)ctx; return 0; }
 __attribute__((weak)) int etr_vkn_vis_fold_armed(int ctx) { (void)ctx; return 0; }
 __attribute__((weak)) void etr_vkn_vis_fold_note(int kind, uint32_t n) { (void)kind; (void)n; }
@@ -2118,7 +2119,7 @@ static int emit_run(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr
         KA(c, c_ib_bind, 1);
     }
     if (etr_vkn_ceil_key(ctx, 0, 1) & VKN_PSO_CEIL_FS) etr_vkn_ceil_note(ETR_CEIL_N_RUN, 1);   // [5.1] (a run keeps its merged fragment module)
-    if (!(etr_vkn_ceil_zero(ctx) && ceil_zero(c, cb, n, 0))) vkCmdDrawIndexedIndirect(cb, cbuf, coff, n, 20);   // [5.1] DM_VK_NATIVE_CEIL
+    if (!(etr_vkn_ceil_zero(ctx) && ceil_zero(c, cb, n, 0)) && etr_vkn_vis_fold_run(ctx, cb, cbuf, coff, n)) vkCmdDrawIndexedIndirect(cb, cbuf, coff, n, 20);   // [5.1] DM_VK_NATIVE_CEIL; [5.4б] RUNS_CNT
     KA(c, c_mrg_cmds, 1); KA(c, c_mrg_draws, n);
     return 0;
 }
@@ -2707,7 +2708,8 @@ static void rn_close(dctx *c, int i, int why) {
     if (n >= 2) { etr_vkn_runs_note(i, ETR_RN_S_SERIES, 1); etr_vkn_runs_note(i, ETR_RN_S_SDRAWS, n); etr_vkn_runs_note(i, ETR_RN_S_LONGEST, n); if (c->rn_fold) etr_vkn_runs_note(i, ETR_RN_S_FOLD, n); }
     if (m != 1) return;
     if (n == 1 && !c->rn_fold) { const uint32_t *w = c->rn_cpu; vkCmdDrawIndexed(c->rn_cb, w[0], w[1], w[2], (int32_t)w[3], w[4]); }
-    else vkCmdDrawIndexedIndirect(c->rn_cb, c->rn_buf, c->rn_off, n, 20);
+    else if (!(c->rn_fold && n >= 2 && !etr_vkn_vis_fold_run(i, c->rn_cb, c->rn_buf, c->rn_off, n)))   // [5.4б 30.11] DM_VK_NATIVE_RUNS_CNT: only the visible ones
+        vkCmdDrawIndexedIndirect(c->rn_cb, c->rn_buf, c->rn_off, n, 20);
 }
 void etr_vkn_draw_runs_close(int ctx, int why) { if (ctx >= 0 && ctx < CTX_N && g_dc[ctx].rn_n) rn_close(&g_dc[ctx], ctx, why); }
 static void rn_add(dctx *c, int i, VkCommandBuffer cb, int fold, VkBuffer buf, uint64_t off, const uint32_t *cpu, VkPipeline pipe) {

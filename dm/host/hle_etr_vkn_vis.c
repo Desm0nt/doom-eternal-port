@@ -110,6 +110,7 @@ void etr_vkn_draw_cur(int ctx, uint64_t *key, int *kind, uint32_t *count, int *i
 void etr_vkn_sort_flush(int ctx) __attribute__((weak));            // [3.8 26.11] hle_etr_vkn_sort.c: held draws go first (before anything recorded here)
 void etr_vkn_rec_outside_pass_why(etr_vkn_rec *r, int why) __attribute__((weak));   // [4.2 27.11] hle_etr_vkn_pass.c (a host test stubs the plain end only)
 void dm_eternal_res_policy(float *forced, int *drs_on) __attribute__((weak));        // [1.2 27.11] hle_args.c: the game's DRS on (it reads the stamps)
+extern int dm_vk_indirect_count __attribute__((weak));   // [5.4б 30.11] android/vulkan_present.cpp: VK_KHR_draw_indirect_count enabled
 extern int dm_vk_bda_vkn __attribute__((weak));                                      // [2.2 27.11] android/vulkan_present.cpp: bufferDeviceAddress for route B
 
 // ---------------------------------------------------------------- switches, decision
@@ -125,6 +126,7 @@ static _Atomic int g_decided;
 static int g_scheme = -1, g_cpuq = 1, g_ts = 1, g_cond;   // in effect after the decision
 static const char *g_why = "";
 static int g_env_tsrc = -1, g_tsrc = 1; static const char *g_tsrc_why = "";   // [1.2 27.11] DM_VK_NATIVE_TS: 1 CPU, 0 GPU (old), 2 both + check
+static int g_env_cnt = 1;   // [5.4б 30.11] DM_VK_NATIVE_RUNS_CNT (0 off, 1 the visible records of a series compacted on the GPU, 2 verify)
 static int g_env_fold = 1, g_fold;   // [2.2 27.11] DM_VK_NATIVE_VIS_FOLD as set / in effect (0 off, 1 the counter, 2 verify)
 static int g_env_wpc = 1, g_wpc;     // [5.13 30.11] DM_VK_NATIVE_VIS_WPC as set / in effect (0 the ring entry, 1 push constants, 2 verify)
 static const char *g_wpc_why = "";
@@ -190,6 +192,7 @@ static void decide_locked(void) {
     // [2.2 27.11] the counter, configured before "в" is made (with it "в" needs no conditional rendering); sources by device address
     g_fold = g_opsvis ? 0 : g_env_fold;
     vkn_vis_c_config(g_fold, &dm_vk_bda_vkn && dm_vk_bda_vkn > 0);
+    vkn_vis_c_cnt_config(g_fold ? g_env_cnt : 0, &dm_vk_indirect_count && dm_vk_indirect_count > 0);   // [5.4б 30.11]
     int s = g_env_vis;
     if (s < 0) {
         // [3.5 26.11] Turnip: "в" (the pre-pass flag; C5 fast30 its best run); Xclipse: "а"; the rest "б" (plan 4.6)
@@ -705,6 +708,7 @@ int etr_vkn_vis_fold_take(int ctx, uint32_t n, VkBuffer *buf, VkDeviceSize *off,
     return 0;
 }
 void etr_vkn_vis_fold_cond(int ctx, uint32_t rec, uint32_t cw, uint64_t src) { const int vi = vidx(ctx); if (etr_vkn_vis_fold_mode(ctx)) vkn_vis_c_cond(g_c[vi].v, rec, cw, src); }
+int etr_vkn_vis_fold_run(int ctx, VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off, uint32_t n) { const int vi = vidx(ctx); return etr_vkn_vis_fold_mode(ctx) ? vkn_vis_c_draw_run(g_c[vi].v, cb, buf, off, n) : -1; }   // [5.4б]
 void etr_vkn_vis_fold_tag(int ctx, uint32_t rec, uint32_t tag) { const int vi = vidx(ctx); if (tag && etr_vkn_vis_fold_mode(ctx)) vkn_vis_c_tag(g_c[vi].v, rec, tag); }   // [5.4 30.11]
 void etr_vkn_vis_cond_close(int ctx) { const int vi = vidx(ctx); if (vi >= 0 && g_c[vi].v && vkn_vis_rec_cb(g_c[vi].v) && vkn_vis_cond_open(g_c[vi].v)) vkn_vis_cond_end(g_c[vi].v); }
 int etr_vkn_vis_cond_opened(int ctx) { const int vi = vidx(ctx); return vi >= 0 && g_c[vi].v && vkn_vis_rec_cb(g_c[vi].v) && vkn_vis_cond_open(g_c[vi].v); }   // [5.16 30.11]
@@ -796,6 +800,7 @@ void etr_vkn_vis_install(const void *main_base, uint64_t main_size) {
     g_wmin = env_int("DM_VK_NATIVE_VIS_WMIN", 0); if (g_wmin < 0) g_wmin = 0;
     g_ab = env_int("DM_VK_NATIVE_VIS_AB", 0) & (((1 << CL_N) - 1) & ~1);
     g_env_fold = env_int("DM_VK_NATIVE_VIS_FOLD", 1); if (g_env_fold < 0 || g_env_fold > 2) { LOG(RED "[vkn] DM_VK_NATIVE_VIS_FOLD=%d: not 0 / 1 / 2, 1 is used", g_env_fold); g_env_fold = 1; }   // [2.2 27.11]
+    g_env_cnt = env_int("DM_VK_NATIVE_RUNS_CNT", 1); if (g_env_cnt < 0 || g_env_cnt > 2) { LOG(RED "[vkn] DM_VK_NATIVE_RUNS_CNT=%d: not 0 / 1 / 2, 1 is used", g_env_cnt); g_env_cnt = 1; }   // [5.4б 30.11]
     g_vis_split = env_int("DM_VK_NATIVE_VIS_SPLIT", 1) != 0;   // [fast40]
     g_env_wpc = env_int("DM_VK_NATIVE_VIS_WPC", 1); if (g_env_wpc < 0 || g_env_wpc > 2) { LOG(RED "[vkn] DM_VK_NATIVE_VIS_WPC=%d: not 0 / 1 / 2, 1 is used", g_env_wpc); g_env_wpc = 1; }   // [5.13 30.11]
     int bad = 0, n = 0;
@@ -873,6 +878,18 @@ void etr_vkn_vis_census(void) {
         if (g_fold == 2)
             LOG("%s[vkn] vis fold [2.2] verify (the condition stayed; each recording's end): checks %llu, entries checked %u, MISMATCH (pred changed after the apply) %u, "
                 "STALE (a source written after its copy) %u", have && (q.mismatch || q.stale) ? RED : "", (unsigned long long)s.c_checks, q.checked, q.mismatch, q.stale);
+        if (g_env_cnt) {   // [5.4б 30.11]
+            static uint64_t lr, lp, lrc, lo, lcp, lcr, lcv, lcb;
+            const int nm = vkn_vis_c_cnt_mode();
+            const uint64_t dr = s.n_runs - lr, dp = s.n_pieces - lp, drc = s.n_recs - lrc, dO = s.n_other - lo, dcp = s.n_chk_pieces - lcp, dcr = s.n_chk_recs - lcr, dcv = s.n_chk_vis - lcv, dcb = s.n_chk_bad - lcb;
+            lr = s.n_runs; lp = s.n_pieces; lrc = s.n_recs; lo = s.n_other; lcp = s.n_chk_pieces; lcr = s.n_chk_recs; lcv = s.n_chk_vis; lcb = s.n_chk_bad;
+            LOG("%s[vkn] runs cnt [5.4б] (DM_VK_NATIVE_RUNS_CNT=%d, in effect %d%s) since the last line: series of counter records %llu (%llu records) in %llu pieces "
+                "(vkCmdDrawIndexedIndirectCount%s); not from a counter region %llu; GPU said (checked at the slot's next begin): pieces %llu holding %llu records, "
+                "VISIBLE %llu (%.1f %%: the command processor skips the rest), BAD pieces (count / commands differ from the records) %llu",
+                dcb ? RED : "", g_env_cnt, nm, nm ? "" : " - off: no VK_KHR_draw_indirect_count", (unsigned long long)dr, (unsigned long long)drc, (unsigned long long)dp,
+                nm == 2 ? " made but not used: =2 draws every record" : "", (unsigned long long)dO, (unsigned long long)dcp, (unsigned long long)dcr, (unsigned long long)dcv,
+                dcr ? 100.0 * (double)dcv / (double)dcr : 0.0, (unsigned long long)dcb);
+        }
     }
     if (g_scheme >= 2) {
         vkn_vis_cmp m; memset(&m, 0, sizeof m);

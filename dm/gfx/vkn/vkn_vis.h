@@ -187,11 +187,30 @@ int vkn_vis_c_gpu(vkn_vis_cst *out);   // the GPU's counters since start (host-v
 // host tests: the CPU words of the region of (rec, ring slot) and its capacity (records); NULL = none made.
 uint32_t *vkn_vis_test_cbuf(const vkn_vis_rec *v, uint32_t slot, uint32_t *cap);
 enum { VKN_VIS_C_HDR = 8 };   // region words: [0..2] dispatch size, [3] records, [4] capacity; entries at HDR (4 words), records, shadows (1)
+// ---- [5.4б 30.11] DM_VK_NATIVE_RUNS_CNT: the visible records of a series compacted on the GPU (vkn_vis_cnt.comp step 1) ----
+// The region grows by 7 words a record: run words (HDR + 10 cap + i), compacted commands (HDR + 11 cap + 5 i), counts (HDR + 16 cap + i).
+// A series of n consecutive records is cut at the 64-record groups of the apply into pieces; each record of a piece gets its run word
+// (place | length << 8); the apply writes the piece's records with instanceCount != 0 in their order and their number, and the piece is
+// drawn by vkCmdDrawIndexedIndirectCount(max = its length): the command processor never sees the hidden ones.
+// mode 0 off; 1 compact; 2 verify (the run words and the compaction are made, the caller draws the n records as before; the CPU checks
+// the counts and commands of every piece at the slot's next begin - VKN_VIS_C_CNT_BAD). ext: VK_KHR_draw_indirect_count enabled on the
+// device (else 0 in effect). Before the first vkn_vis_c_begin.
+void vkn_vis_c_cnt_config(int mode, int ext);
+int vkn_vis_c_cnt_mode(void);   // in effect (0 until the counter is made / without the entry point)
+// Draw the n records at (buf, off) of this recording (stride 20) through the compaction: 0 = drawn (mode 1: one vkCmdDrawIndexedIndirectCount
+// a piece), -1 = the caller draws them (not this recording's region, off, or mode 2 - which still marks the pieces for the check)
+int vkn_vis_c_draw_run(vkn_vis_rec *v, VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off, uint32_t n);
+// The compaction in C (after vkn_vis_c_model step 1; a region of 17 words a record). The check the CPU makes at a slot's begin: pieces /
+// their records / visible ones / bad pieces (count or commands differ) added to *st (st[0..3]).
+void vkn_vis_c_cnt_model(uint32_t *words);
+void vkn_vis_c_cnt_check(const uint32_t *words, uint64_t st[4]);
+enum { VKN_VIS_C_CNT_WORDS = 17 };
 
 typedef struct vkn_vis_stats {
     uint64_t q_begun, q_noroom, q_grown, resets, copies, copy_runs, fills, ts, ts_noroom, ts_dispatches, folds, fold_entries, list_full;
     uint64_t flushes, flush_barriers, cond_begins, cond_kept, cond_noext, pass_end_q, pass_end_cond, pend_full;
     uint64_t c_armed, c_disp, c_checks, c_recs, c_noarm, c_full, c_grown, c_disarm, c_made_fail;   // [2.2 27.11] the counter
+    uint64_t n_runs, n_pieces, n_recs, n_other, n_chk_pieces, n_chk_recs, n_chk_vis, n_chk_bad;   // [5.4б 30.11] DM_VK_NATIVE_RUNS_CNT
 } vkn_vis_stats;
 void vkn_vis_stats_get(vkn_vis_stats *s);
 void vkn_vis_reset_all(void);   // host tests: forget the global objects (the mock device is new)

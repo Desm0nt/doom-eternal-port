@@ -8,6 +8,10 @@
 // into the shadow. step 3 (mode 2, at the recording's end): the verdict again from pred[] then (mismatch = pred changed under the
 // recording) and the copy against its source then (stale = the source was written after the copy). Counters: one atomic per workgroup.
 // [5.1 29.11] + the index counts (word 0 of the record after the copy) of the visible / hidden draws: st[6..7] / st[8..9], 64 bits (lo, hi).
+// [5.4б 30.11] DM_VK_NATIVE_RUNS_CNT (mode bit 8: the region has the compaction words): run word of record i at HDR + 10 cap + i - 0 = none,
+// else its place p in a piece (bits 0..7) and the piece's length (bits 8..15; a piece never crosses a 64-record group, vkn_vis_c_draw_run);
+// step 1 then writes the piece's records with instanceCount != 0 in order (a workgroup prefix sum, no atomics: the order is kept) to
+// HDR + 11 cap + 5 (s + q) and their number to HDR + 16 cap + s (s = the piece's first record) - vkCmdDrawIndexedIndirectCount draws them.
 //   regenerate (Git Bash; SDK = the Bin folder of the Vulkan SDK 1.4.363.1):
 //   glslangValidator -V --target-env vulkan1.0 -S comp -o a.spv vkn_vis_cnt.comp && spirv-opt --strip-debug a.spv -o a.spv   (-> vkn_vis_cnt_comp.inc)
 //   glslangValidator -V --target-env vulkan1.1 -S comp -DBDA -o b.spv vkn_vis_cnt.comp && spirv-opt --strip-debug ...         (-> vkn_vis_cnt_bda_comp.inc)
@@ -22,6 +26,7 @@ layout(set = 0, binding = 1, std430) readonly buffer Pd { uint pred[]; };
 layout(set = 0, binding = 2, std430) buffer S { uint st[]; };
 layout(push_constant) uniform P { uint cap; uint mode; uint step; uint slots; };
 const uint HDR = 8u;
+shared uint s_v[64];   // [5.4б] visible flags of the group's records
 shared uint s_vis, s_hid, s_chk, s_mis, s_stale, s_copy, s_vidx, s_hidx;
 uint verdict(uint cw) {
     if (cw == 0u) return 1u;
@@ -33,7 +38,9 @@ uint verdict(uint cw) {
 void main() {
     if (gl_LocalInvocationIndex == 0u) { s_vis = 0u; s_hid = 0u; s_chk = 0u; s_mis = 0u; s_stale = 0u; s_copy = 0u; s_vidx = 0u; s_hidx = 0u; }
     barrier();
-    uint i = gl_GlobalInvocationID.x;
+    uint i = gl_GlobalInvocationID.x, li = gl_LocalInvocationIndex;
+    const uint md = mode & 0xffu; const bool cnt = (mode >> 8) != 0u && step == 1u;   // [5.4б]
+    uint vis = 0u, run = 0u;
     if (i < r.w[3] && i < cap) {
         uint e = HDR + 4u * i, b = HDR + 4u * cap + 5u * i, sh = HDR + 9u * cap + i;
         uint cw = r.w[e];
@@ -48,10 +55,11 @@ void main() {
             }
 #endif
             if (cw != 0u) {
-                if (mode == 1u) { if (pr == 0u) r.w[b + 1u] = 0u; }
+                if (md == 1u) { if (pr == 0u) r.w[b + 1u] = 0u; }
                 else r.w[sh] = pr;
                 if (pr != 0u) { atomicAdd(s_vis, 1u); atomicAdd(s_vidx, r.w[b]); } else { atomicAdd(s_hid, 1u); atomicAdd(s_hidx, r.w[b]); }
             }
+            if (cnt) { run = r.w[HDR + 10u * cap + i]; vis = r.w[b + 1u] != 0u ? 1u : 0u; }   // [5.4б]
         } else if (step == 3u) {
             atomicAdd(s_chk, 1u);
             if (cw != 0u && r.w[sh] != pr) atomicAdd(s_mis, 1u);
@@ -63,6 +71,18 @@ void main() {
                 if (!same) atomicAdd(s_stale, 1u);
             }
 #endif
+        }
+    }
+    if (cnt) {   // [5.4б] the compaction (cnt is uniform: a push constant)
+        s_v[li] = vis;
+        barrier();
+        const uint p = run & 0xffu, len = (run >> 8) & 0xffu;
+        if (run != 0u && p <= li && p < len && li - p + len <= 64u) {
+            uint q = 0u;
+            for (uint j = li - p; j < li; j++) q += s_v[j];
+            const uint s = i - p;
+            if (vis != 0u) { const uint o = HDR + 11u * cap + 5u * (s + q), b = HDR + 4u * cap + 5u * i; for (uint k = 0u; k < 5u; k++) r.w[o + k] = r.w[b + k]; }
+            if (p + 1u == len) r.w[HDR + 16u * cap + s] = q + vis;
         }
     }
     barrier();

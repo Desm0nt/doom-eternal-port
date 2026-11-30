@@ -486,6 +486,7 @@ extern "C" { int dm_vk_descriptor_indexing=0; }   // [ETERNAL] VK_EXT_descriptor
 extern "C" { int dm_vk_cond_render=0; }
 extern "C" { int dm_vk_push_desc=0,dm_vk_push_max=0; }   // [P5] VK_KHR_push_descriptor enabled (only with DM_GFX_PUSH_DESC>0) and its maxPushDescriptors (read by the Vulkan engine's namespace pushd)
 extern "C" { int dm_vk_unused_pending=0; }   // [ETERNAL nx2a] descriptorBindingUpdateUnusedWhilePending enabled (only with DM_GFX_PARTS: the bindless mirror is written while earlier parts of its slot run)   // [ETERNAL gpu-sync] VK_EXT_conditional_rendering enabled (only when DM_GFX_COND_RENDER=1; read by the Vulkan engine)
+extern "C" { int dm_vk_indirect_count=0; }   // [ETERNAL route B 5.4б 30.11] VK_KHR_draw_indirect_count enabled (host/hle_etr_vkn_vis.c: DM_VK_NATIVE_RUNS_CNT)
 extern "C" { int dm_vk_bda_vkn=0; }   // [ETERNAL route B 3.15б] bufferDeviceAddress enabled for route B's compute cull (DM_VK_NATIVE=1, DM_VK_NATIVE_CULL != 0; host/hle_etr_vkn_ncull.c, the pools' SHADER_DEVICE_ADDRESS usage)
 extern "C" { int dm_vk_bda=0; }   // [ETERNAL] bufferDeviceAddress enabled (VK_KHR_buffer_device_address / core 1.2; only when DM_GFX_BDA=1; read by the Vulkan engine's namespace bda)
 extern "C" { int dm_vk_desc_buf=0; }   // [ETERNAL descbuf] S4: VK_EXT_descriptor_buffer enabled (only with DM_GFX_DESC_BUF>0; 2 = bufferDeviceAddress enabled for it, not by DM_GFX_BDA; the engine's namespace descbuf)
@@ -808,7 +809,7 @@ extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t byte
     // NVN min/max reduction samplers (depth pyramids): extension only (the instance is Vulkan 1.1); without it reductions sample as average.
     if(minmax){dext.push_back(VK_EXT_SAMPLER_FILTER_MINMAX_EXTENSION_NAME);dm_vk_sampler_minmax=1;}
     // [DOOM] GPU-driven culling writes DrawElementsIndirect arguments and counts on the GPU; replayed as vkCmdDraw*IndirectCount.
-    if(indirect_count)dext.push_back(VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME);
+    if(indirect_count){dext.push_back(VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME);dm_vk_indirect_count=1;}   // ([5.4б] route B reads it)
     // [DOOM] format lists keep UBWC compression on images that need a second view format (xbg_game.cpp upgrade_mutable)
     if(format_list){dext.push_back(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);dm_vk_format_list=1;}
     // [ETERNAL nx2a] DM_FRAME_PACING=1: VK_GOOGLE_display_timing (namespace pace). Off unless asked for: the device as before.
