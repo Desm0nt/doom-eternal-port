@@ -317,6 +317,7 @@ void vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice p, VkPhysicalDeviceMem
     m->memoryHeapCount = 1; m->memoryHeaps[0].size = 8ull << 30; m->memoryHeaps[0].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
 }
 static float mk_ts_period MK_U; static uint32_t mk_api_version MK_U; static int mk_feat_vis MK_U;   // [2.8] timestampPeriod; [ETERNAL 2.6] (0 = as before)
+static PFN_vkVoidFunction mk_dic_fn MK_U;   // [5.4б 30.11] VK_KHR_draw_indirect_count: vkGetDeviceProcAddr hands this out (and maxDrawIndirectCount 2^20)
 static uint32_t mk_ssbo_range MK_U;   // [ETERNAL 2.12] limits.maxStorageBufferRange (0 = as before: the other tests' device)
 // [ETERNAL ubo 29.11] limits.maxUniformBufferRange (0 = not reported; the write check stays 64 KiB), limits.minStorageBufferOffsetAlignment
 // (0 = not reported; the dynamic check takes 64), and mk_dyn_check = 1: vkCmdBindDescriptorSets checks every dynamic offset (VUID 01971 /
@@ -334,6 +335,7 @@ void vkGetPhysicalDeviceProperties(VkPhysicalDevice p, VkPhysicalDevicePropertie
     o->limits.maxPerStageDescriptorSampledImages = o->limits.maxDescriptorSetSampledImages = mk_sampled_limit;   /* [ETERNAL 1.5] */
     o->limits.timestampPeriod = mk_ts_period; if (mk_api_version) o->apiVersion = mk_api_version;   /* [ETERNAL 2.6] */
     o->limits.maxPushConstantsSize = 128;   /* [ETERNAL 3.7] the spec's minimum */
+    if (mk_dic_fn) o->limits.maxDrawIndirectCount = 1u << 20;   /* [5.4б] */
 }
 // [stage 5 A0] vkn_prof.c: 4 queue families (the tests' device uses family 2), each graphics + compute with 64 valid timestamp bits
 static uint32_t mk_ts_bits = 64;
@@ -1160,6 +1162,7 @@ PFN_vkVoidFunction vkGetDeviceProcAddr(VkDevice d, const char *name) {
     if (mk_fd_ext && !strcmp(name, "vkGetMemoryFdKHR")) return (PFN_vkVoidFunction)mk_get_fd;   // [3.4]
     if (mk_placed_ext && !strcmp(name, "vkMapMemory2KHR")) return (PFN_vkVoidFunction)mk_map2;     // [pool fix 2]
     if (mk_placed_ext && !strcmp(name, "vkUnmapMemory2KHR")) return (PFN_vkVoidFunction)mk_unmap2;
+    if (mk_dic_fn && !strcmp(name, "vkCmdDrawIndexedIndirectCountKHR")) return mk_dic_fn;   // [5.4б 30.11]
     if (mk_cond_ext && !strcmp(name, "vkCmdBeginConditionalRenderingEXT")) return (PFN_vkVoidFunction)mk_begin_cond;
     if (mk_cond_ext && !strcmp(name, "vkCmdEndConditionalRenderingEXT")) return (PFN_vkVoidFunction)mk_end_cond;
     if (!mk_no_events) {   // [ETERNAL 2.13] the event entry points (core 1.0; route B fetches them here, libdm.so's trampolines lack them)

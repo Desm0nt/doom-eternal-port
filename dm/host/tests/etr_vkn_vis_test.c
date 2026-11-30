@@ -79,6 +79,7 @@ uint64_t etr_vkn_frame_presents(void) { return g_presents; }
 // [3.5b 26.11] the draw path's "draw being written" (a writer draw of program 0x1234, 3 indices)
 void etr_vkn_draw_cur(int ctx, uint64_t *key, int *kind, uint32_t *count, int *ind) { (void)ctx; *key = 0x1234; *kind = 1; *count = 3; *ind = 0; }
 int dm_vk_cond_render = 1;
+int dm_vk_indirect_count;   // [5.4б 30.11]
 static int g_comp_reset;
 void etr_vkn_comp_new_recording(int ctx) { (void)ctx; g_comp_reset++; }
 static int g_sortf;   // [1.2 27.11] hle_etr_vkn_sort.c: held draws flushed before something this file records
@@ -856,6 +857,64 @@ static void t_fold_off_noext(void) {   // DM_VK_NATIVE_VIS_FOLD=0 without the ex
     rec_end_submit(r, NULL);
     CHECK_EQ(mk_val_errors, 0);
 }
+// [5.4б 30.11] DM_VK_NATIVE_RUNS_CNT: 70 records (every third under slot 1's condition - hidden), a series of the 10 at 60..69 drawn through
+// the compaction: two pieces (60..63, 64..69: the apply's 64-record groups), each one vkCmdDrawIndexedIndirectCount at its compacted
+// commands / count; the GPU played by the C models; the slot's next begin checks the pieces (visible 2 + 4, bad 0); a wrong count -> bad
+typedef struct { VkBuffer b, cb; VkDeviceSize o, co; uint32_t max, stride; } dic_call;
+static dic_call g_dic[8]; static int g_ndic;
+static void VKAPI_CALL t_dic(VkCommandBuffer cmd, VkBuffer b, VkDeviceSize o, VkBuffer cbuf, VkDeviceSize co, uint32_t max, uint32_t stride) {
+    (void)cmd; if (g_ndic < 8) g_dic[g_ndic++] = (dic_call){b, cbuf, o, co, max, stride};
+}
+static void cnt_gpu7(void) {
+    uint32_t cap = 0, *w = vkn_vis_test_cbuf(etr_vkn_vis_test_rec(7), 0, &cap); const uint32_t *pred = vkn_vis_test_buf("pred");
+    if (!w || !pred) return;
+    vkn_vis_cst st; memset(&st, 0, sizeof st);
+    vkn_vis_c_model(w, pred, 1, 1, NULL, &st); vkn_vis_c_cnt_model(w);
+}
+static void t_runs_cnt(void) {
+    setenv("DM_VK_NATIVE_VIS", "3", 1); setenv("DM_VK_NATIVE_VIS_FOLD", "1", 1); setenv("DM_VK_NATIVE_RUNS_CNT", "1", 1); g_fmode = 1;
+    mk_dic_fn = (PFN_vkVoidFunction)t_dic; dm_vk_indirect_count = 1;
+    setup(1, 1); install();
+    for (int f = 0; f < 3; f++) {
+        f_frame_pre();
+        etr_vkn_rec *r = rec_begin(7, 0);
+        VkBuffer b = VK_NULL_HANDLE, b60 = VK_NULL_HANDLE; VkDeviceSize o = 0, o60 = 0; uint32_t *w, k; int ok = 0;
+        for (uint32_t i = 0; i < 70; i++) {
+            if (etr_vkn_vis_fold_take(7, 1, &b, &o, &w, &k)) continue;
+            w[0] = 3; w[1] = 1; w[2] = 0; w[3] = 0; w[4] = i; ok++;
+            if (i % 3 == 0) etr_vkn_vis_fold_cond(7, k, 2, 0);   // slot 1: no sample in the pre-pass
+            if (i == 60) { b60 = b; o60 = o; }
+        }
+        if (f) {
+            CHECK_EQ(ok, 70); CHECK_EQ(vkn_vis_c_cnt_mode(), 1);
+            g_ndic = 0;
+            CHECK_EQ(etr_vkn_vis_fold_run(7, r->cb, b60, o60, 10), 0);
+            CHECK_EQ(g_ndic, 2);
+            uint32_t cap = 0; (void)vkn_vis_test_cbuf(etr_vkn_vis_test_rec(7), 0, &cap);
+            CHECK(g_dic[0].b == b60 && g_dic[0].cb == b60 && g_dic[0].max == 4 && g_dic[0].stride == 20);
+            CHECK_EQ(g_dic[0].o, ((uint64_t)VKN_VIS_C_HDR + 11ull * cap + 5ull * 60) * 4); CHECK_EQ(g_dic[0].co, ((uint64_t)VKN_VIS_C_HDR + 16ull * cap + 60) * 4);
+            CHECK_EQ(g_dic[1].max, 6); CHECK_EQ(g_dic[1].o, ((uint64_t)VKN_VIS_C_HDR + 11ull * cap + 5ull * 64) * 4);
+            CHECK_EQ(etr_vkn_vis_fold_run(7, r->cb, VK_NULL_HANDLE, o60, 10), -1);   // (not the counter's region: the caller draws)
+        }
+        rec_end_submit(r, f ? cnt_gpu7 : NULL);
+        if (f) {
+            uint32_t cap = 0, *w7 = vkn_vis_test_cbuf(etr_vkn_vis_test_rec(7), 0, &cap);
+            CHECK(w7 != NULL);
+            if (w7) {
+                const uint32_t *cn = w7 + VKN_VIS_C_HDR + 16ull * cap, *oc = w7 + VKN_VIS_C_HDR + 11ull * cap;
+                CHECK_EQ(cn[60], 2); CHECK_EQ(cn[64], 4);
+                CHECK_EQ(oc[5 * 60 + 4], 61); CHECK_EQ(oc[5 * 61 + 4], 62);   // (in order: firstInstance = the record)
+                CHECK_EQ(oc[5 * 64 + 4], 64); CHECK_EQ(oc[5 * 65 + 4], 65); CHECK_EQ(oc[5 * 66 + 4], 67); CHECK_EQ(oc[5 * 67 + 4], 68);
+                if (f == 2) w7[VKN_VIS_C_HDR + 16ull * cap + 64] = 5;   // a wrong count: the next begin says bad
+            }
+        }
+    }
+    etr_vkn_rec *r = rec_begin(7, 0); rec_end_submit(r, NULL);   // (the check of frame 2)
+    vkn_vis_stats s; vkn_vis_stats_get(&s);
+    CHECK_EQ(s.n_runs, 2); CHECK_EQ(s.n_pieces, 4); CHECK_EQ(s.n_recs, 20); CHECK_EQ(s.n_chk_pieces, 4); CHECK_EQ(s.n_chk_recs, 20); CHECK_EQ(s.n_chk_vis, 12); CHECK_EQ(s.n_chk_bad, 1);
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    etr_vkn_vis_census();
+}
 static void t_fold_grow(void) {   // more records than the region holds: refused (counted), the next begin of the slot grows; a quiet stretch disarms
     setenv("DM_VK_NATIVE_VIS", "3", 1); setenv("DM_VK_NATIVE_VIS_FOLD", "1", 1); g_fmode = 1;
     setup(1, 1); install();
@@ -1005,6 +1064,7 @@ int main(void) {
     bad += run_child(t_fold2_noext, "fold 2.2: verify, no conditional rendering");
     bad += run_child(t_fold_off_noext, "fold 2.2 off, no conditional rendering");
     bad += run_child(t_fold_grow, "fold 2.2: full, grow, disarm");
+    bad += run_child(t_runs_cnt, "runs cnt 5.4b: compaction pieces, check");   // [5.4б 30.11]
     bad += run_child(t_fold_mt, "fold 2.2: two threads take records of one recording");
     bad += run_child(t_fold_split, "fold fast40: P3 split keeps part A header + GS barrier");
     bad += run_child(t_fold_split0, "fold fast40: VIS_SPLIT=0 reproduces old clobber");
