@@ -5,14 +5,21 @@
 // What the context records (rtdump f37e-r28-map.log, PASSLOG f37b-r17, gpu by pass f43-4-c1p3; the shaders work/s4/fs/*.glsl):
 //   velocity 9f13654986ffa0f3 (RG16F #1cd + depth) | light atlas 5e38222d (1024x512) | fog volumes: compute 4a6a3db4.. (3 dispatches, 80x45x64
 //   froxels #f6c #f1b #180a) | barrier | LIGHT 4d47d50a08522a1c: one full-screen triangle into #38 + #1eb8 (R11G11B10F) + depth #1768, no depth /
-//   stencil test, no blending, writes all channels | engine barrier | FOG APPLICATION d4f5bd4c496610c3 (deferredcompositeresolveforward): one
+//   stencil test, no blending, writes all channels | (no barrier: 5.3в) | FOG APPLICATION d4f5bd4c496610c3 (deferredcompositeresolveforward): one
 //   full-screen triangle into the same set, stencil EQUAL (the engine's reference / mask), depth test ALWAYS, no blending, writes all channels
 //   of both targets; it reads the depth, a noise, the three fog volumes and #270 (the forward colour of OPAQUE) - nothing the light wrote.
-//   Before 4.4 the barrier ends the light pass: the fog pass LOADs and STOREs the three attachments again (10.55 + 10.55 MB a frame on a
-//   tile GPU; 0.056 ms on the Mi 14 Ultra).
+//   Before 4.4 the light pass ends between them: the fog pass LOADs and STOREs the three attachments again (10.55 + 10.55 MB a frame on a
+//   tile GPU; 0.056 ms on the Mi 14 Ultra). [5.3в 30.11] What ends it is NOT an engine barrier (4.4 read the "why barrier" of PASSLOG /
+//   rtdump so; that name also covers the feedback reads): the fog samples the depth #1768 of its own pass in place, and FBDEPTH (ghost5,
+//   vkn_rp_feedback) ends a pass at such a read when the pass holds a draw it does not count as a reader of that depth - the phone's
+//   light is one (s49 / s53: "taken 2.00" for "light draws 1.00": the fog draw, forwarded by pre(), was held as a "light" in the reopened
+//   pass, and the barrier after it was refused "work recorded outside the pass since the last barrier" with the fog's key).
 // The rule (every condition checked at run time; anything else = the stream as it was):
 //   1. The light draw (a key of DM_VK_NATIVE_LIGHT1_L) that is the FIRST draw of its pass, 3 vertices, direct, its fragment stage without
 //      storage writes, is TAKEN as a packet (hle_etr_vkn_sort.h etr_vkn_pkt, everything it binds by value) instead of being recorded.
+//      [5.3в] Its state word without a depth write and without a stencil test (its pipeline is built from it: it writes neither) tells the
+//      pass layer so (vkn_rp_note_no_ds_write): FBDEPTH then lets the fog read the depth in place in the same pass (memory = the begin, as
+//      for any first draw). A light that writes the depth: the read ends the pass as before, the fog is recorded as always (named).
 //   2. The engine barrier that follows is HELD (vkn_rp_hold: recorded right after the pass ends) when the pass holds only that draw and
 //      nothing was recorded outside the pass since the last barrier (vkn_rp_work = the last barrier + this pass's begin): the barrier then
 //      orders only the light's attachment writes, and the next draws are checked not to read them.

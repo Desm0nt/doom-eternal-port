@@ -138,6 +138,15 @@
 #pragma weak etr_vkn_vslite_note_draw
 #pragma weak etr_vkn_vslite_note_reuse
 #pragma weak etr_vkn_vslite_census
+#include "hle_etr_vkn_pre2.h"    // [5.4 30.11] the shading draws of surfaces hidden for a while held and recorded as series (weak: a link without it holds nothing)
+#pragma weak etr_vkn_pre2_mode
+#pragma weak etr_vkn_pre2_sig
+#pragma weak etr_vkn_pre2_want
+#pragma weak etr_vkn_pre2_held
+#pragma weak etr_vkn_pre2_note
+#pragma weak etr_vkn_pre2_take
+#pragma weak etr_vkn_pre2_flush
+static int pre2_on(void) { return etr_vkn_pre2_mode && etr_vkn_pre2_mode() && etr_vkn_merge_dev_ok(); }   // [5.4 30.11] (the series are multi-draws)
 #pragma weak etr_vkn_shc_mode
 #pragma weak etr_vkn_shc_atlas
 #pragma weak etr_vkn_shc_hold
@@ -714,7 +723,7 @@ static void mrg_build(gprog *g, uint32_t *vw, size_t vn, uint32_t *fw, size_t fn
     mp.ok = 1; mp.why = 0; g->mrg = mp; why = ETR_MRG_P_OK;
 out:
     if (why) g->mrg.why = (uint8_t)why;
-    if (etr_vkn_merge_mode() && !t_regen) etr_vkn_merge_note_prog(why);   // [1.3 27.11] (a regen is not counted again)
+    if ((etr_vkn_merge_mode() || pre2_on()) && !t_regen) etr_vkn_merge_note_prog(why);   // [1.3 27.11] (a regen is not counted again)
     free(vw); free(fw);
 }
 static int gbuild(gprog *g) {
@@ -876,7 +885,8 @@ static int gbuild(gprog *g) {
         if (pw[0] && pw[1]) { memcpy(pw[0], words[4], nw[4] * 4); memcpy(pw[1], words[0], nw[0] * 4); } else { free(pw[0]); free(pw[1]); pw[0] = pw[1] = NULL; }
     }
     uint32_t *mw[2] = {NULL, NULL}; size_t mn[2] = {nw[0], nw[4]};   // [3.6б 27.11] the final VS / FS words, for the merged modules (after the set layout)
-    if (!rc && etr_vkn_merge_mode() && etr_vkn_mrg_rewrite) { mw[0] = words[0]; mw[1] = words[4]; words[0] = words[4] = NULL; }
+    if (!rc && (etr_vkn_merge_mode() || pre2_on()) && etr_vkn_mrg_rewrite) {   // [5.4 30.11] (5.4's series need the merged modules too)
+    mw[0] = words[0]; mw[1] = words[4]; words[0] = words[4] = NULL; }
     for (int st = 0; st < 5; st++) free(words[st]);
 #define GB_RET(x) do { free(mw[0]); free(mw[1]); free(pw[0]); free(pw[1]); return (x); } while (0)
     if (rc) GB_RET(rc);
@@ -1384,7 +1394,7 @@ static int buf_desc(dctx *c, rdesc *d, uint64_t addr, uint64_t n, int storage, i
     }
     if (dynamic && off > 0xffffffffull) return -1;
     blk_desc(d, b, off, n, dynamic); d->src = src;
-    if (dynamic && !storage && rr != ETR_RES_VIRT && src == (const uint8_t *)(uintptr_t)addr && etr_vkn_merge_mode()) {   // [3.6б 27.11] the room of a pool block (the merge's window)
+    if (dynamic && !storage && rr != ETR_RES_VIRT && src == (const uint8_t *)(uintptr_t)addr && (etr_vkn_merge_mode() || pre2_on())) {   // [3.6б 27.11] the room of a pool block (the merge's window)
         uint64_t plo = 0, phi = 0; int pw = 0;
         if (etr_vkn_lk_pool(LK(c), (const void *)(uintptr_t)addr, 1, &plo, &phi, &pw) && !pw && phi > addr) d->room = (uint32_t)(phi - addr > (1u << 20) ? 1u << 20 : phi - addr);
     }
@@ -1849,7 +1859,7 @@ static int emit_core(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int firs
 // [2.2 27.11] a "в"-conditional draw of draw_body from a record of the visibility counter: the command it would be (direct: {count, 1, 0,
 // 0, 0} - the index buffer is bound at the draw's offset; indirect: a copy of the engine's record by device address at the apply), its
 // condition in the entry. 0 = *rb / *ro hold the record; -1 = draw as before (not armed - that arms the next recording -, full, no address)
-static int fold_rec(int i, uint32_t cw, int ind, int count, int32_t vo, VkBuffer abuf, uint64_t aoff, VkBuffer *rb, VkDeviceSize *ro) {
+static int fold_rec(int i, uint32_t cw, int ind, int count, int32_t vo, VkBuffer abuf, uint64_t aoff, VkBuffer *rb, VkDeviceSize *ro, uint32_t tag) {
     uint64_t src = 0;
     if (ind && !(src = etr_vkn_vis_fold_src(abuf, aoff))) return -1;
     uint32_t *w, k;
@@ -1857,6 +1867,7 @@ static int fold_rec(int i, uint32_t cw, int ind, int count, int32_t vo, VkBuffer
     if (ind) { w[0] = 0; w[1] = 1; w[2] = 0; w[3] = 0; w[4] = 0; }   // (replaced by the copy before any draw reads it)
     else { w[0] = (uint32_t)count; w[1] = 1; w[2] = 0; w[3] = (uint32_t)vo; w[4] = 0; }   // ([1.4 27.11] vo: the folded stream's vertexOffset)
     etr_vkn_vis_fold_cond(i, k, cw, src);
+    if (tag) etr_vkn_vis_fold_tag(i, k, tag);   // [5.4 30.11] the predictor learns from this record's verdict
     etr_vkn_vis_fold_note(ind ? ETR_VIS_F_IND : ETR_VIS_F_ONE, 1);
     return 0;
 }
@@ -2820,6 +2831,68 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     // [3.8 26.11] an order-free draw (hle_etr_vkn_sort.h) with nothing for the visibility layer to record goes into the context's list,
     // with everything it binds by value - [3.7] its 32 bytes of push constants too (read now: a later update must not reach it), pushed by
     // etr_vkn_draw_emit with the layout the draw path would push them with (the writer's for a variant: the same range, layouts compatible).
+    // [5.4 30.11] DM_VK_NATIVE_PRE2 (hle_etr_vkn_pre2.h): a "в" draw through the counter (VIS_FOLD=1, armed, no other visibility work) is
+    // tagged with its surface's signature (the predictor learns from the GPU's verdicts at the slot's next begin); one hidden for a while,
+    // of the EQUAL class with merged modules, is held and recorded later as part of a series. A draw that does not commute with the held
+    // ones (not EQUAL, or other visibility work) has them recorded first. The GPU still decides per draw (the apply of 2.2): exact.
+    uint32_t p2tag = 0, p2cw = 0; int p2 = 0;
+    if (pre2_on()) {
+        uint64_t sw2; memcpy(&sw2, ctx + 0x128, 8); uint32_t nrt2; memcpy(&nrt2, ctx + 0x140, 4);
+        const int p2eq = etr_vkn_sort_class(sw2, nrt2, wv, g->mod[4] && fs_storage(g), 3) == ETR_SORT_C_EQUAL;
+        const int fc = !wv && etr_vkn_vis_fold_mode(i) == 1 && etr_vkn_vis_fold_armed(i) && etr_vkn_vis_draw_cond(r, &p2cw);
+        if (fc && !ind) {
+            p2tag = etr_vkn_pre2_sig(g, ib, (uint32_t)count, (p2cw & 0x7fffffffu) - 1u);
+            etr_vkn_pre2_note(i, ETR_PRE2_K_SEEN);
+            if (!gsback && !etr_vkn_ceil_mask() && etr_vkn_pre2_want(p2tag)) {
+                etr_vkn_pre2_note(i, ETR_PRE2_K_PRED);
+                if (!p2eq) etr_vkn_pre2_note(i, ETR_PRE2_K_NOTEQ); else if (!g->mrg.ok) etr_vkn_pre2_note(i, ETR_PRE2_K_NOPROG); else p2 = 1;
+            }
+        }
+        if (etr_vkn_pre2_held(i) && !(p2eq && (fc || etr_vkn_vis_draw_plain(r)))) etr_vkn_pre2_flush(i, ETR_PRE2_W_KEEP);
+    }
+    if (p2) {
+        bnd.dry = 1; const VkPipeline dp = etr_vkn_state_draw(ctx, i, cb, prim, &bnd); bnd.dry = 0;
+        const vkn_pso_key *pk = dp ? etr_vkn_state_key(i) : NULL;
+        int taken = 0;
+        if (pk && etr_vkn_sort_class(pk->word, pk->nrt, 0, g->mod[4] && fs_storage(g), 3) == ETR_SORT_C_EQUAL) {
+            static __thread etr_vkn_pkt p2pkt; static __thread etr_vkn_mx p2mx;
+            etr_vkn_pkt *q = &p2pkt;
+            memset(q, 0, offsetof(etr_vkn_pkt, dyn));
+            q->pipe = dp; q->pl = g->pl; q->wpl = VK_NULL_HANDLE; q->set = set; q->si = si; q->ndyn = ndyn; memcpy(q->dyn, dyn, sizeof *dyn * ndyn);
+            if (g->heaps) { q->hs[0] = vkn_heap_set(etr_vkn_tex_heap_any()); q->hs[1] = vkn_heap_set(etr_vkn_samp_heap_any()); }
+            q->wset = VK_NULL_HANDLE; q->wdyn = 0;
+            int32_t ns = *(const int32_t *)(ctx + C_NSTREAM); if (ns < 0) ns = 0; if (ns > NVB - 1) ns = NVB - 1;
+            vb_fill(c, g, gsback, pk, q, ns);
+            q->nullb = g_zero.buf; q->nullo = g_zero.off;
+            q->ib = ibuf; q->ibo = ioff; q->itype = isz == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
+            q->count = (uint32_t)count; q->indirect = 0; q->ab = VK_NULL_HANDLE; q->abo = 0;
+            q->cls = ETR_SORT_C_EQUAL; q->kind = g->mod[4] ? ETR_SORT_K_OWNFS : ETR_SORT_K_PLAIN;
+            etr_vkn_state_dyn_values(i, &q->dv);
+            q->has_pc = g->pc_st != 0;
+            if (q->has_pc) {
+                if (g->pc_st & 1) pc_bytes(c, st, 0, q->pc + ETR_PC16_VS_OFF); else memset(q->pc + ETR_PC16_VS_OFF, 0, 16);
+                if (g->pc_st & 16) pc_bytes(c, st, 1, q->pc + ETR_PC16_FS_OFF); else memset(q->pc + ETR_PC16_FS_OFF, 0, 16);
+            }
+            mx_fill(&p2mx, c, g, pk, &bnd, pi, set, 0, &w, si);
+            p2mx.cw = p2cw; p2mx.fold = 1; p2mx.tag = p2tag;
+            if (etr_vkn_merge_alone(q, &p2mx)) etr_vkn_pre2_note(i, ETR_PRE2_K_ALONE);
+            else taken = etr_vkn_pre2_take(i, cb, q, &p2mx);
+        } else etr_vkn_pre2_note(i, ETR_PRE2_K_NOTEQ);
+        if (taken) {
+            if (g->pc_st) { KA(c, c_pc_push, 1); KA(c, c_pc_draws, 1); }
+            if (g->ring16) KA(c, c_pc_ring_draws, 1);
+            cur_set(i, g, 0, count, 0);
+            etr_vkn_vis_draw_cond_taken(r);   // (counted as a conditional draw; an open block of an earlier draw ends: the series comes after it)
+            if (etr_vkn_fault_draw) etr_vkn_fault_draw(i, c->rid, g->skey[4] ? g->skey[4] : g->skey[0], 0, (uint32_t)count);
+            if (g->gs_mod && !gsback) nc_note(c, r, i, cb, g, st, ib, byte ? 1u : (uint32_t)isz, count, vp, pi, prim);
+            else if (g->mod[3] || gsback) nc_gs(c, g, st);
+            if (g_pb) pb_hook(c, i, g, st, ib, byte ? 1u : (uint32_t)isz, count, 0, vp, ever, pi, 0, 0, gsback, prim);
+            vkn_mprof_mark((uint32_t)i, VKN_MP_D_CMD);
+            etr_vkn_vis_draw_end(r);
+            KA(c, c_draw, 1);
+            return;
+        }
+    }
     const int sm = etr_vkn_sort_mode(), scen = etr_vkn_sort_census_on();
     // [3.6б 27.11] a draw of a merged program (hle_etr_vkn_merge.h) goes the same way into the merge's run - KEEP-class draws too, in
     // arrival order (the sort's held packets go first: they came before it)
@@ -2868,6 +2941,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
                 static __thread etr_vkn_mx mx;
                 mx_fill(&mx, c, g, pk, &bnd, pi, set, wv, &w, si);
                 mx.cw = cw; mx.fold = (uint8_t)(cplain && fold1);   // [2.2 27.11]
+                mx.tag = cplain && fold1 ? p2tag : 0;   // [5.4 30.11] (the merge's run tags its records too)
                 taken = etr_vkn_merge_take(i, cb, q, &mx);
             }
             if (taken) {
@@ -2954,7 +3028,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     cur_set(i, g, wv, count, ind);   // [3.5b 26.11]
     // [2.2 27.11] a "в" condition through the counter: drawn indirectly from its record (1: no conditional block; 2 verify: the block stays)
     uint32_t fcw = 0; VkBuffer frb = VK_NULL_HANDLE; VkDeviceSize fro = 0;
-    const int fm = etr_vkn_vis_draw_fold(r, &fcw), folded = fm && !fold_rec(i, fcw, ind != 0, count, vpl.v, abuf, aoff, &frb, &fro);
+    const int fm = etr_vkn_vis_draw_fold(r, &fcw), folded = fm && !fold_rec(i, fcw, ind != 0, count, vpl.v, abuf, aoff, &frb, &fro, ind ? 0 : p2tag);
     if (folded && fm == 1) etr_vkn_vis_draw_fold_taken(r);
     else if (etr_vkn_vis_draw_begin(r)) { atomic_fetch_add_explicit(&c_drop[DR_VIS], 1, RLX); return; }
     vkn_mprof_mark((uint32_t)i, VKN_MP_D_VIS);

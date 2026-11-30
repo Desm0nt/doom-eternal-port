@@ -303,7 +303,13 @@ static vctx *cx(etr_vkn_rec *r) {
 }
 // [3.8 26.11] an entry of this file may record into the pass (a query end, a conditional block end, a timestamp): the sort's held draws first
 void etr_vkn_shc_event(int ctx, int ev) __attribute__((weak));   // [4.6 27.11] hle_etr_vkn_shcache.c: the held shadow draws first too
-static void sort_first(etr_vkn_rec *r) { if (etr_vkn_shc_event) etr_vkn_shc_event(etr_vkn_rec_ctx_index(r), 6 /* ETR_SHC_EV_VIS */); if (etr_vkn_sort_flush) etr_vkn_sort_flush(etr_vkn_rec_ctx_index(r)); }
+void etr_vkn_pre2_flush(int ctx, int why) __attribute__((weak));   // [5.4 30.11] hle_etr_vkn_pre2.c: its held draws came before this entry too
+void etr_vkn_pre2_feedback(int vctx, uint32_t *words, uint32_t cap, int fold_mode) __attribute__((weak));   // [5.4 30.11] the slot's verdicts
+static void sort_first(etr_vkn_rec *r) {
+    if (etr_vkn_shc_event) etr_vkn_shc_event(etr_vkn_rec_ctx_index(r), 6 /* ETR_SHC_EV_VIS */);
+    if (etr_vkn_sort_flush) etr_vkn_sort_flush(etr_vkn_rec_ctx_index(r));
+    if (etr_vkn_pre2_flush) etr_vkn_pre2_flush(etr_vkn_rec_ctx_index(r), 2 /* ETR_PRE2_W_VIS */);
+}
 // [4.6 27.11] 1 = a "РІ" writer could be asked for the coming draw (an open bracket that writes flags): the shadow cache does not hold it
 int etr_vkn_vis_writer_would(etr_vkn_rec *r);
 static uint64_t surf_base(void) { return g_base ? __atomic_load_n((const uint64_t *)(g_base + SURF_GLOBAL), __ATOMIC_RELAXED) : 0; }
@@ -430,6 +436,10 @@ static void rec_begin_on(int ctx, int vi, VkCommandBuffer cb, uint32_t slot) {
     if (!c->v) { pthread_mutex_lock(&g_cmu); if (!c->v) c->v = vkn_vis_rec_new((uint32_t)vi); pthread_mutex_unlock(&g_cmu); if (!c->v) return; }
     if (g_scheme == 2 && slot < VKN_MT_RING) check_slot(vi, slot);   // [3.5b 26.11] before the list of this slot is written again
     if (g_tsrc == 2 && slot < VKN_MT_RING) ts_check(vi, slot);       // [1.2 27.11] (the same moment: the slot's GPU work is done)
+    if (g_fold && etr_vkn_pre2_feedback && slot < VKN_MT_RING) {   // [5.4 30.11] the verdicts of the slot's last recording (its GPU work is done) before the region is used again
+        uint32_t cap = 0; uint32_t *w = vkn_vis_c_words(c->v, slot, &cap);
+        if (w && cap) etr_vkn_pre2_feedback(vi, w, cap, g_fold);
+    }
     vkn_vis_rec_begin(c->v, cb, slot);
     if (g_fold && vkn_vis_c_begin(c->v)) { CNT(C_F_ARMED); if (etr_vkn_comp_new_recording) etr_vkn_comp_new_recording(ctx); }   // [2.2 27.11] the apply (compute)
     c->gen++; c->rslot = slot < VKN_MT_RING ? slot : 0; if (g_scheme == 2 && slot < VKN_MT_RING) g_ninf[vi][slot] = 0;
@@ -684,6 +694,9 @@ int etr_vkn_vis_fold_take(int ctx, uint32_t n, VkBuffer *buf, VkDeviceSize *off,
     return 0;
 }
 void etr_vkn_vis_fold_cond(int ctx, uint32_t rec, uint32_t cw, uint64_t src) { const int vi = vidx(ctx); if (etr_vkn_vis_fold_mode(ctx)) vkn_vis_c_cond(g_c[vi].v, rec, cw, src); }
+void etr_vkn_vis_fold_tag(int ctx, uint32_t rec, uint32_t tag) { const int vi = vidx(ctx); if (tag && etr_vkn_vis_fold_mode(ctx)) vkn_vis_c_tag(g_c[vi].v, rec, tag); }   // [5.4 30.11]
+void etr_vkn_vis_cond_close(int ctx) { const int vi = vidx(ctx); if (vi >= 0 && g_c[vi].v && vkn_vis_rec_cb(g_c[vi].v) && vkn_vis_cond_open(g_c[vi].v)) vkn_vis_cond_end(g_c[vi].v); }
+int etr_vkn_vis_q_busy(int ctx) { const int vi = vidx(ctx); return vi >= 0 && g_c[vi].v && vkn_vis_rec_cb(g_c[vi].v) && vkn_vis_q_active(g_c[vi].v); }
 uint64_t etr_vkn_vis_fold_src(VkBuffer b, VkDeviceSize off) { const uint64_t a = vkn_vis_c_addr(b); if (!a) CNT(C_F_NOSRC); return a ? a + off : 0; }
 void etr_vkn_vis_fold_note(int kind, uint32_t n) {
     static const int k[ETR_VIS_F_N] = {C_F_ONE, C_F_IND, C_F_RUN, C_F_RUNREC, C_F_RUNNO, C_F_BACK};

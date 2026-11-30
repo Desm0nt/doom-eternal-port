@@ -40,6 +40,7 @@ COMMON="$COMMON dm/host/hle_etr_vkn_make.c dm/host/hle_etr_vkn_shlib.c"   # [3.1
 COMMON="$COMMON dm/host/hle_etr_vkn_sort.c"   # [3.6 / 3.8 26.11] the sort of order-free draws, the pass census
 COMMON="$COMMON dm/host/hle_etr_vkn_light1.c"   # [4.4 29.11] the light and the fog application in one pass (the draws / barriers / the sort's hook call it)
 COMMON="$COMMON dm/host/hle_etr_vkn_merge.c dm/host/hle_etr_vkn_mrg_spv.c"   # [3.6б 27.11] runs merged into indirect multi-draws + their SPIR-V rewrite
+COMMON="$COMMON dm/host/hle_etr_vkn_pre2.c"   # [5.4 30.11] the shading draws of surfaces hidden for a while as series (the draws / the vis / the sort hook call it)
 COMMON="$COMMON dm/host/hle_etr_vkn_tricull.c"   # [3.15 26.11] the pre-pass without the culling geometry stage
 COMMON="$COMMON dm/host/hle_etr_vkn_nonvn.c"   # [3.4] the path without NVN (hle_etr_vkn.c boots / installs it at =1)
 COMMON="$COMMON dm/host/hle_etr_vkn_shcache.c"   # [4.6 27.11] the shadow cache (hle_etr_vkn.c installs it at =1; the draws hand it the atlas draws)
@@ -388,6 +389,17 @@ for v in plain asan tsan; do
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
 done
+# [5.4 30.11] etr_vkn_pre2_test.c: hle_etr_vkn_pre2.c + hle_etr_vkn_merge.c (the predictor, the grouping order, frames where a surface comes out
+# from behind a corner - exact every frame -, two programs, mode 2, two recording threads + a feedback thread). Plain, ASan + UBSan, TSan.
+t=etr_vkn_pre2_test
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_pre2.c dm/host/hle_etr_vkn_merge.c dm/host/hle_etr_vkn_mrg_spv.c -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
+done
 # [1.4 27.11] etr_vkn_vb1_test.c: the planner of hle_etr_vkn_vb1.c alone (cases by hand + a random walk checked against the exact binding).
 t=etr_vkn_vb1_test
 for v in plain asan; do
@@ -438,6 +450,18 @@ for v in plain asan tsan; do
     ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; grep -E "^picture:" $B/out_${t}_$v.txt | head -1
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
+done
+# [5.3в 30.11] etr_vkn_light1_flow_test.c: DM_VK_NATIVE_LIGHT1 on the whole draw stack (it includes etr_vkn_draw_test.c): the context
+# LIGHTATLAS_FOG_DEFERRED as the phone records it (the light not a reader of the depth, the fog sampling the depth in place, no barrier
+# between them) - one pass at =1 / =3, two at =0, the fog never held as a light when the pass ends before it (the reason named). Plain, ASan.
+t=etr_vkn_light1_flow_test
+for v in plain asan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $COMMON -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    ASAN_OPTIONS=detect_leaks=0 $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^flow1 +L1 journal" $B/out_${t}_$v.txt
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|missing|runtime error|ERROR" $B/out_${t}_$v.txt | head -30; }
 done
 # [4.6 27.11] etr_vkn_shcache_test.c: hle_etr_vkn_shcache.c alone (XXH64, held draws and the decision through a model atlas, lost references,
 # the GPU-write registry and the late check, the budget, =2, a random walk against the cache-free picture; a census and a writer thread).

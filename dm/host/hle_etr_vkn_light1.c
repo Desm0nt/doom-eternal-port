@@ -36,13 +36,19 @@ static uint64_t g_lk[NKEYS], g_fk[NKEYS]; static int g_nl, g_nf;
 enum { R_LCOUNT, R_LSTORAGE, R_LFIRST, R_LNOPASS,                                   // the light not taken
        R_BNOTONLY, R_BWORK, R_BHELD,                                                // the barrier after it not held
        R_FOTHER, R_FREADS, R_FCOUNT, R_FSTORAGE, R_FCB,                             // the next draw is not a fog draw that can join
+       R_FENDED,                                                                    // [5.3в] the light's pass ended between pre() and take() of the fog
        R_N };
 static const char *const k_rn[R_N] = {"the light is not one direct 3-vertex draw", "the light's fragment stage writes storage", "the light is not the first draw of its pass",
     "no open pass at the light", "the pass holds another draw", "work recorded outside the pass since the last barrier", "a barrier is held already",
     "the next draw is not the fog (another key / command)", "the fog draw reads a colour target of the pass", "the fog draw is not one direct 3-vertex draw",
-    "the fog draw's fragment stage writes storage", "another command buffer"};
-enum { K_SEEN, K_TAKEN, K_BAR, K_JOIN, K_SKIP, K_EMIT_PLAIN, K_EMIT_FLUSH, K_DYN, K_PIPE, K_BUILDS, K_LOST, K_VF_CMP, K_VF_EQ, K_VF_NE, K_VF_FAIL, K_VF_LOST, K_N };
-static const char *const k_kn[K_N] = {"seen", "taken", "bar", "join", "skip", "emit_plain", "emit_flush", "dyn", "pipe", "builds", "lost", "vf_cmp", "vf_eq", "vf_ne", "vf_fail", "vf_lost"};
+    "the fog draw's fragment stage writes storage", "another command buffer", "the light's pass ended before the fog draw"};
+enum { K_SEEN, K_TAKEN, K_BAR, K_JOIN, K_SKIP, K_EMIT_PLAIN, K_EMIT_FLUSH, K_DYN, K_PIPE, K_BUILDS, K_LOST, K_VF_CMP, K_VF_EQ, K_VF_NE, K_VF_FAIL, K_VF_LOST, K_NOTRD, K_N };
+static const char *const k_kn[K_N] = {"seen", "taken", "bar", "join", "skip", "emit_plain", "emit_flush", "dyn", "pipe", "builds", "lost", "vf_cmp", "vf_eq", "vf_ne", "vf_fail", "vf_lost", "notrd"};
+// [5.3в 30.11] R_FENDED by what ended the light's pass (vkn_rp_last_end): a feedback read (a colour target the pass wrote / its depth in
+// place = FBDEPTH / the depth the pass wrote), a 4.2 grow, anything else (a barrier, a set change, ...)
+enum { E_FB_COLOUR, E_FB_DEPTH, E_FB_DEPTHW, E_GROW, E_OTHER, E_N };
+static const char *const k_en[E_N] = {"a read of a colour target it wrote", "a read of its depth in place (FBDEPTH)", "a read of the depth it wrote", "a 4.2 grow", "another end"};
+static _Atomic uint64_t c_end[E_N];
 static _Atomic uint64_t c_k[K_N], c_r[R_N], c_w[ETR_L1_W_N], c_rkey[R_N];
 static _Atomic uint64_t c_vf_texels; static _Atomic uint32_t c_vf_max;
 #define KADD(k, v) atomic_fetch_add_explicit(&c_k[k], (uint64_t)(v), RLX)
@@ -68,7 +74,7 @@ void etr_vkn_light1_install(void) {
     g_nl = keys_of("DM_VK_NATIVE_LIGHT1_L", k_lkeys, (int)(sizeof k_lkeys / sizeof *k_lkeys), g_lk);
     g_nf = keys_of("DM_VK_NATIVE_LIGHT1_F", k_fkeys, (int)(sizeof k_fkeys / sizeof *k_fkeys), g_fk);
     g_mode = m;
-    static const char *const k_m[4] = {"off (the light and the fog application in two passes, as before)", "the light and the fog application in one pass (the engine barrier between them held to the pass end)",
+    static const char *const k_m[4] = {"off (the light and the fog application in two passes, as before)", "the light and the fog application in one pass (no engine barrier between them on the phone; one there is held to the pass end)",
                                        "verify: the stream as before into the targets, the =3 stream into scratch images, compared on the GPU",
                                        "one pass + the light skips the pixels the fog draw overwrites (the complement of its stencil test)"};
     LOG("[vkn] light1 [4.4]: DM_VK_NATIVE_LIGHT1=%d = %s; light keys %d (first %016llx), fog keys %d (first %016llx); the velocity pass 9f13654986ffa0f3 and the fog volume "
@@ -106,6 +112,7 @@ static const char *const k_wn[ETR_L1_W_N] = {"ok", "the light has a stencil test
 // ---------------------------------------------------------------- the state of a context
 typedef struct l1c {
     int held, fwd, bar;                       // a light packet held; pre() said yes to its fog draw; the barrier after the light held in the pass
+    int pre;                                  // [5.3в] what pre() said yes to for the coming take(): 1 a light, 2 the fog draw after the held light
     VkCommandBuffer cb; vkn_rp_rec *rp;
     etr_vkn_pkt lp; vkn_pso_key lk; vkn_pso_src ls; uint64_t lword, lkey, pend_word, pend_key;
     vkn_dep dep;
@@ -155,7 +162,7 @@ void etr_vkn_light1_dep_done(int i, etr_vkn_rec *r) {
 int etr_vkn_light1_pre(int i, etr_vkn_rec *r, VkCommandBuffer cb, const etr_vkn_l1_draw *d) {
     l1c *s = st(i);
     if (g_mode <= 0 || !s || !d) return 0;
-    s->fwd = 0;
+    s->fwd = 0; s->pre = 0;
     if (s->held) {
         int no = -1;
         if (s->cb != cb || etr_vkn_rec_rp(r) != s->rp || !vkn_rp_is_open(s->rp)) no = R_FCB;
@@ -163,7 +170,7 @@ int etr_vkn_light1_pre(int i, etr_vkn_rec *r, VkCommandBuffer cb, const etr_vkn_
         else if (d->reads_colour) no = R_FREADS;   // (-1, not known: as a read)
         else if (d->indirect || d->count != 3) no = R_FCOUNT;
         else if (d->fs_storage) no = R_FSTORAGE;
-        if (no < 0) { s->fwd = 1; s->pend_word = d->word; s->pend_key = d->fs_key; return 1; }
+        if (no < 0) { s->fwd = 1; s->pre = 2; s->pend_word = d->word; s->pend_key = d->fs_key; return 1; }
         why(no, no == R_FOTHER ? d->fs_key : s->lkey);
         release(i, s, 1, K_EMIT_PLAIN);
     }
@@ -171,7 +178,7 @@ int etr_vkn_light1_pre(int i, etr_vkn_rec *r, VkCommandBuffer cb, const etr_vkn_
     KADD(K_SEEN, 1);
     if (d->indirect || d->count != 3) { why(R_LCOUNT, d->fs_key); return 0; }
     if (d->fs_storage) { why(R_LSTORAGE, d->fs_key); return 0; }
-    s->pend_word = d->word; s->pend_key = d->fs_key;
+    s->pend_word = d->word; s->pend_key = d->fs_key; s->pre = 1;
     return 1;
 }
 
@@ -323,6 +330,16 @@ int etr_vkn_light1_take(int i, etr_vkn_rec *r, VkCommandBuffer cb, const etr_vkn
     l1c *s = st(i);
     if (g_mode <= 0 || !s || !q || !pk || !b || !pi) return 0;
     vkn_rp_rec *rp = etr_vkn_rec_rp(r);
+    const int pre = s->pre; s->pre = 0;
+    if (pre == 2 && !s->fwd) {   // [5.3в 30.11] the fog draw pre() said yes to, but the light's pass ended in between (the flush hook emitted the
+        // light where it was): the fog is recorded as always - never held as a "light" (s49 / s53: it was, taken 2.00 a frame for 1.00 light,
+        // and the barrier after the fog refused it as "work recorded outside the pass" with the fog's key)
+        int fb = 0; const int w = vkn_rp_last_end(rp, &fb);
+        atomic_fetch_add_explicit(&c_end[fb == VKN_RP_FB_COLOUR ? E_FB_COLOUR : fb == VKN_RP_FB_DEPTH_IN_PLACE ? E_FB_DEPTH : fb == VKN_RP_FB_DEPTH_WRITTEN ? E_FB_DEPTHW :
+                                         w == VKN_RP_WHY_GROW ? E_GROW : E_OTHER], 1, RLX);
+        why(R_FENDED, s->lkey);
+        return 0;
+    }
     if (s->fwd) {   // the fog draw after the held light (pre checked that it can join)
         s->fwd = 0;
         if (!s->held || s->cb != cb || s->rp != rp) { why(R_FCB, s->lkey); return 0; }
@@ -350,6 +367,7 @@ int etr_vkn_light1_take(int i, etr_vkn_rec *r, VkCommandBuffer cb, const etr_vkn
         return 1;   // (a held barrier is recorded when this pass ends)
     }
     // a light draw (pre said so): only as the first draw of its pass
+    if (pre != 1) return 0;   // (cannot be: pre said yes to this draw)
     if (!rp || !vkn_rp_is_open(rp)) { why(R_LNOPASS, s->pend_key); return 0; }
     if (vkn_rp_pass_draws(rp) != 1) { why(R_LFIRST, s->pend_key); return 0; }
     if (s->held) release(i, s, 1, K_EMIT_PLAIN);   // (cannot be: pre released it)
@@ -357,6 +375,13 @@ int etr_vkn_light1_take(int i, etr_vkn_rec *r, VkCommandBuffer cb, const etr_vkn
     memset(&s->ls, 0, sizeof s->ls);
     if (b->mod) memcpy(s->ls.mod, b->mod, sizeof s->ls.mod);
     s->ls.layout = b->layout; s->ls.pass = pi->rp; s->ls.subpass = 0; s->ls.vs_inputs = b->vs_inputs;   // (as etr_vkn_state_draw builds the draw's own)
+    {   // [5.3в 30.11] the light writes neither depth nor stencil (its word: no depth write, no stencil test; its pipeline is built from it): the
+        // fog's in-place read of the depth of this pass must not end the pass by FBDEPTH (ghost5 ends a pass at such a read when the pass holds
+        // a draw that does not read the depth - one that could have written it unnoticed; the phone's light counts as such a draw: s49 / s53,
+        // the pass ended at the fog's read and the light went alone - the census "not seen as a reader" says how often)
+        vkn_pso_nvn ln; vkn_pso_decode(s->lword, &ln);
+        if (!(ln.depth_test && ln.depth_write) && !ln.stencil_test && vkn_rp_note_no_ds_write(rp)) KADD(K_NOTRD, 1);
+    }
     KADD(K_TAKEN, 1);
     return 1;
 }
@@ -375,15 +400,23 @@ void etr_vkn_light1_census(void) {
     char rs[1400]; size_t o = 0; rs[0] = 0;
     for (int x = 0; x < R_N && o < sizeof rs - 160; x++)
         if (r[x]) o += (size_t)snprintf(rs + o, sizeof rs - o, "%s%s %llu (key %016llx)", o ? ", " : "", k_rn[x], (unsigned long long)r[x], (unsigned long long)atomic_load_explicit(&c_rkey[x], RLX));
+    uint64_t en[E_N]; static uint64_t len_[E_N]; int anye = 0;
+    for (int x = 0; x < E_N; x++) { const uint64_t v = atomic_load_explicit(&c_end[x], RLX); en[x] = v - len_[x]; len_[x] = v; anye |= en[x] != 0; }
+    if (anye && o < sizeof rs - 300) {   // [5.3в] what ended the light's pass before the fog draw
+        o += (size_t)snprintf(rs + o, sizeof rs - o, " (by");
+        for (int x = 0, f = 0; x < E_N; x++) if (en[x]) { o += (size_t)snprintf(rs + o, sizeof rs - o, "%s %s %llu", f ? "," : "", k_en[x], (unsigned long long)en[x]); f = 1; }
+        o += (size_t)snprintf(rs + o, sizeof rs - o, ")");
+    }
     char ws[600]; size_t p = 0; ws[0] = 0;
     for (int x = 1; x < ETR_L1_W_N && p < sizeof ws - 80; x++) if (w[x]) p += (size_t)snprintf(ws + p, sizeof ws - p, "%s%s %llu", p ? ", " : "", k_wn[x], (unsigned long long)w[x]);
     const int bad = k[K_VF_NE] || k[K_LOST];
     LOG("%s[vkn] light1 [4.4] (DM_VK_NATIVE_LIGHT1=%d): light draws %.2f a frame, taken %.2f; the barrier after it held %.2f; ONE PASS with the fog application %.2f a frame "
-        "(the light skipping the fog's pixels %.2f); the light emitted as recorded: the next draw / command was another %.2f, at its pass end %.2f; not merged: %s; "
+        "(the light skipping the fog's pixels %.2f); the light emitted as recorded: the next draw / command was another %.2f, at its pass end %.2f; [5.3в] the light not "
+        "seen as a reader of its depth (FBDEPTH would have ended its pass at the fog's read; it writes neither depth nor stencil) %.2f a frame; not merged: %s; "
         "=3 refused by the state words: %s, by the dynamic state %llu, no variant pipeline %llu (built %llu); lost %llu; =2: compared %llu, equal %llu, DIFFER %llu "
         "(texels %llu, largest %g), not compared %llu, dropped %llu",
         bad ? RED : "", g_mode, (double)k[K_SEEN] / fr, (double)k[K_TAKEN] / fr, (double)k[K_BAR] / fr, (double)k[K_JOIN] / fr, (double)k[K_SKIP] / fr,
-        (double)k[K_EMIT_PLAIN] / fr, (double)k[K_EMIT_FLUSH] / fr, o ? rs : "none", p ? ws : "none", (unsigned long long)k[K_DYN], (unsigned long long)k[K_PIPE],
+        (double)k[K_EMIT_PLAIN] / fr, (double)k[K_EMIT_FLUSH] / fr, (double)k[K_NOTRD] / fr, o ? rs : "none", p ? ws : "none", (unsigned long long)k[K_DYN], (unsigned long long)k[K_PIPE],
         (unsigned long long)k[K_BUILDS], (unsigned long long)k[K_LOST], (unsigned long long)k[K_VF_CMP], (unsigned long long)k[K_VF_EQ], (unsigned long long)k[K_VF_NE],
         (unsigned long long)atomic_load_explicit(&c_vf_texels, RLX), (double)({ float m_; const uint32_t b_ = atomic_load_explicit(&c_vf_max, RLX); memcpy(&m_, &b_, 4); m_; }),
         (unsigned long long)k[K_VF_FAIL], (unsigned long long)k[K_VF_LOST]);
@@ -393,6 +426,7 @@ void etr_vkn_light1_test_reset(int mode) {
     for (int x = 0; x < K_N; x++) atomic_store(&c_k[x], 0);
     for (int x = 0; x < R_N; x++) { atomic_store(&c_r[x], 0); atomic_store(&c_rkey[x], 0); }
     for (int x = 0; x < ETR_L1_W_N; x++) atomic_store(&c_w[x], 0);
+    for (int x = 0; x < E_N; x++) atomic_store(&c_end[x], 0);
     g_nl = keys_of("DM_VK_NATIVE_LIGHT1_L", k_lkeys, 1, g_lk); g_nf = keys_of("DM_VK_NATIVE_LIGHT1_F", k_fkeys, 1, g_fk);
     g_mode = mode;
 }
@@ -400,6 +434,7 @@ uint64_t etr_vkn_light1_stat(const char *n) {
     for (int x = 0; x < K_N; x++) if (!strcmp(n, k_kn[x])) return atomic_load(&c_k[x]);
     if (!strncmp(n, "r", 1)) { const int x = atoi(n + 1); if (x >= 0 && x < R_N) return atomic_load(&c_r[x]); }
     if (!strncmp(n, "w", 1)) { const int x = atoi(n + 1); if (x >= 0 && x < ETR_L1_W_N) return atomic_load(&c_w[x]); }
+    if (!strncmp(n, "e", 1)) { const int x = atoi(n + 1); if (x >= 0 && x < E_N) return atomic_load(&c_end[x]); }   // [5.3в]
     return 0;
 }
 #endif

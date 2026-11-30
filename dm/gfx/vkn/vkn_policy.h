@@ -299,7 +299,7 @@ static inline const vkn_rb_row *vkn_policy_rb_row(int id) {
         {"DM_GFX_DEPTH_BIAS_X2", {-1, 0, 0, -1, 0, -1}, "PanVK and RADV halve the depth bias constant (field notes R14): x2 there"},
         // [4.8 29.11] 1 = the colour-only math of the fragment modules the host interpreter judged invisible in 16 bits (allow list); xclipse
         // off (ANGLE keeps RelaxedPrecision off on Samsung), an unknown driver off (an emulator / translation layer: no gain to price)
-        {"DM_VK_NATIVE_MEDIUMP", {0, 1, 1, 1, 1, 0}, "fp16 colour math (4.8): modules of the host interpreter's allow list; off on xclipse (ANGLE) and an unknown driver"},
+        {"DM_VK_NATIVE_MEDIUMP", {0, 0, 0, 0, 0, 0}, "fp16 colour math (4.8; off by default since 30.11: the fp16 ceiling MEDIUMP=4 gained 0 ms on A750, s50-04): modules of the host interpreter's allow list; off on xclipse (ANGLE) and an unknown driver"},
         // [5.4б 30.11] exact: the outputs no later stage reads leave the vertex module, gl_Position's slice untouched (Invariant)
         {"DM_VK_NATIVE_VSLITE", {1, 1, 1, 1, 1, 1}, "exact (5.4б): vertex outputs the next stage does not read go (the pre-pass: every one but the built-ins); Turnip links a fragment stage itself, a lone VS it does not"},
     };
