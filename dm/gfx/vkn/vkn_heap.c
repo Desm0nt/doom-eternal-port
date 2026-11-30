@@ -12,6 +12,7 @@
 static vkn_heap_cfg g_cfg; static int g_init; static uint32_t g_grace_ms = VKN_HEAP_GRACE_MS;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;   // images, memory, views, the release list
 static vkn_heap_stats g_st;                                // under g_mu (samplers / modules / heaps: atomics below)
+static _Atomic uint64_t a_hgen;   // [ETERNAL 5.15г] bumped after every change of an entry's mirror (vkn_heap_gen)
 static _Atomic uint64_t a_samp_gets, a_samp_ref, a_heaps, a_hwrites, a_hout, a_mod_live, a_mod_made, a_mod_ref, a_mod_bytes;
 void vkn_heap_set_grace_ms(uint32_t ms) { g_grace_ms = ms; }
 static VkDevice dev(void) { const vkn_dev *d = vkn_device(); return d ? d->dev : VK_NULL_HANDLE; }
@@ -424,6 +425,7 @@ static int heap_fill(vkn_heap *h, uint32_t first, uint32_t n) {   // placeholder
         vkUpdateDescriptorSets(dev(), 1, &w, 0, NULL);
         done += k;
     }
+    atomic_fetch_add_explicit(&a_hgen, 1, memory_order_acq_rel);   // [5.15г]
     return 0;
 }
 static int heap_try(vkn_heap *h, uint32_t cap) {
@@ -490,6 +492,7 @@ int vkn_heap_entry(const vkn_heap *h, uint32_t idx, uint64_t *obj, VkImageLayout
     return 0;
 }
 uint32_t vkn_heap_cap(const vkn_heap *h) { return h ? h->cap : 0; }
+uint64_t vkn_heap_gen(void) { return atomic_load_explicit(&a_hgen, memory_order_acquire); }   // [5.15г]
 VkDescriptorSetLayout vkn_heap_layout(const vkn_heap *h) { return h ? h->layout : VK_NULL_HANDLE; }
 VkDescriptorSet vkn_heap_set(const vkn_heap *h) { return h ? h->set : VK_NULL_HANDLE; }
 static int heap_put(vkn_heap *h, uint32_t idx, VkImageView v, VkSampler s, VkImageLayout l) {
@@ -504,6 +507,7 @@ static int heap_put(vkn_heap *h, uint32_t idx, VkImageView v, VkSampler s, VkIma
         __atomic_store_n(&h->mobj[idx], h->kind == VKN_HEAP_TEX ? (uintptr_t)ii.imageView : (uintptr_t)ii.sampler, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&h->mu);
+    atomic_fetch_add_explicit(&a_hgen, 1, memory_order_acq_rel);   // [5.15г] (after the mirror's store: a reader that saw the old count re-checks)
     atomic_fetch_add(&a_hwrites, 1);
     return 0;
 }

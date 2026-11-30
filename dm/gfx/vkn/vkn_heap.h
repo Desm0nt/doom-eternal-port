@@ -145,6 +145,9 @@ typedef struct vkn_heap vkn_heap;
 vkn_heap *vkn_heap_create(int kind, uint32_t want, uint32_t max, const char **why);
 void vkn_heap_destroy(vkn_heap *h);
 uint32_t vkn_heap_cap(const vkn_heap *h);
+// [ETERNAL 5.15г] a count bumped after every change of any heap entry's mirror (read it BEFORE vkn_heap_entry: an answer checked under
+// count n stays true while the count is n)
+uint64_t vkn_heap_gen(void);
 VkDescriptorSetLayout vkn_heap_layout(const vkn_heap *h);
 VkDescriptorSet vkn_heap_set(const vkn_heap *h);
 // Entry idx: a view (VK_NULL_HANDLE = the placeholder) / a sampler (VK_NULL_HANDLE = the default). 0 = written, -1 = idx out of the heap.

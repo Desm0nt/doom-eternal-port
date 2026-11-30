@@ -107,10 +107,13 @@ static void s0_note(const gprog *g, int k, const rdesc *d, const rinfo *ri, cons
 static int s0_run(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int i, float vw, float vh, resolved *rs, memo **mp, VkDescriptorSet *setp) {
     static __thread bin ins[NBG]; static __thread uint8_t cls[NBG];
     uint64_t mkey = 0x7a3c;
+    // [5.15г] REC1_S0: a likely record draw keys its memo without its bindless textures (they come from the texture cache below)
+    const int tf = t_r1_defer ? r1s0_mode() : 0; const uint64_t tbl = tf ? r1_blmask(g) : 0;
     for (int k = 0; k < g->nb; k++) {
         cls[k] = (uint8_t)bin_of(c, g, st, vw, vh, k, &ins[k]);
-        if (!g->dyn[k]) { mkey = s0_mix(mkey, ins[k].a ^ (uint64_t)k << 56); mkey = s0_mix(mkey, ins[k].b); mkey = s0_mix(mkey, ins[k].c ^ cls[k]); }
+        if (!g->dyn[k] && !(k < 64 && (tbl >> k & 1))) { mkey = s0_mix(mkey, ins[k].a ^ (uint64_t)k << 56); mkey = s0_mix(mkey, ins[k].b); mkey = s0_mix(mkey, ins[k].c ^ cls[k]); }
     }
+    if (tbl) mkey = s0_mix(mkey, 0x51150);   // (not the memo of a material)
     s0rb *rb = NULL;
     memo *m = s0_memo(c, g, mkey, &rb);
     *mp = m;
@@ -131,10 +134,31 @@ static int s0_run(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int i, flo
         const int can = (cl == 0 ? ok : cl == 1 ? okb : cl == 2 ? okt : 0) && (!m->ri[k].sink || same_rec);
         if (can && !m->ri[k].vol && m->in[k].a == in.a && m->in[k].b == in.b && m->in[k].c == in.c) {
             rs->d[k] = m->d[k]; replay(c, &m->ri[k]); if (!same_rec) keep++;
+            if (k < 64 && (tbl >> k & 1)) KA(c, c_r1t_keep, 1);
             continue;
         }
         rdesc nd; rinfo ri;
-        if (cl == 1 && okb && g->dyn[k] && s0_rebase(c, g, st, k, &rb[k], &nd)) {
+        r1tc *te = NULL;   // [5.15г] REC1_S0: the texture cache's slot of this binding
+        if (cl == 2 && k < 64 && (tbl >> k & 1) && (te = r1tc_slot(c, g, k, &in)) && te->g == g && te->dsl == g->dsl && te->k == (uint32_t)k && te->tg == tg &&
+            te->in.a == in.a && te->in.b == in.b && te->in.c == in.c) {
+            nd = te->d; ri = te->ri; replay(c, &ri);   // (as a memo by material would give it)
+            KA(c, c_r1t_hit, 1);
+            if (tf == 2) {   // verify: the full resolve too, compared (and used)
+                rdesc vd; rinfo vr; t_uw_quiet = 1;
+                const int bad = resolve_one(c, g, st, vw, vh, k, &vd, &vr, &defs);
+                t_uw_quiet = 0;
+                KA(c, c_r1t_vcmp, 1);
+                if (bad || !desc_same(&nd, &vd) || nd.th != vd.th || ri.im != vr.im || ri.tex != vr.tex) {
+                    KA(c, c_r1t_vmis, 1);
+                    if (atomic_fetch_add(&g_s0_told, 1) < 4)
+                        LOG(RED "[vkn] rec1 set0 [5.15г] verify (DM_VK_NATIVE_REC1_S0=2): program %p (bundle %016llx) binding %u handle %#llx: the texture cache gives view %#llx samp %#llx th %#x, resolve_one view %#llx samp %#llx th %#x (bad %d)",
+                            (const void *)g, (unsigned long long)(g->skey[4] ? g->skey[4] : g->skey[0]), g->b[k].binding, (unsigned long long)in.a, (unsigned long long)(uintptr_t)nd.view,
+                            (unsigned long long)(uintptr_t)nd.samp, nd.th, (unsigned long long)(uintptr_t)vd.view, (unsigned long long)(uintptr_t)vd.samp, vd.th, bad);
+                    if (bad) { m->ok = 0; return -1; }
+                    nd = vd; ri = vr; te->g = NULL;
+                }
+            }
+        } else if (cl == 1 && okb && g->dyn[k] && s0_rebase(c, g, st, k, &rb[k], &nd)) {
             memset(&ri, 0, sizeof ri);
             atomic_fetch_add_explicit(&c_s0_rb, 1, RLX);
             if (g_set0 == 2) {   // the old way too, compared
@@ -158,6 +182,10 @@ static int s0_run(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int i, flo
             t_uw_quiet = 0; t_s0.armed = 0;
             if (bad) { m->ok = 0; return -1; }
             if (cl == 1 && g->dyn[k]) { s0_note(g, k, &nd, &ri, st, &rb[k]); if (!rb[k].ok) atomic_fetch_add_explicit(&c_s0_rbno, 1, RLX); }
+            if (te) {   // [5.15г] into the texture cache (a resolve that must not be reused stays out)
+                KA(c, c_r1t_miss, 1);
+                if (!ri.vol && !ri.sink) { te->g = g; te->dsl = g->dsl; te->k = (uint32_t)k; te->in = in; te->tg = tg; te->d = nd; te->ri = ri; } else te->g = NULL;
+            }
             nres++;
             if (ri.vol) KA(c, c_mm_vol, 1);
         }
@@ -180,7 +208,10 @@ static int s0_run(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int i, flo
     return 0;
 }
 static void s0_census(char *b, size_t n) {
-    snprintf(b, n, "[vkn] set0 [dl] DM_VK_NATIVE_SET0FAST=%d: dynamic blocks rebased %llu (not rebasable when resolved %llu); memos by material: found %llu, new from the program's last %llu, new cold %llu; bindings kept over a new recording %llu; [=2] rebases compared %llu, mismatches %llu",
+    snprintf(b, n, "[vkn] set0 [dl] DM_VK_NATIVE_SET0FAST=%d: dynamic blocks rebased %llu (not rebasable when resolved %llu); memos by material: found %llu, new from the program's last %llu, new cold %llu; bindings kept over a new recording %llu; [=2] rebases compared %llu, mismatches %llu; "
+             "[5.15г] DM_VK_NATIVE_REC1_S0=%d: record-draw textures kept by the program's memo %llu, from the texture cache %llu, resolved %llu; heap answers kept %llu, checked %llu; [=2] textures compared %llu, MISMATCHES %llu, kept heap answers wrong %llu",
              g_set0, (unsigned long long)c_s0_rb, (unsigned long long)c_s0_rbno, (unsigned long long)c_s0_way, (unsigned long long)c_s0_seed, (unsigned long long)c_s0_cold,
-             (unsigned long long)c_s0_keep, (unsigned long long)c_s0_vcmp, (unsigned long long)c_s0_vmis);
+             (unsigned long long)c_s0_keep, (unsigned long long)c_s0_vcmp, (unsigned long long)c_s0_vmis, r1s0_mode(),
+             (unsigned long long)c_r1t_keep, (unsigned long long)c_r1t_hit, (unsigned long long)c_r1t_miss, (unsigned long long)c_r1h_hit, (unsigned long long)c_r1h_chk,
+             (unsigned long long)c_r1t_vcmp, (unsigned long long)c_r1t_vmis, (unsigned long long)c_r1h_vmis);
 }

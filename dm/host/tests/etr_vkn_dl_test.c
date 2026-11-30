@@ -404,6 +404,30 @@ int main(void) {
         }
         unsetenv("DM_VK_NATIVE_REC1_WIN"); unsetenv("ETR_R1"); unsetenv("ETR_PX"); unsetenv("ETR_VAL"); unsetenv("ETR_BF"); unsetenv("ETR_ND");
     }
+    // [5.15г 30.11] DM_VK_NATIVE_REC1_S0 (program X, 8 materials of 6 textures): =1 takes the record draws' textures from the texture cache
+    // (resolved once per binding and handle) and the heap answers from their cache; =2 compares every cache answer with the full resolve -
+    // 0 mismatches; the record draws, window binds and old-path draws are those of =0; the validator clean
+    if (!only || !strcmp(only, "rec1s0")) {
+        unsigned long long nd[3] = {0, 0, 0}, bd[3] = {0, 0, 0}, ob[3] = {0, 0, 0}, th[3] = {0, 0, 0}, tc[3] = {0, 0, 0}, tm[3] = {0, 0, 0}; int have = 1;
+        for (int q = 0; q < 3 && have; q++) {
+            char v[2] = {(char)('0' + q), 0}; setenv("DM_VK_NATIVE_REC1_S0", v, 1);
+            setenv("ETR_R1", "1", 1); setenv("ETR_PX", "1", 1); setenv("ETR_VAL", "1", 1); setenv("ETR_BF", "4", 1); setenv("ETR_ND", "240", 1); setenv("DM_VK_NATIVE_SET0FAST", "1", 1);
+            CHECK(run(b_rec1, "b_rec1", out, sizeof out) == 0);
+            if (strstr(out, "bundles absent")) { printf("rec1s0: program X's bundles absent - skipped\n"); have = 0; break; }
+            char l[400], w[1600]; line_of(out, "BENCH rec1", l, sizeof l); line_of(out, "[vkn] set0 [dl] DM_VK_NATIVE_SET0FAST", w, sizeof w);
+            CHECK(sscanf(strstr(l, "record draws") ? strstr(l, "record draws") : "", "record draws %llu, window set binds %llu, old path %llu", &nd[q], &bd[q], &ob[q]) == 3);
+            const char *z = strstr(w, "from the texture cache"); CHECK(z && sscanf(z, "from the texture cache %llu", &th[q]) == 1);
+            z = strstr(w, "textures compared"); CHECK(z && sscanf(z, "textures compared %llu, MISMATCHES %llu", &tc[q], &tm[q]) == 2);
+            CHECK(strstr(w, "kept heap answers wrong 0") != NULL); CHECK(strstr(out, "rec1 set0 [5.15г] verify") == NULL);
+            printf("rec1s0 REC1_S0=%d: %s\n  %.300s\n", q, l, strstr(w, "[5.15г]") ? strstr(w, "[5.15г]") : w);
+        }
+        if (have) {
+            CHECK_EQ(nd[0], 4 * 240ull); CHECK_EQ(nd[1], nd[0]); CHECK_EQ(nd[2], nd[0]); CHECK_EQ(ob[0] + ob[1] + ob[2], 0);
+            CHECK_EQ(bd[1], bd[0]); CHECK_EQ(bd[2], bd[0]);
+            CHECK_EQ(th[0], 0); CHECK(th[1] > 0); CHECK_EQ(tc[2], th[2]); CHECK(tc[2] > 0); CHECK_EQ(tm[2], 0);
+        }
+        unsetenv("DM_VK_NATIVE_REC1_S0"); unsetenv("ETR_R1"); unsetenv("ETR_PX"); unsetenv("ETR_VAL"); unsetenv("ETR_BF"); unsetenv("ETR_ND");
+    }
     if (!only || !strcmp(only, "twin")) {
         char j[3][80];
         for (int m = 0; m <= 2; m++) {

@@ -406,13 +406,15 @@ static _Atomic uint64_t c_vb1_pvid, c_vb1_pok, c_vb1_pout;   // [1.4 27.11] prog
 // [5.12 30.11] direct draws bound from the index buffer's start with firstIndex / kept at their offset (not a multiple of the index size, or
 // past 2^32 indices); =2: binds =1 would make, draws checked, mismatches (the first index's byte not the same)
 static _Atomic uint64_t c_ib1_fi, c_ib1_old, c_ib1_would, c_ib1_cmp, c_ib1_mis;
+static _Atomic uint64_t c_r1t_hit, c_r1t_miss, c_r1t_keep, c_r1t_vcmp, c_r1t_vmis, c_r1h_hit, c_r1h_chk, c_r1h_vmis;   // [5.15г] REC1_S0: texture cache hits / resolves / kept by the program's memo; =2 compared / mismatches; heap answers cached / checked; =2 mismatches
 static _Atomic uint64_t c_bda_prog, c_bda_fell;   // [5.15c 30.11] programs merged with their blocks through addresses / through the window although asked
 static _Atomic uint64_t c_vb1_draw, c_vb1_str, c_vb1_bind, c_vb1_undecl, c_vb1_ind, c_vb1_vid, c_vb1_nofit, c_vb1_exact, c_vb1_run, c_vb1_run_no, c_vb1_vcmp, c_vb1_vmis;
 static _Atomic uint64_t c_mm_set, c_mm_hit, c_mm_res, c_mm_vol, c_mm_new, c_mm_look, c_mm_fresh, c_v_cmp, c_v_mis, c_v_bind, c_sup_miss, c_fb_col, c_fb_dep, c_fb_draws, c_uw_mem, c_uw_ov, c_uw_ov_diff;   // (+ [fast32] the UBO word reads)
 #define HOTC(X) X(c_draw) X(c_draw_ind) X(c_vb) X(c_vb_fail) X(c_ubu) X(c_ubu_big) X(c_ubu_fail) X(c_ubu_ovl_full) X(c_ovl_hits) X(c_set_new) X(c_set_hit) X(c_set_bind) X(c_set_fast) X(c_heap_bind) X(c_vb_bind) X(c_vb_zero) X(c_ib_bind) X(c_ph_tex) X(c_ph_samp) X(c_zero_ubo) X(c_zero_ssbo) X(c_unaligned) X(c_drv0) X(c_ubo_cut) X(c_vp_default) X(c_sc_clamped) X(c_ring_chunks) X(c_ring_fail) X(c_ib_virt) X(c_ib_copy) X(c_ib_copy_b) X(c_vb_virt) X(c_vb_copy) X(c_vb_copy_b) X(c_vb_cut) X(c_ubo_virt) X(c_ubo_copy) X(c_ind_virt) X(c_pc_draws) X(c_pc_ring_draws) X(c_pc_push) X(c_pc_lazy) X(c_pc_lazy_b) X(c_pc_mat) X(c_pc_mat_b) X(c_pc_zero) X(c_pc_none) X(c_w_var) X(c_w_own) X(c_w_fail) X(c_idx8) X(c_idx8_n) X(c_mm_set) X(c_mm_hit) X(c_mm_res) X(c_mm_vol) X(c_mm_new) X(c_mm_look) X(c_mm_fresh) X(c_v_cmp) X(c_v_mis) X(c_v_bind) X(c_sup_miss) X(c_fb_col) X(c_fb_dep) X(c_fb_draws) X(c_uw_mem) X(c_uw_ov) X(c_uw_ov_diff) X(c_ssbo_how0) X(c_ssbo_how1) X(c_ssbo_how2) X(c_ssbo_how3) X(c_mrg_lone) X(c_mp_memo) X(c_mw_hit) X(c_mw_new) X(c_mrg_cmds) X(c_mrg_draws) X(c_mt_ok) X(c_mt_bad) X(c_mc_bind) X(c_draw_fold) \
     X(c_vb1_draw) X(c_vb1_str) X(c_vb1_bind) X(c_vb1_undecl) X(c_vb1_ind) X(c_vb1_vid) X(c_vb1_nofit) X(c_vb1_exact) X(c_vb1_run) X(c_vb1_run_no) X(c_vb1_vcmp) X(c_vb1_vmis) \
     X(c_ib1_fi) X(c_ib1_old) X(c_ib1_would) X(c_ib1_cmp) X(c_ib1_mis) \
-    X(c_w_sbind) X(c_w_skept) X(c_w_pc)
+    X(c_w_sbind) X(c_w_skept) X(c_w_pc) \
+    X(c_r1t_hit) X(c_r1t_miss) X(c_r1t_keep) X(c_r1t_vcmp) X(c_r1t_vmis) X(c_r1h_hit) X(c_r1h_chk) X(c_r1h_vmis)
 #define KID(n) K_##n,
 enum { HOTC(KID) K_N };
 #define c_ssbo_how0 c_ssbo_how[0]
@@ -1294,6 +1296,7 @@ typedef struct dctx {
     // [5.16 30.11] DM_VK_NATIVE_RUNS (hle_etr_vkn_rec1.h): the open series - rn_n commands at rn_buf + rn_off (stride 20: the counter's records
     // when rn_fold, else the command area of the record chunk, rn_cpu its first command's words), its recording and merged pipeline (at =2
     // the shadow of =1's series: nothing deferred); r1_cc / r1_co: the command area of the current record chunk (CPU / offset in r1_rb)
+    struct r1tc *r1tc; struct r1hc *r1hc;   // [5.15г] DM_VK_NATIVE_REC1_S0: the texture cache, the heap answers (made on first use)
     uint32_t rn_n; int rn_fold, rn_bk; VkCommandBuffer rn_cb; uint64_t rn_rid; VkBuffer rn_buf; uint64_t rn_off; const uint32_t *rn_cpu; VkPipeline rn_pipe;
     uint8_t *r1_cc; uint64_t r1_co;
     uint64_t k[K_N] __attribute__((aligned(64)));   // the per-draw counters of this context (one writer)
@@ -1741,6 +1744,21 @@ static int r1_wsame(const gprog *g, int qk, uint32_t k, uint64_t bl, const rdesc
 }
 static uint64_t r1_blmask(const gprog *g) { uint64_t bl = 0; if (g->mrg.ok && g->mrg.ntex) for (uint32_t t = 0; t < g->mrg.ntex && t < ETR_MRG_TEXN; t++) if (g->mrg.tb[t] < 64) bl |= 1ull << g->mrg.tb[t]; return bl; }
 static __thread int t_r1_defer;   // [5.15б 30.11] draw_body: this draw will likely go through the record - s0_run need not make its full set (deferred)
+// [5.15г 30.11] DM_VK_NATIVE_REC1_S0 (hle_etr_vkn_rec1.h). A record draw reads its bindless textures from the heaps by handle: its window set
+// never holds them (r1_wsame). So the memo of such a draw is keyed WITHOUT them (one memo a program and window content, hot in the cache
+// across a series, instead of one per material, cold), and each texture binding whose handle differs from the memo's is answered by the
+// texture cache: (program, binding, the binding's inputs = handle / sampler / the id's registration) -> what resolve_one gave, valid for
+// the texture records' generation it was made under - the same validity the memo by material gives a texture (okt + inputs). The heap
+// check of mx_fill is asked once per (handle, view, sampler, layout) and heap generation (vkn_heap_gen), not per draw.
+enum { R1TC_N = 2048, R1HC_N = 1024 };
+typedef struct r1tc { const struct gprog *g; VkDescriptorSetLayout dsl; uint32_t k; bin in; uint64_t tg; rdesc d; rinfo ri; } r1tc;
+typedef struct r1hc { uint32_t th; VkImageLayout layout; uint64_t view, samp, hg; const void *th_h, *sh_h; } r1hc;
+static int r1s0_mode(void) { return etr_vkn_rec1_s0 ? etr_vkn_rec1_s0() : 0; }
+static r1tc *r1tc_slot(dctx *c, const struct gprog *g, int k, const bin *in) {
+    if (!c->r1tc && !(c->r1tc = calloc(R1TC_N, sizeof *c->r1tc))) return NULL;
+    uint64_t h = ((uint64_t)(uintptr_t)g >> 4) * 0x9e3779b97f4a7c15ull ^ (uint64_t)k * 0xff51afd7ed558ccdull ^ (in->a & 0xffffffffull) * 0xc4ceb9fe1a85ec53ull;
+    return &c->r1tc[(h >> 40) & (R1TC_N - 1)];
+}
 #include "hle_etr_vkn_set0.inc"   // [dl 28.11] DM_VK_NATIVE_SET0FAST
 // ---- the set cache (per context, by content; no vkResetDescriptorPool: a full cache or pool list starts a new generation) ----
 static void pool_destroy(void *p) { const vkn_dev *d = vkn_device(); if (d) vkDestroyDescriptorPool(d->dev, (VkDescriptorPool)(uintptr_t)p, NULL); }
@@ -2509,12 +2527,25 @@ static void mx_fill(etr_vkn_mx *x, dctx *c, const gprog *g, const vkn_pso_key *p
     const etr_vkn_mprog *mp = &g->mrg; uint64_t tmask = 0;
     if (mp->ok && mp->ntex && t_last_rs) {   // [3.6б-2] the bindless textures: the heaps must hold what the draw binds (view, layout, sampler)
         vkn_heap *th = etr_vkn_tex_heap_any ? etr_vkn_tex_heap_any() : NULL, *sh = etr_vkn_samp_heap_any ? etr_vkn_samp_heap_any() : NULL;
+        // [5.15г] REC1_S0: the heap's answer for (handle, view, sampler, layout) kept while no heap entry changed (the count read first)
+        const int hm = r1s0_mode(); const uint64_t hg = hm ? vkn_heap_gen() : 0;
+        if (hm && !c->r1hc) c->r1hc = calloc(R1HC_N, sizeof *c->r1hc);
         for (uint32_t t = 0; t < mp->ntex && t < ETR_MRG_TEXN; t++) {
             const uint32_t k = mp->tb[t]; if (mp->tunused >> t & 1) { if (k < 64) tmask |= 1ull << k; continue; } if (k >= t_last_rs->nd) { x->tbad = 1; continue; }
             const rdesc *d = &t_last_rs->d[k]; uint64_t hv = 0, hs = 0; VkImageLayout hl = VK_IMAGE_LAYOUT_UNDEFINED;
-            if (!d->th || !d->view || vkn_heap_entry(th, d->th & 0xfffff, &hv, &hl) || hv != (uint64_t)(uintptr_t)d->view || hl != d->layout ||
-                vkn_heap_entry(sh, d->th >> 20, &hs, NULL) || hs != (uint64_t)(uintptr_t)d->samp) x->tbad = 1;
             x->th[t] = d->th; if (k < 64) tmask |= 1ull << k;
+            r1hc *he = hm && c->r1hc && d->th ? &c->r1hc[(d->th * 0x9e3779b1u) >> 22 & (R1HC_N - 1)] : NULL;
+            const int known = he && he->th == d->th && he->hg == hg && he->view == (uint64_t)(uintptr_t)d->view && he->samp == (uint64_t)(uintptr_t)d->samp &&
+                              he->layout == d->layout && he->th_h == (const void *)th && he->sh_h == (const void *)sh;
+            if (known && hm == 1) { KA(c, c_r1h_hit, 1); continue; }
+            const int bad = !d->th || !d->view || vkn_heap_entry(th, d->th & 0xfffff, &hv, &hl) || hv != (uint64_t)(uintptr_t)d->view || hl != d->layout ||
+                            vkn_heap_entry(sh, d->th >> 20, &hs, NULL) || hs != (uint64_t)(uintptr_t)d->samp;
+            if (bad) x->tbad = 1;
+            if (!he) continue;
+            KA(c, c_r1h_chk, 1);
+            if (known && bad) KA(c, c_r1h_vmis, 1);   // (=2: the kept answer said ok)
+            if (!bad) { he->th = d->th; he->hg = hg; he->view = (uint64_t)(uintptr_t)d->view; he->samp = (uint64_t)(uintptr_t)d->samp; he->layout = d->layout; he->th_h = th; he->sh_h = sh; }
+            else he->th = 0;
         }
         if (x->tbad) KA(c, c_mt_bad, 1); else KA(c, c_mt_ok, 1);
     }
@@ -3888,7 +3919,7 @@ uint64_t etr_vkn_draw_stat(const char *n) {
         {"ib1_fi", &c_ib1_fi}, {"ib1_old", &c_ib1_old}, {"ib1_would", &c_ib1_would}, {"ib1_cmp", &c_ib1_cmp}, {"ib1_mis", &c_ib1_mis},   // [5.12 30.11]
         {"s0_rb", &c_s0_rb}, {"s0_rbno", &c_s0_rbno}, {"s0_way", &c_s0_way}, {"s0_seed", &c_s0_seed}, {"s0_cold", &c_s0_cold}, {"s0_keep", &c_s0_keep}, {"s0_vcmp", &c_s0_vcmp}, {"s0_vmis", &c_s0_vmis},   // [dl 28.11]
         {"draws", &c_draw}, {"draws_ind", &c_draw_ind}, {"vb", &c_vb}, {"ubu", &c_ubu}, {"ubu_fail", &c_ubu_fail}, {"ubu_big", &c_ubu_big}, {"ovl_hits", &c_ovl_hits},
-        {"mrg_lone", &c_mrg_lone}, {"mp_memo", &c_mp_memo}, {"mw_hit", &c_mw_hit}, {"mw_new", &c_mw_new}, {"mrg_cmds", &c_mrg_cmds}, {"mrg_draws", &c_mrg_draws}, {"mt_ok", &c_mt_ok}, {"mt_bad", &c_mt_bad}, {"mc_bind", &c_mc_bind}, {"draw_fold", &c_draw_fold},   // [3.6б]
+        {"mrg_lone", &c_mrg_lone}, {"mp_memo", &c_mp_memo}, {"mw_hit", &c_mw_hit}, {"mw_new", &c_mw_new}, {"mrg_cmds", &c_mrg_cmds}, {"mrg_draws", &c_mrg_draws}, {"mt_ok", &c_mt_ok}, {"mt_bad", &c_mt_bad}, {"r1t_hit", &c_r1t_hit}, {"r1t_miss", &c_r1t_miss}, {"r1t_keep", &c_r1t_keep}, {"r1t_vcmp", &c_r1t_vcmp}, {"r1t_vmis", &c_r1t_vmis}, {"r1h_hit", &c_r1h_hit}, {"r1h_chk", &c_r1h_chk}, {"r1h_vmis", &c_r1h_vmis}, {"mc_bind", &c_mc_bind}, {"draw_fold", &c_draw_fold},   // [3.6б]
         {"set_new", &c_set_new}, {"set_hit", &c_set_hit}, {"set_bind", &c_set_bind}, {"set_fast", &c_set_fast}, {"heap_bind", &c_heap_bind}, {"vb_bind", &c_vb_bind},
         {"vb_zero", &c_vb_zero}, {"ib_bind", &c_ib_bind}, {"ph_tex", &c_ph_tex}, {"ph_samp", &c_ph_samp}, {"zero_ubo", &c_zero_ubo}, {"zero_ssbo", &c_zero_ssbo},
         {"unaligned", &c_unaligned}, {"drv0", &c_drv0}, {"wait", &c_wait}, {"depth_bounds", &c_depth_bounds}, {"state_obj", &c_state_obj}, {"vtx_state", &c_vtx_state},
@@ -3997,7 +4028,7 @@ void etr_vkn_draw_census(void) {
         const double nd = d ? (double)d : 1.0;
         const uint64_t mh = atomic_load(&c_mm_hit), mr = atomic_load(&c_mm_res), vm = atomic_load(&c_v_mis);
         vkn_pool_stats vps; vkn_pool_stats_get(&vps);   // [3.14б]
-        if (g_set0) { char s0b[600]; s0_census(s0b, sizeof s0b); LOG("%s%s", atomic_load(&c_s0_vmis) ? RED : "", s0b); }   // [dl 28.11]
+        if (g_set0) { char s0b[1200]; s0_census(s0b, sizeof s0b); LOG("%s%s", atomic_load(&c_s0_vmis) || atomic_load(&c_r1t_vmis) || atomic_load(&c_r1h_vmis) ? RED : "", s0b); }   // [dl 28.11]
         LOG("%s[vkn] drawfast [3.14] DM_VK_NATIVE_DRAWFAST=%d: draws %llu; program sets from the memo %llu (nothing resolved %llu), looked up %llu, memos made %llu (fresh %llu); "
             "bindings reused %llu, resolved %llu (never reusable %llu) = %.1f / %.1f a draw; lookups through the context caches: hits %llu, misses %llu (%.2f a draw), emptied %llu, "
             "runs past the cache %llu; texture views: from the thread cache %llu, under the lock %llu (lock waits %llu); support blocks looked up %llu; "
