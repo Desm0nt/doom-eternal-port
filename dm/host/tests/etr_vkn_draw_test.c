@@ -1404,6 +1404,7 @@ static void run_rec1(void) {
             CHECK_EQ(etr_vkn_runs_stat("draws"), N); CHECK_EQ(etr_vkn_runs_stat("cmds"), (uint64_t)wantc); CHECK_EQ(etr_vkn_runs_stat("series"), (uint64_t)wantb);
             CHECK_EQ(etr_vkn_runs_stat("end:1"), (uint64_t)cs);   // (ETR_RN_W_WIN)
             CHECK_EQ(etr_vkn_runs_stat("end:3"), 1);               // (ETR_RN_W_BIND: the 7th draw's stream)
+            CHECK_EQ(etr_vkn_runs_stat("bind:4"), 1);              // ([5.15г] ETR_RN_B_VOFF: the same buffer at another base)
             CHECK_EQ(etr_vkn_runs_stat("lost"), 0); CHECK_EQ(etr_vkn_rec1_stat("binds"), wantb);
             etr_vkn_runs_census();
             etr_vkn_rec1_test_set(1); etr_vkn_runs_test_set(2); g_r1_multi = 0; g_since = mk_seq; frame_r1(0, N, base, step, range);

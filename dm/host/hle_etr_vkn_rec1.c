@@ -29,6 +29,15 @@ static int g_ask = 1;   // [5.15в 30.11] DM_VK_NATIVE_REC1_ASK (1 = a record dr
 int etr_vkn_rec1_ask(void) { return g_ask; }
 static int g_bda = 1;   // [5.15в 30.11] DM_VK_NATIVE_REC1_BDA (1 = the merged modules read the delta blocks through their device addresses)
 int etr_vkn_rec1_bda(void) { return g_bda; }
+static int g_chunk = 1, g_s0f = 1;   // [5.15г 30.11] DM_VK_NATIVE_REC1_CHUNK (a full chunk's successor grows 64 -> 256), DM_VK_NATIVE_REC1_S0 (the record draw's set0 by texture)
+int etr_vkn_rec1_chunk_grow(void) { return g_chunk; }
+int etr_vkn_rec1_s0(void) { return g_s0f; }
+static void rec1_g_env(void) {
+    const char *ec = getenv("DM_VK_NATIVE_REC1_CHUNK"), *es = getenv("DM_VK_NATIVE_REC1_S0");
+    g_chunk = ec && *ec ? (int)strtol(ec, NULL, 0) != 0 : 1;
+    g_s0f = es && *es ? (int)strtol(es, NULL, 0) : 1;
+    if (g_s0f < 0 || g_s0f > 2) g_s0f = 1;
+}
 
 // ---------------------------------------------------------------- the counters (one writer a context: a store of load + v)
 enum { QC_N = 34 };   // [5.15б] the dynamic offsets by name: VS uniform slot 0..15, VS other (storage / driver), FS the same (17 + ...)
@@ -62,7 +71,7 @@ uint64_t etr_vkn_rec1_stat(const char *n) {
 // ---------------------------------------------------------------- [5.16 30.11] the series (DM_VK_NATIVE_RUNS)
 static int g_rn_req = 1, g_rn_mode;
 int etr_vkn_runs_mode(void) { return g_mode == 1 ? g_rn_mode : 0; }
-typedef struct { _Atomic uint64_t s[ETR_RN_S_N], end[ETR_RN_W_N]; } __attribute__((aligned(64))) rnstat;
+typedef struct { _Atomic uint64_t s[ETR_RN_S_N], end[ETR_RN_W_N], bk[ETR_RN_B_N]; } __attribute__((aligned(64))) rnstat;
 static rnstat g_rn[CTX_N];
 void etr_vkn_runs_note(int ctx, int k, uint64_t n) {
     if (ctx < 0 || ctx >= CTX_N || k < 0 || k >= ETR_RN_S_N) return;
@@ -70,16 +79,19 @@ void etr_vkn_runs_note(int ctx, int k, uint64_t n) {
     cinc(&g_rn[ctx].s[k], n);
 }
 void etr_vkn_runs_note_end(int ctx, int why) { if (ctx >= 0 && ctx < CTX_N && why >= 0 && why < ETR_RN_W_N) cinc(&g_rn[ctx].end[why], 1); }
+void etr_vkn_runs_note_bind(int ctx, int k) { if (ctx >= 0 && ctx < CTX_N && k >= 0 && k < ETR_RN_B_N) cinc(&g_rn[ctx].bk[k], 1); }   // [5.15г]
+static uint64_t rn_tbk(int k) { uint64_t v = 0; for (int c = 0; c < CTX_N; c++) v += atomic_load_explicit(&g_rn[c].bk[k], RLX); return v; }
 static uint64_t rn_tot(int k) { uint64_t v = 0; for (int c = 0; c < CTX_N; c++) { const uint64_t x = atomic_load_explicit(&g_rn[c].s[k], RLX); if (k == ETR_RN_S_LONGEST) { if (x > v) v = x; } else v += x; } return v; }
 static uint64_t rn_tend(int k) { uint64_t v = 0; for (int c = 0; c < CTX_N; c++) v += atomic_load_explicit(&g_rn[c].end[k], RLX); return v; }
 static const char *const k_rnname[ETR_RN_S_N] = {"draws", "cmds", "series", "sdraws", "fold", "lost", "joins", "bad", "longest"};
 uint64_t etr_vkn_runs_stat(const char *n) {
     for (int k = 0; k < ETR_RN_S_N; k++) if (!strcmp(n, k_rnname[k])) return rn_tot(k);
     if (!strncmp(n, "end:", 4)) { const int w = atoi(n + 4); return w >= 0 && w < ETR_RN_W_N ? rn_tend(w) : 0; }
+    if (!strncmp(n, "bind:", 5)) { const int w = atoi(n + 5); return w >= 0 && w < ETR_RN_B_N ? rn_tbk(w) : 0; }   // [5.15г]
     return 0;
 }
-static uint64_t lrn[ETR_RN_S_N], lrne[ETR_RN_W_N], lrnf;   // (the census: the last totals)
-void etr_vkn_runs_test_set(int mode) { memset(g_rn, 0, sizeof g_rn); memset(lrn, 0, sizeof lrn); memset(lrne, 0, sizeof lrne); g_rn_req = mode; g_rn_mode = mode; }
+static uint64_t lrn[ETR_RN_S_N], lrne[ETR_RN_W_N], lrnb[ETR_RN_B_N], lrnf;   // (the census: the last totals)
+void etr_vkn_runs_test_set(int mode) { memset(g_rn, 0, sizeof g_rn); memset(lrn, 0, sizeof lrn); memset(lrne, 0, sizeof lrne); memset(lrnb, 0, sizeof lrnb); g_rn_req = mode; g_rn_mode = mode; }
 
 // ---------------------------------------------------------------- the rules (pure)
 static uint64_t isz(uint32_t itype) { return itype == VK_INDEX_TYPE_UINT32 ? 4 : 2; }
@@ -161,6 +173,7 @@ void etr_vkn_rec1_install(void) {
     g_ask = ek && *ek ? (int)strtol(ek, NULL, 0) != 0 : 1;
     const char *ed = getenv("DM_VK_NATIVE_REC1_BDA");
     g_bda = ed && *ed ? (int)strtol(ed, NULL, 0) != 0 : 1;
+    rec1_g_env();   // [5.15г]
     g_inst = 1;
     static const char *const k_m[3] = {"off (the old path: the program set bound with every draw's offsets, as before 5.15)",
                                        "own-loop draws through the merged pipeline: their record in the ring, the window set bound once a program / 64 KB window",
@@ -170,6 +183,10 @@ void etr_vkn_rec1_install(void) {
         g_win, g_win ? "a block is windowed when its pool holds the window" : "as 5.15: when the room after the block holds 64 KB, the window at the block",
         g_ask, g_ask ? "a \"в\" record draw asks the visibility counter while it is not armed: the next recording arms" : "as before: only old-path draws re-arm the counter",
         g_bda, g_bda ? "the delta blocks through their device addresses in the record (no window: any buffer, any offset; needs bufferDeviceAddress)" : "as 5.15б: through the window set");
+    LOG("[vkn] rec1 [5.15г]: DM_VK_NATIVE_REC1_CHUNK=%d (%s), DM_VK_NATIVE_REC1_S0=%d (%s)", g_chunk,
+        g_chunk ? "a record chunk that filled up is followed by one twice as big, up to 256 records (a series is not cut every 64)" : "as 5.16: 64 records a chunk",
+        g_s0f, g_s0f == 1 ? "a record draw's bindless textures are its handles: one word each, checked against the heaps once per handle and texture epoch, not resolved per draw"
+                : g_s0f == 2 ? "verify: the handle path made and compared with the full resolve of every texture (the full resolve is used)" : "as 5.15в: every texture resolved by material");
     const char *er = getenv("DM_VK_NATIVE_RUNS");   // [5.16 30.11]
     g_rn_req = er && *er ? (int)strtol(er, NULL, 0) : 1;
     if (g_rn_req < 0 || g_rn_req > 2) { LOG(RED "[vkn] DM_VK_NATIVE_RUNS=%s: not 0 / 1 / 2: running 1", er); g_rn_req = 1; }
@@ -254,6 +271,7 @@ void etr_vkn_rec1_census(void) {   // (at =0 too: the timed CPU of the old path 
         (double)d[ETR_R1_S_DEFER] / fr, (double)d[ETR_R1_S_ENSURE] / fr, g_bda,
         (unsigned long long)(etr_vkn_draw_stat ? etr_vkn_draw_stat("bda_prog") : 0), (unsigned long long)(etr_vkn_draw_stat ? etr_vkn_draw_stat("bda_fell") : 0));
 }
+static const char *const k_rnbk[ETR_RN_B_N] = {"heap sets", "writer's set", "predicate set", "a stream in another buffer", "a stream at another base of its buffer", "the record binding", "the index buffer"};
 static const char *const k_rnend[ETR_RN_W_N] = {"pipeline / dynamic state", "window set bound again", "new record chunk", "other binds (heaps, writer / predicate set, streams, index buffer)",
                                                 "not the next command (counter record / ring)", "other visibility work", "an old-path draw", "something else recorded (sort / PRE2 / visibility / pass end)"};
 void etr_vkn_runs_census(void) {
@@ -264,8 +282,18 @@ void etr_vkn_runs_census(void) {
     const uint64_t f = etr_vkn_frame_presents ? etr_vkn_frame_presents() : 0, df = f > lrnf ? f - lrnf : 0; lrnf = f;
     if (!sum) return;
     const double fr = df ? (double)df : 1.0;
-    char ew[900]; int ea = 0; ew[0] = '-'; ew[1] = 0;
-    for (int k = 0; k < ETR_RN_W_N && ea < (int)sizeof ew - 120; k++) if (e[k]) ea += snprintf(ew + ea, sizeof ew - (size_t)ea, "%s%s %.1f", ea ? ", " : "", k_rnend[k], (double)e[k] / fr);
+    char ew[1400]; int ea = 0; ew[0] = '-'; ew[1] = 0;
+    for (int k = 0; k < ETR_RN_W_N && ea < (int)sizeof ew - 120; k++) {
+        if (!e[k]) continue;
+        ea += snprintf(ew + ea, sizeof ew - (size_t)ea, "%s%s %.1f", ea ? ", " : "", k_rnend[k], (double)e[k] / fr);
+        if (k != ETR_RN_W_BIND) continue;   // [5.15г] which bind: the first one rn_join met
+        int fb = 0;
+        for (int b = 0; b < ETR_RN_B_N && ea < (int)sizeof ew - 80; b++) {
+            const uint64_t v = rn_tbk(b), db = v - lrnb[b]; lrnb[b] = v;
+            if (db) { ea += snprintf(ew + ea, sizeof ew - (size_t)ea, "%s%s %.1f", fb ? ", " : " (", k_rnbk[b], (double)db / fr); fb = 1; }
+        }
+        if (fb && ea < (int)sizeof ew - 2) { ew[ea++] = ')'; ew[ea] = 0; }
+    }
     const uint64_t dr = d[ETR_RN_S_DRAWS], cm = d[ETR_RN_S_CMDS];
     LOG("%s[vkn] runs [5.16]/10s (RUNS=%d, REC1=%d): record draws %.1f a frame -> draw commands %s %.1f (-%.1f %%); series of 2+ %.1f a frame holding %.1f draws (%.2f a series, "
         "longest since start %llu; from counter records %.1f), single %.1f; why a series ended (a frame): %s; [=2] joins checked %llu, MISMATCHES %llu; LOST %llu",
@@ -280,6 +308,7 @@ void etr_vkn_rec1_test_set(int mode) {
     { const char *eb = getenv("DM_VK_NATIVE_REC1_BACK"), *ew = getenv("DM_VK_NATIVE_REC1_WIN"); g_back = eb && *eb ? (int)strtol(eb, NULL, 0) : -1; g_win = ew && *ew ? (int)strtol(ew, NULL, 0) != 0 : 1; }
     { const char *ek = getenv("DM_VK_NATIVE_REC1_ASK"); g_ask = ek && *ek ? (int)strtol(ek, NULL, 0) != 0 : 1; }   // [5.15в]
     { const char *ed = getenv("DM_VK_NATIVE_REC1_BDA"); g_bda = ed && *ed ? (int)strtol(ed, NULL, 0) != 0 : 1; }
+    rec1_g_env();   // [5.15г]
     lsb = etr_vkn_draw_stat ? etr_vkn_draw_stat("set_bind") : 0; ldr = etr_vkn_draw_stat ? etr_vkn_draw_stat("draws") : 0;
     g_req = mode; g_mode = mode; g_inst = 1;
 }

@@ -181,6 +181,8 @@ static int r1_ask(void) { return etr_vkn_rec1_ask ? etr_vkn_rec1_ask() : 1; }   
 // and vkGetBufferDeviceAddress. Decided once (the programs built before and after must agree).
 extern int dm_vk_bda_vkn __attribute__((weak));
 #pragma weak etr_vkn_rec1_bda
+#pragma weak etr_vkn_rec1_chunk_grow
+#pragma weak etr_vkn_rec1_s0
 static PFN_vkGetBufferDeviceAddress g_r1_gbda; static int g_r1_bda = -1;
 static int r1_bda(void) {
     int v = __atomic_load_n(&g_r1_bda, __ATOMIC_ACQUIRE);
@@ -1283,7 +1285,7 @@ typedef struct dctx {
     // =2 the shadow of what =1 would have bound) - and its recording; the record chunk (ring bytes for ETR_R1_CHUNK records of r1_stride,
     // bound at ETR_MRG_REC_BINDING; at =2 only its place is counted) and its recording (r1_rok); draws seen (1 of 64 timed)
     etr_vkn_pkt r1a; etr_vkn_mx r1ax; int r1_ok; VkCommandBuffer r1_cb; uint64_t r1_rid;
-    VkBuffer r1_rb; uint64_t r1_ro; uint8_t *r1_rc; uint32_t r1_stride, r1_j; VkCommandBuffer r1_rcb; uint64_t r1_rrid; int r1_rok;
+    VkBuffer r1_rb; uint64_t r1_ro; uint8_t *r1_rc; uint32_t r1_stride, r1_j, r1_cap; VkCommandBuffer r1_rcb; uint64_t r1_rrid; int r1_rok;
     uint32_t r1_tn;
     // [5.15б 30.11] the window base: the slack below the anchor's blocks (adaptive: binds for "below" / "past" of windowed blocks since the
     // last step), the anchor's descriptor signatures (1 anchor of 4: the census of what made a window set differ), its descriptors (the
@@ -1292,7 +1294,7 @@ typedef struct dctx {
     // [5.16 30.11] DM_VK_NATIVE_RUNS (hle_etr_vkn_rec1.h): the open series - rn_n commands at rn_buf + rn_off (stride 20: the counter's records
     // when rn_fold, else the command area of the record chunk, rn_cpu its first command's words), its recording and merged pipeline (at =2
     // the shadow of =1's series: nothing deferred); r1_cc / r1_co: the command area of the current record chunk (CPU / offset in r1_rb)
-    uint32_t rn_n; int rn_fold; VkCommandBuffer rn_cb; uint64_t rn_rid; VkBuffer rn_buf; uint64_t rn_off; const uint32_t *rn_cpu; VkPipeline rn_pipe;
+    uint32_t rn_n; int rn_fold, rn_bk; VkCommandBuffer rn_cb; uint64_t rn_rid; VkBuffer rn_buf; uint64_t rn_off; const uint32_t *rn_cpu; VkPipeline rn_pipe;
     uint8_t *r1_cc; uint64_t r1_co;
     uint64_t k[K_N] __attribute__((aligned(64)));   // the per-draw counters of this context (one writer)
 } dctx;
@@ -2670,6 +2672,7 @@ static void rn_close(dctx *c, int i, int why) {
     if (!m) return;
     if (c->rn_cb != c->cb || c->rn_rid != c->rid) { etr_vkn_runs_note(i, ETR_RN_S_LOST, n); return; }
     etr_vkn_runs_note_end(i, why); etr_vkn_runs_note(i, ETR_RN_S_CMDS, 1);
+    if (why == ETR_RN_W_BIND) etr_vkn_runs_note_bind(i, c->rn_bk);   // [5.15г]
     if (n >= 2) { etr_vkn_runs_note(i, ETR_RN_S_SERIES, 1); etr_vkn_runs_note(i, ETR_RN_S_SDRAWS, n); etr_vkn_runs_note(i, ETR_RN_S_LONGEST, n); if (c->rn_fold) etr_vkn_runs_note(i, ETR_RN_S_FOLD, n); }
     if (m != 1) return;
     if (n == 1 && !c->rn_fold) { const uint32_t *w = c->rn_cpu; vkCmdDrawIndexed(c->rn_cb, w[0], w[1], w[2], (int32_t)w[3], w[4]); }
@@ -2681,15 +2684,18 @@ static void rn_add(dctx *c, int i, VkCommandBuffer cb, int fold, VkBuffer buf, u
     c->rn_n++;
     etr_vkn_runs_note(i, ETR_RN_S_DRAWS, 1);
 }
-// would vb_apply bind a stream now (the plan pl against what cb holds)
+// would vb_apply bind a stream now (the plan pl against what cb holds); [5.15г] 1 = a stream in another buffer (or none bound), 2 = the same
+// buffer at another base
 static int vb_would(const dctx *c, uint32_t nvb, const VkBuffer *vb, const uint64_t *vo, const vbplan *pl) {
     if (nvb > NVB) nvb = NVB;
+    int r = 0;
     for (uint32_t q = 0; q < nvb; q++) {
         if (!(pl->bmask >> q & 1)) continue;
         const VkDeviceSize o = pl->fm >> q & 1 ? pl->base[q] : vo[q];
-        if (!(g_cost & ETR_COST_VB) || !(c->vbm >> q & 1) || c->vbb[q] != vb[q] || c->vbo[q] != o) return 1;
+        if (!(g_cost & ETR_COST_VB) || !(c->vbm >> q & 1) || c->vbb[q] != vb[q]) return 1;
+        if (c->vbo[q] != o) r = 2;
     }
-    return 0;
+    return r;
 }
 // May record draw p (window rule bw, new chunk nch, its command at fb + fo in the counter's records when fold, else at place r1_j of the
 // chunk's command area) join the open series - nothing at all recorded for it before its command? -1 = yes, else why not (ETR_RN_W_*)
@@ -2699,12 +2705,14 @@ static int rn_join(dctx *c, int i, VkCommandBuffer cb, const etr_vkn_pkt *p, con
     if (bw) return ETR_RN_W_WIN;
     if (nch) return ETR_RN_W_CHUNK;
     if (c->rn_pipe != x->mpipe || etr_vkn_state_would_record(i, cb, x->mpipe)) return ETR_RN_W_PIPE;
-    if (p->hs[0] && (!c->heaps || !(g_cost & ETR_COST_HEAP))) return ETR_RN_W_BIND;
-    if (p->wpl && p->wset && !((g_cost & ETR_COST_SET) && c->wb_ok && c->wb_pl == p->wpl && c->wb_set == p->wset && c->wb_dyn == p->wdyn && c->wb_spl == c->set_pl)) return ETR_RN_W_BIND;
-    if (x->cset && x->cpl && !((g_cost & ETR_COST_SET) && c->wb_ok && c->wb_pl == x->cpl && c->wb_set == x->cset && c->wb_dyn == 0xffffffffu && c->wb_spl == c->set_pl)) return ETR_RN_W_BIND;
-    if (vb_would(c, p->nvb, p->vb, p->vbo, vp) || !c->null_vb || !(g_cost & ETR_COST_VB)) return ETR_RN_W_BIND;
-    if (!(c->vbm >> ETR_MRG_REC_BINDING & 1) || c->vbb[ETR_MRG_REC_BINDING] != c->r1_rb || c->vbo[ETR_MRG_REC_BINDING] != c->r1_ro) return ETR_RN_W_BIND;
-    if (!(g_cost & ETR_COST_IB) || c->ibb != p->ib || c->ibo != 0 || c->ibt != (int)p->itype) return ETR_RN_W_BIND;
+    // (BIND: c->rn_bk says which bind - [5.15г] the census)
+    if (p->hs[0] && (!c->heaps || !(g_cost & ETR_COST_HEAP))) { c->rn_bk = ETR_RN_B_HEAP; return ETR_RN_W_BIND; }
+    if (p->wpl && p->wset && !((g_cost & ETR_COST_SET) && c->wb_ok && c->wb_pl == p->wpl && c->wb_set == p->wset && c->wb_dyn == p->wdyn && c->wb_spl == c->set_pl)) { c->rn_bk = ETR_RN_B_WSET; return ETR_RN_W_BIND; }
+    if (x->cset && x->cpl && !((g_cost & ETR_COST_SET) && c->wb_ok && c->wb_pl == x->cpl && c->wb_set == x->cset && c->wb_dyn == 0xffffffffu && c->wb_spl == c->set_pl)) { c->rn_bk = ETR_RN_B_CSET; return ETR_RN_W_BIND; }
+    const int vw = vb_would(c, p->nvb, p->vb, p->vbo, vp);
+    if (vw || !c->null_vb || !(g_cost & ETR_COST_VB)) { c->rn_bk = vw == 2 ? ETR_RN_B_VOFF : ETR_RN_B_VBUF; return ETR_RN_W_BIND; }
+    if (!(c->vbm >> ETR_MRG_REC_BINDING & 1) || c->vbb[ETR_MRG_REC_BINDING] != c->r1_rb || c->vbo[ETR_MRG_REC_BINDING] != c->r1_ro) { c->rn_bk = ETR_RN_B_REC; return ETR_RN_W_BIND; }
+    if (!(g_cost & ETR_COST_IB) || c->ibb != p->ib || c->ibo != 0 || c->ibt != (int)p->itype) { c->rn_bk = ETR_RN_B_IB; return ETR_RN_W_BIND; }
     if (fold != c->rn_fold) return ETR_RN_W_BUF;
     if (fold ? fb != c->rn_buf || fo != c->rn_off + 20ull * c->rn_n : c->r1_rb != c->rn_buf || !c->r1_cc || c->r1_co + 20ull * c->r1_j != c->rn_off + 20ull * c->rn_n) return ETR_RN_W_BUF;
     return -1;
@@ -2725,10 +2733,14 @@ static int rec1_draw(dctx *c, int i, VkCommandBuffer cb, etr_vkn_rec *r, const g
     else bw = etr_vkn_rec1_keep2(&c->r1a, &c->r1ax, p, x, &bq);
     static __thread etr_vkn_pkt an;   // [5.15б] the new anchor: p at its window bases
     if (bw) { r1_bind_note(c, i, g, p, x, bw, bq); if (r1_based(c, i, g, p, x, &an)) return 0; }
-    const int nch = !c->r1_rok || c->r1_rcb != cb || c->r1_rrid != c->rid || c->r1_stride != stride || c->r1_j >= ETR_R1_CHUNK;
+    const int nch = !c->r1_rok || c->r1_rcb != cb || c->r1_rrid != c->rid || c->r1_stride != stride || c->r1_j >= (c->r1_cap ? c->r1_cap : ETR_R1_CHUNK);
+    // [5.15г 30.11] DM_VK_NATIVE_REC1_CHUNK: a chunk that filled up (same recording, same record size) is followed by one twice as big (a
+    // series ends at a new chunk: its record binding moves)
+    const uint32_t ncap = !nch ? c->r1_cap : c->r1_rok && c->r1_rcb == cb && c->r1_rrid == c->rid && c->r1_stride == stride && etr_vkn_rec1_chunk_grow && etr_vkn_rec1_chunk_grow()
+                          ? (c->r1_cap * 2 > ETR_R1_CHUNK_MAX ? ETR_R1_CHUNK_MAX : c->r1_cap * 2) : ETR_R1_CHUNK;
     if (m == 2) {   // verify: the shadow of =1 (its anchor, its chunk), the record decoded back; the old path draws
         if (bw) { r1_anchor(c, cb, &an, x); etr_vkn_rec1_note(i, ETR_R1_S_SHBINDS, 1); etr_vkn_rec1_note_bind(i, bw); }
-        if (nch) { c->r1_rok = 1; c->r1_rcb = cb; c->r1_rrid = c->rid; c->r1_stride = stride; c->r1_j = 0; etr_vkn_rec1_note(i, ETR_R1_S_CHUNKS, 1); }
+        if (nch) { c->r1_rok = 1; c->r1_rcb = cb; c->r1_rrid = c->rid; c->r1_stride = stride; c->r1_j = 0; c->r1_cap = ncap; etr_vkn_rec1_note(i, ETR_R1_S_CHUNKS, 1); }
         vbplan vp; vb_pkt(c, p, 0, 0, 0, 1u << ETR_MRG_REC_BINDING, 0, &vp);   // (a plan: nothing counted, nothing bound)
         uint64_t vbase[ETR_SORT_NVB];
         for (uint32_t s = 0; s < ETR_SORT_NVB; s++) vbase[s] = s < p->nvb ? (vp.fm >> s & 1 ? vp.base[s] : p->vbo[s]) : 0;
@@ -2757,9 +2769,9 @@ static int rec1_draw(dctx *c, int i, VkCommandBuffer cb, etr_vkn_rec *r, const g
     if (vq && etr_vkn_vis_draw_fold(r, &fcw) == 1 && etr_vkn_vis_fold_take(i, 1, &frb, &fro, &fw, &fk)) fw = NULL;
     if (nch) {   // ([5.16] + the chunk's command area: ETR_R1_CHUNK commands of 20 bytes after the records)
         VkBuffer rb; uint64_t ro; uint8_t *rc;
-        const uint64_t rbytes = (uint64_t)stride * ETR_R1_CHUNK;
-        if (ring_alloc(c, rbytes + (rm ? 20ull * ETR_R1_CHUNK : 0), 16, &rb, &ro, &rc)) { etr_vkn_rec1_note_old(i, ETR_R1_O_RING); return 0; }   // (a counter record taken stays unnamed)
-        c->r1_rb = rb; c->r1_ro = ro; c->r1_rc = rc; c->r1_stride = stride; c->r1_j = 0; c->r1_rcb = cb; c->r1_rrid = c->rid; c->r1_rok = 1;
+        const uint64_t rbytes = (uint64_t)stride * ncap;
+        if (ring_alloc(c, rbytes + (rm ? 20ull * ncap : 0), 16, &rb, &ro, &rc)) { etr_vkn_rec1_note_old(i, ETR_R1_O_RING); return 0; }   // (a counter record taken stays unnamed)
+        c->r1_rb = rb; c->r1_ro = ro; c->r1_rc = rc; c->r1_stride = stride; c->r1_j = 0; c->r1_cap = ncap; c->r1_rcb = cb; c->r1_rrid = c->rid; c->r1_rok = 1;
         c->r1_cc = rm ? rc + rbytes : NULL; c->r1_co = ro + rbytes;
         etr_vkn_rec1_note(i, ETR_R1_S_CHUNKS, 1);
     }

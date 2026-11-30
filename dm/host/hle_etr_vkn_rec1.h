@@ -68,7 +68,7 @@
 #include <stdint.h>
 #include "hle_etr_vkn_merge.h"
 
-enum { ETR_R1_CHUNK = 64 };   // records a ring chunk
+enum { ETR_R1_CHUNK = 64, ETR_R1_CHUNK_MAX = 256 };   // records a ring chunk ([5.15г] DM_VK_NATIVE_REC1_CHUNK: up to _MAX)
 // why the bound window set cannot take draw b (the anchor's binding a): bound again
 enum { ETR_R1_OK, ETR_R1_PROG, ETR_R1_SET, ETR_R1_DYN, ETR_R1_BELOW, ETR_R1_ABOVE, ETR_R1_ALIGN, ETR_R1_FIRST, ETR_R1_GONE, ETR_R1_N };
 // why a draw of an own-loop pass went the old path (beyond the ETR_MRG_R_* reasons of etr_vkn_merge_alone, counted at 32 + reason)
@@ -120,7 +120,14 @@ int etr_vkn_rec1_ask(void);
 // address (not in our pools: a ring copy, a virtual pool) goes the old path (ETR_MRG_R_NOADDR). 0 = as 5.15б. (=2: DM_VK_NATIVE_REC1=2 decodes
 // the address words against the block's buffer + offset.)
 int etr_vkn_rec1_bda(void);
-int etr_vkn_rec1_win(void);    // DM_VK_NATIVE_REC1_WIN: 1 (default) the pool's window and the base; 0 = 5.15's (the room after the block, the window at the block)
+int etr_vkn_rec1_win(void);
+// [5.15г 30.11] DM_VK_NATIVE_REC1_CHUNK: 1 (default) a chunk that filled up is followed by one twice as big (64, 128, 256); 0 = always 64
+int etr_vkn_rec1_chunk_grow(void);
+// [5.15г 30.11] DM_VK_NATIVE_REC1_S0: the set0 of a record draw. 1 (default): the bindless textures of a merged program are their handles
+// (one word read each), the memo by material leaves them out, each handle is resolved and checked against the heaps once per (binding,
+// handle, texture epoch, sampler) in a per-context cache, not per draw; 2 = verify (the cache's answer compared with the full resolve, the
+// full resolve used); 0 = as 5.15в
+int etr_vkn_rec1_s0(void);    // DM_VK_NATIVE_REC1_WIN: 1 (default) the pool's window and the base; 0 = 5.15's (the room after the block, the window at the block)
 // The check of =2: b's record + command (made against anchor a, place j, vertexOffset cmd[3]) decoded back against what b binds; vbase:
 // the offsets its streams are bound at (NULL: not checked). 0 = equal, else the first field that differs (1..).
 // ---- [5.16 30.11] the series (DM_VK_NATIVE_RUNS) ----
@@ -132,6 +139,10 @@ enum { ETR_RN_S_DRAWS, ETR_RN_S_CMDS, ETR_RN_S_SERIES, ETR_RN_S_SDRAWS, ETR_RN_S
 int etr_vkn_runs_mode(void);                      // DM_VK_NATIVE_RUNS in effect (0 = off; needs REC1 = 1)
 void etr_vkn_runs_note(int ctx, int k, uint64_t n);   // ETR_RN_S_* (ETR_RN_S_LONGEST: a maximum)
 void etr_vkn_runs_note_end(int ctx, int why);     // ETR_RN_W_*
+// [5.15г 30.11] which bind ended a series at ETR_RN_W_BIND: the heap sets, the writer's set, the predicate set, a stream in another
+// buffer, a stream in the same buffer at another base (no common vertexOffset with what is bound), the record binding, the index buffer
+enum { ETR_RN_B_HEAP, ETR_RN_B_WSET, ETR_RN_B_CSET, ETR_RN_B_VBUF, ETR_RN_B_VOFF, ETR_RN_B_REC, ETR_RN_B_IB, ETR_RN_B_N };
+void etr_vkn_runs_note_bind(int ctx, int k);       // ETR_RN_B_* ("bind:<k>" in etr_vkn_runs_stat)
 void etr_vkn_runs_test_set(int mode);             // host tests: the mode, the counters cleared
 uint64_t etr_vkn_runs_stat(const char *name);     // "draws", "cmds", "series", "sdraws", "fold", "lost", "joins", "bad", "longest", "end:<k>"
 void etr_vkn_runs_census(void);                   // every 10 s (with the rec1 census)
