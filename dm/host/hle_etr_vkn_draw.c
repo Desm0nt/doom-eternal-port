@@ -138,6 +138,7 @@
 #pragma weak etr_vkn_vslite_note_prog
 #pragma weak etr_vkn_vslite_note_draw
 #pragma weak etr_vkn_vslite_note_reuse
+#pragma weak etr_vkn_vslite_reuse_every
 #pragma weak etr_vkn_vslite_census
 #include "hle_etr_vkn_pre2.h"    // [5.4 30.11] the shading draws of surfaces hidden for a while held and recorded as series (weak: a link without it holds nothing)
 #pragma weak etr_vkn_pre2_mode
@@ -2888,8 +2889,12 @@ static void mp_read(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int i, u
             if (c->vb[s].size && b > c->vb[s].size) b = c->vb[s].size;
             vbytes += b;
         }
-        // [5.4б 30.11] the index reuse of the pre-pass / shading draws (distinct vertices, FIFO cache misses, the position stream's stride)
-        if (etr_vkn_vslite_note_reuse && etr_vkn_vslite_mode && etr_vkn_vslite_mode()) {
+        // [5.4б 30.11] the index reuse of the pre-pass / shading draws (distinct vertices, FIFO cache misses, the position stream's stride);
+        // [fast55 30.11] only at DM_VK_NATIVE_VSLITE_REUSE=N (1 of N draws; default 0 = off): over every draw it cost 90-250 ms of each
+        // detailed frame on the phone (the hitches every 2 s of the fast55 runs 02 / 04 / 05)
+        static __thread uint32_t t_reuse_n;
+        const int rev = etr_vkn_vslite_reuse_every ? etr_vkn_vslite_reuse_every() : 0;
+        if (rev > 0 && (rev == 1 || ++t_reuse_n % (uint32_t)rev == 0) && etr_vkn_vslite_note_reuse && etr_vkn_vslite_mode && etr_vkn_vslite_mode()) {
             const uint32_t st0 = v && v->nattr && v->a[0].fmt && v->a[0].stream < VKN_PSO_STREAMS ? v->s[v->a[0].stream].stride : 0;
             etr_vkn_vslite_note_reuse(etr_vkn_ceil_pass(i), (const void *)(uintptr_t)ib, (uint32_t)esz, (uint32_t)count, st0, g && g->vsl);
         }

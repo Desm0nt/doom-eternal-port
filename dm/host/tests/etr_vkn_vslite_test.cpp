@@ -176,6 +176,11 @@ static void fixtures(const char *dir) {
 
 static void census() {
     etr_vkn_vslite_test_set(1);
+    // [fast55 30.11] DM_VK_NATIVE_VSLITE_REUSE: off by default (the draw path skips note_reuse), N = 1 of N draws
+    unsetenv("DM_VK_NATIVE_VSLITE_REUSE"); etr_vkn_vslite_reuse_test_set(-1); CHECK_EQ(etr_vkn_vslite_reuse_every(), 0);
+    setenv("DM_VK_NATIVE_VSLITE_REUSE", "4", 1); etr_vkn_vslite_reuse_test_set(-1); CHECK_EQ(etr_vkn_vslite_reuse_every(), 4);
+    setenv("DM_VK_NATIVE_VSLITE_REUSE", "-3", 1); etr_vkn_vslite_reuse_test_set(-1); CHECK_EQ(etr_vkn_vslite_reuse_every(), 0);
+    unsetenv("DM_VK_NATIVE_VSLITE_REUSE"); etr_vkn_vslite_reuse_test_set(-1);
     etr_vkn_vslite_res r; memset(&r, 0, sizeof r); r.outs_before = 2; r.outs_after = 0; r.live_before = 50; r.live_after = 20; r.ops_total = 60; r.pos_ops = 18;
     etr_vkn_vslite_note_prog(0, ETR_VSL_DONE, &r, -1); etr_vkn_vslite_note_prog(1, ETR_VSL_DONE, &r, 1); etr_vkn_vslite_note_prog(0, ETR_VSL_E_EXACT, &r, -1);
     etr_vkn_vslite_note_prog(1, ETR_VSL_E_FSIN, nullptr, -1);

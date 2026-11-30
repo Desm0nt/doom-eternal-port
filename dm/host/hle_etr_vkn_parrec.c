@@ -33,6 +33,10 @@
 #include "hle.h"
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
+#include <stdio.h>
+#include <time.h>
+int sched_getcpu(void);   // [fast55] (bionic declares it under _GNU_SOURCE only)
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -89,6 +93,7 @@ typedef struct pr_chunk {
     pthread_t th; pthread_mutex_t mu; pthread_cond_t cv; int go, done, stop, started; int which;
     uint64_t ns;                    // its time in the engine function
     uint64_t t_beg, t_end;          // [5.11] when it ran (CLOCK_MONOTONIC ns)
+    uint64_t cpu_ns; int core0, core1;   // [fast55 30.11] its thread's CPU time over the run (CLOCK_THREAD_CPUTIME_ID), the core at its start / end
 } pr_chunk;
 static pr_chunk g_ch[ETR_PR_SPLITS][ETR_PR_KMAX];
 static const uint8_t *_Atomic g_engine[ETR_CTX_REC];   // the shadow a chunk recorder works on (while its chunk records)
@@ -124,11 +129,29 @@ static uint64_t orig_range(int32_t n, int32_t i) {
     const int32_t s = a < n ? a : n, e = b < n ? b : n;
     return (uint32_t)s | (uint64_t)(uint32_t)e << 32;
 }
+// [fast55 30.11] the CPU a chunk got: its thread's CPU time against its wall time (less = it waited for a core or a lock) and the class of
+// the core it started on (by /sys/.../cpu_capacity: small < half the biggest, big = the biggest, mid between; no file = all "big")
+static uint64_t thread_cpu_ns(void) { struct timespec ts; return clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) ? 0 : (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
+enum { CORE_MAX = 16 };
+static uint8_t g_core_cls[CORE_MAX]; static pthread_once_t g_core_once = PTHREAD_ONCE_INIT;
+static void core_classes(void) {
+    int cap[CORE_MAX], mx = 0;
+    for (int i = 0; i < CORE_MAX; i++) {
+        char p[80]; snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/cpu_capacity", i);
+        FILE *f = fopen(p, "r"); cap[i] = 0;
+        if (f) { if (fscanf(f, "%d", &cap[i]) != 1) cap[i] = 0; fclose(f); }
+        if (cap[i] > mx) mx = cap[i];
+    }
+    for (int i = 0; i < CORE_MAX; i++) g_core_cls[i] = !mx || !cap[i] || cap[i] >= mx ? 2 : cap[i] * 2 < mx ? 0 : 1;
+}
+static int core_cls(int core) { pthread_once(&g_core_once, core_classes); return core >= 0 && core < CORE_MAX ? g_core_cls[core] : 2; }
 static void run_chunk(pr_chunk *c) {
+    c->core0 = sched_getcpu(); const uint64_t c0 = thread_cpu_ns();
     const uint64_t t0 = vkn_now_ns();
     g_fn[c->which](&c->job, c->arg);
     const uint64_t t1 = vkn_now_ns();
-    c->ns = t1 - t0; c->t_beg = t0; c->t_end = t1;
+    const uint64_t c1 = thread_cpu_ns(); c->core1 = sched_getcpu();
+    c->ns = t1 - t0; c->t_beg = t0; c->t_end = t1; c->cpu_ns = c1 > c0 ? c1 - c0 : 0;
 }
 
 // ---- [5.18 30.11] the chunk boundaries by cost (DM_VK_NATIVE_PARREC_BAL; the header). Only the split holding g_busy[w] touches pass w's state.
@@ -187,12 +210,14 @@ static int eth_idx(void) {   // a small number of the engine thread that runs a 
     else { char nm[16] = {0}; prctl(PR_GET_NAME, nm, 0, 0, 0); pthread_mutex_lock(&g_ph_mu); memcpy(g_ethn[i], nm, sizeof nm); g_ethn[i][15] = 0; pthread_mutex_unlock(&g_ph_mu); }
     t_eth = i; return i;
 }
-typedef struct { int valid, eth, K; uint64_t t_in, t_go, t_out, f0, ep_in, ep_out; uint64_t beg[ETR_PR_KMAX], end[ETR_PR_KMAX]; int32_t b[ETR_PR_KMAX + 1]; } ph_rec;
+typedef struct { int valid, eth, K; uint64_t t_in, t_go, t_out, f0, ep_in, ep_out; uint64_t beg[ETR_PR_KMAX], end[ETR_PR_KMAX]; int32_t b[ETR_PR_KMAX + 1];
+                 uint64_t cpu[ETR_PR_KMAX]; int core0[ETR_PR_KMAX], core1[ETR_PR_KMAX]; } ph_rec;   // [fast55] each chunk's CPU time, cores
 static ph_rec g_ph_last[ETR_PR_SPLITS]; static int g_ph_paired[ETR_PR_SPLITS];
 typedef struct { double s, mx; uint64_t n; } ph_acc;
 static void pa(ph_acc *a, double v) { a->s += v; if (!a->n || v > a->mx) a->mx = v; a->n++; }
 static double pav(const ph_acc *a) { return a->n ? a->s / (double)a->n : 0.0; }
-typedef struct { uint64_t n, straddle, noframe, eth[PH_TH]; ph_acc in, out, wall, spread, wake[ETR_PR_KMAX], dur[ETR_PR_KMAX], surf[ETR_PR_KMAX]; int K; } ph_win;
+typedef struct { uint64_t n, straddle, noframe, eth[PH_TH]; ph_acc in, out, wall, spread, wake[ETR_PR_KMAX], dur[ETR_PR_KMAX], surf[ETR_PR_KMAX]; int K;
+                 ph_acc oncpu[ETR_PR_KMAX]; uint64_t cls[ETR_PR_KMAX][3], moved[ETR_PR_KMAX]; } ph_win;   // [fast55] on-CPU ms, start core class, core changed
 static struct { ph_win w[ETR_PR_SPLITS]; uint64_t pairs, op_first, same_th; ph_acc ov, gap; } PH;
 static void ph_note(int w, const ph_rec *r) {
     pthread_mutex_lock(&g_ph_mu);
@@ -204,6 +229,7 @@ static void ph_note(int w, const ph_rec *r) {
     double mx = 0, sum = 0;
     for (int k = 0; k < r->K; k++) {
         pa(&q->wake[k], r->beg[k] > r->t_go ? (double)(r->beg[k] - r->t_go) / 1e6 : 0.0); pa(&q->dur[k], (double)(r->end[k] - r->beg[k]) / 1e6); pa(&q->surf[k], (double)(r->b[k + 1] - r->b[k]));
+        pa(&q->oncpu[k], (double)r->cpu[k] / 1e6); q->cls[k][core_cls(r->core0[k])]++; if (r->core0[k] != r->core1[k]) q->moved[k]++;   // [fast55]
         const double fin = r->end[k] > r->t_go ? (double)(r->end[k] - r->t_go) / 1e6 : 0.0; if (fin > mx) mx = fin; sum += fin;
     }
     if (r->K) pa(&q->spread, mx - sum / r->K);   // the last chunk's end against the chunks' mean end (ms after the go): what uneven chunks cost
@@ -320,7 +346,7 @@ static int split(int w, uint8_t *job, uint8_t *arg, const uint8_t *list, int32_t
         // [5.11] the phase record; [5.18] the next split's boundaries from this one's times
         ph.valid = 1; ph.K = K; ph.t_go = t_go; ph.t_out = t1;
         if (etr_vkn_frame_cpu_t0) (void)etr_vkn_frame_cpu_t0(&ph.ep_out); else ph.ep_out = ph.ep_in;
-        for (int k = 0; k < K; k++) { ph.beg[k] = g_ch[w][k].t_beg; ph.end[k] = g_ch[w][k].t_end; }
+        for (int k = 0; k < K; k++) { ph.beg[k] = g_ch[w][k].t_beg; ph.end[k] = g_ch[w][k].t_end; ph.cpu[k] = g_ch[w][k].cpu_ns; ph.core0[k] = g_ch[w][k].core0; ph.core1[k] = g_ch[w][k].core1; }
         memcpy(ph.b, bnd, sizeof(int32_t) * (size_t)(K + 1));
         ph_note(w, &ph);
         bal_learn(w, K, n, t_go);
@@ -458,7 +484,7 @@ void etr_vkn_parrec_census(void) {
     const uint64_t lost = atomic_load(&c_lost);
     LOG("%s[vkn] parrec/10s [P3]: %s; recordings lost %llu", lost ? RED : "", b, (unsigned long long)lost);
     // [5.11 30.11] the phase timeline of the window (run Д7), then the window starts again
-    char p[1600]; int q = 0;
+    char p[2600]; int q = 0;
     pthread_mutex_lock(&g_ph_mu);
     for (int w = 0; w < ETR_PR_SPLITS; w++) {
         const ph_win *x = &PH.w[w];
@@ -467,8 +493,12 @@ void etr_vkn_parrec_census(void) {
         q += snprintf(p + q, sizeof p - (size_t)q, "%s%s: %llu splits, in at %.2f/%.2f ms, out at %.2f/%.2f ms (wall %.2f/%.2f), engine thread #%d %s (%.0f %%), uneven end +%.2f/%.2f ms;",
                       w ? " " : "", kw[w], (unsigned long long)x->n, pav(&x->in), x->in.mx, pav(&x->out), x->out.mx, pav(&x->wall), x->wall.mx, top, g_ethn[top],
                       100.0 * (double)x->eth[top] / (double)x->n, pav(&x->spread), x->spread.mx);
-        for (int k = 0; k < x->K && k < ETR_PR_KMAX; k++)
-            q += snprintf(p + q, sizeof p - (size_t)q, " c%d%s start +%.2f, runs %.2f/%.2f ms, %.0f surf;", k, k ? "" : " (engine)", pav(&x->wake[k]), pav(&x->dur[k]), x->dur[k].mx, pav(&x->surf[k]));
+        for (int k = 0; k < x->K && k < ETR_PR_KMAX; k++) {
+            const double nn = (double)x->n;
+            q += snprintf(p + q, sizeof p - (size_t)q, " c%d%s start +%.2f, runs %.2f/%.2f ms (on CPU %.2f), %.0f surf, cores small/mid/big %.0f/%.0f/%.0f %% (moved %.0f %%);", k,
+                          k ? "" : " (engine)", pav(&x->wake[k]), pav(&x->dur[k]), x->dur[k].mx, pav(&x->oncpu[k]), pav(&x->surf[k]), 100.0 * (double)x->cls[k][0] / nn,
+                          100.0 * (double)x->cls[k][1] / nn, 100.0 * (double)x->cls[k][2] / nn, 100.0 * (double)x->moved[k] / nn);
+        }
         if (x->straddle || x->noframe) q += snprintf(p + q, sizeof p - (size_t)q, " crossing a frame start %llu, no frame start %llu;", (unsigned long long)x->straddle, (unsigned long long)x->noframe);
     }
     LOG("[vkn] parrec/10s phases [5.11 D7] (ms from MAIN's begin, avg/max; DM_VK_NATIVE_PARREC_BAL=%d): %s pairs %llu: shading first %.0f %%, same engine thread %.0f %%, "
