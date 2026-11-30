@@ -172,6 +172,7 @@ struct vkn_rp_rec {
     uint32_t n; vkn_rp_att c[VKN_RP_COLORS], d; int has_d; uint64_t set;       // the current set
     uint8_t pw_col, pw_dep;   // [ghost2 27.11] the open pass instance wrote its colour targets / its depth-stencil (draws, clears, CLEAR load ops)
     uint8_t pdr, fbd_rd;      // [ghost5 28.11] the open pass instance holds a draw that is not a reader of its depth; the coming draw reads it (vkn_rp_feedback)
+    uint8_t fb_end, last_fb;  // [5.3в 30.11] the feedback read ending the pass now / the last pass (vkn_rp_last_end)
     uint8_t pend[NA], pend_s; VkClearValue pv[NA]; uint32_t pstencil; VkRect2D prect[NA], psrect; uint8_t pfull[NA], psfull;   // remembered clears
     int has_sc; int32_t sc[4];
     int open; vkn_rp_info info; uint64_t open_set, closed_set; VkRect2D area; int32_t log_i;
@@ -381,6 +382,7 @@ static void end_pass(vkn_rp_rec *r, int why) {
     if (r->log_i >= 0 && (uint32_t)r->log_i < LOG_MAX) g_log[r->log_i].why = (uint32_t)why;   // [4.2]
     r->open = 0; r->closed_set = r->open_set; r->log_i = -1;
     ST(ends, 1); ST(ends_why[why], 1); r->last_why = (uint32_t)why;
+    r->last_fb = r->fb_end; r->fb_end = 0;   // [5.3в]
     if (why != VKN_RP_WHY_GROW) { pe_done(r); sa_done(r); }   // [4.2] (a grow continues the same instance); [4.1] a split too
     if (g_ev_hook) { vkn_rp_ev e; memset(&e, 0, sizeof e); ev_att(&e, r); e.kind = VKN_RP_EV_END; e.why = why; e.area = r->area; g_ev_hook(&e); }   // [ghost 27.11]
     if (g_after_hook) g_after_hook(r->cb, r->ctx);   // [3.15б 27.11] the pre-pass packets' compute cull
@@ -620,7 +622,7 @@ void vkn_rp_rec_begin(vkn_rp_rec *r, VkCommandBuffer cb, uint32_t slot) {
     const vkn_dev *d = vkn_device();
     for (uint32_t i = 0; i < r->nfb[sl]; i++) if (d) vkDestroyFramebuffer(d->dev, r->fb[sl][i], NULL);   // the GPU finished this slot's last recording
     r->nfb[sl] = 0;
-    r->cb = cb; r->slot = slot; r->open = 0; r->fbd_rd = 0; r->pdr = 0; r->n = 0; r->has_d = 0; r->set = 0; r->closed_set = 0; r->first_set = r->last_set = 0;
+    r->cb = cb; r->slot = slot; r->open = 0; r->fbd_rd = 0; r->pdr = 0; r->fb_end = r->last_fb = 0; r->n = 0; r->has_d = 0; r->set = 0; r->closed_set = 0; r->first_set = r->last_set = 0;
     clear_pending(r); r->has_sc = 0; r->log_i = -1;
     r->hold_fn = NULL; r->hold_u = NULL; r->pdraws = 0;   // [4.4] (the last recording's close ran any held one)
     r->nord = 0; r->pe_i = -1; r->narrowed = r->would_ok = 0; r->drawn_any = 0; r->last_why = VKN_RP_WHY_SET;   // [4.2] (the history stays)
@@ -800,11 +802,12 @@ int vkn_rp_feedback(vkn_rp_rec *r, const vkn_img *im) {
         ST(fb_breaks, 1); flush_pending(r); return 1;
     }
     if (!(t == 1 ? r->pw_col : r->pw_dep)) {   // (the pass did not write it: memory = the begin)
-        if (t == 2 && g_fbbreak && g_fbdepth && r->pdr) { ST(fb_dep_breaks, 1); end_pass(r, VKN_RP_WHY_BARRIER); return 1; }   // [ghost5] DM_VK_NATIVE_FBDEPTH
+        if (t == 2 && g_fbbreak && g_fbdepth && r->pdr) { ST(fb_dep_breaks, 1); r->fb_end = VKN_RP_FB_DEPTH_IN_PLACE; end_pass(r, VKN_RP_WHY_BARRIER); return 1; }   // [ghost5] DM_VK_NATIVE_FBDEPTH
         ST(fb_in_place, 1); return 0;
     }
     if (!g_fbbreak) { ST(fb_stale, 1); return 0; }
     ST(fb_breaks, 1);
+    r->fb_end = t == 1 ? VKN_RP_FB_COLOUR : VKN_RP_FB_DEPTH_WRITTEN;   // [5.3в]
     end_pass(r, VKN_RP_WHY_BARRIER);
     return 1;
 }
@@ -825,6 +828,16 @@ int vkn_rp_hold(vkn_rp_rec *r, void (*fn)(VkCommandBuffer cb, void *u), void *u)
 }
 int vkn_rp_held(const vkn_rp_rec *r) { return r && r->hold_fn != NULL; }
 uint64_t vkn_rp_work(const vkn_rp_rec *r) { return r ? r->work : 0; }
+// [5.3в 30.11] (the header)
+int vkn_rp_note_no_ds_write(vkn_rp_rec *r) {
+    if (!r || !r->open || r->pdraws != 1 || r->pw_dep) return 0;
+    const int was = r->pdr; r->pdr = 0;
+    return was;
+}
+int vkn_rp_last_end(const vkn_rp_rec *r, int *fb) {
+    if (fb) *fb = r ? r->last_fb : 0;
+    return r ? (int)r->last_why : VKN_RP_WHY_N;
+}
 uint32_t vkn_rp_pass_draws(const vkn_rp_rec *r) { return r && r->open ? r->pdraws : 0; }
 // [4.3 28.11] a compute dispatch in place of a one-draw full-target pass (the header)
 int vkn_rp_cur(const vkn_rp_rec *r, uint32_t *ncolor, vkn_rp_att *color, vkn_rp_att *depth, int *has_depth) {
