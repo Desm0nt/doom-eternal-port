@@ -47,6 +47,11 @@ void etr_vkn_vis_draw_fold_taken(etr_vkn_rec *r);
 // n consecutive records (stride 20) of context ctx's recording: 0 = ok (*first = the first's index, *buf / *off its place, *cmd its words)
 int  etr_vkn_vis_fold_take(int ctx, uint32_t n, VkBuffer *buf, VkDeviceSize *off, uint32_t **cmd, uint32_t *first);
 void etr_vkn_vis_fold_cond(int ctx, uint32_t rec, uint32_t cw, uint64_t src);
+// [5.4 30.11] roadmap 5.4 (hle_etr_vkn_pre2.h): the predictor's tag of a record (0 = none); an open conditional block of ctx ends now (the
+// held draws of 5.4 are recorded outside any block); 1 = an occlusion query of ctx is active now
+void etr_vkn_vis_fold_tag(int ctx, uint32_t rec, uint32_t tag);
+void etr_vkn_vis_cond_close(int ctx);
+int  etr_vkn_vis_q_busy(int ctx);
 uint64_t etr_vkn_vis_fold_src(VkBuffer b, VkDeviceSize off);   // the device address of an indirect draw's record (0 = none)
 int  etr_vkn_vis_fold_mode(int ctx);    // DM_VK_NATIVE_VIS_FOLD in effect for ctx's recording (0 = off / no "в")
 int  etr_vkn_vis_fold_armed(int ctx);   // its records can be taken now
