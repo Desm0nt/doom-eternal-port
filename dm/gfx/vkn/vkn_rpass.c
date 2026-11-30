@@ -173,6 +173,8 @@ struct vkn_rp_rec {
     uint8_t pw_col, pw_dep;   // [ghost2 27.11] the open pass instance wrote its colour targets / its depth-stencil (draws, clears, CLEAR load ops)
     uint8_t pdr, fbd_rd;      // [ghost5 28.11] the open pass instance holds a draw that is not a reader of its depth; the coming draw reads it (vkn_rp_feedback)
     uint8_t fb_end, last_fb;  // [5.3в 30.11] the feedback read ending the pass now / the last pass (vkn_rp_last_end)
+    uint8_t ds_next, pdu, rdip;   // [5.17 30.11] what the coming draw said (0 nothing, 1 writes neither depth nor stencil, 2 writes); the open pass
+                                  // instance holds a non-reader that did not say; it holds a draw that sampled its depth in place (vkn_rp_draw_ds)
     uint8_t pend[NA], pend_s; VkClearValue pv[NA]; uint32_t pstencil; VkRect2D prect[NA], psrect; uint8_t pfull[NA], psfull;   // remembered clears
     int has_sc; int32_t sc[4];
     int open; vkn_rp_info info; uint64_t open_set, closed_set; VkRect2D area; int32_t log_i;
@@ -571,6 +573,7 @@ static int begin_pass(vkn_rp_rec *r, int clear_only, int grow) {
     r->open = 1; r->area = bi.renderArea;
     r->pw_col = 0; r->pw_dep = (uint8_t)(k.has_depth && (k.load[DI] || k.sload));   // [ghost2] (everything before is stored: the pass began with LOAD / CLEAR)
     r->pdr = 0;   // [ghost5]
+    r->pdu = 0; r->rdip = 0;   // [5.17] (a new subpass: nothing sampled in it, nothing unknown drawn in it)
     for (uint32_t j = 0; j < r->n && j < VKN_RP_COLORS; j++) if (k.fmt[j] && k.load[j]) r->pw_col = 1;
     uint32_t folded = 0, loads = 0, clears = 0;
     for (int j = 0; j < NA; j++) if (k.fmt[j]) { if (k.load[j]) { clears |= 1u << j; folded++; } else loads |= 1u << j; }
@@ -622,7 +625,7 @@ void vkn_rp_rec_begin(vkn_rp_rec *r, VkCommandBuffer cb, uint32_t slot) {
     const vkn_dev *d = vkn_device();
     for (uint32_t i = 0; i < r->nfb[sl]; i++) if (d) vkDestroyFramebuffer(d->dev, r->fb[sl][i], NULL);   // the GPU finished this slot's last recording
     r->nfb[sl] = 0;
-    r->cb = cb; r->slot = slot; r->open = 0; r->fbd_rd = 0; r->pdr = 0; r->fb_end = r->last_fb = 0; r->n = 0; r->has_d = 0; r->set = 0; r->closed_set = 0; r->first_set = r->last_set = 0;
+    r->cb = cb; r->slot = slot; r->open = 0; r->fbd_rd = 0; r->pdr = 0; r->ds_next = r->pdu = r->rdip = 0; r->fb_end = r->last_fb = 0; r->n = 0; r->has_d = 0; r->set = 0; r->closed_set = 0; r->first_set = r->last_set = 0;
     clear_pending(r); r->has_sc = 0; r->log_i = -1;
     r->hold_fn = NULL; r->hold_u = NULL; r->pdraws = 0;   // [4.4] (the last recording's close ran any held one)
     r->nord = 0; r->pe_i = -1; r->narrowed = r->would_ok = 0; r->drawn_any = 0; r->last_why = VKN_RP_WHY_SET;   // [4.2] (the history stays)
@@ -755,15 +758,47 @@ static int touch(vkn_rp_rec *r, const VkRect2D *rect) {
     rc_union(&r->drawn, &r->drawn_any, &c);
     return 0;
 }
+// [5.17 30.11] DM_VK_NATIVE_RODEPTH (vkn_rpass.h): 1 default, 2 count only, 0 off (the game side sets it at install)
+static int g_rodepth = 1;
+void vkn_rp_rodepth_set(int mode) { g_rodepth = mode < 0 || mode > 2 ? 1 : mode; }
+int vkn_rp_rodepth(void) { return g_rodepth; }
+int vkn_rp_rodepth_acts(void) { return g_rodepth == 1 && vkn_rp_depth_general(); }
+// The tile model bytes of one reopen of the open pass (LOAD + STORE of every attachment over its area): what an end at a read costs.
+static uint64_t ro_reopen_bytes(const vkn_rp_rec *r) {
+    uint64_t b = 0;
+    for (uint32_t i = 0; i < r->info.ncolor && i < VKN_RP_COLORS; i++) if (r->info.color[i]) b += 2 * vkn_mprof_fmt_bytes(r->info.color[i]);
+    if (r->info.depth) b += 2 * vkn_mprof_fmt_bytes(r->info.depth);
+    return b * r->area.extent.width * r->area.extent.height * (r->info.samples ? (uint64_t)r->info.samples : 1);
+}
+// A draw that writes depth / stencil (w = 1) or did not say (w = 0) comes into the open pass after an in-place read of its depth: =1 ends the
+// pass first (the subpass that sampled the depth holds no write of it), else counted as left in it. 1 = ended.
+static int ro_writer(vkn_rp_rec *r, int loop) {
+    if (!r->open || !r->rdip) return 0;
+    if (!vkn_rp_rodepth_acts()) { ST(ro_wr_left, 1); return 0; }
+    ST(ro_wr_ends, 1); if (loop) ST(ro_loops, 1);
+    r->fb_end = VKN_RP_FB_RO_WRITE; end_pass(r, VKN_RP_WHY_BARRIER);
+    return 1;
+}
+int vkn_rp_draw_ds(vkn_rp_rec *r, int writes) {
+    if (!r) return 0;
+    r->ds_next = (uint8_t)(writes ? 2 : 1);
+    if (!g_rodepth) { if (writes && r->open && r->rdip) ST(ro_wr_left, 1); return 0; }
+    ST(ro_decl_w, writes ? 1 : 0); ST(ro_decl_n, writes ? 0 : 1);
+    return writes ? ro_writer(r, r->fbd_rd) : 0;
+}
 int vkn_rp_inside_rect(vkn_rp_rec *r, vkn_rp_info *info, const VkRect2D *rect) {
     if (!r) return -1;
+    const uint8_t decl = r->ds_next; r->ds_next = 0;   // [5.17] what this draw said (vkn_rp_draw_ds)
+    if (!decl && g_rodepth) { ST(ro_undecl, 1); ro_writer(r, 0); }   // [5.17] one that did not say may write the depth sampled in this pass
     if (!r->open) { r->q_rect = rect; const int bad = begin_pass(r, 0, 0); r->q_rect = NULL; if (bad) return -1; }
     if (g_plan && touch(r, rect)) return -1;
     if (r->sa_on) { ST(sa_draws, 1); if (!rect) ST(sa_draw_norect, 1); }   // [4.1 29.11]
     vkn_mprof_draw(r->ctx);   // [2.8]
     ST(draws_inside, 1); r->pdraws++;   // [4.4]
     r->pw_col = 1;   // [ghost2] this draw writes the colour targets (vkn_rp_note_depth_write: the depth)
-    if (!r->fbd_rd) r->pdr = 1;   // [ghost5] (a reader of the depth is not one that could have written it: a draw that samples and writes the same depth is a loop on the Switch too)
+    if (!r->fbd_rd) { r->pdr = 1; if (!decl) r->pdu = 1; }   // [ghost5] (a reader of the depth is not one that could have written it: a draw that samples and writes the same depth is a loop on the Switch too); [5.17] pdu: one that did not say
+    else r->rdip = 1;   // [5.17] this draw samples the depth of its pass (the pass had not written it, or the read ended the pass first: in place now)
+    if (decl == 2 && g_rodepth) r->pw_dep = 1;   // [5.17] (the draw path also says so after the draw: vkn_rp_note_depth_write)
     r->fbd_rd = 0;
     if (r->log_i >= 0 && (uint32_t)r->log_i < LOG_MAX) g_log[r->log_i].draws++;
     if (info) *info = r->info;
@@ -802,7 +837,12 @@ int vkn_rp_feedback(vkn_rp_rec *r, const vkn_img *im) {
         ST(fb_breaks, 1); flush_pending(r); return 1;
     }
     if (!(t == 1 ? r->pw_col : r->pw_dep)) {   // (the pass did not write it: memory = the begin)
-        if (t == 2 && g_fbbreak && g_fbdepth && r->pdr) { ST(fb_dep_breaks, 1); r->fb_end = VKN_RP_FB_DEPTH_IN_PLACE; end_pass(r, VKN_RP_WHY_BARRIER); return 1; }   // [ghost5] DM_VK_NATIVE_FBDEPTH
+        if (t == 2 && g_fbbreak && g_fbdepth && r->pdr) {   // [ghost5] DM_VK_NATIVE_FBDEPTH
+            // [5.17] DM_VK_NATIVE_RODEPTH: every non-reader of this pass said it writes neither depth nor stencil (pdu 0) - nothing wrote it
+            if (!r->pdu && vkn_rp_rodepth_acts()) { ST(ro_kept, 1); ST(ro_saved_bytes, ro_reopen_bytes(r)); ST(fb_in_place, 1); r->pdr = 0; return 0; }   // (pdr 0: as after the reopen it saved - the next reader of the run is no end either)
+            if (!r->pdu && g_rodepth == 2) { ST(ro_would, 1); ST(ro_would_bytes, ro_reopen_bytes(r)); }
+            ST(fb_dep_breaks, 1); r->fb_end = VKN_RP_FB_DEPTH_IN_PLACE; end_pass(r, VKN_RP_WHY_BARRIER); return 1;
+        }
         ST(fb_in_place, 1); return 0;
     }
     if (!g_fbbreak) { ST(fb_stale, 1); return 0; }
@@ -815,6 +855,7 @@ void vkn_rp_outside_why(vkn_rp_rec *r, int why) {
     if (!r || !r->cb) return;
     r->work++;   // [4.4]
     r->fbd_rd = 0;   // [ghost5]
+    r->ds_next = 0;  // [5.17]
     if (why < 0 || why >= VKN_RP_WHY_N) why = VKN_RP_WHY_OTHER;
     if (r->open) { end_pass(r, why); ST(outside_ends, 1); }
     if (any_pending(r)) { ST(clears_flushed_outside, 1); flush_pending(r); }
@@ -831,7 +872,7 @@ uint64_t vkn_rp_work(const vkn_rp_rec *r) { return r ? r->work : 0; }
 // [5.3в 30.11] (the header)
 int vkn_rp_note_no_ds_write(vkn_rp_rec *r) {
     if (!r || !r->open || r->pdraws != 1 || r->pw_dep) return 0;
-    const int was = r->pdr; r->pdr = 0;
+    const int was = r->pdr; r->pdr = 0; r->pdu = 0;   // [5.17] (proven: no unknown draw either)
     return was;
 }
 int vkn_rp_last_end(const vkn_rp_rec *r, int *fb) {

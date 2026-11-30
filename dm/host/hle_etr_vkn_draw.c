@@ -119,6 +119,7 @@
 #include "hle_etr_vkn_light1.h"  // [4.4 29.11] the light and the fog application in one pass
 #include "hle_etr_vkn_ceil.h"    // [5.1 29.11] DM_VK_NATIVE_CEIL: the ceilings of the pre-pass and OPAQUE (diagnostics)
 #include "hle_etr_vkn_fsout.h"   // [5.3 30.11] DM_VK_NATIVE_FSOUT: draws writing colour targets the pass lacks (r_deferred on a loaded level)
+#include "hle_etr_vkn_gbuf.h"    // [5.3b 30.11] DM_VK_NATIVE_GBUF: the OPAQUE G-buffer census against the tile budget
 #include "hle_etr_vkn_pc16.h"    // [3.7] the 16 bytes per draw as push constants (the SPIR-V rewrite)
 #include "hle_etr_vkn_tricull.h" // [3.15 26.11] the pre-pass without the culling geometry stage
 #include "hle_etr_vkn_gsdead.h"  // [2.5 28.11] the culling GS's compacted index buffer not kept when nobody uses it
@@ -831,7 +832,7 @@ static int gbuild(gprog *g) {
             if (k && o) { free(words[st]); words[st] = o; nw[st] = k; g->applied |= a; if (!t_regen) atomic_fetch_add_explicit(&c_spv_rw, 1, RLX); }
         }
         pc16_stage(g, st, &words[st], &nw[st]);   // [3.7] block 8 -> push constants (after the chain: its final form)
-        if (st == 4 && etr_vkn_fsout_on()) g->fs_outs = etr_vkn_fsout_mask(words[4], nw[4]);   // [5.3 30.11] DM_VK_NATIVE_FSOUT
+        if (st == 4 && (etr_vkn_fsout_on() || etr_vkn_gbuf_on())) g->fs_outs = etr_vkn_fsout_mask(words[4], nw[4]);   // [5.3 30.11] DM_VK_NATIVE_FSOUT; [5.3b] DM_VK_NATIVE_GBUF
         g->mod[st] = vkn_module_create(words[st], nw[st]); g->spv_words += (uint32_t)nw[st];   // [3.3]
         if (!g->mod[st]) { rc = gfail(g, GW_MODULE); break; }
     }
@@ -2955,6 +2956,13 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
             drect.offset.x = (int32_t)x0; drect.offset.y = (int32_t)y0; drect.extent.width = (uint32_t)(x1 - x0); drect.extent.height = (uint32_t)(y1 - y0); dr = &drect;
         }
     }
+    // [ghost2 27.11] the depth / stencil this draw writes (the state word at ctx+0x128, as hle_etr_vkn_state.c reads it; its pipeline is built
+    // from it); [5.17 30.11] said to the pass layer BEFORE the draw opens / joins the pass (DM_VK_NATIVE_RODEPTH: a writer after an in-place
+    // read of the depth ends the pass first; a pass whose draws all said "neither" keeps in-place depth reads without an end)
+    // (RODEPTH on: a stencil test writes only when an op is not KEEP - NVN op 1, vkn_pso_vk_stencil_op - exact; =0: any stencil test, as before)
+    int dsw; { uint64_t sw; memcpy(&sw, ctx + 0x128, 8); vkn_pso_nvn sn; vkn_pso_decode(sw, &sn);
+               dsw = (sn.depth_test && sn.depth_write) || (sn.stencil_test && (!vkn_rp_rodepth() || sn.sfail != 1 || sn.szfail != 1 || sn.szpass != 1)); }
+    vkn_rp_draw_ds(etr_vkn_rec_rp(r), dsw);
     const int no_pass = etr_vkn_rec_inside_pass_rect(r, dr);
     c->opening = NULL;
     if (no_pass) { drop(DR_PASS); return; }
@@ -2964,10 +2972,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     }
     const vkn_rp_info *pi = etr_vkn_rec_pass(r);
     if (!pi) { drop(DR_PASS); return; }
-    {   // [ghost2 27.11] the depth / stencil this draw writes (the state word at ctx+0x128, as hle_etr_vkn_state.c reads it): the pass wrote its depth
-        uint64_t sw; memcpy(&sw, ctx + 0x128, 8); vkn_pso_nvn sn; vkn_pso_decode(sw, &sn);
-        if ((sn.depth_test && sn.depth_write) || sn.stencil_test) vkn_rp_note_depth_write(etr_vkn_rec_rp(r));
-    }
+    if (dsw) vkn_rp_note_depth_write(etr_vkn_rec_rp(r));   // [ghost2 27.11] the pass wrote its depth (dsw: above, before the pass)
     if (g_fast && c->last_m && c->last_m->g == g && c->last_m->ok) fb_census(c, r, g, c->last_m, i);   // [3.14]
     vkn_mprof_mark((uint32_t)i, VKN_MP_D_PASS);
     if (!(ever & 1) || !(vp[2] > 0) || vp[3] == 0) { etr_vkn_state_viewport(i, 0, 0, (float)pi->w, (float)pi->h); KA(c, c_vp_default, 1); }
@@ -2984,6 +2989,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     if (g_dd_n) { const int dj = dd_slot(g); if (dj >= 0 && dd_take(dj)) draw_dump(c, r, i, g, st, pi, count, ib, ind, (int)isz); }   // [fast32] DM_VK_NATIVE_DRAWDUMP
     if (etr_vkn_rtdump_on && etr_vkn_rtdump_on() && etr_vkn_rtdump_draw_want(r)) rt_line(c, r, i, g, st, count, ind);   // [ghost 27.11] DM_VK_NATIVE_DRAWDUMP_RT
     if (g->mod[4] && g->fs_outs) { uint32_t fnrt; memcpy(&fnrt, ctx + 0x140, 4); etr_vkn_fsout_note(i, g->skey[4], g->fs_outs, fnrt); }   // [5.3 30.11] DM_VK_NATIVE_FSOUT
+    if (etr_vkn_gbuf_on()) etr_vkn_gbuf_note(i, pi, g->mod[4] ? g->fs_outs : 0, ind != 0, ind ? 0 : (uint32_t)count);   // [5.3b 30.11] DM_VK_NATIVE_GBUF
     // "в" (package 2.6, plan 4.5): a counted pre-pass draw writes its bracket's flag through the variant pipeline (the header)
     const uint32_t si = g->heaps ? 2 : 0;
     etr_vkn_vis_writer w; VkPipelineLayout wpl = VK_NULL_HANDLE; int wv = 0;
@@ -3561,6 +3567,7 @@ void etr_vkn_draw_census(void) {
     etr_vkn_prebig_census();    // [2.6 count 27.11] (DM_VK_NATIVE_PREBIG_COUNT=1 only)
     etr_vkn_ceil_census();      // [5.1 29.11] (DM_VK_NATIVE_CEIL != 0 only)
     etr_vkn_fsout_census();     // [5.3 30.11] (only when some draw was counted)
+    etr_vkn_gbuf_census();      // [5.3b 30.11] (while OPAQUE draws)
     if (etr_vkn_vslite_census) etr_vkn_vslite_census();   // [5.4б 30.11]
     if (etr_vkn_rec1_census) etr_vkn_rec1_census();       // [5.15 30.11]
     if (!g_on) return;
@@ -3709,6 +3716,7 @@ void etr_vkn_draw_install(const void *main_base, uint64_t main_size) {
     etr_vkn_vb1_install();   // [1.4 27.11] DM_VK_NATIVE_VB1
     etr_vkn_ceil_install();  // [5.1 29.11] DM_VK_NATIVE_CEIL (0 = off)
     etr_vkn_fsout_install(); // [5.3 30.11] DM_VK_NATIVE_FSOUT (1 = count)
+    etr_vkn_gbuf_install();  // [5.3b 30.11] DM_VK_NATIVE_GBUF (1 = count)
     { const char *e = getenv("DM_VK_NATIVE_DRAWDUMP"); const char *lst = e && *e ? e : "efbce3f544bfe505,075e875d58d544ba";   // [fast32] (the ghost's two programs; 0 = off)
       g_dd_n = 0;
       if (strcmp(lst, "0")) for (const char *q = lst; *q && g_dd_n < DD_KEYS;) { char *end; const unsigned long long v = strtoull(q, &end, 16); if (end == q) break; g_dd_key[g_dd_n++] = v; q = *end ? end + 1 : end; }
