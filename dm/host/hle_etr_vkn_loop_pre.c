@@ -48,6 +48,7 @@ uint64_t etr_vkn_frame_presents(void) __attribute__((weak));
 
 static uint8_t *g_base;
 static int g_mode, g_on, g_vok;
+static int g_preorder;   // [5.14 30.11] DM_VK_NATIVE_PREORDER in effect (the header); 0 until the install reads it
 static etr_lpre_ops g_real;
 static void *g_eng_c, *g_prog_fn, *g_next_reset, *g_next_report;
 static _Atomic uint64_t c_st[ETR_LP_N];
@@ -61,7 +62,13 @@ static inline void W32(void *p, size_t o, uint32_t v) { memcpy((uint8_t *)p + o,
 static inline void *cell(uint32_t c) { return __atomic_load_n((void **)(g_base + c), __ATOMIC_RELAXED); }
 
 // ---------------------------------------------------------------- the loop
+static int po_run(const etr_lpre_ops *o, int w, uint8_t *ctx, const uint8_t *arg, int64_t s, int64_t e);
+static void run_plain(const etr_lpre_ops *o, int w, uint8_t *ctx, const uint8_t *arg, int64_t s, int64_t e);
 void etr_vkn_lpre_run(const etr_lpre_ops *o, int w, uint8_t *ctx, const uint8_t *arg, int64_t s, int64_t e) {
+    if (o == &g_real && g_preorder && e - s > 1 && po_run(o, w, ctx, arg, s, e)) return;   // [5.14 30.11] DM_VK_NATIVE_PREORDER
+    run_plain(o, w, ctx, arg, s, e);
+}
+static void run_plain(const etr_lpre_ops *o, int w, uint8_t *ctx, const uint8_t *arg, int64_t s, int64_t e) {
     const uint8_t *L = PTR(arg, 0x18), *list = PTR(arg, 0x68);
     const uint32_t fw = U32(PTR(g_base, G_FW), 8);
     const uint32_t mask = ((fw << 15) & 0x20000) | (fw & 1) << 16 | (fw >> 3 & 1) << 18 | (fw & 2 ? 0xc000u : 0) | 0x3fff;
@@ -120,6 +127,178 @@ void etr_vkn_lpre_run(const etr_lpre_ops *o, int w, uint8_t *ctx, const uint8_t 
     if (e > s) atomic_fetch_add_explicit(&c_st[ETR_LP_SURF], (uint64_t)(e - s), RLX);
     if (np) atomic_fetch_add_explicit(&c_st[ETR_LP_PROG], np, RLX);
     if (nc) atomic_fetch_add_explicit(&c_st[ETR_LP_CNT], nc, RLX);
+}
+
+// ---------------------------------------------------------------- [5.14 30.11] the pre-pass in program order (DM_VK_NATIVE_PREORDER, the header)
+// Pass 1 walks the range in the engine's order and notes per record what the engine's loop would give its draw: the group key (program,
+// the vertex format of the bind in force - the engine binds only when the program or the view-slot validity changes -, the validity, an
+// occlusion slot or not: what picks the Vulkan pipeline) and the word ctx+0x6b8 at its draw. Pass 2 draws the records group by group (the
+// groups in the order they first appear, each in the engine's order: stable), binds when the group's binding changes, sets ctx+0x6b8 to
+// the noted word, and leaves ctx+0x6b8 / +0x6bc and the bound program as the engine's order leaves them (ctx+0x410 = -1 when the last
+// view slot differs: the engine's own "changed" mark). Every draw of a checked call reports its class (hle_etr_vkn_draw.c ->
+// etr_vkn_lpre_po_class): only depth "min" or only "max" draws (stencil off, no colour or a "в" writer: the SORT=3 rule) keep the result.
+enum { PO_GMAX = 64, PO_NMAX = 1 << 16, PO_NOBIND = 0x1000 };
+// sl / sseen: the last record of each occlusion slot (14 bits) and a generation mark - a later bracket of a slot decides its predicate (the
+// Switch's last report wins), so grouping must not change which record of a shared slot comes last; a call where it would is drawn in
+// the engine's order (counted). Per thread, on the heap (no big TLS).
+typedef struct { uint32_t *key, *w6b8, *gid, *perm; int64_t cap; uint32_t *sl, *sseen, sgen; } po_buf;
+static __thread po_buf t_pb;
+static __thread int t_po, t_po_n, t_po_bad, t_po_cls;   // a checked call is running on this thread: draws reported, bad ones, the class of the first
+static _Atomic int g_po_off[3];                          // a loop kind found order-dependent: engine order from then on (sticky)
+static _Atomic uint32_t g_po_clean[3];                   // checked calls of a kind without a bad draw (grouped once PO probation passed)
+static uint32_t g_po_probe = 30;                         // DM_VK_NATIVE_PREORDER_PROBE: clean calls of a kind before it is grouped
+static _Atomic uint64_t c_po[ETR_PO_N];
+int etr_vkn_lpre_po_on(void) { return t_po; }
+void etr_vkn_lpre_po_class(int cls) {
+    if (!t_po) return;
+    t_po_n++;
+    if (cls != 1 && cls != 2) { t_po_bad++; return; }   // (ETR_SORT_C_MIN 1 / ETR_SORT_C_MAX 2: anything else depends on its place)
+    if (t_po_cls < 0) t_po_cls = cls; else if (t_po_cls != cls) t_po_bad++;   // (min after max is not max after min)
+}
+static po_buf *pbuf(int64_t n) {
+    po_buf *b = &t_pb;
+    if (!b->sl && !(b->sl = calloc(2u << 14, 4))) return NULL;
+    b->sseen = b->sl + (1u << 14);
+    if (b->cap >= n) return b;
+    const int64_t c = n < 4096 ? 4096 : n;
+    uint32_t *k = realloc(b->key, (size_t)c * 16);
+    if (!k) return NULL;
+    b->key = k; b->w6b8 = k + c; b->gid = k + 2 * c; b->perm = k + 3 * c; b->cap = c;
+    return b;
+}
+// the view slot of a record (the engine's reads) and the ctx+0x410 / +0x6bc writes of its step
+static inline int32_t po_view(const uint8_t *L, uint64_t r0, uint32_t lo, uint32_t idx) {
+    if (!(U64(PTR(L, 0xa8), 8 * (size_t)lo) & 1u << 18)) return -1;
+    const uint8_t *t = PTR(L, 0x2528) + 12 * (size_t)idx;
+    const uint32_t sub = (uint32_t)(r0 >> 61);
+    int32_t v = I32(t, 0);
+    if (sub && v != -1) v = (int32_t)((uint32_t)v + U16(t, 2 + 2 * (size_t)sub));
+    return v;
+}
+static inline void po_view_step(uint8_t *ctx, int32_t v) {
+    const int32_t cur = I32(ctx, 0x6bc);
+    if (v == -1) { if (cur != -1) W32(ctx, 0x410, 0xffffffffu); }
+    else if (cur != v && cur == -1) W32(ctx, 0x410, 0xffffffffu);
+    W32(ctx, 0x6bc, (uint32_t)v);
+}
+static inline void po_bind(const etr_lpre_ops *o, uint8_t *st, uint32_t pi, uint32_t k) {
+    const uint32_t lim = U32(g_base, G_LIM);
+    const uint8_t *P = PTR(PTR(g_base, G_PROGT) + 0x68 * (size_t)pi, 0x60);
+    const void *fmt = k && lim > k ? (const void *)PTR(PTR(g_base, G_FMT), 8 * (size_t)k) : NULL;
+    o->prog(st, P, fmt, U64(P, 0));
+}
+static int po_run(const etr_lpre_ops *o, int w, uint8_t *ctx, const uint8_t *arg, int64_t s, int64_t e) {
+    const int64_t n = e - s;
+    if (n > PO_NMAX || atomic_load_explicit(&g_po_off[w], RLX)) return 0;
+    po_buf *b = pbuf(n);
+    if (!b) { atomic_fetch_add_explicit(&c_po[ETR_PO_NOMEM], 1, RLX); return 0; }
+    const uint8_t *L = PTR(arg, 0x18), *list = PTR(arg, 0x68);
+    const uint32_t fw = U32(PTR(g_base, G_FW), 8);
+    const uint32_t mask = ((fw << 15) & 0x20000) | (fw & 1) << 16 | (fw >> 3 & 1) << 18 | (fw & 2 ? 0xc000u : 0) | 0x3fff;
+    const uint8_t *r0p = list + k_roff[w] + 32 * s;
+    // pass 1: the engine's order
+    const uint32_t lim = U32(g_base, G_LIM);
+    uint32_t prog = 0, tog = 0, lo_prev = 0xffffffffu, kb = PO_NOBIND, w6 = U32(ctx, 0x6b8), gk[PO_GMAX], ng = 0, nch = 0, gcnt[PO_GMAX];
+    int32_t v_last = I32(ctx, 0x6bc);
+    int many = 0;
+    const uint8_t *r = r0p;
+    for (int64_t i = 0; i < n; i++, r += 32) {
+        const uint64_t q0 = U64(r, 0), q1 = U64(r, 8);
+        const uint32_t lo = (uint32_t)(q0 & 0xffff), idx = (uint32_t)(q0 >> 16 & 0x3ffff);
+        const int32_t v = po_view(L, q0, lo, idx); v_last = v;
+        const uint32_t wv = v != -1, word = U32(PTR(L, 0x24b0) + 12 * (size_t)idx, 0), pi = word >> 22;
+        if (((tog ^ wv) & 1) || (prog & 0xffff) != pi) { prog = pi; tog = wv; kb = word >> 10 & 0xfff; if (!(lim > kb)) kb = 0; }   // (formats past the table: none, as 0)
+        if (lo_prev != lo) { if (q1 & 1u << 30) w6 = U32(PTR(PTR(L, 0), 8 * (size_t)lo), 0); lo_prev = lo; }
+        const uint32_t slotw = (q1 >> 14 & 0xffff) == 0x4000 ? 0 : ((uint32_t)(q1 >> 14) | 0x70000) & mask;
+        // key: program 10 bits | the bound format 13 bits (PO_NOBIND: the binding from before the loop) | validity | slot
+        const uint32_t key = pi | kb << 10 | wv << 23 | (uint32_t)((slotw & 0x3fff) != 0) << 24;
+        b->key[i] = key; b->w6b8[i] = w6;
+        if (i && key != b->key[i - 1]) nch++;
+        uint32_t g = 0; while (g < ng && gk[g] != key) g++;
+        if (g == ng) { if (ng == PO_GMAX) { many = 1; g = 0; } else { gk[ng] = key; gcnt[ng] = 0; ng++; } }
+        b->gid[i] = g; gcnt[g]++;
+        if (slotw & 0x3fff) b->sl[slotw & 0x3fff] = (uint32_t)i;
+    }
+    const uint32_t e_pi = prog, e_k = kb, e_tog = tog, e_w6 = w6;
+    // the grouping (records before the engine's first bind - program 0, no view slot - keep the binding from before the loop: they are a prefix, so
+    // their groups appear first and are drawn before any bind)
+    int group = g_preorder == 1 && !many && ng > 1;
+    if (group) {   // the engine's last record of every slot must stay the last of its slot (the reverse walk meets the grouped last first)
+        uint32_t at[PO_GMAX], a = 0;
+        for (uint32_t g = 0; g < ng; g++) { at[g] = a; a += gcnt[g]; }
+        for (int64_t i = 0; i < n; i++) b->perm[at[b->gid[i]]++] = (uint32_t)i;
+        for (int64_t j = n - 1; j >= 0 && group; j--) {
+            const uint32_t i = b->perm[j]; const uint64_t q1 = U64(r0p + 32 * (size_t)i, 8);
+            const uint32_t sw = (q1 >> 14 & 0xffff) == 0x4000 ? 0 : (uint32_t)(q1 >> 14) & 0x3fff;
+            if (!sw || b->sseen[sw] == b->sgen + 1) continue;
+            b->sseen[sw] = b->sgen + 1;
+            if (b->sl[sw] != i) group = 0;
+        }
+        if (!group) atomic_fetch_add_explicit(&c_po[ETR_PO_SLOT], 1, RLX);
+    }
+    b->sgen++;
+    const int probe = group && atomic_load_explicit(&g_po_clean[w], RLX) < g_po_probe;
+    if (probe) group = 0;   // (after the slot check: probation counts calls that would be grouped)
+    if (many) atomic_fetch_add_explicit(&c_po[ETR_PO_MANY], 1, RLX);
+    t_po = 1; t_po_n = 0; t_po_bad = 0; t_po_cls = -1;
+    if (!group) run_plain(o, w, ctx, arg, s, e);
+    else {
+        uint8_t *st = ctx + 0x110;
+        uint32_t bound = PO_NOBIND << 10;   // (pi | k << 10 | wv << 23 of the binding in force; the one from before the loop at first)
+        uint64_t np = 0, nc = 0;
+        int32_t v_ours = I32(ctx, 0x6bc);
+        for (int64_t j = 0; j < n; j++) {
+            const uint32_t i = b->perm[j];
+            const uint8_t *q = r0p + 32 * (size_t)i;
+            const uint64_t q0 = U64(q, 0), q1 = U64(q, 8);
+            const uint32_t lo = (uint32_t)(q0 & 0xffff), idx = (uint32_t)(q0 >> 16 & 0x3ffff);
+            const int32_t v = po_view(L, q0, lo, idx); v_ours = v;
+            po_view_step(ctx, v);
+            const uint32_t key = b->key[i], bk = key & 0xffffffu;
+            if (bk != bound) { po_bind(o, st, key & 0x3ff, key >> 10 & 0x1fff); bound = bk; np++; }
+            uint8_t par[16] __attribute__((aligned(8))) = {0};
+            const uint16_t h = (uint16_t)(q0 >> 61); memcpy(par + 2, &h, 2);
+            W32(par, 8, (uint32_t)(q1 >> 30 & 1)); W32(par, 12, (uint32_t)(q1 >> 44));
+            const uint32_t slotw = (q1 >> 14 & 0xffff) == 0x4000 ? 0 : ((uint32_t)(q1 >> 14) | 0x70000) & mask;
+            W32(par, 4, slotw);
+            const uint8_t *geo = PTR(PTR(L, 0x2480) + 40 * (size_t)idx, (size_t)(q0 >> 58 & 0x38));
+            if (U32(ctx, 0x6b8) != b->w6b8[i]) W32(ctx, 0x6b8, b->w6b8[i]);
+            const uint32_t slot = slotw & 0x3fff;
+            const uint8_t *e24 = PTR(L, 0x24b0) + 12 * (size_t)idx;
+            if (slot) { o->reset((void *)(uintptr_t)U64(ctx, 0x6c8), 1); nc++; }
+            const uint8_t *P2 = PTR(PTR(g_base, G_PROGT) + 0x68 * (size_t)(U32(e24, 0) >> 22), 0x60);
+            o->drawc(st, e24, P2, par, (int32_t)(q0 >> 52 & 0xff), geo, U64(P2, 0), slotw);
+            if (slot) o->report((void *)(uintptr_t)U64(ctx, 0x6c8), 1, U64(g_base, G_REPB) + ((uint64_t)slot << 5));
+        }
+        // leave what the engine's order leaves: the word, the view slot (0x410 marked when it differs), the binding in force
+        if (v_ours != v_last) { W32(ctx, 0x410, 0xffffffffu); W32(ctx, 0x6bc, (uint32_t)v_last); }
+        W32(ctx, 0x6b8, e_w6);
+        const uint32_t eb = e_pi | e_k << 10 | (e_tog & 1) << 23;
+        if (e_k != PO_NOBIND && bound != eb) { po_bind(o, st, e_pi, e_k); np++; atomic_fetch_add_explicit(&c_po[ETR_PO_REBIND], 1, RLX); }
+        atomic_fetch_add_explicit(&c_st[ETR_LP_SURF], (uint64_t)n, RLX);
+        if (np) atomic_fetch_add_explicit(&c_st[ETR_LP_PROG], np, RLX);
+        if (nc) atomic_fetch_add_explicit(&c_st[ETR_LP_CNT], nc, RLX);
+    }
+    t_po = 0;
+    atomic_fetch_add_explicit(&c_po[ETR_PO_CALLS], 1, RLX);
+    atomic_fetch_add_explicit(&c_po[ETR_PO_CH_ENG], nch, RLX);
+    atomic_fetch_add_explicit(&c_po[ETR_PO_CH_GRP], ng ? ng - 1 : 0, RLX);
+    atomic_fetch_add_explicit(&c_po[ETR_PO_CHECKED], (uint64_t)t_po_n, RLX);
+    if (group) { atomic_fetch_add_explicit(&c_po[ETR_PO_GROUPED], 1, RLX); atomic_fetch_add_explicit(&c_po[ETR_PO_SURF], (uint64_t)n, RLX); }
+    if (probe) atomic_fetch_add_explicit(&c_po[ETR_PO_PROBE], 1, RLX);
+    if (t_po_bad) {
+        atomic_fetch_add_explicit(&c_po[ETR_PO_BAD], (uint64_t)t_po_bad, RLX);
+        if (g_preorder == 1 && !atomic_exchange(&g_po_off[w], 1))
+            LOG(RED "[vkn] loop pre [5.14]: loop %c: %d of %d draws of a call depend on their place (not one depth class \"min\" / \"max\" without stencil and colour)%s: "
+                "the engine's order for loop %c from now on", k_wn[w], t_po_bad, t_po_n, group ? " - this call was grouped" : "", k_wn[w]);
+    } else if (t_po_n && g_preorder == 1) atomic_fetch_add_explicit(&g_po_clean[w], 1, RLX);
+    (void)e_tog;
+    return 1;
+}
+void etr_vkn_lpre_po_stats(uint64_t out[ETR_PO_N]) { for (int k = 0; k < ETR_PO_N; k++) out[k] = atomic_load_explicit(&c_po[k], RLX); }
+void etr_vkn_lpre_test_preorder(int mode, uint32_t probe) {
+    g_preorder = mode; g_po_probe = probe;
+    for (int w = 0; w < 3; w++) { atomic_store(&g_po_off[w], 0); atomic_store(&g_po_clean[w], 0); }
 }
 
 // ---------------------------------------------------------------- the journal (=2)
@@ -346,6 +525,15 @@ int etr_vkn_lpre_install(uint8_t *base, uint64_t size, uint64_t text_end) {
     int m = ev && *ev ? (int)strtol(ev, NULL, 0) : 1;
     if (m < 0 || m > 2) { LOG(RED "[vkn] DM_VK_NATIVE_OWNLOOP_PRE=%s: not 0 / 1 / 2: running 1", ev); m = 1; }
     g_base = base; g_mode = m; g_on = 1;
+    {   // [5.14 30.11] DM_VK_NATIVE_PREORDER (1 default; never with the 2.3 verify, which compares against the game's order)
+        const char *pe = getenv("DM_VK_NATIVE_PREORDER"); int po = pe && *pe ? (int)strtol(pe, NULL, 0) : 1;
+        if (po < 0 || po > 2) { LOG(RED "[vkn] DM_VK_NATIVE_PREORDER=%s: not 0 / 1 / 2: running 1", pe); po = 1; }
+        const char *pp = getenv("DM_VK_NATIVE_PREORDER_PROBE"); if (pp && *pp) g_po_probe = (uint32_t)strtoul(pp, NULL, 0);
+        g_preorder = m == 1 ? po : 0;
+        if (m) LOG("[vkn] loop pre [5.14]: DM_VK_NATIVE_PREORDER=%d in effect %d = %s", po, g_preorder,
+                   g_preorder == 1 ? "the records of a call drawn by program (groups in first-appearance order, stable), each kind after its first clean checked calls (_PROBE)" :
+                   g_preorder == 2 ? "verify: the engine's order, every draw's class checked and the grouping counted" : m == 2 ? "off (the 2.3 verify compares against the game's order)" : "the engine's order");
+    }
     if (!m) { LOG("[vkn] loop pre (2.3): DM_VK_NATIVE_OWNLOOP_PRE=0: the engine's three surface loops of the pre-pass run"); return 0; }
     if (!base || size < IMG_MIN || text_end < k_post[2] + 16) { LOG(RED "[vkn] loop pre: main image too small: off"); g_mode = 0; return -1; }
     for (int w = 0; w < 3; w++)
@@ -403,5 +591,15 @@ void etr_vkn_lpre_census(void) {
         "verify: compared %llu, journal apart %llu, context apart %llu, skipped %llu", red ? RED : "", g_mode, (double)d[ETR_LP_A] / df, (double)d[ETR_LP_B] / df, (double)d[ETR_LP_C] / df,
         (double)d[ETR_LP_SURF] / df, (double)d[ETR_LP_PROG] / df, (double)d[ETR_LP_CNT] / df, (unsigned long long)d[ETR_LP_CMP], (unsigned long long)d[ETR_LP_JBAD],
         (unsigned long long)d[ETR_LP_CBAD], (unsigned long long)d[ETR_LP_SKIP]);
+    if (g_preorder) {   // [5.14 30.11]
+        static uint64_t pl[ETR_PO_N]; uint64_t p[ETR_PO_N], q[ETR_PO_N]; etr_vkn_lpre_po_stats(p);
+        for (int k = 0; k < ETR_PO_N; k++) { q[k] = p[k] - pl[k]; pl[k] = p[k]; }
+        LOG("%s[vkn] loop pre [5.14]/10s: DM_VK_NATIVE_PREORDER=%d: checked calls %.2f a frame (grouped %.2f, surfaces %.0f; probation %llu), pipeline-key changes a frame "
+            "in the engine's order %.1f -> grouped %.1f, draws checked %llu, ORDER-DEPENDENT %llu (kinds off A %d B %d C %d), end rebinds %llu, a shared occlusion slot would change its last bracket %llu, too many groups %llu, no memory %llu",
+            q[ETR_PO_BAD] ? RED : "", g_preorder, (double)q[ETR_PO_CALLS] / df, (double)q[ETR_PO_GROUPED] / df, (double)q[ETR_PO_SURF] / df, (unsigned long long)q[ETR_PO_PROBE],
+            (double)q[ETR_PO_CH_ENG] / df, (double)q[ETR_PO_CH_GRP] / df, (unsigned long long)q[ETR_PO_CHECKED], (unsigned long long)q[ETR_PO_BAD],
+            atomic_load(&g_po_off[0]), atomic_load(&g_po_off[1]), atomic_load(&g_po_off[2]), (unsigned long long)q[ETR_PO_REBIND], (unsigned long long)q[ETR_PO_SLOT], (unsigned long long)q[ETR_PO_MANY],
+            (unsigned long long)q[ETR_PO_NOMEM]);
+    }
 }
 #endif
