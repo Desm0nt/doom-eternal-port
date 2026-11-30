@@ -61,6 +61,11 @@ int etr_vkn_vslite_mode(void);   // DM_VK_NATIVE_VSLITE in force (read at the fi
 void etr_vkn_vslite_note_prog(int kind, int rc, const etr_vkn_vslite_res *r, int same);
 void etr_vkn_vslite_note_draw(int pass, int lite, int writer, uint32_t count, int indirect);
 void etr_vkn_vslite_note_reuse(int pass, const void *ib, uint32_t esz, uint32_t count, uint32_t stride, int lite);
+// [fast55 30.11] DM_VK_NATIVE_VSLITE_REUSE: the index-reuse census of note_reuse in PROF=3 detailed frames. 0 (default) = off: it walks
+// every index of ~9 M a frame through a hash and two FIFO models (~20 ns an index on a PC, 90-250 ms of a detailed frame on the phone:
+// the fast55 hitches every 2 s); N >= 1 = 1 of N direct draws of a detailed frame (1 = every draw, as 5.4б measured). Read at the first call.
+int etr_vkn_vslite_reuse_every(void);
+void etr_vkn_vslite_reuse_test_set(int every);   // tests: the value (-1 = read the environment again)
 void etr_vkn_vslite_census(void);
 uint64_t etr_vkn_vslite_stat(const char *name);   // tests: "progs", "progs_fs", "refused", "draws_lite", ... (see the file)
 void etr_vkn_vslite_test_set(int mode);           // tests: the mode, counters cleared
