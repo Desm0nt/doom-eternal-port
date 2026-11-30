@@ -32,6 +32,19 @@
 //   0            the old path (as before 5.15).
 // Census `[vkn] rec1 [5.15]/10s`: own-loop draws a frame through the record / old path (by reason), window set binds a frame (by cause),
 // record chunks, the CPU of draw_body a draw (1 of 64 timed: record against old path), [=2] checks and mismatches.
+//
+// [5.15б 30.11] The window (fast55 s55-02: 0.66 window binds a record draw - "the set's other descriptors" 2368 a frame, "a delta below the
+// anchor's" 972, "past the window" 267):
+//   - a delta block is windowed when its POOL around it holds the window (hle_etr_vkn_draw.c window_set, rule r1): the window is min(64 KB,
+//     the pool's span), its range in the window set is that size whatever the draw's own range (the engine's 64 KB ranges are cut at the
+//     pool's end: a block in the last 64 KB of its pool had its own range - its own window set - and no window at all before);
+//   - the anchor binds each windowed block at a BASE inside the pool: up to DM_VK_NATIVE_REC1_BACK bytes below the block (-1 = adaptive
+//     per context, 0..32 KB: doubled while binds for "below" outnumber those for "past", halved the other way; else that many bytes), never
+//     below the pool's start, never so high that the window passes the pool's end; aligned to minUniformBufferOffsetAlignment. The record's
+//     deltas are from the base (etr_vkn_rec1_keep / _check / etr_vkn_merge_record take the anchor's offsets = the bases).
+//   - the census names what made a window set differ (sampled: 1 anchor of 4 keeps its descriptors' signatures; a draw with another window
+//     set is compared binding by binding: the kind of the first binding that differs and what of it - buffer, offset, range, image -, the
+//     first 6 such pairs logged in full) and which dynamic offset fell below / past the window (stage, source, slot).
 #ifndef DM_HLE_ETR_VKN_REC1_H
 #define DM_HLE_ETR_VKN_REC1_H
 #include <stdint.h>
@@ -42,7 +55,7 @@ enum { ETR_R1_CHUNK = 64 };   // records a ring chunk
 enum { ETR_R1_OK, ETR_R1_PROG, ETR_R1_SET, ETR_R1_DYN, ETR_R1_BELOW, ETR_R1_ABOVE, ETR_R1_ALIGN, ETR_R1_FIRST, ETR_R1_GONE, ETR_R1_N };
 // why a draw of an own-loop pass went the old path (beyond the ETR_MRG_R_* reasons of etr_vkn_merge_alone, counted at 32 + reason)
 enum { ETR_R1_O_IND, ETR_R1_O_GS, ETR_R1_O_PROG, ETR_R1_O_VIS, ETR_R1_O_L1, ETR_R1_O_CEIL, ETR_R1_O_MERGE, ETR_R1_O_NOPKT, ETR_R1_O_RING, ETR_R1_O_FOLD,
-       ETR_R1_O_N, ETR_R1_O_ALONE = 32 };
+       ETR_R1_O_BASE, ETR_R1_O_N, ETR_R1_O_ALONE = 32 };   // [5.15б] ETR_R1_O_BASE: no window base (never expected)
 
 int etr_vkn_rec1_mode(void);            // DM_VK_NATIVE_REC1 in effect (0 = off / no device support)
 void etr_vkn_rec1_install(void);        // hle_etr_vkn_draw.c's install (after the device)
@@ -52,15 +65,32 @@ uint64_t etr_vkn_rec1_stat(const char *name);   // "draws", "fold", "binds", "ch
 
 // ---- the counters (a context's own line: one writer) ----
 enum { ETR_R1_S_DRAWS, ETR_R1_S_FOLD, ETR_R1_S_BINDS, ETR_R1_S_CHUNKS, ETR_R1_S_CHECKS, ETR_R1_S_BAD, ETR_R1_S_OLD, ETR_R1_S_SHBINDS,
-       ETR_R1_S_T_R1N, ETR_R1_S_T_R1NS, ETR_R1_S_T_OLDN, ETR_R1_S_T_OLDNS, ETR_R1_S_N };
+       ETR_R1_S_T_R1N, ETR_R1_S_T_R1NS, ETR_R1_S_T_OLDN, ETR_R1_S_T_OLDNS, ETR_R1_S_SETCMP, ETR_R1_S_BASED, ETR_R1_S_BACKSUM, ETR_R1_S_DEFER, ETR_R1_S_ENSURE, ETR_R1_S_N };
+// [5.15б] SETCMP: SET binds compared; BASED: anchors with a block below its own offset; BACKSUM: the slack in effect at the anchors (KB);
+// DEFER: draws whose full program set was not made (only the window set: the record binds it); ENSURE: of them, made after all (the old path)
 void etr_vkn_rec1_note(int ctx, int k, uint64_t n);
 void etr_vkn_rec1_note_old(int ctx, int why);   // ETR_R1_O_* or ETR_R1_O_ALONE + ETR_MRG_R_*
 void etr_vkn_rec1_note_bind(int ctx, int why);  // ETR_R1_* (a window set bound / =2: would be)
 void etr_vkn_rec1_note_bad(int ctx, int field); // =2: the first field that differs (etr_vkn_rec1_check)
+// [5.15б] a bind for why (ETR_R1_DYN / BELOW / ABOVE / ALIGN) decided by dynamic offset code (etr_vkn_mprog.dcode)
+void etr_vkn_rec1_note_q(int ctx, int why, uint16_t code);
+// [5.15б] a bind for ETR_R1_SET compared against the anchor's descriptors: the kind of the first binding that differs, and what of it
+enum { ETR_R1_K_SAME, ETR_R1_K_NDYN, ETR_R1_K_TEXB, ETR_R1_K_TEX, ETR_R1_K_UDELTA_W, ETR_R1_K_UDELTA, ETR_R1_K_UDYN, ETR_R1_K_UBO, ETR_R1_K_SDYN, ETR_R1_K_SSBO,
+       ETR_R1_K_OTHER, ETR_R1_K_N };
+enum { ETR_R1_F_BUF, ETR_R1_F_OFF, ETR_R1_F_RANGE, ETR_R1_F_IMG, ETR_R1_F_OTHER, ETR_R1_F_N };
+void etr_vkn_rec1_note_set(int ctx, int kind, int field);
 
 // ---- pure (host tests) ----
 // May draw b record against the window binding of anchor a (a's window set bound with a's dynamic offsets)? ETR_R1_OK or the reason.
 int etr_vkn_rec1_keep(const etr_vkn_pkt *a, const etr_vkn_mx *ax, const etr_vkn_pkt *b, const etr_vkn_mx *bx);
+// [5.15б] the same; *qp (NULL: not wanted) = the dynamic offset that decided an ETR_R1_DYN / BELOW / ABOVE / ALIGN (else -1)
+int etr_vkn_rec1_keep2(const etr_vkn_pkt *a, const etr_vkn_mx *ax, const etr_vkn_pkt *b, const etr_vkn_mx *bx, int *qp);
+// [5.15б] the window base of windowed block q of anchor draw b (its pool po / pr, window win rows, footprint need rows, slack `back`
+// bytes, alignment al): the lowest aligned offset >= max(po, dyn + 16 need - 16 win, dyn - back) that is <= min(dyn, pr - 16 win); else
+// UINT32_MAX (no such offset: the draw goes the old path, counted)
+uint32_t etr_vkn_rec1_base(uint32_t dyn, uint32_t po, uint32_t pr, uint32_t win, uint32_t need, uint32_t back, uint32_t al);
+int etr_vkn_rec1_back(void);   // DM_VK_NATIVE_REC1_BACK (-1 = adaptive)
+int etr_vkn_rec1_win(void);    // DM_VK_NATIVE_REC1_WIN: 1 (default) the pool's window and the base; 0 = 5.15's (the room after the block, the window at the block)
 // The check of =2: b's record + command (made against anchor a, place j, vertexOffset cmd[3]) decoded back against what b binds; vbase:
 // the offsets its streams are bound at (NULL: not checked). 0 = equal, else the first field that differs (1..).
 int etr_vkn_rec1_check(const etr_vkn_pkt *a, const etr_vkn_mx *ax, const etr_vkn_pkt *b, const etr_vkn_mx *bx, const uint32_t *rec, const uint32_t cmd[5], uint32_t j,

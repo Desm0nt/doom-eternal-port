@@ -72,6 +72,7 @@ typedef struct etr_vkn_mprog {
     // [3.6б-2] the "в" condition in the record (cond_word >= 0): the merged VS reads the predicate (the layout has the predicate set at
     // the program's set + 1) and discards a draw whose condition fails - a conditional draw (OPAQUE) can be in a run
     int8_t cond_word;
+    uint16_t dcode[ETR_SORT_NDYN];      // [5.15б 30.11] dynamic offset k's binding for the census: stage (0 VS, 1 FS) << 12 | source << 8 | slot (hle_etr_vkn_rec1.h)
 } etr_vkn_mprog;
 // [3.6б-2] what the plan may put into the record besides deltas (etr_vkn_merge_plan_prog2): textures (stage 0 / 4, set, binding, the
 // program's binding index), the condition (the predicate set index), the heaps (their sets and lengths)
@@ -118,6 +119,7 @@ typedef struct etr_vkn_mx {
     uint8_t shno;                       // [mrg3 27.11] sh not made for this draw (the census hashes 64 draws of every 512): no finer "set" reason
     uint8_t fold;                       // [2.2 27.11] the visibility counter carries cw (instanceCount; hle_etr_vkn_vis.h): a program without a condition word may join
     uint32_t tag;                       // [5.4 30.11] the predictor's tag of the draw's counter record (hle_etr_vkn_pre2.h; 0 = none)
+    uint32_t po[ETR_SORT_NDYN], pr[ETR_SORT_NDYN];   // [5.15б 30.11] REC1's window rule: a windowed block's pool start / end as buffer offsets (the base's bounds)
 } etr_vkn_mx;
 enum { ETR_MRG_SC_TEX, ETR_MRG_SC_UBO, ETR_MRG_SC_SSBO, ETR_MRG_SC_OTHER, ETR_MRG_SC_N };
 

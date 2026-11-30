@@ -279,6 +279,60 @@ static void run_rec1(void) {
     printf("rec1: %d draws kept the bound window set, %d new anchors, %d records decoded back\n", kept, anchors, recs);
     g_mp.foot[0] = g_mp.foot[1] = ETR_MRG_FOOT_ANY;
 }
+// ---- [5.15б 30.11] the window base (etr_vkn_rec1_base): inside the pool, at or below the block, the block's own rows inside the window,
+// aligned; keep2 names the dynamic offset; a random walk of BASED anchors (the anchor = the draw at its bases) decodes back
+static void run_rec1_base(void) {
+    const uint32_t W = 4096;   // (rows: 64 KB)
+    CHECK_EQ(etr_vkn_rec1_base(0x20000, 0x10000, 0x110000, W, 4, 8192, 64), 0x20000 - 8192);    // the slack below the block
+    CHECK_EQ(etr_vkn_rec1_base(0x10100, 0x10000, 0x110000, W, 4, 8192, 64), 0x10000);           // not below the pool's start
+    CHECK_EQ(etr_vkn_rec1_base(0x108000, 0x10000, 0x110000, W, 4, 0, 64), 0x100000);            // the pool's end: the window below the block
+    CHECK_EQ(etr_vkn_rec1_base(0x10fff0, 0x10000, 0x110000, W, 1, 0, 64), 0x100000);
+    CHECK_EQ(etr_vkn_rec1_base(0x20000, 0x10000, 0x110000, W, W, 8192, 64), 0x20000);           // read at any row: the window at the block
+    CHECK_EQ(etr_vkn_rec1_base(0x20000, 0x10000, 0x110000, W, 3584, 16384, 64), 0x20000 - 8192);   // its rows inside the window: 8 KB below at most
+    CHECK_EQ(etr_vkn_rec1_base(0x20040, 0x10000, 0x110000, W, 4, 100, 256), 0x1ff00);           // aligned down
+    CHECK_EQ(etr_vkn_rec1_base(0x10040, 0x10010, 0x110000, W, 4, 8192, 256), UINT32_MAX);      // no aligned offset between the pool's start and the block
+    CHECK_EQ(etr_vkn_rec1_base(0x20000, 0x10000, 0x18000, W, 4, 0, 64), UINT32_MAX);            // the pool smaller than the window
+    CHECK_EQ(etr_vkn_rec1_base(0x14000, 0x10000, 0x18000, 0x800, 4, 0, 64), 0x10000);           // a smaller window (the pool's span)
+    for (int it = 0; it < 20000; it++) {   // the invariants
+        const uint32_t po = 0x1000 * (rnd() % 64), span = 0x1000 * (16 + rnd() % 200), pr = po + span, win = (uint32_t)(256 + rnd() % 3841) / 16 * 16;
+        if ((uint64_t)win * 16 > span) continue;
+        const uint32_t need = 1 + rnd() % win, al = 16u << (rnd() % 5), dyn = (po + rnd() % span) & ~(al - 1), back = rnd() % 40000;
+        if (dyn < po || (uint64_t)dyn + 16ull * need > pr) continue;
+        const uint32_t b = etr_vkn_rec1_base(dyn, po, pr, win, need, back, al);
+        if (b == UINT32_MAX) continue;
+        CHECK(b >= po && b <= dyn && b % al == 0 && (uint64_t)b + 16ull * win <= pr && (uint64_t)dyn + 16ull * need <= (uint64_t)b + 16ull * win);
+    }
+    etr_vkn_pkt a, b; etr_vkn_mx ax, bx; int q;
+    mk(&a, &ax); mk(&b, &bx); b.dyn[0] -= 16; CHECK_EQ(etr_vkn_rec1_keep2(&a, &ax, &b, &bx, &q), ETR_R1_BELOW); CHECK_EQ(q, 0);
+    mk(&b, &bx); b.dyn[2] += 64; CHECK_EQ(etr_vkn_rec1_keep2(&a, &ax, &b, &bx, &q), ETR_R1_DYN); CHECK_EQ(q, 2);
+    mk(&b, &bx); CHECK_EQ(etr_vkn_rec1_keep2(&a, &ax, &b, &bx, &q), ETR_R1_OK); CHECK_EQ(q, -1);
+    mk(&b, &bx); bx.wset = (VkDescriptorSet)(uintptr_t)0x33; CHECK_EQ(etr_vkn_rec1_keep2(&a, &ax, &b, &bx, &q), ETR_R1_SET); CHECK_EQ(q, -1);
+    // the random walk with based anchors: block 0 windowed in a pool [0x100000, 0x200000), the window 64 KB, slack 8 KB
+    int kept = 0, anchors = 0, below = 0;
+    g_mp.foot[0] = 8; g_mp.foot[1] = 2;
+    mk(&b, &bx); b.dyn[0] = 0x180000; a = b; ax = bx;
+    a.dyn[0] = etr_vkn_rec1_base(b.dyn[0], 0x100000, 0x200000, W, 8, 8192, 64); CHECK(a.dyn[0] != UINT32_MAX);
+    for (int it = 0; it < 6000; it++) {
+        mk(&b, &bx);
+        b.dyn[0] = (uint32_t)(0x100000 + 64 * (rnd() % 16384));
+        if (rnd() % 3) b.dyn[0] = a.dyn[0] + 64 * (rnd() % 1200);
+        if (b.dyn[0] + 16 * 8 > 0x200000) b.dyn[0] = 0x1fff00;
+        bx.rows[0] = (uint16_t)(1 + rnd() % 64);
+        const int32_t v = (int32_t)(rnd() % 5000); const uint64_t bs[ETR_SORT_NVB] = {b.vbo[0] - (uint64_t)v * 16, b.vbo[1] - (uint64_t)v * 12};
+        const int why = etr_vkn_rec1_keep(&a, &ax, &b, &bx);
+        if (why) {   // the new anchor at its base
+            a = b; ax = bx; const uint32_t ba = etr_vkn_rec1_base(b.dyn[0], 0x100000, 0x200000, W, bx.rows[0] < 8 ? bx.rows[0] : 8, 8192, 64);
+            CHECK(ba != UINT32_MAX); a.dyn[0] = ba; anchors++; below += ba < b.dyn[0];
+            CHECK_EQ(etr_vkn_rec1_keep(&a, &ax, &b, &bx), ETR_R1_OK);   // (the anchor keeps its own draw)
+        } else kept++;
+        uint32_t r[16], c[5]; const uint32_t j = (uint32_t)(it % 64);
+        etr_vkn_merge_record(&a, &b, &bx, v, j, r, c);
+        CHECK_EQ(etr_vkn_rec1_check(&a, &ax, &b, &bx, r, c, j, bs), 0);
+    }
+    CHECK(kept > 1000 && anchors > 300 && below > 100);
+    printf("rec1 base: %d draws kept the bound window set, %d based anchors (%d with the block above the base)\n", kept, anchors, below);
+    g_mp.foot[0] = g_mp.foot[1] = ETR_MRG_FOOT_ANY;
+}
 
 // ---- runs through the stub emitters
 static int count_kind(int ctx, int kind) { int n = 0; for (int i = 0; i < t_nj; i++) n += t_j[i].ctx == ctx && t_j[i].kind == kind; return n; }
@@ -391,6 +445,7 @@ int main(void) {
     run_pair();
     run_random();
     run_rec1();   // [5.15 30.11]
+    run_rec1_base();   // [5.15б 30.11]
     run_runs();
     run_fold();   // [2.2 27.11]
     run_bench();

@@ -63,6 +63,7 @@ static memo *s0_memo(dctx *c, const gprog *g, uint64_t mkey, s0rb **rbp) {
         atomic_fetch_add_explicit(&c_s0_cold, 1, RLX);
     }
     m->g = g; m->dsl = g->dsl; m->mkey = mkey; m->used = ++s->tick;
+    m->wok = 0; m->wset = VK_NULL_HANDLE;   // [5.15б 30.11] (its window set is made at its first record draw)
     s->last[li].g = g; s->last[li].m = m;
     KA(c, c_mm_new, 1);
     *rbp = rb;
@@ -88,7 +89,7 @@ static int s0_rebase(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int k, 
     if (storage && etr_vkn_ghost_mem) etr_vkn_ghost_mem(ETR_GW_SSBO_DRAW, t_draw_ctx, a, n);   // [fast33] (buf_desc's watch)
     memset(d, 0, sizeof *d); d->t = g->vt[k];
     blk_desc(d, rb->buf, off, n, 1); d->src = (const uint8_t *)(uintptr_t)a;
-    if (!storage && mrg_want()) d->room = (uint32_t)(rb->hi - a > (1u << 20) ? 1u << 20 : rb->hi - a);   // [3.6б] (buf_desc: our pool, not wrapped); [5.15 30.11] mrg_want (REC1 too)
+    if (!storage && mrg_want()) { d->room = (uint32_t)(rb->hi - a > (1u << 20) ? 1u << 20 : rb->hi - a); d->back = (uint32_t)(a - rb->lo > (1u << 20) ? 1u << 20 : a - rb->lo); }   // [5.15б 30.11] back   // [3.6б] (buf_desc: our pool, not wrapped); [5.15 30.11] mrg_want (REC1 too)
     return 1;
 }
 // the facts of a binding resolve_one just resolved -> its rebase record
@@ -119,10 +120,14 @@ static int s0_run(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int i, flo
     const int ok = m->ok, same_rec = ok && m->sink_rec == c->mm_rec;
     const int okb = ok && m->mgen == mg, okt = ok && m->tgen == tg;
     int changed = !ok || !m->set || m->sgen != c->sgen || !(g_cost & ETR_COST_SETCACHE), nres = 0, keep = 0;
+    // [5.15б 30.11] wch: a binding changed what REC1's window set holds (the memo's window set is made again); defer: the full set is not made
+    // when only the record path will bind (draw_body makes it if the draw goes the old path after all: r1_full_set)
+    int wch = !ok; const int defer = t_r1_defer; const uint64_t bl = r1_blmask(g); int qk = 0;
     if (!same_rec) KA(c, c_mm_fresh, 1);
     VkSampler defs = VK_NULL_HANDLE;
     for (int k = 0; k < g->nb; k++) {
         const bin in = ins[k]; const int cl = cls[k];
+        const int qd = g->dyn[k] ? qk++ : -1;   // [5.15б]
         const int can = (cl == 0 ? ok : cl == 1 ? okb : cl == 2 ? okt : 0) && (!m->ri[k].sink || same_rec);
         if (can && !m->ri[k].vol && m->in[k].a == in.a && m->in[k].b == in.b && m->in[k].c == in.c) {
             rs->d[k] = m->d[k]; replay(c, &m->ri[k]); if (!same_rec) keep++;
@@ -137,7 +142,7 @@ static int s0_run(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int i, flo
                 const int bad = resolve_one(c, g, st, vw, vh, k, &vd, &vr, &defs);
                 t_uw_quiet = 0;
                 atomic_fetch_add_explicit(&c_s0_vcmp, 1, RLX);
-                if (bad || vr.vol || !desc_same(&nd, &vd) || nd.dyn != vd.dyn || nd.src != vd.src || nd.room != vd.room) {
+                if (bad || vr.vol || !desc_same(&nd, &vd) || nd.dyn != vd.dyn || nd.src != vd.src || nd.room != vd.room || nd.back != vd.back) {
                     atomic_fetch_add_explicit(&c_s0_vmis, 1, RLX);
                     if (atomic_fetch_add(&g_s0_told, 1) < 4)
                         LOG(RED "[vkn] set0 [dl] verify: program %p (bundle %016llx) binding %u: the rebase gives buf %#llx dyn %#llx range %#llx room %u, resolve_one buf %#llx dyn %#llx range %#llx room %u (bad %d vol %d)",
@@ -157,13 +162,16 @@ static int s0_run(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int i, flo
             if (ri.vol) KA(c, c_mm_vol, 1);
         }
         if (!changed && !desc_same(&nd, &m->d[k])) changed = 1;
+        if (!wch && !r1_wsame(g, qd, (uint32_t)k, bl, &nd, &m->d[k])) wch = 1;   // [5.15б]
         rs->d[k] = nd; m->d[k] = nd; m->in[k] = in; m->ri[k] = ri;
     }
     rs->nd = g->nb;
+    if (wch) m->wok = 0;   // [5.15б]
     if (keep) atomic_fetch_add_explicit(&c_s0_keep, (uint64_t)keep, RLX);
     m->ok = 1; m->sink_rec = c->mm_rec; m->mgen = mg; m->tgen = tg;
     KA(c, c_mm_hit, (uint64_t)(g->nb - nres)); KA(c, c_mm_res, (uint64_t)nres);
     if (!changed) { *setp = m->set; KA(c, c_mm_set, 1); if (!nres) KA(c, c_set_fast, 1); }
+    else if (defer) { *setp = VK_NULL_HANDLE; m->set = VK_NULL_HANDLE; if (etr_vkn_rec1_note) etr_vkn_rec1_note(i, ETR_R1_S_DEFER, 1); }   // [5.15б] (made by r1_full_set if needed)
     else {
         KA(c, c_mm_look, 1);
         if (!(*setp = set_for(c, g, rs))) { m->ok = 0; return -1; }

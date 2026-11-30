@@ -160,6 +160,101 @@ static void b_set0(void) {
     etr_vkn_draw_census();
 }
 
+// ---- [5.15б 30.11] program X: a real OPAQUE-like pair of the game's bundles (work/shaders-live65k; ETR_XGS_DIR, ETR_XGS_VS / _FS keys):
+// VS 0535f97850515c54 (support, uniform slots 0 / 1 / 2 / 10), FS 04b4309c4c9954bb (support, c1, slots 0 / 1 / 2, a storage block from
+// words, 6 textures from the words of banks 4 / 5 = slots 1 / 2, the bindless pools). The merge rewrites both (bindless textures in the
+// record). Draw k: VS slots 0 / 1 and FS slot 0 at new addresses (256 apart), FS slots 1 / 2 the material's (8 materials, runs of 2),
+// VS slot 2 (read at any row) per material, VS slot 10 fixed. 0 = the bundles are absent (skipped).
+static uint8_t g_ctrlX[2][0x880], g_progX[0x2c10] __attribute__((aligned(16)));
+enum { X_REC = 0x10000, X_R1 = 0x20000, X_R2 = 0x30000, X_FREC = 0x40000, X_MAT = 0x80000, X_FIX = 0xc0000, X_MATSZ = 0x2000 };
+static int g_x_ok;
+static int x_bundle(const uint8_t *ctrl, const char *key, uint8_t *bnd, uint32_t *nb) {   // the game's .xgs as our bundle of control `ctrl`
+    const char *dir = getenv("ETR_XGS_DIR") ? getenv("ETR_XGS_DIR") : "../work/shaders-live65k";
+    char p[600]; snprintf(p, sizeof p, "%s/%s.xgs", dir, key);
+    FILE *f = fopen(p, "rb"); if (!f) return -1;
+    fseek(f, 0, SEEK_END); const long n = ftell(f); rewind(f);
+    uint8_t *b = malloc((size_t)n); if (!b || fread(b, 1, (size_t)n, f) != (size_t)n) { fclose(f); free(b); return -1; } fclose(f);
+    uint32_t h[8]; memcpy(h, b, 32); *nb = h[3] < 64 ? h[3] : 64;
+    for (uint32_t i = 0; i < *nb; i++) {   // (the mock's textures are 2D: a sampled texture of another shape is declared 2D here)
+        xb x; memcpy(&x, b + 32 + 32ull * i, 32);
+        if (x.source == 9 && (x.flags >> 31) && ((x.flags >> 8) & 7) != 1) { x.flags = (x.flags & ~0x1700u) | 0x100u; memcpy(b + 32 + 32ull * i, &x, 32); }
+    }
+    memcpy(bnd, b + 32, 32ull * *nb);
+    char k[17]; xbg_shader_control_key(ctrl, k); snprintf(p, sizeof p, "%s/%s.xgs", g_dir, k);
+    FILE *o = fopen(p, "wb"); if (!o) { free(b); return -1; } fwrite(b, 1, (size_t)n, o); fclose(o); free(b);
+    return 0;
+}
+static void prep_x(void) {   // after setup() (and the REC1 / merge test switches)
+    memset(g_ctrlX[0], 0x7b, sizeof g_ctrlX[0]); memset(g_ctrlX[1], 0x7c, sizeof g_ctrlX[1]);
+    static xb vb[64], fb[64]; uint32_t nv = 0, nf = 0;
+    g_x_ok = !x_bundle(g_ctrlX[0], getenv("ETR_XGS_VS") ? getenv("ETR_XGS_VS") : "0535f97850515c54", (uint8_t *)vb, &nv) &&
+             !x_bundle(g_ctrlX[1], getenv("ETR_XGS_FS") ? getenv("ETR_XGS_FS") : "04b4309c4c9954bb", (uint8_t *)fb, &nf);
+    if (!g_x_ok) return;
+    const uint8_t *p[2] = {g_ctrlX[0], g_ctrlX[1]}; set_shaders(g_progX, 2, p); etr_vkn_draw_drain();
+    for (int k = 0; k < NPT; k++) { mktex(&g_pt[k], NVN_FORMAT_RGBA8, 16, 16, 700 + (uint64_t)k); dl_treg(10 + k, &g_pt[k]); }   // ids 10..19
+    static uint8_t so[64]; samp_builder_t sbd; memset(&sbd, 0, sizeof sbd);   // sampler id 1 (the words name it)
+    sbd.p.minf = 1; sbd.p.magf = 1; sbd.p.ws = sbd.p.wt = sbd.p.wr = 7; sbd.p.lod_min = -1000.0f; sbd.p.lod_max = 1000.0f; sbd.p.aniso = 1.0f;
+    CHECK(((uint8_t (*)(void *, const void *))i_sinit)(so, &sbd) == 1); ((void (*)(const void *, int, const void *))i_sreg)(g_spool, 1, so);
+    for (uint32_t m = 0; m < NMAT; m++)   // material m: its texture words in its blocks of banks 4 / 5 (FS slots 1 / 2)
+        for (uint32_t i = 0, t = 0; i < nf; i++) {
+            const xb *x = &fb[i]; if (x->source != 9) continue;
+            const uint32_t bank = x->slot >> 16, word = x->slot & 0xffff; if (bank < 4 || bank > 5 || word >= X_MATSZ / 4) continue;
+            ((uint32_t *)(g_mem + X_MAT + (bank - 4) * NMAT * X_MATSZ + m * X_MATSZ))[word] = 10 + (m * 3 + t++) % NPT;
+            const uint32_t sb = x->sampler_slot >> 16, sw = x->sampler_slot & 0xffff;
+            if (x->sampler_slot != ~0u && sb >= 4 && sb <= 5 && sw < X_MATSZ / 4) ((uint32_t *)(g_mem + X_MAT + (sb - 4) * NMAT * X_MATSZ + m * X_MATSZ))[sw] = 1;
+        }
+}
+static void px_begin(void *cx, int ctx) {
+    engine_cache(ctx, &g_tex[ctx], &g_tex[CTX_N], 0x4000); setrt(cx, &g_tex[ctx], &g_tex[CTX_N]); set4(i_vp, cx, 0, 0, 64, 32); set4(i_sc, cx, 0, 0, 64, 32);
+    const NVNbufferRange v0[4] = {{A(0x2000), 64 * 16}, {A(0x2000), 64 * 16}, {A(0x2000), 64 * 16}, {A(0x2000), 64 * 16}}; bind_vbs(cx, 0, 4, v0);
+    bind_prog(cx, g_progX);
+    bind_ubo(cx, NVN_SHADER_STAGE_VERTEX, 10, A(X_FIX), 0x1000);
+}
+static int g_px_tail;   // [5.15б] the per-draw blocks in the last 64 KB of the pool (the engine's 64 KB ranges cut at the pool's end: 5.15's window had no room there)
+static void px_draw(void *cx, uint32_t k) {
+    const uint32_t m = k / 2 % NMAT; const uint64_t o = 256 * (uint64_t)(k % 240);
+    const uint64_t r0 = g_px_tail ? 0xf0000 : X_REC, r1 = g_px_tail ? 0xf0000 : X_R1, f0 = g_px_tail ? 0xf0000 : X_FREC;
+    const NVNbufferRange vs[3] = {{A(r0 + o), 0x10000}, {A(r1 + o), 0x10000}, {A(X_R2 + 0x1000 * (uint64_t)m), 0x10000}};   // (slot 2 is read at any row: per material, as the phone's joints-free draws)
+    const NVNbufferRange fs[3] = {{A(f0 + o), 0x10000}, {A(X_MAT + m * X_MATSZ), 0x10000}, {A(X_MAT + NMAT * X_MATSZ + m * X_MATSZ), 0x10000}};
+    bind_ubos(cx, NVN_SHADER_STAGE_VERTEX, 0, 3, vs); bind_ubos(cx, NVN_SHADER_STAGE_FRAGMENT, 0, 3, fs);
+    draw_el(cx, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000));
+}
+
+// ---- [5.15б 30.11] the same frame through the record (DM_VK_NATIVE_REC1 = ETR_R1 env, 0 / 1 / 2) on context 7 (OPAQUE: an own-loop pass);
+// ETR_PX=1: program X (above) instead of P ----
+static void b_rec1(void) {
+    setenv("DM_VK_NATIVE_WARM", "0", 1); setenv("DM_VK_NATIVE_FBBREAK", "0", 1); setenv("DM_VK_NATIVE_PROF", "3", 1); mk_ts_period = 1.0f;
+    setenv("DM_VK_NATIVE_SORT", "0", 1);
+    mk_validate_on = getenv("ETR_VAL") ? 1 : 0;
+    setup(NULL);
+    const int m = getenv("ETR_R1") ? atoi(getenv("ETR_R1")) : 1;
+    etr_vkn_merge_test_reset(0, 256); etr_vkn_merge_test_dev(1, 32); etr_vkn_rec1_test_set(m);   // (before the program is built)
+    const int px = getenv("ETR_PX") ? atoi(getenv("ETR_PX")) : 0;
+    g_px_tail = px == 2;
+    if (px) { prep_x(); if (!g_x_ok) { fprintf(stderr, "BENCH rec1: program X's bundles absent - skipped\n"); return; } } else prep_p();
+    double t = 0; uint64_t n = 0;
+    const int BF = getenv("ETR_BF") ? atoi(getenv("ETR_BF")) : 60, ND = getenv("ETR_ND") ? atoi(getenv("ETR_ND")) : 1500;
+    for (int f = 0; f < BF; f++) {
+        const int slot = f & 1;
+        dl_frame_begin(slot);
+        void *c7 = cbuf(7, slot); if (px) px_begin(c7, 7); else pp_begin(c7, 7);
+        const double t0 = now_s();
+        for (uint32_t k = 0; k < (uint32_t)ND; k++) { if (px) px_draw(c7, k); else pp_draw(c7, k); }
+        if (f >= 2) { t += now_s() - t0; n += (uint64_t)ND; }
+        dl_frame_end(slot);
+        pthread_mutex_lock(&mk_mu); mk_ev_base = mk_seq; pthread_mutex_unlock(&mk_mu);
+        vkn_mprof_frame_end((uint64_t)f + 1);
+    }
+    etr_vkn_prof_census();
+    fprintf(stderr, "BENCH rec1 REC1=%d SET0FAST=%s: %.0f ns a draw (record draws %llu, window set binds %llu, old path %llu; mock Vulkan)\n", m,
+            getenv("DM_VK_NATIVE_SET0FAST") ? getenv("DM_VK_NATIVE_SET0FAST") : "-", t / (double)n * 1e9, (unsigned long long)etr_vkn_rec1_stat("draws"),
+            (unsigned long long)(m == 2 ? etr_vkn_rec1_stat("shbinds") : etr_vkn_rec1_stat("binds")), (unsigned long long)etr_vkn_rec1_stat("old"));
+    etr_vkn_rec1_census();
+    etr_vkn_draw_census();
+    CHECK_EQ(etr_vkn_rec1_stat("bad"), 0);
+    if (mk_validate_on) { CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0); }
+}
+
 // ---- [DIRECTDRAW] the draw twins of hle_etr_vkn_wrap.c on this stack: the game's NVN cells hold our natives ----
 void etr_vkn_wrap_test_mode(uint8_t *base, int mode);
 void etr_vkn_wrap_draw_b(void *st, const void *rec, const void *P, const void *par, int32_t n, const void *geo, uint64_t x7);
@@ -266,7 +361,7 @@ int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     static char out[1 << 21];
     const char *only = getenv("ETR_ONLY");
-    if (getenv("ETR_DIRECT")) { setvbuf(stderr, NULL, _IONBF, 0); if (!strcmp(getenv("ETR_DIRECT"), "twin")) b_twin(); else b_set0(); return g_fails; }   // (no fork: gprof / timing)
+    if (getenv("ETR_DIRECT")) { setvbuf(stderr, NULL, _IONBF, 0); if (!strcmp(getenv("ETR_DIRECT"), "twin")) b_twin(); else if (!strcmp(getenv("ETR_DIRECT"), "rec1")) b_rec1(); else b_set0(); return g_fails; }   // (no fork: gprof / timing)
     if (!only || !strcmp(only, "set0")) {
         char j[3][80];
         for (int m = 0; m <= 2; m++) {
@@ -282,6 +377,32 @@ int main(void) {
         CHECK(!strcmp(j[0], j[1]));
         printf("journal set0: =0 and =1 %s\n", strcmp(j[0], j[1]) ? "DIFFERENT" : "same");
         unsetenv("DM_VK_NATIVE_DRAWFAST");
+    }
+    // [5.15б 30.11] the window of the record (program X: the game's bundles; skipped without them): the per-draw blocks in the last 64 KB
+    // of their pool (their ranges cut there) - REC1_WIN=0 (5.15) binds the window set at every draw ("the set's other descriptors": the
+    // delta block's range), =1 (the pool's window, the base below the block) only where the material's block read at any row moves; the
+    // validator clean; =2 decodes every record (bases included) with 0 mismatches; the full program sets not made at =1
+    if (!only || !strcmp(only, "rec1")) {
+        static const struct { const char *win, *r1; } k_rc[3] = {{"0", "1"}, {"1", "1"}, {"1", "2"}};
+        unsigned long long bd[3] = {0, 0, 0}, nd[3] = {0, 0, 0}, ob[3] = {0, 0, 0}; int have = 1;
+        for (int q = 0; q < 3 && have; q++) {
+            setenv("DM_VK_NATIVE_REC1_WIN", k_rc[q].win, 1); setenv("ETR_R1", k_rc[q].r1, 1); setenv("ETR_PX", "2", 1); setenv("ETR_VAL", "1", 1);
+            setenv("ETR_BF", "4", 1); setenv("ETR_ND", "240", 1); setenv("DM_VK_NATIVE_SET0FAST", "1", 1);
+            CHECK(run(b_rec1, "b_rec1", out, sizeof out) == 0);
+            if (strstr(out, "bundles absent")) { printf("rec1: program X's bundles absent - skipped\n"); have = 0; break; }
+            char l[400], w[1200]; line_of(out, "BENCH rec1", l, sizeof l); line_of(out, "[vkn] rec1 window [5.15б]/10s", w, sizeof w);
+            CHECK(sscanf(strstr(l, "record draws") ? strstr(l, "record draws") : "", "record draws %llu, window set binds %llu, old path %llu", &nd[q], &bd[q], &ob[q]) == 3);
+            printf("rec1 WIN=%s REC1=%s: %s\n  %.400s\n", k_rc[q].win, k_rc[q].r1, l, w);
+            CHECK(strstr(out, "MISMATCHES 0") != NULL); CHECK(strstr(out, "rec1 verify") == NULL);
+            if (q == 1) CHECK(strstr(out, "full program sets not made (the record binds the window set) 0.0 a frame") == NULL);
+        }
+        if (have) {
+            CHECK_EQ(nd[0], 4 * 240ull); CHECK_EQ(nd[1], 4 * 240ull); CHECK_EQ(ob[0] + ob[1] + ob[2], 0);
+            CHECK(bd[0] >= nd[0] - 8);          // 5.15: every draw (the range of the block cut at its pool's end)
+            CHECK(bd[1] * 2 <= nd[1] + 8);      // the pool's window: only the material changes (runs of 2) bind
+            CHECK_EQ(bd[2], bd[1]);             // =2: the binds =1 makes
+        }
+        unsetenv("DM_VK_NATIVE_REC1_WIN"); unsetenv("ETR_R1"); unsetenv("ETR_PX"); unsetenv("ETR_VAL"); unsetenv("ETR_BF"); unsetenv("ETR_ND");
     }
     if (!only || !strcmp(only, "twin")) {
         char j[3][80];
