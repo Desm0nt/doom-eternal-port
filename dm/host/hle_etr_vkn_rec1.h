@@ -108,6 +108,10 @@ int etr_vkn_rec1_keep2(const etr_vkn_pkt *a, const etr_vkn_mx *ax, const etr_vkn
 // UINT32_MAX (no such offset: the draw goes the old path, counted)
 uint32_t etr_vkn_rec1_base(uint32_t dyn, uint32_t po, uint32_t pr, uint32_t win, uint32_t need, uint32_t back, uint32_t al);
 int etr_vkn_rec1_back(void);   // DM_VK_NATIVE_REC1_BACK (-1 = adaptive)
+// [5.15в 30.11] DM_VK_NATIVE_REC1_ASK: 1 (default) a record draw under a "в" condition the visibility counter would carry asks for a counter
+// record while the recording is not armed (refused: that arms the next recording - the old path's fold_rec does the same); 0 = as before
+// (a context whose "в" draws all go through the record was never armed again after a quiet stretch: fast56 "from a counter record 0.0")
+int etr_vkn_rec1_ask(void);
 int etr_vkn_rec1_win(void);    // DM_VK_NATIVE_REC1_WIN: 1 (default) the pool's window and the base; 0 = 5.15's (the room after the block, the window at the block)
 // The check of =2: b's record + command (made against anchor a, place j, vertexOffset cmd[3]) decoded back against what b binds; vbase:
 // the offsets its streams are bound at (NULL: not checked). 0 = equal, else the first field that differs (1..).

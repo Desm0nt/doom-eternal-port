@@ -25,6 +25,8 @@ int etr_vkn_rec1_mode(void) { return g_mode; }
 static int g_back = -1, g_win = 1;   // [5.15б 30.11] DM_VK_NATIVE_REC1_BACK (-1 = adaptive), DM_VK_NATIVE_REC1_WIN (1 = the pool's window)
 int etr_vkn_rec1_back(void) { return g_back; }
 int etr_vkn_rec1_win(void) { return g_win; }
+static int g_ask = 1;   // [5.15в 30.11] DM_VK_NATIVE_REC1_ASK (1 = a record draw the counter would carry asks for it while not armed)
+int etr_vkn_rec1_ask(void) { return g_ask; }
 
 // ---------------------------------------------------------------- the counters (one writer a context: a store of load + v)
 enum { QC_N = 34 };   // [5.15б] the dynamic offsets by name: VS uniform slot 0..15, VS other (storage / driver), FS the same (17 + ...)
@@ -147,13 +149,16 @@ void etr_vkn_rec1_install(void) {
     const char *ew = getenv("DM_VK_NATIVE_REC1_WIN");
     g_win = ew && *ew ? (int)strtol(ew, NULL, 0) : 1;
     if (g_win < 0 || g_win > 1) { LOG(RED "[vkn] DM_VK_NATIVE_REC1_WIN=%s: not 0 / 1: running 1", ew); g_win = 1; }
+    const char *ek = getenv("DM_VK_NATIVE_REC1_ASK");   // [5.15в 30.11]
+    g_ask = ek && *ek ? (int)strtol(ek, NULL, 0) != 0 : 1;
     g_inst = 1;
     static const char *const k_m[3] = {"off (the old path: the program set bound with every draw's offsets, as before 5.15)",
                                        "own-loop draws through the merged pipeline: their record in the ring, the window set bound once a program / 64 KB window",
                                        "verify (records made against a shadow binding and decoded back, the old path draws)"};
     LOG("[vkn] rec1 [5.15]: DM_VK_NATIVE_REC1=%d = %s (needs multiDrawIndirect + drawIndirectFirstInstance: the census says); [5.15б] the window base: "
-        "DM_VK_NATIVE_REC1_BACK=%d (%s), DM_VK_NATIVE_REC1_WIN=%d (%s); census every 10 s", g_mode, k_m[g_mode], g_back, g_back < 0 ? "adaptive, 0..32 KB below the anchor's block" : "bytes below the anchor's block",
-        g_win, g_win ? "a block is windowed when its pool holds the window" : "as 5.15: when the room after the block holds 64 KB, the window at the block");
+        "DM_VK_NATIVE_REC1_BACK=%d (%s), DM_VK_NATIVE_REC1_WIN=%d (%s); [5.15в] DM_VK_NATIVE_REC1_ASK=%d (%s); census every 10 s", g_mode, k_m[g_mode], g_back, g_back < 0 ? "adaptive, 0..32 KB below the anchor's block" : "bytes below the anchor's block",
+        g_win, g_win ? "a block is windowed when its pool holds the window" : "as 5.15: when the room after the block holds 64 KB, the window at the block",
+        g_ask, g_ask ? "a \"в\" record draw asks the visibility counter while it is not armed: the next recording arms" : "as before: only old-path draws re-arm the counter");
     const char *er = getenv("DM_VK_NATIVE_RUNS");   // [5.16 30.11]
     g_rn_req = er && *er ? (int)strtol(er, NULL, 0) : 1;
     if (g_rn_req < 0 || g_rn_req > 2) { LOG(RED "[vkn] DM_VK_NATIVE_RUNS=%s: not 0 / 1 / 2: running 1", er); g_rn_req = 1; }
@@ -260,6 +265,7 @@ void etr_vkn_rec1_test_set(int mode) {
     memset(g_c, 0, sizeof g_c); memset(ls, 0, sizeof ls); memset(lo, 0, sizeof lo); memset(lb, 0, sizeof lb); memset(lbad, 0, sizeof lbad);
     memset(lq, 0, sizeof lq); memset(lset, 0, sizeof lset);   // [5.15б]
     { const char *eb = getenv("DM_VK_NATIVE_REC1_BACK"), *ew = getenv("DM_VK_NATIVE_REC1_WIN"); g_back = eb && *eb ? (int)strtol(eb, NULL, 0) : -1; g_win = ew && *ew ? (int)strtol(ew, NULL, 0) != 0 : 1; }
+    { const char *ek = getenv("DM_VK_NATIVE_REC1_ASK"); g_ask = ek && *ek ? (int)strtol(ek, NULL, 0) != 0 : 1; }   // [5.15в]
     lsb = etr_vkn_draw_stat ? etr_vkn_draw_stat("set_bind") : 0; ldr = etr_vkn_draw_stat ? etr_vkn_draw_stat("draws") : 0;
     g_req = mode; g_mode = mode; g_inst = 1;
 }
