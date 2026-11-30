@@ -315,6 +315,7 @@ static void pools_init(void) {
     CHECK(((uint8_t (*)(void *, const void *, ptrdiff_t, int))i_spinit)(g_spool, NULL, 0, 100) == 1);
     ((void (*)(const void *, int, const void *, const void *))i_treg)(g_tpool, 3, &g_tex[CTX_N + 1], NULL);   // texture id 3
 }
+int dm_vk_bda_vkn;   // [5.15c] (route B's bufferDeviceAddress: a BDA case sets it before setup)
 static void setup(const char *cost) {
     snprintf(g_dir, sizeof g_dir, "/tmp/etr_vkn_draw_test_%d", (int)getpid()); mkdir(g_dir, 0755);
     setenv("DM_VK_NATIVE", "1", 1); setenv("DM_VK_NATIVE_POOL", "0", 1); setenv("DM_VK_NATIVE_TEXMEM_MB", "64", 1); setenv("DM_VK_NATIVE_GATE_MS", "20", 1);
@@ -324,7 +325,7 @@ static void setup(const char *cost) {
     fake_main(); bundles();
     etr_vkn_boot(); etr_vkn_after_load(); resolve_all();
     etr_vkn_state_test_dyn((void *)t_ref, (void *)t_cmp, (void *)t_wr, (void *)t_bias, (void *)t_lw);
-    const vkn_pool_cfg pc = {.family = 0, .cached = -1, .selftest = 0, .addr_bits = 0, .max_allocs = 0};
+    const vkn_pool_cfg pc = {.family = 0, .cached = -1, .selftest = 0, .addr_bits = 0, .max_allocs = 0, .device_address = dm_vk_bda_vkn > 0};   // [5.15c] (a BDA case: the pools carry SHADER_DEVICE_ADDRESS)
     CHECK_EQ(vkn_pool_init(&pc), 0);
     const char *why = NULL; g_pool = vkn_pool_create(1 << 20, 4096, VKN_PU_STREAM, 1, &why); CHECK(g_pool != NULL); g_mem = g_pool->cpu;
     for (int c = 0; c < CTX_N; c++) mktex(&g_tex[c], NVN_FORMAT_RGBA8, 64, 32, 100 + c);
@@ -1469,6 +1470,7 @@ static void run_rec1_bda(void) {
             same1 &= e1; same3 &= mdr_same(&b0[k], &b3[k]);
         }
         CHECK(same1); CHECK(same3);
+        CHECK(etr_vkn_draw_stat("bda_prog") >= 1);   // (program M merged with its blocks through addresses)
         fprintf(stderr, "BDA case %d: window set binds %d (draws %d), series longest %u\n", cs, s1, n1, g_r1_longest);
     }
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);

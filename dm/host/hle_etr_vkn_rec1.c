@@ -248,9 +248,11 @@ void etr_vkn_rec1_census(void) {   // (at =0 too: the timed CPU of the old path 
     const uint64_t anch = d[ETR_R1_S_BINDS] + d[ETR_R1_S_SHBINDS];
     LOG("[vkn] rec1 window [5.15б]/10s: window sets apart (of %llu compared binds - 1 anchor of 4 keeps its descriptors): %s; the dynamic offset that left the window "
         "(a frame): %s; anchors with a block bound below its own offset %.1f a frame, slack below the block at the anchors %.1f KB on average (DM_VK_NATIVE_REC1_BACK=%d, _WIN=%d); "
-        "full program sets not made (the record binds the window set) %.1f a frame, made after all for the old path %.1f",
+        "full program sets not made (the record binds the window set) %.1f a frame, made after all for the old path %.1f; [5.15в] DM_VK_NATIVE_REC1_BDA=%d: programs with "
+        "their delta blocks through device addresses %llu, through the window although asked (the record would not fit) %llu since start",
         (unsigned long long)d[ETR_R1_S_SETCMP], sw, qw, (double)d[ETR_R1_S_BASED] / fr, anch ? (double)d[ETR_R1_S_BACKSUM] / (double)anch : 0.0, g_back, g_win,
-        (double)d[ETR_R1_S_DEFER] / fr, (double)d[ETR_R1_S_ENSURE] / fr);
+        (double)d[ETR_R1_S_DEFER] / fr, (double)d[ETR_R1_S_ENSURE] / fr, g_bda,
+        (unsigned long long)(etr_vkn_draw_stat ? etr_vkn_draw_stat("bda_prog") : 0), (unsigned long long)(etr_vkn_draw_stat ? etr_vkn_draw_stat("bda_fell") : 0));
 }
 static const char *const k_rnend[ETR_RN_W_N] = {"pipeline / dynamic state", "window set bound again", "new record chunk", "other binds (heaps, writer / predicate set, streams, index buffer)",
                                                 "not the next command (counter record / ring)", "other visibility work", "an old-path draw", "something else recorded (sort / PRE2 / visibility / pass end)"};

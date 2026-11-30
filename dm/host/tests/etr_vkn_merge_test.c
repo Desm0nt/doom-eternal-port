@@ -88,7 +88,7 @@ static void run_plan(void) {
     CHECK_EQ(etr_vkn_merge_plan_prog(many, 30, 3, &vs, &fs, 32, &mp, &pv, &pf), ETR_MRG_P_WORDS);
     // [3.6б-2] textures and the condition: FS handles after the FS deltas (forwarded), the condition word after vertexOffset, VS deltas, VS handles
     const etr_vkn_mtex tx[3] = {{2, 20, 4, 7}, {2, 21, 0, 8}, {2, 22, 4, 9}};
-    const etr_vkn_mplan_in in = {tx, 3, 1, 3, 0, 1, 65536, 4096};
+    const etr_vkn_mplan_in in = {tx, 3, 1, 3, 0, 1, 65536, 4096, 0};
     CHECK_EQ(etr_vkn_merge_plan_prog2(d, 5, 0x0003, &vv, &fs, 32, &in, &mp, &pv, &pf), ETR_MRG_P_OK);
     CHECK_EQ(mp.dword[1], 8); CHECK_EQ(mp.dword[3], 9); CHECK_EQ(mp.tword[0], 10); CHECK_EQ(mp.tword[2], 11);   // FS: deltas 8 9, handles 10 11 (vector 2)
     CHECK_EQ(mp.vid_word, 12); CHECK_EQ(mp.cond_word, 13); CHECK_EQ(mp.dword[0], 14); CHECK_EQ(mp.dword[4], 15); CHECK_EQ(mp.tword[1], 16);
@@ -97,9 +97,9 @@ static void run_plan(void) {
     CHECK_EQ(pf.ntex, 2); CHECK(pf.tex[0].vec == 2 && pf.tex[0].comp == 2 && pf.tex[1].comp == 3); CHECK(pf.tex_cap == 65536 && pf.samp_cap == 4096 && pf.tex_set == 0 && pf.samp_set == 1);
     CHECK_EQ(pf.in_n, 2); CHECK_EQ(pv.fwd_n, 2);
     etr_vkn_mtex many_t[17]; for (int k = 0; k < 17; k++) many_t[k] = (etr_vkn_mtex){2, 30u + (uint32_t)k, 4, (uint8_t)k};
-    const etr_vkn_mplan_in in2 = {many_t, 17, 0, 0, 0, 1, 1, 1};
+    const etr_vkn_mplan_in in2 = {many_t, 17, 0, 0, 0, 1, 1, 1, 0};
     CHECK_EQ(etr_vkn_merge_plan_prog2(d, 5, 3, &vs, &fs, 32, &in2, &mp, &pv, &pf), ETR_MRG_P_WORDS);
-    const etr_vkn_mplan_in in3 = {tx, 3, 0, 0, 0, 1, 1, 1};
+    const etr_vkn_mplan_in in3 = {tx, 3, 0, 0, 0, 1, 1, 1, 0};
     CHECK_EQ(etr_vkn_merge_plan_prog2(d, 5, 3, &vs, NULL, 32, &in3, &mp, &pv, &pf), ETR_MRG_P_STAGES);   // (an FS texture without a fragment stage)
     // footprints: the larger of the two stages, ANY wins; a non-delta block stays ANY
     CHECK_EQ(etr_vkn_merge_plan_prog(d, 5, 0x0003, &vs, &fs, 32, &mp, &pv, &pf), ETR_MRG_P_OK);
@@ -440,8 +440,40 @@ static void run_bench(void) {   // the merge's own CPU a draw (take + the run's 
     CHECK_EQ(etr_vkn_merge_stat("runs"), R);
     printf("bench: merge bookkeeping %.3f us a draw (runs of %d; packet copy, rule, record, command)\n", us, L);
 }
+// [5.15c 30.11] the delta blocks through their device addresses (etr_vkn_mplan_in.bda): two words a block (FS 8 9 / 10 11, VS after the
+// vertexOffset and the condition), the record carries the address + the range, the check decodes it; a block keeps no window (pair, keep2:
+// any offset, any buffer); a block without an address: alone (NOADDR)
+static void run_bda(void) {
+    etr_mrg_scan_t vs = {.ok = 1, .out_end = 5, .builtins = ETR_MRG_B_VERTEX}, fs = {.ok = 1, .in_end = 7};
+    const etr_vkn_mdyn d[5] = {{2, 0, 0, 1}, {2, 4, 4, 1}, {2, 6, 0, 0}, {2, 10, 4, 1}, {2, 48, 0, 1}};
+    etr_vkn_mprog mp; etr_mrg_plan pv, pf;
+    const etr_vkn_mplan_in in = {NULL, 0, 1, 3, 0, 1, 1, 1, 1};
+    CHECK_EQ(etr_vkn_merge_plan_prog2(d, 5, 0x0003, &vs, &fs, 32, &in, &mp, &pv, &pf), ETR_MRG_P_OK);
+    CHECK_EQ(mp.bda, 1); CHECK(pv.bda && pf.bda);
+    CHECK_EQ(mp.dword[1], 8); CHECK_EQ(mp.dword[3], 10); CHECK_EQ(mp.vid_word, 12); CHECK_EQ(mp.cond_word, 13); CHECK_EQ(mp.dword[0], 14); CHECK_EQ(mp.dword[4], 16);
+    CHECK_EQ(mp.nvec, 5); CHECK_EQ(mp.nf, 2); CHECK(pf.blk[1].vec == 2 && pf.blk[1].comp == 2); CHECK(pv.blk[1].vec == 4 && pv.blk[1].comp == 0);
+    // records: the address words decoded back; another buffer / offset keeps the anchor (pair OK, keep2 OK)
+    memset(&g_mp, 0, sizeof g_mp); g_mp = mp; g_mp.ok = 1; g_mp.vid_word = -1; g_mp.cond_word = -1;
+    for (int k = 0; k < ETR_SORT_NDYN; k++) g_mp.dword[k] = -1;
+    g_mp.dword[0] = 8; g_mp.dword[1] = 10;   // (mk's dynamic offsets 0 / 1: delta blocks, 2: equal)
+    etr_vkn_pkt a, b; etr_vkn_mx ax, bx; mk(&a, &ax); mk(&b, &bx);
+    ax.addr[0] = 0x1234500001000ull; ax.addr[1] = 0x1234500008000ull;
+    b.dyn[0] = 0x300000; b.dyn[1] = 0x40; bx.addr[0] = 0x0ab0000300000ull; bx.addr[1] = 0x777000000040ull; b.vbo[0] += 16; b.vbo[1] += 12;
+    int32_t vo = 0;
+    CHECK_EQ(etr_vkn_merge_pair(&a, &ax, &b, &bx, &vo), ETR_MRG_R_OK); CHECK_EQ(vo, 1);
+    CHECK_EQ(etr_vkn_rec1_keep(&a, &ax, &b, &bx), ETR_R1_OK);
+    uint32_t rec[4 * ETR_MRG_VECS], cmd[5];
+    etr_vkn_merge_record(&a, &b, &bx, vo, 3, rec, cmd);
+    CHECK_EQ(rec[8], 0x00300000u); CHECK_EQ(rec[9], 0xab00u | 16u << 16); CHECK_EQ(rec[10], 0x00000040u); CHECK_EQ(rec[11], 0x7770u | 32u << 16);
+    CHECK_EQ(etr_vkn_merge_check(&a, &ax, &b, &bx, rec, cmd, 3), 0);
+    CHECK_EQ(etr_vkn_rec1_check(&a, &ax, &b, &bx, rec, cmd, 3, NULL), 0);
+    rec[11] ^= 1; CHECK_EQ(etr_vkn_merge_check(&a, &ax, &b, &bx, rec, cmd, 3), 9); CHECK_EQ(etr_vkn_rec1_check(&a, &ax, &b, &bx, rec, cmd, 3, NULL), 9);
+    b.dyn[2] = 0x800; CHECK_EQ(etr_vkn_merge_pair(&a, &ax, &b, &bx, &vo), ETR_MRG_R_DYN); b.dyn[2] = a.dyn[2];   // (a block that is not a delta: still equal)
+    bx.addr[1] = 0; CHECK_EQ(etr_vkn_merge_alone(&b, &bx), ETR_MRG_R_NOADDR);
+}
 int main(void) {
     run_plan();
+    run_bda();   // [5.15c 30.11]
     run_pair();
     run_random();
     run_rec1();   // [5.15 30.11]

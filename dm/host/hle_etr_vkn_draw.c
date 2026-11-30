@@ -404,6 +404,7 @@ static _Atomic uint64_t c_vb1_pvid, c_vb1_pok, c_vb1_pout;   // [1.4 27.11] prog
 // [5.12 30.11] direct draws bound from the index buffer's start with firstIndex / kept at their offset (not a multiple of the index size, or
 // past 2^32 indices); =2: binds =1 would make, draws checked, mismatches (the first index's byte not the same)
 static _Atomic uint64_t c_ib1_fi, c_ib1_old, c_ib1_would, c_ib1_cmp, c_ib1_mis;
+static _Atomic uint64_t c_bda_prog, c_bda_fell;   // [5.15c 30.11] programs merged with their blocks through addresses / through the window although asked
 static _Atomic uint64_t c_vb1_draw, c_vb1_str, c_vb1_bind, c_vb1_undecl, c_vb1_ind, c_vb1_vid, c_vb1_nofit, c_vb1_exact, c_vb1_run, c_vb1_run_no, c_vb1_vcmp, c_vb1_vmis;
 static _Atomic uint64_t c_mm_set, c_mm_hit, c_mm_res, c_mm_vol, c_mm_new, c_mm_look, c_mm_fresh, c_v_cmp, c_v_mis, c_v_bind, c_sup_miss, c_fb_col, c_fb_dep, c_fb_draws, c_uw_mem, c_uw_ov, c_uw_ov_diff;   // (+ [fast32] the UBO word reads)
 #define HOTC(X) X(c_draw) X(c_draw_ind) X(c_vb) X(c_vb_fail) X(c_ubu) X(c_ubu_big) X(c_ubu_fail) X(c_ubu_ovl_full) X(c_ovl_hits) X(c_set_new) X(c_set_hit) X(c_set_bind) X(c_set_fast) X(c_heap_bind) X(c_vb_bind) X(c_vb_zero) X(c_ib_bind) X(c_ph_tex) X(c_ph_samp) X(c_zero_ubo) X(c_zero_ssbo) X(c_unaligned) X(c_drv0) X(c_ubo_cut) X(c_vp_default) X(c_sc_clamped) X(c_ring_chunks) X(c_ring_fail) X(c_ib_virt) X(c_ib_copy) X(c_ib_copy_b) X(c_vb_virt) X(c_vb_copy) X(c_vb_copy_b) X(c_vb_cut) X(c_ubo_virt) X(c_ubo_copy) X(c_ind_virt) X(c_pc_draws) X(c_pc_ring_draws) X(c_pc_push) X(c_pc_lazy) X(c_pc_lazy_b) X(c_pc_mat) X(c_pc_mat_b) X(c_pc_zero) X(c_pc_none) X(c_w_var) X(c_w_own) X(c_w_fail) X(c_idx8) X(c_idx8_n) X(c_mm_set) X(c_mm_hit) X(c_mm_res) X(c_mm_vol) X(c_mm_new) X(c_mm_look) X(c_mm_fresh) X(c_v_cmp) X(c_v_mis) X(c_v_bind) X(c_sup_miss) X(c_fb_col) X(c_fb_dep) X(c_fb_draws) X(c_uw_mem) X(c_uw_ov) X(c_uw_ov_diff) X(c_ssbo_how0) X(c_ssbo_how1) X(c_ssbo_how2) X(c_ssbo_how3) X(c_mrg_lone) X(c_mp_memo) X(c_mw_hit) X(c_mw_new) X(c_mrg_cmds) X(c_mrg_draws) X(c_mt_ok) X(c_mt_bad) X(c_mc_bind) X(c_draw_fold) \
@@ -783,6 +784,7 @@ static void mrg_build(gprog *g, uint32_t *vw, size_t vn, uint32_t *fw, size_t fn
         break;
     }
     free(vw0); free(fw0);
+    if (!why && wbda && !t_regen) atomic_fetch_add_explicit(mp.bda ? &c_bda_prog : &c_bda_fell, 1, RLX);   // [5.15c]
     if (why) goto out;
     etr_vkn_merge_set_foot(&mp, &pv, &r, fw ? &pf : NULL, fw ? &rf : NULL);   // [3.6б-2] the rows each delta block is read at
     for (uint32_t t = 0; t < mp.ntex && t < ETR_MRG_TEXN; t++) {   // [3.6б-2] a texture no stage reads: not checked against the heaps
@@ -3870,6 +3872,7 @@ uint64_t etr_vkn_draw_stat(const char *n) {
     kfold();   // [3.14]
     static const struct { const char *n; _Atomic uint64_t *c; } t[] = {
         {"uw_mem", &c_uw_mem}, {"uw_ov", &c_uw_ov}, {"uw_ov_diff", &c_uw_ov_diff}, {"ov_inner", &c_ov_inner},   // [fast32]
+        {"bda_prog", &c_bda_prog}, {"bda_fell", &c_bda_fell},   // [5.15c]
         {"ib1_fi", &c_ib1_fi}, {"ib1_old", &c_ib1_old}, {"ib1_would", &c_ib1_would}, {"ib1_cmp", &c_ib1_cmp}, {"ib1_mis", &c_ib1_mis},   // [5.12 30.11]
         {"s0_rb", &c_s0_rb}, {"s0_rbno", &c_s0_rbno}, {"s0_way", &c_s0_way}, {"s0_seed", &c_s0_seed}, {"s0_cold", &c_s0_cold}, {"s0_keep", &c_s0_keep}, {"s0_vcmp", &c_s0_vcmp}, {"s0_vmis", &c_s0_vmis},   // [dl 28.11]
         {"draws", &c_draw}, {"draws_ind", &c_draw_ind}, {"vb", &c_vb}, {"ubu", &c_ubu}, {"ubu_fail", &c_ubu_fail}, {"ubu_big", &c_ubu_big}, {"ovl_hits", &c_ovl_hits},
