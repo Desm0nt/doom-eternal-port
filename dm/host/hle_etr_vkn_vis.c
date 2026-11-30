@@ -126,6 +126,9 @@ static int g_scheme = -1, g_cpuq = 1, g_ts = 1, g_cond;   // in effect after the
 static const char *g_why = "";
 static int g_env_tsrc = -1, g_tsrc = 1; static const char *g_tsrc_why = "";   // [1.2 27.11] DM_VK_NATIVE_TS: 1 CPU, 0 GPU (old), 2 both + check
 static int g_env_fold = 1, g_fold;   // [2.2 27.11] DM_VK_NATIVE_VIS_FOLD as set / in effect (0 off, 1 the counter, 2 verify)
+static int g_env_wpc = 1, g_wpc;     // [5.13 30.11] DM_VK_NATIVE_VIS_WPC as set / in effect (0 the ring entry, 1 push constants, 2 verify)
+static const char *g_wpc_why = "";
+int etr_vkn_draw_pc16_layouts(void) __attribute__((weak));   // [5.13] hle_etr_vkn_draw.c: every graphics layout has the VS | FS push range 0..31
 static int g_vis_split = 1;          // [fast40] DM_VK_NATIVE_VIS_SPLIT: 1 = P3 tail buffer uses its own vkn_vis_rec (keeps part A's fold header intact)
 int etr_vkn_vis_scheme(void) { return atomic_load_explicit(&g_decided, memory_order_acquire) ? g_scheme : -1; }
 
@@ -158,6 +161,7 @@ uint64_t etr_vkn_vis_stat(const char *n) {
     if (!strcmp(n, "cpuq")) return (uint64_t)g_cpuq;
     if (!strcmp(n, "tsmode")) return (uint64_t)g_ts;
     if (!strcmp(n, "fold")) return (uint64_t)g_fold;   // [2.2 27.11]
+    if (!strcmp(n, "wpc")) return (uint64_t)g_wpc;     // [5.13 30.11]
     return 0;
 }
 
@@ -231,6 +235,13 @@ static void decide_locked(void) {
       if (g_tsrc == 2 && !g_ts) LOG(RED "[vkn] vis: DM_VK_NATIVE_TS=2 compares against GPU timestamps, and there are none here (DM_VK_NATIVE_VIS_TS / the GPU class): "
                                         "the game gets {value, 0}, nothing is compared"); }
     vkn_vis_v_set_compare(s == 2);
+    // [5.13 30.11] the writer's stamp: push constants need the 32-byte range in every draw layout (package 3.7, DM_VK_NATIVE_PC16=1)
+    g_wpc = s >= 2 ? g_env_wpc : 0; g_wpc_why = s >= 2 ? "DM_VK_NATIVE_VIS_WPC" : "no \"в\"";
+    if (g_wpc && !(etr_vkn_draw_pc16_layouts && etr_vkn_draw_pc16_layouts())) { g_wpc = 0; g_wpc_why = "the draw layouts have no push range (DM_VK_NATIVE_PC16 != 1 or no device room): the ring entry"; }
+    vkn_vis_v_pc_config(g_wpc);
+    if (s >= 2) LOG("%s[vkn] vis \"в\" writer stamp [5.13]: DM_VK_NATIVE_VIS_WPC=%d in effect %d = %s [%s]", g_wpc != g_env_wpc ? RED : "", g_env_wpc, g_wpc,
+                    g_wpc == 1 ? "push constants (bytes 16..19), the writer's set bound with offset 0 and kept while the program's layout stays" :
+                    g_wpc == 2 ? "verify: pushed and bound per bracket, the flag written with the pushed stamp, fragments with pushed != ring counted" : "the stamp ring entry (a set bind per bracket)", g_wpc_why);
     static const char *const k_sn[4] = {"\"б\" (draw what Umbra gave)", "\"а\" (queries + conditional rendering, the Switch scheme)", "\"в\" compared against \"а\"", "\"в\" (the pre-pass flag)"};
     LOG("[vkn] vis (package 2.6): scheme %d = %s [%s; GPU family %s, driver %u]; CPU-read / view counters: %s; timestamps: %s (valid bits %u, %.3f ns a tick); "
         "conditional rendering %s; precise queries %d; conditions on dispatches %d; \"visible\" = %llu samples; [3.5] writer kind %d (ballot in the fragment stage %d), "
@@ -712,6 +723,7 @@ int etr_vkn_vis_writer_get(etr_vkn_rec *r, uint32_t set_index, etr_vkn_vis_write
     w->fs = vkn_vis_v_module_kind(set_index, k);
     if (!w->fs && k != VKN_VIS_W_STORE) { k = VKN_VIS_W_STORE; w->fs = vkn_vis_v_module_kind(set_index, k); }
     w->dsl = vkn_vis_v_dsl(); w->set = vkn_vis_v_set(); w->dyn = c->sdyn; w->variant = (uint8_t)(1 + k); w->stamp = c->stamp;   // [3.6б] (the stamp too)
+    w->pc = g_wpc != 0; if (g_wpc == 1) w->dyn = 0;   // [5.13 30.11] the stamp in push constants; at =1 one set for every bracket
     if (!w->fs || !w->dsl || !w->set) return 0;
     c->wask = 1; CNT(C_W_YES); CNT(C_W_KIND0 + k);
     return 1;
@@ -784,6 +796,7 @@ void etr_vkn_vis_install(const void *main_base, uint64_t main_size) {
     g_ab = env_int("DM_VK_NATIVE_VIS_AB", 0) & (((1 << CL_N) - 1) & ~1);
     g_env_fold = env_int("DM_VK_NATIVE_VIS_FOLD", 1); if (g_env_fold < 0 || g_env_fold > 2) { LOG(RED "[vkn] DM_VK_NATIVE_VIS_FOLD=%d: not 0 / 1 / 2, 1 is used", g_env_fold); g_env_fold = 1; }   // [2.2 27.11]
     g_vis_split = env_int("DM_VK_NATIVE_VIS_SPLIT", 1) != 0;   // [fast40]
+    g_env_wpc = env_int("DM_VK_NATIVE_VIS_WPC", 1); if (g_env_wpc < 0 || g_env_wpc > 2) { LOG(RED "[vkn] DM_VK_NATIVE_VIS_WPC=%d: not 0 / 1 / 2, 1 is used", g_env_wpc); g_env_wpc = 1; }   // [5.13 30.11]
     int bad = 0, n = 0;
     if (g_mode == VKN_NATIVE) {
         for (unsigned i = 0; i < sizeof k_nat / sizeof *k_nat; i++) { bad |= etr_vkn_native(k_nat[i].name, k_nat[i].fn) != 0; n++; }
@@ -867,6 +880,12 @@ void etr_vkn_vis_census(void) {
             "given %llu, done %llu, draws without it %llu%s",
             have && m.violations ? RED : "", V(C_V_LIST), V(C_V_KNOWN), V(C_V_UNKNOWN), V(C_V_FULL), (unsigned long long)s.folds, (unsigned long long)s.fold_entries, V(C_W_ASK),
             V(C_W_YES), V(C_W_DONE), V(C_W_NO), "");
+        if (g_wpc == 2) {   // [5.13 30.11] (=1: the decision's line; the binds kept are in the draws' census)
+            uint32_t bad = 0, bp = 0, br = 0; const int hv = !vkn_vis_v_pc_check(&bad, &bp, &br);
+            if (!hv) LOG(RED "[vkn] vis \"в\" writer stamp verify [5.13]: the flag buffer is not readable");
+            else LOG("%s[vkn] vis \"в\" writer stamp verify [5.13]: fragments whose pushed stamp differs from the ring's %u (last pair pushed %u / ring %u)%s",
+                     bad ? RED : "", bad, bp, br, bad ? "" : " - the push carries what the old path bound");
+        }
         LOG("[vkn] vis \"в\" writer [3.5]: kind %d (DM_VK_NATIVE_VIS_W), given by kind store / check / one %llu / %llu / %llu; small draws without it %llu (DM_VK_NATIVE_VIS_WMIN=%d); "
             "A/B (DM_VK_NATIVE_VIS_AB=%#x, %d classes): \"б\" brackets listed visible %llu, conditions not applied %llu",
             g_wkind, V(C_W_KIND0), V(C_W_KIND1), V(C_W_KIND2), V(C_W_SMALL), g_wmin, g_ab, g_ab_n, V(C_AB_B), V(C_COND_AB));

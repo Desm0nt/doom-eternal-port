@@ -111,7 +111,17 @@ VkShaderModule vkn_vis_v_module(uint32_t set_index);
 // (vkn_vis_flag_one.frag, SPIR-V 1.3: needs caps.frag_ballot). All three set the flag iff a sample of the bracket passed the early tests.
 enum { VKN_VIS_W_STORE = 0, VKN_VIS_W_CHECK = 1, VKN_VIS_W_ONE = 2, VKN_VIS_W_KINDS = 3 };
 int vkn_vis_v_kind_ok(int kind);                                     // 1 = this kind can be made on the device
-VkShaderModule vkn_vis_v_module_kind(uint32_t set_index, int kind);  // cached per (set, kind); VK_NULL_HANDLE = not available
+VkShaderModule vkn_vis_v_module_kind(uint32_t set_index, int kind);  // cached per (set, kind, stamp mode); VK_NULL_HANDLE = not available
+// [5.13 30.11] Where the writer takes its bracket's stamp (roadmap 5.13, DM_VK_NATIVE_VIS_WPC; set before the first writer module is made):
+// 0 the stamp ring entry (binding 1 at the bracket's dynamic offset: the set is bound again for every bracket); 1 PUSH CONSTANTS bytes
+// 16..19 of the draw's layout (its VS | FS range 0..31; a writer program has no fragment stage, so the FS half is free) - the set (the
+// same layout) is bound with dynamic offset 0 and may stay bound across brackets (vkn_vis_flag_pc.frag); 2 verify: pushed AND bound per
+// bracket; the flag is written with the pushed stamp, a fragment whose pushed stamp differs from the ring's is counted into the words
+// after the ring (vkn_vis_v_pc_check: mismatched fragments, the last pair pushed / ring). The same flag for the same draws at 1 and 0.
+enum { VKN_VIS_FLAG_EXTRA = 16 };   // words of the flag buffer after the ring ([0] mismatches, [1] / [2] the last pushed / ring stamps)
+void vkn_vis_v_pc_config(int mode);
+int vkn_vis_v_pc_mode(void);
+int vkn_vis_v_pc_check(uint32_t *bad, uint32_t *push, uint32_t *ring);   // 0 = read (host-visible; the GPU's writes once a fence passed)
 // The bracket of a slot ended: list it for the fold of this recording. known = every draw of the bracket had the writer. q >= 0: the
 // occlusion query of the same draws (DM_VK_NATIVE_VIS=2: copied next to the entry and compared). 0 = listed, -1 = list full (the slot
 // keeps its predicate; counted).

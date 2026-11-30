@@ -17,6 +17,7 @@
 #include "vkn_vis_flag_frag.inc"
 #include "vkn_vis_flag_chk_frag.inc"   // [3.5 26.11] writer kinds CHECK / ONE
 #include "vkn_vis_flag_one_frag.inc"
+#include "vkn_vis_flag_pc_frag.inc"     // [5.13 30.11] the writers with the stamp in push constants (DM_VK_NATIVE_VIS_WPC)
 #include "vkn_vis_cnt_comp.inc"       // [2.2 27.11] the counter apply (and its bufferDeviceAddress twin)
 #include "vkn_vis_cnt_bda_comp.inc"
 #pragma weak vkGetPhysicalDeviceProperties2   // [3.5 26.11] (Vulkan 1.1; a host test's mock may lack it)
@@ -36,7 +37,8 @@ static struct {
     VkPipeline ts_pipe, fold_pipe; VkDescriptorSet ts_set, fold_set, w_set; VkShaderModule ts_mod, fold_mod;
     vbuf raw, out, list, cnt, flag, pred, stats, stamp;
     int v_tried, v_ok, compare; _Atomic uint32_t stamp_next;
-    struct { uint32_t set; int kind; VkShaderModule m; } wmod[WRITER_MODS]; uint32_t nwmod;
+    struct { uint32_t set; int kind, pc; VkShaderModule m; } wmod[WRITER_MODS]; uint32_t nwmod;
+    int wpc;   // [5.13 30.11] the writer's stamp: 0 the ring entry (binding 1, dynamic offset), 1 push constants, 2 push + checked against the ring
     // [2.2 27.11] the counter: mode / bda as configured, the apply pipeline (one set per region), the GPU counters
     int c_mode, c_bda, c_tried, c_ok; VkDescriptorPool c_dp; VkDescriptorSetLayout c_dsl; VkPipelineLayout c_pl; VkPipeline c_pipe; VkShaderModule c_mod;
     vbuf cst; PFN_vkGetBufferDeviceAddress c_gbda;
@@ -180,7 +182,7 @@ static int v_ready_locked(void) {
     g.w_dsl = mkdsl(2, tw, VK_SHADER_STAGE_FRAGMENT_BIT);
     const VkBufferUsageFlags sb = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (!g.fold_pipe || !g.w_dsl || mkbuf(&g.list, (uint64_t)NREG * REG_LIST * 16, sb) || mkbuf(&g.cnt, (uint64_t)NREG * REG_LIST * 4, sb) ||
-        mkbuf(&g.flag, (uint64_t)VKN_VIS_RING * 4, sb) || mkbuf(&g.pred, (uint64_t)VKN_VIS_SLOTS * 4, sb | (g.caps.cond ? VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT : 0)) ||   /* [2.2] (no such usage without the extension) */
+        mkbuf(&g.flag, (uint64_t)(VKN_VIS_RING + VKN_VIS_FLAG_EXTRA) * 4, sb) || mkbuf(&g.pred, (uint64_t)VKN_VIS_SLOTS * 4, sb | (g.caps.cond ? VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT : 0)) ||   /* [2.2] (no such usage without the extension) */
         mkbuf(&g.stats, 64, sb) || mkbuf(&g.stamp, (uint64_t)VKN_VIS_RING * g.caps.ubo_align, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) ||
         !(g.fold_set = mkset(g.fold_dsl)) || !(g.w_set = mkset(g.w_dsl))) {
         vkn_logf(RED "vis: scheme \"в\" objects could not be made: \"в\" is off"); return 0;
@@ -214,24 +216,38 @@ uint32_t vkn_vis_v_stamp(uint32_t *ubo_dyn) {
     return s;
 }
 int vkn_vis_v_kind_ok(int kind) { return g.v_ok && kind >= 0 && kind < VKN_VIS_W_KINDS && (kind != VKN_VIS_W_ONE || g.caps.frag_ballot); }
+// [5.13 30.11] (before any writer module is made: the modules are cached per mode too)
+void vkn_vis_v_pc_config(int mode) { pthread_mutex_lock(&g.mu); g.wpc = mode >= 0 && mode <= 2 ? mode : 0; pthread_mutex_unlock(&g.mu); }
+int vkn_vis_v_pc_mode(void) { return g.wpc; }
+int vkn_vis_v_pc_check(uint32_t *bad, uint32_t *push, uint32_t *ring) {
+    if (!g.v_ok || !g.flag.cpu) return -1;
+    const volatile uint32_t *f = (const volatile uint32_t *)g.flag.cpu + VKN_VIS_RING;
+    if (bad) *bad = f[0];
+    if (push) *push = f[1];
+    if (ring) *ring = f[2];
+    return 0;
+}
 VkShaderModule vkn_vis_v_module_kind(uint32_t set_index, int kind) {
     if (!vkn_vis_v_kind_ok(kind)) return VK_NULL_HANDLE;
-    static const struct { const uint32_t *w; uint32_t n; } k_src[VKN_VIS_W_KINDS] = {
-        {k_vis_flag_spv, sizeof k_vis_flag_spv / 4}, {k_vis_flag_chk_spv, sizeof k_vis_flag_chk_spv / 4}, {k_vis_flag_one_spv, sizeof k_vis_flag_one_spv / 4}};
+    static const struct { const uint32_t *w; uint32_t n; } k_src[3][VKN_VIS_W_KINDS] = {
+        {{k_vis_flag_spv, sizeof k_vis_flag_spv / 4}, {k_vis_flag_chk_spv, sizeof k_vis_flag_chk_spv / 4}, {k_vis_flag_one_spv, sizeof k_vis_flag_one_spv / 4}},
+        {{k_vis_flag_pc0_spv, sizeof k_vis_flag_pc0_spv / 4}, {k_vis_flag_pc1_spv, sizeof k_vis_flag_pc1_spv / 4}, {k_vis_flag_pc2_spv, sizeof k_vis_flag_pc2_spv / 4}},
+        {{k_vis_flag_pcv0_spv, sizeof k_vis_flag_pcv0_spv / 4}, {k_vis_flag_pcv1_spv, sizeof k_vis_flag_pcv1_spv / 4}, {k_vis_flag_pcv2_spv, sizeof k_vis_flag_pcv2_spv / 4}}};
     enum { NWMAX = 512 };
     pthread_mutex_lock(&g.mu);
     VkShaderModule m = VK_NULL_HANDLE;
-    for (uint32_t i = 0; i < g.nwmod; i++) if (g.wmod[i].set == set_index && g.wmod[i].kind == kind) m = g.wmod[i].m;
-    if (!m && g.nwmod < WRITER_MODS && k_src[kind].n <= NWMAX) {
-        const uint32_t nw = k_src[kind].n;
-        uint32_t w[NWMAX]; memcpy(w, k_src[kind].w, nw * 4);
+    const int pc = g.wpc;
+    for (uint32_t i = 0; i < g.nwmod; i++) if (g.wmod[i].set == set_index && g.wmod[i].kind == kind && g.wmod[i].pc == pc) m = g.wmod[i].m;
+    if (!m && g.nwmod < WRITER_MODS && k_src[pc][kind].n <= NWMAX) {
+        const uint32_t nw = k_src[pc][kind].n;
+        uint32_t w[NWMAX]; memcpy(w, k_src[pc][kind].w, nw * 4);
         for (uint32_t i = 5; i + 3 < nw;) {   // OpDecorate %v DescriptorSet n  ->  n = set_index
             const uint32_t op = w[i] & 0xffff, wc = w[i] >> 16; if (!wc) break;
             if (op == 71 && wc == 4 && w[i + 2] == 34) w[i + 3] = set_index;
             i += wc;
         }
         m = mkmod(w, nw);
-        if (m) { g.wmod[g.nwmod].set = set_index; g.wmod[g.nwmod].kind = kind; g.wmod[g.nwmod].m = m; g.nwmod++; }
+        if (m) { g.wmod[g.nwmod].set = set_index; g.wmod[g.nwmod].kind = kind; g.wmod[g.nwmod].pc = pc; g.wmod[g.nwmod].m = m; g.nwmod++; }
     }
     pthread_mutex_unlock(&g.mu);
     return m;

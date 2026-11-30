@@ -606,7 +606,7 @@ for v in plain asan tsan; do
     grep -i warning $B/build_${t}_$v.txt | head -10
     ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>$B/err_${t}_$v.txt; r=$?
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"
-    [ $v = plain ] && grep -E "^(image|verify|parrec|threads)" $B/out_${t}_plain.txt
+    [ $v = plain ] && grep -E "^(image|verify|parrec|threads|preorder)" $B/out_${t}_plain.txt
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt $B/err_${t}_$v.txt | head -30; }
 done
 # [2.4 28.11] etr_vkn_loop_shade_test.c: our own shading surface loops (hle_etr_vkn_loop_shade.c) against the game's own code: the fixtures of
