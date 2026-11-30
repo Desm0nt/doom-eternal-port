@@ -272,7 +272,7 @@ static inline int vkn_policy_rewrite_fault(int real_cls, uint32_t vendor, const 
 enum { VKN_RB_VIS, VKN_RB_VIS_CPUQ, VKN_RB_PLAN, VKN_RB_TRICULL, VKN_RB_WIDEBALLOT, VKN_RB_SH, VKN_RB_WARP32_LIST, VKN_RB_POOL_EXPORT,
        VKN_RB_NONVN_KIND, VKN_RB_WARM_JOBS, VKN_RB_PC16, VKN_RB_DRAWFAST, VKN_RB_GPU_FLOOR, VKN_RB_SHCACHE, VKN_RB_SHADOWAREA,
        VKN_RB_NOOUT_MASK, VKN_RB_PIPE_SERIAL, VKN_RB_CLEAR_REBIND, VKN_RB_DEPTH_BIAS_X2,
-       VKN_RB_MEDIUMP, VKN_RB_N };   // [4.8 29.11] RelaxedPrecision on the colour math (hle_etr_vkn_mp_spv.cpp)   // [4.3 27.11] the DOS2 driver corrections (hle_etr_vkn_drv.c)
+       VKN_RB_MEDIUMP, VKN_RB_VSLITE, VKN_RB_N };   // [5.4б 30.11] light vertex modules (hle_etr_vkn_vslite.c)   // [4.8 29.11] RelaxedPrecision on the colour math (hle_etr_vkn_mp_spv.cpp)   // [4.3 27.11] the DOS2 driver corrections (hle_etr_vkn_drv.c)
 typedef struct vkn_rb_row { const char *name; int8_t def[VKN_CLS_N]; const char *why; } vkn_rb_row;
 static inline const vkn_rb_row *vkn_policy_rb_row(int id) {
     static const vkn_rb_row t[VKN_RB_N] = {
@@ -300,6 +300,8 @@ static inline const vkn_rb_row *vkn_policy_rb_row(int id) {
         // [4.8 29.11] 1 = the colour-only math of the fragment modules the host interpreter judged invisible in 16 bits (allow list); xclipse
         // off (ANGLE keeps RelaxedPrecision off on Samsung), an unknown driver off (an emulator / translation layer: no gain to price)
         {"DM_VK_NATIVE_MEDIUMP", {0, 1, 1, 1, 1, 0}, "fp16 colour math (4.8): modules of the host interpreter's allow list; off on xclipse (ANGLE) and an unknown driver"},
+        // [5.4б 30.11] exact: the outputs no later stage reads leave the vertex module, gl_Position's slice untouched (Invariant)
+        {"DM_VK_NATIVE_VSLITE", {1, 1, 1, 1, 1, 1}, "exact (5.4б): vertex outputs the next stage does not read go (the pre-pass: every one but the built-ins); Turnip links a fragment stage itself, a lone VS it does not"},
     };
     return id >= 0 && id < VKN_RB_N ? &t[id] : NULL;
 }

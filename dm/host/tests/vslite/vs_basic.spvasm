@@ -1,0 +1,78 @@
+; [5.4b 30.11] etr_vkn_vslite_test fixture: the pre-pass shape - gl_PerVertex (Position Invariant, PointSize), two Location outputs the
+; dropped culling stage read (location 0: VertexIndex + screen x, location 1: a vector); etr_vkn_vslite_test.sh makes the variants with sed.
+               OpCapability Shader
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %in0 %vid %out0 %out1 %pv
+               OpDecorate %in0 Location 0
+               OpDecorate %vid BuiltIn VertexIndex
+               OpDecorate %out0 Location 0
+               OpDecorate %out1 Location 1
+               OpMemberDecorate %PV 0 Invariant
+               OpMemberDecorate %PV 0 BuiltIn Position
+               OpMemberDecorate %PV 1 BuiltIn PointSize
+               OpDecorate %PV Block
+               OpDecorate %ubo DescriptorSet 0
+               OpDecorate %ubo Binding 0
+               OpDecorate %UB Block
+               OpMemberDecorate %UB 0 Offset 0
+               OpDecorate %arr ArrayStride 16
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+        %int = OpTypeInt 32 1
+       %uint = OpTypeInt 32 0
+    %v4float = OpTypeVector %float 4
+     %uint_8 = OpConstant %uint 8
+        %arr = OpTypeArray %v4float %uint_8
+         %UB = OpTypeStruct %arr
+     %ptr_UB = OpTypePointer Uniform %UB
+        %ubo = OpVariable %ptr_UB Uniform
+   %ptr_U_v4 = OpTypePointer Uniform %v4float
+         %PV = OpTypeStruct %v4float %float
+     %ptr_PV = OpTypePointer Output %PV
+         %pv = OpVariable %ptr_PV Output
+   %ptr_I_v4 = OpTypePointer Input %v4float
+        %in0 = OpVariable %ptr_I_v4 Input
+  %ptr_I_int = OpTypePointer Input %int
+        %vid = OpVariable %ptr_I_int Input
+   %ptr_O_v4 = OpTypePointer Output %v4float
+       %out0 = OpVariable %ptr_O_v4 Output
+       %out1 = OpVariable %ptr_O_v4 Output
+    %ptr_O_f = OpTypePointer Output %float
+%ptr_F_float = OpTypePointer Function %float
+      %int_0 = OpConstant %int 0
+      %int_1 = OpConstant %int 1
+    %float_1 = OpConstant %float 1
+  %float_0_5 = OpConstant %float 0.5
+       %main = OpFunction %void None %fn
+          %e = OpLabel
+        %reg = OpVariable %ptr_F_float Function
+          %a = OpLoad %v4float %in0
+        %c0p = OpAccessChain %ptr_U_v4 %ubo %int_0 %int_0
+         %c0 = OpLoad %v4float %c0p
+        %c1p = OpAccessChain %ptr_U_v4 %ubo %int_0 %int_1
+         %c1 = OpLoad %v4float %c1p
+          %m = OpFMul %v4float %a %c0
+          %p = OpFAdd %v4float %m %c1
+         %pp = OpAccessChain %ptr_O_v4 %pv %int_0
+               OpStore %pp %p
+         %ps = OpAccessChain %ptr_O_f %pv %int_1
+               OpStore %ps %float_1
+          %v = OpLoad %int %vid
+         %vf = OpConvertSToF %float %v
+        %o0x = OpAccessChain %ptr_O_f %out0 %int_0
+               OpStore %o0x %vf
+         %px = OpCompositeExtract %float %p 0
+         %pw = OpCompositeExtract %float %p 3
+        %inv = OpFDiv %float %float_1 %pw
+         %sx = OpFMul %float %px %inv
+        %sx2 = OpExtInst %float %1 Fma %sx %float_0_5 %float_0_5
+               OpStore %reg %sx2
+        %sx3 = OpLoad %float %reg
+        %o0y = OpAccessChain %ptr_O_f %out0 %int_1
+               OpStore %o0y %sx3
+        %o1v = OpVectorTimesScalar %v4float %a %float_0_5
+               OpStore %out1 %o1v
+               OpReturn
+               OpFunctionEnd

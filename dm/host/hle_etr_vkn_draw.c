@@ -129,6 +129,15 @@
 #include "hle_etr_vkn_post.h"    // [4.3 28.11] the reduction chains as compute (weak: a link without it draws every pass)
 #include "hle_etr_vkn_merge.h"   // [3.6б 27.11] runs merged into indirect multi-draws (weak: a link without it never holds a draw)
 #include "hle_etr_vkn_vb1.h"     // [1.4 27.11] a vertex stream bound once per buffer, vertexOffset for the draw
+#include "hle_etr_vkn_vslite.h"  // [5.4б 30.11] light vertex modules (weak: a link without it keeps every module whole)
+#pragma weak etr_vkn_vslite_mode
+#pragma weak etr_vkn_vslite_rewrite
+#pragma weak etr_vkn_vslite_fs_inputs
+#pragma weak etr_vkn_vslite_same_position
+#pragma weak etr_vkn_vslite_note_prog
+#pragma weak etr_vkn_vslite_note_draw
+#pragma weak etr_vkn_vslite_note_reuse
+#pragma weak etr_vkn_vslite_census
 #pragma weak etr_vkn_shc_mode
 #pragma weak etr_vkn_shc_atlas
 #pragma weak etr_vkn_shc_hold
@@ -414,6 +423,7 @@ typedef struct gprog {
     uint32_t fs_outs;                                                // [5.3 30.11] the fragment module's colour output locations (etr_vkn_fsout_mask)
     uint8_t vb_vid, vb_out;                                          // [1.4 27.11] a later stage can see its VertexIndex / BaseVertex (or unknown): never folded;
                                                                      //  vb_out: the VS puts it into outputs only (the culling GS back: not folded)
+    uint8_t vsl;                                                     // [5.4б 30.11] mod[0] is the light vertex module: 1 no fragment stage, 2 with one
 } gprog;
 enum { PM_BITS = 14, PM_N = 1 << PM_BITS, Q_N = 4096 };
 static _Atomic uintptr_t g_pm_k[PM_N]; static gprog *_Atomic g_pm_v[PM_N];
@@ -837,6 +847,29 @@ static int gbuild(gprog *g) {
         }
         if (!rc) atomic_fetch_add_explicit(g->vb_vid ? &c_vb1_pvid : vi == ETR_VB1_VI_OUT ? &c_vb1_pout : &c_vb1_pok, 1, RLX);
     }
+    // [5.4б 30.11] DM_VK_NATIVE_VSLITE (hle_etr_vkn_vslite.h): the vertex module without the outputs no later stage reads - every one but the
+    // built-ins when the pipelines have no fragment stage (the pre-pass; the "в" writer's fragment stage reads none), else those the fragment
+    // stage's inputs do not cover. Not with a tessellation / geometry stage, nor when DM_VK_NATIVE_TRICULL=2 brings the dropped one back
+    // (it reads them). mod[0] becomes the light module; the merged VS (3.6б) and the compute form (4.3) keep the words they had.
+    g->vsl = 0;
+    if (!rc && words[0] && g->mod[0] && !g->mod[1] && !g->mod[2] && !g->mod[3] && !(g->gs_mod && etr_vkn_tricull_mode() != 1) &&
+        etr_vkn_vslite_mode && etr_vkn_vslite_mode() && etr_vkn_vslite_rewrite) {
+        uint64_t keep = 0;
+        if (g->mod[4] && (!words[4] || !etr_vkn_vslite_fs_inputs || etr_vkn_vslite_fs_inputs(words[4], nw[4], &keep))) {
+            if (!t_regen && etr_vkn_vslite_note_prog) etr_vkn_vslite_note_prog(1, ETR_VSL_E_FSIN, NULL, -1);
+        } else {
+            uint32_t *lw = NULL; size_t ln = 0; etr_vkn_vslite_res vr;
+            int vrc = etr_vkn_vslite_rewrite(words[0], nw[0], keep, &lw, &ln, &vr), same = -1;
+            if (vrc == ETR_VSL_DONE && etr_vkn_vslite_mode() == 2 && etr_vkn_vslite_same_position) same = etr_vkn_vslite_same_position(words[0], nw[0], lw, ln);
+            if (vrc == ETR_VSL_DONE && same != 0) {
+                const VkShaderModule lm = vkn_module_create(lw, ln);
+                if (lm) { vkn_module_destroy(g->mod[0]); g->mod[0] = lm; g->spv_words += (uint32_t)ln; g->spv_words -= (uint32_t)nw[0]; g->vsl = g->mod[4] ? 2 : 1; }
+                else vrc = ETR_VSL_E_BAD;   // (the full module stays)
+            }
+            free(lw);
+            if (!t_regen && etr_vkn_vslite_note_prog) etr_vkn_vslite_note_prog(g->mod[4] != VK_NULL_HANDLE, vrc, &vr, same);
+        }
+    }
     uint32_t *pw[2] = {NULL, NULL}; size_t pn[2] = {nw[4], nw[0]};   // [4.3 28.11] the final FS / VS words of a program hle_etr_vkn_post.c wants by its fragment key
     if (!rc && words[0] && words[4] && etr_vkn_post_key_wanted && etr_vkn_post_key_wanted(g->skey[4])) {
         pw[0] = malloc(nw[4] * 4); pw[1] = malloc(nw[0] * 4);
@@ -915,6 +948,7 @@ static void greset(gprog *g) {
     memset(&g->mrg, 0, sizeof g->mrg);
     for (int st = 0; st < 5; st++) { if (g->c1[st].cpu) vkn_block_free(&g->c1[st]); memset(&g->c1[st], 0, sizeof g->c1[st]); if (g->mod[st]) { vkn_module_destroy(g->mod[st]); g->mod[st] = VK_NULL_HANDLE; } }
     if (g->gs_mod) { vkn_module_destroy(g->gs_mod); g->gs_mod = VK_NULL_HANDLE; }   // [3.15]
+    g->vsl = 0;   // [5.4б]
     g->nb = 0; g->heaps = g->ndyn = g->stages = g->pool3d = g->fitted = 0; g->vs_inputs = 0; g->applied = 0; g->why = 0; g->bad_source = 0; g->bad_key = 0;
     g->pc_st = g->pc_left = g->pc_would = g->ring16 = 0; memset(g->pc_why, 0, sizeof g->pc_why); g->pc_moved = g->pc_sel = 0;   // [3.7]
     memset(g->dyn, 0, sizeof g->dyn); memset(g->skey, 0, sizeof g->skey);
@@ -2547,6 +2581,11 @@ static void mp_read(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int i, u
             if (c->vb[s].size && b > c->vb[s].size) b = c->vb[s].size;
             vbytes += b;
         }
+        // [5.4б 30.11] the index reuse of the pre-pass / shading draws (distinct vertices, FIFO cache misses, the position stream's stride)
+        if (etr_vkn_vslite_note_reuse && etr_vkn_vslite_mode && etr_vkn_vslite_mode()) {
+            const uint32_t st0 = v && v->nattr && v->a[0].fmt && v->a[0].stream < VKN_PSO_STREAMS ? v->s[v->a[0].stream].stride : 0;
+            etr_vkn_vslite_note_reuse(etr_vkn_ceil_pass(i), (const void *)(uintptr_t)ib, (uint32_t)esz, (uint32_t)count, st0, g && g->vsl);
+        }
     }
     vkn_img *ims[64]; uint32_t ni = 0;
     for (uint32_t k = 0; g && st && k < g->nb && ni < 64; k++) {
@@ -2761,6 +2800,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     VkShaderModule gmod[5]; const int gsback = g->gs_mod && etr_vkn_tricull_use_gs(i, etr_vkn_rec_serial(r));
     if (gsback) { memcpy(gmod, g->mod, sizeof gmod); gmod[3] = g->gs_mod; bnd.mod = gmod; bnd.variant = ETR_TC_VARIANT_GS; }
     if (g->gs_mod || g->mod[3]) etr_vkn_tricull_note_draw(g->gs_mod && !gsback, ind ? 0 : (uint32_t)count, ind != 0);
+    if (etr_vkn_vslite_note_draw && etr_vkn_vslite_mode && etr_vkn_vslite_mode()) etr_vkn_vslite_note_draw(etr_vkn_ceil_pass(i), g->vsl != 0, wv, ind ? 0 : (uint32_t)count, ind != 0);   // [5.4б]
     VkShaderModule wmod[5];
     if (wv) { memcpy(wmod, bnd.mod, sizeof wmod); wmod[4] = w.fs; bnd.layout = wpl; bnd.mod = wmod; bnd.variant = (uint8_t)((w.variant ? w.variant : 1) | (gsback ? ETR_TC_VARIANT_GS : 0)); }   // [3.5 26.11] 1 + the writer's kind
     // [5.1 29.11] DM_VK_NATIVE_CEIL (hle_etr_vkn_ceil.h): the ceiling bits of this draw's pipeline (cull both; the constant fragment module in place
@@ -3203,6 +3243,7 @@ void etr_vkn_draw_census(void) {
     etr_vkn_prebig_census();    // [2.6 count 27.11] (DM_VK_NATIVE_PREBIG_COUNT=1 only)
     etr_vkn_ceil_census();      // [5.1 29.11] (DM_VK_NATIVE_CEIL != 0 only)
     etr_vkn_fsout_census();     // [5.3 30.11] (only when some draw was counted)
+    if (etr_vkn_vslite_census) etr_vkn_vslite_census();   // [5.4б 30.11]
     if (!g_on) return;
     kfold();   // [3.14]
     static uint64_t last_d, last_k, last_drop;

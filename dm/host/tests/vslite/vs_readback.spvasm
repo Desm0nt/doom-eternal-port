@@ -1,0 +1,42 @@
+; [5.4b 30.11] etr_vkn_vslite_test fixture: an output read back on the way to gl_Position (and a helper function writing the other one)
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %in0 %out0 %out1 %pos
+               OpDecorate %in0 Location 0
+               OpDecorate %out0 Location 2
+               OpDecorate %out1 Location 3
+               OpDecorate %out1 Component 0
+               OpDecorate %pos BuiltIn Position
+               OpDecorate %pos Invariant
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+    %v4float = OpTypeVector %float 4
+   %ptr_I_v4 = OpTypePointer Input %v4float
+        %in0 = OpVariable %ptr_I_v4 Input
+   %ptr_O_v4 = OpTypePointer Output %v4float
+       %out0 = OpVariable %ptr_O_v4 Output
+        %pos = OpVariable %ptr_O_v4 Output
+    %ptr_O_f = OpTypePointer Output %float
+       %out1 = OpVariable %ptr_O_f Output
+    %float_2 = OpConstant %float 2
+    %float_3 = OpConstant %float 3
+     %helper = OpFunction %void None %fn
+         %he = OpLabel
+         %ha = OpLoad %v4float %in0
+         %hx = OpCompositeExtract %float %ha 1
+         %hy = OpFMul %float %hx %float_3
+               OpStore %out1 %hy
+               OpReturn
+               OpFunctionEnd
+       %main = OpFunction %void None %fn
+          %e = OpLabel
+          %a = OpLoad %v4float %in0
+          %t = OpVectorTimesScalar %v4float %a %float_2
+               OpStore %out0 %t
+         %rb = OpLoad %v4float %out0
+          %p = OpFAdd %v4float %rb %a
+               OpStore %pos %p
+          %c = OpFunctionCall %void %helper
+               OpReturn
+               OpFunctionEnd
