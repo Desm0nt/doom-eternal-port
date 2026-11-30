@@ -117,6 +117,7 @@ typedef struct etr_vkn_mx {
     VkPipelineLayout cpl;
     uint8_t shno;                       // [mrg3 27.11] sh not made for this draw (the census hashes 64 draws of every 512): no finer "set" reason
     uint8_t fold;                       // [2.2 27.11] the visibility counter carries cw (instanceCount; hle_etr_vkn_vis.h): a program without a condition word may join
+    uint32_t tag;                       // [5.4 30.11] the predictor's tag of the draw's counter record (hle_etr_vkn_pre2.h; 0 = none)
 } etr_vkn_mx;
 enum { ETR_MRG_SC_TEX, ETR_MRG_SC_UBO, ETR_MRG_SC_SSBO, ETR_MRG_SC_OTHER, ETR_MRG_SC_N };
 
@@ -128,6 +129,10 @@ int etr_vkn_merge_held(int ctx);               // draws held in the context's ru
 // first (the draw starts a new run).
 int etr_vkn_merge_take(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr_vkn_mx *x);
 void etr_vkn_merge_flush(int ctx);             // record the held run (hle_etr_vkn_sort.c etr_vkn_sort_flush calls it first)
+// [5.4 30.11] roadmap 5.4 (hle_etr_vkn_pre2.c): n draws held by 5.4, in recording order, recorded as runs of neighbours (the rules of a run as
+// above, any DM_VK_NATIVE_MERGE); verify: the records checked, the draws one by one. st (NULL: none) += what was made.
+typedef struct etr_vkn_series_st { uint64_t runs, run_draws, single, alone, checks, bad, why[24]; } etr_vkn_series_st;   // why: ETR_MRG_R_* that ended a run
+void etr_vkn_merge_series(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *const *p, const etr_vkn_mx *const *x, uint32_t n, int verify, etr_vkn_series_st *st);
 // [3.6б-2] a draw never offered to the merge, by reason (the census: what the runs cannot see)
 // [mrg3 27.11] ETR_MRG_K_LONE: a lone program's draw (below)
 enum { ETR_MRG_K_COND, ETR_MRG_K_VIS, ETR_MRG_K_PROG, ETR_MRG_K_IND, ETR_MRG_K_GS, ETR_MRG_K_SORT, ETR_MRG_K_LONE, ETR_MRG_K_N };
@@ -142,6 +147,8 @@ void etr_vkn_merge_note_skip(int ctx, int why);
 // record attributes); VK_NULL_HANDLE until it exists.
 VkPipeline etr_vkn_merge_pipeline(const vkn_pso_key *base, const vkn_pso_src *src);
 uint32_t etr_vkn_merge_max_locs(void);         // the flat locations the device has (min of VS outputs / FS inputs, in vec4s; <= 32)
+int etr_vkn_merge_dev_ok(void);                // [5.4 30.11] the device has multiDrawIndirect + drawIndirectFirstInstance (5.4's series need it at any MERGE)
+void etr_vkn_merge_test_dev(int ok, uint32_t locs);   // host tests: the device check's verdict and the flat locations
 void etr_vkn_merge_note_prog(int why);         // a ready program's ETR_MRG_P_* (the census)
 int etr_vkn_merge_tex_on(void);                // [3.6б-2] DM_VK_NATIVE_MERGE_TEX (1): bindless textures in the record
 int etr_vkn_merge_cond_on(void);               // [3.6б-2] DM_VK_NATIVE_MERGE_COND (1): the "в" condition in the record

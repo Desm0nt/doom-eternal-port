@@ -1,0 +1,31 @@
+; [5.4b 30.11] etr_vkn_vslite_test fixture: an output block with member locations (not handled: refused, the module stays whole)
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %in0 %ob %pos
+               OpDecorate %in0 Location 0
+               OpDecorate %OB Block
+               OpMemberDecorate %OB 0 Location 0
+               OpMemberDecorate %OB 1 Location 1
+               OpDecorate %pos BuiltIn Position
+               OpDecorate %pos Invariant
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+        %int = OpTypeInt 32 1
+    %v4float = OpTypeVector %float 4
+         %OB = OpTypeStruct %v4float %v4float
+     %ptr_OB = OpTypePointer Output %OB
+         %ob = OpVariable %ptr_OB Output
+   %ptr_I_v4 = OpTypePointer Input %v4float
+        %in0 = OpVariable %ptr_I_v4 Input
+   %ptr_O_v4 = OpTypePointer Output %v4float
+        %pos = OpVariable %ptr_O_v4 Output
+      %int_0 = OpConstant %int 0
+       %main = OpFunction %void None %fn
+          %e = OpLabel
+          %a = OpLoad %v4float %in0
+               OpStore %pos %a
+         %o0 = OpAccessChain %ptr_O_v4 %ob %int_0
+               OpStore %o0 %a
+               OpReturn
+               OpFunctionEnd

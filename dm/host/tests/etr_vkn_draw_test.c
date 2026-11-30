@@ -39,6 +39,7 @@
 #endif
 #include "../hle_etr_vkn_merge.h"   // [3.6б]
 #include "../hle_etr_vkn_vb1.h"    // [1.4 27.11]
+#include "../hle_etr_vkn_pre2.h"   // [5.4 30.11]
 #include <math.h>
 #include "../../gfx/vkn/tests/vkn_mock_vk.h"
 #include <sys/stat.h>
@@ -1065,6 +1066,100 @@ static void run_merge(void) {
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
     fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
 }
+// ---- [5.4 30.11] DM_VK_NATIVE_PRE2 on the draw path (hle_etr_vkn_pre2.c): the pre-pass brackets slots 0..7, the shading (context 7) draws
+// 8 surfaces of the merged program M (EQUAL depth, no depth write: word 0x6040), each under its slot's "в" condition, its own slot-0 block,
+// stream offset, index offset and 16 bytes. The test plays the GPU: pred (this frame's visibility) and the apply on the counter's region
+// (vkn_vis_c_model) after the submit; the next begin of the slot feeds the verdicts back. PRE2=1: once the predictor has seen the hidden
+// ones twice, they are ONE indirect multi-draw from the region; every surface has exactly one command every frame; a surface that comes
+// out (slot 3 from frame 8) is drawn that very frame and the next (still held, its command keeps instanceCount 1), alone from the one
+// after (its first visible verdict is back). PRE2=0: 8 commands.
+static int g_p2_pred[8];
+static void frame_pre2(int slot) {
+    for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][slot], UINT64_MAX); begin(cbuf(c, slot)); }
+    void *c7 = cbuf(7, slot), *c5 = cbuf(5, slot);
+    g_cb7 = etr_vkn_rec_cb(etr_vkn_rec_cur(c7)); g_cb5 = etr_vkn_rec_cb(etr_vkn_rec_cur(c5));
+    const NVNbufferRange v0 = {A(0x2000), 64 * 16};
+    engine_cache(5, NULL, &g_tex[CTX_N], 0x4000); setrt(c5, NULL, &g_tex[CTX_N]);
+    bind_prog(c5, g_prog[1]);
+    const NVNbufferRange b1 = {A(0x1500), 256}; bind_ubos(c5, NVN_SHADER_STAGE_VERTEX, 1, 1, &b1);
+    bind_vbs(c5, 0, 1, &v0);
+    for (int s = 0; s < 8; s++) { reset_c(c5); draw_el(c5, NVN_INDEX_TYPE_UNSIGNED_INT, 3, A(0x3000)); report_c(c5, A(SURF) + 32 * s); }
+    engine_cache(7, &g_tex[7], &g_tex[CTX_N], 0x6040); setrt(c7, &g_tex[7], &g_tex[CTX_N]); set4(i_vp, c7, 0, 0, 64, 32);
+    bind_prog(c7, g_progM);
+    bind_ubo(c7, NVN_SHADER_STAGE_VERTEX, 8, A(PC_BUF), PC_SZ);
+    for (int k = 0; k < 8; k++) {
+        const NVNbufferRange r0 = {A(0x1100 + 256 * (uint64_t)k), 256}, vk = {A(0x2000 + 16 * (uint64_t)k), 64 * 16};
+        bind_ubos(c7, NVN_SHADER_STAGE_VERTEX, 0, 1, &r0); bind_vbs(c7, 0, 1, &vk);
+        update_ubo(c7, A(PC_BUF), PC_SZ, 0, 16, k_pd[k % 4]);
+        cond_c(c7, A(SURF) + 32 * k);
+        draw_el(c7, NVN_INDEX_TYPE_UNSIGNED_SHORT, 3 + k % 2, A(0x3000) + 2 * (uint64_t)k);
+    }
+    enable_c(c7, 1);
+    for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, slot))); qfence(&g_slot_sync[c][slot]); }
+    qfence(&g_frame_sync[slot]); flush();
+    swait(&g_frame_sync[slot], UINT64_MAX);
+}
+// the indirect draws of cb since g_since: drawCount of each (into n[]), the region offset of its first command
+static int ind_draws(VkCommandBuffer cb, uint32_t *n, uint64_t *off, int cap) {
+    int k = 0;
+    pthread_mutex_lock(&mk_mu);
+    for (uint64_t q = g_since; q < mk_seq; q++) { const mk_ev *e = mk_ev_at(q); if (e && e->cb == cb && e->op == MK_E_DRAW_IDX && e->a[3] && k < cap) { n[k] = e->u[1]; off[k] = e->off[0]; k++; } }
+    pthread_mutex_unlock(&mk_mu);
+    return k;
+}
+static void run_pre2_case(int mode) {
+    mk_feat_vis = 1; mk_cond_ext = 1; dm_vk_cond_render = 1;
+    setenv("DM_VK_NATIVE_VIS", "3", 1); setenv("DM_VK_NATIVE_SORT", "0", 1); setenv("DM_VK_NATIVE_PC16", "1", 1);
+    setenv("DM_VK_NATIVE_PRE2", mode ? "1" : "0", 1);
+    setup(NULL); bundle_pc16();
+    etr_vkn_merge_test_reset(0, 256); etr_vkn_merge_test_dev(1, 32);   // (MERGE=0; the merged pipelines built at once; the device check as run_merge's)
+    const uint8_t *p[1] = {g_ctrl[7]}; set_shaders(g_progM, 1, p); etr_vkn_draw_drain();
+    for (uint32_t k = 0; k < PC_SZ / 4; k++) ((uint32_t *)(g_mem + PC_BUF))[k] = pat(k);
+    for (int k = 0; k < 16; k++) ((uint16_t *)(g_mem + 0x3000))[k] = (uint16_t)k;
+    *(uint64_t *)(B + 0x76a2978) = A(SURF);
+    int series = 0, out_seen = 0;
+    for (int f = 0; f < 12; f++) {
+        for (int s = 0; s < 8; s++) g_p2_pred[s] = s >= 6 || (s == 3 && f >= 8);
+        g_since = mk_seq; frame_pre2(f & 1);
+        uint32_t *pred = vkn_vis_test_buf("pred");   // (made at the first recording)
+        CHECK(pred != NULL);
+        if (pred) for (int s = 0; s < 8; s++) pred[s] = (uint32_t)g_p2_pred[s];   // (this frame's fold of the pre-pass, as the GPU would leave it)
+        uint32_t cap = 0, *w = vkn_vis_test_cbuf(etr_vkn_vis_test_rec(7), (uint32_t)(f & 1), &cap);
+        uint32_t n[16]; uint64_t off[16]; const int ni = ind_draws(g_cb7, n, off, 16);
+        if (!w || !w[3]) continue;   // (not armed yet: drawn as before)
+        CHECK_EQ(w[3], 8);           // every surface exactly one command
+        uint32_t seen = 0; int multi = 0;
+        for (uint32_t i = 0; i < w[3]; i++) { const uint32_t cw = w[VKN_VIS_C_HDR + 4 * i]; CHECK(cw >= 1 && cw <= 8); if (cw >= 1 && cw <= 8) seen |= 1u << (cw - 1); }
+        CHECK_EQ(seen, 0xff);
+        for (int k = 0; k < ni; k++) if (n[k] >= 2) {
+            multi++; CHECK(mode == 1); CHECK(n[k] == 6 || n[k] == 5);
+            const uint32_t first = (uint32_t)((off[k] / 4 - VKN_VIS_C_HDR - 4ull * cap) / 5);
+            for (uint32_t j = 0; j < n[k]; j++) {
+                const uint32_t *e = w + VKN_VIS_C_HDR + 4ull * (first + j), *c = w + VKN_VIS_C_HDR + 4ull * cap + 5ull * (first + j);
+                const uint32_t s = e[0] - 1;
+                CHECK(s < 6); CHECK_EQ(c[0], 3 + s % 2); CHECK_EQ(c[1], 1); CHECK_EQ(c[4], j); CHECK(e[3] & 1);   // (held: tag bit 0)
+                if (s == 3 && f >= 8) out_seen++;
+            }
+        }
+        series += multi;
+        CHECK_EQ(multi, mode == 1 && f >= 4 ? 1 : 0);   // (frame f sees the verdicts of frames 1..f-2: armed from frame 1, two slots)
+        if (mode == 1 && f >= 10) for (int k = 0; k < ni; k++) if (n[k] >= 2) CHECK_EQ(n[k], 5);   // surface 3 alone again
+        // the GPU: the apply on this frame's pred, then what is drawn = what is visible
+        vkn_vis_cst st; memset(&st, 0, sizeof st);
+        if (pred) vkn_vis_c_model(w, pred, 1, 1, NULL, &st);
+        uint32_t drawn = 0;
+        for (uint32_t i = 0; i < w[3]; i++) if (w[VKN_VIS_C_HDR + 4ull * cap + 5ull * i + 1]) drawn |= 1u << (w[VKN_VIS_C_HDR + 4 * i] - 1);
+        uint32_t vis = 0; for (int s = 0; s < 8; s++) if (g_p2_pred[s]) vis |= 1u << s;
+        CHECK_EQ(drawn, vis);
+    }
+    if (mode == 1) { CHECK_EQ(series, 8); CHECK_EQ(out_seen, 2); CHECK(etr_vkn_pre2_stat("held") >= 30); CHECK_EQ(etr_vkn_pre2_stat("held_visible") >= 1, 1); }
+    else { CHECK_EQ(series, 0); CHECK_EQ(etr_vkn_pre2_stat("held"), 0); }
+    etr_vkn_pre2_census(); etr_vkn_vis_census();
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+static void run_pre2(void) { run_pre2_case(1); }
+static void run_pre2_0(void) { run_pre2_case(0); }
 // ---- [mrg3 27.11] the merge's CPU on frames like the phone's: runs of L draws (a stream half a stride off ends a run: the next group
 // starts at the other residue), L = 1 (every draw alone), 3 (the phone's ~2.4 / 3.7 a run), 200 (one run). ETR_MBENCH=1 runs it alone
 // (no fork: gprof / timing), the test runs it once (MBENCH lines). us a draw of context 5's draws and its end, MERGE=0 against 1.
@@ -1715,6 +1810,8 @@ int main(void) {
     CHECK(strstr(out, "mismatches 0") != NULL);
     CHECK(run(run_merge, "run_merge", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);   // [3.6б 27.11]
     HAS("[vkn] merge/10s [3.6б] (MERGE=1, device ok)"); HAS("programs since start: merged 1");
+    CHECK(run(run_pre2, "run_pre2", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("[vkn] pre2 (5.4): DM_VK_NATIVE_PRE2=1"); HAS("[vkn] pre2/10s [5.4] (PRE2=1");   // [5.4 30.11]
+    CHECK(run(run_pre2_0, "run_pre2_0", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("[vkn] pre2 (5.4): DM_VK_NATIVE_PRE2=0");
     { const char *mb = strstr(out, "MERGEBENCH"); if (mb) { const char *e = strchr(mb, '\n'); printf("%.*s\n", e ? (int)(e - mb) : 200, mb); } }   // [3.6б-2]
     CHECK(run(run_mbench, "run_mbench", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);   // [mrg3 27.11] the bench (MBENCH lines with ETR_TEST_VERBOSE)
     for (const char *m = strstr(out, "MBENCH L="); m; m = strstr(m + 1, "MBENCH L=")) { const char *e = strchr(m, 10); printf("%.*s%c", e ? (int)(e - m) : (int)strlen(m), m, 10); }
