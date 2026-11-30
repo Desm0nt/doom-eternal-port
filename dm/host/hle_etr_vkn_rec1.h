@@ -32,6 +32,25 @@
 //   0            the old path (as before 5.15).
 // Census `[vkn] rec1 [5.15]/10s`: own-loop draws a frame through the record / old path (by reason), window set binds a frame (by cause),
 // record chunks, the CPU of draw_body a draw (1 of 64 timed: record against old path), [=2] checks and mismatches.
+//
+// [5.16 30.11] SERIES in our own loops (docs/NATIVE_ROADMAP_2026-11-27.md row 5.16): with the record path above, neighbouring draws of
+// one merged program differ only by their record and their command. So a record draw does not draw at once: its command (20 bytes) goes
+// into the command area of its record chunk (ETR_R1_CHUNK x 20 bytes right after the records) - or, under a "в" condition the counter
+// carries, into the counter's record as before - and the draws are drawn as ONE vkCmdDrawIndexedIndirect(n, stride 20) when the series
+// ends. A draw joins the open series when nothing at all would be recorded for it before its command: the same recording, the same
+// merged pipeline and dynamic state (etr_vkn_state_would_record), no window set bound again (etr_vkn_rec1_keep == OK), the same record
+// chunk, the heap / writer / predicate sets, streams, index buffer as bound, its visibility entry records nothing (a "в" condition in the
+// record or the counter; a query / conditional block of its own ends the series and draws alone), and its command lies right after the
+// series' last one (the next counter record / the next place of the chunk). Hidden draws stay in their series (instanceCount 0 from the
+// apply of 2.2: the CP skips them). The series ends - is drawn - before ANYTHING else is recorded into the pass: a draw that does not
+// join, an old-path draw, the sort's / the merge's / PRE2's recording (etr_vkn_sort_flush closes it first), a visibility entry that
+// records (hle_etr_vkn_vis.c calls the sort flush), the pass end / a clear (vkn_rpass's flush hook), a new recording (counted LOST: none
+// expected). Exact: every draw keeps its place and reads exactly the state it read as a single draw (the series is only drawn later,
+// with nothing recorded in between); the same records, the same commands.
+// Switch DM_VK_NATIVE_RUNS (read at install with REC1; needs REC1=1): 1 (default) series; 2 verify - every draw recorded at once as a
+// single command decoded from its series place (the ring command / the counter record), the series of =1 shadowed: a draw =1 would have
+// joined must record nothing before its command (its binds counted) - MISMATCHES must be 0, the commands equal; 0 = single draws (5.15).
+// Census `[vkn] runs [5.16]/10s`.
 #ifndef DM_HLE_ETR_VKN_REC1_H
 #define DM_HLE_ETR_VKN_REC1_H
 #include <stdint.h>
@@ -63,6 +82,20 @@ void etr_vkn_rec1_note_bad(int ctx, int field); // =2: the first field that diff
 int etr_vkn_rec1_keep(const etr_vkn_pkt *a, const etr_vkn_mx *ax, const etr_vkn_pkt *b, const etr_vkn_mx *bx);
 // The check of =2: b's record + command (made against anchor a, place j, vertexOffset cmd[3]) decoded back against what b binds; vbase:
 // the offsets its streams are bound at (NULL: not checked). 0 = equal, else the first field that differs (1..).
+// ---- [5.16 30.11] the series (DM_VK_NATIVE_RUNS) ----
+// why a series ended: the merged pipeline / dynamic state, the window set bound again, a new record chunk, other binds (heaps, writer /
+// predicate set, streams, index buffer), not the next command (counter record / ring), a draw with other visibility work, the old path
+// (a draw not through the record), something else recorded into the pass (the sort / PRE2 / a visibility entry / the pass end), full
+enum { ETR_RN_W_PIPE, ETR_RN_W_WIN, ETR_RN_W_CHUNK, ETR_RN_W_BIND, ETR_RN_W_BUF, ETR_RN_W_VIS, ETR_RN_W_OLD, ETR_RN_W_OUT, ETR_RN_W_N };
+enum { ETR_RN_S_DRAWS, ETR_RN_S_CMDS, ETR_RN_S_SERIES, ETR_RN_S_SDRAWS, ETR_RN_S_FOLD, ETR_RN_S_LOST, ETR_RN_S_JOINS, ETR_RN_S_BAD, ETR_RN_S_LONGEST, ETR_RN_S_N };
+int etr_vkn_runs_mode(void);                      // DM_VK_NATIVE_RUNS in effect (0 = off; needs REC1 = 1)
+void etr_vkn_runs_note(int ctx, int k, uint64_t n);   // ETR_RN_S_* (ETR_RN_S_LONGEST: a maximum)
+void etr_vkn_runs_note_end(int ctx, int why);     // ETR_RN_W_*
+void etr_vkn_runs_test_set(int mode);             // host tests: the mode, the counters cleared
+uint64_t etr_vkn_runs_stat(const char *name);     // "draws", "cmds", "series", "sdraws", "fold", "lost", "joins", "bad", "longest", "end:<k>"
+void etr_vkn_runs_census(void);                   // every 10 s (with the rec1 census)
+// hle_etr_vkn_draw.c: draw ctx's open series now (nothing open: one branch); why: ETR_RN_W_*. The sort's flush, its hook and PRE2 call it.
+void etr_vkn_draw_runs_close(int ctx, int why);
 int etr_vkn_rec1_check(const etr_vkn_pkt *a, const etr_vkn_mx *ax, const etr_vkn_pkt *b, const etr_vkn_mx *bx, const uint32_t *rec, const uint32_t cmd[5], uint32_t j,
                        const uint64_t *vbase);
 #endif

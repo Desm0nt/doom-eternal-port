@@ -56,6 +56,7 @@ typedef struct etr_vkn_dynv { VkViewport vp; VkRect2D sc; uint32_t cmp[2], wr[2]
 void etr_vkn_state_dyn_values(int ctx_index, etr_vkn_dynv *out);
 void etr_vkn_state_dyn_emit(VkCommandBuffer cb, const etr_vkn_dynv *v, const etr_vkn_dynv *prev);
 int etr_vkn_state_bind_pipe(int ctx_index, VkCommandBuffer cb, VkPipeline p);
+int etr_vkn_state_would_record(int ctx_index, VkCommandBuffer cb, VkPipeline p);   // [5.16 30.11] 1 = bind_pipe(p) or the flush would record now
 // the first packet of a replay: records only what cb does not hold already (the context's current values that are not dirty); after
 // the replay: what it left in cb (the next flush records only the groups that differ from the context's values)
 void etr_vkn_state_dyn_first(int ctx_index, VkCommandBuffer cb, const etr_vkn_dynv *v);

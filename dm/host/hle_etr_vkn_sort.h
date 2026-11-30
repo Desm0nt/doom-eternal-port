@@ -13,7 +13,8 @@
 //          etr_vkn_vis_draw_plain).
 //   mode 3 adds the draws that are exact except where two draws have exactly the same depth at a sample (the first one drawn wins there):
 //          "в" writer draws (the flag of a surface hidden behind another may differ; a visible surface keeps its flag), and colour draws
-//          with an EQUAL test, no depth write, no blending (shading over the pre-pass depth).
+//          with an EQUAL test, no depth write, no blending (shading over the pre-pass depth) - [5.16 30.11] with a stencil test too when it
+//          writes on depth pass only (stencil-fail and depth-fail ops KEEP, or a compare ALWAYS for the stencil fail): the phone's OPAQUE.
 // Replay (vkn_rpass flush hook / etr_vkn_sort_flush): packets by pipeline (in the order the pipelines first appear), each pipeline's in
 // arrival order; binds only what changed (pipeline, dynamic
 // state, the heap sets once, the program's set + dynamic offsets, the writer's set, vertex / index buffers). DM_VK_NATIVE_PREMERGE=1: the

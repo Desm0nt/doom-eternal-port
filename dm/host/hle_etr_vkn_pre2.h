@@ -11,8 +11,9 @@
 //     pre-pass flag) and whose only visibility work is a "в" condition (no query, no open bracket);
 //   - direct, no geometry stage, no "в" writer, the program has its merged modules (3.6б) and the draw could be in a run
 //     (etr_vkn_merge_alone == OK: merged pipeline built, window set, ...);
-//   - its pipeline state is the EQUAL class of 3.8 (depth test EQUAL, no depth write, no blending, no stencil, no storage written by its
-//     fragment stage): such draws commute with each other - except where two of them have exactly the same depth at a sample (then
+//   - its pipeline state is the EQUAL class of 3.8 (depth test EQUAL, no depth write, no blending, no storage written by its fragment
+//     stage; [5.16 30.11] a stencil test only if it writes on depth pass alone - the phone's OPAQUE: ALWAYS + REPLACE on depth pass, which
+//     made every predicted draw "not EQUAL" on s55-02): such draws commute with each other - except where two of them have exactly the same depth at a sample (then
 //     the first one drawn wins the colour; the owner's rule of 29.11 accepts that, PRE2=2 shows it alone);
 //   - the predictor says "hidden for a while": the last DM_VK_NATIVE_PRE2_N (2) verdicts of the GPU for the same surface (a signature of
 //     program, index buffer, count - the slot as well with DM_VK_NATIVE_PRE2_KEY=1) were "hidden". N = 0: every eligible draw is held.

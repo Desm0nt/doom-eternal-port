@@ -44,6 +44,28 @@ uint64_t etr_vkn_rec1_stat(const char *n) {
     return 0;
 }
 
+// ---------------------------------------------------------------- [5.16 30.11] the series (DM_VK_NATIVE_RUNS)
+static int g_rn_req = 1, g_rn_mode;
+int etr_vkn_runs_mode(void) { return g_mode == 1 ? g_rn_mode : 0; }
+typedef struct { _Atomic uint64_t s[ETR_RN_S_N], end[ETR_RN_W_N]; } __attribute__((aligned(64))) rnstat;
+static rnstat g_rn[CTX_N];
+void etr_vkn_runs_note(int ctx, int k, uint64_t n) {
+    if (ctx < 0 || ctx >= CTX_N || k < 0 || k >= ETR_RN_S_N) return;
+    if (k == ETR_RN_S_LONGEST) { if (n > atomic_load_explicit(&g_rn[ctx].s[k], RLX)) atomic_store_explicit(&g_rn[ctx].s[k], n, RLX); return; }
+    cinc(&g_rn[ctx].s[k], n);
+}
+void etr_vkn_runs_note_end(int ctx, int why) { if (ctx >= 0 && ctx < CTX_N && why >= 0 && why < ETR_RN_W_N) cinc(&g_rn[ctx].end[why], 1); }
+static uint64_t rn_tot(int k) { uint64_t v = 0; for (int c = 0; c < CTX_N; c++) { const uint64_t x = atomic_load_explicit(&g_rn[c].s[k], RLX); if (k == ETR_RN_S_LONGEST) { if (x > v) v = x; } else v += x; } return v; }
+static uint64_t rn_tend(int k) { uint64_t v = 0; for (int c = 0; c < CTX_N; c++) v += atomic_load_explicit(&g_rn[c].end[k], RLX); return v; }
+static const char *const k_rnname[ETR_RN_S_N] = {"draws", "cmds", "series", "sdraws", "fold", "lost", "joins", "bad", "longest"};
+uint64_t etr_vkn_runs_stat(const char *n) {
+    for (int k = 0; k < ETR_RN_S_N; k++) if (!strcmp(n, k_rnname[k])) return rn_tot(k);
+    if (!strncmp(n, "end:", 4)) { const int w = atoi(n + 4); return w >= 0 && w < ETR_RN_W_N ? rn_tend(w) : 0; }
+    return 0;
+}
+static uint64_t lrn[ETR_RN_S_N], lrne[ETR_RN_W_N], lrnf;   // (the census: the last totals)
+void etr_vkn_runs_test_set(int mode) { memset(g_rn, 0, sizeof g_rn); memset(lrn, 0, sizeof lrn); memset(lrne, 0, sizeof lrne); g_rn_req = mode; g_rn_mode = mode; }
+
 // ---------------------------------------------------------------- the rules (pure)
 static uint64_t isz(uint32_t itype) { return itype == VK_INDEX_TYPE_UINT32 ? 4 : 2; }
 static uint32_t need_rows(const etr_vkn_mprog *mp, uint32_t q, uint32_t rows) { const uint32_t f = mp->foot[q]; return f < rows ? f : rows; }   // (as the merge's)
@@ -95,6 +117,14 @@ void etr_vkn_rec1_install(void) {
                                        "own-loop draws through the merged pipeline: their record in the ring, the window set bound once a program / 64 KB window",
                                        "verify (records made against a shadow binding and decoded back, the old path draws)"};
     LOG("[vkn] rec1 [5.15]: DM_VK_NATIVE_REC1=%d = %s (needs multiDrawIndirect + drawIndirectFirstInstance: the census says); census every 10 s", g_mode, k_m[g_mode]);
+    const char *er = getenv("DM_VK_NATIVE_RUNS");   // [5.16 30.11]
+    g_rn_req = er && *er ? (int)strtol(er, NULL, 0) : 1;
+    if (g_rn_req < 0 || g_rn_req > 2) { LOG(RED "[vkn] DM_VK_NATIVE_RUNS=%s: not 0 / 1 / 2: running 1", er); g_rn_req = 1; }
+    g_rn_mode = g_rn_req;
+    static const char *const k_rm[3] = {"off (every record draw its own command, as 5.15)",
+                                        "series: the commands of neighbouring record draws that bind nothing in between drawn as one vkCmdDrawIndexedIndirect(n)",
+                                        "verify (single commands decoded from their series places; a draw =1 would join must bind nothing - MISMATCHES)"};
+    LOG("[vkn] runs [5.16]: DM_VK_NATIVE_RUNS=%d = %s%s; census every 10 s", g_rn_mode, k_rm[g_rn_mode], g_mode == 1 ? "" : " - inactive: needs DM_VK_NATIVE_REC1=1");
 }
 static const char *const k_bind[ETR_R1_N] = {"-", "program / layout", "window set (the set's other descriptors)", "another dynamic offset", "a delta below the anchor's",
                                              "past the window", "not a 16-byte step", "first in the recording / chunk", "bound over (an old-path draw / a run)"};
@@ -133,6 +163,26 @@ void etr_vkn_rec1_census(void) {   // (at =0 too: the timed CPU of the old path 
         own ? 100.0 * (double)d[ETR_R1_S_DRAWS] / (double)own : 0.0, (double)d[ETR_R1_S_FOLD] / fr, (double)d[ETR_R1_S_OLD] / fr, ow, g_mode == 2 ? "=1 would make" : "made",
         (double)binds / fr, d[ETR_R1_S_DRAWS] ? (double)binds / (double)d[ETR_R1_S_DRAWS] : 0.0, bw, (double)d[ETR_R1_S_CHUNKS] / fr, (double)dsb / fr, ddr ? (double)dsb / (double)ddr : 0.0, r1us, (unsigned long long)d[ETR_R1_S_T_R1N],
         olus, (unsigned long long)d[ETR_R1_S_T_OLDN], (unsigned long long)d[ETR_R1_S_CHECKS], (unsigned long long)d[ETR_R1_S_BAD], fw);
+}
+static const char *const k_rnend[ETR_RN_W_N] = {"pipeline / dynamic state", "window set bound again", "new record chunk", "other binds (heaps, writer / predicate set, streams, index buffer)",
+                                                "not the next command (counter record / ring)", "other visibility work", "an old-path draw", "something else recorded (sort / PRE2 / visibility / pass end)"};
+void etr_vkn_runs_census(void) {
+    if (!g_inst) return;
+    uint64_t d[ETR_RN_S_N], e[ETR_RN_W_N], sum = 0;
+    for (int k = 0; k < ETR_RN_S_N; k++) { const uint64_t v = rn_tot(k); d[k] = k == ETR_RN_S_LONGEST ? v : v - lrn[k]; lrn[k] = v; if (k != ETR_RN_S_LONGEST) sum += d[k]; }
+    for (int k = 0; k < ETR_RN_W_N; k++) { const uint64_t v = rn_tend(k); e[k] = v - lrne[k]; lrne[k] = v; }
+    const uint64_t f = etr_vkn_frame_presents ? etr_vkn_frame_presents() : 0, df = f > lrnf ? f - lrnf : 0; lrnf = f;
+    if (!sum) return;
+    const double fr = df ? (double)df : 1.0;
+    char ew[900]; int ea = 0; ew[0] = '-'; ew[1] = 0;
+    for (int k = 0; k < ETR_RN_W_N && ea < (int)sizeof ew - 120; k++) if (e[k]) ea += snprintf(ew + ea, sizeof ew - (size_t)ea, "%s%s %.1f", ea ? ", " : "", k_rnend[k], (double)e[k] / fr);
+    const uint64_t dr = d[ETR_RN_S_DRAWS], cm = d[ETR_RN_S_CMDS];
+    LOG("%s[vkn] runs [5.16]/10s (RUNS=%d, REC1=%d): record draws %.1f a frame -> draw commands %s %.1f (-%.1f %%); series of 2+ %.1f a frame holding %.1f draws (%.2f a series, "
+        "longest since start %llu; from counter records %.1f), single %.1f; why a series ended (a frame): %s; [=2] joins checked %llu, MISMATCHES %llu; LOST %llu",
+        d[ETR_RN_S_BAD] || d[ETR_RN_S_LOST] ? RED : "", g_rn_mode, g_mode, (double)dr / fr, g_rn_mode == 2 ? "=1 would make" : "made", (double)cm / fr,
+        dr ? 100.0 * (1.0 - (double)cm / (double)dr) : 0.0, (double)d[ETR_RN_S_SERIES] / fr, (double)d[ETR_RN_S_SDRAWS] / fr,
+        d[ETR_RN_S_SERIES] ? (double)d[ETR_RN_S_SDRAWS] / (double)d[ETR_RN_S_SERIES] : 0.0, (unsigned long long)d[ETR_RN_S_LONGEST], (double)d[ETR_RN_S_FOLD] / fr,
+        (double)(cm > d[ETR_RN_S_SERIES] ? cm - d[ETR_RN_S_SERIES] : 0) / fr, ew, (unsigned long long)d[ETR_RN_S_JOINS], (unsigned long long)d[ETR_RN_S_BAD], (unsigned long long)d[ETR_RN_S_LOST]);
 }
 void etr_vkn_rec1_test_set(int mode) {
     memset(g_c, 0, sizeof g_c); memset(ls, 0, sizeof ls); memset(lo, 0, sizeof lo); memset(lb, 0, sizeof lb); memset(lbad, 0, sizeof lbad);
