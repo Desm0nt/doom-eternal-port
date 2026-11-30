@@ -11,7 +11,12 @@
 //            apart) is caught;
 //   parrec   PARREC on: loop A takes its range from etr_vkn_parrec_range (the test's), B / C do not ask it;
 //   threads  4 threads x the fixtures at =1 and =2 on their own contexts (TSan: the journal / verify state is per thread);
-//   tramp    the trampoline words (etr_vkn_lpre_build) for a disassembly check (`dump`).
+//   tramp    the trampoline words (etr_vkn_lpre_build) for a disassembly check (`dump`);
+//   preorder [5.14 30.11] DM_VK_NATIVE_PREORDER=1 on every fixture against the same fixture at 0: the same draw units (reset, W_Draw_C with
+//            the context's 0x6b8 / 0x6bc and the binding in force at it, report) as a permutation, each group contiguous, the engine's
+//            order inside a group, no more binds than groups + 1, the context after the call the same (0x410 may be marked -1), the
+//            binding in force after the call the same; probation (the first calls in the engine's order), a draw of another class turns
+//            the kind off (the engine's order again), =2 the engine's order with the grouping counted; TSan with the threads.
 // Build + run: dm/host/tests/etr_vkn_test.sh.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -38,6 +43,7 @@ static uint8_t *g_img;
 static _Atomic int fails, checks;   // (the threads check too)
 #define FAIL(...) do { fails++; printf("FAIL " __VA_ARGS__); printf("\n"); } while (0)
 #define CHECK(c) do { checks++; if (!(c)) FAIL("%s:%d: %s", __FILE__, __LINE__, #c); } while (0)
+#define CHECK_EQ_I(a, b) do { checks++; const long long a_ = (a), b_ = (b); if (a_ != b_) FAIL("%s:%d: %s = %lld, want %lld", __FILE__, __LINE__, #a, a_, b_); } while (0)
 
 static uint64_t xs(uint64_t *s) { uint64_t x = *s; x ^= x << 13; x ^= x >> 7; x ^= x << 17; return *s = x; }
 static void build(const lp_fix *f) {
@@ -54,7 +60,7 @@ static void build(const lp_fix *f) {
 }
 
 // ---------------------------------------------------------------- the test's callees: a journal (per thread)
-typedef struct { lp_fje e[1024]; int n; const uint8_t *ctx; } jr;
+typedef struct { lp_fje e[1024]; int n; const uint8_t *ctx; uint64_t x[1024][4], bp, bf; } jr;   // [5.14] x: per W_Draw_C ctx+0x6b8, +0x6bc, the bound P / fmt
 static __thread jr *tj;
 static uint64_t fnv(const void *p, uint64_t n) { uint64_t h = 0xcbf29ce484222325ull; const uint8_t *b = p; for (uint64_t i = 0; i < n; i++) h = (h ^ b[i]) * 0x100000001b3ull; return h; }
 static uint64_t nrm(uint64_t v) {
@@ -67,11 +73,15 @@ static void jl(int k, const uint64_t *a, int na, unsigned pm) {
     tj->n++;
 }
 #define P2U(p) ((uint64_t)(uintptr_t)(p))
+static int g_cls = 1;   // [5.14] the class the stand-in draw path reports (1 = depth "min")
 static void t_drawc(uint8_t *st, const uint8_t *rec, const uint8_t *P, const uint8_t *par, int32_t n, const uint8_t *geo, uint64_t x7, uint32_t base) {
     const uint64_t a[10] = {P2U(st), P2U(rec), P2U(P), (uint64_t)(uint32_t)n << 32, P2U(geo), x7, 0, 0, (uint64_t)base << 32, fnv(par, 16)};
+    if (tj && tj->n < 1024) { const uint8_t *cx = st - 0x110; uint32_t a6, a7; memcpy(&a6, cx + 0x6b8, 4); memcpy(&a7, cx + 0x6bc, 4);
+                              tj->x[tj->n][0] = a6; tj->x[tj->n][1] = a7; tj->x[tj->n][2] = tj->bp; tj->x[tj->n][3] = tj->bf; }
     jl(1, a, 10, 0xf7);
+    if (etr_vkn_lpre_po_on()) etr_vkn_lpre_po_class(g_cls == 3 ? 1 + (tj ? tj->n & 1 : 0) : g_cls);
 }
-static void t_prog(uint8_t *st, const uint8_t *P, const void *fmt, uint64_t x3) { const uint64_t a[4] = {P2U(st), P2U(P), P2U(fmt), x3}; jl(2, a, 4, 0xf); }
+static void t_prog(uint8_t *st, const uint8_t *P, const void *fmt, uint64_t x3) { const uint64_t a[4] = {P2U(st), P2U(P), P2U(fmt), x3}; if (tj) { tj->bp = nrm(P2U(P)); tj->bf = nrm(P2U(fmt)); } jl(2, a, 4, 0xf); }
 static void t_reset(void *cb, int k) { const uint64_t a[2] = {P2U(cb), (uint32_t)k}; jl(3, a, 2, 1); }
 static void t_report(void *cb, int k, uint64_t ad) { const uint64_t a[3] = {P2U(cb), (uint32_t)k, ad}; jl(4, a, 3, 5); }
 static const etr_lpre_ops k_tops = {t_drawc, t_prog, t_reset, t_report};
@@ -138,6 +148,63 @@ static int one(const lp_fix *f, uint8_t *ctx, int mode, int quiet) {
     return same(f, ctx, ctx0, quiet);
 }
 static void cells(void) { void *r = (void *)t_reset, *p = (void *)t_report; memcpy(g_img + C_RESET, &r, 8); memcpy(g_img + C_REPORT, &p, 8); }
+
+// ---------------------------------------------------------------- [5.14] the grouped order against the engine's
+typedef struct { int reset; lp_fje d; uint64_t x[4]; int rep; uint64_t raddr; uint32_t key; } unit;
+static int units(const jr *j, unit *u) {
+    int n = 0;
+    for (int i = 0; i < j->n && i < 1024; i++) {
+        if (j->e[i].kind != 1) continue;
+        unit *x = &u[n++]; memset(x, 0, sizeof *x);
+        x->reset = i > 0 && j->e[i - 1].kind == 3; x->d = j->e[i]; memcpy(x->x, j->x[i], sizeof x->x);
+        if (i + 1 < j->n && j->e[i + 1].kind == 4) { x->rep = 1; x->raddr = j->e[i + 1].a[2]; }
+        const uint32_t slot = (uint32_t)(x->d.a[8] >> 32) & 0x3fff;
+        x->key = (uint32_t)(fnv(&x->x[2], 16) & 0xfffffff) ^ ((uint32_t)(x->x[1] != 0xffffffffu) << 28) ^ ((uint32_t)(slot != 0) << 29);
+    }
+    return n;
+}
+static int same_unit(const unit *a, const unit *b) { return a->reset == b->reset && a->rep == b->rep && a->raddr == b->raddr && a->d.kind == b->d.kind && !memcmp(a->d.a, b->d.a, sizeof a->d.a) && !memcmp(a->x, b->x, sizeof a->x); }
+static jr g_j0;
+static int g_po_moved;   // fixtures whose order changed
+// fixture f at PREORDER=1 against itself at 0 (the image is the fixture's; the context its copy). quiet: the bad-class probe
+static int po_cmp(const lp_fix *f) {
+    static unit u0[1024], u1[1024]; static uint8_t c0[CTXB], c1[CTXB], cin[CTXB];
+    build(f); memcpy(cin, g_img + CTX, CTXB);
+    etr_vkn_lpre_test_preorder(0, 0);
+    tj->n = 0; tj->ctx = NULL; tj->bp = tj->bf = 0;
+    etr_vkn_lpre_entry(g_img + JOB, g_img + ARG, g_img + CTX, (uint32_t)f->chunk, (uint32_t)f->w);
+    g_j0 = *tj; memcpy(c0, g_img + CTX, CTXB);
+    const int ok0 = same(f, g_img + CTX, cin, 0);   // (=0 is the game's loop)
+    build(f);
+    etr_vkn_lpre_test_preorder(1, 0);
+    tj->n = 0; tj->ctx = NULL; tj->bp = tj->bf = 0;
+    etr_vkn_lpre_entry(g_img + JOB, g_img + ARG, g_img + CTX, (uint32_t)f->chunk, (uint32_t)f->w);
+    memcpy(c1, g_img + CTX, CTXB);
+    const int n0 = units(&g_j0, u0), n1 = units(tj, u1);
+    int ok = ok0 && n0 == n1;
+    if (n0 != n1) FAIL("preorder %c %#llx: %d draws, the engine's order %d", "ABC"[f->w], (unsigned long long)f->seed, n1, n0);
+    int map[1024], used[1024] = {0}, moved = 0;
+    for (int i = 0; ok && i < n1; i++) {
+        int m = -1; for (int k = 0; k < n0 && m < 0; k++) if (!used[k] && same_unit(&u1[i], &u0[k])) m = k;
+        if (m < 0) { ok = 0; FAIL("preorder %c %#llx: draw %d of the grouped order (key %#x, 6b8 %llx 6bc %llx) has no equal in the engine's order", "ABC"[f->w], (unsigned long long)f->seed, i,
+                                  u1[i].key, (unsigned long long)u1[i].x[0], (unsigned long long)u1[i].x[1]); break; }
+        used[m] = 1; map[i] = m; moved |= m != i;
+    }
+    for (int i = 0; ok && i < n1; i++) for (int k = i + 1; k < n1; k++) {
+        if (u1[k].key == u1[i].key && map[k] < map[i]) { ok = 0; FAIL("preorder %c %#llx: group %#x not in the engine's order (%d before %d)", "ABC"[f->w], (unsigned long long)f->seed, u1[i].key, map[i], map[k]); break; }
+        if (k > i + 1 && u1[k].key == u1[i].key && u1[k - 1].key != u1[i].key) { ok = 0; FAIL("preorder %c %#llx: group %#x split", "ABC"[f->w], (unsigned long long)f->seed, u1[i].key); break; }
+    }
+    int ng = 0, np0 = 0, np1 = 0;
+    for (int i = 0; i < n1; i++) { int seen = 0; for (int k = 0; k < i; k++) seen |= u1[k].key == u1[i].key; ng += !seen; }
+    for (int i = 0; i < g_j0.n; i++) np0 += g_j0.e[i].kind == 2;
+    for (int i = 0; i < tj->n; i++) np1 += tj->e[i].kind == 2;
+    if (np1 > ng + 1 && np1 > np0) { ok = 0; FAIL("preorder %c %#llx: %d binds for %d groups (the engine's order %d)", "ABC"[f->w], (unsigned long long)f->seed, np1, ng, np0); }
+    if (tj->bp != g_j0.bp || tj->bf != g_j0.bf) { ok = 0; FAIL("preorder %c %#llx: the binding after the call differs", "ABC"[f->w], (unsigned long long)f->seed); }
+    for (int k = 0; ok && k < CTXB; k++) if (c1[k] != c0[k] && !(k >= 0x410 && k < 0x414 && c1[k] == 0xff)) { ok = 0; FAIL("preorder %c %#llx: ctx+%#x grouped %02x, the engine's order %02x", "ABC"[f->w], (unsigned long long)f->seed, k, c1[k], c0[k]); }
+    g_po_moved += ok && moved;
+    CHECK(ok);
+    return ok;
+}
 
 typedef struct { int t, mode, bad; } thr;
 static void *thread_main(void *a) {
@@ -223,6 +290,81 @@ int main(int argc, char **argv) {
     uint64_t s2[ETR_LP_N]; etr_vkn_lpre_stats(s2);
     CHECK(s2[ETR_LP_JBAD] == s1[ETR_LP_JBAD] + 1 && s2[ETR_LP_CBAD] == s1[ETR_LP_CBAD] + 1);   // (only the two planted ones)
     printf("threads: 4 x fixtures at =1 and =2, verify apart %llu (the planted ones only)\n", (unsigned long long)(s2[ETR_LP_JBAD] + s2[ETR_LP_CBAD] - s1[ETR_LP_JBAD] - s1[ETR_LP_CBAD]));
+    // [5.14 30.11] preorder
+    etr_vkn_lpre_test_set(g_img, 1, &k_tops);
+    uint64_t p0[ETR_PO_N], p1[ETR_PO_N]; etr_vkn_lpre_po_stats(p0);
+    int pok = 0;
+    for (int i = 0; i < NFIX; i++) pok += po_cmp(&k_fix[i]);
+    etr_vkn_lpre_po_stats(p1);
+    CHECK(pok == NFIX); CHECK(g_po_moved >= 10); CHECK(p1[ETR_PO_BAD] == p0[ETR_PO_BAD]); CHECK(p1[ETR_PO_GROUPED] > p0[ETR_PO_GROUPED]);
+    CHECK(p1[ETR_PO_CH_GRP] - p0[ETR_PO_CH_GRP] <= p1[ETR_PO_CH_ENG] - p0[ETR_PO_CH_ENG]);
+    printf("preorder: %d of %d fixtures = the engine's order as a permutation (order changed in %d), calls grouped %llu, key changes engine %llu -> grouped %llu, end rebinds %llu\n",
+           pok, NFIX, g_po_moved, (unsigned long long)(p1[ETR_PO_GROUPED] - p0[ETR_PO_GROUPED]), (unsigned long long)(p1[ETR_PO_CH_ENG] - p0[ETR_PO_CH_ENG]),
+           (unsigned long long)(p1[ETR_PO_CH_GRP] - p0[ETR_PO_CH_GRP]), (unsigned long long)(p1[ETR_PO_REBIND] - p0[ETR_PO_REBIND]));
+    // probation, the bad class, =2: a loop A fixture whose grouped order differs
+    int fa = -1;
+    for (int i = 0; i < NFIX && fa < 0; i++) { if (k_fix[i].w != 0) continue; const int m0 = g_po_moved; po_cmp(&k_fix[i]); if (g_po_moved > m0) fa = i; }
+    CHECK(fa >= 0);
+    if (fa >= 0) {
+        const lp_fix *f = &k_fix[fa];
+        etr_vkn_lpre_test_preorder(1, 2);
+        int eng = 0;
+        for (int c = 0; c < 3; c++) { build(f); uint8_t ci[CTXB]; memcpy(ci, g_img + CTX, CTXB); tj->n = 0; tj->ctx = NULL;
+            etr_vkn_lpre_entry(g_img + JOB, g_img + ARG, g_img + CTX, (uint32_t)f->chunk, 0); eng += same(f, g_img + CTX, ci, 1); }
+        CHECK_EQ_I(eng, 2);   // two probation calls in the engine's order, the third grouped
+        g_cls = 0;   // a draw of class "keep": the kind goes back to the engine's order for good
+        uint64_t b0[ETR_PO_N], b1[ETR_PO_N]; etr_vkn_lpre_po_stats(b0);
+        build(f); tj->n = 0; etr_vkn_lpre_entry(g_img + JOB, g_img + ARG, g_img + CTX, (uint32_t)f->chunk, 0);
+        g_cls = 1;
+        etr_vkn_lpre_po_stats(b1); CHECK(b1[ETR_PO_BAD] > b0[ETR_PO_BAD]);
+        int after = 0;
+        for (int c = 0; c < 3; c++) { build(f); uint8_t ci[CTXB]; memcpy(ci, g_img + CTX, CTXB); tj->n = 0;
+            etr_vkn_lpre_entry(g_img + JOB, g_img + ARG, g_img + CTX, (uint32_t)f->chunk, 0); after += same(f, g_img + CTX, ci, 1); }
+        CHECK_EQ_I(after, 3);
+        etr_vkn_lpre_test_preorder(1, 0); g_cls = 3;   // "min" and "max" draws in one call: bad too (min after max is not max after min)
+        { uint64_t m0[ETR_PO_N], m1[ETR_PO_N]; etr_vkn_lpre_po_stats(m0); build(f); tj->n = 0; etr_vkn_lpre_entry(g_img + JOB, g_img + ARG, g_img + CTX, (uint32_t)f->chunk, 0);
+          etr_vkn_lpre_po_stats(m1); CHECK(m1[ETR_PO_BAD] > m0[ETR_PO_BAD]); }
+        etr_vkn_lpre_test_preorder(2, 0);   // =2: the engine's order, counted
+        uint64_t v0[ETR_PO_N], v1[ETR_PO_N]; etr_vkn_lpre_po_stats(v0);
+        g_cls = 1; build(f); uint8_t ci[CTXB]; memcpy(ci, g_img + CTX, CTXB); tj->n = 0;
+        etr_vkn_lpre_entry(g_img + JOB, g_img + ARG, g_img + CTX, (uint32_t)f->chunk, 0);
+        CHECK(same(f, g_img + CTX, ci, 0));
+        etr_vkn_lpre_po_stats(v1);
+        CHECK(v1[ETR_PO_CALLS] == v0[ETR_PO_CALLS] + 1 && v1[ETR_PO_GROUPED] == v0[ETR_PO_GROUPED] && v1[ETR_PO_CHECKED] > v0[ETR_PO_CHECKED]);
+        CHECK(v1[ETR_PO_CH_GRP] - v0[ETR_PO_CH_GRP] < v1[ETR_PO_CH_ENG] - v0[ETR_PO_CH_ENG]);
+        printf("preorder: probation %d calls in the engine's order, a bad class -> the engine's order %d of 3, =2 the engine's order (key changes %llu -> %llu)\n", eng, after,
+               (unsigned long long)(v1[ETR_PO_CH_ENG] - v0[ETR_PO_CH_ENG]), (unsigned long long)(v1[ETR_PO_CH_GRP] - v0[ETR_PO_CH_GRP]));
+    }
+    // a shared occlusion slot: every record of a loop A fixture gets slot 0x123 - the record the engine's order reports last stays last
+    // (the call is left in the engine's order where grouping would move it)
+    { static unit u0[1024], u1[1024]; static jr J0; int tried = 0, lastok = 0;
+      uint64_t z0[ETR_PO_N], z1[ETR_PO_N]; etr_vkn_lpre_po_stats(z0);
+      for (int i = 0; i < NFIX; i++) {
+        const lp_fix *f = &k_fix[i]; if (f->w != 0) continue;
+        for (int mode = 0; mode <= 1; mode++) {
+            build(f); int32_t n; memcpy(&n, g_img + DATA + 0x300028, 4);
+            for (int j = 0; j < n; j++) { uint64_t q1; memcpy(&q1, g_img + DATA + 0x280030 + 32 * j + 8, 8); q1 = (q1 & ~(0xffffull << 14)) | 0x123ull << 14; memcpy(g_img + DATA + 0x280030 + 32 * j + 8, &q1, 8); }
+            etr_vkn_lpre_test_preorder(mode, 0); g_cls = 1;
+            tj->n = 0; tj->ctx = NULL; tj->bp = tj->bf = 0;
+            etr_vkn_lpre_entry(g_img + JOB, g_img + ARG, g_img + CTX, (uint32_t)f->chunk, 0);
+            if (!mode) J0 = *tj;
+        }
+        const int n0 = units(&J0, u0), n1 = units(tj, u1);
+        if (n0 < 2) continue;
+        tried++; CHECK(n0 == n1);
+        const int ok = n0 == n1 && same_unit(&u0[n0 - 1], &u1[n1 - 1]) && u1[n1 - 1].rep; CHECK(ok); lastok += ok;
+      }
+      etr_vkn_lpre_po_stats(z1);
+      CHECK(z1[ETR_PO_SLOT] > z0[ETR_PO_SLOT]);
+      printf("preorder: one slot shared by every draw of %d loop A fixtures: the engine's last bracket stays last in %d, calls left in the engine's order for it %llu\n",
+             tried, lastok, (unsigned long long)(z1[ETR_PO_SLOT] - z0[ETR_PO_SLOT])); }
+    // threads at =1 grouped (TSan: the buffers and the check state are per thread)
+    build(&k_fix[t0]);
+    etr_vkn_lpre_test_preorder(1, 0); g_cls = 1;
+    { pthread_t th[4]; thr T[4];
+      for (int t = 0; t < 4; t++) { T[t] = (thr){t, 1, 0}; pthread_create(&th[t], NULL, thread_main, &T[t]); }
+      for (int t = 0; t < 4; t++) pthread_join(th[t], NULL); }
+    etr_vkn_lpre_test_preorder(0, 0);
     etr_vkn_lpre_census();
     if (fails) { printf("etr_vkn_loop_pre_test: %d of %d checks FAILED\n", fails, checks); return 1; }
     printf("etr_vkn_loop_pre_test: %d checks passed\n", checks);

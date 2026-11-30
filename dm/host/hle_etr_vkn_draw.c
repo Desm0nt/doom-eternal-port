@@ -150,6 +150,8 @@ static int pre2_on(void) { return etr_vkn_pre2_mode && etr_vkn_pre2_mode() && et
 #pragma weak etr_vkn_shc_h_tex
 #pragma weak etr_vkn_shc_h_bad
 int etr_vkn_vis_writer_would(etr_vkn_rec *r) __attribute__((weak));   // [4.6] hle_etr_vkn_vis.c
+int etr_vkn_lpre_po_on(void) __attribute__((weak));        // [5.14 30.11] hle_etr_vkn_loop_pre.c: a checked loop call draws on this thread
+void etr_vkn_lpre_po_class(int cls) __attribute__((weak)); //   (each draw's etr_vkn_sort_class)
 #include "hle_etr_vkn_ghost.h"   // [fast33] the ghost's storage watch (weak)
 #include "hle_etr_vkn_rtdump.h"  // [ghost 27.11] DM_VK_NATIVE_DRAWDUMP_RT (weak: a link without it dumps nothing)
 #pragma weak etr_vkn_rtdump_on
@@ -300,6 +302,7 @@ static _Atomic uint64_t c_draw, c_draw_ind, c_drop[DR_N], c_drop_told[DR_N], c_v
     c_ssbo_how[4], c_drv0, c_ubo_cut, c_wait, c_wait_ns, c_restart_index, c_depth_bounds, c_state_obj, c_vtx_state, c_dyn_calls, c_vp_default, c_sc_clamped,
     c_ring_chunks, c_ring_fail, c_old_calls;
 static _Atomic uint64_t c_idx8, c_idx8_n, c_w_var, c_w_own, c_w_fail, c_pool3d;   // [хвосты 26.11]
+static _Atomic uint64_t c_w_sbind, c_w_skept, c_w_pc;   // [5.13 30.11] the writer's set bound / kept bound, writer draws whose stamp went by push constants
 static _Atomic uint64_t c_progs, c_queued, c_qlost, c_ready, c_notgfx, c_gfailed, c_gwhy[16], c_spv_rw, c_build_ns, c_pm_full;
 static _Atomic uint64_t c_fit, c_fit_progs, c_parked, c_unparked;
 static _Atomic uint64_t c_rec_reuse;   // [С4/1 26.11] a new recording on the command buffer of the state's recording (reset by the serial)
@@ -320,7 +323,8 @@ static _Atomic uint64_t c_vb1_pvid, c_vb1_pok, c_vb1_pout;   // [1.4 27.11] prog
 static _Atomic uint64_t c_vb1_draw, c_vb1_str, c_vb1_bind, c_vb1_undecl, c_vb1_ind, c_vb1_vid, c_vb1_nofit, c_vb1_exact, c_vb1_run, c_vb1_run_no, c_vb1_vcmp, c_vb1_vmis;
 static _Atomic uint64_t c_mm_set, c_mm_hit, c_mm_res, c_mm_vol, c_mm_new, c_mm_look, c_mm_fresh, c_v_cmp, c_v_mis, c_v_bind, c_sup_miss, c_fb_col, c_fb_dep, c_fb_draws, c_uw_mem, c_uw_ov, c_uw_ov_diff;   // (+ [fast32] the UBO word reads)
 #define HOTC(X) X(c_draw) X(c_draw_ind) X(c_vb) X(c_vb_fail) X(c_ubu) X(c_ubu_big) X(c_ubu_fail) X(c_ubu_ovl_full) X(c_ovl_hits) X(c_set_new) X(c_set_hit) X(c_set_bind) X(c_set_fast) X(c_heap_bind) X(c_vb_bind) X(c_vb_zero) X(c_ib_bind) X(c_ph_tex) X(c_ph_samp) X(c_zero_ubo) X(c_zero_ssbo) X(c_unaligned) X(c_drv0) X(c_ubo_cut) X(c_vp_default) X(c_sc_clamped) X(c_ring_chunks) X(c_ring_fail) X(c_ib_virt) X(c_ib_copy) X(c_ib_copy_b) X(c_vb_virt) X(c_vb_copy) X(c_vb_copy_b) X(c_vb_cut) X(c_ubo_virt) X(c_ubo_copy) X(c_ind_virt) X(c_pc_draws) X(c_pc_ring_draws) X(c_pc_push) X(c_pc_lazy) X(c_pc_lazy_b) X(c_pc_mat) X(c_pc_mat_b) X(c_pc_zero) X(c_pc_none) X(c_w_var) X(c_w_own) X(c_w_fail) X(c_idx8) X(c_idx8_n) X(c_mm_set) X(c_mm_hit) X(c_mm_res) X(c_mm_vol) X(c_mm_new) X(c_mm_look) X(c_mm_fresh) X(c_v_cmp) X(c_v_mis) X(c_v_bind) X(c_sup_miss) X(c_fb_col) X(c_fb_dep) X(c_fb_draws) X(c_uw_mem) X(c_uw_ov) X(c_uw_ov_diff) X(c_ssbo_how0) X(c_ssbo_how1) X(c_ssbo_how2) X(c_ssbo_how3) X(c_mrg_lone) X(c_mp_memo) X(c_mw_hit) X(c_mw_new) X(c_mrg_cmds) X(c_mrg_draws) X(c_mt_ok) X(c_mt_bad) X(c_mc_bind) X(c_draw_fold) \
-    X(c_vb1_draw) X(c_vb1_str) X(c_vb1_bind) X(c_vb1_undecl) X(c_vb1_ind) X(c_vb1_vid) X(c_vb1_nofit) X(c_vb1_exact) X(c_vb1_run) X(c_vb1_run_no) X(c_vb1_vcmp) X(c_vb1_vmis)
+    X(c_vb1_draw) X(c_vb1_str) X(c_vb1_bind) X(c_vb1_undecl) X(c_vb1_ind) X(c_vb1_vid) X(c_vb1_nofit) X(c_vb1_exact) X(c_vb1_run) X(c_vb1_run_no) X(c_vb1_vcmp) X(c_vb1_vmis) \
+    X(c_w_sbind) X(c_w_skept) X(c_w_pc)
 #define KID(n) K_##n,
 enum { HOTC(KID) K_N };
 #define c_ssbo_how0 c_ssbo_how[0]
@@ -1123,6 +1127,7 @@ typedef struct dctx {
     vkn_block ring; uint64_t ring_used;                 // per-draw bytes (16-byte blocks, driver blocks, copies)
     // bound in cb
     VkPipelineLayout set_pl; VkDescriptorSet set; uint32_t ndyn, dyn[NDYN]; int heaps;
+    VkPipelineLayout wb_pl, wb_spl; VkDescriptorSet wb_set; uint32_t wb_dyn; int wb_ok;   // [5.13 30.11] the "в" writer's set at si + 1 (wb_bind)
     VkBuffer vbb[NVB]; uint64_t vbo[NVB]; uint32_t vbm; int null_vb; VkBuffer ibb; uint64_t ibo; int ibt;
     uint32_t ly_vtx, ly_decl, ly_fold; uint16_t ly_st[NVB];   // [1.4 27.11] the last vertex layout: declared streams, foldable ones, strides
     VkBuffer sh_vbb[NVB]; uint64_t sh_vbo[NVB]; uint32_t sh_vbm;   // [1.4 27.11] DM_VK_NATIVE_VB1=2: what =1 would have bound in cb
@@ -1168,6 +1173,7 @@ static void dc_new_recording(dctx *c, VkCommandBuffer cb) {
     c->set_pl = VK_NULL_HANDLE; c->set = VK_NULL_HANDLE; c->ndyn = 0; c->heaps = 0; c->vbm = 0; c->sh_vbm = 0; c->null_vb = 0; c->ibb = VK_NULL_HANDLE; c->f_ok = 0;
     memset(c->drv_gen, 0, sizeof c->drv_gen);
     c->sink_ok = 0;   // [С4/1 fast28]
+    c->wb_ok = 0;     // [5.13 30.11]
     c->mm_rec++;      // [3.14] the memo's ring-backed descriptors (sink, copies) belong to the old recording
 }
 // [P3] recorder `to` goes on where `from` stands, in buffer cb / recording serial rid: the engine's bindings of this recording (vertex buffers,
@@ -1700,6 +1706,16 @@ static VkPipelineLayout writer_layout(gprog *g, VkDescriptorSetLayout wdsl) {
     if (!atomic_compare_exchange_strong_explicit(&g->pl_w, &have, (uintptr_t)p, memory_order_acq_rel, memory_order_acquire)) { vkDestroyPipelineLayout(d->dev, p, NULL); p = (VkPipelineLayout)have; }
     return p;
 }
+// [5.13 30.11] the "в" writer's set at si + 1. DM_VK_NATIVE_VIS_WPC=1: one set with offset 0 for every bracket (the stamp is pushed), so it
+// is bound again only when the layout it was bound with is not this draw's writer layout, the set / offset differ, or a bind since may
+// have disturbed it (Vulkan: binding a lower set with a layout not compatible for that set disturbs the higher ones - the program set
+// with another layout, the heap sets, anything else bound at si + 1: those sites clear wb_ok). At WPC=0 / 2 the offset is the bracket's.
+static void wb_bind(dctx *c, VkCommandBuffer cb, VkPipelineLayout wpl, uint32_t si, VkDescriptorSet set, uint32_t dyn) {
+    if ((g_cost & ETR_COST_SET) && c->wb_ok && c->wb_pl == wpl && c->wb_set == set && c->wb_dyn == dyn && c->wb_spl == c->set_pl) { KA(c, c_w_skept, 1); return; }
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, wpl, si + 1, 1, &set, 1, &dyn);
+    c->wb_ok = 1; c->wb_pl = wpl; c->wb_set = set; c->wb_dyn = dyn; c->wb_spl = c->set_pl;
+    KA(c, c_w_sbind, 1);
+}
 // ---------------------------------------------------------------- [1.4 27.11] vertex streams (hle_etr_vkn_vb1.h)
 // The pipeline's vertex layout (the key's vtx): the streams it declares (an enabled attribute reads them - vkn_pso.c makes a binding of
 // those only; a format it cannot translate still counts here: a superset), those read per vertex with a stride, the strides. pk NULL:
@@ -1796,16 +1812,17 @@ static int emit_core(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int firs
     if (first) etr_vkn_state_dyn_first(ctx, cb, &p->dv); else etr_vkn_state_dyn_emit(cb, &p->dv, &t_emit_dv);
     t_emit_dv = p->dv; t_emit_cb = cb;
     if (p->hs[0] && (!c->heaps || !(g_cost & ETR_COST_HEAP))) {
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pl, 0, 2, p->hs, 0, NULL); c->heaps = 1;
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pl, 0, 2, p->hs, 0, NULL); c->heaps = 1; c->wb_ok = 0;   // [5.13]
         KA(c, c_heap_bind, 1);
     }
     if (!p->hs[0]) c->heaps = 0;
     if (!(g_cost & ETR_COST_SET) || c->set != p->set || c->set_pl != p->pl || c->ndyn != p->ndyn || memcmp(c->dyn, p->dyn, sizeof *p->dyn * p->ndyn)) {
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pl, p->si, 1, &p->set, p->ndyn, p->dyn);
+        if (c->set_pl != p->pl) c->wb_ok = 0;   // [5.13] (another layout at si disturbs si + 1)
         c->set = p->set; c->set_pl = p->pl; c->ndyn = p->ndyn; memcpy(c->dyn, p->dyn, sizeof *p->dyn * p->ndyn);
         KA(c, c_set_bind, 1);
     }
-    if (p->wpl && p->wset) vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->wpl, p->si + 1, 1, &p->wset, 1, &p->wdyn);
+    if (p->wpl && p->wset) wb_bind(c, cb, p->wpl, p->si, p->wset, p->wdyn);   // [5.13 30.11] (kept when it stays valid)
     if (p->has_pc) vkCmdPushConstants(cb, p->wpl ? p->wpl : p->pl, k_pc_range.stageFlags, 0, ETR_PC16_BYTES, p->pc);   // [3.7] its own bytes
     vbplan vp; vb_pkt(c, p, 1, 0, 0, 0, 1, &vp); vb_apply(c, cb, p->nvb, p->vb, p->vbo, &vp);   // [1.4 27.11]
     if (!c->null_vb || !(g_cost & ETR_COST_VB)) { vkCmdBindVertexBuffers(cb, VKN_PSO_NULL_BINDING, 1, &p->nullb, &p->nullo); c->null_vb = 1; }
@@ -1876,6 +1893,7 @@ static int emit_run(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pl, 0, 2, p->hs, 0, NULL); c->heaps = 1;
         KA(c, c_heap_bind, 1);
     }
+    c->wb_ok = 0;   // [5.13 30.11] (a run binds its own sets at si / si + 1)
     if (!p->hs[0]) c->heaps = 0;
     if (!(g_cost & ETR_COST_SET) || c->set != x->wset || c->set_pl != p->pl || c->ndyn != p->ndyn || memcmp(c->dyn, p->dyn, sizeof *p->dyn * p->ndyn)) {
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pl, p->si, 1, &x->wset, p->ndyn, p->dyn);
@@ -2765,6 +2783,12 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
         else wv = 1;
     }
     vkn_mprof_mark((uint32_t)i, VKN_MP_D_VIS);
+    // [5.14 30.11] a draw of a checked pre-pass loop call (hle_etr_vkn_loop_pre.c, DM_VK_NATIVE_PREORDER): its class says whether its result
+    // depends on its place (the loop draws a call by program only while every draw is one depth class without stencil / colour)
+    if (etr_vkn_lpre_po_on && etr_vkn_lpre_po_on()) {
+        uint64_t pw; memcpy(&pw, ctx + 0x128, 8); uint32_t pn; memcpy(&pn, ctx + 0x140, 4);
+        etr_vkn_lpre_po_class(etr_vkn_sort_class(pw, pn, wv, g->mod[4] && fs_storage(g), 3));
+    }
     etr_vkn_state_bind bnd = {.layout = g->pl, .pass = pi->rp, .subpass = 0, .pass_compat = 0, .restart = (uint8_t)(c->restart && is_strip(prim)),
                               .mod = g->mod, .vs_inputs = g->vs_inputs, .prog_id = (uint64_t)(uintptr_t)g};
     // [3.15 26.11] a program whose geometry stage left the pipelines: DM_VK_NATIVE_TRICULL=2 draws the recordings of every other frame with it
@@ -2884,10 +2908,11 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
             q->count = ind ? 0 : (uint32_t)count; q->indirect = ind != 0; q->ab = abuf; q->abo = aoff;
             q->cls = (uint8_t)scls; q->kind = wv ? ETR_SORT_K_WRITER : g->mod[4] ? ETR_SORT_K_OWNFS : ETR_SORT_K_PLAIN;
             etr_vkn_state_dyn_values(i, &q->dv);
-            q->has_pc = g->pc_st != 0;
+            q->has_pc = g->pc_st != 0 || (wv && w.pc);   // [5.13 30.11] (a writer's stamp is pushed)
             if (q->has_pc) {
                 if (g->pc_st & 1) pc_bytes(c, st, 0, q->pc + ETR_PC16_VS_OFF); else memset(q->pc + ETR_PC16_VS_OFF, 0, 16);
                 if (g->pc_st & 16) pc_bytes(c, st, 1, q->pc + ETR_PC16_FS_OFF); else memset(q->pc + ETR_PC16_FS_OFF, 0, 16);
+                if (wv && w.pc) memcpy(q->pc + ETR_PC16_FS_OFF, &w.stamp, 4);
             }
             int taken = 0;
             if (l1) { etr_vkn_sort_flush(i); taken = etr_vkn_light1_take(i, r, cb, q, pk, &bnd, pi); }   // [4.4] (what the sort / the merge hold came before it: first)
@@ -2937,29 +2962,32 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     if (g->heaps && (!c->heaps || !(g_cost & ETR_COST_HEAP))) {
         vkn_heap *th = etr_vkn_tex_heap_any(), *sh = etr_vkn_samp_heap_any();
         const VkDescriptorSet hs[2] = {vkn_heap_set(th), vkn_heap_set(sh)};
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g->pl, 0, 2, hs, 0, NULL); c->heaps = 1;
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g->pl, 0, 2, hs, 0, NULL); c->heaps = 1; c->wb_ok = 0;   // [5.13]
         KA(c, c_heap_bind, 1);
     }
     vkn_mprof_mark((uint32_t)i, VKN_MP_D_HEAP);
     if (!g->heaps) c->heaps = 0;   // (a one-set layout's set 0 disturbs the heaps)
     if (!(g_cost & ETR_COST_SET) || c->set != set || c->set_pl != g->pl || c->ndyn != ndyn || memcmp(c->dyn, dyn, sizeof *dyn * ndyn)) {
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g->pl, si, 1, &set, ndyn, dyn);
+        if (c->set_pl != g->pl) c->wb_ok = 0;   // [5.13] (another layout at si disturbs si + 1)
         c->set = set; c->set_pl = g->pl; c->ndyn = ndyn; memcpy(c->dyn, dyn, sizeof *dyn * ndyn);
         KA(c, c_set_bind, 1);
     }
     vkn_mprof_mark((uint32_t)i, VKN_MP_D_SETS);
     if (wv) {   // the writer's set after the program's (sets 0..si bound with g->pl stay valid: pl_w has the same layouts up to si)
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, wpl, si + 1, 1, &w.set, 1, &w.dyn);
+        wb_bind(c, cb, wpl, si, w.set, w.dyn);   // [5.13 30.11] (kept bound across brackets at DM_VK_NATIVE_VIS_WPC=1)
         etr_vkn_vis_writer_done(r, 1); KA(c, c_w_var, 1);
         vkn_mprof_mark((uint32_t)i, VKN_MP_D_VIS);
     }
     // [3.7] the 16 bytes: one push of both stages' blocks every draw (after the pipeline: a compute push between draws cannot leave stale values)
     uint8_t pcd[ETR_PC16_BYTES];   // ([3.8 26.11] kept for the pass census)
-    if (g->pc_st) {
+    const int wpc = wv && w.pc;   // [5.13 30.11] the writer's stamp at byte ETR_PC16_FS_OFF (a writer program has no fragment stage: the half is free)
+    if (g->pc_st || wpc) {
         if (g->pc_st & 1) pc_bytes(c, st, 0, pcd + ETR_PC16_VS_OFF); else memset(pcd + ETR_PC16_VS_OFF, 0, 16);
         if (g->pc_st & 16) pc_bytes(c, st, 1, pcd + ETR_PC16_FS_OFF); else memset(pcd + ETR_PC16_FS_OFF, 0, 16);
+        if (wpc) { memcpy(pcd + ETR_PC16_FS_OFF, &w.stamp, 4); KA(c, c_w_pc, 1); }
         vkCmdPushConstants(cb, bnd.layout, k_pc_range.stageFlags, 0, ETR_PC16_BYTES, pcd);
-        KA(c, c_pc_push, 1); KA(c, c_pc_draws, 1);
+        KA(c, c_pc_push, 1); if (g->pc_st) KA(c, c_pc_draws, 1);
     }
     if (g->ring16) KA(c, c_pc_ring_draws, 1);
     // vertex streams: every stream of the engine's layout (the pipeline's bindings 0..n-1), binding 15 = zeros
@@ -3257,7 +3285,7 @@ uint64_t etr_vkn_draw_stat(const char *n) {
         {"ib_virt", &c_ib_virt}, {"ib_copy", &c_ib_copy}, {"vb_virt", &c_vb_virt}, {"vb_copy", &c_vb_copy}, {"ubo_virt", &c_ubo_virt}, {"ubo_copy", &c_ubo_copy}, {"ind_virt", &c_ind_virt},
         {"drop_res_none", &c_drop_res[1]}, {"drop_res_wrapped", &c_drop_res[2]}, {"drop_res_split", &c_drop_res[4]}, {"drop_res_vphys", &c_drop_res[5]},
         {"fit", &c_fit}, {"fit_progs", &c_fit_progs}, {"parked", &c_parked}, {"unparked", &c_unparked}, {"gw_pools", &c_gwhy[GW_POOLS]}, {"gw_noheap", &c_gwhy[GW_NOHEAP]},   // [2.13]
-        {"idx8", &c_idx8}, {"idx8_n", &c_idx8_n}, {"w_var", &c_w_var}, {"w_own", &c_w_own}, {"w_fail", &c_w_fail}, {"pool3d", &c_pool3d},   // [хвосты 26.11]
+        {"idx8", &c_idx8}, {"idx8_n", &c_idx8_n}, {"w_var", &c_w_var}, {"w_own", &c_w_own}, {"w_fail", &c_w_fail}, {"w_sbind", &c_w_sbind}, {"w_skept", &c_w_skept}, {"w_pc", &c_w_pc}, {"pool3d", &c_pool3d},   // [хвосты 26.11]
         {"rec_reuse", &c_rec_reuse},   // [С4/1 26.11]
         {"pc_vs", &c_pc_vs}, {"pc_fs", &c_pc_fs}, {"pc_vs_left", &c_pc_vs_left}, {"pc_fs_left", &c_pc_fs_left}, {"pc_moved", &c_pc_moved}, {"pc_sel", &c_pc_sel},   // [3.7]
         {"pc_would", &c_pc_would}, {"pc_nodev", &c_pc_nodev}, {"pc_draws", &c_pc_draws}, {"pc_ring_draws", &c_pc_ring_draws}, {"pc_push", &c_pc_push},
@@ -3310,10 +3338,11 @@ void etr_vkn_draw_census(void) {
         (unsigned long long)atomic_load(&c_ib_copy), atomic_load(&c_ib_copy_b) / 1048576.0, (unsigned long long)atomic_load(&c_vb_copy), atomic_load(&c_vb_copy_b) / 1048576.0,
         (unsigned long long)atomic_load(&c_ubo_copy), (unsigned long long)atomic_load(&c_vb_cut), (unsigned long long)atomic_load(&c_vb_zero), (unsigned long long)atomic_load(&c_drop_res[1]), (unsigned long long)atomic_load(&c_drop_res[2]), (unsigned long long)atomic_load(&c_drop_res[3]),
         (unsigned long long)atomic_load(&c_drop_res[4]), (unsigned long long)atomic_load(&c_drop_res[5]), (unsigned long long)atomic_load(&c_drop_res[6]));
-    LOG("[vkn] draw extras: byte-index draws widened %llu (%llu indices); \"в\" writer: variant draws %llu, own fragment stage (unknown) %llu, variant failed %llu; "
+    LOG("[vkn] draw extras: byte-index draws widened %llu (%llu indices); \"в\" writer: variant draws %llu, own fragment stage (unknown) %llu, variant failed %llu; [5.13] writer set bound %llu / kept %llu, stamps pushed %llu; "
         "programs with a 3D pool array on the texture heap %llu (DM_VK_NATIVE_POOL3D=%d); [С4/1] new recordings on a reused command buffer %llu (DM_VK_NATIVE_RECID=%d)",
         (unsigned long long)atomic_load(&c_idx8), (unsigned long long)atomic_load(&c_idx8_n),
-        (unsigned long long)atomic_load(&c_w_var), (unsigned long long)atomic_load(&c_w_own), (unsigned long long)atomic_load(&c_w_fail), (unsigned long long)atomic_load(&c_pool3d), g_pool3d,
+        (unsigned long long)atomic_load(&c_w_var), (unsigned long long)atomic_load(&c_w_own), (unsigned long long)atomic_load(&c_w_fail),
+        (unsigned long long)atomic_load(&c_w_sbind), (unsigned long long)atomic_load(&c_w_skept), (unsigned long long)atomic_load(&c_w_pc), (unsigned long long)atomic_load(&c_pool3d), g_pool3d,
         (unsigned long long)atomic_load(&c_rec_reuse), etr_vkn_ops_rec_keyed());
     {   // [3.7] the next phone run reads this line: draws by push constant against the ring, the bytes the ring did not copy
         char wy[300]; int q = 0; uint64_t refused = 0; wy[0] = 0;
@@ -3444,7 +3473,11 @@ void etr_vkn_draw_forget_binds(int ctx) {
     if (ctx < 0 || ctx >= CTX_N) return;
     dctx *c = &g_dc[ctx];
     c->set_pl = VK_NULL_HANDLE; c->set = VK_NULL_HANDLE; c->ndyn = 0; c->heaps = 0; c->vbm = 0; c->sh_vbm = 0; c->null_vb = 0; c->ibb = VK_NULL_HANDLE;
+    c->wb_ok = 0;   // [5.13 30.11]
     if (etr_vkn_state_forget_bound) etr_vkn_state_forget_bound(ctx);
 }
 VkPipelineLayout etr_vkn_draw_writer_layout(const void *gp, VkDescriptorSetLayout wdsl) { return gp ? writer_layout((gprog *)(uintptr_t)gp, wdsl) : VK_NULL_HANDLE; }
+// [5.13 30.11] hle_etr_vkn_vis.c: every graphics program layout carries the VS | FS push range 0..31 (package 3.7), so the "в" writer can
+// take its stamp from bytes 16..19 (DM_VK_NATIVE_VIS_WPC)
+int etr_vkn_draw_pc16_layouts(void) { pthread_once(&g_facts_once, dev_facts_once); return pc16_on(); }
 #endif
