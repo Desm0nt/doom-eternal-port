@@ -2816,7 +2816,9 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     // [ghost2 27.11] the depth / stencil this draw writes (the state word at ctx+0x128, as hle_etr_vkn_state.c reads it; its pipeline is built
     // from it); [5.17 30.11] said to the pass layer BEFORE the draw opens / joins the pass (DM_VK_NATIVE_RODEPTH: a writer after an in-place
     // read of the depth ends the pass first; a pass whose draws all said "neither" keeps in-place depth reads without an end)
-    int dsw; { uint64_t sw; memcpy(&sw, ctx + 0x128, 8); vkn_pso_nvn sn; vkn_pso_decode(sw, &sn); dsw = (sn.depth_test && sn.depth_write) || sn.stencil_test; }
+    // (RODEPTH on: a stencil test writes only when an op is not KEEP - NVN op 1, vkn_pso_vk_stencil_op - exact; =0: any stencil test, as before)
+    int dsw; { uint64_t sw; memcpy(&sw, ctx + 0x128, 8); vkn_pso_nvn sn; vkn_pso_decode(sw, &sn);
+               dsw = (sn.depth_test && sn.depth_write) || (sn.stencil_test && (!vkn_rp_rodepth() || sn.sfail != 1 || sn.szfail != 1 || sn.szpass != 1)); }
     vkn_rp_draw_ds(etr_vkn_rec_rp(r), dsw);
     const int no_pass = etr_vkn_rec_inside_pass_rect(r, dr);
     c->opening = NULL;

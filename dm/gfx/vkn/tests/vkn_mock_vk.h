@@ -2099,7 +2099,8 @@ static void mk_replay_x(mk_obj *cbo, mk_obj *src, VkCommandBuffer cb, mk_vstate 
             if (!prp || !mk_rp_compat(&prp->rp, &st.rp->rp)) MK_V("pipeline built for a render pass incompatible with the open one");
             if (p->gp.subpass != st.sub) MK_V("pipeline of subpass %u drawn in subpass %u", p->gp.subpass, st.sub);   // [P10]
             if (st.rp->rp.has_depth && st.rp->rp.depth.attachment < 12 && p->gp.has_ds && !p->gp.rs.rasterizerDiscardEnable &&
-                ((p->gp.ds.depthTestEnable && p->gp.ds.depthWriteEnable) || p->gp.ds.stencilTestEnable)) {   // [ETERNAL 5.17] the draw writes depth / stencil
+                ((p->gp.ds.depthTestEnable && p->gp.ds.depthWriteEnable) || (p->gp.ds.stencilTestEnable && (p->gp.ds.front.failOp || p->gp.ds.front.passOp || p->gp.ds.front.depthFailOp ||
+                 p->gp.ds.back.failOp || p->gp.ds.back.passOp || p->gp.ds.back.depthFailOp)))) {   // [ETERNAL 5.17] the draw writes depth / stencil (a stencil op other than KEEP = 0)
                 st.awr[st.rp->rp.depth.attachment] = 1;
                 if (st.rp->rp.depth.layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) MK_V("draw writes depth / stencil in a read-only depth layout");
             }

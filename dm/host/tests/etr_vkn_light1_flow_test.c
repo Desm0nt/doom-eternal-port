@@ -8,9 +8,11 @@
 // pass since the last barrier", the fog's key): s49-1 "taken 2.00" for "light draws 1.00". Here the light samples another texture
 // (id 3, not the depth: a non-reader by FBDEPTH's rule) - that very stream. Before the fix (the same file, 5.3в's first run):
 // =1 "passes 2, taken 4 join 0, at its pass end 4, not merged: work recorded outside the pass since the last barrier 2 (key <fog>)".
-// Cases (each a child process; the mock's validator flags every in-place depth read as a feedback loop - the engine's own stream, the
-// light / fog of =0 on the phone do it too: counted, and nothing else may be flagged):
-//   flow0     DM_VK_NATIVE_LIGHT1=0: two passes (the fog's read ends the light's pass), nothing taken;
+// Cases (each a child process; [5.17] the mock's validator checks Vulkan's feedback rule - an in-place depth read in GENERAL is legal when
+// nothing of the subpass writes the depth / stencil; the fog's stencil test only tests (KEEP ops) - so nothing may be flagged at all):
+//   flow0o    DM_VK_NATIVE_LIGHT1=0, DM_VK_NATIVE_RODEPTH=0: two passes (FBDEPTH: the fog's read ends the light's pass), nothing taken;
+//   flow0     DM_VK_NATIVE_LIGHT1=0 (RODEPTH=1, 5.17): ONE pass - the light said it writes neither depth nor stencil, so the fog reads the
+//             depth in place in the light's pass without LIGHT1 (nothing taken);
 //   flow1     =1: ONE pass with both draws (the light proven by its word to write neither depth nor stencil: "not seen as a reader" 1 a
 //             frame), joined 1 a frame, no refusal;
 //   flow1r    =1 with a light that samples the depth (a reader: FBDEPTH would not end the pass anyway): one pass, "not seen" 0;
@@ -92,24 +94,30 @@ static void flow_run(const char *mode, int frames, int val_want) {
     CHECK_EQ(mk_val_errors, val_want); CHECK_EQ(mk_errors, 0);   // (the in-place depth reads: the main() checks they are all of that kind)
     fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
 }
-static void flow0(void) {
-    g_wl = W_LIGHT; flow_run("0", 2, 2);
+static void flow0o(void) {
+    setenv("DM_VK_NATIVE_RODEPTH", "0", 1);   // [5.17] the rules as they were
+    g_wl = W_LIGHT; flow_run("0", 2, 0);
     CHECK_EQ(g_np, 2); CHECK_EQ(g_nd, 2); CHECK_EQ(etr_vkn_light1_stat("taken"), 0);
 }
+static void flow0(void) {
+    g_wl = W_LIGHT; flow_run("0", 2, 0);
+    CHECK_EQ(vkn_rp_rodepth(), 1);
+    CHECK_EQ(g_np, 1); CHECK_EQ(g_nd, 2); CHECK_EQ(etr_vkn_light1_stat("taken"), 0);   // [5.17] one pass without LIGHT1
+}
 static void flow1(void) {
-    g_wl = W_LIGHT; flow_run("1", 2, 2);
+    g_wl = W_LIGHT; flow_run("1", 2, 0);
     CHECK_EQ(g_np, 1); CHECK_EQ(g_nd, 2);
     CHECK_EQ(etr_vkn_light1_stat("seen"), 2); CHECK_EQ(etr_vkn_light1_stat("taken"), 2); CHECK_EQ(etr_vkn_light1_stat("join"), 2);
     CHECK_EQ(etr_vkn_light1_stat("notrd"), 2);
     CHECK_EQ(etr_vkn_light1_stat("r5"), 0); CHECK_EQ(etr_vkn_light1_stat("r12"), 0); CHECK_EQ(etr_vkn_light1_stat("emit_flush"), 0);
 }
 static void flow1r(void) {
-    g_reader = 1; g_wl = W_LIGHT; flow_run("1", 2, 4);
+    g_reader = 1; g_wl = W_LIGHT; flow_run("1", 2, 0);
     CHECK_EQ(g_np, 1); CHECK_EQ(g_nd, 2);
     CHECK_EQ(etr_vkn_light1_stat("join"), 2); CHECK_EQ(etr_vkn_light1_stat("notrd"), 0);
 }
 static void flow1wr(void) {
-    g_wl = W_LIGHT_DW; flow_run("1", 2, 2);
+    g_wl = W_LIGHT_DW; flow_run("1", 2, 0);
     CHECK_EQ(g_np, 2); CHECK_EQ(g_nd, 2);
     CHECK_EQ(etr_vkn_light1_stat("seen"), 2); CHECK_EQ(etr_vkn_light1_stat("taken"), 2); CHECK_EQ(etr_vkn_light1_stat("join"), 0);
     CHECK_EQ(etr_vkn_light1_stat("notrd"), 0);
@@ -118,7 +126,7 @@ static void flow1wr(void) {
     CHECK_EQ(etr_vkn_light1_stat("emit_flush"), 2);
 }
 static void flow3(void) {
-    g_wl = W_LIGHT; flow_run("3", 2, 2);
+    g_wl = W_LIGHT; flow_run("3", 2, 0);
     CHECK_EQ(g_np, 1); CHECK_EQ(g_nd, 2);
     CHECK_EQ(etr_vkn_light1_stat("join"), 2); CHECK_EQ(etr_vkn_light1_stat("skip"), 2);
 }
@@ -135,6 +143,7 @@ int main(void) {   // (no presents in these frames: the census divides by 1, its
     setvbuf(stdout, NULL, _IONBF, 0);
     mk_dyn_check = 1;
     char *out = g_out;
+    one(flow0o, "flow0o");
     one(flow0, "flow0");
     one(flow1, "flow1"); HAS("ONE PASS with the fog application 2.00 a frame"); HAS("not merged: none");
     HAS("the light not seen as a reader of its depth (FBDEPTH would have ended its pass at the fog's read; it writes neither depth nor stencil) 2.00 a frame");
