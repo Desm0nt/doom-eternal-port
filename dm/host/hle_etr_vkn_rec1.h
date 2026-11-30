@@ -16,8 +16,9 @@
 //     the window set or the 64 KB window changes, or something else bound the program set meanwhile (an old-path draw, a run). The streams,
 //     the index buffer (at 0 + firstIndex), the pipeline, the dynamic state, the writer's / predicate set at si + 1 are bound through the
 //     draw path's bound-state caches: only when they change.
-// Old path (counted by reason, the census): indirect draws, a geometry stage back, a program whose rewrite refused (no merged modules), a
-// draw with other visibility work, the light / fog of 4.4, the CEIL diagnostics, MERGE != 0 (its runs), and every reason of
+// A draw with other visibility work (a query bracket, a conditional block) goes too: its visibility entry (etr_vkn_vis_draw_begin) is
+// made right before its command, as the old path makes it (nothing is held). Old path (counted by reason, the census): indirect draws, a
+// geometry stage back, a program whose rewrite refused (no merged modules), the light / fog of 4.4, the CEIL diagnostics, MERGE != 0 (its runs), and every reason of
 // etr_vkn_merge_alone (instance-rate stream, a texture the heaps do not hold as the draw binds it, the merged pipeline not built yet - the
 // merge's worker builds it, the warm-up 3.3 lists and builds these pipelines for the next launch, ...).
 // What can see the order: nothing moves - every draw is recorded where it arrives (no hold, no sort list; what the sort held is recorded

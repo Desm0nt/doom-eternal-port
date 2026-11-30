@@ -99,7 +99,7 @@ void etr_vkn_rec1_install(void) {
 static const char *const k_bind[ETR_R1_N] = {"-", "program / layout", "window set (the set's other descriptors)", "another dynamic offset", "a delta below the anchor's",
                                              "past the window", "not a 16-byte step", "first in the recording / chunk", "bound over (an old-path draw / a run)"};
 static const char *const k_old[ETR_R1_O_N] = {"indirect", "geometry stage back", "program not merged", "other visibility work", "light / fog 4.4", "CEIL diagnostics",
-                                              "MERGE runs", "no pipeline", "ring full", "counter record full"};
+                                              "MERGE runs", "no pipeline", "ring full", "counter record full"};   // ("other visibility work": none since the query draws go too)
 static uint64_t ls[ETR_R1_S_N], lo[OLD_N], lb[ETR_R1_N], lbad[BAD_N], pf, lsb, ldr;   // (the census: the last totals)
 void etr_vkn_rec1_census(void) {   // (at =0 too: the timed CPU of the old path - the A/B of the run table)
     if (!g_inst) return;

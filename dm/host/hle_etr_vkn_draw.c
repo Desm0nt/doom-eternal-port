@@ -2438,7 +2438,7 @@ void etr_vkn_draw_mfate(int ctx, const etr_vkn_mprog *mp, uint32_t n) {   // hle
 // against what p binds, 0 (the old path draws).
 static void r1_anchor(dctx *c, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr_vkn_mx *x) { c->r1a = *p; c->r1ax = *x; c->r1_ok = 1; c->r1_cb = cb; c->r1_rid = c->rid; }
 static _Atomic uint32_t g_r1_told;
-static int rec1_draw(dctx *c, int i, VkCommandBuffer cb, etr_vkn_rec *r, const etr_vkn_pkt *p, const etr_vkn_mx *x, int cplain) {
+static int rec1_draw(dctx *c, int i, VkCommandBuffer cb, etr_vkn_rec *r, const etr_vkn_pkt *p, const etr_vkn_mx *x, int cplain, int vq) {   // vq: other visibility work
     const int m = rec1_mode();
     const int why = etr_vkn_merge_alone(p, x);
     if (why) { etr_vkn_rec1_note_old(i, ETR_R1_O_ALONE + why); return 0; }
@@ -2469,11 +2469,14 @@ static int rec1_draw(dctx *c, int i, VkCommandBuffer cb, etr_vkn_rec *r, const e
         return 0;
     }
     // =1: the counter's record first (nothing bound yet: none left -> a condition word in the record, else the old path)
-    VkBuffer frb = VK_NULL_HANDLE; VkDeviceSize fro = 0; uint32_t *fw = NULL, fk = 0;
+    VkBuffer frb = VK_NULL_HANDLE; VkDeviceSize fro = 0; uint32_t *fw = NULL, fk = 0, fcw = x->cw;
     if (x->cw && x->fold && etr_vkn_vis_fold_take(i, 1, &frb, &fro, &fw, &fk)) {
         fw = NULL;
         if (mp->cond_word < 0) { etr_vkn_rec1_note_old(i, ETR_R1_O_FOLD); return 0; }
     }
+    // a draw with other visibility work under a "в" condition the counter could carry: its record as the old path's fold_rec takes it (a
+    // recording not armed refuses it - that arms the next one - and the draw goes under its conditional block, as the old path's)
+    if (vq && etr_vkn_vis_draw_fold(r, &fcw) == 1 && etr_vkn_vis_fold_take(i, 1, &frb, &fro, &fw, &fk)) fw = NULL;
     if (nch) {
         VkBuffer rb; uint64_t ro; uint8_t *rc;
         if (ring_alloc(c, (uint64_t)stride * ETR_R1_CHUNK, 16, &rb, &ro, &rc)) { etr_vkn_rec1_note_old(i, ETR_R1_O_RING); return 0; }   // (a counter record taken stays unnamed)
@@ -2520,7 +2523,7 @@ static int rec1_draw(dctx *c, int i, VkCommandBuffer cb, etr_vkn_rec *r, const e
     else if (etr_vkn_vis_draw_begin(r)) { atomic_fetch_add_explicit(&c_drop[DR_VIS], 1, RLX); c->r1_j++; return 2; }   // (plain: never skips; 2 = dropped as the old path does)
     if (fw) {   // [2.2] the command in the counter's record: the apply sets its instanceCount (mode 1: the merged VS no longer reads the predicate)
         memcpy(fw, cmd, sizeof cmd);
-        etr_vkn_vis_fold_cond(i, fk, x->cw, 0);
+        etr_vkn_vis_fold_cond(i, fk, fcw, 0);
         if (x->tag) etr_vkn_vis_fold_tag(i, fk, x->tag);
         etr_vkn_vis_fold_note(ETR_VIS_F_ONE, 1);
         if (mp->cond_word >= 0 && etr_vkn_vis_fold_mode(i) == 1) rec[mp->cond_word] = 0;
@@ -3104,15 +3107,17 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     // [2.2 27.11] with the visibility counter armed (1, not verify) a run's commands carry the condition (instanceCount): the program needs no condition word
     const int fold1 = !plain && (mm || r1c) && etr_vkn_vis_fold_mode(i) == 1 && etr_vkn_vis_fold_armed(i);
     const int cplain = !plain && (mm || r1c) && (g->mrg.cond_word >= 0 || fold1) && etr_vkn_vis_draw_cond(r, &cw);
-    if (r1c && !plain && !cplain) etr_vkn_rec1_note_old(i, ETR_R1_O_VIS);   // [5.15]
+    // [5.15] a draw with other visibility work (a query bracket, a conditional block): recorded at once too - rec1_draw makes its visibility
+    // entry (etr_vkn_vis_draw_begin) right before its command, as the old path does (nothing is held: the order is the old path's)
+    const int r1q = r1c && !plain && !cplain;
     if (mmode && !(mm && (plain || cplain))) {   // [3.6б-2] the census: why this draw is never offered to a run
         int cs = -1;
         etr_vkn_merge_note_skip(i, !g->mrg.ok ? ETR_MRG_K_PROG : lone ? ETR_MRG_K_LONE : ind ? ETR_MRG_K_IND : gsback ? ETR_MRG_K_GS : etr_vkn_vis_ctx_cond && etr_vkn_vis_ctx_cond(i, &cs) == 2 ? ETR_MRG_K_COND : ETR_MRG_K_VIS);
     }
-    if (plain || cplain) {
+    if (plain || cplain || r1q) {   // [5.15] r1q
         bnd.dry = 1; const VkPipeline dp = etr_vkn_state_draw(ctx, i, cb, prim, &bnd); bnd.dry = 0;
         const vkn_pso_key *pk = dp ? etr_vkn_state_key(i) : NULL;
-        const int scls = sm && pk && !cplain ? etr_vkn_sort_class(pk->word, pk->nrt, wv, g->mod[4] && fs_storage(g), sm) : ETR_SORT_C_KEEP;
+        const int scls = sm && pk && !cplain && !r1q ? etr_vkn_sort_class(pk->word, pk->nrt, wv, g->mod[4] && fs_storage(g), sm) : ETR_SORT_C_KEEP;
         if (r1c && !pk) etr_vkn_rec1_note_old(i, ETR_R1_O_NOPKT);   // [5.15]
         if (pk && (scls != ETR_SORT_C_KEEP || mm || l1 || r1c)) {   // [4.4] l1; [5.15] r1c
             static __thread etr_vkn_pkt pkt;
@@ -3140,7 +3145,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
                 static __thread etr_vkn_mx r1x;
                 t_mx_r1 = 1; mx_fill(&r1x, c, g, pk, &bnd, pi, set, wv, &w, si); t_mx_r1 = 0;
                 r1x.cw = cw; r1x.fold = (uint8_t)(cplain && fold1); r1x.tag = cplain && fold1 ? p2tag : 0;
-                const int t1 = rec1_draw(c, i, cb, r, q, &r1x, cplain);
+                const int t1 = rec1_draw(c, i, cb, r, q, &r1x, cplain, r1q);
                 if (t1 == 2) return;
                 if (t1) { taken = r1done = 1; t_r1_took = 1; }
             }
