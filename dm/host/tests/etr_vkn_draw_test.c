@@ -1154,6 +1154,8 @@ static void run_merge(void) {
 // after (its first visible verdict is back). PRE2=0: 8 commands.
 static int g_p2_pred[8];
 static uint64_t g_p2_word = 0x6040;   // [5.16 30.11] OPAQUE's state word (the phone's: + stencil ALWAYS / REPLACE on depth pass, run_pre2_st)
+static int g_p2_nocond;   // [5.15в 30.11] frame_pre2: context 7's draws without a "в" condition (a quiet stretch for the counter)
+static int g_p2_fs;       // [5.15в 30.11] frame_pre2: context 7 draws program P (VS + FS: its merged VS carries the condition word, as the phone's OPAQUE)
 static void frame_pre2(int slot) {
     for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][slot], UINT64_MAX); begin(cbuf(c, slot)); }
     void *c7 = cbuf(7, slot), *c5 = cbuf(5, slot);
@@ -1165,13 +1167,14 @@ static void frame_pre2(int slot) {
     bind_vbs(c5, 0, 1, &v0);
     for (int s = 0; s < 8; s++) { reset_c(c5); draw_el(c5, NVN_INDEX_TYPE_UNSIGNED_INT, 3, A(0x3000)); report_c(c5, A(SURF) + 32 * s); }
     engine_cache(7, &g_tex[7], &g_tex[CTX_N], g_p2_word); setrt(c7, &g_tex[7], &g_tex[CTX_N]); set4(i_vp, c7, 0, 0, 64, 32);
-    bind_prog(c7, g_progM);
+    bind_prog(c7, g_p2_fs ? g_progP : g_progM);
     bind_ubo(c7, NVN_SHADER_STAGE_VERTEX, 8, A(PC_BUF), PC_SZ);
+    if (g_p2_fs) { const NVNbufferRange f0 = {A(0x1000), 256}; bind_ubos(c7, NVN_SHADER_STAGE_FRAGMENT, 0, 1, &f0); bind_ubo(c7, NVN_SHADER_STAGE_FRAGMENT, 8, A(PC_BUF), PC_SZ); }
     for (int k = 0; k < 8; k++) {
         const NVNbufferRange r0 = {A(0x1100 + 256 * (uint64_t)k), 256}, vk = {A(0x2000 + 16 * (uint64_t)k), 64 * 16};
         bind_ubos(c7, NVN_SHADER_STAGE_VERTEX, 0, 1, &r0); bind_vbs(c7, 0, 1, &vk);
         update_ubo(c7, A(PC_BUF), PC_SZ, 0, 16, k_pd[k % 4]);
-        cond_c(c7, A(SURF) + 32 * k);
+        if (!g_p2_nocond) cond_c(c7, A(SURF) + 32 * k);
         draw_el(c7, NVN_INDEX_TYPE_UNSIGNED_SHORT, 3 + k % 2, A(0x3000) + 2 * (uint64_t)k);
     }
     enable_c(c7, 1);
@@ -1426,6 +1429,53 @@ static void run_rec1_fold_case(int m) {
             (unsigned long long)etr_vkn_rec1_stat("fold"), (unsigned long long)etr_vkn_rec1_stat("binds"), (unsigned long long)etr_vkn_rec1_stat("old"));
 }
 static void run_rec1_fold(void) { run_rec1_fold_case(1); }
+// [5.15в 30.11] the counter is armed again after a quiet stretch when every "в" draw goes through the record (5.15). fast56: once disarmed
+// (more than VKN_VIS_C_KEEP recordings took nothing) REC1's draws never asked again - only a refused take arms the next recording - so
+// "from a counter record 0.0" for the rest of the run (the hidden drawn by the merged VS's condition). 4 frames with "в", 12 without,
+// 8 with: REC1_ASK=1 - the last frames come from counter records again; =0 - none at all (as before: the record draws never ask).
+// Program P with a fragment stage the merge rewrites (the synthetic stage given a Fragment entry point): its merged VS carries the
+// condition word - the phone's OPAQUE path (cplain), not the "other visibility work" path that asks through fold_rec
+static void run_rec1_rearm_case(int ask) {
+    setenv("DM_VK_NATIVE_REC1_ASK", ask ? "1" : "0", 1);
+    mk_feat_vis = 1; mk_cond_ext = 1; dm_vk_cond_render = 1;
+    setenv("DM_VK_NATIVE_VIS", "3", 1); setenv("DM_VK_NATIVE_SORT", "0", 1); setenv("DM_VK_NATIVE_PC16", "1", 1); setenv("DM_VK_NATIVE_PRE2", "0", 1);
+    setup(NULL); bundle_pc16();
+    etr_vkn_merge_test_reset(0, 256); etr_vkn_merge_test_dev(1, 32);
+    etr_vkn_rec1_test_set(1); etr_vkn_runs_test_set(0);
+    {   // (a fragment stage the merge rewrites: the synthetic one with a Fragment entry point - the merged VS then carries the condition word)
+        static uint32_t fs1[sizeof g_fs0 / 4]; memcpy(fs1, g_fs0, sizeof fs1);
+        for (size_t i = 5; i < sizeof fs1 / 4; i += fs1[i] >> 16) if ((fs1[i] & 0xffff) == 15) fs1[i + 1] = 4;
+        const xb fs[] = {{10, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, 65536, 2, 0, ~0u, 0}, {22, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, 65536, 2, 8, ~0u, 0}};
+        write_bundle(g_ctrl[8], 4, fs, 2, 0, NULL, 0, fs1, sizeof fs1 / 4);
+    }
+    const uint8_t *p[2] = {g_ctrl[7], g_ctrl[8]}; set_shaders(g_progP, 2, p); etr_vkn_draw_drain(); g_p2_fs = 1;   // (the merged VS with the condition word)
+    for (uint32_t k = 0; k < PC_SZ / 4; k++) ((uint32_t *)(g_mem + PC_BUF))[k] = pat(k);
+    for (int k = 0; k < 16; k++) ((uint16_t *)(g_mem + 0x3000))[k] = (uint16_t)k;
+    *(uint64_t *)(B + 0x76a2978) = A(SURF);
+    for (int s = 0; s < 8; s++) g_p2_pred[s] = 1;
+    uint64_t fold[3]; int f = 0;
+    for (int ph = 0; ph < 3; ph++) {
+        g_p2_nocond = ph == 1;
+        for (int n = ph == 0 ? 4 : ph == 1 ? 12 : 8; n > 0; n--, f++) {
+            frame_pre2(f & 1);
+            uint32_t *pred = vkn_vis_test_buf("pred"); if (pred) for (int s = 0; s < 8; s++) pred[s] = 1;
+        }
+        fold[ph] = etr_vkn_rec1_stat("fold");
+    }
+    g_p2_nocond = 0; g_p2_fs = 0;
+    CHECK(etr_vkn_rec1_stat("draws") >= 8 * 24 - 16);   // (every draw through the record: the program's merged pipeline)
+    CHECK_EQ(fold[1], fold[0]);    // (the quiet stretch: nothing under a condition)
+    if (ask) { CHECK(fold[0] >= 8); CHECK(fold[2] - fold[1] >= 40); }   // (armed by the first frames, armed again after the stretch)
+    else CHECK_EQ(fold[2], 0);     // (as on the phone: nothing asks - never armed; fast55 was armed by old-path draws only)
+    CHECK_EQ(etr_vkn_rec1_stat("bad"), 0);
+    etr_vkn_rec1_census(); etr_vkn_merge_census();
+    fprintf(stderr, "REARM ask=%d: from counter records %llu before, %llu over the quiet stretch, %llu after\n", ask, (unsigned long long)fold[0],
+            (unsigned long long)(fold[1] - fold[0]), (unsigned long long)(fold[2] - fold[1]));
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+static void run_rec1_rearm(void) { run_rec1_rearm_case(1); }
+static void run_rec1_rearm0(void) { run_rec1_rearm_case(0); }
 // [5.16 30.11] DM_VK_NATIVE_RUNS on the OPAQUE frames of 5.4 (8 surfaces under counter-carried "в" conditions): =1 at PRE2=0 - one multi-draw
 // over the 8 counter records a frame (they bind nothing between them), every record drawn exactly once, drawn = visible; =1 at PRE2=1 - the
 // held series of 5.4 and the record series together, still every record once; =2 - single commands, the shadow's joins checked
@@ -2099,6 +2149,10 @@ int main(void) {
     CHECK(run(run_rec1_fold, "run_rec1_fold", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     { const char *v = strstr(out, "REC1FOLD"); if (v) printf("%.*s\n", (int)strcspn(v, "\n"), v); }
     CHECK(run(run_rec1_fold0, "run_rec1_fold0", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+    CHECK(run(run_rec1_rearm, "run_rec1_rearm", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("DM_VK_NATIVE_REC1_ASK=1");   // [5.15в 30.11]
+    { const char *v = strstr(out, "REARM"); if (v) printf("%.*s\n", (int)strcspn(v, "\n"), v); }
+    CHECK(run(run_rec1_rearm0, "run_rec1_rearm0", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+    { const char *v = strstr(out, "REARM"); if (v) printf("%.*s\n", (int)strcspn(v, "\n"), v); }
     CHECK(run(run_runs_fold, "run_runs_fold", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("[vkn] runs [5.16]/10s (RUNS=1, REC1=1)");   // [5.16 30.11]
     { const char *v = strstr(out, "RUNSFOLD"); if (v) printf("%.*s\n", (int)strcspn(v, "\n"), v); }
     CHECK(run(run_runs_pre2, "run_runs_pre2", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);

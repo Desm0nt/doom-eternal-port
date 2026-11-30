@@ -163,6 +163,7 @@ static int pre2_on(void) { return etr_vkn_pre2_mode && etr_vkn_pre2_mode() && et
 #pragma weak etr_vkn_rec1_base
 #pragma weak etr_vkn_rec1_back
 #pragma weak etr_vkn_rec1_win
+#pragma weak etr_vkn_rec1_ask
 #pragma weak etr_vkn_rec1_note_q
 #pragma weak etr_vkn_rec1_note_set
 #pragma weak etr_vkn_runs_mode
@@ -174,6 +175,7 @@ int etr_vkn_sort_hooked(void) __attribute__((weak));   // hle_etr_vkn_sort.c: it
 static int runs_mode(void) { return etr_vkn_runs_mode && etr_vkn_runs_note && etr_vkn_runs_note_end && etr_vkn_sort_hooked && etr_vkn_sort_hooked() ? etr_vkn_runs_mode() : 0; }
 static int rec1_mode(void) { return etr_vkn_rec1_mode && etr_vkn_rec1_keep && etr_vkn_rec1_keep2 && etr_vkn_rec1_base && etr_vkn_rec1_mode() ? etr_vkn_rec1_mode() : 0; }
 static int rec1_on(void) { return rec1_mode() && etr_vkn_merge_dev_ok(); }
+static int r1_ask(void) { return etr_vkn_rec1_ask ? etr_vkn_rec1_ask() : 1; }   // [5.15в 30.11] DM_VK_NATIVE_REC1_ASK
 static int mrg_want(void) { return etr_vkn_merge_mode() || pre2_on() || rec1_on(); }   // [5.15] the merged modules / the window's room are needed
 #pragma weak etr_vkn_shc_mode
 #pragma weak etr_vkn_shc_atlas
@@ -3382,6 +3384,12 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     // [2.2 27.11] with the visibility counter armed (1, not verify) a run's commands carry the condition (instanceCount): the program needs no condition word
     const int fold1 = !plain && (mm || r1c) && etr_vkn_vis_fold_mode(i) == 1 && etr_vkn_vis_fold_armed(i);
     const int cplain = !plain && (mm || r1c) && (g->mrg.cond_word >= 0 || fold1) && etr_vkn_vis_draw_cond(r, &cw);
+    // [5.15в 30.11] a "в" draw the counter would carry, in a recording that is not armed: it asks (the take is refused - "no record, not
+    // armed" - and that arms the context's next recording, as the old path's fold_rec does). Without it a context whose "в" draws all go
+    // through the record (5.15) was never armed again after a quiet stretch (fast56: "from a counter record 0.0", the hidden drawn by the
+    // merged VS's condition - vertex work - instead of instanceCount 0); fast55 was re-armed only by old-path draws whose merged pipeline
+    // was still being built. DM_VK_NATIVE_REC1_ASK=1 (default), 0 = as before.
+    if (cplain && !fold1 && r1_ask() && etr_vkn_vis_fold_mode(i) == 1) { VkBuffer ab; VkDeviceSize ao; uint32_t *aw, af; (void)etr_vkn_vis_fold_take(i, 1, &ab, &ao, &aw, &af); }
     // [5.15] a draw with other visibility work (a query bracket, a conditional block): recorded at once too - rec1_draw makes its visibility
     // entry (etr_vkn_vis_draw_begin) right before its command, as the old path does (nothing is held: the order is the old path's)
     const int r1q = r1c && !plain && !cplain;
