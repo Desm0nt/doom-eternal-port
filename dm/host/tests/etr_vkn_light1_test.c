@@ -34,6 +34,8 @@ int vkn_rp_held(const vkn_rp_rec *r) { return r && r->hf; }
 uint64_t vkn_rp_work(const vkn_rp_rec *r) { return r ? r->work : 0; }
 uint32_t vkn_rp_pass_draws(const vkn_rp_rec *r) { return r && r->open ? r->pdraws : 0; }
 int vkn_rp_is_open(const vkn_rp_rec *r) { return r && r->open; }
+int vkn_rp_note_no_ds_write(vkn_rp_rec *r) { (void)r; return 0; }   // [5.3в] (the model has no FBDEPTH: etr_vkn_light1_flow_test runs the real pass layer)
+int vkn_rp_last_end(const vkn_rp_rec *r, int *fb) { (void)r; if (fb) *fb = 0; return VKN_RP_WHY_OTHER; }
 static void end(vkn_rp_rec *r) {
     if (!r->open) return;
     etr_vkn_light1_flush(r->ctx);   // (the flush hook: the sort's, which calls light1 first)

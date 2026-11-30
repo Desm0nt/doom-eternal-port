@@ -1,0 +1,29 @@
+; [5.4b 30.11] etr_vkn_vslite_test fixture: fragment inputs - location 0, an array of 2 at location 2, FragCoord (built-in)
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %i0 %i2 %fc %o
+               OpExecutionMode %main OriginUpperLeft
+               OpDecorate %i0 Location 0
+               OpDecorate %i2 Location 2
+               OpDecorate %fc BuiltIn FragCoord
+               OpDecorate %o Location 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+       %uint = OpTypeInt 32 0
+    %v4float = OpTypeVector %float 4
+     %uint_2 = OpConstant %uint 2
+         %a2 = OpTypeArray %v4float %uint_2
+   %ptr_I_v4 = OpTypePointer Input %v4float
+   %ptr_I_a2 = OpTypePointer Input %a2
+         %i0 = OpVariable %ptr_I_v4 Input
+         %i2 = OpVariable %ptr_I_a2 Input
+         %fc = OpVariable %ptr_I_v4 Input
+   %ptr_O_v4 = OpTypePointer Output %v4float
+          %o = OpVariable %ptr_O_v4 Output
+       %main = OpFunction %void None %fn
+          %e = OpLabel
+          %x = OpLoad %v4float %i0
+               OpStore %o %x
+               OpReturn
+               OpFunctionEnd

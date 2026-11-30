@@ -153,6 +153,15 @@ int vkn_rp_held(const vkn_rp_rec *r);
 // last barrier recorded: "the open pass is the only work since that barrier".
 uint64_t vkn_rp_work(const vkn_rp_rec *r);
 uint32_t vkn_rp_pass_draws(const vkn_rp_rec *r);   // draws (vkn_rp_inside*) of the open pass instance so far; 0 = none / not open
+// ---- [5.3в 30.11] (DM_VK_NATIVE_LIGHT1, dm/host/hle_etr_vkn_light1.c) ----
+// The ONE draw of the open pass so far is proven by the caller to write neither depth nor stencil (its pipeline is built from a state word
+// with no depth write and no stencil test) and the pass wrote neither yet (no CLEAR load, no clear): FBDEPTH (ghost5) then no longer counts
+// it as "a draw that could have written the depth unnoticed", so a later draw sampling that depth in place does not end the pass (memory =
+// the begin, as for the first draw of a pass). Returns 1 when FBDEPTH would have ended the pass at such a read (the flag was set), else 0.
+int vkn_rp_note_no_ds_write(vkn_rp_rec *r);
+// Why the last pass of r ended (VKN_RP_WHY_*); *fb: 0 = not a feedback read, else VKN_RP_FB_* (the read that ended it, vkn_rp_feedback).
+enum { VKN_RP_FB_NONE, VKN_RP_FB_COLOUR, VKN_RP_FB_DEPTH_IN_PLACE, VKN_RP_FB_DEPTH_WRITTEN };
+int vkn_rp_last_end(const vkn_rp_rec *r, int *fb);
 // (the current set: vkn_rp_cur, 4.3; restored with vkn_rp_targets)
 
 // ---- [4.2 27.11] the pass plan (DM_VK_NATIVE_PLAN; the game side sets it at install, the core's default is 0 = package 2.4 as it was) ----

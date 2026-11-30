@@ -169,7 +169,8 @@ void etr_vkn_sort_flush(int ctx) {
 }
 void etr_vkn_sort_flush_held(int ctx) { if (ctx >= 0 && ctx < CTX_N && g_l[ctx].n) replay(ctx, &g_l[ctx]); }   // [3.6б 27.11]
 void etr_vkn_light1_flush(int ctx) __attribute__((weak));   // [4.4 29.11] hle_etr_vkn_light1.c: a held light first (it came before any held draw)
-static void flush_hook(uint32_t ctx) { if (etr_vkn_light1_flush) etr_vkn_light1_flush((int)ctx); etr_vkn_sort_flush((int)ctx); }
+void etr_vkn_pre2_flush(int ctx, int why) __attribute__((weak));   // [5.4 30.11] hle_etr_vkn_pre2.c: the held "в" series (after the sort: it records the sort first anyway)
+static void flush_hook(uint32_t ctx) { if (etr_vkn_light1_flush) etr_vkn_light1_flush((int)ctx); etr_vkn_sort_flush((int)ctx); if (etr_vkn_pre2_flush) etr_vkn_pre2_flush((int)ctx, 0 /* ETR_PRE2_W_PASS */); }
 int etr_vkn_sort_hooked(void) { return g_inst; }   // [4.4] the pass layer's flush hook is this file's
 int etr_vkn_sort_take(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p) { return etr_vkn_sort_take_mx(ctx, cb, p, NULL); }
 int etr_vkn_sort_take_mx(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr_vkn_mx *x) {
