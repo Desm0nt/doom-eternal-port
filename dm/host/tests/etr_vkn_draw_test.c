@@ -718,6 +718,72 @@ static void run_v(void) {
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
     fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
 }
+// ---- [5.13 30.11] the "в" writer's stamp in push constants (DM_VK_NATIVE_VIS_WPC): the pre-pass of frame_w = NB brackets of the depth-only
+// program B, one of program A (its own fragment stage: no writer), two more of B. =1: the writer's set (set 3) bound with offset 0 once
+// for the first B run and once after A (another program layout at set 2 disturbs set 3), every writer draw pushes its bracket's stamp at
+// byte 16 = the stamp the old path names (its ring entry holds it); =2: the set again per bracket at the bracket's ring entry AND the push;
+// =0: the set per bracket, nothing pushed at byte 16. The validator stays clean (the set compatible, the push range covers the module).
+enum { WPC_NB = 4 };
+static void frame_w(int slot) {
+    for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][slot], UINT64_MAX); begin(cbuf(c, slot)); }
+    void *c5 = cbuf(5, slot); g_cb5 = etr_vkn_rec_cb(etr_vkn_rec_cur(c5));
+    const NVNbufferRange v0 = {A(0x2000), 64 * 16};
+    engine_cache(5, NULL, &g_tex[CTX_N], 0x4000); setrt(c5, NULL, &g_tex[CTX_N]);
+    bind_prog(c5, g_prog[1]);
+    const NVNbufferRange b1 = {A(0x1500), 256}; bind_ubos(c5, NVN_SHADER_STAGE_VERTEX, 1, 1, &b1);
+    bind_vbs(c5, 0, 1, &v0);
+    for (int s = 0; s < WPC_NB; s++) { reset_c(c5); draw_el(c5, NVN_INDEX_TYPE_UNSIGNED_INT, 3, A(0x3000)); report_c(c5, A(SURF) + 32 * s); }
+    bind_prog(c5, g_prog[0]);
+    reset_c(c5); draw_el(c5, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, A(0x3000)); report_c(c5, A(SURF) + 32 * WPC_NB);
+    bind_prog(c5, g_prog[1]); bind_ubos(c5, NVN_SHADER_STAGE_VERTEX, 1, 1, &b1);
+    for (int s = 0; s < 2; s++) { reset_c(c5); draw_el(c5, NVN_INDEX_TYPE_UNSIGNED_INT, 3, A(0x3000)); report_c(c5, A(SURF) + 32 * (WPC_NB + 1 + s)); }
+    for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, slot))); qfence(&g_slot_sync[c][slot]); }
+    qfence(&g_frame_sync[slot]); flush();
+    swait(&g_frame_sync[slot], UINT64_MAX);
+}
+static int g_wpc_mode;
+static void run_wpc(void) {
+    mk_feat_vis = 1; mk_cond_ext = 1; dm_vk_cond_render = 1;
+    setenv("DM_VK_NATIVE_VIS", "3", 1); char m[4]; snprintf(m, sizeof m, "%d", g_wpc_mode); setenv("DM_VK_NATIVE_VIS_WPC", m, 1);
+    setup(NULL);
+    *(uint64_t *)(B + 0x76a2978) = A(SURF);
+    frame_w(0);   // (the first bracket of the context is not guessed yet)
+    CHECK_EQ(etr_vkn_vis_stat("wpc"), (uint64_t)g_wpc_mode);
+    g_since = mk_seq; const uint64_t sb0 = etr_vkn_draw_stat("w_sbind"), sk0 = etr_vkn_draw_stat("w_skept"), wv0 = etr_vkn_draw_stat("w_var");
+    frame_w(1);
+    const int nw = WPC_NB + 2;
+    CHECK_EQ(etr_vkn_draw_stat("w_var") - wv0, (uint64_t)nw);
+    int binds = 0; for (mk_ev e; sets_at(g_cb5, 3, &e, binds); binds++) {}
+    const uint32_t al = (uint32_t)vkn_device()->props.limits.minUniformBufferOffsetAlignment;
+    const uint8_t *ring = vkn_vis_test_buf("stamp");
+    CHECK(ring != NULL);
+    // the pushes of the writer draws (layouts with 4 sets: the writer's), their stamps at byte 16
+    uint32_t st[16]; int np = 0;
+    { pthread_mutex_lock(&mk_mu);
+      for (uint64_t q = g_since; q < mk_seq; q++) { const mk_ev *e = mk_ev_at(q); if (!e || e->cb != g_cb5 || e->op != MK_E_PUSH) continue;
+          mk_obj *l = mk_any(e->a[0]); if (l && l->nset == 4 && np < 16) st[np++] = e->pcx[4]; }
+      pthread_mutex_unlock(&mk_mu); }
+    if (g_wpc_mode == 1) {
+        CHECK_EQ(binds, 2); CHECK_EQ(etr_vkn_draw_stat("w_sbind") - sb0, 2); CHECK_EQ(etr_vkn_draw_stat("w_skept") - sk0, (uint64_t)nw - 2);
+        for (int k = 0; k < binds; k++) { mk_ev e; CHECK(sets_at(g_cb5, 3, &e, k)); CHECK(e.a[1] == MK_H(vkn_vis_v_set())); CHECK_EQ(e.n, 1); CHECK_EQ(e.dyn[0], 0); }
+    } else {
+        CHECK_EQ(binds, nw);
+        for (int k = 0; k < binds; k++) { mk_ev e; CHECK(sets_at(g_cb5, 3, &e, k)); CHECK(e.dyn[0] % al == 0);
+            const uint32_t at = ring ? *(const uint32_t *)(ring + e.dyn[0]) : 0;   // the bracket's ring entry holds its stamp
+            if (g_wpc_mode == 2) { CHECK(k < np && at == st[k]); } else CHECK(at != 0); }
+    }
+    if (g_wpc_mode) {
+        CHECK_EQ(np, nw); CHECK_EQ(etr_vkn_draw_stat("w_pc") >= (uint64_t)nw, 1);
+        for (int k = 0; k < np; k++) { CHECK(st[k] != 0); if (k) CHECK(st[k] > st[k - 1]);   // a new stamp per bracket
+            CHECK(ring && *(const uint32_t *)(ring + (uint64_t)(st[k] & (VKN_VIS_RING - 1)) * al) == st[k]); }   // = the stamp the old path binds
+        mk_ev p; CHECK(nth_op(g_cb5, MK_E_BIND_PIPE, 0, &p));
+        int found = 0; for (int k = 0; nth_op(g_cb5, MK_E_BIND_PIPE, k, &p); k++) { mk_obj *o = mk_obj_of(p.a[0]); if (o && o->gp.nst == 2 && o->gp.module[1] == vkn_vis_v_module(3)) { found = 1; mk_obj *mo = mk_any(MK_H(o->gp.module[1])); CHECK(mo && mo->pcvar); } }
+        CHECK(found);   // the writer variant with the push-constant module
+    } else { for (int k = 0; k < np; k++) CHECK_EQ(st[k], 0); CHECK_EQ(etr_vkn_draw_stat("w_pc"), 0); }
+    etr_vkn_vis_census(); etr_vkn_draw_census();
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "WPC %d binds %d pushes %d\nVAL %d MK %d\n", g_wpc_mode, binds, np, mk_val_errors, mk_errors);
+}
 // ---- [2.2 27.11] the shading draws under "в" conditions through the visibility counter (draw_body: a record, an indirect draw, no block)
 void vkCmdDispatchIndirect(VkCommandBuffer cb, VkBuffer b, VkDeviceSize off) {   // (the mock lacks it: the apply of the counter)
     pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdDispatchIndirect", MK_E_DISPATCH); e->a[3] = MK_H(b); e->off[0] = off; e->u[7] = 1;
@@ -1806,6 +1872,11 @@ int main(void) {
     CHECK(run(run_pool3d0, "run_pool3d0", out, sizeof out) == 0); HAS("DM_VK_NATIVE_POOL3D=0"); HAS(RED "[vkn] draw: graphics program"); HAS("3D pool array");   // [хвосты 26.11]
     CHECK(run(run_v, "run_v", out, sizeof out) == 0); HAS("scheme 3 = \"в\" (the pre-pass flag)");   // (the PERF / draw-part lines need presents: the stats above)
     HAS("\"в\" writer: variant draws 3, own fragment stage (unknown) 2, variant failed 0"); HAS("byte-index draws widened 2 (12 indices)"); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+    for (g_wpc_mode = 0; g_wpc_mode <= 2; g_wpc_mode++) {   // [5.13 30.11]
+        CHECK(run(run_wpc, "run_wpc", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+        char w[64]; snprintf(w, sizeof w, "DM_VK_NATIVE_VIS_WPC=%d in effect %d", g_wpc_mode, g_wpc_mode); HAS(w);
+        if (g_wpc_mode == 2) HAS("[vkn] vis \"в\" writer stamp verify [5.13]: fragments whose pushed stamp differs from the ring's 0");
+    }
     CHECK(run(run_fold, "run_fold", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("[vkn] vis fold [2.2]: DM_VK_NATIVE_VIS_FOLD=1");   // [2.2 27.11]
     CHECK(run(run_passkey, "run_passkey", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     { const char *a = strstr(out, "AKEY "); char want[160] = "?"; if (a) snprintf(want, sizeof want, "OPAQUE pass fs=%.16s RGBA8 +D32FS8 64x32", a + 5); HAS(want); }
