@@ -228,6 +228,8 @@ static int np0_check(const char *when) {
 
 void etr_vkn_merge_install(void) __attribute__((weak));   // [3.6б 27.11] hle_etr_vkn_merge.c
 void etr_vkn_merge_census(void) __attribute__((weak));
+void etr_vkn_pre2_install(void) __attribute__((weak));   // [5.4 30.11] hle_etr_vkn_pre2.c
+void etr_vkn_pre2_census(void) __attribute__((weak));
 void etr_vkn_sort_install(void) __attribute__((weak));   // [3.6 / 3.8 26.11] hle_etr_vkn_sort.c
 void etr_vkn_tricull_install(const void *main_base, uint64_t text_end) __attribute__((weak));   // [3.15 26.11] hle_etr_vkn_tricull.c
 void etr_vkn_ncull_install(void) __attribute__((weak));   // [3.15б 27.11] hle_etr_vkn_ncull.c
@@ -271,6 +273,7 @@ static void *census_thread(void *arg) {
         if (g_mode == VKN_NATIVE && etr_vkn_sort_census) etr_vkn_sort_census();   // [3.6 / 3.8 26.11] the sort, the pass census
         if (g_mode == VKN_NATIVE && etr_vkn_light1_census) etr_vkn_light1_census();   // [4.4 29.11] light + fog application in one pass
         if (g_mode == VKN_NATIVE && etr_vkn_merge_census) etr_vkn_merge_census();   // [3.6б 27.11] the merge
+        if (g_mode == VKN_NATIVE && etr_vkn_pre2_census) etr_vkn_pre2_census();   // [5.4 30.11] the series of hidden shading draws
         if (g_mode == VKN_NATIVE && etr_vkn_shc_census) etr_vkn_shc_census();   // [4.6 27.11] the shadow cache
         if (g_mode == VKN_NATIVE && etr_vkn_post_census) etr_vkn_post_census();   // [4.3 28.11] the reduction chains as compute
         if (g_mode == VKN_NATIVE) etr_vkn_make_census();   // [3.1] created N of N by our functions
@@ -328,6 +331,7 @@ void etr_vkn_after_load(void) {
     if (g_mode == VKN_NATIVE && etr_vkn_ncull_install) etr_vkn_ncull_install();   // [3.15б 27.11] hle_etr_vkn_ncull.c: DM_VK_NATIVE_CULL (the kernel is made at the first program with a culling GS)
     if (g_mode == VKN_NATIVE && etr_vkn_sort_install) etr_vkn_sort_install();   // [3.6 / 3.8 26.11] hle_etr_vkn_sort.c: DM_VK_NATIVE_SORT / _PREMERGE / _PCEN (after the profiler)
     if (g_mode == VKN_NATIVE && etr_vkn_merge_install) etr_vkn_merge_install();   // [3.6б 27.11] hle_etr_vkn_merge.c: DM_VK_NATIVE_MERGE / _MAX
+    if (g_mode == VKN_NATIVE && etr_vkn_pre2_install) etr_vkn_pre2_install();   // [5.4 30.11] hle_etr_vkn_pre2.c: DM_VK_NATIVE_PRE2 / _N / _KEY
     if (g_mode == VKN_NATIVE && etr_vkn_light1_install) etr_vkn_light1_install();   // [4.4 29.11] hle_etr_vkn_light1.c: DM_VK_NATIVE_LIGHT1 (after the sort: its flush hook)
     if (g_mode == VKN_NATIVE && etr_vkn_shc_install) etr_vkn_shc_install();   // [4.6 27.11] hle_etr_vkn_shcache.c: DM_VK_NATIVE_SHCACHE / _KB / _VN
     if (g_mode == VKN_NATIVE && etr_vkn_post_install) etr_vkn_post_install();   // [4.3 28.11] hle_etr_vkn_post.c: DM_VK_NATIVE_POST / _KEYS

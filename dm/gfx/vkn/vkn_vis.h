@@ -162,6 +162,12 @@ int vkn_vis_c_armed(const vkn_vis_rec *v);
 int vkn_vis_c_take(vkn_vis_rec *v, uint32_t n, VkBuffer *buf, VkDeviceSize *off, uint32_t **cmd, uint32_t *first);
 // Entry of record rec: its condition word ((pred slot + 1) | inverted << 31) and its source (a device address, 0 = the CPU's words).
 void vkn_vis_c_cond(vkn_vis_rec *v, uint32_t rec, uint32_t cw, uint64_t src);
+// [5.4 30.11] roadmap 5.4 (hle_etr_vkn_pre2.c): a 32-bit tag in entry word 3 of record rec (the apply ignores it); the region words of a
+// ring slot (read at the slot's next recording begin, before vkn_vis_c_begin: the GPU finished it - the verdict is record word 1, the
+// shadow in mode 2); on = a host barrier after the recording's draws so the CPU sees the apply's writes (mode 1).
+void vkn_vis_c_tag(vkn_vis_rec *v, uint32_t rec, uint32_t tag);
+uint32_t *vkn_vis_c_words(const vkn_vis_rec *v, uint32_t slot, uint32_t *cap);   // (the reader may zero word 3: read once)
+void vkn_vis_c_host(int on);
 uint64_t vkn_vis_c_addr(VkBuffer b);   // the device address of a buffer made with SHADER_DEVICE_ADDRESS (0 = none / no bda)
 // The apply in C (the shader's rule; host tests play the GPU with it). words = the region (vkn_vis_test_cbuf), pred = the predicates,
 // src(addr) = the source's 5 words (NULL: sources not followed), step 1 = the apply, 3 = the verify check; st += the counters.

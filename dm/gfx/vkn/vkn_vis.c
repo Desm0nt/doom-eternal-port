@@ -637,6 +637,14 @@ int vkn_vis_c_take(vkn_vis_rec *v, uint32_t n, VkBuffer *buf, VkDeviceSize *off,
     ST(c_recs, n);
     return 0;
 }
+// [5.4 30.11] the predictor's tag of record rec (entry word 3: the apply never reads it; hle_etr_vkn_pre2.c reads it back with the verdict)
+void vkn_vis_c_tag(vkn_vis_rec *v, uint32_t rec, uint32_t tag) {
+    if (!v || !v->con || rec >= __atomic_load_n(&v->cn, RLX)) return;
+    ((uint32_t *)v->creg[v->slot].cpu)[VKN_VIS_C_HDR + 4ull * rec + 3] = tag;
+}
+static int g_c_host;   // [5.4 30.11] the apply's verdicts are read by the CPU (a host barrier at the recording's end)
+void vkn_vis_c_host(int on) { g_c_host = on != 0; }
+uint32_t *vkn_vis_c_words(const vkn_vis_rec *v, uint32_t slot, uint32_t *cap) { return vkn_vis_test_cbuf(v, slot, cap); }
 void vkn_vis_c_cond(vkn_vis_rec *v, uint32_t rec, uint32_t cw, uint64_t src) {
     if (!v || !v->con || rec >= __atomic_load_n(&v->cn, RLX)) return;
     uint32_t *e = (uint32_t *)v->creg[v->slot].cpu + VKN_VIS_C_HDR + 4ull * rec;
@@ -647,6 +655,8 @@ static void c_end(vkn_vis_rec *v) {
     if (!v->con) return;
     uint32_t *w = v->creg[v->slot].cpu;
     w[0] = (v->cn + 63) / 64; w[1] = 1; w[2] = 1; w[3] = v->cn;   // (the GPU reads them after the submit)
+    if (g_c_host && v->cn && g.c_mode == VKN_VIS_C_ON)   // [5.4 30.11] the apply's instanceCounts -> the host (read at the slot's next begin)
+        mem_dep(v->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
     if (g.c_mode == VKN_VIS_C_VERIFY && v->cn) {   // the check: the shadows (the apply) and the copies against pred / the sources now
         mem_dep(v->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
         c_dispatch(v, 3);
