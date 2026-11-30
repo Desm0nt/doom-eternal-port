@@ -40,6 +40,7 @@
 #include "../hle_etr_vkn_merge.h"   // [3.6б]
 #include "../hle_etr_vkn_vb1.h"    // [1.4 27.11]
 #include "../hle_etr_vkn_pre2.h"   // [5.4 30.11]
+#include "../hle_etr_vkn_rec1.h"   // [5.15 30.11]
 #include <math.h>
 #include "../../gfx/vkn/tests/vkn_mock_vk.h"
 #include <sys/stat.h>
@@ -1074,6 +1075,8 @@ static int merge_journal(VkCommandBuffer cb, mdr *out, int cap, int *ncmd) {
 }
 static void run_merge(void) {
     setenv("DM_VK_NATIVE_SORT", "0", 1); setenv("DM_VK_NATIVE_PC16", "1", 1);
+    setenv("DM_VK_NATIVE_REC1", "0", 1);   // [5.15 30.11] (the base = the old path; REC1 has run_rec1)
+    setenv("DM_VK_NATIVE_WARM", "0", 1);   // [5.15 30.11] (the warm-up lists merged pipelines now: an earlier run's list would pre-build M's and "built" stays 0)
     setup(NULL); bundle_pc16();
     etr_vkn_merge_test_reset(1, 256);   // (before the program is built: its merged modules are made at its build)
     const uint8_t *p[1] = {g_ctrl[7]}; set_shaders(g_progM, 1, p); etr_vkn_draw_drain();
@@ -1183,12 +1186,14 @@ static int ind_draws(VkCommandBuffer cb, uint32_t *n, uint64_t *off, int cap) {
     pthread_mutex_unlock(&mk_mu);
     return k;
 }
+static int g_p2_r1 = -1;   // [5.15 30.11] DM_VK_NATIVE_REC1 of the case (-1: the default)
 static void run_pre2_case(int mode) {
     mk_feat_vis = 1; mk_cond_ext = 1; dm_vk_cond_render = 1;
     setenv("DM_VK_NATIVE_VIS", "3", 1); setenv("DM_VK_NATIVE_SORT", "0", 1); setenv("DM_VK_NATIVE_PC16", "1", 1);
     setenv("DM_VK_NATIVE_PRE2", mode ? "1" : "0", 1);
     setup(NULL); bundle_pc16();
     etr_vkn_merge_test_reset(0, 256); etr_vkn_merge_test_dev(1, 32);   // (MERGE=0; the merged pipelines built at once; the device check as run_merge's)
+    if (g_p2_r1 >= 0) etr_vkn_rec1_test_set(g_p2_r1);   // [5.15 30.11]
     const uint8_t *p[1] = {g_ctrl[7]}; set_shaders(g_progM, 1, p); etr_vkn_draw_drain();
     for (uint32_t k = 0; k < PC_SZ / 4; k++) ((uint32_t *)(g_mem + PC_BUF))[k] = pat(k);
     for (int k = 0; k < 16; k++) ((uint16_t *)(g_mem + 0x3000))[k] = (uint16_t)k;
@@ -1236,6 +1241,115 @@ static void run_pre2_case(int mode) {
 }
 static void run_pre2(void) { run_pre2_case(1); }
 static void run_pre2_0(void) { run_pre2_case(0); }
+// ---- [5.15 30.11] DM_VK_NATIVE_REC1 (hle_etr_vkn_rec1.h) on the draw path. (1) The merge's frame (M on context 5 = the pre-pass: 7 draws,
+// each with its own slot-0 block, 16 bytes, index offset and vertex offset; the 7th half a stride off) at MERGE=0 with REC1=0 (the base),
+// 1 and 2, twice: 256-byte blocks 256 apart (one window: ONE bind of the window set for the 7 draws) and the engine's 64 KB ranges 16 KB
+// apart (4 deltas a window: the 5th draw binds it again - 2 binds). =1: 7 plain vkCmdDrawIndexed reading their records (firstInstance j of
+// binding 14); the list of what every draw reads (its index bytes, stream offset, every dynamic offset = the bound one + the record's delta,
+// its 16 bytes from the record) equal to the base's; =2: the base journal, 7 records checked, 0 mismatches, the binds =1 would make.
+// (2) OPAQUE: the 5.4 case at PRE2=0 (8 surfaces of M on context 7 under "в" conditions the counter carries) at REC1=0 / 1: every surface
+// one command a frame, what is drawn = what is visible; at =1 the commands are the counter's records with firstInstance (the fold).
+static int frame_r1(int slot, int n, uint64_t base, uint64_t step, uint64_t range) {
+    for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][slot], UINT64_MAX); begin(cbuf(c, slot)); }
+    void *c5 = cbuf(5, slot); g_cb5 = etr_vkn_rec_cb(etr_vkn_rec_cur(c5));
+    engine_cache(5, NULL, &g_tex[CTX_N], 0x2000); setrt(c5, NULL, &g_tex[CTX_N]); set4(i_vp, c5, 0, 0, 64, 32);
+    bind_prog(c5, g_progM);
+    bind_ubo(c5, NVN_SHADER_STAGE_VERTEX, 8, A(PC_BUF), PC_SZ);
+    for (int k = 0; k < n; k++) {
+        const NVNbufferRange r0 = {A(base + step * (uint64_t)k), range}, v0 = {A(0x2000 + 16 * (uint64_t)k + (k == n - 1 ? 8 : 0)), 64 * 16};
+        bind_ubos(c5, NVN_SHADER_STAGE_VERTEX, 0, 1, &r0); bind_vbs(c5, 0, 1, &v0);
+        update_ubo(c5, A(PC_BUF), PC_SZ, 0, 16, k_pd[k % 4]);
+        draw_el(c5, NVN_INDEX_TYPE_UNSIGNED_SHORT, 3 + k % 2, A(0x3000) + 2 * (uint64_t)k);
+    }
+    for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, slot))); qfence(&g_slot_sync[c][slot]); }
+    qfence(&g_frame_sync[slot]); flush(); swait(&g_frame_sync[slot], UINT64_MAX);
+    return n;
+}
+// the draws of cb since g_since as they read (rec 1: each direct draw reads its record at binding 14, firstInstance x 48 bytes: words 0..3
+// its VS bytes, 8 / 9 the deltas of the dynamic blocks 0 / 1); *nset = binds of the program set (set 2), *nfi = draws with firstInstance != 0
+static int r1_journal(VkCommandBuffer cb, mdr *out, int cap, int rec, int *nset, int *nfi) {
+    int nd = 0; *nset = 0; *nfi = 0;
+    uint64_t ibo = 0, vbo = 0, rbuf = 0, roff = 0; uint32_t dyn[4] = {0}, ndyn = 0, pc[8] = {0};
+    pthread_mutex_lock(&mk_mu);
+    for (uint64_t q = g_since; q < mk_seq; q++) {
+        const mk_ev *e = mk_ev_at(q); if (!e || e->cb != cb) continue;
+        if (e->op == MK_E_BIND_IB) ibo = e->off[0];
+        if (e->op == MK_E_BIND_VB) for (uint32_t i = 0; i < e->u[1] && i < 4; i++) { if (e->u[0] + i == 0) vbo = e->off[i]; if (e->u[0] + i == 14) { rbuf = e->a[i]; roff = e->off[i]; } }
+        if (e->op == MK_E_BIND_SETS && e->u[1] == 2) { ndyn = e->n > 4 ? 4 : e->n; memcpy(dyn, e->dyn, 4 * ndyn); (*nset)++; }
+        if (e->op == MK_E_PUSH) memcpy(pc, e->pcx, 32);
+        if (e->op != MK_E_DRAW_IDX || e->a[3] || nd >= cap) continue;
+        mdr *d = &out[nd++]; memset(d, 0, sizeof *d);
+        d->count = e->u[0]; d->ibo = ibo + 2ull * e->u[2]; d->vbo = vbo + 16ull * (int32_t)e->u[3]; d->ndyn = ndyn;
+        if (e->u[4]) (*nfi)++;
+        if (rec) {
+            mk_obj *rbo = mk_find(rbuf, MK_BUFFER);
+            if (!rbo || !rbo->cpu) { nd = -1; break; }
+            const uint32_t *r = (const uint32_t *)((const uint8_t *)rbo->cpu + roff) + 12ull * e->u[4];
+            for (uint32_t k = 0; k < ndyn; k++) d->dyn[k] = dyn[k] + (k < 2 ? 16u * (r[8 + k] & 0xffff) : 0);
+            memcpy(d->pc, r, 16);
+        } else { memcpy(d->dyn, dyn, 4 * ndyn); memcpy(d->pc, pc, 16); }
+    }
+    pthread_mutex_unlock(&mk_mu);
+    return nd;
+}
+static int mdr_same(const mdr *a, const mdr *b) {
+    return a->count == b->count && a->ibo == b->ibo && a->vbo == b->vbo && a->ndyn == b->ndyn && !memcmp(a->dyn, b->dyn, 4 * a->ndyn) && !memcmp(a->pc, b->pc, 16);
+}
+static void run_rec1(void) {
+    setenv("DM_VK_NATIVE_SORT", "0", 1); setenv("DM_VK_NATIVE_PC16", "1", 1);
+    setup(NULL); bundle_pc16();
+    etr_vkn_merge_test_reset(0, 256); etr_vkn_merge_test_dev(1, 32);   // (MERGE=0, the merged pipelines built at once, the device's multi-draw)
+    etr_vkn_rec1_test_set(1);   // (before the program is built: its merged modules are made at its build)
+    const uint8_t *p[1] = {g_ctrl[7]}; set_shaders(g_progM, 1, p); etr_vkn_draw_drain();
+    for (uint32_t k = 0; k < PC_SZ / 4; k++) ((uint32_t *)(g_mem + PC_BUF))[k] = pat(k);
+    for (int k = 0; k < 16; k++) ((uint16_t *)(g_mem + 0x3000))[k] = (uint16_t)k;
+    enum { N = 7 };
+    for (int cs = 0; cs < 2; cs++) {
+        const uint64_t base = cs ? 0x10000 : 0x1100, step = cs ? 0x4000 : 256, range = cs ? 0x10000 : 256;
+        const int wantb = cs ? 2 : 1;
+        mdr b0[16], b1[16], b2[16]; int s0 = 0, s1 = 0, s2 = 0, f0 = 0, f1 = 0, f2 = 0;
+        etr_vkn_rec1_test_set(0); g_since = mk_seq; frame_r1(0, N, base, step, range);
+        const int n0 = r1_journal(g_cb5, b0, 16, 0, &s0, &f0);
+        CHECK_EQ(etr_vkn_rec1_stat("draws"), 0);
+        etr_vkn_rec1_test_set(1); g_since = mk_seq; frame_r1(1, N, base, step, range);
+        const int n1 = r1_journal(g_cb5, b1, 16, 1, &s1, &f1);
+        CHECK_EQ(etr_vkn_rec1_stat("draws"), N); CHECK_EQ(etr_vkn_rec1_stat("old"), 0); CHECK_EQ(etr_vkn_rec1_stat("fold"), 0);
+        CHECK_EQ(etr_vkn_rec1_stat("binds"), wantb); CHECK_EQ(etr_vkn_rec1_stat("chunks"), 1);
+        CHECK_EQ(etr_vkn_rec1_stat("bind:7"), 1);                 // ETR_R1_FIRST
+        CHECK_EQ(etr_vkn_rec1_stat("bind:5"), (uint64_t)cs);      // ETR_R1_ABOVE: the 5th draw past the 64 KB window
+        etr_vkn_rec1_census();
+        etr_vkn_rec1_test_set(2); g_since = mk_seq; frame_r1(0, N, base, step, range);
+        const int n2 = r1_journal(g_cb5, b2, 16, 0, &s2, &f2);
+        CHECK_EQ(etr_vkn_rec1_stat("checks"), N); CHECK_EQ(etr_vkn_rec1_stat("bad"), 0); CHECK_EQ(etr_vkn_rec1_stat("shbinds"), wantb); CHECK_EQ(etr_vkn_rec1_stat("binds"), 0);
+        etr_vkn_rec1_census();
+        CHECK_EQ(n0, N); CHECK_EQ(n1, N); CHECK_EQ(n2, N);
+        CHECK_EQ(s0, N); CHECK_EQ(s1, wantb); CHECK_EQ(s2, N);   // the program set: every draw (the base, =2) / once a window (=1)
+        CHECK_EQ(f0, 0); CHECK_EQ(f1, N - 1); CHECK_EQ(f2, 0);   // =1: firstInstance 0..6 (one chunk)
+        int same1 = n1 == n0, same2 = n2 == n0;
+        for (int k = 0; k < n0 && k < n1 && k < n2; k++) {
+            const int e1 = mdr_same(&b0[k], &b1[k]), e2 = mdr_same(&b0[k], &b2[k]);
+            if (!e1) fprintf(stderr, "rec1 case %d draw %d: base count %u ibo %llu vbo %llu dyn %u/%u pc %x | record count %u ibo %llu vbo %llu dyn %u/%u pc %x\n", cs, k, b0[k].count,
+                             (unsigned long long)b0[k].ibo, (unsigned long long)b0[k].vbo, b0[k].dyn[0], b0[k].dyn[1], b0[k].pc[0], b1[k].count, (unsigned long long)b1[k].ibo,
+                             (unsigned long long)b1[k].vbo, b1[k].dyn[0], b1[k].dyn[1], b1[k].pc[0]);
+            same1 &= e1; same2 &= e2;
+        }
+        CHECK(same1); CHECK(same2); CHECK_EQ(b0[0].ndyn, 2);
+        CHECK(b0[1].dyn[0] == b0[0].dyn[0] + step && b0[2].vbo == b0[0].vbo + 32 && b0[3].ibo == b0[0].ibo + 6);   // (the frame varies what it should)
+        fprintf(stderr, "REC1 case %d: program set binds base %d, =1 %d, =2 %d; draws with firstInstance %d / %d / %d\n", cs, s0, s1, s2, f0, f1, f2);
+    }
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+static void run_rec1_fold_case(int m) {
+    g_p2_r1 = m; run_pre2_case(0);
+    if (m == 1) { CHECK(etr_vkn_rec1_stat("fold") >= 40); CHECK(etr_vkn_rec1_stat("draws") >= 80); CHECK_EQ(etr_vkn_rec1_stat("bad"), 0); }
+    else CHECK_EQ(etr_vkn_rec1_stat("draws"), 0);
+    etr_vkn_rec1_census();
+    fprintf(stderr, "REC1FOLD %d: record draws %llu (from a counter record %llu), window set binds %llu, old path %llu\n", m, (unsigned long long)etr_vkn_rec1_stat("draws"),
+            (unsigned long long)etr_vkn_rec1_stat("fold"), (unsigned long long)etr_vkn_rec1_stat("binds"), (unsigned long long)etr_vkn_rec1_stat("old"));
+}
+static void run_rec1_fold(void) { run_rec1_fold_case(1); }
+static void run_rec1_fold0(void) { run_rec1_fold_case(0); }
 // ---- [mrg3 27.11] the merge's CPU on frames like the phone's: runs of L draws (a stream half a stride off ends a run: the next group
 // starts at the other residue), L = 1 (every draw alone), 3 (the phone's ~2.4 / 3.7 a run), 200 (one run). ETR_MBENCH=1 runs it alone
 // (no fork: gprof / timing), the test runs it once (MBENCH lines). us a draw of context 5's draws and its end, MERGE=0 against 1.
@@ -1261,6 +1375,7 @@ static double frame_mb(int slot, int n, int L) {
 }
 static void run_mbench(void) {
     setenv("DM_VK_NATIVE_SORT", "0", 1); setenv("DM_VK_NATIVE_PC16", "1", 1);
+    setenv("DM_VK_NATIVE_REC1", "0", 1);   // [5.15 30.11] (MERGE against the old path)
     setup(NULL); bundle_pc16();
     etr_vkn_merge_test_reset(1, 256);
     const uint8_t *p[1] = {g_ctrl[7]}; set_shaders(g_progM, 1, p); etr_vkn_draw_drain();
@@ -1305,6 +1420,7 @@ static int vb_binds(VkCommandBuffer cb, uint32_t binding, int *nvo) {
 }
 static void run_vb1(void) {
     setenv("DM_VK_NATIVE_SORT", "0", 1); setenv("DM_VK_NATIVE_PC16", "1", 1);
+    setenv("DM_VK_NATIVE_REC1", "0", 1);   // [5.15 30.11] (VB1 of the old path and of MERGE's runs)
     setup(NULL); bundle_pc16();
     CHECK_EQ(etr_vkn_vb1_mode(), 1);   // (the default)
     etr_vkn_merge_test_reset(1, 256);
@@ -1893,6 +2009,11 @@ int main(void) {
     HAS("[vkn] merge/10s [3.6б] (MERGE=1, device ok)"); HAS("programs since start: merged 1");
     CHECK(run(run_pre2, "run_pre2", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("[vkn] pre2 (5.4): DM_VK_NATIVE_PRE2=1"); HAS("[vkn] pre2/10s [5.4] (PRE2=1");   // [5.4 30.11]
     CHECK(run(run_pre2_0, "run_pre2_0", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("[vkn] pre2 (5.4): DM_VK_NATIVE_PRE2=0");
+    CHECK(run(run_rec1, "run_rec1", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("[vkn] rec1 [5.15]/10s (REC1=1"); HAS("[vkn] rec1 [5.15]/10s (REC1=2");   // [5.15 30.11]
+    { const char *v = out; while ((v = strstr(v, "REC1 case"))) { printf("%.*s\n", (int)strcspn(v, "\n"), v); v++; } }
+    CHECK(run(run_rec1_fold, "run_rec1_fold", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+    { const char *v = strstr(out, "REC1FOLD"); if (v) printf("%.*s\n", (int)strcspn(v, "\n"), v); }
+    CHECK(run(run_rec1_fold0, "run_rec1_fold0", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     { const char *mb = strstr(out, "MERGEBENCH"); if (mb) { const char *e = strchr(mb, '\n'); printf("%.*s\n", e ? (int)(e - mb) : 200, mb); } }   // [3.6б-2]
     CHECK(run(run_mbench, "run_mbench", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);   // [mrg3 27.11] the bench (MBENCH lines with ETR_TEST_VERBOSE)
     for (const char *m = strstr(out, "MBENCH L="); m; m = strstr(m + 1, "MBENCH L=")) { const char *e = strchr(m, 10); printf("%.*s%c", e ? (int)(e - m) : (int)strlen(m), m, 10); }

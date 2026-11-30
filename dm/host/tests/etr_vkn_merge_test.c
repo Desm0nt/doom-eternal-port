@@ -15,6 +15,7 @@
 #include "../../gfx/vkn/vkn.h"
 #include "../hle_etr_vkn.h"
 #include "../hle_etr_vkn_merge.h"
+#include "../hle_etr_vkn_rec1.h"   // [5.15 30.11]
 
 static int g_checks, g_fails;
 #define CHECK(c) do { __atomic_add_fetch(&g_checks, 1, __ATOMIC_RELAXED); if (!(c)) { __atomic_add_fetch(&g_fails, 1, __ATOMIC_RELAXED); fprintf(stdout, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -221,6 +222,64 @@ static void run_random(void) {   // runs by the rule over random draws; every me
     printf("random: %d pairs mergeable, %d records checked\n", runs, members);
 }
 
+// ---- [5.15 30.11] hle_etr_vkn_rec1.c's rules: which draw keeps the bound window set (one changed field each), the =2 decode of a record
+// made against an anchor (streams by the bound base, not the anchor's offsets), a random walk of anchors and draws
+static void run_rec1(void) {
+    etr_vkn_pkt a, b; etr_vkn_mx ax, bx; mk(&a, &ax); mk(&b, &bx);
+    CHECK_EQ(etr_vkn_rec1_keep(&a, &ax, &b, &bx), ETR_R1_OK);
+    b.pipe = (VkPipeline)(uintptr_t)0x12; bx.mpipe = (VkPipeline)(uintptr_t)0x13; b.vbo[0] += 7; b.ib = (VkBuffer)(uintptr_t)0x51; b.dv.lw = 3.0f;   // (bound per draw: no matter)
+    CHECK_EQ(etr_vkn_rec1_keep(&a, &ax, &b, &bx), ETR_R1_OK);
+    mk(&b, &bx); b.pl = (VkPipelineLayout)(uintptr_t)0x21; CHECK_EQ(etr_vkn_rec1_keep(&a, &ax, &b, &bx), ETR_R1_PROG);
+    mk(&b, &bx); b.si = 0; CHECK_EQ(etr_vkn_rec1_keep(&a, &ax, &b, &bx), ETR_R1_PROG);
+    mk(&b, &bx); b.hs[0] = (VkDescriptorSet)(uintptr_t)0x60; CHECK_EQ(etr_vkn_rec1_keep(&a, &ax, &b, &bx), ETR_R1_PROG);
+    { etr_vkn_mprog m2 = g_mp; mk(&b, &bx); bx.mp = &m2; CHECK_EQ(etr_vkn_rec1_keep(&a, &ax, &b, &bx), ETR_R1_PROG); }
+    mk(&b, &bx); bx.wset = (VkDescriptorSet)(uintptr_t)0x32; CHECK_EQ(etr_vkn_rec1_keep(&a, &ax, &b, &bx), ETR_R1_SET);
+    mk(&b, &bx); b.ndyn = 2; CHECK_EQ(etr_vkn_rec1_keep(&a, &ax, &b, &bx), ETR_R1_SET);
+    mk(&b, &bx); b.dyn[2] += 256; CHECK_EQ(etr_vkn_rec1_keep(&a, &ax, &b, &bx), ETR_R1_DYN);   // (block 2: not a delta block)
+    mk(&b, &bx); b.dyn[0] -= 16; CHECK_EQ(etr_vkn_rec1_keep(&a, &ax, &b, &bx), ETR_R1_BELOW);
+    mk(&b, &bx); b.dyn[0] += 8; CHECK_EQ(etr_vkn_rec1_keep(&a, &ax, &b, &bx), ETR_R1_ALIGN);
+    g_mp.foot[0] = 4;   // (the VS reads 4 rows of block 0)
+    mk(&b, &bx); b.dyn[0] += 16 * (4096 - 4); CHECK_EQ(etr_vkn_rec1_keep(&a, &ax, &b, &bx), ETR_R1_OK);
+    mk(&b, &bx); b.dyn[0] += 16 * (4096 - 3); CHECK_EQ(etr_vkn_rec1_keep(&a, &ax, &b, &bx), ETR_R1_ABOVE);
+    mk(&b, &bx); bx.win[0] = 16; CHECK_EQ(etr_vkn_rec1_keep(&a, &ax, &b, &bx), ETR_R1_ABOVE);
+    // the record of draw b against anchor a, its streams bound at base[] with vertexOffset vo
+    mk(&b, &bx); b.dyn[0] += 0x340; b.dyn[1] += 0x20; b.ibo = 0x900; b.count = 12; for (int q = 0; q < 32; q++) b.pc[q] = (uint8_t)(0x80 + q);
+    const int32_t vo = 37; const uint64_t base[ETR_SORT_NVB] = {b.vbo[0] - 37 * 16, b.vbo[1] - 37 * 12};
+    uint32_t rec[16], cmd[5]; etr_vkn_merge_record(&a, &b, &bx, vo, 5, rec, cmd);
+    CHECK_EQ(cmd[0], 12); CHECK_EQ(cmd[2], 0x900 / 2); CHECK_EQ(cmd[3], 37); CHECK_EQ(cmd[4], 5); CHECK_EQ(rec[8] & 0xffff, 0x34); CHECK_EQ(rec[10], 37);
+    CHECK_EQ(etr_vkn_rec1_check(&a, &ax, &b, &bx, rec, cmd, 5, base), 0);
+    CHECK_EQ(etr_vkn_rec1_check(&a, &ax, &b, &bx, rec, cmd, 5, NULL), 0);
+    CHECK_EQ(etr_vkn_rec1_check(&a, &ax, &b, &bx, rec, cmd, 4, base), 4);
+    { uint64_t b2[ETR_SORT_NVB]; memcpy(b2, base, sizeof b2); b2[1] += 12; CHECK_EQ(etr_vkn_rec1_check(&a, &ax, &b, &bx, rec, cmd, 5, b2), 5); }
+    for (int w = 0; w < 11; w++) { uint32_t r2[16]; memcpy(r2, rec, sizeof r2); r2[w] ^= 0x100; CHECK(etr_vkn_rec1_check(&a, &ax, &b, &bx, r2, cmd, 5, base) != 0); }
+    for (int w = 0; w < 5; w++) { uint32_t c2[5]; memcpy(c2, cmd, sizeof c2); c2[w] ^= 2; CHECK(etr_vkn_rec1_check(&a, &ax, &b, &bx, rec, c2, 5, base) != 0); }
+    { etr_vkn_pkt w = b; w.wpl = (VkPipelineLayout)(uintptr_t)0x22; etr_vkn_mx wx = bx; wx.stamp = 0x5151;   // a writer: word 4 = the stamp
+      etr_vkn_merge_record(&a, &w, &wx, vo, 1, rec, cmd); CHECK_EQ(rec[4], 0x5151); CHECK_EQ(etr_vkn_rec1_check(&a, &ax, &w, &wx, rec, cmd, 1, base), 0);
+      rec[4]++; CHECK_EQ(etr_vkn_rec1_check(&a, &ax, &w, &wx, rec, cmd, 1, base), 8); }
+    // a random walk: an anchor, then draws; one the anchor keeps is recorded against it (and decodes back), else it is the new anchor
+    int kept = 0, anchors = 0, recs = 0;
+    mk(&a, &ax); g_mp.foot[0] = 8; g_mp.foot[1] = 2;
+    for (int it = 0; it < 6000; it++) {
+        mk(&b, &bx);
+        b.dyn[0] = a.dyn[0] + (uint32_t)(rnd() % 7 == 0 ? -16 * (int)(rnd() % 4) : 16 * (int)(rnd() % 900));
+        b.dyn[1] = a.dyn[1] + (rnd() % 5 ? 0 : 16 * (rnd() % 400)) + (rnd() % 31 == 0 ? 4 : 0);
+        if (rnd() % 23 == 0) b.dyn[2] += 64;
+        if (rnd() % 29 == 0) bx.wset = (VkDescriptorSet)(uintptr_t)0x33;
+        b.ibo = 2 * (rnd() % 100000); b.count = 1 + rnd() % 3000; bx.rows[0] = (uint16_t)(1 + rnd() % 64);
+        for (int q = 0; q < 32; q++) b.pc[q] = (uint8_t)rnd();
+        const int32_t v = (int32_t)(rnd() % 5000); uint64_t bs[ETR_SORT_NVB] = {b.vbo[0] - (uint64_t)v * 16, b.vbo[1] - (uint64_t)v * 12};
+        const int why = etr_vkn_rec1_keep(&a, &ax, &b, &bx);
+        const etr_vkn_pkt *an = why ? &b : &a; const etr_vkn_mx *anx = why ? &bx : &ax;
+        uint32_t r[16], c[5]; const uint32_t j = (uint32_t)(it % 64);
+        etr_vkn_merge_record(an, &b, &bx, v, j, r, c);
+        CHECK_EQ(etr_vkn_rec1_check(an, anx, &b, &bx, r, c, j, bs), 0); recs++;
+        if (why) { a = b; ax = bx; anchors++; } else kept++;
+    }
+    CHECK(kept > 1000 && anchors > 300);
+    printf("rec1: %d draws kept the bound window set, %d new anchors, %d records decoded back\n", kept, anchors, recs);
+    g_mp.foot[0] = g_mp.foot[1] = ETR_MRG_FOOT_ANY;
+}
+
 // ---- runs through the stub emitters
 static int count_kind(int ctx, int kind) { int n = 0; for (int i = 0; i < t_nj; i++) n += t_j[i].ctx == ctx && t_j[i].kind == kind; return n; }
 static void runs_on(int ctx) {
@@ -331,6 +390,7 @@ int main(void) {
     run_plan();
     run_pair();
     run_random();
+    run_rec1();   // [5.15 30.11]
     run_runs();
     run_fold();   // [2.2 27.11]
     run_bench();

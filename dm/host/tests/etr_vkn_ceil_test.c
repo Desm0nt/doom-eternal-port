@@ -24,6 +24,8 @@
 #include "../hle_etr_vkn_parrec.h"
 #include "../hle_etr_vkn_ctx.h"
 #include "../../gfx/vkn/vkn_pso.h"
+#include "../hle_etr_vkn_merge.h"   // [5.15 30.11]
+#include "../hle_etr_vkn_rec1.h"    // [5.15 30.11]
 
 typedef struct { int draws, ind, zero, zero_count_ok, sc1, sc_other, binds, cull_both, stub, fs_binds, sets, after; } pass_scan;   // [5.11] sets: graphics set binds; after: binds after the first draw
 // what cb recorded since g_since (the events copied under the journal's lock, the objects looked up after it)
@@ -194,6 +196,7 @@ static void pt_surface(uint8_t *x, void *cb, int w, uint32_t s) {
     cond_c(cb, A(SURF) + 32 * s);   // the shading: the slot's condition (2.2 folds it into the draw's record), then W_Draw_B / W_DrawInd / plain
     if (s % 7 == 5) pp_draw(cb, s); else pt_twin(x, s, s % 5 == 2 ? 2 : 0);
 }
+static int g_pt_m;   // [5.15 30.11] both passes draw the merged program M of the draw test (its real SPIR-V: the merge's rewrite takes it)
 static void pt_setup_pass(uint8_t *x, void *cb, int w) {   // chunk 0's setup (the game's: targets, viewport / scissor, program, streams)
     const int c = w ? 7 : 5;
     if (w) { engine_cache(c, &g_tex[c], &g_tex[CTX_N], 0x4000); pp_begin(cb, c); }   // OPAQUE: program P (VS + FS), its blocks
@@ -202,6 +205,7 @@ static void pt_setup_pass(uint8_t *x, void *cb, int w) {   // chunk 0's setup (t
         bind_prog(cb, g_prog[1]);   // the pre-pass: the vertex-only program B (the "в" writer variant)
         const NVNbufferRange b1 = {A(0x1500), 256}, v0 = {A(0x2000), 64 * 16}; bind_ubos(cb, NVN_SHADER_STAGE_VERTEX, 1, 1, &b1); bind_vbs(cb, 0, 1, &v0);
     }
+    if (g_pt_m) { bind_prog(cb, g_progM); bind_ubo(cb, NVN_SHADER_STAGE_VERTEX, 8, A(PC_BUF), PC_SZ); }   // [5.15 30.11]
     pt_state(x, cb, w);
     *(uint64_t *)(x + 0x980) = 0x5254000000ull + (uint64_t)w;   // (the engine's target cache: the chunks' copies skip SetRenderTargets)
 }
@@ -278,13 +282,19 @@ static void pt_frame(int f, uint32_t mask, uint64_t cov0[2][3], int split) {
         else if (mask) CHECK_EQ(cc, 0);
     }
 }
+static int g_pt_r1 = -1;   // [5.15 30.11] DM_VK_NATIVE_REC1 of a paths case (-1: the device lacks multi-draw, as the other cases)
 static void one_paths(uint32_t mask) {
+    if (g_pt_r1 >= 0) { etr_vkn_merge_test_dev(1, 32); etr_vkn_rec1_test_set(g_pt_r1); }   // (before the programs are built: their merged modules)
     if (mask) { char m[16]; snprintf(m, sizeof m, "%#x", mask); setenv("DM_VK_NATIVE_CEIL", m, 1); } else unsetenv("DM_VK_NATIVE_CEIL");
     setenv("DM_VK_NATIVE_PARREC", "0", 1);   // (the install sees the fake main; the test drives the module through its test door)
     setenv("DM_VK_NATIVE_VIS", "3", 1); setenv("DM_VK_NATIVE_VIS_FOLD", "1", 1); setenv("DM_VK_NATIVE_WRAP", "1", 1);
     setenv("DM_VK_NATIVE_WARM", "0", 1); setenv("DM_VK_NATIVE_FBBREAK", "0", 1);
     mk_feat_vis = 1; mk_cond_ext = 1; dm_vk_cond_render = 1;
     setup(NULL); prep_p(); tw_setup();
+    if (g_pt_m) {   // [5.15 30.11]
+        bundle_pc16(); const uint8_t *pm[1] = {g_ctrl[7]}; set_shaders(g_progM, 1, pm); etr_vkn_draw_drain();
+        for (uint32_t k = 0; k < PC_SZ / 4; k++) ((uint32_t *)(g_mem + PC_BUF))[k] = pat(k);
+    }
     *(uint64_t *)(B + 0x76a2978) = A(SURF);
     const uint32_t indirect[5] = {6, 1, 0, 0, 0}; memcpy(g_mem + 0x3100, indirect, 20);
     CHECK_EQ(etr_vkn_ceil_mask(), mask);
@@ -328,6 +338,23 @@ static void c_paths_41(void) { one_paths(0x41); }
 static void c_paths_all(void) { one_paths(0xf7); }
 static void c_paths_all_dd0(void) { setenv("DM_VK_NATIVE_DIRECTDRAW", "0", 1); one_paths(0xf7); }
 static void c_paths_511(void) { one_paths(0x644); }   // [5.11 30.11] the set kept + bare zero draws on every path (chunks on worker threads)
+// [5.15 30.11] DM_VK_NATIVE_REC1 on every path of the two passes (the twins, plain draws, the fold, PARREC chunks on worker threads + the
+// tail): =1 the same draws a pass, record draws on the chunks too, the validator clean, TSan clean; =2 every record decoded back (0 mismatches)
+static void paths_r1(int m) {
+    g_pt_r1 = m; g_pt_m = 1; one_paths(0);
+    const uint64_t d = etr_vkn_rec1_stat("draws"), o = etr_vkn_rec1_stat("old");
+    fprintf(stderr, "PATHSR1 %d: own-loop draws through the record %llu (from a counter record %llu), old path %llu (program not merged %llu, other visibility %llu, "
+            "indirect %llu, no pipeline yet %llu); window set binds %llu / would %llu; checked %llu, mismatches %llu\n", m, (unsigned long long)d,
+            (unsigned long long)etr_vkn_rec1_stat("fold"), (unsigned long long)o, (unsigned long long)etr_vkn_rec1_stat("old:2"), (unsigned long long)etr_vkn_rec1_stat("old:3"),
+            (unsigned long long)etr_vkn_rec1_stat("old:0"), (unsigned long long)etr_vkn_rec1_stat("old:34"), (unsigned long long)etr_vkn_rec1_stat("binds"),
+            (unsigned long long)etr_vkn_rec1_stat("shbinds"), (unsigned long long)etr_vkn_rec1_stat("checks"), (unsigned long long)etr_vkn_rec1_stat("bad"));
+    CHECK(d > 100); CHECK_EQ(etr_vkn_rec1_stat("bad"), 0);
+    if (m == 1) { CHECK(etr_vkn_rec1_stat("binds") < d); CHECK(etr_vkn_rec1_stat("fold") > 0); }
+    else { CHECK_EQ(etr_vkn_rec1_stat("checks"), d); CHECK_EQ(etr_vkn_rec1_stat("binds"), 0); }
+    etr_vkn_rec1_census();
+}
+static void c_paths_r1(void) { paths_r1(1); }
+static void c_paths_r1v(void) { paths_r1(2); }
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     mk_dyn_check = 1;
@@ -352,13 +379,15 @@ int main(void) {
         {c_paths_0, "c_paths_0", "PATHS 0 twins"}, {c_paths_pre_cull, "c_paths_pre_cull", "coverage [5.1b]"}, {c_paths_pre_sc1, "c_paths_pre_sc1", "coverage [5.1b]"},
         {c_paths_pre_zero, "c_paths_pre_zero", "coverage [5.1b]"}, {c_paths_opq_cull, "c_paths_opq_cull", "coverage [5.1b]"}, {c_paths_opq_sc1, "c_paths_opq_sc1", "coverage [5.1b]"},
         {c_paths_opq_zero, "c_paths_opq_zero", "coverage [5.1b]"}, {c_paths_opq_fs, "c_paths_opq_fs", "coverage [5.1b]"}, {c_paths_41, "c_paths_41", "coverage [5.1b]"},
-        {c_paths_all, "c_paths_all", "coverage [5.1b]"}, {c_paths_all_dd0, "c_paths_all_dd0", "coverage [5.1b]"}, {c_paths_511, "c_paths_511", "coverage [5.1b]"}};
+        {c_paths_all, "c_paths_all", "coverage [5.1b]"}, {c_paths_all_dd0, "c_paths_all_dd0", "coverage [5.1b]"}, {c_paths_511, "c_paths_511", "coverage [5.1b]"},
+        {c_paths_r1, "c_paths_r1", "PATHSR1 1"}, {c_paths_r1v, "c_paths_r1v", "PATHSR1 2"}};   // [5.15 30.11]
     for (unsigned i = 0; i < sizeof pk / sizeof *pk; i++) {
         CHECK(run(pk[i].fn, pk[i].name, out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
         HAS(pk[i].line);
-        if (i) { CHECK(strstr(out, "coverage [5.1b]") != NULL); CHECK(strstr(out, "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91[vkn] ceil [5.1] (") == NULL); }   // (no pass left short: not red)
+        if (i && strncmp(pk[i].name, "c_paths_r1", 10)) { CHECK(strstr(out, "coverage [5.1b]") != NULL); CHECK(strstr(out, "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91[vkn] ceil [5.1] (") == NULL); }   // (no pass left short: not red)
         for (const char *c = out; (c = strstr(c, "PATHS ")); c++) if (strstr(c, " f3 ") && strstr(c, " f3 ") < strchr(c, '\n')) printf("%.*s\n", (int)strcspn(c, "\n"), c);
         const char *l = strstr(out, "coverage [5.1b]"); if (l) printf("  %.*s\n", (int)strcspn(l, "\n"), l);
+        const char *r1 = strstr(out, "PATHSR1"); if (r1) printf("  %.*s\n", (int)strcspn(r1, "\n"), r1);   // [5.15 30.11]
     }
     if (g_fails) { printf("etr_vkn_ceil_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
     printf("etr_vkn_ceil_test: %d checks passed\n", g_checks);

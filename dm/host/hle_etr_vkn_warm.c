@@ -71,6 +71,7 @@ const char *dm_vk_shader_directory(void) __attribute__((weak));                 
 VkFormat etr_vkn_tex_target_format(int nvn_fmt) __attribute__((weak));                  // hle_etr_vkn_tex.c
 int etr_vkn_draw_prog_parts(const void *gprog, etr_vkn_draw_parts *out) __attribute__((weak));        // hle_etr_vkn_draw.c
 VkPipelineLayout etr_vkn_draw_writer_layout(const void *gprog, VkDescriptorSetLayout wdsl) __attribute__((weak));
+int etr_vkn_draw_merged_src(const void *gprog, uint8_t wvar, struct vkn_pso_src *src) __attribute__((weak));   // [5.15 30.11]
 VkShaderModule vkn_vis_v_module(uint32_t set_index) __attribute__((weak));               // dm/gfx/vkn/vkn_vis.c ("в": the writer's module)
 VkShaderModule vkn_vis_v_module_kind(uint32_t set_index, int kind) __attribute__((weak)); // (package 3.5: by writer kind = variant - 1)
 VkDescriptorSetLayout vkn_vis_v_dsl(void) __attribute__((weak));
@@ -246,7 +247,9 @@ static void hook(const vkn_pso_key *k, const vkn_pso_src *src, VkPipeline p, uin
     // [3.15 26.11] a DM_VK_NATIVE_TRICULL=2 frame that took the geometry stage back (variant bit ETR_TC_VARIANT_GS): a diagnostic pipeline,
     // not listed (its program's parts have no geometry module: the warm-up builds what =1 draws - parts.mod as the draw's g->mod)
     if (k->ceil) return;   // [5.1 29.11] a DM_VK_NATIVE_CEIL pipeline (diagnostics): never listed for the next launch
-    if (k->variant & 0x50) return;   // [3.6б 27.11] (0x40: a merged run's pipeline - its modules are the merge's, built by hle_etr_vkn_merge.c; not listed yet)
+    if (k->variant & 0x10) return;   // [3.15] (the geometry stage back: TRICULL=2 diagnostics)
+    // [5.15 30.11] 0x40: a merged pipeline (the record draws of 5.15, the series of 5.4, the runs of 3.6б) - listed; the replay builds it from the
+    // program's merged modules (etr_vkn_draw_merged_src). [3.6б 27.11] left them out.
     if (k->variant) atomic_store(&a_kick, 1);   // the writer exists now: the deferred writer variants again at once
     if (k->pass) { atomic_fetch_add_explicit(&a_nl[ETR_WARM_NL_PASSID], 1, RLX); return; }
     wrec r; memset(&r, 0, sizeof r);
@@ -476,10 +479,11 @@ static void run_job(job j) {   // a warm-up thread, no lock held
         k.vtx = r.has_vtx ? vkn_pso_vtx_id(&r.vtx) : 0;
         memcpy(src.mod, e.parts.mod, sizeof src.mod); src.layout = e.parts.layout; src.pass = rp; src.subpass = 0; src.vs_inputs = e.parts.vs_inputs;
         if (r.has_vtx && !k.vtx) why = ETR_WARM_R_VTX;
-        else if (r.variant) {
-            const int w = writer_parts(&e.parts, e.g, r.variant, &src.mod[4], &src.layout);
+        else if (r.variant & 0x3f) {   // [5.15] (without the merged bit: the writer's kind)
+            const int w = writer_parts(&e.parts, e.g, (uint8_t)(r.variant & 0x3f), &src.mod[4], &src.layout);
             if (w > 0) defer = 1; else if (w < 0) why = ETR_WARM_R_WRITER;
         }
+        if (!defer && why < 0 && (r.variant & 0x40) && (!etr_vkn_draw_merged_src || etr_vkn_draw_merged_src(e.g, (uint8_t)(r.variant & 0x3f), &src))) why = ETR_WARM_R_MERGED;   // [5.15 30.11]
     }
     if (!defer && why < 0) {
         if (vkn_pso_ready(&k)) atomic_fetch_add_explicit(&a_whad, 1, RLX);
@@ -626,7 +630,7 @@ void etr_vkn_warm_census(void) {
     etr_vkn_warm_stats s; etr_vkn_warm_stats_get(&s);
     vkn_pso_stats ps; vkn_pso_stats_get(&ps);
     static const char *const k_nl[ETR_WARM_NL_N] = {"program unknown", "pass id", "render pass unknown", "multisampled", "formats outside the rule", "queue full", "list full"};
-    static const char *const k_r[ETR_WARM_R_N] = {"formats", "no pass", "writer", "vertex table", "program"};
+    static const char *const k_r[ETR_WARM_R_N] = {"formats", "no pass", "writer", "vertex table", "program", "no merged modules [5.15]"};
     char nl[320] = "", rf[200] = ""; int o = 0, q = 0;
     for (int i = 0; i < ETR_WARM_NL_N; i++) if (s.not_listable[i]) o += snprintf(nl + o, sizeof nl - (size_t)o, "%s%s %u", o ? ", " : "", k_nl[i], s.not_listable[i]);
     for (int i = 0; i < ETR_WARM_R_N; i++) if (s.refused[i]) q += snprintf(rf + q, sizeof rf - (size_t)q, "%s%s %u", q ? ", " : "", k_r[i], s.refused[i]);
@@ -642,7 +646,7 @@ void etr_vkn_warm_census(void) {
         (unsigned long long)s.frame_builds, (unsigned long long)(s.frame_builds - last_fb), s.frame_build_ns / 1e6, s.frame_build_max_ns / 1e6, (unsigned long long)s.frame_fast,
         (unsigned long long)s.frame_fail, (unsigned long long)s.warm_builds, (unsigned long long)(s.warm_builds - last_wb), s.warm_build_ns / 1e6, (unsigned long long)s.warm_had,
         (unsigned long long)s.warm_fail, (unsigned long long)s.yields, s.yield_ns / 1e6, (unsigned long long)s.jobs_old, s.inflight_peak, (unsigned long long)ps.waits, (unsigned long long)s.compute_builds, s.progs, s.progs_matched, s.listed, s.loaded, s.appended,
-        s.seed_loaded, s.seed_known, s.bad, s.replayed, s.deferred, s.refused[0] + s.refused[1] + s.refused[2] + s.refused[3] + s.refused[4], q ? " (" : "", rf, q ? ")" : "",
+        s.seed_loaded, s.seed_known, s.bad, s.replayed, s.deferred, s.refused[0] + s.refused[1] + s.refused[2] + s.refused[3] + s.refused[4] + s.refused[5], q ? " (" : "", rf, q ? ")" : "",
         o ? nl : "none", k_cs[s.cache_state >= 0 && s.cache_state < 4 ? s.cache_state : 0], s.cache_loaded / 1024.0, s.cache_saved / 1024.0, (unsigned long long)s.saves,
         (unsigned long long)s.save_fail, s.list_bytes / 1024.0, s.jobs_lost ? "; JOBS LOST" : "", seed);
     last_fb = s.frame_builds; last_wb = s.warm_builds;
