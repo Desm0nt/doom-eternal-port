@@ -88,7 +88,7 @@ static int s0_rebase(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int k, 
     if (storage && etr_vkn_ghost_mem) etr_vkn_ghost_mem(ETR_GW_SSBO_DRAW, t_draw_ctx, a, n);   // [fast33] (buf_desc's watch)
     memset(d, 0, sizeof *d); d->t = g->vt[k];
     blk_desc(d, rb->buf, off, n, 1); d->src = (const uint8_t *)(uintptr_t)a;
-    if (!storage && (etr_vkn_merge_mode() || pre2_on())) d->room = (uint32_t)(rb->hi - a > (1u << 20) ? 1u << 20 : rb->hi - a);   // [3.6б] (buf_desc: our pool, not wrapped)
+    if (!storage && mrg_want()) d->room = (uint32_t)(rb->hi - a > (1u << 20) ? 1u << 20 : rb->hi - a);   // [3.6б] (buf_desc: our pool, not wrapped); [5.15 30.11] mrg_want (REC1 too)
     return 1;
 }
 // the facts of a binding resolve_one just resolved -> its rebase record

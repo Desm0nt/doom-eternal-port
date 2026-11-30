@@ -14,6 +14,9 @@
 //             records pre-built, 0 in frames, nothing of the seed written into the device's list; seed2 (=2): nothing built at load,
 //             every in-frame build "the seed had it";
 //   torn      the list with a torn tail + a damaged record: the good ones kept, the bad counted, the file rewritten.
+//   [5.15 30.11] r1 first / second: DM_VK_NATIVE_REC1=1 with the merged program M (the draw test's pre-pass frame of the merge): the first
+//             launch builds M's pipeline and its MERGED pipeline (key variant 0x40) in frames, both listed; the second builds both at load
+//             (the merged one from M's merged modules, etr_vkn_draw_merged_src) - 0 builds in frames, every draw through its record.
 // Build + run: dm/host/tests/etr_vkn_test.sh.
 #define main etr_vkn_draw_test_main
 #pragma GCC diagnostic push
@@ -169,6 +172,34 @@ static void run_torn(void) {
     CHECK_EQ(fsize("etr-vkn-pipeline-list.bin"), 48 + 384 * (long)s.loaded);   // rewritten: the good records only
 }
 
+// [5.15 30.11] the merged pipelines of DM_VK_NATIVE_REC1 listed and pre-built
+static void r1_launch(void) {
+    setenv("DM_VK_NATIVE_SORT", "0", 1); setenv("DM_VK_NATIVE_PC16", "1", 1);
+    setup(NULL); bundle_pc16();
+    etr_vkn_merge_test_reset(0, 256); etr_vkn_merge_test_dev(1, 32); etr_vkn_rec1_test_set(1);
+    const uint8_t *p[1] = {g_ctrl[7]}; set_shaders(g_progM, 1, p); etr_vkn_draw_drain(); etr_vkn_warm_drain();
+    for (uint32_t k = 0; k < PC_SZ / 4; k++) ((uint32_t *)(g_mem + PC_BUF))[k] = pat(k);
+    for (int k = 0; k < 16; k++) ((uint16_t *)(g_mem + 0x3000))[k] = (uint16_t)k;
+}
+static void run_r1_first(void) {
+    r1_launch();
+    g_since = mk_seq; frame_merge(0, 7); g_since = mk_seq; frame_merge(1, 7);
+    etr_vkn_warm_drain();
+    const etr_vkn_warm_stats s = W();
+    CHECK(s.frame_builds >= 2); CHECK_EQ(s.appended, (uint32_t)s.frame_builds);   // M's own pipeline + its merged one, listed
+    CHECK_EQ(etr_vkn_rec1_stat("draws"), 14); CHECK(etr_vkn_merge_stat("built") >= 1);
+    end_launch("r1_first");
+}
+static void run_r1_second(void) {
+    r1_launch();
+    etr_vkn_warm_stats s = W();
+    CHECK(s.loaded >= 2); CHECK_EQ(s.warm_builds, s.loaded); CHECK_EQ(s.warm_fail, 0); CHECK_EQ(s.refused[ETR_WARM_R_MERGED], 0);
+    g_since = mk_seq; frame_merge(0, 7); g_since = mk_seq; frame_merge(1, 7);
+    etr_vkn_warm_drain(); s = W();
+    CHECK_EQ(s.frame_builds, 0);   // the merged pipeline too: built at load
+    CHECK_EQ(etr_vkn_rec1_stat("draws"), 14); CHECK_EQ(etr_vkn_rec1_stat("old"), 0); CHECK_EQ(etr_vkn_merge_stat("built"), 0);
+    end_launch("r1_second");
+}
 static void wipe(void) { char c[600]; snprintf(c, sizeof c, "rm -f %s/etr-vkn-*", g_wdir); if (system(c)) {} }
 static int copy_file(const char *from, const char *to, const char *magic) {   // (a seed = the list's records under the seed header, no device)
     char a[400], b[400]; snprintf(a, sizeof a, "%s/%s", g_wdir, from); snprintf(b, sizeof b, "%s/%s", g_wdir, to);
@@ -234,6 +265,13 @@ int main(void) {
     CHECK(run(run_v2, "run_v2", out, sizeof out) == 0); HAS("VAL 0 MK 0");
     CHECK(!strcmp(v1, pipes_of(out, "v2")));
     if (strcmp(v1, pipes_of(out, "v2"))) printf("  v1: %s\n  v2: %s\n", v1, pipes_of(out, "v2"));
+    // [5.15 30.11] REC1's merged pipelines: a directory of its own
+    { char r1[4096]; wipe();
+      CHECK(run(run_r1_first, "run_r1_first", out, sizeof out) == 0); HAS("VAL 0 MK 0"); snprintf(r1, sizeof r1, "%s", pipes_of(out, "r1_first"));
+      CHECK(run(run_r1_second, "run_r1_second", out, sizeof out) == 0); HAS("VAL 0 MK 0"); HAS("in frames: pipeline builds 0 (+0)");
+      CHECK(!strcmp(r1, pipes_of(out, "r1_second")));
+      if (strcmp(r1, pipes_of(out, "r1_second"))) printf("  r1_first: %s\n  r1_second: %s\n", r1, pipes_of(out, "r1_second"));
+      printf("REC1 pipelines (M + merged) %s\n", r1); }
     // [3.15 26.11] the culling-GS pre-pass: a directory of its own
     { char g1[4096]; wipe();
       CHECK(run(run_gs_first, "run_gs_first", out, sizeof out) == 0); HAS("VAL 0 MK 0"); snprintf(g1, sizeof g1, "%s", pipes_of(out, "gs_first"));

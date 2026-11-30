@@ -29,12 +29,19 @@ typedef struct etr_vkn_draw_parts {
 int etr_vkn_draw_prog_parts(const void *gprog, etr_vkn_draw_parts *out);   // 0 = ok
 // The "в" writer variant's layout of the program (its sets + wdsl; made once a program: the draw path's own writer_layout).
 VkPipelineLayout etr_vkn_draw_writer_layout(const void *gprog, VkDescriptorSetLayout wdsl);
+// [5.15 30.11] a merged pipeline (key variant bit 0x40, hle_etr_vkn_merge.h: the runs of 3.6б, the series of 5.4, the record draws of 5.15) is
+// built from the program's merged modules: src (filled as for the program's own pipeline: parts.mod, the layout - for a writer variant
+// wvar = its key variant without 0x40, the writer's layout) gets the merged vertex module, the merged fragment module (the writer kind's
+// merged flag module for a writer), the predicate layout of a conditional program, the record attributes - as the draw path's mx_fill.
+// 0 = ok, -1 = the program has no merged modules.
+struct vkn_pso_src;
+int etr_vkn_draw_merged_src(const void *gprog, uint8_t wvar, struct vkn_pso_src *src);
 
 // ---- host-test doors ----
 void etr_vkn_warm_drain(void);   // wait (<= 10 s) until the workers have nothing they could do now: list loaded, notes written, jobs done
 void etr_vkn_warm_save(void);    // write the driver cache file now (the worker does it on its own timer)
 enum { ETR_WARM_NL_PROG, ETR_WARM_NL_PASSID, ETR_WARM_NL_RP, ETR_WARM_NL_MSAA, ETR_WARM_NL_FMT, ETR_WARM_NL_QUEUE, ETR_WARM_NL_FULL, ETR_WARM_NL_N };
-enum { ETR_WARM_R_FMT, ETR_WARM_R_PASS, ETR_WARM_R_WRITER, ETR_WARM_R_VTX, ETR_WARM_R_PARTS, ETR_WARM_R_N };
+enum { ETR_WARM_R_FMT, ETR_WARM_R_PASS, ETR_WARM_R_WRITER, ETR_WARM_R_VTX, ETR_WARM_R_PARTS, ETR_WARM_R_MERGED, ETR_WARM_R_N };   // [5.15] R_MERGED: no merged modules
 typedef struct etr_vkn_warm_stats {
     uint64_t frame_builds, frame_build_ns, frame_build_max_ns, frame_fast, frame_fail;   // pipelines built by draws (in a frame); <= 2 ms; failed
     uint64_t warm_builds, warm_build_ns, warm_fail, warm_had;                            // built by the warm-up; failed; the key was there already
