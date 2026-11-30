@@ -1511,6 +1511,7 @@ typedef struct mk_vstate {
     int vp, sc; VkRect2D scr; VkViewport vpv;
     int qon, condon, cond_in;   // [stage 4: queries]; [ETERNAL 2.6] cond_in: the block began inside a pass
     uint64_t gpush;             // [ETERNAL 3.7] the layout of the last vkCmdPushConstants with a graphics stage
+    uint8_t fbr[12], awr[12]; uint64_t h0[12];   // [ETERNAL 5.17] per attachment of the open pass: sampled by a draw of it, written by it (depth); its texels at the begin (mk_rdj_on)
 } mk_vstate;
 static VkCommandBuffer mk_v_cb; static const mk_ev *mk_v_ev;
 #define MK_V(...) do { if (mk_validate_on) { mk_val_errors++; printf("VALIDATION (cb %#llx, #%llu %s): ", (unsigned long long)MK_H(mk_v_cb), (unsigned long long)mk_v_ev->seq, mk_ev_name[mk_v_ev->op]); \
@@ -1527,10 +1528,25 @@ static void mk_v_whole(const mk_obj *im, const VkImageSubresourceRange *r) {
     if (r->baseMipLevel || r->baseArrayLayer || lc != im->ici.mipLevels || ac != im->ici.arrayLayers) MK_V("barrier of part of an image (levels %u+%u of %u, layers %u+%u of %u): layouts are tracked per image", r->baseMipLevel, lc, im->ici.mipLevels, r->baseArrayLayer, ac, im->ici.arrayLayers);
     if (r->aspectMask != mk_fmt_aspects(im->ici.format)) MK_V("barrier aspect %#x, the format %d has %#x", r->aspectMask, (int)im->ici.format, mk_fmt_aspects(im->ici.format));
 }
+// [ETERNAL 5.17 30.11] Feedback loops by Vulkan's rule (VUID-vkCmdDraw-None-06538 / 06539): the DEPTH attachment of the subpass may be
+// sampled when its subpass layout is GENERAL (or DEPTH_STENCIL_READ_ONLY_OPTIMAL) and the descriptor names the image's layout, and no command
+// of that subpass writes it (a draw with depth test + depth write or a stencil test, a depth / stencil vkCmdClearAttachments, a CLEAR load):
+// the read is noted (fbr) and checked against the writes (awr) when the pass ends. A colour attachment sampled: an error at once, as before.
+// mk_fb_depth_reads counts the legal reads. mk_rdj_on: the READER JOURNAL - at every draw, for every sampled D16 image, the hash of the
+// texels that draw reads as a TILE GPU would show them: an attachment of the open pass as memory held it at the pass begin (nothing is
+// stored before the end), any other image as it is; mk_rd_split counts reads where the live texels (a sysmem GPU) differ from that view.
+static int mk_rdj_on MK_U; static uint64_t mk_rdj[8192] MK_U; static uint32_t mk_rdj_n MK_U; static uint64_t mk_rd_split MK_U, mk_fb_depth_reads MK_U;
+static uint16_t *mk_dpx(mk_obj *im);
+static uint64_t mk_dhash(mk_obj *im) {   // the depth model's texels of a D16 image (0 = none)
+    const uint16_t *p = im && im->ici.format == VK_FORMAT_D16_UNORM ? mk_dpx(im) : NULL; if (!p) return 0;
+    uint64_t h = 1469598103934665603ull; const size_t n = (size_t)im->ici.extent.width * im->ici.extent.height;
+    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 1099511628211ull;
+    return h ? h : 1;
+}
 // A bound set at a draw / dispatch: written fully, image layouts as the descriptors say, no attachment of the pass sampled, dynamic ranges.
 // [ETERNAL 2.3] k: the set number (its layout is the pipeline layout's set k; a set layout with an array of more than 16 descriptors - a
 // bindless heap - is only checked for being bound with a compatible layout)
-static void mk_v_setk(mk_obj *cbo, const mk_vstate *st, uint64_t set, uint64_t pl_draw, uint64_t pl_bound, const uint32_t *dyn, uint32_t ndyn, uint32_t k) {
+static void mk_v_setk(mk_obj *cbo, mk_vstate *st, uint64_t set, uint64_t pl_draw, uint64_t pl_bound, const uint32_t *dyn, uint32_t ndyn, uint32_t k) {
     mk_obj *pl = mk_any(pl_draw); mk_obj *sl = pl && pl->nset > k ? mk_any(MK_H(pl->setl[k])) : NULL;
     if (!sl || !sl->nb) return;   // nothing statically used
     if (!set) { MK_V("no descriptor set %u bound for a pipeline layout with %u bindings there", k, sl->nb); return; }
@@ -1568,7 +1584,18 @@ static void mk_v_setk(mk_obj *cbo, const mk_vstate *st, uint64_t set, uint64_t p
                 }
                 if (w->layout != want && !(w->layout == VK_IMAGE_LAYOUT_GENERAL)) MK_V("binding %u: descriptor layout %d", lb->binding, (int)w->layout);
                 if (im->gpu_layout != w->layout) MK_V("binding %u: image %#llx is in layout %d, the descriptor says %d", lb->binding, (unsigned long long)img, (int)im->gpu_layout, (int)w->layout);
-                if (st->in) for (int a = 0; a < 12; a++) if (st->att_img[a] == img) MK_V("binding %u: image %#llx is sampled while it is an attachment of the render pass (feedback loop)", lb->binding, (unsigned long long)img);
+                int att = -1;
+                if (st->in) for (int a = 0; a < 12; a++) if (st->att_img[a] == img) {
+                    const mk_rp *sp = st->rp ? &st->rp->rp : NULL;   // [ETERNAL 5.17] the depth of the subpass in a feedback-loop layout: legal unless written (the pass end)
+                    const VkImageLayout dl = sp && sp->has_depth && sp->depth.attachment == (uint32_t)a ? sp->depth.layout : VK_IMAGE_LAYOUT_UNDEFINED;
+                    if (dl == VK_IMAGE_LAYOUT_GENERAL || dl == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) { st->fbr[a] = 1; mk_fb_depth_reads++; att = a; }
+                    else MK_V("binding %u: image %#llx is sampled while it is an attachment of the render pass (feedback loop)", lb->binding, (unsigned long long)img);
+                }
+                if (mk_rdj_on && im->ici.format == VK_FORMAT_D16_UNORM) {   // [ETERNAL 5.17] the reader journal
+                    const uint64_t live = mk_dhash(im), seen = att >= 0 && st->h0[att] ? st->h0[att] : live;
+                    if (seen != live) mk_rd_split++;
+                    if (mk_rdj_n < 8192) mk_rdj[mk_rdj_n++] = seen;
+                }
             } else if (mk_is_buf_desc(w->type)) {
                 mk_obj *b = mk_find(MK_H(w->buf), MK_BUFFER); if (!b) { MK_V("binding %u: buffer is dead", lb->binding); continue; }
                 mk_use(cbo, MK_H(w->buf));
@@ -1585,7 +1612,7 @@ static void mk_v_setk(mk_obj *cbo, const mk_vstate *st, uint64_t set, uint64_t p
     }
     if (kd != ndyn) MK_V("%u dynamic offsets bound, the set layout has %u dynamic descriptors", ndyn, kd);
 }
-static void mk_v_set(mk_obj *cbo, const mk_vstate *st, uint64_t set, uint64_t pl_draw, uint64_t pl_bound, const uint32_t *dyn, uint32_t ndyn) { mk_v_setk(cbo, st, set, pl_draw, pl_bound, dyn, ndyn, 0); }
+static void mk_v_set(mk_obj *cbo, mk_vstate *st, uint64_t set, uint64_t pl_draw, uint64_t pl_bound, const uint32_t *dyn, uint32_t ndyn) { mk_v_setk(cbo, st, set, pl_draw, pl_bound, dyn, ndyn, 0); }
 
 // ---- [stage 5.1 A5] the depth content model (mk_depth_on; vkn_stage3_test's shadow-cache block). Every D16_UNORM image keeps its level-0 /
 // layer-0 texels on the CPU, and the validator's replay (GPU order) executes on them: whole-image depth clears, render-pass load ops
@@ -1869,7 +1896,8 @@ static void mk_replay_x(mk_obj *cbo, mk_obj *src, VkCommandBuffer cb, mk_vstate 
     static const mk_ev nil = {0}; mk_v_ev = &nil;
     if (!src->began || src->ev_first < mk_ev_base) { MK_V("the log of this recording was reset before its submit"); mk_v_cb = cb_up; return; }
     mk_vstate st; memset(&st, 0, sizeof st);
-    if (stp) { st.in = stp->in; st.rp = stp->rp; st.fb = stp->fb; st.area = stp->area; memcpy(st.att_img, stp->att_img, sizeof st.att_img); st.sub = stp->sub; st.rp_real = stp->rp_real; st.contents = 0; }
+    if (stp) { st.in = stp->in; st.rp = stp->rp; st.fb = stp->fb; st.area = stp->area; memcpy(st.att_img, stp->att_img, sizeof st.att_img); st.sub = stp->sub; st.rp_real = stp->rp_real; st.contents = 0;
+               memcpy(st.fbr, stp->fbr, sizeof st.fbr); memcpy(st.awr, stp->awr, sizeof st.awr); memcpy(st.h0, stp->h0, sizeof st.h0); }   // [ETERNAL 5.17]
     for (uint64_t seq = src->ev_first + 1; seq < mk_seq; seq++) {
         const mk_ev *e = mk_ev_at(seq);
         if (e->cb != cb) continue;
@@ -1979,6 +2007,7 @@ static void mk_replay_x(mk_obj *cbo, mk_obj *src, VkCommandBuffer cb, mk_vstate 
             if (e->rect.offset.x < 0 || e->rect.offset.y < 0 || e->rect.offset.x + e->rect.extent.width > fb->fb_w || e->rect.offset.y + e->rect.extent.height > fb->fb_h || !e->rect.extent.width || !e->rect.extent.height)
                 MK_V("render area %d,%d %ux%u outside the %ux%u framebuffer", e->rect.offset.x, e->rect.offset.y, e->rect.extent.width, e->rect.extent.height, fb->fb_w, fb->fb_h);
             st.in = 1; st.rp = rp; st.fb = fb; st.area = e->rect; memset(st.att_img, 0, sizeof st.att_img); st.sub = 0; st.rp_real = rp; st.contents = e->u[0];   // [P10]
+            memset(st.fbr, 0, sizeof st.fbr); memset(st.awr, 0, sizeof st.awr); memset(st.h0, 0, sizeof st.h0);   // [ETERNAL 5.17]
             for (uint32_t i = 0; i < rp->rp.natt && i < fb->fb_n; i++) {
                 const VkAttachmentDescription *ad = &rp->rp.att[i];
                 mk_obj *v = mk_find(MK_H(fb->fb_view[i]), MK_VIEW); if (!v) { MK_V("attachment %u: dead view", i); continue; }
@@ -1993,7 +2022,11 @@ static void mk_replay_x(mk_obj *cbo, mk_obj *src, VkCommandBuffer cb, mk_vstate 
                 if ((ad->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR || ad->stencilLoadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) && e->u[1] <= i) MK_V("attachment %u is cleared, only %u clear values", i, e->u[1]);
                 VkImageLayout in_layout = ad->finalLayout;
                 for (uint32_t c = 0; c < rp->rp.ncolor; c++) if (rp->rp.color[c].attachment == i) in_layout = rp->rp.color[c].layout;
-                if (rp->rp.has_depth && rp->rp.depth.attachment == i) in_layout = rp->rp.depth.layout;
+                if (rp->rp.has_depth && rp->rp.depth.attachment == i) {
+                    in_layout = rp->rp.depth.layout;
+                    if (ad->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR || ad->stencilLoadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) st.awr[i] = 1;   // [ETERNAL 5.17] a write of the subpass
+                    if (mk_rdj_on && i < 12) st.h0[i] = mk_dhash(im);   // (before the load op: memory as the begin finds it)
+                }
                 im->gpu_layout = in_layout;
             }
             break;
@@ -2007,6 +2040,8 @@ static void mk_replay_x(mk_obj *cbo, mk_obj *src, VkCommandBuffer cb, mk_vstate 
             if (st.qon) MK_V("render pass ended with an active query");
             if (st.condon && st.cond_in) MK_V("render pass ended inside a conditional block");
             if (st.rp_real && st.sub + 1 != st.rp_real->rp.nsub) MK_V("render pass ended in subpass %u of %u", st.sub, st.rp_real->rp.nsub);   // [P10]
+            for (int a = 0; a < 12; a++) if (st.fbr[a] && st.awr[a]) MK_V("attachment %d (image %#llx) is sampled by a draw of the subpass and written in it (a feedback loop with a write)", a, (unsigned long long)st.att_img[a]);   // [ETERNAL 5.17]
+            memset(st.fbr, 0, sizeof st.fbr); memset(st.awr, 0, sizeof st.awr);
             if (st.rp && st.fb) for (uint32_t i = 0; i < st.rp->rp.natt && i < 12; i++) { mk_obj *im = st.att_img[i] ? mk_find(st.att_img[i], MK_IMAGE) : NULL; if (im) im->gpu_layout = st.rp->rp.att[i].finalLayout; }
             st.in = 0; st.rp = st.fb = NULL; st.rp_real = NULL; st.sub = 0; st.contents = 0; memset(st.att_img, 0, sizeof st.att_img);
             break;
@@ -2017,6 +2052,7 @@ static void mk_replay_x(mk_obj *cbo, mk_obj *src, VkCommandBuffer cb, mk_vstate 
                 if (ca->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) {
                     if (ca->aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || ca->colorAttachment >= st.rp->rp.ncolor || st.rp->rp.color[ca->colorAttachment].attachment == VK_ATTACHMENT_UNUSED) MK_V("colour attachment %u is not in the subpass", ca->colorAttachment);
                 } else if (!st.rp->rp.has_depth || (ca->aspectMask & ~mk_fmt_aspects(st.rp->rp.att[st.rp->rp.depth.attachment].format))) MK_V("depth / stencil clear (aspect %#x) without such an attachment", ca->aspectMask);
+                else if (st.rp->rp.depth.attachment < 12) st.awr[st.rp->rp.depth.attachment] = 1;   // [ETERNAL 5.17]
             }
             for (uint32_t i = 0; i < e->u[0] && i < 2; i++) {
                 const VkClearRect *r = &e->cr[i];
@@ -2062,6 +2098,11 @@ static void mk_replay_x(mk_obj *cbo, mk_obj *src, VkCommandBuffer cb, mk_vstate 
             mk_obj *prp = mk_any(MK_H(p->gp.pass));
             if (!prp || !mk_rp_compat(&prp->rp, &st.rp->rp)) MK_V("pipeline built for a render pass incompatible with the open one");
             if (p->gp.subpass != st.sub) MK_V("pipeline of subpass %u drawn in subpass %u", p->gp.subpass, st.sub);   // [P10]
+            if (st.rp->rp.has_depth && st.rp->rp.depth.attachment < 12 && p->gp.has_ds && !p->gp.rs.rasterizerDiscardEnable &&
+                ((p->gp.ds.depthTestEnable && p->gp.ds.depthWriteEnable) || p->gp.ds.stencilTestEnable)) {   // [ETERNAL 5.17] the draw writes depth / stencil
+                st.awr[st.rp->rp.depth.attachment] = 1;
+                if (st.rp->rp.depth.layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) MK_V("draw writes depth / stencil in a read-only depth layout");
+            }
             int dvp = 0, dsc = 0; for (uint32_t i = 0; i < p->gp.ndyn; i++) { dvp |= p->gp.dyn[i] == VK_DYNAMIC_STATE_VIEWPORT; dsc |= p->gp.dyn[i] == VK_DYNAMIC_STATE_SCISSOR; }
             if (dvp && !st.vp) MK_V("draw without a viewport");
             if (dsc && !st.sc) MK_V("draw without a scissor");
@@ -2100,7 +2141,7 @@ static void mk_replay_x(mk_obj *cbo, mk_obj *src, VkCommandBuffer cb, mk_vstate 
         }
         mk_dmodel(&st, e);   // [stage 5.1 A5] the depth content model (mk_depth_on only)
     }
-    if (stp) { stp->qon = st.qon; stp->condon = st.condon; }
+    if (stp) { stp->qon = st.qon; stp->condon = st.condon; memcpy(stp->fbr, st.fbr, sizeof st.fbr); memcpy(stp->awr, st.awr, sizeof st.awr); }   // [ETERNAL 5.17]
     mk_v_cb = cb_up;
 }
 
