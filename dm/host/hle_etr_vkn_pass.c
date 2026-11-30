@@ -143,6 +143,13 @@ int etr_vkn_pass_install(void) {
       LOG("[vkn] passes [ghostfix]: DM_VK_NATIVE_DEPTH_GENERAL=%d (%s)", vkn_rp_depth_general(),
           vkn_rp_depth_general() ? "depth images rest in GENERAL, depth subpass layout GENERAL, dep[0] includes FRAGMENT_SHADER/SHADER_READ"
                                  : "off: legacy SHADER_READ_ONLY / DEPTH_STENCIL_ATTACHMENT_OPTIMAL"); }
+    { const char *re = getenv("DM_VK_NATIVE_RODEPTH"); vkn_rp_rodepth_set(re && *re ? atoi(re) : 1);   // [5.17 30.11] (vkn_rpass.h)
+      LOG("[vkn] passes [5.17 30.11]: DM_VK_NATIVE_RODEPTH=%d (%s)", vkn_rp_rodepth(),
+          vkn_rp_rodepth() == 2 ? "count only: FBDEPTH as it was; the census says how many in-place depth reads =1 would keep in their pass"
+          : !vkn_rp_rodepth() ? "off: FBDEPTH (ghost5) as it was"
+          : !vkn_rp_depth_general() ? "set, but DEPTH_GENERAL=0: no effect (an in-place read needs the GENERAL depth layout)"
+          : vkn_rp_fbdepth() && vkn_rp_fbbreak() ? "a pass whose draws all say they write neither depth nor stencil keeps reading its depth in place (GENERAL: the feedback-loop layout, read-only); a writer after such a read ends the pass first"
+          : "FBDEPTH / FBBREAK off: in-place reads are kept anyway; a writer after such a read ends the pass first"); }
     int bad = etr_vkn_native("nvnCommandBufferSetRenderTargets", (void *)n_setrt) | etr_vkn_native("nvnCommandBufferClearColor", (void *)n_clearc) |
               etr_vkn_native("nvnCommandBufferClearDepthStencil", (void *)n_cleards);
     g_on = 1;
@@ -201,6 +208,19 @@ void etr_vkn_pass_census(void) {
                 (unsigned long long)(gs.fb_reads - lastfb), (unsigned long long)gs.fb_in_place, (unsigned long long)gs.fb_breaks, (unsigned long long)gs.fb_stale,
                 (unsigned long long)gs.fb_dep_breaks, vkn_rp_fbbreak(), vkn_rp_fbdepth());
             lastfb = gs.fb_reads;
+        }
+        static vkn_rp_stats pr; static uint64_t prf;   // [5.17 30.11] DM_VK_NATIVE_RODEPTH, a frame (every 10 s while draws say what they write)
+        if (gs.ro_decl_w + gs.ro_decl_n + gs.ro_wr_left != pr.ro_decl_w + pr.ro_decl_n + pr.ro_wr_left) {
+            const uint64_t f = atomic_load(&c_frames), df = f > prf ? f - prf : 0; const double n = df ? (double)df : 1.0, M = 1048576.0 * n;
+            const uint64_t left = gs.ro_wr_left - pr.ro_wr_left;
+            LOG("%s[vkn] passes [5.17 30.11]: DM_VK_NATIVE_RODEPTH=%d, a frame: depth reads in place kept in their pass %.2f (the reopens saved %.1f MB of the tile model), "
+                "=2 would keep %.2f (%.1f MB); depth ends by FBDEPTH %.2f; a depth / stencil writer or a draw that did not say after an in-place depth read: ended the pass %.2f "
+                "(of them loops - the draw samples the depth it writes %.2f), LEFT in it %.2f (a sampled depth written in the same subpass); draws said: write %.1f, neither %.1f, "
+                "did not say %.1f", left && vkn_rp_rodepth_acts() ? RED : "", vkn_rp_rodepth(), (gs.ro_kept - pr.ro_kept) / n, (double)(gs.ro_saved_bytes - pr.ro_saved_bytes) / M,
+                (gs.ro_would - pr.ro_would) / n, (double)(gs.ro_would_bytes - pr.ro_would_bytes) / M, (gs.fb_dep_breaks - pr.fb_dep_breaks) / n,
+                (gs.ro_wr_ends - pr.ro_wr_ends) / n, (gs.ro_loops - pr.ro_loops) / n, left / n, (gs.ro_decl_w - pr.ro_decl_w) / n, (gs.ro_decl_n - pr.ro_decl_n) / n,
+                (gs.ro_undecl - pr.ro_undecl) / n);
+            pr = gs; prf = f;
         }
     }
     if (!g_log) return;

@@ -529,6 +529,7 @@ static void test_split(void) {
 // of it: the clear runs first; another image: nothing; FBBREAK=0: counted stale, nothing changes. The validator checks the passes.
 static void test_fb(void) {
     vkn_rp_fbdepth_set(0);   // [ghost5] (the depth read in place below: test_fbdepth)
+    vkn_rp_rodepth_set(0);   // [5.17] (the draws here say nothing about depth writes: the rules as they were; RODEPTH: vkn_rodepth_test)
     for (int on = 0; on < 2; on++) {
         vkn_rp_fbbreak_set(on);
         vkn_rp_stats a, b; vkn_rp_stats_get(&a);
@@ -566,6 +567,7 @@ static void test_fb(void) {
 // first when it holds a draw that does not read that depth; the reader reopens with LOAD; the next reader of the run reads in place
 // (nothing could have written the depth since the reopen); another draw in between: the next reader ends the pass again. =0: always in place.
 static void test_fbdepth(void) {
+    vkn_rp_rodepth_set(0);   // [5.17] (as test_fb)
     for (int fd = 0; fd < 2; fd++) {
         vkn_rp_fbbreak_set(1); vkn_rp_fbdepth_set(fd);
         vkn_rp_stats a, b; vkn_rp_stats_get(&a);
@@ -591,7 +593,7 @@ static void test_fbdepth(void) {
         CHECK_EQ(b.fb_in_place - a.fb_in_place, fd ? 2u : 3u); CHECK_EQ(b.fb_breaks - a.fb_breaks, 1u);
         CHECK_EQ(b.begins - a.begins, fd ? 3u : 2u);
     }
-    vkn_rp_fbbreak_set(1); vkn_rp_fbdepth_set(1);
+    vkn_rp_fbbreak_set(1); vkn_rp_fbdepth_set(1); vkn_rp_rodepth_set(1);
 }
 // [4.4 29.11] vkn_rp_hold: a dependency held across the open pass runs right after the pass ends (the validator: a barrier inside a pass
 // is an error, so the callback's barrier proves where it lands), once; refused without an open pass / with one held; the work counter

@@ -159,8 +159,34 @@ uint32_t vkn_rp_pass_draws(const vkn_rp_rec *r);   // draws (vkn_rp_inside*) of 
 // it as "a draw that could have written the depth unnoticed", so a later draw sampling that depth in place does not end the pass (memory =
 // the begin, as for the first draw of a pass). Returns 1 when FBDEPTH would have ended the pass at such a read (the flag was set), else 0.
 int vkn_rp_note_no_ds_write(vkn_rp_rec *r);
-// Why the last pass of r ended (VKN_RP_WHY_*); *fb: 0 = not a feedback read, else VKN_RP_FB_* (the read that ended it, vkn_rp_feedback).
-enum { VKN_RP_FB_NONE, VKN_RP_FB_COLOUR, VKN_RP_FB_DEPTH_IN_PLACE, VKN_RP_FB_DEPTH_WRITTEN };
+// Why the last pass of r ended (VKN_RP_WHY_*); *fb: 0 = not a feedback read, else VKN_RP_FB_* (the read that ended it, vkn_rp_feedback;
+// [5.17] RO_WRITE: a depth / stencil writer, or a draw that did not say, after in-place reads of the depth - vkn_rp_draw_ds).
+enum { VKN_RP_FB_NONE, VKN_RP_FB_COLOUR, VKN_RP_FB_DEPTH_IN_PLACE, VKN_RP_FB_DEPTH_WRITTEN, VKN_RP_FB_RO_WRITE };
+// ---- [5.17 30.11] DM_VK_NATIVE_RODEPTH: the depth of a pass nobody writes is a READ-ONLY depth (docs/NATIVE_ROADMAP_2026-11-27.md 5.17) ----
+// Vulkan lets a subpass sample its own depth attachment when (a) the attachment's subpass layout is GENERAL (the feedback-loop layout of
+// core Vulkan; DEPTH_STENCIL_READ_ONLY_OPTIMAL too) and the descriptor names the same layout, and (b) NO command of that subpass writes it
+// (VUID-vkCmdDraw-None-06538 / 06539: depth writes, stencil writes, depth / stencil clears, a CLEAR load). With DM_VK_NATIVE_DEPTH_GENERAL=1
+// (the default) (a) holds for every pass: depth rests in GENERAL, the pass uses GENERAL, the heap's descriptors say GENERAL
+// (vkn_rp_rest) - DEPTH_STENCIL_READ_ONLY_OPTIMAL is no option, the descriptors would not match it. What FBDEPTH (ghost5) lacked is (b):
+// it ends a pass at an in-place depth read whenever the pass holds a draw that does not read the depth, because such a draw MIGHT have
+// written it unnoticed. The draw path now SAYS before each draw whether it writes depth or stencil (vkn_rp_draw_ds, from the state word the
+// draw's pipeline is built from), so:
+//   - a read of the depth in place (the pass has not written it) ends the pass only when the pass holds a draw that did not say (the
+//     shadow cache's page draws, the light pass's own reopen; never a draw of hle_etr_vkn_draw.c) - else it stays in the pass (counted
+//     ro_kept, the tile model bytes of the reopen it saved ro_saved_bytes);
+//   - a draw that writes depth / stencil, or one that did not say, after an in-place read of the depth in the open pass ends the pass
+//     first (ro_wr_ends; it reopens with LOAD): such a pass never holds a write of the depth it samples (rule (b)). The old rules made it
+//     possible (a reader, then a writer, in one subpass): counted ro_wr_left under =0 / =2.
+//   1 = on (the default on every class: exact - an in-place read sees what memory holds at the begin, and nothing of the pass wrote the
+//       depth; acts with DEPTH_GENERAL=1, FBDEPTH as it was otherwise);  2 = count only: FBDEPTH as it was, ro_would / ro_would_bytes =
+//       what =1 would keep;  0 = FBDEPTH as it was (ghost5), nothing counted but ro_wr_left.
+// Colour feedback is not touched: a draw writes its colour targets, a read of a colour target the pass wrote ends it (FBBREAK).
+void vkn_rp_rodepth_set(int mode);
+int vkn_rp_rodepth(void);
+int vkn_rp_rodepth_acts(void);   // 1 = =1 and DEPTH_GENERAL=1
+// The coming draw (its vkn_rp_inside* follows; after its vkn_rp_feedback calls) writes depth or stencil (1) or neither (0). 1 = the pass
+// was ended first (the rule above), else 0. A vkn_rp_inside* without it: "did not say".
+int vkn_rp_draw_ds(vkn_rp_rec *r, int writes);
 int vkn_rp_last_end(const vkn_rp_rec *r, int *fb);
 // (the current set: vkn_rp_cur, 4.3; restored with vkn_rp_targets)
 
@@ -230,6 +256,11 @@ typedef struct vkn_rp_stats {
     // begins on the whole atlas; model bytes of what ran, of the other rule, of the whole atlas; draws, draws with no rectangle, draws the
     // viewport would cut
     uint64_t sa_inst, sa_begins, sa_splits, sa_split_cap, sa_hint, sa_whole, sa_bytes, sa_alt_bytes, sa_full_bytes, sa_draws, sa_draw_norect, sa_draw_vp;
+    // [5.17 30.11] DM_VK_NATIVE_RODEPTH: in-place depth reads kept in the pass (=1) / that =1 would keep (=2), the tile model bytes of the
+    // reopens that saves (LOAD + STORE of every attachment over the area); a writer / a draw that did not say after in-place reads: the
+    // pass ended (=1) / left in it (=0, =2: a sampled depth written in the same subpass); of the enders, draws that read and write the depth
+    // they sample (a loop, as on the Switch); draws that said they write / do not write, draws that did not say
+    uint64_t ro_kept, ro_would, ro_saved_bytes, ro_would_bytes, ro_wr_ends, ro_wr_left, ro_loops, ro_decl_w, ro_decl_n, ro_undecl;
 } vkn_rp_stats;
 void vkn_rp_stats_get(vkn_rp_stats *s);
 // [3.3 26.11] the warm-up (dm/host/hle_etr_vkn_warm.c): the formats / samples of a render pass this file made (rp, ncolor, color, depth,

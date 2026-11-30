@@ -2814,6 +2814,13 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
             drect.offset.x = (int32_t)x0; drect.offset.y = (int32_t)y0; drect.extent.width = (uint32_t)(x1 - x0); drect.extent.height = (uint32_t)(y1 - y0); dr = &drect;
         }
     }
+    // [ghost2 27.11] the depth / stencil this draw writes (the state word at ctx+0x128, as hle_etr_vkn_state.c reads it; its pipeline is built
+    // from it); [5.17 30.11] said to the pass layer BEFORE the draw opens / joins the pass (DM_VK_NATIVE_RODEPTH: a writer after an in-place
+    // read of the depth ends the pass first; a pass whose draws all said "neither" keeps in-place depth reads without an end)
+    // (RODEPTH on: a stencil test writes only when an op is not KEEP - NVN op 1, vkn_pso_vk_stencil_op - exact; =0: any stencil test, as before)
+    int dsw; { uint64_t sw; memcpy(&sw, ctx + 0x128, 8); vkn_pso_nvn sn; vkn_pso_decode(sw, &sn);
+               dsw = (sn.depth_test && sn.depth_write) || (sn.stencil_test && (!vkn_rp_rodepth() || sn.sfail != 1 || sn.szfail != 1 || sn.szpass != 1)); }
+    vkn_rp_draw_ds(etr_vkn_rec_rp(r), dsw);
     const int no_pass = etr_vkn_rec_inside_pass_rect(r, dr);
     c->opening = NULL;
     if (no_pass) { drop(DR_PASS); return; }
@@ -2823,10 +2830,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     }
     const vkn_rp_info *pi = etr_vkn_rec_pass(r);
     if (!pi) { drop(DR_PASS); return; }
-    {   // [ghost2 27.11] the depth / stencil this draw writes (the state word at ctx+0x128, as hle_etr_vkn_state.c reads it): the pass wrote its depth
-        uint64_t sw; memcpy(&sw, ctx + 0x128, 8); vkn_pso_nvn sn; vkn_pso_decode(sw, &sn);
-        if ((sn.depth_test && sn.depth_write) || sn.stencil_test) vkn_rp_note_depth_write(etr_vkn_rec_rp(r));
-    }
+    if (dsw) vkn_rp_note_depth_write(etr_vkn_rec_rp(r));   // [ghost2 27.11] the pass wrote its depth (dsw: above, before the pass)
     if (g_fast && c->last_m && c->last_m->g == g && c->last_m->ok) fb_census(c, r, g, c->last_m, i);   // [3.14]
     vkn_mprof_mark((uint32_t)i, VKN_MP_D_PASS);
     if (!(ever & 1) || !(vp[2] > 0) || vp[3] == 0) { etr_vkn_state_viewport(i, 0, 0, (float)pi->w, (float)pi->h); KA(c, c_vp_default, 1); }
