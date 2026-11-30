@@ -49,7 +49,7 @@ const char *etr_vkn_merge_pwhy(int why) { return why >= 0 && why < ETR_MRG_P_N ?
 static const char *const k_rwhy[ETR_MRG_R_N] = {"-", "program not mergeable", "merged pipeline not built yet", "indirect", "instance-rate stream", "geometry / tessellation",
                                                "pipeline", "layout", "set", "writer set", "dynamic state", "index buffer", "index offset", "vertex buffers",
                                                "stream offsets (not one vertexOffset)", "VertexIndex", "dynamic offset (not a delta block)", "delta outside the window", "run full",
-                                               "a texture not as the heap holds it", "a condition the program cannot carry"};
+                                               "a texture not as the heap holds it", "a condition the program cannot carry", "a delta block without a device address"};
 const char *etr_vkn_merge_rwhy(int why) { return why >= 0 && why < ETR_MRG_R_N ? k_rwhy[why] : "?"; }
 
 // ---------------------------------------------------------------- the device
@@ -95,7 +95,7 @@ int etr_vkn_merge_plan_prog2(const etr_vkn_mdyn *d, uint32_t nd, uint16_t vs_inp
     for (int k = 0; k < ETR_SORT_NDYN; k++) { mp->dword[k] = -1; mp->foot[k] = ETR_MRG_FOOT_ANY; }
     for (int k = 0; k < ETR_MRG_TEXN; k++) mp->tword[k] = -1;
     mp->vid_word = -1; mp->cond_word = -1;
-    const uint32_t ntex = in && in->tex ? in->ntex : 0, condw = in && in->cond ? 1 : 0;
+    const uint32_t ntex = in && in->tex ? in->ntex : 0, condw = in && in->cond ? 1 : 0, bw = in && in->bda ? 2 : 1;   // [5.15в] bw: words a delta block
     if (ntex > ETR_MRG_TEXN) return ETR_MRG_P_WORDS;
     uint32_t nfst = 0, nvst = 0;
     for (uint32_t t = 0; t < ntex; t++) { if (in->tex[t].stage == 4 && fs) nfst++; else if (in->tex[t].stage == 0) nvst++; else return ETR_MRG_P_STAGES; }
@@ -107,8 +107,8 @@ int etr_vkn_merge_plan_prog2(const etr_vkn_mdyn *d, uint32_t nd, uint16_t vs_inp
         if (!d[k].delta) continue;
         if (d[k].stage == 4 && fs) nfsd++; else if (d[k].stage == 0) nvsd++; else return ETR_MRG_P_STAGES;
     }
-    const uint32_t nfv = (nfsd + nfst + 3) / 4, w0 = 8 + 4 * nfv, vidw = vs->builtins & ETR_MRG_B_VERTEX ? 1 : 0;
-    const uint32_t words = w0 + vidw + condw + nvsd + nvst; uint32_t nvec = (words + 3) / 4; if (nvec < 2) nvec = 2;
+    const uint32_t nfv = (bw * nfsd + nfst + 3) / 4, w0 = 8 + 4 * nfv, vidw = vs->builtins & ETR_MRG_B_VERTEX ? 1 : 0;
+    const uint32_t words = w0 + vidw + condw + bw * nvsd + nvst; uint32_t nvec = (words + 3) / 4; if (nvec < 2) nvec = 2;
     if (nvec > ETR_MRG_VECS || nfsd > ETR_MRG_BLKS || nvsd > ETR_MRG_BLKS || nfst > ETR_MRG_BLKS || nvst > ETR_MRG_BLKS) return ETR_MRG_P_WORDS;
     const uint32_t nf = 1 + nfv;
     const uint32_t used = (uint32_t)vs_inputs | vs->in_locs;
@@ -123,7 +123,8 @@ int etr_vkn_merge_plan_prog2(const etr_vkn_mdyn *d, uint32_t nd, uint16_t vs_inp
     for (uint32_t k = 0; k < nd; k++) {
         if (!d[k].delta) continue;
         const int f = d[k].stage == 4;
-        const uint32_t word = f ? 8 + fi++ : w0 + vidw + condw + vi++;
+        const uint32_t word = f ? 8 + fi : w0 + vidw + condw + vi;
+        if (f) fi += bw; else vi += bw;
         mp->dword[k] = (int8_t)word;
         etr_mrg_plan *pp = f ? pfs : pvs;
         pp->blk[pp->nblk++] = (etr_mrg_blk){d[k].set, d[k].binding, (uint8_t)(word / 4), (uint8_t)(word % 4), (uint8_t)k};
@@ -147,6 +148,7 @@ int etr_vkn_merge_plan_prog2(const etr_vkn_mdyn *d, uint32_t nd, uint16_t vs_inp
     for (uint32_t v = 0; v < nf; v++) pvs->fwd_loc[v] = start + v;
     if (fs) { pfs->stage = 4; pfs->pc_vec = 1; pfs->in_first = 1; pfs->in_n = nf; for (uint32_t v = 0; v < nf; v++) pfs->in_loc[v] = start + v; }
     mp->nvec = (uint8_t)nvec; mp->nf = (uint8_t)nf; mp->fwd_loc = (uint8_t)start;
+    if (bw == 2) { mp->bda = 1; pvs->bda = 1; pfs->bda = 1; }   // [5.15в]
     return ETR_MRG_P_OK;
 }
 void etr_vkn_merge_set_foot(etr_vkn_mprog *mp, const etr_mrg_plan *pv, const etr_mrg_res *rv, const etr_mrg_plan *pf, const etr_mrg_res *rf) {
@@ -176,6 +178,7 @@ int etr_vkn_merge_alone(const etr_vkn_pkt *p, const etr_vkn_mx *x) {
     if (x->tbad) return ETR_MRG_R_TEXHEAP;   // [3.6б-2]
     if (x->cw && x->mp->cond_word < 0 && !x->fold) return ETR_MRG_R_COND;   // [2.2 27.11] (the counter carries it)
     if (x->mp->cond_word >= 0 && !x->cset) return ETR_MRG_R_SET;
+    if (x->mp->bda) for (uint32_t q = 0; q < p->ndyn; q++) if (x->mp->dword[q] >= 0 && !x->addr[q]) return ETR_MRG_R_NOADDR;   // [5.15в]
     if (!x->mpipe) return ETR_MRG_R_NOPIPE;
     return ETR_MRG_R_OK;
 }
@@ -207,6 +210,7 @@ int etr_vkn_merge_pair2(const etr_vkn_pkt *a, const etr_vkn_mx *ax, const etr_vk
     const etr_vkn_mprog *mp = bx->mp;
     for (uint32_t q = 0; q < b->ndyn; q++) {
         if (mp->dword[q] < 0) { if (a->dyn[q] != b->dyn[q]) { if (sub) *sub = bx->rows[q] ? ETR_MRG_S_DYN_UBO : ETR_MRG_S_DYN_SSBO; return ETR_MRG_R_DYN; } continue; }
+        if (mp->bda) continue;   // [5.15в] (read through its address: any buffer, any offset)
         const int64_t dd = (int64_t)b->dyn[q] - (int64_t)a->dyn[q];
         if (dd < 0 || dd % 16 || bx->win[q] != ax->win[q] || dd / 16 > 0xffff || dd / 16 + need_rows(mp, q, bx->rows[q]) > ax->win[q]) {
             if (sub) *sub = bx->win[q] != ax->win[q] || ax->win[q] <= ax->rows[q] ? ETR_MRG_S_NOWIN : dd < 0 ? ETR_MRG_S_BELOW : dd % 16 ? ETR_MRG_S_ALIGN : ETR_MRG_S_ABOVE;
@@ -222,7 +226,10 @@ void etr_vkn_merge_record(const etr_vkn_pkt *a, const etr_vkn_pkt *b, const etr_
     if (b->has_pc) memcpy(rec, b->pc, 32);
     if (b->wpl) rec[4] = bx->stamp;   // (a writer program has no fragment stage of its own: its FS bytes are zeros)
     for (uint32_t q = 0; q < b->ndyn; q++)
-        if (mp->dword[q] >= 0) rec[mp->dword[q]] = (uint32_t)((b->dyn[q] - a->dyn[q]) / 16) | (uint32_t)bx->rows[q] << 16;
+        if (mp->dword[q] >= 0) {
+            if (mp->bda) etr_vkn_merge_bda_words(bx->addr[q], bx->rows[q], rec + mp->dword[q]);   // [5.15в]
+            else rec[mp->dword[q]] = (uint32_t)((b->dyn[q] - a->dyn[q]) / 16) | (uint32_t)bx->rows[q] << 16;
+        }
     if (mp->vid_word >= 0) rec[mp->vid_word] = (uint32_t)vo;
     if (mp->cond_word >= 0) rec[mp->cond_word] = bx->cw;   // [3.6б-2]
     for (uint32_t t = 0; t < mp->ntex && t < ETR_MRG_TEXN; t++) rec[mp->tword[t]] = bx->th[t];
@@ -241,6 +248,11 @@ int etr_vkn_merge_check(const etr_vkn_pkt *a, const etr_vkn_mx *ax, const etr_vk
     if (b->wpl && rec[4] != bx->stamp) return 8;
     for (uint32_t q = 0; q < b->ndyn; q++) {
         if (mp->dword[q] < 0) { if (a->dyn[q] != b->dyn[q]) return 10; continue; }
+        if (mp->bda) {   // [5.15в] the address and the range
+            const uint64_t ad = rec[mp->dword[q]] | (uint64_t)(rec[mp->dword[q] + 1] & 0xffff) << 32;
+            if (!bx->addr[q] || ad != bx->addr[q] || rec[mp->dword[q] + 1] >> 16 != bx->rows[q]) return 9;
+            continue;
+        }
         const uint32_t dw = rec[mp->dword[q]], dr = dw & 0xffff, nr = dw >> 16;
         if ((uint64_t)a->dyn[q] + 16ull * dr != b->dyn[q] || nr != bx->rows[q] || dr + need_rows(mp, q, nr) > ax->win[q]) return 9;
     }

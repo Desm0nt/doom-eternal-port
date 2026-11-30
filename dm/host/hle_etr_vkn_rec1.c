@@ -27,6 +27,8 @@ int etr_vkn_rec1_back(void) { return g_back; }
 int etr_vkn_rec1_win(void) { return g_win; }
 static int g_ask = 1;   // [5.15в 30.11] DM_VK_NATIVE_REC1_ASK (1 = a record draw the counter would carry asks for it while not armed)
 int etr_vkn_rec1_ask(void) { return g_ask; }
+static int g_bda = 1;   // [5.15в 30.11] DM_VK_NATIVE_REC1_BDA (1 = the merged modules read the delta blocks through their device addresses)
+int etr_vkn_rec1_bda(void) { return g_bda; }
 
 // ---------------------------------------------------------------- the counters (one writer a context: a store of load + v)
 enum { QC_N = 34 };   // [5.15б] the dynamic offsets by name: VS uniform slot 0..15, VS other (storage / driver), FS the same (17 + ...)
@@ -91,6 +93,7 @@ int etr_vkn_rec1_keep2(const etr_vkn_pkt *a, const etr_vkn_mx *ax, const etr_vkn
     for (uint32_t q = 0; q < b->ndyn; q++) {
         int w = ETR_R1_OK;
         if (mp->dword[q] < 0) { if (a->dyn[q] != b->dyn[q]) w = ETR_R1_DYN; }
+        else if (mp->bda) continue;   // [5.15в] (through its address: the window set holds a fixed buffer there)
         else {
             const int64_t dd = (int64_t)b->dyn[q] - (int64_t)a->dyn[q];
             if (dd < 0) w = ETR_R1_BELOW;
@@ -127,6 +130,11 @@ int etr_vkn_rec1_check(const etr_vkn_pkt *a, const etr_vkn_mx *ax, const etr_vkn
     if (b->wpl && rec[4] != bx->stamp) return 8;
     for (uint32_t q = 0; q < b->ndyn; q++) {
         if (mp->dword[q] < 0) { if (a->dyn[q] != b->dyn[q]) return 10; continue; }
+        if (mp->bda) {   // [5.15в] the address and the range
+            const uint64_t ad = rec[mp->dword[q]] | (uint64_t)(rec[mp->dword[q] + 1] & 0xffff) << 32;
+            if (!bx->addr[q] || ad != bx->addr[q] || rec[mp->dword[q] + 1] >> 16 != bx->rows[q]) return 9;
+            continue;
+        }
         const uint32_t dw = rec[mp->dword[q]], dr = dw & 0xffff, nr = dw >> 16;
         if ((uint64_t)a->dyn[q] + 16ull * dr != b->dyn[q] || nr != bx->rows[q] || dr + need_rows(mp, q, nr) > ax->win[q]) return 9;
     }
@@ -151,14 +159,17 @@ void etr_vkn_rec1_install(void) {
     if (g_win < 0 || g_win > 1) { LOG(RED "[vkn] DM_VK_NATIVE_REC1_WIN=%s: not 0 / 1: running 1", ew); g_win = 1; }
     const char *ek = getenv("DM_VK_NATIVE_REC1_ASK");   // [5.15в 30.11]
     g_ask = ek && *ek ? (int)strtol(ek, NULL, 0) != 0 : 1;
+    const char *ed = getenv("DM_VK_NATIVE_REC1_BDA");
+    g_bda = ed && *ed ? (int)strtol(ed, NULL, 0) != 0 : 1;
     g_inst = 1;
     static const char *const k_m[3] = {"off (the old path: the program set bound with every draw's offsets, as before 5.15)",
                                        "own-loop draws through the merged pipeline: their record in the ring, the window set bound once a program / 64 KB window",
                                        "verify (records made against a shadow binding and decoded back, the old path draws)"};
     LOG("[vkn] rec1 [5.15]: DM_VK_NATIVE_REC1=%d = %s (needs multiDrawIndirect + drawIndirectFirstInstance: the census says); [5.15б] the window base: "
-        "DM_VK_NATIVE_REC1_BACK=%d (%s), DM_VK_NATIVE_REC1_WIN=%d (%s); [5.15в] DM_VK_NATIVE_REC1_ASK=%d (%s); census every 10 s", g_mode, k_m[g_mode], g_back, g_back < 0 ? "adaptive, 0..32 KB below the anchor's block" : "bytes below the anchor's block",
+        "DM_VK_NATIVE_REC1_BACK=%d (%s), DM_VK_NATIVE_REC1_WIN=%d (%s); [5.15в] DM_VK_NATIVE_REC1_ASK=%d (%s), DM_VK_NATIVE_REC1_BDA=%d (%s); census every 10 s", g_mode, k_m[g_mode], g_back, g_back < 0 ? "adaptive, 0..32 KB below the anchor's block" : "bytes below the anchor's block",
         g_win, g_win ? "a block is windowed when its pool holds the window" : "as 5.15: when the room after the block holds 64 KB, the window at the block",
-        g_ask, g_ask ? "a \"в\" record draw asks the visibility counter while it is not armed: the next recording arms" : "as before: only old-path draws re-arm the counter");
+        g_ask, g_ask ? "a \"в\" record draw asks the visibility counter while it is not armed: the next recording arms" : "as before: only old-path draws re-arm the counter",
+        g_bda, g_bda ? "the delta blocks through their device addresses in the record (no window: any buffer, any offset; needs bufferDeviceAddress)" : "as 5.15б: through the window set");
     const char *er = getenv("DM_VK_NATIVE_RUNS");   // [5.16 30.11]
     g_rn_req = er && *er ? (int)strtol(er, NULL, 0) : 1;
     if (g_rn_req < 0 || g_rn_req > 2) { LOG(RED "[vkn] DM_VK_NATIVE_RUNS=%s: not 0 / 1 / 2: running 1", er); g_rn_req = 1; }
@@ -266,6 +277,7 @@ void etr_vkn_rec1_test_set(int mode) {
     memset(lq, 0, sizeof lq); memset(lset, 0, sizeof lset);   // [5.15б]
     { const char *eb = getenv("DM_VK_NATIVE_REC1_BACK"), *ew = getenv("DM_VK_NATIVE_REC1_WIN"); g_back = eb && *eb ? (int)strtol(eb, NULL, 0) : -1; g_win = ew && *ew ? (int)strtol(ew, NULL, 0) != 0 : 1; }
     { const char *ek = getenv("DM_VK_NATIVE_REC1_ASK"); g_ask = ek && *ek ? (int)strtol(ek, NULL, 0) != 0 : 1; }   // [5.15в]
+    { const char *ed = getenv("DM_VK_NATIVE_REC1_BDA"); g_bda = ed && *ed ? (int)strtol(ed, NULL, 0) != 0 : 1; }
     lsb = etr_vkn_draw_stat ? etr_vkn_draw_stat("set_bind") : 0; ldr = etr_vkn_draw_stat ? etr_vkn_draw_stat("draws") : 0;
     g_req = mode; g_mode = mode; g_inst = 1;
 }

@@ -49,6 +49,13 @@ typedef struct {
     // heap_samp[h >> 20] (set samp_set, binding 0, samp_cap samplers), OpSampledImage of the two; h = the record word (vec, comp) - the
     // NVN handle the draw resolved. Any other use of such a variable / its loads refuses the stage (ETR_MRG_W_TEX).
     etr_mrg_blk tex[ETR_MRG_BLKS]; uint32_t ntex, tex_set, samp_set, tex_cap, samp_cap;
+    // [5.15в 30.11] bda = 1: every planned block is read through its DEVICE ADDRESS, not through its descriptor: the record holds two words
+    // per block - (vec, comp) = the address bits 0..31, the next word = bits 32..47 | the draw's range in rows << 16 (the address is
+    // 16-byte aligned, below 2^48). A chain V[0][row][c] -> PhysicalStorageBuffer chain from bitcast(uvec2(lo, hi & 0xffff)) to a pointer to
+    // the block's own struct type, each load of it Aligned 4 and select(row < (hi >> 16), L, 0.0) as before. The module gets the
+    // PhysicalStorageBufferAddresses capability, SPV_KHR_physical_storage_buffer and the PhysicalStorageBuffer64 addressing model (no
+    // Int64: the uvec2 bitcast). The block variable stays declared but unused: the window set may hold any buffer there.
+    uint8_t bda;
 } etr_mrg_plan;
 typedef struct {
     int ok;                    // parsed

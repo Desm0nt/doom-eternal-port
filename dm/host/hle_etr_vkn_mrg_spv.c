@@ -111,6 +111,7 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
     if (!wp || !*wp || !np || !p || check_stream(*wp, *np)) return refuse(res, ETR_MRG_W_MALFORMED);
     if ((p->stage != 0 && p->stage != 4) || p->in_n > ETR_MRG_VECS || p->fwd_n > ETR_MRG_VECS || p->nblk > ETR_MRG_BLKS || (p->stage == 4 && p->fwd_n)) return refuse(res, ETR_MRG_W_PLAN);
     for (uint32_t k = 0; k < p->nblk; k++) if (p->blk[k].vec < p->in_first || p->blk[k].vec >= p->in_first + p->in_n || p->blk[k].comp > 3) return refuse(res, ETR_MRG_W_PLAN);
+    for (uint32_t k = 0; p->bda && k < p->nblk; k++) if ((4u * p->blk[k].vec + p->blk[k].comp + 1) / 4 >= p->in_first + p->in_n) return refuse(res, ETR_MRG_W_PLAN);   // [5.15в] (its high word)
     if (p->fwd_n && (p->in_first > 1 || p->in_first + p->in_n < 1 + p->fwd_n)) return refuse(res, ETR_MRG_W_PLAN);
     if (p->vid && (p->stage != 0 || p->vid_vec < p->in_first || p->vid_vec >= p->in_first + p->in_n || p->vid_comp > 3)) return refuse(res, ETR_MRG_W_PLAN);
     if (p->cond && (p->stage != 0 || p->cond_vec < p->in_first || p->cond_vec >= p->in_first + p->in_n || p->cond_comp > 3)) return refuse(res, ETR_MRG_W_PLAN);   // [3.6б-2]
@@ -129,6 +130,8 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
     int rc = 0;
     if (!istype || !ck || !varblk || !dset || !dbind || !typeof_ || !cx || !crow || !cbool || !cval || !iscon || !ptsc || !ptpe || !siimg || !ldblk || !vartex || !ldtex) { rc = refuse(res, ETR_MRG_W_MALFORMED); goto out; }
     uint32_t tv4 = 0, tsamp = 0, posvar = 0, posT = 0, posm = 0, posblk = 0, p_out_v4 = 0;
+    uint32_t tuv2 = 0, blkst[ETR_MRG_BLKS]; memset(blkst, 0, sizeof blkst);   // [5.15в] BDA: uvec2, each block's struct type
+    int has_psb_cap = 0, has_psb_ext = 0; size_t caps_end = 0;               // [5.15в] (the first instruction after the capabilities)
     uint32_t timg[ETR_MRG_BLKS], tsi[ETR_MRG_BLKS], tj[ETR_MRG_BLKS]; memset(timg, 0, sizeof timg); memset(tsi, 0, sizeof tsi); memset(tj, 0, sizeof tj);
     memset(dset, 0xff, bound * 4); memset(dbind, 0xff, bound * 4);
     uint32_t vpc = 0, vvi = 0; int npc = 0;
@@ -136,6 +139,9 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
     for (size_t i = 5; i < n; i += w[i] >> 16) {
         const uint32_t op = w[i] & 0xffff, wc = w[i] >> 16;
         if (op == 54 && !fn_at) fn_at = i;
+        if (op != 17 && !caps_end) caps_end = i;                                                                    // [5.15в]
+        if (op == 17 && wc == 2 && w[i + 1] == 5347) has_psb_cap = 1;                                               // PhysicalStorageBufferAddresses
+        if (op == 10 && wc >= 9 && !memcmp(w + i + 1, "SPV_KHR_physical_storage_buffer", 32)) has_psb_ext = 1;
         if (!fn_at && !deco_at && !is_prologue(op)) deco_at = i;
         if (op == 15 && wc >= 3) { nep++; ep_at = i; ep_fn = w[i + 2]; if (w[i + 1] != (p->stage == 0 ? 0u : 4u)) { rc = refuse(res, ETR_MRG_W_ENTRY); goto out; } }
         if (is_type_op(op) && wc >= 2 && w[i + 1] < bound) {
@@ -143,6 +149,7 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
             if (op == 22 && wc == 3 && w[i + 2] == 32 && !tf) tf = w[i + 1];
             if (op == 21 && wc == 4 && w[i + 2] == 32 && w[i + 3] == 0) tu = w[i + 1];
             if (op == 23 && wc == 4 && tu && w[i + 2] == tu && w[i + 3] == 4) tuv4 = w[i + 1];
+            if (op == 23 && wc == 4 && tu && w[i + 2] == tu && w[i + 3] == 2 && !tuv2) tuv2 = w[i + 1];   // [5.15в]
             if (op == 20 && wc == 2) tbool = w[i + 1];
             if (op == 23 && wc == 4 && tf && w[i + 2] == tf && w[i + 3] == 4) tv4 = w[i + 1];   // [3.6б-2]
             if (op == 26 && wc == 2 && !tsamp) tsamp = w[i + 1];
@@ -177,7 +184,12 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
     for (size_t i = 5; i < fn_at; i += w[i] >> 16) {   // the planned blocks: Uniform variables at (set, binding)
         if ((w[i] & 0xffff) != 59 || (w[i] >> 16) < 4 || w[i + 3] != 2 || w[i + 2] >= bound) continue;
         const uint32_t v = w[i + 2];
-        for (uint32_t k = 0; k < p->nblk; k++) if (dset[v] == p->blk[k].set && dbind[v] == p->blk[k].binding) { if (varblk[v]) { rc = refuse(res, ETR_MRG_W_USE); goto out; } varblk[v] = (uint8_t)(k + 1); any_blk = 1; }
+        for (uint32_t k = 0; k < p->nblk; k++) if (dset[v] == p->blk[k].set && dbind[v] == p->blk[k].binding) {
+            if (varblk[v]) { rc = refuse(res, ETR_MRG_W_USE); goto out; }
+            varblk[v] = (uint8_t)(k + 1); any_blk = 1;
+            blkst[k] = w[i + 1] < bound ? ptpe[w[i + 1]] : 0;   // [5.15в] (the Block struct the variable points to)
+            if (p->bda && !blkst[k]) { rc = refuse(res, ETR_MRG_W_TYPE); goto out; }
+        }
     }
     // 2. the uses: the push-constant block only through 2-index chains, a planned block only through 3-index chains; chains only loaded as float
     uint32_t curblk = 0;
@@ -241,6 +253,16 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
     if (new_uv4) tuv4 = nb++;
     if (new_bool) tbool = nb++;
     if (new_samp) tsamp = nb++;
+    // [5.15в] BDA: uvec2, a PhysicalStorageBuffer pointer to each distinct block struct and to float
+    const int bda = p->bda && res->blk_chains, new_uv2 = bda && !tuv2;
+    if (new_uv2) tuv2 = nb++;
+    uint32_t psb_st[ETR_MRG_BLKS], psb_pt[ETR_MRG_BLKS], npsb = 0, psb_of[ETR_MRG_BLKS], psb_f = bda ? nb++ : 0;
+    for (uint32_t k = 0; bda && k < p->nblk; k++) {
+        psb_of[k] = 0; if (!blkst[k]) continue;   // (a block the module does not declare)
+        uint32_t j = 0; while (j < npsb && psb_st[j] != blkst[k]) j++;
+        if (j == npsb) { psb_st[j] = blkst[k]; psb_pt[j] = nb++; npsb++; }
+        psb_of[k] = j;
+    }
     // [3.6б-2] the condition: pred = struct { uint p[]; } at (cond_set, 0); the constants of the test and of the position
     uint32_t c_rta = 0, c_st = 0, c_pst = 0, c_pu = 0, c_var = 0, c_7f = 0, c_31 = 0, c_f2 = 0, c_f1 = 0, c_pos = 0, c_lnew = 0, c_lk = 0, c_l0 = 0, new_pov4 = 0;
     if (p->cond) {
@@ -266,7 +288,8 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
     for (uint32_t k = 0; k < p->in_n; k++) in_id[k] = nb++;
     for (uint32_t k = 0; k < p->fwd_n; k++) out_id[k] = nb++;
     const size_t cap = n + 128 + (size_t)(p->in_n + p->fwd_n) * 16 + (size_t)res->pc_loads * 12 + (size_t)res->blk_chains * 32 + (size_t)res->blk_loads * 12 + (size_t)res->vid_loads * 16
-                     + (p->cond ? 160 : 0) + (size_t)res->tex_loads * 40 + (size_t)ti_n * 24 + (res->tex_loads ? 48 : 0);
+                     + (p->cond ? 160 : 0) + (size_t)res->tex_loads * 40 + (size_t)ti_n * 24 + (res->tex_loads ? 48 : 0)
+                     + (bda ? 32 + (size_t)npsb * 4 + (size_t)res->blk_chains * 48 + (size_t)res->blk_loads * 4 : 0);   // [5.15в]
     uint32_t *o = malloc(cap * 4);
     if (!o) { rc = refuse(res, ETR_MRG_W_MALFORMED); goto out; }
     memcpy(o, w, 5 * 4);
@@ -274,6 +297,11 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
 #define E(x) (o[m++] = (x))
     for (size_t i = 5; i < n; i += w[i] >> 16) {
         const uint32_t op = w[i] & 0xffff, wc = w[i] >> 16;
+        if (bda && i == caps_end) {   // [5.15в] PhysicalStorageBufferAddresses, SPV_KHR_physical_storage_buffer
+            if (!has_psb_cap) { E(2u << 16 | 17); E(5347); }
+            if (!has_psb_ext) { E(9u << 16 | 10); memcpy(o + m, "SPV_KHR_physical_storage_buffer", 32); m += 8; }
+        }
+        if (bda && op == 14 && wc >= 3) { E(w[i]); E(5348); for (uint32_t k = 2; k < wc; k++) E(w[i + k]); continue; }   // PhysicalStorageBuffer64
         if (i == deco_at) {   // our decorations (the end of the annotations)
             for (uint32_t k = 0; k < p->in_n; k++) { E(4u << 16 | 71); E(in_id[k]); E(30); E(p->in_loc[k]); if (p->stage == 4) { E(3u << 16 | 71); E(in_id[k]); E(14); } }
             for (uint32_t k = 0; k < p->fwd_n; k++) { E(4u << 16 | 71); E(out_id[k]); E(30); E(p->fwd_loc[k]); E(3u << 16 | 71); E(out_id[k]); E(14); }
@@ -289,6 +317,8 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
             if (new_uv4) { E(4u << 16 | 23); E(tuv4); E(tu); E(4); }
             if (new_bool) { E(2u << 16 | 20); E(tbool); }
             if (new_samp) { E(2u << 16 | 26); E(tsamp); }
+            if (new_uv2) { E(4u << 16 | 23); E(tuv2); E(tu); E(2); }   // [5.15в]
+            if (bda) { E(4u << 16 | 32); E(psb_f); E(5349); E(tf); for (uint32_t j = 0; j < npsb; j++) { E(4u << 16 | 32); E(psb_pt[j]); E(5349); E(psb_st[j]); } }
             E(4u << 16 | 32); E(p_in_uv4); E(1); E(tuv4);
             E(4u << 16 | 32); E(p_in_u); E(1); E(tu);
             if (p_out_uv4) { E(4u << 16 | 32); E(p_out_uv4); E(3); E(tuv4); }
@@ -361,6 +391,22 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
         if (in_entry && op == 248) labelled = 1;
         if (op == 56) in_entry = 0;
         if ((op == 65 || op == 66) && wc >= 6 && w[i + 2] < bound && ck[w[i + 2]] == CK_PC && w[i + 3] == vpc) continue;   // (made again at each load)
+        if (bda && (op == 65 || op == 66) && wc == 7 && w[i + 2] < bound && ck[w[i + 2]] == CK_BLK) {   // [5.15в] the block through its address
+            const uint32_t X = w[i + 2], k = cx[X], row = w[i + 5], hw = 4u * p->blk[k].vec + p->blk[k].comp + 1u;
+            const uint32_t PL = nb++, L = nb++, PH = nb++, H = nb++, HA = nb++, Nr = nb++, B = nb++, V2 = nb++, PB = nb++;
+            E(5u << 16 | 65); E(p_in_u); E(PL); E(in_id[p->blk[k].vec - p->in_first]); E(c_comp[p->blk[k].comp]);
+            E(4u << 16 | 61); E(tu); E(L); E(PL);
+            E(5u << 16 | 65); E(p_in_u); E(PH); E(in_id[hw / 4 - p->in_first]); E(c_comp[hw % 4]);
+            E(4u << 16 | 61); E(tu); E(H); E(PH);
+            E(5u << 16 | 199); E(tu); E(HA); E(H); E(c_ffff);   // OpBitwiseAnd: address bits 32..47
+            E(5u << 16 | 194); E(tu); E(Nr); E(H); E(c_16);     // OpShiftRightLogical: the range in rows
+            E(5u << 16 | 176); E(tbool); E(B); E(row); E(Nr);   // OpULessThan
+            E(5u << 16 | 80); E(tuv2); E(V2); E(L); E(HA);      // OpCompositeConstruct
+            E(4u << 16 | 124); E(psb_pt[psb_of[k]]); E(PB); E(V2);   // OpBitcast uvec2 -> pointer
+            E(7u << 16 | op); E(psb_f); E(X); E(PB); E(w[i + 4]); E(row); E(w[i + 6]);
+            cbool[X] = B;
+            continue;
+        }
         if ((op == 65 || op == 66) && wc == 7 && w[i + 2] < bound && ck[w[i + 2]] == CK_BLK) {
             const uint32_t X = w[i + 2], k = cx[X], row = w[i + 5], rt = typeof_[row];
             const uint32_t P = nb++, D = nb++, Dr = nb++, Nr = nb++, B = nb++, R2 = nb++;
@@ -405,7 +451,8 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
         }
         if (op == 61 && wc >= 4 && w[i + 3] < bound && ck[w[i + 3]] == CK_BLK) {   // select(row < range, load, 0)
             const uint32_t U = nb++;
-            E(wc << 16 | 61); E(tf); E(U); for (uint32_t k = 3; k < wc; k++) E(w[i + k]);
+            if (bda) { E(6u << 16 | 61); E(tf); E(U); E(w[i + 3]); E(2); E(4); }   // [5.15в] (a PhysicalStorageBuffer load: Aligned 4)
+            else { E(wc << 16 | 61); E(tf); E(U); for (uint32_t k = 3; k < wc; k++) E(w[i + k]); }
             E(6u << 16 | 169); E(tf); E(w[i + 2]); E(cbool[w[i + 3]]); E(U); E(f_zero);
             continue;
         }

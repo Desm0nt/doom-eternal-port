@@ -73,7 +73,13 @@ typedef struct etr_vkn_mprog {
     // the program's set + 1) and discards a draw whose condition fails - a conditional draw (OPAQUE) can be in a run
     int8_t cond_word;
     uint16_t dcode[ETR_SORT_NDYN];      // [5.15б 30.11] dynamic offset k's binding for the census: stage (0 VS, 1 FS) << 12 | source << 8 | slot (hle_etr_vkn_rec1.h)
+    // [5.15в 30.11] bda = 1: every delta block is read through its DEVICE ADDRESS (hle_etr_vkn_mrg_spv.h etr_mrg_plan.bda): two record words
+    // a block - dword[k] = the address bits 0..31, dword[k] + 1 = bits 32..47 | the draw's range in rows << 16 (etr_vkn_merge_bda_words).
+    // Such a block needs no window: any buffer, any offset (the window set holds a fixed buffer there, bound at dynamic offset 0)
+    uint8_t bda;
 } etr_vkn_mprog;
+// [5.15в] the two record words of a block at device address a (16-byte aligned, < 2^48) with a range of rows rows
+static inline void etr_vkn_merge_bda_words(uint64_t a, uint32_t rows, uint32_t *w) { w[0] = (uint32_t)a; w[1] = (uint32_t)(a >> 32 & 0xffff) | rows << 16; }
 // [3.6б-2] what the plan may put into the record besides deltas (etr_vkn_merge_plan_prog2): textures (stage 0 / 4, set, binding, the
 // program's binding index), the condition (the predicate set index), the heaps (their sets and lengths)
 typedef struct { uint32_t set, binding; uint8_t stage, b; } etr_vkn_mtex;
@@ -81,6 +87,7 @@ typedef struct {
     const etr_vkn_mtex *tex; uint32_t ntex;
     int cond; uint32_t cond_set;
     uint32_t tex_set, samp_set, tex_cap, samp_cap;
+    int bda;   // [5.15в 30.11] the delta blocks through their device addresses (two words a block)
 } etr_vkn_mplan_in;
 enum { ETR_MRG_P_OK, ETR_MRG_P_OFF, ETR_MRG_P_STAGES, ETR_MRG_P_BUILTIN, ETR_MRG_P_NOROOM_IN, ETR_MRG_P_NOROOM_OUT, ETR_MRG_P_WORDS,
        ETR_MRG_P_SPV, ETR_MRG_P_MODULE, ETR_MRG_P_N };
@@ -120,6 +127,7 @@ typedef struct etr_vkn_mx {
     uint8_t fold;                       // [2.2 27.11] the visibility counter carries cw (instanceCount; hle_etr_vkn_vis.h): a program without a condition word may join
     uint32_t tag;                       // [5.4 30.11] the predictor's tag of the draw's counter record (hle_etr_vkn_pre2.h; 0 = none)
     uint32_t po[ETR_SORT_NDYN], pr[ETR_SORT_NDYN];   // [5.15б 30.11] REC1's window rule: a windowed block's pool start / end as buffer offsets (the base's bounds)
+    uint64_t addr[ETR_SORT_NDYN];       // [5.15в 30.11] mp->bda: a delta block's device address (its buffer's + its offset; 0 = none: never merged)
 } etr_vkn_mx;
 enum { ETR_MRG_SC_TEX, ETR_MRG_SC_UBO, ETR_MRG_SC_SSBO, ETR_MRG_SC_OTHER, ETR_MRG_SC_N };
 
@@ -165,7 +173,7 @@ int etr_vkn_draw_ring(int ctx, uint64_t bytes, VkBuffer *buf, VkDeviceSize *off,
 // ---- pure (host tests) ----
 enum { ETR_MRG_R_OK, ETR_MRG_R_NOPROG, ETR_MRG_R_NOPIPE, ETR_MRG_R_INDIRECT, ETR_MRG_R_INST, ETR_MRG_R_STAGES, ETR_MRG_R_PIPE, ETR_MRG_R_LAYOUT,
        ETR_MRG_R_SET, ETR_MRG_R_WSET, ETR_MRG_R_DYNSTATE, ETR_MRG_R_IB, ETR_MRG_R_FIRSTIDX, ETR_MRG_R_VB, ETR_MRG_R_VBOFF, ETR_MRG_R_VID,
-       ETR_MRG_R_DYN, ETR_MRG_R_WIN, ETR_MRG_R_FULL, ETR_MRG_R_TEXHEAP, ETR_MRG_R_COND, ETR_MRG_R_N };
+       ETR_MRG_R_DYN, ETR_MRG_R_WIN, ETR_MRG_R_FULL, ETR_MRG_R_TEXHEAP, ETR_MRG_R_COND, ETR_MRG_R_NOADDR, ETR_MRG_R_N };   // [5.15в] NOADDR: a BDA block without a device address
 const char *etr_vkn_merge_rwhy(int why);
 int etr_vkn_merge_alone(const etr_vkn_pkt *p, const etr_vkn_mx *x);   // ETR_MRG_R_OK = may be in a run at all
 // May b join the run that a starts (a = the run's FIRST draw)? ETR_MRG_R_OK or the first reason it may not; *vo = b's vertexOffset.

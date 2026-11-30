@@ -176,6 +176,39 @@ static int runs_mode(void) { return etr_vkn_runs_mode && etr_vkn_runs_note && et
 static int rec1_mode(void) { return etr_vkn_rec1_mode && etr_vkn_rec1_keep && etr_vkn_rec1_keep2 && etr_vkn_rec1_base && etr_vkn_rec1_mode() ? etr_vkn_rec1_mode() : 0; }
 static int rec1_on(void) { return rec1_mode() && etr_vkn_merge_dev_ok(); }
 static int r1_ask(void) { return etr_vkn_rec1_ask ? etr_vkn_rec1_ask() : 1; }   // [5.15в 30.11] DM_VK_NATIVE_REC1_ASK
+// [5.15в 30.11] DM_VK_NATIVE_REC1_BDA: the merged modules read the delta blocks through their device addresses (hle_etr_vkn_rec1.h) -
+// with the switch, route B's bufferDeviceAddress (android/vulkan_present.cpp dm_vk_bda_vkn: the pools' buffers carry SHADER_DEVICE_ADDRESS)
+// and vkGetBufferDeviceAddress. Decided once (the programs built before and after must agree).
+extern int dm_vk_bda_vkn __attribute__((weak));
+#pragma weak etr_vkn_rec1_bda
+static PFN_vkGetBufferDeviceAddress g_r1_gbda; static int g_r1_bda = -1;
+static int r1_bda(void) {
+    int v = __atomic_load_n(&g_r1_bda, __ATOMIC_ACQUIRE);
+    if (v >= 0) return v;
+    const vkn_dev *d = vkn_device();
+    if (!d) return 0;   // (not yet: asked again)
+    PFN_vkGetBufferDeviceAddress f = NULL;
+    if (etr_vkn_rec1_bda && etr_vkn_rec1_bda() && &dm_vk_bda_vkn && dm_vk_bda_vkn > 0) {
+        f = (PFN_vkGetBufferDeviceAddress)vkGetDeviceProcAddr(d->dev, "vkGetBufferDeviceAddress");
+        if (!f) f = (PFN_vkGetBufferDeviceAddress)vkGetDeviceProcAddr(d->dev, "vkGetBufferDeviceAddressKHR");
+    }
+    g_r1_gbda = f; v = f ? 1 : 0;
+    __atomic_store_n(&g_r1_bda, v, __ATOMIC_RELEASE);
+    return v;
+}
+// a buffer's device address (pool buffers: a few, long-lived - a small cache a thread, valid for one pool map generation); 0 = none
+static uint64_t r1_dev_of(VkBuffer b) {
+    static __thread struct { VkBuffer b; uint64_t a, gen; } cache[32];
+    if (!b || !g_r1_gbda) return 0;
+    const uint32_t h = (uint32_t)(((uint64_t)(uintptr_t)b >> 4) * 0x9e3779b97f4a7c15ull >> 59);
+    const uint64_t gen = vkn_pool_map_gen();
+    if (cache[h].b == b && cache[h].gen == gen) return cache[h].a;
+    const vkn_dev *d = vkn_device(); if (!d) return 0;
+    const VkBufferDeviceAddressInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = b};
+    const uint64_t a = (uint64_t)g_r1_gbda(d->dev, &bi);
+    cache[h].b = b; cache[h].a = a; cache[h].gen = gen;
+    return a;
+}
 static int mrg_want(void) { return etr_vkn_merge_mode() || pre2_on() || rec1_on(); }   // [5.15] the merged modules / the window's room are needed
 #pragma weak etr_vkn_shc_mode
 #pragma weak etr_vkn_shc_atlas
@@ -732,12 +765,15 @@ static void mrg_build(gprog *g, uint32_t *vw, size_t vn, uint32_t *fw, size_t fn
     const int cond = g->mod[4] && fw && etr_vkn_merge_cond_on() && cond_dsl();
     etr_mrg_res rf; memset(&rf, 0, sizeof rf);
     uint32_t *vw0 = vw, *fw0 = fw; const size_t vn0 = vn, fn0 = fn; vw = fw = NULL;
-    for (int t = 0; t < 3; t++) {
+    const int wbda = r1_bda();   // [5.15в] each plan with the blocks through their addresses first, then through the window
+    for (int t2 = 0; t2 < 6; t2++) {
+        const int t = t2 >> 1, bd = !(t2 & 1);
+        if (bd && !wbda) continue;
         const int ut = t == 0 && ntx, uc = t < 2 && cond;
         if (t > 0 && !(t == 1 ? ntx && cond : ntx || cond)) continue;   // (the same plan again)
         free(vw); free(fw); vw = wdup(vw0, vn0); fw = wdup(fw0, fn0); vn = vn0; fn = fn0;
         if (!vw || (fw0 && !fw)) { why = ETR_MRG_P_SPV; break; }
-        const etr_vkn_mplan_in in = {ut ? tx : NULL, ut ? ntx : 0, uc, si + 1, 0, 1, vkn_heap_cap(th), vkn_heap_cap(sh)};
+        const etr_vkn_mplan_in in = {ut ? tx : NULL, ut ? ntx : 0, uc, si + 1, 0, 1, vkn_heap_cap(th), vkn_heap_cap(sh), bd};
         why = etr_vkn_merge_plan_prog2 ? etr_vkn_merge_plan_prog2(md, nd, g->vs_inputs, &sv, fw ? &sf : NULL, etr_vkn_merge_max_locs(), &in, &mp, &pv, &pf)
                                        : etr_vkn_merge_plan_prog(md, nd, g->vs_inputs, &sv, fw ? &sf : NULL, etr_vkn_merge_max_locs(), &mp, &pv, &pf);
         if (why) continue;
@@ -1693,6 +1729,7 @@ static uint64_t r1_wq(const rdesc *d) {
 // [5.15б] binding k (dynamic offset qk, -1: not dynamic) holds the same in a window set as before (bl: the bindless textures - placeholders)
 static int r1_wsame(const gprog *g, int qk, uint32_t k, uint64_t bl, const rdesc *a, const rdesc *b) {
     if (k < 64 && (bl >> k & 1)) return 1;
+    if (g->mrg.ok && g->mrg.bda && qk >= 0 && qk < ETR_SORT_NDYN && g->mrg.dword[qk] >= 0 && a->t == b->t && a->dynamic == b->dynamic) return 1;   // [5.15в] (a fixed buffer there)
     if (a->t != b->t || a->buf != b->buf || a->off != b->off || a->view != b->view || a->samp != b->samp || a->layout != b->layout || a->gen != b->gen || a->dynamic != b->dynamic) return 0;
     if (a->range == b->range) return 1;
     if (qk < 0 || qk >= 64 || a->t != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC || g->mrg.dword[qk] < 0) return 0;
@@ -2039,9 +2076,11 @@ static int emit_run(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr
     }
     c->wb_ok = 0;   // [5.13 30.11] (a run binds its own sets at si / si + 1)
     if (!p->hs[0]) c->heaps = 0;
-    if (!(g_cost & ETR_COST_SET) || c->set != x->wset || c->set_pl != p->pl || c->ndyn != p->ndyn || memcmp(c->dyn, p->dyn, sizeof *p->dyn * p->ndyn)) {
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pl, p->si, 1, &x->wset, p->ndyn, p->dyn);
-        c->set = x->wset; c->set_pl = p->pl; c->ndyn = p->ndyn; memcpy(c->dyn, p->dyn, sizeof *p->dyn * p->ndyn);
+    uint32_t rdyn[ETR_SORT_NDYN]; const uint32_t *dy = p->dyn;   // [5.15в] a block read through its address: the window set's zero block at 0
+    if (x->mp && x->mp->bda && p->ndyn <= ETR_SORT_NDYN) { memcpy(rdyn, p->dyn, sizeof *rdyn * p->ndyn); for (uint32_t q = 0; q < p->ndyn; q++) if (x->mp->dword[q] >= 0) rdyn[q] = 0; dy = rdyn; }
+    if (!(g_cost & ETR_COST_SET) || c->set != x->wset || c->set_pl != p->pl || c->ndyn != p->ndyn || memcmp(c->dyn, dy, sizeof *dy * p->ndyn)) {
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pl, p->si, 1, &x->wset, p->ndyn, dy);
+        c->set = x->wset; c->set_pl = p->pl; c->ndyn = p->ndyn; memcpy(c->dyn, dy, sizeof *dy * p->ndyn);
         KA(c, c_set_bind, 1);
     }
     if (p->wpl && p->wset) vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->wpl, p->si + 1, 1, &p->wset, 1, &p->wdyn);
@@ -2381,11 +2420,13 @@ static VkDescriptorSet window_set(dctx *c, const gprog *g, VkDescriptorSet set, 
     if (!rs || rs->nd != g->nb || (!set && !mm)) return VK_NULL_HANDLE;
     const uint64_t W = g_ubo_range < ETR_MRG_WIN ? g_ubo_range : ETR_MRG_WIN;
     uint64_t mask = 0, wsig = 0; uint32_t q = 0, wb[NDYN];
+    const int bd = g->mrg.ok && g->mrg.bda; uint64_t bmask = 0;   // [5.15в] the blocks read through their addresses
     for (uint32_t k = 0; k < rs->nd && q < NDYN; k++) {
         const rdesc *d = &rs->d[k]; if (!d->dynamic) continue;
         const int ubo = d->t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
         rows[q] = ubo ? (uint16_t)(d->range / 16 > 0xffff ? 0xffff : d->range / 16) : 0;
         uint64_t wq = W; int wi;
+        if (bd && ubo && q < ETR_SORT_NDYN && g->mrg.dword[q] >= 0) { win[q] = rows[q]; wb[q] = 0; bmask |= 1ull << q; q++; continue; }   // [5.15в]
         if (r1) {   // [5.15б] the pool around the block
             const uint64_t span = (uint64_t)d->back + d->room;
             wq = (span < W ? span : W) & ~15ull;
@@ -2399,6 +2440,7 @@ static VkDescriptorSet window_set(dctx *c, const gprog *g, VkDescriptorSet set, 
     }
     const int canon = g->mrg.ok && g->mrg.ntex;   // [3.6б-2] the bindless textures: a placeholder in the window set (the merged stages read the heaps)
     if (canon) mask |= 1ull << 63;
+    if (bmask) mask |= 1ull << 62;   // [5.15в]
     if (r1) wsig |= 1ull << 63;
     if (mm && mm->wok && mm->wset && mm->wsg == c->sgen && mm->wmask == mask && mm->wsig == wsig) { KA(c, c_mw_hit, 1); return mm->wset; }   // [5.15б]
     if (!set && !mm) return VK_NULL_HANDLE;
@@ -2407,7 +2449,11 @@ static VkDescriptorSet window_set(dctx *c, const gprog *g, VkDescriptorSet set, 
     VkDescriptorSet ws = set;
     if (mask || !set) {
         static __thread resolved rw; rw.nd = rs->nd; rw.reason = rs->reason; memcpy(rw.d, rs->d, sizeof *rw.d * rs->nd);   // [5.15б] (the used entries only)
-        q = 0; for (uint32_t k = 0; k < rw.nd; k++) if (rw.d[k].dynamic) { if (mask >> q & 1) rw.d[k].range = wb[q]; q++; }
+        q = 0; for (uint32_t k = 0; k < rw.nd; k++) if (rw.d[k].dynamic) {
+            if (q < 62 && (bmask >> q & 1)) { rdesc *z = &rw.d[k]; z->buf = g_zero.buf; z->off = g_zero.off; z->range = 256; z->dyn = 0; z->src = NULL; z->room = z->back = 0; }   // [5.15в]
+            else if (mask >> q & 1) rw.d[k].range = wb[q];
+            q++;
+        }
         if (canon) {
             const VkImageView ph = etr_vkn_comp_placeholder(); const VkSampler ds = vkn_sampler_default();
             if (!ph || !ds) return VK_NULL_HANDLE;
@@ -2444,6 +2490,17 @@ static void mx_fill(etr_vkn_mx *x, dctx *c, const gprog *g, const vkn_pso_key *p
     for (uint32_t s = 0; v && s < ETR_SORT_NVB; s++) if (x->used >> s & 1) { x->stride[s] = v->s[s].stride; if (v->s[s].divisor) x->inst = 1; }
     if (x->used >> ETR_MRG_REC_BINDING & 1) x->inst = 1;   // (the record binding is taken: as an instance-rate stream, never merged)
     x->wset = window_set(c, g, set, x->rows, x->win, t_mx_r1 && etr_vkn_rec1_win && etr_vkn_rec1_win(), x->po, x->pr);   // [5.15б] REC1's rule (DM_VK_NATIVE_REC1_WIN)
+    if (g->mrg.ok && g->mrg.bda && t_last_rs) {   // [5.15в] the delta blocks' device addresses (a block of our pools only: not a ring copy, 16-byte aligned, < 2^48)
+        const resolved *rs = t_last_rs; uint32_t q = 0;
+        for (uint32_t k = 0; k < rs->nd && q < ETR_SORT_NDYN; k++) {
+            const rdesc *d = &rs->d[k]; if (!d->dynamic) continue;
+            if (g->mrg.dword[q] >= 0 && d->room && d->t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+                const uint64_t b = r1_dev_of(d->buf), a = b ? b + d->off + d->dyn : 0;
+                x->addr[q] = a && !(a & 15) && !(a >> 48) ? a : 0;
+            }
+            q++;
+        }
+    }
     x->stamp = wv ? w->stamp : 0;
     const etr_vkn_mprog *mp = &g->mrg; uint64_t tmask = 0;
     if (mp->ok && mp->ntex && t_last_rs) {   // [3.6б-2] the bindless textures: the heaps must hold what the draw binds (view, layout, sampler)
@@ -2569,6 +2626,7 @@ static int r1_based(dctx *c, int i, const gprog *g, const etr_vkn_pkt *p, const 
     const etr_vkn_mprog *mp = x->mp; int below = 0;
     *an = *p;
     for (uint32_t q = 0; q < p->ndyn && q < ETR_SORT_NDYN; q++) {
+        if (mp->bda && mp->dword[q] >= 0) { an->dyn[q] = 0; continue; }   // [5.15в] (the window set's zero block)
         if (mp->dword[q] < 0 || !x->pr[q]) continue;
         const uint32_t need = mp->foot[q] < x->rows[q] ? mp->foot[q] : x->rows[q];
         const uint32_t b = etr_vkn_rec1_base(p->dyn[q], x->po[q], x->pr[q], x->win[q], need, c->r1_back, (uint32_t)g_ubo_align);

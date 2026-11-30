@@ -1143,8 +1143,20 @@ static VkResult VKAPI_CALL mk_get_fd(VkDevice d, const VkMemoryGetFdInfoKHR *gi,
     else { *fd = dup(om->xfd1 - 1); mk_fd_gets++; }
     pthread_mutex_unlock(&mk_mu); return r;
 }
+// [ETERNAL 5.15c 30.11] mk_bda_ext: vkGetBufferDeviceAddress - a buffer's address = (its object index + 1) << 32 (so an address's low 32 bits
+// are its offset in the buffer); a buffer made without SHADER_DEVICE_ADDRESS usage is an error
+static int mk_bda_ext;
+static VkDeviceAddress mk_gbda(VkDevice d, const VkBufferDeviceAddressInfo *bi) {
+    (void)d; VkDeviceAddress a = 0;
+    pthread_mutex_lock(&mk_mu); mk_obj *o = mk_find((uint64_t)(uintptr_t)bi->buffer, MK_BUFFER);
+    if (!o) mk_err("vkGetBufferDeviceAddress: not a live buffer");
+    else if (!(o->usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)) mk_err("vkGetBufferDeviceAddress: a buffer without SHADER_DEVICE_ADDRESS usage");
+    else a = (((uint64_t)(uintptr_t)bi->buffer - MK_BASE) / MK_STEP + 1) << 32;
+    pthread_mutex_unlock(&mk_mu); return a;
+}
 PFN_vkVoidFunction vkGetDeviceProcAddr(VkDevice d, const char *name) {
     mk_dev_check(d, "vkGetDeviceProcAddr");
+    if (mk_bda_ext && (!strcmp(name, "vkGetBufferDeviceAddress") || !strcmp(name, "vkGetBufferDeviceAddressKHR"))) return (PFN_vkVoidFunction)mk_gbda;   // [5.15c]
     if (mk_fd_ext && !strcmp(name, "vkGetMemoryFdKHR")) return (PFN_vkVoidFunction)mk_get_fd;   // [3.4]
     if (mk_placed_ext && !strcmp(name, "vkMapMemory2KHR")) return (PFN_vkVoidFunction)mk_map2;     // [pool fix 2]
     if (mk_placed_ext && !strcmp(name, "vkUnmapMemory2KHR")) return (PFN_vkVoidFunction)mk_unmap2;

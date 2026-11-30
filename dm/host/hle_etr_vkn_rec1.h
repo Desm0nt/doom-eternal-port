@@ -112,6 +112,14 @@ int etr_vkn_rec1_back(void);   // DM_VK_NATIVE_REC1_BACK (-1 = adaptive)
 // record while the recording is not armed (refused: that arms the next recording - the old path's fold_rec does the same); 0 = as before
 // (a context whose "в" draws all go through the record was never armed again after a quiet stretch: fast56 "from a counter record 0.0")
 int etr_vkn_rec1_ask(void);
+// [5.15в 30.11] DM_VK_NATIVE_REC1_BDA: 1 (default) a program's merged modules read its delta blocks through their DEVICE ADDRESSES carried
+// in the record (two words a block: etr_vkn_merge_bda_words) - no window: a draw keeps the bound window set whatever buffer / offset its
+// blocks are at (fast56: 0.58 window set binds a record draw, 3600 a frame "the set's other descriptors" = the delta block's BUFFER 99.9 %);
+// the window set holds the zero block there, bound at dynamic offset 0. Needs route B's bufferDeviceAddress (dm_vk_bda_vkn: the pools'
+// buffers carry SHADER_DEVICE_ADDRESS) - else, or for a program whose record would not fit, the window as 5.15б. A draw whose block has no
+// address (not in our pools: a ring copy, a virtual pool) goes the old path (ETR_MRG_R_NOADDR). 0 = as 5.15б. (=2: DM_VK_NATIVE_REC1=2 decodes
+// the address words against the block's buffer + offset.)
+int etr_vkn_rec1_bda(void);
 int etr_vkn_rec1_win(void);    // DM_VK_NATIVE_REC1_WIN: 1 (default) the pool's window and the base; 0 = 5.15's (the room after the block, the window at the block)
 // The check of =2: b's record + command (made against anchor a, place j, vertexOffset cmd[3]) decoded back against what b binds; vbase:
 // the offsets its streams are bound at (NULL: not checked). 0 = equal, else the first field that differs (1..).

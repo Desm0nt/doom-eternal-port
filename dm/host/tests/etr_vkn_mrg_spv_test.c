@@ -125,6 +125,7 @@ static void run_flag(void) {
 
 // ---- the whole pack ----
 typedef struct { uint32_t binding, type, count, bytes, source, slot, sampler_slot, flags; } xb;
+static int g_bda;   // [5.15в 30.11] PACK_BDA=1: every block through its device address (two record words a block)
 static void run_pack(const char *dir) {
     DIR *d = opendir(dir); if (!d) { printf("pack: %s absent - skipped\n", dir); return; }
     const int every = getenv("SPIRV_VAL_EVERY") ? atoi(getenv("SPIRV_VAL_EVERY")) : 1;
@@ -162,8 +163,9 @@ static void run_pack(const char *dir) {
         if (st == 0) { if (s.builtins & ETR_MRG_B_VERTEX) bi[0]++; if (s.builtins & ETR_MRG_B_INSTANCE) bi[1]++; if (s.builtins & ETR_MRG_B_BASEV) bi[2]++; if (s.builtins & ETR_MRG_B_BASEI) bi[3]++; if (s.builtins & ETR_MRG_B_DRAW) bi[4]++;
                        out_hist[s.out_end < 4 ? 0 : s.out_end < 8 ? 1 : s.out_end < 12 ? 2 : s.out_end < 16 ? 3 : 4]++; }
         // the plan: FS deltas 4 a vector from vector 2, VS deltas after them (here: a stage alone, its own deltas from vector 2)
-        const uint32_t nd = (p.nblk + 3) / 4; nblk_hist[nd > 5 ? 5 : nd]++;
-        for (uint32_t q = 0; q < p.nblk; q++) p.blk[q].vec = (uint8_t)(2 + q / 4);
+        const uint32_t bw = g_bda ? 2 : 1, nd = (bw * p.nblk + 3) / 4; nblk_hist[nd > 5 ? 5 : nd]++;
+        for (uint32_t q = 0; q < p.nblk; q++) { p.blk[q].vec = (uint8_t)(2 + bw * q / 4); p.blk[q].comp = (uint8_t)(bw * q % 4); }
+        p.bda = (uint8_t)g_bda;
         const uint32_t nvec = 2 + nd;
         if (st == 0) {
             p.pc_vec = 0; p.in_first = 0; p.in_n = nvec; uint32_t l = 0, used = vs_in | s.in_locs;
@@ -220,6 +222,7 @@ static void run_pack(const char *dir) {
            noroom, (unsigned long long)vidl, (unsigned long long)pcl, (unsigned long long)bch, (unsigned long long)bld, bi[0], bi[1], bi[2], bi[3], bi[4], out_hist[0], out_hist[1], out_hist[2], out_hist[3], out_hist[4],
            nblk_hist[0], nblk_hist[1], nblk_hist[2], nblk_hist[3], nblk_hist[4], nblk_hist[5], chained);
     if (g_val) printf("; spirv-val: %d pairs, rewritten failing %d (originals failing %d)", vals, val_fail, val_orig_fail);
+    if (g_bda) printf("; [5.15в] PACK_BDA=1: blocks through their device address");
     printf("\n");
     printf("pack [3.6б-2]: stages with textures planned %d (no input room for them %d), rewritten with them %d (texture loads %llu, textures read %llu), refused for a texture use %d; "
            "VS with the condition %d, refused (no position) %d; delta blocks read at constant rows %d (rows <=4 / <=16 / <=64 / <=256 / more: %d / %d / %d / %d / %d), at a computed row %d\n",
@@ -233,7 +236,7 @@ int main(void) {
 #ifdef MRG_CHAIN
     etr_vkn_spv_test_cfg(128, 0x1f, 0xff, 0, 1, 0, "", 1, 1);
 #endif
-    g_val = getenv("SPIRV_VAL"); if (getenv("SPIRV_TMP")) g_tmp = getenv("SPIRV_TMP"); g_tmp_win = getenv("SPIRV_TMP_WIN");
+    g_val = getenv("SPIRV_VAL"); g_bda = getenv("PACK_BDA") && atoi(getenv("PACK_BDA")); if (getenv("SPIRV_TMP")) g_tmp = getenv("SPIRV_TMP"); g_tmp_win = getenv("SPIRV_TMP_WIN");
     run_synth();
     run_flag();
     const char *p = getenv("PACK"); char def[512];

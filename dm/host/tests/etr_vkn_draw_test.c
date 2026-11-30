@@ -1303,6 +1303,8 @@ static int frame_r1(int slot, int n, uint64_t base, uint64_t step, uint64_t rang
     return n;
 }
 static int g_r1_multi; static uint32_t g_r1_longest;   // [5.16 30.11] multi-draws r1_journal expanded, the longest
+static int g_r1_bdaj;   // [5.15c 30.11] r1_journal: the delta words are device addresses (words 8 + 2k, 9 + 2k; the mock's low 32 bits = the offset)
+int dm_vk_bda_vkn;      // [5.15c] (android/vulkan_present.cpp: route B's bufferDeviceAddress; a case sets it before setup)
 // the draws of cb since g_since as they read (rec 1: each direct draw reads its record at binding 14, firstInstance x 48 bytes: words 0..3
 // its VS bytes, 8 / 9 the deltas of the dynamic blocks 0 / 1); *nset = binds of the program set (set 2), *nfi = draws with firstInstance != 0
 static int r1_journal(VkCommandBuffer cb, mdr *out, int cap, int rec, int *nset, int *nfi) {
@@ -1335,7 +1337,7 @@ static int r1_journal(VkCommandBuffer cb, mdr *out, int cap, int rec, int *nset,
             mk_obj *rbo = mk_find(rbuf, MK_BUFFER);
             if (!rbo || !rbo->cpu) { nd = -1; break; }
             const uint32_t *r = (const uint32_t *)((const uint8_t *)rbo->cpu + roff) + 12ull * fin;
-            for (uint32_t k = 0; k < ndyn; k++) d->dyn[k] = dyn[k] + (k < 2 ? 16u * (r[8 + k] & 0xffff) : 0);
+            for (uint32_t k = 0; k < ndyn; k++) d->dyn[k] = g_r1_bdaj && k < 2 ? r[8 + 2 * k] : dyn[k] + (k < 2 ? 16u * (r[8 + k] & 0xffff) : 0);
             memcpy(d->pc, r, 16);
         } else { memcpy(d->dyn, dyn, 4 * ndyn); memcpy(d->pc, pc, 16); }
         }
@@ -1429,6 +1431,49 @@ static void run_rec1_fold_case(int m) {
             (unsigned long long)etr_vkn_rec1_stat("fold"), (unsigned long long)etr_vkn_rec1_stat("binds"), (unsigned long long)etr_vkn_rec1_stat("old"));
 }
 static void run_rec1_fold(void) { run_rec1_fold_case(1); }
+// [5.15c 30.11] DM_VK_NATIVE_REC1_BDA=1 (the mock hands out device addresses): program M's merged VS reads its delta blocks through the
+// addresses in the record - the frames of run_rec1 (256-byte blocks 256 apart; 64 KB ranges 16 KB apart): ONE window set bind for the 7
+// draws in both (5.15b: 1 / 2 - the 5th past the window), what every draw reads = the base's, =2 decodes the addresses (0 mismatches),
+// RUNS=1 one series of 6 + the 7th alone in both
+static void run_rec1_bda(void) {
+    dm_vk_bda_vkn = 1; mk_bda_ext = 1; g_r1_bdaj = 1; setenv("DM_VK_NATIVE_REC1_BDA", "1", 1);
+    setenv("DM_VK_NATIVE_SORT", "0", 1); setenv("DM_VK_NATIVE_PC16", "1", 1);
+    setup(NULL); bundle_pc16();
+    etr_vkn_merge_test_reset(0, 256); etr_vkn_merge_test_dev(1, 32);
+    etr_vkn_rec1_test_set(1);
+    const uint8_t *p[1] = {g_ctrl[7]}; set_shaders(g_progM, 1, p); etr_vkn_draw_drain();
+    for (uint32_t k = 0; k < PC_SZ / 4; k++) ((uint32_t *)(g_mem + PC_BUF))[k] = pat(k);
+    for (int k = 0; k < 16; k++) ((uint16_t *)(g_mem + 0x3000))[k] = (uint16_t)k;
+    enum { N = 7 };
+    for (int cs = 0; cs < 2; cs++) {
+        const uint64_t base = cs ? 0x10000 : 0x1100, step = cs ? 0x4000 : 256, range = cs ? 0x10000 : 256;
+        mdr b0[16], b1[16], b3[16]; int s0 = 0, s1 = 0, s3 = 0, f0 = 0, f1 = 0, f3 = 0;
+        etr_vkn_runs_test_set(0);
+        etr_vkn_rec1_test_set(0); g_since = mk_seq; frame_r1(0, N, base, step, range);
+        const int n0 = r1_journal(g_cb5, b0, 16, 0, &s0, &f0);
+        etr_vkn_rec1_test_set(1); g_since = mk_seq; frame_r1(1, N, base, step, range);
+        const int n1 = r1_journal(g_cb5, b1, 16, 1, &s1, &f1);
+        CHECK_EQ(etr_vkn_rec1_stat("draws"), N); CHECK_EQ(etr_vkn_rec1_stat("old"), 0);
+        CHECK_EQ(etr_vkn_rec1_stat("binds"), 1); CHECK_EQ(etr_vkn_rec1_stat("bind:7"), 1); CHECK_EQ(etr_vkn_rec1_stat("bind:5"), 0);   // (FIRST only: no window)
+        etr_vkn_rec1_census();
+        etr_vkn_rec1_test_set(2); g_since = mk_seq; frame_r1(0, N, base, step, range);
+        CHECK_EQ(etr_vkn_rec1_stat("checks"), N); CHECK_EQ(etr_vkn_rec1_stat("bad"), 0); CHECK_EQ(etr_vkn_rec1_stat("shbinds"), 1);
+        etr_vkn_rec1_test_set(1); etr_vkn_runs_test_set(1); g_r1_multi = 0; g_r1_longest = 0; g_since = mk_seq; frame_r1(1, N, base, step, range);
+        const int n3 = r1_journal(g_cb5, b3, 16, 1, &s3, &f3);
+        CHECK_EQ(n0, N); CHECK_EQ(n1, N); CHECK_EQ(n3, N); CHECK_EQ(s1, 1); CHECK_EQ(s3, 1);
+        CHECK_EQ(g_r1_multi, 1); CHECK_EQ(g_r1_longest, 6u); CHECK_EQ(etr_vkn_runs_stat("lost"), 0);
+        int same1 = n1 == n0, same3 = n3 == n0;
+        for (int k = 0; k < n0 && k < n1 && k < n3; k++) {
+            const int e1 = mdr_same(&b0[k], &b1[k]);
+            if (!e1) fprintf(stderr, "bda case %d draw %d: base dyn %u/%u | record dyn %u/%u\n", cs, k, b0[k].dyn[0], b0[k].dyn[1], b1[k].dyn[0], b1[k].dyn[1]);
+            same1 &= e1; same3 &= mdr_same(&b0[k], &b3[k]);
+        }
+        CHECK(same1); CHECK(same3);
+        fprintf(stderr, "BDA case %d: window set binds %d (draws %d), series longest %u\n", cs, s1, n1, g_r1_longest);
+    }
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
 // [5.15в 30.11] the counter is armed again after a quiet stretch when every "в" draw goes through the record (5.15). fast56: once disarmed
 // (more than VKN_VIS_C_KEEP recordings took nothing) REC1's draws never asked again - only a refused take arms the next recording - so
 // "from a counter record 0.0" for the rest of the run (the hidden drawn by the merged VS's condition). 4 frames with "в", 12 without,
@@ -2149,6 +2194,8 @@ int main(void) {
     CHECK(run(run_rec1_fold, "run_rec1_fold", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     { const char *v = strstr(out, "REC1FOLD"); if (v) printf("%.*s\n", (int)strcspn(v, "\n"), v); }
     CHECK(run(run_rec1_fold0, "run_rec1_fold0", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+    CHECK(run(run_rec1_bda, "run_rec1_bda", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("DM_VK_NATIVE_REC1_BDA=1");   // [5.15c 30.11]
+    { const char *v = out; while ((v = strstr(v, "BDA case"))) { printf("%.*s\n", (int)strcspn(v, "\n"), v); v++; } }
     CHECK(run(run_rec1_rearm, "run_rec1_rearm", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("DM_VK_NATIVE_REC1_ASK=1");   // [5.15в 30.11]
     { const char *v = strstr(out, "REARM"); if (v) printf("%.*s\n", (int)strcspn(v, "\n"), v); }
     CHECK(run(run_rec1_rearm0, "run_rec1_rearm0", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);

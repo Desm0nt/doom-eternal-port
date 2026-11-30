@@ -436,6 +436,11 @@ for v in plain asan; do
     env $sv ASAN_OPTIONS=detect_leaks=0 $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^(synth|pack)" $B/out_${t}_$v.txt | tail -3 | cut -c1-500
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR" $B/out_${t}_$v.txt | head -30; }
+    if [ $v = plain ]; then   # [5.15в 30.11] the pack again with every block through its device address (PACK_BDA=1), spirv-val on every 5th pair
+        env $sv PACK_BDA=1 $B/${t}_$v > $B/out_${t}_bda.txt 2>&1; r=$?
+        echo "$t [bda]: $(tail -1 $B/out_${t}_bda.txt) (exit $r)"; grep -E "^pack:" $B/out_${t}_bda.txt | tail -1 | cut -c1-500
+        [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|fails spirv-val" -A3 $B/out_${t}_bda.txt | head -30; }
+    fi
 done
 v=chain
 if gcc $D -DMRG_CHAIN -c -o $B/${t}_chain.o dm/host/tests/$t.c > $B/build_${t}_$v.txt 2>&1 && gcc $D -c -o $B/mrg_chain.o dm/host/hle_etr_vkn_mrg_spv.c >> $B/build_${t}_$v.txt 2>&1 && gcc $D -c -o $B/mrg_pc16.o dm/host/hle_etr_vkn_pc16.c >> $B/build_${t}_$v.txt 2>&1 && g++ -std=gnu++17 -D_GNU_SOURCE -DDM_GAME_DOOM=1 -DDM_GAME_ETERNAL=1 -DDM_VKN_CORE=1 -g -O1 -Wno-unused-parameter -Wno-misleading-indentation -Wno-enum-compare -I$B/inc -Idm/android/compat/include -no-pie -o $B/${t}_$v $B/${t}_chain.o $B/mrg_chain.o $B/mrg_pc16.o $SPV -lpthread >> $B/build_${t}_$v.txt 2>&1; then
