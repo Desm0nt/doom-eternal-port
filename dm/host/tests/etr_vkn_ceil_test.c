@@ -45,11 +45,12 @@ static void scan(VkCommandBuffer cb, VkShaderModule stub, uint32_t direct_count,
         if (e->op == MK_E_BIND_SETS && e->u[0] == (uint32_t)VK_PIPELINE_BIND_POINT_GRAPHICS) o->sets++;
         if (e->op == MK_E_DRAW_IDX) {
             drawn = 1;
-            o->draws++;
-            if (e->u[5] == 20) {   // (the test's vkCmdDrawIndexedIndirect: buffer a[3], offset off[0], stride u[5])
-                o->ind++;
+            const uint32_t nd = e->u[5] == 20 && e->u[1] > 1 ? e->u[1] : 1;   // [5.16 30.11] a series (DM_VK_NATIVE_RUNS): its commands
+            o->draws += (int)nd;
+            if (e->u[5] == 20) {   // (the test's vkCmdDrawIndexedIndirect: buffer a[3], offset off[0], stride u[5], u[1] commands)
+                o->ind += (int)nd;
                 mk_obj *b = mk_obj_of(e->a[3]); const uint32_t *w = b && b->cpu ? (const uint32_t *)(const void *)((const uint8_t *)b->cpu + e->off[0]) : NULL;
-                if (w && w[1] == 0) { o->zero++; if (w[0] == direct_count || w[0] == 0) o->zero_count_ok++; }
+                for (uint32_t j = 0; w && j < nd; j++, w += 5) if (w[1] == 0) { o->zero++; if (w[0] == direct_count || w[0] == 0) o->zero_count_ok++; }
             }
         } else if (e->op == MK_E_SCISSOR) {
             if (e->rect.extent.width <= 1 && e->rect.extent.height <= 1) o->sc1++; else o->sc_other++;
@@ -283,8 +284,9 @@ static void pt_frame(int f, uint32_t mask, uint64_t cov0[2][3], int split) {
     }
 }
 static int g_pt_r1 = -1;   // [5.15 30.11] DM_VK_NATIVE_REC1 of a paths case (-1: the device lacks multi-draw, as the other cases)
+static int g_pt_rn = 1;    // [5.16 30.11] DM_VK_NATIVE_RUNS of a REC1 paths case
 static void one_paths(uint32_t mask) {
-    if (g_pt_r1 >= 0) { etr_vkn_merge_test_dev(1, 32); etr_vkn_rec1_test_set(g_pt_r1); }   // (before the programs are built: their merged modules)
+    if (g_pt_r1 >= 0) { etr_vkn_merge_test_dev(1, 32); etr_vkn_rec1_test_set(g_pt_r1); etr_vkn_runs_test_set(g_pt_rn); }   // (before the programs are built: their merged modules; [5.16] the series)
     if (mask) { char m[16]; snprintf(m, sizeof m, "%#x", mask); setenv("DM_VK_NATIVE_CEIL", m, 1); } else unsetenv("DM_VK_NATIVE_CEIL");
     setenv("DM_VK_NATIVE_PARREC", "0", 1);   // (the install sees the fake main; the test drives the module through its test door)
     setenv("DM_VK_NATIVE_VIS", "3", 1); setenv("DM_VK_NATIVE_VIS_FOLD", "1", 1); setenv("DM_VK_NATIVE_WRAP", "1", 1);
@@ -352,9 +354,24 @@ static void paths_r1(int m) {
     if (m == 1) { CHECK(etr_vkn_rec1_stat("binds") < d); CHECK(etr_vkn_rec1_stat("fold") > 0); }
     else { CHECK_EQ(etr_vkn_rec1_stat("checks"), d); CHECK_EQ(etr_vkn_rec1_stat("binds"), 0); }
     etr_vkn_rec1_census();
+    // [5.16 30.11] the series on every path (chunks on worker threads + the tail): none lost, =2 none would bind; =1 fewer commands than draws
+    fprintf(stderr, "PATHSRN %d/%d: record draws %llu -> commands %llu (series %llu holding %llu, from counter records %llu, longest %llu); ends: pipeline %llu, window %llu, chunk %llu, "
+            "binds %llu, buffer %llu, visibility %llu, old path %llu, other %llu; joins checked %llu, bad %llu, lost %llu\n", m, g_pt_rn,
+            (unsigned long long)etr_vkn_runs_stat("draws"), (unsigned long long)etr_vkn_runs_stat("cmds"), (unsigned long long)etr_vkn_runs_stat("series"),
+            (unsigned long long)etr_vkn_runs_stat("sdraws"), (unsigned long long)etr_vkn_runs_stat("fold"), (unsigned long long)etr_vkn_runs_stat("longest"),
+            (unsigned long long)etr_vkn_runs_stat("end:0"), (unsigned long long)etr_vkn_runs_stat("end:1"), (unsigned long long)etr_vkn_runs_stat("end:2"),
+            (unsigned long long)etr_vkn_runs_stat("end:3"), (unsigned long long)etr_vkn_runs_stat("end:4"), (unsigned long long)etr_vkn_runs_stat("end:5"),
+            (unsigned long long)etr_vkn_runs_stat("end:6"), (unsigned long long)etr_vkn_runs_stat("end:7"), (unsigned long long)etr_vkn_runs_stat("joins"),
+            (unsigned long long)etr_vkn_runs_stat("bad"), (unsigned long long)etr_vkn_runs_stat("lost"));
+    CHECK_EQ(etr_vkn_runs_stat("lost"), 0); CHECK_EQ(etr_vkn_runs_stat("bad"), 0);
+    if (m == 1 && g_pt_rn) { CHECK_EQ(etr_vkn_runs_stat("draws"), d); CHECK(etr_vkn_runs_stat("cmds") < d); CHECK(etr_vkn_runs_stat("series") > 0); }
+    if (m == 1 && g_pt_rn == 2) CHECK(etr_vkn_runs_stat("joins") > 0);
+    if (m == 1 && g_pt_rn) etr_vkn_runs_census();
 }
 static void c_paths_r1(void) { paths_r1(1); }
 static void c_paths_r1v(void) { paths_r1(2); }
+static void c_paths_r1_rn2(void) { g_pt_rn = 2; paths_r1(1); }   // [5.16 30.11]
+static void c_paths_r1_rn0(void) { g_pt_rn = 0; paths_r1(1); }
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     mk_dyn_check = 1;
@@ -380,7 +397,8 @@ int main(void) {
         {c_paths_pre_zero, "c_paths_pre_zero", "coverage [5.1b]"}, {c_paths_opq_cull, "c_paths_opq_cull", "coverage [5.1b]"}, {c_paths_opq_sc1, "c_paths_opq_sc1", "coverage [5.1b]"},
         {c_paths_opq_zero, "c_paths_opq_zero", "coverage [5.1b]"}, {c_paths_opq_fs, "c_paths_opq_fs", "coverage [5.1b]"}, {c_paths_41, "c_paths_41", "coverage [5.1b]"},
         {c_paths_all, "c_paths_all", "coverage [5.1b]"}, {c_paths_all_dd0, "c_paths_all_dd0", "coverage [5.1b]"}, {c_paths_511, "c_paths_511", "coverage [5.1b]"},
-        {c_paths_r1, "c_paths_r1", "PATHSR1 1"}, {c_paths_r1v, "c_paths_r1v", "PATHSR1 2"}};   // [5.15 30.11]
+        {c_paths_r1, "c_paths_r1", "PATHSR1 1"}, {c_paths_r1v, "c_paths_r1v", "PATHSR1 2"},   // [5.15 30.11]
+        {c_paths_r1_rn2, "c_paths_r1_rn2", "[vkn] runs [5.16]/10s (RUNS=2"}, {c_paths_r1_rn0, "c_paths_r1_rn0", "PATHSRN 1/0"}};   // [5.16 30.11]
     for (unsigned i = 0; i < sizeof pk / sizeof *pk; i++) {
         CHECK(run(pk[i].fn, pk[i].name, out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
         HAS(pk[i].line);
@@ -388,6 +406,7 @@ int main(void) {
         for (const char *c = out; (c = strstr(c, "PATHS ")); c++) if (strstr(c, " f3 ") && strstr(c, " f3 ") < strchr(c, '\n')) printf("%.*s\n", (int)strcspn(c, "\n"), c);
         const char *l = strstr(out, "coverage [5.1b]"); if (l) printf("  %.*s\n", (int)strcspn(l, "\n"), l);
         const char *r1 = strstr(out, "PATHSR1"); if (r1) printf("  %.*s\n", (int)strcspn(r1, "\n"), r1);   // [5.15 30.11]
+        const char *rn = strstr(out, "PATHSRN"); if (rn) printf("  %.*s\n", (int)strcspn(rn, "\n"), rn);   // [5.16 30.11]
     }
     if (g_fails) { printf("etr_vkn_ceil_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
     printf("etr_vkn_ceil_test: %d checks passed\n", g_checks);

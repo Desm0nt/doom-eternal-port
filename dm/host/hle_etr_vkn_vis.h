@@ -55,6 +55,7 @@ void etr_vkn_vis_fold_cond(int ctx, uint32_t rec, uint32_t cw, uint64_t src);
 void etr_vkn_vis_fold_tag(int ctx, uint32_t rec, uint32_t tag);
 void etr_vkn_vis_cond_close(int ctx);
 int  etr_vkn_vis_q_busy(int ctx);
+int  etr_vkn_vis_cond_opened(int ctx);   // [5.16 30.11] 1 = a conditional block of ctx is open now (its end would be recorded by the next entry)
 uint64_t etr_vkn_vis_fold_src(VkBuffer b, VkDeviceSize off);   // the device address of an indirect draw's record (0 = none)
 int  etr_vkn_vis_fold_mode(int ctx);    // DM_VK_NATIVE_VIS_FOLD in effect for ctx's recording (0 = off / no "в")
 int  etr_vkn_vis_fold_armed(int ctx);   // its records can be taken now

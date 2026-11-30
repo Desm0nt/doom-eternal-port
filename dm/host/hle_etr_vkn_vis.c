@@ -707,6 +707,7 @@ int etr_vkn_vis_fold_take(int ctx, uint32_t n, VkBuffer *buf, VkDeviceSize *off,
 void etr_vkn_vis_fold_cond(int ctx, uint32_t rec, uint32_t cw, uint64_t src) { const int vi = vidx(ctx); if (etr_vkn_vis_fold_mode(ctx)) vkn_vis_c_cond(g_c[vi].v, rec, cw, src); }
 void etr_vkn_vis_fold_tag(int ctx, uint32_t rec, uint32_t tag) { const int vi = vidx(ctx); if (tag && etr_vkn_vis_fold_mode(ctx)) vkn_vis_c_tag(g_c[vi].v, rec, tag); }   // [5.4 30.11]
 void etr_vkn_vis_cond_close(int ctx) { const int vi = vidx(ctx); if (vi >= 0 && g_c[vi].v && vkn_vis_rec_cb(g_c[vi].v) && vkn_vis_cond_open(g_c[vi].v)) vkn_vis_cond_end(g_c[vi].v); }
+int etr_vkn_vis_cond_opened(int ctx) { const int vi = vidx(ctx); return vi >= 0 && g_c[vi].v && vkn_vis_rec_cb(g_c[vi].v) && vkn_vis_cond_open(g_c[vi].v); }   // [5.16 30.11]
 int etr_vkn_vis_q_busy(int ctx) { const int vi = vidx(ctx); return vi >= 0 && g_c[vi].v && vkn_vis_rec_cb(g_c[vi].v) && vkn_vis_q_active(g_c[vi].v); }
 uint64_t etr_vkn_vis_fold_src(VkBuffer b, VkDeviceSize off) { const uint64_t a = vkn_vis_c_addr(b); if (!a) CNT(C_F_NOSRC); return a ? a + off : 0; }
 void etr_vkn_vis_fold_note(int kind, uint32_t n) {

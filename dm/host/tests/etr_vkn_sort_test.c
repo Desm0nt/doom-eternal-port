@@ -64,6 +64,21 @@ static void test_class(void) {
     CHECK_EQ(etr_vkn_sort_class(eq | nowr, 1, 0, 0, 3), ETR_SORT_C_EQUAL);    // shading over the pre-pass depth (mode 3)
     CHECK_EQ(etr_vkn_sort_class(eq | nowr | blend, 1, 0, 0, 3), ETR_SORT_C_KEEP);
     CHECK_EQ(etr_vkn_sort_class(eq | nowr, 1, 1, 0, 3), ETR_SORT_C_KEEP);
+    // [5.16 30.11] the phone's OPAQUE words (rtdump f36-r8 / f37e-r28): EQUAL, no depth write, stencil ALWAYS + REPLACE on depth pass (bit 46:
+    // szpass 3), KEEP on the fails - EQUAL at mode 3 (it was KEEP: PRE2 held nothing on the phone); a write on depth fail / stencil fail, or a
+    // stencil fail op under a compare that is not ALWAYS, stays KEEP; the min / max classes keep refusing any stencil test
+    CHECK_EQ(etr_vkn_sort_class(0x0004400000006040ull, 5, 0, 0, 3), ETR_SORT_C_EQUAL);
+    CHECK_EQ(etr_vkn_sort_class(0x0000400000006040ull, 5, 0, 0, 3), ETR_SORT_C_EQUAL);
+    CHECK_EQ(etr_vkn_sort_class(0x0004000000006040ull, 5, 0, 0, 3), ETR_SORT_C_EQUAL);   // (no stencil: as before)
+    CHECK_EQ(etr_vkn_sort_class(0x0004400000006040ull, 5, 0, 0, 1), ETR_SORT_C_KEEP);    // (mode 1: no EQUAL class)
+    CHECK_EQ(etr_vkn_sort_class(0x0004400000006040ull, 5, 1, 0, 3), ETR_SORT_C_KEEP);    // ("в" writer)
+    CHECK_EQ(etr_vkn_sort_class(0x0004400000006040ull, 5, 0, 1, 3), ETR_SORT_C_KEEP);    // (fragment-stage storage)
+    CHECK_EQ(etr_vkn_sort_class(0x0004400000006040ull | 2ull << 42, 5, 0, 0, 3), ETR_SORT_C_KEEP);   // REPLACE on depth fail
+    CHECK_EQ(etr_vkn_sort_class(0x0004400000006040ull | 2ull << 39, 5, 0, 0, 3), ETR_SORT_C_EQUAL);  // REPLACE on stencil fail, compare ALWAYS: never fails
+    CHECK_EQ(etr_vkn_sort_class(0x0004400000006040ull | 2ull << 39 | 5ull << 36, 5, 0, 0, 3), ETR_SORT_C_KEEP);   // ... under EQUAL: it fails somewhere
+    CHECK_EQ(etr_vkn_sort_class(0x0004400000006040ull | 5ull << 36, 5, 0, 0, 3), ETR_SORT_C_EQUAL);  // compare EQUAL, fail ops KEEP (reads only what ties wrote)
+    CHECK_EQ(etr_vkn_sort_class(geq | sten, 0, 0, 0, 3), ETR_SORT_C_KEEP);
+    CHECK_EQ(etr_vkn_sort_class(0x0004400000006040ull | 1, 5, 0, 0, 3), ETR_SORT_C_KEEP);    // (blending)
     CHECK_EQ(etr_vkn_sort_class(geq, 0, 0, 0, 0), ETR_SORT_C_KEEP);
     CHECK_EQ(etr_vkn_sort_class(vkn_pso_key_word(geq, 0, 1), 0, 0, 0, 1), ETR_SORT_C_MAX);   // (the normalised key word: no colour target)
     CHECK_EQ(etr_vkn_sort_class(vkn_pso_key_word(geq, 0, 0), 0, 0, 0, 1), ETR_SORT_C_KEEP);  // (no depth aspect: depth off)

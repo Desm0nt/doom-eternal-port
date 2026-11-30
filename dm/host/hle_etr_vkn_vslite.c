@@ -459,7 +459,22 @@ void etr_vkn_vslite_note_draw(int pass, int lite, int writer, uint32_t count, in
     if (indirect) atomic_fetch_add_explicit(&c_ind[p], 1, RLX);
     else atomic_fetch_add_explicit(&c_ix[p][v], count, RLX);
 }
-// index reuse of one draw (the caller samples: PROF=3 detailed frames)
+// [fast55 30.11] DM_VK_NATIVE_VSLITE_REUSE (the header): 0 = no reuse census (default), N = 1 of N direct draws of a detailed frame
+static int g_reuse = -1;
+int etr_vkn_vslite_reuse_every(void) {
+    int v = __atomic_load_n(&g_reuse, __ATOMIC_ACQUIRE);
+    if (v >= 0) return v;
+    const char *e = getenv("DM_VK_NATIVE_VSLITE_REUSE");
+    v = e && *e ? atoi(e) : 0; if (v < 0) v = 0;
+    int was = -1;
+    if (__atomic_compare_exchange_n(&g_reuse, &was, v, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        LOG("[vkn] vslite reuse [5.4б, fast55]: DM_VK_NATIVE_VSLITE_REUSE=%d: %s", v, v == 0 ? "off (no index-reuse census in the PROF=3 detailed frames)"
+            : v == 1 ? "every direct draw of a PROF=3 detailed frame (costs ~100 ms of each detailed frame on the phone)" : "1 of N direct draws of a PROF=3 detailed frame");
+    else v = was;
+    return v;
+}
+void etr_vkn_vslite_reuse_test_set(int every) { __atomic_store_n(&g_reuse, every, __ATOMIC_RELEASE); }
+// index reuse of one draw (the caller samples: PROF=3 detailed frames, DM_VK_NATIVE_VSLITE_REUSE)
 enum { RH_BITS = 18, RH_MAX = 1 << 17 };   // (2 x 1 MB a recording thread; the distinct count over a draw's first 128 K indices)
 static __thread uint32_t *t_hk, *t_hs; static __thread uint32_t t_gen;
 void etr_vkn_vslite_note_reuse(int pass, const void *ib, uint32_t esz, uint32_t count, uint32_t stride, int lite) {

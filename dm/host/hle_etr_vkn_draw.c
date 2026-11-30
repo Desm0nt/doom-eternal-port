@@ -138,6 +138,7 @@
 #pragma weak etr_vkn_vslite_note_prog
 #pragma weak etr_vkn_vslite_note_draw
 #pragma weak etr_vkn_vslite_note_reuse
+#pragma weak etr_vkn_vslite_reuse_every
 #pragma weak etr_vkn_vslite_census
 #include "hle_etr_vkn_pre2.h"    // [5.4 30.11] the shading draws of surfaces hidden for a while held and recorded as series (weak: a link without it holds nothing)
 #pragma weak etr_vkn_pre2_mode
@@ -164,6 +165,13 @@ static int pre2_on(void) { return etr_vkn_pre2_mode && etr_vkn_pre2_mode() && et
 #pragma weak etr_vkn_rec1_win
 #pragma weak etr_vkn_rec1_note_q
 #pragma weak etr_vkn_rec1_note_set
+#pragma weak etr_vkn_runs_mode
+#pragma weak etr_vkn_runs_note
+#pragma weak etr_vkn_runs_note_end
+#pragma weak etr_vkn_runs_census
+int etr_vkn_sort_hooked(void) __attribute__((weak));   // hle_etr_vkn_sort.c: its flush hook (the pass end / a clear) closes the series
+// [5.16 30.11] DM_VK_NATIVE_RUNS in effect: only with the sort's flush hook in the pass layer (a series must be drawn before the pass ends)
+static int runs_mode(void) { return etr_vkn_runs_mode && etr_vkn_runs_note && etr_vkn_runs_note_end && etr_vkn_sort_hooked && etr_vkn_sort_hooked() ? etr_vkn_runs_mode() : 0; }
 static int rec1_mode(void) { return etr_vkn_rec1_mode && etr_vkn_rec1_keep && etr_vkn_rec1_keep2 && etr_vkn_rec1_base && etr_vkn_rec1_mode() ? etr_vkn_rec1_mode() : 0; }
 static int rec1_on(void) { return rec1_mode() && etr_vkn_merge_dev_ok(); }
 static int mrg_want(void) { return etr_vkn_merge_mode() || pre2_on() || rec1_on(); }   // [5.15] the merged modules / the window's room are needed
@@ -230,6 +238,7 @@ __attribute__((weak)) int etr_vkn_sort_take(int ctx, VkCommandBuffer cb, const e
 __attribute__((weak)) void etr_vkn_sort_flush(int ctx) { (void)ctx; }
 __attribute__((weak)) void etr_vkn_sort_note(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int taken) { (void)ctx; (void)cb; (void)p; (void)taken; }
 __attribute__((weak)) void etr_vkn_sort_flush_held(int ctx) { (void)ctx; }
+__attribute__((weak)) int etr_vkn_sort_held(int ctx) { (void)ctx; return 0; }   // [5.16 30.11]
 // [4.4 29.11] hle_etr_vkn_light1.c (weak no-ops for a link without it: nothing is ever taken)
 __attribute__((weak)) int etr_vkn_light1_mode(void) { return 0; }
 __attribute__((weak)) int etr_vkn_light1_pre(int ctx, etr_vkn_rec *r, VkCommandBuffer cb, const etr_vkn_l1_draw *d) { (void)ctx; (void)r; (void)cb; (void)d; return 0; }
@@ -1240,6 +1249,11 @@ typedef struct dctx {
     // last step), the anchor's descriptor signatures (1 anchor of 4: the census of what made a window set differ), its descriptors (the
     // first logged pairs only)
     uint32_t r1_back, r1_an; uint16_t r1_nb, r1_na; uint8_t r1_bk_init, r1_sig_ok; uint32_t r1_signd; struct r1sig *r1_sig; rdesc *r1_ad; const struct gprog *r1_sg;
+    // [5.16 30.11] DM_VK_NATIVE_RUNS (hle_etr_vkn_rec1.h): the open series - rn_n commands at rn_buf + rn_off (stride 20: the counter's records
+    // when rn_fold, else the command area of the record chunk, rn_cpu its first command's words), its recording and merged pipeline (at =2
+    // the shadow of =1's series: nothing deferred); r1_cc / r1_co: the command area of the current record chunk (CPU / offset in r1_rb)
+    uint32_t rn_n; int rn_fold; VkCommandBuffer rn_cb; uint64_t rn_rid; VkBuffer rn_buf; uint64_t rn_off; const uint32_t *rn_cpu; VkPipeline rn_pipe;
+    uint8_t *r1_cc; uint64_t r1_co;
     uint64_t k[K_N] __attribute__((aligned(64)));   // the per-draw counters of this context (one writer)
 } dctx;
 static dctx g_dc[CTX_N];
@@ -1262,6 +1276,8 @@ static void dc_new_recording(dctx *c, VkCommandBuffer cb) {
     c->sink_ok = 0;   // [С4/1 fast28]
     c->wb_ok = 0;     // [5.13 30.11]
     c->r1_ok = 0; c->r1_rok = 0;   // [5.15 30.11] (the anchor and the record chunk belong to the old recording)
+    if (c->rn_n && runs_mode()) etr_vkn_runs_note((int)(c - g_dc), ETR_RN_S_LOST, c->rn_n);   // [5.16] (a series of a recording whose pass never ended: none expected)
+    c->rn_n = 0;
     c->mm_rec++;      // [3.14] the memo's ring-backed descriptors (sink, copies) belong to the old recording
 }
 // [P3] recorder `to` goes on where `from` stands, in buffer cb / recording serial rid: the engine's bindings of this recording (vertex buffers,
@@ -2582,6 +2598,59 @@ static void r1_bind_note(dctx *c, int i, const gprog *g, const etr_vkn_pkt *p, c
     else if (c->r1_na > 2u * c->r1_nb) c->r1_back = c->r1_back > 4096 ? c->r1_back / 2 : 0;
     c->r1_nb = c->r1_na = 0;
 }
+// ---------------------------------------------------------------- [5.16 30.11] DM_VK_NATIVE_RUNS: the series of the record draws
+// Draw the open series of context i (=1: one vkCmdDrawIndexedIndirect over its n commands - one direct draw from the words of a single ring
+// command; =2: the shadow only - its draws were recorded at once); why: ETR_RN_W_*
+static void rn_close(dctx *c, int i, int why) {
+    const uint32_t n = c->rn_n; if (!n) return;
+    c->rn_n = 0;
+    const int m = runs_mode();
+    if (!m) return;
+    if (c->rn_cb != c->cb || c->rn_rid != c->rid) { etr_vkn_runs_note(i, ETR_RN_S_LOST, n); return; }
+    etr_vkn_runs_note_end(i, why); etr_vkn_runs_note(i, ETR_RN_S_CMDS, 1);
+    if (n >= 2) { etr_vkn_runs_note(i, ETR_RN_S_SERIES, 1); etr_vkn_runs_note(i, ETR_RN_S_SDRAWS, n); etr_vkn_runs_note(i, ETR_RN_S_LONGEST, n); if (c->rn_fold) etr_vkn_runs_note(i, ETR_RN_S_FOLD, n); }
+    if (m != 1) return;
+    if (n == 1 && !c->rn_fold) { const uint32_t *w = c->rn_cpu; vkCmdDrawIndexed(c->rn_cb, w[0], w[1], w[2], (int32_t)w[3], w[4]); }
+    else vkCmdDrawIndexedIndirect(c->rn_cb, c->rn_buf, c->rn_off, n, 20);
+}
+void etr_vkn_draw_runs_close(int ctx, int why) { if (ctx >= 0 && ctx < CTX_N && g_dc[ctx].rn_n) rn_close(&g_dc[ctx], ctx, why); }
+static void rn_add(dctx *c, int i, VkCommandBuffer cb, int fold, VkBuffer buf, uint64_t off, const uint32_t *cpu, VkPipeline pipe) {
+    if (!c->rn_n) { c->rn_fold = fold; c->rn_cb = cb; c->rn_rid = c->rid; c->rn_buf = buf; c->rn_off = off; c->rn_cpu = cpu; c->rn_pipe = pipe; }
+    c->rn_n++;
+    etr_vkn_runs_note(i, ETR_RN_S_DRAWS, 1);
+}
+// would vb_apply bind a stream now (the plan pl against what cb holds)
+static int vb_would(const dctx *c, uint32_t nvb, const VkBuffer *vb, const uint64_t *vo, const vbplan *pl) {
+    if (nvb > NVB) nvb = NVB;
+    for (uint32_t q = 0; q < nvb; q++) {
+        if (!(pl->bmask >> q & 1)) continue;
+        const VkDeviceSize o = pl->fm >> q & 1 ? pl->base[q] : vo[q];
+        if (!(g_cost & ETR_COST_VB) || !(c->vbm >> q & 1) || c->vbb[q] != vb[q] || c->vbo[q] != o) return 1;
+    }
+    return 0;
+}
+// May record draw p (window rule bw, new chunk nch, its command at fb + fo in the counter's records when fold, else at place r1_j of the
+// chunk's command area) join the open series - nothing at all recorded for it before its command? -1 = yes, else why not (ETR_RN_W_*)
+static int rn_join(dctx *c, int i, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr_vkn_mx *x, int bw, int nch, int vq, int fold, VkBuffer fb, uint64_t fo, const vbplan *vp) {
+    if (c->rn_cb != cb || c->rn_rid != c->rid) return ETR_RN_W_OUT;
+    if (vq || etr_vkn_vis_cond_opened(i)) return ETR_RN_W_VIS;
+    if (bw) return ETR_RN_W_WIN;
+    if (nch) return ETR_RN_W_CHUNK;
+    if (c->rn_pipe != x->mpipe || etr_vkn_state_would_record(i, cb, x->mpipe)) return ETR_RN_W_PIPE;
+    if (p->hs[0] && (!c->heaps || !(g_cost & ETR_COST_HEAP))) return ETR_RN_W_BIND;
+    if (p->wpl && p->wset && !((g_cost & ETR_COST_SET) && c->wb_ok && c->wb_pl == p->wpl && c->wb_set == p->wset && c->wb_dyn == p->wdyn && c->wb_spl == c->set_pl)) return ETR_RN_W_BIND;
+    if (x->cset && x->cpl && !((g_cost & ETR_COST_SET) && c->wb_ok && c->wb_pl == x->cpl && c->wb_set == x->cset && c->wb_dyn == 0xffffffffu && c->wb_spl == c->set_pl)) return ETR_RN_W_BIND;
+    if (vb_would(c, p->nvb, p->vb, p->vbo, vp) || !c->null_vb || !(g_cost & ETR_COST_VB)) return ETR_RN_W_BIND;
+    if (!(c->vbm >> ETR_MRG_REC_BINDING & 1) || c->vbb[ETR_MRG_REC_BINDING] != c->r1_rb || c->vbo[ETR_MRG_REC_BINDING] != c->r1_ro) return ETR_RN_W_BIND;
+    if (!(g_cost & ETR_COST_IB) || c->ibb != p->ib || c->ibo != 0 || c->ibt != (int)p->itype) return ETR_RN_W_BIND;
+    if (fold != c->rn_fold) return ETR_RN_W_BUF;
+    if (fold ? fb != c->rn_buf || fo != c->rn_off + 20ull * c->rn_n : c->r1_rb != c->rn_buf || !c->r1_cc || c->r1_co + 20ull * c->r1_j != c->rn_off + 20ull * c->rn_n) return ETR_RN_W_BUF;
+    return -1;
+}
+static uint64_t rn_binds(const dctx *c) {   // =2: the binds counted so far (a joined draw must add none)
+    return c->k[K_c_set_bind] + c->k[K_c_vb_bind] + c->k[K_c_ib_bind] + c->k[K_c_heap_bind] + c->k[K_c_w_sbind] + c->k[K_c_mc_bind];
+}
+static _Atomic uint32_t g_rn_told;
 static int rec1_draw(dctx *c, int i, VkCommandBuffer cb, etr_vkn_rec *r, const gprog *g, const etr_vkn_pkt *p, const etr_vkn_mx *x, int cplain, int vq) {   // vq: other visibility work
     const int m = rec1_mode();
     const int why = etr_vkn_merge_alone(p, x);
@@ -2615,6 +2684,7 @@ static int rec1_draw(dctx *c, int i, VkCommandBuffer cb, etr_vkn_rec *r, const g
         return 0;
     }
     // =1: the counter's record first (nothing bound yet: none left -> a condition word in the record, else the old path)
+    const int rm = runs_mode();   // [5.16 30.11] DM_VK_NATIVE_RUNS
     VkBuffer frb = VK_NULL_HANDLE; VkDeviceSize fro = 0; uint32_t *fw = NULL, fk = 0, fcw = x->cw;
     if (x->cw && x->fold && etr_vkn_vis_fold_take(i, 1, &frb, &fro, &fw, &fk)) {
         fw = NULL;
@@ -2623,13 +2693,23 @@ static int rec1_draw(dctx *c, int i, VkCommandBuffer cb, etr_vkn_rec *r, const g
     // a draw with other visibility work under a "в" condition the counter could carry: its record as the old path's fold_rec takes it (a
     // recording not armed refuses it - that arms the next one - and the draw goes under its conditional block, as the old path's)
     if (vq && etr_vkn_vis_draw_fold(r, &fcw) == 1 && etr_vkn_vis_fold_take(i, 1, &frb, &fro, &fw, &fk)) fw = NULL;
-    if (nch) {
+    if (nch) {   // ([5.16] + the chunk's command area: ETR_R1_CHUNK commands of 20 bytes after the records)
         VkBuffer rb; uint64_t ro; uint8_t *rc;
-        if (ring_alloc(c, (uint64_t)stride * ETR_R1_CHUNK, 16, &rb, &ro, &rc)) { etr_vkn_rec1_note_old(i, ETR_R1_O_RING); return 0; }   // (a counter record taken stays unnamed)
+        const uint64_t rbytes = (uint64_t)stride * ETR_R1_CHUNK;
+        if (ring_alloc(c, rbytes + (rm ? 20ull * ETR_R1_CHUNK : 0), 16, &rb, &ro, &rc)) { etr_vkn_rec1_note_old(i, ETR_R1_O_RING); return 0; }   // (a counter record taken stays unnamed)
         c->r1_rb = rb; c->r1_ro = ro; c->r1_rc = rc; c->r1_stride = stride; c->r1_j = 0; c->r1_rcb = cb; c->r1_rrid = c->rid; c->r1_rok = 1;
+        c->r1_cc = rm ? rc + rbytes : NULL; c->r1_co = ro + rbytes;
         etr_vkn_rec1_note(i, ETR_R1_S_CHUNKS, 1);
     }
-    etr_vkn_state_bind_pipe(i, cb, x->mpipe);   // the merged pipeline, the context's dynamic state (as a non-dry etr_vkn_state_draw)
+    // [1.4] the streams' plan (a VS reading VertexIndex subtracts the record word) - before anything is bound: [5.16] the series decides by it
+    vbplan vp; vb_pkt(c, p, 0, 0, 0, 1u << ETR_MRG_REC_BINDING, 1, &vp);
+    // [5.16 30.11] the open series: this draw joins it only when nothing at all would be recorded for it before its command; else it is drawn now
+    int join = rm && c->rn_n ? rn_join(c, i, cb, p, x, bw, nch, vq, fw != NULL, frb, fro, &vp) : -2;
+    if (join >= 0) { rn_close(c, i, join); join = -2; }
+    const uint64_t kb0 = rm == 2 && join == -1 ? rn_binds(c) : 0;
+    int rec_more = 0;   // (=2: a pipeline bind / a dynamic-state flush of a joined draw)
+    rec_more |= etr_vkn_state_bind_pipe(i, cb, x->mpipe);   // the merged pipeline, the context's dynamic state (as a non-dry etr_vkn_state_draw)
+    if (rm == 2 && join == -1 && etr_vkn_state_would_record(i, cb, x->mpipe)) rec_more = 1;
     etr_vkn_state_flush(i, cb);
     if (p->hs[0] && (!c->heaps || !(g_cost & ETR_COST_HEAP))) {
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pl, 0, 2, p->hs, 0, NULL); c->heaps = 1; c->wb_ok = 0;
@@ -2648,7 +2728,7 @@ static int rec1_draw(dctx *c, int i, VkCommandBuffer cb, etr_vkn_rec *r, const g
     }
     if (p->wpl && p->wset) wb_bind(c, cb, p->wpl, p->si, p->wset, p->wdyn);   // the writer's set (kept while it stays valid)
     if (x->cset && x->cpl) cs_bind(c, cb, x->cpl, p->si, x->cset);           // the predicate set of a merged conditional draw
-    vbplan vp; vb_pkt(c, p, 0, 0, 0, 1u << ETR_MRG_REC_BINDING, 1, &vp); vb_apply(c, cb, p->nvb, p->vb, p->vbo, &vp);   // (a VS reading VertexIndex subtracts the record word)
+    vb_apply(c, cb, p->nvb, p->vb, p->vbo, &vp);
     if (!c->null_vb || !(g_cost & ETR_COST_VB)) { vkCmdBindVertexBuffers(cb, VKN_PSO_NULL_BINDING, 1, &p->nullb, &p->nullo); c->null_vb = 1; }
     if (!(c->vbm >> ETR_MRG_REC_BINDING & 1) || c->vbb[ETR_MRG_REC_BINDING] != c->r1_rb || c->vbo[ETR_MRG_REC_BINDING] != c->r1_ro) {
         const VkDeviceSize ro = c->r1_ro;
@@ -2660,6 +2740,15 @@ static int rec1_draw(dctx *c, int i, VkCommandBuffer cb, etr_vkn_rec *r, const g
         vkCmdBindIndexBuffer(cb, p->ib, 0, (VkIndexType)p->itype); c->ibb = p->ib; c->ibo = 0; c->ibt = (int)p->itype;
         KA(c, c_ib_bind, 1);
     }
+    if (rm == 2 && join == -1) {   // [5.16] =2: a draw =1 would have joined bound nothing (else its series would have read another state)
+        etr_vkn_runs_note(i, ETR_RN_S_JOINS, 1);
+        if (rec_more || rn_binds(c) != kb0) {
+            etr_vkn_runs_note(i, ETR_RN_S_BAD, 1);
+            if (atomic_fetch_add_explicit(&g_rn_told, 1, RLX) < 4)
+                LOG(RED "[vkn] runs verify [5.16] (DM_VK_NATIVE_RUNS=2): draw of %u indices on context %d would have joined a series of %u but binds (pipeline / dynamic state %d, other binds %llu); counted",
+                    p->count, i, c->rn_n, rec_more, (unsigned long long)(rn_binds(c) - kb0));
+        }
+    }
     const int32_t vo = vp.fm ? vp.v : 0;
     uint32_t *rec = (uint32_t *)(void *)(c->r1_rc + (size_t)c->r1_j * stride), cmd[5];
     etr_vkn_merge_record(&c->r1a, p, x, vo, c->r1_j, rec, cmd);
@@ -2667,14 +2756,30 @@ static int rec1_draw(dctx *c, int i, VkCommandBuffer cb, etr_vkn_rec *r, const g
     if (fw) etr_vkn_vis_draw_fold_taken(r);
     else if (cplain) etr_vkn_vis_draw_cond_taken(r);
     else if (etr_vkn_vis_draw_begin(r)) { atomic_fetch_add_explicit(&c_drop[DR_VIS], 1, RLX); c->r1_j++; return 2; }   // (plain: never skips; 2 = dropped as the old path does)
+    if (rm && vq) rn_close(c, i, ETR_RN_W_VIS);   // [5.16] (closed by rn_join already; a draw with other visibility work is drawn alone)
     if (fw) {   // [2.2] the command in the counter's record: the apply sets its instanceCount (mode 1: the merged VS no longer reads the predicate)
         memcpy(fw, cmd, sizeof cmd);
         etr_vkn_vis_fold_cond(i, fk, fcw, 0);
         if (x->tag) etr_vkn_vis_fold_tag(i, fk, x->tag);
         etr_vkn_vis_fold_note(ETR_VIS_F_ONE, 1);
         if (mp->cond_word >= 0 && etr_vkn_vis_fold_mode(i) == 1) rec[mp->cond_word] = 0;
-        vkCmdDrawIndexedIndirect(cb, frb, fro, 1, 20); KA(c, c_draw_fold, 1);
+        if (rm == 1 && !vq) rn_add(c, i, cb, 1, frb, fro, fw, x->mpipe);   // [5.16] drawn with its series
+        else {
+            vkCmdDrawIndexedIndirect(cb, frb, fro, 1, 20);
+            if (rm == 2 && !vq) rn_add(c, i, cb, 1, frb, fro, fw, x->mpipe);   // (=2: the shadow of =1's series)
+            else if (rm) { etr_vkn_runs_note(i, ETR_RN_S_DRAWS, 1); etr_vkn_runs_note(i, ETR_RN_S_CMDS, 1); }
+        }
+        KA(c, c_draw_fold, 1);
         etr_vkn_rec1_note(i, ETR_R1_S_FOLD, 1);
+    } else if (rm && c->r1_cc) {   // [5.16] the command in the chunk's command area (=1: drawn with its series; =2: drawn now from those words)
+        uint32_t *cw = (uint32_t *)(void *)(c->r1_cc + 20ull * c->r1_j);
+        memcpy(cw, cmd, sizeof cmd);
+        if (rm == 1 && !vq) rn_add(c, i, cb, 0, c->r1_rb, c->r1_co + 20ull * c->r1_j, cw, x->mpipe);
+        else {
+            vkCmdDrawIndexed(cb, cw[0], cw[1], cw[2], (int32_t)cw[3], cw[4]);
+            if (rm == 2 && !vq) rn_add(c, i, cb, 0, c->r1_rb, c->r1_co + 20ull * c->r1_j, cw, x->mpipe);
+            else { etr_vkn_runs_note(i, ETR_RN_S_DRAWS, 1); etr_vkn_runs_note(i, ETR_RN_S_CMDS, 1); }
+        }
     } else vkCmdDrawIndexed(cb, p->count, 1, cmd[2], vo, c->r1_j);
     c->r1_j++; etr_vkn_rec1_note(i, ETR_R1_S_DRAWS, 1);
     return 1;
@@ -2929,8 +3034,12 @@ static void mp_read(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int i, u
             if (c->vb[s].size && b > c->vb[s].size) b = c->vb[s].size;
             vbytes += b;
         }
-        // [5.4б 30.11] the index reuse of the pre-pass / shading draws (distinct vertices, FIFO cache misses, the position stream's stride)
-        if (etr_vkn_vslite_note_reuse && etr_vkn_vslite_mode && etr_vkn_vslite_mode()) {
+        // [5.4б 30.11] the index reuse of the pre-pass / shading draws (distinct vertices, FIFO cache misses, the position stream's stride);
+        // [fast55 30.11] only at DM_VK_NATIVE_VSLITE_REUSE=N (1 of N draws; default 0 = off): over every draw it cost 90-250 ms of each
+        // detailed frame on the phone (the hitches every 2 s of the fast55 runs 02 / 04 / 05)
+        static __thread uint32_t t_reuse_n;
+        const int rev = etr_vkn_vslite_reuse_every ? etr_vkn_vslite_reuse_every() : 0;
+        if (rev > 0 && (rev == 1 || ++t_reuse_n % (uint32_t)rev == 0) && etr_vkn_vslite_note_reuse && etr_vkn_vslite_mode && etr_vkn_vslite_mode()) {
             const uint32_t st0 = v && v->nattr && v->a[0].fmt && v->a[0].stream < VKN_PSO_STREAMS ? v->s[v->a[0].stream].stride : 0;
             etr_vkn_vslite_note_reuse(etr_vkn_ceil_pass(i), (const void *)(uintptr_t)ib, (uint32_t)esz, (uint32_t)count, st0, g && g->vsl);
         }
@@ -3307,7 +3416,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
             }
             int taken = 0, r1done = 0;
             if (r1c) {   // [5.15 30.11] recorded at once (what the sort holds came before it: first); =2 checks it, the old path draws
-                etr_vkn_sort_flush(i);
+                if (etr_vkn_sort_held(i) || etr_vkn_merge_held(i)) etr_vkn_sort_flush(i);   // [5.16] (nothing held: the open series stays open)
                 static __thread etr_vkn_mx r1x;
                 t_mx_r1 = 1; mx_fill(&r1x, c, g, pk, &bnd, pi, set, wv, &w, si); t_mx_r1 = 0;
                 r1x.cw = cw; r1x.fold = (uint8_t)(cplain && fold1); r1x.tag = cplain && fold1 ? p2tag : 0;
@@ -3352,6 +3461,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
             }
         }
     }
+    if (c->rn_n) rn_close(c, i, ETR_RN_W_OLD);   // [5.16 30.11] the open series of the record draws came before this one
     R1_SET();   // [5.15б]
 #undef R1_SET
     if (l1) etr_vkn_light1_flush(i);   // [4.4] a held light before a fog draw recorded here (pre checked that it can join the light's pass)
@@ -3733,6 +3843,7 @@ void etr_vkn_draw_census(void) {
     etr_vkn_gbuf_census();      // [5.3b 30.11] (while OPAQUE draws)
     if (etr_vkn_vslite_census) etr_vkn_vslite_census();   // [5.4б 30.11]
     if (etr_vkn_rec1_census) etr_vkn_rec1_census();       // [5.15 30.11]
+    if (etr_vkn_runs_census) etr_vkn_runs_census();       // [5.16 30.11]
     if (!g_on) return;
     kfold();   // [3.14]
     static uint64_t last_d, last_k, last_drop;

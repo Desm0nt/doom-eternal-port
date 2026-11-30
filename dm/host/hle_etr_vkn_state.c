@@ -764,6 +764,13 @@ int etr_vkn_state_bind_pipe(int i, VkCommandBuffer cb, VkPipeline p) {
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p); s->bound = p;
     return 1;
 }
+// [5.16 30.11] 1 = binding pipeline p into cb (etr_vkn_state_bind_pipe) or flushing the dynamic state (etr_vkn_state_flush) would record a
+// command now - an open series of the record draws (hle_etr_vkn_draw.c) must then be drawn first
+int etr_vkn_state_would_record(int i, VkCommandBuffer cb, VkPipeline p) {
+    if (i < 0 || i >= CTX_N || !cb) return 1;
+    const st_ctx *s = &g_ctx[i];
+    return s->bound_cb != cb || s->bound != p || s->dyn_cb != cb || s->dirty;
+}
 // [3.8 26.11] the groups of etr_vkn_dynv that differ (D_* bits)
 static uint32_t dynv_diff(const etr_vkn_dynv *a, const etr_vkn_dynv *b) {
     uint32_t m = 0;

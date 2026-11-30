@@ -188,6 +188,14 @@ int main(void) {
         HAS("[vkn] parrec/10s phases [5.11 D7]"); HAS("pre-pass: 15 splits"); HAS("shading: 15 splits");
         const char *l = strstr(out, "[vkn] parrec/10s phases"); const char *pp = l ? strstr(l, " pairs ") : NULL;
         CHECK(pp && atoi(pp + 7) >= 10);   // (the two loops of a frame run at once on two threads: paired)
+        // [fast55 30.11] each chunk's CPU time and the class of its core: present, on CPU no longer than it ran (a 1 ms clock slack), the classes summing to 100 %
+        HAS(" (on CPU "); HAS(", cores small/mid/big ");
+        for (const char *c = l; c && (c = strstr(c, "runs ")); c++) {
+            const double run_ms = atof(c + 5); const char *o = strstr(c, "(on CPU "); CHECK(o != NULL); if (!o) break;
+            CHECK(atof(o + 8) <= run_ms + 1.0);
+            const char *cl = strstr(o, "small/mid/big "); CHECK(cl != NULL); if (!cl) break;
+            double a = 0, b = 0, d = 0; CHECK(sscanf(cl + 14, "%lf/%lf/%lf", &a, &b, &d) == 3); CHECK(a + b + d > 99.0 && a + b + d < 101.0);
+        }
         if (l) printf("%.*s\n", (int)strcspn(l, "\n"), l);
     }
     {   // [5.18 30.11]

@@ -39,7 +39,14 @@ int etr_vkn_sort_census_on(void) { return g_inst && g_census; }
 int etr_vkn_sort_class(uint64_t word, uint32_t nrt, int writer, int fs_storage, int mode) {
     if (mode <= 0 || fs_storage) return ETR_SORT_C_KEEP;
     vkn_pso_nvn n; vkn_pso_decode(word, &n);
-    if (n.stencil_test) return ETR_SORT_C_KEEP;
+    // [5.16 30.11] the phone's OPAQUE (rtdump f36-r8 / f37e-r28: 98 % of its draws, words 0x0004400000006040 / 0x0000400000006040) tests
+    // depth EQUAL without a depth write AND writes stencil: test ALWAYS, REPLACE on depth pass, KEEP on stencil / depth fail - every such
+    // draw was "not EQUAL", PRE2 held nothing (s55-02: 1296 predicted hidden, 0 held). Under an EQUAL depth test only the surface whose
+    // depth the pre-pass left passes at a sample, so a stencil write on depth pass alone commutes as the colour does (two draws passing at
+    // one sample = exactly the same depth: the tie the owner's rule of 29.11 accepts); a write on stencil fail / depth fail does not
+    // (it happens where another surface wins), nor a test reading a value an earlier draw may have written there - unless that is a tie too.
+    const int st_eq = !n.stencil_test || (n.szfail == 1 && (n.sfail == 1 || n.stencil_func == 8));   // (NVN ops: 1 KEEP; compare 8 ALWAYS)
+    if (n.stencil_test && !(mode >= 3 && n.depth_test && !n.depth_write && n.depth_func == 3 && st_eq)) return ETR_SORT_C_KEEP;
     const int colour = nrt > 0 && (n.write[0] | n.write[1] | n.write[2] | n.write[3]);
     if (n.depth_test && n.depth_write) {   // NVN compare = Vulkan + 1: 2 LESS, 4 LEQUAL, 5 GREATER, 7 GEQUAL
         const int c = n.depth_func == 2 || n.depth_func == 4 ? ETR_SORT_C_MIN : n.depth_func == 5 || n.depth_func == 7 ? ETR_SORT_C_MAX : ETR_SORT_C_KEEP;
@@ -47,7 +54,7 @@ int etr_vkn_sort_class(uint64_t word, uint32_t nrt, int writer, int fs_storage, 
         if (!colour && !writer) return c;
         return mode >= 3 && !(colour && n.blend_en) ? c : ETR_SORT_C_KEEP;   // (ties: the first drawn wins the colour / the flag)
     }
-    if (mode >= 3 && n.depth_test && !n.depth_write && n.depth_func == 3 && !n.blend_en && !writer) return ETR_SORT_C_EQUAL;
+    if (mode >= 3 && n.depth_test && !n.depth_write && n.depth_func == 3 && !n.blend_en && !writer && st_eq) return ETR_SORT_C_EQUAL;
     return ETR_SORT_C_KEEP;
 }
 
@@ -162,15 +169,17 @@ static void replay(int ctx, slist *l) {
     for (uint64_t m = atomic_load(&g_s[S_MAXLIST]); n > m && !atomic_compare_exchange_weak(&g_s[S_MAXLIST], &m, n);) {}
     l->n = 0;
 }
+void etr_vkn_draw_runs_close(int ctx, int why) __attribute__((weak));   // [5.16 30.11] hle_etr_vkn_draw.c: the open series of the record draws came first
 void etr_vkn_sort_flush(int ctx) {
     if (ctx < 0 || ctx >= CTX_N) return;
+    if (etr_vkn_draw_runs_close) etr_vkn_draw_runs_close(ctx, 7 /* ETR_RN_W_OUT */);   // [5.16] (the callers record next)
     if (!g_l[ctx].n) { if (etr_vkn_merge_flush) etr_vkn_merge_flush(ctx); return; }   // [3.6б 27.11] (the run first, then the list: replay)
     replay(ctx, &g_l[ctx]);
 }
-void etr_vkn_sort_flush_held(int ctx) { if (ctx >= 0 && ctx < CTX_N && g_l[ctx].n) replay(ctx, &g_l[ctx]); }   // [3.6б 27.11]
+void etr_vkn_sort_flush_held(int ctx) { if (ctx >= 0 && ctx < CTX_N && g_l[ctx].n) { if (etr_vkn_draw_runs_close) etr_vkn_draw_runs_close(ctx, 7); replay(ctx, &g_l[ctx]); } }   // [3.6б 27.11] ([5.16] the series first)
 void etr_vkn_light1_flush(int ctx) __attribute__((weak));   // [4.4 29.11] hle_etr_vkn_light1.c: a held light first (it came before any held draw)
 void etr_vkn_pre2_flush(int ctx, int why) __attribute__((weak));   // [5.4 30.11] hle_etr_vkn_pre2.c: the held "в" series (after the sort: it records the sort first anyway)
-static void flush_hook(uint32_t ctx) { if (etr_vkn_light1_flush) etr_vkn_light1_flush((int)ctx); etr_vkn_sort_flush((int)ctx); if (etr_vkn_pre2_flush) etr_vkn_pre2_flush((int)ctx, 0 /* ETR_PRE2_W_PASS */); }
+static void flush_hook(uint32_t ctx) { if (etr_vkn_draw_runs_close) etr_vkn_draw_runs_close((int)ctx, 7); if (etr_vkn_light1_flush) etr_vkn_light1_flush((int)ctx); etr_vkn_sort_flush((int)ctx); if (etr_vkn_pre2_flush) etr_vkn_pre2_flush((int)ctx, 0 /* ETR_PRE2_W_PASS */); }
 int etr_vkn_sort_hooked(void) { return g_inst; }   // [4.4] the pass layer's flush hook is this file's
 int etr_vkn_sort_take(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p) { return etr_vkn_sort_take_mx(ctx, cb, p, NULL); }
 int etr_vkn_sort_take_mx(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr_vkn_mx *x) {
