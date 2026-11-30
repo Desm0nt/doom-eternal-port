@@ -52,9 +52,10 @@ COMMON="$COMMON dm/host/hle_etr_vkn_ceil.c"   # [5.1 29.11] DM_VK_NATIVE_CEIL (t
 COMMON="$COMMON dm/host/hle_etr_vkn_fsout.c"   # [5.3 30.11] DM_VK_NATIVE_FSOUT (the draws call it)
 COMMON="$COMMON dm/host/hle_etr_vkn_gbuf.c"   # [5.3b 30.11] DM_VK_NATIVE_GBUF (the draws call it)
 COMMON="$COMMON dm/host/hle_etr_vkn_lod.c"   # [lod 29.11] the LOD census (hle_etr_vkn.c installs it, census every 10 s)
+COMMON="$COMMON dm/host/hle_etr_vkn_smerge.c"   # [5.4а 30.11] the static-geometry census (hle_etr_vkn.c installs it; reads the LOD job block)
 COMMON="$COMMON dm/host/hle_etr_vkn_vslite.c"   # [5.4b 30.11] DM_VK_NATIVE_VSLITE: light vertex modules (the program build / the draws call it, weak)
 rc=0
-for t in ${ETR_ONLY:-etr_vkn_test etr_vkn_pool_test etr_vkn_tex_test etr_vkn_frame_test etr_vkn_parrec_test etr_vkn_state_test etr_vkn_prof_test etr_vkn_draw_test etr_vkn_texfill_test etr_vkn_drawfast_test etr_vkn_lod_test etr_vkn_ib1_test}; do   # [5.12 30.11] etr_vkn_ib1_test (plain, ASan, TSan); [P3] etr_vkn_parrec_test (plain, ASan, TSan); ETR_ONLY=<tests>: only these, then stop   # [2.8] etr_vkn_prof_test, [2.3] etr_vkn_draw_test, [2.12] etr_vkn_texfill_test; [3.14] etr_vkn_drawfast_test (plain, ASan, TSan)
+for t in ${ETR_ONLY:-etr_vkn_test etr_vkn_pool_test etr_vkn_tex_test etr_vkn_frame_test etr_vkn_parrec_test etr_vkn_state_test etr_vkn_prof_test etr_vkn_draw_test etr_vkn_texfill_test etr_vkn_drawfast_test etr_vkn_lod_test etr_vkn_smerge_test etr_vkn_ib1_test}; do   # [5.12 30.11] etr_vkn_ib1_test (plain, ASan, TSan); [P3] etr_vkn_parrec_test (plain, ASan, TSan); ETR_ONLY=<tests>: only these, then stop   # [2.8] etr_vkn_prof_test, [2.3] etr_vkn_draw_test, [2.12] etr_vkn_texfill_test; [3.14] etr_vkn_drawfast_test (plain, ASan, TSan)
 for v in plain asan tsan; do
     [ $t != etr_vkn_test ] && [ $t != etr_vkn_frame_test ] && [ $t != etr_vkn_parrec_test ] && [ $t != etr_vkn_prof_test ] && [ $t != etr_vkn_draw_test ] && [ $t != etr_vkn_texfill_test ] && [ $t != etr_vkn_drawfast_test ] && [ $t != etr_vkn_ib1_test ] && [ $v = tsan ] && continue   # [2.1] the frame test records on 3 threads: TSan too; [2.8] the prof test too
     f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"

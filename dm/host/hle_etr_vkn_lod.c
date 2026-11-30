@@ -73,6 +73,8 @@ int etr_vkn_lod_scan(uint64_t param, int detail, char *out, unsigned cap) {
     return n;
 }
 
+uint64_t etr_vkn_lod_param(int f) { return f >= 0 && f < NF ? atomic_load(&g_slot[f]) : 0; }   // [5.4а 30.11] hle_etr_vkn_smerge.c walks it
+
 void etr_vkn_lod_census(void) {
     if (!g_mode) return;
     static const char *const kn[NF] = {"job 33223f0", "job 3322e10 (contribution cull)"};
