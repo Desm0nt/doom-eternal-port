@@ -188,6 +188,34 @@ int vkn_rp_rodepth_acts(void);   // 1 = =1 and DEPTH_GENERAL=1
 // was ended first (the rule above), else 0. A vkn_rp_inside* without it: "did not say".
 int vkn_rp_draw_ds(vkn_rp_rec *r, int writes);
 int vkn_rp_last_end(const vkn_rp_rec *r, int *fb);
+
+// ---- [5.3а 30.11] DM_VK_NATIVE_ONCHIP (store part): an attachment a pass never writes is not stored (docs/NATIVE_ROADMAP_2026-11-27.md 5.3а,
+// docs/STAGE5_3A_HANDOFF.md) ----
+// Every pass stored every attachment (package 2.4: STORE always). A tile GPU writes each stored attachment of every pass back from its tile
+// memory: the depth of the light pass, of most transparent passes, the motion-vector target #1cd of an OPAQUE chunk without a moving object -
+// written by nobody in that pass - cost a full write-back each (3.5 MB for 1280x720x4 bytes). VK_ATTACHMENT_STORE_OP_NONE (VK_EXT / VK_KHR
+// load_store_op_none, VK_QCOM_render_pass_store_ops; the device must enable one of them) leaves an attachment NOBODY WROTE IN THE PASS as it is
+// in memory - exact. Written, it acts as DONT_CARE, so the rule must hold for every command of the pass:
+//   - the begin PREDICTS which attachments the pass instance does not write from its last instances (the 4.2 history key: the target set +
+//     which time the recording begins it; needs DM_VK_NATIVE_PLAN >= 1, 2 instances seen, no back-off), minus what it knows it writes (CLEAR
+//     load ops, folded partial clears, the first draw); those begin with STORE_OP_NONE (store and stencil store);
+//   - every draw SAYS what it writes before its vkn_rp_inside* (vkn_rp_draw_ds: depth / stencil, vkn_rp_draw_cw: colour slots; a draw that did
+//     not say writes everything bound), every clear in the pass is a write; a write of an attachment begun NONE SPLITS the pass first: it
+//     ends (nothing of that attachment written - NONE kept memory as it was) and reopens at once with LOAD and STORE for what was written
+//     (the same instance: the 4.2 area and history go on), so a NONE attachment is never written in its pass. Counted ws_splits; 2 splits in
+//     the last 16 instances of a key = 64 instances without the rule (ws_backoff).
+//   0 = off (STORE always, package 2.4);  1 = on (the game's default where the device has the op: exact on every class; on Turnip in sysmem
+//   the store is the write itself - nothing changes but the split cost);  2 = count only: STORE always, ws_would_bytes / ws_would_splits =
+//   what 1 would save / split.
+// have_none: the device takes VK_ATTACHMENT_STORE_OP_NONE (the game side knows the extensions); mode 1 without it acts as 2.
+enum { VKN_RP_WS_OFF = 0, VKN_RP_WS_ON = 1, VKN_RP_WS_COUNT = 2 };
+void vkn_rp_wstore_set(int mode, int have_none);
+int vkn_rp_wstore(void);        // the mode set
+int vkn_rp_wstore_acts(void);   // 1 = mode 1 with the op
+// The coming draw (its vkn_rp_inside* follows) writes the colour slots of mask (bit i = slot i of the current set; 0 = none: no fragment stage,
+// all channels masked or no output for a bound slot). Not said = every bound slot. Said once per draw, with vkn_rp_draw_ds.
+void vkn_rp_draw_cw(vkn_rp_rec *r, uint32_t mask);
+int vkn_rp_store_none_mask(const vkn_rp_rec *r);   // the open pass's attachments begun STORE_OP_NONE (bit i colour slot i, bit 8 depth / stencil); -1 = none open
 // (the current set: vkn_rp_cur, 4.3; restored with vkn_rp_targets)
 
 // ---- [4.2 27.11] the pass plan (DM_VK_NATIVE_PLAN; the game side sets it at install, the core's default is 0 = package 2.4 as it was) ----
@@ -209,7 +237,7 @@ int vkn_rp_plan(void);
 int vkn_rp_inside_rect(vkn_rp_rec *r, vkn_rp_info *info, const VkRect2D *rect);   // = vkn_rp_inside, the draw touching rect only
 // Why a pass ended (the census names each end; a reopen of the same set is counted by why the previous pass ended).
 enum { VKN_RP_WHY_SET, VKN_RP_WHY_CLOSE, VKN_RP_WHY_BARRIER, VKN_RP_WHY_DISPATCH, VKN_RP_WHY_COPY, VKN_RP_WHY_VIS, VKN_RP_WHY_WAIT,
-       VKN_RP_WHY_OTHER, VKN_RP_WHY_GROW, VKN_RP_WHY_CLEARONLY, VKN_RP_WHY_N };
+       VKN_RP_WHY_OTHER, VKN_RP_WHY_GROW, VKN_RP_WHY_CLEARONLY, VKN_RP_WHY_STORE /* [5.3а] a write of an attachment begun STORE_OP_NONE */, VKN_RP_WHY_N };
 extern const char *const vkn_rp_why_name[VKN_RP_WHY_N];
 void vkn_rp_outside_why(vkn_rp_rec *r, int why);   // = vkn_rp_outside, naming the outside call
 
@@ -261,6 +289,11 @@ typedef struct vkn_rp_stats {
     // pass ended (=1) / left in it (=0, =2: a sampled depth written in the same subpass); of the enders, draws that read and write the depth
     // they sample (a loop, as on the Switch); draws that said they write / do not write, draws that did not say
     uint64_t ro_kept, ro_would, ro_saved_bytes, ro_would_bytes, ro_wr_ends, ro_wr_left, ro_loops, ro_decl_w, ro_decl_n, ro_undecl;
+    // [5.3а 30.11] DM_VK_NATIVE_ONCHIP stores: pass pieces begun with at least one STORE_OP_NONE attachment, such attachments (colour, depth),
+    // the tile model bytes not stored (texel bytes x area of every NONE attachment of every piece), splits (a write of a NONE attachment),
+    // begins without the rule for a back-off, pieces / bytes / splits =2 would have; draws that said their colour writes / did not;
+    // a depth write noted after a draw that said "neither" in a NONE pass (red: must stay 0)
+    uint64_t ws_pieces, ws_none_col, ws_none_ds, ws_saved_bytes, ws_splits, ws_backoff, ws_would_pieces, ws_would_bytes, ws_would_splits, ws_cw_said, ws_cw_unsaid, ws_late;
 } vkn_rp_stats;
 void vkn_rp_stats_get(vkn_rp_stats *s);
 // [3.3 26.11] the warm-up (dm/host/hle_etr_vkn_warm.c): the formats / samples of a render pass this file made (rp, ncolor, color, depth,

@@ -38,6 +38,10 @@ void dm_texsum_frame(int path, uint64_t frame) __attribute__((weak));
 #pragma weak etr_vkn_loadclr_target
 #pragma weak etr_vkn_loadclr_frame
 static int g_lclr;   // [ghost6] etr_vkn_loadclr_install said on
+// [5.3а 30.11] the front end enabled a STORE_OP_NONE extension (android/vulkan_present.cpp: 1 VK_KHR_load_store_op_none, 2 VK_EXT_load_store_op_none,
+// 3 VK_QCOM_render_pass_store_ops; 0 none listed; absent in links without the front end)
+extern int dm_vk_store_none __attribute__((weak));
+static const char *const k_sn_name[4] = {"none listed", "VK_KHR_load_store_op_none", "VK_EXT_load_store_op_none", "VK_QCOM_render_pass_store_ops"};
 #pragma weak etr_vkn_rtdump_frame
 #define SHC_EV(r, ev) do { if (etr_vkn_shc_event && (r)) etr_vkn_shc_event(etr_vkn_rec_ctx_index(r), (ev)); } while (0)
 
@@ -150,6 +154,19 @@ int etr_vkn_pass_install(void) {
           : !vkn_rp_depth_general() ? "set, but DEPTH_GENERAL=0: no effect (an in-place read needs the GENERAL depth layout)"
           : vkn_rp_fbdepth() && vkn_rp_fbbreak() ? "a pass whose draws all say they write neither depth nor stencil keeps reading its depth in place (GENERAL: the feedback-loop layout, read-only); a writer after such a read ends the pass first"
           : "FBDEPTH / FBBREAK off: in-place reads are kept anyway; a writer after such a read ends the pass first"); }
+    {   // [5.3а 30.11] DM_VK_NATIVE_ONCHIP (vkn_rpass.h "store part"): 1 (the table's default on every class) / 2 count only / 0 off
+        const char *oe = getenv("DM_VK_NATIVE_ONCHIP");
+        int ov = oe && *oe ? atoi(oe) : etr_vkn_pol_defv(VKN_RB_ONCHIP, VKN_RP_WS_ON);
+        if (ov < 0 || ov > VKN_RP_WS_COUNT) ov = VKN_RP_WS_ON;
+        const int have = &dm_vk_store_none ? dm_vk_store_none : 0;
+        vkn_rp_wstore_set(ov, have > 0); etr_vkn_pol_notev(VKN_RB_ONCHIP, ov, oe && *oe);
+        LOG("[vkn] passes [5.3а 30.11]: DM_VK_NATIVE_ONCHIP=%d (%s); STORE_OP_NONE on the device: %s%s", ov,
+            ov == VKN_RP_WS_COUNT ? "count only: every attachment stored, the census says what =1 would not store"
+            : !ov ? "off: every attachment stored (package 2.4)"
+            : have > 0 ? "an attachment a pass never writes is not stored (predicted from its last instances, proven at every draw and clear: a write of it splits the pass first)"
+                       : "set, but the device takes no STORE_OP_NONE: counted as =2",
+            k_sn_name[have > 0 && have < 4 ? have : 0], vkn_rp_plan() ? "" : " (DM_VK_NATIVE_PLAN=0: no history - only clear-only passes)");
+    }
     int bad = etr_vkn_native("nvnCommandBufferSetRenderTargets", (void *)n_setrt) | etr_vkn_native("nvnCommandBufferClearColor", (void *)n_clearc) |
               etr_vkn_native("nvnCommandBufferClearDepthStencil", (void *)n_cleards);
     g_on = 1;
@@ -221,6 +238,20 @@ void etr_vkn_pass_census(void) {
                 (gs.ro_wr_ends - pr.ro_wr_ends) / n, (gs.ro_loops - pr.ro_loops) / n, left / n, (gs.ro_decl_w - pr.ro_decl_w) / n, (gs.ro_decl_n - pr.ro_decl_n) / n,
                 (gs.ro_undecl - pr.ro_undecl) / n);
             pr = gs; prf = f;
+        }
+        static vkn_rp_stats pw; static uint64_t pwf;   // [5.3а 30.11] DM_VK_NATIVE_ONCHIP stores, a frame (every 10 s while passes begin)
+        if (vkn_rp_wstore() && gs.begins != pw.begins) {
+            const uint64_t f = atomic_load(&c_frames), df = f > pwf ? f - pwf : 0; const double n = df ? (double)df : 1.0, M = 1048576.0 * n;
+            const uint64_t late = gs.ws_late - pw.ws_late;
+            LOG("%s[vkn] passes [5.3а 30.11]: DM_VK_NATIVE_ONCHIP=%d%s, a frame: pass pieces begun with STORE_OP_NONE %.2f of %.2f (attachments not stored: colour %.2f, "
+                "depth / stencil %.2f), the tile model's stores saved %.1f MB; splits (a write of such an attachment) %.2f, back-off begins %.2f; =2 would: pieces %.2f, "
+                "%.1f MB, splits %.2f; draws said their colour writes %.1f, did not %.1f; a depth write after \"neither\" %llu", late ? RED : "", vkn_rp_wstore(),
+                vkn_rp_wstore_acts() ? "" : vkn_rp_wstore() == VKN_RP_WS_ON ? " (no STORE_OP_NONE on the device: counted)" : " (count only)",
+                (gs.ws_pieces - pw.ws_pieces) / n, (gs.begins - pw.begins) / n, (gs.ws_none_col - pw.ws_none_col) / n, (gs.ws_none_ds - pw.ws_none_ds) / n,
+                (double)(gs.ws_saved_bytes - pw.ws_saved_bytes) / M, (gs.ws_splits - pw.ws_splits) / n, (gs.ws_backoff - pw.ws_backoff) / n,
+                (gs.ws_would_pieces - pw.ws_would_pieces) / n, (double)(gs.ws_would_bytes - pw.ws_would_bytes) / M, (gs.ws_would_splits - pw.ws_would_splits) / n,
+                (gs.ws_cw_said - pw.ws_cw_said) / n, (gs.ws_cw_unsaid - pw.ws_cw_unsaid) / n, (unsigned long long)late);
+            pw = gs; pwf = f;
         }
     }
     if (!g_log) return;

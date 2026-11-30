@@ -914,6 +914,7 @@ void vkCmdBeginRenderPass(VkCommandBuffer cb, const VkRenderPassBeginInfo *bi, V
 void vkCmdEndRenderPass(VkCommandBuffer cb) { pthread_mutex_lock(&mk_mu); mk_cmd(cb, "vkCmdEndRenderPass", MK_E_END_RP); pthread_mutex_unlock(&mk_mu); }
 // [P10]
 static uint64_t mk_next_subpasses, mk_executes;
+static uint64_t mk_store_none MK_U;   // [ETERNAL 5.3а] attachments of ended passes with a STORE_OP_NONE store (the validator's replay)
 void vkCmdNextSubpass(VkCommandBuffer cb, VkSubpassContents c) { pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdNextSubpass", MK_E_NEXT_SUBPASS); e->u[0] = (uint32_t)c; mk_next_subpasses++; pthread_mutex_unlock(&mk_mu); }
 void vkCmdExecuteCommands(VkCommandBuffer cb, uint32_t n, const VkCommandBuffer *list) {
     pthread_mutex_lock(&mk_mu);
@@ -2021,6 +2022,7 @@ static void mk_replay_x(mk_obj *cbo, mk_obj *src, VkCommandBuffer cb, mk_vstate 
                 if (ad->initialLayout != VK_IMAGE_LAYOUT_UNDEFINED && ad->initialLayout != im->gpu_layout) MK_V("attachment %u: initial layout %d, the image %#llx is in %d", i, (int)ad->initialLayout, (unsigned long long)MK_H(v->vci.image), (int)im->gpu_layout);
                 if ((ad->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR || ad->stencilLoadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) && e->u[1] <= i) MK_V("attachment %u is cleared, only %u clear values", i, e->u[1]);
                 VkImageLayout in_layout = ad->finalLayout;
+                if (i < 12 && (ad->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR || ad->stencilLoadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)) st.awr[i] = 1;   // [ETERNAL 5.3а] a CLEAR load writes it
                 for (uint32_t c = 0; c < rp->rp.ncolor; c++) if (rp->rp.color[c].attachment == i) in_layout = rp->rp.color[c].layout;
                 if (rp->rp.has_depth && rp->rp.depth.attachment == i) {
                     in_layout = rp->rp.depth.layout;
@@ -2041,6 +2043,14 @@ static void mk_replay_x(mk_obj *cbo, mk_obj *src, VkCommandBuffer cb, mk_vstate 
             if (st.condon && st.cond_in) MK_V("render pass ended inside a conditional block");
             if (st.rp_real && st.sub + 1 != st.rp_real->rp.nsub) MK_V("render pass ended in subpass %u of %u", st.sub, st.rp_real->rp.nsub);   // [P10]
             for (int a = 0; a < 12; a++) if (st.fbr[a] && st.awr[a]) MK_V("attachment %d (image %#llx) is sampled by a draw of the subpass and written in it (a feedback loop with a write)", a, (unsigned long long)st.att_img[a]);   // [ETERNAL 5.17]
+            if (st.rp_real) for (uint32_t a = 0; a < st.rp_real->rp.natt && a < 12; a++) {   // [ETERNAL 5.3а] the store ops: NONE keeps memory only when nothing of the pass wrote it
+                const VkAttachmentDescription *ad = &st.rp_real->rp.att[a];
+                const int none = ad->storeOp == VK_ATTACHMENT_STORE_OP_NONE || ad->stencilStoreOp == VK_ATTACHMENT_STORE_OP_NONE;
+                if (none) mk_store_none++;
+                if (none && st.awr[a]) MK_V("attachment %u (image %#llx) begun STORE_OP_NONE is written in its pass (its content is undefined after it)", a, (unsigned long long)st.att_img[a]);
+                mk_obj *im = st.att_img[a] ? mk_find(st.att_img[a], MK_IMAGE) : NULL;   // the depth content model: an undefined store leaves garbage
+                if (im && mk_depth_on && (ad->storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE || (none && st.awr[a]))) mk_dfill(im, st.area.offset.x, st.area.offset.y, st.area.extent.width, st.area.extent.height, 0x5a5a);
+            }
             memset(st.fbr, 0, sizeof st.fbr); memset(st.awr, 0, sizeof st.awr);
             if (st.rp && st.fb) for (uint32_t i = 0; i < st.rp->rp.natt && i < 12; i++) { mk_obj *im = st.att_img[i] ? mk_find(st.att_img[i], MK_IMAGE) : NULL; if (im) im->gpu_layout = st.rp->rp.att[i].finalLayout; }
             st.in = 0; st.rp = st.fb = NULL; st.rp_real = NULL; st.sub = 0; st.contents = 0; memset(st.att_img, 0, sizeof st.att_img);
@@ -2051,6 +2061,7 @@ static void mk_replay_x(mk_obj *cbo, mk_obj *src, VkCommandBuffer cb, mk_vstate 
                 const VkClearAttachment *ca = &e->ca[i];
                 if (ca->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) {
                     if (ca->aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || ca->colorAttachment >= st.rp->rp.ncolor || st.rp->rp.color[ca->colorAttachment].attachment == VK_ATTACHMENT_UNUSED) MK_V("colour attachment %u is not in the subpass", ca->colorAttachment);
+                    else if (st.rp->rp.color[ca->colorAttachment].attachment < 12) st.awr[st.rp->rp.color[ca->colorAttachment].attachment] = 1;   // [ETERNAL 5.3а]
                 } else if (!st.rp->rp.has_depth || (ca->aspectMask & ~mk_fmt_aspects(st.rp->rp.att[st.rp->rp.depth.attachment].format))) MK_V("depth / stencil clear (aspect %#x) without such an attachment", ca->aspectMask);
                 else if (st.rp->rp.depth.attachment < 12) st.awr[st.rp->rp.depth.attachment] = 1;   // [ETERNAL 5.17]
             }
@@ -2104,6 +2115,8 @@ static void mk_replay_x(mk_obj *cbo, mk_obj *src, VkCommandBuffer cb, mk_vstate 
                 st.awr[st.rp->rp.depth.attachment] = 1;
                 if (st.rp->rp.depth.layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) MK_V("draw writes depth / stencil in a read-only depth layout");
             }
+            if (!p->gp.rs.rasterizerDiscardEnable) for (uint32_t c = 0; c < st.rp->rp.ncolor && c < p->gp.natt; c++)   // [ETERNAL 5.3а] colour writes (a write mask on: written)
+                if (st.rp->rp.color[c].attachment < 12 && p->gp.att[c].colorWriteMask) st.awr[st.rp->rp.color[c].attachment] = 1;
             int dvp = 0, dsc = 0; for (uint32_t i = 0; i < p->gp.ndyn; i++) { dvp |= p->gp.dyn[i] == VK_DYNAMIC_STATE_VIEWPORT; dsc |= p->gp.dyn[i] == VK_DYNAMIC_STATE_SCISSOR; }
             if (dvp && !st.vp) MK_V("draw without a viewport");
             if (dsc && !st.sc) MK_V("draw without a scissor");

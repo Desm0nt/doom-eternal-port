@@ -26,12 +26,18 @@ static void (*g_ev_hook)(const vkn_rp_ev *e);   // [ghost 27.11] vkn_rp_set_ev_h
 static int g_plan;   // [4.2 27.11] DM_VK_NATIVE_PLAN as the game side set it (vkn_rp_plan_set); 0 = package 2.4
 void vkn_rp_plan_set(int mode) { g_plan = mode < 0 || mode > VKN_RP_PLAN_VERIFY ? VKN_RP_PLAN_OFF : mode; }
 int vkn_rp_plan(void) { return g_plan; }
+// [5.3а 30.11] DM_VK_NATIVE_ONCHIP stores (vkn_rpass.h): the mode as the game side set it, whether the device takes STORE_OP_NONE
+static int g_ws, g_ws_have;
+void vkn_rp_wstore_set(int mode, int have_none) { g_ws = mode < 0 || mode > VKN_RP_WS_COUNT ? VKN_RP_WS_OFF : mode; g_ws_have = have_none != 0; }
+int vkn_rp_wstore(void) { return g_ws; }
+int vkn_rp_wstore_acts(void) { return g_ws == VKN_RP_WS_ON && g_ws_have; }
+enum { WS_DS = 1u << 8 };   // the write / NONE masks: bit i colour slot i, bit 8 depth / stencil (both aspects: a packed format stores them together)
 static int g_sarea; static uint64_t g_sarea_min = 1ull << 20;   // [4.1 29.11] DM_VK_NATIVE_SHADOWAREA as the game side set it; 0 = 4.2 as it was
 void vkn_rp_shadowarea_set(int mode, uint64_t min_texels) { g_sarea = mode < 0 || mode > VKN_RP_SA_VERIFY ? VKN_RP_SA_OFF : mode; if (min_texels) g_sarea_min = min_texels; }
 int vkn_rp_shadowarea(void) { return g_sarea; }
 static pthread_mutex_t g_sa_mu = PTHREAD_MUTEX_INITIALIZER; static char g_sa_last[640]; static int g_sa_last_n;   // [4.1] the last atlas instance (text)
 const char *const vkn_rp_why_name[VKN_RP_WHY_N] = {"set change", "end of recording", "barrier", "dispatch", "copy / fill", "query / condition",
-                                                   "wait", "other outside call", "area grow", "clear-only"};
+                                                   "wait", "other outside call", "area grow", "clear-only", "store rule"};
 
 // ---- formats, layouts ----
 VkImageAspectFlags vkn_rp_aspects(VkFormat f) {
@@ -107,7 +113,7 @@ int vkn_rp_use(vkn_img *im) {
 }
 
 // ---- render passes (cached for good) ----
-typedef struct { uint8_t ncolor, has_depth, samples, sload, dgen; uint8_t load[NA]; uint32_t fmt[NA], rest[NA]; } rp_key;
+typedef struct { uint8_t ncolor, has_depth, samples, sload, dgen; uint8_t load[NA]; uint32_t fmt[NA], rest[NA]; uint16_t snone, pad_; } rp_key;   // [5.3а] snone: STORE_OP_NONE (bit j)
 static struct { rp_key k; VkRenderPass rp; } g_rp[RP_MAX];
 static uint32_t g_nrp; static pthread_mutex_t g_rp_mu = PTHREAD_MUTEX_INITIALIZER;
 static VkRenderPass rp_get(const rp_key *k) {
@@ -121,16 +127,18 @@ static VkRenderPass rp_get(const rp_key *k) {
         for (uint32_t i = 0; i < k->ncolor; i++) {
             if (!k->fmt[i]) { cref[i] = (VkAttachmentReference){VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_UNDEFINED}; continue; }
             att[na] = (VkAttachmentDescription){0, (VkFormat)k->fmt[i], (VkSampleCountFlagBits)k->samples, k->load[i] ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
-                                                VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE, (VkImageLayout)k->rest[i], (VkImageLayout)k->rest[i]};
+                                                k->snone >> i & 1 ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                                                (VkImageLayout)k->rest[i], (VkImageLayout)k->rest[i]};   // [5.3а] NONE: nothing of the pass writes it
             cref[i] = (VkAttachmentReference){na++, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
         }
         const int dgen = k->has_depth && k->dgen;
         if (k->has_depth) {
             const int st = vkn_fmt_is_depth((VkFormat)k->fmt[DI]) & 2;
             const VkImageLayout dlay = dgen ? VK_IMAGE_LAYOUT_GENERAL : (VkImageLayout)k->rest[DI];
+            const VkAttachmentStoreOp dso = k->snone >> DI & 1 ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;   // [5.3а]
             att[na] = (VkAttachmentDescription){0, (VkFormat)k->fmt[DI], (VkSampleCountFlagBits)k->samples, k->load[DI] ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
-                                                VK_ATTACHMENT_STORE_OP_STORE, st ? (k->sload ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD) : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-                                                st ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE, dlay, dlay};
+                                                dso, st ? (k->sload ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD) : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                                                st ? dso : VK_ATTACHMENT_STORE_OP_DONT_CARE, dlay, dlay};
             dref = (VkAttachmentReference){na++, dgen ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
         }
         const VkSubpassDescription sp = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = k->ncolor, .pColorAttachments = k->ncolor ? cref : NULL,
@@ -175,6 +183,10 @@ struct vkn_rp_rec {
     uint8_t fb_end, last_fb;  // [5.3в 30.11] the feedback read ending the pass now / the last pass (vkn_rp_last_end)
     uint8_t ds_next, pdu, rdip;   // [5.17 30.11] what the coming draw said (0 nothing, 1 writes neither depth nor stencil, 2 writes); the open pass
                                   // instance holds a non-reader that did not say; it holds a draw that sampled its depth in place (vkn_rp_draw_ds)
+    // [5.3а 30.11] DM_VK_NATIVE_ONCHIP stores: written in this pass instance (all its pieces), begun NONE in the open piece, forced STORE for the
+    // rest of the instance (written after a NONE begin), what the coming draw writes (q_wmask: the begin it opens), the colour mask it said
+    // (cw_said), =2: the open piece's NONE prediction not applied; the instance split by the rule (the back-off's history)
+    uint32_t wmask, wnone, wforce, q_wmask, cw_next, wpred; uint8_t cw_said, wsplit_inst;
     uint8_t pend[NA], pend_s; VkClearValue pv[NA]; uint32_t pstencil; VkRect2D prect[NA], psrect; uint8_t pfull[NA], psfull;   // remembered clears
     int has_sc; int32_t sc[4];
     int open; vkn_rp_info info; uint64_t open_set, closed_set; VkRect2D area; int32_t log_i;
@@ -182,7 +194,8 @@ struct vkn_rp_rec {
     uint64_t first_set, last_set;
     // [4.2 27.11] the plan: the history of every pass of this context (one writer: the context's thread), the open pass's entry, what
     // its draws / clears touched, the narrowed area (or, =2, the predicted one), why the last pass ended
-    struct plan_ent { uint64_t key; uint32_t used; uint16_t nh, hi, backoff, grew; uint32_t grow_bits; VkRect2D h[4]; } pe[64];
+    struct plan_ent { uint64_t key; uint32_t used; uint16_t nh, hi, backoff, grew; uint32_t grow_bits; VkRect2D h[4];
+                      uint32_t wm[4], wmiss_bits; uint16_t wback, wpad; } pe[64];   // [5.3а] what each of the last 4 instances wrote; store-rule splits; back-off
     int32_t pe_i; uint32_t clock; VkRect2D drawn; int drawn_any, narrowed, would_ok, clear_only; VkRect2D would; uint32_t last_why;
     struct { uint64_t set; uint32_t n; } ord[64]; uint32_t nord;
     const VkRect2D *q_rect;   // the first draw's rectangle while vkn_rp_inside_rect begins the pass
@@ -368,10 +381,20 @@ static int pe_predict(struct plan_ent *e, VkRect2D *out) {
 static void pe_done(vkn_rp_rec *r) {   // the pass instance ended for good: what it touched into the history
     if (r->pe_i < 0) return;
     struct plan_ent *e = &r->pe[r->pe_i];
+    e->wm[e->hi] = r->wmask;   // [5.3а] (before the ring moves: the same slot as the area)
+    e->wmiss_bits = e->wmiss_bits << 1 | r->wsplit_inst; r->wsplit_inst = 0;
+    if (__builtin_popcount(e->wmiss_bits & 0xffff) >= 2) { e->wback = 64; e->wmiss_bits = 0; }
     e->h[e->hi] = r->drawn_any ? r->drawn : (VkRect2D){{0, 0}, {0, 0}}; e->hi = (uint16_t)((e->hi + 1) & 3); if (e->nh < 4) e->nh++;
     e->grow_bits = e->grow_bits << 1 | e->grew; e->grew = 0;
     if (__builtin_popcount(e->grow_bits & 0xffff) >= 2) { e->backoff = 64; e->grow_bits = 0; }
     r->pe_i = -1;
+}
+// [5.3а 30.11] the tile model bytes of the attachments of mask in the open piece (texel bytes x its area x samples): what a NONE store saves
+static uint64_t ws_bytes(const vkn_rp_rec *r, uint32_t mask) {
+    uint64_t b = 0;
+    for (uint32_t i = 0; i < r->info.ncolor && i < VKN_RP_COLORS; i++) if ((mask >> i & 1) && r->info.color[i]) b += vkn_mprof_fmt_bytes(r->info.color[i]);
+    if ((mask & WS_DS) && r->info.depth) b += vkn_mprof_fmt_bytes(r->info.depth);
+    return b * r->area.extent.width * r->area.extent.height * (r->info.samples ? (uint64_t)r->info.samples : 1);
 }
 static void (*g_after_hook)(VkCommandBuffer, uint32_t);   // [3.15б 27.11] vkn_rp_set_after_hook
 void vkn_rp_set_after_hook(void (*fn)(VkCommandBuffer cb, uint32_t ctx)) { g_after_hook = fn; }
@@ -385,7 +408,9 @@ static void end_pass(vkn_rp_rec *r, int why) {
     r->open = 0; r->closed_set = r->open_set; r->log_i = -1;
     ST(ends, 1); ST(ends_why[why], 1); r->last_why = (uint32_t)why;
     r->last_fb = r->fb_end; r->fb_end = 0;   // [5.3в]
-    if (why != VKN_RP_WHY_GROW) { pe_done(r); sa_done(r); }   // [4.2] (a grow continues the same instance); [4.1] a split too
+    if (r->wpred) { ST(ws_would_bytes, ws_bytes(r, r->wpred)); r->wpred = 0; }   // [5.3а] =2: what the piece would not have stored
+    r->wnone = 0;
+    if (why != VKN_RP_WHY_GROW && why != VKN_RP_WHY_STORE) { pe_done(r); sa_done(r); r->wmask = r->wforce = 0; }   // [4.2] (a grow continues the same instance); [4.1] a split too; [5.3а] a store split too
     if (g_ev_hook) { vkn_rp_ev e; memset(&e, 0, sizeof e); ev_att(&e, r); e.kind = VKN_RP_EV_END; e.why = why; e.area = r->area; g_ev_hook(&e); }   // [ghost 27.11]
     if (g_after_hook) g_after_hook(r->cb, r->ctx);   // [3.15б 27.11] the pre-pass packets' compute cull
     if (g_written_hook) {   // [С4/1 fast30] the targets of the pass that just ended (the set is still the pass's: vkn_rp_targets ends first)
@@ -405,6 +430,7 @@ static int any_pending(const vkn_rp_rec *r) { for (int i = 0; i < NA; i++) if (r
 static void clear_pending(vkn_rp_rec *r) { memset(r->pend, 0, sizeof r->pend); r->pend_s = 0; }
 static int begin_pass(vkn_rp_rec *r, int clear_only, int grow);
 static int touch(vkn_rp_rec *r, const VkRect2D *rect);   // [4.2]
+static int ws_write(vkn_rp_rec *r, uint32_t wm);   // [5.3а]
 // Remembered clears that no pass took: image clears (a partial one: a clear-only pass).
 static void flush_pending(vkn_rp_rec *r) {
     if (!any_pending(r) || !r->cb) { clear_pending(r); return; }
@@ -442,6 +468,7 @@ static void flush_pending(vkn_rp_rec *r) {
 static void prof_pass(const vkn_rp_rec *r, const rp_key *k, uint32_t w, uint32_t h, const VkRect2D *area) {
     vkn_mprof_pass p; memset(&p, 0, sizeof p);
     p.ncolor = k->ncolor; p.w = w; p.h = h; p.samples = k->samples; p.aw = area->extent.width; p.ah = area->extent.height;   // [4.1 29.11] the MB by the render area
+    p.nostore_mask = k->snone;   // [5.3а] STORE_OP_NONE attachments (bit 8 = depth / stencil)
     for (uint32_t i = 0; i < k->ncolor && i < VKN_MP_COLORS; i++) if (k->fmt[i]) { p.color[i] = (VkFormat)k->fmt[i]; p.img[i] = r->c[i].img; p.load_mask |= (uint32_t)!k->load[i] << i; p.clear_mask |= (uint32_t)k->load[i] << i; }
     if (k->has_depth) {
         p.depth = (VkFormat)k->fmt[DI]; p.img[VKN_MP_COLORS] = r->d.img; p.load_mask |= (uint32_t)!k->load[DI] << 8; p.clear_mask |= (uint32_t)k->load[DI] << 8;
@@ -490,6 +517,27 @@ static int begin_pass(vkn_rp_rec *r, int clear_only, int grow) {
     }
     if (!na) { ST(no_targets, 1); return -1; }
     k.samples = (uint8_t)(samples > 0 ? samples : 1);
+    // [4.2] the plan's entry of a new instance (here, before the pass object: [5.3а] the store rule reads its history); a grow / store split
+    // continues the instance
+    if (!grow) { r->drawn_any = 0; r->pe_i = -1; r->sa_on = 0; r->wmask = r->wforce = 0; r->wsplit_inst = 0; if (g_plan && !clear_only) r->pe_i = pe_find(r, r->set); }
+    {   // [5.3а 30.11] DM_VK_NATIVE_ONCHIP stores: what this piece writes for sure (CLEAR loads, folded partial clears, the first draw), what the
+        // instance wrote already, what its last instances wrote; the rest of the bound attachments begins STORE_OP_NONE (=1) / is counted (=2)
+        uint32_t bound = 0, sure = r->q_wmask;
+        for (uint32_t j = 0; j < r->n && j < VKN_RP_COLORS; j++) if (k.fmt[j]) { bound |= 1u << j; if (k.load[j] || (r->pend[j] && !r->pfull[j])) sure |= 1u << j; }
+        if (k.has_depth) { bound |= WS_DS; if (k.load[DI] || k.sload || (r->pend[DI] && !r->pfull[DI]) || (r->pend_s && !r->psfull)) sure |= WS_DS; }
+        uint32_t none = 0;
+        if (g_ws && bound) {
+            if (clear_only) none = bound & ~sure;   // (a clear-only piece writes its clears and nothing else)
+            else if (r->pe_i >= 0) {
+                struct plan_ent *e = &r->pe[r->pe_i];
+                if (e->wback) { if (!grow) { e->wback--; ST(ws_backoff, 1); } }
+                else if (e->nh >= 2) { uint32_t past = 0; for (uint32_t q = 0; q < e->nh && q < 4; q++) past |= e->wm[q]; none = bound & ~(sure | past | r->wmask | r->wforce); }
+            }
+        }
+        if (vkn_rp_wstore_acts()) { k.snone = (uint16_t)none; r->wpred = 0; } else { k.snone = 0; r->wpred = none; if (none) ST(ws_would_pieces, 1); }
+        r->wnone = k.snone;
+        if (k.snone) { ST(ws_pieces, 1); ST(ws_none_col, (uint64_t)__builtin_popcount(k.snone & 0xff)); ST(ws_none_ds, k.snone >> 8 & 1); }
+    }
     const VkRenderPass rp = rp_get(&k);
     if (!rp) return -1;
     const vkn_dev *d = vkn_device();
@@ -502,13 +550,15 @@ static int begin_pass(vkn_rp_rec *r, int clear_only, int grow) {
     // [4.2 27.11] the render area: the whole target, or (the plan) what the passes of this key touched lately + what this begin
     // already knows it touches (the first draw, the partial clears it runs now); never narrowed under a folded full clear
     VkRect2D area = {{0, 0}, {w, h}};
+    const int split = grow == 2; if (split) grow = 1;   // [5.3а] a store split: the piece before's area, the instance goes on (as a grow, but not the whole target)
+    const int was_narrowed = r->narrowed;
     r->narrowed = 0; r->would_ok = 0; r->clear_only = clear_only;
-    if (!grow) { r->drawn_any = 0; r->pe_i = -1; r->sa_on = 0; }
-    if (g_plan) {
+    if (split) { area = r->area; r->narrowed = was_narrowed; }
+    else if (g_plan) {
         int anyclear = k.sload;
         for (int j = 0; j < NA; j++) if (k.fmt[j] && k.load[j]) anyclear = 1;
         VkRect2D pred = {{0, 0}, {0, 0}}; int ok = 0;
-        if (!grow && !clear_only) { r->pe_i = pe_find(r, r->set); if (r->pe_i >= 0) ok = pe_predict(&r->pe[r->pe_i], &pred); }
+        if (!grow && !clear_only && r->pe_i >= 0) ok = pe_predict(&r->pe[r->pe_i], &pred);   // ([5.3а] the entry: found above)
         if (clear_only) ok = 1;   // exactly its clears (below)
         if (ok && !grow) {
             if (r->q_rect) rc_union(&pred, &ok, r->q_rect); else if (!clear_only) ok = 0;   // (the first draw touches the whole target)
@@ -552,7 +602,7 @@ static int begin_pass(vkn_rp_rec *r, int clear_only, int grow) {
         for (int j = 0; j < NA; j++) {
             if (!k.fmt[j]) continue;
             const uint64_t b = vkn_mprof_fmt_bytes((VkFormat)k.fmt[j]);
-            sto += b;
+            if (k.snone >> j & 1) ST(ws_saved_bytes, b * px); else sto += b;   // [5.3а] a NONE attachment is not written back
             if (!k.load[j]) ld += b; else if (j == DI && !k.sload && (vkn_fmt_is_depth((VkFormat)k.fmt[j]) & 2)) ld += 1;
         }
         ST(model_load, ld * px); ST(model_store, sto * px); ST(model_full_load, ld * fpx); ST(model_full_store, sto * fpx);
@@ -630,6 +680,7 @@ void vkn_rp_rec_begin(vkn_rp_rec *r, VkCommandBuffer cb, uint32_t slot) {
     r->hold_fn = NULL; r->hold_u = NULL; r->pdraws = 0;   // [4.4] (the last recording's close ran any held one)
     r->nord = 0; r->pe_i = -1; r->narrowed = r->would_ok = 0; r->drawn_any = 0; r->last_why = VKN_RP_WHY_SET;   // [4.2] (the history stays)
     r->sa_on = 0; r->hint_on = 0;   // [4.1 29.11]
+    r->wmask = r->wnone = r->wforce = r->q_wmask = r->wpred = 0; r->cw_said = 0; r->wsplit_inst = 0;   // [5.3а]
     static _Atomic int caps; if (!atomic_exchange(&caps, 1)) vkn_rp_caps();
 }
 // [P3] the recording goes on in another buffer of the same ring slot (vkn_mtf_split): the pass ends here (its clears run in the old
@@ -695,6 +746,7 @@ void vkn_rp_clear_color(vkn_rp_rec *r, uint32_t idx, const VkClearColorValue *v,
     int full; const VkRect2D rect = clear_rect(r, &full);
     if (r->open) {
         if (!rect.extent.width || !rect.extent.height) return;
+        if (g_ws && ws_write(r, 1u << idx)) { ST(clears_lost, 1); return; }   // [5.3а] a write of a NONE attachment splits the pass first
         if (g_plan && touch(r, &rect)) { ST(clears_lost, 1); return; }   // [4.2] (a narrowed area grows first)
         const VkClearAttachment ca = {VK_IMAGE_ASPECT_COLOR_BIT, idx, {.color = *v}}; const VkClearRect cr = {rect, 0, 1};
         if (g_flush_hook) g_flush_hook(r->ctx);   // [3.8 26.11] (draws before the clear stay before it)
@@ -719,6 +771,7 @@ void vkn_rp_clear_ds(vkn_rp_rec *r, int depth_on, float depth, int stencil_on, u
         if (!rect.extent.width || !rect.extent.height) return;
         VkClearAttachment ca = {(depth_on ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (stencil_on ? VK_IMAGE_ASPECT_STENCIL_BIT : 0), 0, {.depthStencil = {depth, stencil & 0xff}}};
         const VkClearRect cr = {rect, 0, 1};
+        if (g_ws && ws_write(r, WS_DS)) { ST(clears_lost, 1); return; }   // [5.3а]
         if (g_plan && touch(r, &rect)) { ST(clears_lost, 1); return; }   // [4.2]
         if (g_flush_hook) g_flush_hook(r->ctx);   // [3.8 26.11]
         vkCmdClearAttachments(r->cb, 1, &ca, 1, &cr); ST(clears_att, 1); r->pw_dep = 1;   // [ghost2]
@@ -758,6 +811,37 @@ static int touch(vkn_rp_rec *r, const VkRect2D *rect) {
     rc_union(&r->drawn, &r->drawn_any, &c);
     return 0;
 }
+// [5.3а 30.11] DM_VK_NATIVE_ONCHIP stores: something of the open piece is about to write wm. =1: an attachment begun NONE among them -> the piece
+// ends (nothing wrote it: NONE kept memory as it was) and the instance reopens at once (LOAD everything, STORE what is written from now on);
+// =2: the prediction that would have split here is dropped (counted). Then wm counts as written. 0 = open, -1 = the reopen failed.
+static int ws_write(vkn_rp_rec *r, uint32_t wm) {
+    if (!wm || !r->open) { r->wmask |= wm; return 0; }
+    if (r->wpred & wm) { ST(ws_would_splits, 1); r->wpred &= ~wm; }
+    if (r->wnone & wm) {
+        ST(ws_splits, 1); r->wsplit_inst = 1;
+        r->wforce |= wm; r->wmask |= wm;
+        const uint32_t q = r->q_wmask; r->q_wmask = wm;
+        end_pass(r, VKN_RP_WHY_STORE);
+        const int bad = begin_pass(r, 0, 2); r->q_wmask = q;
+        if (bad) return -1;
+    }
+    r->wmask |= wm;
+    return 0;
+}
+// what the coming draw writes (bit i colour slot i, WS_DS): what it said (vkn_rp_draw_cw / vkn_rp_draw_ds), everything bound where it did not
+static uint32_t ws_draw_mask(const vkn_rp_rec *r, uint8_t ds_decl, int cw_said, uint32_t cw) {
+    uint32_t bound = 0;
+    for (uint32_t j = 0; j < r->n && j < VKN_RP_COLORS; j++) if (r->c[j].img) bound |= 1u << j;
+    uint32_t m = cw_said ? cw & bound : bound;
+    if (r->has_d && r->d.img && ds_decl != 1) m |= WS_DS;
+    return m;
+}
+void vkn_rp_draw_cw(vkn_rp_rec *r, uint32_t mask) {
+    if (!r) return;
+    r->cw_said = 1; r->cw_next = mask;
+    if (g_ws) ST(ws_cw_said, 1);
+}
+int vkn_rp_store_none_mask(const vkn_rp_rec *r) { return r && r->open ? (int)r->wnone : -1; }
 // [5.17 30.11] DM_VK_NATIVE_RODEPTH (vkn_rpass.h): 1 default, 2 count only, 0 off (the game side sets it at install)
 static int g_rodepth = 1;
 void vkn_rp_rodepth_set(int mode) { g_rodepth = mode < 0 || mode > 2 ? 1 : mode; }
@@ -790,8 +874,14 @@ int vkn_rp_inside_rect(vkn_rp_rec *r, vkn_rp_info *info, const VkRect2D *rect) {
     if (!r) return -1;
     const uint8_t decl = r->ds_next; r->ds_next = 0;   // [5.17] what this draw said (vkn_rp_draw_ds)
     if (!decl && g_rodepth) { ST(ro_undecl, 1); ro_writer(r, 0); }   // [5.17] one that did not say may write the depth sampled in this pass
-    if (!r->open) { r->q_rect = rect; const int bad = begin_pass(r, 0, 0); r->q_rect = NULL; if (bad) return -1; }
-    if (g_plan && touch(r, rect)) return -1;
+    const int cws = r->cw_said; r->cw_said = 0;   // [5.3а] what this draw writes (the store rule)
+    const uint32_t wm = g_ws ? ws_draw_mask(r, decl, cws, r->cw_next) : 0;
+    if (g_ws && !cws) ST(ws_cw_unsaid, 1);
+    if (g_ws && ws_write(r, wm)) return -1;   // [5.3а] (a split: before the draw, in the open piece)
+    r->q_wmask = wm;   // [5.3а] a begin / grow it opens knows this draw writes wm
+    if (!r->open) { r->q_rect = rect; const int bad = begin_pass(r, 0, 0); r->q_rect = NULL; if (bad) { r->q_wmask = 0; return -1; } }
+    if (g_plan && touch(r, rect)) { r->q_wmask = 0; return -1; }
+    r->q_wmask = 0; r->wmask |= wm;
     if (r->sa_on) { ST(sa_draws, 1); if (!rect) ST(sa_draw_norect, 1); }   // [4.1 29.11]
     vkn_mprof_draw(r->ctx);   // [2.8]
     ST(draws_inside, 1); r->pdraws++;   // [4.4]
@@ -821,7 +911,12 @@ void vkn_rp_fbdepth_set(int on) { g_fbdepth = on ? 1 : 0; }
 int vkn_rp_fbdepth(void) { return g_fbdepth; }
 void vkn_rp_fbbreak_set(int on) { g_fbbreak = on ? 1 : 0; }
 int vkn_rp_fbbreak(void) { return g_fbbreak; }
-void vkn_rp_note_depth_write(vkn_rp_rec *r) { if (r && r->open) r->pw_dep = 1; }
+void vkn_rp_note_depth_write(vkn_rp_rec *r) {
+    if (!r || !r->open) return;
+    r->pw_dep = 1;
+    if (r->wnone & WS_DS) ST(ws_late, 1);   // [5.3а] a write after the draw said "neither" (the draw path says both from one state word: never)
+    r->wmask |= WS_DS;
+}
 int vkn_rp_feedback(vkn_rp_rec *r, const vkn_img *im) {
     if (!r || !im || !r->cb) return 0;
     int t = 0, j = -1;

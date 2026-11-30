@@ -15,7 +15,7 @@ static float h16(float x) {
 // ------------------------------------------------------------------ the interpreter
 namespace interp {
 enum TK { T_VOID, T_BOOL, T_INT, T_FLOAT, T_VEC, T_MAT, T_ARR, T_STRUCT, T_PTR, T_IMG, T_SAMPLER, T_SIMG, T_FN, T_OTHER };
-struct Ty { TK k = T_OTHER; uint32_t width = 32, sign = 0, elem = 0, n = 1, size = 1, sc = 0; std::vector<uint32_t> mem, moff; int depth = 0; };
+struct Ty { TK k = T_OTHER; uint32_t width = 32, sign = 0, elem = 0, n = 1, size = 1, sc = 0; std::vector<uint32_t> mem, moff; int depth = 0; uint32_t dim = 0; };   // [5.3а] dim: an image's Dim
 struct V { uint32_t w[4] = {0, 0, 0, 0}; uint8_t n = 1; uint32_t var = 0, off = 0, pty = 0; };   // pointers: var, flat offset, pointee type
 struct Fn { size_t first = 0; std::vector<uint32_t> params; std::unordered_map<uint32_t, size_t> label; std::vector<uint32_t> vars; };
 struct Mod {
@@ -57,7 +57,7 @@ static bool load(Mod &m, const uint32_t *w, size_t n) {
         case 22: m.ty[x[1]].k = T_FLOAT; m.ty[x[1]].width = x[2]; break;
         case 23: { Ty &t = m.ty[x[1]]; t.k = T_VEC; t.elem = x[2]; t.n = x[3]; t.size = x[3]; break; }
         case 24: { Ty &t = m.ty[x[1]]; t.k = T_MAT; t.elem = x[2]; t.n = x[3]; t.size = x[3] * m.ty[x[2]].size; break; }
-        case 25: m.ty[x[1]].k = T_IMG; m.ty[x[1]].depth = (int)x[4]; break;
+        case 25: m.ty[x[1]].k = T_IMG; m.ty[x[1]].depth = (int)x[4]; m.ty[x[1]].dim = x[3]; break;
         case 26: m.ty[x[1]].k = T_SAMPLER; break;
         case 27: m.ty[x[1]].k = T_SIMG; m.ty[x[1]].elem = x[2]; break;
         case 28: { Ty &t = m.ty[x[1]]; t.k = T_ARR; t.elem = x[2]; t.n = m.cval[x[3]].w[0]; if (!t.n) t.n = 1; t.size = t.n * std::max(1u, m.ty[x[2]].size); break; }
@@ -83,6 +83,11 @@ static bool load(Mod &m, const uint32_t *w, size_t n) {
 }
 
 struct Inputs { int regime = 0; uint32_t seed = 1; };
+struct Run;
+// [5.3а 30.11] optional models (etr_vkn_onchip_spv_test.cpp; NULL = the generated values as before): an image read (sample / fetch / gather /
+// read of variable var, opcode op, coordinate co, component k) - return true with *out set to take it; a uniform / storage / push word
+static bool (*g_img_hook)(const Run &R, uint32_t var, uint32_t op, const struct V &co, uint32_t k, bool fl, uint32_t *out);
+static bool (*g_word_hook)(const Mod &m, uint32_t var, uint32_t off, uint32_t *out);
 inline uint32_t hsh(uint32_t a, uint32_t b, uint32_t c) {
     uint32_t h = 0x811c9dc5u; const uint32_t v[3] = {a, b, c};
     for (uint32_t x : v) for (int k = 0; k < 4; k++) { h ^= (x >> (8 * k)) & 0xff; h *= 0x01000193u; }
@@ -112,6 +117,7 @@ struct Run {
         float f = rnd_src(var, off, 1); uint32_t b; memcpy(&b, &f, 4); return b;
     }
     static float F(uint32_t b) { float f; memcpy(&f, &b, 4); return f; }
+    float frag(int a) const { return a == 0 ? 37.5f + 13 * (float)(inp.seed % 7) : a == 1 ? 21.5f + 5 * (float)(inp.seed % 11) : 0.25f + 0.5f * unit(hsh(inp.seed, 9, 9)); }   // [5.3а] gl_FragCoord (as read_word)
     static float ftz32(float f) { return std::fabs(f) < 1.17549435e-38f ? std::copysign(0.0f, f) : f; }   // Turnip: shaderDenormFlushToZeroFloat32
     static uint32_t U(float f) { uint32_t b; memcpy(&b, &f, 4); return b; }
     uint32_t read_word(uint32_t var, uint32_t off) {
@@ -129,6 +135,7 @@ struct Run {
             }
             return U(rnd_src(var, off, 2));
         }
+        { uint32_t hv; if (g_word_hook && g_word_hook(m, var, off, &hv)) return hv; }   // [5.3а]
         return rnd_word(var, off);   // uniform / storage / push constant
     }
     void write_word(uint32_t var, uint32_t off, uint32_t v) {
@@ -212,7 +219,9 @@ V Run::exec(uint32_t fn_id, const std::vector<V> &args) {
             const uint32_t img = G(x[3]).w[0]; const V &co = G(x[4]); uint32_t hc = 0;
             for (uint32_t k = 0; k < co.n; k++) { tr(0x1000u ^ co.w[k]); hc = hc * 31 + (co.w[k] >> 10); }
             for (uint32_t k = 5; k < c; k++) if (m.def[x[k]] >= 0 || m.isconst[x[k]]) { const V &q = G(x[k]); for (uint32_t z = 0; z < q.n; z++) tr(0x1100u ^ q.w[z]); }
-            for (uint32_t k = 0; k < r.n; k++) { if (isf(rt)) r.w[k] = U(rnd_src(img, hc + 977 * k, 0)); else r.w[k] = hsh(img, hc, k) & 255; }
+            bool took = g_img_hook != nullptr;   // [5.3а] the test's model of the texels
+            for (uint32_t k = 0; k < r.n && took; k++) took = g_img_hook(*this, img, o, co, k, isf(rt), &r.w[k]);
+            if (!took) for (uint32_t k = 0; k < r.n; k++) { if (isf(rt)) r.w[k] = U(rnd_src(img, hc + 977 * k, 0)); else r.w[k] = hsh(img, hc, k) & 255; }
             val[rid] = r; break;
         }
         case 89: case 90: case 93: case 94: case 97: {   // dref

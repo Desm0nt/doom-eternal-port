@@ -132,7 +132,7 @@ void vkn_mprof_pass_mb(const vkn_mprof_pass *p, double *load_mb, double *store_m
         if (dep && f == VK_FORMAT_UNDEFINED) break;
         if (!dep && (f == VK_FORMAT_UNDEFINED || !p->img[i])) continue;
         const double mb = px * vkn_mprof_fmt_bytes(f);
-        st += mb;
+        if (!(p->nostore_mask >> bit & 1)) st += mb;   // [5.3а] STORE_OP_NONE: not written back
         if (p->load_mask >> bit & 1) ld += mb;
         else if (dep && (p->load_mask >> 9 & 1) && !(p->clear_mask >> 8 & 1)) ld += px;   // the stencil plane alone (1 byte)
     }

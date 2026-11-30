@@ -495,6 +495,7 @@ extern "C" { int dm_vk_host_qreset=0; }   // [ETERNAL nrec6] S6d: hostQueryReset
 extern "C" { int dm_vk_nested=0; }   // [ETERNAL nrec6] S6: VK_EXT_nested_command_buffer enabled (only with DM_GFX_NREC>0 at boot): render passes take inline commands and nrec's secondaries together   // [ETERNAL nrec] S1: VK_EXT_extended_dynamic_state 1/2/3 + VK_EXT_vertex_input_dynamic_state enabled (only with DM_GFX_PIPE_SHADERS>0; the engine's namespace dynall)
 extern "C" { int dm_vk_pool_export=0; }   // [ETERNAL route B, pool fix 2] DM_VK_NATIVE_POOL_EXPORT (default 1 with route B pools; 0 = the old memory): VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf for route B's exportable pool memory
 extern "C" { int dm_vk_dmabuf=0; }   // [ETERNAL zcfix] VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf enabled (only when DM_GFX_ZC_EXPORT=1; the engine's zc::xport)
+extern "C" { int dm_vk_store_none=0; }   // [ETERNAL route B 5.3а 30.11] a STORE_OP_NONE extension enabled (only at DM_VK_NATIVE=1, DM_VK_NATIVE_ONCHIP != 0): 1 KHR / 2 EXT load_store_op_none, 3 QCOM render_pass_store_ops (read by host/hle_etr_vkn_pass.c)
 extern "C" { int dm_vk_sync2=0; }   // [ETERNAL route B 2.5] VK_KHR_synchronization2 enabled (only at DM_VK_NATIVE=1; read by host/hle_etr_vkn_rec_ops.c: barriers through vkCmdPipelineBarrier2)
 namespace rcas {
 const uint32_t code[]={
@@ -975,6 +976,14 @@ extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t byte
             if(ext && !listed)dext.push_back(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
             on.synchronization2=VK_TRUE;on.pNext=draw.pNext;draw.pNext=&on;dm_vk_sync2=1;}
         __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","VK_KHR_synchronization2 (route B barriers): listed=%d core1.3=%d feature=%u -> %s",int(ext),int(core13),unsigned(have.synchronization2),dm_vk_sync2?"enabled":"off (Vulkan 1.0 barriers)");}}
+    // [ETERNAL route B 5.3а 30.11] VK_ATTACHMENT_STORE_OP_NONE for the attachments a pass never writes (dm/gfx/vkn/vkn_rpass.h DM_VK_NATIVE_ONCHIP): any of
+    // VK_KHR / VK_EXT_load_store_op_none, VK_QCOM_render_pass_store_ops (no feature struct; the instance is 1.2, so the 1.3 core op does not count), only at
+    // DM_VK_NATIVE=1; DM_VK_NATIVE_ONCHIP=0 leaves the device as before; none listed: every attachment is stored
+    {const char *nv=getenv("DM_VK_NATIVE"),*oc=getenv("DM_VK_NATIVE_ONCHIP");if(nv && nv[0]=='1' && !nv[1] && !(oc && oc[0]=='0' && !oc[1])){
+        static const char *const names[3]={"VK_KHR_load_store_op_none","VK_EXT_load_store_op_none","VK_QCOM_render_pass_store_ops"};int kind=0;
+        for(int i=0;i<3 && !kind;i++)for(auto &x:available)if(!strcmp(x.extensionName,names[i])){kind=i+1;break;}
+        if(kind){bool listed=false;for(auto *n:dext)if(!strcmp(n,names[kind-1]))listed=true;if(!listed)dext.push_back(names[kind-1]);dm_vk_store_none=kind;}
+        __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","STORE_OP_NONE (route B 5.3а, DM_VK_NATIVE_ONCHIP): %s",kind?names[kind-1]:"none listed (every attachment stored)");}}
     // [ETERNAL route B 2.6] VK_EXT_conditional_rendering for our own driver's visibility (host/hle_etr_vkn_vis.c schemes "а" / "в": the engine's
     // SetRenderEnableConditional), only at DM_VK_NATIVE=1 and when the driver has it (stock Adreno 6xx / older Mali / PowerVR may not: then
     // scheme "б"); DM_VK_NATIVE_VIS=0 leaves the device as before

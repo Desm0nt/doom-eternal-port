@@ -61,10 +61,11 @@ void vkn_mprof_rec_begin_(uint32_t ctx, uint32_t slot, VkCommandBuffer cb, uint6
 // After vkn_rp_rec_close (no pass open), before vkEndCommandBuffer.
 void vkn_mprof_rec_close_(uint32_t ctx, VkCommandBuffer cb);
 // Right before vkCmdBeginRenderPass of a pass of ctx: its attachments (NULL img = unbound; [VKN_MP_COLORS] = depth), formats, size,
-// samples, which load (loadOp LOAD) and which clear (loadOp CLEAR); every attachment is stored (vkn_rpass: STORE always).
+// samples, which load (loadOp LOAD) and which clear (loadOp CLEAR); every attachment is stored but those of nostore_mask ([5.3а] STORE_OP_NONE).
 typedef struct vkn_mprof_pass {
     uint32_t ncolor, w, h, samples, load_mask, clear_mask;   // masks: bit i = colour i, bit 8 = depth, bit 9 = stencil
     uint32_t aw, ah;   // [4.1 29.11] the render area's size (0 = the whole target): a tile GPU loads / stores only it (vkn_mprof_pass_mb)
+    uint32_t nostore_mask;   // [5.3а 30.11] attachments begun VK_ATTACHMENT_STORE_OP_NONE (bit i colour i, bit 8 depth / stencil): not written back
     VkFormat color[VKN_MP_COLORS], depth;
     vkn_img *img[VKN_MP_COLORS + 1];
 } vkn_mprof_pass;

@@ -819,7 +819,7 @@ static int gbuild(gprog *g) {
             if (k && o) { free(words[st]); words[st] = o; nw[st] = k; g->applied |= a; if (!t_regen) atomic_fetch_add_explicit(&c_spv_rw, 1, RLX); }
         }
         pc16_stage(g, st, &words[st], &nw[st]);   // [3.7] block 8 -> push constants (after the chain: its final form)
-        if (st == 4 && (etr_vkn_fsout_on() || etr_vkn_gbuf_on())) g->fs_outs = etr_vkn_fsout_mask(words[4], nw[4]);   // [5.3 30.11] DM_VK_NATIVE_FSOUT; [5.3b] DM_VK_NATIVE_GBUF
+        if (st == 4 && (etr_vkn_fsout_on() || etr_vkn_gbuf_on() || vkn_rp_wstore())) g->fs_outs = etr_vkn_fsout_mask(words[4], nw[4]);   // [5.3 30.11] DM_VK_NATIVE_FSOUT; [5.3b] DM_VK_NATIVE_GBUF; [5.3а] DM_VK_NATIVE_ONCHIP
         g->mod[st] = vkn_module_create(words[st], nw[st]); g->spv_words += (uint32_t)nw[st];   // [3.3]
         if (!g->mod[st]) { rc = gfail(g, GW_MODULE); break; }
     }
@@ -2819,7 +2819,11 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     // read of the depth ends the pass first; a pass whose draws all said "neither" keeps in-place depth reads without an end)
     // (RODEPTH on: a stencil test writes only when an op is not KEEP - NVN op 1, vkn_pso_vk_stencil_op - exact; =0: any stencil test, as before)
     int dsw; { uint64_t sw; memcpy(&sw, ctx + 0x128, 8); vkn_pso_nvn sn; vkn_pso_decode(sw, &sn);
-               dsw = (sn.depth_test && sn.depth_write) || (sn.stencil_test && (!vkn_rp_rodepth() || sn.sfail != 1 || sn.szfail != 1 || sn.szpass != 1)); }
+               dsw = (sn.depth_test && sn.depth_write) || (sn.stencil_test && (!vkn_rp_rodepth() || sn.sfail != 1 || sn.szfail != 1 || sn.szpass != 1));
+               // [5.3а 30.11] DM_VK_NATIVE_ONCHIP: the colour slots it writes (the store rule, vkn_rpass.h): none with every channel masked (the
+               // pipeline's colour mask is built from this word: vkn_pso); else the fragment module's output locations (a slot without an output is
+               // not written); 0 from the scan (none found / not scanned) and no fragment stage (Vulkan leaves such colour writes undefined) = every slot
+               if (vkn_rp_wstore()) vkn_rp_draw_cw(etr_vkn_rec_rp(r), !(sn.write[0] | sn.write[1] | sn.write[2] | sn.write[3]) ? 0u : g->mod[4] && g->fs_outs ? g->fs_outs : 0xffu); }
     vkn_rp_draw_ds(etr_vkn_rec_rp(r), dsw);
     const int no_pass = etr_vkn_rec_inside_pass_rect(r, dr);
     c->opening = NULL;

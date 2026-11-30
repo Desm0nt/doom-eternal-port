@@ -89,7 +89,9 @@ static void test_pure(void) {
         CHECK_EQ(vkn_policy_rb_def(VKN_RB_DRAWFAST, c), 1); CHECK_EQ(vkn_policy_rb_def(VKN_RB_GPU_FLOOR, c), -1); CHECK_EQ(vkn_policy_rb_def(VKN_RB_SHCACHE, c), 1);   // [4.6]
         CHECK_EQ(vkn_policy_rb_def(VKN_RB_SHADOWAREA, c), 1);   // [4.1 29.11]
         CHECK_EQ(vkn_policy_rb_def(VKN_RB_VSLITE, c), 1);       // [5.4b 30.11] exact on every class
+        CHECK_EQ(vkn_policy_rb_def(VKN_RB_ONCHIP, c), 1);       // [5.3а 30.11] exact on every class (needs the device's STORE_OP_NONE)
     }
+    CHECK_EQ(vkn_policy_rb_same(VKN_RB_ONCHIP), 1);
     CHECK_EQ(vkn_policy_rb_same(VKN_RB_VIS), 0); CHECK_EQ(vkn_policy_rb_same(VKN_RB_VIS_CPUQ), 0); CHECK_EQ(vkn_policy_rb_same(VKN_RB_PLAN), 1);
     // the models: what each class lacks
     CHECK_EQ(vkn_policy_model_hides(VKN_CLS_TURNIP), 0); CHECK_EQ(vkn_policy_model_hides(VKN_CLS_QCOM), 0); CHECK_EQ(vkn_policy_model_hides(VKN_CLS_UNKNOWN), 0);

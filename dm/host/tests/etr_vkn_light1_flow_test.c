@@ -20,6 +20,9 @@
 //             it wrote), two passes, the fog NOT held as a light, the reason named ("the light's pass ended before the fog draw (by a read
 //             of the depth it wrote 2)");
 //   flow3     =3: one pass, the light's variant with the complement of the fog's stencil test.
+//   flow1oc   [5.3а] =1 with DM_VK_NATIVE_ONCHIP=1 on a device with STORE_OP_NONE, 5 frames: from the 3rd (two instances known) the light's pass
+//             begins with its depth / stencil STORE_OP_NONE (the light and the fog say they write neither: the draw path's words), its two
+//             colour targets stored; no split; the mock's validator (a NONE attachment written in its pass is an error) stays clean.
 // Build + run: dm/host/tests/etr_vkn_test.sh (ETR_ONLY=etr_vkn_light1_flow_test for this one).
 #define main etr_vkn_draw_test_main
 #pragma GCC diagnostic push
@@ -29,6 +32,7 @@
 #undef main
 #include "../hle_etr_vkn_light1.h"
 #include "../../gfx/vkn/vkn_rpass.h"
+int dm_vk_store_none = 2;   // [5.3а] the front end's flag: VK_EXT_load_store_op_none enabled (hle_etr_vkn_pass.c reads it at the install)
 
 static uint8_t g_ctrl_l[0x880], g_ctrl_f[0x880];
 static uint8_t g_prog_l[0x2c10] __attribute__((aligned(16))), g_prog_f[0x2c10] __attribute__((aligned(16)));
@@ -130,6 +134,19 @@ static void flow3(void) {
     CHECK_EQ(g_np, 1); CHECK_EQ(g_nd, 2);
     CHECK_EQ(etr_vkn_light1_stat("join"), 2); CHECK_EQ(etr_vkn_light1_stat("skip"), 2);
 }
+static void flow1oc(void) {   // [5.3а 30.11]
+    setenv("DM_VK_NATIVE_ONCHIP", "1", 1);
+    g_wl = W_LIGHT; vkn_rp_stats s0; vkn_rp_stats_get(&s0);
+    flow_run("1", 5, 0);
+    vkn_rp_stats s1; vkn_rp_stats_get(&s1);
+    CHECK_EQ(vkn_rp_wstore_acts(), 1);
+    CHECK_EQ(g_np, 1); CHECK_EQ(g_nd, 2); CHECK_EQ(etr_vkn_light1_stat("join"), 5);
+    CHECK_EQ(s1.ws_none_ds - s0.ws_none_ds, 3); CHECK_EQ(s1.ws_none_col - s0.ws_none_col, 0); CHECK_EQ(s1.ws_splits - s0.ws_splits, 0); CHECK_EQ(s1.ws_late - s0.ws_late, 0);
+    CHECK(s1.ws_saved_bytes - s0.ws_saved_bytes > 0); CHECK(s1.ws_cw_said - s0.ws_cw_said >= 10); CHECK_EQ(s1.ws_cw_unsaid - s0.ws_cw_unsaid, 0);
+    fprintf(stderr, "ONCHIP: NONE depth %llu colour %llu, saved %llu B, splits %llu, colour said %llu\n", (unsigned long long)(s1.ws_none_ds - s0.ws_none_ds),
+            (unsigned long long)(s1.ws_none_col - s0.ws_none_col), (unsigned long long)(s1.ws_saved_bytes - s0.ws_saved_bytes), (unsigned long long)(s1.ws_splits - s0.ws_splits),
+            (unsigned long long)(s1.ws_cw_said - s0.ws_cw_said));
+}
 static char g_out[1 << 21];
 static void one(void (*fn)(void), const char *name) {
     char *out = g_out;
@@ -138,6 +155,7 @@ static void one(void (*fn)(void), const char *name) {
     CHECK_EQ(count(out, "VALIDATION"), count(out, "is sampled while it is an attachment of the render pass (feedback loop)"));
     const char *c = strstr(out, "L1 journal"); if (c) printf("%-8s %.*s\n", name, (int)strcspn(c, "\n"), c);
     c = strstr(out, "[vkn] light1 [4.4] (DM"); if (c) printf("%-8s %.*s\n", name, (int)strcspn(c, "\n"), c);
+    c = strstr(out, "ONCHIP: "); if (c) printf("%-8s %.*s\n", name, (int)strcspn(c, "\n"), c);
 }
 int main(void) {   // (no presents in these frames: the census divides by 1, its "a frame" figures are the counts of the 2 frames)
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -151,6 +169,7 @@ int main(void) {   // (no presents in these frames: the census divides by 1, its
     one(flow1wr, "flow1wr"); HAS("not merged: the light's pass ended before the fog draw 2 (key "); HAS("(by a read of the depth it wrote 2)");
     CHECK(!strstr(out, "work recorded outside the pass"));
     one(flow3, "flow3"); HAS("the light skipping the fog's pixels 2.00");
+    one(flow1oc, "flow1oc"); HAS("ONE PASS with the fog application 5.00 a frame");
     if (g_fails) { printf("etr_vkn_light1_flow_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
     printf("etr_vkn_light1_flow_test: %d checks passed\n", g_checks);
     return 0;
