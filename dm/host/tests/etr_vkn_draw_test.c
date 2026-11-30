@@ -292,6 +292,14 @@ static const uint8_t *desc_bytes(uint64_t set, uint32_t binding, uint32_t dyn) {
     mk_obj *b = mk_obj_of(MK_H(w->buf)); if (!b || !b->cpu) return NULL;
     return (const uint8_t *)b->cpu + w->off + dyn;
 }
+// [5.12 30.11] the indices the k-th indexed draw of cb since g_since reads (its last index bind's offset + firstIndex x 2; 16-bit binds only)
+static const uint16_t *idx16_of_draw(VkCommandBuffer cb, int k) {
+    mk_ev d, ib; if (!nth_op(cb, MK_E_DRAW_IDX, k, &d)) return NULL;
+    int have = 0; for (int j = 0; nth_op(cb, MK_E_BIND_IB, j, &ib) && ib.seq < d.seq; j++) have = j + 1;
+    if (!have || !nth_op(cb, MK_E_BIND_IB, have - 1, &ib) || ib.u[0] != VK_INDEX_TYPE_UINT16) return NULL;
+    mk_obj *b = mk_obj_of(ib.a[0]);
+    return b && b->cpu ? (const uint16_t *)(const void *)((const uint8_t *)b->cpu + ib.off[0] + 2ull * d.u[2]) : NULL;
+}
 static int count(const char *s, const char *what) { int c = 0; for (const char *p = s; (p = strstr(p, what)); p += strlen(what)) c++; return c; }
 
 // ================================================================ scenarios
@@ -389,8 +397,7 @@ static void run_draw(void) {
     CHECK_EQ(count_ops(cb, MK_E_BIND_PIPE), 3);   // A (one key for its four draws), C, A again
     { mk_ev p; CHECK(nth_op(cb, MK_E_BIND_PIPE, 1, &p)); mk_obj *o = mk_obj_of(p.a[0]); mk_obj *l = o ? mk_obj_of(MK_H(o->gp.layout)) : NULL;
       CHECK(o && l && l->nset == 3); }   // the 3D pool program: the heap sets + its own (the 3D array aliases set 0)
-    { mk_ev ib; CHECK(nth_op(cb, MK_E_BIND_IB, 1, &ib) && ib.u[0] == VK_INDEX_TYPE_UINT16);   // the byte draw: a 16-bit copy in the ring
-      mk_obj *b = mk_obj_of(ib.a[0]); const uint16_t *x = b && b->cpu ? (const uint16_t *)((const uint8_t *)b->cpu + ib.off[0]) : NULL;
+    { const uint16_t *x = idx16_of_draw(cb, count_ops(cb, MK_E_DRAW_IDX) - 1);   // the byte draw (the last): a 16-bit copy in the ring ([5.12] offset + firstIndex)
       CHECK(x && x[0] == 0 && x[1] == 0 && x[2] == 1 && x[3] == 0 && x[4] == 2 && x[5] == 0); }   // (the bytes of the uint16 list 0, 1, 2 ...)
     int heaps = 0; { mk_ev h; for (int k = 0; sets_at(cb, 0, &h, k); k++) if (h.u[2] == 2 && h.n == 0) heaps++; } CHECK_EQ(heaps, 1);   // the heaps once
     mk_ev s0, s1, s2;
@@ -408,9 +415,12 @@ static void run_draw(void) {
       CHECK(t && im && t->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && t->smp != VK_NULL_HANDLE); }   // texture id 3 from the uniform word
     CHECK_EQ(count_ops(cb, MK_E_BIND_VB), etr_vkn_vb1_mode() == 1 ? 3 : 2);   // stream 0 + the zero binding 15, once; [1.4] VB1=1: stream 0 at its base, then the
                                                                               // indirect draw at its exact offset (its command has its own vertexOffset) - the draws after it keep that
-    CHECK_EQ(count_ops(cb, MK_E_BIND_IB), 2);
-    CHECK(nth_op(cb, MK_E_BIND_IB, 0, &e) && e.u[0] == VK_INDEX_TYPE_UINT16 && e.off[0] == g_pool->buf_off + 0x3000);
-    CHECK(nth_op(cb, MK_E_DRAW_IDX, 0, &e) && e.u[0] == 6);
+    // [5.12 30.11] IB1=1: the direct draws bind the buffer from 0 (firstIndex = the offset / 2), the indirect one at its offset, the 3D-pool
+    // draw from 0 again, the byte copy in the ring: 4 binds; IB1=0: the buffer at 0x3000 once, the ring copy
+    const int ib1 = etr_vkn_draw_ib1() == 1;
+    CHECK_EQ(count_ops(cb, MK_E_BIND_IB), ib1 ? 4 : 2);
+    CHECK(nth_op(cb, MK_E_BIND_IB, 0, &e) && e.u[0] == VK_INDEX_TYPE_UINT16 && e.off[0] == (ib1 ? 0 : g_pool->buf_off + 0x3000));
+    CHECK(nth_op(cb, MK_E_DRAW_IDX, 0, &e) && e.u[0] == 6 && e.u[2] == (ib1 ? (uint32_t)((g_pool->buf_off + 0x3000) / 2) : 0u));
     CHECK(nth_op(cb, MK_E_SCISSOR, 0, &e) && e.rect.offset.x == 8 && e.rect.offset.y == 4 && e.rect.extent.width == 56 && e.rect.extent.height == 28);
     CHECK(nth_op(cb, MK_E_VIEWPORT, 0, &e) && e.vp.width == 64);
     { const vkn_dev *dv = vkn_device(); const float want = dv && dv->feat.depthBiasClamp ? 0.5f : 0.0f;   // (clamp only where the device has depthBiasClamp)
@@ -693,7 +703,7 @@ static void run_v(void) {
       CHECK(!sets_at(g_cb5, 3, &w, 1)); }   // only the flagged draw
     // the byte strip: 0xff -> 0xffff (restart), the pipeline with restart
     { mk_ev ib; const int n = count_ops(g_cb7, MK_E_BIND_IB); CHECK(n >= 2 && nth_op(g_cb7, MK_E_BIND_IB, n - 1, &ib) && ib.u[0] == VK_INDEX_TYPE_UINT16);
-      mk_obj *b = mk_obj_of(ib.a[0]); const uint16_t *x = b && b->cpu ? (const uint16_t *)((const uint8_t *)b->cpu + ib.off[0]) : NULL;
+      const uint16_t *x = idx16_of_draw(g_cb7, count_ops(g_cb7, MK_E_DRAW_IDX) - 1);   // ([5.12] offset + firstIndex)
       CHECK(x && x[0] == 0 && x[1] == 1 && x[2] == 0xffff && x[3] == 2 && x[5] == 4);
       mk_ev p; const int np = count_ops(g_cb7, MK_E_BIND_PIPE); CHECK(np >= 2 && nth_op(g_cb7, MK_E_BIND_PIPE, np - 1, &p));
       mk_obj *o = mk_obj_of(p.a[0]); CHECK(o && o->gp.restart && o->gp.topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP); }
@@ -758,7 +768,7 @@ static void run_fold(void) {
                 CHECK_EQ(w[3], 3); CHECK_EQ(w[0], 1);
                 for (uint32_t s = 0; s < 3; s++) {
                     const uint32_t *e = w + VKN_VIS_C_HDR + 4ull * s, *rc = w + VKN_VIS_C_HDR + 4ull * cap + 5ull * s;
-                    CHECK_EQ(e[0], s + 1); CHECK_EQ(e[1], 0); CHECK_EQ(rc[0], 6); CHECK_EQ(rc[1], 1); CHECK_EQ(rc[2], 0); CHECK_EQ(rc[3], 0x2000 / 16); CHECK_EQ(rc[4], 0);   // ([1.4] vertexOffset of the stream bound at its buffer's base: the mesh at +0x2000, stride 16)
+                    CHECK_EQ(e[0], s + 1); CHECK_EQ(e[1], 0); CHECK_EQ(rc[0], 6); CHECK_EQ(rc[1], 1); CHECK_EQ(rc[2], etr_vkn_draw_ib1() == 1 ? (uint32_t)((g_pool->buf_off + 0x3000) / 2) : 0u); CHECK_EQ(rc[3], 0x2000 / 16); CHECK_EQ(rc[4], 0);   // ([1.4] vertexOffset of the stream bound at its buffer's base: the mesh at +0x2000, stride 16)
                 }
             }
         }
@@ -1299,8 +1309,8 @@ static void run_sort(void) {
         int diff = 0; for (int i = 0; i < 64 * 32; i++) diff += base[i] != sorted[i];
         CHECK_EQ(diff, 0);   // THE CHECK: bit for bit the base depth
         if (extras) { CHECK(pb1 < pb0); CHECK_EQ(etr_vkn_sort_stat("lists"), 3); }   // (cut by the ALWAYS draw and by the clear)
-        else { CHECK_EQ(pb1, 2); CHECK(pb0 >= 15); CHECK_EQ(etr_vkn_sort_stat("lists"), 1); CHECK_EQ(ib1, 1); CHECK(ib0 >= 15); }
-        CHECK(ib1 < ib0);
+        else { CHECK_EQ(pb1, 2); CHECK(pb0 >= 15); CHECK_EQ(etr_vkn_sort_stat("lists"), 1); CHECK_EQ(ib1, 1); CHECK(ib0 >= (etr_vkn_draw_ib1() == 1 ? 1 : 15)); }
+        if (etr_vkn_draw_ib1() == 1) CHECK(ib1 <= ib0); else CHECK(ib1 < ib0);   // ([5.12] IB1=1: the base binds once a buffer too)
         CHECK_EQ(etr_vkn_sort_stat("taken"), 16); CHECK_EQ(etr_vkn_sort_stat("check_bad"), 0); CHECK(etr_vkn_sort_stat("moved") > 0);
         CHECK_EQ(etr_vkn_sort_stat("firstidx"), 16);
         { mk_ev e; int fi = 0; for (int k = 0; nth_op(g_cb5, MK_E_DRAW_IDX, k, &e); k++) fi += e.u[2] != 0; CHECK(fi > 0); }   // (firstIndex carries the offsets)

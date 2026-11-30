@@ -13,6 +13,10 @@ uint64_t etr_vkn_parrec_range(uint8_t *job, uint8_t *arg, const uint8_t *list, u
 void etr_vkn_parrec_test_set(void (*pre)(void *, void *), void (*op)(void *, void *), uint8_t *base, int mode, int k, int min);   // host tests
 void etr_vkn_parrec_test_stop(void);
 void etr_vkn_parrec_stats(uint64_t out[4]);   // splits pre-pass / shading, chunks, recordings lost
+// [5.18 30.11] DM_VK_NATIVE_PARREC_BAL (1 default: chunk boundaries by the measured cost; 0 equal counts): the switch after the install (host tests;
+// the shares are learnt again) and the boundaries of pass w's last split (b[0..K], returns K; 0 = none yet)
+void etr_vkn_parrec_test_bal(int bal);
+int etr_vkn_parrec_bounds(int w, int32_t *b, int cap);
 #ifdef __cplusplus
 }
 #endif

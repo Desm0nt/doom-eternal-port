@@ -141,6 +141,10 @@ static void cpu_frame_start(void) {   // MAIN's begin
     atomic_store_explicit(&g_cpu_last, win - ww, RLX); atomic_fetch_add_explicit(&g_cpu_n, 1, memory_order_release);
     atomic_fetch_add_explicit(&c_cpu_win, win, RLX); atomic_fetch_add_explicit(&c_cpu_waits, ww, RLX); atomic_fetch_add_explicit(&c_cpu_frames, 1, RLX);
 }
+// [5.11 30.11] the frame being recorded: MAIN's begin (ns, CLOCK_MONOTONIC; 0 = no frame yet) and its number (hle_etr_vkn_parrec.c's
+// phase timeline "parrec/10s phases": when the chunk phases run, from the frame start)
+uint64_t etr_vkn_frame_cpu_t0(uint64_t *ep);
+uint64_t etr_vkn_frame_cpu_t0(uint64_t *ep) { if (ep) *ep = atomic_load_explicit(&g_cpu_ep, RLX); return atomic_load_explicit(&g_cpu_t0, RLX); }
 uint64_t etr_vkn_frame_cpu_last(double *ms) {   // hle_etr_vkn_rec.h
     const uint64_t n = atomic_load_explicit(&g_cpu_n, memory_order_acquire);
     *ms = n ? (double)atomic_load_explicit(&g_cpu_last, RLX) / 1e6 : -1.0;

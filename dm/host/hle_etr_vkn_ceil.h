@@ -13,6 +13,13 @@
 //   0x80   OPAQUE (7)                  fragment stage = a constant writer (own FS only)         the material's pixel shader text
 //   0x100  the full-screen light       fragment stage = a constant writer                       the light shader text
 //          (fs key DM_VK_NATIVE_CEIL_LIGHT, default 4d47d50a08522a1c, any context)
+//   0x200  [5.11] both passes          the program's set is not bound again when only its       GPU + CPU cost of re-binding the set for the
+//          (5 / 7 and the chunks)      dynamic offsets changed (the same set and layout: the     offsets (the ceiling of step 5.15); the blocks
+//                                      draw reads the previous draw's blocks - wrong picture)    read are wrong: geometry / materials jump
+//   0x400  [5.11] the passes whose     a draw recorded with instanceCount 0 binds nothing (no    the pure cost of the empty command (run Д6:
+//          zero bit (0x04 / 0x40) is   pipeline / dynamic state / heaps / sets / push / streams  0x444) against 0.85 / 0.50 us of the
+//          on                          / index buffer) once one draw of the same VkRenderPass    empty draw with its state today
+//                                      in this recording bound them; alone (no zero bit): nothing
 // [5.1b 30.11] "DEPTH_OCCLUSION (5)" / "OPAQUE (7)" = the pass: the engine context AND PARREC's chunk recorders of it (13..16 / 17..20,
 // hle_etr_vkn_ctx.h) - on the phone the lists are recorded on the chunks (5.1 changed only the 1-3 % of the draws left on 5 / 7).
 // "instanceCount 0": every draw of the pass is recorded as vkCmdDrawIndexedIndirect of a record of the context's ring {indexCount (the
@@ -35,11 +42,13 @@ enum {
     ETR_CEIL_PRE_CULL = 0x01, ETR_CEIL_PRE_SC1 = 0x02, ETR_CEIL_PRE_ZERO = 0x04,
     ETR_CEIL_OPQ_CULL = 0x10, ETR_CEIL_OPQ_SC1 = 0x20, ETR_CEIL_OPQ_ZERO = 0x40, ETR_CEIL_OPQ_FS = 0x80,
     ETR_CEIL_LIGHT_FS = 0x100,
-    ETR_CEIL_ALL = 0x1f7
+    ETR_CEIL_KEEPSET = 0x200, ETR_CEIL_BARE = 0x400,   // [5.11 30.11]
+    ETR_CEIL_ALL = 0x7f7
 };
 enum { ETR_CEIL_CTX_PRE = 5, ETR_CEIL_CTX_OPQ = 7 };
 // counters (etr_vkn_ceil_note / _stat)
-enum { ETR_CEIL_N_CULL, ETR_CEIL_N_SC1, ETR_CEIL_N_ZERO, ETR_CEIL_N_ZERO_NOROOM, ETR_CEIL_N_FS, ETR_CEIL_N_FS_NONE, ETR_CEIL_N_RUN, ETR_CEIL_N };
+enum { ETR_CEIL_N_CULL, ETR_CEIL_N_SC1, ETR_CEIL_N_ZERO, ETR_CEIL_N_ZERO_NOROOM, ETR_CEIL_N_FS, ETR_CEIL_N_FS_NONE, ETR_CEIL_N_RUN,
+       ETR_CEIL_N_KEEPSET, ETR_CEIL_N_BARE, ETR_CEIL_N };   // [5.11] set binds left out (0x200); draws recorded with no bind at all (0x400)
 
 // Reads DM_VK_NATIVE_CEIL / DM_VK_NATIVE_CEIL_LIGHT once (hle_etr_vkn_draw.c's install; later calls do nothing) and logs the line.
 void etr_vkn_ceil_install(void);
@@ -49,6 +58,10 @@ uint8_t etr_vkn_ceil_key(int ctx, uint64_t fs_key, int has_fs);
 // The scissor of a draw of context ctx as it is recorded: 1 = *r became 1x1 at its origin (an empty one stays empty).
 int etr_vkn_ceil_scissor(int ctx, VkRect2D *r);
 int etr_vkn_ceil_zero(int ctx);   // 1 = the draws of ctx are recorded with instanceCount 0
+// [5.11 30.11] 1 = a draw of ctx keeps the program set bound before it when only the dynamic offsets differ (0x200, both passes)
+int etr_vkn_ceil_keepset(int ctx);
+// [5.11 30.11] 1 = the zero draws of ctx bind nothing once the pass bound them (0x400 with the pass's zero bit)
+int etr_vkn_ceil_bare(int ctx);
 // [5.1b 30.11] the pass of a recorder index: 0 = the pre-pass (DEPTH_OCCLUSION 5 and PARREC's pre-pass chunks 13..16), 1 = OPAQUE (7 and the
 // shading chunks 17..20), -1 = another context. Every answer above goes by it.
 int etr_vkn_ceil_pass(int ctx);

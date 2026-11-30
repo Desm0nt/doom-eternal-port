@@ -35,10 +35,12 @@ void etr_vkn_ceil_install(void) {
     const char *l = getenv("DM_VK_NATIVE_CEIL_LIGHT");
     if (l && *l) g_light = strtoull(l, NULL, 16);
     if (!g_mask) return;
-    LOG(RED "[vkn] ceil [5.1]: DM_VK_NATIVE_CEIL=%#x - DIAGNOSTICS, the picture is broken on purpose: pre-pass%s%s%s; OPAQUE%s%s%s%s; light fs %016llx%s",
+    LOG(RED "[vkn] ceil [5.1]: DM_VK_NATIVE_CEIL=%#x - DIAGNOSTICS, the picture is broken on purpose: pre-pass%s%s%s; OPAQUE%s%s%s%s; light fs %016llx%s; both passes%s%s",
         g_mask, g_mask & ETR_CEIL_PRE_CULL ? " cull both" : "", g_mask & ETR_CEIL_PRE_SC1 ? " scissor 1x1" : "", g_mask & ETR_CEIL_PRE_ZERO ? " instanceCount 0" : "",
         g_mask & ETR_CEIL_OPQ_CULL ? " cull both" : "", g_mask & ETR_CEIL_OPQ_SC1 ? " scissor 1x1" : "", g_mask & ETR_CEIL_OPQ_ZERO ? " instanceCount 0" : "",
-        g_mask & ETR_CEIL_OPQ_FS ? " fragment = constant" : "", (unsigned long long)g_light, g_mask & ETR_CEIL_LIGHT_FS ? " = constant" : " as is");
+        g_mask & ETR_CEIL_OPQ_FS ? " fragment = constant" : "", (unsigned long long)g_light, g_mask & ETR_CEIL_LIGHT_FS ? " = constant" : " as is",
+        g_mask & ETR_CEIL_KEEPSET ? " [5.11] the program set kept when only its offsets change" : "",
+        g_mask & ETR_CEIL_BARE ? ((g_mask & (ETR_CEIL_PRE_ZERO | ETR_CEIL_OPQ_ZERO)) ? " [5.11] zero draws bind nothing" : " [5.11] 0x400 without a zero bit (0x04 / 0x40): nothing") : "");
 }
 uint32_t etr_vkn_ceil_mask(void) { return g_mask; }
 void etr_vkn_ceil_test_set(uint32_t mask, uint64_t light_key) { g_inst = 1; g_mask = mask & ETR_CEIL_ALL; g_light = light_key; }
@@ -86,6 +88,8 @@ int etr_vkn_ceil_scissor(int ctx, VkRect2D *r) {
     return 1;
 }
 int etr_vkn_ceil_zero(int ctx) { return g_mask && (bits_of(ctx) & 4); }
+int etr_vkn_ceil_keepset(int ctx) { return (g_mask & ETR_CEIL_KEEPSET) && etr_vkn_ceil_pass(ctx) >= 0; }   // [5.11 30.11]
+int etr_vkn_ceil_bare(int ctx) { return (g_mask & ETR_CEIL_BARE) && (bits_of(ctx) & 4); }
 const uint32_t *etr_vkn_ceil_fs_words(uint32_t nrt, size_t *n) {
     if (nrt > 8) nrt = 8;
     if (n) *n = k_ceil_fs_n[nrt];
@@ -124,8 +128,8 @@ void etr_vkn_ceil_census(void) {
     uint64_t l[2]; for (int k = 0; k < 2; k++) { const uint64_t t = atomic_load_explicit(&g_light_n[k], RLX); l[k] = t - pl[k]; pl[k] = t; }
     if (g_mask & ETR_CEIL_LIGHT_FS) o += snprintf(cv + o, sizeof cv - (size_t)o, "; light-key draws %llu, stubbed %llu", (unsigned long long)l[0], (unsigned long long)l[1]);
     LOG("%s[vkn] ceil [5.1] (DM_VK_NATIVE_CEIL=%#x, since start): draws with cull both %llu, scissors made 1x1 %llu, draws with instanceCount 0 %llu (no ring room %llu), "
-        "draws with the constant fragment %llu (module not made %llu), merged runs left as they are %llu; coverage [5.1b] (last %llu frames): %s",
+        "draws with the constant fragment %llu (module not made %llu), merged runs left as they are %llu; [5.11] set binds left out %llu, draws with no bind %llu; coverage [5.1b] (last %llu frames): %s",
         v[ETR_CEIL_N_ZERO_NOROOM] || v[ETR_CEIL_N_FS_NONE] || short_ ? RED : "", g_mask, (unsigned long long)v[ETR_CEIL_N_CULL], (unsigned long long)v[ETR_CEIL_N_SC1],
         (unsigned long long)v[ETR_CEIL_N_ZERO], (unsigned long long)v[ETR_CEIL_N_ZERO_NOROOM], (unsigned long long)v[ETR_CEIL_N_FS], (unsigned long long)v[ETR_CEIL_N_FS_NONE],
-        (unsigned long long)v[ETR_CEIL_N_RUN], (unsigned long long)df, cv);
+        (unsigned long long)v[ETR_CEIL_N_RUN], (unsigned long long)v[ETR_CEIL_N_KEEPSET], (unsigned long long)v[ETR_CEIL_N_BARE], (unsigned long long)df, cv);
 }

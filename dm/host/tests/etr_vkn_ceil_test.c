@@ -25,7 +25,7 @@
 #include "../hle_etr_vkn_ctx.h"
 #include "../../gfx/vkn/vkn_pso.h"
 
-typedef struct { int draws, ind, zero, zero_count_ok, sc1, sc_other, binds, cull_both, stub, fs_binds; } pass_scan;
+typedef struct { int draws, ind, zero, zero_count_ok, sc1, sc_other, binds, cull_both, stub, fs_binds, sets, after; } pass_scan;   // [5.11] sets: graphics set binds; after: binds after the first draw
 // what cb recorded since g_since (the events copied under the journal's lock, the objects looked up after it)
 static void scan(VkCommandBuffer cb, VkShaderModule stub, uint32_t direct_count, pass_scan *o) {
     memset(o, 0, sizeof *o);
@@ -33,9 +33,16 @@ static void scan(VkCommandBuffer cb, VkShaderModule stub, uint32_t direct_count,
     pthread_mutex_lock(&mk_mu);
     for (uint64_t s = g_since; s < mk_seq && n < MAXE; s++) { const mk_ev *e = mk_ev_at(s); if (e && e->cb == cb) ev[n++] = *e; }
     pthread_mutex_unlock(&mk_mu);
+    int drawn = 0;
     for (int k = 0; k < n; k++) {
         const mk_ev *e = &ev[k];
+        // [5.11 30.11] what a draw binds (graphics): pipeline, sets, streams, index buffer, push constants - after the cb's first draw
+        const int gb = (e->op == MK_E_BIND_PIPE || e->op == MK_E_BIND_SETS) ? e->u[0] == (uint32_t)VK_PIPELINE_BIND_POINT_GRAPHICS
+                     : e->op == MK_E_BIND_VB || e->op == MK_E_BIND_IB ? 1 : e->op == MK_E_PUSH ? !(e->u[6] & VK_SHADER_STAGE_COMPUTE_BIT) : 0;
+        if (gb && drawn) o->after++;
+        if (e->op == MK_E_BIND_SETS && e->u[0] == (uint32_t)VK_PIPELINE_BIND_POINT_GRAPHICS) o->sets++;
         if (e->op == MK_E_DRAW_IDX) {
+            drawn = 1;
             o->draws++;
             if (e->u[5] == 20) {   // (the test's vkCmdDrawIndexedIndirect: buffer a[3], offset off[0], stride u[5])
                 o->ind++;
@@ -62,9 +69,9 @@ static void one(uint32_t mask, int light) {
     const VkShaderModule stub = (mask & (ETR_CEIL_OPQ_FS | ETR_CEIL_LIGHT_FS)) ? etr_vkn_ceil_fs(1) : VK_NULL_HANDLE;   // (one colour target in OPAQUE)
     const VkShaderModule stub0 = (mask & (ETR_CEIL_OPQ_FS | ETR_CEIL_LIGHT_FS)) ? etr_vkn_ceil_fs(0) : VK_NULL_HANDLE;  // (depth only in the pre-pass)
     pass_scan p5, p7; scan(g_cb5, stub0, 6, &p5); scan(g_cb7, stub, 6, &p7);
-    fprintf(stderr, "CEIL %#x pre: draws %d ind %d zero %d sc1 %d sc %d binds %d cull %d stub %d/%d; opaque: draws %d ind %d zero %d sc1 %d sc %d binds %d cull %d stub %d/%d; sorted %llu\n",
-            mask, p5.draws, p5.ind, p5.zero, p5.sc1, p5.sc_other, p5.binds, p5.cull_both, p5.stub, p5.fs_binds, p7.draws, p7.ind, p7.zero, p7.sc1, p7.sc_other, p7.binds,
-            p7.cull_both, p7.stub, p7.fs_binds, (unsigned long long)etr_vkn_sort_stat("taken"));
+    fprintf(stderr, "CEIL %#x pre: draws %d ind %d zero %d sc1 %d sc %d binds %d cull %d stub %d/%d sets %d after %d; opaque: draws %d ind %d zero %d sc1 %d sc %d binds %d cull %d stub %d/%d sets %d after %d; sorted %llu\n",
+            mask, p5.draws, p5.ind, p5.zero, p5.sc1, p5.sc_other, p5.binds, p5.cull_both, p5.stub, p5.fs_binds, p5.sets, p5.after, p7.draws, p7.ind, p7.zero, p7.sc1, p7.sc_other, p7.binds,
+            p7.cull_both, p7.stub, p7.fs_binds, p7.sets, p7.after, (unsigned long long)etr_vkn_sort_stat("taken"));
     CHECK_EQ(p5.draws, 3); CHECK_EQ(p7.draws, 71);   // (every draw recorded, whatever the mask)
     // the pre-pass
     if (mask & ETR_CEIL_PRE_CULL) { CHECK(p5.binds > 0); CHECK_EQ(p5.cull_both, p5.binds); } else CHECK_EQ(p5.cull_both, 0);
@@ -82,6 +89,14 @@ static void one(uint32_t mask, int light) {
     if (!mask) { CHECK_EQ(p5.ind + p7.ind, 0); CHECK_EQ(etr_vkn_ceil_stat(ETR_CEIL_N_ZERO), 0); CHECK_EQ(etr_vkn_ceil_stat(ETR_CEIL_N_CULL), 0); CHECK_EQ(etr_vkn_ceil_stat(ETR_CEIL_N_SC1), 0); }
     if (mask & (ETR_CEIL_PRE_ZERO | ETR_CEIL_OPQ_ZERO)) CHECK_EQ(etr_vkn_ceil_stat(ETR_CEIL_N_ZERO), (mask & ETR_CEIL_PRE_ZERO ? 3 : 0) + (mask & ETR_CEIL_OPQ_ZERO ? 71 : 0));
     CHECK_EQ(etr_vkn_ceil_stat(ETR_CEIL_N_ZERO_NOROOM), 0); CHECK_EQ(etr_vkn_ceil_stat(ETR_CEIL_N_FS_NONE), 0);
+    // [5.11 30.11] 0x200: OPAQUE's 70 draws move their 16-byte block (a new dynamic offset each): the set is bound again at every one at mask 0,
+    // kept at 0x200; 0x400 with a zero bit: after the pass's first draw nothing is bound
+    if (!mask) { CHECK(p7.sets > 50); CHECK(p7.after > 50); }
+    if (mask & ETR_CEIL_KEEPSET) { CHECK(p7.sets < 10); CHECK(etr_vkn_ceil_stat(ETR_CEIL_N_KEEPSET) > 50); } else CHECK_EQ(etr_vkn_ceil_stat(ETR_CEIL_N_KEEPSET), 0);
+    if ((mask & ETR_CEIL_BARE) && (mask & ETR_CEIL_PRE_ZERO)) CHECK_EQ(p5.after, 0);
+    if ((mask & ETR_CEIL_BARE) && (mask & ETR_CEIL_OPQ_ZERO)) { CHECK_EQ(p7.after, 0); CHECK(etr_vkn_ceil_stat(ETR_CEIL_N_BARE) >= 70); }
+    if (!(mask & ETR_CEIL_BARE)) CHECK_EQ(etr_vkn_ceil_stat(ETR_CEIL_N_BARE), 0);
+    if ((mask & ETR_CEIL_BARE) && !(mask & ETR_CEIL_OPQ_ZERO)) CHECK(p7.after > 50);   // (0x400 acts on zero draws only)
     g_since = mk_seq; frame_v(1);   // a second frame (the other ring slot): the pipelines found again, the same rules
     { pass_scan q5, q7; scan(g_cb5, stub0, 6, &q5); scan(g_cb7, stub, 6, &q7); CHECK_EQ(q5.draws, 3); CHECK_EQ(q7.draws, 71);
       if (mask & ETR_CEIL_OPQ_ZERO) { CHECK_EQ(q7.zero, 71); }
@@ -101,6 +116,9 @@ static void c_opq_zero(void) { one(ETR_CEIL_OPQ_ZERO, 0); }
 static void c_opq_fs(void) { one(ETR_CEIL_OPQ_FS, 0); }
 static void c_light(void) { one(ETR_CEIL_LIGHT_FS, 1); }
 static void c_all(void) { one(0x77, 0); }
+static void c_keep(void) { one(ETR_CEIL_KEEPSET, 0); }   // [5.11 30.11]
+static void c_bare(void) { one(0x444, 0); }
+static void c_bare_alone(void) { one(ETR_CEIL_BARE, 0); }
 // the sort's replay (hle_etr_vkn_draw.c etr_vkn_draw_emit): 16 depth-tested pre-pass draws held and replayed sorted (frame_sort of the draw
 // test) with the three pre-pass bits - every replayed draw indirect with instanceCount 0, every scissor 1x1, every pipeline cull both
 static void c_sort(void) {
@@ -309,6 +327,7 @@ static void c_paths_opq_fs(void) { one_paths(ETR_CEIL_OPQ_FS); }
 static void c_paths_41(void) { one_paths(0x41); }
 static void c_paths_all(void) { one_paths(0xf7); }
 static void c_paths_all_dd0(void) { setenv("DM_VK_NATIVE_DIRECTDRAW", "0", 1); one_paths(0xf7); }
+static void c_paths_511(void) { one_paths(0x644); }   // [5.11 30.11] the set kept + bare zero draws on every path (chunks on worker threads)
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     mk_dyn_check = 1;
@@ -320,7 +339,9 @@ int main(void) {
         {c_pre_zero, "c_pre_zero", "DM_VK_NATIVE_CEIL=0x4 - DIAGNOSTICS"}, {c_opq_cull, "c_opq_cull", "OPAQUE cull both"},
         {c_opq_sc1, "c_opq_sc1", "OPAQUE scissor 1x1"}, {c_opq_zero, "c_opq_zero", "draws with instanceCount 0 142 (no ring room 0)"},
         {c_opq_fs, "c_opq_fs", "fragment = constant"}, {c_light, "c_light", "draws with the constant fragment"}, {c_all, "c_all", "DM_VK_NATIVE_CEIL=0x77"},
-        {c_sort, "c_sort", "CEIL sort: draws 16"}};
+        {c_sort, "c_sort", "CEIL sort: draws 16"},
+        {c_keep, "c_keep", "the program set kept when only its offsets change"}, {c_bare, "c_bare", "zero draws bind nothing"},   // [5.11 30.11]
+        {c_bare_alone, "c_bare_alone", "0x400 without a zero bit"}};
     for (unsigned i = 0; i < sizeof k / sizeof *k; i++) {
         CHECK(run(k[i].fn, k[i].name, out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
         HAS(k[i].line);
@@ -331,7 +352,7 @@ int main(void) {
         {c_paths_0, "c_paths_0", "PATHS 0 twins"}, {c_paths_pre_cull, "c_paths_pre_cull", "coverage [5.1b]"}, {c_paths_pre_sc1, "c_paths_pre_sc1", "coverage [5.1b]"},
         {c_paths_pre_zero, "c_paths_pre_zero", "coverage [5.1b]"}, {c_paths_opq_cull, "c_paths_opq_cull", "coverage [5.1b]"}, {c_paths_opq_sc1, "c_paths_opq_sc1", "coverage [5.1b]"},
         {c_paths_opq_zero, "c_paths_opq_zero", "coverage [5.1b]"}, {c_paths_opq_fs, "c_paths_opq_fs", "coverage [5.1b]"}, {c_paths_41, "c_paths_41", "coverage [5.1b]"},
-        {c_paths_all, "c_paths_all", "coverage [5.1b]"}, {c_paths_all_dd0, "c_paths_all_dd0", "coverage [5.1b]"}};
+        {c_paths_all, "c_paths_all", "coverage [5.1b]"}, {c_paths_all_dd0, "c_paths_all_dd0", "coverage [5.1b]"}, {c_paths_511, "c_paths_511", "coverage [5.1b]"}};
     for (unsigned i = 0; i < sizeof pk / sizeof *pk; i++) {
         CHECK(run(pk[i].fn, pk[i].name, out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
         HAS(pk[i].line);

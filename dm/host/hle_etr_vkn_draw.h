@@ -24,6 +24,7 @@ enum {
 };
 int etr_vkn_draw_cost(void);
 int etr_vkn_drawfast(void);   // [3.14 26.11] DM_VK_NATIVE_DRAWFAST as installed: 1 the set by content + lookup caches (default), 0 as before, 2 verify
+int etr_vkn_draw_ib1(void);   // [5.12 30.11] DM_VK_NATIVE_IB1 as installed: 1 direct draws bind the index buffer from its start + firstIndex (default), 0 as before, 2 verify
 
 // [2.1 27.11] hle_etr_vkn_wrap.c (the C twins of the engine's draw wrappers): ONE call for the draw's NVN sequence - UpdateUniformBuffer
 // (has_ubo), BindVertexBuffers(cb, 0, nvb, vb) (has_vb) and DrawElements / DrawElementsIndirect (ind) - with one recorder lookup; the

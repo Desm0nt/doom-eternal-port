@@ -21,6 +21,14 @@
 // mode (byte [[arg+8]+8] != 0), PROF on, a second split of the same recording, a chunk that could not begin.
 // =2: the check on the phone: split on odd frames only, the even ones serial (A/B in one run: timeline / draw lines of both kinds of frame);
 // the exact check is the host test (etr_vkn_parrec_test.c: the mock's journal of the split frame = the serial one).
+// [5.18 30.11] DM_VK_NATIVE_PARREC_BAL=1 (default): the chunk boundaries by the measured cost, not by an equal count of surfaces. Chunk k always
+// runs on the same thread (0 = the engine's, k >= 1 = our worker k) over the same part of the list, so its time per surface (EMA) covers both
+// the content of its part and the speed of its thread (a little core); the next split gives each chunk the share that makes all of them end
+// together (wake-up delay + surfaces x its time per surface), half way from the old share (no swings), at least a quarter of an equal one.
+// Exact: only where the list is cut moves (the chunks stay in list order, part A / chunks / tail as before). =0: equal counts (as P3).
+// [5.11 30.11] the phase timeline (always on, a few clock reads a split; "[vkn] parrec/10s phases"): when each chunk phase starts and ends,
+// ms from the frame start (MAIN's begin), which engine thread runs it, each chunk's wake-up / run time / surfaces, and per frame whether the
+// pre-pass and the shading phases overlap (run Д7: why the two phases go one after the other).
 #ifdef DM_GAME_ETERNAL
 #include "hle.h"
 #include <errno.h>
@@ -29,6 +37,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <unistd.h>
 #include "../gfx/vkn/vkn.h"
 #include "../gfx/vkn/vkn_mtf.h"
@@ -79,6 +88,7 @@ typedef struct pr_chunk {
     // the worker
     pthread_t th; pthread_mutex_t mu; pthread_cond_t cv; int go, done, stop, started; int which;
     uint64_t ns;                    // its time in the engine function
+    uint64_t t_beg, t_end;          // [5.11] when it ran (CLOCK_MONOTONIC ns)
 } pr_chunk;
 static pr_chunk g_ch[ETR_PR_SPLITS][ETR_PR_KMAX];
 static const uint8_t *_Atomic g_engine[ETR_CTX_REC];   // the shadow a chunk recorder works on (while its chunk records)
@@ -117,7 +127,99 @@ static uint64_t orig_range(int32_t n, int32_t i) {
 static void run_chunk(pr_chunk *c) {
     const uint64_t t0 = vkn_now_ns();
     g_fn[c->which](&c->job, c->arg);
-    c->ns = vkn_now_ns() - t0;
+    const uint64_t t1 = vkn_now_ns();
+    c->ns = t1 - t0; c->t_beg = t0; c->t_end = t1;
+}
+
+// ---- [5.18 30.11] the chunk boundaries by cost (DM_VK_NATIVE_PARREC_BAL; the header). Only the split holding g_busy[w] touches pass w's state.
+static int g_bal = 1;
+static double g_frac[ETR_PR_SPLITS][ETR_PR_KMAX];                                      // the share of the list of chunk k (sums to 1)
+static double g_rate[ETR_PR_SPLITS][ETR_PR_KMAX], g_wake[ETR_PR_SPLITS][ETR_PR_KMAX];  // ns a surface; ns from the go to its start (EMA; 0 = none yet)
+static int g_bal_k[ETR_PR_SPLITS];                                                      // the K the shares are for (another K: equal again)
+// b[0..K]: chunk k = [b[k], b[k+1]); equal counts until the shares of this K are known
+static void bal_bounds(int w, int32_t n, int K, int32_t *b) {
+    b[0] = 0; b[K] = n;
+    if (!g_bal || g_bal_k[w] != K) { for (int k = 1; k < K; k++) b[k] = (int32_t)((int64_t)n * k / K); return; }
+    double acc = 0;
+    for (int k = 1; k < K; k++) {
+        acc += g_frac[w][k - 1];
+        int32_t v = (int32_t)(acc * (double)n + 0.5);
+        if (v < b[k - 1]) v = b[k - 1];
+        if (v > n) v = n;
+        b[k] = v;
+    }
+}
+// the split's measurements -> the next split's shares (t_go: when the workers were told to start)
+static void bal_learn(int w, int K, int32_t n, uint64_t t_go) {
+    if (!g_bal || n <= 0) return;
+    if (g_bal_k[w] != K) { for (int k = 0; k < ETR_PR_KMAX; k++) { g_frac[w][k] = k < K ? 1.0 / K : 0; g_rate[w][k] = g_wake[w][k] = 0; } g_bal_k[w] = K; }
+    for (int k = 0; k < K; k++) {
+        const pr_chunk *c = &g_ch[w][k];
+        const int32_t cnt = c->end - c->start;
+        if (cnt < 8) continue;   // (too few surfaces to say anything: the old estimate stays)
+        double r = (double)c->ns / cnt; const double wk = c->t_beg > t_go ? (double)(c->t_beg - t_go) : 0;
+        const double r0 = g_rate[w][k];
+        if (r0 > 0) { if (r > 2 * r0) r = 2 * r0; if (r < r0 / 2) r = r0 / 2; r = 0.75 * r0 + 0.25 * r; }   // (one slow frame - a pipeline built - moves it a little)
+        g_rate[w][k] = r;
+        g_wake[w][k] = g_wake[w][k] > 0 ? 0.75 * g_wake[w][k] + 0.25 * wk : wk;
+    }
+    double inv = 0, wr = 0;
+    for (int k = 0; k < K; k++) { if (!(g_rate[w][k] > 0)) return; inv += 1.0 / g_rate[w][k]; wr += g_wake[w][k] / g_rate[w][k]; }
+    const double T = ((double)n + wr) / inv, lo = 0.25 / K;   // all chunks end at T: n_k = (T - wake_k) / rate_k, sum n_k = n
+    double f[ETR_PR_KMAX], s = 0;
+    for (int k = 0; k < K; k++) { double v = (T - g_wake[w][k]) / g_rate[w][k] / (double)n; if (v < lo) v = lo; f[k] = v; s += v; }
+    double s2 = 0;
+    for (int k = 0; k < K; k++) { g_frac[w][k] = 0.5 * g_frac[w][k] + 0.5 * f[k] / s; s2 += g_frac[w][k]; }
+    for (int k = 0; k < K; k++) g_frac[w][k] /= s2;
+}
+
+// ---- [5.11 30.11] the phase timeline (the header): one record a split, folded into the 10 s window under g_ph_mu
+uint64_t etr_vkn_frame_cpu_t0(uint64_t *ep) __attribute__((weak));   // hle_etr_vkn_frame.c: MAIN's begin of the frame being recorded
+enum { PH_TH = 8 };
+static __thread int t_eth = -1;
+static _Atomic int g_neth;
+static pthread_mutex_t g_ph_mu = PTHREAD_MUTEX_INITIALIZER;
+static char g_ethn[PH_TH][16];   // (under g_ph_mu)
+static int eth_idx(void) {   // a small number of the engine thread that runs a phase (its name kept)
+    if (t_eth >= 0) return t_eth;
+    int i = atomic_fetch_add(&g_neth, 1);
+    if (i >= PH_TH) i = PH_TH - 1;
+    else { char nm[16] = {0}; prctl(PR_GET_NAME, nm, 0, 0, 0); pthread_mutex_lock(&g_ph_mu); memcpy(g_ethn[i], nm, sizeof nm); g_ethn[i][15] = 0; pthread_mutex_unlock(&g_ph_mu); }
+    t_eth = i; return i;
+}
+typedef struct { int valid, eth, K; uint64_t t_in, t_go, t_out, f0, ep_in, ep_out; uint64_t beg[ETR_PR_KMAX], end[ETR_PR_KMAX]; int32_t b[ETR_PR_KMAX + 1]; } ph_rec;
+static ph_rec g_ph_last[ETR_PR_SPLITS]; static int g_ph_paired[ETR_PR_SPLITS];
+typedef struct { double s, mx; uint64_t n; } ph_acc;
+static void pa(ph_acc *a, double v) { a->s += v; if (!a->n || v > a->mx) a->mx = v; a->n++; }
+static double pav(const ph_acc *a) { return a->n ? a->s / (double)a->n : 0.0; }
+typedef struct { uint64_t n, straddle, noframe, eth[PH_TH]; ph_acc in, out, wall, spread, wake[ETR_PR_KMAX], dur[ETR_PR_KMAX], surf[ETR_PR_KMAX]; int K; } ph_win;
+static struct { ph_win w[ETR_PR_SPLITS]; uint64_t pairs, op_first, same_th; ph_acc ov, gap; } PH;
+static void ph_note(int w, const ph_rec *r) {
+    pthread_mutex_lock(&g_ph_mu);
+    ph_win *q = &PH.w[w];
+    q->n++; q->eth[r->eth]++; q->K = r->K;
+    if (r->ep_out != r->ep_in) q->straddle++;
+    if (r->f0 && r->f0 <= r->t_in) { pa(&q->in, (double)(r->t_in - r->f0) / 1e6); pa(&q->out, (double)(r->t_out - r->f0) / 1e6); } else q->noframe++;
+    pa(&q->wall, (double)(r->t_out - r->t_in) / 1e6);
+    double mx = 0, sum = 0;
+    for (int k = 0; k < r->K; k++) {
+        pa(&q->wake[k], r->beg[k] > r->t_go ? (double)(r->beg[k] - r->t_go) / 1e6 : 0.0); pa(&q->dur[k], (double)(r->end[k] - r->beg[k]) / 1e6); pa(&q->surf[k], (double)(r->b[k + 1] - r->b[k]));
+        const double fin = r->end[k] > r->t_go ? (double)(r->end[k] - r->t_go) / 1e6 : 0.0; if (fin > mx) mx = fin; sum += fin;
+    }
+    if (r->K) pa(&q->spread, mx - sum / r->K);   // the last chunk's end against the chunks' mean end (ms after the go): what uneven chunks cost
+    // the pair: this split and the other pass's last one not paired yet, within 100 ms of each other (one frame's two phases)
+    g_ph_last[w] = *r; g_ph_paired[w] = 0;
+    const ph_rec *o = &g_ph_last[1 - w];
+    if (o->valid && !g_ph_paired[1 - w] && (o->t_in > r->t_in ? o->t_in - r->t_in : r->t_in - o->t_in) < 100000000ull) {
+        const ph_rec *pre = w ? o : r, *op = w ? r : o, *first = pre->t_in <= op->t_in ? pre : op, *second = first == pre ? op : pre;
+        const uint64_t lo = pre->t_in > op->t_in ? pre->t_in : op->t_in, hi = pre->t_out < op->t_out ? pre->t_out : op->t_out;
+        PH.pairs++; if (op->t_in < pre->t_in) PH.op_first++;
+        if (pre->eth == op->eth) PH.same_th++;
+        pa(&PH.ov, hi > lo ? (double)(hi - lo) / 1e6 : 0.0);
+        pa(&PH.gap, ((double)second->t_in - (double)first->t_out) / 1e6);
+        g_ph_paired[0] = g_ph_paired[1] = 1;
+    }
+    pthread_mutex_unlock(&g_ph_mu);
 }
 void *etr_vkn_direct_hook(void *hook) __attribute__((weak));               // [1.1b 27.11] hle_etr_vkn_direct.c
 int etr_vkn_direct_host_attr(pthread_attr_t *a) __attribute__((weak));
@@ -161,7 +263,10 @@ static int split(int w, uint8_t *job, uint8_t *arg, const uint8_t *list, int32_t
     int z = 0;
     if (!atomic_compare_exchange_strong(&g_busy[w], &z, 1)) return note_not(w, R_BUSY, n, i, out);
     const uint64_t t0 = vkn_now_ns();
+    ph_rec ph; memset(&ph, 0, sizeof ph);   // [5.11] the phase timeline
+    ph.t_in = t0; ph.eth = eth_idx(); ph.f0 = etr_vkn_frame_cpu_t0 ? etr_vkn_frame_cpu_t0(&ph.ep_in) : 0;
     const int K = g_k;
+    int32_t bnd[ETR_PR_KMAX + 1]; bal_bounds(w, n, K, bnd);   // [5.18] the boundaries (equal counts at BAL=0)
     uint32_t ins[ETR_PR_KMAX]; int nb = 0;
     const VkCommandBuffer pcb = etr_vkn_rec_cb(p);
     for (int k = 0; k < K; k++) {
@@ -174,7 +279,7 @@ static int split(int w, uint8_t *job, uint8_t *arg, const uint8_t *list, int32_t
         memset(&c->job, 0, sizeof c->job);
         c->job.blk_ptr = (uint64_t)(uintptr_t)c->job.blk; c->job.cnt_ptr = (uint64_t)(uintptr_t)c->job.cnt;
         c->job.cnt[0] = 1; c->job.cnt[1] = 2; c->job.i = 1; c->job.limit = 2;   // chunk 1 of 2: no setup / tail, the next fetch ends the loop
-        c->start = (int32_t)((int64_t)n * k / K); c->end = (int32_t)((int64_t)n * (k + 1) / K);
+        c->start = bnd[k]; c->end = bnd[k + 1];
         atomic_store_explicit(&g_engine[c->idx], c->shadow, memory_order_release);
         c->rec = etr_vkn_rec_chunk_begin(p, c->idx);
         if (!c->rec) break;
@@ -188,6 +293,7 @@ static int split(int w, uint8_t *job, uint8_t *arg, const uint8_t *list, int32_t
         (void)pcb;
         return note_not(w, R_BEGIN, n, i, out);
     }
+    const uint64_t t_go = vkn_now_ns();
     for (int k = 1; k < K; k++) {
         pr_chunk *c = &g_ch[w][k];
         pthread_mutex_lock(&c->mu); c->done = 0; c->go = 1; pthread_cond_signal(&c->cv); pthread_mutex_unlock(&c->mu);
@@ -208,8 +314,16 @@ static int split(int w, uint8_t *job, uint8_t *arg, const uint8_t *list, int32_t
         // any pass, before anything reads the records (OPAQUE, a later context of the same submission)
         if (cull) etr_vkn_ncull_chunks_flush(pi, ins, (uint32_t)K, cb);
         g_last_serial[w] = rid;
+        const uint64_t t1 = vkn_now_ns();
         atomic_fetch_add_explicit(&c_splits[w], 1, RLX); atomic_fetch_add_explicit(&c_chunks[w], (uint64_t)K, RLX); atomic_fetch_add_explicit(&c_surf[w], (uint64_t)n, RLX);
-        atomic_fetch_add_explicit(&c_wall_ns[w], vkn_now_ns() - t0, RLX); atomic_fetch_add_explicit(&c_sum_ns[w], sum, RLX);
+        atomic_fetch_add_explicit(&c_wall_ns[w], t1 - t0, RLX); atomic_fetch_add_explicit(&c_sum_ns[w], sum, RLX);
+        // [5.11] the phase record; [5.18] the next split's boundaries from this one's times
+        ph.valid = 1; ph.K = K; ph.t_go = t_go; ph.t_out = t1;
+        if (etr_vkn_frame_cpu_t0) (void)etr_vkn_frame_cpu_t0(&ph.ep_out); else ph.ep_out = ph.ep_in;
+        for (int k = 0; k < K; k++) { ph.beg[k] = g_ch[w][k].t_beg; ph.end[k] = g_ch[w][k].t_end; }
+        memcpy(ph.b, bnd, sizeof(int32_t) * (size_t)(K + 1));
+        ph_note(w, &ph);
+        bal_learn(w, K, n, t_go);
     } else {
         atomic_fetch_add_explicit(rc == -2 ? &c_lost : &c_not[w][R_SPLIT], 1, RLX);
         if (rc == -2) LOG(RED "[vkn] parrec: the split of %s lost the recording (the chunks were recorded, the context's work this frame is gone)", k_game[pi]);
@@ -244,6 +358,16 @@ void etr_vkn_parrec_test_set(void (*pre)(void *, void *), void (*op)(void *, voi
     }
     g_on = 1;
 }
+void etr_vkn_parrec_test_bal(int bal) { g_bal = bal; for (int w = 0; w < ETR_PR_SPLITS; w++) g_bal_k[w] = 0; }   // [5.18] (the shares learnt again)
+// [5.18] the boundaries of pass w's last split (b[0..K]); its K, 0 = none yet
+int etr_vkn_parrec_bounds(int w, int32_t *b, int cap) {
+    if (w < 0 || w >= ETR_PR_SPLITS) return 0;
+    pthread_mutex_lock(&g_ph_mu);
+    const int K = g_ph_last[w].valid ? g_ph_last[w].K : 0;
+    for (int k = 0; k <= K && k < cap; k++) b[k] = g_ph_last[w].b[k];
+    pthread_mutex_unlock(&g_ph_mu);
+    return K;
+}
 void etr_vkn_parrec_test_stop(void) {
     for (int w = 0; w < ETR_PR_SPLITS; w++) for (int j = 0; j < ETR_PR_KMAX; j++) {
         pr_chunk *c = &g_ch[w][j]; if (!c->started) continue;
@@ -268,6 +392,7 @@ int etr_vkn_parrec_install(uint8_t *base, uint64_t size) {
     g_k = env_int("DM_VK_NATIVE_PARREC_K", 3); if (g_k < 2) g_k = 2; if (g_k > ETR_PR_KMAX) g_k = ETR_PR_KMAX;
     g_min = env_int("DM_VK_NATIVE_PARREC_MIN", 256);
     g_which = env_int("DM_VK_NATIVE_PARREC_WHICH", 3) & 3;
+    g_bal = env_int("DM_VK_NATIVE_PARREC_BAL", 1) != 0;   // [5.18 30.11]
     if (g_mode < 0 || g_mode > 2) { LOG(RED "[vkn] DM_VK_NATIVE_PARREC=%d: not 0 / 1 / 2: 1", g_mode); g_mode = 1; }
     if (g_mode && vkn_mprof_level && vkn_mprof_level() > 0) { LOG("[vkn] parrec: off while the profiler runs (DM_VK_NATIVE_PROF > 0: its tables know the 13 contexts only)"); g_mode = 0; }
     if (!g_mode || !g_which) { LOG("[vkn] parrec (P3): DM_VK_NATIVE_PARREC=0: the pre-pass and the shading record on one thread each, as the game"); return 0; }
@@ -309,8 +434,9 @@ int etr_vkn_parrec_install(uint8_t *base, uint64_t size) {
     g_on = 1;
     if (((g_which & 1) && patch(S_PRE, sp, N_PRE)) || ((g_which & 2) && patch(S_OP, so, N_OP))) { g_on = 0; return -1; }
     LOG("[vkn] parrec (P3): DM_VK_NATIVE_PARREC=%d%s, %d chunks (DM_VK_NATIVE_PARREC_K), lists from %d surfaces (_MIN), %s%s: the range code of "
-        "RB_Draw_3313f20 / RB_DrawModelSurfaces calls ours; chunks on shadow contexts, the recording split in order (part A, chunks, tail)",
-        g_mode, g_mode == 2 ? " (check: odd frames split, even ones serial)" : "", g_k, g_min, g_which & 1 ? "pre-pass" : "", g_which == 3 ? " + shading" : g_which & 2 ? "shading" : "");
+        "RB_Draw_3313f20 / RB_DrawModelSurfaces calls ours; chunks on shadow contexts, the recording split in order (part A, chunks, tail); [5.18] DM_VK_NATIVE_PARREC_BAL=%d (%s)",
+        g_mode, g_mode == 2 ? " (check: odd frames split, even ones serial)" : "", g_k, g_min, g_which & 1 ? "pre-pass" : "", g_which == 3 ? " + shading" : g_which & 2 ? "shading" : "",
+        g_bal, g_bal ? "chunk boundaries by the measured time a surface of each chunk's thread" : "equal counts of surfaces");
     return 0;
 }
 void etr_vkn_parrec_census(void) {
@@ -331,5 +457,24 @@ void etr_vkn_parrec_census(void) {
     }
     const uint64_t lost = atomic_load(&c_lost);
     LOG("%s[vkn] parrec/10s [P3]: %s; recordings lost %llu", lost ? RED : "", b, (unsigned long long)lost);
+    // [5.11 30.11] the phase timeline of the window (run Д7), then the window starts again
+    char p[1600]; int q = 0;
+    pthread_mutex_lock(&g_ph_mu);
+    for (int w = 0; w < ETR_PR_SPLITS; w++) {
+        const ph_win *x = &PH.w[w];
+        if (!x->n) { q += snprintf(p + q, sizeof p - (size_t)q, "%s%s: no split;", w ? " " : "", kw[w]); continue; }
+        int top = 0; for (int t = 1; t < PH_TH; t++) if (x->eth[t] > x->eth[top]) top = t;
+        q += snprintf(p + q, sizeof p - (size_t)q, "%s%s: %llu splits, in at %.2f/%.2f ms, out at %.2f/%.2f ms (wall %.2f/%.2f), engine thread #%d %s (%.0f %%), uneven end +%.2f/%.2f ms;",
+                      w ? " " : "", kw[w], (unsigned long long)x->n, pav(&x->in), x->in.mx, pav(&x->out), x->out.mx, pav(&x->wall), x->wall.mx, top, g_ethn[top],
+                      100.0 * (double)x->eth[top] / (double)x->n, pav(&x->spread), x->spread.mx);
+        for (int k = 0; k < x->K && k < ETR_PR_KMAX; k++)
+            q += snprintf(p + q, sizeof p - (size_t)q, " c%d%s start +%.2f, runs %.2f/%.2f ms, %.0f surf;", k, k ? "" : " (engine)", pav(&x->wake[k]), pav(&x->dur[k]), x->dur[k].mx, pav(&x->surf[k]));
+        if (x->straddle || x->noframe) q += snprintf(p + q, sizeof p - (size_t)q, " crossing a frame start %llu, no frame start %llu;", (unsigned long long)x->straddle, (unsigned long long)x->noframe);
+    }
+    LOG("[vkn] parrec/10s phases [5.11 D7] (ms from MAIN's begin, avg/max; DM_VK_NATIVE_PARREC_BAL=%d): %s pairs %llu: shading first %.0f %%, same engine thread %.0f %%, "
+        "overlap %.2f ms, gap (second in - first out) %.2f/%.2f ms", g_bal, p, (unsigned long long)PH.pairs, PH.pairs ? 100.0 * (double)PH.op_first / (double)PH.pairs : 0.0,
+        PH.pairs ? 100.0 * (double)PH.same_th / (double)PH.pairs : 0.0, pav(&PH.ov), pav(&PH.gap), PH.gap.mx);
+    memset(&PH, 0, sizeof PH);
+    pthread_mutex_unlock(&g_ph_mu);
 }
 #endif

@@ -8,6 +8,9 @@
 //            frames carry part A + the chunks + the tail where DEPTH_OCCLUSION / OPAQUE stand; the validator stays clean (passes paired,
 //            layouts at rest after every buffer, the depth clear before the chunks' loads); the two loops split at once on two threads (TSan);
 //   short    a list below DM_VK_NATIVE_PARREC_MIN: not split (counted), the journal the same.
+//   [5.11 30.11] the phase timeline line "parrec/10s phases" (both passes, their pairs) is written;
+//   [5.18 30.11] bal  DM_VK_NATIVE_PARREC_BAL: the first 200 surfaces of the pre-pass are slow (100 us each): at BAL=0 the boundaries are the
+//            equal thirds; at BAL=1 chunk 0 (the slow part) gets fewer surfaces after a few frames; the journal stays the same every frame.
 // Build + run: dm/host/tests/etr_vkn_test.sh (plain, ASan, TSan).
 #define main etr_vkn_frame_test_main
 #include "etr_vkn_frame_test.c"
@@ -20,6 +23,10 @@ enum { N_PRE = 1000, N_OP = 700, L_PRE = 0x300028, L_OP = 0x100008, M_SETUP = 90
 typedef struct { uint64_t blk_ptr, cnt_ptr; int32_t i, limit; uint32_t z18, z1c; } fjob;
 static uint8_t *g_list[2]; static uint8_t g_arg[2][0x200] __attribute__((aligned(16))); static uint64_t g_ctxarr[2][2]; static uint8_t g_zero[64];
 static int32_t g_n[2] = {N_PRE, N_OP}; static _Atomic int g_rt_skipped; static VkPipelineLayout g_pl;
+#ifndef CHECK_EQ   // [5.18] (the frame test has CHECK only)
+#define CHECK_EQ(a, b) CHECK((long long)(a) == (long long)(b))
+#endif
+static int g_slow;   // [5.18] run_bal: the pre-pass surfaces 0..199 take 100 us each
 static void marker(void *cb, uint32_t v) {
     etr_vkn_rec *r = etr_vkn_rec_cur(cb); CHECK(r != NULL); if (!r) return;
     CHECK(etr_vkn_rec_inside_pass(r) == 0);
@@ -37,7 +44,10 @@ static void fake_rb(void *jv, void *av, int w) {
     if (i == 0 || *(uint64_t *)(ctx + 0x980) != tid) { setrt(cb, 1, col, &g_tex[CTX_N]); *(uint64_t *)(ctx + 0x980) = tid; } else g_rt_skipped++;
     if (i == 0) { if (!w) cleards(cb); marker(cb, M_SETUP + (uint32_t)w); }   // chunk 0's setup
     const uint64_t rg = etr_vkn_parrec_range(jv, arg, list, (uint32_t)i, (uint32_t)w);
-    for (uint32_t s = (uint32_t)rg; s < (uint32_t)(rg >> 32); s++) marker(cb, (uint32_t)w * 10000u + s);
+    for (uint32_t s = (uint32_t)rg; s < (uint32_t)(rg >> 32); s++) {
+        if (g_slow && !w && s < 200) { const uint64_t t = vkn_now_ns(); while (vkn_now_ns() - t < 100000) {} }
+        marker(cb, (uint32_t)w * 10000u + s);
+    }
     if (i == 0) marker(cb, M_TAIL + (uint32_t)w);            // chunk 0's tail
 }
 static void fake_pre(void *j, void *a) { fake_rb(j, a, 0); }
@@ -87,7 +97,7 @@ static int pr_frame(int f, int nbuf_expect) {
     CHECK(same);
     return (int)nl - pro;
 }
-static void run_parrec(void) {
+static void pr_setup(void) {
     // the switches of fast36 on (their defaults): the present without CPU waits, the wrapper twins, one vertex-buffer bind, the folded visibility
     setenv("DM_VK_NATIVE_PRESENT_NOWAIT", "1", 1); setenv("DM_VK_NATIVE_WRAP", "1", 1); setenv("DM_VK_NATIVE_VB1", "1", 1); setenv("DM_VK_NATIVE_VIS_FOLD", "1", 1);
     setup(NULL);
@@ -105,6 +115,9 @@ static void run_parrec(void) {
     // the journal every frame must show: DEPTH_OCCLUSION's then OPAQUE's (array order)
     g_nwant = 0;
     for (int w = 0; w < 2; w++) { g_want[g_nwant++] = M_SETUP + (uint32_t)w; for (int s = 0; s < g_n[w]; s++) g_want[g_nwant++] = (uint32_t)w * 10000u + (uint32_t)s; g_want[g_nwant++] = M_TAIL + (uint32_t)w; }
+}
+static void run_parrec(void) {
+    pr_setup();
     uint64_t st0[4], st1[4];
     int f = 0;
     etr_vkn_parrec_test_set(fake_pre, fake_op, B, 0, 3, 256);
@@ -137,6 +150,29 @@ static void run_parrec(void) {
     CHECK(swait(&g_frame_sync[(f - 1) & 1], UINT64_MAX) != NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
     fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
 }
+// [5.18 30.11] the boundaries by cost: equal at BAL=0, chunk 0 (the slow surfaces) shorter at BAL=1; the journal the same every frame
+static void run_bal(void) {
+    pr_setup();
+    int f = 0; g_slow = 1;
+    etr_vkn_parrec_test_set(fake_pre, fake_op, B, 1, 3, 256); etr_vkn_parrec_test_bal(0);
+    for (int k = 0; k < 4; k++) CHECK(pr_frame(f++, CTX_N + 2 * 4) == CTX_N + 8);
+    int32_t b[8];
+    CHECK_EQ(etr_vkn_parrec_bounds(0, b, 8), 3); CHECK_EQ(b[0], 0); CHECK_EQ(b[1], N_PRE / 3); CHECK_EQ(b[2], 2 * N_PRE / 3); CHECK_EQ(b[3], N_PRE);
+    etr_vkn_parrec_census();
+    etr_vkn_parrec_test_bal(1);
+    for (int k = 0; k < 14; k++) CHECK(pr_frame(f++, CTX_N + 2 * 4) == CTX_N + 8);
+    CHECK_EQ(etr_vkn_parrec_bounds(0, b, 8), 3);
+    fprintf(stderr, "BAL pre-pass bounds %d %d %d %d\n", b[0], b[1], b[2], b[3]);
+    CHECK_EQ(b[0], 0); CHECK_EQ(b[3], N_PRE); CHECK(b[1] < N_PRE / 3 - 30); CHECK(b[1] > 0); CHECK(b[2] > b[1]); CHECK(b[2] < N_PRE);
+    int32_t c[8]; CHECK_EQ(etr_vkn_parrec_bounds(1, c, 8), 3); CHECK_EQ(c[0], 0); CHECK_EQ(c[3], N_OP); CHECK(c[1] > 0 && c[2] > c[1] && c[2] < N_OP);
+    fprintf(stderr, "BAL shading bounds %d %d %d %d\n", c[0], c[1], c[2], c[3]);
+    etr_vkn_parrec_census();
+    uint64_t st[4]; etr_vkn_parrec_stats(st); CHECK_EQ(st[3], 0);
+    etr_vkn_parrec_test_stop();
+    CHECK(swait(&g_frame_sync[(f - 1) & 1], UINT64_MAX) != NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
+    g_slow = 0;
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     static char out[1 << 22];
@@ -148,6 +184,18 @@ int main(void) {
         CHECK(strstr(out1, "VAL 0 MK 0") != NULL); CHECK(strstr(out1, "OPAQUE#0") == NULL || strstr(out1, "by context/10s") != NULL);
     }
     HAS("[vkn] parrec/10s [P3]: pre-pass: calls"); HAS("short list 2"); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+    {   // [5.11 30.11] the phase timeline: both passes split, their pairs counted
+        HAS("[vkn] parrec/10s phases [5.11 D7]"); HAS("pre-pass: 15 splits"); HAS("shading: 15 splits");
+        const char *l = strstr(out, "[vkn] parrec/10s phases"); const char *pp = l ? strstr(l, " pairs ") : NULL;
+        CHECK(pp && atoi(pp + 7) >= 10);   // (the two loops of a frame run at once on two threads: paired)
+        if (l) printf("%.*s\n", (int)strcspn(l, "\n"), l);
+    }
+    {   // [5.18 30.11]
+        static char out2[1 << 22];
+        CHECK(run(run_bal, "run_bal", out2, sizeof out2) == 0); CHECK(strstr(out2, "VAL 0 MK 0") != NULL);
+        CHECK(strstr(out2, "DM_VK_NATIVE_PARREC_BAL=0") != NULL); CHECK(strstr(out2, "DM_VK_NATIVE_PARREC_BAL=1") != NULL);
+        for (const char *l = out2; (l = strstr(l, "BAL ")); l++) printf("%.*s\n", (int)strcspn(l, "\n"), l);
+    }
     { const char *p_ = strstr(out, "parrec: splits"); if (p_) printf("%.80s\n", p_); }
     if (g_fails) { printf("etr_vkn_parrec_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
     printf("etr_vkn_parrec_test: %d checks passed\n", g_checks);
