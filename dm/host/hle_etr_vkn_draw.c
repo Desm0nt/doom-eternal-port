@@ -204,8 +204,8 @@ static int r1_bda(void) {
     return v;
 }
 // a buffer's device address (pool buffers: a few, long-lived - a small cache a thread, valid for one pool map generation); 0 = none
-static uint64_t r1_dev_of(VkBuffer b) {
-    static __thread struct { VkBuffer b; uint64_t a, gen; } cache[32];
+typedef struct { VkBuffer b; uint64_t a, gen; } r1_bda_ent;   // [5.15е 1.12] the cache lives in the context (dctx), not in a thread-local
+static uint64_t r1_dev_of(r1_bda_ent *cache, VkBuffer b) {
     if (!b || !g_r1_gbda) return 0;
     const uint32_t h = (uint32_t)(((uint64_t)(uintptr_t)b >> 4) * 0x9e3779b97f4a7c15ull >> 59);
     const uint64_t gen = vkn_pool_map_gen();
@@ -1312,6 +1312,7 @@ typedef struct dctx {
     // [5.15е 1.12] were thread-locals (a context records on one thread at a time; the leaves that read them have c - no TLSDESC call)
     struct { int armed, pool, pw, rr; uint64_t lo, hi; } s0t;   // t_s0 [dl 28.11] SET0FAST: what resolve_one / buf_desc saw (the rebase's facts)
     int uw_quiet;                                               // t_uw_quiet: the word reads are not counted (the dump, a binding bin_of counted)
+    r1_bda_ent bda_cache[32];                                   // r1_dev_of: device addresses of pool buffers (one map generation)
     int draw_ctx;                                               // t_draw_ctx [pic29]: the context whose draw resolve() runs (set before every resolve)
     uint64_t k[K_N] __attribute__((aligned(64)));   // the per-draw counters of this context (one writer)
 } dctx;
@@ -2588,7 +2589,7 @@ static void mx_fill(etr_vkn_mx *x, dctx *c, const gprog *g, const vkn_pso_key *p
         for (uint32_t k = 0; k < rs->nd && q < ETR_SORT_NDYN; k++) {
             const rdesc *d = &rs->d[k]; if (!d->dynamic) continue;
             if (g->mrg.dword[q] >= 0 && d->room && d->t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
-                const uint64_t b = r1_dev_of(d->buf), a = b ? b + d->off + d->dyn : 0;
+                const uint64_t b = r1_dev_of(c->bda_cache, d->buf), a = b ? b + d->off + d->dyn : 0;
                 x->addr[q] = a && !(a & 15) && !(a >> 48) ? a : 0;
             }
             q++;
