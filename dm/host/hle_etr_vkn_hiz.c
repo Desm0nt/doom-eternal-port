@@ -73,7 +73,8 @@ static int g_tview; static float g_tm[16];   // host tests: a view without the e
 
 static inline uint64_t U64(const void *p, size_t o) { uint64_t v; memcpy(&v, (const uint8_t *)p + o, 8); return v; }
 static inline const uint8_t *PTR(const void *p, size_t o) { return (const uint8_t *)(uintptr_t)U64(p, o); }
-static inline uint64_t frame_now(void) { return etr_vkn_frame_presents ? etr_vkn_frame_presents() : 0; }
+static uint64_t g_tframe;   // host tests: the frame (0 = the presents)
+static inline uint64_t frame_now(void) { return g_tframe ? g_tframe : etr_vkn_frame_presents ? etr_vkn_frame_presents() : 0; }
 
 void etr_vkn_hiz_loop_begin(const uint8_t *arg, int w) {
     hz_tls *t = &t_hz;
@@ -366,5 +367,7 @@ void etr_vkn_hiz_test_set(int mode, int min, int spot) {
     vkn_hiz_config(mode, &dm_vk_indirect_count && dm_vk_indirect_count > 0);
 }
 void etr_vkn_hiz_test_hist(uint32_t idx, int vis) { tables(); if (g_hist) atomic_store(&g_hist[idx & (SURF_N - 1)], vis < 0 ? 0 : vis ? 1 : 2); }
+void etr_vkn_hiz_test_frame(uint64_t f) { g_tframe = f; }
+uint32_t *etr_vkn_hiz_test_region(int vi, uint32_t slot, uint32_t *cap) { return vi >= 0 && vi < VCTX_N && g_v[vi].h ? vkn_hiz_test_region((vkn_hiz_rec *)g_v[vi].h, slot, cap) : NULL; }
 void etr_vkn_hiz_test_view(const float m[16]) { if (m) { memcpy(g_tm, m, sizeof g_tm); g_tview = 1; } else g_tview = 0; }
 #endif

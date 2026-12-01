@@ -41,6 +41,8 @@
 #include "../hle_etr_vkn_vb1.h"    // [1.4 27.11]
 #include "../hle_etr_vkn_pre2.h"   // [5.4 30.11]
 #include "../hle_etr_vkn_rec1.h"   // [5.15 30.11]
+#include "../hle_etr_vkn_hiz.h"    // [5.4г 1.12]
+#include "../../gfx/vkn/vkn_hiz.h"
 #include <math.h>
 #include "../../gfx/vkn/tests/vkn_mock_vk.h"
 #include <sys/stat.h>
@@ -1500,6 +1502,181 @@ static void run_rec1_min_single(void) {
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
     fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
 }
+// ---- [5.4г 1.12] the two-phase pre-pass (DM_VK_NATIVE_PRE2_HIZ, hle_etr_vkn_hiz.h) on the whole draw path. frame_hz = one pre-pass loop call
+// on context 5 (its hooks as hle_etr_vkn_loop_pre.c calls them): HZ_N surfaces of the merged depth-only program M, each a "в" bracket
+// (reset, draw, report: the writer, its stamp pushed - VIS=3, WPC=1), each its own entity and world surface of a fake render world
+// (identity transforms, a box per surface: even ones on the left half at distance 4..5, odd ones on the right half), the view matrix
+// given by the test (reverse Z, the 64 x 32 target). The mock writes no flag, so after the first frame every surface reads "hidden" -
+// phase 2 from then on; the entities are still from the 3rd frame. Checks (HIZ=1): the boundary at the loop's end - the pass ends,
+// three dispatches (the pyramid, the indirect test), the pass reopens (LOAD), the phase-2 runs draw from the region (count draws with
+// VK_KHR_draw_indirect_count, else the region's commands); every surface's command and entry in the region (its box, its stamp = the
+// bracket's pushed stamp, flags BOX); the GPU played by the C model on a depth image (the left half d 0.5, the right half far): the
+// even surfaces hidden, the odd ones drawn (in place: instanceCount; compacted: the count and the commands); what each command draws =
+// the base's draws (count, firstIndex, record). HIZ=2: no compaction, the check dispatch at the recording's end, the commands whole.
+// HIZ=0: no boundary (5.4в as it was). A loop with fewer phase-2 draws than DM_VK_NATIVE_PRE2_HIZ_MIN: drawn at once, no boundary.
+// The validator stays clean (the pass ended / reopened around the compute, the sets).
+enum { HZ_N = 8 };
+int dm_vk_indirect_count;   // (android/vulkan_present.cpp: VK_KHR_draw_indirect_count; the cases set it)
+static int g_hz_cnt; static VkBuffer g_hz_cbuf; static VkDeviceSize g_hz_coff;
+static void VKAPI_CALL hz_dic(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkBuffer cbuf, VkDeviceSize co, uint32_t max, uint32_t stride) {
+    pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdDrawIndexedIndirectCountKHR", MK_E_DRAW_IDX); e->u[0] = 0; e->u[1] = max; e->a[3] = MK_H(b); e->off[0] = o; e->u[5] = stride; e->u[6] = 0xc0;
+    if (!mk_find(MK_H(b), MK_BUFFER) || !mk_find(MK_H(cbuf), MK_BUFFER)) mk_err("vkCmdDrawIndexedIndirectCountKHR: dead buffer");
+    g_hz_cnt++; g_hz_cbuf = cbuf; g_hz_coff = co; pthread_mutex_unlock(&mk_mu);
+}
+static uint8_t g_hz_world[0x3000], g_hz_arg[0x80], g_hz_ctx[0x700];
+static uint64_t g_hz_ent_fl[HZ_N]; static float g_hz_ent_box[HZ_N][6], g_hz_xf[HZ_N][15], g_hz_sbox[128 + HZ_N][6];
+static const double HZ_A = 2.0;   // (64 x 32)
+static void hz_world(void) {
+    memset(g_hz_world, 0, sizeof g_hz_world);
+    const uint64_t ef = (uint64_t)(uintptr_t)g_hz_ent_fl, eb = (uint64_t)(uintptr_t)g_hz_ent_box, xf = (uint64_t)(uintptr_t)g_hz_xf, sb = (uint64_t)(uintptr_t)g_hz_sbox;
+    memcpy(g_hz_world + 0xa8, &ef, 8); memcpy(g_hz_world + 0x30, &eb, 8); memcpy(g_hz_world + 0x108, &xf, 8); memcpy(g_hz_world + 0x2438, &sb, 8);
+    for (int k = 0; k < HZ_N; k++) {
+        g_hz_ent_fl[k] = 1ull << 18;   // (a view slot; neither bit 0 nor 4: the surface's own box)
+        memset(g_hz_xf[k], 0, sizeof g_hz_xf[k]); g_hz_xf[k][3] = g_hz_xf[k][7] = g_hz_xf[k][11] = 1; g_hz_xf[k][12] = g_hz_xf[k][13] = g_hz_xf[k][14] = 1;
+        const double xl = k % 2 ? 0.2 : -0.9, xr = k % 2 ? 0.9 : -0.2, d0 = 4.0, d1 = 5.0;
+        float *b = g_hz_sbox[100 + k];
+        b[0] = (float)(xl * HZ_A * d0); b[3] = (float)(xr * HZ_A * d0); b[1] = (float)(-0.5 * d0); b[4] = (float)(0.5 * d0); b[2] = (float)-d1; b[5] = (float)-d0;
+        memcpy(g_hz_ent_box[k], b, 24);
+    }
+    const uint64_t L = (uint64_t)(uintptr_t)g_hz_world; memcpy(g_hz_arg + 0x18, &L, 8);
+}
+static const float k_hz_m[16] = {(float)(1 / 2.0), 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0};   // (reverse Z, near 1: d = 1 / distance)
+static int frame_hz(int slot, int nsurf) {
+    for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][slot], UINT64_MAX); begin(cbuf(c, slot)); }
+    void *c5 = cbuf(5, slot); g_cb5 = etr_vkn_rec_cb(etr_vkn_rec_cur(c5));
+    const uint64_t c5a = (uint64_t)(uintptr_t)c5; memcpy(g_hz_ctx + 0x6c8, &c5a, 8);
+    engine_cache(5, NULL, &g_tex[CTX_N], 0x2000); setrt(c5, NULL, &g_tex[CTX_N]); set4(i_vp, c5, 0, 0, 64, 32);
+    bind_prog(c5, g_progM);
+    bind_ubo(c5, NVN_SHADER_STAGE_VERTEX, 8, A(PC_BUF), PC_SZ);
+    etr_vkn_hiz_loop_begin(g_hz_arg, 0);
+    for (int k = 0; k < nsurf; k++) {
+        const NVNbufferRange r0 = {A(0x1100 + 256 * (uint64_t)k), 256}, v0 = {A(0x2000 + 16 * (uint64_t)k), 64 * 16};
+        bind_ubos(c5, NVN_SHADER_STAGE_VERTEX, 0, 1, &r0); bind_vbs(c5, 0, 1, &v0);
+        update_ubo(c5, A(PC_BUF), PC_SZ, 0, 16, k_pd[k % 4]);
+        etr_vkn_hiz_surf((uint32_t)k, 100u + (uint32_t)k, 0);
+        reset_c(c5); draw_el(c5, NVN_INDEX_TYPE_UNSIGNED_SHORT, 3 + k % 2, A(0x3000) + 2 * (uint64_t)k); report_c(c5, A(SURF) + 32 * (uint64_t)k);
+        etr_vkn_hiz_surf_end();
+    }
+    etr_vkn_hiz_loop_end(g_hz_ctx);
+    for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, slot))); qfence(&g_slot_sync[c][slot]); }
+    qfence(&g_frame_sync[slot]); flush(); swait(&g_frame_sync[slot], UINT64_MAX);
+    return nsurf;
+}
+// the ops of g_cb5 since g_since in order (pass ends / begins, dispatches, draws): a string, one letter each (E end, B begin, D dispatch,
+// I indirect dispatch, d draw, c count draw)
+static void hz_seq(char *out, size_t cap) {
+    size_t n = 0;
+    pthread_mutex_lock(&mk_mu);
+    for (uint64_t q = g_since; q < mk_seq && n + 1 < cap; q++) {
+        const mk_ev *e = mk_ev_at(q); if (!e || e->cb != g_cb5) continue;
+        char ch = 0;
+        if (e->op == MK_E_END_RP) ch = 'E'; else if (e->op == MK_E_BEGIN_RP) ch = 'B'; else if (e->op == MK_E_DISPATCH) ch = e->u[7] ? 'I' : 'D';
+        else if (e->op == MK_E_DRAW_IDX) ch = e->u[6] == 0xc0 ? 'c' : 'd';
+        if (ch) out[n++] = ch;
+    }
+    out[n] = 0;
+    pthread_mutex_unlock(&mk_mu);
+}
+static void run_hiz_case(int mode, int ext) {
+    mk_feat_vis = 1; mk_cond_ext = 1; dm_vk_cond_render = 1;
+    mk_dic_fn = ext ? (PFN_vkVoidFunction)hz_dic : NULL; dm_vk_indirect_count = ext;
+    setenv("DM_VK_NATIVE_VIS", "3", 1); setenv("DM_VK_NATIVE_VIS_WPC", "1", 1);
+    setenv("DM_VK_NATIVE_SORT", "0", 1); setenv("DM_VK_NATIVE_PC16", "1", 1); setenv("DM_VK_NATIVE_PRE2_MIN", "1", 1);
+    setup(NULL); bundle_pc16();
+    etr_vkn_merge_test_reset(0, 256); etr_vkn_merge_test_dev(1, 32);
+    etr_vkn_rec1_test_set(1);
+    const uint8_t *p[1] = {g_ctrl[7]}; set_shaders(g_progM, 1, p); etr_vkn_draw_drain();
+    for (uint32_t k = 0; k < PC_SZ / 4; k++) ((uint32_t *)(g_mem + PC_BUF))[k] = pat(k);
+    for (int k = 0; k < 16; k++) ((uint16_t *)(g_mem + 0x3000))[k] = (uint16_t)k;
+    *(uint64_t *)(B + 0x76a2978) = A(SURF);
+    vkn_hiz_reset_all();
+    etr_vkn_hiz_test_set(mode, 2, 0); etr_vkn_hiz_test_view(k_hz_m);
+    hz_world();
+    char seq[256];
+    // frames 1..4: every surface "unknown", then "hidden" (the mock writes no flag; a slot's verdicts are read at its next begin - frame 3),
+    // the entities seen first at frame 3 and moved until 2 frames later: one phase
+    for (int f = 1; f <= 4; f++) { etr_vkn_hiz_test_frame((uint64_t)f); g_since = mk_seq; frame_hz(f & 1, HZ_N); }
+    CHECK_EQ(etr_vkn_hiz_stat("bnd"), 0);
+    CHECK_EQ(etr_vkn_hiz_stat("p2"), 0);
+    // (a recording's first bracket has no writer - the context's guess of the bracket kind, hle_etr_vkn_vis.c: no stamp, phase 1 - so HZ_N - 1)
+    if (mode) CHECK(etr_vkn_hiz_stat("moved") >= 2 * (HZ_N - 1));   // (frames 3, 4: hidden by the predictor, but the entities moved)
+    const uint64_t ns0 = etr_vkn_hiz_stat("p1_nostamp");
+    // frame 5 (slot 1): still entities, all hidden last time - phase 2, one boundary
+    etr_vkn_hiz_test_frame(5); g_since = mk_seq; g_hz_cnt = 0;
+    frame_hz(1, HZ_N);
+    hz_seq(seq, sizeof seq);
+    fprintf(stderr, "HZOPS %d %d: %s\n", mode, ext, seq);
+    uint32_t cap = 0; uint32_t *wd = NULL;
+    const uint32_t N2 = (uint32_t)etr_vkn_hiz_stat("p2"); (void)ns0;   // (the first surface: a stamp only from a later frame on - unknown to the predictor yet)
+    if (mode) {
+        CHECK(N2 >= HZ_N - 1);
+        CHECK_EQ(etr_vkn_hiz_stat("p2"), N2); CHECK_EQ(etr_vkn_hiz_stat("bnd"), 1); CHECK_EQ(etr_vkn_hiz_stat("bnd_draws"), N2);
+        CHECK(strstr(seq, "EDDIB") != NULL);   // the pass ends, the pyramid (2), the test (indirect), the pass reopens
+        const char *after = strstr(seq, "EDDIB");
+        if (after) { CHECK(strchr(after, ext && mode == 1 ? 'c' : 'd') != NULL); }
+        CHECK_EQ(etr_vkn_pre2_stat("min:hz_cull"), N2); CHECK_EQ(etr_vkn_pre2_stat("min:hz_lost"), 0);
+        // the region of context 5 (its visibility context 5), slot 0
+        wd = etr_vkn_hiz_test_region(5, 1, &cap);
+        CHECK(wd != NULL);
+    } else { CHECK(strstr(seq, "EDDIB") == NULL); CHECK_EQ(etr_vkn_hiz_stat("bnd"), 0); }
+    if (wd) {
+        CHECK(wd[4] >= 1); CHECK_EQ(wd[0], wd[4]); CHECK_EQ(wd[3], 0);   // (the boundary's runs: its dispatch size)
+        const uint32_t nr = wd[4];
+        uint32_t ncmd = 0; for (uint32_t r = 0; r < nr; r++) ncmd += wd[VKN_HIZ_HDR + r] >> 20;
+        CHECK_EQ(ncmd, N2);
+        // every command's entry: a box, the bracket's stamp, BOX; the box is the surface's (identity transform, + the pad)
+        int boxes = 0, odd_box = 0, even_box = 0;
+        for (uint32_t j = 0; j < N2; j++) {
+            const uint32_t *e = wd + VKN_HIZ_HDR + cap + VKN_HIZ_ENT * j;
+            float b[6]; memcpy(b, e, 24);
+            CHECK(e[6] != 0); CHECK(e[7] & VKN_HIZ_F_BOX);
+            if (mode == 2) CHECK(e[7] & VKN_HIZ_F_VERIFY);
+            boxes += (e[7] & VKN_HIZ_F_BOX) != 0;
+            if (b[0] > 0) odd_box++; else even_box++;
+        }
+        CHECK_EQ(boxes, (int)N2); CHECK(odd_box >= HZ_N / 2 - 1); CHECK(even_box >= HZ_N / 2 - 1);
+        // the GPU: the depth (left half 0.5, right half far) -> the pyramid -> the test
+        static float dep[64 * 32], pyr[64 * 64];
+        for (int y = 0; y < 32; y++) for (int x = 0; x < 64; x++) dep[y * 64 + x] = x < 32 ? 0.5f : 0.0f;
+        vkn_hiz_model_pyr(dep, 64, 32, 0, pyr);
+        vkn_hiz_view v; memset(&v, 0, sizeof v); memcpy(v.m, k_hz_m, sizeof v.m);
+        v.vp[0] = 0; v.vp[1] = 32; v.vp[2] = 64; v.vp[3] = -32; v.dr[0] = 0; v.dr[1] = 1; v.verify = mode == 2;
+        vkn_hiz_model_boundary(wd, cap, 0, pyr, 64, 32, &v, ext && mode == 1);
+        int hidden = 0, drawn_ok = 1;
+        for (uint32_t j = 0; j < N2; j++) {
+            const uint32_t *e = wd + VKN_HIZ_HDR + cap + VKN_HIZ_ENT * j; float b[6]; memcpy(b, e, 24);
+            const uint32_t vis = wd[VKN_HIZ_HDR + 20 * cap + j], want = b[0] > 0 ? 1u : 0u;
+            CHECK_EQ(vis, want); hidden += !vis;
+            const uint32_t *c = wd + VKN_HIZ_HDR + 9 * cap + 5 * j;
+            if (mode == 1 && !ext) drawn_ok &= c[1] == vis;
+            if (mode == 2) drawn_ok &= c[1] == 1;
+        }
+        CHECK_EQ(hidden, even_box); CHECK(drawn_ok);
+        if (mode == 1 && ext) {   // the counts of the runs: the visible ones, compacted in order
+            uint32_t tot = 0;
+            for (uint32_t r = 0; r < wd[4]; r++) { const uint32_t f0 = wd[VKN_HIZ_HDR + r] & 0xfffff; tot += wd[VKN_HIZ_HDR + 19 * cap + f0]; }
+            CHECK_EQ(tot, (uint32_t)odd_box); CHECK(g_hz_cnt >= 1);   // (the odd ones)
+        }
+    }
+    // frames 11..15 with the minimum above the draws (the tables forgotten: warmed up again): phase 2 kept to the loop's end, then drawn at
+    // once - no boundary
+    const uint64_t b0 = etr_vkn_hiz_stat("bnd");
+    etr_vkn_hiz_test_set(mode, HZ_N + 1, 0); etr_vkn_hiz_test_view(k_hz_m);
+    for (int f = 11; f <= 15; f++) { etr_vkn_hiz_test_frame((uint64_t)f); g_since = mk_seq; frame_hz(f & 1, HZ_N); }
+    hz_seq(seq, sizeof seq);
+    CHECK(strstr(seq, "EDDIB") == NULL); CHECK_EQ(etr_vkn_hiz_stat("bnd"), 0); (void)b0;
+    if (mode) { CHECK(etr_vkn_hiz_stat("bnd_few") >= 1); CHECK(etr_vkn_pre2_stat("min:hz_plain") >= HZ_N - 1); }
+    etr_vkn_hiz_census(); etr_vkn_pre2_census();
+    fprintf(stderr, "HIZ %d ext %d: frame 15 (fewer than the minimum) ops %s; boundaries %llu, phase-2 draws %llu, runs %llu\n", mode, ext, seq, (unsigned long long)etr_vkn_hiz_stat("bnd"),
+            (unsigned long long)etr_vkn_hiz_stat("p2"), (unsigned long long)etr_vkn_hiz_stat("runs"));
+    mk_dic_fn = NULL; dm_vk_indirect_count = 0;
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+static void run_hiz1(void) { run_hiz_case(1, 0); }
+static void run_hiz1x(void) { run_hiz_case(1, 1); }
+static void run_hiz2(void) { run_hiz_case(2, 1); }
+static void run_hiz0(void) { run_hiz_case(0, 1); }
 static void run_rec1_fold_case(int m) {
     g_p2_r1 = m; run_pre2_case(0);
     if (m == 1) { CHECK(etr_vkn_rec1_stat("fold") >= 40); CHECK(etr_vkn_rec1_stat("draws") >= 80); CHECK_EQ(etr_vkn_rec1_stat("bad"), 0); }
@@ -2272,6 +2449,13 @@ int main(void) {
     { const char *v = out; while ((v = strstr(v, "RUNS case"))) { printf("%.*s\n", (int)strcspn(v, "\n"), v); v++; } }   // [5.16 30.11]
     CHECK(run(run_rec1_min, "run_rec1_min", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("[vkn] pre2 min (5.4в): DM_VK_NATIVE_PRE2_MIN=1"); HAS("[vkn] pre2 min/10s [5.4в] (PRE2_MIN=1"); HAS("[vkn] pre2 min/10s [5.4в] (PRE2_MIN=2");   // [5.4в 1.12]
     CHECK(run(run_rec1_min_single, "run_rec1_min_single", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);   // [5.4г 1.12]
+    { static void (*const k_hz[4])(void) = {run_hiz1, run_hiz1x, run_hiz2, run_hiz0}; static const char *const k_hzn[4] = {"run_hiz1", "run_hiz1x", "run_hiz2", "run_hiz0"};
+      for (int k = 0; k < 4; k++) {   // [5.4г 1.12] the two-phase pre-pass
+          CHECK(run(k_hz[k], k_hzn[k], out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+          const char *v = strstr(out, "HIZ "); if (v) printf("%.*s\n", (int)strcspn(v, "\n"), v);
+          v = strstr(out, "HZOPS"); if (v) printf("%.*s\n", (int)strcspn(v, "\n"), v);
+          if (k < 3) { HAS("[vkn] pre2 hiz/10s [5.4г]"); HAS("[vkn] pre2 min/10s [5.4г] phase 2"); }
+      } }
     { const char *v = strstr(out, "PRE2_MIN single"); if (v) printf("%.*s\n", (int)strcspn(v, "\n"), v); }
     CHECK(run(run_rec1_fold, "run_rec1_fold", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     { const char *v = strstr(out, "REC1FOLD"); if (v) printf("%.*s\n", (int)strcspn(v, "\n"), v); }

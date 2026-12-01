@@ -64,4 +64,6 @@ uint64_t etr_vkn_hiz_stat(const char *name);
 void etr_vkn_hiz_test_set(int mode, int min, int spot);   // host tests: the switches (installed), the tables forgotten
 void etr_vkn_hiz_test_hist(uint32_t idx, int vis);       // host tests: the predictor's verdict of a surface (0 hidden, 1 seen, -1 unknown)
 void etr_vkn_hiz_test_view(const float m[16]);           // host tests: the next loop calls' view matrix (no engine view struct)
+void etr_vkn_hiz_test_frame(uint64_t f);                  // host tests: the frame number (0 = the presents)
+uint32_t *etr_vkn_hiz_test_region(int vi, uint32_t slot, uint32_t *cap);   // host tests: the region of a visibility context's slot
 #endif
