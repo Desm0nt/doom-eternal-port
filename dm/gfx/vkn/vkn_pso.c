@@ -267,6 +267,13 @@ uint32_t vkn_pso_inflight(uint32_t *peak) { if (peak) *peak = (uint32_t)atomic_l
 #include "vkn_pcnt.h"
 // [mrg3 27.11] the lookups / hits of every draw (two a draw, three with a merged run's pipeline): per-thread shards (vkn_pcnt.h); g_gen: vkn_pso_reset
 enum { P_LOOKUPS, P_HITS, P_N }; VKN_PCNT(c_lk, P_N); static _Atomic uint32_t g_gen;
+// [5.15ж 1.12] vkn_pso_get_at: the caller's slot (one writer: a recording context) - plain load + store, no TLS, no atomic add
+static struct { uint64_t v[P_N]; } __attribute__((aligned(64))) g_slot[VKN_PSO_SLOTS];
+static inline void slot_add(int slot, int k) {
+    if (slot >= 0 && slot < VKN_PSO_SLOTS) __atomic_store_n(&g_slot[slot].v[k], __atomic_load_n(&g_slot[slot].v[k], __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED);
+    else VKN_PCNT_ADD(c_lk, k, 1);
+}
+static uint64_t slot_sum(int k) { uint64_t n = VKN_PCNT_GET(c_lk, k); for (int i = 0; i < VKN_PSO_SLOTS; i++) n += __atomic_load_n(&g_slot[i].v[k], __ATOMIC_RELAXED); return n; }
 static _Atomic uint64_t c_builds, c_waits, c_build_ns, c_build_max, c_full, c_fix, c_pipes, c_failed;
 
 static ent *tab(void) {
@@ -354,16 +361,17 @@ static VkPipeline build_real(const vkn_pso_key *k, const vkn_pso_src *src, uint6
     for (uint64_t m = atomic_load(&c_build_max); dt > m && !atomic_compare_exchange_weak(&c_build_max, &m, dt);) {}
     return p;
 }
-VkPipeline vkn_pso_get(const vkn_pso_key *k, const vkn_pso_src *src, int *built, uint64_t *ns) {
+VkPipeline vkn_pso_get(const vkn_pso_key *k, const vkn_pso_src *src, int *built, uint64_t *ns) { return vkn_pso_get_at(-1, k, src, built, ns); }
+VkPipeline vkn_pso_get_at(int slot, const vkn_pso_key *k, const vkn_pso_src *src, int *built, uint64_t *ns) {
     if (built) *built = 0;
     if (ns) *ns = 0;
     ent *t = tab();
     if (!t) return VK_NULL_HANDLE;
-    VKN_PCNT_ADD(c_lk, P_LOOKUPS, 1);
+    slot_add(slot, P_LOOKUPS);   // [5.15ж]
     const uint64_t h = vkn_pso_key_hash(k);
     ent *e = find(t, k, h);
     if (e && atomic_load_explicit(&e->state, memory_order_acquire) == E_READY) {
-        VKN_PCNT_ADD(c_lk, P_HITS, 1);
+        slot_add(slot, P_HITS);
         return (VkPipeline)(uintptr_t)atomic_load_explicit(&e->pipe, memory_order_relaxed);
     }
     if (!src) return VK_NULL_HANDLE;
@@ -412,7 +420,7 @@ void vkn_pso_stats_get(vkn_pso_stats *s) {
     pthread_mutex_lock(&g_tab_mu); s->entries = g_fill; pthread_mutex_unlock(&g_tab_mu);
     s->pipelines = (uint32_t)atomic_load(&c_pipes); s->failed = (uint32_t)atomic_load(&c_failed);
     pthread_mutex_lock(&g_vtx_mu); s->vtx_ids = g_nvtx; pthread_mutex_unlock(&g_vtx_mu);
-    s->lookups = VKN_PCNT_GET(c_lk, P_LOOKUPS); s->hits = VKN_PCNT_GET(c_lk, P_HITS); s->builds = atomic_load(&c_builds); s->waits = atomic_load(&c_waits);
+    s->lookups = slot_sum(P_LOOKUPS); s->hits = slot_sum(P_HITS); s->builds = atomic_load(&c_builds); s->waits = atomic_load(&c_waits);
     s->build_ns = atomic_load(&c_build_ns); s->build_max_ns = atomic_load(&c_build_max); s->table_full = atomic_load(&c_full);
     s->vtx_full = atomic_load(&c_vtx_full); s->fixups = atomic_load(&c_fix);
 }
@@ -423,7 +431,8 @@ void vkn_pso_reset(void) {
     pthread_mutex_unlock(&g_tab_mu);
     pthread_mutex_lock(&g_vtx_mu); memset(g_vtx_h, 0, sizeof g_vtx_h); __atomic_store_n(&g_nvtx, 0, __ATOMIC_RELEASE); pthread_mutex_unlock(&g_vtx_mu);
     pthread_mutex_lock(&g_cache_mu); g_cache = VK_NULL_HANDLE; pthread_mutex_unlock(&g_cache_mu);
-    VKN_PCNT_CLEAR(c_lk, P_N); atomic_fetch_add(&g_gen, 1); atomic_store(&c_builds, 0); atomic_store(&c_waits, 0); atomic_store(&c_build_ns, 0);
+    VKN_PCNT_CLEAR(c_lk, P_N); for (int i = 0; i < VKN_PSO_SLOTS; i++) for (int k = 0; k < P_N; k++) __atomic_store_n(&g_slot[i].v[k], 0, __ATOMIC_RELAXED);
+    atomic_fetch_add(&g_gen, 1); atomic_store(&c_builds, 0); atomic_store(&c_waits, 0); atomic_store(&c_build_ns, 0);
     atomic_store(&c_build_max, 0); atomic_store(&c_full, 0); atomic_store(&c_fix, 0); atomic_store(&c_pipes, 0); atomic_store(&c_failed, 0); atomic_store(&c_vtx_full, 0);
 }
 #endif

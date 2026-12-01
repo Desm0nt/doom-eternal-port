@@ -515,7 +515,18 @@ int etr_vkn_tricull_use_gs(int ctx, uint64_t serial) {
     }
     return g_rec[ctx].gs;
 }
-void etr_vkn_tricull_note_draw(int dropped, uint32_t count, int indirect) {
+// [5.15ж 1.12] the draw counters per context (one recording thread a context: a plain load + store; were 2-3 atomic adds on one shared line a
+// pre-pass draw from three threads); a context out of range - the shared ones. Read: the shared + every context's (tc_sum)
+enum { TD_DR_DROP, TD_IX_DROP, TD_IND_DROP, TD_DR_KEEP, TD_IX_KEEP, TD_N, TD_CTX = 64 };
+static struct { uint64_t v[TD_N]; } __attribute__((aligned(64))) g_td[TD_CTX];
+static inline void td_add(int ctx, int k, uint64_t n) { __atomic_store_n(&g_td[ctx].v[k], __atomic_load_n(&g_td[ctx].v[k], __ATOMIC_RELAXED) + n, __ATOMIC_RELAXED); }
+static uint64_t td_sum(int k) { uint64_t n = 0; for (int i = 0; i < TD_CTX; i++) n += __atomic_load_n(&g_td[i].v[k], __ATOMIC_RELAXED); return n; }
+void etr_vkn_tricull_note_draw(int ctx, int dropped, uint32_t count, int indirect) {
+    if (ctx >= 0 && ctx < TD_CTX) {
+        if (dropped) { td_add(ctx, TD_DR_DROP, 1); td_add(ctx, TD_IX_DROP, count); if (indirect) td_add(ctx, TD_IND_DROP, 1); }
+        else { td_add(ctx, TD_DR_KEEP, 1); td_add(ctx, TD_IX_KEEP, count); }
+        return;
+    }
     if (dropped) { atomic_fetch_add_explicit(&c_dr_drop, 1, RLX); atomic_fetch_add_explicit(&c_ix_drop, count, RLX); if (indirect) atomic_fetch_add_explicit(&c_ind_drop, 1, RLX); }
     else { atomic_fetch_add_explicit(&c_dr_keep, 1, RLX); atomic_fetch_add_explicit(&c_ix_keep, count, RLX); }
 }
@@ -525,7 +536,8 @@ void etr_vkn_tricull_census(void) {
     if (etr_vkn_gsdead_census) etr_vkn_gsdead_census();
     static uint64_t last_pres;
     const uint64_t pres = etr_vkn_frame_presents ? etr_vkn_frame_presents() : 0, fr = pres > last_pres ? pres - last_pres : 0; last_pres = pres;
-    const uint64_t dd = atomic_load(&c_dr_drop), dk = atomic_load(&c_dr_keep), xd = atomic_load(&c_ix_drop), xk = atomic_load(&c_ix_keep);
+    const uint64_t dd = atomic_load(&c_dr_drop) + td_sum(TD_DR_DROP), dk = atomic_load(&c_dr_keep) + td_sum(TD_DR_KEEP), xd = atomic_load(&c_ix_drop) + td_sum(TD_IX_DROP),
+                   xk = atomic_load(&c_ix_keep) + td_sum(TD_IX_KEEP);   // [5.15ж]
     const uint64_t ddd = dd - w_dr_drop, ddk = dk - w_dr_keep, dxd = xd - w_ix_drop, dxk = xk - w_ix_keep;
     w_dr_drop = dd; w_dr_keep = dk; w_ix_drop = xd; w_ix_keep = xk; (void)w_frames0;
     const double f = fr ? (double)fr : 1.0;
@@ -540,7 +552,7 @@ void etr_vkn_tricull_census(void) {
         (unsigned long long)atomic_load(&c_prog[ETR_TC_K_MODE]), (unsigned long long)atomic_load(&c_prog[ETR_TC_K_RECORDS]), (unsigned long long)atomic_load(&c_prog[ETR_TC_K_SHAPE]),
         (unsigned long long)atomic_load(&c_prog[ETR_TC_K_EMIT]), (unsigned long long)atomic_load(&c_prog[ETR_TC_K_OUTPUT]), (unsigned long long)atomic_load(&c_prog[ETR_TC_K_VS]),
         (unsigned long long)atomic_load(&c_prog[ETR_TC_K_FS]), (unsigned long long)atomic_load(&c_prog[ETR_TC_K_SPV]),
-        (double)ddd / f, (double)dxd / f / 1e6, (double)ddk / f, (double)dxk / f / 1e6, (unsigned long long)dd, (unsigned long long)atomic_load(&c_ind_drop), (unsigned long long)dk, (unsigned long long)atomic_load(&c_bind),
+        (double)ddd / f, (double)dxd / f / 1e6, (double)ddk / f, (double)dxk / f / 1e6, (unsigned long long)dd, (unsigned long long)(atomic_load(&c_ind_drop) + td_sum(TD_IND_DROP)), (unsigned long long)dk, (unsigned long long)atomic_load(&c_bind),
         g_ab ? "; A/B recordings GS dropped / kept: see \"gpu by class/10s\" classes 6 / 7" : "");
 }
 uint64_t etr_vkn_tricull_stat(const char *nm) {
@@ -549,13 +561,16 @@ uint64_t etr_vkn_tricull_stat(const char *nm) {
         {"k_shape", &c_prog[ETR_TC_K_SHAPE]}, {"k_emit", &c_prog[ETR_TC_K_EMIT]}, {"k_output", &c_prog[ETR_TC_K_OUTPUT]}, {"k_vs", &c_prog[ETR_TC_K_VS]},
         {"k_fs", &c_prog[ETR_TC_K_FS]}, {"k_spv", &c_prog[ETR_TC_K_SPV]}, {"draws_drop", &c_dr_drop}, {"draws_keep", &c_dr_keep}, {"idx_drop", &c_ix_drop},
         {"idx_keep", &c_ix_keep}, {"ab_drop", &c_ab_rec[0]}, {"ab_keep", &c_ab_rec[1]}, {"bindings", &c_bind}};
-    for (unsigned i = 0; i < sizeof t / sizeof *t; i++) if (!strcmp(t[i].n, nm)) return atomic_load(t[i].c);
-    return 0;
+    static const struct { const char *n; int k; } d[] = {{"draws_drop", TD_DR_DROP}, {"draws_keep", TD_DR_KEEP}, {"idx_drop", TD_IX_DROP}, {"idx_keep", TD_IX_KEEP}, {"ind_drop", TD_IND_DROP}};   // [5.15ж]
+    uint64_t extra = 0; for (unsigned i = 0; i < sizeof d / sizeof *d; i++) if (!strcmp(d[i].n, nm)) extra = td_sum(d[i].k);
+    for (unsigned i = 0; i < sizeof t / sizeof *t; i++) if (!strcmp(t[i].n, nm)) return atomic_load(t[i].c) + extra;
+    return extra;
 }
 void etr_vkn_tricull_test_reset(int mode, int records_dead) {
     g_inst = 1; g_mode = mode; g_dead = records_dead; g_ab = mode == 2; g_others = 0;
     for (int i = 0; i < ETR_TC_N; i++) { c_prog[i] = 0; c_told[i] = 0; }
     c_bind = c_dr_drop = c_dr_keep = c_ix_drop = c_ix_keep = c_ind_drop = c_ab_rec[0] = c_ab_rec[1] = 0;
+    memset(g_td, 0, sizeof g_td);   // [5.15ж]
     w_dr_drop = w_dr_keep = w_ix_drop = w_ix_keep = 0;
     memset(g_rec, 0, sizeof g_rec);
 }

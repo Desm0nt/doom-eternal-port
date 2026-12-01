@@ -412,6 +412,7 @@ void etr_vkn_ncull_install(void) {
         g_tests, g_min, g_par ? "on" : "off", g_bar ? "narrow" : "ALL_COMMANDS");
 }
 int etr_vkn_ncull_mode(void) { return g_mode; }
+int etr_vkn_ncull_noting(void) { return g_writer > 0; }   // [5.15ж 1.12] what _note / _gs_fed check first (the draw skips nc_fill without it)
 int etr_vkn_ncull_writer(void) {
     if (!g_inst || !g_mode) return 0;
     pthread_once(&g_once, init_once);
@@ -1016,7 +1017,7 @@ void etr_vkn_ncull_note(int ctx, VkCommandBuffer cb, uint64_t serial, const etr_
         const uint32_t need = in->count * 3 * in->isz;
         if (need > t_asm_cap) { uint8_t *nb = realloc(t_asm, need); if (nb) { t_asm = nb; t_asm_cap = need; } }
         const uint32_t na = need <= t_asm_cap ? etr_vkn_ncull_assemble(in->prim, (int)in->restart, in->rindex, (const void *)(uintptr_t)in->ib, in->isz, in->count, t_asm) : 0;
-        asm_in = *in; asm_in.not_list = 0; asm_in.ib = (uint64_t)(uintptr_t)t_asm; asm_in.count = na; asm_in.vs_key = 0;   // (vs_key 0: identity, the list is copied)
+        asm_in = *in; asm_in.not_list = 0; asm_in.ib = (uint64_t)(uintptr_t)t_asm; asm_in.count = na; asm_in.vs_key = 0; asm_in.vs_kind1 = 0;   // (vs_key 0: identity, the list is copied)
         in = &asm_in;
         atomic_fetch_add_explicit(&c_asm, 1, RLX); atomic_fetch_add_explicit(&c_asm_tris, na / 3, RLX);
     }
@@ -1097,7 +1098,7 @@ void etr_vkn_ncull_note(int ctx, VkCommandBuffer cb, uint64_t serial, const etr_
         atomic_fetch_add_explicit(&c_idx_copy, 1, RLX); atomic_fetch_add_explicit(&c_idx_copy_b, ib_bytes, RLX);
     }
     // the vertex shader, its position attribute, its rows: anything missing makes an identity packet
-    int kind = etr_vkn_ncull_vs_kind(in->vs_key); uint32_t fmt = 0;
+    int kind = in->vs_kind1 ? (int)in->vs_kind1 - 1 : etr_vkn_ncull_vs_kind(in->vs_key); uint32_t fmt = 0;   // [5.15ж] (the draw's program knows it)
     if (!kind) { atomic_fetch_add_explicit(&c_ident[ETR_NC_I_VS], 1, RLX); vsk_count(in->vs_key); }
     if (kind && in->divisor) { kind = 0; atomic_fetch_add_explicit(&c_ident[ETR_NC_I_INST], 1, RLX); }
     if (kind) {

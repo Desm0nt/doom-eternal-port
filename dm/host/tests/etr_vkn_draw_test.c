@@ -191,6 +191,7 @@ static const uint16_t k_nc_rows[2][2] = {{0, 0}, {255, 0}};
 int etr_vkn_ncull_writer(void) { return g_nc_writer; }
 int etr_vkn_ncull_vs_kind(uint64_t k) { (void)k; return g_nc_writer ? 1 : 0; }
 int etr_vkn_ncull_vs_rows(int kind, const uint16_t (**rows)[2]) { if (rows) *rows = kind == 1 ? k_nc_rows : NULL; return kind == 1 ? 2 : 0; }
+int etr_vkn_ncull_noting(void) { return 1; }   // [5.15ж] the mock takes every packet (the draw skips nc_fill without a writer)
 void etr_vkn_ncull_note(int ctx, VkCommandBuffer cb, uint64_t serial, const etr_vkn_ncull_in *in) {
     (void)ctx; (void)cb; (void)serial;
     if (g_nc_notes < 8) { g_nc_in[g_nc_notes] = *in; if (in->rows && in->nrows <= 2) memcpy(g_nc_rows[g_nc_notes], in->rows, in->nrows * 16); g_nc_in[g_nc_notes].rows = NULL; }
