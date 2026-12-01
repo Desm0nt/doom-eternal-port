@@ -51,6 +51,7 @@ enum { C_LOOPS, C_NOVIEW, C_SURF, C_P2, C_P1_SEEN, C_P1_NEW, C_P1_NOSTAMP, C_SKI
 static const char *const k_cn[C_N] = {"loops", "noview", "surf", "p2", "p1_seen", "p1_new", "p1_nostamp", "skin", "moved", "badbox", "bnd", "bnd_few", "bnd_noview", "bnd_nodepth",
                                       "bnd_refused", "bnd_draws", "vpdiff", "fb_read", "fb_vis", "fb_hid", "fb_stale", "spot", "runs"};
 static _Atomic uint64_t g_cn[C_N];
+_Static_assert(C_BADBOX < 16, "the loop's per-draw counters (hz_tls.cn)");
 static inline void CN(int k, uint64_t v) { atomic_fetch_add_explicit(&g_cn[k], v, RLX); }
 uint64_t etr_vkn_hiz_stat(const char *n) {
     for (int k = 0; k < C_N; k++) if (!strcmp(n, k_cn[k])) return atomic_load(&g_cn[k]);
@@ -67,6 +68,7 @@ typedef struct {
     const uint8_t *L; int vok, in_loop, surf, w; float m[16];
     uint32_t lo, idx; uint64_t r1;
     uint32_t bidx; uint64_t bframe; int bwhy; float box[6];   // the last surface's box (a W_Draw_C draws its pieces with the same one)
+    uint32_t cn[16];   // the per-draw counters of this thread's loop call (C_SURF .. C_BADBOX), added up at its end (no shared atomics a draw)
 } hz_tls;
 static __thread hz_tls t_hz;
 static int g_tview; static float g_tm[16];   // host tests: a view without the engine's view struct
@@ -174,19 +176,19 @@ static void fb_read(fbl *f) {
 int etr_vkn_hiz_take(int ctx, const etr_vkn_pkt *p, etr_vkn_hzd *hz) {
     hz_tls *t = &t_hz;
     if (!t->surf || !t->in_loop || !p || !hz || !etr_vkn_hiz_mode()) return 0;
-    CN(C_SURF, 1);
+    t->cn[C_SURF]++;
     uint32_t stamp = 0;
     if (p->wpl && p->has_pc) memcpy(&stamp, p->pc + ETR_PC16_FS_OFF, 4);   // (the writer's stamp: push constants, VIS_WPC=1)
-    if (!stamp) { CN(C_P1_NOSTAMP, 1); return 0; }
+    if (!stamp) { t->cn[C_P1_NOSTAMP]++; return 0; }
     fb_note(ctx, t->idx, stamp);
     const uint8_t h = g_hist ? atomic_load_explicit(&g_hist[t->idx], RLX) : 0;
-    if (h != 2) { CN(h ? C_P1_SEEN : C_P1_NEW, 1); return 0; }
+    if (h != 2) { t->cn[h ? C_P1_SEEN : C_P1_NEW]++; return 0; }
     if (!t->vok) return 0;
     const uint64_t now = frame_now();
     if (t->bidx != t->idx || t->bframe != now) { t->bidx = t->idx; t->bframe = now; t->bwhy = etr_vkn_hiz_box_of(t->L, t->lo, t->idx, t->r1, t->box); }
-    if (t->bwhy != ETR_HIZ_B_OK) { CN(t->bwhy == ETR_HIZ_B_SKIN ? C_SKIN : t->bwhy == ETR_HIZ_B_MOVED ? C_MOVED : C_BADBOX, 1); return 0; }
+    if (t->bwhy != ETR_HIZ_B_OK) { t->cn[t->bwhy == ETR_HIZ_B_SKIN ? C_SKIN : t->bwhy == ETR_HIZ_B_MOVED ? C_MOVED : C_BADBOX]++; return 0; }
     memcpy(hz->box, t->box, sizeof hz->box); hz->stamp = stamp; hz->flags = VKN_HIZ_F_BOX;
-    CN(C_P2, 1);
+    t->cn[C_P2]++;
     return 1;
 }
 
@@ -199,6 +201,7 @@ static uint64_t g_recn[VCTX_N];   // recordings begun (the spot check)
 void etr_vkn_hiz_loop_end(uint8_t *ctx) {
     hz_tls *t = &t_hz;
     const int was = t->in_loop; t->in_loop = 0; t->surf = 0;
+    for (int k = C_SURF; k <= C_BADBOX; k++) if (t->cn[k]) { CN(k, t->cn[k]); t->cn[k] = 0; }
     if (!was || !ctx || !etr_vkn_rec_cur) return;
     etr_vkn_rec *r = etr_vkn_rec_cur((void *)(uintptr_t)U64(ctx, 0x6c8));
     const int i = r && etr_vkn_rec_ctx_index ? etr_vkn_rec_ctx_index(r) : -1;
