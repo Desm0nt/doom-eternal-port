@@ -81,7 +81,8 @@ static const VkQueryPipelineStatisticFlags k_stats = VK_QUERY_PIPELINE_STATISTIC
     VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT | VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT | VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT;
 
 typedef struct span { VkPipeline pipe; uint32_t draws; } span;
-typedef struct slotq { VkQueryPool occ, st; uint32_t n; int pending; span *s; } slotq;
+typedef struct slotq { VkQueryPool occ, st; uint32_t n, reset, need, over; int pending; span *s; } slotq;   // reset: queries reset for this recording; need: the most
+                                                                                                          // asked by a recording of the slot; over: asked past reset
 typedef struct fctx { VkCommandBuffer cb; uint32_t slot; int open; uint32_t cur; VkPipeline pipe; slotq q[RING]; } fctx;
 static fctx g_c[ETR_FSPROG_CTX];
 static int g_stats = -1, g_precise;   // the device has pipelineStatisticsQuery / occlusionQueryPrecise (decided at the first armed recording)
@@ -209,9 +210,12 @@ void etr_vkn_fsprog_rec_begin(int ctx, VkCommandBuffer cb, uint32_t slot, uint64
     if (!q->s) q->s = calloc(ETR_FSPROG_QMAX, sizeof *q->s);
     if (!q->occ || !q->s) return;
     if (!q->st) ST(ETR_FSPROG_S_NOSTATS, 1);
-    vkCmdResetQueryPool(cb, q->occ, 0, ETR_FSPROG_QMAX);
-    if (q->st) vkCmdResetQueryPool(cb, q->st, 0, ETR_FSPROG_QMAX);
-    q->n = 0; q->pending = 0;
+    // as many queries reset as the slot asked last time + a quarter (a reset is a command per query on Turnip), half of the pool the first
+    // time; a recording that runs out counts "no room" and the next one of the slot resets more
+    uint32_t want = q->need ? q->need + q->need / 4 + 64 : ETR_FSPROG_QMAX / 2; if (want > ETR_FSPROG_QMAX) want = ETR_FSPROG_QMAX;
+    vkCmdResetQueryPool(cb, q->occ, 0, want);
+    if (q->st) vkCmdResetQueryPool(cb, q->st, 0, want);
+    q->n = 0; q->over = 0; q->pending = 0; q->reset = want;
     c->cb = cb; c->slot = slot % RING; c->open = 0; c->pipe = VK_NULL_HANDLE;
     ARM(ctx, 1); atomic_store_explicit(&etr_vkn_fsprog_live, 1, RLX);
     ST(ETR_FSPROG_S_ARMED, 1);
@@ -249,8 +253,9 @@ void etr_vkn_fsprog_bind(int ctx, VkCommandBuffer cb, VkPipeline p) {
     if (!p) return;
     if (!pass_open(ctx)) { ST(ETR_FSPROG_S_OUTSIDE, 1); return; }
     if (etr_vkn_vis_q_busy && etr_vkn_vis_q_busy(ctx)) { ST(ETR_FSPROG_S_YIELD, 1); return; }
-    if (q->n >= ETR_FSPROG_QMAX) { ST(ETR_FSPROG_S_NOROOM, 1); return; }
+    if (q->n >= q->reset) { ST(ETR_FSPROG_S_NOROOM, 1); q->over++; if (q->need < q->n + q->over) q->need = q->n + q->over; return; }
     const uint32_t k = q->n++;
+    if (q->n > q->need) q->need = q->n;
     q->s[k].pipe = p; q->s[k].draws = 1;
     vkCmdBeginQuery(cb, q->occ, k, g_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
     if (q->st) vkCmdBeginQuery(cb, q->st, k, 0);
