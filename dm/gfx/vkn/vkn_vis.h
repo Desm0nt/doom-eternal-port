@@ -208,6 +208,9 @@ enum { VKN_VIS_C_CNT_WORDS = 17 };
 // [5.15е 1.12] mode 1 checks one recording in VKN_VIS_C_CHK_EVERY per context (the check reads the whole region: ~1.5 ms a frame on the
 // phone when every recording was checked); mode 2 checks every one.
 enum { VKN_VIS_C_CHK_EVERY = 64 };
+// [5.15е 1.12] 1: the counter's regions (made from now on) in a HOST_CACHED|HOST_COHERENT type when the device has one (the CPU reads them
+// back every recording); 0: the old type (the first coherent one - write-combined on Turnip). Before the first vkn_vis_c_begin.
+void vkn_vis_c_cached_config(int on);
 
 typedef struct vkn_vis_stats {
     uint64_t q_begun, q_noroom, q_grown, resets, copies, copy_runs, fills, ts, ts_noroom, ts_dispatches, folds, fold_entries, list_full;

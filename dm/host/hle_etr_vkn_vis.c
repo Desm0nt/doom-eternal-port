@@ -126,6 +126,7 @@ static _Atomic int g_decided;
 static int g_scheme = -1, g_cpuq = 1, g_ts = 1, g_cond;   // in effect after the decision
 static const char *g_why = "";
 static int g_env_tsrc = -1, g_tsrc = 1; static const char *g_tsrc_why = "";   // [1.2 27.11] DM_VK_NATIVE_TS: 1 CPU, 0 GPU (old), 2 both + check
+static int g_env_cached = 1;   // [5.15е 1.12] DM_VK_NATIVE_VIS_CACHED (1 the counter regions in cached memory, 0 the old write-combined type)
 static int g_env_cnt = 1;   // [5.4б 30.11] DM_VK_NATIVE_RUNS_CNT (0 off, 1 the visible records of a series compacted on the GPU, 2 verify)
 static int g_env_fold = 1, g_fold;   // [2.2 27.11] DM_VK_NATIVE_VIS_FOLD as set / in effect (0 off, 1 the counter, 2 verify)
 static int g_env_wpc = 1, g_wpc;     // [5.13 30.11] DM_VK_NATIVE_VIS_WPC as set / in effect (0 the ring entry, 1 push constants, 2 verify)
@@ -193,6 +194,7 @@ static void decide_locked(void) {
     g_fold = g_opsvis ? 0 : g_env_fold;
     vkn_vis_c_config(g_fold, &dm_vk_bda_vkn && dm_vk_bda_vkn > 0);
     vkn_vis_c_cnt_config(g_fold ? g_env_cnt : 0, &dm_vk_indirect_count && dm_vk_indirect_count > 0);   // [5.4б 30.11]
+    vkn_vis_c_cached_config(g_env_cached);   // [5.15е 1.12]
     int s = g_env_vis;
     if (s < 0) {
         // [3.5 26.11] Turnip: "в" (the pre-pass flag; C5 fast30 its best run); Xclipse: "а"; the rest "б" (plan 4.6)
@@ -802,6 +804,7 @@ void etr_vkn_vis_install(const void *main_base, uint64_t main_size) {
     g_env_fold = env_int("DM_VK_NATIVE_VIS_FOLD", 1); if (g_env_fold < 0 || g_env_fold > 2) { LOG(RED "[vkn] DM_VK_NATIVE_VIS_FOLD=%d: not 0 / 1 / 2, 1 is used", g_env_fold); g_env_fold = 1; }   // [2.2 27.11]
     g_env_cnt = env_int("DM_VK_NATIVE_RUNS_CNT", 1); if (g_env_cnt < 0 || g_env_cnt > 2) { LOG(RED "[vkn] DM_VK_NATIVE_RUNS_CNT=%d: not 0 / 1 / 2, 1 is used", g_env_cnt); g_env_cnt = 1; }   // [5.4б 30.11]
     g_vis_split = env_int("DM_VK_NATIVE_VIS_SPLIT", 1) != 0;   // [fast40]
+    g_env_cached = env_int("DM_VK_NATIVE_VIS_CACHED", 1) != 0;   // [5.15е 1.12]
     g_env_wpc = env_int("DM_VK_NATIVE_VIS_WPC", 1); if (g_env_wpc < 0 || g_env_wpc > 2) { LOG(RED "[vkn] DM_VK_NATIVE_VIS_WPC=%d: not 0 / 1 / 2, 1 is used", g_env_wpc); g_env_wpc = 1; }   // [5.13 30.11]
     int bad = 0, n = 0;
     if (g_mode == VKN_NATIVE) {

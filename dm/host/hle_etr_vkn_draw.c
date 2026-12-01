@@ -263,7 +263,7 @@ void etr_vkn_fault_note(int what, uint64_t n) __attribute__((weak));
 void etr_vkn_fault_mark_written(vkn_img *im) __attribute__((weak));
 int etr_vkn_stale_sampled(const vkn_img *im, uint32_t id, int ctx, int compute) __attribute__((weak));   // [pic29] hle_etr_vkn_stale.c
 void etr_vkn_stale_draw_key(uint64_t key) __attribute__((weak));   // [С4/1 fast30]
-static __thread int t_draw_ctx = -1;   // [pic29] the context whose draw resolve() runs
+// [5.15е] int t_draw_ctx = -1; -> t_D (dtls)   // [pic29] the context whose draw resolve() runs
 void etr_vkn_fault_draw(int ctx, uint64_t rid, uint64_t key, int indirect, uint32_t count) __attribute__((weak));
 // ---- package 2.6's interface (dm/host/hle_etr_vkn_vis.h; work/wave2-brief.md). Weak no-ops for a link without it. ----
 __attribute__((weak)) int etr_vkn_vis_draw_begin(etr_vkn_rec *r) { (void)r; return 0; }
@@ -1243,7 +1243,7 @@ typedef struct { VkDescriptorType t; VkBuffer buf; uint64_t off, range; VkImageV
 // sink = the zeroed storage block of the recording
 typedef struct { uint8_t vol, sink, tex, k[3]; uint32_t t; vkn_img *im; } rinfo;
 typedef struct { uint64_t a, b, c; } bin;   // a binding's inputs
-static __thread struct { int armed, pool, pw, rr; uint64_t lo, hi; } t_s0;   // [dl 28.11] SET0FAST: what resolve_one / buf_desc saw (the rebase's facts)
+// [5.15е] struct { int armed, pool, pw, rr; uint64_t lo, hi; } t_s0; -> t_D (dtls)   // [dl 28.11] SET0FAST: what resolve_one / buf_desc saw (the rebase's facts)
 typedef struct memo {
     const struct gprog *g; VkDescriptorSetLayout dsl; uint64_t rec, mgen, tgen, sgen, used; VkDescriptorSet set; uint32_t cap; int ok;
     // [5.15б 30.11] the memo's WINDOW set (REC1's rule): valid while wok and no binding changed what the window set holds (s0_run clears
@@ -1307,6 +1307,10 @@ typedef struct dctx {
     struct r1tc *r1tc; struct r1hc *r1hc;   // [5.15г] DM_VK_NATIVE_REC1_S0: the texture cache, the heap answers (made on first use)
     uint32_t rn_n; int rn_fold, rn_bk, rn_wr; VkCommandBuffer rn_cb; uint64_t rn_rid; VkBuffer rn_buf; uint64_t rn_off; const uint32_t *rn_cpu; VkPipeline rn_pipe;
     uint8_t *r1_cc; uint64_t r1_co;
+    // [5.15е 1.12] were thread-locals (a context records on one thread at a time; the leaves that read them have c - no TLSDESC call)
+    struct { int armed, pool, pw, rr; uint64_t lo, hi; } s0t;   // t_s0 [dl 28.11] SET0FAST: what resolve_one / buf_desc saw (the rebase's facts)
+    int uw_quiet;                                               // t_uw_quiet: the word reads are not counted (the dump, a binding bin_of counted)
+    int draw_ctx;                                               // t_draw_ctx [pic29]: the context whose draw resolve() runs (set before every resolve)
     uint64_t k[K_N] __attribute__((aligned(64)));   // the per-draw counters of this context (one writer)
 } dctx;
 static dctx g_dc[CTX_N];
@@ -1385,6 +1389,45 @@ static int ring_alloc(dctx *c, uint64_t n, uint64_t align, VkBuffer *buf, uint64
 
 // ---------------------------------------------------------------- descriptors of a draw
 typedef struct { rdesc d[NBG]; uint32_t nd; int reason; } resolved;
+typedef struct r1sig { uint64_t buf, off, range, img; uint32_t t; uint8_t kind; } r1sig;
+// [5.15е 1.12] This file's thread-local variables in one block: in a dlopen'ed library every __thread variable is reached through its
+// own TLSDESC call (bionic's tlsdesc_resolver_dynamic, ~3 % of the CPU on the phone); one block = one call a function (DTLS at its top).
+typedef struct dtls {
+    vkn_img **shc_ims;            // t_shc_ims [4.6]
+    int r1_defer, mx_r1, rn_wr, r1_took;   // t_r1_defer [5.15б], t_mx_r1 [5.15], t_rn_wr [5.4в], t_r1_took
+    etr_vkn_dynv emit_dv; VkCommandBuffer emit_cb;   // t_emit_dv / t_emit_cb
+    const resolved *last_rs;      // t_last_rs [3.6б]
+    bin s0_ins[NBG]; uint8_t s0_cls[NBG];   // hle_etr_vkn_set0.inc s0 memo branch
+    resolved sf_rs;
+    resolved sf_rv;
+    resolved r1_rw;
+    r1sig r1_cur[NBG];
+    etr_vkn_pkt r1_an;
+    etr_vkn_pkt pk1;
+    uint32_t reuse_n;
+    resolved post_rs;
+    resolved body_rs;
+    etr_vkn_pkt p2pkt;
+    etr_vkn_mx p2mx;
+    etr_vkn_pkt body_pkt;
+    etr_vkn_mx r1x;
+    etr_vkn_mx smx;
+    etr_vkn_mx mx;
+    etr_vkn_pkt pn;
+} dtls;
+static __thread dtls t_D;
+#define DTLS dtls *const D __attribute__((unused)) = &t_D
+#define t_draw_ctx (c->draw_ctx)
+#define t_s0 (c->s0t)             // ([5.15е] in dctx: c)
+#define t_uw_quiet (c->uw_quiet)
+#define t_shc_ims (D->shc_ims)
+#define t_r1_defer (D->r1_defer)
+#define t_mx_r1 (D->mx_r1)
+#define t_rn_wr (D->rn_wr)
+#define t_r1_took (D->r1_took)
+#define t_emit_dv (D->emit_dv)
+#define t_emit_cb (D->emit_cb)
+#define t_last_rs (D->last_rs)
 // [fast32 26.11] UpdateUniformBuffer runs in GPU order on NVN and route B never writes its bytes into the game's memory (they live in the
 // context's overlays: the 16-byte push block / a ring copy). A CPU read of a UBO word at record time (a bindless texture handle, an SSBO
 // address in a UBO) must see an update recorded earlier in this recording, as the old path's ubo_word does (xbg_game.cpp: zcst::overlay_read
@@ -1392,7 +1435,7 @@ typedef struct { rdesc d[NBG]; uint32_t nd; int reason; } resolved;
 // 0 = the game's memory only (fast32). [3.14] the context is passed in (was a thread-local); the memory word's check goes through the
 // window "pool of the last word" / the context's lookup cache; the read counters are per context.
 static int g_uboword = 1;
-static _Atomic uint64_t c_ov_inner; static _Atomic int g_ov_inner_told; static __thread int t_uw_quiet;   // (the dump reads without counting)
+static _Atomic uint64_t c_ov_inner; static _Atomic int g_ov_inner_told; /* [5.15е] t_uw_quiet -> t_D */   // (the dump reads without counting)
 static int ov_word(const dctx *c, uint64_t a, uint32_t *out) {   // the newest update of this recording covering the 4 bytes at a: 1 = found
     if (!c) return 0;
     for (uint32_t k = 0; k < c->nov; k++) {
@@ -1664,8 +1707,9 @@ static int resolve_one(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, float
     }
     return 0;
 }
-static __thread vkn_img **t_shc_ims;   // [4.6 27.11] resolve: the image of every binding (the shadow cache's signature reads their write counters)
+// [5.15е] vkn_img **t_shc_ims; -> t_D (dtls)   // [4.6 27.11] resolve: the image of every binding (the shadow cache's signature reads their write counters)
 static int resolve(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, float vw, float vh, resolved *rs) {
+    DTLS;   // [5.15е]
     rs->nd = 0;
     VkSampler defs = VK_NULL_HANDLE; rinfo ri;
     for (int i = 0; i < g->nb; i++) { if (resolve_one(c, g, st, vw, vh, i, &rs->d[rs->nd], &ri, &defs)) return -1; if (t_shc_ims) t_shc_ims[rs->nd] = ri.im; rs->nd++; }
@@ -1710,6 +1754,7 @@ static int desc_same(const rdesc *a, const rdesc *b) {   // the set's content (d
            a->gen == b->gen && a->dynamic == b->dynamic;
 }
 static void replay(dctx *c, const rinfo *ri) {   // a reused binding: its counters and image side effects as resolve_one would have done them
+    DTLS;   // [5.15е]
     for (int j = 0; j < 3 && ri->k[j]; j++) kadd(c, ri->k[j] - 1, 1);
     if (ri->sink && etr_vkn_fault_note) etr_vkn_fault_note(ETR_FN_SINK_DRAW, 1);
     if (ri->tex == 1 && ri->im) { if (etr_vkn_fault_mark_written) etr_vkn_fault_mark_written(ri->im); vkn_img_stamp_by(ri->im, t_draw_ctx, VKN_WK_STORAGE_DRAW);
@@ -1751,7 +1796,7 @@ static int r1_wsame(const gprog *g, int qk, uint32_t k, uint64_t bl, const rdesc
     const uint64_t wa = r1_wq(a); return wa && wa == r1_wq(b);
 }
 static uint64_t r1_blmask(const gprog *g) { uint64_t bl = 0; if (g->mrg.ok && g->mrg.ntex) for (uint32_t t = 0; t < g->mrg.ntex && t < ETR_MRG_TEXN; t++) if (g->mrg.tb[t] < 64) bl |= 1ull << g->mrg.tb[t]; return bl; }
-static __thread int t_r1_defer;   // [5.15б 30.11] draw_body: this draw will likely go through the record - s0_run need not make its full set (deferred)
+// [5.15е] int t_r1_defer; -> t_D (dtls)   // [5.15б 30.11] draw_body: this draw will likely go through the record - s0_run need not make its full set (deferred)
 // [5.15г 30.11] DM_VK_NATIVE_REC1_S0 (hle_etr_vkn_rec1.h). A record draw reads its bindless textures from the heaps by handle: its window set
 // never holds them (r1_wsame). So the memo of such a draw is keyed WITHOUT them (one memo a program and window content, hot in the cache
 // across a series, instead of one per material, cold), and each texture binding whose handle differs from the memo's is answered by the
@@ -2005,7 +2050,7 @@ static int ceil_zero(dctx *c, VkCommandBuffer cb, uint32_t n, uint32_t count) {
     etr_vkn_ceil_note(ETR_CEIL_N_ZERO, n);
     return 1;
 }
-static __thread etr_vkn_dynv t_emit_dv; static __thread VkCommandBuffer t_emit_cb;
+// [5.15е] etr_vkn_dynv t_emit_dv; VkCommandBuffer t_emit_cb; -> t_D (dtls)
 static int emit_core(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int first, int first_index, VkBuffer rb, VkDeviceSize ro, uint32_t *rw);
 int etr_vkn_draw_emit(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int first, int first_index) { return emit_core(ctx, cb, p, first, first_index, VK_NULL_HANDLE, 0, NULL); }
 // [2.2 27.11] the same draw from a record of the visibility counter (hle_etr_vkn_merge.c: a single draw of a run under a "в" condition);
@@ -2013,6 +2058,7 @@ int etr_vkn_draw_emit(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int fir
 int etr_vkn_draw_emit_rec(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int first, VkBuffer rb, VkDeviceSize ro, uint32_t *rw);
 int etr_vkn_draw_emit_rec(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int first, VkBuffer rb, VkDeviceSize ro, uint32_t *rw) { return emit_core(ctx, cb, p, first, 0, rb, ro, rw); }
 static int emit_core(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int first, int first_index, VkBuffer rb, VkDeviceSize ro, uint32_t *rw) {
+    DTLS;   // [5.15е]
     if (ctx < 0 || ctx >= CTX_N || !cb || !p) return 0;
     dctx *c = &g_dc[ctx]; int out = 0;
     if (c->cb != cb) return 0;   // (another recording: nothing of it can be bound here)
@@ -2054,6 +2100,7 @@ static int emit_core(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int firs
 // 0, 0} - the index buffer is bound at the draw's offset; indirect: a copy of the engine's record by device address at the apply), its
 // condition in the entry. 0 = *rb / *ro hold the record; -1 = draw as before (not armed - that arms the next recording -, full, no address)
 static int fold_rec(int i, uint32_t cw, int ind, int count, uint32_t fi, int32_t vo, VkBuffer abuf, uint64_t aoff, VkBuffer *rb, VkDeviceSize *ro, uint32_t tag) {   // ([5.12] fi: firstIndex)
+    DTLS;   // [5.15е]
     uint64_t src = 0;
     if (ind && !(src = etr_vkn_vis_fold_src(abuf, aoff))) return -1;
     uint32_t *w, k;
@@ -2065,7 +2112,7 @@ static int fold_rec(int i, uint32_t cw, int ind, int count, uint32_t fi, int32_t
     etr_vkn_vis_fold_note(ind ? ETR_VIS_F_IND : ETR_VIS_F_ONE, 1);
     return 0;
 }
-void etr_vkn_draw_emit_end(int ctx) { if (t_emit_cb) etr_vkn_state_dyn_left(ctx, t_emit_cb, &t_emit_dv); t_emit_cb = VK_NULL_HANDLE; }
+void etr_vkn_draw_emit_end(int ctx) { DTLS; if (t_emit_cb) etr_vkn_state_dyn_left(ctx, t_emit_cb, &t_emit_dv); t_emit_cb = VK_NULL_HANDLE; }
 // [3.6б 27.11] a merged run (hle_etr_vkn_merge.c): the merged pipeline, the first draw's dynamic state, heaps and writer set, the WINDOW set
 // at the first draw's dynamic offsets, the first draw's streams, the records at ETR_MRG_REC_BINDING, the index buffer at 0, one
 // vkCmdDrawIndexedIndirect over the n commands (stride 20) - through the same bound-state caches as etr_vkn_draw_emit. 0 = recorded.
@@ -2079,6 +2126,7 @@ int etr_vkn_draw_ring(int ctx, uint64_t bytes, VkBuffer *buf, VkDeviceSize *off,
 // [1.4 27.11] the vertexOffset V0 a run of first draw p would be drawn with (its draws' own k in kmin..kmax): its commands and records carry
 // V0 + k (hle_etr_vkn_merge.c flush_run); 0 = folded (*v0 set), -1 = not folded (*v0 = 0: the streams at the first draw's offsets)
 int etr_vkn_draw_run_v0(int ctx, const etr_vkn_pkt *p, int32_t kmin, int32_t kmax, int32_t *v0) {
+    DTLS;   // [5.15е]
     *v0 = 0;
     if (ctx < 0 || ctx >= CTX_N || !p) return -1;
     vbplan vp; vb_pkt(&g_dc[ctx], p, 0, kmin, kmax, 1u << ETR_MRG_REC_BINDING, 0, &vp);
@@ -2088,6 +2136,7 @@ int etr_vkn_draw_run_v0(int ctx, const etr_vkn_pkt *p, int32_t kmin, int32_t kma
 }
 static int emit_run(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr_vkn_mx *x, uint32_t n, VkBuffer cbuf, VkDeviceSize coff, VkBuffer rbuf, VkDeviceSize roff,
                     int vb1, int32_t kmin, int32_t kmax, int32_t v0) {
+    DTLS;   // [5.15е]
     if (ctx < 0 || ctx >= CTX_N || !cb || !p || !x || !x->mpipe || !x->wset || n < 2) return -1;
     dctx *c = &g_dc[ctx];
     if (c->cb != cb) return -1;
@@ -2211,9 +2260,11 @@ static void pc_verify(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, const 
 // [3.14 26.11] The program set by content (the header): the memo of g in this context; every binding's inputs against the memo's, a changed
 // or never-reusable one resolved alone; the memo's set when no descriptor changed. =2: the full resolve of today too, compared, and drawn.
 static _Atomic uint32_t g_v_told;
-static __thread const resolved *t_last_rs;   // [3.6б 27.11] the descriptors of the draw's set (its window set is made from them)
+// [5.15е] const resolved *t_last_rs; -> t_D (dtls)   // [3.6б 27.11] the descriptors of the draw's set (its window set is made from them)
 static int draw_set_fast(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int i, float vw, float vh, VkDescriptorSet *setp, uint32_t *ndynp, uint32_t *dyn) {
-    static __thread resolved rs;
+    DTLS;   // [5.15е]
+#define rs (D->sf_rs)
+    /* [5.15е] -> t_D */
     t_last_rs = NULL;
     t_draw_ctx = i;   // [pic29]
     if (etr_vkn_stale_draw_key) etr_vkn_stale_draw_key(g->skey[4] ? g->skey[4] : g->skey[0]);   // [С4/1 fast30]
@@ -2261,7 +2312,8 @@ static int draw_set_fast(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int
     for (uint32_t k = 0; k < rs.nd && ndyn < NDYN; k++) if (rs.d[k].dynamic) dyn[ndyn++] = rs.d[k].dyn;
     t_last_rs = &rs;
     if (g_fast == 2 && m) {   // verify: today's full resolve of the same draw (drawn), compared binding by binding
-        static __thread resolved rv;
+#define rv (D->sf_rv)
+        /* [5.15е] -> t_D */
         VkDescriptorSet set2;
         if (resolve(c, g, st, vw, vh, &rv) || !(set2 = set_for(c, g, &rv))) return -1;
         int bad = -1, vols = 0; uint32_t n2 = 0, dyn2[NDYN];
@@ -2288,6 +2340,8 @@ static int draw_set_fast(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int
     *setp = set; *ndynp = ndyn;
     return 0;
 }
+#undef rv
+#undef rs
 // [ghost2 27.11] DM_VK_NATIVE_FBBREAK (vkn_rpass.c vkn_rp_feedback): before the draw, every image its program reads that is a target of
 // the current set - the pass ends first when it already wrote that target (the old path's prepare_read). Needs the draw's memo (the
 // DRAWFAST path, the default); a draw without one is counted (c_fb_nomemo).
@@ -2334,6 +2388,7 @@ static int dd_take(int j) {   // a dump allowed now (3 per window of 10 s)
     return atomic_fetch_sub(&g_dd_left[j], 1) > 0;
 }
 static void draw_dump(dctx *c, etr_vkn_rec *r, int i, const gprog *g, const etr_vkn_ops_ctx *st, const vkn_rp_info *pi, int count, uint64_t ib, uint64_t ind, int isz) {
+    DTLS;   // [5.15е]
     static const char *const kc[ETR_CTX_GAME] = {"MAIN", "VIEW_MAIN", "MVP_CULLING", "STREAMING", "CLUSTER_SETUP_SHADOWS", "DEPTH_OCCLUSION", "CLUSTER_SETUP_TILES", "OPAQUE",
                                           "GPU_PARTICLE_SIMULATE", "LIGHTATLAS_FOG_DEFERRED", "EMISSIVE_BLEND", "POST_PROCESS_GUI", "END_FRAME"};
     char b[4608]; int k = 0;
@@ -2397,6 +2452,7 @@ static void draw_dump(dctx *c, etr_vkn_rec *r, int i, const gprog *g, const etr_
 // [ghost 27.11] DM_VK_NATIVE_DRAWDUMP_RT (hle_etr_vkn_rtdump.c): a draw into a set holding a listed image, one short line: program keys,
 // context, the set's images, viewport, scissor, the state word, count, every texture binding -> id -> our image (last writer, age)
 static void rt_line(dctx *c, etr_vkn_rec *r, int i, const gprog *g, const etr_vkn_ops_ctx *st, int count, uint64_t ind) {
+    DTLS;   // [5.15е]
     static const char *const kc[ETR_CTX_GAME] = {"MAIN", "VIEW_MAIN", "MVP_CULLING", "STREAMING", "CLUSTER_SETUP_SHADOWS", "DEPTH_OCCLUSION", "CLUSTER_SETUP_TILES", "OPAQUE",
                                           "GPU_PARTICLE_SIMULATE", "LIGHTATLAS_FOG_DEFERRED", "EMISSIVE_BLEND", "POST_PROCESS_GUI", "END_FRAME"};
     char b[2400]; int k = 0;
@@ -2445,6 +2501,7 @@ void etr_vkn_draw_cur(int ctx, uint64_t *key, int *kind, uint32_t *count, int *i
 // window at a base below the block (inside the pool), so a block near its pool's end (its range cut there) shares the window set of its
 // neighbours; po / pr (r1): the block's pool start / end as buffer offsets (the base's bounds).
 static VkDescriptorSet window_set(dctx *c, const gprog *g, VkDescriptorSet set, uint16_t *rows, uint16_t *win, int r1, uint32_t *po, uint32_t *pr) {
+    DTLS;   // [5.15е]
     const resolved *rs = t_last_rs;
     memo *mm = r1 && g_set0 && c->last_m && c->last_m->g == g ? c->last_m : NULL;   // [5.15б] REC1's window set by the memo (the full set may be deferred)
     if (!rs || rs->nd != g->nb || (!set && !mm)) return VK_NULL_HANDLE;
@@ -2478,7 +2535,8 @@ static VkDescriptorSet window_set(dctx *c, const gprog *g, VkDescriptorSet set, 
     if (!mm && c->wc[h].wset && c->wc[h].set == set && c->wc[h].sgen == c->sgen && c->wc[h].mask == mask && c->wc[h].wsig == wsig) { KA(c, c_mw_hit, 1); return c->wc[h].wset; }
     VkDescriptorSet ws = set;
     if (mask || !set) {
-        static __thread resolved rw; rw.nd = rs->nd; rw.reason = rs->reason; memcpy(rw.d, rs->d, sizeof *rw.d * rs->nd);   // [5.15б] (the used entries only)
+#define rw (D->r1_rw)
+        /* [5.15е] -> t_D */ rw.nd = rs->nd; rw.reason = rs->reason; memcpy(rw.d, rs->d, sizeof *rw.d * rs->nd);   // [5.15б] (the used entries only)
         q = 0; for (uint32_t k = 0; k < rw.nd; k++) if (rw.d[k].dynamic) {
             if (q < 62 && (bmask >> q & 1)) { rdesc *z = &rw.d[k]; z->buf = g_zero.buf; z->off = g_zero.off; z->range = 256; z->dyn = 0; z->src = NULL; z->room = z->back = 0; }   // [5.15в]
             else if (mask >> q & 1) rw.d[k].range = wb[q];
@@ -2499,10 +2557,12 @@ static VkDescriptorSet window_set(dctx *c, const gprog *g, VkDescriptorSet set, 
     c->wc[h].set = set; c->wc[h].wset = ws; c->wc[h].sgen = c->sgen; c->wc[h].mask = mask; c->wc[h].wsig = wsig;
     return ws;
 }
-static __thread int t_mx_r1;   // [5.15 30.11] mx_fill for a REC1 draw: no census hash of its sets (the merge's "why a run ended" only)
+#undef rw
+// [5.15е] int t_mx_r1; -> t_D (dtls)   // [5.15 30.11] mx_fill for a REC1 draw: no census hash of its sets (the merge's "why a run ended" only)
 // [5.15б 30.11] the full program set of a draw whose set s0_run deferred (t_r1_defer), when it goes the old path after all: by content as
 // s0_run would have made it (the memo keeps it); VK_NULL_HANDLE = no set
 static VkDescriptorSet r1_full_set(dctx *c, int i, const gprog *g) {
+    DTLS;   // [5.15е]
     const resolved *rs = t_last_rs;
     if (!rs || rs->nd != g->nb) return VK_NULL_HANDLE;
     KA(c, c_mm_look, 1);
@@ -2513,6 +2573,7 @@ static VkDescriptorSet r1_full_set(dctx *c, int i, const gprog *g) {
 }
 static void mx_fill(etr_vkn_mx *x, dctx *c, const gprog *g, const vkn_pso_key *pk, const etr_vkn_state_bind *bnd, const vkn_rp_info *pi, VkDescriptorSet set,
                     int wv, const etr_vkn_vis_writer *w, uint32_t si) {
+    DTLS;   // [5.15е]
     memset(x, 0, sizeof *x);
     x->mp = &g->mrg;
     const vkn_pso_vtx *v = vkn_pso_vtx_get(pk->vtx);
@@ -2619,7 +2680,7 @@ static void r1_anchor(dctx *c, VkCommandBuffer cb, const etr_vkn_pkt *p, const e
 static _Atomic uint32_t g_r1_told;
 // [5.15б 30.11] a binding as the window set holds it (hle_etr_vkn_rec1.h "the window"): its kind, buffer, offset, range (a windowed block:
 // its window), image; the census compares an anchor's with a draw whose window set differs
-typedef struct r1sig { uint64_t buf, off, range, img; uint32_t t; uint8_t kind; } r1sig;
+// [5.15е] (r1sig is defined before dtls)
 static uint32_t r1_sigs(const gprog *g, const etr_vkn_mx *x, const resolved *rs, r1sig *o) {
     uint64_t bl = 0; if (g->mrg.ok && g->mrg.ntex) for (uint32_t t = 0; t < g->mrg.ntex && t < ETR_MRG_TEXN; t++) if (g->mrg.tb[t] < 64) bl |= 1ull << g->mrg.tb[t];
     uint32_t q = 0;
@@ -2641,9 +2702,11 @@ static uint32_t r1_sigs(const gprog *g, const etr_vkn_mx *x, const resolved *rs,
 }
 static _Atomic uint32_t g_r1_set_told;
 static void r1_set_cmp(dctx *c, int i, const gprog *g, const etr_vkn_pkt *p, const etr_vkn_mx *x) {   // a bind for ETR_R1_SET against a sampled anchor
+    DTLS;   // [5.15е]
     const resolved *rs = t_last_rs;
     if (!c->r1_sig_ok || !rs || !c->r1_sig || c->r1_sg != g) return;
-    static __thread r1sig cur[NBG];
+#define cur (D->r1_cur)
+    /* [5.15е] -> t_D */
     const uint32_t n = r1_sigs(g, x, rs, cur);
     int kind = ETR_R1_K_SAME, field = ETR_R1_F_OTHER, kk = -1;
     if (c->r1a.ndyn != p->ndyn || n != c->r1_signd) kind = ETR_R1_K_NDYN;
@@ -2662,9 +2725,11 @@ static void r1_set_cmp(dctx *c, int i, const gprog *g, const etr_vkn_pkt *p, con
             (unsigned long long)(uintptr_t)b->buf, (unsigned long long)b->off, (unsigned long long)b->range, b->dyn, b->room, b->back, (unsigned long long)(uintptr_t)b->view);
     }
 }
+#undef cur
 // [5.15б] the new anchor of draw p: each windowed delta block (REC1's rule: x->pr) at its window base (etr_vkn_rec1_base: up to the context's
 // slack below the block, inside the pool); *an = p with those offsets. -1 = no base (the old path draws it, counted)
 static int r1_based(dctx *c, int i, const gprog *g, const etr_vkn_pkt *p, const etr_vkn_mx *x, etr_vkn_pkt *an) {
+    DTLS;   // [5.15е]
     if (!c->r1_bk_init) { const int b = etr_vkn_rec1_back ? etr_vkn_rec1_back() : -1; c->r1_back = b >= 0 ? (uint32_t)b : 8192; c->r1_bk_init = 1; c->r1_nb = c->r1_na = 0; }
     const etr_vkn_mprog *mp = x->mp; int below = 0;
     *an = *p;
@@ -2723,8 +2788,9 @@ static void rn_close(dctx *c, int i, int why) {
         vkCmdDrawIndexedIndirect(c->rn_cb, c->rn_buf, c->rn_off, n, 20);
 }
 void etr_vkn_draw_runs_close(int ctx, int why) { if (ctx >= 0 && ctx < CTX_N && g_dc[ctx].rn_n) rn_close(&g_dc[ctx], ctx, why); }
-static __thread int t_rn_wr;   // [5.4в] rec1_draw's draw is a "в" writer
+// [5.15е] int t_rn_wr; -> t_D (dtls)   // [5.4в] rec1_draw's draw is a "в" writer
 static void rn_add(dctx *c, int i, VkCommandBuffer cb, int fold, VkBuffer buf, uint64_t off, const uint32_t *cpu, VkPipeline pipe) {
+    DTLS;   // [5.15е]
     if (!c->rn_n) { c->rn_wr = t_rn_wr; c->rn_fold = fold; c->rn_cb = cb; c->rn_rid = c->rid; c->rn_buf = buf; c->rn_off = off; c->rn_cpu = cpu; c->rn_pipe = pipe; }
     c->rn_n++;
     etr_vkn_runs_note(i, ETR_RN_S_DRAWS, 1);
@@ -2767,6 +2833,7 @@ static uint64_t rn_binds(const dctx *c) {   // =2: the binds counted so far (a j
 }
 static _Atomic uint32_t g_rn_told;
 static int rec1_draw(dctx *c, int i, VkCommandBuffer cb, etr_vkn_rec *r, const gprog *g, const etr_vkn_pkt *p, const etr_vkn_mx *x, int cplain, int vq) {   // vq: other visibility work
+    DTLS;   // [5.15е]
     const int m = rec1_mode();
     const int why = etr_vkn_merge_alone(p, x);
     if (why) { etr_vkn_rec1_note_old(i, ETR_R1_O_ALONE + why); return 0; }
@@ -2777,7 +2844,8 @@ static int rec1_draw(dctx *c, int i, VkCommandBuffer cb, etr_vkn_rec *r, const g
     if (!c->r1_ok || c->r1_cb != cb || c->r1_rid != c->rid) bw = ETR_R1_FIRST;
     else if (m == 1 && (c->set != c->r1ax.wset || c->set_pl != c->r1a.pl || c->ndyn != c->r1a.ndyn || memcmp(c->dyn, c->r1a.dyn, sizeof *c->dyn * c->r1a.ndyn))) bw = ETR_R1_GONE;
     else bw = etr_vkn_rec1_keep2(&c->r1a, &c->r1ax, p, x, &bq);
-    static __thread etr_vkn_pkt an;   // [5.15б] the new anchor: p at its window bases
+#define an (D->r1_an)
+    /* [5.15е] -> t_D */   // [5.15б] the new anchor: p at its window bases
     if (bw) { r1_bind_note(c, i, g, p, x, bw, bq); if (r1_based(c, i, g, p, x, &an)) return 0; }
     const int nch = !c->r1_rok || c->r1_rcb != cb || c->r1_rrid != c->rid || c->r1_stride != stride || c->r1_j >= (c->r1_cap ? c->r1_cap : ETR_R1_CHUNK);
     // [5.15г 30.11] DM_VK_NATIVE_REC1_CHUNK: a chunk that filled up (same recording, same record size) is followed by one twice as big (a
@@ -2904,14 +2972,17 @@ static int rec1_draw(dctx *c, int i, VkCommandBuffer cb, etr_vkn_rec *r, const g
     c->r1_j++; etr_vkn_rec1_note(i, ETR_R1_S_DRAWS, 1);
     return 1;
 }
+#undef an
 // [5.15 30.11] the draw path's CPU of the own-loop draws, 1 of 64 a context timed (the census: record against old path)
-static __thread int t_r1_took;
+// [5.15е] int t_r1_took; -> t_D (dtls)
 static inline uint64_t r1_t0(dctx *c, int i) {
+    DTLS;   // [5.15е]
     if (!etr_vkn_rec1_note || etr_vkn_ceil_pass(i) < 0 || (c->r1_tn++ & 63)) return 0;
     t_r1_took = 0;
     return vkn_now_ns();
 }
 static inline void r1_t1(int i, uint64_t t0) {
+    DTLS;   // [5.15е]
     if (!t0) return;
     const uint64_t dt = vkn_now_ns() - t0;
     etr_vkn_rec1_note(i, t_r1_took ? ETR_R1_S_T_R1N : ETR_R1_S_T_OLDN, 1); etr_vkn_rec1_note(i, t_r1_took ? ETR_R1_S_T_R1NS : ETR_R1_S_T_OLDNS, dt);
@@ -2968,6 +3039,7 @@ static void shc_sig(dctx *c, const gprog *g, const resolved *rs, vkn_img *const 
 static int shc_try(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, const uint8_t *ctx, const gprog *g, const etr_vkn_ops_ctx *st, const resolved *rs,
                    vkn_img *const *ims, vkn_img *atlas, int prim, int itype, int count, uint64_t ib, uint64_t isz, uint64_t ind, VkBuffer ibuf, uint64_t ioff,
                    VkDescriptorSet set, uint32_t ndyn, const uint32_t *dyn, int ever, const float vp[4], const int32_t sc[4]) {
+    DTLS;   // [5.15е]
     const int why = !rs ? ETR_SHC_B_NORES : ind ? ETR_SHC_B_INDIRECT
                   : !etr_vkn_vis_draw_plain(r) || (etr_vkn_vis_writer_would && etr_vkn_vis_writer_would(r)) ? ETR_SHC_B_VIS
                   : g->mod[4] && fs_storage(g) ? ETR_SHC_B_FSSTORE : g->gs_mod ? ETR_SHC_B_GS : ETR_SHC_B_OK;
@@ -2994,7 +3066,8 @@ static int shc_try(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, const uin
                               .mod = g->mod, .vs_inputs = g->vs_inputs, .prog_id = (uint64_t)(uintptr_t)g, .dry = 1};
     const VkPipeline pipe = rp ? etr_vkn_state_draw(ctx, i, cb, prim, &bnd) : VK_NULL_HANDLE;
     if (!pipe) { etr_vkn_shc_dirty(i, ETR_SHC_B_PIPE); return 0; }
-    static __thread etr_vkn_pkt pkt;
+#define pkt (D->pk1)
+    /* [5.15е] -> t_D */
     etr_vkn_pkt *q = &pkt;
     memset(q, 0, offsetof(etr_vkn_pkt, dyn));
     const uint32_t si = g->heaps ? 2 : 0;
@@ -3034,6 +3107,7 @@ static int shc_try(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, const uin
     KA(c, c_draw, 1);
     return 1;
 }
+#undef pkt
 // [3.15б 27.11] A pre-pass draw whose culling geometry stage left the pipeline, recorded now: what the dropped stage would have appended
 // is handed to the compute cull (hle_etr_vkn_ncull.c) - the GS word as its uniform slot shows it now (overlays first: the 16 bytes of
 // this draw), the GS's storage slots 0 / 1 (records, compacted lists), the index list, the position attribute (location 0) of the
@@ -3062,6 +3136,7 @@ static void nc_row(dctx *c, const etr_vkn_ops_ctx *st, const gprog *g, uint32_t 
 }
 static int nc_fill(dctx *c, int i, const gprog *g, const etr_vkn_ops_ctx *st, uint64_t ib, uint32_t isz, int count, const float vp[4], const vkn_rp_info *pi, int prim,
                    etr_vkn_ncull_in *inp, float *rows) {
+    DTLS;   // [5.15е]
     etr_vkn_ncull_in in; memset(&in, 0, sizeof in);
     if (!st) return -1;
     in.not_list = prim != NVN_DRAW_PRIMITIVE_TRIANGLES;   // [3.15б fix 27.11]
@@ -3100,6 +3175,7 @@ static void nc_note(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, const gp
 // [cull3 28.11] a pre-pass draw whose culling GS is in its pipeline (kept by 3.15's verdict, or a DM_VK_NATIVE_TRICULL=2 frame): the GS
 // writes its record itself - the ledger is told (its word and storage slots as nc_fill reads them; nothing else)
 static void nc_gs(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st) {
+    DTLS;   // [5.15е]
     if (!st || !st->sb[2][0].addr || !st->sb[2][1].addr) return;
     etr_vkn_ncull_in in; memset(&in, 0, sizeof in);
     t_uw_quiet = 1;
@@ -3114,6 +3190,7 @@ static void nc_gs(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st) {
 static int g_pb;
 static void pb_hook(dctx *c, int i, const gprog *g, const etr_vkn_ops_ctx *st, uint64_t ib, uint32_t isz, int count, uint64_t ind, const float vp[4], int ever,
                     const vkn_rp_info *pi, int wv, uint32_t stamp, int gsback, int prim) {
+    DTLS;   // [5.15е]
     const int role = etr_vkn_prebig_role(i);
     if (!role) return;
     etr_vkn_prebig_draw d; memset(&d, 0, sizeof d);
@@ -3138,6 +3215,7 @@ static void pb_hook(dctx *c, int i, const gprog *g, const etr_vkn_ops_ctx *st, u
 // stream: one element), the images of its texture bindings (bindless reads through the heap set are not seen here). Reads the game's index
 // memory (as ring_copy does); at most 1 M indices scanned.
 static void mp_read(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int i, uint64_t ib, uint64_t esz, int count, uint64_t ind) {
+    DTLS;   // [5.15е]
     uint64_t ibytes = 0, vbytes = 0;
     if (!ind && ib && count > 0) {
         ibytes = (uint64_t)count * esz;
@@ -3157,7 +3235,8 @@ static void mp_read(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int i, u
         // [5.4б 30.11] the index reuse of the pre-pass / shading draws (distinct vertices, FIFO cache misses, the position stream's stride);
         // [fast55 30.11] only at DM_VK_NATIVE_VSLITE_REUSE=N (1 of N draws; default 0 = off): over every draw it cost 90-250 ms of each
         // detailed frame on the phone (the hitches every 2 s of the fast55 runs 02 / 04 / 05)
-        static __thread uint32_t t_reuse_n;
+#define t_reuse_n (D->reuse_n)
+        /* [5.15е] -> t_D */
         const int rev = etr_vkn_vslite_reuse_every ? etr_vkn_vslite_reuse_every() : 0;
         if (rev > 0 && (rev == 1 || ++t_reuse_n % (uint32_t)rev == 0) && etr_vkn_vslite_note_reuse && etr_vkn_vslite_mode && etr_vkn_vslite_mode()) {
             const uint32_t st0 = v && v->nattr && v->a[0].fmt && v->a[0].stream < VKN_PSO_STREAMS ? v->s[v->a[0].stream].stride : 0;
@@ -3174,14 +3253,17 @@ static void mp_read(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int i, u
     }
     vkn_mprof_read_note((uint32_t)i, ibytes, vbytes, ind != 0, ims, ni);
 }
+#undef t_reuse_n
 // ---------------------------------------------------------------- [4.3 28.11] the reduction chains as compute (hle_etr_vkn_post.h)
 // What hle_etr_vkn_post.c needs from a draw of a candidate program: its bindings in a set of another layout (the same bindings for the
 // compute stage + the target), and the three vertices as the copying vertex stage hands them on (attribute 0 of the engine's stream).
 static int g_post;   // DM_VK_NATIVE_POST in effect (read at install)
 typedef struct { dctx *c; const gprog *g; const etr_vkn_ops_ctx *st; float vw, vh; int ctx; } post_u;
 static int post_set(void *u, VkDescriptorSetLayout l, VkDescriptorSet *set, uint32_t *ndyn, uint32_t *dyn) {
-    post_u *p = u; static __thread resolved rs;
-    t_draw_ctx = p->ctx;
+    DTLS;   // [5.15е]
+#define rs (D->post_rs)
+    post_u *p = u; /* [5.15е] -> t_D */
+    p->c->draw_ctx = p->ctx;   // (t_draw_ctx)
     if (resolve(p->c, p->g, p->st, p->vw, p->vh, &rs)) return -1;
     const VkDescriptorSet s = set_alloc(p->c, l); if (!s) return -1;
     set_write(s, p->g, &rs);
@@ -3189,6 +3271,7 @@ static int post_set(void *u, VkDescriptorSetLayout l, VkDescriptorSet *set, uint
     *ndyn = n; *set = s;
     return 0;
 }
+#undef rs
 static int post_tri(dctx *c, const uint8_t *ctx, uint64_t ib, uint64_t isz, float out[3][4]) {
     if (!ib || (isz != 2 && isz != 4) || !etr_vkn_lk_known(LK(c), (const void *)(uintptr_t)ib, 3 * isz)) return 0;
     int32_t na, ns; memcpy(&na, ctx + 0x328, 4); memcpy(&ns, ctx + 0x378, 4);   // (the state word's neighbours, as hle_etr_vkn_state.c's raw_read)
@@ -3209,6 +3292,7 @@ static int post_tri(dctx *c, const uint8_t *ctx, uint64_t ib, uint64_t isz, floa
     return 1;
 }
 static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int prim, int itype, int count, uint64_t ib, uint64_t ind) {
+    DTLS;   // [5.15е]
     const uint8_t *ctx = ctx_ptr(i);
     if (!ctx) { drop(DR_NOREC); return; }
     if (!ind && count <= 0) { drop(DR_COUNT); return; }
@@ -3268,7 +3352,8 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     } else if (!sha && (g_cost & ETR_COST_FAST) && c->f_ok && c->f_g == g && c->f_gen == gen && c->f_ovg == c->ov_gen && c->f_w == vp[2] && c->f_h == vp[3] && c->f_set) {
         set = c->f_set; ndyn = c->f_ndyn; memcpy(dyn, c->f_dyn, sizeof *dyn * ndyn); KA(c, c_set_fast, 1);
     } else {
-        static __thread resolved rs;
+#define rs (D->body_rs)
+        /* [5.15е] -> t_D */
         t_draw_ctx = i;   // [pic29]
         if (etr_vkn_stale_draw_key) etr_vkn_stale_draw_key(g->skey[4] ? g->skey[4] : g->skey[0]);   // [С4/1 fast30] the stale census names the draw
         if (sha) { memset(shims, 0, sizeof shims); t_shc_ims = shims; }
@@ -3457,7 +3542,9 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
         const vkn_pso_key *pk = dp ? etr_vkn_state_key(i) : NULL;
         int taken = 0;
         if (pk && etr_vkn_sort_class(pk->word, pk->nrt, 0, g->mod[4] && fs_storage(g), 3) == ETR_SORT_C_EQUAL) {
-            static __thread etr_vkn_pkt p2pkt; static __thread etr_vkn_mx p2mx;
+#define p2pkt (D->p2pkt)
+#define p2mx (D->p2mx)
+            /* [5.15е] -> t_D */
             etr_vkn_pkt *q = &p2pkt;
             memset(q, 0, offsetof(etr_vkn_pkt, dyn));
             q->pipe = dp; q->pl = g->pl; q->wpl = VK_NULL_HANDLE; q->set = set; q->si = si; q->ndyn = ndyn; memcpy(q->dyn, dyn, sizeof *dyn * ndyn);
@@ -3531,7 +3618,8 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
         const int scls = sm && pk && !cplain && !r1q ? etr_vkn_sort_class(pk->word, pk->nrt, wv, g->mod[4] && fs_storage(g), sm) : ETR_SORT_C_KEEP;
         if (r1c && !pk) etr_vkn_rec1_note_old(i, ETR_R1_O_NOPKT);   // [5.15]
         if (pk && (scls != ETR_SORT_C_KEEP || mm || l1 || r1c)) {   // [4.4] l1; [5.15] r1c
-            static __thread etr_vkn_pkt pkt;
+#define pkt (D->body_pkt)
+            /* [5.15е] -> t_D */
             etr_vkn_pkt *q = &pkt;
             memset(q, 0, offsetof(etr_vkn_pkt, dyn));
             q->pipe = dp; q->pl = g->pl; q->wpl = wv ? wpl : VK_NULL_HANDLE; q->set = set; q->si = si; q->ndyn = ndyn; memcpy(q->dyn, dyn, sizeof *dyn * ndyn);
@@ -3556,7 +3644,8 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
                 // later grouped into series (hle_etr_vkn_pre2.h); its full program set stays unmade (=2 makes it: drawn one by one)
                 int mcls = plain && pre2min_on() ? etr_vkn_sort_class(pk->word, pk->nrt, wv, g->mod[4] && fs_storage(g), 3) : ETR_SORT_C_KEEP;
                 if (mcls != ETR_SORT_C_MIN && mcls != ETR_SORT_C_MAX) { mcls = ETR_SORT_C_KEEP; if (etr_vkn_sort_held(i) || etr_vkn_merge_held(i)) etr_vkn_sort_flush(i); }   // [5.16] (nothing held: the open series stays open)
-                static __thread etr_vkn_mx r1x;
+#define r1x (D->r1x)
+                /* [5.15е] -> t_D */
                 t_mx_r1 = 1; mx_fill(&r1x, c, g, pk, &bnd, pi, set, wv, &w, si); t_mx_r1 = 0;
                 r1x.cw = cw; r1x.fold = (uint8_t)(cplain && fold1); r1x.tag = cplain && fold1 ? p2tag : 0;
                 int t1 = 0;
@@ -3580,13 +3669,15 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
             if (taken) {}
             else if (l1) { etr_vkn_sort_flush(i); taken = etr_vkn_light1_take(i, r, cb, q, pk, &bnd, pi); }   // [4.4] (what the sort / the merge hold came before it: first)
             else if (scls != ETR_SORT_C_KEEP) {   // [3.6б-2] with its merge facts: the sorted replay hands it to the merge's runs
-                static __thread etr_vkn_mx smx;
+#define smx (D->smx)
+                /* [5.15е] -> t_D */
                 if (mm && etr_vkn_sort_take_mx) { mx_fill(&smx, c, g, pk, &bnd, pi, set, wv, &w, si); taken = etr_vkn_sort_take_mx(i, cb, q, &smx); }
                 else { taken = etr_vkn_sort_take(i, cb, q); if (taken && mm) etr_vkn_merge_note_skip(i, ETR_MRG_K_SORT); }
             }
             else if (mm) {
                 etr_vkn_sort_flush_held(i);
-                static __thread etr_vkn_mx mx;
+#define mx (D->mx)
+                /* [5.15е] -> t_D */
                 mx_fill(&mx, c, g, pk, &bnd, pi, set, wv, &w, si);
                 mx.cw = cw; mx.fold = (uint8_t)(cplain && fold1);   // [2.2 27.11]
                 mx.tag = cplain && fold1 ? p2tag : 0;   // [5.4 30.11] (the merge's run tags its records too)
@@ -3713,7 +3804,8 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     vkn_mprof_mark((uint32_t)i, VKN_MP_D_CMD);
     etr_vkn_vis_draw_end(r);
     if (scen && !bare) {   // [3.6 26.11] the pass census: what this draw bound (the bound-state cache holds it now)
-        static __thread etr_vkn_pkt pn;
+#define pn (D->pn)
+        /* [5.15е] -> t_D */
         etr_vkn_pkt *q = &pn; memset(q, 0, offsetof(etr_vkn_pkt, dyn));
         const vkn_pso_key *pk = etr_vkn_state_key(i);
         q->pipe = bound_pipe; q->pl = g->pl; q->wpl = wv ? wpl : VK_NULL_HANDLE; q->set = set; q->si = si; q->ndyn = ndyn; memcpy(q->dyn, dyn, sizeof *dyn * ndyn);
@@ -3729,6 +3821,14 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     }
     KA(c, c_draw, 1); 
 }
+#undef pn
+#undef mx
+#undef smx
+#undef r1x
+#undef pkt
+#undef p2pkt
+#undef p2mx
+#undef rs
 static void draw(NVNcommandBuffer *nc, int prim, int itype, int count, uint64_t ib, uint64_t ind) {
     etr_vkn_rec *r; int i; VkCommandBuffer cb;
     dctx *c = dc_of(nc, &r, &i, &cb);

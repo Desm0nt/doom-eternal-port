@@ -71,6 +71,7 @@ static memo *s0_memo(dctx *c, const gprog *g, uint64_t mkey, s0rb **rbp) {
 }
 // 1. the rebase of dynamic block k at its new address (0 = not possible: resolve_one decides)
 static int s0_rebase(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int k, const s0rb *rb, rdesc *d) {
+    DTLS;   // [5.15е]
     const xbind *b = &g->b[k];
     if (!rb->ok || !st || b->slot >= ETR_OPS_SLOTS || (b->source != S_UNIFORM && b->source != S_STORAGE)) return 0;
     const int ns = k_ns[g->bst[k]];
@@ -93,7 +94,7 @@ static int s0_rebase(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int k, 
     return 1;
 }
 // the facts of a binding resolve_one just resolved -> its rebase record
-static void s0_note(const gprog *g, int k, const rdesc *d, const rinfo *ri, const etr_vkn_ops_ctx *st, s0rb *rb) {
+static void s0_note(dctx *c, const gprog *g, int k, const rdesc *d, const rinfo *ri, const etr_vkn_ops_ctx *st, s0rb *rb) {
     rb->ok = 0;
     const xbind *b = &g->b[k];
     if (!g->dyn[k] || !d->dynamic || ri->vol || ri->sink || !st || b->slot >= ETR_OPS_SLOTS || (b->source != S_UNIFORM && b->source != S_STORAGE)) return;
@@ -105,7 +106,8 @@ static void s0_note(const gprog *g, int k, const rdesc *d, const rinfo *ri, cons
 }
 // the memo branch of draw_set_fast at SET0FAST: rs filled, *mp the memo (NULL: none), *setp the set; -1 = the draw cannot be bound
 static int s0_run(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int i, float vw, float vh, resolved *rs, memo **mp, VkDescriptorSet *setp) {
-    static __thread bin ins[NBG]; static __thread uint8_t cls[NBG];
+    DTLS;   // [5.15е]
+    bin *const ins = D->s0_ins; uint8_t *const cls = D->s0_cls;   // [5.15е] (t_D)
     uint64_t mkey = 0x7a3c;
     // [5.15г] REC1_S0: a likely record draw keys its memo without its bindless textures (they come from the texture cache below)
     const int tf = t_r1_defer ? r1s0_mode() : 0; const uint64_t tbl = tf ? r1_blmask(g) : 0;
@@ -181,7 +183,7 @@ static int s0_run(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int i, flo
             const int bad = resolve_one(c, g, st, vw, vh, k, &nd, &ri, &defs);
             t_uw_quiet = 0; t_s0.armed = 0;
             if (bad) { m->ok = 0; return -1; }
-            if (cl == 1 && g->dyn[k]) { s0_note(g, k, &nd, &ri, st, &rb[k]); if (!rb[k].ok) atomic_fetch_add_explicit(&c_s0_rbno, 1, RLX); }
+            if (cl == 1 && g->dyn[k]) { s0_note(c, g, k, &nd, &ri, st, &rb[k]); if (!rb[k].ok) atomic_fetch_add_explicit(&c_s0_rbno, 1, RLX); }
             if (te) {   // [5.15г] into the texture cache (a resolve that must not be reused stays out)
                 KA(c, c_r1t_miss, 1);
                 if (!ri.vol && !ri.sink) { te->g = g; te->dsl = g->dsl; te->k = (uint32_t)k; te->in = in; te->tg = tg; te->d = nd; te->ri = ri; } else te->g = NULL;

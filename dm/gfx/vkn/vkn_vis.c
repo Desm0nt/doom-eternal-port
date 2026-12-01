@@ -43,6 +43,7 @@ static struct {
     int c_mode, c_bda, c_tried, c_ok; VkDescriptorPool c_dp; VkDescriptorSetLayout c_dsl; VkPipelineLayout c_pl; VkPipeline c_pipe; VkShaderModule c_mod;
     vbuf cst; PFN_vkGetBufferDeviceAddress c_gbda;
     int n_req, n_ext, n_mode; PFN_vkCmdDrawIndexedIndirectCountKHR n_dic;   // [5.4б 30.11] DM_VK_NATIVE_RUNS_CNT as asked / in effect
+    int c_cached, c_cached_told;   // [5.15е 1.12] DM_VK_NATIVE_VIS_CACHED: the counter's regions in HOST_CACHED memory (the CPU reads them back)
 } g = {.mu = PTHREAD_MUTEX_INITIALIZER};
 static int comp_ready_locked(void);
 
@@ -95,13 +96,16 @@ int vkn_vis_init(int want_cond) {
 }
 const vkn_vis_caps *vkn_vis_caps_get(void) { return g.inited ? &g.caps : NULL; }
 
-static int mkbuf(vbuf *o, uint64_t size, VkBufferUsageFlags usage) {
+static int mkbuf_p(vbuf *o, uint64_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags prefer) {
     const vkn_dev *d = vkn_device(); if (!d) return -1;
     memset(o, 0, sizeof *o);
     const VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .usage = usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     if (vkCreateBuffer(d->dev, &bi, NULL, &o->b)) return -1;
     VkMemoryRequirements r; vkGetBufferMemoryRequirements(d->dev, o->b, &r);
-    const int t = vkn_mem_type(r.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    const int t = vkn_mem_type(r.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, prefer);
+    if (prefer & VK_MEMORY_PROPERTY_HOST_CACHED_BIT && t >= 0 && !__atomic_exchange_n(&g.c_cached_told, 1, __ATOMIC_RELAXED))
+        vkn_logf("vis: [5.15е] the counter's regions in memory type %d (flags %#x; HOST_CACHED %s)", t, (unsigned)d->mem.memoryTypes[t].propertyFlags,
+                 d->mem.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT ? "yes" : "no - the device has no cached coherent type");
     const VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = r.size, .memoryTypeIndex = (uint32_t)t};
     if (t < 0 || vkAllocateMemory(d->dev, &ai, NULL, &o->m) || vkBindBufferMemory(d->dev, o->b, o->m, 0) || vkMapMemory(d->dev, o->m, 0, VK_WHOLE_SIZE, 0, &o->cpu) || !o->cpu) {
         if (o->m) vkFreeMemory(d->dev, o->m, NULL);
@@ -110,6 +114,7 @@ static int mkbuf(vbuf *o, uint64_t size, VkBufferUsageFlags usage) {
     memset(o->cpu, 0, (size_t)size); o->size = size;
     return 0;
 }
+static int mkbuf(vbuf *o, uint64_t size, VkBufferUsageFlags usage) { return mkbuf_p(o, size, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT); }
 static VkShaderModule mkmod(const uint32_t *w, size_t n) {
     const vkn_dev *d = vkn_device(); VkShaderModule m = VK_NULL_HANDLE;
     const VkShaderModuleCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = n * 4, .pCode = w};
@@ -599,7 +604,10 @@ static int c_region(vkn_vis_rec *v, uint32_t s, uint32_t want) {
     const vkn_dev *d = vkn_device(); if (!d) return -1;
     if (v->creg[s].b) { vkDestroyBuffer(d->dev, v->creg[s].b, NULL); vkFreeMemory(d->dev, v->creg[s].m, NULL); memset(&v->creg[s], 0, sizeof v->creg[s]); }
     v->ccap[s] = 0;
-    if (mkbuf(&v->creg[s], c_words(want) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT)) return -1;
+    // [5.15е 1.12] cached: the CPU reads every region back (the pre-pass feedback, the RUNS_CNT check) - from the write-combined type Turnip
+    // lists first each read was an uncached load (~2 + 1.5 ms a frame on the phone); a device without HOST_CACHED|COHERENT keeps the old type
+    if (mkbuf_p(&v->creg[s], c_words(want) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+                g.c_cached ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) return -1;
     if (!v->cset[s]) {   // one set per (context, slot) for good: a grown region is written into it again (the slot's GPU work is done)
         pthread_mutex_lock(&g.mu);   // (the descriptor pool is shared by every context's recorder)
         const VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = g.c_dp, .descriptorSetCount = 1, .pSetLayouts = &g.c_dsl};
@@ -703,6 +711,7 @@ void vkn_vis_c_cnt_config(int mode, int ext) {
     g.n_req = mode == 1 || mode == 2 ? mode : 0; g.n_ext = ext != 0;
     pthread_mutex_unlock(&g.mu);
 }
+void vkn_vis_c_cached_config(int on) { pthread_mutex_lock(&g.mu); g.c_cached = on != 0; pthread_mutex_unlock(&g.mu); }   // [5.15е 1.12]
 int vkn_vis_c_cnt_mode(void) { return g.c_ok ? g.n_mode : 0; }
 int vkn_vis_c_draw_run(vkn_vis_rec *v, VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off, uint32_t n) {
     if (!v || !v->con || !g.n_mode || !n) return -1;

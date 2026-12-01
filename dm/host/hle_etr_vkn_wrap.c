@@ -79,15 +79,23 @@ static inline void *cell(int k) { return __atomic_load_n((void **)(g_base + k_ce
 // ---------------------------------------------------------------- per-thread counters (no shared cache line on the draw path)
 typedef struct wr_tl { _Atomic uint64_t c[ETR_WRC_N]; struct wr_tl *next; } wr_tl;
 static _Atomic(wr_tl *) g_tl;
-static __thread wr_tl *t_tl;
+// [5.15е 1.12] the draw path's thread-locals in one block (one TLSDESC call a function: WTLS at its top - each __thread variable of a
+// dlopen'ed library is its own call to bionic's resolver)
+struct wr_jrn;
+typedef struct { wr_tl *tl; struct wr_jrn *j; } wr_w;
+static __thread wr_w t_w;
+#define WTLS wr_w *const W __attribute__((unused)) = &t_w
+#define t_tl (W->tl)
+#define t_j (W->j)
 static wr_tl *tl_new(void) {
+    WTLS;   // [5.15е]
     wr_tl *t = calloc(1, sizeof *t);
     if (!t) { static wr_tl spare; return &spare; }   // (never; the counters are only counters)
     wr_tl *h = atomic_load(&g_tl);
     do t->next = h; while (!atomic_compare_exchange_weak(&g_tl, &h, t));
     return t_tl = t;
 }
-static inline void TC(int k, uint64_t v) { wr_tl *t = t_tl ? t_tl : tl_new(); atomic_store_explicit(&t->c[k], atomic_load_explicit(&t->c[k], RLX) + v, RLX); }
+static inline void TC(int k, uint64_t v) { WTLS; wr_tl *t = t_tl ? t_tl : tl_new(); atomic_store_explicit(&t->c[k], atomic_load_explicit(&t->c[k], RLX) + v, RLX); }
 void etr_vkn_wrap_stats(uint64_t out[ETR_WRC_N]) {
     memset(out, 0, sizeof(uint64_t) * ETR_WRC_N);
     for (wr_tl *t = atomic_load(&g_tl); t; t = t->next) for (int k = 0; k < ETR_WRC_N; k++) out[k] += atomic_load_explicit(&t->c[k], RLX);
@@ -96,8 +104,7 @@ void etr_vkn_wrap_stats(uint64_t out[ETR_WRC_N]) {
 // ---------------------------------------------------------------- the verify journal (DM_VK_NATIVE_WRAP=2)
 enum { J_UBU = 1, J_VBS, J_UBOS, J_PROG, J_DRAW, J_DRAWI, J_VATTR, J_VSTREAM, J_MAX = 768, CTXB = 0x9a0 };
 typedef struct { int kind; uint64_t a[6], h; } wr_je;
-typedef struct { wr_je e[J_MAX]; int n; const uint8_t *lo; int swallow; } wr_jrn;
-static __thread wr_jrn *t_j;
+typedef struct wr_jrn { wr_je e[J_MAX]; int n; const uint8_t *lo; int swallow; } wr_jrn;
 static void *g_next[C_N];   // what the shimmed cells held
 static uint64_t fnv(const void *p, uint64_t n) {
     uint64_t h = 0xcbf29ce484222325ull; const uint8_t *b = p;
@@ -106,40 +113,49 @@ static uint64_t fnv(const void *p, uint64_t n) {
 }
 static inline uint64_t nrm(const wr_jrn *j, uint64_t v) { return v >= (uint64_t)(uintptr_t)j->lo && v < (uint64_t)(uintptr_t)j->lo + CTXB ? 0xF000000000000000ull | (v - (uint64_t)(uintptr_t)j->lo) : v; }
 static void jl(int kind, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t h) {
+    WTLS;   // [5.15е]
     wr_jrn *j = t_j;
     if (j->n < J_MAX) { wr_je *e = &j->e[j->n]; e->kind = kind; e->a[0] = nrm(j, a0); e->a[1] = nrm(j, a1); e->a[2] = nrm(j, a2); e->a[3] = nrm(j, a3); e->a[4] = nrm(j, a4); e->a[5] = 0; e->h = h; }
     j->n++;
 }
 #define P2U(p) ((uint64_t)(uintptr_t)(p))
 static void s_ubu(void *cb, uint64_t b, uint64_t s, int64_t o, uint64_t n, const void *d) {
+    WTLS;   // [5.15е]
     if (t_j) { jl(J_UBU, P2U(cb), b, s, (uint64_t)o, n, n <= 4096 ? fnv(d, n) : 0); if (t_j->swallow) return; }
     ((f_ubu)g_next[C_UBU])(cb, b, s, o, n, d);
 }
 static void s_vbs(void *cb, int f, int n, const void *r) {
+    WTLS;   // [5.15е]
     if (t_j) { jl(J_VBS, P2U(cb), (uint32_t)f, (uint32_t)n, 0, 0, n >= 0 && n < 64 ? fnv(r, 16u * (unsigned)n) : 0); if (t_j->swallow) return; }
     ((f_vbs)g_next[C_VBS])(cb, f, n, r);
 }
 static void s_ubos(void *cb, int st, int f, int n, const void *r) {
+    WTLS;   // [5.15е]
     if (t_j) { jl(J_UBOS, P2U(cb), (uint32_t)st, (uint32_t)f, (uint32_t)n, 0, n >= 0 && n < 64 ? fnv(r, 16u * (unsigned)n) : 0); if (t_j->swallow) return; }
     ((f_ubos)g_next[C_UBOS])(cb, st, f, n, r);
 }
 static void s_prog(void *cb, const void *p, int s) {
+    WTLS;   // [5.15е]
     if (t_j) { jl(J_PROG, P2U(cb), P2U(p), (uint32_t)s, 0, 0, 0); if (t_j->swallow) return; }
     ((f_prog)g_next[C_PROG])(cb, p, s);
 }
 static void s_draw(void *cb, int pr, int it, int n, uint64_t ib) {
+    WTLS;   // [5.15е]
     if (t_j) { jl(J_DRAW, P2U(cb), (uint32_t)pr, (uint32_t)it, (uint32_t)n, ib, 0); if (t_j->swallow) return; }
     ((f_draw)g_next[C_DRAW])(cb, pr, it, n, ib);
 }
 static void s_drawi(void *cb, int pr, int it, uint64_t ib, uint64_t ind) {
+    WTLS;   // [5.15е]
     if (t_j) { jl(J_DRAWI, P2U(cb), (uint32_t)pr, (uint32_t)it, ib, ind, 0); if (t_j->swallow) return; }
     ((f_drawi)g_next[C_DRAWI])(cb, pr, it, ib, ind);
 }
 static void s_vattr(void *cb, int n, const void *s) {
+    WTLS;   // [5.15е]
     if (t_j) { jl(J_VATTR, P2U(cb), (uint32_t)n, 0, 0, 0, n >= 0 && n < 64 ? fnv(s, 4u * (unsigned)n) : 0); if (t_j->swallow) return; }
     ((f_vst)g_next[C_VATTR])(cb, n, s);
 }
 static void s_vstream(void *cb, int n, const void *s) {
+    WTLS;   // [5.15е]
     if (t_j) { jl(J_VSTREAM, P2U(cb), (uint32_t)n, 0, 0, 0, n >= 0 && n < 64 ? fnv(s, 8u * (unsigned)n) : 0); if (t_j->swallow) return; }
     ((f_vst)g_next[C_VSTREAM])(cb, n, s);
 }
@@ -161,12 +177,14 @@ static inline void *eff(int k) { void *v = cell(k); return k_shim[k] && v == k_s
 
 // ---------------------------------------------------------------- the getters (inline; checked against the cells at =2)
 static inline uint64_t gba_idx(unsigned idx) {
+    WTLS;   // [5.15е]
     const uint8_t *pool = PTR(g_base, G_POOLTAB + 8 * (uint64_t)idx);
     const uint64_t v = U64(pool, 8);   // pool_t.mem (nvn_obj.h): hle_nvn.c and hle_etr_vkn_make.c f_paddr both return it
     if (__builtin_expect(t_j != NULL, 0) && !t_j->swallow && ((f_gba)cell(C_GBA))(pool) != v) TC(ETR_WRC_GBAD, 1);
     return v;
 }
 static inline int64_t stride(const uint8_t *vs) {
+    WTLS;   // [5.15е]
     const int64_t v = (int64_t)U32(vs, 0);   // vs_st.stride (nvn_obj.h), as both GetStride functions return it
     if (__builtin_expect(t_j != NULL, 0) && !t_j->swallow && ((f_stride)cell(C_STRIDE))(vs) != v) TC(ETR_WRC_GBAD, 1);
     return v;
@@ -234,9 +252,11 @@ static inline int fusable(int ind) {
 }
 // [dl 28.11] may this wrapper call's draws go straight into our recording? (the cells reach our natives, the functions are linked)
 static inline int dd_ok(int ind) {
+    WTLS;   // [5.15е]
     return g_dd && g_nat_ubos && etr_vkn_draw_direct_open && etr_vkn_draw_direct && etr_vkn_ops_bind_ubos_rec && !t_j && eff(C_UBOS) == g_nat_ubos && fusable(ind);
 }
 static void one_call(void *cb, const etr_vkn_wdraw *d) {
+    WTLS;   // [5.15е]
     if (t_j) {   // =2: the journal of what the three entries would have got
         jl(J_UBU, P2U(cb), d->ubo_buf, d->ubo_size, (uint64_t)d->ubo_off, d->ubo_n, fnv(d->ubo_data, d->ubo_n));
         if (d->has_vb) jl(J_VBS, P2U(cb), 0, (uint32_t)d->nvb, 0, 0, d->nvb >= 0 && d->nvb < 64 ? fnv(d->vb, 16u * (unsigned)d->nvb) : 0);
@@ -371,6 +391,7 @@ typedef struct { wr_jrn ja, jb; uint8_t copy[CTXB] __attribute__((aligned(16)));
 static __thread wr_v *t_v;
 static _Atomic uint32_t g_told;
 static void verify(int k, const uint64_t *a) {
+    WTLS;   // [5.15е]
     wr_v *v = t_v;
     if (!v && !(v = t_v = calloc(1, sizeof *v))) { twin(k, a); return; }
     uint8_t *ctx = (uint8_t *)(uintptr_t)a[0] - 0x110;

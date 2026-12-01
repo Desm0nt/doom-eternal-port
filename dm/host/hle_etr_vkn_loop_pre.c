@@ -142,20 +142,30 @@ enum { PO_GMAX = 64, PO_NMAX = 1 << 16, PO_NOBIND = 0x1000 };
 // Switch's last report wins), so grouping must not change which record of a shared slot comes last; a call where it would is drawn in
 // the engine's order (counted). Per thread, on the heap (no big TLS).
 typedef struct { uint32_t *key, *w6b8, *gid, *perm; int64_t cap; uint32_t *sl, *sseen, sgen; } po_buf;
-static __thread po_buf t_pb;
-static __thread int t_po, t_po_n, t_po_bad, t_po_cls;   // a checked call is running on this thread: draws reported, bad ones, the class of the first
+// a checked call is running on this thread (po): draws reported, bad ones, the class of the first. [5.15е 1.12] one thread-local block
+// (each __thread variable of a dlopen'ed library is its own TLSDESC call; po_note runs once a draw): LPTLS at a function's top
+typedef struct { po_buf pb; int po, po_n, po_bad, po_cls; } lp_tls;
+static __thread lp_tls t_lp;
+#define LPTLS lp_tls *const LP __attribute__((unused)) = &t_lp
+#define t_pb (LP->pb)
+#define t_po (LP->po)
+#define t_po_n (LP->po_n)
+#define t_po_bad (LP->po_bad)
+#define t_po_cls (LP->po_cls)
 static _Atomic int g_po_off[3];                          // a loop kind found order-dependent: engine order from then on (sticky)
 static _Atomic uint32_t g_po_clean[3];                   // checked calls of a kind without a bad draw (grouped once PO probation passed)
 static uint32_t g_po_probe = 30;                         // DM_VK_NATIVE_PREORDER_PROBE: clean calls of a kind before it is grouped
 static _Atomic uint64_t c_po[ETR_PO_N];
-int etr_vkn_lpre_po_on(void) { return t_po; }
+int etr_vkn_lpre_po_on(void) { LPTLS; return t_po; }
 void etr_vkn_lpre_po_class(int cls) {
+    LPTLS;   // [5.15е]
     if (!t_po) return;
     t_po_n++;
     if (cls != 1 && cls != 2) { t_po_bad++; return; }   // (ETR_SORT_C_MIN 1 / ETR_SORT_C_MAX 2: anything else depends on its place)
     if (t_po_cls < 0) t_po_cls = cls; else if (t_po_cls != cls) t_po_bad++;   // (min after max is not max after min)
 }
 static po_buf *pbuf(int64_t n) {
+    LPTLS;   // [5.15е]
     po_buf *b = &t_pb;
     if (!b->sl && !(b->sl = calloc(2u << 14, 4))) return NULL;
     b->sseen = b->sl + (1u << 14);
@@ -188,6 +198,7 @@ static inline void po_bind(const etr_lpre_ops *o, uint8_t *st, uint32_t pi, uint
     o->prog(st, P, fmt, U64(P, 0));
 }
 static int po_run(const etr_lpre_ops *o, int w, uint8_t *ctx, const uint8_t *arg, int64_t s, int64_t e) {
+    LPTLS;   // [5.15е]
     const int64_t n = e - s;
     if (n > PO_NMAX || atomic_load_explicit(&g_po_off[w], RLX)) return 0;
     po_buf *b = pbuf(n);
