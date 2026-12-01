@@ -357,9 +357,10 @@ static struct { _Atomic uint64_t base; uint64_t len; vkn_vpool *_Atomic vv; _Ato
 // [3.4] "MapVirtual over pages a recording not yet submitted read" (expected 0): a draw / copy that resolves through a virtual range stamps its
 // 64 KB granules with (submits queued so far + 1) (vkn_mtf_queued); a MapVirtual whose pages carry a stamp above the submits queued now
 // remaps pages a recorded, not yet submitted command buffer bound (the Switch GPU would read the NEW mapping there, ours the old one).
-// Per granule, so a remap of a neighbouring page in the same 64 KB counts too (an upper bound). DM_VK_NATIVE_POOL_MAPCHECK=0: off.
+// Per granule, so a remap of a neighbouring page in the same 64 KB counts too (an upper bound). DM_VK_NATIVE_POOL_MAPCHECK=1: on
+// ([5.15ж 1.12] default 0: a diagnostic; it took the submit queue's mutex per pool lookup through a virtual range, ~31 k a frame).
 uint64_t vkn_mtf_queued(void) __attribute__((weak));
-static int g_mapchk = 1;
+static int g_mapchk = 0;   // [5.15ж] DM_VK_NATIVE_POOL_MAPCHECK (0; 1 = the check)
 static int g_lkrun = 1;   // [3.14б 27.11] DM_VK_NATIVE_LKRUN: a lookup-cache miss on a virtual page takes the whole run from the pool's run table (0 = the 1 MB walk)
 static _Atomic uint64_t c_map_inflight, c_map_inflight_pages;
 static void vr_stamp(int i, uint64_t voff, uint64_t n) {
@@ -892,7 +893,7 @@ void etr_vkn_pool_install(uint8_t *base, uint64_t size, uint64_t text_end) {
     {   // [2.13] DM_VK_NATIVE_POOL_VIRT: virtual ranges + physical imports for our draws (=1 only; the import needs the dma-buf extensions)
         const char *e = getenv("DM_VK_NATIVE_POOL_VIRT");
         g_virt = e && *e ? atoi(e) != 0 : etr_vkn_mode() == VKN_NATIVE;   // (default: on at =1 only; =2 only when asked - the host tests)
-        const char *mc = getenv("DM_VK_NATIVE_POOL_MAPCHECK"); g_mapchk = !(mc && !strcmp(mc, "0"));   // [3.4]
+        const char *mc = getenv("DM_VK_NATIVE_POOL_MAPCHECK"); g_mapchk = mc && *mc && strcmp(mc, "0");   // [3.4] ([5.15ж] default 0)
         const char *lr = getenv("DM_VK_NATIVE_LKRUN"); g_lkrun = !(lr && !strcmp(lr, "0"));   // [3.14б]
         if (g_virt && !(&dm_vk_pool_export && dm_vk_pool_export)) LOG("[vkn] pools: DM_VK_NATIVE_POOL_VIRT=1 without the dma-buf extensions: virtual ranges resolve, physical pools stay without a buffer (draws copy or drop)");
     }

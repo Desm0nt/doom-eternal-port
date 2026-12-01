@@ -148,7 +148,11 @@ static const char *const k_cname[C_N] = {"reset", "report", "value", "enable", "
 // [mrg3 27.11] per-thread shards (../gfx/vkn/vkn_pcnt.h): every draw counts here several times, from three recording threads at once
 VKN_PCNT(c_, C_N);
 #define CNT(k) VKN_PCNT_ADD(c_, k, 1)
-#define CGET(k) VKN_PCNT_GET(c_, k)
+// [5.15ж 1.12] CC: the per-draw ones on the visibility context (one recording thread writes it: a plain load + store, no TLS, no atomic
+// add); no context - the shards. CGET sums both.
+#define CC(k) vcnt(c, (k))
+static uint64_t vcnt_sum(int k);
+#define CGET(k) (VKN_PCNT_GET(c_, k) + vcnt_sum(k))
 static uint64_t vc_stat(const char *n);   // [3.5b 26.11] the VIS=2 check's counters ("vc_checked", "vc_viol", ...)
 // [1.2 27.11] the DM_VK_NATIVE_TS=2 check: recordings / stamps compared, backwards steps (CPU, GPU) and steps of a different direction inside
 // a recording, the same between consecutive recordings of a context, stamps without a GPU result, the first-to-last spans (NVN ticks)
@@ -283,6 +287,7 @@ typedef struct {
     // [3.5b 26.11] the bracket as the VIS=2 check names it: its first draw (program key, count, pipeline word), the kinds of its draws
     // (bit per kind), pass ends inside it; the recording's serial (the duplicate-slot table), the ring slot
     uint64_t bkey, bword; uint32_t bcount, bkinds, bends, bind; uint32_t gen, rslot;
+    uint64_t cnt[C_N] __attribute__((aligned(64)));   // [5.15ж 1.12] the census counters this context's recordings move (CC)
 } vctx;
 // [3.5b 26.11] a slot listed twice in one recording: the later entry decides pred (vkn_vis_v_supersede); per context, by slot, lazily
 typedef struct { uint32_t gen, ent; } vseen;
@@ -300,6 +305,11 @@ static uint64_t vc_stat(const char *n) {
     return 0;
 }
 static vctx g_c[VCTX_N];
+static inline void vcnt(vctx *c, int k) {   // [5.15ж]
+    if (__builtin_expect(!c, 0)) { CNT(k); return; }
+    __atomic_store_n(&c->cnt[k], __atomic_load_n(&c->cnt[k], __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED);
+}
+static uint64_t vcnt_sum(int k) { uint64_t n = 0; for (int i = 0; i < VCTX_N; i++) n += __atomic_load_n(&g_c[i].cnt[k], __ATOMIC_RELAXED); return n; }
 static int g_vidx[CTX_N];   // [fast40] active vctx slot for recorder ctx (ctx itself before a P3 split, tail after)
 // [1.2 27.11] DM_VK_NATIVE_TS=2: the CPU time of each GPU timestamp of a (context, ring slot) recording (its index there), the recording's
 // serial (c->gen); per context the last stamp of the last compared recording (the step between recordings)
@@ -460,7 +470,7 @@ static void rec_begin_on(int ctx, int vi, VkCommandBuffer cb, uint32_t slot) {
         if (w && cap) etr_vkn_pre2_feedback(vi, w, cap, g_fold);
     }
     vkn_vis_rec_begin(c->v, cb, slot);
-    if (g_fold && vkn_vis_c_begin(c->v)) { CNT(C_F_ARMED); if (etr_vkn_comp_new_recording) etr_vkn_comp_new_recording(ctx); }   // [2.2 27.11] the apply (compute)
+    if (g_fold && vkn_vis_c_begin(c->v)) { CC(C_F_ARMED); if (etr_vkn_comp_new_recording) etr_vkn_comp_new_recording(ctx); }   // [2.2 27.11] the apply (compute)
     c->gen++; c->rslot = slot < VKN_MT_RING ? slot : 0; if (g_scheme == 2 && slot < VKN_MT_RING) g_ninf[vi][slot] = 0;
     if (g_tsrc == 2 && slot < VKN_MT_RING) { g_ntsl[vi][slot] = 0; g_tsl_gen[vi][slot] = c->gen; }   // [1.2 27.11]
     c->br = BR_NONE; c->segs = 0; c->q = -1; c->split = 0; c->use_q = c->use_w = 0; c->draws = c->wrote = c->wask = 0; c->cu = CU_ALWAYS; c->disp_cond = 0; c->creq = 0; c->cslot = -1;
@@ -490,7 +500,7 @@ void etr_vkn_vis_rec_split_begin(etr_vkn_rec *r, VkCommandBuffer cb, uint32_t sl
     if (etr_vkn_hiz_rec_begin) etr_vkn_hiz_rec_begin(i, (int)tail, cb, slot, ser);   // [5.4г] (the tail's own region: part A's waits for the submit)
 }
 static void flush_now(vctx *c, int ctx) {
-    if (vkn_vis_flush(c->v)) { CNT(C_FLUSH_COMP); if (etr_vkn_comp_new_recording) etr_vkn_comp_new_recording(ctx); }
+    if (vkn_vis_flush(c->v)) { CC(C_FLUSH_COMP); if (etr_vkn_comp_new_recording) etr_vkn_comp_new_recording(ctx); }
 }
 void etr_vkn_vis_rec_end(etr_vkn_rec *r) {
     if (etr_vkn_hiz_rec_end && r) etr_vkn_hiz_rec_end(etr_vkn_rec_ctx_index(r));   // [5.4г] (outside any pass: the check of a verified boundary)
@@ -508,11 +518,10 @@ typedef void (*fn_cond)(NVNcommandBuffer *, NVNconditionalRenderMode, NVNbufferA
 #define OLD(T, name) ((T)etr_vkn_old(name))
 
 static void n_reset(NVNcommandBuffer *cb, NVNcounterType t) {
-    CNT(C_RESET);
-    etr_vkn_rec *r = etr_vkn_rec_cur(cb); vctx *c = r ? cx(r) : NULL;
+    etr_vkn_rec *r = etr_vkn_rec_cur(cb); vctx *c = r ? cx(r) : NULL; CC(C_RESET);   // [5.15ж] (after the lookup: on the context)
     if (!c) { CNT(C_NOREC); fn_reset o = OLD(fn_reset, "nvnCommandBufferResetCounter"); if (o) o(cb, t); return; }
     if (vkn_vis_q_active(c->v)) sort_first(r);   // [3.8 26.11] (a query end goes after the held draws; nothing else is recorded here)
-    if (t != NVN_COUNTER_TYPE_SAMPLES_PASSED) { CNT(C_TYPE_OTHER); return; }
+    if (t != NVN_COUNTER_TYPE_SAMPLES_PASSED) { CC(C_TYPE_OTHER); return; }
     if (vkn_vis_q_active(c->v)) vkn_vis_q_end(c->v);   // (counted samples before a reset are thrown away, as NVN zeroes the counter)
     c->br = BR_OPEN; c->segs = 0; c->q = -1; c->split = 0; c->qfail = 0; c->draws = c->wrote = c->wask = 0;
     c->bkey = c->bword = 0; c->bcount = c->bkinds = c->bends = c->bind = 0;   // [3.5b 26.11]
@@ -530,7 +539,7 @@ static void list_note(vctx *c, uint32_t slot) {
     if (!g_seen[ci]) g_seen[ci] = calloc(VKN_VIS_SLOTS, sizeof *g_seen[ci]);
     vseen *sv = g_seen[ci] ? &g_seen[ci][slot] : NULL;
     if (sv) {
-        if (sv->gen == c->gen) { CNT(C_V_DUP); if (vkn_vis_v_supersede(c->v, sv->ent)) CNT(C_V_DUP_LATE); }
+        if (sv->gen == c->gen) { CC(C_V_DUP); if (vkn_vis_v_supersede(c->v, sv->ent)) CC(C_V_DUP_LATE); }
         sv->gen = c->gen; sv->ent = ent;
     }
     if (g_scheme != 2 || c->rslot >= VKN_MT_RING || ent >= VKN_VIS_LIST_MAX) return;
@@ -552,91 +561,87 @@ static void report_ts(vctx *c, uint64_t a, uint64_t value) {
     if (g_tsrc == 1) { ts_cpu(a, value); return; }
     VkBuffer b; uint64_t off;
     if ((a & 7) || resolve(a, 16, &b, &off)) { cpu_words(a, value, 0, 2); return; }
-    if (g_ts) { const int q = vkn_vis_put_ts_q(c->v, b, off, value); if (q >= 0) { CNT(C_TS); if (g_tsrc == 2) ts_note(c, (uint32_t)q); return; } }
-    if (g_ts) CNT(C_TS_FAIL);
+    if (g_ts) { const int q = vkn_vis_put_ts_q(c->v, b, off, value); if (q >= 0) { CC(C_TS); if (g_tsrc == 2) ts_note(c, (uint32_t)q); return; } }
+    if (g_ts) CC(C_TS_FAIL);
     vkn_vis_put_words(c->v, b, off, (uint32_t)value, (uint32_t)(value >> 32));
     vkn_vis_put_words(c->v, b, off + 8, 0, 0);
 }
 static void n_report(NVNcommandBuffer *cb, NVNcounterType t, NVNbufferAddress a) {
-    CNT(C_REPORT);
-    etr_vkn_rec *r = etr_vkn_rec_cur(cb); vctx *c = r ? cx(r) : NULL;
+    etr_vkn_rec *r = etr_vkn_rec_cur(cb); vctx *c = r ? cx(r) : NULL; CC(C_REPORT);   // [5.15ж] (after the lookup: on the context)
     if (!c) { CNT(C_NOREC); fn_report o = OLD(fn_report, "nvnCommandBufferReportCounter"); if (o) o(cb, t, a); return; }
     const int ts = t == NVN_COUNTER_TYPE_TIMESTAMP || t == NVN_COUNTER_TYPE_TIMESTAMP_TOP;
     if (ts ? g_tsrc != 1 : vkn_vis_q_active(c->v)) sort_first(r);   // [3.8 26.11] a stamp / a query end ([1.2 27.11] a CPU stamp records nothing)
     if (ts) { report_ts(c, a, 0); return; }
-    if (t != NVN_COUNTER_TYPE_SAMPLES_PASSED) { CNT(C_TYPE_OTHER); gpu_words(c, a, 0, 0); return; }
+    if (t != NVN_COUNTER_TYPE_SAMPLES_PASSED) { CC(C_TYPE_OTHER); gpu_words(c, a, 0, 0); return; }
     const int slot = surf_slot(a), surf = slot >= 0, open = c->br == BR_OPEN;
-    CNT(surf ? C_SURF : C_OTHER);
-    if (open && surf != c->last_surf) CNT(surf ? C_MISS_SURF : C_MISS_OTHER);
+    CC(surf ? C_SURF : C_OTHER);
+    if (open && surf != c->last_surf) CC(surf ? C_MISS_SURF : C_MISS_OTHER);
     if (open) c->last_surf = surf;
     int q = -1;
     if (vkn_vis_q_active(c->v)) q = vkn_vis_q_end(c->v);
     const int single = open && c->segs == 1 && !c->split && !c->qfail && q >= 0;
     c->br = BR_CLOSED;
-    if (surf && g_scheme == 0) { CNT(C_SURF_B); return; }   // "б": nobody reads it (the conditions are not applied)
+    if (surf && g_scheme == 0) { CC(C_SURF_B); return; }   // "б": nobody reads it (the conditions are not applied)
     if (surf && g_scheme >= 2) {   // "в": the fold decides pred[slot]
         const int known = open && c->use_w && c->wrote == c->draws;   // (no draw: known, nothing passed -> hidden, as "а" gives 0)
         int listed = 0;
         if (open && c->use_w) {
-            if (!vkn_vis_v_list(c->v, (uint32_t)slot, c->stamp, known, g_scheme == 2 && single ? c->q : -1)) { CNT(C_V_LIST); CNT(known ? C_V_KNOWN : C_V_UNKNOWN); listed = 1; }
-            else CNT(C_V_FULL);
-        } else if (!vkn_vis_v_list(c->v, (uint32_t)slot, 0, 0, -1)) { CNT(C_V_LIST); CNT(c->cls == CL_B || c->cls == CL_B_NOSORT ? C_AB_B : C_V_UNKNOWN); listed = 1; }   // not flagged (a wrong guess / A/B "б"): visible
-        else CNT(C_V_FULL);
+            if (!vkn_vis_v_list(c->v, (uint32_t)slot, c->stamp, known, g_scheme == 2 && single ? c->q : -1)) { CC(C_V_LIST); CC(known ? C_V_KNOWN : C_V_UNKNOWN); listed = 1; }
+            else CC(C_V_FULL);
+        } else if (!vkn_vis_v_list(c->v, (uint32_t)slot, 0, 0, -1)) { CC(C_V_LIST); CC(c->cls == CL_B || c->cls == CL_B_NOSORT ? C_AB_B : C_V_UNKNOWN); listed = 1; }   // not flagged (a wrong guess / A/B "б"): visible
+        else CC(C_V_FULL);
         if (listed) list_note(c, (uint32_t)slot);
         return;
     }
     // "а" surfaces, views and CPU-read counters: the count of the bracket's query at the address (64 bits), or a value we know
     if (!surf && !g_cpuq) { cpu_words(a, g_qvis, 0, 1); return; }
     VkBuffer b; uint64_t off;
-    if ((a & 7) || resolve(a, 8, &b, &off)) { CNT(C_UNMAPPED); cpu_words(a, g_qvis, 0, 1); return; }
-    if (!open) { CNT(C_NORESET); vkn_vis_put_words(c->v, b, off, (uint32_t)g_qvis, 0); return; }
-    if (c->qfail) CNT(C_NOROOM);                                                            // no reset query left (the slot grows)
-    else if (c->use_q && c->segs == 0) { CNT(C_ZERO); vkn_vis_put_words(c->v, b, off, 0, 0); return; }   // no draw since the reset
-    else if (single) { CNT(C_Q_PUT); vkn_vis_put_occ(c->v, c->q, b, off); return; }
-    else CNT(c->use_q ? C_SPLIT : C_NOQ);                                                   // split by a pass end / not measured (a wrong guess)
+    if ((a & 7) || resolve(a, 8, &b, &off)) { CC(C_UNMAPPED); cpu_words(a, g_qvis, 0, 1); return; }
+    if (!open) { CC(C_NORESET); vkn_vis_put_words(c->v, b, off, (uint32_t)g_qvis, 0); return; }
+    if (c->qfail) CC(C_NOROOM);                                                            // no reset query left (the slot grows)
+    else if (c->use_q && c->segs == 0) { CC(C_ZERO); vkn_vis_put_words(c->v, b, off, 0, 0); return; }   // no draw since the reset
+    else if (single) { CC(C_Q_PUT); vkn_vis_put_occ(c->v, c->q, b, off); return; }
+    else CC(c->use_q ? C_SPLIT : C_NOQ);                                                   // split by a pass end / not measured (a wrong guess)
     vkn_vis_put_words(c->v, b, off, (uint32_t)g_qvis, 0);
 }
 static void n_value(NVNcommandBuffer *cb, uint32_t v, NVNbufferAddress a) {
-    CNT(C_VALUE);
-    etr_vkn_rec *r = etr_vkn_rec_cur(cb); vctx *c = r ? cx(r) : NULL;
+    etr_vkn_rec *r = etr_vkn_rec_cur(cb); vctx *c = r ? cx(r) : NULL; CC(C_VALUE);   // [5.15ж] (after the lookup: on the context)
     if (!c) { CNT(C_NOREC); fn_value o = OLD(fn_value, "nvnCommandBufferReportValue"); if (o) o(cb, v, a); return; }
     if (g_tsrc != 1) sort_first(r);   // [1.2 27.11] (a CPU stamp records nothing: the held draws stay held)
     report_ts(c, a, v);
 }
 static void cond_off(vctx *c) { c->cu = CU_ALWAYS; c->creq = 0; if (vkn_vis_cond_open(c->v)) vkn_vis_cond_end(c->v); }
 static void n_enable(NVNcommandBuffer *cb, uint32_t en) {
-    CNT(C_ENABLE);
-    etr_vkn_rec *r = etr_vkn_rec_cur(cb); vctx *c = r ? cx(r) : NULL;
+    etr_vkn_rec *r = etr_vkn_rec_cur(cb); vctx *c = r ? cx(r) : NULL; CC(C_ENABLE);   // [5.15ж] (after the lookup: on the context)
     if (!c) { CNT(C_NOREC); fn_enable o = OLD(fn_enable, "nvnCommandBufferSetRenderEnable"); if (o) o(cb, en); return; }
     if (vkn_vis_cond_open(c->v)) sort_first(r);   // [3.8 26.11] (a conditional block end)
     cond_off(c);
     if (!(en & 0xff)) c->cu = CU_NEVER;   // (NVNboolean: the low byte)
 }
 static void n_cond(NVNcommandBuffer *cb, NVNconditionalRenderMode m, NVNbufferAddress a) {
-    CNT(C_COND);
-    etr_vkn_rec *r = etr_vkn_rec_cur(cb); vctx *c = r ? cx(r) : NULL;
+    etr_vkn_rec *r = etr_vkn_rec_cur(cb); vctx *c = r ? cx(r) : NULL; CC(C_COND);   // [5.15ж] (after the lookup: on the context)
     if (!c) { CNT(C_NOREC); fn_cond o = OLD(fn_cond, "nvnCommandBufferSetRenderEnableConditional"); if (o) o(cb, m, a); return; }
     if (vkn_vis_cond_open(c->v)) sort_first(r);   // [3.8 26.11]
     cond_off(c);
-    if (m != NVN_CONDITIONAL_RENDER_MODE_RENDER_IF_EQUAL && m != NVN_CONDITIONAL_RENDER_MODE_RENDER_IF_NOT_EQUAL) { CNT(C_COND_MODE); return; }
+    if (m != NVN_CONDITIONAL_RENDER_MODE_RENDER_IF_EQUAL && m != NVN_CONDITIONAL_RENDER_MODE_RENDER_IF_NOT_EQUAL) { CC(C_COND_MODE); return; }
     const int slot = surf_slot(a), inv = m == NVN_CONDITIONAL_RENDER_MODE_RENDER_IF_EQUAL;
     c->cslot = slot; c->creq = 1;
-    if (slot >= 0 && g_scheme == 0) { CNT(C_COND_ALWAYS); return; }
-    if (slot >= 0 && g_scheme >= 2 && (c->cls == CL_B || c->cls == CL_B_NOSORT)) { CNT(C_COND_AB); return; }   // [3.5 26.11] A/B "б": the shading draws everything
+    if (slot >= 0 && g_scheme == 0) { CC(C_COND_ALWAYS); return; }
+    if (slot >= 0 && g_scheme >= 2 && (c->cls == CL_B || c->cls == CL_B_NOSORT)) { CC(C_COND_AB); return; }   // [3.5 26.11] A/B "б": the shading draws everything
     // [2.2 27.11] (before the extension check: "в" without it is applied by the counter / the merged VS; a block that cannot begin draws)
-    if (slot >= 0 && g_scheme >= 2) { c->cu = CU_COND; c->cbuf = vkn_vis_pred_buffer(); c->coff = (uint64_t)slot * 4; c->cinv = inv; CNT(C_COND_V); return; }
-    if (!g_cond) { CNT(C_COND_NOEXT); return; }
-    if (slot < 0 && !g_cpuq) { CNT(C_COND_ALWAYS); return; }   // (its report was written "visible")
+    if (slot >= 0 && g_scheme >= 2) { c->cu = CU_COND; c->cbuf = vkn_vis_pred_buffer(); c->coff = (uint64_t)slot * 4; c->cinv = inv; CC(C_COND_V); return; }
+    if (!g_cond) { CC(C_COND_NOEXT); return; }
+    if (slot < 0 && !g_cpuq) { CC(C_COND_ALWAYS); return; }   // (its report was written "visible")
     VkBuffer b; uint64_t off;
-    if ((a & 7) || resolve(a, 32, &b, &off) || !vkn_pool_cond_usage()) { CNT(C_COND_NOPOOL); return; }
+    if ((a & 7) || resolve(a, 32, &b, &off) || !vkn_pool_cond_usage()) { CC(C_COND_NOPOOL); return; }
     // the pair: NVN compares the counters at +0 and +16; the engine leaves +16 at 0 (GAMEPATCH 2.3), so the predicate is the low word
     // of +0. A non-zero +16 cannot be expressed with one predicate: draw (counted).
-    if (*(const volatile uint64_t *)(uintptr_t)(a + 16)) { CNT(C_COND_PAIR); return; }
+    if (*(const volatile uint64_t *)(uintptr_t)(a + 16)) { CC(C_COND_PAIR); return; }
     if (vkn_vis_pending_at(c->v, b, off)) {   // reported in this very recording (the view pass): its result must land first
         if (etr_vkn_rec_outside_pass_why) etr_vkn_rec_outside_pass_why(r, VKN_RP_WHY_VIS); else etr_vkn_rec_outside_pass(r);   // [4.2] (the census names it)
-        flush_now(c, etr_vkn_rec_ctx_index(r)); CNT(C_COND_FLUSH);
+        flush_now(c, etr_vkn_rec_ctx_index(r)); CC(C_COND_FLUSH);
     }
-    c->cu = CU_COND; c->cbuf = b; c->coff = off; c->cinv = inv; CNT(C_COND_A);
+    c->cu = CU_COND; c->cbuf = b; c->coff = off; c->cinv = inv; CC(C_COND_A);
 }
 
 // [С4/1 fast30] the condition in force on context ctx for the draw being resolved: 0 none, 1 render disabled, 2 a condition our scheme
@@ -654,19 +659,19 @@ int etr_vkn_vis_ctx_cond(int ctx, int *slot) {
 // ---------------------------------------------------------------- package 2.3 / 2.5 interface
 int etr_vkn_vis_draw_begin(etr_vkn_rec *r) {
     vctx *c = cx(r); if (!c) return 0;
-    CNT(C_DRAWS);
-    if (c->cu == CU_NEVER) { CNT(C_DRAW_SKIP); return 1; }
-    if (c->cu == CU_COND) { if (!vkn_vis_cond_begin(c->v, c->cbuf, c->coff, c->cinv, 1)) CNT(C_DRAW_COND); }
+    CC(C_DRAWS);
+    if (c->cu == CU_NEVER) { CC(C_DRAW_SKIP); return 1; }
+    if (c->cu == CU_COND) { if (!vkn_vis_cond_begin(c->v, c->cbuf, c->coff, c->cinv, 1)) CC(C_DRAW_COND); }
     else if (vkn_vis_cond_open(c->v)) vkn_vis_cond_end(c->v);
     if (c->br == BR_OPEN) {
         c->draws++;
-        if (g_scheme >= 2 && etr_vkn_draw_cur) {   // [3.5b 26.11]
+        if (g_scheme == 2 && etr_vkn_draw_cur) {   // [3.5b 26.11] ([5.15ж] ==: only list_note at scheme 2 reads it)
             uint64_t key = 0; int kind = 0, ind = 0; uint32_t n = 0; const int ci = etr_vkn_rec_ctx_index(r);
             etr_vkn_draw_cur(ci, &key, &kind, &n, &ind);
             if (c->draws == 1) { c->bkey = key; c->bcount = n; c->bind = (uint32_t)ind; const vkn_pso_key *pk = etr_vkn_state_key ? etr_vkn_state_key(ci) : NULL; c->bword = pk ? pk->word : 0; }
             c->bkinds |= 1u << (kind & 3);
         }
-        if (c->wask) c->wask = 0; else if (c->use_w) CNT(C_W_NO);   // a draw of a flagged bracket nobody asked the writer for
+        if (c->wask) c->wask = 0; else if (c->use_w) CC(C_W_NO);   // a draw of a flagged bracket nobody asked the writer for
         if (c->use_q && !vkn_vis_q_active(c->v) && !c->qfail) { const int q = vkn_vis_q_begin(c->v); if (q >= 0) { c->segs++; c->q = q; } else c->qfail = 1; }
     }
     return 0;
@@ -692,7 +697,7 @@ int etr_vkn_vis_draw_cond(etr_vkn_rec *r, uint32_t *cw) {
 }
 void etr_vkn_vis_draw_cond_taken(etr_vkn_rec *r) {
     vctx *c = cx(r); if (!c) return;
-    CNT(C_DRAWS); CNT(C_DRAW_COND); CNT(C_DRAW_MCOND);
+    CC(C_DRAWS); CC(C_DRAW_COND); CC(C_DRAW_MCOND);
     if (vkn_vis_cond_open(c->v)) vkn_vis_cond_end(c->v);
 }
 // [2.2 27.11] the counter (hle_etr_vkn_vis.h): the draw path and the merge's runs
@@ -702,12 +707,12 @@ int etr_vkn_vis_draw_fold(etr_vkn_rec *r, uint32_t *cw) {
     vctx *c = cx(r); if (!c || !cw || !g_fold) return 0;
     if (c->cu != CU_COND || g_scheme < 2 || !c->cbuf || c->cbuf != vkn_vis_pred_buffer() || (c->coff & 3) || c->coff / 4 >= VKN_VIS_SLOTS || vkn_vis_q_active(c->v) || c->br == BR_OPEN) return 0;
     *cw = (uint32_t)(c->coff / 4 + 1) | (c->cinv ? 1u << 31 : 0u);
-    CNT(C_F_ASK);
+    CC(C_F_ASK);
     return g_fold;
 }
 void etr_vkn_vis_draw_fold_taken(etr_vkn_rec *r) {
     vctx *c = cx(r); if (!c) return;
-    CNT(C_DRAWS); CNT(C_DRAW_COND);
+    CC(C_DRAWS); CC(C_DRAW_COND);
     if (vkn_vis_cond_open(c->v)) vkn_vis_cond_end(c->v);   // (an earlier draw's block: this one is not under it)
 }
 int etr_vkn_vis_fold_take(int ctx, uint32_t n, VkBuffer *buf, VkDeviceSize *off, uint32_t **cmd, uint32_t *first) {
@@ -730,16 +735,16 @@ void etr_vkn_vis_fold_note(int kind, uint32_t n) {
 int etr_vkn_vis_writer_would(etr_vkn_rec *r) { vctx *c = cx(r); return c && c->br == BR_OPEN && c->use_w; }
 int etr_vkn_vis_writer_get(etr_vkn_rec *r, uint32_t set_index, etr_vkn_vis_writer *w) {
     vctx *c = cx(r); if (!c || !w) return 0;
-    CNT(C_W_ASK);
+    CC(C_W_ASK);
     if (c->br != BR_OPEN || !c->use_w) return 0;
-    if (c->wsmall) { c->wsmall = 0; c->wask = 1; CNT(C_W_SMALL); return 0; }   // [3.5 26.11] DM_VK_NATIVE_VIS_WMIN: no writer, the bracket stays unknown
+    if (c->wsmall) { c->wsmall = 0; c->wask = 1; CC(C_W_SMALL); return 0; }   // [3.5 26.11] DM_VK_NATIVE_VIS_WMIN: no writer, the bracket stays unknown
     int k = c->wkind;
     w->fs = vkn_vis_v_module_kind(set_index, k);
     if (!w->fs && k != VKN_VIS_W_STORE) { k = VKN_VIS_W_STORE; w->fs = vkn_vis_v_module_kind(set_index, k); }
     w->dsl = vkn_vis_v_dsl(); w->set = vkn_vis_v_set(); w->dyn = c->sdyn; w->variant = (uint8_t)(1 + k); w->stamp = c->stamp;   // [3.6б] (the stamp too)
     w->pc = g_wpc != 0; if (g_wpc == 1) w->dyn = 0;   // [5.13 30.11] the stamp in push constants; at =1 one set for every bracket
     if (!w->fs || !w->dsl || !w->set) return 0;
-    c->wask = 1; CNT(C_W_YES); CNT(C_W_KIND0 + k);
+    c->wask = 1; CC(C_W_YES); CC(C_W_KIND0 + k);
     return 1;
 }
 // [3.8 26.11] the A/B class "б unsorted" of the context's recording: the sort leaves its draws in place (DM_VK_NATIVE_VIS_AB bit 5)
@@ -750,16 +755,16 @@ void etr_vkn_vis_draw_size(etr_vkn_rec *r, int count, int indirect) {   // [3.5 
 }
 void etr_vkn_vis_writer_done(etr_vkn_rec *r, int written) {
     vctx *c = cx(r); if (!c || c->br != BR_OPEN) return;
-    CNT(C_W_DONE);
+    CC(C_W_DONE);
     if (written) c->wrote++;
     c->wask = 1;   // (asked for the coming draw either way)
 }
 int etr_vkn_vis_dispatch_begin(etr_vkn_rec *r) {
     vctx *c = cx(r); if (!c) return 0;
-    CNT(C_DISP);
+    CC(C_DISP);
     if (!g_disp) return 0;
-    if (c->cu == CU_NEVER) { CNT(C_DISP_SKIP); return 1; }
-    if (c->cu == CU_COND && !vkn_vis_cond_begin(c->v, c->cbuf, c->coff, c->cinv, 0)) { c->disp_cond = 1; CNT(C_DISP_COND); }
+    if (c->cu == CU_NEVER) { CC(C_DISP_SKIP); return 1; }
+    if (c->cu == CU_COND && !vkn_vis_cond_begin(c->v, c->cbuf, c->coff, c->cinv, 0)) { c->disp_cond = 1; CC(C_DISP_COND); }
     return 0;
 }
 void etr_vkn_vis_dispatch_end(etr_vkn_rec *r) {
