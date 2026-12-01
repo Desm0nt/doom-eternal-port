@@ -15,7 +15,7 @@
 // =2: every rebased binding is resolved the old way too and compared (descriptor, offset, bytes, room; red line, counted; the old one is
 // used); the memo ways are checked by DRAWFAST=2 as before (every draw against the full resolve).
 static int g_set0 = 1;
-static _Atomic uint64_t c_s0_rb, c_s0_rbno, c_s0_way, c_s0_seed, c_s0_cold, c_s0_keep, c_s0_vcmp, c_s0_vmis;
+// [5.15e] c_s0_rb, c_s0_rbno, c_s0_way, c_s0_seed, c_s0_cold, c_s0_keep, c_s0_vcmp, c_s0_vmis: declared in hle_etr_vkn_draw.c (HOTC)
 static _Atomic uint32_t g_s0_told;
 enum { S0_BUCKETS = 256, S0_WAYS = 4, S0_N = S0_BUCKETS * S0_WAYS, S0_LAST = 256 };   // (1024 memos a context: a heavy frame has some hundreds of (program, material) pairs a context; arrays made on first use)
 typedef struct s0rb { uint64_t lo, hi, boff; VkBuffer buf; uint8_t ok; } s0rb;   // a rebasable block: its pool [lo, hi), buffer offset of lo
@@ -43,7 +43,7 @@ static memo *s0_memo(dctx *c, const gprog *g, uint64_t mkey, s0rb **rbp) {
     uint32_t w = b, old = b;
     for (uint32_t k = b; k < b + S0_WAYS; k++) {
         memo *x = &s->m[k];
-        if (x->g == g && x->dsl == g->dsl && x->used && x->mkey == mkey) { x->used = ++s->tick; s->last[li].g = g; s->last[li].m = x; atomic_fetch_add_explicit(&c_s0_way, 1, RLX); *rbp = s->rb[k]; return x; }
+        if (x->g == g && x->dsl == g->dsl && x->used && x->mkey == mkey) { x->used = ++s->tick; s->last[li].g = g; s->last[li].m = x; KA(c, c_s0_way, 1); *rbp = s->rb[k]; return x; }
         if (x->used < s->m[old].used) old = k;
     }
     w = old;
@@ -52,15 +52,15 @@ static memo *s0_memo(dctx *c, const gprog *g, uint64_t mkey, s0rb **rbp) {
     s0rb *rb = s->rb[w];
     memo *src = s->last[li].g == g ? s->last[li].m : NULL;
     if (src && (src->g != g || src->dsl != g->dsl || !src->used)) src = NULL;
-    if (src == m) atomic_fetch_add_explicit(&c_s0_seed, 1, RLX);   // (the way it replaces is the program's last memo: it goes on in place)
+    if (src == m) KA(c, c_s0_seed, 1);   // (the way it replaces is the program's last memo: it goes on in place)
     else if (src && src->ok) {   // seed: the program's last memo (what differs from it resolves; the rest is the same descriptor as before)
         const s0rb *srb = s->rb[src - s->m];
         memcpy(m->in, src->in, sizeof *m->in * g->nb); memcpy(m->d, src->d, sizeof *m->d * g->nb); memcpy(m->ri, src->ri, sizeof *m->ri * g->nb); memcpy(rb, srb, sizeof *rb * g->nb);
         m->set = src->set; m->sgen = src->sgen; m->mgen = src->mgen; m->tgen = src->tgen; m->ok = 1; m->sink_rec = src->sink_rec;
-        atomic_fetch_add_explicit(&c_s0_seed, 1, RLX);
+        KA(c, c_s0_seed, 1);
     } else {
         m->ok = 0; m->set = VK_NULL_HANDLE; memset(rb, 0, sizeof *rb * g->nb);
-        atomic_fetch_add_explicit(&c_s0_cold, 1, RLX);
+        KA(c, c_s0_cold, 1);
     }
     m->g = g; m->dsl = g->dsl; m->mkey = mkey; m->used = ++s->tick;
     m->wok = 0; m->wset = VK_NULL_HANDLE;   // [5.15б 30.11] (its window set is made at its first record draw)
@@ -162,7 +162,7 @@ static int s0_run(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int i, flo
             }
         } else if (cl == 1 && okb && g->dyn[k] && s0_rebase(c, g, st, k, &rb[k], &nd)) {
             memset(&ri, 0, sizeof ri);
-            atomic_fetch_add_explicit(&c_s0_rb, 1, RLX);
+            KA(c, c_s0_rb, 1);
             if (g_set0 == 2) {   // the old way too, compared
                 rdesc vd; rinfo vr; t_uw_quiet = 1;
                 const int bad = resolve_one(c, g, st, vw, vh, k, &vd, &vr, &defs);
@@ -183,7 +183,7 @@ static int s0_run(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int i, flo
             const int bad = resolve_one(c, g, st, vw, vh, k, &nd, &ri, &defs);
             t_uw_quiet = 0; t_s0.armed = 0;
             if (bad) { m->ok = 0; return -1; }
-            if (cl == 1 && g->dyn[k]) { s0_note(c, g, k, &nd, &ri, st, &rb[k]); if (!rb[k].ok) atomic_fetch_add_explicit(&c_s0_rbno, 1, RLX); }
+            if (cl == 1 && g->dyn[k]) { s0_note(c, g, k, &nd, &ri, st, &rb[k]); if (!rb[k].ok) KA(c, c_s0_rbno, 1); }
             if (te) {   // [5.15г] into the texture cache (a resolve that must not be reused stays out)
                 KA(c, c_r1t_miss, 1);
                 if (!ri.vol && !ri.sink) { te->g = g; te->dsl = g->dsl; te->k = (uint32_t)k; te->in = in; te->tg = tg; te->d = nd; te->ri = ri; } else te->g = NULL;
@@ -197,7 +197,7 @@ static int s0_run(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int i, flo
     }
     rs->nd = g->nb;
     if (wch) m->wok = 0;   // [5.15б]
-    if (keep) atomic_fetch_add_explicit(&c_s0_keep, (uint64_t)keep, RLX);
+    if (keep) KA(c, c_s0_keep, keep);
     m->ok = 1; m->sink_rec = c->mm_rec; m->mgen = mg; m->tgen = tg;
     KA(c, c_mm_hit, (uint64_t)(g->nb - nres)); KA(c, c_mm_res, (uint64_t)nres);
     if (!changed) { *setp = m->set; KA(c, c_mm_set, 1); if (!nres) KA(c, c_set_fast, 1); }

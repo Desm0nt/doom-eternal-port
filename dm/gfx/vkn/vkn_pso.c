@@ -135,13 +135,20 @@ uint32_t vkn_pso_vtx_id(const vkn_pso_vtx *in) {
     for (uint32_t i = 0; i < v.nattr; i++) { v.a[i].fmt = in->a[i].fmt; if (v.a[i].fmt) { v.a[i].stream = in->a[i].stream; v.a[i].offset = in->a[i].offset; } }
     for (uint32_t i = 0; i < v.nstream; i++) v.s[i] = in->s[i];
     const uint32_t h = (uint32_t)vkn_fnv(&v, sizeof v);
+    // [5.15е 1.12] a known layout without the lock (the key of every changed draw state asks; three recording threads took one mutex):
+    // an id is published after its layout (release), the probe reads it with acquire; an empty slot / a full probe -> the locked path
+    for (uint32_t i = h & 8191, n = 0; n < 8192; n++, i = (i + 1) & 8191) {
+        const uint16_t e = __atomic_load_n(&g_vtx_h[i], __ATOMIC_ACQUIRE);
+        if (!e) break;
+        if (!memcmp(&g_vtx[e], &v, sizeof v)) return e;
+    }
     pthread_mutex_lock(&g_vtx_mu);
     uint32_t id = 0;
     for (uint32_t i = h & 8191, n = 0; n < 8192; n++, i = (i + 1) & 8191) {
-        const uint16_t e = g_vtx_h[i];
+        const uint16_t e = __atomic_load_n(&g_vtx_h[i], __ATOMIC_RELAXED);
         if (!e) {
             if (g_nvtx >= VKN_PSO_VTX_IDS) { atomic_fetch_add(&c_vtx_full, 1); break; }
-            id = g_nvtx + 1; g_vtx[id] = v; g_vtx_h[i] = (uint16_t)id; __atomic_store_n(&g_nvtx, id, __ATOMIC_RELEASE); break;
+            id = g_nvtx + 1; g_vtx[id] = v; __atomic_store_n(&g_vtx_h[i], (uint16_t)id, __ATOMIC_RELEASE); __atomic_store_n(&g_nvtx, id, __ATOMIC_RELEASE); break;
         }
         if (!memcmp(&g_vtx[e], &v, sizeof v)) { id = e; break; }
     }

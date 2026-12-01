@@ -416,13 +416,15 @@ static _Atomic uint64_t c_r1t_hit, c_r1t_miss, c_r1t_keep, c_r1t_vcmp, c_r1t_vmi
 static _Atomic uint64_t c_bda_prog, c_bda_fell;   // [5.15c 30.11] programs merged with their blocks through addresses / through the window although asked
 static _Atomic uint64_t c_vb1_draw, c_vb1_str, c_vb1_bind, c_vb1_undecl, c_vb1_ind, c_vb1_vid, c_vb1_nofit, c_vb1_exact, c_vb1_run, c_vb1_run_no, c_vb1_vcmp, c_vb1_vmis;
 static _Atomic uint64_t c_mm_set, c_mm_hit, c_mm_res, c_mm_vol, c_mm_new, c_mm_look, c_mm_fresh, c_v_cmp, c_v_mis, c_v_bind, c_sup_miss, c_fb_col, c_fb_dep, c_fb_draws, c_uw_mem, c_uw_ov, c_uw_ov_diff;   // (+ [fast32] the UBO word reads)
+static _Atomic uint64_t c_s0_rb, c_s0_rbno, c_s0_way, c_s0_seed, c_s0_cold, c_s0_keep, c_s0_vcmp, c_s0_vmis;   // [5.15e] (hle_etr_vkn_set0.inc: SET0FAST; six of them per-context counters - HOTC)
 #define HOTC(X) X(c_draw) X(c_draw_ind) X(c_vb) X(c_vb_fail) X(c_ubu) X(c_ubu_big) X(c_ubu_fail) X(c_ubu_ovl_full) X(c_ovl_hits) X(c_set_new) X(c_set_hit) X(c_set_bind) X(c_set_fast) X(c_heap_bind) X(c_vb_bind) X(c_vb_zero) X(c_ib_bind) X(c_ph_tex) X(c_ph_samp) X(c_zero_ubo) X(c_zero_ssbo) X(c_unaligned) X(c_drv0) X(c_ubo_cut) X(c_vp_default) X(c_sc_clamped) X(c_ring_chunks) X(c_ring_fail) X(c_ib_virt) X(c_ib_copy) X(c_ib_copy_b) X(c_vb_virt) X(c_vb_copy) X(c_vb_copy_b) X(c_vb_cut) X(c_ubo_virt) X(c_ubo_copy) X(c_ind_virt) X(c_pc_draws) X(c_pc_ring_draws) X(c_pc_push) X(c_pc_lazy) X(c_pc_lazy_b) X(c_pc_mat) X(c_pc_mat_b) X(c_pc_zero) X(c_pc_none) X(c_w_var) X(c_w_own) X(c_w_fail) X(c_idx8) X(c_idx8_n) X(c_mm_set) X(c_mm_hit) X(c_mm_res) X(c_mm_vol) X(c_mm_new) X(c_mm_look) X(c_mm_fresh) X(c_v_cmp) X(c_v_mis) X(c_v_bind) X(c_sup_miss) X(c_fb_col) X(c_fb_dep) X(c_fb_draws) X(c_uw_mem) X(c_uw_ov) X(c_uw_ov_diff) X(c_ssbo_how0) X(c_ssbo_how1) X(c_ssbo_how2) X(c_ssbo_how3) X(c_mrg_lone) X(c_mp_memo) X(c_mw_hit) X(c_mw_new) X(c_mrg_cmds) X(c_mrg_draws) X(c_mt_ok) X(c_mt_bad) X(c_mc_bind) X(c_draw_fold) \
     X(c_vb1_draw) X(c_vb1_str) X(c_vb1_bind) X(c_vb1_undecl) X(c_vb1_ind) X(c_vb1_vid) X(c_vb1_nofit) X(c_vb1_exact) X(c_vb1_run) X(c_vb1_run_no) X(c_vb1_vcmp) X(c_vb1_vmis) \
     X(c_ib1_fi) X(c_ib1_old) X(c_ib1_would) X(c_ib1_cmp) X(c_ib1_mis) \
     X(c_w_sbind) X(c_w_skept) X(c_w_pc) \
     X(c_r1t_hit) X(c_r1t_miss) X(c_r1t_keep) X(c_r1t_vcmp) X(c_r1t_vmis) X(c_r1h_hit) X(c_r1h_chk) X(c_r1h_vmis) \
-    X(c_dyn_calls) X(c_state_obj) X(c_vtx_state) X(c_depth_bounds) X(c_restart_index)
-// ([5.15е 1.12] the last five: bumped by every state call of the three recording threads - one shared atomic line was ~1 % of the CPU)
+    X(c_dyn_calls) X(c_state_obj) X(c_vtx_state) X(c_depth_bounds) X(c_restart_index) \
+    X(c_s0_way) X(c_s0_seed) X(c_s0_cold) X(c_s0_rb) X(c_s0_rbno) X(c_s0_keep)
+// ([5.15е 1.12] the last eleven: bumped by every state call / SET0FAST draw of the three recording threads - one shared atomic line was ~1 % of the CPU)
 #define KID(n) K_##n,
 enum { HOTC(KID) K_N };
 #define c_ssbo_how0 c_ssbo_how[0]
