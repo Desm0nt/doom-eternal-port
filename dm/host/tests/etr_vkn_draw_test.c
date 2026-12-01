@@ -1287,6 +1287,7 @@ static void run_pre2_st(void) { g_p2_word = 0x0004400000006040ull; run_pre2_case
 // its 16 bytes from the record) equal to the base's; =2: the base journal, 7 records checked, 0 mismatches, the binds =1 would make.
 // (2) OPAQUE: the 5.4 case at PRE2=0 (8 surfaces of M on context 7 under "в" conditions the counter carries) at REC1=0 / 1: every surface
 // one command a frame, what is drawn = what is visible; at =1 the commands are the counter's records with firstInstance (the fold).
+static int g_r1_noff;   // [5.4в 1.12] frame_r1: the last draw's stream at the others' class (not half a stride off)
 static int frame_r1(int slot, int n, uint64_t base, uint64_t step, uint64_t range) {
     for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][slot], UINT64_MAX); begin(cbuf(c, slot)); }
     void *c5 = cbuf(5, slot); g_cb5 = etr_vkn_rec_cb(etr_vkn_rec_cur(c5));
@@ -1294,7 +1295,7 @@ static int frame_r1(int slot, int n, uint64_t base, uint64_t step, uint64_t rang
     bind_prog(c5, g_progM);
     bind_ubo(c5, NVN_SHADER_STAGE_VERTEX, 8, A(PC_BUF), PC_SZ);
     for (int k = 0; k < n; k++) {
-        const NVNbufferRange r0 = {A(base + step * (uint64_t)k), range}, v0 = {A(0x2000 + 16 * (uint64_t)k + (k == n - 1 ? 8 : 0)), 64 * 16};
+        const NVNbufferRange r0 = {A(base + step * (uint64_t)k), range}, v0 = {A(0x2000 + 16 * (uint64_t)k + (k == n - 1 && !g_r1_noff ? 8 : 0)), 64 * 16};
         bind_ubos(c5, NVN_SHADER_STAGE_VERTEX, 0, 1, &r0); bind_vbs(c5, 0, 1, &v0);
         update_ubo(c5, A(PC_BUF), PC_SZ, 0, 16, k_pd[k % 4]);
         draw_el(c5, NVN_INDEX_TYPE_UNSIGNED_SHORT, 3 + k % 2, A(0x3000) + 2 * (uint64_t)k);
@@ -1352,6 +1353,7 @@ static int mdr_same(const mdr *a, const mdr *b) {
 }
 static void run_rec1(void) {
     setenv("DM_VK_NATIVE_SORT", "0", 1); setenv("DM_VK_NATIVE_PC16", "1", 1);
+    setenv("DM_VK_NATIVE_PRE2_MIN", "0", 1);   // [5.4в 1.12] (frame_r1's draws are the MAX class: the record path as before; run_rec1_min holds them)
     setup(NULL); bundle_pc16();
     etr_vkn_merge_test_reset(0, 256); etr_vkn_merge_test_dev(1, 32);   // (MERGE=0, the merged pipelines built at once, the device's multi-draw)
     etr_vkn_rec1_test_set(1);   // (before the program is built: its merged modules are made at its build)
@@ -1424,6 +1426,46 @@ static void run_rec1(void) {
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
     fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
 }
+// ---- [5.4в 1.12] DM_VK_NATIVE_PRE2_MIN on the draw path: frame_r1's draws are the MAX class (depth GEQUAL with a write, reverse Z: the
+// pre-pass's). REC1=1 + PRE2_MIN=1: all 7 held (one stream class, one window) and recorded at the pass end as ONE multi-draw of their records;
+// =2: grouped, checked, drawn one by one (full sets); what every draw reads = the old path's (REC1=0) in both; the validator stays clean.
+// (The stream-class grouping itself: etr_vkn_pre2_test's run_min.)
+static void run_rec1_min(void) {
+    setenv("DM_VK_NATIVE_SORT", "0", 1); setenv("DM_VK_NATIVE_PC16", "1", 1); setenv("DM_VK_NATIVE_PRE2_MIN", "1", 1);
+    setup(NULL); bundle_pc16();
+    etr_vkn_merge_test_reset(0, 256); etr_vkn_merge_test_dev(1, 32);
+    etr_vkn_rec1_test_set(1);
+    const uint8_t *p[1] = {g_ctrl[7]}; set_shaders(g_progM, 1, p); etr_vkn_draw_drain();
+    for (uint32_t k = 0; k < PC_SZ / 4; k++) ((uint32_t *)(g_mem + PC_BUF))[k] = pat(k);
+    for (int k = 0; k < 16; k++) ((uint16_t *)(g_mem + 0x3000))[k] = (uint16_t)k;
+    enum { N = 7 };
+    g_r1_noff = 1; etr_vkn_runs_test_set(1);
+    mdr b0[16], b1[16], b2[16]; int s0 = 0, s1 = 0, s2 = 0, f0 = 0, f1 = 0, f2 = 0;
+    etr_vkn_rec1_test_set(0); g_since = mk_seq; frame_r1(0, N, 0x1100, 256, 256);
+    const int n0 = r1_journal(g_cb5, b0, 16, 0, &s0, &f0);
+    CHECK_EQ(etr_vkn_pre2_stat("min:held"), 0);   // (the old path: not offered)
+    etr_vkn_rec1_test_set(1); g_r1_multi = 0; g_r1_longest = 0; g_since = mk_seq; frame_r1(1, N, 0x1100, 256, 256);
+    const int n1 = r1_journal(g_cb5, b1, 16, 1, &s1, &f1);
+    const int multi1 = g_r1_multi; const uint32_t long1 = g_r1_longest;
+    CHECK_EQ(n1, N); CHECK_EQ(multi1, 1); CHECK_EQ(long1, (uint32_t)N); CHECK_EQ(f1, N - 1);
+    CHECK_EQ(etr_vkn_pre2_stat("min:seen"), N); CHECK_EQ(etr_vkn_pre2_stat("min:held"), N); CHECK_EQ(etr_vkn_pre2_stat("min:runs"), 1);
+    CHECK_EQ(etr_vkn_pre2_stat("min:run_draws"), N); CHECK_EQ(etr_vkn_pre2_stat("min:fl_pass"), 1); CHECK_EQ(etr_vkn_pre2_stat("min:lost"), 0);
+    CHECK_EQ(etr_vkn_rec1_stat("draws"), 0);   // (none through the record path)
+    etr_vkn_pre2_census();
+    etr_vkn_pre2_test_min(2, 1); g_r1_multi = 0; g_since = mk_seq; frame_r1(0, N, 0x1100, 256, 256);
+    const int n2 = r1_journal(g_cb5, b2, 16, 0, &s2, &f2);
+    CHECK_EQ(n2, N); CHECK_EQ(g_r1_multi, 0); CHECK_EQ(f2, 0);
+    CHECK_EQ(etr_vkn_pre2_stat("min:checks"), 1); CHECK_EQ(etr_vkn_pre2_stat("min:bad"), 0); CHECK_EQ(etr_vkn_pre2_stat("min:held"), 2 * N);
+    CHECK_EQ(n0, N);
+    int same1 = n1 == n0, same2 = n2 == n0;
+    for (int k = 0; k < n0 && k < n1 && k < n2; k++) { same1 &= mdr_same(&b0[k], &b1[k]); same2 &= mdr_same(&b0[k], &b2[k]); }
+    CHECK(same1); CHECK(same2);
+    etr_vkn_pre2_census();
+    fprintf(stderr, "PRE2_MIN: base %d draws (program set binds %d); =1 multi-draws %d (longest %u), program set binds %d; =2 %d single draws\n", n0, s0, multi1, long1, s1, n2);
+    g_r1_noff = 0; etr_vkn_runs_test_set(0);
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
 static void run_rec1_fold_case(int m) {
     g_p2_r1 = m; run_pre2_case(0);
     if (m == 1) { CHECK(etr_vkn_rec1_stat("fold") >= 40); CHECK(etr_vkn_rec1_stat("draws") >= 80); CHECK_EQ(etr_vkn_rec1_stat("bad"), 0); }
@@ -1438,7 +1480,7 @@ static void run_rec1_fold(void) { run_rec1_fold_case(1); }
 // draws in both (5.15b: 1 / 2 - the 5th past the window), what every draw reads = the base's, =2 decodes the addresses (0 mismatches),
 // RUNS=1 one series of 6 + the 7th alone in both
 static void run_rec1_bda(void) {
-    dm_vk_bda_vkn = 1; mk_bda_ext = 1; g_r1_bdaj = 1; setenv("DM_VK_NATIVE_REC1_BDA", "1", 1);
+    dm_vk_bda_vkn = 1; mk_bda_ext = 1; g_r1_bdaj = 1; setenv("DM_VK_NATIVE_REC1_BDA", "1", 1); setenv("DM_VK_NATIVE_PRE2_MIN", "0", 1);   // [5.4в]
     setenv("DM_VK_NATIVE_SORT", "0", 1); setenv("DM_VK_NATIVE_PC16", "1", 1);
     setup(NULL); bundle_pc16();
     etr_vkn_merge_test_reset(0, 256); etr_vkn_merge_test_dev(1, 32);
@@ -2194,6 +2236,7 @@ int main(void) {
     CHECK(run(run_rec1, "run_rec1", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("[vkn] rec1 [5.15]/10s (REC1=1"); HAS("[vkn] rec1 [5.15]/10s (REC1=2");   // [5.15 30.11]
     { const char *v = out; while ((v = strstr(v, "REC1 case"))) { printf("%.*s\n", (int)strcspn(v, "\n"), v); v++; } }
     { const char *v = out; while ((v = strstr(v, "RUNS case"))) { printf("%.*s\n", (int)strcspn(v, "\n"), v); v++; } }   // [5.16 30.11]
+    CHECK(run(run_rec1_min, "run_rec1_min", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("[vkn] pre2 min (5.4в): DM_VK_NATIVE_PRE2_MIN=1"); HAS("[vkn] pre2 min/10s [5.4в] (PRE2_MIN=1"); HAS("[vkn] pre2 min/10s [5.4в] (PRE2_MIN=2");   // [5.4в 1.12]
     CHECK(run(run_rec1_fold, "run_rec1_fold", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     { const char *v = strstr(out, "REC1FOLD"); if (v) printf("%.*s\n", (int)strcspn(v, "\n"), v); }
     CHECK(run(run_rec1_fold0, "run_rec1_fold0", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
