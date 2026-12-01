@@ -1466,6 +1466,40 @@ static void run_rec1_min(void) {
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
     fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
 }
+// [5.4г 1.12] a group of ONE held MIN draw (no full program set: 5.15б) is drawn as a run of one through the window set. fast62: "NOT DRAWN
+// (no full set, the run failed) 141161 since start" (~47 pre-pass draws a frame never drawn): emit_run refused n < 2, flush_run fell back
+// to one_by_one, which skips a packet without its set. frame_r1 with the 7th draw's stream half a stride off: groups of 6 and 1
+static void run_rec1_min_single(void) {
+    setenv("DM_VK_NATIVE_SORT", "0", 1); setenv("DM_VK_NATIVE_PC16", "1", 1); setenv("DM_VK_NATIVE_PRE2_MIN", "1", 1);
+    setup(NULL); bundle_pc16();
+    etr_vkn_merge_test_reset(0, 256); etr_vkn_merge_test_dev(1, 32);
+    etr_vkn_rec1_test_set(1);
+    const uint8_t *p[1] = {g_ctrl[7]}; set_shaders(g_progM, 1, p); etr_vkn_draw_drain();
+    for (uint32_t k = 0; k < PC_SZ / 4; k++) ((uint32_t *)(g_mem + PC_BUF))[k] = pat(k);
+    for (int k = 0; k < 16; k++) ((uint16_t *)(g_mem + 0x3000))[k] = (uint16_t)k;
+    enum { N = 7 };
+    g_r1_noff = 0; etr_vkn_runs_test_set(1);
+    mdr b0[16], b1[16]; int s0 = 0, s1 = 0, f0 = 0, f1 = 0;
+    etr_vkn_rec1_test_set(0); g_since = mk_seq; frame_r1(0, N, 0x1100, 256, 256);
+    const int n0 = r1_journal(g_cb5, b0, 16, 0, &s0, &f0);
+    const uint64_t noset0 = etr_vkn_merge_stat("noset");
+    etr_vkn_pre2_test_noset(1);   // (the phone: a held draw's full set deferred - 5.15б)
+    etr_vkn_rec1_test_set(1); g_r1_multi = 0; g_r1_longest = 0; g_since = mk_seq; frame_r1(1, N, 0x1100, 256, 256);
+    const int n1 = r1_journal(g_cb5, b1, 16, 1, &s1, &f1);
+    CHECK_EQ(n0, N); CHECK_EQ(n1, N);   // (before the fix: 6 - the single never drawn)
+    CHECK_EQ(etr_vkn_pre2_stat("min:held"), N); CHECK_EQ(etr_vkn_pre2_stat("min:runs"), 1); CHECK_EQ(etr_vkn_pre2_stat("min:single"), 1);
+    CHECK_EQ(etr_vkn_merge_stat("noset") - noset0, 0);
+    CHECK_EQ(g_r1_multi, 2); CHECK_EQ(g_r1_longest, (uint32_t)(N - 1));
+    int same = 1;   // (what each draw reads: the base's, in the grouped order - the single is the 7th either way)
+    for (int k = 0; k < n0 && k < n1; k++) same &= mdr_same(&b0[k], &b1[k]);
+    CHECK(same);
+    etr_vkn_pre2_census();
+    fprintf(stderr, "PRE2_MIN single: base %d draws; =1 %d draws in %d multi-draws (longest %u), not drawn %llu\n", n0, n1, g_r1_multi, g_r1_longest,
+            (unsigned long long)(etr_vkn_merge_stat("noset") - noset0));
+    etr_vkn_pre2_test_noset(0); etr_vkn_runs_test_set(0);
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
 static void run_rec1_fold_case(int m) {
     g_p2_r1 = m; run_pre2_case(0);
     if (m == 1) { CHECK(etr_vkn_rec1_stat("fold") >= 40); CHECK(etr_vkn_rec1_stat("draws") >= 80); CHECK_EQ(etr_vkn_rec1_stat("bad"), 0); }
@@ -2237,6 +2271,8 @@ int main(void) {
     { const char *v = out; while ((v = strstr(v, "REC1 case"))) { printf("%.*s\n", (int)strcspn(v, "\n"), v); v++; } }
     { const char *v = out; while ((v = strstr(v, "RUNS case"))) { printf("%.*s\n", (int)strcspn(v, "\n"), v); v++; } }   // [5.16 30.11]
     CHECK(run(run_rec1_min, "run_rec1_min", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("[vkn] pre2 min (5.4в): DM_VK_NATIVE_PRE2_MIN=1"); HAS("[vkn] pre2 min/10s [5.4в] (PRE2_MIN=1"); HAS("[vkn] pre2 min/10s [5.4в] (PRE2_MIN=2");   // [5.4в 1.12]
+    CHECK(run(run_rec1_min_single, "run_rec1_min_single", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);   // [5.4г 1.12]
+    { const char *v = strstr(out, "PRE2_MIN single"); if (v) printf("%.*s\n", (int)strcspn(v, "\n"), v); }
     CHECK(run(run_rec1_fold, "run_rec1_fold", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     { const char *v = strstr(out, "REC1FOLD"); if (v) printf("%.*s\n", (int)strcspn(v, "\n"), v); }
     CHECK(run(run_rec1_fold0, "run_rec1_fold0", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);

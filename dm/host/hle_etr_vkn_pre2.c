@@ -22,7 +22,7 @@ void etr_vkn_vis_cond_close(int ctx) __attribute__((weak));        // hle_etr_vk
 uint64_t etr_vkn_frame_presents(void) __attribute__((weak));
 #pragma weak etr_ctx_name
 
-static int g_inst, g_mode, g_n = 2, g_key, g_min, g_vb = 1;   // [5.4в] g_min DM_VK_NATIVE_PRE2_MIN, g_vb DM_VK_NATIVE_PRE2_VB
+static int g_inst, g_mode, g_n = 2, g_key, g_min, g_vb = 1, g_t_noset;   // [5.4в] g_min DM_VK_NATIVE_PRE2_MIN, g_vb DM_VK_NATIVE_PRE2_VB
 int etr_vkn_pre2_mode(void) { return g_inst ? g_mode : 0; }
 int etr_vkn_pre2_min_mode(void) { return g_inst ? g_min : 0; }
 
@@ -195,6 +195,7 @@ static int take(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr_vkn
     if (l->n >= l->cap) etr_vkn_pre2_flush(ctx, ETR_PRE2_W_FULL);
     hdraw *d = &l->d[l->n++];
     d->p = *p; d->x = *x;
+    if (mk && g_t_noset) d->p.set = VK_NULL_HANDLE;   // [5.4г] host tests: the phone's held MIN draw (5.15б: its full set deferred, never made)
     if (!mk) d->x.tag = x->tag | 1u;   // (bit 0: held - the feedback tells hits from misses; a MIN draw has no "в" condition: no tag)
     l->cb = cb; l->cls = cls;
     cinc2(ctx, mk, S_SEEN + ETR_PRE2_K_TAKEN, 1);
@@ -285,6 +286,7 @@ static void census_min(void) {
         (unsigned long long)etr_vkn_merge_stat("noset"));
 }
 void etr_vkn_pre2_test_min(int min_mode, int vb) { g_min = min_mode; g_vb = vb; }
+void etr_vkn_pre2_test_noset(int on) { g_t_noset = on; }   // [5.4г 1.12]
 void etr_vkn_pre2_test_reset(int mode, int n_hidden, int key_slot) {
     for (int c = 0; c < CTX_N; c++) { g_l[c].n = 0; for (int m = 0; m < 2; m++) for (int k = 0; k < S_N; k++) atomic_store(&g_c[c].s[m][k], 0); }
     for (int k = 0; k < F_N; k++) atomic_store(&g_f[k], 0);

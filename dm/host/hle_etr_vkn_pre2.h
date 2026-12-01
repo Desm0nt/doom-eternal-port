@@ -91,4 +91,5 @@ void etr_vkn_pre2_order2(const etr_vkn_pkt *const *p, const etr_vkn_mx *const *x
 uint64_t etr_vkn_pre2_stat(const char *name);   // "min:<name>": the MIN list's
 void etr_vkn_pre2_test_reset(int mode, int n_hidden, int key_slot);
 void etr_vkn_pre2_test_min(int min_mode, int vb);   // [5.4в] (after etr_vkn_pre2_test_reset)
+void etr_vkn_pre2_test_noset(int on);   // [5.4г] a held MIN draw keeps no full program set (the phone's 5.15б deferral)
 #endif

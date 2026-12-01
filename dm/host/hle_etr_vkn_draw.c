@@ -2140,7 +2140,9 @@ int etr_vkn_draw_run_v0(int ctx, const etr_vkn_pkt *p, int32_t kmin, int32_t kma
 static int emit_run(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr_vkn_mx *x, uint32_t n, VkBuffer cbuf, VkDeviceSize coff, VkBuffer rbuf, VkDeviceSize roff,
                     int vb1, int32_t kmin, int32_t kmax, int32_t v0) {
     DTLS;   // [5.15е]
-    if (ctx < 0 || ctx >= CTX_N || !cb || !p || !x || !x->mpipe || !x->wset || n < 2) return -1;
+    // [5.4г 1.12] n = 1 too: a held pre-pass draw without its full program set (5.15б) goes as a run of one (flush_run sends no other single
+    // here); fast62 refused it (n < 2) and one_by_one skipped it - ~47 pre-pass draws a frame never drawn ("NOT DRAWN" of pre2 min)
+    if (ctx < 0 || ctx >= CTX_N || !cb || !p || !x || !x->mpipe || !x->wset || n < 1) return -1;
     dctx *c = &g_dc[ctx];
     if (c->cb != cb) return -1;
     vbplan vp;   // [1.4 27.11] (vb1 0: the path before 1.4 - every stream at the first draw's offset)
