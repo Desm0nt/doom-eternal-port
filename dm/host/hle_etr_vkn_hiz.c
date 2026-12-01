@@ -308,7 +308,7 @@ static int g_env = -1, g_decided;
 void etr_vkn_hiz_install(void) {
     if (g_inst || etr_vkn_mode() != VKN_NATIVE) return;
     g_env = env_int("DM_VK_NATIVE_PRE2_HIZ", -1); if (g_env > 2) g_env = 1;
-    g_mode = g_env >= 0 ? g_env : 1;
+    g_mode = g_env >= 0 ? g_env : 0;   // [2.12] default 0: fast63 showed missing distant models / flicker (roadmap Р2)
     g_min = env_int("DM_VK_NATIVE_PRE2_HIZ_MIN", 32); if (g_min < 1) g_min = 1;
     g_spot = env_int("DM_VK_NATIVE_PRE2_HIZ_SPOT", 0); if (g_spot < 0) g_spot = 0;
     if (g_mode && etr_vkn_pre2_min_mode && !etr_vkn_pre2_min_mode()) { LOG("[vkn] pre2 hiz (5.4г): DM_VK_NATIVE_PRE2_MIN=0 - the two-phase pre-pass needs the held pre-pass: off"); g_mode = 0; }
