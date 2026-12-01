@@ -263,8 +263,8 @@ int etr_vkn_merge_check(const etr_vkn_pkt *a, const etr_vkn_mx *ax, const etr_vk
 }
 
 // ---------------------------------------------------------------- statistics
-enum { S_OFFERED, S_TAKEN, S_RUNS, S_RUN_DRAWS, S_SINGLE, S_LONGEST, S_CHECKS, S_CHECK_BAD, S_BREQ, S_BUILT, S_BFAIL, S_RQFULL, S_NORING, S_EMITFAIL, S_LOST, S_N };
-static const char *const k_sname[S_N] = {"offered", "taken", "runs", "run_draws", "single", "longest", "checks", "check_bad", "breq", "built", "bfail", "rqfull", "noring", "emitfail", "lost"};
+enum { S_OFFERED, S_TAKEN, S_RUNS, S_RUN_DRAWS, S_SINGLE, S_LONGEST, S_CHECKS, S_CHECK_BAD, S_BREQ, S_BUILT, S_BFAIL, S_RQFULL, S_NORING, S_EMITFAIL, S_LOST, S_NOSET, S_N };
+static const char *const k_sname[S_N] = {"offered", "taken", "runs", "run_draws", "single", "longest", "checks", "check_bad", "breq", "built", "bfail", "rqfull", "noring", "emitfail", "lost", "noset"};
 // [mrg3 27.11] every draw's counters live in its context's own lines (one writer: a context records on one thread at a time) and are
 // added without a read-modify-write; the totals are summed at the census. A shared _Atomic total moved its cache line between the three
 // recording threads at every draw (2 of the 4 adds a draw were on such lines). g_s keeps the worker's counters (builds) only.
@@ -306,7 +306,8 @@ static void one_by_one(int ctx, mrun *r, uint32_t n) {
             etr_vkn_vis_fold_cond(ctx, fi, m->x.cw, 0);
             if (m->x.tag && etr_vkn_vis_fold_tag) etr_vkn_vis_fold_tag(ctx, fi, m->x.tag);   // [5.4 30.11]
             etr_vkn_draw_emit_rec(ctx, r->cb, &m->p, k == 0, rb, ro, w); fold_note(MRG_F_BACK, 1);
-        } else if (etr_vkn_draw_emit) etr_vkn_draw_emit(ctx, r->cb, &m->p, k == 0, 0);
+        } else if (!m->p.set) CADD(ctx, S_NOSET, 1);   // [5.4в 1.12] a held pre-pass draw without its full program set (its run could not be drawn)
+        else if (etr_vkn_draw_emit) etr_vkn_draw_emit(ctx, r->cb, &m->p, k == 0, 0);
     }
     if (etr_vkn_draw_emit_end) etr_vkn_draw_emit_end(ctx);
 }
@@ -316,9 +317,10 @@ static int flush_run(int ctx, mrun *r, int verify, int fate) {   // 1 = verify f
     const uint32_t n = r->n; if (!n) return 0;
     r->n = 0;
     if (fate && etr_vkn_draw_mfate) etr_vkn_draw_mfate(ctx, r->d[0].x.mp, n);   // [mrg3 27.11] lone programs
-    if (n == 1) { one_by_one(ctx, r, 1); CADD(ctx, S_SINGLE, 1); return 0; }
+    // [5.4в 1.12] a draw without its full program set (PRE2_MIN: the set is not made for held draws, 5.15б) goes as a run of one (the window set)
+    if (n == 1 && (r->d[0].p.set || verify)) { one_by_one(ctx, r, 1); CADD(ctx, S_SINGLE, 1); return 0; }
     const etr_vkn_mprog *mp = r->d[0].x.mp; const uint32_t rw = 4u * mp->nvec;
-    CADD(ctx, S_RUNS, 1); CADD(ctx, S_RUN_DRAWS, n);
+    if (n == 1) CADD(ctx, S_SINGLE, 1); else { CADD(ctx, S_RUNS, 1); CADD(ctx, S_RUN_DRAWS, n); }
     if (n > atomic_load_explicit(&g_c[ctx].s[S_LONGEST], RLX)) atomic_store_explicit(&g_c[ctx].s[S_LONGEST], n, RLX);
     if (verify) {   // verify: the records and commands made and decoded back, the draws recorded one by one
         uint32_t rec[4 * ETR_MRG_VECS], cmd[5]; int bad = 0;

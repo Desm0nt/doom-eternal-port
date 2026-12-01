@@ -34,6 +34,21 @@
 // from 0: a picture difference is the ties' share); 0 = off (the draws as before, nothing tagged). DM_VK_NATIVE_PRE2_N (2), _KEY (0).
 // Needs the merged modules: with PRE2 != 0 they are made even at DM_VK_NATIVE_MERGE=0 (merged pipelines on the merge's worker, on demand).
 // Census every 10 s: "[vkn] pre2/10s [5.4]".
+//
+// [5.4в 1.12] DM_VK_NATIVE_PRE2_MIN: the PRE-PASS as series too (docs/STAGE5_4C_HANDOFF.md). A draw that would go through its record
+// (REC1, 5.15: an own-loop pass, merged program, direct, no other visibility work) and whose class is MIN or MAX (3.8: depth test LESS(EQUAL)
+// / GREATER(EQUAL) with a depth write, no blending of a colour it writes, no stencil; a "в" writer allowed) is held in the same per-context
+// list instead (a list holds one class: a draw of another class or with other visibility work flushes it first, as do the pass end and a
+// visibility entry). Such draws commute: the depth left is the min / max of all of them in any order; the "в" flag a writer sets is
+// conservative in any order (a fragment that fails now fails against the final depth too); colour / flag ties at exactly equal depth -
+// the owner's rule of 29.11 (=2 shows them alone). The pass's own draw order (front to back) is lost inside a list: the GPU may test more
+// fragments of the pre-pass and flag more surfaces visible - the run shows it (gpu by pass, the visible share of PRE2).
+// Grouping for both lists: etr_vkn_pre2_group (+ the writer's dynamic offset for MIN) and, with DM_VK_NATIVE_PRE2_VB=1 (default), the
+// streams' BASE class: m = the smallest vbo / stride of the strided streams, base = vbo - m x stride per stream - two draws of equal bases
+// share one vertexOffset (else a run ends: "stream offsets (not one vertexOffset)" was 767 of ~810 run ends of PRE2 on fast60). =0 as before.
+// A held MIN draw keeps its full program set unmade (5.15б); a run of one is drawn as a run (the window set), never one by one - only =2
+// (verify: records checked, the draws one by one in the grouped order) makes the full sets. Switch read at install: 1 (default) = series,
+// 2 = verify, 0 = off (the pre-pass through the record as before). Census: "[vkn] pre2 min/10s [5.4в]".
 #ifndef DM_HLE_ETR_VKN_PRE2_H
 #define DM_HLE_ETR_VKN_PRE2_H
 #include <stdint.h>
@@ -49,6 +64,11 @@ enum { ETR_PRE2_K_SEEN, ETR_PRE2_K_PRED, ETR_PRE2_K_NOTEQ, ETR_PRE2_K_NOPROG, ET
 enum { ETR_PRE2_CAP = 1024, ETR_PRE2_TBITS = 15 };
 
 int etr_vkn_pre2_mode(void);   // DM_VK_NATIVE_PRE2 in effect (0 = off)
+int etr_vkn_pre2_min_mode(void);   // [5.4в] DM_VK_NATIVE_PRE2_MIN in effect (0 = off)
+int etr_vkn_pre2_held_class(int ctx);   // [5.4в] the class of what ctx holds (ETR_SORT_C_*; KEEP = nothing held)
+// [5.4в] hand over a MIN / MAX draw (cls) of the pre-pass: 1 = taken (a list of another class was recorded first)
+int etr_vkn_pre2_take_min(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr_vkn_mx *x, int cls);
+void etr_vkn_pre2_note_min(int ctx, int what);           // ETR_PRE2_K_* of the MIN census (SEEN: a MIN draw offered, ALONE / NOPROG / TAKEN)
 // The signature tag of a draw (never 0; bit 0 clear: etr_vkn_pre2_take sets it on the held copy). slot: the "в" slot (used at KEY=1).
 uint32_t etr_vkn_pre2_sig(const void *prog, uint64_t ib, uint32_t count, uint32_t slot);
 int etr_vkn_pre2_want(uint32_t tag);                     // 1 = hold it (hidden for N verdicts in a row, or N = 0)
@@ -65,6 +85,10 @@ void etr_vkn_pre2_census(void);
 uint64_t etr_vkn_pre2_group(const etr_vkn_pkt *p, const etr_vkn_mx *x);   // what must be equal in a run (a hash; 0 never)
 // The recording order of n held draws: groups in the order of their first draws, each group's draws in arrival order (stable). Pure.
 void etr_vkn_pre2_order(const etr_vkn_pkt *const *p, const etr_vkn_mx *const *x, uint32_t n, uint32_t *order);
-uint64_t etr_vkn_pre2_stat(const char *name);
+// [5.4в] the group of a held draw: min = a MIN / MAX list (+ the writer's offset), vb = + the streams' base class (DM_VK_NATIVE_PRE2_VB)
+uint64_t etr_vkn_pre2_group2(const etr_vkn_pkt *p, const etr_vkn_mx *x, int min, int vb);
+void etr_vkn_pre2_order2(const etr_vkn_pkt *const *p, const etr_vkn_mx *const *x, uint32_t n, uint32_t *order, int min, int vb);
+uint64_t etr_vkn_pre2_stat(const char *name);   // "min:<name>": the MIN list's
 void etr_vkn_pre2_test_reset(int mode, int n_hidden, int key_slot);
+void etr_vkn_pre2_test_min(int min_mode, int vb);   // [5.4в] (after etr_vkn_pre2_test_reset)
 #endif

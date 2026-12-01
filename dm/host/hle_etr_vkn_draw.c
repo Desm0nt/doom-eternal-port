@@ -148,7 +148,12 @@
 #pragma weak etr_vkn_pre2_note
 #pragma weak etr_vkn_pre2_take
 #pragma weak etr_vkn_pre2_flush
+#pragma weak etr_vkn_pre2_min_mode
+#pragma weak etr_vkn_pre2_held_class
+#pragma weak etr_vkn_pre2_take_min
+#pragma weak etr_vkn_pre2_note_min
 static int pre2_on(void) { return etr_vkn_pre2_mode && etr_vkn_pre2_mode() && etr_vkn_merge_dev_ok(); }   // [5.4 30.11] (the series are multi-draws)
+static int pre2min_on(void) { return etr_vkn_pre2_min_mode && etr_vkn_pre2_min_mode() && etr_vkn_merge_dev_ok(); }   // [5.4в 1.12] DM_VK_NATIVE_PRE2_MIN
 #include "hle_etr_vkn_rec1.h"    // [5.15 30.11] own-loop draws through the merged pipeline with their record (weak: a link without it draws the old path)
 #pragma weak etr_vkn_rec1_mode
 #pragma weak etr_vkn_rec1_install
@@ -1298,7 +1303,7 @@ typedef struct dctx {
     // when rn_fold, else the command area of the record chunk, rn_cpu its first command's words), its recording and merged pipeline (at =2
     // the shadow of =1's series: nothing deferred); r1_cc / r1_co: the command area of the current record chunk (CPU / offset in r1_rb)
     struct r1tc *r1tc; struct r1hc *r1hc;   // [5.15г] DM_VK_NATIVE_REC1_S0: the texture cache, the heap answers (made on first use)
-    uint32_t rn_n; int rn_fold, rn_bk; VkCommandBuffer rn_cb; uint64_t rn_rid; VkBuffer rn_buf; uint64_t rn_off; const uint32_t *rn_cpu; VkPipeline rn_pipe;
+    uint32_t rn_n; int rn_fold, rn_bk, rn_wr; VkCommandBuffer rn_cb; uint64_t rn_rid; VkBuffer rn_buf; uint64_t rn_off; const uint32_t *rn_cpu; VkPipeline rn_pipe;
     uint8_t *r1_cc; uint64_t r1_co;
     uint64_t k[K_N] __attribute__((aligned(64)));   // the per-draw counters of this context (one writer)
 } dctx;
@@ -2705,6 +2710,10 @@ static void rn_close(dctx *c, int i, int why) {
     if (c->rn_cb != c->cb || c->rn_rid != c->rid) { etr_vkn_runs_note(i, ETR_RN_S_LOST, n); return; }
     etr_vkn_runs_note_end(i, why); etr_vkn_runs_note(i, ETR_RN_S_CMDS, 1);
     if (why == ETR_RN_W_BIND) etr_vkn_runs_note_bind(i, c->rn_bk);   // [5.15г]
+    if (c->rn_wr) {   // [5.4в 1.12] the writers' series (the pre-pass): the census splits them out
+        etr_vkn_runs_note(i, ETR_RN_S_WDRAWS, n); etr_vkn_runs_note(i, ETR_RN_S_WCMDS, 1);
+        if (why == ETR_RN_W_BIND && (c->rn_bk == ETR_RN_B_VBUF || c->rn_bk == ETR_RN_B_VOFF)) etr_vkn_runs_note(i, ETR_RN_S_WSTREAM, 1);
+    }
     if (n >= 2) { etr_vkn_runs_note(i, ETR_RN_S_SERIES, 1); etr_vkn_runs_note(i, ETR_RN_S_SDRAWS, n); etr_vkn_runs_note(i, ETR_RN_S_LONGEST, n); if (c->rn_fold) etr_vkn_runs_note(i, ETR_RN_S_FOLD, n); }
     if (m != 1) return;
     if (n == 1 && !c->rn_fold) { const uint32_t *w = c->rn_cpu; vkCmdDrawIndexed(c->rn_cb, w[0], w[1], w[2], (int32_t)w[3], w[4]); }
@@ -2712,8 +2721,9 @@ static void rn_close(dctx *c, int i, int why) {
         vkCmdDrawIndexedIndirect(c->rn_cb, c->rn_buf, c->rn_off, n, 20);
 }
 void etr_vkn_draw_runs_close(int ctx, int why) { if (ctx >= 0 && ctx < CTX_N && g_dc[ctx].rn_n) rn_close(&g_dc[ctx], ctx, why); }
+static __thread int t_rn_wr;   // [5.4в] rec1_draw's draw is a "в" writer
 static void rn_add(dctx *c, int i, VkCommandBuffer cb, int fold, VkBuffer buf, uint64_t off, const uint32_t *cpu, VkPipeline pipe) {
-    if (!c->rn_n) { c->rn_fold = fold; c->rn_cb = cb; c->rn_rid = c->rid; c->rn_buf = buf; c->rn_off = off; c->rn_cpu = cpu; c->rn_pipe = pipe; }
+    if (!c->rn_n) { c->rn_wr = t_rn_wr; c->rn_fold = fold; c->rn_cb = cb; c->rn_rid = c->rid; c->rn_buf = buf; c->rn_off = off; c->rn_cpu = cpu; c->rn_pipe = pipe; }
     c->rn_n++;
     etr_vkn_runs_note(i, ETR_RN_S_DRAWS, 1);
 }
@@ -2758,6 +2768,7 @@ static int rec1_draw(dctx *c, int i, VkCommandBuffer cb, etr_vkn_rec *r, const g
     const int m = rec1_mode();
     const int why = etr_vkn_merge_alone(p, x);
     if (why) { etr_vkn_rec1_note_old(i, ETR_R1_O_ALONE + why); return 0; }
+    t_rn_wr = p->wpl != VK_NULL_HANDLE;   // [5.4в]
     const etr_vkn_mprog *mp = x->mp; const uint32_t stride = 16u * mp->nvec;
     // the anchor: kept while its window set is what is bound at si with its offsets (=1: the bound-state cache says so) and p keeps it
     int bw, bq = -1;
@@ -3426,7 +3437,17 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
                 if (!p2eq) etr_vkn_pre2_note(i, ETR_PRE2_K_NOTEQ); else if (!g->mrg.ok) etr_vkn_pre2_note(i, ETR_PRE2_K_NOPROG); else p2 = 1;
             }
         }
-        if (etr_vkn_pre2_held(i) && !(p2eq && (fc || etr_vkn_vis_draw_plain(r)))) etr_vkn_pre2_flush(i, ETR_PRE2_W_KEEP);
+        if (etr_vkn_pre2_held(i) && (!etr_vkn_pre2_held_class || etr_vkn_pre2_held_class(i) == ETR_SORT_C_EQUAL) && !(p2eq && (fc || etr_vkn_vis_draw_plain(r))))
+            etr_vkn_pre2_flush(i, ETR_PRE2_W_KEEP);
+    }
+    // [5.4в 1.12] a held MIN / MAX list (the pre-pass, DM_VK_NATIVE_PRE2_MIN) stays only across a draw of its class with no other visibility
+    // work (any path: they commute); anything else has it recorded first
+    if (etr_vkn_pre2_held && etr_vkn_pre2_held_class && etr_vkn_pre2_held(i)) {
+        const int hc = etr_vkn_pre2_held_class(i);
+        if (hc == ETR_SORT_C_MIN || hc == ETR_SORT_C_MAX) {
+            uint64_t sw3; memcpy(&sw3, ctx + 0x128, 8); uint32_t nrt3; memcpy(&nrt3, ctx + 0x140, 4);
+            if (etr_vkn_sort_class(sw3, nrt3, wv, g->mod[4] && fs_storage(g), 3) != hc || !etr_vkn_vis_draw_plain(r)) etr_vkn_pre2_flush(i, ETR_PRE2_W_KEEP);
+        }
     }
     if (p2) {
         R1_SET();
@@ -3529,13 +3550,29 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
             }
             int taken = 0, r1done = 0;
             if (r1c) {   // [5.15 30.11] recorded at once (what the sort holds came before it: first); =2 checks it, the old path draws
-                if (etr_vkn_sort_held(i) || etr_vkn_merge_held(i)) etr_vkn_sort_flush(i);   // [5.16] (nothing held: the open series stays open)
+                // [5.4в 1.12] DM_VK_NATIVE_PRE2_MIN: a MIN / MAX draw with no visibility work beyond a writer is held in the PRE2 list and recorded
+                // later grouped into series (hle_etr_vkn_pre2.h); its full program set stays unmade (=2 makes it: drawn one by one)
+                int mcls = plain && pre2min_on() ? etr_vkn_sort_class(pk->word, pk->nrt, wv, g->mod[4] && fs_storage(g), 3) : ETR_SORT_C_KEEP;
+                if (mcls != ETR_SORT_C_MIN && mcls != ETR_SORT_C_MAX) { mcls = ETR_SORT_C_KEEP; if (etr_vkn_sort_held(i) || etr_vkn_merge_held(i)) etr_vkn_sort_flush(i); }   // [5.16] (nothing held: the open series stays open)
                 static __thread etr_vkn_mx r1x;
                 t_mx_r1 = 1; mx_fill(&r1x, c, g, pk, &bnd, pi, set, wv, &w, si); t_mx_r1 = 0;
                 r1x.cw = cw; r1x.fold = (uint8_t)(cplain && fold1); r1x.tag = cplain && fold1 ? p2tag : 0;
-                const int t1 = rec1_draw(c, i, cb, r, g, q, &r1x, cplain, r1q);
+                int t1 = 0;
+                if (mcls != ETR_SORT_C_KEEP) {
+                    etr_vkn_pre2_note_min(i, ETR_PRE2_K_SEEN);
+                    if (etr_vkn_merge_alone(q, &r1x)) etr_vkn_pre2_note_min(i, ETR_PRE2_K_ALONE);
+                    else {
+                        if (etr_vkn_pre2_min_mode() == 2 && set_def) { R1_SET(); q->set = set; }
+                        if (etr_vkn_pre2_take_min(i, cb, q, &r1x, mcls)) t1 = 3;
+                    }
+                }
+                if (!t1) {
+                    if (mcls != ETR_SORT_C_KEEP && (etr_vkn_sort_held(i) || etr_vkn_merge_held(i))) etr_vkn_sort_flush(i);
+                    t1 = rec1_draw(c, i, cb, r, g, q, &r1x, cplain, r1q);
+                }
                 if (t1 == 2) return;
-                if (t1) { taken = r1done = 1; t_r1_took = 1; }
+                if (t1 == 3) taken = 1;   // [5.4в] (held: its visibility entry below, as a draw the sort holds)
+                else if (t1) { taken = r1done = 1; t_r1_took = 1; }
             }
             if (!taken && set_def) { R1_SET(); q->set = set; }   // [5.15б] (the old path's ways below hold the full set)
             if (taken) {}

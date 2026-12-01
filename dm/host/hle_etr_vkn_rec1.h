@@ -135,7 +135,8 @@ int etr_vkn_rec1_s0(void);    // DM_VK_NATIVE_REC1_WIN: 1 (default) the pool's w
 // predicate set, streams, index buffer), not the next command (counter record / ring), a draw with other visibility work, the old path
 // (a draw not through the record), something else recorded into the pass (the sort / PRE2 / a visibility entry / the pass end), full
 enum { ETR_RN_W_PIPE, ETR_RN_W_WIN, ETR_RN_W_CHUNK, ETR_RN_W_BIND, ETR_RN_W_BUF, ETR_RN_W_VIS, ETR_RN_W_OLD, ETR_RN_W_OUT, ETR_RN_W_N };
-enum { ETR_RN_S_DRAWS, ETR_RN_S_CMDS, ETR_RN_S_SERIES, ETR_RN_S_SDRAWS, ETR_RN_S_FOLD, ETR_RN_S_LOST, ETR_RN_S_JOINS, ETR_RN_S_BAD, ETR_RN_S_LONGEST, ETR_RN_S_N };
+enum { ETR_RN_S_DRAWS, ETR_RN_S_CMDS, ETR_RN_S_SERIES, ETR_RN_S_SDRAWS, ETR_RN_S_FOLD, ETR_RN_S_LOST, ETR_RN_S_JOINS, ETR_RN_S_BAD, ETR_RN_S_LONGEST,
+       ETR_RN_S_WDRAWS, ETR_RN_S_WCMDS, ETR_RN_S_WSTREAM, ETR_RN_S_N };   // [5.4в 1.12] of them the "в" writers' (the pre-pass): draws, commands, ended by a stream bind
 int etr_vkn_runs_mode(void);                      // DM_VK_NATIVE_RUNS in effect (0 = off; needs REC1 = 1)
 void etr_vkn_runs_note(int ctx, int k, uint64_t n);   // ETR_RN_S_* (ETR_RN_S_LONGEST: a maximum)
 void etr_vkn_runs_note_end(int ctx, int why);     // ETR_RN_W_*

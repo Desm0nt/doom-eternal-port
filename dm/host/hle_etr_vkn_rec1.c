@@ -83,7 +83,7 @@ void etr_vkn_runs_note_bind(int ctx, int k) { if (ctx >= 0 && ctx < CTX_N && k >
 static uint64_t rn_tbk(int k) { uint64_t v = 0; for (int c = 0; c < CTX_N; c++) v += atomic_load_explicit(&g_rn[c].bk[k], RLX); return v; }
 static uint64_t rn_tot(int k) { uint64_t v = 0; for (int c = 0; c < CTX_N; c++) { const uint64_t x = atomic_load_explicit(&g_rn[c].s[k], RLX); if (k == ETR_RN_S_LONGEST) { if (x > v) v = x; } else v += x; } return v; }
 static uint64_t rn_tend(int k) { uint64_t v = 0; for (int c = 0; c < CTX_N; c++) v += atomic_load_explicit(&g_rn[c].end[k], RLX); return v; }
-static const char *const k_rnname[ETR_RN_S_N] = {"draws", "cmds", "series", "sdraws", "fold", "lost", "joins", "bad", "longest"};
+static const char *const k_rnname[ETR_RN_S_N] = {"draws", "cmds", "series", "sdraws", "fold", "lost", "joins", "bad", "longest", "wdraws", "wcmds", "wstream"};
 uint64_t etr_vkn_runs_stat(const char *n) {
     for (int k = 0; k < ETR_RN_S_N; k++) if (!strcmp(n, k_rnname[k])) return rn_tot(k);
     if (!strncmp(n, "end:", 4)) { const int w = atoi(n + 4); return w >= 0 && w < ETR_RN_W_N ? rn_tend(w) : 0; }
@@ -296,11 +296,13 @@ void etr_vkn_runs_census(void) {
     }
     const uint64_t dr = d[ETR_RN_S_DRAWS], cm = d[ETR_RN_S_CMDS];
     LOG("%s[vkn] runs [5.16]/10s (RUNS=%d, REC1=%d): record draws %.1f a frame -> draw commands %s %.1f (-%.1f %%); series of 2+ %.1f a frame holding %.1f draws (%.2f a series, "
-        "longest since start %llu; from counter records %.1f), single %.1f; why a series ended (a frame): %s; [=2] joins checked %llu, MISMATCHES %llu; LOST %llu",
+        "longest since start %llu; from counter records %.1f), single %.1f; why a series ended (a frame): %s; [5.4в] of them the \"в\" writers' (the pre-pass): draws %.1f -> "
+        "commands %.1f, ended by a stream bind %.1f; [=2] joins checked %llu, MISMATCHES %llu; LOST %llu",
         d[ETR_RN_S_BAD] || d[ETR_RN_S_LOST] ? RED : "", g_rn_mode, g_mode, (double)dr / fr, g_rn_mode == 2 ? "=1 would make" : "made", (double)cm / fr,
         dr ? 100.0 * (1.0 - (double)cm / (double)dr) : 0.0, (double)d[ETR_RN_S_SERIES] / fr, (double)d[ETR_RN_S_SDRAWS] / fr,
         d[ETR_RN_S_SERIES] ? (double)d[ETR_RN_S_SDRAWS] / (double)d[ETR_RN_S_SERIES] : 0.0, (unsigned long long)d[ETR_RN_S_LONGEST], (double)d[ETR_RN_S_FOLD] / fr,
-        (double)(cm > d[ETR_RN_S_SERIES] ? cm - d[ETR_RN_S_SERIES] : 0) / fr, ew, (unsigned long long)d[ETR_RN_S_JOINS], (unsigned long long)d[ETR_RN_S_BAD], (unsigned long long)d[ETR_RN_S_LOST]);
+        (double)(cm > d[ETR_RN_S_SERIES] ? cm - d[ETR_RN_S_SERIES] : 0) / fr, ew, (double)d[ETR_RN_S_WDRAWS] / fr, (double)d[ETR_RN_S_WCMDS] / fr, (double)d[ETR_RN_S_WSTREAM] / fr,
+        (unsigned long long)d[ETR_RN_S_JOINS], (unsigned long long)d[ETR_RN_S_BAD], (unsigned long long)d[ETR_RN_S_LOST]);
 }
 void etr_vkn_rec1_test_set(int mode) {
     memset(g_c, 0, sizeof g_c); memset(ls, 0, sizeof ls); memset(lo, 0, sizeof lo); memset(lb, 0, sizeof lb); memset(lbad, 0, sizeof lbad);
