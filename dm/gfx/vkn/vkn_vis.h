@@ -110,6 +110,9 @@ VkShaderModule vkn_vis_v_module(uint32_t set_index);
 // yet (vkn_vis_flag_chk.frag: reads first, a stale read only stores again); ONE = the lowest non-helper lane of each subgroup stores
 // (vkn_vis_flag_one.frag, SPIR-V 1.3: needs caps.frag_ballot). All three set the flag iff a sample of the bracket passed the early tests.
 enum { VKN_VIS_W_STORE = 0, VKN_VIS_W_CHECK = 1, VKN_VIS_W_ONE = 2, VKN_VIS_W_KINDS = 3 };
+// [5.20 V0 1.12] kind | VKN_VIS_W_ID: the same writer with one more output, colour location 0 = stamp << 18 | gl_PrimitiveID & 0x3ffff (the
+// R32UI id target of DM_VK_NATIVE_VISBUF=3, vkn_vis_flag_id.frag); VK_NULL_HANDLE without the device's geometryShader
+enum { VKN_VIS_W_ID = 4 };
 int vkn_vis_v_kind_ok(int kind);                                     // 1 = this kind can be made on the device
 VkShaderModule vkn_vis_v_module_kind(uint32_t set_index, int kind);  // cached per (set, kind, stamp mode); VK_NULL_HANDLE = not available
 // [5.13 30.11] Where the writer takes its bracket's stamp (roadmap 5.13, DM_VK_NATIVE_VIS_WPC; set before the first writer module is made):

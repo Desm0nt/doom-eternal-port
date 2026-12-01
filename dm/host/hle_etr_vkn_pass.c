@@ -86,6 +86,7 @@ static void shc_targets(etr_vkn_rec *r, uint32_t n, const vkn_rp_att *color, con
 }
 void etr_vkn_rec_targets(etr_vkn_rec *r, uint32_t n, const vkn_rp_att *color, const vkn_rp_att *depth) { shc_targets(r, n, color, depth); vkn_rp_targets(etr_vkn_rec_rp(r), n, color, depth); }
 
+int etr_vkn_visbuf_targets(int ctx, uint32_t *n, vkn_rp_att *color, const vkn_rp_att *depth) __attribute__((weak));   // [5.20 V0 1.12] hle_etr_vkn_visbuf.c
 // ---- the native entries ----
 typedef void (*fn_setrt)(NVNcommandBuffer *, int, const NVNtexture *const *, const NVNtextureView *const *, const NVNtexture *, const NVNtextureView *);
 typedef void (*fn_clearc)(NVNcommandBuffer *, int, const float *, int);
@@ -100,6 +101,7 @@ static void n_setrt(NVNcommandBuffer *c, int n, const NVNtexture *const *ct, con
     dep = att_of(dt, dv);
     shc_targets(r, (uint32_t)n, col, &dep);   // [4.6]
     if (g_lclr) { const int cx = etr_vkn_rec_ctx_index(r); for (int i = 0; i < n; i++) if (col[i].img) etr_vkn_loadclr_target(col[i].img, cx, i); }   // [ghost6]
+    if (etr_vkn_visbuf_targets) { uint32_t nn = (uint32_t)n; if (etr_vkn_visbuf_targets(etr_vkn_rec_ctx_index(r), &nn, col, &dep)) n = (int)nn; }   // [5.20 V0 1.12] DM_VK_NATIVE_VISBUF=3: the id target
     vkn_rp_targets(etr_vkn_rec_rp(r), (uint32_t)n, col, &dep);
 }
 static void n_clearc(NVNcommandBuffer *c, int idx, const float *rgba, int mask) {

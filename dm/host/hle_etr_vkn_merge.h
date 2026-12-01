@@ -163,7 +163,8 @@ void etr_vkn_merge_note_prog(int why);         // a ready program's ETR_MRG_P_* 
 int etr_vkn_merge_tex_on(void);                // [3.6б-2] DM_VK_NATIVE_MERGE_TEX (1): bindless textures in the record
 int etr_vkn_merge_cond_on(void);               // [3.6б-2] DM_VK_NATIVE_MERGE_COND (1): the "в" condition in the record
 void etr_vkn_merge_note_feat(int ntex, int cond, int fell);   // [3.6б-2] a merged program's record (fell: 1 = without its textures, 2 = without both)
-// The merged writer fragment module (kind: package 3.5's writer kind; set: the writer's set index; loc: the program's fwd_loc).
+// The merged writer fragment module (kind: package 3.5's writer kind; set: the writer's set index; loc: the program's fwd_loc). [5.20 V0 1.12]
+// kind + 3: the id writer of DM_VK_NATIVE_VISBUF=3 (etr_vkn_mrg_flag_spv).
 VkShaderModule etr_vkn_merge_flag_module(int kind, uint32_t set, uint32_t loc);
 
 // hle_etr_vkn_draw.c: the recording of a merged run (n >= 2; the records and commands are in the context's ring)

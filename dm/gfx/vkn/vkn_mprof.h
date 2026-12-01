@@ -81,6 +81,8 @@ void vkn_mprof_rec_tag_(uint32_t ctx, uint32_t tag);
 static inline void vkn_mprof_rec_tag(uint32_t ctx, uint32_t tag) { if (vkn_mprof_on) vkn_mprof_rec_tag_(ctx, tag); }
 void vkn_mprof_tag_names(const char *const names[VKN_MP_TAGS]);
 static inline void vkn_mprof_rec_close(uint32_t ctx, VkCommandBuffer cb) { if (vkn_mprof_on) vkn_mprof_rec_close_(ctx, cb); }
+// [5.20 V0 1.12] 1 = the open recording of ctx is the profiler's detailed one (its passes are stamped: another census keeps out of it)
+int vkn_mprof_rec_detailed(uint32_t ctx);
 // [fps 29.11] The open recording of ctx goes on in buffer cb (the P3 split: part A ended, the chunks and then the tail cb follow it in the frame
 // list): its bottom stamp, the canary and later detailed segments go into cb, so the recording's [top, bottom] covers part A, the chunks and the
 // tail. Without it vkn_mprof_rec_close saw another buffer and dropped the recording (the split contexts never reached the GPU time).

@@ -76,6 +76,7 @@ int etr_vkn_mrg_scan(const uint32_t *w, size_t n, etr_mrg_scan_t *s);   // 0 = o
 int etr_vkn_mrg_rewrite(uint32_t **w, size_t *n, const etr_mrg_plan *p, etr_mrg_res *res);
 const char *etr_vkn_mrg_why(int why);
 // The merged "в" writer fragment module (kind 0 store / 1 check / 2 one a subgroup): the stamp from x of the flat input at location loc,
-// the writer's set at set index set. Returns the words written into out (0 = cap too small / bad kind).
+// the writer's set at set index set. Returns the words written into out (0 = cap too small / bad kind). [5.20 V0 1.12] kinds 3..5 = the same
+// with the id output of DM_VK_NATIVE_VISBUF=3 (colour location 0 = stamp << 18 | primitive id; Capability Geometry).
 size_t etr_vkn_mrg_flag_spv(int kind, uint32_t set, uint32_t loc, uint32_t *out, size_t cap);
 #endif

@@ -388,6 +388,8 @@ void vkn_mprof_rec_begin_(uint32_t ctx, uint32_t slot, VkCommandBuffer cb, uint6
     c->ts = 1;
     vkn_mprof_h[ctx].rd = g.level >= 3 && c->detail;   // [0.6] the draws of this recording note what they read
 }
+// [5.20 V0 1.12] vkn_mprof.h: the open recording of ctx is a detailed one (its passes are stamped)
+int vkn_mprof_rec_detailed(uint32_t ctx) { return vkn_mprof_on && g_c && ctx < g.nctx && g_c[ctx].rec && g_c[ctx].detail; }
 // [fps 29.11] vkn_mprof.h: the recording of ctx goes on in another buffer (P3 split). A compute group / pass still timed closes in the old
 // buffer (part A); the bottom stamp, later segments and the canary go into the new one.
 void vkn_mprof_rec_part_end_(uint32_t ctx) {   // before part A's vkEndCommandBuffer (vkn_mtf_split)

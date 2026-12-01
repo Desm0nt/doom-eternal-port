@@ -63,6 +63,8 @@
 #include "hle_etr_vkn_state.h"
 #include "hle_etr_vkn_ctx.h"   // [P3]
 #include "hle_etr_vkn_direct.h"   // [1.1 27.11] the hooks without the host-stack stub (DM_VK_NATIVE_DIRECT=1)
+#include "hle_etr_vkn_fsprog.h"   // [5.20 V0 1.12] DM_VK_NATIVE_FSPROG: the query spans by bound pipeline
+#include "hle_etr_vkn_visbuf.h"   // [5.20 V0 1.12] DM_VK_NATIVE_VISBUF=3: the id target of the pre-pass (ETR_VISBUF_VARIANT)
 #pragma weak etr_vkn_direct_hook
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
@@ -467,6 +469,13 @@ static void key_of(const st_raw *r, vkn_pso_key *k, uint16_t pass) {
     k->depth_fmt = r->depth ? (uint16_t)((const tex_t *)(uintptr_t)r->depth)->d.format : 0;
     k->word = vkn_pso_key_word(r->word, r->nrt, vkn_pso_depth_aspects(k->depth_fmt));
     k->prog = r->prog; k->prim = (uint8_t)r->prim; k->restart = (uint8_t)r->restart; k->pass = pass; k->variant = (uint8_t)r->variant; k->ceil = (uint8_t)(r->variant >> 8);
+    // [5.20 V0 1.12] DM_VK_NATIVE_VISBUF=3: a draw of a pre-pass pass whose colour slot 0 is the id target (the engine set no colour target there):
+    // one R32UI target, no blending; the "в" writer (its kind in the low nibble) writes it, any other draw leaves it (every channel masked)
+    if (k->variant & ETR_VISBUF_VARIANT) {
+        k->nrt = 1; memset(k->fmt, 0, sizeof k->fmt); k->fmt[0] = ETR_VISBUF_NVN_FMT;
+        k->word = vkn_pso_key_word(r->word, 0, vkn_pso_depth_aspects(k->depth_fmt));
+        if (!(k->variant & 0x0f)) k->word |= 0x780;
+    }
     vkn_pso_vtx v; memset(&v, 0, sizeof v);
     v.nattr = (uint8_t)r->nattr; v.nstream = (uint8_t)r->nstream;
     for (uint32_t i = 0; i < r->nattr; i++) { va_st a; memcpy(&a, &r->attr[i], 4); v.a[i].fmt = (uint16_t)a.fmt; v.a[i].stream = (uint8_t)a.stream; v.a[i].offset = a.offset; }
@@ -724,6 +733,7 @@ VkPipeline etr_vkn_state_draw(const void *ctx, int i, VkCommandBuffer cb, int pr
     if (!p) { atomic_fetch_add_explicit(&s->no_pipe, 1, RLX); return VK_NULL_HANDLE; }
     if (b->dry) return p;   // [3.8 26.11] the sort: the pipeline only, nothing recorded (etr_vkn_state_dyn_values / _dyn_emit at the replay)
     if (p != s->bound) { vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p); s->bound = p; }
+    if (etr_vkn_fsprog_armed(i)) etr_vkn_fsprog_bind(i, cb, p);   // [5.20 V0 1.12] (every draw: a span begins in a new pass too)
     etr_vkn_state_flush(i, cb);
     return p;
 }
@@ -760,6 +770,7 @@ int etr_vkn_state_bind_pipe(int i, VkCommandBuffer cb, VkPipeline p) {
     if (i < 0 || i >= CTX_N || !cb || !p) return 0;
     st_ctx *s = &g_ctx[i];
     if (s->bound_cb != cb) { s->bound_cb = cb; s->bound = VK_NULL_HANDLE; atomic_fetch_add_explicit(&s->cb_gen, 1, RLX); }
+    if (etr_vkn_fsprog_armed(i)) etr_vkn_fsprog_bind(i, cb, p);   // [5.20 V0 1.12] (the draw follows this call: bound now or before)
     if (p == s->bound) return 0;
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p); s->bound = p;
     return 1;

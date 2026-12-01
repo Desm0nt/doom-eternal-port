@@ -472,14 +472,22 @@ out:
 
 // ---------------------------------------------------------------- the merged writer modules
 #include "hle_etr_vkn_mflag_frag.inc"
+#include "hle_etr_vkn_mflag_id_frag.inc"   // [5.20 V0 1.12] DM_VK_NATIVE_VISBUF=3: the same writers + the id output (kinds 3..5)
 size_t etr_vkn_mrg_flag_spv(int kind, uint32_t set, uint32_t loc, uint32_t *out, size_t cap) {
-    static const struct { const uint32_t *w; size_t n; } k_src[3] = {{k_mflag0, sizeof k_mflag0 / 4}, {k_mflag1, sizeof k_mflag1 / 4}, {k_mflag2, sizeof k_mflag2 / 4}};
-    if (kind < 0 || kind > 2 || !out || cap < k_src[kind].n) return 0;
+    static const struct { const uint32_t *w; size_t n; } k_src[6] = {{k_mflag0, sizeof k_mflag0 / 4}, {k_mflag1, sizeof k_mflag1 / 4}, {k_mflag2, sizeof k_mflag2 / 4},
+                                                                     {k_mflag_id0, sizeof k_mflag_id0 / 4}, {k_mflag_id1, sizeof k_mflag_id1 / 4}, {k_mflag_id2, sizeof k_mflag_id2 / 4}};
+    if (kind < 0 || kind > 5 || !out || cap < k_src[kind].n) return 0;
     const size_t n = k_src[kind].n; memcpy(out, k_src[kind].w, n * 4);
+    uint32_t ov[4], nov = 0;   // [5.20 V0] the output variables (the id): their Location stays 0
+    for (size_t i = 5; i < n;) {
+        const uint32_t op = out[i] & 0xffff, wc = out[i] >> 16; if (!wc) break;
+        if (op == 59 && wc >= 4 && out[i + 3] == 3 && nov < 4) ov[nov++] = out[i + 2];
+        i += wc;
+    }
     for (size_t i = 5; i < n;) {   // OpDecorate %v DescriptorSet n -> set; OpDecorate %v Location 0 -> loc (the one input)
         const uint32_t op = out[i] & 0xffff, wc = out[i] >> 16; if (!wc) break;
         if (op == 71 && wc == 4 && out[i + 2] == 34) out[i + 3] = set;
-        if (op == 71 && wc == 4 && out[i + 2] == 30) out[i + 3] = loc;
+        if (op == 71 && wc == 4 && out[i + 2] == 30) { int o = 0; for (uint32_t k = 0; k < nov; k++) o |= ov[k] == out[i + 1]; if (!o) out[i + 3] = loc; }
         i += wc;
     }
     return n;

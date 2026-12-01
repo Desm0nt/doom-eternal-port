@@ -351,7 +351,10 @@ static void gpu_words(vctx *c, uint64_t a, uint32_t lo, uint32_t hi) {
 }
 
 // ---------------------------------------------------------------- recording hooks
+void etr_vkn_fsprog_pass_end(int ctx) __attribute__((weak));   // [5.20 V0 1.12] hle_etr_vkn_fsprog.c: its query spans end with the pass
+void etr_vkn_fsprog_yield(int ctx) __attribute__((weak));
 static void pass_end_hook(uint32_t ctx) {   // vkn_rpass, before vkCmdEndRenderPass of this context
+    if (etr_vkn_fsprog_pass_end) etr_vkn_fsprog_pass_end((int)ctx);   // [5.20 V0 1.12] (any context; nothing unless armed)
     const int vi = vidx((int)ctx);
     if (vi < 0 || !g_c[vi].v || !vkn_vis_rec_cb(g_c[vi].v)) return;
     vctx *c = &g_c[vi];
@@ -660,6 +663,7 @@ int etr_vkn_vis_draw_begin(etr_vkn_rec *r) {
             c->bkinds |= 1u << (kind & 3);
         }
         if (c->wask) c->wask = 0; else if (c->use_w) CNT(C_W_NO);   // a draw of a flagged bracket nobody asked the writer for
+        if (c->use_q && !vkn_vis_q_active(c->v) && !c->qfail && etr_vkn_fsprog_yield) etr_vkn_fsprog_yield(etr_vkn_rec_ctx_index(r));   // [5.20 V0 1.12] (one occlusion query at a time)
         if (c->use_q && !vkn_vis_q_active(c->v) && !c->qfail) { const int q = vkn_vis_q_begin(c->v); if (q >= 0) { c->segs++; c->q = q; } else c->qfail = 1; }
     }
     return 0;
