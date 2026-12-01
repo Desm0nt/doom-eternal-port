@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-enum { ETR_FSPROG_CTX = 24, ETR_FSPROG_VS_MAX = 1400, ETR_FSPROG_PERIOD = 31, ETR_FSPROG_QMAX = 2048 };
+enum { ETR_FSPROG_CTX = 24, ETR_FSPROG_VS_MAX = 1400, ETR_FSPROG_PERIOD = 31, ETR_FSPROG_QMAX = 4096 };   // (QMAX: spans a recording; the pre-pass binds ~1-2 k pipelines)
 
 // ---- the SPIR-V facts of a module (packed into 64 bits; the program build scans its vertex and fragment modules once) ----
 //   bits 0..15  instructions inside functions (capped at 65535)      bits 16..23 image reads (sample / fetch / gather / read, capped 255)

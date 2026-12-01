@@ -70,7 +70,7 @@ _Atomic int etr_vkn_fsprog_live;
 _Atomic uint8_t etr_vkn_fsprog_arm[ETR_FSPROG_CTX];
 #define ARMED(i) atomic_load_explicit(&etr_vkn_fsprog_arm[i], RLX)
 #define ARM(i, v) atomic_store_explicit(&etr_vkn_fsprog_arm[i], (uint8_t)(v), RLX)
-static uint32_t g_period; static int g_inst, g_explicit;
+static uint32_t g_period; static int g_inst, g_explicit, g_nohook;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint64_t g_st[ETR_FSPROG_S_N];
 #define ST(k, v) atomic_fetch_add_explicit(&g_st[k], (v), RLX)
@@ -200,7 +200,7 @@ void etr_vkn_fsprog_rec_begin(int ctx, VkCommandBuffer cb, uint32_t slot, uint64
     if (ARMED(ctx)) { ARM(ctx, 0); live_update(); }   // (a recording that never ended: its spans are lost)
     c->open = 0; c->cb = VK_NULL_HANDLE;
     harvest(ctx, q);
-    if (pass_of(ctx) < 0 || ctx >= 13 || !cb || !vkn_device()) return;   // (the engine contexts of the two passes only)
+    if (pass_of(ctx) < 0 || ctx >= 13 || !cb || !vkn_device() || g_nohook) return;   // (the engine contexts of the two passes only)
     if (frame % g_period != g_period - 1) return;
     if (vkn_mprof_rec_detailed && vkn_mprof_rec_detailed((uint32_t)ctx)) { ST(ETR_FSPROG_S_DETAIL_SKIP, 1); return; }
     if (g_stats < 0) { const vkn_dev *d = vkn_device(); g_precise = d->feat.occlusionQueryPrecise != 0; g_stats = d->feat.pipelineStatisticsQuery != 0; }
@@ -225,7 +225,11 @@ static void span_end(fctx *c) {
 void etr_vkn_fsprog_rec_end(int ctx) {
     if (ctx < 0 || ctx >= ETR_FSPROG_CTX || !ARMED(ctx)) return;
     fctx *c = &g_c[ctx]; slotq *q = &c->q[c->slot];
-    if (c->open) { c->open = 0; q->n = c->cur; }   // (cannot happen: a span lives inside a pass and the pass ended first; that span is dropped)
+    if (c->open) {   // (cannot happen while the visibility layer's pass end hook calls etr_vkn_fsprog_pass_end: the pass ended first)
+        c->open = 0; q->n = c->cur;
+        if (!g_nohook) LOG(RED "[vkn] fsprog [5.20]: a query span still open at the end of a recording of context %d (no pass end hook?) - the census stops", ctx);
+        g_nohook = 1;
+    }
     q->pending = q->n != 0;
     ARM(ctx, 0); c->cb = VK_NULL_HANDLE; live_update();
 }
