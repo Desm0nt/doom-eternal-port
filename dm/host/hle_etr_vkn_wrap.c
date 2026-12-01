@@ -268,6 +268,7 @@ static void one_call(void *cb, const etr_vkn_wdraw *d) {
 }
 // one draw of W_Draw_B / W_Draw_C / W_DrawInd, its 16 bytes already at st+8: UpdateUniformBuffer, W_BindVB, the draw
 static void t_draw3(uint8_t *st, const uint8_t *geo, const uint8_t *P, int ind, int prim, int itype, uint64_t ib, uint64_t ind_addr, const etr_vkn_ddraw *h) {
+    WTLS;   // [5.15е] (TC in its branches: one TLSDESC call)
     const int fz = h || fusable(ind);
     void *cb = PTR(st, 0x5b8); const uint64_t buf = U64(st, 0x388), sz = U64(st, 0x390); W8(cb, 0x10, 1);
     if (!fz) { ((f_ubu)cell(C_UBU))(cb, buf, sz, 0, 16, st + 8); TC(ETR_WRC_TABLE, 1); }
