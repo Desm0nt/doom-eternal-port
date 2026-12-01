@@ -145,6 +145,7 @@ void vkn_hiz_rec_begin(vkn_hiz_rec *h, VkCommandBuffer cb, uint32_t slot) {
     }
     if (s->reg.cpu) memset(s->reg.cpu, 0, 4ull * VKN_HIZ_HDR);
 }
+void vkn_hiz_rec_resume(vkn_hiz_rec *h, VkCommandBuffer cb) { if (h) h->cb = cb; }   // (the same recording goes on in cb: nothing reset)
 uint32_t *vkn_hiz_test_region(const vkn_hiz_rec *h, uint32_t slot, uint32_t *cap) {
     if (!h || slot >= VKN_MT_RING || !h->s[slot].reg.cpu) { if (cap) *cap = 0; return NULL; }
     if (cap) *cap = h->s[slot].cap;

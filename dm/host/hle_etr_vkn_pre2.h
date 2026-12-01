@@ -57,7 +57,8 @@
 #include "hle_etr_vkn_merge.h"
 
 // why a held list was recorded (the census)
-enum { ETR_PRE2_W_PASS, ETR_PRE2_W_KEEP, ETR_PRE2_W_VIS, ETR_PRE2_W_FULL, ETR_PRE2_W_CB, ETR_PRE2_W_N };
+// [5.4г] HIZ: the end of a pre-pass loop call (hle_etr_vkn_hiz.c): phase 1 recorded, the phase-2 draws kept for the boundary
+enum { ETR_PRE2_W_PASS, ETR_PRE2_W_KEEP, ETR_PRE2_W_VIS, ETR_PRE2_W_FULL, ETR_PRE2_W_CB, ETR_PRE2_W_HIZ, ETR_PRE2_W_N };
 // what the draw path saw (etr_vkn_pre2_note): a "в" draw through the counter; predicted hidden; not held because: not the EQUAL class,
 // no merged program, not runnable (etr_vkn_merge_alone), held
 enum { ETR_PRE2_K_SEEN, ETR_PRE2_K_PRED, ETR_PRE2_K_NOTEQ, ETR_PRE2_K_NOPROG, ETR_PRE2_K_ALONE, ETR_PRE2_K_TAKEN, ETR_PRE2_K_N };
@@ -77,6 +78,13 @@ void etr_vkn_pre2_note(int ctx, int what);               // ETR_PRE2_K_*
 // Hand over a draw of ctx recorded into cb inside the open pass (p / x as the merge's take wants them, x->tag = its signature): 1 = taken.
 int etr_vkn_pre2_take(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr_vkn_mx *x);
 void etr_vkn_pre2_flush(int ctx, int why);               // record what ctx holds (nothing held: one branch)
+// [5.4г 1.12] the two-phase pre-pass (hle_etr_vkn_hiz.h): a held MIN / MAX draw the predictor calls hidden (etr_vkn_hiz_take) is a
+// phase-2 draw: a flush for a full list (FULL) or the loop's end (HIZ) records the others and keeps it in the context's phase-2 list; any
+// other flush (a pass end - but the boundary's own -, a draw that does not commute, a visibility entry) records the phase-2 list with it,
+// as before (no test). The boundary: etr_vkn_pre2_hz_pending (how many, the command buffer, the class, the first draw's dynamic state)
+// and etr_vkn_pre2_hz_emit (recorded now, inside the reopened pass: cull = their runs through the boundary's region and test).
+uint32_t etr_vkn_pre2_hz_pending(int ctx, VkCommandBuffer *cb, int *cls, etr_vkn_dynv *dv);
+void etr_vkn_pre2_hz_emit(int ctx, int cull);   // (cull -1: dropped - no pass to record them into; counted lost)
 // The verdicts of a (context, ring slot) region (vkn_vis.h words) at its next begin; fold_mode 1 / 2 (record word 1 / the shadow).
 void etr_vkn_pre2_feedback(int vctx, uint32_t *words, uint32_t cap, int fold_mode);
 void etr_vkn_pre2_install(void);

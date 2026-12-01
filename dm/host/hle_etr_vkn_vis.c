@@ -321,6 +321,9 @@ static vctx *cx(etr_vkn_rec *r) {
 void etr_vkn_shc_event(int ctx, int ev) __attribute__((weak));   // [4.6 27.11] hle_etr_vkn_shcache.c: the held shadow draws first too
 void etr_vkn_pre2_flush(int ctx, int why) __attribute__((weak));   // [5.4 30.11] hle_etr_vkn_pre2.c: its held draws came before this entry too
 void etr_vkn_pre2_feedback(int vctx, uint32_t *words, uint32_t cap, int fold_mode) __attribute__((weak));   // [5.4 30.11] the slot's verdicts
+void etr_vkn_hiz_rec_begin(int ctx, int vi, VkCommandBuffer cb, uint32_t slot, uint64_t serial) __attribute__((weak));   // [5.4г 1.12] hle_etr_vkn_hiz.c
+void etr_vkn_hiz_rec_end(int ctx) __attribute__((weak));
+uint64_t etr_vkn_rec_serial(etr_vkn_rec *r) __attribute__((weak));
 static void sort_first(etr_vkn_rec *r) {
     if (etr_vkn_shc_event) etr_vkn_shc_event(etr_vkn_rec_ctx_index(r), 6 /* ETR_SHC_EV_VIS */);
     if (etr_vkn_sort_flush) etr_vkn_sort_flush(etr_vkn_rec_ctx_index(r));
@@ -475,18 +478,22 @@ void etr_vkn_vis_rec_begin(etr_vkn_rec *r, VkCommandBuffer cb, uint32_t slot) {
     const int i = etr_vkn_rec_ctx_index(r); if (i < 0 || i >= CTX_N) return;
     g_vidx[i] = i;
     rec_begin_on(i, i, cb, slot);
+    if (etr_vkn_hiz_rec_begin) etr_vkn_hiz_rec_begin(i, i, cb, slot, etr_vkn_rec_serial ? etr_vkn_rec_serial(r) : 0);   // [5.4г]
 }
 void etr_vkn_vis_rec_split_begin(etr_vkn_rec *r, VkCommandBuffer cb, uint32_t slot, uint32_t tail) {
     if (!g_inst || g_mode != VKN_NATIVE) return;
     const int i = etr_vkn_rec_ctx_index(r); if (i < 0 || i >= CTX_N) return;
-    if (!g_vis_split || tail >= VCTX_N) { g_vidx[i] = i; rec_begin_on(i, i, cb, slot); return; }
+    const uint64_t ser = etr_vkn_rec_serial ? etr_vkn_rec_serial(r) : 0;
+    if (!g_vis_split || tail >= VCTX_N) { g_vidx[i] = i; rec_begin_on(i, i, cb, slot); if (etr_vkn_hiz_rec_begin) etr_vkn_hiz_rec_begin(i, i, cb, slot, ser); return; }
     g_vidx[i] = (int)tail;
     rec_begin_on(i, (int)tail, cb, slot);
+    if (etr_vkn_hiz_rec_begin) etr_vkn_hiz_rec_begin(i, (int)tail, cb, slot, ser);   // [5.4г] (the tail's own region: part A's waits for the submit)
 }
 static void flush_now(vctx *c, int ctx) {
     if (vkn_vis_flush(c->v)) { CNT(C_FLUSH_COMP); if (etr_vkn_comp_new_recording) etr_vkn_comp_new_recording(ctx); }
 }
 void etr_vkn_vis_rec_end(etr_vkn_rec *r) {
+    if (etr_vkn_hiz_rec_end && r) etr_vkn_hiz_rec_end(etr_vkn_rec_ctx_index(r));   // [5.4г] (outside any pass: the check of a verified boundary)
     vctx *c = cx(r); if (!c) return;
     if (c->br == BR_OPEN && vkn_vis_q_active(c->v)) vkn_vis_q_end(c->v);
     vkn_vis_rec_end(c->v);   // (flushes; no compute bindings of ours or 2.5's survive vkEndCommandBuffer anyway)

@@ -152,6 +152,7 @@
 #pragma weak etr_vkn_pre2_held_class
 #pragma weak etr_vkn_pre2_take_min
 #pragma weak etr_vkn_pre2_note_min
+int etr_vkn_hiz_run(int ctx, VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off, uint32_t n) __attribute__((weak));   // [5.4г 1.12] hle_etr_vkn_hiz.c
 static int pre2_on(void) { return etr_vkn_pre2_mode && etr_vkn_pre2_mode() && etr_vkn_merge_dev_ok(); }   // [5.4 30.11] (the series are multi-draws)
 static int pre2min_on(void) { return etr_vkn_pre2_min_mode && etr_vkn_pre2_min_mode() && etr_vkn_merge_dev_ok(); }   // [5.4в 1.12] DM_VK_NATIVE_PRE2_MIN
 #include "hle_etr_vkn_rec1.h"    // [5.15 30.11] own-loop draws through the merged pipeline with their record (weak: a link without it draws the old path)
@@ -2180,7 +2181,9 @@ static int emit_run(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr
         KA(c, c_ib_bind, 1);
     }
     if (etr_vkn_ceil_key(ctx, 0, 1) & VKN_PSO_CEIL_FS) etr_vkn_ceil_note(ETR_CEIL_N_RUN, 1);   // [5.1] (a run keeps its merged fragment module)
-    if (!(etr_vkn_ceil_zero(ctx) && ceil_zero(c, cb, n, 0)) && etr_vkn_vis_fold_run(ctx, cb, cbuf, coff, n)) vkCmdDrawIndexedIndirect(cb, cbuf, coff, n, 20);   // [5.1] DM_VK_NATIVE_CEIL; [5.4б] RUNS_CNT
+    // [5.1] DM_VK_NATIVE_CEIL; [5.4г] a phase-2 run of the two-phase pre-pass (its commands are the box test's: hle_etr_vkn_hiz.c); [5.4б] RUNS_CNT
+    if (!(etr_vkn_ceil_zero(ctx) && ceil_zero(c, cb, n, 0)) && (!etr_vkn_hiz_run || etr_vkn_hiz_run(ctx, cb, cbuf, coff, n)) && etr_vkn_vis_fold_run(ctx, cb, cbuf, coff, n))
+        vkCmdDrawIndexedIndirect(cb, cbuf, coff, n, 20);
     KA(c, c_mrg_cmds, 1); KA(c, c_mrg_draws, n);
     return 0;
 }

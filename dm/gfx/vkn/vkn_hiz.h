@@ -49,6 +49,7 @@ vkn_hiz_rec *vkn_hiz_rec_new(uint32_t ctx);
 // A recording of the context began in cb on ring slot `slot` (outside a pass, nothing of it recorded yet): the slot's region is grown when
 // its last recording ran out of room, its boundary headers cleared.
 void vkn_hiz_rec_begin(vkn_hiz_rec *h, VkCommandBuffer cb, uint32_t slot);
+void vkn_hiz_rec_resume(vkn_hiz_rec *h, VkCommandBuffer cb);   // the same recording goes on (after vkn_hiz_rec_end): nothing is reset
 // Before vkEndCommandBuffer, outside any pass: an open boundary is closed (vkn_hiz_boundary_done); the check dispatch of the verified
 // boundaries (mode 2 / a verified boundary) is recorded. 1 = compute was recorded (the caller's compute binds are gone).
 int vkn_hiz_rec_end(vkn_hiz_rec *h);
