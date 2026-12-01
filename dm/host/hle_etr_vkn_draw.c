@@ -420,7 +420,9 @@ static _Atomic uint64_t c_mm_set, c_mm_hit, c_mm_res, c_mm_vol, c_mm_new, c_mm_l
     X(c_vb1_draw) X(c_vb1_str) X(c_vb1_bind) X(c_vb1_undecl) X(c_vb1_ind) X(c_vb1_vid) X(c_vb1_nofit) X(c_vb1_exact) X(c_vb1_run) X(c_vb1_run_no) X(c_vb1_vcmp) X(c_vb1_vmis) \
     X(c_ib1_fi) X(c_ib1_old) X(c_ib1_would) X(c_ib1_cmp) X(c_ib1_mis) \
     X(c_w_sbind) X(c_w_skept) X(c_w_pc) \
-    X(c_r1t_hit) X(c_r1t_miss) X(c_r1t_keep) X(c_r1t_vcmp) X(c_r1t_vmis) X(c_r1h_hit) X(c_r1h_chk) X(c_r1h_vmis)
+    X(c_r1t_hit) X(c_r1t_miss) X(c_r1t_keep) X(c_r1t_vcmp) X(c_r1t_vmis) X(c_r1h_hit) X(c_r1h_chk) X(c_r1h_vmis) \
+    X(c_dyn_calls) X(c_state_obj) X(c_vtx_state) X(c_depth_bounds) X(c_restart_index)
+// ([5.15е 1.12] the last five: bumped by every state call of the three recording threads - one shared atomic line was ~1 % of the CPU)
 #define KID(n) K_##n,
 enum { HOTC(KID) K_N };
 #define c_ssbo_how0 c_ssbo_how[0]
@@ -3826,8 +3828,15 @@ typedef void (*fn_ub2f)(NVNcommandBuffer *, uint32_t, float, float); typedef voi
 static int ctx_of_cb(NVNcommandBuffer *nc, etr_vkn_rec **rp) {
     etr_vkn_rec *r = etr_vkn_rec_cur(nc); if (!r) return -1;
     if (rp) *rp = r;
-    atomic_fetch_add_explicit(&c_dyn_calls, 1, RLX);
-    return etr_vkn_rec_ctx_index(r);
+    const int i = etr_vkn_rec_ctx_index(r);
+    if (i >= 0 && i < CTX_N) KA(&g_dc[i], c_dyn_calls, 1);   // [5.15е]
+    return i;
+}
+static inline int rec_count(NVNcommandBuffer *nc, int k) {   // [5.15е] a recorded state call: counted in its context (1), else 0
+    etr_vkn_rec *r = etr_vkn_rec_cur(nc); if (!r) return 0;
+    const int i = etr_vkn_rec_ctx_index(r);
+    if (i >= 0 && i < CTX_N) kadd(&g_dc[i], k, 1);
+    return 1;
 }
 static void n_scissor(NVNcommandBuffer *c, int x, int y, int w, int h) {
     etr_vkn_rec *r = NULL; const int i = ctx_of_cb(c, &r);
@@ -3863,23 +3872,24 @@ static void n_prim_restart(NVNcommandBuffer *nc, uint32_t en, int index) {
     dctx *c = dc_of(nc, NULL, NULL, NULL);
     if (!c) { NOREC(fn_ui2, "nvnCommandBufferSetPrimitiveRestart", nc, en, index); return; }
     c->restart = (uint8_t)((en & 0xff) != 0); c->rindex = (uint32_t)index;
-    if (c->restart && (uint32_t)index != 0xffffu && (uint32_t)index != 0xffffffffu) atomic_fetch_add_explicit(&c_restart_index, 1, RLX);   // Vulkan's index is fixed
+    if (c->restart && (uint32_t)index != 0xffffu && (uint32_t)index != 0xffffffffu) KA(c, c_restart_index, 1);   // Vulkan's index is fixed
 }
 static void n_depth_bounds(NVNcommandBuffer *c, uint32_t en, float lo, float hi) {
-    if (ctx_of_cb(c, NULL) < 0) { NOREC(fn_ub2f, "nvnCommandBufferSetDepthBounds", c, en, lo, hi); return; }
-    if (en & 0xff) atomic_fetch_add_explicit(&c_depth_bounds, 1, RLX);
+    const int i = ctx_of_cb(c, NULL);
+    if (i < 0) { NOREC(fn_ub2f, "nvnCommandBufferSetDepthBounds", c, en, lo, hi); return; }
+    if ((en & 0xff) && i < CTX_N) KA(&g_dc[i], c_depth_bounds, 1);
 }
 // state objects and vertex layout: the pipeline key reads the engine's cache (package 2.2)
-static void n_state_obj(NVNcommandBuffer *c, const void *s) { (void)s; if (etr_vkn_rec_cur(c)) { atomic_fetch_add_explicit(&c_state_obj, 1, RLX); return; } atomic_fetch_add_explicit(&c_old_calls, 1, RLX); }
-static void n_vtx_state(NVNcommandBuffer *c, int n, const void *s) { (void)n; (void)s; if (etr_vkn_rec_cur(c)) { atomic_fetch_add_explicit(&c_vtx_state, 1, RLX); return; } atomic_fetch_add_explicit(&c_old_calls, 1, RLX); }
+static void n_state_obj(NVNcommandBuffer *c, const void *s) { (void)s; if (rec_count(c, K_c_state_obj)) return; atomic_fetch_add_explicit(&c_old_calls, 1, RLX); }
+static void n_vtx_state(NVNcommandBuffer *c, int n, const void *s) { (void)n; (void)s; if (rec_count(c, K_c_vtx_state)) return; atomic_fetch_add_explicit(&c_old_calls, 1, RLX); }
 // (the HLE functions of the state binds of a buffer outside the contexts: called through their own names)
-#define STATE_OBJ_FN(fn, name) static void fn(NVNcommandBuffer *c, const void *s) { if (etr_vkn_rec_cur(c)) { atomic_fetch_add_explicit(&c_state_obj, 1, RLX); return; } NOREC(fn_ptr, name, c, s); }
+#define STATE_OBJ_FN(fn, name) static void fn(NVNcommandBuffer *c, const void *s) { if (rec_count(c, K_c_state_obj)) return; NOREC(fn_ptr, name, c, s); }
 STATE_OBJ_FN(n_bind_blend, "nvnCommandBufferBindBlendState")
 STATE_OBJ_FN(n_bind_chmask, "nvnCommandBufferBindChannelMaskState")
 STATE_OBJ_FN(n_bind_color, "nvnCommandBufferBindColorState")
 STATE_OBJ_FN(n_bind_ds, "nvnCommandBufferBindDepthStencilState")
 STATE_OBJ_FN(n_bind_poly, "nvnCommandBufferBindPolygonState")
-#define VTX_STATE_FN(fn, name) static void fn(NVNcommandBuffer *c, int n, const void *s) { if (etr_vkn_rec_cur(c)) { atomic_fetch_add_explicit(&c_vtx_state, 1, RLX); return; } NOREC(fn_ip, name, c, n, s); }
+#define VTX_STATE_FN(fn, name) static void fn(NVNcommandBuffer *c, int n, const void *s) { if (rec_count(c, K_c_vtx_state)) return; NOREC(fn_ip, name, c, n, s); }
 VTX_STATE_FN(n_bind_vattr, "nvnCommandBufferBindVertexAttribState")
 VTX_STATE_FN(n_bind_vstream, "nvnCommandBufferBindVertexStreamState")
 // [2.1 27.11] the one call per draw of hle_etr_vkn_wrap.c (hle_etr_vkn_draw.h): n_update_ubo + n_bind_vbufs + draw() with one dc_of

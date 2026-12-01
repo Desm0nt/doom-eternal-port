@@ -871,8 +871,8 @@ static void cnt_gpu7(void) {
     vkn_vis_cst st; memset(&st, 0, sizeof st);
     vkn_vis_c_model(w, pred, 1, 1, NULL, &st); vkn_vis_c_cnt_model(w);
 }
-static void t_runs_cnt(void) {
-    setenv("DM_VK_NATIVE_VIS", "3", 1); setenv("DM_VK_NATIVE_VIS_FOLD", "1", 1); setenv("DM_VK_NATIVE_RUNS_CNT", "1", 1); g_fmode = 1;
+static void t_runs_cnt_m(int mode) {   // [5.15е 1.12] mode 1 checks 1 recording in VKN_VIS_C_CHK_EVERY (here frame 1's), mode 2 every one
+    setenv("DM_VK_NATIVE_VIS", "3", 1); setenv("DM_VK_NATIVE_VIS_FOLD", "1", 1); setenv("DM_VK_NATIVE_RUNS_CNT", mode == 2 ? "2" : "1", 1); g_fmode = 1;
     mk_dic_fn = (PFN_vkVoidFunction)t_dic; dm_vk_indirect_count = 1;
     setup(1, 1); install();
     for (int f = 0; f < 3; f++) {
@@ -886,15 +886,19 @@ static void t_runs_cnt(void) {
             if (i == 60) { b60 = b; o60 = o; }
         }
         if (f) {
-            CHECK_EQ(ok, 70); CHECK_EQ(vkn_vis_c_cnt_mode(), 1);
+            CHECK_EQ(ok, 70); CHECK_EQ(vkn_vis_c_cnt_mode(), mode);
             g_ndic = 0;
-            CHECK_EQ(etr_vkn_vis_fold_run(7, r->cb, b60, o60, 10), 0);
+            const int rr = etr_vkn_vis_fold_run(7, r->cb, b60, o60, 10);
+            if (mode == 2) CHECK_EQ(g_ndic, 0);
+            else {
+            CHECK_EQ(rr, 0);
             CHECK_EQ(g_ndic, 2);
             uint32_t cap = 0; (void)vkn_vis_test_cbuf(etr_vkn_vis_test_rec(7), 0, &cap);
             CHECK(g_dic[0].b == b60 && g_dic[0].cb == b60 && g_dic[0].max == 4 && g_dic[0].stride == 20);
             CHECK_EQ(g_dic[0].o, ((uint64_t)VKN_VIS_C_HDR + 11ull * cap + 5ull * 60) * 4); CHECK_EQ(g_dic[0].co, ((uint64_t)VKN_VIS_C_HDR + 16ull * cap + 60) * 4);
             CHECK_EQ(g_dic[1].max, 6); CHECK_EQ(g_dic[1].o, ((uint64_t)VKN_VIS_C_HDR + 11ull * cap + 5ull * 64) * 4);
             CHECK_EQ(etr_vkn_vis_fold_run(7, r->cb, VK_NULL_HANDLE, o60, 10), -1);   // (not the counter's region: the caller draws)
+            }
         }
         rec_end_submit(r, f ? cnt_gpu7 : NULL);
         if (f) {
@@ -911,10 +915,14 @@ static void t_runs_cnt(void) {
     }
     etr_vkn_rec *r = rec_begin(7, 0); rec_end_submit(r, NULL);   // (the check of frame 2)
     vkn_vis_stats s; vkn_vis_stats_get(&s);
-    CHECK_EQ(s.n_runs, 2); CHECK_EQ(s.n_pieces, 4); CHECK_EQ(s.n_recs, 20); CHECK_EQ(s.n_chk_pieces, 4); CHECK_EQ(s.n_chk_recs, 20); CHECK_EQ(s.n_chk_vis, 12); CHECK_EQ(s.n_chk_bad, 1);
+    CHECK_EQ(s.n_runs, 2); CHECK_EQ(s.n_pieces, 4); CHECK_EQ(s.n_recs, 20);
+    if (mode == 2) { CHECK_EQ(s.n_chk_pieces, 4); CHECK_EQ(s.n_chk_recs, 20); CHECK_EQ(s.n_chk_vis, 12); CHECK_EQ(s.n_chk_bad, 1); }
+    else { CHECK_EQ(s.n_chk_pieces, 2); CHECK_EQ(s.n_chk_recs, 10); CHECK_EQ(s.n_chk_vis, 6); CHECK_EQ(s.n_chk_bad, 0); }   // (frame 2's bad count not checked)
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
     etr_vkn_vis_census();
 }
+static void t_runs_cnt(void) { t_runs_cnt_m(1); }
+static void t_runs_cnt2(void) { t_runs_cnt_m(2); }
 static void t_fold_grow(void) {   // more records than the region holds: refused (counted), the next begin of the slot grows; a quiet stretch disarms
     setenv("DM_VK_NATIVE_VIS", "3", 1); setenv("DM_VK_NATIVE_VIS_FOLD", "1", 1); g_fmode = 1;
     setup(1, 1); install();
@@ -1065,6 +1073,7 @@ int main(void) {
     bad += run_child(t_fold_off_noext, "fold 2.2 off, no conditional rendering");
     bad += run_child(t_fold_grow, "fold 2.2: full, grow, disarm");
     bad += run_child(t_runs_cnt, "runs cnt 5.4b: compaction pieces, check");   // [5.4б 30.11]
+    bad += run_child(t_runs_cnt2, "runs cnt 5.15e: =2 checks every recording");   // [5.15е 1.12]
     bad += run_child(t_fold_mt, "fold 2.2: two threads take records of one recording");
     bad += run_child(t_fold_split, "fold fast40: P3 split keeps part A header + GS barrier");
     bad += run_child(t_fold_split0, "fold fast40: VIS_SPLIT=0 reproduces old clobber");

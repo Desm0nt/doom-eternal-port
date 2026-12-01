@@ -205,6 +205,9 @@ int vkn_vis_c_draw_run(vkn_vis_rec *v, VkCommandBuffer cb, VkBuffer buf, VkDevic
 void vkn_vis_c_cnt_model(uint32_t *words);
 void vkn_vis_c_cnt_check(const uint32_t *words, uint64_t st[4]);
 enum { VKN_VIS_C_CNT_WORDS = 17 };
+// [5.15е 1.12] mode 1 checks one recording in VKN_VIS_C_CHK_EVERY per context (the check reads the whole region: ~1.5 ms a frame on the
+// phone when every recording was checked); mode 2 checks every one.
+enum { VKN_VIS_C_CHK_EVERY = 64 };
 
 typedef struct vkn_vis_stats {
     uint64_t q_begun, q_noroom, q_grown, resets, copies, copy_runs, fills, ts, ts_noroom, ts_dispatches, folds, fold_entries, list_full;

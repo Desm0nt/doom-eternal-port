@@ -295,6 +295,7 @@ struct vkn_vis_rec {
     // asked for, armed now, armed for the next begins (a take was asked lately), armed recordings in a row without a take
     vbuf creg[VKN_MT_RING]; VkDescriptorSet cset[VKN_MT_RING]; uint32_t ccap[VKN_MT_RING];
     uint32_t cn, cask, cneed, cepoch; int con, cwant, cidle;
+    uint32_t cchk;                      // [5.15е 1.12] recordings since the last checked one (RUNS_CNT=1 checks 1 in VKN_VIS_C_CHK_EVERY)
 };
 vkn_vis_rec *vkn_vis_rec_new(uint32_t ctx) {
     vkn_vis_rec *v = calloc(1, sizeof *v);
@@ -684,8 +685,8 @@ static void c_end(vkn_vis_rec *v) {
     if (!v->con) return;
     uint32_t *w = v->creg[v->slot].cpu;
     w[0] = (v->cn + 63) / 64; w[1] = 1; w[2] = 1; w[3] = v->cn;   // (the GPU reads them after the submit)
-    if (g.n_mode) w[5] = v->cn ? 1 : 0;   // [5.4б] (checked at the slot's next begin)
-    if (v->cn && ((g_c_host && g.c_mode == VKN_VIS_C_ON) || g.n_mode))   // [5.4 30.11] the apply's instanceCounts -> the host (read at the slot's next begin)
+    if (g.n_mode) w[5] = v->cn && (g.n_mode == 2 || v->cchk++ % VKN_VIS_C_CHK_EVERY == 0) ? 1 : 0;   // [5.4б] (checked at the slot's next begin; [5.15е] =1: 1 in 64)
+    if (v->cn && ((g_c_host && g.c_mode == VKN_VIS_C_ON) || (g.n_mode && w[5])))   // [5.4 30.11] the apply's instanceCounts -> the host (read at the slot's next begin)
         mem_dep(v->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
     if (g.c_mode == VKN_VIS_C_VERIFY && v->cn) {   // the check: the shadows (the apply) and the copies against pred / the sources now
         mem_dep(v->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
