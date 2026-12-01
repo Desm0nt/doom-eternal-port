@@ -161,7 +161,9 @@ target_include_directories(dmcore PUBLIC ${HOST} ${DM}/gfx/nvn/include ${CMAKE_C
 target_include_directories(dmcore PUBLIC ${DM}/ios/Sources)
 # 与 Makefile 同档优化（-O1 -g）；dm_android_compat.h 强制包含；-fno-strict-aliasing 同苹果 clang 缺省行为下宿主对客体内存的读写习惯
 # Same optimization level as the Makefile (-O1 -g); dm_android_compat.h force-included; -fno-strict-aliasing matches the host's habit of reading and writing guest memory under Apple clang's default behaviour
-set(DM_CFLAGS -O1 -g -Wall -Wno-unused-function -fno-strict-aliasing -include ${CMAKE_CURRENT_SOURCE_DIR}/compat/include/dm_android_compat.h)
+# [5.15e 1.12] DM_OPT: dmcore optimisation level (default -O1 as before; -O2 build for the A/B of the CPU ceiling)
+set(DM_OPT "-O1" CACHE STRING "dmcore optimisation flag")
+set(DM_CFLAGS ${DM_OPT} -g -Wall -Wno-unused-function -fno-strict-aliasing -include ${CMAKE_CURRENT_SOURCE_DIR}/compat/include/dm_android_compat.h)
 target_compile_options(dmcore PUBLIC $<$<COMPILE_LANGUAGE:C>:${DM_CFLAGS} -std=gnu17>)
 # [DOOM] Vulkan through trampolines (vk_tramp.S + vk_driver.c): the system loader or a custom driver (Turnip) through
 # libadrenotools (BSD-2, third_party/libadrenotools); its hook libraries are packaged next to libdm.so (tools/build_apk.ps1).
