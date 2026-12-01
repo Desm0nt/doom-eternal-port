@@ -68,8 +68,8 @@ int etr_vkn_draw_emit_rec(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int
 }
 int etr_vkn_draw_emit_run(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *first, const etr_vkn_mx *fx, uint32_t n, VkBuffer cbuf, VkDeviceSize coff, VkBuffer rbuf, VkDeviceSize roff) {
     (void)cb; (void)fx; (void)rbuf; (void)roff;
-    CHECK(cbuf == FOLD_BUF);
-    if (t_nj < JMAX) t_j[t_nj++] = (jent){ctx, 1, first->count, n, rec_of(coff), first->ibo};
+    CHECK(cbuf == FOLD_BUF || (cbuf == (VkBuffer)(uintptr_t)0x99 && !first->cls));   // ([5.4в] a MIN run without "в" conditions: its commands in the ring)
+    if (t_nj < JMAX) t_j[t_nj++] = (jent){ctx, 1, first->count, n, cbuf == FOLD_BUF ? rec_of(coff) : UINT32_MAX, first->ibo};
     return 0;
 }
 
@@ -254,8 +254,79 @@ static void run_threads(void) {
     pthread_join(a, NULL); pthread_join(b, NULL); pthread_join(c, NULL);
     CHECK(etr_vkn_pre2_stat("held") > 0); CHECK_EQ(etr_vkn_pre2_stat("held_visible"), 0); CHECK_EQ(etr_vkn_pre2_stat("lost"), 0);
 }
+// ---- [5.4в 1.12] DM_VK_NATIVE_PRE2_MIN: the pre-pass's MIN draws (no condition, a writer), grouped by the streams' base class
+static void mkmin(etr_vkn_pkt *p, etr_vkn_mx *x, int prog, int k, int cls_off) {   // surface k; cls_off: stream 1 of another base class
+    mk(p, x, prog, k);
+    p->cls = 0; p->wpl = (VkPipelineLayout)(uintptr_t)0x21; p->wset = (VkDescriptorSet)(uintptr_t)0x32; p->wdyn = 0;
+    if (cls_off) p->vbo[1] += 12ull * 1000 + 4;   // (not a multiple of its stride apart: never one vertexOffset with the others)
+}
+static void run_group2(void) {
+    mp_init();
+    etr_vkn_pkt a, b; etr_vkn_mx ax, bx;
+    mkmin(&a, &ax, 0, 1, 0); mkmin(&b, &bx, 0, 7, 0);
+    CHECK(etr_vkn_pre2_group2(&a, &ax, 1, 1) == etr_vkn_pre2_group2(&b, &bx, 1, 1));   // (offsets k x stride apart: one class)
+    mkmin(&b, &bx, 0, 7, 1);
+    CHECK(etr_vkn_pre2_group(&a, &ax) == etr_vkn_pre2_group(&b, &bx));                 // (as before 5.4в: one group)
+    CHECK(etr_vkn_pre2_group2(&a, &ax, 1, 1) != etr_vkn_pre2_group2(&b, &bx, 1, 1));
+    CHECK(etr_vkn_pre2_group2(&a, &ax, 1, 0) == etr_vkn_pre2_group2(&b, &bx, 1, 0));
+    mkmin(&b, &bx, 0, 7, 0); b.wdyn = 256;
+    CHECK(etr_vkn_pre2_group2(&a, &ax, 0, 1) == etr_vkn_pre2_group2(&b, &bx, 0, 1));
+    CHECK(etr_vkn_pre2_group2(&a, &ax, 1, 1) != etr_vkn_pre2_group2(&b, &bx, 1, 1));   // (the writer's offset: a MIN list)
+    // stream 0 lower in its buffer than stream 1's class: m is the smallest vbo / stride of the two
+    mkmin(&a, &ax, 0, 2, 0); a.vbo[1] = 12ull * 3;   mkmin(&b, &bx, 0, 9, 0); b.vbo[1] = 12ull * 10;
+    a.vbo[0] = 16ull * 100 + 16ull * 2; b.vbo[0] = 16ull * 100 + 16ull * 9;   // (both streams 7 x their stride apart)
+    CHECK(etr_vkn_pre2_group2(&a, &ax, 1, 1) == etr_vkn_pre2_group2(&b, &bx, 1, 1));
+}
+static void min_frame(int ctx, int n, int set) {   // n MIN draws of programs 0 / 1 alternating, every third of another stream class
+    VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)(0x700 + ctx);
+    t_nj = 0;
+    for (int k = 0; k < n; k++) {
+        etr_vkn_pkt p; etr_vkn_mx x; mkmin(&p, &x, k & 1, k, k % 3 == 2);
+        if (!set) p.set = VK_NULL_HANDLE;
+        CHECK_EQ(etr_vkn_pre2_take_min(ctx, cb, &p, &x, ETR_SORT_C_MIN), 1);
+        CHECK_EQ(etr_vkn_pre2_held_class(ctx), ETR_SORT_C_MIN);
+    }
+    etr_vkn_pre2_flush(ctx, ETR_PRE2_W_PASS);
+}
+static void run_min(void) {
+    mp_init(); etr_vkn_pre2_test_reset(1, 2, 0); etr_vkn_pre2_test_min(1, 1); t_fmode = 1;
+    CHECK_EQ(etr_vkn_pre2_held_class(4), ETR_SORT_C_KEEP);
+    { etr_vkn_pkt p; etr_vkn_mx x; mkmin(&p, &x, 0, 0, 0); CHECK_EQ(etr_vkn_pre2_take_min(4, (VkCommandBuffer)(uintptr_t)0x704, &p, &x, ETR_SORT_C_EQUAL), 0); }
+    // 12 draws: program 0 / 1 alternating; draws 2, 5, 8, 11 of another stream class
+    min_frame(4, 12, 1);
+    int draws = 0, runs = 0, singles = 0;
+    for (int j = 0; j < t_nj; j++) { draws += (int)t_j[j].n; if (t_j[j].kind == 1) runs++; else singles++; CHECK(t_j[j].kind != 2); }
+    CHECK_EQ(draws, 12); CHECK_EQ(runs + singles, 4);   // p0 A {0,4,6,10}, p1 A {1,3,7,9}, p0 B {2,8}, p1 B {5,11}: 4 runs, nothing alone
+    CHECK_EQ(runs, 4);
+    CHECK_EQ(etr_vkn_pre2_stat("min:held"), 12); CHECK_EQ(etr_vkn_pre2_stat("min:runs"), 4); CHECK_EQ(etr_vkn_pre2_stat("held"), 0);
+    // VB=0 (as before 5.4в): the class B draws end their program's runs
+    etr_vkn_pre2_test_min(1, 0);
+    min_frame(4, 12, 1);
+    CHECK(t_nj > 4);
+    // a single draw without its full set: a run of one (never one by one); with its set: one by one
+    etr_vkn_pre2_test_min(1, 1);
+    min_frame(4, 1, 0); CHECK_EQ(t_nj, 1); CHECK_EQ(t_j[0].kind, 1); CHECK_EQ(t_j[0].n, 1);
+    min_frame(4, 1, 1); CHECK_EQ(t_nj, 1); CHECK_EQ(t_j[0].kind, 0);
+    // another class: the MIN list recorded first (an EQUAL draw taken after it)
+    { VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)0x704; etr_vkn_pkt p; etr_vkn_mx x; t_nj = 0;
+      mkmin(&p, &x, 0, 0, 0); CHECK_EQ(etr_vkn_pre2_take_min(4, cb, &p, &x, ETR_SORT_C_MIN), 1);
+      mk(&p, &x, 0, 1); x.cw = 1; x.fold = 1; x.tag = 2; CHECK_EQ(etr_vkn_pre2_take(4, cb, &p, &x), 1);
+      CHECK_EQ(t_nj, 1); CHECK_EQ(etr_vkn_pre2_held_class(4), ETR_SORT_C_EQUAL); CHECK_EQ(etr_vkn_pre2_held(4), 1);
+      etr_vkn_pre2_flush(4, ETR_PRE2_W_PASS); CHECK_EQ(t_nj, 2); CHECK_EQ(etr_vkn_pre2_held_class(4), ETR_SORT_C_KEEP); }
+    // =2: grouped, checked, one by one (the full sets)
+    etr_vkn_pre2_test_reset(1, 2, 0); etr_vkn_pre2_test_min(2, 1);
+    min_frame(4, 12, 1);
+    CHECK_EQ(t_nj, 12); for (int j = 0; j < t_nj; j++) CHECK_EQ(t_j[j].kind, 0);
+    CHECK_EQ(t_j[0].count, 3 + 0); CHECK_EQ(t_j[1].count, 3 + 4); CHECK_EQ(t_j[2].count, 3 + 6); CHECK_EQ(t_j[3].count, 3 + 10);   // p0 class A first, arrival order
+    CHECK_EQ(etr_vkn_pre2_stat("min:checks"), 4); CHECK_EQ(etr_vkn_pre2_stat("min:bad"), 0);
+    etr_vkn_pre2_test_min(0, 1);
+    CHECK_EQ(etr_vkn_pre2_take_min(4, (VkCommandBuffer)(uintptr_t)0x704, &(etr_vkn_pkt){0}, &(etr_vkn_mx){0}, ETR_SORT_C_MIN), 0);   // (off)
+    printf("min: ok\n");
+}
 int main(void) {
     run_sig();
+    run_group2();
+    run_min();
     run_order();
     run_frames();
     run_groups();
