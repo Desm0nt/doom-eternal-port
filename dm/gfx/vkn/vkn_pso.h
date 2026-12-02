@@ -159,6 +159,10 @@ typedef size_t (*vkn_pso_cache_load_fn)(void **data);
 void vkn_pso_set_cache_loader(vkn_pso_cache_load_fn fn);
 VkPipelineCache vkn_pso_cache(void);          // the one VkPipelineCache (made now if needed; VK_NULL_HANDLE = no device): the save, compute builds
 int vkn_pso_ready(const vkn_pso_key *k);      // 1 = key k has a built pipeline (no insert, no wait)
+// [Р6 2.12] build key k from src through the one cache and destroy it at once (no table entry, no build hook, the build time still in
+// vkn_pso_stats.build_ns): the warm-up's program pre-build - on Turnip the compiled shaders stay in the driver cache (its key is the stages +
+// layout, not the fixed-function state), so a later build of the same stages with any state is a cache hit. 0 = built, -1 = failed / no device.
+int vkn_pso_build_once(const vkn_pso_key *k, const vkn_pso_src *src, uint64_t *ns);
 uint32_t vkn_pso_inflight(uint32_t *peak);    // graphics builds running now (vkCreateGraphicsPipelines); *peak = the most at once so far
 
 #ifdef __cplusplus

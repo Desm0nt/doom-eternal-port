@@ -235,11 +235,90 @@ static void run_gs_second(void) {
     gs_pipes(0, VK_SHADER_STAGE_FRAGMENT_BIT);        // and those have no geometry stage
     end_launch("gs_second");
 }
+// [Р6 2.12] the program pre-build (DM_VK_NATIVE_WARM_PROGS=1) and the fallback (DM_VK_NATIVE_ASYNC_PIPE=1)
+//   px     a list cut to its first record (the programs of the others are "fight" programs without records): the warm-up pre-builds one
+//          pipeline of each of them from a template record; with the mock cache keeping the compiled stages (Turnip, mk_pc_shader) the
+//          draws' later builds of those programs are stage hits and counted "warm"; the validator clean; etr-vkn-prog-warm.bin written;
+//   px2    the next launch: the pre-built ones skipped by that file (the cache file loaded), nothing pre-built again;
+//   pxoff  =0: nothing pre-built;
+//   as1    an empty directory, =1: a cold key the rule lets go is built by the async worker and its draw left out (counted), the next
+//          frame draws it; the cold keys it keeps in the frame counted by reason; the validator clean.
+static void px_stats(const char *tag, const etr_vkn_warm_stats *s) {
+    fprintf(stderr, "PX %s queued %llu built %llu fail %llu had %llu file %llu notpl %llu fmt %llu writer %llu saved %llu; dr cold %llu warm %llu unk %llu; "
+            "as q %llu skip %llu built %llu no %llu/%llu/%llu/%llu/%llu; sh hits %d misses %d\n", tag,
+            (unsigned long long)s->px_queued, (unsigned long long)s->px_built, (unsigned long long)s->px_fail, (unsigned long long)s->px_had,
+            (unsigned long long)s->px_file, (unsigned long long)s->px_notpl, (unsigned long long)s->px_fmt, (unsigned long long)s->px_writer,
+            (unsigned long long)s->pw_saved, (unsigned long long)s->dr_cold, (unsigned long long)s->dr_warm, (unsigned long long)s->dr_unk,
+            (unsigned long long)s->as_queued, (unsigned long long)s->as_skipped, (unsigned long long)s->as_built, (unsigned long long)s->as_no[0],
+            (unsigned long long)s->as_no[1], (unsigned long long)s->as_no[2], (unsigned long long)s->as_no[3], (unsigned long long)s->as_no[5], mk_pc_sh_hits, mk_pc_sh_misses);
+}
+static void run_px(void) {
+    setenv("DM_VK_NATIVE_WARM_PROGS", "1", 1); mk_pc_shader = 1;
+    setup(NULL); etr_vkn_warm_drain();
+    etr_vkn_warm_stats s = W();
+    px_stats("px load", &s);
+    CHECK_EQ(s.loaded, 1); CHECK(s.px_queued >= 1); CHECK(s.px_built >= 1); CHECK_EQ(s.px_fail, 0);
+    CHECK_EQ(s.px_built + s.px_notpl + s.px_fmt + s.px_writer + s.px_had, s.px_queued);
+    CHECK_EQ(s.frame_builds, 0);
+    const int sh0 = mk_pc_sh_misses;
+    frames(); etr_vkn_warm_drain(); s = W();
+    px_stats("px", &s);
+    CHECK(s.dr_warm >= 1);                 // the draws of the pre-built programs: their stages were built (fast on Turnip)
+    CHECK_EQ(s.dr_cold + s.dr_warm + s.dr_unk, s.frame_builds);
+    CHECK(mk_pc_sh_misses - sh0 <= (int)s.dr_cold);   // a stage-set miss only for what stayed cold
+    etr_vkn_warm_save();
+    CHECK_EQ(W().pw_saved, s.px_built);
+    end_launch("px");
+    CHECK_EQ(fsize("etr-vkn-prog-warm.bin"), 48 + 8 * (long)s.px_built);
+}
+static void run_px2(void) {
+    setenv("DM_VK_NATIVE_WARM_PROGS", "1", 1); mk_pc_shader = 1;
+    setup(NULL); etr_vkn_warm_drain();
+    const etr_vkn_warm_stats s = W();
+    px_stats("px2", &s);
+    CHECK_EQ(s.cache_state, 1); CHECK_EQ(s.px_built, 0); CHECK_EQ(s.px_fail, 0);
+    CHECK(s.px_file >= 1); CHECK_EQ(s.px_file + s.px_notpl, s.px_queued + s.px_file);   // what px built: skipped by the file (in the loaded cache)
+    end_launch("px2");
+}
+static void run_pxoff(void) {
+    setenv("DM_VK_NATIVE_WARM_PROGS", "0", 1);
+    setup(NULL); etr_vkn_warm_drain();
+    const etr_vkn_warm_stats s = W();
+    CHECK_EQ(s.px_queued, 0); CHECK_EQ(s.px_built, 0);
+    end_launch("pxoff");
+}
+static void run_as1(void) {
+    setenv("DM_VK_NATIVE_ASYNC_PIPE", "1", 1);
+    mk_feat_vis = 1; mk_cond_ext = 1; dm_vk_cond_render = 1;   // (scheme "в": the writer variants are the keys the rule lets go)
+    setenv("DM_VK_NATIVE_VIS", "3", 1);
+    setup(NULL); *(uint64_t *)(B + 0x76a2978) = A(SURF);
+    const uint8_t strip[6] = {0, 1, 0xff, 2, 3, 4}; memcpy(g_mem + 0x3200, strip, 6);
+    etr_vkn_warm_drain();
+    g_since = mk_seq; frame_v(0);
+    const uint64_t wf0 = etr_vkn_draw_stat("w_var");
+    etr_vkn_warm_drain();
+    etr_vkn_warm_stats s = W();
+    px_stats("as1", &s);
+    CHECK_EQ(s.as_built, s.as_queued); CHECK_EQ(s.as_fail, 0);
+    CHECK(s.as_skipped >= s.as_queued);
+    const uint64_t kept = s.as_no[0] + s.as_no[1] + s.as_no[2] + s.as_no[3] + s.as_no[4] + s.as_no[5];
+    CHECK(kept + s.as_queued >= 1);   // every cold key of the frame went one way or the other
+    CHECK_EQ(s.dr_cold, kept);        // what the rule kept is what the draws waited for
+    CHECK(s.as_queued >= 1); CHECK_EQ(wf0, 0);   // the writer variants: built off the frame, the draws took their own pipelines meanwhile
+    g_since = mk_seq; frame_v(1); etr_vkn_warm_drain();
+    const etr_vkn_warm_stats t = W();
+    px_stats("as1 next", &t);
+    CHECK_EQ(t.as_queued, s.as_queued); CHECK_EQ(t.as_skipped, s.as_skipped);   // the next frame: nothing left out
+    CHECK(etr_vkn_draw_stat("w_var") >= 1);                                       // and the writer variants drawn
+    CHECK_EQ(t.frame_builds, s.frame_builds);
+    end_launch("as1");
+}
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     static char out[1 << 21]; char first[4096], v1[4096];
     snprintf(g_wdir, sizeof g_wdir, "/tmp/etr_vkn_warm_test_%d", (int)getpid()); mkdir(g_wdir, 0755);
     setenv("DM_VK_NATIVE_WARM_DIR", g_wdir, 1);
+    setenv("DM_VK_NATIVE_WARM_PROGS", "0", 1); setenv("DM_VK_NATIVE_ASYNC_PIPE", "0", 1);   // [Р6] (the cases before it: as they were; its own below)
     CHECK(run(run_first, "run_first", out, sizeof out) == 0); HAS("[vkn] warm (3.3): DM_VK_NATIVE_WARM=1"); HAS("VAL 0 MK 0");
     snprintf(first, sizeof first, "%s", pipes_of(out, "first"));
     CHECK(run(run_second, "run_second", out, sizeof out) == 0); HAS("VAL 0 MK 0"); HAS("in frames: pipeline builds 0 (+0)");
@@ -279,6 +358,18 @@ int main(void) {
       CHECK(!strcmp(g1, pipes_of(out, "gs_second")));
       if (strcmp(g1, pipes_of(out, "gs_second"))) printf("  gs_first: %s\n  gs_second: %s\n", g1, pipes_of(out, "gs_second"));
       printf("culling-GS pre-pass pipelines %s\n", g1); }
+    // [Р6 2.12] the program pre-build and the fallback: a directory of their own
+    { wipe();
+      CHECK(run(run_first, "run_first (Р6)", out, sizeof out) == 0);
+      { char p[400]; snprintf(p, sizeof p, "%s/etr-vkn-pipeline-list.bin", g_wdir); CHECK(truncate(p, 48 + 384) == 0); }   // (the first record only)
+      CHECK(run(run_px, "run_px", out, sizeof out) == 0); HAS("VAL 0 MK 0"); HAS("[vkn] warm (Р6): builds a draw waited for");
+      { const char *q = strstr(out, "PX px "); if (q) printf("%.*s\n", (int)strcspn(q, "\n"), q); }
+      { char p[400]; snprintf(p, sizeof p, "%s/etr-vkn-pipeline-list.bin", g_wdir); CHECK(truncate(p, 48 + 384) == 0); }   // (cut again: the same programs want it)
+      CHECK(run(run_px2, "run_px2", out, sizeof out) == 0); HAS("VAL 0 MK 0");
+      { const char *q = strstr(out, "PX px2"); if (q) printf("%.*s\n", (int)strcspn(q, "\n"), q); }
+      CHECK(run(run_pxoff, "run_pxoff", out, sizeof out) == 0); HAS("DM_VK_NATIVE_WARM_PROGS=0 (off)");
+      wipe(); CHECK(run(run_as1, "run_as1", out, sizeof out) == 0); HAS("VAL 0 MK 0"); HAS("DM_VK_NATIVE_ASYNC_PIPE=1");
+      { const char *q = strstr(out, "PX as1 next"); if (q) printf("%.*s\n", (int)strcspn(q, "\n"), q); } }
     printf("first launch pipelines %s\n", first);
     wipe(); rmdir(g_wdir);
     if (g_fails) { printf("etr_vkn_warm_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }

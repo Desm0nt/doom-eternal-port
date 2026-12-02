@@ -56,6 +56,22 @@ typedef struct etr_vkn_warm_stats {
     uint64_t list_bytes;                                                                  // the list file's size
     uint32_t inflight_peak;                                                               // the most graphics builds at once (all threads)
     uint64_t yields, yield_ns, jobs_old;                                                  // warm builds that waited for a frame's build; jobs taken by age
+    // [Р6 2.12] the program pre-build: queued, built (ns, max), failed, the class built already, skipped (etr-vkn-prog-warm.bin), no template
+    // record, formats / pass, writer refused; the file's entries written
+    uint64_t px_queued, px_built, px_ns, px_max, px_fail, px_had, px_file, px_notpl, px_fmt, px_writer, pw_saved;
+    // [Р6] the builds a draw waited for, by whether the class of its program was built before in this run (cold = the slow kind); builds of
+    // the merge worker (background)
+    uint64_t dr_cold, dr_cold_ns, dr_cold_max, dr_warm, dr_warm_ns, dr_warm_max, dr_unk, dr_unk_ns, bg_builds, bg_ns;
+    // [Р6] the fallback: keys queued, draws left out, draws =2 would leave out, async builds (ns, max, failed), cold builds kept in the
+    // frame by reason (ETR_WARM_A_*)
+    uint64_t as_queued, as_skipped, as_would, as_built, as_ns, as_max, as_fail, as_no[6];
 } etr_vkn_warm_stats;
+enum { ETR_WARM_A_OPAQUE, ETR_WARM_A_STENCIL, ETR_WARM_A_NOCOLOR, ETR_WARM_A_SMALL, ETR_WARM_A_OTHER, ETR_WARM_A_FULL };
+// [Р6] hle_etr_vkn_state.c, a miss about to be built in a frame: 1 = leave the draw out (DM_VK_NATIVE_ASYNC_PIPE: its key is built off the
+// frame), 0 = build it now. w / h the open pass's size (0 unknown), dry = the sort's look-up (not counted).
+struct vkn_pso_key; struct vkn_pso_src;
+int etr_vkn_warm_async(const struct vkn_pso_key *k, const struct vkn_pso_src *src, uint32_t w, uint32_t h, int dry);
+// [Р6] the merge worker (hle_etr_vkn_merge.c) marks its thread: its builds are counted as background, not as a frame's
+void etr_vkn_warm_mark_bg(void);
 void etr_vkn_warm_stats_get(etr_vkn_warm_stats *s);
 #endif

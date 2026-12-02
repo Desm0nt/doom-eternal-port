@@ -43,6 +43,30 @@
 // cache file (loaded, saved, sizes), the list file's size.
 // No game addresses. Locks: g_mu (lists, programs, queues, counters of the worker) is never held while calling vkn_pso / vkn_rpass /
 // the draw path's doors or Vulkan; the build hook runs on the building thread after vkn_pso published the entry (no vkn_pso lock held).
+//
+// [Р6 2.12] THE SLOW BUILDS OF A FIGHT (the owner's play 2.12: 40 builds in frames, 30 of them <= 2 ms, 10 slow = 1148 ms, max 226.5 ms).
+// What a build costs on Turnip: the driver cache keys the COMPILED SHADERS by the stages' SPIR-V + the pipeline layout + a few keys that
+// route B never varies (multiview, sample shading, fragment density map) - not by the fixed-function state (blend, depth, stencil,
+// raster, vertex input, topology, the targets' formats), which it packs at build time in well under 2 ms. So a key whose STAGES were
+// built once (this run or an earlier one: the cache file) builds fast in any state; only a stage set never built on this device and
+// driver is slow. The game sets ALL its programs at load (1473, of them 1276 graphics; the play: no new program in 4 min of fight), but
+// the list covers only the programs a run happened to draw (182 of 1276): the fight's new effects / demons are programs without records.
+//   5. THE PROGRAM PRE-BUILD (DM_VK_NATIVE_WARM_PROGS, default 1; 0 off): for every ready program and every stage set its draws can take
+//      (the class: 0 = its own stages; 1..15 = the "в" writer kind of a program without a fragment stage, the kinds the list has) that the
+//      list has no record of, the warm-up builds ONE pipeline after the listed records (their own buckets, small programs first) - the
+//      program's own modules and layout, the state / formats / primitive of a TEMPLATE record (the same stage bits, the same geometry
+//      stage; preferred: the same class, then the same fragment, then the same vertex bundle; the vertex layout only with the same vertex
+//      bundle, else every input read from the constant binding) - through vkn_pso_build_once (no table entry: the pipeline is destroyed,
+//      the driver cache keeps the compiled stages). Done ones go to etr-vkn-prog-warm.bin (bound to device + driver + cache UUID, written
+//      after a cache save that holds them); the next launch skips them while the cache file loaded. First launch: ~1100 compiles on the
+//      warm-up threads (nice 10; outside the load one at a time, after the frame's builds); later launches: none.
+//   6. THE FALLBACK (DM_VK_NATIVE_ASYNC_PIPE, default 1; 2 = census only; 0 off): a draw that misses its key while its program's stage
+//      set was never built in this run (cold: the slow case) is NOT built in the frame when skipping it is safe - the key goes to one
+//      async worker and the draw is left out until the pipeline is there (the frames of the build, ~50-230 ms): a "в" writer variant
+//      (the draw path then draws with the program's own pipeline - exact), or a blended draw without depth write / stencil into colour
+//      targets larger than 64x64 (an effect / particle / glow shows up a few frames late at its first sight). Anything else cold is built
+//      in the frame as before (counted by reason). Merged pipelines (0x40) are the merge worker's already.
+//   The census line "[vkn] warm (Р6)" every 10 s and one line per slow / early in-frame build (its program, class, "built before").
 #ifdef DM_GAME_ETERNAL
 #include "hle.h"
 #include "hle_etr_vkn_policy.h"   // [4.1 27.11] the family policy table (defaults of the route B switches)
@@ -108,6 +132,8 @@ enum { LIST_VERSION = 1 };
 #define LIST_FILE "etr-vkn-pipeline-list.bin"
 #define CACHE_FILE "etr-vkn-pipeline-cache.bin"
 #define SEED_FILE "etr-vkn-seed.bin"
+#define PW_FILE "etr-vkn-prog-warm.bin"   // [Р6] the programs pre-built into the cache file (8-byte identities after the header)
+static const char k_pw_magic[8] = {'E', 'T', 'R', 'V', 'K', 'N', 'P', 'W'};
 static uint64_t rec_sum(const wrec *r) { return vkn_fnv(r, offsetof(wrec, sum)); }
 static uint64_t rec_ident(const wrec *r) {   // portable identity: the recorded pass formats left out (made from the rule on any device)
     wrec c = *r; memset(c.pcolor, 0, sizeof c.pcolor); c.pdepth = 0; c.sum = 0;
@@ -121,6 +147,10 @@ static int g_mode, g_seed_mode, g_jobs = 2;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER, g_idle_cv = PTHREAD_COND_INITIALIZER;
 static __thread int t_warm;   // 1 on a warm-up thread: the build hook leaves its builds to the worker's counters
+static __thread int t_bg, t_async;   // [Р6] the merge worker (etr_vkn_warm_mark_bg) / the async worker: builds outside the frame, listed
+// [Р6] the stage-set class of a key's variant: 0..15 = its own stages / the writer kind (variant & 0x0f), 16.. = merged; -1 = diagnostics
+static int cls_of(uint8_t variant) { return variant & (0x10 | 0x80) ? -1 : (variant & 0x0f) | (variant & 0x40 ? 16 : 0); }
+enum { PROXY = 0x80000000u, PWCAP = 1 << 14, PWMAX = PWCAP / 2 };
 // the list (g_mu)
 static wrec *g_list; static uint8_t *g_list_seed; static int32_t *g_rnext; static uint64_t *g_rkh; static uint32_t g_nlist;
 static int32_t g_rk[KH];                               // keys hash -> first record + 1 (chain g_rnext)
@@ -129,7 +159,7 @@ static uint64_t *g_sident; static uint32_t g_nsident;  // DM_VK_NATIVE_SEED=2: t
 static uint64_t *g_skeys; static uint32_t g_nskeys;    // DM_VK_NATIVE_SEED=2: the seed's program keys hashes
 static int g_loaded;                                   // the list (and the seed) read: programs get their jobs
 // programs (g_mu)
-typedef struct preg { const void *g; etr_vkn_draw_parts parts; uint64_t kh; int32_t next; uint8_t matched; } preg;
+typedef struct preg { const void *g; etr_vkn_draw_parts parts; uint64_t kh; int32_t next; uint8_t matched; uint32_t done; } preg;   // [Р6] done: classes built
 static preg *g_p; static uint32_t g_np; static uint32_t *g_ph; static int32_t g_pk[KH];
 // queues (g_mu)
 static wrec g_notes[NOTE_Q]; static uint32_t g_notes_p[NOTE_Q], g_nnotes;   // the in-frame builds' records + the program that built each
@@ -138,7 +168,8 @@ static wrec g_notes[NOTE_Q]; static uint32_t g_notes_p[NOTE_Q], g_nnotes;   // t
 typedef struct { uint32_t p, r; } job;
 typedef struct { job j; uint64_t t; uint32_t next; } jnode;
 enum { JB = 32, JOB_OLD_NS = 2000000000u };
-static jnode *g_jn; static uint32_t g_jfree, g_jhd[JB], g_jtl[JB], g_njobs, g_busy; static job g_defer[DEFER]; static uint32_t g_ndefer;
+// [Р6] program pre-builds (r = PROXY | class) have buckets of their own after the records' (taken only when no record job waits)
+static jnode *g_jn; static uint32_t g_jfree, g_jhd[2 * JB], g_jtl[2 * JB], g_njobs, g_busy; static job g_defer[DEFER]; static uint32_t g_ndefer;
 static _Atomic uint64_t g_prog_ns;   // the last program ready (load = one within 3 s)
 static pthread_mutex_t g_one_mu = PTHREAD_MUTEX_INITIALIZER;   // outside the load: one warm-up build at a time
 static _Atomic uint32_t a_winfl; static _Atomic uint64_t a_yield, a_yield_ns, a_old; static _Atomic int a_kick;
@@ -150,6 +181,15 @@ static etr_vkn_warm_stats g_st;   // the g_mu part
 static _Atomic uint64_t a_fb, a_fns, a_fmax, a_ffast, a_ffail, a_wb, a_wns, a_wfail, a_whad, a_cs, a_nl[ETR_WARM_NL_N], a_sh, a_sd, a_su;
 static _Atomic uint64_t a_cache_loaded, a_cache_saved, a_saves, a_save_fail, a_list_bytes; static _Atomic int a_cache_state;
 static int g_reds;
+// [Р6 2.12] the program pre-build, the fallback, the census of where the builds ran
+static int g_progs_on = 1, g_async = 1; static uint32_t g_wkinds;   // DM_VK_NATIVE_WARM_PROGS, DM_VK_NATIVE_ASYNC_PIPE; writer classes the list has
+static uint64_t *g_pw_skip; static uint32_t g_npw_skip;              // (g_mu) etr-vkn-prog-warm.bin of this device + driver: pre-built in an earlier launch
+static uint64_t *g_pw_done; static uint32_t g_npw_done;              // (g_mu) the file's content now: the loaded ones + this run's
+static _Atomic uint64_t a_px_q, a_px_b, a_px_ns, a_px_max, a_px_fail, a_px_had, a_px_file, a_px_notpl, a_px_fmt, a_px_writer, a_pw_saved;
+static _Atomic uint64_t a_dr_cold, a_dr_cold_ns, a_dr_cold_max, a_dr_warm, a_dr_warm_ns, a_dr_warm_max, a_dr_unk, a_dr_unk_ns, a_bg_b, a_bg_ns, a_logged;
+enum { AR_OPAQUE, AR_STENCIL, AR_NOCOLOR, AR_SMALL, AR_OTHER, AR_FULL, AR_N };
+static _Atomic uint64_t a_as_q, a_as_skip, a_as_would, a_as_b, a_as_ns, a_as_max, a_as_fail, a_as_no[AR_N];
+static uint64_t pw_ident(uint64_t kh, uint32_t c) { const uint64_t b[2] = {kh, c}; return vkn_fnv(b, sizeof b) | 1; }
 
 static int env_int(const char *n, int d) { const char *e = getenv(n); return e && *e ? (int)strtol(e, NULL, 0) : d; }
 static uint32_t ph_of(const void *g) { return (uint32_t)(((uint64_t)(uintptr_t)g >> 4) * 0x9e3779b97f4a7c15ull >> (64 - 15)); }
@@ -175,7 +215,7 @@ static void job_put(uint32_t p, uint32_t r) {   // under g_mu
     if (!g_jfree) { g_st.jobs_lost++; return; }
     const uint32_t n = g_jfree - 1; g_jfree = g_jn[n].next;
     g_jn[n].j = (job){p, r}; g_jn[n].t = vkn_now_ns(); g_jn[n].next = 0;
-    const uint32_t b = bucket_of(g_p[p].parts.spv_words);
+    const uint32_t b = bucket_of(g_p[p].parts.spv_words) + (r & PROXY ? JB : 0);
     if (g_jtl[b]) g_jn[g_jtl[b] - 1].next = n + 1; else g_jhd[b] = n + 1;
     g_jtl[b] = n + 1; g_njobs++;
 }
@@ -189,6 +229,7 @@ static int take_job(job *j) {   // under g_mu
         if (now - h->t > JOB_OLD_NS && h->t < ot) { ot = h->t; old = b; }
     }
     if (old >= 0) { pick = old; atomic_fetch_add_explicit(&a_old, 1, RLX); }
+    for (int b = JB; pick < 0 && b < 2 * JB; b++) if (g_jhd[b]) pick = b;   // [Р6] the program pre-builds: after every record
     const uint32_t n = g_jhd[pick] - 1;
     g_jhd[pick] = g_jn[n].next; if (!g_jhd[pick]) g_jtl[pick] = 0;
     *j = g_jn[n].j; g_jn[n].next = g_jfree; g_jfree = n + 1; g_njobs--; g_busy++;
@@ -201,6 +242,22 @@ static void jobs_of_prog(uint32_t p) {   // under g_mu: every record of the prog
     for (int32_t r = g_rk[e->kh & (KH - 1)] - 1; r >= 0; r = g_rnext[r] - 1)
         if (g_rkh[r] == e->kh && !memcmp(g_list[r].skey, e->parts.skey, 40) && g_list[r].stages == e->parts.stages) { job_put(p, (uint32_t)r); if (!e->matched) { e->matched = 1; g_st.progs_matched++; } }
 }
+// [Р6] under g_mu, the list loaded: a pre-build of every class of the program the list has no record of (its own stages; the writer
+// kinds the list knows when it has no fragment stage), unless etr-vkn-prog-warm.bin says an earlier launch built it into the loaded cache
+static void proxies_of_prog(uint32_t p) {
+    if (!g_replay || !g_progs_on) return;
+    const preg *e = &g_p[p];
+    uint32_t have = 0;
+    for (int32_t r = g_rk[e->kh & (KH - 1)] - 1; r >= 0; r = g_rnext[r] - 1)
+        if (g_rkh[r] == e->kh && !memcmp(g_list[r].skey, e->parts.skey, 40) && g_list[r].stages == e->parts.stages) { const int c = cls_of(g_list[r].variant); if (c >= 0) have |= 1u << c; }
+    uint32_t want = 1u | (e->parts.mod[4] ? 0u : g_wkinds);
+    want &= ~have & ~e->done;
+    for (uint32_t c = 0; c < 16; c++) {
+        if (!(want >> c & 1)) continue;
+        if (set_has(g_pw_skip, PWCAP, pw_ident(e->kh, c))) { atomic_fetch_add_explicit(&a_px_file, 1, RLX); continue; }
+        job_put(p, PROXY | c); atomic_fetch_add_explicit(&a_px_q, 1, RLX);
+    }
+}
 static int list_add(const wrec *r, int seed, uint32_t skip_prog) {   // under g_mu: 1 = new entry (+ jobs for the ready programs of its keys)
     const uint64_t id = rec_ident(r);
     if (set_has(g_ident, DEDUP, id)) return 0;
@@ -211,6 +268,7 @@ static int list_add(const wrec *r, int seed, uint32_t skip_prog) {   // under g_
     const uint64_t kh = keys_hash(r->skey, r->stages); g_rkh[i] = kh;
     g_rnext[i] = g_rk[kh & (KH - 1)]; g_rk[kh & (KH - 1)] = (int32_t)i + 1;
     g_st.listed = g_nlist;
+    { const int c = cls_of(r->variant); if (c > 0 && c < 16) g_wkinds |= 1u << c; }   // [Р6] the writer kinds draws take
     if (g_loaded && g_replay)
         for (int32_t p = g_pk[kh & (KH - 1)] - 1; p >= 0; p = g_p[p].next - 1)
             if ((uint32_t)p != skip_prog && g_p[p].kh == kh && !memcmp(g_p[p].parts.skey, r->skey, 40)) { job_put((uint32_t)p, i); if (!g_p[p].matched) { g_p[p].matched = 1; g_st.progs_matched++; } }
@@ -238,12 +296,38 @@ static int pass_matches(const wrec *r, const vkn_rp_info *p) {
 }
 
 // ---------------------------------------------------------------- the build hook (any thread that built a pipeline)
+static void umax(_Atomic uint64_t *m, uint64_t v) { for (uint64_t o = atomic_load(m); v > o && !atomic_compare_exchange_weak(m, &o, v);) {} }
 static void hook(const vkn_pso_key *k, const vkn_pso_src *src, VkPipeline p, uint64_t ns) {
-    if (t_warm) return;   // (the worker counts its own builds)
-    atomic_fetch_add_explicit(&a_fb, 1, RLX); atomic_fetch_add_explicit(&a_fns, ns, RLX);
-    for (uint64_t m = atomic_load(&a_fmax); ns > m && !atomic_compare_exchange_weak(&a_fmax, &m, ns);) {}
-    if (ns <= FAST_NS) atomic_fetch_add_explicit(&a_ffast, 1, RLX);
-    if (!p) { atomic_fetch_add_explicit(&a_ffail, 1, RLX); return; }
+    // [Р6] the program's class is built now (any thread); "before" = it was built earlier in this run (the replay, a pre-build, a draw)
+    const int cls = cls_of(k->variant); int before = -1, matched = 0; uint64_t vsk = 0, fsk = 0;
+    if (cls >= 0 && p) {
+        pthread_mutex_lock(&g_mu);
+        const int q = preg_find((const void *)(uintptr_t)k->prog);
+        if (q >= 0) { before = (int)(g_p[q].done >> cls & 1); matched = g_p[q].matched; g_p[q].done |= 1u << cls; vsk = g_p[q].parts.skey[0]; fsk = g_p[q].parts.skey[4]; }
+        pthread_mutex_unlock(&g_mu);
+    }
+    if (t_warm && !t_async) return;   // (the worker counts its own builds)
+    if (t_async) { atomic_fetch_add_explicit(&a_as_b, 1, RLX); atomic_fetch_add_explicit(&a_as_ns, ns, RLX); umax(&a_as_max, ns); if (!p) atomic_fetch_add_explicit(&a_as_fail, 1, RLX); }
+    else if (t_bg) { atomic_fetch_add_explicit(&a_bg_b, 1, RLX); atomic_fetch_add_explicit(&a_bg_ns, ns, RLX); }
+    else {   // [Р6] a build the draw waited for: by whether its stages were built before
+        if (before < 0) { atomic_fetch_add_explicit(&a_dr_unk, 1, RLX); atomic_fetch_add_explicit(&a_dr_unk_ns, ns, RLX); }
+        else if (before) { atomic_fetch_add_explicit(&a_dr_warm, 1, RLX); atomic_fetch_add_explicit(&a_dr_warm_ns, ns, RLX); umax(&a_dr_warm_max, ns); }
+        else { atomic_fetch_add_explicit(&a_dr_cold, 1, RLX); atomic_fetch_add_explicit(&a_dr_cold_ns, ns, RLX); umax(&a_dr_cold_max, ns); }
+        const uint64_t nl = atomic_fetch_add_explicit(&a_logged, 1, RLX);   // (the first 40 builds, and slow ones up to the 200th)
+        if (nl < 40 || (ns > 20000000ull && nl < 200)) {
+            vkn_pso_nvn n; vkn_pso_decode(k->word, &n);
+            LOG("[vkn] warm (Р6): a build in a frame %.1f ms: program vs %016llx fs %016llx class %d (its stages built before in this run: %s; listed records: %s), blend %d, "
+                "depth write %d, stencil %d, colour targets %u, prim %u%s", ns / 1e6, (unsigned long long)vsk, (unsigned long long)fsk, cls, before < 0 ? "unknown program" : before ? "yes" : "NO",
+                matched ? "yes" : "no", n.blend_en, n.depth_test && n.depth_write, n.stencil_test, k->nrt, k->prim, p ? "" : " - FAILED");
+        }
+    }
+    if (!t_async) {   // ([Р6] the async worker's builds are no frame's: counted above only)
+        atomic_fetch_add_explicit(&a_fb, 1, RLX); atomic_fetch_add_explicit(&a_fns, ns, RLX);
+        for (uint64_t m = atomic_load(&a_fmax); ns > m && !atomic_compare_exchange_weak(&a_fmax, &m, ns);) {}
+        if (ns <= FAST_NS) atomic_fetch_add_explicit(&a_ffast, 1, RLX);
+        if (!p) atomic_fetch_add_explicit(&a_ffail, 1, RLX);
+    }
+    if (!p) return;
     // [3.15 26.11] a DM_VK_NATIVE_TRICULL=2 frame that took the geometry stage back (variant bit ETR_TC_VARIANT_GS): a diagnostic pipeline,
     // not listed (its program's parts have no geometry module: the warm-up builds what =1 draws - parts.mod as the draw's g->mod)
     if (k->ceil) return;   // [5.1 29.11] a DM_VK_NATIVE_CEIL pipeline (diagnostics): never listed for the next launch
@@ -288,7 +372,7 @@ void etr_vkn_warm_prog_ready(const void *gp) {
         e->next = g_pk[e->kh & (KH - 1)]; g_pk[e->kh & (KH - 1)] = (int32_t)i + 1;
         for (uint32_t h = ph_of(gp);; h = (h + 1) & (PH - 1)) if (!g_ph[h]) { g_ph[h] = i + 1; break; }
         g_st.progs = g_np;
-        if (g_loaded) jobs_of_prog(i);
+        if (g_loaded) { jobs_of_prog(i); proxies_of_prog(i); }
         pthread_cond_broadcast(&g_cv);
     }
     pthread_mutex_unlock(&g_mu);
@@ -355,6 +439,7 @@ static size_t cache_loader(void **data) {
     return n;
 }
 static uint64_t compiles(void) { vkn_pso_stats s; vkn_pso_stats_get(&s); return s.builds + atomic_load(&a_cs); }
+static void pw_save(uint32_t upto);   // [Р6] (below the list's loader)
 static uint64_t g_saved_at = ~0ull, g_last_save_ns, g_change_ns, g_seen;
 static void cache_save(int force) {   // the main worker (or the test door): under g_save_mu
     pthread_mutex_lock(&g_save_mu);
@@ -364,6 +449,7 @@ static void cache_save(int force) {   // the main worker (or the test door): und
     const vkn_dev *d = vkn_device(); const VkPipelineCache pc = d ? vkn_pso_cache() : VK_NULL_HANDLE;
     if (!due || !g_files || !pc) { pthread_mutex_unlock(&g_save_mu); return; }
     g_saved_at = c; g_last_save_ns = now;
+    pthread_mutex_lock(&g_mu); const uint32_t pw_upto = g_npw_done; pthread_mutex_unlock(&g_mu);   // [Р6] (built before the data is taken: in it)
     size_t n = 0; uint8_t *data = NULL; int ok = 0;
     if (vkGetPipelineCacheData(d->dev, pc, &n, NULL) == VK_SUCCESS && n && (data = (uint8_t *)malloc(n))) {
         if (vkGetPipelineCacheData(d->dev, pc, &n, data) == VK_SUCCESS) {   // (VK_INCOMPLETE: it grew meanwhile - the next time)
@@ -372,7 +458,7 @@ static void cache_save(int force) {   // the main worker (or the test door): und
         }
     }
     free(data);
-    if (ok) { atomic_fetch_add(&a_saves, 1); atomic_store(&a_cache_saved, n); }
+    if (ok) { atomic_fetch_add(&a_saves, 1); atomic_store(&a_cache_saved, n); pw_save(pw_upto); }
     else { atomic_fetch_add(&a_save_fail, 1); if (g_reds++ < 4) vkn_logf(RED "warm (3.3): the pipeline cache could not be written to %s (%zu bytes)", g_dir, n); }
     pthread_mutex_unlock(&g_save_mu);
 }
@@ -386,7 +472,36 @@ static uint32_t recs_of(const uint8_t *b, size_t n, wrec *out, uint32_t cap, uin
     }
     return k;
 }
+static void pw_load(void) {   // [Р6] etr-vkn-prog-warm.bin: only with the cache file loaded and the same device + driver + cache UUID
+    if (!g_files || !g_progs_on || !g_pw_skip || atomic_load(&a_cache_state) != 1) return;
+    char p[DIRB + 80]; path_of(p, sizeof p, g_dir, PW_FILE);
+    size_t n = 0; uint8_t *b = read_all(p, &n, sizeof(whdr) + 8u * PWMAX);
+    whdr h, want; hdr_fill(&want, k_pw_magic); want.rec_size = 8;
+    if (b && n >= sizeof h) {
+        memcpy(&h, b, sizeof h);
+        if (!memcmp(h.magic, k_pw_magic, 8) && h.version == LIST_VERSION && h.rec_size == 8 && h.vendor == want.vendor && h.device == want.device &&
+            h.driver == want.driver && !memcmp(h.uuid, want.uuid, 16)) {
+            pthread_mutex_lock(&g_mu);
+            for (size_t o = sizeof h; o + 8 <= n && g_npw_done < PWMAX; o += 8) {
+                uint64_t v; memcpy(&v, b + o, 8);
+                if (v && set_add(g_pw_skip, &g_npw_skip, PWCAP, v)) g_pw_done[g_npw_done++] = v;
+            }
+            pthread_mutex_unlock(&g_mu);
+        }
+    }
+    free(b);
+}
+static void pw_save(uint32_t upto) {   // [Р6] the main worker, after a cache save that holds the first `upto` pre-builds
+    if (!g_files || !g_progs_on || !g_pw_done || !upto || upto == (uint32_t)atomic_load(&a_pw_saved)) return;
+    uint64_t *c = (uint64_t *)malloc(8u * upto); if (!c) return;
+    pthread_mutex_lock(&g_mu); memcpy(c, g_pw_done, 8u * upto); pthread_mutex_unlock(&g_mu);
+    whdr h; hdr_fill(&h, k_pw_magic); h.rec_size = 8; h.nrec = upto;
+    char p[DIRB + 80]; path_of(p, sizeof p, g_dir, PW_FILE);
+    if (!write_atomic(p, &h, sizeof h, c, 8u * upto)) atomic_store(&a_pw_saved, upto);
+    free(c);
+}
 static void lists_load(void) {
+    pw_load();
     wrec *tmp = (wrec *)malloc(sizeof(wrec) * WMAX); uint32_t bad = 0, own = 0, foreign = 0, seed = 0, seed_known = 0; int rewrite = 0, torn = 0;
     whdr want; hdr_fill(&want, k_list_magic);
     if (g_files && tmp) {
@@ -436,6 +551,7 @@ static void lists_load(void) {
     pthread_mutex_lock(&g_mu);
     g_loaded = 1;
     for (uint32_t i = 0; i < g_np; i++) jobs_of_prog(i);   // the programs that were ready before the list was read
+    for (uint32_t i = 0; i < g_np; i++) proxies_of_prog(i);   // [Р6] (after every record: their buckets come later anyway)
     pthread_cond_broadcast(&g_cv); pthread_cond_broadcast(&g_idle_cv);
     pthread_mutex_unlock(&g_mu);
     vkn_logf("warm (3.3): pipeline list %s/%s: %u records of this device, %u of another device (as a seed), %u bad%s",
@@ -464,7 +580,72 @@ static int writer_parts(const etr_vkn_draw_parts *pp, const void *gp, uint8_t va
     *pl = etr_vkn_draw_writer_layout(gp, dsl);
     return *pl ? 0 : 1;
 }
+// [Р6] the record a program pre-build borrows its state from (under g_mu): the same stage bits (and the same geometry bundle: its input
+// primitive), no pass id, not merged; best: the same class (4), the same fragment bundle (2), the same vertex bundle (1). 0 = found.
+static int px_template(const preg *e, uint32_t c, wrec *out) {
+    int best = -1, bs = -1;
+    for (uint32_t i = 0; i < g_nlist; i++) {
+        const wrec *r = &g_list[i];
+        if (r->stages != e->parts.stages || r->pass || ((e->parts.stages & 8) && r->skey[3] != e->parts.skey[3])) continue;
+        const int rc = cls_of(r->variant);
+        if (rc < 0 || rc >= 16) continue;
+        const int sc = ((uint32_t)rc == c ? 4 : 0) + (r->skey[4] && r->skey[4] == e->parts.skey[4] ? 2 : 0) + (r->skey[0] == e->parts.skey[0] ? 1 : 0);
+        if (sc > bs) { bs = sc; best = (int)i; if (sc == 7) break; }
+    }
+    if (best < 0) return -1;
+    *out = g_list[best];
+    return 0;
+}
+static int load_now(void) { return vkn_now_ns() - atomic_load(&g_prog_ns) < 3000000000ull; }
+static void run_proxy(job j) {   // [Р6] a warm-up thread, no lock held: one pipeline of the program's class, destroyed; the cache keeps the stages
+    const uint32_t c = j.r & 0x1f;
+    pthread_mutex_lock(&g_mu);
+    const preg e = g_p[j.p]; wrec t; const int notpl = px_template(&e, c, &t);
+    pthread_mutex_unlock(&g_mu);
+    int defer = 0, ok = 0; uint64_t ns = 0;
+    if (e.done >> c & 1) { atomic_fetch_add_explicit(&a_px_had, 1, RLX); goto out; }
+    if (notpl) { atomic_fetch_add_explicit(&a_px_notpl, 1, RLX); goto out; }
+    vkn_rp_info pi; VkRenderPass rp;
+    if (pass_by_rule(&t, &pi) || !(rp = vkn_rp_compatible(&pi))) { atomic_fetch_add_explicit(&a_px_fmt, 1, RLX); goto out; }
+    vkn_pso_key k; memset(&k, 0, sizeof k);
+    vkn_pso_src src; memset(&src, 0, sizeof src);
+    k.word = t.word; k.prog = (uint64_t)(uintptr_t)e.g; memcpy(k.fmt, t.fmt, sizeof k.fmt); k.depth_fmt = t.depth_fmt; k.nrt = t.nrt; k.prim = t.prim;
+    k.restart = t.restart; k.variant = (uint8_t)c;
+    k.vtx = t.has_vtx && t.skey[0] == e.parts.skey[0] ? vkn_pso_vtx_id(&t.vtx) : 0;   // (another vertex bundle: every input from the constant binding)
+    memcpy(src.mod, e.parts.mod, sizeof src.mod); src.layout = e.parts.layout; src.pass = rp; src.vs_inputs = e.parts.vs_inputs;
+    if (c) {
+        const int w = writer_parts(&e.parts, e.g, (uint8_t)c, &src.mod[4], &src.layout);
+        if (w > 0) { defer = 1; goto out; }
+        if (w < 0) { atomic_fetch_add_explicit(&a_px_writer, 1, RLX); goto out; }
+    }
+    {
+        const int load = load_now();   // (outside the load: one at a time, after the frame's builds - as run_job)
+        if (!load) {
+            pthread_mutex_lock(&g_one_mu);
+            const uint64_t y0 = vkn_now_ns(); int yielded = 0;
+            while (vkn_pso_inflight(NULL) > atomic_load(&a_winfl) && vkn_now_ns() - y0 < 250000000ull) { struct timespec ts = {0, 1000000}; nanosleep(&ts, NULL); yielded = 1; }
+            if (yielded) { atomic_fetch_add_explicit(&a_yield, 1, RLX); atomic_fetch_add_explicit(&a_yield_ns, vkn_now_ns() - y0, RLX); }
+        }
+        atomic_fetch_add(&a_winfl, 1);
+        ok = !vkn_pso_build_once(&k, &src, &ns);
+        atomic_fetch_sub(&a_winfl, 1);
+        if (!load) pthread_mutex_unlock(&g_one_mu);
+    }
+    if (ok) { atomic_fetch_add_explicit(&a_px_b, 1, RLX); atomic_fetch_add_explicit(&a_px_ns, ns, RLX); umax(&a_px_max, ns); }
+    else atomic_fetch_add_explicit(&a_px_fail, 1, RLX);
+out:
+    pthread_mutex_lock(&g_mu);
+    if (defer) { if (g_ndefer < DEFER) g_defer[g_ndefer++] = j; else atomic_fetch_add_explicit(&a_px_writer, 1, RLX); }
+    if (ok) {
+        g_p[j.p].done |= 1u << c;
+        const uint64_t id = pw_ident(e.kh, c);
+        if (g_npw_done < PWMAX && set_add(g_pw_skip, &g_npw_skip, PWCAP, id)) g_pw_done[g_npw_done++] = id;
+    }
+    g_st.deferred = g_ndefer;
+    pthread_mutex_unlock(&g_mu);
+}
 static void run_job(job j) {   // a warm-up thread, no lock held
+    if (j.r & PROXY) { run_proxy(j); return; }   // [Р6]
     pthread_mutex_lock(&g_mu);
     const wrec r = g_list[j.r]; const int seed = g_list_seed[j.r]; const preg e = g_p[j.p];
     pthread_mutex_unlock(&g_mu);
@@ -581,6 +762,58 @@ static void *main_worker(void *arg) {
     return NULL;
 }
 
+// ---------------------------------------------------------------- [Р6] the fallback: a cold key built off the frame, its draw left out meanwhile
+typedef struct { vkn_pso_key k; vkn_pso_src s; } areq;
+enum { AQ = 256, ASET = 1 << 13 };
+static areq g_aq[AQ]; static uint32_t g_aqh, g_aqt, g_abusy; static uint64_t *g_aset; static uint32_t g_naset;   // (g_mu)
+static int g_athr;   // the worker started (set at install before g_inst)
+static pthread_cond_t g_acv = PTHREAD_COND_INITIALIZER;
+static void *async_worker(void *u) {
+    (void)u; t_warm = 1; t_async = 1;   // (normal priority: a draw is missing until it is done)
+    for (;;) {
+        pthread_mutex_lock(&g_mu);
+        while (g_aqh == g_aqt) pthread_cond_wait(&g_acv, &g_mu);
+        const areq q = g_aq[g_aqh % AQ]; g_aqh++; g_abusy++;
+        pthread_mutex_unlock(&g_mu);
+        int built = 0; uint64_t ns = 0;
+        (void)vkn_pso_get(&q.k, &q.s, &built, &ns);   // (the hook counts it, marks the class built and lists it)
+        pthread_mutex_lock(&g_mu); g_abusy--; pthread_cond_broadcast(&g_idle_cv); pthread_mutex_unlock(&g_mu);
+    }
+    return NULL;
+}
+// The draw path (hle_etr_vkn_state.c), a miss about to be built in the frame: 1 = leave the draw out (the key is built by the async worker,
+// queued now or before), 0 = build it in the frame. w / h: the open pass's size (0 = unknown). dry: the sort's look-up (it builds too; a draw
+// left out is counted by the call that records it, dry = 0).
+int etr_vkn_warm_async(const vkn_pso_key *k, const vkn_pso_src *src, uint32_t w, uint32_t h, int dry) {
+    if (!atomic_load(&g_inst) || !g_mode || !g_async || !g_athr || !k || !src || !g_aset) return 0;
+    const int c = cls_of(k->variant);
+    if (c < 0 || c >= 16 || k->ceil) return 0;   // (diagnostics; merged keys are the merge worker's)
+    const uint64_t kh = vkn_pso_key_hash(k);
+    pthread_mutex_lock(&g_mu);
+    if (set_has(g_aset, ASET, kh)) { pthread_mutex_unlock(&g_mu); if (!dry) atomic_fetch_add_explicit(&a_as_skip, 1, RLX); return 1; }
+    const int q = preg_find((const void *)(uintptr_t)k->prog);
+    if (q < 0 || (g_p[q].done >> c & 1)) { pthread_mutex_unlock(&g_mu); return 0; }   // (its stages were built: a fast build)
+    int why = -1;
+    if (!c) {   // its own stages: only a blended draw without depth write / stencil into colour targets > 64x64
+        vkn_pso_nvn n; vkn_pso_decode(k->word, &n);
+        if (!n.blend_en || (n.depth_test && n.depth_write)) why = AR_OPAQUE;
+        else if (n.stencil_test) why = AR_STENCIL;
+        else if (!k->nrt) why = AR_NOCOLOR;
+        else if (w <= 64 || h <= 64) why = AR_SMALL;
+    }   // (a writer kind: the draw path draws with the program's own pipeline meanwhile - exact)
+    if (why < 0 && g_async == 2) { pthread_mutex_unlock(&g_mu); atomic_fetch_add_explicit(&a_as_would, 1, RLX); return 0; }   // (the build follows: dry or not)
+    if (why < 0 && (g_aqt - g_aqh >= AQ || g_naset >= ASET * 3 / 4)) why = AR_FULL;
+    if (why >= 0) { pthread_mutex_unlock(&g_mu); atomic_fetch_add_explicit(&a_as_no[why], 1, RLX); return 0; }
+    set_add(g_aset, &g_naset, ASET, kh);
+    g_aq[g_aqt % AQ] = (areq){*k, *src}; g_aqt++;
+    pthread_cond_signal(&g_acv);
+    pthread_mutex_unlock(&g_mu);
+    atomic_fetch_add_explicit(&a_as_q, 1, RLX);
+    if (!dry) atomic_fetch_add_explicit(&a_as_skip, 1, RLX);
+    return 1;
+}
+void etr_vkn_warm_mark_bg(void) { t_bg = 1; }   // [Р6] the merge worker: its builds are no frame's
+
 // ---------------------------------------------------------------- install, census, doors
 VkPipelineCache etr_vkn_warm_cache(void) {
     if (!atomic_load(&g_inst) || !g_mode) return VK_NULL_HANDLE;
@@ -593,6 +826,8 @@ void etr_vkn_warm_install(void) {
     g_seed_mode = env_int("DM_VK_NATIVE_SEED", 1); if (g_seed_mode < 0 || g_seed_mode > 2) g_seed_mode = 1;
     g_jobs = etr_vkn_pol_int(VKN_RB_WARM_JOBS, "DM_VK_NATIVE_WARM_JOBS", 2);   /* [4.1] */ if (g_jobs < 0) g_jobs = 0; if (g_jobs > JOBS_MAX) g_jobs = JOBS_MAX;
     g_replay = g_mode == 1 && g_jobs > 0;   // (JOBS=0: the safe-mode step after a device lost at load - cache + list, no pre-builds)
+    g_progs_on = env_int("DM_VK_NATIVE_WARM_PROGS", 1) != 0;   // [Р6] the program pre-build (with the replay only)
+    g_async = env_int("DM_VK_NATIVE_ASYNC_PIPE", 1); if (g_async < 0 || g_async > 2) g_async = 1;   // [Р6] the fallback: 1 on, 2 census only, 0 off
     if (!g_mode) {
         atomic_store(&g_inst, 1);
         LOG("[vkn] warm (3.3): DM_VK_NATIVE_WARM=0: off - an empty driver cache, no files, every pipeline built at its first draw (the 3.2 behaviour)");
@@ -602,17 +837,25 @@ void etr_vkn_warm_install(void) {
     g_ident = (uint64_t *)calloc(DEDUP, 8); g_p = (preg *)calloc(PMAX, sizeof *g_p); g_ph = (uint32_t *)calloc(PH, 4); g_jn = (jnode *)calloc(JOB_Q, sizeof *g_jn);
     if (g_jn) { for (uint32_t i = 0; i + 1 < JOB_Q; i++) g_jn[i].next = i + 2; g_jfree = 1; }
     if (g_seed_mode == 2) { g_sident = (uint64_t *)calloc(DEDUP, 8); g_skeys = (uint64_t *)calloc(DEDUP, 8); }
+    g_pw_skip = (uint64_t *)calloc(PWCAP, 8); g_pw_done = (uint64_t *)calloc(PWMAX, 8); g_aset = (uint64_t *)calloc(ASET, 8);   // [Р6]
+    if (!g_pw_skip || !g_pw_done) g_progs_on = 0;
+    if (!g_aset) g_async = 0;
     if (!g_list || !g_list_seed || !g_rnext || !g_rkh || !g_ident || !g_p || !g_ph || !g_jn) { LOG(RED "[vkn] warm (3.3): no memory: off"); g_mode = 0; atomic_store(&g_inst, 1); return; }
     dirs_init();
     vkn_pso_set_cache_loader(cache_loader);
     vkn_pso_set_build_hook(hook);
-    atomic_store(&g_inst, 1);
     pthread_t t; int bad = 0;
+    if (g_async == 1) { if (pthread_create(&t, NULL, async_worker, NULL)) bad = 1; else { pthread_detach(t); g_athr = 1; } }   // [Р6]
+    atomic_store(&g_inst, 1);
     if (pthread_create(&t, NULL, main_worker, NULL)) bad = 1; else pthread_detach(t);
     for (int i = 1; i < g_jobs && g_replay; i++) { if (pthread_create(&t, NULL, helper, NULL)) bad = 1; else pthread_detach(t); }
     LOG("%s[vkn] warm (3.3): DM_VK_NATIVE_WARM=%d (%s), DM_VK_NATIVE_SEED=%d, DM_VK_NATIVE_WARM_JOBS=%d; files in %s (%s, %s, seed %s)%s",
         bad ? RED : "", g_mode, g_replay ? "driver cache file + list by content + pre-builds" : "driver cache file + list, no pre-builds", g_seed_mode, g_jobs,
         g_dir[0] ? g_dir : "(no directory)", CACHE_FILE, LIST_FILE, SEED_FILE, bad ? ": a worker thread could not start" : !g_files ? ": the directory is absent - nothing kept" : "");
+    LOG("[vkn] warm (Р6): DM_VK_NATIVE_WARM_PROGS=%d (%s), DM_VK_NATIVE_ASYNC_PIPE=%d (%s)", g_progs_on, g_progs_on && g_replay ?
+        "every program's stage sets without a listed record pre-built once into the driver cache, " PW_FILE " remembers them" : "off",
+        g_async, g_async == 1 ? "a cold key of a writer variant / a blended draw without depth write or stencil is built off the frame, the draw left out meanwhile" :
+        g_async == 2 ? "census only: such draws counted, still built in the frame" : "off");
 }
 void etr_vkn_warm_stats_get(etr_vkn_warm_stats *s) {
     pthread_mutex_lock(&g_mu); *s = g_st; s->deferred = g_ndefer; pthread_mutex_unlock(&g_mu);
@@ -624,6 +867,15 @@ void etr_vkn_warm_stats_get(etr_vkn_warm_stats *s) {
     s->cache_loaded = atomic_load(&a_cache_loaded); s->cache_saved = atomic_load(&a_cache_saved); s->saves = atomic_load(&a_saves); s->save_fail = atomic_load(&a_save_fail);
     s->cache_state = atomic_load(&a_cache_state); s->files = g_files; s->list_bytes = atomic_load(&a_list_bytes);
     (void)vkn_pso_inflight(&s->inflight_peak); s->yields = atomic_load(&a_yield); s->yield_ns = atomic_load(&a_yield_ns); s->jobs_old = atomic_load(&a_old);
+    s->px_queued = atomic_load(&a_px_q); s->px_built = atomic_load(&a_px_b); s->px_ns = atomic_load(&a_px_ns); s->px_max = atomic_load(&a_px_max);   // [Р6]
+    s->px_fail = atomic_load(&a_px_fail); s->px_had = atomic_load(&a_px_had); s->px_file = atomic_load(&a_px_file); s->px_notpl = atomic_load(&a_px_notpl);
+    s->px_fmt = atomic_load(&a_px_fmt); s->px_writer = atomic_load(&a_px_writer); s->pw_saved = atomic_load(&a_pw_saved);
+    s->dr_cold = atomic_load(&a_dr_cold); s->dr_cold_ns = atomic_load(&a_dr_cold_ns); s->dr_cold_max = atomic_load(&a_dr_cold_max);
+    s->dr_warm = atomic_load(&a_dr_warm); s->dr_warm_ns = atomic_load(&a_dr_warm_ns); s->dr_warm_max = atomic_load(&a_dr_warm_max);
+    s->dr_unk = atomic_load(&a_dr_unk); s->dr_unk_ns = atomic_load(&a_dr_unk_ns); s->bg_builds = atomic_load(&a_bg_b); s->bg_ns = atomic_load(&a_bg_ns);
+    s->as_queued = atomic_load(&a_as_q); s->as_skipped = atomic_load(&a_as_skip); s->as_would = atomic_load(&a_as_would); s->as_built = atomic_load(&a_as_b);
+    s->as_ns = atomic_load(&a_as_ns); s->as_max = atomic_load(&a_as_max); s->as_fail = atomic_load(&a_as_fail);
+    for (int i = 0; i < AR_N && i < 6; i++) s->as_no[i] = atomic_load(&a_as_no[i]);
 }
 void etr_vkn_warm_census(void) {
     if (!atomic_load(&g_inst) || !g_mode) return;
@@ -651,13 +903,28 @@ void etr_vkn_warm_census(void) {
         o ? nl : "none", k_cs[s.cache_state >= 0 && s.cache_state < 4 ? s.cache_state : 0], s.cache_loaded / 1024.0, s.cache_saved / 1024.0, (unsigned long long)s.saves,
         (unsigned long long)s.save_fail, s.list_bytes / 1024.0, s.jobs_lost ? "; JOBS LOST" : "", seed);
     last_fb = s.frame_builds; last_wb = s.warm_builds;
+    // [Р6] where the slow builds are: the draws' builds by "its stages built before", the program pre-build, the fallback
+    if (g_progs_on || g_async || s.frame_builds)
+        LOG("[vkn] warm (Р6): builds a draw waited for: cold (stages never built in this run) %llu, %.1f ms, max %.1f ms; warm %llu, %.1f ms, max %.1f ms; "
+            "unknown program %llu, %.1f ms; merge worker %llu, %.1f ms. Program pre-build (DM_VK_NATIVE_WARM_PROGS=%d): queued %llu, built %llu, %.1f ms, max %.1f ms, "
+            "failed %llu, built already %llu, skipped by %s %llu, no template %llu, formats / pass %llu, writer %llu; file entries %llu. Fallback (DM_VK_NATIVE_ASYNC_PIPE=%d): "
+            "keys queued %llu, draws left out %llu (=2: would be %llu), built %llu, %.1f ms, max %.1f ms, failed %llu; cold kept in the frame: opaque / depth write %llu, stencil %llu, "
+            "no colour %llu, target <= 64 or unknown %llu, queue full %llu",
+            (unsigned long long)s.dr_cold, s.dr_cold_ns / 1e6, s.dr_cold_max / 1e6, (unsigned long long)s.dr_warm, s.dr_warm_ns / 1e6, s.dr_warm_max / 1e6,
+            (unsigned long long)s.dr_unk, s.dr_unk_ns / 1e6, (unsigned long long)s.bg_builds, s.bg_ns / 1e6, g_progs_on, (unsigned long long)s.px_queued,
+            (unsigned long long)s.px_built, s.px_ns / 1e6, s.px_max / 1e6, (unsigned long long)s.px_fail, (unsigned long long)s.px_had, PW_FILE,
+            (unsigned long long)s.px_file, (unsigned long long)s.px_notpl, (unsigned long long)s.px_fmt, (unsigned long long)s.px_writer, (unsigned long long)s.pw_saved,
+            g_async, (unsigned long long)s.as_queued, (unsigned long long)s.as_skipped,
+            (unsigned long long)s.as_would, (unsigned long long)s.as_built, s.as_ns / 1e6, s.as_max / 1e6, (unsigned long long)s.as_fail,
+            (unsigned long long)s.as_no[AR_OPAQUE], (unsigned long long)s.as_no[AR_STENCIL], (unsigned long long)s.as_no[AR_NOCOLOR], (unsigned long long)s.as_no[AR_SMALL],
+            (unsigned long long)s.as_no[AR_FULL]);
 }
 void etr_vkn_warm_drain(void) {
     if (!atomic_load(&g_inst) || !g_mode) return;
     const uint64_t t0 = vkn_now_ns();
     pthread_mutex_lock(&g_mu);
     for (;;) {
-        if (g_loaded && !g_nnotes && !g_njobs && !g_busy && (!g_ndefer || writer_state() <= 0)) break;   // (deferred: only once the writer exists)
+        if (g_loaded && !g_nnotes && !g_njobs && !g_busy && (!g_ndefer || writer_state() <= 0) && g_aqh == g_aqt && !g_abusy) break;   // (deferred: only once the writer exists; [Р6] the async queue)
         if (vkn_now_ns() - t0 > 10000000000ull) break;
         struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_nsec += 20000000; if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
         pthread_cond_timedwait(&g_idle_cv, &g_mu, &ts);
