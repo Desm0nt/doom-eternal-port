@@ -193,6 +193,39 @@ int vkn_rp_rodepth_acts(void);   // 1 = =1 and DEPTH_GENERAL=1
 int vkn_rp_draw_ds(vkn_rp_rec *r, int writes);
 int vkn_rp_last_end(const vkn_rp_rec *r, int *fb);
 
+// ---- [5.8 2.12] DM_VK_NATIVE_FXPASS: depth and stencil are separate image subresources (docs/NATIVE_ROADMAP_2026-11-27.md 5.8) ----
+// The transparent part of a frame broke into ~24 passes in the owner's fight (2.12, play-1202: 13 at the spot), ~10-16 ends a frame by a
+// draw sampling the depth after a depth / stencil write of its pass and ~5 by a writer after in-place depth reads (5.17): 7 MB LOAD + up to
+// 7 MB STORE of the tile model each (+133 MB a frame in the fight). The rules of 5.17 / ghost5 knew "the pass wrote its depth / stencil"
+// as one bit. Vulkan's feedback rules (VUID-vkCmdDraw-None-06538 / 06539) are per IMAGE SUBRESOURCE, and the depth and the stencil aspect
+// of a depth / stencil image are different subresources (core 1.1 even names the layout for "sample the depth, write the stencil":
+// DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL; GENERAL takes every access). So, with the draws' aspects said:
+//   - a draw sampling the DEPTH aspect of its pass's attachment after the pass wrote only its STENCIL (a stencil-marking draw) reads it in
+//     place - memory holds the depth as of the begin, nothing of the pass changed it (fx_kept_fb);
+//   - a draw writing only the STENCIL after in-place reads of the DEPTH in the subpass stays in it (fx_kept_ro).
+// A read of the stencil aspect, a depth write, a draw that did not say (any aspect) and the old calls (vkn_rp_feedback,
+// vkn_rp_draw_ds, vkn_rp_note_depth_write: both aspects) act as before.
+//   1 = on (the default: exact - every read sees what it saw before; acts with DEPTH_GENERAL=1);  2 = count only (fx_would_*: what =1 would
+//   keep);  0 = off (5.17 as it was).
+// The census (always): every pass end by why and by context (fx_why), every end by a read / a writer by category and context (fx_end);
+// draws that sample their pass's depth AND write depth / stencil (fx_rw: depth, stencil only, not known apart).
+enum { VKN_RP_FX_COL, VKN_RP_FX_Z_Z, VKN_RP_FX_Z_S, VKN_RP_FX_S, VKN_RP_FX_INPLACE, VKN_RP_FX_RO_Z, VKN_RP_FX_RO_S, VKN_RP_FX_RO_U, VKN_RP_FX_N,
+       VKN_RP_FX_CTX = 16 };
+// (categories: a colour read after a colour write; a depth read after a depth write; a depth read after only stencil writes (=1 keeps it);
+// a stencil read after a write; an in-place depth read after a draw that did not say (FBDEPTH); a writer after in-place reads: depth,
+// stencil only (=1 keeps it), not said)
+void vkn_rp_fxpass_set(int mode);
+int vkn_rp_fxpass(void);
+int vkn_rp_fxpass_acts(void);   // 1 = =1 and DEPTH_GENERAL=1
+// vkn_rp_feedback with the aspect the draw's view samples (1 depth, 2 stencil, 0 not known = both; a colour target: ignored)
+int vkn_rp_feedback_asp(vkn_rp_rec *r, const vkn_img *im, int asp);
+// vkn_rp_draw_ds with the aspects: wz the draw writes depth, ws it writes stencil
+int vkn_rp_draw_dsa(vkn_rp_rec *r, int wz, int ws);
+// vkn_rp_note_depth_write by aspect (after the draw)
+void vkn_rp_note_ds_write(vkn_rp_rec *r, int wz, int ws);
+// The category (VKN_RP_FX_*) of the end the last vkn_rp_feedback* / vkn_rp_draw_ds* call that returned 1 made; -1 = none
+int vkn_rp_last_fx(const vkn_rp_rec *r);
+
 // ---- [5.3а 30.11] DM_VK_NATIVE_ONCHIP (store part): an attachment a pass never writes is not stored (docs/NATIVE_ROADMAP_2026-11-27.md 5.3а,
 // docs/STAGE5_3A_HANDOFF.md) ----
 // Every pass stored every attachment (package 2.4: STORE always). A tile GPU writes each stored attachment of every pass back from its tile
@@ -298,6 +331,11 @@ typedef struct vkn_rp_stats {
     // begins without the rule for a back-off, pieces / bytes / splits =2 would have; draws that said their colour writes / did not;
     // a depth write noted after a draw that said "neither" in a NONE pass (red: must stay 0)
     uint64_t ws_pieces, ws_none_col, ws_none_ds, ws_saved_bytes, ws_splits, ws_backoff, ws_would_pieces, ws_would_bytes, ws_would_splits, ws_cw_said, ws_cw_unsaid, ws_late;
+    // [5.8 2.12] DM_VK_NATIVE_FXPASS: ends by why and by context; ends by a read / a writer by category and context; reads / writers kept in
+    // the pass by the aspect rule (=1) / that =1 would keep (=2), the tile model bytes of the reopens that saves; draws that sample their
+    // pass's depth and write depth / stencil only / not known apart
+    uint64_t fx_why[VKN_RP_WHY_N][VKN_RP_FX_CTX], fx_end[VKN_RP_FX_N][VKN_RP_FX_CTX];
+    uint64_t fx_kept_fb, fx_kept_ro, fx_would_fb, fx_would_ro, fx_kept_bytes, fx_would_bytes, fx_rw[3];
 } vkn_rp_stats;
 void vkn_rp_stats_get(vkn_rp_stats *s);
 // [3.3 26.11] the warm-up (dm/host/hle_etr_vkn_warm.c): the formats / samples of a render pass this file made (rp, ncolor, color, depth,

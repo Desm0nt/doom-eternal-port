@@ -250,6 +250,8 @@ int etr_vkn_lpre_po_on(void) __attribute__((weak));        // [5.14 30.11] hle_e
 void etr_vkn_lpre_po_class(int cls) __attribute__((weak)); //   (each draw's etr_vkn_sort_class)
 #include "hle_etr_vkn_ghost.h"   // [fast33] the ghost's storage watch (weak)
 #include "hle_etr_vkn_rtdump.h"  // [ghost 27.11] DM_VK_NATIVE_DRAWDUMP_RT (weak: a link without it dumps nothing)
+#include "hle_etr_vkn_fxpass.h"  // [5.8 2.12] DM_VK_NATIVE_FXPASS: the census of the draws that end a pass (weak)
+#pragma weak etr_vkn_fx_key
 #pragma weak etr_vkn_rtdump_on
 #pragma weak etr_vkn_rtdump_draw_want
 #pragma weak etr_vkn_rtdump_listed
@@ -1280,7 +1282,7 @@ typedef struct { VkDescriptorType t; VkBuffer buf; uint64_t off, range; VkImageV
 // [3.14] what resolving one binding did besides its descriptor: vol = never reuse it (a ring copy, a driver block, an overlay, a placeholder);
 // k = counters to bump again when the memo gives it (K id + 1); tex 1 = a storage image written (stamp), 2 = a sampled image (stale check);
 // sink = the zeroed storage block of the recording
-typedef struct { uint8_t vol, sink, tex, k[3]; uint32_t t; vkn_img *im; } rinfo;
+typedef struct { uint8_t vol, sink, tex, k[3], asp; uint32_t t; vkn_img *im; } rinfo;   // [5.8] asp: the aspects a sampled depth target's view samples (0 = not looked up)
 typedef struct { uint64_t a, b, c; } bin;   // a binding's inputs
 // [5.15е] struct { int armed, pool, pw, rr; uint64_t lo, hi; } t_s0; -> t_D (dtls)   // [dl 28.11] SET0FAST: what resolve_one / buf_desc saw (the rebase's facts)
 typedef struct memo {
@@ -2395,10 +2397,22 @@ static int draw_set_fast(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int
 // the current set - the pass ends first when it already wrote that target (the old path's prepare_read). Needs the draw's memo (the
 // DRAWFAST path, the default); a draw without one is counted (c_fb_nomemo).
 static _Atomic uint64_t g_fb_nomemo;
-static void fb_break(dctx *c, etr_vkn_rec *r, const gprog *g, const memo *m) {
+// [5.8 2.12] DM_VK_NATIVE_FXPASS: a sampled depth target says the aspect its view samples (vkn_rp_feedback_asp; the view's description, looked up
+// once per binding of the memo: ri->asp), and a draw that ended the pass is counted by its key (hle_etr_vkn_fxpass.c)
+static void fb_break(dctx *c, etr_vkn_rec *r, const gprog *g, memo *m, int ctx) {
     vkn_rp_rec *rp = etr_vkn_rec_rp(r); if (!rp) return;
     (void)c;
-    for (int k = 0; k < g->nb; k++) { const vkn_img *im = m->ri[k].im; if (im && m->ri[k].tex && vkn_rp_feedback(rp, im)) break; }
+    for (int k = 0; k < g->nb; k++) {
+        rinfo *ri = &m->ri[k]; vkn_img *im = ri->im;
+        if (!im || !ri->tex) continue;
+        int asp = 0;
+        if (vkn_rp_fxpass() && vkn_rp_is_target(rp, im) == 2) {
+            if (!ri->asp) { vkn_view_desc vd; ri->asp = m->d[k].view && vkn_img_view_desc(im, m->d[k].view, &vd) ? (uint8_t)(((vd.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? 1 : 0) | ((vd.aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ? 2 : 0)) : 0;
+                            if (!ri->asp) ri->asp = 3; }
+            asp = ri->asp;
+        }
+        if (vkn_rp_feedback_asp(rp, im, asp)) { if (etr_vkn_fx_key) etr_vkn_fx_key(g->skey[4] ? g->skey[4] : g->skey[0], ctx, vkn_rp_last_fx(rp)); break; }
+    }
 }
 // [3.14 26.11] The census of feedback loops (plan, the peanuts comparison: B-05 "draw and read your own attachment"; route B had no count of
 // it): a draw whose program reads, as a texture or storage image, a target of the pass it draws into. Counted by kind; the first four named.
@@ -3506,7 +3520,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     }
     if (i == 12 && etr_vkn_rtdump_on && etr_vkn_rtdump_on()) etr_vkn_rtdump_snapshot(r, i);   // [ghost 27.11] DM_VK_NATIVE_DRAWDUMP_RT: the pictures (outside a pass), once a dumped frame
     if (vkn_rp_fbbreak()) {   // [ghost2 27.11] DM_VK_NATIVE_FBBREAK: a read of a target its pass already wrote ends the pass first
-        if (g_fast && c->last_m && c->last_m->g == g && c->last_m->ok) fb_break(c, r, g, c->last_m); else atomic_fetch_add_explicit(&g_fb_nomemo, 1, RLX);
+        if (g_fast && c->last_m && c->last_m->g == g && c->last_m->ok) fb_break(c, r, g, c->last_m, i); else atomic_fetch_add_explicit(&g_fb_nomemo, 1, RLX);
     }
     c->opening = g;   // (a lazy begin names the pass by this draw's fragment key: etr_vkn_draw_pass_key)
     // [4.2 27.11] what this draw can touch (the pass plan's render area is proven by it, vkn_rpass.h): its scissor (the scissor the
@@ -3539,14 +3553,15 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     // read of the depth ends the pass first; a pass whose draws all said "neither" keeps in-place depth reads without an end)
     // (RODEPTH on: a stencil test writes only when an op is not KEEP - NVN op 1, vkn_pso_vk_stencil_op - exact; =0: any stencil test, as before)
     const int vb3 = etr_vkn_visbuf_set(etr_vkn_rec_rp(r));   // [5.20 V0 1.12] DM_VK_NATIVE_VISBUF=3: a draw of a pre-pass set with the id target
-    int dsw; { uint64_t sw; memcpy(&sw, ctx + 0x128, 8); vkn_pso_nvn sn; vkn_pso_decode(sw, &sn);
-               dsw = (sn.depth_test && sn.depth_write) || (sn.stencil_test && (!vkn_rp_rodepth() || sn.sfail != 1 || sn.szfail != 1 || sn.szpass != 1));
+    int dsw, dwz, dws; { uint64_t sw; memcpy(&sw, ctx + 0x128, 8); vkn_pso_nvn sn; vkn_pso_decode(sw, &sn);
+               dwz = sn.depth_test && sn.depth_write; dws = sn.stencil_test && (!vkn_rp_rodepth() || sn.sfail != 1 || sn.szfail != 1 || sn.szpass != 1);   // [5.8] by aspect
+               dsw = dwz || dws;
                // [5.3а 30.11] DM_VK_NATIVE_ONCHIP: the colour slots it writes (the store rule, vkn_rpass.h): none with every channel masked (the
                // pipeline's colour mask is built from this word: vkn_pso); else the fragment module's output locations (a slot without an output is
                // not written); 0 from the scan (none found / not scanned) and no fragment stage (Vulkan leaves such colour writes undefined) = every slot
                // [5.20 V0 1.12] DM_VK_NATIVE_VISBUF=3: in a set with the id target (slot 0) the draw says slot 0 (its writer writes it; the store stays)
                if (vkn_rp_wstore()) vkn_rp_draw_cw(etr_vkn_rec_rp(r), vb3 ? 1u : !(sn.write[0] | sn.write[1] | sn.write[2] | sn.write[3]) ? 0u : g->mod[4] && g->fs_outs ? g->fs_outs : 0xffu); }
-    vkn_rp_draw_ds(etr_vkn_rec_rp(r), dsw);
+    if (vkn_rp_draw_dsa(etr_vkn_rec_rp(r), dwz, dws) && etr_vkn_fx_key) etr_vkn_fx_key(g->skey[4] ? g->skey[4] : g->skey[0], i, vkn_rp_last_fx(etr_vkn_rec_rp(r)));   // [5.17]; [5.8] the aspects, the ending draw counted
     const int no_pass = etr_vkn_rec_inside_pass_rect(r, dr);
     c->opening = NULL;
     if (no_pass) { drop(DR_PASS); return; }
@@ -3556,7 +3571,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     }
     const vkn_rp_info *pi = etr_vkn_rec_pass(r);
     if (!pi) { drop(DR_PASS); return; }
-    if (dsw) vkn_rp_note_depth_write(etr_vkn_rec_rp(r));   // [ghost2 27.11] the pass wrote its depth (dsw: above, before the pass)
+    if (dsw) vkn_rp_note_ds_write(etr_vkn_rec_rp(r), dwz, dws);   // [ghost2 27.11] the pass wrote its depth (dsw: above, before the pass); [5.8] by aspect
     if (g_fast && c->last_m && c->last_m->g == g && c->last_m->ok) fb_census(c, r, g, c->last_m, i);   // [3.14]
     vkn_mprof_mark((uint32_t)i, VKN_MP_D_PASS);
     if (!(ever & 1) || !(vp[2] > 0) || vp[3] == 0) { etr_vkn_state_viewport(i, 0, 0, (float)pi->w, (float)pi->h); KA(c, c_vp_default, 1); }

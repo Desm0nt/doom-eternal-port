@@ -183,6 +183,10 @@ struct vkn_rp_rec {
     uint8_t fb_end, last_fb;  // [5.3в 30.11] the feedback read ending the pass now / the last pass (vkn_rp_last_end)
     uint8_t ds_next, pdu, rdip;   // [5.17 30.11] what the coming draw said (0 nothing, 1 writes neither depth nor stencil, 2 writes); the open pass
                                   // instance holds a non-reader that did not say; it holds a draw that sampled its depth in place (vkn_rp_draw_ds)
+    // [5.8 2.12] DM_VK_NATIVE_FXPASS: the aspects (bit 0 depth, bit 1 stencil) the open pass instance wrote; sampled in place in the open
+    // subpass; the coming draw samples (vkn_rp_feedback_asp); the coming draw writes (vkn_rp_draw_dsa; 3 = said "writes" without the aspects);
+    // the category of the last end by a read / a writer (VKN_RP_FX_* + 1, 0 = another end)
+    uint8_t pw_z, pw_s, rd_asp, fbd_asp, ds_wb, last_fx;
     // [5.3а 30.11] DM_VK_NATIVE_ONCHIP stores: written in this pass instance (all its pieces), begun NONE in the open piece, forced STORE for the
     // rest of the instance (written after a NONE begin), what the coming draw writes (q_wmask: the begin it opens), the colour mask it said
     // (cw_said), =2: the open piece's NONE prediction not applied; the instance split by the rule (the back-off's history)
@@ -407,6 +411,7 @@ static void end_pass(vkn_rp_rec *r, int why) {
     if (r->log_i >= 0 && (uint32_t)r->log_i < LOG_MAX) g_log[r->log_i].why = (uint32_t)why;   // [4.2]
     r->open = 0; r->closed_set = r->open_set; r->log_i = -1;
     ST(ends, 1); ST(ends_why[why], 1); r->last_why = (uint32_t)why;
+    ST(fx_why[why][r->ctx & (VKN_RP_FX_CTX - 1)], 1);   // [5.8] by context
     r->last_fb = r->fb_end; r->fb_end = 0;   // [5.3в]
     if (r->wpred) { ST(ws_would_bytes, ws_bytes(r, r->wpred)); r->wpred = 0; }   // [5.3а] =2: what the piece would not have stored
     r->wnone = 0;
@@ -624,6 +629,7 @@ static int begin_pass(vkn_rp_rec *r, int clear_only, int grow) {
     r->pw_col = 0; r->pw_dep = (uint8_t)(k.has_depth && (k.load[DI] || k.sload));   // [ghost2] (everything before is stored: the pass began with LOAD / CLEAR)
     r->pdr = 0;   // [ghost5]
     r->pdu = 0; r->rdip = 0;   // [5.17] (a new subpass: nothing sampled in it, nothing unknown drawn in it)
+    r->pw_z = (uint8_t)(k.has_depth && k.load[DI]); r->pw_s = (uint8_t)(k.has_depth && k.sload); r->rd_asp = 0;   // [5.8] (CLEAR loads by aspect)
     for (uint32_t j = 0; j < r->n && j < VKN_RP_COLORS; j++) if (k.fmt[j] && k.load[j]) r->pw_col = 1;
     uint32_t folded = 0, loads = 0, clears = 0;
     for (int j = 0; j < NA; j++) if (k.fmt[j]) { if (k.load[j]) { clears |= 1u << j; folded++; } else loads |= 1u << j; }
@@ -647,7 +653,8 @@ static int begin_pass(vkn_rp_rec *r, int clear_only, int grow) {
     for (uint32_t i = 0; i < nca; i++) if (cr[i].rect.extent.width && cr[i].rect.extent.height) { vkCmdClearAttachments(r->cb, 1, &ca[i], 1, &cr[i]); ST(clears_att, 1); cleared = 1;
         ev_clear(r, VKN_RP_EV_CLEAR_ATT, ca[i].aspectMask == VK_IMAGE_ASPECT_COLOR_BIT ? ca[i].colorAttachment : DI, &cr[i].rect, &ca[i].clearValue, NULL, 1); }   // [ghost 27.11] (fixed 1: folded at the begin)
     if (cleared) vkn_drvw_cleared((int)r->ctx);   // [4.3 27.11]
-    for (uint32_t q = 0; q < nca; q++) { if (ca[q].aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) r->pw_col = 1; else r->pw_dep = 1; }   // [ghost2] folded partial clears
+    for (uint32_t q = 0; q < nca; q++) { if (ca[q].aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) r->pw_col = 1; else { r->pw_dep = 1;   // [ghost2] folded partial clears
+        r->pw_z |= (uint8_t)((ca[q].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0); r->pw_s |= (uint8_t)((ca[q].aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0); } }   // [5.8]
     ST(clears_folded, folded);
     clear_pending(r);
     info.rp = rp; info.ncolor = r->n; info.samples = (VkSampleCountFlagBits)k.samples; info.w = w; info.h = h;
@@ -675,7 +682,7 @@ void vkn_rp_rec_begin(vkn_rp_rec *r, VkCommandBuffer cb, uint32_t slot) {
     const vkn_dev *d = vkn_device();
     for (uint32_t i = 0; i < r->nfb[sl]; i++) if (d) vkDestroyFramebuffer(d->dev, r->fb[sl][i], NULL);   // the GPU finished this slot's last recording
     r->nfb[sl] = 0;
-    r->cb = cb; r->slot = slot; r->open = 0; r->fbd_rd = 0; r->pdr = 0; r->ds_next = r->pdu = r->rdip = 0; r->fb_end = r->last_fb = 0; r->n = 0; r->has_d = 0; r->set = 0; r->closed_set = 0; r->first_set = r->last_set = 0;
+    r->cb = cb; r->slot = slot; r->open = 0; r->fbd_rd = 0; r->pdr = 0; r->ds_next = r->pdu = r->rdip = 0; r->pw_z = r->pw_s = r->rd_asp = r->fbd_asp = r->ds_wb = r->last_fx = 0; r->fb_end = r->last_fb = 0; r->n = 0; r->has_d = 0; r->set = 0; r->closed_set = 0; r->first_set = r->last_set = 0;
     clear_pending(r); r->has_sc = 0; r->log_i = -1;
     r->hold_fn = NULL; r->hold_u = NULL; r->pdraws = 0;   // [4.4] (the last recording's close ran any held one)
     r->nord = 0; r->pe_i = -1; r->narrowed = r->would_ok = 0; r->drawn_any = 0; r->last_why = VKN_RP_WHY_SET;   // [4.2] (the history stays)
@@ -798,6 +805,7 @@ static void clear_ds_at(vkn_rp_rec *r, int depth_on, float depth, int stencil_on
         if (g_plan && touch(r, &rect)) { ST(clears_lost, 1); return; }   // [4.2]
         if (g_flush_hook) g_flush_hook(r->ctx);   // [3.8 26.11]
         vkCmdClearAttachments(r->cb, 1, &ca, 1, &cr); ST(clears_att, 1); r->pw_dep = 1;   // [ghost2]
+        r->pw_z |= (uint8_t)(depth_on != 0); r->pw_s |= (uint8_t)(stencil_on != 0);   // [5.8]
         vkn_drvw_cleared((int)r->ctx);   // [4.3 27.11] DM_GFX_CLEAR_REBIND
         ev_clear(r, VKN_RP_EV_CLEAR_ATT, DI, &rect, &ca.clearValue, NULL, 0);   // [ghost 27.11]
         return;
@@ -877,26 +885,44 @@ static uint64_t ro_reopen_bytes(const vkn_rp_rec *r) {
     if (r->info.depth) b += 2 * vkn_mprof_fmt_bytes(r->info.depth);
     return b * r->area.extent.width * r->area.extent.height * (r->info.samples ? (uint64_t)r->info.samples : 1);
 }
-// A draw that writes depth / stencil (w = 1) or did not say (w = 0) comes into the open pass after an in-place read of its depth: =1 ends the
-// pass first (the subpass that sampled the depth holds no write of it), else counted as left in it. 1 = ended.
-static int ro_writer(vkn_rp_rec *r, int loop) {
+// [5.8 2.12] DM_VK_NATIVE_FXPASS (vkn_rpass.h): 1 default, 2 count only, 0 off (the game side sets it at install)
+static int g_fx = 1;
+void vkn_rp_fxpass_set(int mode) { g_fx = mode < 0 || mode > 2 ? 1 : mode; }
+int vkn_rp_fxpass(void) { return g_fx; }
+int vkn_rp_fxpass_acts(void) { return g_fx == 1 && vkn_rp_depth_general(); }
+static void fx_note(vkn_rp_rec *r, int cat) { ST(fx_end[cat][r->ctx & (VKN_RP_FX_CTX - 1)], 1); r->last_fx = (uint8_t)(cat + 1); }
+int vkn_rp_last_fx(const vkn_rp_rec *r) { return r ? (int)r->last_fx - 1 : -1; }
+// A draw that writes depth / stencil (wb: the aspects, 3 = not known apart) or did not say (wb 3) comes into the open pass after an in-place
+// read of its depth: =1 ends the pass first (the subpass that sampled the depth holds no write of it), else counted as left in it. [5.8]
+// FXPASS: a writer of no aspect sampled in place in this subpass (a stencil-only writer after depth reads) keeps the pass (=1) / is counted (=2).
+// 1 = ended.
+static int ro_writer(vkn_rp_rec *r, int loop, uint8_t wb) {
     if (!r->open || !r->rdip) return 0;
+    if (g_fx && !(wb & (r->rd_asp ? r->rd_asp : 3))) {   // [5.8] other image subresources (VUID-vkCmdDraw-None-06538 / 06539 are per aspect)
+        if (vkn_rp_fxpass_acts()) { ST(fx_kept_ro, 1); ST(fx_kept_bytes, ro_reopen_bytes(r)); return 0; }
+        ST(fx_would_ro, 1); ST(fx_would_bytes, ro_reopen_bytes(r));
+    }
     if (!vkn_rp_rodepth_acts()) { ST(ro_wr_left, 1); return 0; }
     ST(ro_wr_ends, 1); if (loop) ST(ro_loops, 1);
+    fx_note(r, wb == 3 ? VKN_RP_FX_RO_U : (wb & 1) ? VKN_RP_FX_RO_Z : VKN_RP_FX_RO_S);   // [5.8]
     r->fb_end = VKN_RP_FB_RO_WRITE; end_pass(r, VKN_RP_WHY_BARRIER);
     return 1;
 }
-int vkn_rp_draw_ds(vkn_rp_rec *r, int writes) {
-    if (!r) return 0;
-    r->ds_next = (uint8_t)(writes ? 2 : 1);
+static int draw_ds(vkn_rp_rec *r, int writes, uint8_t wb) {
+    r->last_fx = 0;
+    r->ds_next = (uint8_t)(writes ? 2 : 1); r->ds_wb = writes ? wb : 0;
+    if (writes && r->fbd_rd) ST(fx_rw[wb == 3 ? 2 : (wb & 1) ? 0 : 1], 1);   // [5.8] the draw samples its pass's depth and writes depth / stencil only / not known apart
     if (!g_rodepth) { if (writes && r->open && r->rdip) ST(ro_wr_left, 1); return 0; }
     ST(ro_decl_w, writes ? 1 : 0); ST(ro_decl_n, writes ? 0 : 1);
-    return writes ? ro_writer(r, r->fbd_rd) : 0;
+    return writes ? ro_writer(r, r->fbd_rd, wb) : 0;
 }
+int vkn_rp_draw_ds(vkn_rp_rec *r, int writes) { return r ? draw_ds(r, writes, 3) : 0; }
+int vkn_rp_draw_dsa(vkn_rp_rec *r, int wz, int ws) { return r ? draw_ds(r, wz || ws, (uint8_t)((wz ? 1 : 0) | (ws ? 2 : 0))) : 0; }
 int vkn_rp_inside_rect(vkn_rp_rec *r, vkn_rp_info *info, const VkRect2D *rect) {
     if (!r) return -1;
     const uint8_t decl = r->ds_next; r->ds_next = 0;   // [5.17] what this draw said (vkn_rp_draw_ds)
-    if (!decl && g_rodepth) { ST(ro_undecl, 1); ro_writer(r, 0); }   // [5.17] one that did not say may write the depth sampled in this pass
+    const uint8_t wb = decl == 2 ? r->ds_wb : decl ? 0 : 3; r->ds_wb = 0;   // [5.8] the aspects it writes (did not say: any)
+    if (!decl && g_rodepth) { ST(ro_undecl, 1); ro_writer(r, 0, 3); }   // [5.17] one that did not say may write the depth sampled in this pass
     const int cws = r->cw_said; r->cw_said = 0;   // [5.3а] what this draw writes (the store rule)
     const uint32_t wm = g_ws ? ws_draw_mask(r, decl, cws, r->cw_next) : 0;
     if (g_ws && !cws) ST(ws_cw_unsaid, 1);
@@ -910,9 +936,9 @@ int vkn_rp_inside_rect(vkn_rp_rec *r, vkn_rp_info *info, const VkRect2D *rect) {
     ST(draws_inside, 1); r->pdraws++;   // [4.4]
     r->pw_col = 1;   // [ghost2] this draw writes the colour targets (vkn_rp_note_depth_write: the depth)
     if (!r->fbd_rd) { r->pdr = 1; if (!decl) r->pdu = 1; }   // [ghost5] (a reader of the depth is not one that could have written it: a draw that samples and writes the same depth is a loop on the Switch too); [5.17] pdu: one that did not say
-    else r->rdip = 1;   // [5.17] this draw samples the depth of its pass (the pass had not written it, or the read ended the pass first: in place now)
-    if (decl == 2 && g_rodepth) r->pw_dep = 1;   // [5.17] (the draw path also says so after the draw: vkn_rp_note_depth_write)
-    r->fbd_rd = 0;
+    else { r->rdip = 1; r->rd_asp |= r->fbd_asp ? r->fbd_asp : 3; }   // [5.17] this draw samples the depth of its pass (the pass had not written it, or the read ended the pass first: in place now); [5.8] which aspects
+    if (decl == 2 && g_rodepth) { r->pw_dep = 1; r->pw_z |= wb & 1; r->pw_s |= (uint8_t)(wb >> 1 & 1); }   // [5.17] (the draw path also says so after the draw: vkn_rp_note_depth_write); [5.8]
+    r->fbd_rd = 0; r->fbd_asp = 0;
     if (r->log_i >= 0 && (uint32_t)r->log_i < LOG_MAX) g_log[r->log_i].draws++;
     if (info) *info = r->info;
     return 0;
@@ -934,37 +960,46 @@ void vkn_rp_fbdepth_set(int on) { g_fbdepth = on ? 1 : 0; }
 int vkn_rp_fbdepth(void) { return g_fbdepth; }
 void vkn_rp_fbbreak_set(int on) { g_fbbreak = on ? 1 : 0; }
 int vkn_rp_fbbreak(void) { return g_fbbreak; }
-void vkn_rp_note_depth_write(vkn_rp_rec *r) {
-    if (!r || !r->open) return;
-    r->pw_dep = 1;
+void vkn_rp_note_depth_write(vkn_rp_rec *r) { vkn_rp_note_ds_write(r, 1, 1); }
+void vkn_rp_note_ds_write(vkn_rp_rec *r, int wz, int ws) {   // [5.8] by aspect (vkn_rp_note_depth_write: both)
+    if (!r || !r->open || (!wz && !ws)) return;
+    r->pw_dep = 1; r->pw_z |= (uint8_t)(wz != 0); r->pw_s |= (uint8_t)(ws != 0);
     if (r->wnone & WS_DS) ST(ws_late, 1);   // [5.3а] a write after the draw said "neither" (the draw path says both from one state word: never)
     r->wmask |= WS_DS;
 }
-int vkn_rp_feedback(vkn_rp_rec *r, const vkn_img *im) {
+int vkn_rp_feedback(vkn_rp_rec *r, const vkn_img *im) { return vkn_rp_feedback_asp(r, im, 0); }
+int vkn_rp_feedback_asp(vkn_rp_rec *r, const vkn_img *im, int asp) {
     if (!r || !im || !r->cb) return 0;
     int t = 0, j = -1;
     for (uint32_t i = 0; i < r->n; i++) if (r->c[i].img == im) { t = 1; j = (int)i; }
     if (!t && r->has_d && r->d.img == im) { t = 2; j = DI; }
     if (!t) return 0;
-    ST(fb_reads, 1);
-    if (t == 2) r->fbd_rd = 1;   // [ghost5] (the coming vkn_rp_inside* clears it)
+    ST(fb_reads, 1); r->last_fx = 0;
+    const uint8_t a = (uint8_t)(asp & 3 ? asp & 3 : 3);   // [5.8] the aspects the read samples (0: not known - both)
+    if (t == 2) { r->fbd_rd = 1; r->fbd_asp |= a; }   // [ghost5] (the coming vkn_rp_inside* clears it)
     if (!r->open) {   // a remembered clear of it would be folded into the begin: the read would miss it
         const int pend = j == DI ? (r->pend[DI] || r->pend_s) : r->pend[j];
         if (!pend) return 0;
         if (!g_fbbreak) return 0;
         ST(fb_breaks, 1); flush_pending(r); return 1;
     }
-    if (!(t == 1 ? r->pw_col : r->pw_dep)) {   // (the pass did not write it: memory = the begin)
+    int written = t == 1 ? r->pw_col : r->pw_dep;
+    if (t == 2 && written && g_fx && !(a & ((r->pw_z ? 1 : 0) | (r->pw_s ? 2 : 0)))) {   // [5.8] the pass wrote only the other aspect (a stencil write, a depth read)
+        if (vkn_rp_fxpass_acts()) { ST(fx_kept_fb, 1); ST(fx_kept_bytes, ro_reopen_bytes(r)); written = 0; }   // (memory holds the sampled aspect as of the begin)
+        else { ST(fx_would_fb, 1); ST(fx_would_bytes, ro_reopen_bytes(r)); }
+    }
+    if (!written) {   // (the pass did not write it: memory = the begin)
         if (t == 2 && g_fbbreak && g_fbdepth && r->pdr) {   // [ghost5] DM_VK_NATIVE_FBDEPTH
             // [5.17] DM_VK_NATIVE_RODEPTH: every non-reader of this pass said it writes neither depth nor stencil (pdu 0) - nothing wrote it
             if (!r->pdu && vkn_rp_rodepth_acts()) { ST(ro_kept, 1); ST(ro_saved_bytes, ro_reopen_bytes(r)); ST(fb_in_place, 1); r->pdr = 0; return 0; }   // (pdr 0: as after the reopen it saved - the next reader of the run is no end either)
             if (!r->pdu && g_rodepth == 2) { ST(ro_would, 1); ST(ro_would_bytes, ro_reopen_bytes(r)); }
-            ST(fb_dep_breaks, 1); r->fb_end = VKN_RP_FB_DEPTH_IN_PLACE; end_pass(r, VKN_RP_WHY_BARRIER); return 1;
+            ST(fb_dep_breaks, 1); fx_note(r, VKN_RP_FX_INPLACE); r->fb_end = VKN_RP_FB_DEPTH_IN_PLACE; end_pass(r, VKN_RP_WHY_BARRIER); return 1;
         }
         ST(fb_in_place, 1); return 0;
     }
     if (!g_fbbreak) { ST(fb_stale, 1); return 0; }
     ST(fb_breaks, 1);
+    fx_note(r, t == 1 ? VKN_RP_FX_COL : !(a & 1) ? VKN_RP_FX_S : r->pw_z ? VKN_RP_FX_Z_Z : VKN_RP_FX_Z_S);   // [5.8]
     r->fb_end = t == 1 ? VKN_RP_FB_COLOUR : VKN_RP_FB_DEPTH_WRITTEN;   // [5.3в]
     end_pass(r, VKN_RP_WHY_BARRIER);
     return 1;
@@ -972,8 +1007,8 @@ int vkn_rp_feedback(vkn_rp_rec *r, const vkn_img *im) {
 void vkn_rp_outside_why(vkn_rp_rec *r, int why) {
     if (!r || !r->cb) return;
     r->work++;   // [4.4]
-    r->fbd_rd = 0;   // [ghost5]
-    r->ds_next = 0;  // [5.17]
+    r->fbd_rd = 0; r->fbd_asp = 0;   // [ghost5]; [5.8]
+    r->ds_next = 0; r->ds_wb = 0;  // [5.17]; [5.8]
     if (why < 0 || why >= VKN_RP_WHY_N) why = VKN_RP_WHY_OTHER;
     if (r->open) { end_pass(r, why); ST(outside_ends, 1); }
     if (any_pending(r)) { ST(clears_flushed_outside, 1); flush_pending(r); }
