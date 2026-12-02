@@ -53,7 +53,11 @@ static int copy_tree(const char *src, const char *dst) {
     DIR *d = opendir(src); if (!d) return -1;
     struct dirent *e; int rc = 0;
     char *a = malloc(2 * PATH_MAX), *b = a + PATH_MAX; if (!a) { closedir(d); return -1; }
-    while (!rc && (e = readdir(d))) {
+    // [5.5f.5 / review 07] readdir returns NULL both at the end and on an error: errno is cleared right before each call and a NULL with errno set
+    // fails the whole copy (it used to count as the end, and a commit could then publish a save missing the files after the failed read)
+    while (!rc) {
+        errno = 0;
+        if (!(e = readdir(d))) { if (errno) rc = -1; break; }
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
         if (snprintf(a, PATH_MAX, "%s/%s", src, e->d_name) >= PATH_MAX || snprintf(b, PATH_MAX, "%s/%s", dst, e->d_name) >= PATH_MAX) { errno = ENAMETOOLONG; rc = -1; break; }
         rc = copy_tree(a, b);
