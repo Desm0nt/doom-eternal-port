@@ -130,6 +130,9 @@ static void *host_thread(void *arg) {
     // [ETERNAL route B 3.4б 27.11] DM_VK_NATIVE and its switches before the device: the presenter's init below runs dm_vk_initialize
     // (xbg_game_initialize unless route B's boot set DM_VK_NATIVE_NONVN bit 4) BEFORE dm_main -> host_preload -> etr_vkn_boot, so at =1 the
     // translator was still initialised on the phone (С11) and the 2.7 switches came after it. etr_vkn_boot runs once (host_preload's call is then a no-op).
+    // [ETERNAL 7.4 3.12] route B only (a build without the translator) and the GPU safe-mode ladder, before etr_vkn_boot and every reader
+    // (host/hle_etr_safe.c: DM_VK_NATIVE forced to 1 without the translator; the step's switches from <files>/gfx-safe-mode)
+    { void etr_safe_boot(void); etr_safe_boot(); }
     { void etr_vkn_boot(void); etr_vkn_boot(); }
 #endif
     int graphics_rc = dm_android_vk_initialize(shaders, error, sizeof error);
@@ -144,6 +147,24 @@ static void *host_thread(void *arg) {
 
 // 测试用：files/dm/env 每行 KEY=VALUE（# 开头为注释），在下面的缺省值之前设进环境，让 run-as 能改 DM_* 开关（iOS / Mac 用启动环境变量做同样的事）；没有这个文件就什么都不做
 // For testing: each KEY=VALUE line of files/dm/env (# starts a comment) is set before the defaults below, so run-as can change DM_* switches (iOS / Mac do the same with launch environment variables); without the file nothing happens
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL 7.4 3.12] The keys that are the player's own (DOS2 jni_android.c dm_env_player): the launch environment as nativeStart found it
+// and every key of files/dm/env. The safe-mode ladder (host/hle_etr_safe.c) keeps their values; the app's own defaults below are not the
+// player's and a safe step replaces them. Players never edit the environment (owner rule): in practice these are the test runs' env files.
+enum { PLAYER_KEYS = 256 };
+static char g_player_keys[PLAYER_KEYS][64]; static int g_nplayer_keys;
+static void player_key_add(const char *k) {
+    if (strncmp(k, "DM_", 3) || strlen(k) >= sizeof g_player_keys[0]) return;
+    for (int i = 0; i < g_nplayer_keys; i++) if (!strcmp(g_player_keys[i], k)) return;
+    if (g_nplayer_keys < PLAYER_KEYS) snprintf(g_player_keys[g_nplayer_keys++], sizeof g_player_keys[0], "%s", k);
+}
+extern char **environ;
+static void player_keys_from_environ(void) {
+    for (char **e = environ; e && *e; e++) { const char *eq = strchr(*e, '='); if (!eq || eq - *e >= 64) continue; char k[64]; memcpy(k, *e, (size_t)(eq - *e)); k[eq - *e] = 0; player_key_add(k); }
+}
+int dm_env_player(const char *key);
+int dm_env_player(const char *key) { for (int i = 0; i < g_nplayer_keys; i++) if (!strcmp(g_player_keys[i], key)) return 1; return 0; }
+#endif
 static void load_env_file(const char *dir) {
     char path[1300]; snprintf(path, sizeof path, "%s/env", dir);
     FILE *fp = fopen(path, "r"); if (!fp) return;
@@ -153,6 +174,9 @@ static void load_env_file(const char *dir) {
         char *eq = strchr(line, '=');
         if (!line[0] || line[0] == '#' || !eq || eq == line) continue;
         *eq = 0; setenv(line, eq + 1, 1); LOG("boot: 环境 %s=%s（来自 %s）", line, eq + 1, path);
+#ifdef DM_GAME_ETERNAL
+        player_key_add(line);   // [ETERNAL 7.4] the safe-mode ladder keeps it (dm_env_player)
+#endif
     }
     fclose(fp);
 }
@@ -173,6 +197,10 @@ JNIEXPORT jint JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeStart(JNIEnv *env
     if (access(p, R_OK)) snprintf(g_runtime, sizeof g_runtime, "%s/dm", g_ext);
     mkdirs(g_runtime);
     log_init();
+#ifdef DM_GAME_ETERNAL
+    player_keys_from_environ();   // [ETERNAL 7.4] before any setenv of ours: the launch environment is the player's (the gear's keys)
+    setenv("DM_SAFE_DIR", g_files, 1);   // [ETERNAL 7.4] <files>/gfx-safe-mode: the ladder's counter (host/hle_etr_safe.c; SafeMode.java / DmGuard read it)
+#endif
     load_env_file(g_runtime);
     LOG("boot: 内部目录 %s，外部目录 %s，资源 %s，系统语言 %s", g_files, g_ext, g_src, lg);
     char romfs[1100], save[1100], temp[1100];
@@ -471,6 +499,18 @@ JNIEXPORT jboolean JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeMapOpen(JNIEn
 // [front] The unified front end (frontend-common, docs/FRONTEND_UNIFIED.md); the same names and signatures as nx2android's front_android.c and DOOM
 // Eternal's branch. nativeHold: the pause menu is open: the game is held as the Switch holds it behind HOME (hle_hold.c: graphics, audio, guest clock);
 // the Java side stops sending input. nativeQuit: the graceful exit (hle_lifecycle.c dm_host_shutdown: audio and graphics stopped, then _exit(0)).
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL 7.4 3.12] the safe-mode ladder for the app (frontend-common SafeMode.java through GearHost.safeModeStatus / safeModeEvent):
+// this start's decision "<eligible> / <step> / <how> / <family> / <count> / <last why> / <switches set>" and the next in-process note
+const char *xbg_safe_mode_status(void) __attribute__((weak));
+int xbg_safe_mode_event(char *out, size_t n) __attribute__((weak));
+JNIEXPORT jstring JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeSafeModeStatus(JNIEnv *env, jclass cls) {
+    (void)cls; char b[1024]; snprintf(b, sizeof b, "%s", xbg_safe_mode_status ? xbg_safe_mode_status() : ""); return (*env)->NewStringUTF(env, b);
+}
+JNIEXPORT jstring JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeSafeModeEvent(JNIEnv *env, jclass cls) {
+    (void)cls; char b[512] = ""; if (xbg_safe_mode_event && !xbg_safe_mode_event(b, sizeof b)) b[0] = 0; return (*env)->NewStringUTF(env, b);
+}
+#endif
 // nativeOpmode / nativeSetOpmode: the Switch operation mode, 0 handheld / 1 docked, switched live (hle_oe.c dm_set_opmode: notifications 30 / 31).
 void dm_hold_menu(int on); void dm_host_shutdown(const char *why); void dm_haptics_android_foreground(int on);
 JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeHold(JNIEnv *env, jclass cls, jboolean on) {
@@ -484,7 +524,7 @@ JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeHold(JNIEnv *env,
 // quiet, at most DM_QUIT_SAVE_WAIT_MS), then exits gracefully; it does not return (Java's System.exit after it is never reached).
 void dm_hold_quit(void);
 JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeQuit(JNIEnv *env, jclass cls) { (void)env; (void)cls; LOG("[java] the app ends (pause menu)"); dm_hold_quit(); }
-JNIEXPORT jint JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeOpmode(JNIEnv *env, jclass cls) { (void)env; (void)cls; return dm_opmode(); }
+JNIEXPORT jint JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeOpmode(JNIEnv *env, jclass cls) { (void)env; (void)cls; return dm_opmode_want(); }   // [hh 3.12] a pick not applied yet (the game held by the menu) counts
 JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeSetOpmode(JNIEnv *env, jclass cls, jint m) { (void)env; (void)cls; dm_set_opmode(m ? 1 : 0); }
 #ifdef DM_GAME_ETERNAL
 // [ETERNAL ui2] The gear's dynamic resolution, live (hle_eternal_ui.c), with DOOM 2016's names: rs_enable (-1 = not known yet), set, target fps.
