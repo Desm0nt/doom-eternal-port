@@ -4379,7 +4379,7 @@ void etr_vkn_draw_install(const void *main_base, uint64_t main_size) {
     g_poolfit = env_int("DM_VK_NATIVE_POOLFIT", 1) != 0;  // [2.13]
     g_pc16 = etr_vkn_pol_int(VKN_RB_PC16, "DM_VK_NATIVE_PC16", 1);   /* [4.1] */ if (g_pc16 < 0 || g_pc16 > 2) g_pc16 = 1;   // [3.7]
     g_fast = etr_vkn_pol_int(VKN_RB_DRAWFAST, "DM_VK_NATIVE_DRAWFAST", 1);   /* [4.1] */ if (g_fast < 0 || g_fast > 2) g_fast = 1;   // [3.14]
-    g_shc = etr_vkn_shc_atlas && etr_vkn_pol_int(VKN_RB_SHCACHE, "DM_VK_NATIVE_SHCACHE", 1) > 0;   // [4.6 27.11] [4.1] (hle_etr_vkn_shcache.c installs after this file; it answers nothing before)
+    g_shc = etr_vkn_shc_atlas && etr_vkn_pol_int(VKN_RB_SHCACHE, "DM_VK_NATIVE_SHCACHE", 0) > 0;   // [4.6 27.11] [4.1] (hle_etr_vkn_shcache.c installs after this file; it answers nothing before)
     g_post = etr_vkn_post_mode && etr_vkn_post_try ? etr_vkn_post_mode() : 0;   // [4.3 28.11] DM_VK_NATIVE_POST (hle_etr_vkn_post.c reads it)
     g_memo_texid = env_int("DM_VK_NATIVE_MEMO_TEXID", 1) != 0 && etr_vkn_tex_id_gen && etr_vkn_tex_rec_gen;   // [3.14б]
     g_set0 = g_fast ? env_int("DM_VK_NATIVE_SET0FAST", 1) : 0; if (g_set0 < 0 || g_set0 > 2) g_set0 = 1;   // [dl 28.11] (the memo's: DRAWFAST)

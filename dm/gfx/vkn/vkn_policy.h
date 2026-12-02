@@ -289,7 +289,7 @@ static inline const vkn_rb_row *vkn_policy_rb_row(int id) {
         {"DM_VK_NATIVE_PC16", {1, 1, 1, 1, 1, 1}, "exact (3.7)"},
         {"DM_VK_NATIVE_DRAWFAST", {1, 1, 1, 1, 1, 1}, "exact (3.14)"},
         {"DM_GPU_FLOOR", {-1, -1, -1, -1, -1, -1}, "auto: acts only on Qualcomm by itself (kgsl / VK_QCOM_queue_perf_hint), nothing elsewhere"},
-        {"DM_VK_NATIVE_SHCACHE", {1, 1, 1, 1, 1, 1}, "exact shadow-page reuse (4.6): the same on every class (tile GPUs gain the load / store, Turnip ~0)"},
+        {"DM_VK_NATIVE_SHCACHE", {0, 0, 0, 0, 0, 0}, "exact shadow-page reuse (4.6): OFF on every class since 2.12 (s65: 0 pages kept - every page dirty, its draws read GPU-written data - and ~0.3 ms GPU spent; Р10 open); =1 to try"},
         {"DM_VK_NATIVE_SHADOWAREA", {1, 1, 1, 1, 1, 1}, "exact (4.1 29.11): the shadow atlas pass takes the area of its pages, split at a page outside it - tile GPUs gain the load / store, Turnip sysmem ~0"},
         // [4.3 27.11] the DOS2 core's driver corrections (vkn_drv.c, the old path's xbg_vendor_policy.h), route B's twin hle_etr_vkn_drv.c;
         // -1 = the old rule over the driverID in force (the class's own when DM_GFX_SIM_GPU models one)

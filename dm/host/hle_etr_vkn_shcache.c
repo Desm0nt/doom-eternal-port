@@ -11,7 +11,7 @@
 #include "../gfx/vkn/vkn.h"
 #include "../gfx/vkn/vkn_rpass.h"
 #include "hle_etr_vkn_shcache.h"
-#include "hle_etr_vkn_policy.h"   // [4.1] the family table (VKN_RB_SHCACHE: 1 on every class)
+#include "hle_etr_vkn_policy.h"   // [4.1] the family table (VKN_RB_SHCACHE: 0 on every class since 2.12)
 #include "hle_etr_vkn_rsort.h"    // [Р8 2.12] the registry's sort
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
@@ -507,7 +507,7 @@ void etr_vkn_shc_rec_begin(int ctx, uint32_t slot) {
 // ---------------------------------------------------------------- install, census, tests
 static int env_int(const char *n, int d) { const char *e = getenv(n); return e && *e ? (int)strtol(e, NULL, 0) : d; }
 void etr_vkn_shc_install(void) {
-    g_mode = etr_vkn_pol_int(VKN_RB_SHCACHE, "DM_VK_NATIVE_SHCACHE", ETR_SHC_ON); if (g_mode < 0 || g_mode > 2) g_mode = ETR_SHC_ON;   // [4.1] the table's default
+    g_mode = etr_vkn_pol_int(VKN_RB_SHCACHE, "DM_VK_NATIVE_SHCACHE", ETR_SHC_OFF); if (g_mode < 0 || g_mode > 2) g_mode = ETR_SHC_OFF;   // [4.1] the table's default (off since 2.12, s65)
     const int kb = env_int("DM_VK_NATIVE_SHCACHE_KB", 4096); g_budget = (uint64_t)(kb > 0 ? kb : 0) << 10;
     const int vn = env_int("DM_VK_NATIVE_SHCACHE_VN", 32); g_vn = vn > 0 ? (uint32_t)vn : 1;
     g_clr = env_int("DM_VK_NATIVE_SHCACHE_CLEAR", 1) != 0;   // [Р10 2.12]
