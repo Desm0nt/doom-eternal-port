@@ -17,6 +17,11 @@
 //            order inside a group, no more binds than groups + 1, the context after the call the same (0x410 may be marked -1), the
 //            binding in force after the call the same; probation (the first calls in the engine's order), a draw of another class turns
 //            the kind off (the engine's order again), =2 the engine's order with the grouping counted; TSan with the threads.
+//            [5.5f.12 2.12] (review 14) the class decided before recording: etr_vkn_sort_class here is the test's model (by the state
+//            word of the binding: g_cls, or a "keep" word); the FIRST call with a draw the model calls "keep" (every draw, or one program's)
+//            is recorded in the engine's order - that very call's journal = the game's (the old code grouped it and only turned the kind off
+//            for the next calls) - and the kind stays on; a draw the model calls fine that reports "keep" turns the kind off as before
+//            (mispredicted, counted); 16 calls predicted bad whose draws all report fine switch the prediction of the kind off.
 // Build + run: dm/host/tests/etr_vkn_test.sh.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -74,12 +79,17 @@ static void jl(int k, const uint64_t *a, int na, unsigned pm) {
 }
 #define P2U(p) ((uint64_t)(uintptr_t)(p))
 static int g_cls = 1;   // [5.14] the class the stand-in draw path reports (1 = depth "min")
+// [5.5f.12] the test's class model (the draw path's etr_vkn_sort_class): by the state word - g_bad_word "keep", else g_cls (3: by a bit of
+// the word); g_lie 1: the draws report "keep" where the model says g_cls, 2: the model says "keep", the draws g_cls
+static uint64_t g_bad_word; static int g_lie;
+static int cls_of_word(uint64_t word) { if (g_bad_word && word == g_bad_word) return 0; return g_cls == 3 ? 1 + (int)(word >> 3 & 1) : g_cls; }
+int etr_vkn_sort_class(uint64_t word, uint32_t nrt, int writer, int fs_storage, int mode) { (void)nrt; (void)writer; (void)fs_storage; (void)mode; return g_lie == 2 ? 0 : cls_of_word(word); }
 static void t_drawc(uint8_t *st, const uint8_t *rec, const uint8_t *P, const uint8_t *par, int32_t n, const uint8_t *geo, uint64_t x7, uint32_t base) {
     const uint64_t a[10] = {P2U(st), P2U(rec), P2U(P), (uint64_t)(uint32_t)n << 32, P2U(geo), x7, 0, 0, (uint64_t)base << 32, fnv(par, 16)};
     if (tj && tj->n < 1024) { const uint8_t *cx = st - 0x110; uint32_t a6, a7; memcpy(&a6, cx + 0x6b8, 4); memcpy(&a7, cx + 0x6bc, 4);
                               tj->x[tj->n][0] = a6; tj->x[tj->n][1] = a7; tj->x[tj->n][2] = tj->bp; tj->x[tj->n][3] = tj->bf; }
     jl(1, a, 10, 0xf7);
-    if (etr_vkn_lpre_po_on()) etr_vkn_lpre_po_class(g_cls == 3 ? 1 + (tj ? tj->n & 1 : 0) : g_cls);
+    if (etr_vkn_lpre_po_on()) etr_vkn_lpre_po_class(g_lie == 1 ? 0 : g_cls == 3 ? 1 + (tj ? tj->n & 1 : 0) : g_bad_word ? cls_of_word(x7) : g_cls);   // ([5.5f.12] x7: the record's program word = the bind's)
 }
 static void t_prog(uint8_t *st, const uint8_t *P, const void *fmt, uint64_t x3) { const uint64_t a[4] = {P2U(st), P2U(P), P2U(fmt), x3}; if (tj) { tj->bp = nrm(P2U(P)); tj->bf = nrm(P2U(fmt)); } jl(2, a, 4, 0xf); }
 static void t_reset(void *cb, int k) { const uint64_t a[2] = {P2U(cb), (uint32_t)k}; jl(3, a, 2, 1); }
@@ -312,15 +322,48 @@ int main(int argc, char **argv) {
         for (int c = 0; c < 3; c++) { build(f); uint8_t ci[CTXB]; memcpy(ci, g_img + CTX, CTXB); tj->n = 0; tj->ctx = NULL;
             etr_vkn_lpre_entry(g_img + JOB, g_img + ARG, g_img + CTX, (uint32_t)f->chunk, 0); eng += same(f, g_img + CTX, ci, 1); }
         CHECK_EQ_I(eng, 2);   // two probation calls in the engine's order, the third grouped
-        g_cls = 0;   // a draw of class "keep": the kind goes back to the engine's order for good
+        // [5.5f.12] every draw "keep" (the model knows it): THIS call in the engine's order, the kind stays on (the old code grouped it)
+        g_cls = 0;
         uint64_t b0[ETR_PO_N], b1[ETR_PO_N]; etr_vkn_lpre_po_stats(b0);
-        build(f); tj->n = 0; etr_vkn_lpre_entry(g_img + JOB, g_img + ARG, g_img + CTX, (uint32_t)f->chunk, 0);
+        { build(f); uint8_t ci[CTXB]; memcpy(ci, g_img + CTX, CTXB); tj->n = 0; etr_vkn_lpre_entry(g_img + JOB, g_img + ARG, g_img + CTX, (uint32_t)f->chunk, 0);
+          CHECK(same(f, g_img + CTX, ci, 0)); }
         g_cls = 1;
-        etr_vkn_lpre_po_stats(b1); CHECK(b1[ETR_PO_BAD] > b0[ETR_PO_BAD]);
+        etr_vkn_lpre_po_stats(b1); CHECK(b1[ETR_PO_BAD] > b0[ETR_PO_BAD]); CHECK_EQ_I(b1[ETR_PO_PRED] - b0[ETR_PO_PRED], 1); CHECK_EQ_I(b1[ETR_PO_MISPRED] - b0[ETR_PO_MISPRED], 0);
         int after = 0;
         for (int c = 0; c < 3; c++) { build(f); uint8_t ci[CTXB]; memcpy(ci, g_img + CTX, CTXB); tj->n = 0;
             etr_vkn_lpre_entry(g_img + JOB, g_img + ARG, g_img + CTX, (uint32_t)f->chunk, 0); after += same(f, g_img + CTX, ci, 1); }
-        CHECK_EQ_I(after, 3);
+        CHECK_EQ_I(after, 0);   // grouped again
+        // one program's draws "keep", first seen in this call (its state word): this call in the engine's order
+        int nbad = 0;
+        { build(f); tj->n = 0; etr_vkn_lpre_test_preorder(0, 0); etr_vkn_lpre_entry(g_img + JOB, g_img + ARG, g_img + CTX, (uint32_t)f->chunk, 0); etr_vkn_lpre_test_preorder(1, 0);
+          uint64_t first = 0; int seen = 0;
+          for (int k = 0; k < tj->n && k < 1024; k++) if (tj->e[k].kind == 1 && !seen) { first = tj->e[k].a[5]; seen = 1; }
+          for (int k = 0; k < tj->n && k < 1024; k++) if (tj->e[k].kind == 2 && tj->e[k].a[3] != first) g_bad_word = tj->e[k].a[3];   // the last bind of another program than the first draw's
+          for (int k = 0; k < tj->n && k < 1024; k++) nbad += tj->e[k].kind == 1 && tj->e[k].a[5] == g_bad_word; }
+        CHECK(g_bad_word != 0 && nbad > 0);
+        { uint64_t k0[ETR_PO_N], k1[ETR_PO_N]; etr_vkn_lpre_po_stats(k0);
+          build(f); uint8_t ci[CTXB]; memcpy(ci, g_img + CTX, CTXB); tj->n = 0; etr_vkn_lpre_entry(g_img + JOB, g_img + ARG, g_img + CTX, (uint32_t)f->chunk, 0);
+          CHECK(same(f, g_img + CTX, ci, 0));   // the call where the "keep" draw first appears: the engine's order
+          etr_vkn_lpre_po_stats(k1); CHECK_EQ_I(k1[ETR_PO_BAD] - k0[ETR_PO_BAD], nbad); CHECK_EQ_I(k1[ETR_PO_PRED] - k0[ETR_PO_PRED], 1); CHECK_EQ_I(k1[ETR_PO_MISPRED] - k0[ETR_PO_MISPRED], 0); }
+        g_bad_word = 0;
+        // the model wrong the dangerous way (a draw reports "keep" where it said fine): the kind off for good, as 5.14 (mispredicted)
+        g_lie = 1;
+        { uint64_t l0[ETR_PO_N], l1[ETR_PO_N]; etr_vkn_lpre_po_stats(l0); build(f); tj->n = 0; etr_vkn_lpre_entry(g_img + JOB, g_img + ARG, g_img + CTX, (uint32_t)f->chunk, 0);
+          etr_vkn_lpre_po_stats(l1); CHECK(l1[ETR_PO_MISPRED] > l0[ETR_PO_MISPRED]); CHECK(l1[ETR_PO_BAD] > l0[ETR_PO_BAD]); }
+        g_lie = 0;
+        int after2 = 0;
+        for (int c = 0; c < 3; c++) { build(f); uint8_t ci[CTXB]; memcpy(ci, g_img + CTX, CTXB); tj->n = 0;
+            etr_vkn_lpre_entry(g_img + JOB, g_img + ARG, g_img + CTX, (uint32_t)f->chunk, 0); after2 += same(f, g_img + CTX, ci, 1); }
+        CHECK_EQ_I(after2, 3);
+        // the model wrong the safe way (says "keep", the draws report fine): 16 calls in the engine's order, then its prediction off (grouped)
+        etr_vkn_lpre_test_preorder(1, 0); g_lie = 2;
+        int safe = 0;
+        for (int c = 0; c < 17; c++) { build(f); uint8_t ci[CTXB]; memcpy(ci, g_img + CTX, CTXB); tj->n = 0;
+            etr_vkn_lpre_entry(g_img + JOB, g_img + ARG, g_img + CTX, (uint32_t)f->chunk, 0); const int sm = same(f, g_img + CTX, ci, 1); safe += sm; if (c == 16) CHECK(!sm); }
+        CHECK_EQ_I(safe, 16);
+        g_lie = 0;
+        printf("preorder [5.5f.12]: a call whose draws the model calls \"keep\" (all / one program's, first seen) recorded in the engine's order, the kind on (grouped after: %d of 3); "
+               "mispredicted -> the kind off (%d of 3 in the engine's order); the model wrong the safe way: %d calls, then its prediction off\n", 3 - after, after2, safe);
         etr_vkn_lpre_test_preorder(1, 0); g_cls = 3;   // "min" and "max" draws in one call: bad too (min after max is not max after min)
         { uint64_t m0[ETR_PO_N], m1[ETR_PO_N]; etr_vkn_lpre_po_stats(m0); build(f); tj->n = 0; etr_vkn_lpre_entry(g_img + JOB, g_img + ARG, g_img + CTX, (uint32_t)f->chunk, 0);
           etr_vkn_lpre_po_stats(m1); CHECK(m1[ETR_PO_BAD] > m0[ETR_PO_BAD]); }
@@ -332,7 +375,7 @@ int main(int argc, char **argv) {
         etr_vkn_lpre_po_stats(v1);
         CHECK(v1[ETR_PO_CALLS] == v0[ETR_PO_CALLS] + 1 && v1[ETR_PO_GROUPED] == v0[ETR_PO_GROUPED] && v1[ETR_PO_CHECKED] > v0[ETR_PO_CHECKED]);
         CHECK(v1[ETR_PO_CH_GRP] - v0[ETR_PO_CH_GRP] < v1[ETR_PO_CH_ENG] - v0[ETR_PO_CH_ENG]);
-        printf("preorder: probation %d calls in the engine's order, a bad class -> the engine's order %d of 3, =2 the engine's order (key changes %llu -> %llu)\n", eng, after,
+        printf("preorder: probation %d calls in the engine's order, a bad class -> grouped again %d of 3, =2 the engine's order (key changes %llu -> %llu)\n", eng, 3 - after,
                (unsigned long long)(v1[ETR_PO_CH_ENG] - v0[ETR_PO_CH_ENG]), (unsigned long long)(v1[ETR_PO_CH_GRP] - v0[ETR_PO_CH_GRP]));
     }
     // a shared occlusion slot: every record of a loop A fixture gets slot 0x123 - the record the engine's order reports last stays last

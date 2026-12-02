@@ -11,6 +11,9 @@
 //   groups   two programs interleaved: two multi-draws, each one's commands in arrival order;
 //   verify   mode 2: the runs' records checked (0 mismatches), the draws one by one in the grouped order;
 //   threads  two contexts recording on two threads while a third feeds verdicts into the shared table (TSan).
+//   oom      [5.5f.7 2.12] (review 10) every malloc / realloc of a frame failed in turn (the failing allocator, ../../gfx/vkn/tests/
+//            vkn_fail_alloc.h): a MIN frame of 12 draws without their full sets, a single such draw, an EQUAL frame of 10 held surfaces -
+//            every draw recorded exactly once (its count among the commands), none lost, none "not drawn", the GPU's set exact.
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,6 +23,8 @@
 #include "../hle_etr_vkn.h"
 #include "../hle_etr_vkn_merge.h"
 #include "../hle_etr_vkn_pre2.h"
+#include "../../gfx/vkn/tests/vkn_fail_alloc.h"   // [5.5f.7] (linked with -Wl,--wrap=malloc,--wrap=realloc,--wrap=calloc)
+void etr_vkn_merge_test_series_free(void);   // [5.5f.7] hle_etr_vkn_merge.c: the series scratch back to "never allocated"
 
 static int g_checks, g_fails;
 #define CHECK(c) do { __atomic_add_fetch(&g_checks, 1, __ATOMIC_RELAXED); if (!(c)) { __atomic_add_fetch(&g_fails, 1, __ATOMIC_RELAXED); fprintf(stdout, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -37,6 +42,8 @@ enum { JMAX = 4096, CAP = 256 };
 // what was recorded: kind 0 a plain draw, 1 a multi-draw (n commands from the region at rec), 2 a draw from one region record
 typedef struct { int ctx, kind; uint32_t count, n, rec; uint64_t ibo; } jent;
 static __thread jent t_j[JMAX]; static __thread int t_nj;
+static __thread uint32_t t_cnt[JMAX]; static __thread int t_ncnt;   // [5.5f.7] the count of every draw command recorded (plain, a record, a run's)
+static void cnt_add(uint32_t c) { if (t_ncnt < JMAX) t_cnt[t_ncnt++] = c; }
 static __thread uint8_t t_ring[1 << 18]; static __thread size_t t_rused;
 // the region of this thread's recording (vkn_vis.h layout: header, entries 4, records 5, shadows 1)
 #define FOLD_BUF ((VkBuffer)(uintptr_t)0x98)
@@ -44,7 +51,7 @@ static __thread uint32_t t_reg[VKN_VIS_C_HDR + 10 * CAP]; static __thread uint32
 static uint32_t *ent(uint32_t i) { return t_reg + VKN_VIS_C_HDR + 4 * i; }
 static uint32_t *rcd(uint32_t i) { return t_reg + VKN_VIS_C_HDR + 4 * CAP + 5 * i; }
 int etr_vkn_draw_emit(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int first, int first_index) {
-    (void)cb; (void)first; (void)first_index; if (t_nj < JMAX) t_j[t_nj++] = (jent){ctx, 0, p->count, 1, 0, p->ibo}; return 0;
+    (void)cb; (void)first; (void)first_index; if (t_nj < JMAX) t_j[t_nj++] = (jent){ctx, 0, p->count, 1, 0, p->ibo}; cnt_add(p->count); return 0;
 }
 void etr_vkn_draw_emit_end(int ctx) { (void)ctx; }
 int etr_vkn_draw_ring(int ctx, uint64_t bytes, VkBuffer *buf, VkDeviceSize *off, void **cpu) {
@@ -64,12 +71,14 @@ int etr_vkn_draw_emit_rec(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int
     (void)cb; (void)first; CHECK(rb == FOLD_BUF);
     rw[0] = p->count; rw[1] = 1; rw[2] = 0; rw[3] = 0; rw[4] = 0;
     if (t_nj < JMAX) t_j[t_nj++] = (jent){ctx, 2, p->count, 1, rec_of(ro), p->ibo};
+    cnt_add(p->count);
     return 0;
 }
 int etr_vkn_draw_emit_run(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *first, const etr_vkn_mx *fx, uint32_t n, VkBuffer cbuf, VkDeviceSize coff, VkBuffer rbuf, VkDeviceSize roff) {
     (void)cb; (void)fx; (void)rbuf; (void)roff;
     CHECK(cbuf == FOLD_BUF || (cbuf == (VkBuffer)(uintptr_t)0x99 && !first->cls));   // ([5.4в] a MIN run without "в" conditions: its commands in the ring)
     if (t_nj < JMAX) t_j[t_nj++] = (jent){ctx, 1, first->count, n, cbuf == FOLD_BUF ? rec_of(coff) : UINT32_MAX, first->ibo};
+    for (uint32_t c = 0; c < n; c++) cnt_add(cbuf == FOLD_BUF ? rcd(rec_of(coff) + c)[0] : ((const uint32_t *)(const void *)(t_ring + coff))[5 * c]);   // [5.5f.7]
     return 0;
 }
 
@@ -323,6 +332,59 @@ static void run_min(void) {
     CHECK_EQ(etr_vkn_pre2_take_min(4, (VkCommandBuffer)(uintptr_t)0x704, &(etr_vkn_pkt){0}, &(etr_vkn_mx){0}, ETR_SORT_C_MIN), 0);   // (off)
     printf("min: ok\n");
 }
+// ---- [5.5f.7 2.12] review 10: no held draw lost when memory runs out
+static int cnt_once(uint32_t c0, int n) {   // the counts c0 .. c0 + n - 1 each exactly once, nothing else
+    int ok = t_ncnt == n;
+    for (int k = 0; k < n && ok; k++) { int m = 0; for (int i = 0; i < t_ncnt; i++) m += t_cnt[i] == c0 + (uint32_t)k; ok = m == 1; }
+    return ok;
+}
+static void oom_reset(int min_mode) {
+    etr_vkn_pre2_test_reset(1, 0, 0); etr_vkn_pre2_test_min(min_mode, 1); etr_vkn_merge_test_series_free(); t_fmode = 1;   // (every list's memory freed: the frame allocates again)
+}
+static void oom_min(int ctx, int n) {   // n MIN draws without their full sets (the phone's 5.15б); a draw the list did not take goes its own way (the draw path's record)
+    VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)(0x700 + ctx);
+    t_nj = 0; t_ncnt = 0;
+    for (int k = 0; k < n; k++) {
+        etr_vkn_pkt p; etr_vkn_mx x; mkmin(&p, &x, k & 1, k, k % 3 == 2); p.set = VK_NULL_HANDLE;
+        if (!etr_vkn_pre2_take_min(ctx, cb, &p, &x, ETR_SORT_C_MIN)) cnt_add(p.count);   // (not taken: drawn alone by the draw path)
+    }
+    etr_vkn_pre2_flush(ctx, ETR_PRE2_W_PASS);
+}
+static void run_oom(void) {
+    mp_init();
+    static const int kn[2] = {12, 1};
+    int tried = 0, failed_any = 0;
+    for (int q = 0; q < 2; q++) {
+        const int n = kn[q];
+        oom_reset(1); fa_count(); oom_min(9, n); const uint64_t calls = fa_calls(); fa_disarm();
+        CHECK(calls >= 2); CHECK(cnt_once(3, n));
+        for (uint64_t k = 1; k <= calls + 1; k++) {
+            oom_reset(1);
+            const uint64_t ns0 = etr_vkn_merge_stat("noset");
+            fa_arm(k, 1); oom_min(9, n); const uint64_t nf = fa_failed(); fa_disarm();
+            tried++; failed_any += nf > 0;
+            const int ok = cnt_once(3, n);
+            CHECK(ok); CHECK_EQ(etr_vkn_pre2_stat("min:lost"), 0); CHECK_EQ(etr_vkn_merge_stat("noset") - ns0, 0); CHECK_EQ(etr_vkn_pre2_held(9), 0);
+            if (!ok) printf("oom: MIN frame of %d, allocation %llu of %llu failed: %d commands recorded\n", n, (unsigned long long)k, (unsigned long long)calls, t_ncnt);
+        }
+        // every allocation fails from the k-th on
+        for (uint64_t k = 1; k <= calls; k++) {
+            oom_reset(1); fa_arm(k, 0); oom_min(9, n); fa_disarm();
+            CHECK(cnt_once(3, n)); CHECK_EQ(etr_vkn_pre2_stat("min:lost"), 0);
+        }
+    }
+    // EQUAL: 10 held surfaces (N = 0), two programs; the GPU's apply and the records as frame() checks them (each surface one command)
+    for (int s = 0; s < 10; s++) g_pred[s] = s % 3 == 0;
+    oom_reset(0); fa_count(); frame(5, 10, 0, 1, NULL); const uint64_t calls = fa_calls(); fa_disarm();
+    for (uint64_t k = 1; k <= calls + 1; k++) {
+        for (int all = 0; all < 2; all++) {
+            oom_reset(0);
+            fa_arm(k, all ? 0 : 1); const uint64_t d = frame(5, 10, 0, 1, NULL); fa_disarm();
+            CHECK_EQ(d, 0x249); CHECK_EQ(etr_vkn_pre2_stat("lost"), 0);
+        }
+    }
+    printf("oom: %d frames with one allocation failed (%d of them hit), MIN 12 / 1 and EQUAL 10: every draw recorded once\n", tried, failed_any);
+}
 int main(void) {
     run_sig();
     run_group2();
@@ -332,6 +394,7 @@ int main(void) {
     run_groups();
     run_verify();
     run_threads();
+    run_oom();   // [5.5f.7]
     printf("etr_vkn_pre2_test: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

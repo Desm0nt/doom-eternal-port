@@ -9,6 +9,9 @@
 //   threads   creators / binders / viewers / releasers at once (TSan build);
 //   fence     [5.5f.8 2.12] a released image waits for the grace AND for the submits queued before its release (vkn_mtf, stubbed here):
 //             past the grace with that serial unfinished it stays (counted), once it finished it goes exactly once.
+//   oom       [5.5f.7 2.12] (review 25, 26; the failing allocator, vkn_fail_alloc.h) a chunk whose range list cannot be allocated: the bind
+//             fails cleanly (lazy, no memory), no chunk and no Vulkan allocation left; a fragmented chunk (every other image released) with
+//             every allocation failing: releasing all the rest gives every range back - bytes used 0, the chunk empty, freed as before.
 // Ends with "vkn_heap_test: N checks passed" (exit 0). Build + run: tests/vkn_host_test.sh.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -20,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "vkn_fail_alloc.h"   // [5.5f.7] (linked with -Wl,--wrap=malloc,--wrap=realloc,--wrap=calloc: vkn_host_test.sh; before the mock: its own allocations never fail)
 #include "vkn_mock_vk.h"
 #include "../vkn.h"
 #include "../vkn_heap.h"
@@ -125,6 +129,54 @@ static void test_fence(void) {
     vkn_heap_set_grace_ms(VKN_HEAP_GRACE_MS);
 }
 
+// [5.5f.7 2.12] review 25 / 26
+static void test_oom(void) {
+    vkn_heap_set_grace_ms(0);
+    vkn_heap_collect(1);
+    vkn_heap_stats s0, s; vkn_heap_stats_get(&s0);
+    const uint64_t mem0 = mk_live(MK_MEMORY);
+    // 25: the first chunk of a memory type is made inside the bind; its range list fails -> lazy (no memory), nothing left
+    vkn_img_desc d = d2(16, 16, 1);
+    vkn_img *a = vkn_img_create(&d, 600, NULL); CHECK(a != NULL); if (!a) return;
+    int refused = 0;
+    for (uint64_t k = 1; k <= 3; k++) {
+        fa_arm(k, 1); const int r = vkn_img_bind(a); const uint64_t nf = fa_failed(); fa_disarm();
+        if (r) { if (!nf) break; continue; }   // (bound: k past the bind's allocations)
+        refused++; CHECK(nf == 1); CHECK_EQ(a->lazy_reason, VKN_LAZY_NOMEM);
+        vkn_heap_stats_get(&s); CHECK_EQ(s.chunks, s0.chunks); CHECK_EQ(mk_live(MK_MEMORY), mem0);
+    }
+    CHECK(refused >= 1);
+    if (!a->bound) CHECK_EQ(vkn_img_bind(a), 1);
+    vkn_heap_stats_get(&s); CHECK_EQ(s.chunks, s0.chunks + 1); CHECK_EQ(mk_live(MK_MEMORY), mem0 + 1);
+    // 26: a fragmented chunk (32 images of 8 KB in the 4 MB chunk, every fourth one released: 8 free ranges between taken ones), then every
+    // allocation fails and the images between them go: each of 2, 6, 10, .. is a new free range with taken neighbours (the list must grow -
+    // it used to realloc there and lose the range on a failure), then the rest (merges)
+    enum { NI = 32 };
+    vkn_img *im[NI];
+    for (int i = 0; i < NI; i++) { vkn_img_desc e = d2(16, 16, 1); im[i] = vkn_img_create(&e, 700 + (uint64_t)i, NULL); CHECK(im[i] && vkn_img_bind(im[i]) == 1); }
+    for (int i = 0; i < NI; i += 4) vkn_img_release(im[i]);
+    vkn_heap_collect(0);
+    fa_arm(1, 0);   // from now on no allocation succeeds
+    for (int i = 2; i < NI; i += 4) vkn_img_release(im[i]);
+    vkn_heap_collect(0);
+    for (int i = 1; i < NI; i += 2) vkn_img_release(im[i]);
+    vkn_img_release(a);
+    vkn_heap_collect(0);
+    const uint64_t nf = fa_failed(); fa_disarm();
+    vkn_heap_stats_get(&s);
+    CHECK_EQ(s.imgs_pending, 0); CHECK_EQ(s.bound_bytes, s0.bound_bytes); CHECK_EQ(s.chunk_used, 0);   // every range back
+    CHECK_EQ(s.chunks, s0.chunks + 1);   // the first chunk of the type stays (as before)
+    // the chunk is whole again: an image of the whole chunk's half fits without a new allocation
+    vkn_img_desc big = d2(256, 256, 1); vkn_img *b = vkn_img_create(&big, 800, NULL);
+    CHECK(b && vkn_img_bind(b) == 1); CHECK_EQ(mk_live(MK_MEMORY), mem0 + 1);
+    if (b) vkn_img_release(b);
+    vkn_heap_collect(1);
+    vkn_heap_stats_get(&s); CHECK_EQ(s.chunk_used, 0); CHECK_EQ(mk_live(MK_MEMORY), mem0);
+    printf("oom: bind refused cleanly %d time(s); a fragmented chunk freed with every allocation failing (%llu failed): bytes used %llu\n", refused,
+           (unsigned long long)nf, (unsigned long long)s.chunk_used);
+    vkn_heap_set_grace_ms(VKN_HEAP_GRACE_MS);
+}
+
 static void test_samplers(void) {
     VkSamplerCreateInfo a; memset(&a, 0, sizeof a); a.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO; a.magFilter = VK_FILTER_LINEAR; a.maxLod = 13;
     VkSamplerCreateInfo b = a; b.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -209,6 +261,7 @@ int main(void) {
     test_formats();
     test_images();
     test_fence();   // [5.5f.8]
+    test_oom();     // [5.5f.7]
     test_samplers();
     test_heap();
     test_modules();

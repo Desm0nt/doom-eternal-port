@@ -55,47 +55,62 @@ int vkn_fmt_is_compressed(VkFormat f) {
 
 // ---------------------------------------------------------------- image memory: chunks with first-fit free ranges
 typedef struct { uint64_t off, size; } frange;
-typedef struct chunk { VkDeviceMemory mem; uint64_t size, used; uint32_t mtype; frange *fr; uint32_t nfr, capfr; uint8_t dedicated, live; } chunk;
+// [5.5f.7 2.12] (review 26) nblk: ranges taken. The free ranges are maximal (a give merges with both neighbours), so two of them have a taken
+// one between: nfr <= nblk + 1. fr_take keeps capfr >= nblk + 1 after every take (its own realloc - a take may fail), so a give - after it
+// nfr <= nblk - 1 + 1 - never needs memory: a range always comes back
+typedef struct chunk { VkDeviceMemory mem; uint64_t size, used; uint32_t mtype; frange *fr; uint32_t nfr, capfr, nblk; uint8_t dedicated, live; } chunk;
 static chunk *g_ch; static uint32_t g_nch, g_capch;
+static int fr_room(chunk *c, uint32_t need) {   // capfr >= need (0) or -1 (no memory: nothing changed)
+    if (c->capfr >= need) return 0;
+    uint32_t cap = c->capfr * 2 + 4; if (cap < need) cap = need;
+    frange *n = realloc(c->fr, sizeof *n * cap); if (!n) return -1;
+    c->fr = n; c->capfr = cap; return 0;
+}
 static int fr_take(chunk *c, uint64_t need, uint64_t align, uint64_t *off) {
+    if (fr_room(c, c->nblk + 2)) return -1;   // [5.5f.7] (after this take: nblk + 1 taken, room for nblk + 2 free ranges = a split now and any give later)
     for (uint32_t i = 0; i < c->nfr; i++) {
         const uint64_t a = (c->fr[i].off + align - 1) & ~(align - 1), end = c->fr[i].off + c->fr[i].size;
         if (a + need > end) continue;
         const frange r = c->fr[i];
         // [r.off, a) stays free, [a + need, end) stays free
-        if (a > r.off && a + need < end) {   // split in two
-            if (c->nfr == c->capfr) { frange *n = realloc(c->fr, sizeof *n * (c->capfr * 2 + 4)); if (!n) return -1; c->fr = n; c->capfr = c->capfr * 2 + 4; }
+        if (a > r.off && a + need < end) {   // split in two (room: above)
             memmove(&c->fr[i + 2], &c->fr[i + 1], sizeof *c->fr * (c->nfr - i - 1)); c->nfr++;
             c->fr[i].size = a - r.off; c->fr[i + 1].off = a + need; c->fr[i + 1].size = end - a - need;
         } else if (a > r.off) c->fr[i].size = a - r.off;
         else if (a + need < end) { c->fr[i].off = a + need; c->fr[i].size = end - a - need; }
         else { memmove(&c->fr[i], &c->fr[i + 1], sizeof *c->fr * (c->nfr - i - 1)); c->nfr--; }
-        *off = a; c->used += need; return 0;
+        *off = a; c->used += need; c->nblk++; return 0;
     }
     return -1;
 }
-static void fr_give(chunk *c, uint64_t off, uint64_t size) {   // sorted insert + merge with both neighbours
+static void fr_give(chunk *c, uint64_t off, uint64_t size) {   // sorted insert + merge with both neighbours; [5.5f.7] never allocates (fr_take)
     uint32_t i = 0; while (i < c->nfr && c->fr[i].off < off) i++;
     const int left = i > 0 && c->fr[i - 1].off + c->fr[i - 1].size == off, right = i < c->nfr && off + size == c->fr[i].off;
     if (left && right) { c->fr[i - 1].size += size + c->fr[i].size; memmove(&c->fr[i], &c->fr[i + 1], sizeof *c->fr * (c->nfr - i - 1)); c->nfr--; }
     else if (left) c->fr[i - 1].size += size;
     else if (right) { c->fr[i].off = off; c->fr[i].size += size; }
-    else {
-        if (c->nfr == c->capfr) { frange *n = realloc(c->fr, sizeof *n * (c->capfr * 2 + 4)); if (!n) return; c->fr = n; c->capfr = c->capfr * 2 + 4; }   // (leaks the range on OOM)
-        memmove(&c->fr[i + 1], &c->fr[i], sizeof *c->fr * (c->nfr - i)); c->fr[i].off = off; c->fr[i].size = size; c->nfr++;
-    }
-    c->used -= size;
+    else if (c->nfr < c->capfr) { memmove(&c->fr[i + 1], &c->fr[i], sizeof *c->fr * (c->nfr - i)); c->fr[i].off = off; c->fr[i].size = size; c->nfr++; }
+    else { g_st.fr_lost++; vkn_logf(RED "heap: chunk free-range list full at a give (cannot happen: capfr %u, taken %u)", c->capfr, c->nblk); }   // (the range stays out of use; the counts below still drop)
+    c->used -= size; if (c->nblk) c->nblk--;
+    if (!c->used && c->fr && c->capfr) { c->nfr = 1; c->fr[0].off = 0; c->fr[0].size = c->size; }   // (empty: one whole range - also after the impossible case above)
 }
+// [5.5f.7 2.12] (review 25) everything the chunk needs is made before the memory is allocated, and the memory goes back if the table cannot grow
 static int chunk_new(uint32_t mtype, uint64_t size, int dedicated) {   // under g_mu; index or -1
+    frange *fr = NULL;
+    if (!dedicated && !(fr = malloc(sizeof *fr * 4))) { g_st.chunk_nomem++; return -1; }
+    uint32_t i = 0; while (i < g_nch && g_ch[i].live) i++;
+    if (i == g_capch) {
+        chunk *n = realloc(g_ch, sizeof *n * (g_capch * 2 + 8));
+        if (!n) { free(fr); g_st.chunk_nomem++; return -1; }
+        memset(n + g_capch, 0, sizeof *n * (g_capch + 8)); g_ch = n; g_capch = g_capch * 2 + 8;
+    }
     VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, size, mtype};
     VkDeviceMemory m = VK_NULL_HANDLE;
-    if (vkAllocateMemory(dev(), &ai, NULL, &m) != VK_SUCCESS) return -1;
-    uint32_t i = 0; while (i < g_nch && g_ch[i].live) i++;
-    if (i == g_capch) { chunk *n = realloc(g_ch, sizeof *n * (g_capch * 2 + 8)); if (!n) { vkFreeMemory(dev(), m, NULL); return -1; } memset(n + g_capch, 0, sizeof *n * (g_capch + 8)); g_ch = n; g_capch = g_capch * 2 + 8; }
+    if (vkAllocateMemory(dev(), &ai, NULL, &m) != VK_SUCCESS) { free(fr); return -1; }
     if (i == g_nch) g_nch++;
     chunk *c = &g_ch[i]; free(c->fr); memset(c, 0, sizeof *c);
     c->mem = m; c->size = size; c->mtype = mtype; c->dedicated = (uint8_t)dedicated; c->live = 1;
-    if (!dedicated) { c->fr = malloc(sizeof *c->fr * 4); c->capfr = 4; c->nfr = 1; c->fr[0].off = 0; c->fr[0].size = size; }
+    if (!dedicated) { c->fr = fr; c->capfr = 4; c->nfr = 1; c->fr[0].off = 0; c->fr[0].size = size; }
     if (dedicated) { g_st.dedicated++; g_st.dedicated_bytes += size; } else { g_st.chunks++; g_st.chunk_bytes += size; }
     return (int)i;
 }
@@ -126,6 +141,7 @@ vkn_img *vkn_img_create(const vkn_img_desc *d, uint64_t tag, const char **why) {
     if (!im) { vkDestroyImage(dev(), img, NULL); if (why) *why = "no host memory"; return NULL; }
     im->img = img; im->d = *d; im->d.w = ci.extent.width; im->d.h = ci.extent.height; im->d.d = ci.extent.depth; im->d.levels = ci.mipLevels; im->d.layers = ci.arrayLayers; im->d.samples = ci.samples;
     im->tag = tag; im->chunk = -1; im->lazy_reason = VKN_LAZY_OFF;
+    static _Atomic uint64_t s_uid; im->uid = atomic_fetch_add_explicit(&s_uid, 1, memory_order_relaxed) + 1;   // [5.5f.9]
     VkMemoryRequirements r; memset(&r, 0, sizeof r); vkGetImageMemoryRequirements(dev(), img, &r);
     im->need = r.size; im->align = r.alignment ? r.alignment : 1; im->type_bits = r.memoryTypeBits;
     pthread_mutex_lock(&g_mu);
@@ -575,7 +591,9 @@ void vkn_heap_shutdown(void) {
     g_nfmt = 0; g_init = 0;
 }
 void vkn_heap_stats_get(vkn_heap_stats *s) {
-    pthread_mutex_lock(&g_mu); *s = g_st; pthread_mutex_unlock(&g_mu);
+    pthread_mutex_lock(&g_mu); *s = g_st;
+    s->chunk_used = 0; for (uint32_t i = 0; i < g_nch; i++) if (g_ch[i].live && !g_ch[i].dedicated) s->chunk_used += g_ch[i].used;   // [5.5f.7]
+    pthread_mutex_unlock(&g_mu);
     pthread_mutex_lock(&g_samp_mu); s->samplers = g_nsamp; pthread_mutex_unlock(&g_samp_mu);
     s->sampler_gets = atomic_load(&a_samp_gets); s->sampler_refused = atomic_load(&a_samp_ref);
     s->heaps = atomic_load(&a_heaps); s->heap_writes = atomic_load(&a_hwrites); s->heap_out = atomic_load(&a_hout);

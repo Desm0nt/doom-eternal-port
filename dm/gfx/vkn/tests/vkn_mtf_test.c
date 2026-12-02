@@ -21,6 +21,11 @@
 //             clears folded into loadOp CLEAR, a clear inside an open pass = vkCmdClearAttachments, a clear no pass takes = an image
 //             clear, a partial (scissored) one = a clear-only pass, reopen of the same set counted, the pass log, framebuffers freed
 //             with their ring slot; passes on 13 contexts from 5 threads at once (TSan).
+//   fbcache   [5.5f.9 2.12] (review 28, 29) 150 passes in one recording of one context over 6 targets, 4 frames on both ring slots: every
+//             begin opens (the 128 limit gone: the last draws and clears recorded), =1 makes one framebuffer a key (6) and finds it again in
+//             later recordings and slots, =0 one a begin (as before); an image released and another made (the same address may come back):
+//             a new framebuffer (the key holds the image's serial), the validator sees no dead view; a framebuffer unused for a few
+//             recordings goes, never one a pending submit uses (the mock fails a destroy while a submission uses it).
 //   [5.5f.1 2.12] the completion model (review 01, 02; an outside review's mock, which fails on the old code):
 //   failkeep  submit N-1 in flight, submit N fails (out of memory): neither counts as done, the next begin of N-1's buffer waits for its fence
 //             (no reset of a buffer in flight);
@@ -335,6 +340,7 @@ static void test_prologue(void) {
 }
 // the pass rules on one context, recorded and submitted alone
 static void test_rules(void) {
+    vkn_rp_fbcache_set(0);   // [5.5f.9] (the framebuffers of a slot as before: gone at its next begin; the cache: test_fbcache)
     vkn_rp_stats a, b; vkn_rp_stats_get(&a);
     vkn_img *x = mkimg(VK_FORMAT_R8G8B8A8_UNORM, 32, 32, RT), *y = mkimg(VK_FORMAT_R8G8B8A8_UNORM, 32, 32, RT), *z = mkimg(VK_FORMAT_D32_SFLOAT_S8_UINT, 32, 32, DS);
     const uint32_t slot = 0;
@@ -387,6 +393,7 @@ static void test_rules(void) {
     vkn_img *st = mkimg(VK_FORMAT_R32_UINT, 8, 8, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
     CHECK_EQ(vkn_rp_rest(st), VK_IMAGE_LAYOUT_GENERAL); CHECK_EQ(vkn_rp_rest(x), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     const VkViewport v = vkn_rp_viewport(0, 0, 1280, 720, 0, 1); CHECK(v.y == 720 && v.height == -720);
+    vkn_rp_fbcache_set(1);
 }
 
 // [ghost 27.11] two scissored clears of one target before its pass begins: the old path runs each at once, so both rectangles are cleared;
@@ -581,6 +588,62 @@ static void test_fb(void) {
         CHECK_EQ(b.begins - a.begins, on ? 4u : 2u);
     }
     vkn_rp_fbbreak_set(1); vkn_rp_fbdepth_set(1);
+}
+// [5.5f.9 2.12] the framebuffer cache (review 28, 29)
+static void fbc_rec(vkn_rp_rec *r, int c, uint32_t slot, vkn_img **t, int nt, int npass) {
+    vkn_mtf_wait(g_slot_serial[c][slot], UINT64_MAX);
+    VkCommandBuffer cb = vkn_mtf_begin((uint32_t)c, slot); vkn_rp_rec_begin(r, cb, slot);
+    int bad = 0;
+    for (int j = 0; j < npass; j++) {
+        vkn_rp_att a = {t[j % nt], 0, 0, 0};
+        vkn_rp_targets(r, 1, &a, NULL);
+        if (vkn_rp_inside(r, NULL)) bad++;                                    // a draw: the pass begins
+        if (j % 7 == 0) { const VkClearColorValue cv = {{0.1f * (float)(j % 10), 0, 0, 1}}; vkn_rp_clear_color(r, 0, &cv, 0xf); }   // a clear inside it
+    }
+    CHECK_EQ(bad, 0);
+    vkn_rp_rec_close(r); vkn_mtf_end((uint32_t)c); g_slot_serial[c][slot] = vkn_mtf_queue((uint32_t)c); vkn_mtf_flush();
+}
+static void test_fbcache(void) {
+    enum { NT = 6, NP = 150, C = 4 };
+    vkn_rp_rec *r = g_rec[C];
+    vkn_img *t[NT]; for (int i = 0; i < NT; i++) { t[i] = mkimg(VK_FORMAT_R8G8B8A8_UNORM, 32, 32, RT); CHECK(t[i] && t[i]->bound); }
+    for (int fc = 0; fc < 2; fc++) {
+        vkn_rp_fbcache_set(fc);
+        vkn_rp_stats a, b; vkn_rp_stats_get(&a);
+        const uint64_t e0 = mk_errors, v0 = mk_val_errors;
+        for (int f = 0; f < 4; f++) fbc_rec(r, C, (uint32_t)f & 1, t, NT, NP);
+        CHECK(vkn_mtf_wait(vkn_mtf_queued(), UINT64_MAX));
+        vkn_rp_stats_get(&b);
+        CHECK_EQ(b.begins - a.begins, 4 * NP); CHECK_EQ(b.fb_fail - a.fb_fail, 0);
+        if (fc) { CHECK_EQ(b.fb_made - a.fb_made, NT); CHECK_EQ(b.fb_hits - a.fb_hits, 4 * NP - NT); }
+        else { CHECK_EQ(b.fb_made - a.fb_made, 4 * NP); CHECK_EQ(b.fb_hits - a.fb_hits, 0); }
+        CHECK_EQ(mk_errors, e0); CHECK_EQ(mk_val_errors, v0);
+        printf("fbcache: FBCACHE=%d: %d passes in one recording x 4, framebuffers made %llu, found again %llu, refused %llu\n", fc, NP,
+               (unsigned long long)(b.fb_made - a.fb_made), (unsigned long long)(b.fb_hits - a.fb_hits), (unsigned long long)(b.fb_fail - a.fb_fail));
+    }
+    // =1: an image goes, another comes (its vkn_img may sit at the same address): a framebuffer of its own, no dead view
+    vkn_rp_fbcache_set(1);
+    vkn_rp_stats a, b; vkn_rp_stats_get(&a);
+    const uint64_t e0 = mk_errors, v0 = mk_val_errors;
+    vkn_img *old = t[0];
+    CHECK(vkn_mtf_wait(vkn_mtf_queued(), UINT64_MAX));
+    vkn_heap_set_grace_ms(0); vkn_img_release(old); vkn_heap_collect(0); vkn_heap_set_grace_ms(VKN_HEAP_GRACE_MS);
+    t[0] = mkimg(VK_FORMAT_R8G8B8A8_UNORM, 32, 32, RT); CHECK(t[0] && t[0]->bound);
+    for (int f = 0; f < 4; f++) fbc_rec(r, C, (uint32_t)f & 1, t, NT, 12);
+    CHECK(vkn_mtf_wait(vkn_mtf_queued(), UINT64_MAX));
+    vkn_rp_stats_get(&b);
+    CHECK_EQ(b.fb_made - a.fb_made, 1);   // the new image's
+    CHECK_EQ(mk_errors, e0); CHECK_EQ(mk_val_errors, v0);
+    // one target for a while: the others' framebuffers (and the dead image's) go; the live count of the context's falls
+    const uint64_t live0 = mk_live(MK_FB);
+    for (int f = 0; f < 12; f++) fbc_rec(r, C, (uint32_t)f & 1, t, 1, 3);
+    CHECK(vkn_mtf_wait(vkn_mtf_queued(), UINT64_MAX));
+    vkn_rp_stats_get(&b);
+    CHECK(mk_live(MK_FB) + (NT - 1) <= live0); CHECK(b.fb_evicted - a.fb_evicted >= NT);
+    CHECK_EQ(mk_errors, e0); CHECK_EQ(mk_val_errors, v0);
+    printf("fbcache: an image replaced -> 1 framebuffer made; one target for 12 recordings -> evicted %llu, live %llu -> %llu\n",
+           (unsigned long long)(b.fb_evicted - a.fb_evicted), (unsigned long long)live0, (unsigned long long)mk_live(MK_FB));
+    vkn_heap_set_grace_ms(0); for (int i = 0; i < NT; i++) vkn_img_release(t[i]); vkn_heap_set_grace_ms(VKN_HEAP_GRACE_MS);
 }
 // [ghost5 28.11] DM_VK_NATIVE_FBDEPTH: a draw sampling the depth of its own open pass that the pass has not written. =1: the pass ends
 // first when it holds a draw that does not read that depth; the reader reopens with LOAD; the next reader of the run reads in place
@@ -948,6 +1011,7 @@ int main(void) {
     test_ghost();
     test_fb();
     test_fbdepth();
+    test_fbcache();   // [5.5f.9]
     test_depth_general();   // [ghostfix]
     test_stamps();   // [ovl 27.11]
     test_split();    // [P3]
