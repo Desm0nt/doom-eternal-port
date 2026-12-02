@@ -332,7 +332,7 @@ void etr_vkn_after_load(void) {
     if (g_mode == VKN_NATIVE) etr_vkn_parrec_install((uint8_t *)m->base, m->size);   // [P3] hle_etr_vkn_parrec.c (DM_VK_NATIVE_PARREC)
     etr_vkn_lod_install((uint8_t *)m->base, m->size);   // [lod 29.11] hle_etr_vkn_lod.c: entry notes of the LOD jobs (census only)
     if (etr_vkn_smerge_install) etr_vkn_smerge_install();   // [5.4а 30.11] hle_etr_vkn_smerge.c: reads the LOD job block (census only)
-    if (etr_vkn_tpp_install) etr_vkn_tpp_install((uint8_t *)m->base, m->size);   // [5.9 2.12] hle_etr_vkn_tpp.c: the census (off by default) and DM_VK_NATIVE_LODBIAS (0 by default)
+    if (etr_vkn_tpp_install) etr_vkn_tpp_install((uint8_t *)m->base, m->size);   // [5.9 2.12] hle_etr_vkn_tpp.c: the census (off by default) and DM_VK_NATIVE_LODBIAS (1 by default since 2.12, owner)
     if (g_mode == VKN_NATIVE) etr_vkn_prof_install();   // [2.8] DM_VK_NATIVE_PROF / _DUMP (hle_etr_vkn_prof.c)
     if (g_mode == VKN_NATIVE) { etr_vkn_view_install(); etr_vkn_fault_install(); }   // [С4/1 fast28] DM_VK_NATIVE_VIEWFIX; FAULTCHECK / ZEROSINK, the first-failure report
     if (g_mode == VKN_NATIVE) etr_vkn_stale_on();   // [pic29] DM_VK_NATIVE_STALE (hle_etr_vkn_stale.c)
