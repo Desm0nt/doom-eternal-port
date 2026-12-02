@@ -1,6 +1,6 @@
 // [ETERNAL 6.3, 3.12] Host test of the guest clock with DM_NATIVE_TIME (hle_os.c + hle_ntime.c): WSL gcc, plain / ASan + UBSan / TSan.
 // The arm64 block + routine is checked separately in an emulator (ntime_fast_emu.py); here "a fast read" is the routine's formula in C:
-// state word clear -> dm_ntime_raw() - offset, else the gate (guest_tick()). On x86 the counter is CLOCK_MONOTONIC as a 1 GHz counter.
+// state word clear -> dm_ntime_raw() - offset, else the gate (dm_guest_tick()). On x86 the counter is CLOCK_MONOTONIC as a 1 GHz counter.
 // Run: etr_ntime_test.sh (modes: 1 = DM_NATIVE_TIME=1, 0 = DM_NATIVE_TIME=0, c = DM_NATIVE_TIME=1 + DM_TIME_CENSUS=1)
 #include "hle.h"
 #include "hle_ntime.h"
@@ -27,7 +27,7 @@ static uint64_t read_any(int fast) {   // one guest counter read: as the rewritt
         const uint64_t r = dm_ntime_raw(); if (atomic_load_explicit(&dm_tick_state[0], memory_order_acquire) != st) continue;
         return r - st;
     }
-    guest_clock_read_wait(); return guest_tick();
+    guest_clock_read_wait(); return dm_guest_tick();
 }
 static int is_slow(void) { return (atomic_load(&dm_tick_state[0]) & DM_TICK_SLOW) != 0; }
 
@@ -59,7 +59,7 @@ int main(int argc, char **argv) {
         CHECK(a <= b && b <= c, "fast / gate / fast not in order: %llu %llu %llu", (unsigned long long)a, (unsigned long long)b, (unsigned long long)c);
         if (c - a > 19200 * 50) { CHECK(0, "reads 50 ms apart: %llu", (unsigned long long)(c - a)); break; }
     }
-    { const uint64_t t = guest_tick(), ns = guest_ns(), t2 = guest_tick();
+    { const uint64_t t = dm_guest_tick(), ns = guest_ns(), t2 = dm_guest_tick();
       CHECK(ns * 12 / 625 + 1 >= t && ns * 12 / 625 <= t2 + 1, "guest_ns %llu and guest_tick %llu..%llu disagree", (unsigned long long)ns, (unsigned long long)t, (unsigned long long)t2); }
     // 2. a freeze: the blocks take the gate, the value stands; thawed: the clock goes on from the frozen value, no jump
     const uint64_t before = read_any(1);

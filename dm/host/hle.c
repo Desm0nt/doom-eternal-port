@@ -90,7 +90,7 @@ uint64_t gate_dispatch(uint64_t ret_addr, uint64_t *regs) {
         if (g->ret == ret_addr) switch (g->kind) {
             case G_CNTPCT: case G_CNTVCT: {
                 guest_clock_read_wait();   // [front] waits while the pause menu holds the game
-                uint64_t t = guest_tick();    // 19.2 MHz 系统计数器；原指令 mrs xN, cntpct_el0，arg = N | 19.2 MHz system counter; original instruction mrs xN, cntpct_el0, arg = N
+                uint64_t t = dm_guest_tick();    // 19.2 MHz 系统计数器；原指令 mrs xN, cntpct_el0，arg = N | 19.2 MHz system counter; original instruction mrs xN, cntpct_el0, arg = N
                 regs[g->arg] = t;
                 if (dm_ntime_census_on()) dm_ntime_count_gate((unsigned)(g - g_gate), g->ret, g->orig);   // [6.3] DM_TIME_CENSUS
                 return t;

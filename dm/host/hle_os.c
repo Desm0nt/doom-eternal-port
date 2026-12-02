@@ -98,7 +98,7 @@ static uint64_t wall_guest_ns(void) { const uint64_t v = wall_guest_raw(); retur
 uint64_t guest_ns(void) { return atomic_load(&g_gdet_on) ? atomic_load(&g_gdet) : wall_guest_ns(); }
 // The 19.2 MHz system counter the guest reads (the cntpct gates, svc GetSystemTick): =1 the tick value itself (the same number the
 // rewritten blocks compute), =0 guest_ns() x 12 / 625 as before
-uint64_t guest_tick(void) {
+uint64_t dm_guest_tick(void) {
     if (atomic_load(&g_gdet_on)) return atomic_load(&g_gdet) * 12 / 625;
     const uint64_t v = wall_guest_raw(); return g_gnt ? v : v * 12 / 625;
 }

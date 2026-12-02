@@ -16,6 +16,7 @@ struct dm_flags g_flag; module_t g_mod[MAX_MOD]; int g_nmod;
 void dm_backtrace(uint64_t fp) { (void)fp; }
 uint64_t dm_entropy64(void) { return 4; }
 void dm_eternal_gprintf_patch(void *m) { (void)m; }
+void dm_etr_jobs_patch(module_t *m) { (void)m; }
 void dm_guest_write_prepare(void *p, size_t n) { (void)p; (void)n; }
 int dm_nativeos_sem_release(void) { return 0; }
 int dm_ntime_census_on(void) { return 0; }
@@ -24,7 +25,7 @@ void dm_nvn_alias_remapped(const void *p, size_t n, int apply) { (void)p; (void)
 int dm_nvn_phys_live(const void *p, size_t n) { (void)p; (void)n; return 0; }
 void dm_thread_wait_snapshot(void) {}
 void guest_clock_read_wait(void) {}
-uint64_t guest_tick(void) { return 0; }
+uint64_t dm_guest_tick(void) { return 0; }
 void hlecount_svc(int num) { (void)num; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
 uint64_t now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
