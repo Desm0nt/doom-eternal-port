@@ -18,6 +18,11 @@
 //             storage buffer, runs the twin on the copy, the real dispatch, copies out, the compare shader, a host barrier - legal for the
 //             validator; three frames later equal / DIFFER counted (the result block poked); a dispatch with a storage image is not compared;
 //             the first 8 dispatches and every DM_VK_NATIVE_WIDEBALLOT_EVERY-th after.
+//   clu 0/1/2 [5.6 2.12] DM_VK_NATIVE_CLUSTER on a bundle with the bin's binding table (hle_etr_vkn_clu.c aliased to its key): =1 the
+//             module is OUR words (a module of their size, none of the game's), its dispatches counted as ours; =0 the game's words; =2 the
+//             game's module is the real one and ours its twin: a verified dispatch copies only the four outputs, joined by buffer (two
+//             bindings over one range = one copy, the twin's descriptors at their places in it), the twin on the copies, the real one,
+//             the joined ranges out, one compare a range - legal for the validator; equal / DIFFER by position counted three frames later.
 // Build + run: dm/host/tests/etr_vkn_test.sh (this test links the package's files and the core, not hle_etr_vkn.c).
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -35,6 +40,7 @@
 #include "../hle_etr_vkn_rec_ops.h"
 #include "../hle_etr_vkn_view.h"    // [С4/1 fast28]
 #include "../hle_etr_vkn_fault.h"
+#include "../hle_etr_vkn_clu.h"     // [5.6 2.12]
 
 static int g_checks, g_fails;
 #define CHECK(c) do { g_checks++; if (!(c)) { g_fails++; fprintf(stdout, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -668,6 +674,102 @@ static void test_ssbo_widen0(void) {
     CHECK(dw && dw->range == 256 * 1024); CHECK_EQ(etr_vkn_comp_stat("ssbo_rest"), 1);
     submit(cb); CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
 }
+// ---------------------------------------------------------------- [5.6 2.12] our cluster binning (hle_etr_vkn_clu.c)
+static int count_modules_of(size_t bytes) {   // live shader modules of this code size
+    int n = 0; pthread_mutex_lock(&mk_mu);
+    for (uint32_t i = 0; i < mk_nobj; i++) { const mk_obj *o = mk_obj_tab[i]; if (o->kind == MK_SMOD && o->live && o->size == bytes) n++; }
+    pthread_mutex_unlock(&mk_mu); return n;
+}
+static void test_clu(int mode) {
+    snprintf(g_dir, sizeof g_dir, "/tmp/etr_vkn_ops_clu%d_%d", mode, (int)getpid()); mkdir(g_dir, 0755);
+    char mv[4]; snprintf(mv, sizeof mv, "%d", mode); setenv("DM_VK_NATIVE_CLUSTER", mv, 1);
+    setenv("DM_VK_NATIVE_WIDEBALLOT_EVERY", "4", 1); setenv("DM_VK_NATIVE_SSBO_WIDEN", "0", 1);   // (the bound range = the size word)
+    g_mode_t = 1; setup_device(1); bundles();
+    // the bin's table (5ffdc1511671ad21): support 5, 16 storage buffers 11 + 6 i from words 16 + 4 i of uniform slot 0 (address, size at +2),
+    // the two decal depth maps 107 / 113 (texture 3, sampler 2), the pools 119 / 125, uniform slot 0 as c5 at 131, c1 at 137
+    static uint8_t ctrl[0x880], prog[112] __attribute__((aligned(16))); memset(ctrl, 0x38, sizeof ctrl);
+    xb b[23]; int nb = 0;
+    b[nb++] = (xb){5, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, 1392, 1, ~0u, ~0u, 0};
+    for (uint32_t i = 0; i < 16; i++) b[nb++] = (xb){11 + 6 * i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, 0, 11, 3u << 16 | (16 + 4 * i), ~0u, 0};
+    b[nb++] = (xb){107, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, 0, 9, 3u << 16 | 8, 3u << 16 | 9, 2u << 20 | 0x80000100u};
+    b[nb++] = (xb){113, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, 0, 9, 3u << 16 | 8, 3u << 16 | 9, 2u << 20 | 0x80000100u};
+    b[nb++] = (xb){119, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 64, 0, 12, 0, ~0u, 0x80000100u};
+    b[nb++] = (xb){125, VK_DESCRIPTOR_TYPE_SAMPLER, 64, 0, 13, 0, ~0u, 0};
+    b[nb++] = (xb){131, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, 65536, 2, 0, ~0u, 0};
+    b[nb++] = (xb){137, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, 65536, 4, 0, ~0u, 0};
+    spv_with((const uint32_t[][2]){{40, 5}, {50, 119}, {51, 125}}, 3);   // (the game's words: their pool arrays move to sets 1 / 2)
+    const uint64_t key = write_bundle(ctrl, 5, b, (uint32_t)nb, 256, g_spv, g_nspv);
+    etr_vkn_clu_test_reset(key);
+    CHECK_EQ(etr_vkn_clu_mode(), mode);
+    size_t own_n = 0; const uint32_t *own = etr_vkn_clu_words(key, &own_n);
+    CHECK(mode ? own != NULL && own_n > 1000 : own == NULL);
+    if (mode) { uint32_t ob[8]; CHECK_EQ(etr_vkn_clu_outputs(key, ob, 8), 4); CHECK(ob[0] == 71 && ob[1] == 83 && ob[2] == 95 && ob[3] == 101); }
+    mk_validate_on = 1;
+    etr_vkn_ops_install(NULL, 0);
+    reg *r = find("nvnProgramSetShaders"); CHECK(r && r->wrap);
+    *r->old = (void *)hle_pset;
+    { NVNshaderData sd[1]; memset(sd, 0, sizeof sd); sd[0].control = ctrl; ((fn_pset)r->wrap)(prog, 1, sd); }
+    etr_vkn_comp_drain();
+    CHECK_EQ(etr_vkn_comp_stat("ready"), 1);
+    const size_t ours = own_n * 4;
+    CHECK_EQ(etr_vkn_clu_stat(ETR_CLU_N_BUILT), mode == 1); CHECK_EQ(etr_vkn_clu_stat(ETR_CLU_N_TWIN), mode == 2); CHECK_EQ(etr_vkn_clu_stat(ETR_CLU_N_FAIL), 0);
+    if (mode) CHECK_EQ(count_modules_of(ours), 1);   // =1 the pipeline's module, =2 the twin's (the game's is the bundle's words)
+    CHECK_EQ(count_modules_of(g_nspv * 4), mode == 1 ? 0 : 1);
+    // slot 0's words: the depth maps (texture 3 | sampler 2); inputs at 0x20000 + 0x400 i; the outputs s10 / s12 side by side, s14 / s15 over one range
+    uint32_t *w = (uint32_t *)(g_mem + 0x1000); memset(w, 0, 0x400);
+    w[8] = 3; w[9] = 2;
+    for (uint32_t i = 0; i < 16; i++) {
+        uint64_t a = A(0x20000 + 0x400 * i); uint32_t n = 0x400;
+        if (i == 10) { a = A(0x10000); n = 0x100; } else if (i == 12) { a = A(0x10100); n = 0x100; }
+        else if (i == 14) { a = A(0x40000); n = 0x100; } else if (i == 15) { a = A(0x40000); n = 0x40; }
+        w[16 + 4 * i] = (uint32_t)a; w[17 + 4 * i] = (uint32_t)(a >> 32); w[18 + 4 * i] = n;
+    }
+    g_rec[0] = (struct etr_vkn_rec){new_cb(), 6, 0, 0, 0};
+    VkCommandBuffer cb = g_rec[0].cb; void *c = g_nvncb[0];
+    g_since = mk_seq;
+    images_to_layouts(cb);
+    const NVNbufferRange ub = {A(0x1000), 0x400};
+    NAT("nvnCommandBufferBindUniformBuffers", f_ubos)(c, 5, 0, 1, &ub);
+    NAT("nvnCommandBufferBindProgram", f_prog)(c, prog, NVN_SHADER_STAGE_COMPUTE_BIT);
+    NAT("nvnCommandBufferDispatchCompute", f_disp)(c, 3, 7, 3);
+    CHECK_EQ(etr_vkn_comp_stat("fail_set") + etr_vkn_comp_stat("fail_ssbo") + etr_vkn_comp_stat("fail_ubo") + etr_vkn_comp_stat("fail_failed"), 0);
+    CHECK_EQ(etr_vkn_clu_stat(ETR_CLU_N_DISP), mode == 1);
+    if (mode != 2) {
+        CHECK_EQ(count_ops(cb, MK_E_DISPATCH), 1); CHECK_EQ(count_ops(cb, MK_E_COPY_BUF), 0); CHECK_EQ(etr_vkn_comp_stat("wv_disp"), 0);
+    } else {
+        CHECK_EQ(count_ops(cb, MK_E_DISPATCH), 4);    // the twin, the real one, a compare for each of the two joined ranges
+        CHECK_EQ(count_ops(cb, MK_E_COPY_BUF), 4);    // two joined ranges in (for the twin), the same two out (the real result)
+        CHECK_EQ(etr_vkn_comp_stat("wv_k4_disp"), 1); CHECK_EQ(etr_vkn_comp_stat("wv_out_skip"), 0);
+        // the twin's set (the first compute set bound after the copies): the outputs in two ring blocks, at their places; the inputs where they lie
+        const mk_dw *o10 = NULL, *o12 = NULL, *o14 = NULL, *o15 = NULL, *i9 = NULL;
+        for (uint64_t sq = g_since; sq < mk_seq && !o10; sq++) {
+            const mk_ev *e = mk_ev_at(sq);
+            if (!e || e->cb != cb || e->op != MK_E_BIND_SETS) continue;
+            const VkDescriptorSet st = (VkDescriptorSet)(uintptr_t)e->a[1];
+            const mk_dw *d10 = mk_set_dw(st, 71, 0);
+            if (d10 && d10->buf != g_pool->buf) { o10 = d10; o12 = mk_set_dw(st, 83, 0); o14 = mk_set_dw(st, 95, 0); o15 = mk_set_dw(st, 101, 0); i9 = mk_set_dw(st, 65, 0); }
+        }
+        CHECK(o10 && o12 && o14 && o15 && i9);
+        if (o10 && o12 && o14 && o15 && i9) {
+            CHECK(o10->buf == o12->buf); CHECK_EQ(o12->off - o10->off, 0x100); CHECK_EQ(o10->range, 0x100);
+            CHECK(o14->buf == o15->buf); CHECK_EQ(o14->off, o15->off); CHECK_EQ(o15->range, 0x40);
+            CHECK(i9->buf == g_pool->buf); CHECK_EQ(i9->off, g_pool->buf_off + 0x20000 + 0x400 * 9);
+        }
+        void *res = etr_vkn_comp_wv_last(); CHECK(res != NULL);
+        NAT("nvnCommandBufferDispatchCompute", f_disp)(c, 3, 7, 3);
+        void *res2 = etr_vkn_comp_wv_last(); CHECK(res2 && res2 != res);
+        if (res2) ((uint32_t *)res2)[8 + 6] = 3;   // the second joined range: 3 words differ by position (the multiset words untouched)
+    }
+    submit(cb);
+    vkn_retire_all();
+    CHECK_EQ(etr_vkn_clu_stat(ETR_CLU_N_CMP), mode == 2 ? 2 : 0);
+    CHECK_EQ(etr_vkn_clu_stat(ETR_CLU_N_EQ), mode == 2); CHECK_EQ(etr_vkn_clu_stat(ETR_CLU_N_NE), mode == 2);
+    etr_vkn_comp_census();
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+}
+static void t_clu0(void) { test_clu(0); }
+static void t_clu1(void) { test_clu(1); }
+static void t_clu2(void) { test_clu(2); }
 static int run_child(void (*fn)(void), const char *name) {
     fflush(stdout); fflush(stderr);
     const pid_t p = fork();
@@ -689,6 +791,7 @@ int main(void) {
     bad += run_child(test_verify_off, "verify off");
     bad += run_child(test_wide, "wide");   // [wide ballot 26.11]
     bad += run_child(test_ssbo_widen0, "ssbo widen 0");   // [fast40]
+    bad += run_child(t_clu0, "clu 0"); bad += run_child(t_clu1, "clu 1"); bad += run_child(t_clu2, "clu 2");   // [5.6 2.12]
     printf("etr_vkn_ops_test: pure %d checks, %d failed; children failed %d -> %s\n", g_checks, g_fails, bad, g_fails || bad ? "FAILED" : "ok");
     return g_fails || bad ? 1 : 0;
 }
