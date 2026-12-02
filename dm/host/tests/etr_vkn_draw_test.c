@@ -43,6 +43,8 @@
 #include "../hle_etr_vkn_rec1.h"   // [5.15 30.11]
 #include "../hle_etr_vkn_vtx.h"    // [5.15д 1.12]
 #include "../hle_etr_vkn_hiz.h"    // [5.4г 1.12]
+#include "../hle_etr_vkn_shlib.h"  // [5.5f.6] etr_vkn_shlib_test_fail
+#include <errno.h>
 #include "../../gfx/vkn/vkn_hiz.h"
 #include <math.h>
 #include "../../gfx/vkn/tests/vkn_mock_vk.h"
@@ -314,6 +316,7 @@ static uint8_t *g_mem; static vkn_pool *g_pool;
 static sync_t g_slot_sync[CTX_N][2], g_frame_sync[2];
 static uint8_t g_tpool[64], g_spool[64];
 static int g_pools_late;   // [2.13] run_park: the programs are set before the texture / sampler pools exist
+static int g_fail_reads;   // [5.5f.6] run_transient: bundle reads during setup fail with EIO (a temporary failure)
 static void pools_init(void) {
     CHECK(((uint8_t (*)(void *, const void *, ptrdiff_t, int))i_tpinit)(g_tpool, NULL, 0, 100) == 1);
     CHECK(((uint8_t (*)(void *, const void *, ptrdiff_t, int))i_spinit)(g_spool, NULL, 0, 100) == 1);
@@ -336,6 +339,7 @@ static void setup(const char *cost) {
     for (int c = 0; c < CTX_N; c++) mktex(&g_tex[c], NVN_FORMAT_RGBA8, 64, 32, 100 + c);
     mktex(&g_tex[CTX_N], NVN_FORMAT_DEPTH32F_STENCIL8, 64, 32, 200); mktex(&g_tex[CTX_N + 1], NVN_FORMAT_RGBA8, 16, 16, 300);
     if (!g_pools_late) pools_init();
+    if (g_fail_reads) etr_vkn_shlib_test_fail(g_fail_reads, EIO);   // [5.5f.6] run_transient: the storage refuses every bundle read for a while
     const uint8_t *a[2] = {g_ctrl[0], g_ctrl[1]}, *b[1] = {g_ctrl[2]}, *c3[2] = {g_ctrl[0], g_ctrl[3]}, *d[2] = {g_ctrl[0], g_ctrl[4]}, *e[1] = {g_ctrl[5]};
     set_shaders(g_prog[0], 2, a); set_shaders(g_prog[1], 1, b); set_shaders(g_prog[2], 2, c3); set_shaders(g_prog[3], 2, d); set_shaders(g_prog[4], 1, e);
     etr_vkn_draw_drain(); etr_vkn_comp_drain();
@@ -610,6 +614,20 @@ static void run_park(void) {   // programs set before the pools' Initialize: par
     g_since = mk_seq; frame_draws(0);
     CHECK_EQ(etr_vkn_draw_stat("unparked"), 2); CHECK_EQ(etr_vkn_draw_stat("ready"), 3);
     CHECK_EQ(count_ops(g_cb7, MK_E_DRAW_IDX), 6);   // as run_draw: 4 of A, C, the byte draw
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+static void run_transient(void) {   // [5.5f.6 / review 18] every bundle read fails with EIO while the programs are set: parked, not failed; built at their first draw once readable
+    g_fail_reads = 100000;
+    setup(NULL);
+    CHECK_EQ(etr_vkn_draw_stat("ready"), 0); CHECK_EQ(etr_vkn_draw_stat("gfailed"), 0); CHECK(etr_vkn_draw_stat("gw_transient") >= 4);
+    CHECK_EQ(etr_vkn_draw_stat("gw_missing"), 0);   // (an EIO is not "no such file": D is not failed yet either)
+    etr_vkn_shlib_test_fail(0, 0); usleep(250000);   // readable again, past the program's retry pause
+    g_since = mk_seq; frame_draws(0);
+    CHECK_EQ(etr_vkn_draw_stat("ready"), 3); CHECK_EQ(etr_vkn_draw_stat("gw_missing"), 1);   // A, B, C built at their first draw; D: its bundle really is missing
+    CHECK_EQ(count_ops(g_cb7, MK_E_DRAW_IDX), 6);   // as run_draw: 4 of A, C, the byte draw
+    CHECK_EQ(etr_vkn_draw_stat("drop_failed"), 1);   // (D)
+    etr_vkn_draw_census();
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
     fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
 }
@@ -2573,6 +2591,7 @@ int main(void) {
     CHECK(run(run_fit, "run_fit", out, sizeof out) == 0); HAS("pool arrays fitted to the heap 1 in 1 programs (DM_VK_NATIVE_POOLFIT=1)"); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     CHECK(run(run_fit0, "run_fit0", out, sizeof out) == 0); HAS(RED "[vkn] draw: graphics program"); HAS("bindless heaps absent / too small (bundle ");
     CHECK(run(run_park, "run_park", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+    CHECK(run(run_transient, "run_transient", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("[5.5f.6] parked after a temporary read failure ");   // [5.5f.6]
     CHECK(run(run_copyfb, "run_copyfb", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     HAS("copied into the ring: index 1"); HAS("(lookup: no pool), game call site main+"); HAS("engine-own pool");
     CHECK(run(run_reuse, "run_reuse", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);   // [С4/1 26.11] crash27

@@ -1,0 +1,255 @@
+#version 450
+// [ETERNAL route B, roadmap 5.6 2.12] OUR cluster binning: replaces the game's combined `tilerasterbincompute` (bundle 5ffdc1511671ad21,
+// r_combinedTileBinning 1) in our compute path (hle_etr_vkn_clu.c, DM_VK_NATIVE_CLUSTER). Same bindings as the bundle (set 0: support 5,
+// the 16 storage buffers 11..101, the two decal depth maps 107 / 113, the bindless pools 119 / 125, uniform slot 2 = c5 at 131, c1 at 137),
+// same work split (x: 64 tiles of one bucket a group, y: the bucket = log2 of the tiles an entry covers, z: 0 decals / 1 lights / 2 boxes),
+// the same bits out. What the translated module carries and this one does not: the Maxwell address checks of the combined-type switch on
+// every load (the type is uniform per group here: three straight paths), the warp-aggregated atomics (ballot + 5 xor shuffles a store),
+// the emulated integer division, the per-thread scratch in shared memory, the dead light code on the decal path.
+// The arithmetic is the module's own, operation by operation (the same fma / mul / add / rcp / inversesqrt in the same order; the
+// generator decorates every float operation NoContraction as the translator does), so the bits agree with it exactly - DM_VK_NATIVE_
+// CLUSTER=2 checks that on the GPU. Its quirks are kept on purpose: the side "inside" test uses the side's first edge only (the loop of
+// the module re-reads vertex 1 / vertex 2 every round), the checked loads return 0 outside [base, base + size) of their buffer.
+// GENERATE the .inc after an edit: python -I tools/clu_bin_gen.py (glslangValidator -V, NoContraction pass, spirv-opt -O, spirv-val).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 5, std140) uniform support_buffer { uint _m0; uint _m1[8]; vec4 _m2; vec4 _m3; int _m4; float _m5[73]; ivec4 _m6; int _m7; } support_buffer_1;
+layout(set = 0, binding = 131, std140) uniform cp_c5 { vec4 _m0[4096]; } cp_c5_1;
+layout(set = 0, binding = 137, std140) uniform cp_c1 { vec4 _m0[4096]; } cp_c1_1;
+// decals: 0 entry counts, 3 buckets, 6 clipped hexahedra, 10 bits | lights: 1, 4, 7, 9 frusta, 11 view light index, 12 bits, 13 world light
+// index, 14 visible lights | boxes: 2, 5, 8, 15 bits
+layout(set = 0, binding = 11, std430) readonly buffer cp_s0 { uint _m0[]; } cp_s0_1;
+layout(set = 0, binding = 17, std430) readonly buffer cp_s1 { uint _m0[]; } cp_s1_1;
+layout(set = 0, binding = 23, std430) readonly buffer cp_s2 { uint _m0[]; } cp_s2_1;
+layout(set = 0, binding = 29, std430) readonly buffer cp_s3 { uint _m0[]; } cp_s3_1;
+layout(set = 0, binding = 35, std430) readonly buffer cp_s4 { uint _m0[]; } cp_s4_1;
+layout(set = 0, binding = 41, std430) readonly buffer cp_s5 { uint _m0[]; } cp_s5_1;
+layout(set = 0, binding = 47, std430) readonly buffer cp_s6 { uint _m0[]; } cp_s6_1;
+layout(set = 0, binding = 53, std430) readonly buffer cp_s7 { uint _m0[]; } cp_s7_1;
+layout(set = 0, binding = 59, std430) readonly buffer cp_s8 { uint _m0[]; } cp_s8_1;
+layout(set = 0, binding = 65, std430) readonly buffer cp_s9 { uint _m0[]; } cp_s9_1;
+layout(set = 0, binding = 71, std430) buffer cp_s10 { uint _m0[]; } cp_s10_1;
+layout(set = 0, binding = 77, std430) readonly buffer cp_s11 { uint _m0[]; } cp_s11_1;
+layout(set = 0, binding = 83, std430) buffer cp_s12 { uint _m0[]; } cp_s12_1;
+layout(set = 0, binding = 89, std430) readonly buffer cp_s13 { uint _m0[]; } cp_s13_1;
+layout(set = 0, binding = 95, std430) buffer cp_s14 { uint _m0[]; } cp_s14_1;
+layout(set = 0, binding = 101, std430) buffer cp_s15 { uint _m0[]; } cp_s15_1;
+layout(set = 0, binding = 107) uniform sampler2D cp_t_cb393221_20CFC3FA;
+layout(set = 0, binding = 113) uniform sampler2D cp_t_cb393221_20CFC3FB;
+layout(set = 0, binding = 119) uniform texture2D cp_t2d_cb0_40000000[65536];
+layout(set = 0, binding = 125) uniform sampler cp_s_cb0_40000000[65536];
+
+#define C5(i) cp_c5_1._m0[i]
+#define FU(x) floatBitsToUint(x)
+const float BIG = 1000000015047466219876688855040.0, NBIG = -1000000015047466219876688855040.0;   // the module's 1e30 / -1e30 literals
+
+// The clipped hexahedron of type t at byte `off` of its buffer. hxd: the loads the module makes straight (its binding = the address);
+// hxc: the checked ones (the base of the address table; 0 outside [base, base + size)).
+uint hxd(const uint t, uint off) {
+    const uint i = off >> 2;
+    return t == 0u ? cp_s6_1._m0[i] : t == 1u ? cp_s7_1._m0[i] : cp_s8_1._m0[i];
+}
+uint hxc(const uint t, uint off) {
+    const uint lo = t == 0u ? FU(C5(139).x) : t == 1u ? FU(C5(163).x) : FU(C5(193).z);
+    const uint sz = t == 0u ? FU(C5(139).z) : t == 1u ? FU(C5(163).z) : FU(C5(194).x);
+    if (off >= sz) return 0u;
+    const uint i = (off + (lo & 15u)) >> 2;
+    return t == 0u ? cp_s6_1._m0[i] : t == 1u ? cp_s7_1._m0[i] : cp_s8_1._m0[i];
+}
+vec3 vtx(const uint t, uint hoff, uint k) {   // vertices[k]: 16 bytes apart from byte 80
+    const uint o = hoff + 80u + (k << 4);
+    return vec3(uintBitsToFloat(hxc(t, o)), uintBitsToFloat(hxc(t, o + 4u)), uintBitsToFloat(hxc(t, o + 8u)));
+}
+// the bindless depth map of a handle word (c5[207].w = the sampler, c5[254].z / .w = the texture), texel (x, y) of level 0
+float pool_depth(uint lowword, int x, int y) {
+    const uint h = (FU(C5(207).w) << 20) | lowword;
+    return texelFetch(sampler2D(cp_t2d_cb0_40000000[min(h & 1048575u, 65535u)], cp_s_cb0_40000000[min(h >> 20, 65535u)]), ivec2(x, y), 0).x;
+}
+int scaled(int v, float s) { return s == 1.0 ? v : int(float(v) * s); }   // the support block's resolution scale of a bound texture
+
+// The light's sphere against the tile's frustum slice (between its two depths): 1 = may touch, 0 = separated. The game's test in our
+// form: the 8 corners are made again where they are needed instead of all held at once (fewer live values; each corner is the same
+// fma chain every time, so the same bits), the operand order of every fma / mul as the module has it.
+// Tile vectors: row r (top / bottom of the tile on the bin frustum), column c (left / right).
+vec3 tile_vec(float r, float c) {
+    const float bx = fma(r, -C5(218).x, C5(215).x), by = fma(r, -C5(218).y, C5(215).y), bz = fma(r, -C5(218).z, C5(215).z);
+    return vec3(fma(c, -C5(215).w, bx), fma(c, -C5(216).x, by), fma(c, -C5(216).y, bz));
+}
+vec3 at_depth(vec3 v, float d) { return vec3(fma(d, v.x, C5(216).z), fma(d, v.y, C5(216).w), fma(d, v.z, C5(217).x)); }   // view origin + v * d
+float lin_depth(float z) { return (1.0 / (clamp(1.0 - z, 0.0, 1.0) + C5(98).z)) * C5(98).w; }
+int sphere_hit(float fY, float fX, float dA, float dB, vec3 o, float rad) {
+    const float top = fma(fY, C5(204).y, C5(204).w), left = fma(fX, C5(205).x, C5(204).z);
+    const float bot = top + C5(204).y, right = left + C5(205).x;
+    const float d1 = lin_depth(dB), d2 = lin_depth(dA);
+    // the corner nearest to the sphere's centre (TL, TR, BL, BR at d1, then at d2; the first of equals; none nearer than 1e30: the origin)
+    float best = cp_c1_1._m0[0].x; vec3 near = vec3(0.0);
+    for (int k = 0; k < 8; k++) {
+        const vec3 p = at_depth(tile_vec((k & 2) != 0 ? bot : top, (k & 1) != 0 ? right : left), k < 4 ? d1 : d2);
+        const float ex = o.x - p.x, ey = o.y - p.y, ez = o.z - p.z;
+        const float d = fma(ez, ez, fma(ey, ey, ex * ex));
+        if (d < best) { best = d; near = p; }
+    }
+    // the plane through the sphere's point towards that corner: all 8 corners in front = separated
+    const float nx0 = near.x - o.x, ny0 = near.y - o.y, nz0 = near.z - o.z;
+    const float ri = inversesqrt(fma(nz0, nz0, fma(ny0, ny0, nx0 * nx0)));
+    const float nx = nx0 * ri, ny = ny0 * ri, nz = nz0 * ri;
+    const float thr = fma(nz, fma(rad, nz, o.z), fma(ny, fma(rad, ny, o.y), nx * fma(rad, nx, o.x)));
+    int front = 0;
+    for (int k = 0; k < 8; k++) {
+        const vec3 p = at_depth(tile_vec((k & 2) != 0 ? bot : top, (k & 1) != 0 ? right : left), k < 4 ? d1 : d2);
+        if (fma(nz, p.z, fma(nx, p.x, ny * p.y)) >= thr) front++;
+    }
+    if (front == 8) return 0;
+    // the six planes of the slice (the sphere's centre farther out than its radius from any = separated)
+    const vec3 dn = -C5(218).xyz, rt = vec3(-C5(215).w, -C5(216).x, -C5(216).y), vo = vec3(C5(216).z, C5(216).w, C5(217).x), fw = C5(215).xyz;
+    const vec3 tl = tile_vec(top, left), tr = tile_vec(top, right), bl = tile_vec(bot, left);
+    {   // left side: -normalize(cross(TL, right))
+        const float x = fma(tl.y, rt.z, -(tl.z * rt.y)), y = fma(tl.z, rt.x, -(tl.x * rt.z)), z = fma(tl.x, rt.y, -(tl.y * rt.x));
+        const float r = inversesqrt(fma(z, z, fma(y, y, x * x))); const float px = x * r, py = y * r, pz = z * r;
+        if ((fma(o.z, -pz, fma(o.x, -px, o.y * (-py))) - fma(pz, -vo.z, fma(py, -vo.y, px * -vo.x))) > rad) return 0;
+    }
+    {   // top: normalize(cross(TL, down))
+        const float x = fma(tl.y, dn.z, -(tl.z * dn.y)), y = fma(tl.z, dn.x, -(tl.x * dn.z)), z = fma(tl.x, dn.y, -(tl.y * dn.x));
+        const float r = inversesqrt(fma(z, z, fma(y, y, x * x))); const float px = x * r, py = y * r, pz = z * r;
+        if ((fma(o.z, pz, fma(o.x, px, o.y * py)) - fma(pz, vo.z, fma(py, vo.y, px * vo.x))) > rad) return 0;
+    }
+    {   // bottom side of the right column: -normalize(cross(TR, down))
+        const float x = fma(tr.y, dn.z, -(tr.z * dn.y)), y = fma(tr.z, dn.x, -(tr.x * dn.z)), z = fma(tr.x, dn.y, -(tr.y * dn.x));
+        const float r = inversesqrt(fma(z, z, fma(y, y, x * x))); const float px = x * r, py = y * r, pz = z * r;
+        if ((fma(o.z, -pz, fma(o.x, -px, o.y * (-py))) - fma(pz, -vo.z, fma(py, -vo.y, px * -vo.x))) > rad) return 0;
+    }
+    // near (d1) and far (d2) planes along the view direction
+    if ((fma(o.z, -fw.z, fma(o.x, -fw.x, o.y * -fw.y)) - fma(fma(d1, fw.z, vo.z), -fw.z, fma(fma(d1, fw.y, vo.y), -fw.y, fma(d1, fw.x, vo.x) * -fw.x))) > rad) return 0;
+    if ((fma(o.z, fw.z, fma(o.x, fw.x, o.y * fw.y)) - fma(fma(d2, fw.z, vo.z), fw.z, fma(fma(d2, fw.y, vo.y), fw.y, fma(d2, fw.x, vo.x) * fw.x))) > rad) return 0;
+    {   // normalize(cross(BL, right))
+        const float x = fma(bl.y, rt.z, -(bl.z * rt.y)), y = fma(bl.z, rt.x, -(bl.x * rt.z)), z = fma(bl.x, rt.y, -(bl.y * rt.x));
+        const float r = inversesqrt(fma(z, z, fma(y, y, x * x))); const float px = x * r, py = y * r, pz = z * r;
+        if ((fma(o.z, pz, fma(o.x, px, o.y * py)) - fma(pz, vo.z, fma(py, vo.y, px * vo.x))) > rad) return 0;
+    }
+    return 1;
+}
+
+void bin(const uint t) {
+    const uint y = gl_WorkGroupID.y;
+    const uint gid = (gl_WorkGroupID.x << 6) + gl_LocalInvocationID.x;
+    const uint per = 1u << (y & 31u);                                          // tiles of one bucket entry
+    const uint cnt = t == 0u ? cp_s0_1._m0[y << 2] : t == 1u ? cp_s1_1._m0[y << 2] : cp_s2_1._m0[y << 2];
+    if (gid >= cnt * per) return;
+    const uint coarse = FU(C5(231).w);
+    const uint bi = ((t == 1u ? 1024u : 2048u) * coarse * y + (gid >> (y & 31u))) & 0x3fffffffu;
+    const uint ent = t == 0u ? cp_s3_1._m0[bi] : t == 1u ? cp_s4_1._m0[bi] : cp_s5_1._m0[bi];
+    const uint hex = ent & 2047u;
+    const uint ti = (gid & (per - 1u)) + bitfieldExtract(ent, 11, 6);         // the tile of the entry
+    const uint hoff = hex * 240u;
+    const uint cx8 = bitfieldExtract(ent, 17, 7) << 3;
+    const uint left = max(cx8, hxd(t, hoff));
+    const int w = int(min(hxd(t, hoff) + hxd(t, hoff + 8u), cx8 + 8u)) - int(left);
+    const uint uw = uint(w);
+    const uint q = w != 0 ? ti / uw : 0xffffffffu;
+    const uint tileY = q + max((ent >> 24) << 3, hxd(t, hoff + 4u));
+    const uint tileX = left + (w != 0 ? ti - uw * q : 0xffffffffu);
+    const float rx = 1.0 / C5(227).z, ry = 1.0 / C5(227).w;
+    const float fY = float(tileY), fX = float(tileX);
+    const float tT = fY * ry, tB = float(tileY + 1u) * ry, tL = fX * rx, tR = float(tileX + 1u) * rx;
+    const uint tileId = tileY * FU(C5(230).w) + tileX;
+    // the hexahedron's depth range over the tile: its sides over the tile's corners, then its edges across the tile's borders
+    float zmin = BIG, zmax = NBIG;
+    for (uint s = 0u; s < 6u; s++) {
+        const uint vi = hxc(t, hoff + 32u + (s << 2));
+        if ((vi & 15u) == 15u) continue;
+        const vec3 v1 = vtx(t, hoff, vi & 15u), v2 = vtx(t, hoff, (vi >> 4) & 15u), v3 = vtx(t, hoff, (vi >> 28) & 15u);
+        const float dx = v2.x - v3.x, dy = v2.y - v3.y, dz = v2.z - v3.z;
+        const float ex = -(v2.x - v1.x), ey = -(v2.y - v1.y), ez = -(v2.z - v1.z);
+        const float nx = fma(dz, ey, -(dy * ez)), ny = fma(dx, ez, -(dz * ex)), nz = fma(dy, ex, -(dx * ey));
+        const float a = dx * (v1.y - v3.y), b = dy * (v1.x - v3.x);
+        const float r = inversesqrt(fma(nz, nz, fma(ny, ny, nx * nx)));
+        const float lt = b < a ? 1.0 : 0.0, gt = b > a ? 1.0 : 0.0, ws = gt - lt;
+        const float Nx = nx * r, Ny = ny * r, Nz = nz * r;
+        bool in0 = true, in1 = true, in2 = true, in3 = true;
+        if (((vi >> 4) & 15u) != 15u) {   // the module's edge loop: up to 5 rounds over the same edge v1 -> v2 (the same answer each round)
+            const float edy = v2.y - v1.y, edx = v2.x - v1.x;
+            const float aT = tT - v1.y, aB = tB - v1.y;
+            const float cl = -((tL - v1.x) * edy), cr = -(edy * (tR - v1.x));
+            in0 = !(ws * fma(edx, aT, cl) < 0.0); in1 = !(ws * fma(edx, aT, cr) < 0.0);
+            in2 = !(ws * fma(edx, aB, cl) < 0.0); in3 = !(ws * fma(edx, aB, cr) < 0.0);
+        }
+        const bool neg = gt < lt;
+        const float rz = 1.0 / Nz;
+        if (in0) { const float d = fma(Nz, v1.z, fma(Ny, v1.y - tT, Nx * (v1.x - tL))) * rz; if (neg) zmin = min(zmin, d); else zmax = max(zmax, d); }
+        if (in1) { const float d = fma(Nz, v1.z, fma(Ny, v1.y - tT, Nx * (v1.x - tR))) * rz; if (neg) zmin = min(zmin, d); else zmax = max(zmax, d); }
+        if (in2) { const float d = fma(Nz, v1.z, fma(Ny, v1.y - tB, Nx * (v1.x - tL))) * rz; if (neg) zmin = min(zmin, d); else zmax = max(zmax, d); }
+        if (in3) { const float d = fma(Nz, v1.z, fma(Ny, v1.y - tB, Nx * (v1.x - tR))) * rz; if (neg) zmin = min(zmin, d); else zmax = max(zmax, d); }
+    }
+    const uint facing = hxd(t, hoff + 28u);
+    for (uint e = 0u; e < 15u; e++) {
+        const uint wd = hxc(t, hoff + 56u + ((e >> 2) << 2));
+        const uint sh = (e & 3u) << 3;
+        const uint i1 = (wd >> sh) & 15u, i2 = (wd >> (sh + 4u)) & 15u;
+        if (i1 == 15u || i2 == 15u) break;
+        const vec3 p1 = vtx(t, hoff, i1), p2 = vtx(t, hoff, i2);
+        const float dx = p2.x - p1.x, rdx = 1.0 / dx, dy = p2.y - p1.y, rdy = 1.0 / dy;
+        const float aL = tL - p1.x, aR = tR - p1.x, aT = tT - p1.y, aB = tB - p1.y;
+        const float sL = min(p2.x, p1.x), sR = max(p2.x, p1.x), dz = p2.z - p1.z;
+        const float kx = dy * rdx, ky = dx * rdy, kzx = dz * rdx, kzy = dz * rdy;
+        const float yL = fma(kx, aL, p1.y), yR = fma(kx, aR, p1.y), xT = fma(ky, aT, p1.x), xB = fma(ky, aB, p1.x);
+        const float sT = min(p2.y, p1.y), sB = max(p2.y, p1.y);
+        const bool pin = (p1.y <= tB) && ((p1.y >= tT) && ((p1.x >= tL) && (p1.x <= tR)));
+        float emin = pin ? min(p1.z, cp_c1_1._m0[0].x) : BIG, emax = pin ? max(p1.z, cp_c1_1._m0[0].y) : NBIG;
+        const bool cL = (sR >= tL) && ((sL <= tL) && ((yL >= tT) && (yL <= tB)));
+        const bool cR = (sR >= tR) && ((sL <= tR) && ((yR >= tT) && (yR <= tB)));
+        const bool cT = (sB >= tT) && ((sT <= tT) && ((xT >= tL) && (xT <= tR)));
+        const bool cB = (sB >= tB) && (((xB >= tL) && (xB <= tR)) && (sT <= tB));
+        if (cL) { const float d = fma(kzx, aL, p1.z); emin = min(d, emin); emax = max(d, emax); }
+        if (cR) { const float d = fma(kzx, aR, p1.z); emin = min(d, emin); emax = max(d, emax); }
+        if (cT) { const float d = fma(kzy, aT, p1.z); emin = min(d, emin); emax = max(d, emax); }
+        if (cB) { const float d = fma(kzy, aB, p1.z); emin = min(d, emin); emax = max(d, emax); }
+        const uint f = facing >> ((e << 1) & 31u);
+        if ((f & 1u) == 1u) zmax = max(zmax, emax);
+        if ((f & 2u) == 2u) zmin = min(zmin, emin);
+    }
+    if (!(zmin < cp_c1_1._m0[0].x)) return;
+    const bool inside = zmax <= cp_c1_1._m0[0].y;   // the camera is inside the volume: no far side
+    const uint bit = 1u << (ent & 31u);
+    if (t == 0u) {   // decals: the tile, and each half of the tile's depth range the volume reaches (three planes of 64 words a tile)
+        const float dA = texelFetch(cp_t_cb393221_20CFC3FA, ivec2(scaled(int(tileX), support_buffer_1._m5[1]), scaled(int(tileY), support_buffer_1._m5[1])), 0).x;
+        const float dB = texelFetch(cp_t_cb393221_20CFC3FB, ivec2(scaled(int(tileX), support_buffer_1._m5[2]), scaled(int(tileY), support_buffer_1._m5[2])), 0).x;
+        const bool hit = inside ? zmin <= dB : max(dA, zmin) <= min(dB, zmax);
+        const uint w32 = hex >> 5;
+        if (hit) {
+            const float mid = fma(abs(dB - dA), 0.5, min(dA, dB));
+            if (inside || (max(mid, zmin) <= min(dB, zmax)))
+                atomicOr(cp_s10_1._m0[(((tileId + FU(C5(231).z) + FU(C5(230).z)) << 6) + w32) & 0x3fffffffu], bit);
+            if ((max(dA, zmin) <= min(mid, zmax)) || inside)
+                atomicOr(cp_s10_1._m0[((((FU(C5(230).z) << 1) + (tileId + FU(C5(231).z))) << 6) + w32) & 0x3fffffffu], bit);
+        }
+        atomicOr(cp_s10_1._m0[((tileId << 6) + w32) & 0x3fffffffu], bit);
+        return;
+    }
+    const float dA = pool_depth(FU(C5(254).z), int(tileX), int(tileY));
+    if (t == 1u) {   // lights: the tile's list (its depth range, then the light's sphere), and the light is visible somewhere
+        const float dB = pool_depth(FU(C5(254).w), int(tileX), int(tileY));
+        const bool hit = inside ? zmin <= dB : max(dA, zmin) <= min(dB, zmax);
+        if (hit) {
+            const uint li = cp_s11_1._m0[hex];
+            const uint fo = hex * 80u;
+            const float r = uintBitsToFloat(cp_s9_1._m0[(fo + 76u) >> 2]);
+            int ok = 1;
+            if (r >= 0.0) ok = sphere_hit(fY, fX, dA, dB, vec3(uintBitsToFloat(cp_s9_1._m0[(fo + 64u) >> 2]), uintBitsToFloat(cp_s9_1._m0[(fo + 68u) >> 2]),
+                                                          uintBitsToFloat(cp_s9_1._m0[(fo + 72u) >> 2])), r);
+            if (ok == 1) atomicOr(cp_s12_1._m0[((tileId << 5) + (li >> 5)) & 0x3fffffffu], 1u << (li & 31u));
+        }
+        if (!((zmax >= dA) || inside)) return;
+        const uint wi = cp_s13_1._m0[hex];
+        atomicOr(cp_s14_1._m0[(wi >> 5) & 0x3fffffffu], 1u << (wi & 31u));
+        return;
+    }
+    if (!((zmax >= dA) || inside)) return;   // boxes: visible somewhere on screen
+    atomicOr(cp_s15_1._m0[hex >> 5], bit);
+}
+
+void main() {
+    const uint z = gl_WorkGroupID.z;   // uniform over the group: one straight path a group
+    if (z == 0u) bin(0u);
+    else if (z == 1u) bin(1u);
+    else if (z == 2u) bin(2u);
+}

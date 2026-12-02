@@ -147,6 +147,7 @@ extern const VkDynamicState vkn_pso_dynamic[7];
 typedef struct vkn_pso_stats {
     uint32_t entries, pipelines, failed, vtx_ids;
     uint64_t lookups, hits, builds, waits, build_ns, build_max_ns, table_full, vtx_full, fixups;
+    uint32_t retries;   // [5.5f.6] builds that failed for a temporary reason (built again later; not in failed)
 } vkn_pso_stats;
 void vkn_pso_stats_get(vkn_pso_stats *s);
 void vkn_pso_reset(void);    // host tests: forget everything (no pipeline is destroyed: tests use the mock)

@@ -50,6 +50,7 @@ COMMON="$COMMON dm/host/hle_etr_vkn_shcache.c"   # [4.6 27.11] the shadow cache 
 COMMON="$COMMON dm/host/hle_etr_vkn_direct.c"   # [1.1 27.11] NVN calls straight into our driver (hle_etr_vkn.c boots it, the state hooks ask it)
 COMMON="$COMMON dm/host/hle_etr_vkn_texmem.c"   # [0.7 27.11] DM_VK_NATIVE_TEXMEM (hle_etr_vkn_tex.c's census calls it)
 COMMON="$COMMON dm/host/hle_etr_vkn_loadclr.c"   # [ghost6 29.11] DM_VK_NATIVE_LOADCLEAR (hle_etr_vkn_pass.c calls it, weak)
+COMMON="$COMMON dm/host/hle_etr_vkn_fxpass.c"   # [5.8 2.12] DM_VK_NATIVE_FXPASS (hle_etr_vkn_pass.c / _draw.c call it, weak)
 COMMON="$COMMON dm/host/hle_etr_vkn_rtalias.c"   # [3.1 29.11] DM_VK_NATIVE_RTALIAS (hle_etr_vkn_tex.c calls it)
 COMMON="$COMMON dm/host/hle_etr_vkn_ceil.c"   # [5.1 29.11] DM_VK_NATIVE_CEIL (the draws / the state / the census call it)
 COMMON="$COMMON dm/host/hle_etr_vkn_fsout.c"   # [5.3 30.11] DM_VK_NATIVE_FSOUT (the draws call it)
@@ -73,14 +74,14 @@ done
 [ -n "${ETR_ONLY:-}" ] && { echo "etr_vkn_test.sh rc $rc (ETR_ONLY)"; exit $rc; }
 # [2.5] etr_vkn_ops_test.c: package 2.5 (hle_etr_vkn_rec_ops.c, _comp.c, vkn_sync.c) on the mock's command journal + validator; it stubs the
 # entry table of hle_etr_vkn.c and the recorder of package 2.1 itself, so it links its own file list. Plain, ASan and TSan.
-OPS="dm/host/hle_etr_vkn_shlib.c dm/host/hle_etr_vkn_view.c dm/host/hle_etr_vkn_fault.c dm/host/hle_etr_vkn_rec_ops.c dm/host/hle_etr_vkn_comp.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_sync.c dm/gfx/vkn/vkn_pool.c dm/gfx/vkn/vkn_heap.c dm/gfx/vulkan/engine/xbg_shader_key.c dm/gfx/vkn/vkn_pool_st.c dm/gfx/vkn/vkn_mprof.c dm/gfx/vkn/vkn_mprof_dump.c"   # [2.8 / 2.11]
+OPS="dm/host/hle_etr_vkn_shlib.c dm/host/hle_etr_vkn_view.c dm/host/hle_etr_vkn_fault.c dm/host/hle_etr_vkn_rec_ops.c dm/host/hle_etr_vkn_comp.c dm/host/hle_etr_vkn_clu.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_sync.c dm/gfx/vkn/vkn_pool.c dm/gfx/vkn/vkn_heap.c dm/gfx/vulkan/engine/xbg_shader_key.c dm/gfx/vkn/vkn_pool_st.c dm/gfx/vkn/vkn_mprof.c dm/gfx/vkn/vkn_mprof_dump.c"   # [2.8 / 2.11]; [5.6 2.12] _clu.c
 t=etr_vkn_ops_test
 for v in plain asan tsan; do
     f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
     if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $OPS -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
     grep -i warning $B/build_${t}_$v.txt | head -10
     ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
-    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; grep -E "^(native|barrier|verify|wide)" $B/out_${t}_$v.txt | tr '
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; grep -E "^(native|barrier|verify|wide|ssbo|clu)" $B/out_${t}_$v.txt | tr '
 ' ';'; echo
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|failed|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
 done
@@ -431,11 +432,12 @@ for v in plain asan tsan; do
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
 done
 # [5.4 30.11] etr_vkn_pre2_test.c: hle_etr_vkn_pre2.c + hle_etr_vkn_merge.c (the predictor, the grouping order, frames where a surface comes out
-# from behind a corner - exact every frame -, two programs, mode 2, two recording threads + a feedback thread). Plain, ASan + UBSan, TSan.
+# from behind a corner - exact every frame -, two programs, mode 2, two recording threads + a feedback thread; [5.5f.7] every allocation of a
+# frame failed in turn). Plain, ASan + UBSan, TSan.
 t=etr_vkn_pre2_test
 for v in plain asan tsan; do
     f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
-    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_pre2.c dm/host/hle_etr_vkn_merge.c dm/host/hle_etr_vkn_mrg_spv.c dm/host/hle_etr_vkn_vtx.c -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_pre2.c dm/host/hle_etr_vkn_merge.c dm/host/hle_etr_vkn_mrg_spv.c dm/host/hle_etr_vkn_vtx.c -Wl,--wrap=malloc,--wrap=realloc,--wrap=calloc -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then   # [5.5f.7] the failing allocator (dm/gfx/vkn/tests/vkn_fail_alloc.h) echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
     grep -i warning $B/build_${t}_$v.txt | head -10
     ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"
@@ -512,6 +514,17 @@ for v in plain asan; do
     ASAN_OPTIONS=detect_leaks=0 $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^flow1 +L1 journal" $B/out_${t}_$v.txt
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|missing|runtime error|ERROR" $B/out_${t}_$v.txt | head -30; }
+done
+# [5.8 2.12] etr_vkn_fxpass_test.c: hle_etr_vkn_fxpass.c alone (the pass layer stubbed): DM_VK_NATIVE_FXPASS at install, the census of the
+# draws that end a pass from 4 threads (exact counts), the full table, the 10 s line. Plain, ASan and TSan.
+t=etr_vkn_fxpass_test
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_fxpass.c -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    TSAN_OPTIONS="halt_on_error=1" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
 done
 # [4.6 27.11] etr_vkn_shcache_test.c: hle_etr_vkn_shcache.c alone (XXH64, held draws and the decision through a model atlas, lost references,
 # the GPU-write registry and the late check, the budget, =2, a random walk against the cache-free picture; a census and a writer thread).

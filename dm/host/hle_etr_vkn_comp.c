@@ -53,6 +53,7 @@
 #include "hle_etr_vkn_fault.h"   // [С4/1 fast28] crumbs, the zero sink, GPU-written marks
 #include "hle_etr_vkn_pool.h"    // [3.14] etr_vkn_lk (the lookup cache of a context)
 #include "hle_etr_vkn_ghost.h"   // [fast33] the ghost's storage watch (weak)
+#include "hle_etr_vkn_clu.h"     // [5.6 2.12] our cluster binning instead of the game's (weak)
 int etr_vkn_ghost_mem(int ev, int ctx, uint64_t addr, uint64_t n) __attribute__((weak));
 int etr_vkn_ghost_img(vkn_img *im, int ctx, int kind) __attribute__((weak));
 
@@ -101,18 +102,21 @@ typedef struct { uint32_t binding, type, count, bytes, source, slot, sampler_slo
 typedef struct { uint32_t magic, version, stage, binding_count, input_count, c1_bytes, spirv_bytes, reserved; } xhdr;   // xbg_shader_header
 enum { NB = 64, SUPPORT_BYTES = 1392 };
 enum { ST_QUEUED, ST_READY, ST_FAILED, ST_NOTCS, ST_PARKED };   // [2.13] ST_PARKED: built before the bindless heaps, built again at its first dispatch after
-enum { W_NONE, W_MISSING, W_BADHDR, W_SOURCE, W_COUNT, W_POOLS, W_SPV, W_MODULE, W_LAYOUT, W_PIPE, W_NODEV, W_NOHEAP, W_N };
+enum { W_NONE, W_MISSING, W_BADHDR, W_SOURCE, W_COUNT, W_POOLS, W_SPV, W_MODULE, W_LAYOUT, W_PIPE, W_NODEV, W_NOHEAP, W_TRANSIENT, W_N };   // [5.5f.6] W_TRANSIENT: the bundle could not be read now (parked, read again)
 static const char *const k_why[W_N] = {"-", "no bundle", "bad bundle", "unsupported binding source", "binding array", "bindless pools absent / too small",
-                                       "SPIR-V", "module refused", "set / pipeline layout refused", "pipeline refused", "no device", "bindless heaps not made yet (parked)"};
+                                       "SPIR-V", "module refused", "set / pipeline layout refused", "pipeline refused", "no device", "bindless heaps not made yet (parked)",
+                                       "bundle not readable now (parked, read again)"};
 typedef struct etr_comp {
     uint64_t key; _Atomic int state; uint8_t why, pools, nb, ndyn_u, ndyn_s, fitted; uint32_t bad_source;   // [2.13] fitted: a pool array got the heap's length
+    _Atomic uint64_t retry_ns; uint8_t tries;   // [5.5f.6] parked after a temporary read failure: built again at a dispatch after retry_ns (0 = parked for the heaps)
     xbind b[NB]; VkDescriptorType vt[NB]; uint8_t dyn[NB];
     uint8_t ifmt[NB];   // [С4/1 fast28] the SPIR-V ImageFormat a storage image binding declares (0 Unknown)
     VkShaderModule mod; VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe;
     vkn_block c1; uint32_t c1_bytes; uint8_t *c1_src;
     _Atomic uint64_t dispatches;
     VkShaderModule mod2; VkPipeline pipe2; _Atomic uint64_t wv_n;   // [wide ballot 26.11] DM_VK_NATIVE_WIDEBALLOT=2: the lone-lane twin, verified dispatches
-    uint8_t twin;   // [3.13] the twin's kind (etr_vkn_spv_twin_kind: 1 wide ballot, 2 warp32 by list A, 3 DM_VK_NATIVE_SH)
+    uint8_t twin;   // [3.13] the twin's kind (etr_vkn_spv_twin_kind: 1 wide ballot, 2 warp32 by list A, 3 DM_VK_NATIVE_SH; [5.6] 4 our module of hle_etr_vkn_clu.c)
+    uint8_t own;    // [5.6 2.12] our module replaced the game's words (DM_VK_NATIVE_CLUSTER=1)
 } etr_comp;
 
 // ---------------------------------------------------------------- tables (lock-free reads)
@@ -345,6 +349,15 @@ static int build(etr_comp *e, uint8_t *bytes, size_t len) {
     size_t nw = h.spirv_bytes / 4;
     uint32_t *w = malloc(h.spirv_bytes); if (!w) return fail(e, W_SPV);
     memcpy(w, bytes + off, h.spirv_bytes);
+    // [5.6 2.12] our own module of this bundle (hle_etr_vkn_clu.c): =1 its words replace the game's here (the same bindings: the steps
+    // below fit / move its pool arrays as the game's), =2 it becomes the twin of the verify (after the chain)
+    size_t own_n = 0; const uint32_t *own = etr_vkn_clu_words ? etr_vkn_clu_words(e->key, &own_n) : NULL;
+    const int own_mode = own && own_n && etr_vkn_clu_mode ? etr_vkn_clu_mode() : 0;
+    if (own_mode == ETR_CLU_ON) {
+        uint32_t *o = malloc(own_n * 4);
+        if (!o) { free(w); return fail(e, W_SPV); }
+        memcpy(o, own, own_n * 4); free(w); w = o; nw = own_n; e->own = 1;
+    }
     if (etr_vkn_view_spv_formats) {   // [С4/1 fast28] the declared formats of the storage images (set 0, as the bundle has them)
         uint32_t fb[NB]; uint8_t ff[NB]; const int nf = etr_vkn_view_spv_formats(w, nw, fb, ff, NB);
         for (int i = 0; i < e->nb; i++) for (int k = 0; k < nf; k++) if (e->b[i].source == S_IMG_UBO && fb[k] == e->b[i].binding) e->ifmt[i] = ff[k];
@@ -360,7 +373,8 @@ static int build(etr_comp *e, uint8_t *bytes, size_t len) {
         if (m < 0) { free(w); return fail(e, W_SPV); }
         atomic_fetch_add_explicit(&c_pool_moved, (uint64_t)m, RLX);
     }
-    if (etr_vkn_spv_compute_key) {   // [pic29 26.11] the old path's compute chain (lone-lane on 128-lane subgroups was missing: tile / light lists)
+    if (e->own) {   // [5.6] ours: no warp code, none of the game's rewrites / key patches apply
+    } else if (etr_vkn_spv_compute_key) {   // [pic29 26.11] the old path's compute chain (lone-lane on 128-lane subgroups was missing: tile / light lists)
         const int verify_wide = etr_vkn_spv_verify_any ? etr_vkn_spv_verify_any() : etr_vkn_spv_wide_mode && etr_vkn_spv_compute_twin && etr_vkn_spv_wide_mode() == 2;   // [wide ballot 26.11] [3.13] any twin
         uint32_t *orig = verify_wide ? malloc(nw * 4) : NULL; if (orig) memcpy(orig, w, nw * 4);
         uint32_t *o = NULL, a = 0; const size_t k = etr_vkn_spv_compute_key(w, nw, g_subgroup, e->key, &a, &o);
@@ -380,7 +394,18 @@ static int build(etr_comp *e, uint8_t *bytes, size_t len) {
         if (k && o) { free(w); w = o; nw = k; atomic_fetch_add_explicit(&c_spv_rw, 1, RLX); }
     }
     e->mod = vkn_module_create(w, nw); free(w);
-    if (!e->mod) return fail(e, W_MODULE);
+    if (!e->mod) { if (e->own && etr_vkn_clu_note) etr_vkn_clu_note(ETR_CLU_N_FAIL, e->key); return fail(e, W_MODULE); }
+    if (e->own && etr_vkn_clu_note) etr_vkn_clu_note(ETR_CLU_N_BUILT, e->key);
+    if (own_mode == ETR_CLU_VERIFY) {   // [5.6 2.12] =2: our module, through the same fit / move, is the twin (kind 4; any other twin gives way)
+        size_t tn = own_n; uint32_t *t = malloc(own_n * 4); int ok = t != NULL;
+        if (ok) memcpy(t, own, own_n * 4);
+        for (int q = 0; q < nfit && ok; q++) if (!etr_vkn_spv_fit_array || etr_vkn_spv_fit_array(&t, &tn, fit_b[q], fit_c[q]) < 0) ok = 0;
+        if (ok && npool && spv_move(t, tn, from, to, npool) < 0) ok = 0;
+        const VkShaderModule m = ok ? vkn_module_create(t, tn) : VK_NULL_HANDLE;
+        free(t);
+        if (m) { if (e->mod2) vkn_module_destroy(e->mod2); e->mod2 = m; e->twin = 4; }
+        if (etr_vkn_clu_note) etr_vkn_clu_note(m ? ETR_CLU_N_TWIN : ETR_CLU_N_FAIL, e->key);
+    }
     // set 0
     VkDescriptorSetLayoutBinding lb[NB]; uint32_t nlb = 0, du = 0, ds = 0;
     for (int i = 0; i < e->nb; i++) {
@@ -426,9 +451,13 @@ static int build(etr_comp *e, uint8_t *bytes, size_t len) {
 }
 static void work(etr_comp *e) {
     const uint64_t t0 = vkn_now_ns();
-    int st = ST_FAILED; size_t blen = 0;
-    uint8_t *bb = etr_vkn_shlib_bundle(e->key, &blen);   // [3.2] the shader library (hle_etr_vkn_shlib.c; off: the file as before)
-    if (!bb && !blen) fail(e, W_MISSING);
+    int st = ST_FAILED; size_t blen = 0; int bwhy = ETR_SHL_MISSING;
+    uint8_t *bb = etr_vkn_shlib_bundle_why(e->key, &blen, &bwhy);   // [3.2] the shader library (hle_etr_vkn_shlib.c; off: the file as before)
+    if (!bb && bwhy == ETR_SHL_TRANSIENT) {   // [5.5f.6 / review 18] EIO / ENOMEM / EINTR ...: parked, read again at a dispatch 0.2 s later (doubling up to 12.8 s); was failed for the run
+        fail(e, W_TRANSIENT); st = ST_PARKED;
+        atomic_store_explicit(&e->retry_ns, vkn_now_ns() + (200000000ull << (e->tries < 6 ? e->tries++ : 6)), RLX);
+    }
+    else if (!bb && !blen) fail(e, W_MISSING);
     else {
         xhdr h; memset(&h, 0, sizeof h);
         if (bb && blen >= sizeof h) memcpy(&h, bb, sizeof h);
@@ -440,6 +469,7 @@ static void work(etr_comp *e) {
             if (b && !build(e, b, (size_t)len)) st = ST_READY;
             else if (!b) fail(e, W_BADHDR);
             else if (e->why == W_NOHEAP) {   // [2.13] what build filled goes, the next build starts from nothing
+                atomic_store_explicit(&e->retry_ns, 0, RLX);   // [5.5f.6] (parked for the heaps)
                 if (e->c1.cpu) vkn_block_free(&e->c1);
                 memset(&e->c1, 0, sizeof e->c1); e->c1_bytes = 0; e->nb = 0; e->pools = e->ndyn_u = e->ndyn_s = e->fitted = 0; memset(e->dyn, 0, sizeof e->dyn);
                 st = ST_PARKED; atomic_fetch_add_explicit(&c_parked, 1, RLX);
@@ -481,7 +511,8 @@ static int wait_ready(const etr_comp *cc) {
     etr_comp *c = (etr_comp *)(uintptr_t)cc;
     int s = atomic_load_explicit(&c->state, memory_order_acquire);
     if (s == ST_PARKED && g_mode == VKN_NATIVE) {   // [2.13] the heaps came after its build: queued again (one caller wins)
-        if (!heaps_exist()) return ST_QUEUED;
+        const uint64_t ra = atomic_load_explicit(&c->retry_ns, RLX);   // [5.5f.6] a temporary read failure: not before its time
+        if (ra ? vkn_now_ns() < ra : !heaps_exist()) return ST_QUEUED;
         int want = ST_PARKED;
         if (atomic_compare_exchange_strong_explicit(&c->state, &want, ST_QUEUED, memory_order_acq_rel, memory_order_acquire)) {
             pthread_mutex_lock(&g_mu);
@@ -805,11 +836,12 @@ static pthread_once_t g_wv_once = PTHREAD_ONCE_INIT;
 static VkShaderModule g_wv_mod; static VkDescriptorSetLayout g_wv_dsl; static VkPipelineLayout g_wv_pl; static VkPipeline g_wv_pipe;
 static int g_wv_every = 64;
 static _Atomic uint64_t c_wv_disp, c_wv_eq, c_wv_ne, c_wv_pos, c_wv_skip[7];   // skips: 0 image, 1 too many / big, 2 aliased, 3 shadow, 4 memory, 5 no compare pipeline, 6 image shape
-static _Atomic uint64_t c_wv_k_disp[4], c_wv_k_eq[4], c_wv_k_ne[4], c_wv_img;   // [3.13] by twin kind; images compared
+static _Atomic uint64_t c_wv_k_disp[5], c_wv_k_eq[5], c_wv_k_ne[5], c_wv_img;   // [3.13] by twin kind; images compared ([5.6] kind 4)
 static const char *const k_wv_skip[7] = {"storage image", "too many / too big", "aliased ranges", "shadow", "ring memory", "no compare pipeline", "image format / size"};
-static const char *const k_wv_kind[4] = {"-", "wide ballot (DM_VK_NATIVE_WIDEBALLOT=2): the wide module vs its lone-lane twin",
+static const char *const k_wv_kind[5] = {"-", "wide ballot (DM_VK_NATIVE_WIDEBALLOT=2): the wide module vs its lone-lane twin",
                                          "warp32 list A (DM_VK_NATIVE_WARP32_LIST=2): warp32 vs today's lone-lane",
-                                         "our patches (DM_VK_NATIVE_SH=2): patched vs unpatched"};
+                                         "our patches (DM_VK_NATIVE_SH=2): patched vs unpatched",
+                                         "our cluster module (DM_VK_NATIVE_CLUSTER=2): the game's vs ours"};
 static void wv_make(void) {
     const vkn_dev *d = vkn_device(); if (!d) return;
     const VkShaderModuleCreateInfo mi = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof k_wcmp_spv, .pCode = k_wcmp_spv};
@@ -866,11 +898,12 @@ static void wv_read(void *p) {   // three frames later: the GPU is done with the
     for (uint32_t i = 0; i < j->n; i++) {
         const volatile uint32_t *q = r + i * 8;
         pos += q[6];
-        const int ne = j->is_img[i] ? q[6] != 0 : (q[0] != q[1] || q[2] != q[3] || q[4] != q[5]);   // images by position, buffers as multisets
+        const int ne = j->is_img[i] || j->kind == 4 ? q[6] != 0 : (q[0] != q[1] || q[2] != q[3] || q[4] != q[5]);   // images by position, buffers as multisets ([5.6] bits: by position)
         if (ne && bad < 0) bad = (int)i;
     }
     atomic_fetch_add_explicit(&c_wv_pos, pos, RLX);
-    const int k = j->kind < 4 ? j->kind : 0;
+    const int k = j->kind < 5 ? j->kind : 0;
+    if (k == 4 && etr_vkn_clu_note) { etr_vkn_clu_note(ETR_CLU_N_CMP, j->key); etr_vkn_clu_note(bad < 0 ? ETR_CLU_N_EQ : ETR_CLU_N_NE, j->key); }
     if (bad < 0) { atomic_fetch_add_explicit(&c_wv_eq, 1, RLX); atomic_fetch_add_explicit(&c_wv_k_eq[k], 1, RLX); }
     else {
         atomic_fetch_add_explicit(&c_wv_ne, 1, RLX); atomic_fetch_add_explicit(&c_wv_k_ne[k], 1, RLX);
@@ -880,6 +913,7 @@ static void wv_read(void *p) {   // three frames later: the GPU is done with the
                 j->words[bad], r[bad * 8 + 0], r[bad * 8 + 1], r[bad * 8 + 2], r[bad * 8 + 3], r[bad * 8 + 4], r[bad * 8 + 5], r[bad * 8 + 6],
                 k == 1 ? " - the wide rewrite is not exact for it: DM_VK_NATIVE_WIDEBALLOT=0 to run without it"
                 : k == 2 ? " - lone-lane and warp32 differ here: lone-lane is not exact for it (warp32 is, PC 20 / 20): this module wants the list on"
+                : k == 4 ? " - our cluster module and the game's set other bits: DM_VK_NATIVE_CLUSTER_SKIP=<this key> keeps the game's; tell the 5.6 owner"
                 : " - our patch changed the result: DM_VK_NATIVE_SH_SKIP=<this key> and tell the 3.13 owner");
     }
     wv_free(j);
@@ -982,6 +1016,92 @@ static wv_job *wv_twin(VkCommandBuffer cb, cctx *c, etr_comp *e, const resolved 
     (void)c;
     return j;
 }
+// [5.6 2.12] The twin of kind 4 (our module of hle_etr_vkn_clu.c against the game's): only the bindings our module writes are copied (the
+// inputs are read where they lie, by both), and not one block a binding: the bound ranges (each capped at WV_OUT_CAP) are joined by buffer
+// where they overlap or lie close (WV_OUT_GAP), so two bindings over one memory stay one memory for the twin as for the real dispatch.
+// The twin runs on the copies before the real dispatch; wv_compare then compares each joined range word by word (wv_read: by position).
+enum { WV_OUT_N = 8, WV_OUT_GAP = 65536 };
+static const uint64_t WV_OUT_CAP = 4u << 20, WV_OUT_MAXW = 65535u * 64u;   // bytes a binding; words a joined range (the compare's groups)
+static _Atomic uint64_t c_wv_out_skip;
+static wv_job *wv_twin_out(VkCommandBuffer cb, cctx *c, etr_comp *e, const resolved *rs, VkDescriptorSet set, const uint32_t *dyn, uint32_t nd,
+                           uint32_t x, uint32_t y, uint32_t z, VkBuffer ibuf, uint64_t ioff) {
+    if (!wv_due(e)) return NULL;
+    pthread_once(&g_wv_once, wv_make);
+    uint32_t ob[WV_OUT_N]; const int no = etr_vkn_clu_outputs ? etr_vkn_clu_outputs(e->key, ob, WV_OUT_N) : 0;
+    int skip = !g_wv_pipe ? 5 : rs->nsh ? 3 : no <= 0 ? 1 : -1;
+    int di[WV_OUT_N], grp[WV_OUT_N]; uint64_t at[WV_OUT_N], len[WV_OUT_N];
+    struct { VkBuffer b; uint64_t lo, hi; } sp[WV_OUT_N]; int ns = 0;
+    for (int k = 0; k < no && skip < 0; k++) {   // the descriptor of each output (rs->d follows e->b without the pool arrays)
+        di[k] = -1;
+        for (int i = 0, jd = 0; i < e->nb; i++) {
+            if (e->b[i].source == S_TEX_POOL || e->b[i].source == S_SAMP_POOL) continue;
+            if (e->b[i].binding == ob[k]) di[k] = jd;
+            jd++;
+        }
+        if (di[k] < 0) { skip = 1; break; }
+        const rdesc *d = &rs->d[di[k]];
+        if ((d->t != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && d->t != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) || d->range < 4) { skip = 1; break; }
+        at[k] = d->dynamic ? d->dyn : d->off; len[k] = (d->range < WV_OUT_CAP ? d->range : WV_OUT_CAP) & ~3ull;
+        int s = 0;
+        for (; s < ns; s++) if (sp[s].b == d->buf && at[k] <= sp[s].hi + WV_OUT_GAP && sp[s].lo <= at[k] + len[k] + WV_OUT_GAP) break;
+        if (s == ns) { sp[ns].b = d->buf; sp[ns].lo = at[k]; sp[ns].hi = at[k] + len[k]; ns++; }
+        else { if (at[k] < sp[s].lo) sp[s].lo = at[k]; if (at[k] + len[k] > sp[s].hi) sp[s].hi = at[k] + len[k]; }
+    }
+    for (int again = 1; again && skip < 0;) {   // ranges a later binding joined may now touch each other
+        again = 0;
+        for (int a = 0; a < ns && !again; a++) for (int b = a + 1; b < ns && !again; b++)
+            if (sp[a].b == sp[b].b && sp[b].lo <= sp[a].hi + WV_OUT_GAP && sp[a].lo <= sp[b].hi + WV_OUT_GAP) {
+                if (sp[b].lo < sp[a].lo) sp[a].lo = sp[b].lo;
+                if (sp[b].hi > sp[a].hi) sp[a].hi = sp[b].hi;
+                sp[b] = sp[--ns]; again = 1;
+            }
+    }
+    for (int k = 0; k < no && skip < 0; k++) {
+        const rdesc *d = &rs->d[di[k]]; grp[k] = -1;
+        for (int s = 0; s < ns; s++) if (sp[s].b == d->buf && at[k] >= sp[s].lo && at[k] + len[k] <= sp[s].hi) grp[k] = s;
+        if (grp[k] < 0) skip = 1;
+    }
+    for (int s = 0; s < ns && skip < 0; s++) if ((sp[s].hi - sp[s].lo) / 4 > WV_OUT_MAXW) skip = 1;
+    wv_job *j = skip < 0 ? calloc(1, sizeof *j) : NULL;
+    if (skip < 0 && !j) skip = 4;
+    if (j) {
+        j->key = e->key; j->kind = 4;
+        if (vkn_block_alloc(VKN_ARENA_RING, WV_N * 8 * 4, 256, &j->res)) skip = 4;
+        else memset(j->res.cpu, 0, WV_N * 8 * 4);
+        for (int s = 0; s < ns && skip < 0; s++) {
+            const uint64_t n = sp[s].hi - sp[s].lo, al = g_ssbo_align > 256 ? g_ssbo_align : 256;
+            j->words[s] = (uint32_t)(n / 4); j->src[s] = sp[s].b; j->soff[s] = sp[s].lo; j->n = (uint32_t)s + 1;
+            if (vkn_block_alloc(VKN_ARENA_RING, (n + 15) & ~15ull, (uint32_t)al, &j->cp[s]) || vkn_block_alloc(VKN_ARENA_RING, (n + 15) & ~15ull, (uint32_t)al, &j->real[s])) skip = 4;
+        }
+        if (skip >= 0) { wv_free(j); j = NULL; }
+    }
+    if (skip >= 0) {
+        atomic_fetch_add_explicit(&c_wv_skip[skip], 1, RLX); atomic_fetch_add_explicit(&c_wv_out_skip, 1, RLX);
+        if (etr_vkn_clu_note) etr_vkn_clu_note(ETR_CLU_N_SKIP, e->key);
+        return NULL;
+    }
+    const VkDescriptorSet s2 = set_alloc(c, e->dsl);
+    if (!s2) { atomic_fetch_add_explicit(&c_wv_skip[4], 1, RLX); if (etr_vkn_clu_note) etr_vkn_clu_note(ETR_CLU_N_SKIP, e->key); wv_free(j); return NULL; }
+    const vkn_dep in = {VKN_S2_ALL_COMMANDS, VKN_S2_TRANSFER, VKN_A2_MEMORY_WRITE, VKN_A2_TRANSFER_READ | VKN_A2_TRANSFER_WRITE, 0}; vkn_cmd_dep(cb, &in);
+    for (uint32_t s = 0; s < j->n; s++) { const VkBufferCopy bc = {j->soff[s], j->cp[s].off, (uint64_t)j->words[s] * 4}; vkCmdCopyBuffer(cb, j->src[s], j->cp[s].buf, 1, &bc); }
+    const vkn_dep to_cs = {VKN_S2_TRANSFER, VKN_S2_COMPUTE, VKN_A2_TRANSFER_WRITE, VKN_A2_SHADER_READ | VKN_A2_SHADER_WRITE, 0}; vkn_cmd_dep(cb, &to_cs);
+    static __thread resolved r2;
+    memcpy(&r2, rs, sizeof r2);
+    for (int k = 0; k < no; k++) {   // each output into its joined copy, at its place in the joined range, as long as the copy holds it
+        rdesc *d = &r2.d[di[k]]; const int s = grp[k]; const uint64_t o = j->cp[s].off + (at[k] - sp[s].lo);
+        d->buf = j->cp[s].buf; d->range = len[k];
+        if (d->dynamic) { d->off = 0; d->dyn = (uint32_t)o; } else d->off = o;
+    }
+    set_write(e, &r2, s2);
+    uint32_t dyn2[NB], nd2 = 0; for (uint32_t i = 0; i < r2.nd; i++) if (r2.d[i].dynamic) dyn2[nd2++] = r2.d[i].dyn;
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, e->pipe2);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, e->pl, 0, 1, &s2, nd2, dyn2);
+    if (ibuf) vkCmdDispatchIndirect(cb, ibuf, ioff); else vkCmdDispatch(cb, x, y, z);
+    const vkn_dep cs_cs = {VKN_S2_COMPUTE, VKN_S2_COMPUTE, VKN_A2_SHADER_READ | VKN_A2_SHADER_WRITE, VKN_A2_SHADER_READ | VKN_A2_SHADER_WRITE, 0}; vkn_cmd_dep(cb, &cs_cs);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, e->pipe);   // back to what the dispatch had bound (the heaps sets stay: same layout)
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, e->pl, 0, 1, &set, nd, dyn);
+    return j;
+}
 static void *g_wv_last;   // host tests: the result block of the last comparison (etr_vkn_comp_wv_last)
 void *etr_vkn_comp_wv_last(void);
 void *etr_vkn_comp_wv_last(void) { return g_wv_last; }
@@ -1005,7 +1125,7 @@ static void wv_compare(VkCommandBuffer cb, cctx *c, wv_job *j) {
     }
     const vkn_dep h = vkn_dep_host(); vkn_cmd_dep(cb, &h);
     c->pipe = VK_NULL_HANDLE; c->pl = VK_NULL_HANDLE; c->set = VK_NULL_HANDLE; c->ndyn = 0; c->heaps = 0;   // another layout was bound: everything again
-    atomic_fetch_add_explicit(&c_wv_disp, 1, RLX); atomic_fetch_add_explicit(&c_wv_k_disp[j->kind < 4 ? j->kind : 0], 1, RLX);
+    atomic_fetch_add_explicit(&c_wv_disp, 1, RLX); atomic_fetch_add_explicit(&c_wv_k_disp[j->kind < 5 ? j->kind : 0], 1, RLX);
     g_wv_last = j->res.cpu;
     vkn_retire(wv_read, j);
 }
@@ -1068,7 +1188,9 @@ int etr_vkn_comp_dispatch(VkCommandBuffer cb, int ctx, const etr_vkn_ops_ctx *st
         const VkDescriptorSet hs[2] = {vkn_heap_set(th), vkn_heap_set(sh)};
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, e->pl, 1, 2, hs, 0, NULL); c->heaps = 1;
     }
-    wv_job *wj = e->pipe2 ? wv_twin(cb, c, (etr_comp *)e, &rs, set, dyn, nd, x, y, z, ibuf, ioff) : NULL;   // [wide ballot 26.11] =2: the twin first, on copies
+    wv_job *wj = !e->pipe2 ? NULL : e->twin == 4 ? wv_twin_out(cb, c, (etr_comp *)e, &rs, set, dyn, nd, x, y, z, ibuf, ioff)   // [5.6] our cluster module
+                                                  : wv_twin(cb, c, (etr_comp *)e, &rs, set, dyn, nd, x, y, z, ibuf, ioff);    // [wide ballot 26.11] =2: the twin first, on copies
+    if (e->own && etr_vkn_clu_note) etr_vkn_clu_note(ETR_CLU_N_DISP, e->key);   // [5.6]
     vkn_mprof_dispatch((uint32_t)ctx, cb, e->key);   // [2.8] compute groups of the profiler
     if (ibuf) { vkCmdDispatchIndirect(cb, ibuf, ioff); atomic_fetch_add_explicit(&c_disp_ind, 1, RLX); }
     else vkCmdDispatch(cb, x, y, z);
@@ -1177,17 +1299,17 @@ void etr_vkn_comp_census(void) {
     const uint64_t k = atomic_load(&c_progs) + atomic_load(&c_ready) * 3 + atomic_load(&c_disp) * 5 + atomic_load(&c_verify) * 7;
     if (k == last) return;
     last = k;
-    uint64_t fl = 0; for (int i = 1; i < W_N; i++) if (i != W_NOHEAP) fl += atomic_load(&c_failed[i]);   // [2.13] (parked programs are not failed)
+    uint64_t fl = 0; for (int i = 1; i < W_N; i++) if (i != W_NOHEAP && i != W_TRANSIENT) fl += atomic_load(&c_failed[i]);   // [2.13] (parked programs are not failed)
     LOG("[vkn] comp programs: one-stage programs %llu, bundles queued %llu (lost %llu): compute ready %llu, not compute %llu, failed %llu (missing %llu, bad %llu, source %llu, "
         "pools %llu, SPIR-V %llu, module %llu, layout %llu, pipeline %llu, no device %llu); [2.13] pool arrays fitted to the heap %llu in %llu programs (DM_VK_NATIVE_POOLFIT=%d), "
-        "parked before the heaps %llu (built again %llu); pool arrays moved %llu, warp rewrites %llu; build %.0f ms; waits at a dispatch %llu (%.1f ms); "
+        "parked before the heaps %llu (built again %llu), [5.5f.6] parked after a temporary read failure %llu; pool arrays moved %llu, warp rewrites %llu; build %.0f ms; waits at a dispatch %llu (%.1f ms); "
         "program map full %llu; subgroup %u, dynamic limits %u / %u; [ubo 29.11] buffer limits per stage %u / %u, bundles over them %llu; [1.3] modules dropped after their pipelines %llu",
         (unsigned long long)atomic_load(&c_progs), (unsigned long long)atomic_load(&c_queued), (unsigned long long)atomic_load(&c_qlost), (unsigned long long)atomic_load(&c_ready),
         (unsigned long long)atomic_load(&c_notcs), (unsigned long long)fl, (unsigned long long)atomic_load(&c_failed[W_MISSING]), (unsigned long long)atomic_load(&c_failed[W_BADHDR]),
         (unsigned long long)atomic_load(&c_failed[W_SOURCE]) + atomic_load(&c_failed[W_COUNT]), (unsigned long long)atomic_load(&c_failed[W_POOLS]), (unsigned long long)atomic_load(&c_failed[W_SPV]),
         (unsigned long long)atomic_load(&c_failed[W_MODULE]), (unsigned long long)atomic_load(&c_failed[W_LAYOUT]), (unsigned long long)atomic_load(&c_failed[W_PIPE]),
         (unsigned long long)atomic_load(&c_failed[W_NODEV]), (unsigned long long)atomic_load(&c_fit), (unsigned long long)atomic_load(&c_fit_progs), g_poolfit,
-        (unsigned long long)atomic_load(&c_parked), (unsigned long long)atomic_load(&c_unparked), (unsigned long long)atomic_load(&c_pool_moved), (unsigned long long)atomic_load(&c_spv_rw), atomic_load(&c_built_ns) / 1e6,
+        (unsigned long long)atomic_load(&c_parked), (unsigned long long)atomic_load(&c_unparked), (unsigned long long)atomic_load(&c_failed[W_TRANSIENT]), (unsigned long long)atomic_load(&c_pool_moved), (unsigned long long)atomic_load(&c_spv_rw), atomic_load(&c_built_ns) / 1e6,
         (unsigned long long)atomic_load(&c_wait), atomic_load(&c_wait_ns) / 1e6, (unsigned long long)atomic_load(&c_pm_full), g_subgroup, g_dyn_ubo, g_dyn_ssbo,
         g_ps_ubo, g_ps_ssbo, (unsigned long long)atomic_load(&c_lim_over), (unsigned long long)atomic_load(&c_mod_drop));
     {   // [pic29 26.11] the old path's compute chain on our modules: lone-lane > 0 expected on a 64 / 128-lane subgroup (fast29: 0 = raw warp idioms)
@@ -1218,6 +1340,7 @@ void etr_vkn_comp_census(void) {
             (unsigned long long)atomic_load(&c_wv_k_disp[2]), (unsigned long long)atomic_load(&c_wv_k_eq[2]), (unsigned long long)atomic_load(&c_wv_k_ne[2]),
             (unsigned long long)atomic_load(&c_wv_k_disp[3]), (unsigned long long)atomic_load(&c_wv_k_eq[3]), (unsigned long long)ne3, (unsigned long long)atomic_load(&c_wv_img));
     }
+    if (etr_vkn_clu_census) etr_vkn_clu_census();   // [5.6 2.12]
     uint64_t df = 0, vf = 0; for (int i = 1; i < ETR_CD_N; i++) { df += atomic_load(&c_disp_fail[i]); vf += atomic_load(&c_verify_fail[i]); }
     LOG("%s[vkn] comp dispatches: recorded %llu (indirect %llu), dropped %llu (no program %llu, pending %llu, failed program %llu, UBO %llu, SSBO %llu, set %llu); verified (mode 2) %llu, would drop %llu "
         "(no program %llu, pending %llu, failed %llu, UBO %llu, SSBO %llu, set %llu); sets new %llu / reused %llu, generations %llu, set binds %llu, pipeline binds %llu; shadows %llu; "
@@ -1250,7 +1373,8 @@ uint64_t etr_vkn_comp_stat(const char *n) {
         {"rec_reuse", &c_rec_reuse}, {"stale", &c_stale}, {"nopipe", &c_nopipe},   // [С4/1 26.11]
         {"wide", &c_cs_rw[3]}, {"wgwarp", &c_cs_rw[9]}, {"lone", &c_cs_rw[0]}, {"wv_twins", &c_wv_twins}, {"wv_twin_fail", &c_wv_twin_fail}, {"wv_disp", &c_wv_disp},   // [wide ballot 26.11]
         {"wv_eq", &c_wv_eq}, {"wv_ne", &c_wv_ne}, {"wv_skip_img", &c_wv_skip[0]}, {"wv_skip_big", &c_wv_skip[1]}, {"wv_skip_alias", &c_wv_skip[2]}, {"wv_skip_shadow", &c_wv_skip[3]},
-        {"wv_skip_shape", &c_wv_skip[6]}, {"wv_img", &c_wv_img}, {"wv_k2_disp", &c_wv_k_disp[2]}, {"wv_k2_ne", &c_wv_k_ne[2]}, {"wv_k3_disp", &c_wv_k_disp[3]}, {"wv_k3_ne", &c_wv_k_ne[3]}};   // [3.13]
+        {"wv_skip_shape", &c_wv_skip[6]}, {"wv_img", &c_wv_img}, {"wv_k2_disp", &c_wv_k_disp[2]}, {"wv_k2_ne", &c_wv_k_ne[2]}, {"wv_k3_disp", &c_wv_k_disp[3]}, {"wv_k3_ne", &c_wv_k_ne[3]},   // [3.13]
+        {"wv_k4_disp", &c_wv_k_disp[4]}, {"wv_k4_eq", &c_wv_k_eq[4]}, {"wv_k4_ne", &c_wv_k_ne[4]}, {"wv_out_skip", &c_wv_out_skip}};   // [5.6]
     for (unsigned i = 0; i < sizeof t / sizeof *t; i++) if (!strcmp(t[i].n, n)) return atomic_load(t[i].c);
     return 0;
 }

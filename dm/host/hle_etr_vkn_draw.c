@@ -251,6 +251,8 @@ int etr_vkn_lpre_po_on(void) __attribute__((weak));        // [5.14 30.11] hle_e
 void etr_vkn_lpre_po_class(int cls) __attribute__((weak)); //   (each draw's etr_vkn_sort_class)
 #include "hle_etr_vkn_ghost.h"   // [fast33] the ghost's storage watch (weak)
 #include "hle_etr_vkn_rtdump.h"  // [ghost 27.11] DM_VK_NATIVE_DRAWDUMP_RT (weak: a link without it dumps nothing)
+#include "hle_etr_vkn_fxpass.h"  // [5.8 2.12] DM_VK_NATIVE_FXPASS: the census of the draws that end a pass (weak)
+#pragma weak etr_vkn_fx_key
 #pragma weak etr_vkn_rtdump_on
 #pragma weak etr_vkn_rtdump_draw_want
 #pragma weak etr_vkn_rtdump_listed
@@ -517,13 +519,15 @@ static int support_get(float w, float h, vkn_block *out) {
 // ---------------------------------------------------------------- programs
 enum { NBG = 96 };
 enum { GP_QUEUED, GP_READY, GP_FAILED, GP_NOTGFX, GP_PARKED };   // [2.13] GP_PARKED: built before the bindless heaps existed, built again at its first draw after
-enum { GW_NONE, GW_MISSING, GW_BADHDR, GW_SOURCE, GW_COUNT, GW_POOL3D, GW_POOLS, GW_SPV, GW_MODULE, GW_LAYOUT, GW_NODEV, GW_NOKEYS, GW_TOOMANY, GW_NOHEAP, GW_N };
+enum { GW_NONE, GW_MISSING, GW_BADHDR, GW_SOURCE, GW_COUNT, GW_POOL3D, GW_POOLS, GW_SPV, GW_MODULE, GW_LAYOUT, GW_NODEV, GW_NOKEYS, GW_TOOMANY, GW_NOHEAP, GW_TRANSIENT, GW_N };   // [5.5f.6] GW_TRANSIENT: a bundle could not be read now (parked, read again)
 static const char *const k_gwhy[GW_N] = {"-", "no bundle", "bad bundle", "unsupported binding source", "binding array", "3D pool array (no 3D heap yet)",
                                          "bindless heaps absent / too small", "SPIR-V", "module refused", "set / pipeline layout refused", "no device",
-                                         "program without stage keys", "too many bindings", "bindless heaps not made yet (parked)"};
+                                         "program without stage keys", "too many bindings", "bindless heaps not made yet (parked)",
+                                         "bundle not readable now (parked, read again)"};
 typedef struct gprog {
     const void *prog; uint64_t key[6]; uint8_t nkeys;
     _Atomic int state; uint8_t why; uint32_t bad_source; uint64_t bad_key;
+    _Atomic uint64_t retry_ns; uint8_t tries;   // [5.5f.6] parked after a temporary read failure: built again at a draw after retry_ns (0 = parked for the heaps)
     uint16_t nb; uint8_t heaps, ndyn, stages;
     xbind b[NBG]; uint8_t bst[NBG]; VkDescriptorType vt[NBG]; uint8_t dyn[NBG];
     uint8_t ifmt[NBG];   // [С4/1 fast28] the SPIR-V ImageFormat a storage image binding declares (0 Unknown), in binding order
@@ -664,7 +668,7 @@ int etr_vkn_spv_fit_array(uint32_t **wp, size_t *np, uint32_t binding, uint32_t 
     free(w); *wp = o; *np = n + add;
     return 1;
 }
-static uint8_t *read_bundle(uint64_t key, size_t *len) { return etr_vkn_shlib_bundle(key, len); }   // [3.2] the shader library (hle_etr_vkn_shlib.c)
+static uint8_t *read_bundle(uint64_t key, size_t *len, int *why) { return etr_vkn_shlib_bundle_why(key, len, why); }   // [3.2] the shader library (hle_etr_vkn_shlib.c); [5.5f.6] why
 static int is_dyn_ubo_src(uint32_t s) { return s == S_UNIFORM || s == S_DRIVER0; }
 static int is_dyn_ssbo_src(uint32_t s) { return s == S_UNIFORM || s == S_STORAGE || s == S_SSBO_UBO; }
 static int dyn_prio(const gprog *g, int i) {   // 0 first: the blocks the draws rebind (VS / FS slots 0, 1, 2, 8: the draw record, joints, 16 bytes)
@@ -874,8 +878,8 @@ static int gbuild(gprog *g) {
     uint32_t rfb[NBG]; uint8_t rff[NBG]; int nrf = 0;   // [С4/1 fast28] declared storage formats of every stage (bindings are disjoint across stages)
     uint32_t *tl_alt = NULL; size_t tl_nalt = 0;   // [5.7 2.12] DM_VK_NATIVE_TAALITE=2: our fragment module beside the translated one (the verify form)
     for (int k = 0; k < g->nkeys && !rc; k++) {
-        size_t len = 0; uint8_t *bytes = read_bundle(g->key[k], &len);
-        if (!bytes) { g->bad_key = g->key[k]; rc = gfail(g, len ? GW_BADHDR : GW_MISSING); break; }   // [3.2] the library refuses a bad header itself (len > 0)
+        size_t len = 0; int bwhy = ETR_SHL_MISSING; uint8_t *bytes = read_bundle(g->key[k], &len, &bwhy);
+        if (!bytes) { g->bad_key = g->key[k]; rc = gfail(g, bwhy == ETR_SHL_TRANSIENT ? GW_TRANSIENT : len ? GW_BADHDR : GW_MISSING); break; }   // [3.2] the library refuses a bad header itself (len > 0); [5.5f.6] a temporary failure: parked
         xhdr h; memcpy(&h, bytes, sizeof h);
         const uint64_t off = sizeof h + (uint64_t)h.binding_count * 32 + (uint64_t)h.input_count * 4 + h.c1_bytes;
         if (h.magic != 0x31534758 || h.version != 1 || h.binding_count > 256 || h.input_count > 16 || h.c1_bytes > 65536 || h.spirv_bytes % 4 || h.spirv_bytes < 20 ||
@@ -1196,8 +1200,12 @@ void etr_vkn_warm_prog_ready(const void *gprog) __attribute__((weak));   // [3.3
 static void gwork(gprog *g) {
     const uint64_t t0 = vkn_now_ns();
     const int r = gbuild(g);
-    if (r < 0 && g->why == GW_NOHEAP) {   // [2.13] parked: gwait queues it again once both heaps exist (the program is not failed for good)
-        greset(g); atomic_fetch_add_explicit(&c_parked, 1, RLX);
+    if (r < 0 && (g->why == GW_NOHEAP || g->why == GW_TRANSIENT)) {   // [2.13] parked: gwait queues it again once both heaps exist (the program is not failed for good)
+        // [5.5f.6 / review 18] a bundle the storage could not give now (EIO / ENOMEM / EINTR ...): parked the same way, built again at a draw
+        // 0.2 s later (doubling up to 12.8 s while it keeps failing) - was failed for the run (its draws dropped until a restart)
+        const int tr = g->why == GW_TRANSIENT;
+        greset(g); if (!tr) atomic_fetch_add_explicit(&c_parked, 1, RLX);
+        atomic_store_explicit(&g->retry_ns, tr ? vkn_now_ns() + (200000000ull << (g->tries < 6 ? g->tries++ : 6)) : 0, RLX);
         atomic_fetch_add_explicit(&c_build_ns, vkn_now_ns() - t0, RLX);
         atomic_store_explicit(&g->state, GP_PARKED, memory_order_release);
         return;
@@ -1246,7 +1254,8 @@ static int gwait(const gprog *gc) {   // a draw before its program is built wait
     gprog *g = (gprog *)(uintptr_t)gc;
     int s = atomic_load_explicit(&g->state, memory_order_acquire);
     if (s == GP_PARKED) {   // [2.13] the heaps came after its build: queued again (one caller wins), then waited for like any queued program
-        if (!heaps_exist()) return GP_QUEUED;   // (still none: the draw is dropped as "program pending")
+        const uint64_t ra = atomic_load_explicit(&g->retry_ns, RLX);   // [5.5f.6] a temporary read failure: not before its time
+        if (ra ? vkn_now_ns() < ra : !heaps_exist()) return GP_QUEUED;   // (still none: the draw is dropped as "program pending")
         int want = GP_PARKED;
         if (atomic_compare_exchange_strong_explicit(&g->state, &want, GP_QUEUED, memory_order_acq_rel, memory_order_acquire)) {
             pthread_mutex_lock(&g_mu);
@@ -1299,7 +1308,7 @@ typedef struct { VkDescriptorType t; VkBuffer buf; uint64_t off, range; VkImageV
 // [3.14] what resolving one binding did besides its descriptor: vol = never reuse it (a ring copy, a driver block, an overlay, a placeholder);
 // k = counters to bump again when the memo gives it (K id + 1); tex 1 = a storage image written (stamp), 2 = a sampled image (stale check);
 // sink = the zeroed storage block of the recording
-typedef struct { uint8_t vol, sink, tex, k[3]; uint32_t t; vkn_img *im; } rinfo;
+typedef struct { uint8_t vol, sink, tex, k[3], asp; uint32_t t; vkn_img *im; } rinfo;   // [5.8] asp: the aspects a sampled depth target's view samples (0 = not looked up)
 typedef struct { uint64_t a, b, c; } bin;   // a binding's inputs
 // [5.15е] struct { int armed, pool, pw, rr; uint64_t lo, hi; } t_s0; -> t_D (dtls)   // [dl 28.11] SET0FAST: what resolve_one / buf_desc saw (the rebase's facts)
 typedef struct memo {
@@ -2414,10 +2423,22 @@ static int draw_set_fast(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int
 // the current set - the pass ends first when it already wrote that target (the old path's prepare_read). Needs the draw's memo (the
 // DRAWFAST path, the default); a draw without one is counted (c_fb_nomemo).
 static _Atomic uint64_t g_fb_nomemo;
-static void fb_break(dctx *c, etr_vkn_rec *r, const gprog *g, const memo *m) {
+// [5.8 2.12] DM_VK_NATIVE_FXPASS: a sampled depth target says the aspect its view samples (vkn_rp_feedback_asp; the view's description, looked up
+// once per binding of the memo: ri->asp), and a draw that ended the pass is counted by its key (hle_etr_vkn_fxpass.c)
+static void fb_break(dctx *c, etr_vkn_rec *r, const gprog *g, memo *m, int ctx) {
     vkn_rp_rec *rp = etr_vkn_rec_rp(r); if (!rp) return;
     (void)c;
-    for (int k = 0; k < g->nb; k++) { const vkn_img *im = m->ri[k].im; if (im && m->ri[k].tex && vkn_rp_feedback(rp, im)) break; }
+    for (int k = 0; k < g->nb; k++) {
+        rinfo *ri = &m->ri[k]; vkn_img *im = ri->im;
+        if (!im || !ri->tex) continue;
+        int asp = 0;
+        if (vkn_rp_fxpass() && vkn_fmt_is_depth(im->d.format) && vkn_rp_is_target(rp, im) == 2) {   // (a depth image first: no target walk for the rest)
+            if (!ri->asp) { vkn_view_desc vd; ri->asp = m->d[k].view && vkn_img_view_desc(im, m->d[k].view, &vd) ? (uint8_t)(((vd.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? 1 : 0) | ((vd.aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ? 2 : 0)) : 0;
+                            if (!ri->asp) ri->asp = 3; }
+            asp = ri->asp;
+        }
+        if (vkn_rp_feedback_asp(rp, im, asp)) { if (etr_vkn_fx_key) etr_vkn_fx_key(g->skey[4] ? g->skey[4] : g->skey[0], ctx, vkn_rp_last_fx(rp)); break; }
+    }
 }
 // [3.14 26.11] The census of feedback loops (plan, the peanuts comparison: B-05 "draw and read your own attachment"; route B had no count of
 // it): a draw whose program reads, as a texture or storage image, a target of the pass it draws into. Counted by kind; the first four named.
@@ -3536,7 +3557,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     }
     if (i == 12 && etr_vkn_rtdump_on && etr_vkn_rtdump_on()) etr_vkn_rtdump_snapshot(r, i);   // [ghost 27.11] DM_VK_NATIVE_DRAWDUMP_RT: the pictures (outside a pass), once a dumped frame
     if (vkn_rp_fbbreak()) {   // [ghost2 27.11] DM_VK_NATIVE_FBBREAK: a read of a target its pass already wrote ends the pass first
-        if (g_fast && c->last_m && c->last_m->g == g && c->last_m->ok) fb_break(c, r, g, c->last_m); else atomic_fetch_add_explicit(&g_fb_nomemo, 1, RLX);
+        if (g_fast && c->last_m && c->last_m->g == g && c->last_m->ok) fb_break(c, r, g, c->last_m, i); else atomic_fetch_add_explicit(&g_fb_nomemo, 1, RLX);
     }
     c->opening = g;   // (a lazy begin names the pass by this draw's fragment key: etr_vkn_draw_pass_key)
     // [4.2 27.11] what this draw can touch (the pass plan's render area is proven by it, vkn_rpass.h): its scissor (the scissor the
@@ -3569,14 +3590,15 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     // read of the depth ends the pass first; a pass whose draws all said "neither" keeps in-place depth reads without an end)
     // (RODEPTH on: a stencil test writes only when an op is not KEEP - NVN op 1, vkn_pso_vk_stencil_op - exact; =0: any stencil test, as before)
     const int vb3 = etr_vkn_visbuf_set(etr_vkn_rec_rp(r));   // [5.20 V0 1.12] DM_VK_NATIVE_VISBUF=3: a draw of a pre-pass set with the id target
-    int dsw; { uint64_t sw; memcpy(&sw, ctx + 0x128, 8); vkn_pso_nvn sn; vkn_pso_decode(sw, &sn);
-               dsw = (sn.depth_test && sn.depth_write) || (sn.stencil_test && (!vkn_rp_rodepth() || sn.sfail != 1 || sn.szfail != 1 || sn.szpass != 1));
+    int dsw, dwz, dws; { uint64_t sw; memcpy(&sw, ctx + 0x128, 8); vkn_pso_nvn sn; vkn_pso_decode(sw, &sn);
+               dwz = sn.depth_test && sn.depth_write; dws = sn.stencil_test && (!vkn_rp_rodepth() || sn.sfail != 1 || sn.szfail != 1 || sn.szpass != 1);   // [5.8] by aspect
+               dsw = dwz || dws;
                // [5.3а 30.11] DM_VK_NATIVE_ONCHIP: the colour slots it writes (the store rule, vkn_rpass.h): none with every channel masked (the
                // pipeline's colour mask is built from this word: vkn_pso); else the fragment module's output locations (a slot without an output is
                // not written); 0 from the scan (none found / not scanned) and no fragment stage (Vulkan leaves such colour writes undefined) = every slot
                // [5.20 V0 1.12] DM_VK_NATIVE_VISBUF=3: in a set with the id target (slot 0) the draw says slot 0 (its writer writes it; the store stays)
                if (vkn_rp_wstore()) vkn_rp_draw_cw(etr_vkn_rec_rp(r), vb3 ? 1u : !(sn.write[0] | sn.write[1] | sn.write[2] | sn.write[3]) ? 0u : g->mod[4] && g->fs_outs ? g->fs_outs : 0xffu); }
-    vkn_rp_draw_ds(etr_vkn_rec_rp(r), dsw);
+    if (vkn_rp_draw_dsa(etr_vkn_rec_rp(r), dwz, dws) && etr_vkn_fx_key) etr_vkn_fx_key(g->skey[4] ? g->skey[4] : g->skey[0], i, vkn_rp_last_fx(etr_vkn_rec_rp(r)));   // [5.17]; [5.8] the aspects, the ending draw counted
     const int no_pass = etr_vkn_rec_inside_pass_rect(r, dr);
     c->opening = NULL;
     if (no_pass) { drop(DR_PASS); return; }
@@ -3586,7 +3608,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     }
     const vkn_rp_info *pi = etr_vkn_rec_pass(r);
     if (!pi) { drop(DR_PASS); return; }
-    if (dsw) vkn_rp_note_depth_write(etr_vkn_rec_rp(r));   // [ghost2 27.11] the pass wrote its depth (dsw: above, before the pass)
+    if (dsw) vkn_rp_note_ds_write(etr_vkn_rec_rp(r), dwz, dws);   // [ghost2 27.11] the pass wrote its depth (dsw: above, before the pass); [5.8] by aspect
     if (g_fast && c->last_m && c->last_m->g == g && c->last_m->ok) fb_census(c, r, g, c->last_m, i);   // [3.14]
     vkn_mprof_mark((uint32_t)i, VKN_MP_D_PASS);
     if (!(ever & 1) || !(vp[2] > 0) || vp[3] == 0) { etr_vkn_state_viewport(i, 0, 0, (float)pi->w, (float)pi->h); KA(c, c_vp_default, 1); }
@@ -4231,7 +4253,7 @@ uint64_t etr_vkn_draw_stat(const char *n) {
         {"drop_itype", &c_drop[DR_ITYPE]}, {"drop_count", &c_drop[DR_COUNT]}, {"gw_pool3d", &c_gwhy[GW_POOL3D]}, {"gw_missing", &c_gwhy[GW_MISSING]}, {"gw_source", &c_gwhy[GW_SOURCE]},
         {"ib_virt", &c_ib_virt}, {"ib_copy", &c_ib_copy}, {"vb_virt", &c_vb_virt}, {"vb_copy", &c_vb_copy}, {"ubo_virt", &c_ubo_virt}, {"ubo_copy", &c_ubo_copy}, {"ind_virt", &c_ind_virt},
         {"drop_res_none", &c_drop_res[1]}, {"drop_res_wrapped", &c_drop_res[2]}, {"drop_res_split", &c_drop_res[4]}, {"drop_res_vphys", &c_drop_res[5]},
-        {"fit", &c_fit}, {"fit_progs", &c_fit_progs}, {"parked", &c_parked}, {"unparked", &c_unparked}, {"gw_pools", &c_gwhy[GW_POOLS]}, {"gw_noheap", &c_gwhy[GW_NOHEAP]},   // [2.13]
+        {"fit", &c_fit}, {"fit_progs", &c_fit_progs}, {"parked", &c_parked}, {"unparked", &c_unparked}, {"gw_pools", &c_gwhy[GW_POOLS]}, {"gw_noheap", &c_gwhy[GW_NOHEAP]}, {"gw_transient", &c_gwhy[GW_TRANSIENT]},   // [2.13]
         {"idx8", &c_idx8}, {"idx8_n", &c_idx8_n}, {"w_var", &c_w_var}, {"w_own", &c_w_own}, {"w_fail", &c_w_fail}, {"w_sbind", &c_w_sbind}, {"w_skept", &c_w_skept}, {"w_pc", &c_w_pc}, {"pool3d", &c_pool3d},   // [хвосты 26.11]
         {"rec_reuse", &c_rec_reuse},   // [С4/1 26.11]
         {"pc_vs", &c_pc_vs}, {"pc_fs", &c_pc_fs}, {"pc_vs_left", &c_pc_vs_left}, {"pc_fs_left", &c_pc_fs_left}, {"pc_moved", &c_pc_moved}, {"pc_sel", &c_pc_sel},   // [3.7]
@@ -4362,17 +4384,17 @@ void etr_vkn_draw_census(void) {
     }
     char sp[400] = "the SPIR-V door absent";
     if (etr_vkn_spv_report) etr_vkn_spv_report(sp, sizeof sp);
-    uint64_t fl = 0; for (int w = 1; w < GW_N; w++) if (w != GW_NOHEAP) fl += atomic_load(&c_gwhy[w]);   // [2.13] (parked programs are not failed)
+    uint64_t fl = 0; for (int w = 1; w < GW_N; w++) if (w != GW_NOHEAP && w != GW_TRANSIENT) fl += atomic_load(&c_gwhy[w]);   // [2.13] (parked programs are not failed)
     LOG("[vkn] draw programs: set %llu, queued %llu (lost %llu): graphics ready %llu, compute (not ours) %llu, failed %llu (missing %llu, bad %llu, source %llu, array %llu, 3D pool %llu, "
         "heaps %llu, SPIR-V %llu, module %llu, layout %llu, no keys %llu, too many %llu); [2.13] pool arrays fitted to the heap %llu in %llu programs (DM_VK_NATIVE_POOLFIT=%d), "
-        "parked before the heaps %llu (built again %llu); rewritten modules %llu; build %.0f ms; program map full %llu; dynamic limits %u / %u; [ubo 29.11] buffer limits: uniform align %llu range %llu, storage align %llu range %llu, per stage %u / %u, per set %u / %u, programs over them %llu; rewrites: %s",
+        "parked before the heaps %llu (built again %llu), [5.5f.6] parked after a temporary read failure %llu; rewritten modules %llu; build %.0f ms; program map full %llu; dynamic limits %u / %u; [ubo 29.11] buffer limits: uniform align %llu range %llu, storage align %llu range %llu, per stage %u / %u, per set %u / %u, programs over them %llu; rewrites: %s",
         (unsigned long long)atomic_load(&c_progs), (unsigned long long)atomic_load(&c_queued), (unsigned long long)atomic_load(&c_qlost), (unsigned long long)atomic_load(&c_ready),
         (unsigned long long)atomic_load(&c_notgfx), (unsigned long long)fl, (unsigned long long)atomic_load(&c_gwhy[GW_MISSING]), (unsigned long long)atomic_load(&c_gwhy[GW_BADHDR]),
         (unsigned long long)atomic_load(&c_gwhy[GW_SOURCE]), (unsigned long long)atomic_load(&c_gwhy[GW_COUNT]), (unsigned long long)atomic_load(&c_gwhy[GW_POOL3D]),
         (unsigned long long)atomic_load(&c_gwhy[GW_POOLS]), (unsigned long long)atomic_load(&c_gwhy[GW_SPV]), (unsigned long long)atomic_load(&c_gwhy[GW_MODULE]),
         (unsigned long long)atomic_load(&c_gwhy[GW_LAYOUT]), (unsigned long long)atomic_load(&c_gwhy[GW_NOKEYS]), (unsigned long long)atomic_load(&c_gwhy[GW_TOOMANY]),
         (unsigned long long)atomic_load(&c_fit), (unsigned long long)atomic_load(&c_fit_progs), g_poolfit, (unsigned long long)atomic_load(&c_parked), (unsigned long long)atomic_load(&c_unparked),
-        (unsigned long long)atomic_load(&c_spv_rw), atomic_load(&c_build_ns) / 1e6, (unsigned long long)atomic_load(&c_pm_full), g_dyn_ubo, g_dyn_ssbo,
+        (unsigned long long)atomic_load(&c_gwhy[GW_TRANSIENT]), (unsigned long long)atomic_load(&c_spv_rw), atomic_load(&c_build_ns) / 1e6, (unsigned long long)atomic_load(&c_pm_full), g_dyn_ubo, g_dyn_ssbo,
         (unsigned long long)g_ubo_align, (unsigned long long)g_ubo_range, (unsigned long long)g_ssbo_align, (unsigned long long)g_ssbo_range, g_ps_ubo, g_ps_ssbo, g_set_ubo, g_set_ssbo,
         (unsigned long long)atomic_load(&c_lim_over), sp);
     if (etr_vkn_spv_mp_report) { char mp[900]; etr_vkn_spv_mp_report(mp, sizeof mp); LOG("[vkn] mediump/10s [4.8]: %s", mp); }   // [4.8 29.11]

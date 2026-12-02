@@ -85,11 +85,15 @@ static void trim_all(void) {   // no lock held
 
 void vkn_smod_made(VkShaderModule m, const uint32_t *w, size_t n) {
     if (!m) return;
-    pthread_mutex_lock(&g_mu); cfg();
+    // [5.5f.10 / review 31] the hash of the (immutable) words outside g_mu: a whole module's pass held every acquire / LRU / build of
+    // another thread (a pipeline built inside a frame waited for a stranger's hash); the mode is read first under a short lock
+    pthread_mutex_lock(&g_mu); cfg(); const int keep = g_keep; pthread_mutex_unlock(&g_mu);
+    const uint64_t h = keep != 1 && w ? words_hash(w, n) : 0;
+    pthread_mutex_lock(&g_mu);
     rent *e = rput((uint64_t)(uintptr_t)m);
     if (!e) g_s.untracked++;
     else {
-        e->bytes = (uint32_t)(n * 4); e->hash = g_keep != 1 && w ? words_hash(w, n) : 0; e->t = NULL;
+        e->bytes = (uint32_t)(n * 4); e->hash = h; e->t = NULL;
         g_s.live++; g_s.live_bytes += e->bytes; if (g_s.live_bytes > g_s.peak_bytes) g_s.peak_bytes = g_s.live_bytes;
     }
     pthread_mutex_unlock(&g_mu);

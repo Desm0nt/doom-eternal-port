@@ -410,7 +410,8 @@ void dm_eternal_gprintf_patch(void) {
 // called). Off unless one of these env is set:
 //   DM_REPLAY_END_CMD="<cmd>;<cmd>"  once when TouchReplay finishes ("[replay] done", JNI nativeReplayDone) -> "[replay] end cmd done ..."
 //   DM_GAME_CMD_AT_LOAD="<cmd>"      after each level load anchor (LevelLoadCompleted) + DM_GAME_CMD_AT_LOAD_S s (default 2)
-//   DM_GAME_CMD_EVERY="<cmd>"        every DM_GAME_CMD_EVERY_S s (default 5), e.g. getviewpos
+//   DM_GAME_CMD_EVERY="<cmd>"        every DM_GAME_CMD_EVERY_S s (default 5), e.g. getviewpos; [5.5 2.12] "<cmd a>|<cmd b>|..." runs the
+//                                    alternatives in turn (an A/B inside one free play: "r_skipDecals 1|r_skipDecals 0" with _S=10)
 //   DM_GAME_CMD_FILE=<path>|1        polled once a second (1 = ctl.txt in the files dir = the cwd): its text is run, then the file is removed
 // Console output for 2 s after a command: "[cmd-out] <line>"; getviewpos's own line: "[pos] <x> <y> <z> <yaw> <pitch>".
 enum { CS_PTR = 0x80cf5d0, CS_OBJ = 0x6bf7aa0, CS_VT = 0x6594070, CS_BUF_FN = 0x2b93df0, CS_EXEC_FN = 0x2b93f64, CS_BUF_A = 0x38, CS_BUF_B = 0x10068 };
@@ -489,7 +490,14 @@ void dm_game_cmd_tick(void) {
         if (n != load_seen) { load_seen = n; load_at = now + (int64_t)(load_s * 1e9); }
         if (load_at && now >= load_at) { load_at = 0; if (cmd_queue("at-load", e_load)) return; }
     }
-    if (e_every && now - every_t >= (int64_t)(every_s * 1e9)) { every_t = now; if (cmd_queue("every", e_every)) return; }
+    if (e_every && now - every_t >= (int64_t)(every_s * 1e9)) {
+        every_t = now;
+        static unsigned alt;   // [5.5 2.12] '|' alternatives in turn
+        const char *p = e_every; for (unsigned k = 0, n = alt; *p && k < n; k++) { const char *q = strchr(p, '|'); if (!q) { p = e_every; alt = 0; break; } p = q + 1; }
+        char one[480]; const char *q = strchr(p, '|'); size_t m = q ? (size_t)(q - p) : strlen(p); if (m >= sizeof one) m = sizeof one - 1;
+        memcpy(one, p, m); one[m] = 0;
+        if (cmd_queue("every", one)) { alt = strchr(e_every, '|') ? (q ? alt + 1 : 0) : 0; return; }
+    }
     if (e_file && now - file_t >= 1000000000ll) {
         file_t = now;
         FILE *f = fopen(e_file, "r"); if (!f) return;

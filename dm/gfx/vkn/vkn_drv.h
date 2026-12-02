@@ -93,6 +93,7 @@ typedef struct vkn_drv_stats {
     uint64_t locked;                                                // vkCreate*Pipelines / vkCreateShaderModule calls of the backend under the lock
     uint64_t ubo_static_shaders, ubo_ro_static, ubo_ro_dynamic;     // vkn_drv_ubo_note
     uint64_t reds;
+    uint64_t facts_skipped;                                         // [5.5f.10] modules not parsed for colour-output facts (noout decided off)
 } vkn_drv_stats;
 void vkn_drv_stats_get(vkn_drv_stats *s);
 void vkn_drv_census(void);   // one line (the host's 10 s census: hle_dos2_vkn_pass.c registers it)

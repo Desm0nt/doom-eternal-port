@@ -417,7 +417,9 @@ void etr_vkn_merge_series2(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *const
                            const etr_vkn_hzd *const *hz) {
     if (ctx < 0 || ctx >= CTX_N || !cb || !n) return;
     mrun *r = &g_sr[ctx];   // [5.15з 2.12] the draws by reference (p / x live in the caller's held list until this returns): no copies
-    if (!r->cap) { mdraw *d = malloc(sizeof *d * 256); if (!d) return; r->d = d; r->cap = 256; }
+    // [5.5f.7 2.12] (review 10) no memory for the scratch: runs of up to 8 in one on the stack (the held draws are recorded all the same)
+    mdraw tmp[8]; int on_stack = 0;
+    if (!r->cap) { mdraw *d = malloc(sizeof *d * 256); if (d) { r->d = d; r->cap = 256; } else { r->d = tmp; r->cap = 8; on_stack = 1; } }
     r->n = 0; r->cb = cb;
     const uint32_t mx = r->cap < (uint32_t)g_max ? r->cap : (uint32_t)g_max;
     for (uint32_t k = 0; k < n; k++) {
@@ -439,6 +441,7 @@ void etr_vkn_merge_series2(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *const
         mdraw *m = &r->d[r->n++]; m->p = p[k]; m->x = x[k]; m->vo = r->n == 1 ? 0 : vo; m->hz = hz ? hz[k] : NULL;
     }
     if (r->n) { if (st) { if (r->n >= 2) { st->runs++; st->run_draws += r->n; if (verify) st->checks++; } else st->single++; } if (flush_run(ctx, r, verify, 0) && st) st->bad++; }
+    if (on_stack) { r->d = NULL; r->cap = 0; }
 }
 static void take_one(mrun *r, uint32_t k, const etr_vkn_pkt *p, const etr_vkn_mx *x, int32_t vo) {   // [5.15з] the run's own copy (the used parts)
     mcopy *c = &r->st[k]; etr_vkn_pkt_copy(&c->p, p); etr_vkn_mx_copy(&c->x, x, p->ndyn);
@@ -581,6 +584,7 @@ void etr_vkn_merge_census(void) {
             cmds / fr, (double)x[S_OFFERED] / fr, x[S_OFFERED] ? 100.0 * (D - cmds) / D : 0.0, nw ? why : "-", ns ? sw : "-", nk ? kw : "-");
     }
 }
+void etr_vkn_merge_test_series_free(void) { for (int c = 0; c < CTX_N; c++) { free(g_sr[c].d); g_sr[c].d = NULL; g_sr[c].cap = 0; g_sr[c].n = 0; } }   // [5.5f.7] (host tests)
 void etr_vkn_merge_test_reset(int mode, int max_run) {
     for (int c = 0; c < CTX_N; c++) {
         g_r[c].n = 0; for (int k = 0; k < S_N; k++) atomic_store(&g_c[c].s[k], 0); for (int k = 0; k < ETR_MRG_R_N; k++) atomic_store(&g_c[c].why[k], 0);
