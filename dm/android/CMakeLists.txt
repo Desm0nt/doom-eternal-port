@@ -26,6 +26,23 @@ if(DM_GAME STREQUAL "doom" OR DM_GAME STREQUAL "eternal")
     # lifts it); DM_VK_NATIVE (dm/host/hle_etr_vkn.c, default 0) decides at run time whether any of it runs.
     add_compile_definitions(DM_VKN_CORE=1)
   endif()
+  # [ETERNAL 7.4 3.12, owner: "ideally replace the whole NVN with native"] DM_WITH_TRANSLATOR: the NVN -> Vulkan translator (route A, the
+  # old path: gfx/vulkan/engine xbg_game.cpp / xbg_vulkan.cpp and what only they call) in the build. OFF by default for eternal: route B
+  # (DM_VK_NATIVE=1) is the only path - host/hle_etr_safe.c forces it before every reader, the adapter gfx/vulkan/nvn_vk.c runs as the
+  # null backend (its doors are counted no-ops), gfx/vulkan/nvn_vk_absent.c answers the adapter's remaining calls into the translator.
+  # The engine's pure units route B links (SPIR-V rewrites, shader keys, BC / de-swizzle tables) stay. The code stays in the tree.
+  # ON = the old build (DM_VK_NATIVE=0 / 2 reachable), for a bisect. Other games: ON (their only path).
+  if(DM_GAME STREQUAL "eternal")
+    set(DM_WITH_TRANSLATOR_DEFAULT OFF)
+  else()
+    set(DM_WITH_TRANSLATOR_DEFAULT ON)
+  endif()
+  set(DM_WITH_TRANSLATOR ${DM_WITH_TRANSLATOR_DEFAULT} CACHE BOOL "Build the NVN -> Vulkan translator (route A); eternal: OFF")
+  if(NOT DM_WITH_TRANSLATOR)
+    add_compile_definitions(DM_NO_TRANSLATOR=1)
+    set(DM_NO_TRANSLATOR ON)
+  endif()
+  message(STATUS "DM_WITH_TRANSLATOR=${DM_WITH_TRANSLATOR} (DM_GAME=${DM_GAME})")
   # Empty stand-in gen dir (no game content); only needed so the include path / prefix map stay valid.
   if(NOT DM_GEN_DIR)
     get_filename_component(DM_GEN_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../../work/gen-doom ABSOLUTE)
@@ -141,6 +158,9 @@ set(ANDROID_SRCS
   ${CMAKE_CURRENT_SOURCE_DIR}/compat/mach_thread.c
   ${CMAKE_CURRENT_SOURCE_DIR}/compat/mach_symbols.c
   ${DM}/gfx/vulkan/nvn_vk.c)
+if(DM_NO_TRANSLATOR)   # [ETERNAL 7.4] the translator's entry points the adapter still names, answered without it (never reached: the null backend)
+  list(APPEND ANDROID_SRCS ${DM}/gfx/vulkan/nvn_vk_absent.c)
+endif()
 
 # 技能索引由玩家资源在仓外生成；公共只读桥复用同一套身份与过期校验。
 # Generate the skill index outside the repository from the player's files; share identity and freshness checks.

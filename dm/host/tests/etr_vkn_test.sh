@@ -62,9 +62,9 @@ COMMON="$COMMON dm/host/hle_etr_vkn_vslite.c"   # [5.4b 30.11] DM_VK_NATIVE_VSLI
 COMMON="$COMMON dm/host/hle_etr_vkn_fsprog.c dm/host/hle_etr_vkn_visbuf.c"   # [5.20 V0 1.12] DM_VK_NATIVE_FSPROG / DM_VK_NATIVE_VISBUF (the state / the draws / the frame call them)
 COMMON="$COMMON dm/host/hle_etr_vkn_vbr.c dm/host/hle_etr_vkn_vbr_spv.c dm/host/hle_etr_vkn_vbr_ad.c"   # [5.20 V1 2.12] DM_VK_NATIVE_VISBUF=1 / 2 (the draws / the vis / parrec call it, weak)
 rc=0
-for t in ${ETR_ONLY:-etr_vkn_test etr_vkn_pool_test etr_vkn_tex_test etr_vkn_frame_test etr_vkn_parrec_test etr_vkn_state_test etr_vkn_prof_test etr_vkn_draw_test etr_vkn_texfill_test etr_vkn_drawfast_test etr_vkn_lod_test etr_vkn_smerge_test etr_vkn_tpp_test etr_vkn_ib1_test}; do   # [5.12 30.11] etr_vkn_ib1_test (plain, ASan, TSan); [P3] etr_vkn_parrec_test (plain, ASan, TSan); ETR_ONLY=<tests>: only these, then stop   # [2.8] etr_vkn_prof_test, [2.3] etr_vkn_draw_test, [2.12] etr_vkn_texfill_test; [3.14] etr_vkn_drawfast_test (plain, ASan, TSan)
+for t in ${ETR_ONLY:-etr_vkn_test etr_vkn_pool_test etr_vkn_tex_test etr_vkn_frame_test etr_vkn_parrec_test etr_vkn_state_test etr_vkn_prof_test etr_vkn_draw_test etr_vkn_texfill_test etr_vkn_drawfast_test etr_vkn_lod_test etr_vkn_smerge_test etr_vkn_tpp_test etr_vkn_ib1_test etr_vkn_hh_test}; do   # [5.12 30.11] etr_vkn_ib1_test (plain, ASan, TSan); [hh 3.12] etr_vkn_hh_test (targets change size between frames; plain, ASan, TSan); [P3] etr_vkn_parrec_test (plain, ASan, TSan); ETR_ONLY=<tests>: only these, then stop   # [2.8] etr_vkn_prof_test, [2.3] etr_vkn_draw_test, [2.12] etr_vkn_texfill_test; [3.14] etr_vkn_drawfast_test (plain, ASan, TSan)
 for v in plain asan tsan; do
-    [ $t != etr_vkn_test ] && [ $t != etr_vkn_frame_test ] && [ $t != etr_vkn_parrec_test ] && [ $t != etr_vkn_prof_test ] && [ $t != etr_vkn_draw_test ] && [ $t != etr_vkn_texfill_test ] && [ $t != etr_vkn_drawfast_test ] && [ $t != etr_vkn_ib1_test ] && [ $t != etr_vkn_tpp_test ] && [ $v = tsan ] && continue   # [2.1] the frame test records on 3 threads: TSan too; [2.8] the prof test too
+    [ $t != etr_vkn_test ] && [ $t != etr_vkn_frame_test ] && [ $t != etr_vkn_parrec_test ] && [ $t != etr_vkn_prof_test ] && [ $t != etr_vkn_draw_test ] && [ $t != etr_vkn_texfill_test ] && [ $t != etr_vkn_drawfast_test ] && [ $t != etr_vkn_ib1_test ] && [ $t != etr_vkn_tpp_test ] && [ $t != etr_vkn_hh_test ] && [ $v = tsan ] && continue   # [2.1] the frame test records on 3 threads: TSan too; [2.8] the prof test too
     f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
     if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $COMMON -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
     grep -i warning $B/build_${t}_$v.txt | head -10
@@ -192,7 +192,8 @@ for v in plain asan tsan; do
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|missing|runtime error|ERROR|ThreadSanitizer|k1:|k0:|k2:|wfirst:|wsecond:" $B/out_${t}_$v.txt | head -30; }
 done
 # [3.2 26.11] etr_vkn_shlib_unit_test.c: hle_etr_vkn_shlib.c alone (checks, cache, eviction, spv-override, off modes, 4 threads). The
-# comparison against the translator's loader over the whole pack is dm/host/tests/etr_vkn_shlib_test.sh (needs the pack; minutes).
+# comparison against the translator's loader over the whole pack is dm/host/tests/etr_vkn_shlib_test.sh (needs the pack; minutes; [7.4] a
+# translator test, not in this set since the translator left the Eternal build: by hand after a change of the SPIR-V chain).
 t=etr_vkn_shlib_unit_test
 for v in plain asan tsan; do
     f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"

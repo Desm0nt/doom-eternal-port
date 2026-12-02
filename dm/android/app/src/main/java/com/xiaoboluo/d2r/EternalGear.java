@@ -22,8 +22,9 @@ import java.util.List;
 //   Turnip options      no row: TU_DM_OPT=occ,ccu,lrz (our Turnip's patch 0001, verified on the device) unless dm/env / the shell set it
 // Generic rows (GearPages): 3D resolution (DM_DOOM_RES), sharpening, Vulkan driver + the driver manager (the default is our turnip27-occ3:
 // DmActivity.defaultDriver), game language, vibration, Switch mode (the pause menu's mode row too), look, dead zone, FPS counter, menu button,
-// on-screen controls (opacity / size / the full layout editor / reset), menu language. Not listed: upscale (its vulkan_present.cpp has no
-// DM_GFX_UPSCALE), safeMode (no native side), updates (no public releases), localPlay (no local wireless in this port).
+// on-screen controls (opacity / size / the full layout editor / reset), menu language, [7.4 3.12] safe graphics mode (route B's ladder,
+// host/hle_etr_safe.c: every GPU family). Not listed: upscale (its vulkan_present.cpp has no DM_GFX_UPSCALE), updates (no public releases),
+// localPlay (no local wireless in this port).
 //   [fps-limit 3.12] frame rate limit (owner 3.12): no limit (default, owner 26.11) / 30 / 45 / 60 / 90, pref fps_limit -> DM_PRESENT_MAX_HZ
 //   (0 = none) at the start and live on Save (DmActivity.setFpsLimit -> PaceVote.setCap -> route B's pacer, host/hle_etr_vkn_pace.c);
 //   45 / 90 are offered where the display has a mode at a multiple (90 Hz), which the window then asks for (PaceVote, perf_android.c vote).
@@ -50,6 +51,7 @@ final class EternalGear {
         l.add(GearPages.sharpen());
         if (a.drivers() != null) l.add(GearPages.driver(a.drivers()));
         l.add(turnipOptions());
+        l.add(GearPages.safeMode(a));   // [ETERNAL 7.4] route B's safe-mode ladder: off / auto / on (hle_etr_safe.c; shown when the native side answers)
         l.add(GearPages.gameLanguage(LANG_CODES, LANG_LABELS, true));
         l.add(aimAssist());
         l.add(GearPages.rumble());

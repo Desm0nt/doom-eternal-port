@@ -139,6 +139,7 @@ static void *keyrace_thread(void *unused);
 static void host_preload(int argc, char **argv) {
     g_t0_ns = proc_start_mono_ns();
 #ifdef DM_GAME_ETERNAL
+    { void etr_safe_boot(void); etr_safe_boot(); }   // [7.4] route B only without the translator + the safe-mode ladder (hle_etr_safe.c; a no-op after jni's call)
     { void etr_vkn_boot(void); etr_vkn_boot(); }   // [route B] DM_VK_NATIVE, read before every other switch (hle_etr_vkn.c)
 #endif
     flags_init();

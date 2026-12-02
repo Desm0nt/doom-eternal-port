@@ -1,6 +1,9 @@
 #!/bin/bash
 # [ETERNAL route B 3.2] The shader library's comparison test (etr_vkn_shlib_test.cpp: route B's library + chain against the translator's
 # loader, word for word, over the whole pack): build under WSL and run it for every device model.
+# [7.4 3.12] A translator test: not in the Eternal set since the translator left the build (dm/android/CMakeLists.txt DM_WITH_TRANSLATOR=OFF).
+# It compiles xbg_game.cpp itself (the code stays in the tree), so it still works as a frozen reference: run it by hand after a change of
+# route B's SPIR-V chain (hle_etr_vkn_spv.cpp, the xbg_spirv_* rewrites) to see the chain still matches what the translator gave.
 # Run from Git Bash:  MSYS_NO_PATHCONV=1 wsl bash -c "WT=<port root> bash <(tr -d '\r' < .../dm/host/tests/etr_vkn_shlib_test.sh) [limit] [models...]"
 # Env: WT = the worktree (/mnt/<drive>/... form), B = the build / copy directory (default ~/etr-shlib-test), SHADERS = the pack (default
 # <doom-eternal-port>/work/shaders-vk: the pack the phone has as dm/shaders). The tree and the pack are copied into the Linux file system
