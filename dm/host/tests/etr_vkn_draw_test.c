@@ -1594,7 +1594,7 @@ static void run_hiz_case(int mode, int ext) {
     for (uint32_t k = 0; k < PC_SZ / 4; k++) ((uint32_t *)(g_mem + PC_BUF))[k] = pat(k);
     for (int k = 0; k < 16; k++) ((uint16_t *)(g_mem + 0x3000))[k] = (uint16_t)k;
     *(uint64_t *)(B + 0x76a2978) = A(SURF);
-    vkn_hiz_reset_all();
+    vkn_hiz_reset_all(); vkn_hiz_audit_set(1);   // [5.4д] (every recording audited)
     etr_vkn_hiz_test_set(mode, 2, 0); etr_vkn_hiz_test_view(k_hz_m);
     hz_world();
     char seq[256];
@@ -1611,7 +1611,7 @@ static void run_hiz_case(int mode, int ext) {
     frame_hz(1, HZ_N);
     hz_seq(seq, sizeof seq);
     fprintf(stderr, "HZOPS %d %d: %s\n", mode, ext, seq);
-    uint32_t cap = 0; uint32_t *wd = NULL;
+    uint32_t cap = 0; uint32_t *wd = NULL; int n_odd = -1, n_even = -1;
     const uint32_t N2 = (uint32_t)etr_vkn_hiz_stat("p2"); (void)ns0;   // (the first surface: a stamp only from a later frame on - unknown to the predictor yet)
     if (mode) {
         CHECK(N2 >= HZ_N - 1);
@@ -1640,6 +1640,7 @@ static void run_hiz_case(int mode, int ext) {
             if (b[0] > 0) odd_box++; else even_box++;
         }
         CHECK_EQ(boxes, (int)N2); CHECK(odd_box >= HZ_N / 2 - 1); CHECK(even_box >= HZ_N / 2 - 1);
+        n_odd = odd_box; n_even = even_box;
         // the GPU: the depth (left half 0.5, right half far) -> the pyramid -> the test
         static float dep[64 * 32], pyr[64 * 64];
         for (int y = 0; y < 32; y++) for (int x = 0; x < 64; x++) dep[y * 64 + x] = x < 32 ? 0.5f : 0.0f;
@@ -1663,6 +1664,16 @@ static void run_hiz_case(int mode, int ext) {
             CHECK_EQ(tot, (uint32_t)odd_box); CHECK(g_hz_cnt >= 1);   // (the odd ones)
         }
     }
+    // [5.4д 2.12] the audit at the slot's next begin (frame 7, slot 1): every phase-2 command of frame 5 has the test's verdict - drawn (the
+    // odd ones) or hidden (the even ones), none LOST, the runs' counts and compacted commands as the verdicts say
+    if (mode && wd) {
+        const uint64_t c0 = etr_vkn_hiz_stat("a_cmds"), v0 = etr_vkn_hiz_stat("a_vis"), h0 = etr_vkn_hiz_stat("a_hid"), l0 = etr_vkn_hiz_stat("a_lost"), x0 = etr_vkn_hiz_stat("a_bad");
+        etr_vkn_hiz_test_frame(7); g_since = mk_seq; frame_hz(1, HZ_N);
+        CHECK_EQ(etr_vkn_hiz_stat("a_cmds") - c0, N2); CHECK_EQ(etr_vkn_hiz_stat("a_vis") - v0, (uint64_t)n_odd); CHECK_EQ(etr_vkn_hiz_stat("a_hid") - h0, (uint64_t)n_even);
+        CHECK_EQ(etr_vkn_hiz_stat("a_lost") - l0, 0); CHECK_EQ(etr_vkn_hiz_stat("a_bad") - x0, 0);
+        fprintf(stderr, "HIZ %d ext %d: audit of frame 5: %u phase-2 commands, drawn %d, hidden %d, lost %llu\n", mode, ext, N2, n_odd, n_even,
+                (unsigned long long)(etr_vkn_hiz_stat("a_lost") - l0));
+    }
     // frames 11..15 with the minimum above the draws (the tables forgotten: warmed up again): phase 2 kept to the loop's end, then drawn at
     // once - no boundary
     const uint64_t b0 = etr_vkn_hiz_stat("bnd");
@@ -1674,7 +1685,7 @@ static void run_hiz_case(int mode, int ext) {
     etr_vkn_hiz_census(); etr_vkn_pre2_census();
     fprintf(stderr, "HIZ %d ext %d: frame 15 (fewer than the minimum) ops %s; boundaries %llu, phase-2 draws %llu, runs %llu\n", mode, ext, seq, (unsigned long long)etr_vkn_hiz_stat("bnd"),
             (unsigned long long)etr_vkn_hiz_stat("p2"), (unsigned long long)etr_vkn_hiz_stat("runs"));
-    mk_dic_fn = NULL; dm_vk_indirect_count = 0;
+    mk_dic_fn = NULL; dm_vk_indirect_count = 0; vkn_hiz_audit_set(8);
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
     fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
 }

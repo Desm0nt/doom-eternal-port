@@ -355,6 +355,108 @@ static void recording(int ext, int verify) {
            (unsigned long long)st.checks_rec, (unsigned long long)st.refused, cap0, cap1);
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
 }
+// [5.4д 2.12] THE GROWN REGION (fast63: phase 2 lost). A recording runs out of room; at its slot's next begin the region grows - and the
+// driver hands the freed buffer's handle out again (mk_buf_reuse: Turnip's VkBuffer is the address of its object). The boundary's set must
+// name the NEW buffer: before 5.4д set_of skipped the buffer bindings for "the same handle", the test read the freed memory and the runs of
+// the grown region drew with their count word 0 - the validator now says so at the dispatch (mk_dw.bser). Then the GPU (the C model) runs
+// the test over a run of 70 (a third hidden behind the left half, a third seen, a third without a box) and the AUDIT at the slot's next
+// begin finds every command drawn or hidden, LOST 0, the count and the compacted commands right; a recording whose test never ran: LOST all.
+static void regrow(int ext) {
+    mk_validate_on = 1; mk_buf_reuse = 1;
+    mk_dic_fn = ext ? (PFN_vkVoidFunction)t_dic : NULL;
+    vkn_hiz_reset_all();
+    vkn_hiz_config(VKN_HIZ_ON, ext); vkn_hiz_audit_set(1);
+    CHECK_EQ(vkn_hiz_ready(), 1);
+    const uint32_t W = 200, H = 120;
+    VkImage img; const VkImageCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_D32_SFLOAT, .extent = {W, H, 1},
+                                                .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                                .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT};
+    CHECK_EQ(vkCreateImage(MK_DEV, &ici, NULL, &img), VK_SUCCESS);
+    VkMemoryRequirements mr; vkGetImageMemoryRequirements(MK_DEV, img, &mr);
+    VkDeviceMemory mem; const VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = 0};
+    vkAllocateMemory(MK_DEV, &mai, NULL, &mem); vkBindImageMemory(MK_DEV, img, mem, 0);
+    VkImageView view; const VkImageViewCreateInfo vci = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_D32_SFLOAT,
+                                                          .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}};
+    CHECK_EQ(vkCreateImageView(MK_DEV, &vci, NULL, &view), VK_SUCCESS);
+    vkn_hiz_rec *h = vkn_hiz_rec_new(4);
+    VkCommandBuffer cb = mkcb(), dcb = mkcb();
+    begin(dcb);
+    for (uint32_t y = 0; y < H; y++) for (uint32_t x = 0; x < W; x++) g_dep[y * W + x] = x < 100 ? 0.5f : 0.0f;
+    const double a = (double)W / H, M[16] = {1 / a, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0};
+    vkn_hiz_view v; view_of(&v, M, W, H, 0, 1);
+    vkn_hiz_stats s0, s1;
+    // A (slot 0): runs of 100 until the region is full
+    begin(cb); vkn_hiz_rec_begin(h, cb, 0);
+    { const VkImageMemoryBarrier ib = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                       .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = img,
+                                       .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT};
+      vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &ib); }
+    CHECK_EQ(vkn_hiz_boundary(h, view, VK_IMAGE_LAYOUT_GENERAL, W, H, &v), 0);
+    VkBuffer bufA = VK_NULL_HANDLE; uint32_t takenA = 0, refused = 0, capA = 0;
+    for (int k = 0; k < 40; k++) {
+        VkBuffer b; VkDeviceSize o; uint32_t *c, f;
+        if (vkn_hiz_take(h, 100, &b, &o, &c, &f)) { refused++; continue; }
+        bufA = b; takenA += 100; memset(c, 0, 2000); CHECK_EQ(vkn_hiz_draw_run(h, dcb, b, o, 100), 0);
+    }
+    vkn_hiz_test_region(h, 0, &capA);
+    CHECK(refused > 0); CHECK(takenA > 0);
+    vkn_hiz_boundary_done(h); vkn_hiz_rec_end(h); submit(cb);
+    // B (slot 0): the region grows - the freed handle again; A audited (its test never ran here: all LOST)
+    vkn_hiz_stats_get(&s0);
+    begin(cb); vkn_hiz_rec_begin(h, cb, 0);
+    vkn_hiz_stats_get(&s1);
+    CHECK_EQ(s1.a_recs - s0.a_recs, 1); CHECK_EQ(s1.a_cmds - s0.a_cmds, takenA); CHECK_EQ(s1.a_lost - s0.a_lost, takenA); CHECK_EQ(s1.a_vis - s0.a_vis, 0);
+    uint32_t capB = 0; vkn_hiz_test_region(h, 0, &capB);
+    CHECK(capB > capA);
+    CHECK_EQ(vkn_hiz_boundary(h, view, VK_IMAGE_LAYOUT_GENERAL, W, H, &v), 0);
+    const uint32_t n = 70; VkBuffer bufB; VkDeviceSize ro; uint32_t *cmd, first;
+    CHECK_EQ(vkn_hiz_take(h, n, &bufB, &ro, &cmd, &first), 0);
+    CHECK_EQ(MK_H(bufB), MK_H(bufA));   // (the point of the case: the grown region has the freed one's handle)
+    for (uint32_t k = 0; k < n; k++) {
+        const uint32_t j = first + k; uint32_t *c = cmd + 5 * k; c[0] = 3; c[1] = 1; c[2] = j; c[3] = 0; c[4] = j;
+        const double xl = j % 3 == 1 ? 0.2 : -0.9, xr = j % 3 == 1 ? 0.9 : -0.2; float b[6];
+        b[0] = (float)(xl * a * 4.0); b[3] = (float)(xr * a * 4.0); b[1] = -2; b[4] = 2; b[2] = -5; b[5] = -4;
+        vkn_hiz_box(h, j, j % 3 == 2 ? NULL : b, j + 1000, VKN_HIZ_F_BOX);
+    }
+    CHECK_EQ(vkn_hiz_draw_run(h, dcb, bufB, ro, n), 0);
+    vkn_hiz_boundary_done(h);
+    uint32_t *wd = vkn_hiz_test_region(h, 0, &capB);
+    CHECK(wd != NULL);
+    if (wd) {   // the GPU: the pyramid, the test of the boundary (its runs: the dispatch size)
+        CHECK_EQ(wd[0], 1); CHECK_EQ(wd[4], 1);
+        vkn_hiz_model_pyr(g_dep, W, H, 0, g_pyr);
+        vkn_hiz_model_boundary(wd, capB, 0, g_pyr, W, H, &v, ext);
+    }
+    vkn_hiz_rec_end(h);
+    const int ve = mk_val_errors;
+    submit(cb);   // (the validator replays it: the test dispatch's set must name the live region, not the freed one)
+    CHECK_EQ(mk_val_errors, ve);
+    // C (slot 0): B audited - every command drawn or hidden
+    vkn_hiz_stats_get(&s0);
+    begin(cb); vkn_hiz_rec_begin(h, cb, 0);
+    vkn_hiz_stats_get(&s1);
+    uint32_t want_vis = 0; for (uint32_t k = 0; k < n; k++) want_vis += (first + k) % 3 != 0;
+    CHECK_EQ(s1.a_recs - s0.a_recs, 1); CHECK_EQ(s1.a_cmds - s0.a_cmds, n); CHECK_EQ(s1.a_vis - s0.a_vis, want_vis); CHECK_EQ(s1.a_hid - s0.a_hid, n - want_vis);
+    CHECK_EQ(s1.a_lost - s0.a_lost, 0); CHECK_EQ(s1.a_cnt_bad - s0.a_cnt_bad, 0); CHECK_EQ(s1.a_out_bad - s0.a_out_bad, 0);
+    // a wrong count / compacted command is found (the audit itself): the model's count spoilt in C, audited at D
+    CHECK_EQ(vkn_hiz_boundary(h, view, VK_IMAGE_LAYOUT_GENERAL, W, H, &v), 0);
+    CHECK_EQ(vkn_hiz_take(h, 6, &bufB, &ro, &cmd, &first), 0);
+    for (uint32_t k = 0; k < 6; k++) { uint32_t *c = cmd + 5 * k; c[0] = 3; c[1] = 1; c[2] = k; c[3] = 0; c[4] = k; vkn_hiz_box(h, first + k, NULL, 0, 0); }
+    CHECK_EQ(vkn_hiz_draw_run(h, dcb, bufB, ro, 6), 0);
+    vkn_hiz_boundary_done(h);
+    wd = vkn_hiz_test_region(h, 0, &capB);
+    if (wd) { vkn_hiz_model_boundary(wd, capB, 0, g_pyr, W, H, &v, ext); if (ext) wd[VKN_HIZ_HDR + 19 * capB + first] = 5; }
+    vkn_hiz_rec_end(h); submit(cb);
+    vkn_hiz_stats_get(&s0);
+    begin(cb); vkn_hiz_rec_begin(h, cb, 0);
+    vkn_hiz_stats_get(&s1);
+    CHECK_EQ(s1.a_vis - s0.a_vis, 6); CHECK_EQ(s1.a_lost - s0.a_lost, 0); CHECK_EQ(s1.a_cnt_bad - s0.a_cnt_bad, ext ? 1 : 0);
+    vkn_hiz_rec_end(h); submit(cb);
+    printf("grown region (ext %d): cap %u -> %u, the freed handle again; audit: A lost %u of %u (its test never ran), B %u drawn + %u hidden of %u, lost 0\n", ext, capA, capB,
+           takenA, takenA, want_vis, n - want_vis, n);
+    mk_buf_reuse = 0; vkn_hiz_audit_set(8);
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+}
 int main(void) {
     model_vs_pixels();
     edges();
@@ -366,6 +468,8 @@ int main(void) {
     recording(1, 0);
     recording(0, 0);
     recording(1, 1);
+    regrow(1);
+    regrow(0);
     printf("vkn_hiz_test: %d checks %s\n", g_checks, g_fails ? "FAILED" : "passed");
     if (g_fails) printf("vkn_hiz_test: %d of %d checks FAILED\n", g_fails, g_checks);
     return g_fails ? 1 : 0;

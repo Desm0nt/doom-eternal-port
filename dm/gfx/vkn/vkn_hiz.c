@@ -31,12 +31,19 @@ static struct {
 static vkn_hiz_stats g_s;
 #define SA(f, v) __atomic_add_fetch(&g_s.f, (v), RLX)
 
+// [5.4д 2.12] no cache of what a set names: fast63 lost the phase-2 draws (GPU tested 6.7 a frame of 3189, HIDDEN 0, the pre-pass 4.8 ->
+// 1.7 ms) because set_of skipped the buffer bindings when the slot's region handle was "the same" - a region grown at rec_begin is a NEW
+// buffer, and Turnip hands out the freed VkBuffer's address again for it (the handle is a pointer to the driver's object): the set kept the
+// OLD buffer's GPU address, the test read its freed memory (no runs) and wrote the counts there - every run of the new region drew
+// vkCmdDrawIndexedIndirectCount with its count word 0 (never written). Every boundary now writes all five bindings (two a frame: nothing).
 typedef struct {
-    hbuf reg; uint32_t cap, want, used, nruns, nb, cur, run0[VKN_HIZ_NB], cmd0[VKN_HIZ_NB], cmd1[VKN_HIZ_NB]; uint8_t ver[VKN_HIZ_NB];
-    VkDescriptorSet set[VKN_HIZ_NB]; VkBuffer set_reg[VKN_HIZ_NB];
+    hbuf reg; uint32_t cap, want, used, nruns, nb, cur, run0[VKN_HIZ_NB], cmd0[VKN_HIZ_NB], cmd1[VKN_HIZ_NB]; uint8_t ver[VKN_HIZ_NB], cmp[VKN_HIZ_NB];
+    VkDescriptorSet set[VKN_HIZ_NB];
 } hslot;
-struct vkn_hiz_rec { uint32_t ctx, slot; VkCommandBuffer cb; VkDescriptorPool dp; hslot s[VKN_MT_RING]; };
-enum { CUR_NONE = 0xffffffffu };
+struct vkn_hiz_rec { uint32_t ctx, slot; VkCommandBuffer cb; VkDescriptorPool dp; hslot s[VKN_MT_RING]; uint32_t nrec[VKN_MT_RING]; };
+enum { CUR_NONE = 0xffffffffu, VER_NONE = 0xffffffffu };   // VER_NONE: a command's verdict word until the test writes it (the audit's "lost")
+static uint32_t g_audit = 8;
+void vkn_hiz_audit_set(uint32_t every) { g_audit = every; }
 
 void vkn_hiz_config(int mode, int cnt_ext) { g.mode = mode < 0 || mode > 2 ? 0 : mode; g.ext = cnt_ext != 0; }
 int vkn_hiz_mode(void) { return g.mode; }
@@ -128,10 +135,38 @@ static void mem_dep(VkCommandBuffer cb, VkPipelineStageFlags ss, VkPipelineStage
     const VkMemoryBarrier m = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = sa, .dstAccessMask = da};
     vkCmdPipelineBarrier(cb, ss, ds, 0, 1, &m, 0, NULL, 0, NULL);
 }
+// [5.4д 2.12] the audit of the slot's last recording (its GPU work is done: the ring rule; the host-read dependency at rec_end): every
+// command of every run has a verdict (VER_NONE left = the test never reached it: LOST); a compacted run's count = its visible commands and
+// its compacted commands = those, in order
+static void audit(hslot *s) {
+    const uint32_t *w = s->reg.cpu; const uint32_t C = s->cap;
+    if (!w || !C || !s->nb || !s->nruns) return;
+    uint64_t cmds = 0, vis = 0, hid = 0, lost = 0, cbad = 0, obad = 0;
+    for (uint32_t b = 0; b < s->nb; b++) {
+        const uint32_t r1 = b + 1 < s->nb ? s->run0[b + 1] : s->nruns;
+        for (uint32_t r = s->run0[b]; r < r1 && r < C; r++) {
+            const uint32_t rw = w[VKN_HIZ_HDR + r], first = rw & 0xfffffu, n = rw >> 20;
+            if (first + n > s->used) { lost += n; cmds += n; continue; }
+            uint32_t nv = 0;
+            for (uint32_t k = 0; k < n; k++) {
+                const uint32_t j = first + k, v = w[VKN_HIZ_HDR + 20ull * C + j];
+                if (v == 1) {
+                    if (s->cmp[b] && memcmp(w + VKN_HIZ_HDR + 14ull * C + 5ull * (first + nv), w + VKN_HIZ_HDR + 9ull * C + 5ull * j, 20)) obad++;
+                    nv++;
+                } else if (v == 0) hid++;
+                else lost++;
+            }
+            cmds += n; vis += nv;
+            if (s->cmp[b] && w[VKN_HIZ_HDR + 19ull * C + first] != nv) cbad++;
+        }
+    }
+    SA(a_recs, 1); SA(a_cmds, cmds); SA(a_vis, vis); SA(a_hid, hid); SA(a_lost, lost); SA(a_cnt_bad, cbad); SA(a_out_bad, obad);
+}
 void vkn_hiz_rec_begin(vkn_hiz_rec *h, VkCommandBuffer cb, uint32_t slot) {
     if (!h) return;
     h->cb = cb; h->slot = slot < VKN_MT_RING ? slot : 0;
     hslot *s = &h->s[h->slot];
+    if (g_audit && h->nrec[h->slot]++ % g_audit == 0) audit(s);   // (before the region is reused or grown)
     s->used = s->nruns = s->nb = 0; s->cur = CUR_NONE;
     if (s->want > s->cap || (s->cap && !s->reg.b)) {   // (the GPU finished this slot's last recording: its region may go)
         uint32_t c = s->want > s->cap ? s->want : s->cap;
@@ -172,22 +207,19 @@ static VkDescriptorSet set_of(vkn_hiz_rec *h, hslot *s, uint32_t b, VkImageView 
     if (!s->set[b]) {
         const VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = h->dp, .descriptorSetCount = 1, .pSetLayouts = &g.dsl};
         if (vkAllocateDescriptorSets(d->dev, &ai, &s->set[b])) { s->set[b] = VK_NULL_HANDLE; return VK_NULL_HANDLE; }
-        s->set_reg[b] = VK_NULL_HANDLE;
     }
-    // (the set of this slot and boundary was last read by this slot's previous recording, which the GPU finished)
+    // (the set of this slot and boundary was last read by this slot's previous recording, which the GPU finished.) [5.4д] all five bindings
+    // every time: a grown region may carry its freed predecessor's handle (see hslot)
     VkBuffer fl = vkn_vis_flag_buffer(); const VkDeviceSize flr = fl ? VK_WHOLE_SIZE : 4 * VKN_HIZ_ST;
     if (!fl) fl = g.st.b;   // (no flags: the check never runs - a stand-in so the set is complete)
     const VkDescriptorImageInfo ii = {g.smp, depth, lay};
     const VkDescriptorBufferInfo bp = {g.pyr.b, 0, VK_WHOLE_SIZE}, br = {s->reg.b, 0, VK_WHOLE_SIZE}, bs = {g.st.b, 0, VK_WHOLE_SIZE}, bf = {fl, 0, flr};
     VkWriteDescriptorSet wr[5]; uint32_t n = 0;
     wr[n++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s->set[b], .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii};
-    if (s->set_reg[b] != s->reg.b) {
-        wr[n++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s->set[b], .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bp};
-        wr[n++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s->set[b], .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &br};
-        wr[n++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s->set[b], .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bs};
-        wr[n++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s->set[b], .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bf};
-        s->set_reg[b] = s->reg.b;
-    }
+    wr[n++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s->set[b], .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bp};
+    wr[n++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s->set[b], .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &br};
+    wr[n++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s->set[b], .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bs};
+    wr[n++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s->set[b], .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bf};
     vkUpdateDescriptorSets(d->dev, n, wr, 0, NULL);
     return s->set[b];
 }
@@ -207,11 +239,13 @@ int vkn_hiz_boundary(vkn_hiz_rec *h, VkImageView depth, VkImageLayout lay, uint3
     const VkDescriptorSet set = set_of(h, s, b, depth, lay);
     if (!set) { SA(refused, 1); return -1; }
     s->nb++; s->cur = b; s->run0[b] = s->nruns; s->cmd0[b] = s->cmd1[b] = s->used; s->ver[b] = v->verify != 0 || g.mode == VKN_HIZ_VERIFY;
+    s->cmp[b] = !s->ver[b] && g.dic;   // [5.4д] (the audit: this boundary's runs are compacted)
     const VkCommandBuffer cb = h->cb;
     hpc p; memset(&p, 0, sizeof p);
     memcpy(p.m, v->m, sizeof p.m); memcpy(p.vp, v->vp, sizeof p.vp); memcpy(p.dr, v->dr, sizeof p.dr);
-    p.flags = (v->flip ? 1u : 0u) | (s->ver[b] ? 2u : 0u) | (!s->ver[b] && g.dic ? 4u : 0u);
+    p.flags = (v->flip ? 1u : 0u) | (s->ver[b] ? 2u : 0u) | (s->cmp[b] ? 4u : 0u);
     p.cap = s->cap; p.dw = w; p.dh = hgt; tiles(w, hgt, &p.t0w, &p.t0h, &p.t1w, &p.t1h);
+    SA(pyr_tiles, (uint64_t)p.t0w * p.t0h);
     // every earlier write (the depth of phase 1, the flags, the last boundary's commands) -> the pyramid; the last test's reads of the pyramid
     mem_dep(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.pipe);
@@ -240,6 +274,7 @@ int vkn_hiz_take(vkn_hiz_rec *h, uint32_t n, VkBuffer *buf, VkDeviceSize *off, u
     const uint32_t f = s->used, C = s->cap;
     uint32_t *w = s->reg.cpu;
     memset(w + VKN_HIZ_HDR + C + (size_t)VKN_HIZ_ENT * f, 0, 4ull * VKN_HIZ_ENT * n);
+    memset(w + VKN_HIZ_HDR + 20ull * C + f, 0xff, 4ull * n);   // [5.4д] the verdicts: VER_NONE until the test writes them (the audit)
     *first = f; *buf = s->reg.b; *off = 4ull * (VKN_HIZ_HDR + 9ull * C + 5ull * f); *cmd = w + VKN_HIZ_HDR + 9ull * C + 5ull * f;
     s->used += n;
     return 0;

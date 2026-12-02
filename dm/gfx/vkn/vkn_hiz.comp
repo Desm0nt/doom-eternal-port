@@ -18,7 +18,12 @@
 // Region words (vkn_hiz.h): HDR 64 (boundary headers), runs at 64 (first | n << 20), entries at 64 + C (8 words: box lo xyz, hi xyz, stamp,
 // flags bit 0 cullable / bit 1 verified), commands at 64 + 9C (5 words), out at 64 + 14C (5), counts at 64 + 19C, verdicts at 64 + 20C.
 // Stats (st): [0] tested, [1] hidden, [2] checked, [3] checked and hidden, [4] BAD, [5..12] first bad entries, [13] visible: a corner
-// behind / past the planes, [14] visible: the rectangle too big for the pyramid, [15] not cullable (no box).
+// behind / past the planes, [14] visible: the rectangle too big for the pyramid, [15] not cullable (no box). [5.4д 2.12] [16] commands the
+// test went through, [17] of them visible, [18] level-0 tiles holding the far plane (counted in step 1, one add a level-1 tile), [19..22]
+// tested boxes by their rectangle's share of the target (< 1 %, < 10 %, < 50 %, more), [23] tested boxes whose rectangle touches a far tile
+// (the farthest depth there is the far plane: such a box can never be hidden), [24] tested boxes whose nearest d' > 0.5, [25] whose
+// rectangle's farthest d' > 0.5 (the box's depth and the buffer's in one convention: both mostly small with reverse Z, both mostly large
+// without - one large and the other small says the view's matrix and the depth buffer disagree).
 //   regenerate (Git Bash; SDK = the Bin folder of the Vulkan SDK 1.4.363.1):
 //   glslangValidator -V --target-env vulkan1.0 -S comp -o a.spv vkn_hiz.comp && spirv-opt --strip-debug a.spv -o a.spv   (-> vkn_hiz_comp.inc)
 layout(local_size_x = 64) in;
@@ -36,7 +41,7 @@ layout(push_constant) uniform P {
 const uint HDR = 64u, T0 = 8u, T1 = 64u, LOOP = 256u, RING_MASK = 32767u;   // (vkn_vis.h VKN_VIS_RING - 1)
 shared float s_m[64];
 shared uint s_v[64];
-shared uint s_tested, s_hid, s_far, s_big, s_nobox;
+shared uint s_tested, s_hid, s_far, s_big, s_nobox, s_vis, s_e, s_tfar, s_h[4], s_dn5, s_oc5;
 float dval(float d) { return (pc.flags & 1u) != 0u ? 1.0 - d : d; }
 uint ent(uint j) { return HDR + pc.cap + 8u * j; }
 // 1 = can be seen, 0 = hidden behind the pyramid
@@ -63,6 +68,8 @@ uint test_box(uint j) {
     x0 = clamp(floor(x0) - 1.0, 0.0, fw); y0 = clamp(floor(y0) - 1.0, 0.0, fh);
     x1 = clamp(ceil(x1) + 1.0, 0.0, fw); y1 = clamp(ceil(y1) + 1.0, 0.0, fh);
     if (!(x1 > x0 && y1 > y0)) return 1u;
+    const float share = (x1 - x0) * (y1 - y0) / (fw * fh);
+    atomicAdd(s_h[share < 0.01 ? 0 : share < 0.1 ? 1 : share < 0.5 ? 2 : 3], 1u);
     const uint ix0 = uint(x0), iy0 = uint(y0), ix1 = uint(x1) - 1u, iy1 = uint(y1) - 1u;   // (inclusive)
     float occ = 2.0;
     uint a0 = ix0 / T0, b0 = iy0 / T0, a1 = ix1 / T0, b1 = iy1 / T0;
@@ -74,6 +81,9 @@ uint test_box(uint j) {
         const uint o1 = pc.t0w * pc.t0h;
         for (uint b = b0; b <= b1; b++) for (uint a = a0; a <= a1; a++) occ = min(occ, py.t[o1 + b * pc.t1w + a]);
     }
+    if (occ <= 0.0) atomicAdd(s_tfar, 1u);
+    if (dn > 0.5) atomicAdd(s_dn5, 1u);
+    if (occ > 0.5 && occ <= 1.0) atomicAdd(s_oc5, 1u);
     const float eps = 1.0e-6 + 1.0e-5 * abs(dn);   // (> one D24 step; the CPU's matrix against the vertex stage's arithmetic)
     if (dn < occ - eps) { atomicAdd(s_hid, 1u); return 0u; }
     return 1u;
@@ -90,14 +100,17 @@ void main() {
     }
     if (pc.step == 1u) {   // level 1: tile (wg.x, wg.y) = 8 x 8 level-0 tiles
         const uint tx = gl_WorkGroupID.x, ty = gl_WorkGroupID.y, ax = tx * 8u + (li & 7u), ay = ty * 8u + (li >> 3u);
+        if (li == 0u) s_e = 0u;
+        barrier();
         s_m[li] = ax < pc.t0w && ay < pc.t0h ? py.t[ay * pc.t0w + ax] : 2.0;
+        if (s_m[li] <= 0.0) atomicAdd(s_e, 1u);   // [5.4д] a level-0 tile at the far plane
         barrier();
         for (uint s = 32u; s > 0u; s >>= 1u) { if (li < s) s_m[li] = min(s_m[li], s_m[li + s]); barrier(); }
-        if (li == 0u) py.t[pc.t0w * pc.t0h + ty * pc.t1w + tx] = s_m[0] > 1.0 ? 0.0 : s_m[0];
+        if (li == 0u) { py.t[pc.t0w * pc.t0h + ty * pc.t1w + tx] = s_m[0] > 1.0 ? 0.0 : s_m[0]; if (s_e != 0u) atomicAdd(st[18], s_e); }
         return;
     }
     if (pc.step == 2u) {   // the test of run run0 + wg.x
-        if (li == 0u) { s_tested = 0u; s_hid = 0u; s_far = 0u; s_big = 0u; s_nobox = 0u; }
+        if (li == 0u) { s_tested = 0u; s_hid = 0u; s_far = 0u; s_big = 0u; s_nobox = 0u; s_vis = 0u; s_tfar = 0u; s_dn5 = 0u; s_oc5 = 0u; s_h[0] = 0u; s_h[1] = 0u; s_h[2] = 0u; s_h[3] = 0u; }
         barrier();
         const uint rw = r.w[HDR + pc.run0 + gl_WorkGroupID.x], first = rw & 0xfffffu, n = rw >> 20u;
         const uint CMD = HDR + 9u * pc.cap, OUT = HDR + 14u * pc.cap, CNT = HDR + 19u * pc.cap, VER = HDR + 20u * pc.cap;
@@ -109,6 +122,7 @@ void main() {
             if (c0 + li < n) {
                 vis = test_box(j);
                 r.w[VER + j] = vis;
+                if (vis != 0u) atomicAdd(s_vis, 1u);
                 if (!verify && !compact && vis == 0u) r.w[CMD + 5u * j + 1u] = 0u;
             }
             if (!verify && compact) {
@@ -131,6 +145,12 @@ void main() {
             if (s_far != 0u) atomicAdd(st[13], s_far);
             if (s_big != 0u) atomicAdd(st[14], s_big);
             if (s_nobox != 0u) atomicAdd(st[15], s_nobox);
+            atomicAdd(st[16], n);   // [5.4д]
+            if (s_vis != 0u) atomicAdd(st[17], s_vis);
+            for (uint k = 0u; k < 4u; k++) if (s_h[k] != 0u) atomicAdd(st[19u + k], s_h[k]);
+            if (s_tfar != 0u) atomicAdd(st[23], s_tfar);
+            if (s_dn5 != 0u) atomicAdd(st[24], s_dn5);
+            if (s_oc5 != 0u) atomicAdd(st[25], s_oc5);
         }
         return;
     }

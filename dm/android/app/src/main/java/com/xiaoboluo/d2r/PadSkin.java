@@ -64,6 +64,24 @@ final class PadSkin {
         }
         return any;
     }
+    // [r9] The box (l, t, r, b) draw() can cover for control `name` with these arguments, joined into out[] (every sprite of every state, the knob
+    // where knobX / knobY put it); false = the skin has no sprite for it. For the pad's partial redraw (PadSurface.Damage).
+    boolean bounds(String name, float cx, float cy, float hw, float hh, float knobX, float knobY, float viewH, float[] out) {
+        if (skin == null) return false;
+        int ci = theme.index(layout, name); if (ci < 0) return false;
+        PadTheme.Ctl c = theme.layouts[layout][ci];
+        float k = viewH / skin.dh * Math.min(2 * hw / (c.w * viewH), 2 * hh / (c.h * viewH));
+        boolean any = false;
+        for (PadTheme.Sprite s : skin.sprites) {
+            if (s.ctl != ci) continue;
+            float x = cx, y = cy;
+            if (s.state == PadTheme.KNOB) { x += knobX * skin.travel * k; y += knobY * skin.travel * k; }
+            float x0 = x + s.ox * k, y0 = y + s.oy * k, x1 = x0 + s.w / skin.scale * k, y1 = y0 + s.h / skin.scale * k;
+            out[0] = Math.min(out[0], Math.min(x0, x1)); out[1] = Math.min(out[1], Math.min(y0, y1));
+            out[2] = Math.max(out[2], Math.max(x0, x1)); out[3] = Math.max(out[3], Math.max(y0, y1)); any = true;
+        }
+        return any;
+    }
     private void sprite(Canvas cv, PadTheme.Sprite s, float cx, float cy, float k, float alpha) {
         src.set((int) s.u, (int) s.v, (int) (s.u + s.w), (int) (s.v + s.h));
         float x0 = cx + s.ox * k, y0 = cy + s.oy * k;
