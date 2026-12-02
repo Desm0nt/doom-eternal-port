@@ -12,6 +12,7 @@
 #include "../gfx/vkn/vkn_pso.h"
 #include "hle_etr_vkn_ctx.h"
 #include "hle_etr_vkn_prebig.h"
+#include "hle_etr_vkn_tpp.h"   // [5.9 2.12] the classes of pixels a triangle; the draw map (weak)
 
 #define RLX memory_order_relaxed
 // the compute cull's pure parts and CPU path (hle_etr_vkn_ncull.c / _ref.cpp; weak: the host test links this file alone)
@@ -28,7 +29,8 @@
 #pragma weak vkn_pso_vk_vertex_format
 #pragma weak vkn_pso_decode
 uint64_t etr_vkn_frame_presents(void) __attribute__((weak));
-void *vkn_vis_test_buf(const char *name) __attribute__((weak));   // dm/gfx/vkn/vkn_vis.c: the CPU mapping of the flag ring (host-visible, coherent)
+void *vkn_vis_test_buf(const char *name) __attribute__((weak));
+#pragma weak etr_vkn_tpp_level_of   // [5.9 2.12] hle_etr_vkn_tpp.c (DM_VK_NATIVE_TPP=1): a piece's level at the last walk   // dm/gfx/vkn/vkn_vis.c: the CPU mapping of the flag ring (host-visible, coherent)
 
 // ---------------------------------------------------------------- pure
 int etr_vkn_prebig_icls(uint32_t n) { return n < 64 ? 0 : n < 256 ? 1 : n < 1024 ? 2 : n < 4096 ? 3 : n < 16384 ? 4 : 5; }
@@ -101,6 +103,8 @@ static au64 s_n, s_cross[ETR_PB_PC][ETR_PB_IC], s_idx[ETR_PB_PC], s_px[ETR_PB_PC
 static au64 v_pc[ETR_PB_PC][3], v_ic[ETR_PB_IC][3], v_lost;   // [0] visible [1] hidden [2] unknown (overwritten / queue full)
 // OPAQUE
 static au64 o_draw[ETR_PB_DC], o_idx[ETR_PB_DC], o_ind, o_ind_tw, o_tw[ETR_PB_DC][ETR_PB_PC], o_tw_ic[ETR_PB_DC][ETR_PB_IC], o_notw[ETR_PB_DC];
+// [5.9 2.12] sampled pre-pass draws with a screen size: triangles by measured pixels a triangle, by level (5 = not in the draw map)
+static au64 x_tri[ETR_TPP_LV][ETR_TPP_PC], x_px[ETR_TPP_LV], x_n[ETR_TPP_LV];
 static au64 t_full, t_repeat, t_fill, p_frames; static _Atomic uint32_t g_lastf;   // p_frames: frames with pre-pass draws (the "a frame" divisor)
 static _Atomic uint64_t tw_key[TW_N]; static _Atomic uint32_t tw_frame[TW_N]; static _Atomic uint8_t tw_ic[TW_N], tw_pc[TW_N];
 static _Atomic uint32_t g_cnt[ETR_CTX_REC];
@@ -240,7 +244,15 @@ void etr_vkn_prebig_note(const etr_vkn_prebig_draw *d, const etr_vkn_ncull_in *i
             ADD(s_n, 1);
             double px = 0; int near = 0; const int why = screen(d, in, &px, &near);
             if (why >= 0) ADD(s_why[why], 1);
-            else { pc = etr_vkn_prebig_pcls(px, near); if (near) ADD(s_near_d, 1); ADD(s_px[pc], (uint64_t)(px * PX_FIX)); ADD(s_px_ic[ic], (uint64_t)(px * PX_FIX)); }
+            else {
+                pc = etr_vkn_prebig_pcls(px, near); if (near) ADD(s_near_d, 1); ADD(s_px[pc], (uint64_t)(px * PX_FIX)); ADD(s_px_ic[ic], (uint64_t)(px * PX_FIX));
+                // [5.9 2.12] pixels a triangle of this draw (its area over all its triangles), its level from the walk's draw map
+                const uint32_t tris = d->count / 3;
+                int lv = etr_vkn_tpp_level_of ? etr_vkn_tpp_level_of(d->ib, d->count) : -1; if (lv < 0 || lv > 4) lv = 5;
+                const double x = tris ? px / (double)tris : 1e9;
+                const int xc = near ? ETR_TPP_NEAR : x < 0.25 ? 0 : x < 1 ? 1 : x < 4 ? 2 : x < 16 ? 3 : x < 64 ? 4 : 5;
+                ADD(x_tri[lv][xc], tris); ADD(x_px[lv], (uint64_t)(px * PX_FIX)); ADD(x_n[lv], 1);
+            }
             ADD(s_cross[pc][ic], 1); ADD(s_idx[pc], d->count);
             if (d->stamp) vq_push(d->stamp, fr, ic, pc);
         }
@@ -323,6 +335,24 @@ void etr_vkn_prebig_census(void) {
         "pre-pass depth states (draws %%): %s; twin table: keys %llu, repeated in a frame %.1f a frame, full %llu",
         (double)od / fr, (double)L(&o_ind) / fr, o ? ods : "-", tw + ntw ? 100.0 * (double)tw / (double)(tw + ntw) : 0.0, (double)L(&o_ind_tw) / fr, (double)ntw / fr, q ? pds : "-", (unsigned long long)L(&t_fill), (double)L(&t_repeat) / fr,
         (unsigned long long)L(&t_full));
+    // [5.9 2.12] measured pixels a triangle (sampled pre-pass draws with a screen size), by level of detail
+    static const char *const kx[ETR_TPP_PC] = {"<0.25", "<1", "<4", "<16", "<64", ">=64", "near"};
+    static const char *const kl[ETR_TPP_LV] = {"LOD0", "LOD1", "LOD2", "LOD3", "LOD4", "not mapped"};
+    uint64_t xt[ETR_TPP_LV] = {0}, xa = 0; double xc[ETR_TPP_PC] = {0};
+    for (int l = 0; l < ETR_TPP_LV; l++) for (int c = 0; c < ETR_TPP_PC; c++) { const uint64_t v = L(&x_tri[l][c]); xt[l] += v; xa += v; xc[c] += (double)v; }
+    if (xa) {
+        char xs[512], ls[900]; int xo = 0, lo = 0;
+        for (int c = 0; c < ETR_TPP_PC; c++) xo += snprintf(xs + xo, sizeof xs - (size_t)xo, "%s%s %.1f", c ? ", " : "", kx[c], 100.0 * xc[c] / (double)xa);
+        for (int l = 0; l < ETR_TPP_LV; l++) {
+            if (!xt[l]) continue;
+            const double lt = (double)xt[l];
+            lo += snprintf(ls + lo, sizeof ls - (size_t)lo, "%s%s: draws %llu, triangles %.1f %%, %.2f px a triangle, below 1 px %.1f %%, below 4 px %.1f %%", lo ? "; " : "",
+                           kl[l], (unsigned long long)L(&x_n[l]), 100.0 * lt / (double)xa,
+                           (double)L(&x_px[l]) / PX_FIX / lt, 100.0 * (double)(L(&x_tri[l][0]) + L(&x_tri[l][1])) / lt, 100.0 * (double)(L(&x_tri[l][0]) + L(&x_tri[l][1]) + L(&x_tri[l][2])) / lt);
+        }
+        LOG("[vkn] prebig [5.9 tris/px] sampled pre-pass draws with a screen size: %.3f M triangles; share by measured pixels a triangle (the draw's raster area over "
+            "all its triangles): %s %%; by level (DM_VK_NATIVE_TPP=1 maps the pieces): %s", (double)xa / 1e6, xs, ls);
+    }
 }
 
 // ---------------------------------------------------------------- host-test doors
@@ -341,6 +371,9 @@ uint64_t etr_vkn_prebig_stat(const char *n) {
     if (!strcmp(n, "op_eq_twin_small")) { for (int p = 0; p < 3; p++) s += L(&o_tw[1 + 2][p]); return s; }   // EQUAL without a write, twin < 256 px
     if (!strcmp(n, "repeat")) return L(&t_repeat);
     if (!strcmp(n, "op_ind_tw")) return L(&o_ind_tw);
+    if (!strcmp(n, "tpp_tri")) { for (int l = 0; l < ETR_TPP_LV; l++) for (int c = 0; c < ETR_TPP_PC; c++) s += L(&x_tri[l][c]); return s; }   // [5.9 2.12]
+    if (!strncmp(n, "tpp_lv", 6)) { const int l = atoi(n + 6) % ETR_TPP_LV; for (int c = 0; c < ETR_TPP_PC; c++) s += L(&x_tri[l][c]); return s; }
+    if (!strncmp(n, "tpp_pc", 6)) { const int c = atoi(n + 6) % ETR_TPP_PC; for (int l = 0; l < ETR_TPP_LV; l++) s += L(&x_tri[l][c]); return s; }
     if (!strcmp(n, "px16")) { for (int p = 0; p < ETR_PB_PNONE; p++) s += L(&s_px[p]); return s; }
     if (!strncmp(n, "pc", 2)) { const int p = atoi(n + 2) % ETR_PB_PC; for (int k = 0; k < ETR_PB_IC; k++) s += L(&s_cross[p][k]); return s; }
     if (!strncmp(n, "op_ds", 5)) return L(&o_draw[atoi(n + 5) % ETR_PB_DC]);
@@ -349,7 +382,7 @@ uint64_t etr_vkn_prebig_stat(const char *n) {
 void etr_vkn_prebig_test_reset(int on, int every, int tris) {
 #define Z(a) memset((void *)(a), 0, sizeof(a))
     Z(p_draw); Z(p_idx); Z(p_kind); Z(p_ds); Z(s_cross); Z(s_idx); Z(s_px); Z(s_px_ic); Z(s_why); Z(v_pc); Z(v_ic); Z(o_draw); Z(o_idx); Z(o_tw); Z(o_tw_ic); Z(o_notw);
-    Z(tw_key); Z(tw_frame); Z(tw_ic); Z(tw_pc); Z(g_cnt);
+    Z(tw_key); Z(tw_frame); Z(tw_ic); Z(tw_pc); Z(g_cnt); Z(x_tri); Z(x_px); Z(x_n);
 #undef Z
     atomic_store(&p_ind, 0); atomic_store(&p_donly, 0); atomic_store(&p_colour, 0); atomic_store(&s_n, 0); atomic_store(&s_tris, 0); atomic_store(&s_near_d, 0);
     atomic_store(&v_lost, 0); atomic_store(&o_ind, 0); atomic_store(&o_ind_tw, 0); atomic_store(&t_full, 0); atomic_store(&t_repeat, 0); atomic_store(&t_fill, 0); atomic_store(&p_frames, 0); atomic_store(&g_lastf, 0);

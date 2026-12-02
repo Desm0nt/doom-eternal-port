@@ -33,7 +33,8 @@ static const uint32_t k_orig[NF][4] = {
 static const uint64_t k_fn[NF] = {F_A, F_B};
 #endif
 static int g_mode;
-static _Atomic uint64_t g_slot[NF];   // written by the trampolines (plain str; read-only census)
+// written by the trampolines (plain str; read-only census): [0] the last parameter block, [1] runs (a racy +1 a call: "has it run since")
+static _Atomic uint64_t g_slot[NF][2];
 
 // ---- the census of one parameter block ----
 int etr_vkn_lod_scan(uint64_t param, int detail, char *out, unsigned cap) {
@@ -73,13 +74,14 @@ int etr_vkn_lod_scan(uint64_t param, int detail, char *out, unsigned cap) {
     return n;
 }
 
-uint64_t etr_vkn_lod_param(int f) { return f >= 0 && f < NF ? atomic_load(&g_slot[f]) : 0; }   // [5.4а 30.11] hle_etr_vkn_smerge.c walks it
+uint64_t etr_vkn_lod_param(int f) { return f >= 0 && f < NF ? atomic_load(&g_slot[f][0]) : 0; }   // [5.4а 30.11] hle_etr_vkn_smerge.c walks it
+uint64_t etr_vkn_lod_runs(int f) { return f >= 0 && f < NF ? atomic_load(&g_slot[f][1]) : 0; }    // [5.9 2.12] hle_etr_vkn_tpp.c: walk only a live block
 
 void etr_vkn_lod_census(void) {
     if (!g_mode) return;
     static const char *const kn[NF] = {"job 33223f0", "job 3322e10 (contribution cull)"};
     for (int f = 0; f < NF; f++) {
-        const uint64_t p = atomic_load(&g_slot[f]);
+        const uint64_t p = atomic_load(&g_slot[f][0]);
         if (!p) { LOG("[vkn] lod [29.11] %s: not run since the start", kn[f]); continue; }
         char b[1100];
         etr_vkn_lod_scan(p, g_mode == 2, b, sizeof b);
@@ -101,17 +103,21 @@ int etr_vkn_lod_install(uint8_t *base, uint64_t size) {
     if (t == MAP_FAILED) { g_mode = 0; return -1; }
     for (int f = 0; f < NF; f++) {
         uint32_t *w = t + f * 16;   // 64 bytes each, the literals 8-aligned
-        const uint64_t slot = (uint64_t)(uintptr_t)&g_slot[f], ret = (uint64_t)(uintptr_t)(base + k_fn[f] + 16);
-        w[0] = 0x58000111;   // ldr x17, #32 (slot)
+        const uint64_t slot = (uint64_t)(uintptr_t)&g_slot[f][0], ret = (uint64_t)(uintptr_t)(base + k_fn[f] + 16);
+        w[0] = 0x58000191;   // ldr x17, #48 (slot)
         w[1] = 0xf9000221;   // str x1, [x17]
-        memcpy(w + 2, k_orig[f], 16);   // the displaced prologue (PC-independent)
-        w[6] = 0x58000090;   // ldr x16, #16 (ret)
-        w[7] = 0xd61f0200;   // br x16
-        w[8] = (uint32_t)slot; w[9] = (uint32_t)(slot >> 32);
-        w[10] = (uint32_t)ret; w[11] = (uint32_t)(ret >> 32);
+        w[2] = 0xf9400630;   // ldr x16, [x17, #8]   [5.9 2.12] runs + 1 (x16 / x17: scratch at a call)
+        w[3] = 0x91000610;   // add x16, x16, #1
+        w[4] = 0xf9000630;   // str x16, [x17, #8]
+        memcpy(w + 5, k_orig[f], 16);   // the displaced prologue (PC-independent)
+        w[9] = 0x580000b0;   // ldr x16, #20 (ret)
+        w[10] = 0xd61f0200;  // br x16
+        w[11] = 0xd503201f;  // nop (the literals 8-aligned)
+        w[12] = (uint32_t)slot; w[13] = (uint32_t)(slot >> 32);
+        w[14] = (uint32_t)ret; w[15] = (uint32_t)(ret >> 32);
     }
     if (mprotect(t, 4096, PROT_READ | PROT_EXEC)) { g_mode = 0; return -1; }
-    __builtin___clear_cache((char *)t, (char *)(t + 32));
+    __builtin___clear_cache((char *)t, (char *)(t + 16 * NF));
     const uintptr_t pg = (uintptr_t)getpagesize();
     for (int f = 0; f < NF; f++) {
         const uint64_t tr = (uint64_t)(uintptr_t)(t + f * 16);

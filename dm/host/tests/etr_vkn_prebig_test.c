@@ -128,6 +128,8 @@ int etr_vkn_ncull_kern_classify(int ek, const float *block, const float a[3][4],
     return out ? ETR_NC_T_FRUSTUM : ETR_NC_T_VISIBLE;
 }
 static float g_vtx[300][4]; static uint16_t g_idx[300];
+// [5.9 2.12] the walk's draw map (hle_etr_vkn_tpp.c, absent here): this mesh is LOD2
+int etr_vkn_tpp_level_of(uint64_t ib, uint32_t count) { return ib == 0x7000 && count == 300 ? 2 : -1; }   // (run_screen: the draw at 0x7000)
 static void run_screen(void) {
     etr_vkn_prebig_test_reset(1, 1, 64); etr_vkn_prebig_test_frame(500);
     for (int t = 0; t < 100; t++) {   // 100 right triangles, legs 10 px: 50 px each, 5000 px in all
@@ -143,6 +145,8 @@ static void run_screen(void) {
     etr_vkn_prebig_note(&d, &in);
     CHECK_EQ(etr_vkn_prebig_stat("nodata"), 0); CHECK_EQ(etr_vkn_prebig_stat("pc5"), 1);   // 5000 px: < 16K
     NEAR((double)etr_vkn_prebig_stat("px16") / 16.0, 5000.0, 2.0);
+    // [5.9 2.12] 100 triangles, 5000 px: 50 px a triangle (class < 64), mapped to LOD2
+    CHECK_EQ(etr_vkn_prebig_stat("tpp_tri"), 100); CHECK_EQ(etr_vkn_prebig_stat("tpp_lv2"), 100); CHECK_EQ(etr_vkn_prebig_stat("tpp_pc4"), 100);
     // the viewport cuts it: a viewport of the left half of the mesh (x < 150) -> 2500 px
     d.vp[2] = 150; etr_vkn_prebig_note(&d, &in); CHECK_EQ(etr_vkn_prebig_stat("pc4"), 1);
     // one vertex across the camera plane: near = the top class
@@ -150,6 +154,8 @@ static void run_screen(void) {
     // all outside the frustum: 0 px
     for (int i = 0; i < 300; i++) g_vtx[i][0] -= 5000;
     etr_vkn_prebig_note(&d, &in); CHECK_EQ(etr_vkn_prebig_stat("pc0"), 1);
+    CHECK_EQ(etr_vkn_prebig_stat("tpp_pc0"), 100); CHECK_EQ(etr_vkn_prebig_stat("tpp_pc6"), 100); CHECK_EQ(etr_vkn_prebig_stat("tpp_lv2"), 400);   // [5.9] 0 px; near
+    etr_vkn_prebig_census();
     for (int i = 0; i < 300; i++) g_vtx[i][0] += 5000;
     // an index past the bound range: no data
     in.vb.size = 16 * 100; etr_vkn_prebig_note(&d, &in); CHECK_EQ(etr_vkn_prebig_stat("nodata"), 1);
