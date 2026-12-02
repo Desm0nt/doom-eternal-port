@@ -91,6 +91,7 @@ static void shc_targets(etr_vkn_rec *r, uint32_t n, const vkn_rp_att *color, con
 void etr_vkn_rec_targets(etr_vkn_rec *r, uint32_t n, const vkn_rp_att *color, const vkn_rp_att *depth) { shc_targets(r, n, color, depth); vkn_rp_targets(etr_vkn_rec_rp(r), n, color, depth); }
 
 int etr_vkn_visbuf_targets(int ctx, uint32_t *n, vkn_rp_att *color, const vkn_rp_att *depth) __attribute__((weak));   // [5.20 V0 1.12] hle_etr_vkn_visbuf.c
+void etr_vkn_visbuf_depth_cleared(vkn_rp_rec *rp, int depth_on) __attribute__((weak));   // [5.20 V0b 2.12] (=4 / 5: the id slot cleared with the depth)
 // ---- the native entries ----
 typedef void (*fn_setrt)(NVNcommandBuffer *, int, const NVNtexture *const *, const NVNtextureView *const *, const NVNtexture *, const NVNtextureView *);
 typedef void (*fn_clearc)(NVNcommandBuffer *, int, const float *, int);
@@ -122,6 +123,7 @@ static void n_cleards(NVNcommandBuffer *c, float depth, uint32_t dmask, int sten
     if (etr_vkn_shc_clear_ds) { if (etr_vkn_shc_clear_ds(etr_vkn_rec_ctx_index(r), r, (dmask & 0xff) != 0, depth, (smask & 0xff) != 0)) return; }
     else if (etr_vkn_shc_clear) etr_vkn_shc_clear(etr_vkn_rec_ctx_index(r), r, 1);
     vkn_rp_clear_ds(etr_vkn_rec_rp(r), (dmask & 0xff) != 0, depth, (smask & 0xff) != 0, (uint32_t)stencil);
+    if (etr_vkn_visbuf_depth_cleared) etr_vkn_visbuf_depth_cleared(etr_vkn_rec_rp(r), (dmask & 0xff) != 0);   // [5.20 V0b 2.12]
 }
 
 int etr_vkn_pass_install(void) {

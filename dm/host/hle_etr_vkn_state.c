@@ -478,7 +478,7 @@ static void key_of(const st_raw *r, vkn_pso_key *k, uint16_t pass) {
     if (k->variant & ETR_VISBUF_VARIANT) {
         k->nrt = 1; memset(k->fmt, 0, sizeof k->fmt); k->fmt[0] = ETR_VISBUF_NVN_FMT;
         k->word = vkn_pso_key_word(r->word, 0, vkn_pso_depth_aspects(k->depth_fmt));
-        if (!(k->variant & 0x0f)) k->word |= 0x780;
+        if (!(k->variant & 0x0f) || (k->variant & ETR_VISBUF_NOID)) k->word |= 0x780;   // [5.20 V0b] (a writer without the id: DM_VK_NATIVE_VISBUF=4 / 5)
     }
     vkn_pso_vtx v; memset(&v, 0, sizeof v);
     v.nattr = (uint8_t)r->nattr; v.nstream = (uint8_t)r->nstream;

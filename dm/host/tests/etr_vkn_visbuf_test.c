@@ -18,6 +18,11 @@
 //              (B unflagged, A with its own fragment stage) the slot masked; OPAQUE untouched (its pass and pipelines as at c_vb0); the
 //              census line; the validator clean (pipelines built for the open pass);
 //   c_vb3_nogs VISBUF=3 on a device without geometryShader: refused (red line), the pre-pass as at c_vb0.
+// [5.20 V0b 2.12] + c_scan: the deforming-vertex bits (tests/etr_vkn_fsprog_synth2.inc: bones indexed by an attribute through a local = bit
+//              34; a storage buffer indexed by gl_VertexIndex = bit 35 only) and the rule with motion vectors (etr_vkn_fsprog_fit_mv); c_fp1: the draws seen
+//              (arrived = in spans = 71 a frame of OPAQUE), the size classes of the rows; c_vb4 / c_vb4s / c_vb5: VISBUF=4 with the threshold 0
+//              (every writer writes the id, as 3) / huge (no writer does: the plain writer, the slot masked, counted small), VISBUF=5 (none).
+//              The chunks and the tail of a split: etr_vkn_parrec_test.c run_fsprog.
 // Build + run: dm/host/tests/etr_vkn_test.sh (ETR_ONLY=etr_vkn_visbuf_test for this one).
 #define main etr_vkn_draw_test_main
 #pragma GCC diagnostic push
@@ -32,6 +37,7 @@
 #include "../../gfx/vkn/vkn_vis.h"
 #include "../../gfx/vkn/vkn_vis_flag_id_frag.inc"
 #include "etr_vkn_fsprog_synth.inc"
+#include "etr_vkn_fsprog_synth2.inc"   // [5.20 V0b] k_fp_skin / k_fp_rigid
 
 // ---------------------------------------------------------------- the SPIR-V facts, the rule
 static void c_scan(void) {
@@ -57,6 +63,28 @@ static void c_scan(void) {
     CHECK(!etr_vkn_fsprog_fit(1ull << 33 | (ETR_FSPROG_VS_MAX + 1), fs_gb, 1, &why)); CHECK(!strcmp(why, "long vertex"));
     CHECK(!etr_vkn_fsprog_fit(vs_ok, 0, 1, &why)); CHECK(!strcmp(why, "not scanned"));
     CHECK(!etr_vkn_fsprog_fit(vs_ok, 0, 0, &why)); CHECK(!strcmp(why, "no fragment stage"));
+    // [5.20 V0b] the deforming bit: the bones indexed by an attribute (through a local) = 1, a buffer indexed by gl_VertexIndex = 0; the fragment
+    // stage of the test (outputs, no attribute) and the plain vertex stage = 0
+    const uint64_t sk = etr_vkn_fsprog_scan(k_fp_skin, sizeof k_fp_skin / 4), rg = etr_vkn_fsprog_scan(k_fp_rigid, sizeof k_fp_rigid / 4);
+    fprintf(stderr, "SCAN skin instr %u deform %d vindex %d outs %#x; rigid instr %u deform %d vindex %d outs %#x\n", etr_vkn_fsprog_instr(sk), etr_vkn_fsprog_deform(sk),
+            etr_vkn_fsprog_vindex(sk), etr_vkn_fsprog_outs(sk), etr_vkn_fsprog_instr(rg), etr_vkn_fsprog_deform(rg), etr_vkn_fsprog_vindex(rg), etr_vkn_fsprog_outs(rg));
+    CHECK(etr_vkn_fsprog_scanned(sk) && etr_vkn_fsprog_scanned(rg));
+    CHECK_EQ(etr_vkn_fsprog_vindex(sk), 0); CHECK_EQ(etr_vkn_fsprog_vindex(rg), 1); CHECK_EQ(etr_vkn_fsprog_vindex(v), 0);   // (bit 35: by gl_VertexIndex)
+    CHECK_EQ(etr_vkn_fsprog_deform(sk), 1); CHECK_EQ(etr_vkn_fsprog_deform(rg), 0); CHECK_EQ(etr_vkn_fsprog_outs(sk), 0x18); CHECK_EQ(etr_vkn_fsprog_outs(rg), 0x18);
+    CHECK_EQ(etr_vkn_fsprog_deform(v), 0); CHECK_EQ(etr_vkn_fsprog_deform(f), 0);
+    // the rule with motion vectors: location 1 allowed for a vertex stage that does not deform, its limit ETR_FSPROG_VS_MAX_MV
+    const uint64_t fs_mv = fs_gb | 2ull << 40, vs_mv = 1ull << 33 | 1700;
+    CHECK(etr_vkn_fsprog_fit_mv(vs_ok, fs_gb, 1, &why)); CHECK(!strcmp(why, "fit"));
+    const uint64_t rg0 = rg & ~(1ull << 35);   // (the rigid stage without its gl_VertexIndex read)
+    CHECK(etr_vkn_fsprog_fit_mv(rg0, fs_mv, 1, &why)); CHECK(!strcmp(why, "fit")); CHECK(!etr_vkn_fsprog_fit(rg0, fs_mv, 1, &why)); CHECK(!strcmp(why, "motion vectors"));
+    CHECK(!etr_vkn_fsprog_fit_mv(rg, fs_mv, 1, &why)); CHECK(!strcmp(why, "vertex by its index")); CHECK(etr_vkn_fsprog_fit_mv(rg, fs_gb, 1, &why));
+    CHECK(!etr_vkn_fsprog_fit_mv(sk, fs_mv, 1, &why)); CHECK(!strcmp(why, "deforming vertex"));
+    CHECK(etr_vkn_fsprog_fit_mv(sk, fs_gb, 1, &why));   // (no motion vectors: the deforming bit does not matter, as the strict rule)
+    CHECK(etr_vkn_fsprog_fit_mv(vs_mv, fs_mv, 1, &why)); CHECK(!etr_vkn_fsprog_fit_mv(vs_mv, fs_gb, 1, &why)); CHECK(!strcmp(why, "long vertex"));
+    CHECK(!etr_vkn_fsprog_fit_mv(1ull << 33 | (ETR_FSPROG_VS_MAX_MV + 1), fs_mv, 1, &why)); CHECK(!strcmp(why, "long vertex"));
+    CHECK(!etr_vkn_fsprog_fit_mv(v, fs_mv, 1, &why)); CHECK(!strcmp(why, "vertex textures"));
+    CHECK(!etr_vkn_fsprog_fit_mv(vs_ok, fs_mv, 0, &why)); CHECK(!strcmp(why, "no fragment stage"));
+    CHECK_EQ(etr_vkn_fsprog_cls(255, 0), 0); CHECK_EQ(etr_vkn_fsprog_cls(256, 0), 1); CHECK_EQ(etr_vkn_fsprog_cls(1023, 0), 1); CHECK_EQ(etr_vkn_fsprog_cls(1024, 0), 2); CHECK_EQ(etr_vkn_fsprog_cls(0, 1), 3);
     fprintf(stderr, "FP scan ok\n");
 }
 // ---------------------------------------------------------------- the merged id writers
@@ -126,7 +154,12 @@ static void fp_case(uint32_t period, int stats) {
             CHECK_EQ(r[0].fs, key_of_ctrl(1)); CHECK(r[0].has_fs); CHECK(etr_vkn_fsprog_scanned(r[0].fs_scan) && etr_vkn_fsprog_scanned(r[0].vs_scan));
             CHECK_EQ(r[0].samples, 71); CHECK_EQ(r[0].draws, 71);   // (frame 0 only: frame 1's slot is read at frame 3)
             CHECK_EQ(r[0].fs_inv, stats ? 142 : 0); CHECK_EQ(r[0].clip_prims, stats ? 142 : 0);
+            uint64_t sd = 0, ss = 0; for (int k = 0; k < ETR_FSPROG_CLS_N; k++) { sd += r[0].draws_cls[k]; ss += r[0].samples_cls[k]; }
+            CHECK_EQ(sd, r[0].draws); CHECK_EQ(ss, r[0].samples);   // [5.20 V0b] every span in a size class
         }
+        uint64_t a1 = 0, s1 = 0, f1 = 0; etr_vkn_fsprog_seen(1, &a1, &s1, &f1);   // [5.20 V0b] the draws seen: all of OPAQUE's (one frame read)
+        fprintf(stderr, "FPSEEN opaque arrived %llu in spans %llu frames %llu\n", (unsigned long long)a1, (unsigned long long)s1, (unsigned long long)f1);
+        CHECK_EQ(f1, 1); CHECK_EQ(a1, 71); CHECK_EQ(s1, 71);
         etr_fsprog_row p[16]; const uint32_t n5 = etr_vkn_fsprog_rows(0, p, 16);
         // B (vertex only): its first bracket's draw counted by the visibility layer's own query (the context's first guess: the span yields to
         // it, no sample of ours), then its writer draw; A (its own fragment stage). Equal samples: by fragment key (B's 0 first)
@@ -167,16 +200,20 @@ static void vs_scan(VkCommandBuffer cb, VkShaderModule idm, vscan *o) {
         }
     }
 }
-static void vb_case(int mode, int gs) {
+static void vb_clear(void *c5) { ((void (*)(NVNcommandBuffer *, float, uint32_t, int, int))i_clds)((NVNcommandBuffer *)c5, 1.0f, 0xff, 0, 0xff); }   // [5.20 V0b] the engine's depth clear
+static void vb_case(int mode, int gs, uint32_t minidx) {
     mk_feat_vis = 1; mk_cond_ext = 1; dm_vk_cond_render = 1; mk_feat_v0 = gs;
     setenv("DM_VK_NATIVE_VIS", "3", 1);
-    if (mode) setenv("DM_VK_NATIVE_VISBUF", "3", 1); else unsetenv("DM_VK_NATIVE_VISBUF");
+    char me[8]; snprintf(me, sizeof me, "%d", mode);
+    if (mode) setenv("DM_VK_NATIVE_VISBUF", me, 1); else unsetenv("DM_VK_NATIVE_VISBUF");
     setup(NULL);
     *(uint64_t *)(B + 0x76a2978) = A(SURF);
     const uint8_t strip[6] = {0, 1, 0xff, 2, 3, 4}; memcpy(g_mem + 0x3200, strip, 6);
-    CHECK_EQ(etr_vkn_visbuf_mode(), mode ? 3 : 0);
-    etr_vkn_visbuf_test_set(mode ? 3 : 0, 1, 1);   // (the draw test's depth target is 64x32)
-    const int on = mode && gs;
+    CHECK_EQ(etr_vkn_visbuf_mode(), mode);
+    etr_vkn_visbuf_test_set(mode, 1, 1);   // (the draw test's depth target is 64x32)
+    etr_vkn_visbuf_test_minidx(minidx);    // [5.20 V0b] (mode 4's threshold)
+    const int on = mode && gs, ids = mode == 3 || (mode == 4 && minidx == 0);   // ids: every writer writes the id
+    g_pre_after_rt = vb_clear;   // (the pre-pass clears its depth after its targets: =4 / 5 clear the id slot with it)
     for (int f = 0; f < 2; f++) {
         g_since = mk_seq; frame_v(f & 1);
         const VkShaderModule idm = vkn_vis_v_module_kind(3, (int)etr_vkn_vis_stat("wkind") | VKN_VIS_W_ID);
@@ -187,21 +224,28 @@ static void vb_case(int mode, int gs) {
         CHECK_EQ(p7.rp_r32, 0); CHECK_EQ(p7.rp_color, 1); CHECK_EQ(p7.one_att, p7.binds);   // OPAQUE: its one RGBA8 target, as before
         if (on) {
             CHECK_EQ(p5.rp_color, 1); CHECK(p5.rp_r32 >= 1); CHECK_EQ(p5.one_att, p5.binds); CHECK(idm != VK_NULL_HANDLE);
-            CHECK_EQ(p5.idmod, p5.written); CHECK(p5.written >= 1); CHECK(p5.masked >= 1);   // the writer writes the id, B unflagged / A mask it
+            if (ids) { CHECK_EQ(p5.idmod, p5.written); CHECK(p5.written >= 1); CHECK(p5.masked >= 1); }   // the writer writes the id, B unflagged / A mask it
+            else { CHECK_EQ(p5.idmod, 0); CHECK_EQ(p5.written, 0); CHECK(p5.masked >= 2); }   // [5.20 V0b] no draw writes it: every slot masked
         } else { CHECK_EQ(p5.rp_color, 0); CHECK_EQ(p5.rp_r32, 0); CHECK_EQ(p5.one_att, 0); }
     }
     if (on) {
         CHECK(etr_vkn_visbuf_stat(ETR_VB_N_PASS_SETS) >= 2); CHECK_EQ(etr_vkn_visbuf_stat(ETR_VB_N_DRAWS), 6);
-        CHECK_EQ(etr_vkn_visbuf_stat(ETR_VB_N_WRITER), 3); CHECK_EQ(etr_vkn_visbuf_stat(ETR_VB_N_OWNFS), 2); CHECK_EQ(etr_vkn_visbuf_stat(ETR_VB_N_NOFS), 1);
+        CHECK_EQ(etr_vkn_visbuf_stat(ETR_VB_N_WRITER), ids ? 3 : 0); CHECK_EQ(etr_vkn_visbuf_stat(ETR_VB_N_SMALL), ids ? 0 : 3);   // [5.20 V0b]
+        CHECK_EQ(etr_vkn_visbuf_stat(ETR_VB_N_OWNFS), 2); CHECK_EQ(etr_vkn_visbuf_stat(ETR_VB_N_NOFS), 1);
+        fprintf(stderr, "VBCLR mode %d clears %llu\n", mode, (unsigned long long)etr_vkn_visbuf_stat(ETR_VB_N_CLEARS));
+        CHECK_EQ(etr_vkn_visbuf_stat(ETR_VB_N_CLEARS), mode >= 4 ? 2 : 0);   // (one a frame, with the depth)
         CHECK_EQ(etr_vkn_visbuf_stat(ETR_VB_N_NOMOD), 0); CHECK_EQ(etr_vkn_visbuf_stat(ETR_VB_N_NOIMG), 0);
     } else CHECK_EQ(etr_vkn_visbuf_stat(ETR_VB_N_DRAWS), 0);
     etr_vkn_draw_census();
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
     fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
 }
-static void c_vb0(void) { vb_case(0, 1); }
-static void c_vb3(void) { vb_case(3, 1); }
-static void c_vb3_nogs(void) { vb_case(3, 0); }
+static void c_vb0(void) { vb_case(0, 1, ETR_VISBUF_MINIDX); }
+static void c_vb3(void) { vb_case(3, 1, ETR_VISBUF_MINIDX); }
+static void c_vb3_nogs(void) { vb_case(3, 0, ETR_VISBUF_MINIDX); }
+static void c_vb4(void) { vb_case(4, 1, 0); }            // [5.20 V0b] every draw big: as 3 (+ the clear)
+static void c_vb4s(void) { vb_case(4, 1, 1u << 30); }    // every draw small: no id
+static void c_vb5(void) { vb_case(5, 1, 0); }            // the target alone
 
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -212,17 +256,25 @@ int main(void) {
     CHECK(run(c_mflag, "c_mflag", out, sizeof out) == 0); HAS("FP mflag ok");
     CHECK(run(c_fp0, "c_fp0", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); CHECK(!strstr(out, "[vkn] fsprog"));
     CHECK(run(c_fp1, "c_fp1", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
-    HAS("[vkn] fsprog [5.20]/10s OPAQUE (DM_VK_NATIVE_FSPROG=1): sampled recordings"); HAS("= 2.00 a visible px"); HAS("[vkn] fsprog gate V0 [5.20]:");
+    HAS("[vkn] fsprog [5.20]/10s OPAQUE (DM_VK_NATIVE_FSPROG=1): sampled frames 1; draws seen 71.0 of 71.0 a frame (100.0 %)"); HAS("= 2.00 a visible px");
+    HAS("[vkn] fsprog gate V0b [5.20]: (0) draws seen OPAQUE 100.0 %"); HAS("with motion vectors: fit");
     HAS("[vkn] fsprog OPAQUE  1. fs "); HAS("[vkn] fsprog [5.20]/10s pre-pass");
     for (const char *c = out; (c = strstr(c, "[vkn] fsprog")); c++) printf("  %.*s\n", (int)strcspn(c, "\n"), c);
     { const char *c = strstr(out, "FPROW"); if (c) printf("%.*s\n", (int)strcspn(c, "\n"), c); }
     CHECK(run(c_fp_nost, "c_fp_nost", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("no pipeline statistics on this device");
     CHECK(run(c_vb0, "c_vb0", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); CHECK(!strstr(out, "[vkn] visbuf"));
     CHECK(run(c_vb3, "c_vb3", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
-    HAS("DM_VK_NATIVE_VISBUF=3 - DIAGNOSTICS"); HAS("[vkn] visbuf/10s [5.20 V0] (DM_VK_NATIVE_VISBUF=3)"); HAS("id image 64x32 R32UI made");
+    HAS("DM_VK_NATIVE_VISBUF=3 - DIAGNOSTICS"); HAS("[vkn] visbuf/10s [5.20 V0b] (DM_VK_NATIVE_VISBUF=3)"); HAS("id image 64x32 R32UI made"); HAS("limits: id draws in one frame max");
     for (const char *c = out; (c = strstr(c, "VB f")); c++) printf("  %.*s\n", (int)strcspn(c, "\n"), c);
     { const char *c = strstr(out, "[vkn] visbuf/10s"); if (c) printf("  %.*s\n", (int)strcspn(c, "\n"), c); }
     CHECK(run(c_vb3_nogs, "c_vb3_nogs", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("DM_VK_NATIVE_VISBUF=3 refused: the device has no geometryShader");
+    CHECK(run(c_vb4, "c_vb4", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("[vkn] visbuf/10s [5.20 V0b] (DM_VK_NATIVE_VISBUF=4, MINIDX=0)");
+    for (const char *c = out; (c = strstr(c, "VB f")); c++) printf("  4: %.*s\n", (int)strcspn(c, "\n"), c);
+    { const char *c = strstr(out, "VBCLR"); if (c) printf("  %.*s\n", (int)strcspn(c, "\n"), c); }
+    CHECK(run(c_vb4s, "c_vb4s", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+    for (const char *c = out; (c = strstr(c, "VB f")); c++) printf("  4s: %.*s\n", (int)strcspn(c, "\n"), c);
+    { const char *c = strstr(out, "[vkn] visbuf/10s"); if (c) printf("  %.*s\n", (int)strcspn(c, "\n"), c); }
+    CHECK(run(c_vb5, "c_vb5", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("DM_VK_NATIVE_VISBUF=5 - DIAGNOSTICS");
     if (g_fails) { printf("etr_vkn_visbuf_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
     printf("etr_vkn_visbuf_test: %d checks passed\n", g_checks);
     return 0;

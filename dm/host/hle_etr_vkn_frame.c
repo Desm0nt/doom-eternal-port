@@ -91,6 +91,9 @@ void etr_vkn_shc_rec_begin(int ctx, uint32_t slot) __attribute__((weak));
 void etr_vkn_vis_rec_end(etr_vkn_rec *r) __attribute__((weak));
 void etr_vkn_fsprog_rec_begin(int ctx, VkCommandBuffer cb, uint32_t slot, uint64_t frame) __attribute__((weak));   // [5.20 V0 1.12] hle_etr_vkn_fsprog.c
 void etr_vkn_fsprog_rec_end(int ctx) __attribute__((weak));
+void etr_vkn_fsprog_chunk_begin(int ctx, VkCommandBuffer cb, uint32_t slot, int parent) __attribute__((weak));   // [5.20 V0b 2.12] the chunks and the tail too
+void etr_vkn_fsprog_rec_switch(int ctx, VkCommandBuffer cb) __attribute__((weak));
+void etr_vkn_fsprog_pass_end(int ctx) __attribute__((weak));
 
 struct etr_vkn_rec {
     int ctx; uint32_t slot; int rec;    // rec: recording natively (between our begin and end)
@@ -270,6 +273,7 @@ etr_vkn_rec *etr_vkn_rec_chunk_begin(etr_vkn_rec *p, int i) {
     r->cb = cb; vkn_rp_rec_begin(r->rp, cb, p->slot); r->rec = 1;
     if (vkn_mprof_level() >= 1) vkn_mprof_rec_begin((uint32_t)i, p->slot, cb, atomic_load_explicit(&g_frames, RLX));   // [fps 29.11] (level 0: the parent covers it)
     vkn_rp_rec_inherit(r->rp, p->rp);   // [P3 fast36] the engine may skip SetRenderTargets in the chunk (its cache in the copied context)
+    if (etr_vkn_fsprog_chunk_begin) etr_vkn_fsprog_chunk_begin(i, cb, p->slot, p->ctx);   // [5.20 V0b 2.12] armed with its parent (no pass open yet)
     r->vis_pend = 0;
     if (g_chunk_vis) r->vis_pend = 1;   // [5.15з] (at its start, on its thread)
     else if (etr_vkn_vis_rec_begin) etr_vkn_vis_rec_begin(r, cb, p->slot);
@@ -288,6 +292,7 @@ int etr_vkn_rec_chunk_end(etr_vkn_rec *r, etr_vkn_rec *p) {
     vkn_rp_rec_close(r->rp);
     for (uint32_t j = 0; j < r->npm; j++) mark_sync(r, r->pm[j], 1);
     r->npm = 0;
+    if (etr_vkn_fsprog_rec_end) etr_vkn_fsprog_rec_end(r->ctx);   // [5.20 V0b 2.12] (no pass open: its spans ended with the pass)
     if (r->vis_pend) r->vis_pend = 0;   // [5.15з] (never started: a split that gave up - its visibility never began)
     else if (etr_vkn_vis_rec_end) etr_vkn_vis_rec_end(r);
     if (vkn_mprof_level() >= 1) vkn_mprof_rec_close((uint32_t)r->ctx, r->cb);   // [fps 29.11] its bottom stamp (no pass open)
@@ -307,6 +312,7 @@ int etr_vkn_rec_split(etr_vkn_rec *p, const uint32_t *ins, uint32_t n, uint32_t 
     p->npm = 0;
     if (etr_vkn_vis_rec_end) etr_vkn_vis_rec_end(p);
     vkn_mprof_rec_part_end((uint32_t)p->ctx);   // [fps 29.11] (part A still open: its last stamps)
+    if (etr_vkn_fsprog_pass_end) etr_vkn_fsprog_pass_end(p->ctx);   // [5.20 V0b 2.12] (the pass ended above: no span open; part A is still the buffer)
     const VkCommandBuffer cb = vkn_mtf_split((uint32_t)p->ctx, ins, n, tail);
     if (!cb) {
 
@@ -315,6 +321,7 @@ int etr_vkn_rec_split(etr_vkn_rec *p, const uint32_t *ins, uint32_t n, uint32_t 
         p->rec = 0; return -2;
     }
     p->cb = cb; p->serial = atomic_fetch_add_explicit(&g_rec_serial, 1, RLX) + 1;
+    if (etr_vkn_fsprog_rec_switch) etr_vkn_fsprog_rec_switch(p->ctx, cb);   // [5.20 V0b 2.12] the tail's spans in the tail's buffer (the same pools)
     vkn_rp_rec_switch(p->rp, cb);
     vkn_mprof_rec_switch((uint32_t)p->ctx, cb);   // [fps 29.11] the bottom stamp goes into the tail (else the recording left the GPU time)
     if (etr_vkn_vis_rec_split_begin) etr_vkn_vis_rec_split_begin(p, cb, p->slot, tail);

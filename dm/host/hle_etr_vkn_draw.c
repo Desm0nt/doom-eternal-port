@@ -2202,6 +2202,7 @@ static int emit_run(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr
         if (vp.fm) KA(c, c_vb1_run, 1); else KA(c, c_vb1_run_no, 1);
     } else vb_make(c, 0, p->nvb, p->vb, p->vbo, 0, 0, p->vst, 0, 0, 1u << ETR_MRG_REC_BINDING, 0, &vp);
     etr_vkn_state_bind_pipe(ctx, cb, x->mpipe);
+    if (n > 1 && etr_vkn_fsprog_armed(ctx)) etr_vkn_fsprog_more(ctx, n - 1);   // [5.20 V0b 2.12] (the bind counted one draw of the run)
     etr_vkn_state_dyn_first(ctx, cb, &p->dv);
     t_emit_dv = p->dv; t_emit_cb = cb;
     if (p->hs[0] && (!c->heaps || !(g_cost & ETR_COST_HEAP))) {
@@ -2763,7 +2764,7 @@ static void mx_fill(etr_vkn_mx *x, dctx *c, const gprog *g, const vkn_pso_key *p
 #define ms (D->mx_src)   // ([5.15д] 700 bytes with the specialization words: in the thread's block, not on the stack of every draw)
     memset(&ms, 0, sizeof ms);
     memcpy(ms.mod, bnd->mod, sizeof ms.mod); ms.mod[0] = g->mrg.vs;
-    if (wv && (pk->variant & ETR_VISBUF_VARIANT)) ms.mod[4] = etr_vkn_visbuf_mwriter(w->variant ? w->variant - 1 : 0, si + 1, g->mrg.fwd_loc);   // [5.20 V0 1.12] the id writer
+    if (wv && (pk->variant & ETR_VISBUF_VARIANT) && !(pk->variant & ETR_VISBUF_NOID)) ms.mod[4] = etr_vkn_visbuf_mwriter(w->variant ? w->variant - 1 : 0, si + 1, g->mrg.fwd_loc);   // [5.20 V0 1.12] the id writer ([5.20 V0b] not a small draw's)
     else if (wv) ms.mod[4] = etr_vkn_merge_flag_module(w->variant ? w->variant - 1 : 0, si + 1, g->mrg.fwd_loc);
     else if (g->mod[4]) ms.mod[4] = g->mrg.fs;
     if (!ms.mod[0] || ((wv || g->mod[4]) && !ms.mod[4])) return;
@@ -3426,6 +3427,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     const uint8_t *ctx = ctx_ptr(i);
     if (!ctx) { drop(DR_NOREC); return; }
     if (!ind && count <= 0) { drop(DR_COUNT); return; }
+    if (etr_vkn_fsprog_armed(i)) etr_vkn_fsprog_draw(i, count, ind != 0);   // [5.20 V0b 2.12] DM_VK_NATIVE_FSPROG: the draws seen, its size class (one relaxed load)
     const int byte = itype == NVN_INDEX_TYPE_UNSIGNED_BYTE;
     if (byte ? ind != 0 : itype != NVN_INDEX_TYPE_UNSIGNED_SHORT && itype != NVN_INDEX_TYPE_UNSIGNED_INT) { drop(DR_ITYPE); return; }   // (indirect + bytes: the GPU's count)
     const uint64_t isz = itype == NVN_INDEX_TYPE_UNSIGNED_INT ? 4 : 2;
@@ -3625,7 +3627,9 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     if (wv) { memcpy(wmod, bnd.mod, sizeof wmod); wmod[4] = w.fs; bnd.layout = wpl; bnd.mod = wmod; bnd.variant = (uint8_t)((w.variant ? w.variant : 1) | (gsback ? ETR_TC_VARIANT_GS : 0)); }   // [3.5 26.11] 1 + the writer's kind
     if (vb3) {   // [5.20 V0 1.12] DM_VK_NATIVE_VISBUF=3: the key of the id set (hle_etr_vkn_state.c key_of); the writer writes the id
         bnd.variant |= ETR_VISBUF_VARIANT; etr_vkn_visbuf_note(ETR_VB_N_DRAWS, 1);
-        if (wv) { const VkShaderModule im = etr_vkn_visbuf_writer(si + 1, w.variant ? w.variant - 1 : 0); if (im) wmod[4] = im; etr_vkn_visbuf_note(ETR_VB_N_WRITER, 1); }
+        // [5.20 V0b 2.12] =4: only a big draw's writer writes it (=5: none) - a small one keeps the plain writer, its key masks the slot
+        if (wv && etr_vkn_visbuf_wants_id(count, ind != 0)) { const VkShaderModule im = etr_vkn_visbuf_writer(si + 1, w.variant ? w.variant - 1 : 0); if (im) wmod[4] = im; etr_vkn_visbuf_note(ETR_VB_N_WRITER, 1); }
+        else if (wv) bnd.variant |= ETR_VISBUF_NOID;
         else etr_vkn_visbuf_note(g->mod[4] ? ETR_VB_N_OWNFS : ETR_VB_N_NOFS, 1);
     }
     // [5.1 29.11] DM_VK_NATIVE_CEIL (hle_etr_vkn_ceil.h): the ceiling bits of this draw's pipeline (cull both; the constant fragment module in place

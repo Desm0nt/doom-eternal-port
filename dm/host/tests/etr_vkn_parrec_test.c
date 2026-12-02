@@ -11,6 +11,10 @@
 //   [5.11 30.11] the phase timeline line "parrec/10s phases" (both passes, their pairs) is written;
 //   [5.18 30.11] bal  DM_VK_NATIVE_PARREC_BAL: the first 200 surfaces of the pre-pass are slow (100 us each): at BAL=0 the boundaries are the
 //            equal thirds; at BAL=1 chunk 0 (the slow part) gets fewer surfaces after a few frames; the journal stays the same every frame.
+//   [5.20 V0b 2.12] fsprog  DM_VK_NATIVE_FSPROG on split frames: every surface of both loops is a "draw" of the census (its size class by
+//            its place, one of two pipelines); the parent, its 3 chunks and its tail are armed: the draws seen = the surfaces of the frame
+//            (arrived = in spans = N_PRE / N_OP a frame read), no bind in another buffer, 36 chunk recordings and 12 tails armed, the
+//            validator clean (queries begin and end inside each buffer's passes, pools reset outside them).
 // Build + run: dm/host/tests/etr_vkn_test.sh (plain, ASan, TSan).
 #define main etr_vkn_frame_test_main
 #include "etr_vkn_frame_test.c"
@@ -18,6 +22,8 @@
 #include "../hle_etr_vkn_parrec.h"
 #include "../hle_etr_vkn_ctx.h"
 #include "../../gfx/vkn/vkn_mprof.h"   // [fps 29.11] the split recordings in the profiler
+#include "../hle_etr_vkn_fsprog.h"      // [5.20 V0b] run_fsprog
+#include "../../gfx/vkn/vkn_rpass.h"
 
 enum { N_PRE = 1000, N_OP = 700, L_PRE = 0x300028, L_OP = 0x100008, M_SETUP = 900000, M_TAIL = 910000 };
 typedef struct { uint64_t blk_ptr, cnt_ptr; int32_t i, limit; uint32_t z18, z1c; } fjob;
@@ -27,6 +33,9 @@ static int32_t g_n[2] = {N_PRE, N_OP}; static _Atomic int g_rt_skipped; static V
 #define CHECK_EQ(a, b) CHECK((long long)(a) == (long long)(b))
 #endif
 static int g_slow;   // [5.18] run_bal: the pre-pass surfaces 0..199 take 100 us each
+static int g_fsp;    // [5.20 V0b] run_fsprog: every surface is a draw of the census
+static VkPipeline fsp_pipe(int w, uint32_t s) { return (VkPipeline)(uintptr_t)(0x5000u + (uint32_t)w * 16u + (s / 30u % 2u)); }   // (a class change at a multiple of 100 inside a pipeline stretch: a cut by size)
+static int fsp_count(uint32_t s) { return (int)(100u + (s / 100u % 3u) * 500u); }   // 100 / 600 / 1100 indices: size classes 0 / 1 / 2
 static void marker(void *cb, uint32_t v) {
     etr_vkn_rec *r = etr_vkn_rec_cur(cb); CHECK(r != NULL); if (!r) return;
     CHECK(etr_vkn_rec_inside_pass(r) == 0);
@@ -47,6 +56,10 @@ static void fake_rb(void *jv, void *av, int w) {
     for (uint32_t s = (uint32_t)rg; s < (uint32_t)(rg >> 32); s++) {
         if (g_slow && !w && s < 200) { const uint64_t t = vkn_now_ns(); while (vkn_now_ns() - t < 100000) {} }
         marker(cb, (uint32_t)w * 10000u + s);
+        if (g_fsp) {   // [5.20 V0b] the census's view of a draw: it arrives, its pipeline is bound (the pass is open: the marker opened it)
+            etr_vkn_rec *r = etr_vkn_rec_cur(cb);
+            if (r) { const int ci = etr_vkn_rec_ctx_index(r); etr_vkn_fsprog_draw(ci, fsp_count(s), 0); etr_vkn_fsprog_bind(ci, etr_vkn_rec_cb(r), fsp_pipe(w, s)); }
+        }
     }
     if (i == 0) marker(cb, M_TAIL + (uint32_t)w);            // chunk 0's tail
 }
@@ -173,6 +186,44 @@ static void run_bal(void) {
     g_slow = 0;
     fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
 }
+// [5.20 V0b 2.12] the census on split frames: the chunks and the tail are armed with their parent; every surface seen
+static void fsp_end_hook(uint32_t ctx) { etr_vkn_fsprog_pass_end((int)ctx); }   // (the visibility layer's pass end hook calls it in the game)
+static void run_fsprog(void) {
+    mk_feat_vis = 1; mk_feat_v0 = 1;
+    pr_setup();
+    vkn_rp_set_end_hook(fsp_end_hook);
+    etr_vkn_fsprog_test_set(1);   // (every frame armed)
+    for (int w = 0; w < 2; w++) for (uint32_t k = 0; k < 2; k++) etr_vkn_fsprog_pipe(fsp_pipe(w, k * 30), 0x100 + (uint64_t)w, 0x200 + k, 1ull << 33 | 100, 1ull << 33 | 0x1dull << 40, 1);
+    g_fsp = 1;
+    int f = 0;
+    etr_vkn_parrec_test_set(fake_pre, fake_op, B, 1, 3, 256);
+    for (int k = 0; k < 6; k++) CHECK(pr_frame(f++, CTX_N + 2 * 4) == CTX_N + 8);
+    uint64_t a[2], s[2], fr[2];
+    for (int p = 0; p < 2; p++) etr_vkn_fsprog_seen(p, &a[p], &s[p], &fr[p]);
+    fprintf(stderr, "FSPSEEN pre-pass arrived %llu in spans %llu frames %llu; OPAQUE arrived %llu in spans %llu frames %llu; chunks %llu tails %llu other cb %llu outside %llu no room %llu unready %llu\n",
+            (unsigned long long)a[0], (unsigned long long)s[0], (unsigned long long)fr[0], (unsigned long long)a[1], (unsigned long long)s[1], (unsigned long long)fr[1],
+            (unsigned long long)etr_vkn_fsprog_stat(ETR_FSPROG_S_CHUNKS), (unsigned long long)etr_vkn_fsprog_stat(ETR_FSPROG_S_SWITCH), (unsigned long long)etr_vkn_fsprog_stat(ETR_FSPROG_S_OTHER_CB),
+            (unsigned long long)etr_vkn_fsprog_stat(ETR_FSPROG_S_OUTSIDE), (unsigned long long)etr_vkn_fsprog_stat(ETR_FSPROG_S_NOROOM), (unsigned long long)etr_vkn_fsprog_stat(ETR_FSPROG_S_UNREADY));
+    CHECK_EQ(fr[0], 4); CHECK_EQ(fr[1], 4);   // (frames 0..3 read: a slot's results at its next begin)
+    CHECK_EQ(a[0], 4 * N_PRE); CHECK_EQ(s[0], a[0]); CHECK_EQ(a[1], 4 * N_OP); CHECK_EQ(s[1], a[1]);
+    CHECK_EQ(etr_vkn_fsprog_stat(ETR_FSPROG_S_OTHER_CB), 0); CHECK_EQ(etr_vkn_fsprog_stat(ETR_FSPROG_S_OUTSIDE), 0); CHECK_EQ(etr_vkn_fsprog_stat(ETR_FSPROG_S_NOROOM), 0);
+    CHECK_EQ(etr_vkn_fsprog_stat(ETR_FSPROG_S_UNREADY), 0); CHECK_EQ(etr_vkn_fsprog_stat(ETR_FSPROG_S_CHUNKS), 36); CHECK_EQ(etr_vkn_fsprog_stat(ETR_FSPROG_S_SWITCH), 12);
+    CHECK(etr_vkn_fsprog_stat(ETR_FSPROG_S_CLS_CUT) > 0);
+    for (int p = 0; p < 2; p++) {   // the rows: two programs a pass, the draws by size class as the surfaces were given
+        etr_fsprog_row r[8]; const uint32_t n = etr_vkn_fsprog_rows(p, r, 8);
+        CHECK_EQ(n, 2);
+        uint64_t dc[ETR_FSPROG_CLS_N] = {0}, d = 0, want[ETR_FSPROG_CLS_N] = {0};
+        for (uint32_t i = 0; i < n; i++) { d += r[i].draws; for (int k = 0; k < ETR_FSPROG_CLS_N; k++) dc[k] += r[i].draws_cls[k]; CHECK(r[i].fit); CHECK(r[i].fit_mv); }
+        for (uint32_t q = 0; q < (uint32_t)g_n[p]; q++) want[etr_vkn_fsprog_cls(fsp_count(q), 0)] += 4;
+        fprintf(stderr, "FSPROW %d: draws %llu by class %llu %llu %llu %llu\n", p, (unsigned long long)d, (unsigned long long)dc[0], (unsigned long long)dc[1], (unsigned long long)dc[2], (unsigned long long)dc[3]);
+        CHECK_EQ(d, a[p]); for (int k = 0; k < ETR_FSPROG_CLS_N; k++) CHECK_EQ(dc[k], want[k]);
+    }
+    etr_vkn_fsprog_census();
+    g_fsp = 0;
+    etr_vkn_parrec_test_stop();
+    CHECK(swait(&g_frame_sync[(f - 1) & 1], UINT64_MAX) != NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     static char out[1 << 22];
@@ -205,6 +256,13 @@ int main(void) {
         for (const char *l = out2; (l = strstr(l, "BAL ")); l++) printf("%.*s\n", (int)strcspn(l, "\n"), l);
     }
     { const char *p_ = strstr(out, "parrec: splits"); if (p_) printf("%.80s\n", p_); }
+    {   // [5.20 V0b 2.12] the census on split frames (the chunks and the tail armed with their parent)
+        static char out3[1 << 22];
+        CHECK(run(run_fsprog, "run_fsprog", out3, sizeof out3) == 0); CHECK(strstr(out3, "VAL 0 MK 0") != NULL);
+        CHECK(strstr(out3, "[vkn] fsprog [5.20]/10s OPAQUE") != NULL); CHECK(strstr(out3, "in another buffer 0,") != NULL);
+        for (const char *l = out3; (l = strstr(l, "FSP")); l++) printf("%.*s\n", (int)strcspn(l, "\n"), l);
+        for (const char *l = out3; (l = strstr(l, "[vkn] fsprog")); l++) printf("  %.*s\n", (int)strcspn(l, "\n"), l);
+    }
     if (g_fails) { printf("etr_vkn_parrec_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
     printf("etr_vkn_parrec_test: %d checks passed\n", g_checks);
     return 0;

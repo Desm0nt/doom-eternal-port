@@ -660,6 +660,7 @@ static void run_copyfb(void) {   // indices / vertices in engine memory without 
 }
 static int gfx_binds(VkCommandBuffer cb) { int n = 0; mk_ev e; for (int k = 0; nth_op(cb, MK_E_BIND_PIPE, k, &e); k++) n += e.u[0] == VK_PIPELINE_BIND_POINT_GRAPHICS; return n; }   // (2.6's fold is a compute bind)   // the engine's surface report array (slot * 32) in pool memory
 static win_t g_win; static sync_t g_acq_sync; static int g_present;   // run_passkey: frames end with a present (the profiler counts frames by them)
+static void (*g_pre_after_rt)(void *c5);   // [5.20 V0b] etr_vkn_visbuf_test: a call right after the pre-pass's targets (its depth clear)
 static void frame_v(int slot) {
     for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][slot], UINT64_MAX); begin(cbuf(c, slot)); }
     void *c7 = cbuf(7, slot), *c5 = cbuf(5, slot);
@@ -667,6 +668,7 @@ static void frame_v(int slot) {
     const NVNbufferRange v0 = {A(0x2000), 64 * 16};
     // DEPTH_OCCLUSION, the pre-pass: two brackets of the depth-only program B, one of program A (its own fragment stage)
     engine_cache(5, NULL, &g_tex[CTX_N], 0x4000); setrt(c5, NULL, &g_tex[CTX_N]);
+    if (g_pre_after_rt) g_pre_after_rt(c5);
     bind_prog(c5, g_prog[1]);
     const NVNbufferRange b1 = {A(0x1500), 256}; bind_ubos(c5, NVN_SHADER_STAGE_VERTEX, 1, 1, &b1);
     bind_vbs(c5, 0, 1, &v0);
