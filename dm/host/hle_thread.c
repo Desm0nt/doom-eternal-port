@@ -98,6 +98,7 @@ typedef struct thr {
     struct { struct thr *by; uint64_t epoch; } hand[4]; int nhand;   // the handoffs this thread was made runnable for, until it blocks
     int native_wait;           // nesting depth of a blocking native HLE wait (G held)
     int nw_kind; uint64_t nw_obj, nw_lr, nw_ns;   // [ETERNAL] DM_NATIVE_OS futex wait (hle_nativeos.c): kind, object, guest caller, since
+    uint64_t tlw_t0;           // [Р7 2.12] the same wait's start on the timeline's clock (0 = the timeline is off)
     int host_owned;            // a guest thread the host created itself (dm_guest_thread_spawn): not one of the game's threads
     const uint32_t *whs; int whn;   // WaitSynchronization's handle array while waiting there: a signal wakes only waiters holding the object
     uint64_t nyield, nbackoff, yrun_svc, yrun_t0, yrun_sig, yrun_sig2;   // yields, back-off sleeps, current run of yields (thr_yield)
@@ -681,10 +682,52 @@ void dm_csched_svc_leave(void *p) {
 #endif
 }
 #endif
+#ifdef DM_GAME_ETERNAL
+// [Р7 2.12] the frame timeline's guest waits (DM_VK_NATIVE_TIMELINE=1: hle_etr_vkn_tline.c; weak - other links have none): every
+// blocking wait of a guest thread (kernel waits here, nn::os futex waits of hle_nativeos.c, sleeps / yields) with its time and its
+// caller, so "[vkn] timeline/10s" can say what the frame thread waited for between its last QueueFlush and the next frame (Р7: the
+// frame was 3.4-6.3 ms longer than both the CPU chain and the GPU). Off: one load of a weak int.
+extern int etr_tl_on __attribute__((weak));
+void etr_tl_guest_wait(int kind, int sub, uint64_t site, uint64_t t0, uint64_t t1) __attribute__((weak));
+enum { TLW_OS = 5, TLW_KERN = 6, TLW_SLEEP = 7 };   // = ETR_TL_W_OS / _KERN / _SLEEP (hle_etr_vkn_tline.h)
+static inline int tlw_on(void) { return &etr_tl_on && etr_tl_on && etr_tl_guest_wait; }
+static uint64_t tlw_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
+static uint64_t tlw_site(uint64_t lr) {   // module index + 1 in the top byte, the offset in it (0 = unknown)
+    module_t *m = lr ? module_of((const void *)(uintptr_t)lr) : NULL;
+    return m ? (uint64_t)(m - g_mod + 1) << 56 | ((lr - (uint64_t)(uintptr_t)m->base) & 0x00ffffffffffffffull) : 0;
+}
+const char *dm_thread_site_mod(uint64_t site) { const unsigned i = (unsigned)(site >> 56); return i && (int)i <= g_nmod ? g_mod[i - 1].name : "?"; }
+// [Р7] every guest thread's CPU and run-queue time (the kernel's schedstat: ns on a CPU, ns runnable but waiting for one), its host
+// name and handle; n written. Read once a census (the list under G, the files after)
+int dm_thread_cpu_snap(uint32_t *handle, char (*name)[16], uint64_t *run_ns, uint64_t *rq_ns, int cap) {
+    if (cap <= 0) return 0;
+    int n = 0; int tid[128];
+    if (cap > 128) cap = 128;
+    G_LOCK();
+    for (thr_t *t = g_all; t && n < cap; t = t->all) {
+        if (t->exited || !t->mport || t->host_owned) continue;
+        handle[n] = t->handle; memcpy(name[n], t->comm, 16); name[n][15] = 0; tid[n] = (int)t->mport; n++;
+    }
+    G_UNLOCK();
+    for (int i = 0; i < n; i++) {
+        run_ns[i] = rq_ns[i] = 0;
+#if defined(__linux__)
+        char path[64]; snprintf(path, sizeof path, "/proc/self/task/%d/schedstat", tid[i]);
+        FILE *f = fopen(path, "r");
+        if (f) { unsigned long long a = 0, b = 0; if (fscanf(f, "%llu %llu", &a, &b) == 2) { run_ns[i] = a; rq_ns[i] = b; } fclose(f); }
+#endif
+    }
+    return n;
+}
+#endif
 static int64_t block(thr_t *t, int kind, int64_t ns) {
 #ifdef DM_GAME_ETERNAL
-    if (csched_on()) { core_release(t); int64_t vr = block_inner(t, kind, ns); core_request(t); return vr; }
-    vcore_leave(t); int64_t vr = block_inner(t, kind, ns); vcore_enter(t); return vr;
+    const uint64_t tw0 = tlw_on() ? tlw_now() : 0, tw_lr = tw0 ? t->last_lr : 0;   // [Р7] (under G: the wait's own time below)
+    int64_t vr;
+    if (csched_on()) { core_release(t); vr = block_inner(t, kind, ns); core_request(t); }
+    else { vcore_leave(t); vr = block_inner(t, kind, ns); vcore_enter(t); }
+    if (tw0 && ns) etr_tl_guest_wait(TLW_KERN, kind, tlw_site(tw_lr), tw0, tlw_now());
+    return vr;
 #endif   // 启动时间线：按等待种类累计（全线程）+ 主线程单列 | Boot timeline: accumulated by wait kind (all threads) + the main thread listed separately
     if (!g_flag.bootprof) return block_inner(t, kind, ns);
     uint64_t t0 = now_ns(); int64_t r = block_inner(t, kind, ns); uint64_t d = now_ns() - t0;
@@ -704,6 +747,7 @@ void *dm_nos_wait_begin(int kind, uint64_t obj, uint64_t lr) {
     t->native_wait++; hand_leave(t);
     t->nw_kind = kind; t->nw_obj = obj; t->nw_lr = lr; t->nw_ns = now_ns();
 #ifdef DM_GAME_ETERNAL
+    t->tlw_t0 = tlw_on() ? tlw_now() : 0;   // [Р7]
     if (csched_on()) core_release(t); else vcore_leave(t);
 #endif
     G_UNLOCK();
@@ -714,11 +758,18 @@ void dm_nos_wait_end(void *tok) {
     if (!t) return;
     G_LOCK();
     if (!t->native_wait) die("unbalanced native nn::os wait");
+    const int nk = t->nw_kind; const uint64_t nlr = t->nw_lr;
     t->native_wait--; t->nw_kind = 0;
 #ifdef DM_GAME_ETERNAL
     if (csched_on()) core_request(t); else vcore_enter(t);
+    const uint64_t tw0 = t->tlw_t0; t->tlw_t0 = 0;
 #endif
     G_UNLOCK();
+#ifdef DM_GAME_ETERNAL
+    if (tw0 && tlw_on()) etr_tl_guest_wait(TLW_OS, nk, tlw_site(nlr), tw0, tlw_now());   // [Р7] (after G: the timeline takes no lock of ours)
+#else
+    (void)nk; (void)nlr;
+#endif
 }
 
 #ifdef DM_GAME_ETERNAL
@@ -1491,6 +1542,9 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         {   // a sleep, and YieldToAnyThread (-2), take the thread off its core: its part in a handoff ends
             thr_t *me = pthread_getspecific(g_keythr);
             uint64_t t0 = g_flag.bootprof ? now_ns() : 0;
+#ifdef DM_GAME_ETERNAL
+            const uint64_t tw0 = tlw_on() ? tlw_now() : 0;   // [Р7] a sleep / a yield of the frame timeline
+#endif
             if ((ns > 0 || ns == -2) && me && me->nhand) { G_LOCK(); hand_leave(me); G_UNLOCK(); }
 #ifdef DM_CS2
             // preemptive cores: a sleep leaves its core; a yield hands it to a waiter of the same or a better priority there (-2 =
@@ -1506,6 +1560,9 @@ static int svc_thread_impl(int num, uint64_t *regs) {
             if (cs_rel) { G_LOCK(); core_request(me); G_UNLOCK(); }
 #endif
             if (g_flag.bootprof) { uint64_t d = now_ns() - t0; dm_prof_add(PROF_SLEEP, d, 0); if (me && me->handle == 0x1001) dm_prof_add(PROF_MAIN_WAIT, d, 0); }
+#ifdef DM_GAME_ETERNAL
+            if (tw0) etr_tl_guest_wait(TLW_SLEEP, ns > 0 ? 1 : 0, tlw_site(regs[30]), tw0, tlw_now());   // [Р7] (sub 1 = a sleep, 0 = a yield)
+#endif
             return 1;
         }
 #endif

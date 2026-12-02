@@ -75,6 +75,13 @@ void etr_vkn_shc_event(int ctx, int ev);
 void etr_vkn_shc_targets(int ctx, uint32_t ncolor_bound, const vkn_img *depth);   // before the targets change (same atlas: kept held)
 void etr_vkn_shc_clear(int ctx, etr_vkn_rec *r, int depth);   // a clear of the current targets (depth: its depth aspect too): decided; a write
                                                               // outside the cache when it can reach the atlas
+// [Р10 2.12] NVN ClearDepthStencil of ctx (the aspects as NVN gave them). The engine clears each shadow page (its scissor) before drawing
+// it: every clear was "a write outside the cache", every reference lost (`dirty` = the sequences), kept 0. A depth-only clear of the
+// atlas inside it (not the whole atlas) is now HELD as an item of its page: a clear is a constant op, so [clear, draws] is still
+// F(F(x)) = F(x) - a page whose clear and draws equal the last recording's is kept (neither recorded). 1 = held (the caller records
+// nothing; the decision records it with vkn_rp_clear_ds_rect); 0 = the caller records it (etr_vkn_shc_clear done: decided, counted).
+// DM_VK_NATIVE_SHCACHE_CLEAR=0: never held (as before).
+int etr_vkn_shc_clear_ds(int ctx, etr_vkn_rec *r, int depth_on, float depth, int stencil_on);
 void etr_vkn_shc_rec_begin(int ctx, uint32_t slot);   // a recording of ctx began on ring slot `slot` (the GPU finished its last one)
 
 // ---- GPU writers of game memory (hle_etr_vkn_comp.c storage bindings, _rec_ops.c fills / copies, _draw.c fragment storage) ----
