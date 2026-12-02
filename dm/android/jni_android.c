@@ -484,7 +484,7 @@ JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeHold(JNIEnv *env,
 // quiet, at most DM_QUIT_SAVE_WAIT_MS), then exits gracefully; it does not return (Java's System.exit after it is never reached).
 void dm_hold_quit(void);
 JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeQuit(JNIEnv *env, jclass cls) { (void)env; (void)cls; LOG("[java] the app ends (pause menu)"); dm_hold_quit(); }
-JNIEXPORT jint JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeOpmode(JNIEnv *env, jclass cls) { (void)env; (void)cls; return dm_opmode(); }
+JNIEXPORT jint JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeOpmode(JNIEnv *env, jclass cls) { (void)env; (void)cls; return dm_opmode_want(); }   // [hh 3.12] a pick not applied yet (the game held by the menu) counts
 JNIEXPORT void JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeSetOpmode(JNIEnv *env, jclass cls, jint m) { (void)env; (void)cls; dm_set_opmode(m ? 1 : 0); }
 #ifdef DM_GAME_ETERNAL
 // [ETERNAL ui2] The gear's dynamic resolution, live (hle_eternal_ui.c), with DOOM 2016's names: rs_enable (-1 = not known yet), set, target fps.

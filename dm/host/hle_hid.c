@@ -106,7 +106,8 @@ static _Atomic uint64_t g_stick_ns;
 uint64_t dm_stick_last_ns(void) { return atomic_load(&g_stick_ns); }   // 「点地移动包只许来自摇杆」的判据（diag.c c2s_deliver） | criterion for "click-to-move packets may only come from the stick" (diag.c c2s_deliver)
 uint64_t dm_input_samples(void) { return (uint64_t)atomic_load(&g_sampling); }   // 游戏已取手柄的累计次数（前端据此判断一下按键是否已被游戏看到） | cumulative number of times the game has read the controller (the front end uses it to judge whether a key press has been seen by the game)
 
-static uint32_t connected_id(void) { return dm_opmode() == 0 ? NPAD_HANDHELD : 0; }   // 跟运行模式走（hle_oe.c 唯一来源） | follows the operation mode (hle_oe.c is the single source)
+int dm_opmode_pad(void) __attribute__((weak));   // [hh 3.12] hle_oe.c: the start mode's controller stays across a live docked <-> handheld switch
+static uint32_t connected_id(void) { return (dm_opmode_pad ? dm_opmode_pad() : dm_opmode()) == 0 ? NPAD_HANDHELD : 0; }   // 跟运行模式走（hle_oe.c 唯一来源） | follows the operation mode (hle_oe.c is the single source)
 static uint32_t style_of(uint32_t id) {
     if (id != connected_id()) return 0;
     return id == NPAD_HANDHELD ? STYLE_HANDHELD : STYLE_FULLKEY;

@@ -237,6 +237,9 @@ final class GearPages {
     // (nativeSetOpmode -> hle_oe.c dm_set_opmode: the game gets notifications 30 / 31, as a Switch put into / taken out of its dock); a handheld
     // pick is kept ("front_opmode" 0) and set as DM_OPMODE=0 at the next start. Labels: null = "Docked (TV)" / "Handheld". The pause menu's
     // "Mode" row is the same setting. (DOOM 2016's mode is its light mode instead: its own section.)
+    // [hh 3.12, DOOM Eternal] every pick (0 / 1) also goes as DM_OPMODE_PICK: the native start mode takes it over DM_OPMODE, which the
+    // test runs' dm/env sets with overwrite after this (jni_android.c load_env_file) - the pick was lost at every start (hle_oe.c
+    // opmode_source; DM_OPMODE_FORCE in dm/env pins a run). A port whose native side does not read DM_OPMODE_PICK keeps DM_OPMODE=0 as before.
     static GearSettings.Section opmode(FrontMenu.Host fh, String docked, String handheld) {
         return new GearSettings.Section() {
             RadioGroup g; boolean was;
@@ -250,15 +253,21 @@ final class GearPages {
                 boolean to = GearSettings.picked(g) == 0;
                 if (to != was && !fh.setDocked(to)) s.toast(s.t("Режим не переключился", "The mode did not switch"), false);
             }
-            public void env(GearSettings s) throws ErrnoException { if (s.gamePrefs().getInt("front_opmode", 1) == 0) Os.setenv("DM_OPMODE", "0", true); }
+            public void env(GearSettings s) throws ErrnoException {
+                SharedPreferences p = s.gamePrefs();
+                if (p.getInt("front_opmode", 1) == 0) Os.setenv("DM_OPMODE", "0", true);
+                if (p.contains("front_opmode")) Os.setenv("DM_OPMODE_PICK", p.getInt("front_opmode", 1) == 0 ? "0" : "1", true); else Os.unsetenv("DM_OPMODE_PICK");
+            }
         };
     }
     // The pause menu's setDocked for MODE_OPMODE ports (Eternal / XC2 / D3): the live switch, then the pick kept for the next start
     static boolean setOpmode(GearHost h, boolean docked, java.util.function.IntConsumer nativeSetOpmode) {
-        if (!h.libraryLoaded()) return false;
+        // [hh 3.12] the pick first, on disk now (it was apply()'d after the native call: written later - a crash right after the switch
+        // lost it - and never when the library was not loaded yet); a game not started yet takes it at its start (GearPages.opmode env)
+        h.gamePrefs().edit().putInt("front_opmode", docked ? 1 : 0).commit();
+        android.util.Log.i("dm", "[java] Switch mode -> " + (docked ? "docked" : "handheld") + (h.libraryLoaded() ? "" : " (at the start)"));
+        if (!h.libraryLoaded()) return true;
         try { nativeSetOpmode.accept(docked ? 1 : 0); } catch (UnsatisfiedLinkError e) { android.util.Log.e("dm", "nativeSetOpmode missing: " + e.getMessage()); return false; }
-        h.gamePrefs().edit().putInt("front_opmode", docked ? 1 : 0).apply();
-        android.util.Log.i("dm", "[java] Switch mode -> " + (docked ? "docked" : "handheld"));
         return true;
     }
 
