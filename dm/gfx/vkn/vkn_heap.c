@@ -141,6 +141,7 @@ vkn_img *vkn_img_create(const vkn_img_desc *d, uint64_t tag, const char **why) {
     if (!im) { vkDestroyImage(dev(), img, NULL); if (why) *why = "no host memory"; return NULL; }
     im->img = img; im->d = *d; im->d.w = ci.extent.width; im->d.h = ci.extent.height; im->d.d = ci.extent.depth; im->d.levels = ci.mipLevels; im->d.layers = ci.arrayLayers; im->d.samples = ci.samples;
     im->tag = tag; im->chunk = -1; im->lazy_reason = VKN_LAZY_OFF;
+    static _Atomic uint64_t s_uid; im->uid = atomic_fetch_add_explicit(&s_uid, 1, memory_order_relaxed) + 1;   // [5.5f.9]
     VkMemoryRequirements r; memset(&r, 0, sizeof r); vkGetImageMemoryRequirements(dev(), img, &r);
     im->need = r.size; im->align = r.alignment ? r.alignment : 1; im->type_bits = r.memoryTypeBits;
     pthread_mutex_lock(&g_mu);

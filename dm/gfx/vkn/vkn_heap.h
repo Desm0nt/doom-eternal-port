@@ -69,6 +69,8 @@ struct vkn_img {
     // private
     struct vkn_view_ent *views; uint32_t nviews; uint64_t release_ns; vkn_img *next;
     uint64_t release_serial;   // [5.5f.8 2.12] vkn_mtf_queued() at vkn_img_release: destroyed once the grace passed AND that serial finished
+    uint64_t uid;              // [5.5f.9 2.12] a serial of its own (never 0, never reused): vkn_rpass's framebuffer cache keys on it - the
+                               // address and the view handles of a gone image may come back
     struct vkn_grp *grp; uint64_t grp_off; vkn_img *grp_next;   // [3.1 29.11] the shared memory it is bound in (vkn_img_bind_grp; NULL = its own)
 };
 enum { VKN_LAZY_NONE, VKN_LAZY_CAP, VKN_LAZY_NOMEM, VKN_LAZY_OFF };
