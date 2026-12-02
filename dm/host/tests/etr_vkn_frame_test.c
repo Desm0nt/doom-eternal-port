@@ -363,7 +363,7 @@ static void run_paced(void) {
     setenv("DM_VK_NATIVE_PACE", "1", 1);   // [owner 26.11] the default is uncapped now: the paced mode is asked for
     g_gate_ms = "2000";   // [Р15 3.12]
     setup(NULL);
-    static const etr_vkn_pace_ops ops = {rc_now, rc_wait, rc_period};
+    static const etr_vkn_pace_ops ops = {rc_now, rc_wait, rc_period, NULL};   // [fps-limit 3.12] screen_hz: the real one (no limit here)
     etr_vkn_pace_test_ops(&ops);
     CHECK(etr_vkn_pace_level() == 1);
     alarm(20);   // a deadlock kills the child (exit 99)

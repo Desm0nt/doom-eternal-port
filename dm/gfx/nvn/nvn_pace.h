@@ -44,3 +44,47 @@ static inline uint64_t nvn_pace_present(uint64_t *pace, uint64_t avail[4], int i
 // The acquire of texture idx: when it may be handed out (0 = at once) and how long the caller has to wait from now (ns).
 static inline uint64_t nvn_pace_avail(const uint64_t avail[4], int idx) { return idx >= 0 && idx < 4 ? avail[idx] : 0; }
 static inline uint64_t nvn_pace_wait_ns(uint64_t at, uint64_t now) { return at > now ? at - now : 0; }
+
+// [ETERNAL fps-limit 3.12] The gear's frame rate limit on route B (owner 3.12: «no limit / 30 / 45 / 60 / 90», default no limit as decided
+// 26.11; DM_PRESENT_MAX_HZ at the start, PaceVote.setCap live; host/hle_etr_vkn_pace.c). The present rate for a limit on this screen:
+//   limit <= 0                     -> 0 (no limit)
+//   screen unknown (<= 0)          -> the limit
+//   a whole fraction of the screen within 2 % of the limit -> that fraction, exactly the panel's (every frame the same number of refreshes:
+//                                     30 / 60 on 120 Hz, 45 / 90 on 90 Hz, 30 on 60 Hz; 59.94 / 119.88 panels count too)
+//   the limit at or above the screen (2 % margin) -> the screen (one frame a refresh: 90 on a 60 Hz screen)
+//   else (45 / 90 on a 120 Hz screen: the 90 Hz mode not granted yet / refused): uneven = 0 -> the largest whole fraction of the screen below
+//     the limit (45 -> 40, 90 -> 60 on 120 Hz: even, and the counter shows that rate); uneven = 1 (DM_PRESENT_UNEVEN=1) -> the limit itself
+//     (45 on 120 Hz: frames held 3-3-2 refreshes = 25 / 25 / 16.7 ms).
+// The 45 numbers (owner's question 3.12): on a 90 Hz mode every frame is 2 refreshes = 22.2 ms (spread 0); on 120 Hz the limit itself is
+// 25 / 25 / 16.7 ms (mean 22.2, spread 3.9 ms, max - min 8.3 ms); the even fallback 40 is 25 ms flat. Hence the 90 Hz mode first
+// (nvn_pace_limit_vote_hz + PaceVote's mode request), the even fallback while the panel is not there.
+static inline double nvn_pace_limit_hz(double screen_hz, int limit, int uneven) {
+    if (limit <= 0) return 0;
+    if (screen_hz <= 0) return limit;
+    long k = (long)(screen_hz / limit + 0.5); if (k < 1) k = 1;
+    const double even = screen_hz / (double)k, d = even > limit ? even - limit : limit - even;
+    if (d <= limit * 0.02) return even;
+    if (limit >= screen_hz * 0.98) return screen_hz;
+    if (uneven) return limit;
+    const double r = screen_hz / limit - 0.02; long j = (long)r; if (j < r) j++; if (j < 1) j = 1;   // nvn_pace_cap_hz's rule (DOOM 2016)
+    return screen_hz / (double)j;
+}
+// The display rate the window votes for a route B limit (android/perf_android.c vote_for; PaceVote.java asks the window for that mode): a
+// limit that is a whole fraction of the marker vote (120: 60, 40, 30, 24...) keeps base (the pace-vote rule: 30 -> 60 Hz, 60 -> 120); any
+// other limit (45, 90 on a 120 marker) votes the lowest of the display's modes (not above the marker) at a whole multiple of it (within
+// 1 Hz: 90 Hz for both 45 and 90, as frontend-common GearDisplay.modeFor picks); no such mode, or no mode list yet -> base.
+static inline float nvn_pace_limit_vote_hz(int limit, const float *modes, int n, float marker, float base) {
+    if (limit <= 0 || !(marker > 0)) return base;
+    long k = (long)(marker / limit + 0.5); if (k < 1) k = 1;
+    const double f = marker / (double)k, d = f > limit ? f - limit : limit - f;
+    if (d <= limit * 0.02) return base;
+    float best = 0;
+    for (int i = 0; modes && i < n; i++) {
+        const float r = modes[i];
+        if (!(r > 0) || r > marker + 1.0f) continue;
+        const long m = (long)(r / limit + 0.5); const double e = r > m * (double)limit ? r - m * (double)limit : m * (double)limit - r;
+        if (m < 1 || e > 1.0) continue;
+        if (best == 0 || r < best) best = r;
+    }
+    return best > 0 ? best : base;
+}

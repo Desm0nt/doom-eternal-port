@@ -17,6 +17,8 @@ import android.widget.FrameLayout;
 //     45 -> 90 / 180 Hz: each frame stays the same whole number of refreshes); it is offered only when the display has one, the window asks
 //     for that mode and the surface votes its rate (env DM_PRESENT_VOTE_HZ, vulkan_present.cpp).
 //     DOOM 2016 also mirrors it to DM_DOOM_TICK_MAX (the game's adaptive tick, hle_args.c): GearPages.fpsLimit(..., "DM_DOOM_TICK_MAX");
+//     [fps-limit 3.12] 0 in a port's list = "no limit" (DOOM Eternal: {0, 30, 45, 60, 90}, default 0): always offered, needs no display mode,
+//     DM_PRESENT_MAX_HZ=0. A port whose list has no 0 behaves exactly as before;
 //   - the picture shape on a screen wider (or narrower) than 16:9 (fitSurface): 16:9 with black bars = the SurfaceView itself sized 16:9 and
 //     centred (the compositor still scales the game's buffer), stretched / the game's own widescreen = the whole screen (XC2, Diablo III,
 //     Torchlight II: the port says which of its modes means what).
@@ -35,6 +37,7 @@ final class GearDisplay {
     // A display mode whose refresh rate is an integer multiple of hz (within 1 Hz), preferring the current resolution, then the lowest such
     // rate; null = the display has none.
     static Display.Mode modeFor(Activity a, int hz) {
+        if (hz <= 0) return null;   // [fps-limit] no limit: no mode of its own
         Display d = display(a); if (d == null) return null;
         Display.Mode cur = d.getMode(), best = null; boolean bestSame = false;
         for (Display.Mode m : d.getSupportedModes()) {
@@ -47,7 +50,7 @@ final class GearDisplay {
     }
     // Whether a limit needs a display mode of its own: above 60, or not an integer fraction of a 60 Hz screen (40, 45).
     static boolean needsMode(int hz) { return hz > 60 || hz <= 0 || 60 % hz != 0; }
-    static boolean fpsLimitAvailable(Activity a, int hz) { return !needsMode(hz) || modeFor(a, hz) != null; }
+    static boolean fpsLimitAvailable(Activity a, int hz) { return hz == 0 || !needsMode(hz) || modeFor(a, hz) != null; }   // [fps-limit] 0 = no limit
     // The saved limit, lowered to the highest one this display supports (another screen / the system's refresh setting changed). No display yet
     // (or no mode list): keep the saved limit; the native pacer clamps it to an integer fraction of the real refresh rate anyway (hle_nvn.c
     // nvn_pace_cap_hz). The choice is logged ("fps limit ...") because a silent drop to 60 went unnoticed (DOOM 2016).
@@ -56,6 +59,7 @@ final class GearDisplay {
     // then presents at the limit itself (env DM_PRESENT_UNEVEN=1, hle_nvn.c present_auto_hz) and the screen shows the frames 1-1-2 refreshes.
     static int fpsLimit(Activity a, SharedPreferences p, int[] limits, int def, int uneven) {
         int want = p.getInt("fps_limit", def);
+        if (want == 0) for (int l : limits) if (l == 0) return 0;   // [fps-limit] "no limit", only where the port lists it (else as before)
         if (!needsMode(want)) return want == 30 ? 30 : 60;
         Display d = display(a);
         if (d == null) { android.util.Log.i("dm", "fps limit " + want + ": no display yet, kept"); return want; }
