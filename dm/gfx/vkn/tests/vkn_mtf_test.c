@@ -33,6 +33,12 @@
 //             on the GPU for the host event, a submitter that holds the frame list's mutex and needs the queue lock, the signal (vkn_mtf_poke)
 //             that needs that mutex: all finish (a watchdog fails the test after 5 s; -DMTF_TEST_OLD_PRESENT_WAIT = the old presenter, which
 //             waited holding the lock: hangs); without a signal the presenter's tick forces the gate after gate_ms.
+//   [Р13 2.12] minimise: ten minimise / restore rounds in the middle of a frame (even rounds: the window gone before the present starts; odd:
+//             gone while the present waits for its previous present's fence, which sits behind END_FRAME's closed tail): the presenter waits
+//             for the fence and for the window without the queue lock (vulkan_present.cpp present(): fence_wait, wait_window, queue_idle);
+//             while it waits in the background a submitter (another thread, holding the frame list's mutex) goes through and the signal
+//             (vkn_mtf_poke) too; restored, the presenter drains the queue and finishes. TSan; -DMTF_TEST_OLD_WINDOW_WAIT = the window wait
+//             under the queue lock (before 5.5f.2): the submitter stands until the restore (FAIL), with the watchdog's 5 s for a hang.
 // Ends with "vkn_mtf_test: N checks passed" (exit 0). Build + run: tests/vkn_host_test.sh.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -835,6 +841,87 @@ static void test_present_cycle(void) {
     vkn_mtf_test_set_gpu_gate(0);
     CHECK_EQ(mk_errors, e0);
 }
+// ---- [Р13 2.12] minimise / restore during a frame: the presenter's waits for the window and its fence without the queue lock ----
+static pthread_mutex_t g_wmu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_wcv = PTHREAD_COND_INITIALIZER;
+static int g_wlive = 1;                                          // under g_wmu: vulkan_present.cpp's `desired != nullptr`
+static pthread_mutex_t g_present_mu = PTHREAD_MUTEX_INITIALIZER; // present_mutex: one present at a time
+static _Atomic int g_pstage;                                     // 1 in the fence wait, 2 waiting for the window, 3 out
+static void win_set(int live) { pthread_mutex_lock(&g_wmu); g_wlive = live; pthread_cond_broadcast(&g_wcv); pthread_mutex_unlock(&g_wmu); }
+static void win_wait(void) {   // wait_window(): returns at once with a window; else waits for one - qunlocked (the queue lock let go)
+    pthread_mutex_lock(&g_wmu); const int live = g_wlive; pthread_mutex_unlock(&g_wmu);
+    if (live) return;
+    atomic_store(&g_pstage, 2);
+#ifndef MTF_TEST_OLD_WINDOW_WAIT
+    dm_present_queue_unlock();
+#endif
+    pthread_mutex_lock(&g_wmu); while (!g_wlive) pthread_cond_wait(&g_wcv, &g_wmu); pthread_mutex_unlock(&g_wmu);
+#ifndef MTF_TEST_OLD_WINDOW_WAIT
+    dm_present_queue_lock();
+#endif
+}
+typedef struct { VkFence prev; VkResult r; } min_arg;
+static void *min_presenter(void *p) {   // present(): present_mutex, the queue lock, the overlap fence (<= 10 s), the window, the drain, the submit
+    min_arg *a = p; const vkn_dev *d = vkn_device();
+    const vkn_qw_lock lk = {q_lock, q_unlock, NULL};
+    pthread_mutex_lock(&g_present_mu); dm_present_queue_lock();
+    atomic_store(&g_pstage, 1);
+    a->r = vkn_qw_fence(d->dev, a->prev, 10000000000ull, &lk, vkn_mtf_gate_tick);   // the previous present's fence (overlap)
+    if (a->r == VK_SUCCESS) {
+        win_wait();                                                                  // minimised: the background
+        VkFence idle = VK_NULL_HANDLE;
+        a->r = vkn_qw_idle(d->dev, d->queue, &idle, &lk, vkn_mtf_gate_tick);         // restored: the queue drained before the new swapchain
+        if (idle) vkDestroyFence(d->dev, idle, NULL);
+    }
+    atomic_store(&g_pstage, 3);
+    dm_present_queue_unlock(); pthread_mutex_unlock(&g_present_mu);
+    return NULL;
+}
+typedef struct { _Atomic int done; } flush_arg;
+static void *flush_mark(void *p) { vkn_mtf_flush(); atomic_store(&((flush_arg *)p)->done, 1); return NULL; }
+static void test_present_minimise(void) {
+    extern void vkn_mtf_test_set_gpu_gate(int);
+    static volatile uint32_t word = 900;
+    vkn_mtf_test_set_gpu_gate(1);
+    pthread_mutex_lock(&mk_mu); mk_qlock_mu = &g_qmu; pthread_mutex_unlock(&mk_mu);
+    const vkn_dev *d = vkn_device(); const int e0 = mk_errors;
+    uint64_t sub_ms_max = 0;
+    for (int round = 0; round < 10; round++) {
+        const uint32_t slot = (uint32_t)round & 1;
+        gg_frame(slot, &word, word + 1); vkn_mtf_flush();   // END_FRAME's tail waits on the GPU for the host event
+        CHECK(!vkn_mtf_done(g_slot_serial[NCTX - 1][slot]));
+        VkFence prev = VK_NULL_HANDLE; const VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, NULL, 0};
+        CHECK_EQ(vkCreateFence(d->dev, &fi, NULL, &prev), VK_SUCCESS);
+        dm_present_queue_lock(); CHECK_EQ(vkQueueSubmit(d->queue, 0, NULL, prev), VK_SUCCESS); dm_present_queue_unlock();   // the previous present: behind the tail
+        atomic_store(&g_watch_on, 1); atomic_store(&g_pstage, 0);
+        pthread_t wd, tp; min_arg ma = {prev, VK_ERROR_UNKNOWN};
+        pthread_create(&wd, NULL, watchdog, (void *)"minimise");
+        if (!(round & 1)) win_set(0);                        // minimised before the present
+        pthread_create(&tp, NULL, min_presenter, &ma);
+        while (atomic_load(&g_pstage) < 1) ms_sleep(1);
+        if (round & 1) { ms_sleep(2); win_set(0); }          // minimised while the present waits for its fence
+        ms_sleep(2);
+        __atomic_store_n(&word, word + 1, __ATOMIC_RELEASE); vkn_mtf_poke();   // the signal (needs the list's mutex)
+        for (int i = 0; i < 2000 && atomic_load(&g_pstage) < 2; i++) ms_sleep(1);
+        CHECK_EQ(atomic_load(&g_pstage), 2);                 // in the background, waiting for the window
+        rb(8, slot ^ 1u); rq(8, slot ^ 1u);                  // a submitter's item while the app is in the background
+        flush_arg fa = {0}; pthread_t ts; const uint64_t t0 = vkn_now_ns();
+        pthread_create(&ts, NULL, flush_mark, &fa);
+        for (int i = 0; i < 1000 && !atomic_load(&fa.done); i++) ms_sleep(1);
+        const uint64_t ms = (vkn_now_ns() - t0) / 1000000ull; if (ms > sub_ms_max) sub_ms_max = ms;
+        CHECK(atomic_load(&fa.done));                        // went through while the presenter waits (old: stands until the restore)
+        CHECK_EQ(atomic_load(&g_pstage), 2);                 // (the window still gone)
+        win_set(1);                                          // restored
+        pthread_join(tp, NULL); pthread_join(ts, NULL);
+        atomic_store(&g_watch_on, 0); pthread_join(wd, NULL);
+        CHECK_EQ(ma.r, VK_SUCCESS); CHECK_EQ(atomic_load(&g_pstage), 3);
+        CHECK(vkn_mtf_wait(vkn_mtf_queued(), UINT64_MAX));
+        vkDestroyFence(d->dev, prev, NULL);
+    }
+    pthread_mutex_lock(&mk_mu); mk_qlock_mu = NULL; pthread_mutex_unlock(&mk_mu);
+    vkn_mtf_test_set_gpu_gate(0);
+    CHECK_EQ(mk_errors, e0);
+    printf("minimise: 10 rounds, a submitter in the background went through in <= %llu ms\n", (unsigned long long)sub_ms_max);
+}
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     vkn_set_mode(VKN_NATIVE);
@@ -877,6 +964,7 @@ int main(void) {
     test_stuck(); printf("stuck: done\n");
     test_ring_waiter(); printf("ringwait: done\n");
     test_present_cycle(); printf("cycle: done\n");
+    test_present_minimise(); printf("minimise: done\n");   // [Р13]
     test_lost(); printf("lost: done\n");   // (the last: the device-lost latch stays)
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
     vkn_mtf_fini();

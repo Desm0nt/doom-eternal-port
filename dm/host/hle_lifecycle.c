@@ -16,6 +16,7 @@
 void tact_prefetch_stop(void);
 void granny_prof_dump(void);
 void hlecount_flush(void);
+void etr_vkn_warm_exit(int budget_ms) __attribute__((weak));   // [ETERNAL Р12 2.12] hle_etr_vkn_warm.c: the driver cache file before _exit
 #ifndef __APPLE__
 // 没有 GCD：兜底计时与 SIGTERM 收尾各用一条普通线程（信号处理里只 sem_post，异步信号安全）
 // No GCD: the fallback timer and the SIGTERM wrap-up each use an ordinary thread (the signal handler only does sem_post, which is async-signal-safe)
@@ -37,6 +38,7 @@ void dm_host_shutdown(const char *why) {
     tact_prefetch_stop();
     granny_prof_dump();
 #endif
+    if (etr_vkn_warm_exit) etr_vkn_warm_exit(800);  // [ETERNAL Р12] the pipeline cache's last builds to its file (its own thread writes; <= 0.8 s of the 1.5 s)
     hlecount_flush();                               // DM_HLECOUNT：_exit 不走 atexit，这里写一份 | DM_HLECOUNT: _exit does not run atexit, write a copy here
     dm_audio_suspend(1);
     dm_gfx_suspend(1);
