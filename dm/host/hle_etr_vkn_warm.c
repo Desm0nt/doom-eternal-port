@@ -67,6 +67,22 @@
 //      targets larger than 64x64 (an effect / particle / glow shows up a few frames late at its first sight). Anything else cold is built
 //      in the frame as before (counted by reason). Merged pipelines (0x40) are the merge worker's already.
 //   The census line "[vkn] warm (Р6)" every 10 s and one line per slow / early in-frame build (its program, class, "built before").
+//
+// [Р12 2.12] WHEN THE DRIVER CACHE FILE IS WRITTEN (the review of 2.12: only the 3 s quiet / 30 s timer wrote it - Android kills a stopped app
+// without a word, so the builds of the last seconds were lost; a failed write or VK_INCOMPLETE was never tried again; every hit-only build
+// rewrote all 12 MB). On Horizon nothing like it exists (the game keeps no driver cache: its shaders come compiled); the rule follows the
+// Android lifecycle: the last moment a process is sure to run is onStop.
+//   - always on the warm-up's main worker (nice 10), never on the UI thread, never on a recording thread; tmp file + fsync + rename;
+//   - only when something was built since the last good save (the build counter), and then only when the content differs: the timer and
+//     the background compare the size first (the driver cache only adds - a run of cache hits keeps the size: no copy, no write), the exit
+//     and the test door copy the data and compare its hash with what the file holds (loaded or last written);
+//   - the app in the background (FocusState 3 = onStop, hle_oe.c dm_focus_now, polled every <= 250 ms): at once, no quiet wait;
+//   - the graceful exit (hle_lifecycle.c dm_host_shutdown -> etr_vkn_warm_exit): the worker writes now, the exit waits <= its budget;
+//   - VK_INCOMPLETE (the cache grew between the size and the copy): asked again (4 times); a failure (write / copy): tried again after 2 s
+//     (the quiet time when it is shorter) - the build counter of the last GOOD save is kept apart from the attempt.
+// DM_VK_NATIVE_WARM_QUIET_MS (default 3000): the quiet time (tests). Census "[vkn] warm (Р12)" when a save was tried since the last line:
+// saves (background / exit), unchanged, failed, re-asks, the longest vkGetPipelineCacheData (the driver's cache lock: a frame's build in that
+// moment waits) and the longest write.
 #ifdef DM_GAME_ETERNAL
 #include "hle.h"
 #include "hle_etr_vkn_policy.h"   // [4.1 27.11] the family policy table (defaults of the route B switches)
@@ -92,6 +108,7 @@
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
 const char *dm_vk_shader_directory(void) __attribute__((weak));                        // android/vulkan_present.cpp
+int dm_focus_now(void) __attribute__((weak));                                          // [Р12] hle_oe.c: 1 InFocus, 2 OutOfFocus, 3 Background
 VkFormat etr_vkn_tex_target_format(int nvn_fmt) __attribute__((weak));                  // hle_etr_vkn_tex.c
 int etr_vkn_draw_prog_parts(const void *gprog, etr_vkn_draw_parts *out) __attribute__((weak));        // hle_etr_vkn_draw.c
 VkPipelineLayout etr_vkn_draw_writer_layout(const void *gprog, VkDescriptorSetLayout wdsl) __attribute__((weak));
@@ -109,7 +126,9 @@ static int writer_state(void) {   // -1 the scheme not decided yet, 0 no writer 
 }
 
 enum { WMAX = 16384, DEDUP = 1 << 16, PMAX = 1 << 14, PH = 1 << 15, KH = 1 << 14, NOTE_Q = 1024, JOB_Q = 1 << 17, DEFER = 8192, DIRB = 900, JOBS_MAX = 4 };
-enum { FAST_NS = 2000000, QUIET_NS = 3000000000ull, SAVE_EVERY_NS = 30000000000ull };
+enum { FAST_NS = 2000000 };
+static uint64_t QUIET_NS = 3000000000ull, RETRY_NS = 2000000000ull;   // [Р12] DM_VK_NATIVE_WARM_QUIET_MS (the retry: 2 s or the quiet time)
+#define SAVE_EVERY_NS 30000000000ull
 
 // ---------------------------------------------------------------- the record (content stable across runs)
 typedef struct wrec {
@@ -397,6 +416,7 @@ static int write_atomic(const char *path, const void *a, size_t na, const void *
     char tmp[DIRB + 80]; snprintf(tmp, sizeof tmp, "%s.tmp", path);
     FILE *f = fopen(tmp, "wb"); if (!f) return -1;
     int ok = (!na || fwrite(a, 1, na, f) == na) && (!nb || fwrite(b, 1, nb, f) == nb);
+    ok = ok && !fflush(f) && !fsync(fileno(f));   // [Р12] on the storage before the rename (a power cut keeps the old file or the new one)
     ok = !fclose(f) && ok;
     if (ok) ok = !rename(tmp, path);
     if (!ok) remove(tmp);
@@ -420,6 +440,14 @@ static void hdr_fill(whdr *h, const char *magic) {
     memset(h, 0, sizeof *h); memcpy(h->magic, magic, 8); h->version = LIST_VERSION; h->rec_size = sizeof(wrec);
     if (d) { h->vendor = d->props.vendorID; h->device = d->props.deviceID; h->driver = d->props.driverVersion; memcpy(h->uuid, d->props.pipelineCacheUUID, 16); }
 }
+// [Р12] the content of the cache file: a word-wise FNV (12 MB in a few ms) + the length
+static uint64_t blob_hash(const uint8_t *b, size_t n) {
+    uint64_t h = 1469598103934665603ull ^ (uint64_t)n; size_t i = 0;
+    for (; i + 8 <= n; i += 8) { uint64_t w; memcpy(&w, b + i, 8); h = (h ^ w) * 1099511628211ull; h ^= h >> 31; }
+    for (; i < n; i++) h = (h ^ b[i]) * 1099511628211ull;
+    return h | 1;
+}
+static _Atomic uint64_t a_load_h, a_load_n;   // [Р12] the loaded file's hash / size (the loader runs under vkn_pso's cache mutex)
 // The driver cache's bytes (vkn_pso's loader: the first thread that needs the cache, under vkn_pso's cache mutex; data NULL = the driver
 // refused what we gave it).
 static size_t cache_loader(void **data) {
@@ -436,34 +464,79 @@ static size_t cache_loader(void **data) {
         }
     } else { free(b); b = NULL; n = 0; }
     atomic_store(&a_cache_state, n ? 1 : 2); atomic_store(&a_cache_loaded, n);
+    if (n) { atomic_store(&a_load_h, blob_hash(b, n)); atomic_store(&a_load_n, n); }   // [Р12] what the file holds: an unchanged cache is not rewritten
     *data = b;
     return n;
 }
 static uint64_t compiles(void) { vkn_pso_stats s; vkn_pso_stats_get(&s); return s.builds + atomic_load(&a_cs); }
 static void pw_save(uint32_t upto);   // [Р6] (below the list's loader)
-// [5.5f.6 / review 17] g_saved_at = the builds count of the last SUCCESSFUL write (it was set before the data was even taken: after a
-// VK_INCOMPLETE / a failed write nothing was written again until a new build); a failure is tried again SAVE_RETRY_NS after it (g_fail_ns)
-static uint64_t g_saved_at = ~0ull, g_last_save_ns, g_change_ns, g_seen, g_fail_ns;
-#define SAVE_RETRY_NS 2000000000ull
-static void cache_save(int force) {   // the main worker (or the test door): under g_save_mu
+// [Р12] g_save_mu: g_saved_at = the build counter the file holds (moves only on a good save or an unchanged find), g_saved_n / _h = the file's
+// size / content hash (loaded or last written), g_retry_ns = no attempt before it (after a failure)
+static uint64_t g_saved_at = ~0ull, g_last_save_ns, g_change_ns, g_seen, g_saved_n, g_saved_h, g_retry_ns;
+static _Atomic uint64_t a_sv_same, a_sv_away, a_sv_exit, a_sv_retry, a_sv_get_max, a_sv_wr_max;
+enum { SV_TIMER, SV_FORCE, SV_AWAY, SV_EXIT };
+#define AWAY_GAP_NS 5000000000ull   // in the background: at once when it went there, then (builds going on) every 5 s at most
+static _Atomic uint64_t a_away_since;   // the main worker: when it saw the app go to the background
+static void sv_max(_Atomic uint64_t *a, uint64_t v) { uint64_t o = atomic_load(a); while (v > o && !atomic_compare_exchange_weak(a, &o, v)) {} }
+static void cache_save(int why) {   // the main worker (or the test door): under g_save_mu
     pthread_mutex_lock(&g_save_mu);
     const uint64_t c = compiles(), now = vkn_now_ns();
     if (c != g_seen) { g_seen = c; g_change_ns = now; }
-    const int due = force || (c != g_saved_at && (now - g_change_ns >= QUIET_NS || now - g_last_save_ns >= SAVE_EVERY_NS) && (!g_fail_ns || now - g_fail_ns >= SAVE_RETRY_NS));
+    const int changed = c != g_saved_at, ready = now >= g_retry_ns;
+    const int due = why == SV_FORCE ? 1 : why == SV_EXIT ? changed
+                  : why == SV_AWAY ? changed && ready && (g_last_save_ns < atomic_load(&a_away_since) || now - g_last_save_ns >= AWAY_GAP_NS)
+                  : changed && ready && (now - g_change_ns >= QUIET_NS || now - g_last_save_ns >= SAVE_EVERY_NS);
     const vkn_dev *d = vkn_device(); const VkPipelineCache pc = d ? vkn_pso_cache() : VK_NULL_HANDLE;
     if (!due || !g_files || !pc) { pthread_mutex_unlock(&g_save_mu); return; }
+    g_last_save_ns = now;
     pthread_mutex_lock(&g_mu); const uint32_t pw_upto = g_npw_done; pthread_mutex_unlock(&g_mu);   // [Р6] (built before the data is taken: in it)
-    size_t n = 0; uint8_t *data = NULL; int ok = 0;
-    if (vkGetPipelineCacheData(d->dev, pc, &n, NULL) == VK_SUCCESS && n && (data = (uint8_t *)malloc(n))) {
-        if (vkGetPipelineCacheData(d->dev, pc, &n, data) == VK_SUCCESS) {   // (VK_INCOMPLETE: it grew meanwhile - the next time)
-            char p[DIRB + 80]; path_of(p, sizeof p, g_dir, CACHE_FILE);
-            ok = !write_atomic(p, data, n, NULL, 0);
+    size_t n = 0; uint8_t *data = NULL; int ok = 0, same = 0;
+    VkResult r = vkGetPipelineCacheData(d->dev, pc, &n, NULL);
+    if (r == VK_SUCCESS && (why == SV_TIMER || why == SV_AWAY) && n == g_saved_n && g_saved_n) ok = same = 1;   // hits only: the same size
+    else if (r == VK_SUCCESS && !n) ok = same = 1;   // (nothing in the driver cache)
+    else {
+        for (int k = 0; r == VK_SUCCESS && k < 4; k++) {   // VK_INCOMPLETE: the cache grew between the size and the copy - ask again
+            const size_t cap = n + n / 8 + 65536; free(data); data = (uint8_t *)malloc(cap);
+            if (!data) { r = VK_ERROR_OUT_OF_HOST_MEMORY; break; }
+            n = cap; const uint64_t t0 = vkn_now_ns(); r = vkGetPipelineCacheData(d->dev, pc, &n, data); sv_max(&a_sv_get_max, vkn_now_ns() - t0);
+            if (r != VK_INCOMPLETE) break;
+            atomic_fetch_add(&a_sv_retry, 1); n = 0; r = vkGetPipelineCacheData(d->dev, pc, &n, NULL);
+            if (r == VK_SUCCESS && k == 3) r = VK_INCOMPLETE;   // (still growing after 4 copies: the next attempt)
+        }
+        if (r == VK_SUCCESS && data && n) {
+            const uint64_t h = blob_hash(data, n);
+            if (n == g_saved_n && h == g_saved_h) ok = same = 1;
+            else {
+                char p[DIRB + 80]; path_of(p, sizeof p, g_dir, CACHE_FILE);
+                const uint64_t t1 = vkn_now_ns();
+                ok = !write_atomic(p, data, n, NULL, 0);
+                sv_max(&a_sv_wr_max, vkn_now_ns() - t1);
+                if (ok) { g_saved_n = n; g_saved_h = h; }
+            }
         }
     }
     free(data);
-    if (ok) { g_saved_at = c; g_last_save_ns = now; g_fail_ns = 0; atomic_fetch_add(&a_saves, 1); atomic_store(&a_cache_saved, n); pw_save(pw_upto); }
-    else { g_fail_ns = now ? now : 1; atomic_fetch_add(&a_save_fail, 1); if (g_reds++ < 4) vkn_logf(RED "warm (3.3): the pipeline cache could not be written to %s (%zu bytes)", g_dir, n); }
+    if (ok) {
+        g_saved_at = c; g_retry_ns = 0;
+        if (same) atomic_fetch_add(&a_sv_same, 1);
+        else { atomic_fetch_add(&a_saves, 1); atomic_store(&a_cache_saved, n); if (why == SV_AWAY) atomic_fetch_add(&a_sv_away, 1); if (why == SV_EXIT) atomic_fetch_add(&a_sv_exit, 1); }
+        pw_save(pw_upto);   // (unchanged: the file holds them as well)
+    } else {
+        g_retry_ns = now + RETRY_NS;   // [Р12] again after the pause (the build counter of the file did not move)
+        atomic_fetch_add(&a_save_fail, 1);
+        if (g_reds++ < 4) vkn_logf(RED "warm (3.3): the pipeline cache could not be written to %s (%zu bytes, VkResult %d): again in %.1f s", g_dir, n, (int)r, RETRY_NS / 1e9);
+    }
     pthread_mutex_unlock(&g_save_mu);
+}
+// [Р12] the graceful exit's request (etr_vkn_warm_exit): the main worker answers it
+static _Atomic uint64_t a_exit_req, a_worker_live; static uint64_t g_exit_done;   // g_exit_mu
+static pthread_mutex_t g_exit_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_exit_cv = PTHREAD_COND_INITIALIZER;
+static void exit_answer(void) {
+    const uint64_t q = atomic_load(&a_exit_req);
+    pthread_mutex_lock(&g_exit_mu); const int pend = q != g_exit_done; pthread_mutex_unlock(&g_exit_mu);
+    if (!pend) return;
+    cache_save(SV_EXIT);
+    pthread_mutex_lock(&g_exit_mu); g_exit_done = q; pthread_cond_broadcast(&g_exit_cv); pthread_mutex_unlock(&g_exit_mu);
 }
 // The device's list and the seed (the main worker, once, with the device known)
 static uint32_t recs_of(const uint8_t *b, size_t n, wrec *out, uint32_t cap, uint32_t *bad) {   // the good records after a header
@@ -742,8 +815,13 @@ static void *main_worker(void *arg) {
     while (!vkn_device()) { struct timespec ts = {0, 20000000}; nanosleep(&ts, NULL); }   // (the front end makes the device before the game draws)
     if (g_mode) (void)vkn_pso_cache();   // the cache from its file now, before the first build asks (the loader runs once)
     lists_load();
-    pthread_mutex_lock(&g_save_mu); g_saved_at = g_seen = compiles(); g_change_ns = g_last_save_ns = vkn_now_ns(); pthread_mutex_unlock(&g_save_mu);
-    uint64_t last_defer = vkn_now_ns(); uint32_t defer_rounds = 0;
+    // [Р12] the file holds none of this run's builds (0): builds made before this point (the device can be up and drawing before the worker
+    // gets here) count as changes too; a run of hits only is found unchanged by its size, not rewritten
+    pthread_mutex_lock(&g_save_mu); g_saved_at = 0; g_seen = compiles(); g_change_ns = g_last_save_ns = vkn_now_ns();
+    if (!g_saved_n) { g_saved_n = atomic_load(&a_load_n); g_saved_h = atomic_load(&a_load_h); }   // [Р12] the file as loaded
+    pthread_mutex_unlock(&g_save_mu);
+    atomic_store(&a_worker_live, 1);
+    uint64_t last_defer = vkn_now_ns(); uint32_t defer_rounds = 0; int was_away = 0;
     for (;;) {
         job j; int have = 0;
         pthread_mutex_lock(&g_mu);
@@ -761,7 +839,11 @@ static void *main_worker(void *arg) {
         pthread_mutex_unlock(&g_mu);
         if (notes) notes_drain();
         if (have) { run_job(j); job_done(); }
-        cache_save(0);
+        exit_answer();   // [Р12] the graceful exit asked
+        const int away = dm_focus_now && dm_focus_now() == 3;   // [Р12] in the background (onStop): at once
+        if (away && !was_away) atomic_store(&a_away_since, vkn_now_ns());
+        was_away = away;
+        cache_save(away ? SV_AWAY : SV_TIMER);
         pthread_mutex_lock(&g_mu); pthread_cond_broadcast(&g_idle_cv); pthread_mutex_unlock(&g_mu);
     }
     return NULL;
@@ -833,6 +915,7 @@ void etr_vkn_warm_install(void) {
     g_replay = g_mode == 1 && g_jobs > 0;   // (JOBS=0: the safe-mode step after a device lost at load - cache + list, no pre-builds)
     g_progs_on = env_int("DM_VK_NATIVE_WARM_PROGS", 1) != 0;   // [Р6] the program pre-build (with the replay only)
     g_async = env_int("DM_VK_NATIVE_ASYNC_PIPE", 1); if (g_async < 0 || g_async > 2) g_async = 1;   // [Р6] the fallback: 1 on, 2 census only, 0 off
+    { const int q = env_int("DM_VK_NATIVE_WARM_QUIET_MS", 3000); QUIET_NS = (uint64_t)(q > 0 ? q : 3000) * 1000000ull; RETRY_NS = QUIET_NS < 2000000000ull ? QUIET_NS : 2000000000ull; }   // [Р12]
     if (!g_mode) {
         atomic_store(&g_inst, 1);
         LOG("[vkn] warm (3.3): DM_VK_NATIVE_WARM=0: off - an empty driver cache, no files, every pipeline built at its first draw (the 3.2 behaviour)");
@@ -881,6 +964,8 @@ void etr_vkn_warm_stats_get(etr_vkn_warm_stats *s) {
     s->as_queued = atomic_load(&a_as_q); s->as_skipped = atomic_load(&a_as_skip); s->as_would = atomic_load(&a_as_would); s->as_built = atomic_load(&a_as_b);
     s->as_ns = atomic_load(&a_as_ns); s->as_max = atomic_load(&a_as_max); s->as_fail = atomic_load(&a_as_fail);
     for (int i = 0; i < AR_N && i < 6; i++) s->as_no[i] = atomic_load(&a_as_no[i]);
+    s->sv_same = atomic_load(&a_sv_same); s->sv_away = atomic_load(&a_sv_away); s->sv_exit = atomic_load(&a_sv_exit); s->sv_retry = atomic_load(&a_sv_retry);   // [Р12]
+    s->sv_get_max_ns = atomic_load(&a_sv_get_max); s->sv_wr_max_ns = atomic_load(&a_sv_wr_max);
 }
 void etr_vkn_warm_census(void) {
     if (!atomic_load(&g_inst) || !g_mode) return;
@@ -908,6 +993,16 @@ void etr_vkn_warm_census(void) {
         o ? nl : "none", k_cs[s.cache_state >= 0 && s.cache_state < 4 ? s.cache_state : 0], s.cache_loaded / 1024.0, s.cache_saved / 1024.0, (unsigned long long)s.saves,
         (unsigned long long)s.save_fail, s.list_bytes / 1024.0, s.jobs_lost ? "; JOBS LOST" : "", seed);
     last_fb = s.frame_builds; last_wb = s.warm_builds;
+    {   // [Р12] the cache file's writes, when there was an attempt since the last line
+        static uint64_t last_att = 0; const uint64_t att = s.saves + s.save_fail + s.sv_same;
+        if (att != last_att) {
+            last_att = att;
+            LOG("[vkn] warm (Р12): cache file: saves %llu (in the background %llu, at the exit %llu), unchanged %llu, failed %llu, re-asked (VK_INCOMPLETE) %llu; "
+                "%.1f KB; the longest copy from the driver %.2f ms, the longest write %.2f ms",
+                (unsigned long long)s.saves, (unsigned long long)s.sv_away, (unsigned long long)s.sv_exit, (unsigned long long)s.sv_same, (unsigned long long)s.save_fail,
+                (unsigned long long)s.sv_retry, s.cache_saved / 1024.0, s.sv_get_max_ns / 1e6, s.sv_wr_max_ns / 1e6);
+        }
+    }
     // [Р6] where the slow builds are: the draws' builds by "its stages built before", the program pre-build, the fallback
     if (g_progs_on || g_async || s.frame_builds)
         LOG("[vkn] warm (Р6): builds a draw waited for: cold (stages never built in this run) %llu, %.1f ms, max %.1f ms; warm %llu, %.1f ms, max %.1f ms; "
@@ -936,5 +1031,20 @@ void etr_vkn_warm_drain(void) {
     }
     pthread_mutex_unlock(&g_mu);
 }
-void etr_vkn_warm_save(void) { if (atomic_load(&g_inst) && g_mode) cache_save(1); }
+void etr_vkn_warm_save(void) { if (atomic_load(&g_inst) && g_mode) cache_save(SV_FORCE); }
+void etr_vkn_warm_exit(int budget_ms) {   // [Р12] the worker writes; this thread only waits (<= budget_ms)
+    if (!atomic_load(&g_inst) || !g_mode || !atomic_load(&a_worker_live)) return;
+    const uint64_t t0 = vkn_now_ns(), q = atomic_fetch_add(&a_exit_req, 1) + 1;
+    pthread_mutex_lock(&g_mu); pthread_cond_broadcast(&g_cv); pthread_mutex_unlock(&g_mu);
+    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+    const uint64_t dl = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec + (uint64_t)(budget_ms > 0 ? budget_ms : 0) * 1000000ull;
+    ts.tv_sec = (time_t)(dl / 1000000000ull); ts.tv_nsec = (long)(dl % 1000000000ull);
+    pthread_mutex_lock(&g_exit_mu);
+    while (g_exit_done < q && !pthread_cond_timedwait(&g_exit_cv, &g_exit_mu, &ts)) {}
+    const int done = g_exit_done >= q;
+    pthread_mutex_unlock(&g_exit_mu);
+    LOG("%s[vkn] warm (Р12): at the exit the pipeline cache file %s in %.1f ms (saves %llu, at the exit %llu, unchanged %llu, failed %llu)", done ? "" : RED,
+        done ? "is current" : "was NOT written within the budget", (vkn_now_ns() - t0) / 1e6, (unsigned long long)atomic_load(&a_saves),
+        (unsigned long long)atomic_load(&a_sv_exit), (unsigned long long)atomic_load(&a_sv_same), (unsigned long long)atomic_load(&a_save_fail));
+}
 #endif

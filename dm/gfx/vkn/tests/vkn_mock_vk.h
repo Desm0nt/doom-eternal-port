@@ -591,6 +591,8 @@ static int mk_pc_hits MK_U, mk_pc_misses MK_U, mk_pc_bad_data MK_U, mk_pc_loaded
 // [ETERNAL Р6 2.12] mk_pc_shader = 1: the cache also keeps the compiled STAGES as Turnip does (their code hashes only: no fixed-function state,
 // no vertex input, no pass), as entries with bit 63; mk_pc_sh_hits / _misses: graphics builds whose stage set the cache had / lacked
 static int mk_pc_shader MK_U, mk_pc_sh_hits MK_U, mk_pc_sh_misses MK_U;
+// [ETERNAL Р12 2.12] mk_pc_incomplete = N: the next N copies of a cache's data return VK_INCOMPLETE with half of it written (the cache "grew")
+static int mk_pc_incomplete MK_U;
 static int mk_pc_of(uint64_t h) { for (uint32_t i = 0; i < mk_npc; i++) if (mk_pc[i].h == h) return (int)i; return -1; }   // under mk_mu
 static int mk_pc_add(int c, uint64_t v) {   // under mk_mu: 1 = it was there
     for (uint32_t i = 0; i < mk_pc[c].n; i++) if (mk_pc[c].v[i] == v) return 1;
@@ -1004,6 +1006,7 @@ VkResult vkGetPipelineCacheData(VkDevice d, VkPipelineCache c, size_t *n, void *
     const int i = mk_pc_of((uint64_t)(uintptr_t)c);
     const size_t need = i < 0 ? 0 : 32 + 8 * (size_t)mk_pc[i].n; VkResult r = VK_SUCCESS;
     if (!data) { if (n) *n = need; }
+    else if (i >= 0 && n && mk_pc_incomplete > 0) { mk_pc_incomplete--; *n = *n < need / 2 ? *n : need / 2; memset(data, 0, *n); r = VK_INCOMPLETE; }   // [Р12]
     else if (i >= 0 && n) {
         if (*n < need) r = VK_INCOMPLETE;
         else { uint8_t *b = (uint8_t *)data; const uint32_t hd[4] = {32, VK_PIPELINE_CACHE_HEADER_VERSION_ONE, 0x5143, 0}; memcpy(b, hd, 16); memset(b + 16, 0, 16); b[16] = mk_uuid0;
