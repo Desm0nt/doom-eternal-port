@@ -180,13 +180,20 @@ HLE_FORCE("_ZN2nn2oe27SetPerformanceConfigurationENS0_15PerformanceModeEi", "设
 #include <unistd.h>
 static _Atomic int g_ls_unloads;   // 读取画面撤下次数（diag.c 的 UIMSG 处理调 dm_note_loadscreen_unload） | number of times the loading screen was taken down (the UIMSG handler in diag.c calls dm_note_loadscreen_unload)
 void dm_note_loadscreen_unload(void) { atomic_fetch_add(&g_ls_unloads, 1); }
+#ifdef DM_GAME_ETERNAL
+// [hh 3.12] Eternal has no D2R loading-screen message (diag.c is not its): "@ingame" counts its level loads (hle_eternal_ui.c anchors, kind 1)
+long long dm_anchor_get(int kind, int n) __attribute__((weak));
+static int ls_unloads(void) { const int u = atomic_load(&g_ls_unloads); const long long a = dm_anchor_get ? dm_anchor_get(1, 0) : -1; return a > u ? (int)a : u; }
+#else
+static int ls_unloads(void) { return atomic_load(&g_ls_unloads); }
+#endif
 static void *oe_script(void *arg) {
     char *buf = arg; uint64_t t0 = now_ns();
     for (char *save, *tok = strtok_r(buf, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
         char key[16]; int v; double at;
         if (sscanf(tok, "%15[a-z]=%d@ingame+%lf", key, &v, &at) == 3) {
             static int need;
-            need++; while (atomic_load(&g_ls_unloads) < need) usleep(20000);
+            need++; while (ls_unloads() < need) usleep(20000);
             usleep((useconds_t)(at * 1e6));
         } else if (sscanf(tok, "%15[a-z]=%d@+%lf", key, &v, &at) == 3) {   // [hh 3.12] "@+N": N seconds after the previous item (round trips after one @ingame)
             usleep((useconds_t)(at * 1e6));

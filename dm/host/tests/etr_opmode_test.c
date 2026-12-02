@@ -24,6 +24,8 @@ uint64_t dm_game_res(int docked) { (void)docked; return 0; }
 static int g_hook_seen = -1, g_hooks;
 void dm_eternal_frame_hook(void) { dm_oe_opmode_tick(); g_hook_seen = dm_opmode(); g_hooks++; }
 
+static _Atomic int g_loads;   // hle_eternal_ui.c's level-load anchors (kind 1): DM_OE_SCRIPT "@ingame" counts them in Eternal
+long long dm_anchor_get(int kind, int n) { return kind == 1 && n == 0 ? atomic_load(&g_loads) : -1; }
 static int checks, fails;
 #define CHECK(c) do { checks++; if (!(c)) { fails++; printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
 static int pop(uint32_t *m) { *m = 999; return (int)h_oe_TryPopMsg(m); }
@@ -113,12 +115,15 @@ static void c_race(void) {
     CHECK(bad == 0); CHECK(unannounced == 0); CHECK(dm_opmode() == 0); CHECK(dm_opmode_want() == 0); CHECK(frames > 0);
 }
 
-// DM_OE_SCRIPT "@+N" (N seconds after the previous item): the phone run's round trips without a finger; applied at the fetches as a pick
+// DM_OE_SCRIPT "@ingame+N" (Eternal: after the first level load) and "@+N" (N seconds after the previous item): the phone run's round trips without a finger; applied at the fetches as a pick
 static void c_script(void) {
     setenv("DM_OPMODE", "1", 1); unsetenv("DM_OPMODE_PICK"); unsetenv("DM_OPMODE_FORCE"); unsetenv("DM_OPMODE_LIVE");
-    setenv("DM_OE_SCRIPT", "opmode=0@+0.2,opmode=1@+0.2,opmode=0@+0.2,opmode=1@+0.2", 1);
+    setenv("DM_OE_SCRIPT", "opmode=0@ingame+0.05,opmode=1@+0.2,opmode=0@+0.2,opmode=1@+0.2", 1);
     CHECK(dm_opmode() == 1); enable_ntf();
     int ma, n30 = 0, last = 1, flips = 0;
+    for (int i = 0; i < 300; i++) { frame(&ma); usleep(1000); }
+    CHECK(dm_oe_opmode_switches() == 0);   // no level loaded yet: "@ingame" waits
+    atomic_store(&g_loads, 1);
     for (int i = 0; i < 3000 && dm_oe_opmode_switches() < 4; i++) { n30 += frame(&ma) & 1; if (dm_opmode() != last) { flips++; last = dm_opmode(); } usleep(1000); }
     CHECK(dm_oe_opmode_switches() == 4); CHECK(flips == 4); CHECK(n30 == 4); CHECK(dm_opmode() == 1);
 }
