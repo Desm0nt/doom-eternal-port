@@ -53,7 +53,8 @@
 #include "../gfx/vkn/vkn_pso.h"
 
 enum { ETR_MRG_VARIANT = 0x40, ETR_MRG_REC_BINDING = 14, ETR_MRG_WIN = 65536 };
-enum { ETR_MRG_VARIANT_PULL = 0x80 };   // [5.15д 1.12] key variant bit of a pulled program's merged pipelines (with ETR_MRG_VARIANT)
+enum { ETR_MRG_VARIANT_PULL = 0x20 };   // [5.15д 1.12] key variant bit of a pulled program's merged pipelines (with ETR_MRG_VARIANT; 0x80 is
+                                        // ETR_VISBUF_VARIANT of 5.20 V0, 0x10 ETR_TC_VARIANT_GS, 0x0f the writer's kind)
 _Static_assert((int)ETR_MRG_VECS == (int)VKN_PSO_REC_MAX, "a record vector a vertex input of the merged pipeline");
 enum { ETR_MRG_TEXN = 16 };   // [3.6б-2] bindless textures a program at most (both stages)
 

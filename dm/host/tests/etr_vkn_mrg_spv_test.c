@@ -120,7 +120,7 @@ static void run_flag(void) {
         CHECK_EQ(set, 3); CHECK_EQ(loc, 7);
         CHECK(spirv_val_words(o, n, "flag"));
     }
-    CHECK_EQ(etr_vkn_mrg_flag_spv(3, 0, 0, o, 1024), 0); CHECK_EQ(etr_vkn_mrg_flag_spv(0, 0, 0, o, 8), 0);
+    CHECK_EQ(etr_vkn_mrg_flag_spv(6, 0, 0, o, 1024), 0); CHECK_EQ(etr_vkn_mrg_flag_spv(0, 0, 0, o, 8), 0);   // ([5.20 V0] kinds 3..5: the id writers)
 }
 
 // ---- the whole pack ----

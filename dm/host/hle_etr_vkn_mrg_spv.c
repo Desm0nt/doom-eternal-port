@@ -595,18 +595,28 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
         uint32_t pa[12]; for (int k = 0; k < 12; k++) pa[k] = nb++;
         E(5u << 16 | 54); E(tv4); E(pullf); E(0); E(fty);
         for (int k = 0; k < 12; k++) { E(3u << 16 | 55); E(tu); E(pa[k]); }
-        { const uint32_t lb = nb++; E(2u << 16 | 248); E(lb); }
+        const uint32_t lb = nb++; E(2u << 16 | 248); E(lb);
         const uint32_t U = pa[0], LO = pa[1], HI = pa[2], K = pa[3], SZ = pa[4], AL = pa[5], ST = pa[6], OF = pa[7];
         // the attribute's address: slot + VertexIndex x stride + offset (64-bit through the carry)
         const uint32_t T1 = OP3(132, tu, U, ST), T2 = OP3(128, tu, T1, OF), S = OP3(149, tst, LO, T2), A = CEX(tu, S, 0), CY = CEX(tu, S, 1), AH = OP3(128, tu, HI, CY);
         // its byte in the first word (0 when aligned), the first word's address, the index of the word holding its last byte
         const uint32_t A3 = OP3(199, tu, A, cu[3]), ALB = OP3(171, tbool, AL, cu[0]), SA = SEL(tu, ALB, cu[0], A3), SH = OP3(196, tu, SA, cu[3]), BW = OP3(199, tu, A, cufc);
         const uint32_t X1 = OP3(128, tu, SA, SZ), X2 = OP3(130, tu, X1, cu[1]), KM = OP3(194, tu, X2, cu[2]);
-        uint32_t W[5];
+        // [5.15д 2.12] the words the format reads at most: (bytes + 3) / 4, + 1 unaligned, 0 for an absent location (kind 0) - a function of the
+        // specialization constants only: each word's load sits in a selection on "k < NW" the driver folds away (word k never loaded when the
+        // format does not need it: a load of global memory is not merged with another by the compiler - an unguarded clamped load costs)
+        const uint32_t NW3 = OP3(128, tu, SZ, cu[3]), NW4 = OP3(194, tu, NW3, cu[2]), NWA = SEL(tu, ALB, cu[0], cu[1]), NW5 = OP3(128, tu, NW4, NWA);
+        const uint32_t K0 = OP3(170, tbool, K, cu[0]), NW = SEL(tu, K0, cu[0], NW5);
+        uint32_t W[5], prev = lb;
         for (int k = 0; k < 5; k++) {   // word k (never past the attribute's last word): a PhysicalStorageBuffer load, Aligned 4
+            const uint32_t CK = OP3(176, tbool, cu[k], NW), TB = nb++, MB = nb++;
+            E(3u << 16 | 247); E(MB); E(0); E(4u << 16 | 250); E(CK); E(TB); E(MB); E(2u << 16 | 248); E(TB);
             const uint32_t KK = EXT2(tu, 38, cu[k], KM), OB = OP3(196, tu, KK, cu[2]), S2 = OP3(149, tst, BW, OB), WL = CEX(tu, S2, 0), WC = CEX(tu, S2, 1), WH = OP3(128, tu, AH, WC);
             const uint32_t V2 = OP3(80, tuv2, WL, WH), PT = OP2(124, psbu, V2);
-            W[k] = nb++; E(6u << 16 | 61); E(tu); E(W[k]); E(PT); E(2); E(4);
+            const uint32_t LD = nb++; E(6u << 16 | 61); E(tu); E(LD); E(PT); E(2); E(4);
+            E(2u << 16 | 249); E(MB); E(2u << 16 | 248); E(MB);
+            W[k] = nb++; E(7u << 16 | 245); E(tu); E(W[k]); E(LD); E(TB); E(cu[0]); E(prev);
+            prev = MB;
         }
         const uint32_t SZ0 = OP3(170, tbool, SH, cu[0]), RS = OP3(130, tu, cu32, SH);
         uint32_t V[4];

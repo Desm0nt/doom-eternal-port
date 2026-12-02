@@ -72,7 +72,7 @@ VkFormat etr_vkn_tex_target_format(int nvn_fmt) __attribute__((weak));          
 int etr_vkn_draw_prog_parts(const void *gprog, etr_vkn_draw_parts *out) __attribute__((weak));        // hle_etr_vkn_draw.c
 VkPipelineLayout etr_vkn_draw_writer_layout(const void *gprog, VkDescriptorSetLayout wdsl) __attribute__((weak));
 int etr_vkn_draw_merged_src(const void *gprog, uint8_t wvar, struct vkn_pso_src *src) __attribute__((weak));   // [5.15 30.11]
-int etr_vkn_draw_merged_src2(const void *gprog, uint8_t variant, uint32_t vtx, struct vkn_pso_src *src) __attribute__((weak));   // [5.15д 1.12] (+ 0x80: a pulled program's)
+int etr_vkn_draw_merged_src2(const void *gprog, uint8_t variant, uint32_t vtx, struct vkn_pso_src *src) __attribute__((weak));   // [5.15д 1.12] (+ 0x20: a pulled program's)
 VkShaderModule vkn_vis_v_module(uint32_t set_index) __attribute__((weak));               // dm/gfx/vkn/vkn_vis.c ("в": the writer's module)
 VkShaderModule vkn_vis_v_module_kind(uint32_t set_index, int kind) __attribute__((weak)); // (package 3.5: by writer kind = variant - 1)
 VkDescriptorSetLayout vkn_vis_v_dsl(void) __attribute__((weak));
@@ -481,13 +481,13 @@ static void run_job(job j) {   // a warm-up thread, no lock held
         k.vtx = r.has_vtx ? vkn_pso_vtx_id(&r.vtx) : 0;
         memcpy(src.mod, e.parts.mod, sizeof src.mod); src.layout = e.parts.layout; src.pass = rp; src.subpass = 0; src.vs_inputs = e.parts.vs_inputs;
         if (r.has_vtx && !k.vtx) why = ETR_WARM_R_VTX;
-        else if (r.variant & 0x3f) {   // [5.15] (without the merged bit: the writer's kind)
-            const int w = writer_parts(&e.parts, e.g, (uint8_t)(r.variant & 0x3f), &src.mod[4], &src.layout);
+        else if (r.variant & 0x1f) {   // [5.15] (without the merged bit: the writer's kind; [5.15д] nor the pulled bit 0x20)
+            const int w = writer_parts(&e.parts, e.g, (uint8_t)(r.variant & 0x1f), &src.mod[4], &src.layout);
             if (w > 0) defer = 1; else if (w < 0) why = ETR_WARM_R_WRITER;
         }
         if (!defer && why < 0 && (r.variant & 0x40) && (etr_vkn_draw_merged_src2 ? etr_vkn_draw_merged_src2(e.g, r.variant, k.vtx, &src)
-                                                                              : !etr_vkn_draw_merged_src || (r.variant & 0x80) || etr_vkn_draw_merged_src(e.g, (uint8_t)(r.variant & 0x3f), &src)))
-            why = ETR_WARM_R_MERGED;   // [5.15 30.11] ([5.15д] 0x80: a pulled program's pipeline - its layout specialized)
+                                                                              : !etr_vkn_draw_merged_src || (r.variant & 0x20) || etr_vkn_draw_merged_src(e.g, (uint8_t)(r.variant & 0x1f), &src)))
+            why = ETR_WARM_R_MERGED;   // [5.15 30.11] ([5.15д] 0x20: a pulled program's pipeline - its layout specialized)
     }
     if (!defer && why < 0) {
         if (vkn_pso_ready(&k)) atomic_fetch_add_explicit(&a_whad, 1, RLX);

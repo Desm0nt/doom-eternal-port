@@ -59,7 +59,9 @@ typedef struct {
     // [5.15д 1.12] pull = 1 (VS): VERTEX PULLING (hle_etr_vkn_vtx.h). Every vertex input (an Input vec4 of floats with a Location) becomes a
     // Private variable stored at the entry point's start (after the condition and the forwarded vectors) from a function of the module:
     // pull(VertexIndex, the address of its stream slot, its format) - the attribute's 32-bit words through PhysicalStorageBuffer pointers
-    // (Aligned 4; an unaligned attribute: the words around it funnel-shifted, never a word past its last byte), decoded by kind. What each
+    // (Aligned 4; an unaligned attribute: the words around it funnel-shifted, never a word past its last byte; [2.12] each word's load in a
+    // selection on "k < the format's words" - specialization constants only, folded by the driver: no load the format does not need, none
+    // for an absent location), decoded by kind. What each
     // location reads are specialization constants (SpecId pull_spec + ETR_VTX_SPEC_PER x location + j, default 0 = zeros). The slots'
     // addresses are record words from (pull_vec, pull_comp): slot 0's bits 0..31, its bits 32..47, then slots 1..pull_n-1 as signed 32-bit
     // offsets from slot 0. The input's decorations go (Location ...; RelaxedPrecision stays), it leaves the entry point's interface; the access

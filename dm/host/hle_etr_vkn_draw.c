@@ -4431,8 +4431,8 @@ int etr_vkn_draw_merged_src2(const void *gp, uint8_t variant, uint32_t vtx, vkn_
     const gprog *g = gp; if (!g || !src || !g->mrg.ok) return -1;
     const int pv = (variant & ETR_MRG_VARIANT_PULL) != 0;
     if (pv != (g->mrg.pull != 0)) return -1;
-    if (!pv) return etr_vkn_draw_merged_src(gp, (uint8_t)(variant & 0x3f), src);
-    const uint32_t si = g->heaps ? 2 : 0; const uint8_t wvar = (uint8_t)(variant & 0x3f);
+    if (!pv) return etr_vkn_draw_merged_src(gp, (uint8_t)(variant & 0x1f), src);
+    const uint32_t si = g->heaps ? 2 : 0; const uint8_t wvar = (uint8_t)(variant & 0x1f);
     src->mod[0] = g->mrg.vs;
     if (wvar) src->mod[4] = etr_vkn_merge_flag_module((wvar & 0x0f) - 1, si + 1, g->mrg.fwd_loc);
     else if (g->mod[4]) src->mod[4] = g->mrg.fs;
